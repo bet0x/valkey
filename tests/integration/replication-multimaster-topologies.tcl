@@ -309,6 +309,67 @@ start_server {overrides {save {}}} {
         }
     }
 
+    foreach mesh_size {2 3} {
+        test "$mesh_size-node idle mesh does not send replication traffic again and again" {
+            set nodes [list $nodeA $nodeB $nodeC]
+            set hosts [list $nodeA_host $nodeB_host $nodeC_host]
+            set ports [list $nodeA_port $nodeB_port $nodeC_port]
+            set levels {-2 -1 0}
+
+            foreach n $nodes {
+                $n replicaof no one
+                $n flushall
+                $n config set active-replica yes
+                $n config set multi-master yes
+                $n config set replica-read-only no
+                $n config set multi-master-no-forward no
+                $n config set rreplay-pending-max-entries 50000
+                $n config set repl-ping-replica-period 1
+            }
+
+            for {set i 0} {$i < $mesh_size} {incr i} {
+                for {set j 0} {$j < $mesh_size} {incr j} {
+                    if {$i == $j} continue
+                    [lindex $nodes $i] replicaof add [lindex $hosts $j] [lindex $ports $j]
+                }
+                set level [lindex $levels $i]
+                wait_for_condition 100 100 {
+                    [status [srv $level client] master_link_status] eq {up}
+                } else {
+                    fail "node $i link did not come up"
+                }
+            }
+
+            for {set i 0} {$i < $mesh_size} {incr i} {
+                [lindex $nodes $i] set mm:idle:$i v$i
+            }
+            for {set i 0} {$i < $mesh_size} {incr i} {
+                for {set j 0} {$j < $mesh_size} {incr j} {
+                    wait_for_condition 100 50 {
+                        [[lindex $nodes $j] get mm:idle:$i] eq "v$i"
+                    } else {
+                        fail "mm:idle:$i did not get to node $j"
+                    }
+                }
+            }
+
+            after 1000
+            set before {}
+            for {set i 0} {$i < $mesh_size} {incr i} {
+                lappend before [status [lindex $nodes $i] master_repl_offset]
+            }
+            after 3000
+            for {set i 0} {$i < $mesh_size} {incr i} {
+                set growth [expr {[status [lindex $nodes $i] master_repl_offset] - [lindex $before $i]}]
+                assert_lessthan $growth 2000
+            }
+
+            foreach n $nodes {
+                $n config set repl-ping-replica-period 10
+            }
+        }
+    }
+
 }
 }
 }
