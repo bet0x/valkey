@@ -65,6 +65,30 @@ start_server {tags {"repl external:skip"}} {
             assert {[$node1 ttl mm:ttl] > 0}
         }
 
+        test {RREPLAY SET with EX, PX, GET and KEEPTTL from a node with a primary link} {
+            $node1 set mm:set:ex v1 EX 100
+            $node1 set mm:set:px v2 PX 100000
+            $node1 set mm:set:get v3
+            assert_equal v3 [$node1 set mm:set:get v4 GET]
+            $node1 set mm:set:keepttl v5 EX 100
+            $node1 set mm:set:keepttl v6 KEEPTTL
+            assert_equal PONG [$node1 ping]
+
+            wait_for_condition 100 50 {
+                [$node0 get mm:set:ex] eq {v1} &&
+                [$node0 get mm:set:px] eq {v2} &&
+                [$node0 get mm:set:get] eq {v4} &&
+                [$node0 get mm:set:keepttl] eq {v6}
+            } else {
+                fail "SET did not replicate to node0"
+            }
+            assert_range [$node0 ttl mm:set:ex] 90 100
+            assert_range [$node0 ttl mm:set:px] 90 100
+            assert_range [$node0 ttl mm:set:keepttl] 90 100
+            assert_equal {{k {RW access update}}} [$node1 command getkeysandflags set k v get]
+            assert_equal {{k {OW update}}} [$node1 command getkeysandflags set k v EX 100]
+        }
+
         test {RREPLAY canonicalizes risky RMW commands and converges} {
             $node0 del mm:rmw:append mm:rmw:incr mm:rmw:h
             $node1 del mm:rmw:append mm:rmw:incr mm:rmw:h
