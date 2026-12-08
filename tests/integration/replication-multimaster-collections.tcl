@@ -121,6 +121,14 @@ start_server {tags {"repl external:skip"} overrides {save {}}} {
         assert_equal {f2 b f3 c} [lsort -stride 2 [r hgetall c:full]]
     }
 
+    test {MM collections: an element write older than the key expire time is for the expired key} {
+        set now [clock microseconds]
+        set exp_ms [expr {($now - 2500000) / 1000}]
+        set base [list [list [expr {$now - 10000000}] HSET KEY f0 v0] [list [expr {$now - 9000000}] PEXPIREAT KEY $exp_ms]]
+        mm_converge $peer c:exp $base [list [list [expr {$now - 3000000}] HSET KEY f1 a] [list [expr {$now - 2000000}] HSET KEY f2 b]]
+        assert_equal {f2 b} [r hgetall c:exp:0]
+    }
+
     test {MM collections: a raw ZADD INCR frame is rejected} {
         set raw [valkey_client]
         $raw select 9

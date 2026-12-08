@@ -2178,6 +2178,17 @@ static void mvccFlushKeyElems(int dbid, uint64_t ts, list *survivors) {
     }
 }
 
+/* A hash, set or sorted set expired on this node at its absolute TTL (when, in ms).
+ * Element writes that are older than the expire time were for the expired key, so the reset clock becomes the expire time. */
+void replicationMVCCKeyExpired(int dbid, robj *keyobj, long long when) {
+    if (when < 0 || dbid < 0) return;
+    robj *o = sdsEncodedObject(keyobj) ? dbFind(server.db[dbid], objectGetVal(keyobj)) : NULL;
+    if (o == NULL || (o->type != OBJ_HASH && o->type != OBJ_SET && o->type != OBJ_ZSET)) return;
+    uint64_t ts = (uint64_t)when * 1000;
+    mvccKeyElems *e = mvccGetKeyElems(dbid, keyobj, 1);
+    if (ts > e->reset.ts) mvccClockSet(&e->reset, ts, NULL);
+}
+
 /* Build an MSET payload containing only fresh key/value pairs.
  * Returns a newly allocated argv array with owned references. */
 static robj **mvccBuildFreshMsetPayload(robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break, int *out_argc) {
@@ -4437,9 +4448,12 @@ void rreplayCommand(client *c) {
 
     /* Keep AOF propagation behavior, but avoid direct command replication.
      * The raw RREPLAY frame is forwarded through the replication stream path. */
+    mstime_t time_snapshot = server.cmd_time_snapshot;
+    if (mvcc_ts > 0) server.cmd_time_snapshot = (mstime_t)(mvcc_ts / 1000);
     server.rreplay_exec_depth++;
     call(exec_client, CMD_CALL_PROPAGATE_AOF);
     server.rreplay_exec_depth--;
+    server.cmd_time_snapshot = time_snapshot;
     mvccStampCommandKeys(payload_cmd, exec_payload_argv, exec_payload_argc, dbid, mvcc_ts, replay_tie_break);
     if (exec_client->flag.blocked) {
         serverLog(LL_WARNING, "Invalid RREPLAY from primary: payload command '%s' blocked", payload_cmd->fullname);

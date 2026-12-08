@@ -976,7 +976,8 @@ bool timestampIsExpired(mstime_t when) {
 
 /* This function verifies if the current conditions allow expiration of keys and fields.
  * For some cases expiration is not allowed, but we would still like to ignore the key
- * so to treat it as "expired" without actively deleting it. */
+ * so to treat it as "expired" without actively deleting it.
+ * A multi-master node expires keys itself, as a primary. Each node has the same absolute TTL, so the deletes stay local. */
 expirationPolicy getExpirationPolicyWithFlags(int flags) {
     if (server.loading) return POLICY_IGNORE_EXPIRE;
 
@@ -992,7 +993,9 @@ expirationPolicy getExpirationPolicyWithFlags(int flags) {
      *
      * When replicating commands from the primary, keys are never considered
      * expired, so we return POLICY_IGNORE_EXPIRE */
-    if (server.primary_host != NULL) {
+    if (server.active_replica && server.multi_master && server.primary_host != NULL) {
+        if (server.rreplay_exec_depth == 0 && server.current_client && server.current_client->flag.primary) return POLICY_IGNORE_EXPIRE;
+    } else if (server.primary_host != NULL) {
         if (server.current_client && (server.current_client->flag.primary)) return POLICY_IGNORE_EXPIRE;
         if (!(flags & EXPIRE_FORCE_DELETE_EXPIRED)) return POLICY_KEEP_EXPIRED;
     } else if (server.current_client && server.current_client->slot_migration_job) {

@@ -152,6 +152,26 @@ start_server {overrides {save {}}} {
         }
     }
 
+    test {MM node with a primary expires keys itself, also keys from an RDB, without a DEL to the peer} {
+        $nodeB debug set-active-expire 0
+        set before [$nodeA dbsize]
+        $nodeB set c:expire v px 1000
+        wait_for_condition 50 20 {
+            [$nodeA dbsize] == $before + 1
+        } else {
+            fail "key with TTL did not replicate to nodeA"
+        }
+        $nodeA debug reload
+        wait_for_condition 50 50 {
+            [$nodeA dbsize] == $before
+        } else {
+            fail "nodeA did not expire the key"
+        }
+        after 200
+        assert_equal [expr {$before + 1}] [$nodeB dbsize]
+        $nodeB debug set-active-expire 1
+    }
+
     test {MM command: SWAPDB is rejected with an error} {
         assert_error {MMNOREPL*} {$nodeA swapdb 9 10}
     }

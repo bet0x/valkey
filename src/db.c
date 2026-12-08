@@ -1893,7 +1893,7 @@ robj *setExpire(client *c, serverDb *db, robj *key, long long when) {
     }
 
     int writable_replica = server.primary_host && server.repl_replica_ro == 0;
-    if (c && writable_replica && !c->flag.primary) rememberReplicaKeyWithExpire(db, key);
+    if (c && writable_replica && !c->flag.primary && !(server.active_replica && server.multi_master)) rememberReplicaKeyWithExpire(db, key);
     return val;
 }
 
@@ -1916,6 +1916,8 @@ long long getExpire(serverDb *db, robj *key) {
 
 void deleteExpiredKeyAndPropagateWithDictIndex(serverDb *db, robj *keyobj, int dict_index) {
     mstime_t expire_latency;
+    if (server.active_replica && server.multi_master)
+        replicationMVCCKeyExpired(db->id, keyobj, getExpireWithDictIndex(db, keyobj, dict_index));
     latencyStartMonitor(expire_latency);
     dbGenericDeleteWithDictIndex(db, keyobj, server.lazyfree_lazy_expire, DB_FLAG_KEY_EXPIRED, dict_index);
     latencyEndMonitor(expire_latency);
@@ -1966,6 +1968,13 @@ void deleteExpiredKeyFromOverwriteAndPropagate(client *c, robj *keyobj) {
  *    postExecutionUnitOperations, preferably just after a
  *    single deletion batch, so that DEL/UNLINK will NOT be wrapped
  *    in MULTI/EXEC */
+/* Expire and eviction deletes of a multi-master node with a primary stay local: they go only to the AOF.
+ * Each node expires a key at the same absolute TTL, and each node evicts for its own memory. */
+static int mmDeletionPropagateTarget(void) {
+    if (server.active_replica && server.multi_master && server.primary_host != NULL) return PROPAGATE_AOF;
+    return PROPAGATE_AOF | PROPAGATE_REPL;
+}
+
 void propagateDeletion(serverDb *db, robj *key, int lazy, int slot) {
     robj *argv[2];
 
@@ -1976,7 +1985,7 @@ void propagateDeletion(serverDb *db, robj *key, int lazy, int slot) {
      * Even if module executed a command without asking for propagation. */
     int prev_replication_allowed = server.replication_allowed;
     server.replication_allowed = 1;
-    alsoPropagate(db->id, argv, 2, PROPAGATE_AOF | PROPAGATE_REPL, slot);
+    alsoPropagate(db->id, argv, 2, mmDeletionPropagateTarget(), slot);
     server.replication_allowed = prev_replication_allowed;
 }
 
@@ -2004,7 +2013,7 @@ int propagateFieldsDeletion(serverDb *db, robj *o, size_t n_fields, robj *fields
         argv[argc++] = fields[i];
     }
 
-    alsoPropagate(db->id, argv, argc, PROPAGATE_AOF | PROPAGATE_REPL, didx);
+    alsoPropagate(db->id, argv, argc, mmDeletionPropagateTarget(), didx);
     server.replication_allowed = prev_replication_allowed;
     for (int i = 0; i < argc; i++) {
         decrRefCount(argv[i]);

@@ -3263,6 +3263,7 @@ void replicationApplyRdbRReplaySeen(const rdbSaveInfo *rsi);
 void replicationApplyRdbMVCCState(const rdbSaveInfo *rsi);
 void replicationMergeRdbMVCCState(const rdbSaveInfo *rsi);
 uint64_t replicationMVCCGetKeyClock(int dbid, robj *key);
+void replicationMVCCKeyExpired(int dbid, robj *key, long long when);
 void replicationMVCCSetKeyClock(int dbid, robj *key, uint64_t ts);
 int replicationMVCCMergeLoadedKey(serverDb *db, sds key, rdbSaveInfo *rsi);
 void refreshGoodReplicasCount(void);
