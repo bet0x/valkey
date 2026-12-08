@@ -372,6 +372,11 @@ static void upstreamRuntimeUpdateReplicatesFromUs(void) {
             if (replica->repl_data == NULL || replica->repl_data->repl_state != REPLICA_STATE_ONLINE) continue;
             seen = replicaIsNode(replica, runtime->host, runtime->port);
         }
+        if (seen && runtime->repair_pending && server.unixtime > runtime->repair_requested_at) {
+            runtime->repair_pending = 0;
+            serverLog(LL_NOTICE, "Upstream %s:%d is an online replica of this node: the lost frames are repaired.",
+                      runtime->host, runtime->port);
+        }
         if (seen) {
             runtime->replicates_from_us = 1;
             runtime->replicates_from_us_seen = server.unixtime;
@@ -572,6 +577,8 @@ static valkeyUpstreamRuntime *ensureUpstreamRuntimeEntry(const char *host, int p
     runtime->peer_origin_id = NULL;
     runtime->mm_clock_unsupported = 0;
     runtime->mm_clock_sent = 0;
+    runtime->repair_pending = 0;
+    runtime->repair_requested_at = 0;
     runtime->replay_pending_frames = listCreate();
     if (runtime->replay_pending_frames) {
         runtime->replay_pending_frames->free = freeRReplayPendingFrame;
@@ -699,9 +706,11 @@ static int upstreamForwardAdvertisedPort(void) {
     return server.port;
 }
 
+/* Ask the upstream to sync from this node (REPLICAOF <this node>), because frames for it were lost (queue overflow).
+ * The request is sent again on each new link until the upstream is an online replica of this node (repair_pending). */
 static void upstreamRuntimeRequestPeerFullResync(valkeyUpstreamRuntime *runtime) {
     if (runtime == NULL || runtime->link_client == NULL) return;
-    if (!runtime->replay_fullsync_required) return;
+    if (!runtime->replay_fullsync_required && !runtime->repair_pending) return;
 
     const char *host = upstreamForwardAdvertisedHost();
     int port = upstreamForwardAdvertisedPort();
@@ -713,9 +722,13 @@ static void upstreamRuntimeRequestPeerFullResync(valkeyUpstreamRuntime *runtime)
     queueUpstreamForwardCommand(runtime->link_client, 3, argv, argv_lens);
 
     runtime->replay_fullsync_requests++;
-    runtime->replay_fullsync_required = 0;
-    runtime->replay_dropped_inflight = 0;
-    if (runtime->replay_pending_frames) listEmpty(runtime->replay_pending_frames);
+    if (!runtime->repair_pending) runtime->repair_requested_at = server.unixtime;
+    runtime->repair_pending = 1;
+    if (runtime->replay_fullsync_required) {
+        runtime->replay_fullsync_required = 0;
+        runtime->replay_dropped_inflight = 0;
+        if (runtime->replay_pending_frames) listEmpty(runtime->replay_pending_frames);
+    }
     serverLog(LL_WARNING,
               "Requested peer full sync for upstream %s:%d after replay queue overflow (target primary %s:%d)",
               runtime->host ? runtime->host : "?", runtime->port, host, port);
@@ -850,11 +863,8 @@ static void connectConfiguredUpstreamForwardLink(connection *conn) {
 
     connSetReadHandler(conn, discardUpstreamForwardReplies);
     queueUpstreamForwardHandshake(link_client);
-    if (runtime->replay_fullsync_required) {
-        upstreamRuntimeRequestPeerFullResync(runtime);
-    } else {
-        upstreamRuntimeFlushPendingReplayQueue(runtime);
-    }
+    upstreamRuntimeRequestPeerFullResync(runtime);
+    upstreamRuntimeFlushPendingReplayQueue(runtime);
     serverLog(LL_NOTICE, "Connected multi-master peer forwarding link to %s:%d", runtime->host, runtime->port);
 }
 
@@ -1112,31 +1122,45 @@ static int decodeRdbRuntimePendingEntry(sds encoded, unsigned long long *runtime
     return C_OK;
 }
 
+/* Decode "host|port|last_sent|last_acked|tx|rx|ack[|repair_flags]". An RDB of an older version has no repair_flags (0). */
 static int decodeRdbUpstreamRuntime(sds encoded, sds *host, int *port,
                                     unsigned long long *last_sent,
                                     unsigned long long *last_acked,
                                     unsigned long long *tx_frames,
                                     unsigned long long *rx_frames,
-                                    unsigned long long *ack_frames) {
+                                    unsigned long long *ack_frames,
+                                    int *repair_flags) {
     if (encoded == NULL || host == NULL || port == NULL || last_sent == NULL ||
         last_acked == NULL || tx_frames == NULL || rx_frames == NULL || ack_frames == NULL) {
         return C_ERR;
     }
 
     sds tmp = sdsdup(encoded);
-    char *fields[7] = {0};
+    char *fields[8] = {0};
     char *p = tmp;
-    for (int i = 0; i < 7; i++) {
+    for (int i = 0; i < 8; i++) {
         fields[i] = p;
-        if (i == 6) break;
         char *sep = strchr(p, '|');
         if (sep == NULL) {
+            if (i < 6) {
+                sdsfree(tmp);
+                return C_ERR;
+            }
+            break;
+        }
+        if (i == 7) {
             sdsfree(tmp);
             return C_ERR;
         }
         *sep = '\0';
         p = sep + 1;
     }
+    unsigned long long flags = 0;
+    if (fields[7] && parseUnsignedLongLongField(fields[7], &flags) != C_OK) {
+        sdsfree(tmp);
+        return C_ERR;
+    }
+    if (repair_flags) *repair_flags = (int)(flags & 3);
 
     long long parsed_port = 0;
     if (fields[0][0] == '\0' || string2ll(fields[1], strlen(fields[1]), &parsed_port) == 0 ||
@@ -1248,8 +1272,9 @@ void replicationApplyRdbUpstreamRuntimeState(const rdbSaveInfo *rsi) {
         sds host = NULL;
         int port = 0;
         unsigned long long last_sent = 0, last_acked = 0, tx_frames = 0, rx_frames = 0, ack_frames = 0;
+        int repair_flags = 0;
         if (decodeRdbUpstreamRuntime(rsi->repl_runtime_entries[i], &host, &port, &last_sent, &last_acked,
-                                     &tx_frames, &rx_frames, &ack_frames) != C_OK) {
+                                     &tx_frames, &rx_frames, &ack_frames, &repair_flags) != C_OK) {
             continue;
         }
 
@@ -1265,7 +1290,9 @@ void replicationApplyRdbUpstreamRuntimeState(const rdbSaveInfo *rsi) {
             runtime->reploff = (long long)runtime->replay_last_acked_id;
             runtime->replay_pending_dropped = 0;
             runtime->replay_fullsync_requests = 0;
-            runtime->replay_fullsync_required = 0;
+            runtime->replay_fullsync_required = (repair_flags & 1) ? 1 : 0;
+            runtime->repair_pending = (repair_flags & 2) ? 1 : 0;
+            runtime->repair_requested_at = server.unixtime;
         }
         sdsfree(host);
     }
@@ -1290,7 +1317,7 @@ void replicationApplyRdbUpstreamRuntimeState(const rdbSaveInfo *rsi) {
             int port = 0;
             unsigned long long last_sent = 0, last_acked = 0, tx_frames = 0, rx_frames = 0, ack_frames = 0;
             if (decodeRdbUpstreamRuntime(rsi->repl_runtime_entries[runtime_index], &host, &port, &last_sent, &last_acked,
-                                         &tx_frames, &rx_frames, &ack_frames) != C_OK) {
+                                         &tx_frames, &rx_frames, &ack_frames, NULL) != C_OK) {
                 continue;
             }
 
@@ -1534,6 +1561,7 @@ typedef struct mmOriginProgress {
     uint64_t peer_min;
     uint64_t peer_members;
     int peer_closed;
+    int gap;
     int direct;
     int heartbeat;
     time_t updated;
@@ -1548,13 +1576,15 @@ static mmOriginProgress *mmOriginProgressLookup(sds origin, int create) {
     return p;
 }
 
-/* All frames of the origin up to this replay id and clock were applied: they arrived in order on its forward link. */
+/* All frames of the origin up to this replay id and clock were applied: they arrived in order on its forward link.
+ * After a gap (frames of the origin were lost) the progress stays until the sync from the origin completes. */
 static void mmOriginProgressDirect(sds origin, unsigned long long replay_id, uint64_t clock) {
     mmOriginProgress *p = mmOriginProgressLookup(origin, 1);
     p->direct = 1;
+    p->updated = server.unixtime;
+    if (p->gap) return;
     if (replay_id > p->replay_id) p->replay_id = replay_id;
     if (clock > p->clock) p->clock = clock;
-    p->updated = server.unixtime;
 }
 
 static void mmOriginProgressRelayed(sds origin) {
@@ -1619,7 +1649,7 @@ static int mmOriginProgressLocalClosed(void) {
     dictEntry *de;
     while ((de = dictNext(di)) != NULL) {
         mmOriginProgress *p = dictGetVal(de);
-        if (!p->direct) closed = 0;
+        if (!p->direct || p->gap) closed = 0;
     }
     dictReleaseIterator(di);
     return closed;
@@ -1683,7 +1713,7 @@ static int mmOriginProgressHeartbeat(client *c, sds value) {
     mmOriginProgress *p = mmOriginProgressLookup(origin, 1);
     p->direct = 1;
     p->heartbeat = 1;
-    if (clock > p->clock) p->clock = clock;
+    if (clock > p->clock && !p->gap) p->clock = clock;
     p->peer_min = min;
     p->peer_members = members;
     p->peer_closed = closed;
@@ -1738,17 +1768,95 @@ static void mmOriginProgressCron(void) {
     dictReleaseIterator(di);
 }
 
+typedef struct mmRepairRequest {
+    sds host;
+    int port;
+    sds origin;
+    time_t since;
+    time_t last_switch;
+} mmRepairRequest;
+
+static list *mm_repair_queue = NULL;
+
+static void mmRepairRequestFree(void *ptr) {
+    mmRepairRequest *r = ptr;
+    sdsfree(r->host);
+    sdsfree(r->origin);
+    zfree(r);
+}
+
+/* A peer lost frames for this node (its queue overflowed) and asks for a sync from it (REPLICAOF on its forward link).
+ * Mark a gap in the progress of its origin: it stops GC by progress in the mesh until the sync completes. */
+static void mmRepairRequestAdd(const char *host, int port, sds origin) {
+    mmOriginProgress *p = mmOriginProgressLookup(origin, 1);
+    p->direct = 1;
+    p->gap = 1;
+    p->updated = server.unixtime;
+    if (mm_repair_queue == NULL) {
+        mm_repair_queue = listCreate();
+        listSetFreeMethod(mm_repair_queue, mmRepairRequestFree);
+    }
+    listIter li;
+    listNode *ln;
+    listRewind(mm_repair_queue, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        mmRepairRequest *r = listNodeValue(ln);
+        if (r->port == port && !strcasecmp(r->host, host)) return;
+    }
+    mmRepairRequest *r = zcalloc(sizeof(*r));
+    r->host = sdsnew(host);
+    r->port = port;
+    r->origin = sdsdup(origin);
+    r->since = server.unixtime;
+    listAddNodeTail(mm_repair_queue, r);
+    serverLog(LL_WARNING, "Peer %s:%d (origin %s) lost frames for this node. A sync from it is queued.", host, port, origin);
+}
+
+/* Do the queued repair syncs one at a time:
+ * - make the peer the primary with a full sync (a merge), or wait while the sync runs
+ * - when the link to it is up, the lost frames are in the local data: remove the gap.
+ *   If the peer is already the primary, its stream (PSYNC or full sync) has all its frames, so no new sync is necessary.
+ * - a request that cannot complete in 60 seconds goes to the end of the queue, so other requests continue */
+static void mmRepairCron(void) {
+    if (mm_repair_queue == NULL || listLength(mm_repair_queue) == 0) return;
+    if (!server.active_replica || !server.multi_master) {
+        listEmpty(mm_repair_queue);
+        return;
+    }
+    listNode *ln = listFirst(mm_repair_queue);
+    mmRepairRequest *r = listNodeValue(ln);
+    int is_primary = server.primary_host && server.primary_port == r->port && !strcasecmp(server.primary_host, r->host);
+    if (is_primary && server.repl_state == REPL_STATE_CONNECTED) {
+        mmOriginProgress *p = mmOriginProgressLookup(r->origin, 0);
+        if (p) p->gap = 0;
+        serverLog(LL_NOTICE, "Sync from peer %s:%d (origin %s) completed: its lost frames are repaired.", r->host, r->port, r->origin);
+        listDelNode(mm_repair_queue, ln);
+        return;
+    }
+    if (server.unixtime - r->since > 60 && listLength(mm_repair_queue) > 1) {
+        r->since = server.unixtime;
+        listRotateHeadToTail(mm_repair_queue);
+        return;
+    }
+    if (is_primary) return;
+    if (r->last_switch != 0 && server.unixtime - r->last_switch < 5) return;
+    r->last_switch = server.unixtime;
+    serverLog(LL_WARNING, "Changing the primary to peer %s:%d for a full sync with merge (repair of lost frames).", r->host, r->port);
+    replicationSetPrimary(r->host, r->port, 1, true);
+}
+
 sds replicationMMOriginProgressInfo(sds info) {
-    info = sdscatprintf(info, "mm_origin_members:%llx\r\nmm_origin_closed:%d\r\nmm_mesh_closed:%d\r\n",
-                        (unsigned long long)mmOriginProgressMembers(), mmOriginProgressLocalClosed(), mmOriginProgressMeshIsClosed());
+    info = sdscatprintf(info, "mm_origin_members:%llx\r\nmm_origin_closed:%d\r\nmm_mesh_closed:%d\r\nmm_repair_queue:%lu\r\n",
+                        (unsigned long long)mmOriginProgressMembers(), mmOriginProgressLocalClosed(), mmOriginProgressMeshIsClosed(),
+                        mm_repair_queue ? listLength(mm_repair_queue) : 0);
     int n = 0;
     dictIterator *di = dictGetIterator(server.mm_origin_progress);
     dictEntry *de;
     while ((de = dictNext(di)) != NULL) {
         mmOriginProgress *p = dictGetVal(de);
         info = sdscatprintf(info,
-                            "mm_origin_%d:id=%s,direct=%d,heartbeat=%d,replay_id=%llu,clock=%llu,peer_min=%llu,peer_members=%llx,peer_closed=%d,age=%lld\r\n",
-                            n++, (char *)dictGetKey(de), p->direct, p->heartbeat, p->replay_id, (unsigned long long)p->clock,
+                            "mm_origin_%d:id=%s,direct=%d,heartbeat=%d,gap=%d,replay_id=%llu,clock=%llu,peer_min=%llu,peer_members=%llx,peer_closed=%d,age=%lld\r\n",
+                            n++, (char *)dictGetKey(de), p->direct, p->heartbeat, p->gap, p->replay_id, (unsigned long long)p->clock,
                             (unsigned long long)p->peer_min, (unsigned long long)p->peer_members, p->peer_closed,
                             (long long)(server.unixtime - p->updated));
     }
@@ -8888,6 +8996,11 @@ void replicaofCommand(client *c) {
                 addReplyError(c, "Failed to add upstream endpoint");
                 return;
             }
+            if (server.active_replica && clientIsRReplayPeerLink(c) && c->repl_data->replica_uuid) {
+                mmRepairRequestAdd(objectGetVal(c->argv[1]), port, c->repl_data->replica_uuid);
+                addReply(c, shared.ok);
+                return;
+            }
 
             if (server.primary_host == NULL) {
                 replicationSetPrimary(objectGetVal(c->argv[1]), port, 0, true);
@@ -9609,6 +9722,7 @@ void replicationCron(void) {
     replicationMVCCTombstoneCron();
     upstreamRuntimeUpdateReplicatesFromUs();
     mmOriginProgressCron();
+    mmRepairCron();
     upstreamRuntimeSendClockHeartbeats();
 
     /* Non blocking connection timeout? */

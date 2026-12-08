@@ -1644,6 +1644,8 @@ typedef struct valkeyUpstreamRuntime {
     sds peer_origin_id;               /* Origin ID of this upstream, from its reply to REPLCONF mm-clock. */
     int mm_clock_unsupported;         /* 1 if this upstream replied with an error to REPLCONF mm-clock. Reset on each new link. */
     unsigned long long mm_clock_sent; /* Total REPLCONF mm-clock heartbeats sent to this upstream. */
+    int repair_pending;               /* 1 after a sync request for lost frames, until this upstream is an online replica of this node. */
+    time_t repair_requested_at;       /* Time of the first sync request for lost frames. */
     list *replay_pending_frames; /* Pending outbound replay frames awaiting ACK on peer-forward links. */
 } valkeyUpstreamRuntime;
 

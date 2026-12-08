@@ -1508,10 +1508,12 @@ int rdbSaveInfoAuxFields(rio *rdb, int rdbflags, rdbSaveInfo *rsi) {
                 if (runtime == NULL || runtime->host == NULL) continue;
 
                 sds auxkey = sdscatprintf(sdsempty(), "repl-runtime-%lu", runtime_id);
-                sds auxval = sdscatprintf(sdsempty(), "%s|%d|%llu|%llu|%llu|%llu|%llu",
+                int repair_flags = (runtime->replay_fullsync_required ? 1 : 0) | (runtime->repair_pending ? 2 : 0);
+                sds auxval = sdscatprintf(sdsempty(), "%s|%d|%llu|%llu|%llu|%llu|%llu|%d",
                                           runtime->host, runtime->port,
                                           runtime->replay_last_sent_id, runtime->replay_last_acked_id,
-                                          runtime->replay_tx_frames, runtime->replay_rx_frames, runtime->replay_ack_frames);
+                                          runtime->replay_tx_frames, runtime->replay_rx_frames, runtime->replay_ack_frames,
+                                          repair_flags);
                 int rc = rdbSaveAuxField(rdb, auxkey, sdslen(auxkey), auxval, sdslen(auxval));
                 sdsfree(auxkey);
                 sdsfree(auxval);

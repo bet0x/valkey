@@ -282,3 +282,133 @@ start_server {overrides {save {}}} {
 }
 }
 }
+
+# Return the master_N line of node r for the upstream host:port.
+proc mm_upstream_line {r host port} {
+    foreach line [split [$r info replication] "\r\n"] {
+        if {[string match "master_*:host=$host,port=$port,*" $line]} {return $line}
+    }
+    return {}
+}
+
+proc mm_upstream_line_field {r host port field} {
+    if {![regexp "$field=(\[^,\r\n\]+)" [mm_upstream_line $r $host $port] -> value]} {return {}}
+    return $value
+}
+
+start_server {tags {"repl external:skip"}} {
+start_server {overrides {save {}}} {
+start_server {overrides {save {}}} {
+    set nodeA [srv -2 client]
+    set nodeA_host [srv -2 host]
+    set nodeA_port [srv -2 port]
+    set nodeB [srv -1 client]
+    set nodeB_host [srv -1 host]
+    set nodeB_port [srv -1 port]
+    set nodeC [srv 0 client]
+    set nodeC_host [srv 0 host]
+    set nodeC_port [srv 0 port]
+
+    foreach n [list $nodeA $nodeB $nodeC] {
+        $n config set active-replica yes
+        $n config set multi-master yes
+        $n config set multi-master-no-forward yes
+        $n config set replica-read-only no
+        $n config set repl-diskless-sync-delay 0
+    }
+
+    test {MM repair: setup of a mesh where A gets to C only on its forward link (C has only B as upstream)} {
+        $nodeA replicaof add $nodeB_host $nodeB_port
+        $nodeA replicaof add $nodeC_host $nodeC_port
+        wait_for_condition 100 100 {
+            [status $nodeA master_link_status] eq {up}
+        } else {
+            fail "A did not connect"
+        }
+        foreach {n h p} [list $nodeB $nodeA_host $nodeA_port $nodeB $nodeC_host $nodeC_port $nodeC $nodeB_host $nodeB_port] {
+            $n replicaof add $h $p
+        }
+        wait_for_condition 100 100 {
+            [status $nodeB master_link_status] eq {up} && [status $nodeC master_link_status] eq {up} &&
+            [status $nodeC master_port] == $nodeB_port
+        } else {
+            fail "the mesh did not connect"
+        }
+        $nodeA set mm:repair:before v
+        wait_for_condition 100 50 {
+            [$nodeC get mm:repair:before] eq {v}
+        } else {
+            fail "the write of A did not get to C"
+        }
+    }
+
+    test {MM repair: lost frames get to the peer with a sync, also after a restart of the sender} {
+        $nodeA config set rreplay-pending-max-entries 5
+        $nodeA config rewrite
+        $nodeC config set requirepass mmtestpass
+        $nodeC client kill type normal skipme yes
+        wait_for_condition 50 100 {
+            [mm_upstream_line_field $nodeA $nodeC_host $nodeC_port state] ne {up}
+        } else {
+            fail "the forward link of A to C did not stop"
+        }
+        for {set i 1} {$i <= 20} {incr i} {
+            $nodeA set "mm:repair:$i" "v$i"
+        }
+        wait_for_condition 50 100 {
+            [mm_upstream_line_field $nodeA $nodeC_host $nodeC_port replay_fullsync_required] == 1
+        } else {
+            fail "A did not see the overflow: [mm_upstream_line $nodeA $nodeC_host $nodeC_port]"
+        }
+        assert_equal {} [$nodeC get mm:repair:20]
+
+        $nodeA save
+        restart_server -2 true false
+        set nodeA [srv -2 client]
+        wait_for_condition 100 100 {
+            [mm_upstream_line_field $nodeA $nodeC_host $nodeC_port replay_fullsync_required] == 1 ||
+            [mm_upstream_line_field $nodeA $nodeC_host $nodeC_port repair_pending] == 1
+        } else {
+            fail "the repair state was not kept after the restart: [mm_upstream_line $nodeA $nodeC_host $nodeC_port]"
+        }
+        after 2500
+        assert_equal 1 [mm_upstream_line_field $nodeA $nodeC_host $nodeC_port repair_pending]
+        assert_equal {} [$nodeC get mm:repair:20]
+
+        set idA [mm_origin_id $nodeA]
+        $nodeA config set requirepass mmtestpassA
+        $nodeC config set requirepass ""
+        wait_for_condition 100 100 {
+            [status $nodeC mm_repair_queue] == 1 && [dict get [mm_progress $nodeC $idA] gap] == 1
+        } else {
+            fail "C did not queue the repair: [mm_progress $nodeC $idA]"
+        }
+        assert_equal 0 [status $nodeC mm_origin_closed]
+        assert_equal 0 [status $nodeC mm_mesh_closed]
+        assert_equal 1 [mm_upstream_line_field $nodeA $nodeC_host $nodeC_port repair_pending]
+        set frozen [dict get [mm_progress $nodeC $idA] clock]
+        $nodeA set mm:repair:during v
+        after 1500
+        assert_equal $frozen [dict get [mm_progress $nodeC $idA] clock]
+        assert_equal {} [$nodeC get mm:repair:20]
+        $nodeA config set requirepass ""
+        wait_for_condition 200 100 {
+            [$nodeC get mm:repair:1] eq {v1} && [$nodeC get mm:repair:20] eq {v20}
+        } else {
+            fail "C did not get the lost frames"
+        }
+        wait_for_condition 100 100 {
+            [status $nodeC mm_repair_queue] == 0 &&
+            [mm_upstream_line_field $nodeA $nodeC_host $nodeC_port repair_pending] == 0
+        } else {
+            fail "the repair did not complete: [mm_upstream_line $nodeA $nodeC_host $nodeC_port]"
+        }
+        assert_equal 0 [dict get [mm_progress $nodeC $idA] gap]
+        assert_equal {v} [$nodeC get mm:repair:during]
+        verify_log_message 0 "*lost frames for this node. A sync from it is queued*" 0
+        verify_log_message 0 "*Sync from peer*completed*" 0
+        assert_equal $nodeA_port [status $nodeC master_port]
+    }
+}
+}
+}
