@@ -110,6 +110,47 @@ start_server {overrides {save {}}} {
         assert_morethan [dict get [mm_progress $nodeB $idA] peer_min] 0
     }
 
+    test {MM progress: GC by progress removes a tombstone with mvcc-tombstone-max-age 0} {
+        foreach n [list $nodeA $nodeB] {$n config set mvcc-tombstone-max-age 0}
+        set countA [status $nodeA mvcc_key_clock_entries]
+        set countB [status $nodeB mvcc_key_clock_entries]
+        $nodeA set mm:progress:gone v
+        $nodeA del mm:progress:gone
+        wait_for_condition 50 100 {
+            [status $nodeB mvcc_key_clock_entries] == $countB + 1
+        } else {
+            fail "the DEL did not get to B"
+        }
+        wait_for_condition 100 100 {
+            [status $nodeA mvcc_key_clock_entries] == $countA &&
+            [status $nodeB mvcc_key_clock_entries] == $countB
+        } else {
+            fail "the tombstone was not removed: [status $nodeA mvcc_gc_progress_clock] [$nodeA info replication]"
+        }
+        assert_morethan [status $nodeA mvcc_gc_progress_clock] 0
+        assert_morethan [status $nodeB mvcc_gc_progress_clock] 0
+    }
+
+    test {MM progress: a tombstone stays while a peer is paused} {
+        set countA [status $nodeA mvcc_key_clock_entries]
+        set pidB [srv -1 pid]
+        pause_process $pidB
+        after 1100
+        set del_clock [status $nodeA mvcc_gc_progress_clock]
+        $nodeA set mm:progress:paused v
+        $nodeA del mm:progress:paused
+        after 3000
+        assert_equal [expr {$countA + 1}] [status $nodeA mvcc_key_clock_entries]
+        assert_equal $del_clock [status $nodeA mvcc_gc_progress_clock]
+        resume_process $pidB
+        wait_for_condition 100 100 {
+            [status $nodeA mvcc_key_clock_entries] == $countA
+        } else {
+            fail "the tombstone was not removed after the peer came back"
+        }
+        foreach n [list $nodeA $nodeB] {$n config set mvcc-tombstone-max-age 86400}
+    }
+
     test {MM progress: frames that arrive by relay make an entry that is not direct} {
         $nodeC replicaof add $nodeB_host $nodeB_port
         wait_for_condition 100 100 {
@@ -128,6 +169,7 @@ start_server {overrides {save {}}} {
         assert_equal 1 [dict get [mm_progress $nodeB $idC] direct]
         assert {[status $nodeC mm_origin_members] ne [status $nodeB mm_origin_members]}
         assert_equal 0 [status $nodeC mm_origin_closed]
+        assert_equal 0 [status $nodeC mvcc_gc_progress_clock]
         wait_for_condition 50 100 {
             [dict get [mm_progress $nodeB $idC] peer_closed] == 0
         } else {
@@ -157,6 +199,18 @@ start_server {overrides {save {}}} {
         } else {
             fail "heartbeats did not start again on the new link"
         }
+    }
+
+    test {MM progress: REPLICAOF REMOVE forgets the progress of the upstream} {
+        $nodeB replicaof remove $nodeA_host $nodeA_port
+        $nodeA replicaof remove $nodeB_host $nodeB_port
+        wait_for_condition 50 100 {
+            [dict size [mm_progress $nodeA $idB]] == 0
+        } else {
+            fail "A did not forget the progress of B"
+        }
+        after 1500
+        assert_equal 0 [dict size [mm_progress $nodeA $idB]]
     }
 }
 }

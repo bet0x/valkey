@@ -498,6 +498,7 @@ static void disconnectUpstreamForwardingLink(valkeyUpstreamRuntime *runtime, int
 static void freeUpstreamRuntimeEntry(valkeyUpstreamRuntime *runtime) {
     if (runtime == NULL) return;
     disconnectUpstreamForwardingLink(runtime, 1);
+    if (runtime->peer_origin_id) dictDelete(server.mm_origin_progress, runtime->peer_origin_id);
     sdsfree(runtime->peer_origin_id);
     if (runtime->replay_pending_frames) {
         listRelease(runtime->replay_pending_frames);
@@ -1623,6 +1624,30 @@ static int mmOriginProgressLocalClosed(void) {
     return closed;
 }
 
+/* Clock up to which each node of the mesh applied all frames of each origin (GC by progress). 0 if it is not known:
+ * - this node is not closed (mmOriginProgressLocalClosed()), or has no direct origin
+ * - a direct origin sends no heartbeat (an old version), is not closed, or sees other members than this node
+ * Each direct origin also reports its own minimum, so no node can bring an older value back in a full sync. */
+static uint64_t mmOriginProgressSafeClock(void) {
+    if (!server.active_replica || !server.multi_master || dictSize(server.mm_origin_progress) == 0) return 0;
+    if (!mmOriginProgressLocalClosed()) return 0;
+    uint64_t members = mmOriginProgressMembers();
+    uint64_t safe = UINT64_MAX;
+    dictIterator *di = dictGetIterator(server.mm_origin_progress);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        mmOriginProgress *p = dictGetVal(de);
+        if (!p->heartbeat || !p->peer_closed || p->peer_members != members || p->peer_min == 0) {
+            safe = 0;
+            break;
+        }
+        if (p->clock < safe) safe = p->clock;
+        if (p->peer_min < safe) safe = p->peer_min;
+    }
+    dictReleaseIterator(di);
+    return safe == UINT64_MAX ? 0 : safe;
+}
+
 /* REPLCONF mm-clock <clock>:<min>:<members>:<closed> on the forward link of an origin:
  * - clock: the origin sent all its frames up to this clock before the heartbeat, and its next frames have a higher clock
  * - min: mmOriginProgressLocalMin() of the origin
@@ -2537,16 +2562,25 @@ static unsigned long mvccGcScanStep(dict *d, unsigned long cursor, dictScanFunct
     return cursor;
 }
 
-/* Remove MVCC state that is older than mvcc-tombstone-max-age seconds, a part on each call:
+/* Remove old MVCC state, a part on each call:
  * - the clock of a key that does not exist (the tombstone of a DEL or an expire)
  * - the element clocks of a key: the reset clock gets the newest removed clock, so older element writes are still rejected
- * A frame that arrives later than this age after its write can then change data that a newer write deleted. */
+ * The cutoff is the higher of:
+ * - the progress clock (mmOriginProgressSafeClock()): no frame with an older clock can arrive, so this is always safe
+ * - now - mvcc-tombstone-max-age: a frame that arrives later than this age after its write can change data that a newer write deleted */
 void replicationMVCCTombstoneCron(void) {
-    if (!server.active_replica || !server.multi_master || server.mvcc_tombstone_max_age <= 0) return;
+    if (!server.active_replica || !server.multi_master) {
+        server.mvcc_gc_progress_clock = 0;
+        return;
+    }
     static unsigned long clock_cursor = 0, elems_cursor = 0;
     long long now = ustime();
-    if (server.mvcc_tombstone_max_age >= now / 1000000) return;
-    uint64_t cutoff = (uint64_t)(now - server.mvcc_tombstone_max_age * 1000000);
+    uint64_t cutoff = 0;
+    if (server.mvcc_tombstone_max_age > 0 && server.mvcc_tombstone_max_age < now / 1000000)
+        cutoff = (uint64_t)(now - server.mvcc_tombstone_max_age * 1000000);
+    server.mvcc_gc_progress_clock = mmOriginProgressSafeClock();
+    if (server.mvcc_gc_progress_clock > cutoff) cutoff = server.mvcc_gc_progress_clock;
+    if (cutoff == 0) return;
     if (server.mvcc_key_clock)
         clock_cursor = mvccGcScanStep(server.mvcc_key_clock, clock_cursor, mvccGcKeyClockScan, cutoff, server.mvcc_key_tie_break, server.mvcc_key_elems);
     if (server.mvcc_key_elems)
