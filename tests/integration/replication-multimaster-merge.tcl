@@ -242,3 +242,57 @@ start_server {overrides {save {}}} {
     }
 }
 }
+
+start_server {tags {"repl external:skip"} overrides {save {} forkless-infrastructure-enabled yes forkless-policy prefer-forkless}} {
+    test {MM merge: with multi-master a save is fork-based, also with forkless-policy prefer-forkless} {
+        r set mm:forkless:a 1
+        r bgsave
+        waitForBgsave r
+        assert_equal forkless [s rdb_last_bgsave_type]
+
+        r config set active-replica yes
+        r config set multi-master yes
+        r set mm:forkless:b 1
+        r bgsave
+        waitForBgsave r
+        assert_equal fork [s rdb_last_bgsave_type]
+        verify_log_message 0 "*multi-master needs a fork-based save*" 0
+    }
+}
+
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no appendonly yes aof-use-rdb-preamble yes repl-diskless-load disabled}} {
+    set primary [srv -1 client]
+    set primary_host [srv -1 host]
+    set primary_port [srv -1 port]
+    set replica [srv 0 client]
+
+    test {MM merge: after a disk-based sync with merge, the AOF has the merged data, not an old local RDB file} {
+        $primary set mm:aof:primary p
+        $replica set mm:aof:local l
+        $replica save
+        wait_for_condition 100 100 {
+            [s 0 aof_rewrite_in_progress] == 0 && [s 0 aof_rewrite_scheduled] == 0
+        } else {
+            fail "the first AOF rewrite of the replica did not finish"
+        }
+
+        $replica replicaof $primary_host $primary_port
+        wait_for_condition 100 100 {
+            [s 0 master_link_status] eq {up} && [$replica get mm:aof:primary] eq {p}
+        } else {
+            fail "the replica did not sync from the primary"
+        }
+        assert_equal l [$replica get mm:aof:local]
+        wait_for_condition 100 100 {
+            [s 0 aof_rewrite_in_progress] == 0 && [s 0 aof_rewrite_scheduled] == 0
+        } else {
+            fail "the AOF rewrite after the sync did not finish"
+        }
+
+        $replica debug loadaof
+        assert_equal p [$replica get mm:aof:primary]
+        assert_equal l [$replica get mm:aof:local]
+    }
+}
+}
