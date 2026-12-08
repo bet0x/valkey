@@ -621,6 +621,7 @@ typedef enum {
 #define PROPAGATE_NONE 0
 #define PROPAGATE_AOF 1
 #define PROPAGATE_REPL 2
+#define PROPAGATE_MM_LOCAL 4 /* Multi-master: only to the replication stream of this node, as is (not to the peers, no RREPLAY). */
 
 /* Actions pause types */
 #define PAUSE_ACTION_CLIENT_WRITE (1 << 0)
@@ -3268,6 +3269,8 @@ ssize_t syncReadLine(int fd, char *ptr, ssize_t size, long long timeout);
 /* Replication */
 int prepareReplicasToWrite(void);
 void replicationFeedReplicas(int dictid, robj **argv, int argc);
+void replicationFeedReplicasMMLocal(int dictid, robj **argv, int argc);
+int replicationMMPrimaryImplicitDelete(client *c);
 void replicationFeedPrimaryWithRReplay(int dictid, robj **argv, int argc);
 void replicationRReplayBatchBegin(void);
 void replicationRReplayBatchEnd(void);

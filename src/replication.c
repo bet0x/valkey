@@ -387,6 +387,30 @@ static void upstreamRuntimeUpdateReplicatesFromUs(void) {
     }
 }
 
+/* Multi-master: a DEL, UNLINK or HDEL that is not in an RREPLAY frame on the primary link is an expire or eviction
+ * delete of the primary (PROPAGATE_MM_LOCAL). This node expires keys and fields itself and evicts for its own memory:
+ * - delete only the keys and fields that are expired here (as a local expire, with its own propagation)
+ * - do not apply the command and do not proxy it to the replicas of this node
+ * Return 1 if the command was handled here. */
+int replicationMMPrimaryImplicitDelete(client *c) {
+    if (!server.active_replica || !server.multi_master || !c->flag.primary || server.rreplay_exec_depth != 0) return 0;
+    if (c->cmd == NULL || (c->cmd->proc != delCommand && c->cmd->proc != unlinkCommand && c->cmd->proc != hdelCommand)) return 0;
+    mstime_t now = commandTimeSnapshot();
+    if (c->cmd->proc == hdelCommand) {
+        robj *o = dbFind(c->db, objectGetVal(c->argv[1]));
+        if (o && o->type == OBJ_HASH)
+            dbReclaimExpiredFields(o, c->db, now, ULONG_MAX, getKVStoreIndexForKey(objectGetVal(c->argv[1])));
+    } else {
+        for (int j = 1; j < c->argc; j++) {
+            long long when = getExpire(c->db, c->argv[j]);
+            if (when != -1 && when <= now) deleteExpiredKeyAndPropagate(c->db, c->argv[j]);
+        }
+    }
+    postExecutionUnitOperations();
+    c->flag.skip_repl_stream_propagation = 1;
+    return 1;
+}
+
 /* Return 1 when client writes must be rejected: the replay queue of the current primary is full (MM only).
  * A primary that also replicates from this node gets the writes with PSYNC or with a full sync with merge, so the node does not reject. */
 int replicationPrimaryReplayQueueIsFull(void) {
@@ -4189,6 +4213,15 @@ void feedReplicationBuffer(char *s, size_t len) {
  * received by our clients in order to create the replication stream.
  * Instead if the instance is a replica and has sub-replicas attached, we use
  * replicationFeedStreamFromPrimaryStream() */
+static int mm_feed_local = 0;
+
+/* Multi-master: feed a command, as is, only to the replication stream of this node (PROPAGATE_MM_LOCAL). */
+void replicationFeedReplicasMMLocal(int dictid, robj **argv, int argc) {
+    mm_feed_local = 1;
+    replicationFeedReplicas(dictid, argv, argc);
+    mm_feed_local = 0;
+}
+
 void replicationFeedReplicas(int dictid, robj **argv, int argc) {
     int j, len;
 
@@ -4203,7 +4236,7 @@ void replicationFeedReplicas(int dictid, robj **argv, int argc) {
      * primary replication history and has the same backlog and offsets). */
     int is_rreplay = (argc > 0 && argv != NULL && argv[0] != NULL && !strcasecmp(objectGetVal(argv[0]), "RREPLAY"));
     int is_ping = (argc == 1 && argv != NULL && argv[0] != NULL && !strcasecmp(objectGetVal(argv[0]), "PING"));
-    int mm_allowed = (server.active_replica && server.multi_master && (is_rreplay || is_ping));
+    int mm_allowed = (server.active_replica && server.multi_master && (is_rreplay || is_ping || mm_feed_local));
     if (server.primary_host != NULL && !mm_allowed) {
         return;
     }

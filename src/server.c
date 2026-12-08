@@ -3612,6 +3612,9 @@ static int shouldPropagate(int target) {
         if (clusterIsAnySlotExporting()) return 1;
         if (server.primary_host == NULL && (server.repl_backlog || listLength(server.replicas) != 0)) return 1;
     }
+    if ((target & PROPAGATE_MM_LOCAL) && server.active_replica && server.multi_master &&
+        (server.repl_backlog || listLength(server.replicas) != 0))
+        return 1;
 
     return 0;
 }
@@ -3674,8 +3677,12 @@ static void propagateNow(int dbid, robj **argv, int argc, int target, int slot) 
     int propagate_to_slot_migration = target & PROPAGATE_REPL && clusterIsAnySlotExporting();
     int propagate_to_primary = shouldForwardToPrimaryViaRReplay(target);
 
+    int propagate_mm_local = (target & PROPAGATE_MM_LOCAL) && server.active_replica && server.multi_master &&
+                             (server.repl_backlog || listLength(server.replicas) != 0);
+
     if (propagate_to_aof) feedAppendOnlyFile(dbid, argv, argc);
     if (propagate_to_repl && !propagate_to_primary) replicationFeedReplicas(dbid, argv, argc);
+    if (propagate_mm_local) replicationFeedReplicasMMLocal(dbid, argv, argc);
     if (propagate_to_slot_migration) clusterFeedSlotExportJobs(dbid, argv, argc, slot);
     if (propagate_to_primary) replicationFeedPrimaryWithRReplay(dbid, argv, argc);
 }
@@ -3780,7 +3787,7 @@ static void propagatePendingCommands(void) {
     }
 
     int multi_target = 0;
-    for (j = 0; j < server.also_propagate.numops; j++) multi_target |= server.also_propagate.ops[j].target;
+    for (j = 0; j < server.also_propagate.numops; j++) multi_target |= server.also_propagate.ops[j].target & ~PROPAGATE_MM_LOCAL;
     int rreplay_batch = transaction && server.active_replica && server.multi_master;
 
     if (transaction) {
@@ -4633,6 +4640,8 @@ int processCommand(client *c) {
         blockPostponeClient(c);
         return C_OK;
     }
+
+    if (replicationMMPrimaryImplicitDelete(c)) return C_OK;
 
     /* Exec the command */
     if (c->flag.multi && c->cmd->proc != execCommand && c->cmd->proc != discardCommand &&
