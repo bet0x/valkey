@@ -46,6 +46,7 @@ start_server {overrides {save {}}} {
         } else {
             fail "chain did not reconverge after long-run writes"
         }
+        wait_for_digest_match [list $nodeA $nodeB $nodeC]
     }
 
     test {3-node dedupe-window pressure stays bounded} {
@@ -71,6 +72,7 @@ start_server {overrides {save {}}} {
         assert {$dc <= 10000}
         set dmax [expr {max($da, max($db, $dc))}]
         assert {$dmax >= 2000}
+        wait_for_digest_match [list $nodeA $nodeB $nodeC]
     }
 }
 }

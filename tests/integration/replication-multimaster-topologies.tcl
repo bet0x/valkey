@@ -159,6 +159,7 @@ start_server {overrides {save {}}} {
         assert {[s -2 active_upstream_runtime_links] >= 1}
         assert {[s -1 active_upstream_runtime_links] >= 1}
         assert {[s 0 active_upstream_runtime_links] >= 1}
+        wait_for_digest_match [list $nodeA $nodeB $nodeC] 300 100
     }
 
     test {3-node queued replay drains after peer reconnect} {
@@ -239,6 +240,7 @@ start_server {overrides {save {}}} {
         } else {
             fail "nodeA pending replay queue did not drain after reconnect"
         }
+        wait_for_digest_match [list $nodeA $nodeB $nodeC]
     }
 
     test {3-node peer full sync after pending queue overflow} {
@@ -307,6 +309,7 @@ start_server {overrides {save {}}} {
         } else {
             fail "nodeC did not recover full dataset after overflow-triggered full sync"
         }
+        wait_for_digest_match [list $nodeA $nodeB $nodeC]
     }
 
     foreach mesh_size {2 3} {
@@ -353,6 +356,7 @@ start_server {overrides {save {}}} {
                 }
             }
 
+            wait_for_digest_match [lrange $nodes 0 [expr {$mesh_size - 1}]]
             after 1000
             set before {}
             for {set i 0} {$i < $mesh_size} {incr i} {
@@ -431,6 +435,7 @@ start_server {overrides {save {}}} {
             fail "a write after the cap event did not get to nodeC"
         }
         $nodeA config set rreplay-pending-max-entries 50000
+        wait_for_digest_match [list $nodeA $nodeB $nodeC]
     }
 
     test {3-node frames without ACK are sent again after the forward link stops} {
@@ -464,6 +469,7 @@ start_server {overrides {save {}}} {
             fail "a write after the reconnect did not get to nodeC"
         }
         assert_equal 0 [status $nodeA upstream_runtime_replay_pending_dropped]
+        wait_for_digest_match [list $nodeA $nodeB $nodeC]
     }
 
 }

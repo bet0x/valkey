@@ -187,6 +187,7 @@ start_server {overrides {save {}}} {
             fail "primary queue was not sent after the link came back"
         }
         $writer config set rreplay-pending-max-entries 50000
+        wait_for_digest_match [list $writer $p1]
     }
 }
 }

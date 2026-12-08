@@ -32,11 +32,6 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
             after 15
         }
 
-        wait_for_condition 200 100 {
-            ([$R(0) debug digest] eq [$R(1) debug digest]) &&
-            ([$R(1) debug digest] eq [$R(2) debug digest])
-        } else {
-            fail "dataset diverged after churn"
-        }
+        wait_for_digest_match [list $R(0) $R(1) $R(2)] 200 100
     }
 }}}

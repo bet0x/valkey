@@ -197,7 +197,7 @@ start_server {overrides {save {}}} {
         assert_equal $full_b [status $nodeB sync_full]
         assert_equal {up} [status $nodeA master_link_status]
         assert_equal {up} [status $nodeB master_link_status]
-        assert_equal [$nodeA debug digest] [$nodeB debug digest]
+        wait_for_digest_match [list $nodeA $nodeB]
         assert {[status $nodeA master_replid] ne [status $nodeB master_replid]}
     }
 }

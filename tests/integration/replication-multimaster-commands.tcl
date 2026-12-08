@@ -327,6 +327,10 @@ start_server {overrides {save {}}} {
     test {MM command: SWAPDB is rejected with an error} {
         assert_error {MMNOREPL*} {$nodeA swapdb 9 10}
     }
+
+    test {MM command: the two nodes have the same data} {
+        wait_for_digest_match [list $nodeA $nodeB]
+    }
 }
 }
 

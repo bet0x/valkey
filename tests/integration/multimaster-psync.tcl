@@ -40,6 +40,7 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
             } else {
                 fail "replica did not recover expected dataset after restart"
             }
+            wait_for_digest_match [list $a $b]
         }
     }
 }

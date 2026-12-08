@@ -188,6 +188,10 @@ start_server {tags {"repl external:skip"}} {
             assert {[s -1 mvcc_rdb_clock_entries_dropped_last_save] >= 0}
         }
 
+        test {RREPLAY: the two nodes have the same data} {
+            wait_for_digest_match [list $node0 $node1]
+        }
+
         test {RDB persists RREPLAY dedupe metadata} {
             set dedupe_before [s -1 rreplay_dedupe_entries]
             assert {$dedupe_before >= 1}

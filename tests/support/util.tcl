@@ -968,6 +968,47 @@ proc debug_digest {{level 0}} {
     r $level debug digest
 }
 
+# Wait until all the given clients have the same DEBUG DIGEST (the full dataset, all databases).
+# On a timeout, fail with the dbsize and digest of each client, and up to 10 keys of the selected database
+# with a different value or TTL than on the first client.
+proc wait_for_digest_match {clients {maxtries 100} {delay 100}} {
+    if {[lsearch $::denytags "needs:debug"] >= 0 || $::ignoredigest} return
+    set first [lindex $clients 0]
+    for {set try 0} {$try < $maxtries} {incr try} {
+        set ref [$first debug digest]
+        set same 1
+        foreach c [lrange $clients 1 end] {
+            if {[$c debug digest] ne $ref} {
+                set same 0
+                break
+            }
+        }
+        if {$same} return
+        after $delay
+    }
+    set report {}
+    set keys {}
+    set i 0
+    foreach c $clients {
+        lappend report "client $i: dbsize [$c dbsize] digest [$c debug digest]"
+        foreach k [$c keys *] {dict set keys $k 1}
+        incr i
+    }
+    set diff {}
+    foreach k [dict keys $keys] {
+        set ref_val [$first debug digest-value $k]
+        set ref_ttl [$first pexpiretime $k]
+        foreach c [lrange $clients 1 end] {
+            if {[$c debug digest-value $k] ne $ref_val || [$c pexpiretime $k] ne $ref_ttl} {
+                lappend diff $k
+                break
+            }
+        }
+        if {[llength $diff] >= 10} break
+    }
+    fail "the datasets did not converge: [join $report {; }]; keys that differ: $diff"
+}
+
 proc main_hash_table_size {{level 0}} {
     set dbnum [expr {$::singledb ? 0 : 9}]
     append re \

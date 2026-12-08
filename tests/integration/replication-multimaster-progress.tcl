@@ -278,6 +278,7 @@ start_server {overrides {save {}}} {
             fail "the tombstone was not removed in the 3-node mesh"
         }
         foreach n $nodes {$n config set mvcc-tombstone-max-age 86400}
+        wait_for_digest_match $nodes
     }
 }
 }
@@ -411,6 +412,7 @@ start_server {overrides {save {}}} {
         assert_equal $nodeA_port [status $nodeC master_port]
         assert_equal $nodeA_host [status $nodeC master_host]
         assert_equal 0 [string match {*host=0.0.0.0*} [$nodeC info replication]]
+        wait_for_digest_match [list $nodeA $nodeB $nodeC]
     }
 }
 }
@@ -500,11 +502,7 @@ start_server {overrides {save {}}} {
             assert_equal "v$i" [$nodeC get "mm:crash:$i"]
         }
         verify_log_message -2 "*restart repair completed: all upstreams merged from this node*" 0
-        wait_for_condition 100 100 {
-            [$nodeA debug digest] eq [$nodeB debug digest] && [$nodeA debug digest] eq [$nodeC debug digest]
-        } else {
-            fail "the nodes do not have the same data"
-        }
+        wait_for_digest_match [list $nodeA $nodeB $nodeC]
     }
 
     test {MM restart repair: no repair after a shutdown that saves} {
