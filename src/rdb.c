@@ -1313,6 +1313,7 @@ static void mvccPersistHeapSiftDown(mvccPersistEntry *heap, unsigned long size, 
     }
 }
 
+/* Keep the cap newest entries in a min-heap: add the candidate, or replace the oldest entry if the candidate is newer. */
 static void mvccPersistHeapPushOrReplace(mvccPersistEntry *heap, unsigned long *size, unsigned long cap,
                                          mvccPersistEntry candidate) {
     if (heap == NULL || size == NULL || cap == 0) return;
@@ -1322,7 +1323,6 @@ static void mvccPersistHeapPushOrReplace(mvccPersistEntry *heap, unsigned long *
         (*size)++;
         return;
     }
-    /* Replace root only if candidate is newer than the current oldest entry. */
     if (mvccPersistEntryCompare(&candidate, &heap[0]) <= 0) return;
     heap[0] = candidate;
     mvccPersistHeapSiftDown(heap, *size, 0);
@@ -3698,7 +3698,6 @@ int rdbLoadRioWithLoadingCtx(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadin
                     }
                 }
             } else if (!strcasecmp(objectGetVal(auxkey), "mvcc-keys-count")) {
-                /* Size hint only; actual entries are loaded from mvcc-key-N AUX fields. */
             } else if (!strcasecmp(objectGetVal(auxkey), "rreplay-seen-count")) {
                 if (rsi) {
                     long long count = strtoll(objectGetVal(auxval), NULL, 10);

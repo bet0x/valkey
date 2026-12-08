@@ -2037,6 +2037,8 @@ void clearClientConnectionState(client *c) {
     c->flag.no_evict = 0;
 }
 
+/* Free a client. The multi-master upstream runtimes drop their references to it first,
+ * before the replication part of this function can return early. */
 void freeClient(client *c) {
     listNode *ln;
 
@@ -2069,8 +2071,6 @@ void freeClient(client *c) {
         listDelNode(server.clients_to_close, ln);
     }
 
-    /* Clear any multi-master runtime references to this client before
-     * replication-specific disconnection handling can early-return. */
     replicationDetachUpstreamRuntimeClient(c);
 
     /* If it is our primary that's being disconnected we should make sure

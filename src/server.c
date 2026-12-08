@@ -3586,15 +3586,13 @@ bool clientSupportStandAloneRedirect(client *c) {
 }
 
 /* Return 1 if a local write of a multi-master node goes out as an RREPLAY frame, with a clock.
- * This is also true on a node without a primary: its replicas can be peers that need the clock for LWW. */
+ * This is also true on a node without a primary: its replicas can be peers that need the clock for LWW.
+ * Traffic that arrived on a replication link (primary, replica or peer link) is never wrapped again. */
 static int shouldForwardToPrimaryViaRReplay(int target) {
     if (!(target & PROPAGATE_REPL)) return 0;
     if (!server.active_replica || !server.multi_master) return 0;
     if (server.loading) return 0;
     if (server.current_client == NULL) return 0;
-    /* Never re-wrap traffic that already arrived on replication links. In MM
-     * peer-forward mode, RREPLAY frames come from replica links (rreplay-peer),
-     * not only from the primary link. */
     if (server.current_client->flag.primary || server.current_client->flag.replica) return 0;
     if (server.current_client->slot_migration_job) return 0;
     return 1;
@@ -7407,7 +7405,8 @@ int checkForSentinelMode(int argc, char **argv, char *exec_name) {
     return 0;
 }
 
-/* Function called at startup to load RDB or AOF file in memory. */
+/* Function called at startup to load RDB or AOF file in memory.
+ * After an RDB load, the multi-master state in its aux fields is restored (upstreams, runtimes, clocks, dedupe, origin). */
 void loadDataFromDisk(void) {
     long long start = ustime();
     replicationMMOwnReplidAfterLoad(NULL, 0);
@@ -7431,7 +7430,6 @@ void loadDataFromDisk(void) {
         if (rdb_load_ret == RDB_OK) {
             serverLog(LL_NOTICE, "DB loaded from disk: %.3f seconds", (float)(ustime() - start) / 1000000);
 
-            /* Restore multi-master upstream metadata persisted in AUX fields. */
             replicationApplyRdbConfiguredUpstreams(&rsi);
             replicationApplyRdbUpstreamRuntimeState(&rsi);
             replicationApplyRdbMVCCState(&rsi);

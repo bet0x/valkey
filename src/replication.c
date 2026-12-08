@@ -1224,13 +1224,13 @@ static int decodeRdbUpstreamRuntime(sds encoded, sds *host, int *port,
     return C_OK;
 }
 
+/* Restore the upstream list at startup:
+ * - repl-masters.local has priority: after a full sync the RDB file can be the snapshot of a peer, with its upstreams
+ * - an RDB loaded by a full sync does not change the local upstreams (they are relative to the peer)
+ * - if the primary is not valid (none, this node, or not in the list), select one of the upstreams */
 void replicationApplyRdbConfiguredUpstreams(const rdbSaveInfo *rsi) {
     if (server.upstreams == NULL) return;
 
-    /* Prefer node-local upstream state persisted alongside RDB.
-     * A replica full-sync replaces dump.rdb with a peer-generated snapshot;
-     * that snapshot's repl-masters are peer-relative and can collapse the local
-     * endpoint set after restart. */
     if (loadConfiguredUpstreamsState() > 0) {
         int primary_invalid = server.primary_host == NULL ||
                               upstreamEndpointIsSelf(server.primary_host, server.primary_port) ||
@@ -1250,10 +1250,6 @@ void replicationApplyRdbConfiguredUpstreams(const rdbSaveInfo *rsi) {
 
     if (rsi == NULL || rsi->repl_masters_count <= 0 || rsi->repl_masters == NULL) return;
 
-    /* During replica full-sync in multi-master mode, keep the local upstream
-     * endpoint set. Importing repl-masters from a remote peer is topology-
-     * relative and can drop valid local peers (for example when one entry maps
-     * to self on this node). */
     if (server.multi_master && server.primary != NULL) {
         syncUpstreamRuntimeWithConfigured();
         return;
@@ -1276,10 +1272,6 @@ void replicationApplyRdbConfiguredUpstreams(const rdbSaveInfo *rsi) {
         refreshConfiguredUpstreamsFromPrimary();
     }
 
-    /* After restart, persisted multi-master upstream endpoints may exist even
-     * when no legacy primary_host was restored. Pick a deterministic upstream
-     * as current primary so replica role/connect logic and RREPLAY forwarding
-     * are re-activated automatically. */
     int primary_invalid = server.primary_host == NULL ||
                           upstreamEndpointIsSelf(server.primary_host, server.primary_port) ||
                           findConfiguredUpstreamNode(server.primary_host, server.primary_port) == NULL;
@@ -1541,12 +1533,10 @@ static int rreplayDedupKeyIsValid(sds dedup_key) {
     return 1;
 }
 
+/* Add the dedupe keys of the RDB to the keys in memory (do not replace them), so frames seen after the save are not applied again. */
 void replicationApplyRdbRReplaySeen(const rdbSaveInfo *rsi) {
     if (server.rreplay_seen == NULL || server.rreplay_seen_order == NULL) return;
 
-    /* Merge persisted dedupe keys on top of in-memory state instead of
-     * replacing it. During multi-master reconnect/full-sync churn, preserving
-     * recent in-memory keys avoids replay storms of already seen frames. */
     if (rsi == NULL || rsi->rreplay_seen_count <= 0 || rsi->rreplay_seen_entries == NULL) return;
 
     for (int i = 0; i < rsi->rreplay_seen_count; i++) {
@@ -3469,9 +3459,8 @@ static void mvccStampCommandKeys(struct serverCommand *cmd, robj **argv, int arg
     getKeysFreeResult(&result);
 }
 
+/* Return 1 if a SET in a replay frame has a relative TTL (EX or PX). Only absolute TTLs are accepted in replay traffic. */
 static int rreplaySetUsesUnsupportedTtlOptions(robj **argv, int argc) {
-    /* SET key value [EX seconds|PX milliseconds|EXAT unix-sec|PXAT unix-ms|KEEPTTL] ...
-     * For now we reject only relative TTL variants in replay traffic. */
     if (argv == NULL || argc < 4) return 0;
 
     for (int i = 3; i < argc; i++) {
@@ -4345,6 +4334,8 @@ static unsigned long long rreplayParseFrameReplayId(robj **argv, int argc) {
     return (unsigned long long)replay_id_ll;
 }
 
+/* Send a frame to each upstream link except exclude, and queue it for ACK if queue_if_disconnected.
+ * Without upstream runtimes (older state), send it only to the connected primary. Return the number of links that got it. */
 static int fanoutRReplayFrameToUpstreams(const sds frame, unsigned long long replay_id, client *exclude, int queue_if_disconnected) {
     if (frame == NULL) return 0;
 
@@ -4380,8 +4371,6 @@ static int fanoutRReplayFrameToUpstreams(const sds frame, unsigned long long rep
         return sent_count;
     }
 
-    /* Backward compatibility: if runtime scaffolding is not populated, fallback
-     * to legacy single-active upstream forwarding. */
     if (server.primary && server.repl_state == REPL_STATE_CONNECTED && server.primary != exclude) {
         server.primary->flag.primary_force_reply = 1;
         addReplyProto(server.primary, frame, sdslen(frame));
@@ -4786,7 +4775,8 @@ int replicationSetupReplicaForFullResync(client *replica, long long offset) {
  * primary receiving a request for partial resynchronization.
  *
  * On success return C_OK, otherwise C_ERR is returned and we proceed
- * with the usual full resync. */
+ * with the usual full resync.
+ * The requested offset must be at the start of a command in the backlog, else the replica cannot parse the stream. */
 int primaryTryPartialResynchronization(client *c, long long psync_offset) {
     long long psync_len;
     char *primary_replid = objectGetVal(c->argv[1]);
@@ -4845,9 +4835,6 @@ int primaryTryPartialResynchronization(client *c, long long psync_offset) {
         goto need_full_resync;
     }
 
-    /* Partial resync must start at a RESP command boundary. If requested
-     * offset points inside a command frame, sending backlog tail would
-     * desync replica parser immediately. */
     long long backlog_end = server.repl_backlog->offset + server.repl_backlog->histlen;
     if (psync_offset < backlog_end) {
         unsigned char first_byte = 0;
@@ -5579,7 +5566,9 @@ static int rreplayPayloadIsValid(struct serverCommand *payload_cmd, robj **paylo
 
 /* Apply one payload command of an RREPLAY frame with the LWW checks.
  * Return RREPLAY_APPLY_ERR for a bad frame (the caller disconnects the link), RREPLAY_APPLY_STALE if no part of
- * the command is fresh and the frame must not be relayed, or RREPLAY_APPLY_RELAY if the caller relays the frame. */
+ * the command is fresh and the frame must not be relayed, or RREPLAY_APPLY_RELAY if the caller relays the frame.
+ * The payload executes on a fake client (a reply on a replication link disconnects it), at the time of the frame
+ * (mvcc-ts), and is propagated only to the AOF: the caller relays the RREPLAY frame itself. */
 static int rreplayApplyPayload(client *c, struct serverCommand *payload_cmd, robj **payload_argv, int payload_argc,
                                long long dbid, uint64_t mvcc_ts, const char *replay_tie_break) {
     int repair = 0;
@@ -5617,8 +5606,6 @@ static int rreplayApplyPayload(client *c, struct serverCommand *payload_cmd, rob
         return RREPLAY_APPLY_RELAY;
     }
 
-    /* Execute replay payload through a fake client so replication links do
-     * not generate direct command replies (which would disconnect replicas). */
     client *exec_client = createClient(NULL);
     if (exec_client == NULL) {
         serverLog(LL_WARNING, "Invalid RREPLAY from primary: could not allocate execution client");
@@ -5646,8 +5633,6 @@ static int rreplayApplyPayload(client *c, struct serverCommand *payload_cmd, rob
     exec_client->realcmd = payload_cmd;
     exec_client->slot = -1;
 
-    /* Keep AOF propagation behavior, but avoid direct command replication.
-     * The raw RREPLAY frame is forwarded through the replication stream path. */
     mstime_t time_snapshot = server.cmd_time_snapshot;
     if (mvcc_ts > 0) server.cmd_time_snapshot = (mstime_t)(mvcc_ts / 1000);
     server.rreplay_exec_depth++;
@@ -5744,8 +5729,13 @@ static void rreplayAckPeer(client *c, sds origin, long long replay_id) {
  * Internal active-active replay wrapper.
  *
  * Accepted from replication links and from internal multi-master peer links.
- * The command executes the payload command locally and relies on stream
- * forwarding of the original RREPLAY frame for downstream propagation. */
+ * The command executes the payload command locally and relays the original RREPLAY frame itself:
+ * - the wrapper is never propagated by call()
+ * - from the primary link, commandProcessed() proxies the applied stream bytes (not with no-forward)
+ * - from a replica or peer link, the frame is fed to the replicas of this node (not with no-forward)
+ * - a frame of this origin from this boot is dropped (loop stop); one from before a restart is applied with LWW,
+ *   because the RDB can be older than the frame
+ * - a frame without mvcc-ts (older format) is accepted with clock 0 */
 void rreplayCommand(client *c) {
     int from_primary_link = c->flag.primary;
     int from_replica_link = c->flag.replica;
@@ -5757,8 +5747,6 @@ void rreplayCommand(client *c) {
         return;
     }
 
-    /* RREPLAY handles fan-out explicitly below; avoid auto-propagating the
-     * wrapper command again via call() dirty accounting. */
     preventCommandPropagation(c);
 
     if (c->argc < 5) {
@@ -5774,8 +5762,6 @@ void rreplayCommand(client *c) {
         return;
     }
 
-    /* If no-forward is enabled, do not relay this frame to downstream replicas.
-     * For primary links, relaying is done by stream proxying in commandProcessed(). */
     if (server.multi_master_no_forward && from_primary_link) {
         c->flag.skip_repl_stream_propagation = 1;
     }
@@ -5800,8 +5786,6 @@ void rreplayCommand(client *c) {
         mmOriginProgressRelayed(origin_uuid);
     }
 
-    /* Drop own-origin replay to avoid basic loops in multi-master topologies.
-     * A frame of this origin from before a restart is applied with LWW: the RDB can be older than the frame. */
     if (!strcasecmp(origin_uuid, server.mm_origin_id) && replay_id >= server.rreplay_boot_seq) {
         if (from_primary_link) {
             c->flag.skip_repl_stream_propagation = 1;
@@ -5846,7 +5830,6 @@ void rreplayCommand(client *c) {
     }
     struct serverCommand *payload_cmd = lookupCommand(payload_argv, payload_argc);
     if (!payload_cmd && payload_start == 5) {
-        /* Backward compatibility: accept older frame format without mvcc-ts. */
         mvcc_ts = 0;
         payload_start = 4;
         payload_argc = c->argc - payload_start;
@@ -5888,10 +5871,6 @@ void rreplayCommand(client *c) {
     }
 
 relay:
-    /* For commands received from a replica link (peer -> primary path), relay
-     * the original RREPLAY frame to downstream replicas unless no-forward is set.
-     * For primary links (primary -> replica path), commandProcessed() handles
-     * relaying by proxying the already-applied stream bytes. */
     if (!server.multi_master_no_forward && (from_replica_link || from_peer_link)) {
         replicationFeedReplicas(-1, c->argv, c->argc);
         if (mmOriginProgressMeshIsClosed())
@@ -6767,11 +6746,9 @@ void replicaBeforeLoadPrimaryRDB(connection *conn, int use_diskless_load) {
     connSetReadHandler(conn, NULL);
 }
 
+/* Finish a full sync after the RDB of the primary is loaded.
+ * The upstreams of this node and their runtime state are local: they are never taken from the RDB of the primary. */
 void replicaAfterLoadPrimaryRDB(connection *conn, rdbSaveInfo *rsi) {
-    /* The upstream endpoint list and its runtime state are node-local MM
-     * configuration/state. Do not import them from a remote primary RDB
-     * during FULLRESYNC, otherwise peers may inherit each other's upstream
-     * topology (including self-references). */
     syncUpstreamRuntimeWithConfigured();
     if (server.active_replica && server.multi_master)
         replicationMergeRdbMVCCState(rsi);
@@ -8243,6 +8220,7 @@ int syncWithPrimaryHandleReceivePingReplyState(connection *conn) {
     return C_OK;
 }
 
+/* Send the handshake commands to the primary. REPLCONF uuid tells the primary the origin id of this node (multi-master). */
 int syncWithPrimaryHandleSendHandshakeState(connection *conn) {
     sds err;
     /* AUTH with the primary if required. */
@@ -8308,7 +8286,6 @@ int syncWithPrimaryHandleSendHandshakeState(connection *conn) {
     err = sendCommand(conn, "REPLCONF", "version", VALKEY_VERSION, NULL);
     if (err) goto err;
 
-    /* Inform the primary of this replica identity for active-active extensions. */
     err = sendCommand(conn, "REPLCONF", "uuid", server.mm_origin_id, NULL);
     if (err) goto err;
 
@@ -8403,10 +8380,10 @@ int syncWithPrimaryHandleReceiveVersionReplyState(connection *conn) {
     return C_OK;
 }
 
+/* Read the reply to REPLCONF uuid. An error is not critical: an older primary does not know this option. */
 int syncWithPrimaryHandleReceiveUUIDReplyState(connection *conn) {
     sds err = receiveSynchronousResponse(conn);
     if (err == NULL) return C_ERR;
-    /* Ignore the error if any. Old primaries will not understand this option. */
     if (err[0] == '-') {
         serverLog(LL_NOTICE,
                   "(Non critical) Primary does not understand "
@@ -8616,7 +8593,6 @@ void syncWithPrimary(connection *conn) {
         }
         server.repl_state = REPL_STATE_RECEIVE_UUID_REPLY;
         return;
-    /* Receive UUID reply. */
     case REPL_STATE_RECEIVE_UUID_REPLY:
         if (syncWithPrimaryHandleReceiveUUIDReplyState(conn) == C_ERR) {
             syncWithPrimaryHandleError(&conn);
@@ -9182,7 +9158,9 @@ void replicaofCommand(client *c) {
 
 /* ROLE command: provide information about the role of the instance
  * (primary or replica) and additional information related to replication
- * in an easy to process format. */
+ * in an easy to process format.
+ * In multi-master mode, as KeyDB: one upstream gives [active-replica|slave, host, port, state, offset],
+ * more upstreams give an array of these entries. */
 void roleCommand(client *c) {
     if (server.sentinel_mode) {
         sentinelRoleCommand(c);
@@ -9217,9 +9195,6 @@ void roleCommand(client *c) {
         }
         setDeferredArrayLen(c, mbcount, replicas);
     } else {
-        /* KeyDB-compatible ROLE format in multi-master mode:
-         * - one upstream: [active-replica|slave, host, port, state, offset]
-         * - multiple upstreams: array of the above entries. */
         if (server.multi_master && server.upstreams && listLength(server.upstreams) > 0) {
             list *role_upstreams =
                 (server.upstream_runtime && listLength(server.upstream_runtime) > 0) ? server.upstream_runtime : server.upstreams;
