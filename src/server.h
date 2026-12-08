@@ -2212,8 +2212,9 @@ struct valkeyServer {
     dict *mvcc_key_tie_break; /* Deterministic tie-break map. Key: binary(dbid)+key-bytes, Value: zstrdup("<uuid>:<id>"). */
     uint64_t mvcc_clock;  /* Monotonic local logical clock used by replay frames. */
     int rreplay_exec_depth;        /* > 0 while the payload of an RREPLAY frame executes. */
-    uint64_t *mvcc_db_flush_clock;
-    dict *mvcc_key_elems;          /* Element clocks of hashes, sets and sorted sets, for LWW for each element. */ /* For each DB: clock of the last FLUSHDB/FLUSHALL. A key is never older than this clock. */
+    uint64_t *mvcc_db_flush_clock; /* For each DB: clock of the last FLUSHDB/FLUSHALL. A key is never older than this clock. */
+    dict *mvcc_key_elems;          /* Element clocks of hashes, sets and sorted sets, and the reset clock of lists and streams. */
+    unsigned long long mvcc_sequence_repairs; /* Full values of lists and streams sent after a concurrent write. */
     long long mvcc_rdb_clock_max_entries; /* Configurable cap for persisted MVCC key clocks in RDB AUX. */
     long long mvcc_tombstone_max_age;     /* Seconds. MVCC clocks of deleted keys and elements older than this are removed. 0: never. */
     unsigned long long mvcc_rdb_clock_entries_dropped_last_save; /* Last RDB save: valid MVCC entries omitted by cap. */
@@ -3651,6 +3652,7 @@ char *hashTypeCurrentFromHashTable(hashTypeIterator *hi, int what, size_t *len);
 sds hashTypeCurrentObjectNewSds(hashTypeIterator *hi, int what);
 robj *hashTypeLookupWriteOrCreate(client *c, robj *key);
 int hashTypeGetValue(robj *o, sds field, unsigned char **vstr, unsigned int *vlen, long long *vll, long long *expiry);
+void createDumpPayload(rio *payload, robj *o, robj *key, int dbid);
 robj *hashTypeGetValueObject(robj *o, sds field);
 int hashTypeSet(robj *o, sds field, sds value, long long expiry, int flags, bool *expired_overwritten);
 robj *hashTypeDup(robj *o);

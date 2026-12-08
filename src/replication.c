@@ -1327,6 +1327,8 @@ void replicationApplyRdbUpstreamRuntimeState(const rdbSaveInfo *rsi) {
 }
 
 static void mvccLoadRdbElemsAndFlush(const rdbSaveInfo *rsi, int merge);
+static int mvccIsSequenceObject(robj *o);
+static void mvccRepairSequenceKey(int dbid, robj *keyobj);
 static void mvccMergePendingCollections(const rdbSaveInfo *rsi);
 static int mvccMergeCollectionAtTombstone(int dbid, robj *keyobj, const rdbSaveInfo *rsi, sds mvcc_key, uint64_t ts);
 static void mvccFreePeerKeyElems(void);
@@ -2089,6 +2091,10 @@ static void mvccApplyOldKeyDelete(int dbid, robj *keyobj, uint64_t ts, const cha
     if (e == NULL || !mvccClockIsNewer(ts, tie_break, &e->reset)) return;
     serverDb *db = server.db[dbid];
     robj *o = lookupKeyReadWithFlags(db, keyobj, LOOKUP_NOEFFECTS);
+    if (mvccIsSequenceObject(o)) {
+        mvccRepairSequenceKey(dbid, keyobj);
+        return;
+    }
     if (o != NULL && o->type != OBJ_HASH && o->type != OBJ_SET && o->type != OBJ_ZSET) return;
 
     int type = o ? o->type : OBJ_HASH;
@@ -2759,6 +2765,97 @@ static int mvccMergeCollectionAtTombstone(int dbid, robj *keyobj, const rdbSaveI
     return 1;
 }
 
+/* Return 1 if cmd changes the elements of a list or a stream (LPUSH, LPOP, LMOVE, XADD, XDEL and so on). */
+static int mvccIsSequenceWrite(struct serverCommand *cmd) {
+    if (cmd == NULL || !(cmd->flags & CMD_WRITE)) return 0;
+    if (!(cmd->acl_categories & (ACL_CATEGORY_LIST | ACL_CATEGORY_STREAM))) return 0;
+    return !(cmd->acl_categories & (ACL_CATEGORY_SET | ACL_CATEGORY_SORTEDSET | ACL_CATEGORY_HASH | ACL_CATEGORY_STRING));
+}
+
+static int mvccIsSequenceObject(robj *o) {
+    return o != NULL && (o->type == OBJ_LIST || o->type == OBJ_STREAM);
+}
+
+/* Stamp a list or stream write. The element entry of the key keeps, as reset clock, the clock of the last write of
+ * the full key (DEL, SET, RESTORE and so on). The key clock never decreases, because a concurrent old write is also applied. */
+static void mvccStampSequenceKey(int dbid, robj *keyobj, uint64_t ts, const char *tie_break) {
+    mvccKeyElems *e = mvccGetKeyElems(dbid, keyobj, 1);
+    if (!mvccClockIsNewer(ts, tie_break, &e->key)) return;
+    mvccSetKeyClock(dbid, keyobj, ts);
+    mvccSetKeyTieBreak(dbid, keyobj, tie_break);
+    mvccClockSet(&e->key, ts, tie_break);
+}
+
+/* Return 1 if an old write with clock (ts, tie_break) is concurrent with the list or stream writes of a key:
+ * it is newer than the last write of the full key, and the key is a list or a stream (or does not exist, if missing_ok). */
+static int mvccSequenceKeyIsConcurrent(int dbid, robj *keyobj, uint64_t ts, const char *tie_break, int missing_ok) {
+    mvccKeyElems *e = mvccGetKeyElems(dbid, keyobj, 0);
+    if (e == NULL || !mvccClockIsNewer(ts, tie_break, &e->reset)) return 0;
+    robj *o = dbFind(server.db[dbid], objectGetVal(keyobj));
+    return o ? mvccIsSequenceObject(o) : missing_ok;
+}
+
+/* Send the full value of a list or stream key to all nodes as a new local write (RESTORE REPLACE, or DEL if the
+ * key does not exist). Lists and streams have no element clocks, so after a concurrent write the nodes can have
+ * different values. The new write has the newest clock, thus all nodes get the value of this node. */
+static void mvccRepairSequenceKey(int dbid, robj *keyobj) {
+    serverDb *db = server.db[dbid];
+    robj *o = dbFind(db, objectGetVal(keyobj));
+    robj **argv;
+    int argc;
+    if (o == NULL) {
+        argc = 2;
+        argv = mvccArgv(argc, "DEL", keyobj);
+    } else {
+        rio payload;
+        createDumpPayload(&payload, o, keyobj, dbid);
+        long long expire = getExpire(db, keyobj);
+        argc = expire == -1 ? 5 : 6;
+        argv = mvccArgv(argc, "RESTORE", keyobj);
+        argv[2] = createStringObjectFromLongLong(expire == -1 ? 0 : expire);
+        argv[3] = createObject(OBJ_STRING, payload.io.buffer.ptr);
+        argv[4] = createStringObject("REPLACE", 7);
+        if (expire != -1) argv[5] = createStringObject("ABSTTL", 6);
+    }
+    server.mvcc_sequence_repairs++;
+    replicationFeedPrimaryWithRReplay(dbid, argv, argc);
+    freeOwnedArgvVector(argv, argc);
+}
+
+/* For an old frame: return 1 if cmd is a list or stream write and each old key of it is concurrent. Then the
+ * caller applies the frame and sends the full values (mvccRepairSequenceKeys()). */
+static int mvccSequenceWriteIsConcurrent(struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break) {
+    if (!mvccIsSequenceWrite(cmd) || ts == 0 || dbid < 0) return 0;
+    getKeysResult result;
+    initGetKeysResult(&result);
+    int numkeys = getKeysFromCommand(cmd, argv, argc, &result);
+    int concurrent = numkeys > 0;
+    for (int i = 0; i < numkeys && concurrent; i++) {
+        int pos = result.keys[i].pos;
+        if (pos < 0 || pos >= argc || (result.keys[i].flags & CMD_KEY_RO)) continue;
+        if (!mvccKeyIsFresh(dbid, argv[pos], ts, tie_break) && !mvccSequenceKeyIsConcurrent(dbid, argv[pos], ts, tie_break, 1))
+            concurrent = 0;
+    }
+    getKeysFreeResult(&result);
+    return concurrent;
+}
+
+/* Send the full values of the written keys of cmd. If applied is 0, only keys that are lists or streams and for which
+ * the old frame is concurrent are sent: the frame is not applied, but other nodes can have applied it before newer writes. */
+static void mvccRepairSequenceKeys(struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break, int applied) {
+    if (cmd == NULL || ts == 0 || dbid < 0) return;
+    getKeysResult result;
+    initGetKeysResult(&result);
+    int numkeys = getKeysFromCommand(cmd, argv, argc, &result);
+    for (int i = 0; i < numkeys; i++) {
+        int pos = result.keys[i].pos;
+        if (pos < 0 || pos >= argc || (result.keys[i].flags & CMD_KEY_RO)) continue;
+        if (applied || (!mvccKeyIsFresh(dbid, argv[pos], ts, tie_break) && mvccSequenceKeyIsConcurrent(dbid, argv[pos], ts, tie_break, 0)))
+            mvccRepairSequenceKey(dbid, argv[pos]);
+    }
+    getKeysFreeResult(&result);
+}
+
 /* Build an MSET payload containing only fresh key/value pairs.
  * Returns a newly allocated argv array with owned references. */
 static robj **mvccBuildFreshMsetPayload(robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break, int *out_argc) {
@@ -2803,9 +2900,14 @@ static void mvccStampCommandKeys(struct serverCommand *cmd, robj **argv, int arg
         return;
     }
 
+    int sequence = mvccIsSequenceWrite(cmd);
     for (int i = 0; i < numkeys; i++) {
         int pos = result.keys[i].pos;
         if (pos < 0 || pos >= argc || (result.keys[i].flags & CMD_KEY_RO)) continue;
+        if (sequence) {
+            mvccStampSequenceKey(dbid, argv[pos], ts, tie_break);
+            continue;
+        }
         mvccSetKeyClock(dbid, argv[pos], ts);
         mvccSetKeyTieBreak(dbid, argv[pos], tie_break);
         mvccDropKeyElems(dbid, argv[pos]);
@@ -4917,6 +5019,7 @@ static int rreplayPayloadIsValid(struct serverCommand *payload_cmd, robj **paylo
  * the command is fresh and the frame must not be relayed, or RREPLAY_APPLY_RELAY if the caller relays the frame. */
 static int rreplayApplyPayload(client *c, struct serverCommand *payload_cmd, robj **payload_argv, int payload_argc,
                                long long dbid, uint64_t mvcc_ts, const char *replay_tie_break) {
+    int repair = 0;
     robj **exec_payload_argv = NULL;
     int exec_payload_argc = 0;
     if (mvcc_ts > 0 && dbid >= 0 && mvccIsKeyDeleteCommand(payload_cmd)) {
@@ -4932,7 +5035,9 @@ static int rreplayApplyPayload(client *c, struct serverCommand *payload_cmd, rob
             if (exec_payload_argv) freeOwnedArgvVector(exec_payload_argv, exec_payload_argc);
             return RREPLAY_APPLY_STALE;
         }
-    } else if (!mvccCommandIsFresh(payload_cmd, payload_argv, payload_argc, dbid, mvcc_ts, replay_tie_break)) {
+    } else if (!mvccCommandIsFresh(payload_cmd, payload_argv, payload_argc, dbid, mvcc_ts, replay_tie_break) &&
+               !(repair = mvccSequenceWriteIsConcurrent(payload_cmd, payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break))) {
+        mvccRepairSequenceKeys(payload_cmd, payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break, 0);
         return RREPLAY_APPLY_STALE;
     } else {
         exec_payload_argv = cloneArgvWithRef(payload_argv, payload_argc);
@@ -4993,6 +5098,7 @@ static int rreplayApplyPayload(client *c, struct serverCommand *payload_cmd, rob
         return RREPLAY_APPLY_ERR;
     }
     freeClient(exec_client);
+    if (repair) mvccRepairSequenceKeys(payload_cmd, payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break, 1);
     return RREPLAY_APPLY_RELAY;
 }
 

@@ -243,6 +243,83 @@ start_server {overrides {save {}}} {
         assert_equal 0 [$nodeA exists t:bad]
     }
 
+    # Apply frames to nodeA and nodeB in a different order, without relay between them. Each frame is {node origin ts cmd...}.
+    proc mm_seq_frames {frames} {
+        foreach n [list $::nodeA_seq $::nodeB_seq] {$n config set multi-master-no-forward yes}
+        set peers [list [valkey_client -1] [valkey_client]]
+        foreach p $peers {
+            $p select 9
+            assert_equal OK [$p replconf capa rreplay-peer]
+        }
+        foreach f $frames {
+            lassign $f node origin ts
+            incr ::mm_seq_rid
+            [lindex $peers $node] rreplay $origin 9 $::mm_seq_rid $ts {*}[lrange $f 3 end]
+        }
+        foreach p $peers {$p close}
+        foreach n [list $::nodeA_seq $::nodeB_seq] {$n config set multi-master-no-forward no}
+    }
+    set ::nodeA_seq $nodeA
+    set ::nodeB_seq $nodeB
+    set ::mm_seq_rid 0
+    set o0 5555555555555555555555555555555555555555
+    set o1 6666666666666666666666666666666666666666
+    set o2 7777777777777777777777777777777777777777
+
+    test {MM concurrent list writes converge with the full value of one node} {
+        set t [clock microseconds]
+        set repairs [status $nodeB mvcc_sequence_repairs]
+        mm_seq_frames [list \
+            [list 0 $o0 [expr {$t + 100}] rpush q:l base] [list 1 $o0 [expr {$t + 100}] rpush q:l base] \
+            [list 0 $o1 [expr {$t + 200}] lpush q:l a] [list 0 $o2 [expr {$t + 300}] lpush q:l b] \
+            [list 1 $o2 [expr {$t + 300}] lpush q:l b] [list 1 $o1 [expr {$t + 200}] lpush q:l a]]
+        wait_for_condition 50 20 {
+            [$nodeA lrange q:l 0 -1] eq [$nodeB lrange q:l 0 -1]
+        } else {
+            fail "lists differ: [$nodeA lrange q:l 0 -1] and [$nodeB lrange q:l 0 -1]"
+        }
+        assert_equal {a b base} [lsort [$nodeA lrange q:l 0 -1]]
+        assert_morethan [status $nodeB mvcc_sequence_repairs] $repairs
+    }
+
+    test {MM old DEL concurrent with a list write converges} {
+        set t [clock microseconds]
+        mm_seq_frames [list \
+            [list 0 $o0 [expr {$t + 100}] rpush q:d base] [list 1 $o0 [expr {$t + 100}] rpush q:d base] \
+            [list 0 $o1 [expr {$t + 200}] del q:d] [list 0 $o2 [expr {$t + 300}] lpush q:d x] \
+            [list 1 $o2 [expr {$t + 300}] lpush q:d x] [list 1 $o1 [expr {$t + 200}] del q:d]]
+        wait_for_condition 50 20 {
+            [$nodeA lrange q:d 0 -1] eq [$nodeB lrange q:d 0 -1]
+        } else {
+            fail "lists differ: [$nodeA lrange q:d 0 -1] and [$nodeB lrange q:d 0 -1]"
+        }
+    }
+
+    test {MM concurrent stream writes converge with the full value of one node} {
+        set t [clock microseconds]
+        mm_seq_frames [list \
+            [list 0 $o0 [expr {$t + 100}] xadd q:s 1-1 f base] [list 1 $o0 [expr {$t + 100}] xadd q:s 1-1 f base] \
+            [list 0 $o1 [expr {$t + 200}] xadd q:s 2-1 f a] [list 0 $o2 [expr {$t + 300}] xadd q:s 3-1 f b] \
+            [list 1 $o2 [expr {$t + 300}] xadd q:s 3-1 f b] [list 1 $o1 [expr {$t + 200}] xadd q:s 2-1 f a]]
+        wait_for_condition 50 20 {
+            [$nodeA xrange q:s - +] eq [$nodeB xrange q:s - +]
+        } else {
+            fail "streams differ: [$nodeA xrange q:s - +] and [$nodeB xrange q:s - +]"
+        }
+    }
+
+    test {MM list write older than a full key write is dropped without a repair} {
+        set t [clock microseconds]
+        set repairs [status $nodeB mvcc_sequence_repairs]
+        mm_seq_frames [list \
+            [list 0 $o0 [expr {$t + 100}] rpush q:o base] [list 1 $o0 [expr {$t + 100}] rpush q:o base] \
+            [list 0 $o1 [expr {$t + 300}] del q:o] [list 1 $o1 [expr {$t + 300}] del q:o] \
+            [list 0 $o2 [expr {$t + 200}] lpush q:o x] [list 1 $o2 [expr {$t + 200}] lpush q:o x]]
+        assert_equal 0 [$nodeA exists q:o]
+        assert_equal 0 [$nodeB exists q:o]
+        assert_equal $repairs [status $nodeB mvcc_sequence_repairs]
+    }
+
     test {MM command: SWAPDB is rejected with an error also on a node without a primary} {
         assert_error {MMNOREPL*} {$nodeB swapdb 9 10}
     }
