@@ -1605,8 +1605,7 @@ typedef enum {
     PROPAGATION_ERR_BEHAVIOR_PANIC_ON_REPLICAS
 } replicationErrorBehavior;
 
-/* A configured upstream endpoint. For now this is a scaffold that mirrors
- * the legacy single primary configuration. */
+/* A configured upstream endpoint (REPLICAOF ADD). */
 typedef struct valkeyUpstream {
     sds host;
     int port;
@@ -1863,8 +1862,8 @@ struct valkeyServer {
     list *clients_pending_io_read;         /* List of clients with pending read to be process by I/O threads. */
     list *clients_pending_io_write;        /* List of clients with pending write to be process by I/O threads. */
     list *replicas, *monitors;             /* List of replicas and MONITORs */
-    list *upstreams;                       /* Configured upstream endpoints (multi-master scaffold). */
-    list *upstream_runtime;                /* Runtime state per configured upstream (Phase 7 scaffold). */
+    list *upstreams;                       /* Configured upstream endpoints (REPLICAOF ADD). */
+    list *upstream_runtime;                /* Runtime state for each configured upstream. */
     rax *replicas_waiting_psync;           /* Radix tree for tracking replicas awaiting partial synchronization.
                                             * Key: RDB client ID
                                             * Value: RDB client object
@@ -2201,8 +2200,8 @@ struct valkeyServer {
                                                 * (serving replica clients and repl backlog) */
     /* Replication (replica) */
     int active_replica;   /* If enabled, this node may accept writes while being a replica. */
-    int multi_master;     /* If enabled, allow multiple configured upstreams (scaffold). */
-    int multi_master_no_forward; /* If enabled, avoid forwarding replay traffic (scaffold). */
+    int multi_master;     /* If enabled, allow more than one upstream and LWW replay. */
+    int multi_master_no_forward; /* If enabled, do not forward received replay frames. */
     dict *rreplay_seen;   /* Recent replay frames for dedupe. Key: "<origin-uuid>:<replay-id>" */
     list *rreplay_seen_order; /* FIFO order for replay dedupe eviction. Values are sds keys in rreplay_seen. */
     unsigned long long rreplay_seq; /* Local replay sequence generator used for outbound RREPLAY. */

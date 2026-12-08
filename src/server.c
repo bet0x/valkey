@@ -6705,14 +6705,6 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                     }
                 }
                 info = sdscatprintf(info,
-                                    "upstream%lu:host=%s,port=%d,state=%s,active=%d,offset=%lld,last_io_seconds_ago=%d,replay_last_sent=%llu,replay_last_acked=%llu,replay_backlog=%llu,replay_tx_frames=%llu,replay_rx_frames=%llu,replay_ack_frames=%llu,replay_pending_frames=%llu,replay_pending_dropped=%llu,replay_fullsync_requests=%llu,replay_fullsync_required=%d\r\n",
-                                    upstream_id, host, port, upstream_state, is_current ? 1 : 0, upstream_offset,
-                                    upstream_last_io,
-                                    replay_last_sent_id, replay_last_acked_id, replay_backlog,
-                                    replay_tx_frames, replay_rx_frames, replay_ack_frames,
-                                    replay_pending_frames, replay_pending_dropped,
-                                    replay_fullsync_requests, replay_fullsync_required);
-                info = sdscatprintf(info,
                                     "master_%lu:host=%s,port=%d,state=%s,active=%d,offset=%lld,last_io_seconds_ago=%d,replay_last_sent=%llu,replay_last_acked=%llu,replay_backlog=%llu,replay_tx_frames=%llu,replay_rx_frames=%llu,replay_ack_frames=%llu,replay_pending_frames=%llu,replay_pending_dropped=%llu,replay_fullsync_requests=%llu,replay_fullsync_required=%d\r\n",
                                     upstream_id, host, port, upstream_state, is_current ? 1 : 0, upstream_offset,
                                     upstream_last_io,
