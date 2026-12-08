@@ -60,3 +60,24 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
     }
 }}}}
 }
+
+start_server {tags {"repl external:skip"} overrides {save {}}} {
+    test {MM config: a rewritten config with multi-master-no-forward loads after a restart} {
+        r config set active-replica yes
+        r config set multi-master yes
+        r config set multi-master-no-forward yes
+        r config rewrite
+        restart_server 0 true false
+        assert_equal {active-replica yes} [r config get active-replica]
+        assert_equal {multi-master yes} [r config get multi-master]
+        assert_equal {multi-master-no-forward yes} [r config get multi-master-no-forward]
+        assert_error {*multi-master cannot be disabled*} {r config set multi-master no}
+    }
+}
+
+test {MM config: the dependencies are still checked at startup} {
+    catch {exec src/valkey-server --port 0 --multi-master yes} err
+    assert_match {*multi-master requires active-replica yes*} $err
+    catch {exec src/valkey-server --port 0 --active-replica yes --multi-master-no-forward yes} err
+    assert_match {*multi-master-no-forward requires multi-master yes*} $err
+}

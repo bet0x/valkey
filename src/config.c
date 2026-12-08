@@ -620,6 +620,14 @@ void loadServerConfigFromString(sds config) {
         err = "replicaof directive not allowed in cluster mode";
         goto loaderr;
     }
+    if (server.multi_master && !server.active_replica) {
+        err = "multi-master requires active-replica yes";
+        goto loaderr;
+    }
+    if (server.multi_master_no_forward && !server.multi_master) {
+        err = "multi-master-no-forward requires multi-master yes";
+        goto loaderr;
+    }
 
     /* To ensure backward compatibility and work while hz is out of range */
     if (server.hz < CONFIG_MIN_HZ) server.hz = CONFIG_MIN_HZ;
@@ -2465,7 +2473,10 @@ static int isValidMptcp(int val, const char **err) {
     return 1;
 }
 
+/* The checks between active-replica, multi-master and multi-master-no-forward do not run while the config file is read,
+ * because CONFIG REWRITE can write them in any order. loadServerConfigFromString() checks them after the last line. */
 static int isValidActiveReplicaConfig(int val, const char **err) {
+    if (reading_config_file) return 1;
     if (!val && server.multi_master) {
         *err = "active-replica cannot be disabled while multi-master is enabled";
         return 0;
@@ -2474,6 +2485,7 @@ static int isValidActiveReplicaConfig(int val, const char **err) {
 }
 
 static int isValidMultiMasterConfig(int val, const char **err) {
+    if (reading_config_file) return 1;
     if (val && !server.active_replica) {
         *err = "multi-master requires active-replica yes";
         return 0;
@@ -2501,6 +2513,7 @@ static int isValidMultiMasterOriginId(char *val, const char **err) {
 }
 
 static int isValidMultiMasterNoForwardConfig(int val, const char **err) {
+    if (reading_config_file) return 1;
     if (val && !server.multi_master) {
         *err = "multi-master-no-forward requires multi-master yes";
         return 0;
