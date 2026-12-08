@@ -1409,6 +1409,13 @@ void rdbFreeSaveInfo(rdbSaveInfo *rsi) {
         dictRelease(rsi->mvcc_key_tie_break);
         rsi->mvcc_key_tie_break = NULL;
     }
+    sdsfree(rsi->mvcc_flush_aux);
+    rsi->mvcc_flush_aux = NULL;
+    if (rsi->mvcc_elems_aux) {
+        listSetFreeMethod(rsi->mvcc_elems_aux, sdsfreeVoid);
+        listRelease(rsi->mvcc_elems_aux);
+        rsi->mvcc_elems_aux = NULL;
+    }
 
     if (rsi->repl_runtime_entries) {
         for (int i = 0; i < rsi->repl_runtime_count; i++) {
@@ -1622,6 +1629,8 @@ int rdbSaveInfoAuxFields(rio *rdb, int rdbflags, rdbSaveInfo *rsi) {
 
             if (heap) zfree(heap);
         }
+
+        if (replicationMVCCSaveAuxFields(rdb) == -1) return -1;
 
         unsigned long replay_seen_count = server.rreplay_seen_order ? listLength(server.rreplay_seen_order) : 0;
         if (rdbSaveAuxFieldStrInt(rdb, "rreplay-seen-count", replay_seen_count) == -1) return -1;
@@ -3725,6 +3734,16 @@ int rdbLoadRioWithLoadingCtx(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadin
                         rsi->rreplay_seen_entries[index] = sdsdup(objectGetVal(auxval));
                     }
                 }
+            } else if (!strcasecmp(objectGetVal(auxkey), "mvcc-flush")) {
+                if (rsi) {
+                    sdsfree(rsi->mvcc_flush_aux);
+                    rsi->mvcc_flush_aux = sdsdup(objectGetVal(auxval));
+                }
+            } else if (!strncasecmp(objectGetVal(auxkey), "mvcc-elems-", 11)) {
+                if (rsi) {
+                    if (rsi->mvcc_elems_aux == NULL) rsi->mvcc_elems_aux = listCreate();
+                    listAddNodeTail(rsi->mvcc_elems_aux, sdsdup(objectGetVal(auxval)));
+                }
             } else if (!strncasecmp(objectGetVal(auxkey), "mvcc-tb-", 8)) {
                 sds raw = objectGetVal(auxval);
                 uint32_t keylen_be = 0;
@@ -4461,7 +4480,8 @@ void bgsaveCommand(client *c) {
  * that is normally stack-allocated in the caller, returns the populated
  * pointer if the instance has a valid primary client, otherwise NULL
  * is returned, and the RDB saving will not persist any replication related
- * information. */
+ * information.
+ * A multi-master node always gets a save info, for its MVCC AUX fields. Then repl_stream_db is -1, so the replication offset is not used. */
 rdbSaveInfo *rdbPopulateSaveInfo(rdbSaveInfo *rsi) {
     rdbSaveInfo rsi_init = RDB_SAVE_INFO_INIT;
     *rsi = rsi_init;
@@ -4499,5 +4519,7 @@ rdbSaveInfo *rdbPopulateSaveInfo(rdbSaveInfo *rsi) {
         rsi->repl_stream_db = server.cached_primary->db->id;
         return rsi;
     }
+
+    if (server.active_replica && server.multi_master) return rsi;
     return NULL;
 }

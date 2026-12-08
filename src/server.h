@@ -1669,6 +1669,8 @@ typedef struct rdbSaveInfo {
     uint64_t mvcc_clock;                  /* Global MVCC logical clock persisted in RDB AUX. */
     dict *mvcc_key_clock;                 /* Encoded key clock map loaded from RDB AUX. */
     dict *mvcc_key_tie_break;             /* Encoded key tie-break map loaded from RDB AUX. */
+    sds mvcc_flush_aux;                   /* mvcc-flush AUX value: "<db>:<ts>,...". */
+    list *mvcc_elems_aux;                 /* mvcc-elems-N AUX values (sds), element clocks of one key each. */
 } rdbSaveInfo;
 
 #define RDB_SAVE_INFO_INIT {-1, 0, "0000000000000000000000000000000000000000", -1, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL}
@@ -3266,6 +3268,7 @@ void replicationMergeRdbMVCCState(const rdbSaveInfo *rsi);
 uint64_t replicationMVCCGetKeyClock(int dbid, robj *key);
 void replicationMVCCKeyExpired(int dbid, robj *key, long long when);
 void replicationMVCCTombstoneCron(void);
+int replicationMVCCSaveAuxFields(rio *rdb);
 void replicationMVCCSetKeyClock(int dbid, robj *key, uint64_t ts);
 int replicationMVCCMergeLoadedKey(serverDb *db, sds key, rdbSaveInfo *rsi);
 void refreshGoodReplicasCount(void);

@@ -168,3 +168,55 @@ start_server {tags {"repl external:skip"} overrides {save {}}} {
         assert_equal {f1 a} [r hgetall c:flush:0]
     }
 }
+
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no mvcc-tombstone-max-age 0}} {
+    test {MM element clocks and flush clocks survive a restart} {
+        set peer [valkey_client]
+        $peer select 9
+        assert_equal OK [$peer replconf capa rreplay-peer]
+        mm_apply $peer c:rdb {{50 FLUSHDB} {100 HSET KEY f0 v0} {300 HSET KEY f1 a}}
+        r save
+        $peer close
+        restart_server 0 true false
+        r select 9
+        assert_equal {f0 v0 f1 a} [r hgetall c:rdb]
+        set peer [valkey_client]
+        $peer select 9
+        assert_equal OK [$peer replconf capa rreplay-peer]
+        mm_apply $peer c:rdb {{250 HSET KEY f2 b} {90 HSET KEY f0 old}}
+        assert_equal b [r hget c:rdb f2]
+        assert_equal v0 [r hget c:rdb f0]
+        mm_apply $peer c:rdbold {{40 HSET KEY x y}}
+        assert_equal 0 [r exists c:rdbold]
+        $peer close
+    }
+}
+
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no mvcc-tombstone-max-age 0 repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no mvcc-tombstone-max-age 0 repl-diskless-sync-delay 0}} {
+    test {MM full sync merge applies the flush clock of the peer} {
+        set nodeA [srv -1 client]
+        set nodeB [srv 0 client]
+        set peerA [valkey_client -1]
+        set peerB [valkey_client]
+        foreach p [list $peerA $peerB] {
+            $p select 9
+            assert_equal OK [$p replconf capa rreplay-peer]
+        }
+        mm_apply $peerA m:h {{100 HSET KEY f0 v0} {300 HSET KEY fa a} {150 SET m:k x}}
+        mm_apply $peerB m:h {{200 FLUSHDB}}
+        $nodeA select 9
+        assert_equal 1 [$nodeA exists m:k]
+        $nodeA replicaof [srv 0 host] [srv 0 port]
+        wait_for_condition 100 100 {
+            [status $nodeA master_link_status] eq {up}
+        } else {
+            fail "nodeA did not sync from nodeB"
+        }
+        assert_equal 0 [$nodeA exists m:k]
+        assert_equal {fa a} [$nodeA hgetall m:h]
+        $peerA close
+        $peerB close
+    }
+}
+}

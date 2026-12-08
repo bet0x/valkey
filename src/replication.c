@@ -1326,18 +1326,26 @@ void replicationApplyRdbUpstreamRuntimeState(const rdbSaveInfo *rsi) {
     syncUpstreamRuntimeWithConfigured();
 }
 
+static void mvccLoadRdbElemsAndFlush(const rdbSaveInfo *rsi, int merge);
+
+/* Replace the MVCC state with the state of the RDB: key clocks, tie-breaks, flush clocks and element clocks. */
 void replicationApplyRdbMVCCState(const rdbSaveInfo *rsi) {
     if (server.mvcc_key_clock == NULL) return;
 
     dictEmpty(server.mvcc_key_clock, NULL);
     if (server.mvcc_key_tie_break) dictEmpty(server.mvcc_key_tie_break, NULL);
+    if (server.mvcc_key_elems) dictEmpty(server.mvcc_key_elems, NULL);
+    if (server.mvcc_db_flush_clock) memset(server.mvcc_db_flush_clock, 0, sizeof(uint64_t) * server.dbnum);
     server.mvcc_clock = 0;
 
     if (rsi == NULL) return;
     if (rsi->mvcc_clock > server.mvcc_clock) {
         server.mvcc_clock = rsi->mvcc_clock;
     }
-    if (rsi->mvcc_key_clock == NULL) return;
+    if (rsi->mvcc_key_clock == NULL) {
+        mvccLoadRdbElemsAndFlush(rsi, 0);
+        return;
+    }
 
     dictIterator di;
     dictInitIterator(&di, rsi->mvcc_key_clock);
@@ -1366,6 +1374,18 @@ void replicationApplyRdbMVCCState(const rdbSaveInfo *rsi) {
         }
         if (*dst_clock > server.mvcc_clock) server.mvcc_clock = *dst_clock;
     }
+
+    if (rsi->mvcc_key_tie_break && server.mvcc_key_tie_break) {
+        dictInitIterator(&di, rsi->mvcc_key_tie_break);
+        while ((de = dictNext(&di)) != NULL) {
+            sds key = dictGetKey(de);
+            if (dictFind(server.mvcc_key_clock, key) == NULL || dictGetVal(de) == NULL) continue;
+            sds dup = sdsdup(key);
+            char *tie_break = zstrdup(dictGetVal(de));
+            if (dictReplace(server.mvcc_key_tie_break, dup, tie_break) == 0) sdsfree(dup);
+        }
+    }
+    mvccLoadRdbElemsAndFlush(rsi, 0);
 }
 
 static int isValidReplicationUUID(sds uuid) {
@@ -1680,7 +1700,10 @@ int replicationMVCCMergeLoadedKey(serverDb *db, sds key, rdbSaveInfo *rsi) {
 void replicationMergeRdbMVCCState(const rdbSaveInfo *rsi) {
     if (rsi == NULL) return;
     if (rsi->mvcc_clock > server.mvcc_clock) server.mvcc_clock = rsi->mvcc_clock;
-    if (rsi->mvcc_key_clock == NULL || server.mvcc_key_clock == NULL) return;
+    if (rsi->mvcc_key_clock == NULL || server.mvcc_key_clock == NULL) {
+        mvccLoadRdbElemsAndFlush(rsi, 1);
+        return;
+    }
 
     unsigned long deleted = 0;
     dictIterator di;
@@ -1708,6 +1731,7 @@ void replicationMergeRdbMVCCState(const rdbSaveInfo *rsi) {
         decrRefCount(keyobj);
     }
     if (deleted) serverLog(LL_NOTICE, "MM merge: removed %lu local keys that the peer deleted later", deleted);
+    mvccLoadRdbElemsAndFlush(rsi, 1);
 }
 
 static int mvccCommandIsFresh(struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break) {
@@ -2266,6 +2290,175 @@ void replicationMVCCTombstoneCron(void) {
         clock_cursor = mvccGcScanStep(server.mvcc_key_clock, clock_cursor, mvccGcKeyClockScan, cutoff, server.mvcc_key_tie_break, server.mvcc_key_elems);
     if (server.mvcc_key_elems)
         elems_cursor = mvccGcScanStep(server.mvcc_key_elems, elems_cursor, mvccGcKeyElemsScan, cutoff, NULL, NULL);
+}
+
+static void mvccEncodeClock(sds *s, const mvccClock *c) {
+    uint64_t ts_be = htonu64(c->ts);
+    uint16_t tblen = c->tie_break ? (uint16_t)strlen(c->tie_break) : 0;
+    uint16_t tblen_be = htons(tblen);
+    *s = sdscatlen(*s, &ts_be, sizeof(ts_be));
+    *s = sdscatlen(*s, &tblen_be, sizeof(tblen_be));
+    if (tblen) *s = sdscatlen(*s, c->tie_break, tblen);
+}
+
+static int mvccDecodeBytes(const char **p, const char *end, void *dst, size_t len) {
+    if ((size_t)(end - *p) < len) return 0;
+    memcpy(dst, *p, len);
+    *p += len;
+    return 1;
+}
+
+static int mvccDecodeClock(const char **p, const char *end, mvccClock *c) {
+    uint64_t ts_be;
+    uint16_t tblen_be;
+    if (!mvccDecodeBytes(p, end, &ts_be, sizeof(ts_be)) || !mvccDecodeBytes(p, end, &tblen_be, sizeof(tblen_be))) return 0;
+    size_t tblen = ntohs(tblen_be);
+    if ((size_t)(end - *p) < tblen) return 0;
+    zfree(c->tie_break);
+    c->ts = ntohu64(ts_be);
+    c->tie_break = NULL;
+    if (tblen) {
+        c->tie_break = zmalloc(tblen + 1);
+        memcpy(c->tie_break, *p, tblen);
+        c->tie_break[tblen] = '\0';
+        *p += tblen;
+    }
+    return 1;
+}
+
+/* Save the flush clocks ("mvcc-flush": "<db>:<ts>,...") and the element clocks of each key ("mvcc-elems-N") as RDB AUX fields.
+ * mvcc-elems-N: [u32 keylen][mvcc key][key clock][reset clock][meta clock][u32 count] then count x ([u32 len][element][clock]).
+ * A clock is [u64 ts][u16 tie-break length][tie-break]. All numbers are big endian. */
+int replicationMVCCSaveAuxFields(rio *rdb) {
+    sds flush = sdsempty();
+    for (int d = 0; server.mvcc_db_flush_clock && d < server.dbnum; d++) {
+        if (server.mvcc_db_flush_clock[d]) flush = sdscatprintf(flush, "%d:%llu,", d, (unsigned long long)server.mvcc_db_flush_clock[d]);
+    }
+    int rc = sdslen(flush) ? (int)rdbSaveAuxField(rdb, "mvcc-flush", 10, flush, sdslen(flush)) : 0;
+    sdsfree(flush);
+    if (rc == -1 || server.mvcc_key_elems == NULL) return rc == -1 ? -1 : 0;
+
+    unsigned long id = 0;
+    dictIterator *di = dictGetIterator(server.mvcc_key_elems);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        sds mvcc_key = dictGetKey(de);
+        mvccKeyElems *e = dictGetVal(de);
+        uint32_t len_be = htonl((uint32_t)sdslen(mvcc_key));
+        sds blob = sdsnewlen(&len_be, sizeof(len_be));
+        blob = sdscatlen(blob, mvcc_key, sdslen(mvcc_key));
+        mvccEncodeClock(&blob, &e->key);
+        mvccEncodeClock(&blob, &e->reset);
+        mvccEncodeClock(&blob, &e->meta);
+        len_be = htonl((uint32_t)dictSize(e->elems));
+        blob = sdscatlen(blob, &len_be, sizeof(len_be));
+        dictIterator *ei = dictGetIterator(e->elems);
+        dictEntry *ee;
+        while ((ee = dictNext(ei)) != NULL) {
+            sds name = dictGetKey(ee);
+            len_be = htonl((uint32_t)sdslen(name));
+            blob = sdscatlen(blob, &len_be, sizeof(len_be));
+            blob = sdscatlen(blob, name, sdslen(name));
+            mvccEncodeClock(&blob, dictGetVal(ee));
+        }
+        dictReleaseIterator(ei);
+        sds auxkey = sdscatprintf(sdsempty(), "mvcc-elems-%lu", id++);
+        rc = (int)rdbSaveAuxField(rdb, auxkey, sdslen(auxkey), blob, sdslen(blob));
+        sdsfree(auxkey);
+        sdsfree(blob);
+        if (rc == -1) break;
+    }
+    dictReleaseIterator(di);
+    return rc == -1 ? -1 : 0;
+}
+
+/* Decode one mvcc-elems-N AUX value. Return NULL if it is not valid. */
+static mvccKeyElems *mvccDecodeKeyElems(sds blob, sds *mvcc_key) {
+    const char *p = blob, *end = blob + sdslen(blob);
+    uint32_t len_be;
+    if (!mvccDecodeBytes(&p, end, &len_be, sizeof(len_be)) || (size_t)(end - p) < ntohl(len_be)) return NULL;
+    *mvcc_key = sdsnewlen(p, ntohl(len_be));
+    p += ntohl(len_be);
+    mvccKeyElems *e = zcalloc(sizeof(*e));
+    e->elems = dictCreate(&mvccElemClockDictType);
+    int ok = mvccDecodeClock(&p, end, &e->key) && mvccDecodeClock(&p, end, &e->reset) && mvccDecodeClock(&p, end, &e->meta) &&
+             mvccDecodeBytes(&p, end, &len_be, sizeof(len_be));
+    for (uint32_t i = 0, n = ok ? ntohl(len_be) : 0; ok && i < n; i++) {
+        uint32_t nlen_be;
+        ok = mvccDecodeBytes(&p, end, &nlen_be, sizeof(nlen_be)) && (size_t)(end - p) >= ntohl(nlen_be);
+        if (!ok) break;
+        sds name = sdsnewlen(p, ntohl(nlen_be));
+        p += ntohl(nlen_be);
+        mvccClock *c = zcalloc(sizeof(*c));
+        ok = mvccDecodeClock(&p, end, c);
+        if (!ok || dictAdd(e->elems, name, c) != DICT_OK) {
+            sdsfree(name);
+            mvccClockDictValDestructor(c);
+        }
+    }
+    if (!ok) {
+        sdsfree(*mvcc_key);
+        mvccKeyElemsDestructor(e);
+        return NULL;
+    }
+    return e;
+}
+
+/* Load the flush clocks and the element clocks of an RDB. Call it after the key clocks are loaded or merged.
+ * With merge, a newer flush clock of the peer also removes the local keys that are older than it.
+ * An element entry is used only if it is valid for the current key clock, so the entry of the version of the key that won stays. */
+static void mvccLoadRdbElemsAndFlush(const rdbSaveInfo *rsi, int merge) {
+    if (rsi == NULL || server.mvcc_db_flush_clock == NULL) return;
+    if (rsi->mvcc_flush_aux) {
+        const char *p = rsi->mvcc_flush_aux;
+        while (*p) {
+            char *endp;
+            long d = strtol(p, &endp, 10);
+            if (*endp != ':') break;
+            unsigned long long ts = strtoull(endp + 1, &endp, 10);
+            if (d >= 0 && d < server.dbnum && ts > server.mvcc_db_flush_clock[d]) {
+                if (merge)
+                    mvccApplyFlush((int)d, ts, 1);
+                else
+                    server.mvcc_db_flush_clock[d] = ts;
+            }
+            if (*endp != ',') break;
+            p = endp + 1;
+        }
+    }
+    if (rsi->mvcc_elems_aux == NULL) return;
+    listIter li;
+    listNode *ln;
+    listRewind(rsi->mvcc_elems_aux, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        sds mvcc_key = NULL;
+        mvccKeyElems *e = mvccDecodeKeyElems(listNodeValue(ln), &mvcc_key);
+        if (e == NULL) continue;
+        uint64_t dbid_be;
+        int valid = sdslen(mvcc_key) >= sizeof(dbid_be);
+        if (valid) {
+            memcpy(&dbid_be, mvcc_key, sizeof(dbid_be));
+            uint64_t dbid = ntohu64(dbid_be);
+            robj *keyobj = createStringObject(mvcc_key + sizeof(dbid_be), sdslen(mvcc_key) - sizeof(dbid_be));
+            valid = dbid < (uint64_t)server.dbnum && e->key.ts == mvccGetKeyClock((int)dbid, keyobj) &&
+                    mvccTieBreakEqual(e->key.tie_break, mvccGetKeyTieBreak((int)dbid, keyobj));
+            decrRefCount(keyobj);
+        }
+        if (!valid) {
+            sdsfree(mvcc_key);
+            mvccKeyElemsDestructor(e);
+            continue;
+        }
+        if (server.mvcc_key_elems == NULL) server.mvcc_key_elems = dictCreate(&mvccKeyElemsDictType);
+        dictEntry *existing = dictFind(server.mvcc_key_elems, mvcc_key);
+        if (existing) {
+            mvccKeyElemsDestructor(dictGetVal(existing));
+            dictSetVal(server.mvcc_key_elems, existing, e);
+            sdsfree(mvcc_key);
+        } else {
+            dictAdd(server.mvcc_key_elems, mvcc_key, e);
+        }
+    }
 }
 
 /* Build an MSET payload containing only fresh key/value pairs.

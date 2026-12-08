@@ -36,6 +36,8 @@
 /* TBD: include only necessary headers. */
 #include "server.h"
 
+ssize_t rdbSaveAuxField(rio *rdb, void *key, size_t keylen, void *val, size_t vallen);
+
 /* The current RDB version. When the format changes in a way that is no longer
  * backward compatible this number gets incremented.
  *
