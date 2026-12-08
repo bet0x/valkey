@@ -548,7 +548,7 @@ static valkeyUpstreamRuntime *ensureUpstreamRuntimeEntry(const char *host, int p
     listNode *ln = findUpstreamRuntimeNode(host, port);
     if (ln) return listNodeValue(ln);
 
-    valkeyUpstreamRuntime *runtime = zmalloc(sizeof(*runtime));
+    valkeyUpstreamRuntime *runtime = zcalloc(sizeof(*runtime));
     runtime->host = sdsnew(host);
     runtime->port = port;
     runtime->link_client = NULL;

@@ -394,6 +394,12 @@ start_server {overrides {save {}}} {
 
     test {3-node peer delivery continues after the queue cap drops sent frames} {
         mm_setup_queue_only_path $nodeA $nodeB $nodeC $nodeB_host $nodeB_port $nodeC_host $nodeC_port
+        $nodeB replicaof add [srv -2 host] [srv -2 port]
+        wait_for_condition 100 100 {
+            [string match {*replicates_from_us=1*} [status $nodeA master_0]]
+        } else {
+            fail "nodeA did not see nodeB as its replica: [status $nodeA master_0]"
+        }
         $nodeA config set rreplay-pending-max-entries 5
 
         set rd [valkey_deferring_client -2]
