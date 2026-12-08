@@ -16,6 +16,14 @@ start_server {overrides {save {}}} {
         $n config set repl-diskless-sync-delay 0
     }
 
+    # Stop both links of the writer to p1 (the replication link and the forward link with ACK).
+    # The writer has no password for p1, so it cannot connect again until the password is removed.
+    proc mm_cut_p1 {writer p1} {
+        $p1 config set requirepass mmtestpass
+        $writer client kill type master
+        $p1 client kill type normal skipme yes
+    }
+
     test {MM link down: setup with a primary and a forward link} {
         $writer replicaof add $p1_host $p1_port
         $writer replicaof add $p2_host $p2_port
@@ -31,6 +39,29 @@ start_server {overrides {save {}}} {
             [$p1 get mm:ld:base] eq {ok} && [$p2 get mm:ld:base] eq {ok}
         } else {
             fail "write before the outage did not get to both upstreams"
+        }
+    }
+
+    test {MM link down: own frames to the primary go on a forward link with ACK} {
+        $writer set mm:ld:ack ok
+        wait_for_condition 100 50 {
+            [regexp {replay_last_acked=(\d+)} [s -2 master_0] -> acked] && $acked > 0 &&
+            [string match "*host=$p1_host,port=$p1_port,*" [s -2 master_0]] &&
+            [string match {*replay_pending_frames=0,*} [s -2 master_0]]
+        } else {
+            fail "the primary did not send an ACK: [s -2 master_0]"
+        }
+        $writer client kill type master
+        $writer set mm:ld:ack2 ok
+        wait_for_condition 100 20 {
+            [$p1 get mm:ld:ack2] eq {ok}
+        } else {
+            fail "a write after the replication link stopped did not get to the primary on the forward link"
+        }
+        wait_for_condition 100 100 {
+            [s -2 master_link_status] eq {up}
+        } else {
+            fail "primary link did not come back"
         }
     }
 
@@ -69,8 +100,7 @@ start_server {overrides {save {}}} {
     }
 
     test {MM link down: writes during a long outage get to the primary} {
-        $p1 config set requirepass mmtestpass
-        $writer client kill type master
+        mm_cut_p1 $writer $p1
         for {set i 1} {$i <= 100} {incr i} {
             $writer set "mm:ld:long:$i" "v$i"
             if {$i % 10 == 0} { after 100 }
@@ -95,8 +125,7 @@ start_server {overrides {save {}}} {
 
     test {MM link down: client writes are rejected while the primary queue is full} {
         $writer config set rreplay-pending-max-entries 10
-        $p1 config set requirepass mmtestpass
-        $writer client kill type master
+        mm_cut_p1 $writer $p1
         for {set i 1} {$i <= 10} {incr i} {
             $writer set "mm:ld:cap:$i" "v$i"
         }
@@ -137,8 +166,7 @@ start_server {overrides {save {}}} {
             fail "writer did not see p1 as its replica: [s -2 master_0]"
         }
         $writer config set rreplay-pending-max-entries 10
-        $p1 config set requirepass mmtestpass
-        $writer client kill type master
+        mm_cut_p1 $writer $p1
         for {set i 1} {$i <= 30} {incr i} {
             $writer set "mm:ld:mesh:$i" "v$i"
         }

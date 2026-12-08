@@ -2138,7 +2138,7 @@ void createSharedObjects(void) {
     shared.oomerr = createSharedString("-OOM command not allowed when used memory > 'maxmemory'.\r\n");
     shared.execaborterr = createSharedString("-EXECABORT Transaction discarded because of previous errors.\r\n");
     shared.noreplicaserr = createSharedString("-NOREPLICAS Not enough good replicas to write.\r\n");
-    shared.mmqueuefullerr = createSharedString("-MMQUEUEFULL The replay queue of the primary is full. Writes are rejected until the primary link is up.\r\n");
+    shared.mmqueuefullerr = createSharedString("-MMQUEUEFULL The replay queue of the primary is full. Writes are rejected until the primary sends ACKs for the queued frames.\r\n");
     shared.busykeyerr = createSharedString("-BUSYKEY Target key name already exists.\r\n");
 
     /* The shared NULL depends on the protocol version. */

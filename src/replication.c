@@ -235,8 +235,7 @@ static valkeyUpstreamRuntime *findUpstreamRuntimeByLinkClient(const client *link
 }
 
 static int upstreamRuntimeSupportsReplayQueue(const valkeyUpstreamRuntime *runtime) {
-    if (runtime == NULL) return 0;
-    return !upstreamRuntimeIsCurrentPrimary(runtime);
+    return runtime != NULL;
 }
 
 static void upstreamRuntimeMarkPendingReplayFramesForResend(valkeyUpstreamRuntime *runtime) {
@@ -331,11 +330,6 @@ static rreplayPendingFrame *upstreamRuntimeQueueReplayFrame(valkeyUpstreamRuntim
     return entry;
 }
 
-static int upstreamPrimaryLinkIsUp(void) {
-    return server.primary != NULL && server.repl_state == REPL_STATE_CONNECTED && server.primary->conn != NULL &&
-           connGetState(server.primary->conn) == CONN_STATE_CONNECTED;
-}
-
 static valkeyUpstreamRuntime *findCurrentPrimaryUpstreamRuntime(void) {
     if (server.upstream_runtime == NULL) return NULL;
     listIter li;
@@ -348,54 +342,6 @@ static valkeyUpstreamRuntime *findCurrentPrimaryUpstreamRuntime(void) {
     return NULL;
 }
 
-static void upstreamSendReplayFrameToPrimary(valkeyUpstreamRuntime *runtime, const sds frame, unsigned long long replay_id) {
-    server.primary->flag.primary_force_reply = 1;
-    addReplyProto(server.primary, frame, sdslen(frame));
-    server.primary->flag.primary_force_reply = 0;
-    if (replay_id > 0) upstreamRuntimeTrackReplaySent(runtime, replay_id);
-}
-
-/* The primary link has no ACK channel. Send the queue of the primary in order when the link is up, then empty it.
- * Frames from an earlier forward link of this upstream are in the queue too, so they are sent again. */
-static void upstreamRuntimeFlushPrimaryReplayQueue(valkeyUpstreamRuntime *runtime) {
-    if (runtime == NULL || runtime->replay_pending_frames == NULL) return;
-    if (listLength(runtime->replay_pending_frames) == 0 || !upstreamPrimaryLinkIsUp()) return;
-
-    listIter li;
-    listNode *ln;
-    listRewind(runtime->replay_pending_frames, &li);
-    while ((ln = listNext(&li)) != NULL) {
-        rreplayPendingFrame *entry = listNodeValue(ln);
-        if (entry == NULL || entry->frame == NULL) continue;
-        upstreamSendReplayFrameToPrimary(runtime, entry->frame, entry->replay_id);
-    }
-    serverLog(LL_NOTICE, "Sent %lu queued replay frames to primary %s:%d",
-              listLength(runtime->replay_pending_frames), runtime->host ? runtime->host : "?", runtime->port);
-    listEmpty(runtime->replay_pending_frames);
-    runtime->replay_dropped_inflight = 0;
-}
-
-/* Queue a frame for the current primary while its link is down.
- * A local write is always queued, because processCommand() rejects client writes while the queue is full.
- * A frame from a peer is dropped when the queue is full. */
-static void upstreamRuntimeQueuePrimaryReplayFrame(valkeyUpstreamRuntime *runtime, unsigned long long replay_id, const sds frame, int local) {
-    if (runtime->replay_pending_frames == NULL) {
-        runtime->replay_pending_frames = listCreate();
-        runtime->replay_pending_frames->free = freeRReplayPendingFrame;
-    }
-    if ((!local || runtime->replicates_from_us) && server.rreplay_pending_max_entries > 0 &&
-        (unsigned long long)listLength(runtime->replay_pending_frames) >= (unsigned long long)server.rreplay_pending_max_entries) {
-        runtime->replay_pending_dropped++;
-        if (!local) return;
-        listDelNode(runtime->replay_pending_frames, listFirst(runtime->replay_pending_frames));
-    }
-    rreplayPendingFrame *entry = zmalloc(sizeof(*entry));
-    entry->replay_id = replay_id;
-    entry->frame = sdsdup(frame);
-    entry->sent_once = 0;
-    listAddNodeTail(runtime->replay_pending_frames, entry);
-}
-
 /* Return 1 if a client write must be rejected, because it cannot replicate to the peers (MM only). */
 int replicationMMCommandCannotReplicate(struct serverCommand *cmd) {
     if (!server.active_replica || !server.multi_master || cmd == NULL) return 0;
@@ -403,7 +349,6 @@ int replicationMMCommandCannotReplicate(struct serverCommand *cmd) {
 }
 
 static int upstreamRuntimeLinkIsUp(valkeyUpstreamRuntime *runtime) {
-    if (upstreamRuntimeIsCurrentPrimary(runtime)) return upstreamPrimaryLinkIsUp();
     return runtime->link_client && runtime->link_client->conn && connGetState(runtime->link_client->conn) == CONN_STATE_CONNECTED;
 }
 
@@ -534,17 +479,13 @@ static void disconnectUpstreamForwardingLink(valkeyUpstreamRuntime *runtime, int
 
     upstreamRuntimeHandleLinkLost(runtime);
 
-    if (runtime->link_client && runtime->link_client != server.primary) {
+    if (runtime->link_client) {
         client *link_client = runtime->link_client;
         runtime->link_client = NULL;
         if (async_free)
             freeClientAsync(link_client);
         else
             freeClient(link_client);
-    }
-
-    if (runtime->link_client == server.primary && !upstreamRuntimeIsCurrentPrimary(runtime)) {
-        runtime->link_client = NULL;
     }
 
     runtime->active_link = 0;
@@ -669,7 +610,6 @@ static void recomputeUpstreamRuntimeActiveState(void) {
         runtime->last_io_sec = -1;
 
         if (upstreamRuntimeIsCurrentPrimary(runtime)) {
-            runtime->link_client = server.primary;
             runtime->active_link = (server.primary != NULL);
             runtime->repl_state = server.repl_state;
             if (server.primary) {
@@ -868,9 +808,7 @@ static void connectConfiguredUpstreamForwardLink(connection *conn) {
         return;
     }
 
-    if (runtime->link_client && runtime->link_client != server.primary) {
-        disconnectUpstreamForwardingLink(runtime, 1);
-    }
+    if (runtime->link_client) disconnectUpstreamForwardingLink(runtime, 1);
 
     client *link_client = createClient(conn);
     if (link_client == NULL) {
@@ -933,19 +871,6 @@ static void maintainUpstreamRuntimeLinks(void) {
     while ((ln = listNext(&li)) != NULL) {
         valkeyUpstreamRuntime *runtime = listNodeValue(ln);
         if (runtime == NULL || runtime->host == NULL) continue;
-
-        if (upstreamRuntimeIsCurrentPrimary(runtime)) {
-            if (runtime->forward_conn) {
-                connClose(runtime->forward_conn);
-                runtime->forward_conn = NULL;
-            }
-            if (runtime->link_client && runtime->link_client != server.primary) {
-                disconnectUpstreamForwardingLink(runtime, 1);
-            }
-            runtime->link_client = server.primary;
-            if (server.active_replica && server.multi_master) upstreamRuntimeFlushPrimaryReplayQueue(runtime);
-            continue;
-        }
 
         if (!server.multi_master) {
             disconnectUpstreamForwardingLink(runtime, 1);
@@ -3884,18 +3809,6 @@ static int fanoutRReplayFrameToUpstreams(const sds frame, unsigned long long rep
             valkeyUpstreamRuntime *runtime = listNodeValue(ln);
             if (runtime == NULL) continue;
             if (exclude != NULL && runtime->link_client == exclude) continue;
-            if (queue_if_disconnected && replay_id > 0 && server.active_replica && server.multi_master &&
-                upstreamRuntimeIsCurrentPrimary(runtime)) {
-                if (exclude != NULL && exclude == server.primary) continue;
-                upstreamRuntimeFlushPrimaryReplayQueue(runtime);
-                if (upstreamPrimaryLinkIsUp() && listLength(runtime->replay_pending_frames) == 0) {
-                    upstreamSendReplayFrameToPrimary(runtime, frame, replay_id);
-                    sent_count++;
-                } else {
-                    upstreamRuntimeQueuePrimaryReplayFrame(runtime, replay_id, frame, exclude == NULL);
-                }
-                continue;
-            }
             if (runtime->replay_fullsync_required) continue;
 
             rreplayPendingFrame *queued_entry = NULL;
