@@ -2138,6 +2138,7 @@ void createSharedObjects(void) {
     shared.oomerr = createSharedString("-OOM command not allowed when used memory > 'maxmemory'.\r\n");
     shared.execaborterr = createSharedString("-EXECABORT Transaction discarded because of previous errors.\r\n");
     shared.noreplicaserr = createSharedString("-NOREPLICAS Not enough good replicas to write.\r\n");
+    shared.mmqueuefullerr = createSharedString("-MMQUEUEFULL The replay queue of the primary is full. Writes are rejected until the primary link is up.\r\n");
     shared.busykeyerr = createSharedString("-BUSYKEY Target key name already exists.\r\n");
 
     /* The shared NULL depends on the protocol version. */
@@ -3584,7 +3585,7 @@ bool clientSupportStandAloneRedirect(client *c) {
 static int shouldForwardToPrimaryViaRReplay(int target) {
     if (!(target & PROPAGATE_REPL)) return 0;
     if (!server.active_replica || !server.multi_master) return 0;
-    if (server.primary_host == NULL || server.primary == NULL || server.repl_state != REPL_STATE_CONNECTED) return 0;
+    if (server.primary_host == NULL) return 0;
     if (server.loading) return 0;
     if (server.current_client == NULL) return 0;
     /* Never re-wrap traffic that already arrived on replication links. In MM
@@ -4529,6 +4530,11 @@ int processCommand(client *c) {
      * user configured the min-replicas-to-write option. */
     if (is_write_command && !checkGoodReplicasStatus()) {
         rejectCommand(c, shared.noreplicaserr);
+        return C_OK;
+    }
+
+    if (is_write_command && !obey_client && !c->flag.replica && replicationPrimaryReplayQueueIsFull()) {
+        rejectCommand(c, shared.mmqueuefullerr);
         return C_OK;
     }
 

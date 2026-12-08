@@ -1,0 +1,131 @@
+start_server {tags {"repl external:skip"}} {
+start_server {overrides {save {}}} {
+start_server {overrides {save {}}} {
+    set writer [srv -2 client]
+    set p1 [srv -1 client]
+    set p1_host [srv -1 host]
+    set p1_port [srv -1 port]
+    set p2 [srv 0 client]
+    set p2_host [srv 0 host]
+    set p2_port [srv 0 port]
+
+    foreach n [list $writer $p1 $p2] {
+        $n config set active-replica yes
+        $n config set multi-master yes
+        $n config set replica-read-only no
+        $n config set repl-diskless-sync-delay 0
+    }
+
+    test {MM link down: setup with a primary and a forward link} {
+        $writer replicaof add $p1_host $p1_port
+        $writer replicaof add $p2_host $p2_port
+        wait_for_condition 200 100 {
+            [s -2 master_host] eq $p1_host &&
+            [s -2 master_link_status] eq {up} &&
+            [s -2 active_upstream_runtime_links] == 2
+        } else {
+            fail "writer did not connect to p1 (primary) and p2 (forward link)"
+        }
+        $writer set mm:ld:base ok
+        wait_for_condition 100 50 {
+            [$p1 get mm:ld:base] eq {ok} && [$p2 get mm:ld:base] eq {ok}
+        } else {
+            fail "write before the outage did not get to both upstreams"
+        }
+    }
+
+    test {MM link down: writes while the primary link reconnects get to both upstreams} {
+        $writer client kill type master
+        for {set i 1} {$i <= 10} {incr i} {
+            $writer set "mm:ld:short:$i" "v$i"
+        }
+        assert_equal {down} [s -2 master_link_status]
+        wait_for_condition 100 100 {
+            [s -2 master_link_status] eq {up}
+        } else {
+            fail "primary link did not come back"
+        }
+        wait_for_condition 100 50 {
+            [$p1 get mm:ld:short:10] eq {v10} && [$p2 get mm:ld:short:10] eq {v10}
+        } else {
+            fail "writes during the reconnect did not get to both upstreams"
+        }
+        for {set i 1} {$i <= 10} {incr i} {
+            assert_equal "v$i" [$p1 get "mm:ld:short:$i"]
+            assert_equal "v$i" [$p2 get "mm:ld:short:$i"]
+        }
+        assert_equal 0 [s -2 upstream_runtime_replay_pending_frames]
+    }
+
+    test {MM link down: one upstream for the long outage tests} {
+        $writer replicaof remove $p2_host $p2_port
+        wait_for_condition 200 100 {
+            [s -2 master_host] eq $p1_host &&
+            [s -2 master_link_status] eq {up} &&
+            [s -2 configured_upstreams] == 1
+        } else {
+            fail "writer did not keep only p1 as its upstream"
+        }
+    }
+
+    test {MM link down: writes during a long outage get to the primary} {
+        $p1 config set requirepass mmtestpass
+        $writer client kill type master
+        for {set i 1} {$i <= 100} {incr i} {
+            $writer set "mm:ld:long:$i" "v$i"
+            if {$i % 10 == 0} { after 100 }
+        }
+        assert_equal {down} [s -2 master_link_status]
+        $p1 config set requirepass ""
+        wait_for_condition 100 100 {
+            [s -2 master_link_status] eq {up}
+        } else {
+            fail "primary link did not come back"
+        }
+        wait_for_condition 100 50 {
+            [$p1 get mm:ld:long:100] eq {v100}
+        } else {
+            fail "writes during the outage did not get to the primary"
+        }
+        for {set i 1} {$i <= 100} {incr i} {
+            assert_equal "v$i" [$p1 get "mm:ld:long:$i"]
+        }
+        assert_equal 0 [s -2 upstream_runtime_replay_pending_frames]
+    }
+
+    test {MM link down: client writes are rejected while the primary queue is full} {
+        $writer config set rreplay-pending-max-entries 10
+        $p1 config set requirepass mmtestpass
+        $writer client kill type master
+        for {set i 1} {$i <= 10} {incr i} {
+            $writer set "mm:ld:cap:$i" "v$i"
+        }
+        assert_error {MMQUEUEFULL*} {$writer set mm:ld:cap:11 v11}
+        $writer multi
+        assert_error {MMQUEUEFULL*} {$writer set mm:ld:cap:12 v12}
+        assert_error {EXECABORT*} {$writer exec}
+        assert_equal {v1} [$writer get mm:ld:cap:1]
+        assert_equal 0 [s -2 upstream_runtime_replay_pending_dropped]
+
+        $p1 config set requirepass ""
+        wait_for_condition 100 100 {
+            [s -2 master_link_status] eq {up} && [s -2 upstream_runtime_replay_pending_frames] == 0
+        } else {
+            fail "primary queue was not sent after the link came back"
+        }
+        $writer set mm:ld:cap:after ok
+        wait_for_condition 100 50 {
+            [$p1 get mm:ld:cap:after] eq {ok}
+        } else {
+            fail "write after the outage did not get to the primary"
+        }
+        for {set i 1} {$i <= 10} {incr i} {
+            assert_equal "v$i" [$p1 get "mm:ld:cap:$i"]
+        }
+        assert_equal {} [$p1 get mm:ld:cap:11]
+        assert_equal {} [$p1 get mm:ld:cap:12]
+        $writer config set rreplay-pending-max-entries 50000
+    }
+}
+}
+}
