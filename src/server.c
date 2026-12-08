@@ -6630,6 +6630,7 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 "mvcc_clock:%llu\r\n", (unsigned long long)server.mvcc_clock,
                 "mvcc_key_clock_entries:%lu\r\n", server.mvcc_key_clock ? dictSize(server.mvcc_key_clock) : 0,
                 "mvcc_key_tie_break_entries:%lu\r\n", server.mvcc_key_tie_break ? dictSize(server.mvcc_key_tie_break) : 0,
+                "mvcc_key_elems_entries:%lu\r\n", server.mvcc_key_elems ? dictSize(server.mvcc_key_elems) : 0,
                 "mvcc_rdb_clock_max_entries:%lld\r\n", server.mvcc_rdb_clock_max_entries,
                 "mvcc_rdb_clock_entries_dropped_last_save:%llu\r\n", server.mvcc_rdb_clock_entries_dropped_last_save,
                 "rreplay_dedupe_entries:%lu\r\n", server.rreplay_seen ? dictSize(server.rreplay_seen) : 0));

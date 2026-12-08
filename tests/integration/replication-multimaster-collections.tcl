@@ -1,0 +1,128 @@
+# Element-level LWW for hashes, sets and sorted sets.
+# Each case applies the same RREPLAY frames in all orders, each order to a different key. All keys must have the same final state.
+
+proc mm_perms {l} {
+    if {[llength $l] <= 1} {return [list $l]}
+    set out {}
+    for {set i 0} {$i < [llength $l]} {incr i} {
+        foreach p [mm_perms [lreplace $l $i $i]] {
+            lappend out [linsert $p 0 [lindex $l $i]]
+        }
+    }
+    return $out
+}
+
+proc mm_coll_state {r key} {
+    set state [list [$r type $key] [$r debug digest-value $key] [$r pexpiretime $key]]
+    if {[$r type $key] eq {hash}} {
+        foreach f [lsort [$r hkeys $key]] {
+            lappend state $f [lindex [$r hpexpiretime $key FIELDS 1 $f] 0]
+        }
+    }
+    return $state
+}
+
+start_server {tags {"repl external:skip"} overrides {save {}}} {
+    r config set active-replica yes
+    r config set multi-master yes
+    r config set replica-read-only no
+    set peer [valkey_client]
+    $peer select 9
+    assert_equal OK [$peer replconf capa rreplay-peer]
+    set ::mm_origin 2222222222222222222222222222222222222222
+    set ::mm_rid 0
+    set far [expr {[clock milliseconds] + 3600000}]
+
+    proc mm_apply {peer key frames} {
+        foreach f $frames {
+            incr ::mm_rid
+            set cmd [string map [list KEY $key] [lrange $f 1 end]]
+            $peer rreplay $::mm_origin 9 $::mm_rid [lindex $f 0] {*}$cmd
+        }
+    }
+
+    # Apply base, then each order of frames to the key name:N. Return the state of name:0. Fail if a key differs.
+    proc mm_converge {peer name base frames} {
+        set i 0
+        set want {}
+        foreach order [mm_perms $frames] {
+            set key "$name:$i"
+            mm_apply $peer $key $base
+            mm_apply $peer $key $order
+            set got [mm_coll_state r $key]
+            if {$i == 0} {
+                set want $got
+            } elseif {$got ne $want} {
+                fail "$name: order $order gives $got, order 0 gives $want"
+            }
+            incr i
+        }
+        return $want
+    }
+
+    test {MM collections: concurrent HSET of different fields converge} {
+        mm_converge $peer c:hf {{100 HSET KEY f0 v0}} {{200 HSET KEY f1 a} {201 HSET KEY f2 b} {202 HDEL KEY f0}}
+        assert_equal {f1 a f2 b} [lsort -stride 2 [r hgetall c:hf:0]]
+    }
+
+    test {MM collections: same field, newest write wins} {
+        mm_converge $peer c:same {{100 HSET KEY f v0}} {{200 HSET KEY f x} {300 HSET KEY f y} {250 HDEL KEY f}}
+        assert_equal y [r hget c:same:0 f]
+    }
+
+    test {MM collections: newer HDEL wins over older HSET} {
+        mm_converge $peer c:hdel {{100 HSET KEY f0 v0}} {{300 HDEL KEY f0} {200 HSET KEY f0 x}}
+        assert_equal 0 [r exists c:hdel:0]
+    }
+
+    test {MM collections: HSETNX is applied as HSET of the origin} {
+        mm_converge $peer c:hsetnx {{100 HSET KEY f0 v0}} {{200 HSETNX KEY f1 a} {150 HSET KEY f1 b}}
+        assert_equal a [r hget c:hsetnx:0 f1]
+    }
+
+    test {MM collections: old DEL removes only older elements} {
+        mm_converge $peer c:del {{100 HSET KEY f0 v0}} {{200 DEL KEY} {300 HSET KEY f1 a} {150 HSET KEY f2 b}}
+        assert_equal {f1 a} [r hgetall c:del:0]
+    }
+
+    test {MM collections: old DEL keeps newer field TTL} {
+        mm_converge $peer c:delttl {{100 HSET KEY f0 v0}} [list {200 DEL KEY} [list 300 HSETEX KEY PXAT $far FIELDS 1 f1 a]]
+        assert_equal $far [r hpexpiretime c:delttl:0 FIELDS 1 f1]
+    }
+
+    test {MM collections: field TTL and value have one clock} {
+        mm_converge $peer c:fttl {{100 HSET KEY f0 v0}} [list [list 200 HSETEX KEY PXAT $far FIELDS 1 f0 v0] {150 HSET KEY f0 v1}]
+        assert_equal v0 [r hget c:fttl:0 f0]
+        assert_equal $far [r hpexpiretime c:fttl:0 FIELDS 1 f0]
+    }
+
+    test {MM collections: key TTL and element writes are independent} {
+        mm_converge $peer c:kttl {{100 HSET KEY f0 v0}} [list {200 HSET KEY f1 a} [list 150 PEXPIREAT KEY $far] {160 PERSIST KEY}]
+        assert_equal -1 [r pexpiretime c:kttl:0]
+        assert_equal 2 [r hlen c:kttl:0]
+        mm_converge $peer c:kttl2 {{100 HSET KEY f0 v0}} [list {200 HSET KEY f1 a} [list 150 PEXPIREAT KEY $far]]
+        assert_equal $far [r pexpiretime c:kttl2:0]
+    }
+
+    test {MM collections: concurrent SADD and SREM converge} {
+        mm_converge $peer c:set {{100 SADD KEY m0}} {{200 SADD KEY m1} {210 SREM KEY m0} {205 SADD KEY m0 m2}}
+        assert_equal {m1 m2} [lsort [r smembers c:set:0]]
+    }
+
+    test {MM collections: concurrent ZADD and ZREM converge} {
+        mm_converge $peer c:zset {{100 ZADD KEY 1 a}} {{200 ZADD KEY 5 a} {150 ZADD KEY 3 a} {210 ZADD KEY 2 b} {220 ZREM KEY b}}
+        assert_equal {a 5} [r zrange c:zset:0 0 -1 withscores]
+    }
+
+    test {MM collections: an old element write after a full key write is rejected} {
+        mm_apply $peer c:full {{100 HSET KEY f0 v0} {300 DEL KEY} {200 HSET KEY f1 a}}
+        assert_equal 0 [r exists c:full]
+        mm_apply $peer c:full {{400 HSET KEY f2 b} {350 HSET KEY f3 c} {250 HSET KEY f4 d}}
+        assert_equal {f2 b f3 c} [lsort -stride 2 [r hgetall c:full]]
+    }
+
+    test {MM collections: old FLUSHDB removes only older elements} {
+        mm_converge $peer c:flush {{100 HSET KEY f0 v0} {101 SET c:flush:str x}} {{200 FLUSHDB} {300 HSET KEY f1 a}}
+        assert_equal {f1 a} [r hgetall c:flush:0]
+    }
+}

@@ -1492,9 +1492,12 @@ static int mvccIsFlushCommand(struct serverCommand *cmd) {
     return cmd != NULL && (cmd->proc == flushdbCommand || cmd->proc == flushallCommand);
 }
 
+static void mvccFlushKeyElems(int dbid, uint64_t ts, list *survivors);
+
 /* Apply a FLUSHDB (one dbid) or FLUSHALL (dbid -1) with clock ts, with LWW.
  * With delete_keys, remove only the keys that are not newer than ts. A key that the local node wrote later stays.
- * Key clocks that are not newer than ts are not necessary after the flush, so remove them. */
+ * Key clocks that are not newer than ts are not necessary after the flush, so remove them.
+ * A newer hash, set or sorted set loses its element writes that are older than ts. */
 static void mvccApplyFlush(int dbid, uint64_t ts, int delete_keys) {
     if (ts == 0 || server.mvcc_db_flush_clock == NULL) return;
     int first = dbid < 0 ? 0 : dbid;
@@ -1507,15 +1510,13 @@ static void mvccApplyFlush(int dbid, uint64_t ts, int delete_keys) {
         if (!delete_keys || db == NULL) continue;
 
         list *victims = listCreate();
+        list *survivors = listCreate();
         kvstoreIterator *kvs_it = kvstoreIteratorInit(db->keys, HASHTABLE_ITER_SAFE);
         void *next;
         while (kvstoreIteratorNext(kvs_it, &next)) {
             sds key = objectGetKey((robj *)next);
             robj *keyobj = createStringObject(key, sdslen(key));
-            if (mvccGetOwnKeyClock(d, keyobj) <= ts)
-                listAddNodeTail(victims, keyobj);
-            else
-                decrRefCount(keyobj);
+            listAddNodeTail(mvccGetOwnKeyClock(d, keyobj) <= ts ? victims : survivors, keyobj);
         }
         kvstoreIteratorRelease(kvs_it);
 
@@ -1531,7 +1532,12 @@ static void mvccApplyFlush(int dbid, uint64_t ts, int delete_keys) {
             decrRefCount(keyobj);
         }
         listRelease(victims);
+        mvccFlushKeyElems(d, ts, survivors);
+        listRewind(survivors, &li);
+        while ((ln = listNext(&li)) != NULL) decrRefCount(listNodeValue(ln));
+        listRelease(survivors);
     }
+    if (!delete_keys) mvccFlushKeyElems(dbid, ts, NULL);
 
     if (server.mvcc_key_clock) {
         dictIterator *di = dictGetSafeIterator(server.mvcc_key_clock);
@@ -1718,7 +1724,7 @@ static int mvccCommandIsFresh(struct serverCommand *cmd, robj **argv, int argc, 
     int fresh = 1;
     for (int i = 0; i < numkeys; i++) {
         int pos = result.keys[i].pos;
-        if (pos < 0 || pos >= argc) continue;
+        if (pos < 0 || pos >= argc || (result.keys[i].flags & CMD_KEY_RO)) continue;
 
         uint64_t current = mvccGetKeyClock(dbid, argv[pos]);
         if (ts < current) {
@@ -1773,6 +1779,405 @@ static void freeOwnedArgvVector(robj **argv, int argc) {
     zfree(argv);
 }
 
+
+typedef struct mvccClock {
+    uint64_t ts;
+    char *tie_break;
+} mvccClock;
+
+typedef struct mvccKeyElems {
+    mvccClock key;
+    mvccClock reset;
+    mvccClock meta;
+    dict *elems;
+} mvccKeyElems;
+
+static void mvccClockSet(mvccClock *c, uint64_t ts, const char *tie_break) {
+    zfree(c->tie_break);
+    c->ts = ts;
+    c->tie_break = tie_break ? zstrdup(tie_break) : NULL;
+}
+
+/* Same order as mvccKeyIsFresh(): a missing tie-break does not lose a tie. */
+static int mvccClockIsNewer(uint64_t ts, const char *tie_break, const mvccClock *c) {
+    if (ts != c->ts) return ts > c->ts;
+    if (tie_break == NULL || c->tie_break == NULL) return 1;
+    return strcmp(tie_break, c->tie_break) > 0;
+}
+
+static void mvccClockDictValDestructor(void *val) {
+    mvccClock *c = val;
+    zfree(c->tie_break);
+    zfree(c);
+}
+
+static void mvccKeyElemsDestructor(void *val) {
+    mvccKeyElems *e = val;
+    zfree(e->key.tie_break);
+    zfree(e->reset.tie_break);
+    zfree(e->meta.tie_break);
+    dictRelease(e->elems);
+    zfree(e);
+}
+
+static dictType mvccElemClockDictType = {dictSdsHash, NULL, dictSdsKeyCompare, dictSdsDestructor, mvccClockDictValDestructor, NULL};
+static dictType mvccKeyElemsDictType = {dictSdsHash, NULL, dictSdsKeyCompare, dictSdsDestructor, mvccKeyElemsDestructor, NULL};
+
+static sds mvccObjectToSds(robj *o) {
+    if (o->encoding == OBJ_ENCODING_INT) return sdsfromlonglong((long long)objectGetVal(o));
+    return sdsdup(objectGetVal(o));
+}
+
+static int mvccTieBreakEqual(const char *a, const char *b) {
+    if (a == NULL || b == NULL) return a == b;
+    return strcmp(a, b) == 0;
+}
+
+/* Return the element clocks of a key. The entry is valid only while the key clock is the clock that the last element write left.
+ * Any other change of the key clock (a write of the full key, a flush, a full sync merge) makes the entry stale, so remove it.
+ * With create, make a new entry. Its reset and meta clocks are the current key clock. */
+static mvccKeyElems *mvccGetKeyElems(int dbid, robj *keyobj, int create) {
+    if (dbid < 0 || keyobj == NULL) return NULL;
+    uint64_t key_ts = mvccGetKeyClock(dbid, keyobj);
+    char *key_tb = mvccGetKeyTieBreak(dbid, keyobj);
+    sds key = mvccComposeKey(dbid, keyobj);
+    dictEntry *de = server.mvcc_key_elems ? dictFind(server.mvcc_key_elems, key) : NULL;
+    if (de != NULL) {
+        mvccKeyElems *e = dictGetVal(de);
+        if (e->key.ts == key_ts && mvccTieBreakEqual(e->key.tie_break, key_tb)) {
+            sdsfree(key);
+            return e;
+        }
+        dictDelete(server.mvcc_key_elems, key);
+    }
+    if (!create) {
+        sdsfree(key);
+        return NULL;
+    }
+    if (server.mvcc_key_elems == NULL) server.mvcc_key_elems = dictCreate(&mvccKeyElemsDictType);
+    mvccKeyElems *e = zcalloc(sizeof(*e));
+    mvccClockSet(&e->key, key_ts, key_tb);
+    mvccClockSet(&e->reset, key_ts, key_tb);
+    mvccClockSet(&e->meta, key_ts, key_tb);
+    e->elems = dictCreate(&mvccElemClockDictType);
+    dictAdd(server.mvcc_key_elems, key, e);
+    return e;
+}
+
+static void mvccDropKeyElems(int dbid, robj *keyobj) {
+    if (server.mvcc_key_elems == NULL || dbid < 0 || keyobj == NULL) return;
+    sds key = mvccComposeKey(dbid, keyobj);
+    dictDelete(server.mvcc_key_elems, key);
+    sdsfree(key);
+}
+
+static const mvccClock *mvccGetElemClock(mvccKeyElems *e, robj *elem) {
+    sds name = mvccObjectToSds(elem);
+    dictEntry *de = dictFind(e->elems, name);
+    sdsfree(name);
+    return de ? dictGetVal(de) : &e->reset;
+}
+
+/* Find the elements of a write to one element of a hash, set or sorted set.
+ * Elements are at first, first + stride, ...; the name is at offset elem_off. count_pos is the FIELDS count, or -1.
+ * ZADD with INCR is not an element write: its result depends on the old score. */
+static int mvccElementWriteSpec(struct serverCommand *cmd, robj **argv, int argc, int *first, int *stride, int *elem_off, int *count_pos) {
+    *elem_off = 0;
+    *count_pos = -1;
+    if (cmd == NULL || argc < 3) return 0;
+    if (cmd->proc == hsetCommand || cmd->proc == hsetnxCommand) {
+        *first = 2;
+        *stride = 2;
+        return (argc - 2) % 2 == 0;
+    }
+    if (cmd->proc == hdelCommand || cmd->proc == saddCommand || cmd->proc == sremCommand || cmd->proc == zremCommand) {
+        *first = 2;
+        *stride = 1;
+        return 1;
+    }
+    if (cmd->proc == zaddCommand) {
+        int i = 2;
+        for (; i < argc && sdsEncodedObject(argv[i]); i++) {
+            sds opt = objectGetVal(argv[i]);
+            if (!strcasecmp(opt, "INCR")) return 0;
+            if (strcasecmp(opt, "NX") && strcasecmp(opt, "XX") && strcasecmp(opt, "GT") && strcasecmp(opt, "LT") && strcasecmp(opt, "CH")) break;
+        }
+        *first = i;
+        *stride = 2;
+        *elem_off = 1;
+        return i < argc && (argc - i) % 2 == 0;
+    }
+    if (cmd->proc == hsetexCommand || cmd->proc == hpexpireatCommand || cmd->proc == hexpireatCommand || cmd->proc == hpersistCommand) {
+        for (int i = 2; i + 1 < argc; i++) {
+            if (!sdsEncodedObject(argv[i]) || strcasecmp(objectGetVal(argv[i]), "FIELDS")) continue;
+            long long n = 0;
+            if (getLongLongFromObject(argv[i + 1], &n) != C_OK || n <= 0) return 0;
+            *count_pos = i + 1;
+            *first = i + 2;
+            *stride = cmd->proc == hsetexCommand ? 2 : 1;
+            return n * *stride == argc - *first;
+        }
+    }
+    return 0;
+}
+
+static int mvccIsKeyMetaCommand(struct serverCommand *cmd) {
+    return cmd != NULL && (cmd->proc == pexpireatCommand || cmd->proc == expireatCommand || cmd->proc == persistCommand);
+}
+
+static int mvccIsKeyDeleteCommand(struct serverCommand *cmd) {
+    return cmd != NULL && (cmd->proc == delCommand || cmd->proc == unlinkCommand);
+}
+
+/* Record the clock of an element write, a key TTL write or a write of the full key.
+ * An element write or a TTL write never moves the key clock back. */
+static void mvccStampElementWrite(struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break) {
+    int first, stride, elem_off, count_pos;
+    int elem_write = mvccElementWriteSpec(cmd, argv, argc, &first, &stride, &elem_off, &count_pos);
+    mvccKeyElems *e = mvccGetKeyElems(dbid, argv[1], 1);
+    if (elem_write) {
+        for (int i = first; i + elem_off < argc; i += stride) {
+            sds name = mvccObjectToSds(argv[i + elem_off]);
+            dictEntry *de = dictFind(e->elems, name);
+            if (de == NULL) {
+                mvccClock *c = zcalloc(sizeof(*c));
+                mvccClockSet(c, ts, tie_break);
+                dictAdd(e->elems, name, c);
+            } else {
+                mvccClockSet(dictGetVal(de), ts, tie_break);
+                sdsfree(name);
+            }
+        }
+    } else {
+        mvccClockSet(&e->meta, ts, tie_break);
+    }
+    if (mvccClockIsNewer(ts, tie_break, &e->key)) {
+        mvccSetKeyClock(dbid, argv[1], ts);
+        mvccSetKeyTieBreak(dbid, argv[1], tie_break);
+        mvccClockSet(&e->key, ts, tie_break);
+    }
+}
+
+/* Return a payload with only the elements that are newer than their element clock and the reset clock of the key, or NULL if no element is newer.
+ * A TTL write of the key is compared with the meta clock. HSETNX becomes HSET: the origin applied it, so it wins as a normal write. */
+static robj **mvccBuildFreshElementPayload(struct serverCommand **cmdp, robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break, int *out_argc) {
+    struct serverCommand *cmd = *cmdp;
+    *out_argc = 0;
+    mvccKeyElems *e = mvccGetKeyElems(dbid, argv[1], 0);
+    if (mvccIsKeyMetaCommand(cmd)) {
+        if (e != NULL && !mvccClockIsNewer(ts, tie_break, &e->meta)) return NULL;
+        if (e == NULL && !mvccKeyIsFresh(dbid, argv[1], ts, tie_break)) return NULL;
+        *out_argc = argc;
+        return cloneArgvWithRef(argv, argc);
+    }
+
+    int first, stride, elem_off, count_pos;
+    mvccElementWriteSpec(cmd, argv, argc, &first, &stride, &elem_off, &count_pos);
+    robj **out = zmalloc(sizeof(robj *) * argc);
+    int n = 0;
+    for (int i = 0; i < first; i++) {
+        out[n] = argv[i];
+        incrRefCount(out[n++]);
+    }
+    int kept = 0;
+    for (int i = first; i + stride <= argc; i += stride) {
+        if (e != NULL && !mvccClockIsNewer(ts, tie_break, mvccGetElemClock(e, argv[i + elem_off]))) continue;
+        if (e != NULL && !mvccClockIsNewer(ts, tie_break, &e->reset)) continue;
+        if (e == NULL && !mvccKeyIsFresh(dbid, argv[1], ts, tie_break)) continue;
+        for (int j = 0; j < stride; j++) {
+            out[n] = argv[i + j];
+            incrRefCount(out[n++]);
+        }
+        kept++;
+    }
+    if (kept == 0) {
+        freeOwnedArgvVector(out, n);
+        return NULL;
+    }
+    if (count_pos >= 0) {
+        decrRefCount(out[count_pos]);
+        out[count_pos] = createStringObjectFromLongLong(kept);
+    }
+    if (cmd->proc == hsetnxCommand) {
+        decrRefCount(out[0]);
+        out[0] = createStringObject("HSET", 4);
+        *cmdp = lookupCommandByCString("hset");
+    }
+    *out_argc = n;
+    return out;
+}
+
+/* Run a command on behalf of the replay path. argv is owned by the call. AOF gets the command, the replicas do not. */
+static void mvccExecLocal(int dbid, robj **argv, int argc) {
+    struct serverCommand *cmd = lookupCommand(argv, argc);
+    client *c = cmd ? createClient(NULL) : NULL;
+    if (c == NULL) {
+        freeOwnedArgvVector(argv, argc);
+        return;
+    }
+    c->raw_flag = 0;
+    c->flag.fake = 1;
+    c->flag.deny_blocking = 1;
+    selectDb(c, dbid);
+    c->argc = argc;
+    c->argv = argv;
+    c->argv_len = argc;
+    c->cmd = c->lastcmd = c->realcmd = cmd;
+    c->slot = -1;
+    server.rreplay_exec_depth++;
+    call(c, CMD_CALL_PROPAGATE_AOF);
+    server.rreplay_exec_depth--;
+    freeClient(c);
+}
+
+static robj **mvccArgv(int argc, const char *name, robj *key) {
+    robj **argv = zmalloc(sizeof(robj *) * argc);
+    argv[0] = createStringObject(name, strlen(name));
+    argv[1] = key;
+    incrRefCount(key);
+    return argv;
+}
+
+/* Apply an old delete of the full key (DEL or a flush, clock ts) to a hash, set or sorted set that has newer element writes.
+ * Elements that are not newer than ts go. Newer elements, with their values and field TTLs, stay. The key TTL stays only if it is newer than ts. */
+static void mvccApplyOldKeyDelete(int dbid, robj *keyobj, uint64_t ts, const char *tie_break) {
+    mvccKeyElems *e = mvccGetKeyElems(dbid, keyobj, 0);
+    if (e == NULL || !mvccClockIsNewer(ts, tie_break, &e->reset)) return;
+    serverDb *db = server.db[dbid];
+    robj *o = lookupKeyReadWithFlags(db, keyobj, LOOKUP_NOEFFECTS);
+    if (o != NULL && o->type != OBJ_HASH && o->type != OBJ_SET && o->type != OBJ_ZSET) return;
+
+    int type = o ? o->type : OBJ_HASH;
+    long long key_expire = o ? getExpire(db, keyobj) : -1;
+    int keep_ttl = key_expire != -1 && mvccClockIsNewer(e->meta.ts, e->meta.tie_break, &(mvccClock){ts, (char *)tie_break});
+    unsigned long max = dictSize(e->elems);
+    robj **add = mvccArgv(2 + max * 2, type == OBJ_HASH ? "HSET" : (type == OBJ_SET ? "SADD" : "ZADD"), keyobj);
+    int add_argc = 2;
+    list *field_ttls = listCreate();
+
+    dictIterator *di = dictGetSafeIterator(e->elems);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        sds name = dictGetKey(de);
+        mvccClock *c = dictGetVal(de);
+        if (!mvccClockIsNewer(c->ts, c->tie_break, &(mvccClock){ts, (char *)tie_break})) {
+            dictDelete(e->elems, name);
+            continue;
+        }
+        if (o == NULL) continue;
+        if (type == OBJ_HASH) {
+            unsigned char *vstr = NULL;
+            unsigned int vlen = 0;
+            long long vll = 0, expiry = EXPIRY_NONE;
+            if (hashTypeGetValue(o, name, &vstr, &vlen, &vll, &expiry) == C_ERR) continue;
+            add[add_argc++] = createStringObject(name, sdslen(name));
+            add[add_argc++] = vstr ? createStringObject((char *)vstr, vlen) : createStringObjectFromLongLong(vll);
+            if (expiry != EXPIRY_NONE) {
+                robj **ttl = mvccArgv(6, "HPEXPIREAT", keyobj);
+                ttl[2] = createStringObjectFromLongLong(expiry);
+                ttl[3] = createStringObject("FIELDS", 6);
+                ttl[4] = createStringObjectFromLongLong(1);
+                ttl[5] = createStringObject(name, sdslen(name));
+                listAddNodeTail(field_ttls, ttl);
+            }
+        } else if (type == OBJ_SET) {
+            if (!setTypeIsMember(o, name)) continue;
+            add[add_argc++] = createStringObject(name, sdslen(name));
+        } else {
+            double score;
+            if (zsetScore(o, name, &score) == C_ERR) continue;
+            add[add_argc++] = createStringObjectFromLongDouble(score, 0);
+            add[add_argc++] = createStringObject(name, sdslen(name));
+        }
+    }
+    dictReleaseIterator(di);
+
+    if (o != NULL) {
+        mvccExecLocal(dbid, mvccArgv(2, "DEL", keyobj), 2);
+        if (add_argc > 2) {
+            mvccExecLocal(dbid, add, add_argc);
+            add = NULL;
+        }
+        listIter li;
+        listNode *ln;
+        listRewind(field_ttls, &li);
+        while ((ln = listNext(&li)) != NULL) mvccExecLocal(dbid, listNodeValue(ln), 6);
+        if (keep_ttl && add_argc > 2) {
+            robj **ttl = mvccArgv(3, "PEXPIREAT", keyobj);
+            ttl[2] = createStringObjectFromLongLong(key_expire);
+            mvccExecLocal(dbid, ttl, 3);
+        }
+    } else {
+        listIter li;
+        listNode *ln;
+        listRewind(field_ttls, &li);
+        while ((ln = listNext(&li)) != NULL) freeOwnedArgvVector(listNodeValue(ln), 6);
+    }
+    if (add) freeOwnedArgvVector(add, add_argc);
+    listRelease(field_ttls);
+
+    mvccClockSet(&e->reset, ts, tie_break);
+    if (!keep_ttl) mvccClockSet(&e->meta, ts, tie_break);
+}
+
+/* DEL and UNLINK with LWW for each key. A key that is newer than the delete stays, but its element writes that are older than the delete go. */
+static robj **mvccBuildFreshDeletePayload(robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break, int *out_argc) {
+    robj **out = zmalloc(sizeof(robj *) * argc);
+    out[0] = argv[0];
+    incrRefCount(out[0]);
+    int n = 1;
+    for (int i = 1; i < argc; i++) {
+        if (mvccKeyIsFresh(dbid, argv[i], ts, tie_break)) {
+            out[n] = argv[i];
+            incrRefCount(out[n++]);
+        } else {
+            mvccApplyOldKeyDelete(dbid, argv[i], ts, tie_break);
+        }
+    }
+    *out_argc = n;
+    if (n > 1) return out;
+    freeOwnedArgvVector(out, n);
+    *out_argc = 0;
+    return NULL;
+}
+
+static int mvccKeyHasElements(int dbid, robj *keyobj) {
+    if (mvccGetKeyElems(dbid, keyobj, 0)) return 1;
+    robj *o = lookupKeyReadWithFlags(server.db[dbid], keyobj, LOOKUP_NOEFFECTS);
+    return o && (o->type == OBJ_HASH || o->type == OBJ_SET || o->type == OBJ_ZSET);
+}
+
+static int mvccIsElementWrite(struct serverCommand *cmd, robj **argv, int argc, int dbid) {
+    int first, stride, elem_off, count_pos;
+    if (argc < 2 || dbid < 0) return 0;
+    if (mvccElementWriteSpec(cmd, argv, argc, &first, &stride, &elem_off, &count_pos)) return 1;
+    return mvccIsKeyMetaCommand(cmd) && mvccKeyHasElements(dbid, argv[1]);
+}
+
+/* After a flush with clock ts: remove element clocks of keys that the flush removed, and apply the flush to newer keys as an old DEL. */
+static void mvccFlushKeyElems(int dbid, uint64_t ts, list *survivors) {
+    if (server.mvcc_key_elems == NULL) return;
+    dictIterator *di = dictGetSafeIterator(server.mvcc_key_elems);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        sds mvcc_key = dictGetKey(de);
+        mvccKeyElems *e = dictGetVal(de);
+        uint64_t dbid_be;
+        memcpy(&dbid_be, mvcc_key, sizeof(dbid_be));
+        if (dbid >= 0 && ntohu64(dbid_be) != (uint64_t)dbid) continue;
+        if (e->key.ts <= ts) dictDelete(server.mvcc_key_elems, mvcc_key);
+    }
+    dictReleaseIterator(di);
+    if (survivors == NULL) return;
+    listIter li;
+    listNode *ln;
+    listRewind(survivors, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        robj *keyobj = listNodeValue(ln);
+        mvccApplyOldKeyDelete(dbid, keyobj, ts, NULL);
+    }
+}
+
 /* Build an MSET payload containing only fresh key/value pairs.
  * Returns a newly allocated argv array with owned references. */
 static robj **mvccBuildFreshMsetPayload(robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break, int *out_argc) {
@@ -1804,6 +2209,10 @@ static robj **mvccBuildFreshMsetPayload(robj **argv, int argc, int dbid, uint64_
 
 static void mvccStampCommandKeys(struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break) {
     if (ts == 0 || dbid < 0 || cmd == NULL) return;
+    if (mvccIsElementWrite(cmd, argv, argc, dbid)) {
+        mvccStampElementWrite(cmd, argv, argc, dbid, ts, tie_break);
+        return;
+    }
 
     getKeysResult result;
     initGetKeysResult(&result);
@@ -1815,9 +2224,10 @@ static void mvccStampCommandKeys(struct serverCommand *cmd, robj **argv, int arg
 
     for (int i = 0; i < numkeys; i++) {
         int pos = result.keys[i].pos;
-        if (pos < 0 || pos >= argc) continue;
+        if (pos < 0 || pos >= argc || (result.keys[i].flags & CMD_KEY_RO)) continue;
         mvccSetKeyClock(dbid, argv[pos], ts);
         mvccSetKeyTieBreak(dbid, argv[pos], tie_break);
+        mvccDropKeyElems(dbid, argv[pos]);
     }
 
     getKeysFreeResult(&result);
@@ -1859,7 +2269,8 @@ static int rreplayCommandIsRiskyRmw(struct serverCommand *cmd) {
             cmd->proc == incrCommand || cmd->proc == decrCommand ||
             cmd->proc == incrbyCommand || cmd->proc == decrbyCommand ||
             cmd->proc == incrbyfloatCommand || cmd->proc == hincrbyCommand ||
-            cmd->proc == hincrbyfloatCommand || cmd->proc == zincrbyCommand);
+            cmd->proc == hincrbyfloatCommand || cmd->proc == zincrbyCommand ||
+            cmd->proc == hpexpireatCommand || cmd->proc == hpersistCommand);
 }
 
 static robj *rreplayDupCurrentStringValueFromDb(int dbid, robj *keyobj) {
@@ -1884,7 +2295,8 @@ static robj **rreplayBuildSetCanonicalPayload(robj *keyobj, robj *valueobj, int 
 }
 
 /* Convert risky local RMW writes into deterministic absolute writes before
- * wrapping them in RREPLAY, so replay stays convergent. */
+ * wrapping them in RREPLAY, so replay stays convergent.
+ * A field TTL write becomes HSETEX PXAT or HSET with the current values: the value and the TTL of a field then have one element clock. */
 static robj **rreplayBuildCanonicalRmwPayload(int dbid, struct serverCommand *cmd, robj **argv, int argc, int *out_argc, const char **reason) {
     if (out_argc) *out_argc = 0;
     if (reason) *reason = "invalid";
@@ -1968,6 +2380,49 @@ static robj **rreplayBuildCanonicalRmwPayload(int dbid, struct serverCommand *cm
         payload[2] = createStringObjectFromLongDouble(score, 0);
         payload[3] = dupStringObject(argv[3]);
         if (out_argc) *out_argc = 4;
+        return payload;
+    }
+
+    if (cmd->proc == hpexpireatCommand || cmd->proc == hpersistCommand) {
+        int first, stride, elem_off, count_pos;
+        robj *o = lookupKeyReadWithFlags(server.db[dbid], argv[1], LOOKUP_NOEFFECTS);
+        long long when = 0;
+        int persist = cmd->proc == hpersistCommand;
+        if (!mvccElementWriteSpec(cmd, argv, argc, &first, &stride, &elem_off, &count_pos) || o == NULL || o->type != OBJ_HASH ||
+            (!persist && getLongLongFromObject(argv[2], &when) != C_OK)) {
+            if (reason) *reason = "unable to read resulting hash fields for canonical replay";
+            return NULL;
+        }
+
+        int head = persist ? 2 : 6;
+        robj **payload = zmalloc(sizeof(robj *) * (head + 2 * (argc - first)));
+        int n = head;
+        for (int i = first; i < argc; i++) {
+            robj *field = getDecodedObject(argv[i]);
+            unsigned char *vstr = NULL;
+            unsigned int vlen = 0;
+            long long vll = 0, expiry = EXPIRY_NONE;
+            if (hashTypeGetValue(o, objectGetVal(field), &vstr, &vlen, &vll, &expiry) == C_OK && expiry == (persist ? EXPIRY_NONE : when)) {
+                payload[n++] = field;
+                payload[n++] = vstr ? createStringObject((char *)vstr, vlen) : createStringObjectFromLongLong(vll);
+            } else {
+                decrRefCount(field);
+            }
+        }
+        if (n == head) {
+            zfree(payload);
+            if (reason) *reason = "no hash field has the resulting TTL";
+            return NULL;
+        }
+        payload[0] = persist ? createStringObject("HSET", 4) : createStringObject("HSETEX", 6);
+        payload[1] = dupStringObject(argv[1]);
+        if (!persist) {
+            payload[2] = createStringObject("PXAT", 4);
+            payload[3] = createStringObjectFromLongLong(when);
+            payload[4] = createStringObject("FIELDS", 6);
+            payload[5] = createStringObjectFromLongLong((n - head) / 2);
+        }
+        if (out_argc) *out_argc = n;
         return payload;
     }
 
@@ -3901,7 +4356,15 @@ void rreplayCommand(client *c) {
 
     robj **exec_payload_argv = NULL;
     int exec_payload_argc = 0;
-    if (payload_cmd->proc == msetCommand && mvcc_ts > 0 && dbid >= 0) {
+    int outer_argc = c->argc;
+    robj **outer_argv = c->argv;
+    if (mvcc_ts > 0 && dbid >= 0 && mvccIsKeyDeleteCommand(payload_cmd)) {
+        exec_payload_argv = mvccBuildFreshDeletePayload(payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break, &exec_payload_argc);
+        if (exec_payload_argv == NULL) goto relay;
+    } else if (mvcc_ts > 0 && mvccIsElementWrite(payload_cmd, payload_argv, payload_argc, (int)dbid)) {
+        exec_payload_argv = mvccBuildFreshElementPayload(&payload_cmd, payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break, &exec_payload_argc);
+        if (exec_payload_argv == NULL) goto relay;
+    } else if (payload_cmd->proc == msetCommand && mvcc_ts > 0 && dbid >= 0) {
         exec_payload_argv = mvccBuildFreshMsetPayload(payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break,
                                                       &exec_payload_argc);
         if (exec_payload_argv == NULL || exec_payload_argc <= 1) {
@@ -3926,9 +4389,6 @@ void rreplayCommand(client *c) {
             return;
         }
     }
-
-    int outer_argc = c->argc;
-    robj **outer_argv = c->argv;
 
     if (mvccIsFlushCommand(payload_cmd)) {
         mvccApplyFlush(payload_cmd->proc == flushallCommand ? -1 : (int)dbid, mvcc_ts, 1);
