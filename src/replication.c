@@ -2263,8 +2263,16 @@ static int rreplayHsetexUsesRelativeTtl(robj **argv, int argc) {
 /* Raw read-modify-write commands are not replay-safe with command-level MVCC.
  * Incoming replay frames with these commands are rejected. Local writes are
  * canonicalized to deterministic absolute writes before wrapping in RREPLAY. */
-static int rreplayCommandIsRiskyRmw(struct serverCommand *cmd) {
+static int rreplayZaddHasIncr(robj **argv, int argc) {
+    for (int i = 2; i < argc && sdsEncodedObject(argv[i]); i++) {
+        if (!strcasecmp(objectGetVal(argv[i]), "INCR")) return 1;
+    }
+    return 0;
+}
+
+static int rreplayCommandIsRiskyRmw(struct serverCommand *cmd, robj **argv, int argc) {
     if (cmd == NULL) return 0;
+    if (cmd->proc == zaddCommand) return rreplayZaddHasIncr(argv, argc);
     return (cmd->proc == appendCommand || cmd->proc == getsetCommand ||
             cmd->proc == incrCommand || cmd->proc == decrCommand ||
             cmd->proc == incrbyCommand || cmd->proc == decrbyCommand ||
@@ -2354,8 +2362,8 @@ static robj **rreplayBuildCanonicalRmwPayload(int dbid, struct serverCommand *cm
         return payload;
     }
 
-    if (cmd->proc == zincrbyCommand) {
-        if (argc != 4) {
+    if (cmd->proc == zincrbyCommand || cmd->proc == zaddCommand) {
+        if (cmd->proc == zincrbyCommand && argc != 4) {
             if (reason) *reason = "ZINCRBY arity mismatch";
             return NULL;
         }
@@ -2365,7 +2373,7 @@ static robj **rreplayBuildCanonicalRmwPayload(int dbid, struct serverCommand *cm
             return NULL;
         }
 
-        robj *member = getDecodedObject(argv[3]);
+        robj *member = getDecodedObject(argv[argc - 1]);
         double score = 0;
         int score_ok = zsetScore(zobj, objectGetVal(member), &score);
         decrRefCount(member);
@@ -2378,7 +2386,7 @@ static robj **rreplayBuildCanonicalRmwPayload(int dbid, struct serverCommand *cm
         payload[0] = createStringObject("ZADD", 4);
         payload[1] = dupStringObject(argv[1]);
         payload[2] = createStringObjectFromLongDouble(score, 0);
-        payload[3] = dupStringObject(argv[3]);
+        payload[3] = dupStringObject(argv[argc - 1]);
         if (out_argc) *out_argc = 4;
         return payload;
     }
@@ -2467,7 +2475,7 @@ static int rreplayCommandIsSupported(struct serverCommand *cmd, robj **argv, int
         return 0;
     }
 
-    if (rreplayCommandIsRiskyRmw(cmd)) {
+    if (rreplayCommandIsRiskyRmw(cmd, argv, argc)) {
         if (reason) *reason = "command is temporarily blocked in replay (risky read-modify-write semantics)";
         return 0;
     }
@@ -3171,7 +3179,7 @@ void replicationFeedPrimaryWithRReplay(int dictid, robj **argv, int argc) {
     int payload_argc = argc;
     int payload_owned = 0;
 
-    if (rreplayCommandIsRiskyRmw(payload_cmd)) {
+    if (rreplayCommandIsRiskyRmw(payload_cmd, argv, argc)) {
         const char *canonical_reason = NULL;
         payload_argv = rreplayBuildCanonicalRmwPayload(dictid, payload_cmd, argv, argc, &payload_argc, &canonical_reason);
         if (payload_argv == NULL || payload_argc <= 0) {

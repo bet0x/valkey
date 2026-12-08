@@ -73,6 +73,7 @@ start_server {overrides {save {}}} {
     mm_check_command $nodeA $nodeB {HSET and HINCRBY} {c:hash} { $nodeA hset c:hash f v n 1; $nodeA hincrby c:hash n 2 }
     mm_check_command $nodeA $nodeB {SADD and SPOP} {c:set} { $nodeA sadd c:set a b c; $nodeA spop c:set }
     mm_check_command $nodeA $nodeB {ZADD and ZINCRBY} {c:zset} { $nodeA zadd c:zset 1 a 2 b; $nodeA zincrby c:zset 5 a }
+    mm_check_command $nodeA $nodeB {ZADD INCR} {c:zincr} { $nodeA zadd c:zincr 1 a; $nodeA zadd c:zincr INCR 5 a; $nodeA zadd c:zincr XX INCR 2 a }
     mm_check_command $nodeA $nodeB {XADD} {c:stream} { $nodeA xadd c:stream * f v; $nodeA xadd c:stream * f w }
     mm_check_command $nodeA $nodeB {XDEL and XTRIM} {c:stream2} {
         set id [$nodeA xadd c:stream2 * f v]

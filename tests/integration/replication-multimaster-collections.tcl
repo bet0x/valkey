@@ -121,6 +121,16 @@ start_server {tags {"repl external:skip"} overrides {save {}}} {
         assert_equal {f2 b f3 c} [lsort -stride 2 [r hgetall c:full]]
     }
 
+    test {MM collections: a raw ZADD INCR frame is rejected} {
+        set raw [valkey_client]
+        $raw select 9
+        assert_equal OK [$raw replconf capa rreplay-peer]
+        incr ::mm_rid
+        catch {$raw rreplay $::mm_origin 9 $::mm_rid 100 ZADD c:zincr INCR 5 a}
+        $raw close
+        assert_equal 0 [r exists c:zincr]
+    }
+
     test {MM collections: old FLUSHDB removes only older elements} {
         mm_converge $peer c:flush {{100 HSET KEY f0 v0} {101 SET c:flush:str x}} {{200 FLUSHDB} {300 HSET KEY f1 a}}
         assert_equal {f1 a} [r hgetall c:flush:0]
