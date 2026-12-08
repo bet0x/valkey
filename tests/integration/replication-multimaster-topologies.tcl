@@ -442,7 +442,8 @@ start_server {overrides {save {}}} {
         for {set i 1} {$i <= 10} {incr i} {
             $nodeA set "mm:resend:$i" "v$i"
         }
-        assert_equal 10 [status $nodeA upstream_runtime_replay_pending_frames]
+        assert {[regexp "host=$nodeC_host,port=$nodeC_port,\[^\r\n\]*replay_pending_frames=(\[0-9\]+)" [$nodeA info replication] -> pending_c]}
+        assert_equal 10 $pending_c
         $nodeA client kill addr "$nodeC_host:$nodeC_port"
         $rd read
         $rd close
