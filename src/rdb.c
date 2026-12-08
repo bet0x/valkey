@@ -4019,7 +4019,7 @@ int rdbLoadRioWithLoadingCtx(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadin
             sdsfree(key);
             decrRefCount(val);
             server.rdb_last_load_keys_expired++;
-        } else if ((rdbflags & RDBFLAGS_MM_MERGE) && !replicationMVCCMergeLoadedKey(db, key, val, expiretime, rsi)) {
+        } else if ((rdbflags & RDBFLAGS_MM_MERGE) && !replicationMVCCMergeLoadedKey(db, key, val, &expiretime, rsi)) {
             sdsfree(key);
             decrRefCount(val);
         } else {

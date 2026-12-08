@@ -131,6 +131,24 @@ start_server {overrides {save {}}} {
         assert_morethan [status $nodeB mvcc_gc_progress_clock] 0
     }
 
+    test {MM progress: GC by progress removes the element entries of keys that exist} {
+        $nodeA set mm:progress:counter 1
+        $nodeA incr mm:progress:counter
+        $nodeA rpush mm:progress:list a
+        wait_for_condition 50 100 {
+            [$nodeB get mm:progress:counter] eq {2} && [$nodeB llen mm:progress:list] == 1
+        } else {
+            fail "the writes did not get to B"
+        }
+        wait_for_condition 100 100 {
+            [status $nodeA mvcc_key_elems_entries] == 0 && [status $nodeB mvcc_key_elems_entries] == 0
+        } else {
+            fail "the element entries were not removed: A=[status $nodeA mvcc_key_elems_entries] B=[status $nodeB mvcc_key_elems_entries]"
+        }
+        assert_equal {2} [$nodeA get mm:progress:counter]
+        assert_equal {a} [$nodeB lrange mm:progress:list 0 -1]
+    }
+
     test {MM progress: a tombstone stays while a peer is paused} {
         set countA [status $nodeA mvcc_key_clock_entries]
         set pidB [srv -1 pid]

@@ -199,6 +199,39 @@ start_server {tags {"repl external:skip"} overrides {save {}}} {
         assert_equal 0 [r exists t:pop:0]
     }
 
+    test {MM value and TTL clocks: a newer TTL write does not block an older value write} {
+        set far2 [expr {$far + 1000}]
+        set st [mm_converge $peer v:str {{100 SET KEY x}} [list [list 300 PEXPIREAT KEY $far] {200 SET KEY y}]]
+        assert_equal {y} [r get v:str:0]
+        assert_equal $far [lindex $st 2]
+        mm_converge $peer v:persist [list [list 100 SET KEY x PXAT $far]] [list {300 PERSIST KEY} [list 200 SET KEY y PXAT $far2]]
+        assert_equal {y} [r get v:persist:0]
+        assert_equal -1 [r pexpiretime v:persist:0]
+        set repairs [s mvcc_sequence_repairs]
+        mm_converge $peer v:list {{100 RPUSH KEY a}} [list [list 300 PEXPIREAT KEY $far] {200 RPUSH KEY b}]
+        assert_equal {a b} [r lrange v:list:0 0 -1]
+        assert_equal $far [r pexpiretime v:list:0]
+        assert_equal $repairs [s mvcc_sequence_repairs]
+    }
+
+    test {MM value and TTL clocks: the TTL of the last TTL write stays after a DEL} {
+        mm_converge $peer v:del {{100 SET KEY x}} [list [list 300 PEXPIREAT KEY $far] {200 DEL KEY} {250 SET KEY y KEEPTTL}]
+        assert_equal {y} [r get v:del:0]
+        assert_equal $far [r pexpiretime v:del:0]
+        mm_converge $peer v:miss {{100 SET KEY x} {150 DEL KEY}} [list [list 300 PEXPIREAT KEY $far] {200 SET KEY y}]
+        assert_equal {y} [r get v:miss:0]
+        assert_equal $far [r pexpiretime v:miss:0]
+        mm_converge $peer v:hash {{100 HSET KEY f v}} [list [list 300 PEXPIREAT KEY $far] {200 DEL KEY} {250 HSET KEY g w}]
+        assert_equal {g w} [r hgetall v:hash:0]
+        assert_equal $far [r pexpiretime v:hash:0]
+    }
+
+    test {MM value and TTL clocks: a write of another type keeps the TTL of the last TTL write} {
+        mm_converge $peer v:type {} [list {100 SET KEY x} [list 150 PEXPIREAT KEY $far] {200 HSET KEY f v}]
+        assert_equal {f v} [r hgetall v:type:0]
+        assert_equal $far [r pexpiretime v:type:0]
+    }
+
     test {MM collections: old FLUSHDB removes only older elements} {
         mm_converge $peer c:flush {{100 HSET KEY f0 v0} {101 SET c:flush:str x}} {{200 FLUSHDB} {300 HSET KEY f1 a}}
         assert_equal {f1 a} [r hgetall c:flush:0]
@@ -224,6 +257,27 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         assert_equal v0 [r hget c:rdb f0]
         mm_apply $peer c:rdbold {{40 HSET KEY x y}}
         assert_equal 0 [r exists c:rdbold]
+        $peer close
+    }
+
+    test {MM value and TTL clocks survive a restart} {
+        set peer [valkey_client]
+        $peer select 9
+        assert_equal OK [$peer replconf capa rreplay-peer]
+        set far [expr {[clock milliseconds] + 3600000}]
+        mm_apply $peer v:rdb [list {1000 SET KEY x} [list 1300 PEXPIREAT KEY $far]]
+        r save
+        $peer close
+        restart_server 0 true false
+        r select 9
+        set peer [valkey_client]
+        $peer select 9
+        assert_equal OK [$peer replconf capa rreplay-peer]
+        mm_apply $peer v:rdb {{1200 SET KEY y}}
+        assert_equal {y} [r get v:rdb]
+        assert_equal $far [r pexpiretime v:rdb]
+        mm_apply $peer v:rdb {{1250 PERSIST KEY}}
+        assert_equal $far [r pexpiretime v:rdb]
         $peer close
     }
 
@@ -346,6 +400,50 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         assert_equal {b} [$nodeA smembers t:peer]
         assert_equal {f v} [$nodeA hgetall t:str]
         assert_morethan [status $nodeA mvcc_type_conflicts] $before
+        $peerA close
+        $peerB close
+    }
+}
+}
+
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no mvcc-tombstone-max-age 0 repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no mvcc-tombstone-max-age 0 repl-diskless-sync-delay 0}} {
+    test {MM full sync merge takes the value and the TTL from the side with the newer clock of each} {
+        set nodeA [srv -1 client]
+        set nodeB [srv 0 client]
+        set peerA [valkey_client -1]
+        set peerB [valkey_client]
+        foreach p [list $peerA $peerB] {
+            $p select 9
+            assert_equal OK [$p replconf capa rreplay-peer]
+        }
+        set far [expr {[clock milliseconds] + 3600000}]
+        mm_apply $peerA v:local [list {100 SET KEY x} [list 300 PEXPIREAT KEY $far]]
+        mm_apply $peerB v:local {{200 SET KEY y}}
+        mm_apply $peerA v:peer {{200 SET KEY y}}
+        mm_apply $peerB v:peer [list {100 SET KEY x} [list 300 PEXPIREAT KEY $far]]
+        mm_apply $peerA v:tomb {{100 SET KEY x} {200 SET KEY y}}
+        mm_apply $peerB v:tomb [list {100 SET KEY x} {150 DEL KEY} [list 300 PEXPIREAT KEY $far]]
+        mm_apply $peerA v:gone {{100 SET KEY x}}
+        mm_apply $peerB v:gone [list {100 SET KEY x} {250 DEL KEY} [list 300 PEXPIREAT KEY $far]]
+        $nodeA select 9
+        $nodeA replicaof [srv 0 host] [srv 0 port]
+        wait_for_condition 100 100 {
+            [status $nodeA master_link_status] eq {up}
+        } else {
+            fail "nodeA did not sync from nodeB"
+        }
+        foreach k {v:local v:peer v:tomb} {
+            assert_equal {y} [$nodeA get $k]
+            assert_equal $far [$nodeA pexpiretime $k]
+        }
+        assert_equal 0 [$nodeA exists v:gone]
+        set peerA [valkey_client -1]
+        $peerA select 9
+        assert_equal OK [$peerA replconf capa rreplay-peer]
+        mm_apply $peerA v:gone {{260 SET KEY z}}
+        assert_equal {z} [$nodeA get v:gone]
+        assert_equal $far [$nodeA pexpiretime v:gone]
         $peerA close
         $peerB close
     }

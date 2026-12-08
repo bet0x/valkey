@@ -1390,8 +1390,12 @@ static int mvccMergeCollectionAtTombstone(int dbid, robj *keyobj, const rdbSaveI
 static void mvccFreePeerKeyElems(void);
 static int mvccMergeLoadedCollection(serverDb *db, sds key, robj *val, long long expire);
 static void mvccApplyOldKeyDelete(int dbid, robj *keyobj, uint64_t ts, const char *tie_break);
+static void mvccGetValueClock(int dbid, robj *keyobj, uint64_t *ts, char **tie_break);
+static int mvccKeyIsFresh(int dbid, robj *keyobj, uint64_t ts, const char *tie_break);
 static void mvccMergeTypeConflictsAfterLoad(void);
 static void mvccMergeDiscardPending(void);
+static int mvccMergeLoadedKey(serverDb *db, sds key, robj *val, long long *expire, const rdbSaveInfo *rsi);
+static int mvccMergeTombstone(int dbid, robj *keyobj, const rdbSaveInfo *rsi, sds mvcc_key, uint64_t ts);
 
 /* Replace the MVCC state with the state of the RDB: key clocks, tie-breaks, flush clocks and element clocks. */
 void replicationApplyRdbMVCCState(const rdbSaveInfo *rsi) {
@@ -2155,17 +2159,6 @@ void replicationMVCCSetKeyClock(int dbid, robj *key, uint64_t ts) {
     mvccSetKeyTieBreak(dbid, key, NULL);
 }
 
-/* Return 1 if a key from a peer RDB must replace the local key. A newer local DEL (a key clock without a key) wins.
- * A key without a clock never wins against a key with a clock. With equal clocks, the higher tie-break wins. */
-static int mvccLoadedKeyWins(int dbid, robj *keyobj, uint64_t ts, const char *tie_break) {
-    uint64_t local = mvccGetKeyClock(dbid, keyobj);
-    if (ts != local) return ts > local;
-    if (ts == 0) return 1;
-    char *local_tie_break = mvccGetKeyTieBreak(dbid, keyobj);
-    if (tie_break == NULL || local_tie_break == NULL) return 1;
-    return strcmp(tie_break, local_tie_break) >= 0;
-}
-
 static uint64_t rdbInfoMVCCKeyClock(const rdbSaveInfo *rsi, sds mvcc_key) {
     if (rsi == NULL || rsi->mvcc_key_clock == NULL) return 0;
     dictEntry *de = dictFind(rsi->mvcc_key_clock, mvcc_key);
@@ -2244,33 +2237,16 @@ static void mvccMergeTypeConflictsAfterLoad(void) {
 }
 
 /* Merge one key of a peer RDB into the local data with LWW.
- * Return 1 if the caller must add the loaded key (the local key is removed first), or 0 if it must discard it.
+ * Return 1 if the caller must add the loaded key (the local key is removed first) with the TTL in *expire, or 0 if it must discard it.
  * A hash, set or sorted set that the local node also has (or has element clocks for) is kept for an element merge after the load. */
-int replicationMVCCMergeLoadedKey(serverDb *db, sds key, robj *val, long long expire, rdbSaveInfo *rsi) {
-    robj keyobj;
-    initStaticStringObject(keyobj, key);
-    if (mvccMergeLoadedCollection(db, key, val, expire)) return 0;
-    sds mvcc_key = mvccComposeKey(db->id, &keyobj);
-    uint64_t ts = rdbInfoMVCCKeyClock(rsi, mvcc_key);
-    char *tie_break = rdbInfoMVCCKeyTieBreak(rsi, mvcc_key);
-    sdsfree(mvcc_key);
-
-    robj *local = dbFind(db, key);
-    if (!mvccLoadedKeyWins(db->id, &keyobj, ts, tie_break)) {
-        if (local != NULL && local->type != val->type) mvccMergeNoteTypeConflict(db->id, &keyobj, ts, tie_break);
-        return 0;
-    }
-    if (local != NULL && local->type != val->type)
-        mvccMergeNoteTypeConflict(db->id, &keyobj, mvccGetKeyClock(db->id, &keyobj), mvccGetKeyTieBreak(db->id, &keyobj));
-    if (mvccLoadedKeyChanges(db, &keyobj, local, ts, tie_break, val, expire)) mvccMergeNoteChange();
-    if (local != NULL) dbSyncDelete(db, &keyobj);
-    mvccAcceptKeyClock(db->id, &keyobj, ts, tie_break);
-    signalModifiedKey(NULL, db, &keyobj);
-    return 1;
+int replicationMVCCMergeLoadedKey(serverDb *db, sds key, robj *val, long long *expire, rdbSaveInfo *rsi) {
+    if (mvccMergeLoadedCollection(db, key, val, *expire)) return 0;
+    return mvccMergeLoadedKey(db, key, val, expire, rsi);
 }
 
 /* Apply the MVCC state of a peer RDB after a merge load. Never move a clock backward.
- * A peer key clock that is newer than the local clock, but has no loaded key, is a DEL on the peer: remove the local key. */
+ * A peer key clock that is newer than the local clock, but has no loaded key, is a DEL or a TTL write on the peer
+ * (mvccMergeTombstone()). */
 void replicationMergeRdbMVCCState(const rdbSaveInfo *rsi) {
     if (rsi == NULL) return;
     if (rsi->mvcc_clock > server.mvcc_clock) server.mvcc_clock = rsi->mvcc_clock;
@@ -2297,18 +2273,9 @@ void replicationMergeRdbMVCCState(const rdbSaveInfo *rsi) {
 
         robj *keyobj = createStringObject(mvcc_key + sizeof(uint64_t), sdslen(mvcc_key) - sizeof(uint64_t));
         if (*clockp > mvccGetKeyClock((int)dbid, keyobj)) {
-            serverDb *db = server.db[dbid];
             mvccMergeNoteChange();
-            if (mvccMergeCollectionAtTombstone((int)dbid, keyobj, rsi, mvcc_key, *clockp)) {
-                decrRefCount(keyobj);
-                continue;
-            }
-            if (db != NULL && dbFind(db, objectGetVal(keyobj)) != NULL) {
-                dbDelete(db, keyobj);
-                signalModifiedKey(NULL, db, keyobj);
-                deleted++;
-            }
-            mvccAcceptKeyClock((int)dbid, keyobj, *clockp, rdbInfoMVCCKeyTieBreak(rsi, mvcc_key));
+            if (!mvccMergeCollectionAtTombstone((int)dbid, keyobj, rsi, mvcc_key, *clockp))
+                deleted += mvccMergeTombstone((int)dbid, keyobj, rsi, mvcc_key, *clockp);
         }
         decrRefCount(keyobj);
     }
@@ -2333,18 +2300,9 @@ static int mvccCommandIsFresh(struct serverCommand *cmd, robj **argv, int argc, 
     for (int i = 0; i < numkeys; i++) {
         int pos = result.keys[i].pos;
         if (pos < 0 || pos >= argc || (result.keys[i].flags & CMD_KEY_RO)) continue;
-
-        uint64_t current = mvccGetKeyClock(dbid, argv[pos]);
-        if (ts < current) {
+        if (!mvccKeyIsFresh(dbid, argv[pos], ts, tie_break)) {
             fresh = 0;
             break;
-        }
-        if (tie_break != NULL && ts == current) {
-            char *current_tie_break = mvccGetKeyTieBreak(dbid, argv[pos]);
-            if (current_tie_break != NULL && strcmp(tie_break, current_tie_break) <= 0) {
-                fresh = 0;
-                break;
-            }
         }
     }
 
@@ -2352,13 +2310,17 @@ static int mvccCommandIsFresh(struct serverCommand *cmd, robj **argv, int argc, 
     return fresh;
 }
 
+/* Return 1 if a write of the value of a key with clock (ts, tie_break) is newer than the last write of the value.
+ * The value clock is in the element entry of the key, if it has one: a newer TTL write must not block an older value write.
+ * Without an entry, the value clock is the key clock. */
 static int mvccKeyIsFresh(int dbid, robj *keyobj, uint64_t ts, const char *tie_break) {
     if (ts == 0 || dbid < 0 || keyobj == NULL) return 1;
 
-    uint64_t current = mvccGetKeyClock(dbid, keyobj);
+    uint64_t current;
+    char *current_tie_break;
+    mvccGetValueClock(dbid, keyobj, &current, &current_tie_break);
     if (ts < current) return 0;
     if (tie_break != NULL && ts == current) {
-        char *current_tie_break = mvccGetKeyTieBreak(dbid, keyobj);
         if (current_tie_break != NULL && strcmp(tie_break, current_tie_break) <= 0) {
             return 0;
         }
@@ -2399,7 +2361,11 @@ typedef struct mvccKeyElems {
     mvccClock meta;
     dict *elems;
     int type; /* Type of the last write that needs a type (OBJ_HASH and so on), also when the key is now empty. -1: not known. */
+    mvccClock value;  /* Last write of the value: an element, list or stream write, a write of the full key, or a DEL. */
+    long long expire; /* Key TTL (unix ms, -1: none) that the last TTL write (meta clock) gave, also when the key is now missing. */
 } mvccKeyElems;
+
+#define MVCC_EXPIRE_UNKNOWN LLONG_MIN
 
 static void mvccClockSet(mvccClock *c, uint64_t ts, const char *tie_break) {
     zfree(c->tie_break);
@@ -2431,6 +2397,7 @@ static void mvccKeyElemsDestructor(void *val) {
     zfree(e->key.tie_break);
     zfree(e->reset.tie_break);
     zfree(e->meta.tie_break);
+    zfree(e->value.tie_break);
     dictRelease(e->elems);
     zfree(e);
 }
@@ -2477,8 +2444,22 @@ static mvccKeyElems *mvccGetKeyElems(int dbid, robj *keyobj, int create) {
     e->elems = dictCreate(&mvccElemClockDictType);
     robj *o = server.db[dbid] ? dbFind(server.db[dbid], objectGetVal(keyobj)) : NULL;
     e->type = o ? o->type : -1;
+    mvccClockSet(&e->value, key_ts, key_tb);
+    e->expire = o ? getExpire(server.db[dbid], keyobj) : -1;
     dictAdd(server.mvcc_key_elems, key, e);
     return e;
+}
+
+/* Return the clock of the last write of the value of a key: the value clock of its element entry, or else the key clock. */
+static void mvccGetValueClock(int dbid, robj *keyobj, uint64_t *ts, char **tie_break) {
+    mvccKeyElems *e = mvccGetKeyElems(dbid, keyobj, 0);
+    if (e != NULL) {
+        *ts = e->value.ts;
+        *tie_break = e->value.tie_break;
+        return;
+    }
+    *ts = mvccGetKeyClock(dbid, keyobj);
+    *tie_break = mvccGetKeyTieBreak(dbid, keyobj);
 }
 
 static void mvccDropKeyElems(int dbid, robj *keyobj) {
@@ -2542,6 +2523,26 @@ static int mvccIsKeyMetaCommand(struct serverCommand *cmd) {
     return cmd != NULL && (cmd->proc == pexpireatCommand || cmd->proc == expireatCommand || cmd->proc == persistCommand);
 }
 
+/* Return the key TTL (unix ms, -1: none) that a TTL write gives: the time of PEXPIREAT or EXPIREAT, or -1 for PERSIST. */
+static long long mvccMetaCommandExpire(struct serverCommand *cmd, robj **argv, int argc) {
+    long long when;
+    if (cmd->proc == persistCommand || argc < 3 || getLongLongFromObject(argv[2], &when) != C_OK) return -1;
+    return cmd->proc == expireatCommand ? when * 1000 : when;
+}
+
+/* Return 1 if a write of the full key also writes its TTL: DEL and UNLINK, and a key that the command removes or
+ * overwrites (RM or OW key flag), except SET with KEEPTTL. Other writes (SET KEEPTTL, SETRANGE, list and stream
+ * writes) keep the TTL. */
+static int mvccWriteSetsKeyTTL(struct serverCommand *cmd, robj **argv, int argc, uint64_t key_flags) {
+    if (cmd->proc == delCommand || cmd->proc == unlinkCommand) return 1;
+    if (!(key_flags & (CMD_KEY_OW | CMD_KEY_RM))) return 0;
+    if (cmd->proc == setCommand) {
+        for (int i = 3; i < argc; i++)
+            if (sdsEncodedObject(argv[i]) && !strcasecmp(objectGetVal(argv[i]), "KEEPTTL")) return 0;
+    }
+    return 1;
+}
+
 static int mvccIsKeyDeleteCommand(struct serverCommand *cmd) {
     return cmd != NULL && (cmd->proc == delCommand || cmd->proc == unlinkCommand);
 }
@@ -2570,6 +2571,7 @@ static void mvccStampElementWrite(struct serverCommand *cmd, robj **argv, int ar
     mvccKeyElems *e = mvccGetKeyElems(dbid, argv[1], 1);
     if (elem_write) {
         e->type = mvccCommandKeyType(cmd);
+        if (mvccClockIsNewer(ts, tie_break, &e->value)) mvccClockSet(&e->value, ts, tie_break);
         for (int i = first; i + elem_off < argc; i += stride) {
             sds name = mvccObjectToSds(argv[i + elem_off]);
             dictEntry *de = dictFind(e->elems, name);
@@ -2584,6 +2586,7 @@ static void mvccStampElementWrite(struct serverCommand *cmd, robj **argv, int ar
         }
     } else {
         mvccClockSet(&e->meta, ts, tie_break);
+        e->expire = mvccMetaCommandExpire(cmd, argv, argc);
     }
     if (mvccClockIsNewer(ts, tie_break, &e->key)) {
         mvccSetKeyClock(dbid, argv[1], ts);
@@ -2694,7 +2697,8 @@ static void mvccApplyOldKeyDelete(int dbid, robj *keyobj, uint64_t ts, const cha
 
     int type = o ? o->type : OBJ_HASH;
     long long key_expire = o ? getExpire(db, keyobj) : -1;
-    int keep_ttl = key_expire != -1 && mvccClockIsNewer(e->meta.ts, e->meta.tie_break, &(mvccClock){ts, (char *)tie_break});
+    int ttl_newer = mvccClockIsNewer(e->meta.ts, e->meta.tie_break, &(mvccClock){ts, (char *)tie_break});
+    int keep_ttl = key_expire != -1 && ttl_newer;
     unsigned long max = dictSize(e->elems);
     robj **add = mvccArgv(2 + max * 2, type == OBJ_HASH ? "HSET" : (type == OBJ_SET ? "SADD" : "ZADD"), keyobj);
     int add_argc = 2;
@@ -2762,7 +2766,11 @@ static void mvccApplyOldKeyDelete(int dbid, robj *keyobj, uint64_t ts, const cha
     listRelease(field_ttls);
 
     mvccClockSet(&e->reset, ts, tie_break);
-    if (!keep_ttl) mvccClockSet(&e->meta, ts, tie_break);
+    if (mvccClockIsNewer(ts, tie_break, &e->value)) mvccClockSet(&e->value, ts, tie_break);
+    if (!ttl_newer) {
+        mvccClockSet(&e->meta, ts, tie_break);
+        e->expire = -1;
+    }
 }
 
 /* DEL and UNLINK with LWW for each key. A key that is newer than the delete stays, but its element writes that are older than the delete go. */
@@ -2786,17 +2794,11 @@ static robj **mvccBuildFreshDeletePayload(robj **argv, int argc, int dbid, uint6
     return NULL;
 }
 
-static int mvccKeyHasElements(int dbid, robj *keyobj) {
-    if (mvccGetKeyElems(dbid, keyobj, 0)) return 1;
-    robj *o = lookupKeyReadWithFlags(server.db[dbid], keyobj, LOOKUP_NOEFFECTS);
-    return o && (o->type == OBJ_HASH || o->type == OBJ_SET || o->type == OBJ_ZSET);
-}
-
 static int mvccIsElementWrite(struct serverCommand *cmd, robj **argv, int argc, int dbid) {
     int first, stride, elem_off, count_pos;
     if (argc < 2 || dbid < 0) return 0;
     if (mvccElementWriteSpec(cmd, argv, argc, &first, &stride, &elem_off, &count_pos)) return 1;
-    return mvccIsKeyMetaCommand(cmd) && mvccKeyHasElements(dbid, argv[1]);
+    return mvccIsKeyMetaCommand(cmd);
 }
 
 /* After a flush with clock ts: remove element clocks of keys that the flush removed, and apply the flush to newer keys as an old DEL. */
@@ -2862,7 +2864,7 @@ static void mvccGcKeyElemsScan(void *privdata, const dictEntry *de) {
     mvccGcScan *gc = privdata;
     mvccKeyElems *e = dictGetVal(de);
     sds mvcc_key = dictGetKey(de);
-    if (e->key.ts < gc->cutoff && !mvccComposedKeyExists(mvcc_key)) {
+    if (e->key.ts < gc->cutoff) {
         listAddNodeTail(gc->victims, sdsdup(mvcc_key));
         return;
     }
@@ -2899,6 +2901,7 @@ static unsigned long mvccGcScanStep(dict *d, unsigned long cursor, dictScanFunct
 
 /* Remove old MVCC state, a part on each call:
  * - the clock of a key that does not exist (the tombstone of a DEL or an expire)
+ * - the element entry of a key with an older key clock: each frame that can arrive is newer than all its clocks
  * - the element clocks of a key: the reset clock gets the newest removed clock, so older element writes are still rejected
  * The cutoff is the higher of:
  * - the progress clock (mmOriginProgressSafeClock()): no frame with an older clock can arrive, so this is always safe
@@ -2958,7 +2961,9 @@ static int mvccDecodeClock(const char **p, const char *end, mvccClock *c) {
 
 /* Save the flush clocks ("mvcc-flush": "<db>:<ts>,...") and the element clocks of each key ("mvcc-elems-N") as RDB AUX fields.
  * mvcc-elems-N: [u32 keylen][mvcc key][key clock][reset clock][meta clock][u32 count] then count x ([u32 len][element][clock]),
- * then [u8 type + 1] (0: not known). An older version ignores the type byte, and a value without it has no known type.
+ * then [u8 type + 1] (0: not known), [value clock], [i64 expire] (the TTL of the last TTL write, -1: none).
+ * An older version ignores these last fields. A value without them has no known type, the key clock as value clock,
+ * and the TTL of the key.
  * A clock is [u64 ts][u16 tie-break length][tie-break]. All numbers are big endian. */
 int replicationMVCCSaveAuxFields(rio *rdb) {
     sds flush = sdsempty();
@@ -2995,6 +3000,9 @@ int replicationMVCCSaveAuxFields(rio *rdb) {
         dictReleaseIterator(ei);
         uint8_t type = (uint8_t)(e->type + 1);
         blob = sdscatlen(blob, &type, 1);
+        mvccEncodeClock(&blob, &e->value);
+        uint64_t expire_be = htonu64((uint64_t)e->expire);
+        blob = sdscatlen(blob, &expire_be, sizeof(expire_be));
         sds auxkey = sdscatprintf(sdsempty(), "mvcc-elems-%lu", id++);
         rc = (int)rdbSaveAuxField(rdb, auxkey, sdslen(auxkey), blob, sdslen(blob));
         sdsfree(auxkey);
@@ -3031,7 +3039,16 @@ static mvccKeyElems *mvccDecodeKeyElems(sds blob, sds *mvcc_key) {
         }
     }
     uint8_t type;
-    if (ok && mvccDecodeBytes(&p, end, &type, 1) && type >= 1 && type <= OBJ_STREAM + 1) e->type = (int)type - 1;
+    uint64_t expire_be;
+    mvccClockSet(&e->value, e->key.ts, e->key.tie_break);
+    e->expire = MVCC_EXPIRE_UNKNOWN;
+    if (ok && mvccDecodeBytes(&p, end, &type, 1)) {
+        if (type >= 1 && type <= OBJ_STREAM + 1) e->type = (int)type - 1;
+        if (mvccDecodeClock(&p, end, &e->value) && mvccDecodeBytes(&p, end, &expire_be, sizeof(expire_be)))
+            e->expire = (long long)ntohu64(expire_be);
+        else
+            mvccClockSet(&e->value, e->key.ts, e->key.tie_break);
+    }
     if (!ok) {
         sdsfree(*mvcc_key);
         mvccKeyElemsDestructor(e);
@@ -3092,6 +3109,12 @@ static void mvccLoadRdbElemsAndFlush(const rdbSaveInfo *rsi, int merge) {
             continue;
         }
         if (merge) mvccMergeNoteChange();
+        if (e->expire == MVCC_EXPIRE_UNKNOWN) {
+            uint64_t dbid = ntohu64(dbid_be);
+            robj *keyobj = createStringObject(mvcc_key + sizeof(dbid_be), sdslen(mvcc_key) - sizeof(dbid_be));
+            e->expire = dbFind(server.db[dbid], objectGetVal(keyobj)) ? getExpire(server.db[dbid], keyobj) : -1;
+            decrRefCount(keyobj);
+        }
         if (server.mvcc_key_elems == NULL) server.mvcc_key_elems = dictCreate(&mvccKeyElemsDictType);
         dictEntry *existing = dictFind(server.mvcc_key_elems, mvcc_key);
         if (existing) {
@@ -3187,6 +3210,8 @@ static mvccKeyElems *mvccSyntheticKeyElems(uint64_t ts, const char *tie_break) {
     mvccClockSet(&e->meta, ts, tie_break);
     e->elems = dictCreate(&mvccElemClockDictType);
     e->type = -1;
+    mvccClockSet(&e->value, ts, tie_break);
+    e->expire = MVCC_EXPIRE_UNKNOWN;
     return e;
 }
 
@@ -3281,9 +3306,12 @@ static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long pe
         if (mvccClockChanges(pe->reset.ts, pe->reset.tie_break, &le->reset)) mvccMergeNoteChange();
         mvccClockSet(&le->reset, pe->reset.ts, pe->reset.tie_break);
     }
-    if (peer != NULL && mvccClockIsNewer(pe->meta.ts, pe->meta.tie_break, &le->meta)) {
+    if (mvccClockIsNewer(pe->value.ts, pe->value.tie_break, &le->value)) mvccClockSet(&le->value, pe->value.ts, pe->value.tie_break);
+    if (mvccClockIsNewer(pe->meta.ts, pe->meta.tie_break, &le->meta)) {
         if (mvccClockChanges(pe->meta.ts, pe->meta.tie_break, &le->meta)) mvccMergeNoteChange();
         mvccClockSet(&le->meta, pe->meta.ts, pe->meta.tie_break);
+        if (peer == NULL) peer_expire = pe->expire != MVCC_EXPIRE_UNKNOWN ? pe->expire : -1;
+        le->expire = peer_expire;
         if (dbFind(db, objectGetVal(keyobj)) != NULL) {
             robj **ttl = mvccArgv(peer_expire == -1 ? 2 : 3, peer_expire == -1 ? "PERSIST" : "PEXPIREAT", keyobj);
             if (peer_expire != -1) ttl[2] = createStringObjectFromLongLong(peer_expire);
@@ -3383,6 +3411,177 @@ static void mvccMergeDiscardPending(void) {
     mvccFreePeerKeyElems();
 }
 
+/* Return 1 if a peer clock wins against a local clock in a merge. A clock 0 (no clock) never wins against a clock.
+ * With equal clocks, the higher tie-break wins. */
+static int mvccLoadedClockWins(const mvccClock *peer, const mvccClock *local) {
+    if (peer->ts != local->ts) return peer->ts > local->ts;
+    if (peer->ts == 0) return 1;
+    if (peer->tie_break == NULL || local->tie_break == NULL) return 1;
+    return strcmp(peer->tie_break, local->tie_break) >= 0;
+}
+
+/* Get the value clock, the TTL clock and the TTL of a key in a merge.
+ * The local side (rsi NULL) uses the local element entry and key; the peer side uses the entry of the peer RDB if it is
+ * valid for the peer key clock. Without an entry both clocks are the key clock. The clocks point to entry or rsi memory.
+ * Return the entry that was used, or NULL. */
+static mvccKeyElems *mvccMergeKeySide(int dbid, robj *keyobj, const rdbSaveInfo *rsi, sds mvcc_key, long long loaded_expire,
+                                      mvccClock *value, mvccClock *meta, long long *expire) {
+    mvccKeyElems *e;
+    if (rsi) {
+        value->ts = rdbInfoMVCCKeyClock(rsi, mvcc_key);
+        value->tie_break = rdbInfoMVCCKeyTieBreak(rsi, mvcc_key);
+        e = mvccFindPeerKeyElems(rsi, mvcc_key);
+        if (e && (e->key.ts != value->ts || !mvccTieBreakEqual(e->key.tie_break, value->tie_break))) e = NULL;
+        *expire = loaded_expire;
+    } else {
+        value->ts = mvccGetKeyClock(dbid, keyobj);
+        value->tie_break = mvccGetKeyTieBreak(dbid, keyobj);
+        e = mvccGetKeyElems(dbid, keyobj, 0);
+        serverDb *db = server.db[dbid];
+        *expire = dbFind(db, objectGetVal(keyobj)) ? getExpire(db, keyobj) : (e && e->expire != MVCC_EXPIRE_UNKNOWN ? e->expire : -1);
+    }
+    *meta = *value;
+    if (e == NULL) return NULL;
+    *value = e->value;
+    *meta = e->meta;
+    if (rsi && e->expire != MVCC_EXPIRE_UNKNOWN) *expire = e->expire;
+    return e;
+}
+
+/* Set the key clock and the clock of the entry (if any) to ts, if ts is newer. */
+static void mvccMergeRaiseKeyClock(int dbid, robj *keyobj, mvccKeyElems *e, const mvccClock *c) {
+    if (c->ts == 0) return;
+    mvccClock cur = {mvccGetKeyClock(dbid, keyobj), mvccGetKeyTieBreak(dbid, keyobj)};
+    if (cur.ts != 0 && !(mvccClockIsNewer(c->ts, c->tie_break, &cur) && mvccClockChanges(c->ts, c->tie_break, &cur))) return;
+    char *tb = c->tie_break ? zstrdup(c->tie_break) : NULL;
+    mvccSetKeyClock(dbid, keyobj, c->ts);
+    mvccSetKeyTieBreak(dbid, keyobj, tb);
+    if (e) mvccClockSet(&e->key, c->ts, tb);
+    if (c->ts > server.mvcc_clock) server.mvcc_clock = c->ts;
+    zfree(tb);
+}
+
+/* The local value stays after a merge. If the peer TTL clock is newer, the key gets it and its TTL in its element entry. */
+static void mvccMergeKeepLocalValue(int dbid, robj *keyobj, int ttl_peer, const mvccClock *meta, long long expire) {
+    if (!ttl_peer || meta->ts == 0) return;
+    mvccKeyElems *e = mvccGetKeyElems(dbid, keyobj, 1);
+    mvccClockSet(&e->meta, meta->ts, meta->tie_break);
+    e->expire = expire;
+    mvccMergeRaiseKeyClock(dbid, keyobj, e, meta);
+}
+
+/* The peer value wins in a merge. The local element entry goes; a copy of the peer entry (pe, or NULL) takes its place.
+ * The TTL clock and the TTL are the newer ones. Without a peer entry, the key gets an entry only if it needs one:
+ * a TTL clock that is newer than the value clock, or a missing key with a known type (type, exists). */
+static void mvccMergeTakePeerValue(int dbid, robj *keyobj, const mvccKeyElems *pe, const mvccClock *value, const mvccClock *meta,
+                                   long long expire, int type, int exists) {
+    mvccDropKeyElems(dbid, keyobj);
+    mvccSetKeyClock(dbid, keyobj, value->ts);
+    mvccSetKeyTieBreak(dbid, keyobj, value->tie_break);
+    if (value->ts > server.mvcc_clock) server.mvcc_clock = value->ts;
+    int meta_newer = mvccClockIsNewer(meta->ts, meta->tie_break, value) && mvccClockChanges(meta->ts, meta->tie_break, value);
+    if (pe == NULL && !meta_newer && (type < 0 || exists)) return;
+    mvccKeyElems *e = mvccGetKeyElems(dbid, keyobj, 1);
+    if (pe) {
+        mvccClockSet(&e->reset, pe->reset.ts, pe->reset.tie_break);
+        dictIterator *di = dictGetIterator(pe->elems);
+        dictEntry *de;
+        while ((de = dictNext(di)) != NULL) {
+            mvccClock *src = dictGetVal(de);
+            mvccClock *c = zcalloc(sizeof(*c));
+            mvccClockSet(c, src->ts, src->tie_break);
+            dictAdd(e->elems, sdsdup(dictGetKey(de)), c);
+        }
+        dictReleaseIterator(di);
+        if (pe->type >= 0) type = pe->type;
+    } else {
+        mvccClockSet(&e->reset, value->ts, value->tie_break);
+    }
+    mvccClockSet(&e->value, value->ts, value->tie_break);
+    mvccClockSet(&e->meta, meta->ts, meta->tie_break);
+    e->expire = expire;
+    e->type = type;
+    if (meta_newer) mvccMergeRaiseKeyClock(dbid, keyobj, e, meta);
+}
+
+/* Merge a loaded key that is not merged element by element: the newer value clock gives the value, and the newer
+ * TTL clock gives the TTL, so a TTL write of one side and an older value write of the other side both stay.
+ * Return 1 if the caller adds the loaded key with the TTL in *expire, 0 if it discards it. */
+static int mvccMergeLoadedKey(serverDb *db, sds key, robj *val, long long *expire, const rdbSaveInfo *rsi) {
+    robj keyobj;
+    initStaticStringObject(keyobj, key);
+    sds mvcc_key = mvccComposeKey(db->id, &keyobj);
+    mvccClock pv, pm, lv, lm;
+    long long pexp, lexp;
+    mvccKeyElems *pe = mvccMergeKeySide(db->id, &keyobj, rsi, mvcc_key, *expire, &pv, &pm, &pexp);
+    mvccMergeKeySide(db->id, &keyobj, NULL, NULL, -1, &lv, &lm, &lexp);
+    sdsfree(mvcc_key);
+    int value_peer = mvccLoadedClockWins(&pv, &lv);
+    int ttl_peer = mvccLoadedClockWins(&pm, &lm);
+    long long final_expire = ttl_peer ? pexp : lexp;
+    robj *local = dbFind(db, key);
+
+    if (!value_peer) {
+        if (local != NULL && local->type != val->type) mvccMergeNoteTypeConflict(db->id, &keyobj, pv.ts, pv.tie_break);
+        if (local != NULL && getExpire(db, &keyobj) != final_expire) {
+            if (final_expire == -1)
+                removeExpire(db, &keyobj);
+            else
+                setExpire(NULL, db, &keyobj, final_expire);
+            mvccMergeNoteChange();
+        }
+        mvccMergeKeepLocalValue(db->id, &keyobj, ttl_peer, &pm, final_expire);
+        return 0;
+    }
+    if (local != NULL && local->type != val->type) mvccMergeNoteTypeConflict(db->id, &keyobj, lv.ts, lv.tie_break);
+    if (mvccLoadedKeyChanges(db, &keyobj, local, pv.ts, pv.tie_break, val, final_expire)) mvccMergeNoteChange();
+    if (local != NULL) dbSyncDelete(db, &keyobj);
+    *expire = final_expire;
+    mvccClock meta = ttl_peer ? pm : lm;
+    char *mtb = meta.tie_break ? zstrdup(meta.tie_break) : NULL;
+    meta.tie_break = mtb;
+    mvccMergeTakePeerValue(db->id, &keyobj, pe, &pv, &meta, final_expire, val->type, 1);
+    zfree(mtb);
+    signalModifiedKey(NULL, db, &keyobj);
+    return 1;
+}
+
+/* A peer key clock is newer than the local key clock, and the peer has no such key (and it is not a collection merge).
+ * The peer value clock (its DEL) removes the local key only if it is newer than the local value clock.
+ * The newer TTL clock gives the TTL. Return 1 if the local key was removed. */
+static int mvccMergeTombstone(int dbid, robj *keyobj, const rdbSaveInfo *rsi, sds mvcc_key, uint64_t ts) {
+    UNUSED(ts);
+    serverDb *db = server.db[dbid];
+    mvccClock pv, pm, lv, lm;
+    long long pexp, lexp;
+    mvccKeyElems *pe = mvccMergeKeySide(dbid, keyobj, rsi, mvcc_key, -1, &pv, &pm, &pexp);
+    mvccMergeKeySide(dbid, keyobj, NULL, NULL, -1, &lv, &lm, &lexp);
+    int value_peer = mvccLoadedClockWins(&pv, &lv);
+    int ttl_peer = mvccLoadedClockWins(&pm, &lm);
+    long long final_expire = ttl_peer ? pexp : lexp;
+    robj *local = dbFind(db, objectGetVal(keyobj));
+    if (!value_peer) {
+        if (local != NULL && getExpire(db, keyobj) != final_expire) {
+            if (final_expire == -1)
+                removeExpire(db, keyobj);
+            else
+                setExpire(NULL, db, keyobj, final_expire);
+        }
+        mvccMergeKeepLocalValue(dbid, keyobj, ttl_peer, &pm, final_expire);
+        return 0;
+    }
+    if (local != NULL) {
+        dbDelete(db, keyobj);
+        signalModifiedKey(NULL, db, keyobj);
+    }
+    mvccClock meta = ttl_peer ? pm : lm;
+    char *mtb = meta.tie_break ? zstrdup(meta.tie_break) : NULL;
+    meta.tie_break = mtb;
+    mvccMergeTakePeerValue(dbid, keyobj, pe, &pv, &meta, final_expire, -1, 0);
+    zfree(mtb);
+    return local != NULL;
+}
+
 /* After the load: merge the kept collections element by element. */
 static void mvccMergePendingCollections(const rdbSaveInfo *rsi) {
     if (mvcc_merge_pending == NULL) return;
@@ -3428,6 +3627,7 @@ static int mvccIsSequenceObject(robj *o) {
  * the full key (DEL, SET, RESTORE and so on). The key clock never decreases, because a concurrent old write is also applied. */
 static void mvccStampSequenceKey(int dbid, robj *keyobj, int type, uint64_t ts, const char *tie_break) {
     mvccKeyElems *e = mvccGetKeyElems(dbid, keyobj, 1);
+    if (mvccClockIsNewer(ts, tie_break, &e->value)) mvccClockSet(&e->value, ts, tie_break);
     if (!mvccClockIsNewer(ts, tie_break, &e->key)) return;
     e->type = type;
     mvccSetKeyClock(dbid, keyobj, ts);
@@ -3534,6 +3734,9 @@ static robj **mvccBuildFreshMsetPayload(robj **argv, int argc, int dbid, uint64_
     return subset;
 }
 
+/* Record the clocks of a write that was applied (or sent, for a local write). A write of the full key that also writes
+ * the TTL, and is newer than the last TTL write, gives the key one clock and removes its element entry. Else the entry
+ * keeps the TTL clock and the TTL of the last TTL write, and gets the new value clock. */
 static void mvccStampCommandKeys(struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break) {
     if (ts == 0 || dbid < 0 || cmd == NULL) return;
     if (mvccIsElementWrite(cmd, argv, argc, dbid)) {
@@ -3557,9 +3760,24 @@ static void mvccStampCommandKeys(struct serverCommand *cmd, robj **argv, int arg
             mvccStampSequenceKey(dbid, argv[pos], mvccCommandKeyType(cmd), ts, tie_break);
             continue;
         }
-        mvccSetKeyClock(dbid, argv[pos], ts);
-        mvccSetKeyTieBreak(dbid, argv[pos], tie_break);
-        mvccDropKeyElems(dbid, argv[pos]);
+        mvccKeyElems *e = mvccGetKeyElems(dbid, argv[pos], 0);
+        if (mvccWriteSetsKeyTTL(cmd, argv, argc, result.keys[i].flags) && (e == NULL || mvccClockIsNewer(ts, tie_break, &e->meta))) {
+            mvccSetKeyClock(dbid, argv[pos], ts);
+            mvccSetKeyTieBreak(dbid, argv[pos], tie_break);
+            mvccDropKeyElems(dbid, argv[pos]);
+            continue;
+        }
+        if (e == NULL) e = mvccGetKeyElems(dbid, argv[pos], 1);
+        robj *o = dbFind(server.db[dbid], objectGetVal(argv[pos]));
+        mvccClockSet(&e->value, ts, tie_break);
+        mvccClockSet(&e->reset, ts, tie_break);
+        dictEmpty(e->elems, NULL);
+        e->type = o ? o->type : -1;
+        if (mvccClockIsNewer(ts, tie_break, &e->key)) {
+            mvccSetKeyClock(dbid, argv[pos], ts);
+            mvccSetKeyTieBreak(dbid, argv[pos], tie_break);
+            mvccClockSet(&e->key, ts, tie_break);
+        }
     }
 
     getKeysFreeResult(&result);
@@ -5670,8 +5888,36 @@ static int rreplayPayloadIsValid(struct serverCommand *payload_cmd, robj **paylo
     return 1;
 }
 
+/* After a replayed write: give each written key that has an element entry the TTL of the last TTL write of the key.
+ * The TTL part of the write can be older than that TTL write, or the write can make a key that a DEL removed.
+ * A TTL that is expired at the time of the write does not apply: the expire was a delete before the write. */
+static void mvccApplyKeyTTLRegister(struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts) {
+    if (cmd == NULL || dbid < 0) return;
+    serverDb *db = server.db[dbid];
+    getKeysResult result;
+    initGetKeysResult(&result);
+    int numkeys = getKeysFromCommand(cmd, argv, argc, &result);
+    for (int i = 0; i < numkeys; i++) {
+        int pos = result.keys[i].pos;
+        if (pos < 0 || pos >= argc || (result.keys[i].flags & CMD_KEY_RO)) continue;
+        mvccKeyElems *e = mvccGetKeyElems(dbid, argv[pos], 0);
+        if (e == NULL || e->expire == MVCC_EXPIRE_UNKNOWN || dbFind(db, objectGetVal(argv[pos])) == NULL) continue;
+        if (e->expire != -1 && e->expire <= (long long)(ts / 1000)) continue;
+        if (getExpire(db, argv[pos]) == e->expire) continue;
+        if (e->expire == -1) {
+            mvccExecLocal(dbid, mvccArgv(2, "PERSIST", argv[pos]), 2);
+        } else {
+            robj **ttl = mvccArgv(3, "PEXPIREAT", argv[pos]);
+            ttl[2] = createStringObjectFromLongLong(e->expire);
+            mvccExecLocal(dbid, ttl, 3);
+        }
+    }
+    getKeysFreeResult(&result);
+}
+
 /* Resolve the type conflicts of a replayed write: a written key that has another type than the write. LWW gives the type:
- * - the write is newer than the key: remove the key (a DEL to the AOF), and apply the write to a new key
+ * - the write is newer than the value of the key: remove the key (a DEL to the AOF), and apply the write to a new key;
+ *   the element entry keeps the TTL clock and the TTL (T-82), because a write that needs a type does not write the TTL
  * - the write is older: it is lost, but it is an old DEL with its clock for the key (mvccApplyOldKeyDelete()),
  *   so the order of the frames does not change the result
  * A key that a write made empty keeps the type of that write in its element entry, so an older write of another type is lost too.
@@ -5696,8 +5942,11 @@ static int mvccResolveTypeConflicts(struct serverCommand *cmd, robj **argv, int 
         if (key_type < 0 || key_type == type) continue;
         server.mvcc_type_conflicts++;
         if (mvccKeyIsFresh(dbid, argv[pos], ts, tie_break)) {
+            mvccKeyElems *te = mvccGetKeyElems(dbid, argv[pos], 1);
             if (o) mvccExecLocal(dbid, mvccArgv(2, "DEL", argv[pos]), 2);
-            mvccDropKeyElems(dbid, argv[pos]);
+            dictEmpty(te->elems, NULL);
+            mvccClockSet(&te->reset, te->value.ts, te->value.tie_break);
+            te->type = -1;
         } else {
             mvccApplyOldKeyDelete(dbid, argv[pos], ts, tie_break);
             lost = 1;
@@ -5785,6 +6034,7 @@ static int rreplayApplyPayload(client *c, struct serverCommand *payload_cmd, rob
     server.rreplay_exec_depth--;
     server.cmd_time_snapshot = time_snapshot;
     mvccStampCommandKeys(payload_cmd, exec_payload_argv, exec_payload_argc, dbid, mvcc_ts, replay_tie_break);
+    mvccApplyKeyTTLRegister(payload_cmd, exec_payload_argv, exec_payload_argc, (int)dbid, mvcc_ts);
     if (exec_client->flag.blocked) {
         serverLog(LL_WARNING, "Invalid RREPLAY from primary: payload command '%s' blocked", payload_cmd->fullname);
         freeClient(exec_client);
