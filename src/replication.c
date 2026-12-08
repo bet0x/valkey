@@ -600,6 +600,7 @@ static valkeyUpstreamRuntime *ensureUpstreamRuntimeEntry(const char *host, int p
     runtime->replay_dropped_inflight = 0;
     runtime->peer_origin_id = NULL;
     runtime->mm_clock_unsupported = 0;
+    runtime->mm_digest_unsupported = 0;
     runtime->mm_clock_sent = 0;
     runtime->repair_pending = 0;
     runtime->repair_requested_at = 0;
@@ -778,6 +779,8 @@ static void upstreamRuntimeRequestPeerFullResync(valkeyUpstreamRuntime *runtime)
               runtime->host ? runtime->host : "?", runtime->port, host, port);
 }
 
+static void mmDivergenceRepairRequest(valkeyUpstreamRuntime *runtime);
+
 static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
     if (runtime == NULL || runtime->replybuf == NULL) return C_OK;
 
@@ -804,10 +807,17 @@ static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
                     } else {
                         sdsfree(id);
                     }
+                } else if (line_len == 9 && !strncmp(runtime->replybuf, "+MMREPAIR", 9)) {
+                    mmDivergenceRepairRequest(runtime);
                 }
             } else if (prefix == '-') {
                 sds line = sdsnewlen(runtime->replybuf, line_len);
-                if (strstr(line, "mm-clock")) {
+                if (strstr(line, "mm-digest")) {
+                    if (!runtime->mm_digest_unsupported)
+                        serverLog(LL_NOTICE, "Upstream %s:%d does not support REPLCONF mm-digest. The convergence check stops for this upstream.",
+                                  runtime->host ? runtime->host : "?", runtime->port);
+                    runtime->mm_digest_unsupported = 1;
+                } else if (strstr(line, "mm-clock")) {
                     if (!runtime->mm_clock_unsupported)
                         serverLog(LL_NOTICE, "Upstream %s:%d does not support REPLCONF mm-clock. GC by progress stops for this upstream.",
                                   runtime->host ? runtime->host : "?", runtime->port);
@@ -902,6 +912,7 @@ static void connectConfiguredUpstreamForwardLink(connection *conn) {
     runtime->reploff = -1;
     runtime->last_io_sec = 0;
     runtime->mm_clock_unsupported = 0;
+    runtime->mm_digest_unsupported = 0;
     sdsfree(runtime->peer_origin_id);
     runtime->peer_origin_id = NULL;
 
@@ -1397,8 +1408,11 @@ static void mvccMergeDiscardPending(void);
 static int mvccMergeLoadedKey(serverDb *db, sds key, robj *val, long long *expire, const rdbSaveInfo *rsi);
 static int mvccMergeTombstone(int dbid, robj *keyobj, const rdbSaveInfo *rsi, sds mvcc_key, uint64_t ts);
 
+static void mmAppliedLoad(const rdbSaveInfo *rsi, int replace);
+static void mvccDigestRecompute(void);
+
 /* Replace the MVCC state with the state of the RDB: key clocks, tie-breaks, flush clocks and element clocks. */
-void replicationApplyRdbMVCCState(const rdbSaveInfo *rsi) {
+static void mvccApplyRdbState(const rdbSaveInfo *rsi) {
     if (server.mvcc_key_clock == NULL) return;
 
     dictEmpty(server.mvcc_key_clock, NULL);
@@ -1457,6 +1471,13 @@ void replicationApplyRdbMVCCState(const rdbSaveInfo *rsi) {
     mvccLoadRdbElemsAndFlush(rsi, 0);
 }
 
+/* Replace the MVCC state and the processed replay ids with the state of the RDB. */
+void replicationApplyRdbMVCCState(const rdbSaveInfo *rsi) {
+    mvccApplyRdbState(rsi);
+    mmAppliedLoad(rsi, 1);
+    mvccDigestRecompute();
+}
+
 static int isValidReplicationUUID(sds uuid) {
     if (sdslen(uuid) != CONFIG_RUN_ID_SIZE) return 0;
     for (size_t i = 0; i < sdslen(uuid); i++) {
@@ -1495,6 +1516,7 @@ static void replicationOriginIdConflict(client *c) {
     memcpy(old, server.mm_origin_id, sizeof(old));
     getRandomHexChars(server.mm_origin_id, CONFIG_RUN_ID_SIZE);
     server.mm_origin_id[CONFIG_RUN_ID_SIZE] = '\0';
+    server.mm_applied_own = 0;
     serverLog(LL_WARNING, "Replica %s has the multi-master origin ID of this node (%s). New origin ID: %s",
               replicationGetReplicaName(c), old, server.mm_origin_id);
 }
@@ -1606,7 +1628,28 @@ typedef struct mmOriginProgress {
     int direct;
     int heartbeat;
     time_t updated;
+    int digest_state;
+    uint64_t peer_applied;
+    uint64_t peer_digest;
+    int peer_repair;
+    time_t differ_since;
+    uint64_t differ_applied;
+    int repair_asked;
 } mmOriginProgress;
+
+#define MM_DIGEST_UNKNOWN 0
+#define MM_DIGEST_MATCH 1
+#define MM_DIGEST_DIFFER 2
+#define MM_DIGEST_DIVERGED 3
+
+static const char *mmDigestStateName(int state) {
+    switch (state) {
+    case MM_DIGEST_MATCH: return "match";
+    case MM_DIGEST_DIFFER: return "differ";
+    case MM_DIGEST_DIVERGED: return "diverged";
+    default: return "unknown";
+    }
+}
 
 static mmOriginProgress *mmOriginProgressLookup(sds origin, int create) {
     dictEntry *de = dictFind(server.mm_origin_progress, origin);
@@ -1764,6 +1807,192 @@ static int mmOriginProgressHeartbeat(client *c, sds value) {
     return C_OK;
 }
 
+uint64_t siphash(const uint8_t *in, const size_t inlen, const uint8_t *k);
+static const uint8_t mm_digest_seed[16] = {'v', 'a', 'l', 'k', 'e', 'y', '-', 'm', 'm', '-', 'd', 'i', 'g', 'e', 's', 't'};
+
+/* Note that this node processed a frame of an origin. The replay ids of an origin only increase, so equal values on two
+ * nodes show that both processed the same frames of the origin (a lost frame makes the digests different). */
+static void mmAppliedNote(sds origin, unsigned long long replay_id) {
+    if (server.mm_applied == NULL) return;
+    dictEntry *de = dictFind(server.mm_applied, origin);
+    if (de) {
+        uint64_t *idp = dictGetVal(de);
+        if (replay_id > *idp) *idp = replay_id;
+        return;
+    }
+    uint64_t *idp = zmalloc(sizeof(*idp));
+    *idp = replay_id;
+    dictAdd(server.mm_applied, sdsdup(origin), idp);
+}
+
+static uint64_t mmAppliedEntryHash(const char *origin, unsigned long long replay_id) {
+    uint8_t buf[CONFIG_RUN_ID_SIZE + sizeof(uint64_t)];
+    for (int i = 0; i < CONFIG_RUN_ID_SIZE; i++) buf[i] = tolower((unsigned char)origin[i]);
+    uint64_t id_be = htonu64((uint64_t)replay_id);
+    memcpy(buf + CONFIG_RUN_ID_SIZE, &id_be, sizeof(id_be));
+    return siphash(buf, sizeof(buf), mm_digest_seed);
+}
+
+/* Call fn for each origin and the highest replay id that this node processed for it, this node included. */
+static void mmAppliedForEach(void (*fn)(const char *origin, unsigned long long replay_id, void *privdata), void *privdata) {
+    int own_seen = 0;
+    dictIterator *di = dictGetIterator(server.mm_applied);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        sds origin = dictGetKey(de);
+        if (sdslen(origin) != CONFIG_RUN_ID_SIZE) continue;
+        unsigned long long id = *(uint64_t *)dictGetVal(de);
+        if (!strcasecmp(origin, server.mm_origin_id)) {
+            own_seen = 1;
+            if (server.mm_applied_own > id) id = server.mm_applied_own;
+        }
+        fn(origin, id, privdata);
+    }
+    dictReleaseIterator(di);
+    if (!own_seen && server.mm_applied_own) fn(server.mm_origin_id, server.mm_applied_own, privdata);
+}
+
+static void mmAppliedDigestAdd(const char *origin, unsigned long long replay_id, void *privdata) {
+    *(uint64_t *)privdata ^= mmAppliedEntryHash(origin, replay_id);
+}
+
+/* Digest of the progress vector: each origin with the highest replay id that this node processed for it. */
+static uint64_t mmAppliedDigest(void) {
+    uint64_t digest = 0;
+    if (server.mm_applied) mmAppliedForEach(mmAppliedDigestAdd, &digest);
+    return digest;
+}
+
+static void mmAppliedAuxAdd(const char *origin, unsigned long long replay_id, void *privdata) {
+    sds *aux = privdata;
+    *aux = sdscatprintf(*aux, "%s%.*s:%llu", sdslen(*aux) ? "," : "", CONFIG_RUN_ID_SIZE, origin, replay_id);
+}
+
+/* The mm-applied AUX value: "<origin>:<replay-id>,...". NULL if there is no entry. */
+sds replicationMMAppliedAux(void) {
+    if (server.mm_applied == NULL) return NULL;
+    sds aux = sdsempty();
+    mmAppliedForEach(mmAppliedAuxAdd, &aux);
+    if (sdslen(aux) == 0) {
+        sdsfree(aux);
+        return NULL;
+    }
+    return aux;
+}
+
+/* Load the mm-applied AUX value of an RDB. With replace (a full dataset), the loaded values replace the values of the
+ * other origins. Without replace (a merge), each origin keeps the higher value. The own frames of this node stay. */
+static void mmAppliedLoad(const rdbSaveInfo *rsi, int replace) {
+    if (server.mm_applied == NULL) return;
+    if (replace) dictEmpty(server.mm_applied, NULL);
+    if (rsi == NULL || rsi->mm_applied_aux == NULL) return;
+    int count = 0;
+    sds *parts = sdssplitlen(rsi->mm_applied_aux, sdslen(rsi->mm_applied_aux), ",", 1, &count);
+    for (int i = 0; parts && i < count; i++) {
+        sds p = parts[i];
+        if (sdslen(p) < CONFIG_RUN_ID_SIZE + 2 || p[CONFIG_RUN_ID_SIZE] != ':') continue;
+        char *end;
+        errno = 0;
+        unsigned long long id = strtoull(p + CONFIG_RUN_ID_SIZE + 1, &end, 10);
+        if (*end != '\0' || errno != 0 || id == 0) continue;
+        sds origin = sdsnewlen(p, CONFIG_RUN_ID_SIZE);
+        if (isValidReplicationUUID(origin)) mmAppliedNote(origin, id);
+        sdsfree(origin);
+    }
+    sdsfreesplitres(parts, count);
+}
+
+static void mmRepairRequestAdd(const char *host, int port, sds origin, int full);
+
+static valkeyUpstreamRuntime *mmUpstreamRuntimeOfOrigin(sds origin) {
+    listIter li;
+    listNode *ln;
+    listRewind(server.upstream_runtime, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        valkeyUpstreamRuntime *runtime = listNodeValue(ln);
+        if (runtime && runtime->host && runtime->peer_origin_id && !strcasecmp(runtime->peer_origin_id, origin)) return runtime;
+    }
+    return NULL;
+}
+
+/* Return 1 if this node asks an origin for a repair sync after a divergence: mm-divergence-repair must be on.
+ * If the origin also gets the digest of this node and also repairs, only the node with the lower origin ID asks. */
+static int mmDigestAsksRepair(sds origin, const mmOriginProgress *p) {
+    if (!server.mm_divergence_repair) return 0;
+    if (!p->peer_repair) return 1;
+    valkeyUpstreamRuntime *runtime = mmUpstreamRuntimeOfOrigin(origin);
+    if (runtime == NULL || !upstreamRuntimeLinkIsUp(runtime) || runtime->mm_clock_unsupported || runtime->mm_digest_unsupported) return 1;
+    return strcasecmp(server.mm_origin_id, origin) < 0;
+}
+
+/* Compare the digest of an origin with the digest of this node, only at the same progress: both nodes processed the
+ * same frames, so the digests must be equal. A difference is a divergence only if it stays mm-divergence-confirm-time
+ * seconds at the same progress: frames that arrive out of order, expires and GC make short differences.
+ * The repair is a full sync with merge in the two directions: this node queues a sync from the origin (if the origin is
+ * an upstream of this node), and the origin queues a sync from this node. Each side can have the newer value of a key.
+ * Return 1 if this node asks the origin for a repair sync (one time for each divergence). */
+static int mmDigestCompare(sds origin, mmOriginProgress *p) {
+    uint64_t applied = mmAppliedDigest();
+    if (p->peer_applied != applied) {
+        p->differ_since = 0;
+        if (p->digest_state != MM_DIGEST_DIVERGED) p->digest_state = MM_DIGEST_UNKNOWN;
+        return 0;
+    }
+    if (p->peer_digest == server.mvcc_digest) {
+        if (p->digest_state == MM_DIGEST_DIVERGED)
+            serverLog(LL_NOTICE, "MM convergence check: origin %s has the same digest as this node again.", origin);
+        p->digest_state = MM_DIGEST_MATCH;
+        p->differ_since = 0;
+        p->repair_asked = 0;
+        return 0;
+    }
+    if (p->differ_since == 0 || p->differ_applied != applied) {
+        p->differ_since = server.unixtime;
+        p->differ_applied = applied;
+        if (p->digest_state != MM_DIGEST_DIVERGED) p->digest_state = MM_DIGEST_DIFFER;
+        return 0;
+    }
+    if (server.unixtime - p->differ_since < server.mm_divergence_confirm_time) return 0;
+    if (p->digest_state != MM_DIGEST_DIVERGED) {
+        p->digest_state = MM_DIGEST_DIVERGED;
+        server.mm_divergence_detected++;
+        serverLog(LL_WARNING,
+                  "MM convergence check: origin %s and this node processed the same frames, but their digests are different "
+                  "for %lld seconds (origin %016llx, this node %016llx).",
+                  origin, (long long)(server.unixtime - p->differ_since), (unsigned long long)p->peer_digest,
+                  (unsigned long long)server.mvcc_digest);
+    }
+    if (p->repair_asked || !mmDigestAsksRepair(origin, p)) return 0;
+    p->repair_asked = 1;
+    server.mm_divergence_repairs++;
+    serverLog(LL_WARNING, "MM convergence check: origin %s and this node must do a full sync with merge from each other (repair of a divergence).", origin);
+    valkeyUpstreamRuntime *runtime = mmUpstreamRuntimeOfOrigin(origin);
+    if (runtime) mmRepairRequestAdd(runtime->host, runtime->port, origin, 1);
+    return 1;
+}
+
+/* REPLCONF mm-digest <applied>:<digest>:<repair> on the forward link of an origin, after mm-clock:
+ * - applied: mmAppliedDigest() of the origin, in hexadecimal
+ * - digest: the digest of the key clocks of the origin, in hexadecimal
+ * - repair: 1 if mm-divergence-repair is on at the origin
+ * Return 1 if the origin must do a repair sync from this node, 0 if not, -1 if the value is not valid. */
+static int mmDigestHeartbeat(client *c, sds value) {
+    if (!isxdigit((unsigned char)value[0])) return -1;
+    char *end;
+    errno = 0;
+    unsigned long long applied = strtoull(value, &end, 16);
+    if (*end != ':' || !isxdigit((unsigned char)end[1])) return -1;
+    unsigned long long digest = strtoull(end + 1, &end, 16);
+    if (*end != ':' || (end[1] != '0' && end[1] != '1') || end[2] != '\0' || errno != 0) return -1;
+
+    sds origin = c->repl_data->replica_uuid;
+    mmOriginProgress *p = mmOriginProgressLookup(origin, 1);
+    p->peer_applied = applied;
+    p->peer_digest = digest;
+    p->peer_repair = end[1] == '1';
+    return mmDigestCompare(origin, p);
+}
+
 static int upstreamRuntimeHasUnsentFrames(valkeyUpstreamRuntime *runtime) {
     if (runtime->replay_pending_frames == NULL || listLength(runtime->replay_pending_frames) == 0) return 0;
     rreplayPendingFrame *last = listNodeValue(listLast(runtime->replay_pending_frames));
@@ -1777,6 +2006,8 @@ static void upstreamRuntimeSendClockHeartbeats(void) {
     if (!server.active_replica || !server.multi_master || server.upstream_runtime == NULL) return;
     char value[96];
     int value_len = -1;
+    char digest[64];
+    int digest_len = -1;
 
     listIter li;
     listNode *ln;
@@ -1795,6 +2026,14 @@ static void upstreamRuntimeSendClockHeartbeats(void) {
         size_t lens[] = {8, 8, (size_t)value_len};
         queueUpstreamForwardCommand(runtime->link_client, 3, argv, lens);
         runtime->mm_clock_sent++;
+        if (runtime->mm_digest_unsupported) continue;
+        if (digest_len < 0) {
+            digest_len = snprintf(digest, sizeof(digest), "%016llx:%016llx:%d", (unsigned long long)mmAppliedDigest(),
+                                  (unsigned long long)server.mvcc_digest, server.mm_divergence_repair ? 1 : 0);
+        }
+        const char *dargv[] = {"REPLCONF", "mm-digest", digest};
+        size_t dlens[] = {8, 9, (size_t)digest_len};
+        queueUpstreamForwardCommand(runtime->link_client, 3, dargv, dlens);
     }
 }
 
@@ -1816,6 +2055,7 @@ typedef struct mmRepairRequest {
     sds origin; /* NULL for a merge that this node needs after a restart (mm_restart_repair). */
     time_t since;
     time_t last_switch;
+    int full; /* 1 if a full sync is necessary also when the peer is already the primary (repair of a divergence). */
 } mmRepairRequest;
 
 static list *mm_repair_queue = NULL;
@@ -1827,7 +2067,7 @@ static void mmRepairRequestFree(void *ptr) {
     zfree(r);
 }
 
-static void mmRepairQueueAdd(const char *host, int port, sds origin) {
+static void mmRepairQueueAdd(const char *host, int port, sds origin, int full) {
     if (mm_repair_queue == NULL) {
         mm_repair_queue = listCreate();
         listSetFreeMethod(mm_repair_queue, mmRepairRequestFree);
@@ -1839,6 +2079,10 @@ static void mmRepairQueueAdd(const char *host, int port, sds origin) {
         mmRepairRequest *r = listNodeValue(ln);
         if (r->port == port && !strcasecmp(r->host, host)) {
             if (r->origin == NULL && origin != NULL) r->origin = sdsdup(origin);
+            if (full && !r->full) {
+                r->full = 1;
+                r->last_switch = 0;
+            }
             return;
         }
     }
@@ -1847,6 +2091,7 @@ static void mmRepairQueueAdd(const char *host, int port, sds origin) {
     r->port = port;
     r->origin = origin ? sdsdup(origin) : NULL;
     r->since = server.unixtime;
+    r->full = full;
     listAddNodeTail(mm_repair_queue, r);
 }
 
@@ -1877,7 +2122,7 @@ void replicationMMStartupRepair(void) {
     while ((ln = listNext(&li)) != NULL) {
         valkeyUpstream *u = listNodeValue(ln);
         if (u == NULL || u->host == NULL || upstreamEndpointIsSelf(u->host, u->port)) continue;
-        mmRepairQueueAdd(u->host, u->port, NULL);
+        mmRepairQueueAdd(u->host, u->port, NULL, 0);
     }
     if (!mmRepairQueueHasLocal()) return;
     server.mm_restart_repair = 1;
@@ -1915,21 +2160,30 @@ static void mmRestartRepairCron(void) {
     serverLog(LL_NOTICE, "Multi-master restart repair completed: all upstreams merged from this node.");
 }
 
-/* A peer lost frames for this node (its queue overflowed) and asks for a sync from it (REPLICAOF on its forward link).
+/* Queue a sync from a peer that asks for it:
+ * - it lost frames for this node (its queue overflowed): REPLICAOF on its forward link
+ * - it has a divergence with this node (full): a +MMREPAIR reply to REPLCONF mm-digest, or this node found it
  * Mark a gap in the progress of its origin: it stops GC by progress in the mesh until the sync completes. */
-static void mmRepairRequestAdd(const char *host, int port, sds origin) {
+static void mmRepairRequestAdd(const char *host, int port, sds origin, int full) {
     mmOriginProgress *p = mmOriginProgressLookup(origin, 1);
     p->direct = 1;
     p->gap = 1;
     p->updated = server.unixtime;
-    mmRepairQueueAdd(host, port, origin);
-    serverLog(LL_WARNING, "Peer %s:%d (origin %s) lost frames for this node. A sync from it is queued.", host, port, origin);
+    mmRepairQueueAdd(host, port, origin, full);
+    serverLog(LL_WARNING, "Peer %s:%d (origin %s) %s. A sync from it is queued.", host, port, origin,
+              full ? "has a divergence with this node" : "lost frames for this node");
+}
+
+static void mmDivergenceRepairRequest(valkeyUpstreamRuntime *runtime) {
+    if (!server.active_replica || !server.multi_master || runtime->host == NULL || runtime->peer_origin_id == NULL) return;
+    mmRepairRequestAdd(runtime->host, runtime->port, runtime->peer_origin_id, 1);
 }
 
 /* Do the queued repair syncs one at a time:
  * - make the peer the primary with a full sync (a merge), or wait while the sync runs
  * - when the link to it is up, the lost frames are in the local data: remove the gap.
  *   If the peer is already the primary, its stream (PSYNC or full sync) has all its frames, so no new sync is necessary.
+ *   A divergence repair (full) always does a new full sync.
  * - a request that cannot complete in 60 seconds goes to the end of the queue, so other requests continue */
 static void mmRepairCron(void) {
     if (!server.active_replica || !server.multi_master) {
@@ -1949,7 +2203,7 @@ static void mmRepairCron(void) {
         return;
     }
     int is_primary = server.primary_host && server.primary_port == r->port && !strcasecmp(server.primary_host, r->host);
-    if (is_primary && server.repl_state == REPL_STATE_CONNECTED) {
+    if (is_primary && server.repl_state == REPL_STATE_CONNECTED && (!r->full || r->last_switch != 0)) {
         mmOriginProgress *p = r->origin ? mmOriginProgressLookup(r->origin, 0) : NULL;
         if (p) p->gap = 0;
         serverLog(LL_NOTICE, "Sync from peer %s:%d (origin %s) completed: its lost frames are repaired.", r->host, r->port,
@@ -1962,7 +2216,7 @@ static void mmRepairCron(void) {
         listRotateHeadToTail(mm_repair_queue);
         return;
     }
-    if (is_primary) return;
+    if (is_primary && (!r->full || r->last_switch != 0)) return;
     if (r->last_switch != 0 && server.unixtime - r->last_switch < 5) return;
     r->last_switch = server.unixtime;
     serverLog(LL_WARNING, "Changing the primary to peer %s:%d for a full sync with merge (repair of lost frames).", r->host, r->port);
@@ -1973,16 +2227,28 @@ sds replicationMMOriginProgressInfo(sds info) {
     info = sdscatprintf(info, "mm_origin_members:%llx\r\nmm_origin_closed:%d\r\nmm_mesh_closed:%d\r\nmm_repair_queue:%lu\r\nmm_restart_repair:%d\r\n",
                         (unsigned long long)mmOriginProgressMembers(), mmOriginProgressLocalClosed(), mmOriginProgressMeshIsClosed(),
                         mm_repair_queue ? listLength(mm_repair_queue) : 0, server.mm_restart_repair);
+    int diverged = 0;
+    dictIterator *dit = dictGetIterator(server.mm_origin_progress);
+    dictEntry *dde;
+    while ((dde = dictNext(dit)) != NULL) {
+        mmOriginProgress *p = dictGetVal(dde);
+        if (p->digest_state == MM_DIGEST_DIVERGED) diverged++;
+    }
+    dictReleaseIterator(dit);
+    info = sdscatprintf(info,
+                        "mm_digest:%016llx\r\nmm_applied_digest:%016llx\r\nmm_divergence_detected:%llu\r\nmm_divergence_repairs:%llu\r\nmm_diverged_origins:%d\r\n",
+                        (unsigned long long)server.mvcc_digest, (unsigned long long)mmAppliedDigest(), server.mm_divergence_detected,
+                        server.mm_divergence_repairs, diverged);
     int n = 0;
     dictIterator *di = dictGetIterator(server.mm_origin_progress);
     dictEntry *de;
     while ((de = dictNext(di)) != NULL) {
         mmOriginProgress *p = dictGetVal(de);
         info = sdscatprintf(info,
-                            "mm_origin_%d:id=%s,direct=%d,heartbeat=%d,gap=%d,replay_id=%llu,clock=%llu,peer_min=%llu,peer_members=%llx,peer_closed=%d,age=%lld\r\n",
+                            "mm_origin_%d:id=%s,direct=%d,heartbeat=%d,gap=%d,replay_id=%llu,clock=%llu,peer_min=%llu,peer_members=%llx,peer_closed=%d,age=%lld,digest=%s\r\n",
                             n++, (char *)dictGetKey(de), p->direct, p->heartbeat, p->gap, p->replay_id, (unsigned long long)p->clock,
                             (unsigned long long)p->peer_min, (unsigned long long)p->peer_members, p->peer_closed,
-                            (long long)(server.unixtime - p->updated));
+                            (long long)(server.unixtime - p->updated), mmDigestStateName(p->digest_state));
     }
     dictReleaseIterator(di);
     return info;
@@ -2000,6 +2266,32 @@ static sds mvccComposeKey(int dbid, robj *keyobj) {
         key = sdscatlen(key, raw, sdslen(raw));
     }
     return key;
+}
+
+/* Hash of one key clock: (database and key, clock, tie-break). 0 if the key has no clock. */
+static uint64_t mvccDigestEntry(sds mvcc_key) {
+    if (server.mvcc_key_clock == NULL) return 0;
+    dictEntry *de = dictFind(server.mvcc_key_clock, mvcc_key);
+    uint64_t *clockp = de ? dictGetVal(de) : NULL;
+    if (clockp == NULL || *clockp == 0) return 0;
+    de = server.mvcc_key_tie_break ? dictFind(server.mvcc_key_tie_break, mvcc_key) : NULL;
+    const char *tie_break = de ? dictGetVal(de) : NULL;
+    uint64_t parts[3];
+    parts[0] = htonu64(siphash((const uint8_t *)mvcc_key, sdslen(mvcc_key), mm_digest_seed));
+    parts[1] = htonu64(*clockp);
+    parts[2] = htonu64(tie_break ? siphash((const uint8_t *)tie_break, strlen(tie_break), mm_digest_seed) : 0);
+    return siphash((const uint8_t *)parts, sizeof(parts), mm_digest_seed);
+}
+
+/* Compute the digest of all key clocks again, after the load of an RDB. Each change of a key clock or tie-break
+ * changes the digest in O(1) (mvccSetKeyClock(), mvccSetKeyTieBreak(), flush and GC). */
+static void mvccDigestRecompute(void) {
+    server.mvcc_digest = 0;
+    if (server.mvcc_key_clock == NULL) return;
+    dictIterator *di = dictGetIterator(server.mvcc_key_clock);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) server.mvcc_digest ^= mvccDigestEntry(dictGetKey(de));
+    dictReleaseIterator(di);
 }
 
 static uint64_t mvccGetOwnKeyClock(int dbid, robj *keyobj) {
@@ -2082,6 +2374,7 @@ static void mvccApplyFlush(int dbid, uint64_t ts, int delete_keys) {
             memcpy(&dbid_be, mvcc_key, sizeof(dbid_be));
             uint64_t key_db = ntohu64(dbid_be);
             if (dbid >= 0 && key_db != (uint64_t)dbid) continue;
+            server.mvcc_digest ^= mvccDigestEntry(mvcc_key);
             if (server.mvcc_key_tie_break) dictDelete(server.mvcc_key_tie_break, mvcc_key);
             dictDelete(server.mvcc_key_clock, mvcc_key);
         }
@@ -2108,46 +2401,37 @@ static void mvccSetKeyTieBreak(int dbid, robj *keyobj, const char *tie_break) {
     if (server.mvcc_key_tie_break == NULL || keyobj == NULL || dbid < 0) return;
 
     sds key = mvccComposeKey(dbid, keyobj);
+    server.mvcc_digest ^= mvccDigestEntry(key);
     dictEntry *de = dictFind(server.mvcc_key_tie_break, key);
     if (tie_break == NULL) {
         if (de != NULL) dictDelete(server.mvcc_key_tie_break, key);
-        sdsfree(key);
-        return;
-    }
-
-    if (de != NULL) {
+    } else if (de != NULL) {
         char *existing = dictGetVal(de);
         if (existing) zfree(existing);
         dictSetVal(server.mvcc_key_tie_break, de, zstrdup(tie_break));
-        sdsfree(key);
-        return;
+    } else {
+        dictAdd(server.mvcc_key_tie_break, sdsdup(key), zstrdup(tie_break));
     }
-
-    char *payload = zstrdup(tie_break);
-    if (dictAdd(server.mvcc_key_tie_break, key, payload) != DICT_OK) {
-        sdsfree(key);
-        zfree(payload);
-    }
+    server.mvcc_digest ^= mvccDigestEntry(key);
+    sdsfree(key);
 }
 
 static void mvccSetKeyClock(int dbid, robj *keyobj, uint64_t ts) {
     if (server.mvcc_key_clock == NULL || keyobj == NULL || dbid < 0 || ts == 0) return;
 
     sds key = mvccComposeKey(dbid, keyobj);
+    server.mvcc_digest ^= mvccDigestEntry(key);
     dictEntry *de = dictFind(server.mvcc_key_clock, key);
     if (de != NULL) {
         uint64_t *clockp = dictGetVal(de);
         if (clockp) *clockp = ts;
-        sdsfree(key);
-        return;
+    } else {
+        uint64_t *clockp = zmalloc(sizeof(*clockp));
+        *clockp = ts;
+        dictAdd(server.mvcc_key_clock, sdsdup(key), clockp);
     }
-
-    uint64_t *clockp = zmalloc(sizeof(*clockp));
-    *clockp = ts;
-    if (dictAdd(server.mvcc_key_clock, key, clockp) != DICT_OK) {
-        sdsfree(key);
-        zfree(clockp);
-    }
+    server.mvcc_digest ^= mvccDigestEntry(key);
+    sdsfree(key);
 }
 
 void replicationMVCCSetKeyClock(int dbid, robj *key, uint64_t ts) {
@@ -2247,7 +2531,7 @@ int replicationMVCCMergeLoadedKey(serverDb *db, sds key, robj *val, long long *e
 /* Apply the MVCC state of a peer RDB after a merge load. Never move a clock backward.
  * A peer key clock that is newer than the local clock, but has no loaded key, is a DEL or a TTL write on the peer
  * (mvccMergeTombstone()). */
-void replicationMergeRdbMVCCState(const rdbSaveInfo *rsi) {
+static void mvccMergeRdbState(const rdbSaveInfo *rsi) {
     if (rsi == NULL) return;
     if (rsi->mvcc_clock > server.mvcc_clock) server.mvcc_clock = rsi->mvcc_clock;
     mvccMergePendingCollections(rsi);
@@ -2283,6 +2567,13 @@ void replicationMergeRdbMVCCState(const rdbSaveInfo *rsi) {
     mvccLoadRdbElemsAndFlush(rsi, 1);
     mvccFreePeerKeyElems();
     mvccMergeTypeConflictsAfterLoad();
+}
+
+/* Merge the MVCC state and the processed replay ids of a peer RDB into the local state. */
+void replicationMergeRdbMVCCState(const rdbSaveInfo *rsi) {
+    mvccMergeRdbState(rsi);
+    mmAppliedLoad(rsi, 0);
+    mvccDigestRecompute();
 }
 
 static int mvccCommandIsFresh(struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break) {
@@ -2890,6 +3181,7 @@ static unsigned long mvccGcScanStep(dict *d, unsigned long cursor, dictScanFunct
     listRewind(gc.victims, &li);
     while ((ln = listNext(&li)) != NULL) {
         sds mvcc_key = listNodeValue(ln);
+        if (d == server.mvcc_key_clock) server.mvcc_digest ^= mvccDigestEntry(mvcc_key);
         dictDelete(d, mvcc_key);
         if (also1) dictDelete(also1, mvcc_key);
         if (also2) dictDelete(also2, mvcc_key);
@@ -4823,6 +5115,7 @@ void replicationFeedPrimaryWithRReplay(int dictid, robj **argv, int argc) {
 
     if (rreplay_batch.active && rreplay_batch.ops == 0) rreplay_batch.replay_id = ++server.rreplay_seq;
     unsigned long long replay_id = rreplay_batch.active ? rreplay_batch.replay_id : ++server.rreplay_seq;
+    if (replay_id > server.mm_applied_own) server.mm_applied_own = replay_id;
     uint64_t mvcc_ts = mvccNextLocalClock();
     char replay_tie_break[CONFIG_RUN_ID_SIZE + 32];
     snprintf(replay_tie_break, sizeof(replay_tie_break), "%s:%llu", server.mm_origin_id, replay_id);
@@ -5708,6 +6001,22 @@ void replconfCommand(client *c) {
             }
             addReplyStatusFormat(c, "MMORIGIN %s", server.mm_origin_id);
             return;
+        } else if (!strcasecmp(objectGetVal(c->argv[j]), "mm-digest")) {
+            if (!server.active_replica || !server.multi_master || !clientIsRReplayPeerLink(c) ||
+                c->repl_data->replica_uuid == NULL) {
+                addReplyError(c, "REPLCONF mm-digest is valid only on a multi-master peer link");
+                return;
+            }
+            int repair = mmDigestHeartbeat(c, objectGetVal(c->argv[j + 1]));
+            if (repair < 0) {
+                addReplyError(c, "Invalid REPLCONF mm-digest value");
+                return;
+            }
+            if (repair)
+                addReplyStatus(c, "MMREPAIR");
+            else
+                addReply(c, shared.ok);
+            return;
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "uuid")) {
             sds uuid = objectGetVal(c->argv[j + 1]);
             if (!isValidReplicationUUID(uuid)) {
@@ -6216,6 +6525,7 @@ void rreplayCommand(client *c) {
             freeClientAsync(c);
             return;
         }
+        if (server.active_replica && server.multi_master) mmAppliedNote(origin_uuid, replay_id);
         if (result == RREPLAY_APPLY_STALE) {
             if (from_primary_link) c->flag.skip_repl_stream_propagation = 1;
             if (should_ack_peer_sender) rreplayAckPeer(c, origin_uuid, replay_id_ll);
@@ -6259,6 +6569,7 @@ void rreplayCommand(client *c) {
         freeClientAsync(c);
         return;
     }
+    if (server.active_replica && server.multi_master) mmAppliedNote(origin_uuid, replay_id);
     if (result == RREPLAY_APPLY_STALE) {
         if (from_primary_link) c->flag.skip_repl_stream_propagation = 1;
         if (should_ack_peer_sender) rreplayAckPeer(c, origin_uuid, replay_id_ll);
@@ -9512,7 +9823,7 @@ void replicaofCommand(client *c) {
                 return;
             }
             if (repair) {
-                mmRepairRequestAdd(repair_host, port, c->repl_data->replica_uuid);
+                mmRepairRequestAdd(repair_host, port, c->repl_data->replica_uuid, 0);
                 addReply(c, shared.ok);
                 return;
             }

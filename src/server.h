@@ -1644,6 +1644,7 @@ typedef struct valkeyUpstreamRuntime {
     unsigned long long replay_dropped_inflight; /* Sent frames dropped by the queue cap that still wait for an ACK. */
     sds peer_origin_id;               /* Origin ID of this upstream, from its reply to REPLCONF mm-clock. */
     int mm_clock_unsupported;         /* 1 if this upstream replied with an error to REPLCONF mm-clock. Reset on each new link. */
+    int mm_digest_unsupported;        /* 1 if this upstream replied with an error to REPLCONF mm-digest. Reset on each new link. */
     unsigned long long mm_clock_sent; /* Total REPLCONF mm-clock heartbeats sent to this upstream. */
     int repair_pending;               /* 1 after a sync request for lost frames, until this upstream is an online replica of this node. */
     time_t repair_requested_at;       /* Time of the first sync request for lost frames. */
@@ -1683,6 +1684,7 @@ typedef struct rdbSaveInfo {
     unsigned long long rreplay_seq;       /* mm-replay-seq AUX value. */
     char mm_own_replid[CONFIG_RUN_ID_SIZE + 1]; /* mm-own-replid AUX value: the replication ID, if it was this node's own ID (MM). */
     char mm_shutdown_save[CONFIG_RUN_ID_SIZE + 1]; /* mm-shutdown-save AUX value: the origin ID, if the file is the last save before a shutdown (MM). */
+    sds mm_applied_aux;                   /* mm-applied AUX value: "<origin>:<replay-id>,...". */
 } rdbSaveInfo;
 
 #define MVCC_CLOCK_AHEAD_WARN_US 1000000
@@ -2234,6 +2236,13 @@ struct valkeyServer {
     unsigned long long mvcc_type_conflicts;   /* Replayed writes to a key of another type, resolved with LWW. */
     unsigned long long mvcc_clock_ahead_frames; /* Frames with a clock more than MVCC_CLOCK_AHEAD_WARN_US ahead of the local time. */
     dict *mm_origin_progress; /* Progress of each origin on this node. Key: origin ID, value: mmOriginProgress (replication.c). */
+    dict *mm_applied;         /* Highest replay id that this node processed for each other origin. Key: origin ID, value: uint64_t pointer. */
+    unsigned long long mm_applied_own; /* Highest replay id of a frame of this node, for the current origin ID. */
+    uint64_t mvcc_digest;     /* XOR of a hash of (key, key clock, tie-break) for each key clock. */
+    int mm_divergence_repair; /* If enabled, a confirmed divergence starts a full sync with merge. */
+    int mm_divergence_confirm_time; /* Seconds that a digest difference at the same progress must stay before it is a divergence. */
+    unsigned long long mm_divergence_detected; /* Confirmed divergences with a peer. */
+    unsigned long long mm_divergence_repairs;  /* Repair syncs that this node asked for after a divergence. */
     int mm_own_replid;                       /* 1 if server.replid is the own ID of this node (MM): no other node has this history. */
     unsigned long long mm_merge_changes_last; /* Changes that the last full sync with merge made to the local data. */
     unsigned long long mm_merge_replid_changes; /* Merges with changes: each one gave this node a new replication ID. */
@@ -3302,6 +3311,7 @@ void replicationApplyRdbOrigin(const rdbSaveInfo *rsi);
 void replicationInitOrigin(void);
 void replicationApplyRdbMVCCState(const rdbSaveInfo *rsi);
 void replicationMergeRdbMVCCState(const rdbSaveInfo *rsi);
+sds replicationMMAppliedAux(void);
 uint64_t replicationMVCCGetKeyClock(int dbid, robj *key);
 void replicationMVCCKeyExpired(int dbid, robj *key, long long when);
 void replicationMVCCTombstoneCron(void);

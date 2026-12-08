@@ -1411,6 +1411,8 @@ void rdbFreeSaveInfo(rdbSaveInfo *rsi) {
     }
     sdsfree(rsi->mvcc_flush_aux);
     rsi->mvcc_flush_aux = NULL;
+    sdsfree(rsi->mm_applied_aux);
+    rsi->mm_applied_aux = NULL;
     if (rsi->mvcc_elems_aux) {
         listSetFreeMethod(rsi->mvcc_elems_aux, sdsfreeVoid);
         listRelease(rsi->mvcc_elems_aux);
@@ -1636,6 +1638,12 @@ int rdbSaveInfoAuxFields(rio *rdb, int rdbflags, rdbSaveInfo *rsi) {
         if (server.active_replica && server.multi_master) {
             if (rdbSaveAuxFieldStrStr(rdb, "mm-origin-id", server.mm_origin_id) == -1) return -1;
             if (rdbSaveAuxFieldStrInt(rdb, "mm-replay-seq", (long long)server.rreplay_seq) == -1) return -1;
+            sds applied = replicationMMAppliedAux();
+            if (applied) {
+                int ret = rdbSaveAuxField(rdb, "mm-applied", 10, applied, sdslen(applied));
+                sdsfree(applied);
+                if (ret == -1) return -1;
+            }
             if (server.mm_own_replid && rdbSaveAuxFieldStrStr(rdb, "mm-own-replid", server.replid) == -1) return -1;
             if ((rdbflags & RDBFLAGS_SHUTDOWN) && server.mm_restart_repair == 0 &&
                 rdbSaveAuxFieldStrStr(rdb, "mm-shutdown-save", server.mm_origin_id) == -1) return -1;
@@ -3669,6 +3677,11 @@ int rdbLoadRioWithLoadingCtx(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadin
             } else if (!strcasecmp(objectGetVal(auxkey), "mm-own-replid")) {
                 if (rsi && sdslen(objectGetVal(auxval)) == CONFIG_RUN_ID_SIZE)
                     memcpy(rsi->mm_own_replid, objectGetVal(auxval), CONFIG_RUN_ID_SIZE + 1);
+            } else if (!strcasecmp(objectGetVal(auxkey), "mm-applied")) {
+                if (rsi) {
+                    sdsfree(rsi->mm_applied_aux);
+                    rsi->mm_applied_aux = sdsdup(objectGetVal(auxval));
+                }
             } else if (!strcasecmp(objectGetVal(auxkey), "mm-replay-seq")) {
                 if (rsi) rsi->rreplay_seq = strtoull(objectGetVal(auxval), NULL, 10);
             } else if (!strcasecmp(objectGetVal(auxkey), "mvcc-clock")) {
