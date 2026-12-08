@@ -6656,6 +6656,7 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 "mvcc_gc_progress_clock:%llu\r\n", (unsigned long long)server.mvcc_gc_progress_clock,
                 "rreplay_relay_skipped:%llu\r\n", server.rreplay_relay_skipped,
                 "rreplay_relay_tree_skipped:%llu\r\n", server.rreplay_relay_tree_skipped,
+                "rreplay_progress_dropped:%llu\r\n", server.rreplay_progress_dropped,
                 "mm_own_replid:%d\r\n", server.mm_own_replid,
                 "mm_merge_changes_last:%llu\r\n", server.mm_merge_changes_last,
                 "mm_merge_replid_changes:%llu\r\n", server.mm_merge_replid_changes,
@@ -6695,6 +6696,7 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 int mm_clock_unsupported = 0;
                 int mm_digest_unsupported = 0;
                 int mm_links_unsupported = 0;
+                int mm_boot_unsupported = 0;
                 unsigned long long mm_clock_sent = 0;
                 int repair_pending = 0;
                 if (info_upstreams == server.upstream_runtime) {
@@ -6721,6 +6723,7 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                         mm_clock_unsupported = runtime->mm_clock_unsupported;
                         mm_digest_unsupported = runtime->mm_digest_unsupported;
                         mm_links_unsupported = runtime->mm_links_unsupported;
+                        mm_boot_unsupported = runtime->mm_boot_unsupported;
                         mm_clock_sent = runtime->mm_clock_sent;
                         repair_pending = runtime->repair_pending;
                         if (replay_last_sent_id > replay_last_acked_id) {
@@ -6749,14 +6752,14 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                     }
                 }
                 info = sdscatprintf(info,
-                                    "master_%lu:host=%s,port=%d,state=%s,active=%d,offset=%lld,last_io_seconds_ago=%d,replay_last_sent=%llu,replay_last_acked=%llu,replay_backlog=%llu,replay_tx_frames=%llu,replay_rx_frames=%llu,replay_ack_frames=%llu,replay_pending_frames=%llu,replay_pending_dropped=%llu,replay_fullsync_requests=%llu,replay_fullsync_required=%d,replicates_from_us=%d,origin=%s,mm_clock_sent=%llu,mm_clock_unsupported=%d,mm_digest_unsupported=%d,mm_links_unsupported=%d,repair_pending=%d\r\n",
+                                    "master_%lu:host=%s,port=%d,state=%s,active=%d,offset=%lld,last_io_seconds_ago=%d,replay_last_sent=%llu,replay_last_acked=%llu,replay_backlog=%llu,replay_tx_frames=%llu,replay_rx_frames=%llu,replay_ack_frames=%llu,replay_pending_frames=%llu,replay_pending_dropped=%llu,replay_fullsync_requests=%llu,replay_fullsync_required=%d,replicates_from_us=%d,origin=%s,mm_clock_sent=%llu,mm_clock_unsupported=%d,mm_digest_unsupported=%d,mm_links_unsupported=%d,mm_boot_unsupported=%d,repair_pending=%d\r\n",
                                     upstream_id, host, port, upstream_state, is_current ? 1 : 0, upstream_offset,
                                     upstream_last_io,
                                     replay_last_sent_id, replay_last_acked_id, replay_backlog,
                                     replay_tx_frames, replay_rx_frames, replay_ack_frames,
                                     replay_pending_frames, replay_pending_dropped,
                                     replay_fullsync_requests, replay_fullsync_required, replicates_from_us,
-                                    peer_origin, mm_clock_sent, mm_clock_unsupported, mm_digest_unsupported, mm_links_unsupported, repair_pending);
+                                    peer_origin, mm_clock_sent, mm_clock_unsupported, mm_digest_unsupported, mm_links_unsupported, mm_boot_unsupported, repair_pending);
                 upstream_id++;
             }
         }

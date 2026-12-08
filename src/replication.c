@@ -602,6 +602,7 @@ static valkeyUpstreamRuntime *ensureUpstreamRuntimeEntry(const char *host, int p
     runtime->mm_clock_unsupported = 0;
     runtime->mm_digest_unsupported = 0;
     runtime->mm_links_unsupported = 0;
+    runtime->mm_boot_unsupported = 0;
     runtime->mm_links_peer_known = 0;
     runtime->mm_clock_sent = 0;
     runtime->repair_pending = 0;
@@ -723,6 +724,13 @@ static void queueUpstreamForwardHandshake(client *c) {
         size_t uuid_lens[] = {8, 4, CONFIG_RUN_ID_SIZE};
         queueUpstreamForwardCommand(c, 3, uuid_argv, uuid_lens);
     }
+    {
+        char boot[32];
+        snprintf(boot, sizeof(boot), "%llu", server.rreplay_boot_seq);
+        const char *boot_argv[] = {"REPLCONF", "mm-boot", boot};
+        size_t boot_lens[] = {8, 7, strlen(boot)};
+        queueUpstreamForwardCommand(c, 3, boot_argv, boot_lens);
+    }
 }
 
 /* Return 1 for a bind address that is not the address of one interface (0.0.0.0, ::, *). */
@@ -823,7 +831,12 @@ static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
                 }
             } else if (prefix == '-') {
                 sds line = sdsnewlen(runtime->replybuf, line_len);
-                if (strstr(line, "mm-links")) {
+                if (strstr(line, "mm-boot")) {
+                    if (!runtime->mm_boot_unsupported)
+                        serverLog(LL_NOTICE, "Upstream %s:%d does not support REPLCONF mm-boot. It uses only the dedupe window to find copies of frames of this node.",
+                                  runtime->host ? runtime->host : "?", runtime->port);
+                    runtime->mm_boot_unsupported = 1;
+                } else if (strstr(line, "mm-links")) {
                     if (!runtime->mm_links_unsupported)
                         serverLog(LL_NOTICE, "Upstream %s:%d does not support REPLCONF mm-links. Relays use flooding while it is a member.",
                                   runtime->host ? runtime->host : "?", runtime->port);
@@ -930,6 +943,7 @@ static void connectConfiguredUpstreamForwardLink(connection *conn) {
     runtime->mm_clock_unsupported = 0;
     runtime->mm_digest_unsupported = 0;
     runtime->mm_links_unsupported = 0;
+    runtime->mm_boot_unsupported = 0;
     runtime->mm_links_peer_known = 0;
     sdsfree(runtime->peer_origin_id);
     runtime->peer_origin_id = NULL;
@@ -1580,6 +1594,27 @@ static int rreplayDedupKeyIsValid(sds dedup_key) {
     return 1;
 }
 
+/* Remove the dedupe keys of an origin with a replay id from first_id. The replay ids of the origin went back, so a new
+ * frame can have the replay id of a frame from before. */
+static void rreplayDedupForgetOrigin(sds origin, unsigned long long first_id) {
+    if (server.rreplay_seen == NULL || server.rreplay_seen_order == NULL) return;
+    size_t removed = 0;
+    listIter li;
+    listNode *ln;
+    listRewind(server.rreplay_seen_order, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        sds key = listNodeValue(ln);
+        if (sdslen(key) <= CONFIG_RUN_ID_SIZE + 1 || key[CONFIG_RUN_ID_SIZE] != ':' ||
+            strncasecmp(key, origin, CONFIG_RUN_ID_SIZE))
+            continue;
+        if (strtoull(key + CONFIG_RUN_ID_SIZE + 1, NULL, 10) < first_id) continue;
+        dictDelete(server.rreplay_seen, key);
+        listDelNode(server.rreplay_seen_order, ln);
+        removed++;
+    }
+    if (removed) serverLog(LL_NOTICE, "Removed %zu dedupe keys of origin %s from replay id %llu.", removed, origin, first_id);
+}
+
 /* Add the dedupe keys of the RDB to the keys in memory (do not replace them), so frames seen after the save are not applied again. */
 void replicationApplyRdbRReplaySeen(const rdbSaveInfo *rsi) {
     if (server.rreplay_seen == NULL || server.rreplay_seen_order == NULL) return;
@@ -1654,6 +1689,7 @@ typedef struct mmOriginProgress {
     uint64_t differ_applied;
     int repair_asked;
     unsigned long long links_reply_changes;
+    unsigned long long boot;
 } mmOriginProgress;
 
 #define MM_DIGEST_UNKNOWN 0
@@ -1688,6 +1724,36 @@ static void mmOriginProgressDirect(sds origin, unsigned long long replay_id, uin
     if (p->gap) return;
     if (replay_id > p->replay_id) p->replay_id = replay_id;
     if (clock > p->clock) p->clock = clock;
+}
+
+/* Return 1 if a frame of an origin is a copy that this node processed already, on any link. The origin sends all its
+ * frames on its forward link to this node in replay id order (also again after a reconnect), so each frame with a replay
+ * id that is not higher than the progress of that link was processed. The rule applies only after the origin sent its
+ * first replay id of the process (REPLCONF mm-boot). This does not depend on the dedupe window, which stays only for
+ * origins without a direct link (a chain or a ring) and for a copy that arrives before the direct one. */
+static int mmOriginProgressIsCopy(sds origin, unsigned long long replay_id) {
+    mmOriginProgress *p = mmOriginProgressLookup(origin, 0);
+    return p != NULL && p->direct && p->boot != 0 && replay_id <= p->replay_id;
+}
+
+/* The origin of a forward link sent the first replay id of its process. If it is not higher than the progress, the
+ * replay ids of the origin went back (a restart without the RDB, with a clock that went back): set the progress to the
+ * replay id before it and remove the dedupe keys of the origin from it, so that the new frames are not copies. */
+static int mmOriginProgressBoot(client *c, const char *value) {
+    char *end;
+    errno = 0;
+    unsigned long long boot = strtoull(value, &end, 10);
+    if (value[0] == '\0' || value[0] == '-' || *end != '\0' || errno != 0 || boot == 0) return C_ERR;
+    sds origin = c->repl_data->replica_uuid;
+    mmOriginProgress *p = mmOriginProgressLookup(origin, 1);
+    if (boot <= p->replay_id) {
+        serverLog(LL_WARNING, "Origin %s started with replay id %llu, not higher than its progress %llu on this node. The progress goes back to it.",
+                  origin, boot, p->replay_id);
+        p->replay_id = boot - 1;
+        rreplayDedupForgetOrigin(origin, boot);
+    }
+    p->boot = boot;
+    return C_OK;
 }
 
 static void mmOriginProgressRelayed(sds origin) {
@@ -2740,8 +2806,8 @@ sds replicationMMOriginProgressInfo(sds info) {
     while ((de = dictNext(di)) != NULL) {
         mmOriginProgress *p = dictGetVal(de);
         info = sdscatprintf(info,
-                            "mm_origin_%d:id=%s,direct=%d,heartbeat=%d,gap=%d,replay_id=%llu,clock=%llu,peer_min=%llu,peer_members=%llx,peer_closed=%d,age=%lld,digest=%s\r\n",
-                            n++, (char *)dictGetKey(de), p->direct, p->heartbeat, p->gap, p->replay_id, (unsigned long long)p->clock,
+                            "mm_origin_%d:id=%s,direct=%d,heartbeat=%d,gap=%d,boot=%llu,replay_id=%llu,clock=%llu,peer_min=%llu,peer_members=%llx,peer_closed=%d,age=%lld,digest=%s\r\n",
+                            n++, (char *)dictGetKey(de), p->direct, p->heartbeat, p->gap, p->boot, p->replay_id, (unsigned long long)p->clock,
                             (unsigned long long)p->peer_min, (unsigned long long)p->peer_members, p->peer_closed,
                             (long long)(server.unixtime - p->updated), mmDigestStateName(p->digest_state));
     }
@@ -6523,6 +6589,18 @@ void replconfCommand(client *c) {
             }
             addReplyStatusFormat(c, "MMORIGIN %s", server.mm_origin_id);
             return;
+        } else if (!strcasecmp(objectGetVal(c->argv[j]), "mm-boot")) {
+            if (!server.active_replica || !server.multi_master || !clientIsRReplayPeerLink(c) ||
+                c->repl_data->replica_uuid == NULL) {
+                addReplyError(c, "REPLCONF mm-boot is valid only on a multi-master peer link");
+                return;
+            }
+            if (mmOriginProgressBoot(c, objectGetVal(c->argv[j + 1])) != C_OK) {
+                addReplyError(c, "Invalid REPLCONF mm-boot value");
+                return;
+            }
+            addReply(c, shared.ok);
+            return;
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "mm-links")) {
             if (!server.active_replica || !server.multi_master || !clientIsRReplayPeerLink(c) ||
                 c->repl_data->replica_uuid == NULL) {
@@ -7030,6 +7108,13 @@ void rreplayCommand(client *c) {
         if (from_primary_link) {
             c->flag.skip_repl_stream_propagation = 1;
         }
+        if (should_ack_peer_sender) rreplayAckPeer(c, origin_uuid, replay_id_ll);
+        return;
+    }
+
+    if (server.active_replica && server.multi_master && mmOriginProgressIsCopy(origin_uuid, replay_id)) {
+        server.rreplay_progress_dropped++;
+        if (from_primary_link) c->flag.skip_repl_stream_propagation = 1;
         if (should_ack_peer_sender) rreplayAckPeer(c, origin_uuid, replay_id_ll);
         return;
     }

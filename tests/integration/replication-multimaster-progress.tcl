@@ -543,3 +543,72 @@ start_server {overrides {save {}}} {
 }
 }
 }
+
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no}} {
+    test {MM progress: a frame of an origin that is not newer than the progress of its direct link is a copy on each link, also outside the dedupe window} {
+        set origin 5555555555555555555555555555555555555555
+        set peer [valkey_deferring_client]
+        foreach cmd [list {select 9} {replconf capa rreplay-peer} [list replconf uuid $origin] {replconf mm-boot 1}] {
+            $peer {*}$cmd
+            assert_equal OK [$peer read]
+        }
+        set ts [clock microseconds]
+        set n 10050
+        for {set i 1} {$i <= $n} {incr i} {
+            $peer rreplay $origin 9 $i [expr {$ts + $i}] RPUSH mm:resend:l $i
+        }
+        for {set i 1} {$i <= $n} {incr i} {$peer read}
+        r select 9
+        assert_equal $n [r llen mm:resend:l]
+        set dropped [status r rreplay_progress_dropped]
+        $peer rreplay $origin 9 5 [expr {$ts + 5}] RPUSH mm:resend:l 5
+        assert_equal 5 [$peer read]
+        assert_equal $n [r llen mm:resend:l]
+        assert_equal [expr {$dropped + 1}] [status r rreplay_progress_dropped]
+        set relay [valkey_deferring_client]
+        foreach cmd [list {select 9} {replconf capa rreplay-peer}] {
+            $relay {*}$cmd
+            assert_equal OK [$relay read]
+        }
+        $relay rreplay $origin 9 7 [expr {$ts + 7}] RPUSH mm:resend:l 7
+        assert_equal 7 [$relay read]
+        assert_equal $n [r llen mm:resend:l]
+        assert_equal [expr {$dropped + 2}] [status r rreplay_progress_dropped]
+        $relay close
+        $peer close
+    }
+
+    test {MM progress: an origin that starts with a lower replay id (REPLCONF mm-boot) sets its progress back, so its new frames are not copies} {
+        set origin 5555555555555555555555555555555555555555
+        set peer [valkey_deferring_client]
+        foreach cmd [list {select 9} {replconf capa rreplay-peer} [list replconf uuid $origin] {replconf mm-boot 100}] {
+            $peer {*}$cmd
+            assert_equal OK [$peer read]
+        }
+        wait_for_log_messages 0 {"*Origin 5555555555555555555555555555555555555555 started with replay id 100, not higher than its progress 10050*"} 0 100 100
+        r select 9
+        set len [r llen mm:resend:l]
+        set ts [clock microseconds]
+        $peer rreplay $origin 9 100 [expr {$ts + 100}] RPUSH mm:resend:l new
+        assert_equal 100 [$peer read]
+        assert_equal [expr {$len + 1}] [r llen mm:resend:l]
+        assert_equal new [r lindex mm:resend:l -1]
+        $peer rreplay $origin 9 99 [expr {$ts + 99}] RPUSH mm:resend:l old
+        assert_equal 99 [$peer read]
+        assert_equal [expr {$len + 1}] [r llen mm:resend:l]
+        $peer close
+    }
+
+    test {MM progress: REPLCONF mm-boot is valid only on a peer link with an origin ID, and needs a valid replay id} {
+        assert_error {*valid only on a multi-master peer link*} {r replconf mm-boot 5}
+        set peer [valkey_client]
+        $peer replconf capa rreplay-peer
+        assert_error {*valid only on a multi-master peer link*} {$peer replconf mm-boot 5}
+        $peer replconf uuid 6666666666666666666666666666666666666666
+        assert_error {*Invalid REPLCONF mm-boot*} {$peer replconf mm-boot 0}
+        assert_error {*Invalid REPLCONF mm-boot*} {$peer replconf mm-boot abc}
+        assert_error {*Invalid REPLCONF mm-boot*} {$peer replconf mm-boot -3}
+        assert_equal OK [$peer replconf mm-boot 7]
+        $peer close
+    }
+}
