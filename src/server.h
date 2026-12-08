@@ -2255,6 +2255,7 @@ struct valkeyServer {
     int mm_restart_repair;                   /* Repair after a restart that can have lost queued frames: 0 none, 1 merge from each upstream, 2 the upstreams merge from this node. */
     uint64_t mvcc_gc_progress_clock; /* Last clock up to which each node of the mesh applied all frames. 0 if not known. */
     unsigned long long rreplay_relay_skipped; /* Frames not relayed to the upstreams, because the mesh is closed. */
+    unsigned long long rreplay_stale_relayed; /* Frames that were stale here and were relayed, so that all nodes process them. */
     unsigned long long rreplay_progress_dropped; /* Copies of frames that the progress of the direct link of the origin shows as processed. */
     unsigned long long rreplay_relay_tree_skipped; /* Relays to an upstream that the link-state tree of the origin made unnecessary. */
     long long mvcc_rdb_clock_max_entries; /* Configurable cap for persisted MVCC key clocks in RDB AUX. */

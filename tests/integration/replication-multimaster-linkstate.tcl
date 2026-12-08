@@ -77,6 +77,34 @@ start_server {overrides {save {}}} {
         }
     }
 
+    test {MM link state: a frame that is stale at B still goes on to the other nodes, so all nodes processed the same frames} {
+        set origin 7777777777777777777777777777777777777777
+        set peer [valkey_deferring_client -1]
+        foreach cmd [list {select 9} {replconf capa rreplay-peer} [list replconf uuid $origin] {replconf mm-boot 1}] {
+            $peer {*}$cmd
+            assert_equal OK [$peer read]
+        }
+        set stale [status $nodeB rreplay_stale_relayed]
+        set ts [clock microseconds]
+        $peer rreplay $origin 9 1 [expr {$ts + 1000}] SET ls:stale new
+        assert_equal 1 [$peer read]
+        $peer rreplay $origin 9 2 [expr {$ts + 1}] SET ls:stale old
+        assert_equal 2 [$peer read]
+        assert_equal [expr {$stale + 1}] [status $nodeB rreplay_stale_relayed]
+        wait_for_condition 100 100 {
+            [lsort -unique [lmap n $nodes {$n get ls:stale}]] eq {new}
+        } else {
+            fail "the newer frame did not reach all nodes: [lmap n $nodes {$n get ls:stale}]"
+        }
+        wait_for_condition 100 100 {
+            [status $nodeA mm_applied_digest] eq [status $nodeB mm_applied_digest] &&
+            [status $nodeB mm_applied_digest] eq [status $nodeC mm_applied_digest]
+        } else {
+            fail "the nodes did not process the same frames: [lmap n $nodes {status $n mm_applied_digest}]"
+        }
+        $peer close
+    }
+
     test {MM link state: a link change makes the state change, and then stable again with the new links} {
         $nodeB replicaof remove $nodeC_host $nodeC_port
         wait_for_condition 100 100 {

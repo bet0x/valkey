@@ -6881,7 +6881,7 @@ static int mvccResolveTypeConflicts(struct serverCommand *cmd, robj **argv, int 
 
 /* Apply one payload command of an RREPLAY frame with the LWW checks.
  * Return RREPLAY_APPLY_ERR for a bad frame (the caller disconnects the link), RREPLAY_APPLY_STALE if no part of
- * the command is fresh and the frame must not be relayed, or RREPLAY_APPLY_RELAY if the caller relays the frame.
+ * the command is fresh, or RREPLAY_APPLY_RELAY if the caller relays the frame.
  * The payload executes on a fake client (a reply on a replication link disconnects it), at the time of the frame
  * (mvcc-ts), and is propagated only to the AOF: the caller relays the RREPLAY frame itself. */
 static int rreplayApplyPayload(client *c, struct serverCommand *payload_cmd, robj **payload_argv, int payload_argc,
@@ -7043,6 +7043,19 @@ static void rreplayAckPeer(client *c, sds origin, long long replay_id) {
     mmOriginProgressDirect(origin, (unsigned long long)replay_id, ts > 0 ? (uint64_t)ts : 0);
 }
 
+/* A frame that is stale here (no part of it applied). With multi-master it goes on like an applied frame, so that each
+ * node processes all frames of each origin (the progress and the applied digest are the same on all nodes): return 0.
+ * Without multi-master it stops here: return 1. */
+static int rreplayStaleFrameStops(client *c, int from_primary_link, int should_ack_peer_sender, sds origin, long long replay_id) {
+    if (server.active_replica && server.multi_master) {
+        server.rreplay_stale_relayed++;
+        return 0;
+    }
+    if (from_primary_link) c->flag.skip_repl_stream_propagation = 1;
+    if (should_ack_peer_sender) rreplayAckPeer(c, origin, replay_id);
+    return 1;
+}
+
 /* RREPLAY <origin-uuid> <dbid> <replay-id> [<mvcc-ts>] <command> [arg ...]
  * Internal active-active replay wrapper.
  *
@@ -7051,6 +7064,7 @@ static void rreplayAckPeer(client *c, sds origin, long long replay_id) {
  * - the wrapper is never propagated by call()
  * - from the primary link, commandProcessed() proxies the applied stream bytes (not with no-forward)
  * - from a replica or peer link, the frame is fed to the replicas of this node (not with no-forward)
+ * - a frame that is stale here is relayed too with multi-master (rreplayStaleFrameStops())
  * - a frame of this origin from this boot is dropped (loop stop); one from before a restart is applied with LWW,
  *   because the RDB can be older than the frame
  * - a frame without mvcc-ts (older format) is accepted with clock 0 */
@@ -7147,11 +7161,8 @@ void rreplayCommand(client *c) {
             return;
         }
         if (server.active_replica && server.multi_master) mmAppliedNote(origin_uuid, replay_id);
-        if (result == RREPLAY_APPLY_STALE) {
-            if (from_primary_link) c->flag.skip_repl_stream_propagation = 1;
-            if (should_ack_peer_sender) rreplayAckPeer(c, origin_uuid, replay_id_ll);
+        if (result == RREPLAY_APPLY_STALE && rreplayStaleFrameStops(c, from_primary_link, should_ack_peer_sender, origin_uuid, replay_id_ll))
             return;
-        }
         goto relay;
     }
     struct serverCommand *payload_cmd = lookupCommand(payload_argv, payload_argc);
@@ -7191,11 +7202,8 @@ void rreplayCommand(client *c) {
         return;
     }
     if (server.active_replica && server.multi_master) mmAppliedNote(origin_uuid, replay_id);
-    if (result == RREPLAY_APPLY_STALE) {
-        if (from_primary_link) c->flag.skip_repl_stream_propagation = 1;
-        if (should_ack_peer_sender) rreplayAckPeer(c, origin_uuid, replay_id_ll);
+    if (result == RREPLAY_APPLY_STALE && rreplayStaleFrameStops(c, from_primary_link, should_ack_peer_sender, origin_uuid, replay_id_ll))
         return;
-    }
 
 relay:
     if (from_primary_link && !server.multi_master_no_forward && mm_lsdb_stable && !mmOriginProgressMeshIsClosed())

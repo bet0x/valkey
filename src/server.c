@@ -6657,6 +6657,7 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 "rreplay_relay_skipped:%llu\r\n", server.rreplay_relay_skipped,
                 "rreplay_relay_tree_skipped:%llu\r\n", server.rreplay_relay_tree_skipped,
                 "rreplay_progress_dropped:%llu\r\n", server.rreplay_progress_dropped,
+                "rreplay_stale_relayed:%llu\r\n", server.rreplay_stale_relayed,
                 "mm_own_replid:%d\r\n", server.mm_own_replid,
                 "mm_merge_changes_last:%llu\r\n", server.mm_merge_changes_last,
                 "mm_merge_replid_changes:%llu\r\n", server.mm_merge_replid_changes,
