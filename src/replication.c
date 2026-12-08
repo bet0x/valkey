@@ -3342,18 +3342,70 @@ sds replicationMMOriginProgressInfo(sds info) {
     return info;
 }
 
+/* The key of the clock tables: the database ID (8 bytes, big endian), then the key name. One allocation. */
 static sds mvccComposeKey(int dbid, robj *keyobj) {
     uint64_t dbid_be = htonu64((uint64_t)(uint32_t)dbid);
-    sds key = sdsnewlen(&dbid_be, sizeof(dbid_be));
+    char llbuf[LONG_STR_SIZE];
+    const char *name;
+    size_t name_len;
     if (keyobj->encoding == OBJ_ENCODING_INT) {
-        char llbuf[LONG_STR_SIZE];
-        int len = ll2string(llbuf, sizeof(llbuf), (long long)objectGetVal(keyobj));
-        key = sdscatlen(key, llbuf, len);
+        name_len = ll2string(llbuf, sizeof(llbuf), (long long)objectGetVal(keyobj));
+        name = llbuf;
     } else {
-        sds raw = objectGetVal(keyobj);
-        key = sdscatlen(key, raw, sdslen(raw));
+        name = objectGetVal(keyobj);
+        name_len = sdslen((sds)name);
     }
+    sds key = sdsnewlen(NULL, sizeof(dbid_be) + name_len);
+    memcpy(key, &dbid_be, sizeof(dbid_be));
+    memcpy(key + sizeof(dbid_be), name, name_len);
     return key;
+}
+
+#define MVCC_LOOKUP_KEY_KEEP 4096
+
+/* The key of the clock tables for one lookup, in a buffer that the next call uses again, so a lookup does not
+ * allocate. The caller must not keep the result past its next call, and must store sdsdup() of it in a table, not
+ * the result. A buffer that a long key made larger than MVCC_LOOKUP_KEY_KEEP bytes is released at the next call. */
+static sds mvccLookupKey(int dbid, robj *keyobj) {
+    static sds buf = NULL;
+    uint64_t dbid_be = htonu64((uint64_t)(uint32_t)dbid);
+    char llbuf[LONG_STR_SIZE];
+    const char *name;
+    size_t name_len;
+    if (keyobj->encoding == OBJ_ENCODING_INT) {
+        name_len = ll2string(llbuf, sizeof(llbuf), (long long)objectGetVal(keyobj));
+        name = llbuf;
+    } else {
+        name = objectGetVal(keyobj);
+        name_len = sdslen((sds)name);
+    }
+    size_t len = sizeof(dbid_be) + name_len;
+    if (buf != NULL && sdsalloc(buf) > MVCC_LOOKUP_KEY_KEEP && len <= MVCC_LOOKUP_KEY_KEEP) {
+        sdsfree(buf);
+        buf = NULL;
+    }
+    if (buf == NULL) buf = sdsempty();
+    sdsclear(buf);
+    buf = sdsMakeRoomFor(buf, len);
+    memcpy(buf, &dbid_be, sizeof(dbid_be));
+    memcpy(buf + sizeof(dbid_be), name, name_len);
+    sdssetlen(buf, len);
+    buf[len] = '\0';
+    return buf;
+}
+
+static uint64_t mvccDigestKeyHash(sds mvcc_key) {
+    return siphash((const uint8_t *)mvcc_key, sdslen(mvcc_key), mm_digest_seed);
+}
+
+/* Hash of one key clock from its parts: (hash of the database and key, clock, tie-break). 0 if the clock is 0. */
+static uint64_t mvccDigestOf(uint64_t key_hash, uint64_t clock, const char *tie_break) {
+    if (clock == 0) return 0;
+    uint64_t parts[3];
+    parts[0] = htonu64(key_hash);
+    parts[1] = htonu64(clock);
+    parts[2] = htonu64(tie_break ? siphash((const uint8_t *)tie_break, strlen(tie_break), mm_digest_seed) : 0);
+    return siphash((const uint8_t *)parts, sizeof(parts), mm_digest_seed);
 }
 
 /* Hash of one key clock: (database and key, clock, tie-break). 0 if the key has no clock. */
@@ -3364,15 +3416,11 @@ static uint64_t mvccDigestEntry(sds mvcc_key) {
     if (clockp == NULL || *clockp == 0) return 0;
     de = server.mvcc_key_tie_break ? dictFind(server.mvcc_key_tie_break, mvcc_key) : NULL;
     const char *tie_break = de ? dictGetVal(de) : NULL;
-    uint64_t parts[3];
-    parts[0] = htonu64(siphash((const uint8_t *)mvcc_key, sdslen(mvcc_key), mm_digest_seed));
-    parts[1] = htonu64(*clockp);
-    parts[2] = htonu64(tie_break ? siphash((const uint8_t *)tie_break, strlen(tie_break), mm_digest_seed) : 0);
-    return siphash((const uint8_t *)parts, sizeof(parts), mm_digest_seed);
+    return mvccDigestOf(mvccDigestKeyHash(mvcc_key), *clockp, tie_break);
 }
 
 /* Compute the digest of all key clocks again, after the load of an RDB. Each change of a key clock or tie-break
- * changes the digest in O(1) (mvccSetKeyClock(), mvccSetKeyTieBreak(), flush and GC). */
+ * changes the digest in O(1) (mvccSetKeyClockAndTieBreak(), flush and GC). */
 static void mvccDigestRecompute(void) {
     server.mvcc_digest = 0;
     if (server.mvcc_key_clock == NULL) return;
@@ -3384,9 +3432,7 @@ static void mvccDigestRecompute(void) {
 
 static uint64_t mvccGetOwnKeyClock(int dbid, robj *keyobj) {
     if (server.mvcc_key_clock == NULL || keyobj == NULL || dbid < 0) return 0;
-    sds key = mvccComposeKey(dbid, keyobj);
-    dictEntry *de = dictFind(server.mvcc_key_clock, key);
-    sdsfree(key);
+    dictEntry *de = dictFind(server.mvcc_key_clock, mvccLookupKey(dbid, keyobj));
     if (de == NULL) return 0;
     uint64_t *clockp = dictGetVal(de);
     return clockp ? *clockp : 0;
@@ -3474,9 +3520,7 @@ static void mvccApplyFlush(int dbid, uint64_t ts, int delete_keys) {
 
 static char *mvccGetKeyTieBreak(int dbid, robj *keyobj) {
     if (server.mvcc_key_tie_break == NULL || keyobj == NULL || dbid < 0) return NULL;
-    sds key = mvccComposeKey(dbid, keyobj);
-    dictEntry *de = dictFind(server.mvcc_key_tie_break, key);
-    sdsfree(key);
+    dictEntry *de = dictFind(server.mvcc_key_tie_break, mvccLookupKey(dbid, keyobj));
     if (de == NULL) return NULL;
     return dictGetVal(de);
 }
@@ -3485,41 +3529,46 @@ uint64_t replicationMVCCGetKeyClock(int dbid, robj *key) {
     return mvccGetKeyClock(dbid, key);
 }
 
-static void mvccSetKeyTieBreak(int dbid, robj *keyobj, const char *tie_break) {
-    if (server.mvcc_key_tie_break == NULL || keyobj == NULL || dbid < 0) return;
+/* Set the clock of a key (not if ts is 0) and its tie-break (NULL removes it), and update the digest. The key string
+ * is made one time (mvccLookupKey()), each table gets one lookup, and the digest changes by the hash of the old and of
+ * the new entry. */
+static void mvccSetKeyClockAndTieBreak(int dbid, robj *keyobj, uint64_t ts, const char *tie_break) {
+    if (keyobj == NULL || dbid < 0) return;
+    dict *clocks = server.mvcc_key_clock;
+    dict *ties = server.mvcc_key_tie_break;
+    if (clocks == NULL && ties == NULL) return;
 
-    sds key = mvccComposeKey(dbid, keyobj);
-    server.mvcc_digest ^= mvccDigestEntry(key);
-    dictEntry *de = dictFind(server.mvcc_key_tie_break, key);
-    if (tie_break == NULL) {
-        if (de != NULL) dictDelete(server.mvcc_key_tie_break, key);
-    } else if (de != NULL) {
-        char *existing = dictGetVal(de);
-        if (existing) zfree(existing);
-        dictSetVal(server.mvcc_key_tie_break, de, zstrdup(tie_break));
-    } else {
-        dictAdd(server.mvcc_key_tie_break, sdsdup(key), zstrdup(tie_break));
+    sds key = mvccLookupKey(dbid, keyobj);
+    dictEntry *clock_de = clocks ? dictFind(clocks, key) : NULL;
+    dictEntry *tie_de = ties ? dictFind(ties, key) : NULL;
+    uint64_t *clockp = clock_de ? dictGetVal(clock_de) : NULL;
+    uint64_t old_clock = clockp ? *clockp : 0;
+    const char *old_tie = tie_de ? dictGetVal(tie_de) : NULL;
+    uint64_t key_hash = (clocks && (old_clock || ts)) ? mvccDigestKeyHash(key) : 0;
+    if (clocks) server.mvcc_digest ^= mvccDigestOf(key_hash, old_clock, old_tie);
+
+    if (clocks && ts) {
+        if (clockp) {
+            *clockp = ts;
+        } else if (clock_de == NULL) {
+            clockp = zmalloc(sizeof(*clockp));
+            *clockp = ts;
+            dictAdd(clocks, sdsdup(key), clockp);
+        }
     }
-    server.mvcc_digest ^= mvccDigestEntry(key);
-    sdsfree(key);
-}
-
-static void mvccSetKeyClock(int dbid, robj *keyobj, uint64_t ts) {
-    if (server.mvcc_key_clock == NULL || keyobj == NULL || dbid < 0 || ts == 0) return;
-
-    sds key = mvccComposeKey(dbid, keyobj);
-    server.mvcc_digest ^= mvccDigestEntry(key);
-    dictEntry *de = dictFind(server.mvcc_key_clock, key);
-    if (de != NULL) {
-        uint64_t *clockp = dictGetVal(de);
-        if (clockp) *clockp = ts;
-    } else {
-        uint64_t *clockp = zmalloc(sizeof(*clockp));
-        *clockp = ts;
-        dictAdd(server.mvcc_key_clock, sdsdup(key), clockp);
+    if (ties) {
+        if (tie_break == NULL) {
+            if (tie_de) dictDelete(ties, key);
+        } else if (tie_de) {
+            char *existing = dictGetVal(tie_de);
+            if (existing) zfree(existing);
+            dictSetVal(ties, tie_de, zstrdup(tie_break));
+        } else {
+            dictAdd(ties, sdsdup(key), zstrdup(tie_break));
+        }
     }
-    server.mvcc_digest ^= mvccDigestEntry(key);
-    sdsfree(key);
+
+    if (clocks) server.mvcc_digest ^= mvccDigestOf(key_hash, clockp ? *clockp : 0, ties ? tie_break : NULL);
 }
 
 void replicationMVCCSetKeyClock(int dbid, robj *key, uint64_t ts) {
@@ -3527,8 +3576,7 @@ void replicationMVCCSetKeyClock(int dbid, robj *key, uint64_t ts) {
     uint64_t current = mvccGetKeyClock(dbid, key);
     if (ts < current) ts = current;
     if (ts > server.mvcc_clock) server.mvcc_clock = ts;
-    mvccSetKeyClock(dbid, key, ts);
-    mvccSetKeyTieBreak(dbid, key, NULL);
+    mvccSetKeyClockAndTieBreak(dbid, key, ts, NULL);
 }
 
 static uint64_t rdbInfoMVCCKeyClock(const rdbSaveInfo *rsi, sds mvcc_key) {
@@ -3546,8 +3594,7 @@ static char *rdbInfoMVCCKeyTieBreak(const rdbSaveInfo *rsi, sds mvcc_key) {
 
 static void mvccAcceptKeyClock(int dbid, robj *keyobj, uint64_t ts, const char *tie_break) {
     if (ts == 0) return;
-    mvccSetKeyClock(dbid, keyobj, ts);
-    mvccSetKeyTieBreak(dbid, keyobj, tie_break);
+    mvccSetKeyClockAndTieBreak(dbid, keyobj, ts, tie_break);
     if (ts > server.mvcc_clock) server.mvcc_clock = ts;
 }
 
@@ -3867,9 +3914,7 @@ static void mvccGetValueClock(int dbid, robj *keyobj, uint64_t *ts, char **tie_b
 
 static void mvccDropKeyElems(int dbid, robj *keyobj) {
     if (server.mvcc_key_elems == NULL || dbid < 0 || keyobj == NULL) return;
-    sds key = mvccComposeKey(dbid, keyobj);
-    dictDelete(server.mvcc_key_elems, key);
-    sdsfree(key);
+    dictDelete(server.mvcc_key_elems, mvccLookupKey(dbid, keyobj));
 }
 
 static const mvccClock *mvccGetElemClock(mvccKeyElems *e, robj *elem) {
@@ -3992,8 +4037,7 @@ static void mvccStampElementWrite(struct serverCommand *cmd, robj **argv, int ar
         e->expire = mvccMetaCommandExpire(cmd, argv, argc);
     }
     if (mvccClockIsNewer(ts, tie_break, &e->key)) {
-        mvccSetKeyClock(dbid, argv[1], ts);
-        mvccSetKeyTieBreak(dbid, argv[1], tie_break);
+        mvccSetKeyClockAndTieBreak(dbid, argv[1], ts, tie_break);
         mvccClockSet(&e->key, ts, tie_break);
     }
 }
@@ -4880,8 +4924,7 @@ static void mvccMergeRaiseKeyClock(int dbid, robj *keyobj, mvccKeyElems *e, cons
     mvccClock cur = {mvccGetKeyClock(dbid, keyobj), mvccGetKeyTieBreak(dbid, keyobj)};
     if (cur.ts != 0 && !(mvccClockIsNewer(c->ts, c->tie_break, &cur) && mvccClockChanges(c->ts, c->tie_break, &cur))) return;
     char *tb = c->tie_break ? zstrdup(c->tie_break) : NULL;
-    mvccSetKeyClock(dbid, keyobj, c->ts);
-    mvccSetKeyTieBreak(dbid, keyobj, tb);
+    mvccSetKeyClockAndTieBreak(dbid, keyobj, c->ts, tb);
     if (e) mvccClockSet(&e->key, c->ts, tb);
     if (c->ts > server.mvcc_clock) server.mvcc_clock = c->ts;
     zfree(tb);
@@ -4902,8 +4945,7 @@ static void mvccMergeKeepLocalValue(int dbid, robj *keyobj, int ttl_peer, const 
 static void mvccMergeTakePeerValue(int dbid, robj *keyobj, const mvccKeyElems *pe, const mvccClock *value, const mvccClock *meta,
                                    long long expire, int type, int exists) {
     mvccDropKeyElems(dbid, keyobj);
-    mvccSetKeyClock(dbid, keyobj, value->ts);
-    mvccSetKeyTieBreak(dbid, keyobj, value->tie_break);
+    mvccSetKeyClockAndTieBreak(dbid, keyobj, value->ts, value->tie_break);
     if (value->ts > server.mvcc_clock) server.mvcc_clock = value->ts;
     int meta_newer = mvccClockIsNewer(meta->ts, meta->tie_break, value) && mvccClockChanges(meta->ts, meta->tie_break, value);
     if (pe == NULL && !meta_newer && (type < 0 || exists)) return;
@@ -5056,8 +5098,7 @@ static void mvccStampSequenceKey(int dbid, robj *keyobj, int type, uint64_t ts, 
     if (mvccClockIsNewer(ts, tie_break, &e->value)) mvccClockSet(&e->value, ts, tie_break);
     if (!mvccClockIsNewer(ts, tie_break, &e->key)) return;
     e->type = type;
-    mvccSetKeyClock(dbid, keyobj, ts);
-    mvccSetKeyTieBreak(dbid, keyobj, tie_break);
+    mvccSetKeyClockAndTieBreak(dbid, keyobj, ts, tie_break);
     mvccClockSet(&e->key, ts, tie_break);
 }
 
@@ -5193,8 +5234,7 @@ static void mvccStampCommandKeys(struct serverCommand *cmd, robj **argv, int arg
         }
         mvccKeyElems *e = mvccGetKeyElems(dbid, argv[pos], 0);
         if (mvccWriteSetsKeyTTL(cmd, argv, argc, result.keys[i].flags) && (e == NULL || mvccClockIsNewer(ts, tie_break, &e->meta))) {
-            mvccSetKeyClock(dbid, argv[pos], ts);
-            mvccSetKeyTieBreak(dbid, argv[pos], tie_break);
+            mvccSetKeyClockAndTieBreak(dbid, argv[pos], ts, tie_break);
             mvccDropKeyElems(dbid, argv[pos]);
             continue;
         }
@@ -5205,8 +5245,7 @@ static void mvccStampCommandKeys(struct serverCommand *cmd, robj **argv, int arg
         dictEmpty(e->elems, NULL);
         e->type = o ? o->type : -1;
         if (mvccClockIsNewer(ts, tie_break, &e->key)) {
-            mvccSetKeyClock(dbid, argv[pos], ts);
-            mvccSetKeyTieBreak(dbid, argv[pos], tie_break);
+            mvccSetKeyClockAndTieBreak(dbid, argv[pos], ts, tie_break);
             mvccClockSet(&e->key, ts, tie_break);
         }
     }
@@ -6331,11 +6370,17 @@ static int clientIsRReplayPeerLink(const client *c) {
     return c && c->repl_data && (c->repl_data->replica_capa & REPLICA_CAPA_RREPLAY_PEER);
 }
 
-/* Encode argv/argc as one RESP array frame for reuse across multiple targets. */
+/* Encode argv/argc as one RESP array frame for reuse across multiple targets. The buffer is allocated one time,
+ * at the size of the full frame. */
 static sds encodeRespCommandFromArgv(robj **argv, int argc) {
     if (argv == NULL || argc <= 0) return NULL;
 
-    sds out = sdsempty();
+    size_t total = 1 + sdigits10(argc) + 2;
+    for (int j = 0; j < argc; j++) {
+        size_t objlen = stringObjectLen(argv[j]);
+        total += 1 + sdigits10((long long)objlen) + 2 + objlen + 2;
+    }
+    sds out = sdsMakeRoomFor(sdsempty(), total);
     char aux[LONG_STR_SIZE + 3];
 
     aux[0] = '*';
@@ -6480,6 +6525,22 @@ static void rreplayBatchAppend(robj *o) {
     rreplay_batch.argv[rreplay_batch.argc++] = o;
 }
 
+/* The first two arguments of the frame of a local write, "RREPLAY" and the origin ID of this node, as objects that all
+ * frames share (each frame takes a reference). The origin object is made again when the origin ID changes. */
+static void rreplayFrameHead(robj **frame_argv) {
+    static robj *name = NULL;
+    static robj *origin = NULL;
+    if (name == NULL) name = createStringObject("RREPLAY", 7);
+    if (origin == NULL || strcmp(objectGetVal(origin), server.mm_origin_id) != 0) {
+        if (origin) decrRefCount(origin);
+        origin = createStringObject(server.mm_origin_id, strlen(server.mm_origin_id));
+    }
+    incrRefCount(name);
+    incrRefCount(origin);
+    frame_argv[0] = name;
+    frame_argv[1] = origin;
+}
+
 /* Put a frame into the local replication stream and send it to the upstreams. The call owns frame_argv.
  * The frame enters the local replication stream, so reconnecting peers can PSYNC missed writes. */
 static void rreplaySendLocalFrame(robj **frame_argv, int frame_argc, unsigned long long replay_id) {
@@ -6512,8 +6573,7 @@ void replicationRReplayBatchEnd(void) {
     int multi = rreplay_batch.ops > 1;
     int frame_argc = 5 + (multi ? 2 + ops_argc : ops_argc - 3);
     robj **frame_argv = zmalloc(sizeof(robj *) * frame_argc);
-    frame_argv[0] = createStringObject("RREPLAY", 7);
-    frame_argv[1] = createStringObject(server.mm_origin_id, CONFIG_RUN_ID_SIZE);
+    rreplayFrameHead(frame_argv);
     frame_argv[2] = ops[0];
     incrRefCount(ops[0]);
     frame_argv[3] = createStringObjectFromLongLong((long long)rreplay_batch.replay_id);
@@ -6595,8 +6655,7 @@ void replicationFeedPrimaryWithRReplay(int dictid, robj **argv, int argc) {
 
     int frame_argc = payload_argc + 5;
     robj **frame_argv = zmalloc(sizeof(robj *) * frame_argc);
-    frame_argv[0] = createStringObject("RREPLAY", 7);
-    frame_argv[1] = createStringObject(server.mm_origin_id, CONFIG_RUN_ID_SIZE);
+    rreplayFrameHead(frame_argv);
     frame_argv[2] = createStringObjectFromLongLong(dictid);
     frame_argv[3] = createStringObjectFromLongLong((long long)replay_id);
     frame_argv[4] = createStringObjectFromLongLong((long long)mvcc_ts);
