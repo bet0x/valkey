@@ -1634,6 +1634,7 @@ int rdbSaveInfoAuxFields(rio *rdb, int rdbflags, rdbSaveInfo *rsi) {
         if (server.active_replica && server.multi_master) {
             if (rdbSaveAuxFieldStrStr(rdb, "mm-origin-id", server.mm_origin_id) == -1) return -1;
             if (rdbSaveAuxFieldStrInt(rdb, "mm-replay-seq", (long long)server.rreplay_seq) == -1) return -1;
+            if (server.mm_own_replid && rdbSaveAuxFieldStrStr(rdb, "mm-own-replid", server.replid) == -1) return -1;
         }
 
         unsigned long replay_seen_count = server.rreplay_seen_order ? listLength(server.rreplay_seen_order) : 0;
@@ -3658,6 +3659,9 @@ int rdbLoadRioWithLoadingCtx(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadin
             } else if (!strcasecmp(objectGetVal(auxkey), "mm-origin-id")) {
                 if (rsi && sdslen(objectGetVal(auxval)) == CONFIG_RUN_ID_SIZE)
                     memcpy(rsi->mm_origin_id, objectGetVal(auxval), CONFIG_RUN_ID_SIZE + 1);
+            } else if (!strcasecmp(objectGetVal(auxkey), "mm-own-replid")) {
+                if (rsi && sdslen(objectGetVal(auxval)) == CONFIG_RUN_ID_SIZE)
+                    memcpy(rsi->mm_own_replid, objectGetVal(auxval), CONFIG_RUN_ID_SIZE + 1);
             } else if (!strcasecmp(objectGetVal(auxkey), "mm-replay-seq")) {
                 if (rsi) rsi->rreplay_seq = strtoull(objectGetVal(auxval), NULL, 10);
             } else if (!strcasecmp(objectGetVal(auxkey), "mvcc-clock")) {

@@ -2473,6 +2473,13 @@ static int isValidMptcp(int val, const char **err) {
     return 1;
 }
 
+/* With multi-master on, the replication ID of the node must be its own ID. */
+static int updateMultiMaster(const char **err) {
+    UNUSED(err);
+    replicationMMOwnReplidConfigChanged();
+    return 1;
+}
+
 /* The checks between active-replica, multi-master and multi-master-no-forward do not run while the config file is read,
  * because CONFIG REWRITE can write them in any order. loadServerConfigFromString() checks them after the last line. */
 static int isValidActiveReplicaConfig(int val, const char **err) {
@@ -3288,7 +3295,7 @@ standardConfig static_configs[] = {
     createBoolConfig("replica-read-only", "slave-read-only", DEBUG_CONFIG | MODIFIABLE_CONFIG, server.repl_replica_ro, 1, NULL, NULL),
     createBoolConfig("replica-ignore-maxmemory", "slave-ignore-maxmemory", MODIFIABLE_CONFIG, server.repl_replica_ignore_maxmemory, 1, NULL, NULL),
     createBoolConfig("active-replica", NULL, MODIFIABLE_CONFIG, server.active_replica, 0, isValidActiveReplicaConfig, NULL),
-    createBoolConfig("multi-master", NULL, MODIFIABLE_CONFIG, server.multi_master, 0, isValidMultiMasterConfig, NULL),
+    createBoolConfig("multi-master", NULL, MODIFIABLE_CONFIG, server.multi_master, 0, isValidMultiMasterConfig, updateMultiMaster),
     createBoolConfig("multi-master-no-forward", NULL, MODIFIABLE_CONFIG, server.multi_master_no_forward, 0, isValidMultiMasterNoForwardConfig, NULL),
     createBoolConfig("jemalloc-bg-thread", NULL, MODIFIABLE_CONFIG, server.jemalloc_bg_thread, 1, NULL, updateJemallocBgThread),
     createBoolConfig("activedefrag", NULL, DEBUG_CONFIG | MODIFIABLE_CONFIG, server.active_defrag_enabled, CONFIG_ACTIVE_DEFRAG_DEFAULT, isValidActiveDefrag, NULL),

@@ -87,3 +87,158 @@ start_server {overrides {save {}}} {
     }
 }
 }
+
+proc mm_merge_setup {nodes} {
+    foreach n $nodes {
+        $n replicaof no one
+        $n flushall
+        $n config set active-replica yes
+        $n config set multi-master yes
+        $n config set replica-read-only no
+        $n config set repl-diskless-sync-delay 0
+    }
+}
+
+start_server {tags {"repl external:skip"} overrides {save {}}} {
+start_server {overrides {save {}}} {
+start_server {overrides {save {}}} {
+    set nodeA [srv -2 client]
+    set nodeA_host [srv -2 host]
+    set nodeA_port [srv -2 port]
+    set nodeB [srv -1 client]
+    set nodeB_host [srv -1 host]
+    set nodeB_port [srv -1 port]
+    set plain [srv 0 client]
+
+    test {MM merge sync: a node keeps its own replication ID, and a merge with no change keeps the replicas} {
+        mm_merge_setup [list $nodeA $nodeB]
+        assert_equal 1 [status $nodeA mm_own_replid]
+        $plain replicaof $nodeA_host $nodeA_port
+        wait_for_condition 100 100 {
+            [status $plain master_link_status] eq {up}
+        } else {
+            fail "the plain replica did not connect"
+        }
+        set replid_a [status $nodeA master_replid]
+        set full_a [status $nodeA sync_full]
+        $nodeA replicaof add $nodeB_host $nodeB_port
+        wait_for_condition 100 100 {
+            [status $nodeA master_link_status] eq {up}
+        } else {
+            fail "A did not sync from B"
+        }
+        assert_equal 0 [status $nodeA mm_merge_changes_last]
+        assert_equal $replid_a [status $nodeA master_replid]
+        assert {[status $nodeA master_replid] ne [status $nodeB master_replid]}
+        after 1000
+        assert_equal $full_a [status $nodeA sync_full]
+        assert_equal {up} [status $plain master_link_status]
+    }
+
+    test {MM merge sync: a merge with changes gives a new replication ID, and a plain replica gets the merged data} {
+        $nodeA replicaof remove $nodeB_host $nodeB_port
+        $nodeA replicaof no one
+        $nodeA set mm:merge:own:a va
+        wait_for_condition 100 50 {
+            [$plain get mm:merge:own:a] eq {va}
+        } else {
+            fail "the plain replica did not get the write of A"
+        }
+        for {set i 1} {$i <= 20} {incr i} {
+            $nodeB set "mm:merge:own:b:$i" "b$i"
+        }
+        set replid_a [status $nodeA master_replid]
+        set changes_before [status $nodeA mm_merge_replid_changes]
+        $nodeA replicaof add $nodeB_host $nodeB_port
+        wait_for_condition 100 100 {
+            [status $nodeA master_link_status] eq {up} && [$nodeA get mm:merge:own:b:20] eq {b20}
+        } else {
+            fail "A did not merge the data of B"
+        }
+        assert_morethan [status $nodeA mm_merge_changes_last] 0
+        assert_equal [expr {$changes_before + 1}] [status $nodeA mm_merge_replid_changes]
+        assert {[status $nodeA master_replid] ne $replid_a}
+        assert {[status $nodeA master_replid] ne [status $nodeB master_replid]}
+        wait_for_condition 100 100 {
+            [status $plain master_link_status] eq {up} && [$plain get mm:merge:own:b:20] eq {b20}
+        } else {
+            fail "the plain replica did not get the merged data"
+        }
+        assert_equal {va} [$plain get mm:merge:own:a]
+        assert_equal [$nodeA debug digest] [$plain debug digest]
+        verify_log_message -2 "*MM merge: * changes. New replication ID*" 0
+    }
+
+    test {MM merge sync: two nodes that add each other at the same time do not sync without end} {
+        $plain replicaof no one
+        mm_merge_setup [list $nodeA $nodeB]
+        for {set i 1} {$i <= 20} {incr i} {
+            $nodeA set "mm:merge:both:a:$i" "a$i"
+            $nodeB set "mm:merge:both:b:$i" "b$i"
+        }
+        $nodeA replicaof add $nodeB_host $nodeB_port
+        $nodeB replicaof add $nodeA_host $nodeA_port
+        wait_for_condition 100 100 {
+            [status $nodeA master_link_status] eq {up} && [status $nodeB master_link_status] eq {up} &&
+            [$nodeA dbsize] == 40 && [$nodeB dbsize] == 40
+        } else {
+            fail "the nodes did not converge"
+        }
+        wait_for_condition 50 100 {
+            [status $nodeA connected_slaves] == 1 && [status $nodeB connected_slaves] == 1
+        } else {
+            fail "the replica links did not come back"
+        }
+        after 1000
+        set full_a [status $nodeA sync_full]
+        set full_b [status $nodeB sync_full]
+        after 3000
+        assert_equal $full_a [status $nodeA sync_full]
+        assert_equal $full_b [status $nodeB sync_full]
+        assert_equal {up} [status $nodeA master_link_status]
+        assert_equal {up} [status $nodeB master_link_status]
+        assert_equal [$nodeA debug digest] [$nodeB debug digest]
+        assert {[status $nodeA master_replid] ne [status $nodeB master_replid]}
+    }
+}
+}
+}
+
+start_server {tags {"repl external:skip"} overrides {save {}}} {
+start_server {overrides {save {}}} {
+    set primary [srv -1 client]
+    set primary_host [srv -1 host]
+    set primary_port [srv -1 port]
+    set replica [srv 0 client]
+
+    test {MM merge sync: a replica that turns on multi-master stops using the replication ID of its primary} {
+        $replica replicaof $primary_host $primary_port
+        wait_for_condition 100 100 {
+            [status $replica master_link_status] eq {up}
+        } else {
+            fail "the replica did not connect"
+        }
+        assert_equal [status $primary master_replid] [status $replica master_replid]
+        assert_equal 0 [status $replica mm_own_replid]
+        $replica config set active-replica yes
+        $replica config set multi-master yes
+        assert_equal 1 [status $replica mm_own_replid]
+        assert {[status $replica master_replid] ne [status $primary master_replid]}
+        $replica config set multi-master no
+        assert_equal 0 [status $replica mm_own_replid]
+    }
+
+    test {MM merge sync: the own replication ID is kept after a restart} {
+        $replica replicaof no one
+        $replica config set multi-master yes
+        $replica set mm:own:restart v
+        $replica config rewrite
+        $replica save
+        set replid [status $replica master_replid]
+        restart_server 0 true false
+        set replica [srv 0 client]
+        assert_equal 1 [status $replica mm_own_replid]
+        assert_equal $replid [status $replica master_replid2]
+    }
+}
+}

@@ -56,6 +56,7 @@ void cleanupTransferResources(void);
 void replicationAbortSyncTransfer(void);
 void replicationDiscardCachedPrimary(void);
 void replicationResurrectCachedPrimary(connection *conn);
+static int replicaIsNode(client *replica, const char *host, int port);
 void replicationResurrectProvisionalPrimary(void);
 void replicationSendAck(void);
 int replicaPutOnline(client *replica);
@@ -368,12 +369,8 @@ static void upstreamRuntimeUpdateReplicatesFromUs(void) {
         listRewind(server.replicas, &ri);
         while (!seen && (rn = listNext(&ri)) != NULL) {
             client *replica = listNodeValue(rn);
-            char ip[NET_IP_STR_LEN];
             if (replica->repl_data == NULL || replica->repl_data->repl_state != REPLICA_STATE_ONLINE) continue;
-            if (replica->repl_data->replica_listening_port != runtime->port) continue;
-            char *addr = replica->repl_data->replica_addr;
-            if (addr == NULL && connAddrPeerName(replica->conn, ip, sizeof(ip), NULL) != -1) addr = ip;
-            seen = addr != NULL && !strcasecmp(addr, runtime->host);
+            seen = replicaIsNode(replica, runtime->host, runtime->port);
         }
         if (seen) {
             runtime->replicates_from_us = 1;
@@ -1319,6 +1316,10 @@ void replicationApplyRdbUpstreamRuntimeState(const rdbSaveInfo *rsi) {
 }
 
 static void mvccLoadRdbElemsAndFlush(const rdbSaveInfo *rsi, int merge);
+static void mvccMergeNoteChange(void);
+static int mvccTieBreakEqual(const char *a, const char *b);
+static void replicationMMBeforeMerge(void);
+static void replicationMMAfterMerge(void);
 static int mvccIsSequenceObject(robj *o);
 static void mvccRepairSequenceKey(int dbid, robj *keyobj);
 static void mvccMergePendingCollections(const rdbSaveInfo *rsi);
@@ -1957,6 +1958,24 @@ static void mvccAcceptKeyClock(int dbid, robj *keyobj, uint64_t ts, const char *
     if (ts > server.mvcc_clock) server.mvcc_clock = ts;
 }
 
+/* Return 1 if a loaded key that wins the LWW check changes the local data: it is a new key, it has a newer clock,
+ * or (with the same clock) a different value or TTL. A key of the same write is not a change. */
+static int mvccLoadedKeyChanges(serverDb *db, robj *keyobj, robj *local, uint64_t ts, const char *tie_break, robj *val, long long expire) {
+    if (local == NULL) return 1;
+    uint64_t local_ts = mvccGetKeyClock(db->id, keyobj);
+    if (ts != local_ts) return 1;
+    if (ts != 0 && !mvccTieBreakEqual(tie_break, mvccGetKeyTieBreak(db->id, keyobj))) return 1;
+    if (getExpire(db, keyobj) != expire) return 1;
+    rio a, b;
+    createDumpPayload(&a, local, keyobj, db->id);
+    createDumpPayload(&b, val, keyobj, db->id);
+    int changed = sdslen(a.io.buffer.ptr) != sdslen(b.io.buffer.ptr) ||
+                  memcmp(a.io.buffer.ptr, b.io.buffer.ptr, sdslen(a.io.buffer.ptr)) != 0;
+    sdsfree(a.io.buffer.ptr);
+    sdsfree(b.io.buffer.ptr);
+    return changed;
+}
+
 /* Merge one key of a peer RDB into the local data with LWW.
  * Return 1 if the caller must add the loaded key (the local key is removed first), or 0 if it must discard it.
  * A hash, set or sorted set that the local node also has (or has element clocks for) is kept for an element merge after the load. */
@@ -1970,7 +1989,9 @@ int replicationMVCCMergeLoadedKey(serverDb *db, sds key, robj *val, long long ex
     sdsfree(mvcc_key);
 
     if (!mvccLoadedKeyWins(db->id, &keyobj, ts, tie_break)) return 0;
-    if (dbFind(db, key) != NULL) dbSyncDelete(db, &keyobj);
+    robj *local = dbFind(db, key);
+    if (mvccLoadedKeyChanges(db, &keyobj, local, ts, tie_break, val, expire)) mvccMergeNoteChange();
+    if (local != NULL) dbSyncDelete(db, &keyobj);
     mvccAcceptKeyClock(db->id, &keyobj, ts, tie_break);
     signalModifiedKey(NULL, db, &keyobj);
     return 1;
@@ -2004,6 +2025,7 @@ void replicationMergeRdbMVCCState(const rdbSaveInfo *rsi) {
         robj *keyobj = createStringObject(mvcc_key + sizeof(uint64_t), sdslen(mvcc_key) - sizeof(uint64_t));
         if (*clockp > mvccGetKeyClock((int)dbid, keyobj)) {
             serverDb *db = server.db[dbid];
+            mvccMergeNoteChange();
             if (mvccMergeCollectionAtTombstone((int)dbid, keyobj, rsi, mvcc_key, *clockp)) {
                 decrRefCount(keyobj);
                 continue;
@@ -2115,6 +2137,12 @@ static int mvccClockIsNewer(uint64_t ts, const char *tie_break, const mvccClock 
     if (ts != c->ts) return ts > c->ts;
     if (tie_break == NULL || c->tie_break == NULL) return 1;
     return strcmp(tie_break, c->tie_break) > 0;
+}
+
+/* Return 1 if a clock that mvccClockIsNewer() accepts is a real change: a newer clock, or the same clock with a different tie-break. */
+static int mvccClockChanges(uint64_t ts, const char *tie_break, const mvccClock *c) {
+    if (ts != c->ts) return ts > c->ts;
+    return !mvccTieBreakEqual(tie_break, c->tie_break);
 }
 
 static void mvccClockDictValDestructor(void *val) {
@@ -2725,6 +2753,7 @@ static void mvccLoadRdbElemsAndFlush(const rdbSaveInfo *rsi, int merge) {
             if (*endp != ':') break;
             unsigned long long ts = strtoull(endp + 1, &endp, 10);
             if (d >= 0 && d < server.dbnum && ts > server.mvcc_db_flush_clock[d]) {
+                if (merge) mvccMergeNoteChange();
                 if (merge)
                     mvccApplyFlush((int)d, ts, 1);
                 else
@@ -2762,6 +2791,7 @@ static void mvccLoadRdbElemsAndFlush(const rdbSaveInfo *rsi, int merge) {
             mvccKeyElemsDestructor(e);
             continue;
         }
+        if (merge) mvccMergeNoteChange();
         if (server.mvcc_key_elems == NULL) server.mvcc_key_elems = dictCreate(&mvccKeyElemsDictType);
         dictEntry *existing = dictFind(server.mvcc_key_elems, mvcc_key);
         if (existing) {
@@ -2896,6 +2926,7 @@ static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long pe
         mvccClock *lc = le_de ? dictGetVal(le_de) : &le->reset;
         mvccClock *pc = pe_de ? dictGetVal(pe_de) : &pe->reset;
         if (!mvccClockIsNewer(pc->ts, pc->tie_break, lc)) continue;
+        if (mvccClockChanges(pc->ts, pc->tie_break, lc)) mvccMergeNoteChange();
 
         robj *value;
         long long expiry;
@@ -2945,8 +2976,12 @@ static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long pe
     while ((ln = listNext(&li)) != NULL) mvccExecLocal(dbid, listNodeValue(ln), 6);
     listRelease(field_ttls);
 
-    if (mvccClockIsNewer(pe->reset.ts, pe->reset.tie_break, &le->reset)) mvccClockSet(&le->reset, pe->reset.ts, pe->reset.tie_break);
+    if (mvccClockIsNewer(pe->reset.ts, pe->reset.tie_break, &le->reset)) {
+        if (mvccClockChanges(pe->reset.ts, pe->reset.tie_break, &le->reset)) mvccMergeNoteChange();
+        mvccClockSet(&le->reset, pe->reset.ts, pe->reset.tie_break);
+    }
     if (peer != NULL && mvccClockIsNewer(pe->meta.ts, pe->meta.tie_break, &le->meta)) {
+        if (mvccClockChanges(pe->meta.ts, pe->meta.tie_break, &le->meta)) mvccMergeNoteChange();
         mvccClockSet(&le->meta, pe->meta.ts, pe->meta.tie_break);
         if (dbFind(db, objectGetVal(keyobj)) != NULL) {
             robj **ttl = mvccArgv(peer_expire == -1 ? 2 : 3, peer_expire == -1 ? "PERSIST" : "PEXPIREAT", keyobj);
@@ -2955,6 +2990,7 @@ static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long pe
         }
     }
     if (mvccClockIsNewer(peer_ts, peer_tb, &le->key)) {
+        if (mvccClockChanges(peer_ts, peer_tb, &le->key)) mvccMergeNoteChange();
         mvccAcceptKeyClock(dbid, keyobj, peer_ts, peer_tb);
         mvccClockSet(&le->key, peer_ts, peer_tb);
     }
@@ -6310,6 +6346,97 @@ void replicationAttachToNewPrimary(void) {
     freeReplicationBacklog(); /* Don't allow our chained replicas to PSYNC. */
 }
 
+static unsigned long long mm_merge_changes = 0;
+
+/* A full sync with merge changed the local data or its MVCC state (a key, an element, a clock or a flush). */
+static void mvccMergeNoteChange(void) {
+    mm_merge_changes++;
+}
+
+/* Multi-master: a full sync merges the data of the primary into the local data, so the history of this node continues.
+ * Keep the replication ID, the backlog and the replicas. Only discard the cached primary. */
+static void replicationMMBeforeMerge(void) {
+    serverAssert(server.primary == NULL);
+    replicationDiscardCachedPrimary();
+    clusterCleanSlotImportsOnFullSync();
+    mm_merge_changes = 0;
+}
+
+/* Return 1 if the replica is the node at host:port (its announced address, or the address of its connection). */
+static int replicaIsNode(client *replica, const char *host, int port) {
+    char ip[NET_IP_STR_LEN];
+    if (host == NULL || replica->repl_data == NULL || replica->repl_data->replica_listening_port != port) return 0;
+    char *addr = replica->repl_data->replica_addr;
+    if (addr == NULL && connAddrPeerName(replica->conn, ip, sizeof(ip), NULL) != -1) addr = ip;
+    return addr != NULL && !strcasecmp(addr, host);
+}
+
+/* Multi-master: after a full sync with merge. The replicas of this node do not have the changes of the merge,
+ * because the merge does not go into the replication stream. If the merge changed something:
+ * - give this node a new replication ID, so a replica cannot continue the old history with PSYNC
+ * - disconnect the replicas, so they do a full sync and get the merged data. The primary that sent the data
+ *   is not disconnected: it has all the values that the merge took from it.
+ * A merge only takes newer values (LWW), so the syncs stop when all nodes have the same data. */
+static void replicationMMAfterMerge(void) {
+    server.mm_merge_changes_last = mm_merge_changes;
+    if (mm_merge_changes == 0) {
+        serverLog(LL_NOTICE, "MM merge: no change to the local data. The replicas of this node continue.");
+        return;
+    }
+    changeReplicationId();
+    clearReplicationId2();
+    server.mm_own_replid = 1;
+    server.mm_merge_replid_changes++;
+    unsigned long disconnected = 0;
+    listIter li;
+    listNode *ln;
+    listRewind(server.replicas, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        client *replica = listNodeValue(ln);
+        if (replicaIsNode(replica, server.primary_host, server.primary_port)) continue;
+        replica->flag.protected_rdb_channel = 0;
+        freeClient(replica);
+        disconnected++;
+    }
+    serverLog(LL_NOTICE, "MM merge: %llu changes. New replication ID %s; %lu replicas must do a full sync.",
+              mm_merge_changes, server.replid, disconnected);
+}
+
+/* Multi-master: at startup, the replication ID from the RDB is the own ID of this node only if the RDB says so.
+ * An RDB from a node that took the ID of its primary (MM off, or an older version) can have the ID of another node,
+ * with a different history: use a new ID, and do not PSYNC with it. */
+void replicationMMOwnReplidAfterLoad(const rdbSaveInfo *rsi, int rsi_is_valid) {
+    if (!server.active_replica || !server.multi_master) {
+        server.mm_own_replid = 0;
+        return;
+    }
+    server.mm_own_replid = 1;
+    if (!rsi_is_valid || rsi == NULL || !strcmp(rsi->mm_own_replid, rsi->repl_id)) return;
+    if (iAmPrimary()) {
+        clearReplicationId2();
+    } else {
+        changeReplicationId();
+        clearReplicationId2();
+        replicationDiscardCachedPrimary();
+    }
+    serverLog(LL_NOTICE, "Multi-master: the replication ID in the RDB can be shared with other nodes. New replication ID %s.",
+              server.replid);
+}
+
+/* Multi-master turned on at runtime: the replication ID can be the ID of the primary. Use a new own ID.
+ * The replicas that follow the old ID do a full sync at the next connection. */
+void replicationMMOwnReplidConfigChanged(void) {
+    if (!server.multi_master || !server.active_replica) {
+        server.mm_own_replid = 0;
+        return;
+    }
+    if (server.mm_own_replid) return;
+    changeReplicationId();
+    clearReplicationId2();
+    server.mm_own_replid = 1;
+    serverLog(LL_NOTICE, "Multi-master on: new own replication ID %s.", server.replid);
+}
+
 
 /* During replication, the primary sends sync metadata as the first line
  * which can be either a standard bulk format ($<count>) or an EOF-delimited
@@ -6419,14 +6546,18 @@ void replicaAfterLoadPrimaryRDB(connection *conn, rdbSaveInfo *rsi) {
 
     /* Fire the primary link modules event. */
     moduleFireServerEvent(VALKEYMODULE_EVENT_PRIMARY_LINK_CHANGE, VALKEYMODULE_SUBEVENT_PRIMARY_LINK_UP, NULL);
-    if (server.repl_state == REPL_STATE_CONNECTED) {
-        /* After a full resynchronization we use the replication ID and
-         * offset of the primary. The secondary ID / offset are cleared since
-         * we are starting a new history. */
-        memcpy(server.replid, server.primary->repl_data->replid, sizeof(server.replid));
-        server.primary_repl_offset = server.primary->repl_data->reploff;
+    if (server.active_replica && server.multi_master) {
+        replicationMMAfterMerge();
+    } else {
+        if (server.repl_state == REPL_STATE_CONNECTED) {
+            /* After a full resynchronization we use the replication ID and
+             * offset of the primary. The secondary ID / offset are cleared since
+             * we are starting a new history. */
+            memcpy(server.replid, server.primary->repl_data->replid, sizeof(server.replid));
+            server.primary_repl_offset = server.primary->repl_data->reploff;
+        }
+        clearReplicationId2();
     }
-    clearReplicationId2();
 
     /* Let's create the replication backlog if needed. Replicas need to
      * accumulate the backlog regardless of the fact they have sub-replicas
@@ -6482,6 +6613,10 @@ int replicaLoadPrimaryRDBFromSocket(connection *conn, char *buf, char *eofmark, 
         }
         dbarray = diskless_load_tempDb;
         functions_lib_ctx = temp_functions_lib_ctx;
+    } else if (mm_merge) {
+        replicationMMBeforeMerge();
+        dbarray = server.db;
+        functions_lib_ctx = functionsLibCtxGetCurrent();
     } else {
         /* We will soon start loading the RDB from socket, the replication history is changed,
          * we must discard the cached primary structure and force resync of sub-replicas. */
@@ -6591,7 +6726,7 @@ int replicaLoadPrimaryRDBFromSocket(connection *conn, char *buf, char *eofmark, 
 /* Multi-master: merge the received RDB into the local data. Do not empty the local data, and do not put the
  * received file in place of dbfilename, because it does not hold the merged dataset. */
 static int replicaMergePrimaryRDBFromDisk(rdbSaveInfo *rsi) {
-    replicationAttachToNewPrimary();
+    replicationMMBeforeMerge();
     serverLog(LL_NOTICE, "PRIMARY <-> REPLICA sync: Merging DB in memory (multi-master)");
     int retval = rdbLoad(server.repl_transfer_tmpfile, rsi, RDBFLAGS_REPLICATION | RDBFLAGS_MM_MERGE);
     if (retval != RDB_OK) {
@@ -7649,7 +7784,10 @@ int replicaProcessPsyncReply(connection *conn) {
             memcpy(new, start, CONFIG_RUN_ID_SIZE);
             new[CONFIG_RUN_ID_SIZE] = '\0';
 
-            if (strcmp(new, server.cached_primary->repl_data->replid)) {
+            if (strcmp(new, server.cached_primary->repl_data->replid) && server.active_replica && server.multi_master) {
+                serverLog(LL_NOTICE, "Primary replication ID changed to %s (multi-master: this node keeps its own ID)", new);
+                memcpy(server.cached_primary->repl_data->replid, new, sizeof(server.replid));
+            } else if (strcmp(new, server.cached_primary->repl_data->replid)) {
                 /* Primary ID changed. */
                 serverLog(LL_NOTICE, "Primary replication ID changed to %s", new);
 
@@ -7909,7 +8047,7 @@ int syncWithPrimaryHandleSendHandshakeState(connection *conn) {
         lens[argc] = strlen(REPLICA_CAPA_SKIP_RDB_CHECKSUM_STR);
         argc++;
     }
-    if (server.dual_channel_replication) {
+    if (server.dual_channel_replication && !(server.active_replica && server.multi_master)) {
         argv[argc] = "capa";
         lens[argc] = strlen("capa");
         argc++;

@@ -6646,6 +6646,9 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 "mvcc_clock_ahead_frames:%llu\r\n", server.mvcc_clock_ahead_frames,
                 "mvcc_gc_progress_clock:%llu\r\n", (unsigned long long)server.mvcc_gc_progress_clock,
                 "rreplay_relay_skipped:%llu\r\n", server.rreplay_relay_skipped,
+                "mm_own_replid:%d\r\n", server.mm_own_replid,
+                "mm_merge_changes_last:%llu\r\n", server.mm_merge_changes_last,
+                "mm_merge_replid_changes:%llu\r\n", server.mm_merge_replid_changes,
                 "mvcc_rdb_clock_max_entries:%lld\r\n", server.mvcc_rdb_clock_max_entries,
                 "mvcc_rdb_clock_entries_dropped_last_save:%llu\r\n", server.mvcc_rdb_clock_entries_dropped_last_save,
                 "rreplay_dedupe_entries:%lu\r\n", server.rreplay_seen ? dictSize(server.rreplay_seen) : 0));
@@ -7396,6 +7399,7 @@ int checkForSentinelMode(int argc, char **argv, char *exec_name) {
 /* Function called at startup to load RDB or AOF file in memory. */
 void loadDataFromDisk(void) {
     long long start = ustime();
+    replicationMMOwnReplidAfterLoad(NULL, 0);
     if (server.aof_state == AOF_ON) {
         int ret = loadAppendOnlyFiles(server.aof_manifest);
         if (ret == AOF_FAILED || ret == AOF_OPEN_ERR) exit(1);
@@ -7452,6 +7456,7 @@ void loadDataFromDisk(void) {
                     server.repl_no_replicas_since = time(NULL);
                 }
             }
+            replicationMMOwnReplidAfterLoad(&rsi, rsi_is_valid);
         } else if (rdb_load_ret != RDB_NOT_EXIST) {
             serverLog(LL_WARNING, "Fatal error loading the DB, check server logs. Exiting.");
             exit(1);
