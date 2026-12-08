@@ -365,6 +365,21 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         assert_not_equal $id [status r mm_origin_id]
         verify_log_message 0 "*has the multi-master origin ID of this node*" 0
     }
+
+    test {MM frame with a clock ahead of the local time is applied, counted and logged} {
+        set before [status r mvcc_clock_ahead_frames]
+        set ts [expr {[clock microseconds] + 10000000}]
+        set peer [valkey_client]
+        $peer select 9
+        assert_equal OK [$peer replconf capa rreplay-peer]
+        $peer rreplay 8888888888888888888888888888888888888888 9 1 $ts set o:ahead v
+        $peer close
+        r select 9
+        assert_equal v [r get o:ahead]
+        assert_equal [expr {$before + 1}] [status r mvcc_clock_ahead_frames]
+        assert_morethan [status r mvcc_clock_ahead_us] 5000000
+        verify_log_message 0 "*is * ms ahead of the local time*" 0
+    }
 }
 
 start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes multi-master-origin-id 0123456789abcdef0123456789abcdef01234567}} {

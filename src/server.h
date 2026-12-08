@@ -1675,6 +1675,7 @@ typedef struct rdbSaveInfo {
     unsigned long long rreplay_seq;       /* mm-replay-seq AUX value. */
 } rdbSaveInfo;
 
+#define MVCC_CLOCK_AHEAD_WARN_US 1000000
 #define RDB_SAVE_INFO_INIT {-1, 0, "0000000000000000000000000000000000000000", -1, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL}
 
 struct malloc_stats {
@@ -2220,6 +2221,7 @@ struct valkeyServer {
     uint64_t *mvcc_db_flush_clock; /* For each DB: clock of the last FLUSHDB/FLUSHALL. A key is never older than this clock. */
     dict *mvcc_key_elems;          /* Element clocks of hashes, sets and sorted sets, and the reset clock of lists and streams. */
     unsigned long long mvcc_sequence_repairs; /* Full values of lists and streams sent after a concurrent write. */
+    unsigned long long mvcc_clock_ahead_frames; /* Frames with a clock more than MVCC_CLOCK_AHEAD_WARN_US ahead of the local time. */
     long long mvcc_rdb_clock_max_entries; /* Configurable cap for persisted MVCC key clocks in RDB AUX. */
     long long mvcc_tombstone_max_age;     /* Seconds. MVCC clocks of deleted keys and elements older than this are removed. 0: never. */
     unsigned long long mvcc_rdb_clock_entries_dropped_last_save; /* Last RDB save: valid MVCC entries omitted by cap. */

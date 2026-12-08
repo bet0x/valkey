@@ -1506,6 +1506,23 @@ void replicationApplyRdbRReplaySeen(const rdbSaveInfo *rsi) {
     }
 }
 
+/* Receive rule of the clock: the local clock becomes the maximum of the local and the remote clock, so a later local
+ * write always has a newer clock. With mvccNextLocalClock() this is a hybrid logical clock (HLC): the logical counter
+ * is in the low digits of the microseconds. A remote clock that is more than 1 second ahead of the local time is not
+ * rejected (that would make the nodes diverge), but it is counted and logged, because the local writes then also get
+ * clocks in the future. */
+static void mvccObserveRemoteClock(uint64_t ts, const char *origin) {
+    if (ts > server.mvcc_clock) server.mvcc_clock = ts;
+    long long now = ustime();
+    if ((long long)ts - now <= MVCC_CLOCK_AHEAD_WARN_US) return;
+    server.mvcc_clock_ahead_frames++;
+    static time_t last_log = 0;
+    if (server.unixtime - last_log < 60) return;
+    last_log = server.unixtime;
+    serverLog(LL_WARNING, "MVCC clock of origin %s is %lld ms ahead of the local time. Check the clocks (NTP) of the nodes.",
+              origin, ((long long)ts - now) / 1000);
+}
+
 static uint64_t mvccNextLocalClock(void) {
     uint64_t now = ustime();
     if (now <= server.mvcc_clock) {
@@ -5186,7 +5203,7 @@ static int rreplayApplyBatch(client *c, const char *origin_uuid, unsigned long l
     snprintf(replay_tie_break, sizeof(replay_tie_break), "%s:%llu", origin_uuid, replay_id);
     int result = RREPLAY_APPLY_STALE;
     for (long long i = 0; i < n; i++) {
-        if (ops[i].ts > server.mvcc_clock) server.mvcc_clock = ops[i].ts;
+        mvccObserveRemoteClock(ops[i].ts, origin_uuid);
         int r = rreplayApplyPayload(c, ops[i].cmd, ops[i].argv, ops[i].argc, ops[i].dbid, ops[i].ts, replay_tie_break);
         if (r == RREPLAY_APPLY_ERR) {
             zfree(ops);
@@ -5279,7 +5296,7 @@ void rreplayCommand(client *c) {
         if (getLongLongFromObject(c->argv[4], &parsed_ts) == C_OK && parsed_ts > 0) {
             mvcc_ts = (uint64_t)parsed_ts;
             payload_start = 5;
-            if (mvcc_ts > server.mvcc_clock) server.mvcc_clock = mvcc_ts;
+            mvccObserveRemoteClock(mvcc_ts, origin_uuid);
         }
     }
 
