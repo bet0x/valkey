@@ -3270,7 +3270,7 @@ void replicationMVCCKeyExpired(int dbid, robj *key, long long when);
 void replicationMVCCTombstoneCron(void);
 int replicationMVCCSaveAuxFields(rio *rdb);
 void replicationMVCCSetKeyClock(int dbid, robj *key, uint64_t ts);
-int replicationMVCCMergeLoadedKey(serverDb *db, sds key, rdbSaveInfo *rsi);
+int replicationMVCCMergeLoadedKey(serverDb *db, sds key, robj *val, long long expire, rdbSaveInfo *rsi);
 void refreshGoodReplicasCount(void);
 int checkGoodReplicasStatus(void);
 void processClientsWaitingReplicas(void);

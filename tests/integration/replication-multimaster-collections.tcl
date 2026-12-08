@@ -86,6 +86,11 @@ start_server {tags {"repl external:skip"} overrides {save {}}} {
         assert_equal {f1 a} [r hgetall c:del:0]
     }
 
+    test {MM collections: old DEL keeps newer elements with integer values} {
+        mm_converge $peer c:delint {{100 HSET KEY f0 1}} {{200 DEL KEY} {300 HSET KEY f1 2}}
+        assert_equal {f1 2} [r hgetall c:delint:0]
+    }
+
     test {MM collections: old DEL keeps newer field TTL} {
         mm_converge $peer c:delttl {{100 HSET KEY f0 v0}} [list {200 DEL KEY} [list 300 HSETEX KEY PXAT $far FIELDS 1 f1 a]]
         assert_equal $far [r hpexpiretime c:delttl:0 FIELDS 1 f1]
@@ -215,6 +220,46 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         }
         assert_equal 0 [$nodeA exists m:k]
         assert_equal {fa a} [$nodeA hgetall m:h]
+        $peerA close
+        $peerB close
+    }
+}
+}
+
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no mvcc-tombstone-max-age 0 repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no mvcc-tombstone-max-age 0 repl-diskless-sync-delay 0}} {
+    test {MM full sync merge merges collections element by element} {
+        set nodeA [srv -1 client]
+        set nodeB [srv 0 client]
+        set peerA [valkey_client -1]
+        set peerB [valkey_client]
+        foreach p [list $peerA $peerB] {
+            $p select 9
+            assert_equal OK [$p replconf capa rreplay-peer]
+            mm_apply $p m:h {{100 HSET KEY f0 v0}}
+            mm_apply $p m:s {{100 SADD KEY base}}
+            mm_apply $p m:t {{100 HSET KEY x 1}}
+            mm_apply $p m:u {{100 HSET KEY x 1}}
+        }
+        mm_apply $peerA m:h {{300 HSET KEY fa A} {320 HDEL KEY f0}}
+        mm_apply $peerB m:h {{310 HSET KEY fb B} {330 HSET KEY f0 newB}}
+        mm_apply $peerA m:s {{300 SADD KEY a}}
+        mm_apply $peerB m:s {{310 SADD KEY b} {320 SREM KEY base}}
+        mm_apply $peerA m:t {{150 HSET KEY y 2}}
+        mm_apply $peerB m:t {{200 HDEL KEY x}}
+        mm_apply $peerA m:u {{150 HDEL KEY x}}
+        mm_apply $peerB m:u {{120 HSET KEY z 3}}
+        $nodeA select 9
+        $nodeA replicaof [srv 0 host] [srv 0 port]
+        wait_for_condition 100 100 {
+            [status $nodeA master_link_status] eq {up}
+        } else {
+            fail "nodeA did not sync from nodeB"
+        }
+        assert_equal {f0 newB fa A fb B} [lsort -stride 2 [$nodeA hgetall m:h]]
+        assert_equal {a b} [lsort [$nodeA smembers m:s]]
+        assert_equal {y 2} [$nodeA hgetall m:t]
+        assert_equal {z 3} [$nodeA hgetall m:u]
         $peerA close
         $peerB close
     }

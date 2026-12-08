@@ -1327,6 +1327,10 @@ void replicationApplyRdbUpstreamRuntimeState(const rdbSaveInfo *rsi) {
 }
 
 static void mvccLoadRdbElemsAndFlush(const rdbSaveInfo *rsi, int merge);
+static void mvccMergePendingCollections(const rdbSaveInfo *rsi);
+static int mvccMergeCollectionAtTombstone(int dbid, robj *keyobj, const rdbSaveInfo *rsi, sds mvcc_key, uint64_t ts);
+static void mvccFreePeerKeyElems(void);
+static int mvccMergeLoadedCollection(serverDb *db, sds key, robj *val, long long expire);
 
 /* Replace the MVCC state with the state of the RDB: key clocks, tie-breaks, flush clocks and element clocks. */
 void replicationApplyRdbMVCCState(const rdbSaveInfo *rsi) {
@@ -1679,10 +1683,12 @@ static void mvccAcceptKeyClock(int dbid, robj *keyobj, uint64_t ts, const char *
 }
 
 /* Merge one key of a peer RDB into the local data with LWW.
- * Return 1 if the caller must add the loaded key (the local key is removed first), or 0 if it must discard it. */
-int replicationMVCCMergeLoadedKey(serverDb *db, sds key, rdbSaveInfo *rsi) {
+ * Return 1 if the caller must add the loaded key (the local key is removed first), or 0 if it must discard it.
+ * A hash, set or sorted set that the local node also has (or has element clocks for) is kept for an element merge after the load. */
+int replicationMVCCMergeLoadedKey(serverDb *db, sds key, robj *val, long long expire, rdbSaveInfo *rsi) {
     robj keyobj;
     initStaticStringObject(keyobj, key);
+    if (mvccMergeLoadedCollection(db, key, val, expire)) return 0;
     sds mvcc_key = mvccComposeKey(db->id, &keyobj);
     uint64_t ts = rdbInfoMVCCKeyClock(rsi, mvcc_key);
     char *tie_break = rdbInfoMVCCKeyTieBreak(rsi, mvcc_key);
@@ -1700,8 +1706,10 @@ int replicationMVCCMergeLoadedKey(serverDb *db, sds key, rdbSaveInfo *rsi) {
 void replicationMergeRdbMVCCState(const rdbSaveInfo *rsi) {
     if (rsi == NULL) return;
     if (rsi->mvcc_clock > server.mvcc_clock) server.mvcc_clock = rsi->mvcc_clock;
+    mvccMergePendingCollections(rsi);
     if (rsi->mvcc_key_clock == NULL || server.mvcc_key_clock == NULL) {
         mvccLoadRdbElemsAndFlush(rsi, 1);
+        mvccFreePeerKeyElems();
         return;
     }
 
@@ -1721,6 +1729,10 @@ void replicationMergeRdbMVCCState(const rdbSaveInfo *rsi) {
         robj *keyobj = createStringObject(mvcc_key + sizeof(uint64_t), sdslen(mvcc_key) - sizeof(uint64_t));
         if (*clockp > mvccGetKeyClock((int)dbid, keyobj)) {
             serverDb *db = server.db[dbid];
+            if (mvccMergeCollectionAtTombstone((int)dbid, keyobj, rsi, mvcc_key, *clockp)) {
+                decrRefCount(keyobj);
+                continue;
+            }
             if (db != NULL && dbFind(db, objectGetVal(keyobj)) != NULL) {
                 dbDelete(db, keyobj);
                 signalModifiedKey(NULL, db, keyobj);
@@ -1732,6 +1744,7 @@ void replicationMergeRdbMVCCState(const rdbSaveInfo *rsi) {
     }
     if (deleted) serverLog(LL_NOTICE, "MM merge: removed %lu local keys that the peer deleted later", deleted);
     mvccLoadRdbElemsAndFlush(rsi, 1);
+    mvccFreePeerKeyElems();
 }
 
 static int mvccCommandIsFresh(struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break) {
@@ -2031,8 +2044,15 @@ static robj **mvccBuildFreshElementPayload(struct serverCommand **cmdp, robj **a
     return out;
 }
 
-/* Run a command on behalf of the replay path. argv is owned by the call. AOF gets the command, the replicas do not. */
+/* Run a command on behalf of the replay path. argv is owned by the call. AOF gets the command, the replicas do not.
+ * Commands expect string arguments, as from the network, so an integer-encoded argument is decoded first. */
 static void mvccExecLocal(int dbid, robj **argv, int argc) {
+    for (int i = 0; i < argc; i++) {
+        if (sdsEncodedObject(argv[i])) continue;
+        robj *decoded = getDecodedObject(argv[i]);
+        decrRefCount(argv[i]);
+        argv[i] = decoded;
+    }
     struct serverCommand *cmd = lookupCommand(argv, argc);
     client *c = cmd ? createClient(NULL) : NULL;
     if (c == NULL) {
@@ -2444,6 +2464,11 @@ static void mvccLoadRdbElemsAndFlush(const rdbSaveInfo *rsi, int merge) {
                     mvccTieBreakEqual(e->key.tie_break, mvccGetKeyTieBreak((int)dbid, keyobj));
             decrRefCount(keyobj);
         }
+        if (valid && merge) {
+            robj *keyobj = createStringObject(mvcc_key + sizeof(dbid_be), sdslen(mvcc_key) - sizeof(dbid_be));
+            valid = mvccGetKeyElems((int)ntohu64(dbid_be), keyobj, 0) == NULL;
+            decrRefCount(keyobj);
+        }
         if (!valid) {
             sdsfree(mvcc_key);
             mvccKeyElemsDestructor(e);
@@ -2459,6 +2484,279 @@ static void mvccLoadRdbElemsAndFlush(const rdbSaveInfo *rsi, int merge) {
             dictAdd(server.mvcc_key_elems, mvcc_key, e);
         }
     }
+}
+
+typedef struct mvccMergePending {
+    int dbid;
+    robj *key;
+    robj *val;
+    long long expire;
+} mvccMergePending;
+
+static list *mvcc_merge_pending = NULL;
+
+static dictType mvccNameSetDictType = {dictSdsHash, NULL, dictSdsKeyCompare, dictSdsDestructor, NULL, NULL};
+
+static int mvccIsCollection(robj *o) {
+    return o != NULL && (o->type == OBJ_HASH || o->type == OBJ_SET || o->type == OBJ_ZSET);
+}
+
+static void mvccAddName(dict *names, sds name) {
+    if (dictFind(names, name) == NULL) dictAdd(names, sdsdup(name), NULL);
+}
+
+static void mvccAddObjectNames(dict *names, robj *o) {
+    if (o == NULL) return;
+    if (o->type == OBJ_HASH) {
+        hashTypeIterator hi;
+        hashTypeInitIterator(o, &hi);
+        while (hashTypeNext(&hi) != C_ERR) {
+            sds f = hashTypeCurrentObjectNewSds(&hi, OBJ_HASH_FIELD);
+            mvccAddName(names, f);
+            sdsfree(f);
+        }
+        hashTypeResetIterator(&hi);
+    } else if (o->type == OBJ_SET) {
+        setTypeIterator *si = setTypeInitIterator(o);
+        sds m;
+        while ((m = setTypeNextObject(si)) != NULL) {
+            mvccAddName(names, m);
+            sdsfree(m);
+        }
+        setTypeReleaseIterator(si);
+    } else if (o->encoding == OBJ_ENCODING_LISTPACK) {
+        unsigned char *zl = objectGetVal(o);
+        unsigned char *eptr = lpSeek(zl, 0), *sptr = eptr ? lpNext(zl, eptr) : NULL;
+        while (eptr != NULL) {
+            unsigned int vlen;
+            long long vll;
+            unsigned char *vstr = lpGetValue(eptr, &vlen, &vll);
+            sds m = vstr ? sdsnewlen(vstr, vlen) : sdsfromlonglong(vll);
+            mvccAddName(names, m);
+            sdsfree(m);
+            zzlNext(zl, &eptr, &sptr);
+        }
+    } else {
+        zset *zs = objectGetVal(o);
+        for (zskiplistNode *zn = zslGetTail(zs->zsl); zn != NULL; zn = zn->backward) mvccAddName(names, zslGetNodeElement(zn));
+    }
+}
+
+/* Read element name of collection o. Return 0 if it is not there. Fill out (value or score) and *expiry (hash field TTL). */
+static int mvccReadElement(robj *o, sds name, robj **out, long long *expiry) {
+    *out = NULL;
+    *expiry = EXPIRY_NONE;
+    if (o == NULL) return 0;
+    if (o->type == OBJ_HASH) {
+        unsigned char *vstr = NULL;
+        unsigned int vlen = 0;
+        long long vll = 0;
+        if (hashTypeGetValue(o, name, &vstr, &vlen, &vll, expiry) == C_ERR) return 0;
+        *out = vstr ? createStringObject((char *)vstr, vlen) : createStringObjectFromLongLong(vll);
+        return 1;
+    }
+    if (o->type == OBJ_SET) return setTypeIsMember(o, name);
+    double score;
+    if (zsetScore(o, name, &score) == C_ERR) return 0;
+    *out = createStringObjectFromLongDouble(score, 0);
+    return 1;
+}
+
+static mvccKeyElems *mvccSyntheticKeyElems(uint64_t ts, const char *tie_break) {
+    mvccKeyElems *e = zcalloc(sizeof(*e));
+    mvccClockSet(&e->key, ts, tie_break);
+    mvccClockSet(&e->reset, ts, tie_break);
+    mvccClockSet(&e->meta, ts, tie_break);
+    e->elems = dictCreate(&mvccElemClockDictType);
+    return e;
+}
+
+/* Merge a hash, set or sorted set of a peer RDB into the local key, element by element.
+ * peer is the loaded object (NULL if the peer has no such key), pe the element clocks of the peer (NULL if it has none).
+ * For each element, the side with the newer element clock (or reset clock, if the element has no clock) wins.
+ * The newer meta clock gives the key TTL. The changes go through local commands, so the AOF gets them. */
+static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long peer_expire, mvccKeyElems *pe, uint64_t peer_ts, const char *peer_tb) {
+    serverDb *db = server.db[dbid];
+    robj *local = dbFind(db, objectGetVal(keyobj));
+    int type = peer ? peer->type : (local ? local->type : OBJ_HASH);
+    mvccKeyElems *synthetic = NULL;
+    if (pe == NULL || pe->key.ts != peer_ts || !mvccTieBreakEqual(pe->key.tie_break, peer_tb)) pe = synthetic = mvccSyntheticKeyElems(peer_ts, peer_tb);
+    mvccKeyElems *le = mvccGetKeyElems(dbid, keyobj, 1);
+
+    dict *names = dictCreate(&mvccNameSetDictType);
+    dictIterator *di = dictGetIterator(le->elems);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) mvccAddName(names, dictGetKey(de));
+    dictReleaseIterator(di);
+    di = dictGetIterator(pe->elems);
+    while ((de = dictNext(di)) != NULL) mvccAddName(names, dictGetKey(de));
+    dictReleaseIterator(di);
+    mvccAddObjectNames(names, local);
+    mvccAddObjectNames(names, peer);
+
+    unsigned long max = dictSize(names);
+    robj **add = mvccArgv(2 + max * 2, type == OBJ_HASH ? "HSET" : (type == OBJ_SET ? "SADD" : "ZADD"), keyobj);
+    robj **del = mvccArgv(2 + max, type == OBJ_HASH ? "HDEL" : (type == OBJ_SET ? "SREM" : "ZREM"), keyobj);
+    int add_argc = 2, del_argc = 2;
+    list *field_ttls = listCreate();
+
+    di = dictGetIterator(names);
+    while ((de = dictNext(di)) != NULL) {
+        sds name = dictGetKey(de);
+        dictEntry *le_de = dictFind(le->elems, name);
+        dictEntry *pe_de = dictFind(pe->elems, name);
+        mvccClock *lc = le_de ? dictGetVal(le_de) : &le->reset;
+        mvccClock *pc = pe_de ? dictGetVal(pe_de) : &pe->reset;
+        if (!mvccClockIsNewer(pc->ts, pc->tie_break, lc)) continue;
+
+        robj *value;
+        long long expiry;
+        if (mvccReadElement(peer, name, &value, &expiry)) {
+            if (type == OBJ_ZSET) {
+                add[add_argc++] = value;
+                add[add_argc++] = createStringObject(name, sdslen(name));
+            } else {
+                add[add_argc++] = createStringObject(name, sdslen(name));
+                if (value) add[add_argc++] = value;
+            }
+            if (expiry != EXPIRY_NONE) {
+                robj **ttl = mvccArgv(6, "HPEXPIREAT", keyobj);
+                ttl[2] = createStringObjectFromLongLong(expiry);
+                ttl[3] = createStringObject("FIELDS", 6);
+                ttl[4] = createStringObjectFromLongLong(1);
+                ttl[5] = createStringObject(name, sdslen(name));
+                listAddNodeTail(field_ttls, ttl);
+            }
+        } else if (mvccReadElement(local, name, &value, &expiry)) {
+            if (value) decrRefCount(value);
+            del[del_argc++] = createStringObject(name, sdslen(name));
+        }
+        mvccClock *copy = zcalloc(sizeof(*copy));
+        mvccClockSet(copy, pc->ts, pc->tie_break);
+        if (le_de) {
+            mvccClockDictValDestructor(dictGetVal(le_de));
+            dictSetVal(le->elems, le_de, copy);
+        } else {
+            dictAdd(le->elems, sdsdup(name), copy);
+        }
+    }
+    dictReleaseIterator(di);
+    dictRelease(names);
+
+    if (del_argc > 2)
+        mvccExecLocal(dbid, del, del_argc);
+    else
+        freeOwnedArgvVector(del, del_argc);
+    if (add_argc > 2)
+        mvccExecLocal(dbid, add, add_argc);
+    else
+        freeOwnedArgvVector(add, add_argc);
+    listIter li;
+    listNode *ln;
+    listRewind(field_ttls, &li);
+    while ((ln = listNext(&li)) != NULL) mvccExecLocal(dbid, listNodeValue(ln), 6);
+    listRelease(field_ttls);
+
+    if (mvccClockIsNewer(pe->reset.ts, pe->reset.tie_break, &le->reset)) mvccClockSet(&le->reset, pe->reset.ts, pe->reset.tie_break);
+    if (peer != NULL && mvccClockIsNewer(pe->meta.ts, pe->meta.tie_break, &le->meta)) {
+        mvccClockSet(&le->meta, pe->meta.ts, pe->meta.tie_break);
+        if (dbFind(db, objectGetVal(keyobj)) != NULL) {
+            robj **ttl = mvccArgv(peer_expire == -1 ? 2 : 3, peer_expire == -1 ? "PERSIST" : "PEXPIREAT", keyobj);
+            if (peer_expire != -1) ttl[2] = createStringObjectFromLongLong(peer_expire);
+            mvccExecLocal(dbid, ttl, peer_expire == -1 ? 2 : 3);
+        }
+    }
+    if (mvccClockIsNewer(peer_ts, peer_tb, &le->key)) {
+        mvccAcceptKeyClock(dbid, keyobj, peer_ts, peer_tb);
+        mvccClockSet(&le->key, peer_ts, peer_tb);
+    }
+    if (synthetic) mvccKeyElemsDestructor(synthetic);
+}
+
+/* At load time: keep a loaded hash, set or sorted set for an element merge, if the local node has the same type of key or element clocks for it. */
+static int mvccMergeLoadedCollection(serverDb *db, sds key, robj *val, long long expire) {
+    if (!mvccIsCollection(val)) return 0;
+    robj keyobj;
+    initStaticStringObject(keyobj, key);
+    robj *local = dbFind(db, key);
+    if (local ? local->type != val->type : mvccGetKeyElems(db->id, &keyobj, 0) == NULL) return 0;
+    if (mvcc_merge_pending == NULL) mvcc_merge_pending = listCreate();
+    mvccMergePending *p = zmalloc(sizeof(*p));
+    p->dbid = db->id;
+    p->key = createStringObject(key, sdslen(key));
+    p->val = val;
+    incrRefCount(val);
+    p->expire = expire;
+    listAddNodeTail(mvcc_merge_pending, p);
+    return 1;
+}
+
+static dict *mvcc_peer_elems = NULL;
+
+/* Decode the element clocks of the peer RDB once for each merge. */
+static void mvccBuildPeerKeyElems(const rdbSaveInfo *rsi) {
+    if (mvcc_peer_elems != NULL || rsi == NULL || rsi->mvcc_elems_aux == NULL) return;
+    mvcc_peer_elems = dictCreate(&mvccKeyElemsDictType);
+    listIter li;
+    listNode *ln;
+    listRewind(rsi->mvcc_elems_aux, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        sds mvcc_key = NULL;
+        mvccKeyElems *e = mvccDecodeKeyElems(listNodeValue(ln), &mvcc_key);
+        if (e == NULL) continue;
+        if (dictAdd(mvcc_peer_elems, mvcc_key, e) != DICT_OK) {
+            sdsfree(mvcc_key);
+            mvccKeyElemsDestructor(e);
+        }
+    }
+}
+
+static void mvccFreePeerKeyElems(void) {
+    if (mvcc_peer_elems) dictRelease(mvcc_peer_elems);
+    mvcc_peer_elems = NULL;
+}
+
+static mvccKeyElems *mvccFindPeerKeyElems(const rdbSaveInfo *rsi, sds mvcc_key) {
+    mvccBuildPeerKeyElems(rsi);
+    dictEntry *de = mvcc_peer_elems ? dictFind(mvcc_peer_elems, mvcc_key) : NULL;
+    return de ? dictGetVal(de) : NULL;
+}
+
+static void mvccMergeOne(int dbid, robj *keyobj, robj *peer, long long peer_expire, const rdbSaveInfo *rsi) {
+    sds mvcc_key = mvccComposeKey(dbid, keyobj);
+    mvccKeyElems *pe = mvccFindPeerKeyElems(rsi, mvcc_key);
+    mvccMergeCollection(dbid, keyobj, peer, peer_expire, pe, rdbInfoMVCCKeyClock(rsi, mvcc_key), rdbInfoMVCCKeyTieBreak(rsi, mvcc_key));
+    sdsfree(mvcc_key);
+}
+
+/* After the load: merge the kept collections element by element. */
+static void mvccMergePendingCollections(const rdbSaveInfo *rsi) {
+    if (mvcc_merge_pending == NULL) return;
+    unsigned long merged = listLength(mvcc_merge_pending);
+    listIter li;
+    listNode *ln;
+    listRewind(mvcc_merge_pending, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        mvccMergePending *p = listNodeValue(ln);
+        mvccMergeOne(p->dbid, p->key, p->val, p->expire, rsi);
+        decrRefCount(p->key);
+        decrRefCount(p->val);
+        zfree(p);
+    }
+    listRelease(mvcc_merge_pending);
+    mvcc_merge_pending = NULL;
+    if (merged) serverLog(LL_NOTICE, "MM merge: merged %lu collections element by element", merged);
+}
+
+/* A peer key clock is newer than the local key clock, but the peer has no such key.
+ * If the local key is a collection with element clocks on one side, merge with an empty peer collection in place of a delete. */
+static int mvccMergeCollectionAtTombstone(int dbid, robj *keyobj, const rdbSaveInfo *rsi, sds mvcc_key, uint64_t ts) {
+    UNUSED(ts);
+    robj *local = dbFind(server.db[dbid], objectGetVal(keyobj));
+    if (!mvccIsCollection(local)) return 0;
+    if (mvccFindPeerKeyElems(rsi, mvcc_key) == NULL && mvccGetKeyElems(dbid, keyobj, 0) == NULL) return 0;
+    mvccMergeOne(dbid, keyobj, NULL, -1, rsi);
+    return 1;
 }
 
 /* Build an MSET payload containing only fresh key/value pairs.
