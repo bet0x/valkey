@@ -2231,6 +2231,7 @@ struct valkeyServer {
     uint64_t *mvcc_db_flush_clock; /* For each DB: clock of the last FLUSHDB/FLUSHALL. A key is never older than this clock. */
     dict *mvcc_key_elems;          /* Element clocks of hashes, sets and sorted sets, and the reset clock of lists and streams. */
     unsigned long long mvcc_sequence_repairs; /* Full values of lists and streams sent after a concurrent write. */
+    unsigned long long mvcc_type_conflicts;   /* Replayed writes to a key of another type, resolved with LWW. */
     unsigned long long mvcc_clock_ahead_frames; /* Frames with a clock more than MVCC_CLOCK_AHEAD_WARN_US ahead of the local time. */
     dict *mm_origin_progress; /* Progress of each origin on this node. Key: origin ID, value: mmOriginProgress (replication.c). */
     int mm_own_replid;                       /* 1 if server.replid is the own ID of this node (MM): no other node has this history. */

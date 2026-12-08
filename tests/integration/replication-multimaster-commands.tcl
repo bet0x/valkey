@@ -295,6 +295,21 @@ start_server {overrides {save {}}} {
         }
     }
 
+    test {MM write of another type concurrent with list writes converges} {
+        set t [clock microseconds]
+        mm_seq_frames [list \
+            [list 0 $o1 [expr {$t + 200}] hset q:t f v] [list 0 $o0 [expr {$t + 100}] rpush q:t a] \
+            [list 0 $o2 [expr {$t + 300}] rpush q:t b] \
+            [list 1 $o0 [expr {$t + 100}] rpush q:t a] [list 1 $o2 [expr {$t + 300}] rpush q:t b] \
+            [list 1 $o1 [expr {$t + 200}] hset q:t f v]]
+        wait_for_condition 50 20 {
+            [$nodeA type q:t] eq {list} && [$nodeB type q:t] eq {list} && [$nodeA lrange q:t 0 -1] eq [$nodeB lrange q:t 0 -1]
+        } else {
+            fail "keys differ: [$nodeA type q:t] [$nodeB type q:t] [$nodeA debug digest-value q:t] [$nodeB debug digest-value q:t]"
+        }
+        assert_equal {list} [$nodeB type q:t]
+    }
+
     test {MM concurrent stream writes converge with the full value of one node} {
         set t [clock microseconds]
         mm_seq_frames [list \

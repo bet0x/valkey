@@ -1389,6 +1389,9 @@ static void mvccMergePendingCollections(const rdbSaveInfo *rsi);
 static int mvccMergeCollectionAtTombstone(int dbid, robj *keyobj, const rdbSaveInfo *rsi, sds mvcc_key, uint64_t ts);
 static void mvccFreePeerKeyElems(void);
 static int mvccMergeLoadedCollection(serverDb *db, sds key, robj *val, long long expire);
+static void mvccApplyOldKeyDelete(int dbid, robj *keyobj, uint64_t ts, const char *tie_break);
+static void mvccMergeTypeConflictsAfterLoad(void);
+static void mvccMergeDiscardPending(void);
 
 /* Replace the MVCC state with the state of the RDB: key clocks, tie-breaks, flush clocks and element clocks. */
 void replicationApplyRdbMVCCState(const rdbSaveInfo *rsi) {
@@ -2201,6 +2204,45 @@ static int mvccLoadedKeyChanges(serverDb *db, robj *keyobj, robj *local, uint64_
     return changed;
 }
 
+typedef struct mvccMergeTypeConflict {
+    int dbid;
+    robj *key;
+    uint64_t ts;
+    sds tie_break;
+} mvccMergeTypeConflict;
+
+static list *mvcc_merge_type_conflicts = NULL;
+
+/* A loaded key and the local key have different types: the key with the newer clock stays.
+ * Keep the clock of the other key, so that after the load it is an old DEL for the key that stays, as for a replayed write. */
+static void mvccMergeNoteTypeConflict(int dbid, robj *keyobj, uint64_t ts, const char *tie_break) {
+    if (mvcc_merge_type_conflicts == NULL) mvcc_merge_type_conflicts = listCreate();
+    mvccMergeTypeConflict *t = zmalloc(sizeof(*t));
+    t->dbid = dbid;
+    t->key = createStringObject(objectGetVal(keyobj), sdslen(objectGetVal(keyobj)));
+    t->ts = ts;
+    t->tie_break = tie_break ? sdsnew(tie_break) : NULL;
+    listAddNodeTail(mvcc_merge_type_conflicts, t);
+    server.mvcc_type_conflicts++;
+}
+
+/* After the load and the element merge: apply the clock of each key that lost a type conflict as an old DEL. */
+static void mvccMergeTypeConflictsAfterLoad(void) {
+    if (mvcc_merge_type_conflicts == NULL) return;
+    listIter li;
+    listNode *ln;
+    listRewind(mvcc_merge_type_conflicts, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        mvccMergeTypeConflict *t = listNodeValue(ln);
+        mvccApplyOldKeyDelete(t->dbid, t->key, t->ts, t->tie_break);
+        decrRefCount(t->key);
+        sdsfree(t->tie_break);
+        zfree(t);
+    }
+    listRelease(mvcc_merge_type_conflicts);
+    mvcc_merge_type_conflicts = NULL;
+}
+
 /* Merge one key of a peer RDB into the local data with LWW.
  * Return 1 if the caller must add the loaded key (the local key is removed first), or 0 if it must discard it.
  * A hash, set or sorted set that the local node also has (or has element clocks for) is kept for an element merge after the load. */
@@ -2213,8 +2255,13 @@ int replicationMVCCMergeLoadedKey(serverDb *db, sds key, robj *val, long long ex
     char *tie_break = rdbInfoMVCCKeyTieBreak(rsi, mvcc_key);
     sdsfree(mvcc_key);
 
-    if (!mvccLoadedKeyWins(db->id, &keyobj, ts, tie_break)) return 0;
     robj *local = dbFind(db, key);
+    if (!mvccLoadedKeyWins(db->id, &keyobj, ts, tie_break)) {
+        if (local != NULL && local->type != val->type) mvccMergeNoteTypeConflict(db->id, &keyobj, ts, tie_break);
+        return 0;
+    }
+    if (local != NULL && local->type != val->type)
+        mvccMergeNoteTypeConflict(db->id, &keyobj, mvccGetKeyClock(db->id, &keyobj), mvccGetKeyTieBreak(db->id, &keyobj));
     if (mvccLoadedKeyChanges(db, &keyobj, local, ts, tie_break, val, expire)) mvccMergeNoteChange();
     if (local != NULL) dbSyncDelete(db, &keyobj);
     mvccAcceptKeyClock(db->id, &keyobj, ts, tie_break);
@@ -2231,6 +2278,7 @@ void replicationMergeRdbMVCCState(const rdbSaveInfo *rsi) {
     if (rsi->mvcc_key_clock == NULL || server.mvcc_key_clock == NULL) {
         mvccLoadRdbElemsAndFlush(rsi, 1);
         mvccFreePeerKeyElems();
+        mvccMergeTypeConflictsAfterLoad();
         return;
     }
 
@@ -2267,6 +2315,7 @@ void replicationMergeRdbMVCCState(const rdbSaveInfo *rsi) {
     if (deleted) serverLog(LL_NOTICE, "MM merge: removed %lu local keys that the peer deleted later", deleted);
     mvccLoadRdbElemsAndFlush(rsi, 1);
     mvccFreePeerKeyElems();
+    mvccMergeTypeConflictsAfterLoad();
 }
 
 static int mvccCommandIsFresh(struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break) {
@@ -2349,6 +2398,7 @@ typedef struct mvccKeyElems {
     mvccClock reset;
     mvccClock meta;
     dict *elems;
+    int type; /* Type of the last write that needs a type (OBJ_HASH and so on), also when the key is now empty. -1: not known. */
 } mvccKeyElems;
 
 static void mvccClockSet(mvccClock *c, uint64_t ts, const char *tie_break) {
@@ -2425,6 +2475,8 @@ static mvccKeyElems *mvccGetKeyElems(int dbid, robj *keyobj, int create) {
     mvccClockSet(&e->reset, key_ts, key_tb);
     mvccClockSet(&e->meta, key_ts, key_tb);
     e->elems = dictCreate(&mvccElemClockDictType);
+    robj *o = server.db[dbid] ? dbFind(server.db[dbid], objectGetVal(keyobj)) : NULL;
+    e->type = o ? o->type : -1;
     dictAdd(server.mvcc_key_elems, key, e);
     return e;
 }
@@ -2494,6 +2546,22 @@ static int mvccIsKeyDeleteCommand(struct serverCommand *cmd) {
     return cmd != NULL && (cmd->proc == delCommand || cmd->proc == unlinkCommand);
 }
 
+/* Return the type of the keys that cmd writes, or -1 if cmd works on keys of each type (DEL, RENAME and so on). */
+static int mvccCommandKeyType(struct serverCommand *cmd) {
+    switch (cmd->group) {
+    case COMMAND_GROUP_STRING:
+    case COMMAND_GROUP_BITMAP:
+    case COMMAND_GROUP_HYPERLOGLOG: return OBJ_STRING;
+    case COMMAND_GROUP_LIST: return OBJ_LIST;
+    case COMMAND_GROUP_SET: return OBJ_SET;
+    case COMMAND_GROUP_SORTED_SET:
+    case COMMAND_GROUP_GEO: return OBJ_ZSET;
+    case COMMAND_GROUP_HASH: return OBJ_HASH;
+    case COMMAND_GROUP_STREAM: return OBJ_STREAM;
+    default: return -1;
+    }
+}
+
 /* Record the clock of an element write, a key TTL write or a write of the full key.
  * An element write or a TTL write never moves the key clock back. */
 static void mvccStampElementWrite(struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break) {
@@ -2501,6 +2569,7 @@ static void mvccStampElementWrite(struct serverCommand *cmd, robj **argv, int ar
     int elem_write = mvccElementWriteSpec(cmd, argv, argc, &first, &stride, &elem_off, &count_pos);
     mvccKeyElems *e = mvccGetKeyElems(dbid, argv[1], 1);
     if (elem_write) {
+        e->type = mvccCommandKeyType(cmd);
         for (int i = first; i + elem_off < argc; i += stride) {
             sds name = mvccObjectToSds(argv[i + elem_off]);
             dictEntry *de = dictFind(e->elems, name);
@@ -2888,7 +2957,8 @@ static int mvccDecodeClock(const char **p, const char *end, mvccClock *c) {
 }
 
 /* Save the flush clocks ("mvcc-flush": "<db>:<ts>,...") and the element clocks of each key ("mvcc-elems-N") as RDB AUX fields.
- * mvcc-elems-N: [u32 keylen][mvcc key][key clock][reset clock][meta clock][u32 count] then count x ([u32 len][element][clock]).
+ * mvcc-elems-N: [u32 keylen][mvcc key][key clock][reset clock][meta clock][u32 count] then count x ([u32 len][element][clock]),
+ * then [u8 type + 1] (0: not known). An older version ignores the type byte, and a value without it has no known type.
  * A clock is [u64 ts][u16 tie-break length][tie-break]. All numbers are big endian. */
 int replicationMVCCSaveAuxFields(rio *rdb) {
     sds flush = sdsempty();
@@ -2923,6 +2993,8 @@ int replicationMVCCSaveAuxFields(rio *rdb) {
             mvccEncodeClock(&blob, dictGetVal(ee));
         }
         dictReleaseIterator(ei);
+        uint8_t type = (uint8_t)(e->type + 1);
+        blob = sdscatlen(blob, &type, 1);
         sds auxkey = sdscatprintf(sdsempty(), "mvcc-elems-%lu", id++);
         rc = (int)rdbSaveAuxField(rdb, auxkey, sdslen(auxkey), blob, sdslen(blob));
         sdsfree(auxkey);
@@ -2942,6 +3014,7 @@ static mvccKeyElems *mvccDecodeKeyElems(sds blob, sds *mvcc_key) {
     p += ntohl(len_be);
     mvccKeyElems *e = zcalloc(sizeof(*e));
     e->elems = dictCreate(&mvccElemClockDictType);
+    e->type = -1;
     int ok = mvccDecodeClock(&p, end, &e->key) && mvccDecodeClock(&p, end, &e->reset) && mvccDecodeClock(&p, end, &e->meta) &&
              mvccDecodeBytes(&p, end, &len_be, sizeof(len_be));
     for (uint32_t i = 0, n = ok ? ntohl(len_be) : 0; ok && i < n; i++) {
@@ -2957,6 +3030,8 @@ static mvccKeyElems *mvccDecodeKeyElems(sds blob, sds *mvcc_key) {
             mvccClockDictValDestructor(c);
         }
     }
+    uint8_t type;
+    if (ok && mvccDecodeBytes(&p, end, &type, 1) && type >= 1 && type <= OBJ_STREAM + 1) e->type = (int)type - 1;
     if (!ok) {
         sdsfree(*mvcc_key);
         mvccKeyElemsDestructor(e);
@@ -3111,6 +3186,7 @@ static mvccKeyElems *mvccSyntheticKeyElems(uint64_t ts, const char *tie_break) {
     mvccClockSet(&e->reset, ts, tie_break);
     mvccClockSet(&e->meta, ts, tie_break);
     e->elems = dictCreate(&mvccElemClockDictType);
+    e->type = -1;
     return e;
 }
 
@@ -3278,6 +3354,35 @@ static void mvccMergeOne(int dbid, robj *keyobj, robj *peer, long long peer_expi
     sdsfree(mvcc_key);
 }
 
+/* Discard the work that a merge load keeps for after the load (collections and type conflicts), for example of a load that failed. */
+static void mvccMergeDiscardPending(void) {
+    listIter li;
+    listNode *ln;
+    if (mvcc_merge_pending) {
+        listRewind(mvcc_merge_pending, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            mvccMergePending *p = listNodeValue(ln);
+            decrRefCount(p->key);
+            decrRefCount(p->val);
+            zfree(p);
+        }
+        listRelease(mvcc_merge_pending);
+        mvcc_merge_pending = NULL;
+    }
+    if (mvcc_merge_type_conflicts) {
+        listRewind(mvcc_merge_type_conflicts, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            mvccMergeTypeConflict *t = listNodeValue(ln);
+            decrRefCount(t->key);
+            sdsfree(t->tie_break);
+            zfree(t);
+        }
+        listRelease(mvcc_merge_type_conflicts);
+        mvcc_merge_type_conflicts = NULL;
+    }
+    mvccFreePeerKeyElems();
+}
+
 /* After the load: merge the kept collections element by element. */
 static void mvccMergePendingCollections(const rdbSaveInfo *rsi) {
     if (mvcc_merge_pending == NULL) return;
@@ -3321,9 +3426,10 @@ static int mvccIsSequenceObject(robj *o) {
 
 /* Stamp a list or stream write. The element entry of the key keeps, as reset clock, the clock of the last write of
  * the full key (DEL, SET, RESTORE and so on). The key clock never decreases, because a concurrent old write is also applied. */
-static void mvccStampSequenceKey(int dbid, robj *keyobj, uint64_t ts, const char *tie_break) {
+static void mvccStampSequenceKey(int dbid, robj *keyobj, int type, uint64_t ts, const char *tie_break) {
     mvccKeyElems *e = mvccGetKeyElems(dbid, keyobj, 1);
     if (!mvccClockIsNewer(ts, tie_break, &e->key)) return;
+    e->type = type;
     mvccSetKeyClock(dbid, keyobj, ts);
     mvccSetKeyTieBreak(dbid, keyobj, tie_break);
     mvccClockSet(&e->key, ts, tie_break);
@@ -3448,7 +3554,7 @@ static void mvccStampCommandKeys(struct serverCommand *cmd, robj **argv, int arg
         int pos = result.keys[i].pos;
         if (pos < 0 || pos >= argc || (result.keys[i].flags & CMD_KEY_RO)) continue;
         if (sequence) {
-            mvccStampSequenceKey(dbid, argv[pos], ts, tie_break);
+            mvccStampSequenceKey(dbid, argv[pos], mvccCommandKeyType(cmd), ts, tie_break);
             continue;
         }
         mvccSetKeyClock(dbid, argv[pos], ts);
@@ -5564,6 +5670,43 @@ static int rreplayPayloadIsValid(struct serverCommand *payload_cmd, robj **paylo
     return 1;
 }
 
+/* Resolve the type conflicts of a replayed write: a written key that has another type than the write. LWW gives the type:
+ * - the write is newer than the key: remove the key (a DEL to the AOF), and apply the write to a new key
+ * - the write is older: it is lost, but it is an old DEL with its clock for the key (mvccApplyOldKeyDelete()),
+ *   so the order of the frames does not change the result
+ * A key that a write made empty keeps the type of that write in its element entry, so an older write of another type is lost too.
+ * A key that is expired at the time of the write is a missing key, as for the payload.
+ * Return 1 if the write is lost because of a conflict, else 0. */
+static int mvccResolveTypeConflicts(struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break) {
+    int type = mvccCommandKeyType(cmd);
+    if (type < 0 || ts == 0 || dbid < 0) return 0;
+    serverDb *db = server.db[dbid];
+    getKeysResult result;
+    initGetKeysResult(&result);
+    int numkeys = getKeysFromCommand(cmd, argv, argc, &result);
+    int lost = 0;
+    for (int i = 0; i < numkeys; i++) {
+        int pos = result.keys[i].pos;
+        if (pos < 0 || pos >= argc || (result.keys[i].flags & CMD_KEY_RO)) continue;
+        robj *o = lookupKeyReadWithFlags(db, argv[pos], LOOKUP_NOEFFECTS);
+        long long when = o ? getExpire(db, argv[pos]) : -1;
+        if (when != -1 && when <= (long long)(ts / 1000)) o = NULL;
+        mvccKeyElems *e = o ? NULL : mvccGetKeyElems(dbid, argv[pos], 0);
+        int key_type = o ? o->type : (e ? e->type : -1);
+        if (key_type < 0 || key_type == type) continue;
+        server.mvcc_type_conflicts++;
+        if (mvccKeyIsFresh(dbid, argv[pos], ts, tie_break)) {
+            if (o) mvccExecLocal(dbid, mvccArgv(2, "DEL", argv[pos]), 2);
+            mvccDropKeyElems(dbid, argv[pos]);
+        } else {
+            mvccApplyOldKeyDelete(dbid, argv[pos], ts, tie_break);
+            lost = 1;
+        }
+    }
+    getKeysFreeResult(&result);
+    return lost;
+}
+
 /* Apply one payload command of an RREPLAY frame with the LWW checks.
  * Return RREPLAY_APPLY_ERR for a bad frame (the caller disconnects the link), RREPLAY_APPLY_STALE if no part of
  * the command is fresh and the frame must not be relayed, or RREPLAY_APPLY_RELAY if the caller relays the frame.
@@ -5574,6 +5717,8 @@ static int rreplayApplyPayload(client *c, struct serverCommand *payload_cmd, rob
     int repair = 0;
     robj **exec_payload_argv = NULL;
     int exec_payload_argc = 0;
+    if (mvcc_ts > 0 && dbid >= 0 && mvccResolveTypeConflicts(payload_cmd, payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break))
+        return RREPLAY_APPLY_RELAY;
     if (mvcc_ts > 0 && dbid >= 0 && mvccIsKeyDeleteCommand(payload_cmd)) {
         exec_payload_argv = mvccBuildFreshDeletePayload(payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break, &exec_payload_argc);
         if (exec_payload_argv == NULL) return RREPLAY_APPLY_RELAY;
@@ -6582,6 +6727,7 @@ static void replicationMMBeforeMerge(void) {
     serverAssert(server.primary == NULL);
     replicationDiscardCachedPrimary();
     clusterCleanSlotImportsOnFullSync();
+    mvccMergeDiscardPending();
     mm_merge_changes = 0;
 }
 

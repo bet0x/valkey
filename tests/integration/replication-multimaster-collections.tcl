@@ -168,6 +168,37 @@ start_server {tags {"repl external:skip"} overrides {save {}}} {
         assert_equal new [r hget c:gce f1]
     }
 
+    test {MM type conflict: the newest write gives the type of the key} {
+        set before [s mvcc_type_conflicts]
+        assert_equal {hash} [lindex [mm_converge $peer t:sh {} {{100 SET KEY x} {200 HSET KEY f v}}] 0]
+        assert_equal {string} [lindex [mm_converge $peer t:hs {} {{100 HSET KEY f v} {200 SET KEY x}}] 0]
+        assert_equal {hash} [lindex [mm_converge $peer t:seth {} {{100 SADD KEY a} {200 HSET KEY f v}}] 0]
+        assert_equal {set} [lindex [mm_converge $peer t:hset {} {{100 HSET KEY f v} {200 SADD KEY a}}] 0]
+        assert_equal {list} [lindex [mm_converge $peer t:sl {} {{100 SET KEY x} {200 RPUSH KEY a}}] 0]
+        assert_equal {string} [lindex [mm_converge $peer t:ls {} {{100 RPUSH KEY a} {200 SET KEY x}}] 0]
+        assert_equal {stream} [lindex [mm_converge $peer t:zx {} {{100 ZADD KEY 1 a} {200 XADD KEY 1-1 f v}}] 0]
+        assert_equal {zset} [lindex [mm_converge $peer t:hz {} {{100 HSET KEY f v} {200 ZADD KEY 1 a}}] 0]
+        assert_morethan [s mvcc_type_conflicts] $before
+    }
+
+    test {MM type conflict: an older write of another type removes the older elements} {
+        mm_converge $peer t:old1 {} {{100 SADD KEY a} {300 SADD KEY b} {200 HSET KEY f v}}
+        assert_equal {b} [r smembers t:old1:0]
+        mm_converge $peer t:old2 {} {{100 HSET KEY a 1} {300 HSET KEY b 2} {200 SET KEY x}}
+        assert_equal {b 2} [r hgetall t:old2:0]
+        mm_converge $peer t:old3 {} {{100 SET KEY x} {150 HSET KEY f2 v2} {200 HSET KEY f v}}
+        assert_equal {f v f2 v2} [lsort -stride 2 [r hgetall t:old3:0]]
+        mm_converge $peer t:old4 {} {{100 HSET KEY f v} {200 HDEL KEY f} {150 SADD KEY a}}
+        assert_equal 0 [r exists t:old4:0]
+    }
+
+    test {MM type conflict: a write to an element of a key of another type is not applied to the wrong type} {
+        mm_converge $peer t:del {} {{100 SET KEY x} {200 HDEL KEY f}}
+        assert_equal 0 [r exists t:del:0]
+        mm_converge $peer t:pop {} {{100 SET KEY x} {200 LPOP KEY}}
+        assert_equal 0 [r exists t:pop:0]
+    }
+
     test {MM collections: old FLUSHDB removes only older elements} {
         mm_converge $peer c:flush {{100 HSET KEY f0 v0} {101 SET c:flush:str x}} {{200 FLUSHDB} {300 HSET KEY f1 a}}
         assert_equal {f1 a} [r hgetall c:flush:0]
@@ -193,6 +224,26 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         assert_equal v0 [r hget c:rdb f0]
         mm_apply $peer c:rdbold {{40 HSET KEY x y}}
         assert_equal 0 [r exists c:rdbold]
+        $peer close
+    }
+
+    test {MM the type of a key that a write made empty survives a restart} {
+        set peer [valkey_client]
+        $peer select 9
+        assert_equal OK [$peer replconf capa rreplay-peer]
+        mm_apply $peer c:empty {{1000 HSET KEY f v} {1200 HDEL KEY f}}
+        assert_equal 0 [r exists c:empty]
+        r save
+        $peer close
+        restart_server 0 true false
+        r select 9
+        set peer [valkey_client]
+        $peer select 9
+        assert_equal OK [$peer replconf capa rreplay-peer]
+        mm_apply $peer c:empty {{1150 SADD KEY a}}
+        assert_equal 0 [r exists c:empty]
+        mm_apply $peer c:empty {{1300 SADD KEY b}}
+        assert_equal {b} [r smembers c:empty]
         $peer close
     }
 }
@@ -260,6 +311,41 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         assert_equal {a b} [lsort [$nodeA smembers m:s]]
         assert_equal {y 2} [$nodeA hgetall m:t]
         assert_equal {z 3} [$nodeA hgetall m:u]
+        $peerA close
+        $peerB close
+    }
+}
+}
+
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no mvcc-tombstone-max-age 0 repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no mvcc-tombstone-max-age 0 repl-diskless-sync-delay 0}} {
+    test {MM full sync merge resolves type conflicts as the replay does} {
+        set nodeA [srv -1 client]
+        set nodeB [srv 0 client]
+        set peerA [valkey_client -1]
+        set peerB [valkey_client]
+        foreach p [list $peerA $peerB] {
+            $p select 9
+            assert_equal OK [$p replconf capa rreplay-peer]
+        }
+        set before [status $nodeA mvcc_type_conflicts]
+        mm_apply $peerA t:local {{100 SADD KEY a} {300 SADD KEY b}}
+        mm_apply $peerB t:local {{200 HSET KEY f v}}
+        mm_apply $peerA t:peer {{200 HSET KEY f v}}
+        mm_apply $peerB t:peer {{100 SADD KEY a} {300 SADD KEY b}}
+        mm_apply $peerA t:str {{100 SET KEY x}}
+        mm_apply $peerB t:str {{200 HSET KEY f v}}
+        $nodeA select 9
+        $nodeA replicaof [srv 0 host] [srv 0 port]
+        wait_for_condition 100 100 {
+            [status $nodeA master_link_status] eq {up}
+        } else {
+            fail "nodeA did not sync from nodeB"
+        }
+        assert_equal {b} [$nodeA smembers t:local]
+        assert_equal {b} [$nodeA smembers t:peer]
+        assert_equal {f v} [$nodeA hgetall t:str]
+        assert_morethan [status $nodeA mvcc_type_conflicts] $before
         $peerA close
         $peerB close
     }
