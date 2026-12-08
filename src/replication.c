@@ -267,6 +267,16 @@ static void upstreamRuntimeConsumeAckedPendingReplay(valkeyUpstreamRuntime *runt
     listDelNode(runtime->replay_pending_frames, ln);
 }
 
+static void mmCoverForgetOrigin(sds origin);
+static void mmCoverEnsureToken(void);
+
+static dictType mmCoverRunDictType = {dictSdsCaseHash, NULL, dictSdsKeyCaseCompare, dictSdsDestructor, NULL, NULL};
+
+/* Frames for this upstream were lost: no relay run on its link stays valid (007 D8). */
+static void upstreamRuntimeEndCoverRuns(valkeyUpstreamRuntime *runtime) {
+    if (runtime->mm_cover_runs) dictEmpty(runtime->mm_cover_runs, NULL);
+}
+
 /* Call when the forward link of a peer stops. All queued frames are sent again on the next link.
  * Sent frames that the queue cap dropped before their ACK can be lost, so the peer then needs a full sync. */
 static void upstreamRuntimeHandleLinkLost(valkeyUpstreamRuntime *runtime) {
@@ -280,6 +290,7 @@ static void upstreamRuntimeHandleLinkLost(valkeyUpstreamRuntime *runtime) {
         runtime->replay_pending_dropped += runtime->replay_dropped_inflight;
         runtime->replay_dropped_inflight = 0;
         runtime->replay_fullsync_required = 1;
+        upstreamRuntimeEndCoverRuns(runtime);
     }
 }
 
@@ -289,6 +300,7 @@ static rreplayPendingFrame *upstreamRuntimeQueueReplayFrame(valkeyUpstreamRuntim
     if (!upstreamRuntimeSupportsReplayQueue(runtime) || replay_id == 0 || frame == NULL) return NULL;
     if (runtime->replay_fullsync_required) {
         runtime->replay_pending_dropped++;
+        upstreamRuntimeEndCoverRuns(runtime);
         return NULL;
     }
 
@@ -319,6 +331,7 @@ static rreplayPendingFrame *upstreamRuntimeQueueReplayFrame(valkeyUpstreamRuntim
             listDelNode(runtime->replay_pending_frames, first);
             runtime->replay_pending_dropped++;
             runtime->replay_fullsync_required = 1;
+            upstreamRuntimeEndCoverRuns(runtime);
             dropped++;
         }
         if (dropped > 0) {
@@ -524,12 +537,16 @@ static void disconnectUpstreamForwardingLink(valkeyUpstreamRuntime *runtime, int
 static void freeUpstreamRuntimeEntry(valkeyUpstreamRuntime *runtime) {
     if (runtime == NULL) return;
     disconnectUpstreamForwardingLink(runtime, 1);
-    if (runtime->peer_origin_id) dictDelete(server.mm_origin_progress, runtime->peer_origin_id);
+    if (runtime->peer_origin_id) {
+        mmCoverForgetOrigin(runtime->peer_origin_id);
+        dictDelete(server.mm_origin_progress, runtime->peer_origin_id);
+    }
     sdsfree(runtime->peer_origin_id);
     if (runtime->replay_pending_frames) {
         listRelease(runtime->replay_pending_frames);
         runtime->replay_pending_frames = NULL;
     }
+    if (runtime->mm_cover_runs) dictRelease(runtime->mm_cover_runs);
     sdsfree(runtime->host);
     zfree(runtime);
 }
@@ -599,10 +616,12 @@ static valkeyUpstreamRuntime *ensureUpstreamRuntimeEntry(const char *host, int p
     runtime->replay_fullsync_required = 0;
     runtime->replay_dropped_inflight = 0;
     runtime->peer_origin_id = NULL;
+    runtime->mm_cover_runs = NULL;
     runtime->mm_clock_unsupported = 0;
     runtime->mm_digest_unsupported = 0;
     runtime->mm_links_unsupported = 0;
     runtime->mm_boot_unsupported = 0;
+    runtime->mm_cover_unsupported = 0;
     runtime->mm_links_peer_known = 0;
     runtime->mm_clock_sent = 0;
     runtime->repair_pending = 0;
@@ -831,7 +850,13 @@ static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
                 }
             } else if (prefix == '-') {
                 sds line = sdsnewlen(runtime->replybuf, line_len);
-                if (strstr(line, "mm-boot")) {
+                if (strstr(line, "mm-cover")) {
+                    if (!runtime->mm_cover_unsupported)
+                        serverLog(LL_NOTICE, "Upstream %s:%d does not support REPLCONF mm-cover. GC by progress outside a closed mesh stops.",
+                                  runtime->host ? runtime->host : "?", runtime->port);
+                    runtime->mm_cover_unsupported = 1;
+                    upstreamRuntimeEndCoverRuns(runtime);
+                } else if (strstr(line, "mm-boot")) {
                     if (!runtime->mm_boot_unsupported)
                         serverLog(LL_NOTICE, "Upstream %s:%d does not support REPLCONF mm-boot. It uses only the dedupe window to find copies of frames of this node.",
                                   runtime->host ? runtime->host : "?", runtime->port);
@@ -944,6 +969,7 @@ static void connectConfiguredUpstreamForwardLink(connection *conn) {
     runtime->mm_digest_unsupported = 0;
     runtime->mm_links_unsupported = 0;
     runtime->mm_boot_unsupported = 0;
+    runtime->mm_cover_unsupported = 0;
     runtime->mm_links_peer_known = 0;
     sdsfree(runtime->peer_origin_id);
     runtime->peer_origin_id = NULL;
@@ -1538,6 +1564,7 @@ void replicationInitOrigin(void) {
     unsigned long long now = (unsigned long long)ustime();
     if (now > server.rreplay_seq) server.rreplay_seq = now;
     server.rreplay_boot_seq = server.rreplay_seq + 1;
+    mmCoverEnsureToken();
     if (server.active_replica && server.multi_master) serverLog(LL_NOTICE, "Multi-master origin ID: %s", server.mm_origin_id);
 }
 
@@ -1690,6 +1717,11 @@ typedef struct mmOriginProgress {
     int repair_asked;
     unsigned long long links_reply_changes;
     unsigned long long boot;
+    uint64_t cover;
+    uint64_t max_clock;
+    uint64_t max_clock_prev;
+    uint64_t stream_run_from;
+    uint64_t primary_run_from;
 } mmOriginProgress;
 
 #define MM_DIGEST_UNKNOWN 0
@@ -1706,11 +1738,18 @@ static const char *mmDigestStateName(int state) {
     }
 }
 
+static uint64_t mmCoverFloor(void);
+static void mmCoverForget(mmOriginProgress *p);
+
 static mmOriginProgress *mmOriginProgressLookup(sds origin, int create) {
     dictEntry *de = dictFind(server.mm_origin_progress, origin);
     if (de) return dictGetVal(de);
     if (!create) return NULL;
     mmOriginProgress *p = zcalloc(sizeof(*p));
+    p->updated = server.unixtime;
+    p->max_clock = mmCoverFloor();
+    p->max_clock_prev = p->max_clock;
+    p->stream_run_from = p->max_clock;
     dictAdd(server.mm_origin_progress, sdsdup(origin), p);
     return p;
 }
@@ -1724,6 +1763,7 @@ static void mmOriginProgressDirect(sds origin, unsigned long long replay_id, uin
     if (p->gap) return;
     if (replay_id > p->replay_id) p->replay_id = replay_id;
     if (clock > p->clock) p->clock = clock;
+    if (p->clock > p->cover) p->cover = p->clock;
 }
 
 /* Return 1 if a frame of an origin is a copy that this node processed already, on any link. The origin sends all its
@@ -1884,6 +1924,7 @@ static int mmOriginProgressHeartbeat(client *c, sds value) {
     p->direct = 1;
     p->heartbeat = 1;
     if (clock > p->clock && !p->gap) p->clock = clock;
+    if (!p->gap && p->clock > p->cover) p->cover = p->clock;
     p->peer_min = min;
     p->peer_members = members;
     p->peer_closed = closed;
@@ -2090,6 +2131,7 @@ typedef struct mmLinkEdge {
 typedef struct mmLinkRecord {
     uint64_t version;
     uint64_t seen;
+    uint64_t cover;
     time_t updated;
     int nedges;
     mmLinkEdge *edges;
@@ -2108,6 +2150,8 @@ static void mmLinkRecordFree(void *val) {
     zfree(r->edges);
     zfree(r);
 }
+
+static uint64_t mmCoverOwnMin(void);
 
 static dictType mmLinkRecordDictType = {dictSdsHash, NULL, dictSdsKeyCompare, dictSdsDestructor, mmLinkRecordFree, NULL};
 static dictType mmLinkTargetsDictType = {dictSdsHash, NULL, dictSdsKeyCompare, dictSdsDestructor, dictSdsDestructor, NULL};
@@ -2237,7 +2281,8 @@ static int mmLinkRecordStore(sds origin, mmLinkRecord *r) {
     return 1;
 }
 
-/* Build the own record from the upstream links, and set seen to the current digest. A change gets a new version. */
+/* Build the own record from the upstream links, and set seen to the current digest and cover to the own cover minimum
+ * (007 D8). A change gets a new version. */
 static void mmLinkStateRefreshOwn(void) {
     if (mm_lsdb == NULL) {
         mm_lsdb = dictCreate(&mmLinkRecordDictType);
@@ -2270,6 +2315,7 @@ static void mmLinkStateRefreshOwn(void) {
     mmLinkRecord *cur = mmLinkRecordGet(self);
     int edges_changed = cur == NULL || !mmLinkRecordEdgesEqual(cur, r);
     if (edges_changed) {
+        r->cover = cur ? cur->cover : 0;
         r->version = cur ? cur->version + 1 : 0;
         if ((uint64_t)ustime() > r->version) r->version = (uint64_t)ustime();
         r->updated = server.unixtime;
@@ -2286,6 +2332,13 @@ static void mmLinkStateRefreshOwn(void) {
         cur->updated = server.unixtime;
         mm_lsdb_changes++;
         mmLinkStateEvaluate();
+    }
+    uint64_t cover = mmCoverOwnMin();
+    if (cur->cover != cover) {
+        cur->cover = cover;
+        cur->version = cur->version + 1 > (uint64_t)ustime() ? cur->version + 1 : (uint64_t)ustime();
+        cur->updated = server.unixtime;
+        mm_lsdb_changes++;
     }
     sdsfree(self);
 }
@@ -2316,7 +2369,8 @@ static void mmLinkStatePrune(void) {
     }
 }
 
-/* Records: "<origin>.<version>.<seen>.<edges>" joined with "|". Edges: "<id>p" or "<id>f" joined with ",", or "-". */
+/* Records: "<origin>.<version>.<seen>.<edges>.<cover>" joined with "|". Edges: "<id>p" or "<id>f" joined with ",", or "-".
+ * The cover (hexadecimal) is the cover minimum of the node (007 D8). A record without it has cover 0. */
 static sds mmLinkStateEncode(void) {
     sds out = sdsempty();
     dictIterator *di = dictGetIterator(mm_lsdb);
@@ -2327,6 +2381,7 @@ static sds mmLinkStateEncode(void) {
                            (unsigned long long)r->seen);
         if (r->nedges == 0) out = sdscatlen(out, "-", 1);
         for (int e = 0; e < r->nedges; e++) out = sdscatprintf(out, "%s%s%c", e ? "," : "", r->edges[e].id, r->edges[e].primary ? 'p' : 'f');
+        out = sdscatprintf(out, ".%llx", (unsigned long long)r->cover);
     }
     dictReleaseIterator(di);
     return out;
@@ -2348,7 +2403,7 @@ static int mmLinkStateMerge(const char *records) {
     for (int i = 0; parts && i < count && !err; i++) {
         int nf = 0;
         sds *f = sdssplitlen(parts[i], sdslen(parts[i]), ".", 1, &nf);
-        if (f == NULL || nf != 4 || !mmLinkIdIsValid(f[0], sdslen(f[0]))) {
+        if (f == NULL || (nf != 4 && nf != 5) || !mmLinkIdIsValid(f[0], sdslen(f[0]))) {
             err = 1;
         } else {
             char *end;
@@ -2358,6 +2413,10 @@ static int mmLinkStateMerge(const char *records) {
             if (*end != '\0' || errno) err = 1;
             r->seen = strtoull(f[2], &end, 16);
             if (*end != '\0' || errno) err = 1;
+            if (nf == 5) {
+                r->cover = strtoull(f[4], &end, 16);
+                if (*end != '\0' || errno || !isxdigit((unsigned char)f[4][0])) err = 1;
+            }
             r->updated = server.unixtime;
             int ne = 0;
             sds *edges = strcmp(f[3], "-") ? sdssplitlen(f[3], sdslen(f[3]), ",", 1, &ne) : NULL;
@@ -2533,6 +2592,405 @@ static void mmLinkStateReset(void) {
     if (mm_lsdb_member_ids) sdsclear(mm_lsdb_member_ids);
 }
 
+/* Cover clocks (007 D8). The cover of an origin is the clock up to which the data of this node has all frames of the
+ * origin. A link carries cover claims of its sender: "each frame of X with a clock in (run_from, cover] that is in my data
+ * went on this link before this claim". The receiver takes a claim if its own cover of X is at least run_from. In the
+ * stream of its primary it also takes it if it synced from the same stream run (token) and run_from did not change after
+ * the sync: then its data has all frames of X of the primary.
+ * The run_from of an origin is at least the highest clock of its frames that went into the data of the sender another
+ * way: before the run (a forward link), with a loaded RDB, or while no-forward was on. The max_clock of an origin is
+ * the highest clock of its frames in the data (processed or loaded), so it is the start of a new run. */
+static struct {
+    char token[CONFIG_RUN_ID_SIZE + 24];
+    char primary_token[CONFIG_RUN_ID_SIZE + 24];
+    uint64_t own_run_from;
+    uint64_t floor;
+    int stream_broken;
+    unsigned long long accepted;
+    unsigned long long ignored;
+    unsigned long long stream_claims;
+    unsigned long long forward_claims;
+    uint64_t safe;
+    sds last_stream_claim;
+} mm_cover;
+
+static int mmCoverCanClaim(void) {
+    return server.active_replica && server.multi_master && !server.mm_restart_repair;
+}
+
+static uint64_t mmCoverOwn(void) {
+    return server.mm_restart_repair ? 0 : server.mvcc_clock;
+}
+
+static uint64_t mmCoverFloor(void) {
+    return mm_cover.floor;
+}
+
+static void mmCoverEnsureToken(void) {
+    if (mm_cover.token[0] == '\0')
+        snprintf(mm_cover.token, sizeof(mm_cover.token), "%.*s-%lld", CONFIG_RUN_ID_SIZE, server.mm_origin_id, ustime());
+}
+
+/* Frames of origin with a clock up to clock went into the data of this node without the stream or the forward links. */
+static void mmCoverRaise(sds origin, mmOriginProgress *p, uint64_t clock) {
+    if (clock > p->stream_run_from) p->stream_run_from = clock;
+    if (server.upstream_runtime == NULL) return;
+    listIter li;
+    listNode *ln;
+    listRewind(server.upstream_runtime, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        valkeyUpstreamRuntime *runtime = listNodeValue(ln);
+        dictEntry *de = runtime && runtime->mm_cover_runs ? dictFind(runtime->mm_cover_runs, origin) : NULL;
+        if (de && dictGetUnsignedIntegerVal(de) < clock) dictSetUnsignedIntegerVal(de, clock);
+    }
+}
+
+/* Frames of each origin up to its highest clock (or floor) went into the data of this node another way. */
+static void mmCoverRaiseAll(uint64_t floor) {
+    if (floor > mm_cover.own_run_from) mm_cover.own_run_from = floor;
+    dictIterator *di = dictGetIterator(server.mm_origin_progress);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        mmOriginProgress *p = dictGetVal(de);
+        mmCoverRaise(dictGetKey(de), p, p->max_clock > floor ? p->max_clock : floor);
+    }
+    dictReleaseIterator(di);
+}
+
+/* An entry of the progress goes away (a removed node, or no frame for the max age). A new entry of the origin starts
+ * at its clocks, because its frames are maybe in the data. */
+static void mmCoverForget(mmOriginProgress *p) {
+    uint64_t clock = p->max_clock > p->stream_run_from ? p->max_clock : p->stream_run_from;
+    if (clock > mm_cover.floor) mm_cover.floor = clock;
+}
+
+static void mmCoverForgetOrigin(sds origin) {
+    mmOriginProgress *p = mmOriginProgressLookup(origin, 0);
+    if (p) mmCoverForget(p);
+}
+
+/* This node processed a frame of origin with clock ts (applied or stale, not a copy). */
+static void mmCoverNoteFrame(sds origin, uint64_t ts) {
+    if (!strcasecmp(origin, server.mm_origin_id)) return;
+    mmOriginProgress *p = mmOriginProgressLookup(origin, 1);
+    p->max_clock_prev = p->max_clock;
+    if (ts > p->max_clock) p->max_clock = ts;
+}
+
+/* The frame of origin that this node processed last went on the link of runtime (sent), or not. A frame that does not go
+ * on the link ends the run of the origin on it. */
+static void mmCoverForwardNote(valkeyUpstreamRuntime *runtime, sds origin, int sent) {
+    if (!server.active_replica || !server.multi_master || !strcasecmp(origin, server.mm_origin_id)) return;
+    if (!sent) {
+        if (runtime->mm_cover_runs) dictDelete(runtime->mm_cover_runs, origin);
+        return;
+    }
+    if (runtime->mm_cover_runs == NULL) runtime->mm_cover_runs = dictCreate(&mmCoverRunDictType);
+    if (dictFind(runtime->mm_cover_runs, origin) != NULL) return;
+    mmOriginProgress *p = mmOriginProgressLookup(origin, 1);
+    dictEntry *de = dictAddRaw(runtime->mm_cover_runs, sdsdup(origin), NULL);
+    if (de) dictSetUnsignedIntegerVal(de, p->max_clock_prev > mm_cover.floor ? p->max_clock_prev : mm_cover.floor);
+}
+
+/* The frame of origin that this node processed last is relayed now (forwarded: it went to the upstreams by
+ * fanoutRReplayFrameToUpstreams()). A frame that no upstream got ends all runs of the origin. With no-forward the frame
+ * is not in the stream. */
+static void mmCoverRelayDone(sds origin, int forwarded) {
+    if (!server.active_replica || !server.multi_master) return;
+    if (server.multi_master_no_forward) mm_cover.stream_broken = 1;
+    if (forwarded || server.upstream_runtime == NULL) return;
+    listIter li;
+    listNode *ln;
+    listRewind(server.upstream_runtime, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        valkeyUpstreamRuntime *runtime = listNodeValue(ln);
+        if (runtime && runtime->mm_cover_runs) dictDelete(runtime->mm_cover_runs, origin);
+    }
+}
+
+static sds mmCoverClaimAdd(sds entries, const char *origin, uint64_t from, uint64_t cover) {
+    if (cover <= from) return entries;
+    return sdscatprintf(entries, "%s%.*s:%llu:%llu", sdslen(entries) ? "," : "", CONFIG_RUN_ID_SIZE, origin,
+                        (unsigned long long)from, (unsigned long long)cover);
+}
+
+/* The claim for the forward link of runtime: "-|<origin>:<run-from>:<cover>,...". NULL if there is nothing to claim. */
+static sds mmCoverForwardClaim(valkeyUpstreamRuntime *runtime) {
+    if (runtime->mm_cover_runs == NULL || dictSize(runtime->mm_cover_runs) == 0) return NULL;
+    sds entries = sdsempty();
+    dictIterator *di = dictGetIterator(runtime->mm_cover_runs);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        mmOriginProgress *p = mmOriginProgressLookup(dictGetKey(de), 0);
+        if (p) entries = mmCoverClaimAdd(entries, dictGetKey(de), dictGetUnsignedIntegerVal(de), p->cover);
+    }
+    dictReleaseIterator(di);
+    if (sdslen(entries) == 0) {
+        sdsfree(entries);
+        return NULL;
+    }
+    sds claim = sdscatsds(sdsnew("-|"), entries);
+    sdsfree(entries);
+    return claim;
+}
+
+/* The claim for the replication stream of this node: "<token>|<origin>:<run-from>:<cover>,...", this node included.
+ * NULL if there is nothing to claim. */
+static sds mmCoverStreamClaim(void) {
+    sds entries = mmCoverClaimAdd(sdsempty(), server.mm_origin_id, mm_cover.own_run_from, mmCoverOwn());
+    dictIterator *di = dictGetIterator(server.mm_origin_progress);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        mmOriginProgress *p = dictGetVal(de);
+        if (strcasecmp(dictGetKey(de), server.mm_origin_id)) entries = mmCoverClaimAdd(entries, dictGetKey(de), p->stream_run_from, p->cover);
+    }
+    dictReleaseIterator(di);
+    if (sdslen(entries) == 0) {
+        sdsfree(entries);
+        return NULL;
+    }
+    sds claim = sdscatprintf(sdsempty(), "%s|", mm_cover.token);
+    claim = sdscatsds(claim, entries);
+    sdsfree(entries);
+    return claim;
+}
+
+/* Put the stream claim into the replication stream (REPLCONF mm-cover), if it changed. The replicas process it after
+ * all frames that this node put into the stream before it. */
+static void mmCoverSendStreamClaim(void) {
+    if (!mmCoverCanClaim() || server.multi_master_no_forward || listLength(server.replicas) == 0) return;
+    mmCoverEnsureToken();
+    if (mm_cover.stream_broken) {
+        mmCoverRaiseAll(0);
+        mm_cover.stream_broken = 0;
+    }
+    sds claim = mmCoverStreamClaim();
+    if (claim == NULL) return;
+    if (mm_cover.last_stream_claim && !strcmp(claim, mm_cover.last_stream_claim)) {
+        sdsfree(claim);
+        return;
+    }
+    robj *argv[3];
+    argv[0] = createStringObject("REPLCONF", 8);
+    argv[1] = createStringObject("mm-cover", 8);
+    argv[2] = createStringObject(claim, sdslen(claim));
+    replicationFeedReplicasMMLocal(-1, argv, 3);
+    for (int i = 0; i < 3; i++) decrRefCount(argv[i]);
+    sdsfree(mm_cover.last_stream_claim);
+    mm_cover.last_stream_claim = claim;
+    mm_cover.stream_claims++;
+}
+
+/* REPLCONF mm-cover "<token>|<origin>:<run-from>:<cover>,...", a claim of the sender of the link (from_stream: the
+ * primary, in its replication stream). Return C_ERR if the value is not valid. */
+static int mmCoverClaimReceive(sds value, int from_stream) {
+    char *bar = strchr(value, '|');
+    if (bar == NULL || bar == value || (size_t)(bar - value) >= sizeof(mm_cover.token)) return C_ERR;
+    size_t token_len = bar - value;
+    int token_ok = from_stream && mm_cover.primary_token[0] != '\0' && strlen(mm_cover.primary_token) == token_len &&
+                   !strncmp(value, mm_cover.primary_token, token_len);
+    const char *entries = bar + 1;
+    if (!strcmp(entries, "-")) return C_OK;
+    int count = 0, ret = C_OK;
+    sds *parts = sdssplitlen(entries, strlen(entries), ",", 1, &count);
+    for (int i = 0; parts && i < count; i++) {
+        sds e = parts[i];
+        if (sdslen(e) < CONFIG_RUN_ID_SIZE + 4 || e[CONFIG_RUN_ID_SIZE] != ':' || !mmLinkIdIsValid(e, CONFIG_RUN_ID_SIZE) ||
+            !isdigit((unsigned char)e[CONFIG_RUN_ID_SIZE + 1])) {
+            ret = C_ERR;
+            break;
+        }
+        char *end;
+        errno = 0;
+        unsigned long long from = strtoull(e + CONFIG_RUN_ID_SIZE + 1, &end, 10);
+        if (*end != ':' || !isdigit((unsigned char)end[1])) {
+            ret = C_ERR;
+            break;
+        }
+        unsigned long long cover = strtoull(end + 1, &end, 10);
+        if (*end != '\0' || errno != 0) {
+            ret = C_ERR;
+            break;
+        }
+        sds origin = sdsnewlen(e, CONFIG_RUN_ID_SIZE);
+        if (strcasecmp(origin, server.mm_origin_id)) {
+            mmOriginProgress *p = mmOriginProgressLookup(origin, 1);
+            if ((token_ok && from <= p->primary_run_from) || p->cover >= from) {
+                if (cover > p->cover) {
+                    p->cover = cover;
+                    p->updated = server.unixtime;
+                }
+                mm_cover.accepted++;
+            } else {
+                mm_cover.ignored++;
+            }
+        }
+        sdsfree(origin);
+    }
+    if (parts) sdsfreesplitres(parts, count);
+    return ret;
+}
+
+/* Lowest cover of this node over the members of the LSDB, this node included. 0 if it is not known. */
+static uint64_t mmCoverOwnMin(void) {
+    if (!mmCoverCanClaim() || mm_lsdb_member_ids == NULL || mm_lsdb_members == 0) return 0;
+    uint64_t min = mmCoverOwn();
+    const char *id = mm_lsdb_member_ids;
+    while (strlen(id) >= CONFIG_RUN_ID_SIZE + 1) {
+        if (strncasecmp(id, server.mm_origin_id, CONFIG_RUN_ID_SIZE)) {
+            sds origin = sdsnewlen(id, CONFIG_RUN_ID_SIZE);
+            mmOriginProgress *p = mmOriginProgressLookup(origin, 0);
+            sdsfree(origin);
+            if (p == NULL) return 0;
+            if (p->cover < min) min = p->cover;
+        }
+        id += CONFIG_RUN_ID_SIZE + 1;
+    }
+    return min;
+}
+
+/* Clock up to which each node has all frames of each origin, also outside a closed mesh (GC by progress, 007 D8):
+ * the lowest cover minimum of the members. 0 if:
+ * - the LSDB is not stable, or a known node is not a member (it is down: it can bring old data back)
+ * - an upstream does not send link state or cover claims (an older version)
+ * - an origin with progress is not a member, or has a gap */
+static uint64_t mmCoverSafeClock(void) {
+    if (!mmCoverCanClaim() || mm_lsdb == NULL || !mm_lsdb_stable || mm_lsdb_member_ids == NULL) return 0;
+    if (dictSize(mm_lsdb) != (unsigned long)mm_lsdb_members) return 0;
+    if (server.upstream_runtime) {
+        listIter li;
+        listNode *ln;
+        listRewind(server.upstream_runtime, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            valkeyUpstreamRuntime *runtime = listNodeValue(ln);
+            if (runtime && (runtime->mm_links_unsupported || runtime->mm_cover_unsupported)) return 0;
+        }
+    }
+    int ok = 1;
+    dictIterator *di = dictGetIterator(server.mm_origin_progress);
+    dictEntry *de;
+    while (ok && (de = dictNext(di)) != NULL) {
+        mmOriginProgress *p = dictGetVal(de);
+        char needle[CONFIG_RUN_ID_SIZE + 2];
+        snprintf(needle, sizeof(needle), "%.*s,", CONFIG_RUN_ID_SIZE, (char *)dictGetKey(de));
+        if (p->gap || strstr(mm_lsdb_member_ids, needle) == NULL) ok = 0;
+    }
+    dictReleaseIterator(di);
+    if (!ok) return 0;
+    uint64_t safe = mmCoverOwnMin();
+    di = dictGetIterator(mm_lsdb);
+    while (safe && (de = dictNext(di)) != NULL) {
+        mmLinkRecord *r = dictGetVal(de);
+        if (!strcasecmp(dictGetKey(de), server.mm_origin_id)) continue;
+        if (r->cover < safe) safe = r->cover;
+    }
+    dictReleaseIterator(di);
+    return safe;
+}
+
+/* The mm-cover AUX value: "<token>|<primary-token>|<entries>" ("-" for an empty part). Entries, this node included:
+ * "<origin>:<cover>:<max-clock>:<stream-run-from>:<primary-run-from>" joined with ",". */
+sds replicationMMCoverAux(void) {
+    mmCoverEnsureToken();
+    sds out = sdscatprintf(sdsempty(), "%s|%s|%.*s:%llu:%llu:%llu:0", mm_cover.token,
+                           mm_cover.primary_token[0] ? mm_cover.primary_token : "-", CONFIG_RUN_ID_SIZE, server.mm_origin_id,
+                           (unsigned long long)mmCoverOwn(), (unsigned long long)server.mvcc_clock,
+                           (unsigned long long)mm_cover.own_run_from);
+    dictIterator *di = dictGetIterator(server.mm_origin_progress);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        mmOriginProgress *p = dictGetVal(de);
+        if (!strcasecmp(dictGetKey(de), server.mm_origin_id)) continue;
+        out = sdscatprintf(out, ",%.*s:%llu:%llu:%llu:%llu", CONFIG_RUN_ID_SIZE, (char *)dictGetKey(de), (unsigned long long)p->cover,
+                           (unsigned long long)p->max_clock, (unsigned long long)p->stream_run_from,
+                           (unsigned long long)p->primary_run_from);
+    }
+    dictReleaseIterator(di);
+    return out;
+}
+
+/* Parse one AUX entry into its 4 values. Return 0 if it is not valid. */
+static int mmCoverAuxEntry(sds e, unsigned long long v[4]) {
+    if (sdslen(e) < CONFIG_RUN_ID_SIZE + 2 || e[CONFIG_RUN_ID_SIZE] != ':' || !mmLinkIdIsValid(e, CONFIG_RUN_ID_SIZE)) return 0;
+    const char *ptr = e + CONFIG_RUN_ID_SIZE + 1;
+    for (int k = 0; k < 4; k++) {
+        if (!isdigit((unsigned char)*ptr)) return 0;
+        char *end;
+        errno = 0;
+        v[k] = strtoull(ptr, &end, 10);
+        if (errno != 0 || *end != (k == 3 ? '\0' : ':')) return 0;
+        ptr = end + 1;
+    }
+    return 1;
+}
+
+/* Take the covers of a loaded RDB (only with multi-master):
+ * - from_primary: a full sync from the primary (a merge, so each origin keeps the higher cover). The frames of the RDB
+ *   did not go into the stream and on the forward links of this node: their clocks raise the runs. The run of the
+ *   primary at the sync (token and run_from of each origin) is kept for the stream claims of the primary.
+ * - else: the RDB of this node at startup (replace). The values of the RDB come back, and the stream run continues.
+ * An RDB of a multi-master node without mm-cover (an older version) raises all runs to its clock. */
+void replicationMMCoverLoad(const rdbSaveInfo *rsi, int from_primary, int replace) {
+    if (rsi == NULL || server.mm_origin_progress == NULL || !server.active_replica || !server.multi_master) return;
+    dictIterator *di = dictGetIterator(server.mm_origin_progress);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        mmOriginProgress *p = dictGetVal(de);
+        if (replace) p->cover = 0;
+        if (from_primary) p->primary_run_from = 0;
+    }
+    dictReleaseIterator(di);
+    if (from_primary) mm_cover.primary_token[0] = '\0';
+    int nparts = 0;
+    sds *parts = rsi->mm_cover_aux ? sdssplitlen(rsi->mm_cover_aux, sdslen(rsi->mm_cover_aux), "|", 1, &nparts) : NULL;
+    if (parts == NULL || nparts != 3) {
+        if (rsi->mm_origin_id[0] != '\0') {
+            uint64_t floor = rsi->mvcc_clock > server.mvcc_clock ? rsi->mvcc_clock : server.mvcc_clock;
+            if (floor > mm_cover.floor) mm_cover.floor = floor;
+            mmCoverRaiseAll(floor);
+        }
+        if (parts) sdsfreesplitres(parts, nparts);
+        return;
+    }
+    sds token = from_primary ? parts[0] : parts[1];
+    if (strcmp(token, "-") && sdslen(token) < sizeof(mm_cover.primary_token)) memcpy(mm_cover.primary_token, token, sdslen(token) + 1);
+    if (!from_primary && strcmp(parts[0], "-") && sdslen(parts[0]) < sizeof(mm_cover.token))
+        memcpy(mm_cover.token, parts[0], sdslen(parts[0]) + 1);
+    int count = 0;
+    sds *entries = sdssplitlen(parts[2], sdslen(parts[2]), ",", 1, &count);
+    for (int i = 0; entries && i < count; i++) {
+        unsigned long long v[4];
+        if (!mmCoverAuxEntry(entries[i], v)) continue;
+        sds origin = sdsnewlen(entries[i], CONFIG_RUN_ID_SIZE);
+        if (!strcasecmp(origin, server.mm_origin_id)) {
+            if (!from_primary) mm_cover.own_run_from = v[2];
+        } else {
+            mmOriginProgress *p = mmOriginProgressLookup(origin, 1);
+            if (replace || v[0] > p->cover) p->cover = v[0];
+            if (v[1] > p->max_clock) p->max_clock = v[1];
+            if (from_primary) {
+                p->primary_run_from = v[2];
+                mmCoverRaise(origin, p, v[1]);
+            } else {
+                p->stream_run_from = v[2];
+                p->primary_run_from = v[3];
+            }
+        }
+        sdsfree(origin);
+    }
+    if (entries) sdsfreesplitres(entries, count);
+    sdsfreesplitres(parts, nparts);
+}
+
+sds replicationMMCoverInfo(sds info) {
+    return sdscatprintf(info,
+                        "mm_cover_safe_clock:%llu\r\nmm_cover_min:%llu\r\nmm_cover_claims_accepted:%llu\r\nmm_cover_claims_ignored:%llu\r\n"
+                        "mm_cover_stream_claims:%llu\r\nmm_cover_forward_claims:%llu\r\nmm_cover_token:%s\r\nmm_cover_primary_token:%s\r\n",
+                        (unsigned long long)mm_cover.safe, (unsigned long long)mmCoverOwnMin(), mm_cover.accepted, mm_cover.ignored,
+                        mm_cover.stream_claims, mm_cover.forward_claims, mm_cover.token[0] ? mm_cover.token : "-",
+                        mm_cover.primary_token[0] ? mm_cover.primary_token : "-");
+}
+
 static int upstreamRuntimeHasUnsentFrames(valkeyUpstreamRuntime *runtime) {
     if (runtime->replay_pending_frames == NULL || listLength(runtime->replay_pending_frames) == 0) return 0;
     rreplayPendingFrame *last = listNodeValue(listLast(runtime->replay_pending_frames));
@@ -2569,6 +3027,14 @@ static void upstreamRuntimeSendClockHeartbeats(void) {
         size_t lens[] = {8, 8, (size_t)value_len};
         queueUpstreamForwardCommand(runtime->link_client, 3, argv, lens);
         runtime->mm_clock_sent++;
+        sds claim = !runtime->mm_cover_unsupported && mmCoverCanClaim() ? mmCoverForwardClaim(runtime) : NULL;
+        if (claim) {
+            const char *cargv[] = {"REPLCONF", "mm-cover", claim};
+            size_t clens[] = {8, 8, sdslen(claim)};
+            queueUpstreamForwardCommand(runtime->link_client, 3, cargv, clens);
+            mm_cover.forward_claims++;
+            sdsfree(claim);
+        }
         if (runtime->mm_digest_unsupported) continue;
         if (digest_len < 0) {
             digest_len = snprintf(digest, sizeof(digest), "%016llx:%016llx:%d", (unsigned long long)mmAppliedDigest(),
@@ -2604,7 +3070,10 @@ static void mmOriginProgressCron(void) {
     dictEntry *de;
     while ((de = dictNext(di)) != NULL) {
         mmOriginProgress *p = dictGetVal(de);
-        if (server.unixtime - p->updated > server.mvcc_tombstone_max_age) dictDelete(server.mm_origin_progress, dictGetKey(de));
+        if (server.unixtime - p->updated > server.mvcc_tombstone_max_age) {
+            mmCoverForget(p);
+            dictDelete(server.mm_origin_progress, dictGetKey(de));
+        }
     }
     dictReleaseIterator(di);
 }
@@ -2806,8 +3275,9 @@ sds replicationMMOriginProgressInfo(sds info) {
     while ((de = dictNext(di)) != NULL) {
         mmOriginProgress *p = dictGetVal(de);
         info = sdscatprintf(info,
-                            "mm_origin_%d:id=%s,direct=%d,heartbeat=%d,gap=%d,boot=%llu,replay_id=%llu,clock=%llu,peer_min=%llu,peer_members=%llx,peer_closed=%d,age=%lld,digest=%s\r\n",
+                            "mm_origin_%d:id=%s,direct=%d,heartbeat=%d,gap=%d,boot=%llu,replay_id=%llu,clock=%llu,cover=%llu,max_clock=%llu,peer_min=%llu,peer_members=%llx,peer_closed=%d,age=%lld,digest=%s\r\n",
                             n++, (char *)dictGetKey(de), p->direct, p->heartbeat, p->gap, p->boot, p->replay_id, (unsigned long long)p->clock,
+                            (unsigned long long)p->cover, (unsigned long long)p->max_clock,
                             (unsigned long long)p->peer_min, (unsigned long long)p->peer_members, p->peer_closed,
                             (long long)(server.unixtime - p->updated), mmDigestStateName(p->digest_state));
     }
@@ -3757,7 +4227,8 @@ static unsigned long mvccGcScanStep(dict *d, unsigned long cursor, dictScanFunct
  * - the element entry of a key with an older key clock: each frame that can arrive is newer than all its clocks
  * - the element clocks of a key: the reset clock gets the newest removed clock, so older element writes are still rejected
  * The cutoff is the higher of:
- * - the progress clock (mmOriginProgressSafeClock()): no frame with an older clock can arrive, so this is always safe
+ * - the progress clock (mmOriginProgressSafeClock() in a closed mesh, mmCoverSafeClock() in each topology): no frame with an
+ *   older clock can arrive, so this is always safe
  * - now - mvcc-tombstone-max-age: a frame that arrives later than this age after its write can change data that a newer write deleted */
 void replicationMVCCTombstoneCron(void) {
     if (!server.active_replica || !server.multi_master) {
@@ -3770,6 +4241,8 @@ void replicationMVCCTombstoneCron(void) {
     if (server.mvcc_tombstone_max_age > 0 && server.mvcc_tombstone_max_age < now / 1000000)
         cutoff = (uint64_t)(now - server.mvcc_tombstone_max_age * 1000000);
     server.mvcc_gc_progress_clock = mmOriginProgressSafeClock();
+    mm_cover.safe = mmCoverSafeClock();
+    if (mm_cover.safe > server.mvcc_gc_progress_clock) server.mvcc_gc_progress_clock = mm_cover.safe;
     if (server.mvcc_gc_progress_clock > cutoff) cutoff = server.mvcc_gc_progress_clock;
     if (cutoff == 0) return;
     if (server.mvcc_key_clock)
@@ -5526,10 +5999,13 @@ static int fanoutRReplayFrameToUpstreams(const sds frame, unsigned long long rep
         while ((ln = listNext(&li)) != NULL) {
             valkeyUpstreamRuntime *runtime = listNodeValue(ln);
             if (runtime == NULL) continue;
-            if (exclude != NULL && runtime->link_client == exclude) continue;
-            if (runtime->replay_fullsync_required) continue;
+            if ((exclude != NULL && runtime->link_client == exclude) || runtime->replay_fullsync_required) {
+                if (relay_origin) mmCoverForwardNote(runtime, relay_origin, 0);
+                continue;
+            }
             if (relay_origin && !mmLinkStateRelays(relay_origin, runtime->peer_origin_id)) {
                 server.rreplay_relay_tree_skipped++;
+                mmCoverForwardNote(runtime, relay_origin, 0);
                 continue;
             }
 
@@ -5537,6 +6013,11 @@ static int fanoutRReplayFrameToUpstreams(const sds frame, unsigned long long rep
             if (queue_if_disconnected && replay_id > 0) {
                 queued_entry = upstreamRuntimeQueueReplayFrame(runtime, replay_id, frame);
             }
+            int link_up = runtime->link_client && runtime->link_client->conn &&
+                          connGetState(runtime->link_client->conn) == CONN_STATE_CONNECTED;
+            if (relay_origin)
+                mmCoverForwardNote(runtime, relay_origin,
+                                   queued_entry != NULL || (link_up && (!queue_if_disconnected || !upstreamRuntimeSupportsReplayQueue(runtime))));
 
             if (runtime->link_client && runtime->link_client->conn &&
                 connGetState(runtime->link_client->conn) == CONN_STATE_CONNECTED) {
@@ -6589,6 +7070,23 @@ void replconfCommand(client *c) {
             }
             addReplyStatusFormat(c, "MMORIGIN %s", server.mm_origin_id);
             return;
+        } else if (!strcasecmp(objectGetVal(c->argv[j]), "mm-cover")) {
+            if (c->flag.primary) {
+                c->flag.skip_repl_stream_propagation = 1;
+                if (server.active_replica && server.multi_master) mmCoverClaimReceive(objectGetVal(c->argv[j + 1]), 1);
+                return;
+            }
+            if (!server.active_replica || !server.multi_master || !clientIsRReplayPeerLink(c) ||
+                c->repl_data->replica_uuid == NULL) {
+                addReplyError(c, "REPLCONF mm-cover is valid only on a multi-master peer link or in the replication stream");
+                return;
+            }
+            if (mmCoverClaimReceive(objectGetVal(c->argv[j + 1]), 0) != C_OK) {
+                addReplyError(c, "Invalid REPLCONF mm-cover value");
+                return;
+            }
+            addReply(c, shared.ok);
+            return;
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "mm-boot")) {
             if (!server.active_replica || !server.multi_master || !clientIsRReplayPeerLink(c) ||
                 c->repl_data->replica_uuid == NULL) {
@@ -7074,6 +7572,7 @@ void rreplayCommand(client *c) {
     int from_peer_link = clientIsRReplayPeerLink(c);
     valkeyUpstreamRuntime *peer_runtime = from_peer_link ? findUpstreamRuntimeByLinkClient(c) : NULL;
     int should_ack_peer_sender = from_peer_link;
+    int forwarded = 0;
     if (!from_primary_link && !from_replica_link && !from_peer_link) {
         addReplyError(c, "RREPLAY is only accepted from replication or peer-forward links");
         return;
@@ -7160,7 +7659,10 @@ void rreplayCommand(client *c) {
             freeClientAsync(c);
             return;
         }
-        if (server.active_replica && server.multi_master) mmAppliedNote(origin_uuid, replay_id);
+        if (server.active_replica && server.multi_master) {
+            mmAppliedNote(origin_uuid, replay_id);
+            mmCoverNoteFrame(origin_uuid, mvcc_ts);
+        }
         if (result == RREPLAY_APPLY_STALE && rreplayStaleFrameStops(c, from_primary_link, should_ack_peer_sender, origin_uuid, replay_id_ll))
             return;
         goto relay;
@@ -7201,20 +7703,28 @@ void rreplayCommand(client *c) {
         freeClientAsync(c);
         return;
     }
-    if (server.active_replica && server.multi_master) mmAppliedNote(origin_uuid, replay_id);
+    if (server.active_replica && server.multi_master) {
+        mmAppliedNote(origin_uuid, replay_id);
+        mmCoverNoteFrame(origin_uuid, mvcc_ts);
+    }
     if (result == RREPLAY_APPLY_STALE && rreplayStaleFrameStops(c, from_primary_link, should_ack_peer_sender, origin_uuid, replay_id_ll))
         return;
 
 relay:
-    if (from_primary_link && !server.multi_master_no_forward && mm_lsdb_stable && !mmOriginProgressMeshIsClosed())
+    if (from_primary_link && !server.multi_master_no_forward && mm_lsdb_stable && !mmOriginProgressMeshIsClosed()) {
         forwardRawRReplayFrameToUpstreams(c->argv, c->argc, c);
+        forwarded = 1;
+    }
     if (!server.multi_master_no_forward && (from_replica_link || from_peer_link)) {
         replicationFeedReplicas(-1, c->argv, c->argc);
-        if (mmOriginProgressMeshIsClosed())
+        if (mmOriginProgressMeshIsClosed()) {
             server.rreplay_relay_skipped++;
-        else
+        } else {
             forwardRawRReplayFrameToUpstreams(c->argv, c->argc, c);
+            forwarded = 1;
+        }
     }
+    mmCoverRelayDone(origin_uuid, forwarded);
 
     if (should_ack_peer_sender) rreplayAckPeer(c, origin_uuid, replay_id_ll);
 
@@ -8092,6 +8602,7 @@ void replicaAfterLoadPrimaryRDB(connection *conn, rdbSaveInfo *rsi) {
         replicationMergeRdbMVCCState(rsi);
     else
         replicationApplyRdbMVCCState(rsi);
+    replicationMMCoverLoad(rsi, 1, 0);
     replicationApplyRdbRReplaySeen(rsi);
 
     /* Final setup of the connected replica <- primary link */
@@ -11180,6 +11691,7 @@ void replicationCron(void) {
     mmOriginProgressCron();
     mmRepairCron();
     upstreamRuntimeSendClockHeartbeats();
+    mmCoverSendStreamClaim();
 
     /* Non blocking connection timeout? */
     if (server.primary_host && (server.repl_state == REPL_STATE_CONNECTING || replicaIsInHandshakeState()) &&

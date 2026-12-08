@@ -1647,6 +1647,8 @@ typedef struct valkeyUpstreamRuntime {
     int mm_digest_unsupported;        /* 1 if this upstream replied with an error to REPLCONF mm-digest. Reset on each new link. */
     int mm_links_unsupported;         /* 1 if this upstream replied with an error to REPLCONF mm-links. Reset on each new link. */
     int mm_boot_unsupported;          /* 1 if this upstream replied with an error to REPLCONF mm-boot. Reset on each new link. */
+    int mm_cover_unsupported;         /* 1 if this upstream replied with an error to REPLCONF mm-cover. Reset on each new link. */
+    dict *mm_cover_runs;              /* Relay runs on this link: origin -> the highest clock of a frame of the origin before the run. */
     unsigned long long mm_links_sent_changes; /* LSDB change count of the last records sent on this link. */
     uint64_t mm_links_peer_digest;    /* LSDB digest of the last +MMLINKS reply. */
     int mm_links_peer_known;          /* 1 if mm_links_peer_digest is set on this link. */
@@ -1690,6 +1692,7 @@ typedef struct rdbSaveInfo {
     char mm_own_replid[CONFIG_RUN_ID_SIZE + 1]; /* mm-own-replid AUX value: the replication ID, if it was this node's own ID (MM). */
     char mm_shutdown_save[CONFIG_RUN_ID_SIZE + 1]; /* mm-shutdown-save AUX value: the origin ID, if the file is the last save before a shutdown (MM). */
     sds mm_applied_aux;                   /* mm-applied AUX value: "<origin>:<replay-id>,...". */
+    sds mm_cover_aux;                     /* mm-cover AUX value: "<token>|<primary-token>|<origin>:<cover>:<max-clock>,...". */
 } rdbSaveInfo;
 
 #define MVCC_CLOCK_AHEAD_WARN_US 1000000
@@ -3296,6 +3299,9 @@ void replicationFeedStreamFromPrimaryStream(char *buf, size_t buflen);
 void replicationDetachUpstreamRuntimeClient(client *c);
 sds replicationMMOriginProgressInfo(sds info);
 sds replicationMMLinkStateInfo(sds info);
+sds replicationMMCoverInfo(sds info);
+sds replicationMMCoverAux(void);
+void replicationMMCoverLoad(const rdbSaveInfo *rsi, int from_primary, int replace);
 void replicationMMOwnReplidAfterLoad(const rdbSaveInfo *rsi, int rsi_is_valid);
 void replicationMMStartupRepair(void);
 void replicationMMOwnReplidConfigChanged(void);

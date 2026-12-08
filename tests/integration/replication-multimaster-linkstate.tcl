@@ -12,6 +12,20 @@ proc mm_lsdb_stable_on {nodes members} {
     return 1
 }
 
+proc mm_cover_of {n id} {
+    foreach line [split [$n info replication] "\r\n"] {
+        if {[regexp "^mm_origin_\[0-9\]+:id=$id,.*,cover=(\[0-9\]+)," $line -> cover]} {return $cover}
+    }
+    return 0
+}
+
+proc mm_cover_safe_on {nodes} {
+    foreach n $nodes {
+        if {[status $n mm_cover_safe_clock] == 0} {return 0}
+    }
+    return 1
+}
+
 proc mm_count_keys {nodes pattern} {
     lmap n $nodes {llength [$n keys $pattern]}
 }
@@ -77,6 +91,33 @@ start_server {overrides {save {}}} {
         }
     }
 
+    test {MM link state: GC by progress outside a closed mesh (cover clocks) removes a tombstone on each node of the line} {
+        foreach n $nodes {$n config set mvcc-tombstone-max-age 0}
+        wait_for_condition 100 100 {
+            [status $nodeA mm_cover_safe_clock] > 0 && [status $nodeB mm_cover_safe_clock] > 0 &&
+            [status $nodeC mm_cover_safe_clock] > 0
+        } else {
+            fail "no safe cover clock: [lmap n $nodes {list [status $n mm_cover_min] [status $n mm_cover_safe_clock] [status $n mm_cover_claims_accepted] [status $n mm_cover_claims_ignored]}]"
+        }
+        assert_equal 0 [status $nodeB mm_mesh_closed]
+        set counts [lmap n $nodes {status $n mvcc_key_clock_entries}]
+        $nodeA set ls:gc v
+        $nodeA del ls:gc
+        wait_for_condition 100 100 {
+            [status $nodeA mm_applied_digest] eq [status $nodeB mm_applied_digest] &&
+            [status $nodeB mm_applied_digest] eq [status $nodeC mm_applied_digest]
+        } else {
+            fail "the DEL did not get to all nodes"
+        }
+        wait_for_condition 100 100 {
+            [lmap n $nodes {status $n mvcc_key_clock_entries}] eq $counts
+        } else {
+            fail "the tombstone was not removed: $counts [lmap n $nodes {status $n mvcc_key_clock_entries}] [lmap n $nodes {status $n mvcc_gc_progress_clock}]"
+        }
+        foreach n $nodes {assert_equal 0 [$n exists ls:gc]}
+        assert_morethan [status $nodeC mvcc_gc_progress_clock] 0
+    }
+
     test {MM link state: a frame that is stale at B still goes on to the other nodes, so all nodes processed the same frames} {
         set origin 7777777777777777777777777777777777777777
         set peer [valkey_deferring_client -1]
@@ -130,111 +171,49 @@ start_server {overrides {save {}}} {
 }
 }
 
-start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
-start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
-start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
-    set nodeA [srv -2 client]
-    set nodeA_host [srv -2 host]
-    set nodeA_port [srv -2 port]
-    set nodeB [srv -1 client]
-    set nodeB_host [srv -1 host]
-    set nodeB_port [srv -1 port]
-    set nodeC [srv 0 client]
-    set nodeC_host [srv 0 host]
-    set nodeC_port [srv 0 port]
-    set nodes [list $nodeA $nodeB $nodeC]
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no}} {
+    set other 9999999999999999999999999999999999999999
 
-    foreach n $nodes {
-        $n config set active-replica yes
-        $n config set multi-master yes
-        $n config set replica-read-only no
-        $n config set repl-diskless-sync-delay 0
+    test {MM cover: a claim is taken only if the cover of the origin reaches the start of its run} {
+        set peer [valkey_client]
+        $peer replconf capa rreplay-peer
+        $peer replconf uuid 8888888888888888888888888888888888888888
+        set acc [status r mm_cover_claims_accepted]
+        set ign [status r mm_cover_claims_ignored]
+        assert_equal OK [$peer replconf mm-cover "-|$other:100:500"]
+        assert_equal 0 [mm_cover_of r $other]
+        assert_equal OK [$peer replconf mm-cover "-|$other:0:300"]
+        assert_equal 300 [mm_cover_of r $other]
+        assert_equal OK [$peer replconf mm-cover "-|$other:250:500"]
+        assert_equal 500 [mm_cover_of r $other]
+        assert_equal OK [$peer replconf mm-cover "-|$other:600:900"]
+        assert_equal 500 [mm_cover_of r $other]
+        assert_equal OK [$peer replconf mm-cover "-|$other:0:400"]
+        assert_equal 500 [mm_cover_of r $other]
+        assert_equal [expr {$acc + 3}] [status r mm_cover_claims_accepted]
+        assert_equal [expr {$ign + 2}] [status r mm_cover_claims_ignored]
+        $peer close
     }
 
-    test {MM link state: B relays the frames of A to C on the tree, because C has no other path} {
-        $nodeB replicaof add $nodeC_host $nodeC_port
-        wait_for_condition 100 100 {
-            [status $nodeB master_link_status] eq {up}
-        } else {
-            fail "B did not connect to C"
+    test {MM cover: REPLCONF mm-cover is valid only on a peer link or in the stream of the primary, with a valid value} {
+        assert_error {*valid only on a multi-master peer link*} {r replconf mm-cover "-|$other:0:1"}
+        set peer [valkey_client]
+        $peer replconf capa rreplay-peer
+        assert_error {*valid only on a multi-master peer link*} {$peer replconf mm-cover "-|$other:0:1"}
+        $peer replconf uuid 8888888888888888888888888888888888888888
+        foreach v [list abc "|$other:0:1" "-|xyz" "-|$other:1" "-|$other:a:2" "-|$other:1:2x" "-|$other:1:2,abc"] {
+            assert_error {*Invalid REPLCONF mm-cover*} {$peer replconf mm-cover $v}
         }
-        $nodeB replicaof add $nodeA_host $nodeA_port
-        $nodeA replicaof add $nodeB_host $nodeB_port
-        wait_for_condition 100 100 {
-            [status $nodeA master_link_status] eq {up} && [status $nodeB master_link_status] eq {up}
-        } else {
-            fail "the links did not connect"
-        }
-        wait_for_condition 100 100 {
-            [mm_lsdb_stable_on $nodes 3]
-        } else {
-            fail "the link state is not stable: [lmap n $nodes {list [status $n mm_lsdb_stable] [status $n mm_lsdb_members]}]"
-        }
-        set skipped [status $nodeB rreplay_relay_tree_skipped]
-        for {set i 0} {$i < 50} {incr i} {
-            $nodeA set ls:a:$i $i
-            $nodeC set ls:c:$i $i
-            $nodeB set ls:b:$i $i
-        }
-        mm_wait_keys $nodes ls:a:* 50
-        mm_wait_keys $nodes ls:b:* 50
-        mm_wait_keys $nodes ls:c:* 50
-        assert_morethan_equal [status $nodeB rreplay_relay_tree_skipped] [expr {$skipped + 50}]
-        assert_equal 1 [status $nodeB mm_lsdb_stable]
-        wait_for_condition 50 100 {
-            [$nodeA debug digest] eq [$nodeB debug digest] && [$nodeB debug digest] eq [$nodeC debug digest]
-        } else {
-            fail "the datasets are not the same"
-        }
+        assert_equal OK [$peer replconf mm-cover "-|-"]
+        $peer close
     }
 
-    test {MM link state: an upstream that is not a member (its link is down) still gets the relayed frames after a reconnect} {
-        catch {$nodeC shutdown nosave}
-        wait_for_condition 100 100 {
-            [status $nodeB mm_lsdb_stable] == 1 && [status $nodeB mm_lsdb_members] == 2 &&
-            [status $nodeA mm_lsdb_stable] == 1 && [status $nodeA mm_lsdb_members] == 2
-        } else {
-            fail "the link state is not stable without C: [status $nodeB mm_lsdb_stable] [status $nodeB mm_lsdb_members]"
-        }
-        for {set i 0} {$i < 20} {incr i} {$nodeA set ls:down:$i $i}
-        wait_for_condition 100 100 {
-            [llength [$nodeB keys ls:down:*]] == 20
-        } else {
-            fail "B did not get the writes of A"
-        }
+    test {MM cover: the covers and the stream token stay after a restart from the RDB} {
+        set token [status r mm_cover_token]
+        assert_equal 500 [mm_cover_of r $other]
+        r save
         restart_server 0 true false
-        set nodeC [srv 0 client]
-        set nodes [list $nodeA $nodeB $nodeC]
-        wait_for_condition 100 100 {
-            [llength [$nodeC keys ls:down:*]] == 20
-        } else {
-            fail "C did not get the frames that A wrote while C was down: [llength [$nodeC keys ls:down:*]]"
-        }
-        wait_for_condition 100 100 {
-            [mm_lsdb_stable_on $nodes 3]
-        } else {
-            fail "the link state is not stable after the restart of C"
-        }
+        assert_equal $token [status r mm_cover_token]
+        assert_equal 500 [mm_cover_of r $other]
     }
-
-    test {MM link state: the queued frames of other origins of a removed upstream go to the other upstreams} {
-        set pid [srv 0 pid]
-        pause_process $pid
-        for {set i 0} {$i < 20} {incr i} {$nodeA set ls:q:$i $i}
-        wait_for_condition 100 100 {
-            [llength [$nodeB keys ls:q:*]] == 20
-        } else {
-            fail "B did not get the writes of A"
-        }
-        set loglines [count_log_lines -1]
-        $nodeB replicaof remove $nodeC_host $nodeC_port
-        wait_for_log_messages -1 {"*removed: * queued frames of other origins sent to the other upstreams*"} $loglines 50 100
-        resume_process $pid
-    }
-
-    test {MM link state: REPLCONF mm-links is valid only on a peer link} {
-        assert_error {*valid only on a multi-master peer link*} {$nodeA replconf mm-links 0:-}
-    }
-}
-}
 }

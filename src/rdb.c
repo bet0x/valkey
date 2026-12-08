@@ -1413,6 +1413,8 @@ void rdbFreeSaveInfo(rdbSaveInfo *rsi) {
     rsi->mvcc_flush_aux = NULL;
     sdsfree(rsi->mm_applied_aux);
     rsi->mm_applied_aux = NULL;
+    sdsfree(rsi->mm_cover_aux);
+    rsi->mm_cover_aux = NULL;
     if (rsi->mvcc_elems_aux) {
         listSetFreeMethod(rsi->mvcc_elems_aux, sdsfreeVoid);
         listRelease(rsi->mvcc_elems_aux);
@@ -1644,6 +1646,10 @@ int rdbSaveInfoAuxFields(rio *rdb, int rdbflags, rdbSaveInfo *rsi) {
                 sdsfree(applied);
                 if (ret == -1) return -1;
             }
+            sds cover = replicationMMCoverAux();
+            int cover_ret = rdbSaveAuxField(rdb, "mm-cover", 8, cover, sdslen(cover));
+            sdsfree(cover);
+            if (cover_ret == -1) return -1;
             if (server.mm_own_replid && rdbSaveAuxFieldStrStr(rdb, "mm-own-replid", server.replid) == -1) return -1;
             if ((rdbflags & RDBFLAGS_SHUTDOWN) && server.mm_restart_repair == 0 &&
                 rdbSaveAuxFieldStrStr(rdb, "mm-shutdown-save", server.mm_origin_id) == -1) return -1;
@@ -3681,6 +3687,11 @@ int rdbLoadRioWithLoadingCtx(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadin
                 if (rsi) {
                     sdsfree(rsi->mm_applied_aux);
                     rsi->mm_applied_aux = sdsdup(objectGetVal(auxval));
+                }
+            } else if (!strcasecmp(objectGetVal(auxkey), "mm-cover")) {
+                if (rsi) {
+                    sdsfree(rsi->mm_cover_aux);
+                    rsi->mm_cover_aux = sdsdup(objectGetVal(auxval));
                 }
             } else if (!strcasecmp(objectGetVal(auxkey), "mm-replay-seq")) {
                 if (rsi) rsi->rreplay_seq = strtoull(objectGetVal(auxval), NULL, 10);
