@@ -8,9 +8,17 @@ This setup is for validation/testing, not a production rollout guide.
 
 Implemented behavior in this branch includes:
 1. Multi-master replication with RW peers (`active-replica yes` + `multi-master yes`).
-2. `RREPLAY` forwarding with anti-loop and dedupe behavior.
-3. MVCC/LWW conflict handling.
-4. Runtime observability and replay counters in `INFO replication`.
+2. `RREPLAY` frames with a hybrid logical clock. Each frame has the origin node and a sequence number. Each node keeps
+   the progress of each origin, so a frame is applied one time only, also after a relay through other nodes.
+3. Last-writer-wins (LWW) conflict handling for each key, and for each element of a hash, set or sorted set.
+   FLUSHDB and FLUSHALL also use LWW.
+4. A queue of frames without ACK for each upstream. The node sends the queued frames again after a link outage.
+5. A full sync between two nodes merges the data with LWW. It does not remove the local data.
+6. A convergence check: the nodes compare digests of their LWW clocks (`mm-divergence-confirm-time`,
+   `mm-divergence-repair`).
+7. Runtime observability and replay counters in `INFO replication`.
+
+Standalone mode only. Cluster mode is not supported.
 
 ## 2) Build is required
 
@@ -55,6 +63,20 @@ replica-read-only no
 active-replica yes
 multi-master yes
 multi-master-no-forward no
+```
+
+Optional settings (the values are the defaults, see `valkey.conf` "Multi-master"):
+
+```conf
+# Frames without ACK that a node keeps for each upstream. When the queue of the primary is full, writes get MMQUEUEFULL.
+rreplay-pending-max-entries 50000
+# Age in seconds after which the clock of a deleted key is removed. Set it higher than the longest link outage.
+mvcc-tombstone-max-age 86400
+# Convergence check.
+mm-divergence-confirm-time 10
+mm-divergence-repair no
+# Set a different ID on each node if the node uses only AOF, or if it starts from a copy of the RDB file of another node.
+# multi-master-origin-id ""
 ```
 
 ### Master B (`/tmp/valkey-mm/b/valkey.conf`)
@@ -138,7 +160,8 @@ valkey-server /tmp/valkey-mm/r3/valkey.conf
 
 ## 6) Wire replication
 
-Connect masters as full mesh peers:
+Connect masters as full mesh peers. In a closed mesh (each node adds each other node), the nodes do not relay frames,
+and they remove the clocks of deleted keys when all nodes applied the delete (`mm_mesh_closed:1`):
 
 ```bash
 valkey-cli -p 6379 REPLICAOF ADD 127.0.0.1 6380
@@ -178,6 +201,9 @@ Expected fields (among others):
 - `upstream_runtime_replay_rx_frames`
 - `upstream_runtime_replay_ack_frames`
 - `upstream_runtime_replay_backlog`
+- `master_<n>:host=...,port=...,state=...`: one line for each upstream
+- `mvcc_clock`, `mvcc_clock_ahead_frames`
+- `mm_mesh_closed`, `mm_digest`, `mm_divergence_detected`
 
 Role output:
 
@@ -220,9 +246,15 @@ valkey-cli -p 6379 CONFIG SET multi-master-no-forward no
 
 ## 9) Notes
 
-1. There is no single global leader in MM mode; both masters are RW.
-2. Replication is asynchronous.
-3. During network churn/partitions, convergence depends on MVCC/LWW + replay dedupe windows.
-4. Treat this guide as an experimental validation setup.
-
-PS: Are you guys getting weekends?
+1. There is no single global leader in MM mode; all masters are RW.
+2. Replication is asynchronous. A client write does not wait for the other nodes.
+3. After a partition, the nodes converge with LWW. A node that missed more than its backlog does a full sync with merge.
+4. LWW uses the wall clock. Keep the clocks of the nodes in sync (NTP). A write on a node with a clock that is behind
+   can lose against an older write of a node with a clock that is ahead. `mvcc_clock_ahead_frames` counts frames with
+   a clock more than 1 second ahead of the local clock.
+5. Commands that do not replicate between the nodes:
+   - SWAPDB is rejected with `MMNOREPL`.
+   - FUNCTION LOAD, DELETE, FLUSH and RESTORE stay on the node (and go to its plain read replicas). Load the function
+     libraries on each node. FCALL and EVAL replicate their effects as commands.
+6. Plain read replicas of an MM node get its data, its expire deletes and its function libraries.
+7. Treat this guide as an experimental validation setup.

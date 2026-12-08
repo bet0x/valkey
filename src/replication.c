@@ -381,6 +381,19 @@ int replicationMMCommandCannotReplicate(struct serverCommand *cmd) {
     return cmd->proc == swapdbCommand;
 }
 
+/* Return 1 if the command changes only data of this node that is local by design in multi-master: FUNCTION LOAD,
+ * DELETE, FLUSH and RESTORE (each node has its own function libraries; the effects of FCALL replicate as commands).
+ * Such a command does not go to the peers. It goes to the AOF and, as is, to the replication stream of this node,
+ * so a plain replica gets the libraries of its primary, as without multi-master. */
+int replicationMMCommandIsNodeLocal(robj **argv, int argc) {
+    if (!server.active_replica || !server.multi_master || argc < 2) return 0;
+    if (strcasecmp(objectGetVal(argv[0]), "function") != 0) return 0;
+    struct serverCommand *cmd = lookupCommand(argv, argc);
+    if (cmd == NULL) return 0;
+    return cmd->proc == functionLoadCommand || cmd->proc == functionDeleteCommand ||
+           cmd->proc == functionFlushCommand || cmd->proc == functionRestoreCommand;
+}
+
 static int upstreamRuntimeLinkIsUp(valkeyUpstreamRuntime *runtime) {
     return runtime->link_client && runtime->link_client->conn && connGetState(runtime->link_client->conn) == CONN_STATE_CONNECTED;
 }
@@ -418,14 +431,23 @@ static void upstreamRuntimeUpdateReplicatesFromUs(void) {
     }
 }
 
-/* Multi-master: a DEL, UNLINK or HDEL that is not in an RREPLAY frame on the primary link is an expire or eviction
- * delete of the primary (PROPAGATE_MM_LOCAL). This node expires keys and fields itself and evicts for its own memory:
- * - delete only the keys and fields that are expired here (as a local expire, with its own propagation)
- * - do not apply the command and do not proxy it to the replicas of this node
+/* Multi-master: handle a command on the primary link that is not in an RREPLAY frame and that is local to the primary
+ * (PROPAGATE_MM_LOCAL):
+ * - A DEL, UNLINK or HDEL is an expire or eviction delete of the primary. This node expires keys and fields itself
+ *   and evicts for its own memory: delete only the keys and fields that are expired here (as a local expire, with its
+ *   own propagation).
+ * - A FUNCTION LOAD, DELETE, FLUSH or RESTORE changes the function libraries of the primary only
+ *   (replicationMMCommandIsNodeLocal()): ignore it.
+ * In both cases, do not apply the command and do not proxy it to the replicas of this node.
  * Return 1 if the command was handled here. */
-int replicationMMPrimaryImplicitDelete(client *c) {
+int replicationMMHandlePrimaryLocalCommand(client *c) {
     if (!server.active_replica || !server.multi_master || !c->flag.primary || server.rreplay_exec_depth != 0) return 0;
-    if (c->cmd == NULL || (c->cmd->proc != delCommand && c->cmd->proc != unlinkCommand && c->cmd->proc != hdelCommand)) return 0;
+    if (c->cmd == NULL) return 0;
+    if (replicationMMCommandIsNodeLocal(c->argv, c->argc)) {
+        c->flag.skip_repl_stream_propagation = 1;
+        return 1;
+    }
+    if (c->cmd->proc != delCommand && c->cmd->proc != unlinkCommand && c->cmd->proc != hdelCommand) return 0;
     mstime_t now = commandTimeSnapshot();
     if (c->cmd->proc == hdelCommand) {
         robj *o = dbFind(c->db, objectGetVal(c->argv[1]));

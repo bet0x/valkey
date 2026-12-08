@@ -2102,7 +2102,7 @@ void deleteExpiredKeyFromOverwriteAndPropagate(client *c, robj *keyobj) {
 /* Expire and eviction deletes of a multi-master node do not go to the peers: each node expires a key at the same
  * absolute TTL, and each node evicts for its own memory. They go to the AOF and, as is, to the replication stream of
  * this node, so a plain replica deletes the key too. An MM node that gets them from its primary ignores them
- * (replicationMMPrimaryImplicitDelete()). */
+ * (replicationMMHandlePrimaryLocalCommand()). */
 static int mmDeletionPropagateTarget(void) {
     if (server.active_replica && server.multi_master) return PROPAGATE_AOF | PROPAGATE_MM_LOCAL;
     return PROPAGATE_AOF | PROPAGATE_REPL;

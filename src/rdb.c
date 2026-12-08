@@ -4120,7 +4120,10 @@ int rdbLoadRio(rio *rdb, int rdbflags, rdbSaveInfo *rsi, const char *filename) {
  * The lib_ctx argument is also optional. If NULL is given, only verify rdb
  * structure without performing the actual functions loading.
  *
- * The timeout is in milliseconds, 0 means no limit. */
+ * The timeout is in milliseconds, 0 means no limit.
+ *
+ * With RDBFLAGS_MM_MERGE (multi-master full sync with merge), a library that already exists in lib_ctx is kept,
+ * and the library of the same name in the rdb is skipped: functions are local to each multi-master node. */
 int rdbFunctionLoad(rio *rdb, int ver, functionsLibCtx *lib_ctx, int rdbflags, size_t timeout, sds *err) {
     UNUSED(ver);
     sds error = NULL;
@@ -4128,6 +4131,12 @@ int rdbFunctionLoad(rio *rdb, int ver, functionsLibCtx *lib_ctx, int rdbflags, s
     int res = C_ERR;
     if (!(final_payload = rdbGenericLoadStringObject(rdb, RDB_LOAD_SDS, NULL))) {
         error = sdsnew("Failed loading library payload");
+        goto done;
+    }
+
+    if (lib_ctx && (rdbflags & RDBFLAGS_MM_MERGE) && !(rdbflags & RDBFLAGS_ALLOW_DUP) &&
+        functionsLibCtxHasLibraryOfCode(lib_ctx, final_payload)) {
+        res = C_OK;
         goto done;
     }
 

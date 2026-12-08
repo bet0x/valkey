@@ -82,6 +82,7 @@ struct functionLibInfo {
 };
 
 sds functionsCreateWithLibraryCtx(sds code, int replace, sds *err, functionsLibCtx *lib_ctx, size_t timeout);
+int functionsLibCtxHasLibraryOfCode(functionsLibCtx *lib_ctx, sds code);
 unsigned long functionsMemory(void);
 unsigned long functionsMemoryOverhead(void);
 unsigned long functionsNum(void);

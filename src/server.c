@@ -3962,6 +3962,11 @@ static void propagateNow(int dbid, robj **argv, int argc, int target, int slot) 
 
     int propagate_mm_local = (target & PROPAGATE_MM_LOCAL) && server.active_replica && server.multi_master &&
                              (server.repl_backlog || listLength(server.replicas) != 0);
+    if (propagate_to_primary && replicationMMCommandIsNodeLocal(argv, argc)) {
+        propagate_to_primary = 0;
+        propagate_to_repl = 0;
+        propagate_mm_local = (server.repl_backlog || listLength(server.replicas) != 0);
+    }
 
     if (propagate_to_aof) feedAppendOnlyFile(dbid, argv, argc);
     if (propagate_to_repl && !propagate_to_primary) replicationFeedReplicas(dbid, argv, argc);
@@ -5163,7 +5168,7 @@ int processCommand(client *c) {
 
     if (throttle_throttleClientIfNeeded(c)) return C_OK;
 
-    if (replicationMMPrimaryImplicitDelete(c)) return C_OK;
+    if (replicationMMHandlePrimaryLocalCommand(c)) return C_OK;
 
     /* Exec the command */
     if (c->flag.multi && c->cmd->proc != execCommand && c->cmd->proc != discardCommand &&

@@ -1002,6 +1002,20 @@ void functionFreeLibMetaData(functionsLibMetaData *md) {
     if (md->engine) sdsfree(md->engine);
 }
 
+/* Return 1 if lib_ctx has a library with the name in the metadata line of the code, else 0 (also for code that
+ * has no valid metadata line). The multi-master merge uses it to keep the local library of the same name. */
+int functionsLibCtxHasLibraryOfCode(functionsLibCtx *lib_ctx, sds code) {
+    functionsLibMetaData md = {0};
+    sds err = NULL;
+    if (functionExtractLibMetaData(code, &md, &err) != C_OK) {
+        sdsfree(err);
+        return 0;
+    }
+    int found = dictFetchValue(lib_ctx->libraries, md.name) != NULL;
+    functionFreeLibMetaData(&md);
+    return found;
+}
+
 static void freeCompiledFunctions(scriptingEngine *engine,
                                   compiledFunction **compiled_functions,
                                   size_t num_compiled_functions,
