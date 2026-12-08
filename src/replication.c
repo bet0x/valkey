@@ -5062,9 +5062,14 @@ static robj **mvccBuildFreshMsetPayload(robj **argv, int argc, int dbid, uint64_
 
 /* Record the clocks of a write that was applied (or sent, for a local write). A write of the full key that also writes
  * the TTL, and is newer than the last TTL write, gives the key one clock and removes its element entry. Else the entry
- * keeps the TTL clock and the TTL of the last TTL write, and gets the new value clock. */
+ * keeps the TTL clock and the TTL of the last TTL write, and gets the new value clock.
+ * MVCCRESTORE gives the key the clock of its mvcc-ts argument, not the clock of the frame: the restored value keeps its
+ * own clock, so a write that is newer than it and older than the frame still wins. */
 static void mvccStampCommandKeys(struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break) {
     if (ts == 0 || dbid < 0 || cmd == NULL) return;
+    long long restore_ts = 0;
+    if (cmd->proc == mvccrestoreCommand && argc > 4 && getLongLongFromObject(argv[4], &restore_ts) == C_OK && restore_ts > 0)
+        ts = (uint64_t)restore_ts;
     if (mvccIsElementWrite(cmd, argv, argc, dbid)) {
         mvccStampElementWrite(cmd, argv, argc, dbid, ts, tie_break);
         return;

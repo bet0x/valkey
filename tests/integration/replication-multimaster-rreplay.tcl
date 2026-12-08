@@ -163,6 +163,30 @@ start_server {tags {"repl external:skip"}} {
             assert_equal "keep" [$node0 get mm:mset:k2]
         }
 
+        test {MVCCRESTORE keeps the clock of its mvcc-ts, so a write that is newer than it and older than the frame still wins} {
+            set c0 [valkey_client -1]
+            $c0 set mm:rc:tmp restored
+            set payload [$c0 dump mm:rc:tmp]
+            $c0 del mm:rc:tmp
+            set restore_ts [expr {[clock microseconds] - 2000000}]
+            set dbid 0
+            regexp {db=([0-9]+)} [$c0 client info] _ dbid
+            $c0 mvccrestore mm:rc:k 0 $payload $restore_ts replace
+            assert_equal restored [$c0 get mm:rc:k]
+            set peer [valkey_client -1]
+            assert_equal OK [$peer replconf capa rreplay-peer]
+            assert_equal OK [$peer replconf uuid 1111111111111111111111111111111111111111]
+            assert_equal 9101 [$peer rreplay 2222222222222222222222222222222222222222 $dbid 9101 [expr {$restore_ts + 1000}] set mm:rc:k newer]
+            $peer close
+            assert_equal newer [$c0 get mm:rc:k]
+            $c0 close
+            wait_for_condition 100 100 {
+                [$node1 get mm:rc:k] eq {newer}
+            } else {
+                fail "node1 did not converge: [$node1 get mm:rc:k]"
+            }
+        }
+
         test {INFO replication exposes multi-master scaffold state} {
             wait_for_condition 100 50 {
                 [s 0 configured_upstreams] == 1 &&
