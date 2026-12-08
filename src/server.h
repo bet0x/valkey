@@ -149,6 +149,7 @@ struct hdr_histogram;
 #define RDB_EOF_MARK_SIZE 40
 #define CONFIG_REPL_BACKLOG_MIN_SIZE (1024 * 16) /* 16k */
 #define CONFIG_DEFAULT_MVCC_RDB_CLOCK_MAX_ENTRIES 200000
+#define CONFIG_DEFAULT_MVCC_TOMBSTONE_MAX_AGE 86400
 #define CONFIG_DEFAULT_RREPLAY_PENDING_MAX_ENTRIES 50000
 #define CONFIG_BGSAVE_RETRY_DELAY 5              /* Wait a few secs before trying again. */
 #define CONFIG_DEFAULT_PID_FILE "/var/run/valkey.pid"
@@ -2213,6 +2214,7 @@ struct valkeyServer {
     uint64_t *mvcc_db_flush_clock;
     dict *mvcc_key_elems;          /* Element clocks of hashes, sets and sorted sets, for LWW for each element. */ /* For each DB: clock of the last FLUSHDB/FLUSHALL. A key is never older than this clock. */
     long long mvcc_rdb_clock_max_entries; /* Configurable cap for persisted MVCC key clocks in RDB AUX. */
+    long long mvcc_tombstone_max_age;     /* Seconds. MVCC clocks of deleted keys and elements older than this are removed. 0: never. */
     unsigned long long mvcc_rdb_clock_entries_dropped_last_save; /* Last RDB save: valid MVCC entries omitted by cap. */
     char *primary_user;     /* AUTH with this user and primary_auth with primary */
     sds primary_auth;       /* AUTH with this password with primary */
@@ -3264,6 +3266,7 @@ void replicationApplyRdbMVCCState(const rdbSaveInfo *rsi);
 void replicationMergeRdbMVCCState(const rdbSaveInfo *rsi);
 uint64_t replicationMVCCGetKeyClock(int dbid, robj *key);
 void replicationMVCCKeyExpired(int dbid, robj *key, long long when);
+void replicationMVCCTombstoneCron(void);
 void replicationMVCCSetKeyClock(int dbid, robj *key, uint64_t ts);
 int replicationMVCCMergeLoadedKey(serverDb *db, sds key, rdbSaveInfo *rsi);
 void refreshGoodReplicasCount(void);

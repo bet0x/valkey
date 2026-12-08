@@ -26,6 +26,7 @@ start_server {tags {"repl external:skip"} overrides {save {}}} {
     r config set active-replica yes
     r config set multi-master yes
     r config set replica-read-only no
+    r config set mvcc-tombstone-max-age 0
     set peer [valkey_client]
     $peer select 9
     assert_equal OK [$peer replconf capa rreplay-peer]
@@ -137,6 +138,29 @@ start_server {tags {"repl external:skip"} overrides {save {}}} {
         catch {$raw rreplay $::mm_origin 9 $::mm_rid 100 ZADD c:zincr INCR 5 a}
         $raw close
         assert_equal 0 [r exists c:zincr]
+    }
+
+    proc mm_late_write {peer key ts} {
+        mm_apply $peer $key [list [list $ts HSET KEY late x]]
+        return [r hexists $key late]
+    }
+
+    test {MM collections: mvcc-tombstone-max-age removes old tombstones and keeps old element writes rejected} {
+        set now [clock microseconds]
+        mm_apply $peer c:gc [list [list [expr {$now - 5000000}] HSET KEY f0 v0] [list [expr {$now - 4900000}] DEL KEY]]
+        mm_apply $peer c:gce [list [list [expr {$now - 5000000}] HSET KEY f1 a f2 b] [list [expr {$now - 4900000}] HDEL KEY f1]]
+        assert_equal 0 [mm_late_write $peer c:gc [expr {$now - 6000000}]]
+        r config set mvcc-tombstone-max-age 2
+        wait_for_condition 50 100 {
+            [mm_late_write $peer c:gc [expr {$now - 6000000}]] == 1
+        } else {
+            fail "the DEL tombstone was not removed"
+        }
+        r config set mvcc-tombstone-max-age 0
+        mm_apply $peer c:gce [list [list [expr {$now - 6000000}] HSET KEY f1 old]]
+        assert_equal {f2 b} [r hgetall c:gce]
+        mm_apply $peer c:gce [list [list [clock microseconds] HSET KEY f1 new]]
+        assert_equal new [r hget c:gce f1]
     }
 
     test {MM collections: old FLUSHDB removes only older elements} {

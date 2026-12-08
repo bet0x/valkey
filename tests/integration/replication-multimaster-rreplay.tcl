@@ -10,9 +10,11 @@ start_server {tags {"repl external:skip"}} {
         test {Replica link with active-replica enabled} {
             $node0 config set active-replica yes
             $node0 config set multi-master yes
+            $node0 config set mvcc-tombstone-max-age 0
             $node0 config set replica-read-only no
             $node1 config set active-replica yes
             $node1 config set multi-master yes
+            $node1 config set mvcc-tombstone-max-age 0
             $node1 config set replica-read-only no
 
             $node1 replicaof $node0_host $node0_port
@@ -229,6 +231,7 @@ start_server {tags {"repl external:skip"}} {
             }
             $node1 config set active-replica yes
             $node1 config set multi-master yes
+            $node1 config set mvcc-tombstone-max-age 0
             $node1 config set replica-read-only no
 
             assert_equal 1 [s 0 configured_upstreams]

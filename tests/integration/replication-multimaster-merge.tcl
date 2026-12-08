@@ -19,6 +19,7 @@ start_server {overrides {save {}}} {
                 $n flushall
                 $n config set active-replica yes
                 $n config set multi-master yes
+                $n config set mvcc-tombstone-max-age 0
                 $n config set replica-read-only no
                 $n config set repl-diskless-sync-delay 0
             }

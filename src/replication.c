@@ -2189,6 +2189,85 @@ void replicationMVCCKeyExpired(int dbid, robj *keyobj, long long when) {
     if (ts > e->reset.ts) mvccClockSet(&e->reset, ts, NULL);
 }
 
+typedef struct mvccGcScan {
+    uint64_t cutoff;
+    list *victims;
+} mvccGcScan;
+
+static int mvccComposedKeyExists(sds mvcc_key) {
+    if (sdslen(mvcc_key) < sizeof(uint64_t)) return 0;
+    uint64_t dbid_be;
+    memcpy(&dbid_be, mvcc_key, sizeof(dbid_be));
+    uint64_t dbid = ntohu64(dbid_be);
+    if (dbid >= (uint64_t)server.dbnum) return 0;
+    sds name = sdsnewlen(mvcc_key + sizeof(uint64_t), sdslen(mvcc_key) - sizeof(uint64_t));
+    int exists = dbFind(server.db[dbid], name) != NULL;
+    sdsfree(name);
+    return exists;
+}
+
+static void mvccGcKeyClockScan(void *privdata, const dictEntry *de) {
+    mvccGcScan *gc = privdata;
+    uint64_t *clockp = dictGetVal(de);
+    sds mvcc_key = dictGetKey(de);
+    if (clockp && *clockp < gc->cutoff && !mvccComposedKeyExists(mvcc_key)) listAddNodeTail(gc->victims, sdsdup(mvcc_key));
+}
+
+static void mvccGcKeyElemsScan(void *privdata, const dictEntry *de) {
+    mvccGcScan *gc = privdata;
+    mvccKeyElems *e = dictGetVal(de);
+    sds mvcc_key = dictGetKey(de);
+    if (e->key.ts < gc->cutoff && !mvccComposedKeyExists(mvcc_key)) {
+        listAddNodeTail(gc->victims, sdsdup(mvcc_key));
+        return;
+    }
+    dictIterator *di = dictGetSafeIterator(e->elems);
+    dictEntry *ede;
+    while ((ede = dictNext(di)) != NULL) {
+        mvccClock *c = dictGetVal(ede);
+        if (c->ts >= gc->cutoff) continue;
+        if (c->ts > e->reset.ts) mvccClockSet(&e->reset, c->ts, c->tie_break);
+        dictDelete(e->elems, dictGetKey(ede));
+    }
+    dictReleaseIterator(di);
+}
+
+static unsigned long mvccGcScanStep(dict *d, unsigned long cursor, dictScanFunction *fn, uint64_t cutoff, dict *also1, dict *also2) {
+    mvccGcScan gc = {cutoff, listCreate()};
+    for (int i = 0; i < 100; i++) {
+        cursor = dictScan(d, cursor, fn, &gc);
+        if (cursor == 0) break;
+    }
+    listIter li;
+    listNode *ln;
+    listRewind(gc.victims, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        sds mvcc_key = listNodeValue(ln);
+        dictDelete(d, mvcc_key);
+        if (also1) dictDelete(also1, mvcc_key);
+        if (also2) dictDelete(also2, mvcc_key);
+        sdsfree(mvcc_key);
+    }
+    listRelease(gc.victims);
+    return cursor;
+}
+
+/* Remove MVCC state that is older than mvcc-tombstone-max-age seconds, a part on each call:
+ * - the clock of a key that does not exist (the tombstone of a DEL or an expire)
+ * - the element clocks of a key: the reset clock gets the newest removed clock, so older element writes are still rejected
+ * A frame that arrives later than this age after its write can then change data that a newer write deleted. */
+void replicationMVCCTombstoneCron(void) {
+    if (!server.active_replica || !server.multi_master || server.mvcc_tombstone_max_age <= 0) return;
+    static unsigned long clock_cursor = 0, elems_cursor = 0;
+    long long now = ustime();
+    if (server.mvcc_tombstone_max_age >= now / 1000000) return;
+    uint64_t cutoff = (uint64_t)(now - server.mvcc_tombstone_max_age * 1000000);
+    if (server.mvcc_key_clock)
+        clock_cursor = mvccGcScanStep(server.mvcc_key_clock, clock_cursor, mvccGcKeyClockScan, cutoff, server.mvcc_key_tie_break, server.mvcc_key_elems);
+    if (server.mvcc_key_elems)
+        elems_cursor = mvccGcScanStep(server.mvcc_key_elems, elems_cursor, mvccGcKeyElemsScan, cutoff, NULL, NULL);
+}
+
 /* Build an MSET payload containing only fresh key/value pairs.
  * Returns a newly allocated argv array with owned references. */
 static robj **mvccBuildFreshMsetPayload(robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break, int *out_argc) {
@@ -8323,6 +8402,7 @@ void replicationCron(void) {
      * handling the failover. */
     updateFailoverStatus();
     syncUpstreamRuntimeWithConfigured();
+    replicationMVCCTombstoneCron();
 
     /* Non blocking connection timeout? */
     if (server.primary_host && (server.repl_state == REPL_STATE_CONNECTING || replicaIsInHandshakeState()) &&
