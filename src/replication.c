@@ -2442,10 +2442,10 @@ static mvccKeyElems *mvccGetKeyElems(int dbid, robj *keyobj, int create) {
     mvccClockSet(&e->reset, key_ts, key_tb);
     mvccClockSet(&e->meta, key_ts, key_tb);
     e->elems = dictCreate(&mvccElemClockDictType);
-    robj *o = server.db[dbid] ? dbFind(server.db[dbid], objectGetVal(keyobj)) : NULL;
+    robj *o = dbFind(createDatabaseIfNeeded(dbid), objectGetVal(keyobj));
     e->type = o ? o->type : -1;
     mvccClockSet(&e->value, key_ts, key_tb);
-    e->expire = o ? getExpire(server.db[dbid], keyobj) : -1;
+    e->expire = o ? getExpire(createDatabaseIfNeeded(dbid), keyobj) : -1;
     dictAdd(server.mvcc_key_elems, key, e);
     return e;
 }
@@ -2687,7 +2687,7 @@ static robj **mvccArgv(int argc, const char *name, robj *key) {
 static void mvccApplyOldKeyDelete(int dbid, robj *keyobj, uint64_t ts, const char *tie_break) {
     mvccKeyElems *e = mvccGetKeyElems(dbid, keyobj, 0);
     if (e == NULL || !mvccClockIsNewer(ts, tie_break, &e->reset)) return;
-    serverDb *db = server.db[dbid];
+    serverDb *db = createDatabaseIfNeeded(dbid);
     robj *o = lookupKeyReadWithFlags(db, keyobj, LOOKUP_NOEFFECTS);
     if (mvccIsSequenceObject(o)) {
         mvccRepairSequenceKey(dbid, keyobj);
@@ -2829,7 +2829,7 @@ static void mvccFlushKeyElems(int dbid, uint64_t ts, list *survivors) {
  * Element writes that are older than the expire time were for the expired key, so the reset clock becomes the expire time. */
 void replicationMVCCKeyExpired(int dbid, robj *keyobj, long long when) {
     if (when < 0 || dbid < 0) return;
-    robj *o = sdsEncodedObject(keyobj) ? dbFind(server.db[dbid], objectGetVal(keyobj)) : NULL;
+    robj *o = sdsEncodedObject(keyobj) ? dbFind(createDatabaseIfNeeded(dbid), objectGetVal(keyobj)) : NULL;
     if (o == NULL || (o->type != OBJ_HASH && o->type != OBJ_SET && o->type != OBJ_ZSET)) return;
     uint64_t ts = (uint64_t)when * 1000;
     mvccKeyElems *e = mvccGetKeyElems(dbid, keyobj, 1);
@@ -2848,7 +2848,7 @@ static int mvccComposedKeyExists(sds mvcc_key) {
     uint64_t dbid = ntohu64(dbid_be);
     if (dbid >= (uint64_t)server.dbnum) return 0;
     sds name = sdsnewlen(mvcc_key + sizeof(uint64_t), sdslen(mvcc_key) - sizeof(uint64_t));
-    int exists = dbFind(server.db[dbid], name) != NULL;
+    int exists = server.db[dbid] != NULL && dbFind(server.db[dbid], name) != NULL;
     sdsfree(name);
     return exists;
 }
@@ -3112,7 +3112,7 @@ static void mvccLoadRdbElemsAndFlush(const rdbSaveInfo *rsi, int merge) {
         if (e->expire == MVCC_EXPIRE_UNKNOWN) {
             uint64_t dbid = ntohu64(dbid_be);
             robj *keyobj = createStringObject(mvcc_key + sizeof(dbid_be), sdslen(mvcc_key) - sizeof(dbid_be));
-            e->expire = dbFind(server.db[dbid], objectGetVal(keyobj)) ? getExpire(server.db[dbid], keyobj) : -1;
+            e->expire = dbFind(createDatabaseIfNeeded(dbid), objectGetVal(keyobj)) ? getExpire(createDatabaseIfNeeded(dbid), keyobj) : -1;
             decrRefCount(keyobj);
         }
         if (server.mvcc_key_elems == NULL) server.mvcc_key_elems = dictCreate(&mvccKeyElemsDictType);
@@ -3220,7 +3220,7 @@ static mvccKeyElems *mvccSyntheticKeyElems(uint64_t ts, const char *tie_break) {
  * For each element, the side with the newer element clock (or reset clock, if the element has no clock) wins.
  * The newer meta clock gives the key TTL. The changes go through local commands, so the AOF gets them. */
 static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long peer_expire, mvccKeyElems *pe, uint64_t peer_ts, const char *peer_tb) {
-    serverDb *db = server.db[dbid];
+    serverDb *db = createDatabaseIfNeeded(dbid);
     robj *local = dbFind(db, objectGetVal(keyobj));
     int type = peer ? peer->type : (local ? local->type : OBJ_HASH);
     mvccKeyElems *synthetic = NULL;
@@ -3437,7 +3437,7 @@ static mvccKeyElems *mvccMergeKeySide(int dbid, robj *keyobj, const rdbSaveInfo 
         value->ts = mvccGetKeyClock(dbid, keyobj);
         value->tie_break = mvccGetKeyTieBreak(dbid, keyobj);
         e = mvccGetKeyElems(dbid, keyobj, 0);
-        serverDb *db = server.db[dbid];
+        serverDb *db = createDatabaseIfNeeded(dbid);
         *expire = dbFind(db, objectGetVal(keyobj)) ? getExpire(db, keyobj) : (e && e->expire != MVCC_EXPIRE_UNKNOWN ? e->expire : -1);
     }
     *meta = *value;
@@ -3551,7 +3551,7 @@ static int mvccMergeLoadedKey(serverDb *db, sds key, robj *val, long long *expir
  * The newer TTL clock gives the TTL. Return 1 if the local key was removed. */
 static int mvccMergeTombstone(int dbid, robj *keyobj, const rdbSaveInfo *rsi, sds mvcc_key, uint64_t ts) {
     UNUSED(ts);
-    serverDb *db = server.db[dbid];
+    serverDb *db = createDatabaseIfNeeded(dbid);
     mvccClock pv, pm, lv, lm;
     long long pexp, lexp;
     mvccKeyElems *pe = mvccMergeKeySide(dbid, keyobj, rsi, mvcc_key, -1, &pv, &pm, &pexp);
@@ -3605,7 +3605,7 @@ static void mvccMergePendingCollections(const rdbSaveInfo *rsi) {
  * If the local key is a collection with element clocks on one side, merge with an empty peer collection in place of a delete. */
 static int mvccMergeCollectionAtTombstone(int dbid, robj *keyobj, const rdbSaveInfo *rsi, sds mvcc_key, uint64_t ts) {
     UNUSED(ts);
-    robj *local = dbFind(server.db[dbid], objectGetVal(keyobj));
+    robj *local = dbFind(createDatabaseIfNeeded(dbid), objectGetVal(keyobj));
     if (!mvccIsCollection(local)) return 0;
     if (mvccFindPeerKeyElems(rsi, mvcc_key) == NULL && mvccGetKeyElems(dbid, keyobj, 0) == NULL) return 0;
     mvccMergeOne(dbid, keyobj, NULL, -1, rsi);
@@ -3640,7 +3640,7 @@ static void mvccStampSequenceKey(int dbid, robj *keyobj, int type, uint64_t ts, 
 static int mvccSequenceKeyIsConcurrent(int dbid, robj *keyobj, uint64_t ts, const char *tie_break, int missing_ok) {
     mvccKeyElems *e = mvccGetKeyElems(dbid, keyobj, 0);
     if (e == NULL || !mvccClockIsNewer(ts, tie_break, &e->reset)) return 0;
-    robj *o = dbFind(server.db[dbid], objectGetVal(keyobj));
+    robj *o = dbFind(createDatabaseIfNeeded(dbid), objectGetVal(keyobj));
     return o ? mvccIsSequenceObject(o) : missing_ok;
 }
 
@@ -3648,7 +3648,7 @@ static int mvccSequenceKeyIsConcurrent(int dbid, robj *keyobj, uint64_t ts, cons
  * key does not exist). Lists and streams have no element clocks, so after a concurrent write the nodes can have
  * different values. The new write has the newest clock, thus all nodes get the value of this node. */
 static void mvccRepairSequenceKey(int dbid, robj *keyobj) {
-    serverDb *db = server.db[dbid];
+    serverDb *db = createDatabaseIfNeeded(dbid);
     robj *o = dbFind(db, objectGetVal(keyobj));
     robj **argv;
     int argc;
@@ -3768,7 +3768,7 @@ static void mvccStampCommandKeys(struct serverCommand *cmd, robj **argv, int arg
             continue;
         }
         if (e == NULL) e = mvccGetKeyElems(dbid, argv[pos], 1);
-        robj *o = dbFind(server.db[dbid], objectGetVal(argv[pos]));
+        robj *o = dbFind(createDatabaseIfNeeded(dbid), objectGetVal(argv[pos]));
         mvccClockSet(&e->value, ts, tie_break);
         mvccClockSet(&e->reset, ts, tie_break);
         dictEmpty(e->elems, NULL);
@@ -3832,7 +3832,7 @@ static int rreplayCommandIsRiskyRmw(struct serverCommand *cmd, robj **argv, int 
 
 static robj *rreplayDupCurrentStringValueFromDb(int dbid, robj *keyobj) {
     if (dbid < 0 || dbid >= server.dbnum || keyobj == NULL) return NULL;
-    robj *value = lookupKeyReadWithFlags(server.db[dbid], keyobj, LOOKUP_NOEFFECTS);
+    robj *value = lookupKeyReadWithFlags(createDatabaseIfNeeded(dbid), keyobj, LOOKUP_NOEFFECTS);
     if (value == NULL || value->type != OBJ_STRING) return NULL;
     return dupStringObject(value);
 }
@@ -3888,7 +3888,7 @@ static robj **rreplayBuildCanonicalRmwPayload(int dbid, struct serverCommand *cm
             if (reason) *reason = "HINCR* arity mismatch";
             return NULL;
         }
-        robj *hash = lookupKeyReadWithFlags(server.db[dbid], argv[1], LOOKUP_NOEFFECTS);
+        robj *hash = lookupKeyReadWithFlags(createDatabaseIfNeeded(dbid), argv[1], LOOKUP_NOEFFECTS);
         if (hash == NULL || hash->type != OBJ_HASH) {
             if (reason) *reason = "unable to read resulting hash value for canonical replay";
             return NULL;
@@ -3916,7 +3916,7 @@ static robj **rreplayBuildCanonicalRmwPayload(int dbid, struct serverCommand *cm
             if (reason) *reason = "ZINCRBY arity mismatch";
             return NULL;
         }
-        robj *zobj = lookupKeyReadWithFlags(server.db[dbid], argv[1], LOOKUP_NOEFFECTS);
+        robj *zobj = lookupKeyReadWithFlags(createDatabaseIfNeeded(dbid), argv[1], LOOKUP_NOEFFECTS);
         if (zobj == NULL || zobj->type != OBJ_ZSET) {
             if (reason) *reason = "unable to read resulting zset value for canonical replay";
             return NULL;
@@ -3942,7 +3942,7 @@ static robj **rreplayBuildCanonicalRmwPayload(int dbid, struct serverCommand *cm
 
     if (cmd->proc == hpexpireatCommand || cmd->proc == hpersistCommand) {
         int first, stride, elem_off, count_pos;
-        robj *o = lookupKeyReadWithFlags(server.db[dbid], argv[1], LOOKUP_NOEFFECTS);
+        robj *o = lookupKeyReadWithFlags(createDatabaseIfNeeded(dbid), argv[1], LOOKUP_NOEFFECTS);
         long long when = 0;
         int persist = cmd->proc == hpersistCommand;
         if (!mvccElementWriteSpec(cmd, argv, argc, &first, &stride, &elem_off, &count_pos) || o == NULL || o->type != OBJ_HASH ||
@@ -5893,7 +5893,7 @@ static int rreplayPayloadIsValid(struct serverCommand *payload_cmd, robj **paylo
  * A TTL that is expired at the time of the write does not apply: the expire was a delete before the write. */
 static void mvccApplyKeyTTLRegister(struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts) {
     if (cmd == NULL || dbid < 0) return;
-    serverDb *db = server.db[dbid];
+    serverDb *db = createDatabaseIfNeeded(dbid);
     getKeysResult result;
     initGetKeysResult(&result);
     int numkeys = getKeysFromCommand(cmd, argv, argc, &result);
@@ -5926,7 +5926,7 @@ static void mvccApplyKeyTTLRegister(struct serverCommand *cmd, robj **argv, int 
 static int mvccResolveTypeConflicts(struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break) {
     int type = mvccCommandKeyType(cmd);
     if (type < 0 || ts == 0 || dbid < 0) return 0;
-    serverDb *db = server.db[dbid];
+    serverDb *db = createDatabaseIfNeeded(dbid);
     getKeysResult result;
     initGetKeysResult(&result);
     int numkeys = getKeysFromCommand(cmd, argv, argc, &result);

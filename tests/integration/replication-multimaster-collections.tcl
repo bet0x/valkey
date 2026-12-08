@@ -232,6 +232,20 @@ start_server {tags {"repl external:skip"} overrides {save {}}} {
         assert_equal $far [r pexpiretime v:type:0]
     }
 
+    test {MM a replayed write to a database that this node did not use yet} {
+        set rid [incr ::mm_rid]
+        set ts [clock microseconds]
+        $peer rreplay $::mm_origin 13 $rid $ts HSET newdb:h f v
+        $peer rreplay $::mm_origin 14 [incr ::mm_rid] [expr {$ts + 2}] PEXPIREAT newdb:k $far
+        $peer rreplay $::mm_origin 14 [incr ::mm_rid] [expr {$ts + 1}] SET newdb:k v
+        r select 13
+        assert_equal {f v} [r hgetall newdb:h]
+        r select 14
+        assert_equal {v} [r get newdb:k]
+        assert_equal $far [r pexpiretime newdb:k]
+        r select 9
+    }
+
     test {MM collections: old FLUSHDB removes only older elements} {
         mm_converge $peer c:flush {{100 HSET KEY f0 v0} {101 SET c:flush:str x}} {{200 FLUSHDB} {300 HSET KEY f1 a}}
         assert_equal {f1 a} [r hgetall c:flush:0]
