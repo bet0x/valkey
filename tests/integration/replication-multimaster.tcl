@@ -174,3 +174,35 @@ start_server {overrides {save {}}} {
 }
 }
 }
+
+start_server {tags {"repl external:skip"} overrides {save {}}} {
+start_server {overrides {save {}}} {
+    set primary [srv -1 client]
+    set primary_host [srv -1 host]
+    set primary_port [srv -1 port]
+    set replica [srv 0 client]
+
+    test {INFO replication: the replica line has uuid only with multi-master} {
+        $replica replicaof $primary_host $primary_port
+        wait_for_condition 100 100 {
+            [string match {*slave0:*state=online*} [$primary info replication]]
+        } else {
+            fail "the replica did not come online"
+        }
+        assert_no_match {*uuid=*} [$primary info replication]
+
+        $replica replicaof no one
+        foreach n [list $primary $replica] {
+            $n config set active-replica yes
+            $n config set multi-master yes
+        }
+        $replica replicaof $primary_host $primary_port
+        set id [status $replica mm_origin_id]
+        wait_for_condition 100 100 {
+            [string match "*slave0:*state=online*uuid=$id*" [$primary info replication]]
+        } else {
+            fail "the replica line has no uuid with multi-master: [$primary info replication]"
+        }
+    }
+}
+}

@@ -7365,13 +7365,13 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
 
                 info = sdscatprintf(info,
                                     "slave%d:ip=%s,port=%d,state=%s,"
-                                    "offset=%lld,lag=%ld,type=%s,uuid=%s",
+                                    "offset=%lld,lag=%ld,type=%s",
                                     replica_id, replica_ip, replica->repl_data->replica_listening_port, state,
                                     replica->repl_data->repl_ack_off, lag,
                                     replica->flag.repl_rdb_channel                                ? "rdb-channel"
                                     : replica->repl_data->repl_state == REPLICA_STATE_BG_RDB_LOAD ? "main-channel"
-                                                                                                  : "replica",
-                                    replica_uuid);
+                                                                                                  : "replica");
+                if (server.active_replica && server.multi_master) info = sdscatprintf(info, ",uuid=%s", replica_uuid);
                 if (replica->repl_data->repl_compression) {
                     info = sdscatprintf(info,
                                         ",repl_compression=%s"
