@@ -126,6 +126,40 @@ start_server {overrides {save {}}} {
         assert_equal {} [$p1 get mm:ld:cap:12]
         $writer config set rreplay-pending-max-entries 50000
     }
+
+    test {MM link down: no reject when the primary also replicates from the node} {
+        set writer_host [srv -2 host]
+        set writer_port [srv -2 port]
+        $p1 replicaof add $writer_host $writer_port
+        wait_for_condition 100 100 {
+            [s -1 master_link_status] eq {up} && [string match {*replicates_from_us=1*} [s -2 master_0]]
+        } else {
+            fail "writer did not see p1 as its replica: [s -2 master_0]"
+        }
+        $writer config set rreplay-pending-max-entries 10
+        $p1 config set requirepass mmtestpass
+        $writer client kill type master
+        for {set i 1} {$i <= 30} {incr i} {
+            $writer set "mm:ld:mesh:$i" "v$i"
+        }
+        assert_equal {down} [s -2 master_link_status]
+        assert_morethan [s -2 upstream_runtime_replay_pending_dropped] 0
+        wait_for_condition 100 50 {
+            [$p1 get mm:ld:mesh:30] eq {v30}
+        } else {
+            fail "p1 did not get the writes on its link from the writer"
+        }
+        for {set i 1} {$i <= 30} {incr i} {
+            assert_equal "v$i" [$p1 get "mm:ld:mesh:$i"]
+        }
+        $p1 config set requirepass ""
+        wait_for_condition 100 100 {
+            [s -2 master_link_status] eq {up} && [s -2 upstream_runtime_replay_pending_frames] == 0
+        } else {
+            fail "primary queue was not sent after the link came back"
+        }
+        $writer config set rreplay-pending-max-entries 50000
+    }
 }
 }
 }

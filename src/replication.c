@@ -383,10 +383,11 @@ static void upstreamRuntimeQueuePrimaryReplayFrame(valkeyUpstreamRuntime *runtim
         runtime->replay_pending_frames = listCreate();
         runtime->replay_pending_frames->free = freeRReplayPendingFrame;
     }
-    if (!local && server.rreplay_pending_max_entries > 0 &&
+    if ((!local || runtime->replicates_from_us) && server.rreplay_pending_max_entries > 0 &&
         (unsigned long long)listLength(runtime->replay_pending_frames) >= (unsigned long long)server.rreplay_pending_max_entries) {
         runtime->replay_pending_dropped++;
-        return;
+        if (!local) return;
+        listDelNode(runtime->replay_pending_frames, listFirst(runtime->replay_pending_frames));
     }
     rreplayPendingFrame *entry = zmalloc(sizeof(*entry));
     entry->replay_id = replay_id;
@@ -401,12 +402,50 @@ int replicationMMCommandCannotReplicate(struct serverCommand *cmd) {
     return cmd->proc == swapdbCommand;
 }
 
-/* Return 1 when client writes must be rejected: the replay queue of the current primary is full (MM only). */
+static int upstreamRuntimeLinkIsUp(valkeyUpstreamRuntime *runtime) {
+    if (upstreamRuntimeIsCurrentPrimary(runtime)) return upstreamPrimaryLinkIsUp();
+    return runtime->link_client && runtime->link_client->conn && connGetState(runtime->link_client->conn) == CONN_STATE_CONNECTED;
+}
+
+/* Set replicates_from_us of each upstream: the upstream is an online replica of this node (same address and port).
+ * The flag stays while the links are down. It goes to 0 only if the link to the upstream is up and the upstream was
+ * not a replica of this node for 60 seconds. */
+static void upstreamRuntimeUpdateReplicatesFromUs(void) {
+    if (!server.active_replica || !server.multi_master || server.upstream_runtime == NULL) return;
+    listIter li, ri;
+    listNode *ln, *rn;
+    listRewind(server.upstream_runtime, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        valkeyUpstreamRuntime *runtime = listNodeValue(ln);
+        if (runtime->host == NULL) continue;
+        int seen = 0;
+        listRewind(server.replicas, &ri);
+        while (!seen && (rn = listNext(&ri)) != NULL) {
+            client *replica = listNodeValue(rn);
+            char ip[NET_IP_STR_LEN];
+            if (replica->repl_data == NULL || replica->repl_data->repl_state != REPLICA_STATE_ONLINE) continue;
+            if (replica->repl_data->replica_listening_port != runtime->port) continue;
+            char *addr = replica->repl_data->replica_addr;
+            if (addr == NULL && connAddrPeerName(replica->conn, ip, sizeof(ip), NULL) != -1) addr = ip;
+            seen = addr != NULL && !strcasecmp(addr, runtime->host);
+        }
+        if (seen) {
+            runtime->replicates_from_us = 1;
+            runtime->replicates_from_us_seen = server.unixtime;
+        } else if (runtime->replicates_from_us && upstreamRuntimeLinkIsUp(runtime) &&
+                   server.unixtime - runtime->replicates_from_us_seen > 60) {
+            runtime->replicates_from_us = 0;
+        }
+    }
+}
+
+/* Return 1 when client writes must be rejected: the replay queue of the current primary is full (MM only).
+ * A primary that also replicates from this node gets the writes with PSYNC or with a full sync with merge, so the node does not reject. */
 int replicationPrimaryReplayQueueIsFull(void) {
     if (!server.active_replica || !server.multi_master || server.primary_host == NULL) return 0;
     if (server.rreplay_pending_max_entries <= 0) return 0;
     valkeyUpstreamRuntime *runtime = findCurrentPrimaryUpstreamRuntime();
-    if (runtime == NULL || runtime->replay_pending_frames == NULL) return 0;
+    if (runtime == NULL || runtime->replay_pending_frames == NULL || runtime->replicates_from_us) return 0;
     return (unsigned long long)listLength(runtime->replay_pending_frames) >=
            (unsigned long long)server.rreplay_pending_max_entries;
 }
@@ -9217,6 +9256,7 @@ void replicationCron(void) {
     updateFailoverStatus();
     syncUpstreamRuntimeWithConfigured();
     replicationMVCCTombstoneCron();
+    upstreamRuntimeUpdateReplicatesFromUs();
 
     /* Non blocking connection timeout? */
     if (server.primary_host && (server.repl_state == REPL_STATE_CONNECTING || replicaIsInHandshakeState()) &&

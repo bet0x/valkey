@@ -1638,6 +1638,8 @@ typedef struct valkeyUpstreamRuntime {
     unsigned long long replay_pending_dropped; /* Total pending replay frames dropped by queue cap. */
     unsigned long long replay_fullsync_requests; /* Total peer full-sync requests sent after queue overflow. */
     int replay_fullsync_required; /* 1 when queue overflow requires peer full-sync before incremental replay. */
+    int replicates_from_us;       /* 1 if this upstream was seen as an online replica of this node. */
+    time_t replicates_from_us_seen; /* Last time this upstream was seen as an online replica of this node. */
     unsigned long long replay_dropped_inflight; /* Sent frames dropped by the queue cap that still wait for an ACK. */
     list *replay_pending_frames; /* Pending outbound replay frames awaiting ACK on peer-forward links. */
 } valkeyUpstreamRuntime;
