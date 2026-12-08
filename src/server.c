@@ -6645,6 +6645,7 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 "mvcc_clock_ahead_us:%lld\r\n", (long long)server.mvcc_clock > ustime() ? (long long)server.mvcc_clock - ustime() : 0,
                 "mvcc_clock_ahead_frames:%llu\r\n", server.mvcc_clock_ahead_frames,
                 "mvcc_gc_progress_clock:%llu\r\n", (unsigned long long)server.mvcc_gc_progress_clock,
+                "rreplay_relay_skipped:%llu\r\n", server.rreplay_relay_skipped,
                 "mvcc_rdb_clock_max_entries:%lld\r\n", server.mvcc_rdb_clock_max_entries,
                 "mvcc_rdb_clock_entries_dropped_last_save:%llu\r\n", server.mvcc_rdb_clock_entries_dropped_last_save,
                 "rreplay_dedupe_entries:%lu\r\n", server.rreplay_seen ? dictSize(server.rreplay_seen) : 0));

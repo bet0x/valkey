@@ -2229,6 +2229,7 @@ struct valkeyServer {
     unsigned long long mvcc_clock_ahead_frames; /* Frames with a clock more than MVCC_CLOCK_AHEAD_WARN_US ahead of the local time. */
     dict *mm_origin_progress; /* Progress of each origin on this node. Key: origin ID, value: mmOriginProgress (replication.c). */
     uint64_t mvcc_gc_progress_clock; /* Last clock up to which each node of the mesh applied all frames. 0 if not known. */
+    unsigned long long rreplay_relay_skipped; /* Frames not relayed to the upstreams, because the mesh is closed. */
     long long mvcc_rdb_clock_max_entries; /* Configurable cap for persisted MVCC key clocks in RDB AUX. */
     long long mvcc_tombstone_max_age;     /* Seconds. MVCC clocks of deleted keys and elements older than this are removed. 0: never. */
     unsigned long long mvcc_rdb_clock_entries_dropped_last_save; /* Last RDB save: valid MVCC entries omitted by cap. */

@@ -1624,23 +1624,36 @@ static int mmOriginProgressLocalClosed(void) {
     return closed;
 }
 
-/* Clock up to which each node of the mesh applied all frames of each origin (GC by progress). 0 if it is not known:
+/* Return 1 if each node of the mesh gets the frames of each origin on a direct link (a closed mesh). 0 if:
  * - this node is not closed (mmOriginProgressLocalClosed()), or has no direct origin
- * - a direct origin sends no heartbeat (an old version), is not closed, or sees other members than this node
- * Each direct origin also reports its own minimum, so no node can bring an older value back in a full sync. */
-static uint64_t mmOriginProgressSafeClock(void) {
+ * - a direct origin sends no heartbeat (an old version), is not closed, or sees other members than this node */
+static int mmOriginProgressMeshIsClosed(void) {
     if (!server.active_replica || !server.multi_master || dictSize(server.mm_origin_progress) == 0) return 0;
     if (!mmOriginProgressLocalClosed()) return 0;
     uint64_t members = mmOriginProgressMembers();
+    int closed = 1;
+    dictIterator *di = dictGetIterator(server.mm_origin_progress);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        mmOriginProgress *p = dictGetVal(de);
+        if (!p->heartbeat || !p->peer_closed || p->peer_members != members) {
+            closed = 0;
+            break;
+        }
+    }
+    dictReleaseIterator(di);
+    return closed;
+}
+
+/* Clock up to which each node of a closed mesh applied all frames of each origin (GC by progress). 0 if it is not known.
+ * Each direct origin also reports its own minimum, so no node can bring an older value back in a full sync. */
+static uint64_t mmOriginProgressSafeClock(void) {
+    if (!mmOriginProgressMeshIsClosed()) return 0;
     uint64_t safe = UINT64_MAX;
     dictIterator *di = dictGetIterator(server.mm_origin_progress);
     dictEntry *de;
     while ((de = dictNext(di)) != NULL) {
         mmOriginProgress *p = dictGetVal(de);
-        if (!p->heartbeat || !p->peer_closed || p->peer_members != members || p->peer_min == 0) {
-            safe = 0;
-            break;
-        }
         if (p->clock < safe) safe = p->clock;
         if (p->peer_min < safe) safe = p->peer_min;
     }
@@ -1725,8 +1738,8 @@ static void mmOriginProgressCron(void) {
 }
 
 sds replicationMMOriginProgressInfo(sds info) {
-    info = sdscatprintf(info, "mm_origin_members:%llx\r\nmm_origin_closed:%d\r\n", (unsigned long long)mmOriginProgressMembers(),
-                        mmOriginProgressLocalClosed());
+    info = sdscatprintf(info, "mm_origin_members:%llx\r\nmm_origin_closed:%d\r\nmm_mesh_closed:%d\r\n",
+                        (unsigned long long)mmOriginProgressMembers(), mmOriginProgressLocalClosed(), mmOriginProgressMeshIsClosed());
     int n = 0;
     dictIterator *di = dictGetIterator(server.mm_origin_progress);
     dictEntry *de;
@@ -5601,7 +5614,10 @@ relay:
      * relaying by proxying the already-applied stream bytes. */
     if (!server.multi_master_no_forward && (from_replica_link || from_peer_link)) {
         replicationFeedReplicas(-1, c->argv, c->argc);
-        forwardRawRReplayFrameToUpstreams(c->argv, c->argc, c);
+        if (mmOriginProgressMeshIsClosed())
+            server.rreplay_relay_skipped++;
+        else
+            forwardRawRReplayFrameToUpstreams(c->argv, c->argc, c);
     }
 
     if (should_ack_peer_sender) rreplayAckPeer(c, origin_uuid, replay_id_ll);

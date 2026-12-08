@@ -171,6 +171,20 @@ start_server {overrides {save {}}} {
         assert_equal 0 [status $nodeC mm_origin_closed]
         assert_equal 0 [status $nodeC mvcc_gc_progress_clock]
         wait_for_condition 50 100 {
+            [dict get [mm_progress $nodeB $idC] heartbeat] == 1
+        } else {
+            fail "no heartbeat of C on B"
+        }
+        assert_equal 0 [status $nodeB mm_mesh_closed]
+        set skipped [status $nodeB rreplay_relay_skipped]
+        $nodeA set mm:progress:relay2 1
+        wait_for_condition 100 100 {
+            [$nodeC get mm:progress:relay2] eq {1}
+        } else {
+            fail "the second write of A did not get to C"
+        }
+        assert_equal $skipped [status $nodeB rreplay_relay_skipped]
+        wait_for_condition 50 100 {
             [dict get [mm_progress $nodeB $idC] peer_closed] == 0
         } else {
             fail "C did not report a view that is not closed"
@@ -211,6 +225,59 @@ start_server {overrides {save {}}} {
         }
         after 1500
         assert_equal 0 [dict size [mm_progress $nodeA $idB]]
+    }
+
+    test {MM progress: a 3-node closed mesh does not relay and removes tombstones} {
+        set nodes [list $nodeA $nodeB $nodeC]
+        set hosts [list $nodeA_host $nodeB_host [srv 0 host]]
+        set ports [list $nodeA_port $nodeB_port [srv 0 port]]
+        foreach n $nodes {
+            $n replicaof no one
+            $n config set mvcc-tombstone-max-age 0
+        }
+        for {set i 0} {$i < 3} {incr i} {
+            for {set j 0} {$j < 3} {incr j} {
+                if {$i == $j} continue
+                [lindex $nodes $i] replicaof add [lindex $hosts $j] [lindex $ports $j]
+            }
+            wait_for_condition 100 100 {
+                [status [lindex $nodes $i] master_link_status] eq {up}
+            } else {
+                fail "node $i did not connect"
+            }
+        }
+        wait_for_condition 100 100 {
+            [status $nodeA mm_mesh_closed] == 1 && [status $nodeB mm_mesh_closed] == 1 && [status $nodeC mm_mesh_closed] == 1
+        } else {
+            fail "the mesh did not close: [$nodeA info replication]"
+        }
+        wait_for_condition 100 100 {
+            [status $nodeA mvcc_gc_progress_clock] > 0 && [status $nodeB mvcc_gc_progress_clock] > 0 &&
+            [status $nodeC mvcc_gc_progress_clock] > 0
+        } else {
+            fail "GC by progress did not start in the 3-node mesh"
+        }
+        after 2000
+        set skipped [expr {[status $nodeB rreplay_relay_skipped] + [status $nodeC rreplay_relay_skipped]}]
+        set count [status $nodeC mvcc_key_clock_entries]
+        $nodeA set mm:progress:mesh v
+        $nodeA del mm:progress:mesh
+        wait_for_condition 100 100 {
+            [status $nodeC mvcc_key_clock_entries] == $count + 1 || [$nodeC exists mm:progress:mesh] == 0
+        } else {
+            fail "the writes of A did not get to C"
+        }
+        wait_for_condition 100 100 {
+            [expr {[status $nodeB rreplay_relay_skipped] + [status $nodeC rreplay_relay_skipped]}] >= $skipped + 4
+        } else {
+            fail "the frames were relayed in a closed mesh"
+        }
+        wait_for_condition 100 100 {
+            [status $nodeC mvcc_key_clock_entries] == $count
+        } else {
+            fail "the tombstone was not removed in the 3-node mesh"
+        }
+        foreach n $nodes {$n config set mvcc-tombstone-max-age 86400}
     }
 }
 }
