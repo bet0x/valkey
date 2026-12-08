@@ -370,6 +370,95 @@ start_server {overrides {save {}}} {
         }
     }
 
+
+    proc mm_setup_queue_only_path {nodeA nodeB nodeC nodeB_host nodeB_port nodeC_host nodeC_port} {
+        foreach n [list $nodeA $nodeB $nodeC] {
+            $n replicaof no one
+            $n flushall
+            $n config set active-replica yes
+            $n config set multi-master yes
+            $n config set replica-read-only no
+            $n config set multi-master-no-forward no
+            $n config set rreplay-pending-max-entries 50000
+        }
+        $nodeA replicaof add $nodeB_host $nodeB_port
+        $nodeA replicaof add $nodeC_host $nodeC_port
+        wait_for_condition 300 100 {
+            [status $nodeA master_host] eq $nodeB_host &&
+            [status $nodeA master_link_status] eq {up} &&
+            [status $nodeA active_upstream_runtime_links] == 2
+        } else {
+            fail "nodeA did not connect to nodeB (primary) and nodeC (forward link)"
+        }
+    }
+
+    test {3-node peer delivery continues after the queue cap drops sent frames} {
+        mm_setup_queue_only_path $nodeA $nodeB $nodeC $nodeB_host $nodeB_port $nodeC_host $nodeC_port
+        $nodeA config set rreplay-pending-max-entries 5
+
+        set rd [valkey_deferring_client -2]
+        for {set i 1} {$i <= 300} {incr i} {
+            $rd set "mm:cap:$i" "v$i"
+        }
+        for {set i 1} {$i <= 300} {incr i} {
+            $rd read
+        }
+        $rd close
+
+        wait_for_condition 200 50 {
+            [$nodeC dbsize] == 300 && [$nodeC get mm:cap:300] eq {v300}
+        } else {
+            fail "nodeC did not get all 300 keys: dbsize=[$nodeC dbsize]"
+        }
+        wait_for_condition 200 50 {
+            [status $nodeA upstream_runtime_replay_pending_frames] == 0
+        } else {
+            fail "nodeA queue did not drain"
+        }
+        assert_equal 0 [status $nodeA upstream_runtime_replay_pending_dropped]
+        assert_equal 0 [status $nodeA upstream_runtime_replay_fullsync_requests]
+
+        $nodeA set mm:cap:after v
+        wait_for_condition 100 50 {
+            [$nodeC get mm:cap:after] eq {v}
+        } else {
+            fail "a write after the cap event did not get to nodeC"
+        }
+        $nodeA config set rreplay-pending-max-entries 50000
+    }
+
+    test {3-node frames without ACK are sent again after the forward link stops} {
+        mm_setup_queue_only_path $nodeA $nodeB $nodeC $nodeB_host $nodeB_port $nodeC_host $nodeC_port
+
+        set rd [valkey_deferring_client 0]
+        $rd debug sleep 2
+        after 100
+        for {set i 1} {$i <= 10} {incr i} {
+            $nodeA set "mm:resend:$i" "v$i"
+        }
+        assert_equal 10 [status $nodeA upstream_runtime_replay_pending_frames]
+        $nodeA client kill addr "$nodeC_host:$nodeC_port"
+        $rd read
+        $rd close
+
+        wait_for_condition 200 100 {
+            [status $nodeA active_upstream_runtime_links] == 2 &&
+            [status $nodeA upstream_runtime_replay_pending_frames] == 0
+        } else {
+            fail "nodeA queue did not drain after reconnect: [status $nodeA upstream_runtime_replay_pending_frames]"
+        }
+        for {set i 1} {$i <= 10} {incr i} {
+            assert_equal "v$i" [$nodeC get "mm:resend:$i"]
+        }
+        $nodeA set mm:resend:after v
+        wait_for_condition 100 50 {
+            [$nodeC get mm:resend:after] eq {v}
+        } else {
+            fail "a write after the reconnect did not get to nodeC"
+        }
+        assert_equal 0 [status $nodeA upstream_runtime_replay_pending_dropped]
+    }
+
 }
 }
 }

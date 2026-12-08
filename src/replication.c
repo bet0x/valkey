@@ -251,13 +251,39 @@ static void upstreamRuntimeMarkPendingReplayFramesForResend(valkeyUpstreamRuntim
     }
 }
 
+/* A peer sends one ACK for each frame, in the order of the frames on the link.
+ * The ACKs of sent frames that the queue cap dropped arrive first, so they do not remove a queue entry. */
 static void upstreamRuntimeConsumeAckedPendingReplay(valkeyUpstreamRuntime *runtime) {
     if (runtime == NULL || runtime->replay_pending_frames == NULL) return;
+    if (runtime->replay_dropped_inflight > 0) {
+        runtime->replay_dropped_inflight--;
+        return;
+    }
     listNode *ln = listFirst(runtime->replay_pending_frames);
     if (ln == NULL) return;
+    rreplayPendingFrame *entry = listNodeValue(ln);
+    if (entry == NULL || !entry->sent_once) return;
     listDelNode(runtime->replay_pending_frames, ln);
 }
 
+/* Call when the forward link of a peer stops. All queued frames are sent again on the next link.
+ * Sent frames that the queue cap dropped before their ACK can be lost, so the peer then needs a full sync. */
+static void upstreamRuntimeHandleLinkLost(valkeyUpstreamRuntime *runtime) {
+    if (runtime == NULL) return;
+    upstreamRuntimeMarkPendingReplayFramesForResend(runtime);
+    if (runtime->replay_dropped_inflight > 0) {
+        serverLog(LL_WARNING,
+                  "Forward link to upstream %s:%d stopped with %llu dropped frames without ACK. "
+                  "Peer full sync request is now required.",
+                  runtime->host ? runtime->host : "?", runtime->port, runtime->replay_dropped_inflight);
+        runtime->replay_pending_dropped += runtime->replay_dropped_inflight;
+        runtime->replay_dropped_inflight = 0;
+        runtime->replay_fullsync_required = 1;
+    }
+}
+
+/* The cap drops the oldest entries. A dropped entry that was sent on the current link only waits for its ACK,
+ * so delivery continues. A dropped entry that was not sent is lost, and the peer then needs a full sync. */
 static rreplayPendingFrame *upstreamRuntimeQueueReplayFrame(valkeyUpstreamRuntime *runtime, unsigned long long replay_id, const sds frame) {
     if (!upstreamRuntimeSupportsReplayQueue(runtime) || replay_id == 0 || frame == NULL) return NULL;
     if (runtime->replay_fullsync_required) {
@@ -283,6 +309,12 @@ static rreplayPendingFrame *upstreamRuntimeQueueReplayFrame(valkeyUpstreamRuntim
         while ((unsigned long long)listLength(runtime->replay_pending_frames) > max_entries) {
             listNode *first = listFirst(runtime->replay_pending_frames);
             if (first == NULL) break;
+            rreplayPendingFrame *head = listNodeValue(first);
+            if (head != NULL && head->sent_once) {
+                runtime->replay_dropped_inflight++;
+                listDelNode(runtime->replay_pending_frames, first);
+                continue;
+            }
             listDelNode(runtime->replay_pending_frames, first);
             runtime->replay_pending_dropped++;
             runtime->replay_fullsync_required = 1;
@@ -381,7 +413,7 @@ static void disconnectUpstreamForwardingLink(valkeyUpstreamRuntime *runtime, int
         runtime->replybuf = NULL;
     }
 
-    upstreamRuntimeMarkPendingReplayFramesForResend(runtime);
+    upstreamRuntimeHandleLinkLost(runtime);
 
     if (runtime->link_client && runtime->link_client != server.primary) {
         client *link_client = runtime->link_client;
@@ -476,6 +508,7 @@ static valkeyUpstreamRuntime *ensureUpstreamRuntimeEntry(const char *host, int p
     runtime->replay_pending_dropped = 0;
     runtime->replay_fullsync_requests = 0;
     runtime->replay_fullsync_required = 0;
+    runtime->replay_dropped_inflight = 0;
     runtime->replay_pending_frames = listCreate();
     if (runtime->replay_pending_frames) {
         runtime->replay_pending_frames->free = freeRReplayPendingFrame;
@@ -619,6 +652,7 @@ static void upstreamRuntimeRequestPeerFullResync(valkeyUpstreamRuntime *runtime)
 
     runtime->replay_fullsync_requests++;
     runtime->replay_fullsync_required = 0;
+    runtime->replay_dropped_inflight = 0;
     if (runtime->replay_pending_frames) listEmpty(runtime->replay_pending_frames);
     serverLog(LL_WARNING,
               "Requested peer full sync for upstream %s:%d after replay queue overflow (target primary %s:%d)",
@@ -848,6 +882,7 @@ void replicationDetachUpstreamRuntimeClient(client *c) {
         sdsfree(runtime->replybuf);
         runtime->replybuf = NULL;
     }
+    upstreamRuntimeHandleLinkLost(runtime);
     runtime->link_client = NULL;
     runtime->active_link = 0;
     runtime->repl_state = REPL_STATE_NONE;
@@ -1136,6 +1171,7 @@ void replicationApplyRdbUpstreamRuntimeState(const rdbSaveInfo *rsi) {
         if (runtime == NULL || runtime->replay_pending_frames == NULL) continue;
         listEmpty(runtime->replay_pending_frames);
         runtime->replay_fullsync_required = 0;
+        runtime->replay_dropped_inflight = 0;
     }
 
     for (int i = 0; i < rsi->repl_runtime_count; i++) {
