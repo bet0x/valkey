@@ -1681,6 +1681,7 @@ typedef struct rdbSaveInfo {
     char mm_origin_id[CONFIG_RUN_ID_SIZE + 1]; /* mm-origin-id AUX value, or an empty string. */
     unsigned long long rreplay_seq;       /* mm-replay-seq AUX value. */
     char mm_own_replid[CONFIG_RUN_ID_SIZE + 1]; /* mm-own-replid AUX value: the replication ID, if it was this node's own ID (MM). */
+    char mm_shutdown_save[CONFIG_RUN_ID_SIZE + 1]; /* mm-shutdown-save AUX value: the origin ID, if the file is the last save before a shutdown (MM). */
 } rdbSaveInfo;
 
 #define MVCC_CLOCK_AHEAD_WARN_US 1000000
@@ -2234,6 +2235,8 @@ struct valkeyServer {
     int mm_own_replid;                       /* 1 if server.replid is the own ID of this node (MM): no other node has this history. */
     unsigned long long mm_merge_changes_last; /* Changes that the last full sync with merge made to the local data. */
     unsigned long long mm_merge_replid_changes; /* Merges with changes: each one gave this node a new replication ID. */
+    int mm_loaded_shutdown_save;             /* 1 if the RDB loaded at startup was the last save before a shutdown of this node. */
+    int mm_restart_repair;                   /* Repair after a restart that can have lost queued frames: 0 none, 1 merge from each upstream, 2 the upstreams merge from this node. */
     uint64_t mvcc_gc_progress_clock; /* Last clock up to which each node of the mesh applied all frames. 0 if not known. */
     unsigned long long rreplay_relay_skipped; /* Frames not relayed to the upstreams, because the mesh is closed. */
     long long mvcc_rdb_clock_max_entries; /* Configurable cap for persisted MVCC key clocks in RDB AUX. */
@@ -3272,6 +3275,7 @@ void replicationFeedStreamFromPrimaryStream(char *buf, size_t buflen);
 void replicationDetachUpstreamRuntimeClient(client *c);
 sds replicationMMOriginProgressInfo(sds info);
 void replicationMMOwnReplidAfterLoad(const rdbSaveInfo *rsi, int rsi_is_valid);
+void replicationMMStartupRepair(void);
 void replicationMMOwnReplidConfigChanged(void);
 int replicationPrimaryReplayQueueIsFull(void);
 int replicationMMCommandCannotReplicate(struct serverCommand *cmd);

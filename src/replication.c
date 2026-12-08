@@ -1637,6 +1637,7 @@ static uint64_t mmOriginProgressLocalMin(void) {
  * - no origin arrives only by relay or in the stream of the primary
  * - the current primary is a direct origin, and the primary link is up (a full sync can bring older data) */
 static int mmOriginProgressLocalClosed(void) {
+    if (server.mm_restart_repair) return 0;
     if (server.primary_host) {
         if (server.repl_state != REPL_STATE_CONNECTED) return 0;
         valkeyUpstreamRuntime *primary = findCurrentPrimaryUpstreamRuntime();
@@ -1771,7 +1772,7 @@ static void mmOriginProgressCron(void) {
 typedef struct mmRepairRequest {
     sds host;
     int port;
-    sds origin;
+    sds origin; /* NULL for a merge that this node needs after a restart (mm_restart_repair). */
     time_t since;
     time_t last_switch;
 } mmRepairRequest;
@@ -1785,13 +1786,7 @@ static void mmRepairRequestFree(void *ptr) {
     zfree(r);
 }
 
-/* A peer lost frames for this node (its queue overflowed) and asks for a sync from it (REPLICAOF on its forward link).
- * Mark a gap in the progress of its origin: it stops GC by progress in the mesh until the sync completes. */
-static void mmRepairRequestAdd(const char *host, int port, sds origin) {
-    mmOriginProgress *p = mmOriginProgressLookup(origin, 1);
-    p->direct = 1;
-    p->gap = 1;
-    p->updated = server.unixtime;
+static void mmRepairQueueAdd(const char *host, int port, sds origin) {
     if (mm_repair_queue == NULL) {
         mm_repair_queue = listCreate();
         listSetFreeMethod(mm_repair_queue, mmRepairRequestFree);
@@ -1801,14 +1796,92 @@ static void mmRepairRequestAdd(const char *host, int port, sds origin) {
     listRewind(mm_repair_queue, &li);
     while ((ln = listNext(&li)) != NULL) {
         mmRepairRequest *r = listNodeValue(ln);
-        if (r->port == port && !strcasecmp(r->host, host)) return;
+        if (r->port == port && !strcasecmp(r->host, host)) {
+            if (r->origin == NULL && origin != NULL) r->origin = sdsdup(origin);
+            return;
+        }
     }
     mmRepairRequest *r = zcalloc(sizeof(*r));
     r->host = sdsnew(host);
     r->port = port;
-    r->origin = sdsdup(origin);
+    r->origin = origin ? sdsdup(origin) : NULL;
     r->since = server.unixtime;
     listAddNodeTail(mm_repair_queue, r);
+}
+
+static int mmRepairQueueHasLocal(void) {
+    if (mm_repair_queue == NULL) return 0;
+    listIter li;
+    listNode *ln;
+    listRewind(mm_repair_queue, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        mmRepairRequest *r = listNodeValue(ln);
+        if (r->origin == NULL) return 1;
+    }
+    return 0;
+}
+
+/* Multi-master: at startup, the replay queues of the last process are complete only if the RDB is its last save before
+ * a shutdown. After a crash, SHUTDOWN NOSAVE, an AOF load or a lost RDB, frames that waited for an ACK are lost:
+ * a peer can have a write that another peer and this node do not have. Repair it with merges, one at a time:
+ * - step 1: this node merges from each upstream
+ * - step 2: each upstream merges from this node (repair request of T-23), so all nodes get the union
+ * Until the end, this node reports that it is not closed: no GC by progress and no relay skip in the mesh. */
+void replicationMMStartupRepair(void) {
+    if (!server.active_replica || !server.multi_master || server.upstreams == NULL || listLength(server.upstreams) == 0) return;
+    if (server.mm_loaded_shutdown_save) return;
+    listIter li;
+    listNode *ln;
+    listRewind(server.upstreams, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        valkeyUpstream *u = listNodeValue(ln);
+        if (u == NULL || u->host == NULL || upstreamEndpointIsSelf(u->host, u->port)) continue;
+        mmRepairQueueAdd(u->host, u->port, NULL);
+    }
+    if (!mmRepairQueueHasLocal()) return;
+    server.mm_restart_repair = 1;
+    serverLog(LL_WARNING, "Multi-master: the data was not loaded from the last save before a shutdown, so queued frames can be lost. "
+                          "Repair: a merge from each upstream, then each upstream merges from this node.");
+}
+
+/* Step 2 of the restart repair: ask each upstream to merge from this node. Each request stays until the upstream is an online replica of this node. */
+static void mmRestartRepairRequestPeers(void) {
+    server.mm_restart_repair = 2;
+    listIter li;
+    listNode *ln;
+    listRewind(server.upstream_runtime, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        valkeyUpstreamRuntime *runtime = listNodeValue(ln);
+        if (runtime->host == NULL) continue;
+        runtime->repair_pending = 1;
+        runtime->repair_requested_at = server.unixtime;
+        upstreamRuntimeRequestPeerFullResync(runtime);
+    }
+    serverLog(LL_NOTICE, "Multi-master restart repair: the merges from all upstreams completed. The upstreams now merge from this node.");
+}
+
+static void mmRestartRepairCron(void) {
+    if (server.mm_restart_repair == 1 && !mmRepairQueueHasLocal()) mmRestartRepairRequestPeers();
+    if (server.mm_restart_repair != 2) return;
+    listIter li;
+    listNode *ln;
+    listRewind(server.upstream_runtime, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        valkeyUpstreamRuntime *runtime = listNodeValue(ln);
+        if (runtime->repair_pending) return;
+    }
+    server.mm_restart_repair = 0;
+    serverLog(LL_NOTICE, "Multi-master restart repair completed: all upstreams merged from this node.");
+}
+
+/* A peer lost frames for this node (its queue overflowed) and asks for a sync from it (REPLICAOF on its forward link).
+ * Mark a gap in the progress of its origin: it stops GC by progress in the mesh until the sync completes. */
+static void mmRepairRequestAdd(const char *host, int port, sds origin) {
+    mmOriginProgress *p = mmOriginProgressLookup(origin, 1);
+    p->direct = 1;
+    p->gap = 1;
+    p->updated = server.unixtime;
+    mmRepairQueueAdd(host, port, origin);
     serverLog(LL_WARNING, "Peer %s:%d (origin %s) lost frames for this node. A sync from it is queued.", host, port, origin);
 }
 
@@ -1818,18 +1891,28 @@ static void mmRepairRequestAdd(const char *host, int port, sds origin) {
  *   If the peer is already the primary, its stream (PSYNC or full sync) has all its frames, so no new sync is necessary.
  * - a request that cannot complete in 60 seconds goes to the end of the queue, so other requests continue */
 static void mmRepairCron(void) {
-    if (mm_repair_queue == NULL || listLength(mm_repair_queue) == 0) return;
     if (!server.active_replica || !server.multi_master) {
-        listEmpty(mm_repair_queue);
+        if (mm_repair_queue) listEmpty(mm_repair_queue);
+        server.mm_restart_repair = 0;
         return;
     }
+    mmRestartRepairCron();
+    if (mm_repair_queue == NULL || listLength(mm_repair_queue) == 0) return;
     listNode *ln = listFirst(mm_repair_queue);
     mmRepairRequest *r = listNodeValue(ln);
+    if (findConfiguredUpstreamNode(r->host, r->port) == NULL) {
+        mmOriginProgress *p = r->origin ? mmOriginProgressLookup(r->origin, 0) : NULL;
+        if (p) p->gap = 0;
+        serverLog(LL_NOTICE, "Repair sync from %s:%d removed: it is not an upstream now.", r->host, r->port);
+        listDelNode(mm_repair_queue, ln);
+        return;
+    }
     int is_primary = server.primary_host && server.primary_port == r->port && !strcasecmp(server.primary_host, r->host);
     if (is_primary && server.repl_state == REPL_STATE_CONNECTED) {
-        mmOriginProgress *p = mmOriginProgressLookup(r->origin, 0);
+        mmOriginProgress *p = r->origin ? mmOriginProgressLookup(r->origin, 0) : NULL;
         if (p) p->gap = 0;
-        serverLog(LL_NOTICE, "Sync from peer %s:%d (origin %s) completed: its lost frames are repaired.", r->host, r->port, r->origin);
+        serverLog(LL_NOTICE, "Sync from peer %s:%d (origin %s) completed: its lost frames are repaired.", r->host, r->port,
+                  r->origin ? r->origin : "-");
         listDelNode(mm_repair_queue, ln);
         return;
     }
@@ -1846,9 +1929,9 @@ static void mmRepairCron(void) {
 }
 
 sds replicationMMOriginProgressInfo(sds info) {
-    info = sdscatprintf(info, "mm_origin_members:%llx\r\nmm_origin_closed:%d\r\nmm_mesh_closed:%d\r\nmm_repair_queue:%lu\r\n",
+    info = sdscatprintf(info, "mm_origin_members:%llx\r\nmm_origin_closed:%d\r\nmm_mesh_closed:%d\r\nmm_repair_queue:%lu\r\nmm_restart_repair:%d\r\n",
                         (unsigned long long)mmOriginProgressMembers(), mmOriginProgressLocalClosed(), mmOriginProgressMeshIsClosed(),
-                        mm_repair_queue ? listLength(mm_repair_queue) : 0);
+                        mm_repair_queue ? listLength(mm_repair_queue) : 0, server.mm_restart_repair);
     int n = 0;
     dictIterator *di = dictGetIterator(server.mm_origin_progress);
     dictEntry *de;
@@ -6511,9 +6594,11 @@ static void replicationMMAfterMerge(void) {
 }
 
 /* Multi-master: at startup, the replication ID from the RDB is the own ID of this node only if the RDB says so.
+ * Also note if the RDB is the last save before a shutdown (mm-shutdown-save): then its replay queues are complete.
  * An RDB from a node that took the ID of its primary (MM off, or an older version) can have the ID of another node,
  * with a different history: use a new ID, and do not PSYNC with it. */
 void replicationMMOwnReplidAfterLoad(const rdbSaveInfo *rsi, int rsi_is_valid) {
+    server.mm_loaded_shutdown_save = rsi != NULL && rsi->mm_shutdown_save[0] != '\0' && !strcmp(rsi->mm_shutdown_save, rsi->mm_origin_id);
     if (!server.active_replica || !server.multi_master) {
         server.mm_own_replid = 0;
         return;

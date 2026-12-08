@@ -181,6 +181,7 @@ enum RdbType {
 #define RDBFLAGS_KEEP_CACHE (1 << 4)   /* Don't reclaim cache after rdb file is generated */
 #define RDBFLAGS_EMPTY_DATA (1 << 5)   /* Flush the database after validating magic and rdb version*/
 #define RDBFLAGS_MM_MERGE (1 << 6)     /* Merge each loaded key with the local key by MVCC clock (multi-master). */
+#define RDBFLAGS_SHUTDOWN (1 << 7)     /* The last save before exit (multi-master: the replay queues in the file are complete). */
 
 /* When rdbLoadObject() returns NULL, the err flag is
  * set to hold the type of error that occurred */

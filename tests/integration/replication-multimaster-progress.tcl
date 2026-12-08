@@ -412,3 +412,115 @@ start_server {overrides {save {}}} {
 }
 }
 }
+
+start_server {tags {"repl external:skip"} overrides {save {}}} {
+start_server {overrides {save {}}} {
+start_server {overrides {save {}}} {
+    set nodeA [srv -2 client]
+    set nodeA_host [srv -2 host]
+    set nodeA_port [srv -2 port]
+    set nodeB [srv -1 client]
+    set nodeB_host [srv -1 host]
+    set nodeB_port [srv -1 port]
+    set nodeC [srv 0 client]
+    set nodeC_host [srv 0 host]
+    set nodeC_port [srv 0 port]
+
+    foreach n [list $nodeA $nodeB $nodeC] {
+        $n config set active-replica yes
+        $n config set multi-master yes
+        $n config set multi-master-no-forward yes
+        $n config set replica-read-only no
+        $n config set repl-diskless-sync-delay 0
+    }
+
+    test {MM restart repair: setup (A gets to C only on its forward link)} {
+        $nodeA replicaof add $nodeB_host $nodeB_port
+        $nodeA replicaof add $nodeC_host $nodeC_port
+        wait_for_condition 100 100 {
+            [status $nodeA master_link_status] eq {up}
+        } else {
+            fail "A did not connect"
+        }
+        foreach {n h p} [list $nodeB $nodeA_host $nodeA_port $nodeB $nodeC_host $nodeC_port $nodeC $nodeB_host $nodeB_port] {
+            $n replicaof add $h $p
+        }
+        wait_for_condition 100 100 {
+            [status $nodeB master_link_status] eq {up} && [status $nodeC master_link_status] eq {up}
+        } else {
+            fail "the mesh did not connect"
+        }
+        $nodeA set mm:crash:before v
+        wait_for_condition 100 50 {
+            [$nodeC get mm:crash:before] eq {v}
+        } else {
+            fail "the write of A did not get to C"
+        }
+        assert_equal 0 [status $nodeA mm_restart_repair]
+    }
+
+    test {MM restart repair: frames without ACK that a crash lost get to all nodes} {
+        $nodeA config rewrite
+        $nodeA save
+        $nodeC config set requirepass mmtestpass
+        $nodeC client kill type normal skipme yes
+        wait_for_condition 50 100 {
+            [mm_upstream_line_field $nodeA $nodeC_host $nodeC_port state] ne {up}
+        } else {
+            fail "the forward link of A to C did not stop"
+        }
+        for {set i 1} {$i <= 5} {incr i} {
+            $nodeA set "mm:crash:$i" "v$i"
+        }
+        wait_for_condition 100 50 {
+            [$nodeB get mm:crash:5] eq {v5}
+        } else {
+            fail "B did not get the writes of A"
+        }
+        assert_morethan [mm_upstream_line_field $nodeA $nodeC_host $nodeC_port replay_pending_frames] 0
+
+        exec kill -9 [srv -2 pid]
+        restart_server -2 true false
+        set nodeA [srv -2 client]
+        assert_equal {} [$nodeA get mm:crash:5]
+        assert {[status $nodeA mm_restart_repair] > 0}
+        assert_equal 0 [status $nodeA mm_origin_closed]
+        verify_log_message -2 "*queued frames can be lost. Repair: a merge from each upstream*" 0
+
+        $nodeC config set requirepass ""
+        wait_for_condition 200 100 {
+            [$nodeA get mm:crash:5] eq {v5} && [$nodeC get mm:crash:5] eq {v5} && [status $nodeA mm_restart_repair] == 0
+        } else {
+            fail "the restart repair did not complete: A=[$nodeA get mm:crash:5] C=[$nodeC get mm:crash:5] state=[status $nodeA mm_restart_repair]"
+        }
+        for {set i 1} {$i <= 5} {incr i} {
+            assert_equal "v$i" [$nodeC get "mm:crash:$i"]
+        }
+        verify_log_message -2 "*restart repair completed: all upstreams merged from this node*" 0
+        wait_for_condition 100 100 {
+            [$nodeA debug digest] eq [$nodeB debug digest] && [$nodeA debug digest] eq [$nodeC debug digest]
+        } else {
+            fail "the nodes do not have the same data"
+        }
+    }
+
+    test {MM restart repair: no repair after a shutdown that saves} {
+        wait_for_condition 100 100 {
+            [status $nodeA master_link_status] eq {up}
+        } else {
+            fail "A is not connected"
+        }
+        set repairs [count_log_message -2 "*queued frames can be lost. Repair*"]
+        restart_server -2 true false 1 save
+        set nodeA [srv -2 client]
+        assert_equal 0 [status $nodeA mm_restart_repair]
+        assert_equal $repairs [count_log_message -2 "*queued frames can be lost. Repair*"]
+        wait_for_condition 100 100 {
+            [status $nodeA master_link_status] eq {up}
+        } else {
+            fail "A did not connect after the restart"
+        }
+    }
+}
+}
+}
