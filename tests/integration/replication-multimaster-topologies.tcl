@@ -273,7 +273,12 @@ start_server {overrides {save {}}} {
         }
 
         for {set i 1} {$i <= 40} {incr i} {
-            $nodeA set "mm:overflow:$i" "v$i"
+            wait_for_condition 200 10 {
+                ![catch {$nodeA set "mm:overflow:$i" "v$i"} err] || ![string match {*MMQUEUEFULL*} $err]
+            } else {
+                fail "the queue of the primary of nodeA did not drain"
+            }
+            assert_equal "v$i" [$nodeA get "mm:overflow:$i"]
         }
 
         wait_for_condition 200 50 {
