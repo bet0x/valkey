@@ -3748,8 +3748,82 @@ static void forwardRawRReplayFrameToUpstreams(robj **argv, int argc, client *exc
     sdsfree(frame);
 }
 
+static struct {
+    int active;
+    int ops;
+    unsigned long long replay_id;
+    robj **argv;
+    int argc;
+    int cap;
+} rreplay_batch;
+
+static void rreplayBatchAppend(robj *o) {
+    if (rreplay_batch.argc == rreplay_batch.cap) {
+        rreplay_batch.cap = rreplay_batch.cap ? rreplay_batch.cap * 2 : 32;
+        rreplay_batch.argv = zrealloc(rreplay_batch.argv, sizeof(robj *) * rreplay_batch.cap);
+    }
+    rreplay_batch.argv[rreplay_batch.argc++] = o;
+}
+
+/* Put a frame into the local replication stream and send it to the upstreams. The call owns frame_argv.
+ * The frame enters the local replication stream, so reconnecting peers can PSYNC missed writes. */
+static void rreplaySendLocalFrame(robj **frame_argv, int frame_argc, unsigned long long replay_id) {
+    replicationFeedReplicas(-1, frame_argv, frame_argc);
+
+    sds frame = encodeRespCommandFromArgv(frame_argv, frame_argc);
+    if (frame) fanoutRReplayFrameToUpstreams(frame, replay_id, NULL, 1);
+    if (frame) sdsfree(frame);
+    freeOwnedArgvVector(frame_argv, frame_argc);
+}
+
+/* Start a batch: the RREPLAY frames of the next commands are kept, and replicationRReplayBatchEnd() sends them
+ * as one frame. propagatePendingCommands() uses this for a transaction or a script. */
+void replicationRReplayBatchBegin(void) {
+    serverAssert(!rreplay_batch.active);
+    rreplay_batch.active = 1;
+    rreplay_batch.ops = 0;
+    rreplay_batch.argc = 0;
+}
+
+/* Send the kept commands of a batch. One command goes as a normal frame, more than one as
+ * RREPLAY <origin> <dbid> <replay-id> <mvcc-ts> MULTI <n> [<dbid> <mvcc-ts> <argc> <command> [arg ...]] ...
+ * The dbid and the clock of the first command are also in the frame header. */
+void replicationRReplayBatchEnd(void) {
+    serverAssert(rreplay_batch.active);
+    rreplay_batch.active = 0;
+    if (rreplay_batch.ops == 0) return;
+    robj **ops = rreplay_batch.argv;
+    int ops_argc = rreplay_batch.argc;
+    int multi = rreplay_batch.ops > 1;
+    int frame_argc = 5 + (multi ? 2 + ops_argc : ops_argc - 3);
+    robj **frame_argv = zmalloc(sizeof(robj *) * frame_argc);
+    frame_argv[0] = createStringObject("RREPLAY", 7);
+    frame_argv[1] = createStringObject(server.runid, CONFIG_RUN_ID_SIZE);
+    frame_argv[2] = ops[0];
+    incrRefCount(ops[0]);
+    frame_argv[3] = createStringObjectFromLongLong((long long)rreplay_batch.replay_id);
+    frame_argv[4] = ops[1];
+    incrRefCount(ops[1]);
+    int j = 5;
+    if (multi) {
+        frame_argv[j++] = createStringObject("MULTI", 5);
+        frame_argv[j++] = createStringObjectFromLongLong(rreplay_batch.ops);
+        for (int i = 0; i < ops_argc; i++) frame_argv[j++] = ops[i];
+    } else {
+        for (int i = 3; i < ops_argc; i++) frame_argv[j++] = ops[i];
+        decrRefCount(ops[0]);
+        decrRefCount(ops[1]);
+        decrRefCount(ops[2]);
+    }
+    serverAssert(j == frame_argc);
+    rreplay_batch.argc = 0;
+    rreplay_batch.ops = 0;
+    rreplaySendLocalFrame(frame_argv, frame_argc, rreplay_batch.replay_id);
+}
+
 /* Encapsulate a locally generated command and send it upstream to the
  * connected primary as an active-active replay frame.
+ * In a batch (replicationRReplayBatchBegin()), the command is kept and all commands of the batch use one replay id.
  *
  * Format: RREPLAY <origin-uuid> <dbid> <replay-id> <mvcc-ts> <command> [arg ...] */
 void replicationFeedPrimaryWithRReplay(int dictid, robj **argv, int argc) {
@@ -3782,12 +3856,26 @@ void replicationFeedPrimaryWithRReplay(int dictid, robj **argv, int argc) {
         return;
     }
 
-    unsigned long long replay_id = ++server.rreplay_seq;
+    if (rreplay_batch.active && rreplay_batch.ops == 0) rreplay_batch.replay_id = ++server.rreplay_seq;
+    unsigned long long replay_id = rreplay_batch.active ? rreplay_batch.replay_id : ++server.rreplay_seq;
     uint64_t mvcc_ts = mvccNextLocalClock();
     char replay_tie_break[CONFIG_RUN_ID_SIZE + 32];
     snprintf(replay_tie_break, sizeof(replay_tie_break), "%s:%llu", server.runid, replay_id);
     mvccStampCommandKeys(payload_cmd, payload_argv, payload_argc, dictid, mvcc_ts, replay_tie_break);
     if (mvccIsFlushCommand(payload_cmd)) mvccApplyFlush(payload_cmd->proc == flushallCommand ? -1 : dictid, mvcc_ts, 0);
+
+    if (rreplay_batch.active) {
+        rreplayBatchAppend(createStringObjectFromLongLong(dictid));
+        rreplayBatchAppend(createStringObjectFromLongLong((long long)mvcc_ts));
+        rreplayBatchAppend(createStringObjectFromLongLong(payload_argc));
+        for (int j = 0; j < payload_argc; j++) {
+            incrRefCount(payload_argv[j]);
+            rreplayBatchAppend(payload_argv[j]);
+        }
+        rreplay_batch.ops++;
+        if (payload_owned) freeOwnedArgvVector(payload_argv, payload_argc);
+        return;
+    }
 
     int frame_argc = payload_argc + 5;
     robj **frame_argv = zmalloc(sizeof(robj *) * frame_argc);
@@ -3801,18 +3889,7 @@ void replicationFeedPrimaryWithRReplay(int dictid, robj **argv, int argc) {
         incrRefCount(frame_argv[j + 5]);
     }
 
-    /* In active-replica multi-master mode, RREPLAY frames must enter the local
-     * replication stream so reconnecting peers can PSYNC missed writes. */
-    replicationFeedReplicas(-1, frame_argv, frame_argc);
-
-    sds frame = encodeRespCommandFromArgv(frame_argv, frame_argc);
-    if (frame) fanoutRReplayFrameToUpstreams(frame, replay_id, NULL, 1);
-    if (frame) sdsfree(frame);
-
-    for (int j = 0; j < frame_argc; j++) {
-        decrRefCount(frame_argv[j]);
-    }
-    zfree(frame_argv);
+    rreplaySendLocalFrame(frame_argv, frame_argc, replay_id);
     if (payload_owned) freeOwnedArgvVector(payload_argv, payload_argc);
 }
 
@@ -4813,6 +4890,174 @@ void replconfCommand(client *c) {
     addReply(c, shared.ok);
 }
 
+#define RREPLAY_APPLY_ERR -1
+#define RREPLAY_APPLY_STALE 0
+#define RREPLAY_APPLY_RELAY 1
+
+/* Return 1 if the payload command of an RREPLAY frame can be replayed. Else log the reason and return 0. */
+static int rreplayPayloadIsValid(struct serverCommand *payload_cmd, robj **payload_argv, int payload_argc) {
+    const char *unsupported_reason = NULL;
+    if (!rreplayCommandIsSupported(payload_cmd, payload_argv, payload_argc, &unsupported_reason)) {
+        serverLog(LL_WARNING, "Invalid RREPLAY from primary: command '%s' rejected: %s",
+                  payload_cmd->fullname, unsupported_reason ? unsupported_reason : "unsupported");
+        return 0;
+    }
+
+    if (payload_cmd->proc == multiCommand || payload_cmd->proc == execCommand || payload_cmd->proc == discardCommand ||
+        payload_cmd->proc == watchCommand || payload_cmd->proc == unwatchCommand || payload_cmd->proc == evalCommand ||
+        payload_cmd->proc == evalShaCommand || payload_cmd->proc == fcallCommand || payload_cmd->proc == fcallroCommand) {
+        serverLog(LL_WARNING, "Invalid RREPLAY from primary: command '%s' is not supported in replay", payload_cmd->fullname);
+        return 0;
+    }
+    return 1;
+}
+
+/* Apply one payload command of an RREPLAY frame with the LWW checks.
+ * Return RREPLAY_APPLY_ERR for a bad frame (the caller disconnects the link), RREPLAY_APPLY_STALE if no part of
+ * the command is fresh and the frame must not be relayed, or RREPLAY_APPLY_RELAY if the caller relays the frame. */
+static int rreplayApplyPayload(client *c, struct serverCommand *payload_cmd, robj **payload_argv, int payload_argc,
+                               long long dbid, uint64_t mvcc_ts, const char *replay_tie_break) {
+    robj **exec_payload_argv = NULL;
+    int exec_payload_argc = 0;
+    if (mvcc_ts > 0 && dbid >= 0 && mvccIsKeyDeleteCommand(payload_cmd)) {
+        exec_payload_argv = mvccBuildFreshDeletePayload(payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break, &exec_payload_argc);
+        if (exec_payload_argv == NULL) return RREPLAY_APPLY_RELAY;
+    } else if (mvcc_ts > 0 && mvccIsElementWrite(payload_cmd, payload_argv, payload_argc, (int)dbid)) {
+        exec_payload_argv = mvccBuildFreshElementPayload(&payload_cmd, payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break, &exec_payload_argc);
+        if (exec_payload_argv == NULL) return RREPLAY_APPLY_RELAY;
+    } else if (payload_cmd->proc == msetCommand && mvcc_ts > 0 && dbid >= 0) {
+        exec_payload_argv = mvccBuildFreshMsetPayload(payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break,
+                                                      &exec_payload_argc);
+        if (exec_payload_argv == NULL || exec_payload_argc <= 1) {
+            if (exec_payload_argv) freeOwnedArgvVector(exec_payload_argv, exec_payload_argc);
+            return RREPLAY_APPLY_STALE;
+        }
+    } else if (!mvccCommandIsFresh(payload_cmd, payload_argv, payload_argc, dbid, mvcc_ts, replay_tie_break)) {
+        return RREPLAY_APPLY_STALE;
+    } else {
+        exec_payload_argv = cloneArgvWithRef(payload_argv, payload_argc);
+        exec_payload_argc = payload_argc;
+        if (exec_payload_argv == NULL) {
+            serverLog(LL_WARNING, "Invalid RREPLAY from primary: could not allocate payload argv clone");
+            return RREPLAY_APPLY_ERR;
+        }
+    }
+
+    if (mvccIsFlushCommand(payload_cmd)) {
+        mvccApplyFlush(payload_cmd->proc == flushallCommand ? -1 : (int)dbid, mvcc_ts, 1);
+        freeOwnedArgvVector(exec_payload_argv, exec_payload_argc);
+        return RREPLAY_APPLY_RELAY;
+    }
+
+    /* Execute replay payload through a fake client so replication links do
+     * not generate direct command replies (which would disconnect replicas). */
+    client *exec_client = createClient(NULL);
+    if (exec_client == NULL) {
+        serverLog(LL_WARNING, "Invalid RREPLAY from primary: could not allocate execution client");
+        freeOwnedArgvVector(exec_payload_argv, exec_payload_argc);
+        return RREPLAY_APPLY_ERR;
+    }
+    exec_client->raw_flag = 0;
+    exec_client->flag.fake = 1;
+    exec_client->flag.deny_blocking = 1;
+    if (dbid >= 0) {
+        if (selectDb(exec_client, (int)dbid) != C_OK) {
+            serverLog(LL_WARNING, "Invalid RREPLAY from primary: could not switch to dbid %lld", dbid);
+            freeClient(exec_client);
+            freeOwnedArgvVector(exec_payload_argv, exec_payload_argc);
+            return RREPLAY_APPLY_ERR;
+        }
+    } else {
+        selectDb(exec_client, c->db->id);
+    }
+    exec_client->argc = exec_payload_argc;
+    exec_client->argv = exec_payload_argv;
+    exec_client->argv_len = exec_payload_argc;
+    exec_client->cmd = payload_cmd;
+    exec_client->lastcmd = payload_cmd;
+    exec_client->realcmd = payload_cmd;
+    exec_client->slot = -1;
+
+    /* Keep AOF propagation behavior, but avoid direct command replication.
+     * The raw RREPLAY frame is forwarded through the replication stream path. */
+    mstime_t time_snapshot = server.cmd_time_snapshot;
+    if (mvcc_ts > 0) server.cmd_time_snapshot = (mstime_t)(mvcc_ts / 1000);
+    server.rreplay_exec_depth++;
+    call(exec_client, CMD_CALL_PROPAGATE_AOF);
+    server.rreplay_exec_depth--;
+    server.cmd_time_snapshot = time_snapshot;
+    mvccStampCommandKeys(payload_cmd, exec_payload_argv, exec_payload_argc, dbid, mvcc_ts, replay_tie_break);
+    if (exec_client->flag.blocked) {
+        serverLog(LL_WARNING, "Invalid RREPLAY from primary: payload command '%s' blocked", payload_cmd->fullname);
+        freeClient(exec_client);
+        return RREPLAY_APPLY_ERR;
+    }
+    freeClient(exec_client);
+    return RREPLAY_APPLY_RELAY;
+}
+
+/* Apply a batch frame: RREPLAY <origin> <dbid> <replay-id> <mvcc-ts> MULTI <n> [<dbid> <mvcc-ts> <argc> <command> [arg ...]] ...
+ * A batch is the write commands of one transaction or one script of the origin. All commands are checked first, then
+ * applied in this call, so no other client sees a part of the batch. Each command has its own clock and the LWW checks
+ * of a single frame. Return RREPLAY_APPLY_RELAY if a command was applied or relayed, else as rreplayApplyPayload(). */
+static int rreplayApplyBatch(client *c, const char *origin_uuid, unsigned long long replay_id) {
+    typedef struct {
+        struct serverCommand *cmd;
+        robj **argv;
+        int argc;
+        long long dbid;
+        uint64_t ts;
+    } batchOp;
+    long long n = 0;
+    int pos = 6;
+    if (c->argc < 7 || getLongLongFromObject(c->argv[pos++], &n) != C_OK || n <= 0 || n > c->argc) {
+        serverLog(LL_WARNING, "Invalid RREPLAY batch: bad command count");
+        return RREPLAY_APPLY_ERR;
+    }
+    batchOp *ops = zmalloc(sizeof(*ops) * n);
+    for (long long i = 0; i < n; i++) {
+        long long dbid = -1, ts = 0, argc = 0;
+        if (pos + 3 > c->argc || getLongLongFromObject(c->argv[pos], &dbid) != C_OK || dbid < 0 ||
+            dbid >= server.dbnum || getLongLongFromObject(c->argv[pos + 1], &ts) != C_OK || ts <= 0 ||
+            getLongLongFromObject(c->argv[pos + 2], &argc) != C_OK || argc <= 0 || argc > c->argc - pos - 3) {
+            serverLog(LL_WARNING, "Invalid RREPLAY batch: bad header of command %lld", i);
+            zfree(ops);
+            return RREPLAY_APPLY_ERR;
+        }
+        pos += 3;
+        struct serverCommand *cmd = lookupCommand(c->argv + pos, (int)argc);
+        sds err = NULL;
+        if (cmd == NULL || !commandCheckArity(cmd, (int)argc, &err) || !rreplayPayloadIsValid(cmd, c->argv + pos, (int)argc)) {
+            serverLog(LL_WARNING, "Invalid RREPLAY batch: command %lld is not valid%s%s", i, err ? ": " : "", err ? err : "");
+            sdsfree(err);
+            zfree(ops);
+            return RREPLAY_APPLY_ERR;
+        }
+        ops[i] = (batchOp){cmd, c->argv + pos, (int)argc, dbid, (uint64_t)ts};
+        pos += (int)argc;
+    }
+    if (pos != c->argc) {
+        serverLog(LL_WARNING, "Invalid RREPLAY batch: %d extra arguments", c->argc - pos);
+        zfree(ops);
+        return RREPLAY_APPLY_ERR;
+    }
+
+    char replay_tie_break[CONFIG_RUN_ID_SIZE + 32];
+    snprintf(replay_tie_break, sizeof(replay_tie_break), "%s:%llu", origin_uuid, replay_id);
+    int result = RREPLAY_APPLY_STALE;
+    for (long long i = 0; i < n; i++) {
+        if (ops[i].ts > server.mvcc_clock) server.mvcc_clock = ops[i].ts;
+        int r = rreplayApplyPayload(c, ops[i].cmd, ops[i].argv, ops[i].argc, ops[i].dbid, ops[i].ts, replay_tie_break);
+        if (r == RREPLAY_APPLY_ERR) {
+            zfree(ops);
+            return RREPLAY_APPLY_ERR;
+        }
+        if (r == RREPLAY_APPLY_RELAY) result = RREPLAY_APPLY_RELAY;
+    }
+    zfree(ops);
+    return result;
+}
+
 /* RREPLAY <origin-uuid> <dbid> <replay-id> [<mvcc-ts>] <command> [arg ...]
  * Internal active-active replay wrapper.
  *
@@ -4899,6 +5144,19 @@ void rreplayCommand(client *c) {
 
     int payload_argc = c->argc - payload_start;
     robj **payload_argv = c->argv + payload_start;
+    if (payload_start == 5 && sdsEncodedObject(payload_argv[0]) && !strcasecmp(objectGetVal(payload_argv[0]), "MULTI")) {
+        int result = rreplayApplyBatch(c, origin_uuid, replay_id);
+        if (result == RREPLAY_APPLY_ERR) {
+            freeClientAsync(c);
+            return;
+        }
+        if (result == RREPLAY_APPLY_STALE) {
+            if (from_primary_link) c->flag.skip_repl_stream_propagation = 1;
+            if (should_ack_peer_sender) addReplyLongLong(c, replay_id_ll);
+            return;
+        }
+        goto relay;
+    }
     struct serverCommand *payload_cmd = lookupCommand(payload_argv, payload_argc);
     if (!payload_cmd && payload_start == 5) {
         /* Backward compatibility: accept older frame format without mvcc-ts. */
@@ -4924,114 +5182,23 @@ void rreplayCommand(client *c) {
     }
     sdsfree(err);
 
-    const char *unsupported_reason = NULL;
-    if (!rreplayCommandIsSupported(payload_cmd, payload_argv, payload_argc, &unsupported_reason)) {
-        serverLog(LL_WARNING, "Invalid RREPLAY from primary: command '%s' rejected: %s",
-                  payload_cmd->fullname, unsupported_reason ? unsupported_reason : "unsupported");
-        freeClientAsync(c);
-        return;
-    }
-
-    if (payload_cmd->proc == multiCommand || payload_cmd->proc == execCommand || payload_cmd->proc == discardCommand ||
-        payload_cmd->proc == watchCommand || payload_cmd->proc == unwatchCommand || payload_cmd->proc == evalCommand ||
-        payload_cmd->proc == evalShaCommand || payload_cmd->proc == fcallCommand || payload_cmd->proc == fcallroCommand) {
-        serverLog(LL_WARNING, "Invalid RREPLAY from primary: command '%s' is not supported in replay", payload_cmd->fullname);
+    if (!rreplayPayloadIsValid(payload_cmd, payload_argv, payload_argc)) {
         freeClientAsync(c);
         return;
     }
 
     char replay_tie_break[CONFIG_RUN_ID_SIZE + 32];
     snprintf(replay_tie_break, sizeof(replay_tie_break), "%s:%llu", (char *)origin_uuid, replay_id);
-
-    robj **exec_payload_argv = NULL;
-    int exec_payload_argc = 0;
-    int outer_argc = c->argc;
-    robj **outer_argv = c->argv;
-    if (mvcc_ts > 0 && dbid >= 0 && mvccIsKeyDeleteCommand(payload_cmd)) {
-        exec_payload_argv = mvccBuildFreshDeletePayload(payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break, &exec_payload_argc);
-        if (exec_payload_argv == NULL) goto relay;
-    } else if (mvcc_ts > 0 && mvccIsElementWrite(payload_cmd, payload_argv, payload_argc, (int)dbid)) {
-        exec_payload_argv = mvccBuildFreshElementPayload(&payload_cmd, payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break, &exec_payload_argc);
-        if (exec_payload_argv == NULL) goto relay;
-    } else if (payload_cmd->proc == msetCommand && mvcc_ts > 0 && dbid >= 0) {
-        exec_payload_argv = mvccBuildFreshMsetPayload(payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break,
-                                                      &exec_payload_argc);
-        if (exec_payload_argv == NULL || exec_payload_argc <= 1) {
-            if (from_primary_link) {
-                c->flag.skip_repl_stream_propagation = 1;
-            }
-            if (should_ack_peer_sender) addReplyLongLong(c, replay_id_ll);
-            return;
-        }
-    } else if (!mvccCommandIsFresh(payload_cmd, payload_argv, payload_argc, dbid, mvcc_ts, replay_tie_break)) {
-        if (from_primary_link) {
-            c->flag.skip_repl_stream_propagation = 1;
-        }
+    int result = rreplayApplyPayload(c, payload_cmd, payload_argv, payload_argc, dbid, mvcc_ts, replay_tie_break);
+    if (result == RREPLAY_APPLY_ERR) {
+        freeClientAsync(c);
+        return;
+    }
+    if (result == RREPLAY_APPLY_STALE) {
+        if (from_primary_link) c->flag.skip_repl_stream_propagation = 1;
         if (should_ack_peer_sender) addReplyLongLong(c, replay_id_ll);
         return;
-    } else {
-        exec_payload_argv = cloneArgvWithRef(payload_argv, payload_argc);
-        exec_payload_argc = payload_argc;
-        if (exec_payload_argv == NULL) {
-            serverLog(LL_WARNING, "Invalid RREPLAY from primary: could not allocate payload argv clone");
-            freeClientAsync(c);
-            return;
-        }
     }
-
-    if (mvccIsFlushCommand(payload_cmd)) {
-        mvccApplyFlush(payload_cmd->proc == flushallCommand ? -1 : (int)dbid, mvcc_ts, 1);
-        freeOwnedArgvVector(exec_payload_argv, exec_payload_argc);
-        goto relay;
-    }
-
-    /* Execute replay payload through a fake client so replication links do
-     * not generate direct command replies (which would disconnect replicas). */
-    client *exec_client = createClient(NULL);
-    if (exec_client == NULL) {
-        serverLog(LL_WARNING, "Invalid RREPLAY from primary: could not allocate execution client");
-        freeOwnedArgvVector(exec_payload_argv, exec_payload_argc);
-        freeClientAsync(c);
-        return;
-    }
-    exec_client->raw_flag = 0;
-    exec_client->flag.fake = 1;
-    exec_client->flag.deny_blocking = 1;
-    if (dbid >= 0) {
-        if (selectDb(exec_client, (int)dbid) != C_OK) {
-            serverLog(LL_WARNING, "Invalid RREPLAY from primary: could not switch to dbid %lld", dbid);
-            freeClient(exec_client);
-            freeOwnedArgvVector(exec_payload_argv, exec_payload_argc);
-            freeClientAsync(c);
-            return;
-        }
-    } else {
-        selectDb(exec_client, c->db->id);
-    }
-    exec_client->argc = exec_payload_argc;
-    exec_client->argv = exec_payload_argv;
-    exec_client->argv_len = exec_payload_argc;
-    exec_client->cmd = payload_cmd;
-    exec_client->lastcmd = payload_cmd;
-    exec_client->realcmd = payload_cmd;
-    exec_client->slot = -1;
-
-    /* Keep AOF propagation behavior, but avoid direct command replication.
-     * The raw RREPLAY frame is forwarded through the replication stream path. */
-    mstime_t time_snapshot = server.cmd_time_snapshot;
-    if (mvcc_ts > 0) server.cmd_time_snapshot = (mstime_t)(mvcc_ts / 1000);
-    server.rreplay_exec_depth++;
-    call(exec_client, CMD_CALL_PROPAGATE_AOF);
-    server.rreplay_exec_depth--;
-    server.cmd_time_snapshot = time_snapshot;
-    mvccStampCommandKeys(payload_cmd, exec_payload_argv, exec_payload_argc, dbid, mvcc_ts, replay_tie_break);
-    if (exec_client->flag.blocked) {
-        serverLog(LL_WARNING, "Invalid RREPLAY from primary: payload command '%s' blocked", payload_cmd->fullname);
-        freeClient(exec_client);
-        freeClientAsync(c);
-        return;
-    }
-    freeClient(exec_client);
 
 relay:
     /* For commands received from a replica link (peer -> primary path), relay
@@ -5039,10 +5206,8 @@ relay:
      * For primary links (primary -> replica path), commandProcessed() handles
      * relaying by proxying the already-applied stream bytes. */
     if (!server.multi_master_no_forward && (from_replica_link || from_peer_link)) {
-        replicationFeedReplicas(-1, outer_argv, outer_argc);
-    }
-    if (!server.multi_master_no_forward && (from_replica_link || from_peer_link)) {
-        forwardRawRReplayFrameToUpstreams(outer_argv, outer_argc, c);
+        replicationFeedReplicas(-1, c->argv, c->argc);
+        forwardRawRReplayFrameToUpstreams(c->argv, c->argc, c);
     }
 
     if (should_ack_peer_sender) addReplyLongLong(c, replay_id_ll);

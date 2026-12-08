@@ -3777,11 +3777,16 @@ static void propagatePendingCommands(void) {
         transaction = 0;
     }
 
+    int multi_target = 0;
+    for (j = 0; j < server.also_propagate.numops; j++) multi_target |= server.also_propagate.ops[j].target;
+    int rreplay_batch = transaction && server.active_replica && server.multi_master;
+
     if (transaction) {
         /* We use dbid=-1 to indicate we do not want to replicate SELECT.
          * It'll be inserted together with the next command (inside the MULTI) */
-        propagateNow(-1, &shared.multi, 1, PROPAGATE_AOF | PROPAGATE_REPL, -1);
+        propagateNow(-1, &shared.multi, 1, multi_target, -1);
     }
+    if (rreplay_batch) replicationRReplayBatchBegin();
 
     for (j = 0; j < server.also_propagate.numops; j++) {
         rop = &server.also_propagate.ops[j];
@@ -3789,9 +3794,10 @@ static void propagatePendingCommands(void) {
         propagateNow(rop->dbid, rop->argv, rop->argc, rop->target, rop->slot);
     }
 
+    if (rreplay_batch) replicationRReplayBatchEnd();
     if (transaction) {
         /* We use dbid=-1 to indicate we do not want to replicate select */
-        propagateNow(-1, &shared.exec, 1, PROPAGATE_AOF | PROPAGATE_REPL, -1);
+        propagateNow(-1, &shared.exec, 1, multi_target, -1);
     }
 
     serverOpArrayFree(&server.also_propagate);

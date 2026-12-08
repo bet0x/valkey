@@ -190,6 +190,59 @@ start_server {overrides {save {}}} {
         assert_equal fromB [$nodeB get c:noprimary]
     }
 
+    proc mm_next_rreplay {repl} {
+        while 1 {
+            set cmd [read_from_replication_stream $repl]
+            if {$cmd eq {}} {fail "no RREPLAY frame in the replication stream"}
+            if {[string tolower [lindex $cmd 0]] eq {rreplay}} {return $cmd}
+        }
+    }
+
+    test {MM transaction and script go to the peer as one RREPLAY frame} {
+        $nodeB select 9
+        set repl [attach_to_replication_stream]
+        $nodeB multi
+        $nodeB set t:a 1
+        $nodeB hset t:h f v
+        $nodeB exec
+        $nodeB eval {server.call('set', KEYS[1], '1'); server.call('sadd', KEYS[2], 'm')} 2 t:s1 t:s2
+        set tx [mm_next_rreplay $repl]
+        set script [mm_next_rreplay $repl]
+        close_replication_stream $repl
+        assert_match {rreplay * 9 * * MULTI 2 9 * 3 set t:a 1 9 * 4 hset t:h f v} $tx
+        assert_match {rreplay * 9 * * MULTI 2 9 * 3 set t:s1 1 9 * 3 sadd t:s2 m} $script
+        wait_for_condition 50 20 {
+            [$nodeA get t:a] eq {1} && [$nodeA hget t:h f] eq {v} && [$nodeA get t:s1] eq {1} && [$nodeA sismember t:s2 m]
+        } else {
+            fail "the batch of nodeB did not replicate to nodeA"
+        }
+    }
+
+    test {MM RREPLAY batch applies each command with its own clock} {
+        set t0 [clock microseconds]
+        after 2
+        $nodeA set t:b3 local
+        set t1 [clock microseconds]
+        set peer [valkey_client -1]
+        $peer select 9
+        assert_equal OK [$peer replconf capa rreplay-peer]
+        assert_equal 7 [$peer rreplay 3333333333333333333333333333333333333333 9 7 $t0 MULTI 3 9 $t0 3 set t:b3 old 9 $t1 3 set t:b4 new 9 [expr {$t1 + 1}] 3 set t:b5 new]
+        $peer close
+        assert_equal local [$nodeA get t:b3]
+        assert_equal new [$nodeA get t:b4]
+        assert_equal new [$nodeA get t:b5]
+    }
+
+    test {MM RREPLAY batch with a bad command count is rejected} {
+        set ts [clock microseconds]
+        set peer [valkey_client -1]
+        $peer select 9
+        assert_equal OK [$peer replconf capa rreplay-peer]
+        catch {$peer rreplay 4444444444444444444444444444444444444444 9 1 $ts MULTI 2 9 $ts 3 set t:bad v}
+        $peer close
+        assert_equal 0 [$nodeA exists t:bad]
+    }
+
     test {MM command: SWAPDB is rejected with an error also on a node without a primary} {
         assert_error {MMNOREPL*} {$nodeB swapdb 9 10}
     }
