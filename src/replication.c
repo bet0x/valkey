@@ -1542,6 +1542,89 @@ void replicationMVCCSetKeyClock(int dbid, robj *key, uint64_t ts) {
     mvccSetKeyTieBreak(dbid, key, NULL);
 }
 
+/* Return 1 if a key from a peer RDB must replace the local key. A newer local DEL (a key clock without a key) wins.
+ * A key without a clock never wins against a key with a clock. With equal clocks, the higher tie-break wins. */
+static int mvccLoadedKeyWins(int dbid, robj *keyobj, uint64_t ts, const char *tie_break) {
+    uint64_t local = mvccGetKeyClock(dbid, keyobj);
+    if (ts != local) return ts > local;
+    if (ts == 0) return 1;
+    char *local_tie_break = mvccGetKeyTieBreak(dbid, keyobj);
+    if (tie_break == NULL || local_tie_break == NULL) return 1;
+    return strcmp(tie_break, local_tie_break) >= 0;
+}
+
+static uint64_t rdbInfoMVCCKeyClock(const rdbSaveInfo *rsi, sds mvcc_key) {
+    if (rsi == NULL || rsi->mvcc_key_clock == NULL) return 0;
+    dictEntry *de = dictFind(rsi->mvcc_key_clock, mvcc_key);
+    uint64_t *clockp = de ? dictGetVal(de) : NULL;
+    return clockp ? *clockp : 0;
+}
+
+static char *rdbInfoMVCCKeyTieBreak(const rdbSaveInfo *rsi, sds mvcc_key) {
+    if (rsi == NULL || rsi->mvcc_key_tie_break == NULL) return NULL;
+    dictEntry *de = dictFind(rsi->mvcc_key_tie_break, mvcc_key);
+    return de ? dictGetVal(de) : NULL;
+}
+
+static void mvccAcceptKeyClock(int dbid, robj *keyobj, uint64_t ts, const char *tie_break) {
+    if (ts == 0) return;
+    mvccSetKeyClock(dbid, keyobj, ts);
+    mvccSetKeyTieBreak(dbid, keyobj, tie_break);
+    if (ts > server.mvcc_clock) server.mvcc_clock = ts;
+}
+
+/* Merge one key of a peer RDB into the local data with LWW.
+ * Return 1 if the caller must add the loaded key (the local key is removed first), or 0 if it must discard it. */
+int replicationMVCCMergeLoadedKey(serverDb *db, sds key, rdbSaveInfo *rsi) {
+    robj keyobj;
+    initStaticStringObject(keyobj, key);
+    sds mvcc_key = mvccComposeKey(db->id, &keyobj);
+    uint64_t ts = rdbInfoMVCCKeyClock(rsi, mvcc_key);
+    char *tie_break = rdbInfoMVCCKeyTieBreak(rsi, mvcc_key);
+    sdsfree(mvcc_key);
+
+    if (!mvccLoadedKeyWins(db->id, &keyobj, ts, tie_break)) return 0;
+    if (dbFind(db, key) != NULL) dbSyncDelete(db, &keyobj);
+    mvccAcceptKeyClock(db->id, &keyobj, ts, tie_break);
+    signalModifiedKey(NULL, db, &keyobj);
+    return 1;
+}
+
+/* Apply the MVCC state of a peer RDB after a merge load. Never move a clock backward.
+ * A peer key clock that is newer than the local clock, but has no loaded key, is a DEL on the peer: remove the local key. */
+void replicationMergeRdbMVCCState(const rdbSaveInfo *rsi) {
+    if (rsi == NULL) return;
+    if (rsi->mvcc_clock > server.mvcc_clock) server.mvcc_clock = rsi->mvcc_clock;
+    if (rsi->mvcc_key_clock == NULL || server.mvcc_key_clock == NULL) return;
+
+    unsigned long deleted = 0;
+    dictIterator di;
+    dictInitIterator(&di, rsi->mvcc_key_clock);
+    dictEntry *de;
+    while ((de = dictNext(&di)) != NULL) {
+        sds mvcc_key = dictGetKey(de);
+        uint64_t *clockp = dictGetVal(de);
+        if (clockp == NULL || *clockp == 0 || sdslen(mvcc_key) <= sizeof(uint64_t)) continue;
+        uint64_t dbid_be;
+        memcpy(&dbid_be, mvcc_key, sizeof(dbid_be));
+        uint64_t dbid = ntohu64(dbid_be);
+        if (dbid >= (uint64_t)server.dbnum) continue;
+
+        robj *keyobj = createStringObject(mvcc_key + sizeof(uint64_t), sdslen(mvcc_key) - sizeof(uint64_t));
+        if (*clockp > mvccGetKeyClock((int)dbid, keyobj)) {
+            serverDb *db = server.db[dbid];
+            if (db != NULL && dbFind(db, objectGetVal(keyobj)) != NULL) {
+                dbDelete(db, keyobj);
+                signalModifiedKey(NULL, db, keyobj);
+                deleted++;
+            }
+            mvccAcceptKeyClock((int)dbid, keyobj, *clockp, rdbInfoMVCCKeyTieBreak(rsi, mvcc_key));
+        }
+        decrRefCount(keyobj);
+    }
+    if (deleted) serverLog(LL_NOTICE, "MM merge: removed %lu local keys that the peer deleted later", deleted);
+}
+
 static int mvccCommandIsFresh(struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break) {
     if (ts == 0 || dbid < 0 || cmd == NULL) return 1;
 
@@ -4587,7 +4670,10 @@ void replicaAfterLoadPrimaryRDB(connection *conn, rdbSaveInfo *rsi) {
      * during FULLRESYNC, otherwise peers may inherit each other's upstream
      * topology (including self-references). */
     syncUpstreamRuntimeWithConfigured();
-    replicationApplyRdbMVCCState(rsi);
+    if (server.active_replica && server.multi_master)
+        replicationMergeRdbMVCCState(rsi);
+    else
+        replicationApplyRdbMVCCState(rsi);
     replicationApplyRdbRReplaySeen(rsi);
 
     /* Final setup of the connected replica <- primary link */
@@ -4647,8 +4733,10 @@ int replicaLoadPrimaryRDBFromSocket(connection *conn, char *buf, char *eofmark, 
     functionsLibCtx *temp_functions_lib_ctx = NULL;
     int empty_db_flags = server.repl_replica_lazy_flush ? EMPTYDB_ASYNC : EMPTYDB_NO_FLAGS;
     int asyncLoading = 0;
+    int mm_merge = server.active_replica && server.multi_master;
+    int swapdb = server.repl_diskless_load == REPL_DISKLESS_LOAD_SWAPDB && !mm_merge;
 
-    if (server.repl_diskless_load == REPL_DISKLESS_LOAD_SWAPDB) {
+    if (swapdb) {
         /* Initialize empty tempDb dictionaries. */
         diskless_load_tempDb = disklessLoadInitTempDb();
         temp_functions_lib_ctx = disklessLoadFunctionsLibCtxCreate();
@@ -4686,7 +4774,10 @@ int replicaLoadPrimaryRDBFromSocket(connection *conn, char *buf, char *eofmark, 
     rdbLoadingCtx loadingCtx = {.dbarray = dbarray, .functions_lib_ctx = functions_lib_ctx};
     /* If we aren't using the swapdb method, then we want to empty the data before loading the rdb */
     int flags = RDBFLAGS_REPLICATION;
-    if (server.repl_diskless_load != REPL_DISKLESS_LOAD_SWAPDB) flags |= RDBFLAGS_EMPTY_DATA;
+    if (mm_merge)
+        flags |= RDBFLAGS_MM_MERGE;
+    else if (!swapdb)
+        flags |= RDBFLAGS_EMPTY_DATA;
     int retval = rdbLoadRioWithLoadingCtxScopedRdb(&rdb, flags, rsi, &loadingCtx);
     if (retval != RDB_OK) {
         /* RDB loading failed. */
@@ -4705,7 +4796,7 @@ int replicaLoadPrimaryRDBFromSocket(connection *conn, char *buf, char *eofmark, 
         stopLoading(0);
         rioFreeConn(&rdb, NULL);
 
-        if (server.repl_diskless_load == REPL_DISKLESS_LOAD_SWAPDB) {
+        if (swapdb) {
             /* Discard potentially partially loaded tempDb. */
             moduleFireServerEvent(VALKEYMODULE_EVENT_REPL_ASYNC_LOAD, VALKEYMODULE_SUBEVENT_REPL_ASYNC_LOAD_ABORTED,
                                   NULL);
@@ -4717,6 +4808,8 @@ int replicaLoadPrimaryRDBFromSocket(connection *conn, char *buf, char *eofmark, 
             /* If we received RDB_INCOMPATIBLE, the old data was preserved */
             if (retval == RDB_INCOMPATIBLE) {
                 serverLog(LL_NOTICE, "PRIMARY <-> REPLICA sync: RDB version or signature incompatible, old data preserved");
+            } else if (mm_merge) {
+                serverLog(LL_NOTICE, "PRIMARY <-> REPLICA sync: keeping the partly merged data (multi-master)");
             } else {
                 /* Remove the half-loaded data in case the load failed for other reasons. */
                 serverLog(LL_NOTICE, "PRIMARY <-> REPLICA sync: Discarding the half-loaded data");
@@ -4732,7 +4825,7 @@ int replicaLoadPrimaryRDBFromSocket(connection *conn, char *buf, char *eofmark, 
     }
 
     /* RDB loading succeeded if we reach this point. */
-    if (server.repl_diskless_load == REPL_DISKLESS_LOAD_SWAPDB) {
+    if (swapdb) {
         /* We will soon swap main db with tempDb and replicas will start
          * to apply data from new primary, we must discard the cached
          * primary structure and force resync of sub-replicas. */
@@ -4765,8 +4858,30 @@ int replicaLoadPrimaryRDBFromSocket(connection *conn, char *buf, char *eofmark, 
     return C_OK;
 }
 
+/* Multi-master: merge the received RDB into the local data. Do not empty the local data, and do not put the
+ * received file in place of dbfilename, because it does not hold the merged dataset. */
+static int replicaMergePrimaryRDBFromDisk(rdbSaveInfo *rsi) {
+    replicationAttachToNewPrimary();
+    serverLog(LL_NOTICE, "PRIMARY <-> REPLICA sync: Merging DB in memory (multi-master)");
+    int retval = rdbLoad(server.repl_transfer_tmpfile, rsi, RDBFLAGS_REPLICATION | RDBFLAGS_MM_MERGE);
+    if (retval != RDB_OK) {
+        serverLog(LL_WARNING, "Failed trying to merge the PRIMARY synchronization DB from disk, check server logs. "
+                              "Keeping the partly merged data.");
+        rdbFreeSaveInfo(rsi);
+        return C_ERR;
+    }
+    bg_unlink(server.repl_transfer_tmpfile);
+    zfree(server.repl_transfer_tmpfile);
+    close(server.repl_transfer_fd);
+    server.repl_transfer_fd = -1;
+    server.repl_transfer_tmpfile = NULL;
+    server.dirty++;
+    return C_OK;
+}
+
 int replicaLoadPrimaryRDBFromDisk(rdbSaveInfo *rsi) {
     int empty_db_flags = server.repl_replica_lazy_flush ? EMPTYDB_ASYNC : EMPTYDB_NO_FLAGS;
+    int mm_merge = server.active_replica && server.multi_master;
     /* Make sure the new file (also used for persistence) is fully synced
      * (not covered by earlier calls to rdb_fsync_range). */
     if (fsync(server.repl_transfer_fd) == -1) {
@@ -4776,6 +4891,8 @@ int replicaLoadPrimaryRDBFromDisk(rdbSaveInfo *rsi) {
                   strerror(errno));
         return C_ERR;
     }
+
+    if (mm_merge) return replicaMergePrimaryRDBFromDisk(rsi);
 
     /* Rename rdb like renaming rewrite aof asynchronously. */
     int old_rdb_fd = open(server.rdb_filename, O_RDONLY | O_NONBLOCK);

@@ -1405,6 +1405,10 @@ void rdbFreeSaveInfo(rdbSaveInfo *rsi) {
         dictRelease(rsi->mvcc_key_clock);
         rsi->mvcc_key_clock = NULL;
     }
+    if (rsi->mvcc_key_tie_break) {
+        dictRelease(rsi->mvcc_key_tie_break);
+        rsi->mvcc_key_tie_break = NULL;
+    }
 
     if (rsi->repl_runtime_entries) {
         for (int i = 0; i < rsi->repl_runtime_count; i++) {
@@ -1552,7 +1556,9 @@ int rdbSaveInfoAuxFields(rio *rdb, int rdbflags, rdbSaveInfo *rsi) {
         server.mvcc_rdb_clock_entries_dropped_last_save = 0;
         if (mvcc_count) {
             unsigned long cap = 0;
-            if (server.mvcc_rdb_clock_max_entries > 0) {
+            if (rdbflags & RDBFLAGS_REPLICATION) {
+                cap = mvcc_count;
+            } else if (server.mvcc_rdb_clock_max_entries > 0) {
                 unsigned long long configured_cap = (unsigned long long)server.mvcc_rdb_clock_max_entries;
                 cap = configured_cap > ULONG_MAX ? ULONG_MAX : (unsigned long)configured_cap;
             }
@@ -1589,6 +1595,19 @@ int rdbSaveInfoAuxFields(rio *rdb, int rdbflags, rdbSaveInfo *rsi) {
                 sds auxval = sdsnewlen(&ts_be, sizeof(ts_be));
                 auxval = sdscatlen(auxval, heap[mvcc_id].key, sdslen(heap[mvcc_id].key));
                 int rc = rdbSaveAuxField(rdb, auxkey, sdslen(auxkey), auxval, sdslen(auxval));
+                sdsfree(auxkey);
+                sdsfree(auxval);
+                if (rc == -1) return -1;
+
+                dictEntry *tbe = server.mvcc_key_tie_break ? dictFind(server.mvcc_key_tie_break, heap[mvcc_id].key) : NULL;
+                char *tie_break = tbe ? dictGetVal(tbe) : NULL;
+                if (tie_break == NULL) continue;
+                uint32_t keylen_be = htonl((uint32_t)sdslen(heap[mvcc_id].key));
+                auxkey = sdscatprintf(sdsempty(), "mvcc-tb-%lu", mvcc_id);
+                auxval = sdsnewlen(&keylen_be, sizeof(keylen_be));
+                auxval = sdscatlen(auxval, heap[mvcc_id].key, sdslen(heap[mvcc_id].key));
+                auxval = sdscat(auxval, tie_break);
+                rc = rdbSaveAuxField(rdb, auxkey, sdslen(auxkey), auxval, sdslen(auxval));
                 sdsfree(auxkey);
                 sdsfree(auxval);
                 if (rc == -1) return -1;
@@ -3706,6 +3725,23 @@ int rdbLoadRioWithLoadingCtx(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadin
                         rsi->rreplay_seen_entries[index] = sdsdup(objectGetVal(auxval));
                     }
                 }
+            } else if (!strncasecmp(objectGetVal(auxkey), "mvcc-tb-", 8)) {
+                sds raw = objectGetVal(auxval);
+                uint32_t keylen_be = 0;
+                if (rsi && sdslen(raw) > sizeof(keylen_be)) {
+                    memcpy(&keylen_be, raw, sizeof(keylen_be));
+                    size_t keylen = ntohl(keylen_be);
+                    if (keylen < sdslen(raw) - sizeof(keylen_be)) {
+                        if (rsi->mvcc_key_tie_break == NULL)
+                            rsi->mvcc_key_tie_break = dictCreate(&sdsKeyHeapPointerValueDictType);
+                        sds mvcc_key = sdsnewlen(raw + sizeof(keylen_be), keylen);
+                        size_t tblen = sdslen(raw) - sizeof(keylen_be) - keylen;
+                        char *tie_break = zmalloc(tblen + 1);
+                        memcpy(tie_break, raw + sizeof(keylen_be) + keylen, tblen);
+                        tie_break[tblen] = '\0';
+                        if (dictReplace(rsi->mvcc_key_tie_break, mvcc_key, tie_break) == 0) sdsfree(mvcc_key);
+                    }
+                }
             } else if (!strncasecmp(objectGetVal(auxkey), "mvcc-key-", 9)) {
                 if (rsi) {
                     sds raw = objectGetVal(auxval);
@@ -3945,6 +3981,9 @@ int rdbLoadRioWithLoadingCtx(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadin
             sdsfree(key);
             decrRefCount(val);
             server.rdb_last_load_keys_expired++;
+        } else if ((rdbflags & RDBFLAGS_MM_MERGE) && !replicationMVCCMergeLoadedKey(db, key, rsi)) {
+            sdsfree(key);
+            decrRefCount(val);
         } else {
             robj keyobj;
             initStaticStringObject(keyobj, key);

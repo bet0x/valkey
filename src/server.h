@@ -1668,6 +1668,7 @@ typedef struct rdbSaveInfo {
     sds *rreplay_seen_entries;            /* Dedupe keys encoded as "<origin-uuid>:<replay-id>". */
     uint64_t mvcc_clock;                  /* Global MVCC logical clock persisted in RDB AUX. */
     dict *mvcc_key_clock;                 /* Encoded key clock map loaded from RDB AUX. */
+    dict *mvcc_key_tie_break;             /* Encoded key tie-break map loaded from RDB AUX. */
 } rdbSaveInfo;
 
 #define RDB_SAVE_INFO_INIT {-1, 0, "0000000000000000000000000000000000000000", -1, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL}
@@ -3256,8 +3257,10 @@ void replicationApplyRdbConfiguredUpstreams(const rdbSaveInfo *rsi);
 void replicationApplyRdbUpstreamRuntimeState(const rdbSaveInfo *rsi);
 void replicationApplyRdbRReplaySeen(const rdbSaveInfo *rsi);
 void replicationApplyRdbMVCCState(const rdbSaveInfo *rsi);
+void replicationMergeRdbMVCCState(const rdbSaveInfo *rsi);
 uint64_t replicationMVCCGetKeyClock(int dbid, robj *key);
 void replicationMVCCSetKeyClock(int dbid, robj *key, uint64_t ts);
+int replicationMVCCMergeLoadedKey(serverDb *db, sds key, rdbSaveInfo *rsi);
 void refreshGoodReplicasCount(void);
 int checkGoodReplicasStatus(void);
 void processClientsWaitingReplicas(void);
