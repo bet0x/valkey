@@ -1,0 +1,163 @@
+# Progress of each origin (direct forward links, REPLCONF mm-clock heartbeats).
+
+proc mm_origin_id {r} {
+    return [status $r mm_origin_id]
+}
+
+# Return the INFO fields of the progress entry of origin id on node r as a dict, or an empty dict.
+proc mm_progress {r id} {
+    foreach line [split [$r info replication] "\r\n"] {
+        if {![string match "mm_origin_*:id=$id,*" $line]} continue
+        set fields [dict create]
+        foreach kv [split [lindex [split $line :] 1] ,] {
+            lassign [split $kv =] k v
+            dict set fields $k $v
+        }
+        return $fields
+    }
+    return [dict create]
+}
+
+proc mm_upstream_field {r field} {
+    regexp "$field=(\[^,\r\n\]+)" [status $r master_0] -> value
+    return $value
+}
+
+start_server {tags {"repl external:skip"}} {
+start_server {overrides {save {}}} {
+start_server {overrides {save {}}} {
+    set nodeA [srv -2 client]
+    set nodeA_host [srv -2 host]
+    set nodeA_port [srv -2 port]
+    set nodeB [srv -1 client]
+    set nodeB_host [srv -1 host]
+    set nodeB_port [srv -1 port]
+    set nodeC [srv 0 client]
+
+    foreach n [list $nodeA $nodeB $nodeC] {
+        $n config set active-replica yes
+        $n config set multi-master yes
+        $n config set replica-read-only no
+        $n config set repl-diskless-sync-delay 0
+    }
+    set idA [mm_origin_id $nodeA]
+    set idB [mm_origin_id $nodeB]
+    set idC [mm_origin_id $nodeC]
+
+    test {MM progress: a 2-node mesh has a direct entry for each peer} {
+        $nodeA replicaof add $nodeB_host $nodeB_port
+        wait_for_condition 100 100 {
+            [status $nodeA master_link_status] eq {up}
+        } else {
+            fail "nodeA did not connect to nodeB"
+        }
+        $nodeB replicaof add $nodeA_host $nodeA_port
+        wait_for_condition 100 100 {
+            [status $nodeA master_link_status] eq {up} && [status $nodeB master_link_status] eq {up}
+        } else {
+            fail "the 2-node mesh did not connect"
+        }
+        $nodeA set mm:progress:a 1
+        $nodeB set mm:progress:b 1
+        wait_for_condition 100 100 {
+            [dict get [mm_progress $nodeB $idA] heartbeat] == 1 &&
+            [dict get [mm_progress $nodeA $idB] heartbeat] == 1
+        } else {
+            fail "no heartbeat: [mm_progress $nodeB $idA] [mm_progress $nodeA $idB]"
+        }
+        set pb [mm_progress $nodeB $idA]
+        assert_equal 1 [dict get $pb direct]
+        assert_morethan [dict get $pb replay_id] 0
+        assert_morethan [dict get $pb clock] 0
+        assert_equal 1 [dict get [mm_progress $nodeA $idB] direct]
+        assert_equal {} [mm_progress $nodeA $idA]
+    }
+
+    test {MM progress: each node learns the origin ID of its upstream} {
+        wait_for_condition 100 100 {
+            [mm_upstream_field $nodeA origin] eq $idB && [mm_upstream_field $nodeB origin] eq $idA
+        } else {
+            fail "origin of the upstream not learned: [status $nodeA master_0]"
+        }
+        assert_morethan [mm_upstream_field $nodeA mm_clock_sent] 0
+        assert_equal 0 [mm_upstream_field $nodeA mm_clock_unsupported]
+    }
+
+    test {MM progress: the nodes of a closed mesh have the same members digest} {
+        wait_for_condition 100 100 {
+            [status $nodeA mm_origin_members] eq [status $nodeB mm_origin_members] &&
+            [dict get [mm_progress $nodeA $idB] peer_members] eq [status $nodeA mm_origin_members] &&
+            [dict get [mm_progress $nodeB $idA] peer_members] eq [status $nodeB mm_origin_members]
+        } else {
+            fail "digests differ: [status $nodeA mm_origin_members] [status $nodeB mm_origin_members]"
+        }
+        wait_for_condition 50 100 {
+            [status $nodeA mm_origin_closed] == 1 && [status $nodeB mm_origin_closed] == 1 &&
+            [dict get [mm_progress $nodeA $idB] peer_closed] == 1 &&
+            [dict get [mm_progress $nodeB $idA] peer_closed] == 1
+        } else {
+            fail "the mesh is not closed: [$nodeA info replication]"
+        }
+    }
+
+    test {MM progress: the heartbeat moves the clock with no writes} {
+        set before [dict get [mm_progress $nodeB $idA] clock]
+        wait_for_condition 50 100 {
+            [dict get [mm_progress $nodeB $idA] clock] > $before
+        } else {
+            fail "the clock of A on B did not move"
+        }
+        assert_morethan [dict get [mm_progress $nodeB $idA] peer_min] 0
+    }
+
+    test {MM progress: frames that arrive by relay make an entry that is not direct} {
+        $nodeC replicaof add $nodeB_host $nodeB_port
+        wait_for_condition 100 100 {
+            [status $nodeC master_link_status] eq {up}
+        } else {
+            fail "nodeC did not connect to nodeB"
+        }
+        $nodeA set mm:progress:relay 1
+        wait_for_condition 100 100 {
+            [$nodeC get mm:progress:relay] eq {1}
+        } else {
+            fail "the write of A did not get to C"
+        }
+        assert_equal 0 [dict get [mm_progress $nodeC $idA] direct]
+        assert_equal 0 [dict get [mm_progress $nodeC $idA] heartbeat]
+        assert_equal 1 [dict get [mm_progress $nodeB $idC] direct]
+        assert {[status $nodeC mm_origin_members] ne [status $nodeB mm_origin_members]}
+        assert_equal 0 [status $nodeC mm_origin_closed]
+        wait_for_condition 50 100 {
+            [dict get [mm_progress $nodeB $idC] peer_closed] == 0
+        } else {
+            fail "C did not report a view that is not closed"
+        }
+        $nodeC replicaof no one
+    }
+
+    test {MM progress: an upstream that rejects mm-clock does not stop the link} {
+        set connects [count_log_message -2 "Connected multi-master peer forwarding link"]
+        $nodeB config set multi-master no
+        wait_for_condition 50 100 {
+            [mm_upstream_field $nodeA mm_clock_unsupported] == 1
+        } else {
+            fail "nodeA did not see the error reply to mm-clock"
+        }
+        set sent [mm_upstream_field $nodeA mm_clock_sent]
+        after 1500
+        assert_equal $sent [mm_upstream_field $nodeA mm_clock_sent]
+        assert_equal $connects [count_log_message -2 "Connected multi-master peer forwarding link"]
+        assert_equal 0 [count_log_message -2 "Error reply on multi-master peer link"]
+        $nodeB config set multi-master yes
+        $nodeB client kill type normal skipme yes
+        wait_for_condition 100 100 {
+            [mm_upstream_field $nodeA mm_clock_unsupported] == 0 &&
+            [mm_upstream_field $nodeA mm_clock_sent] > $sent
+        } else {
+            fail "heartbeats did not start again on the new link"
+        }
+    }
+}
+}
+}

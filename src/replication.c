@@ -95,6 +95,7 @@ static int upstreamRuntimeIsCurrentPrimary(const valkeyUpstreamRuntime *runtime)
 }
 
 static int addConfiguredUpstreamEndpoint(const char *host, int port);
+static int isValidReplicationUUID(sds uuid);
 static void clearConfiguredUpstreams(void);
 static void upstreamRuntimeTrackReplaySent(valkeyUpstreamRuntime *runtime, unsigned long long replay_id);
 
@@ -497,6 +498,7 @@ static void disconnectUpstreamForwardingLink(valkeyUpstreamRuntime *runtime, int
 static void freeUpstreamRuntimeEntry(valkeyUpstreamRuntime *runtime) {
     if (runtime == NULL) return;
     disconnectUpstreamForwardingLink(runtime, 1);
+    sdsfree(runtime->peer_origin_id);
     if (runtime->replay_pending_frames) {
         listRelease(runtime->replay_pending_frames);
         runtime->replay_pending_frames = NULL;
@@ -569,6 +571,9 @@ static valkeyUpstreamRuntime *ensureUpstreamRuntimeEntry(const char *host, int p
     runtime->replay_fullsync_requests = 0;
     runtime->replay_fullsync_required = 0;
     runtime->replay_dropped_inflight = 0;
+    runtime->peer_origin_id = NULL;
+    runtime->mm_clock_unsupported = 0;
+    runtime->mm_clock_sent = 0;
     runtime->replay_pending_frames = listCreate();
     if (runtime->replay_pending_frames) {
         runtime->replay_pending_frames->free = freeRReplayPendingFrame;
@@ -735,10 +740,29 @@ static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
                     replay_id > 0) {
                     upstreamRuntimeTrackReplayAck(runtime, (unsigned long long)replay_id);
                 }
+            } else if (prefix == '+') {
+                if (line_len == 10 + CONFIG_RUN_ID_SIZE && !strncmp(runtime->replybuf, "+MMORIGIN ", 10)) {
+                    sds id = sdsnewlen(runtime->replybuf + 10, CONFIG_RUN_ID_SIZE);
+                    if (isValidReplicationUUID(id)) {
+                        sdsfree(runtime->peer_origin_id);
+                        runtime->peer_origin_id = id;
+                    } else {
+                        sdsfree(id);
+                    }
+                }
             } else if (prefix == '-') {
-                serverLog(LL_WARNING, "Error reply on multi-master peer link %s:%d: %.*s",
-                          runtime->host ? runtime->host : "?", runtime->port, (int)line_len, runtime->replybuf);
-                should_disconnect = 1;
+                sds line = sdsnewlen(runtime->replybuf, line_len);
+                if (strstr(line, "mm-clock")) {
+                    if (!runtime->mm_clock_unsupported)
+                        serverLog(LL_NOTICE, "Upstream %s:%d does not support REPLCONF mm-clock. GC by progress stops for this upstream.",
+                                  runtime->host ? runtime->host : "?", runtime->port);
+                    runtime->mm_clock_unsupported = 1;
+                } else {
+                    serverLog(LL_WARNING, "Error reply on multi-master peer link %s:%d: %s",
+                              runtime->host ? runtime->host : "?", runtime->port, line);
+                    should_disconnect = 1;
+                }
+                sdsfree(line);
             }
         }
 
@@ -822,6 +846,9 @@ static void connectConfiguredUpstreamForwardLink(connection *conn) {
     runtime->repl_state = REPL_STATE_CONNECTED;
     runtime->reploff = -1;
     runtime->last_io_sec = 0;
+    runtime->mm_clock_unsupported = 0;
+    sdsfree(runtime->peer_origin_id);
+    runtime->peer_origin_id = NULL;
 
     connSetReadHandler(conn, discardUpstreamForwardReplies);
     queueUpstreamForwardHandshake(link_client);
@@ -1494,6 +1521,200 @@ static uint64_t mvccNextLocalClock(void) {
     }
     server.mvcc_clock = now;
     return now;
+}
+
+/* Progress of one origin on this node.
+ * direct: the origin sent frames or clock heartbeats on its own forward link. Only these move replay_id and clock.
+ * A frame of the origin on another path (a relay, or the stream of the primary) makes an entry with direct=0. */
+typedef struct mmOriginProgress {
+    unsigned long long replay_id;
+    uint64_t clock;
+    uint64_t peer_min;
+    uint64_t peer_members;
+    int peer_closed;
+    int direct;
+    int heartbeat;
+    time_t updated;
+} mmOriginProgress;
+
+static mmOriginProgress *mmOriginProgressLookup(sds origin, int create) {
+    dictEntry *de = dictFind(server.mm_origin_progress, origin);
+    if (de) return dictGetVal(de);
+    if (!create) return NULL;
+    mmOriginProgress *p = zcalloc(sizeof(*p));
+    dictAdd(server.mm_origin_progress, sdsdup(origin), p);
+    return p;
+}
+
+/* All frames of the origin up to this replay id and clock were applied: they arrived in order on its forward link. */
+static void mmOriginProgressDirect(sds origin, unsigned long long replay_id, uint64_t clock) {
+    mmOriginProgress *p = mmOriginProgressLookup(origin, 1);
+    p->direct = 1;
+    if (replay_id > p->replay_id) p->replay_id = replay_id;
+    if (clock > p->clock) p->clock = clock;
+    p->updated = server.unixtime;
+}
+
+static void mmOriginProgressRelayed(sds origin) {
+    mmOriginProgress *p = mmOriginProgressLookup(origin, 1);
+    if (!p->direct) p->updated = server.unixtime;
+}
+
+static uint64_t mmOriginMemberHash(const char *id) {
+    char buf[CONFIG_RUN_ID_SIZE];
+    for (int i = 0; i < CONFIG_RUN_ID_SIZE; i++) buf[i] = tolower((unsigned char)id[i]);
+    uint64_t h = crc64(0, (unsigned char *)buf, CONFIG_RUN_ID_SIZE);
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33;
+    h *= 0xc4ceb9fe1a85ec53ULL;
+    h ^= h >> 33;
+    return h;
+}
+
+/* Digest of this node and the origins that it gets on direct links. Nodes with the same digest see the same members. */
+static uint64_t mmOriginProgressMembers(void) {
+    uint64_t digest = mmOriginMemberHash(server.mm_origin_id);
+    dictIterator *di = dictGetIterator(server.mm_origin_progress);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        mmOriginProgress *p = dictGetVal(de);
+        if (p->direct) digest += mmOriginMemberHash(dictGetKey(de));
+    }
+    dictReleaseIterator(di);
+    return digest;
+}
+
+/* Lowest clock up to which this node applied all frames of each direct origin. 0 if there is no direct origin. */
+static uint64_t mmOriginProgressLocalMin(void) {
+    uint64_t min = 0;
+    int found = 0;
+    dictIterator *di = dictGetIterator(server.mm_origin_progress);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        mmOriginProgress *p = dictGetVal(de);
+        if (!p->direct) continue;
+        if (!found || p->clock < min) min = p->clock;
+        found = 1;
+    }
+    dictReleaseIterator(di);
+    return min;
+}
+
+/* Return 1 if this node gets the frames of each origin that it knows on a direct link:
+ * - no origin arrives only by relay or in the stream of the primary
+ * - the current primary is a direct origin, and the primary link is up (a full sync can bring older data) */
+static int mmOriginProgressLocalClosed(void) {
+    if (server.primary_host) {
+        if (server.repl_state != REPL_STATE_CONNECTED) return 0;
+        valkeyUpstreamRuntime *primary = findCurrentPrimaryUpstreamRuntime();
+        if (primary == NULL || primary->peer_origin_id == NULL) return 0;
+        mmOriginProgress *pp = mmOriginProgressLookup(primary->peer_origin_id, 0);
+        if (pp == NULL || !pp->direct) return 0;
+    }
+    int closed = 1;
+    dictIterator *di = dictGetIterator(server.mm_origin_progress);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        mmOriginProgress *p = dictGetVal(de);
+        if (!p->direct) closed = 0;
+    }
+    dictReleaseIterator(di);
+    return closed;
+}
+
+/* REPLCONF mm-clock <clock>:<min>:<members>:<closed> on the forward link of an origin:
+ * - clock: the origin sent all its frames up to this clock before the heartbeat, and its next frames have a higher clock
+ * - min: mmOriginProgressLocalMin() of the origin
+ * - members: mmOriginProgressMembers() of the origin, in hexadecimal
+ * - closed: mmOriginProgressLocalClosed() of the origin */
+static int mmOriginProgressHeartbeat(client *c, sds value) {
+    if (!isdigit((unsigned char)value[0])) return C_ERR;
+    char *end;
+    errno = 0;
+    unsigned long long clock = strtoull(value, &end, 10);
+    if (*end != ':' || !isdigit((unsigned char)end[1])) return C_ERR;
+    unsigned long long min = strtoull(end + 1, &end, 10);
+    if (*end != ':' || !isxdigit((unsigned char)end[1])) return C_ERR;
+    unsigned long long members = strtoull(end + 1, &end, 16);
+    if (*end != ':' || (end[1] != '0' && end[1] != '1') || end[2] != '\0' || errno != 0) return C_ERR;
+    int closed = end[1] == '1';
+
+    sds origin = c->repl_data->replica_uuid;
+    mmOriginProgress *p = mmOriginProgressLookup(origin, 1);
+    p->direct = 1;
+    p->heartbeat = 1;
+    if (clock > p->clock) p->clock = clock;
+    p->peer_min = min;
+    p->peer_members = members;
+    p->peer_closed = closed;
+    p->updated = server.unixtime;
+    mvccObserveRemoteClock(clock, origin);
+    return C_OK;
+}
+
+static int upstreamRuntimeHasUnsentFrames(valkeyUpstreamRuntime *runtime) {
+    if (runtime->replay_pending_frames == NULL || listLength(runtime->replay_pending_frames) == 0) return 0;
+    rreplayPendingFrame *last = listNodeValue(listLast(runtime->replay_pending_frames));
+    return last && !last->sent_once;
+}
+
+/* Send the clock of this node on each forward link (REPLCONF mm-clock), one time each second.
+ * Only when all frames for the upstream were sent: the upstream processes them before the heartbeat on the same link.
+ * Not after a gap (frames dropped by the queue cap), because then the upstream did not get all frames up to the clock. */
+static void upstreamRuntimeSendClockHeartbeats(void) {
+    if (!server.active_replica || !server.multi_master || server.upstream_runtime == NULL) return;
+    char value[96];
+    int value_len = -1;
+
+    listIter li;
+    listNode *ln;
+    listRewind(server.upstream_runtime, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        valkeyUpstreamRuntime *runtime = listNodeValue(ln);
+        if (runtime == NULL || runtime->mm_clock_unsupported || !upstreamRuntimeLinkIsUp(runtime)) continue;
+        if (runtime->replay_fullsync_required || runtime->replay_dropped_inflight > 0) continue;
+        if (upstreamRuntimeHasUnsentFrames(runtime)) continue;
+        if (value_len < 0) {
+            value_len = snprintf(value, sizeof(value), "%llu:%llu:%llx:%d", (unsigned long long)mvccNextLocalClock(),
+                                 (unsigned long long)mmOriginProgressLocalMin(), (unsigned long long)mmOriginProgressMembers(),
+                                 mmOriginProgressLocalClosed());
+        }
+        const char *argv[] = {"REPLCONF", "mm-clock", value};
+        size_t lens[] = {8, 8, (size_t)value_len};
+        queueUpstreamForwardCommand(runtime->link_client, 3, argv, lens);
+        runtime->mm_clock_sent++;
+    }
+}
+
+/* Remove the progress of an origin that sent nothing for mvcc-tombstone-max-age seconds (a removed node). */
+static void mmOriginProgressCron(void) {
+    if (server.mvcc_tombstone_max_age <= 0) return;
+    dictIterator *di = dictGetSafeIterator(server.mm_origin_progress);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        mmOriginProgress *p = dictGetVal(de);
+        if (server.unixtime - p->updated > server.mvcc_tombstone_max_age) dictDelete(server.mm_origin_progress, dictGetKey(de));
+    }
+    dictReleaseIterator(di);
+}
+
+sds replicationMMOriginProgressInfo(sds info) {
+    info = sdscatprintf(info, "mm_origin_members:%llx\r\nmm_origin_closed:%d\r\n", (unsigned long long)mmOriginProgressMembers(),
+                        mmOriginProgressLocalClosed());
+    int n = 0;
+    dictIterator *di = dictGetIterator(server.mm_origin_progress);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        mmOriginProgress *p = dictGetVal(de);
+        info = sdscatprintf(info,
+                            "mm_origin_%d:id=%s,direct=%d,heartbeat=%d,replay_id=%llu,clock=%llu,peer_min=%llu,peer_members=%llx,peer_closed=%d,age=%lld\r\n",
+                            n++, (char *)dictGetKey(de), p->direct, p->heartbeat, p->replay_id, (unsigned long long)p->clock,
+                            (unsigned long long)p->peer_min, (unsigned long long)p->peer_members, p->peer_closed,
+                            (long long)(server.unixtime - p->updated));
+    }
+    dictReleaseIterator(di);
+    return info;
 }
 
 static sds mvccComposeKey(int dbid, robj *keyobj) {
@@ -4837,6 +5058,18 @@ void replconfCommand(client *c) {
                                     sdslen(addr));
                 return;
             }
+        } else if (!strcasecmp(objectGetVal(c->argv[j]), "mm-clock")) {
+            if (!server.active_replica || !server.multi_master || !clientIsRReplayPeerLink(c) ||
+                c->repl_data->replica_uuid == NULL) {
+                addReplyError(c, "REPLCONF mm-clock is valid only on a multi-master peer link");
+                return;
+            }
+            if (mmOriginProgressHeartbeat(c, objectGetVal(c->argv[j + 1])) != C_OK) {
+                addReplyError(c, "Invalid REPLCONF mm-clock value");
+                return;
+            }
+            addReplyStatusFormat(c, "MMORIGIN %s", server.mm_origin_id);
+            return;
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "uuid")) {
             sds uuid = objectGetVal(c->argv[j + 1]);
             if (!isValidReplicationUUID(uuid)) {
@@ -5167,6 +5400,19 @@ static int rreplayApplyBatch(client *c, const char *origin_uuid, unsigned long l
     return result;
 }
 
+static int rreplayClientIsOriginLink(client *c, sds origin) {
+    return clientIsRReplayPeerLink(c) && c->repl_data->replica_uuid && !strcasecmp(c->repl_data->replica_uuid, origin);
+}
+
+/* Send the ACK of a frame on a peer link. A frame on the forward link of its origin also moves the progress of the origin. */
+static void rreplayAckPeer(client *c, sds origin, long long replay_id) {
+    addReplyLongLong(c, replay_id);
+    if (!rreplayClientIsOriginLink(c, origin)) return;
+    long long ts = 0;
+    if (c->argc >= 6 && getLongLongFromObject(c->argv[4], &ts) != C_OK) ts = 0;
+    mmOriginProgressDirect(origin, (unsigned long long)replay_id, ts > 0 ? (uint64_t)ts : 0);
+}
+
 /* RREPLAY <origin-uuid> <dbid> <replay-id> [<mvcc-ts>] <command> [arg ...]
  * Internal active-active replay wrapper.
  *
@@ -5222,6 +5468,10 @@ void rreplayCommand(client *c) {
     }
     unsigned long long replay_id = replay_id_ll;
     if (peer_runtime) upstreamRuntimeTrackReplayReceived(peer_runtime, replay_id);
+    if (server.active_replica && server.multi_master && strcasecmp(origin_uuid, server.mm_origin_id) &&
+        !rreplayClientIsOriginLink(c, origin_uuid)) {
+        mmOriginProgressRelayed(origin_uuid);
+    }
 
     /* Drop own-origin replay to avoid basic loops in multi-master topologies.
      * A frame of this origin from before a restart is applied with LWW: the RDB can be older than the frame. */
@@ -5229,7 +5479,7 @@ void rreplayCommand(client *c) {
         if (from_primary_link) {
             c->flag.skip_repl_stream_propagation = 1;
         }
-        if (should_ack_peer_sender) addReplyLongLong(c, replay_id_ll);
+        if (should_ack_peer_sender) rreplayAckPeer(c, origin_uuid, replay_id_ll);
         return;
     }
 
@@ -5237,7 +5487,7 @@ void rreplayCommand(client *c) {
         if (from_primary_link) {
             c->flag.skip_repl_stream_propagation = 1;
         }
-        if (should_ack_peer_sender) addReplyLongLong(c, replay_id_ll);
+        if (should_ack_peer_sender) rreplayAckPeer(c, origin_uuid, replay_id_ll);
         return;
     }
 
@@ -5262,7 +5512,7 @@ void rreplayCommand(client *c) {
         }
         if (result == RREPLAY_APPLY_STALE) {
             if (from_primary_link) c->flag.skip_repl_stream_propagation = 1;
-            if (should_ack_peer_sender) addReplyLongLong(c, replay_id_ll);
+            if (should_ack_peer_sender) rreplayAckPeer(c, origin_uuid, replay_id_ll);
             return;
         }
         goto relay;
@@ -5306,7 +5556,7 @@ void rreplayCommand(client *c) {
     }
     if (result == RREPLAY_APPLY_STALE) {
         if (from_primary_link) c->flag.skip_repl_stream_propagation = 1;
-        if (should_ack_peer_sender) addReplyLongLong(c, replay_id_ll);
+        if (should_ack_peer_sender) rreplayAckPeer(c, origin_uuid, replay_id_ll);
         return;
     }
 
@@ -5320,7 +5570,7 @@ relay:
         forwardRawRReplayFrameToUpstreams(c->argv, c->argc, c);
     }
 
-    if (should_ack_peer_sender) addReplyLongLong(c, replay_id_ll);
+    if (should_ack_peer_sender) rreplayAckPeer(c, origin_uuid, replay_id_ll);
 
     return;
 }
@@ -9170,6 +9420,8 @@ void replicationCron(void) {
     syncUpstreamRuntimeWithConfigured();
     replicationMVCCTombstoneCron();
     upstreamRuntimeUpdateReplicatesFromUs();
+    mmOriginProgressCron();
+    upstreamRuntimeSendClockHeartbeats();
 
     /* Non blocking connection timeout? */
     if (server.primary_host && (server.repl_state == REPL_STATE_CONNECTING || replicaIsInHandshakeState()) &&

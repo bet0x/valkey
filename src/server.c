@@ -2940,6 +2940,7 @@ void initServer(void) {
     server.rreplay_seen_order = listCreate();
     server.mvcc_key_clock = dictCreate(&sdsKeyHeapPointerValueDictType);
     server.mvcc_key_tie_break = dictCreate(&sdsKeyHeapPointerValueDictType);
+    server.mm_origin_progress = dictCreate(&sdsKeyHeapPointerValueDictType);
     server.replicas_waiting_psync = raxNew();
     server.wait_before_rdb_client_free = DEFAULT_WAIT_BEFORE_RDB_CLIENT_FREE;
     server.clients_pending_write = listCreate();
@@ -6646,6 +6647,7 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 "mvcc_rdb_clock_max_entries:%lld\r\n", server.mvcc_rdb_clock_max_entries,
                 "mvcc_rdb_clock_entries_dropped_last_save:%llu\r\n", server.mvcc_rdb_clock_entries_dropped_last_save,
                 "rreplay_dedupe_entries:%lu\r\n", server.rreplay_seen ? dictSize(server.rreplay_seen) : 0));
+        info = replicationMMOriginProgressInfo(info);
 
         list *info_upstreams =
             (server.upstream_runtime && listLength(server.upstream_runtime) > 0) ? server.upstream_runtime : server.upstreams;
@@ -6673,6 +6675,9 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 unsigned long long replay_fullsync_requests = 0;
                 int replay_fullsync_required = 0;
                 int replicates_from_us = 0;
+                const char *peer_origin = "-";
+                int mm_clock_unsupported = 0;
+                unsigned long long mm_clock_sent = 0;
                 if (info_upstreams == server.upstream_runtime) {
                     valkeyUpstreamRuntime *runtime = listNodeValue(upstream_ln);
                     if (runtime && runtime->host) {
@@ -6693,6 +6698,9 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                         replay_fullsync_requests = runtime->replay_fullsync_requests;
                         replay_fullsync_required = runtime->replay_fullsync_required;
                         replicates_from_us = runtime->replicates_from_us;
+                        if (runtime->peer_origin_id) peer_origin = runtime->peer_origin_id;
+                        mm_clock_unsupported = runtime->mm_clock_unsupported;
+                        mm_clock_sent = runtime->mm_clock_sent;
                         if (replay_last_sent_id > replay_last_acked_id) {
                             replay_backlog = replay_last_sent_id - replay_last_acked_id;
                         }
@@ -6719,13 +6727,14 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                     }
                 }
                 info = sdscatprintf(info,
-                                    "master_%lu:host=%s,port=%d,state=%s,active=%d,offset=%lld,last_io_seconds_ago=%d,replay_last_sent=%llu,replay_last_acked=%llu,replay_backlog=%llu,replay_tx_frames=%llu,replay_rx_frames=%llu,replay_ack_frames=%llu,replay_pending_frames=%llu,replay_pending_dropped=%llu,replay_fullsync_requests=%llu,replay_fullsync_required=%d,replicates_from_us=%d\r\n",
+                                    "master_%lu:host=%s,port=%d,state=%s,active=%d,offset=%lld,last_io_seconds_ago=%d,replay_last_sent=%llu,replay_last_acked=%llu,replay_backlog=%llu,replay_tx_frames=%llu,replay_rx_frames=%llu,replay_ack_frames=%llu,replay_pending_frames=%llu,replay_pending_dropped=%llu,replay_fullsync_requests=%llu,replay_fullsync_required=%d,replicates_from_us=%d,origin=%s,mm_clock_sent=%llu,mm_clock_unsupported=%d\r\n",
                                     upstream_id, host, port, upstream_state, is_current ? 1 : 0, upstream_offset,
                                     upstream_last_io,
                                     replay_last_sent_id, replay_last_acked_id, replay_backlog,
                                     replay_tx_frames, replay_rx_frames, replay_ack_frames,
                                     replay_pending_frames, replay_pending_dropped,
-                                    replay_fullsync_requests, replay_fullsync_required, replicates_from_us);
+                                    replay_fullsync_requests, replay_fullsync_required, replicates_from_us,
+                                    peer_origin, mm_clock_sent, mm_clock_unsupported);
                 upstream_id++;
             }
         }

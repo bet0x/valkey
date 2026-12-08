@@ -1641,6 +1641,9 @@ typedef struct valkeyUpstreamRuntime {
     int replicates_from_us;       /* 1 if this upstream was seen as an online replica of this node. */
     time_t replicates_from_us_seen; /* Last time this upstream was seen as an online replica of this node. */
     unsigned long long replay_dropped_inflight; /* Sent frames dropped by the queue cap that still wait for an ACK. */
+    sds peer_origin_id;               /* Origin ID of this upstream, from its reply to REPLCONF mm-clock. */
+    int mm_clock_unsupported;         /* 1 if this upstream replied with an error to REPLCONF mm-clock. Reset on each new link. */
+    unsigned long long mm_clock_sent; /* Total REPLCONF mm-clock heartbeats sent to this upstream. */
     list *replay_pending_frames; /* Pending outbound replay frames awaiting ACK on peer-forward links. */
 } valkeyUpstreamRuntime;
 
@@ -2224,6 +2227,7 @@ struct valkeyServer {
     dict *mvcc_key_elems;          /* Element clocks of hashes, sets and sorted sets, and the reset clock of lists and streams. */
     unsigned long long mvcc_sequence_repairs; /* Full values of lists and streams sent after a concurrent write. */
     unsigned long long mvcc_clock_ahead_frames; /* Frames with a clock more than MVCC_CLOCK_AHEAD_WARN_US ahead of the local time. */
+    dict *mm_origin_progress; /* Progress of each origin on this node. Key: origin ID, value: mmOriginProgress (replication.c). */
     long long mvcc_rdb_clock_max_entries; /* Configurable cap for persisted MVCC key clocks in RDB AUX. */
     long long mvcc_tombstone_max_age;     /* Seconds. MVCC clocks of deleted keys and elements older than this are removed. 0: never. */
     unsigned long long mvcc_rdb_clock_entries_dropped_last_save; /* Last RDB save: valid MVCC entries omitted by cap. */
@@ -3258,6 +3262,7 @@ void replicationRReplayBatchBegin(void);
 void replicationRReplayBatchEnd(void);
 void replicationFeedStreamFromPrimaryStream(char *buf, size_t buflen);
 void replicationDetachUpstreamRuntimeClient(client *c);
+sds replicationMMOriginProgressInfo(sds info);
 int replicationPrimaryReplayQueueIsFull(void);
 int replicationMMCommandCannotReplicate(struct serverCommand *cmd);
 void resetReplicationBuffer(void);
