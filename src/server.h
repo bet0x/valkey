@@ -1645,6 +1645,10 @@ typedef struct valkeyUpstreamRuntime {
     sds peer_origin_id;               /* Origin ID of this upstream, from its reply to REPLCONF mm-clock. */
     int mm_clock_unsupported;         /* 1 if this upstream replied with an error to REPLCONF mm-clock. Reset on each new link. */
     int mm_digest_unsupported;        /* 1 if this upstream replied with an error to REPLCONF mm-digest. Reset on each new link. */
+    int mm_links_unsupported;         /* 1 if this upstream replied with an error to REPLCONF mm-links. Reset on each new link. */
+    unsigned long long mm_links_sent_changes; /* LSDB change count of the last records sent on this link. */
+    uint64_t mm_links_peer_digest;    /* LSDB digest of the last +MMLINKS reply. */
+    int mm_links_peer_known;          /* 1 if mm_links_peer_digest is set on this link. */
     unsigned long long mm_clock_sent; /* Total REPLCONF mm-clock heartbeats sent to this upstream. */
     int repair_pending;               /* 1 after a sync request for lost frames, until this upstream is an online replica of this node. */
     time_t repair_requested_at;       /* Time of the first sync request for lost frames. */
@@ -2250,6 +2254,7 @@ struct valkeyServer {
     int mm_restart_repair;                   /* Repair after a restart that can have lost queued frames: 0 none, 1 merge from each upstream, 2 the upstreams merge from this node. */
     uint64_t mvcc_gc_progress_clock; /* Last clock up to which each node of the mesh applied all frames. 0 if not known. */
     unsigned long long rreplay_relay_skipped; /* Frames not relayed to the upstreams, because the mesh is closed. */
+    unsigned long long rreplay_relay_tree_skipped; /* Relays to an upstream that the link-state tree of the origin made unnecessary. */
     long long mvcc_rdb_clock_max_entries; /* Configurable cap for persisted MVCC key clocks in RDB AUX. */
     long long mvcc_tombstone_max_age;     /* Seconds. MVCC clocks of deleted keys and elements older than this are removed. 0: never. */
     unsigned long long mvcc_rdb_clock_entries_dropped_last_save; /* Last RDB save: valid MVCC entries omitted by cap. */
@@ -3287,6 +3292,7 @@ void replicationRReplayBatchEnd(void);
 void replicationFeedStreamFromPrimaryStream(char *buf, size_t buflen);
 void replicationDetachUpstreamRuntimeClient(client *c);
 sds replicationMMOriginProgressInfo(sds info);
+sds replicationMMLinkStateInfo(sds info);
 void replicationMMOwnReplidAfterLoad(const rdbSaveInfo *rsi, int rsi_is_valid);
 void replicationMMStartupRepair(void);
 void replicationMMOwnReplidConfigChanged(void);

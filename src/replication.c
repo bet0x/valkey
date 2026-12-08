@@ -601,6 +601,8 @@ static valkeyUpstreamRuntime *ensureUpstreamRuntimeEntry(const char *host, int p
     runtime->peer_origin_id = NULL;
     runtime->mm_clock_unsupported = 0;
     runtime->mm_digest_unsupported = 0;
+    runtime->mm_links_unsupported = 0;
+    runtime->mm_links_peer_known = 0;
     runtime->mm_clock_sent = 0;
     runtime->repair_pending = 0;
     runtime->repair_requested_at = 0;
@@ -612,11 +614,15 @@ static valkeyUpstreamRuntime *ensureUpstreamRuntimeEntry(const char *host, int p
     return runtime;
 }
 
+static void mmRelayPendingOfRemovedUpstream(valkeyUpstreamRuntime *runtime);
+
 static void removeUpstreamRuntimeEntry(const char *host, int port) {
     listNode *ln = findUpstreamRuntimeNode(host, port);
     if (ln == NULL) return;
-    freeUpstreamRuntimeEntry(listNodeValue(ln));
+    valkeyUpstreamRuntime *runtime = listNodeValue(ln);
     listDelNode(server.upstream_runtime, ln);
+    mmRelayPendingOfRemovedUpstream(runtime);
+    freeUpstreamRuntimeEntry(runtime);
 }
 
 static void clearUpstreamRuntimeEntries(void) {
@@ -780,6 +786,7 @@ static void upstreamRuntimeRequestPeerFullResync(valkeyUpstreamRuntime *runtime)
 }
 
 static void mmDivergenceRepairRequest(valkeyUpstreamRuntime *runtime);
+static void mmLinkStateReply(valkeyUpstreamRuntime *runtime, sds value);
 
 static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
     if (runtime == NULL || runtime->replybuf == NULL) return C_OK;
@@ -809,10 +816,19 @@ static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
                     }
                 } else if (line_len == 9 && !strncmp(runtime->replybuf, "+MMREPAIR", 9)) {
                     mmDivergenceRepairRequest(runtime);
+                } else if (line_len > 9 && !strncmp(runtime->replybuf, "+MMLINKS ", 9)) {
+                    sds value = sdsnewlen(runtime->replybuf + 9, line_len - 9);
+                    mmLinkStateReply(runtime, value);
+                    sdsfree(value);
                 }
             } else if (prefix == '-') {
                 sds line = sdsnewlen(runtime->replybuf, line_len);
-                if (strstr(line, "mm-digest")) {
+                if (strstr(line, "mm-links")) {
+                    if (!runtime->mm_links_unsupported)
+                        serverLog(LL_NOTICE, "Upstream %s:%d does not support REPLCONF mm-links. Relays use flooding while it is a member.",
+                                  runtime->host ? runtime->host : "?", runtime->port);
+                    runtime->mm_links_unsupported = 1;
+                } else if (strstr(line, "mm-digest")) {
                     if (!runtime->mm_digest_unsupported)
                         serverLog(LL_NOTICE, "Upstream %s:%d does not support REPLCONF mm-digest. The convergence check stops for this upstream.",
                                   runtime->host ? runtime->host : "?", runtime->port);
@@ -913,6 +929,8 @@ static void connectConfiguredUpstreamForwardLink(connection *conn) {
     runtime->last_io_sec = 0;
     runtime->mm_clock_unsupported = 0;
     runtime->mm_digest_unsupported = 0;
+    runtime->mm_links_unsupported = 0;
+    runtime->mm_links_peer_known = 0;
     sdsfree(runtime->peer_origin_id);
     runtime->peer_origin_id = NULL;
 
@@ -1635,6 +1653,7 @@ typedef struct mmOriginProgress {
     time_t differ_since;
     uint64_t differ_applied;
     int repair_asked;
+    unsigned long long links_reply_changes;
 } mmOriginProgress;
 
 #define MM_DIGEST_UNKNOWN 0
@@ -1993,6 +2012,461 @@ static int mmDigestHeartbeat(client *c, sds value) {
     return mmDigestCompare(origin, p);
 }
 
+
+/* Link state (T-43): each node knows the forward edges of all nodes, and relays a frame of an origin only on the
+ * shortest-path tree of the origin. A record has the forward edges of one node: the origin IDs of its upstreams with a
+ * link that is up, and for each a flag that the upstream is also its connected primary (a stream edge to the node). */
+typedef struct mmLinkEdge {
+    char id[CONFIG_RUN_ID_SIZE + 1];
+    int primary;
+} mmLinkEdge;
+
+typedef struct mmLinkRecord {
+    uint64_t version;
+    uint64_t seen;
+    time_t updated;
+    int nedges;
+    mmLinkEdge *edges;
+} mmLinkRecord;
+
+static dict *mm_lsdb = NULL;
+static dict *mm_lsdb_targets = NULL;
+static uint64_t mm_lsdb_digest = 0;
+static unsigned long long mm_lsdb_changes = 0;
+static int mm_lsdb_stable = 0;
+static int mm_lsdb_members = 0;
+static sds mm_lsdb_member_ids = NULL;
+
+static void mmLinkRecordFree(void *val) {
+    mmLinkRecord *r = val;
+    zfree(r->edges);
+    zfree(r);
+}
+
+static dictType mmLinkRecordDictType = {dictSdsHash, NULL, dictSdsKeyCompare, dictSdsDestructor, mmLinkRecordFree, NULL};
+static dictType mmLinkTargetsDictType = {dictSdsHash, NULL, dictSdsKeyCompare, dictSdsDestructor, dictSdsDestructor, NULL};
+
+static int mmLinkEdgeCompare(const void *a, const void *b) {
+    return strcasecmp(((const mmLinkEdge *)a)->id, ((const mmLinkEdge *)b)->id);
+}
+
+static int mmLinkRecordEdgesEqual(const mmLinkRecord *a, const mmLinkRecord *b) {
+    if (a->nedges != b->nedges) return 0;
+    for (int i = 0; i < a->nedges; i++) {
+        if (strcasecmp(a->edges[i].id, b->edges[i].id) || a->edges[i].primary != b->edges[i].primary) return 0;
+    }
+    return 1;
+}
+
+static mmLinkRecord *mmLinkRecordGet(const char *origin) {
+    if (mm_lsdb == NULL) return NULL;
+    sds key = sdsnew(origin);
+    dictEntry *de = dictFind(mm_lsdb, key);
+    sdsfree(key);
+    return de ? dictGetVal(de) : NULL;
+}
+
+/* Index of each member in members, or -1. */
+static int mmLinkMemberIndex(sds *members, int count, const char *id) {
+    for (int i = 0; i < count; i++) {
+        if (!strcasecmp(members[i], id)) return i;
+    }
+    return -1;
+}
+
+/* The members: the nodes that this node can reach over the edges of all records, without direction. */
+static sds *mmLinkStateMembers(int *count) {
+    int cap = 8, n = 1;
+    sds *members = zmalloc(sizeof(sds) * cap);
+    members[0] = sdsnew(server.mm_origin_id);
+    for (int i = 0; i < n; i++) {
+        dictIterator *di = dictGetIterator(mm_lsdb);
+        dictEntry *de;
+        while ((de = dictNext(di)) != NULL) {
+            sds origin = dictGetKey(de);
+            mmLinkRecord *r = dictGetVal(de);
+            int origin_is_i = !strcasecmp(origin, members[i]);
+            for (int e = 0; e < r->nedges; e++) {
+                const char *other = NULL;
+                if (origin_is_i)
+                    other = r->edges[e].id;
+                else if (!strcasecmp(r->edges[e].id, members[i]))
+                    other = origin;
+                if (other == NULL || mmLinkMemberIndex(members, n, other) >= 0) continue;
+                if (n == cap) {
+                    cap *= 2;
+                    members = zrealloc(members, sizeof(sds) * cap);
+                }
+                members[n++] = sdsnew(other);
+            }
+        }
+        dictReleaseIterator(di);
+    }
+    *count = n;
+    return members;
+}
+
+static void mmLinkMembersFree(sds *members, int count) {
+    for (int i = 0; i < count; i++) sdsfree(members[i]);
+    zfree(members);
+}
+
+static uint64_t mmLinkRecordHash(const char *origin, const mmLinkRecord *r) {
+    sds buf = sdsnewlen(origin, CONFIG_RUN_ID_SIZE);
+    for (int e = 0; e < r->nedges; e++) {
+        buf = sdscatlen(buf, r->edges[e].id, CONFIG_RUN_ID_SIZE);
+        buf = sdscatlen(buf, r->edges[e].primary ? "p" : "f", 1);
+    }
+    sdstolower(buf);
+    uint64_t h = siphash((const uint8_t *)buf, sdslen(buf), mm_digest_seed);
+    sdsfree(buf);
+    return h;
+}
+
+/* Compute the digest (edges of the member records, not the version and not seen), the members and the stable flag.
+ * The LSDB is stable if each member has a record that saw the same digest. Clear the cached relay targets. */
+static void mmLinkStateEvaluate(void) {
+    int count;
+    sds *members = mmLinkStateMembers(&count);
+    uint64_t digest = 0;
+    for (int i = 0; i < count; i++) {
+        mmLinkRecord *r = mmLinkRecordGet(members[i]);
+        if (r) digest ^= mmLinkRecordHash(members[i], r);
+    }
+    mm_lsdb_digest = digest;
+    mmLinkRecord *own = mmLinkRecordGet(server.mm_origin_id);
+    int stable = own != NULL;
+    for (int i = 0; i < count && stable; i++) {
+        mmLinkRecord *r = mmLinkRecordGet(members[i]);
+        if (r == NULL || (i > 0 && r->seen != digest)) stable = 0;
+    }
+    if (stable != mm_lsdb_stable)
+        serverLog(LL_NOTICE, "MM link state: %s (%d members, digest %016llx).",
+                  stable ? "stable, relays follow the tree of each origin" : "changing, relays use flooding", count,
+                  (unsigned long long)digest);
+    mm_lsdb_stable = stable;
+    mm_lsdb_members = count;
+    if (mm_lsdb_member_ids == NULL) mm_lsdb_member_ids = sdsempty();
+    sdsclear(mm_lsdb_member_ids);
+    for (int i = 0; i < count; i++) mm_lsdb_member_ids = sdscatprintf(mm_lsdb_member_ids, "%s,", members[i]);
+    mmLinkMembersFree(members, count);
+    if (mm_lsdb_targets) dictEmpty(mm_lsdb_targets, NULL);
+}
+
+/* Put a record into the LSDB if it is newer. Return 1 if the LSDB changed. */
+static int mmLinkRecordStore(sds origin, mmLinkRecord *r) {
+    dictEntry *de = dictFind(mm_lsdb, origin);
+    if (de) {
+        mmLinkRecord *cur = dictGetVal(de);
+        if (r->version <= cur->version) {
+            mmLinkRecordFree(r);
+            return 0;
+        }
+        dictSetVal(mm_lsdb, de, r);
+        mmLinkRecordFree(cur);
+    } else {
+        dictAdd(mm_lsdb, sdsdup(origin), r);
+    }
+    mm_lsdb_changes++;
+    return 1;
+}
+
+/* Build the own record from the upstream links, and set seen to the current digest. A change gets a new version. */
+static void mmLinkStateRefreshOwn(void) {
+    if (mm_lsdb == NULL) {
+        mm_lsdb = dictCreate(&mmLinkRecordDictType);
+        mm_lsdb_targets = dictCreate(&mmLinkTargetsDictType);
+    }
+    mmLinkRecord *r = zcalloc(sizeof(*r));
+    int cap = server.upstream_runtime ? (int)listLength(server.upstream_runtime) : 0;
+    r->edges = zcalloc(sizeof(mmLinkEdge) * (cap ? cap : 1));
+    listIter li;
+    listNode *ln;
+    if (server.upstream_runtime) {
+        listRewind(server.upstream_runtime, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            valkeyUpstreamRuntime *runtime = listNodeValue(ln);
+            if (runtime == NULL || runtime->peer_origin_id == NULL || !upstreamRuntimeLinkIsUp(runtime)) continue;
+            if (sdslen(runtime->peer_origin_id) != CONFIG_RUN_ID_SIZE) continue;
+            int dup = 0;
+            for (int e = 0; e < r->nedges; e++) {
+                if (!strcasecmp(r->edges[e].id, runtime->peer_origin_id)) dup = 1;
+            }
+            if (dup) continue;
+            memcpy(r->edges[r->nedges].id, runtime->peer_origin_id, CONFIG_RUN_ID_SIZE + 1);
+            r->edges[r->nedges].primary = server.primary_host && server.repl_state == REPL_STATE_CONNECTED &&
+                                          server.primary_port == runtime->port && !strcasecmp(server.primary_host, runtime->host);
+            r->nedges++;
+        }
+    }
+    qsort(r->edges, r->nedges, sizeof(mmLinkEdge), mmLinkEdgeCompare);
+    sds self = sdsnew(server.mm_origin_id);
+    mmLinkRecord *cur = mmLinkRecordGet(self);
+    int edges_changed = cur == NULL || !mmLinkRecordEdgesEqual(cur, r);
+    if (edges_changed) {
+        r->version = cur ? cur->version + 1 : 0;
+        if ((uint64_t)ustime() > r->version) r->version = (uint64_t)ustime();
+        r->updated = server.unixtime;
+        r->seen = cur ? cur->seen : 0;
+        mmLinkRecordStore(self, r);
+        mmLinkStateEvaluate();
+        cur = mmLinkRecordGet(self);
+    } else {
+        mmLinkRecordFree(r);
+    }
+    if (cur->seen != mm_lsdb_digest) {
+        cur->seen = mm_lsdb_digest;
+        cur->version = cur->version + 1 > (uint64_t)ustime() ? cur->version + 1 : (uint64_t)ustime();
+        cur->updated = server.unixtime;
+        mm_lsdb_changes++;
+        mmLinkStateEvaluate();
+    }
+    sdsfree(self);
+}
+
+/* Remove the records of nodes that are not members for one hour (removed nodes). */
+static void mmLinkStatePrune(void) {
+    if (mm_lsdb == NULL) return;
+    int count, removed = 0;
+    sds *members = mmLinkStateMembers(&count);
+    dictIterator *di = dictGetSafeIterator(mm_lsdb);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        mmLinkRecord *r = dictGetVal(de);
+        if (mmLinkMemberIndex(members, count, dictGetKey(de)) >= 0) {
+            r->updated = server.unixtime;
+            continue;
+        }
+        if (server.unixtime - r->updated > 3600) {
+            dictDelete(mm_lsdb, dictGetKey(de));
+            removed = 1;
+        }
+    }
+    dictReleaseIterator(di);
+    mmLinkMembersFree(members, count);
+    if (removed) {
+        mm_lsdb_changes++;
+        mmLinkStateEvaluate();
+    }
+}
+
+/* Records: "<origin>.<version>.<seen>.<edges>" joined with "|". Edges: "<id>p" or "<id>f" joined with ",", or "-". */
+static sds mmLinkStateEncode(void) {
+    sds out = sdsempty();
+    dictIterator *di = dictGetIterator(mm_lsdb);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        mmLinkRecord *r = dictGetVal(de);
+        out = sdscatprintf(out, "%s%s.%llu.%llx.", sdslen(out) ? "|" : "", (char *)dictGetKey(de), (unsigned long long)r->version,
+                           (unsigned long long)r->seen);
+        if (r->nedges == 0) out = sdscatlen(out, "-", 1);
+        for (int e = 0; e < r->nedges; e++) out = sdscatprintf(out, "%s%s%c", e ? "," : "", r->edges[e].id, r->edges[e].primary ? 'p' : 'f');
+    }
+    dictReleaseIterator(di);
+    return out;
+}
+
+static int mmLinkIdIsValid(const char *p, size_t len) {
+    if (len != CONFIG_RUN_ID_SIZE) return 0;
+    for (size_t i = 0; i < len; i++) {
+        if (!isxdigit((unsigned char)p[i])) return 0;
+    }
+    return 1;
+}
+
+/* Merge the records of a peer. The own record is never taken from a peer. Return -1 if the value is not valid. */
+static int mmLinkStateMerge(const char *records) {
+    if (!strcmp(records, "-")) return 0;
+    int count = 0, changed = 0, err = 0;
+    sds *parts = sdssplitlen(records, strlen(records), "|", 1, &count);
+    for (int i = 0; parts && i < count && !err; i++) {
+        int nf = 0;
+        sds *f = sdssplitlen(parts[i], sdslen(parts[i]), ".", 1, &nf);
+        if (f == NULL || nf != 4 || !mmLinkIdIsValid(f[0], sdslen(f[0]))) {
+            err = 1;
+        } else {
+            char *end;
+            errno = 0;
+            mmLinkRecord *r = zcalloc(sizeof(*r));
+            r->version = strtoull(f[1], &end, 10);
+            if (*end != '\0' || errno) err = 1;
+            r->seen = strtoull(f[2], &end, 16);
+            if (*end != '\0' || errno) err = 1;
+            r->updated = server.unixtime;
+            int ne = 0;
+            sds *edges = strcmp(f[3], "-") ? sdssplitlen(f[3], sdslen(f[3]), ",", 1, &ne) : NULL;
+            r->edges = zcalloc(sizeof(mmLinkEdge) * (ne ? ne : 1));
+            for (int e = 0; e < ne && !err; e++) {
+                size_t len = sdslen(edges[e]);
+                char kind = len ? edges[e][len - 1] : 0;
+                if (len != CONFIG_RUN_ID_SIZE + 1 || (kind != 'p' && kind != 'f') || !mmLinkIdIsValid(edges[e], CONFIG_RUN_ID_SIZE)) {
+                    err = 1;
+                    break;
+                }
+                memcpy(r->edges[e].id, edges[e], CONFIG_RUN_ID_SIZE);
+                r->edges[e].primary = kind == 'p';
+                r->nedges++;
+            }
+            if (edges) sdsfreesplitres(edges, ne);
+            qsort(r->edges, r->nedges, sizeof(mmLinkEdge), mmLinkEdgeCompare);
+            if (err || !strcasecmp(f[0], server.mm_origin_id))
+                mmLinkRecordFree(r);
+            else
+                changed |= mmLinkRecordStore(f[0], r);
+        }
+        if (f) sdsfreesplitres(f, nf);
+    }
+    if (parts) sdsfreesplitres(parts, count);
+    if (changed) mmLinkStateEvaluate();
+    return err ? -1 : 0;
+}
+
+/* Parse "<digest>:<records|->". Return -1 if the value is not valid. */
+static int mmLinkStateParse(sds value, uint64_t *digest) {
+    if (!isxdigit((unsigned char)value[0])) return -1;
+    char *end;
+    errno = 0;
+    *digest = strtoull(value, &end, 16);
+    if (*end != ':' || errno) return -1;
+    return mmLinkStateMerge(end + 1);
+}
+
+/* REPLCONF mm-links <digest>:<records|-> on the forward link of an origin. Reply +MMLINKS <digest>:<records|->, with
+ * the records of this node if the LSDB changed after the last reply to this origin or if the digests are different. */
+static sds mmLinkStateHeartbeat(client *c, sds value) {
+    if (mm_lsdb == NULL) mmLinkStateRefreshOwn();
+    uint64_t peer_digest;
+    if (mmLinkStateParse(value, &peer_digest) != 0) return NULL;
+    mmOriginProgress *p = mmOriginProgressLookup(c->repl_data->replica_uuid, 1);
+    sds reply = sdscatprintf(sdsempty(), "MMLINKS %016llx:", (unsigned long long)mm_lsdb_digest);
+    if (p->links_reply_changes != mm_lsdb_changes || peer_digest != mm_lsdb_digest) {
+        sds records = mmLinkStateEncode();
+        reply = sdscatsds(reply, records);
+        sdsfree(records);
+        p->links_reply_changes = mm_lsdb_changes;
+    } else {
+        reply = sdscatlen(reply, "-", 1);
+    }
+    return reply;
+}
+
+static void mmLinkStateReply(valkeyUpstreamRuntime *runtime, sds value) {
+    if (!server.active_replica || !server.multi_master || mm_lsdb == NULL) return;
+    uint64_t digest;
+    if (mmLinkStateParse(value, &digest) != 0) {
+        serverLog(LL_WARNING, "Invalid +MMLINKS reply from upstream %s:%d", runtime->host ? runtime->host : "?", runtime->port);
+        return;
+    }
+    runtime->mm_links_peer_digest = digest;
+    runtime->mm_links_peer_known = 1;
+}
+
+/* The upstreams (origin IDs, joined with ",") to which this node relays a frame of origin X on the tree of X.
+ * Distances from X over forward edges (M -> U) and stream edges (P => M, P the primary of M). An upstream U needs no
+ * relay if X has a forward edge to U, or if the primary of U is nearer to X than U. Otherwise its parent is the node
+ * with the lowest origin ID one step nearer to X with a forward edge to U. */
+static sds mmLinkStateComputeTargets(const char *origin) {
+    int count;
+    sds *members = mmLinkStateMembers(&count);
+    sds targets = sdsempty();
+    int x = mmLinkMemberIndex(members, count, origin);
+    if (x < 0) {
+        mmLinkMembersFree(members, count);
+        return targets;
+    }
+    mmLinkRecord **rec = zcalloc(sizeof(*rec) * count);
+    int *dist = zmalloc(sizeof(int) * count);
+    int *queue = zmalloc(sizeof(int) * count);
+    int *primary = zmalloc(sizeof(int) * count);
+    for (int i = 0; i < count; i++) {
+        rec[i] = mmLinkRecordGet(members[i]);
+        dist[i] = -1;
+        primary[i] = -1;
+        for (int e = 0; rec[i] && e < rec[i]->nedges; e++) {
+            if (rec[i]->edges[e].primary) primary[i] = mmLinkMemberIndex(members, count, rec[i]->edges[e].id);
+        }
+    }
+    int head = 0, tail = 0;
+    dist[x] = 0;
+    queue[tail++] = x;
+    while (head < tail) {
+        int m = queue[head++];
+        for (int e = 0; rec[m] && e < rec[m]->nedges; e++) {
+            int u = mmLinkMemberIndex(members, count, rec[m]->edges[e].id);
+            if (u >= 0 && dist[u] < 0) {
+                dist[u] = dist[m] + 1;
+                queue[tail++] = u;
+            }
+        }
+        for (int v = 0; v < count; v++) {
+            if (primary[v] == m && dist[v] < 0) {
+                dist[v] = dist[m] + 1;
+                queue[tail++] = v;
+            }
+        }
+    }
+    for (int e = 0; rec[0] && e < rec[0]->nedges; e++) {
+        int u = mmLinkMemberIndex(members, count, rec[0]->edges[e].id);
+        if (u < 0 || u == x || dist[u] <= 0 || dist[0] != dist[u] - 1) continue;
+        int direct = 0;
+        for (int k = 0; rec[x] && k < rec[x]->nedges; k++) {
+            if (!strcasecmp(rec[x]->edges[k].id, members[u])) direct = 1;
+        }
+        if (direct) continue;
+        if (primary[u] >= 0 && dist[primary[u]] >= 0 && dist[primary[u]] < dist[u]) continue;
+        int parent = -1;
+        for (int m = 0; m < count; m++) {
+            if (dist[m] != dist[u] - 1 || rec[m] == NULL) continue;
+            int has = 0;
+            for (int k = 0; k < rec[m]->nedges; k++) {
+                if (!strcasecmp(rec[m]->edges[k].id, members[u])) has = 1;
+            }
+            if (has && (parent < 0 || strcasecmp(members[m], members[parent]) < 0)) parent = m;
+        }
+        if (parent == 0) targets = sdscatprintf(targets, "%s,", members[u]);
+    }
+    zfree(rec);
+    zfree(dist);
+    zfree(queue);
+    zfree(primary);
+    mmLinkMembersFree(members, count);
+    return targets;
+}
+
+/* Return 1 if this node relays a frame of origin to the upstream with the origin ID peer. With an LSDB that is not
+ * stable, an upstream with an unknown origin ID, or an upstream that is not a member (its link is down and no other
+ * node reaches it), the node floods: it relays (or queues) the frame for the upstream, so it gets it after a reconnect. */
+static int mmLinkStateRelays(sds origin, const char *peer) {
+    if (!server.active_replica || !server.multi_master || !mm_lsdb_stable || peer == NULL || origin == NULL) return 1;
+    char needle[CONFIG_RUN_ID_SIZE + 2];
+    snprintf(needle, sizeof(needle), "%.*s,", CONFIG_RUN_ID_SIZE, peer);
+    if (mm_lsdb_member_ids == NULL || strstr(mm_lsdb_member_ids, needle) == NULL) return 1;
+    dictEntry *de = dictFind(mm_lsdb_targets, origin);
+    if (de == NULL) {
+        de = dictAddRaw(mm_lsdb_targets, sdsdup(origin), NULL);
+        dictSetVal(mm_lsdb_targets, de, mmLinkStateComputeTargets(origin));
+    }
+    sds targets = dictGetVal(de);
+    return strstr(targets, needle) != NULL;
+}
+
+sds replicationMMLinkStateInfo(sds info) {
+    return sdscatprintf(info, "mm_lsdb_digest:%016llx\r\nmm_lsdb_members:%d\r\nmm_lsdb_stable:%d\r\nmm_lsdb_records:%lu\r\n",
+                        (unsigned long long)mm_lsdb_digest, mm_lsdb_members, mm_lsdb_stable,
+                        mm_lsdb ? dictSize(mm_lsdb) : 0UL);
+}
+
+static void mmLinkStateReset(void) {
+    if (mm_lsdb == NULL) return;
+    dictEmpty(mm_lsdb, NULL);
+    dictEmpty(mm_lsdb_targets, NULL);
+    mm_lsdb_stable = 0;
+    mm_lsdb_members = 0;
+    mm_lsdb_digest = 0;
+    mm_lsdb_changes++;
+    if (mm_lsdb_member_ids) sdsclear(mm_lsdb_member_ids);
+}
+
 static int upstreamRuntimeHasUnsentFrames(valkeyUpstreamRuntime *runtime) {
     if (runtime->replay_pending_frames == NULL || listLength(runtime->replay_pending_frames) == 0) return 0;
     rreplayPendingFrame *last = listNodeValue(listLast(runtime->replay_pending_frames));
@@ -2008,6 +2482,9 @@ static void upstreamRuntimeSendClockHeartbeats(void) {
     int value_len = -1;
     char digest[64];
     int digest_len = -1;
+    sds links_full = NULL;
+    sds links_short = NULL;
+    mmLinkStateRefreshOwn();
 
     listIter li;
     listNode *ln;
@@ -2034,11 +2511,28 @@ static void upstreamRuntimeSendClockHeartbeats(void) {
         const char *dargv[] = {"REPLCONF", "mm-digest", digest};
         size_t dlens[] = {8, 9, (size_t)digest_len};
         queueUpstreamForwardCommand(runtime->link_client, 3, dargv, dlens);
+        if (runtime->mm_links_unsupported) continue;
+        int full = runtime->mm_links_sent_changes != mm_lsdb_changes || !runtime->mm_links_peer_known ||
+                   runtime->mm_links_peer_digest != mm_lsdb_digest;
+        if (full && links_full == NULL) {
+            sds records = mmLinkStateEncode();
+            links_full = sdscatprintf(sdsempty(), "%016llx:%s", (unsigned long long)mm_lsdb_digest, records);
+            sdsfree(records);
+        }
+        if (!full && links_short == NULL) links_short = sdscatprintf(sdsempty(), "%016llx:-", (unsigned long long)mm_lsdb_digest);
+        sds lvalue = full ? links_full : links_short;
+        const char *largv[] = {"REPLCONF", "mm-links", lvalue};
+        size_t llens[] = {8, 8, sdslen(lvalue)};
+        queueUpstreamForwardCommand(runtime->link_client, 3, largv, llens);
+        if (full) runtime->mm_links_sent_changes = mm_lsdb_changes;
     }
+    sdsfree(links_full);
+    sdsfree(links_short);
 }
 
 /* Remove the progress of an origin that sent nothing for mvcc-tombstone-max-age seconds (a removed node). */
 static void mmOriginProgressCron(void) {
+    mmLinkStatePrune();
     if (server.mvcc_tombstone_max_age <= 0) return;
     dictIterator *di = dictGetSafeIterator(server.mm_origin_progress);
     dictEntry *de;
@@ -2187,6 +2681,7 @@ static void mmDivergenceRepairRequest(valkeyUpstreamRuntime *runtime) {
  * - a request that cannot complete in 60 seconds goes to the end of the queue, so other requests continue */
 static void mmRepairCron(void) {
     if (!server.active_replica || !server.multi_master) {
+        mmLinkStateReset();
         if (mm_repair_queue) listEmpty(mm_repair_queue);
         server.mm_restart_repair = 0;
         return;
@@ -4951,8 +5446,10 @@ static unsigned long long rreplayParseFrameReplayId(robj **argv, int argc) {
 }
 
 /* Send a frame to each upstream link except exclude, and queue it for ACK if queue_if_disconnected.
+ * A relayed frame (relay_origin set) goes only to the upstreams on the link-state tree of its origin (mmLinkStateRelays()).
  * Without upstream runtimes (older state), send it only to the connected primary. Return the number of links that got it. */
-static int fanoutRReplayFrameToUpstreams(const sds frame, unsigned long long replay_id, client *exclude, int queue_if_disconnected) {
+static int fanoutRReplayFrameToUpstreams(const sds frame, unsigned long long replay_id, client *exclude, int queue_if_disconnected,
+                                         sds relay_origin) {
     if (frame == NULL) return 0;
 
     int sent_count = 0;
@@ -4965,6 +5462,10 @@ static int fanoutRReplayFrameToUpstreams(const sds frame, unsigned long long rep
             if (runtime == NULL) continue;
             if (exclude != NULL && runtime->link_client == exclude) continue;
             if (runtime->replay_fullsync_required) continue;
+            if (relay_origin && !mmLinkStateRelays(relay_origin, runtime->peer_origin_id)) {
+                server.rreplay_relay_tree_skipped++;
+                continue;
+            }
 
             rreplayPendingFrame *queued_entry = NULL;
             if (queue_if_disconnected && replay_id > 0) {
@@ -5001,8 +5502,29 @@ static void forwardRawRReplayFrameToUpstreams(robj **argv, int argc, client *exc
     if (frame == NULL) return;
 
     unsigned long long replay_id = rreplayParseFrameReplayId(argv, argc);
-    fanoutRReplayFrameToUpstreams(frame, replay_id, exclude, 1);
+    sds origin = argc > 1 && sdsEncodedObject(argv[1]) ? objectGetVal(argv[1]) : NULL;
+    fanoutRReplayFrameToUpstreams(frame, replay_id, exclude, 1, origin);
     sdsfree(frame);
+}
+
+/* An upstream was removed: send the frames of other origins in its queue to all other upstreams. On the link-state tree
+ * this node was maybe the only path of these frames to other nodes. A copy is dropped by the receiver. */
+static void mmRelayPendingOfRemovedUpstream(valkeyUpstreamRuntime *runtime) {
+    if (!server.active_replica || !server.multi_master || runtime->replay_pending_frames == NULL) return;
+    unsigned long relayed = 0;
+    listIter li;
+    listNode *ln;
+    listRewind(runtime->replay_pending_frames, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        rreplayPendingFrame *f = listNodeValue(ln);
+        const char *p = f->frame ? strstr(f->frame, "RREPLAY\r\n$40\r\n") : NULL;
+        if (p == NULL) continue;
+        p += 15;
+        if ((size_t)(p - f->frame) + CONFIG_RUN_ID_SIZE > sdslen(f->frame) || !strncasecmp(p, server.mm_origin_id, CONFIG_RUN_ID_SIZE)) continue;
+        relayed += fanoutRReplayFrameToUpstreams(f->frame, f->replay_id, NULL, 1, NULL) > 0;
+    }
+    if (relayed) serverLog(LL_NOTICE, "Upstream %s:%d removed: %lu queued frames of other origins sent to the other upstreams.",
+                           runtime->host ? runtime->host : "?", runtime->port, relayed);
 }
 
 static struct {
@@ -5028,7 +5550,7 @@ static void rreplaySendLocalFrame(robj **frame_argv, int frame_argc, unsigned lo
     replicationFeedReplicas(-1, frame_argv, frame_argc);
 
     sds frame = encodeRespCommandFromArgv(frame_argv, frame_argc);
-    if (frame) fanoutRReplayFrameToUpstreams(frame, replay_id, NULL, 1);
+    if (frame) fanoutRReplayFrameToUpstreams(frame, replay_id, NULL, 1, NULL);
     if (frame) sdsfree(frame);
     freeOwnedArgvVector(frame_argv, frame_argc);
 }
@@ -6001,6 +6523,20 @@ void replconfCommand(client *c) {
             }
             addReplyStatusFormat(c, "MMORIGIN %s", server.mm_origin_id);
             return;
+        } else if (!strcasecmp(objectGetVal(c->argv[j]), "mm-links")) {
+            if (!server.active_replica || !server.multi_master || !clientIsRReplayPeerLink(c) ||
+                c->repl_data->replica_uuid == NULL) {
+                addReplyError(c, "REPLCONF mm-links is valid only on a multi-master peer link");
+                return;
+            }
+            sds reply = mmLinkStateHeartbeat(c, objectGetVal(c->argv[j + 1]));
+            if (reply == NULL) {
+                addReplyError(c, "Invalid REPLCONF mm-links value");
+                return;
+            }
+            addReplyStatusLength(c, reply, sdslen(reply));
+            sdsfree(reply);
+            return;
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "mm-digest")) {
             if (!server.active_replica || !server.multi_master || !clientIsRReplayPeerLink(c) ||
                 c->repl_data->replica_uuid == NULL) {
@@ -6577,6 +7113,8 @@ void rreplayCommand(client *c) {
     }
 
 relay:
+    if (from_primary_link && !server.multi_master_no_forward && mm_lsdb_stable && !mmOriginProgressMeshIsClosed())
+        forwardRawRReplayFrameToUpstreams(c->argv, c->argc, c);
     if (!server.multi_master_no_forward && (from_replica_link || from_peer_link)) {
         replicationFeedReplicas(-1, c->argv, c->argc);
         if (mmOriginProgressMeshIsClosed())
