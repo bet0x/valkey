@@ -2209,6 +2209,8 @@ struct valkeyServer {
     dict *mvcc_key_clock; /* Key-level LWW clock map. Key: binary(dbid)+key-bytes, Value: uint64_t*. */
     dict *mvcc_key_tie_break; /* Deterministic tie-break map. Key: binary(dbid)+key-bytes, Value: zstrdup("<uuid>:<id>"). */
     uint64_t mvcc_clock;  /* Monotonic local logical clock used by replay frames. */
+    int rreplay_exec_depth;        /* > 0 while the payload of an RREPLAY frame executes. */
+    uint64_t *mvcc_db_flush_clock; /* For each DB: clock of the last FLUSHDB/FLUSHALL. A key is never older than this clock. */
     long long mvcc_rdb_clock_max_entries; /* Configurable cap for persisted MVCC key clocks in RDB AUX. */
     unsigned long long mvcc_rdb_clock_entries_dropped_last_save; /* Last RDB save: valid MVCC entries omitted by cap. */
     char *primary_user;     /* AUTH with this user and primary_auth with primary */
@@ -3241,6 +3243,7 @@ void replicationFeedPrimaryWithRReplay(int dictid, robj **argv, int argc);
 void replicationFeedStreamFromPrimaryStream(char *buf, size_t buflen);
 void replicationDetachUpstreamRuntimeClient(client *c);
 int replicationPrimaryReplayQueueIsFull(void);
+int replicationMMCommandCannotReplicate(struct serverCommand *cmd);
 void resetReplicationBuffer(void);
 void feedReplicationBuffer(char *buf, size_t len);
 void freeReplicaReferencedReplBuffer(client *replica);

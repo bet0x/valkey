@@ -395,6 +395,12 @@ static void upstreamRuntimeQueuePrimaryReplayFrame(valkeyUpstreamRuntime *runtim
     listAddNodeTail(runtime->replay_pending_frames, entry);
 }
 
+/* Return 1 if a client write must be rejected, because it cannot replicate to the peers (MM only). */
+int replicationMMCommandCannotReplicate(struct serverCommand *cmd) {
+    if (!server.active_replica || !server.multi_master || server.primary_host == NULL || cmd == NULL) return 0;
+    return cmd->proc == swapdbCommand;
+}
+
 /* Return 1 when client writes must be rejected: the replay queue of the current primary is full (MM only). */
 int replicationPrimaryReplayQueueIsFull(void) {
     if (!server.active_replica || !server.multi_master || server.primary_host == NULL) return 0;
@@ -1464,7 +1470,7 @@ static sds mvccComposeKey(int dbid, robj *keyobj) {
     return key;
 }
 
-static uint64_t mvccGetKeyClock(int dbid, robj *keyobj) {
+static uint64_t mvccGetOwnKeyClock(int dbid, robj *keyobj) {
     if (server.mvcc_key_clock == NULL || keyobj == NULL || dbid < 0) return 0;
     sds key = mvccComposeKey(dbid, keyobj);
     dictEntry *de = dictFind(server.mvcc_key_clock, key);
@@ -1472,6 +1478,79 @@ static uint64_t mvccGetKeyClock(int dbid, robj *keyobj) {
     if (de == NULL) return 0;
     uint64_t *clockp = dictGetVal(de);
     return clockp ? *clockp : 0;
+}
+
+/* The clock of a key is never older than the last flush of its DB. */
+static uint64_t mvccGetKeyClock(int dbid, robj *keyobj) {
+    uint64_t ts = mvccGetOwnKeyClock(dbid, keyobj);
+    if (server.mvcc_db_flush_clock && dbid >= 0 && dbid < server.dbnum && server.mvcc_db_flush_clock[dbid] > ts)
+        ts = server.mvcc_db_flush_clock[dbid];
+    return ts;
+}
+
+static int mvccIsFlushCommand(struct serverCommand *cmd) {
+    return cmd != NULL && (cmd->proc == flushdbCommand || cmd->proc == flushallCommand);
+}
+
+/* Apply a FLUSHDB (one dbid) or FLUSHALL (dbid -1) with clock ts, with LWW.
+ * With delete_keys, remove only the keys that are not newer than ts. A key that the local node wrote later stays.
+ * Key clocks that are not newer than ts are not necessary after the flush, so remove them. */
+static void mvccApplyFlush(int dbid, uint64_t ts, int delete_keys) {
+    if (ts == 0 || server.mvcc_db_flush_clock == NULL) return;
+    int first = dbid < 0 ? 0 : dbid;
+    int last = dbid < 0 ? server.dbnum - 1 : dbid;
+    unsigned long deleted = 0;
+
+    for (int d = first; d <= last && d < server.dbnum; d++) {
+        if (ts > server.mvcc_db_flush_clock[d]) server.mvcc_db_flush_clock[d] = ts;
+        serverDb *db = server.db[d];
+        if (!delete_keys || db == NULL) continue;
+
+        list *victims = listCreate();
+        kvstoreIterator *kvs_it = kvstoreIteratorInit(db->keys, HASHTABLE_ITER_SAFE);
+        void *next;
+        while (kvstoreIteratorNext(kvs_it, &next)) {
+            sds key = objectGetKey((robj *)next);
+            robj *keyobj = createStringObject(key, sdslen(key));
+            if (mvccGetOwnKeyClock(d, keyobj) <= ts)
+                listAddNodeTail(victims, keyobj);
+            else
+                decrRefCount(keyobj);
+        }
+        kvstoreIteratorRelease(kvs_it);
+
+        listIter li;
+        listNode *ln;
+        listRewind(victims, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            robj *keyobj = listNodeValue(ln);
+            if (dbDelete(db, keyobj)) {
+                signalModifiedKey(NULL, db, keyobj);
+                deleted++;
+            }
+            decrRefCount(keyobj);
+        }
+        listRelease(victims);
+    }
+
+    if (server.mvcc_key_clock) {
+        dictIterator *di = dictGetSafeIterator(server.mvcc_key_clock);
+        dictEntry *de;
+        while ((de = dictNext(di)) != NULL) {
+            sds mvcc_key = dictGetKey(de);
+            uint64_t *clockp = dictGetVal(de);
+            if (sdslen(mvcc_key) < sizeof(uint64_t) || clockp == NULL || *clockp > ts) continue;
+            uint64_t dbid_be;
+            memcpy(&dbid_be, mvcc_key, sizeof(dbid_be));
+            uint64_t key_db = ntohu64(dbid_be);
+            if (dbid >= 0 && key_db != (uint64_t)dbid) continue;
+            if (server.mvcc_key_tie_break) dictDelete(server.mvcc_key_tie_break, mvcc_key);
+            dictDelete(server.mvcc_key_clock, mvcc_key);
+        }
+        dictReleaseIterator(di);
+    }
+    if (ts > server.mvcc_clock) server.mvcc_clock = ts;
+    if (deleted) serverLog(LL_NOTICE, "MM flush: removed %lu keys that are not newer than the flush", deleted);
 }
 
 static char *mvccGetKeyTieBreak(int dbid, robj *keyobj) {
@@ -1759,6 +1838,18 @@ static int rreplaySetUsesUnsupportedTtlOptions(robj **argv, int argc) {
     return 0;
 }
 
+/* HSETEX key [FNX|FXX] [EX|PX|EXAT|PXAT|KEEPTTL] FIELDS numfields field value ...
+ * Scan only the options before FIELDS, because a field name can be "EX". */
+static int rreplayHsetexUsesRelativeTtl(robj **argv, int argc) {
+    for (int i = 2; i < argc; i++) {
+        if (!sdsEncodedObject(argv[i])) continue;
+        sds opt = objectGetVal(argv[i]);
+        if (!strcasecmp(opt, "FIELDS")) return 0;
+        if (!strcasecmp(opt, "EX") || !strcasecmp(opt, "PX")) return 1;
+    }
+    return 0;
+}
+
 /* Raw read-modify-write commands are not replay-safe with command-level MVCC.
  * Incoming replay frames with these commands are rejected. Local writes are
  * canonicalized to deterministic absolute writes before wrapping in RREPLAY. */
@@ -1893,6 +1984,8 @@ static int rreplayCommandIsSupported(struct serverCommand *cmd, robj **argv, int
         return 0;
     }
 
+    if (cmd->proc == flushdbCommand || cmd->proc == flushallCommand) return 1;
+
     if (cmd->flags & (CMD_BLOCKING | CMD_ADMIN | CMD_PUBSUB | CMD_ALL_DBS | CMD_TOUCHES_ARBITRARY_KEYS)) {
         if (reason) *reason = "command has unsupported flags";
         return 0;
@@ -1901,21 +1994,21 @@ static int rreplayCommandIsSupported(struct serverCommand *cmd, robj **argv, int
     if (cmd->proc == rreplayCommand || cmd->proc == multiCommand || cmd->proc == execCommand ||
         cmd->proc == discardCommand || cmd->proc == watchCommand || cmd->proc == unwatchCommand ||
         cmd->proc == evalCommand || cmd->proc == evalShaCommand || cmd->proc == fcallCommand ||
-        cmd->proc == fcallroCommand || cmd->proc == flushdbCommand || cmd->proc == flushallCommand ||
-        cmd->proc == xgroupCommand || cmd->proc == xclaimCommand || cmd->proc == xautoclaimCommand ||
-        cmd->proc == xaddCommand || cmd->proc == xdelCommand || cmd->proc == xtrimCommand ||
-        cmd->proc == xsetidCommand || cmd->proc == xackCommand || cmd->proc == expireCommand ||
-        cmd->proc == pexpireCommand || cmd->proc == expireatCommand || cmd->proc == pexpireatCommand ||
-        cmd->proc == persistCommand || cmd->proc == setexCommand || cmd->proc == psetexCommand ||
+        cmd->proc == fcallroCommand || cmd->proc == swapdbCommand || cmd->proc == expireCommand ||
+        cmd->proc == pexpireCommand || cmd->proc == setexCommand || cmd->proc == psetexCommand ||
         cmd->proc == getexCommand || cmd->proc == hexpireCommand || cmd->proc == hpexpireCommand ||
-        cmd->proc == hexpireatCommand || cmd->proc == hpexpireatCommand || cmd->proc == hpersistCommand ||
-        cmd->proc == hsetexCommand || cmd->proc == hgetexCommand) {
+        cmd->proc == hgetexCommand) {
         if (reason) *reason = "command is explicitly unsupported in replay";
         return 0;
     }
 
     if (cmd->proc == setCommand && rreplaySetUsesUnsupportedTtlOptions(argv, argc)) {
         if (reason) *reason = "SET with relative TTL options is unsupported in replay";
+        return 0;
+    }
+
+    if (cmd->proc == hsetexCommand && rreplayHsetexUsesRelativeTtl(argv, argc)) {
+        if (reason) *reason = "HSETEX with relative TTL options is unsupported in replay";
         return 0;
     }
 
@@ -2650,6 +2743,7 @@ void replicationFeedPrimaryWithRReplay(int dictid, robj **argv, int argc) {
     char replay_tie_break[CONFIG_RUN_ID_SIZE + 32];
     snprintf(replay_tie_break, sizeof(replay_tie_break), "%s:%llu", server.runid, replay_id);
     mvccStampCommandKeys(payload_cmd, payload_argv, payload_argc, dictid, mvcc_ts, replay_tie_break);
+    if (mvccIsFlushCommand(payload_cmd)) mvccApplyFlush(payload_cmd->proc == flushallCommand ? -1 : dictid, mvcc_ts, 0);
 
     int frame_argc = payload_argc + 5;
     robj **frame_argv = zmalloc(sizeof(robj *) * frame_argc);
@@ -3836,6 +3930,12 @@ void rreplayCommand(client *c) {
     int outer_argc = c->argc;
     robj **outer_argv = c->argv;
 
+    if (mvccIsFlushCommand(payload_cmd)) {
+        mvccApplyFlush(payload_cmd->proc == flushallCommand ? -1 : (int)dbid, mvcc_ts, 1);
+        freeOwnedArgvVector(exec_payload_argv, exec_payload_argc);
+        goto relay;
+    }
+
     /* Execute replay payload through a fake client so replication links do
      * not generate direct command replies (which would disconnect replicas). */
     client *exec_client = createClient(NULL);
@@ -3869,7 +3969,9 @@ void rreplayCommand(client *c) {
 
     /* Keep AOF propagation behavior, but avoid direct command replication.
      * The raw RREPLAY frame is forwarded through the replication stream path. */
+    server.rreplay_exec_depth++;
     call(exec_client, CMD_CALL_PROPAGATE_AOF);
+    server.rreplay_exec_depth--;
     mvccStampCommandKeys(payload_cmd, exec_payload_argv, exec_payload_argc, dbid, mvcc_ts, replay_tie_break);
     if (exec_client->flag.blocked) {
         serverLog(LL_WARNING, "Invalid RREPLAY from primary: payload command '%s' blocked", payload_cmd->fullname);
@@ -3879,6 +3981,7 @@ void rreplayCommand(client *c) {
     }
     freeClient(exec_client);
 
+relay:
     /* For commands received from a replica link (peer -> primary path), relay
      * the original RREPLAY frame to downstream replicas unless no-forward is set.
      * For primary links (primary -> replica path), commandProcessed() handles

@@ -36,22 +36,20 @@ start_server {tags {"repl external:skip"}} {
             }
         }
 
-        test {RREPLAY blocks stream writes with generated side effects} {
+        test {RREPLAY replicates XADD with a generated ID as the same entry ID} {
             $node1 del mm:stream
             $node0 del mm:stream
 
-            $node1 xadd mm:stream * f v1
+            set id [$node1 xadd mm:stream * f v1]
             wait_for_condition 50 20 {
-                [$node1 xlen mm:stream] == 1
+                [$node0 xlen mm:stream] == 1
             } else {
-                fail "local stream write was not applied on node1"
+                fail "stream write did not replicate to node0"
             }
-
-            after 100
-            assert_equal 0 [$node0 xlen mm:stream]
+            assert_equal $id [lindex [lindex [$node0 xrange mm:stream - +] 0] 0]
         }
 
-        test {RREPLAY blocks relative TTL commands} {
+        test {RREPLAY replicates a relative TTL as an absolute TTL} {
             $node0 set mm:ttl anchor
             wait_for_condition 100 50 {
                 [$node1 get mm:ttl] eq {anchor}
@@ -60,9 +58,12 @@ start_server {tags {"repl external:skip"}} {
             }
 
             assert_equal 1 [$node1 expire mm:ttl 120]
-            after 100
-            assert_equal -1 [$node0 ttl mm:ttl]
-            assert {[$node1 ttl mm:ttl] > 0}
+            wait_for_condition 50 20 {
+                [$node0 ttl mm:ttl] > 0
+            } else {
+                fail "EXPIRE did not replicate to node0"
+            }
+            assert {abs([$node0 pexpiretime mm:ttl] - [$node1 pexpiretime mm:ttl]) == 0}
         }
 
         test {RREPLAY SET with EX, PX, GET and KEEPTTL from a node with a primary link} {

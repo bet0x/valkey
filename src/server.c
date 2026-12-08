@@ -2997,6 +2997,7 @@ void initServer(void) {
 
     server.dbnum = server.cluster_enabled ? server.config_databases_cluster : server.config_databases;
     server.db = zcalloc(sizeof(serverDb *) * server.dbnum);
+    server.mvcc_db_flush_clock = zcalloc(sizeof(uint64_t) * server.dbnum);
     createDatabaseIfNeeded(0); /* The default database should always exist */
 
     evictionPoolAlloc(); /* Initialize the LRU keys pool. */
@@ -3686,11 +3687,14 @@ static void propagateNow(int dbid, robj **argv, int argc, int target, int slot) 
  * The function does not take a reference to the passed 'argv' vector,
  * so it is up to the caller to release the passed argv (but it is usually
  * stack allocated).  The function automatically increments ref count of
- * passed objects, so the caller does not need to. */
+ * passed objects, so the caller does not need to.
+ *
+ * While the payload of an RREPLAY frame executes, nothing goes to the replicas: the frame itself goes there. */
 void alsoPropagate(int dbid, robj **argv, int argc, int target, int slot) {
     robj **argvcopy;
     int j;
 
+    if (server.rreplay_exec_depth > 0) target &= ~PROPAGATE_REPL;
     if (!shouldPropagate(target)) return;
 
     /* Don't propagate commands on slot migration clients, these will be proxied
@@ -4535,6 +4539,11 @@ int processCommand(client *c) {
 
     if (is_write_command && !obey_client && !c->flag.replica && replicationPrimaryReplayQueueIsFull()) {
         rejectCommand(c, shared.mmqueuefullerr);
+        return C_OK;
+    }
+
+    if (is_write_command && !obey_client && !c->flag.replica && replicationMMCommandCannotReplicate(c->cmd)) {
+        rejectCommandFormat(c, "-MMNOREPL %s does not replicate between multi-master nodes", c->cmd->fullname);
         return C_OK;
     }
 
