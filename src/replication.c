@@ -8238,9 +8238,13 @@ void rreplayCommand(client *c) {
         return;
 
 relay:
-    if (from_primary_link && !server.multi_master_no_forward && !mmOriginProgressMeshIsClosed()) {
-        forwardRawRReplayFrameToUpstreams(c->argv, c->argc, c);
-        forwarded = 1;
+    if (from_primary_link && !server.multi_master_no_forward) {
+        if (mmOriginProgressMeshIsClosed()) {
+            server.rreplay_relay_skipped++;
+        } else {
+            forwardRawRReplayFrameToUpstreams(c->argv, c->argc, c);
+            forwarded = 1;
+        }
     }
     if (!server.multi_master_no_forward && (from_replica_link || from_peer_link)) {
         replicationFeedReplicas(-1, c->argv, c->argc);
