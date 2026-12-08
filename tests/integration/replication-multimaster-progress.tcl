@@ -344,6 +344,7 @@ start_server {overrides {save {}}} {
 
     test {MM repair: lost frames get to the peer with a sync, also after a restart of the sender} {
         $nodeA config set rreplay-pending-max-entries 5
+        $nodeA config set bind 0.0.0.0
         $nodeA config rewrite
         $nodeC config set requirepass mmtestpass
         $nodeC client kill type normal skipme yes
@@ -408,6 +409,8 @@ start_server {overrides {save {}}} {
         verify_log_message 0 "*lost frames for this node. A sync from it is queued*" 0
         verify_log_message 0 "*Sync from peer*completed*" 0
         assert_equal $nodeA_port [status $nodeC master_port]
+        assert_equal $nodeA_host [status $nodeC master_host]
+        assert_equal 0 [string match {*host=0.0.0.0*} [$nodeC info replication]]
     }
 }
 }

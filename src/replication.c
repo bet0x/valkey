@@ -694,10 +694,30 @@ static void queueUpstreamForwardHandshake(client *c) {
     }
 }
 
-static const char *upstreamForwardAdvertisedHost(void) {
-    if (server.replica_announce_ip && server.replica_announce_ip[0] != '\0') return server.replica_announce_ip;
-    if (server.bindaddr_count > 0 && server.bindaddr[0] && server.bindaddr[0][0] != '\0') return server.bindaddr[0];
-    return "127.0.0.1";
+/* Return 1 for a bind address that is not the address of one interface (0.0.0.0, ::, *). */
+static int addressIsWildcard(const char *host) {
+    if (host == NULL || host[0] == '\0') return 1;
+    if (host[0] == '-') host++;
+    return !strcmp(host, "0.0.0.0") || !strcmp(host, "::") || !strcmp(host, "*") || !strcmp(host, "::*");
+}
+
+/* The address of this node as the upstream sees it: replica-announce-ip, else the local address of the forward link,
+ * else the first bind address that is not a wildcard. */
+static void upstreamForwardAdvertisedHost(valkeyUpstreamRuntime *runtime, char *buf, size_t buflen) {
+    if (server.replica_announce_ip && server.replica_announce_ip[0] != '\0') {
+        valkey_strlcpy(buf, server.replica_announce_ip, buflen);
+        return;
+    }
+    if (runtime->link_client && runtime->link_client->conn && connAddrSockName(runtime->link_client->conn, buf, buflen, NULL) != -1 &&
+        !addressIsWildcard(buf))
+        return;
+    for (int i = 0; i < server.bindaddr_count; i++) {
+        if (!addressIsWildcard(server.bindaddr[i])) {
+            valkey_strlcpy(buf, server.bindaddr[i][0] == '-' ? server.bindaddr[i] + 1 : server.bindaddr[i], buflen);
+            return;
+        }
+    }
+    valkey_strlcpy(buf, "127.0.0.1", buflen);
 }
 
 static int upstreamForwardAdvertisedPort(void) {
@@ -706,13 +726,14 @@ static int upstreamForwardAdvertisedPort(void) {
     return server.port;
 }
 
-/* Ask the upstream to sync from this node (REPLICAOF <this node>), because frames for it were lost (queue overflow).
+/* Ask the upstream to sync from this node (REPLICAOF <this node>), because frames for it were lost (queue overflow or restart).
  * The request is sent again on each new link until the upstream is an online replica of this node (repair_pending). */
 static void upstreamRuntimeRequestPeerFullResync(valkeyUpstreamRuntime *runtime) {
     if (runtime == NULL || runtime->link_client == NULL) return;
     if (!runtime->replay_fullsync_required && !runtime->repair_pending) return;
 
-    const char *host = upstreamForwardAdvertisedHost();
+    char host[NET_IP_STR_LEN];
+    upstreamForwardAdvertisedHost(runtime, host, sizeof(host));
     int port = upstreamForwardAdvertisedPort();
     char portbuf[32];
     ll2string(portbuf, sizeof(portbuf), port);
@@ -729,8 +750,7 @@ static void upstreamRuntimeRequestPeerFullResync(valkeyUpstreamRuntime *runtime)
         runtime->replay_dropped_inflight = 0;
         if (runtime->replay_pending_frames) listEmpty(runtime->replay_pending_frames);
     }
-    serverLog(LL_WARNING,
-              "Requested peer full sync for upstream %s:%d after replay queue overflow (target primary %s:%d)",
+    serverLog(LL_WARNING, "Asked upstream %s:%d to merge from this node (REPLICAOF %s %d): it can miss frames of this node.",
               runtime->host ? runtime->host : "?", runtime->port, host, port);
 }
 
@@ -9077,12 +9097,17 @@ void replicaofCommand(client *c) {
         if (getRangeLongFromObjectOrReply(c, c->argv[2], 0, 65535, &port, "Invalid master port") != C_OK) return;
 
         if (server.multi_master) {
-            if (addConfiguredUpstreamEndpoint(objectGetVal(c->argv[1]), port) != C_OK) {
+            const char *repair_host = objectGetVal(c->argv[1]);
+            char peer_ip[NET_IP_STR_LEN];
+            int repair = server.active_replica && clientIsRReplayPeerLink(c) && c->repl_data->replica_uuid;
+            if (repair && addressIsWildcard(repair_host) && connAddrPeerName(c->conn, peer_ip, sizeof(peer_ip), NULL) != -1)
+                repair_host = peer_ip;
+            if (addConfiguredUpstreamEndpoint(repair ? repair_host : objectGetVal(c->argv[1]), port) != C_OK) {
                 addReplyError(c, "Failed to add upstream endpoint");
                 return;
             }
-            if (server.active_replica && clientIsRReplayPeerLink(c) && c->repl_data->replica_uuid) {
-                mmRepairRequestAdd(objectGetVal(c->argv[1]), port, c->repl_data->replica_uuid);
+            if (repair) {
+                mmRepairRequestAdd(repair_host, port, c->repl_data->replica_uuid);
                 addReply(c, shared.ok);
                 return;
             }
