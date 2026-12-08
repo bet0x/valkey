@@ -171,6 +171,66 @@ start_server {overrides {save {}}} {
 }
 }
 
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    set nodeA [srv -3 client]
+    set nodeA_host [srv -3 host]
+    set nodeA_port [srv -3 port]
+    set nodeB [srv -2 client]
+    set nodeC [srv -1 client]
+    set nodeC_host [srv -1 host]
+    set nodeC_port [srv -1 port]
+    set nodeC_pid [srv -1 pid]
+    set nodeD_host [srv 0 host]
+    set nodeD_port [srv 0 port]
+
+    test {MM link state: while the link state changes, B floods the frames of its primary A, so C gets them} {
+        $nodeB replicaof add $nodeA_host $nodeA_port
+        wait_for_condition 100 100 {
+            [status $nodeB master_link_status] eq {up}
+        } else {
+            fail "B did not connect to A"
+        }
+        $nodeB replicaof add $nodeC_host $nodeC_port
+        wait_for_condition 100 100 {
+            [status $nodeB mm_lsdb_stable] == 1 && [status $nodeB mm_lsdb_members] == 3
+        } else {
+            fail "the link state of B did not become stable with A, B and C"
+        }
+        assert_equal 0 [status $nodeB mm_mesh_closed]
+
+        pause_process $nodeC_pid
+        $nodeB replicaof add $nodeD_host $nodeD_port
+        wait_for_condition 100 100 {
+            [status $nodeB mm_lsdb_members] == 4 && [status $nodeB mm_lsdb_stable] == 0
+        } else {
+            resume_process $nodeC_pid
+            fail "the link state of B did not change with D"
+        }
+        for {set i 0} {$i < 20} {incr i} {$nodeA set ls:flood:$i $i}
+        wait_for_condition 100 50 {
+            [llength [$nodeB keys ls:flood:*]] == 20
+        } else {
+            resume_process $nodeC_pid
+            fail "B did not apply the frames of A"
+        }
+        set unstable [expr {[status $nodeB mm_lsdb_stable] == 0}]
+        resume_process $nodeC_pid
+        assert_equal 1 $unstable
+
+        wait_for_condition 100 100 {
+            [llength [$nodeC keys ls:flood:*]] == 20
+        } else {
+            fail "C did not get the frames of A that B got while the link state changed: [llength [$nodeC keys ls:flood:*]]"
+        }
+    }
+}
+}
+}
+}
+
 start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no}} {
     set other 9999999999999999999999999999999999999999
 

@@ -7567,6 +7567,9 @@ static int rreplayStaleFrameStops(client *c, int from_primary_link, int should_a
  * - the wrapper is never propagated by call()
  * - from the primary link, commandProcessed() proxies the applied stream bytes (not with no-forward)
  * - from a replica or peer link, the frame is fed to the replicas of this node (not with no-forward)
+ * - from each link, the frame goes to the upstreams (not with no-forward and not in a closed mesh): with a stable link
+ *   state only on the tree of the origin, else to all upstreams (flooding). A frame from the primary link also floods
+ *   while the link state changes, because an upstream that only this node reaches can need it
  * - a frame that is stale here is relayed too with multi-master (rreplayStaleFrameStops())
  * - a frame of this origin from this boot is dropped (loop stop); one from before a restart is applied with LWW,
  *   because the RDB can be older than the frame
@@ -7716,7 +7719,7 @@ void rreplayCommand(client *c) {
         return;
 
 relay:
-    if (from_primary_link && !server.multi_master_no_forward && mm_lsdb_stable && !mmOriginProgressMeshIsClosed()) {
+    if (from_primary_link && !server.multi_master_no_forward && !mmOriginProgressMeshIsClosed()) {
         forwardRawRReplayFrameToUpstreams(c->argv, c->argc, c);
         forwarded = 1;
     }
