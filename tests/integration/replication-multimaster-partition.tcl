@@ -1,0 +1,136 @@
+if {![mm_net_supported]} {
+    puts "Skip replication-multimaster-partition: the loopback addresses 127.0.0.2 and higher are not available."
+    return
+}
+
+set mm_part_overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 repl-backlog-size 16384}
+
+start_server [list tags {"repl external:skip"} overrides $mm_part_overrides] {
+start_server [list overrides $mm_part_overrides] {
+    set nodeA [srv -1 client]
+    set nodeB [srv 0 client]
+    set net [mm_net_setup {-1 0}]
+
+    test {MM partition: setup of two nodes, each the primary of the other, through the proxies} {
+        $nodeA replicaof add {*}[mm_net_addr $net 1]
+        $nodeB replicaof add {*}[mm_net_addr $net 0]
+        wait_for_condition 100 100 {
+            [status $nodeA master_link_status] eq {up} && [status $nodeB master_link_status] eq {up} &&
+            [status $nodeA active_upstream_runtime_links] == 1 && [status $nodeB active_upstream_runtime_links] == 1
+        } else {
+            fail "the nodes did not connect through the proxies"
+        }
+        $nodeA set mm:part:initA a
+        $nodeB set mm:part:initB b
+        wait_for_digest_match [list $nodeA $nodeB]
+        mm_net_assert_via_proxy $net
+        assert_morethan [mm_net_links $net 0 1] 0
+        assert_morethan [mm_net_links $net 1 0] 0
+    }
+
+    test {MM partition: writes on both sides overflow the backlog, and after the heal no key is lost (D1)} {
+        set full_before [expr {[status $nodeA sync_full] + [status $nodeB sync_full]}]
+        mm_net_cut $net {0} {1} reject
+        wait_for_condition 100 100 {
+            [status $nodeA master_link_status] eq {down} && [status $nodeB master_link_status] eq {down}
+        } else {
+            fail "the links did not go down"
+        }
+        set pad [string repeat x 500]
+        for {set i 0} {$i < 150} {incr i} {
+            $nodeA set mm:part:a:$i $pad
+            $nodeB set mm:part:b:$i $pad
+        }
+        assert_morethan [status $nodeA master_repl_offset] 16384
+        assert_morethan [status $nodeB master_repl_offset] 16384
+
+        mm_net_heal $net
+        wait_for_condition 200 100 {
+            [$nodeA dbsize] == 302 && [$nodeB dbsize] == 302
+        } else {
+            fail "keys were lost after the heal: A=[$nodeA dbsize] B=[$nodeB dbsize]"
+        }
+        wait_for_digest_match [list $nodeA $nodeB]
+        assert_morethan [expr {[status $nodeA sync_full] + [status $nodeB sync_full]}] $full_before
+        mm_net_assert_via_proxy $net
+    }
+
+    test {MM partition: a silent partition (the data stops, the links stay open) converges after the heal} {
+        mm_net_cut $net {0} {1} drop
+        for {set i 0} {$i < 50} {incr i} {
+            $nodeA set mm:part:silent:$i a
+            $nodeB set mm:part:silent:$i b
+            $nodeA incr mm:part:counter
+            $nodeB incr mm:part:counter
+        }
+        $nodeA set mm:part:silent:onlyA a
+        after 500
+        assert_equal 0 [$nodeB exists mm:part:silent:onlyA]
+        mm_net_heal $net
+        wait_for_digest_match [list $nodeA $nodeB] 200 100
+        assert_equal 354 [$nodeA dbsize]
+        assert_equal a [$nodeB get mm:part:silent:onlyA]
+        mm_net_assert_via_proxy $net
+    }
+
+    mm_net_stop $net
+}
+}
+
+start_server [list tags {"repl external:skip"} overrides $mm_part_overrides] {
+start_server [list overrides $mm_part_overrides] {
+start_server [list overrides $mm_part_overrides] {
+    set nodes [list [srv -2 client] [srv -1 client] [srv 0 client]]
+    lassign $nodes nodeA nodeB nodeC
+    set net [mm_net_setup {-2 -1 0}]
+
+    test {MM partition: A is cut from B and C in a 3-node mesh, B and C continue, and all converge after the heal} {
+        for {set i 0} {$i < 3} {incr i} {
+            for {set j 0} {$j < 3} {incr j} {
+                if {$i != $j} { [lindex $nodes $i] replicaof add {*}[mm_net_addr $net $j] }
+            }
+        }
+        wait_for_condition 100 100 {
+            [status $nodeA mm_mesh_closed] == 1 && [status $nodeB mm_mesh_closed] == 1 && [status $nodeC mm_mesh_closed] == 1
+        } else {
+            fail "the mesh did not close"
+        }
+        mm_net_assert_via_proxy $net
+
+        mm_net_cut $net {0} {1 2} reject
+        wait_for_condition 100 100 {
+            [mm_net_links $net 1 0] == 0 && [mm_net_links $net 2 0] == 0 &&
+            [mm_net_links $net 0 1] == 0 && [mm_net_links $net 0 2] == 0
+        } else {
+            fail "links between A and the other nodes are still open"
+        }
+        for {set i 0} {$i < 100} {incr i} {
+            $nodeA set mm:part3:a:$i a
+            $nodeB set mm:part3:b:$i b
+            $nodeC set mm:part3:c:$i c
+        }
+        $nodeA set mm:part3:shared fromA
+        after 10
+        $nodeB set mm:part3:shared fromB
+        wait_for_condition 100 100 {
+            [$nodeB dbsize] == 201 && [$nodeC dbsize] == 201
+        } else {
+            fail "B and C did not converge during the partition: B=[$nodeB dbsize] C=[$nodeC dbsize]"
+        }
+        assert_equal 101 [$nodeA dbsize]
+
+        mm_net_heal $net
+        wait_for_condition 200 100 {
+            [$nodeA dbsize] == 301 && [$nodeB dbsize] == 301 && [$nodeC dbsize] == 301
+        } else {
+            fail "the nodes did not converge after the heal: A=[$nodeA dbsize] B=[$nodeB dbsize] C=[$nodeC dbsize]"
+        }
+        wait_for_digest_match $nodes
+        foreach n $nodes { assert_equal fromB [$n get mm:part3:shared] }
+        mm_net_assert_via_proxy $net
+    }
+
+    mm_net_stop $net
+}
+}
+}

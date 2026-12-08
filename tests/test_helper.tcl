@@ -11,6 +11,7 @@ source tests/support/cluster_util.tcl
 source tests/support/tmpfile.tcl
 source tests/support/test.tcl
 source tests/support/util.tcl
+source tests/support/multimaster.tcl
 source tests/support/set_executable_path.tcl
 
 set dir [pwd]
