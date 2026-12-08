@@ -397,7 +397,7 @@ static void upstreamRuntimeQueuePrimaryReplayFrame(valkeyUpstreamRuntime *runtim
 
 /* Return 1 if a client write must be rejected, because it cannot replicate to the peers (MM only). */
 int replicationMMCommandCannotReplicate(struct serverCommand *cmd) {
-    if (!server.active_replica || !server.multi_master || server.primary_host == NULL || cmd == NULL) return 0;
+    if (!server.active_replica || !server.multi_master || cmd == NULL) return 0;
     return cmd->proc == swapdbCommand;
 }
 

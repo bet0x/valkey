@@ -1968,10 +1968,10 @@ void deleteExpiredKeyFromOverwriteAndPropagate(client *c, robj *keyobj) {
  *    postExecutionUnitOperations, preferably just after a
  *    single deletion batch, so that DEL/UNLINK will NOT be wrapped
  *    in MULTI/EXEC */
-/* Expire and eviction deletes of a multi-master node with a primary stay local: they go only to the AOF.
+/* Expire and eviction deletes of a multi-master node stay local: they go only to the AOF.
  * Each node expires a key at the same absolute TTL, and each node evicts for its own memory. */
 static int mmDeletionPropagateTarget(void) {
-    if (server.active_replica && server.multi_master && server.primary_host != NULL) return PROPAGATE_AOF;
+    if (server.active_replica && server.multi_master) return PROPAGATE_AOF;
     return PROPAGATE_AOF | PROPAGATE_REPL;
 }
 

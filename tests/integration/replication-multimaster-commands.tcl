@@ -172,6 +172,28 @@ start_server {overrides {save {}}} {
         $nodeB debug set-active-expire 1
     }
 
+    test {MM node without a primary sends its writes with a clock} {
+        set t0 [clock microseconds]
+        after 2
+        $nodeB set c:noprimary fromB
+        wait_for_condition 50 20 {
+            [$nodeA get c:noprimary] eq {fromB}
+        } else {
+            fail "write of nodeB did not replicate to nodeA"
+        }
+        set peer [valkey_client -1]
+        $peer select 9
+        assert_equal OK [$peer replconf capa rreplay-peer]
+        catch {$peer rreplay 2222222222222222222222222222222222222222 9 1 $t0 set c:noprimary old}
+        $peer close
+        assert_equal fromB [$nodeA get c:noprimary]
+        assert_equal fromB [$nodeB get c:noprimary]
+    }
+
+    test {MM command: SWAPDB is rejected with an error also on a node without a primary} {
+        assert_error {MMNOREPL*} {$nodeB swapdb 9 10}
+    }
+
     test {MM command: SWAPDB is rejected with an error} {
         assert_error {MMNOREPL*} {$nodeA swapdb 9 10}
     }

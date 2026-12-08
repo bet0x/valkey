@@ -30,19 +30,20 @@ start_server {overrides {save {}}} {
                 $nodeB set "mm:merge:b:$i" "b$i"
             }
 
+            set base [expr {[clock microseconds] + 1000000}]
             set va [mm_payload $nodeA va]
             set vb [mm_payload $nodeB vb]
-            $nodeA mvccrestore mm:merge:k1 0 $va 100 replace
-            $nodeB mvccrestore mm:merge:k1 0 $vb 200 replace
-            $nodeA mvccrestore mm:merge:k2 0 $va 300 replace
-            $nodeB mvccrestore mm:merge:k2 0 $vb 200 replace
-            $nodeA mvccrestore mm:merge:tomb_local 0 $va 500 replace
+            $nodeA mvccrestore mm:merge:k1 0 $va [expr {$base + 100}] replace
+            $nodeB mvccrestore mm:merge:k1 0 $vb [expr {$base + 200}] replace
+            $nodeA mvccrestore mm:merge:k2 0 $va [expr {$base + 300}] replace
+            $nodeB mvccrestore mm:merge:k2 0 $vb [expr {$base + 200}] replace
+            $nodeA mvccrestore mm:merge:tomb_local 0 $va [expr {$base + 500}] replace
             $nodeA del mm:merge:tomb_local
-            $nodeB mvccrestore mm:merge:tomb_local 0 $vb 200 replace
-            $nodeA mvccrestore mm:merge:tomb_remote 0 $va 100 replace
-            $nodeB mvccrestore mm:merge:tomb_remote 0 $vb 600 replace
+            $nodeB mvccrestore mm:merge:tomb_local 0 $vb [expr {$base + 200}] replace
+            $nodeA mvccrestore mm:merge:tomb_remote 0 $va [expr {$base + 100}] replace
+            $nodeB mvccrestore mm:merge:tomb_remote 0 $vb [expr {$base + 600}] replace
             $nodeB del mm:merge:tomb_remote
-            $nodeB mvccrestore mm:merge:only_b 0 $vb 50 replace
+            $nodeB mvccrestore mm:merge:only_b 0 $vb [expr {$base + 50}] replace
 
             set clock_before [status $nodeA mvcc_clock]
             set full_before [status $nodeB sync_full]
@@ -66,7 +67,7 @@ start_server {overrides {save {}}} {
             assert_equal {vb} [$nodeA get mm:merge:only_b]
             assert_equal 103 [$nodeA dbsize]
             assert_morethan_equal [status $nodeA mvcc_clock] $clock_before
-            assert_morethan_equal [status $nodeA mvcc_clock] 600
+            assert_morethan_equal [status $nodeA mvcc_clock] [expr {$base + 600}]
             assert_equal 54 [$nodeB dbsize]
         }
     }
