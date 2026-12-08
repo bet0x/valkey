@@ -1231,6 +1231,7 @@ start_server {tags {"introspection"}} {
             disable-thp
             aclfile
             unixsocket
+            multi-master-origin-id
             hash-seed
             pidfile
             syslog-ident

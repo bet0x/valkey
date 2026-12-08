@@ -699,7 +699,7 @@ static void queueUpstreamForwardHandshake(client *c) {
         queueUpstreamForwardCommand(c, 3, capa_argv, capa_lens);
     }
     {
-        const char *uuid_argv[] = {"REPLCONF", "uuid", server.runid};
+        const char *uuid_argv[] = {"REPLCONF", "uuid", server.mm_origin_id};
         size_t uuid_lens[] = {8, 4, CONFIG_RUN_ID_SIZE};
         queueUpstreamForwardCommand(c, 3, uuid_argv, uuid_lens);
     }
@@ -1403,6 +1403,39 @@ static int isValidReplicationUUID(sds uuid) {
 }
 
 #define RREPLAY_DEDUP_MAX_ENTRIES 10000
+/* Use the origin ID of the RDB loaded at startup, if the multi-master-origin-id config is not set. */
+void replicationApplyRdbOrigin(const rdbSaveInfo *rsi) {
+    if (rsi == NULL) return;
+    if (rsi->mm_origin_id[0] != '\0' && server.mm_origin_id_config == NULL) {
+        sds id = sdsnew(rsi->mm_origin_id);
+        if (isValidReplicationUUID(id)) memcpy(server.mm_origin_id, rsi->mm_origin_id, sizeof(server.mm_origin_id));
+        sdsfree(id);
+    }
+    if (rsi->rreplay_seq > server.rreplay_seq) server.rreplay_seq = rsi->rreplay_seq;
+}
+
+/* Set the origin ID and the first replay id of this process, after the data is loaded.
+ * The config has priority over the RDB. The replay ids start at the current time in microseconds (or after the
+ * last replay id of the RDB), so a new frame never has the replay id of a frame from before the restart. */
+void replicationInitOrigin(void) {
+    if (server.mm_origin_id_config != NULL) memcpy(server.mm_origin_id, server.mm_origin_id_config, sizeof(server.mm_origin_id));
+    unsigned long long now = (unsigned long long)ustime();
+    if (now > server.rreplay_seq) server.rreplay_seq = now;
+    server.rreplay_boot_seq = server.rreplay_seq + 1;
+    if (server.active_replica && server.multi_master) serverLog(LL_NOTICE, "Multi-master origin ID: %s", server.mm_origin_id);
+}
+
+/* A replica announced the origin ID of this node: two nodes have one ID (for example, a copy of an RDB file).
+ * Each node would drop the frames of the other. Use a new random ID for this node. */
+static void replicationOriginIdConflict(client *c) {
+    char old[CONFIG_RUN_ID_SIZE + 1];
+    memcpy(old, server.mm_origin_id, sizeof(old));
+    getRandomHexChars(server.mm_origin_id, CONFIG_RUN_ID_SIZE);
+    server.mm_origin_id[CONFIG_RUN_ID_SIZE] = '\0';
+    serverLog(LL_WARNING, "Replica %s has the multi-master origin ID of this node (%s). New origin ID: %s",
+              replicationGetReplicaName(c), old, server.mm_origin_id);
+}
+
 static int rreplayFrameAlreadySeen(sds origin_uuid, unsigned long long replay_id) {
     if (server.rreplay_seen == NULL || server.rreplay_seen_order == NULL) return 0;
 
@@ -3900,7 +3933,7 @@ void replicationRReplayBatchEnd(void) {
     int frame_argc = 5 + (multi ? 2 + ops_argc : ops_argc - 3);
     robj **frame_argv = zmalloc(sizeof(robj *) * frame_argc);
     frame_argv[0] = createStringObject("RREPLAY", 7);
-    frame_argv[1] = createStringObject(server.runid, CONFIG_RUN_ID_SIZE);
+    frame_argv[1] = createStringObject(server.mm_origin_id, CONFIG_RUN_ID_SIZE);
     frame_argv[2] = ops[0];
     incrRefCount(ops[0]);
     frame_argv[3] = createStringObjectFromLongLong((long long)rreplay_batch.replay_id);
@@ -3962,7 +3995,7 @@ void replicationFeedPrimaryWithRReplay(int dictid, robj **argv, int argc) {
     unsigned long long replay_id = rreplay_batch.active ? rreplay_batch.replay_id : ++server.rreplay_seq;
     uint64_t mvcc_ts = mvccNextLocalClock();
     char replay_tie_break[CONFIG_RUN_ID_SIZE + 32];
-    snprintf(replay_tie_break, sizeof(replay_tie_break), "%s:%llu", server.runid, replay_id);
+    snprintf(replay_tie_break, sizeof(replay_tie_break), "%s:%llu", server.mm_origin_id, replay_id);
     mvccStampCommandKeys(payload_cmd, payload_argv, payload_argc, dictid, mvcc_ts, replay_tie_break);
     if (mvccIsFlushCommand(payload_cmd)) mvccApplyFlush(payload_cmd->proc == flushallCommand ? -1 : dictid, mvcc_ts, 0);
 
@@ -3982,7 +4015,7 @@ void replicationFeedPrimaryWithRReplay(int dictid, robj **argv, int argc) {
     int frame_argc = payload_argc + 5;
     robj **frame_argv = zmalloc(sizeof(robj *) * frame_argc);
     frame_argv[0] = createStringObject("RREPLAY", 7);
-    frame_argv[1] = createStringObject(server.runid, CONFIG_RUN_ID_SIZE);
+    frame_argv[1] = createStringObject(server.mm_origin_id, CONFIG_RUN_ID_SIZE);
     frame_argv[2] = createStringObjectFromLongLong(dictid);
     frame_argv[3] = createStringObjectFromLongLong((long long)replay_id);
     frame_argv[4] = createStringObjectFromLongLong((long long)mvcc_ts);
@@ -4845,6 +4878,7 @@ void replconfCommand(client *c) {
             }
             if (c->repl_data->replica_uuid) sdsfree(c->repl_data->replica_uuid);
             c->repl_data->replica_uuid = sdsdup(uuid);
+            if (!strcasecmp(uuid, server.mm_origin_id)) replicationOriginIdConflict(c);
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "capa")) {
             /* Ignore capabilities not understood by this primary. */
             if (!strcasecmp(objectGetVal(c->argv[j + 1]), "eof"))
@@ -5220,8 +5254,9 @@ void rreplayCommand(client *c) {
     unsigned long long replay_id = replay_id_ll;
     if (peer_runtime) upstreamRuntimeTrackReplayReceived(peer_runtime, replay_id);
 
-    /* Drop own-origin replay to avoid basic loops in multi-master topologies. */
-    if (!strcasecmp(origin_uuid, server.runid)) {
+    /* Drop own-origin replay to avoid basic loops in multi-master topologies.
+     * A frame of this origin from before a restart is applied with LWW: the RDB can be older than the frame. */
+    if (!strcasecmp(origin_uuid, server.mm_origin_id) && replay_id >= server.rreplay_boot_seq) {
         if (from_primary_link) {
             c->flag.skip_repl_stream_propagation = 1;
         }
@@ -7621,7 +7656,7 @@ int syncWithPrimaryHandleSendHandshakeState(connection *conn) {
     if (err) goto err;
 
     /* Inform the primary of this replica identity for active-active extensions. */
-    err = sendCommand(conn, "REPLCONF", "uuid", server.runid, NULL);
+    err = sendCommand(conn, "REPLCONF", "uuid", server.mm_origin_id, NULL);
     if (err) goto err;
 
     /* Inform the primary of our (replica) node name. */

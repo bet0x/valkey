@@ -2485,6 +2485,21 @@ static int isValidMultiMasterConfig(int val, const char **err) {
     return 1;
 }
 
+static int isValidMultiMasterOriginId(char *val, const char **err) {
+    if (val == NULL || val[0] == '\0') return 1;
+    if (strlen(val) != CONFIG_RUN_ID_SIZE) {
+        *err = "multi-master-origin-id must be 40 hexadecimal characters";
+        return 0;
+    }
+    for (int i = 0; i < CONFIG_RUN_ID_SIZE; i++) {
+        if (!isxdigit((unsigned char)val[i])) {
+            *err = "multi-master-origin-id must be 40 hexadecimal characters";
+            return 0;
+        }
+    }
+    return 1;
+}
+
 static int isValidMultiMasterNoForwardConfig(int val, const char **err) {
     if (val && !server.multi_master) {
         *err = "multi-master-no-forward requires multi-master yes";
@@ -3288,6 +3303,7 @@ standardConfig static_configs[] = {
     /* String Configs */
     createStringConfig("aclfile", NULL, IMMUTABLE_CONFIG, ALLOW_EMPTY_STRING, server.acl_filename, "", NULL, NULL),
     createStringConfig("unixsocket", NULL, IMMUTABLE_CONFIG, EMPTY_STRING_IS_NULL, server.unixsocket, NULL, NULL, NULL),
+    createStringConfig("multi-master-origin-id", NULL, IMMUTABLE_CONFIG, EMPTY_STRING_IS_NULL, server.mm_origin_id_config, NULL, isValidMultiMasterOriginId, NULL),
     createStringConfig("unixsocketgroup", NULL, IMMUTABLE_CONFIG, EMPTY_STRING_IS_NULL, server.unix_ctx_config.group, NULL, NULL, NULL),
     createStringConfig("pidfile", NULL, IMMUTABLE_CONFIG, EMPTY_STRING_IS_NULL, server.pidfile, NULL, NULL, NULL),
     createStringConfig("replica-announce-ip", "slave-announce-ip", MODIFIABLE_CONFIG, EMPTY_STRING_IS_NULL, server.replica_announce_ip, NULL, NULL, NULL),

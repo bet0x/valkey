@@ -2284,6 +2284,7 @@ void initServerConfig(void) {
     server.cmd_time_snapshot = server.mstime;
     getRandomHexChars(server.runid, CONFIG_RUN_ID_SIZE);
     server.runid[CONFIG_RUN_ID_SIZE] = '\0';
+    memcpy(server.mm_origin_id, server.runid, sizeof(server.mm_origin_id));
     changeReplicationId();
     clearReplicationId2();
     server.hz = CONFIG_DEFAULT_HZ;   /* Initialize it ASAP, even if it may get
@@ -6130,6 +6131,7 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 "process_id:%I\r\n", (int64_t)getpid(),
                 "process_supervised:%s\r\n", supervised,
                 "run_id:%s\r\n", server.runid,
+                "mm_origin_id:%s\r\n", server.mm_origin_id,
                 "tcp_port:%i\r\n", server.port ? server.port : server.tls_port,
                 "server_time_usec:%I\r\n", (int64_t)server.ustime,
                 "uptime_in_seconds:%I\r\n", (int64_t)uptime,
@@ -7404,6 +7406,7 @@ void loadDataFromDisk(void) {
             replicationApplyRdbUpstreamRuntimeState(&rsi);
             replicationApplyRdbMVCCState(&rsi);
             replicationApplyRdbRReplaySeen(&rsi);
+            replicationApplyRdbOrigin(&rsi);
 
             /* Restore the replication ID / offset from the RDB file. */
             if (rsi.repl_id_is_set && rsi.repl_offset != -1 &&
@@ -7882,6 +7885,7 @@ __attribute__((weak)) int main(int argc, char **argv) {
         serverLog(LL_NOTICE, "Server initialized");
         aofLoadManifestFromDisk();
         loadDataFromDisk();
+        replicationInitOrigin();
         aofOpenIfNeededOnServerStart();
         aofDelHistoryFiles();
         if (server.cluster_enabled) {

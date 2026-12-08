@@ -1671,6 +1671,8 @@ typedef struct rdbSaveInfo {
     dict *mvcc_key_tie_break;             /* Encoded key tie-break map loaded from RDB AUX. */
     sds mvcc_flush_aux;                   /* mvcc-flush AUX value: "<db>:<ts>,...". */
     list *mvcc_elems_aux;                 /* mvcc-elems-N AUX values (sds), element clocks of one key each. */
+    char mm_origin_id[CONFIG_RUN_ID_SIZE + 1]; /* mm-origin-id AUX value, or an empty string. */
+    unsigned long long rreplay_seq;       /* mm-replay-seq AUX value. */
 } rdbSaveInfo;
 
 #define RDB_SAVE_INFO_INIT {-1, 0, "0000000000000000000000000000000000000000", -1, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL}
@@ -2207,6 +2209,9 @@ struct valkeyServer {
     dict *rreplay_seen;   /* Recent replay frames for dedupe. Key: "<origin-uuid>:<replay-id>" */
     list *rreplay_seen_order; /* FIFO order for replay dedupe eviction. Values are sds keys in rreplay_seen. */
     unsigned long long rreplay_seq; /* Local replay sequence generator used for outbound RREPLAY. */
+    unsigned long long rreplay_boot_seq; /* First replay id of this process. A frame of this origin with a lower id is from before the restart. */
+    char mm_origin_id[CONFIG_RUN_ID_SIZE + 1]; /* Origin ID in RREPLAY frames. It stays the same after a restart (RDB or config). */
+    char *mm_origin_id_config;      /* multi-master-origin-id config, or NULL. */
     long long rreplay_pending_max_entries; /* Per-upstream pending replay frame queue cap. */
     dict *mvcc_key_clock; /* Key-level LWW clock map. Key: binary(dbid)+key-bytes, Value: uint64_t*. */
     dict *mvcc_key_tie_break; /* Deterministic tie-break map. Key: binary(dbid)+key-bytes, Value: zstrdup("<uuid>:<id>"). */
@@ -3266,6 +3271,8 @@ void replicationUnsetPrimary(void);
 void replicationApplyRdbConfiguredUpstreams(const rdbSaveInfo *rsi);
 void replicationApplyRdbUpstreamRuntimeState(const rdbSaveInfo *rsi);
 void replicationApplyRdbRReplaySeen(const rdbSaveInfo *rsi);
+void replicationApplyRdbOrigin(const rdbSaveInfo *rsi);
+void replicationInitOrigin(void);
 void replicationApplyRdbMVCCState(const rdbSaveInfo *rsi);
 void replicationMergeRdbMVCCState(const rdbSaveInfo *rsi);
 uint64_t replicationMVCCGetKeyClock(int dbid, robj *key);

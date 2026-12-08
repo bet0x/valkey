@@ -329,3 +329,47 @@ start_server {overrides {save {}}} {
     }
 }
 }
+
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no}} {
+    test {MM origin ID stays the same after a restart from RDB} {
+        set id [status r mm_origin_id]
+        set runid [status r run_id]
+        r select 9
+        r set o:k v
+        r save
+        restart_server 0 true false
+        assert_equal $id [status r mm_origin_id]
+        assert_not_equal $runid [status r run_id]
+        r select 9
+        assert_equal v [r get o:k]
+    }
+
+    test {MM frame of this origin from before the restart is applied, a frame of this process is not} {
+        set id [status r mm_origin_id]
+        set ts [clock microseconds]
+        set peer [valkey_client]
+        $peer select 9
+        assert_equal OK [$peer replconf capa rreplay-peer]
+        $peer rreplay $id 9 1 $ts set o:old v
+        $peer rreplay $id 9 [expr {$ts * 4}] $ts set o:new v
+        $peer close
+        assert_equal v [r get o:old]
+        assert_equal 0 [r exists o:new]
+    }
+
+    test {MM node uses a new origin ID when a replica announces its ID} {
+        set id [status r mm_origin_id]
+        set c [valkey_client]
+        catch {$c replconf uuid $id}
+        $c close
+        assert_not_equal $id [status r mm_origin_id]
+        verify_log_message 0 "*has the multi-master origin ID of this node*" 0
+    }
+}
+
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes multi-master-origin-id 0123456789abcdef0123456789abcdef01234567}} {
+    test {MM origin ID from the multi-master-origin-id config} {
+        assert_equal 0123456789abcdef0123456789abcdef01234567 [status r mm_origin_id]
+        assert_error {*multi-master-origin-id*} {r config set multi-master-origin-id 0123456789abcdef0123456789abcdef01234568}
+    }
+}
