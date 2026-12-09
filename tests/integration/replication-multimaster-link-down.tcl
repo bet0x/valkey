@@ -166,6 +166,7 @@ start_server {overrides {save {}}} {
             fail "writer did not see p1 as its replica: [s -2 master_0]"
         }
         $writer config set rreplay-pending-max-entries 10
+        set full_syncs [list [s -2 sync_full] [s -1 sync_full]]
         mm_cut_p1 $writer $p1
         for {set i 1} {$i <= 30} {incr i} {
             $writer set "mm:ld:mesh:$i" "v$i"
@@ -188,6 +189,7 @@ start_server {overrides {save {}}} {
         }
         $writer config set rreplay-pending-max-entries 50000
         wait_for_digest_match [list $writer $p1]
+        assert_equal $full_syncs [list [s -2 sync_full] [s -1 sync_full]]
     }
 }
 }
