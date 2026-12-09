@@ -85,6 +85,28 @@ start_server {overrides {save {}}} {
         assert_equal $digest [$nodeA debug digest]
         $nodeA replicaof no one
     }
+
+    test {MM full sync merge: the peer clock table can still rehash when the merge reads it} {
+        foreach count {1850 3700 7400} {
+            foreach n [list $nodeA $nodeB] {
+                $n replicaof no one
+                $n flushall
+            }
+            $nodeA eval {for i=0,tonumber(ARGV[1])-1 do server.call('set','mm:tomb:'..i,'a') end} 0 $count
+            after 2
+            $nodeB eval {for i=0,tonumber(ARGV[1])-1 do server.call('set','mm:tomb:'..i,'b') server.call('del','mm:tomb:'..i) end} 0 $count
+            $nodeB debug change-repl-id
+            $nodeA replicaof $nodeB_host $nodeB_port
+            wait_for_condition 100 100 {
+                [status $nodeA master_link_status] eq {up}
+            } else {
+                fail "nodeA did not sync from nodeB ($count tombstones)"
+            }
+            assert_equal 0 [$nodeA dbsize]
+            assert_equal [$nodeB debug digest] [$nodeA debug digest]
+        }
+        $nodeA replicaof no one
+    }
 }
 }
 
@@ -295,4 +317,18 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         assert_equal l [$replica get mm:aof:local]
     }
 }
+}
+
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes}} {
+    test {MM: the clock digest is the same after a restart (clock tables of different sizes)} {
+        foreach count {1850 3700} {
+            r flushall
+            r eval {for i=0,tonumber(ARGV[1])-1 do server.call('set','mm:rehash:'..i,'v') end} 0 $count
+            set digest [status r mm_digest]
+            r save
+            restart_server 0 true false
+            assert_equal $count [r dbsize]
+            assert_equal $digest [status r mm_digest]
+        }
+    }
 }

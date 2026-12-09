@@ -3496,13 +3496,20 @@ static uint64_t mvccDigestEntry(sds mvcc_key) {
 }
 
 /* Compute the digest of all key clocks again, after the load of an RDB. Each change of a key clock or tie-break
- * changes the digest in O(1) (mvccSetKeyClockAndTieBreak(), flush and GC). */
+ * changes the digest in O(1) (mvccSetKeyClockAndTieBreak(), flush and GC). The loop reads the clock from the entry:
+ * a lookup in the table that the loop iterates can do a rehash step, which an unsafe iterator does not allow. */
 static void mvccDigestRecompute(void) {
     server.mvcc_digest = 0;
     if (server.mvcc_key_clock == NULL) return;
     dictIterator *di = dictGetIterator(server.mvcc_key_clock);
     dictEntry *de;
-    while ((de = dictNext(di)) != NULL) server.mvcc_digest ^= mvccDigestEntry(dictGetKey(de));
+    while ((de = dictNext(di)) != NULL) {
+        sds mvcc_key = dictGetKey(de);
+        uint64_t *clockp = dictGetVal(de);
+        if (clockp == NULL || *clockp == 0) continue;
+        dictEntry *tb = server.mvcc_key_tie_break ? dictFind(server.mvcc_key_tie_break, mvcc_key) : NULL;
+        server.mvcc_digest ^= mvccDigestOf(mvccDigestKeyHash(mvcc_key), *clockp, tb ? dictGetVal(tb) : NULL);
+    }
     dictReleaseIterator(di);
 }
 
@@ -3801,7 +3808,8 @@ int replicationMVCCMergeLoadedKey(serverDb *db, sds key, robj *val, long long *e
 
 /* Apply the MVCC state of a peer RDB after a merge load. Never move a clock backward.
  * A peer key clock that is newer than the local clock, but has no loaded key, is a DEL or a TTL write on the peer
- * (mvccMergeTombstone()). */
+ * (mvccMergeTombstone()). The loop over the peer key clocks uses a safe iterator: the merge of a key looks up the
+ * same table, and a lookup can do a rehash step. */
 static void mvccMergeRdbState(const rdbSaveInfo *rsi) {
     if (rsi == NULL) return;
     if (rsi->mvcc_clock > server.mvcc_clock) server.mvcc_clock = rsi->mvcc_clock;
@@ -3815,7 +3823,7 @@ static void mvccMergeRdbState(const rdbSaveInfo *rsi) {
 
     unsigned long deleted = 0;
     dictIterator di;
-    dictInitIterator(&di, rsi->mvcc_key_clock);
+    dictInitSafeIterator(&di, rsi->mvcc_key_clock);
     dictEntry *de;
     while ((de = dictNext(&di)) != NULL) {
         sds mvcc_key = dictGetKey(de);
