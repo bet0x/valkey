@@ -318,8 +318,6 @@ mm_start_two_clusters 3 0 2 0 {tags {"repl external:skip cluster"}} {
         while {[R 3 CLUSTER COUNTKEYSINSLOT $slot] != 0} { incr slot }
         set b0 [R 3 CLUSTER MYID]
         set b1 [R 4 CLUSTER MYID]
-        R 4 CLUSTER SETSLOT $slot IMPORTING $b0
-        R 3 CLUSTER SETSLOT $slot MIGRATING $b1
         R 4 CLUSTER SETSLOT $slot NODE $b1
         R 3 CLUSTER SETSLOT $slot NODE $b1
         wait_for_condition 1000 50 {
@@ -350,8 +348,6 @@ mm_start_two_clusters 3 0 2 0 {tags {"repl external:skip cluster"}} {
         while {[R 3 CLUSTER COUNTKEYSINSLOT $slot] != 0} { incr slot }
         set b0 [R 3 CLUSTER MYID]
         set b1 [R 4 CLUSTER MYID]
-        R 4 CLUSTER SETSLOT $slot IMPORTING $b0
-        R 3 CLUSTER SETSLOT $slot MIGRATING $b1
         R 4 CLUSTER SETSLOT $slot NODE $b1
         R 3 CLUSTER SETSLOT $slot NODE $b1
         wait_for_condition 1000 50 {
@@ -588,3 +584,274 @@ mm_start_two_clusters 2 0 2 0 {tags {"repl external:skip cluster"}} {
     $ca close
     $cb close
 } 0
+
+# The XOR of the clock digests (mm_digest) of the nodes idxs (R index). Each key clock is on one primary of a cluster, so
+# the XOR of the primaries of one cluster is the same as the XOR of the primaries of the other cluster.
+proc mm_xor_digest {idxs} {
+    set d 0
+    foreach i $idxs { set d [expr {$d ^ [scan [s -$i mm_digest] %llx]}] }
+    return $d
+}
+
+# Return {tag slot} for a hash tag whose slot node idx owns, and that is not in skip.
+proc mm_tag_on {idx {skip {}}} {
+    set port [srv -$idx port]
+    for {set t 0} {$t < 2000} {incr t} {
+        set slot [R $idx CLUSTER KEYSLOT "{t$t}"]
+        if {$slot in $skip} continue
+        foreach r [R $idx CLUSTER SLOTS] {
+            if {$slot >= [lindex $r 0] && $slot <= [lindex $r 1] && [lindex $r 2 1] == $port} { return [list "t$t" $slot] }
+        }
+    }
+    fail "no hash tag on node $idx"
+}
+
+proc mm_slot_owner_port {idx slot} {
+    foreach r [R $idx CLUSTER SLOTS] {
+        if {$slot >= [lindex $r 0] && $slot <= [lindex $r 1]} { return [lindex $r 2 1] }
+    }
+    return ""
+}
+
+proc mm_migration_field {idx slot field} {
+    foreach m [R $idx CLUSTER GETSLOTMIGRATIONS] {
+        foreach range [dict get $m slot_ranges] {
+            lassign [split $range -] start end
+            if {$slot >= $start && $slot <= $end} { return [dict get $m $field] }
+        }
+    }
+    return ""
+}
+
+proc mm_migration_state {idx slot} {
+    return [mm_migration_field $idx $slot state]
+}
+
+proc mm_wait_migration_state {idx slot state} {
+    wait_for_condition 200 50 {
+        [mm_migration_state $idx $slot] eq $state
+    } else {
+        fail "the migration of slot $slot on node $idx is not $state: [R $idx CLUSTER GETSLOTMIGRATIONS]"
+    }
+}
+
+# Strings, a hash with an element tombstone, and a key tombstone, in the slot of tag. The owner in cluster A is R owner.
+proc mm_fill_slot {c owner tag} {
+    for {set i 0} {$i < 20} {incr i} { $c set "{$tag}:s$i" "v$i" }
+    for {set i 0} {$i < 10} {incr i} { $c hset "{$tag}:h" "f$i" "v$i" }
+    R $owner HDEL "{$tag}:h" f3
+    $c set "{$tag}:gone" x
+    R $owner DEL "{$tag}:gone"
+}
+
+proc mm_clusters_converged {} {
+    expr {[mm_xor_digest {0 1}] == [mm_xor_digest {4 5}] && [s 0 mm_digest] eq [s -2 mm_digest] &&
+          [s -1 mm_digest] eq [s -3 mm_digest]}
+}
+
+# Cluster A: R0 and R1, R2 replicates R0, R3 replicates R1. Cluster B: R4 and R5.
+mm_start_two_clusters 2 2 2 0 {tags {"repl external:skip cluster"}} {
+    set ca [valkey_cluster 127.0.0.1:[srv 0 port]]
+    set cb [valkey_cluster 127.0.0.1:[srv -4 port]]
+    set id0 [R 0 CLUSTER MYID]
+    set id1 [R 1 CLUSTER MYID]
+    set used {}
+
+    test "MM cluster: legacy slot migration is refused (CLUSTER SETSLOT MIGRATING and IMPORTING)" {
+        lassign [mm_tag_on 0] tag slot
+        assert_error "*legacy slot migration is not supported*MIGRATESLOTS*" {R 0 CLUSTER SETSLOT $slot MIGRATING $id1}
+        assert_error "*legacy slot migration is not supported*MIGRATESLOTS*" {R 1 CLUSTER SETSLOT $slot IMPORTING $id0}
+        assert_equal $id0 [lindex [R 0 CLUSTER NODES] 0 0 0]
+        assert_equal {} [R 0 CLUSTER GETSLOTMIGRATIONS]
+    }
+
+    test "MM cluster: an atomic slot migration moves the MVCC state of the slot (clocks, tombstones, element clocks, flush clock)" {
+        R 1 CONFIG SET appendonly yes
+        waitForBgrewriteaof [srv -1 client]
+        R 0 FLUSHALL
+        lassign [mm_tag_on 0] tag slot
+        lappend used $slot
+        mm_fill_slot $ca 0 $tag
+        wait_for_condition 100 100 {
+            [mm_clusters_converged] && [$cb hlen "{$tag}:h"] == 9 && [s 0 mvcc_key_clock_entries] == 22
+        } else {
+            fail "the clusters did not converge before the migration"
+        }
+        set clocks0 [s 0 mvcc_key_clock_entries]
+        set clocks1 [s -1 mvcc_key_clock_entries]
+        set flush0 [s 0 mvcc_slot_flush_clocks]
+        set flush1 [s -1 mvcc_slot_flush_clocks]
+        assert_morethan $flush0 0
+        R 0 CLUSTER MIGRATESLOTS SLOTSRANGE $slot $slot NODE $id1
+        wait_for_condition 200 50 {
+            [R 1 CLUSTER COUNTKEYSINSLOT $slot] == 21 && [R 0 CLUSTER COUNTKEYSINSLOT $slot] == 0 &&
+            [s 0 mvcc_key_clock_entries] == $clocks0 - 22
+        } else {
+            fail "the slot did not move with its MVCC state"
+        }
+        assert_equal [expr {$clocks1 + 22}] [s -1 mvcc_key_clock_entries]
+        assert_equal 1 [s -1 mvcc_key_elems_entries]
+        assert_equal 0 [s 0 mvcc_key_elems_entries]
+        assert_equal [expr {$flush1 + 1}] [s -1 mvcc_slot_flush_clocks]
+        assert_equal [expr {$flush0 - 1}] [s 0 mvcc_slot_flush_clocks]
+        wait_for_condition 100 100 {
+            [mm_clusters_converged] && [s -3 mvcc_key_clock_entries] == [s -1 mvcc_key_clock_entries] &&
+            [s -2 mvcc_key_clock_entries] == [s 0 mvcc_key_clock_entries]
+        } else {
+            fail "the clock digests do not match after the migration"
+        }
+        assert_equal v5 [$cb get "{$tag}:s5"]
+        assert_equal v5 [$ca get "{$tag}:s5"]
+        assert_equal 9 [$ca hlen "{$tag}:h"]
+        verify_log_message 0 "*dropping the MVCC state of 1 slots that another node owns*" 0
+    }
+
+    test "MM cluster: the target keeps the migrated MVCC state after a restart from its AOF" {
+        set digest1 [s -1 mm_digest]
+        set clocks1 [s -1 mvcc_key_clock_entries]
+        R 1 CONFIG REWRITE
+        exec kill -9 [srv -1 pid]
+        restart_server -1 true false
+        assert_equal $digest1 [s -1 mm_digest]
+        assert_equal $clocks1 [s -1 mvcc_key_clock_entries]
+        wait_for_condition 1000 50 {
+            [mm_cluster_consistent 0 4] && [s -1 mm_restart_repair] == 0
+        } else {
+            fail "cluster A is not ok after the restart"
+        }
+    }
+
+    test "MM cluster: writes of the peer cluster during an atomic slot migration reach the target" {
+        lassign [mm_tag_on 0 $used] tag slot
+        lappend used $slot
+        mm_fill_slot $ca 0 $tag
+        wait_for_condition 100 100 {
+            [mm_clusters_converged] && [$cb get "{$tag}:s19"] eq "v19"
+        } else {
+            fail "the clusters did not converge before the migration"
+        }
+        R 0 DEBUG SLOTMIGRATION PREVENT-PAUSE 1
+        R 0 CLUSTER MIGRATESLOTS SLOTSRANGE $slot $slot NODE $id1
+        mm_wait_migration_state 0 $slot waiting-to-pause
+        for {set i 0} {$i < 20} {incr i} { $cb set "{$tag}:b$i" "b$i" }
+        $cb hset "{$tag}:h" f3 fromB
+        R 4 DEL "{$tag}:s0"
+        $ca set "{$tag}:a" fromA
+        wait_for_condition 100 50 {
+            [R 0 GET "{$tag}:b19"] eq "b19" && [R 0 EXISTS "{$tag}:s0"] == 0 && [R 0 HGET "{$tag}:h" f3] eq "fromB"
+        } else {
+            fail "the source did not get the writes of cluster B"
+        }
+        R 0 DEBUG SLOTMIGRATION PREVENT-PAUSE 0
+        wait_for_condition 200 50 {
+            [R 0 CLUSTER COUNTKEYSINSLOT $slot] == 0 && [R 1 CLUSTER COUNTKEYSINSLOT $slot] == 41
+        } else {
+            fail "the slot did not move: [R 1 CLUSTER COUNTKEYSINSLOT $slot] keys on the target"
+        }
+        assert_equal b19 [R 1 GET "{$tag}:b19"]
+        assert_equal 0 [R 1 EXISTS "{$tag}:s0"]
+        assert_equal fromB [R 1 HGET "{$tag}:h" f3]
+        assert_equal fromA [R 1 GET "{$tag}:a"]
+        wait_for_condition 100 100 {
+            [mm_clusters_converged]
+        } else {
+            fail "the clock digests do not match after the migration"
+        }
+    }
+
+    test "MM cluster: the target drops the MVCC state of a cancelled import" {
+        lassign [mm_tag_on 0 $used] tag slot
+        lappend used $slot
+        mm_fill_slot $ca 0 $tag
+        wait_for_condition 100 100 {
+            [mm_clusters_converged]
+        } else {
+            fail "the clusters did not converge before the migration"
+        }
+        set clocks1 [s -1 mvcc_key_clock_entries]
+        set digest1 [s -1 mm_digest]
+        R 0 DEBUG SLOTMIGRATION PREVENT-PAUSE 1
+        R 0 CLUSTER MIGRATESLOTS SLOTSRANGE $slot $slot NODE $id1
+        mm_wait_migration_state 0 $slot waiting-to-pause
+        wait_for_condition 100 50 {
+            [s -1 mvcc_key_clock_entries] == $clocks1 + 22 && [s -3 mvcc_key_clock_entries] == $clocks1 + 22
+        } else {
+            fail "the target did not get the MVCC state of the snapshot"
+        }
+        R 0 CLUSTER CANCELSLOTMIGRATIONS
+        R 0 DEBUG SLOTMIGRATION PREVENT-PAUSE 0
+        wait_for_condition 200 50 {
+            [s -1 mvcc_key_clock_entries] == $clocks1 && [s -3 mvcc_key_clock_entries] == $clocks1 &&
+            [R 1 CLUSTER COUNTKEYSINSLOT $slot] == 0
+        } else {
+            fail "the target did not drop the state of the cancelled import: [s -1 mvcc_key_clock_entries] clocks"
+        }
+        assert_equal $digest1 [s -1 mm_digest]
+        assert_equal 21 [R 0 CLUSTER COUNTKEYSINSLOT $slot]
+        wait_for_condition 100 100 {
+            [mm_clusters_converged]
+        } else {
+            fail "the clock digests do not match after the cancelled migration"
+        }
+    }
+
+    test "MM cluster: a flush from the peer cluster during an atomic slot migration fails the migration" {
+        lassign [mm_tag_on 0 $used] tag slot
+        lappend used $slot
+        mm_fill_slot $ca 0 $tag
+        wait_for_condition 100 100 {
+            [mm_clusters_converged]
+        } else {
+            fail "the clusters did not converge before the migration"
+        }
+        R 0 DEBUG SLOTMIGRATION PREVENT-PAUSE 1
+        R 0 CLUSTER MIGRATESLOTS SLOTSRANGE $slot $slot NODE $id1
+        mm_wait_migration_state 0 $slot waiting-to-pause
+        R 4 FLUSHALL
+        mm_wait_migration_state 0 $slot failed
+        R 0 DEBUG SLOTMIGRATION PREVENT-PAUSE 0
+        wait_for_condition 200 50 {
+            [R 0 CLUSTER COUNTKEYSINSLOT $slot] == 0 && [R 1 CLUSTER COUNTKEYSINSLOT $slot] == 0 &&
+            [R 4 CLUSTER COUNTKEYSINSLOT $slot] == 0 && [mm_clusters_converged]
+        } else {
+            fail "the flush did not remove the keys of the slot on both clusters"
+        }
+        assert_equal [srv 0 port] [mm_slot_owner_port 0 $slot]
+        assert_match "*flushed*" [mm_migration_field 0 $slot message]
+    }
+
+    test "MM cluster: a full sync with merge on the source during an atomic slot migration fails the migration" {
+        lassign [mm_tag_on 0 $used] tag slot
+        lappend used $slot
+        mm_fill_slot $ca 0 $tag
+        wait_for_condition 100 100 {
+            [mm_clusters_converged]
+        } else {
+            fail "the clusters did not converge before the migration"
+        }
+        set merges [s 0 mm_cluster_merges]
+        R 0 DEBUG SLOTMIGRATION PREVENT-PAUSE 1
+        R 0 CLUSTER MIGRATESLOTS SLOTSRANGE $slot $slot NODE $id1
+        mm_wait_migration_state 0 $slot waiting-to-pause
+        R 4 CONFIG REWRITE
+        exec kill -9 [srv -4 pid]
+        restart_server -4 true false
+        wait_for_condition 200 100 {
+            [s 0 mm_cluster_merges] > $merges
+        } else {
+            fail "the source did not merge from the restarted peer node"
+        }
+        mm_wait_migration_state 0 $slot failed
+        assert_match "*merge*" [mm_migration_field 0 $slot message]
+        R 0 DEBUG SLOTMIGRATION PREVENT-PAUSE 0
+        wait_for_condition 200 100 {
+            [R 0 CLUSTER COUNTKEYSINSLOT $slot] == 21 && [R 1 CLUSTER COUNTKEYSINSLOT $slot] == 0 &&
+            [s -4 mm_restart_repair] == 0 && [mm_clusters_converged]
+        } else {
+            fail "the clusters did not converge after the failed migration"
+        }
+    }
+
+    $ca close
+    $cb close
+}

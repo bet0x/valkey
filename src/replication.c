@@ -79,6 +79,7 @@ static void mmClusterForgetRuntime(valkeyUpstreamRuntime *runtime);
 static int mmKeySlot(robj *key);
 static int mmClusterOwnSlots(unsigned char *bits);
 static int mmClusterOwnsSlot(int slot);
+static int mvccReplayCallFlags(client *c);
 static int mmClusterActive(void);
 static void mmClusterMergeSessionStarted(sds origin, const char *token);
 static void mmClusterMergeConfirmed(sds origin, const char *token);
@@ -1575,8 +1576,10 @@ static int mvccMergeTombstone(int dbid, robj *keyobj, const rdbSaveInfo *rsi, sd
 
 static void mmAppliedLoad(const rdbSaveInfo *rsi, int replace);
 static void mvccDigestRecompute(void);
-static void mvccAofMarkKey(int dbid, robj *keyobj);
-static void mvccAofMarkComposed(sds mvcc_key);
+static void mvccMarkKey(int dbid, robj *keyobj);
+static void mvccMarkComposed(sds mvcc_key);
+static void mvccSlotStateCron(void);
+static int mvccKeyClockAdd(sds mvcc_key, uint64_t *clockp);
 static int mvcc_aof_paused;
 
 /* Replace the MVCC state with the state of the RDB: key clocks, tie-breaks, flush clocks and element clocks. */
@@ -1612,7 +1615,7 @@ static void mvccApplyRdbState(const rdbSaveInfo *rsi) {
         uint64_t *dst_clock = zmalloc(sizeof(*dst_clock));
         *dst_clock = *src_clock;
 
-        if (dictAdd(server.mvcc_key_clock, key, dst_clock) != DICT_OK) {
+        if (mvccKeyClockAdd(key, dst_clock) != C_OK) {
             dictEntry *existing = dictFind(server.mvcc_key_clock, key);
             if (existing) {
                 uint64_t *existing_clock = dictGetVal(existing);
@@ -3541,6 +3544,14 @@ static void mvccSetSlotFlushClock(int dbid, int slot, uint64_t ts) {
     if (ts > server.mvcc_slot_flush_clock[dbid][slot]) server.mvcc_slot_flush_clock[dbid][slot] = ts;
 }
 
+/* The number of slot flush clocks (for each database and slot) that are not 0. */
+unsigned long replicationMVCCSlotFlushClockCount(void) {
+    unsigned long count = 0;
+    for (int d = 0; server.mvcc_slot_flush_clock && d < server.dbnum; d++)
+        for (int slot = 0; server.mvcc_slot_flush_clock[d] && slot < CLUSTER_SLOTS; slot++) count += server.mvcc_slot_flush_clock[d][slot] != 0;
+    return count;
+}
+
 static void mvccResetSlotFlushClocks(void) {
     if (server.mvcc_slot_flush_clock == NULL) return;
     for (int d = 0; d < server.dbnum; d++) zfree(server.mvcc_slot_flush_clock[d]);
@@ -3566,6 +3577,53 @@ static uint64_t mvccGetKeyClock(int dbid, robj *keyobj) {
 static int mvccComposedKeySlot(sds mvcc_key) {
     if (sdslen(mvcc_key) < sizeof(uint64_t)) return 0;
     return (int)keyHashSlot(mvcc_key + sizeof(uint64_t), (int)(sdslen(mvcc_key) - sizeof(uint64_t)));
+}
+
+/* ---- MVCC state by slot (cluster mode, 008 C9) ----
+ * In cluster mode each slot has a set of the keys of server.mvcc_key_clock, and a set of the keys of
+ * server.mvcc_key_elems: the sds of the table entry, as a pointer. An operation on the MVCC state of one slot (a slot
+ * migration, a drop) thus does not scan all clocks. The entry destructor of each table removes the key from its set. */
+static hashtableType mvccSlotSetType = {0};
+static hashtable **mvcc_slot_clocks;
+static hashtable **mvcc_slot_elems;
+
+static void mvccSlotSetAdd(hashtable ***sets, sds mvcc_key) {
+    if (!server.cluster_enabled) return;
+    if (*sets == NULL) *sets = zcalloc(sizeof(hashtable *) * CLUSTER_SLOTS);
+    int slot = mvccComposedKeySlot(mvcc_key);
+    if ((*sets)[slot] == NULL) (*sets)[slot] = hashtableCreate(&mvccSlotSetType);
+    hashtableAdd((*sets)[slot], mvcc_key);
+}
+
+static void mvccSlotSetDelete(hashtable **sets, sds mvcc_key) {
+    if (sets == NULL) return;
+    int slot = mvccComposedKeySlot(mvcc_key);
+    if (sets[slot] == NULL || !hashtableDelete(sets[slot], mvcc_key)) return;
+    if (hashtableSize(sets[slot]) == 0) {
+        hashtableRelease(sets[slot]);
+        sets[slot] = NULL;
+    }
+}
+
+static void mvccKeyClockEntryFree(void *entry) {
+    dictEntry *de = entry;
+    mvccSlotSetDelete(mvcc_slot_clocks, dictGetKey(de));
+    sdsfree(dictGetKey(de));
+    zfree(dictGetVal(de));
+    zfree(de);
+}
+
+dictType mvccKeyClockDictType = {
+    .entryGetKey = dictEntryGetKey,
+    .hashFunction = dictSdsHash,
+    .keyCompare = dictSdsKeyCompare,
+    .entryDestructor = mvccKeyClockEntryFree,
+};
+
+static int mvccKeyClockAdd(sds mvcc_key, uint64_t *clockp) {
+    if (dictAdd(server.mvcc_key_clock, mvcc_key, clockp) != DICT_OK) return C_ERR;
+    mvccSlotSetAdd(&mvcc_slot_clocks, mvcc_key);
+    return C_OK;
 }
 
 static int mvccIsFlushCommand(struct serverCommand *cmd) {
@@ -3687,7 +3745,7 @@ static void mvccSetKeyClockAndTieBreak(int dbid, robj *keyobj, uint64_t ts, cons
     dict *clocks = server.mvcc_key_clock;
     dict *ties = server.mvcc_key_tie_break;
     if (clocks == NULL && ties == NULL) return;
-    mvccAofMarkKey(dbid, keyobj);
+    mvccMarkKey(dbid, keyobj);
 
     sds key = mvccLookupKey(dbid, keyobj);
     dictEntry *clock_de = clocks ? dictFind(clocks, key) : NULL;
@@ -3704,7 +3762,7 @@ static void mvccSetKeyClockAndTieBreak(int dbid, robj *keyobj, uint64_t ts, cons
         } else if (clock_de == NULL) {
             clockp = zmalloc(sizeof(*clockp));
             *clockp = ts;
-            dictAdd(clocks, sdsdup(key), clockp);
+            mvccKeyClockAdd(sdsdup(key), clockp);
         }
     }
     if (ties) {
@@ -4012,6 +4070,29 @@ static dictType mvccKeyElemsDictType = {
     .entryDestructor = mvccKeyElemsEntryFree,
 };
 
+static void mvccServerKeyElemsEntryFree(void *entry) {
+    mvccSlotSetDelete(mvcc_slot_elems, dictGetKey((dictEntry *)entry));
+    mvccKeyElemsEntryFree(entry);
+}
+
+static dictType mvccServerKeyElemsDictType = {
+    .entryGetKey = dictEntryGetKey,
+    .hashFunction = dictSdsHash,
+    .keyCompare = dictSdsKeyCompare,
+    .entryDestructor = mvccServerKeyElemsEntryFree,
+};
+
+static dict *mvccKeyElemsTable(void) {
+    if (server.mvcc_key_elems == NULL) server.mvcc_key_elems = dictCreate(&mvccServerKeyElemsDictType);
+    return server.mvcc_key_elems;
+}
+
+/* Add the element entry of a key that has none. The table owns mvcc_key and e. */
+static void mvccKeyElemsAdd(sds mvcc_key, mvccKeyElems *e) {
+    serverAssert(dictAdd(mvccKeyElemsTable(), mvcc_key, e) == DICT_OK);
+    mvccSlotSetAdd(&mvcc_slot_elems, mvcc_key);
+}
+
 static sds mvccObjectToSds(robj *o) {
     if (o->encoding == OBJ_ENCODING_INT) return sdsfromlonglong((long long)objectGetVal(o));
     return sdsdup(objectGetVal(o));
@@ -4027,7 +4108,7 @@ static int mvccTieBreakEqual(const char *a, const char *b) {
  * With create, make a new entry. Its reset and meta clocks are the current key clock. */
 static mvccKeyElems *mvccGetKeyElems(int dbid, robj *keyobj, int create) {
     if (dbid < 0 || keyobj == NULL) return NULL;
-    if (create) mvccAofMarkKey(dbid, keyobj);
+    if (create) mvccMarkKey(dbid, keyobj);
     uint64_t key_ts = mvccGetKeyClock(dbid, keyobj);
     char *key_tb = mvccGetKeyTieBreak(dbid, keyobj);
     sds key = mvccComposeKey(dbid, keyobj);
@@ -4038,14 +4119,13 @@ static mvccKeyElems *mvccGetKeyElems(int dbid, robj *keyobj, int create) {
             sdsfree(key);
             return e;
         }
-        mvccAofMarkComposed(key);
+        mvccMarkComposed(key);
         dictDelete(server.mvcc_key_elems, key);
     }
     if (!create) {
         sdsfree(key);
         return NULL;
     }
-    if (server.mvcc_key_elems == NULL) server.mvcc_key_elems = dictCreate(&mvccKeyElemsDictType);
     mvccKeyElems *e = zcalloc(sizeof(*e));
     mvccClockSet(&e->key, key_ts, key_tb);
     mvccClockSet(&e->reset, key_ts, key_tb);
@@ -4055,7 +4135,7 @@ static mvccKeyElems *mvccGetKeyElems(int dbid, robj *keyobj, int create) {
     e->type = o ? o->type : -1;
     mvccClockSet(&e->value, key_ts, key_tb);
     e->expire = o ? getExpire(createDatabaseIfNeeded(dbid), keyobj) : -1;
-    dictAdd(server.mvcc_key_elems, key, e);
+    mvccKeyElemsAdd(key, e);
     return e;
 }
 
@@ -4073,7 +4153,7 @@ static void mvccGetValueClock(int dbid, robj *keyobj, uint64_t *ts, char **tie_b
 
 static void mvccDropKeyElems(int dbid, robj *keyobj) {
     if (server.mvcc_key_elems == NULL || dbid < 0 || keyobj == NULL) return;
-    mvccAofMarkKey(dbid, keyobj);
+    mvccMarkKey(dbid, keyobj);
     dictDelete(server.mvcc_key_elems, mvccLookupKey(dbid, keyobj));
 }
 
@@ -4275,9 +4355,8 @@ static void mvccExecLocal(int dbid, robj **argv, int argc) {
     c->argv = argv;
     c->argv_len = argc;
     c->cmd = c->lastcmd = c->realcmd = cmd;
-    c->slot = -1;
     server.rreplay_exec_depth++;
-    call(c, CMD_CALL_PROPAGATE_AOF);
+    call(c, mvccReplayCallFlags(c));
     server.rreplay_exec_depth--;
     freeClient(c);
 }
@@ -4295,7 +4374,7 @@ static robj **mvccArgv(int argc, const char *name, robj *key) {
 static void mvccApplyOldKeyDelete(int dbid, robj *keyobj, uint64_t ts, const char *tie_break) {
     mvccKeyElems *e = mvccGetKeyElems(dbid, keyobj, 0);
     if (e == NULL || !mvccClockIsNewer(ts, tie_break, &e->reset)) return;
-    mvccAofMarkKey(dbid, keyobj);
+    mvccMarkKey(dbid, keyobj);
     serverDb *db = createDatabaseIfNeeded(dbid);
     robj *o = lookupKeyReadWithFlags(db, keyobj, LOOKUP_NOEFFECTS);
     if (mvccIsSequenceObject(o)) {
@@ -4488,7 +4567,7 @@ static void mvccGcKeyElemsScan(void *privdata, void *entry) {
     while ((ede = dictNext(di)) != NULL) {
         mvccClock *c = dictGetVal(ede);
         if (c->ts >= gc->cutoff) continue;
-        mvccAofMarkComposed(mvcc_key);
+        mvccMarkComposed(mvcc_key);
         if (c->ts > e->reset.ts) mvccClockSet(&e->reset, c->ts, c->tie_break);
         dictDelete(e->elems, dictGetKey(ede));
     }
@@ -4506,7 +4585,7 @@ static unsigned long mvccGcScanStep(dict *d, unsigned long cursor, hashtableScan
     listRewind(gc.victims, &li);
     while ((ln = listNext(&li)) != NULL) {
         sds mvcc_key = listNodeValue(ln);
-        mvccAofMarkComposed(mvcc_key);
+        mvccMarkComposed(mvcc_key);
         if (d == server.mvcc_key_clock) server.mvcc_digest ^= mvccDigestEntry(mvcc_key);
         dictDelete(d, mvcc_key);
         if (also1) dictDelete(also1, mvcc_key);
@@ -4531,6 +4610,7 @@ void replicationMVCCTombstoneCron(void) {
         server.mvcc_gc_progress_clock = 0;
         return;
     }
+    mvccSlotStateCron();
     static unsigned long clock_cursor = 0, elems_cursor = 0;
     long long now = ustime();
     uint64_t cutoff = 0;
@@ -4545,6 +4625,7 @@ void replicationMVCCTombstoneCron(void) {
         clock_cursor = mvccGcScanStep(server.mvcc_key_clock, clock_cursor, mvccGcKeyClockScan, cutoff, server.mvcc_key_tie_break, server.mvcc_key_elems);
     if (server.mvcc_key_elems)
         elems_cursor = mvccGcScanStep(server.mvcc_key_elems, elems_cursor, mvccGcKeyElemsScan, cutoff, NULL, NULL);
+    replicationMMSlotExportFeed();
 }
 
 static void mvccEncodeClock(sds *s, const mvccClock *c) {
@@ -4792,14 +4873,13 @@ static void mvccLoadRdbElemsAndFlush(const rdbSaveInfo *rsi, int merge) {
             e->expire = dbFind(createDatabaseIfNeeded(dbid), objectGetVal(keyobj)) ? getExpire(createDatabaseIfNeeded(dbid), keyobj) : -1;
             decrRefCount(keyobj);
         }
-        if (server.mvcc_key_elems == NULL) server.mvcc_key_elems = dictCreate(&mvccKeyElemsDictType);
-        dictEntry *existing = dictFind(server.mvcc_key_elems, mvcc_key);
+        dictEntry *existing = dictFind(mvccKeyElemsTable(), mvcc_key);
         if (existing) {
             mvccKeyElemsDestructor(dictGetVal(existing));
             dictSetVal(server.mvcc_key_elems, existing, e);
             sdsfree(mvcc_key);
         } else {
-            dictAdd(server.mvcc_key_elems, mvcc_key, e);
+            mvccKeyElemsAdd(mvcc_key, e);
         }
     }
 }
@@ -4833,7 +4913,8 @@ static dictType mvccNameSetDictType = {
  * Format: MVCCSTATE <item> [<item> ...], with the items
  *   KEY <mvcc-key> <ts> <tie-break> <element entry>: ts 0 is no key clock, an empty entry is no element entry
  *   FLUSH <dbid> <ts> <delete-keys> <slot ranges>: dbid -1 is all databases, empty slot ranges are all slots
- *   CLOCK <ts>: the HLC of the node */
+ *   CLOCK <ts>: the HLC of the node
+ *   DROP <slot ranges>: remove all MVCC state of the slots (cluster mode, 008 C9) */
 
 #define MVCC_STATE_KEYS_PER_RECORD 512
 
@@ -4845,6 +4926,7 @@ typedef struct mvccStateRecord {
 } mvccStateRecord;
 
 static dict *mvcc_aof_dirty = NULL;
+static dict *mvcc_export_dirty = NULL;
 static int mvcc_aof_paused = 0;
 
 static int mvccAofTracking(void) {
@@ -4852,17 +4934,27 @@ static int mvccAofTracking(void) {
            server.multi_master;
 }
 
-/* Mark a key whose MVCC state changes (by its composed key): its state goes into the AOF before the AOF buffer is
- * written. */
-static void mvccAofMarkComposed(sds mvcc_key) {
-    if (!mvccAofTracking() || mvcc_key == NULL) return;
-    if (mvcc_aof_dirty == NULL) mvcc_aof_dirty = dictCreate(&mvccNameSetDictType);
-    if (dictFind(mvcc_aof_dirty, mvcc_key) == NULL) dictAdd(mvcc_aof_dirty, sdsdup(mvcc_key), NULL);
+static void mvccMarkIn(dict **set, sds mvcc_key) {
+    if (*set == NULL) *set = dictCreate(&mvccNameSetDictType);
+    if (dictFind(*set, mvcc_key) == NULL) dictAdd(*set, sdsdup(mvcc_key), NULL);
 }
 
-static void mvccAofMarkKey(int dbid, robj *keyobj) {
-    if (!mvccAofTracking() || dbid < 0 || keyobj == NULL) return;
-    mvccAofMarkComposed(mvccLookupKey(dbid, keyobj));
+/* Mark a key whose MVCC state changes (by its composed key):
+ * - its state goes into the AOF before the AOF buffer is written
+ * - if its slot is exporting (atomic slot migration), its state goes to the export jobs after the commands of the
+ *   execution unit (replicationMMSlotExportFeed()) */
+static void mvccMarkComposed(sds mvcc_key) {
+    if (mvcc_key == NULL) return;
+    if (mvccAofTracking()) mvccMarkIn(&mvcc_aof_dirty, mvcc_key);
+    if (server.cluster_enabled && !server.loading && server.active_replica && server.multi_master &&
+        clusterIsAnySlotExporting() && clusterIsSlotExporting(mvccComposedKeySlot(mvcc_key)))
+        mvccMarkIn(&mvcc_export_dirty, mvcc_key);
+}
+
+static void mvccMarkKey(int dbid, robj *keyobj) {
+    if (dbid < 0 || keyobj == NULL) return;
+    if (!mvccAofTracking() && !(server.cluster_enabled && clusterIsAnySlotExporting())) return;
+    mvccMarkComposed(mvccLookupKey(dbid, keyobj));
 }
 
 static void mvccStateRecordAdd(mvccStateRecord *r, robj *o) {
@@ -4890,6 +4982,11 @@ static void mvccStateRecordAddKey(mvccStateRecord *r, sds mvcc_key, uint64_t ts)
     mvccStateRecordAdd(r, createStringObject(tie_break ? tie_break : "", tie_break ? strlen(tie_break) : 0));
     mvccStateRecordAdd(r, createObject(OBJ_STRING, ee ? mvccEncodeKeyElems(mvcc_key, dictGetVal(ee)) : sdsempty()));
     r->keys++;
+}
+
+static void mvccStateRecordAddDrop(mvccStateRecord *r, const unsigned char *slots) {
+    mvccStateRecordAdd(r, createStringObject("DROP", 4));
+    mvccStateRecordAdd(r, createObject(OBJ_STRING, mmSlotRangesEncode(slots)));
 }
 
 static void mvccStateRecordAddFlush(mvccStateRecord *r, int dbid, uint64_t ts, int delete_keys, const unsigned char *slots) {
@@ -4969,6 +5066,129 @@ static void mvccRemoveKeyClock(sds mvcc_key) {
     if (server.mvcc_key_tie_break) dictDelete(server.mvcc_key_tie_break, mvcc_key);
 }
 
+/* The keys with MVCC state in a slot (a key clock, an element entry or both), as copies. Cluster mode only. */
+static sds *mvccSlotStateKeys(int slot, size_t *count) {
+    *count = 0;
+    hashtable *clocks = mvcc_slot_clocks ? mvcc_slot_clocks[slot] : NULL;
+    hashtable *elems = mvcc_slot_elems ? mvcc_slot_elems[slot] : NULL;
+    size_t cap = (clocks ? hashtableSize(clocks) : 0) + (elems ? hashtableSize(elems) : 0);
+    if (cap == 0) return NULL;
+    sds *keys = zmalloc(sizeof(sds) * cap);
+    hashtableIterator it;
+    void *entry;
+    if (clocks) {
+        hashtableInitIterator(&it, clocks, 0);
+        while (hashtableNext(&it, &entry)) keys[(*count)++] = sdsdup(entry);
+        hashtableCleanupIterator(&it);
+    }
+    if (elems) {
+        hashtableInitIterator(&it, elems, 0);
+        while (hashtableNext(&it, &entry))
+            if (server.mvcc_key_clock == NULL || dictFind(server.mvcc_key_clock, entry) == NULL) keys[(*count)++] = sdsdup(entry);
+        hashtableCleanupIterator(&it);
+    }
+    return keys;
+}
+
+static void mvccFreeKeys(sds *keys, size_t count) {
+    for (size_t j = 0; j < count; j++) sdsfree(keys[j]);
+    zfree(keys);
+}
+
+static int mvccSlotHasState(int slot) {
+    if ((mvcc_slot_clocks && mvcc_slot_clocks[slot]) || (mvcc_slot_elems && mvcc_slot_elems[slot])) return 1;
+    for (int d = 0; server.mvcc_slot_flush_clock && d < server.dbnum; d++)
+        if (server.mvcc_slot_flush_clock[d] && server.mvcc_slot_flush_clock[d][slot]) return 1;
+    return 0;
+}
+
+/* Remove all MVCC state of the slots: the key clocks, tie-breaks and element entries of their keys, and their flush
+ * clocks. */
+static void mvccDropSlots(const unsigned char *slots) {
+    for (int slot = 0; slot < CLUSTER_SLOTS; slot++) {
+        if (!(slots[slot / 8] & (1 << (slot % 8)))) continue;
+        size_t count;
+        sds *keys = mvccSlotStateKeys(slot, &count);
+        for (size_t j = 0; j < count; j++) {
+            mvccRemoveKeyClock(keys[j]);
+            if (server.mvcc_key_elems) dictDelete(server.mvcc_key_elems, keys[j]);
+        }
+        mvccFreeKeys(keys, count);
+        for (int d = 0; server.mvcc_slot_flush_clock && d < server.dbnum; d++)
+            if (server.mvcc_slot_flush_clock[d]) server.mvcc_slot_flush_clock[d][slot] = 0;
+    }
+}
+
+/* A DROP changes the MVCC state of many keys: write the marked keys and then the DROP to the AOF. queued: as for
+ * mvccAofFlush(). */
+static void mvccAofDrop(const unsigned char *slots, int queued) {
+    if (!mvccAofTracking()) return;
+    mvccStateRecord r = {0};
+    mvccAofWriteMarked(&r, queued);
+    if (r.argc == 0) mvccStateRecordAddClock(&r);
+    mvccStateRecordAddDrop(&r, slots);
+    mvccStateRecordWrite(&r, queued);
+    zfree(r.argv);
+}
+
+/* Called after the commands of an execution unit went to the slot export jobs: the state of each marked key of an
+ * exporting slot follows its commands, as a KEY item. The clock of a local write is stamped after the export feed
+ * (propagateNow()), so the item has the new clock. */
+void replicationMMSlotExportFeed(void) {
+    if (mvcc_export_dirty == NULL || dictSize(mvcc_export_dirty) == 0) return;
+    dictIterator *di = dictGetIterator(mvcc_export_dirty);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        sds mvcc_key = dictGetKey(de);
+        int slot = mvccComposedKeySlot(mvcc_key);
+        if (!clusterIsSlotExporting(slot)) continue;
+        uint64_t dbid_be;
+        memcpy(&dbid_be, mvcc_key, sizeof(dbid_be));
+        dictEntry *ce = server.mvcc_key_clock ? dictFind(server.mvcc_key_clock, mvcc_key) : NULL;
+        uint64_t *clockp = ce ? dictGetVal(ce) : NULL;
+        mvccStateRecord r = {0};
+        mvccStateRecordAddClock(&r);
+        mvccStateRecordAddKey(&r, mvcc_key, clockp ? *clockp : 0);
+        clusterFeedSlotExportJobs((int)ntohu64(dbid_be), r.argv, r.argc, slot);
+        mvccStateRecordReset(&r);
+        zfree(r.argv);
+    }
+    dictReleaseIterator(di);
+    dictEmpty(mvcc_export_dirty, NULL);
+}
+
+/* A primary drops the MVCC state of each slot that another node owns and that it does not import: the source after an
+ * atomic slot migration, the target after a failed import, a node whose slot was given to another node. The DROP goes
+ * to the AOF and to the replicas. A slot without an owner keeps its state. */
+static void mvccSlotStateCron(void) {
+    if (!server.cluster_enabled || server.loading) return;
+    unsigned char drop[CLUSTER_SLOTS / 8];
+    memset(drop, 0, sizeof(drop));
+    int count = 0;
+    clusterNode *me = getMyClusterNode();
+    for (int slot = 0; me && slot < CLUSTER_SLOTS; slot++) {
+        if (!mvccSlotHasState(slot)) continue;
+        clusterNode *owner = getNodeBySlot(slot);
+        if (owner == NULL || owner == me || clusterIsSlotImporting(slot) || getImportingSlotSource(slot)) continue;
+        drop[slot / 8] |= 1 << (slot % 8);
+        count++;
+    }
+    if (count == 0) return;
+    sds ranges = mmSlotRangesEncode(drop);
+    serverLog(LL_NOTICE, "Multi-master: dropping the MVCC state of %d slots that another node owns (%s).", count, ranges);
+    sdsfree(ranges);
+    enterExecutionUnit(1, 0);
+    mvccAofDrop(drop, 0);
+    mvccStateRecord r = {0};
+    mvccStateRecordAddDrop(&r, drop);
+    alsoPropagate(-1, r.argv, r.argc, PROPAGATE_MM_LOCAL, -1);
+    mvccStateRecordReset(&r);
+    zfree(r.argv);
+    mvccDropSlots(drop);
+    exitExecutionUnit();
+    postExecutionUnitOperations();
+}
+
 /* Apply a KEY item: the key gets exactly this state. Return C_ERR if the item is not valid. */
 static int mvccStateApplyKey(sds mvcc_key, long long ts, sds tie_break, sds entry) {
     uint64_t dbid_be;
@@ -4996,18 +5216,26 @@ static int mvccStateApplyKey(sds mvcc_key, long long ts, sds tie_break, sds entr
         if ((uint64_t)ts > server.mvcc_clock) server.mvcc_clock = (uint64_t)ts;
     }
     mvccDropKeyElems((int)dbid, keyobj);
-    if (e) {
-        if (server.mvcc_key_elems == NULL) server.mvcc_key_elems = dictCreate(&mvccKeyElemsDictType);
-        dictAdd(server.mvcc_key_elems, sdsdup(mvcc_key), e);
-    }
+    if (e) mvccKeyElemsAdd(sdsdup(mvcc_key), e);
     decrRefCount(keyobj);
     return C_OK;
 }
 
-/* MVCCSTATE <item> [<item> ...]: the MVCC state records of the AOF. Only the AOF load runs it. */
+/* Return 1 if the client can run MVCCSTATE: the AOF load, and on a multi-master node the slot import client of an
+ * atomic slot migration and the primary link (the items in the stream of the primary). */
+static int mvccStateClientAllowed(client *c) {
+    if (c->id == CLIENT_ID_AOF) return 1;
+    if (!server.active_replica || !server.multi_master_config) return 0;
+    if (c->slot_migration_job && isImportSlotMigrationJob(c->slot_migration_job)) return 1;
+    return c->flag.primary;
+}
+
+/* MVCCSTATE <item> [<item> ...]: set the MVCC state of keys and slots. From the AOF load, from the import stream of an
+ * atomic slot migration, and from the primary link. The state that a slot import sets also goes into the AOF of this
+ * node (marked keys, FLUSH and DROP records). */
 void mvccstateCommand(client *c) {
-    if (c->id != CLIENT_ID_AOF) {
-        addReplyError(c, "MVCCSTATE is only for the AOF load");
+    if (!mvccStateClientAllowed(c)) {
+        addReplyError(c, "MVCCSTATE is only for the AOF load, an atomic slot migration and the primary link of a multi-master node");
         return;
     }
     int j = 1;
@@ -5026,8 +5254,16 @@ void mvccstateCommand(client *c) {
             sds ranges = objectGetVal(c->argv[j + 4]);
             unsigned char slots[CLUSTER_SLOTS / 8];
             if (sdslen(ranges) && mmSlotRangesDecode(ranges, sdslen(ranges), slots) != C_OK) break;
+            if (c->id != CLIENT_ID_AOF) mvccAofFlush((int)dbid, (uint64_t)ts, delete_keys ? 1 : 0, sdslen(ranges) ? slots : NULL, 1);
             mvccApplyFlush((int)dbid, (uint64_t)ts, delete_keys ? 1 : 0, sdslen(ranges) ? slots : NULL);
             j += 5;
+        } else if (!strcasecmp(item, "DROP") && j + 1 < c->argc && server.cluster_enabled) {
+            sds ranges = objectGetVal(c->argv[j + 1]);
+            unsigned char slots[CLUSTER_SLOTS / 8];
+            if (!sdslen(ranges) || mmSlotRangesDecode(ranges, sdslen(ranges), slots) != C_OK) break;
+            if (c->id != CLIENT_ID_AOF) mvccAofDrop(slots, 1);
+            mvccDropSlots(slots);
+            j += 2;
         } else {
             break;
         }
@@ -5085,6 +5321,64 @@ int replicationMMRewriteAof(rio *aof) {
             if (r.keys == MVCC_STATE_KEYS_PER_RECORD && mvccStateRioWrite(aof, &r) == C_ERR) ret = C_ERR;
         }
         dictReleaseIterator(di);
+    }
+    if (ret == C_OK && server.mvcc_key_elems) {
+        dictIterator *di = dictGetSafeIterator(server.mvcc_key_elems);
+        dictEntry *de;
+        while (ret == C_OK && (de = dictNext(di)) != NULL) {
+            if (server.mvcc_key_clock && dictFind(server.mvcc_key_clock, dictGetKey(de))) continue;
+            mvccStateRecordAddKey(&r, dictGetKey(de), 0);
+            if (r.keys == MVCC_STATE_KEYS_PER_RECORD && mvccStateRioWrite(aof, &r) == C_ERR) ret = C_ERR;
+        }
+        dictReleaseIterator(di);
+    }
+    if (ret == C_OK && mvccStateRioWrite(aof, &r) == C_ERR) ret = C_ERR;
+    mvccStateRecordReset(&r);
+    zfree(r.argv);
+    return ret;
+}
+
+/* The snapshot of an atomic slot migration (in the fork child), after the keys: the MVCC state of the slots of the
+ * job. First a DROP, so the target replaces any old state of these slots, then the slot flush clocks, the KEY items
+ * and the HLC. */
+int replicationMMSlotSnapshot(rio *aof, list *slot_ranges) {
+    if (!server.active_replica || !server.multi_master) return C_OK;
+    unsigned char slots[CLUSTER_SLOTS / 8];
+    memset(slots, 0, sizeof(slots));
+    listIter li;
+    listNode *ln;
+    listRewind(slot_ranges, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        slotRange *range = listNodeValue(ln);
+        for (int slot = range->start_slot; slot <= range->end_slot; slot++) slots[slot / 8] |= 1 << (slot % 8);
+    }
+    mvccStateRecord r = {0};
+    int ret = C_OK;
+    mvccStateRecordAddClock(&r);
+    mvccStateRecordAddDrop(&r, slots);
+    for (int d = 0; server.mvcc_slot_flush_clock && d < server.dbnum; d++) {
+        uint64_t *clocks = server.mvcc_slot_flush_clock[d];
+        for (int slot = 0; clocks && slot < CLUSTER_SLOTS; slot++) {
+            if (clocks[slot] == 0 || !(slots[slot / 8] & (1 << (slot % 8)))) continue;
+            unsigned char bits[CLUSTER_SLOTS / 8];
+            memset(bits, 0, sizeof(bits));
+            bits[slot / 8] |= 1 << (slot % 8);
+            mvccStateRecordAddFlush(&r, d, clocks[slot], 0, bits);
+        }
+    }
+    if (mvccStateRioWrite(aof, &r) == C_ERR) ret = C_ERR;
+    for (int slot = 0; ret == C_OK && slot < CLUSTER_SLOTS; slot++) {
+        if (!(slots[slot / 8] & (1 << (slot % 8)))) continue;
+        size_t count;
+        sds *keys = mvccSlotStateKeys(slot, &count);
+        for (size_t j = 0; ret == C_OK && j < count; j++) {
+            dictEntry *ce = server.mvcc_key_clock ? dictFind(server.mvcc_key_clock, keys[j]) : NULL;
+            uint64_t *clockp = ce ? dictGetVal(ce) : NULL;
+            if (r.argc == 0) mvccStateRecordAddClock(&r);
+            mvccStateRecordAddKey(&r, keys[j], clockp ? *clockp : 0);
+            if (r.keys == MVCC_STATE_KEYS_PER_RECORD && mvccStateRioWrite(aof, &r) == C_ERR) ret = C_ERR;
+        }
+        mvccFreeKeys(keys, count);
     }
     if (ret == C_OK && mvccStateRioWrite(aof, &r) == C_ERR) ret = C_ERR;
     mvccStateRecordReset(&r);
@@ -5202,7 +5496,7 @@ static mvccKeyElems *mvccSyntheticKeyElems(uint64_t ts, const char *tie_break) {
  * For each element, the side with the newer element clock (or reset clock, if the element has no clock) wins.
  * The newer meta clock gives the key TTL. The changes go through local commands, so the AOF gets them. */
 static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long peer_expire, mvccKeyElems *pe, uint64_t peer_ts, const char *peer_tb) {
-    mvccAofMarkKey(dbid, keyobj);
+    mvccMarkKey(dbid, keyobj);
     serverDb *db = createDatabaseIfNeeded(dbid);
     robj *local = dbFind(db, objectGetVal(keyobj));
     int type = peer ? peer->type : (local ? local->type : OBJ_HASH);
@@ -7246,6 +7540,19 @@ static void mmClusterFirstContact(void) {
     }
 }
 
+/* Multi-master in cluster mode refuses the legacy slot migration (CLUSTER SETSLOT <slot> MIGRATING|IMPORTING). It is
+ * not atomic: the peer clusters send the frames of a slot to the source while its keys are on the target, and the
+ * tombstones of the slot have no point to move. The atomic slot migration (CLUSTER MIGRATESLOTS) moves the MVCC state
+ * (008 C9). Return 1 if the command was refused. */
+int replicationMMRefuseSetSlot(client *c) {
+    if (!server.active_replica || !server.multi_master || c->flag.primary || c->argc < 5) return 0;
+    const char *op = objectGetVal(c->argv[3]);
+    if (strcasecmp(op, "migrating") && strcasecmp(op, "importing")) return 0;
+    addReplyError(c, "Multi-master: legacy slot migration is not supported. Use CLUSTER MIGRATESLOTS (atomic slot "
+                     "migration, valkey-cli --cluster-use-atomic-slot-migration).");
+    return 1;
+}
+
 static int mmClusterOwnsSlot(int slot) {
     clusterNode *me = getMyClusterNode();
     return me != NULL && getNodeBySlot(slot) == me;
@@ -7320,6 +7627,17 @@ static int mmCommandSlot(robj **argv, int argc, int *foreign) {
     }
     getKeysFreeResult(&result);
     return slot;
+}
+
+/* The call() flags of a command that a replayed frame applies, and the slot of the client. Its writes go to the AOF,
+ * not to the replicas (the frame goes there). While a slot is exporting (atomic slot migration) they also go to the
+ * export jobs: alsoPropagate() makes PROPAGATE_REPL into PROPAGATE_SLOT_EXPORT, and the export needs the slot. */
+static int mvccReplayCallFlags(client *c) {
+    c->slot = -1;
+    if (!server.cluster_enabled || !clusterIsAnySlotExporting()) return CMD_CALL_PROPAGATE_AOF;
+    int slot = mmCommandSlot(c->argv, c->argc, NULL);
+    c->slot = slot == MM_SLOT_NONE ? -1 : slot;
+    return CMD_CALL_PROPAGATE_AOF | CMD_CALL_PROPAGATE_REPL;
 }
 
 typedef struct mmFrameOp {
@@ -10184,6 +10502,7 @@ static int rreplayApplyPayload(client *c, struct serverCommand *payload_cmd, rob
                      !strcasecmp(objectGetVal(payload_argv[1]), "MMSLOTS") && sdsEncodedObject(payload_argv[2]) &&
                      mmSlotRangesDecode(objectGetVal(payload_argv[2]), sdslen(objectGetVal(payload_argv[2])), slots) == C_OK;
         int flush_db = payload_cmd->proc == flushallCommand ? -1 : (int)dbid;
+        if (clusterIsAnySlotImporting() || clusterIsAnySlotExporting()) clusterHandleFlushDuringSlotMigration();
         mvccAofFlush(flush_db, mvcc_ts, 1, scoped ? slots : NULL, 1);
         mvccApplyFlush(flush_db, mvcc_ts, 1, scoped ? slots : NULL);
         freeOwnedArgvVector(exec_payload_argv, exec_payload_argc);
@@ -10216,12 +10535,11 @@ static int rreplayApplyPayload(client *c, struct serverCommand *payload_cmd, rob
     exec_client->cmd = payload_cmd;
     exec_client->lastcmd = payload_cmd;
     exec_client->realcmd = payload_cmd;
-    exec_client->slot = -1;
 
     mstime_t time_snapshot = server.cmd_time_snapshot;
     if (mvcc_ts > 0) server.cmd_time_snapshot = (mstime_t)(mvcc_ts / 1000);
     server.rreplay_exec_depth++;
-    call(exec_client, CMD_CALL_PROPAGATE_AOF);
+    call(exec_client, mvccReplayCallFlags(exec_client));
     server.rreplay_exec_depth--;
     server.cmd_time_snapshot = time_snapshot;
     mvccStampCommandKeys(payload_cmd, exec_payload_argv, exec_payload_argc, dbid, mvcc_ts, replay_tie_break);

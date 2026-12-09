@@ -3173,7 +3173,7 @@ void initServer(void) {
     server.upstream_runtime = listCreate();
     server.rreplay_seen = dictCreate(&sdsHashDictType);
     server.rreplay_seen_order = listCreate();
-    server.mvcc_key_clock = dictCreate(&sdsKeyHeapPointerValueDictType);
+    server.mvcc_key_clock = dictCreate(&mvccKeyClockDictType);
     server.mvcc_key_tie_break = dictCreate(&sdsKeyHeapPointerValueDictType);
     server.mm_origin_progress = dictCreate(&sdsKeyHeapPointerValueDictType);
     server.mm_applied = dictCreate(&sdsKeyHeapPointerValueDictType);
@@ -3895,6 +3895,7 @@ static int shouldPropagate(int target) {
     if (target & PROPAGATE_AOF) {
         if (server.aof_state != AOF_OFF) return 1;
     }
+    if ((target & PROPAGATE_SLOT_EXPORT) && clusterIsAnySlotExporting()) return 1;
     if (target & PROPAGATE_REPL) {
         if (clusterIsAnySlotExporting()) return 1;
         if (server.primary_host == NULL && (server.repl_backlog || listLength(server.replicas) != 0)) return 1;
@@ -3961,7 +3962,7 @@ static void propagateNow(int dbid, robj **argv, int argc, int target, int slot) 
             propagate_to_repl = server.primary_host == NULL && (server.repl_backlog || listLength(server.replicas) != 0);
         }
     }
-    int propagate_to_slot_migration = target & PROPAGATE_REPL && clusterIsAnySlotExporting();
+    int propagate_to_slot_migration = (target & (PROPAGATE_REPL | PROPAGATE_SLOT_EXPORT)) && clusterIsAnySlotExporting();
     int propagate_to_primary = shouldForwardToPrimaryViaRReplay(target);
 
     int propagate_mm_local = (target & PROPAGATE_MM_LOCAL) && server.active_replica && server.multi_master &&
@@ -4050,7 +4051,7 @@ void alsoPropagate(int dbid, robj **argv, int argc, int target, int slot) {
     robj **argvcopy;
     int j;
 
-    if (server.rreplay_exec_depth > 0) target &= ~PROPAGATE_REPL;
+    if (server.rreplay_exec_depth > 0 && (target & PROPAGATE_REPL)) target = (target & ~PROPAGATE_REPL) | PROPAGATE_SLOT_EXPORT;
     if (!shouldPropagate(target)) return;
 
     /* Don't propagate what executing a command of a slot import client produces,
@@ -4172,6 +4173,7 @@ static void propagatePendingCommands(void) {
     }
 
     serverOpArrayFree(&server.also_propagate);
+    if (server.active_replica && server.multi_master) replicationMMSlotExportFeed();
 }
 
 /* Whether any of the module-jobs / propagation / module-yield post-execution-
@@ -7226,6 +7228,7 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 "mvcc_key_clock_entries:%lu\r\n", server.mvcc_key_clock ? dictSize(server.mvcc_key_clock) : 0,
                 "mvcc_key_tie_break_entries:%lu\r\n", server.mvcc_key_tie_break ? dictSize(server.mvcc_key_tie_break) : 0,
                 "mvcc_key_elems_entries:%lu\r\n", server.mvcc_key_elems ? dictSize(server.mvcc_key_elems) : 0,
+                "mvcc_slot_flush_clocks:%lu\r\n", replicationMVCCSlotFlushClockCount(),
                 "mvcc_sequence_repairs:%llu\r\n", server.mvcc_sequence_repairs,
                 "mvcc_type_conflicts:%llu\r\n", server.mvcc_type_conflicts,
                 "mvcc_clock_ahead_us:%lld\r\n", (long long)server.mvcc_clock > ustime() ? (long long)server.mvcc_clock - ustime() : 0,

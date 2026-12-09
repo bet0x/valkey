@@ -311,6 +311,12 @@ Rules and limits:
 1. A FLUSHDB or FLUSHALL removes only the keys of the slots of the node, also in the peer clusters.
 2. The clusters can have different slot layouts. A slot that moves (`CLUSTER SETSLOT`, resharding) is found with the
    next map.
-3. Each cluster must list all other clusters (a full mesh). A cluster does not relay the writes of another cluster.
-4. Not done yet: clocks that move with a migrated slot, tombstone GC by origin progress (tombstones go by
-   `mvcc-tombstone-max-age` only).
+3. Move slots inside a cluster only with atomic slot migration: `CLUSTER MIGRATESLOTS`, or
+   `valkey-cli --cluster reshard|rebalance --cluster-use-atomic-slot-migration`. The MVCC state of the slot (clocks,
+   tombstones, element clocks, flush clocks) moves with the keys, and the writes that the peer clusters send to the
+   source during the migration go to the target. Legacy migration (`CLUSTER SETSLOT <slot> MIGRATING|IMPORTING`, the
+   default of `valkey-cli --cluster reshard` and `--cluster fix`) is refused. A flush or a full sync with merge on a node
+   during a migration fails the migration: start it again. The user of the migration on the target (`AUTH` of
+   `CLUSTER MIGRATESLOTS`, or the default user) needs the `MVCCSTATE` command (category `@dangerous`).
+4. Each cluster must list all other clusters (a full mesh). A cluster does not relay the writes of another cluster.
+5. Not done yet: tombstone GC by origin progress (tombstones go by `mvcc-tombstone-max-age` only).

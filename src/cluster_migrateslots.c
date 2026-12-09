@@ -1840,6 +1840,7 @@ int childSnapshotForSyncSlot(rio *aof, slotMigrationJob *job) {
             }
         }
     }
+    if (replicationMMSlotSnapshot(aof, slot_ranges) == C_ERR) return C_ERR;
     /* Restore the db the parent assumes, since it doesn't see the SELECTs above. */
     if (rewriteSelectDbRio(aof, job->client->db->id) == C_ERR) return C_ERR;
     rioWrite(aof, "*3\r\n", 4);

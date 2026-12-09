@@ -2104,7 +2104,7 @@ void deleteExpiredKeyFromOverwriteAndPropagate(client *c, robj *keyobj) {
  * this node, so a plain replica deletes the key too. An MM node that gets them from its primary ignores them
  * (replicationMMHandlePrimaryLocalCommand()). */
 static int mmDeletionPropagateTarget(void) {
-    if (server.active_replica && server.multi_master) return PROPAGATE_AOF | PROPAGATE_MM_LOCAL;
+    if (server.active_replica && server.multi_master) return PROPAGATE_AOF | PROPAGATE_MM_LOCAL | PROPAGATE_SLOT_EXPORT;
     return PROPAGATE_AOF | PROPAGATE_REPL;
 }
 

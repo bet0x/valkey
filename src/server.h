@@ -607,7 +607,8 @@ typedef enum {
 #define PROPAGATE_NONE 0
 #define PROPAGATE_AOF 1
 #define PROPAGATE_REPL 2
-#define PROPAGATE_MM_LOCAL 4 /* Multi-master: only to the replication stream of this node, as is (not to the peers, no RREPLAY). */
+#define PROPAGATE_MM_LOCAL 4    /* Multi-master: only to the replication stream of this node, as is (not to the peers, no RREPLAY). */
+#define PROPAGATE_SLOT_EXPORT 8 /* Multi-master: only to the slot export jobs (a write of an RREPLAY frame, an MM expire or eviction delete). */
 
 /* Actions pause types */
 #define PAUSE_ACTION_CLIENT_WRITE (1 << 0)
@@ -4673,6 +4674,11 @@ void clusterscanCommand(client *c);
 void restoreCommand(client *c);
 void mvccrestoreCommand(client *c);
 void mvccstateCommand(client *c);
+void replicationMMSlotExportFeed(void);
+int replicationMMSlotSnapshot(rio *aof, list *slot_ranges);
+int replicationMMRefuseSetSlot(client *c);
+unsigned long replicationMVCCSlotFlushClockCount(void);
+extern dictType mvccKeyClockDictType;
 void migrateCommand(client *c);
 void askingCommand(client *c);
 void readonlyCommand(client *c);

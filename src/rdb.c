@@ -3851,6 +3851,8 @@ void startLoading(size_t size, int rdbflags, int async) {
 
     /* Cleanup slot migrations (we need a clean state for the incoming load) */
     clusterCleanSlotImportsBeforeLoad();
+    if ((rdbflags & RDBFLAGS_MM_MERGE) && clusterIsAnySlotExporting())
+        clusterFailAllSlotExportsWithMessage("A multi-master merge changed the data");
 
     /* Fire the loading modules start event. */
     int subevent;

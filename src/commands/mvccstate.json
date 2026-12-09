@@ -1,6 +1,6 @@
 {
     "MVCCSTATE": {
-        "summary": "Sets the multi-master MVCC state of keys during an AOF load. Only the AOF load runs it.",
+        "summary": "Sets the multi-master MVCC state of keys and slots. Only the AOF load, an atomic slot migration and the primary link run it.",
         "complexity": "O(N) where N is the number of items.",
         "group": "server",
         "since": "255.255.255",
