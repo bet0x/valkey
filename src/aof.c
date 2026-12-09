@@ -1533,6 +1533,8 @@ void flushAppendOnlyFile(int force) {
     int sync_in_progress = 0;
     mstime_t latency;
 
+    replicationMMAofFeed();
+
     /* A partially written block must be completed before anything else is written. */
     if (sdslen(server.aof_retry_buf) > 0 && aofWriteRetryBuf() == C_ERR) return;
 
@@ -2398,8 +2400,12 @@ int loadSingleAppendOnlyFile(char *filename, aof_file_type type, int integrity, 
 
         if (fseek(fp, 0, SEEK_SET) == -1) goto readerr;
         rioInitWithFile(&rdb, fp);
-        if (rdbLoadRio(&rdb, RDBFLAGS_AOF_PREAMBLE | (verify_crc ? RDBFLAGS_AOF_INTEGRITY : 0), NULL, aof_filepath) !=
-            RDB_OK) {
+        rdbSaveInfo rsi = RDB_SAVE_INFO_INIT;
+        rdbSaveInfo *rsiptr = (server.active_replica && server.multi_master) ? &rsi : NULL;
+        int base_ret = rdbLoadRio(&rdb, RDBFLAGS_AOF_PREAMBLE | (verify_crc ? RDBFLAGS_AOF_INTEGRITY : 0), rsiptr, aof_filepath);
+        if (base_ret == RDB_OK) replicationMMAofBaseLoaded(rsiptr);
+        rdbFreeSaveInfo(&rsi);
+        if (base_ret != RDB_OK) {
             if (old_style)
                 serverLog(LL_WARNING, "Error reading the RDB preamble of the AOF file %s, AOF loading aborted",
                           filename);
@@ -2792,6 +2798,7 @@ int loadAppendOnlyFiles(aofManifest *am) {
     }
 
     startLoading(total_size, RDBFLAGS_AOF_PREAMBLE, 0);
+    replicationMMAofLoadStart();
     /* The running checksum is only rebuilt when verifying. Otherwise the writer's value
      * is kept: after a runtime change of aof-integrity-check, the current INCR file
      * keeps its headers until a rewrite opens a new one. */
@@ -3493,6 +3500,7 @@ int rewriteAppendOnlyFileRio(rio *aof) {
         kvstoreIteratorRelease(kvs_it);
         kvs_it = NULL;
     }
+    if (replicationMMRewriteAof(aof) == C_ERR) goto werr;
     return C_OK;
 
 werr:
@@ -3533,8 +3541,10 @@ int rewriteAppendOnlyFile(char *filename) {
     if (server.aof_use_rdb_preamble) {
         int error;
         compressionAlgo compression_algo = rdbCompressionAlgorithm(server.rdb_compression);
+        rdbSaveInfo rsi, *rsiptr = NULL;
+        if (server.active_replica && server.multi_master) rsiptr = rdbPopulateSaveInfo(&rsi);
         if (rdbSaveRio(compression_algo, REPLICA_REQ_NONE, RDB_VERSION, &aof, &error,
-                       RDBFLAGS_AOF_PREAMBLE, NULL) == C_ERR) {
+                       RDBFLAGS_AOF_PREAMBLE, rsiptr) == C_ERR) {
             errno = error;
             goto werr;
         }

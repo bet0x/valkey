@@ -1574,6 +1574,9 @@ static int mvccMergeTombstone(int dbid, robj *keyobj, const rdbSaveInfo *rsi, sd
 
 static void mmAppliedLoad(const rdbSaveInfo *rsi, int replace);
 static void mvccDigestRecompute(void);
+static void mvccAofMarkKey(int dbid, robj *keyobj);
+static void mvccAofMarkComposed(sds mvcc_key);
+static int mvcc_aof_paused;
 
 /* Replace the MVCC state with the state of the RDB: key clocks, tie-breaks, flush clocks and element clocks. */
 static void mvccApplyRdbState(const rdbSaveInfo *rsi) {
@@ -3679,6 +3682,7 @@ static void mvccSetKeyClockAndTieBreak(int dbid, robj *keyobj, uint64_t ts, cons
     dict *clocks = server.mvcc_key_clock;
     dict *ties = server.mvcc_key_tie_break;
     if (clocks == NULL && ties == NULL) return;
+    mvccAofMarkKey(dbid, keyobj);
 
     sds key = mvccLookupKey(dbid, keyobj);
     dictEntry *clock_de = clocks ? dictFind(clocks, key) : NULL;
@@ -3849,11 +3853,14 @@ static void mvccMergeRdbState(const rdbSaveInfo *rsi) {
     mvccMergeTypeConflictsAfterLoad();
 }
 
-/* Merge the MVCC state and the processed replay ids of a peer RDB into the local state. */
+/* Merge the MVCC state and the processed replay ids of a peer RDB into the local state. The merge does not mark keys
+ * for the AOF: a merge with changes rewrites the AOF. */
 void replicationMergeRdbMVCCState(const rdbSaveInfo *rsi) {
+    mvcc_aof_paused++;
     mvccMergeRdbState(rsi);
     mmAppliedLoad(rsi, 0);
     mvccDigestRecompute();
+    mvcc_aof_paused--;
 }
 
 static int mvccCommandIsFresh(struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break) {
@@ -4015,6 +4022,7 @@ static int mvccTieBreakEqual(const char *a, const char *b) {
  * With create, make a new entry. Its reset and meta clocks are the current key clock. */
 static mvccKeyElems *mvccGetKeyElems(int dbid, robj *keyobj, int create) {
     if (dbid < 0 || keyobj == NULL) return NULL;
+    if (create) mvccAofMarkKey(dbid, keyobj);
     uint64_t key_ts = mvccGetKeyClock(dbid, keyobj);
     char *key_tb = mvccGetKeyTieBreak(dbid, keyobj);
     sds key = mvccComposeKey(dbid, keyobj);
@@ -4025,6 +4033,7 @@ static mvccKeyElems *mvccGetKeyElems(int dbid, robj *keyobj, int create) {
             sdsfree(key);
             return e;
         }
+        mvccAofMarkComposed(key);
         dictDelete(server.mvcc_key_elems, key);
     }
     if (!create) {
@@ -4059,6 +4068,7 @@ static void mvccGetValueClock(int dbid, robj *keyobj, uint64_t *ts, char **tie_b
 
 static void mvccDropKeyElems(int dbid, robj *keyobj) {
     if (server.mvcc_key_elems == NULL || dbid < 0 || keyobj == NULL) return;
+    mvccAofMarkKey(dbid, keyobj);
     dictDelete(server.mvcc_key_elems, mvccLookupKey(dbid, keyobj));
 }
 
@@ -4280,6 +4290,7 @@ static robj **mvccArgv(int argc, const char *name, robj *key) {
 static void mvccApplyOldKeyDelete(int dbid, robj *keyobj, uint64_t ts, const char *tie_break) {
     mvccKeyElems *e = mvccGetKeyElems(dbid, keyobj, 0);
     if (e == NULL || !mvccClockIsNewer(ts, tie_break, &e->reset)) return;
+    mvccAofMarkKey(dbid, keyobj);
     serverDb *db = createDatabaseIfNeeded(dbid);
     robj *o = lookupKeyReadWithFlags(db, keyobj, LOOKUP_NOEFFECTS);
     if (mvccIsSequenceObject(o)) {
@@ -4472,6 +4483,7 @@ static void mvccGcKeyElemsScan(void *privdata, void *entry) {
     while ((ede = dictNext(di)) != NULL) {
         mvccClock *c = dictGetVal(ede);
         if (c->ts >= gc->cutoff) continue;
+        mvccAofMarkComposed(mvcc_key);
         if (c->ts > e->reset.ts) mvccClockSet(&e->reset, c->ts, c->tie_break);
         dictDelete(e->elems, dictGetKey(ede));
     }
@@ -4489,6 +4501,7 @@ static unsigned long mvccGcScanStep(dict *d, unsigned long cursor, hashtableScan
     listRewind(gc.victims, &li);
     while ((ln = listNext(&li)) != NULL) {
         sds mvcc_key = listNodeValue(ln);
+        mvccAofMarkComposed(mvcc_key);
         if (d == server.mvcc_key_clock) server.mvcc_digest ^= mvccDigestEntry(mvcc_key);
         dictDelete(d, mvcc_key);
         if (also1) dictDelete(also1, mvcc_key);
@@ -4570,6 +4583,32 @@ static int mvccDecodeClock(const char **p, const char *end, mvccClock *c) {
  * An older version ignores these last fields. A value without them has no known type, the key clock as value clock,
  * and the TTL of the key.
  * A clock is [u64 ts][u16 tie-break length][tie-break]. All numbers are big endian. */
+static sds mvccEncodeKeyElems(sds mvcc_key, mvccKeyElems *e) {
+    uint32_t len_be = htonl((uint32_t)sdslen(mvcc_key));
+    sds blob = sdsnewlen(&len_be, sizeof(len_be));
+    blob = sdscatlen(blob, mvcc_key, sdslen(mvcc_key));
+    mvccEncodeClock(&blob, &e->key);
+    mvccEncodeClock(&blob, &e->reset);
+    mvccEncodeClock(&blob, &e->meta);
+    len_be = htonl((uint32_t)dictSize(e->elems));
+    blob = sdscatlen(blob, &len_be, sizeof(len_be));
+    dictIterator *ei = dictGetIterator(e->elems);
+    dictEntry *ee;
+    while ((ee = dictNext(ei)) != NULL) {
+        sds name = dictGetKey(ee);
+        len_be = htonl((uint32_t)sdslen(name));
+        blob = sdscatlen(blob, &len_be, sizeof(len_be));
+        blob = sdscatlen(blob, name, sdslen(name));
+        mvccEncodeClock(&blob, dictGetVal(ee));
+    }
+    dictReleaseIterator(ei);
+    uint8_t type = (uint8_t)(e->type + 1);
+    blob = sdscatlen(blob, &type, 1);
+    mvccEncodeClock(&blob, &e->value);
+    uint64_t expire_be = htonu64((uint64_t)e->expire);
+    return sdscatlen(blob, &expire_be, sizeof(expire_be));
+}
+
 int replicationMVCCSaveAuxFields(rio *rdb) {
     sds flush = sdsempty();
     for (int d = 0; server.mvcc_db_flush_clock && d < server.dbnum; d++) {
@@ -4597,31 +4636,7 @@ int replicationMVCCSaveAuxFields(rio *rdb) {
     dictIterator *di = dictGetIterator(server.mvcc_key_elems);
     dictEntry *de;
     while ((de = dictNext(di)) != NULL) {
-        sds mvcc_key = dictGetKey(de);
-        mvccKeyElems *e = dictGetVal(de);
-        uint32_t len_be = htonl((uint32_t)sdslen(mvcc_key));
-        sds blob = sdsnewlen(&len_be, sizeof(len_be));
-        blob = sdscatlen(blob, mvcc_key, sdslen(mvcc_key));
-        mvccEncodeClock(&blob, &e->key);
-        mvccEncodeClock(&blob, &e->reset);
-        mvccEncodeClock(&blob, &e->meta);
-        len_be = htonl((uint32_t)dictSize(e->elems));
-        blob = sdscatlen(blob, &len_be, sizeof(len_be));
-        dictIterator *ei = dictGetIterator(e->elems);
-        dictEntry *ee;
-        while ((ee = dictNext(ei)) != NULL) {
-            sds name = dictGetKey(ee);
-            len_be = htonl((uint32_t)sdslen(name));
-            blob = sdscatlen(blob, &len_be, sizeof(len_be));
-            blob = sdscatlen(blob, name, sdslen(name));
-            mvccEncodeClock(&blob, dictGetVal(ee));
-        }
-        dictReleaseIterator(ei);
-        uint8_t type = (uint8_t)(e->type + 1);
-        blob = sdscatlen(blob, &type, 1);
-        mvccEncodeClock(&blob, &e->value);
-        uint64_t expire_be = htonu64((uint64_t)e->expire);
-        blob = sdscatlen(blob, &expire_be, sizeof(expire_be));
+        sds blob = mvccEncodeKeyElems(dictGetKey(de), dictGetVal(de));
         sds auxkey = sdscatprintf(sdsempty(), "mvcc-elems-%lu", id++);
         rc = (int)rdbSaveAuxField(rdb, auxkey, sdslen(auxkey), blob, sdslen(blob));
         sdsfree(auxkey);
@@ -4800,6 +4815,295 @@ static dictType mvccNameSetDictType = {
     .entryDestructor = dictEntryDestructorSdsKey,
 };
 
+/* ---- MVCC state in the AOF (T-104) ----
+ * The AOF keeps commands, not clocks. With multi-master, the AOF also gets MVCCAOF records, so an AOF load gives the
+ * same key clocks, tie-breaks, element clocks and flush clocks:
+ * - the base of an AOF rewrite has the MVCC AUX fields (RDB preamble), or MVCCAOF records of the full state (no preamble)
+ * - each key whose MVCC state changes is marked. Before the AOF buffer is written, one record for each marked key holds
+ *   its full state, so a later record replaces an earlier one
+ * - a flush is a record at the point of the flush, after the records of the keys marked before it, because a flush
+ *   compares the key clocks at that point
+ * A merge does not mark keys: a merge with changes rewrites the AOF, and a restart after an AOF load repairs from the
+ * peers.
+ * Format: MVCCAOF <item> [<item> ...], with the items
+ *   KEY <mvcc-key> <ts> <tie-break> <element entry>: ts 0 is no key clock, an empty entry is no element entry
+ *   FLUSH <dbid> <ts> <delete-keys> <slot ranges>: dbid -1 is all databases, empty slot ranges are all slots
+ *   CLOCK <ts>: the HLC of the node */
+
+#define MVCC_AOF_KEYS_PER_RECORD 512
+
+typedef struct mvccAofRecord {
+    robj **argv;
+    int argc;
+    int cap;
+    int keys;
+} mvccAofRecord;
+
+static dict *mvcc_aof_dirty = NULL;
+static int mvcc_aof_paused = 0;
+
+static int mvccAofTracking(void) {
+    return server.aof_state != AOF_OFF && !server.loading && mvcc_aof_paused == 0 && server.active_replica &&
+           server.multi_master;
+}
+
+/* Mark a key whose MVCC state changes (by its composed key): its state goes into the AOF before the AOF buffer is
+ * written. */
+static void mvccAofMarkComposed(sds mvcc_key) {
+    if (!mvccAofTracking() || mvcc_key == NULL) return;
+    if (mvcc_aof_dirty == NULL) mvcc_aof_dirty = dictCreate(&mvccNameSetDictType);
+    if (dictFind(mvcc_aof_dirty, mvcc_key) == NULL) dictAdd(mvcc_aof_dirty, sdsdup(mvcc_key), NULL);
+}
+
+static void mvccAofMarkKey(int dbid, robj *keyobj) {
+    if (!mvccAofTracking() || dbid < 0 || keyobj == NULL) return;
+    mvccAofMarkComposed(mvccLookupKey(dbid, keyobj));
+}
+
+static void mvccAofRecordAdd(mvccAofRecord *r, robj *o) {
+    if (r->argc == r->cap) {
+        r->cap = r->cap ? r->cap * 2 : 16;
+        r->argv = zrealloc(r->argv, sizeof(robj *) * r->cap);
+    }
+    if (r->argc == 0) r->argv[r->argc++] = createStringObject("MVCCAOF", 7);
+    r->argv[r->argc++] = o;
+}
+
+static void mvccAofRecordAddClock(mvccAofRecord *r) {
+    mvccAofRecordAdd(r, createStringObject("CLOCK", 5));
+    mvccAofRecordAdd(r, createStringObjectFromLongLong((long long)server.mvcc_clock));
+}
+
+/* Add the full MVCC state of one key: its key clock (ts, from the caller), its tie-break and its element entry. */
+static void mvccAofRecordAddKey(mvccAofRecord *r, sds mvcc_key, uint64_t ts) {
+    dictEntry *tb = ts && server.mvcc_key_tie_break ? dictFind(server.mvcc_key_tie_break, mvcc_key) : NULL;
+    dictEntry *ee = server.mvcc_key_elems ? dictFind(server.mvcc_key_elems, mvcc_key) : NULL;
+    const char *tie_break = tb ? dictGetVal(tb) : NULL;
+    mvccAofRecordAdd(r, createStringObject("KEY", 3));
+    mvccAofRecordAdd(r, createStringObject(mvcc_key, sdslen(mvcc_key)));
+    mvccAofRecordAdd(r, createStringObjectFromLongLong((long long)ts));
+    mvccAofRecordAdd(r, createStringObject(tie_break ? tie_break : "", tie_break ? strlen(tie_break) : 0));
+    mvccAofRecordAdd(r, createObject(OBJ_STRING, ee ? mvccEncodeKeyElems(mvcc_key, dictGetVal(ee)) : sdsempty()));
+    r->keys++;
+}
+
+static void mvccAofRecordAddFlush(mvccAofRecord *r, int dbid, uint64_t ts, int delete_keys, const unsigned char *slots) {
+    mvccAofRecordAdd(r, createStringObject("FLUSH", 5));
+    mvccAofRecordAdd(r, createStringObjectFromLongLong(dbid));
+    mvccAofRecordAdd(r, createStringObjectFromLongLong((long long)ts));
+    mvccAofRecordAdd(r, createStringObjectFromLongLong(delete_keys ? 1 : 0));
+    mvccAofRecordAdd(r, createObject(OBJ_STRING, slots ? mmSlotRangesEncode(slots) : sdsempty()));
+}
+
+static void mvccAofRecordReset(mvccAofRecord *r) {
+    for (int j = 0; j < r->argc; j++) decrRefCount(r->argv[j]);
+    r->argc = 0;
+    r->keys = 0;
+}
+
+/* Write a record to the AOF. queued: the record goes after the commands that wait for the end of the current
+ * execution unit (alsoPropagate()). Else it goes into the AOF buffer now. */
+static void mvccAofRecordWrite(mvccAofRecord *r, int queued) {
+    if (r->argc > 1) {
+        if (queued && server.execution_nesting > 0)
+            alsoPropagate(-1, r->argv, r->argc, PROPAGATE_AOF, -1);
+        else
+            feedAppendOnlyFile(-1, r->argv, r->argc);
+    }
+    mvccAofRecordReset(r);
+}
+
+/* Write the state of each marked key to the AOF, MVCC_AOF_KEYS_PER_RECORD keys in each record. */
+static void mvccAofWriteMarked(mvccAofRecord *r, int queued) {
+    if (mvcc_aof_dirty == NULL || dictSize(mvcc_aof_dirty) == 0) return;
+    dictIterator *di = dictGetIterator(mvcc_aof_dirty);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        sds mvcc_key = dictGetKey(de);
+        dictEntry *ce = server.mvcc_key_clock ? dictFind(server.mvcc_key_clock, mvcc_key) : NULL;
+        uint64_t *clockp = ce ? dictGetVal(ce) : NULL;
+        if (r->argc == 0) mvccAofRecordAddClock(r);
+        mvccAofRecordAddKey(r, mvcc_key, clockp ? *clockp : 0);
+        if (r->keys == MVCC_AOF_KEYS_PER_RECORD) mvccAofRecordWrite(r, queued);
+    }
+    dictReleaseIterator(di);
+    dictEmpty(mvcc_aof_dirty, NULL);
+}
+
+/* Called before the AOF buffer is written: the state of each key marked since the last call goes into the AOF. */
+void replicationMMAofFeed(void) {
+    if (mvcc_aof_dirty == NULL || dictSize(mvcc_aof_dirty) == 0) return;
+    if (server.aof_state == AOF_OFF) {
+        dictEmpty(mvcc_aof_dirty, NULL);
+        return;
+    }
+    mvccAofRecord r = {0};
+    mvccAofWriteMarked(&r, 0);
+    mvccAofRecordWrite(&r, 0);
+    zfree(r.argv);
+}
+
+/* A flush changes the MVCC state of many keys: write the marked keys and then the flush, at the point of the flush.
+ * queued: the flush is part of a replayed frame, whose commands wait for the end of the execution unit. */
+static void mvccAofFlush(int dbid, uint64_t ts, int delete_keys, const unsigned char *slots, int queued) {
+    if (!mvccAofTracking() || ts == 0) return;
+    mvccAofRecord r = {0};
+    mvccAofWriteMarked(&r, queued);
+    if (r.argc == 0) mvccAofRecordAddClock(&r);
+    mvccAofRecordAddFlush(&r, dbid, ts, delete_keys, slots);
+    mvccAofRecordWrite(&r, queued);
+    zfree(r.argv);
+}
+
+/* Remove the key clock and the tie-break of a key, and update the digest. */
+static void mvccRemoveKeyClock(sds mvcc_key) {
+    if (server.mvcc_key_clock && dictFind(server.mvcc_key_clock, mvcc_key)) {
+        server.mvcc_digest ^= mvccDigestEntry(mvcc_key);
+        dictDelete(server.mvcc_key_clock, mvcc_key);
+    }
+    if (server.mvcc_key_tie_break) dictDelete(server.mvcc_key_tie_break, mvcc_key);
+}
+
+/* Apply a KEY item: the key gets exactly this state. Return C_ERR if the item is not valid. */
+static int mvccAofApplyKey(sds mvcc_key, long long ts, sds tie_break, sds entry) {
+    uint64_t dbid_be;
+    if (sdslen(mvcc_key) < sizeof(dbid_be) || ts < 0) return C_ERR;
+    memcpy(&dbid_be, mvcc_key, sizeof(dbid_be));
+    uint64_t dbid = ntohu64(dbid_be);
+    if (dbid >= (uint64_t)server.dbnum) return C_ERR;
+    mvccKeyElems *e = NULL;
+    if (sdslen(entry)) {
+        sds entry_key = NULL;
+        e = mvccDecodeKeyElems(entry, &entry_key);
+        if (e == NULL) return C_ERR;
+        int same = sdslen(entry_key) == sdslen(mvcc_key) && !memcmp(entry_key, mvcc_key, sdslen(mvcc_key));
+        sdsfree(entry_key);
+        if (!same) {
+            mvccKeyElemsDestructor(e);
+            return C_ERR;
+        }
+    }
+    robj *keyobj = createStringObject(mvcc_key + sizeof(dbid_be), sdslen(mvcc_key) - sizeof(dbid_be));
+    if (ts == 0) {
+        mvccRemoveKeyClock(mvcc_key);
+    } else {
+        mvccSetKeyClockAndTieBreak((int)dbid, keyobj, (uint64_t)ts, sdslen(tie_break) ? tie_break : NULL);
+        if ((uint64_t)ts > server.mvcc_clock) server.mvcc_clock = (uint64_t)ts;
+    }
+    mvccDropKeyElems((int)dbid, keyobj);
+    if (e) {
+        if (server.mvcc_key_elems == NULL) server.mvcc_key_elems = dictCreate(&mvccKeyElemsDictType);
+        dictAdd(server.mvcc_key_elems, sdsdup(mvcc_key), e);
+    }
+    decrRefCount(keyobj);
+    return C_OK;
+}
+
+/* MVCCAOF <item> [<item> ...]: the MVCC state records of the AOF. Only the AOF load runs it. */
+void mvccaofCommand(client *c) {
+    if (c->id != CLIENT_ID_AOF) {
+        addReplyError(c, "MVCCAOF is only for the AOF load");
+        return;
+    }
+    int j = 1;
+    while (j < c->argc) {
+        const char *item = objectGetVal(c->argv[j]);
+        long long ts, dbid, delete_keys;
+        if (!strcasecmp(item, "CLOCK") && j + 1 < c->argc && getLongLongFromObject(c->argv[j + 1], &ts) == C_OK) {
+            if (ts > 0 && (uint64_t)ts > server.mvcc_clock) server.mvcc_clock = (uint64_t)ts;
+            j += 2;
+        } else if (!strcasecmp(item, "KEY") && j + 4 < c->argc && getLongLongFromObject(c->argv[j + 2], &ts) == C_OK &&
+                   mvccAofApplyKey(objectGetVal(c->argv[j + 1]), ts, objectGetVal(c->argv[j + 3]), objectGetVal(c->argv[j + 4])) == C_OK) {
+            j += 5;
+        } else if (!strcasecmp(item, "FLUSH") && j + 4 < c->argc && getLongLongFromObject(c->argv[j + 1], &dbid) == C_OK &&
+                   getLongLongFromObject(c->argv[j + 2], &ts) == C_OK && getLongLongFromObject(c->argv[j + 3], &delete_keys) == C_OK &&
+                   dbid >= -1 && dbid < server.dbnum && ts > 0) {
+            sds ranges = objectGetVal(c->argv[j + 4]);
+            unsigned char slots[CLUSTER_SLOTS / 8];
+            if (sdslen(ranges) && mmSlotRangesDecode(ranges, sdslen(ranges), slots) != C_OK) break;
+            mvccApplyFlush((int)dbid, (uint64_t)ts, delete_keys ? 1 : 0, sdslen(ranges) ? slots : NULL);
+            j += 5;
+        } else {
+            break;
+        }
+    }
+    if (j < c->argc) {
+        serverLog(LL_WARNING, "MVCCAOF: item %d of the record is not valid. The MVCC state of the AOF can be incomplete.", j);
+        addReplyError(c, "MVCCAOF item is not valid");
+        return;
+    }
+    addReply(c, shared.ok);
+}
+
+static int mvccAofRioWrite(rio *aof, mvccAofRecord *r) {
+    int ok = 1;
+    if (r->argc > 1) {
+        ok = rioWriteBulkCount(aof, '*', r->argc) != 0;
+        for (int j = 0; ok && j < r->argc; j++) {
+            robj *o = getDecodedObject(r->argv[j]);
+            ok = rioWriteBulkString(aof, objectGetVal(o), sdslen(objectGetVal(o))) != 0;
+            decrRefCount(o);
+        }
+    }
+    mvccAofRecordReset(r);
+    return ok ? C_OK : C_ERR;
+}
+
+/* AOF rewrite without an RDB preamble: write the full MVCC state as MVCCAOF records, after the keys. */
+int replicationMMRewriteAof(rio *aof) {
+    if (!server.active_replica || !server.multi_master || server.mvcc_db_flush_clock == NULL) return C_OK;
+    mvccAofRecord r = {0};
+    int ret = C_OK;
+    mvccAofRecordAddClock(&r);
+    for (int d = 0; d < server.dbnum; d++) {
+        if (server.mvcc_db_flush_clock[d]) mvccAofRecordAddFlush(&r, d, server.mvcc_db_flush_clock[d], 0, NULL);
+        uint64_t *clocks = server.mvcc_slot_flush_clock ? server.mvcc_slot_flush_clock[d] : NULL;
+        for (int slot = 0; clocks && slot < CLUSTER_SLOTS; slot++) {
+            if (clocks[slot] == 0) continue;
+            unsigned char bits[CLUSTER_SLOTS / 8];
+            memset(bits, 0, sizeof(bits));
+            int last = slot;
+            while (last + 1 < CLUSTER_SLOTS && clocks[last + 1] == clocks[slot]) last++;
+            for (int k = slot; k <= last; k++) bits[k / 8] |= 1 << (k % 8);
+            mvccAofRecordAddFlush(&r, d, clocks[slot], 0, bits);
+            slot = last;
+        }
+    }
+    if (mvccAofRioWrite(aof, &r) == C_ERR) ret = C_ERR;
+    if (ret == C_OK && server.mvcc_key_clock) {
+        dictIterator *di = dictGetSafeIterator(server.mvcc_key_clock);
+        dictEntry *de;
+        while (ret == C_OK && (de = dictNext(di)) != NULL) {
+            uint64_t *clockp = dictGetVal(de);
+            if (clockp == NULL || *clockp == 0) continue;
+            mvccAofRecordAddKey(&r, dictGetKey(de), *clockp);
+            if (r.keys == MVCC_AOF_KEYS_PER_RECORD && mvccAofRioWrite(aof, &r) == C_ERR) ret = C_ERR;
+        }
+        dictReleaseIterator(di);
+    }
+    if (ret == C_OK && mvccAofRioWrite(aof, &r) == C_ERR) ret = C_ERR;
+    mvccAofRecordReset(&r);
+    zfree(r.argv);
+    return ret;
+}
+
+/* The base of an AOF (RDB preamble) is loaded: take its MVCC state, as from an RDB at startup. The origin ID of the
+ * base is used only before this process sets its origin ID (startup). */
+void replicationMMAofBaseLoaded(const rdbSaveInfo *rsi) {
+    if (rsi == NULL || !server.active_replica || !server.multi_master) return;
+    replicationApplyRdbMVCCState(rsi);
+    replicationMMCoverLoad(rsi, 0, 1);
+    replicationApplyRdbRReplaySeen(rsi);
+    if (server.rreplay_boot_seq == 0) replicationApplyRdbOrigin(rsi);
+}
+
+/* An AOF load starts: the MVCC state comes only from the AOF. */
+void replicationMMAofLoadStart(void) {
+    if (!server.active_replica || !server.multi_master) return;
+    replicationApplyRdbMVCCState(NULL);
+    if (mvcc_aof_dirty) dictEmpty(mvcc_aof_dirty, NULL);
+}
+
 static int mvccIsCollection(robj *o) {
     return o != NULL && (o->type == OBJ_HASH || o->type == OBJ_SET || o->type == OBJ_ZSET);
 }
@@ -4893,6 +5197,7 @@ static mvccKeyElems *mvccSyntheticKeyElems(uint64_t ts, const char *tie_break) {
  * For each element, the side with the newer element clock (or reset clock, if the element has no clock) wins.
  * The newer meta clock gives the key TTL. The changes go through local commands, so the AOF gets them. */
 static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long peer_expire, mvccKeyElems *pe, uint64_t peer_ts, const char *peer_tb) {
+    mvccAofMarkKey(dbid, keyobj);
     serverDb *db = createDatabaseIfNeeded(dbid);
     robj *local = dbFind(db, objectGetVal(keyobj));
     int type = peer ? peer->type : (local ? local->type : OBJ_HASH);
@@ -8286,8 +8591,11 @@ void replicationFeedPrimaryWithRReplay(int dictid, robj **argv, int argc) {
     char replay_tie_break[CONFIG_RUN_ID_SIZE + 32];
     snprintf(replay_tie_break, sizeof(replay_tie_break), "%s:%llu", server.mm_origin_id, replay_id);
     mvccStampCommandKeys(payload_cmd, payload_argv, payload_argc, dictid, mvcc_ts, replay_tie_break);
-    if (mvccIsFlushCommand(payload_cmd))
-        mvccApplyFlush(payload_cmd->proc == flushallCommand ? -1 : dictid, mvcc_ts, 0, server.cluster_enabled ? own_slots : NULL);
+    if (mvccIsFlushCommand(payload_cmd)) {
+        int flush_db = payload_cmd->proc == flushallCommand ? -1 : dictid;
+        mvccAofFlush(flush_db, mvcc_ts, 0, server.cluster_enabled ? own_slots : NULL, 0);
+        mvccApplyFlush(flush_db, mvcc_ts, 0, server.cluster_enabled ? own_slots : NULL);
+    }
 
     if (rreplay_batch.active) {
         rreplayBatchAppend(createStringObjectFromLongLong(dictid));
@@ -9727,7 +10035,9 @@ static int rreplayApplyPayload(client *c, struct serverCommand *payload_cmd, rob
         int scoped = server.cluster_enabled && payload_argc == 3 && sdsEncodedObject(payload_argv[1]) &&
                      !strcasecmp(objectGetVal(payload_argv[1]), "MMSLOTS") && sdsEncodedObject(payload_argv[2]) &&
                      mmSlotRangesDecode(objectGetVal(payload_argv[2]), sdslen(objectGetVal(payload_argv[2])), slots) == C_OK;
-        mvccApplyFlush(payload_cmd->proc == flushallCommand ? -1 : (int)dbid, mvcc_ts, 1, scoped ? slots : NULL);
+        int flush_db = payload_cmd->proc == flushallCommand ? -1 : (int)dbid;
+        mvccAofFlush(flush_db, mvcc_ts, 1, scoped ? slots : NULL, 1);
+        mvccApplyFlush(flush_db, mvcc_ts, 1, scoped ? slots : NULL);
         freeOwnedArgvVector(exec_payload_argv, exec_payload_argc);
         return RREPLAY_APPLY_RELAY;
     }
@@ -10960,10 +11270,31 @@ int tryReadBulkPayloadMetadata(connection *conn, char *buf, char *eofmark, char 
     return C_OK;
 }
 
+/* Multi-master: a full sync is a merge that keeps the local data. With the AOF on, the AOF stays on, so the local
+ * writes in it and the writes during the next rewrite stay durable (stopAppendOnly() would write them only to a
+ * temporary file until the rewrite ends). Only an AOF rewrite child stops (copy-on-write), and its rewrite starts
+ * again after the load. A merge with changes also rewrites the AOF, to put the merged keys in it. */
+static int replicationMMAofKeptOnMerge(void) {
+    return server.aof_state == AOF_ON && server.active_replica && server.multi_master;
+}
+
+static void replicationMMAofBeforeMerge(void) {
+    if (server.child_type != CHILD_TYPE_AOF) return;
+    killAppendOnlyChild();
+    server.aof_rewrite_scheduled = 1;
+}
+
+static void replicationMMAofAfterMerge(void) {
+    if (server.mm_merge_changes_last > 0) server.aof_rewrite_scheduled = 1;
+}
+
 void replicaBeforeLoadPrimaryRDB(connection *conn, int use_diskless_load) {
     /* We need to stop any AOF rewriting child before flushing and parsing
      * the RDB; otherwise, we'll create a copy-on-write disaster. */
-    if (server.aof_state != AOF_OFF) stopAppendOnly();
+    if (replicationMMAofKeptOnMerge())
+        replicationMMAofBeforeMerge();
+    else if (server.aof_state != AOF_OFF)
+        stopAppendOnly();
     /* Also try to stop save RDB child before flushing and parsing the RDB:
      * 1. Ensure background save doesn't overwrite synced data after being loaded.
      * 2. Avoid copy-on-write disaster. */
@@ -11074,7 +11405,9 @@ void replicaAfterLoadPrimaryRDB(connection *conn, rdbSaveInfo *rsi, int disk_bas
      * reuse the RDB file received from the primary as the AOF base file
      * directly, avoiding a redundant bgrewriteaof. Otherwise (diskless
      * sync or rdb-preamble disabled), fall back to bgrewriteaof. */
-    if (server.aof_enabled) {
+    if (replicationMMAofKeptOnMerge()) {
+        replicationMMAofAfterMerge();
+    } else if (server.aof_enabled) {
         bool aof_rdb_base_candidate = disk_based_sync && server.aof_use_rdb_preamble && !(server.active_replica && server.multi_master);
         if (!aof_rdb_base_candidate || restartAOFWithSyncRdb() == C_ERR) {
             restartAOFAfterSYNC();

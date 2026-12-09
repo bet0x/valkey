@@ -1,0 +1,32 @@
+{
+    "MVCCAOF": {
+        "summary": "Sets the multi-master MVCC state of keys during an AOF load. Only the AOF load runs it.",
+        "complexity": "O(N) where N is the number of items.",
+        "group": "server",
+        "since": "255.255.255",
+        "arity": -3,
+        "function": "mvccaofCommand",
+        "doc_flags": [
+            "SYSCMD"
+        ],
+        "command_flags": [
+            "NOSCRIPT",
+            "LOADING",
+            "STALE"
+        ],
+        "acl_categories": [
+            "DANGEROUS",
+            "SLOW"
+        ],
+        "reply_schema": {
+            "const": "OK"
+        },
+        "arguments": [
+            {
+                "name": "item",
+                "type": "string",
+                "multiple": true
+            }
+        ]
+    }
+}

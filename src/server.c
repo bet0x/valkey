@@ -8037,7 +8037,9 @@ int checkForSentinelMode(int argc, char **argv, char *exec_name) {
 }
 
 /* Function called at startup to load RDB or AOF file in memory.
- * After an RDB load, the multi-master state in its aux fields is restored (upstreams, runtimes, clocks, dedupe, origin). */
+ * After an RDB load, the multi-master state in its aux fields is restored (upstreams, runtimes, clocks, dedupe, origin).
+ * After an AOF load, the MVCC state comes from the AOF (replicationMMAofBaseLoaded() and MVCCAOF records), and the
+ * upstreams from their state file. */
 void loadDataFromDisk(void) {
     ustime_t start = ustime();
     replicationMMOwnReplidAfterLoad(NULL, 0);
@@ -8046,6 +8048,7 @@ void loadDataFromDisk(void) {
         if (ret == AOF_FAILED || ret == AOF_OPEN_ERR) exit(1);
         if (ret != AOF_NOT_EXIST)
             serverLog(LL_NOTICE, "DB loaded from append only file: %.3f seconds", (float)(ustime() - start) / 1000000);
+        if (server.active_replica && server.multi_master) replicationApplyRdbConfiguredUpstreams(NULL);
     } else {
         rdbSaveInfo rsi = RDB_SAVE_INFO_INIT;
         int rsi_is_valid = 0;
