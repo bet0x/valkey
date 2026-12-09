@@ -292,6 +292,10 @@ Checks (`INFO replication` on a primary):
   number of primaries of the peer cluster that own a slot of this node.
 - `mm_cluster_moved_rejected`, `mm_cluster_moved_frames`: frames for a slot that moved in the peer cluster, sent again
   to the new owner.
+- `mm_cluster_merge`, `mm_cluster_merges`, `mm_cluster_merge_failures`, `mm_cluster_merges_served`: full syncs with merge
+  between clusters. A node merges an RDB of a peer node when the peer lost frames for it (queue overflow, frames without
+  a known owner). The merge takes only the keys of the slots of the node. The session is an rdb-only replica on the peer
+  (as for `valkey-cli --rdb`).
 
 Rules and limits:
 
@@ -299,6 +303,6 @@ Rules and limits:
 2. The clusters can have different slot layouts. A slot that moves (`CLUSTER SETSLOT`, resharding) is found with the
    next map.
 3. Each cluster must list all other clusters (a full mesh). A cluster does not relay the writes of another cluster.
-4. Not done yet: full sync with merge between clusters (a queue overflow is not repaired), a repair after a failover
-   (writes that the old primary did not send are lost on the peer side), clocks that move with a migrated slot,
-   tombstone GC by origin progress (tombstones go by `mvcc-tombstone-max-age` only).
+4. Not done yet: a merge when two clusters that already have data are connected, a repair after a failover (writes
+   that the old primary did not send are lost on the peer side), clocks that move with a migrated slot, tombstone GC by
+   origin progress (tombstones go by `mvcc-tombstone-max-age` only).

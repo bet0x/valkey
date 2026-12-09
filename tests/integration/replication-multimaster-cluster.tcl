@@ -124,6 +124,67 @@ mm_start_two_clusters 3 1 3 1 {tags {"repl external:skip cluster"}} {
         }
     }
 
+    test "MM cluster: REPLCONF mm-repair and mm-merge are refused out of their place" {
+        catch {R 3 REPLCONF mm-repair 127.0.0.1:7000} err
+        assert_match "*valid only on a multi-master peer link*" $err
+        catch {R 0 REPLCONF mm-merge [string repeat a 40]} err
+        assert_match "*valid only on a multi-master primary*" $err
+        catch {R 3 REPLCONF mm-merge abc} err
+        assert_match "*valid only on a multi-master primary*" $err
+    }
+
+    test "MM cluster: a peer node that lost frames (queue overflow) merges an RDB of this node, and its replica gets the data" {
+        R 7 CONFIG SET cluster-replica-no-failover yes
+        R 3 CONFIG SET rreplay-pending-max-entries 10
+        set tag [mm_key_in_slot ov: 100]
+        R 3 SET "{$tag}:del" gone
+        wait_for_condition 100 50 {
+            [R 4 GET "{$tag}:del"] eq "gone"
+        } else {
+            fail "the key did not reach the peer node"
+        }
+        R 4 CONFIG REWRITE
+        R 4 SAVE
+        exec kill -9 [srv -4 pid]
+        wait_for_condition 100 100 {
+            [s -3 active_upstream_runtime_links] == 0
+        } else {
+            fail "the link to the stopped node is still up"
+        }
+        R 3 DEL "{$tag}:del"
+        for {set i 0} {$i < 30} {incr i} {
+            R 3 SET "{$tag}:$i" "ov$i"
+        }
+        assert_match "*replay_fullsync_required=1*" [R 3 INFO replication]
+        restart_server -4 true false
+        wait_for_condition 1000 50 {
+            [mm_cluster_consistent 4 4]
+        } else {
+            fail "cluster B is not ok after the restart"
+        }
+        wait_for_condition 200 100 {
+            [R 4 GET "{$tag}:29"] eq "ov29" && [R 4 GET "{$tag}:0"] eq "ov0" && [R 4 EXISTS "{$tag}:del"] == 0
+        } else {
+            fail "the peer node did not merge the lost frames: [R 4 INFO replication]"
+        }
+        for {set i 0} {$i < 30} {incr i} {
+            assert_equal "ov$i" [R 4 GET "{$tag}:$i"]
+        }
+        assert {[s -4 mm_cluster_merges] >= 1}
+        assert {[s -3 mm_cluster_merges_served] >= 1}
+        wait_for_condition 50 100 {
+            ![string match "*repair_pending=1*" [R 3 INFO replication]] && [s -4 mm_cluster_merge] eq "none"
+        } else {
+            fail "the repair did not complete"
+        }
+        wait_for_condition 200 100 {
+            [s -7 master_link_status] eq "up" && [R 7 DEBUG DIGEST] eq [R 4 DEBUG DIGEST]
+        } else {
+            fail "the replica of the peer node does not have the merged data"
+        }
+        R 3 CONFIG SET rreplay-pending-max-entries 0
+    }
+
     $ca close
     $cb close
 }
@@ -266,6 +327,7 @@ mm_start_two_clusters 3 0 2 0 {tags {"repl external:skip cluster"}} {
 
     test "MM cluster: the queued frames for a peer node stay over a restart (RDB)" {
         set tag [mm_key_in_slot q: 9300]
+        R 4 CONFIG REWRITE
         exec kill -9 [srv -4 pid]
         wait_for_condition 100 100 {
             [s -1 active_upstream_runtime_links] == 1
@@ -294,6 +356,80 @@ mm_start_two_clusters 3 0 2 0 {tags {"repl external:skip cluster"}} {
         for {set i 0} {$i < 20} {incr i} {
             assert_equal "q$i" [R 4 GET "{$tag}:$i"]
         }
+    }
+
+    test "MM cluster: a merge takes only the keys of the slots of the node" {
+        R 1 CONFIG SET rreplay-pending-max-entries 10
+        set tag [mm_key_in_slot fl: 9500]
+        set other [mm_key_in_slot fo: 7000]
+        R 4 CONFIG REWRITE
+        R 4 SAVE
+        exec kill -9 [srv -4 pid]
+        wait_for_condition 100 100 {
+            [s -1 active_upstream_runtime_links] == 1
+        } else {
+            fail "the link to the stopped node is still up"
+        }
+        R 1 SET $other in-b0
+        for {set i 0} {$i < 30} {incr i} {
+            R 1 SET "{$tag}:$i" "fl$i"
+        }
+        restart_server -4 true false
+        wait_for_condition 1000 50 {
+            [mm_cluster_consistent 3 2]
+        } else {
+            fail "cluster B is not ok after the restart"
+        }
+        wait_for_condition 200 100 {
+            [R 4 GET "{$tag}:29"] eq "fl29" && [R 4 GET "{$tag}:0"] eq "fl0" && [s -4 mm_cluster_merge] eq "none"
+        } else {
+            fail "the peer node did not merge the lost frames: [R 4 INFO replication]"
+        }
+        assert_equal in-b0 [R 3 GET $other]
+        assert {[R 1 CLUSTER COUNTKEYSINSLOT 7000] >= 1}
+        for {set slot 5462} {$slot <= 8191} {incr slot} {
+            if {$slot == 6100} continue
+            assert_equal 0 [R 4 CLUSTER COUNTKEYSINSLOT $slot]
+        }
+        R 1 CONFIG SET rreplay-pending-max-entries 0
+    }
+
+    test "MM cluster: frames for a slot without an owner that the cap drops: the new owner merges from this node" {
+        foreach i {3 4} { R $i CONFIG SET cluster-require-full-coverage no }
+        R 2 CONFIG SET multi-master-peers-map-interval 1
+        R 2 CONFIG SET rreplay-pending-max-entries 5
+        set slot 12000
+        R 4 CLUSTER DELSLOTS $slot
+        R 3 CLUSTER DELSLOTS $slot
+        wait_for_condition 100 100 {
+            [string match "*mm_cluster_peer0:*slots=16383,*" [R 2 INFO replication]]
+        } else {
+            fail "the map of the peer cluster still has the slot"
+        }
+        set lost [s -2 mm_cluster_moved_lost]
+        set merges [s -4 mm_cluster_merges]
+        set tag [mm_key_in_slot no: $slot]
+        for {set i 0} {$i < 20} {incr i} {
+            R 2 SET "{$tag}:$i" "no$i"
+        }
+        assert_equal [expr {$lost + 15}] [s -2 mm_cluster_moved_lost]
+        assert_match "*mm_cluster_peer0:*waiting_frames=5,*" [R 2 INFO replication]
+        R 4 CLUSTER ADDSLOTS $slot
+        wait_for_condition 1000 50 {
+            [mm_cluster_consistent 3 2]
+        } else {
+            fail "cluster B did not agree on the owner"
+        }
+        wait_for_condition 200 100 {
+            [R 4 GET "{$tag}:0"] eq "no0" && [R 4 GET "{$tag}:19"] eq "no19" && [s -4 mm_cluster_merges] > $merges
+        } else {
+            fail "the new owner did not merge the lost frames: [R 4 INFO replication]"
+        }
+        for {set i 0} {$i < 20} {incr i} {
+            assert_equal "no$i" [R 4 GET "{$tag}:$i"]
+        }
+        R 2 CONFIG SET rreplay-pending-max-entries 0
+        R 2 CONFIG SET multi-master-peers-map-interval 3600
     }
 
     test "MM cluster: a seed in the same cluster is refused" {

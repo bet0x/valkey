@@ -78,6 +78,12 @@ static int mmClusterFrameMoved(valkeyUpstreamRuntime *runtime, const char *line,
 static void mmClusterForgetRuntime(valkeyUpstreamRuntime *runtime);
 static int mmKeySlot(robj *key);
 static int mmClusterOwnSlots(unsigned char *bits);
+static int mmClusterOwnsSlot(int slot);
+static int mmClusterActive(void);
+static void mmClusterMergeSessionStarted(sds origin, const char *token);
+static void mmClusterMergeConfirmed(sds origin, const char *token);
+static void mmClusterSendMerged(valkeyUpstreamRuntime *runtime);
+static int mmMergeSessionRunsFor(const char *host, int port);
 static sds mmSlotRangesEncode(const unsigned char *bits);
 static int mmSlotRangesDecode(const char *s, size_t len, unsigned char *bits);
 
@@ -606,6 +612,7 @@ static void freeUpstreamRuntimeEntry(valkeyUpstreamRuntime *runtime) {
         runtime->replay_pending_frames = NULL;
     }
     if (runtime->mm_cover_runs) dictRelease(runtime->mm_cover_runs);
+    sdsfree(runtime->merged_token);
     sdsfree(runtime->host);
     zfree(runtime);
 }
@@ -809,6 +816,11 @@ static void queueUpstreamForwardHandshake(client *c) {
         size_t boot_lens[] = {8, 7, strlen(boot)};
         queueUpstreamForwardCommand(c, 3, boot_argv, boot_lens);
     }
+    if (server.cluster_enabled) {
+        const char *origin_argv[] = {"REPLCONF", "mm-origin", "?"};
+        size_t origin_lens[] = {8, 9, 1};
+        queueUpstreamForwardCommand(c, 3, origin_argv, origin_lens);
+    }
 }
 
 /* Return 1 for a bind address that is not the address of one interface (0.0.0.0, ::, *). */
@@ -843,10 +855,15 @@ static int upstreamForwardAdvertisedPort(void) {
     return server.port;
 }
 
-/* Ask the upstream to sync from this node (REPLICAOF <this node>), because frames for it were lost (queue overflow or restart).
- * The request is sent again on each new link until the upstream is an online replica of this node (repair_pending). */
+/* Ask the upstream to sync from this node, because frames for it were lost (queue overflow, restart, or in cluster mode
+ * frames without a known owner):
+ * - standalone: REPLICAOF <this node>. The request is sent again on each new link until the upstream is an online
+ *   replica of this node (repair_pending).
+ * - cluster mode: REPLCONF mm-repair <this node>. The peer merges an RDB of this node in a separate session (008 C6).
+ *   The request is sent again on each new link until the peer confirms a merge from a session that started after the
+ *   request (REPLCONF mm-merged). */
 static void upstreamRuntimeRequestPeerFullResync(valkeyUpstreamRuntime *runtime) {
-    if (runtime == NULL || runtime->link_client == NULL || server.cluster_enabled) return;
+    if (runtime == NULL || runtime->link_client == NULL) return;
     if (!runtime->replay_fullsync_required && !runtime->repair_pending) return;
 
     char host[NET_IP_STR_LEN];
@@ -855,9 +872,18 @@ static void upstreamRuntimeRequestPeerFullResync(valkeyUpstreamRuntime *runtime)
     char portbuf[32];
     ll2string(portbuf, sizeof(portbuf), port);
 
-    const char *argv[] = {"REPLICAOF", host, portbuf};
-    size_t argv_lens[] = {9, strlen(host), strlen(portbuf)};
-    queueUpstreamForwardCommand(runtime->link_client, 3, argv, argv_lens);
+    if (server.cluster_enabled) {
+        sds addr = sdscatfmt(sdsempty(), "%s:%i", host, port);
+        const char *argv[] = {"REPLCONF", "mm-repair", addr};
+        size_t argv_lens[] = {8, 9, sdslen(addr)};
+        queueUpstreamForwardCommand(runtime->link_client, 3, argv, argv_lens);
+        sdsfree(addr);
+        runtime->repair_sent_ms = mstime();
+    } else {
+        const char *argv[] = {"REPLICAOF", host, portbuf};
+        size_t argv_lens[] = {9, strlen(host), strlen(portbuf)};
+        queueUpstreamForwardCommand(runtime->link_client, 3, argv, argv_lens);
+    }
 
     runtime->replay_fullsync_requests++;
     if (!runtime->repair_pending) runtime->repair_requested_at = server.unixtime;
@@ -867,8 +893,9 @@ static void upstreamRuntimeRequestPeerFullResync(valkeyUpstreamRuntime *runtime)
         runtime->replay_dropped_inflight = 0;
         if (runtime->replay_pending_frames) listEmpty(runtime->replay_pending_frames);
     }
-    serverLog(LL_WARNING, "Asked upstream %s:%d to merge from this node (REPLICAOF %s %d): it can miss frames of this node.",
-              runtime->host ? runtime->host : "?", runtime->port, host, port);
+    serverLog(LL_WARNING, "Asked upstream %s:%d to merge from this node (%s %s %d): it can miss frames of this node.",
+              runtime->host ? runtime->host : "?", runtime->port, server.cluster_enabled ? "REPLCONF mm-repair" : "REPLICAOF",
+              host, port);
 }
 
 static void mmDivergenceRepairRequest(valkeyUpstreamRuntime *runtime);
@@ -915,6 +942,14 @@ static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
                                   runtime->host ? runtime->host : "?", runtime->port, line);
                         should_disconnect = 1;
                     }
+                } else if (strstr(line, "mm-origin")) {
+                    serverLog(LL_NOTICE, "Upstream %s:%d did not give its origin ID (REPLCONF mm-origin): %s",
+                              runtime->host ? runtime->host : "?", runtime->port, line);
+                } else if (strstr(line, "mm-merged")) {
+                    serverLog(LL_WARNING, "Upstream %s:%d does not support REPLCONF mm-merged.", runtime->host ? runtime->host : "?", runtime->port);
+                } else if (strstr(line, "mm-repair")) {
+                    serverLog(LL_WARNING, "Upstream %s:%d does not support REPLCONF mm-repair: it cannot merge the frames of this node that it lost.",
+                              runtime->host ? runtime->host : "?", runtime->port);
                 } else if (strstr(line, "mm-cover")) {
                     if (!runtime->mm_cover_unsupported)
                         serverLog(LL_NOTICE, "Upstream %s:%d does not support REPLCONF mm-cover. GC by progress outside a closed mesh stops.",
@@ -1042,6 +1077,7 @@ static void connectConfiguredUpstreamForwardLink(connection *conn) {
     connSetReadHandler(conn, discardUpstreamForwardReplies);
     queueUpstreamForwardHandshake(link_client);
     upstreamRuntimeRequestPeerFullResync(runtime);
+    mmClusterSendMerged(runtime);
     upstreamRuntimeFlushPendingReplayQueue(runtime);
     serverLog(LL_NOTICE, "Connected multi-master peer forwarding link to %s:%d", runtime->host, runtime->port);
 }
@@ -3173,7 +3209,8 @@ typedef struct mmRepairRequest {
     sds origin; /* NULL for a merge that this node needs after a restart (mm_restart_repair). */
     time_t since;
     time_t last_switch;
-    int full; /* 1 if a full sync is necessary also when the peer is already the primary (repair of a divergence). */
+    int full;  /* 1 if a full sync is necessary also when the peer is already the primary (repair of a divergence). */
+    int again; /* Cluster mode: a new request came while a merge session from the peer ran, so one more merge is necessary. */
 } mmRepairRequest;
 
 static list *mm_repair_queue = NULL;
@@ -3197,6 +3234,7 @@ static void mmRepairQueueAdd(const char *host, int port, sds origin, int full) {
         mmRepairRequest *r = listNodeValue(ln);
         if (r->port == port && !strcasecmp(r->host, host)) {
             if (r->origin == NULL && origin != NULL) r->origin = sdsdup(origin);
+            if (mmMergeSessionRunsFor(host, port)) r->again = 1;
             if (full && !r->full) {
                 r->full = 1;
                 r->last_switch = 0;
@@ -3292,6 +3330,8 @@ static void mmRepairRequestAdd(const char *host, int port, sds origin, int full)
               full ? "has a divergence with this node" : "lost frames for this node");
 }
 
+static void mmClusterRepairCron(void);
+
 static void mmDivergenceRepairRequest(valkeyUpstreamRuntime *runtime) {
     if (!server.active_replica || !server.multi_master || runtime->host == NULL || runtime->peer_origin_id == NULL) return;
     mmRepairRequestAdd(runtime->host, runtime->port, runtime->peer_origin_id, 1);
@@ -3310,7 +3350,10 @@ static void mmRepairCron(void) {
         server.mm_restart_repair = 0;
         return;
     }
-    if (server.cluster_enabled) return;
+    if (server.cluster_enabled) {
+        mmClusterRepairCron();
+        return;
+    }
     mmRestartRepairCron();
     if (mm_repair_queue == NULL || listLength(mm_repair_queue) == 0) return;
     listNode *ln = listFirst(mm_repair_queue);
@@ -3751,6 +3794,7 @@ static void mvccMergeTypeConflictsAfterLoad(void) {
  * Return 1 if the caller must add the loaded key (the local key is removed first) with the TTL in *expire, or 0 if it must discard it.
  * A hash, set or sorted set that the local node also has (or has element clocks for) is kept for an element merge after the load. */
 int replicationMVCCMergeLoadedKey(serverDb *db, sds key, robj *val, long long *expire, rdbSaveInfo *rsi) {
+    if (server.cluster_enabled && !mmClusterOwnsSlot(keyHashSlot(key, (int)sdslen(key)))) return 0;
     if (mvccMergeLoadedCollection(db, key, val, *expire)) return 0;
     return mvccMergeLoadedKey(db, key, val, expire, rsi);
 }
@@ -3781,6 +3825,7 @@ static void mvccMergeRdbState(const rdbSaveInfo *rsi) {
         memcpy(&dbid_be, mvcc_key, sizeof(dbid_be));
         uint64_t dbid = ntohu64(dbid_be);
         if (dbid >= (uint64_t)server.dbnum) continue;
+        if (server.cluster_enabled && !mmClusterOwnsSlot(mvccComposedKeySlot(mvcc_key))) continue;
 
         robj *keyobj = createStringObject(mvcc_key + sizeof(uint64_t), sdslen(mvcc_key) - sizeof(uint64_t));
         if (*clockp > mvccGetKeyClock((int)dbid, keyobj)) {
@@ -4645,6 +4690,7 @@ static void mvccLoadRdbElemsAndFlush(const rdbSaveInfo *rsi, int merge) {
                 int newer = 0;
                 for (long slot = first; slot <= last; slot++) {
                     if (ts <= mvccSlotFlushClock((int)d, (int)slot)) continue;
+                    if (merge && server.cluster_enabled && !mmClusterOwnsSlot((int)slot)) continue;
                     bits[slot / 8] |= 1 << (slot % 8);
                     newer = 1;
                 }
@@ -4668,10 +4714,15 @@ static void mvccLoadRdbElemsAndFlush(const rdbSaveInfo *rsi, int merge) {
             unsigned long long ts = strtoull(endp + 1, &endp, 10);
             if (d >= 0 && d < server.dbnum && ts > server.mvcc_db_flush_clock[d]) {
                 if (merge) mvccMergeNoteChange();
-                if (merge)
+                if (merge && server.cluster_enabled) {
+                    unsigned char own[CLUSTER_SLOTS / 8];
+                    mmClusterOwnSlots(own);
+                    mvccApplyFlush((int)d, ts, 1, own);
+                } else if (merge) {
                     mvccApplyFlush((int)d, ts, 1, NULL);
-                else
+                } else {
                     server.mvcc_db_flush_clock[d] = ts;
+                }
             }
             if (*endp != ',') break;
             p = endp + 1;
@@ -4695,6 +4746,7 @@ static void mvccLoadRdbElemsAndFlush(const rdbSaveInfo *rsi, int merge) {
                     mvccTieBreakEqual(e->key.tie_break, mvccGetKeyTieBreak((int)dbid, keyobj));
             decrRefCount(keyobj);
         }
+        if (valid && merge && server.cluster_enabled) valid = mmClusterOwnsSlot(mvccComposedKeySlot(mvcc_key));
         if (valid && merge) {
             robj *keyobj = createStringObject(mvcc_key + sizeof(dbid_be), sdslen(mvcc_key) - sizeof(dbid_be));
             valid = mvccGetKeyElems((int)ntohu64(dbid_be), keyobj, 0) == NULL;
@@ -6707,6 +6759,7 @@ typedef struct mmPeerCluster {
     time_t conn_time;
     time_t last_attempt;
     int refresh;
+    int repair;
     list *moved;
     sds error;
 } mmPeerCluster;
@@ -6721,6 +6774,20 @@ static unsigned long long mm_cluster_moved_lost = 0;
 
 static int mmClusterActive(void) {
     return server.cluster_enabled && server.active_replica && server.multi_master;
+}
+
+/* Frames of this node for a peer cluster were lost (pc NULL: for an unknown peer cluster). When the peer cluster has a
+ * map and no waiting frames, each owner of a slot of this node merges from this node (mmClusterSyncTargets()). */
+static void mmClusterNoteLost(mmPeerCluster *pc, unsigned long count) {
+    mm_cluster_moved_lost += count;
+    if (pc) {
+        pc->repair = 1;
+        return;
+    }
+    listIter li;
+    listNode *ln;
+    listRewind(server.mm_peer_clusters, &li);
+    while ((ln = listNext(&li)) != NULL) ((mmPeerCluster *)listNodeValue(ln))->repair = 1;
 }
 
 static int mmClusterOwnsSlot(int slot) {
@@ -6957,11 +7024,12 @@ static void mmPeerClusterParkFrame(mmPeerCluster *pc, sds frame, unsigned long l
         listDelNode(pc->moved, listFirst(pc->moved));
         dropped++;
     }
-    if (dropped) {
-        mm_cluster_moved_lost += dropped;
-        serverLog(LL_WARNING, "Peer cluster %s:%d: %lu frames without a known owner dropped by rreplay-pending-max-entries.",
-                  pc->seed_host, pc->seed_port, dropped);
-    }
+    if (dropped == 0) return;
+    if (!pc->repair)
+        serverLog(LL_WARNING, "Peer cluster %s:%d: frames without a known owner dropped by rreplay-pending-max-entries. "
+                              "The owners of the slots of this node will merge from this node.",
+                  pc->seed_host, pc->seed_port);
+    mmClusterNoteLost(pc, dropped);
 }
 
 /* Send a frame of this node to the nodes of a peer cluster that own its slots (C4 of 008). A frame with commands for
@@ -7076,7 +7144,7 @@ static int mmClusterFrameMoved(valkeyUpstreamRuntime *runtime, const char *line,
     mmPeerCluster *pc = runtime->mm_cluster;
     if (runtime->replay_dropped_inflight > 0) {
         runtime->replay_dropped_inflight--;
-        mm_cluster_moved_lost++;
+        mmClusterNoteLost(pc, 1);
         serverLog(LL_WARNING, "Node %s:%d does not own slot %lld of frame %lld, and the queue cap dropped the frame.",
                   runtime->host, runtime->port, slot, replay_id);
         return C_OK;
@@ -7089,7 +7157,7 @@ static int mmClusterFrameMoved(valkeyUpstreamRuntime *runtime, const char *line,
     if (pc == NULL) {
         serverLog(LL_WARNING, "Node %s:%d does not own slot %lld of frame %lld, and it is not in a peer cluster now. The frame is dropped.",
                   runtime->host, runtime->port, slot, replay_id);
-        mm_cluster_moved_lost++;
+        mmClusterNoteLost(NULL, 1);
         freeRReplayPendingFrame(entry);
         zfree(ln);
         return C_OK;
@@ -7565,7 +7633,453 @@ static void mmClusterSyncTargets(void) {
     }
 
     listRewind(server.mm_peer_clusters, &li);
-    while ((ln = listNext(&li)) != NULL) mmPeerClusterRouteMoved(listNodeValue(ln));
+    while ((ln = listNext(&li)) != NULL) {
+        mmPeerCluster *pc = listNodeValue(ln);
+        mmPeerClusterRouteMoved(pc);
+        if (!pc->repair || pc->owner == NULL || listLength(pc->moved) > 0) continue;
+        pc->repair = 0;
+        listIter ri;
+        listNode *rn;
+        listRewind(server.upstream_runtime, &ri);
+        while ((rn = listNext(&ri)) != NULL) {
+            valkeyUpstreamRuntime *runtime = listNodeValue(rn);
+            if (runtime->mm_cluster != pc) continue;
+            runtime->repair_requested_at = server.unixtime;
+            runtime->repair_pending = 1;
+            if (upstreamRuntimeLinkIsUp(runtime)) upstreamRuntimeRequestPeerFullResync(runtime);
+        }
+    }
+}
+
+/* ---- Merge sessions (008 C6) ---- */
+
+typedef enum {
+    MM_MERGE_CONNECTING = 0,
+    MM_MERGE_HANDSHAKE,
+    MM_MERGE_WAIT_RDB,
+    MM_MERGE_TRANSFER,
+    MM_MERGE_LOADING
+} mmMergeState;
+
+/* A merge session from a peer node: an rdb-only replica connection (REPLCONF mm-merge, then SYNC) that writes the RDB of
+ * the peer to a temporary file. The cron merges the file into the local data with LWW, with only the keys of the slots
+ * of this node. One session at a time, for the first request of the repair queue. */
+typedef struct mmMergeSession {
+    sds host;
+    int port;
+    sds token;
+    connection *conn;
+    mmMergeState state;
+    int replies;
+    sds rbuf;
+    char *tmpfile;
+    int fd;
+    long long size;
+    long long done;
+    int usemark;
+    char eofmark[RDB_EOF_MARK_SIZE];
+    char lastbytes[RDB_EOF_MARK_SIZE];
+    time_t lastio;
+} mmMergeSession;
+
+static mmMergeSession *mm_merge = NULL;
+static unsigned long long mm_merge_token_seq = 0;
+static unsigned long long mm_cluster_merges = 0;
+static unsigned long long mm_cluster_merge_failures = 0;
+static unsigned long long mm_cluster_merges_served = 0;
+
+static const char *mmMergeStateName(mmMergeState state) {
+    switch (state) {
+    case MM_MERGE_CONNECTING: return "connecting";
+    case MM_MERGE_HANDSHAKE: return "handshake";
+    case MM_MERGE_WAIT_RDB: return "wait_rdb";
+    case MM_MERGE_TRANSFER: return "transfer";
+    case MM_MERGE_LOADING: return "loading";
+    }
+    return "unknown";
+}
+
+static int mmMergeSessionRunsFor(const char *host, int port) {
+    return mm_merge != NULL && mm_merge->port == port && !strcasecmp(mm_merge->host, host);
+}
+
+static void mmMergeSessionFree(void) {
+    mmMergeSession *s = mm_merge;
+    if (s == NULL) return;
+    mm_merge = NULL;
+    if (s->conn) connClose(s->conn);
+    if (s->fd != -1) close(s->fd);
+    if (s->tmpfile) {
+        bg_unlink(s->tmpfile);
+        zfree(s->tmpfile);
+    }
+    sdsfree(s->rbuf);
+    sdsfree(s->token);
+    sdsfree(s->host);
+    zfree(s);
+}
+
+/* The session failed. The request stays in the repair queue: the cron starts a new session later. */
+static void mmMergeSessionFail(const char *err) {
+    if (mm_merge == NULL) return;
+    serverLog(LL_WARNING, "MM merge from peer %s:%d failed (%s): %s", mm_merge->host, mm_merge->port,
+              mmMergeStateName(mm_merge->state), err);
+    mm_cluster_merge_failures++;
+    mmMergeSessionFree();
+}
+
+/* The merge from host:port completed. Remove its request from the repair queue, unless a new request came while the
+ * session ran (again): then the next session starts at once. */
+static void mmMergeSessionDone(const char *host, int port) {
+    if (mm_repair_queue == NULL) return;
+    listIter li;
+    listNode *ln;
+    listRewind(mm_repair_queue, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        mmRepairRequest *r = listNodeValue(ln);
+        if (r->port != port || strcasecmp(r->host, host)) continue;
+        if (r->again) {
+            r->again = 0;
+            r->last_switch = 0;
+            serverLog(LL_NOTICE, "MM merge from peer %s:%d completed. The peer asked for a merge again during the session.", host, port);
+            return;
+        }
+        mmOriginProgress *p = r->origin ? mmOriginProgressLookup(r->origin, 0) : NULL;
+        if (p) p->gap = 0;
+        serverLog(LL_NOTICE, "MM merge from peer %s:%d (origin %s) completed: its lost frames are repaired.", host, port,
+                  r->origin ? r->origin : "-");
+        listDelNode(mm_repair_queue, ln);
+        return;
+    }
+}
+
+/* Write payload bytes to the temporary file. Return 1 when the RDB is complete, 0 if more bytes are necessary, -1 on
+ * error (the session is freed). */
+static int mmMergeSessionPayload(const char *buf, size_t len) {
+    mmMergeSession *s = mm_merge;
+    if (!s->usemark && s->done + (long long)len > s->size) len = (size_t)(s->size - s->done);
+    if (len > 0 && write(s->fd, buf, len) != (ssize_t)len) {
+        mmMergeSessionFail(strerror(errno));
+        return -1;
+    }
+    s->done += len;
+    if (!s->usemark) return s->done == s->size;
+    if (len >= RDB_EOF_MARK_SIZE) {
+        memcpy(s->lastbytes, buf + len - RDB_EOF_MARK_SIZE, RDB_EOF_MARK_SIZE);
+    } else {
+        memmove(s->lastbytes, s->lastbytes + len, RDB_EOF_MARK_SIZE - len);
+        memcpy(s->lastbytes + RDB_EOF_MARK_SIZE - len, buf, len);
+    }
+    if (s->done < RDB_EOF_MARK_SIZE || memcmp(s->lastbytes, s->eofmark, RDB_EOF_MARK_SIZE)) return 0;
+    if (ftruncate(s->fd, s->done - RDB_EOF_MARK_SIZE) == -1) {
+        mmMergeSessionFail(strerror(errno));
+        return -1;
+    }
+    s->done -= RDB_EOF_MARK_SIZE;
+    return 1;
+}
+
+/* One reply line before the RDB: a status reply for AUTH and REPLCONF (then send SYNC: the peer refuses SYNC while a reply
+ * waits in its output buffer), then empty lines (keepalive) and the length of the RDB ("$<length>" or "$EOF:<mark>").
+ * Return C_ERR if the session failed. */
+static int mmMergeSessionLine(const char *line, size_t len) {
+    mmMergeSession *s = mm_merge;
+    if (len > 0 && line[0] == '-') {
+        sds err = sdsnewlen(line + 1, len - 1);
+        mmMergeSessionFail(err);
+        sdsfree(err);
+        return C_ERR;
+    }
+    if (s->replies > 0) {
+        if (len == 0) return C_OK;
+        if (--s->replies > 0) return C_OK;
+        if (connWrite(s->conn, "SYNC\r\n", 6) != 6) {
+            mmMergeSessionFail("cannot send SYNC");
+            return C_ERR;
+        }
+        s->state = MM_MERGE_WAIT_RDB;
+        return C_OK;
+    }
+    if (len == 0) return C_OK;
+    if (line[0] != '$') {
+        mmMergeSessionFail("the reply is not an RDB");
+        return C_ERR;
+    }
+    if (len >= 5 + RDB_EOF_MARK_SIZE && !strncmp(line + 1, "EOF:", 4)) {
+        s->usemark = 1;
+        memcpy(s->eofmark, line + 5, RDB_EOF_MARK_SIZE);
+        memset(s->lastbytes, 0, RDB_EOF_MARK_SIZE);
+        s->size = 0;
+    } else if (!string2ll(line + 1, len - 1, &s->size) || s->size <= 0) {
+        mmMergeSessionFail("the length of the RDB is not valid");
+        return C_ERR;
+    }
+    s->state = MM_MERGE_TRANSFER;
+    serverLog(LL_NOTICE, "MM merge from peer %s:%d: receiving the RDB (%s).", s->host, s->port,
+              s->usemark ? "diskless" : "from disk");
+    return C_OK;
+}
+
+static void mmMergeSessionReadHandler(connection *conn) {
+    UNUSED(conn);
+    mmMergeSession *s = mm_merge;
+    char buf[PROTO_IOBUF_LEN];
+    int nread = connRead(s->conn, buf, sizeof(buf));
+    if (nread <= 0) {
+        if (nread == 0 || connGetState(s->conn) != CONN_STATE_CONNECTED)
+            mmMergeSessionFail(nread == 0 ? "connection closed" : connGetLastError(s->conn));
+        return;
+    }
+    s->lastio = server.unixtime;
+    server.stat_net_repl_input_bytes += nread;
+    int complete = 0;
+    if (s->state == MM_MERGE_TRANSFER) {
+        complete = mmMergeSessionPayload(buf, nread);
+    } else {
+        s->rbuf = sdscatlen(s->rbuf, buf, nread);
+        char *nl;
+        while (s->state != MM_MERGE_TRANSFER && (nl = memchr(s->rbuf, '\n', sdslen(s->rbuf))) != NULL) {
+            size_t consumed = nl - s->rbuf + 1;
+            size_t len = nl - s->rbuf;
+            if (len > 0 && s->rbuf[len - 1] == '\r') len--;
+            if (mmMergeSessionLine(s->rbuf, len) != C_OK) return;
+            sdsrange(s->rbuf, consumed, -1);
+        }
+        if (s->state != MM_MERGE_TRANSFER && sdslen(s->rbuf) > PROTO_INLINE_MAX_SIZE) {
+            mmMergeSessionFail("the reply is too long");
+            return;
+        }
+        if (s->state == MM_MERGE_TRANSFER && sdslen(s->rbuf) > 0) complete = mmMergeSessionPayload(s->rbuf, sdslen(s->rbuf));
+        if (mm_merge) sdsclear(s->rbuf);
+    }
+    if (complete <= 0) return;
+    connClose(s->conn);
+    s->conn = NULL;
+    if (fsync(s->fd) == -1) {
+        mmMergeSessionFail(strerror(errno));
+        return;
+    }
+    close(s->fd);
+    s->fd = -1;
+    s->state = MM_MERGE_LOADING;
+    serverLog(LL_NOTICE, "MM merge from peer %s:%d: received %lld bytes.", s->host, s->port, s->done);
+}
+
+static sds mmRespAppendCommand(sds req, int argc, const char **argv) {
+    req = sdscatfmt(req, "*%i\r\n", argc);
+    for (int i = 0; i < argc; i++) req = sdscatfmt(req, "$%u\r\n%s\r\n", (unsigned int)strlen(argv[i]), argv[i]);
+    return req;
+}
+
+static void mmMergeSessionConnected(connection *conn) {
+    UNUSED(conn);
+    mmMergeSession *s = mm_merge;
+    if (connGetState(s->conn) != CONN_STATE_CONNECTED) {
+        mmMergeSessionFail(connGetLastError(s->conn));
+        return;
+    }
+    sds req = sdsempty();
+    s->replies = 1;
+    if (server.primary_auth) {
+        const char *argv[] = {"AUTH", server.primary_user ? server.primary_user : server.primary_auth, server.primary_auth};
+        if (server.primary_user)
+            req = mmRespAppendCommand(req, 3, argv);
+        else
+            req = mmRespAppendCommand(req, 2, argv);
+        s->replies++;
+    }
+    sds value = sdscatfmt(sdsempty(), "%s:%S", server.mm_origin_id, s->token);
+    const char *replconf[] = {"REPLCONF", "capa", "eof", "mm-merge", value};
+    req = mmRespAppendCommand(req, 5, replconf);
+    sdsfree(value);
+    ssize_t written = connWrite(s->conn, req, sdslen(req));
+    int ok = written == (ssize_t)sdslen(req);
+    sdsfree(req);
+    if (!ok) {
+        mmMergeSessionFail("cannot send the request");
+        return;
+    }
+    s->state = MM_MERGE_HANDSHAKE;
+    s->lastio = server.unixtime;
+    connSetReadHandler(s->conn, mmMergeSessionReadHandler);
+}
+
+static void mmMergeSessionStart(const char *host, int port) {
+    mmMergeSession *s = zcalloc(sizeof(*s));
+    s->host = sdsnew(host);
+    s->port = port;
+    s->fd = -1;
+    s->rbuf = sdsempty();
+    s->lastio = server.unixtime;
+    s->token = sdscatfmt(sdsempty(), "%I-%U", mstime(), ++mm_merge_token_seq);
+    mm_merge = s;
+    char tmpfile[256];
+    snprintf(tmpfile, sizeof(tmpfile), "temp-mm-merge-%d.%lld.rdb", (int)getpid(), mstime());
+    s->fd = open(tmpfile, O_CREAT | O_WRONLY | O_EXCL | O_TRUNC, 0644);
+    if (s->fd == -1) {
+        mmMergeSessionFail(strerror(errno));
+        return;
+    }
+    s->tmpfile = zstrdup(tmpfile);
+    serverLog(LL_NOTICE, "MM merge from peer %s:%d: connecting.", host, port);
+    s->conn = connCreate(connTypeOfReplication());
+    if (s->conn == NULL) {
+        mmMergeSessionFail("cannot create the connection");
+        return;
+    }
+    if (connConnect(s->conn, host, port, server.bind_source_addr, server.repl_mptcp, mmMergeSessionConnected) == C_ERR)
+        mmMergeSessionFail(connGetLastError(s->conn));
+}
+
+/* Return the link to a node of a peer cluster at host:port, or NULL. */
+static valkeyUpstreamRuntime *mmClusterRuntimeAt(const char *host, int port) {
+    listNode *ln = findUpstreamRuntimeNode(host, port);
+    valkeyUpstreamRuntime *runtime = ln ? listNodeValue(ln) : NULL;
+    return runtime && runtime->mm_cluster ? runtime : NULL;
+}
+
+/* Merge the received RDB into the local data (the code of the full sync with merge). If the merge changed the data,
+ * the replicas of this node do a full sync, and the AOF is rewritten. */
+static void mmMergeSessionLoad(void) {
+    mmMergeSession *s = mm_merge;
+    if (isInsideYieldingLongCommand()) return;
+    rdbSaveInfo rsi = RDB_SAVE_INFO_INIT;
+    replicationMMBeforeMerge();
+    serverLog(LL_NOTICE, "MM merge from peer %s:%d: merging the keys of the slots of this node into the local data.", s->host, s->port);
+    int retval = rdbLoad(s->tmpfile, &rsi, RDBFLAGS_REPLICATION | RDBFLAGS_MM_MERGE);
+    if (retval == RDB_OK) {
+        replicationMergeRdbMVCCState(&rsi);
+    } else {
+        serverLog(LL_WARNING, "MM merge from peer %s:%d: the RDB cannot be loaded. The partly merged data stays.", s->host, s->port);
+        mvccMergeDiscardPending();
+    }
+    replicationMMAfterMerge();
+    if (server.mm_merge_changes_last > 0) {
+        server.dirty += server.mm_merge_changes_last;
+        if (server.aof_state == AOF_ON) server.aof_rewrite_scheduled = 1;
+    }
+    rdbFreeSaveInfo(&rsi);
+    if (retval != RDB_OK) {
+        mmMergeSessionFail("the RDB cannot be loaded");
+        return;
+    }
+    sds host = sdsdup(s->host);
+    int port = s->port;
+    valkeyUpstreamRuntime *runtime = mmClusterRuntimeAt(host, port);
+    if (runtime) {
+        sdsfree(runtime->merged_token);
+        runtime->merged_token = sdsdup(s->token);
+        if (upstreamRuntimeLinkIsUp(runtime)) mmClusterSendMerged(runtime);
+    }
+    mmMergeSessionFree();
+    mm_cluster_merges++;
+    mmMergeSessionDone(host, port);
+    sdsfree(host);
+}
+
+/* Cluster mode: do the repair queue with merge sessions, one at a time. A request for a node that is not a link of
+ * this node now is removed: the node does not own a slot of this node. */
+static void mmClusterRepairCron(void) {
+    if (mm_merge) {
+        if (mm_merge->state == MM_MERGE_LOADING)
+            mmMergeSessionLoad();
+        else if (server.unixtime - mm_merge->lastio > server.repl_timeout)
+            mmMergeSessionFail("timeout");
+        return;
+    }
+    if (mm_repair_queue == NULL || listLength(mm_repair_queue) == 0) return;
+    listNode *ln = listFirst(mm_repair_queue);
+    mmRepairRequest *r = listNodeValue(ln);
+    if (mmClusterRuntimeAt(r->host, r->port) == NULL) {
+        mmOriginProgress *p = r->origin ? mmOriginProgressLookup(r->origin, 0) : NULL;
+        if (p) p->gap = 0;
+        serverLog(LL_NOTICE, "Merge from %s:%d removed: it is not a link of this node now.", r->host, r->port);
+        listDelNode(mm_repair_queue, ln);
+        return;
+    }
+    if (server.unixtime - r->since > 60 && listLength(mm_repair_queue) > 1) {
+        r->since = server.unixtime;
+        listRotateHeadToTail(mm_repair_queue);
+        return;
+    }
+    if (r->last_switch != 0 && server.unixtime - r->last_switch < 5) return;
+    r->last_switch = server.unixtime;
+    r->again = 0;
+    mmMergeSessionStart(r->host, r->port);
+}
+
+typedef struct mmMergeServed {
+    sds token;
+    long long ms;
+} mmMergeServed;
+
+static void mmMergeServedFree(mmMergeServed *m) {
+    sdsfree(m->token);
+    zfree(m);
+}
+
+static void mmMergeServedEntryFree(void *entry) {
+    dictEntry *de = entry;
+    sdsfree(dictGetKey(de));
+    mmMergeServedFree(dictGetVal(de));
+    zfree(de);
+}
+
+static dictType mmMergeServedDictType = {
+    .entryGetKey = dictEntryGetKey,
+    .hashFunction = dictSdsCaseHash,
+    .keyCompare = dictSdsKeyCaseCompare,
+    .entryDestructor = mmMergeServedEntryFree,
+};
+
+/* The last merge session of each peer origin that this node served: its token and its start time. */
+static dict *mm_merge_served = NULL;
+
+/* REPLCONF mm-merge <origin>:<token> from a merge session of a peer: keep the token and the start time of the session. */
+static void mmClusterMergeSessionStarted(sds origin, const char *token) {
+    if (mm_merge_served == NULL) mm_merge_served = dictCreate(&mmMergeServedDictType);
+    mmMergeServed *m = zmalloc(sizeof(*m));
+    m->token = sdsnew(token);
+    m->ms = mstime();
+    dictEntry *de = dictFind(mm_merge_served, origin);
+    if (de) {
+        mmMergeServedFree(dictGetVal(de));
+        dictSetVal(mm_merge_served, de, m);
+    } else {
+        dictAdd(mm_merge_served, sdsdup(origin), m);
+    }
+}
+
+/* REPLCONF mm-merged <token> from a peer: it merged an RDB of this node from the session with the token. If that session
+ * started after the last REPLCONF mm-repair to the peer, the repair of the lost frames is done. */
+static void mmClusterMergeConfirmed(sds origin, const char *token) {
+    mm_cluster_merges_served++;
+    dictEntry *de = mm_merge_served ? dictFind(mm_merge_served, origin) : NULL;
+    mmMergeServed *m = de ? dictGetVal(de) : NULL;
+    if (m == NULL || strcmp(m->token, token)) return;
+    listIter li;
+    listNode *ln;
+    listRewind(server.upstream_runtime, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        valkeyUpstreamRuntime *runtime = listNodeValue(ln);
+        if (!runtime->repair_pending || runtime->peer_origin_id == NULL || strcasecmp(runtime->peer_origin_id, origin) ||
+            m->ms < runtime->repair_sent_ms)
+            continue;
+        runtime->repair_pending = 0;
+        serverLog(LL_NOTICE, "Peer %s:%d merged an RDB of this node: the lost frames are repaired.", runtime->host, runtime->port);
+    }
+    dictDelete(mm_merge_served, origin);
+}
+
+/* Confirm a completed merge to the peer that sent the RDB (REPLCONF mm-merged). The confirmation waits for the next link
+ * if the link is down. */
+static void mmClusterSendMerged(valkeyUpstreamRuntime *runtime) {
+    if (runtime->merged_token == NULL || runtime->link_client == NULL) return;
+    const char *argv[] = {"REPLCONF", "mm-merged", runtime->merged_token};
+    size_t argv_lens[] = {8, 9, sdslen(runtime->merged_token)};
+    queueUpstreamForwardCommand(runtime->link_client, 3, argv, argv_lens);
+    sdsfree(runtime->merged_token);
+    runtime->merged_token = NULL;
 }
 
 /* Each second: the peer clusters of multi-master-peers, their slot maps, and the links to the owners of the slots of
@@ -7576,22 +8090,30 @@ static void mmClusterCron(void) {
     if (mm_cluster_peers_dirty) mmClusterSyncPeerList();
     listIter li;
     listNode *ln;
+    if (!mmClusterActive() && mm_merge) mmMergeSessionFail("multi-master is not active on this node now");
     listRewind(server.mm_peer_clusters, &li);
     while ((ln = listNext(&li)) != NULL) {
         mmPeerCluster *pc = listNodeValue(ln);
         if (!mmClusterActive()) {
             mmPeerClusterCloseConn(pc);
             listEmpty(pc->moved);
+            pc->repair = 0;
             continue;
         }
         if (pc->conn && server.unixtime - pc->conn_time > MM_CLUSTER_MAP_TIMEOUT) mmPeerClusterFail(pc, "timeout");
         if (pc->conn || server.unixtime - pc->last_attempt < 1) continue;
         if (pc->owner == NULL || pc->refresh || server.unixtime - pc->map_time >= server.mm_cluster_map_interval) mmPeerClusterStartRefresh(pc);
     }
-    if (mmClusterActive())
-        mmClusterSyncTargets();
-    else if (listLength(server.upstream_runtime))
-        clearUpstreamRuntimeEntries();
+    if (!mmClusterActive()) {
+        if (listLength(server.upstream_runtime)) clearUpstreamRuntimeEntries();
+        return;
+    }
+    mmClusterSyncTargets();
+    listRewind(server.upstream_runtime, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        valkeyUpstreamRuntime *runtime = listNodeValue(ln);
+        if (runtime->replay_fullsync_required && upstreamRuntimeLinkIsUp(runtime)) upstreamRuntimeRequestPeerFullResync(runtime);
+    }
 }
 
 void replicationMMClusterPeersChanged(void) {
@@ -7606,9 +8128,18 @@ sds replicationMMClusterInfo(sds info) {
                         "mm_cluster_map_refreshes:%llu\r\n"
                         "mm_cluster_moved_rejected:%llu\r\n"
                         "mm_cluster_moved_frames:%llu\r\n"
-                        "mm_cluster_moved_lost:%llu\r\n",
+                        "mm_cluster_moved_lost:%llu\r\n"
+                        "mm_cluster_merges:%llu\r\n"
+                        "mm_cluster_merge_failures:%llu\r\n"
+                        "mm_cluster_merges_served:%llu\r\n",
                         server.mm_peer_clusters ? listLength(server.mm_peer_clusters) : 0, server.mm_cluster_map_refreshes,
-                        server.mm_cluster_moved_rejected, server.mm_cluster_moved_frames, mm_cluster_moved_lost);
+                        server.mm_cluster_moved_rejected, server.mm_cluster_moved_frames, mm_cluster_moved_lost, mm_cluster_merges,
+                        mm_cluster_merge_failures, mm_cluster_merges_served);
+    if (mm_merge)
+        info = sdscatprintf(info, "mm_cluster_merge:peer=%s:%d,state=%s,bytes=%lld\r\n", mm_merge->host, mm_merge->port,
+                            mmMergeStateName(mm_merge->state), mm_merge->done);
+    else
+        info = sdscatprintf(info, "mm_cluster_merge:none\r\n");
     if (server.mm_peer_clusters == NULL) return info;
     unsigned long id = 0;
     listIter li;
@@ -8825,6 +9356,51 @@ void replconfCommand(client *c) {
                 return;
             }
             c->repl_data->mm_moved_id = (unsigned long long)moved_id;
+            addReply(c, shared.ok);
+            return;
+        } else if (!strcasecmp(objectGetVal(c->argv[j]), "mm-repair")) {
+            sds addr = objectGetVal(c->argv[j + 1]);
+            char *colon = strrchr(addr, ':');
+            long long port = 0;
+            if (!mmClusterActive() || !clientIsRReplayPeerLink(c) || c->repl_data->replica_uuid == NULL || colon == NULL ||
+                colon == addr || !string2ll(colon + 1, strlen(colon + 1), &port) || port <= 0 || port > 65535) {
+                addReplyError(c, "REPLCONF mm-repair <host>:<port> is valid only on a multi-master peer link in cluster mode");
+                return;
+            }
+            sds host = sdsnewlen(addr, colon - addr);
+            char peer_ip[NET_IP_STR_LEN];
+            if (addressIsWildcard(host) && connAddrPeerName(c->conn, peer_ip, sizeof(peer_ip), NULL) != -1) {
+                sdsfree(host);
+                host = sdsnew(peer_ip);
+            }
+            mmRepairRequestAdd(host, (int)port, c->repl_data->replica_uuid, 0);
+            sdsfree(host);
+            addReply(c, shared.ok);
+            return;
+        } else if (!strcasecmp(objectGetVal(c->argv[j]), "mm-merge")) {
+            sds value = objectGetVal(c->argv[j + 1]);
+            sds origin = sdslen(value) > CONFIG_RUN_ID_SIZE + 1 && value[CONFIG_RUN_ID_SIZE] == ':' ? sdsnewlen(value, CONFIG_RUN_ID_SIZE) : NULL;
+            if (!mmClusterActive() || origin == NULL || !isValidReplicationUUID(origin)) {
+                sdsfree(origin);
+                addReplyError(c, "REPLCONF mm-merge <origin-id>:<token> is valid only on a multi-master primary in cluster mode");
+                return;
+            }
+            mmClusterMergeSessionStarted(origin, value + CONFIG_RUN_ID_SIZE + 1);
+            sdsfree(origin);
+            c->flag.repl_rdbonly = 1;
+        } else if (!strcasecmp(objectGetVal(c->argv[j]), "mm-origin")) {
+            if (!mmClusterActive() || !clientIsRReplayPeerLink(c)) {
+                addReplyError(c, "REPLCONF mm-origin is valid only on a multi-master peer link in cluster mode");
+                return;
+            }
+            addReplyStatusFormat(c, "MMORIGIN %s", server.mm_origin_id);
+            return;
+        } else if (!strcasecmp(objectGetVal(c->argv[j]), "mm-merged")) {
+            if (!mmClusterActive() || !clientIsRReplayPeerLink(c) || c->repl_data->replica_uuid == NULL) {
+                addReplyError(c, "REPLCONF mm-merged is valid only on a multi-master peer link in cluster mode");
+                return;
+            }
+            mmClusterMergeConfirmed(c->repl_data->replica_uuid, objectGetVal(c->argv[j + 1]));
             addReply(c, shared.ok);
             return;
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "mm-digest")) {
@@ -10248,7 +10824,7 @@ static void replicationMMAfterMerge(void) {
     }
     changeReplicationId();
     clearReplicationId2();
-    server.mm_own_replid = 1;
+    if (!server.cluster_enabled) server.mm_own_replid = 1;
     server.mm_merge_replid_changes++;
     unsigned long disconnected = 0;
     listIter li;
