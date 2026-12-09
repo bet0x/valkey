@@ -4672,7 +4672,7 @@ void clusterSlotStatsCommand(client *c);
 void clusterscanCommand(client *c);
 void restoreCommand(client *c);
 void mvccrestoreCommand(client *c);
-void mvccaofCommand(client *c);
+void mvccstateCommand(client *c);
 void migrateCommand(client *c);
 void askingCommand(client *c);
 void readonlyCommand(client *c);

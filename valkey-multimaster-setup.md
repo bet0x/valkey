@@ -258,7 +258,7 @@ valkey-cli -p 6379 CONFIG SET multi-master-no-forward no
    - FUNCTION LOAD, DELETE, FLUSH and RESTORE stay on the node (and go to its plain read replicas). Load the function
      libraries on each node. FCALL and EVAL replicate their effects as commands.
 6. Plain read replicas of an MM node get its data, its expire deletes and its function libraries.
-7. AOF (`appendonly yes`) keeps the MVCC state: the rewrite base has it, and the AOF gets `MVCCAOF` records with the
+7. AOF (`appendonly yes`) keeps the MVCC state: the rewrite base has it, and the AOF gets `MVCCSTATE` records with the
    clocks of the keys that changed. After a restart from the AOF the node keeps its clocks, its origin ID and its
    upstreams, and it does a restart repair (`mm_restart_repair`) with its upstreams. An older Valkey version cannot load
    such an AOF.

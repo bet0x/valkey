@@ -88,8 +88,8 @@ start_server {tags {"repl external:skip"} overrides {save {} appendonly yes appe
         r config set aof-use-rdb-preamble yes
     }
 
-    test {MM AOF: MVCCAOF is refused on a client connection} {
-        assert_error "*only for the AOF load*" {r mvccaof CLOCK 1}
+    test {MM AOF: MVCCSTATE is refused on a client connection} {
+        assert_error "*only for the AOF load*" {r mvccstate CLOCK 1}
     }
 }
 

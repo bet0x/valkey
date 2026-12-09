@@ -8038,7 +8038,7 @@ int checkForSentinelMode(int argc, char **argv, char *exec_name) {
 
 /* Function called at startup to load RDB or AOF file in memory.
  * After an RDB load, the multi-master state in its aux fields is restored (upstreams, runtimes, clocks, dedupe, origin).
- * After an AOF load, the MVCC state comes from the AOF (replicationMMAofBaseLoaded() and MVCCAOF records), and the
+ * After an AOF load, the MVCC state comes from the AOF (replicationMMAofBaseLoaded() and MVCCSTATE records), and the
  * upstreams from their state file. */
 void loadDataFromDisk(void) {
     ustime_t start = ustime();
