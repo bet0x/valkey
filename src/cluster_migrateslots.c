@@ -1260,6 +1260,15 @@ void clusterCleanSlotImportsBeforeLoad(void) {
     clusterCleanupSlotMigrationLog(0);
 }
 
+/* Multi-master: fail all slot migrations before a full sync with merge. The merge changes the data of the slots of
+ * this node, and the snapshot of an export does not have the changes. The merge does not replace the data, so the log
+ * of the slot migrations stays. */
+void clusterFailSlotMigrationsBeforeMerge(void) {
+    if (!server.cluster_enabled || !server.cluster) return;
+    cleanupSlotImportsWithReason("A multi-master merge changed the data");
+    if (clusterIsAnySlotExporting()) clusterFailAllSlotExportsWithMessage("A multi-master merge changed the data");
+}
+
 /* Cleanup all active imports after reloading from disk, if I am a primary. */
 void clusterCleanSlotImportsAfterLoad(void) {
     /* Only primaries should clean up slot imports when loading. Replicas may

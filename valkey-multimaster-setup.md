@@ -262,7 +262,11 @@ valkey-cli -p 6379 CONFIG SET multi-master-no-forward no
    clocks of the keys that changed. After a restart from the AOF the node keeps its clocks, its origin ID and its
    upstreams, and it does a restart repair (`mm_restart_repair`) with its upstreams. An older Valkey version cannot load
    such an AOF.
-8. Treat this guide as an experimental validation setup.
+8. During a pause of the client writes (`CLIENT PAUSE WRITE`, a manual failover, a shutdown that waits for the
+   replicas), a node does not change its data: the frames of its peers wait on their links and apply after the pause.
+   A merge in cluster mode also waits. No write is lost, and the replication offset of the paused node does not change,
+   so a failover can complete while the peers write.
+9. Treat this guide as an experimental validation setup.
 
 ## 10) Multi-master between clusters (cluster mode)
 

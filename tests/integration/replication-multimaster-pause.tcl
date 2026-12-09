@@ -1,0 +1,179 @@
+# Multi-master during a pause of the client writes (CLIENT PAUSE WRITE, a shutdown that waits for the replicas, a
+# failover): the dataset and the replication offset of the paused node do not change. The frames of the peers apply
+# after the pause, and the REPLCONF ACKs of the replicas continue during the pause.
+
+proc mm_pause_setup {a b topo} {
+    set a_addr [list [srv -1 host] [srv -1 port]]
+    set b_addr [list [srv 0 host] [srv 0 port]]
+    foreach n [list $a $b] {
+        $n config set active-replica yes
+        $n config set multi-master yes
+        $n config set replica-read-only no
+        $n config set repl-diskless-sync-delay 0
+    }
+    if {$topo eq "classic"} {
+        $b replicaof {*}$a_addr
+    } else {
+        $b replicaof add {*}$a_addr
+    }
+    wait_for_condition 100 100 {
+        [status $b master_link_status] eq {up}
+    } else {
+        fail "B did not connect to A"
+    }
+    if {$topo eq "mesh"} {
+        $a replicaof add {*}$b_addr
+        wait_for_condition 100 100 {
+            [status $a master_link_status] eq {up}
+        } else {
+            fail "A did not connect to B"
+        }
+    }
+    $b set pause:probe 1
+    wait_for_condition 100 100 {
+        [$a get pause:probe] eq {1}
+    } else {
+        fail "A did not get the writes of B"
+    }
+}
+
+foreach topo {mesh line classic} {
+    start_server {tags {"repl external:skip"} overrides {save {} appendonly yes appendfsync always}} {
+    start_server {overrides {save {}}} {
+        set a [srv -1 client]
+        set b [srv 0 client]
+        mm_pause_setup $a $b $topo
+
+        test "MM pause ($topo): the frames of a peer apply after CLIENT PAUSE WRITE, not during it" {
+            set offset [status $a master_repl_offset]
+            set keys [$a dbsize]
+            $a client pause 3000 write
+            for {set i 1} {$i <= 50} {incr i} {
+                $b set "pause:$topo:$i" $i
+            }
+            after 1000
+            assert_equal $keys [$a dbsize]
+            assert_equal $offset [status $a master_repl_offset]
+            assert_equal PONG [$a ping]
+            $a client unpause
+            wait_for_condition 100 100 {
+                [$a dbsize] == [$b dbsize] && [status $a mm_digest] eq [status $b mm_digest]
+            } else {
+                fail "A did not apply the frames of B after the pause"
+            }
+            assert_equal 50 [$a get "pause:$topo:50"]
+        }
+
+        test "MM pause ($topo): the ACKs of a replica that sends frames continue during the pause" {
+            $a client pause 4000 write
+            for {set i 1} {$i <= 20} {incr i} {
+                $b set "ack:$topo:$i" $i
+            }
+            set offset [status $a master_repl_offset]
+            wait_for_condition 50 100 {
+                [string match "*offset=$offset,*" [status $a slave0]]
+            } else {
+                fail "the replica B did not ACK the offset of A during the pause: [status $a slave0] (offset $offset)"
+            }
+            assert_equal 0 [$a exists "ack:$topo:20"]
+            $a client unpause
+            wait_for_condition 100 100 {
+                [$a get "ack:$topo:20"] eq {20}
+            } else {
+                fail "A did not apply the frames of B after the pause"
+            }
+        }
+    }
+    }
+}
+
+proc mm_pause_raw_frame {s origin id key value} {
+    set argv [list RREPLAY $origin 9 $id [expr {100 + $id}] SET $key $value]
+    set cmd "*[llength $argv]\r\n"
+    foreach a $argv {
+        append cmd "\$[string length $a]\r\n$a\r\n"
+    }
+    puts -nonewline $s $cmd
+    flush $s
+}
+
+start_server {tags {"repl external:skip"} overrides {save {} appendonly yes appendfsync always active-replica yes multi-master yes}} {
+    test "MM pause: a frame on a replica link waits for the end of CLIENT PAUSE WRITE" {
+        set s [attach_to_replication_stream]
+        set origin [string repeat a 40]
+        mm_pause_raw_frame $s $origin 1 raw:before 1
+        wait_for_condition 50 100 {
+            [r get raw:before] eq {1}
+        } else {
+            fail "the frame on the replica link did not apply"
+        }
+        set offset [status r master_repl_offset]
+        r client pause 3000 write
+        mm_pause_raw_frame $s $origin 2 raw:during 2
+        after 500
+        assert_equal 0 [r exists raw:during]
+        assert_equal $offset [status r master_repl_offset]
+        r client unpause
+        wait_for_condition 50 100 {
+            [r get raw:during] eq {2}
+        } else {
+            fail "the frame on the replica link did not apply after the pause"
+        }
+        close $s
+    }
+}
+
+start_server {tags {"repl external:skip"} overrides {save {}}} {
+start_server {overrides {save {}}} {
+start_server {overrides {save {}}} {
+    set a [srv -2 client]
+    set b [srv -1 client]
+    set c [srv 0 client]
+    set addrs [list [list [srv -2 host] [srv -2 port]] [list [srv -1 host] [srv -1 port]] [list [srv 0 host] [srv 0 port]]]
+    set nodes [list $a $b $c]
+    foreach n $nodes {
+        $n config set active-replica yes
+        $n config set multi-master yes
+        $n config set replica-read-only no
+        $n config set repl-diskless-sync-delay 0
+    }
+    foreach n $nodes self $addrs {
+        foreach addr $addrs {
+            if {$addr ne $self} { $n replicaof add {*}$addr }
+        }
+    }
+    foreach n $nodes {
+        wait_for_condition 100 100 {
+            [status $n master_link_status] eq {up}
+        } else {
+            fail "the mesh did not connect"
+        }
+    }
+
+    test "MM pause: the replication offset of a paused node does not change while its peers write" {
+        $b set cover:probe 1
+        wait_for_condition 100 100 {
+            [$a get cover:probe] eq {1} && [$c get cover:probe] eq {1}
+        } else {
+            fail "the mesh did not converge"
+        }
+        $a client pause 5000 write
+        set offset [status $a master_repl_offset]
+        for {set i 1} {$i <= 30} {incr i} {
+            $b set "cover:b:$i" $i
+            $c set "cover:c:$i" $i
+            after 100
+        }
+        assert_equal $offset [status $a master_repl_offset]
+        assert_equal 0 [$a exists cover:b:30]
+        $a client unpause
+        wait_for_condition 100 100 {
+            [$a dbsize] == [$b dbsize] && [$a dbsize] == [$c dbsize] &&
+            [status $a mm_digest] eq [status $b mm_digest] && [status $a mm_digest] eq [status $c mm_digest]
+        } else {
+            fail "the mesh did not converge after the pause"
+        }
+    }
+}
+}
+}

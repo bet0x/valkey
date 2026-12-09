@@ -2887,9 +2887,11 @@ static sds mmCoverStreamClaim(void) {
 }
 
 /* Put the stream claim into the replication stream (REPLCONF mm-cover), if it changed. The replicas process it after
- * all frames that this node put into the stream before it. */
+ * all frames that this node put into the stream before it. Not during a pause of the replication (a failover, a
+ * shutdown that waits for the replicas): the replication offset must not change. */
 static void mmCoverSendStreamClaim(void) {
     if (!mmCoverCanClaim() || server.multi_master_no_forward || listLength(server.replicas) == 0) return;
+    if (isPausedActions(PAUSE_ACTION_REPLICA)) return;
     mmCoverEnsureToken();
     if (mm_cover.stream_broken) {
         mmCoverRaiseAll(0);
@@ -5159,9 +5161,10 @@ void replicationMMSlotExportFeed(void) {
 
 /* A primary drops the MVCC state of each slot that another node owns and that it does not import: the source after an
  * atomic slot migration, the target after a failed import, a node whose slot was given to another node. The DROP goes
- * to the AOF and to the replicas. A slot without an owner keeps its state. */
+ * to the AOF and to the replicas. A slot without an owner keeps its state. Not during a pause of the replication
+ * (a manual failover): the dataset of a paused primary must not change. */
 static void mvccSlotStateCron(void) {
-    if (!server.cluster_enabled || server.loading) return;
+    if (!server.cluster_enabled || server.loading || isPausedActions(PAUSE_ACTION_REPLICA)) return;
     unsigned char drop[CLUSTER_SLOTS / 8];
     memset(drop, 0, sizeof(drop));
     int count = 0;
@@ -7540,6 +7543,21 @@ static void mmClusterFirstContact(void) {
     }
 }
 
+/* Return 1 if the command of the client, or a command in its transaction for EXEC, applies multi-master changes that
+ * go to the replicas of this node: RREPLAY and MVCCSTATE. These commands have no WRITE flag. processCommand() uses this
+ * to postpone them during a pause of the client writes (a manual failover, a shutdown that waits for the replicas,
+ * CLIENT PAUSE WRITE), the same as a write: the dataset of a paused node must not change. */
+int replicationMMCommandPausesWithWrites(client *c) {
+    if (!server.active_replica || c->cmd == NULL) return 0;
+    if (c->cmd->proc == rreplayCommand || c->cmd->proc == mvccstateCommand) return 1;
+    if (c->mstate == NULL || c->cmd->proc != execCommand) return 0;
+    for (int j = 0; j < c->mstate->count; j++) {
+        struct serverCommand *cmd = c->mstate->commands[j].cmd;
+        if (cmd->proc == rreplayCommand || cmd->proc == mvccstateCommand) return 1;
+    }
+    return 0;
+}
+
 /* Multi-master in cluster mode refuses the legacy slot migration (CLUSTER SETSLOT <slot> MIGRATING|IMPORTING). It is
  * not atomic: the peer clusters send the frames of a slot to the source while its keys are on the target, and the
  * tombstones of the slot have no point to move. The atomic slot migration (CLUSTER MIGRATESLOTS) moves the MVCC state
@@ -8713,10 +8731,11 @@ static valkeyUpstreamRuntime *mmClusterRuntimeAt(const char *host, int port) {
 }
 
 /* Merge the received RDB into the local data (the code of the full sync with merge). If the merge changed the data,
- * the replicas of this node do a full sync, and the AOF is rewritten. */
+ * the replicas of this node do a full sync, and the AOF is rewritten. Not during a pause of the replication (a manual
+ * failover): the merge waits, so the replicas stay connected and the failover can complete. */
 static void mmMergeSessionLoad(void) {
     mmMergeSession *s = mm_merge;
-    if (isInsideYieldingLongCommand()) return;
+    if (isInsideYieldingLongCommand() || isPausedActions(PAUSE_ACTION_REPLICA)) return;
     rdbSaveInfo rsi = RDB_SAVE_INFO_INIT;
     replicationMMBeforeMerge();
     serverLog(LL_NOTICE, "MM merge from peer %s:%d: merging the keys of the slots of this node into the local data.", s->host, s->port);

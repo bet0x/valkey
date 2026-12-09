@@ -1,6 +1,13 @@
 # Multi-master between two clusters (multi-master-peers). See val-specs/specs/008-cluster-mode.md.
 
 # Return 1 if the cluster client gets value<i> for each key <prefix><i>, i < count.
+proc mm_slot_owner_port {idx slot} {
+    foreach r [R $idx CLUSTER SLOTS] {
+        if {$slot >= [lindex $r 0] && $slot <= [lindex $r 1]} { return [lindex $r 2 1] }
+    }
+    return ""
+}
+
 proc mm_cluster_has_keys {cluster prefix value count} {
     for {set i 0} {$i < $count} {incr i} {
         if {[$cluster get "$prefix$i"] ne "$value$i"} { return 0 }
@@ -121,6 +128,126 @@ mm_start_two_clusters 3 1 3 1 {tags {"repl external:skip cluster"}} {
             [mm_cluster_has_keys $cb f: vf 100]
         } else {
             fail "the writes after the failover did not reach the peer cluster"
+        }
+    }
+
+    test "MM cluster: a manual failover while the peer cluster writes into the slots of the shard" {
+        set tag ""
+        for {set t 0} {$t < 1000} {incr t} {
+            set slot [R 4 CLUSTER KEYSLOT "fo$t"]
+            if {$slot < 5000} { set tag "fo$t"; break }
+        }
+        set n 0
+        foreach {new old} {0 3 3 0} {
+            R $new CLUSTER FAILOVER
+            set start $n
+            while {[lindex [R $new ROLE] 0] ne "master" || $n - $start < 2000} {
+                R 4 SET "{$tag}:$n" $n
+                incr n
+                if {$n - $start > 200000} { fail "the failover to $new did not complete" }
+            }
+            assert_equal slave [lindex [R $old ROLE] 0]
+            wait_for_condition 100 100 {
+                [s -$new multi_master] == 1 && [s -$old multi_master] == 0 && [mm_cluster_peers_ready $new 1]
+            } else {
+                fail "the new primary $new is not active"
+            }
+        }
+        wait_for_condition 200 100 {
+            [R 3 GET "{$tag}:[expr {$n - 1}]"] eq [expr {$n - 1}] && [R 3 DEBUG DIGEST] eq [R 4 DEBUG DIGEST] &&
+            [R 0 DEBUG DIGEST] eq [R 3 DEBUG DIGEST]
+        } else {
+            fail "the shard pair has different data after the failovers"
+        }
+        for {set i 0} {$i < $n} {incr i 997} {
+            assert_equal $i [R 3 GET "{$tag}:$i"]
+        }
+    }
+
+    test "MM cluster: the frames of the peer cluster wait while a primary is paused (CLIENT PAUSE WRITE)" {
+        set tag ""
+        for {set t 0} {$t < 1000} {incr t} {
+            if {[R 4 CLUSTER KEYSLOT "pz$t"] < 5000} { set tag "pz$t"; break }
+        }
+        set offset [s -3 master_repl_offset]
+        set clocks [s -3 mvcc_key_clock_entries]
+        R 3 CLIENT PAUSE 5000 WRITE
+        for {set i 0} {$i < 200} {incr i} {
+            R 4 SET "{$tag}:$i" $i
+        }
+        after 1000
+        assert_equal 0 [R 3 EXISTS "{$tag}:199"]
+        assert_equal $offset [s -3 master_repl_offset]
+        assert_equal $clocks [s -3 mvcc_key_clock_entries]
+        R 3 CLIENT UNPAUSE
+        wait_for_condition 100 100 {
+            [R 3 GET "{$tag}:199"] eq "199" && [R 3 DEBUG DIGEST] eq [R 4 DEBUG DIGEST] &&
+            [R 0 DEBUG DIGEST] eq [R 3 DEBUG DIGEST]
+        } else {
+            fail "the frames did not apply after the pause"
+        }
+    }
+
+    test "MM cluster: a paused primary drops the MVCC state of a slot that it lost after the pause" {
+        set id1 [R 1 CLUSTER MYID]
+        set id3 [R 3 CLUSTER MYID]
+        set slot 100
+        while {[R 3 CLUSTER COUNTKEYSINSLOT $slot] != 0} { incr slot }
+        set key [mm_key_in_slot gone: $slot]
+        R 3 SET $key v
+        R 3 DEL $key
+        set clocks [s -3 mvcc_key_clock_entries]
+        R 3 CLIENT PAUSE 10000 WRITE
+        R 1 CLUSTER SETSLOT $slot NODE $id1
+        R 1 CLUSTER BUMPEPOCH
+        wait_for_condition 100 50 {
+            [mm_slot_owner_port 3 $slot] == [srv -1 port]
+        } else {
+            fail "the paused node did not see the new owner of the slot"
+        }
+        after 1000
+        assert_equal $clocks [s -3 mvcc_key_clock_entries]
+        R 3 CLIENT UNPAUSE
+        wait_for_condition 100 100 {
+            [s -3 mvcc_key_clock_entries] == $clocks - 1
+        } else {
+            fail "the node did not drop the MVCC state of the slot after the pause"
+        }
+        verify_log_message -3 "*dropping the MVCC state of 1 slots that another node owns*" 0
+        R 3 CLUSTER SETSLOT $slot NODE $id3
+        R 3 CLUSTER BUMPEPOCH
+        wait_for_condition 100 50 {
+            [mm_slot_owner_port 1 $slot] == [srv -3 port] && [mm_slot_owner_port 3 $slot] == [srv -3 port]
+        } else {
+            fail "the slot did not go back to its owner"
+        }
+    }
+
+    test "MM cluster: a merge waits while the primary is paused" {
+        R 7 CONFIG SET cluster-replica-no-failover yes
+        set merges [s -3 mm_cluster_merges]
+        R 3 CLIENT PAUSE 20000 WRITE
+        R 4 CONFIG REWRITE
+        exec kill -9 [srv -4 pid]
+        restart_server -4 true false
+        wait_for_condition 200 100 {
+            [string match "*state=loading*" [s -3 mm_cluster_merge]] || [s -3 mm_cluster_merges] > $merges
+        } else {
+            fail "the paused node did not start a merge from the restarted peer node: [s -3 mm_cluster_merge]"
+        }
+        after 1000
+        assert_equal $merges [s -3 mm_cluster_merges]
+        assert_match "*state=loading*" [s -3 mm_cluster_merge]
+        R 3 CLIENT UNPAUSE
+        wait_for_condition 200 100 {
+            [s -3 mm_cluster_merges] > $merges && [s -3 mm_cluster_merge] eq "none"
+        } else {
+            fail "the merge did not complete after the pause"
+        }
+        wait_for_condition 200 100 {
+            [s -3 mm_restart_repair] == 0 && [s -4 mm_restart_repair] == 0 && [R 3 DEBUG DIGEST] eq [R 4 DEBUG DIGEST]
+        } else {
+            fail "the shard pair has different data after the merge"
         }
     }
 
@@ -606,13 +733,6 @@ proc mm_tag_on {idx {skip {}}} {
     fail "no hash tag on node $idx"
 }
 
-proc mm_slot_owner_port {idx slot} {
-    foreach r [R $idx CLUSTER SLOTS] {
-        if {$slot >= [lindex $r 0] && $slot <= [lindex $r 1]} { return [lindex $r 2 1] }
-    }
-    return ""
-}
-
 proc mm_migration_field {idx slot field} {
     foreach m [R $idx CLUSTER GETSLOTMIGRATIONS] {
         foreach range [dict get $m slot_ranges] {
@@ -842,14 +962,25 @@ mm_start_two_clusters 2 2 2 0 {tags {"repl external:skip cluster"}} {
             fail "the source did not merge from the restarted peer node"
         }
         mm_wait_migration_state 0 $slot failed
-        assert_match "*merge*" [mm_migration_field 0 $slot message]
         R 0 DEBUG SLOTMIGRATION PREVENT-PAUSE 0
         wait_for_condition 200 100 {
             [R 0 CLUSTER COUNTKEYSINSLOT $slot] == 21 && [R 1 CLUSTER COUNTKEYSINSLOT $slot] == 0 &&
-            [s -4 mm_restart_repair] == 0 && [mm_clusters_converged]
+            [s -4 mm_restart_repair] == 0 && [s 0 mm_cluster_merge] eq "none" && [mm_clusters_converged]
         } else {
             fail "the clusters did not converge after the failed migration"
         }
+        assert_equal failed [mm_migration_state 0 $slot]
+        assert_equal "A multi-master merge changed the data" [mm_migration_field 0 $slot message]
+        set merges [s 0 mm_cluster_merges]
+        exec kill -9 [srv -4 pid]
+        restart_server -4 true false
+        wait_for_condition 200 100 {
+            [s 0 mm_cluster_merges] > $merges && [s 0 mm_cluster_merge] eq "none" && [s -4 mm_restart_repair] == 0
+        } else {
+            fail "the source did not merge again from the restarted peer node"
+        }
+        assert_equal failed [mm_migration_state 0 $slot]
+        assert_equal "A multi-master merge changed the data" [mm_migration_field 0 $slot message]
     }
 
     $ca close

@@ -4677,6 +4677,7 @@ void mvccstateCommand(client *c);
 void replicationMMSlotExportFeed(void);
 int replicationMMSlotSnapshot(rio *aof, list *slot_ranges);
 int replicationMMRefuseSetSlot(client *c);
+int replicationMMCommandPausesWithWrites(client *c);
 unsigned long replicationMVCCSlotFlushClockCount(void);
 extern dictType mvccKeyClockDictType;
 void migrateCommand(client *c);
