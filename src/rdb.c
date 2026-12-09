@@ -1542,6 +1542,8 @@ void rdbFreeSaveInfo(rdbSaveInfo *rsi) {
     }
     sdsfree(rsi->mvcc_flush_aux);
     rsi->mvcc_flush_aux = NULL;
+    sdsfree(rsi->mvcc_slot_flush_aux);
+    rsi->mvcc_slot_flush_aux = NULL;
     sdsfree(rsi->mm_applied_aux);
     rsi->mm_applied_aux = NULL;
     sdsfree(rsi->mm_cover_aux);
@@ -4497,6 +4499,11 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
                 if (rsi) {
                     sdsfree(rsi->mvcc_flush_aux);
                     rsi->mvcc_flush_aux = sdsdup(objectGetVal(auxval));
+                }
+            } else if (!strcasecmp(objectGetVal(auxkey), "mvcc-slot-flush")) {
+                if (rsi) {
+                    sdsfree(rsi->mvcc_slot_flush_aux);
+                    rsi->mvcc_slot_flush_aux = sdsdup(objectGetVal(auxval));
                 }
             } else if (!strncasecmp(objectGetVal(auxkey), "mvcc-elems-", 11)) {
                 if (rsi) {

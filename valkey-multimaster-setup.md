@@ -18,7 +18,8 @@ Implemented behavior in this branch includes:
    `mm-divergence-repair`).
 7. Runtime observability and replay counters in `INFO replication`.
 
-Standalone mode only. Cluster mode is not supported.
+Standalone mode, and multi-master between two or more clusters (section 10). Phase 1 of cluster mode only: see the
+limits in section 10.
 
 ## 2) Build is required
 
@@ -258,3 +259,46 @@ valkey-cli -p 6379 CONFIG SET multi-master-no-forward no
      libraries on each node. FCALL and EVAL replicate their effects as commands.
 6. Plain read replicas of an MM node get its data, its expire deletes and its function libraries.
 7. Treat this guide as an experimental validation setup.
+
+## 10) Multi-master between clusters (cluster mode)
+
+Each cluster accepts writes for all its slots. Each primary sends its writes, in each other cluster, to the primary
+that owns the slot of the key. Design: `val-specs/specs/008-cluster-mode.md`.
+
+Config of each node of each cluster (primaries and replicas):
+
+```
+cluster-enabled yes
+active-replica yes
+multi-master yes
+# One node of each other cluster. The node reads the slot map of that cluster with CLUSTER SLOTS.
+multi-master-peers "10.0.1.10:7000"
+# Seconds between two reads of the slot map of a peer cluster. A -MMMOVED reply also starts a read.
+multi-master-peers-map-interval 10
+```
+
+Set it on a running cluster:
+
+```bash
+valkey-cli --cluster call 10.0.0.10:7000 CONFIG SET multi-master-peers "10.0.1.10:7000"
+valkey-cli --cluster call 10.0.1.10:7000 CONFIG SET multi-master-peers "10.0.0.10:7000"
+```
+
+Checks (`INFO replication` on a primary):
+
+- `multi_master:1` on each primary, `multi_master:0` on each replica. A replica is a plain replica of its primary.
+  After a failover, the new primary starts its links to the other cluster.
+- `mm_cluster_peer0:seed=...,state=ok,primaries=3,slots=16384,links=1,waiting_frames=0,map_age=...`: `links` is the
+  number of primaries of the peer cluster that own a slot of this node.
+- `mm_cluster_moved_rejected`, `mm_cluster_moved_frames`: frames for a slot that moved in the peer cluster, sent again
+  to the new owner.
+
+Rules and limits:
+
+1. A FLUSHDB or FLUSHALL removes only the keys of the slots of the node, also in the peer clusters.
+2. The clusters can have different slot layouts. A slot that moves (`CLUSTER SETSLOT`, resharding) is found with the
+   next map.
+3. Each cluster must list all other clusters (a full mesh). A cluster does not relay the writes of another cluster.
+4. Not done yet: full sync with merge between clusters (a queue overflow is not repaired), a repair after a failover
+   (writes that the old primary did not send are lost on the peer side), clocks that move with a migrated slot,
+   tombstone GC by origin progress (tombstones go by `mvcc-tombstone-max-age` only).

@@ -672,14 +672,19 @@ void loadServerConfigFromString(sds config) {
         err = "replicaof directive not allowed in cluster mode";
         goto loaderr;
     }
-    if (server.multi_master && !server.active_replica) {
+    if (server.multi_master_config && !server.active_replica) {
         err = "multi-master requires active-replica yes";
         goto loaderr;
     }
-    if (server.multi_master_no_forward && !server.multi_master) {
+    if (server.multi_master_no_forward && !server.multi_master_config) {
         err = "multi-master-no-forward requires multi-master yes";
         goto loaderr;
     }
+    if (server.mm_cluster_peers && !server.cluster_enabled) {
+        err = "multi-master-peers requires cluster-enabled yes";
+        goto loaderr;
+    }
+    server.multi_master = server.multi_master_config && !server.cluster_enabled;
     if (server.forkless_policy != FORKLESS_POLICY_REQUIRE_FORK && !server.forkless_infrastructure_enabled) {
         err = "'forkless-policy prefer-forkless' can only be selected when the server was started with "
               "'forkless-infrastructure-enabled yes'";
@@ -2693,15 +2698,41 @@ static int isValidMptcp(int val, const char **err) {
 /* With multi-master on, the replication ID of the node must be its own ID. */
 static int updateMultiMaster(const char **err) {
     UNUSED(err);
-    replicationMMOwnReplidConfigChanged();
+    replicationMMUpdateActive();
     return 1;
+}
+
+static int updateMultiMasterPeers(const char **err) {
+    UNUSED(err);
+    replicationMMClusterPeersChanged();
+    return 1;
+}
+
+/* multi-master-peers: "<host>:<port> ...", one node of each peer cluster. An IPv6 address is "[<address>]:<port>". */
+static int isValidMultiMasterPeers(char *val, const char **err) {
+    if (val == NULL || val[0] == '\0') return 1;
+    if (!reading_config_file && !server.cluster_enabled) {
+        *err = "multi-master-peers requires cluster-enabled yes";
+        return 0;
+    }
+    int count = 0;
+    sds *parts = sdssplitargs(val, &count);
+    int ok = parts != NULL && count > 0;
+    for (int i = 0; ok && i < count; i++) {
+        char *colon = strrchr(parts[i], ':');
+        long long port = 0;
+        if (colon == NULL || colon == parts[i] || !string2ll(colon + 1, strlen(colon + 1), &port) || port <= 0 || port > 65535) ok = 0;
+    }
+    if (parts) sdsfreesplitres(parts, count);
+    if (!ok) *err = "multi-master-peers must be a list of <host>:<port>";
+    return ok;
 }
 
 /* The checks between active-replica, multi-master and multi-master-no-forward do not run while the config file is read,
  * because CONFIG REWRITE can write them in any order. loadServerConfigFromString() checks them after the last line. */
 static int isValidActiveReplicaConfig(int val, const char **err) {
     if (reading_config_file) return 1;
-    if (!val && server.multi_master) {
+    if (!val && server.multi_master_config) {
         *err = "active-replica cannot be disabled while multi-master is enabled";
         return 0;
     }
@@ -2738,7 +2769,7 @@ static int isValidMultiMasterOriginId(char *val, const char **err) {
 
 static int isValidMultiMasterNoForwardConfig(int val, const char **err) {
     if (reading_config_file) return 1;
-    if (val && !server.multi_master) {
+    if (val && !server.multi_master_config) {
         *err = "multi-master-no-forward requires multi-master yes";
         return 0;
     }
@@ -3561,7 +3592,9 @@ standardConfig static_configs[] = {
     createBoolConfig("replica-read-only", "slave-read-only", DEBUG_CONFIG | MODIFIABLE_CONFIG, server.repl_replica_ro, 1, NULL, NULL),
     createBoolConfig("replica-ignore-maxmemory", "slave-ignore-maxmemory", MODIFIABLE_CONFIG, server.repl_replica_ignore_maxmemory, 1, NULL, NULL),
     createBoolConfig("active-replica", NULL, MODIFIABLE_CONFIG, server.active_replica, 0, isValidActiveReplicaConfig, NULL),
-    createBoolConfig("multi-master", NULL, MODIFIABLE_CONFIG, server.multi_master, 0, isValidMultiMasterConfig, updateMultiMaster),
+    createBoolConfig("multi-master", NULL, MODIFIABLE_CONFIG, server.multi_master_config, 0, isValidMultiMasterConfig, updateMultiMaster),
+    createStringConfig("multi-master-peers", NULL, MODIFIABLE_CONFIG, EMPTY_STRING_IS_NULL, server.mm_cluster_peers, NULL, isValidMultiMasterPeers, updateMultiMasterPeers),
+    createIntConfig("multi-master-peers-map-interval", NULL, MODIFIABLE_CONFIG, 1, 3600, server.mm_cluster_map_interval, 10, INTEGER_CONFIG, NULL, NULL),
     createBoolConfig("mm-divergence-repair", NULL, MODIFIABLE_CONFIG, server.mm_divergence_repair, 0, NULL, NULL),
     createBoolConfig("multi-master-no-forward", NULL, MODIFIABLE_CONFIG, server.multi_master_no_forward, 0, isValidMultiMasterNoForwardConfig, NULL),
     createBoolConfig("jemalloc-bg-thread", NULL, MODIFIABLE_CONFIG, server.jemalloc_bg_thread, 1, NULL, updateJemallocBgThread),

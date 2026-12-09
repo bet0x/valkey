@@ -2528,6 +2528,10 @@ void initServerConfig(void) {
     /* Replication related */
     server.active_replica = 0;
     server.multi_master = 0;
+    server.multi_master_config = 0;
+    server.mm_cluster_peers = NULL;
+    server.mm_peer_clusters = listCreate();
+    server.mvcc_slot_flush_clock = NULL;
     server.multi_master_no_forward = 0;
     server.rreplay_seen = NULL;
     server.rreplay_seen_order = NULL;
@@ -7240,6 +7244,7 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
         info = replicationMMOriginProgressInfo(info);
         info = replicationMMLinkStateInfo(info);
         info = replicationMMCoverInfo(info);
+        info = replicationMMClusterInfo(info);
 
         list *info_upstreams =
             (server.upstream_runtime && listLength(server.upstream_runtime) > 0) ? server.upstream_runtime : server.upstreams;
@@ -8527,6 +8532,7 @@ __attribute__((weak)) int main(int argc, char **argv) {
     checkTcpBacklogSettings();
     if (server.cluster_enabled) {
         clusterInit();
+        replicationMMUpdateActive();
     }
     if (!server.sentinel_mode) {
         moduleInitModulesSystemLast();

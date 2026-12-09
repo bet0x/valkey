@@ -1,6 +1,7 @@
 # Multi-master test helpers:
 # - a network of TCP proxies for partition tests (all links between the nodes go through the proxies)
 # - a clock skew shim (LD_PRELOAD) for servers with a wall clock that is ahead or behind
+# - two clusters with multi-master between them (multi-master-peers)
 
 # A server socket callback that only closes the link.
 proc mm_net_close_link {chan addr port} {
@@ -182,4 +183,111 @@ proc mm_skew_restore_env {saved} {
             unset -nocomplain ::env($name)
         }
     }
+}
+
+# Return 1 if the n nodes of one cluster from server index first (R index) know each other, have the same slot map
+# and the state ok.
+proc mm_cluster_consistent {first n} {
+    set base [R $first CLUSTER SLOTS]
+    for {set i $first} {$i < $first + $n} {incr i} {
+        if {[CI $i cluster_known_nodes] != $n} { return 0 }
+        if {[CI $i cluster_state] ne "ok"} { return 0 }
+        if {[R $i CLUSTER SLOTS] ne $base} { return 0 }
+    }
+    return 1
+}
+
+# Make one cluster of the servers first .. first+primaries+replicas-1 (R index): the primaries get the slots in equal
+# ranges, and replica k replicates primary k mod primaries.
+proc mm_cluster_setup_one {first primaries replicas} {
+    set n [expr {$primaries + $replicas}]
+    for {set i 0} {$i < $n} {incr i} {
+        R [expr {$first + $i}] CLUSTER SET-CONFIG-EPOCH [expr {$i + 1}]
+        R [expr {$first + $i}] CONFIG SET cluster-announce-human-nodename "R[expr {$first + $i}]"
+    }
+    for {set i 1} {$i < $n} {incr i} {
+        R $first CLUSTER MEET 127.0.0.1 [srv -[expr {$first + $i}] port]
+    }
+    set avg [expr {double(16384) / $primaries}]
+    set start 0
+    for {set j 0} {$j < $primaries} {incr j} {
+        set end [expr {int(ceil(($j + 1) * $avg) - 1)}]
+        R [expr {$first + $j}] CLUSTER ADDSLOTSRANGE $start $end
+        set start [expr {$end + 1}]
+    }
+    wait_for_condition 1000 50 {
+        [mm_cluster_consistent $first $n]
+    } else {
+        fail "the cluster of server $first is not consistent"
+    }
+    for {set k 0} {$k < $replicas} {incr k} {
+        set primary [expr {$first + $k % $primaries}]
+        R [expr {$first + $primaries + $k}] CLUSTER REPLICATE [R $primary CLUSTER MYID]
+    }
+    for {set k 0} {$k < $replicas} {incr k} {
+        set idx [expr {$first + $primaries + $k}]
+        wait_for_condition 1000 50 {
+            [s -$idx master_link_status] eq "up"
+        } else {
+            fail "replica $idx did not sync"
+        }
+    }
+    wait_for_condition 1000 50 {
+        [mm_cluster_consistent $first $n]
+    } else {
+        fail "the cluster of server $first is not consistent"
+    }
+}
+
+# Return 1 if each primary of one cluster has a slot map of each peer cluster, and links to the owners of its slots.
+proc mm_cluster_peers_ready {first primaries} {
+    for {set i $first} {$i < $first + $primaries} {incr i} {
+        set info [R $i INFO replication]
+        if {![regexp {mm_cluster_peer0:[^\r\n]*state=ok} $info]} { return 0 }
+        if {[getInfoProperty $info active_upstream_runtime_links] < 1} { return 0 }
+    }
+    return 1
+}
+
+# Start two clusters with multi-master between them: cluster A on the servers 0 .. pa+ra-1 and cluster B on the servers
+# pa+ra .. pa+ra+pb+rb-1 (R index). Each cluster has its primaries first, then its replicas. Each node has
+# multi-master-peers with the first node of the other cluster. The code runs when all primaries have links to the
+# other cluster. options must not have overrides.
+proc mm_start_two_clusters {pa ra pb rb options code} {
+    set na [expr {$pa + $ra}]
+    set nb [expr {$pb + $rb}]
+    set overrides [list cluster-enabled yes cluster-ping-interval 100 cluster-node-timeout 3000 \
+                       active-replica yes multi-master yes repl-diskless-sync-delay 0]
+    set options [concat [list overrides $overrides] $options]
+    set setup [list mm_two_clusters_setup $pa $ra $pb $rb]
+    set old_singledb $::singledb
+    set ::singledb 1
+    start_multiple_servers [expr {$na + $nb}] $options [list test_fixture "two multi-master clusters" $setup {} $code]
+    set ::singledb $old_singledb
+}
+
+proc mm_two_clusters_setup {pa ra pb rb} {
+    set na [expr {$pa + $ra}]
+    set nb [expr {$pb + $rb}]
+    mm_cluster_setup_one 0 $pa $ra
+    mm_cluster_setup_one $na $pb $rb
+    for {set i 0} {$i < $na} {incr i} {
+        R $i CONFIG SET multi-master-peers "127.0.0.1:[srv -$na port]"
+    }
+    for {set i $na} {$i < $na + $nb} {incr i} {
+        R $i CONFIG SET multi-master-peers "127.0.0.1:[srv 0 port]"
+    }
+    wait_for_condition 200 50 {
+        [mm_cluster_peers_ready 0 $pa] && [mm_cluster_peers_ready $na $pb]
+    } else {
+        fail "the primaries do not have links to the other cluster"
+    }
+}
+
+# Return a key name that starts with prefix and is in the slot.
+proc mm_key_in_slot {prefix slot} {
+    for {set i 0} {$i < 1000000} {incr i} {
+        if {[::valkey_cluster::hash "$prefix$i"] == $slot} { return "$prefix$i" }
+    }
+    error "no key for slot $slot"
 }

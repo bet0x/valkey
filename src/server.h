@@ -1366,6 +1366,7 @@ typedef struct ClientReplicationData {
     int replica_listening_port;          /* As configured with: REPLCONF listening-port */
     char *replica_addr;                  /* Optionally given by REPLCONF ip-address */
     sds replica_uuid;                    /* Optionally given by REPLCONF uuid */
+    unsigned long long mm_moved_id;      /* REPLCONF mm-moved: the next frame with this replay id was moved from another node. */
     int replica_version;                 /* Version on the form 0xMMmmpp. */
     short replica_capa;                  /* Replica capabilities: REPLICA_CAPA_* bitwise OR. */
     _Atomic(int) forkless_pending_close; /* Main thread asks the forkless save to hand this replica
@@ -1752,10 +1753,13 @@ typedef struct valkeyUpstream {
     int port;
 } valkeyUpstream;
 
+struct mmPeerCluster;
+
 typedef struct rreplayPendingFrame {
     unsigned long long replay_id;
     sds frame;
     int sent_once; /* 1 if the frame was sent on the current connection and is awaiting ACK. */
+    int moved;     /* Cluster mode: 1 if the frame was moved from the link of a node that does not own its slot (-MMMOVED). */
 } rreplayPendingFrame;
 
 /* Runtime state holder for configured upstreams. */
@@ -1796,6 +1800,7 @@ typedef struct valkeyUpstreamRuntime {
     int repair_pending;                          /* 1 after a sync request for lost frames, until this upstream is an online replica of this node. */
     time_t repair_requested_at;                  /* Time of the first sync request for lost frames. */
     list *replay_pending_frames;                 /* Pending outbound replay frames awaiting ACK on peer-forward links. */
+    struct mmPeerCluster *mm_cluster;            /* Cluster mode: the peer cluster of this node. NULL if not known yet. */
 } valkeyUpstreamRuntime;
 
 /* This structure can be optionally passed to RDB save/load functions in
@@ -1826,6 +1831,7 @@ typedef struct rdbSaveInfo {
     dict *mvcc_key_clock;                          /* Encoded key clock map loaded from RDB AUX. */
     dict *mvcc_key_tie_break;                      /* Encoded key tie-break map loaded from RDB AUX. */
     sds mvcc_flush_aux;                            /* mvcc-flush AUX value: "<db>:<ts>,...". */
+    sds mvcc_slot_flush_aux;                       /* mvcc-slot-flush AUX value: "<db>:<first-slot>-<last-slot>:<ts>,...". */
     list *mvcc_elems_aux;                          /* mvcc-elems-N AUX values (sds), element clocks of one key each. */
     char mm_origin_id[CONFIG_RUN_ID_SIZE + 1];     /* mm-origin-id AUX value, or an empty string. */
     unsigned long long rreplay_seq;                /* mm-replay-seq AUX value. */
@@ -2417,7 +2423,15 @@ struct valkeyServer {
                                                  * (serving replica clients and repl backlog) */
     /* Replication (replica) */
     int active_replica;                                          /* If enabled, this node may accept writes while being a replica. */
-    int multi_master;                                            /* If enabled, allow more than one upstream and LWW replay. */
+    int multi_master_config;                                     /* The multi-master config. */
+    int multi_master;                                            /* Multi-master is active: multi_master_config, and in cluster mode only on a primary. */
+    char *mm_cluster_peers;                                      /* multi-master-peers config: "<host>:<port> ...", one node of each peer cluster. */
+    list *mm_peer_clusters;                                      /* Cluster mode: one mmPeerCluster (replication.c) for each peer cluster. */
+    int mm_cluster_map_interval;                                 /* multi-master-peers-map-interval: seconds between two reads of the slot map of a peer cluster. */
+    unsigned long long mm_cluster_moved_rejected;                /* Cluster mode: frames rejected with -MMMOVED, because this node does not own their slot. */
+    unsigned long long mm_cluster_moved_frames;                  /* Cluster mode: frames of this node sent again to another node after -MMMOVED. */
+    unsigned long long mm_cluster_map_refreshes;                 /* Cluster mode: slot maps read from the peer clusters. */
+    uint64_t **mvcc_slot_flush_clock;                            /* Cluster mode: for each DB, NULL or the flush clock of each slot. */
     int multi_master_no_forward;                                 /* If enabled, do not forward received replay frames. */
     dict *rreplay_seen;                                          /* Recent replay frames for dedupe. Key: "<origin-uuid>:<replay-id>" */
     list *rreplay_seen_order;                                    /* FIFO order for replay dedupe eviction. Values are sds keys in rreplay_seen. */
@@ -2430,7 +2444,7 @@ struct valkeyServer {
     dict *mvcc_key_tie_break;                                    /* Deterministic tie-break map. Key: binary(dbid)+key-bytes, Value: zstrdup("<uuid>:<id>"). */
     uint64_t mvcc_clock;                                         /* Monotonic local logical clock used by replay frames. */
     int rreplay_exec_depth;                                      /* > 0 while the payload of an RREPLAY frame executes. */
-    uint64_t *mvcc_db_flush_clock;                               /* For each DB: clock of the last FLUSHDB/FLUSHALL. A key is never older than this clock. */
+    uint64_t *mvcc_db_flush_clock;                               /* For each DB: clock of the last FLUSHDB/FLUSHALL. A key is never older than this clock. Not in cluster mode. */
     dict *mvcc_key_elems;                                        /* Element clocks of hashes, sets and sorted sets, and the reset clock of lists and streams. */
     unsigned long long mvcc_sequence_repairs;                    /* Full values of lists and streams sent after a concurrent write. */
     unsigned long long mvcc_type_conflicts;                      /* Replayed writes to a key of another type, resolved with LWW. */
@@ -3622,6 +3636,9 @@ void replicationMMCoverLoad(const rdbSaveInfo *rsi, int from_primary, int replac
 void replicationMMOwnReplidAfterLoad(const rdbSaveInfo *rsi, int rsi_is_valid);
 void replicationMMStartupRepair(void);
 void replicationMMOwnReplidConfigChanged(void);
+void replicationMMUpdateActive(void);
+void replicationMMClusterPeersChanged(void);
+sds replicationMMClusterInfo(sds info);
 int replicationPrimaryReplayQueueIsFull(void);
 int replicationMMCommandCannotReplicate(struct serverCommand *cmd);
 int replicationMMCommandIsNodeLocal(robj **argv, int argc);
