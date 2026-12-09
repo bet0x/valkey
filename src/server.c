@@ -7281,8 +7281,10 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                         host = runtime->host;
                         port = runtime->port;
                         is_current = runtime->active_link;
-                        if (runtime->repl_state == REPL_STATE_CONNECTED) upstream_state = "up";
-                        else if (runtime->repl_state != REPL_STATE_NONE) upstream_state = "down";
+                        if (runtime->repl_state == REPL_STATE_CONNECTED)
+                            upstream_state = "up";
+                        else if (runtime->repl_state != REPL_STATE_NONE)
+                            upstream_state = "down";
                         if (runtime->reploff >= 0) upstream_offset = runtime->reploff;
                         if (runtime->last_io_sec >= 0) upstream_last_io = (int)runtime->last_io_sec;
                         replay_last_sent_id = runtime->replay_last_sent_id;

@@ -1446,8 +1446,7 @@ static void mvccPersistHeapSiftDown(mvccPersistEntry *heap, unsigned long size, 
 }
 
 /* Keep the cap newest entries in a min-heap: add the candidate, or replace the oldest entry if the candidate is newer. */
-static void mvccPersistHeapPushOrReplace(mvccPersistEntry *heap, unsigned long *size, unsigned long cap,
-                                         mvccPersistEntry candidate) {
+static void mvccPersistHeapPushOrReplace(mvccPersistEntry *heap, unsigned long *size, unsigned long cap, mvccPersistEntry candidate) {
     if (heap == NULL || size == NULL || cap == 0) return;
     if (*size < cap) {
         heap[*size] = candidate;

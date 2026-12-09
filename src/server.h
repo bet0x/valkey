@@ -168,10 +168,10 @@ struct ValkeyModule;
 #define CONFIG_RUN_ID_SIZE 40
 #define RDB_EOF_MARK_SIZE 40
 #define CONFIG_REPL_BACKLOG_MIN_SIZE (1024 * 16) /* 16k */
+#define CONFIG_BGSAVE_RETRY_DELAY 5              /* Wait a few secs before trying again. */
 #define CONFIG_DEFAULT_MVCC_RDB_CLOCK_MAX_ENTRIES 200000
 #define CONFIG_DEFAULT_MVCC_TOMBSTONE_MAX_AGE 86400
 #define CONFIG_DEFAULT_RREPLAY_PENDING_MAX_ENTRIES 50000
-#define CONFIG_BGSAVE_RETRY_DELAY 5              /* Wait a few secs before trying again. */
 #define CONFIG_DEFAULT_PID_FILE "/var/run/valkey.pid"
 #define CONFIG_DEFAULT_BINDADDR_COUNT 2
 #define CONFIG_DEFAULT_BINDADDR \
@@ -478,7 +478,7 @@ typedef enum {
 #define REPLICA_CAPA_ZSTD (1 << 5)              /* Accepts Zstd streaming-compressed replication payloads. */
 #define REPLICA_CAPA_INBAND_REPL (1 << 6)       /* Supports RDB_OPCODE_UPDATE for inline replication. */
 #define REPLICA_CAPA_COMPRESSION_MASK (REPLICA_CAPA_LZ4 | REPLICA_CAPA_ZSTD)
-#define REPLICA_CAPA_RREPLAY_PEER (1 << 7)      /* Internal peer link for multi-master RREPLAY forwarding. */
+#define REPLICA_CAPA_RREPLAY_PEER (1 << 7) /* Internal peer link for multi-master RREPLAY forwarding. */
 
 /* Replica capability strings */
 #define REPLICA_CAPA_SKIP_RDB_CHECKSUM_STR "skip-rdb-checksum" /* Supports skipping RDB checksum for sync requests. */
@@ -1269,7 +1269,7 @@ typedef struct ClientFlags {
     uint64_t reexecuting_command : 1;      /* The client is re-executing the command. */
     uint64_t processing_command : 1;       /* The client is inside processCommandAndResetClient(). */
     uint64_t replication_done : 1;         /* Indicate that replication has been done on the client */
-    uint64_t skip_repl_stream_propagation : 1; /* Skip one propagation from primary stream to downstream replicas. */
+    uint64_t skip_stream_proxy : 1;        /* Skip one propagation from primary stream to downstream replicas. */
     uint64_t authenticated : 1;            /* Indicate a client has successfully authenticated */
     uint64_t ever_authenticated : 1;       /* Indicate a client was ever successfully authenticated during it's lifetime */
     uint64_t protected_rdb_channel : 1;    /* Dual channel replication sync: Protects the RDB client from premature \
@@ -1762,40 +1762,40 @@ typedef struct rreplayPendingFrame {
 typedef struct valkeyUpstreamRuntime {
     sds host;
     int port;
-    client *link_client;  /* Forwarding connection client for this upstream, when available. */
-    connection *forward_conn; /* Pending outbound forwarding connection, when connecting. */
-    sds replybuf;         /* Small parser buffer for peer-forwarding command replies. */
-    int active_link;       /* 1 when this upstream is currently active at runtime. */
-    int repl_state;        /* Last known replication state for this upstream link. */
-    long long reploff;     /* Last known replication offset for this upstream link. */
-    long long last_io_sec; /* Last known I/O timestamp in unix seconds. */
-    long long last_connect_attempt_sec; /* Last outbound connect attempt timestamp. */
-    unsigned long long replay_last_sent_id;  /* Last replay-id sent to this peer. */
-    unsigned long long replay_last_acked_id; /* Last replay-id acked by this peer. */
-    unsigned long long replay_last_received_id; /* Last replay-id received from this peer. */
-    unsigned long long replay_tx_frames;     /* Total replay frames sent to this peer. */
-    unsigned long long replay_rx_frames;     /* Total replay frames received from this peer. */
-    unsigned long long replay_ack_frames;    /* Total replay ACK replies received from this peer. */
-    unsigned long long replay_pending_dropped; /* Total pending replay frames dropped by queue cap. */
+    client *link_client;                         /* Forwarding connection client for this upstream, when available. */
+    connection *forward_conn;                    /* Pending outbound forwarding connection, when connecting. */
+    sds replybuf;                                /* Small parser buffer for peer-forwarding command replies. */
+    int active_link;                             /* 1 when this upstream is currently active at runtime. */
+    int repl_state;                              /* Last known replication state for this upstream link. */
+    long long reploff;                           /* Last known replication offset for this upstream link. */
+    long long last_io_sec;                       /* Last known I/O timestamp in unix seconds. */
+    long long last_connect_attempt_sec;          /* Last outbound connect attempt timestamp. */
+    unsigned long long replay_last_sent_id;      /* Last replay-id sent to this peer. */
+    unsigned long long replay_last_acked_id;     /* Last replay-id acked by this peer. */
+    unsigned long long replay_last_received_id;  /* Last replay-id received from this peer. */
+    unsigned long long replay_tx_frames;         /* Total replay frames sent to this peer. */
+    unsigned long long replay_rx_frames;         /* Total replay frames received from this peer. */
+    unsigned long long replay_ack_frames;        /* Total replay ACK replies received from this peer. */
+    unsigned long long replay_pending_dropped;   /* Total pending replay frames dropped by queue cap. */
     unsigned long long replay_fullsync_requests; /* Total peer full-sync requests sent after queue overflow. */
-    int replay_fullsync_required; /* 1 when queue overflow requires peer full-sync before incremental replay. */
-    int replicates_from_us;       /* 1 if this upstream was seen as an online replica of this node. */
-    time_t replicates_from_us_seen; /* Last time this upstream was seen as an online replica of this node. */
-    unsigned long long replay_dropped_inflight; /* Sent frames dropped by the queue cap that still wait for an ACK. */
-    sds peer_origin_id;               /* Origin ID of this upstream, from its reply to REPLCONF mm-clock. */
-    int mm_clock_unsupported;         /* 1 if this upstream replied with an error to REPLCONF mm-clock. Reset on each new link. */
-    int mm_digest_unsupported;        /* 1 if this upstream replied with an error to REPLCONF mm-digest. Reset on each new link. */
-    int mm_links_unsupported;         /* 1 if this upstream replied with an error to REPLCONF mm-links. Reset on each new link. */
-    int mm_boot_unsupported;          /* 1 if this upstream replied with an error to REPLCONF mm-boot. Reset on each new link. */
-    int mm_cover_unsupported;         /* 1 if this upstream replied with an error to REPLCONF mm-cover. Reset on each new link. */
-    dict *mm_cover_runs;              /* Relay runs on this link: origin -> the highest clock of a frame of the origin before the run. */
-    unsigned long long mm_links_sent_changes; /* LSDB change count of the last records sent on this link. */
-    uint64_t mm_links_peer_digest;    /* LSDB digest of the last +MMLINKS reply. */
-    int mm_links_peer_known;          /* 1 if mm_links_peer_digest is set on this link. */
-    unsigned long long mm_clock_sent; /* Total REPLCONF mm-clock heartbeats sent to this upstream. */
-    int repair_pending;               /* 1 after a sync request for lost frames, until this upstream is an online replica of this node. */
-    time_t repair_requested_at;       /* Time of the first sync request for lost frames. */
-    list *replay_pending_frames; /* Pending outbound replay frames awaiting ACK on peer-forward links. */
+    int replay_fullsync_required;                /* 1 when queue overflow requires peer full-sync before incremental replay. */
+    int replicates_from_us;                      /* 1 if this upstream was seen as an online replica of this node. */
+    time_t replicates_from_us_seen;              /* Last time this upstream was seen as an online replica of this node. */
+    unsigned long long replay_dropped_inflight;  /* Sent frames dropped by the queue cap that still wait for an ACK. */
+    sds peer_origin_id;                          /* Origin ID of this upstream, from its reply to REPLCONF mm-clock. */
+    int mm_clock_unsupported;                    /* 1 if this upstream replied with an error to REPLCONF mm-clock. Reset on each new link. */
+    int mm_digest_unsupported;                   /* 1 if this upstream replied with an error to REPLCONF mm-digest. Reset on each new link. */
+    int mm_links_unsupported;                    /* 1 if this upstream replied with an error to REPLCONF mm-links. Reset on each new link. */
+    int mm_boot_unsupported;                     /* 1 if this upstream replied with an error to REPLCONF mm-boot. Reset on each new link. */
+    int mm_cover_unsupported;                    /* 1 if this upstream replied with an error to REPLCONF mm-cover. Reset on each new link. */
+    dict *mm_cover_runs;                         /* Relay runs on this link: origin -> the highest clock of a frame of the origin before the run. */
+    unsigned long long mm_links_sent_changes;    /* LSDB change count of the last records sent on this link. */
+    uint64_t mm_links_peer_digest;               /* LSDB digest of the last +MMLINKS reply. */
+    int mm_links_peer_known;                     /* 1 if mm_links_peer_digest is set on this link. */
+    unsigned long long mm_clock_sent;            /* Total REPLCONF mm-clock heartbeats sent to this upstream. */
+    int repair_pending;                          /* 1 after a sync request for lost frames, until this upstream is an online replica of this node. */
+    time_t repair_requested_at;                  /* Time of the first sync request for lost frames. */
+    list *replay_pending_frames;                 /* Pending outbound replay frames awaiting ACK on peer-forward links. */
 } valkeyUpstreamRuntime;
 
 /* This structure can be optionally passed to RDB save/load functions in
@@ -1811,28 +1811,28 @@ typedef struct rdbSaveInfo {
     int repl_stream_db; /* DB to select in server.primary client. */
 
     /* Used only loading. */
-    int repl_id_is_set;                   /* True if repl_id field is set. */
-    char repl_id[CONFIG_RUN_ID_SIZE + 1]; /* Replication ID. */
-    long long repl_offset;                /* Replication offset. */
-    int repl_masters_count;               /* Number of configured upstreams persisted in RDB AUX. */
-    sds *repl_masters;                    /* Upstreams encoded as "<host>|<port>". */
-    int repl_runtime_count;               /* Number of upstream runtime entries persisted in RDB AUX. */
-    sds *repl_runtime_entries;            /* Runtime entries encoded as "<host>|<port>|<sent>|<acked>|<tx>|<rx>|<ack>". */
-    int repl_runtime_pending_count;       /* Number of pending replay queue entries persisted in RDB AUX. */
-    sds *repl_runtime_pending_entries;    /* Pending entries encoded as "<runtime-idx:u64><replay-id:u64><resp-frame-bytes...>". */
-    int rreplay_seen_count;               /* Number of persisted dedupe keys from RREPLAY. */
-    sds *rreplay_seen_entries;            /* Dedupe keys encoded as "<origin-uuid>:<replay-id>". */
-    uint64_t mvcc_clock;                  /* Global MVCC logical clock persisted in RDB AUX. */
-    dict *mvcc_key_clock;                 /* Encoded key clock map loaded from RDB AUX. */
-    dict *mvcc_key_tie_break;             /* Encoded key tie-break map loaded from RDB AUX. */
-    sds mvcc_flush_aux;                   /* mvcc-flush AUX value: "<db>:<ts>,...". */
-    list *mvcc_elems_aux;                 /* mvcc-elems-N AUX values (sds), element clocks of one key each. */
-    char mm_origin_id[CONFIG_RUN_ID_SIZE + 1]; /* mm-origin-id AUX value, or an empty string. */
-    unsigned long long rreplay_seq;       /* mm-replay-seq AUX value. */
-    char mm_own_replid[CONFIG_RUN_ID_SIZE + 1]; /* mm-own-replid AUX value: the replication ID, if it was this node's own ID (MM). */
+    int repl_id_is_set;                            /* True if repl_id field is set. */
+    char repl_id[CONFIG_RUN_ID_SIZE + 1];          /* Replication ID. */
+    long long repl_offset;                         /* Replication offset. */
+    int repl_masters_count;                        /* Number of configured upstreams persisted in RDB AUX. */
+    sds *repl_masters;                             /* Upstreams encoded as "<host>|<port>". */
+    int repl_runtime_count;                        /* Number of upstream runtime entries persisted in RDB AUX. */
+    sds *repl_runtime_entries;                     /* Runtime entries encoded as "<host>|<port>|<sent>|<acked>|<tx>|<rx>|<ack>". */
+    int repl_runtime_pending_count;                /* Number of pending replay queue entries persisted in RDB AUX. */
+    sds *repl_runtime_pending_entries;             /* Pending entries encoded as "<runtime-idx:u64><replay-id:u64><resp-frame-bytes...>". */
+    int rreplay_seen_count;                        /* Number of persisted dedupe keys from RREPLAY. */
+    sds *rreplay_seen_entries;                     /* Dedupe keys encoded as "<origin-uuid>:<replay-id>". */
+    uint64_t mvcc_clock;                           /* Global MVCC logical clock persisted in RDB AUX. */
+    dict *mvcc_key_clock;                          /* Encoded key clock map loaded from RDB AUX. */
+    dict *mvcc_key_tie_break;                      /* Encoded key tie-break map loaded from RDB AUX. */
+    sds mvcc_flush_aux;                            /* mvcc-flush AUX value: "<db>:<ts>,...". */
+    list *mvcc_elems_aux;                          /* mvcc-elems-N AUX values (sds), element clocks of one key each. */
+    char mm_origin_id[CONFIG_RUN_ID_SIZE + 1];     /* mm-origin-id AUX value, or an empty string. */
+    unsigned long long rreplay_seq;                /* mm-replay-seq AUX value. */
+    char mm_own_replid[CONFIG_RUN_ID_SIZE + 1];    /* mm-own-replid AUX value: the replication ID, if it was this node's own ID (MM). */
     char mm_shutdown_save[CONFIG_RUN_ID_SIZE + 1]; /* mm-shutdown-save AUX value: the origin ID, if the file is the last save before a shutdown (MM). */
-    sds mm_applied_aux;                   /* mm-applied AUX value: "<origin>:<replay-id>,...". */
-    sds mm_cover_aux;                     /* mm-cover AUX value: "<token>|<primary-token>|<origin>:<cover>:<max-clock>,...". */
+    sds mm_applied_aux;                            /* mm-applied AUX value: "<origin>:<replay-id>,...". */
+    sds mm_cover_aux;                              /* mm-cover AUX value: "<token>|<primary-token>|<origin>:<cover>:<max-clock>,...". */
 } rdbSaveInfo;
 
 #define MVCC_CLOCK_AHEAD_WARN_US 1000000
@@ -2416,53 +2416,53 @@ struct valkeyServer {
     list *repl_buffer_blocks;                   /* Replication buffers blocks list
                                                  * (serving replica clients and repl backlog) */
     /* Replication (replica) */
-    int active_replica;   /* If enabled, this node may accept writes while being a replica. */
-    int multi_master;     /* If enabled, allow more than one upstream and LWW replay. */
-    int multi_master_no_forward; /* If enabled, do not forward received replay frames. */
-    dict *rreplay_seen;   /* Recent replay frames for dedupe. Key: "<origin-uuid>:<replay-id>" */
-    list *rreplay_seen_order; /* FIFO order for replay dedupe eviction. Values are sds keys in rreplay_seen. */
-    unsigned long long rreplay_seq; /* Local replay sequence generator used for outbound RREPLAY. */
-    unsigned long long rreplay_boot_seq; /* First replay id of this process. A frame of this origin with a lower id is from before the restart. */
-    char mm_origin_id[CONFIG_RUN_ID_SIZE + 1]; /* Origin ID in RREPLAY frames. It stays the same after a restart (RDB or config). */
-    char *mm_origin_id_config;      /* multi-master-origin-id config, or NULL. */
-    long long rreplay_pending_max_entries; /* Per-upstream pending replay frame queue cap. */
-    dict *mvcc_key_clock; /* Key-level LWW clock map. Key: binary(dbid)+key-bytes, Value: uint64_t*. */
-    dict *mvcc_key_tie_break; /* Deterministic tie-break map. Key: binary(dbid)+key-bytes, Value: zstrdup("<uuid>:<id>"). */
-    uint64_t mvcc_clock;  /* Monotonic local logical clock used by replay frames. */
-    int rreplay_exec_depth;        /* > 0 while the payload of an RREPLAY frame executes. */
-    uint64_t *mvcc_db_flush_clock; /* For each DB: clock of the last FLUSHDB/FLUSHALL. A key is never older than this clock. */
-    dict *mvcc_key_elems;          /* Element clocks of hashes, sets and sorted sets, and the reset clock of lists and streams. */
-    unsigned long long mvcc_sequence_repairs; /* Full values of lists and streams sent after a concurrent write. */
-    unsigned long long mvcc_type_conflicts;   /* Replayed writes to a key of another type, resolved with LWW. */
-    unsigned long long mvcc_clock_ahead_frames; /* Frames with a clock more than MVCC_CLOCK_AHEAD_WARN_US ahead of the local time. */
-    dict *mm_origin_progress; /* Progress of each origin on this node. Key: origin ID, value: mmOriginProgress (replication.c). */
-    dict *mm_applied;         /* Highest replay id that this node processed for each other origin. Key: origin ID, value: uint64_t pointer. */
-    unsigned long long mm_applied_own; /* Highest replay id of a frame of this node, for the current origin ID. */
-    uint64_t mvcc_digest;     /* XOR of a hash of (key, key clock, tie-break) for each key clock. */
-    int mm_divergence_repair; /* If enabled, a confirmed divergence starts a full sync with merge. */
-    int mm_divergence_confirm_time; /* Seconds that a digest difference at the same progress must stay before it is a divergence. */
-    unsigned long long mm_divergence_detected; /* Confirmed divergences with a peer. */
-    unsigned long long mm_divergence_repairs;  /* Repair syncs that this node asked for after a divergence. */
-    int mm_own_replid;                       /* 1 if server.replid is the own ID of this node (MM): no other node has this history. */
-    unsigned long long mm_merge_changes_last; /* Changes that the last full sync with merge made to the local data. */
-    unsigned long long mm_merge_replid_changes; /* Merges with changes: each one gave this node a new replication ID. */
-    int mm_loaded_shutdown_save;             /* 1 if the RDB loaded at startup was the last save before a shutdown of this node. */
-    int mm_restart_repair;                   /* Repair after a restart that can have lost queued frames: 0 none, 1 merge from each upstream, 2 the upstreams merge from this node. */
-    uint64_t mvcc_gc_progress_clock; /* Last clock up to which each node of the mesh applied all frames. 0 if not known. */
-    unsigned long long rreplay_relay_skipped; /* Frames not relayed to the upstreams, because the mesh is closed. */
-    unsigned long long rreplay_stale_relayed; /* Frames that were stale here and were relayed, so that all nodes process them. */
-    unsigned long long rreplay_progress_dropped; /* Copies of frames that the progress of the direct link of the origin shows as processed. */
-    unsigned long long rreplay_relay_tree_skipped; /* Relays to an upstream that the link-state tree of the origin made unnecessary. */
-    long long mvcc_rdb_clock_max_entries; /* Configurable cap for persisted MVCC key clocks in RDB AUX. */
-    long long mvcc_tombstone_max_age;     /* Seconds. MVCC clocks of deleted keys and elements older than this are removed. 0: never. */
+    int active_replica;                                          /* If enabled, this node may accept writes while being a replica. */
+    int multi_master;                                            /* If enabled, allow more than one upstream and LWW replay. */
+    int multi_master_no_forward;                                 /* If enabled, do not forward received replay frames. */
+    dict *rreplay_seen;                                          /* Recent replay frames for dedupe. Key: "<origin-uuid>:<replay-id>" */
+    list *rreplay_seen_order;                                    /* FIFO order for replay dedupe eviction. Values are sds keys in rreplay_seen. */
+    unsigned long long rreplay_seq;                              /* Local replay sequence generator used for outbound RREPLAY. */
+    unsigned long long rreplay_boot_seq;                         /* First replay id of this process. A frame of this origin with a lower id is from before the restart. */
+    char mm_origin_id[CONFIG_RUN_ID_SIZE + 1];                   /* Origin ID in RREPLAY frames. It stays the same after a restart (RDB or config). */
+    char *mm_origin_id_config;                                   /* multi-master-origin-id config, or NULL. */
+    long long rreplay_pending_max_entries;                       /* Per-upstream pending replay frame queue cap. */
+    dict *mvcc_key_clock;                                        /* Key-level LWW clock map. Key: binary(dbid)+key-bytes, Value: uint64_t*. */
+    dict *mvcc_key_tie_break;                                    /* Deterministic tie-break map. Key: binary(dbid)+key-bytes, Value: zstrdup("<uuid>:<id>"). */
+    uint64_t mvcc_clock;                                         /* Monotonic local logical clock used by replay frames. */
+    int rreplay_exec_depth;                                      /* > 0 while the payload of an RREPLAY frame executes. */
+    uint64_t *mvcc_db_flush_clock;                               /* For each DB: clock of the last FLUSHDB/FLUSHALL. A key is never older than this clock. */
+    dict *mvcc_key_elems;                                        /* Element clocks of hashes, sets and sorted sets, and the reset clock of lists and streams. */
+    unsigned long long mvcc_sequence_repairs;                    /* Full values of lists and streams sent after a concurrent write. */
+    unsigned long long mvcc_type_conflicts;                      /* Replayed writes to a key of another type, resolved with LWW. */
+    unsigned long long mvcc_clock_ahead_frames;                  /* Frames with a clock more than MVCC_CLOCK_AHEAD_WARN_US ahead of the local time. */
+    dict *mm_origin_progress;                                    /* Progress of each origin on this node. Key: origin ID, value: mmOriginProgress (replication.c). */
+    dict *mm_applied;                                            /* Highest replay id that this node processed for each other origin. Key: origin ID, value: uint64_t pointer. */
+    unsigned long long mm_applied_own;                           /* Highest replay id of a frame of this node, for the current origin ID. */
+    uint64_t mvcc_digest;                                        /* XOR of a hash of (key, key clock, tie-break) for each key clock. */
+    int mm_divergence_repair;                                    /* If enabled, a confirmed divergence starts a full sync with merge. */
+    int mm_divergence_confirm_time;                              /* Seconds that a digest difference at the same progress must stay before it is a divergence. */
+    unsigned long long mm_divergence_detected;                   /* Confirmed divergences with a peer. */
+    unsigned long long mm_divergence_repairs;                    /* Repair syncs that this node asked for after a divergence. */
+    int mm_own_replid;                                           /* 1 if server.replid is the own ID of this node (MM): no other node has this history. */
+    unsigned long long mm_merge_changes_last;                    /* Changes that the last full sync with merge made to the local data. */
+    unsigned long long mm_merge_replid_changes;                  /* Merges with changes: each one gave this node a new replication ID. */
+    int mm_loaded_shutdown_save;                                 /* 1 if the RDB loaded at startup was the last save before a shutdown of this node. */
+    int mm_restart_repair;                                       /* Repair after a restart that can have lost queued frames: 0 none, 1 merge from each upstream, 2 the upstreams merge from this node. */
+    uint64_t mvcc_gc_progress_clock;                             /* Last clock up to which each node of the mesh applied all frames. 0 if not known. */
+    unsigned long long rreplay_relay_skipped;                    /* Frames not relayed to the upstreams, because the mesh is closed. */
+    unsigned long long rreplay_stale_relayed;                    /* Frames that were stale here and were relayed, so that all nodes process them. */
+    unsigned long long rreplay_progress_dropped;                 /* Copies of frames that the progress of the direct link of the origin shows as processed. */
+    unsigned long long rreplay_relay_tree_skipped;               /* Relays to an upstream that the link-state tree of the origin made unnecessary. */
+    long long mvcc_rdb_clock_max_entries;                        /* Configurable cap for persisted MVCC key clocks in RDB AUX. */
+    long long mvcc_tombstone_max_age;                            /* Seconds. MVCC clocks of deleted keys and elements older than this are removed. 0: never. */
     unsigned long long mvcc_rdb_clock_entries_dropped_last_save; /* Last RDB save: valid MVCC entries omitted by cap. */
-    char *primary_user;     /* AUTH with this user and primary_auth with primary */
-    sds primary_auth;       /* AUTH with this password with primary */
-    char *primary_host;     /* Hostname of primary */
-    int primary_port;       /* Port of primary */
-    int repl_timeout;       /* Timeout after N seconds of primary idle */
-    client *primary;        /* Client that is primary for this replica */
-    uint64_t rdb_client_id; /* Rdb client id as it defined at primary side */
+    char *primary_user;                                          /* AUTH with this user and primary_auth with primary */
+    sds primary_auth;                                            /* AUTH with this password with primary */
+    char *primary_host;                                          /* Hostname of primary */
+    int primary_port;                                            /* Port of primary */
+    int repl_timeout;                                            /* Timeout after N seconds of primary idle */
+    client *primary;                                             /* Client that is primary for this replica */
+    uint64_t rdb_client_id;                                      /* Rdb client id as it defined at primary side */
     struct {
         connection *conn;
         char replid[CONFIG_RUN_ID_SIZE + 1];

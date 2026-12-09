@@ -3859,7 +3859,7 @@ void resetClient(client *c) {
     c->slot = -1;
     c->flag.executing_command = 0;
     c->flag.replication_done = 0;
-    c->flag.skip_repl_stream_propagation = 0;
+    c->flag.skip_stream_proxy = 0;
     c->flag.buffered_reply = 0;
     c->flag.keyspace_notified = 0;
     c->flag.throttle_checked = 0;
@@ -4379,7 +4379,7 @@ static int parseMultibulk(client *c,
  * 1. The client is reset unless there are reasons to avoid doing it.
  * 2. In the case of primary clients, the replication offset is updated.
  * 3. Propagate commands we got from our primary to replicas down the line.
- *    With MM on, do not propagate a PING from the primary, or a command that set skip_repl_stream_propagation.
+ *    With MM on, do not propagate a PING from the primary, or a command that set skip_stream_proxy.
  *    Read both before resetClient(), because resetClient() clears them. */
 void commandProcessed(client *c) {
     /* If client is blocked(including paused), just return avoid reset and replicate.
@@ -4393,7 +4393,7 @@ void commandProcessed(client *c) {
 
     c->flag.pending_command = 0;
     int skip_stream_propagation = server.active_replica && server.multi_master &&
-                                  (c->flag.skip_repl_stream_propagation ||
+                                  (c->flag.skip_stream_proxy ||
                                    (c->flag.primary && c->cmd && c->cmd->proc == pingCommand));
 
     reqresAppendResponse(c);

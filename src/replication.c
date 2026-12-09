@@ -444,7 +444,7 @@ int replicationMMHandlePrimaryLocalCommand(client *c) {
     if (!server.active_replica || !server.multi_master || !c->flag.primary || server.rreplay_exec_depth != 0) return 0;
     if (c->cmd == NULL) return 0;
     if (replicationMMCommandIsNodeLocal(c->argv, c->argc)) {
-        c->flag.skip_repl_stream_propagation = 1;
+        c->flag.skip_stream_proxy = 1;
         return 1;
     }
     if (c->cmd->proc != delCommand && c->cmd->proc != unlinkCommand && c->cmd->proc != hdelCommand) return 0;
@@ -460,7 +460,7 @@ int replicationMMHandlePrimaryLocalCommand(client *c) {
         }
     }
     postExecutionUnitOperations();
-    c->flag.skip_repl_stream_propagation = 1;
+    c->flag.skip_stream_proxy = 1;
     return 1;
 }
 
@@ -1255,10 +1255,7 @@ static int parseUnsignedLongLongField(const char *field, unsigned long long *out
     return C_OK;
 }
 
-static int decodeRdbRuntimePendingEntry(sds encoded, unsigned long long *runtime_index,
-                                        unsigned long long *replay_id,
-                                        const unsigned char **frame_ptr,
-                                        size_t *frame_len) {
+static int decodeRdbRuntimePendingEntry(sds encoded, unsigned long long *runtime_index, unsigned long long *replay_id, const unsigned char **frame_ptr, size_t *frame_len) {
     if (encoded == NULL || runtime_index == NULL || replay_id == NULL || frame_ptr == NULL || frame_len == NULL) {
         return C_ERR;
     }
@@ -1276,13 +1273,7 @@ static int decodeRdbRuntimePendingEntry(sds encoded, unsigned long long *runtime
 }
 
 /* Decode "host|port|last_sent|last_acked|tx|rx|ack[|repair_flags]". An RDB of an older version has no repair_flags (0). */
-static int decodeRdbUpstreamRuntime(sds encoded, sds *host, int *port,
-                                    unsigned long long *last_sent,
-                                    unsigned long long *last_acked,
-                                    unsigned long long *tx_frames,
-                                    unsigned long long *rx_frames,
-                                    unsigned long long *ack_frames,
-                                    int *repair_flags) {
+static int decodeRdbUpstreamRuntime(sds encoded, sds *host, int *port, unsigned long long *last_sent, unsigned long long *last_acked, unsigned long long *tx_frames, unsigned long long *rx_frames, unsigned long long *ack_frames, int *repair_flags) {
     if (encoded == NULL || host == NULL || port == NULL || last_sent == NULL ||
         last_acked == NULL || tx_frames == NULL || rx_frames == NULL || ack_frames == NULL) {
         return C_ERR;
@@ -3786,7 +3777,7 @@ typedef struct mvccKeyElems {
     mvccClock reset;
     mvccClock meta;
     dict *elems;
-    int type; /* Type of the last write that needs a type (OBJ_HASH and so on), also when the key is now empty. -1: not known. */
+    int type;         /* Type of the last write that needs a type (OBJ_HASH and so on), also when the key is now empty. -1: not known. */
     mvccClock value;  /* Last write of the value: an element, list or stream write, a write of the full key, or a DEL. */
     long long expire; /* Key TTL (unix ms, -1: none) that the last TTL write (meta clock) gave, also when the key is now missing. */
 } mvccKeyElems;
@@ -4894,8 +4885,7 @@ static int mvccLoadedClockWins(const mvccClock *peer, const mvccClock *local) {
  * The local side (rsi NULL) uses the local element entry and key; the peer side uses the entry of the peer RDB if it is
  * valid for the peer key clock. Without an entry both clocks are the key clock. The clocks point to entry or rsi memory.
  * Return the entry that was used, or NULL. */
-static mvccKeyElems *mvccMergeKeySide(int dbid, robj *keyobj, const rdbSaveInfo *rsi, sds mvcc_key, long long loaded_expire,
-                                      mvccClock *value, mvccClock *meta, long long *expire) {
+static mvccKeyElems *mvccMergeKeySide(int dbid, robj *keyobj, const rdbSaveInfo *rsi, sds mvcc_key, long long loaded_expire, mvccClock *value, mvccClock *meta, long long *expire) {
     mvccKeyElems *e;
     if (rsi) {
         value->ts = rdbInfoMVCCKeyClock(rsi, mvcc_key);
@@ -4942,8 +4932,7 @@ static void mvccMergeKeepLocalValue(int dbid, robj *keyobj, int ttl_peer, const 
 /* The peer value wins in a merge. The local element entry goes; a copy of the peer entry (pe, or NULL) takes its place.
  * The TTL clock and the TTL are the newer ones. Without a peer entry, the key gets an entry only if it needs one:
  * a TTL clock that is newer than the value clock, or a missing key with a known type (type, exists). */
-static void mvccMergeTakePeerValue(int dbid, robj *keyobj, const mvccKeyElems *pe, const mvccClock *value, const mvccClock *meta,
-                                   long long expire, int type, int exists) {
+static void mvccMergeTakePeerValue(int dbid, robj *keyobj, const mvccKeyElems *pe, const mvccClock *value, const mvccClock *meta, long long expire, int type, int exists) {
     mvccDropKeyElems(dbid, keyobj);
     mvccSetKeyClockAndTieBreak(dbid, keyobj, value->ts, value->tie_break);
     if (value->ts > server.mvcc_clock) server.mvcc_clock = value->ts;
@@ -6421,8 +6410,7 @@ static unsigned long long rreplayParseFrameReplayId(robj **argv, int argc) {
 /* Send a frame to each upstream link except exclude, and queue it for ACK if queue_if_disconnected.
  * A relayed frame (relay_origin set) goes only to the upstreams on the link-state tree of its origin (mmLinkStateRelays()).
  * Without upstream runtimes (older state), send it only to the connected primary. Return the number of links that got it. */
-static int fanoutRReplayFrameToUpstreams(const sds frame, unsigned long long replay_id, client *exclude, int queue_if_disconnected,
-                                         sds relay_origin) {
+static int fanoutRReplayFrameToUpstreams(const sds frame, unsigned long long replay_id, client *exclude, int queue_if_disconnected, sds relay_origin) {
     if (frame == NULL) return 0;
 
     int sent_count = 0;
@@ -7666,7 +7654,7 @@ void replconfCommand(client *c) {
             return;
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "mm-cover")) {
             if (c->flag.primary) {
-                c->flag.skip_repl_stream_propagation = 1;
+                c->flag.skip_stream_proxy = 1;
                 if (server.active_replica && server.multi_master) mmCoverClaimReceive(objectGetVal(c->argv[j + 1]), 1);
                 return;
             }
@@ -7986,8 +7974,7 @@ static int mvccResolveTypeConflicts(struct serverCommand *cmd, robj **argv, int 
  * the command is fresh, or RREPLAY_APPLY_RELAY if the caller relays the frame.
  * The payload executes on a fake client (a reply on a replication link disconnects it), at the time of the frame
  * (mvcc-ts), and is propagated only to the AOF: the caller relays the RREPLAY frame itself. */
-static int rreplayApplyPayload(client *c, struct serverCommand *payload_cmd, robj **payload_argv, int payload_argc,
-                               long long dbid, uint64_t mvcc_ts, const char *replay_tie_break) {
+static int rreplayApplyPayload(client *c, struct serverCommand *payload_cmd, robj **payload_argv, int payload_argc, long long dbid, uint64_t mvcc_ts, const char *replay_tie_break) {
     int repair = 0;
     robj **exec_payload_argv = NULL;
     int exec_payload_argc = 0;
@@ -8154,7 +8141,7 @@ static int rreplayStaleFrameStops(client *c, int from_primary_link, int should_a
         server.rreplay_stale_relayed++;
         return 0;
     }
-    if (from_primary_link) c->flag.skip_repl_stream_propagation = 1;
+    if (from_primary_link) c->flag.skip_stream_proxy = 1;
     if (should_ack_peer_sender) rreplayAckPeer(c, origin, replay_id);
     return 1;
 }
@@ -8202,7 +8189,7 @@ void rreplayCommand(client *c) {
     }
 
     if (server.multi_master_no_forward && from_primary_link) {
-        c->flag.skip_repl_stream_propagation = 1;
+        c->flag.skip_stream_proxy = 1;
     }
 
     long long dbid = -1;
@@ -8227,7 +8214,7 @@ void rreplayCommand(client *c) {
 
     if (!strcasecmp(origin_uuid, server.mm_origin_id) && replay_id >= server.rreplay_boot_seq) {
         if (from_primary_link) {
-            c->flag.skip_repl_stream_propagation = 1;
+            c->flag.skip_stream_proxy = 1;
         }
         if (should_ack_peer_sender) rreplayAckPeer(c, origin_uuid, replay_id_ll);
         return;
@@ -8235,14 +8222,14 @@ void rreplayCommand(client *c) {
 
     if (server.active_replica && server.multi_master && mmOriginProgressIsCopy(origin_uuid, replay_id)) {
         server.rreplay_progress_dropped++;
-        if (from_primary_link) c->flag.skip_repl_stream_propagation = 1;
+        if (from_primary_link) c->flag.skip_stream_proxy = 1;
         if (should_ack_peer_sender) rreplayAckPeer(c, origin_uuid, replay_id_ll);
         return;
     }
 
     if (rreplayFrameAlreadySeen(origin_uuid, replay_id)) {
         if (from_primary_link) {
-            c->flag.skip_repl_stream_propagation = 1;
+            c->flag.skip_stream_proxy = 1;
         }
         if (should_ack_peer_sender) rreplayAckPeer(c, origin_uuid, replay_id_ll);
         return;
