@@ -83,6 +83,7 @@ static int mmClusterActive(void);
 static void mmClusterMergeSessionStarted(sds origin, const char *token);
 static void mmClusterMergeConfirmed(sds origin, const char *token);
 static void mmClusterSendMerged(valkeyUpstreamRuntime *runtime);
+static void mmClusterStartupRepair(void);
 static int mmMergeSessionRunsFor(const char *host, int port);
 static sds mmSlotRangesEncode(const unsigned char *bits);
 static int mmSlotRangesDecode(const char *s, size_t len, unsigned char *bits);
@@ -3273,6 +3274,10 @@ static int mmRepairQueueHasLocal(void) {
  * - step 2: each upstream merges from this node (repair request of T-23), so all nodes get the union
  * Until the end, this node reports that it is not closed: no GC by progress and no relay skip in the mesh. */
 void replicationMMStartupRepair(void) {
+    if (server.cluster_enabled) {
+        mmClusterStartupRepair();
+        return;
+    }
     if (!server.active_replica || !server.multi_master || server.upstreams == NULL || listLength(server.upstreams) == 0) return;
     if (server.mm_loaded_shutdown_save) return;
     listIter li;
@@ -7103,6 +7108,144 @@ static void mmClusterNoteLost(mmPeerCluster *pc, unsigned long count) {
     while ((ln = listNext(&li)) != NULL) ((mmPeerCluster *)listNodeValue(ln))->repair = 1;
 }
 
+/* ---- Synced origins and repair after a restart or a promotion (008 C7) ---- */
+
+static dictType mmClusterSyncedDictType = {
+    .entryGetKey = dictEntryGetKey,
+    .hashFunction = dictSdsCaseHash,
+    .keyCompare = dictSdsKeyCaseCompare,
+    .entryDestructor = dictEntryDestructorSdsKey,
+};
+
+/* The origins of the peer nodes that this node merged a full RDB from, since this node is a primary. This node merges
+ * from each link to a peer origin that is not in the set (first contact). */
+static dict *mm_cluster_synced = NULL;
+static sds mm_cluster_synced_loaded = NULL;
+static int mm_cluster_started = 0;
+
+static int mmClusterSyncedHas(const char *origin) {
+    if (mm_cluster_synced == NULL) return 0;
+    sds key = sdsnew(origin);
+    int found = dictFind(mm_cluster_synced, key) != NULL;
+    sdsfree(key);
+    return found;
+}
+
+static void mmClusterSyncedAdd(const char *origin) {
+    if (origin == NULL || mmClusterSyncedHas(origin)) return;
+    if (mm_cluster_synced == NULL) mm_cluster_synced = dictCreate(&mmClusterSyncedDictType);
+    dictAdd(mm_cluster_synced, sdsnew(origin), NULL);
+}
+
+static void mmClusterSyncedClear(void) {
+    if (mm_cluster_synced) dictEmpty(mm_cluster_synced, NULL);
+}
+
+/* The mm-cluster-synced AUX value, or NULL if the set is empty. */
+sds replicationMMClusterSyncedAux(void) {
+    if (!server.cluster_enabled || mm_cluster_synced == NULL || dictSize(mm_cluster_synced) == 0) return NULL;
+    sds aux = sdsempty();
+    dictIterator di;
+    dictInitIterator(&di, mm_cluster_synced);
+    dictEntry *de;
+    while ((de = dictNext(&di)) != NULL) {
+        if (sdslen(aux)) aux = sdscatlen(aux, ",", 1);
+        aux = sdscatsds(aux, dictGetKey(de));
+    }
+    return aux;
+}
+
+/* Keep the synced origins of the RDB loaded at startup. mmClusterStartupRepair() uses them only if the RDB is the last
+ * save before a shutdown. */
+void replicationMMClusterApplyRdb(const rdbSaveInfo *rsi) {
+    sdsfree(mm_cluster_synced_loaded);
+    mm_cluster_synced_loaded = NULL;
+    if (server.cluster_enabled && rsi && rsi->mm_cluster_synced_aux) mm_cluster_synced_loaded = sdsdup(rsi->mm_cluster_synced_aux);
+}
+
+/* At startup, after the data is loaded. If the data is the last save before a shutdown, the synced origins of the RDB
+ * stay. If not (a crash, an AOF load, no RDB), frames in the queues of the last process can be lost:
+ * - the set is empty, so this node merges from each peer node
+ * - each peer node merges from this node (mm_restart_repair, mmClusterRepairStep()) */
+static void mmClusterStartupRepair(void) {
+    mm_cluster_started = 1;
+    sds loaded = mm_cluster_synced_loaded;
+    mm_cluster_synced_loaded = NULL;
+    mmClusterSyncedClear();
+    if (server.multi_master_config && server.active_replica && server.mm_loaded_shutdown_save) {
+        int count = 0;
+        sds *parts = loaded ? sdssplitlen(loaded, sdslen(loaded), ",", 1, &count) : NULL;
+        for (int i = 0; i < count; i++)
+            if (isValidReplicationUUID(parts[i])) mmClusterSyncedAdd(parts[i]);
+        if (parts) sdsfreesplitres(parts, count);
+    } else if (server.multi_master_config && server.active_replica) {
+        server.mm_restart_repair = 1;
+        serverLog(LL_WARNING, "Multi-master: the data was not loaded from the last save before a shutdown, so queued frames can be lost. "
+                              "Repair: a merge from each peer node, and each peer node merges from this node.");
+    }
+    sdsfree(loaded);
+}
+
+/* The repair after a restart or a promotion:
+ * - 1: when each peer cluster has a map, ask each link to merge from this node (repair_pending)
+ * - 2: wait until each link confirmed a merge, and the repair queue of this node is empty */
+static void mmClusterRepairStep(void) {
+    if (server.mm_restart_repair == 1) {
+        listIter li;
+        listNode *ln;
+        listRewind(server.mm_peer_clusters, &li);
+        while ((ln = listNext(&li)) != NULL)
+            if (((mmPeerCluster *)listNodeValue(ln))->owner == NULL) return;
+        listRewind(server.upstream_runtime, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            valkeyUpstreamRuntime *runtime = listNodeValue(ln);
+            if (runtime->mm_cluster == NULL) continue;
+            runtime->repair_requested_at = server.unixtime;
+            runtime->repair_pending = 1;
+            if (upstreamRuntimeLinkIsUp(runtime)) upstreamRuntimeRequestPeerFullResync(runtime);
+        }
+        server.mm_restart_repair = 2;
+        serverLog(LL_NOTICE, "Multi-master repair: each peer node merges from this node.");
+        return;
+    }
+    if (server.mm_restart_repair != 2) return;
+    if (mm_repair_queue && listLength(mm_repair_queue) > 0) return;
+    listIter li;
+    listNode *ln;
+    listRewind(server.upstream_runtime, &li);
+    while ((ln = listNext(&li)) != NULL)
+        if (((valkeyUpstreamRuntime *)listNodeValue(ln))->repair_pending) return;
+    server.mm_restart_repair = 0;
+    serverLog(LL_NOTICE, "Multi-master repair completed: this node merged from each peer node, and each peer node merged from this node.");
+}
+
+/* First contact: merge from each link to a peer origin that is not in the synced set. */
+static void mmClusterFirstContact(void) {
+    listIter li;
+    listNode *ln;
+    listRewind(server.upstream_runtime, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        valkeyUpstreamRuntime *runtime = listNodeValue(ln);
+        if (runtime->mm_cluster == NULL || runtime->peer_origin_id == NULL || !upstreamRuntimeLinkIsUp(runtime) ||
+            mmClusterSyncedHas(runtime->peer_origin_id))
+            continue;
+        int queued = 0;
+        listIter qi;
+        listNode *qn;
+        if (mm_repair_queue) {
+            listRewind(mm_repair_queue, &qi);
+            while (!queued && (qn = listNext(&qi)) != NULL) {
+                mmRepairRequest *r = listNodeValue(qn);
+                queued = r->port == runtime->port && !strcasecmp(r->host, runtime->host);
+            }
+        }
+        if (queued) continue;
+        mmRepairQueueAdd(runtime->host, runtime->port, runtime->peer_origin_id, 0);
+        serverLog(LL_NOTICE, "Peer node %s:%d (origin %s) is a new peer of this primary: a merge from it is queued.", runtime->host,
+                  runtime->port, runtime->peer_origin_id);
+    }
+}
+
 static int mmClusterOwnsSlot(int slot) {
     clusterNode *me = getMyClusterNode();
     return me != NULL && getNodeBySlot(slot) == me;
@@ -8262,6 +8405,7 @@ static void mmMergeSessionLoad(void) {
     int retval = rdbLoad(s->tmpfile, &rsi, RDBFLAGS_REPLICATION | RDBFLAGS_MM_MERGE);
     if (retval == RDB_OK) {
         replicationMergeRdbMVCCState(&rsi);
+        if (rsi.mm_origin_id[0] != '\0') mmClusterSyncedAdd(rsi.mm_origin_id);
     } else {
         serverLog(LL_WARNING, "MM merge from peer %s:%d: the RDB cannot be loaded. The partly merged data stays.", s->host, s->port);
         mvccMergeDiscardPending();
@@ -8419,9 +8563,12 @@ static void mmClusterCron(void) {
     }
     if (!mmClusterActive()) {
         if (listLength(server.upstream_runtime)) clearUpstreamRuntimeEntries();
+        mmClusterSyncedClear();
         return;
     }
     mmClusterSyncTargets();
+    mmClusterFirstContact();
+    mmClusterRepairStep();
     listRewind(server.upstream_runtime, &li);
     while ((ln = listNext(&li)) != NULL) {
         valkeyUpstreamRuntime *runtime = listNodeValue(ln);
@@ -8444,10 +8591,11 @@ sds replicationMMClusterInfo(sds info) {
                         "mm_cluster_moved_lost:%llu\r\n"
                         "mm_cluster_merges:%llu\r\n"
                         "mm_cluster_merge_failures:%llu\r\n"
-                        "mm_cluster_merges_served:%llu\r\n",
+                        "mm_cluster_merges_served:%llu\r\n"
+                        "mm_cluster_synced_origins:%lu\r\n",
                         server.mm_peer_clusters ? listLength(server.mm_peer_clusters) : 0, server.mm_cluster_map_refreshes,
                         server.mm_cluster_moved_rejected, server.mm_cluster_moved_frames, mm_cluster_moved_lost, mm_cluster_merges,
-                        mm_cluster_merge_failures, mm_cluster_merges_served);
+                        mm_cluster_merge_failures, mm_cluster_merges_served, mm_cluster_synced ? dictSize(mm_cluster_synced) : 0);
     if (mm_merge)
         info = sdscatprintf(info, "mm_cluster_merge:peer=%s:%d,state=%s,bytes=%lld\r\n", mm_merge->host, mm_merge->port,
                             mmMergeStateName(mm_merge->state), mm_merge->done);
@@ -11194,6 +11342,12 @@ void replicationMMUpdateActive(void) {
     if (server.cluster_enabled)
         serverLog(LL_NOTICE, "Multi-master is %s on this node: it is a cluster %s.", active ? "active" : "not active",
                   active ? "primary" : "replica");
+    if (server.cluster_enabled && active && mm_cluster_started) {
+        mmClusterSyncedClear();
+        server.mm_restart_repair = 1;
+        serverLog(LL_WARNING, "Multi-master: this node is a new primary. The old primary can have frames that the peer nodes did not get. "
+                              "Repair: a merge from each peer node, and each peer node merges from this node.");
+    }
     replicationMMOwnReplidConfigChanged();
 }
 

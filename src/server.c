@@ -8070,6 +8070,7 @@ void loadDataFromDisk(void) {
             replicationMMCoverLoad(&rsi, 0, 1);
             replicationApplyRdbRReplaySeen(&rsi);
             replicationApplyRdbOrigin(&rsi);
+            replicationMMClusterApplyRdb(&rsi);
 
             /* Restore the replication ID / offset from the RDB file. */
             if (rsi.repl_id_is_set && rsi.repl_offset != -1 &&

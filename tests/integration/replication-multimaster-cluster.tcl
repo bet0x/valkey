@@ -185,6 +185,57 @@ mm_start_two_clusters 3 1 3 1 {tags {"repl external:skip cluster"}} {
         R 3 CONFIG SET rreplay-pending-max-entries 0
     }
 
+    test "MM cluster: a new primary asks the peer nodes to merge from it (frames in the queue of the old primary)" {
+        set tag [mm_key_in_slot pr: 200]
+        R 4 CONFIG REWRITE
+        R 4 SAVE
+        exec kill -9 [srv -4 pid]
+        wait_for_condition 100 100 {
+            [s -3 active_upstream_runtime_links] == 0
+        } else {
+            fail "the link to the stopped node is still up"
+        }
+        for {set i 0} {$i < 20} {incr i} {
+            R 3 SET "{$tag}:$i" "pr$i"
+        }
+        wait_for_condition 100 50 {
+            [R 0 DEBUG DIGEST] eq [R 3 DEBUG DIGEST]
+        } else {
+            fail "the replica did not get the writes"
+        }
+        R 0 CLUSTER FAILOVER
+        wait_for_condition 100 100 {
+            [lindex [R 0 ROLE] 0] eq "master" && [s 0 multi_master] == 1 && [s -3 multi_master] == 0
+        } else {
+            fail "the failover did not complete"
+        }
+        verify_log_message 0 "*this node is a new primary*" 0
+        restart_server -4 true false
+        wait_for_condition 1000 50 {
+            [mm_cluster_consistent 4 4]
+        } else {
+            fail "cluster B is not ok after the restart"
+        }
+        wait_for_condition 200 100 {
+            [R 4 GET "{$tag}:0"] eq "pr0" && [R 4 GET "{$tag}:19"] eq "pr19"
+        } else {
+            fail "the peer node did not get the frames of the old primary: [R 4 INFO replication]"
+        }
+        for {set i 0} {$i < 20} {incr i} {
+            assert_equal "pr$i" [R 4 GET "{$tag}:$i"]
+        }
+        wait_for_condition 200 100 {
+            [s 0 mm_restart_repair] == 0 && [s -4 mm_restart_repair] == 0
+        } else {
+            fail "the repair did not complete"
+        }
+        wait_for_condition 100 100 {
+            [R 0 DEBUG DIGEST] eq [R 4 DEBUG DIGEST]
+        } else {
+            fail "the shard pair has different data"
+        }
+    }
+
     $ca close
     $cb close
 }
@@ -432,6 +483,52 @@ mm_start_two_clusters 3 0 2 0 {tags {"repl external:skip cluster"}} {
         R 2 CONFIG SET multi-master-peers-map-interval 3600
     }
 
+    test "MM cluster: after a restart without a shutdown save, the peer nodes merge from the node (lost queue)" {
+        R 1 CONFIG SET appendonly yes
+        R 1 CONFIG SET appendfsync always
+        waitForBgrewriteaof [srv -1 client]
+        R 1 CONFIG REWRITE
+        R 4 CONFIG REWRITE
+        wait_for_condition 200 100 {
+            [s -4 mm_restart_repair] == 0
+        } else {
+            fail "the peer node has a repair that does not complete: [R 4 INFO replication]"
+        }
+        catch {R 4 SHUTDOWN SAVE}
+        wait_for_condition 100 100 {
+            [s -1 active_upstream_runtime_links] == 1
+        } else {
+            fail "the link to the stopped node is still up"
+        }
+        set tag [mm_key_in_slot rs: 9600]
+        for {set i 0} {$i < 20} {incr i} {
+            R 1 SET "{$tag}:$i" "rs$i"
+        }
+        exec kill -9 [srv -1 pid]
+        restart_server -1 true false
+        verify_log_message -1 "*not loaded from the last save before a shutdown*" 0
+        restart_server -4 true false
+        assert_equal 0 [s -4 mm_restart_repair]
+        assert_morethan [s -4 mm_cluster_synced_origins] 0
+        wait_for_condition 1000 50 {
+            [mm_cluster_consistent 3 2] && [mm_cluster_consistent 0 3]
+        } else {
+            fail "the clusters are not ok after the restart"
+        }
+        assert_equal rs19 [R 1 GET "{$tag}:19"]
+        wait_for_condition 200 100 {
+            [R 4 GET "{$tag}:0"] eq "rs0" && [R 4 GET "{$tag}:19"] eq "rs19"
+        } else {
+            fail "the peer node did not merge from the restarted node: [R 4 INFO replication]"
+        }
+        wait_for_condition 200 100 {
+            [s -1 mm_restart_repair] == 0
+        } else {
+            fail "the restart repair did not complete: [R 1 INFO replication]"
+        }
+        R 1 CONFIG SET appendonly no
+    }
+
     test "MM cluster: a seed in the same cluster is refused" {
         set peers [lindex [R 0 CONFIG GET multi-master-peers] 1]
         R 0 CONFIG SET multi-master-peers "127.0.0.1:[srv -1 port]"
@@ -448,3 +545,46 @@ mm_start_two_clusters 3 0 2 0 {tags {"repl external:skip cluster"}} {
     $ca close
     $cb close
 }
+
+# Two clusters with data, then multi-master-peers: each primary merges from its peer nodes at the first contact.
+mm_start_two_clusters 2 0 2 0 {tags {"repl external:skip cluster"}} {
+    set ca [valkey_cluster 127.0.0.1:[srv 0 port]]
+    set cb [valkey_cluster 127.0.0.1:[srv -2 port]]
+
+    test "MM cluster: two clusters with data merge at the first contact" {
+        for {set i 0} {$i < 100} {incr i} {
+            $ca set "a:$i" "va$i"
+            $cb set "b:$i" "vb$i"
+        }
+        $ca set both fromA
+        after 5
+        $cb set both fromB
+        $ca set adel x
+        $cb set adel x
+        after 5
+        foreach i {2 3} {
+            catch {R $i DEL adel}
+        }
+        assert_equal 0 [$cb exists adel]
+        assert_equal 0 [s 0 upstream_runtime_entries]
+        mm_two_clusters_connect 2 0 2 0
+        wait_for_condition 200 100 {
+            [mm_cluster_has_keys $cb a: va 100] && [mm_cluster_has_keys $ca b: vb 100] && [$ca get both] eq "fromB" &&
+            [$ca exists adel] == 0
+        } else {
+            fail "the clusters did not merge at the first contact"
+        }
+        assert_equal fromB [$cb get both]
+        wait_for_condition 100 100 {
+            [R 0 DEBUG DIGEST] eq [R 2 DEBUG DIGEST] && [R 1 DEBUG DIGEST] eq [R 3 DEBUG DIGEST]
+        } else {
+            fail "the shard pairs have different data"
+        }
+        foreach i {0 1 2 3} {
+            assert_equal 1 [s -$i mm_cluster_synced_origins]
+        }
+    }
+
+    $ca close
+    $cb close
+} 0

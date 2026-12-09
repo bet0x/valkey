@@ -1834,6 +1834,7 @@ typedef struct rdbSaveInfo {
     dict *mvcc_key_tie_break;                      /* Encoded key tie-break map loaded from RDB AUX. */
     sds mvcc_flush_aux;                            /* mvcc-flush AUX value: "<db>:<ts>,...". */
     sds mvcc_slot_flush_aux;                       /* mvcc-slot-flush AUX value: "<db>:<first-slot>-<last-slot>:<ts>,...". */
+    sds mm_cluster_synced_aux;                     /* mm-cluster-synced AUX value: "<origin>,<origin>,...". */
     list *mvcc_elems_aux;                          /* mvcc-elems-N AUX values (sds), element clocks of one key each. */
     char mm_origin_id[CONFIG_RUN_ID_SIZE + 1];     /* mm-origin-id AUX value, or an empty string. */
     unsigned long long rreplay_seq;                /* mm-replay-seq AUX value. */
@@ -3634,6 +3635,8 @@ sds replicationMMOriginProgressInfo(sds info);
 sds replicationMMLinkStateInfo(sds info);
 sds replicationMMCoverInfo(sds info);
 sds replicationMMCoverAux(void);
+sds replicationMMClusterSyncedAux(void);
+void replicationMMClusterApplyRdb(const rdbSaveInfo *rsi);
 void replicationMMAofFeed(void);
 int replicationMMRewriteAof(rio *aof);
 void replicationMMAofBaseLoaded(const rdbSaveInfo *rsi);

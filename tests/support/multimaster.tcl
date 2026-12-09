@@ -252,25 +252,31 @@ proc mm_cluster_peers_ready {first primaries} {
 # Start two clusters with multi-master between them: cluster A on the servers 0 .. pa+ra-1 and cluster B on the servers
 # pa+ra .. pa+ra+pb+rb-1 (R index). Each cluster has its primaries first, then its replicas. Each node has
 # multi-master-peers with the first node of the other cluster. The code runs when all primaries have links to the
-# other cluster. options must not have overrides.
-proc mm_start_two_clusters {pa ra pb rb options code} {
+# other cluster. options must not have overrides. With connect 0 the clusters are not connected: use
+# mm_two_clusters_connect.
+proc mm_start_two_clusters {pa ra pb rb options code {connect 1}} {
     set na [expr {$pa + $ra}]
     set nb [expr {$pb + $rb}]
     set overrides [list cluster-enabled yes cluster-ping-interval 100 cluster-node-timeout 3000 \
                        active-replica yes multi-master yes repl-diskless-sync-delay 0]
     set options [concat [list overrides $overrides] $options]
-    set setup [list mm_two_clusters_setup $pa $ra $pb $rb]
+    set setup [list mm_two_clusters_setup $pa $ra $pb $rb $connect]
     set old_singledb $::singledb
     set ::singledb 1
     start_multiple_servers [expr {$na + $nb}] $options [list test_fixture "two multi-master clusters" $setup {} $code]
     set ::singledb $old_singledb
 }
 
-proc mm_two_clusters_setup {pa ra pb rb} {
+proc mm_two_clusters_setup {pa ra pb rb connect} {
+    mm_cluster_setup_one 0 $pa $ra
+    mm_cluster_setup_one [expr {$pa + $ra}] $pb $rb
+    if {$connect} { mm_two_clusters_connect $pa $ra $pb $rb }
+}
+
+# Set multi-master-peers on each node of the two clusters of mm_start_two_clusters, and wait for the links.
+proc mm_two_clusters_connect {pa ra pb rb} {
     set na [expr {$pa + $ra}]
     set nb [expr {$pb + $rb}]
-    mm_cluster_setup_one 0 $pa $ra
-    mm_cluster_setup_one $na $pb $rb
     for {set i 0} {$i < $na} {incr i} {
         R $i CONFIG SET multi-master-peers "127.0.0.1:[srv -$na port]"
     }

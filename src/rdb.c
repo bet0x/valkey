@@ -1544,6 +1544,8 @@ void rdbFreeSaveInfo(rdbSaveInfo *rsi) {
     rsi->mvcc_flush_aux = NULL;
     sdsfree(rsi->mvcc_slot_flush_aux);
     rsi->mvcc_slot_flush_aux = NULL;
+    sdsfree(rsi->mm_cluster_synced_aux);
+    rsi->mm_cluster_synced_aux = NULL;
     sdsfree(rsi->mm_applied_aux);
     rsi->mm_applied_aux = NULL;
     sdsfree(rsi->mm_cover_aux);
@@ -1791,6 +1793,12 @@ int rdbSaveInfoAuxFields(rio *rdb, int rdbflags, rdbSaveInfo *rsi) {
             sdsfree(cover);
             if (cover_ret == -1) return -1;
             if (server.mm_own_replid && rdbSaveAuxFieldStrStr(rdb, "mm-own-replid", server.replid) == -1) return -1;
+            sds synced = replicationMMClusterSyncedAux();
+            if (synced) {
+                int ret = rdbSaveAuxField(rdb, "mm-cluster-synced", 17, synced, sdslen(synced));
+                sdsfree(synced);
+                if (ret == -1) return -1;
+            }
             if ((rdbflags & RDBFLAGS_SHUTDOWN) && server.mm_restart_repair == 0 &&
                 rdbSaveAuxFieldStrStr(rdb, "mm-shutdown-save", server.mm_origin_id) == -1) return -1;
         }
@@ -4504,6 +4512,11 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
                 if (rsi) {
                     sdsfree(rsi->mvcc_slot_flush_aux);
                     rsi->mvcc_slot_flush_aux = sdsdup(objectGetVal(auxval));
+                }
+            } else if (!strcasecmp(objectGetVal(auxkey), "mm-cluster-synced")) {
+                if (rsi) {
+                    sdsfree(rsi->mm_cluster_synced_aux);
+                    rsi->mm_cluster_synced_aux = sdsdup(objectGetVal(auxval));
                 }
             } else if (!strncasecmp(objectGetVal(auxkey), "mvcc-elems-", 11)) {
                 if (rsi) {
