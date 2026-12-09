@@ -1573,6 +1573,8 @@ static void mvccMergeTypeConflictsAfterLoad(void);
 static void mvccMergeDiscardPending(void);
 static int mvccMergeLoadedKey(serverDb *db, sds key, robj *val, long long *expire, const rdbSaveInfo *rsi);
 static int mvccMergeTombstone(int dbid, robj *keyobj, const rdbSaveInfo *rsi, sds mvcc_key, uint64_t ts);
+static int mvccUnclockedElementPeerWins(robj *peer, robj *local, sds name);
+static long long mvccUnclockedTtlRank(long long expire);
 
 static void mmAppliedLoad(const rdbSaveInfo *rsi, int replace);
 static void mvccDigestRecompute(void);
@@ -3839,6 +3841,7 @@ static list *mvcc_merge_type_conflicts = NULL;
 /* A loaded key and the local key have different types: the key with the newer clock stays.
  * Keep the clock of the other key, so that after the load it is an old DEL for the key that stays, as for a replayed write. */
 static void mvccMergeNoteTypeConflict(int dbid, robj *keyobj, uint64_t ts, const char *tie_break) {
+    if (ts == 0) return;
     if (mvcc_merge_type_conflicts == NULL) mvcc_merge_type_conflicts = listCreate();
     mvccMergeTypeConflict *t = zmalloc(sizeof(*t));
     t->dbid = dbid;
@@ -5497,11 +5500,14 @@ static mvccKeyElems *mvccSyntheticKeyElems(uint64_t ts, const char *tie_break) {
 /* Merge a hash, set or sorted set of a peer RDB into the local key, element by element.
  * peer is the loaded object (NULL if the peer has no such key), pe the element clocks of the peer (NULL if it has none).
  * For each element, the side with the newer element clock (or reset clock, if the element has no clock) wins.
- * The newer meta clock gives the key TTL. The changes go through local commands, so the AOF gets them. */
+ * If neither side has a clock for an element, mvccUnclockedElementPeerWins() gives the winner, and the element gets no clock.
+ * The newer meta clock gives the key TTL; if neither side has a meta clock, the TTL with the higher rank wins.
+ * The changes go through local commands, so the AOF gets them. */
 static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long peer_expire, mvccKeyElems *pe, uint64_t peer_ts, const char *peer_tb) {
     mvccMarkKey(dbid, keyobj);
     serverDb *db = createDatabaseIfNeeded(dbid);
     robj *local = dbFind(db, objectGetVal(keyobj));
+    long long local_expire = local ? getExpire(db, keyobj) : -1;
     int type = peer ? peer->type : (local ? local->type : OBJ_HASH);
     mvccKeyElems *synthetic = NULL;
     if (pe == NULL || pe->key.ts != peer_ts || !mvccTieBreakEqual(pe->key.tie_break, peer_tb)) pe = synthetic = mvccSyntheticKeyElems(peer_ts, peer_tb);
@@ -5531,8 +5537,9 @@ static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long pe
         dictEntry *pe_de = dictFind(pe->elems, name);
         mvccClock *lc = le_de ? dictGetVal(le_de) : &le->reset;
         mvccClock *pc = pe_de ? dictGetVal(pe_de) : &pe->reset;
-        if (!mvccClockIsNewer(pc->ts, pc->tie_break, lc)) continue;
-        if (mvccClockChanges(pc->ts, pc->tie_break, lc)) mvccMergeNoteChange();
+        int unclocked = pc->ts == 0 && lc->ts == 0;
+        if (unclocked ? !mvccUnclockedElementPeerWins(peer, local, name) : !mvccClockIsNewer(pc->ts, pc->tie_break, lc)) continue;
+        if (unclocked || mvccClockChanges(pc->ts, pc->tie_break, lc)) mvccMergeNoteChange();
 
         robj *value;
         long long expiry;
@@ -5556,6 +5563,7 @@ static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long pe
             if (value) decrRefCount(value);
             del[del_argc++] = createStringObject(name, sdslen(name));
         }
+        if (unclocked) continue;
         mvccClock *copy = zcalloc(sizeof(*copy));
         mvccClockSet(copy, pc->ts, pc->tie_break);
         if (le_de) {
@@ -5587,7 +5595,15 @@ static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long pe
         mvccClockSet(&le->reset, pe->reset.ts, pe->reset.tie_break);
     }
     if (mvccClockIsNewer(pe->value.ts, pe->value.tie_break, &le->value)) mvccClockSet(&le->value, pe->value.ts, pe->value.tie_break);
-    if (mvccClockIsNewer(pe->meta.ts, pe->meta.tie_break, &le->meta)) {
+    if (peer != NULL && pe->meta.ts == 0 && le->meta.ts == 0) {
+        int take = local == NULL || mvccUnclockedTtlRank(peer_expire) > mvccUnclockedTtlRank(local_expire);
+        if (take && dbFind(db, objectGetVal(keyobj)) != NULL && getExpire(db, keyobj) != peer_expire) {
+            if (local != NULL) mvccMergeNoteChange();
+            robj **ttl = mvccArgv(peer_expire == -1 ? 2 : 3, peer_expire == -1 ? "PERSIST" : "PEXPIREAT", keyobj);
+            if (peer_expire != -1) ttl[2] = createStringObjectFromLongLong(peer_expire);
+            mvccExecLocal(dbid, ttl, peer_expire == -1 ? 2 : 3);
+        }
+    } else if (mvccClockIsNewer(pe->meta.ts, pe->meta.tie_break, &le->meta)) {
         if (mvccClockChanges(pe->meta.ts, pe->meta.tie_break, &le->meta)) mvccMergeNoteChange();
         mvccClockSet(&le->meta, pe->meta.ts, pe->meta.tie_break);
         if (peer == NULL) peer_expire = pe->expire != MVCC_EXPIRE_UNKNOWN ? pe->expire : -1;
@@ -5691,6 +5707,61 @@ static void mvccMergeDiscardPending(void) {
     mvccFreePeerKeyElems();
 }
 
+/* Return the rank of a TTL in a merge without clocks: no TTL (-1) has the highest rank, and a later TTL has a higher rank. */
+static long long mvccUnclockedTtlRank(long long expire) {
+    return expire == -1 ? LLONG_MAX : expire;
+}
+
+/* Both sides of a merge have the key, and neither side has a clock for its value: the data was written before
+ * multi-master was on, or loaded from an RDB without MVCC state. No clock gives the order, so the content gives it:
+ * the value with the higher value digest wins; with the same value, the TTL with the higher rank wins; then the higher
+ * dump payload wins (for a module type without a digest). All nodes compare the same two keys, so all nodes keep the
+ * same key, in each merge order. Return 1 if the peer key wins. */
+static int mvccUnclockedPeerWins(serverDb *db, robj *keyobj, robj *peer, long long peer_expire, robj *local, long long local_expire) {
+    unsigned char pd[20] = {0}, ld[20] = {0};
+    mixObjectValueDigest(db, keyobj, pd, peer);
+    mixObjectValueDigest(db, keyobj, ld, local);
+    int cmp = memcmp(pd, ld, sizeof(pd));
+    if (cmp != 0) return cmp > 0;
+    if (peer_expire != local_expire) return mvccUnclockedTtlRank(peer_expire) > mvccUnclockedTtlRank(local_expire);
+    rio a, b;
+    createDumpPayload(&a, peer, keyobj, db->id);
+    createDumpPayload(&b, local, keyobj, db->id);
+    size_t alen = sdslen(a.io.buffer.ptr), blen = sdslen(b.io.buffer.ptr);
+    cmp = memcmp(a.io.buffer.ptr, b.io.buffer.ptr, alen < blen ? alen : blen);
+    if (cmp == 0) cmp = (alen > blen) - (alen < blen);
+    sdsfree(a.io.buffer.ptr);
+    sdsfree(b.io.buffer.ptr);
+    return cmp > 0;
+}
+
+/* Merge of one element of a hash, set or sorted set when neither side has a clock for the element. Return 1 if the
+ * peer element wins: the local key does not have the element, or the peer value (the score for a sorted set) is
+ * higher, or with the same value the peer field TTL has the higher rank. An element that only the local key has stays:
+ * without clocks, a merge keeps the union of the elements. */
+static int mvccUnclockedElementPeerWins(robj *peer, robj *local, sds name) {
+    robj *pv, *lv;
+    long long pexp, lexp;
+    if (!mvccReadElement(peer, name, &pv, &pexp)) return 0;
+    if (!mvccReadElement(local, name, &lv, &lexp)) {
+        if (pv) decrRefCount(pv);
+        return 1;
+    }
+    int cmp = 0;
+    if (pv && lv && peer->type == OBJ_ZSET) {
+        long double ps = 0, ls = 0;
+        getLongDoubleFromObject(pv, &ps);
+        getLongDoubleFromObject(lv, &ls);
+        cmp = (ps > ls) - (ps < ls);
+    } else if (pv && lv) {
+        cmp = compareStringObjects(pv, lv);
+    }
+    if (cmp == 0 && pexp != lexp) cmp = mvccUnclockedTtlRank(pexp) > mvccUnclockedTtlRank(lexp) ? 1 : -1;
+    if (pv) decrRefCount(pv);
+    if (lv) decrRefCount(lv);
+    return cmp > 0;
+}
+
 /* Return 1 if a peer clock wins against a local clock in a merge. A clock 0 (no clock) never wins against a clock.
  * With equal clocks, the higher tie-break wins. */
 static int mvccLoadedClockWins(const mvccClock *peer, const mvccClock *local) {
@@ -5782,6 +5853,8 @@ static void mvccMergeTakePeerValue(int dbid, robj *keyobj, const mvccKeyElems *p
 
 /* Merge a loaded key that is not merged element by element: the newer value clock gives the value, and the newer
  * TTL clock gives the TTL, so a TTL write of one side and an older value write of the other side both stay.
+ * If both sides have the key and neither side has a value clock, mvccUnclockedPeerWins() gives the value, and the TTL
+ * goes with the value if neither side has a TTL clock.
  * Return 1 if the caller adds the loaded key with the TTL in *expire, 0 if it discards it. */
 static int mvccMergeLoadedKey(serverDb *db, sds key, robj *val, long long *expire, const rdbSaveInfo *rsi) {
     robj keyobj;
@@ -5794,8 +5867,12 @@ static int mvccMergeLoadedKey(serverDb *db, sds key, robj *val, long long *expir
     sdsfree(mvcc_key);
     int value_peer = mvccLoadedClockWins(&pv, &lv);
     int ttl_peer = mvccLoadedClockWins(&pm, &lm);
-    long long final_expire = ttl_peer ? pexp : lexp;
     robj *local = dbFind(db, key);
+    if (local != NULL && pv.ts == 0 && lv.ts == 0) {
+        value_peer = mvccUnclockedPeerWins(db, &keyobj, val, pexp, local, lexp);
+        if (pm.ts == 0 && lm.ts == 0) ttl_peer = value_peer;
+    }
+    long long final_expire = ttl_peer ? pexp : lexp;
 
     if (!value_peer) {
         if (local != NULL && local->type != val->type) mvccMergeNoteTypeConflict(db->id, &keyobj, pv.ts, pv.tie_break);

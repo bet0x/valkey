@@ -266,7 +266,14 @@ valkey-cli -p 6379 CONFIG SET multi-master-no-forward no
    replicas), a node does not change its data: the frames of its peers wait on their links and apply after the pause.
    A merge in cluster mode also waits. No write is lost, and the replication offset of the paused node does not change,
    so a failover can complete while the peers write.
-9. Treat this guide as an experimental validation setup.
+9. Data that a node has before multi-master is on (or that it loads from an RDB without MVCC state) has no clock.
+   The first link between two nodes does a full sync with merge. If both nodes have a key without a clock, all nodes
+   keep the same value: the content gives the order. A hash, set or sorted set keeps the union of its elements; for an
+   element on both nodes, the higher value (or score) wins. A key with a clock always wins against a key without one.
+   A write that does not replicate (for example `DEBUG POPULATE`, or a module write without replication) makes a key
+   without a clock on one node only. The convergence check (`mm_digest`) compares clocks, so it does not see such a key.
+   Use `DEBUG DIGEST` on idle nodes to compare the data.
+10. Treat this guide as an experimental validation setup.
 
 ## 10) Multi-master between clusters (cluster mode)
 

@@ -155,10 +155,9 @@ void mixStringObjectDigest(unsigned char *digest, robj *o) {
  * Note that this function does not reset the initial 'digest' passed, it
  * will continue mixing this object digest to anything that was already
  * present. */
-void xorObjectDigest(serverDb *db, robj *keyobj, unsigned char *digest, robj *o) {
+void mixObjectValueDigest(serverDb *db, robj *keyobj, unsigned char *digest, robj *o) {
     uint32_t aux = htonl(objectGetType(o));
     mixDigest(digest, &aux, sizeof(aux));
-    long long expiretime = objectGetExpire(o);
     char buf[128];
 
     /* Save the key and associated value */
@@ -287,8 +286,13 @@ void xorObjectDigest(serverDb *db, robj *keyobj, unsigned char *digest, robj *o)
     } else {
         serverPanic("Unknown object type");
     }
+}
+
+/* Mix the value of 'o' into 'digest' with mixObjectValueDigest(), then add a mark if the key has an expire. */
+void xorObjectDigest(serverDb *db, robj *keyobj, unsigned char *digest, robj *o) {
+    mixObjectValueDigest(db, keyobj, digest, o);
     /* If the key has an expire, add it to the mix */
-    if (expiretime != -1) xorDigest(digest, "!!expire!!", 10);
+    if (objectGetExpire(o) != -1) xorDigest(digest, "!!expire!!", 10);
 }
 
 /* Compute the dataset digest. Since keys, sets elements, hashes elements
