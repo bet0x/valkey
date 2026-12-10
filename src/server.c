@@ -8072,10 +8072,10 @@ void loadDataFromDisk(void) {
 
             replicationApplyRdbConfiguredUpstreams(&rsi);
             replicationApplyRdbUpstreamRuntimeState(&rsi);
+            replicationApplyRdbOrigin(&rsi);
             replicationApplyRdbMVCCState(&rsi);
             replicationMMCoverLoad(&rsi, 0, 1);
             replicationApplyRdbRReplaySeen(&rsi);
-            replicationApplyRdbOrigin(&rsi);
             replicationMMClusterApplyRdb(&rsi);
 
             /* Restore the replication ID / offset from the RDB file. */

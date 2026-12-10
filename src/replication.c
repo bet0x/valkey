@@ -85,6 +85,10 @@ static void mmClusterMergeSessionStarted(sds origin, const char *token);
 static void mmClusterMergeConfirmed(sds origin, const char *token);
 static void mmClusterSendMerged(valkeyUpstreamRuntime *runtime);
 static void mmClusterStartupRepair(void);
+static uint64_t mmClusterHeartbeatClock(void);
+static int mmClusterSyncedHas(const char *origin);
+static void mmClusterPeerOrigin(valkeyUpstreamRuntime *runtime, sds origin);
+static void mmClusterUnlinkReceive(sds origin, unsigned long long claim);
 static int mmMergeSessionRunsFor(const char *host, int port);
 static sds mmSlotRangesEncode(const unsigned char *bits);
 static int mmSlotRangesDecode(const char *s, size_t len, unsigned char *bits);
@@ -328,6 +332,30 @@ static void upstreamRuntimeHandleLinkLost(valkeyUpstreamRuntime *runtime) {
 
 /* The cap drops the oldest entries. A dropped entry that was sent on the current link only waits for its ACK,
  * so delivery continues. A dropped entry that was not sent is lost, and the peer then needs a full sync. */
+/* Return the clock in the header of an encoded RREPLAY frame (RREPLAY <origin> <dbid> <replay-id> <mvcc-ts> ...), the
+ * lowest clock of the frame, or 0 if the frame has no valid clock. */
+static uint64_t mmFrameClock(const sds frame) {
+    const char *p = frame, *end = frame + sdslen(frame);
+    if (p >= end || *p != '*') return 0;
+    const char *eol = memchr(p, '\r', end - p);
+    long long n = 0;
+    if (eol == NULL || !string2ll(p + 1, eol - p - 1, &n) || n < 5) return 0;
+    p = eol + 2;
+    for (int i = 0; i < 5; i++) {
+        if (p >= end || *p != '$') return 0;
+        eol = memchr(p, '\r', end - p);
+        long long len = 0;
+        if (eol == NULL || !string2ll(p + 1, eol - p - 1, &len) || len < 0 || eol + 2 + len + 2 > end) return 0;
+        const char *data = eol + 2;
+        if (i == 4) {
+            unsigned long long ts = 0;
+            return string2ull(data, (size_t)len, &ts) ? ts : 0;
+        }
+        p = data + len + 2;
+    }
+    return 0;
+}
+
 static rreplayPendingFrame *upstreamRuntimeQueueReplayFrame(valkeyUpstreamRuntime *runtime, unsigned long long replay_id, const sds frame) {
     if (!upstreamRuntimeSupportsReplayQueue(runtime) || replay_id == 0 || frame == NULL) return NULL;
     if (runtime->replay_fullsync_required) {
@@ -347,6 +375,7 @@ static rreplayPendingFrame *upstreamRuntimeQueueReplayFrame(valkeyUpstreamRuntim
     entry->frame = sdsdup(frame);
     entry->sent_once = 0;
     entry->moved = 0;
+    entry->clock = server.cluster_enabled ? mmFrameClock(frame) : 0;
     listAddNodeTail(runtime->replay_pending_frames, entry);
 
     if (server.rreplay_pending_max_entries > 0) {
@@ -600,15 +629,19 @@ static void disconnectUpstreamForwardingLink(valkeyUpstreamRuntime *runtime, int
     runtime->last_io_sec = -1;
 }
 
+/* Free a link. Outside cluster mode the progress of the origin of the upstream goes too. In cluster mode it stays: the
+ * link of the other direction (the frames of the origin to this node) is not this link, and the origin can still have
+ * frames in flight to this node. It goes with REPLCONF mm-unlink or after mvcc-tombstone-max-age (mmOriginProgressCron()). */
 static void freeUpstreamRuntimeEntry(valkeyUpstreamRuntime *runtime) {
     if (runtime == NULL) return;
     mmClusterForgetRuntime(runtime);
     disconnectUpstreamForwardingLink(runtime, 1);
     if (runtime->peer_origin_id) {
         mmCoverForgetOrigin(runtime->peer_origin_id);
-        dictDelete(server.mm_origin_progress, runtime->peer_origin_id);
+        if (!server.cluster_enabled) dictDelete(server.mm_origin_progress, runtime->peer_origin_id);
     }
     sdsfree(runtime->peer_origin_id);
+    sdsfree(runtime->mm_prev_origin_id);
     if (runtime->replay_pending_frames) {
         listRelease(runtime->replay_pending_frames);
         runtime->replay_pending_frames = NULL;
@@ -684,6 +717,7 @@ static valkeyUpstreamRuntime *ensureUpstreamRuntimeEntry(const char *host, int p
     runtime->replay_fullsync_required = 0;
     runtime->replay_dropped_inflight = 0;
     runtime->peer_origin_id = NULL;
+    runtime->mm_prev_origin_id = NULL;
     runtime->mm_cover_runs = NULL;
     runtime->mm_clock_unsupported = 0;
     runtime->mm_digest_unsupported = 0;
@@ -924,11 +958,14 @@ static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
                 if (line_len == 10 + CONFIG_RUN_ID_SIZE && !strncmp(runtime->replybuf, "+MMORIGIN ", 10)) {
                     sds id = sdsnewlen(runtime->replybuf + 10, CONFIG_RUN_ID_SIZE);
                     if (isValidReplicationUUID(id)) {
+                        if (runtime->mm_cluster) mmClusterPeerOrigin(runtime, id);
                         sdsfree(runtime->peer_origin_id);
                         runtime->peer_origin_id = id;
                     } else {
                         sdsfree(id);
                     }
+                } else if (line_len == 11 && !strncmp(runtime->replybuf, "+MMUNLINKED", 11)) {
+                    runtime->mm_unlinked = 1;
                 } else if (line_len == 9 && !strncmp(runtime->replybuf, "+MMREPAIR", 9)) {
                     mmDivergenceRepairRequest(runtime);
                 } else if (line_len > 9 && !strncmp(runtime->replybuf, "+MMLINKS ", 9)) {
@@ -952,6 +989,10 @@ static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
                 } else if (strstr(line, "mm-repair")) {
                     serverLog(LL_WARNING, "Upstream %s:%d does not support REPLCONF mm-repair: it cannot merge the frames of this node that it lost.",
                               runtime->host ? runtime->host : "?", runtime->port);
+                } else if (strstr(line, "mm-unlink")) {
+                    serverLog(LL_NOTICE, "Upstream %s:%d does not support REPLCONF mm-unlink. It keeps the progress of this node until mvcc-tombstone-max-age.",
+                              runtime->host ? runtime->host : "?", runtime->port);
+                    runtime->mm_unlinked = 1;
                 } else if (strstr(line, "mm-cover")) {
                     if (!runtime->mm_cover_unsupported)
                         serverLog(LL_NOTICE, "Upstream %s:%d does not support REPLCONF mm-cover. GC by progress outside a closed mesh stops.",
@@ -1073,7 +1114,12 @@ static void connectConfiguredUpstreamForwardLink(connection *conn) {
     runtime->mm_boot_unsupported = 0;
     runtime->mm_cover_unsupported = 0;
     runtime->mm_links_peer_known = 0;
-    sdsfree(runtime->peer_origin_id);
+    if (runtime->mm_cluster && runtime->peer_origin_id) {
+        sdsfree(runtime->mm_prev_origin_id);
+        runtime->mm_prev_origin_id = runtime->peer_origin_id;
+    } else {
+        sdsfree(runtime->peer_origin_id);
+    }
     runtime->peer_origin_id = NULL;
 
     connSetReadHandler(conn, discardUpstreamForwardReplies);
@@ -1580,6 +1626,8 @@ static void mmAppliedLoad(const rdbSaveInfo *rsi, int replace);
 static void mvccDigestRecompute(void);
 static void mvccMarkKey(int dbid, robj *keyobj);
 static void mvccMarkComposed(sds mvcc_key);
+static void mvccGcMarkForReplicas(sds mvcc_key);
+static void mvccGcFeedReplicas(void);
 static void mvccSlotStateCron(void);
 static int mvccKeyClockAdd(sds mvcc_key, uint64_t *clockp);
 static int mvcc_aof_paused;
@@ -1661,10 +1709,14 @@ static int isValidReplicationUUID(sds uuid) {
 }
 
 #define RREPLAY_DEDUP_MAX_ENTRIES 10000
-/* Use the origin ID of the RDB loaded at startup, if the multi-master-origin-id config is not set. */
+/* Use the origin ID of the multi-master-origin-id config, else the origin ID of the RDB loaded at startup. Call it before
+ * the other multi-master state of the RDB is applied: replicationMMCoverLoad() must know the own origin ID, else it
+ * adds the own origin as a peer origin, and this node is never closed (mmOriginProgressLocalClosed()). */
 void replicationApplyRdbOrigin(const rdbSaveInfo *rsi) {
     if (rsi == NULL) return;
-    if (rsi->mm_origin_id[0] != '\0' && server.mm_origin_id_config == NULL) {
+    if (server.mm_origin_id_config != NULL) {
+        memcpy(server.mm_origin_id, server.mm_origin_id_config, sizeof(server.mm_origin_id));
+    } else if (rsi->mm_origin_id[0] != '\0') {
         sds id = sdsnew(rsi->mm_origin_id);
         if (isValidReplicationUUID(id)) memcpy(server.mm_origin_id, rsi->mm_origin_id, sizeof(server.mm_origin_id));
         sdsfree(id);
@@ -1871,13 +1923,16 @@ static mmOriginProgress *mmOriginProgressLookup(sds origin, int create) {
 }
 
 /* All frames of the origin up to this replay id and clock were applied: they arrived in order on its forward link.
- * After a gap (frames of the origin were lost) the progress stays until the sync from the origin completes. */
+ * After a gap (frames of the origin were lost) the progress stays until the sync from the origin completes.
+ * In cluster mode a frame does not move the clock: an older frame of the origin can come later from another link
+ * (-MMMOVED). Only the heartbeat moves it (mmClusterHeartbeatClock() at the origin). */
 static void mmOriginProgressDirect(sds origin, unsigned long long replay_id, uint64_t clock) {
     mmOriginProgress *p = mmOriginProgressLookup(origin, 1);
     p->direct = 1;
     p->updated = server.unixtime;
     if (p->gap) return;
     if (replay_id > p->replay_id) p->replay_id = replay_id;
+    if (server.cluster_enabled) return;
     if (clock > p->clock) p->clock = clock;
     if (p->clock > p->cover) p->cover = p->clock;
 }
@@ -1960,7 +2015,9 @@ static uint64_t mmOriginProgressLocalMin(void) {
 
 /* Return 1 if this node gets the frames of each origin that it knows on a direct link:
  * - no origin arrives only by relay or in the stream of the primary
- * - the current primary is a direct origin, and the primary link is up (a full sync can bring older data) */
+ * - the current primary is a direct origin, and the primary link is up (a full sync can bring older data)
+ * - in cluster mode, this node merged from each origin (first contact): the data of an origin from before its link
+ *   comes with a merge, not with frames, so a tombstone must stay until that merge */
 static int mmOriginProgressLocalClosed(void) {
     if (server.mm_restart_repair) return 0;
     if (server.primary_host) {
@@ -1976,6 +2033,7 @@ static int mmOriginProgressLocalClosed(void) {
     while ((de = dictNext(di)) != NULL) {
         mmOriginProgress *p = dictGetVal(de);
         if (!p->direct || p->gap) closed = 0;
+        if (server.cluster_enabled && !mmClusterSyncedHas(dictGetKey(de))) closed = 0;
     }
     dictReleaseIterator(di);
     return closed;
@@ -1983,7 +2041,9 @@ static int mmOriginProgressLocalClosed(void) {
 
 /* Return 1 if each node of the mesh gets the frames of each origin on a direct link (a closed mesh). 0 if:
  * - this node is not closed (mmOriginProgressLocalClosed()), or has no direct origin
- * - a direct origin sends no heartbeat (an old version), is not closed, or sees other members than this node */
+ * - a direct origin sends no heartbeat (an old version), is not closed, or sees other members than this node
+ * In cluster mode the members are not compared: each node has links only to the owners of its slots, and each frame of
+ * an origin for a slot of this node comes on the link of the origin to this node. */
 static int mmOriginProgressMeshIsClosed(void) {
     if (!server.active_replica || !server.multi_master || dictSize(server.mm_origin_progress) == 0) return 0;
     if (!mmOriginProgressLocalClosed()) return 0;
@@ -1993,7 +2053,7 @@ static int mmOriginProgressMeshIsClosed(void) {
     dictEntry *de;
     while ((de = dictNext(di)) != NULL) {
         mmOriginProgress *p = dictGetVal(de);
-        if (!p->heartbeat || !p->peer_closed || p->peer_members != members) {
+        if (!p->heartbeat || !p->peer_closed || (!server.cluster_enabled && p->peer_members != members)) {
             closed = 0;
             break;
         }
@@ -3133,7 +3193,8 @@ static int upstreamRuntimeHasUnsentFrames(valkeyUpstreamRuntime *runtime) {
 }
 
 /* Send the clock of this node on each forward link (REPLCONF mm-clock), one time each second. In cluster mode there is
- * no relay, so no link state (mm-links) and no relay cover (mm-cover).
+ * no relay, so no link state (mm-links) and no relay cover (mm-cover), and the clock is mmClusterHeartbeatClock(): a frame
+ * that waits on another link can move to any peer node. A link that waits for its removal (mm-unlink) gets nothing.
  * Only when all frames for the upstream were sent: the upstream processes them before the heartbeat on the same link.
  * Not after a gap (frames dropped by the queue cap), because then the upstream did not get all frames up to the clock. */
 static void upstreamRuntimeSendClockHeartbeats(void) {
@@ -3152,10 +3213,11 @@ static void upstreamRuntimeSendClockHeartbeats(void) {
     while ((ln = listNext(&li)) != NULL) {
         valkeyUpstreamRuntime *runtime = listNodeValue(ln);
         if (runtime == NULL || runtime->mm_clock_unsupported || !upstreamRuntimeLinkIsUp(runtime)) continue;
-        if (runtime->replay_fullsync_required || runtime->replay_dropped_inflight > 0) continue;
+        if (runtime->replay_fullsync_required || runtime->replay_dropped_inflight > 0 || runtime->mm_unlink_sent) continue;
         if (upstreamRuntimeHasUnsentFrames(runtime)) continue;
         if (value_len < 0) {
-            value_len = snprintf(value, sizeof(value), "%llu:%llu:%llx:%d", (unsigned long long)mvccNextLocalClock(),
+            uint64_t hb_clock = server.cluster_enabled ? mmClusterHeartbeatClock() : mvccNextLocalClock();
+            value_len = snprintf(value, sizeof(value), "%llu:%llu:%llx:%d", (unsigned long long)hb_clock,
                                  (unsigned long long)mmOriginProgressLocalMin(), (unsigned long long)mmOriginProgressMembers(),
                                  mmOriginProgressLocalClosed());
         }
@@ -4573,6 +4635,7 @@ static void mvccGcKeyElemsScan(void *privdata, void *entry) {
         mvccClock *c = dictGetVal(ede);
         if (c->ts >= gc->cutoff) continue;
         mvccMarkComposed(mvcc_key);
+        mvccGcMarkForReplicas(mvcc_key);
         if (c->ts > e->reset.ts) mvccClockSet(&e->reset, c->ts, c->tie_break);
         dictDelete(e->elems, dictGetKey(ede));
     }
@@ -4591,6 +4654,7 @@ static unsigned long mvccGcScanStep(dict *d, unsigned long cursor, hashtableScan
     while ((ln = listNext(&li)) != NULL) {
         sds mvcc_key = listNodeValue(ln);
         mvccMarkComposed(mvcc_key);
+        mvccGcMarkForReplicas(mvcc_key);
         if (d == server.mvcc_key_clock) server.mvcc_digest ^= mvccDigestEntry(mvcc_key);
         dictDelete(d, mvcc_key);
         if (also1) dictDelete(also1, mvcc_key);
@@ -4609,7 +4673,11 @@ static unsigned long mvccGcScanStep(dict *d, unsigned long cursor, hashtableScan
  * - the progress clock (mmOriginProgressSafeClock() in a closed mesh, mmCoverSafeClock() in each topology): no frame with an
  *   older clock can arrive, so this is always safe
  * - now - mvcc-tombstone-max-age: a frame that arrives later than this age after its write can change data that a newer write deleted
- * Not the progress clock in cluster mode: a frame moved to another node (-MMMOVED) arrives after newer frames of its origin. */
+ * In cluster mode the progress clock comes only from heartbeats (mmClusterHeartbeatClock()), and there is no cover.
+ * Multi-master is not active on a replica in cluster mode, so a replica does not remove state itself: the primary sends
+ * the new state of each changed key to its replicas (mvccGcFeedReplicas()), and does not remove state during a pause of
+ * the replication (a manual failover): the replica must have the same state when it becomes the primary.
+ * DEBUG MM-GC-PAUSE 1 stops the removal (tests that count the MVCC state); the progress clock still moves. */
 void replicationMVCCTombstoneCron(void) {
     if (!server.active_replica || !server.multi_master) {
         server.mvcc_gc_progress_clock = 0;
@@ -4621,15 +4689,17 @@ void replicationMVCCTombstoneCron(void) {
     uint64_t cutoff = 0;
     if (server.mvcc_tombstone_max_age > 0 && server.mvcc_tombstone_max_age < now / 1000000)
         cutoff = (uint64_t)(now - server.mvcc_tombstone_max_age * 1000000);
-    server.mvcc_gc_progress_clock = server.cluster_enabled ? 0 : mmOriginProgressSafeClock();
+    server.mvcc_gc_progress_clock = mmOriginProgressSafeClock();
     mm_cover.safe = server.cluster_enabled ? 0 : mmCoverSafeClock();
     if (mm_cover.safe > server.mvcc_gc_progress_clock) server.mvcc_gc_progress_clock = mm_cover.safe;
     if (server.mvcc_gc_progress_clock > cutoff) cutoff = server.mvcc_gc_progress_clock;
     if (cutoff == 0) return;
+    if (server.debug_mm_gc_pause || (server.cluster_enabled && isPausedActions(PAUSE_ACTION_REPLICA))) return;
     if (server.mvcc_key_clock)
         clock_cursor = mvccGcScanStep(server.mvcc_key_clock, clock_cursor, mvccGcKeyClockScan, cutoff, server.mvcc_key_tie_break, server.mvcc_key_elems);
     if (server.mvcc_key_elems)
         elems_cursor = mvccGcScanStep(server.mvcc_key_elems, elems_cursor, mvccGcKeyElemsScan, cutoff, NULL, NULL);
+    mvccGcFeedReplicas();
     replicationMMSlotExportFeed();
 }
 
@@ -4932,6 +5002,7 @@ typedef struct mvccStateRecord {
 
 static dict *mvcc_aof_dirty = NULL;
 static dict *mvcc_export_dirty = NULL;
+static dict *mvcc_gc_dirty = NULL;
 static int mvcc_aof_paused = 0;
 
 static int mvccAofTracking(void) {
@@ -5006,6 +5077,43 @@ static void mvccStateRecordReset(mvccStateRecord *r) {
     for (int j = 0; j < r->argc; j++) decrRefCount(r->argv[j]);
     r->argc = 0;
     r->keys = 0;
+}
+
+/* Cluster mode: mark a key whose MVCC state the tombstone GC changed, for the replicas of this node
+ * (mvccGcFeedReplicas()). */
+static void mvccGcMarkForReplicas(sds mvcc_key) {
+    if (!server.cluster_enabled || (server.repl_backlog == NULL && listLength(server.replicas) == 0)) return;
+    mvccMarkIn(&mvcc_gc_dirty, mvcc_key);
+}
+
+/* Cluster mode: send the MVCC state of each key that the tombstone GC changed to the replication stream of this node
+ * only (PROPAGATE_MM_LOCAL), as KEY items (MVCC_STATE_KEYS_PER_RECORD keys in each record). A key without a clock and
+ * without an element entry is a KEY item with ts 0 and an empty entry: the replica removes its state. The peer nodes
+ * do not get the items: each primary removes old state itself. */
+static void mvccGcFeedReplicas(void) {
+    if (mvcc_gc_dirty == NULL || dictSize(mvcc_gc_dirty) == 0) return;
+    enterExecutionUnit(1, 0);
+    mvccStateRecord r = {0};
+    dictIterator *di = dictGetIterator(mvcc_gc_dirty);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        sds mvcc_key = dictGetKey(de);
+        dictEntry *ce = server.mvcc_key_clock ? dictFind(server.mvcc_key_clock, mvcc_key) : NULL;
+        uint64_t *clockp = ce ? dictGetVal(ce) : NULL;
+        if (r.argc == 0) mvccStateRecordAddClock(&r);
+        mvccStateRecordAddKey(&r, mvcc_key, clockp ? *clockp : 0);
+        if (r.keys == MVCC_STATE_KEYS_PER_RECORD) {
+            alsoPropagate(-1, r.argv, r.argc, PROPAGATE_MM_LOCAL, -1);
+            mvccStateRecordReset(&r);
+        }
+    }
+    dictReleaseIterator(di);
+    if (r.argc > 1) alsoPropagate(-1, r.argv, r.argc, PROPAGATE_MM_LOCAL, -1);
+    mvccStateRecordReset(&r);
+    zfree(r.argv);
+    dictEmpty(mvcc_gc_dirty, NULL);
+    exitExecutionUnit();
+    postExecutionUnitOperations();
 }
 
 /* Write a record to the AOF. queued: the record goes after the commands that wait for the end of the current
@@ -5396,10 +5504,10 @@ int replicationMMSlotSnapshot(rio *aof, list *slot_ranges) {
  * base is used only before this process sets its origin ID (startup). */
 void replicationMMAofBaseLoaded(const rdbSaveInfo *rsi) {
     if (rsi == NULL || !server.active_replica || !server.multi_master) return;
+    if (server.rreplay_boot_seq == 0) replicationApplyRdbOrigin(rsi);
     replicationApplyRdbMVCCState(rsi);
     replicationMMCoverLoad(rsi, 0, 1);
     replicationApplyRdbRReplaySeen(rsi);
-    if (server.rreplay_boot_seq == 0) replicationApplyRdbOrigin(rsi);
 }
 
 /* An AOF load starts: the MVCC state comes only from the AOF. */
@@ -7482,6 +7590,94 @@ static void mmClusterNoteLost(mmPeerCluster *pc, unsigned long count) {
     while ((ln = listNext(&li)) != NULL) ((mmPeerCluster *)listNodeValue(ln))->repair = 1;
 }
 
+static uint64_t mm_cluster_claim = 0;
+static unsigned long long mm_cluster_unlinks_sent = 0;
+static unsigned long long mm_cluster_unlinks_received = 0;
+
+/* Lower the claim to the clock of a frame of this node that did not arrive yet. A clock of 0 (not known) holds the claim. */
+static void mmClusterClaimFrames(list *frames, uint64_t *min, int *hold) {
+    if (frames == NULL) return;
+    listIter li;
+    listNode *ln;
+    listRewind(frames, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        rreplayPendingFrame *entry = listNodeValue(ln);
+        if (entry->clock == 0)
+            *hold = 1;
+        else if (entry->clock < *min)
+            *min = entry->clock;
+    }
+}
+
+/* Cluster mode: the clock of REPLCONF mm-clock (mmClusterHeartbeatClock()). A frame of this node waits for its ACK on
+ * a link, or for a map in pc->moved, and -MMMOVED can send it to any other peer node later. So the clock is lower than
+ * the clock of each such frame on all links, and not the clock of the next write. The claim does not move (it stays at
+ * the last value) while frames of this node are lost and the repair is not complete (queue cap, a lost queue after a
+ * restart, a sync request for lost frames): the peer nodes did not get the writes of these frames yet. The claim never
+ * goes back. mmClusterClaimHold() returns 1 if the claim must not move, and gives the lowest clock of a waiting frame
+ * in *minp (UINT64_MAX if there is none). */
+static int mmClusterClaimHold(uint64_t *minp) {
+    uint64_t min = UINT64_MAX;
+    int hold = server.mm_restart_repair != 0;
+    listIter li;
+    listNode *ln;
+    listRewind(server.upstream_runtime, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        valkeyUpstreamRuntime *runtime = listNodeValue(ln);
+        if (runtime->replay_fullsync_required || runtime->replay_dropped_inflight > 0 || runtime->repair_pending) hold = 1;
+        mmClusterClaimFrames(runtime->replay_pending_frames, &min, &hold);
+    }
+    if (server.mm_peer_clusters) {
+        listRewind(server.mm_peer_clusters, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            mmPeerCluster *pc = listNodeValue(ln);
+            if (pc->repair) hold = 1;
+            mmClusterClaimFrames(pc->moved, &min, &hold);
+        }
+    }
+    if (minp) *minp = min;
+    return hold;
+}
+
+static uint64_t mmClusterHeartbeatClock(void) {
+    uint64_t min;
+    if (mmClusterClaimHold(&min)) return mm_cluster_claim;
+    uint64_t claim = min == UINT64_MAX ? mvccNextLocalClock() : min - 1;
+    if (claim > mm_cluster_claim) mm_cluster_claim = claim;
+    return mm_cluster_claim;
+}
+
+/* Cluster mode: return 1 if no frame of this node waits on a link or for a map. Only such a frame can still go to a
+ * peer node (-MMMOVED sends it to the new owner of its slot). A lost frame goes to no node: its writes go to the owners
+ * of the slots of this node with a merge. Then a link to a node that owns no slot of this node can go with mm-unlink. */
+static int mmClusterNoFramesInFlight(void) {
+    listIter li;
+    listNode *ln;
+    listRewind(server.upstream_runtime, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        valkeyUpstreamRuntime *runtime = listNodeValue(ln);
+        if (runtime->replay_pending_frames && listLength(runtime->replay_pending_frames) > 0) return 0;
+    }
+    if (server.mm_peer_clusters) {
+        listRewind(server.mm_peer_clusters, &li);
+        while ((ln = listNext(&li)) != NULL)
+            if (listLength(((mmPeerCluster *)listNodeValue(ln))->moved) > 0) return 0;
+    }
+    return 1;
+}
+
+/* REPLCONF mm-unlink <claim> from an origin that removes its link to this node: the origin owns no slot of this node,
+ * and no frame of the origin is in flight. Each later frame of the origin has a newer clock, so the progress of the
+ * origin no longer limits the GC by progress on this node. Remove it. */
+static void mmClusterUnlinkReceive(sds origin, unsigned long long claim) {
+    mm_cluster_unlinks_received++;
+    mmOriginProgress *p = mmOriginProgressLookup(origin, 0);
+    if (p == NULL) return;
+    serverLog(LL_NOTICE, "Origin %s removed its link to this node (clock %llu): its progress is removed.", origin, claim);
+    mmCoverForget(p);
+    dictDelete(server.mm_origin_progress, origin);
+}
+
 /* ---- Synced origins and repair after a restart or a promotion (008 C7) ---- */
 
 static dictType mmClusterSyncedDictType = {
@@ -7511,8 +7707,44 @@ static void mmClusterSyncedAdd(const char *origin) {
     dictAdd(mm_cluster_synced, sdsnew(origin), NULL);
 }
 
+static void mmClusterSyncedRemove(const char *origin) {
+    if (mm_cluster_synced == NULL || origin == NULL) return;
+    sds key = sdsnew(origin);
+    dictDelete(mm_cluster_synced, key);
+    sdsfree(key);
+}
+
 static void mmClusterSyncedClear(void) {
     if (mm_cluster_synced) dictEmpty(mm_cluster_synced, NULL);
+}
+
+/* Cluster mode: the peer node of a link sent its origin ID (+MMORIGIN). The frames of an origin come only on its own
+ * links (no relay), so:
+ * - If the link had another origin ID (the peer node restarted without its RDB, or took a new ID after a conflict), no
+ *   frame of the old ID can arrive later than the frames that wait on the peer node, and the claim of the peer node
+ *   (mmClusterHeartbeatClock()) is lower than the clock of each waiting frame. Remove the progress and the synced mark
+ *   of the old ID, so that the GC by progress does not wait for it until mvcc-tombstone-max-age.
+ * - The progress of the origin exists from now on (direct, clock 0): the GC by progress waits for its heartbeat and its
+ *   first contact merge (mmOriginProgressLocalClosed()), also for a frame that comes before the first heartbeat. */
+static void mmClusterPeerOrigin(valkeyUpstreamRuntime *runtime, sds origin) {
+    sds prev = runtime->peer_origin_id ? runtime->peer_origin_id : runtime->mm_prev_origin_id;
+    if (server.cluster_enabled && server.active_replica && server.multi_master && prev && strcasecmp(prev, origin)) {
+        mmOriginProgress *old = mmOriginProgressLookup(prev, 0);
+        if (old) {
+            mmCoverForget(old);
+            dictDelete(server.mm_origin_progress, prev);
+        }
+        mmClusterSyncedRemove(prev);
+        serverLog(LL_NOTICE, "Peer node %s:%d has a new origin ID %s (before: %s): the progress of the old origin is removed.",
+                  runtime->host, runtime->port, origin, prev);
+    }
+    sdsfree(runtime->mm_prev_origin_id);
+    runtime->mm_prev_origin_id = NULL;
+    if (!server.cluster_enabled || !server.active_replica || !server.multi_master) return;
+    if (!strcasecmp(origin, server.mm_origin_id)) return;
+    mmOriginProgress *p = mmOriginProgressLookup(origin, 1);
+    p->direct = 1;
+    p->updated = server.unixtime;
 }
 
 /* The mm-cluster-synced AUX value, or NULL if the set is empty. */
@@ -7885,6 +8117,7 @@ static void mmPeerClusterParkFrame(mmPeerCluster *pc, sds frame, unsigned long l
     entry->frame = frame;
     entry->sent_once = 0;
     entry->moved = 1;
+    entry->clock = mmFrameClock(frame);
     listAddNodeTail(pc->moved, entry);
     pc->refresh = 1;
     if (server.rreplay_pending_max_entries <= 0) return;
@@ -8435,6 +8668,31 @@ static void mmClusterSyncPeerList(void) {
  * - a link to a node of a peer cluster that is not such an owner stays until its queue is empty
  * - a link from the RDB that is in no map yet stays until each peer cluster has a map; then its frames go by slot
  * - the waiting frames of each peer cluster go by slot again */
+/* Cluster mode: a link to a peer node that owns no slot of this node goes in two steps. When no frame of this node is in
+ * flight, this node sends REPLCONF mm-unlink: the peer node then removes the progress of this node, so its GC by progress
+ * does not wait for this node. The link goes when the peer node confirms (+MMUNLINKED), or repl-timeout seconds after
+ * mm-unlink. While the link is down, it waits for the next connection if the node is still in the map of its peer
+ * cluster (in_map), and mm-unlink goes again; a node that left the map has no progress to remove. Such a node needs no
+ * repair merge from this node (it owns no slot of this node), so the link no longer waits for one (repair_pending).
+ * Return 1 if the link can go now. */
+static int mmClusterUnlinkReady(valkeyUpstreamRuntime *runtime, int in_map) {
+    if (runtime->mm_unlinked) return 1;
+    if (!upstreamRuntimeLinkIsUp(runtime)) {
+        runtime->mm_unlink_sent = 0;
+        return !in_map;
+    }
+    if (runtime->mm_unlink_sent) return server.unixtime - runtime->mm_unlink_sent > server.repl_timeout;
+    if (!mmClusterNoFramesInFlight()) return 0;
+    char clock[32];
+    int clock_len = ll2string(clock, sizeof(clock), (long long)mmClusterHeartbeatClock());
+    const char *argv[] = {"REPLCONF", "mm-unlink", clock};
+    size_t lens[] = {8, 9, (size_t)clock_len};
+    queueUpstreamForwardCommand(runtime->link_client, 3, argv, lens);
+    runtime->mm_unlink_sent = server.unixtime;
+    mm_cluster_unlinks_sent++;
+    return 0;
+}
+
 static void mmClusterSyncTargets(void) {
     if (!mmClusterActive()) return;
     unsigned char own[CLUSTER_SLOTS / 8];
@@ -8466,9 +8724,8 @@ static void mmClusterSyncTargets(void) {
         listNode *next = listNextNode(ln);
         valkeyUpstreamRuntime *runtime = listNodeValue(ln);
         mmPeerCluster *pc = runtime->mm_cluster;
-        int owner = 0;
+        int owner = 0, idx = -1;
         if (pc && pc->owner) {
-            int idx = -1;
             for (int i = 0; i < pc->nodes_count && idx < 0; i++)
                 if (pc->nodes[i].runtime == runtime) idx = i;
             for (int slot = 0; idx >= 0 && !owner && slot < CLUSTER_SLOTS; slot++)
@@ -8493,10 +8750,16 @@ static void mmClusterSyncTargets(void) {
             }
             queued = 0;
         }
-        if (!owner && !queued) {
-            serverLog(LL_NOTICE, "Link %s:%d removed: the node owns no slot of this node.", runtime->host, runtime->port);
-            listDelNode(server.upstream_runtime, ln);
-            freeUpstreamRuntimeEntry(runtime);
+        if (owner || queued) {
+            runtime->mm_unlink_sent = 0;
+            runtime->mm_unlinked = 0;
+        } else {
+            runtime->repair_pending = 0;
+            if (mmClusterUnlinkReady(runtime, idx >= 0)) {
+                serverLog(LL_NOTICE, "Link %s:%d removed: the node owns no slot of this node.", runtime->host, runtime->port);
+                listDelNode(server.upstream_runtime, ln);
+                freeUpstreamRuntimeEntry(runtime);
+            }
         }
         ln = next;
     }
@@ -9006,10 +9269,15 @@ sds replicationMMClusterInfo(sds info) {
                         "mm_cluster_merges:%llu\r\n"
                         "mm_cluster_merge_failures:%llu\r\n"
                         "mm_cluster_merges_served:%llu\r\n"
-                        "mm_cluster_synced_origins:%lu\r\n",
+                        "mm_cluster_synced_origins:%lu\r\n"
+                        "mm_cluster_claim_clock:%llu\r\n"
+                        "mm_cluster_claim_frozen:%d\r\n"
+                        "mm_cluster_unlinks_sent:%llu\r\n"
+                        "mm_cluster_unlinks_received:%llu\r\n",
                         server.mm_peer_clusters ? listLength(server.mm_peer_clusters) : 0, server.mm_cluster_map_refreshes,
                         server.mm_cluster_moved_rejected, server.mm_cluster_moved_frames, mm_cluster_moved_lost, mm_cluster_merges,
-                        mm_cluster_merge_failures, mm_cluster_merges_served, mm_cluster_synced ? dictSize(mm_cluster_synced) : 0);
+                        mm_cluster_merge_failures, mm_cluster_merges_served, mm_cluster_synced ? dictSize(mm_cluster_synced) : 0,
+                        (unsigned long long)mm_cluster_claim, mmClusterClaimHold(NULL), mm_cluster_unlinks_sent, mm_cluster_unlinks_received);
     if (mm_merge)
         info = sdscatprintf(info, "mm_cluster_merge:peer=%s:%d,state=%s,bytes=%lld\r\n", mm_merge->host, mm_merge->port,
                             mmMergeStateName(mm_merge->state), mm_merge->done);
@@ -10225,6 +10493,17 @@ void replconfCommand(client *c) {
             }
             addReplyStatusLength(c, reply, sdslen(reply));
             sdsfree(reply);
+            return;
+        } else if (!strcasecmp(objectGetVal(c->argv[j]), "mm-unlink")) {
+            unsigned long long claim = 0;
+            sds v = objectGetVal(c->argv[j + 1]);
+            if (!mmClusterActive() || !clientIsRReplayPeerLink(c) || c->repl_data->replica_uuid == NULL ||
+                !string2ull(v, sdslen(v), &claim)) {
+                addReplyError(c, "REPLCONF mm-unlink is valid only on a multi-master peer link in cluster mode");
+                return;
+            }
+            mmClusterUnlinkReceive(c->repl_data->replica_uuid, claim);
+            addReplyStatus(c, "MMUNLINKED");
             return;
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "mm-moved")) {
             long long moved_id = 0;

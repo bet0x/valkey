@@ -330,4 +330,9 @@ Rules and limits:
    during a migration fails the migration: start it again. The user of the migration on the target (`AUTH` of
    `CLUSTER MIGRATESLOTS`, or the default user) needs the `MVCCSTATE` command (category `@dangerous`).
 4. Each cluster must list all other clusters (a full mesh). A cluster does not relay the writes of another cluster.
-5. Not done yet: tombstone GC by origin progress (tombstones go by `mvcc-tombstone-max-age` only).
+5. Tombstones go by origin progress, as without cluster mode, or after `mvcc-tombstone-max-age`. A node keeps a
+   tombstone while a frame of an origin can still arrive: the heartbeat clock of an origin stays below each of its
+   frames that waits on any link or for a map (`mm_cluster_claim_clock`), and before the first contact merge in both
+   directions a tombstone stays. When a link goes (the nodes have no common slot after a slot migration), the origin
+   sends `REPLCONF mm-unlink`, so the other node no longer waits for its progress (`mm_cluster_unlinks_sent`,
+   `mm_cluster_unlinks_received`).

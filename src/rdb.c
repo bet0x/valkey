@@ -3836,8 +3836,14 @@ emptykey:
 }
 
 /* Mark that we are loading in the global state and set up the fields
- * needed to provide loading stats. */
+ * needed to provide loading stats.
+ *
+ * Multi-master: a full sync with merge (RDBFLAGS_MM_MERGE) fails the slot migrations before the loading flag is set.
+ * A merge does not replace the data, so a failed import must remove the keys that it received, and
+ * finishSlotMigrationJob() does not remove them during a load. */
 void startLoading(size_t size, int rdbflags, int async) {
+    if (rdbflags & RDBFLAGS_MM_MERGE) clusterFailSlotMigrationsBeforeMerge();
+
     /* Load the DB */
     server.loading = 1;
     if (async == 1) server.async_loading = 1;
@@ -3850,10 +3856,7 @@ void startLoading(size_t size, int rdbflags, int async) {
     blockingOperationStarts();
 
     /* Cleanup slot migrations (we need a clean state for the incoming load) */
-    if (rdbflags & RDBFLAGS_MM_MERGE)
-        clusterFailSlotMigrationsBeforeMerge();
-    else
-        clusterCleanSlotImportsBeforeLoad();
+    if (!(rdbflags & RDBFLAGS_MM_MERGE)) clusterCleanSlotImportsBeforeLoad();
 
     /* Fire the loading modules start event. */
     int subevent;

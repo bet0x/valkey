@@ -540,6 +540,31 @@ start_server {overrides {save {}}} {
             fail "A did not connect after the restart"
         }
     }
+
+    test {MM restart: the own origin of a node that loaded its RDB is not a peer origin, so the node is closed} {
+        assert_equal [dict create] [mm_progress $nodeA [mm_origin_id $nodeA]]
+        wait_for_condition 100 100 {
+            [status $nodeA mm_origin_closed] == 1
+        } else {
+            fail "A is not closed after the restart: [$nodeA info replication]"
+        }
+    }
+
+    test {MM restart: the same with the origin ID from the multi-master-origin-id config} {
+        set id [mm_origin_id $nodeA]
+        set fp [open [srv -2 config_file] a]
+        puts $fp "multi-master-origin-id $id"
+        close $fp
+        restart_server -2 true false 1 save
+        set nodeA [srv -2 client]
+        assert_equal $id [mm_origin_id $nodeA]
+        assert_equal [dict create] [mm_progress $nodeA $id]
+        wait_for_condition 100 100 {
+            [status $nodeA mm_origin_closed] == 1
+        } else {
+            fail "A is not closed after the restart: [$nodeA info replication]"
+        }
+    }
 }
 }
 }

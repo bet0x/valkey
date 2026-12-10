@@ -1759,8 +1759,9 @@ struct mmPeerCluster;
 typedef struct rreplayPendingFrame {
     unsigned long long replay_id;
     sds frame;
-    int sent_once; /* 1 if the frame was sent on the current connection and is awaiting ACK. */
-    int moved;     /* Cluster mode: 1 if the frame was moved from the link of a node that does not own its slot (-MMMOVED). */
+    int sent_once;  /* 1 if the frame was sent on the current connection and is awaiting ACK. */
+    int moved;      /* Cluster mode: 1 if the frame was moved from the link of a node that does not own its slot (-MMMOVED). */
+    uint64_t clock; /* Cluster mode: the clock in the frame header (the lowest clock of the frame), 0 if not known. */
 } rreplayPendingFrame;
 
 /* Runtime state holder for configured upstreams. */
@@ -1788,6 +1789,7 @@ typedef struct valkeyUpstreamRuntime {
     time_t replicates_from_us_seen;              /* Last time this upstream was seen as an online replica of this node. */
     unsigned long long replay_dropped_inflight;  /* Sent frames dropped by the queue cap that still wait for an ACK. */
     sds peer_origin_id;                          /* Origin ID of this upstream, from its reply to REPLCONF mm-clock. */
+    sds mm_prev_origin_id;                       /* Cluster mode: the origin ID of the last connection, until the peer node sends its origin ID again. */
     int mm_clock_unsupported;                    /* 1 if this upstream replied with an error to REPLCONF mm-clock. Reset on each new link. */
     int mm_digest_unsupported;                   /* 1 if this upstream replied with an error to REPLCONF mm-digest. Reset on each new link. */
     int mm_links_unsupported;                    /* 1 if this upstream replied with an error to REPLCONF mm-links. Reset on each new link. */
@@ -1804,6 +1806,8 @@ typedef struct valkeyUpstreamRuntime {
     sds merged_token;                            /* Cluster mode: token of a merge from the peer that completed, to confirm with REPLCONF mm-merged. */
     list *replay_pending_frames;                 /* Pending outbound replay frames awaiting ACK on peer-forward links. */
     struct mmPeerCluster *mm_cluster;            /* Cluster mode: the peer cluster of this node. NULL if not known yet. */
+    time_t mm_unlink_sent;                       /* Cluster mode: time of REPLCONF mm-unlink before the removal of the link, 0 if not sent. */
+    int mm_unlinked;                             /* Cluster mode: 1 if the peer confirmed REPLCONF mm-unlink (or does not support it). */
 } valkeyUpstreamRuntime;
 
 /* This structure can be optionally passed to RDB save/load functions in
@@ -2662,6 +2666,8 @@ struct valkeyServer {
     /* Debug config to expose intermediary slot migration states. */
     uint32_t debug_slot_migration_prevent_pause : 1;
     uint32_t debug_slot_migration_prevent_failover : 1;
+    /* Multi-master debug config: when set, the old MVCC state is not removed (tombstone GC). */
+    uint32_t debug_mm_gc_pause : 1;
     /* Debug config to override the failover delay (in ms). */
     int debug_cluster_failover_delay;
     /* Debug config to force the next failover election to run in a specific

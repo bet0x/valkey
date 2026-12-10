@@ -556,6 +556,8 @@ void debugCommand(client *c) {
             "    When set to 1, slot migrations will be prevented from pausing on the source node.",
             "SLOTMIGRATION PREVENT-FAILOVER <0|1>",
             "    When set to 1, slot migrations will be prevented from performing the slot-level failover on the target node.",
+            "MM-GC-PAUSE <0|1>",
+            "    Multi-master: when set to 1, the old MVCC state (tombstones) is not removed. The progress clocks still move.",
             "FORCE-FREE-PRIMARY-ASYNC <0|1>",
             "    Force freeClient on primary to use async path.",
             "PROTECT-CLIENT <id>",
@@ -704,6 +706,9 @@ void debugCommand(client *c) {
             return;
         }
         server.debug_cluster_failover_epoch = epoch;
+        addReply(c, shared.ok);
+    } else if (!strcasecmp(objectGetVal(c->argv[1]), "mm-gc-pause") && c->argc == 3) {
+        server.debug_mm_gc_pause = (atoi(objectGetVal(c->argv[2])) != 0);
         addReply(c, shared.ok);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "slotmigration") && c->argc == 4) {
         if (!strcasecmp(objectGetVal(c->argv[2]), "prevent-pause")) {

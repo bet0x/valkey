@@ -8,6 +8,58 @@ proc mm_slot_owner_port {idx slot} {
     return ""
 }
 
+# Return {tag slot} for a hash tag whose slot node idx owns, and that is not in skip.
+proc mm_tag_on {idx {skip {}}} {
+    set port [srv -$idx port]
+    for {set t 0} {$t < 2000} {incr t} {
+        set slot [R $idx CLUSTER KEYSLOT "{t$t}"]
+        if {$slot in $skip} continue
+        foreach r [R $idx CLUSTER SLOTS] {
+            if {$slot >= [lindex $r 0] && $slot <= [lindex $r 1] && [lindex $r 2 1] == $port} { return [list "t$t" $slot] }
+        }
+    }
+    fail "no hash tag on node $idx"
+}
+
+# Return the origin ID of node idx (R index).
+proc mm_origin_id_of {idx} {
+    return [getInfoProperty [R $idx INFO server] mm_origin_id]
+}
+
+# Return the progress clock of origin on node idx (R index), or {} if node idx has no progress for origin.
+proc mm_origin_clock {idx origin} {
+    foreach line [split [R $idx INFO replication] "\r\n"] {
+        if {[regexp "^mm_origin_\[0-9\]+:id=$origin,.*,clock=(\[0-9\]+)," $line -> clock]} { return $clock }
+    }
+    return {}
+}
+
+# Return 1 if each node first .. first+n-1 (R index) has a clock only for its keys (no tombstones).
+# The origin IDs in the progress table of node idx (INFO replication mm_origin_N).
+proc mm_origin_ids {idx} {
+    set ids {}
+    foreach {- id} [regexp -all -inline {mm_origin_[0-9]+:id=([0-9a-f]+)} [R $idx INFO replication]] { lappend ids $id }
+    return $ids
+}
+
+proc mm_cluster_no_tombstones {first n} {
+    for {set i $first} {$i < $first + $n} {incr i} {
+        if {[getInfoProperty [R $i INFO replication] mvcc_key_clock_entries] != [R $i DBSIZE]} { return 0 }
+    }
+    return 1
+}
+
+# Return 1 if the nodes first .. first+n-1 merged from each linked peer node, and no merge runs or waits. A merge fails
+# the slot migrations of its node.
+proc mm_cluster_merges_done {first n} {
+    for {set i $first} {$i < $first + $n} {incr i} {
+        set info [R $i INFO replication]
+        if {[getInfoProperty $info mm_repair_queue] != 0 || [getInfoProperty $info mm_cluster_merge] ne "none"} { return 0 }
+        if {[getInfoProperty $info mm_cluster_synced_origins] < [getInfoProperty $info active_upstream_runtime_links]} { return 0 }
+    }
+    return 1
+}
+
 proc mm_cluster_has_keys {cluster prefix value count} {
     for {set i 0} {$i < $count} {incr i} {
         if {[$cluster get "$prefix$i"] ne "$value$i"} { return 0 }
@@ -75,6 +127,58 @@ mm_start_two_clusters 3 1 3 1 {tags {"repl external:skip cluster"}} {
         } else {
             fail "a replica does not have the data of its primary"
         }
+    }
+
+    test "MM cluster: the GC by progress removes the tombstones on the replicas too, and not during a pause of the replication" {
+        lassign [mm_tag_on 0] tag slot
+        assert_equal [srv -4 port] [mm_slot_owner_port 4 $slot]
+        R 3 READONLY
+        R 7 READONLY
+        wait_for_condition 300 100 {
+            [mm_cluster_merges_done 0 8]
+        } else {
+            fail "the first contact merges did not complete"
+        }
+        R 0 DEBUG MM-GC-PAUSE 1
+        for {set i 0} {$i < 10} {incr i} {
+            R 0 SET "{$tag}:$i" "v$i"
+            R 0 HSET "{$tag}:h" "f$i" "v$i"
+        }
+        wait_for_condition 100 100 {
+            [R 4 GET "{$tag}:9"] eq "v9" && [R 4 HLEN "{$tag}:h"] == 10
+        } else {
+            fail "the keys did not reach the peer cluster"
+        }
+        set elems0 [s 0 mvcc_key_elems_entries]
+        for {set i 0} {$i < 10} {incr i} { R 0 DEL "{$tag}:$i" }
+        R 0 HDEL "{$tag}:h" f0 f1 f2
+        wait_for_condition 100 100 {
+            [R 4 EXISTS "{$tag}:0"] == 0 && [R 4 HLEN "{$tag}:h"] == 7 && [R 3 HLEN "{$tag}:h"] == 7 && [R 7 HLEN "{$tag}:h"] == 7
+        } else {
+            fail "the deletes did not reach all nodes"
+        }
+        R 0 CLIENT PAUSE 10000 WRITE
+        R 0 DEBUG MM-GC-PAUSE 0
+        after 3000
+        assert_morethan [s 0 mvcc_key_clock_entries] [R 0 DBSIZE]
+        assert_morethan [s 0 mvcc_gc_progress_clock] 0
+        R 0 CLIENT UNPAUSE
+        wait_for_condition 300 100 {
+            [s 0 mvcc_key_clock_entries] == [R 0 DBSIZE] && [s -4 mvcc_key_clock_entries] == [R 4 DBSIZE] &&
+            [s -3 mvcc_key_clock_entries] == [R 3 DBSIZE] && [s -7 mvcc_key_clock_entries] == [R 7 DBSIZE] &&
+            [s -3 mvcc_key_elems_entries] == [s 0 mvcc_key_elems_entries] && [s -7 mvcc_key_elems_entries] == [s -4 mvcc_key_elems_entries] &&
+            [s 0 mvcc_key_elems_entries] < $elems0 + 1
+        } else {
+            fail "the tombstones were not removed on each node: R0 [s 0 mvcc_key_clock_entries]/[R 0 DBSIZE] R3 [s -3 mvcc_key_clock_entries]/[R 3 DBSIZE] R4 [s -4 mvcc_key_clock_entries]/[R 4 DBSIZE] R7 [s -7 mvcc_key_clock_entries]/[R 7 DBSIZE] elems [s 0 mvcc_key_elems_entries] [s -3 mvcc_key_elems_entries]"
+        }
+        wait_for_condition 100 100 {
+            [s 0 mm_digest] eq [s -3 mm_digest] && [s -4 mm_digest] eq [s -7 mm_digest] &&
+            [R 3 DEBUG DIGEST] eq [R 0 DEBUG DIGEST] && [R 7 DEBUG DIGEST] eq [R 4 DEBUG DIGEST]
+        } else {
+            fail "a replica does not have the MVCC state of its primary after the GC"
+        }
+        assert_morethan [s 0 mvcc_gc_progress_clock] 0
+        assert_morethan [s -4 mvcc_gc_progress_clock] 0
     }
 
     test "MM cluster: LWW for a key that both clusters write" {
@@ -283,6 +387,7 @@ mm_start_two_clusters 3 1 3 1 {tags {"repl external:skip cluster"}} {
             R 3 SET "{$tag}:$i" "ov$i"
         }
         assert_match "*replay_fullsync_required=1*" [R 3 INFO replication]
+        assert_equal 1 [s -3 mm_cluster_claim_frozen]
         restart_server -4 true false
         wait_for_condition 1000 50 {
             [mm_cluster_consistent 4 4]
@@ -435,6 +540,46 @@ mm_start_two_clusters 3 0 2 0 {tags {"repl external:skip cluster"}} {
             }
         }
         assert {$inside > 0 && $outside > 0}
+    }
+
+    test "MM cluster: GC by progress removes the tombstones, also with different layouts" {
+        foreach {owner slot} {0 300 1 6000 1 9000 2 12000} {
+            set tag [mm_key_in_slot gc: $slot]
+            for {set i 0} {$i < 10} {incr i} { R $owner SET "{$tag}:$i" v }
+            for {set i 0} {$i < 10} {incr i} { R $owner DEL "{$tag}:$i" }
+        }
+        wait_for_condition 200 100 {
+            [mm_cluster_no_tombstones 0 5]
+        } else {
+            fail "the tombstones are still there"
+        }
+        foreach i {0 1 2 3 4} {
+            assert_morethan [getInfoProperty [R $i INFO replication] mvcc_gc_progress_clock] 0
+        }
+    }
+
+    test "MM cluster: a frame that waits on one peer link holds the progress clock on the other peer links" {
+        set a1 [mm_origin_id_of 1]
+        set k1 [mm_key_in_slot hold: 6000]
+        set k2 [mm_key_in_slot pass: 9000]
+        R 3 CLIENT PAUSE 60000 WRITE
+        R 1 SET $k1 one
+        set c1 [getInfoProperty [R 1 INFO replication] mvcc_clock]
+        R 1 SET $k2 two
+        wait_for_condition 100 50 {
+            [R 4 GET $k2] eq "two"
+        } else {
+            fail "the frame did not reach B1"
+        }
+        after 2500
+        assert_morethan $c1 [mm_origin_clock 4 $a1]
+        assert_morethan $c1 [getInfoProperty [R 1 INFO replication] mm_cluster_claim_clock]
+        R 3 CLIENT UNPAUSE
+        wait_for_condition 100 100 {
+            [R 3 GET $k1] eq "one" && [mm_origin_clock 4 $a1] > $c1
+        } else {
+            fail "the progress clock did not move after the pause"
+        }
     }
 
     test "MM cluster: a frame for a slot that moved in the peer cluster goes to the new owner (-MMMOVED)" {
@@ -606,6 +751,37 @@ mm_start_two_clusters 3 0 2 0 {tags {"repl external:skip cluster"}} {
         R 2 CONFIG SET multi-master-peers-map-interval 3600
     }
 
+    test "MM cluster: a frame that waits for the owner of its slot holds the progress clock" {
+        R 2 CONFIG SET multi-master-peers-map-interval 1
+        set slot 12001
+        R 4 CLUSTER DELSLOTS $slot
+        R 3 CLUSTER DELSLOTS $slot
+        wait_for_condition 100 100 {
+            [string match "*mm_cluster_peer0:*slots=16383,*" [R 2 INFO replication]] && [s -2 mm_cluster_claim_frozen] == 0
+        } else {
+            fail "the map of the peer cluster still has the slot, or the claim is held: [R 2 INFO replication]"
+        }
+        set tag [mm_key_in_slot park: $slot]
+        R 2 SET "{$tag}:0" parked
+        set c1 [s -2 mvcc_clock]
+        assert_match "*mm_cluster_peer0:*waiting_frames=1,*" [R 2 INFO replication]
+        after 2000
+        assert_morethan $c1 [s -2 mm_cluster_claim_clock]
+        assert_equal 0 [s -2 mm_cluster_claim_frozen]
+        R 4 CLUSTER ADDSLOTS $slot
+        wait_for_condition 1000 50 {
+            [mm_cluster_consistent 3 2]
+        } else {
+            fail "cluster B did not agree on the owner"
+        }
+        wait_for_condition 200 100 {
+            [R 4 GET "{$tag}:0"] eq "parked" && [s -2 mm_cluster_claim_clock] > $c1
+        } else {
+            fail "the frame did not reach the owner, or the claim did not move: [R 2 INFO replication]"
+        }
+        R 2 CONFIG SET multi-master-peers-map-interval 3600
+    }
+
     test "MM cluster: after a restart without a shutdown save, the peer nodes merge from the node (lost queue)" {
         R 1 CONFIG SET appendonly yes
         R 1 CONFIG SET appendfsync always
@@ -669,6 +845,143 @@ mm_start_two_clusters 3 0 2 0 {tags {"repl external:skip cluster"}} {
     $cb close
 }
 
+# Different layouts: A0 0-5461, A1 5462-10922, A2 10923-16383; B0 0-8191, B1 8192-16383. The slots 8192-10922 of A1 go
+# to A2 while B0 and B1 are paused, so A1 and B1 have no common slot, and B1 removes its link to A1 while a frame of A1
+# for B1 is in flight. A1 sends mm-unlink to B1 only when its frame for B0 also arrived: -MMMOVED can send a frame to
+# any peer node. A1 keeps 5462-8191, so it stays a primary. Then 5462-8191 of B0 go to B1 while the link of A1 to B0 is
+# down (B0 refuses the connection without the password).
+mm_start_two_clusters 3 0 2 0 {tags {"repl external:skip cluster"}} {
+    test "MM cluster: a removed link keeps the progress of its origin while a frame of the origin is in flight, then mm-unlink removes it" {
+        foreach i {0 1 2 3 4} { R $i CONFIG SET multi-master-peers-map-interval 1 }
+        wait_for_condition 200 100 {
+            [mm_cluster_merges_done 0 5]
+        } else {
+            fail "the first contact merges did not complete"
+        }
+        set a2_id [R 2 CLUSTER MYID]
+        set a1 [mm_origin_id_of 1]
+        set k [mm_key_in_slot unlink: 9000]
+        set k0 [mm_key_in_slot unlink0: 6000]
+        R 3 CLIENT PAUSE 60000 WRITE
+        R 4 CLIENT PAUSE 60000 WRITE
+        R 1 SET $k0 zero
+        R 1 SET $k one
+        set c1 [getInfoProperty [R 1 INFO replication] mvcc_clock]
+        R 1 CLUSTER MIGRATESLOTS SLOTSRANGE 8192 10922 NODE $a2_id
+        wait_for_condition 1000 50 {
+            [mm_cluster_consistent 0 3] && [mm_slot_owner_port 0 9000] == [srv -2 port]
+        } else {
+            fail "the slots did not move to A2: [R 1 CLUSTER GETSLOTMIGRATIONS]"
+        }
+        wait_for_condition 200 100 {
+            [getInfoProperty [R 1 INFO replication] mm_cluster_unlinks_received] >= 1
+        } else {
+            fail "B1 did not remove its link to A1"
+        }
+        after 2000
+        assert_not_equal {} [mm_origin_clock 4 $a1]
+        assert_morethan $c1 [getInfoProperty [R 4 INFO replication] mvcc_gc_progress_clock]
+        R 4 CLIENT UNPAUSE
+        wait_for_condition 200 100 {
+            [R 4 GET $k] eq "one"
+        } else {
+            fail "the frame of A1 did not reach B1"
+        }
+        after 2000
+        assert_not_equal {} [mm_origin_clock 4 $a1]
+        R 3 CLIENT UNPAUSE
+        wait_for_condition 200 100 {
+            [R 3 GET $k0] eq "zero" && [mm_origin_clock 4 $a1] eq {}
+        } else {
+            fail "A1 did not remove its link to B1 with mm-unlink"
+        }
+        assert_morethan_equal [getInfoProperty [R 4 INFO replication] mm_cluster_unlinks_received] 1
+        wait_for_condition 100 100 {
+            [getInfoProperty [R 4 INFO replication] mvcc_gc_progress_clock] > $c1
+        } else {
+            fail "the GC progress of B1 did not move after mm-unlink"
+        }
+    }
+
+    test "MM cluster: a link that is down when its node no longer owns a common slot waits for the next connection to send mm-unlink" {
+        set a1 [mm_origin_id_of 1]
+        set b1_id [R 4 CLUSTER MYID]
+        assert_not_equal {} [mm_origin_clock 3 $a1]
+        wait_for_condition 200 100 {
+            [mm_cluster_merges_done 0 5]
+        } else {
+            fail "the merges did not complete before the migration"
+        }
+        R 3 CONFIG SET requirepass mmsecret
+        R 3 CLIENT KILL TYPE normal SKIPME yes
+        R 3 CLUSTER MIGRATESLOTS SLOTSRANGE 5462 8191 NODE $b1_id
+        wait_for_condition 1000 50 {
+            [mm_cluster_consistent 3 2] && [mm_slot_owner_port 3 6000] == [srv -4 port]
+        } else {
+            fail "the slots did not move to B1: [R 3 CLUSTER GETSLOTMIGRATIONS]"
+        }
+        after 3000
+        assert_not_equal {} [mm_origin_clock 3 $a1]
+        R 3 CONFIG SET requirepass ""
+        wait_for_condition 200 100 {
+            [mm_origin_clock 3 $a1] eq {}
+        } else {
+            fail "A1 did not send mm-unlink to B0 after the next connection"
+        }
+    }
+
+    test "MM cluster: a peer node with a new origin ID holds the GC until its first contact merge, so its frames from before its link cannot bring back a deleted key" {
+        set k "{[mm_key_in_slot rs: 12000]}:k"
+        assert_equal [srv -2 port] [mm_slot_owner_port 0 12000]
+        assert_equal [srv -4 port] [mm_slot_owner_port 3 12000]
+        wait_for_condition 200 100 {
+            [mm_cluster_merges_done 0 5]
+        } else {
+            fail "the merges did not complete"
+        }
+        set a2_old [mm_origin_id_of 2]
+        R 1 CONFIG SET masterauth mmsecret2
+        R 4 CONFIG SET requirepass mmsecret2
+        R 4 CLIENT KILL TYPE normal SKIPME yes
+        R 2 CONFIG REWRITE
+        exec kill -9 [srv -2 pid]
+        restart_server -2 true false
+        wait_for_condition 1000 50 {
+            [mm_cluster_consistent 0 3]
+        } else {
+            fail "cluster A is not ok after the restart"
+        }
+        set a2_new [mm_origin_id_of 2]
+        assert_not_equal $a2_old $a2_new
+        R 2 SET $k old
+        after 100
+        R 4 SET $k new
+        R 4 DEL $k
+        wait_for_condition 200 100 {
+            [R 2 EXISTS $k] == 0 && $a2_new in [mm_origin_ids 4] && $a2_old ni [mm_origin_ids 4]
+        } else {
+            fail "the delete of B1 did not reach A2, or B1 does not know the new origin of A2: [mm_origin_ids 4]"
+        }
+        after 4000
+        assert_morethan [s -4 mvcc_key_clock_entries] [R 4 DBSIZE]
+        R 4 CONFIG SET requirepass ""
+        R 1 CONFIG SET masterauth ""
+        wait_for_condition 300 100 {
+            [s -2 mm_restart_repair] == 0 && [mm_cluster_merges_done 0 5]
+        } else {
+            fail "the restart repair of A2 did not complete"
+        }
+        wait_for_condition 100 100 {
+            [R 4 EXISTS $k] == 0 && [R 2 EXISTS $k] == 0
+        } else {
+            fail "the old write of A2 came back on B1"
+        }
+        after 1000
+        assert_equal 0 [R 4 EXISTS $k]
+        assert_equal 0 [R 2 EXISTS $k]
+    }
+}
+
 # Two clusters with data, then multi-master-peers: each primary merges from its peer nodes at the first contact.
 mm_start_two_clusters 2 0 2 0 {tags {"repl external:skip cluster"}} {
     set ca [valkey_cluster 127.0.0.1:[srv 0 port]]
@@ -720,18 +1033,6 @@ proc mm_xor_digest {idxs} {
     return $d
 }
 
-# Return {tag slot} for a hash tag whose slot node idx owns, and that is not in skip.
-proc mm_tag_on {idx {skip {}}} {
-    set port [srv -$idx port]
-    for {set t 0} {$t < 2000} {incr t} {
-        set slot [R $idx CLUSTER KEYSLOT "{t$t}"]
-        if {$slot in $skip} continue
-        foreach r [R $idx CLUSTER SLOTS] {
-            if {$slot >= [lindex $r 0] && $slot <= [lindex $r 1] && [lindex $r 2 1] == $port} { return [list "t$t" $slot] }
-        }
-    }
-    fail "no hash tag on node $idx"
-}
 
 proc mm_migration_field {idx slot field} {
     foreach m [R $idx CLUSTER GETSLOTMIGRATIONS] {
@@ -769,8 +1070,10 @@ proc mm_clusters_converged {} {
           [s -1 mm_digest] eq [s -3 mm_digest]}
 }
 
-# Cluster A: R0 and R1, R2 replicates R0, R3 replicates R1. Cluster B: R4 and R5.
+# Cluster A: R0 and R1, R2 replicates R0, R3 replicates R1. Cluster B: R4 and R5. The tests count the MVCC state of
+# slots, so the tombstone GC is paused (DEBUG MM-GC-PAUSE), also after a restart.
 mm_start_two_clusters 2 2 2 0 {tags {"repl external:skip cluster"}} {
+    for {set i 0} {$i < 6} {incr i} { R $i DEBUG MM-GC-PAUSE 1 }
     set ca [valkey_cluster 127.0.0.1:[srv 0 port]]
     set cb [valkey_cluster 127.0.0.1:[srv -4 port]]
     set id0 [R 0 CLUSTER MYID]
@@ -832,6 +1135,7 @@ mm_start_two_clusters 2 2 2 0 {tags {"repl external:skip cluster"}} {
         R 1 CONFIG REWRITE
         exec kill -9 [srv -1 pid]
         restart_server -1 true false
+        R 1 DEBUG MM-GC-PAUSE 1
         assert_equal $digest1 [s -1 mm_digest]
         assert_equal $clocks1 [s -1 mvcc_key_clock_entries]
         wait_for_condition 1000 50 {
@@ -941,46 +1245,102 @@ mm_start_two_clusters 2 2 2 0 {tags {"repl external:skip cluster"}} {
     }
 
     test "MM cluster: a full sync with merge on the source during an atomic slot migration fails the migration" {
+        lassign [mm_tag_on 1 $used] tag slot
+        lappend used $slot
+        mm_fill_slot $ca 1 $tag
+        wait_for_condition 100 100 {
+            [mm_clusters_converged] && [s -1 mm_cluster_merge] eq "none"
+        } else {
+            fail "the clusters did not converge before the migration"
+        }
+        set merges [s -1 mm_cluster_merges]
+        set merges0 [s 0 mm_cluster_merges]
+        R 1 DEBUG SLOTMIGRATION PREVENT-PAUSE 1
+        R 1 CLUSTER MIGRATESLOTS SLOTSRANGE $slot $slot NODE $id0
+        mm_wait_migration_state 1 $slot waiting-to-pause
+        R 5 CONFIG REWRITE
+        exec kill -9 [srv -5 pid]
+        restart_server -5 true false
+        R 5 DEBUG MM-GC-PAUSE 1
+        wait_for_condition 200 100 {
+            [s -1 mm_cluster_merges] > $merges
+        } else {
+            fail "the source did not merge from the restarted peer node"
+        }
+        mm_wait_migration_state 1 $slot failed
+        R 1 DEBUG SLOTMIGRATION PREVENT-PAUSE 0
+        wait_for_condition 200 100 {
+            [R 1 CLUSTER COUNTKEYSINSLOT $slot] == 21 && [R 0 CLUSTER COUNTKEYSINSLOT $slot] == 0 &&
+            [s -5 mm_restart_repair] == 0 && [s -1 mm_cluster_merge] eq "none" && [mm_clusters_converged]
+        } else {
+            fail "the clusters did not converge after the failed migration"
+        }
+        assert_equal failed [mm_migration_state 1 $slot]
+        assert_equal "A multi-master merge changed the data" [mm_migration_field 1 $slot message]
+        assert_equal $merges0 [s 0 mm_cluster_merges]
+        set merges [s -1 mm_cluster_merges]
+        exec kill -9 [srv -5 pid]
+        restart_server -5 true false
+        R 5 DEBUG MM-GC-PAUSE 1
+        wait_for_condition 200 100 {
+            [s -1 mm_cluster_merges] > $merges && [s -1 mm_cluster_merge] eq "none" && [s -5 mm_restart_repair] == 0
+        } else {
+            fail "the source did not merge again from the restarted peer node"
+        }
+        assert_equal failed [mm_migration_state 1 $slot]
+        assert_equal "A multi-master merge changed the data" [mm_migration_field 1 $slot message]
+    }
+
+    test "MM cluster: a full sync with merge on the target during an atomic slot migration fails the import, and the target removes the keys of the slot" {
         lassign [mm_tag_on 0 $used] tag slot
         lappend used $slot
         mm_fill_slot $ca 0 $tag
         wait_for_condition 100 100 {
-            [mm_clusters_converged]
+            [mm_clusters_converged] && [s -5 mm_restart_repair] == 0 && [s -1 mm_cluster_merge] eq "none"
         } else {
             fail "the clusters did not converge before the migration"
         }
-        set merges [s 0 mm_cluster_merges]
+        set merges [s -1 mm_cluster_merges]
+        set merges0 [s 0 mm_cluster_merges]
         R 0 DEBUG SLOTMIGRATION PREVENT-PAUSE 1
         R 0 CLUSTER MIGRATESLOTS SLOTSRANGE $slot $slot NODE $id1
         mm_wait_migration_state 0 $slot waiting-to-pause
-        R 4 CONFIG REWRITE
-        exec kill -9 [srv -4 pid]
-        restart_server -4 true false
+        mm_wait_migration_state 1 $slot waiting-for-paused
+        assert_equal 21 [R 1 CLUSTER COUNTKEYSINSLOT $slot]
+        set r5_old [mm_origin_id_of 5]
+        R 5 CONFIG REWRITE
+        exec kill -9 [srv -5 pid]
+        restart_server -5 true false
+        R 5 DEBUG MM-GC-PAUSE 1
         wait_for_condition 200 100 {
-            [s 0 mm_cluster_merges] > $merges
+            [s -1 mm_cluster_merges] > $merges
         } else {
-            fail "the source did not merge from the restarted peer node"
+            fail "the target did not merge from the restarted peer node"
         }
-        mm_wait_migration_state 0 $slot failed
+        mm_wait_migration_state 1 $slot failed
+        assert_equal "A multi-master merge changed the data" [mm_migration_field 1 $slot message]
         R 0 DEBUG SLOTMIGRATION PREVENT-PAUSE 0
+        mm_wait_migration_state 0 $slot failed
         wait_for_condition 200 100 {
             [R 0 CLUSTER COUNTKEYSINSLOT $slot] == 21 && [R 1 CLUSTER COUNTKEYSINSLOT $slot] == 0 &&
-            [s -4 mm_restart_repair] == 0 && [s 0 mm_cluster_merge] eq "none" && [mm_clusters_converged]
+            [R 3 CLUSTER COUNTKEYSINSLOT $slot] == 0 && [s -5 mm_restart_repair] == 0 &&
+            [s -1 mm_cluster_merge] eq "none" && [mm_clusters_converged]
         } else {
-            fail "the clusters did not converge after the failed migration"
+            fail "the target did not remove the keys of the failed import: [R 1 CLUSTER COUNTKEYSINSLOT $slot] keys"
         }
-        assert_equal failed [mm_migration_state 0 $slot]
-        assert_equal "A multi-master merge changed the data" [mm_migration_field 0 $slot message]
-        set merges [s 0 mm_cluster_merges]
-        exec kill -9 [srv -4 pid]
-        restart_server -4 true false
-        wait_for_condition 200 100 {
-            [s 0 mm_cluster_merges] > $merges && [s 0 mm_cluster_merge] eq "none" && [s -4 mm_restart_repair] == 0
+        assert_equal $merges0 [s 0 mm_cluster_merges]
+        set r5_new [mm_origin_id_of 5]
+        assert_not_equal $r5_old $r5_new
+        assert {$r5_old ni [mm_origin_ids 1]}
+        assert {$r5_new in [mm_origin_ids 1]}
+        foreach i {0 1 4 5} {
+            assert {[mm_origin_id_of $i] ni [mm_origin_ids $i]}
+        }
+        wait_for_condition 100 100 {
+            [R 3 DEBUG DIGEST] eq [R 1 DEBUG DIGEST]
         } else {
-            fail "the source did not merge again from the restarted peer node"
+            fail "the replica of the target does not have the same data"
         }
-        assert_equal failed [mm_migration_state 0 $slot]
-        assert_equal "A multi-master merge changed the data" [mm_migration_field 0 $slot message]
     }
 
     $ca close
