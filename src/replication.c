@@ -88,6 +88,11 @@ static void mmClusterStartupRepair(void);
 static uint64_t mmClusterHeartbeatClock(void);
 static int mmClusterSyncedHas(const char *origin);
 static void mmClusterPeerOrigin(valkeyUpstreamRuntime *runtime, sds origin);
+static void mmSlotAppliedNote(const char *origin, int slot, unsigned long long replay_id);
+static void mmSlotAppliedNoteFrame(const char *origin, unsigned long long replay_id, robj **argv, int argc);
+static void mmSlotAppliedForget(const char *origin);
+static int mmClusterLinkCheck(valkeyUpstreamRuntime *runtime, const unsigned char *own, uint64_t *progressp, uint64_t *digestp);
+static uint64_t *mmClusterSlotGcCutoffs(void);
 static void mmClusterUnlinkReceive(sds origin, unsigned long long claim);
 static int mmMergeSessionRunsFor(const char *host, int port);
 static sds mmSlotRangesEncode(const unsigned char *bits);
@@ -1626,6 +1631,8 @@ static void mmAppliedLoad(const rdbSaveInfo *rsi, int replace);
 static void mvccDigestRecompute(void);
 static void mvccMarkKey(int dbid, robj *keyobj);
 static void mvccMarkComposed(sds mvcc_key);
+static int mvccComposedKeySlot(sds mvcc_key);
+static void mvccDigestToggle(sds mvcc_key, uint64_t h);
 static void mvccGcMarkForReplicas(sds mvcc_key);
 static void mvccGcFeedReplicas(void);
 static void mvccSlotStateCron(void);
@@ -1880,6 +1887,8 @@ typedef struct mmOriginProgress {
     uint64_t peer_applied;
     uint64_t peer_digest;
     int peer_repair;
+    uint64_t peer_gc_clock;
+    int peer_gc_known;
     time_t differ_since;
     uint64_t differ_applied;
     int repair_asked;
@@ -2233,14 +2242,13 @@ static int mmDigestAsksRepair(sds origin, const mmOriginProgress *p) {
  * The repair is a full sync with merge in the two directions: this node queues a sync from the origin (if the origin is
  * an upstream of this node), and the origin queues a sync from this node. Each side can have the newer value of a key.
  * Return 1 if this node asks the origin for a repair sync (one time for each divergence). */
-static int mmDigestCompare(sds origin, mmOriginProgress *p) {
-    uint64_t applied = mmAppliedDigest();
+static int mmDigestCompare(sds origin, mmOriginProgress *p, uint64_t applied, uint64_t digest) {
     if (p->peer_applied != applied) {
         p->differ_since = 0;
         if (p->digest_state != MM_DIGEST_DIVERGED) p->digest_state = MM_DIGEST_UNKNOWN;
         return 0;
     }
-    if (p->peer_digest == server.mvcc_digest) {
+    if (p->peer_digest == digest) {
         if (p->digest_state == MM_DIGEST_DIVERGED)
             serverLog(LL_NOTICE, "MM convergence check: origin %s has the same digest as this node again.", origin);
         p->digest_state = MM_DIGEST_MATCH;
@@ -2262,7 +2270,7 @@ static int mmDigestCompare(sds origin, mmOriginProgress *p) {
                   "MM convergence check: origin %s and this node processed the same frames, but their digests are different "
                   "for %lld seconds (origin %016llx, this node %016llx).",
                   origin, (long long)(server.unixtime - p->differ_since), (unsigned long long)p->peer_digest,
-                  (unsigned long long)server.mvcc_digest);
+                  (unsigned long long)digest);
     }
     if (p->repair_asked || !mmDigestAsksRepair(origin, p)) return 0;
     p->repair_asked = 1;
@@ -2273,12 +2281,59 @@ static int mmDigestCompare(sds origin, mmOriginProgress *p) {
     return 1;
 }
 
+/* Cluster mode: REPLCONF mm-digest c:<progress>:<digest>:<gc-clock>:<repair> (008 C12). progress and digest are the
+ * values of mmClusterLinkCheck() for the link, in hexadecimal, or "-" if the origin cannot compute them. gc-clock is the
+ * GC progress clock of the origin: the owners of a slot remove a key clock only below the lowest clock of all owners.
+ * This node compares the digests only when it computes the same progress value for the link (same common slots, same
+ * frames processed). A value in the format outside cluster mode is ignored. */
+static int mmDigestHeartbeatCluster(client *c, sds value) {
+    if (value[0] != 'c') return 0;
+    if (value[1] != ':') return -1;
+    const char *f = value + 2;
+    int known = f[0] != '-';
+    uint64_t peer_progress = 0, peer_digest = 0;
+    char *end;
+    errno = 0;
+    if (known) {
+        if (!isxdigit((unsigned char)f[0])) return -1;
+        peer_progress = strtoull(f, &end, 16);
+        if (*end != ':' || !isxdigit((unsigned char)end[1])) return -1;
+        peer_digest = strtoull(end + 1, &end, 16);
+    } else {
+        if (f[1] != ':' || f[2] != '-') return -1;
+        end = (char *)f + 3;
+    }
+    if (*end != ':' || !isdigit((unsigned char)end[1])) return -1;
+    unsigned long long gc_clock = strtoull(end + 1, &end, 10);
+    if (*end != ':' || (end[1] != '0' && end[1] != '1') || end[2] != '\0' || errno != 0) return -1;
+
+    sds origin = c->repl_data->replica_uuid;
+    mmOriginProgress *p = mmOriginProgressLookup(origin, 1);
+    p->peer_gc_clock = gc_clock;
+    p->peer_gc_known = 1;
+    p->peer_repair = end[1] == '1';
+    uint64_t progress = 0, digest = 0;
+    valkeyUpstreamRuntime *runtime = mmUpstreamRuntimeOfOrigin(origin);
+    unsigned char own[CLUSTER_SLOTS / 8];
+    mmClusterOwnSlots(own);
+    if (!known || runtime == NULL || !mmClusterLinkCheck(runtime, own, &progress, &digest)) {
+        p->differ_since = 0;
+        if (p->digest_state != MM_DIGEST_DIVERGED) p->digest_state = MM_DIGEST_UNKNOWN;
+        return 0;
+    }
+    p->peer_applied = peer_progress;
+    p->peer_digest = peer_digest;
+    return mmDigestCompare(origin, p, progress, digest);
+}
+
 /* REPLCONF mm-digest <applied>:<digest>:<repair> on the forward link of an origin, after mm-clock:
  * - applied: mmAppliedDigest() of the origin, in hexadecimal
  * - digest: the digest of the key clocks of the origin, in hexadecimal
  * - repair: 1 if mm-divergence-repair is on at the origin
+ * In cluster mode the format is the format of mmDigestHeartbeatCluster().
  * Return 1 if the origin must do a repair sync from this node, 0 if not, -1 if the value is not valid. */
 static int mmDigestHeartbeat(client *c, sds value) {
+    if (server.cluster_enabled) return mmDigestHeartbeatCluster(c, value);
     if (!isxdigit((unsigned char)value[0])) return -1;
     char *end;
     errno = 0;
@@ -2292,7 +2347,7 @@ static int mmDigestHeartbeat(client *c, sds value) {
     p->peer_applied = applied;
     p->peer_digest = digest;
     p->peer_repair = end[1] == '1';
-    return mmDigestCompare(origin, p);
+    return mmDigestCompare(origin, p, mmAppliedDigest(), server.mvcc_digest);
 }
 
 
@@ -3203,6 +3258,8 @@ static void upstreamRuntimeSendClockHeartbeats(void) {
     int value_len = -1;
     char digest[64];
     int digest_len = -1;
+    unsigned char own[CLUSTER_SLOTS / 8];
+    int own_known = 0;
     sds links_full = NULL;
     sds links_short = NULL;
     mmLinkStateRefreshOwn();
@@ -3234,6 +3291,26 @@ static void upstreamRuntimeSendClockHeartbeats(void) {
             sdsfree(claim);
         }
         if (runtime->mm_digest_unsupported) continue;
+        if (server.cluster_enabled) {
+            if (!own_known) {
+                mmClusterOwnSlots(own);
+                own_known = 1;
+            }
+            uint64_t progress, sdigest;
+            char cvalue[96];
+            int cvalue_len;
+            if (mmClusterLinkCheck(runtime, own, &progress, &sdigest))
+                cvalue_len = snprintf(cvalue, sizeof(cvalue), "c:%016llx:%016llx:%llu:%d", (unsigned long long)progress,
+                                      (unsigned long long)sdigest, (unsigned long long)server.mvcc_gc_progress_clock,
+                                      server.mm_divergence_repair ? 1 : 0);
+            else
+                cvalue_len = snprintf(cvalue, sizeof(cvalue), "c:-:-:%llu:%d", (unsigned long long)server.mvcc_gc_progress_clock,
+                                      server.mm_divergence_repair ? 1 : 0);
+            const char *cargv[] = {"REPLCONF", "mm-digest", cvalue};
+            size_t clens[] = {8, 9, (size_t)cvalue_len};
+            queueUpstreamForwardCommand(runtime->link_client, 3, cargv, clens);
+            continue;
+        }
         if (digest_len < 0) {
             digest_len = snprintf(digest, sizeof(digest), "%016llx:%016llx:%d", (unsigned long long)mmAppliedDigest(),
                                   (unsigned long long)server.mvcc_digest, server.mm_divergence_repair ? 1 : 0);
@@ -3485,11 +3562,12 @@ sds replicationMMOriginProgressInfo(sds info) {
     while ((de = dictNext(di)) != NULL) {
         mmOriginProgress *p = dictGetVal(de);
         info = sdscatprintf(info,
-                            "mm_origin_%d:id=%s,direct=%d,heartbeat=%d,gap=%d,boot=%llu,replay_id=%llu,clock=%llu,cover=%llu,max_clock=%llu,peer_min=%llu,peer_members=%llx,peer_closed=%d,age=%lld,digest=%s\r\n",
+                            "mm_origin_%d:id=%s,direct=%d,heartbeat=%d,gap=%d,boot=%llu,replay_id=%llu,clock=%llu,cover=%llu,max_clock=%llu,peer_min=%llu,peer_members=%llx,peer_closed=%d,age=%lld,digest=%s,gc_cutoff=%llu\r\n",
                             n++, (char *)dictGetKey(de), p->direct, p->heartbeat, p->gap, p->boot, p->replay_id, (unsigned long long)p->clock,
                             (unsigned long long)p->cover, (unsigned long long)p->max_clock,
                             (unsigned long long)p->peer_min, (unsigned long long)p->peer_members, p->peer_closed,
-                            (long long)(server.unixtime - p->updated), mmDigestStateName(p->digest_state));
+                            (long long)(server.unixtime - p->updated), mmDigestStateName(p->digest_state),
+                            (unsigned long long)(p->peer_gc_known ? p->peer_gc_clock : 0));
     }
     dictReleaseIterator(di);
     return info;
@@ -3572,11 +3650,25 @@ static uint64_t mvccDigestEntry(sds mvcc_key) {
     return mvccDigestOf(mvccDigestKeyHash(mvcc_key), *clockp, tie_break);
 }
 
+/* Cluster mode: the clock digest of each slot (008 C12), allocated at the first change. */
+static uint64_t *mm_slot_digest = NULL;
+
+/* Add or remove (XOR) the hash h of one key clock entry: in the digest of the node, and in cluster mode in the digest
+ * of the slot of the key. */
+static void mvccDigestToggle(sds mvcc_key, uint64_t h) {
+    if (h == 0) return;
+    server.mvcc_digest ^= h;
+    if (!server.cluster_enabled) return;
+    if (mm_slot_digest == NULL) mm_slot_digest = zcalloc(sizeof(uint64_t) * CLUSTER_SLOTS);
+    mm_slot_digest[mvccComposedKeySlot(mvcc_key)] ^= h;
+}
+
 /* Compute the digest of all key clocks again, after the load of an RDB. Each change of a key clock or tie-break
  * changes the digest in O(1) (mvccSetKeyClockAndTieBreak(), flush and GC). The loop reads the clock from the entry:
  * a lookup in the table that the loop iterates can do a rehash step, which an unsafe iterator does not allow. */
 static void mvccDigestRecompute(void) {
     server.mvcc_digest = 0;
+    if (mm_slot_digest) memset(mm_slot_digest, 0, sizeof(uint64_t) * CLUSTER_SLOTS);
     if (server.mvcc_key_clock == NULL) return;
     dictIterator *di = dictGetIterator(server.mvcc_key_clock);
     dictEntry *de;
@@ -3585,7 +3677,7 @@ static void mvccDigestRecompute(void) {
         uint64_t *clockp = dictGetVal(de);
         if (clockp == NULL || *clockp == 0) continue;
         dictEntry *tb = server.mvcc_key_tie_break ? dictFind(server.mvcc_key_tie_break, mvcc_key) : NULL;
-        server.mvcc_digest ^= mvccDigestOf(mvccDigestKeyHash(mvcc_key), *clockp, tb ? dictGetVal(tb) : NULL);
+        mvccDigestToggle(mvcc_key, mvccDigestOf(mvccDigestKeyHash(mvcc_key), *clockp, tb ? dictGetVal(tb) : NULL));
     }
     dictReleaseIterator(di);
 }
@@ -3782,7 +3874,7 @@ static void mvccApplyFlush(int dbid, uint64_t ts, int delete_keys, const unsigne
                 int slot = mvccComposedKeySlot(mvcc_key);
                 if (!(slots[slot / 8] & (1 << (slot % 8)))) continue;
             }
-            server.mvcc_digest ^= mvccDigestEntry(mvcc_key);
+            mvccDigestToggle(mvcc_key, mvccDigestEntry(mvcc_key));
             if (server.mvcc_key_tie_break) dictDelete(server.mvcc_key_tie_break, mvcc_key);
             dictDelete(server.mvcc_key_clock, mvcc_key);
         }
@@ -3820,7 +3912,7 @@ static void mvccSetKeyClockAndTieBreak(int dbid, robj *keyobj, uint64_t ts, cons
     uint64_t old_clock = clockp ? *clockp : 0;
     const char *old_tie = tie_de ? dictGetVal(tie_de) : NULL;
     uint64_t key_hash = (clocks && (old_clock || ts)) ? mvccDigestKeyHash(key) : 0;
-    if (clocks) server.mvcc_digest ^= mvccDigestOf(key_hash, old_clock, old_tie);
+    if (clocks) mvccDigestToggle(key, mvccDigestOf(key_hash, old_clock, old_tie));
 
     if (clocks && ts) {
         if (clockp) {
@@ -3843,7 +3935,7 @@ static void mvccSetKeyClockAndTieBreak(int dbid, robj *keyobj, uint64_t ts, cons
         }
     }
 
-    if (clocks) server.mvcc_digest ^= mvccDigestOf(key_hash, clockp ? *clockp : 0, ties ? tie_break : NULL);
+    if (clocks) mvccDigestToggle(key, mvccDigestOf(key_hash, clockp ? *clockp : 0, ties ? tie_break : NULL));
 }
 
 void replicationMVCCSetKeyClock(int dbid, robj *key, uint64_t ts) {
@@ -4598,6 +4690,8 @@ void replicationMVCCKeyExpired(int dbid, robj *keyobj, long long when) {
 typedef struct mvccGcScan {
     uint64_t cutoff;
     list *victims;
+    uint64_t age_cutoff;
+    const uint64_t *slot_cutoffs;
 } mvccGcScan;
 
 static int mvccComposedKeyExists(sds mvcc_key) {
@@ -4617,7 +4711,12 @@ static void mvccGcKeyClockScan(void *privdata, void *entry) {
     mvccGcScan *gc = privdata;
     uint64_t *clockp = dictGetVal(de);
     sds mvcc_key = dictGetKey(de);
-    if (clockp && *clockp < gc->cutoff && !mvccComposedKeyExists(mvcc_key)) listAddNodeTail(gc->victims, sdsdup(mvcc_key));
+    uint64_t cutoff = gc->cutoff;
+    if (gc->slot_cutoffs) {
+        cutoff = gc->slot_cutoffs[mvccComposedKeySlot(mvcc_key)];
+        if (gc->age_cutoff > cutoff) cutoff = gc->age_cutoff;
+    }
+    if (clockp && *clockp < cutoff && !mvccComposedKeyExists(mvcc_key)) listAddNodeTail(gc->victims, sdsdup(mvcc_key));
 }
 
 static void mvccGcKeyElemsScan(void *privdata, void *entry) {
@@ -4642,8 +4741,15 @@ static void mvccGcKeyElemsScan(void *privdata, void *entry) {
     dictReleaseIterator(di);
 }
 
-static unsigned long mvccGcScanStep(dict *d, unsigned long cursor, hashtableScanFunction fn, uint64_t cutoff, dict *also1, dict *also2) {
-    mvccGcScan gc = {cutoff, listCreate()};
+static unsigned long mvccGcScanStep(dict *d,
+                                    unsigned long cursor,
+                                    hashtableScanFunction fn,
+                                    uint64_t cutoff,
+                                    uint64_t age_cutoff,
+                                    const uint64_t *slot_cutoffs,
+                                    dict *also1,
+                                    dict *also2) {
+    mvccGcScan gc = {cutoff, listCreate(), age_cutoff, slot_cutoffs};
     for (int i = 0; i < 100; i++) {
         cursor = hashtableScan(d, cursor, fn, &gc);
         if (cursor == 0) break;
@@ -4655,7 +4761,7 @@ static unsigned long mvccGcScanStep(dict *d, unsigned long cursor, hashtableScan
         sds mvcc_key = listNodeValue(ln);
         mvccMarkComposed(mvcc_key);
         mvccGcMarkForReplicas(mvcc_key);
-        if (d == server.mvcc_key_clock) server.mvcc_digest ^= mvccDigestEntry(mvcc_key);
+        if (d == server.mvcc_key_clock) mvccDigestToggle(mvcc_key, mvccDigestEntry(mvcc_key));
         dictDelete(d, mvcc_key);
         if (also1) dictDelete(also1, mvcc_key);
         if (also2) dictDelete(also2, mvcc_key);
@@ -4689,6 +4795,7 @@ void replicationMVCCTombstoneCron(void) {
     uint64_t cutoff = 0;
     if (server.mvcc_tombstone_max_age > 0 && server.mvcc_tombstone_max_age < now / 1000000)
         cutoff = (uint64_t)(now - server.mvcc_tombstone_max_age * 1000000);
+    uint64_t age_cutoff = cutoff;
     server.mvcc_gc_progress_clock = mmOriginProgressSafeClock();
     mm_cover.safe = server.cluster_enabled ? 0 : mmCoverSafeClock();
     if (mm_cover.safe > server.mvcc_gc_progress_clock) server.mvcc_gc_progress_clock = mm_cover.safe;
@@ -4696,9 +4803,10 @@ void replicationMVCCTombstoneCron(void) {
     if (cutoff == 0) return;
     if (server.debug_mm_gc_pause || (server.cluster_enabled && isPausedActions(PAUSE_ACTION_REPLICA))) return;
     if (server.mvcc_key_clock)
-        clock_cursor = mvccGcScanStep(server.mvcc_key_clock, clock_cursor, mvccGcKeyClockScan, cutoff, server.mvcc_key_tie_break, server.mvcc_key_elems);
+        clock_cursor = mvccGcScanStep(server.mvcc_key_clock, clock_cursor, mvccGcKeyClockScan, cutoff, age_cutoff,
+                                      mmClusterActive() ? mmClusterSlotGcCutoffs() : NULL, server.mvcc_key_tie_break, server.mvcc_key_elems);
     if (server.mvcc_key_elems)
-        elems_cursor = mvccGcScanStep(server.mvcc_key_elems, elems_cursor, mvccGcKeyElemsScan, cutoff, NULL, NULL);
+        elems_cursor = mvccGcScanStep(server.mvcc_key_elems, elems_cursor, mvccGcKeyElemsScan, cutoff, 0, NULL, NULL, NULL);
     mvccGcFeedReplicas();
     replicationMMSlotExportFeed();
 }
@@ -5173,7 +5281,7 @@ static void mvccAofFlush(int dbid, uint64_t ts, int delete_keys, const unsigned 
 /* Remove the key clock and the tie-break of a key, and update the digest. */
 static void mvccRemoveKeyClock(sds mvcc_key) {
     if (server.mvcc_key_clock && dictFind(server.mvcc_key_clock, mvcc_key)) {
-        server.mvcc_digest ^= mvccDigestEntry(mvcc_key);
+        mvccDigestToggle(mvcc_key, mvccDigestEntry(mvcc_key));
         dictDelete(server.mvcc_key_clock, mvcc_key);
     }
     if (server.mvcc_key_tie_break) dictDelete(server.mvcc_key_tie_break, mvcc_key);
@@ -7735,6 +7843,7 @@ static void mmClusterPeerOrigin(valkeyUpstreamRuntime *runtime, sds origin) {
             dictDelete(server.mm_origin_progress, prev);
         }
         mmClusterSyncedRemove(prev);
+        mmSlotAppliedForget(prev);
         serverLog(LL_NOTICE, "Peer node %s:%d has a new origin ID %s (before: %s): the progress of the old origin is removed.",
                   runtime->host, runtime->port, origin, prev);
     }
@@ -7897,6 +8006,58 @@ static int mmClusterOwnSlots(unsigned char *bits) {
     return count;
 }
 
+/* Cluster mode: for each origin, the highest replay id of a frame with a write in each slot that this node processed
+ * (applied or stale), also for the frames of this node (008 C12). Few origins: a small array with linear search. */
+typedef struct mmSlotApplied {
+    char origin[CONFIG_RUN_ID_SIZE + 1];
+    uint64_t *ids;
+} mmSlotApplied;
+
+static mmSlotApplied *mm_slot_applied = NULL;
+static int mm_slot_applied_count = 0;
+
+static uint64_t *mmSlotAppliedIds(const char *origin, int create) {
+    for (int i = 0; i < mm_slot_applied_count; i++)
+        if (!strncasecmp(mm_slot_applied[i].origin, origin, CONFIG_RUN_ID_SIZE)) return mm_slot_applied[i].ids;
+    if (!create) return NULL;
+    mm_slot_applied = zrealloc(mm_slot_applied, sizeof(*mm_slot_applied) * (mm_slot_applied_count + 1));
+    mmSlotApplied *e = &mm_slot_applied[mm_slot_applied_count++];
+    memcpy(e->origin, origin, CONFIG_RUN_ID_SIZE);
+    e->origin[CONFIG_RUN_ID_SIZE] = '\0';
+    e->ids = zcalloc(sizeof(uint64_t) * CLUSTER_SLOTS);
+    return e->ids;
+}
+
+static void mmSlotAppliedNote(const char *origin, int slot, unsigned long long replay_id) {
+    if (!mmClusterActive() || origin == NULL || slot < 0 || slot >= CLUSTER_SLOTS) return;
+    uint64_t *ids = mmSlotAppliedIds(origin, 1);
+    if (replay_id > ids[slot]) ids[slot] = replay_id;
+}
+
+/* Note one command of a frame: the slot of its keys, or each slot of a flush for the slots of its origin
+ * (<FLUSHALL|FLUSHDB> MMSLOTS <ranges>). */
+static void mmSlotAppliedNoteCommand(const char *origin, unsigned long long replay_id, robj **argv, int argc, int slot) {
+    if (slot != MM_SLOT_NONE) {
+        mmSlotAppliedNote(origin, slot, replay_id);
+        return;
+    }
+    unsigned char bits[CLUSTER_SLOTS / 8];
+    if (argc != 3 || !sdsEncodedObject(argv[1]) || strcasecmp(objectGetVal(argv[1]), "MMSLOTS") || !sdsEncodedObject(argv[2]) ||
+        mmSlotRangesDecode(objectGetVal(argv[2]), sdslen(objectGetVal(argv[2])), bits) != C_OK)
+        return;
+    for (int i = 0; i < CLUSTER_SLOTS; i++)
+        if (bits[i / 8] & (1 << (i % 8))) mmSlotAppliedNote(origin, i, replay_id);
+}
+
+static void mmSlotAppliedForget(const char *origin) {
+    for (int i = 0; i < mm_slot_applied_count; i++) {
+        if (strncasecmp(mm_slot_applied[i].origin, origin, CONFIG_RUN_ID_SIZE)) continue;
+        zfree(mm_slot_applied[i].ids);
+        mm_slot_applied[i] = mm_slot_applied[--mm_slot_applied_count];
+        return;
+    }
+}
+
 /* Slot ranges of a bitmap: "<first>-<last>,...". */
 static sds mmSlotRangesEncode(const unsigned char *bits) {
     sds s = sdsempty();
@@ -8009,6 +8170,15 @@ static int mmFrameOps(robj **argv, int argc, mmFrameOp **opsp) {
     return 1;
 }
 
+/* Note a frame of a peer origin that this node processed (the full RREPLAY argv). */
+static void mmSlotAppliedNoteFrame(const char *origin, unsigned long long replay_id, robj **argv, int argc) {
+    if (!mmClusterActive()) return;
+    mmFrameOp *ops;
+    int n = mmFrameOps(argv, argc, &ops);
+    for (int i = 0; i < n; i++) mmSlotAppliedNoteCommand(origin, replay_id, argv + ops[i].pos, ops[i].argc, ops[i].slot);
+    zfree(ops);
+}
+
 /* Decode a frame that this node encoded (an array of bulk strings). Return NULL if it is not valid. */
 static robj **mmFrameDecode(sds frame, int *argcp) {
     const char *p = frame, *end = frame + sdslen(frame);
@@ -8102,6 +8272,123 @@ static valkeyUpstreamRuntime *mmPeerClusterOwner(mmPeerCluster *pc, int slot) {
         if (node->runtime) node->runtime->mm_cluster = pc;
     }
     return node->runtime;
+}
+
+/* The values of the convergence check of a link to a peer node (008 C12), from the view of this node:
+ * - S: the slots that this node owns and that the peer node owns in its cluster
+ * - digest: the XOR of the clock digests of the slots of S
+ * - progress: a hash of S and, for each origin that owns a slot of S in a cluster (this node, the peer node, the owners in
+ *   the other peer clusters), the highest replay id of its frames with a write in S that this node processed
+ * Return 0 if S is empty or not known: no map, or an owner without a known origin ID. */
+static int mmClusterLinkCheck(valkeyUpstreamRuntime *runtime, const unsigned char *own, uint64_t *progressp, uint64_t *digestp) {
+    mmPeerCluster *pc = runtime->mm_cluster;
+    if (pc == NULL || pc->owner == NULL || runtime->peer_origin_id == NULL || !isValidReplicationUUID(runtime->peer_origin_id))
+        return 0;
+    int idx = -1;
+    for (int i = 0; i < pc->nodes_count && idx < 0; i++)
+        if (pc->nodes[i].runtime == runtime) idx = i;
+    if (idx < 0) return 0;
+    int nclusters = (int)listLength(server.mm_peer_clusters);
+    mmPeerCluster **others = zmalloc(sizeof(*others) * (nclusters + 1));
+    unsigned char **seen = zmalloc(sizeof(*seen) * (nclusters + 1));
+    int nothers = 0, ok = 1;
+    listIter li;
+    listNode *ln;
+    listRewind(server.mm_peer_clusters, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        mmPeerCluster *other = listNodeValue(ln);
+        if (other == pc) continue;
+        if (other->owner == NULL) ok = 0;
+        others[nothers] = other;
+        seen[nothers++] = zcalloc(other->nodes_count > 0 ? other->nodes_count : 1);
+    }
+    unsigned char sbits[CLUSTER_SLOTS / 8];
+    memset(sbits, 0, sizeof(sbits));
+    uint64_t digest = 0;
+    int count = 0;
+    for (int slot = 0; ok && slot < CLUSTER_SLOTS; slot++) {
+        if (!(own[slot / 8] & (1 << (slot % 8))) || pc->owner[slot] != idx) continue;
+        sbits[slot / 8] |= 1 << (slot % 8);
+        count++;
+        if (mm_slot_digest) digest ^= mm_slot_digest[slot];
+        for (int j = 0; j < nothers; j++) {
+            int o = others[j]->owner[slot];
+            if (o >= 0) seen[j][o] = 1;
+        }
+    }
+    const char **origins = NULL;
+    int norigins = 0;
+    if (ok && count > 0) {
+        int max_origins = 2;
+        for (int j = 0; j < nothers; j++) max_origins += others[j]->nodes_count;
+        origins = zmalloc(sizeof(*origins) * max_origins);
+        origins[norigins++] = server.mm_origin_id;
+        origins[norigins++] = runtime->peer_origin_id;
+        for (int j = 0; ok && j < nothers; j++) {
+            for (int i = 0; ok && i < others[j]->nodes_count; i++) {
+                if (!seen[j][i]) continue;
+                valkeyUpstreamRuntime *r = others[j]->nodes[i].runtime;
+                if (r == NULL || r->peer_origin_id == NULL || !isValidReplicationUUID(r->peer_origin_id)) {
+                    ok = 0;
+                    break;
+                }
+                int dup = 0;
+                for (int k = 0; k < norigins && !dup; k++) dup = !strcasecmp(origins[k], r->peer_origin_id);
+                if (!dup) origins[norigins++] = r->peer_origin_id;
+            }
+        }
+    }
+    for (int j = 0; j < nothers; j++) zfree(seen[j]);
+    zfree(seen);
+    zfree(others);
+    if (!ok || count == 0) {
+        zfree(origins);
+        return 0;
+    }
+    uint64_t progress = siphash(sbits, sizeof(sbits), mm_digest_seed);
+    for (int k = 0; k < norigins; k++) {
+        uint64_t *ids = mmSlotAppliedIds(origins[k], 0);
+        uint64_t max = 0;
+        for (int slot = 0; ids && slot < CLUSTER_SLOTS; slot++)
+            if ((sbits[slot / 8] & (1 << (slot % 8))) && ids[slot] > max) max = ids[slot];
+        progress ^= mmAppliedEntryHash(origins[k], (unsigned long long)max);
+    }
+    zfree(origins);
+    *progressp = progress;
+    *digestp = digest;
+    return 1;
+}
+
+/* Cluster mode: the GC progress cutoff of each slot (008 C12). For a slot of this node it is the lowest GC progress
+ * clock of the owners of the slot in all clusters: this node, and the clocks that the owners in the peer clusters send
+ * in mm-digest. 0 if an owner is not known or did not send its clock. For another slot it is the clock of this node.
+ * The owners then remove the same key clocks, and their digests for the common slots stay equal. */
+static uint64_t *mmClusterSlotGcCutoffs(void) {
+    static uint64_t *cutoffs = NULL;
+    if (cutoffs == NULL) cutoffs = zmalloc(sizeof(uint64_t) * CLUSTER_SLOTS);
+    unsigned char own[CLUSTER_SLOTS / 8];
+    mmClusterOwnSlots(own);
+    for (int slot = 0; slot < CLUSTER_SLOTS; slot++) cutoffs[slot] = server.mvcc_gc_progress_clock;
+    listIter li;
+    listNode *ln;
+    listRewind(server.mm_peer_clusters, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        mmPeerCluster *pc = listNodeValue(ln);
+        uint64_t *node_clock = zmalloc(sizeof(uint64_t) * (pc->nodes_count > 0 ? pc->nodes_count : 1));
+        for (int i = 0; i < pc->nodes_count; i++) {
+            valkeyUpstreamRuntime *r = pc->nodes[i].runtime;
+            mmOriginProgress *p = r && r->peer_origin_id ? mmOriginProgressLookup(r->peer_origin_id, 0) : NULL;
+            node_clock[i] = p && p->peer_gc_known ? p->peer_gc_clock : 0;
+        }
+        for (int slot = 0; slot < CLUSTER_SLOTS; slot++) {
+            if (!(own[slot / 8] & (1 << (slot % 8)))) continue;
+            uint64_t c = 0;
+            if (pc->owner != NULL) c = pc->owner[slot] < 0 ? cutoffs[slot] : node_clock[pc->owner[slot]];
+            if (c < cutoffs[slot]) cutoffs[slot] = c;
+        }
+        zfree(node_clock);
+    }
+    return cutoffs;
 }
 
 static void mmClusterQueueFrame(valkeyUpstreamRuntime *runtime, sds frame, unsigned long long replay_id, int moved) {
@@ -9417,6 +9704,9 @@ void replicationFeedPrimaryWithRReplay(int dictid, robj **argv, int argc) {
     if (rreplay_batch.active && rreplay_batch.ops == 0) rreplay_batch.replay_id = ++server.rreplay_seq;
     unsigned long long replay_id = rreplay_batch.active ? rreplay_batch.replay_id : ++server.rreplay_seq;
     if (replay_id > server.mm_applied_own) server.mm_applied_own = replay_id;
+    if (mmClusterActive())
+        mmSlotAppliedNoteCommand(server.mm_origin_id, replay_id, payload_argv, payload_argc,
+                                 mvccIsFlushCommand(payload_cmd) ? MM_SLOT_NONE : mmCommandSlot(payload_argv, payload_argc, NULL));
     uint64_t mvcc_ts = mvccNextLocalClock();
     char replay_tie_break[CONFIG_RUN_ID_SIZE + 32];
     snprintf(replay_tie_break, sizeof(replay_tie_break), "%s:%llu", server.mm_origin_id, replay_id);
@@ -11140,6 +11430,7 @@ void rreplayCommand(client *c) {
         }
         if (server.active_replica && server.multi_master) {
             mmAppliedNote(origin_uuid, replay_id);
+            mmSlotAppliedNoteFrame(origin_uuid, replay_id, c->argv, c->argc);
             mmCoverNoteFrame(origin_uuid, mvcc_ts);
         }
         if (result == RREPLAY_APPLY_STALE && rreplayStaleFrameStops(c, from_primary_link, should_ack_peer_sender, origin_uuid, replay_id_ll))
@@ -11184,6 +11475,7 @@ void rreplayCommand(client *c) {
     }
     if (server.active_replica && server.multi_master) {
         mmAppliedNote(origin_uuid, replay_id);
+        mmSlotAppliedNoteFrame(origin_uuid, replay_id, c->argv, c->argc);
         mmCoverNoteFrame(origin_uuid, mvcc_ts);
     }
     if (result == RREPLAY_APPLY_STALE && rreplayStaleFrameStops(c, from_primary_link, should_ack_peer_sender, origin_uuid, replay_id_ll))

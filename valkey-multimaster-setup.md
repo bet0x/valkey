@@ -336,3 +336,8 @@ Rules and limits:
    directions a tombstone stays. When a link goes (the nodes have no common slot after a slot migration), the origin
    sends `REPLCONF mm-unlink`, so the other node no longer waits for its progress (`mm_cluster_unlinks_sent`,
    `mm_cluster_unlinks_received`).
+6. The convergence check works on each peer link, also with different layouts: the two nodes compare the clock digest
+   of their common slots when they processed the same frames with writes into these slots (`digest=` on the
+   `mm_origin_N` line of the peer node). A tombstone in a common slot stays until each owner of the slot in all clusters
+   can remove it (`gc_cutoff=` is the GC progress clock that the peer node sends), so the digests stay equal. After a
+   restart, a merge or a failover the state is `unknown` until each owner writes into the common slots again.

@@ -42,6 +42,22 @@ proc mm_origin_ids {idx} {
     return $ids
 }
 
+# Return field (digest or gc_cutoff) of the progress line of origin on node idx (R index), or {} if there is no line.
+proc mm_origin_field {idx origin field} {
+    foreach line [split [R $idx INFO replication] "\r\n"] {
+        if {[regexp "^mm_origin_\[0-9\]+:id=$origin,.*,$field=(\[^,\]+)" $line -> value]} { return $value }
+    }
+    return {}
+}
+
+# Return 1 if the convergence check of each link {idx peer-idx} has the state.
+proc mm_links_digest {links state} {
+    foreach {i j} $links {
+        if {[mm_origin_field $i [mm_origin_id_of $j] digest] ne $state} { return 0 }
+    }
+    return 1
+}
+
 proc mm_cluster_no_tombstones {first n} {
     for {set i $first} {$i < $first + $n} {incr i} {
         if {[getInfoProperty [R $i INFO replication] mvcc_key_clock_entries] != [R $i DBSIZE]} { return 0 }
@@ -119,6 +135,15 @@ mm_start_two_clusters 3 1 3 1 {tags {"repl external:skip cluster"}} {
         } else {
             fail "the shard pairs have different data"
         }
+    }
+
+    test "MM cluster: the convergence check of each shard pair is match" {
+        wait_for_condition 100 100 {
+            [mm_links_digest {0 4 4 0 1 5 5 1 2 6 6 2} match]
+        } else {
+            fail "the convergence check is not match on each link: [R 0 INFO replication]"
+        }
+        foreach i {0 1 2 4 5 6} { assert_equal 0 [s -$i mm_divergence_detected] }
     }
 
     test "MM cluster: a replica gets the frames of the peer cluster from its primary" {
@@ -556,6 +581,96 @@ mm_start_two_clusters 3 0 2 0 {tags {"repl external:skip cluster"}} {
         foreach i {0 1 2 3 4} {
             assert_morethan [getInfoProperty [R $i INFO replication] mvcc_gc_progress_clock] 0
         }
+    }
+
+    set mm_links {0 3 3 0 1 3 3 1 1 4 4 1 2 4 4 2}
+
+    test "MM cluster: the convergence check of each peer link compares the common slots of the link (match)" {
+        for {set i 0} {$i < 200} {incr i} {
+            $ca set "cv:$i" "a$i"
+            $cb set "cv:$i" "b$i"
+            if {$i % 3 == 0} { $cb expire "cv:$i" 0 }
+        }
+        wait_for_condition 100 100 {
+            [mm_links_digest $mm_links match]
+        } else {
+            fail "the convergence check is not match on each link: [R 1 INFO replication]"
+        }
+        foreach {i j} $mm_links {
+            assert_morethan [mm_origin_field $i [mm_origin_id_of $j] gc_cutoff] 0
+        }
+        foreach i {0 1 2 3 4} {
+            assert_equal 0 [s -$i mm_divergence_detected]
+        }
+        assert_equal 0 [mm_links_digest {0 4} match]
+    }
+
+    test "MM cluster: a common slot keeps its tombstones until each owner in the peer clusters can remove them" {
+        wait_for_condition 100 100 {
+            [mm_cluster_no_tombstones 0 5]
+        } else {
+            fail "the tombstones are still there"
+        }
+        foreach i {0 1 2 3 4} { R $i CONFIG SET mm-divergence-confirm-time 1 }
+        set b0 [mm_origin_id_of 3]
+        set held [mm_key_in_slot held: 12000]
+        R 2 CLIENT PAUSE 60000 WRITE
+        R 4 SET $held x
+        after 2500
+        set cut [mm_origin_field 0 $b0 gc_cutoff]
+        set base [R 0 DBSIZE]
+        set tag [mm_key_in_slot gcs: 300]
+        for {set i 0} {$i < 10} {incr i} { R 0 SET "{$tag}:$i" v }
+        for {set i 0} {$i < 10} {incr i} { R 0 DEL "{$tag}:$i" }
+        wait_for_condition 100 50 {
+            [R 3 EXISTS "{$tag}:9"] == 0 && [getInfoProperty [R 3 INFO replication] mvcc_key_clock_entries] == [R 3 DBSIZE] + 10
+        } else {
+            fail "the deletes did not reach B0"
+        }
+        after 4000
+        assert_equal [expr {$base + 10}] [getInfoProperty [R 0 INFO replication] mvcc_key_clock_entries]
+        assert_equal $cut [mm_origin_field 0 $b0 gc_cutoff]
+        assert_morethan [getInfoProperty [R 0 INFO replication] mvcc_gc_progress_clock] [expr {$cut + 3000000}]
+        assert_equal 1 [mm_links_digest {0 3 3 0} match]
+        assert_equal 1 [mm_links_digest {4 2} unknown] "B1 view of A2: [mm_origin_field 4 [mm_origin_id_of 2] digest], A2 view of B1: [mm_origin_field 2 [mm_origin_id_of 4] digest]"
+        R 2 CLIENT UNPAUSE
+        wait_for_condition 100 100 {
+            [mm_cluster_no_tombstones 0 5] && [mm_links_digest $mm_links match]
+        } else {
+            fail "the tombstones are still there after the pause"
+        }
+        foreach i {0 1 2 3 4} { assert_equal 0 [s -$i mm_divergence_detected] }
+    }
+
+    test "MM cluster: a difference in the common slots of one link is a divergence only on this link, and the repair merges it" {
+        set tag [mm_key_in_slot div: 300]
+        set origin 3333333333333333333333333333333333333333
+        set now [clock microseconds]
+        foreach {idx value ts} [list 0 x $now 3 y [expr {$now + 1}]] {
+            set peer [valkey_client -$idx]
+            assert_equal OK [$peer replconf capa rreplay-peer]
+            $peer rreplay $origin 0 1 $ts SET "{$tag}:div" $value
+            $peer close
+        }
+        wait_for_condition 100 100 {
+            [mm_links_digest {0 3 3 0} diverged]
+        } else {
+            fail "no divergence on the link A0-B0: [mm_origin_field 0 [mm_origin_id_of 3] digest] [mm_origin_field 3 [mm_origin_id_of 0] digest]"
+        }
+        assert_equal 1 [mm_links_digest {1 3 3 1 1 4 4 1 2 4 4 2} match]
+        assert_equal x [R 0 GET "{$tag}:div"]
+        assert_equal y [R 3 GET "{$tag}:div"]
+        foreach i {0 3} { assert_equal 1 [s -$i mm_divergence_detected] }
+        foreach i {1 2 4} { assert_equal 0 [s -$i mm_divergence_detected] }
+        foreach i {0 3} { R $i CONFIG SET mm-divergence-repair yes }
+        wait_for_condition 200 100 {
+            [R 0 GET "{$tag}:div"] eq "y" && [R 3 GET "{$tag}:div"] eq "y" && [mm_links_digest $mm_links match]
+        } else {
+            fail "the repair did not make the link converge: [R 0 GET {$tag}:div] [mm_origin_field 0 [mm_origin_id_of 3] digest]"
+        }
+        assert_equal 1 [expr {[s 0 mm_divergence_repairs] + [s -3 mm_divergence_repairs]}]
+        foreach i {0 3} { R $i CONFIG SET mm-divergence-repair no }
+        foreach i {0 1 2 3 4} { R $i CONFIG SET mm-divergence-confirm-time 10 }
     }
 
     test "MM cluster: a frame that waits on one peer link holds the progress clock on the other peer links" {
