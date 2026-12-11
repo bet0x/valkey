@@ -237,6 +237,25 @@ mm_start_two_clusters 3 1 3 1 {tags {"repl external:skip cluster"}} {
         }
     }
 
+    test "MM cluster: a function library of a primary goes to the owner of its slots in the peer cluster and to its replica" {
+        set code "#!lua name=mmcl\nserver.register_function{function_name='mmcl_f', callback=function(keys, args) return 'v1' end, flags={'no-writes'}}"
+        R 0 FUNCTION LOAD $code
+        wait_for_condition 100 50 {
+            [catch {R 4 FCALL_RO mmcl_f 0} r] == 0 && $r eq {v1} && [catch {R 7 FCALL_RO mmcl_f 0} r7] == 0 && $r7 eq {v1}
+        } else {
+            fail "the library did not reach the peer shard"
+        }
+        assert_equal {} [R 5 FUNCTION LIST]
+        assert_equal {} [R 1 FUNCTION LIST]
+        R 4 FUNCTION DELETE mmcl
+        wait_for_condition 100 50 {
+            [R 0 FUNCTION LIST] eq {} && [R 7 FUNCTION LIST] eq {}
+        } else {
+            fail "the delete did not reach the shard of the load"
+        }
+        assert_equal [getInfoProperty [R 0 INFO replication] mm_functions_digest] [getInfoProperty [R 4 INFO replication] mm_functions_digest]
+    }
+
     test "MM cluster: after a failover the new primary is active and the old primary is not" {
         R 3 CLUSTER FAILOVER
         wait_for_condition 100 100 {

@@ -1861,6 +1861,7 @@ typedef struct rdbSaveInfo {
     dict *mvcc_key_clock;                          /* Encoded key clock map loaded from RDB AUX. */
     dict *mvcc_key_tie_break;                      /* Encoded key tie-break map loaded from RDB AUX. */
     sds mvcc_flush_aux;                            /* mvcc-flush AUX value: "<db>:<ts>,...". */
+    sds mm_funcs_aux;                              /* mm-funcs AUX value: the clocks of the function libraries (T-117). */
     sds mvcc_slot_flush_aux;                       /* mvcc-slot-flush AUX value: "<db>:<first-slot>-<last-slot>:<ts>,...". */
     sds mm_cluster_synced_aux;                     /* mm-cluster-synced AUX value: "<origin>,<origin>,...". */
     list *mvcc_elems_aux;                          /* mvcc-elems-N AUX values (sds), element clocks of one key each. */
@@ -3718,7 +3719,11 @@ int replicationPrimaryReplayQueueIsFull(void);
 sds replicationMMClockSkewRefusal(void);
 int replicationMMWallclockOf(valkeyUpstreamRuntime *runtime, long long *offset, long long *rtt);
 int replicationMMCommandCannotReplicate(struct serverCommand *cmd);
-int replicationMMCommandIsNodeLocal(robj **argv, int argc);
+int replicationMMFuncDeleteInactive(sds name);
+int replicationMMFuncSaveAux(rio *rdb);
+int replicationMMFuncRewriteAof(rio *aof);
+void replicationMMFuncMergeCollect(sds code);
+void replicationMMFuncInfo(unsigned long *inactive, unsigned long *deletes, unsigned long long *digest);
 void resetReplicationBuffer(void);
 void feedReplicationBuffer(char *buf, size_t len);
 void freeReplicaReferencedReplBuffer(client *replica);

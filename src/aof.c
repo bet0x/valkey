@@ -3658,6 +3658,7 @@ int rewriteAppendOnlyFileRio(rio *aof) {
     }
 
     if (rewriteFunctions(aof) == C_ERR) goto werr;
+    if (replicationMMFuncRewriteAof(aof) == C_ERR) goto werr;
 
     if (clusterAOFSaveSlotImports(aof) == C_ERR) goto werr;
 

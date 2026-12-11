@@ -82,7 +82,19 @@ struct functionLibInfo {
 };
 
 sds functionsCreateWithLibraryCtx(sds code, int replace, sds *err, functionsLibCtx *lib_ctx, size_t timeout);
-int functionsLibCtxHasLibraryOfCode(functionsLibCtx *lib_ctx, sds code);
+typedef struct functionsMMLib {
+    sds name;       /* Library name. */
+    sds code;       /* Library code. */
+    int registered; /* Out: 1 if the library is in the new set. */
+    int conflict;   /* Out: the library is not in the set, because a function name is in an earlier library. */
+    sds err;        /* Out: the compile error, or the name of the function of the conflict. The caller frees it. */
+} functionsMMLib;
+
+sds functionsLibraryNameOfCode(sds code);
+sds functionsLibraryCodeOf(sds name);
+int functionsLibraryDelete(sds name);
+void functionsMMRebuild(functionsMMLib *libs, int n);
+list *functionsDumpPayloadCodes(sds data);
 unsigned long functionsMemory(void);
 unsigned long functionsMemoryOverhead(void);
 unsigned long functionsNum(void);

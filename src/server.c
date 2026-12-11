@@ -3995,11 +3995,6 @@ static void propagateNow(int dbid, robj **argv, int argc, int target, int slot) 
 
     int propagate_mm_local = (target & PROPAGATE_MM_LOCAL) && server.active_replica && server.multi_master &&
                              (server.repl_backlog || listLength(server.replicas) != 0);
-    if (propagate_to_primary && replicationMMCommandIsNodeLocal(argv, argc)) {
-        propagate_to_primary = 0;
-        propagate_to_repl = 0;
-        propagate_mm_local = (server.repl_backlog || listLength(server.replicas) != 0);
-    }
 
     if (propagate_to_aof) feedAppendOnlyFile(dbid, argv, argc);
     if (propagate_to_repl && !propagate_to_primary) replicationFeedReplicas(dbid, argv, argc);
@@ -7284,6 +7279,9 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
             }
         }
 
+        unsigned long mm_func_inactive = 0, mm_func_deletes = 0;
+        unsigned long long mm_func_digest = 0;
+        replicationMMFuncInfo(&mm_func_inactive, &mm_func_deletes, &mm_func_digest);
         info = sdscatprintf(
             info,
             FMTARGS(
@@ -7315,6 +7313,9 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 "mm_clock_skew_peers:%d\r\n", server.mm_clock_skew_peers,
                 "mm_clock_skew_refusing:%d\r\n", server.mm_clock_skew_refusing,
                 "mm_clock_skew_refused_writes:%llu\r\n", server.mm_clock_skew_refused_writes,
+                "mm_functions_inactive:%lu\r\n", mm_func_inactive,
+                "mm_functions_deletes:%lu\r\n", mm_func_deletes,
+                "mm_functions_digest:%016llx\r\n", mm_func_digest,
                 "mvcc_gc_progress_clock:%llu\r\n", (unsigned long long)server.mvcc_gc_progress_clock,
                 "rreplay_relay_skipped:%llu\r\n", server.rreplay_relay_skipped,
                 "rreplay_relay_tree_skipped:%llu\r\n", server.rreplay_relay_tree_skipped,

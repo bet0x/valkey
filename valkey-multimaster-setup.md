@@ -260,25 +260,30 @@ valkey-cli -p 6379 CONFIG SET multi-master-no-forward no
    - SWAPDB is rejected with `MMNOREPL`, also in a transaction, a script, a function or a module call.
      LWW orders writes per key, and a swap of two databases needs one order of all swaps on all nodes.
      Instead of SWAPDB, load the new data into new keys (or a new key prefix) and switch a pointer key that the clients read.
-   - FUNCTION LOAD, DELETE, FLUSH and RESTORE stay on the node (and go to its plain read replicas). Load the function
-     libraries on each node. FCALL and EVAL replicate their effects as commands.
-6. Plain read replicas of an MM node get its data, its expire deletes and its function libraries.
-7. AOF (`appendonly yes`) keeps the MVCC state: the rewrite base has it, and the AOF gets `MVCCSTATE` records with the
+6. Function libraries replicate between the nodes. FUNCTION LOAD, DELETE and FLUSH go to the peers in RREPLAY frames, and FUNCTION RESTORE goes as its effect (FLUSH, then a LOAD of each library of the payload, in one frame).
+   - The last LOAD or DELETE of a library name wins (LWW by clock). A FUNCTION FLUSH removes each library that is not newer than the flush.
+   - Two libraries with different names can register a function of the same name (concurrent loads on two nodes). Then the library with the newer clock is active, and the other library is inactive: it is not in FUNCTION LIST, its code stays, and it becomes active again when the conflict goes away. All nodes get the same active libraries. A log line names each inactive library.
+   - FUNCTION DELETE of an inactive library removes it on all nodes.
+   - INFO replication: `mm_functions_inactive`, `mm_functions_deletes`, and `mm_functions_digest` (the same on nodes with the same libraries).
+   - In cluster mode the libraries of a primary go to the owners of its slots in the peer clusters, as FLUSHALL. Load the libraries on each primary of a cluster, as without multi-master.
+   - FCALL and EVAL replicate their effects as commands.
+7. Plain read replicas of an MM node get its data, its expire deletes and its function libraries.
+8. AOF (`appendonly yes`) keeps the MVCC state: the rewrite base has it, and the AOF gets `MVCCSTATE` records with the
    clocks of the keys that changed. After a restart from the AOF the node keeps its clocks, its origin ID and its
    upstreams, and it does a restart repair (`mm_restart_repair`) with its upstreams. An older Valkey version cannot load
    such an AOF.
-8. During a pause of the client writes (`CLIENT PAUSE WRITE`, a manual failover, a shutdown that waits for the
+9. During a pause of the client writes (`CLIENT PAUSE WRITE`, a manual failover, a shutdown that waits for the
    replicas), a node does not change its data: the frames of its peers wait on their links and apply after the pause.
    A merge in cluster mode also waits. No write is lost, and the replication offset of the paused node does not change,
    so a failover can complete while the peers write.
-9. Data that a node has before multi-master is on (or that it loads from an RDB without MVCC state) has no clock.
+10. Data that a node has before multi-master is on (or that it loads from an RDB without MVCC state) has no clock.
    The first link between two nodes does a full sync with merge. If both nodes have a key without a clock, all nodes
    keep the same value: the content gives the order. A hash, set or sorted set keeps the union of its elements; for an
    element on both nodes, the higher value (or score) wins. A key with a clock always wins against a key without one.
    A write that does not replicate (for example `DEBUG POPULATE`, or a module write without replication) makes a key
    without a clock on one node only. The convergence check (`mm_digest`) compares clocks, so it does not see such a key.
    Use `DEBUG DIGEST` on idle nodes to compare the data.
-10. Treat this guide as an experimental validation setup.
+11. Treat this guide as an experimental validation setup.
 
 ## 10) Multi-master between clusters (cluster mode)
 

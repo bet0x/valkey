@@ -432,11 +432,10 @@ int replicationMMCommandCannotReplicate(struct serverCommand *cmd) {
     return cmd->proc == swapdbCommand;
 }
 
-/* Return 1 if the command changes only data of this node that is local by design in multi-master: FUNCTION LOAD,
- * DELETE, FLUSH and RESTORE (each node has its own function libraries; the effects of FCALL replicate as commands).
- * Such a command does not go to the peers. It goes to the AOF and, as is, to the replication stream of this node,
- * so a plain replica gets the libraries of its primary, as without multi-master. */
-int replicationMMCommandIsNodeLocal(robj **argv, int argc) {
+/* Return 1 if the command is a FUNCTION LOAD, DELETE, FLUSH or RESTORE (MM only). The libraries go to the peers in RREPLAY
+ * frames (mmFuncStampLocal()), so such a command that is not in a frame on the primary link is from a node of an older
+ * version, which keeps its libraries local. */
+static int mmFuncIsWriteCommand(robj **argv, int argc) {
     if (!server.active_replica || !server.multi_master || argc < 2) return 0;
     if (strcasecmp(objectGetVal(argv[0]), "function") != 0) return 0;
     struct serverCommand *cmd = lookupCommand(argv, argc);
@@ -487,14 +486,14 @@ static void upstreamRuntimeUpdateReplicatesFromUs(void) {
  * - A DEL, UNLINK or HDEL is an expire or eviction delete of the primary. This node expires keys and fields itself
  *   and evicts for its own memory: delete only the keys and fields that are expired here (as a local expire, with its
  *   own propagation).
- * - A FUNCTION LOAD, DELETE, FLUSH or RESTORE changes the function libraries of the primary only
- *   (replicationMMCommandIsNodeLocal()): ignore it.
+ * - A FUNCTION LOAD, DELETE, FLUSH or RESTORE that is not in a frame is from a node of an older version, which keeps
+ *   its libraries local (mmFuncIsWriteCommand()): ignore it.
  * In both cases, do not apply the command and do not proxy it to the replicas of this node.
  * Return 1 if the command was handled here. */
 int replicationMMHandlePrimaryLocalCommand(client *c) {
     if (!server.active_replica || !server.multi_master || !c->flag.primary || server.rreplay_exec_depth != 0) return 0;
     if (c->cmd == NULL) return 0;
-    if (replicationMMCommandIsNodeLocal(c->argv, c->argc)) {
+    if (mmFuncIsWriteCommand(c->argv, c->argc)) {
         c->flag.skip_stream_proxy = 1;
         return 1;
     }
@@ -1660,6 +1659,15 @@ void replicationApplyRdbUpstreamRuntimeState(const rdbSaveInfo *rsi) {
 
 static void mvccLoadRdbElemsAndFlush(const rdbSaveInfo *rsi, int merge);
 static void mvccMergeNoteChange(void);
+#define RREPLAY_APPLY_ERR -1
+#define RREPLAY_APPLY_STALE 0
+#define RREPLAY_APPLY_RELAY 1
+static int mmFuncApplySnapshot(sds blob);
+static void mmFuncAofWrite(int queued);
+static void mmFuncLoadRdb(const rdbSaveInfo *rsi);
+static void mmFuncMergeRdb(const rdbSaveInfo *rsi);
+static void mmFuncMergeDiscard(void);
+static void mmFuncGc(uint64_t cutoff);
 static void mvccResetSlotFlushClocks(void);
 static int mvccTieBreakEqual(const char *a, const char *b);
 static void replicationMMBeforeMerge(void);
@@ -1756,6 +1764,7 @@ static void mvccApplyRdbState(const rdbSaveInfo *rsi) {
 /* Replace the MVCC state and the processed replay ids with the state of the RDB. */
 void replicationApplyRdbMVCCState(const rdbSaveInfo *rsi) {
     mvccApplyRdbState(rsi);
+    mmFuncLoadRdb(rsi);
     mmAppliedLoad(rsi, 1);
     mvccDigestRecompute();
 }
@@ -4203,6 +4212,7 @@ static void mvccMergeRdbState(const rdbSaveInfo *rsi) {
  * for the AOF: a merge with changes rewrites the AOF. */
 void replicationMergeRdbMVCCState(const rdbSaveInfo *rsi) {
     mvcc_aof_paused++;
+    mmFuncMergeRdb(rsi);
     mvccMergeRdbState(rsi);
     mmAppliedLoad(rsi, 0);
     mvccDigestRecompute();
@@ -4926,6 +4936,7 @@ void replicationMVCCTombstoneCron(void) {
     if (server.mvcc_gc_progress_clock > cutoff) cutoff = server.mvcc_gc_progress_clock;
     if (cutoff == 0) return;
     if (server.debug_mm_gc_pause || (server.cluster_enabled && isPausedActions(PAUSE_ACTION_REPLICA))) return;
+    mmFuncGc(cutoff);
     if (server.mvcc_key_clock)
         clock_cursor = mvccGcScanStep(server.mvcc_key_clock, clock_cursor, mvccGcKeyClockScan, cutoff, age_cutoff,
                                       mmClusterActive() ? mmClusterSlotGcCutoffs() : NULL, server.mvcc_key_tie_break, server.mvcc_key_elems);
@@ -5603,6 +5614,10 @@ void mvccstateCommand(client *c) {
             if (c->id != CLIENT_ID_AOF) mvccAofFlush((int)dbid, (uint64_t)ts, delete_keys ? 1 : 0, sdslen(ranges) ? slots : NULL, 1);
             mvccApplyFlush((int)dbid, (uint64_t)ts, delete_keys ? 1 : 0, sdslen(ranges) ? slots : NULL);
             j += 5;
+        } else if (!strcasecmp(item, "FUNCS") && j + 1 < c->argc && sdsEncodedObject(c->argv[j + 1])) {
+            if (mmFuncApplySnapshot(objectGetVal(c->argv[j + 1])) != C_OK) break;
+            if (c->id != CLIENT_ID_AOF) mmFuncAofWrite(1);
+            j += 2;
         } else if (!strcasecmp(item, "DROP") && j + 1 < c->argc && server.cluster_enabled) {
             sds ranges = objectGetVal(c->argv[j + 1]);
             unsigned char slots[CLUSTER_SLOTS / 8];
@@ -5733,8 +5748,10 @@ int replicationMMSlotSnapshot(rio *aof, list *slot_ranges) {
 }
 
 /* The base of an AOF (RDB preamble) is loaded: take its MVCC state, as from an RDB at startup. The origin ID of the
- * base is used only before this process sets its origin ID (startup). */
+ * base is used only before this process sets its origin ID (startup). Without multi-master only the clocks of the
+ * function libraries are used (a plain replica of a multi-master node). */
 void replicationMMAofBaseLoaded(const rdbSaveInfo *rsi) {
+    if (rsi && !(server.active_replica && server.multi_master)) mmFuncLoadRdb(rsi);
     if (rsi == NULL || !server.active_replica || !server.multi_master) return;
     if (server.rreplay_boot_seq == 0) replicationApplyRdbOrigin(rsi);
     replicationApplyRdbMVCCState(rsi);
@@ -5747,6 +5764,630 @@ void replicationMMAofLoadStart(void) {
     if (!server.active_replica || !server.multi_master) return;
     replicationApplyRdbMVCCState(NULL);
     if (mvcc_aof_dirty) dictEmpty(mvcc_aof_dirty, NULL);
+}
+
+/* ---- Function libraries in multi-master (T-117, val-specs 011) ----
+ * Each library name has a clock (ts, tie-break) of its last LOAD or DELETE, and FUNCTION FLUSH has one flush clock.
+ * The last write of a name wins (LWW), as for a key. Two libraries with different names can have a function of the same
+ * name: then the library with the newer clock is active, and the other library is inactive (its code stays in the
+ * state, and it becomes active again when the conflict goes away). The active set is the same on all nodes that know
+ * the same libraries: mmFuncRebuild() adds the libraries in the order of their clocks, newest first. */
+
+typedef struct mmFuncEntry {
+    uint64_t ts;
+    sds tie;
+    sds code;
+    int deleted;
+} mmFuncEntry;
+
+typedef struct mmFuncItem {
+    sds name;
+    uint64_t ts;
+    sds tie;
+    sds code;
+    int deleted;
+} mmFuncItem;
+
+static dict *mm_func_state = NULL;
+static uint64_t mm_func_flush_clock = 0;
+static list *mm_func_merge_codes = NULL;
+
+static void mmFuncEntryRelease(mmFuncEntry *e) {
+    if (e == NULL) return;
+    sdsfree(e->tie);
+    sdsfree(e->code);
+    zfree(e);
+}
+
+static void mmFuncStateEntryFree(void *entry) {
+    dictEntry *de = entry;
+    sdsfree(dictGetKey(de));
+    mmFuncEntryRelease(dictGetVal(de));
+    zfree(de);
+}
+
+static dictType mmFuncStateDictType = {
+    .entryGetKey = dictEntryGetKey,
+    .hashFunction = dictSdsHash,
+    .keyCompare = dictSdsKeyCompare,
+    .entryDestructor = mmFuncStateEntryFree,
+};
+
+static mmFuncEntry *mmFuncGet(sds name) {
+    return mm_func_state ? dictFetchValue(mm_func_state, name) : NULL;
+}
+
+/* Set the state of a library. code: the code of a library that is not active, else NULL. */
+static void mmFuncSet(sds name, uint64_t ts, const char *tie, const char *code, int deleted) {
+    if (mm_func_state == NULL) mm_func_state = dictCreate(&mmFuncStateDictType);
+    mmFuncEntry *e = dictFetchValue(mm_func_state, name);
+    if (e == NULL) {
+        e = zcalloc(sizeof(*e));
+        dictAdd(mm_func_state, sdsdup(name), e);
+    }
+    sds new_code = code ? sdsnew(code) : NULL;
+    sdsfree(e->tie);
+    sdsfree(e->code);
+    e->ts = ts;
+    e->tie = sdsnew(tie ? tie : "");
+    e->code = new_code;
+    e->deleted = deleted;
+}
+
+static void mmFuncStateClear(void) {
+    if (mm_func_state) dictEmpty(mm_func_state, NULL);
+    mm_func_flush_clock = 0;
+}
+
+/* Order of two versions of a library: the clock, then the tie-break, then the code (libraries from before multi-master
+ * have clock 0). Return 1 if the first version is newer. */
+static int mmFuncNewer(uint64_t ts, const char *tie, const char *code, uint64_t cts, const char *ctie, const char *ccode) {
+    if (ts != cts) return ts > cts;
+    int c = strcmp(tie ? tie : "", ctie ? ctie : "");
+    if (c) return c > 0;
+    return strcmp(code ? code : "", ccode ? ccode : "") > 0;
+}
+
+static unsigned long mmFuncInactiveCount(void) {
+    unsigned long n = 0;
+    if (mm_func_state == NULL) return 0;
+    dictIterator *di = dictGetIterator(mm_func_state);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        mmFuncEntry *e = dictGetVal(de);
+        n += !e->deleted && e->code != NULL;
+    }
+    dictReleaseIterator(di);
+    return n;
+}
+
+static int mmFuncLiveCmp(const void *a, const void *b) {
+    const functionsMMLib *x = a, *y = b;
+    mmFuncEntry *ex = mmFuncGet(x->name), *ey = mmFuncGet(y->name);
+    uint64_t tx = ex ? ex->ts : 0, ty = ey ? ey->ts : 0;
+    if (tx != ty) return tx > ty ? -1 : 1;
+    int c = strcmp(ex ? ex->tie : "", ey ? ey->tie : "");
+    if (c) return -c;
+    return -strcmp(x->name, y->name);
+}
+
+/* Make the active libraries the result of the rule: all known libraries (the active libraries and the inactive
+ * libraries of the state), newest clock first, and a library is active if none of its functions is in a newer active
+ * library. A library whose code does not compile on this node is also inactive. */
+static void mmFuncRebuild(void) {
+    dict *active = functionsLibGet();
+    unsigned long cap = dictSize(active) + mmFuncInactiveCount();
+    functionsMMLib *libs = zcalloc(sizeof(*libs) * (cap ? cap : 1));
+    int n = 0;
+    dictIterator *di = dictGetIterator(active);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        functionLibInfo *li = dictGetVal(de);
+        mmFuncEntry *e = mmFuncGet(li->name);
+        if (e && (e->deleted || e->code)) continue;
+        libs[n].name = sdsdup(li->name);
+        libs[n].code = sdsdup(li->code);
+        n++;
+    }
+    dictReleaseIterator(di);
+    if (mm_func_state) {
+        di = dictGetIterator(mm_func_state);
+        while ((de = dictNext(di)) != NULL) {
+            mmFuncEntry *e = dictGetVal(de);
+            if (e->deleted || e->code == NULL) continue;
+            libs[n].name = sdsdup(dictGetKey(de));
+            libs[n].code = sdsdup(e->code);
+            n++;
+        }
+        dictReleaseIterator(di);
+    }
+    qsort(libs, n, sizeof(*libs), mmFuncLiveCmp);
+    functionsMMRebuild(libs, n);
+    for (int i = 0; i < n; i++) {
+        mmFuncEntry *e = mmFuncGet(libs[i].name);
+        if (libs[i].registered) {
+            if (e && e->code) {
+                sdsfree(e->code);
+                e->code = NULL;
+            }
+        } else {
+            if (e == NULL) {
+                mmFuncSet(libs[i].name, 0, "", libs[i].code, 0);
+            } else if (e->code == NULL) {
+                e->code = sdsdup(libs[i].code);
+            }
+            if (libs[i].conflict)
+                serverLog(LL_WARNING, "MM functions: library '%s' is not active: its function '%s' is also in a library with a newer clock.",
+                          libs[i].name, libs[i].err ? libs[i].err : "?");
+            else
+                serverLog(LL_WARNING, "MM functions: library '%s' is not active: it does not load on this node: %s",
+                          libs[i].name, libs[i].err ? libs[i].err : "unknown error");
+        }
+        sdsfree(libs[i].name);
+        sdsfree(libs[i].code);
+        sdsfree(libs[i].err);
+    }
+    zfree(libs);
+}
+
+static void mmFuncRebuildIfInactive(void) {
+    if (mmFuncInactiveCount()) mmFuncRebuild();
+}
+
+/* Current version of a library name: its state, or an active library without state (clock 0). Return 0 if not known. */
+static int mmFuncCurrent(sds name, uint64_t *ts, const char **tie, const char **code, int *deleted) {
+    mmFuncEntry *e = mmFuncGet(name);
+    sds active = functionsLibraryCodeOf(name);
+    *ts = e ? e->ts : 0;
+    *tie = e ? e->tie : "";
+    *deleted = e ? e->deleted : 0;
+    *code = e && e->code ? e->code : active;
+    return e != NULL || active != NULL;
+}
+
+/* A LOAD of a library with clock (ts, tie). Return 1 if the state changed. *rebuild: the active libraries must be
+ * computed again (mmFuncRebuild()). */
+static int mmFuncApplyLoad(sds code, uint64_t ts, const char *tie, int *rebuild) {
+    sds name = functionsLibraryNameOfCode(code);
+    if (name == NULL) {
+        serverLog(LL_WARNING, "MM functions: a library from a peer has no valid metadata line. It is ignored.");
+        return 0;
+    }
+    uint64_t cts;
+    const char *ctie, *ccode;
+    int cdeleted;
+    int known = mmFuncCurrent(name, &cts, &ctie, &ccode, &cdeleted);
+    if ((mm_func_flush_clock && ts <= mm_func_flush_clock) ||
+        (known && !mmFuncNewer(ts, tie, code, cts, ctie, cdeleted ? NULL : ccode))) {
+        sdsfree(name);
+        return 0;
+    }
+    mmFuncEntry *e = mmFuncGet(name);
+    int active_same = !cdeleted && !(e && e->code) && ccode && !strcmp(ccode, code);
+    mmFuncSet(name, ts, tie, active_same ? NULL : code, 0);
+    if (!active_same) *rebuild = 1;
+    sdsfree(name);
+    return 1;
+}
+
+/* A DELETE of a library with clock (ts, tie). Return 1 if the state changed. */
+static int mmFuncApplyDelete(sds name, uint64_t ts, const char *tie, int *rebuild) {
+    uint64_t cts;
+    const char *ctie, *ccode;
+    int cdeleted;
+    int known = mmFuncCurrent(name, &cts, &ctie, &ccode, &cdeleted);
+    if ((mm_func_flush_clock && ts <= mm_func_flush_clock) ||
+        (known && !mmFuncNewer(ts, tie, NULL, cts, ctie, cdeleted ? NULL : ccode)))
+        return 0;
+    int was_active = functionsLibraryDelete(name);
+    mmFuncSet(name, ts, tie, NULL, 1);
+    if (was_active && mmFuncInactiveCount()) *rebuild = 1;
+    return 1;
+}
+
+/* A FUNCTION FLUSH with clock ts: remove each library and each state that is not newer. Return 1 if the state changed. */
+static int mmFuncApplyFlush(uint64_t ts, int *rebuild) {
+    if (ts <= mm_func_flush_clock) return 0;
+    mm_func_flush_clock = ts;
+    list *victims = listCreate();
+    listSetFreeMethod(victims, sdsfreeVoid);
+    dictIterator *di = dictGetIterator(functionsLibGet());
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        functionLibInfo *li = dictGetVal(de);
+        mmFuncEntry *e = mmFuncGet(li->name);
+        if ((e ? e->ts : 0) <= ts) listAddNodeTail(victims, sdsdup(li->name));
+    }
+    dictReleaseIterator(di);
+    int removed = 0;
+    listIter li;
+    listNode *ln;
+    listRewind(victims, &li);
+    while ((ln = listNext(&li)) != NULL) removed += functionsLibraryDelete(listNodeValue(ln));
+    listEmpty(victims);
+    if (mm_func_state) {
+        di = dictGetIterator(mm_func_state);
+        while ((de = dictNext(di)) != NULL) {
+            mmFuncEntry *e = dictGetVal(de);
+            if (e->ts <= ts) listAddNodeTail(victims, sdsdup(dictGetKey(de)));
+        }
+        dictReleaseIterator(di);
+        listRewind(victims, &li);
+        while ((ln = listNext(&li)) != NULL) dictDelete(mm_func_state, listNodeValue(ln));
+    }
+    listRelease(victims);
+    if (removed && mmFuncInactiveCount()) *rebuild = 1;
+    return 1;
+}
+
+static int mmFuncIsPayload(struct serverCommand *cmd) {
+    return cmd != NULL && (cmd->proc == functionLoadCommand || cmd->proc == functionDeleteCommand || cmd->proc == functionFlushCommand);
+}
+
+/* Encode the state: [u64 flush clock][u32 count] then count x ([u32 name length][name][u64 ts][u16 tie-break length]
+ * [tie-break][u8 flags][u32 code length][code]). Flags: 1 deleted, 2 the code is in the item, 4 not active.
+ * with_active_code: also the active libraries with their code (an AOF record, which must give all libraries). Else only
+ * the code of the libraries that are not active (an RDB, whose function section has the active libraries). */
+static sds mmFuncEncode(int with_active_code) {
+    sds items = sdsempty();
+    uint32_t count = 0;
+    dictIterator *di;
+    dictEntry *de;
+    dict *active = functionsLibGet();
+    for (int pass = 0; pass < 2; pass++) {
+        if (pass == 0 && mm_func_state == NULL) continue;
+        di = dictGetIterator(pass == 0 ? mm_func_state : active);
+        while ((de = dictNext(di)) != NULL) {
+            sds name = dictGetKey(de);
+            mmFuncEntry *e = mmFuncGet(name);
+            if (pass == 1 && e != NULL) continue;
+            sds active_code = functionsLibraryCodeOf(name);
+            const char *code = NULL;
+            uint8_t flags = 0;
+            if (e && e->deleted) {
+                flags = 1;
+            } else if (e && e->code) {
+                flags = 2 | 4;
+                code = e->code;
+            } else if (with_active_code && active_code) {
+                flags = 2;
+                code = active_code;
+            } else if (pass == 1 || active_code == NULL) {
+                continue;
+            }
+            uint32_t len_be = htonl((uint32_t)sdslen(name));
+            uint64_t ts_be = htonu64(e ? e->ts : 0);
+            const char *tie = e ? e->tie : "";
+            uint16_t tie_be = htons((uint16_t)strlen(tie));
+            uint32_t code_be = htonl(code ? (uint32_t)strlen(code) : 0);
+            items = sdscatlen(items, &len_be, sizeof(len_be));
+            items = sdscatlen(items, name, sdslen(name));
+            items = sdscatlen(items, &ts_be, sizeof(ts_be));
+            items = sdscatlen(items, &tie_be, sizeof(tie_be));
+            items = sdscatlen(items, tie, strlen(tie));
+            items = sdscatlen(items, &flags, 1);
+            items = sdscatlen(items, &code_be, sizeof(code_be));
+            if (code) items = sdscatlen(items, code, strlen(code));
+            count++;
+        }
+        dictReleaseIterator(di);
+    }
+    uint64_t flush_be = htonu64(mm_func_flush_clock);
+    uint32_t count_be = htonl(count);
+    sds s = sdsnewlen(&flush_be, sizeof(flush_be));
+    s = sdscatlen(s, &count_be, sizeof(count_be));
+    s = sdscatsds(s, items);
+    sdsfree(items);
+    return s;
+}
+
+static void mmFuncItemsFree(mmFuncItem *items, int n) {
+    for (int i = 0; i < n; i++) {
+        sdsfree(items[i].name);
+        sdsfree(items[i].tie);
+        sdsfree(items[i].code);
+    }
+    zfree(items);
+}
+
+/* Decode mmFuncEncode(). Return the items (the caller frees them with mmFuncItemsFree()), or NULL if the value is not valid. */
+static mmFuncItem *mmFuncDecode(const char *p, size_t len, uint64_t *flush, int *count) {
+    const char *end = p + len;
+    uint64_t flush_be;
+    uint32_t count_be;
+    if (!mvccDecodeBytes(&p, end, &flush_be, sizeof(flush_be)) || !mvccDecodeBytes(&p, end, &count_be, sizeof(count_be))) return NULL;
+    uint32_t n = ntohl(count_be);
+    if (n > (uint32_t)(end - p)) return NULL;
+    mmFuncItem *items = zcalloc(sizeof(*items) * (n ? n : 1));
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t name_be, code_be;
+        uint64_t ts_be;
+        uint16_t tie_be;
+        uint8_t flags;
+        if (!mvccDecodeBytes(&p, end, &name_be, sizeof(name_be)) || (size_t)(end - p) < ntohl(name_be)) goto bad;
+        items[i].name = sdsnewlen(p, ntohl(name_be));
+        p += ntohl(name_be);
+        if (!mvccDecodeBytes(&p, end, &ts_be, sizeof(ts_be)) || !mvccDecodeBytes(&p, end, &tie_be, sizeof(tie_be)) ||
+            (size_t)(end - p) < ntohs(tie_be))
+            goto bad;
+        items[i].ts = ntohu64(ts_be);
+        items[i].tie = sdsnewlen(p, ntohs(tie_be));
+        p += ntohs(tie_be);
+        if (!mvccDecodeBytes(&p, end, &flags, 1) || !mvccDecodeBytes(&p, end, &code_be, sizeof(code_be)) ||
+            (size_t)(end - p) < ntohl(code_be))
+            goto bad;
+        items[i].deleted = flags & 1;
+        if (flags & 2) items[i].code = sdsnewlen(p, ntohl(code_be));
+        p += ntohl(code_be);
+    }
+    if (p != end) goto bad;
+    *flush = ntohu64(flush_be);
+    *count = (int)n;
+    return items;
+bad:
+    mmFuncItemsFree(items, (int)n);
+    return NULL;
+}
+
+/* Write the full state of the libraries (also their code) to the AOF as an MVCCSTATE FUNCS record. queued: the record
+ * goes after the commands of the current execution unit. */
+static void mmFuncAofWrite(int queued) {
+    if (server.aof_state == AOF_OFF || server.loading) return;
+    mvccStateRecord r = {0};
+    mvccStateRecordAdd(&r, createStringObject("FUNCS", 5));
+    mvccStateRecordAdd(&r, createObject(OBJ_STRING, mmFuncEncode(1)));
+    mvccStateRecordWrite(&r, queued);
+    zfree(r.argv);
+}
+
+/* MVCCSTATE FUNCS <state>: make the state and the active libraries the state of the record (mmFuncEncode(1)). */
+static int mmFuncApplySnapshot(sds blob) {
+    uint64_t flush;
+    int n;
+    mmFuncItem *items = mmFuncDecode(blob, sdslen(blob), &flush, &n);
+    if (items == NULL) return C_ERR;
+    list *victims = listCreate();
+    listSetFreeMethod(victims, sdsfreeVoid);
+    dictIterator *di = dictGetIterator(functionsLibGet());
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        functionLibInfo *li = dictGetVal(de);
+        int keep = 0;
+        for (int i = 0; i < n && !keep; i++)
+            keep = !strcmp(items[i].name, li->name) && !items[i].deleted && items[i].code && !strcmp(items[i].code, li->code);
+        if (!keep) listAddNodeTail(victims, sdsdup(li->name));
+    }
+    dictReleaseIterator(di);
+    listIter li;
+    listNode *ln;
+    listRewind(victims, &li);
+    while ((ln = listNext(&li)) != NULL) functionsLibraryDelete(listNodeValue(ln));
+    listRelease(victims);
+    mmFuncStateClear();
+    mm_func_flush_clock = flush;
+    for (int i = 0; i < n; i++) {
+        if (items[i].deleted)
+            mmFuncSet(items[i].name, items[i].ts, items[i].tie, NULL, 1);
+        else if (items[i].code)
+            mmFuncSet(items[i].name, items[i].ts, items[i].tie, items[i].code, 0);
+    }
+    mmFuncItemsFree(items, n);
+    mmFuncRebuild();
+    return C_OK;
+}
+
+/* A FUNCTION LOAD, DELETE or FLUSH of a replayed frame (the payload of the origin is FUNCTION LOAD REPLACE <code>,
+ * FUNCTION DELETE <name> or FUNCTION FLUSH). Apply it with LWW. */
+static int mmFuncApplyFrame(struct serverCommand *cmd, robj **argv, int argc, uint64_t ts, const char *tie) {
+    int changed = 0, rebuild = 0;
+    robj *arg = argc > 2 ? getDecodedObject(argv[argc - 1]) : NULL;
+    if (cmd->proc == functionLoadCommand && arg)
+        changed = mmFuncApplyLoad(objectGetVal(arg), ts, tie, &rebuild);
+    else if (cmd->proc == functionDeleteCommand && arg)
+        changed = mmFuncApplyDelete(objectGetVal(arg), ts, tie, &rebuild);
+    else if (cmd->proc == functionFlushCommand)
+        changed = mmFuncApplyFlush(ts, &rebuild);
+    if (arg) decrRefCount(arg);
+    if (rebuild) mmFuncRebuild();
+    if (!changed) return RREPLAY_APPLY_STALE;
+    server.dirty++;
+    mmFuncAofWrite(1);
+    return RREPLAY_APPLY_RELAY;
+}
+
+/* The state of a local FUNCTION LOAD, DELETE or FLUSH that goes to the peers with clock (ts, tie). The command was
+ * applied: a loaded library is active. */
+static void mmFuncStampLocal(struct serverCommand *cmd, robj **argv, int argc, uint64_t ts, const char *tie) {
+    robj *arg = argc > 2 ? getDecodedObject(argv[argc - 1]) : NULL;
+    if (cmd->proc == functionLoadCommand && arg) {
+        sds name = functionsLibraryNameOfCode(objectGetVal(arg));
+        if (name) mmFuncSet(name, ts, tie, NULL, 0);
+        sdsfree(name);
+    } else if (cmd->proc == functionDeleteCommand && arg) {
+        mmFuncSet(objectGetVal(arg), ts, tie, NULL, 1);
+    } else if (cmd->proc == functionFlushCommand) {
+        mmFuncStateClear();
+        mm_func_flush_clock = ts;
+    }
+    if (arg) decrRefCount(arg);
+    mmFuncRebuildIfInactive();
+    mmFuncAofWrite(0);
+}
+
+/* FUNCTION DELETE of a library that is not active: remove its code. The clock of the delete comes when the command goes
+ * to the peers. Return 1 if there was such a library. */
+int replicationMMFuncDeleteInactive(sds name) {
+    mmFuncEntry *e = mmFuncGet(name);
+    if (e == NULL || e->deleted || e->code == NULL) return 0;
+    sdsfree(e->code);
+    e->code = NULL;
+    e->deleted = 1;
+    return 1;
+}
+
+/* Save the state of the libraries as the RDB AUX field "mm-funcs" (only if there is state). */
+int replicationMMFuncSaveAux(rio *rdb) {
+    if ((mm_func_state == NULL || dictSize(mm_func_state) == 0) && mm_func_flush_clock == 0) return 0;
+    sds blob = mmFuncEncode(0);
+    int ret = rdbSaveAuxField(rdb, "mm-funcs", 8, blob, sdslen(blob));
+    sdsfree(blob);
+    return ret == -1 ? -1 : 0;
+}
+
+/* AOF rewrite without an RDB preamble: write the state of the libraries after the libraries. */
+int replicationMMFuncRewriteAof(rio *aof) {
+    if ((mm_func_state == NULL || dictSize(mm_func_state) == 0) && mm_func_flush_clock == 0) return C_OK;
+    mvccStateRecord r = {0};
+    mvccStateRecordAdd(&r, createStringObject("FUNCS", 5));
+    mvccStateRecordAdd(&r, createObject(OBJ_STRING, mmFuncEncode(1)));
+    int ret = mvccStateRioWrite(aof, &r);
+    zfree(r.argv);
+    return ret;
+}
+
+/* Replace the state of the libraries with the state of an RDB (NULL: no state). The function section of the RDB gave
+ * the active libraries. */
+static void mmFuncLoadRdb(const rdbSaveInfo *rsi) {
+    mmFuncStateClear();
+    if (rsi == NULL || rsi->mm_funcs_aux == NULL) return;
+    uint64_t flush;
+    int n;
+    mmFuncItem *items = mmFuncDecode(rsi->mm_funcs_aux, sdslen(rsi->mm_funcs_aux), &flush, &n);
+    if (items == NULL) {
+        serverLog(LL_WARNING, "MM functions: the mm-funcs AUX field of the RDB is not valid. The libraries have no clocks.");
+        return;
+    }
+    mm_func_flush_clock = flush;
+    for (int i = 0; i < n; i++) {
+        if (items[i].deleted)
+            mmFuncSet(items[i].name, items[i].ts, items[i].tie, NULL, 1);
+        else if (items[i].code)
+            mmFuncSet(items[i].name, items[i].ts, items[i].tie, items[i].code, 0);
+        else if (functionsLibraryCodeOf(items[i].name))
+            mmFuncSet(items[i].name, items[i].ts, items[i].tie, NULL, 0);
+    }
+    mmFuncItemsFree(items, n);
+    mmFuncRebuildIfInactive();
+}
+
+/* A full sync with merge: keep each library of the function section of the RDB of the peer, for mmFuncMergeRdb(). */
+void replicationMMFuncMergeCollect(sds code) {
+    if (mm_func_merge_codes == NULL) {
+        mm_func_merge_codes = listCreate();
+        listSetFreeMethod(mm_func_merge_codes, sdsfreeVoid);
+    }
+    listAddNodeTail(mm_func_merge_codes, sdsdup(code));
+}
+
+static void mmFuncMergeDiscard(void) {
+    if (mm_func_merge_codes) listEmpty(mm_func_merge_codes);
+}
+
+/* Merge the libraries of the RDB of a peer with LWW: its flush clock, its active libraries (function section, with the
+ * clocks of its mm-funcs AUX field, else clock 0), its inactive libraries and its deletes. */
+static void mmFuncMergeRdb(const rdbSaveInfo *rsi) {
+    uint64_t flush = 0;
+    int n = 0;
+    mmFuncItem *items = NULL;
+    if (rsi && rsi->mm_funcs_aux) {
+        items = mmFuncDecode(rsi->mm_funcs_aux, sdslen(rsi->mm_funcs_aux), &flush, &n);
+        if (items == NULL) serverLog(LL_WARNING, "MM functions: the mm-funcs AUX field of the peer is not valid. Its libraries have clock 0.");
+    }
+    int changed = 0, rebuild = 0;
+    if (flush) changed |= mmFuncApplyFlush(flush, &rebuild);
+    for (int i = 0; i < n; i++)
+        if (items[i].deleted) changed |= mmFuncApplyDelete(items[i].name, items[i].ts, items[i].tie, &rebuild);
+    for (int i = 0; i < n; i++)
+        if (!items[i].deleted && items[i].code) changed |= mmFuncApplyLoad(items[i].code, items[i].ts, items[i].tie, &rebuild);
+    listIter li;
+    listNode *ln;
+    if (mm_func_merge_codes) listRewind(mm_func_merge_codes, &li);
+    while (mm_func_merge_codes && (ln = listNext(&li)) != NULL) {
+        sds code = listNodeValue(ln);
+        sds name = functionsLibraryNameOfCode(code);
+        if (name == NULL) continue;
+        uint64_t ts = 0;
+        const char *tie = "";
+        for (int i = 0; i < n; i++) {
+            if (strcmp(items[i].name, name) || items[i].deleted || items[i].code) continue;
+            ts = items[i].ts;
+            tie = items[i].tie;
+        }
+        changed |= mmFuncApplyLoad(code, ts, tie, &rebuild);
+        sdsfree(name);
+    }
+    if (items) mmFuncItemsFree(items, n);
+    mmFuncMergeDiscard();
+    if (rebuild) mmFuncRebuild();
+    if (changed) {
+        server.dirty++;
+        mvccMergeNoteChange();
+    }
+}
+
+/* Remove the deletes of libraries that are older than the cutoff of the tombstone GC. */
+static void mmFuncGc(uint64_t cutoff) {
+    if (mm_func_state == NULL || cutoff == 0) return;
+    list *victims = listCreate();
+    listSetFreeMethod(victims, sdsfreeVoid);
+    dictIterator *di = dictGetIterator(mm_func_state);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        mmFuncEntry *e = dictGetVal(de);
+        if (e->deleted && e->ts < cutoff) listAddNodeTail(victims, sdsdup(dictGetKey(de)));
+    }
+    dictReleaseIterator(di);
+    listIter li;
+    listNode *ln;
+    listRewind(victims, &li);
+    while ((ln = listNext(&li)) != NULL) dictDelete(mm_func_state, listNodeValue(ln));
+    listRelease(victims);
+}
+
+static int mmFuncNameCmp(const void *a, const void *b) {
+    return strcmp(*(const sds *)a, *(const sds *)b);
+}
+
+/* INFO: the number of libraries that are not active, the number of deletes in the state, and a digest of the libraries
+ * (names, clocks, code, active or not) and of the flush clock. Two nodes with the same libraries have the same digest. */
+void replicationMMFuncInfo(unsigned long *inactive, unsigned long *deletes, unsigned long long *digest) {
+    dict *active = functionsLibGet();
+    unsigned long cap = dictSize(active) + (mm_func_state ? dictSize(mm_func_state) : 0);
+    sds *names = zmalloc(sizeof(sds) * (cap ? cap : 1));
+    unsigned long n = 0;
+    *inactive = 0;
+    *deletes = 0;
+    dictIterator *di = dictGetIterator(active);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) names[n++] = dictGetKey(de);
+    dictReleaseIterator(di);
+    if (mm_func_state) {
+        di = dictGetIterator(mm_func_state);
+        while ((de = dictNext(di)) != NULL) {
+            mmFuncEntry *e = dictGetVal(de);
+            *deletes += e->deleted;
+            if (e->deleted || e->code == NULL) continue;
+            (*inactive)++;
+            names[n++] = dictGetKey(de);
+        }
+        dictReleaseIterator(di);
+    }
+    qsort(names, n, sizeof(sds), mmFuncNameCmp);
+    uint64_t flush_be = htonu64(mm_func_flush_clock);
+    uint64_t crc = crc64(0, (unsigned char *)&flush_be, sizeof(flush_be));
+    for (unsigned long i = 0; i < n; i++) {
+        mmFuncEntry *e = mmFuncGet(names[i]);
+        const char *code = e && e->code ? e->code : functionsLibraryCodeOf(names[i]);
+        uint64_t ts_be = htonu64(e ? e->ts : 0);
+        unsigned char is_active = !(e && e->code);
+        crc = crc64(crc, (unsigned char *)names[i], sdslen(names[i]) + 1);
+        crc = crc64(crc, (unsigned char *)&ts_be, sizeof(ts_be));
+        crc = crc64(crc, (unsigned char *)(e ? e->tie : ""), e ? sdslen(e->tie) + 1 : 1);
+        crc = crc64(crc, &is_active, 1);
+        if (code) crc = crc64(crc, (unsigned char *)code, strlen(code));
+    }
+    zfree(names);
+    *digest = crc;
 }
 
 static int mvccIsCollection(robj *o) {
@@ -6692,6 +7333,7 @@ static int rreplayCommandIsSupported(struct serverCommand *cmd, robj **argv, int
     }
 
     if (cmd->proc == flushdbCommand || cmd->proc == flushallCommand) return 1;
+    if (mmFuncIsPayload(cmd)) return 1;
 
     if (cmd->flags & (CMD_BLOCKING | CMD_ADMIN | CMD_PUBSUB | CMD_ALL_DBS | CMD_TOUCHES_ARBITRARY_KEYS)) {
         if (reason) *reason = "command has unsupported flags";
@@ -9865,6 +10507,42 @@ void replicationRReplayBatchEnd(void) {
  * In cluster mode a flush is only for the slots of this node: its frame is <FLUSHALL|FLUSHDB> MMSLOTS <ranges>.
  *
  * Format: RREPLAY <origin-uuid> <dbid> <replay-id> <mvcc-ts> <command> [arg ...] */
+/* A local FUNCTION RESTORE goes to the peers as its effect, in one batch frame: FUNCTION FLUSH (policy FLUSH), then
+ * FUNCTION LOAD REPLACE <code> for each library of the payload. */
+static void mmFuncFeedRestore(int dictid, robj **argv, int argc) {
+    robj *data = getDecodedObject(argv[2]);
+    list *codes = functionsDumpPayloadCodes(objectGetVal(data));
+    decrRefCount(data);
+    if (codes == NULL) {
+        serverLog(LL_WARNING, "MM functions: the payload of a FUNCTION RESTORE is not valid. It does not go to the peers.");
+        return;
+    }
+    robj *policy = argc == 4 ? getDecodedObject(argv[3]) : NULL;
+    int flush = policy && !strcasecmp(objectGetVal(policy), "flush");
+    if (policy) decrRefCount(policy);
+    int own_batch = !rreplay_batch.active;
+    if (own_batch) replicationRReplayBatchBegin();
+    robj *op[4];
+    op[0] = argv[0];
+    if (flush) {
+        op[1] = createStringObject("FLUSH", 5);
+        replicationFeedPrimaryWithRReplay(dictid, op, 2);
+        decrRefCount(op[1]);
+    }
+    listIter li;
+    listNode *ln;
+    listRewind(codes, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        op[1] = createStringObject("LOAD", 4);
+        op[2] = createStringObject("REPLACE", 7);
+        op[3] = createStringObject(listNodeValue(ln), sdslen(listNodeValue(ln)));
+        replicationFeedPrimaryWithRReplay(dictid, op, 4);
+        for (int j = 1; j < 4; j++) decrRefCount(op[j]);
+    }
+    if (own_batch) replicationRReplayBatchEnd();
+    listRelease(codes);
+}
+
 void replicationFeedPrimaryWithRReplay(int dictid, robj **argv, int argc) {
     if (dictid < 0 || argv == NULL || argc <= 0) return;
 
@@ -9872,6 +10550,26 @@ void replicationFeedPrimaryWithRReplay(int dictid, robj **argv, int argc) {
     robj **payload_argv = argv;
     int payload_argc = argc;
     int payload_owned = 0;
+
+    if (payload_cmd && payload_cmd->proc == functionRestoreCommand) {
+        mmFuncFeedRestore(dictid, argv, argc);
+        return;
+    }
+    if (payload_cmd && (payload_cmd->proc == functionLoadCommand || payload_cmd->proc == functionFlushCommand)) {
+        int load = payload_cmd->proc == functionLoadCommand;
+        payload_argc = load ? 4 : 2;
+        payload_argv = zmalloc(sizeof(robj *) * payload_argc);
+        payload_argv[0] = argv[0];
+        payload_argv[1] = argv[1];
+        incrRefCount(argv[0]);
+        incrRefCount(argv[1]);
+        if (load) {
+            payload_argv[2] = createStringObject("REPLACE", 7);
+            payload_argv[3] = argv[argc - 1];
+            incrRefCount(argv[argc - 1]);
+        }
+        payload_owned = 1;
+    }
 
     if (rreplayCommandIsRiskyRmw(payload_cmd, argv, argc)) {
         const char *canonical_reason = NULL;
@@ -9919,6 +10617,7 @@ void replicationFeedPrimaryWithRReplay(int dictid, robj **argv, int argc) {
     char replay_tie_break[CONFIG_RUN_ID_SIZE + 32];
     snprintf(replay_tie_break, sizeof(replay_tie_break), "%s:%llu", server.mm_origin_id, replay_id);
     mvccStampCommandKeys(payload_cmd, payload_argv, payload_argc, dictid, mvcc_ts, replay_tie_break);
+    if (mmFuncIsPayload(payload_cmd)) mmFuncStampLocal(payload_cmd, payload_argv, payload_argc, mvcc_ts, replay_tie_break);
     if (mvccIsFlushCommand(payload_cmd)) {
         int flush_db = payload_cmd->proc == flushallCommand ? -1 : dictid;
         mvccAofFlush(flush_db, mvcc_ts, 0, server.cluster_enabled ? own_slots : NULL, 0);
@@ -11270,9 +11969,6 @@ void replconfCommand(client *c) {
     addReply(c, shared.ok);
 }
 
-#define RREPLAY_APPLY_ERR -1
-#define RREPLAY_APPLY_STALE 0
-#define RREPLAY_APPLY_RELAY 1
 
 /* Return 1 if the payload command of an RREPLAY frame can be replayed. Else log the reason and return 0. */
 static int rreplayPayloadIsValid(struct serverCommand *payload_cmd, robj **payload_argv, int payload_argc) {
@@ -11367,6 +12063,7 @@ static int mvccResolveTypeConflicts(struct serverCommand *cmd, robj **argv, int 
  * (mvcc-ts), and is propagated only to the AOF: the caller relays the RREPLAY frame itself. */
 static int rreplayApplyPayload(client *c, struct serverCommand *payload_cmd, robj **payload_argv, int payload_argc, long long dbid, uint64_t mvcc_ts, const char *replay_tie_break) {
     int repair = 0;
+    if (mmFuncIsPayload(payload_cmd)) return mmFuncApplyFrame(payload_cmd, payload_argv, payload_argc, mvcc_ts, replay_tie_break);
     robj **exec_payload_argv = NULL;
     int exec_payload_argc = 0;
     if (mvcc_ts > 0 && dbid >= 0 && mvccResolveTypeConflicts(payload_cmd, payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break))
@@ -12489,6 +13186,7 @@ static void replicationMMBeforeMerge(void) {
     serverAssert(server.primary == NULL);
     replicationDiscardCachedPrimary();
     mvccMergeDiscardPending();
+    mmFuncMergeDiscard();
     mm_merge_changes = 0;
 }
 

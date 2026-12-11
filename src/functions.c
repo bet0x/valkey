@@ -627,6 +627,11 @@ void functionListCommand(client *c) {
 void functionDeleteCommand(client *c) {
     robj *function_name = c->argv[2];
     functionLibInfo *li = dictFetchValue(curr_functions_lib_ctx->libraries, objectGetVal(function_name));
+    if (!li && replicationMMFuncDeleteInactive(objectGetVal(function_name))) {
+        server.dirty++;
+        addReply(c, shared.ok);
+        return;
+    }
     if (!li) {
         addReplyError(c, "Library not found");
         return;
@@ -1002,18 +1007,104 @@ void functionFreeLibMetaData(functionsLibMetaData *md) {
     if (md->engine) sdsfree(md->engine);
 }
 
-/* Return 1 if lib_ctx has a library with the name in the metadata line of the code, else 0 (also for code that
- * has no valid metadata line). The multi-master merge uses it to keep the local library of the same name. */
-int functionsLibCtxHasLibraryOfCode(functionsLibCtx *lib_ctx, sds code) {
+/* Return the library name in the metadata line of the code (a new sds), or NULL if the code has no valid metadata line. */
+sds functionsLibraryNameOfCode(sds code) {
     functionsLibMetaData md = {0};
     sds err = NULL;
     if (functionExtractLibMetaData(code, &md, &err) != C_OK) {
         sdsfree(err);
-        return 0;
+        return NULL;
     }
-    int found = dictFetchValue(lib_ctx->libraries, md.name) != NULL;
+    sds name = md.name;
+    md.name = NULL;
     functionFreeLibMetaData(&md);
-    return found;
+    return name;
+}
+
+/* Return the code of the current library with this name (not a copy), or NULL. */
+sds functionsLibraryCodeOf(sds name) {
+    functionLibInfo *li = dictFetchValue(curr_functions_lib_ctx->libraries, name);
+    return li ? li->code : NULL;
+}
+
+/* Remove the current library with this name. Return 1 if it was removed, 0 if there is no such library. */
+int functionsLibraryDelete(sds name) {
+    functionLibInfo *li = dictFetchValue(curr_functions_lib_ctx->libraries, name);
+    if (li == NULL) return 0;
+    libraryUnlink(curr_functions_lib_ctx, li);
+    engineLibraryFree(li);
+    return 1;
+}
+
+/* Multi-master: make the current libraries the libraries of the list, added in the order of the list.
+ * A library that has a function name of an earlier library in the list is not added (conflict). A current library with
+ * the same name and code is moved, not compiled again. The other current libraries are removed. */
+void functionsMMRebuild(functionsMMLib *libs, int n) {
+    functionsLibCtx *new_ctx = functionsLibCtxCreate();
+    for (int i = 0; i < n; i++) {
+        functionsMMLib *l = &libs[i];
+        l->registered = 0;
+        l->conflict = 0;
+        l->err = NULL;
+        functionLibInfo *li = dictFetchValue(curr_functions_lib_ctx->libraries, l->name);
+        functionsLibCtx *src = NULL;
+        if (li && !strcmp(li->code, l->code)) {
+            src = curr_functions_lib_ctx;
+        } else {
+            src = functionsLibCtxCreate();
+            sds name = functionsCreateWithLibraryCtx(l->code, 0, &l->err, src, 0);
+            if (name == NULL) {
+                functionsLibCtxFree(src, NULL);
+                continue;
+            }
+            li = dictFetchValue(src->libraries, name);
+            sdsfree(name);
+        }
+        dictIterator *iter = dictGetIterator(li->functions);
+        dictEntry *entry;
+        while ((entry = dictNext(iter))) {
+            functionInfo *fi = dictGetVal(entry);
+            if (dictFetchValue(new_ctx->functions, objectGetVal(fi->compiled_function->name))) {
+                l->conflict = 1;
+                l->err = sdsnew(objectGetVal(fi->compiled_function->name));
+                break;
+            }
+        }
+        dictReleaseIterator(iter);
+        if (!l->conflict && dictFetchValue(new_ctx->libraries, li->name) == NULL) {
+            functionsAddEngineStats(scriptingEngineGetName(li->engine));
+            libraryUnlink(src, li);
+            if (dictFetchValue(new_ctx->engines_stats, scriptingEngineGetName(li->engine)) == NULL)
+                dictAdd(new_ctx->engines_stats, sdsdup(scriptingEngineGetName(li->engine)), zcalloc(sizeof(functionsLibEngineStats)));
+            libraryLink(new_ctx, li);
+            l->registered = 1;
+        } else if (!l->conflict) {
+            l->conflict = 1;
+            l->err = sdsdup(li->name);
+        }
+        if (src != curr_functions_lib_ctx) functionsLibCtxFree(src, NULL);
+    }
+    functionsLibCtxSwapWithCurrent(new_ctx, 0);
+}
+
+/* Return the codes of the libraries of a FUNCTION DUMP payload (a list of sds), or NULL if the payload is not valid. */
+list *functionsDumpPayloadCodes(sds data) {
+    size_t data_len = sdslen(data);
+    uint16_t rdbver;
+    if (verifyDumpPayload((unsigned char *)data, data_len, &rdbver) != C_OK) return NULL;
+    list *codes = listCreate();
+    listSetFreeMethod(codes, sdsfreeVoid);
+    rio payload;
+    rioInitWithBuffer(&payload, data);
+    while (data_len - payload.io.buffer.pos > 10) {
+        sds code = NULL;
+        if (rdbLoadType(&payload) != RDB_OPCODE_FUNCTION2 || !(code = rdbGenericLoadStringObject(&payload, RDB_LOAD_SDS, NULL))) {
+            listRelease(codes);
+            return NULL;
+        }
+        listAddNodeTail(codes, code);
+    }
+    return codes;
 }
 
 static void freeCompiledFunctions(scriptingEngine *engine,

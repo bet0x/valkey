@@ -1542,6 +1542,8 @@ void rdbFreeSaveInfo(rdbSaveInfo *rsi) {
     }
     sdsfree(rsi->mvcc_flush_aux);
     rsi->mvcc_flush_aux = NULL;
+    sdsfree(rsi->mm_funcs_aux);
+    rsi->mm_funcs_aux = NULL;
     sdsfree(rsi->mvcc_slot_flush_aux);
     rsi->mvcc_slot_flush_aux = NULL;
     sdsfree(rsi->mm_cluster_synced_aux);
@@ -1779,6 +1781,7 @@ int rdbSaveInfoAuxFields(rio *rdb, int rdbflags, rdbSaveInfo *rsi) {
         }
 
         if (replicationMVCCSaveAuxFields(rdb) == -1) return -1;
+        if (replicationMMFuncSaveAux(rdb) == -1) return -1;
         if (server.active_replica && server.multi_master) {
             if (rdbSaveAuxFieldStrStr(rdb, "mm-origin-id", server.mm_origin_id) == -1) return -1;
             if (rdbSaveAuxFieldStrInt(rdb, "mm-replay-seq", (long long)server.rreplay_seq) == -1) return -1;
@@ -4137,8 +4140,8 @@ int rdbLoadRio(rio *rdb, int rdbflags, rdbSaveInfo *rsi, const char *filename) {
  *
  * The timeout is in milliseconds, 0 means no limit.
  *
- * With RDBFLAGS_MM_MERGE (multi-master full sync with merge), a library that already exists in lib_ctx is kept,
- * and the library of the same name in the rdb is skipped: functions are local to each multi-master node. */
+ * With RDBFLAGS_MM_MERGE (multi-master full sync with merge), the library is not loaded here: the merge applies the
+ * libraries of the peer with LWW after the load (replicationMMFuncMergeCollect()). */
 int rdbFunctionLoad(rio *rdb, int ver, functionsLibCtx *lib_ctx, int rdbflags, size_t timeout, sds *err) {
     UNUSED(ver);
     sds error = NULL;
@@ -4149,8 +4152,8 @@ int rdbFunctionLoad(rio *rdb, int ver, functionsLibCtx *lib_ctx, int rdbflags, s
         goto done;
     }
 
-    if (lib_ctx && (rdbflags & RDBFLAGS_MM_MERGE) && !(rdbflags & RDBFLAGS_ALLOW_DUP) &&
-        functionsLibCtxHasLibraryOfCode(lib_ctx, final_payload)) {
+    if (lib_ctx && (rdbflags & RDBFLAGS_MM_MERGE)) {
+        replicationMMFuncMergeCollect(final_payload);
         res = C_OK;
         goto done;
     }
@@ -4513,6 +4516,11 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
                 if (rsi) {
                     sdsfree(rsi->mvcc_flush_aux);
                     rsi->mvcc_flush_aux = sdsdup(objectGetVal(auxval));
+                }
+            } else if (!strcasecmp(objectGetVal(auxkey), "mm-funcs")) {
+                if (rsi) {
+                    sdsfree(rsi->mm_funcs_aux);
+                    rsi->mm_funcs_aux = sdsdup(objectGetVal(auxval));
                 }
             } else if (!strcasecmp(objectGetVal(auxkey), "mvcc-slot-flush")) {
                 if (rsi) {
