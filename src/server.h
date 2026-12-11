@@ -1781,6 +1781,8 @@ typedef struct rreplayPendingFrame {
 } rreplayPendingFrame;
 
 /* Runtime state holder for configured upstreams. */
+#define MM_WALL_SAMPLES 8
+
 typedef struct valkeyUpstreamRuntime {
     sds host;
     int port;
@@ -1811,6 +1813,11 @@ typedef struct valkeyUpstreamRuntime {
     int mm_links_unsupported;                    /* 1 if this upstream replied with an error to REPLCONF mm-links. Reset on each new link. */
     int mm_boot_unsupported;                     /* 1 if this upstream replied with an error to REPLCONF mm-boot. Reset on each new link. */
     int mm_cover_unsupported;                    /* 1 if this upstream replied with an error to REPLCONF mm-cover. Reset on each new link. */
+    int mm_wallclock_unsupported;                /* 1 if this upstream replied with an error to REPLCONF mm-wallclock. Reset on each new link. */
+    long long mm_wall_offset[MM_WALL_SAMPLES];   /* Wall clock of this upstream minus the wall clock of this node, in us, of each sample. */
+    long long mm_wall_rtt[MM_WALL_SAMPLES];      /* Round trip time of each sample, in us. */
+    time_t mm_wall_time[MM_WALL_SAMPLES];        /* Time of each sample, 0 if the slot is empty. */
+    int mm_wall_next;                            /* Slot of the next sample. */
     dict *mm_cover_runs;                         /* Relay runs on this link: origin -> the highest clock of a frame of the origin before the run. */
     unsigned long long mm_links_sent_changes;    /* LSDB change count of the last records sent on this link. */
     uint64_t mm_links_peer_digest;               /* LSDB digest of the last +MMLINKS reply. */
@@ -2497,6 +2504,11 @@ struct valkeyServer {
     uint64_t mvcc_digest;                                        /* XOR of a hash of (key, key clock, tie-break) for each key clock. */
     int mm_divergence_repair;                                    /* If enabled, a confirmed divergence starts a full sync with merge. */
     int mm_divergence_confirm_time;                              /* Seconds that a digest difference at the same progress must stay before it is a divergence. */
+    int mm_max_clock_skew;                                       /* Milliseconds. A node whose clock is farther from the median clock of its peers refuses local writes. 0: off. */
+    long long mm_clock_skew_us;                                  /* Wall clock of this node minus the median wall clock of this node and its peers. */
+    int mm_clock_skew_peers;                                     /* Peers with a wall clock sample in mm_clock_skew_us. */
+    int mm_clock_skew_refusing;                                  /* 1 while local writes are refused because of mm-max-clock-skew. */
+    unsigned long long mm_clock_skew_refused_writes;             /* Local writes refused because of mm-max-clock-skew. */
     unsigned long long mm_divergence_detected;                   /* Confirmed divergences with a peer. */
     unsigned long long mm_divergence_repairs;                    /* Repair syncs that this node asked for after a divergence. */
     int mm_own_replid;                                           /* 1 if server.replid is the own ID of this node (MM): no other node has this history. */
@@ -3703,6 +3715,8 @@ void replicationMMUpdateActive(void);
 void replicationMMClusterPeersChanged(void);
 sds replicationMMClusterInfo(sds info);
 int replicationPrimaryReplayQueueIsFull(void);
+sds replicationMMClockSkewRefusal(void);
+int replicationMMWallclockOf(valkeyUpstreamRuntime *runtime, long long *offset, long long *rtt);
 int replicationMMCommandCannotReplicate(struct serverCommand *cmd);
 int replicationMMCommandIsNodeLocal(robj **argv, int argc);
 void resetReplicationBuffer(void);

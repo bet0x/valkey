@@ -16,7 +16,10 @@ Implemented behavior in this branch includes:
 5. A full sync between two nodes merges the data with LWW. It does not remove the local data.
 6. A convergence check: the nodes compare digests of their LWW clocks (`mm-divergence-confirm-time`,
    `mm-divergence-repair`).
-7. Runtime observability and replay counters in `INFO replication`.
+7. A clock skew check: each node measures the clocks of its peers (`mm_clock_skew_us`).
+   With `mm-max-clock-skew`, a node whose clock is far from the median clock refuses its own writes (`-MMCLOCKSKEW`).
+   LWW needs NTP on all nodes.
+8. Runtime observability and replay counters in `INFO replication`.
 
 Standalone mode, and multi-master between two or more clusters (section 10). Phase 1 of cluster mode only: see the
 limits in section 10.

@@ -729,6 +729,9 @@ static valkeyUpstreamRuntime *ensureUpstreamRuntimeEntry(const char *host, int p
     runtime->mm_links_unsupported = 0;
     runtime->mm_boot_unsupported = 0;
     runtime->mm_cover_unsupported = 0;
+    runtime->mm_wallclock_unsupported = 0;
+    runtime->mm_wall_next = 0;
+    memset(runtime->mm_wall_time, 0, sizeof(runtime->mm_wall_time));
     runtime->mm_links_peer_known = 0;
     runtime->mm_clock_sent = 0;
     runtime->repair_pending = 0;
@@ -942,6 +945,44 @@ static void upstreamRuntimeRequestPeerFullResync(valkeyUpstreamRuntime *runtime)
 static void mmDivergenceRepairRequest(valkeyUpstreamRuntime *runtime);
 static void mmLinkStateReply(valkeyUpstreamRuntime *runtime, sds value);
 
+/* +MMWALLCLOCK <t0> <t1>: the reply to REPLCONF mm-wallclock <t0>, sent at t0, with the wall clock t1 of the upstream.
+ * As NTP: the offset is t1 minus the middle of the round trip, with an error of at most half the round trip time.
+ * An older sample whose error range does not overlap the range of the new sample is from before a clock step: it is removed. */
+static void mmWallclockReply(valkeyUpstreamRuntime *runtime, const char *p, size_t len) {
+    long long t0, t1;
+    const char *sp = memchr(p, ' ', len);
+    if (sp == NULL || !string2ll(p, sp - p, &t0) || !string2ll(sp + 1, len - (sp + 1 - p), &t1)) return;
+    long long t2 = ustime();
+    if (t0 <= 0 || t2 < t0) return;
+    int i = runtime->mm_wall_next;
+    long long rtt = t2 - t0, offset = t1 - (t0 + (t2 - t0) / 2);
+    for (int j = 0; j < MM_WALL_SAMPLES; j++) {
+        if (j == i || runtime->mm_wall_time[j] == 0) continue;
+        long long diff = runtime->mm_wall_offset[j] - offset;
+        if ((diff < 0 ? -diff : diff) > (runtime->mm_wall_rtt[j] + rtt) / 2 + 1) runtime->mm_wall_time[j] = 0;
+    }
+    runtime->mm_wall_rtt[i] = rtt;
+    runtime->mm_wall_offset[i] = offset;
+    runtime->mm_wall_time[i] = server.unixtime;
+    runtime->mm_wall_next = (i + 1) % MM_WALL_SAMPLES;
+}
+
+#define MM_WALL_MAX_AGE 10
+
+/* The wall clock offset of an upstream: the sample with the lowest round trip time of the last MM_WALL_MAX_AGE seconds.
+ * A frame queue on the link makes a long round trip, so such a sample is not used. Return 0 if there is no sample. */
+int replicationMMWallclockOf(valkeyUpstreamRuntime *runtime, long long *offset, long long *rtt) {
+    int best = -1;
+    for (int i = 0; i < MM_WALL_SAMPLES; i++) {
+        if (runtime->mm_wall_time[i] == 0 || server.unixtime - runtime->mm_wall_time[i] > MM_WALL_MAX_AGE) continue;
+        if (best < 0 || runtime->mm_wall_rtt[i] < runtime->mm_wall_rtt[best]) best = i;
+    }
+    if (best < 0) return 0;
+    *offset = runtime->mm_wall_offset[best];
+    *rtt = runtime->mm_wall_rtt[best];
+    return 1;
+}
+
 static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
     if (runtime == NULL || runtime->replybuf == NULL) return C_OK;
 
@@ -973,6 +1014,8 @@ static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
                     runtime->mm_unlinked = 1;
                 } else if (line_len == 9 && !strncmp(runtime->replybuf, "+MMREPAIR", 9)) {
                     mmDivergenceRepairRequest(runtime);
+                } else if (line_len > 13 && !strncmp(runtime->replybuf, "+MMWALLCLOCK ", 13)) {
+                    mmWallclockReply(runtime, runtime->replybuf + 13, line_len - 13);
                 } else if (line_len > 9 && !strncmp(runtime->replybuf, "+MMLINKS ", 9)) {
                     sds value = sdsnewlen(runtime->replybuf + 9, line_len - 9);
                     mmLinkStateReply(runtime, value);
@@ -1019,6 +1062,11 @@ static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
                         serverLog(LL_NOTICE, "Upstream %s:%d does not support REPLCONF mm-digest. The convergence check stops for this upstream.",
                                   runtime->host ? runtime->host : "?", runtime->port);
                     runtime->mm_digest_unsupported = 1;
+                } else if (strstr(line, "mm-wallclock")) {
+                    if (!runtime->mm_wallclock_unsupported)
+                        serverLog(LL_NOTICE, "Upstream %s:%d does not support REPLCONF mm-wallclock. Its clock is not in the clock skew check.",
+                                  runtime->host ? runtime->host : "?", runtime->port);
+                    runtime->mm_wallclock_unsupported = 1;
                 } else if (strstr(line, "mm-clock")) {
                     if (!runtime->mm_clock_unsupported)
                         serverLog(LL_NOTICE, "Upstream %s:%d does not support REPLCONF mm-clock. GC by progress stops for this upstream.",
@@ -1118,6 +1166,9 @@ static void connectConfiguredUpstreamForwardLink(connection *conn) {
     runtime->mm_links_unsupported = 0;
     runtime->mm_boot_unsupported = 0;
     runtime->mm_cover_unsupported = 0;
+    runtime->mm_wallclock_unsupported = 0;
+    runtime->mm_wall_next = 0;
+    memset(runtime->mm_wall_time, 0, sizeof(runtime->mm_wall_time));
     runtime->mm_links_peer_known = 0;
     if (runtime->mm_cluster && runtime->peer_origin_id) {
         sdsfree(runtime->mm_prev_origin_id);
@@ -3247,13 +3298,77 @@ static int upstreamRuntimeHasUnsentFrames(valkeyUpstreamRuntime *runtime) {
     return last && !last->sent_once;
 }
 
+static time_t mm_clock_skew_warned = 0;
+
+static int mmCompareLongLong(const void *a, const void *b) {
+    long long x = *(const long long *)a, y = *(const long long *)b;
+    return x < y ? -1 : x > y;
+}
+
+/* The clock skew check (Q-19), one time each second. The skew of this node is its wall clock minus the median of the
+ * wall clocks of this node and of its peers with a sample (replicationMMWallclockOf()). The median makes one bad clock
+ * visible on the node that has it. With one peer, the median is the middle of the two clocks, so both nodes have half
+ * the difference. A skew of more than 1 second is logged when it starts, then each minute. With mm-max-clock-skew set, a node with a larger skew refuses
+ * its local writes (replicationMMClockSkewRefusal()). It always accepts the frames of its peers: a refusal of a frame
+ * makes the nodes diverge. */
+static void mmClockSkewCron(void) {
+    int count = 1;
+    long long *offsets = zmalloc(sizeof(long long) * (listLength(server.upstream_runtime) + 1));
+    offsets[0] = 0;
+    listIter li;
+    listNode *ln;
+    listRewind(server.upstream_runtime, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        valkeyUpstreamRuntime *runtime = listNodeValue(ln);
+        long long offset, rtt;
+        if (runtime && upstreamRuntimeLinkIsUp(runtime) && replicationMMWallclockOf(runtime, &offset, &rtt)) offsets[count++] = offset;
+    }
+    qsort(offsets, count, sizeof(long long), mmCompareLongLong);
+    long long median = count % 2 ? offsets[count / 2] : (offsets[count / 2 - 1] + offsets[count / 2]) / 2;
+    zfree(offsets);
+    long long skew = -median;
+    server.mm_clock_skew_us = skew;
+    server.mm_clock_skew_peers = count - 1;
+    long long abs_skew = skew < 0 ? -skew : skew;
+    int refuse = server.mm_max_clock_skew > 0 && count > 1 && abs_skew > (long long)server.mm_max_clock_skew * 1000;
+    if (refuse && !server.mm_clock_skew_refusing) {
+        serverLog(LL_WARNING, "The clock of this node is %lld ms %s the median clock of this node and its %d peers (mm-max-clock-skew %d ms). Local writes are refused until the clock is correct (NTP).",
+                  abs_skew / 1000, skew > 0 ? "ahead of" : "behind", count - 1, server.mm_max_clock_skew);
+    } else if (!refuse && server.mm_clock_skew_refusing) {
+        serverLog(LL_WARNING, "The clock of this node is %lld ms %s the median clock of this node and its %d peers. Local writes are accepted again.",
+                  abs_skew / 1000, skew > 0 ? "ahead of" : "behind", count - 1);
+    } else if (!refuse && abs_skew > MVCC_CLOCK_AHEAD_WARN_US) {
+        if (!mm_clock_skew_warned || server.unixtime - mm_clock_skew_warned >= 60) {
+            mm_clock_skew_warned = server.unixtime;
+            serverLog(LL_WARNING, "The clock of this node is %lld ms %s the median clock of this node and its %d peers. LWW gives wrong results for concurrent writes: check the clocks (NTP).",
+                      abs_skew / 1000, skew > 0 ? "ahead of" : "behind", count - 1);
+        }
+    }
+    if (abs_skew <= MVCC_CLOCK_AHEAD_WARN_US) mm_clock_skew_warned = 0;
+    server.mm_clock_skew_refusing = refuse;
+}
+
+/* The error of a local write that the clock skew check refuses, or NULL if the node accepts local writes. */
+sds replicationMMClockSkewRefusal(void) {
+    if (!server.active_replica || !server.multi_master || server.mm_max_clock_skew == 0 || !server.mm_clock_skew_refusing) return NULL;
+    server.mm_clock_skew_refused_writes++;
+    long long skew = server.mm_clock_skew_us;
+    return sdscatprintf(sdsempty(),
+                        "-MMCLOCKSKEW The clock of this node is %lld ms %s the median clock of its peers (mm-max-clock-skew %d ms). Writes are refused until the clock is correct.",
+                        (skew < 0 ? -skew : skew) / 1000, skew > 0 ? "ahead of" : "behind", server.mm_max_clock_skew);
+}
+
 /* Send the clock of this node on each forward link (REPLCONF mm-clock), one time each second. In cluster mode there is
  * no relay, so no link state (mm-links) and no relay cover (mm-cover), and the clock is mmClusterHeartbeatClock(): a frame
  * that waits on another link can move to any peer node. A link that waits for its removal (mm-unlink) gets nothing.
  * Only when all frames for the upstream were sent: the upstream processes them before the heartbeat on the same link.
  * Not after a gap (frames dropped by the queue cap), because then the upstream did not get all frames up to the clock. */
 static void upstreamRuntimeSendClockHeartbeats(void) {
-    if (!server.active_replica || !server.multi_master || server.upstream_runtime == NULL) return;
+    if (!server.active_replica || !server.multi_master || server.upstream_runtime == NULL) {
+        server.mm_clock_skew_refusing = 0;
+        return;
+    }
+    mmClockSkewCron();
     char value[96];
     int value_len = -1;
     char digest[64];
@@ -3282,6 +3397,13 @@ static void upstreamRuntimeSendClockHeartbeats(void) {
         size_t lens[] = {8, 8, (size_t)value_len};
         queueUpstreamForwardCommand(runtime->link_client, 3, argv, lens);
         runtime->mm_clock_sent++;
+        if (!runtime->mm_wallclock_unsupported) {
+            char wall[32];
+            int wall_len = snprintf(wall, sizeof(wall), "%lld", ustime());
+            const char *wargv[] = {"REPLCONF", "mm-wallclock", wall};
+            size_t wlens[] = {8, 12, (size_t)wall_len};
+            queueUpstreamForwardCommand(runtime->link_client, 3, wargv, wlens);
+        }
         sds claim = !runtime->mm_cover_unsupported && mmCoverCanClaim() ? mmCoverForwardClaim(runtime) : NULL;
         if (claim) {
             const char *cargv[] = {"REPLCONF", "mm-cover", claim};
@@ -10840,6 +10962,18 @@ void replconfCommand(client *c) {
                 return;
             }
             addReplyStatusFormat(c, "MMORIGIN %s", server.mm_origin_id);
+            return;
+        } else if (!strcasecmp(objectGetVal(c->argv[j]), "mm-wallclock")) {
+            long long t0;
+            if (!server.active_replica || !server.multi_master || !clientIsRReplayPeerLink(c)) {
+                addReplyError(c, "REPLCONF mm-wallclock is valid only on a multi-master peer link");
+                return;
+            }
+            if (getLongLongFromObject(c->argv[j + 1], &t0) != C_OK || t0 <= 0) {
+                addReplyError(c, "Invalid REPLCONF mm-wallclock value");
+                return;
+            }
+            addReplyStatusFormat(c, "MMWALLCLOCK %lld %lld", t0, ustime());
             return;
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "mm-cover")) {
             if (c->flag.primary) {

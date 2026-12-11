@@ -7045,6 +7045,17 @@ static void moduleCallCommandHelper(ValkeyModuleCtx *ctx, client *c, robj **argv
             int deny_write_type = writeCommandsDeniedByDiskError();
             int obey_client = (server.current_client && mustObeyClient(server.current_client));
 
+            sds mm_skew_err = obey_client ? NULL : replicationMMClockSkewRefusal();
+            if (mm_skew_err) {
+                errno = ESPIPE;
+                if (error_as_call_replies) {
+                    reply_error_msg = sdscatlen(mm_skew_err, "\r\n", 2);
+                } else {
+                    sdsfree(mm_skew_err);
+                }
+                goto cleanup;
+            }
+
             if (deny_write_type != DISK_ERROR_TYPE_NONE && !obey_client) {
                 errno = ESPIPE;
                 if (error_as_call_replies) {
