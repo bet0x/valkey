@@ -424,7 +424,9 @@ static valkeyUpstreamRuntime *findCurrentPrimaryUpstreamRuntime(void) {
     return NULL;
 }
 
-/* Return 1 if a client write must be rejected, because it cannot replicate to the peers (MM only). */
+/* Return 1 if a client write must be rejected, because it cannot replicate to the peers (MM only).
+ * SWAPDB: the MVCC state and the order of frames are per key, and a swap of databases needs a global order of swaps (Q-20).
+ * processCommand() rejects it before a transaction runs, and swapdbCommand() also from a script, a function or a module. */
 int replicationMMCommandCannotReplicate(struct serverCommand *cmd) {
     if (!server.active_replica || !server.multi_master || cmd == NULL) return 0;
     return cmd->proc == swapdbCommand;

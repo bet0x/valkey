@@ -1973,6 +1973,11 @@ void swapdbCommand(client *c) {
         return;
     }
 
+    if (replicationMMCommandCannotReplicate(c->cmd) && !(server.current_client && mustObeyClient(server.current_client))) {
+        addReplyErrorFormat(c, "-MMNOREPL %s does not replicate between multi-master nodes", c->cmd->fullname);
+        return;
+    }
+
     /* Get the two DBs indexes. */
     if (getIntFromObjectOrReply(c, c->argv[1], &id1, "invalid first DB index") != C_OK) return;
 

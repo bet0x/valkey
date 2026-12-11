@@ -1,4 +1,4 @@
-start_server {tags {"repl external:skip"}} {
+start_server {tags {"repl external:skip"} overrides {enable-module-command yes}} {
 start_server {overrides {save {}}} {
     set nodeA [srv -1 client]
     set nodeB [srv 0 client]
@@ -341,6 +341,35 @@ start_server {overrides {save {}}} {
 
     test {MM command: SWAPDB is rejected with an error} {
         assert_error {MMNOREPL*} {$nodeA swapdb 9 10}
+    }
+
+    test {MM command: SWAPDB is rejected also in a transaction, a script and a function} {
+        $nodeA select 9
+        $nodeA set mm:swap:9 nine
+        $nodeA select 10
+        $nodeA set mm:swap:10 ten
+        $nodeA select 9
+        $nodeA multi
+        catch {$nodeA swapdb 9 10} err
+        assert_match {*MMNOREPL*} $err
+        assert_error {EXECABORT*} {$nodeA exec}
+        assert_error {*MMNOREPL*} {$nodeA eval {return redis.call('swapdb', 9, 10)} 0}
+        assert_error {*MMNOREPL*} {$nodeA eval "#!lua\nreturn redis.call('swapdb', 9, 10)" 0}
+        $nodeA function load replace {#!lua name=mmswap
+            server.register_function('mmswap', function() return server.call('swapdb', 9, 10) end)
+        }
+        assert_error {*MMNOREPL*} {$nodeA fcall mmswap 0}
+        $nodeA function delete mmswap
+        set misc_module [file normalize tests/modules/misc.so]
+        if {[file exists $misc_module]} {
+            $nodeA module load $misc_module
+            assert_error {*MMNOREPL*} {$nodeA test.rm_call swapdb 9 10}
+            $nodeA module unload misc
+        }
+        assert_equal nine [$nodeA get mm:swap:9]
+        $nodeA select 10
+        assert_equal ten [$nodeA get mm:swap:10]
+        $nodeA select 9
     }
 
     test {MM command: the two nodes have the same data} {

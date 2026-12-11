@@ -257,7 +257,9 @@ valkey-cli -p 6379 CONFIG SET multi-master-no-forward no
    can lose against an older write of a node with a clock that is ahead. `mvcc_clock_ahead_frames` counts frames with
    a clock more than 1 second ahead of the local clock.
 5. Commands that do not replicate between the nodes:
-   - SWAPDB is rejected with `MMNOREPL`.
+   - SWAPDB is rejected with `MMNOREPL`, also in a transaction, a script, a function or a module call.
+     LWW orders writes per key, and a swap of two databases needs one order of all swaps on all nodes.
+     Instead of SWAPDB, load the new data into new keys (or a new key prefix) and switch a pointer key that the clients read.
    - FUNCTION LOAD, DELETE, FLUSH and RESTORE stay on the node (and go to its plain read replicas). Load the function
      libraries on each node. FCALL and EVAL replicate their effects as commands.
 6. Plain read replicas of an MM node get its data, its expire deletes and its function libraries.
