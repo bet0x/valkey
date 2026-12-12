@@ -1823,6 +1823,7 @@ static int isValidReplicationUUID(sds uuid) {
     return 1;
 }
 
+#define MVCC_MERGE_BATCH 1024
 #define RREPLAY_DEDUP_MAX_ENTRIES 10000
 /* Use the origin ID of the multi-master-origin-id config, else the origin ID of the RDB loaded at startup. Call it before
  * the other multi-master state of the RDB is applied: replicationMMCoverLoad() must know the own origin ID, else it
@@ -4286,6 +4287,25 @@ static void mmYieldRegionEnd(void) {
     }
 }
 
+static int mm_merge_load;
+
+/* The load of the RDB of a full sync with merge starts (startLoading() with RDBFLAGS_MM_MERGE): the decode of the
+ * multi-master state of the RDB during the load processes events as the merge does. */
+void replicationMMMergeLoadStarts(void) {
+    if (mm_merge_load) return;
+    mm_merge_load = 1;
+    server.mm_merging++;
+    mmYieldRegionStart();
+}
+
+/* The load that replicationMMMergeLoadStarts() marked ends (stopLoading()). */
+void replicationMMMergeLoadEnds(void) {
+    if (!mm_merge_load) return;
+    mm_merge_load = 0;
+    server.mm_merging--;
+    mmYieldRegionEnd();
+}
+
 /* Steps of a merge (mmYieldRegionStart()), for example list elements: at most once in loading-process-events-interval-ms,
  * process the events of the clients as during a load. Clients get LOADING, INFO answers, the frames of peer links wait
  * (replicationMMHoldsInput()). server.loading is set only for the events. Not inside a command (the local commands of
@@ -4818,6 +4838,50 @@ static void mvccExecLocal(int dbid, robj **argv, int argc) {
     freeClient(c);
 }
 
+/* The number of arguments of the element at argv[j] of a command of a collection merge (mvccMergeCollection()): a field
+ * and a value (HSET), a score and a member (ZADD), an ID, a count and the fields (MVCCXADD), else one. */
+static int mvccMergeElemArgs(robj **argv, int argc, int j) {
+    const char *name = objectGetVal(argv[0]);
+    if (!strcasecmp(name, "HSET") || !strcasecmp(name, "ZADD")) return j + 1 < argc ? 2 : 0;
+    if (!strcasecmp(name, "MVCCXADD")) {
+        long long nf;
+        if (j + 1 >= argc || getLongLongFromObject(argv[j + 1], &nf) != C_OK || nf < 0 || nf > (argc - j - 2) / 2) return 0;
+        return 2 + (int)nf * 2;
+    }
+    return 1;
+}
+
+/* Run a command of a collection merge as commands of at most MVCC_MERGE_BATCH elements each, with the same command
+ * name and key: the elements are independent, so the result is the same. Between two commands a merge processes events
+ * (replicationMMMergeYield()). argv is owned by the call. */
+static void mvccExecLocalBatched(int dbid, robj **argv, int argc) {
+    int j = 2;
+    while (j < argc) {
+        int start = j, n = 0;
+        while (j < argc && n < MVCC_MERGE_BATCH) {
+            int w = mvccMergeElemArgs(argv, argc, j);
+            if (w == 0) {
+                j = argc;
+                break;
+            }
+            j += w;
+            n++;
+        }
+        if (j > argc) j = argc;
+        robj **part = zmalloc(sizeof(robj *) * (2 + j - start));
+        part[0] = argv[0];
+        part[1] = argv[1];
+        incrRefCount(part[0]);
+        incrRefCount(part[1]);
+        memcpy(part + 2, argv + start, sizeof(robj *) * (j - start));
+        mvccExecLocal(dbid, part, 2 + j - start);
+        replicationMMMergeYield(n);
+    }
+    decrRefCount(argv[0]);
+    decrRefCount(argv[1]);
+    zfree(argv);
+}
+
 uint64_t replicationMMNextLocalClock(void) {
     return mvccNextLocalClock();
 }
@@ -5269,7 +5333,7 @@ int replicationMVCCSaveAuxFields(rio *rdb) {
     while ((de = dictNext(di)) != NULL) {
         sds blob = mvccEncodeKeyElems(dictGetKey(de), dictGetVal(de));
         sds auxkey = sdscatprintf(sdsempty(), "mvcc-elems-%lu", id++);
-        rc = (int)rdbSaveAuxField(rdb, auxkey, sdslen(auxkey), blob, sdslen(blob));
+        rc = (int)rdbSaveAuxFieldVerbatim(rdb, auxkey, sdslen(auxkey), blob, sdslen(blob));
         sdsfree(auxkey);
         sdsfree(blob);
         if (rc == -1) break;
@@ -5305,6 +5369,7 @@ static mvccKeyElems *mvccDecodeKeyElems(sds blob, sds *mvcc_key) {
     int ok = mvccDecodeClock(&p, end, &e->key) && mvccDecodeClock(&p, end, &e->reset) && mvccDecodeClock(&p, end, &e->meta) &&
              mvccDecodeBytes(&p, end, &len_be, sizeof(len_be));
     for (uint32_t i = 0, n = ok ? ntohl(len_be) : 0; ok && i < n; i++) {
+        replicationMMMergeYield(1);
         uint32_t nlen_be;
         ok = mvccDecodeBytes(&p, end, &nlen_be, sizeof(nlen_be)) && (size_t)(end - p) >= ntohl(nlen_be);
         if (!ok) break;
@@ -6780,6 +6845,7 @@ static robj **mvccStreamAddArgv(robj *keyobj, robj *src, streamID *ids, size_t c
     argv[1] = keyobj;
     incrRefCount(keyobj);
     for (size_t i = 0; i < count; i++) {
+        replicationMMMergeYield(1);
         streamIterator si;
         streamIteratorStart(&si, objectGetVal(src), &ids[i], &ids[i], 0);
         streamID cur;
@@ -6853,6 +6919,7 @@ static void mvccAddObjectNames(dict *names, robj *o) {
         streamID id;
         int64_t nf;
         while (streamIteratorGetID(&si, &id, &nf)) {
+            replicationMMMergeYield(1);
             while (nf--) {
                 unsigned char *f, *v;
                 int64_t flen, vlen;
@@ -7056,17 +7123,17 @@ static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long pe
     dictRelease(names);
 
     if (del_argc > 2)
-        mvccExecLocal(dbid, del, del_argc);
+        mvccExecLocalBatched(dbid, del, del_argc);
     else
         freeOwnedArgvVector(del, del_argc);
     if (add_argc > 2)
-        mvccExecLocal(dbid, add, add_argc);
+        mvccExecLocalBatched(dbid, add, add_argc);
     else
         freeOwnedArgvVector(add, add_argc);
     if (stream_count) {
         int xargc;
         robj **x = mvccStreamAddArgv(keyobj, peer, stream_ids, stream_count, &xargc);
-        if (x) mvccExecLocal(dbid, x, xargc);
+        if (x) mvccExecLocalBatched(dbid, x, xargc);
     }
     zfree(stream_ids);
     listIter li;

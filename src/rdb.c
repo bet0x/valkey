@@ -3880,6 +3880,7 @@ void startLoading(size_t size, int rdbflags, int async) {
     server.rdb_last_load_keys_expired = 0;
     server.rdb_last_load_keys_loaded = 0;
     blockingOperationStarts();
+    if (rdbflags & RDBFLAGS_MM_MERGE) replicationMMMergeLoadStarts();
 
     /* Cleanup slot migrations (we need a clean state for the incoming load) */
     if (!(rdbflags & RDBFLAGS_MM_MERGE)) clusterCleanSlotImportsBeforeLoad();
@@ -3926,6 +3927,7 @@ void stopLoading(int success) {
     server.async_loading = 0;
     blockingOperationEnds();
     rdbFileBeingLoaded = NULL;
+    replicationMMMergeLoadEnds();
     replicationMMQueueHeldLinks();
 
     /* Fire the loading modules end event. */

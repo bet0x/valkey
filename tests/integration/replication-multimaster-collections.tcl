@@ -463,3 +463,81 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
     }
 }
 }
+
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    set A [srv -1 client]
+    set A_host [srv -1 host]
+    set A_port [srv -1 port]
+    set B [srv 0 client]
+    set B_host [srv 0 host]
+    set B_port [srv 0 port]
+
+    proc mmc_hset_bulk {level key prefix n} {
+        set c [valkey_deferring_client $level]
+        for {set i 0} {$i < $n / 10000} {incr i} {
+            set args {}
+            for {set j 0} {$j < 10000} {incr j} { lappend args "$prefix[expr {$i * 10000 + $j}]" v }
+            $c hset $key {*}$args
+        }
+        for {set i 0} {$i < $n / 10000} {incr i} { $c read }
+        $c close
+    }
+
+    proc mmc_calls {r cmd} {
+        if {[regexp "cmdstat_$cmd:calls=(\\d+)," [$r info commandstats] -> calls]} {return $calls}
+        return 0
+    }
+
+    test {MM collections: a node answers clients while it merges a large hash} {
+        $A replicaof add $B_host $B_port
+        $B replicaof add $A_host $A_port
+        wait_for_condition 100 100 {
+            [status $A master_link_status] eq {up} && [status $B master_link_status] eq {up}
+        } else {
+            fail "the nodes did not connect"
+        }
+        set base 100000
+        set extra 600000
+        mmc_hset_bulk -1 mmc:big a $base
+        wait_for_condition 600 100 {
+            [$B hlen mmc:big] == $base
+        } else {
+            fail "the hash did not replicate: [$B hlen mmc:big]"
+        }
+        $A replicaof no one
+        $B replicaof no one
+        mmc_hset_bulk -1 mmc:big n $extra
+        $B hset mmc:big b1 v
+        $A debug change-repl-id
+        set calls [mmc_calls $B hset]
+        $B replicaof add $A_host $A_port
+        set seen 0
+        set max_ms 0
+        set done 0
+        set deadline [expr {[clock milliseconds] + 120000}]
+        while {[clock milliseconds] < $deadline} {
+            set t [clock milliseconds]
+            set info [$B info replication]
+            set d [expr {[clock milliseconds] - $t}]
+            if {$d > $max_ms} { set max_ms $d }
+            if {[string match {*mm_merge_in_progress:1*} $info]} { set seen 1 }
+            if {[string match {*master_link_status:up*} $info] && ![catch {$B hlen mmc:big} len] && $len == $base + $extra + 1} {
+                set done 1
+                break
+            }
+        }
+        assert_equal 1 $done
+        assert_equal 1 $seen
+        assert_morethan [expr {[mmc_calls $B hset] - $calls}] [expr {$extra / 1024 - 1}]
+        if {!$::valgrind} { assert_lessthan $max_ms 500 }
+        $A replicaof add $B_host $B_port
+        wait_for_condition 600 50 {
+            [status $A master_link_status] eq {up} && [$A hlen mmc:big] == $base + $extra + 1 && [$A debug digest-value mmc:big] eq [$B debug digest-value mmc:big]
+        } else {
+            fail "the hash differs after the merge"
+        }
+        $A del mmc:big
+    }
+}
+}

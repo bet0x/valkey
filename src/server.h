@@ -3709,6 +3709,8 @@ int replicationMMHandlePrimaryLocalCommand(client *c);
 int replicationMMHoldsInput(client *c);
 void replicationMMQueueHeldLinks(void);
 void replicationMMMergeYield(unsigned long steps);
+void replicationMMMergeLoadStarts(void);
+void replicationMMMergeLoadEnds(void);
 void replicationFeedPrimaryWithRReplay(int dictid, robj **argv, int argc);
 void replicationRReplayBatchBegin(void);
 void replicationRReplayBatchEnd(void);
