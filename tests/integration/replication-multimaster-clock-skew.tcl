@@ -107,7 +107,7 @@ set mm_skew_file3 [file normalize [tmpfile mm_skew3]]
 
 # Return field of the master_N line of the upstream host:port of node r.
 proc mm_upstream_field {r host port field} {
-    foreach line [split [$r info replication] "\r\n"] {
+    foreach line [split [$r info multimaster] "\r\n"] {
         if {![regexp {^master_[0-9]+:(.*)$} $line -> fields]} continue
         set kv [dict create]
         foreach f [split $fields ,] {

@@ -6,7 +6,7 @@ proc mm_origin_id {r} {
 
 # Return the INFO fields of the progress entry of origin id on node r as a dict, or an empty dict.
 proc mm_progress {r id} {
-    foreach line [split [$r info replication] "\r\n"] {
+    foreach line [split [$r info multimaster] "\r\n"] {
         if {![string match "mm_origin_*:id=$id,*" $line]} continue
         set fields [dict create]
         foreach kv [split [lindex [split $line :] 1] ,] {
@@ -96,7 +96,7 @@ start_server {overrides {save {}}} {
             [dict get [mm_progress $nodeA $idB] peer_closed] == 1 &&
             [dict get [mm_progress $nodeB $idA] peer_closed] == 1
         } else {
-            fail "the mesh is not closed: [$nodeA info replication]"
+            fail "the mesh is not closed: [$nodeA info multimaster]"
         }
     }
 
@@ -125,7 +125,7 @@ start_server {overrides {save {}}} {
             [status $nodeA mvcc_key_clock_entries] == $countA &&
             [status $nodeB mvcc_key_clock_entries] == $countB
         } else {
-            fail "the tombstone was not removed: [status $nodeA mvcc_gc_progress_clock] [$nodeA info replication]"
+            fail "the tombstone was not removed: [status $nodeA mvcc_gc_progress_clock] [$nodeA info multimaster]"
         }
         assert_morethan [status $nodeA mvcc_gc_progress_clock] 0
         assert_morethan [status $nodeB mvcc_gc_progress_clock] 0
@@ -267,7 +267,7 @@ start_server {overrides {save {}}} {
         wait_for_condition 100 100 {
             [status $nodeA mm_mesh_closed] == 1 && [status $nodeB mm_mesh_closed] == 1 && [status $nodeC mm_mesh_closed] == 1
         } else {
-            fail "the mesh did not close: [$nodeA info replication]"
+            fail "the mesh did not close: [$nodeA info multimaster]"
         }
         wait_for_condition 100 100 {
             [status $nodeA mvcc_gc_progress_clock] > 0 && [status $nodeB mvcc_gc_progress_clock] > 0 &&
@@ -304,7 +304,7 @@ start_server {overrides {save {}}} {
 
 # Return the master_N line of node r for the upstream host:port.
 proc mm_upstream_line {r host port} {
-    foreach line [split [$r info replication] "\r\n"] {
+    foreach line [split [$r info multimaster] "\r\n"] {
         if {[string match "master_*:host=$host,port=$port,*" $line]} {return $line}
     }
     return {}
@@ -429,7 +429,7 @@ start_server {overrides {save {}}} {
         verify_log_message 0 "*Sync from peer*completed*" 0
         assert_equal $nodeA_port [status $nodeC master_port]
         assert_equal $nodeA_host [status $nodeC master_host]
-        assert_equal 0 [string match {*host=0.0.0.0*} [$nodeC info replication]]
+        assert_equal 0 [string match {*host=0.0.0.0*} [$nodeC info multimaster]]
         wait_for_digest_match [list $nodeA $nodeB $nodeC]
     }
 }
@@ -546,7 +546,7 @@ start_server {overrides {save {}}} {
         wait_for_condition 100 100 {
             [status $nodeA mm_origin_closed] == 1
         } else {
-            fail "A is not closed after the restart: [$nodeA info replication]"
+            fail "A is not closed after the restart: [$nodeA info multimaster]"
         }
     }
 
@@ -562,7 +562,7 @@ start_server {overrides {save {}}} {
         wait_for_condition 100 100 {
             [status $nodeA mm_origin_closed] == 1
         } else {
-            fail "A is not closed after the restart: [$nodeA info replication]"
+            fail "A is not closed after the restart: [$nodeA info multimaster]"
         }
     }
 }

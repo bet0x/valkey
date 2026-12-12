@@ -627,10 +627,10 @@ start_server {overrides {save {}}} {
         set deadline [expr {[clock milliseconds] + 120000}]
         while {[clock milliseconds] < $deadline} {
             set t [clock milliseconds]
-            set info [$B info replication]
+            set info [$B info replication multimaster]
             set d [expr {[clock milliseconds] - $t}]
             if {$d > $max_ms} { set max_ms $d }
-            if {[string match {*mm_merge_in_progress:1*} $info]} { set seen 1 }
+            if {[string match {*mm_merge_in_progress:1*} $info] && [string match {*mm_status:merging*} $info] && [string match {*mm_ready:0*} $info]} { set seen 1 }
             if {[string match {*master_link_status:up*} $info] && ![catch {$B llen mml:bigm} len] && $len == $n + $extra + 1} {
                 set done 1
                 break

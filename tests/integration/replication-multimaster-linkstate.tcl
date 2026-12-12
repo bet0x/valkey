@@ -13,7 +13,7 @@ proc mm_lsdb_stable_on {nodes members} {
 }
 
 proc mm_cover_of {n id} {
-    foreach line [split [$n info replication] "\r\n"] {
+    foreach line [split [$n info multimaster] "\r\n"] {
         if {[regexp "^mm_origin_\[0-9\]+:id=$id,.*,cover=(\[0-9\]+)," $line -> cover]} {return $cover}
     }
     return 0

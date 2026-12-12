@@ -241,7 +241,7 @@ start_server {overrides {save {}}} {
             fail "the replica did not connect"
         }
         assert_equal [status $primary master_replid] [status $replica master_replid]
-        assert_equal 0 [status $replica mm_own_replid]
+        assert_equal {} [$replica info multimaster]
         $replica config set active-replica yes
         $replica config set multi-master yes
         assert_equal 1 [status $replica mm_own_replid]

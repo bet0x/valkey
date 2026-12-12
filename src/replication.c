@@ -3729,10 +3729,8 @@ static void mmRepairCron(void) {
     replicationSetPrimary(r->host, r->port, 1, true);
 }
 
-sds replicationMMOriginProgressInfo(sds info) {
-    info = sdscatprintf(info, "mm_origin_members:%llx\r\nmm_origin_closed:%d\r\nmm_mesh_closed:%d\r\nmm_repair_queue:%lu\r\nmm_restart_repair:%d\r\n",
-                        (unsigned long long)mmOriginProgressMembers(), mmOriginProgressLocalClosed(), mmOriginProgressMeshIsClosed(),
-                        mm_repair_queue ? listLength(mm_repair_queue) : 0, server.mm_restart_repair);
+/* The origins with a confirmed divergence of the digest. */
+int replicationMMDivergedOrigins(void) {
     int diverged = 0;
     dictIterator *dit = dictGetIterator(server.mm_origin_progress);
     dictEntry *dde;
@@ -3741,6 +3739,74 @@ sds replicationMMOriginProgressInfo(sds info) {
         if (p->digest_state == MM_DIGEST_DIVERGED) diverged++;
     }
     dictReleaseIterator(dit);
+    return diverged;
+}
+
+/* The health of the multi-master mode for the top of INFO multimaster. status is the first that applies:
+ * - disabled: active-replica is off (a plain replica of a multi-master node)
+ * - loading: the node loads its data
+ * - merging: a full sync with merge runs
+ * - clock_skew: local writes are refused (mm-max-clock-skew)
+ * - queue_full: local writes are refused (MMQUEUEFULL)
+ * - diverged: the digest of an origin differs (mm_diverged_origins)
+ * - no_peers: no peer is configured
+ * - degraded: a peer link is not up
+ * - syncing: a peer link needs a full sync or a repair of lost frames
+ * - ok
+ * ready: the node answers reads and writes now (not loading, merging, clock_skew or queue_full).
+ * synced: ready, all peer links are up, no divergence and no sync or repair waits. */
+void replicationMMHealth(mmHealth *h) {
+    memset(h, 0, sizeof(*h));
+    int repair = 0;
+    if (server.upstream_runtime) {
+        listIter li;
+        listNode *ln;
+        listRewind(server.upstream_runtime, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            valkeyUpstreamRuntime *rt = listNodeValue(ln);
+            if (rt == NULL) continue;
+            if (rt->active_link && rt->repl_state == REPL_STATE_CONNECTED) h->peers_connected++;
+            if (rt->replay_pending_frames) h->pending_frames += listLength(rt->replay_pending_frames);
+            if (rt->replay_fullsync_required || rt->repair_pending) repair = 1;
+        }
+    }
+    h->peers_configured = server.upstreams ? (int)listLength(server.upstreams) : 0;
+    if (h->peers_configured == 0 && server.primary_host) {
+        h->peers_configured = 1;
+        h->peers_connected = server.repl_state == REPL_STATE_CONNECTED;
+    }
+    if (server.repl_state == REPL_STATE_TRANSFER) repair = 1;
+    int diverged = replicationMMDivergedOrigins() > 0;
+    int queue_full = replicationPrimaryReplayQueueIsFull();
+    if (!server.active_replica)
+        h->status = "disabled";
+    else if (server.loading && server.mm_merging == 0)
+        h->status = "loading";
+    else if (server.mm_merging > 0)
+        h->status = "merging";
+    else if (server.mm_clock_skew_refusing)
+        h->status = "clock_skew";
+    else if (queue_full)
+        h->status = "queue_full";
+    else if (diverged)
+        h->status = "diverged";
+    else if (h->peers_configured == 0)
+        h->status = "no_peers";
+    else if (h->peers_connected < h->peers_configured)
+        h->status = "degraded";
+    else if (repair)
+        h->status = "syncing";
+    else
+        h->status = "ok";
+    h->ready = !server.loading && server.mm_merging == 0 && !server.mm_clock_skew_refusing && !queue_full;
+    h->synced = h->ready && h->peers_configured > 0 && h->peers_connected >= h->peers_configured && !diverged && !repair;
+}
+
+sds replicationMMOriginProgressInfo(sds info) {
+    info = sdscatprintf(info, "mm_origin_members:%llx\r\nmm_origin_closed:%d\r\nmm_mesh_closed:%d\r\nmm_repair_queue:%lu\r\nmm_restart_repair:%d\r\n",
+                        (unsigned long long)mmOriginProgressMembers(), mmOriginProgressLocalClosed(), mmOriginProgressMeshIsClosed(),
+                        mm_repair_queue ? listLength(mm_repair_queue) : 0, server.mm_restart_repair);
+    int diverged = replicationMMDivergedOrigins();
     info = sdscatprintf(info,
                         "mm_digest:%016llx\r\nmm_applied_digest:%016llx\r\nmm_divergence_detected:%llu\r\nmm_divergence_repairs:%llu\r\nmm_diverged_origins:%d\r\nmm_merge_in_progress:%d\r\n",
                         (unsigned long long)server.mvcc_digest, (unsigned long long)mmAppliedDigest(), server.mm_divergence_detected,

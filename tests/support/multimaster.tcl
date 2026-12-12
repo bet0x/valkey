@@ -109,7 +109,7 @@ proc mm_net_assert_via_proxy {net} {
     set proxy_ports {}
     foreach node $net { lappend proxy_ports [dict get $node proxy_port] }
     foreach node $net {
-        set info [[dict get $node client] info replication]
+        set info [[dict get $node client] info replication multimaster]
         set ports {}
         if {[regexp {\r\nmaster_port:([0-9]+)} $info -> p]} { lappend ports $p }
         foreach {-> p} [regexp -all -inline {\r\nmaster_[0-9]+:host=[^,]*,port=([0-9]+)} $info] { lappend ports $p }
@@ -242,7 +242,7 @@ proc mm_cluster_setup_one {first primaries replicas} {
 # Return 1 if each primary of one cluster has a slot map of each peer cluster, and links to the owners of its slots.
 proc mm_cluster_peers_ready {first primaries} {
     for {set i $first} {$i < $first + $primaries} {incr i} {
-        set info [R $i INFO replication]
+        set info [R $i INFO replication multimaster]
         if {![regexp {mm_cluster_peer0:[^\r\n]*state=ok} $info]} { return 0 }
         if {[getInfoProperty $info active_upstream_runtime_links] < 1} { return 0 }
     }

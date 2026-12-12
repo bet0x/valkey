@@ -23,28 +23,28 @@ proc mm_tag_on {idx {skip {}}} {
 
 # Return the origin ID of node idx (R index).
 proc mm_origin_id_of {idx} {
-    return [getInfoProperty [R $idx INFO server] mm_origin_id]
+    return [getInfoProperty [R $idx INFO multimaster] mm_origin_id]
 }
 
 # Return the progress clock of origin on node idx (R index), or {} if node idx has no progress for origin.
 proc mm_origin_clock {idx origin} {
-    foreach line [split [R $idx INFO replication] "\r\n"] {
+    foreach line [split [R $idx INFO replication multimaster] "\r\n"] {
         if {[regexp "^mm_origin_\[0-9\]+:id=$origin,.*,clock=(\[0-9\]+)," $line -> clock]} { return $clock }
     }
     return {}
 }
 
 # Return 1 if each node first .. first+n-1 (R index) has a clock only for its keys (no tombstones).
-# The origin IDs in the progress table of node idx (INFO replication mm_origin_N).
+# The origin IDs in the progress table of node idx (INFO multimaster mm_origin_N).
 proc mm_origin_ids {idx} {
     set ids {}
-    foreach {- id} [regexp -all -inline {mm_origin_[0-9]+:id=([0-9a-f]+)} [R $idx INFO replication]] { lappend ids $id }
+    foreach {- id} [regexp -all -inline {mm_origin_[0-9]+:id=([0-9a-f]+)} [R $idx INFO replication multimaster]] { lappend ids $id }
     return $ids
 }
 
 # Return field (digest or gc_cutoff) of the progress line of origin on node idx (R index), or {} if there is no line.
 proc mm_origin_field {idx origin field} {
-    foreach line [split [R $idx INFO replication] "\r\n"] {
+    foreach line [split [R $idx INFO replication multimaster] "\r\n"] {
         if {[regexp "^mm_origin_\[0-9\]+:id=$origin,.*,$field=(\[^,\]+)" $line -> value]} { return $value }
     }
     return {}
@@ -60,7 +60,7 @@ proc mm_links_digest {links state} {
 
 proc mm_cluster_no_tombstones {first n} {
     for {set i $first} {$i < $first + $n} {incr i} {
-        if {[getInfoProperty [R $i INFO replication] mvcc_key_clock_entries] != [R $i DBSIZE]} { return 0 }
+        if {[getInfoProperty [R $i INFO replication multimaster] mvcc_key_clock_entries] != [R $i DBSIZE]} { return 0 }
     }
     return 1
 }
@@ -69,7 +69,7 @@ proc mm_cluster_no_tombstones {first n} {
 # the slot migrations of its node.
 proc mm_cluster_merges_done {first n} {
     for {set i $first} {$i < $first + $n} {incr i} {
-        set info [R $i INFO replication]
+        set info [R $i INFO replication multimaster]
         if {[getInfoProperty $info mm_repair_queue] != 0 || [getInfoProperty $info mm_cluster_merge] ne "none"} { return 0 }
         if {[getInfoProperty $info mm_cluster_synced_origins] < [getInfoProperty $info active_upstream_runtime_links]} { return 0 }
     }
@@ -102,7 +102,7 @@ mm_start_two_clusters 3 1 3 1 {tags {"repl external:skip cluster"}} {
 
     test "MM cluster: each primary has one link, to the owner of its slots in the peer cluster" {
         foreach i {0 1 2 4 5 6} {
-            set info [R $i INFO replication]
+            set info [R $i INFO replication multimaster]
             assert_match "*mm_cluster_peer0:*state=ok,primaries=3,slots=16384,links=1,*" $info
             assert_equal 1 [getInfoProperty $info multi_master]
         }
@@ -141,7 +141,7 @@ mm_start_two_clusters 3 1 3 1 {tags {"repl external:skip cluster"}} {
         wait_for_condition 100 100 {
             [mm_links_digest {0 4 4 0 1 5 5 1 2 6 6 2} match]
         } else {
-            fail "the convergence check is not match on each link: [R 0 INFO replication]"
+            fail "the convergence check is not match on each link: [R 0 INFO replication multimaster]"
         }
         foreach i {0 1 2 4 5 6} { assert_equal 0 [s -$i mm_divergence_detected] }
     }
@@ -253,7 +253,7 @@ mm_start_two_clusters 3 1 3 1 {tags {"repl external:skip cluster"}} {
         } else {
             fail "the delete did not reach the shard of the load"
         }
-        assert_equal [getInfoProperty [R 0 INFO replication] mm_functions_digest] [getInfoProperty [R 4 INFO replication] mm_functions_digest]
+        assert_equal [getInfoProperty [R 0 INFO replication multimaster] mm_functions_digest] [getInfoProperty [R 4 INFO replication multimaster] mm_functions_digest]
     }
 
     test "MM cluster: after a failover the new primary is active and the old primary is not" {
@@ -430,7 +430,7 @@ mm_start_two_clusters 3 1 3 1 {tags {"repl external:skip cluster"}} {
         for {set i 0} {$i < 30} {incr i} {
             R 3 SET "{$tag}:$i" "ov$i"
         }
-        assert_match "*replay_fullsync_required=1*" [R 3 INFO replication]
+        assert_match "*replay_fullsync_required=1*" [R 3 INFO replication multimaster]
         assert_equal 1 [s -3 mm_cluster_claim_frozen]
         restart_server -4 true false
         wait_for_condition 1000 50 {
@@ -441,7 +441,7 @@ mm_start_two_clusters 3 1 3 1 {tags {"repl external:skip cluster"}} {
         wait_for_condition 200 100 {
             [R 4 GET "{$tag}:29"] eq "ov29" && [R 4 GET "{$tag}:0"] eq "ov0" && [R 4 EXISTS "{$tag}:del"] == 0
         } else {
-            fail "the peer node did not merge the lost frames: [R 4 INFO replication]"
+            fail "the peer node did not merge the lost frames: [R 4 INFO replication multimaster]"
         }
         for {set i 0} {$i < 30} {incr i} {
             assert_equal "ov$i" [R 4 GET "{$tag}:$i"]
@@ -449,7 +449,7 @@ mm_start_two_clusters 3 1 3 1 {tags {"repl external:skip cluster"}} {
         assert {[s -4 mm_cluster_merges] >= 1}
         assert {[s -3 mm_cluster_merges_served] >= 1}
         wait_for_condition 50 100 {
-            ![string match "*repair_pending=1*" [R 3 INFO replication]] && [s -4 mm_cluster_merge] eq "none"
+            ![string match "*repair_pending=1*" [R 3 INFO replication multimaster]] && [s -4 mm_cluster_merge] eq "none"
         } else {
             fail "the repair did not complete"
         }
@@ -495,7 +495,7 @@ mm_start_two_clusters 3 1 3 1 {tags {"repl external:skip cluster"}} {
         wait_for_condition 200 100 {
             [R 4 GET "{$tag}:0"] eq "pr0" && [R 4 GET "{$tag}:19"] eq "pr19"
         } else {
-            fail "the peer node did not get the frames of the old primary: [R 4 INFO replication]"
+            fail "the peer node did not get the frames of the old primary: [R 4 INFO replication multimaster]"
         }
         for {set i 0} {$i < 20} {incr i} {
             assert_equal "pr$i" [R 4 GET "{$tag}:$i"]
@@ -523,7 +523,7 @@ mm_start_two_clusters 3 0 2 0 {tags {"repl external:skip cluster"}} {
 
     test "MM cluster: a primary has a link to each owner of its slots in the peer cluster" {
         foreach {i links} {0 1 1 2 2 1 3 2 4 2} {
-            assert_match "*mm_cluster_peer0:*state=ok,primaries=*,slots=16384,links=$links,*" [R $i INFO replication]
+            assert_match "*mm_cluster_peer0:*state=ok,primaries=*,slots=16384,links=$links,*" [R $i INFO replication multimaster]
         }
     }
 
@@ -598,7 +598,7 @@ mm_start_two_clusters 3 0 2 0 {tags {"repl external:skip cluster"}} {
             fail "the tombstones are still there"
         }
         foreach i {0 1 2 3 4} {
-            assert_morethan [getInfoProperty [R $i INFO replication] mvcc_gc_progress_clock] 0
+            assert_morethan [getInfoProperty [R $i INFO replication multimaster] mvcc_gc_progress_clock] 0
         }
     }
 
@@ -613,7 +613,7 @@ mm_start_two_clusters 3 0 2 0 {tags {"repl external:skip cluster"}} {
         wait_for_condition 100 100 {
             [mm_links_digest $mm_links match]
         } else {
-            fail "the convergence check is not match on each link: [R 1 INFO replication]"
+            fail "the convergence check is not match on each link: [R 1 INFO replication multimaster]"
         }
         foreach {i j} $mm_links {
             assert_morethan [mm_origin_field $i [mm_origin_id_of $j] gc_cutoff] 0
@@ -642,14 +642,14 @@ mm_start_two_clusters 3 0 2 0 {tags {"repl external:skip cluster"}} {
         for {set i 0} {$i < 10} {incr i} { R 0 SET "{$tag}:$i" v }
         for {set i 0} {$i < 10} {incr i} { R 0 DEL "{$tag}:$i" }
         wait_for_condition 100 50 {
-            [R 3 EXISTS "{$tag}:9"] == 0 && [getInfoProperty [R 3 INFO replication] mvcc_key_clock_entries] == [R 3 DBSIZE] + 10
+            [R 3 EXISTS "{$tag}:9"] == 0 && [getInfoProperty [R 3 INFO replication multimaster] mvcc_key_clock_entries] == [R 3 DBSIZE] + 10
         } else {
             fail "the deletes did not reach B0"
         }
         after 4000
-        assert_equal [expr {$base + 10}] [getInfoProperty [R 0 INFO replication] mvcc_key_clock_entries]
+        assert_equal [expr {$base + 10}] [getInfoProperty [R 0 INFO replication multimaster] mvcc_key_clock_entries]
         assert_equal $cut [mm_origin_field 0 $b0 gc_cutoff]
-        assert_morethan [getInfoProperty [R 0 INFO replication] mvcc_gc_progress_clock] [expr {$cut + 3000000}]
+        assert_morethan [getInfoProperty [R 0 INFO replication multimaster] mvcc_gc_progress_clock] [expr {$cut + 3000000}]
         assert_equal 1 [mm_links_digest {0 3 3 0} match]
         assert_equal 1 [mm_links_digest {4 2} unknown] "B1 view of A2: [mm_origin_field 4 [mm_origin_id_of 2] digest], A2 view of B1: [mm_origin_field 2 [mm_origin_id_of 4] digest]"
         R 2 CLIENT UNPAUSE
@@ -698,7 +698,7 @@ mm_start_two_clusters 3 0 2 0 {tags {"repl external:skip cluster"}} {
         set k2 [mm_key_in_slot pass: 9000]
         R 3 CLIENT PAUSE 60000 WRITE
         R 1 SET $k1 one
-        set c1 [getInfoProperty [R 1 INFO replication] mvcc_clock]
+        set c1 [getInfoProperty [R 1 INFO replication multimaster] mvcc_clock]
         R 1 SET $k2 two
         wait_for_condition 100 50 {
             [R 4 GET $k2] eq "two"
@@ -707,7 +707,7 @@ mm_start_two_clusters 3 0 2 0 {tags {"repl external:skip cluster"}} {
         }
         after 2500
         assert_morethan $c1 [mm_origin_clock 4 $a1]
-        assert_morethan $c1 [getInfoProperty [R 1 INFO replication] mm_cluster_claim_clock]
+        assert_morethan $c1 [getInfoProperty [R 1 INFO replication multimaster] mm_cluster_claim_clock]
         R 3 CLIENT UNPAUSE
         wait_for_condition 100 100 {
             [R 3 GET $k1] eq "one" && [mm_origin_clock 4 $a1] > $c1
@@ -740,7 +740,7 @@ mm_start_two_clusters 3 0 2 0 {tags {"repl external:skip cluster"}} {
         }
         assert {[s -3 mm_cluster_moved_rejected] >= 1}
         assert {[s 0 mm_cluster_moved_frames] >= 1}
-        assert_match "*mm_cluster_peer0:*links=2,waiting_frames=0,*" [R 0 INFO replication]
+        assert_match "*mm_cluster_peer0:*links=2,waiting_frames=0,*" [R 0 INFO replication multimaster]
         $ca set $key moved-again
         wait_for_condition 100 50 {
             [R 4 GET $key] eq "moved-again"
@@ -836,7 +836,7 @@ mm_start_two_clusters 3 0 2 0 {tags {"repl external:skip cluster"}} {
         wait_for_condition 200 100 {
             [R 4 GET "{$tag}:29"] eq "fl29" && [R 4 GET "{$tag}:0"] eq "fl0" && [s -4 mm_cluster_merge] eq "none"
         } else {
-            fail "the peer node did not merge the lost frames: [R 4 INFO replication]"
+            fail "the peer node did not merge the lost frames: [R 4 INFO replication multimaster]"
         }
         assert_equal in-b0 [R 3 GET $other]
         assert {[R 1 CLUSTER COUNTKEYSINSLOT 7000] >= 1}
@@ -855,7 +855,7 @@ mm_start_two_clusters 3 0 2 0 {tags {"repl external:skip cluster"}} {
         R 4 CLUSTER DELSLOTS $slot
         R 3 CLUSTER DELSLOTS $slot
         wait_for_condition 100 100 {
-            [string match "*mm_cluster_peer0:*slots=16383,*" [R 2 INFO replication]]
+            [string match "*mm_cluster_peer0:*slots=16383,*" [R 2 INFO replication multimaster]]
         } else {
             fail "the map of the peer cluster still has the slot"
         }
@@ -866,7 +866,7 @@ mm_start_two_clusters 3 0 2 0 {tags {"repl external:skip cluster"}} {
             R 2 SET "{$tag}:$i" "no$i"
         }
         assert_equal [expr {$lost + 15}] [s -2 mm_cluster_moved_lost]
-        assert_match "*mm_cluster_peer0:*waiting_frames=5,*" [R 2 INFO replication]
+        assert_match "*mm_cluster_peer0:*waiting_frames=5,*" [R 2 INFO replication multimaster]
         R 4 CLUSTER ADDSLOTS $slot
         wait_for_condition 1000 50 {
             [mm_cluster_consistent 3 2]
@@ -876,7 +876,7 @@ mm_start_two_clusters 3 0 2 0 {tags {"repl external:skip cluster"}} {
         wait_for_condition 200 100 {
             [R 4 GET "{$tag}:0"] eq "no0" && [R 4 GET "{$tag}:19"] eq "no19" && [s -4 mm_cluster_merges] > $merges
         } else {
-            fail "the new owner did not merge the lost frames: [R 4 INFO replication]"
+            fail "the new owner did not merge the lost frames: [R 4 INFO replication multimaster]"
         }
         for {set i 0} {$i < 20} {incr i} {
             assert_equal "no$i" [R 4 GET "{$tag}:$i"]
@@ -891,14 +891,14 @@ mm_start_two_clusters 3 0 2 0 {tags {"repl external:skip cluster"}} {
         R 4 CLUSTER DELSLOTS $slot
         R 3 CLUSTER DELSLOTS $slot
         wait_for_condition 100 100 {
-            [string match "*mm_cluster_peer0:*slots=16383,*" [R 2 INFO replication]] && [s -2 mm_cluster_claim_frozen] == 0
+            [string match "*mm_cluster_peer0:*slots=16383,*" [R 2 INFO replication multimaster]] && [s -2 mm_cluster_claim_frozen] == 0
         } else {
-            fail "the map of the peer cluster still has the slot, or the claim is held: [R 2 INFO replication]"
+            fail "the map of the peer cluster still has the slot, or the claim is held: [R 2 INFO replication multimaster]"
         }
         set tag [mm_key_in_slot park: $slot]
         R 2 SET "{$tag}:0" parked
         set c1 [s -2 mvcc_clock]
-        assert_match "*mm_cluster_peer0:*waiting_frames=1,*" [R 2 INFO replication]
+        assert_match "*mm_cluster_peer0:*waiting_frames=1,*" [R 2 INFO replication multimaster]
         after 2000
         assert_morethan $c1 [s -2 mm_cluster_claim_clock]
         assert_equal 0 [s -2 mm_cluster_claim_frozen]
@@ -911,7 +911,7 @@ mm_start_two_clusters 3 0 2 0 {tags {"repl external:skip cluster"}} {
         wait_for_condition 200 100 {
             [R 4 GET "{$tag}:0"] eq "parked" && [s -2 mm_cluster_claim_clock] > $c1
         } else {
-            fail "the frame did not reach the owner, or the claim did not move: [R 2 INFO replication]"
+            fail "the frame did not reach the owner, or the claim did not move: [R 2 INFO replication multimaster]"
         }
         R 2 CONFIG SET multi-master-peers-map-interval 3600
     }
@@ -925,7 +925,7 @@ mm_start_two_clusters 3 0 2 0 {tags {"repl external:skip cluster"}} {
         wait_for_condition 200 100 {
             [s -4 mm_restart_repair] == 0
         } else {
-            fail "the peer node has a repair that does not complete: [R 4 INFO replication]"
+            fail "the peer node has a repair that does not complete: [R 4 INFO replication multimaster]"
         }
         catch {R 4 SHUTDOWN SAVE}
         wait_for_condition 100 100 {
@@ -952,12 +952,12 @@ mm_start_two_clusters 3 0 2 0 {tags {"repl external:skip cluster"}} {
         wait_for_condition 200 100 {
             [R 4 GET "{$tag}:0"] eq "rs0" && [R 4 GET "{$tag}:19"] eq "rs19"
         } else {
-            fail "the peer node did not merge from the restarted node: [R 4 INFO replication]"
+            fail "the peer node did not merge from the restarted node: [R 4 INFO replication multimaster]"
         }
         wait_for_condition 200 100 {
             [s -1 mm_restart_repair] == 0
         } else {
-            fail "the restart repair did not complete: [R 1 INFO replication]"
+            fail "the restart repair did not complete: [R 1 INFO replication multimaster]"
         }
         R 1 CONFIG SET appendonly no
     }
@@ -966,7 +966,7 @@ mm_start_two_clusters 3 0 2 0 {tags {"repl external:skip cluster"}} {
         set peers [lindex [R 0 CONFIG GET multi-master-peers] 1]
         R 0 CONFIG SET multi-master-peers "127.0.0.1:[srv -1 port]"
         wait_for_log_messages 0 {"*is a node of this cluster*"} 0 100 50
-        assert_match "*mm_cluster_peer0:*state=unknown,*links=0,*" [R 0 INFO replication]
+        assert_match "*mm_cluster_peer0:*state=unknown,*links=0,*" [R 0 INFO replication multimaster]
         R 0 CONFIG SET multi-master-peers $peers
         wait_for_condition 100 50 {
             [mm_cluster_peers_ready 0 1]
@@ -1000,7 +1000,7 @@ mm_start_two_clusters 3 0 2 0 {tags {"repl external:skip cluster"}} {
         R 4 CLIENT PAUSE 60000 WRITE
         R 1 SET $k0 zero
         R 1 SET $k one
-        set c1 [getInfoProperty [R 1 INFO replication] mvcc_clock]
+        set c1 [getInfoProperty [R 1 INFO replication multimaster] mvcc_clock]
         R 1 CLUSTER MIGRATESLOTS SLOTSRANGE 8192 10922 NODE $a2_id
         wait_for_condition 1000 50 {
             [mm_cluster_consistent 0 3] && [mm_slot_owner_port 0 9000] == [srv -2 port]
@@ -1008,13 +1008,13 @@ mm_start_two_clusters 3 0 2 0 {tags {"repl external:skip cluster"}} {
             fail "the slots did not move to A2: [R 1 CLUSTER GETSLOTMIGRATIONS]"
         }
         wait_for_condition 200 100 {
-            [getInfoProperty [R 1 INFO replication] mm_cluster_unlinks_received] >= 1
+            [getInfoProperty [R 1 INFO replication multimaster] mm_cluster_unlinks_received] >= 1
         } else {
             fail "B1 did not remove its link to A1"
         }
         after 2000
         assert_not_equal {} [mm_origin_clock 4 $a1]
-        assert_morethan $c1 [getInfoProperty [R 4 INFO replication] mvcc_gc_progress_clock]
+        assert_morethan $c1 [getInfoProperty [R 4 INFO replication multimaster] mvcc_gc_progress_clock]
         R 4 CLIENT UNPAUSE
         wait_for_condition 200 100 {
             [R 4 GET $k] eq "one"
@@ -1029,9 +1029,9 @@ mm_start_two_clusters 3 0 2 0 {tags {"repl external:skip cluster"}} {
         } else {
             fail "A1 did not remove its link to B1 with mm-unlink"
         }
-        assert_morethan_equal [getInfoProperty [R 4 INFO replication] mm_cluster_unlinks_received] 1
+        assert_morethan_equal [getInfoProperty [R 4 INFO replication multimaster] mm_cluster_unlinks_received] 1
         wait_for_condition 100 100 {
-            [getInfoProperty [R 4 INFO replication] mvcc_gc_progress_clock] > $c1
+            [getInfoProperty [R 4 INFO replication multimaster] mvcc_gc_progress_clock] > $c1
         } else {
             fail "the GC progress of B1 did not move after mm-unlink"
         }

@@ -19,7 +19,7 @@ Implemented behavior in this branch includes:
 7. A clock skew check: each node measures the clocks of its peers (`mm_clock_skew_us`).
    With `mm-max-clock-skew`, a node whose clock is far from the median clock refuses its own writes (`-MMCLOCKSKEW`).
    LWW needs NTP on all nodes.
-8. Runtime observability and replay counters in `INFO replication`.
+8. Runtime observability and replay counters in `INFO multimaster`.
 
 Standalone mode, and multi-master between two or more clusters (section 10). Phase 1 of cluster mode only: see the
 limits in section 10.
@@ -186,15 +186,35 @@ valkey-cli -p 6384 REPLICAOF 127.0.0.1 6383
 
 ## 7) Quick checks
 
-Replication state:
+Multi-master state (the section exists with `active-replica yes`, and on a plain replica of a multi-master node with `mm_status:disabled`; `INFO replication` has only the standard fields):
 
 ```bash
-valkey-cli -p 6379 INFO replication
-valkey-cli -p 6380 INFO replication
-valkey-cli -p 6383 INFO replication
+valkey-cli -p 6379 INFO multimaster
+valkey-cli -p 6380 INFO multimaster
+valkey-cli -p 6383 INFO multimaster
 ```
 
-Expected fields (among others):
+The section starts with a summary for a quick check (for example a health check of a load balancer):
+- `mm_status`: the first that applies:
+  - `disabled`: `active-replica` is off (a plain replica of a multi-master node)
+  - `loading`: the node loads its data
+  - `merging`: a full sync with merge runs (clients get LOADING)
+  - `clock_skew`: local writes are refused (`mm-max-clock-skew`)
+  - `queue_full`: local writes are refused (`MMQUEUEFULL`)
+  - `diverged`: the digest of an origin differs
+  - `no_peers`: no peer is configured
+  - `degraded`: a peer link is not up
+  - `syncing`: a peer link needs a full sync or a repair of lost frames
+  - `ok`
+- `mm_ready`: 1 if the node answers reads and writes now (not `loading`, `merging`, `clock_skew` or `queue_full`). A node with a peer link down is ready: it keeps the writes for the peer.
+- `mm_synced`: 1 if the node is ready, all peer links are up, no divergence, and no sync or repair waits.
+- `mm_peers_configured`, `mm_peers_connected`, `mm_pending_frames` (frames without ACK), `mm_origin_id`.
+
+```bash
+valkey-cli -p 6379 INFO multimaster | head -8
+```
+
+Other fields (among others):
 - `active_replica:1`
 - `multi_master:1`
 - `configured_upstreams`
@@ -264,7 +284,7 @@ valkey-cli -p 6379 CONFIG SET multi-master-no-forward no
    - The last LOAD or DELETE of a library name wins (LWW by clock). A FUNCTION FLUSH removes each library that is not newer than the flush.
    - Two libraries with different names can register a function of the same name (concurrent loads on two nodes). Then the library with the newer clock is active, and the other library is inactive: it is not in FUNCTION LIST, its code stays, and it becomes active again when the conflict goes away. All nodes get the same active libraries. A log line names each inactive library.
    - FUNCTION DELETE of an inactive library removes it on all nodes.
-   - INFO replication: `mm_functions_inactive`, `mm_functions_deletes`, and `mm_functions_digest` (the same on nodes with the same libraries).
+   - INFO multimaster: `mm_functions_inactive`, `mm_functions_deletes`, and `mm_functions_digest` (the same on nodes with the same libraries).
    - In cluster mode the libraries of a primary go to the owners of its slots in the peer clusters, as FLUSHALL. Load the libraries on each primary of a cluster, as without multi-master.
    - FCALL and EVAL replicate their effects as commands.
 7. Plain read replicas of an MM node get its data, its expire deletes and its function libraries.
@@ -285,7 +305,7 @@ valkey-cli -p 6379 CONFIG SET multi-master-no-forward no
    Use `DEBUG DIGEST` on idle nodes to compare the data.
 11. Lists and streams converge by element, also for concurrent writes on different nodes:
    - Each list element has an ID. A list write goes to the peers as `LISTOP` (insert, delete or set by ID), so concurrent pushes, pops and edits on two nodes keep all elements and give the same order on all nodes.
-   - Each stream entry is an element with a clock. An automatic ID (`XADD key *` or `ms-*`) of a node has the stream tag of the node in the low 32 bits of the sequence number (`mm_stream_tag` in INFO replication), so two nodes never make the same ID. An entry of another node with a lower ID goes into its place by ID (`mm_stream_inserts`).
+   - Each stream entry is an element with a clock. An automatic ID (`XADD key *` or `ms-*`) of a node has the stream tag of the node in the low 32 bits of the sequence number (`mm_stream_tag` in INFO multimaster), so two nodes never make the same ID. An entry of another node with a lower ID goes into its place by ID (`mm_stream_inserts`).
    - A trim (`XADD` with `MAXLEN` or `MINID`, and `XTRIM`) and `XDEL` go to the peers as `XDEL` of the IDs that they removed. A trim on one node does not remove entries that it did not see.
    - The consumer groups (`XGROUP`, `XREADGROUP`, `XACK`, `XCLAIM`, `XAUTOCLAIM`) stay on the node and its plain replicas. Each node has its own groups. A group whose last delivered ID is above an entry that comes later from another node gets that entry again (at-least-once delivery): its last delivered ID moves back to before the entry.
    - `XSETID` from a peer is applied only if it moves the last ID up. A `DEL` of a stream that is older than an entry of another node keeps that entry, and the consumer groups go with the `DEL`.
@@ -318,9 +338,9 @@ valkey-cli --cluster call 10.0.0.10:7000 CONFIG SET multi-master-peers "10.0.1.1
 valkey-cli --cluster call 10.0.1.10:7000 CONFIG SET multi-master-peers "10.0.0.10:7000"
 ```
 
-Checks (`INFO replication` on a primary):
+Checks (`INFO multimaster` on a primary):
 
-- `multi_master:1` on each primary, `multi_master:0` on each replica. A replica is a plain replica of its primary.
+- `multi_master:1` on each primary, `multi_master:0` and `mm_status:disabled` on each replica. A replica is a plain replica of its primary.
   After a failover, the new primary starts its links to the other cluster.
 - `mm_cluster_peer0:seed=...,state=ok,primaries=3,slots=16384,links=1,waiting_frames=0,map_age=...`: `links` is the
   number of primaries of the peer cluster that own a slot of this node.

@@ -85,7 +85,7 @@ start_server {overrides {save {}}} {
         assert_equal 1 [s -2 active_upstream_runtime_links]
     }
 
-    test {INFO replication reports multi-master link fields} {
+    test {INFO multimaster reports multi-master link fields} {
         assert_equal 1 [s -2 connected_masters]
         assert_equal up [s -2 master_global_link_status]
         assert {[s -2 upstream_runtime_replay_tx_frames] >= 1}

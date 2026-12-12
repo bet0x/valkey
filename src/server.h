@@ -3719,6 +3719,16 @@ void replicationFeedStreamFromPrimaryStream(char *buf, size_t buflen);
 void replicationFeedStreamFromSlotImport(int start_dbid, int end_dbid, char *buf, size_t buflen);
 void replicationDetachUpstreamRuntimeClient(client *c);
 sds replicationMMOriginProgressInfo(sds info);
+int replicationMMDivergedOrigins(void);
+typedef struct mmHealth {
+    const char *status;
+    int ready;
+    int synced;
+    int peers_configured;
+    int peers_connected;
+    unsigned long long pending_frames;
+} mmHealth;
+void replicationMMHealth(mmHealth *h);
 sds replicationMMLinkStateInfo(sds info);
 sds replicationMMCoverInfo(sds info);
 sds replicationMMCoverAux(void);

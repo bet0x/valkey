@@ -2,7 +2,7 @@
 # (REPLCONF mm-digest), the divergence detection and the repair.
 
 proc mm_digest_state {r id} {
-    foreach line [split [$r info replication] "\r\n"] {
+    foreach line [split [$r info multimaster] "\r\n"] {
         if {[regexp "^mm_origin_\[0-9\]+:id=$id,.*,digest=(\[a-z\]+)" $line -> state]} {return $state}
     }
     return {}

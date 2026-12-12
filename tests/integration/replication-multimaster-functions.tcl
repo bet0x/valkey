@@ -21,7 +21,7 @@ proc mm_fn_names {r} {
 }
 
 proc mm_fn_info {r field} {
-    return [getInfoProperty [$r info replication] $field]
+    return [getInfoProperty [$r info multimaster] $field]
 }
 
 # Send frames as a fake peer, without the forward of the nodes: each frame is {node-index origin ts command...}.

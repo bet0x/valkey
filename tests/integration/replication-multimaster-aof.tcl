@@ -155,7 +155,7 @@ start_server {overrides {save {} appendonly yes appendfsync always}} {
         wait_for_condition 200 100 {
             [status $nodeB master_link_status] eq {up} && [status $nodeB mm_restart_repair] == 0
         } else {
-            fail "the restart repair did not complete: [$nodeB info replication]"
+            fail "the restart repair did not complete: [$nodeB info multimaster]"
         }
         assert_equal 0 [$nodeB exists aof:old]
         for {set i 1} {$i <= 10} {incr i} {

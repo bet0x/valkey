@@ -518,7 +518,7 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         set deadline [expr {[clock milliseconds] + 120000}]
         while {[clock milliseconds] < $deadline} {
             set t [clock milliseconds]
-            set info [$B info replication]
+            set info [$B info replication multimaster]
             set d [expr {[clock milliseconds] - $t}]
             if {$d > $max_ms} { set max_ms $d }
             if {[string match {*mm_merge_in_progress:1*} $info]} { set seen 1 }

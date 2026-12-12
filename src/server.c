@@ -6660,6 +6660,7 @@ dict *genInfoSectionDict(robj **argv, int argc, char **defaults, int *out_all, i
         "persistence",
         "stats",
         "replication",
+        "multimaster",
         "cpu",
         "module_list",
         "errorstats",
@@ -6719,6 +6720,226 @@ void totalNumberOfStatefulKeys(unsigned long *blocking_keys,
 /* Create the string returned by the INFO command. This is decoupled
  * by the INFO command itself as we need to report the same information
  * on memory corruption problems. */
+/* The fields of INFO multimaster after the health summary (replicationMMHealth()): the state of the multi-master mode,
+ * its peers (master_<n>), its origins (mm_origin_<n>), lists, link state, cover and cluster mode.
+ * The section exists with active-replica, or when the node has multi-master state (a plain replica of a multi-master node). */
+static sds genMultiMasterInfoString(sds info) {
+    int connected_masters = 0;
+    if (server.upstream_runtime && listLength(server.upstream_runtime) > 0) {
+        listIter rtli;
+        listNode *rtln;
+        listRewind(server.upstream_runtime, &rtli);
+        while ((rtln = listNext(&rtli)) != NULL) {
+            valkeyUpstreamRuntime *rt = listNodeValue(rtln);
+            if (rt && rt->active_link && rt->repl_state == REPL_STATE_CONNECTED) connected_masters++;
+        }
+    } else {
+        connected_masters = (server.primary_host && server.repl_state == REPL_STATE_CONNECTED) ? 1 : 0;
+    }
+    const char *master_global_link_status = "down";
+    if ((server.upstreams == NULL || listLength(server.upstreams) == 0) && server.primary_host == NULL) {
+        master_global_link_status = "none";
+    } else if (connected_masters > 0) {
+        master_global_link_status = "up";
+    }
+
+    unsigned long active_upstream_runtime_links = 0;
+    unsigned long long upstream_runtime_replay_tx_frames = 0;
+    unsigned long long upstream_runtime_replay_rx_frames = 0;
+    unsigned long long upstream_runtime_replay_ack_frames = 0;
+    unsigned long long upstream_runtime_replay_backlog_total = 0;
+    unsigned long long upstream_runtime_replay_pending_frames = 0;
+    unsigned long long upstream_runtime_replay_pending_dropped = 0;
+    unsigned long long upstream_runtime_replay_fullsync_requests = 0;
+    if (server.upstream_runtime) {
+        listIter rtli;
+        listNode *rtln;
+        listRewind(server.upstream_runtime, &rtli);
+        while ((rtln = listNext(&rtli)) != NULL) {
+            valkeyUpstreamRuntime *rt = listNodeValue(rtln);
+            if (rt == NULL) continue;
+            if (rt->active_link) active_upstream_runtime_links++;
+            upstream_runtime_replay_tx_frames += rt->replay_tx_frames;
+            upstream_runtime_replay_rx_frames += rt->replay_rx_frames;
+            upstream_runtime_replay_ack_frames += rt->replay_ack_frames;
+            if (rt->replay_last_sent_id > rt->replay_last_acked_id) {
+                upstream_runtime_replay_backlog_total += (rt->replay_last_sent_id - rt->replay_last_acked_id);
+            }
+            if (rt->replay_pending_frames) {
+                upstream_runtime_replay_pending_frames += listLength(rt->replay_pending_frames);
+            }
+            upstream_runtime_replay_pending_dropped += rt->replay_pending_dropped;
+            upstream_runtime_replay_fullsync_requests += rt->replay_fullsync_requests;
+        }
+    }
+
+    unsigned long mm_func_inactive = 0, mm_func_deletes = 0;
+    unsigned long long mm_func_digest = 0;
+    replicationMMFuncInfo(&mm_func_inactive, &mm_func_deletes, &mm_func_digest);
+    info = sdscatprintf(
+        info,
+        FMTARGS(
+            "active_replica:%d\r\n", server.active_replica,
+            "multi_master:%d\r\n", server.multi_master,
+            "multi_master_no_forward:%d\r\n", server.multi_master_no_forward,
+            "master_global_link_status:%s\r\n", master_global_link_status,
+            "connected_masters:%d\r\n", connected_masters,
+            "configured_upstreams:%lu\r\n", server.upstreams ? listLength(server.upstreams) : 0,
+            "upstream_runtime_entries:%lu\r\n", server.upstream_runtime ? listLength(server.upstream_runtime) : 0,
+            "active_upstream_runtime_links:%lu\r\n", active_upstream_runtime_links,
+            "upstream_runtime_replay_tx_frames:%llu\r\n", upstream_runtime_replay_tx_frames,
+            "upstream_runtime_replay_rx_frames:%llu\r\n", upstream_runtime_replay_rx_frames,
+            "upstream_runtime_replay_ack_frames:%llu\r\n", upstream_runtime_replay_ack_frames,
+            "upstream_runtime_replay_backlog:%llu\r\n", upstream_runtime_replay_backlog_total,
+            "upstream_runtime_replay_pending_frames:%llu\r\n", upstream_runtime_replay_pending_frames,
+            "upstream_runtime_replay_pending_dropped:%llu\r\n", upstream_runtime_replay_pending_dropped,
+            "upstream_runtime_replay_fullsync_requests:%llu\r\n", upstream_runtime_replay_fullsync_requests,
+            "mvcc_clock:%llu\r\n", (unsigned long long)server.mvcc_clock,
+            "mvcc_key_clock_entries:%lu\r\n", server.mvcc_key_clock ? dictSize(server.mvcc_key_clock) : 0,
+            "mvcc_key_tie_break_entries:%lu\r\n", server.mvcc_key_tie_break ? dictSize(server.mvcc_key_tie_break) : 0,
+            "mvcc_key_elems_entries:%lu\r\n", server.mvcc_key_elems ? dictSize(server.mvcc_key_elems) : 0,
+            "mvcc_slot_flush_clocks:%lu\r\n", replicationMVCCSlotFlushClockCount(),
+            "mvcc_sequence_repairs:%llu\r\n", server.mvcc_sequence_repairs,
+            "mvcc_type_conflicts:%llu\r\n", server.mvcc_type_conflicts,
+            "mm_stream_tag:%u\r\n", streamMMTag(),
+            "mm_stream_inserts:%llu\r\n", server.stat_mm_stream_inserts,
+            "mm_stream_tag_conflicts:%llu\r\n", server.stat_mm_stream_tag_conflicts,
+            "mvcc_clock_ahead_us:%lld\r\n", (long long)server.mvcc_clock > ustime() ? (long long)server.mvcc_clock - ustime() : 0,
+            "mvcc_clock_ahead_frames:%llu\r\n", server.mvcc_clock_ahead_frames,
+            "mm_clock_skew_us:%lld\r\n", server.mm_clock_skew_us,
+            "mm_clock_skew_peers:%d\r\n", server.mm_clock_skew_peers,
+            "mm_clock_skew_refusing:%d\r\n", server.mm_clock_skew_refusing,
+            "mm_clock_skew_refused_writes:%llu\r\n", server.mm_clock_skew_refused_writes,
+            "mm_functions_inactive:%lu\r\n", mm_func_inactive,
+            "mm_functions_deletes:%lu\r\n", mm_func_deletes,
+            "mm_functions_digest:%016llx\r\n", mm_func_digest,
+            "mvcc_gc_progress_clock:%llu\r\n", (unsigned long long)server.mvcc_gc_progress_clock,
+            "rreplay_relay_skipped:%llu\r\n", server.rreplay_relay_skipped,
+            "rreplay_relay_tree_skipped:%llu\r\n", server.rreplay_relay_tree_skipped,
+            "rreplay_progress_dropped:%llu\r\n", server.rreplay_progress_dropped,
+            "rreplay_stale_relayed:%llu\r\n", server.rreplay_stale_relayed,
+            "mm_own_replid:%d\r\n", server.mm_own_replid,
+            "mm_merge_changes_last:%llu\r\n", server.mm_merge_changes_last,
+            "mm_merge_last_ms:%lld\r\n", server.mm_merge_last_ms,
+            "mm_merge_replid_changes:%llu\r\n", server.mm_merge_replid_changes,
+            "mvcc_rdb_clock_max_entries:%lld\r\n", server.mvcc_rdb_clock_max_entries,
+            "mvcc_rdb_clock_entries_dropped_last_save:%llu\r\n", server.mvcc_rdb_clock_entries_dropped_last_save,
+            "rreplay_dedupe_entries:%lu\r\n", server.rreplay_seen ? dictSize(server.rreplay_seen) : 0));
+    info = replicationMMOriginProgressInfo(info);
+    info = mmListInfo(info);
+    info = replicationMMLinkStateInfo(info);
+    info = replicationMMCoverInfo(info);
+    info = replicationMMClusterInfo(info);
+
+    list *info_upstreams =
+        (server.upstream_runtime && listLength(server.upstream_runtime) > 0) ? server.upstream_runtime : server.upstreams;
+    if (info_upstreams && listLength(info_upstreams)) {
+        listIter upstream_li;
+        listNode *upstream_ln;
+        unsigned long upstream_id = 0;
+
+        listRewind(info_upstreams, &upstream_li);
+        while ((upstream_ln = listNext(&upstream_li)) != NULL) {
+            const char *host = "?";
+            int port = 0;
+            int is_current = 0;
+            const char *upstream_state = "disconnected";
+            long long upstream_offset = -1;
+            int upstream_last_io = -1;
+            unsigned long long replay_last_sent_id = 0;
+            unsigned long long replay_last_acked_id = 0;
+            unsigned long long replay_tx_frames = 0;
+            unsigned long long replay_rx_frames = 0;
+            unsigned long long replay_ack_frames = 0;
+            unsigned long long replay_backlog = 0;
+            unsigned long long replay_pending_frames = 0;
+            unsigned long long replay_pending_dropped = 0;
+            unsigned long long replay_fullsync_requests = 0;
+            int replay_fullsync_required = 0;
+            int replicates_from_us = 0;
+            int links_to_us = 0;
+            const char *peer_origin = "-";
+            int mm_clock_unsupported = 0;
+            int mm_digest_unsupported = 0;
+            int mm_links_unsupported = 0;
+            int mm_boot_unsupported = 0;
+            int mm_cover_unsupported = 0;
+            long long clock_offset = 0, clock_rtt = -1;
+            unsigned long long mm_clock_sent = 0;
+            int repair_pending = 0;
+            if (info_upstreams == server.upstream_runtime) {
+                valkeyUpstreamRuntime *runtime = listNodeValue(upstream_ln);
+                if (runtime && runtime->host) {
+                    host = runtime->host;
+                    port = runtime->port;
+                    is_current = runtime->active_link;
+                    if (runtime->repl_state == REPL_STATE_CONNECTED)
+                        upstream_state = "up";
+                    else if (runtime->repl_state != REPL_STATE_NONE)
+                        upstream_state = "down";
+                    if (runtime->reploff >= 0) upstream_offset = runtime->reploff;
+                    if (runtime->last_io_sec >= 0) upstream_last_io = (int)runtime->last_io_sec;
+                    replay_last_sent_id = runtime->replay_last_sent_id;
+                    replay_last_acked_id = runtime->replay_last_acked_id;
+                    replay_tx_frames = runtime->replay_tx_frames;
+                    replay_rx_frames = runtime->replay_rx_frames;
+                    replay_ack_frames = runtime->replay_ack_frames;
+                    replay_pending_frames = runtime->replay_pending_frames ? listLength(runtime->replay_pending_frames) : 0;
+                    replay_pending_dropped = runtime->replay_pending_dropped;
+                    replay_fullsync_requests = runtime->replay_fullsync_requests;
+                    replay_fullsync_required = runtime->replay_fullsync_required;
+                    replicates_from_us = runtime->replicates_from_us;
+                    links_to_us = runtime->links_to_us;
+                    if (runtime->peer_origin_id) peer_origin = runtime->peer_origin_id;
+                    mm_clock_unsupported = runtime->mm_clock_unsupported;
+                    mm_digest_unsupported = runtime->mm_digest_unsupported;
+                    mm_links_unsupported = runtime->mm_links_unsupported;
+                    mm_boot_unsupported = runtime->mm_boot_unsupported;
+                    mm_cover_unsupported = runtime->mm_cover_unsupported;
+                    if (!replicationMMWallclockOf(runtime, &clock_offset, &clock_rtt)) clock_rtt = -1;
+                    mm_clock_sent = runtime->mm_clock_sent;
+                    repair_pending = runtime->repair_pending;
+                    if (replay_last_sent_id > replay_last_acked_id) {
+                        replay_backlog = replay_last_sent_id - replay_last_acked_id;
+                    }
+                }
+            } else {
+                valkeyUpstream *upstream = listNodeValue(upstream_ln);
+                if (upstream && upstream->host) {
+                    host = upstream->host;
+                    port = upstream->port;
+                    is_current = server.primary_host && !strcasecmp(server.primary_host, upstream->host) &&
+                                 server.primary_port == upstream->port;
+                }
+            }
+            if (is_current && upstream_last_io < 0) {
+                upstream_state = (server.repl_state == REPL_STATE_CONNECTED) ? "up" : "down";
+                if (server.primary) {
+                    upstream_offset = server.primary->repl_data->reploff;
+                    upstream_last_io = (int)(server.unixtime - server.primary->last_interaction);
+                } else if (server.cached_primary) {
+                    upstream_offset = server.cached_primary->repl_data->reploff;
+                }
+                if (upstream_last_io < 0 && server.repl_transfer_lastio > 0) {
+                    upstream_last_io = (int)(server.unixtime - server.repl_transfer_lastio);
+                }
+            }
+            info = sdscatprintf(info,
+                                "master_%lu:host=%s,port=%d,state=%s,active=%d,offset=%lld,last_io_seconds_ago=%d,replay_last_sent=%llu,replay_last_acked=%llu,replay_backlog=%llu,replay_tx_frames=%llu,replay_rx_frames=%llu,replay_ack_frames=%llu,replay_pending_frames=%llu,replay_pending_dropped=%llu,replay_fullsync_requests=%llu,replay_fullsync_required=%d,replicates_from_us=%d,links_to_us=%d,origin=%s,mm_clock_sent=%llu,mm_clock_unsupported=%d,mm_digest_unsupported=%d,mm_links_unsupported=%d,mm_boot_unsupported=%d,mm_cover_unsupported=%d,repair_pending=%d,clock_offset_us=%lld,clock_rtt_us=%lld\r\n",
+                                upstream_id, host, port, upstream_state, is_current ? 1 : 0, upstream_offset,
+                                upstream_last_io,
+                                replay_last_sent_id, replay_last_acked_id, replay_backlog,
+                                replay_tx_frames, replay_rx_frames, replay_ack_frames,
+                                replay_pending_frames, replay_pending_dropped,
+                                replay_fullsync_requests, replay_fullsync_required, replicates_from_us, links_to_us,
+                                peer_origin, mm_clock_sent, mm_clock_unsupported, mm_digest_unsupported, mm_links_unsupported, mm_boot_unsupported, mm_cover_unsupported, repair_pending,
+                                clock_offset, clock_rtt);
+            upstream_id++;
+        }
+    }
+    return info;
+}
+
 sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
     sds info = sdsempty();
     info = sdsMakeRoomFor(info, 4096);
@@ -6781,7 +7002,6 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 "process_id:%I\r\n", (int64_t)getpid(),
                 "process_supervised:%s\r\n", supervised,
                 "run_id:%s\r\n", server.runid,
-                "mm_origin_id:%s\r\n", server.mm_origin_id,
                 "tcp_port:%i\r\n", server.port ? server.port : server.tls_port,
                 "server_time_usec:%I\r\n", (int64_t)server.ustime,
                 "uptime_in_seconds:%I\r\n", (int64_t)uptime,
@@ -7256,220 +7476,6 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
         }
 
         info = sdscatprintf(info, "connected_slaves:%lu\r\n", listLength(server.replicas));
-        int connected_masters = 0;
-        if (server.upstream_runtime && listLength(server.upstream_runtime) > 0) {
-            listIter rtli;
-            listNode *rtln;
-            listRewind(server.upstream_runtime, &rtli);
-            while ((rtln = listNext(&rtli)) != NULL) {
-                valkeyUpstreamRuntime *rt = listNodeValue(rtln);
-                if (rt && rt->active_link && rt->repl_state == REPL_STATE_CONNECTED) connected_masters++;
-            }
-        } else {
-            connected_masters = (server.primary_host && server.repl_state == REPL_STATE_CONNECTED) ? 1 : 0;
-        }
-        const char *master_global_link_status = "down";
-        if ((server.upstreams == NULL || listLength(server.upstreams) == 0) && server.primary_host == NULL) {
-            master_global_link_status = "none";
-        } else if (connected_masters > 0) {
-            master_global_link_status = "up";
-        }
-
-        unsigned long active_upstream_runtime_links = 0;
-        unsigned long long upstream_runtime_replay_tx_frames = 0;
-        unsigned long long upstream_runtime_replay_rx_frames = 0;
-        unsigned long long upstream_runtime_replay_ack_frames = 0;
-        unsigned long long upstream_runtime_replay_backlog_total = 0;
-        unsigned long long upstream_runtime_replay_pending_frames = 0;
-        unsigned long long upstream_runtime_replay_pending_dropped = 0;
-        unsigned long long upstream_runtime_replay_fullsync_requests = 0;
-        if (server.upstream_runtime) {
-            listIter rtli;
-            listNode *rtln;
-            listRewind(server.upstream_runtime, &rtli);
-            while ((rtln = listNext(&rtli)) != NULL) {
-                valkeyUpstreamRuntime *rt = listNodeValue(rtln);
-                if (rt == NULL) continue;
-                if (rt->active_link) active_upstream_runtime_links++;
-                upstream_runtime_replay_tx_frames += rt->replay_tx_frames;
-                upstream_runtime_replay_rx_frames += rt->replay_rx_frames;
-                upstream_runtime_replay_ack_frames += rt->replay_ack_frames;
-                if (rt->replay_last_sent_id > rt->replay_last_acked_id) {
-                    upstream_runtime_replay_backlog_total += (rt->replay_last_sent_id - rt->replay_last_acked_id);
-                }
-                if (rt->replay_pending_frames) {
-                    upstream_runtime_replay_pending_frames += listLength(rt->replay_pending_frames);
-                }
-                upstream_runtime_replay_pending_dropped += rt->replay_pending_dropped;
-                upstream_runtime_replay_fullsync_requests += rt->replay_fullsync_requests;
-            }
-        }
-
-        unsigned long mm_func_inactive = 0, mm_func_deletes = 0;
-        unsigned long long mm_func_digest = 0;
-        replicationMMFuncInfo(&mm_func_inactive, &mm_func_deletes, &mm_func_digest);
-        info = sdscatprintf(
-            info,
-            FMTARGS(
-                "active_replica:%d\r\n", server.active_replica,
-                "multi_master:%d\r\n", server.multi_master,
-                "multi_master_no_forward:%d\r\n", server.multi_master_no_forward,
-                "master_global_link_status:%s\r\n", master_global_link_status,
-                "connected_masters:%d\r\n", connected_masters,
-                "configured_upstreams:%lu\r\n", server.upstreams ? listLength(server.upstreams) : 0,
-                "upstream_runtime_entries:%lu\r\n", server.upstream_runtime ? listLength(server.upstream_runtime) : 0,
-                "active_upstream_runtime_links:%lu\r\n", active_upstream_runtime_links,
-                "upstream_runtime_replay_tx_frames:%llu\r\n", upstream_runtime_replay_tx_frames,
-                "upstream_runtime_replay_rx_frames:%llu\r\n", upstream_runtime_replay_rx_frames,
-                "upstream_runtime_replay_ack_frames:%llu\r\n", upstream_runtime_replay_ack_frames,
-                "upstream_runtime_replay_backlog:%llu\r\n", upstream_runtime_replay_backlog_total,
-                "upstream_runtime_replay_pending_frames:%llu\r\n", upstream_runtime_replay_pending_frames,
-                "upstream_runtime_replay_pending_dropped:%llu\r\n", upstream_runtime_replay_pending_dropped,
-                "upstream_runtime_replay_fullsync_requests:%llu\r\n", upstream_runtime_replay_fullsync_requests,
-                "mvcc_clock:%llu\r\n", (unsigned long long)server.mvcc_clock,
-                "mvcc_key_clock_entries:%lu\r\n", server.mvcc_key_clock ? dictSize(server.mvcc_key_clock) : 0,
-                "mvcc_key_tie_break_entries:%lu\r\n", server.mvcc_key_tie_break ? dictSize(server.mvcc_key_tie_break) : 0,
-                "mvcc_key_elems_entries:%lu\r\n", server.mvcc_key_elems ? dictSize(server.mvcc_key_elems) : 0,
-                "mvcc_slot_flush_clocks:%lu\r\n", replicationMVCCSlotFlushClockCount(),
-                "mvcc_sequence_repairs:%llu\r\n", server.mvcc_sequence_repairs,
-                "mvcc_type_conflicts:%llu\r\n", server.mvcc_type_conflicts,
-                "mm_stream_tag:%u\r\n", streamMMTag(),
-                "mm_stream_inserts:%llu\r\n", server.stat_mm_stream_inserts,
-                "mm_stream_tag_conflicts:%llu\r\n", server.stat_mm_stream_tag_conflicts,
-                "mvcc_clock_ahead_us:%lld\r\n", (long long)server.mvcc_clock > ustime() ? (long long)server.mvcc_clock - ustime() : 0,
-                "mvcc_clock_ahead_frames:%llu\r\n", server.mvcc_clock_ahead_frames,
-                "mm_clock_skew_us:%lld\r\n", server.mm_clock_skew_us,
-                "mm_clock_skew_peers:%d\r\n", server.mm_clock_skew_peers,
-                "mm_clock_skew_refusing:%d\r\n", server.mm_clock_skew_refusing,
-                "mm_clock_skew_refused_writes:%llu\r\n", server.mm_clock_skew_refused_writes,
-                "mm_functions_inactive:%lu\r\n", mm_func_inactive,
-                "mm_functions_deletes:%lu\r\n", mm_func_deletes,
-                "mm_functions_digest:%016llx\r\n", mm_func_digest,
-                "mvcc_gc_progress_clock:%llu\r\n", (unsigned long long)server.mvcc_gc_progress_clock,
-                "rreplay_relay_skipped:%llu\r\n", server.rreplay_relay_skipped,
-                "rreplay_relay_tree_skipped:%llu\r\n", server.rreplay_relay_tree_skipped,
-                "rreplay_progress_dropped:%llu\r\n", server.rreplay_progress_dropped,
-                "rreplay_stale_relayed:%llu\r\n", server.rreplay_stale_relayed,
-                "mm_own_replid:%d\r\n", server.mm_own_replid,
-                "mm_merge_changes_last:%llu\r\n", server.mm_merge_changes_last,
-                "mm_merge_last_ms:%lld\r\n", server.mm_merge_last_ms,
-                "mm_merge_replid_changes:%llu\r\n", server.mm_merge_replid_changes,
-                "mvcc_rdb_clock_max_entries:%lld\r\n", server.mvcc_rdb_clock_max_entries,
-                "mvcc_rdb_clock_entries_dropped_last_save:%llu\r\n", server.mvcc_rdb_clock_entries_dropped_last_save,
-                "rreplay_dedupe_entries:%lu\r\n", server.rreplay_seen ? dictSize(server.rreplay_seen) : 0));
-        info = replicationMMOriginProgressInfo(info);
-        info = mmListInfo(info);
-        info = replicationMMLinkStateInfo(info);
-        info = replicationMMCoverInfo(info);
-        info = replicationMMClusterInfo(info);
-
-        list *info_upstreams =
-            (server.upstream_runtime && listLength(server.upstream_runtime) > 0) ? server.upstream_runtime : server.upstreams;
-        if (info_upstreams && listLength(info_upstreams)) {
-            listIter upstream_li;
-            listNode *upstream_ln;
-            unsigned long upstream_id = 0;
-
-            listRewind(info_upstreams, &upstream_li);
-            while ((upstream_ln = listNext(&upstream_li)) != NULL) {
-                const char *host = "?";
-                int port = 0;
-                int is_current = 0;
-                const char *upstream_state = "disconnected";
-                long long upstream_offset = -1;
-                int upstream_last_io = -1;
-                unsigned long long replay_last_sent_id = 0;
-                unsigned long long replay_last_acked_id = 0;
-                unsigned long long replay_tx_frames = 0;
-                unsigned long long replay_rx_frames = 0;
-                unsigned long long replay_ack_frames = 0;
-                unsigned long long replay_backlog = 0;
-                unsigned long long replay_pending_frames = 0;
-                unsigned long long replay_pending_dropped = 0;
-                unsigned long long replay_fullsync_requests = 0;
-                int replay_fullsync_required = 0;
-                int replicates_from_us = 0;
-                int links_to_us = 0;
-                const char *peer_origin = "-";
-                int mm_clock_unsupported = 0;
-                int mm_digest_unsupported = 0;
-                int mm_links_unsupported = 0;
-                int mm_boot_unsupported = 0;
-                int mm_cover_unsupported = 0;
-                long long clock_offset = 0, clock_rtt = -1;
-                unsigned long long mm_clock_sent = 0;
-                int repair_pending = 0;
-                if (info_upstreams == server.upstream_runtime) {
-                    valkeyUpstreamRuntime *runtime = listNodeValue(upstream_ln);
-                    if (runtime && runtime->host) {
-                        host = runtime->host;
-                        port = runtime->port;
-                        is_current = runtime->active_link;
-                        if (runtime->repl_state == REPL_STATE_CONNECTED)
-                            upstream_state = "up";
-                        else if (runtime->repl_state != REPL_STATE_NONE)
-                            upstream_state = "down";
-                        if (runtime->reploff >= 0) upstream_offset = runtime->reploff;
-                        if (runtime->last_io_sec >= 0) upstream_last_io = (int)runtime->last_io_sec;
-                        replay_last_sent_id = runtime->replay_last_sent_id;
-                        replay_last_acked_id = runtime->replay_last_acked_id;
-                        replay_tx_frames = runtime->replay_tx_frames;
-                        replay_rx_frames = runtime->replay_rx_frames;
-                        replay_ack_frames = runtime->replay_ack_frames;
-                        replay_pending_frames = runtime->replay_pending_frames ? listLength(runtime->replay_pending_frames) : 0;
-                        replay_pending_dropped = runtime->replay_pending_dropped;
-                        replay_fullsync_requests = runtime->replay_fullsync_requests;
-                        replay_fullsync_required = runtime->replay_fullsync_required;
-                        replicates_from_us = runtime->replicates_from_us;
-                        links_to_us = runtime->links_to_us;
-                        if (runtime->peer_origin_id) peer_origin = runtime->peer_origin_id;
-                        mm_clock_unsupported = runtime->mm_clock_unsupported;
-                        mm_digest_unsupported = runtime->mm_digest_unsupported;
-                        mm_links_unsupported = runtime->mm_links_unsupported;
-                        mm_boot_unsupported = runtime->mm_boot_unsupported;
-                        mm_cover_unsupported = runtime->mm_cover_unsupported;
-                        if (!replicationMMWallclockOf(runtime, &clock_offset, &clock_rtt)) clock_rtt = -1;
-                        mm_clock_sent = runtime->mm_clock_sent;
-                        repair_pending = runtime->repair_pending;
-                        if (replay_last_sent_id > replay_last_acked_id) {
-                            replay_backlog = replay_last_sent_id - replay_last_acked_id;
-                        }
-                    }
-                } else {
-                    valkeyUpstream *upstream = listNodeValue(upstream_ln);
-                    if (upstream && upstream->host) {
-                        host = upstream->host;
-                        port = upstream->port;
-                        is_current = server.primary_host && !strcasecmp(server.primary_host, upstream->host) &&
-                                     server.primary_port == upstream->port;
-                    }
-                }
-                if (is_current && upstream_last_io < 0) {
-                    upstream_state = (server.repl_state == REPL_STATE_CONNECTED) ? "up" : "down";
-                    if (server.primary) {
-                        upstream_offset = server.primary->repl_data->reploff;
-                        upstream_last_io = (int)(server.unixtime - server.primary->last_interaction);
-                    } else if (server.cached_primary) {
-                        upstream_offset = server.cached_primary->repl_data->reploff;
-                    }
-                    if (upstream_last_io < 0 && server.repl_transfer_lastio > 0) {
-                        upstream_last_io = (int)(server.unixtime - server.repl_transfer_lastio);
-                    }
-                }
-                info = sdscatprintf(info,
-                                    "master_%lu:host=%s,port=%d,state=%s,active=%d,offset=%lld,last_io_seconds_ago=%d,replay_last_sent=%llu,replay_last_acked=%llu,replay_backlog=%llu,replay_tx_frames=%llu,replay_rx_frames=%llu,replay_ack_frames=%llu,replay_pending_frames=%llu,replay_pending_dropped=%llu,replay_fullsync_requests=%llu,replay_fullsync_required=%d,replicates_from_us=%d,links_to_us=%d,origin=%s,mm_clock_sent=%llu,mm_clock_unsupported=%d,mm_digest_unsupported=%d,mm_links_unsupported=%d,mm_boot_unsupported=%d,mm_cover_unsupported=%d,repair_pending=%d,clock_offset_us=%lld,clock_rtt_us=%lld\r\n",
-                                    upstream_id, host, port, upstream_state, is_current ? 1 : 0, upstream_offset,
-                                    upstream_last_io,
-                                    replay_last_sent_id, replay_last_acked_id, replay_backlog,
-                                    replay_tx_frames, replay_rx_frames, replay_ack_frames,
-                                    replay_pending_frames, replay_pending_dropped,
-                                    replay_fullsync_requests, replay_fullsync_required, replicates_from_us, links_to_us,
-                                    peer_origin, mm_clock_sent, mm_clock_unsupported, mm_digest_unsupported, mm_links_unsupported, mm_boot_unsupported, mm_cover_unsupported, repair_pending,
-                                    clock_offset, clock_rtt);
-                upstream_id++;
-            }
-        }
-
         /* If min-replicas-to-write is active, write the number of replicas
          * currently considered 'good'. */
         if (server.repl_min_replicas_to_write && server.repl_min_replicas_max_lag) {
@@ -7532,6 +7538,22 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 "repl_backlog_size:%lld\r\n", server.repl_backlog_size,
                 "repl_backlog_first_byte_offset:%lld\r\n", server.repl_backlog ? server.repl_backlog->offset : 0,
                 "repl_backlog_histlen:%lld\r\n", server.repl_backlog ? server.repl_backlog->histlen : 0));
+    }
+
+    if ((all_sections || dictFind(section_dict, "multimaster") != NULL) && (server.active_replica || server.mvcc_clock != 0)) {
+        if (sections++) info = sdscat(info, "\r\n");
+        mmHealth h;
+        replicationMMHealth(&h);
+        info = sdscatprintf(info,
+                            "# Multimaster\r\n" FMTARGS(
+                                "mm_status:%s\r\n", h.status,
+                                "mm_ready:%d\r\n", h.ready,
+                                "mm_synced:%d\r\n", h.synced,
+                                "mm_peers_configured:%d\r\n", h.peers_configured,
+                                "mm_peers_connected:%d\r\n", h.peers_connected,
+                                "mm_pending_frames:%llu\r\n", h.pending_frames,
+                                "mm_origin_id:%s\r\n", server.mm_origin_id));
+        info = genMultiMasterInfoString(info);
     }
 
     /* CPU */

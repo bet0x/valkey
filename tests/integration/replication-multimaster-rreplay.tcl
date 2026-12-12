@@ -187,7 +187,7 @@ start_server {tags {"repl external:skip"}} {
             }
         }
 
-        test {INFO replication exposes multi-master scaffold state} {
+        test {INFO multimaster exposes multi-master scaffold state} {
             wait_for_condition 100 50 {
                 [s 0 configured_upstreams] == 1 &&
                 [s 0 upstream_runtime_entries] == 1 &&

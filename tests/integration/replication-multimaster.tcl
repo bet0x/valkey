@@ -24,7 +24,7 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
     test "$topology all nodes up" {
         for {set j 1} {$j < 4} {incr j} {
             wait_for_condition 100 100 {
-                [string match {*master_global_link_status:up*} [$R($j) info replication]]
+                [string match {*master_global_link_status:up*} [$R($j) info multimaster]]
             } else {
                 fail "node $j did not establish replication link"
             }
@@ -204,5 +204,99 @@ start_server {overrides {save {}}} {
             fail "the replica line has no uuid with multi-master: [$primary info replication]"
         }
     }
+}
+}
+
+proc mm_info_mm_lines {txt} {
+    return [regexp -all -inline -line {^(?:mm_|mvcc_|rreplay_|upstream_runtime_|active_replica|multi_master|connected_masters|configured_upstreams|master_global_link_status|master_[0-9]+:).*$} $txt]
+}
+
+start_server {tags {"repl external:skip"} overrides {save {}}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    set P [srv -2 client]
+    set A [srv -1 client]
+    set B [srv 0 client]
+    set A_host [srv -1 host]
+    set A_port [srv -1 port]
+    set B_host [srv 0 host]
+    set B_port [srv 0 port]
+
+    test {INFO multimaster: a node without peers} {
+        set info [$A info multimaster]
+        assert_match "# Multimaster\r\nmm_status:no_peers\r\nmm_ready:1\r\nmm_synced:0\r\nmm_peers_configured:0\r\nmm_peers_connected:0\r\n*" $info
+    }
+
+    test {INFO multimaster: two linked nodes are ready and synced} {
+        $A replicaof add $B_host $B_port
+        $B replicaof add $A_host $A_port
+        foreach r [list $A $B] {
+            wait_for_condition 100 100 {
+                [status $r mm_status] eq {ok} && [status $r mm_synced] == 1 && [status $r mm_pending_frames] == 0
+            } else {
+                fail "the node is not synced: [$r info multimaster]"
+            }
+            assert_equal 1 [status $r mm_ready]
+            assert_equal 1 [status $r mm_peers_configured]
+            assert_equal 1 [status $r mm_peers_connected]
+        }
+        $A set mm:info v
+        wait_for_condition 100 50 {
+            [$B get mm:info] eq {v}
+        } else {
+            fail "the write did not replicate"
+        }
+        assert_match "*,origin=[status $A mm_origin_id],*" [$B info multimaster]
+    }
+
+    test {INFO multimaster: the multi-master fields are only in this section} {
+        foreach r [list $A $B] {
+            assert_equal {} [mm_info_mm_lines [$r info replication]]
+            assert_no_match {*mm_origin_id*} [$r info server]
+            assert_match "*\r\n# Multimaster\r\nmm_status:*" [$r info]
+            assert_match "*\r\n# Multimaster\r\nmm_status:*" [$r info everything]
+            assert_morethan [llength [mm_info_mm_lines [$r info multimaster]]] 50
+        }
+    }
+
+    test {INFO multimaster: a peer link that is not up gives degraded} {
+        $A replicaof add 127.0.0.1 1
+        wait_for_condition 100 100 {
+            [status $A mm_status] eq {degraded}
+        } else {
+            fail "the status is not degraded: [$A info multimaster]"
+        }
+        assert_equal 1 [status $A mm_ready]
+        assert_equal 0 [status $A mm_synced]
+        assert_equal 2 [status $A mm_peers_configured]
+        assert_equal 1 [status $A mm_peers_connected]
+        $A replicaof remove 127.0.0.1 1
+        wait_for_condition 100 100 {
+            [status $A mm_status] eq {ok} && [status $A mm_synced] == 1
+        } else {
+            fail "the status did not come back to ok: [$A info multimaster]"
+        }
+    }
+
+    test {INFO multimaster: no section and no multi-master fields without active-replica} {
+        assert_equal {} [$P info multimaster]
+        assert_no_match {*# Multimaster*} [$P info]
+        assert_no_match {*# Multimaster*} [$P info everything]
+        assert_equal {} [mm_info_mm_lines [$P info]]
+        assert_no_match {*mm_origin_id*} [$P info server]
+    }
+
+    test {INFO multimaster: a plain replica of a multi-master node shows the section as disabled} {
+        $P replicaof $A_host $A_port
+        wait_for_condition 100 100 {
+            [status $P master_link_status] eq {up} && [status $P mm_status] eq {disabled}
+        } else {
+            fail "the replica has no disabled multi-master section: [$P info multimaster]"
+        }
+        assert_equal 1 [status $P mm_synced]
+        assert_equal {} [mm_info_mm_lines [$P info replication]]
+        $P replicaof no one
+    }
+}
 }
 }
