@@ -332,3 +332,63 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         }
     }
 }
+
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    set A [srv -1 client]
+    set B [srv 0 client]
+    set A_host [srv -1 host]
+    set A_port [srv -1 port]
+    set B_host [srv 0 host]
+    set B_port [srv 0 port]
+
+    test {MM restart: the frames of a peer that arrive while the node loads its RDB wait for the end of the load} {
+        $A replicaof add $B_host $B_port
+        $B replicaof add $A_host $A_port
+        wait_for_condition 100 100 {
+            [status $A master_link_status] eq {up} && [status $B master_link_status] eq {up}
+        } else {
+            fail "the nodes did not connect"
+        }
+        set n 3000
+        for {set i 0} {$i < $n} {incr i} { $A set k:$i v0 }
+        wait_for_condition 100 100 {
+            [$B dbsize] == $n
+        } else {
+            fail "the keys did not replicate"
+        }
+        $B config set key-load-delay 1000
+        $B config set loading-process-events-interval-bytes 1024
+        $B config rewrite
+        $B save
+        restart_server 0 false false 1 now
+        set B [srv 0 client]
+        set loading_seen 0
+        set i 0
+        set deadline [expr {[clock milliseconds] + 60000}]
+        while {1} {
+            $A set k:[expr {$i % $n}] v1
+            incr i
+            if {[catch {[srv 0 client] ping} e]} {
+                if {[string match {*LOADING*} $e]} {set loading_seen 1}
+                if {[clock milliseconds] > $deadline} {fail "the node did not start after the load: $e"}
+                after 5
+                continue
+            }
+            break
+        }
+        set B [srv 0 client]
+        assert_equal 1 $loading_seen
+        $B config set key-load-delay 0
+        $B config set loading-process-events-interval-bytes 2097152
+        $B config rewrite
+        wait_for_condition 100 100 {
+            [status $B master_link_status] eq {up} && [$A debug digest] eq [$B debug digest]
+        } else {
+            fail "the nodes differ after the restart"
+        }
+        assert_equal $n [$B dbsize]
+        assert_equal 0 [count_log_message 0 "Duplicated key"]
+    }
+}
+}

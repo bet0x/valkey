@@ -8768,6 +8768,27 @@ static int clientIsRReplayPeerLink(const client *c) {
     return c && c->repl_data && (c->repl_data->replica_capa & REPLICA_CAPA_RREPLAY_PEER);
 }
 
+/* Return 1 if c is a multi-master peer link: its frames wait while this node loads its data (canParseCommand()). */
+int replicationMMHoldsInput(client *c) {
+    if (!server.active_replica || !server.multi_master || !clientIsRReplayPeerLink(c)) return 0;
+    server.mm_held_links = 1;
+    return 1;
+}
+
+/* At the end of a load: the peer links that kept frames in their query buffer during the load are processed again
+ * (before the next sleep of the event loop, so after the steps that follow the load, such as the merge). */
+void replicationMMQueueHeldLinks(void) {
+    if (!server.mm_held_links) return;
+    server.mm_held_links = 0;
+    listIter li;
+    listNode *ln;
+    listRewind(server.clients, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        client *c = listNodeValue(ln);
+        if (clientIsRReplayPeerLink(c) && c->querybuf && sdslen(c->querybuf) > c->qb_pos && !c->flag.blocked) queueClientForReprocessing(c);
+    }
+}
+
 /* Encode argv/argc as one RESP array frame for reuse across multiple targets. The buffer is allocated one time,
  * at the size of the full frame. */
 static sds encodeRespCommandFromArgv(robj **argv, int argc) {

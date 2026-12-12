@@ -3908,6 +3908,7 @@ void stopLoading(int success) {
     server.async_loading = 0;
     blockingOperationEnds();
     rdbFileBeingLoaded = NULL;
+    replicationMMQueueHeldLinks();
 
     /* Fire the loading modules end event. */
     moduleFireServerEvent(VALKEYMODULE_EVENT_LOADING,

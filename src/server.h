@@ -2500,6 +2500,7 @@ struct valkeyServer {
     int rreplay_exec_depth;                                      /* > 0 while the payload of an RREPLAY frame executes. */
     uint64_t mm_op_ts;                                           /* Clock that the next alsoPropagate() of a local write uses, or 0. */
     uint64_t mm_feed_ts;                                         /* Clock of the command that propagateNow() sends, or 0. */
+    int mm_held_links;                                           /* A multi-master peer link kept frames in its query buffer during a load (canParseCommand()). */
     int mm_list_tracking;                                        /* The list writes of keys have IDs (mm_list.c): multi-master, or a replica of it. */
     uint64_t *mvcc_db_flush_clock;                               /* For each DB: clock of the last FLUSHDB/FLUSHALL. A key is never older than this clock. Not in cluster mode. */
     dict *mvcc_key_elems;                                        /* Element clocks of hashes, sets and sorted sets, and the reset clock of lists and streams. */
@@ -3702,6 +3703,8 @@ int replicationWaitsForAofRewrite(void);
 void replicationFeedReplicas(int dictid, robj **argv, int argc);
 void replicationFeedReplicasMMLocal(int dictid, robj **argv, int argc);
 int replicationMMHandlePrimaryLocalCommand(client *c);
+int replicationMMHoldsInput(client *c);
+void replicationMMQueueHeldLinks(void);
 void replicationFeedPrimaryWithRReplay(int dictid, robj **argv, int argc);
 void replicationRReplayBatchBegin(void);
 void replicationRReplayBatchEnd(void);

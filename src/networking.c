@@ -4713,6 +4713,10 @@ int canParseCommand(client *c) {
      * later resume the processing. */
     if (isInsideYieldingLongCommand() && isReplicatedClient(c)) return 0;
 
+    /* Don't process the frames of a multi-master peer link while this node loads its data: a frame could write a key
+     * that the load adds later. The input waits in the query buffer (replicationMMQueueHeldLinks()). */
+    if (server.loading && replicationMMHoldsInput(c)) return 0;
+
     /* CLIENT_CLOSE_AFTER_REPLY closes the connection once the reply is
      * written to the client. Make sure to not let the reply grow after
      * this flag has been set (i.e. don't process more commands).
