@@ -283,7 +283,8 @@ valkey-cli -p 6379 CONFIG SET multi-master-no-forward no
    A write that does not replicate (for example `DEBUG POPULATE`, or a module write without replication) makes a key
    without a clock on one node only. The convergence check (`mm_digest`) compares clocks, so it does not see such a key.
    Use `DEBUG DIGEST` on idle nodes to compare the data.
-11. Treat this guide as an experimental validation setup.
+11. The clock skew check (`mm_clock_skew_us`, `mm-max-clock-skew`) uses only the part of the skew that the samples prove: each sample is moved to 0 by half of its round trip time. A link with a queue or a busy node does not give a false skew.
+12. Treat this guide as an experimental validation setup.
 
 ## 10) Multi-master between clusters (cluster mode)
 

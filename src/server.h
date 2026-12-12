@@ -2513,7 +2513,7 @@ struct valkeyServer {
     int mm_divergence_repair;                                    /* If enabled, a confirmed divergence starts a full sync with merge. */
     int mm_divergence_confirm_time;                              /* Seconds that a digest difference at the same progress must stay before it is a divergence. */
     int mm_max_clock_skew;                                       /* Milliseconds. A node whose clock is farther from the median clock of its peers refuses local writes. 0: off. */
-    long long mm_clock_skew_us;                                  /* Wall clock of this node minus the median wall clock of this node and its peers. */
+    long long mm_clock_skew_us;                                  /* Wall clock of this node minus the median wall clock of this node and its peers, the part that the samples prove (each sample less half of its round trip time). */
     int mm_clock_skew_peers;                                     /* Peers with a wall clock sample in mm_clock_skew_us. */
     int mm_clock_skew_refusing;                                  /* 1 while local writes are refused because of mm-max-clock-skew. */
     unsigned long long mm_clock_skew_refused_writes;             /* Local writes refused because of mm-max-clock-skew. */
@@ -2722,6 +2722,8 @@ struct valkeyServer {
     uint32_t debug_slot_migration_prevent_failover : 1;
     /* Multi-master debug config: when set, the old MVCC state is not removed (tombstone GC). */
     uint32_t debug_mm_gc_pause : 1;
+    /* Multi-master debug config: a wall clock reply of an upstream is handled as if it arrived this many us later. */
+    long long debug_mm_wallclock_reply_delay;
     /* Debug config to override the failover delay (in ms). */
     int debug_cluster_failover_delay;
     /* Debug config to force the next failover election to run in a specific

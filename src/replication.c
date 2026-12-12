@@ -973,7 +973,7 @@ static void mmWallclockReply(valkeyUpstreamRuntime *runtime, const char *p, size
     long long t0, t1;
     const char *sp = memchr(p, ' ', len);
     if (sp == NULL || !string2ll(p, sp - p, &t0) || !string2ll(sp + 1, len - (sp + 1 - p), &t1)) return;
-    long long t2 = ustime();
+    long long t2 = ustime() + server.debug_mm_wallclock_reply_delay;
     if (t0 <= 0 || t2 < t0) return;
     int i = runtime->mm_wall_next;
     long long rtt = t2 - t0, offset = t1 - (t0 + (t2 - t0) / 2);
@@ -3359,8 +3359,10 @@ static int mmCompareLongLong(const void *a, const void *b) {
 }
 
 /* The clock skew check (Q-19), one time each second. The skew of this node is its wall clock minus the median of the
- * wall clocks of this node and of its peers with a sample (replicationMMWallclockOf()). The median makes one bad clock
- * visible on the node that has it. With one peer, the median is the middle of the two clocks, so both nodes have half
+ * wall clocks of this node and of its peers with a sample (replicationMMWallclockOf()). A sample can be wrong by up to
+ * half of its round trip time: a request or a reply that waits (a frame queue, a node that is busy or loads its data)
+ * moves it. Thus each offset is moved to 0 by half of its round trip time, and the skew is only the part that the
+ * samples prove. The median makes one bad clock visible on the node that has it. With one peer, the median is the middle of the two clocks, so both nodes have half
  * the difference. A skew of more than 1 second is logged when it starts, then each minute. With mm-max-clock-skew set, a node with a larger skew refuses
  * its local writes (replicationMMClockSkewRefusal()). It always accepts the frames of its peers: a refusal of a frame
  * makes the nodes diverge. */
@@ -3374,7 +3376,10 @@ static void mmClockSkewCron(void) {
     while ((ln = listNext(&li)) != NULL) {
         valkeyUpstreamRuntime *runtime = listNodeValue(ln);
         long long offset, rtt;
-        if (runtime && upstreamRuntimeLinkIsUp(runtime) && replicationMMWallclockOf(runtime, &offset, &rtt)) offsets[count++] = offset;
+        if (runtime && upstreamRuntimeLinkIsUp(runtime) && replicationMMWallclockOf(runtime, &offset, &rtt)) {
+            long long bound = rtt / 2;
+            offsets[count++] = offset > bound ? offset - bound : (offset < -bound ? offset + bound : 0);
+        }
     }
     qsort(offsets, count, sizeof(long long), mmCompareLongLong);
     long long median = count % 2 ? offsets[count / 2] : (offsets[count / 2 - 1] + offsets[count / 2]) / 2;

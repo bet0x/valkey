@@ -228,6 +228,43 @@ start_server_with_clock_skew $mm_skew_file3 [list overrides [concat $mm_skew_ove
         mm_skew_set $mm_skew_file3 0
         wait_for_digest_match $nodes
     }
+
+    test {MM clock skew check: replies that wait in a queue give no skew, a real skew larger than half of the round trip time stays} {
+        mm_skew_set $mm_skew_file3 0
+        wait_for_condition 150 100 {
+            abs([status $nodeB mm_clock_skew_us]) < 100000
+        } else {
+            fail "B still has a skew: [status $nodeB mm_clock_skew_us] us"
+        }
+        foreach n $nodes { $n config set mm-max-clock-skew 1000 }
+        set from [count_log_lines 0]
+        $nodeB debug mm-wallclock-reply-delay 5000000
+        for {set i 0} {$i < 140} {incr i} {
+            foreach n $nodes {
+                assert_equal 0 [status $n mm_clock_skew_refusing]
+                assert_lessthan [expr {abs([status $n mm_clock_skew_us])}] 1000000
+            }
+            after 100
+        }
+        verify_no_log_message 0 "*the median clock of this node*" $from
+        assert_equal OK [$nodeB set mm:cs:busy x]
+        $nodeB debug mm-wallclock-reply-delay 1000000
+        mm_skew_set $mm_skew_file3 3000000
+        wait_for_condition 150 100 {
+            [status $nodeB mm_clock_skew_refusing] == 1
+        } else {
+            fail "B does not refuse local writes: skew [status $nodeB mm_clock_skew_us] us"
+        }
+        assert_morethan [status $nodeB mm_clock_skew_us] 2000000
+        $nodeB debug mm-wallclock-reply-delay 0
+        mm_skew_set $mm_skew_file3 0
+        wait_for_condition 150 100 {
+            [status $nodeB mm_clock_skew_refusing] == 0
+        } else {
+            fail "B still refuses local writes: skew [status $nodeB mm_clock_skew_us] us"
+        }
+        foreach n $nodes { $n config set mm-max-clock-skew 0 }
+    }
 }
 }
 }
