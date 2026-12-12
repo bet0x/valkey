@@ -24,6 +24,7 @@
 #define MML_DIGIT_MAX (UINT64_MAX - 1)
 #define MML_CHUNK 128
 #define MML_MERGE_BATCH 1024
+#define MML_DEL_RUN 16
 #define MML_ENC_VERSION 1
 
 typedef struct mmlClock {
@@ -1121,6 +1122,124 @@ static void mmlApplyDel(mmlApplyCtx *a, const mmlId *id, mmlClock dc) {
     a->state += mmlTombPut(st, k, dc);
 }
 
+static int mmlOpArgs(robj **argv, int argc, int j);
+
+static int mmlSizeCmp(const void *a, const void *b) {
+    size_t x = *(const size_t *)a, y = *(const size_t *)b;
+    return x < y ? -1 : (x > y);
+}
+
+/* Remove the elements at the n sorted indexes idx (no duplicates) from the list o: ranges from the end, so the indexes
+ * stay valid. */
+static void mmlObjDeleteSorted(robj *o, const size_t *idx, size_t n) {
+    if (n == 0) return;
+    for (size_t e = n; e > 0;) {
+        size_t s0 = e - 1;
+        while (s0 > 0 && idx[s0 - 1] + 1 == idx[s0]) s0--;
+        listTypeDelRange(o, (long)idx[s0], (long)(e - s0));
+        e = s0;
+    }
+    listTypeTryConversion(o, LIST_CONV_SHRINKING, NULL, NULL);
+}
+
+/* Remove the IDs at the n sorted indexes idx (no duplicates) from the sequence of st in one pass over the chunks. A delete
+ * at a time (mmlDeleteAt()) splits chunks of base IDs, and each next lookup builds the chunk index again. */
+static void mmlSeqDeleteSorted(mmListState *st, const size_t *idx, size_t n) {
+    if (n == 0) return;
+    mmlChunk *nc = zmalloc(sizeof(mmlChunk) * (st->nchunks + n));
+    size_t nn = 0, pos = 0, d = 0;
+    for (size_t k = 0; k < st->nchunks; k++) {
+        mmlChunk *ch = &st->chunks[k];
+        uint32_t count = ch->count;
+        if (ch->base) {
+            uint32_t start = 0;
+            while (d < n && idx[d] < pos + count) {
+                uint32_t off = (uint32_t)(idx[d] - pos);
+                if (off > start) nc[nn++] = (mmlChunk){off - start, 1, ch->first + start, NULL};
+                start = off + 1;
+                d++;
+            }
+            if (start < count) nc[nn++] = (mmlChunk){count - start, 1, ch->first + start, NULL};
+        } else {
+            uint32_t w = 0;
+            for (uint32_t i = 0; i < count; i++) {
+                if (d < n && idx[d] == pos + i) {
+                    mmlIdFree(&ch->ids[i]);
+                    mml.explicit_ids--;
+                    d++;
+                } else {
+                    ch->ids[w++] = ch->ids[i];
+                }
+            }
+            if (w) {
+                ch->count = w;
+                nc[nn++] = *ch;
+            } else {
+                zfree(ch->ids);
+            }
+        }
+        pos += count;
+    }
+    zfree(st->chunks);
+    st->chunks = nc;
+    st->nchunks = nn;
+    st->cap = st->nchunks + n;
+    st->len -= n;
+    st->fen_ok = 0;
+}
+
+/* Apply the DEL and TDEL operations argv[from] to argv[to - 1] of a LISTOP as mmlApplyDel() does, but remove the
+ * elements in one step (mmlObjDeleteSorted(), mmlSeqDeleteSorted()): the lookups do not change the sequence, so its index stays valid. One delete
+ * at a time splits chunks of base IDs and makes each next lookup build the index again. */
+static void mmlApplyDelRun(mmlApplyCtx *a, robj **argv, int argc, int from, int to, mmlClock op, mmlClock base) {
+    mmListState *st = a->st;
+    size_t n = 0, cap = 0;
+    size_t *idx = NULL;
+    for (int j = from; j < to;) {
+        int nargs = mmlOpArgs(argv, argc, j);
+        int tdel = !strcasecmp(objectGetVal(argv[j]), "TDEL");
+        mmlClock dc = op;
+        if (tdel) {
+            uint64_t ts;
+            if (mmlParseU64(objectGetVal(argv[j + 2]), sdslen(objectGetVal(argv[j + 2])), &ts) != C_OK) {
+                j += nargs;
+                continue;
+            }
+            dc = (mmlClock){ts, mmlOrigin(objectGetVal(argv[j + 3]), sdslen(objectGetVal(argv[j + 3])))};
+        }
+        mmlId id;
+        mmlIdParse(objectGetVal(argv[j + 1]), sdslen(objectGetVal(argv[j + 1])), op, base, &id);
+        sds k = mmlIdKey(&id);
+        size_t at;
+        if (a->o && mmlFind(st, &id, &at)) {
+            if (n == cap) {
+                cap = cap ? cap * 2 : 256;
+                idx = zrealloc(idx, sizeof(size_t) * cap);
+            }
+            idx[n++] = at;
+            mmlDictDel(st->sets, k);
+            mmlTombPut(st, k, dc);
+        } else if (mmlClockCmp(mmlIdClock(&id), st->base) <= 0) {
+            sdsfree(k);
+        } else {
+            mmlDictDel(st->psets, k);
+            a->state += mmlTombPut(st, k, dc);
+        }
+        mmlIdFree(&id);
+        j += nargs;
+    }
+    if (n) {
+        qsort(idx, n, sizeof(size_t), mmlSizeCmp);
+        size_t u = 1;
+        for (size_t i = 1; i < n; i++)
+            if (idx[i] != idx[u - 1]) idx[u++] = idx[i];
+        mmlObjDeleteSorted(a->o, idx, u);
+        mmlSeqDeleteSorted(st, idx, u);
+        a->changes += u;
+    }
+    zfree(idx);
+}
+
 static void mmlApplySet(mmlApplyCtx *a, const mmlId *id, mmlClock sc, robj *value) {
     mmListState *st = a->st;
     if (mmlClockCmp(sc, st->base) <= 0) return;
@@ -1361,6 +1480,18 @@ void listopCommand(client *c) {
                 mmlApplyReset(&a, (mmlClock){ts, mmlOrigin(objectGetVal(c->argv[j + 2]), sdslen(objectGetVal(c->argv[j + 2])))});
             j += n;
             continue;
+        }
+        if (!strcasecmp(name, "DEL") || !strcasecmp(name, "TDEL")) {
+            int end = j, run = 0;
+            while (end < c->argc && (!strcasecmp(objectGetVal(c->argv[end]), "DEL") || !strcasecmp(objectGetVal(c->argv[end]), "TDEL"))) {
+                end += mmlOpArgs(c->argv, c->argc, end);
+                run++;
+            }
+            if (run >= MML_DEL_RUN) {
+                mmlApplyDelRun(&a, c->argv, c->argc, j, end, op, base);
+                j = end;
+                continue;
+            }
         }
         mmlIdParse(objectGetVal(c->argv[j + 1]), sdslen(objectGetVal(c->argv[j + 1])), op, base, &id);
         if (!strcasecmp(name, "INS")) {
@@ -1656,8 +1787,9 @@ static void mmlOpAdd(mmlOpBuilder *b, const char *name, const mmlId *id, robj *v
     }
 }
 
-/* Delete the element at index idx of the sequence of a local write, with a tombstone, and add DEL to the LISTOP. */
-static void mmlLocalDel(mmListState *st, mmlOpBuilder *b, size_t idx) {
+/* For the delete of the element at index idx of the sequence of a local write: a tombstone and DEL in the LISTOP. The
+ * sequence does not change. */
+static void mmlLocalDelOp(mmListState *st, mmlOpBuilder *b, size_t idx) {
     mmlId id, copy;
     mmlIdAt(st, idx, &id);
     mmlIdCopy(&copy, &id);
@@ -1667,6 +1799,11 @@ static void mmlLocalDel(mmListState *st, mmlOpBuilder *b, size_t idx) {
     mmlDictDel(st->psets, k);
     mmlTombPut(st, k, b->op);
     mmlIdFree(&copy);
+}
+
+/* Delete the element at index idx of the sequence of a local write, with a tombstone, and add DEL to the LISTOP. */
+static void mmlLocalDel(mmListState *st, mmlOpBuilder *b, size_t idx) {
+    mmlLocalDelOp(st, b, idx);
     mmlDeleteAt(st, idx);
 }
 
@@ -1821,8 +1958,12 @@ void mmListAfterCall(client *c, mmListCall *mc) {
                 ok = 0;
                 break;
             }
-            int ascending = mc->npos < 2 || mc->pos[0] < mc->pos[mc->npos - 1];
-            for (long j = 0; j < mc->npos; j++) mmlLocalDel(st, &b, (size_t)mc->pos[ascending ? mc->npos - 1 - j : j]);
+            size_t *idx = zmalloc(sizeof(size_t) * (mc->npos ? mc->npos : 1));
+            for (long j = 0; j < mc->npos; j++) idx[j] = (size_t)mc->pos[j];
+            qsort(idx, mc->npos, sizeof(size_t), mmlSizeCmp);
+            for (long j = 0; j < mc->npos; j++) mmlLocalDelOp(st, &b, idx[j]);
+            mmlSeqDeleteSorted(st, idx, mc->npos);
+            zfree(idx);
             break;
         }
         }

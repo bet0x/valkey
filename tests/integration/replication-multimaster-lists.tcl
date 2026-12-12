@@ -648,6 +648,55 @@ start_server {overrides {save {}}} {
         assert_equal 0 [status $B mm_list_resyncs]
         $A del mml:bigm
     }
+
+    test {MM lists: the delete of many elements with base IDs takes linear time, local and at a merge} {
+        set n 400000
+        set batch {}
+        for {set i 0} {$i < 5000} {incr i} { lappend batch x y }
+        $A del mml:del
+        set c [valkey_deferring_client -1]
+        for {set i 0} {$i < $n / 10000} {incr i} { $c rpush mml:del {*}$batch }
+        for {set i 0} {$i < $n / 10000} {incr i} { $c read }
+        $c close
+        set payload [$A dump mml:del]
+        $A del mml:del
+        set ids [status $A mm_list_ids]
+        $A restore mml:del 0 $payload
+        assert_lessthan [expr {[status $A mm_list_ids] - $ids}] 1000
+        wait_for_condition 600 100 {
+            [$B llen mml:del] == $n && [$R llen mml:del] == $n
+        } else {
+            fail "the list did not replicate: B=[$B llen mml:del] R=[$R llen mml:del]"
+        }
+        $A replicaof no one
+        $B replicaof no one
+        set start [clock milliseconds]
+        assert_equal [expr {$n / 2}] [$A lrem mml:del 0 x]
+        set lrem_ms [expr {[clock milliseconds] - $start}]
+        $B rpush mml:del b1
+        $A debug change-repl-id
+        set start [clock milliseconds]
+        $B replicaof add $A_host $A_port
+        wait_for_condition 600 50 {
+            [status $B master_link_status] eq {up} && ![catch {$B llen mml:del} len] && $len == $n / 2 + 1
+        } else {
+            fail "B did not merge the deletes: [$B llen mml:del]"
+        }
+        set merge_ms [expr {[clock milliseconds] - $start}]
+        $A replicaof add $B_host $B_port
+        wait_for_condition 600 50 {
+            [status $A master_link_status] eq {up} && [$A llen mml:del] == $n / 2 + 1 && [$A debug digest-value mml:del] eq [$B debug digest-value mml:del]
+        } else {
+            fail "the list differs after the merge"
+        }
+        assert_equal 0 [$B lrem mml:del 0 x]
+        assert_equal 0 [status $B mm_list_resyncs]
+        if {!$::valgrind} {
+            assert_lessthan $lrem_ms 2000
+            assert_lessthan $merge_ms 5000
+        }
+        $A del mml:del
+    }
 }
 }
 }
