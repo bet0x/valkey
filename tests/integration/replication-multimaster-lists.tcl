@@ -534,6 +534,69 @@ start_server {overrides {save {}}} {
         }
         assert_morethan [status $A mm_list_gc_removed] 0
     }
+
+    proc mml_listop_usec {r} {
+        if {[regexp {cmdstat_listop:calls=\d+,usec=(\d+)} [$r info commandstats] -> usec]} {return $usec}
+        return 0
+    }
+
+    test {MM lists: a restart and a full sync with merge of a large list take linear time} {
+        set n 2000000
+        set batch [lrepeat 10000 v]
+        $A del mml:big
+        set c [valkey_deferring_client -1]
+        for {set i 0} {$i < $n / 10000} {incr i} { $c rpush mml:big {*}$batch }
+        for {set i 0} {$i < $n / 10000} {incr i} { $c read }
+        $c close
+        wait_for_condition 600 100 {
+            [$B llen mml:big] == $n && [$R llen mml:big] == $n
+        } else {
+            fail "the large list did not replicate: B=[$B llen mml:big] R=[$R llen mml:big]"
+        }
+        $B config rewrite
+        $B save
+        set start [clock milliseconds]
+        restart_server 0 true false 1 now
+        set reload_ms [expr {[clock milliseconds] - $start}]
+        set B [srv 0 client]
+        wait_for_condition 100 100 {
+            [status $B master_link_status] eq {up} && [status $A master_link_status] eq {up}
+        } else {
+            fail "the links did not come back after the restart"
+        }
+        assert_equal $n [$B llen mml:big]
+        assert_equal 0 [status $B mm_list_resyncs]
+
+        $A replicaof no one
+        $B replicaof no one
+        $A rpush mml:big a1
+        $B rpush mml:big b1
+        $A debug change-repl-id
+        set usec [mml_listop_usec $B]
+        set start [clock milliseconds]
+        $B replicaof add $A_host $A_port
+        wait_for_condition 600 50 {
+            [status $B master_link_status] eq {up} && [$B llen mml:big] == $n + 2
+        } else {
+            fail "B did not merge the large list: [$B llen mml:big]"
+        }
+        set merge_ms [expr {[clock milliseconds] - $start}]
+        set listop_ms [expr {([mml_listop_usec $B] - $usec) / 1000}]
+        $A replicaof add $B_host $B_port
+        wait_for_condition 600 50 {
+            [status $A master_link_status] eq {up} && [$A llen mml:big] == $n + 2 && [$A debug digest-value mml:big] eq [$B debug digest-value mml:big]
+        } else {
+            fail "the large list differs after the merge"
+        }
+        assert_equal {a1 b1} [lsort [$A lrange mml:big -2 -1]]
+        assert_equal 0 [status $B mm_list_resyncs]
+        if {!$::valgrind} {
+            assert_lessthan $reload_ms 4000
+            assert_lessthan $merge_ms 6000
+            assert_lessthan $listop_ms 200
+        }
+        $A del mml:big
+    }
 }
 }
 }

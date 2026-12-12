@@ -61,6 +61,9 @@ typedef struct mmListState {
     size_t nchunks;
     size_t cap;
     size_t len;
+    size_t *fen;
+    size_t fen_cap;
+    int fen_ok;
     mmlClock base;
     int pending;
     int native;
@@ -475,6 +478,7 @@ static mmlChunk *mmlChunkInsert(mmListState *st, size_t k) {
     }
     memmove(&st->chunks[k + 1], &st->chunks[k], sizeof(mmlChunk) * (st->nchunks - k));
     st->nchunks++;
+    st->fen_ok = 0;
     memset(&st->chunks[k], 0, sizeof(mmlChunk));
     return &st->chunks[k];
 }
@@ -482,6 +486,7 @@ static mmlChunk *mmlChunkInsert(mmListState *st, size_t k) {
 static void mmlChunkRemove(mmListState *st, size_t k) {
     memmove(&st->chunks[k], &st->chunks[k + 1], sizeof(mmlChunk) * (st->nchunks - k - 1));
     st->nchunks--;
+    st->fen_ok = 0;
 }
 
 static void mmlChunkMakeExplicit(mmlChunk *ch) {
@@ -491,33 +496,55 @@ static void mmlChunkMakeExplicit(mmlChunk *ch) {
     ch->ids = zmalloc(sizeof(mmlId) * MML_CHUNK);
 }
 
+/* The index of the chunk positions: a Fenwick tree over the chunk counts. A change of the chunk array makes it invalid,
+ * and the next lookup builds it again. A change of the count of one chunk updates it (mmlFenAdd()). */
+static void mmlFenBuild(mmListState *st) {
+    size_t n = st->nchunks;
+    if (st->fen_cap < n + 1) {
+        st->fen_cap = (n + 1) * 2;
+        st->fen = zrealloc(st->fen, sizeof(size_t) * st->fen_cap);
+    }
+    st->fen[0] = 0;
+    for (size_t i = 1; i <= n; i++) st->fen[i] = st->chunks[i - 1].count;
+    for (size_t i = 1; i <= n; i++) {
+        size_t j = i + (i & (~i + 1));
+        if (j <= n) st->fen[j] += st->fen[i];
+    }
+    st->fen_ok = 1;
+}
+
+static void mmlFenAdd(mmListState *st, size_t k, long delta) {
+    if (!st->fen_ok) return;
+    for (size_t i = k + 1; i <= st->nchunks; i += i & (~i + 1)) st->fen[i] += delta;
+}
+
 /* The chunk that holds index idx, and the offset in it. idx == len gives the end of the last chunk. */
-static size_t mmlLocate(const mmListState *st, size_t idx, uint32_t *off) {
+static size_t mmlLocate(const mmListState *cst, size_t idx, uint32_t *off) {
+    mmListState *st = (mmListState *)cst;
     size_t n = st->nchunks;
     if (idx >= st->len) {
         *off = st->chunks[n - 1].count;
         return n - 1;
     }
-    if (idx < st->len / 2) {
-        size_t k = 0;
-        while (idx >= st->chunks[k].count) idx -= st->chunks[k++].count;
-        *off = (uint32_t)idx;
-        return k;
+    if (!st->fen_ok) mmlFenBuild(st);
+    size_t pos = 0, step = 1;
+    while (step * 2 <= n) step *= 2;
+    for (; step; step /= 2) {
+        if (pos + step <= n && st->fen[pos + step] <= idx) {
+            pos += step;
+            idx -= st->fen[pos];
+        }
     }
-    size_t rem = st->len - idx, k = n - 1;
-    while (rem > st->chunks[k].count) rem -= st->chunks[k--].count;
-    *off = (uint32_t)(st->chunks[k].count - rem);
-    return k;
+    *off = (uint32_t)idx;
+    return pos;
 }
 
-static size_t mmlChunkStart(const mmListState *st, size_t k) {
+static size_t mmlChunkStart(const mmListState *cst, size_t k) {
+    mmListState *st = (mmListState *)cst;
+    if (!st->fen_ok) mmlFenBuild(st);
     size_t sum = 0;
-    if (k < st->nchunks / 2) {
-        for (size_t j = 0; j < k; j++) sum += st->chunks[j].count;
-        return sum;
-    }
-    for (size_t j = k; j < st->nchunks; j++) sum += st->chunks[j].count;
-    return st->len - sum;
+    for (size_t i = k; i > 0; i -= i & (~i + 1)) sum += st->fen[i];
+    return sum;
 }
 
 static void mmlIdAt(const mmListState *st, size_t idx, mmlId *out) {
@@ -636,6 +663,7 @@ static void mmlInsertAt(mmListState *st, size_t idx, const mmlId *id) {
     memmove(&ch->ids[off + 1], &ch->ids[off], sizeof(mmlId) * (ch->count - off));
     ch->ids[off] = nid;
     ch->count++;
+    mmlFenAdd(st, k, 1);
 done:
     st->len++;
     mml.explicit_ids++;
@@ -668,6 +696,7 @@ static void mmlDeleteAt(mmListState *st, size_t idx) {
         ch->count--;
         mml.explicit_ids--;
     }
+    mmlFenAdd(st, k, -1);
     if (ch->count == 0) {
         if (!ch->base) zfree(ch->ids);
         mmlChunkRemove(st, k);
@@ -682,6 +711,7 @@ static void mmlStateClear(mmListState *st) {
     zfree(st->chunks);
     st->chunks = NULL;
     st->nchunks = st->cap = st->len = 0;
+    st->fen_ok = 0;
     if (st->has_bounds) {
         mmlIdFree(&st->lo);
         mmlIdFree(&st->hi);
@@ -706,6 +736,7 @@ static void mmlStateClear(mmListState *st) {
 static void mmlStateFree(mmListState *st) {
     if (st == NULL) return;
     mmlStateClear(st);
+    zfree(st->fen);
     zfree(st);
 }
 
@@ -1032,17 +1063,22 @@ static void mmlApplyIns(mmlApplyCtx *a, const mmlId *id, robj *value) {
     mmListState *st = a->st;
     mmlClock ic = mmlIdClock(id);
     if (mmlClockCmp(ic, st->base) <= 0) return;
-    sds k = mmlIdKey(id);
     size_t idx;
-    if ((st->tombs && dictFind(st->tombs, k)) || mmlFind(st, id, &idx)) {
-        sdsfree(k);
-        return;
+    if (mmlFind(st, id, &idx)) return;
+    sds k = NULL;
+    if (st->tombs && dictSize(st->tombs)) {
+        k = mmlIdKey(id);
+        if (dictFind(st->tombs, k)) {
+            sdsfree(k);
+            return;
+        }
     }
     robj *v = value;
     incrRefCount(v);
     mmlClock setc = {0, 0};
     int has_set = 0;
-    dictEntry *de = st->psets ? dictFind(st->psets, k) : NULL;
+    if (k == NULL && st->psets && dictSize(st->psets)) k = mmlIdKey(id);
+    dictEntry *de = k && st->psets ? dictFind(st->psets, k) : NULL;
     if (de) {
         mmlPendingSet *ps = dictGetVal(de);
         if (mmlClockCmp(ps->clock, ic) > 0) {
@@ -1059,7 +1095,7 @@ static void mmlApplyIns(mmlApplyCtx *a, const mmlId *id, robj *value) {
     mmlInsertAt(st, idx, id);
     if (has_set)
         mmlClockPut(&st->sets, k, setc, 0);
-    else
+    else if (k)
         sdsfree(k);
     a->changes++;
 }
@@ -1087,20 +1123,22 @@ static void mmlApplyDel(mmlApplyCtx *a, const mmlId *id, mmlClock dc) {
 static void mmlApplySet(mmlApplyCtx *a, const mmlId *id, mmlClock sc, robj *value) {
     mmListState *st = a->st;
     if (mmlClockCmp(sc, st->base) <= 0) return;
-    sds k = mmlIdKey(id);
     size_t idx;
     if (a->o && mmlFind(st, id, &idx)) {
-        mmlClock *cur = mmlClockGet(st->sets, k);
+        sds k = st->sets && dictSize(st->sets) ? mmlIdKey(id) : NULL;
+        mmlClock *cur = k ? mmlClockGet(st->sets, k) : NULL;
         mmlClock ref = cur ? *cur : mmlIdClock(id);
         if (mmlClockCmp(sc, ref) > 0) {
+            if (k == NULL) k = mmlIdKey(id);
             mmlObjSet(a->o, idx, value);
             mmlClockPut(&st->sets, k, sc, 0);
             a->changes++;
             return;
         }
-        sdsfree(k);
+        if (k) sdsfree(k);
         return;
     }
+    sds k = mmlIdKey(id);
     if ((st->tombs && dictFind(st->tombs, k)) || mmlClockCmp(mmlIdClock(id), st->base) <= 0) {
         sdsfree(k);
         return;
@@ -1136,6 +1174,7 @@ static void mmlApplyReset(mmlApplyCtx *a, mmlClock rc) {
         size_t nold = st->nchunks;
         st->chunks = NULL;
         st->nchunks = st->cap = 0;
+        st->fen_ok = 0;
         size_t oldlen = st->len;
         st->len = 0;
         listTypeIterator *li = listTypeInitIterator(a->o, 0, LIST_TAIL);
@@ -2144,11 +2183,16 @@ static mmListState *mmlDecode(const char *buf, size_t len) {
         st->len += count;
     }
     if (r.err || st->len != total) goto err;
-    for (size_t i = 1; i < st->len; i++) {
-        mmlId a, b;
-        mmlIdAt(st, i - 1, &a);
-        mmlIdAt(st, i, &b);
-        if (mmlIdCmp(&a, &b) >= 0) goto err;
+    mmlId prev = {0};
+    int have_prev = 0;
+    for (size_t k = 0; k < st->nchunks; k++) {
+        for (uint32_t off = 0; off < st->chunks[k].count; off++) {
+            mmlId cur;
+            mmlChunkId(st, &st->chunks[k], off, &cur);
+            if (have_prev && mmlIdCmp(&prev, &cur) >= 0) goto err;
+            prev = cur;
+            have_prev = 1;
+        }
     }
     if (mmlRKeyedClocks(&r, &st->tombs, 1) != C_OK || mmlRKeyedClocks(&r, &st->sets, 0) != C_OK) goto err;
     uint32_t npsets = (uint32_t)mmlGetN(&r, 4);
@@ -2337,8 +2381,9 @@ static void mmlNewerTombs(mmlOpBuilder *b, dict *d, mmlClock w, int psets) {
 }
 
 /* Add the operations that give the elements, set clocks, tombstones and pending sets of st that are newer than w to
- * another value of the key. IDs are written with explicit clocks. Return the number of elements. */
-static long mmlNewerOps(mmListState *st, robj *o, mmlClock w, mmlOpBuilder *b) {
+ * another value of the key. IDs are written with explicit clocks. An element that the target state has (target, NULL if
+ * unknown) gets no INS: the INS of a known ID changes nothing. Return the number of elements. */
+static long mmlNewerOps(mmListState *st, robj *o, mmlClock w, mmlOpBuilder *b, mmListState *target) {
     mmlClock none = {UINT64_MAX, 0};
     long ins = 0;
     if (o && st->len == listTypeLength(o)) {
@@ -2351,16 +2396,26 @@ static long mmlNewerOps(mmListState *st, robj *o, mmlClock w, mmlOpBuilder *b) {
                 mmlId id;
                 mmlChunkId(st, ch, off, &id);
                 if (ch->base || mmlClockCmp(mmlIdClock(&id), w) <= 0) continue;
+                size_t at;
+                int known = target && mmlFind(target, &id, &at);
+                mmlClock *sc = NULL;
+                if (st->sets && dictSize(st->sets)) {
+                    sds key = mmlIdKey(&id);
+                    sc = mmlClockGet(st->sets, key);
+                    sdsfree(key);
+                }
+                if (known && sc == NULL) continue;
                 robj *v = listTypeGet(&entry);
-                sds t = sdsempty();
-                mmlIdCatText(&t, &id, none, none);
-                ins++;
-                mmlOpPush(b, createStringObject("INS", 3));
-                mmlOpPush(b, createObject(OBJ_STRING, t));
-                mmlOpPush(b, v);
-                sds key = mmlIdKey(&id);
-                mmlClock *sc = mmlClockGet(st->sets, key);
-                sdsfree(key);
+                sds t;
+                if (!known) {
+                    t = sdsempty();
+                    mmlIdCatText(&t, &id, none, none);
+                    ins++;
+                    mmlOpPush(b, createStringObject("INS", 3));
+                    mmlOpPush(b, createObject(OBJ_STRING, t));
+                    incrRefCount(v);
+                    mmlOpPush(b, v);
+                }
                 if (sc) {
                     t = sdsempty();
                     mmlIdCatText(&t, &id, none, none);
@@ -2371,6 +2426,7 @@ static long mmlNewerOps(mmListState *st, robj *o, mmlClock w, mmlOpBuilder *b) {
                     incrRefCount(v);
                     mmlOpPush(b, v);
                 }
+                decrRefCount(v);
             }
         }
         listTypeReleaseIterator(li);
@@ -2395,7 +2451,7 @@ void *mmListSaveNewer(int dbid, robj *key, uint64_t ts, const char *tie_break) {
     incrRefCount(key);
     s->w = w;
     s->extra.op = w;
-    mmlNewerOps(st, o, w, &s->extra);
+    mmlNewerOps(st, o, w, &s->extra, NULL);
     return s;
 }
 
@@ -2461,7 +2517,7 @@ int mmListMerge(int dbid, robj *key, robj *peer_val, const char *peer_state, siz
     if (mmlClockCmp(ps->base, ls->base) > 0) {
         mmlOpBuilder keep = {0};
         keep.op = ps->base;
-        mmlNewerOps(ls, local, ps->base, &keep);
+        mmlNewerOps(ls, local, ps->base, &keep, ps);
         robj **argv;
         int argc;
         if (peer_val) {
@@ -2499,7 +2555,7 @@ int mmListMerge(int dbid, robj *key, robj *peer_val, const char *peer_state, siz
     } else {
         mmlOpBuilder b;
         mmlOpInit(&b, key, ls->base, ls->base);
-        mmlNewerOps(ps, peer_val, ls->base, &b);
+        mmlNewerOps(ps, peer_val, ls->base, &b, ls);
         mmlExecOps(dbid, &b);
         changed = mml.changes != changes;
     }
