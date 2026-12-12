@@ -2525,6 +2525,7 @@ struct valkeyServer {
     unsigned long long mm_divergence_repairs;                    /* Repair syncs that this node asked for after a divergence. */
     int mm_own_replid;                                           /* 1 if server.replid is the own ID of this node (MM): no other node has this history. */
     unsigned long long mm_merge_changes_last;                    /* Changes that the last full sync with merge made to the local data. */
+    long long mm_merge_last_ms;                                  /* Time of the merge step of the last full sync with merge. */
     unsigned long long mm_merge_replid_changes;                  /* Merges with changes: each one gave this node a new replication ID. */
     int mm_loaded_shutdown_save;                                 /* 1 if the RDB loaded at startup was the last save before a shutdown of this node. */
     int mm_restart_repair;                                       /* Repair after a restart that can have lost queued frames: 0 none, 1 merge from each upstream, 2 the upstreams merge from this node. */

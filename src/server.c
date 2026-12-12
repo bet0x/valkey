@@ -7352,6 +7352,7 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 "rreplay_stale_relayed:%llu\r\n", server.rreplay_stale_relayed,
                 "mm_own_replid:%d\r\n", server.mm_own_replid,
                 "mm_merge_changes_last:%llu\r\n", server.mm_merge_changes_last,
+                "mm_merge_last_ms:%lld\r\n", server.mm_merge_last_ms,
                 "mm_merge_replid_changes:%llu\r\n", server.mm_merge_replid_changes,
                 "mvcc_rdb_clock_max_entries:%lld\r\n", server.mvcc_rdb_clock_max_entries,
                 "mvcc_rdb_clock_entries_dropped_last_save:%llu\r\n", server.mvcc_rdb_clock_entries_dropped_last_save,

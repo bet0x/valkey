@@ -24,7 +24,10 @@
 #define MML_DIGIT_MAX (UINT64_MAX - 1)
 #define MML_CHUNK 128
 #define MML_MERGE_BATCH 1024
+#define MML_BATCH_CHUNKS 32
 #define MML_DEL_RUN 16
+#define MML_INS_RUN 16
+#define MML_WALK_MAX 512
 #define MML_ENC_VERSION 1
 
 typedef struct mmlClock {
@@ -1129,16 +1132,26 @@ static int mmlSizeCmp(const void *a, const void *b) {
     return x < y ? -1 : (x > y);
 }
 
-/* Remove the elements at the n sorted indexes idx (no duplicates) from the list o: ranges from the end, so the indexes
- * stay valid. */
+/* Remove the elements at the n sorted indexes idx (no duplicates) from the list o. The iterator walks over a gap of at
+ * most MML_WALK_MAX elements to the next index, and starts again at a larger gap: a walk costs one step for each
+ * element, a new start one step for each node of the list before the index. */
 static void mmlObjDeleteSorted(robj *o, const size_t *idx, size_t n) {
     if (n == 0) return;
-    for (size_t e = n; e > 0;) {
-        size_t s0 = e - 1;
-        while (s0 > 0 && idx[s0 - 1] + 1 == idx[s0]) s0--;
-        listTypeDelRange(o, (long)idx[s0], (long)(e - s0));
-        e = s0;
+    listTypeIterator *li = NULL;
+    listTypeEntry entry;
+    size_t pos = 0;
+    for (size_t d = 0; d < n; d++) {
+        if (li == NULL || idx[d] - pos > MML_WALK_MAX) {
+            if (li) listTypeReleaseIterator(li);
+            li = listTypeInitIterator(o, (long)(idx[d] - d), LIST_TAIL);
+            pos = idx[d];
+        }
+        for (; pos < idx[d]; pos++) serverAssert(listTypeNext(li, &entry));
+        serverAssert(listTypeNext(li, &entry));
+        listTypeDelete(li, &entry);
+        pos++;
     }
+    listTypeReleaseIterator(li);
     listTypeTryConversion(o, LIST_CONV_SHRINKING, NULL, NULL);
 }
 
@@ -1151,6 +1164,11 @@ static void mmlSeqDeleteSorted(mmListState *st, const size_t *idx, size_t n) {
     for (size_t k = 0; k < st->nchunks; k++) {
         mmlChunk *ch = &st->chunks[k];
         uint32_t count = ch->count;
+        if (d >= n || idx[d] >= pos + count) {
+            nc[nn++] = *ch;
+            pos += count;
+            continue;
+        }
         if (ch->base) {
             uint32_t start = 0;
             while (d < n && idx[d] < pos + count) {
@@ -1238,6 +1256,157 @@ static void mmlApplyDelRun(mmlApplyCtx *a, robj **argv, int argc, int from, int 
         a->changes += u;
     }
     zfree(idx);
+}
+
+typedef struct mmlBulkIns {
+    size_t gap;
+    mmlId id;
+    robj *value;
+    sds key;
+    mmlClock setc;
+    int has_set;
+    size_t ord;
+} mmlBulkIns;
+
+static int mmlBulkInsCmp(const void *a, const void *b) {
+    const mmlBulkIns *x = a, *y = b;
+    if (x->gap != y->gap) return x->gap < y->gap ? -1 : 1;
+    int c = mmlIdCmp(&x->id, &y->id);
+    if (c) return c;
+    return x->ord < y->ord ? -1 : (x->ord > y->ord);
+}
+
+/* Add id at the end of the new chunk array nc of mmlSeqInsertSorted(): to the last chunk if this pass made it and it has
+ * room, else to a new explicit chunk. */
+static void mmlEmitId(mmlChunk *nc, size_t *nn, size_t *fresh, mmlId id) {
+    if (*fresh != *nn - 1 || *nn == 0 || nc[*fresh].count == MML_CHUNK) {
+        mmlChunkMakeExplicit(&nc[*nn]);
+        *fresh = *nn;
+        (*nn)++;
+    }
+    nc[*fresh].ids[nc[*fresh].count++] = id;
+}
+
+/* Add the n new IDs of it (sorted by gap, then by ID; it[i].gap is the index of the element that the ID goes before) to
+ * the sequence of st in one pass over the chunks. A chunk without a new ID is kept as it is. The IDs move to the
+ * sequence. */
+static void mmlSeqInsertSorted(mmListState *st, mmlBulkIns *it, size_t n) {
+    if (n == 0) return;
+    mmlChunk *nc = zmalloc(sizeof(mmlChunk) * (st->nchunks + 2 * n + 2));
+    size_t nn = 0, pos = 0, d = 0, fresh = SIZE_MAX;
+    for (size_t k = 0; k < st->nchunks; k++) {
+        mmlChunk *ch = &st->chunks[k];
+        uint32_t count = ch->count;
+        if (d >= n || it[d].gap >= pos + count) {
+            nc[nn++] = *ch;
+            pos += count;
+            continue;
+        }
+        if (ch->base) {
+            uint32_t start = 0;
+            while (d < n && it[d].gap < pos + count) {
+                uint32_t off = (uint32_t)(it[d].gap - pos);
+                if (off > start) nc[nn++] = (mmlChunk){off - start, 1, ch->first + start, NULL};
+                start = off;
+                while (d < n && it[d].gap == pos + off) mmlEmitId(nc, &nn, &fresh, it[d++].id);
+            }
+            if (start < count) nc[nn++] = (mmlChunk){count - start, 1, ch->first + start, NULL};
+        } else {
+            for (uint32_t i = 0; i < count; i++) {
+                while (d < n && it[d].gap == pos + i) mmlEmitId(nc, &nn, &fresh, it[d++].id);
+                mmlEmitId(nc, &nn, &fresh, ch->ids[i]);
+            }
+            zfree(ch->ids);
+        }
+        pos += count;
+    }
+    while (d < n) mmlEmitId(nc, &nn, &fresh, it[d++].id);
+    zfree(st->chunks);
+    st->chunks = nc;
+    st->nchunks = nn;
+    st->cap = st->nchunks + 2 * n + 2;
+    st->len += n;
+    mml.explicit_ids += n;
+    st->fen_ok = 0;
+}
+
+/* Apply the INS operations argv[from] to argv[to - 1] of a LISTOP as mmlApplyIns() does, but add the elements in one
+ * step: the lookups do not change the sequence, so its index stays valid. One insert at a time splits chunks and makes
+ * each next lookup build the index again. */
+static void mmlApplyInsRun(mmlApplyCtx *a, robj **argv, int argc, int from, int to, mmlClock op, mmlClock base) {
+    mmListState *st = a->st;
+    size_t n = 0, cap = 0;
+    mmlBulkIns *it = NULL;
+    for (int j = from; j < to;) {
+        int nargs = mmlOpArgs(argv, argc, j);
+        mmlId id;
+        mmlIdParse(objectGetVal(argv[j + 1]), sdslen(objectGetVal(argv[j + 1])), op, base, &id);
+        size_t gap;
+        sds k = NULL;
+        int skip = mmlClockCmp(mmlIdClock(&id), st->base) <= 0 || mmlFind(st, &id, &gap);
+        if (!skip && st->tombs && dictSize(st->tombs)) {
+            k = mmlIdKey(&id);
+            skip = dictFind(st->tombs, k) != NULL;
+        }
+        if (skip) {
+            sdsfree(k);
+            mmlIdFree(&id);
+        } else {
+            if (n == cap) {
+                cap = cap ? cap * 2 : 64;
+                it = zrealloc(it, sizeof(mmlBulkIns) * cap);
+            }
+            incrRefCount(argv[j + 2]);
+            it[n] = (mmlBulkIns){gap, id, argv[j + 2], k, {0, 0}, 0, n};
+            n++;
+        }
+        j += nargs;
+    }
+    if (n == 0) {
+        zfree(it);
+        return;
+    }
+    qsort(it, n, sizeof(mmlBulkIns), mmlBulkInsCmp);
+    size_t u = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (u && it[u - 1].gap == it[i].gap && mmlIdCmp(&it[u - 1].id, &it[i].id) == 0) {
+            mmlIdFree(&it[i].id);
+            decrRefCount(it[i].value);
+            sdsfree(it[i].key);
+            continue;
+        }
+        it[u++] = it[i];
+    }
+    for (size_t i = 0; i < u; i++) {
+        if (!st->psets || dictSize(st->psets) == 0) break;
+        if (it[i].key == NULL) it[i].key = mmlIdKey(&it[i].id);
+        dictEntry *de = dictFind(st->psets, it[i].key);
+        if (de == NULL) continue;
+        mmlPendingSet *ps = dictGetVal(de);
+        if (mmlClockCmp(ps->clock, mmlIdClock(&it[i].id)) > 0) {
+            decrRefCount(it[i].value);
+            it[i].value = ps->value;
+            incrRefCount(it[i].value);
+            it[i].setc = ps->clock;
+            it[i].has_set = 1;
+        }
+        dictDelete(st->psets, it[i].key);
+    }
+    robj *o = mmlEnsureList(a);
+    for (size_t i = 0; i < u; i++) {
+        mmlObjInsert(o, it[i].gap + i, it[i].value);
+        decrRefCount(it[i].value);
+        mmlBoundsAdd(st, &it[i].id);
+    }
+    for (size_t i = 0; i < u; i++) {
+        if (it[i].has_set)
+            mmlClockPut(&st->sets, it[i].key, it[i].setc, 0);
+        else
+            sdsfree(it[i].key);
+    }
+    mmlSeqInsertSorted(st, it, u);
+    a->changes += u;
+    zfree(it);
 }
 
 static void mmlApplySet(mmlApplyCtx *a, const mmlId *id, mmlClock sc, robj *value) {
@@ -1480,6 +1649,18 @@ void listopCommand(client *c) {
                 mmlApplyReset(&a, (mmlClock){ts, mmlOrigin(objectGetVal(c->argv[j + 2]), sdslen(objectGetVal(c->argv[j + 2])))});
             j += n;
             continue;
+        }
+        if (!strcasecmp(name, "INS")) {
+            int end = j, run = 0;
+            while (end < c->argc && !strcasecmp(objectGetVal(c->argv[end]), "INS")) {
+                end += mmlOpArgs(c->argv, c->argc, end);
+                run++;
+            }
+            if (run >= MML_INS_RUN) {
+                mmlApplyInsRun(&a, c->argv, c->argc, j, end, op, base);
+                j = end;
+                continue;
+            }
         }
         if (!strcasecmp(name, "DEL") || !strcasecmp(name, "TDEL")) {
             int end = j, run = 0;
@@ -2477,10 +2658,11 @@ static void mmlExecOps(int dbid, mmlOpBuilder *b) {
     b->argc = b->cap = 0;
 }
 
-/* Run the operations of b as LISTOP commands of at most MML_MERGE_BATCH operations each, with the clocks of b. All
- * operations carry their IDs and clocks, so the result is the same as one LISTOP: the INS come before the tombstones, so
- * a batch empties the list only if the full LISTOP empties it. Between two batches a merge processes events
- * (replicationMMMergeYield()). */
+/* Run the operations of b as LISTOP commands with the clocks of b. All operations carry their IDs and clocks, so the
+ * result is the same as one LISTOP: the INS come before the tombstones, so a batch empties the list only if the full
+ * LISTOP empties it. Between two batches a merge processes events (replicationMMMergeYield()). A batch has
+ * MML_MERGE_BATCH operations, or one operation for each MML_BATCH_CHUNKS chunks of the list if that is more: a batch
+ * builds the index of the chunks again, so the cost of the index for each operation stays constant. */
 static void mmlExecOpsBatched(int dbid, mmlOpBuilder *b) {
     if (b->argc <= 6) {
         mmlExecOps(dbid, b);
@@ -2489,7 +2671,10 @@ static void mmlExecOpsBatched(int dbid, mmlOpBuilder *b) {
     int j = 6;
     while (j < b->argc) {
         int start = j, nops = 0;
-        while (j < b->argc && nops < MML_MERGE_BATCH) {
+        mmListState *st = mmlStateGet(dbid, b->argv[1], 0, NULL);
+        size_t limit = st ? st->nchunks / MML_BATCH_CHUNKS : 0;
+        if (limit < MML_MERGE_BATCH) limit = MML_MERGE_BATCH;
+        while (j < b->argc && (size_t)nops < limit) {
             int n = mmlOpArgs(b->argv, b->argc, j);
             serverAssert(n > 0);
             j += n;
@@ -2558,30 +2743,51 @@ static int mmlCursorHas(const mmListState *st, mmlCursor *cur, const mmlId *id) 
     return 0;
 }
 
+typedef struct mmlTombOp {
+    mmlId id;
+    mmlClock clock;
+    robj *value;
+} mmlTombOp;
+
+static int mmlTombOpCmp(const void *a, const void *b) {
+    return mmlIdCmp(&((const mmlTombOp *)a)->id, &((const mmlTombOp *)b)->id);
+}
+
+/* Add TDEL (or TSET for pending sets) for each entry of d that is newer than w, in ID order: the deletes of one LISTOP
+ * batch are then near each other in the list (mmlObjDeleteSorted()). */
 static void mmlNewerTombs(mmlOpBuilder *b, dict *d, mmlClock w, int psets) {
-    if (d == NULL) return;
+    if (d == NULL || dictSize(d) == 0) return;
+    mmlTombOp *ops = zmalloc(sizeof(mmlTombOp) * dictSize(d));
+    size_t n = 0;
     dictIterator *di = dictGetIterator(d);
     dictEntry *de;
     while ((de = dictNext(di)) != NULL) {
         replicationMMMergeYield(1);
         mmlClock c = psets ? ((mmlPendingSet *)dictGetVal(de))->clock : *(mmlClock *)dictGetVal(de);
         if (mmlClockCmp(c, w) <= 0) continue;
-        mmlId id;
-        mmlIdFromKey(dictGetKey(de), &id);
+        mmlIdFromKey(dictGetKey(de), &ops[n].id);
+        ops[n].clock = c;
+        ops[n].value = psets ? ((mmlPendingSet *)dictGetVal(de))->value : NULL;
+        n++;
+    }
+    dictReleaseIterator(di);
+    qsort(ops, n, sizeof(mmlTombOp), mmlTombOpCmp);
+    for (size_t i = 0; i < n; i++) {
+        replicationMMMergeYield(1);
+        mmlClock c = ops[i].clock;
         mmlOpPush(b, createStringObject(psets ? "TSET" : "TDEL", 4));
         sds t = sdsempty();
-        mmlIdCatText(&t, &id, (mmlClock){UINT64_MAX, 0}, (mmlClock){UINT64_MAX, 0});
+        mmlIdCatText(&t, &ops[i].id, (mmlClock){UINT64_MAX, 0}, (mmlClock){UINT64_MAX, 0});
         mmlOpPush(b, createObject(OBJ_STRING, t));
         mmlOpPush(b, createStringObjectFromLongLong((long long)c.ts));
         mmlOpPush(b, createStringObject(mml.origins[c.origin], sdslen(mml.origins[c.origin])));
         if (psets) {
-            robj *v = ((mmlPendingSet *)dictGetVal(de))->value;
-            incrRefCount(v);
-            mmlOpPush(b, v);
+            incrRefCount(ops[i].value);
+            mmlOpPush(b, ops[i].value);
         }
-        mmlIdFree(&id);
+        mmlIdFree(&ops[i].id);
     }
-    dictReleaseIterator(di);
+    zfree(ops);
 }
 
 /* Add the operations that give the elements, set clocks, tombstones and pending sets of st that are newer than w to

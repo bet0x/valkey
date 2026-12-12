@@ -649,6 +649,11 @@ start_server {overrides {save {}}} {
         $A del mml:bigm
     }
 
+    proc mml_listop_calls {r} {
+        if {[regexp {cmdstat_listop:calls=(\d+),} [$r info commandstats] -> calls]} {return $calls}
+        return 0
+    }
+
     test {MM lists: the delete of many elements with base IDs takes linear time, local and at a merge} {
         set n 400000
         set batch {}
@@ -675,6 +680,7 @@ start_server {overrides {save {}}} {
         set lrem_ms [expr {[clock milliseconds] - $start}]
         $B rpush mml:del b1
         $A debug change-repl-id
+        set calls [mml_listop_calls $B]
         set start [clock milliseconds]
         $B replicaof add $A_host $A_port
         wait_for_condition 600 50 {
@@ -683,6 +689,7 @@ start_server {overrides {save {}}} {
             fail "B did not merge the deletes: [$B llen mml:del]"
         }
         set merge_ms [expr {[clock milliseconds] - $start}]
+        set calls [expr {[mml_listop_calls $B] - $calls}]
         $A replicaof add $B_host $B_port
         wait_for_condition 600 50 {
             [status $A master_link_status] eq {up} && [$A llen mml:del] == $n / 2 + 1 && [$A debug digest-value mml:del] eq [$B debug digest-value mml:del]
@@ -691,11 +698,126 @@ start_server {overrides {save {}}} {
         }
         assert_equal 0 [$B lrem mml:del 0 x]
         assert_equal 0 [status $B mm_list_resyncs]
+        assert_lessthan $calls 150
         if {!$::valgrind} {
             assert_lessthan $lrem_ms 2000
             assert_lessthan $merge_ms 5000
         }
         $A del mml:del
+    }
+
+    test {MM lists: a merge of many inserts between elements with base IDs takes linear time} {
+        set n 100000
+        $A del mml:ins
+        wait_for_condition 100 50 {
+            [$B exists mml:ins] == 0
+        } else {
+            fail "the delete did not replicate"
+        }
+        $A replicaof no one
+        $B replicaof no one
+        set c [valkey_deferring_client 0]
+        for {set i 0} {$i < $n / 10000} {incr i} { $c rpush mml:tmp {*}[lrepeat 10000 b] }
+        for {set i 0} {$i < $n / 10000} {incr i} { $c read }
+        $c close
+        set payload [$B dump mml:tmp]
+        $B del mml:tmp
+        set ids [status $B mm_list_ids]
+        $B restore mml:ins 0 $payload
+        assert_lessthan [expr {[status $B mm_list_ids] - $ids}] 1000
+        set c [valkey_deferring_client -1]
+        for {set i 0} {$i < $n / 10000} {incr i} { $c rpush mml:ins {*}[lrepeat 10000 a] }
+        for {set i 0} {$i < $n / 10000} {incr i} { $c read }
+        $c close
+        $A debug change-repl-id
+        $B replicaof add $A_host $A_port
+        wait_for_condition 600 50 {
+            [status $B master_link_status] eq {up} && ![catch {$B llen mml:ins} len] && $len == 2 * $n
+        } else {
+            fail "B did not merge the inserts of A: [$B llen mml:ins]"
+        }
+        assert_equal {b a b a} [$B lrange mml:ins 0 3]
+        assert_equal {b a} [$B lrange mml:ins -2 -1]
+        $A replicaof add $B_host $B_port
+        wait_for_condition 600 50 {
+            [status $A master_link_status] eq {up} && [$A llen mml:ins] == 2 * $n && [$A debug digest-value mml:ins] eq [$B debug digest-value mml:ins]
+        } else {
+            fail "the list differs after the merge"
+        }
+        assert_equal 0 [status $B mm_list_resyncs]
+        if {!$::valgrind} {
+            assert_lessthan [status $B mm_merge_last_ms] 3000
+        }
+        $A del mml:ins
+    }
+
+    test {MM lists: a merge of sparse deletes takes linear time with small list nodes} {
+        set n 600000
+        set batch {}
+        for {set i 0} {$i < 10000} {incr i} { lappend batch [expr {$i % 50 == 0 ? "x" : "y"}] }
+        foreach r [list $A $B] { $r config set list-max-listpack-size 1 }
+        $A del mml:del
+        set c [valkey_deferring_client -1]
+        for {set i 0} {$i < $n / 10000} {incr i} { $c rpush mml:del {*}$batch }
+        for {set i 0} {$i < $n / 10000} {incr i} { $c read }
+        $c close
+        wait_for_condition 600 100 {
+            [$B llen mml:del] == $n
+        } else {
+            fail "the list did not replicate: [$B llen mml:del]"
+        }
+        $A replicaof no one
+        $B replicaof no one
+        assert_equal [expr {$n / 50}] [$A lrem mml:del 0 x]
+        $B rpush mml:del b1
+        $A debug change-repl-id
+        $B replicaof add $A_host $A_port
+        wait_for_condition 600 50 {
+            [status $B master_link_status] eq {up} && ![catch {$B llen mml:del} len] && $len == $n - $n / 50 + 1
+        } else {
+            fail "B did not merge the deletes: [$B llen mml:del]"
+        }
+        set merge_ms [status $B mm_merge_last_ms]
+        $A replicaof add $B_host $B_port
+        wait_for_condition 600 50 {
+            [status $A master_link_status] eq {up} && [$A llen mml:del] == $n - $n / 50 + 1 && [$A debug digest-value mml:del] eq [$B debug digest-value mml:del]
+        } else {
+            fail "the list differs after the merge"
+        }
+        assert_equal 0 [$B lrem mml:del 0 x]
+        assert_equal 0 [status $B mm_list_resyncs]
+        foreach r [list $A $B] { $r config set list-max-listpack-size -2 }
+        if {!$::valgrind} {
+            assert_lessthan $merge_ms 350
+        }
+        $A del mml:del
+    }
+
+    test {MM lists: a trim at both ends of a long list takes the time of the removed elements on a peer} {
+        set n 1000000
+        $A del mml:trim
+        set c [valkey_deferring_client -1]
+        for {set i 0} {$i < $n / 10000} {incr i} { $c rpush mml:trim {*}[lrepeat 10000 v] }
+        for {set i 0} {$i < $n / 10000} {incr i} { $c read }
+        $c close
+        wait_for_condition 600 100 {
+            [$B llen mml:trim] == $n
+        } else {
+            fail "the list did not replicate: [$B llen mml:trim]"
+        }
+        set usec [mml_listop_usec $B]
+        for {set i 0} {$i < 50} {incr i} { $A ltrim mml:trim 20 -21 }
+        wait_for_condition 600 50 {
+            [$B llen mml:trim] == $n - 2000
+        } else {
+            fail "the trims did not replicate: [$B llen mml:trim]"
+        }
+        set usec [expr {[mml_listop_usec $B] - $usec}]
+        assert_equal [$A debug digest-value mml:trim] [$B debug digest-value mml:trim]
+        if {!$::valgrind} {
+            assert_lessthan $usec 50000
+        }
+        $A del mml:trim
     }
 }
 }

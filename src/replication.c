@@ -4325,8 +4325,9 @@ void replicationMMMergeYield(unsigned long steps) {
 }
 
 /* Merge the MVCC state and the processed replay ids of a peer RDB into the local state. The merge does not mark keys
- * for the AOF: a merge with changes rewrites the AOF. */
+ * for the AOF: a merge with changes rewrites the AOF. The time of the merge goes to mm_merge_last_ms. */
 void replicationMergeRdbMVCCState(const rdbSaveInfo *rsi) {
+    monotime start = getMonotonicUs();
     server.mm_merging++;
     mmYieldRegionStart();
     mvcc_aof_paused++;
@@ -4336,6 +4337,7 @@ void replicationMergeRdbMVCCState(const rdbSaveInfo *rsi) {
     mvccDigestRecompute();
     mvcc_aof_paused--;
     server.mm_merging--;
+    server.mm_merge_last_ms = (long long)((getMonotonicUs() - start) / 1000);
     mmYieldRegionEnd();
 }
 
