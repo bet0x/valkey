@@ -3772,6 +3772,7 @@ int serverOpArrayAppend(serverOpArray *oa, int dbid, robj **argv, int argc, int 
     op->argc = argc;
     op->target = target;
     op->slot = slot;
+    op->mm_ts = 0;
     oa->numops++;
     return oa->numops;
 }
@@ -4069,6 +4070,9 @@ static void propagateToBgIteration(int dbid, int argc, robj **argv, int target) 
  *
  * While the payload of an RREPLAY frame executes, nothing goes to the replicas: the frame itself goes there. */
 void alsoPropagate(int dbid, robj **argv, int argc, int target, int slot) {
+    if (server.active_replica && server.multi_master && dbid >= 0 && (target & PROPAGATE_REPL) &&
+        mmListNativePropagate(dbid, argv, argc, target, slot))
+        return;
     propagateToBgIteration(dbid, argc, argv, target);
 
     robj **argvcopy;
@@ -4104,6 +4108,12 @@ void alsoPropagate(int dbid, robj **argv, int argc, int target, int slot) {
         incrRefCount(argv[j]);
     }
     serverOpArrayAppend(&server.also_propagate, dbid, argvcopy, argc, target, slot);
+    if (server.active_replica && server.multi_master && dbid >= 0 && shouldForwardToPrimaryViaRReplay(target)) {
+        uint64_t ts = server.mm_op_ts ? server.mm_op_ts : replicationMMNextLocalClock();
+        server.also_propagate.ops[server.also_propagate.numops - 1].mm_ts = ts;
+        mmListAlsoPropagated(ts);
+    }
+    server.mm_op_ts = 0;
 }
 
 /* It is possible to call the function forceCommandPropagation() inside a
@@ -4186,7 +4196,9 @@ static void propagatePendingCommands(void) {
     for (j = 0; j < server.also_propagate.numops; j++) {
         rop = &server.also_propagate.ops[j];
         serverAssert(rop->target);
+        server.mm_feed_ts = rop->mm_ts;
         propagateNow(rop->dbid, rop->argv, rop->argc, rop->target, rop->slot);
+        server.mm_feed_ts = 0;
     }
 
     if (rreplay_batch) replicationRReplayBatchEnd();
@@ -4233,6 +4245,7 @@ static inline int hasPostExecutionUnitPendingWork(void) {
  * after the entire chain finished. */
 void postExecutionUnitOperations(void) {
     if (server.execution_nesting) return;
+    if (server.mm_list_tracking) mmListUnitEnd();
 
     /* Combined pending-work gate: in the overwhelming majority of calls
      * (e.g. after a plain read-only command like GET) none of the three
@@ -4407,7 +4420,12 @@ void call(client *c, int flags) {
         }
     }
 
+    mmListCall mm_list_call;
+    int mm_list = server.active_replica && server.multi_master && mmListBeforeCall(c, &mm_list_call);
+
     c->cmd->proc(c);
+
+    if (mm_list) mmListAfterCall(c, &mm_list_call);
 
     if (c->flag.argv_borrowed && server.enable_debug_assert) {
         robj **argv = c->original_argv ? c->original_argv : c->argv;
@@ -4554,8 +4572,14 @@ void call(client *c, int flags) {
 
         /* Call alsoPropagate() only if at least one of AOF / replication
          * propagation is needed. */
-        if (propagate_flags != PROPAGATE_NONE) alsoPropagate(c->db->id, c->argv, c->argc, propagate_flags, c->slot);
+        if (propagate_flags != PROPAGATE_NONE) {
+            if (mm_list)
+                mmListPropagate(&mm_list_call, propagate_flags, c->slot);
+            else
+                alsoPropagate(c->db->id, c->argv, c->argc, propagate_flags, c->slot);
+        }
     }
+    if (mm_list) mmListCallRelease(&mm_list_call);
 
     /* Restore the old replication flags, since call() can be executed
      * recursively. */
@@ -7328,6 +7352,7 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 "mvcc_rdb_clock_entries_dropped_last_save:%llu\r\n", server.mvcc_rdb_clock_entries_dropped_last_save,
                 "rreplay_dedupe_entries:%lu\r\n", server.rreplay_seen ? dictSize(server.rreplay_seen) : 0));
         info = replicationMMOriginProgressInfo(info);
+        info = mmListInfo(info);
         info = replicationMMLinkStateInfo(info);
         info = replicationMMCoverInfo(info);
         info = replicationMMClusterInfo(info);

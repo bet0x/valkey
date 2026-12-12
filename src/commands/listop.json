@@ -1,0 +1,78 @@
+{
+    "LISTOP": {
+        "summary": "Applies multi-master list operations to a key. Only the AOF load, an atomic slot migration and the primary link run it.",
+        "complexity": "O(N*log(M)) where N is the number of operations and M the number of list elements.",
+        "group": "list",
+        "since": "255.255.255",
+        "arity": -6,
+        "function": "listopCommand",
+        "doc_flags": [
+            "SYSCMD"
+        ],
+        "command_flags": [
+            "WRITE",
+            "DENYOOM",
+            "NOSCRIPT",
+            "STALE"
+        ],
+        "acl_categories": [
+            "DANGEROUS",
+            "LIST",
+            "SLOW",
+            "WRITE"
+        ],
+        "key_specs": [
+            {
+                "flags": [
+                    "RW",
+                    "ACCESS",
+                    "INSERT",
+                    "DELETE"
+                ],
+                "begin_search": {
+                    "index": {
+                        "pos": 1
+                    }
+                },
+                "find_keys": {
+                    "range": {
+                        "lastkey": 0,
+                        "step": 1,
+                        "limit": 0
+                    }
+                }
+            }
+        ],
+        "reply_schema": {
+            "const": "OK"
+        },
+        "arguments": [
+            {
+                "name": "key",
+                "type": "key",
+                "key_spec_index": 0
+            },
+            {
+                "name": "op-ts",
+                "type": "integer"
+            },
+            {
+                "name": "op-origin",
+                "type": "string"
+            },
+            {
+                "name": "base-ts",
+                "type": "integer"
+            },
+            {
+                "name": "base-origin",
+                "type": "string"
+            },
+            {
+                "name": "operation",
+                "type": "string",
+                "multiple": true
+            }
+        ]
+    }
+}

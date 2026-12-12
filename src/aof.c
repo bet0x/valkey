@@ -3055,6 +3055,7 @@ int loadAppendOnlyFiles(aofManifest *am) {
         }
     }
 
+    if (server.mm_list_tracking) mmListLoadDone();
     server.aof_current_size = total_size;
     /* Ideally, the aof_rewrite_base_size variable should hold the size of the
      * AOF when the last rewrite ended, this should include the size of the

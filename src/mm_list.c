@@ -1,0 +1,2602 @@
+/*
+ * Copyright (c) Valkey Contributors
+ * All rights reserved.
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
+/* Multi-master lists as a sequence CRDT (spec 012).
+ *
+ * Each list element has an ID. The order of the list is the order of the IDs. An ID is a list of levels
+ * (digit, ts, origin), compared level by level; a shorter ID is smaller at the end of the common levels.
+ * ts and origin are the clock and the origin of the write that made the element, so each ID is unique.
+ * The elements of a write of the full key (RESTORE, SORT STORE, RENAME and so on) have base IDs: one level
+ * (MML_BASE + i x MML_STEP) with the base clock of the key, the clock of that write.
+ *
+ * A local list write on a multi-master node goes to the AOF, the replicas and the peers as LISTOP, with the IDs
+ * of the elements that it inserts, removes or sets. LISTOP gives the same result in each order. */
+
+#include "server.h"
+#include "cluster.h"
+#include "mm_list.h"
+
+#define MML_STEP (1ULL << 20)
+#define MML_BASE (1ULL << 62)
+#define MML_DIGIT_MAX (UINT64_MAX - 1)
+#define MML_CHUNK 128
+#define MML_ENC_VERSION 1
+
+typedef struct mmlClock {
+    uint64_t ts;
+    uint32_t origin;
+} mmlClock;
+
+typedef struct mmlLevel {
+    uint64_t digit;
+    uint64_t ts;
+    uint32_t origin;
+} mmlLevel;
+
+typedef struct mmlId {
+    uint64_t digit;
+    uint64_t ts;
+    uint32_t origin;
+    uint32_t depth;
+    mmlLevel *more;
+} mmlId;
+
+typedef struct mmlChunk {
+    uint32_t count;
+    uint32_t base;
+    uint64_t first;
+    mmlId *ids;
+} mmlChunk;
+
+typedef struct mmlPendingSet {
+    mmlClock clock;
+    robj *value;
+} mmlPendingSet;
+
+typedef struct mmListState {
+    mmlChunk *chunks;
+    size_t nchunks;
+    size_t cap;
+    size_t len;
+    mmlClock base;
+    int pending;
+    int native;
+    uint64_t floor;
+    int has_bounds;
+    mmlId lo;
+    mmlId hi;
+    dict *tombs;
+    dict *sets;
+    dict *psets;
+    unsigned long long gen;
+} mmListState;
+
+enum {
+    MML_KIND_PUSH = 1,
+    MML_KIND_POP,
+    MML_KIND_MOVE,
+    MML_KIND_INSERT,
+    MML_KIND_SET,
+    MML_KIND_REM,
+    MML_KIND_TRIM,
+    MML_KIND_OTHER,
+};
+
+static struct {
+    dict *states;
+    dict *pending;
+    sds *origins;
+    uint32_t norigins;
+    dict *origin_index;
+    int applying;
+    unsigned long long gen;
+    unsigned long long explicit_ids;
+    unsigned long long tombstones;
+    unsigned long long fallbacks;
+    unsigned long long resyncs;
+    unsigned long long changes;
+    unsigned long long gc_removed;
+    unsigned long gc_cursor;
+    int gc_cycle_removed;
+    int propagating;
+} mml;
+
+
+/* ---------------------------------------------------------------------------------------------------------------- */
+
+static void mmlSdsKeyEntryFree(void *entry) {
+    dictEntry *de = entry;
+    sdsfree(dictGetKey(de));
+    zfree(de);
+}
+
+static void mmlClockEntryFree(void *entry) {
+    dictEntry *de = entry;
+    sdsfree(dictGetKey(de));
+    zfree(dictGetVal(de));
+    zfree(de);
+}
+
+static void mmlPendingSetEntryFree(void *entry) {
+    dictEntry *de = entry;
+    mmlPendingSet *ps = dictGetVal(de);
+    sdsfree(dictGetKey(de));
+    if (ps) {
+        decrRefCount(ps->value);
+        zfree(ps);
+    }
+    zfree(de);
+}
+
+static void mmlStateFree(mmListState *st);
+
+static void mmlStateEntryFree(void *entry) {
+    dictEntry *de = entry;
+    sdsfree(dictGetKey(de));
+    mmlStateFree(dictGetVal(de));
+    zfree(de);
+}
+
+static dictType mmlSdsSetType = {
+    .entryGetKey = dictEntryGetKey,
+    .hashFunction = dictSdsHash,
+    .keyCompare = dictSdsKeyCompare,
+    .entryDestructor = mmlSdsKeyEntryFree,
+};
+
+static dictType mmlClockDictType = {
+    .entryGetKey = dictEntryGetKey,
+    .hashFunction = dictSdsHash,
+    .keyCompare = dictSdsKeyCompare,
+    .entryDestructor = mmlClockEntryFree,
+};
+
+static dictType mmlPendingSetDictType = {
+    .entryGetKey = dictEntryGetKey,
+    .hashFunction = dictSdsHash,
+    .keyCompare = dictSdsKeyCompare,
+    .entryDestructor = mmlPendingSetEntryFree,
+};
+
+static dictType mmlStateDictType = {
+    .entryGetKey = dictEntryGetKey,
+    .hashFunction = dictSdsHash,
+    .keyCompare = dictSdsKeyCompare,
+    .entryDestructor = mmlStateEntryFree,
+};
+
+/* Origins are interned: index 0 is the empty origin (data from before multi-master, or a clock without an origin). */
+static uint32_t mmlOrigin(const char *s, size_t len) {
+    if (mml.origin_index == NULL) {
+        mml.origin_index = dictCreate(&mmlSdsSetType);
+        mml.origins = zmalloc(sizeof(sds));
+        mml.origins[0] = sdsempty();
+        mml.norigins = 1;
+        dictAdd(mml.origin_index, sdsempty(), (void *)(uintptr_t)0);
+    }
+    sds name = sdsnewlen(s, len);
+    dictEntry *de = dictFind(mml.origin_index, name);
+    if (de) {
+        sdsfree(name);
+        return (uint32_t)(uintptr_t)dictGetVal(de);
+    }
+    mml.origins = zrealloc(mml.origins, sizeof(sds) * (mml.norigins + 1));
+    mml.origins[mml.norigins] = name;
+    dictAdd(mml.origin_index, sdsdup(name), (void *)(uintptr_t)mml.norigins);
+    return mml.norigins++;
+}
+
+static uint32_t mmlOwnOrigin(void) {
+    return mmlOrigin(server.mm_origin_id, strlen(server.mm_origin_id));
+}
+
+/* The origin of a clock tie-break "<origin>:<replay-id>". A NULL tie-break has the empty origin. */
+static uint32_t mmlTieBreakOrigin(const char *tie_break) {
+    if (tie_break == NULL) return mmlOrigin("", 0);
+    const char *colon = strchr(tie_break, ':');
+    return mmlOrigin(tie_break, colon ? (size_t)(colon - tie_break) : strlen(tie_break));
+}
+
+static int mmlClockCmp(mmlClock a, mmlClock b) {
+    if (a.ts != b.ts) return a.ts < b.ts ? -1 : 1;
+    if (a.origin == b.origin) return 0;
+    int c = strcmp(mml.origins[a.origin], mml.origins[b.origin]);
+    return c < 0 ? -1 : (c > 0 ? 1 : 0);
+}
+
+/* ---------------------------------------------------------------------------------------------------------------- */
+
+static inline void mmlIdLevel(const mmlId *id, uint32_t i, mmlLevel *l) {
+    if (i == 0) {
+        l->digit = id->digit;
+        l->ts = id->ts;
+        l->origin = id->origin;
+    } else {
+        *l = id->more[i - 1];
+    }
+}
+
+static int mmlLevelCmp(const mmlLevel *a, const mmlLevel *b) {
+    if (a->digit != b->digit) return a->digit < b->digit ? -1 : 1;
+    return mmlClockCmp((mmlClock){a->ts, a->origin}, (mmlClock){b->ts, b->origin});
+}
+
+static int mmlIdCmp(const mmlId *a, const mmlId *b) {
+    uint32_t n = a->depth < b->depth ? a->depth : b->depth;
+    for (uint32_t i = 0; i <= n; i++) {
+        mmlLevel la, lb;
+        mmlIdLevel(a, i, &la);
+        mmlIdLevel(b, i, &lb);
+        int c = mmlLevelCmp(&la, &lb);
+        if (c) return c;
+    }
+    if (a->depth == b->depth) return 0;
+    return a->depth < b->depth ? -1 : 1;
+}
+
+static void mmlIdFree(mmlId *id) {
+    zfree(id->more);
+    id->more = NULL;
+    id->depth = 0;
+}
+
+static void mmlIdCopy(mmlId *dst, const mmlId *src) {
+    *dst = *src;
+    dst->more = NULL;
+    if (src->depth) {
+        dst->more = zmalloc(sizeof(mmlLevel) * src->depth);
+        memcpy(dst->more, src->more, sizeof(mmlLevel) * src->depth);
+    }
+}
+
+/* The clock of the write that made an element: the clock of the last level of its ID. */
+static mmlClock mmlIdClock(const mmlId *id) {
+    if (id->depth == 0) return (mmlClock){id->ts, id->origin};
+    const mmlLevel *l = &id->more[id->depth - 1];
+    return (mmlClock){l->ts, l->origin};
+}
+
+static void mmlIdFromLevels(mmlId *id, const mmlLevel *levels, uint32_t n) {
+    id->digit = levels[0].digit;
+    id->ts = levels[0].ts;
+    id->origin = levels[0].origin;
+    id->depth = n - 1;
+    id->more = NULL;
+    if (n > 1) {
+        id->more = zmalloc(sizeof(mmlLevel) * (n - 1));
+        memcpy(id->more, levels + 1, sizeof(mmlLevel) * (n - 1));
+    }
+}
+
+/* The key of an ID in the per-key tables (tombstones, set clocks, pending sets). Origins are local indexes. */
+static sds mmlIdKey(const mmlId *id) {
+    sds k = sdsnewlen(NULL, (size_t)(id->depth + 1) * (sizeof(uint64_t) * 2 + sizeof(uint32_t)));
+    char *p = k;
+    for (uint32_t i = 0; i <= id->depth; i++) {
+        mmlLevel l;
+        mmlIdLevel(id, i, &l);
+        memcpy(p, &l.digit, sizeof(uint64_t));
+        p += sizeof(uint64_t);
+        memcpy(p, &l.ts, sizeof(uint64_t));
+        p += sizeof(uint64_t);
+        memcpy(p, &l.origin, sizeof(uint32_t));
+        p += sizeof(uint32_t);
+    }
+    return k;
+}
+
+static int mmlIdFromKey(const sds k, mmlId *id) {
+    size_t step = sizeof(uint64_t) * 2 + sizeof(uint32_t);
+    size_t n = sdslen(k) / step;
+    if (n == 0 || n * step != sdslen(k)) return C_ERR;
+    mmlLevel *levels = zmalloc(sizeof(mmlLevel) * n);
+    const char *p = k;
+    for (size_t i = 0; i < n; i++) {
+        memcpy(&levels[i].digit, p, sizeof(uint64_t));
+        p += sizeof(uint64_t);
+        memcpy(&levels[i].ts, p, sizeof(uint64_t));
+        p += sizeof(uint64_t);
+        memcpy(&levels[i].origin, p, sizeof(uint32_t));
+        p += sizeof(uint32_t);
+    }
+    mmlIdFromLevels(id, levels, (uint32_t)n);
+    zfree(levels);
+    return C_OK;
+}
+
+/* Make n IDs in order, strictly between L and R (NULL: no bound). The new last level of each ID has clock c.
+ * - only R: the IDs end MML_STEP below R (a push at the head)
+ * - only L: the IDs start MML_STEP above L (a push at the tail)
+ * - L and R: the IDs are spread in the gap
+ * - no bound: the IDs start at MML_BASE
+ * If the gap at a level is too small, the ID takes a prefix level and the IDs go one level deeper.
+ * The digit of a new last level is in [2, MML_DIGIT_MAX], so a prefix can always go below it. */
+static void mmlAlloc(const mmlId *L, const mmlId *R, long n, mmlClock c, mmlId *out) {
+    mmlLevel *levels = NULL;
+    uint32_t plen = 0, pcap = 0;
+    int followL = L != NULL, followR = R != NULL;
+    for (uint32_t d = 0;; d++) {
+        mmlLevel ll = {0}, rl = {0};
+        int hasL = followL && d <= L->depth;
+        int hasR = followR && d <= R->depth;
+        if (hasL) mmlIdLevel(L, d, &ll);
+        if (hasR) mmlIdLevel(R, d, &rl);
+        uint64_t lo = hasL ? (ll.digit >= MML_DIGIT_MAX ? UINT64_MAX : ll.digit + 1) : 2;
+        if (lo < 2) lo = 2;
+        uint64_t hi = hasR ? (rl.digit >= 1 ? rl.digit - 1 : 0) : MML_DIGIT_MAX;
+        if (hi > MML_DIGIT_MAX) hi = MML_DIGIT_MAX;
+        if (lo <= hi && hi - lo >= (uint64_t)n - 1) {
+            uint64_t room = hi - lo + 1;
+            uint64_t step = room / ((uint64_t)n + 1);
+            if (step > MML_STEP && (hasL != hasR)) step = MML_STEP;
+            if (plen + 1 > pcap) {
+                pcap = plen + 1;
+                levels = zrealloc(levels, sizeof(mmlLevel) * pcap);
+            }
+            for (long i = 0; i < n; i++) {
+                uint64_t digit;
+                if (!hasL && !hasR && room / MML_STEP > (uint64_t)n + (MML_BASE / MML_STEP) && lo <= MML_BASE)
+                    digit = MML_BASE + (uint64_t)i * MML_STEP;
+                else if (step == 0)
+                    digit = hasL || !hasR ? lo + (uint64_t)i : hi - (uint64_t)(n - 1 - i);
+                else if (!hasL && hasR)
+                    digit = hi + 1 - step * (uint64_t)(n - i);
+                else
+                    digit = lo - 1 + step * (uint64_t)(i + 1);
+                levels[plen] = (mmlLevel){digit, c.ts, c.origin};
+                mmlIdFromLevels(&out[i], levels, plen + 1);
+            }
+            zfree(levels);
+            return;
+        }
+        mmlLevel p;
+        if (hasL) {
+            p = ll;
+            followR = hasR && ll.digit == rl.digit && ll.ts == rl.ts && ll.origin == rl.origin;
+        } else if (hasR && rl.digit >= 1) {
+            p = (mmlLevel){rl.digit - 1, c.ts, c.origin};
+            followR = 0;
+        } else if (hasR) {
+            p = rl;
+        } else {
+            serverPanic("mm list: no room for %ld IDs", n);
+        }
+        if (!hasL) followL = 0;
+        if (plen + 1 > pcap) {
+            pcap = pcap ? pcap * 2 : 4;
+            levels = zrealloc(levels, sizeof(mmlLevel) * pcap);
+        }
+        levels[plen++] = p;
+    }
+}
+
+/* Text form of an ID in LISTOP: levels joined by '/'. A level is "<digit>" (clock of the operation),
+ * "<digit>:b" (base clock of the operation) or "<digit>:<ts>:<origin>". */
+static void mmlIdCatText(sds *s, const mmlId *id, mmlClock op, mmlClock base) {
+    for (uint32_t i = 0; i <= id->depth; i++) {
+        mmlLevel l;
+        mmlIdLevel(id, i, &l);
+        if (i) *s = sdscatlen(*s, "/", 1);
+        if (l.ts == op.ts && l.origin == op.origin)
+            *s = sdscatfmt(*s, "%U", (unsigned long long)l.digit);
+        else if (l.ts == base.ts && l.origin == base.origin)
+            *s = sdscatfmt(*s, "%U:b", (unsigned long long)l.digit);
+        else
+            *s = sdscatfmt(*s, "%U:%U:%S", (unsigned long long)l.digit, (unsigned long long)l.ts, mml.origins[l.origin]);
+    }
+}
+
+static robj *mmlIdObject(const mmlId *id, mmlClock op, mmlClock base) {
+    sds s = sdsempty();
+    mmlIdCatText(&s, id, op, base);
+    return createObject(OBJ_STRING, s);
+}
+
+static int mmlParseU64(const char *s, size_t len, uint64_t *v) {
+    unsigned long long x;
+    if (len == 0 || len > 20 || string2ull(s, len, &x) == 0) return C_ERR;
+    *v = (uint64_t)x;
+    return C_OK;
+}
+
+static int mmlIdParse(const char *s, size_t len, mmlClock op, mmlClock base, mmlId *out) {
+    mmlLevel stack[8];
+    mmlLevel *levels = stack;
+    uint32_t n = 0, cap = 8;
+    const char *end = s + len;
+    while (s <= end) {
+        const char *slash = memchr(s, '/', end - s);
+        const char *lend = slash ? slash : end;
+        const char *c1 = memchr(s, ':', lend - s);
+        mmlLevel l;
+        if (mmlParseU64(s, (c1 ? c1 : lend) - s, &l.digit) != C_OK) goto err;
+        if (c1 == NULL) {
+            l.ts = op.ts;
+            l.origin = op.origin;
+        } else if (lend - c1 == 2 && c1[1] == 'b') {
+            l.ts = base.ts;
+            l.origin = base.origin;
+        } else {
+            const char *c2 = memchr(c1 + 1, ':', lend - c1 - 1);
+            if (c2 == NULL || mmlParseU64(c1 + 1, c2 - c1 - 1, &l.ts) != C_OK) goto err;
+            l.origin = mmlOrigin(c2 + 1, lend - c2 - 1);
+        }
+        if (n == cap) {
+            cap *= 2;
+            if (levels == stack) {
+                levels = zmalloc(sizeof(mmlLevel) * cap);
+                memcpy(levels, stack, sizeof(stack));
+            } else {
+                levels = zrealloc(levels, sizeof(mmlLevel) * cap);
+            }
+        }
+        levels[n++] = l;
+        if (slash == NULL) break;
+        s = slash + 1;
+    }
+    if (n == 0) goto err;
+    mmlIdFromLevels(out, levels, n);
+    if (levels != stack) zfree(levels);
+    return C_OK;
+err:
+    if (levels != stack) zfree(levels);
+    return C_ERR;
+}
+
+/* ---------------------------------------------------------------------------------------------------------------- */
+
+static void mmlChunkId(const mmListState *st, const mmlChunk *ch, uint32_t off, mmlId *out) {
+    if (ch->base) {
+        out->digit = MML_BASE + (ch->first + off) * MML_STEP;
+        out->ts = st->base.ts;
+        out->origin = st->base.origin;
+        out->depth = 0;
+        out->more = NULL;
+    } else {
+        *out = ch->ids[off];
+    }
+}
+
+static void mmlChunkFree(mmlChunk *ch) {
+    if (ch->base) return;
+    for (uint32_t i = 0; i < ch->count; i++) mmlIdFree(&ch->ids[i]);
+    mml.explicit_ids -= ch->count;
+    zfree(ch->ids);
+    ch->ids = NULL;
+}
+
+static mmlChunk *mmlChunkInsert(mmListState *st, size_t k) {
+    if (st->nchunks == st->cap) {
+        st->cap = st->cap ? st->cap * 2 : 4;
+        st->chunks = zrealloc(st->chunks, sizeof(mmlChunk) * st->cap);
+    }
+    memmove(&st->chunks[k + 1], &st->chunks[k], sizeof(mmlChunk) * (st->nchunks - k));
+    st->nchunks++;
+    memset(&st->chunks[k], 0, sizeof(mmlChunk));
+    return &st->chunks[k];
+}
+
+static void mmlChunkRemove(mmListState *st, size_t k) {
+    memmove(&st->chunks[k], &st->chunks[k + 1], sizeof(mmlChunk) * (st->nchunks - k - 1));
+    st->nchunks--;
+}
+
+static void mmlChunkMakeExplicit(mmlChunk *ch) {
+    ch->base = 0;
+    ch->count = 0;
+    ch->first = 0;
+    ch->ids = zmalloc(sizeof(mmlId) * MML_CHUNK);
+}
+
+/* The chunk that holds index idx, and the offset in it. idx == len gives the end of the last chunk. */
+static size_t mmlLocate(const mmListState *st, size_t idx, uint32_t *off) {
+    size_t n = st->nchunks;
+    if (idx >= st->len) {
+        *off = st->chunks[n - 1].count;
+        return n - 1;
+    }
+    if (idx < st->len / 2) {
+        size_t k = 0;
+        while (idx >= st->chunks[k].count) idx -= st->chunks[k++].count;
+        *off = (uint32_t)idx;
+        return k;
+    }
+    size_t rem = st->len - idx, k = n - 1;
+    while (rem > st->chunks[k].count) rem -= st->chunks[k--].count;
+    *off = (uint32_t)(st->chunks[k].count - rem);
+    return k;
+}
+
+static size_t mmlChunkStart(const mmListState *st, size_t k) {
+    size_t sum = 0;
+    if (k < st->nchunks / 2) {
+        for (size_t j = 0; j < k; j++) sum += st->chunks[j].count;
+        return sum;
+    }
+    for (size_t j = k; j < st->nchunks; j++) sum += st->chunks[j].count;
+    return st->len - sum;
+}
+
+static void mmlIdAt(const mmListState *st, size_t idx, mmlId *out) {
+    uint32_t off;
+    size_t k = mmlLocate(st, idx, &off);
+    mmlChunkId(st, &st->chunks[k], off, out);
+}
+
+/* Return 1 if id is in the sequence. *idx is its index, or the index where it goes. */
+static int mmlFind(const mmListState *st, const mmlId *id, size_t *idx) {
+    if (st->nchunks == 0) {
+        *idx = 0;
+        return 0;
+    }
+    mmlId t;
+    size_t lo = 0, hi = st->nchunks;
+    while (hi - lo > 1) {
+        size_t mid = (lo + hi) / 2;
+        mmlChunkId(st, &st->chunks[mid], 0, &t);
+        if (mmlIdCmp(&t, id) <= 0)
+            lo = mid;
+        else
+            hi = mid;
+    }
+    const mmlChunk *ch = &st->chunks[lo];
+    uint32_t a = 0, b = ch->count;
+    while (a < b) {
+        uint32_t m = (a + b) / 2;
+        mmlChunkId(st, ch, m, &t);
+        if (mmlIdCmp(&t, id) < 0)
+            a = m + 1;
+        else
+            b = m;
+    }
+    *idx = mmlChunkStart(st, lo) + a;
+    if (a < ch->count) {
+        mmlChunkId(st, ch, a, &t);
+        return mmlIdCmp(&t, id) == 0;
+    }
+    return 0;
+}
+
+static void mmlBoundsAdd(mmListState *st, const mmlId *id) {
+    if (!st->has_bounds) {
+        mmlIdCopy(&st->lo, id);
+        mmlIdCopy(&st->hi, id);
+        st->has_bounds = 1;
+        return;
+    }
+    if (mmlIdCmp(id, &st->lo) < 0) {
+        mmlIdFree(&st->lo);
+        mmlIdCopy(&st->lo, id);
+    }
+    if (mmlIdCmp(id, &st->hi) > 0) {
+        mmlIdFree(&st->hi);
+        mmlIdCopy(&st->hi, id);
+    }
+}
+
+/* Insert a copy of id at index idx of the sequence. */
+static void mmlInsertAt(mmListState *st, size_t idx, const mmlId *id) {
+    mmlId nid;
+    mmlIdCopy(&nid, id);
+    mmlChunk *ch;
+    if (st->nchunks == 0) {
+        ch = mmlChunkInsert(st, 0);
+        mmlChunkMakeExplicit(ch);
+        ch->ids[ch->count++] = nid;
+        goto done;
+    }
+    uint32_t off;
+    size_t k = mmlLocate(st, idx, &off);
+    ch = &st->chunks[k];
+    if (ch->base) {
+        if (off == 0 && k > 0 && !st->chunks[k - 1].base && st->chunks[k - 1].count < MML_CHUNK) {
+            k--;
+            off = st->chunks[k].count;
+        } else if (off == ch->count && k + 1 < st->nchunks && !st->chunks[k + 1].base && st->chunks[k + 1].count < MML_CHUNK) {
+            k++;
+            off = 0;
+        } else {
+            size_t at = k;
+            if (off == ch->count) {
+                at = k + 1;
+            } else if (off > 0) {
+                uint64_t first = ch->first;
+                uint32_t count = ch->count;
+                ch->count = off;
+                mmlChunk *right = mmlChunkInsert(st, k + 1);
+                right->base = 1;
+                right->first = first + off;
+                right->count = count - off;
+                at = k + 1;
+            }
+            ch = mmlChunkInsert(st, at);
+            mmlChunkMakeExplicit(ch);
+            ch->ids[ch->count++] = nid;
+            goto done;
+        }
+        ch = &st->chunks[k];
+    }
+    if (ch->count == MML_CHUNK) {
+        uint32_t half = MML_CHUNK / 2;
+        mmlChunk *right = mmlChunkInsert(st, k + 1);
+        mmlChunkMakeExplicit(right);
+        ch = &st->chunks[k];
+        memcpy(right->ids, ch->ids + half, sizeof(mmlId) * (ch->count - half));
+        right->count = ch->count - half;
+        ch->count = half;
+        if (off > half) {
+            k++;
+            off -= half;
+        }
+        ch = &st->chunks[k];
+    }
+    memmove(&ch->ids[off + 1], &ch->ids[off], sizeof(mmlId) * (ch->count - off));
+    ch->ids[off] = nid;
+    ch->count++;
+done:
+    st->len++;
+    mml.explicit_ids++;
+    mmlBoundsAdd(st, id);
+}
+
+static void mmlDeleteAt(mmListState *st, size_t idx) {
+    uint32_t off;
+    size_t k = mmlLocate(st, idx, &off);
+    mmlChunk *ch = &st->chunks[k];
+    if (ch->base) {
+        if (off == 0) {
+            ch->first++;
+            ch->count--;
+        } else if (off == ch->count - 1) {
+            ch->count--;
+        } else {
+            uint64_t first = ch->first;
+            uint32_t count = ch->count;
+            ch->count = off;
+            mmlChunk *right = mmlChunkInsert(st, k + 1);
+            right->base = 1;
+            right->first = first + off + 1;
+            right->count = count - off - 1;
+            ch = &st->chunks[k];
+        }
+    } else {
+        mmlIdFree(&ch->ids[off]);
+        memmove(&ch->ids[off], &ch->ids[off + 1], sizeof(mmlId) * (ch->count - off - 1));
+        ch->count--;
+        mml.explicit_ids--;
+    }
+    if (ch->count == 0) {
+        if (!ch->base) zfree(ch->ids);
+        mmlChunkRemove(st, k);
+    }
+    st->len--;
+}
+
+/* ---------------------------------------------------------------------------------------------------------------- */
+
+static void mmlStateClear(mmListState *st) {
+    for (size_t k = 0; k < st->nchunks; k++) mmlChunkFree(&st->chunks[k]);
+    zfree(st->chunks);
+    st->chunks = NULL;
+    st->nchunks = st->cap = st->len = 0;
+    if (st->has_bounds) {
+        mmlIdFree(&st->lo);
+        mmlIdFree(&st->hi);
+        st->has_bounds = 0;
+    }
+    if (st->tombs) {
+        mml.tombstones -= dictSize(st->tombs);
+        dictRelease(st->tombs);
+        st->tombs = NULL;
+    }
+    if (st->sets) {
+        dictRelease(st->sets);
+        st->sets = NULL;
+    }
+    if (st->psets) {
+        dictRelease(st->psets);
+        st->psets = NULL;
+    }
+    st->gen = ++mml.gen;
+}
+
+static void mmlStateFree(mmListState *st) {
+    if (st == NULL) return;
+    mmlStateClear(st);
+    zfree(st);
+}
+
+/* Make the sequence of a list of len elements with base IDs. */
+static void mmlStateSetBase(mmListState *st, size_t len) {
+    mmlStateClear(st);
+    st->native = 0;
+    size_t first = 0;
+    while (first < len) {
+        size_t count = len - first > (1UL << 30) ? (1UL << 30) : len - first;
+        mmlChunk *ch = mmlChunkInsert(st, st->nchunks);
+        ch->base = 1;
+        ch->first = first;
+        ch->count = (uint32_t)count;
+        first += count;
+    }
+    st->len = len;
+}
+
+/* The key name with its db, as the MVCC tables use it. keyobj can be an object on the stack (RDB load). */
+static sds mmlComposeKey(int dbid, robj *keyobj) {
+    uint64_t dbid_be = htonu64((uint64_t)(uint32_t)dbid);
+    char llbuf[LONG_STR_SIZE];
+    const char *name = llbuf;
+    size_t name_len;
+    if (keyobj->encoding == OBJ_ENCODING_INT) {
+        name_len = ll2string(llbuf, sizeof(llbuf), (long long)objectGetVal(keyobj));
+    } else {
+        name = objectGetVal(keyobj);
+        name_len = sdslen((sds)name);
+    }
+    sds key = sdsnewlen(NULL, sizeof(dbid_be) + name_len);
+    memcpy(key, &dbid_be, sizeof(dbid_be));
+    memcpy(key + sizeof(dbid_be), name, name_len);
+    return key;
+}
+
+static int mmlComposedDb(const char *mk, size_t len) {
+    uint64_t dbid_be;
+    if (len < sizeof(dbid_be)) return -1;
+    memcpy(&dbid_be, mk, sizeof(dbid_be));
+    return (int)ntohu64(dbid_be);
+}
+
+static mmListState *mmlFindState(sds mk) {
+    if (mml.states == NULL) return NULL;
+    dictEntry *de = dictFind(mml.states, mk);
+    return de ? dictGetVal(de) : NULL;
+}
+
+/* The state of a key. create 1: a missing state is made with base IDs for the current list. create 2: a missing state
+ * is made with no elements. The base clock of a new state is the clock of the last write of the full key (the key clock,
+ * or a newer flush): a key without a state had no list writes since then. */
+static mmListState *mmlStateGet(int dbid, robj *keyobj, int create, sds *mkp) {
+    sds mk = mmlComposeKey(dbid, keyobj);
+    mmListState *st = mmlFindState(mk);
+    if (st || !create) {
+        if (mkp)
+            *mkp = mk;
+        else
+            sdsfree(mk);
+        return st;
+    }
+    if (mml.states == NULL) mml.states = dictCreate(&mmlStateDictType);
+    server.mm_list_tracking = 1;
+    st = zcalloc(sizeof(*st));
+    const char *tie_break = NULL;
+    uint64_t reset = replicationMMKeyResetClock(dbid, keyobj, &tie_break);
+    st->base = (mmlClock){reset, mmlTieBreakOrigin(reset ? tie_break : NULL)};
+    st->gen = ++mml.gen;
+    serverDb *db = createDatabaseIfNeeded(dbid);
+    robj *o = create == 1 ? dbFind(db, objectGetVal(keyobj)) : NULL;
+    if (o && o->type == OBJ_LIST) mmlStateSetBase(st, listTypeLength(o));
+    dictAdd(mml.states, sdsdup(mk), st);
+    if (mkp)
+        *mkp = mk;
+    else
+        sdsfree(mk);
+    return st;
+}
+
+static void mmlPendingAdd(sds mk) {
+    if (mml.pending == NULL) mml.pending = dictCreate(&mmlSdsSetType);
+    if (dictFind(mml.pending, mk) == NULL) dictAdd(mml.pending, sdsdup(mk), NULL);
+}
+
+static void mmlResolve(sds mk, mmListState *st, mmlClock base) {
+    st->base = base;
+    st->pending = 0;
+    st->floor = 0;
+    if (mml.pending) dictDelete(mml.pending, mk);
+}
+
+/* Set the base clock of each key whose list was written as a full key and has no base clock yet. A key that an expire
+ * removed gets its expire time. announce: the base clock goes to the AOF and to the replicas (MVCCSTATE LISTBASE). */
+static void mmlResolveAll(mmlClock base, int announce) {
+    if (mml.pending == NULL || dictSize(mml.pending) == 0) return;
+    dictIterator *di = dictGetSafeIterator(mml.pending);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        sds mk = dictGetKey(de);
+        mmListState *st = mmlFindState(mk);
+        if (st == NULL) {
+            dictDelete(mml.pending, mk);
+            continue;
+        }
+        mmlClock b = base;
+        if (st->floor) b = (mmlClock){st->floor, mmlOrigin("", 0)};
+        st->base = b;
+        st->pending = 0;
+        st->floor = 0;
+        if (announce) replicationMMListBaseResolved(mk, sdslen(mk), b.ts, mml.origins[b.origin]);
+        dictDelete(mml.pending, mk);
+    }
+    dictReleaseIterator(di);
+}
+
+void mmListAlsoPropagated(uint64_t ts) {
+    if (mml.pending == NULL || dictSize(mml.pending) == 0) return;
+    mmlResolveAll((mmlClock){ts, mmlOwnOrigin()}, 0);
+}
+
+void mmListResolvePending(uint64_t ts, const char *tie_break) {
+    if (mml.pending == NULL || dictSize(mml.pending) == 0) return;
+    mmlResolveAll((mmlClock){ts, mmlTieBreakOrigin(tie_break)}, 0);
+}
+
+/* End of an execution unit of an active multi-master node: a full write of a list key that did not go out as a frame
+ * (an expire, an eviction, a write without a client) gets a new local clock as base clock, or its expire time if an
+ * expire removed the key. A replica waits for the base clock from its primary. */
+void mmListUnitEnd(void) {
+    if (server.loading || !server.multi_master || mml.pending == NULL || dictSize(mml.pending) == 0) return;
+    client *cc = server.current_client;
+    if (cc && cc->slot_migration_job && isImportSlotMigrationJob(cc->slot_migration_job)) return;
+    mmlResolveAll((mmlClock){replicationMMNextLocalClock(), mmlOwnOrigin()}, 1);
+}
+
+/* MVCCSTATE KEY item (AOF, slot import, primary): a list key that waits for its base clock gets the clock of the last
+ * write of the full key. A key of a slot import waits for it: the keys come before their KEY items. */
+void mmListResolveKey(const char *mvcc_key, size_t len) {
+    if (mml.pending == NULL || dictSize(mml.pending) == 0) return;
+    sds mk = sdsnewlen(mvcc_key, len);
+    mmListState *st = mmlFindState(mk);
+    int d = mmlComposedDb(mk, sdslen(mk));
+    if (st && st->pending && d >= 0 && d < server.dbnum) {
+        robj *keyobj = createStringObject(mk + sizeof(uint64_t), sdslen(mk) - sizeof(uint64_t));
+        const char *tie_break = NULL;
+        uint64_t ts = replicationMMKeyResetClock(d, keyobj, &tie_break);
+        mmlResolve(mk, st, st->floor ? (mmlClock){st->floor, mmlOrigin("", 0)} : (mmlClock){ts, mmlTieBreakOrigin(ts ? tie_break : NULL)});
+        decrRefCount(keyobj);
+    }
+    sdsfree(mk);
+}
+
+/* End of an AOF load: a list without a base clock (written while multi-master was off) gets base clock 0. */
+void mmListLoadDone(void) {
+    mmlResolveAll((mmlClock){0, mmlOrigin("", 0)}, 0);
+}
+
+/* A key changed outside of the list operations: a write of the full key, a delete, or a write of another type.
+ * The list gets base IDs and waits for its base clock (the clock of the write). An empty list that a list write
+ * makes or removes is not a change of the full key. */
+void mmListKeyChanged(serverDb *db, robj *key, robj *old, robj *val, int flags) {
+    int was_list = old && old->type == OBJ_LIST;
+    int is_list = val && val->type == OBJ_LIST;
+    if (mml.states == NULL && !was_list && !is_list) return;
+    if (mml.applying && ((was_list && val == NULL && listTypeLength(old) == 0) || (is_list && old == NULL && listTypeLength(val) == 0)))
+        return;
+    sds mk = NULL;
+    mmListState *st = mmlStateGet(db->id, key, was_list || is_list, &mk);
+    if (st == NULL) {
+        sdsfree(mk);
+        return;
+    }
+    mmlStateSetBase(st, is_list ? listTypeLength(val) : 0);
+    st->pending = 1;
+    st->floor = (old && (flags & DB_FLAG_KEY_EXPIRED) && objectGetExpire(old) > 0) ? (uint64_t)objectGetExpire(old) * 1000 : 0;
+    mmlPendingAdd(mk);
+    sdsfree(mk);
+}
+
+/* A list write that is not LISTOP changed a key in place (a replayed frame of an older node, or a write that a module
+ * replicates itself). The list gets base IDs; the stamp of the write gives the base clock.
+ * native 1: the clocks of the elements are not known (a frame of a node without list IDs), so an old write of the full
+ * key gets the full-value repair (mvccRepairSequenceKey()) until the next write of the full key. */
+void mmListNativeWrite(int dbid, robj *key, int native) {
+    sds mk = NULL;
+    mmListState *st = mmlStateGet(dbid, key, 1, &mk);
+    robj *o = dbFind(createDatabaseIfNeeded(dbid), objectGetVal(key));
+    mmlStateSetBase(st, o && o->type == OBJ_LIST ? listTypeLength(o) : 0);
+    st->native = native;
+    st->pending = 1;
+    st->floor = 0;
+    mmlPendingAdd(mk);
+    sdsfree(mk);
+}
+
+int mmListIsNative(int dbid, robj *key) {
+    mmListState *st = mmlStateGet(dbid, key, 0, NULL);
+    return st && st->native;
+}
+
+static void mmlDropState(sds mk) {
+    if (mml.pending) dictDelete(mml.pending, mk);
+    dictDelete(mml.states, mk);
+}
+
+void mmListDropSlots(const unsigned char *slots) {
+    if (mml.states == NULL || slots == NULL) return;
+    dictIterator *di = dictGetSafeIterator(mml.states);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        sds mk = dictGetKey(de);
+        int slot = (int)keyHashSlot(mk + sizeof(uint64_t), (int)(sdslen(mk) - sizeof(uint64_t)));
+        if (slots[slot / 8] & (1 << (slot % 8))) mmlDropState(mk);
+    }
+    dictReleaseIterator(di);
+}
+
+void mmListClear(void) {
+    if (mml.pending) dictEmpty(mml.pending, NULL);
+    if (mml.states) dictEmpty(mml.states, NULL);
+    mml.gc_cursor = 0;
+    mml.gc_cycle_removed = 0;
+    server.mm_list_tracking = server.active_replica && server.multi_master_config;
+}
+
+/* ---------------------------------------------------------------------------------------------------------------- */
+
+static void mmlObjInsert(robj *o, size_t idx, robj *value) {
+    robj *argv[1] = {value};
+    listTypeTryConversionAppend(o, argv, 0, 0, NULL, NULL);
+    size_t len = listTypeLength(o);
+    if (idx == 0) {
+        listTypePush(o, value, LIST_HEAD);
+    } else if (idx >= len) {
+        listTypePush(o, value, LIST_TAIL);
+    } else {
+        listTypeIterator *li = listTypeInitIterator(o, (long)idx, LIST_TAIL);
+        listTypeEntry entry;
+        serverAssert(listTypeNext(li, &entry));
+        listTypeInsert(&entry, value, LIST_HEAD);
+        listTypeReleaseIterator(li);
+    }
+}
+
+static void mmlObjDelete(robj *o, size_t idx) {
+    listTypeDelRange(o, (long)idx, 1);
+    listTypeTryConversion(o, LIST_CONV_SHRINKING, NULL, NULL);
+}
+
+static void mmlObjSet(robj *o, size_t idx, robj *value) {
+    robj *argv[1] = {value};
+    listTypeTryConversionAppend(o, argv, 0, 0, NULL, NULL);
+    listTypeReplaceAtIndex(o, (long)idx, value);
+    listTypeTryConversion(o, LIST_CONV_SHRINKING, NULL, NULL);
+}
+
+static robj *mmlObjGet(robj *o, size_t idx) {
+    listTypeIterator *li = listTypeInitIterator(o, (long)idx, LIST_TAIL);
+    listTypeEntry entry;
+    serverAssert(listTypeNext(li, &entry));
+    robj *v = listTypeGet(&entry);
+    listTypeReleaseIterator(li);
+    return v;
+}
+
+/* Put clock c for ID key k (the table owns k). keep_newer: an existing newer clock stays. Return 1 if the table changed. */
+static int mmlClockPut(dict **d, sds k, mmlClock c, int keep_newer) {
+    if (*d == NULL) *d = dictCreate(&mmlClockDictType);
+    dictEntry *de = dictFind(*d, k);
+    if (de) {
+        mmlClock *cur = dictGetVal(de);
+        int put = !keep_newer || mmlClockCmp(c, *cur) > 0;
+        if (put) *cur = c;
+        sdsfree(k);
+        return put;
+    }
+    mmlClock *v = zmalloc(sizeof(*v));
+    *v = c;
+    dictAdd(*d, k, v);
+    return 1;
+}
+
+static int mmlTombPut(mmListState *st, sds k, mmlClock c) {
+    size_t before = st->tombs ? dictSize(st->tombs) : 0;
+    int put = mmlClockPut(&st->tombs, k, c, 1);
+    mml.tombstones += dictSize(st->tombs) - before;
+    return put;
+}
+
+static void mmlDictDel(dict *d, sds k) {
+    if (d) dictDelete(d, k);
+}
+
+static mmlClock *mmlClockGet(dict *d, sds k) {
+    dictEntry *de = d ? dictFind(d, k) : NULL;
+    return de ? dictGetVal(de) : NULL;
+}
+
+/* ---------------------------------------------------------------------------------------------------------------- */
+
+typedef struct mmlApplyCtx {
+    serverDb *db;
+    robj *key;
+    robj *o;
+    mmListState *st;
+    long changes;
+    long state;
+} mmlApplyCtx;
+
+static robj *mmlEnsureList(mmlApplyCtx *a) {
+    if (a->o == NULL) {
+        robj *o = createListListpackObject();
+        mml.applying++;
+        dbAdd(a->db, a->key, &o);
+        mml.applying--;
+        a->o = o;
+    }
+    return a->o;
+}
+
+static void mmlApplyIns(mmlApplyCtx *a, const mmlId *id, robj *value) {
+    mmListState *st = a->st;
+    mmlClock ic = mmlIdClock(id);
+    if (mmlClockCmp(ic, st->base) <= 0) return;
+    sds k = mmlIdKey(id);
+    size_t idx;
+    if ((st->tombs && dictFind(st->tombs, k)) || mmlFind(st, id, &idx)) {
+        sdsfree(k);
+        return;
+    }
+    robj *v = value;
+    incrRefCount(v);
+    mmlClock setc = {0, 0};
+    int has_set = 0;
+    dictEntry *de = st->psets ? dictFind(st->psets, k) : NULL;
+    if (de) {
+        mmlPendingSet *ps = dictGetVal(de);
+        if (mmlClockCmp(ps->clock, ic) > 0) {
+            decrRefCount(v);
+            v = ps->value;
+            incrRefCount(v);
+            setc = ps->clock;
+            has_set = 1;
+        }
+        dictDelete(st->psets, k);
+    }
+    mmlObjInsert(mmlEnsureList(a), idx, v);
+    decrRefCount(v);
+    mmlInsertAt(st, idx, id);
+    if (has_set)
+        mmlClockPut(&st->sets, k, setc, 0);
+    else
+        sdsfree(k);
+    a->changes++;
+}
+
+static void mmlApplyDel(mmlApplyCtx *a, const mmlId *id, mmlClock dc) {
+    mmListState *st = a->st;
+    sds k = mmlIdKey(id);
+    size_t idx;
+    if (a->o && mmlFind(st, id, &idx)) {
+        mmlObjDelete(a->o, idx);
+        mmlDeleteAt(st, idx);
+        mmlDictDel(st->sets, k);
+        mmlTombPut(st, k, dc);
+        a->changes++;
+        return;
+    }
+    if (mmlClockCmp(mmlIdClock(id), st->base) <= 0) {
+        sdsfree(k);
+        return;
+    }
+    mmlDictDel(st->psets, k);
+    a->state += mmlTombPut(st, k, dc);
+}
+
+static void mmlApplySet(mmlApplyCtx *a, const mmlId *id, mmlClock sc, robj *value) {
+    mmListState *st = a->st;
+    if (mmlClockCmp(sc, st->base) <= 0) return;
+    sds k = mmlIdKey(id);
+    size_t idx;
+    if (a->o && mmlFind(st, id, &idx)) {
+        mmlClock *cur = mmlClockGet(st->sets, k);
+        mmlClock ref = cur ? *cur : mmlIdClock(id);
+        if (mmlClockCmp(sc, ref) > 0) {
+            mmlObjSet(a->o, idx, value);
+            mmlClockPut(&st->sets, k, sc, 0);
+            a->changes++;
+            return;
+        }
+        sdsfree(k);
+        return;
+    }
+    if ((st->tombs && dictFind(st->tombs, k)) || mmlClockCmp(mmlIdClock(id), st->base) <= 0) {
+        sdsfree(k);
+        return;
+    }
+    if (st->psets == NULL) st->psets = dictCreate(&mmlPendingSetDictType);
+    dictEntry *de = dictFind(st->psets, k);
+    if (de) {
+        mmlPendingSet *ps = dictGetVal(de);
+        if (mmlClockCmp(sc, ps->clock) > 0) {
+            decrRefCount(ps->value);
+            ps->value = value;
+            incrRefCount(value);
+            ps->clock = sc;
+            a->state++;
+        }
+        sdsfree(k);
+        return;
+    }
+    a->state++;
+    mmlPendingSet *ps = zmalloc(sizeof(*ps));
+    ps->clock = sc;
+    ps->value = value;
+    incrRefCount(value);
+    dictAdd(st->psets, k, ps);
+}
+
+/* An old delete of the full key with clock rc: the elements that are not newer than rc go, and rc is the new base clock. */
+static void mmlApplyReset(mmlApplyCtx *a, mmlClock rc) {
+    mmListState *st = a->st;
+    if (mmlClockCmp(rc, st->base) <= 0) return;
+    if (a->o && st->len) {
+        mmlChunk *old = st->chunks;
+        size_t nold = st->nchunks;
+        st->chunks = NULL;
+        st->nchunks = st->cap = 0;
+        size_t oldlen = st->len;
+        st->len = 0;
+        listTypeIterator *li = listTypeInitIterator(a->o, 0, LIST_TAIL);
+        listTypeEntry entry;
+        for (size_t k = 0; k < nold; k++) {
+            mmlChunk *ch = &old[k];
+            for (uint32_t off = 0; off < ch->count; off++) {
+                serverAssert(listTypeNext(li, &entry));
+                mmlId id;
+                mmlChunkId(st, ch, off, &id);
+                if (!ch->base && mmlClockCmp(mmlIdClock(&id), rc) > 0) {
+                    mmlChunk *last = st->nchunks ? &st->chunks[st->nchunks - 1] : NULL;
+                    if (last == NULL || last->count == MML_CHUNK) {
+                        last = mmlChunkInsert(st, st->nchunks);
+                        mmlChunkMakeExplicit(last);
+                    }
+                    last->ids[last->count++] = id;
+                    st->len++;
+                    continue;
+                }
+                sds key = mmlIdKey(&id);
+                mmlDictDel(st->sets, key);
+                sdsfree(key);
+                if (!ch->base) {
+                    mmlIdFree(&id);
+                    mml.explicit_ids--;
+                }
+                listTypeDelete(li, &entry);
+                a->changes++;
+            }
+            if (!ch->base) zfree(ch->ids);
+        }
+        listTypeReleaseIterator(li);
+        zfree(old);
+        serverAssert(st->len == listTypeLength(a->o));
+        if (st->len != oldlen) listTypeTryConversion(a->o, LIST_CONV_SHRINKING, NULL, NULL);
+    }
+    if (st->tombs) {
+        dictIterator *di = dictGetSafeIterator(st->tombs);
+        dictEntry *de;
+        while ((de = dictNext(di)) != NULL) {
+            if (mmlClockCmp(*(mmlClock *)dictGetVal(de), rc) <= 0) {
+                dictDelete(st->tombs, dictGetKey(de));
+                mml.tombstones--;
+            }
+        }
+        dictReleaseIterator(di);
+    }
+    if (st->psets) {
+        dictIterator *di = dictGetSafeIterator(st->psets);
+        dictEntry *de;
+        while ((de = dictNext(di)) != NULL)
+            if (mmlClockCmp(((mmlPendingSet *)dictGetVal(de))->clock, rc) <= 0) dictDelete(st->psets, dictGetKey(de));
+        dictReleaseIterator(di);
+    }
+    st->base = rc;
+    a->changes++;
+}
+
+/* A flush with clock ts removed the keys that are not newer (of db dbid, or all with -1; of slots, or all with NULL).
+ * Each list state of a key that is not a list now gets ts as reset clock. Its origin "~" sorts after each origin ID:
+ * as for a key, a write with clock ts is not newer than the flush. A list that stays was newer, and got the flush as
+ * an old delete (mmListApplyOldDelete()). */
+void mmListFlushed(int dbid, const unsigned char *slots, uint64_t ts) {
+    if (mml.states == NULL || ts == 0) return;
+    mmlClock rc = {ts, mmlOrigin("~", 1)};
+    dictIterator *di = dictGetSafeIterator(mml.states);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        sds mk = dictGetKey(de);
+        mmListState *st = dictGetVal(de);
+        int d = mmlComposedDb(mk, sdslen(mk));
+        if (d < 0 || d >= server.dbnum || (dbid >= 0 && d != dbid)) continue;
+        if (slots) {
+            int slot = (int)keyHashSlot(mk + sizeof(uint64_t), (int)(sdslen(mk) - sizeof(uint64_t)));
+            if (!(slots[slot / 8] & (1 << (slot % 8)))) continue;
+        }
+        sds name = sdsnewlen(mk + sizeof(uint64_t), sdslen(mk) - sizeof(uint64_t));
+        robj *o = server.db[d] ? dbFind(server.db[d], name) : NULL;
+        sdsfree(name);
+        if (o && o->type == OBJ_LIST) continue;
+        if (st->len) mmlStateSetBase(st, 0);
+        if (st->pending) {
+            mmlResolve(mk, st, rc);
+            continue;
+        }
+        mmlApplyCtx a = {server.db[d], NULL, NULL, st, 0, 0};
+        mmlApplyReset(&a, rc);
+    }
+    dictReleaseIterator(di);
+}
+
+static int mmlOpClientAllowed(client *c) {
+    if (c->id == CLIENT_ID_AOF || server.rreplay_exec_depth > 0 || c->flag.primary) return 1;
+    if (!server.active_replica || !server.multi_master_config) return 0;
+    return c->slot_migration_job && isImportSlotMigrationJob(c->slot_migration_job);
+}
+
+int mmListIsOp(struct serverCommand *cmd) {
+    return cmd && cmd->proc == listopCommand;
+}
+
+/* The arguments of one LISTOP operation. Return the number of arguments, or 0 if the operation is not valid. */
+static int mmlOpArgs(robj **argv, int argc, int j) {
+    const char *op = objectGetVal(argv[j]);
+    int n = 0;
+    if (!strcasecmp(op, "INS") || !strcasecmp(op, "SET"))
+        n = 3;
+    else if (!strcasecmp(op, "DEL"))
+        n = 2;
+    else if (!strcasecmp(op, "TDEL") || !strcasecmp(op, "RESET"))
+        n = !strcasecmp(op, "RESET") ? 3 : 4;
+    else if (!strcasecmp(op, "TSET"))
+        n = 5;
+    return j + n <= argc ? n : 0;
+}
+
+/* LISTOP <key> <op-ts> <op-origin> <base-ts> <base-origin> <operation> ...
+ * Operations: INS <id> <value>, DEL <id>, SET <id> <value>, TDEL <id> <ts> <origin>, TSET <id> <ts> <origin> <value>,
+ * RESET <ts> <origin>. DEL and SET have the clock of the operation. */
+void listopCommand(client *c) {
+    if (!mmlOpClientAllowed(c)) {
+        addReplyError(c, "LISTOP is only for the AOF load, an atomic slot migration and the primary link of a multi-master node");
+        return;
+    }
+    uint64_t op_ts, base_ts;
+    for (int j = 2; j < c->argc; j++) {
+        if (!sdsEncodedObject(c->argv[j])) {
+            robj *dec = getDecodedObject(c->argv[j]);
+            decrRefCount(c->argv[j]);
+            c->argv[j] = dec;
+        }
+    }
+    if (mmlParseU64(objectGetVal(c->argv[2]), sdslen(objectGetVal(c->argv[2])), &op_ts) != C_OK ||
+        mmlParseU64(objectGetVal(c->argv[4]), sdslen(objectGetVal(c->argv[4])), &base_ts) != C_OK) {
+        addReplyError(c, "LISTOP clock is not valid");
+        return;
+    }
+    mmlClock op = {op_ts, mmlOrigin(objectGetVal(c->argv[3]), sdslen(objectGetVal(c->argv[3])))};
+    mmlClock base = {base_ts, mmlOrigin(objectGetVal(c->argv[5]), sdslen(objectGetVal(c->argv[5])))};
+    for (int j = 6; j < c->argc;) {
+        int n = mmlOpArgs(c->argv, c->argc, j);
+        mmlId id;
+        if (n == 0) {
+            addReplyError(c, "LISTOP operation is not valid");
+            return;
+        }
+        if (strcasecmp(objectGetVal(c->argv[j]), "RESET")) {
+            if (mmlIdParse(objectGetVal(c->argv[j + 1]), sdslen(objectGetVal(c->argv[j + 1])), op, base, &id) != C_OK) {
+                addReplyError(c, "LISTOP ID is not valid");
+                return;
+            }
+            mmlIdFree(&id);
+        }
+        j += n;
+    }
+
+    robj *o = lookupKeyWrite(c->db, c->argv[1]);
+    if (o && o->type != OBJ_LIST) {
+        addReplyErrorObject(c, shared.wrongtypeerr);
+        return;
+    }
+    sds mk = NULL;
+    mmListState *st = mmlStateGet(c->db->id, c->argv[1], 1, &mk);
+    if (st->len != (o ? listTypeLength(o) : 0)) {
+        serverLog(LL_WARNING, "MM list: the IDs of a list do not match its length (%zu IDs, %lu elements). The list gets base IDs.",
+                  st->len, o ? listTypeLength(o) : 0);
+        mml.resyncs++;
+        mmlStateSetBase(st, o ? listTypeLength(o) : 0);
+    }
+    if (st->pending) mmlResolve(mk, st, st->floor ? (mmlClock){st->floor, mmlOrigin("", 0)} : base);
+    sdsfree(mk);
+
+    mmlApplyCtx a = {c->db, c->argv[1], o, st, 0, 0};
+    mml.applying++;
+    for (int j = 6; j < c->argc;) {
+        int n = mmlOpArgs(c->argv, c->argc, j);
+        const char *name = objectGetVal(c->argv[j]);
+        mmlId id;
+        if (!strcasecmp(name, "RESET")) {
+            uint64_t ts;
+            if (mmlParseU64(objectGetVal(c->argv[j + 1]), sdslen(objectGetVal(c->argv[j + 1])), &ts) == C_OK)
+                mmlApplyReset(&a, (mmlClock){ts, mmlOrigin(objectGetVal(c->argv[j + 2]), sdslen(objectGetVal(c->argv[j + 2])))});
+            j += n;
+            continue;
+        }
+        mmlIdParse(objectGetVal(c->argv[j + 1]), sdslen(objectGetVal(c->argv[j + 1])), op, base, &id);
+        if (!strcasecmp(name, "INS")) {
+            mmlApplyIns(&a, &id, c->argv[j + 2]);
+        } else if (!strcasecmp(name, "DEL")) {
+            mmlApplyDel(&a, &id, op);
+        } else if (!strcasecmp(name, "SET")) {
+            mmlApplySet(&a, &id, op, c->argv[j + 2]);
+        } else {
+            uint64_t ts;
+            if (mmlParseU64(objectGetVal(c->argv[j + 2]), sdslen(objectGetVal(c->argv[j + 2])), &ts) == C_OK) {
+                mmlClock tc = {ts, mmlOrigin(objectGetVal(c->argv[j + 3]), sdslen(objectGetVal(c->argv[j + 3])))};
+                if (!strcasecmp(name, "TDEL"))
+                    mmlApplyDel(&a, &id, tc);
+                else
+                    mmlApplySet(&a, &id, tc, c->argv[j + 4]);
+            }
+        }
+        mmlIdFree(&id);
+        j += n;
+    }
+    if (a.o && listTypeLength(a.o) == 0) {
+        dbDelete(c->db, c->argv[1]);
+        notifyKeyspaceEvent(NOTIFY_GENERIC, "del", c->argv[1], c->db->id);
+    }
+    mml.applying--;
+    mml.changes += a.changes + a.state;
+    if (a.changes) {
+        signalModifiedKey(c, c->db, c->argv[1]);
+        notifyKeyspaceEvent(NOTIFY_LIST, "listop", c->argv[1], c->db->id);
+    }
+    server.dirty++;
+    addReply(c, shared.ok);
+}
+
+/* ---------------------------------------------------------------------------------------------------------------- */
+
+static int mmlLocalContext(client *c) {
+    if (!server.active_replica || !server.multi_master || server.loading) return 0;
+    if (server.rreplay_exec_depth > 0 || c->id == CLIENT_ID_AOF) return 0;
+    client *cc = server.current_client;
+    if (cc == NULL || cc->flag.primary || cc->flag.replica || cc->slot_migration_job) return 0;
+    return 1;
+}
+
+static int mmlCommandKind(struct serverCommand *cmd) {
+    if (cmd->proc == lpushCommand || cmd->proc == rpushCommand || cmd->proc == lpushxCommand || cmd->proc == rpushxCommand)
+        return MML_KIND_PUSH;
+    if (cmd->proc == lpopCommand || cmd->proc == rpopCommand || cmd->proc == blpopCommand || cmd->proc == brpopCommand ||
+        cmd->proc == lmpopCommand || cmd->proc == blmpopCommand)
+        return MML_KIND_POP;
+    if (cmd->proc == lmoveCommand || cmd->proc == blmoveCommand || cmd->proc == rpoplpushCommand || cmd->proc == brpoplpushCommand)
+        return MML_KIND_MOVE;
+    if (cmd->proc == linsertCommand) return MML_KIND_INSERT;
+    if (cmd->proc == lsetCommand) return MML_KIND_SET;
+    if (cmd->proc == lremCommand) return MML_KIND_REM;
+    if (cmd->proc == ltrimCommand) return MML_KIND_TRIM;
+    return MML_KIND_OTHER;
+}
+
+static int mmlWhere(robj *arg, int *where) {
+    if (!sdsEncodedObject(arg)) return 0;
+    if (!strcasecmp(objectGetVal(arg), "left")) {
+        *where = LIST_HEAD;
+        return 1;
+    }
+    if (!strcasecmp(objectGetVal(arg), "right")) {
+        *where = LIST_TAIL;
+        return 1;
+    }
+    return 0;
+}
+
+/* Add a written key. A key that a pop names twice is added once: it is one list. */
+static void mmlCallAddKey(mmListCall *mc, robj *key) {
+    if (mc->kind != MML_KIND_MOVE)
+        for (int i = 0; i < mc->nkeys; i++)
+            if (equalStringObjects(mc->keys[i], key)) return;
+    mc->keys = zrealloc(mc->keys, sizeof(robj *) * (mc->nkeys + 1));
+    mc->keys[mc->nkeys++] = key;
+    incrRefCount(key);
+}
+
+/* The keys of a list write and its arguments. mc->arg holds the direction: bit 0 the side of the pop (1: tail),
+ * bit 1 the side of the push of a move (1: tail). */
+static int mmlCallParse(client *c, mmListCall *mc) {
+    struct serverCommand *cmd = c->cmd;
+    robj **argv = c->argv;
+    int argc = c->argc;
+    int from = LIST_HEAD, to = LIST_HEAD;
+    switch (mc->kind) {
+    case MML_KIND_PUSH:
+        mmlCallAddKey(mc, argv[1]);
+        mc->arg = (cmd->proc == rpushCommand || cmd->proc == rpushxCommand) ? 1 : 0;
+        return 1;
+    case MML_KIND_POP:
+        if (cmd->proc == lpopCommand || cmd->proc == rpopCommand) {
+            mmlCallAddKey(mc, argv[1]);
+            mc->arg = cmd->proc == rpopCommand;
+            return 1;
+        }
+        if (cmd->proc == blpopCommand || cmd->proc == brpopCommand) {
+            for (int j = 1; j < argc - 1; j++) mmlCallAddKey(mc, argv[j]);
+            mc->arg = cmd->proc == brpopCommand;
+            return 1;
+        } else {
+            int first = cmd->proc == lmpopCommand ? 2 : 3;
+            long long numkeys;
+            if (getLongLongFromObject(argv[first - 1], &numkeys) != C_OK || numkeys <= 0 || numkeys > argc - first - 1) return 0;
+            if (!mmlWhere(argv[first + numkeys], &from)) return 0;
+            for (int j = first; j < first + numkeys; j++) mmlCallAddKey(mc, argv[j]);
+            mc->arg = from == LIST_TAIL;
+            return 1;
+        }
+    case MML_KIND_MOVE:
+        if (cmd->proc == rpoplpushCommand || cmd->proc == brpoplpushCommand) {
+            from = LIST_TAIL;
+            to = LIST_HEAD;
+        } else if (argc < 5 || !mmlWhere(argv[3], &from) || !mmlWhere(argv[4], &to)) {
+            return 0;
+        }
+        mmlCallAddKey(mc, argv[1]);
+        mmlCallAddKey(mc, argv[2]);
+        mc->arg = (from == LIST_TAIL ? 1 : 0) | (to == LIST_TAIL ? 2 : 0);
+        return 1;
+    case MML_KIND_INSERT:
+    case MML_KIND_SET:
+    case MML_KIND_REM:
+    case MML_KIND_TRIM: mmlCallAddKey(mc, argv[1]); return 1;
+    default: {
+        getKeysResult result;
+        initGetKeysResult(&result);
+        int numkeys = getKeysFromCommand(cmd, argv, argc, &result);
+        for (int i = 0; i < numkeys; i++) {
+            int pos = result.keys[i].pos;
+            if (pos > 0 && pos < argc && !(result.keys[i].flags & CMD_KEY_RO)) mmlCallAddKey(mc, argv[pos]);
+        }
+        getKeysFreeResult(&result);
+        return 1;
+    }
+    }
+}
+
+static void mmlCallAddPos(mmListCall *mc, long pos) {
+    mc->pos = zrealloc(mc->pos, sizeof(long) * (mc->npos + 1));
+    mc->pos[mc->npos++] = pos;
+}
+
+/* Before a local list write: record the length of each key and, for LINSERT, LSET, LREM and LTRIM, the positions. */
+static void mmlCallPositions(client *c, mmListCall *mc, robj *o) {
+    long len = (long)listTypeLength(o);
+    if (mc->kind == MML_KIND_INSERT) {
+        listTypeIterator *li = listTypeInitIterator(o, 0, LIST_TAIL);
+        listTypeEntry entry;
+        long i = 0;
+        while (listTypeNext(li, &entry)) {
+            if (c->argc > 3 && listTypeEqual(&entry, c->argv[3])) {
+                mmlCallAddPos(mc, i);
+                break;
+            }
+            i++;
+        }
+        listTypeReleaseIterator(li);
+        mc->arg = c->argc > 2 && sdsEncodedObject(c->argv[2]) && !strcasecmp(objectGetVal(c->argv[2]), "after");
+    } else if (mc->kind == MML_KIND_SET) {
+        long long index;
+        if (c->argc > 2 && getLongLongFromObject(c->argv[2], &index) == C_OK) {
+            if (index < 0) index += len;
+            if (index >= 0 && index < len) mmlCallAddPos(mc, (long)index);
+        }
+    } else if (mc->kind == MML_KIND_REM) {
+        long long count;
+        if (c->argc < 4 || getLongLongFromObject(c->argv[2], &count) != C_OK) return;
+        int from_tail = count < 0;
+        if (count < 0) count = -count;
+        listTypeIterator *li = listTypeInitIterator(o, from_tail ? -1 : 0, from_tail ? LIST_HEAD : LIST_TAIL);
+        listTypeEntry entry;
+        long i = from_tail ? len - 1 : 0;
+        while (listTypeNext(li, &entry)) {
+            if (listTypeEqual(&entry, c->argv[3])) {
+                mmlCallAddPos(mc, i);
+                if (count && mc->npos == count) break;
+            }
+            i += from_tail ? -1 : 1;
+        }
+        listTypeReleaseIterator(li);
+    } else if (mc->kind == MML_KIND_TRIM) {
+        long long start, end;
+        if (c->argc < 4 || getLongLongFromObject(c->argv[2], &start) != C_OK || getLongLongFromObject(c->argv[3], &end) != C_OK) return;
+        long ltrim, rtrim;
+        if (start < 0) start = len + start;
+        if (end < 0) end = len + end;
+        if (start < 0) start = 0;
+        if (start > end || start >= len) {
+            ltrim = len;
+            rtrim = 0;
+        } else {
+            if (end >= len) end = len - 1;
+            ltrim = (long)start;
+            rtrim = len - (long)end - 1;
+        }
+        for (long i = 0; i < ltrim; i++) mmlCallAddPos(mc, i);
+        for (long i = len - rtrim; i < len; i++) mmlCallAddPos(mc, i);
+    }
+}
+
+/* Start a local list write of an active multi-master node. An expired key is removed first, as the command does it.
+ * A key that waits for its base clock (an expire has no frame) gets it now, as at the end of an execution unit. */
+int mmListBeforeCall(client *c, mmListCall *mc) {
+    struct serverCommand *cmd = c->cmd;
+    mc->active = 0;
+    if (cmd == NULL || !(cmd->flags & CMD_WRITE) || !(cmd->acl_categories & ACL_CATEGORY_LIST)) return 0;
+    if (cmd->acl_categories & (ACL_CATEGORY_SET | ACL_CATEGORY_SORTEDSET | ACL_CATEGORY_HASH | ACL_CATEGORY_STRING | ACL_CATEGORY_STREAM))
+        return 0;
+    if (cmd->proc == listopCommand || !mmlLocalContext(c)) return 0;
+    memset(mc, 0, sizeof(*mc));
+    mc->kind = mmlCommandKind(cmd);
+    mc->dbid = c->db->id;
+    if (!mmlCallParse(c, mc)) {
+        mmListCallRelease(mc);
+        return 0;
+    }
+    mc->before_len = zmalloc(sizeof(long) * (mc->nkeys ? mc->nkeys : 1));
+    mc->gens = zmalloc(sizeof(unsigned long long) * (mc->nkeys ? mc->nkeys : 1));
+    for (int i = 0; i < mc->nkeys; i++) {
+        robj *o = lookupKeyWriteWithFlags(c->db, mc->keys[i], LOOKUP_NOTOUCH | LOOKUP_NOHOTKEYS);
+        int is_list = o && o->type == OBJ_LIST;
+        mc->before_len[i] = is_list ? (long)listTypeLength(o) : 0;
+        mmListState *st = mmlStateGet(mc->dbid, mc->keys[i], is_list ? 1 : 0, NULL);
+        mc->gens[i] = st ? st->gen : 0;
+        if (i == 0 && o && o->type == OBJ_LIST) mmlCallPositions(c, mc, o);
+    }
+    if (mml.pending && dictSize(mml.pending)) mmlResolveAll((mmlClock){replicationMMNextLocalClock(), mmlOwnOrigin()}, 1);
+    mc->dirty = server.dirty;
+    mc->active = 1;
+    mml.applying++;
+    return 1;
+}
+
+static void mmlCallAddOps(mmListCall *mc, robj *key, robj **argv, int argc) {
+    mc->ops = zrealloc(mc->ops, sizeof(robj **) * (mc->nops + 1));
+    mc->ops_argc = zrealloc(mc->ops_argc, sizeof(int) * (mc->nops + 1));
+    mc->ops_key = zrealloc(mc->ops_key, sizeof(robj *) * (mc->nops + 1));
+    mc->ops[mc->nops] = argv;
+    mc->ops_argc[mc->nops] = argc;
+    mc->ops_key[mc->nops] = key;
+    incrRefCount(key);
+    mc->nops++;
+}
+
+/* A list write whose effect on the IDs is not known: the key goes to the peers as a write of the full key. */
+static void mmlCallFallback(mmListCall *mc, robj *key) {
+    mml.fallbacks++;
+    mmListNativeWrite(mc->dbid, key, 0);
+    mmlCallAddOps(mc, key, NULL, 0);
+}
+
+typedef struct mmlOpBuilder {
+    robj **argv;
+    int argc;
+    int cap;
+    mmlClock op;
+    mmlClock base;
+} mmlOpBuilder;
+
+static void mmlOpPush(mmlOpBuilder *b, robj *o) {
+    if (b->argc == b->cap) {
+        b->cap = b->cap ? b->cap * 2 : 16;
+        b->argv = zrealloc(b->argv, sizeof(robj *) * b->cap);
+    }
+    b->argv[b->argc++] = o;
+}
+
+static void mmlOpInit(mmlOpBuilder *b, robj *key, mmlClock op, mmlClock base) {
+    memset(b, 0, sizeof(*b));
+    b->op = op;
+    b->base = base;
+    mmlOpPush(b, createStringObject("LISTOP", 6));
+    incrRefCount(key);
+    mmlOpPush(b, key);
+    mmlOpPush(b, createStringObjectFromLongLong((long long)op.ts));
+    mmlOpPush(b, createStringObject(mml.origins[op.origin], sdslen(mml.origins[op.origin])));
+    mmlOpPush(b, createStringObjectFromLongLong((long long)base.ts));
+    mmlOpPush(b, createStringObject(mml.origins[base.origin], sdslen(mml.origins[base.origin])));
+}
+
+static void mmlOpAdd(mmlOpBuilder *b, const char *name, const mmlId *id, robj *value) {
+    mmlOpPush(b, createStringObject(name, strlen(name)));
+    mmlOpPush(b, mmlIdObject(id, b->op, b->base));
+    if (value) {
+        incrRefCount(value);
+        mmlOpPush(b, value);
+    }
+}
+
+/* Delete the element at index idx of the sequence of a local write, with a tombstone, and add DEL to the LISTOP. */
+static void mmlLocalDel(mmListState *st, mmlOpBuilder *b, size_t idx) {
+    mmlId id, copy;
+    mmlIdAt(st, idx, &id);
+    mmlIdCopy(&copy, &id);
+    mmlOpAdd(b, "DEL", &copy, NULL);
+    sds k = mmlIdKey(&copy);
+    mmlDictDel(st->sets, k);
+    mmlDictDel(st->psets, k);
+    mmlTombPut(st, k, b->op);
+    mmlIdFree(&copy);
+    mmlDeleteAt(st, idx);
+}
+
+/* Insert n new elements at index idx of the sequence of a local write. value(i) gives the value of the i-th new element. */
+static void mmlLocalIns(mmListState *st, mmlOpBuilder *b, size_t idx, long n, int at_head, int at_tail, robj *o) {
+    mmlId L, R;
+    const mmlId *lp = NULL, *rp = NULL;
+    if (at_head) {
+        if (st->has_bounds)
+            rp = &st->lo;
+        else if (st->len) {
+            mmlIdAt(st, 0, &R);
+            rp = &R;
+        }
+    } else if (at_tail) {
+        if (st->has_bounds)
+            lp = &st->hi;
+        else if (st->len) {
+            mmlIdAt(st, st->len - 1, &L);
+            lp = &L;
+        }
+    } else {
+        if (idx > 0) {
+            mmlIdAt(st, idx - 1, &L);
+            lp = &L;
+        }
+        if (idx < st->len) {
+            mmlIdAt(st, idx, &R);
+            rp = &R;
+        }
+    }
+    mmlId lcopy, rcopy;
+    if (lp) mmlIdCopy(&lcopy, lp);
+    if (rp) mmlIdCopy(&rcopy, rp);
+    mmlId *ids = zmalloc(sizeof(mmlId) * n);
+    mmlAlloc(lp ? &lcopy : NULL, rp ? &rcopy : NULL, n, b->op, ids);
+    if (lp) mmlIdFree(&lcopy);
+    if (rp) mmlIdFree(&rcopy);
+    for (long i = 0; i < n; i++) {
+        robj *v = mmlObjGet(o, idx + i);
+        mmlOpAdd(b, "INS", &ids[i], v);
+        decrRefCount(v);
+        mmlInsertAt(st, idx + i, &ids[i]);
+        mmlIdFree(&ids[i]);
+    }
+    zfree(ids);
+}
+
+void mmListAfterCall(client *c, mmListCall *mc) {
+    if (!mc->active) return;
+    mml.applying--;
+    if (server.dirty == mc->dirty) return;
+    mc->ts = replicationMMNextLocalClock();
+    mmlClock op = {mc->ts, mmlOwnOrigin()};
+    serverDb *db = createDatabaseIfNeeded(mc->dbid);
+    int same_key = mc->kind == MML_KIND_MOVE && mc->nkeys == 2 && equalStringObjects(mc->keys[0], mc->keys[1]);
+    for (int i = 0; i < mc->nkeys; i++) {
+        robj *key = mc->keys[i];
+        if (same_key && i == 1) break;
+        robj *o = dbFind(db, objectGetVal(key));
+        if (o && o->type != OBJ_LIST) continue;
+        long after = o ? (long)listTypeLength(o) : 0;
+        long before = mc->before_len[i];
+        int changed = after != before || mc->kind == MML_KIND_SET || mc->kind == MML_KIND_OTHER || same_key;
+        if (!changed) continue;
+        mmListState *st = mmlStateGet(mc->dbid, key, 0, NULL);
+        if (st && mc->gens[i] && st->gen != mc->gens[i]) before = 0;
+        if (st == NULL && before == 0) st = mmlStateGet(mc->dbid, key, 2, NULL);
+        if (st == NULL || st->pending || (long)st->len != before || mc->kind == MML_KIND_OTHER) {
+            mmlCallFallback(mc, key);
+            continue;
+        }
+        mmlOpBuilder b;
+        mmlOpInit(&b, key, op, st->base);
+        int ok = 1;
+        int pop_tail = mc->arg & 1;
+        switch (mc->kind) {
+        case MML_KIND_PUSH: {
+            long n = after - before;
+            if (n < 0) {
+                ok = 0;
+                break;
+            }
+            if (n == 0) break;
+            if (mc->arg & 1)
+                mmlLocalIns(st, &b, st->len, n, 0, 1, o);
+            else
+                mmlLocalIns(st, &b, 0, n, 1, 0, o);
+            break;
+        }
+        case MML_KIND_POP: {
+            long n = before - after;
+            if (n < 0) {
+                ok = 0;
+                break;
+            }
+            for (long j = 0; j < n; j++) mmlLocalDel(st, &b, pop_tail ? st->len - 1 : 0);
+            break;
+        }
+        case MML_KIND_MOVE: {
+            int push_tail = (mc->arg & 2) != 0;
+            if (same_key) {
+                if (before == 0 || after != before) {
+                    ok = after == before;
+                    break;
+                }
+                mmlLocalDel(st, &b, pop_tail ? st->len - 1 : 0);
+                mmlLocalIns(st, &b, push_tail ? st->len : 0, 1, !push_tail, push_tail, o);
+            } else if (i == 0) {
+                long n = before - after;
+                if (n < 0 || n > 1) {
+                    ok = 0;
+                    break;
+                }
+                if (n == 1) mmlLocalDel(st, &b, pop_tail ? st->len - 1 : 0);
+            } else {
+                long n = after - before;
+                if (n < 0 || n > 1) {
+                    ok = 0;
+                    break;
+                }
+                if (n == 1) mmlLocalIns(st, &b, push_tail ? st->len : 0, 1, !push_tail, push_tail, o);
+            }
+            break;
+        }
+        case MML_KIND_INSERT:
+            if (after == before) break;
+            if (after != before + 1 || mc->npos != 1) {
+                ok = 0;
+                break;
+            }
+            mmlLocalIns(st, &b, (size_t)(mc->pos[0] + (mc->arg ? 1 : 0)), 1, 0, 0, o);
+            break;
+        case MML_KIND_SET: {
+            if (mc->npos != 1 || after != before) {
+                ok = 0;
+                break;
+            }
+            mmlId id, copy;
+            mmlIdAt(st, (size_t)mc->pos[0], &id);
+            mmlIdCopy(&copy, &id);
+            robj *v = mmlObjGet(o, (size_t)mc->pos[0]);
+            mmlOpAdd(&b, "SET", &copy, v);
+            decrRefCount(v);
+            mmlClockPut(&st->sets, mmlIdKey(&copy), op, 0);
+            mmlIdFree(&copy);
+            break;
+        }
+        case MML_KIND_REM:
+        case MML_KIND_TRIM: {
+            if (before - after != mc->npos) {
+                ok = 0;
+                break;
+            }
+            int ascending = mc->npos < 2 || mc->pos[0] < mc->pos[mc->npos - 1];
+            for (long j = 0; j < mc->npos; j++) mmlLocalDel(st, &b, (size_t)mc->pos[ascending ? mc->npos - 1 - j : j]);
+            break;
+        }
+        }
+        if (!ok || (long)st->len != after) {
+            for (int j = 0; j < b.argc; j++) decrRefCount(b.argv[j]);
+            zfree(b.argv);
+            serverLog(LL_WARNING, "MM list: the change of a list by %s is not known. The key goes to the peers as a write of the full key.", c->cmd->fullname);
+            mmlCallFallback(mc, key);
+            continue;
+        }
+        if (b.argc > 6)
+            mmlCallAddOps(mc, key, b.argv, b.argc);
+        else {
+            for (int j = 0; j < b.argc; j++) decrRefCount(b.argv[j]);
+            zfree(b.argv);
+        }
+    }
+}
+
+/* The argv of a write of the full key: RESTORE ... REPLACE [ABSTTL], or DEL if the key does not exist. */
+static robj **mmlFullKeyArgv(int dbid, robj *key, int *argcp) {
+    serverDb *db = createDatabaseIfNeeded(dbid);
+    robj *o = dbFind(db, objectGetVal(key));
+    robj **argv;
+    if (o == NULL) {
+        argv = zmalloc(sizeof(robj *) * 2);
+        argv[0] = createStringObject("DEL", 3);
+        argv[1] = key;
+        incrRefCount(key);
+        *argcp = 2;
+        return argv;
+    }
+    rio payload;
+    createDumpPayload(&payload, o, key, dbid);
+    long long expire = getExpire(db, key);
+    int argc = expire == -1 ? 5 : 6;
+    argv = zmalloc(sizeof(robj *) * argc);
+    argv[0] = createStringObject("RESTORE", 7);
+    argv[1] = key;
+    incrRefCount(key);
+    argv[2] = createStringObjectFromLongLong(expire == -1 ? 0 : expire);
+    argv[3] = createObject(OBJ_STRING, payload.io.buffer.ptr);
+    argv[4] = createStringObject("REPLACE", 7);
+    if (expire != -1) argv[5] = createStringObject("ABSTTL", 6);
+    *argcp = argc;
+    return argv;
+}
+
+/* Propagate a local list write: a LISTOP for each written key, or a write of the full key. All have the clock of the
+ * write: a key that waits for its base clock gets it from the first propagated command. */
+void mmListPropagate(mmListCall *mc, int target, int slot) {
+    mml.propagating++;
+    for (int i = 0; i < mc->nops; i++) {
+        if (mc->ops[i] == NULL) {
+            int argc;
+            robj **argv = mmlFullKeyArgv(mc->dbid, mc->ops_key[i], &argc);
+            server.mm_op_ts = mc->ts;
+            alsoPropagate(mc->dbid, argv, argc, target, slot);
+            for (int j = 0; j < argc; j++) decrRefCount(argv[j]);
+            zfree(argv);
+        } else {
+            server.mm_op_ts = mc->ts;
+            alsoPropagate(mc->dbid, mc->ops[i], mc->ops_argc[i], target, slot);
+        }
+    }
+    server.mm_op_ts = 0;
+    mml.propagating--;
+}
+
+/* A list write of an active multi-master node that does not come from a list command of a client (a module that
+ * replicates a list command itself, for example) goes out as a write of the full key, so the list IDs stay the same on
+ * all nodes. Return 1 if the write was propagated here. */
+int mmListNativePropagate(int dbid, robj **argv, int argc, int target, int slot) {
+    if (mml.propagating || server.loading || server.rreplay_exec_depth > 0 || argc < 2) return 0;
+    client *cc = server.current_client;
+    if (cc && (cc->flag.primary || cc->flag.replica || cc->slot_migration_job || cc->id == CLIENT_ID_AOF)) return 0;
+    struct serverCommand *cmd = lookupCommand(argv, argc);
+    if (cmd == NULL || cmd->proc == listopCommand || !(cmd->flags & CMD_WRITE) || !(cmd->acl_categories & ACL_CATEGORY_LIST)) return 0;
+    if (cmd->acl_categories & (ACL_CATEGORY_SET | ACL_CATEGORY_SORTEDSET | ACL_CATEGORY_HASH | ACL_CATEGORY_STRING | ACL_CATEGORY_STREAM))
+        return 0;
+    getKeysResult result;
+    initGetKeysResult(&result);
+    int numkeys = getKeysFromCommand(cmd, argv, argc, &result);
+    mml.propagating++;
+    mml.fallbacks++;
+    for (int i = 0; i < numkeys; i++) {
+        int pos = result.keys[i].pos;
+        if (pos <= 0 || pos >= argc || (result.keys[i].flags & CMD_KEY_RO)) continue;
+        int fargc;
+        mmListNativeWrite(dbid, argv[pos], 0);
+        robj **fargv = mmlFullKeyArgv(dbid, argv[pos], &fargc);
+        alsoPropagate(dbid, fargv, fargc, target, slot);
+        for (int j = 0; j < fargc; j++) decrRefCount(fargv[j]);
+        zfree(fargv);
+    }
+    mml.propagating--;
+    getKeysFreeResult(&result);
+    return 1;
+}
+
+void mmListCallRelease(mmListCall *mc) {
+    for (int i = 0; i < mc->nkeys; i++) decrRefCount(mc->keys[i]);
+    for (int i = 0; i < mc->nops; i++) {
+        if (mc->ops[i]) {
+            for (int j = 0; j < mc->ops_argc[i]; j++) decrRefCount(mc->ops[i][j]);
+            zfree(mc->ops[i]);
+        }
+        decrRefCount(mc->ops_key[i]);
+    }
+    zfree(mc->keys);
+    zfree(mc->before_len);
+    zfree(mc->gens);
+    zfree(mc->pos);
+    zfree(mc->ops);
+    zfree(mc->ops_argc);
+    zfree(mc->ops_key);
+    memset(mc, 0, sizeof(*mc));
+}
+
+/* ---------------------------------------------------------------------------------------------------------------- */
+
+typedef struct mmlWriter {
+    sds body;
+    sds table;
+    uint32_t ntable;
+    int32_t *map;
+} mmlWriter;
+
+static void mmlPutU8(sds *s, uint8_t v) {
+    *s = sdscatlen(*s, &v, 1);
+}
+
+static void mmlPutU32(sds *s, uint32_t v) {
+    unsigned char b[4] = {(unsigned char)(v >> 24), (unsigned char)(v >> 16), (unsigned char)(v >> 8), (unsigned char)v};
+    *s = sdscatlen(*s, b, 4);
+}
+
+static void mmlPutU64(sds *s, uint64_t v) {
+    mmlPutU32(s, (uint32_t)(v >> 32));
+    mmlPutU32(s, (uint32_t)v);
+}
+
+static uint32_t mmlWOrigin(mmlWriter *w, uint32_t origin) {
+    if (w->map[origin] < 0) {
+        w->map[origin] = (int32_t)w->ntable++;
+        mmlPutU32(&w->table, (uint32_t)sdslen(mml.origins[origin]));
+        w->table = sdscatsds(w->table, mml.origins[origin]);
+    }
+    return (uint32_t)w->map[origin];
+}
+
+static void mmlWClock(mmlWriter *w, mmlClock c) {
+    mmlPutU64(&w->body, c.ts);
+    mmlPutU32(&w->body, mmlWOrigin(w, c.origin));
+}
+
+static void mmlWId(mmlWriter *w, const mmlId *id) {
+    mmlPutU32(&w->body, id->depth);
+    for (uint32_t i = 0; i <= id->depth; i++) {
+        mmlLevel l;
+        mmlIdLevel(id, i, &l);
+        mmlPutU64(&w->body, l.digit);
+        mmlWClock(w, (mmlClock){l.ts, l.origin});
+    }
+}
+
+static void mmlWKeyedClocks(mmlWriter *w, dict *d) {
+    mmlPutU32(&w->body, d ? (uint32_t)dictSize(d) : 0);
+    if (d == NULL) return;
+    dictIterator *di = dictGetIterator(d);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        mmlId id;
+        mmlIdFromKey(dictGetKey(de), &id);
+        mmlWId(w, &id);
+        mmlIdFree(&id);
+        mmlWClock(w, *(mmlClock *)dictGetVal(de));
+    }
+    dictReleaseIterator(di);
+}
+
+/* Binary form of the state of a key: version, origin table, then the body (base clock, flags (bit 0 pending, bit 1
+ * native), floor, bounds, IDs, tombstones, set clocks, pending sets). Origins in the body are indexes into the table of the encoding. */
+static sds mmlEncode(const mmListState *st) {
+    mmlWriter w = {sdsempty(), sdsempty(), 0, zmalloc(sizeof(int32_t) * mml.norigins)};
+    for (uint32_t i = 0; i < mml.norigins; i++) w.map[i] = -1;
+    mmlWClock(&w, st->base);
+    mmlPutU8(&w.body, (uint8_t)((st->pending ? 1 : 0) | (st->native ? 2 : 0)));
+    mmlPutU64(&w.body, st->floor);
+    mmlPutU8(&w.body, (uint8_t)st->has_bounds);
+    if (st->has_bounds) {
+        mmlWId(&w, &st->lo);
+        mmlWId(&w, &st->hi);
+    }
+    mmlPutU64(&w.body, st->len);
+    mmlPutU32(&w.body, (uint32_t)st->nchunks);
+    for (size_t k = 0; k < st->nchunks; k++) {
+        const mmlChunk *ch = &st->chunks[k];
+        mmlPutU8(&w.body, (uint8_t)ch->base);
+        mmlPutU32(&w.body, ch->count);
+        if (ch->base)
+            mmlPutU64(&w.body, ch->first);
+        else
+            for (uint32_t j = 0; j < ch->count; j++) mmlWId(&w, &ch->ids[j]);
+    }
+    mmlWKeyedClocks(&w, st->tombs);
+    mmlWKeyedClocks(&w, st->sets);
+    mmlPutU32(&w.body, st->psets ? (uint32_t)dictSize(st->psets) : 0);
+    if (st->psets) {
+        dictIterator *di = dictGetIterator(st->psets);
+        dictEntry *de;
+        while ((de = dictNext(di)) != NULL) {
+            mmlPendingSet *ps = dictGetVal(de);
+            mmlId id;
+            mmlIdFromKey(dictGetKey(de), &id);
+            mmlWId(&w, &id);
+            mmlIdFree(&id);
+            mmlWClock(&w, ps->clock);
+            robj *v = getDecodedObject(ps->value);
+            mmlPutU32(&w.body, (uint32_t)sdslen(objectGetVal(v)));
+            w.body = sdscatsds(w.body, objectGetVal(v));
+            decrRefCount(v);
+        }
+        dictReleaseIterator(di);
+    }
+    sds out = sdsempty();
+    mmlPutU8(&out, MML_ENC_VERSION);
+    mmlPutU32(&out, w.ntable);
+    out = sdscatsds(out, w.table);
+    out = sdscatsds(out, w.body);
+    sdsfree(w.table);
+    sdsfree(w.body);
+    zfree(w.map);
+    return out;
+}
+
+typedef struct mmlReader {
+    const unsigned char *p;
+    const unsigned char *end;
+    int err;
+    uint32_t *map;
+    uint32_t nmap;
+} mmlReader;
+
+static uint64_t mmlGetN(mmlReader *r, int n) {
+    if (r->err || r->end - r->p < n) {
+        r->err = 1;
+        return 0;
+    }
+    uint64_t v = 0;
+    for (int i = 0; i < n; i++) v = (v << 8) | r->p[i];
+    r->p += n;
+    return v;
+}
+
+static mmlClock mmlRClock(mmlReader *r) {
+    mmlClock c;
+    c.ts = mmlGetN(r, 8);
+    uint32_t o = (uint32_t)mmlGetN(r, 4);
+    if (o >= r->nmap) {
+        r->err = 1;
+        o = 0;
+    }
+    c.origin = r->err ? 0 : r->map[o];
+    return c;
+}
+
+static int mmlRId(mmlReader *r, mmlId *id) {
+    uint32_t depth = (uint32_t)mmlGetN(r, 4);
+    if (r->err || depth > 1u << 20 || (size_t)(r->end - r->p) < (size_t)(depth + 1) * 20) {
+        r->err = 1;
+        return C_ERR;
+    }
+    mmlLevel *levels = zmalloc(sizeof(mmlLevel) * (depth + 1));
+    for (uint32_t i = 0; i <= depth; i++) {
+        levels[i].digit = mmlGetN(r, 8);
+        mmlClock c = mmlRClock(r);
+        levels[i].ts = c.ts;
+        levels[i].origin = c.origin;
+    }
+    if (r->err) {
+        zfree(levels);
+        return C_ERR;
+    }
+    mmlIdFromLevels(id, levels, depth + 1);
+    zfree(levels);
+    return C_OK;
+}
+
+static int mmlRKeyedClocks(mmlReader *r, dict **d, int tombs) {
+    uint32_t n = (uint32_t)mmlGetN(r, 4);
+    for (uint32_t i = 0; i < n && !r->err; i++) {
+        mmlId id;
+        if (mmlRId(r, &id) != C_OK) return C_ERR;
+        mmlClock c = mmlRClock(r);
+        sds k = mmlIdKey(&id);
+        mmlIdFree(&id);
+        size_t before = *d ? dictSize(*d) : 0;
+        mmlClockPut(d, k, c, 1);
+        if (tombs) mml.tombstones += dictSize(*d) - before;
+    }
+    return r->err ? C_ERR : C_OK;
+}
+
+static mmListState *mmlDecode(const char *buf, size_t len) {
+    mmlReader r = {(const unsigned char *)buf, (const unsigned char *)buf + len, 0, NULL, 0};
+    if (mmlGetN(&r, 1) != MML_ENC_VERSION) return NULL;
+    uint32_t ntable = (uint32_t)mmlGetN(&r, 4);
+    if (r.err || ntable > len) return NULL;
+    r.map = zmalloc(sizeof(uint32_t) * (ntable ? ntable : 1));
+    r.nmap = ntable;
+    for (uint32_t i = 0; i < ntable; i++) {
+        uint32_t olen = (uint32_t)mmlGetN(&r, 4);
+        if (r.err || (size_t)(r.end - r.p) < olen) {
+            zfree(r.map);
+            return NULL;
+        }
+        r.map[i] = mmlOrigin((const char *)r.p, olen);
+        r.p += olen;
+    }
+    mmListState *st = zcalloc(sizeof(*st));
+    st->gen = ++mml.gen;
+    st->base = mmlRClock(&r);
+    uint8_t flags = (uint8_t)mmlGetN(&r, 1);
+    st->pending = flags & 1;
+    st->native = (flags & 2) != 0;
+    st->floor = mmlGetN(&r, 8);
+    st->has_bounds = (int)mmlGetN(&r, 1);
+    if (st->has_bounds && !r.err) {
+        if (mmlRId(&r, &st->lo) != C_OK) {
+            st->has_bounds = 0;
+            goto err;
+        }
+        if (mmlRId(&r, &st->hi) != C_OK) {
+            mmlIdFree(&st->lo);
+            st->has_bounds = 0;
+            goto err;
+        }
+    }
+    uint64_t total = mmlGetN(&r, 8);
+    uint32_t nchunks = (uint32_t)mmlGetN(&r, 4);
+    for (uint32_t k = 0; k < nchunks && !r.err; k++) {
+        int base = (int)mmlGetN(&r, 1);
+        uint32_t count = (uint32_t)mmlGetN(&r, 4);
+        if (r.err || count == 0 || (!base && count > MML_CHUNK)) goto err;
+        mmlChunk *ch = mmlChunkInsert(st, st->nchunks);
+        if (base) {
+            ch->base = 1;
+            ch->first = mmlGetN(&r, 8);
+            ch->count = count;
+        } else {
+            mmlChunkMakeExplicit(ch);
+            for (uint32_t j = 0; j < count; j++) {
+                if (mmlRId(&r, &ch->ids[j]) != C_OK) goto err;
+                ch->count++;
+                mml.explicit_ids++;
+            }
+        }
+        st->len += count;
+    }
+    if (r.err || st->len != total) goto err;
+    for (size_t i = 1; i < st->len; i++) {
+        mmlId a, b;
+        mmlIdAt(st, i - 1, &a);
+        mmlIdAt(st, i, &b);
+        if (mmlIdCmp(&a, &b) >= 0) goto err;
+    }
+    if (mmlRKeyedClocks(&r, &st->tombs, 1) != C_OK || mmlRKeyedClocks(&r, &st->sets, 0) != C_OK) goto err;
+    uint32_t npsets = (uint32_t)mmlGetN(&r, 4);
+    for (uint32_t i = 0; i < npsets && !r.err; i++) {
+        mmlId id;
+        if (mmlRId(&r, &id) != C_OK) goto err;
+        mmlClock c = mmlRClock(&r);
+        uint32_t vlen = (uint32_t)mmlGetN(&r, 4);
+        if (r.err || (size_t)(r.end - r.p) < vlen) {
+            mmlIdFree(&id);
+            goto err;
+        }
+        if (st->psets == NULL) st->psets = dictCreate(&mmlPendingSetDictType);
+        mmlPendingSet *ps = zmalloc(sizeof(*ps));
+        ps->clock = c;
+        ps->value = createStringObject((const char *)r.p, vlen);
+        r.p += vlen;
+        sds k = mmlIdKey(&id);
+        mmlIdFree(&id);
+        if (dictAdd(st->psets, k, ps) != DICT_OK) {
+            sdsfree(k);
+            decrRefCount(ps->value);
+            zfree(ps);
+        }
+    }
+    if (r.err || r.p != r.end) goto err;
+    zfree(r.map);
+    return st;
+err:
+    zfree(r.map);
+    mmlStateFree(st);
+    return NULL;
+}
+
+int mmListHasState(const char *mvcc_key, size_t len) {
+    if (mml.states == NULL) return 0;
+    sds mk = sdsnewlen(mvcc_key, len);
+    int found = mmlFindState(mk) != NULL;
+    sdsfree(mk);
+    return found;
+}
+
+char *mmListEncodeState(const char *mvcc_key, size_t len) {
+    sds mk = sdsnewlen(mvcc_key, len);
+    mmListState *st = mmlFindState(mk);
+    sdsfree(mk);
+    return st ? mmlEncode(st) : NULL;
+}
+
+/* Set the state of a key from its binary form (RDB AUX field, MVCCSTATE LIST, slot migration). */
+int mmListLoadState(const char *mvcc_key, size_t keylen, const char *buf, size_t len) {
+    mmListState *st = mmlDecode(buf, len);
+    if (st == NULL) return C_ERR;
+    if (mml.states == NULL) mml.states = dictCreate(&mmlStateDictType);
+    server.mm_list_tracking = 1;
+    sds mk = sdsnewlen(mvcc_key, keylen);
+    if (mml.pending) dictDelete(mml.pending, mk);
+    dictEntry *de = dictFind(mml.states, mk);
+    if (de) {
+        mmlStateFree(dictGetVal(de));
+        dictSetVal(mml.states, de, st);
+    } else {
+        dictAdd(mml.states, sdsdup(mk), st);
+    }
+    if (st->pending) mmlPendingAdd(mk);
+    sdsfree(mk);
+    return C_OK;
+}
+
+void mmListDropState(const char *mvcc_key, size_t len) {
+    if (mml.states == NULL) return;
+    sds mk = sdsnewlen(mvcc_key, len);
+    mmlDropState(mk);
+    sdsfree(mk);
+}
+
+/* The base clock of a key that waits for it (MVCCSTATE LISTBASE of the AOF or of the primary). */
+int mmListApplyBase(const char *mvcc_key, size_t keylen, uint64_t ts, const char *origin) {
+    sds mk = sdsnewlen(mvcc_key, keylen);
+    mmListState *st = mmlFindState(mk);
+    if (st && st->pending) mmlResolve(mk, st, (mmlClock){ts, mmlOrigin(origin, strlen(origin))});
+    sdsfree(mk);
+    return C_OK;
+}
+
+int mmListBase(const char *mvcc_key, size_t len, uint64_t *ts, const char **origin) {
+    sds mk = sdsnewlen(mvcc_key, len);
+    mmListState *st = mmlFindState(mk);
+    sdsfree(mk);
+    if (st == NULL || st->pending) return 0;
+    *ts = st->base.ts;
+    *origin = mml.origins[st->base.origin];
+    return 1;
+}
+
+unsigned long mmListStateCount(void) {
+    return mml.states ? dictSize(mml.states) : 0;
+}
+
+int mmListForEach(int (*fn)(const char *mvcc_key, size_t len, void *privdata), void *privdata) {
+    if (mml.states == NULL) return C_OK;
+    dictIterator *di = dictGetSafeIterator(mml.states);
+    dictEntry *de;
+    int ret = C_OK;
+    while (ret == C_OK && (de = dictNext(di)) != NULL) {
+        sds mk = dictGetKey(de);
+        ret = fn(mk, sdslen(mk), privdata);
+    }
+    dictReleaseIterator(di);
+    return ret;
+}
+
+/* ---------------------------------------------------------------------------------------------------------------- */
+
+static mmListState *mmlStateForClock(int dbid, robj *key, uint64_t ts, const char *tie_break, mmlClock *w) {
+    mmListState *st = mmlStateGet(dbid, key, 0, NULL);
+    if (st == NULL || st->pending || st->native) return NULL;
+    *w = (mmlClock){ts, mmlTieBreakOrigin(tie_break)};
+    return mmlClockCmp(*w, st->base) > 0 ? st : NULL;
+}
+
+/* Return 1 if an old write of the full key with clock (ts, tie_break) is concurrent with the list writes of the key:
+ * it is newer than the base clock. */
+int mmListKeyIsConcurrent(int dbid, robj *key, uint64_t ts, const char *tie_break) {
+    mmlClock w;
+    return mmlStateForClock(dbid, key, ts, tie_break, &w) != NULL;
+}
+
+static void mmlExecOps(int dbid, mmlOpBuilder *b) {
+    if (b->argc > 6)
+        replicationMMExecLocal(dbid, b->argv, b->argc);
+    else {
+        for (int j = 0; j < b->argc; j++) decrRefCount(b->argv[j]);
+        zfree(b->argv);
+    }
+    b->argv = NULL;
+    b->argc = b->cap = 0;
+}
+
+/* An old delete of the full key (DEL, a flush, a lost write of another type) with clock (ts, tie_break): the elements that
+ * are not newer go. It goes to the AOF as LISTOP RESET. A flush has no tie-break: as in mmListFlushed(), its origin is "~".
+ * Return 1 if the key has a list state. */
+int mmListApplyOldDelete(int dbid, robj *key, uint64_t ts, const char *tie_break) {
+    mmlClock w;
+    mmListState *st = mmlStateForClock(dbid, key, ts, tie_break ? tie_break : "~", &w);
+    if (st == NULL) return mmlStateGet(dbid, key, 0, NULL) != NULL;
+    mmlOpBuilder b;
+    mmlOpInit(&b, key, w, st->base);
+    mmlOpPush(&b, createStringObject("RESET", 5));
+    mmlOpPush(&b, createStringObjectFromLongLong((long long)w.ts));
+    mmlOpPush(&b, createStringObject(mml.origins[w.origin], sdslen(mml.origins[w.origin])));
+    mmlExecOps(dbid, &b);
+    return 1;
+}
+
+typedef struct mmlSaved {
+    int dbid;
+    robj *key;
+    mmlClock w;
+    mmlOpBuilder extra;
+} mmlSaved;
+
+static void mmlNewerTombs(mmlOpBuilder *b, dict *d, mmlClock w, int psets) {
+    if (d == NULL) return;
+    dictIterator *di = dictGetIterator(d);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        mmlClock c = psets ? ((mmlPendingSet *)dictGetVal(de))->clock : *(mmlClock *)dictGetVal(de);
+        if (mmlClockCmp(c, w) <= 0) continue;
+        mmlId id;
+        mmlIdFromKey(dictGetKey(de), &id);
+        mmlOpPush(b, createStringObject(psets ? "TSET" : "TDEL", 4));
+        sds t = sdsempty();
+        mmlIdCatText(&t, &id, (mmlClock){UINT64_MAX, 0}, (mmlClock){UINT64_MAX, 0});
+        mmlOpPush(b, createObject(OBJ_STRING, t));
+        mmlOpPush(b, createStringObjectFromLongLong((long long)c.ts));
+        mmlOpPush(b, createStringObject(mml.origins[c.origin], sdslen(mml.origins[c.origin])));
+        if (psets) {
+            robj *v = ((mmlPendingSet *)dictGetVal(de))->value;
+            incrRefCount(v);
+            mmlOpPush(b, v);
+        }
+        mmlIdFree(&id);
+    }
+    dictReleaseIterator(di);
+}
+
+/* Add the operations that give the elements, set clocks, tombstones and pending sets of st that are newer than w to
+ * another value of the key. IDs are written with explicit clocks. Return the number of elements. */
+static long mmlNewerOps(mmListState *st, robj *o, mmlClock w, mmlOpBuilder *b) {
+    mmlClock none = {UINT64_MAX, 0};
+    long ins = 0;
+    if (o && st->len == listTypeLength(o)) {
+        listTypeIterator *li = listTypeInitIterator(o, 0, LIST_TAIL);
+        listTypeEntry entry;
+        for (size_t k = 0; k < st->nchunks; k++) {
+            mmlChunk *ch = &st->chunks[k];
+            for (uint32_t off = 0; off < ch->count; off++) {
+                serverAssert(listTypeNext(li, &entry));
+                mmlId id;
+                mmlChunkId(st, ch, off, &id);
+                if (ch->base || mmlClockCmp(mmlIdClock(&id), w) <= 0) continue;
+                robj *v = listTypeGet(&entry);
+                sds t = sdsempty();
+                mmlIdCatText(&t, &id, none, none);
+                ins++;
+                mmlOpPush(b, createStringObject("INS", 3));
+                mmlOpPush(b, createObject(OBJ_STRING, t));
+                mmlOpPush(b, v);
+                sds key = mmlIdKey(&id);
+                mmlClock *sc = mmlClockGet(st->sets, key);
+                sdsfree(key);
+                if (sc) {
+                    t = sdsempty();
+                    mmlIdCatText(&t, &id, none, none);
+                    mmlOpPush(b, createStringObject("TSET", 4));
+                    mmlOpPush(b, createObject(OBJ_STRING, t));
+                    mmlOpPush(b, createStringObjectFromLongLong((long long)sc->ts));
+                    mmlOpPush(b, createStringObject(mml.origins[sc->origin], sdslen(mml.origins[sc->origin])));
+                    incrRefCount(v);
+                    mmlOpPush(b, v);
+                }
+            }
+        }
+        listTypeReleaseIterator(li);
+    }
+    mmlNewerTombs(b, st->tombs, w, 0);
+    mmlNewerTombs(b, st->psets, w, 1);
+    return ins;
+}
+
+/* Before an old write of the full key with clock (ts, tie_break) that is newer than the base clock: keep the newer list
+ * writes (elements, set clocks, tombstones and pending sets that are newer than the write). mmListRestoreNewer()
+ * applies them again after the write. Return NULL if the key has no list state or the write is not newer than it. */
+void *mmListSaveNewer(int dbid, robj *key, uint64_t ts, const char *tie_break) {
+    mmlClock w;
+    mmListState *st = mmlStateForClock(dbid, key, ts, tie_break, &w);
+    if (st == NULL) return NULL;
+    robj *o = dbFind(createDatabaseIfNeeded(dbid), objectGetVal(key));
+    if (o && o->type != OBJ_LIST) o = NULL;
+    mmlSaved *s = zcalloc(sizeof(*s));
+    s->dbid = dbid;
+    s->key = key;
+    incrRefCount(key);
+    s->w = w;
+    s->extra.op = w;
+    mmlNewerOps(st, o, w, &s->extra);
+    return s;
+}
+
+/* After the old write of the full key (and its stamp): apply the kept list writes again, as LISTOP (also in the AOF).
+ * If the write made a key of another type, a newer list write wins, as a newer LISTOP frame removes a key of another
+ * type (mvccResolveTypeConflicts()): the key is removed first. */
+void mmListRestoreNewer(void *saved) {
+    mmlSaved *s = saved;
+    if (s == NULL) return;
+    serverDb *db = createDatabaseIfNeeded(s->dbid);
+    robj *o = dbFind(db, objectGetVal(s->key));
+    if (s->extra.argc) {
+        if (o && o->type != OBJ_LIST) {
+            robj **argv = zmalloc(sizeof(robj *) * 2);
+            argv[0] = createStringObject("DEL", 3);
+            argv[1] = s->key;
+            incrRefCount(s->key);
+            replicationMMExecLocal(s->dbid, argv, 2);
+        }
+        sds mk = NULL;
+        mmListState *st = mmlStateGet(s->dbid, s->key, 2, &mk);
+        if (st->pending) mmlResolve(mk, st, s->w);
+        sdsfree(mk);
+        mmlOpBuilder b;
+        mmlOpInit(&b, s->key, s->w, st->base);
+        for (int j = 0; j < s->extra.argc; j++) mmlOpPush(&b, s->extra.argv[j]);
+        s->extra.argc = 0;
+        mmlExecOps(s->dbid, &b);
+    }
+    zfree(s->extra.argv);
+    decrRefCount(s->key);
+    zfree(s);
+}
+
+/* Full sync with merge: merge the peer list of a key (peer_val, NULL if the peer has no key, and its state) into the
+ * local list. The side with the newer base clock gives the start value; the newer list writes of the other side
+ * are applied as LISTOP. A peer without a state has base IDs, and its key clock (peer_ts, peer_tie_break) as base clock.
+ * Return 1 if the local key changed. */
+int mmListMerge(int dbid, robj *key, robj *peer_val, const char *peer_state, size_t peer_len, uint64_t peer_ts, const char *peer_tie_break) {
+    serverDb *db = createDatabaseIfNeeded(dbid);
+    if (peer_val && peer_val->type != OBJ_LIST) return 0;
+    mmListState *ps = peer_state ? mmlDecode(peer_state, peer_len) : NULL;
+    if (ps == NULL) {
+        ps = zcalloc(sizeof(*ps));
+        ps->base = (mmlClock){peer_ts, mmlTieBreakOrigin(peer_ts ? peer_tie_break : NULL)};
+        ps->gen = ++mml.gen;
+        if (peer_val) mmlStateSetBase(ps, listTypeLength(peer_val));
+    }
+    if (ps->len != (peer_val ? listTypeLength(peer_val) : 0)) {
+        serverLog(LL_WARNING, "MM merge: the list IDs of the peer do not match its list. The peer list gets base IDs.");
+        mmlStateSetBase(ps, peer_val ? listTypeLength(peer_val) : 0);
+    }
+    robj *local = dbFind(db, objectGetVal(key));
+    if (local && local->type != OBJ_LIST) {
+        mmlStateFree(ps);
+        return 0;
+    }
+    sds mk = NULL;
+    mmListState *ls = mmlStateGet(dbid, key, 1, &mk);
+    if (ls->pending) mmlResolve(mk, ls, ls->floor ? (mmlClock){ls->floor, mmlOrigin("", 0)} : (mmlClock){replicationMMNextLocalClock(), mmlOwnOrigin()});
+    unsigned long long changes = mml.changes;
+    int changed = 0;
+    if (mmlClockCmp(ps->base, ls->base) > 0) {
+        mmlOpBuilder keep = {0};
+        keep.op = ps->base;
+        mmlNewerOps(ls, local, ps->base, &keep);
+        robj **argv;
+        int argc;
+        if (peer_val) {
+            long long expire = local ? getExpire(db, key) : -1;
+            rio payload;
+            createDumpPayload(&payload, peer_val, key, dbid);
+            argc = expire == -1 ? 5 : 6;
+            argv = zmalloc(sizeof(robj *) * argc);
+            argv[0] = createStringObject("RESTORE", 7);
+            argv[1] = key;
+            incrRefCount(key);
+            argv[2] = createStringObjectFromLongLong(expire == -1 ? 0 : expire);
+            argv[3] = createObject(OBJ_STRING, payload.io.buffer.ptr);
+            argv[4] = createStringObject("REPLACE", 7);
+            if (expire != -1) argv[5] = createStringObject("ABSTTL", 6);
+            replicationMMExecLocal(dbid, argv, argc);
+        } else if (local) {
+            argv = zmalloc(sizeof(robj *) * 2);
+            argv[0] = createStringObject("DEL", 3);
+            argv[1] = key;
+            incrRefCount(key);
+            replicationMMExecLocal(dbid, argv, 2);
+        }
+        sds enc = mmlEncode(ps);
+        mmListLoadState(mk, sdslen(mk), enc, sdslen(enc));
+        replicationMMAofListState(mk, sdslen(mk));
+        sdsfree(enc);
+        mmListState *ns = mmlFindState(mk);
+        mmlOpBuilder b;
+        mmlOpInit(&b, key, ns->base, ns->base);
+        for (int j = 0; j < keep.argc; j++) mmlOpPush(&b, keep.argv[j]);
+        zfree(keep.argv);
+        mmlExecOps(dbid, &b);
+        changed = 1;
+    } else {
+        mmlOpBuilder b;
+        mmlOpInit(&b, key, ls->base, ls->base);
+        mmlNewerOps(ps, peer_val, ls->base, &b);
+        mmlExecOps(dbid, &b);
+        changed = mml.changes != changes;
+    }
+    sdsfree(mk);
+    mmlStateFree(ps);
+    return changed;
+}
+
+/* ---------------------------------------------------------------------------------------------------------------- */
+
+typedef struct mmlGcCtx {
+    uint64_t cutoff;
+    list *victims;
+} mmlGcCtx;
+
+static void mmlGcDict(dict *d, uint64_t cutoff, int psets, int tombs) {
+    if (d == NULL) return;
+    dictIterator *di = dictGetSafeIterator(d);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        uint64_t ts = psets ? ((mmlPendingSet *)dictGetVal(de))->clock.ts : ((mmlClock *)dictGetVal(de))->ts;
+        if (ts >= cutoff) continue;
+        dictDelete(d, dictGetKey(de));
+        if (tombs) mml.tombstones--;
+        mml.gc_removed++;
+    }
+    dictReleaseIterator(di);
+}
+
+static void mmlGcScan(void *privdata, void *entry) {
+    mmlGcCtx *gc = privdata;
+    dictEntry *de = entry;
+    sds mk = dictGetKey(de);
+    mmListState *st = dictGetVal(de);
+    mmlGcDict(st->tombs, gc->cutoff, 0, 1);
+    mmlGcDict(st->sets, gc->cutoff, 0, 0);
+    mmlGcDict(st->psets, gc->cutoff, 1, 0);
+    if (st->pending || st->len || st->base.ts >= gc->cutoff) return;
+    if ((st->tombs && dictSize(st->tombs)) || (st->psets && dictSize(st->psets))) return;
+    int d = mmlComposedDb(mk, sdslen(mk));
+    if (d < 0 || d >= server.dbnum) return;
+    sds name = sdsnewlen(mk + sizeof(uint64_t), sdslen(mk) - sizeof(uint64_t));
+    robj *o = server.db[d] ? dbFind(server.db[d], name) : NULL;
+    sdsfree(name);
+    if (o && o->type == OBJ_LIST) return;
+    listAddNodeTail(gc->victims, sdsdup(mk));
+}
+
+static void mmlGcDropVictims(mmlGcCtx *gc) {
+    listIter li;
+    listNode *ln;
+    listRewind(gc->victims, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        mmlDropState(listNodeValue(ln));
+        sdsfree(listNodeValue(ln));
+        mml.gc_removed++;
+    }
+    listRelease(gc->victims);
+}
+
+/* Remove list state that no frame can use: tombstones, set clocks and pending sets older than the cutoff, and the
+ * state of a missing key with an older base clock and nothing else. A part of the states on each call.
+ * Return 1 at the end of a full scan that removed state: the replicas then do the same (mmListGcAll()). */
+int mmListGc(uint64_t cutoff) {
+    if (mml.states == NULL || cutoff == 0 || dictSize(mml.states) == 0) return 0;
+    unsigned long long removed = mml.gc_removed;
+    mmlGcCtx gc = {cutoff, listCreate()};
+    for (int i = 0; i < 100; i++) {
+        mml.gc_cursor = hashtableScan(mml.states, mml.gc_cursor, mmlGcScan, &gc);
+        if (mml.gc_cursor == 0) break;
+    }
+    mmlGcDropVictims(&gc);
+    if (mml.gc_removed != removed) mml.gc_cycle_removed = 1;
+    if (mml.gc_cursor != 0 || !mml.gc_cycle_removed) return 0;
+    mml.gc_cycle_removed = 0;
+    return 1;
+}
+
+/* A replica: the GC of its primary did a full scan with this cutoff. */
+void mmListGcAll(uint64_t cutoff) {
+    if (mml.states == NULL || cutoff == 0) return;
+    mmlGcCtx gc = {cutoff, listCreate()};
+    unsigned long cursor = 0;
+    do {
+        cursor = hashtableScan(mml.states, cursor, mmlGcScan, &gc);
+    } while (cursor != 0);
+    mmlGcDropVictims(&gc);
+}
+
+char *mmListInfo(char *info) {
+    return sdscatprintf(info,
+                        "mm_list_keys:%lu\r\n"
+                        "mm_list_ids:%llu\r\n"
+                        "mm_list_tombstones:%llu\r\n"
+                        "mm_list_fallbacks:%llu\r\n"
+                        "mm_list_resyncs:%llu\r\n"
+                        "mm_list_gc_removed:%llu\r\n",
+                        mmListStateCount(), mml.explicit_ids, mml.tombstones, mml.fallbacks, mml.resyncs,
+                        mml.gc_removed);
+}

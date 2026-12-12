@@ -1,0 +1,82 @@
+/*
+ * Copyright (c) Valkey Contributors
+ * All rights reserved.
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
+#ifndef MM_LIST_H
+#define MM_LIST_H
+
+#include <stdint.h>
+
+struct client;
+struct serverDb;
+struct serverCommand;
+struct serverObject;
+struct rio;
+
+/* A local list write of a multi-master node, from mmListBeforeCall() to mmListCallRelease(). */
+typedef struct mmListCall {
+    int active;
+    int dbid;
+    int kind;
+    long long dirty;
+    int nkeys;
+    struct serverObject **keys;
+    long *before_len;
+    unsigned long long *gens;
+    long *pos;
+    long npos;
+    long arg;
+    uint64_t ts;
+    int nops;
+    struct serverObject ***ops;
+    int *ops_argc;
+    struct serverObject **ops_key;
+} mmListCall;
+
+int mmListBeforeCall(struct client *c, mmListCall *mc);
+void mmListAfterCall(struct client *c, mmListCall *mc);
+void mmListPropagate(mmListCall *mc, int target, int slot);
+void mmListCallRelease(mmListCall *mc);
+
+void mmListKeyChanged(struct serverDb *db, struct serverObject *key, struct serverObject *old, struct serverObject *val, int flags);
+void mmListAlsoPropagated(uint64_t ts);
+void mmListResolvePending(uint64_t ts, const char *tie_break);
+void mmListUnitEnd(void);
+void mmListResolveKey(const char *mvcc_key, size_t len);
+void mmListLoadDone(void);
+void mmListFlushed(int dbid, const unsigned char *slots, uint64_t ts);
+void mmListDropSlots(const unsigned char *slots);
+void mmListClear(void);
+void mmListNativeWrite(int dbid, struct serverObject *key, int native);
+int mmListIsNative(int dbid, struct serverObject *key);
+int mmListNativePropagate(int dbid, struct serverObject **argv, int argc, int target, int slot);
+
+int mmListIsOp(struct serverCommand *cmd);
+int mmListKeyIsConcurrent(int dbid, struct serverObject *key, uint64_t ts, const char *tie_break);
+int mmListApplyOldDelete(int dbid, struct serverObject *key, uint64_t ts, const char *tie_break);
+void *mmListSaveNewer(int dbid, struct serverObject *key, uint64_t ts, const char *tie_break);
+void mmListRestoreNewer(void *saved);
+
+int mmListHasState(const char *mvcc_key, size_t len);
+char *mmListEncodeState(const char *mvcc_key, size_t len);
+int mmListLoadState(const char *mvcc_key, size_t keylen, const char *buf, size_t len);
+int mmListApplyBase(const char *mvcc_key, size_t keylen, uint64_t ts, const char *origin);
+int mmListMerge(int dbid, struct serverObject *key, struct serverObject *peer_val, const char *peer_state, size_t peer_len, uint64_t peer_ts, const char *peer_tie_break);
+void mmListDropState(const char *mvcc_key, size_t len);
+unsigned long mmListStateCount(void);
+int mmListForEach(int (*fn)(const char *mvcc_key, size_t len, void *privdata), void *privdata);
+int mmListBase(const char *mvcc_key, size_t len, uint64_t *ts, const char **origin);
+
+int mmListGc(uint64_t cutoff);
+void mmListGcAll(uint64_t cutoff);
+char *mmListInfo(char *info);
+
+uint64_t replicationMMNextLocalClock(void);
+uint64_t replicationMMKeyResetClock(int dbid, struct serverObject *key, const char **tie_break);
+void replicationMMExecLocal(int dbid, struct serverObject **argv, int argc);
+void replicationMMAofListState(const char *mvcc_key, size_t len);
+void replicationMMListBaseResolved(const char *mvcc_key, size_t len, uint64_t ts, const char *origin);
+
+#endif

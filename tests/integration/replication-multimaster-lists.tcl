@@ -1,0 +1,539 @@
+# Lists as a CRDT in multi-master (T-118): each element has an ID, and LISTOP frames change elements by ID.
+# Frames of two nodes that did not see each other are applied in all orders on a third node. All orders must give the
+# same list, and the two nodes must have this list after they get the frames of the other node.
+
+proc mml_perms {l} {
+    if {[llength $l] <= 1} {return [list $l]}
+    set out {}
+    for {set i 0} {$i < [llength $l]} {incr i} {
+        foreach p [mml_perms [lreplace $l $i $i]] {
+            lappend out [linsert $p 0 [lindex $l $i]]
+        }
+    }
+    return $out
+}
+
+# Run script on node r (server level) and return the RREPLAY frames that r sends for it.
+proc mml_frames {r level script} {
+    set repl [attach_to_replication_stream_on_connection $level]
+    uplevel 1 $script
+    $r set mml:sentinel [incr ::mml_sentinel]
+    set frames {}
+    while 1 {
+        set cmd [read_from_replication_stream $repl]
+        if {$cmd eq {}} {fail "no sentinel in the replication stream"}
+        if {[string tolower [lindex $cmd 0]] ne {rreplay}} continue
+        if {[string tolower [lindex $cmd 5]] eq {set} && [lindex $cmd 6] eq {mml:sentinel}} break
+        lappend frames $cmd
+    }
+    close_replication_stream $repl
+    return $frames
+}
+
+# Apply RREPLAY frames on a fake peer link of node r, with the key names changed by keymap.
+proc mml_feed {r frames keymap} {
+    set peer [valkey_client_by_addr [lindex $r 0] [lindex $r 1]]
+    $peer select 9
+    assert_equal OK [$peer replconf capa rreplay-peer]
+    foreach f $frames {
+        incr ::mml_rid
+        lassign $f - origin db - ts
+        $peer rreplay $origin $db $::mml_rid $ts {*}[string map $keymap [lrange $f 5 end]]
+    }
+    $peer close
+}
+
+proc mml_state {r key} {
+    return [list [$r type $key] [$r lrange $key 0 -1]]
+}
+
+start_server {tags {"repl external:skip"} overrides {save {}}} {
+start_server {overrides {save {}}} {
+start_server {overrides {save {}}} {
+    set A [srv -2 client]
+    set B [srv -1 client]
+    set C [srv 0 client]
+    set addrA [list [srv -2 host] [srv -2 port]]
+    set addrB [list [srv -1 host] [srv -1 port]]
+    set addrC [list [srv 0 host] [srv 0 port]]
+    set ::mml_rid 0
+    set ::mml_sentinel 0
+    foreach n [list $A $B $C] {
+        $n config set active-replica yes
+        $n config set multi-master yes
+        $n config set replica-read-only no
+        $n config set mvcc-tombstone-max-age 0
+        $n select 9
+    }
+
+    # Base on A (frames also to B), then scriptA on A and scriptB on B. Return the final list after all orders.
+    proc mml_converge {name base scriptA scriptB} {
+        upvar 1 A A B B C C addrA addrA addrB addrB addrC addrC
+        set key "mml:$name"
+        set resyncs [list [status $A mm_list_resyncs] [status $B mm_list_resyncs] [status $C mm_list_resyncs]]
+        set frames0 [uplevel 1 [list mml_frames $A -2 [string map [list %K% $key] $base]]]
+        mml_feed $addrB $frames0 {}
+        set fa [uplevel 1 [list mml_frames $A -2 [string map [list %K% $key] $scriptA]]]
+        set fb [uplevel 1 [list mml_frames $B -1 [string map [list %K% $key] $scriptB]]]
+        set i 0
+        set want {}
+        foreach order [mml_perms [concat $fa $fb]] {
+            set k "$key:o$i"
+            mml_feed $addrC $frames0 [list $key $k]
+            mml_feed $addrC $order [list $key $k]
+            set got [mml_state $C $k]
+            if {$i == 0} {
+                set want $got
+            } elseif {$got ne $want} {
+                fail "$name: order $i gives $got, order 0 gives $want"
+            }
+            incr i
+        }
+        mml_feed $addrB $fa {}
+        mml_feed $addrA $fb {}
+        assert_equal $want [mml_state $A $key]
+        assert_equal $want [mml_state $B $key]
+        assert_equal $resyncs [list [status $A mm_list_resyncs] [status $B mm_list_resyncs] [status $C mm_list_resyncs]]
+        return [lindex $want 1]
+    }
+
+    test {MM lists: concurrent pushes keep all elements in all orders} {
+        set l [mml_converge push {$A rpush %K% a b} {$A lpush %K% x; $A rpush %K% y} {$B rpush %K% z; $B lpush %K% w}]
+        assert_equal {a b w x y z} [lsort $l]
+        assert_equal {a b} [lrange [lsearch -all -inline -not -regexp $l {^[wxyz]$}] 0 end]
+    }
+
+    test {MM lists: concurrent pops of the same element remove it once} {
+        set l [mml_converge pop {$A rpush %K% a b c d} {$A lpop %K%; $A rpop %K%} {$B lpop %K%; $B rpush %K% e}]
+        assert_equal {b c e} $l
+    }
+
+    test {MM lists: LINSERT, LSET, LREM and LTRIM converge} {
+        set l [mml_converge edit {$A rpush %K% a b c b d} {$A linsert %K% before c X; $A lset %K% 0 A1} {$B lrem %K% 0 b; $B lset %K% 0 B1; $B ltrim %K% 0 2}]
+        assert_equal 1 [llength [lsearch -all $l B1]]
+        assert_equal 0 [llength [lsearch -all $l b]]
+        assert_equal 0 [llength [lsearch -all $l A1]]
+        assert_equal 1 [llength [lsearch -all $l X]]
+    }
+
+    test {MM lists: LMOVE in one list and between lists converge} {
+        set l [mml_converge move {$A rpush %K% a b c} {$A lmove %K% %K% right left; $A rpoplpush %K% %K%} {$B lmove %K% %K% left right; $B rpush %K% d}]
+        assert_equal {a b c d} [lsort $l]
+    }
+
+    test {MM lists: an old DEL removes only the older elements} {
+        set l [mml_converge olddel {$A rpush %K% a b} {$A del %K%; $A rpush %K% n} {$B rpush %K% m}]
+        assert_equal {m n} [lsort $l]
+    }
+
+    test {MM lists: an old RESTORE keeps the newer elements} {
+        $A rpush mml:tmp r1 r2
+        set payload [$A dump mml:tmp]
+        $A del mml:tmp
+        set l [mml_converge oldrestore {$A rpush %K% a b} "\$A restore %K% 0 [list $payload] replace" {$B rpush %K% m; $B lpop %K%}]
+        assert_equal {r1 r2 m} $l
+    }
+
+    test {MM lists: an old write of another type loses to newer list writes} {
+        set l [mml_converge type {$A rpush %K% a b} {$A set %K% str} {$B rpush %K% m}]
+        assert_equal {m} $l
+    }
+
+    test {MM lists: a transaction with DEL and RPUSH of one key} {
+        set l [mml_converge multi {$A rpush %K% a b} {$A multi; $A del %K%; $A rpush %K% n1 n2; $A lpop %K%; $A exec} {$B rpush %K% m}]
+        assert_equal {m n2} [lsort $l]
+    }
+
+    test {MM lists: a script with RESTORE and LPOP of one key} {
+        $A rpush mml:tmp s1 s2 s3
+        set payload [$A dump mml:tmp]
+        $A del mml:tmp
+        set script "\$A eval {server.call('restore', KEYS\[1\], '0', ARGV\[1\], 'replace'); server.call('lpop', KEYS\[1\])} 1 %K% [list $payload]"
+        set l [mml_converge script {$A rpush %K% a b} $script {$B rpush %K% m}]
+        assert_equal {s2 s3 m} $l
+    }
+
+    test {MM lists: a LISTOP frame goes out for a list write, and other commands stay as they are} {
+        set frames [mml_frames $A -2 {$A rpush mml:frame a; $A lpop mml:frame; $A set mml:frame:s v}]
+        assert_equal 3 [llength $frames]
+        assert_equal listop [string tolower [lindex $frames 0 5]]
+        assert_equal listop [string tolower [lindex $frames 1 5]]
+        assert_equal set [string tolower [lindex $frames 2 5]]
+    }
+
+    test {MM lists: LISTOP is refused from a normal client} {
+        catch {$A listop mml:x 1 o 0 {} INS 1 v} err
+        assert_match {*only for*} $err
+        assert_equal 0 [$A exists mml:x]
+    }
+
+    test {MM lists: an old FLUSHALL removes only the older elements} {
+        set l [mml_converge flush {$A rpush %K% a b} {$A flushall} {$B rpush %K% m; $B lpush %K% n}]
+        assert_equal {n m} $l
+    }
+
+    test {MM lists: writes after a lazy expire on each node keep the elements of both nodes} {
+        foreach n [list $A $B $C] { $n debug set-active-expire 0 }
+        set l [mml_converge lazyexp {$A rpush %K% a b; $A pexpire %K% 100; after 200} {$A rpush %K% x} {$B rpush %K% y}]
+        foreach n [list $A $B $C] { $n debug set-active-expire 1 }
+        assert_equal {x y} [lsort $l]
+    }
+
+    test {MM lists: the base clock of an expired list stays after an AOF load: an older push does not come back} {
+        $A config set aof-use-rdb-preamble no
+        $A config set appendonly yes
+        waitForBgrewriteaof $A
+        foreach n [list $A $B] { $n debug set-active-expire 0 }
+        set frames0 [mml_frames $A -2 {$A rpush mml:aofbase a b; $A pexpire mml:aofbase 100}]
+        mml_feed $addrB $frames0 {}
+        set fb [mml_frames $B -1 {$B rpush mml:aofbase y}]
+        after 200
+        assert_equal 0 [$A exists mml:aofbase]
+        assert_equal 0 [$B exists mml:aofbase]
+        $A debug loadaof
+        mml_feed $addrA $fb {}
+        foreach n [list $A $B] { $n debug set-active-expire 1 }
+        $A config set appendonly no
+        assert_equal 0 [$A exists mml:aofbase]
+    }
+
+    test {MM lists: INFO has the list fields} {
+        assert_morethan [status $A mm_list_keys] 0
+        assert_equal 0 [status $A mm_list_fallbacks]
+        assert_equal 0 [status $A mm_list_resyncs]
+        assert_equal 0 [status $C mm_list_resyncs]
+    }
+
+    test {MM lists: the base clock of an evicted list stays after an AOF load} {
+        $A config set aof-use-rdb-preamble no
+        $A config set appendonly yes
+        waitForBgrewriteaof $A
+        set frames0 [mml_frames $A -2 {$A rpush mml:evict a b}]
+        mml_feed $addrB $frames0 {}
+        set fb [mml_frames $B -1 {$B rpush mml:evict x}]
+        $A config set maxmemory-policy allkeys-random
+        $A config set maxmemory 1
+        $A ping
+        $A config set maxmemory 0
+        $A config set maxmemory-policy noeviction
+        assert_equal 0 [$A exists mml:evict]
+        $A debug loadaof
+        mml_feed $addrA $fb {}
+        $A config set appendonly no
+        assert_equal 0 [$A exists mml:evict]
+    }
+
+    test {MM lists: the list IDs and the state of a list changed by a node without list IDs stay after a restart from RDB} {
+        set frames0 [mml_frames $A -2 {$A rpush mml:rdb a b c; $A lpop mml:rdb; $A rpush mml:rdb d; $A lpush mml:rdb e}]
+        mml_feed $addrB $frames0 {}
+        set fa [mml_frames $A -2 {$A lset mml:rdb 1 S; $A rpush mml:rdb w}]
+        set fb [mml_frames $B -1 {$B rpop mml:rdb; $B lpush mml:rdb y; $B linsert mml:rdb after c z}]
+        set t [expr {[clock microseconds] + 5000000}]
+        set o0 5555555555555555555555555555555555555555
+        set o1 6666666666666666666666666666666666666666
+        mml_feed $addrA [list [list rreplay $o0 9 0 [expr {$t + 100}] rpush mml:native base] [list rreplay $o0 9 0 [expr {$t + 300}] lpush mml:native x]] {}
+        set states [status $A mm_list_keys]
+        $A config rewrite
+        $A save
+        restart_server -2 true false
+        set A [srv -2 client]
+        $A select 9
+        assert_equal $states [status $A mm_list_keys]
+        mml_feed $addrA $fb {}
+        mml_feed $addrB $fa {}
+        assert_equal [$B lrange mml:rdb 0 -1] [$A lrange mml:rdb 0 -1]
+        assert_equal {y e S c z w} [$A lrange mml:rdb 0 -1]
+        set repairs [status $A mvcc_sequence_repairs]
+        mml_feed $addrA [list [list rreplay $o1 9 0 [expr {$t + 200}] del mml:native]] {}
+        assert_equal [expr {$repairs + 1}] [status $A mvcc_sequence_repairs]
+        assert_equal {x base} [$A lrange mml:native 0 -1]
+        assert_equal 0 [status $A mm_list_resyncs]
+    }
+}
+}
+}
+
+start_server {tags {"repl external:skip"} overrides {save {}}} {
+start_server {overrides {save {}}} {
+start_server {overrides {save {}}} {
+    set R [srv -2 client]
+    set A [srv -1 client]
+    set B [srv 0 client]
+    set A_host [srv -1 host]
+    set A_port [srv -1 port]
+    set B_host [srv 0 host]
+    set B_port [srv 0 port]
+    foreach n [list $A $B] {
+        $n config set active-replica yes
+        $n config set multi-master yes
+        $n config set replica-read-only no
+        $n config set repl-diskless-sync-delay 0
+    }
+    $A replicaof add $B_host $B_port
+    $B replicaof add $A_host $A_port
+    $R replicaof $A_host $A_port
+    wait_for_condition 100 100 {
+        [status $A master_link_status] eq {up} && [status $B master_link_status] eq {up} && [status $R master_link_status] eq {up}
+    } else {
+        fail "the nodes did not connect"
+    }
+
+    proc mml_same {nodes keys} {
+        foreach k $keys {
+            set want [[lindex $nodes 0] lrange $k 0 -1]
+            foreach n [lrange $nodes 1 end] {
+                if {[$n lrange $k 0 -1] ne $want} {return 0}
+            }
+        }
+        return 1
+    }
+
+    # Send cmds on node addresses at the same time (pipelines on deferring clients), then read all replies.
+    proc mml_parallel {specs} {
+        set clients {}
+        foreach spec $specs {
+            lassign $spec level cmds
+            set c [valkey_deferring_client $level]
+            foreach cmd $cmds { $c {*}$cmd }
+            lappend clients [list $c [llength $cmds]]
+        }
+        foreach entry $clients {
+            lassign $entry c n
+            for {set i 0} {$i < $n} {incr i} { catch {$c read} }
+            $c close
+        }
+    }
+
+    proc mml_workload {tag n keys seed} {
+        expr {srand($seed)}
+        set cmds {}
+        for {set i 0} {$i < $n} {incr i} {
+            set k [lindex $keys [expr {int(rand() * [llength $keys])}]]
+            set k2 [lindex $keys [expr {int(rand() * [llength $keys])}]]
+            set r [expr {rand()}]
+            if {$r < 0.3} {
+                lappend cmds [list rpush $k "$tag$i" "$tag${i}b"]
+            } elseif {$r < 0.45} {
+                lappend cmds [list lpush $k "$tag$i"]
+            } elseif {$r < 0.55} {
+                lappend cmds [list lpop $k]
+            } elseif {$r < 0.62} {
+                lappend cmds [list rpop $k 2]
+            } elseif {$r < 0.7} {
+                lappend cmds [list lmove $k $k2 left right]
+            } elseif {$r < 0.77} {
+                lappend cmds [list lset $k 0 "$tag${i}s"]
+            } elseif {$r < 0.83} {
+                lappend cmds [list linsert $k after "$tag[expr {$i - 1}]" "$tag${i}i"]
+            } elseif {$r < 0.88} {
+                lappend cmds [list lrem $k 1 "$tag[expr {$i - 2}]"]
+            } elseif {$r < 0.92} {
+                lappend cmds [list ltrim $k 0 30]
+            } elseif {$r < 0.94} {
+                lappend cmds [list del $k]
+            } else {
+                lappend cmds [list lmpop 2 $k $k2 right count 2]
+            }
+        }
+        return $cmds
+    }
+
+    set keys {mml:w:1 mml:w:2 mml:w:3}
+
+    test {MM lists: concurrent pushes on two nodes keep all elements} {
+        set ca {}
+        set cb {}
+        for {set i 0} {$i < 2000} {incr i} {
+            lappend ca [list rpush mml:push "a$i"]
+            lappend cb [list lpush mml:push "b$i"]
+        }
+        mml_parallel [list [list -1 $ca] [list 0 $cb]]
+        wait_for_condition 100 100 {
+            [$A llen mml:push] == 4000 && [mml_same [list $A $B $R] mml:push]
+        } else {
+            fail "pushes were lost: A=[$A llen mml:push] B=[$B llen mml:push]"
+        }
+    }
+
+    test {MM lists: a concurrent random workload converges on both nodes and the replica} {
+        for {set round 0} {$round < 3} {incr round} {
+            mml_parallel [list [list -1 [mml_workload a 1500 $keys [expr {$round * 2 + 1}]]] [list 0 [mml_workload b 1500 $keys [expr {$round * 2 + 2}]]]]
+            wait_for_condition 100 100 {
+                [mml_same [list $A $B $R] $keys]
+            } else {
+                fail "round $round: the lists differ"
+            }
+        }
+        assert_equal 0 [status $A mm_list_fallbacks]
+        assert_equal 0 [status $B mm_list_fallbacks]
+        foreach n [list $A $B $R] { assert_equal 0 [status $n mm_list_resyncs] }
+    }
+
+    test {MM lists: an expired list gets the same base clock on all nodes and the replica} {
+        $A rpush mml:exp a b c
+        $A pexpire mml:exp 200
+        wait_for_condition 100 50 {
+            [$A exists mml:exp] == 0 && [$B exists mml:exp] == 0 && [$R exists mml:exp] == 0
+        } else {
+            fail "the list did not expire"
+        }
+        mml_parallel [list [list -1 {{rpush mml:exp x} {lpop mml:exp}}] [list 0 {{rpush mml:exp y} {rpush mml:exp z}}]]
+        $B rpush mml:exp w
+        $A lpop mml:exp
+        wait_for_condition 100 50 {
+            [mml_same [list $A $B $R] mml:exp]
+        } else {
+            fail "the lists differ after the expire: A=[$A lrange mml:exp 0 -1] B=[$B lrange mml:exp 0 -1] R=[$R lrange mml:exp 0 -1]"
+        }
+        foreach n [list $A $B $R] { assert_equal 0 [status $n mm_list_resyncs] }
+    }
+
+    test {MM lists: the list IDs are the same after a restart from RDB, with links to a peer and a replica} {
+        $A config rewrite
+        $A save
+        restart_server -1 true false
+        set A [srv -1 client]
+        catch {$A replicaof add $B_host $B_port}
+        wait_for_condition 100 100 {
+            [status $A master_link_status] eq {up} && [status $B master_link_status] eq {up}
+        } else {
+            fail "the links did not come back"
+        }
+        mml_parallel [list [list -1 [mml_workload c 800 $keys 21]] [list 0 [mml_workload d 800 $keys 22]]]
+        wait_for_condition 100 100 {
+            [mml_same [list $A $B $R] $keys]
+        } else {
+            fail "the lists differ after the reload"
+        }
+        assert_equal 0 [status $A mm_list_resyncs]
+        assert_equal 0 [status $B mm_list_resyncs]
+        assert_equal 0 [status $A mm_list_fallbacks]
+    }
+
+    foreach preamble {no yes} {
+        test "MM lists: the list IDs are the same after an AOF load (aof-use-rdb-preamble $preamble)" {
+            $A config set aof-use-rdb-preamble $preamble
+            $A config set appendonly yes
+            waitForBgrewriteaof $A
+            mml_parallel [list [list -1 [mml_workload e 500 $keys 31]] [list 0 [mml_workload f 500 $keys 32]]]
+            wait_for_condition 100 100 {
+                [mml_same [list $A $B] $keys]
+            } else {
+                fail "the lists differ before the AOF load"
+            }
+            $A rpush mml:aofexp a b
+            $A pexpire mml:aofexp 100
+            wait_for_condition 100 50 {
+                [$A exists mml:aofexp] == 0 && [$B exists mml:aofexp] == 0
+            } else {
+                fail "the list did not expire"
+            }
+            mml_parallel [list [list -1 {{rpush mml:aofexp x} {rpush mml:aofexp y}}] [list 0 {{lpush mml:aofexp z}}]]
+            wait_for_condition 100 50 {
+                [mml_same [list $A $B] mml:aofexp]
+            } else {
+                fail "the expired list differs before the AOF load"
+            }
+            $A debug loadaof
+            wait_for_condition 100 100 {
+                [status $A master_link_status] eq {up} && [status $B master_link_status] eq {up}
+            } else {
+                fail "the links did not come back"
+            }
+            mml_parallel [list [list -1 [concat [mml_workload g 500 $keys 33] {{lpop mml:aofexp} {rpush mml:aofexp v}}]] [list 0 [concat [mml_workload h 500 $keys 34] {{rpop mml:aofexp} {lpush mml:aofexp w}}]]]
+            wait_for_condition 100 100 {
+                [mml_same [list $A $B $R] [concat $keys mml:aofexp]]
+            } else {
+                fail "the lists differ after the AOF load: A=[$A lrange mml:aofexp 0 -1] B=[$B lrange mml:aofexp 0 -1]"
+            }
+            $A del mml:aofexp
+            assert_equal 0 [status $A mm_list_resyncs]
+            assert_equal 0 [status $B mm_list_resyncs]
+            $A config set appendonly no
+        }
+    }
+
+    test {MM lists: a full sync with merge keeps the list writes of both sides} {
+        $A del mml:m
+        $A rpush mml:m a b c
+        wait_for_condition 50 50 {
+            [mml_same [list $A $B] mml:m]
+        } else {
+            fail "the base list did not replicate"
+        }
+        $A replicaof no one
+        $B replicaof no one
+        $A rpush mml:m a1
+        $A lpop mml:m
+        $B rpush mml:m b1
+        $B rpop mml:m
+        $B rpush mml:m b2
+        $B debug change-repl-id
+        $A replicaof add $B_host $B_port
+        wait_for_condition 100 100 {
+            [status $A master_link_status] eq {up}
+        } else {
+            fail "A did not sync from B"
+        }
+        $A debug change-repl-id
+        $B replicaof add $A_host $A_port
+        wait_for_condition 100 100 {
+            [status $B master_link_status] eq {up} && [mml_same [list $A $B] mml:m]
+        } else {
+            fail "the merge differs: A=[$A lrange mml:m 0 -1] B=[$B lrange mml:m 0 -1]"
+        }
+        assert_equal {a1 b b2 c} [lsort [$A lrange mml:m 0 -1]]
+        assert_equal {b c} [$A lrange mml:m 0 1]
+        mml_parallel [list [list -1 [mml_workload i 500 $keys 41]] [list 0 [mml_workload j 500 $keys 42]]]
+        wait_for_condition 100 100 {
+            [mml_same [list $A $B] $keys]
+        } else {
+            fail "the lists differ after the merge"
+        }
+        assert_equal 0 [status $A mm_list_resyncs]
+        assert_equal 0 [status $B mm_list_resyncs]
+    }
+
+    test {MM lists: a merge of lists from before multi-master (no list IDs) converges, and list writes after it converge} {
+        $A replicaof no one
+        $B replicaof no one
+        foreach n [list $A $B] { $n config set multi-master no }
+        $A rpush mml:pre a1 a2
+        $B rpush mml:pre b1 b2 b3
+        $A rpush mml:pre2 x
+        $B rpush mml:pre2 y
+        foreach n [list $A $B] { $n config set multi-master yes }
+        $B debug change-repl-id
+        $A replicaof add $B_host $B_port
+        wait_for_condition 100 100 {
+            [status $A master_link_status] eq {up}
+        } else {
+            fail "A did not sync from B"
+        }
+        $A debug change-repl-id
+        $B replicaof add $A_host $A_port
+        wait_for_condition 100 100 {
+            [status $B master_link_status] eq {up} && [mml_same [list $A $B $R] {mml:pre mml:pre2}]
+        } else {
+            fail "the lists differ after the merge: A=[$A lrange mml:pre 0 -1] B=[$B lrange mml:pre 0 -1]"
+        }
+        mml_parallel [list [list -1 {{rpush mml:pre na} {lpop mml:pre} {lpush mml:pre2 nx}}] [list 0 {{rpush mml:pre nb} {rpop mml:pre} {rpush mml:pre2 ny}}]]
+        wait_for_condition 100 50 {
+            [mml_same [list $A $B $R] {mml:pre mml:pre2}]
+        } else {
+            fail "the lists differ after writes: A=[$A lrange mml:pre 0 -1] B=[$B lrange mml:pre 0 -1]"
+        }
+        foreach n [list $A $B $R] { assert_equal 0 [status $n mm_list_resyncs] }
+    }
+
+    test {MM lists: the tombstone GC removes the list tombstones} {
+        wait_for_condition 100 100 {
+            [status $A mm_list_tombstones] == 0 && [status $B mm_list_tombstones] == 0
+        } else {
+            fail "list tombstones stay: A=[status $A mm_list_tombstones] B=[status $B mm_list_tombstones]"
+        }
+        assert_morethan [status $A mm_list_gc_removed] 0
+    }
+}
+}
+}

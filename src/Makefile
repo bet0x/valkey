@@ -603,6 +603,7 @@ ENGINE_SERVER_OBJ = \
     rdma.o \
     release.o \
     replication.o \
+    mm_list.o \
     reply_blocking.o \
     post_commit_task.o \
     uncommitted_keys.o \

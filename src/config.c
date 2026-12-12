@@ -685,6 +685,7 @@ void loadServerConfigFromString(sds config) {
         goto loaderr;
     }
     server.multi_master = server.multi_master_config && !server.cluster_enabled;
+    server.mm_list_tracking = server.active_replica && server.multi_master_config;
     if (server.forkless_policy != FORKLESS_POLICY_REQUIRE_FORK && !server.forkless_infrastructure_enabled) {
         err = "'forkless-policy prefer-forkless' can only be selected when the server was started with "
               "'forkless-infrastructure-enabled yes'";

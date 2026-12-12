@@ -1557,6 +1557,11 @@ void rdbFreeSaveInfo(rdbSaveInfo *rsi) {
         listRelease(rsi->mvcc_elems_aux);
         rsi->mvcc_elems_aux = NULL;
     }
+    if (rsi->mm_list_aux) {
+        listSetFreeMethod(rsi->mm_list_aux, sdsfreeVoid);
+        listRelease(rsi->mm_list_aux);
+        rsi->mm_list_aux = NULL;
+    }
 
     if (rsi->repl_runtime_entries) {
         for (int i = 0; i < rsi->repl_runtime_count; i++) {
@@ -4536,6 +4541,11 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
                 if (rsi) {
                     if (rsi->mvcc_elems_aux == NULL) rsi->mvcc_elems_aux = listCreate();
                     listAddNodeTail(rsi->mvcc_elems_aux, sdsdup(objectGetVal(auxval)));
+                }
+            } else if (!strncasecmp(objectGetVal(auxkey), "mm-list-", 8)) {
+                if (rsi) {
+                    if (rsi->mm_list_aux == NULL) rsi->mm_list_aux = listCreate();
+                    listAddNodeTail(rsi->mm_list_aux, sdsdup(objectGetVal(auxval)));
                 }
             } else if (!strncasecmp(objectGetVal(auxkey), "mvcc-tb-", 8)) {
                 sds raw = objectGetVal(auxval);

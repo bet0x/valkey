@@ -1700,6 +1700,7 @@ extern clientBufferLimitsConfig clientBufferLimitsDefaults[CLIENT_TYPE_OBUF_COUN
 typedef struct serverOp {
     robj **argv;
     int argc, dbid, target, slot;
+    uint64_t mm_ts; /* Multi-master: clock of a local write that goes out as an RREPLAY frame, or 0. */
 } serverOp;
 
 /* Defines an array of Operations. There is an API to add to this
@@ -1865,6 +1866,7 @@ typedef struct rdbSaveInfo {
     sds mvcc_slot_flush_aux;                       /* mvcc-slot-flush AUX value: "<db>:<first-slot>-<last-slot>:<ts>,...". */
     sds mm_cluster_synced_aux;                     /* mm-cluster-synced AUX value: "<origin>,<origin>,...". */
     list *mvcc_elems_aux;                          /* mvcc-elems-N AUX values (sds), element clocks of one key each. */
+    list *mm_list_aux;                             /* mm-list-N AUX values (sds): u32 length, key, list state (mm_list.c). */
     char mm_origin_id[CONFIG_RUN_ID_SIZE + 1];     /* mm-origin-id AUX value, or an empty string. */
     unsigned long long rreplay_seq;                /* mm-replay-seq AUX value. */
     char mm_own_replid[CONFIG_RUN_ID_SIZE + 1];    /* mm-own-replid AUX value: the replication ID, if it was this node's own ID (MM). */
@@ -2494,6 +2496,9 @@ struct valkeyServer {
     dict *mvcc_key_tie_break;                                    /* Deterministic tie-break map. Key: binary(dbid)+key-bytes, Value: zstrdup("<uuid>:<id>"). */
     uint64_t mvcc_clock;                                         /* Monotonic local logical clock used by replay frames. */
     int rreplay_exec_depth;                                      /* > 0 while the payload of an RREPLAY frame executes. */
+    uint64_t mm_op_ts;                                           /* Clock that the next alsoPropagate() of a local write uses, or 0. */
+    uint64_t mm_feed_ts;                                         /* Clock of the command that propagateNow() sends, or 0. */
+    int mm_list_tracking;                                        /* The list writes of keys have IDs (mm_list.c): multi-master, or a replica of it. */
     uint64_t *mvcc_db_flush_clock;                               /* For each DB: clock of the last FLUSHDB/FLUSHALL. A key is never older than this clock. Not in cluster mode. */
     dict *mvcc_key_elems;                                        /* Element clocks of hashes, sets and sorted sets, and the reset clock of lists and streams. */
     unsigned long long mvcc_sequence_repairs;                    /* Full values of lists and streams sent after a concurrent write. */
@@ -3562,6 +3567,7 @@ robj *listTypeGet(listTypeEntry *entry);
 unsigned char *listTypeGetValue(listTypeEntry *entry, size_t *vlen, long long *lval);
 void listTypeInsert(listTypeEntry *entry, robj *value, int where);
 void listTypeReplace(listTypeEntry *entry, robj *value);
+int listTypeReplaceAtIndex(robj *o, long index, robj *value);
 int listTypeEqual(listTypeEntry *entry, robj *o);
 void listTypeDelete(listTypeIterator *iter, listTypeEntry *entry);
 robj *listTypeDup(robj *o);
@@ -3815,6 +3821,7 @@ sds writeCommandsGetDiskErrorMessage(int);
 
 /* RDB persistence */
 #include "rdb.h"
+#include "mm_list.h"
 void killRDBChild(void);
 int bg_unlink(const char *filename);
 
@@ -4753,6 +4760,7 @@ void clusterscanCommand(client *c);
 void restoreCommand(client *c);
 void mvccrestoreCommand(client *c);
 void mvccstateCommand(client *c);
+void listopCommand(client *c);
 void replicationMMSlotExportFeed(void);
 int replicationMMSlotSnapshot(rio *aof, list *slot_ranges);
 int replicationMMRefuseSetSlot(client *c);

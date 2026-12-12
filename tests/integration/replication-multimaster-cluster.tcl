@@ -1317,6 +1317,51 @@ mm_start_two_clusters 2 2 2 0 {tags {"repl external:skip cluster"}} {
         }
     }
 
+    test "MM cluster: an atomic slot migration moves the list IDs, and list writes of both clusters converge" {
+        lassign [mm_tag_on 0 $used] tag slot
+        lappend used $slot
+        set l "{$tag}:list"
+        set l2 "{$tag}:list2"
+        $ca rpush $l a b c
+        $cb rpush $l x
+        $ca rpush $l2 a b c
+        $cb rpush $l2 x y
+        $cb lpop $l2
+        wait_for_condition 100 50 {
+            [$ca llen $l] == 4 && [$ca lrange $l 0 -1] eq [$cb lrange $l 0 -1] && [$ca llen $l2] == 4 && [$ca lrange $l2 0 -1] eq [$cb lrange $l2 0 -1]
+        } else {
+            fail "the list did not converge before the migration"
+        }
+        R 0 DEBUG SLOTMIGRATION PREVENT-PAUSE 1
+        R 0 CLUSTER MIGRATESLOTS SLOTSRANGE $slot $slot NODE $id1
+        mm_wait_migration_state 0 $slot waiting-to-pause
+        $ca lpush $l s1
+        $cb rpush $l p1
+        $ca lpop $l
+        R 0 DEBUG SLOTMIGRATION PREVENT-PAUSE 0
+        wait_for_condition 200 50 {
+            [R 0 CLUSTER COUNTKEYSINSLOT $slot] == 0 && [R 1 CLUSTER COUNTKEYSINSLOT $slot] == 2
+        } else {
+            fail "the slot did not move"
+        }
+        $cb rpop $l2
+        $cb rpush $l2 z
+        R 1 lpush $l2 h
+        $ca rpush $l a2
+        $cb lpush $l b2
+        R 1 lmove $l $l left right
+        R 3 readonly
+        $cb rpop $l
+        wait_for_condition 100 50 {
+            [R 1 lrange $l 0 -1] eq [$cb lrange $l 0 -1] && [R 3 lrange $l 0 -1] eq [R 1 lrange $l 0 -1] && [R 1 llen $l] == 6 &&
+            [R 1 lrange $l2 0 -1] eq [$cb lrange $l2 0 -1] && [R 3 lrange $l2 0 -1] eq [R 1 lrange $l2 0 -1] && [R 1 llen $l2] == 5
+        } else {
+            fail "the lists differ after the migration: A=[R 1 lrange $l 0 -1] [R 1 lrange $l2 0 -1] B=[$cb lrange $l 0 -1] [$cb lrange $l2 0 -1]"
+        }
+        foreach i {1 3 4 5} { assert_equal 0 [s [expr {-$i}] mm_list_resyncs] }
+        assert_equal 0 [s -1 mm_list_fallbacks]
+    }
+
     test "MM cluster: the target drops the MVCC state of a cancelled import" {
         lassign [mm_tag_on 0 $used] tag slot
         lappend used $slot
