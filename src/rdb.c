@@ -1371,6 +1371,24 @@ ssize_t rdbSaveAuxField(rio *rdb, void *key, size_t keylen, void *val, size_t va
     return len;
 }
 
+/* Like rdbSaveAuxField(), but the value is saved verbatim, without LZF compression. A load reads a verbatim string in
+ * parts of loading-process-events-interval-bytes and processes events between them; a large compressed string is
+ * decompressed in one step. */
+ssize_t rdbSaveAuxFieldVerbatim(rio *rdb, void *key, size_t keylen, void *val, size_t vallen) {
+    ssize_t ret, len = 0;
+    if ((ret = rdbSaveType(rdb, RDB_OPCODE_AUX)) == -1) return -1;
+    len += ret;
+    if ((ret = rdbSaveRawString(rdb, key, keylen)) == -1) return -1;
+    len += ret;
+    if ((ret = rdbSaveLen(rdb, vallen)) == -1) return -1;
+    len += ret;
+    if (vallen > 0) {
+        if (rdbWriteRaw(rdb, val, vallen) == -1) return -1;
+        len += vallen;
+    }
+    return len;
+}
+
 /* Wrapper for rdbSaveAuxField() used when key/val length can be obtained
  * with strlen(). */
 ssize_t rdbSaveAuxFieldStrStr(rio *rdb, char *key, char *val) {

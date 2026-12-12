@@ -23,6 +23,7 @@
 #define MML_BASE (1ULL << 62)
 #define MML_DIGIT_MAX (UINT64_MAX - 1)
 #define MML_CHUNK 128
+#define MML_MERGE_BATCH 1024
 #define MML_ENC_VERSION 1
 
 typedef struct mmlClock {
@@ -2019,6 +2020,7 @@ static sds mmlEncode(const mmListState *st) {
     mmlPutU64(&w.body, st->len);
     mmlPutU32(&w.body, (uint32_t)st->nchunks);
     for (size_t k = 0; k < st->nchunks; k++) {
+        replicationMMMergeYield(MML_CHUNK);
         const mmlChunk *ch = &st->chunks[k];
         mmlPutU8(&w.body, (uint8_t)ch->base);
         mmlPutU32(&w.body, ch->count);
@@ -2164,6 +2166,7 @@ static mmListState *mmlDecode(const char *buf, size_t len) {
     uint64_t total = mmlGetN(&r, 8);
     uint32_t nchunks = (uint32_t)mmlGetN(&r, 4);
     for (uint32_t k = 0; k < nchunks && !r.err; k++) {
+        replicationMMMergeYield(MML_CHUNK);
         int base = (int)mmlGetN(&r, 1);
         uint32_t count = (uint32_t)mmlGetN(&r, 4);
         if (r.err || count == 0 || (!base && count > MML_CHUNK)) goto err;
@@ -2186,6 +2189,7 @@ static mmListState *mmlDecode(const char *buf, size_t len) {
     mmlId prev = {0};
     int have_prev = 0;
     for (size_t k = 0; k < st->nchunks; k++) {
+        replicationMMMergeYield(MML_CHUNK);
         for (uint32_t off = 0; off < st->chunks[k].count; off++) {
             mmlId cur;
             mmlChunkId(st, &st->chunks[k], off, &cur);
@@ -2332,6 +2336,39 @@ static void mmlExecOps(int dbid, mmlOpBuilder *b) {
     b->argc = b->cap = 0;
 }
 
+/* Run the operations of b as LISTOP commands of at most MML_MERGE_BATCH operations each, with the clocks of b. All
+ * operations carry their IDs and clocks, so the result is the same as one LISTOP: the INS come before the tombstones, so
+ * a batch empties the list only if the full LISTOP empties it. Between two batches a merge processes events
+ * (replicationMMMergeYield()). */
+static void mmlExecOpsBatched(int dbid, mmlOpBuilder *b) {
+    if (b->argc <= 6) {
+        mmlExecOps(dbid, b);
+        return;
+    }
+    int j = 6;
+    while (j < b->argc) {
+        int start = j, nops = 0;
+        while (j < b->argc && nops < MML_MERGE_BATCH) {
+            int n = mmlOpArgs(b->argv, b->argc, j);
+            serverAssert(n > 0);
+            j += n;
+            nops++;
+        }
+        robj **argv = zmalloc(sizeof(robj *) * (6 + j - start));
+        for (int k = 0; k < 6; k++) {
+            argv[k] = b->argv[k];
+            incrRefCount(argv[k]);
+        }
+        memcpy(argv + 6, b->argv + start, sizeof(robj *) * (j - start));
+        replicationMMExecLocal(dbid, argv, 6 + j - start);
+        replicationMMMergeYield(nops);
+    }
+    for (int k = 0; k < 6; k++) decrRefCount(b->argv[k]);
+    zfree(b->argv);
+    b->argv = NULL;
+    b->argc = b->cap = 0;
+}
+
 /* An old delete of the full key (DEL, a flush, a lost write of another type) with clock (ts, tie_break): the elements that
  * are not newer go. It goes to the AOF as LISTOP RESET. A flush has no tie-break: as in mmListFlushed(), its origin is "~".
  * Return 1 if the key has a list state. */
@@ -2355,11 +2392,37 @@ typedef struct mmlSaved {
     mmlOpBuilder extra;
 } mmlSaved;
 
+/* A position in the sequence of a state, for a walk in ID order. */
+typedef struct mmlCursor {
+    size_t chunk;
+    uint32_t off;
+} mmlCursor;
+
+/* Return 1 if id is in the sequence of st. The IDs given to the calls of one walk must increase: the cursor goes forward
+ * past the smaller IDs, so a walk over two sequences takes linear time. */
+static int mmlCursorHas(const mmListState *st, mmlCursor *cur, const mmlId *id) {
+    while (cur->chunk < st->nchunks) {
+        const mmlChunk *ch = &st->chunks[cur->chunk];
+        if (cur->off >= ch->count) {
+            cur->chunk++;
+            cur->off = 0;
+            continue;
+        }
+        mmlId t;
+        mmlChunkId(st, ch, cur->off, &t);
+        int c = mmlIdCmp(&t, id);
+        if (c >= 0) return c == 0;
+        cur->off++;
+    }
+    return 0;
+}
+
 static void mmlNewerTombs(mmlOpBuilder *b, dict *d, mmlClock w, int psets) {
     if (d == NULL) return;
     dictIterator *di = dictGetIterator(d);
     dictEntry *de;
     while ((de = dictNext(di)) != NULL) {
+        replicationMMMergeYield(1);
         mmlClock c = psets ? ((mmlPendingSet *)dictGetVal(de))->clock : *(mmlClock *)dictGetVal(de);
         if (mmlClockCmp(c, w) <= 0) continue;
         mmlId id;
@@ -2382,10 +2445,14 @@ static void mmlNewerTombs(mmlOpBuilder *b, dict *d, mmlClock w, int psets) {
 
 /* Add the operations that give the elements, set clocks, tombstones and pending sets of st that are newer than w to
  * another value of the key. IDs are written with explicit clocks. An element that the target state has (target, NULL if
- * unknown) gets no INS: the INS of a known ID changes nothing. Return the number of elements. */
+ * unknown) gets no INS: the INS of a known ID changes nothing. Both sequences are in ID order: if the target is not much
+ * longer than st, one walk over both finds the known IDs, else a search for each newer ID. Return the number of
+ * elements. */
 static long mmlNewerOps(mmListState *st, robj *o, mmlClock w, mmlOpBuilder *b, mmListState *target) {
     mmlClock none = {UINT64_MAX, 0};
     long ins = 0;
+    int walk = target && target->len <= 8 * st->len + MML_CHUNK;
+    mmlCursor cur = {0, 0};
     if (o && st->len == listTypeLength(o)) {
         listTypeIterator *li = listTypeInitIterator(o, 0, LIST_TAIL);
         listTypeEntry entry;
@@ -2393,11 +2460,12 @@ static long mmlNewerOps(mmListState *st, robj *o, mmlClock w, mmlOpBuilder *b, m
             mmlChunk *ch = &st->chunks[k];
             for (uint32_t off = 0; off < ch->count; off++) {
                 serverAssert(listTypeNext(li, &entry));
+                replicationMMMergeYield(1);
                 mmlId id;
                 mmlChunkId(st, ch, off, &id);
                 if (ch->base || mmlClockCmp(mmlIdClock(&id), w) <= 0) continue;
                 size_t at;
-                int known = target && mmlFind(target, &id, &at);
+                int known = walk ? mmlCursorHas(target, &cur, &id) : (target && mmlFind(target, &id, &at));
                 mmlClock *sc = NULL;
                 if (st->sets && dictSize(st->sets)) {
                     sds key = mmlIdKey(&id);
@@ -2550,13 +2618,13 @@ int mmListMerge(int dbid, robj *key, robj *peer_val, const char *peer_state, siz
         mmlOpInit(&b, key, ns->base, ns->base);
         for (int j = 0; j < keep.argc; j++) mmlOpPush(&b, keep.argv[j]);
         zfree(keep.argv);
-        mmlExecOps(dbid, &b);
+        mmlExecOpsBatched(dbid, &b);
         changed = 1;
     } else {
         mmlOpBuilder b;
         mmlOpInit(&b, key, ls->base, ls->base);
         mmlNewerOps(ps, peer_val, ls->base, &b, ls);
-        mmlExecOps(dbid, &b);
+        mmlExecOpsBatched(dbid, &b);
         changed = mml.changes != changes;
     }
     sdsfree(mk);

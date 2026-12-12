@@ -1806,6 +1806,7 @@ static void mvccLoadRdbListStates(const rdbSaveInfo *rsi) {
     while ((ln = listNext(&li)) != NULL) {
         const char *mk, *enc;
         size_t mklen, enclen;
+        if (listNodeValue(ln) == NULL) continue;
         if (mvccListAuxDecode(listNodeValue(ln), &mk, &mklen, &enc, &enclen) != C_OK || mmListLoadState(mk, mklen, enc, enclen) != C_OK) bad++;
     }
     if (bad) serverLog(LL_WARNING, "MM list: %lu list states of the RDB are not valid. These lists get base IDs at their next write.", bad);
@@ -3733,9 +3734,9 @@ sds replicationMMOriginProgressInfo(sds info) {
     }
     dictReleaseIterator(dit);
     info = sdscatprintf(info,
-                        "mm_digest:%016llx\r\nmm_applied_digest:%016llx\r\nmm_divergence_detected:%llu\r\nmm_divergence_repairs:%llu\r\nmm_diverged_origins:%d\r\n",
+                        "mm_digest:%016llx\r\nmm_applied_digest:%016llx\r\nmm_divergence_detected:%llu\r\nmm_divergence_repairs:%llu\r\nmm_diverged_origins:%d\r\nmm_merge_in_progress:%d\r\n",
                         (unsigned long long)server.mvcc_digest, (unsigned long long)mmAppliedDigest(), server.mm_divergence_detected,
-                        server.mm_divergence_repairs, diverged);
+                        server.mm_divergence_repairs, diverged, server.mm_merging > 0);
     int n = 0;
     dictIterator *di = dictGetIterator(server.mm_origin_progress);
     dictEntry *de;
@@ -4233,6 +4234,7 @@ static void mvccMergeRdbState(const rdbSaveInfo *rsi) {
     dictInitSafeIterator(&di, rsi->mvcc_key_clock);
     dictEntry *de;
     while ((de = dictNext(&di)) != NULL) {
+        replicationMMMergeYield(1);
         sds mvcc_key = dictGetKey(de);
         uint64_t *clockp = dictGetVal(de);
         if (clockp == NULL || *clockp == 0 || sdslen(mvcc_key) <= sizeof(uint64_t)) continue;
@@ -4256,15 +4258,58 @@ static void mvccMergeRdbState(const rdbSaveInfo *rsi) {
     mvccMergeTypeConflictsAfterLoad();
 }
 
+static int mm_yield_depth;
+static unsigned long mm_merge_steps;
+static monotime mm_merge_yield_last;
+extern int ProcessingEventsWhileBlocked;
+
+/* Start a merge, in which replicationMMMergeYield() processes events. */
+static void mmYieldRegionStart(void) {
+    if (mm_yield_depth++ == 0) {
+        blockingOperationStarts();
+        mm_merge_yield_last = getMonotonicUs();
+    }
+}
+
+/* End a step that mmYieldRegionStart() started. The peer links that kept frames during the step continue. */
+static void mmYieldRegionEnd(void) {
+    if (--mm_yield_depth == 0) {
+        blockingOperationEnds();
+        replicationMMQueueHeldLinks();
+    }
+}
+
+/* Steps of a merge (mmYieldRegionStart()), for example list elements: at most once in loading-process-events-interval-ms,
+ * process the events of the clients as during a load. Clients get LOADING, INFO answers, the frames of peer links wait
+ * (replicationMMHoldsInput()). server.loading is set only for the events. Not inside a command (the local commands of
+ * the merge). */
+void replicationMMMergeYield(unsigned long steps) {
+    if (mm_yield_depth == 0 || ProcessingEventsWhileBlocked || server.in_fork_child || server.execution_nesting) return;
+    mm_merge_steps += steps;
+    if (mm_merge_steps < 1024) return;
+    mm_merge_steps = 0;
+    monotime now = getMonotonicUs();
+    if (now - mm_merge_yield_last < (monotime)server.loading_process_events_interval_ms * 1000) return;
+    int loading = server.loading;
+    server.loading = 1;
+    processEventsWhileBlocked();
+    server.loading = loading;
+    mm_merge_yield_last = getMonotonicUs();
+}
+
 /* Merge the MVCC state and the processed replay ids of a peer RDB into the local state. The merge does not mark keys
  * for the AOF: a merge with changes rewrites the AOF. */
 void replicationMergeRdbMVCCState(const rdbSaveInfo *rsi) {
+    server.mm_merging++;
+    mmYieldRegionStart();
     mvcc_aof_paused++;
     mmFuncMergeRdb(rsi);
     mvccMergeRdbState(rsi);
     mmAppliedLoad(rsi, 0);
     mvccDigestRecompute();
     mvcc_aof_paused--;
+    server.mm_merging--;
+    mmYieldRegionEnd();
 }
 
 static int mvccCommandIsFresh(struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break) {
@@ -5103,7 +5148,7 @@ static int mvccListAuxWrite(const char *mvcc_key, size_t len, void *privdata) {
     blob = sdscatsds(blob, (sds)enc);
     sdsfree((sds)enc);
     sds auxkey = sdscatprintf(sdsempty(), "mm-list-%lu", la->id++);
-    int rc = (int)rdbSaveAuxField(la->rdb, auxkey, sdslen(auxkey), blob, sdslen(blob));
+    int rc = (int)rdbSaveAuxFieldVerbatim(la->rdb, auxkey, sdslen(auxkey), blob, sdslen(blob));
     sdsfree(auxkey);
     sdsfree(blob);
     return rc == -1 ? C_ERR : C_OK;
@@ -6622,6 +6667,7 @@ static void mvccAddObjectNames(dict *names, robj *o) {
         hashTypeIterator hi;
         hashTypeInitIterator(o, &hi);
         while (hashTypeNext(&hi) != C_ERR) {
+            replicationMMMergeYield(1);
             sds f = hashTypeCurrentObjectNewSds(&hi, OBJ_HASH_FIELD);
             mvccAddName(names, f);
             sdsfree(f);
@@ -6631,6 +6677,7 @@ static void mvccAddObjectNames(dict *names, robj *o) {
         setTypeIterator *si = setTypeInitIterator(o);
         sds m;
         while ((m = setTypeNextObject(si)) != NULL) {
+            replicationMMMergeYield(1);
             mvccAddName(names, m);
             sdsfree(m);
         }
@@ -6642,6 +6689,7 @@ static void mvccAddObjectNames(dict *names, robj *o) {
             unsigned int vlen;
             long long vll;
             unsigned char *vstr = lpGetValue(eptr, &vlen, &vll);
+            replicationMMMergeYield(1);
             sds m = vstr ? sdsnewlen(vstr, vlen) : sdsfromlonglong(vll);
             mvccAddName(names, m);
             sdsfree(m);
@@ -6655,6 +6703,7 @@ static void mvccAddObjectNames(dict *names, robj *o) {
         while (hashtableNext(&iter, &next)) {
             const char *ele;
             size_t ele_len;
+            replicationMMMergeYield(1);
             orderedIndexItemGetElement(next, &ele, &ele_len);
             sds m = sdsnewlen(ele, ele_len);
             mvccAddName(names, m);
@@ -6749,10 +6798,16 @@ static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long pe
     dict *names = dictCreate(&mvccNameSetDictType);
     dictIterator *di = dictGetIterator(le->elems);
     dictEntry *de;
-    while ((de = dictNext(di)) != NULL) mvccAddName(names, dictGetKey(de));
+    while ((de = dictNext(di)) != NULL) {
+        replicationMMMergeYield(1);
+        mvccAddName(names, dictGetKey(de));
+    }
     dictReleaseIterator(di);
     di = dictGetIterator(pe->elems);
-    while ((de = dictNext(di)) != NULL) mvccAddName(names, dictGetKey(de));
+    while ((de = dictNext(di)) != NULL) {
+        replicationMMMergeYield(1);
+        mvccAddName(names, dictGetKey(de));
+    }
     dictReleaseIterator(di);
     mvccAddObjectNames(names, local);
     mvccAddObjectNames(names, peer);
@@ -6765,6 +6820,7 @@ static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long pe
 
     di = dictGetIterator(names);
     while ((de = dictNext(di)) != NULL) {
+        replicationMMMergeYield(1);
         sds name = dictGetKey(de);
         dictEntry *le_de = dictFind(le->elems, name);
         dictEntry *pe_de = dictFind(pe->elems, name);
@@ -6880,13 +6936,16 @@ static sds mvccFindPeerList(const rdbSaveInfo *rsi, sds mvcc_key) {
         while ((ln = listNext(&li)) != NULL) {
             const char *mk, *enc;
             size_t mklen, enclen;
-            if (mvccListAuxDecode(listNodeValue(ln), &mk, &mklen, &enc, &enclen) != C_OK) continue;
+            sds blob = listNodeValue(ln);
+            if (blob == NULL || mvccListAuxDecode(blob, &mk, &mklen, &enc, &enclen) != C_OK) continue;
             sds k = sdsnewlen(mk, mklen);
             if (dictFind(mvcc_peer_lists, k)) {
                 sdsfree(k);
                 continue;
             }
-            dictAdd(mvcc_peer_lists, k, sdsnewlen(enc, enclen));
+            sdsrange(blob, enc - blob, (ssize_t)(enc - blob + enclen) - 1);
+            listNodeValue(ln) = NULL;
+            dictAdd(mvcc_peer_lists, k, blob);
         }
     }
     dictEntry *de = mvcc_peer_lists ? dictFind(mvcc_peer_lists, mvcc_key) : NULL;

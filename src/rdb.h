@@ -38,6 +38,7 @@
 #include "server.h"
 
 ssize_t rdbSaveAuxField(rio *rdb, void *key, size_t keylen, void *val, size_t vallen);
+ssize_t rdbSaveAuxFieldVerbatim(rio *rdb, void *key, size_t keylen, void *val, size_t vallen);
 
 /* Result of parseRespCommandFromReader, the RESP command parser shared by RDB
  * and AOF loading. */

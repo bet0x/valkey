@@ -597,6 +597,57 @@ start_server {overrides {save {}}} {
         }
         $A del mml:big
     }
+
+    test {MM lists: a node answers clients while it merges a large list} {
+        set n 2000000
+        set extra 600000
+        set batch [lrepeat 10000 v]
+        $A del mml:bigm
+        set c [valkey_deferring_client -1]
+        for {set i 0} {$i < $n / 10000} {incr i} { $c rpush mml:bigm {*}$batch }
+        for {set i 0} {$i < $n / 10000} {incr i} { $c read }
+        $c close
+        wait_for_condition 600 100 {
+            [$B llen mml:bigm] == $n && [$R llen mml:bigm] == $n
+        } else {
+            fail "the large list did not replicate: B=[$B llen mml:bigm] R=[$R llen mml:bigm]"
+        }
+        $A replicaof no one
+        $B replicaof no one
+        set c [valkey_deferring_client -1]
+        for {set i 0} {$i < $extra / 10000} {incr i} { $c rpush mml:bigm {*}$batch }
+        for {set i 0} {$i < $extra / 10000} {incr i} { $c read }
+        $c close
+        $B rpush mml:bigm b1
+        $A debug change-repl-id
+        $B replicaof add $A_host $A_port
+        set seen 0
+        set max_ms 0
+        set done 0
+        set deadline [expr {[clock milliseconds] + 120000}]
+        while {[clock milliseconds] < $deadline} {
+            set t [clock milliseconds]
+            set info [$B info replication]
+            set d [expr {[clock milliseconds] - $t}]
+            if {$d > $max_ms} { set max_ms $d }
+            if {[string match {*mm_merge_in_progress:1*} $info]} { set seen 1 }
+            if {[string match {*master_link_status:up*} $info] && ![catch {$B llen mml:bigm} len] && $len == $n + $extra + 1} {
+                set done 1
+                break
+            }
+        }
+        assert_equal 1 $done
+        assert_equal 1 $seen
+        if {!$::valgrind} { assert_lessthan $max_ms 500 }
+        $A replicaof add $B_host $B_port
+        wait_for_condition 600 50 {
+            [status $A master_link_status] eq {up} && [$A llen mml:bigm] == $n + $extra + 1 && [$A debug digest-value mml:bigm] eq [$B debug digest-value mml:bigm]
+        } else {
+            fail "the large list differs after the merge"
+        }
+        assert_equal 0 [status $B mm_list_resyncs]
+        $A del mml:bigm
+    }
 }
 }
 }
