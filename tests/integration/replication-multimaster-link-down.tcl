@@ -194,3 +194,64 @@ start_server {overrides {save {}}} {
 }
 }
 }
+
+start_server {tags {"repl external:skip"} overrides {save {}}} {
+start_server {overrides {save {}}} {
+start_server {overrides {save {}}} {
+    set a [srv -2 client]
+    set a_host [srv -2 host]
+    set a_port [srv -2 port]
+    set b [srv -1 client]
+    set b_host [srv -1 host]
+    set b_port [srv -1 port]
+    set c [srv 0 client]
+    set c_host [srv 0 host]
+    set c_port [srv 0 port]
+    foreach n [list $a $b $c] {
+        $n config set active-replica yes
+        $n config set multi-master yes
+        $n config set replica-read-only no
+        $n config set repl-diskless-sync-delay 0
+    }
+
+    test {MM link down: no reject in a full mesh when the primary does not replicate from the node} {
+        $a replicaof add $b_host $b_port
+        $a replicaof add $c_host $c_port
+        $b replicaof add $a_host $a_port
+        $b replicaof add $c_host $c_port
+        $c replicaof add $a_host $a_port
+        $c replicaof add $b_host $b_port
+        wait_for_condition 300 100 {
+            [s 0 master_host] eq $a_host && [s 0 master_port] == $a_port &&
+            [s 0 master_link_status] eq {up} &&
+            [s -2 active_upstream_runtime_links] == 2 &&
+            [s -1 active_upstream_runtime_links] == 2 &&
+            [s 0 active_upstream_runtime_links] == 2 &&
+            [string match {*replicates_from_us=0,links_to_us=1,*} [s 0 master_0]]
+        } else {
+            fail "the mesh did not start: [s 0 master_0]"
+        }
+        $c config set rreplay-pending-max-entries 10
+        $a config set requirepass mmtestpass
+        $c client kill type master
+        $a client kill type normal skipme yes
+        for {set i 1} {$i <= 40} {incr i} {
+            $c set "mm:mesh:$i" "v$i"
+        }
+        assert_morethan [s 0 upstream_runtime_replay_pending_dropped] 0
+        $a config set requirepass ""
+        wait_for_condition 300 100 {
+            [s 0 upstream_runtime_replay_fullsync_requests] > 0 &&
+            [$a get mm:mesh:40] eq {v40} && [$b get mm:mesh:40] eq {v40}
+        } else {
+            fail "the primary did not get the writes after the overflow: [s 0 master_0]"
+        }
+        for {set i 1} {$i <= 40} {incr i} {
+            assert_equal "v$i" [$a get "mm:mesh:$i"]
+        }
+        $c config set rreplay-pending-max-entries 50000
+        wait_for_digest_match [list $a $b $c]
+    }
+}
+}
+}

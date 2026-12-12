@@ -1806,6 +1806,8 @@ typedef struct valkeyUpstreamRuntime {
     int replay_fullsync_required;                /* 1 when queue overflow requires peer full-sync before incremental replay. */
     int replicates_from_us;                      /* 1 if this upstream was seen as an online replica of this node. */
     time_t replicates_from_us_seen;              /* Last time this upstream was seen as an online replica of this node. */
+    int links_to_us;                             /* 1 if this upstream was seen with a forward link to this node (it has this node as upstream). */
+    time_t links_to_us_seen;                     /* Last time this upstream was seen with a forward link to this node. */
     unsigned long long replay_dropped_inflight;  /* Sent frames dropped by the queue cap that still wait for an ACK. */
     sds peer_origin_id;                          /* Origin ID of this upstream, from its reply to REPLCONF mm-clock. */
     sds mm_prev_origin_id;                       /* Cluster mode: the origin ID of the last connection, until the peer node sends its origin ID again. */

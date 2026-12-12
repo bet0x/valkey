@@ -448,13 +448,25 @@ static int upstreamRuntimeLinkIsUp(valkeyUpstreamRuntime *runtime) {
     return runtime->link_client && runtime->link_client->conn && connGetState(runtime->link_client->conn) == CONN_STATE_CONNECTED;
 }
 
+static int clientIsRReplayPeerLink(const client *c);
+
 /* Set replicates_from_us of each upstream: the upstream is an online replica of this node (same address and port).
- * The flag stays while the links are down. It goes to 0 only if the link to the upstream is up and the upstream was
- * not a replica of this node for 60 seconds. */
+ * Set links_to_us of each upstream: a forward link of the upstream (same origin ID) is connected to this node, so the
+ * upstream has this node as upstream and can merge from this node.
+ * A flag stays while the links are down. It goes to 0 only if the link to the upstream is up and the upstream was
+ * not seen in that role for 60 seconds. */
 static void upstreamRuntimeUpdateReplicatesFromUs(void) {
     if (!server.active_replica || !server.multi_master || server.upstream_runtime == NULL) return;
     listIter li, ri;
     listNode *ln, *rn;
+    dict *linked = NULL;
+    listRewind(server.clients, &ri);
+    while ((rn = listNext(&ri)) != NULL) {
+        client *c = listNodeValue(rn);
+        if (!clientIsRReplayPeerLink(c) || c->repl_data->replica_uuid == NULL) continue;
+        if (linked == NULL) linked = dictCreate(&stringSetDictType);
+        if (dictFind(linked, c->repl_data->replica_uuid) == NULL) dictAdd(linked, sdsdup(c->repl_data->replica_uuid), NULL);
+    }
     listRewind(server.upstream_runtime, &li);
     while ((ln = listNext(&li)) != NULL) {
         valkeyUpstreamRuntime *runtime = listNodeValue(ln);
@@ -465,6 +477,12 @@ static void upstreamRuntimeUpdateReplicatesFromUs(void) {
             client *replica = listNodeValue(rn);
             if (replica->repl_data == NULL || replica->repl_data->repl_state != REPLICA_STATE_ONLINE) continue;
             seen = replicaIsNode(replica, runtime->host, runtime->port);
+        }
+        if (linked && runtime->peer_origin_id && dictFind(linked, runtime->peer_origin_id)) {
+            runtime->links_to_us = 1;
+            runtime->links_to_us_seen = server.unixtime;
+        } else if (runtime->links_to_us && upstreamRuntimeLinkIsUp(runtime) && server.unixtime - runtime->links_to_us_seen > 60) {
+            runtime->links_to_us = 0;
         }
         if (seen && runtime->repair_pending && server.unixtime > runtime->repair_requested_at) {
             runtime->repair_pending = 0;
@@ -479,6 +497,7 @@ static void upstreamRuntimeUpdateReplicatesFromUs(void) {
             runtime->replicates_from_us = 0;
         }
     }
+    if (linked) dictRelease(linked);
 }
 
 /* Multi-master: handle a command on the primary link that is not in an RREPLAY frame and that is local to the primary
@@ -515,12 +534,13 @@ int replicationMMHandlePrimaryLocalCommand(client *c) {
 }
 
 /* Return 1 when client writes must be rejected: the replay queue of the current primary is full (MM only).
- * A primary that also replicates from this node gets the writes with PSYNC or with a full sync with merge, so the node does not reject. */
+ * A primary that also replicates from this node gets the writes with PSYNC or with a full sync with merge, and a primary
+ * that has this node as upstream (a mesh) merges from this node after an overflow, so the node does not reject. */
 int replicationPrimaryReplayQueueIsFull(void) {
     if (!server.active_replica || !server.multi_master || server.primary_host == NULL) return 0;
     if (server.rreplay_pending_max_entries <= 0) return 0;
     valkeyUpstreamRuntime *runtime = findCurrentPrimaryUpstreamRuntime();
-    if (runtime == NULL || runtime->replay_pending_frames == NULL || runtime->replicates_from_us) return 0;
+    if (runtime == NULL || runtime->replay_pending_frames == NULL || runtime->replicates_from_us || runtime->links_to_us) return 0;
     return (unsigned long long)listLength(runtime->replay_pending_frames) >=
            (unsigned long long)server.rreplay_pending_max_entries;
 }
