@@ -150,8 +150,14 @@ void streamPropagateConsumerCreation(client *c, robj *key, robj *groupname, sds 
 robj *streamDup(robj *o);
 int streamValidateListpackIntegrity(unsigned char *lp, size_t size, uint64_t *valid_count);
 int streamParseID(const robj *o, streamID *id);
+int streamGenericParseIDOrReply(client *c, const robj *o, streamID *id, uint64_t missing_seq, int strict, int *seq_given);
+sds createStreamIDString(streamID *id);
 robj *createObjectFromStreamID(streamID *id);
 int streamAppendItem(stream *s, robj **argv, int64_t numfields, streamID *added_id, streamID *use_id, int seq_given);
+int streamInsertItem(stream *s, robj **argv, int64_t numfields, streamID *id);
+uint32_t streamMMTag(void);
+uint32_t streamMMTagOf(const char *origin);
+int streamIsGroupCommand(robj **argv, int argc);
 int streamDeleteItem(stream *s, streamID *id);
 void streamGetEdgeID(stream *s, int first, int skip_tombstones, streamID *edge_id);
 long long streamEstimateDistanceFromFirstEverEntry(stream *s, streamID *id);

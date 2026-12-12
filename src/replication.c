@@ -507,12 +507,13 @@ static void upstreamRuntimeUpdateReplicatesFromUs(void) {
  *   own propagation).
  * - A FUNCTION LOAD, DELETE, FLUSH or RESTORE that is not in a frame is from a node of an older version, which keeps
  *   its libraries local (mmFuncIsWriteCommand()): ignore it.
+ * - A consumer group command is local to the primary (streamIsGroupCommand()): ignore it.
  * In both cases, do not apply the command and do not proxy it to the replicas of this node.
  * Return 1 if the command was handled here. */
 int replicationMMHandlePrimaryLocalCommand(client *c) {
     if (!server.active_replica || !server.multi_master || !c->flag.primary || server.rreplay_exec_depth != 0) return 0;
     if (c->cmd == NULL) return 0;
-    if (mmFuncIsWriteCommand(c->argv, c->argc) || c->cmd->proc == mvccstateCommand) {
+    if (mmFuncIsWriteCommand(c->argv, c->argc) || c->cmd->proc == mvccstateCommand || streamIsGroupCommand(c->argv, c->argc)) {
         c->flag.skip_stream_proxy = 1;
         return 1;
     }
@@ -1711,6 +1712,8 @@ static void mvccMergeDiscardPending(void);
 static int mvccMergeLoadedKey(serverDb *db, sds key, robj *val, long long *expire, const rdbSaveInfo *rsi);
 static int mvccMergeTombstone(int dbid, robj *keyobj, const rdbSaveInfo *rsi, sds mvcc_key, uint64_t ts);
 static int mvccUnclockedElementPeerWins(robj *peer, robj *local, sds name);
+static void mvccStreamIdsAdd(streamID **ids, size_t *count, size_t *cap, sds name);
+static robj **mvccStreamAddArgv(robj *keyobj, robj *src, streamID *ids, size_t count, int *out_argc);
 static long long mvccUnclockedTtlRank(long long expire);
 
 static void mmAppliedLoad(const rdbSaveInfo *rsi, int replace);
@@ -2033,6 +2036,10 @@ static mmOriginProgress *mmOriginProgressLookup(sds origin, int create) {
     p->max_clock_prev = p->max_clock;
     p->stream_run_from = p->max_clock;
     dictAdd(server.mm_origin_progress, sdsdup(origin), p);
+    if (strcasecmp(origin, server.mm_origin_id) && streamMMTagOf(origin) == streamMMTag()) {
+        server.stat_mm_stream_tag_conflicts++;
+        serverLog(LL_WARNING, "Origin %s has the same stream tag (%u) as this node: automatic stream IDs of the two nodes can be the same. Set another multi-master-origin-id on one of the nodes.", origin, streamMMTag());
+    }
     return p;
 }
 
@@ -4543,20 +4550,66 @@ static void mvccDropKeyElems(int dbid, robj *keyobj) {
     dictDelete(server.mvcc_key_elems, mvccLookupKey(dbid, keyobj));
 }
 
-static const mvccClock *mvccGetElemClock(mvccKeyElems *e, robj *elem) {
-    sds name = mvccObjectToSds(elem);
+static int mvccIsStreamElementCommand(struct serverCommand *cmd) {
+    return cmd && (cmd->proc == xaddCommand || cmd->proc == xdelCommand || cmd->proc == mvccxaddCommand);
+}
+
+/* The element name of an argument: the canonical form <ms>-<seq> of a stream ID, else the argument. */
+static sds mvccElemName(struct serverCommand *cmd, robj *arg) {
+    if (!mvccIsStreamElementCommand(cmd)) return mvccObjectToSds(arg);
+    robj *dec = getDecodedObject(arg);
+    streamID id;
+    sds name = streamGenericParseIDOrReply(NULL, dec, &id, 0, 1, NULL) == C_OK ? createStreamIDString(&id) : mvccObjectToSds(dec);
+    decrRefCount(dec);
+    return name;
+}
+
+static const mvccClock *mvccGetElemClock(mvccKeyElems *e, struct serverCommand *cmd, robj *elem) {
+    sds name = mvccElemName(cmd, elem);
     dictEntry *de = dictFind(e->elems, name);
     sdsfree(name);
     return de ? dictGetVal(de) : &e->reset;
 }
 
-/* Find the elements of a write to one element of a hash, set or sorted set.
+/* Find the elements of a write to one element of a hash, set, sorted set or stream.
  * Elements are at first, first + stride, ...; the name is at offset elem_off. count_pos is the FIELDS count, or -1.
- * ZADD with INCR is not an element write: its result depends on the old score. */
+ * ZADD with INCR is not an element write: its result depends on the old score.
+ * XADD and MVCCXADD with one entry write one element, the entry ID (options of XADD from an older node are skipped). */
 static int mvccElementWriteSpec(struct serverCommand *cmd, robj **argv, int argc, int *first, int *stride, int *elem_off, int *count_pos) {
     *elem_off = 0;
     *count_pos = -1;
     if (cmd == NULL || argc < 3) return 0;
+    if (cmd->proc == xaddCommand) {
+        int i = 2;
+        while (i < argc && sdsEncodedObject(argv[i])) {
+            sds opt = objectGetVal(argv[i]);
+            if (!strcasecmp(opt, "NOMKSTREAM")) {
+                i++;
+            } else if (!strcasecmp(opt, "MAXLEN") || !strcasecmp(opt, "MINID")) {
+                i++;
+                if (i < argc && sdsEncodedObject(argv[i]) && (!strcmp(objectGetVal(argv[i]), "~") || !strcmp(objectGetVal(argv[i]), "="))) i++;
+                i++;
+            } else if (!strcasecmp(opt, "LIMIT")) {
+                i += 2;
+            } else {
+                break;
+            }
+        }
+        *first = i;
+        *stride = argc - i;
+        return i < argc && *stride >= 3 && (*stride - 1) % 2 == 0;
+    }
+    if (cmd->proc == mvccxaddCommand) {
+        long long n = 0;
+        *first = 2;
+        *stride = argc - 2;
+        return argc >= 6 && getLongLongFromObject(argv[3], &n) == C_OK && n > 0 && argc == 4 + 2 * n;
+    }
+    if (cmd->proc == xdelCommand) {
+        *first = 2;
+        *stride = 1;
+        return 1;
+    }
     if (cmd->proc == hsetCommand || cmd->proc == hsetnxCommand) {
         *first = 2;
         *stride = 2;
@@ -4647,7 +4700,7 @@ static void mvccStampElementWrite(struct serverCommand *cmd, robj **argv, int ar
         e->type = mvccCommandKeyType(cmd);
         if (mvccClockIsNewer(ts, tie_break, &e->value)) mvccClockSet(&e->value, ts, tie_break);
         for (int i = first; i + elem_off < argc; i += stride) {
-            sds name = mvccObjectToSds(argv[i + elem_off]);
+            sds name = mvccElemName(cmd, argv[i + elem_off]);
             dictEntry *de = dictFind(e->elems, name);
             if (de == NULL) {
                 mvccClock *c = zcalloc(sizeof(*c));
@@ -4691,7 +4744,7 @@ static robj **mvccBuildFreshElementPayload(struct serverCommand **cmdp, robj **a
     }
     int kept = 0;
     for (int i = first; i + stride <= argc; i += stride) {
-        if (e != NULL && !mvccClockIsNewer(ts, tie_break, mvccGetElemClock(e, argv[i + elem_off]))) continue;
+        if (e != NULL && !mvccClockIsNewer(ts, tie_break, mvccGetElemClock(e, cmd, argv[i + elem_off]))) continue;
         if (e != NULL && !mvccClockIsNewer(ts, tie_break, &e->reset)) continue;
         if (e == NULL && !mvccKeyIsFresh(dbid, argv[1], ts, tie_break)) continue;
         for (int j = 0; j < stride; j++) {
@@ -4712,6 +4765,24 @@ static robj **mvccBuildFreshElementPayload(struct serverCommand **cmdp, robj **a
         decrRefCount(out[0]);
         out[0] = createStringObject("HSET", 4);
         *cmdp = lookupCommandByCString("hset");
+    }
+    if (cmd->proc == xaddCommand) {
+        int nf = (argc - first - 1) / 2;
+        robj **x = zmalloc(sizeof(robj *) * (4 + nf * 2));
+        x[0] = createStringObject("MVCCXADD", 8);
+        x[1] = argv[1];
+        incrRefCount(x[1]);
+        sds idname = mvccElemName(cmd, argv[first]);
+        x[2] = createObject(OBJ_STRING, idname);
+        x[3] = createStringObjectFromLongLong(nf);
+        for (int j = 0; j < nf * 2; j++) {
+            x[4 + j] = argv[first + 1 + j];
+            incrRefCount(x[4 + j]);
+        }
+        freeOwnedArgvVector(out, n);
+        *cmdp = lookupCommandByCString("mvccxadd");
+        *out_argc = 4 + nf * 2;
+        return x;
     }
     *out_argc = n;
     return out;
@@ -4771,10 +4842,10 @@ static robj **mvccArgv(int argc, const char *name, robj *key) {
     return argv;
 }
 
-/* Apply an old delete of the full key (DEL or a flush, clock ts) to a hash, set or sorted set that has newer element writes.
+/* Apply an old delete of the full key (DEL or a flush, clock ts) to a hash, set, sorted set or stream that has newer element writes.
  * Elements that are not newer than ts go. Newer elements, with their values and field TTLs, stay. The key TTL stays only if it is newer than ts.
- * A list key gets it as LISTOP RESET (mmListApplyOldDelete()). A stream, and a list that a frame of a node without list IDs
- * changed, get the full-value repair. */
+ * The consumer groups of a stream go with the delete. A list key gets it as LISTOP RESET (mmListApplyOldDelete()). A list that a frame
+ * of a node without list IDs changed gets the full-value repair. */
 static void mvccApplyOldKeyDelete(int dbid, robj *keyobj, uint64_t ts, const char *tie_break) {
     serverDb *db = createDatabaseIfNeeded(dbid);
     robj *o = lookupKeyReadWithFlags(db, keyobj, LOOKUP_NOEFFECTS);
@@ -4783,7 +4854,7 @@ static void mvccApplyOldKeyDelete(int dbid, robj *keyobj, uint64_t ts, const cha
     mvccKeyElems *e = mvccGetKeyElems(dbid, keyobj, 0);
     if (e == NULL || !mvccClockIsNewer(ts, tie_break, &e->reset)) return;
     mvccMarkKey(dbid, keyobj);
-    if (o && (o->type == OBJ_STREAM || native)) {
+    if (native) {
         mvccRepairSequenceKey(dbid, keyobj);
         return;
     }
@@ -4792,9 +4863,11 @@ static void mvccApplyOldKeyDelete(int dbid, robj *keyobj, uint64_t ts, const cha
         if (mvccClockIsNewer(ts, tie_break, &e->value)) mvccClockSet(&e->value, ts, tie_break);
         return;
     }
-    if (o != NULL && o->type != OBJ_HASH && o->type != OBJ_SET && o->type != OBJ_ZSET) return;
+    if (o != NULL && o->type != OBJ_HASH && o->type != OBJ_SET && o->type != OBJ_ZSET && o->type != OBJ_STREAM) return;
 
     int type = o ? o->type : OBJ_HASH;
+    streamID *stream_ids = NULL;
+    size_t stream_count = 0, stream_cap = 0;
     long long key_expire = o ? getExpire(db, keyobj) : -1;
     int ttl_newer = mvccClockIsNewer(e->meta.ts, e->meta.tie_break, &(mvccClock){ts, (char *)tie_break});
     int keep_ttl = key_expire != -1 && ttl_newer;
@@ -4813,7 +4886,9 @@ static void mvccApplyOldKeyDelete(int dbid, robj *keyobj, uint64_t ts, const cha
             continue;
         }
         if (o == NULL) continue;
-        if (type == OBJ_HASH) {
+        if (type == OBJ_STREAM) {
+            mvccStreamIdsAdd(&stream_ids, &stream_count, &stream_cap, name);
+        } else if (type == OBJ_HASH) {
             unsigned char *vstr = NULL;
             unsigned int vlen = 0;
             long long vll = 0, expiry = EXPIRY_NONE;
@@ -4841,16 +4916,23 @@ static void mvccApplyOldKeyDelete(int dbid, robj *keyobj, uint64_t ts, const cha
     dictReleaseIterator(di);
 
     if (o != NULL) {
+        int xargc = 0, kept = 0;
+        robj **x = stream_count ? mvccStreamAddArgv(keyobj, o, stream_ids, stream_count, &xargc) : NULL;
         mvccExecLocal(dbid, mvccArgv(2, "DEL", keyobj), 2);
+        if (x) {
+            mvccExecLocal(dbid, x, xargc);
+            kept = 1;
+        }
         if (add_argc > 2) {
             mvccExecLocal(dbid, add, add_argc);
             add = NULL;
+            kept = 1;
         }
         listIter li;
         listNode *ln;
         listRewind(field_ttls, &li);
         while ((ln = listNext(&li)) != NULL) mvccExecLocal(dbid, listNodeValue(ln), 6);
-        if (keep_ttl && add_argc > 2) {
+        if (keep_ttl && kept) {
             robj **ttl = mvccArgv(3, "PEXPIREAT", keyobj);
             ttl[2] = createStringObjectFromLongLong(key_expire);
             mvccExecLocal(dbid, ttl, 3);
@@ -4862,6 +4944,7 @@ static void mvccApplyOldKeyDelete(int dbid, robj *keyobj, uint64_t ts, const cha
         while ((ln = listNext(&li)) != NULL) freeOwnedArgvVector(listNodeValue(ln), 6);
     }
     if (add) freeOwnedArgvVector(add, add_argc);
+    zfree(stream_ids);
     listRelease(field_ttls);
 
     mvccClockSet(&e->reset, ts, tie_break);
@@ -6654,7 +6737,89 @@ void replicationMMFuncInfo(unsigned long *inactive, unsigned long *deletes, unsi
 }
 
 static int mvccIsCollection(robj *o) {
-    return o != NULL && (o->type == OBJ_HASH || o->type == OBJ_SET || o->type == OBJ_ZSET);
+    return o != NULL && (o->type == OBJ_HASH || o->type == OBJ_SET || o->type == OBJ_ZSET || o->type == OBJ_STREAM);
+}
+
+static int mvccStreamIdCompare(const void *a, const void *b) {
+    return streamCompareID((streamID *)a, (streamID *)b);
+}
+
+/* The fields and values of stream entry name as one value, to compare two entries. NULL if there is no such entry. */
+static robj *mvccStreamEntryValue(robj *o, sds name) {
+    streamID id;
+    robj nameobj;
+    initStaticStringObject(nameobj, name);
+    if (streamGenericParseIDOrReply(NULL, &nameobj, &id, 0, 1, NULL) != C_OK) return NULL;
+    streamIterator si;
+    streamIteratorStart(&si, objectGetVal(o), &id, &id, 0);
+    streamID cur;
+    int64_t nf;
+    sds v = NULL;
+    if (streamIteratorGetID(&si, &cur, &nf)) {
+        v = sdsfromlonglong(nf);
+        while (nf--) {
+            unsigned char *f, *val;
+            int64_t flen, vlen;
+            streamIteratorGetField(&si, &f, &val, &flen, &vlen);
+            v = sdscatfmt(v, ":%I:", flen);
+            v = sdscatlen(v, f, flen);
+            v = sdscatfmt(v, ":%I:", vlen);
+            v = sdscatlen(v, val, vlen);
+        }
+    }
+    streamIteratorStop(&si);
+    return v ? createObject(OBJ_STRING, v) : NULL;
+}
+
+/* MVCCXADD <key> with the entries ids[0..count) of stream src, in ID order. Return NULL if src has none of them. */
+static robj **mvccStreamAddArgv(robj *keyobj, robj *src, streamID *ids, size_t count, int *out_argc) {
+    qsort(ids, count, sizeof(streamID), mvccStreamIdCompare);
+    size_t cap = 16, argc = 2;
+    robj **argv = zmalloc(sizeof(robj *) * cap);
+    argv[0] = createStringObject("MVCCXADD", 8);
+    argv[1] = keyobj;
+    incrRefCount(keyobj);
+    for (size_t i = 0; i < count; i++) {
+        streamIterator si;
+        streamIteratorStart(&si, objectGetVal(src), &ids[i], &ids[i], 0);
+        streamID cur;
+        int64_t nf;
+        if (streamIteratorGetID(&si, &cur, &nf)) {
+            if (argc + 2 + nf * 2 > cap) {
+                cap = (argc + 2 + nf * 2) * 2;
+                argv = zrealloc(argv, sizeof(robj *) * cap);
+            }
+            argv[argc++] = createObject(OBJ_STRING, createStreamIDString(&cur));
+            argv[argc++] = createStringObjectFromLongLong(nf);
+            while (nf--) {
+                unsigned char *f, *v;
+                int64_t flen, vlen;
+                streamIteratorGetField(&si, &f, &v, &flen, &vlen);
+                argv[argc++] = createStringObject((char *)f, flen);
+                argv[argc++] = createStringObject((char *)v, vlen);
+            }
+        }
+        streamIteratorStop(&si);
+    }
+    if (argc == 2) {
+        freeOwnedArgvVector(argv, (int)argc);
+        return NULL;
+    }
+    *out_argc = (int)argc;
+    return argv;
+}
+
+/* Add the ID of stream element name to ids (grown as needed). */
+static void mvccStreamIdsAdd(streamID **ids, size_t *count, size_t *cap, sds name) {
+    streamID id;
+    robj nameobj;
+    initStaticStringObject(nameobj, name);
+    if (streamGenericParseIDOrReply(NULL, &nameobj, &id, 0, 1, NULL) != C_OK) return;
+    if (*count == *cap) {
+        *cap = *cap ? *cap * 2 : 64;
+        *ids = zrealloc(*ids, sizeof(streamID) * *cap);
+    }
+    (*ids)[(*count)++] = id;
 }
 
 static void mvccAddName(dict *names, sds name) {
@@ -6682,6 +6847,22 @@ static void mvccAddObjectNames(dict *names, robj *o) {
             sdsfree(m);
         }
         setTypeReleaseIterator(si);
+    } else if (o->type == OBJ_STREAM) {
+        streamIterator si;
+        streamIteratorStart(&si, objectGetVal(o), NULL, NULL, 0);
+        streamID id;
+        int64_t nf;
+        while (streamIteratorGetID(&si, &id, &nf)) {
+            while (nf--) {
+                unsigned char *f, *v;
+                int64_t flen, vlen;
+                streamIteratorGetField(&si, &f, &v, &flen, &vlen);
+            }
+            sds m = createStreamIDString(&id);
+            mvccAddName(names, m);
+            sdsfree(m);
+        }
+        streamIteratorStop(&si);
     } else if (o->encoding == OBJ_ENCODING_LISTPACK) {
         unsigned char *zl = objectGetVal(o);
         unsigned char *eptr = lpSeek(zl, 0), *sptr = eptr ? lpNext(zl, eptr) : NULL;
@@ -6727,6 +6908,10 @@ static int mvccReadElement(robj *o, sds name, robj **out, long long *expiry) {
         return 1;
     }
     if (o->type == OBJ_SET) return setTypeIsMember(o, name);
+    if (o->type == OBJ_STREAM) {
+        *out = mvccStreamEntryValue(o, name);
+        return *out != NULL;
+    }
     double score;
     if (zsetScore(o, name, &score) == C_ERR) return 0;
     *out = createStringObjectFromLongDouble(score, 0);
@@ -6814,9 +6999,11 @@ static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long pe
 
     unsigned long max = dictSize(names);
     robj **add = mvccArgv(2 + max * 2, type == OBJ_HASH ? "HSET" : (type == OBJ_SET ? "SADD" : "ZADD"), keyobj);
-    robj **del = mvccArgv(2 + max, type == OBJ_HASH ? "HDEL" : (type == OBJ_SET ? "SREM" : "ZREM"), keyobj);
+    robj **del = mvccArgv(2 + max, type == OBJ_HASH ? "HDEL" : (type == OBJ_SET ? "SREM" : (type == OBJ_ZSET ? "ZREM" : "XDEL")), keyobj);
     int add_argc = 2, del_argc = 2;
     list *field_ttls = listCreate();
+    streamID *stream_ids = NULL;
+    size_t stream_count = 0, stream_cap = 0;
 
     di = dictGetIterator(names);
     while ((de = dictNext(di)) != NULL) {
@@ -6833,7 +7020,10 @@ static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long pe
         robj *value;
         long long expiry;
         if (mvccReadElement(peer, name, &value, &expiry)) {
-            if (type == OBJ_ZSET) {
+            if (type == OBJ_STREAM) {
+                decrRefCount(value);
+                mvccStreamIdsAdd(&stream_ids, &stream_count, &stream_cap, name);
+            } else if (type == OBJ_ZSET) {
                 add[add_argc++] = value;
                 add[add_argc++] = createStringObject(name, sdslen(name));
             } else {
@@ -6873,6 +7063,12 @@ static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long pe
         mvccExecLocal(dbid, add, add_argc);
     else
         freeOwnedArgvVector(add, add_argc);
+    if (stream_count) {
+        int xargc;
+        robj **x = mvccStreamAddArgv(keyobj, peer, stream_ids, stream_count, &xargc);
+        if (x) mvccExecLocal(dbid, x, xargc);
+    }
+    zfree(stream_ids);
     listIter li;
     listNode *ln;
     listRewind(field_ttls, &li);
@@ -7321,18 +7517,18 @@ static int mvccMergeCollectionAtTombstone(int dbid, robj *keyobj, const rdbSaveI
     return 1;
 }
 
-/* Return 1 if cmd changes the elements of a list or a stream (LPUSH, LPOP, LMOVE, XADD, XDEL and so on). */
+/* Return 1 if cmd changes the elements of a list (LPUSH, LPOP, LMOVE and so on). Stream entries are elements with clocks. */
 static int mvccIsSequenceWrite(struct serverCommand *cmd) {
     if (cmd == NULL || !(cmd->flags & CMD_WRITE)) return 0;
-    if (!(cmd->acl_categories & (ACL_CATEGORY_LIST | ACL_CATEGORY_STREAM))) return 0;
+    if (!(cmd->acl_categories & ACL_CATEGORY_LIST)) return 0;
     return !(cmd->acl_categories & (ACL_CATEGORY_SET | ACL_CATEGORY_SORTEDSET | ACL_CATEGORY_HASH | ACL_CATEGORY_STRING));
 }
 
 static int mvccIsSequenceObject(robj *o) {
-    return o != NULL && (o->type == OBJ_LIST || o->type == OBJ_STREAM);
+    return o != NULL && o->type == OBJ_LIST;
 }
 
-/* Stamp a list or stream write. The element entry of the key keeps, as reset clock, the clock of the last write of
+/* Stamp a list write, or a stream write that does not change entries (XSETID, consumer groups). The element entry of the key keeps, as reset clock, the clock of the last write of
  * the full key (DEL, SET, RESTORE and so on). The key clock never decreases, because a concurrent old write is also applied. */
 static void mvccStampSequenceKey(int dbid, robj *keyobj, int type, uint64_t ts, const char *tie_break) {
     mvccKeyElems *e = mvccGetKeyElems(dbid, keyobj, 1);
@@ -7343,8 +7539,8 @@ static void mvccStampSequenceKey(int dbid, robj *keyobj, int type, uint64_t ts, 
     mvccClockSet(&e->key, ts, tie_break);
 }
 
-/* Return 1 if an old write with clock (ts, tie_break) is concurrent with the list or stream writes of a key:
- * it is newer than the last write of the full key, and the key is a list or a stream (or does not exist, if missing_ok). */
+/* Return 1 if an old write with clock (ts, tie_break) is concurrent with the list writes of a key:
+ * it is newer than the last write of the full key, and the key is a list (or does not exist, if missing_ok). */
 static int mvccSequenceKeyIsConcurrent(int dbid, robj *keyobj, uint64_t ts, const char *tie_break, int missing_ok) {
     mvccKeyElems *e = mvccGetKeyElems(dbid, keyobj, 0);
     if (e == NULL || !mvccClockIsNewer(ts, tie_break, &e->reset)) return 0;
@@ -7352,9 +7548,10 @@ static int mvccSequenceKeyIsConcurrent(int dbid, robj *keyobj, uint64_t ts, cons
     return o ? mvccIsSequenceObject(o) : missing_ok;
 }
 
-/* Send the full value of a list or stream key to all nodes as a new local write (RESTORE REPLACE, or DEL if the
- * key does not exist). Lists and streams have no element clocks, so after a concurrent write the nodes can have
- * different values. The new write has the newest clock, thus all nodes get the value of this node. */
+/* Send the full value of a list or stream key to all nodes as a new local write (RESTORE REPLACE, or DEL if the key does
+ * not exist). A list that a frame of a node without list IDs changed has no element order, and a stream that a trim of a
+ * node without stream elements changed can keep other entries on other nodes. The new write has the newest clock, thus all
+ * nodes get the value of this node. */
 static void mvccRepairSequenceKey(int dbid, robj *keyobj) {
     serverDb *db = createDatabaseIfNeeded(dbid);
     robj *o = dbFind(db, objectGetVal(keyobj));
@@ -7386,7 +7583,7 @@ static void mvccRepairSequenceKey(int dbid, robj *keyobj) {
     freeOwnedArgvVector(argv, argc);
 }
 
-/* For an old frame: return 1 if cmd is a list or stream write and each old key of it is concurrent. Then the
+/* For an old frame: return 1 if cmd is a list write and each old key of it is concurrent. Then the
  * caller applies the frame and sends the full values (mvccRepairSequenceKeys()). */
 static int mvccSequenceWriteIsConcurrent(struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break) {
     if (!mvccIsSequenceWrite(cmd) || ts == 0 || dbid < 0) return 0;
@@ -7410,7 +7607,7 @@ static int mvccListHasIds(int dbid, robj *keyobj) {
     return o && o->type == OBJ_LIST && !mmListIsNative(dbid, keyobj);
 }
 
-/* Send the full values of the written keys of cmd. If applied is 0, only keys that are lists or streams and for which
+/* Send the full values of the written keys of cmd. If applied is 0, only keys that are lists and for which
  * the old frame is concurrent are sent: the frame is not applied, but other nodes can have applied it before newer writes.
  * A list key with IDs is sent only for a list write that is not LISTOP (a node without list IDs): the list IDs order the
  * other writes of a list (mm_list.c). */
@@ -7576,6 +7773,7 @@ static robj **mvccBuildFreshMsetPayload(robj **argv, int argc, int dbid, uint64_
 /* Record the clocks of a write that was applied (or sent, for a local write). A write of the full key that also writes
  * the TTL, and is newer than the last TTL write, gives the key one clock and removes its element entry. Else the entry
  * keeps the TTL clock and the TTL of the last TTL write, and gets the new value clock.
+ * A list write, and a stream write that is not an element write (XSETID), change only the key and value clocks.
  * MVCCRESTORE gives the key the clock of its mvcc-ts argument, not the clock of the frame: the restored value keeps its
  * own clock, so a write that is newer than it and older than the frame still wins. */
 static void mvccStampCommandKeys(struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break) {
@@ -7596,7 +7794,7 @@ static void mvccStampCommandKeys(struct serverCommand *cmd, robj **argv, int arg
         return;
     }
 
-    int sequence = mvccIsSequenceWrite(cmd);
+    int sequence = mvccIsSequenceWrite(cmd) || cmd->group == COMMAND_GROUP_STREAM;
     for (int i = 0; i < numkeys; i++) {
         int pos = result.keys[i].pos;
         if (pos < 0 || pos >= argc || (result.keys[i].flags & CMD_KEY_RO)) continue;
@@ -12516,6 +12714,24 @@ static int rreplayPayloadIsValid(struct serverCommand *payload_cmd, robj **paylo
     return 1;
 }
 
+/* XSETID of a peer: applied, as XSETID <key> <id>, only if it raises the last ID of the local stream. Thus the last ID
+ * is the highest of the nodes. The other XSETID options are local stream metadata. */
+static robj **mvccBuildStreamSetIdPayload(robj **argv, int argc, int dbid, int *out_argc) {
+    if (argc < 3) return NULL;
+    robj *o = dbFind(createDatabaseIfNeeded(dbid), objectGetVal(argv[1]));
+    if (o == NULL || o->type != OBJ_STREAM) return NULL;
+    robj *dec = getDecodedObject(argv[2]);
+    streamID id;
+    int ok = streamGenericParseIDOrReply(NULL, dec, &id, 0, 1, NULL) == C_OK;
+    decrRefCount(dec);
+    stream *st = objectGetVal(o);
+    if (!ok || streamCompareID(&id, &st->last_id) <= 0 || streamCompareID(&id, &st->max_deleted_entry_id) < 0) return NULL;
+    robj **out = mvccArgv(3, "XSETID", argv[1]);
+    out[2] = createObject(OBJ_STRING, createStreamIDString(&id));
+    *out_argc = 3;
+    return out;
+}
+
 /* After a replayed write: give each written key that has an element entry the TTL of the last TTL write of the key.
  * The TTL part of the write can be older than that TTL write, or the write can make a key that a DEL removed.
  * A TTL that is expired at the time of the write does not apply: the expire was a delete before the write. */
@@ -12584,16 +12800,50 @@ static int mvccResolveTypeConflicts(struct serverCommand *cmd, robj **argv, int 
     return lost;
 }
 
+/* Return 1 for a stream trim in a frame of a node without stream elements: XTRIM, or XADD with MAXLEN or MINID.
+ * A node with stream elements sends its trims as XDEL of the removed IDs (t_stream.c). */
+static int mvccIsOldStreamTrim(struct serverCommand *cmd, robj **argv, int argc) {
+    if (cmd->proc == xtrimCommand) return 1;
+    if (cmd->proc != xaddCommand) return 0;
+    for (int i = 2; i < argc; i++) {
+        if (!sdsEncodedObject(argv[i])) return 0;
+        const char *opt = objectGetVal(argv[i]);
+        if (!strcasecmp(opt, "MAXLEN") || !strcasecmp(opt, "MINID")) return 1;
+        if (!strcasecmp(opt, "NOMKSTREAM") || !strcasecmp(opt, "=") || !strcasecmp(opt, "~")) continue;
+        if (!strcasecmp(opt, "LIMIT")) {
+            i++;
+            continue;
+        }
+        return 0;
+    }
+    return 0;
+}
+
+static int rreplayApplyPayloadLWW(client *c, struct serverCommand *payload_cmd, robj **payload_argv, int payload_argc, long long dbid, uint64_t mvcc_ts, const char *replay_tie_break);
+
 /* Apply one payload command of an RREPLAY frame with the LWW checks.
  * Return RREPLAY_APPLY_ERR for a bad frame (the caller disconnects the link), RREPLAY_APPLY_STALE if no part of
  * the command is fresh, or RREPLAY_APPLY_RELAY if the caller relays the frame.
  * The payload executes on a fake client (a reply on a replication link disconnects it), at the time of the frame
- * (mvcc-ts), and is propagated only to the AOF: the caller relays the RREPLAY frame itself. */
+ * (mvcc-ts), and is propagated only to the AOF: the caller relays the RREPLAY frame itself.
+ * A trim of a node without stream elements removes entries by count or ID on each node, so the nodes can keep
+ * different entries: after it, this node sends the full value of the stream (mvccRepairSequenceKey()). */
 static int rreplayApplyPayload(client *c, struct serverCommand *payload_cmd, robj **payload_argv, int payload_argc, long long dbid, uint64_t mvcc_ts, const char *replay_tie_break) {
+    int old_trim = dbid >= 0 && payload_argc >= 2 && mvccIsOldStreamTrim(payload_cmd, payload_argv, payload_argc);
+    int ret = rreplayApplyPayloadLWW(c, payload_cmd, payload_argv, payload_argc, dbid, mvcc_ts, replay_tie_break);
+    if (old_trim && ret != RREPLAY_APPLY_ERR) {
+        robj *o = dbFind(createDatabaseIfNeeded((int)dbid), objectGetVal(payload_argv[1]));
+        if (o && o->type == OBJ_STREAM) mvccRepairSequenceKey((int)dbid, payload_argv[1]);
+    }
+    return ret;
+}
+
+static int rreplayApplyPayloadLWW(client *c, struct serverCommand *payload_cmd, robj **payload_argv, int payload_argc, long long dbid, uint64_t mvcc_ts, const char *replay_tie_break) {
     int repair = 0;
     list *list_saved = NULL;
     server.mm_list_tracking = 1;
     if (mmFuncIsPayload(payload_cmd)) return mmFuncApplyFrame(payload_cmd, payload_argv, payload_argc, mvcc_ts, replay_tie_break);
+    if (streamIsGroupCommand(payload_argv, payload_argc)) return RREPLAY_APPLY_STALE;
     robj **exec_payload_argv = NULL;
     int exec_payload_argc = 0;
     if (mvcc_ts > 0 && dbid >= 0 && mvccResolveTypeConflicts(payload_cmd, payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break))
@@ -12604,6 +12854,9 @@ static int rreplayApplyPayload(client *c, struct serverCommand *payload_cmd, rob
     } else if (mvcc_ts > 0 && mvccIsElementWrite(payload_cmd, payload_argv, payload_argc, (int)dbid)) {
         exec_payload_argv = mvccBuildFreshElementPayload(&payload_cmd, payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break, &exec_payload_argc);
         if (exec_payload_argv == NULL) return RREPLAY_APPLY_RELAY;
+    } else if (payload_cmd->proc == xsetidCommand && dbid >= 0) {
+        exec_payload_argv = mvccBuildStreamSetIdPayload(payload_argv, payload_argc, (int)dbid, &exec_payload_argc);
+        if (exec_payload_argv == NULL) return RREPLAY_APPLY_STALE;
     } else if (payload_cmd->proc == msetCommand && mvcc_ts > 0 && dbid >= 0) {
         exec_payload_argv = mvccBuildFreshMsetPayload(payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break,
                                                       &exec_payload_argc);

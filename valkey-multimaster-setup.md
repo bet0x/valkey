@@ -283,8 +283,16 @@ valkey-cli -p 6379 CONFIG SET multi-master-no-forward no
    A write that does not replicate (for example `DEBUG POPULATE`, or a module write without replication) makes a key
    without a clock on one node only. The convergence check (`mm_digest`) compares clocks, so it does not see such a key.
    Use `DEBUG DIGEST` on idle nodes to compare the data.
-11. The clock skew check (`mm_clock_skew_us`, `mm-max-clock-skew`) uses only the part of the skew that the samples prove: each sample is moved to 0 by half of its round trip time. A link with a queue or a busy node does not give a false skew.
-12. Treat this guide as an experimental validation setup.
+11. Lists and streams converge by element, also for concurrent writes on different nodes:
+   - Each list element has an ID. A list write goes to the peers as `LISTOP` (insert, delete or set by ID), so concurrent pushes, pops and edits on two nodes keep all elements and give the same order on all nodes.
+   - Each stream entry is an element with a clock. An automatic ID (`XADD key *` or `ms-*`) of a node has the stream tag of the node in the low 32 bits of the sequence number (`mm_stream_tag` in INFO replication), so two nodes never make the same ID. An entry of another node with a lower ID goes into its place by ID (`mm_stream_inserts`).
+   - A trim (`XADD` with `MAXLEN` or `MINID`, and `XTRIM`) and `XDEL` go to the peers as `XDEL` of the IDs that they removed. A trim on one node does not remove entries that it did not see.
+   - The consumer groups (`XGROUP`, `XREADGROUP`, `XACK`, `XCLAIM`, `XAUTOCLAIM`) stay on the node and its plain replicas. Each node has its own groups. A group whose last delivered ID is above an entry that comes later from another node gets that entry again (at-least-once delivery): its last delivered ID moves back to before the entry.
+   - `XSETID` from a peer is applied only if it moves the last ID up. A `DEL` of a stream that is older than an entry of another node keeps that entry, and the consumer groups go with the `DEL`.
+   - Two nodes with the same stream tag (the first 8 hex characters of their origin IDs) are logged, and `mm_stream_tag_conflicts` counts them. Set another `multi-master-origin-id` on one of them.
+   - A node of an older version sends trims as `XTRIM` or as `XADD` with `MAXLEN`. The node that gets such a frame applies it and sends the full value of the stream (`mvcc_sequence_repairs`). Upgrade all nodes.
+12. The clock skew check (`mm_clock_skew_us`, `mm-max-clock-skew`) uses only the part of the skew that the samples prove: each sample is moved to 0 by half of its round trip time. A link with a queue or a busy node does not give a false skew.
+13. Treat this guide as an experimental validation setup.
 
 ## 10) Multi-master between clusters (cluster mode)
 

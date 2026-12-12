@@ -153,6 +153,49 @@ void streamNextID(streamID *last_id, streamID *new_id) {
     }
 }
 
+/* The stream tag of a multi-master origin: 32 bits of its origin ID, never 0. */
+uint32_t streamMMTagOf(const char *origin) {
+    uint32_t tag = 0;
+    for (int i = 0; i < 8 && origin[i]; i++) {
+        char ch = origin[i];
+        int v = (ch >= '0' && ch <= '9') ? ch - '0' : ((ch | 32) >= 'a' && (ch | 32) <= 'f') ? (ch | 32) - 'a' + 10
+                                                                                             : 0;
+        tag = (tag << 4) | (uint32_t)v;
+    }
+    return tag ? tag : 1;
+}
+
+uint32_t streamMMTag(void) {
+    return streamMMTagOf(server.mm_origin_id);
+}
+
+static int streamMMActive(void) {
+    return server.active_replica && server.multi_master;
+}
+
+/* The next automatic ID of a multi-master node: seq is counter << 32 | tag, so two nodes never make the same ID.
+ * A new millisecond starts at counter 0, else the counter of the last ID goes up by 1. With ms_given, the ID must stay
+ * in that millisecond. Return C_ERR if the counter is full in that millisecond. */
+static int streamMMNextID(streamID *last_id, streamID *new_id, uint64_t ms, int ms_given) {
+    uint64_t tag = streamMMTag();
+    if (ms > last_id->ms) {
+        new_id->ms = ms;
+        new_id->seq = tag;
+        return C_OK;
+    }
+    if (ms_given && ms < last_id->ms) return C_ERR;
+    uint64_t counter = (last_id->seq >> 32) + 1;
+    if (counter > UINT32_MAX) {
+        if (ms_given || last_id->ms == UINT64_MAX) return C_ERR;
+        new_id->ms = last_id->ms + 1;
+        new_id->seq = tag;
+        return C_OK;
+    }
+    new_id->ms = last_id->ms;
+    new_id->seq = counter << 32 | tag;
+    return C_OK;
+}
+
 /* This is a helper function for the COPY command.
  * Duplicate a Stream object, with the guarantee that the returned object
  * has the same encoding as the original one.
@@ -425,7 +468,12 @@ void streamGetEdgeID(stream *s, int first, int skip_tombstones, streamID *edge_i
 int streamAppendItem(stream *s, robj **argv, int64_t numfields, streamID *added_id, streamID *use_id, int seq_given) {
     /* Generate the new entry ID. */
     streamID id;
-    if (use_id) {
+    if (streamMMActive() && !(use_id && seq_given)) {
+        if (streamMMNextID(&s->last_id, &id, use_id ? use_id->ms : (uint64_t)commandTimeSnapshot(), use_id != NULL) == C_ERR) {
+            errno = EDOM;
+            return C_ERR;
+        }
+    } else if (use_id) {
         if (seq_given) {
             id = *use_id;
         } else {
@@ -664,6 +712,106 @@ int streamAppendItem(stream *s, robj **argv, int64_t numfields, streamID *added_
     return C_OK;
 }
 
+/* Add or replace the entry with ID id at its place, also below the last ID (multi-master: an entry of another node).
+ * Only the listpack node that has the place is built again. A consumer group that delivered past id gets its
+ * last-delivered ID just below id and an unknown entries-read, so XREADGROUP > does not skip the entry (at-least-once).
+ * Return C_ERR with errno ERANGE if the fields are too large. */
+int streamInsertItem(stream *s, robj **argv, int64_t numfields, streamID *id) {
+    if (streamCompareID(id, &s->last_id) > 0) return streamAppendItem(s, argv, numfields, NULL, id, 1);
+    size_t totelelen = 0;
+    for (int64_t i = 0; i < numfields * 2; i++) totelelen += sdslen(objectGetVal(argv[i]));
+    if (totelelen > STREAM_LISTPACK_MAX_SIZE) {
+        errno = ERANGE;
+        return C_ERR;
+    }
+
+    uint64_t seek_key[2], node_key[2];
+    streamEncodeID(seek_key, id);
+    unsigned char *node_lp = NULL;
+    raxIterator ri;
+    raxStart(&ri, s->rax);
+    raxSeek(&ri, "<=", (unsigned char *)seek_key, sizeof(seek_key));
+    if (!raxNext(&ri)) {
+        raxSeek(&ri, "^", NULL, 0);
+        if (!raxNext(&ri)) ri.data = NULL;
+    }
+    if (ri.data) {
+        node_lp = ri.data;
+        memcpy(node_key, ri.key, sizeof(node_key));
+    }
+    raxStop(&ri);
+
+    stream *t = streamNew();
+    int added = 0, replaced = 0;
+    if (node_lp) {
+        streamID first, last;
+        streamDecodeID(node_key, &first);
+        lpGetEdgeStreamID(node_lp, 0, &first, &last);
+        streamIterator si;
+        streamIteratorStart(&si, s, &first, &last, 0);
+        streamID cur;
+        int64_t nf;
+        while (streamIteratorGetID(&si, &cur, &nf)) {
+            int cmp = streamCompareID(id, &cur);
+            if (!added && cmp <= 0) {
+                streamAppendItem(t, argv, numfields, NULL, id, 1);
+                added = 1;
+                if (cmp == 0) {
+                    replaced = 1;
+                    for (int64_t j = 0; j < nf; j++) {
+                        unsigned char *f, *v;
+                        int64_t flen, vlen;
+                        streamIteratorGetField(&si, &f, &v, &flen, &vlen);
+                    }
+                    continue;
+                }
+            }
+            robj **ev = zmalloc(sizeof(robj *) * nf * 2);
+            for (int64_t j = 0; j < nf; j++) {
+                unsigned char *f, *v;
+                int64_t flen, vlen;
+                streamIteratorGetField(&si, &f, &v, &flen, &vlen);
+                ev[j * 2] = createStringObject((char *)f, flen);
+                ev[j * 2 + 1] = createStringObject((char *)v, vlen);
+            }
+            streamAppendItem(t, ev, nf, NULL, &cur, 1);
+            for (int64_t j = 0; j < nf * 2; j++) decrRefCount(ev[j]);
+            zfree(ev);
+        }
+        streamIteratorStop(&si);
+        raxRemove(s->rax, (unsigned char *)node_key, sizeof(node_key), NULL);
+        lpFree(node_lp);
+    }
+    if (!added) streamAppendItem(t, argv, numfields, NULL, id, 1);
+
+    raxStart(&ri, t->rax);
+    raxSeek(&ri, "^", NULL, 0);
+    while (raxNext(&ri)) raxInsert(s->rax, ri.key, ri.key_len, lpShrinkToFit(ri.data), NULL);
+    raxStop(&ri);
+    raxFree(t->rax);
+    t->rax = raxNew();
+    freeStream(t);
+
+    if (!replaced) {
+        s->length++;
+        s->entries_added++;
+    }
+    if (s->length == 1 || streamCompareID(id, &s->first_id) < 0) s->first_id = *id;
+    if (s->cgroups) {
+        raxStart(&ri, s->cgroups);
+        raxSeek(&ri, "^", NULL, 0);
+        while (raxNext(&ri)) {
+            streamCG *cg = ri.data;
+            if (streamCompareID(id, &cg->last_id) > 0) continue;
+            cg->last_id = *id;
+            streamDecrID(&cg->last_id);
+            cg->entries_read = SCG_INVALID_ENTRIES_READ;
+        }
+        raxStop(&ri);
+    }
+    return C_OK;
+}
+
 typedef struct {
     /* XADD options */
     streamID id;     /* User-provided ID, for XADD only. */
@@ -690,6 +838,58 @@ typedef struct {
 #define TRIM_STRATEGY_NONE 0
 #define TRIM_STRATEGY_MAXLEN 1
 #define TRIM_STRATEGY_MINID 2
+
+static streamID *stream_mm_trim_ids = NULL;
+static size_t stream_mm_trim_count = 0, stream_mm_trim_cap = 0;
+static int stream_mm_trim_collect = 0;
+
+static void streamMMTrimNote(streamID *id) {
+    if (stream_mm_trim_count == stream_mm_trim_cap) {
+        stream_mm_trim_cap = stream_mm_trim_cap ? stream_mm_trim_cap * 2 : 128;
+        stream_mm_trim_ids = zrealloc(stream_mm_trim_ids, sizeof(streamID) * stream_mm_trim_cap);
+    }
+    stream_mm_trim_ids[stream_mm_trim_count++] = *id;
+}
+
+/* Note the IDs of the live entries of a listpack node that a trim removes. */
+static void streamMMTrimNoteNode(unsigned char *lp, unsigned char *rax_key) {
+    streamID primary_id;
+    streamDecodeID(rax_key, &primary_id);
+    unsigned char *p = lpFirst(lp);
+    p = lpNext(lp, p);
+    p = lpNext(lp, p);
+    int64_t primary_fields_count = lpGetInteger(p);
+    p = lpNext(lp, p);
+    for (int64_t j = 0; j < primary_fields_count; j++) p = lpNext(lp, p);
+    p = lpNext(lp, p);
+    while (p) {
+        int64_t flags = lpGetInteger(p);
+        p = lpNext(lp, p);
+        streamID id = {primary_id.ms + lpGetInteger(p), 0};
+        p = lpNext(lp, p);
+        id.seq = primary_id.seq + lpGetInteger(p);
+        p = lpNext(lp, p);
+        int64_t to_skip = primary_fields_count;
+        if (!(flags & STREAM_ITEM_FLAG_SAMEFIELDS)) {
+            to_skip = lpGetInteger(p) * 2;
+            p = lpNext(lp, p);
+        }
+        while (to_skip--) p = lpNext(lp, p);
+        p = lpNext(lp, p);
+        if (!(flags & STREAM_ITEM_FLAG_DELETED)) streamMMTrimNote(&id);
+    }
+}
+
+/* Start or stop the notes of the IDs that a trim removes (multi-master: a trim goes out as XDEL of these IDs). */
+static void streamMMTrimCollect(int on) {
+    stream_mm_trim_collect = on;
+    stream_mm_trim_count = 0;
+    if (!on && stream_mm_trim_cap > 1024) {
+        zfree(stream_mm_trim_ids);
+        stream_mm_trim_ids = NULL;
+        stream_mm_trim_cap = 0;
+    }
+}
 
 /* Trim the stream 's' according to args->trim_strategy, and return the
  * number of elements removed from the stream. The 'approx' option, if non-zero,
@@ -723,7 +923,7 @@ int64_t streamTrim(stream *s, streamAddTrimArgs *args) {
 
     if (trim_strategy == TRIM_STRATEGY_NONE) return 0;
     if (trim_strategy == TRIM_STRATEGY_MAXLEN && s->length <= maxlen) return 0;
-    if (trim_strategy == TRIM_STRATEGY_MAXLEN && maxlen == 0 && !approx && limit == 0) {
+    if (trim_strategy == TRIM_STRATEGY_MAXLEN && maxlen == 0 && !approx && limit == 0 && !stream_mm_trim_collect) {
         int64_t deleted = s->length;
         raxFreeWithCallback(s->rax, lpFreeVoid);
         s->rax = raxNew();
@@ -752,6 +952,7 @@ int64_t streamTrim(stream *s, streamAddTrimArgs *args) {
         streamID primary_id = {0}; /* For MINID */
         if (trim_strategy == TRIM_STRATEGY_MAXLEN) {
             remove_node = s->length - entries >= maxlen;
+            if (stream_mm_trim_collect) streamDecodeID(ri.key, &primary_id);
         } else {
             /* Read the primary ID from the radix tree key. */
             streamDecodeID(ri.key, &primary_id);
@@ -765,6 +966,7 @@ int64_t streamTrim(stream *s, streamAddTrimArgs *args) {
         }
 
         if (remove_node) {
+            if (stream_mm_trim_collect) streamMMTrimNoteNode(lp, ri.key);
             lpFree(lp);
             raxRemove(s->rax, ri.key, ri.key_len, NULL);
             raxSeek(&ri, ">=", ri.key, ri.key_len);
@@ -807,7 +1009,7 @@ int64_t streamTrim(stream *s, streamAddTrimArgs *args) {
             p = lpNext(lp, p); /* Skip ID seq delta */
 
             streamID currid = {0}; /* For MINID */
-            if (trim_strategy == TRIM_STRATEGY_MINID) {
+            if (trim_strategy == TRIM_STRATEGY_MINID || stream_mm_trim_collect) {
                 currid.ms = primary_id.ms + ms_delta;
                 currid.seq = primary_id.seq + seq_delta;
             }
@@ -837,6 +1039,7 @@ int64_t streamTrim(stream *s, streamAddTrimArgs *args) {
             if (!(flags & STREAM_ITEM_FLAG_DELETED)) {
                 ptrdiff_t delta = p ? p - lp : 0;
                 flags |= STREAM_ITEM_FLAG_DELETED;
+                if (stream_mm_trim_collect) streamMMTrimNote(&currid);
                 lp = lpReplaceInteger(lp, &pcopy, flags);
                 if (p) p = lp + delta;
                 deleted_from_lp++;
@@ -2205,11 +2408,16 @@ void xaddCommand(client *c) {
     addReplyBulkCBuffer(c, replyid, sdslen(replyid));
 
     /* Trim if needed. */
+    int mm = streamMMActive();
     if (parsed_args.trim_strategy != TRIM_STRATEGY_NONE) {
+        if (mm) streamMMTrimCollect(1);
         if (streamTrim(s, &parsed_args)) {
             notifyKeyspaceEvent(NOTIFY_STREAM, "xtrim", c->argv[1], c->db->id);
         }
-        if (parsed_args.approx_trim) {
+        if (mm) {
+            streamPropagateDelIDs(c, c->argv[1], stream_mm_trim_ids, (int)stream_mm_trim_count);
+            streamMMTrimCollect(0);
+        } else if (parsed_args.approx_trim) {
             /* In case our trimming was limited (by LIMIT or by ~) we must
              * re-write the relevant trim argument to make sure there will be
              * no inconsistencies in AOF loading or in the replica.
@@ -2229,7 +2437,20 @@ void xaddCommand(client *c) {
 
     /* Let's rewrite the ID argument with the one actually generated for
      * AOF/replication propagation. */
-    if (!parsed_args.id_given || !parsed_args.seq_given) {
+    if (mm) {
+        int argc = 3 + (c->argc - field_pos);
+        robj **argv = zmalloc(sizeof(robj *) * argc);
+        argv[0] = c->argv[0];
+        argv[1] = c->argv[1];
+        argv[2] = createObject(OBJ_STRING, replyid);
+        incrRefCount(argv[0]);
+        incrRefCount(argv[1]);
+        for (int j = field_pos; j < c->argc; j++) {
+            argv[3 + j - field_pos] = c->argv[j];
+            incrRefCount(c->argv[j]);
+        }
+        replaceClientCommandVector(c, argc, argv);
+    } else if (!parsed_args.id_given || !parsed_args.seq_given) {
         robj *idarg = createObject(OBJ_STRING, replyid);
         rewriteClientCommandArgument(c, idpos, idarg);
         decrRefCount(idarg);
@@ -4005,7 +4226,7 @@ sync:
     /* --- Propagation ----------------------------------------------------- *
      * XDELEX/XACKDEL are rewritten as XACK + XDEL primitives so that
      * pre-9.2 replicas can apply them.  XDEL propagates as itself. */
-    if (has_pelmode) {
+    if (has_pelmode || streamMMActive()) {
         preventCommandPropagation(c);
 
         /* Target-group acknowledgements (XACKDEL only). */
@@ -4053,6 +4274,86 @@ void xackdelCommand(client *c) {
     xdelGenericCommand(c, XACKDEL_CMD);
 }
 
+/* Return 1 for a consumer group command: XGROUP, XACK, XCLAIM, XAUTOCLAIM, XREADGROUP. On a multi-master node,
+ * consumer groups are local: these commands do not go to the peers. */
+int streamIsGroupCommand(robj **argv, int argc) {
+    if (argc < 1 || !sdsEncodedObject(argv[0])) return 0;
+    const char *name = objectGetVal(argv[0]);
+    return !strcasecmp(name, "xgroup") || !strcasecmp(name, "xack") || !strcasecmp(name, "xclaim") ||
+           !strcasecmp(name, "xautoclaim") || !strcasecmp(name, "xreadgroup");
+}
+
+/* Return 1 if the stream has the entry id with these fields and values. */
+static int streamEntryHasFields(stream *s, streamID *id, robj **argv, int64_t numfields) {
+    streamIterator si;
+    streamIteratorStart(&si, s, id, id, 0);
+    streamID cur;
+    int64_t nf;
+    int same = streamIteratorGetID(&si, &cur, &nf) && nf == numfields;
+    for (int64_t j = 0; same && j < nf; j++) {
+        unsigned char *f, *v;
+        int64_t flen, vlen;
+        streamIteratorGetField(&si, &f, &v, &flen, &vlen);
+        sds fs = objectGetVal(argv[j * 2]), vs = objectGetVal(argv[j * 2 + 1]);
+        same = (size_t)flen == sdslen(fs) && memcmp(f, fs, flen) == 0 && (size_t)vlen == sdslen(vs) && memcmp(v, vs, vlen) == 0;
+    }
+    streamIteratorStop(&si);
+    return same;
+}
+
+/* MVCCXADD <key> <id> <n> <field> <value> ... [<id> <n> <field> <value> ...]
+ * Add or replace stream entries at their place by ID (multi-master, streamInsertItem()). Only the AOF load, an atomic
+ * slot migration, the primary link and the replay path run it. */
+void mvccxaddCommand(client *c) {
+    if (!(c->id == CLIENT_ID_AOF || server.rreplay_exec_depth > 0 || c->flag.primary ||
+          (c->slot_migration_job && isImportSlotMigrationJob(c->slot_migration_job)))) {
+        addReplyError(c, "MVCCXADD is only for the AOF load, an atomic slot migration and the primary link of a multi-master node");
+        return;
+    }
+    for (int j = 2; j < c->argc;) {
+        streamID id;
+        long long n;
+        if (streamParseStrictIDOrReply(c, c->argv[j], &id, 0, NULL) != C_OK) return;
+        if (id.ms == 0 && id.seq == 0) {
+            addReplyError(c, "The ID specified in MVCCXADD must be greater than 0-0");
+            return;
+        }
+        if (j + 1 >= c->argc || getLongLongFromObject(c->argv[j + 1], &n) != C_OK || n <= 0 || n > (c->argc - j - 2) / 2) {
+            addReplyErrorObject(c, shared.syntaxerr);
+            return;
+        }
+        size_t totelelen = 0;
+        for (long long k = 0; k < n * 2; k++) totelelen += sdslen(objectGetVal(c->argv[j + 2 + k]));
+        if (totelelen > STREAM_LISTPACK_MAX_SIZE) {
+            addReplyError(c, "Elements are too large to be stored");
+            return;
+        }
+        j += 2 + (int)n * 2;
+    }
+    robj *o = streamTypeLookupWriteOrCreate(c, c->argv[1], 0);
+    if (o == NULL) return;
+    stream *s = objectGetVal(o);
+    long long changed = 0;
+    for (int j = 2; j < c->argc;) {
+        streamID id;
+        long long n;
+        streamParseID(c->argv[j], &id);
+        getLongLongFromObject(c->argv[j + 1], &n);
+        robj **fields = c->argv + j + 2;
+        j += 2 + (int)n * 2;
+        if (streamEntryHasFields(s, &id, fields, n)) continue;
+        if (streamCompareID(&id, &s->last_id) <= 0) server.stat_mm_stream_inserts++;
+        if (streamInsertItem(s, fields, n, &id) == C_OK) changed++;
+    }
+    if (changed) {
+        signalModifiedKey(c, c->db, c->argv[1]);
+        notifyKeyspaceEvent(NOTIFY_STREAM, "xadd", c->argv[1], c->db->id);
+        server.dirty += changed;
+        signalKeyAsReady(c->db, c->argv[1], OBJ_STREAM);
+    }
+    addReply(c, shared.ok);
+}
+
 /* General form: XTRIM <key> [... options ...]
  *
  * List of options:
@@ -4090,10 +4391,15 @@ void xtrimCommand(client *c) {
     stream *s = objectGetVal(o);
 
     /* Perform the trimming. */
+    int mm = streamMMActive();
+    if (mm) streamMMTrimCollect(1);
     int64_t deleted = streamTrim(s, &parsed_args);
     if (deleted) {
         notifyKeyspaceEvent(NOTIFY_STREAM, "xtrim", c->argv[1], c->db->id);
-        if (parsed_args.approx_trim) {
+        if (mm) {
+            preventCommandPropagation(c);
+            streamPropagateDelIDs(c, c->argv[1], stream_mm_trim_ids, (int)stream_mm_trim_count);
+        } else if (parsed_args.approx_trim) {
             /* In case our trimming was limited (by LIMIT or by ~) we must
              * re-write the relevant trim argument to make sure there will be
              * no inconsistencies in AOF loading or in the replica.
@@ -4111,6 +4417,7 @@ void xtrimCommand(client *c) {
         signalModifiedKey(c, c->db, c->argv[1]);
         server.dirty += deleted;
     }
+    if (mm) streamMMTrimCollect(0);
     addReplyLongLong(c, deleted);
 }
 

@@ -4101,6 +4101,8 @@ void alsoPropagate(int dbid, robj **argv, int argc, int target, int slot) {
         /* Disable propagation to replication (just do the AOF) */
         target &= ~PROPAGATE_REPL;
     }
+    if (server.active_replica && server.multi_master && (target & PROPAGATE_REPL) && streamIsGroupCommand(argv, argc))
+        target = (target & ~PROPAGATE_REPL) | PROPAGATE_MM_LOCAL | PROPAGATE_SLOT_EXPORT;
 
     argvcopy = zmalloc(sizeof(robj *) * argc);
     for (j = 0; j < argc; j++) {
@@ -7331,6 +7333,9 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 "mvcc_slot_flush_clocks:%lu\r\n", replicationMVCCSlotFlushClockCount(),
                 "mvcc_sequence_repairs:%llu\r\n", server.mvcc_sequence_repairs,
                 "mvcc_type_conflicts:%llu\r\n", server.mvcc_type_conflicts,
+                "mm_stream_tag:%u\r\n", streamMMTag(),
+                "mm_stream_inserts:%llu\r\n", server.stat_mm_stream_inserts,
+                "mm_stream_tag_conflicts:%llu\r\n", server.stat_mm_stream_tag_conflicts,
                 "mvcc_clock_ahead_us:%lld\r\n", (long long)server.mvcc_clock > ustime() ? (long long)server.mvcc_clock - ustime() : 0,
                 "mvcc_clock_ahead_frames:%llu\r\n", server.mvcc_clock_ahead_frames,
                 "mm_clock_skew_us:%lld\r\n", server.mm_clock_skew_us,

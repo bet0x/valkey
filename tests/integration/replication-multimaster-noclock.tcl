@@ -22,6 +22,9 @@ proc mm_nc_fill {a b} {
     $b rpush l b1
     $a xadd x 1-1 f fromA
     $b xadd x 1-1 f fromB
+    $a xadd xu 1-1 f a
+    $a xadd xu 3-1 f c
+    $b xadd xu 2-1 f b
     $a set tc str
     $b rpush tc l1
     $a set ttl v px 100000000
@@ -54,9 +57,6 @@ proc mm_nc_state {n} {
     lappend out [$n get s] [$n get same] [lsort [$n hgetall h]] [lsort [$n smembers st]] [$n zrange z 0 -1 withscores]
     lappend out [$n lrange l 0 -1] [$n xrange x - +] [$n type tc] [$n pttl ttl] [$n get tv] [$n pttl sttl]
     lappend out [lsort [$n hgetall hf]] [lindex [$n hpttl hf fields 1 f] 0] [expr {[lindex [$n hpttl hf fields 1 g] 0] > 0}] [$n get cw]
-    set groups {}
-    foreach g [$n xinfo groups xg] { lappend groups [dict get $g name] }
-    lappend out $groups
     return $out
 }
 
@@ -115,15 +115,18 @@ foreach persist {rdb aof} {
                 assert_morethan_equal [status $b sync_full] 1
             }
 
-            test "MM no clock ($persist, $order): a hash, set or sorted set keeps the union, the higher element value wins" {
+            test "MM no clock ($persist, $order): a hash, set, sorted set or stream keeps the union, the higher element value wins, the stream groups stay on each node" {
                 foreach n [list $a $b] {
                     assert_equal {a2 b1 b3 f1 f2 f3} [lsort [$n hgetall h]]
                     assert_equal {a1 b1 x} [lsort [$n smembers st]]
                     assert_equal {a 1 b 3 x 4} [$n zrange z 0 -1 withscores]
                     assert_equal v [$n get same]
                     assert_equal new [$n get cw]
-                    assert_equal 1 [llength [$n xinfo groups xg]]
+                    assert_equal {{1-1 {f v}}} [$n xrange xg - +]
+                    assert_equal {{1-1 {f a}} {2-1 {f b}} {3-1 {f c}}} [$n xrange xu - +]
                 }
+                assert_equal {ga} [dict get [lindex [$a xinfo groups xg] 0] name]
+                assert_equal {gb} [dict get [lindex [$b xinfo groups xg] 0] name]
                 assert_morethan_equal [lsearch -exact {fromA fromB} [$a get s]] 0
                 assert_morethan_equal [lsearch -exact {{a1 a2} b1} [$a lrange l 0 -1]] 0
                 assert_morethan_equal [lsearch -exact {string list} [$a type tc]] 0

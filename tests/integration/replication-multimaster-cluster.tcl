@@ -1362,6 +1362,53 @@ mm_start_two_clusters 2 2 2 0 {tags {"repl external:skip cluster"}} {
         assert_equal 0 [s -1 mm_list_fallbacks]
     }
 
+    test "MM cluster: an atomic slot migration moves a stream with its consumer group, and stream writes of both clusters converge" {
+        lassign [mm_tag_on 0 $used] tag slot
+        lappend used $slot
+        set x "{$tag}:stream"
+        set repairs [list [s 0 mvcc_sequence_repairs] [s -1 mvcc_sequence_repairs] [s -4 mvcc_sequence_repairs]]
+        $ca xadd $x * f a1
+        $cb xadd $x * f b1
+        $ca xadd $x * f a2
+        wait_for_condition 100 50 {
+            [$ca xlen $x] == 3 && [$cb xlen $x] == 3
+        } else {
+            fail "the stream did not converge before the migration"
+        }
+        R 0 xgroup create $x g 0
+        R 0 xreadgroup group g c1 count 2 streams $x >
+        R 0 DEBUG SLOTMIGRATION PREVENT-PAUSE 1
+        R 0 CLUSTER MIGRATESLOTS SLOTSRANGE $slot $slot NODE $id1
+        mm_wait_migration_state 0 $slot waiting-to-pause
+        $ca xadd $x * f a3
+        $cb xadd $x * f b2
+        R 0 xack $x g [lindex [lindex [R 0 xrange $x - + count 1] 0] 0]
+        R 0 DEBUG SLOTMIGRATION PREVENT-PAUSE 0
+        wait_for_condition 200 50 {
+            [R 0 CLUSTER COUNTKEYSINSLOT $slot] == 0 && [R 1 CLUSTER COUNTKEYSINSLOT $slot] == 1
+        } else {
+            fail "the slot did not move"
+        }
+        $ca xadd $x * f a4
+        $cb xadd $x * f b3
+        R 3 readonly
+        wait_for_condition 100 50 {
+            [R 1 xlen $x] == 7 && [R 1 xrange $x - +] eq [$cb xrange $x - +] && [R 3 xrange $x - +] eq [R 1 xrange $x - +]
+        } else {
+            fail "the streams differ after the migration: A=[R 1 xrange $x - +] B=[$cb xrange $x - +]"
+        }
+        assert_equal 1 [lindex [R 1 xpending $x g] 0]
+        assert_equal 1 [lindex [R 3 xpending $x g] 0]
+        set owners 0
+        foreach i {4 5} {
+            if {[R $i CLUSTER COUNTKEYSINSLOT $slot] == 0} continue
+            incr owners
+            assert_equal {} [R $i xinfo groups $x]
+        }
+        assert_equal 1 $owners
+        assert_equal $repairs [list [s 0 mvcc_sequence_repairs] [s -1 mvcc_sequence_repairs] [s -4 mvcc_sequence_repairs]]
+    }
+
     test "MM cluster: the target drops the MVCC state of a cancelled import" {
         lassign [mm_tag_on 0 $used] tag slot
         lappend used $slot

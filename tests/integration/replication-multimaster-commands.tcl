@@ -109,13 +109,23 @@ start_server {overrides {save {}}} {
         $nodeA hset c:hgetex f1 v1 f2 v2
         $nodeA hgetex c:hgetex EX 100 FIELDS 1 f2
     }
-    mm_check_command $nodeA $nodeB {stream groups} {c:sgroup} {
+    test {MM command replicates to the peer: stream entries, the consumer groups stay on the node} {
+        $nodeA del c:sgroup
         $nodeA xadd c:sgroup 1-1 f v
         $nodeA xadd c:sgroup 2-1 f w
         $nodeA xgroup create c:sgroup g1 0
         $nodeA xreadgroup GROUP g1 alice COUNT 2 STREAMS c:sgroup >
         $nodeA xack c:sgroup g1 1-1
         $nodeA xclaim c:sgroup g1 bob 0 2-1
+        $nodeA xadd c:sgroup 3-1 f x
+        wait_for_condition 50 50 {
+            [$nodeB xrange c:sgroup - +] eq [$nodeA xrange c:sgroup - +]
+        } else {
+            fail "stream entries did not replicate: [$nodeB xrange c:sgroup - +]"
+        }
+        assert_equal {} [$nodeB xinfo groups c:sgroup]
+        assert_equal {g1} [dict get [lindex [$nodeA xinfo groups c:sgroup] 0] name]
+        assert_equal {2-1} [lindex [$nodeA xpending c:sgroup g1] 1]
     }
     mm_check_command $nodeA $nodeB {MOVE} {c:move} {
         $nodeA set c:move v
