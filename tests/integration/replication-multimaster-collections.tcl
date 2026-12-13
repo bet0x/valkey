@@ -489,7 +489,7 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         return 0
     }
 
-    test {MM collections: a node answers clients while it merges a large hash} {
+    test {MM collections: a node answers clients while it merges a large hash, with mm_status merging also during the load} {
         $A replicaof add $B_host $B_port
         $B replicaof add $A_host $A_port
         wait_for_condition 100 100 {
@@ -515,6 +515,7 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         set seen 0
         set max_ms 0
         set done 0
+        set status_loading 0
         set deadline [expr {[clock milliseconds] + 120000}]
         while {[clock milliseconds] < $deadline} {
             set t [clock milliseconds]
@@ -522,6 +523,7 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
             set d [expr {[clock milliseconds] - $t}]
             if {$d > $max_ms} { set max_ms $d }
             if {[string match {*mm_merge_in_progress:1*} $info]} { set seen 1 }
+            if {[string match {*mm_status:loading*} $info]} { incr status_loading }
             if {[string match {*master_link_status:up*} $info] && ![catch {$B hlen mmc:big} len] && $len == $base + $extra + 1} {
                 set done 1
                 break
@@ -529,6 +531,7 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         }
         assert_equal 1 $done
         assert_equal 1 $seen
+        assert_equal 0 $status_loading
         assert_morethan [expr {[mmc_calls $B hset] - $calls}] [expr {$extra / 1024 - 1}]
         if {!$::valgrind} { assert_lessthan $max_ms 500 }
         $A replicaof add $B_host $B_port
