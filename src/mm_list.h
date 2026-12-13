@@ -72,6 +72,7 @@ int mmListBase(const char *mvcc_key, size_t len, uint64_t *ts, const char **orig
 int mmListGc(uint64_t cutoff);
 void mmListGcAll(uint64_t cutoff);
 char *mmListInfo(char *info);
+void mmListDigestRecompute(void);
 
 uint64_t replicationMMNextLocalClock(void);
 uint64_t replicationMMKeyResetClock(int dbid, struct serverObject *key, const char **tie_break);

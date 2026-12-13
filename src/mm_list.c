@@ -80,6 +80,10 @@ typedef struct mmListState {
     dict *sets;
     dict *psets;
     unsigned long long gen;
+    uint64_t dbase;
+    uint64_t dexp;
+    uint64_t dterm;
+    sds mk;
 } mmListState;
 
 enum {
@@ -97,6 +101,7 @@ static struct {
     dict *states;
     dict *pending;
     sds *origins;
+    uint64_t *origin_hash;
     uint32_t norigins;
     dict *origin_index;
     int applying;
@@ -107,6 +112,7 @@ static struct {
     unsigned long long resyncs;
     unsigned long long changes;
     unsigned long long gc_removed;
+    unsigned long long merge_removed;
     unsigned long gc_cursor;
     int gc_cycle_removed;
     int propagating;
@@ -176,12 +182,17 @@ static dictType mmlStateDictType = {
     .entryDestructor = mmlStateEntryFree,
 };
 
+uint64_t siphash(const uint8_t *in, const size_t inlen, const uint8_t *k);
+static const uint8_t mml_digest_seed[16] = {'v', 'a', 'l', 'k', 'e', 'y', '-', 'm', 'm', '-', 'l', 'i', 's', 't', 's', '!'};
+
 /* Origins are interned: index 0 is the empty origin (data from before multi-master, or a clock without an origin). */
 static uint32_t mmlOrigin(const char *s, size_t len) {
     if (mml.origin_index == NULL) {
         mml.origin_index = dictCreate(&mmlSdsSetType);
         mml.origins = zmalloc(sizeof(sds));
         mml.origins[0] = sdsempty();
+        mml.origin_hash = zmalloc(sizeof(uint64_t));
+        mml.origin_hash[0] = siphash((const uint8_t *)"", 0, mml_digest_seed);
         mml.norigins = 1;
         dictAdd(mml.origin_index, sdsempty(), (void *)(uintptr_t)0);
     }
@@ -193,6 +204,8 @@ static uint32_t mmlOrigin(const char *s, size_t len) {
     }
     mml.origins = zrealloc(mml.origins, sizeof(sds) * (mml.norigins + 1));
     mml.origins[mml.norigins] = name;
+    mml.origin_hash = zrealloc(mml.origin_hash, sizeof(uint64_t) * (mml.norigins + 1));
+    mml.origin_hash[mml.norigins] = siphash((const uint8_t *)name, sdslen(name), mml_digest_seed);
     dictAdd(mml.origin_index, sdsdup(name), (void *)(uintptr_t)mml.norigins);
     return mml.norigins++;
 }
@@ -468,6 +481,107 @@ static void mmlChunkId(const mmListState *st, const mmlChunk *ch, uint32_t off, 
     }
 }
 
+/* The content digest of a list state: a term of the key in the digest of the node (replicationMMDigestToggle()), so
+ * that two nodes that processed the same frames but have other elements in a list see a divergence. Element values are
+ * not in it.
+ * - dexp: XOR of mmlIdHash() of each element without a base ID.
+ * - dbase: XOR of mmlBaseF(i) ^ mmlBaseF(i + 1) of each base ID i in the list. A run of base IDs [a, b) gives
+ *   mmlBaseF(a) ^ mmlBaseF(b), so a list with only the base IDs [0, len) gives mmlBaseF(0) ^ mmlBaseF(len) in O(1).
+ * A list with only the base IDs [0, len) has the term 0, as a list without a state (a node makes the state at the first
+ * list write, which can be on one node only, for example a write that changed nothing). Else the term is a hash of the
+ * key, the length, dbase and dexp. mmlMix() is the finalizer of MurmurHash3. */
+static uint64_t mmlMix(uint64_t x) {
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdULL;
+    x ^= x >> 33;
+    x *= 0xc4ceb93fe53ec5d3ULL;
+    x ^= x >> 33;
+    return x;
+}
+
+static uint64_t mmlBaseF(uint64_t i) {
+    return mmlMix(i + 0x9e3779b97f4a7c15ULL);
+}
+
+static uint64_t mmlIdHash(const mmlId *id) {
+    uint64_t h = 0x6a09e667f3bcc909ULL;
+    for (uint32_t i = 0; i <= id->depth; i++) {
+        mmlLevel l;
+        mmlIdLevel(id, i, &l);
+        h = mmlMix(h ^ l.digit);
+        h = mmlMix(h ^ l.ts);
+        h = mmlMix(h ^ mml.origin_hash[l.origin]);
+    }
+    return h;
+}
+
+/* 1 if id is a base ID of st: one level with the base clock and a base digit. */
+static int mmlIdIsBase(const mmListState *st, const mmlId *id) {
+    return id->depth == 0 && id->ts == st->base.ts && id->origin == st->base.origin && id->digit >= MML_BASE &&
+           (id->digit - MML_BASE) % MML_STEP == 0;
+}
+
+/* Add or remove the element at offset off of chunk ch in the content digest of st. */
+static void mmlDigestFlip(mmListState *st, const mmlChunk *ch, uint32_t off) {
+    uint64_t i;
+    if (ch->base) {
+        i = ch->first + off;
+    } else if (mmlIdIsBase(st, &ch->ids[off])) {
+        i = (ch->ids[off].digit - MML_BASE) / MML_STEP;
+    } else {
+        st->dexp ^= mmlIdHash(&ch->ids[off]);
+        return;
+    }
+    st->dbase ^= mmlBaseF(i) ^ mmlBaseF(i + 1);
+}
+
+/* Compute dbase and dexp of st again from its sequence. */
+static void mmlDigestRecalc(mmListState *st) {
+    st->dbase = 0;
+    st->dexp = 0;
+    for (size_t k = 0; k < st->nchunks; k++) {
+        const mmlChunk *ch = &st->chunks[k];
+        if (ch->base) {
+            st->dbase ^= mmlBaseF(ch->first) ^ mmlBaseF(ch->first + ch->count);
+            continue;
+        }
+        for (uint32_t off = 0; off < ch->count; off++) mmlDigestFlip(st, ch, off);
+    }
+}
+
+static uint64_t mmlDigestTerm(const mmListState *st) {
+    if (st->dexp == 0 && st->dbase == (mmlBaseF(0) ^ mmlBaseF(st->len))) return 0;
+    uint64_t parts[4];
+    parts[0] = htonu64(siphash((const uint8_t *)st->mk, sdslen(st->mk), mml_digest_seed));
+    parts[1] = htonu64((uint64_t)st->len);
+    parts[2] = htonu64(st->dbase);
+    parts[3] = htonu64(st->dexp);
+    return siphash((const uint8_t *)parts, sizeof(parts), mml_digest_seed);
+}
+
+/* Put the current term of st in the digest of the node, in place of its old term. A state that is not in the table
+ * (a peer state of a merge) has no term. */
+static void mmlDigestSync(mmListState *st) {
+    if (st->mk == NULL) return;
+    uint64_t t = mmlDigestTerm(st);
+    if (t == st->dterm) return;
+    replicationMMDigestToggle(st->mk, st->dterm ^ t);
+    st->dterm = t;
+}
+
+/* After the digest of the node was set to 0 (replicationMMDigestToggle() of all keys again): add the term of each list. */
+void mmListDigestRecompute(void) {
+    if (mml.states == NULL) return;
+    dictIterator *di = dictGetIterator(mml.states);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        mmListState *st = dictGetVal(de);
+        st->dterm = 0;
+        mmlDigestSync(st);
+    }
+    dictReleaseIterator(di);
+}
+
 static void mmlChunkFree(mmlChunk *ch) {
     if (ch->base) return;
     for (uint32_t i = 0; i < ch->count; i++) mmlIdFree(&ch->ids[i]);
@@ -673,12 +787,15 @@ done:
     st->len++;
     mml.explicit_ids++;
     mmlBoundsAdd(st, id);
+    st->dexp ^= mmlIdHash(id);
+    mmlDigestSync(st);
 }
 
 static void mmlDeleteAt(mmListState *st, size_t idx) {
     uint32_t off;
     size_t k = mmlLocate(st, idx, &off);
     mmlChunk *ch = &st->chunks[k];
+    mmlDigestFlip(st, ch, off);
     if (ch->base) {
         if (off == 0) {
             ch->first++;
@@ -707,6 +824,7 @@ static void mmlDeleteAt(mmListState *st, size_t idx) {
         mmlChunkRemove(st, k);
     }
     st->len--;
+    mmlDigestSync(st);
 }
 
 /* ---------------------------------------------------------------------------------------------------------------- */
@@ -717,6 +835,9 @@ static void mmlStateClear(mmListState *st) {
     st->chunks = NULL;
     st->nchunks = st->cap = st->len = 0;
     st->fen_ok = 0;
+    st->dbase = 0;
+    st->dexp = 0;
+    mmlDigestSync(st);
     if (st->has_bounds) {
         mmlIdFree(&st->lo);
         mmlIdFree(&st->hi);
@@ -741,6 +862,7 @@ static void mmlStateClear(mmListState *st) {
 static void mmlStateFree(mmListState *st) {
     if (st == NULL) return;
     mmlStateClear(st);
+    sdsfree(st->mk);
     zfree(st->fen);
     zfree(st);
 }
@@ -759,6 +881,8 @@ static void mmlStateSetBase(mmListState *st, size_t len) {
         first += count;
     }
     st->len = len;
+    st->dbase = mmlBaseF(0) ^ mmlBaseF(len);
+    mmlDigestSync(st);
 }
 
 /* The key name with its db, as the MVCC tables use it. keyobj can be an object on the stack (RDB load). */
@@ -808,6 +932,7 @@ static mmListState *mmlStateGet(int dbid, robj *keyobj, int create, sds *mkp) {
     if (mml.states == NULL) mml.states = dictCreate(&mmlStateDictType);
     server.mm_list_tracking = 1;
     st = zcalloc(sizeof(*st));
+    st->mk = sdsdup(mk);
     const char *tie_break = NULL;
     uint64_t reset = replicationMMKeyResetClock(dbid, keyobj, &tie_break);
     st->base = (mmlClock){reset, mmlTieBreakOrigin(reset ? tie_break : NULL)};
@@ -1173,6 +1298,7 @@ static void mmlSeqDeleteSorted(mmListState *st, const size_t *idx, size_t n) {
             uint32_t start = 0;
             while (d < n && idx[d] < pos + count) {
                 uint32_t off = (uint32_t)(idx[d] - pos);
+                mmlDigestFlip(st, ch, off);
                 if (off > start) nc[nn++] = (mmlChunk){off - start, 1, ch->first + start, NULL};
                 start = off + 1;
                 d++;
@@ -1182,6 +1308,7 @@ static void mmlSeqDeleteSorted(mmListState *st, const size_t *idx, size_t n) {
             uint32_t w = 0;
             for (uint32_t i = 0; i < count; i++) {
                 if (d < n && idx[d] == pos + i) {
+                    mmlDigestFlip(st, ch, i);
                     mmlIdFree(&ch->ids[i]);
                     mml.explicit_ids--;
                     d++;
@@ -1204,6 +1331,7 @@ static void mmlSeqDeleteSorted(mmListState *st, const size_t *idx, size_t n) {
     st->cap = st->nchunks + n;
     st->len -= n;
     st->fen_ok = 0;
+    mmlDigestSync(st);
 }
 
 /* Apply the DEL and TDEL operations argv[from] to argv[to - 1] of a LISTOP as mmlApplyDel() does, but remove the
@@ -1292,6 +1420,7 @@ static void mmlEmitId(mmlChunk *nc, size_t *nn, size_t *fresh, mmlId id) {
  * sequence. */
 static void mmlSeqInsertSorted(mmListState *st, mmlBulkIns *it, size_t n) {
     if (n == 0) return;
+    for (size_t i = 0; i < n; i++) st->dexp ^= mmlIdHash(&it[i].id);
     mmlChunk *nc = zmalloc(sizeof(mmlChunk) * (st->nchunks + 2 * n + 2));
     size_t nn = 0, pos = 0, d = 0, fresh = SIZE_MAX;
     for (size_t k = 0; k < st->nchunks; k++) {
@@ -1328,6 +1457,7 @@ static void mmlSeqInsertSorted(mmListState *st, mmlBulkIns *it, size_t n) {
     st->len += n;
     mml.explicit_ids += n;
     st->fen_ok = 0;
+    mmlDigestSync(st);
 }
 
 /* Apply the INS operations argv[from] to argv[to - 1] of a LISTOP as mmlApplyIns() does, but add the elements in one
@@ -1520,6 +1650,8 @@ static void mmlApplyReset(mmlApplyCtx *a, mmlClock rc) {
         dictReleaseIterator(di);
     }
     st->base = rc;
+    mmlDigestRecalc(st);
+    mmlDigestSync(st);
     a->changes++;
 }
 
@@ -2547,6 +2679,7 @@ static mmListState *mmlDecode(const char *buf, size_t len) {
     }
     if (r.err || r.p != r.end) goto err;
     zfree(r.map);
+    mmlDigestRecalc(st);
     return st;
 err:
     zfree(r.map);
@@ -2584,6 +2717,8 @@ int mmListLoadState(const char *mvcc_key, size_t keylen, const char *buf, size_t
     } else {
         dictAdd(mml.states, sdsdup(mk), st);
     }
+    st->mk = sdsdup(mk);
+    mmlDigestSync(st);
     if (st->pending) mmlPendingAdd(mk);
     sdsfree(mk);
     return C_OK;
@@ -2902,9 +3037,97 @@ void mmListRestoreNewer(void *saved) {
     zfree(s);
 }
 
+typedef struct mmlRun {
+    uint64_t first;
+    uint64_t count;
+} mmlRun;
+
+static void mmlRunAdd(mmlRun **r, size_t *n, size_t *cap, uint64_t first, uint64_t count) {
+    if (*n && (*r)[*n - 1].first + (*r)[*n - 1].count == first) {
+        (*r)[*n - 1].count += count;
+        return;
+    }
+    if (*n == *cap) {
+        *cap = *cap ? *cap * 2 : 16;
+        *r = zrealloc(*r, sizeof(mmlRun) * *cap);
+    }
+    (*r)[(*n)++] = (mmlRun){first, count};
+}
+
+/* The base IDs of st as sorted runs of base indexes. */
+static mmlRun *mmlBaseRuns(const mmListState *st, size_t *np) {
+    mmlRun *r = NULL;
+    size_t n = 0, cap = 0;
+    for (size_t k = 0; k < st->nchunks; k++) {
+        const mmlChunk *ch = &st->chunks[k];
+        if (ch->base) {
+            mmlRunAdd(&r, &n, &cap, ch->first, ch->count);
+            continue;
+        }
+        for (uint32_t off = 0; off < ch->count; off++)
+            if (mmlIdIsBase(st, &ch->ids[off])) mmlRunAdd(&r, &n, &cap, (ch->ids[off].digit - MML_BASE) / MML_STEP, 1);
+    }
+    *np = n;
+    return r;
+}
+
+/* Merge of a list with the same base clock on both sides (not 0). Only the write of the full key makes base IDs, and both
+ * sides have this write, so a base ID that the peer does not have was removed on the peer.
+ * The tombstone of that delete can be gone after the GC, so the delete was lost on this node.
+ * Call it after the newer operations of the peer (its tombstones remove the base IDs that it removed later).
+ * Remove each base ID of ls that ps does not have, with DEL in LISTOP batches of the size of mmlExecOpsBatched(): one
+ * array of operations for all IDs can be millions of objects.
+ * With base clock 0 (data from before multi-master) the two lists can come from other writes, so nothing is removed.
+ * Return the number of removed elements. */
+static long mmlMergeBaseDeletes(int dbid, robj *key, mmListState *ls, mmListState *ps) {
+    if (ls->base.ts == 0 || mmlClockCmp(ls->base, ps->base) != 0) return 0;
+    size_t nl, np, nd = 0, capd = 0;
+    mmlRun *lr = mmlBaseRuns(ls, &nl);
+    mmlRun *pr = mmlBaseRuns(ps, &np);
+    mmlRun *dr = NULL;
+    size_t j = 0;
+    for (size_t i = 0; i < nl; i++) {
+        uint64_t cur = lr[i].first, end = lr[i].first + lr[i].count;
+        while (cur < end) {
+            while (j < np && pr[j].first + pr[j].count <= cur) j++;
+            if (j < np && pr[j].first <= cur) {
+                cur = pr[j].first + pr[j].count < end ? pr[j].first + pr[j].count : end;
+                continue;
+            }
+            uint64_t next = (j < np && pr[j].first < end) ? pr[j].first : end;
+            mmlRunAdd(&dr, &nd, &capd, cur, next - cur);
+            cur = next;
+        }
+    }
+    zfree(lr);
+    zfree(pr);
+    long removed = 0;
+    mmlClock base = ls->base;
+    size_t limit = ls->nchunks / MML_BATCH_CHUNKS;
+    if (limit < MML_MERGE_BATCH) limit = MML_MERGE_BATCH;
+    mmlOpBuilder b;
+    size_t inb = 0;
+    for (size_t i = 0; i < nd; i++) {
+        for (uint64_t x = dr[i].first; x < dr[i].first + dr[i].count; x++) {
+            if (inb == 0) mmlOpInit(&b, key, base, base);
+            mmlId id = {MML_BASE + x * MML_STEP, base.ts, base.origin, 0, NULL};
+            mmlOpAdd(&b, "DEL", &id, NULL);
+            removed++;
+            if (++inb == limit) {
+                mmlExecOpsBatched(dbid, &b);
+                inb = 0;
+            }
+        }
+    }
+    if (inb) mmlExecOpsBatched(dbid, &b);
+    zfree(dr);
+    mml.merge_removed += removed;
+    return removed;
+}
+
 /* Full sync with merge: merge the peer list of a key (peer_val, NULL if the peer has no key, and its state) into the
  * local list. The side with the newer base clock gives the start value; the newer list writes of the other side
- * are applied as LISTOP. A peer without a state has base IDs, and its key clock (peer_ts, peer_tie_break) as base clock.
+ * are applied as LISTOP. With the same base clock, the base IDs that only this side has go (mmlMergeBaseDeletes()). A peer without a state has base IDs, and its key clock (peer_ts, peer_tie_break) as base clock.
  * Return 1 if the local key changed. */
 int mmListMerge(int dbid, robj *key, robj *peer_val, const char *peer_state, size_t peer_len, uint64_t peer_ts, const char *peer_tie_break) {
     serverDb *db = createDatabaseIfNeeded(dbid);
@@ -2973,6 +3196,9 @@ int mmListMerge(int dbid, robj *key, robj *peer_val, const char *peer_state, siz
         mmlOpInit(&b, key, ls->base, ls->base);
         mmlNewerOps(ps, peer_val, ls->base, &b, ls);
         mmlExecOpsBatched(dbid, &b);
+        long removed = local ? mmlMergeBaseDeletes(dbid, key, ls, ps) : 0;
+        if (removed)
+            serverLog(LL_NOTICE, "MM merge: removed %ld list elements with base IDs that the peer does not have (deletes that this node did not get).", removed);
         changed = mml.changes != changes;
     }
     sdsfree(mk);
@@ -3068,7 +3294,8 @@ char *mmListInfo(char *info) {
                         "mm_list_tombstones:%llu\r\n"
                         "mm_list_fallbacks:%llu\r\n"
                         "mm_list_resyncs:%llu\r\n"
-                        "mm_list_gc_removed:%llu\r\n",
+                        "mm_list_gc_removed:%llu\r\n"
+                        "mm_list_merge_removed:%llu\r\n",
                         mmListStateCount(), mml.explicit_ids, mml.tombstones, mml.fallbacks, mml.resyncs,
-                        mml.gc_removed);
+                        mml.gc_removed, mml.merge_removed);
 }

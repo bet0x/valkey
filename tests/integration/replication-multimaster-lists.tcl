@@ -856,3 +856,197 @@ start_server {overrides {save {}}} {
 }
 }
 }
+
+# The digest state of origin id on node r (INFO multimaster mm_origin_N digest=).
+proc mml_digest_state {r id} {
+    foreach line [split [$r info multimaster] "\r\n"] {
+        if {[regexp "^mm_origin_\[0-9\]+:id=$id,.*,digest=(\[a-z\]+)" $line -> state]} {return $state}
+    }
+    return {}
+}
+
+# The text of base ID i in a LISTOP (the base clock of the header).
+proc mml_base_id {i} {
+    return "[expr {(1 << 62) + $i * (1 << 20)}]:b"
+}
+
+start_server {tags {"repl external:skip"} overrides {save {}}} {
+start_server {overrides {save {}}} {
+    set A [srv -1 client]
+    set A_host [srv -1 host]
+    set A_port [srv -1 port]
+    set B [srv 0 client]
+    set B_host [srv 0 host]
+    set B_port [srv 0 port]
+    foreach n [list $A $B] {
+        $n config set active-replica yes
+        $n config set multi-master yes
+        $n config set replica-read-only no
+        $n config set repl-diskless-sync-delay 0
+        $n config set mm-divergence-confirm-time 2
+        $n select 9
+    }
+    $A replicaof add $B_host $B_port
+    $B replicaof add $A_host $A_port
+    wait_for_condition 100 100 {
+        [status $A master_link_status] eq {up} && [status $B master_link_status] eq {up}
+    } else {
+        fail "the mesh did not come up"
+    }
+    set idA [status $A mm_origin_id]
+    set idB [status $B mm_origin_id]
+
+    test {MM lists: the content digest of the lists is the same on two nodes after list writes of each kind} {
+        set steps [list [list A rpush mml:src {*}[lrepeat 40 s]] {A copy mml:src mml:dg} {A lpop mml:dg 20} \
+                       [list A rpush mml:dg {*}[lrepeat 30 r]] {A rpop mml:dg 20} [list B lpush mml:dg {*}[lrepeat 25 l]] \
+                       {B linsert mml:dg before s i} {B lset mml:dg 3 v} {A ltrim mml:dg 2 -3} {B lrem mml:dg 5 l} \
+                       {A lmove mml:dg mml:dg2 left right} [list B rpush mml:dg3 {*}[lrepeat 20 t]] {A del mml:src}]
+        foreach step $steps {
+            set r [set [lindex $step 0]]
+            $r {*}[lrange $step 1 end]
+            wait_for_condition 100 50 {
+                [status $A mm_applied_digest] eq [status $B mm_applied_digest]
+            } else {
+                fail "the step did not replicate: $step"
+            }
+        }
+        wait_for_condition 100 50 {
+            [$A lrange mml:dg 0 -1] eq [$B lrange mml:dg 0 -1] && [$A lrange mml:dg3 0 -1] eq [$B lrange mml:dg3 0 -1] &&
+            [$A lrange mml:dg2 0 -1] eq [$B lrange mml:dg2 0 -1] && [$B exists mml:src] == 0 &&
+            [status $A mm_applied_digest] eq [status $B mm_applied_digest]
+        } else {
+            fail "the lists did not converge: A=[$A lrange mml:dg 0 -1] B=[$B lrange mml:dg 0 -1]"
+        }
+        assert_equal [status $A mm_digest] [status $B mm_digest]
+        wait_for_condition 100 100 {
+            [mml_digest_state $A $idB] eq {match} && [mml_digest_state $B $idA] eq {match}
+        } else {
+            fail "the digests do not match: A=[mml_digest_state $A $idB] B=[mml_digest_state $B $idA]"
+        }
+        foreach n [list $A $B] { assert_equal 0 [status $n mm_list_resyncs] }
+        $A del mml:dg mml:dg2 mml:dg3
+    }
+
+    test {MM lists: a list with other elements on two nodes at the same progress is a divergence} {
+        $A rpush mml:src a b c d e f
+        set payload [$A dump mml:src]
+        $A del mml:src
+        wait_for_condition 100 50 {
+            [$B exists mml:src] == 0 && [status $A mm_applied_digest] eq [status $B mm_applied_digest]
+        } else {
+            fail "the source list did not replicate"
+        }
+        set origin 4444444444444444444444444444444444444444
+        set ts0 [clock microseconds]
+        set ts1 [expr {$ts0 + 1000}]
+        foreach n [list $A $B] {$n config set multi-master-no-forward yes}
+        foreach {level gone} {-1 2 0 999} {
+            set peer [valkey_client $level]
+            $peer select 9
+            assert_equal OK [$peer replconf capa rreplay-peer]
+            $peer rreplay $origin 9 1 $ts0 RESTORE mml:div 0 $payload
+            $peer rreplay $origin 9 2 $ts1 LISTOP mml:div $ts1 $origin $ts0 $origin DEL [mml_base_id 0] DEL [mml_base_id $gone]
+            $peer close
+        }
+        foreach n [list $A $B] {$n config set multi-master-no-forward no}
+        assert_equal {b d e f} [$A lrange mml:div 0 -1]
+        assert_equal {b c d e f} [$B lrange mml:div 0 -1]
+        wait_for_condition 100 100 {
+            [mml_digest_state $A $idB] eq {diverged} && [mml_digest_state $B $idA] eq {diverged}
+        } else {
+            fail "no divergence: A=[mml_digest_state $A $idB] B=[mml_digest_state $B $idA]"
+        }
+        assert_equal [status $A mm_applied_digest] [status $B mm_applied_digest]
+        assert_equal 1 [status $A mm_divergence_detected]
+        assert_equal {b c d e f} [$B lrange mml:div 0 -1]
+    }
+
+    test {MM lists: the repair removes the elements with base IDs that the other node removed after its tombstones are gone} {
+        foreach n [list $A $B] {$n config set mvcc-tombstone-max-age 1}
+        wait_for_condition 100 100 {
+            [status $A mm_list_tombstones] == 0 && [status $B mm_list_tombstones] == 0
+        } else {
+            fail "list tombstones stay: A=[status $A mm_list_tombstones] B=[status $B mm_list_tombstones]"
+        }
+        foreach n [list $A $B] {$n config set mm-divergence-repair yes}
+        wait_for_condition 200 100 {
+            [$A lrange mml:div 0 -1] eq {b d e f} && [$B lrange mml:div 0 -1] eq {b d e f} &&
+            [status $A mm_digest] eq [status $B mm_digest] &&
+            [mml_digest_state $A $idB] eq {match} && [mml_digest_state $B $idA] eq {match}
+        } else {
+            fail "the repair did not make the lists converge: A=[$A lrange mml:div 0 -1] B=[$B lrange mml:div 0 -1] digests [status $A mm_digest] [status $B mm_digest] applied [status $A mm_applied_digest] [status $B mm_applied_digest] states [mml_digest_state $A $idB] [mml_digest_state $B $idA] removed [status $A mm_list_merge_removed] [status $B mm_list_merge_removed] repairs [status $A mm_divergence_repairs] [status $B mm_divergence_repairs]"
+        }
+        assert_equal 1 [status $B mm_list_merge_removed]
+        assert_equal 0 [status $A mm_list_merge_removed]
+        verify_log_message 0 "*removed 1 list elements with base IDs that the peer does not have*" 0
+        foreach n [list $A $B] {
+            $n config set mm-divergence-repair no
+            $n config set mvcc-tombstone-max-age 0
+        }
+    }
+}
+}
+
+start_server {tags {"repl external:skip"} overrides {save {}}} {
+start_server {overrides {save {}}} {
+    set A [srv -1 client]
+    set A_host [srv -1 host]
+    set A_port [srv -1 port]
+    set B [srv 0 client]
+
+    test {MM lists: a list from before multi-master with a state on one node only (a write that changed nothing) has the same digest} {
+        foreach n [list $A $B] {
+            $n rpush mml:old x y z
+            $n config set active-replica yes
+            $n config set multi-master yes
+            $n config set replica-read-only no
+            $n config set repl-diskless-sync-delay 0
+        }
+        assert_equal 0 [status $A mm_list_keys]
+        $B replicaof add $A_host $A_port
+        wait_for_condition 100 100 {
+            [status $B master_link_status] eq {up} && [status $B mm_merge_in_progress] == 0
+        } else {
+            fail "B did not sync from A"
+        }
+        assert_equal 0 [$B lrem mml:old 0 missing]
+        assert_equal 1 [status $B mm_list_keys]
+        assert_equal 0 [status $A mm_list_keys]
+        assert_equal {x y z} [$B lrange mml:old 0 -1]
+        assert_equal [status $A mm_digest] [status $B mm_digest]
+    }
+}
+}
+
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes}} {
+    test {MM lists: the content digest of the lists is the same after a restart from RDB, also after an old delete} {
+        set r [srv 0 client]
+        $r rpush mml:rs a b c
+        $r copy mml:rs mml:rs2
+        $r lpop mml:rs2
+        set origin 5555555555555555555555555555555555555555
+        set ts0 [clock microseconds]
+        set peer [valkey_client]
+        $peer select 9
+        assert_equal OK [$peer replconf capa rreplay-peer]
+        $peer rreplay $origin 9 1 $ts0 RESTORE mml:rst 0 [$r dump mml:rs]
+        $peer rreplay $origin 9 2 [expr {$ts0 + 2000}] LISTOP mml:rst [expr {$ts0 + 2000}] $origin $ts0 $origin INS [expr {(1 << 62) + 100 * (1 << 20)}] n
+        $peer rreplay $origin 9 3 [expr {$ts0 + 1000}] DEL mml:rst
+        $peer close
+        $r select 9
+        assert_equal {n} [$r lrange mml:rst 0 -1]
+        $r select 0
+        set before [status $r mm_digest]
+        $r config rewrite
+        $r save
+        restart_server 0 true false
+        set r [srv 0 client]
+        assert_equal {a b c} [$r lrange mml:rs 0 -1]
+        assert_equal {b c} [$r lrange mml:rs2 0 -1]
+        $r select 9
+        assert_equal {n} [$r lrange mml:rst 0 -1]
+        $r select 0
+        assert_equal 3 [status $r mm_list_keys]
+        assert_equal $before [status $r mm_digest]
+    }
+}

@@ -3729,6 +3729,7 @@ typedef struct mmHealth {
     unsigned long long pending_frames;
 } mmHealth;
 void replicationMMHealth(mmHealth *h);
+void replicationMMDigestToggle(sds mvcc_key, uint64_t h);
 sds replicationMMLinkStateInfo(sds info);
 sds replicationMMCoverInfo(sds info);
 sds replicationMMCoverAux(void);

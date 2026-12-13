@@ -3918,12 +3918,18 @@ static void mvccDigestToggle(sds mvcc_key, uint64_t h) {
     mm_slot_digest[mvccComposedKeySlot(mvcc_key)] ^= h;
 }
 
-/* Compute the digest of all key clocks again, after the load of an RDB. Each change of a key clock or tie-break
+/* Add or remove (XOR) the hash h of a list content term (mm_list.c) in the digest, as for a key clock entry. */
+void replicationMMDigestToggle(sds mvcc_key, uint64_t h) {
+    mvccDigestToggle(mvcc_key, h);
+}
+
+/* Compute the digest of all key clocks and list content terms again, after the load of an RDB. Each change of a key clock or tie-break
  * changes the digest in O(1) (mvccSetKeyClockAndTieBreak(), flush and GC). The loop reads the clock from the entry:
  * a lookup in the table that the loop iterates can do a rehash step, which an unsafe iterator does not allow. */
 static void mvccDigestRecompute(void) {
     server.mvcc_digest = 0;
     if (mm_slot_digest) memset(mm_slot_digest, 0, sizeof(uint64_t) * CLUSTER_SLOTS);
+    mmListDigestRecompute();
     if (server.mvcc_key_clock == NULL) return;
     dictIterator *di = dictGetIterator(server.mvcc_key_clock);
     dictEntry *de;
