@@ -42,14 +42,15 @@ start_server {tags {"repl external:skip"} overrides {save {}}} {
         }
     }
 
-    # Apply base, then each order of frames to the key name:N. Return the state of name:0. Fail if a key differs.
-    proc mm_converge {peer name base frames} {
+    # Apply base, then each order of frames, then the frames of after to the key name:N. Return the state of name:0. Fail if a key differs.
+    proc mm_converge {peer name base frames {after {}}} {
         set i 0
         set want {}
         foreach order [mm_perms $frames] {
             set key "$name:$i"
             mm_apply $peer $key $base
             mm_apply $peer $key $order
+            mm_apply $peer $key $after
             set got [mm_coll_state r $key]
             if {$i == 0} {
                 set want $got
@@ -94,6 +95,84 @@ start_server {tags {"repl external:skip"} overrides {save {}}} {
     test {MM collections: old DEL keeps newer field TTL} {
         mm_converge $peer c:delttl {{100 HSET KEY f0 v0}} [list {200 DEL KEY} [list 300 HSETEX KEY PXAT $far FIELDS 1 f1 a]]
         assert_equal $far [r hpexpiretime c:delttl:0 FIELDS 1 f1]
+    }
+
+    proc mm_dump {args} {
+        r del c:dumpsrc
+        r {*}[string map {KEY c:dumpsrc} $args]
+        set payload [r dump c:dumpsrc]
+        r del c:dumpsrc
+        return $payload
+    }
+
+    test {MM collections: an old RESTORE of a hash keeps the newer element writes} {
+        set p [mm_dump HSET KEY g x f0 old h y]
+        set got [mm_converge $peer c:rsth {{100 HSET KEY f0 v0 f9 v9}} [list [list 200 RESTORE KEY 0 $p REPLACE] {300 HSET KEY f1 a} {310 HDEL KEY g} {150 HSET KEY f0 z}] {{260 HSET KEY f0 p} {250 HSET KEY f9 q}}]
+        assert_equal {f0 p f1 a f9 q h y} [lsort -stride 2 [r hgetall c:rsth:0]]
+    }
+
+    test {MM collections: an old RESTORE of a set or a sorted set keeps the newer element writes} {
+        set p [mm_dump SADD KEY m0 m9]
+        mm_converge $peer c:rsts {{100 SADD KEY m0 m5}} [list [list 200 RESTORE KEY 0 $p REPLACE] {300 SADD KEY m1} {310 SREM KEY m9}]
+        assert_equal {m0 m1} [lsort [r smembers c:rsts:0]]
+        set p [mm_dump ZADD KEY 1 a 2 b]
+        mm_converge $peer c:rstz {{100 ZADD KEY 9 a 9 d}} [list [list 200 RESTORE KEY 0 $p REPLACE] {300 ZADD KEY 7 a} {310 ZREM KEY b} {320 ZADD KEY 3 c}]
+        assert_equal {c 3 a 7} [r zrange c:rstz:0 0 -1 withscores]
+    }
+
+    test {MM collections: an old RESTORE keeps a newer field TTL, and the TTL of the newest TTL write} {
+        set far2 [expr {$far + 1000}]
+        set p [mm_dump HSET KEY f0 old]
+        mm_converge $peer c:rstttl {{100 HSET KEY f0 v0}} [list [list 200 RESTORE KEY $far $p REPLACE ABSTTL] [list 300 HSETEX KEY PXAT $far2 FIELDS 1 f1 a] [list 150 PEXPIREAT KEY $far2]] [list [list 250 PEXPIREAT KEY $far2]]
+        assert_equal $far2 [r pexpiretime c:rstttl:0]
+        assert_equal $far2 [r hpexpiretime c:rstttl:0 FIELDS 1 f1]
+        mm_converge $peer c:rstttl2 {{100 HSET KEY f0 v0}} [list [list 200 RESTORE KEY $far $p REPLACE ABSTTL] {300 HSET KEY f1 a} {250 PERSIST KEY}]
+        assert_equal -1 [r pexpiretime c:rstttl2:0]
+        assert_equal {f0 old f1 a} [lsort -stride 2 [r hgetall c:rstttl2:0]]
+        mm_converge $peer c:rstttl3 {{100 HSET KEY f0 v0}} [list [list 200 RESTORE KEY $far $p REPLACE ABSTTL] {300 HSET KEY f1 a} [list 150 PEXPIREAT KEY $far2]] [list [list 180 PEXPIREAT KEY $far2]]
+        assert_equal $far [r pexpiretime c:rstttl3:0]
+    }
+
+    test {MM collections: an old SUNIONSTORE and an old RENAME keep the newer element writes of the written keys} {
+        r del c:ssrc
+        r sadd c:ssrc s1 s2
+        mm_converge $peer c:store {{100 SADD KEY m0}} {{200 SUNIONSTORE KEY c:ssrc} {300 SADD KEY m1} {310 SREM KEY s1}}
+        assert_equal {m1 s2} [lsort [r smembers c:store:0]]
+        mm_converge $peer c:ren {{100 HSET KEY f0 v0}} {{200 RENAME KEY KEY:dst} {300 HSET KEY f1 a}}
+        assert_equal {f1 a} [r hgetall c:ren:0]
+        mm_converge $peer c:rendst {{100 HSET KEY f0 v0} {100 HSET KEY:src s1 v1}} {{200 RENAME KEY:src KEY} {300 HSET KEY f1 a}}
+        assert_equal {f1 a s1 v1} [lsort -stride 2 [r hgetall c:rendst:0]]
+        mm_converge $peer c:copydst {{100 SADD KEY m0} {100 SADD KEY:src s1}} {{200 COPY KEY:src KEY REPLACE} {300 SADD KEY m1}}
+        assert_equal {m1 s1} [lsort [r smembers c:copydst:0]]
+    }
+
+    test {MM collections: the source keys of SUNIONSTORE and COPY get no clock of the write} {
+        mm_converge $peer c:srcs {{100 SADD KEY a b}} {{200 SUNIONSTORE KEY:dst KEY} {150 SREM KEY a}}
+        assert_equal {b} [r smembers c:srcs:0]
+        mm_converge $peer c:srch {{100 HSET KEY f0 v0 f1 v1}} {{200 COPY KEY KEY:cp} {150 HDEL KEY f0}}
+        assert_equal {f1 v1} [r hgetall c:srch:0]
+    }
+
+    test {MM collections: an old RESTORE keeps the newer key clock: an old FLUSHDB between them keeps the newer elements} {
+        set p [mm_dump HSET KEY g x]
+        set orders [list [list [list 200 RESTORE KEY 0 $p REPLACE] {300 HSET KEY f1 a}] [list {300 HSET KEY f1 a} [list 200 RESTORE KEY 0 $p REPLACE]]]
+        set got {}
+        foreach db {10 11} order $orders {
+            foreach f [concat {{100 HSET KEY f0 v0}} $order {{280 FLUSHDB}}] {
+                incr ::mm_rid
+                $peer rreplay $::mm_origin $db $::mm_rid [lindex $f 0] {*}[string map {KEY c:rstfl} [lrange $f 1 end]]
+            }
+            r select $db
+            lappend got [r hgetall c:rstfl]
+            r select 9
+        }
+        assert_equal {{f1 a} {f1 a}} $got
+    }
+
+    test {MM collections: an old RESTORE that is older than the last DEL is lost} {
+        set p [mm_dump HSET KEY g x]
+        mm_converge $peer c:rstold {{100 HSET KEY f0 v0}} [list [list 200 RESTORE KEY 0 $p REPLACE] {300 DEL KEY} {400 HSET KEY f1 a}]
+        assert_equal {f1 a} [r hgetall c:rstold:0]
     }
 
     test {MM collections: field TTL and value have one clock} {

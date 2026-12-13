@@ -1937,7 +1937,7 @@ static int mmlCallParse(client *c, mmListCall *mc) {
     default: {
         getKeysResult result;
         initGetKeysResult(&result);
-        int numkeys = getKeysFromCommand(cmd, argv, argc, &result);
+        int numkeys = getKeysFromCommandWithSpecs(cmd, argv, argc, GET_KEYSPEC_DEFAULT, &result);
         for (int i = 0; i < numkeys; i++) {
             int pos = result.keys[i].pos;
             if (pos > 0 && pos < argc && !(result.keys[i].flags & CMD_KEY_RO)) mmlCallAddKey(mc, argv[pos]);
@@ -2360,7 +2360,7 @@ int mmListNativePropagate(int dbid, robj **argv, int argc, int target, int slot)
         return 0;
     getKeysResult result;
     initGetKeysResult(&result);
-    int numkeys = getKeysFromCommand(cmd, argv, argc, &result);
+    int numkeys = getKeysFromCommandWithSpecs(cmd, argv, argc, GET_KEYSPEC_DEFAULT, &result);
     mml.propagating++;
     mml.fallbacks++;
     for (int i = 0; i < numkeys; i++) {
