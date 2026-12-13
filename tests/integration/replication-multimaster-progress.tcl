@@ -338,12 +338,12 @@ start_server {overrides {save {}}} {
 
     test {MM repair: setup of a mesh where A gets to C only on its forward link (C has only B as upstream)} {
         $nodeA replicaof add $nodeB_host $nodeB_port
-        $nodeA replicaof add $nodeC_host $nodeC_port
         wait_for_condition 100 100 {
-            [status $nodeA master_link_status] eq {up}
+            [status $nodeA master_link_status] eq {up} && [status $nodeA master_port] == $nodeB_port
         } else {
-            fail "A did not connect"
+            fail "A did not connect to B"
         }
+        $nodeA replicaof add $nodeC_host $nodeC_port
         foreach {n h p} [list $nodeB $nodeA_host $nodeA_port $nodeB $nodeC_host $nodeC_port $nodeC $nodeB_host $nodeB_port] {
             $n replicaof add $h $p
         }
@@ -459,12 +459,12 @@ start_server {overrides {save {}}} {
 
     test {MM restart repair: setup (A gets to C only on its forward link)} {
         $nodeA replicaof add $nodeB_host $nodeB_port
-        $nodeA replicaof add $nodeC_host $nodeC_port
         wait_for_condition 100 100 {
-            [status $nodeA master_link_status] eq {up}
+            [status $nodeA master_link_status] eq {up} && [status $nodeA master_port] == $nodeB_port
         } else {
-            fail "A did not connect"
+            fail "A did not connect to B"
         }
+        $nodeA replicaof add $nodeC_host $nodeC_port
         foreach {n h p} [list $nodeB $nodeA_host $nodeA_port $nodeB $nodeC_host $nodeC_port $nodeC $nodeB_host $nodeB_port] {
             $n replicaof add $h $p
         }
