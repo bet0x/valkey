@@ -315,8 +315,9 @@ valkey-cli -p 6379 CONFIG SET multi-master-no-forward no
 12. Counters: INCR, INCRBY, DECR, DECRBY, INCRBYFLOAT, APPEND, GETSET, HINCRBY, HINCRBYFLOAT and ZINCRBY go to the peers as a write of their result (SET, HSET of the field, ZADD of the member), and the last write of the key or element wins (as KeyDB). Increments of one key on two nodes before each node gets the write of the other node are lost: 3 x 3000 INCR of one key, one node after the other, gave 8995 on all nodes, not 9000.
    - Use one node for the writes of a counter key, for example by a hash of the key in the client.
    - Or use one key for each node (`hits:{node-a}`, `hits:{node-b}`) and add the values when you read them.
-13. The clock skew check (`mm_clock_skew_us`, `mm-max-clock-skew`) uses only the part of the skew that the samples prove: each sample is moved to 0 by half of its round trip time. A link with a queue or a busy node does not give a false skew.
-14. Treat this guide as an experimental validation setup.
+13. A write that computes a key from other keys (RENAME, COPY, MOVE, SUNIONSTORE and the other STORE commands, SORT STORE, BITOP, PFMERGE) goes to the peers as its result: a RESTORE of each written key (or a DEL), so all nodes get the same value, also if a source key has a concurrent write on another node. SMOVE goes as SREM and SADD of the member. A RENAME or a STORE of a large key sends the full value of the key.
+14. The clock skew check (`mm_clock_skew_us`, `mm-max-clock-skew`) uses only the part of the skew that the samples prove: each sample is moved to 0 by half of its round trip time. A link with a queue or a busy node does not give a false skew.
+15. Treat this guide as an experimental validation setup.
 
 ## 10) Multi-master between clusters (cluster mode)
 

@@ -424,6 +424,127 @@ static valkeyUpstreamRuntime *findCurrentPrimaryUpstreamRuntime(void) {
     return NULL;
 }
 
+/* The argv of a write of the full key: RESTORE ... REPLACE [ABSTTL], or DEL if the key does not exist. */
+robj **replicationMMFullKeyArgv(int dbid, robj *key, int *argcp) {
+    serverDb *db = createDatabaseIfNeeded(dbid);
+    robj *o = dbFind(db, objectGetVal(key));
+    robj **argv;
+    if (o == NULL) {
+        argv = zmalloc(sizeof(robj *) * 2);
+        argv[0] = createStringObject("DEL", 3);
+        argv[1] = key;
+        incrRefCount(key);
+        *argcp = 2;
+        return argv;
+    }
+    rio payload;
+    createDumpPayload(&payload, o, key, dbid);
+    long long expire = getExpire(db, key);
+    int argc = expire == -1 ? 5 : 6;
+    argv = zmalloc(sizeof(robj *) * argc);
+    argv[0] = createStringObject("RESTORE", 7);
+    argv[1] = key;
+    incrRefCount(key);
+    argv[2] = createStringObjectFromLongLong(expire == -1 ? 0 : expire);
+    argv[3] = createObject(OBJ_STRING, payload.io.buffer.ptr);
+    argv[4] = createStringObject("REPLACE", 7);
+    if (expire != -1) argv[5] = createStringObject("ABSTTL", 6);
+    *argcp = argc;
+    return argv;
+}
+
+/* The target database of COPY with the DB option, or -1. */
+static int mmCopyTargetDb(robj **argv, int argc) {
+    for (int i = 3; i + 1 < argc; i++) {
+        long long db;
+        if (sdsEncodedObject(argv[i]) && !strcasecmp(objectGetVal(argv[i]), "db") && getLongLongFromObject(argv[i + 1], &db) == C_OK)
+            return (int)db;
+    }
+    return -1;
+}
+
+/* Return 1 if a local write computes a written key from another key: a written key and a key that the write reads
+ * (CMD_KEY_ACCESS) have different names, or MOVE, or COPY with DB. A list write (mm_list.c) and a consumer group command are not such writes. */
+static int mmDerivedWrite(struct serverCommand *cmd, robj **argv, int argc) {
+    if (cmd == NULL || !(cmd->flags & CMD_WRITE) || streamIsGroupCommand(argv, argc)) return 0;
+    if (cmd->proc == moveCommand) return argc == 3;
+    if (cmd->proc == copyCommand && mmCopyTargetDb(argv, argc) >= 0) return 1;
+    if ((cmd->acl_categories & ACL_CATEGORY_LIST) &&
+        !(cmd->acl_categories & (ACL_CATEGORY_SET | ACL_CATEGORY_SORTEDSET | ACL_CATEGORY_HASH | ACL_CATEGORY_STRING | ACL_CATEGORY_STREAM)))
+        return 0;
+    getKeysResult result;
+    initGetKeysResult(&result);
+    int numkeys = getKeysFromCommandWithSpecs(cmd, argv, argc, GET_KEYSPEC_DEFAULT, &result);
+    int derived = 0;
+    for (int i = 0; i < numkeys && !derived; i++) {
+        if (result.keys[i].flags & CMD_KEY_RO) continue;
+        for (int j = 0; j < numkeys && !derived; j++) {
+            if (i == j || !(result.keys[j].flags & CMD_KEY_ACCESS)) continue;
+            derived = !equalStringObjects(argv[result.keys[i].pos], argv[result.keys[j].pos]);
+        }
+    }
+    getKeysFreeResult(&result);
+    return derived;
+}
+
+static void freeOwnedArgvVector(robj **argv, int argc);
+
+static void mmDerivedPropagateFullKey(int dbid, robj *key, int target, int slot) {
+    int argc;
+    robj **argv = replicationMMFullKeyArgv(dbid, key, &argc);
+    alsoPropagate(dbid, argv, argc, target, slot);
+    freeOwnedArgvVector(argv, argc);
+}
+
+static void mmDerivedPropagateOp(int dbid, const char *name, robj *key, robj *arg, int target, int slot) {
+    robj *argv[3] = {createStringObject(name, strlen(name)), key, arg};
+    alsoPropagate(dbid, argv, arg ? 3 : 2, target, slot);
+    decrRefCount(argv[0]);
+}
+
+/* A local write that computes a written key from other keys (mmDerivedWrite()) goes out as its effect after the write, so
+ * all nodes get the same value, also if a source key has a concurrent write on another node:
+ * - SMOVE: SREM of the member from the source and SADD to the destination
+ * - MOVE: DEL of the key, and a write of the full key in the target database
+ * - other writes: a write of the full key (RESTORE, or DEL if the key does not exist) for each written key, in the target database for COPY with DB
+ * Return 1 if the write was propagated here. */
+int replicationMMDerivedPropagate(int dbid, robj **argv, int argc, int target, int slot) {
+    static int propagating = 0;
+    if (propagating || server.loading || server.rreplay_exec_depth > 0 || argc < 2) return 0;
+    client *cc = server.current_client;
+    if (cc && (cc->flag.primary || cc->flag.replica || cc->slot_migration_job || cc->id == CLIENT_ID_AOF)) return 0;
+    struct serverCommand *cmd = lookupCommand(argv, argc);
+    if (!mmDerivedWrite(cmd, argv, argc)) return 0;
+    propagating++;
+    if (cmd->proc == smoveCommand) {
+        mmDerivedPropagateOp(dbid, "SREM", argv[1], argv[3], target, slot);
+        mmDerivedPropagateOp(dbid, "SADD", argv[2], argv[3], target, slot);
+    } else if (cmd->proc == moveCommand) {
+        long long db;
+        if (getLongLongFromObject(argv[2], &db) == C_OK) {
+            mmDerivedPropagateOp(dbid, "DEL", argv[1], NULL, target, slot);
+            mmDerivedPropagateFullKey((int)db, argv[1], target, slot);
+        }
+    } else {
+        int copy_db = cmd->proc == copyCommand ? mmCopyTargetDb(argv, argc) : -1;
+        getKeysResult result;
+        initGetKeysResult(&result);
+        int numkeys = getKeysFromCommandWithSpecs(cmd, argv, argc, GET_KEYSPEC_DEFAULT, &result);
+        for (int i = 0; i < numkeys; i++) {
+            int pos = result.keys[i].pos;
+            if (pos <= 0 || pos >= argc || (result.keys[i].flags & CMD_KEY_RO)) continue;
+            int seen = 0;
+            for (int j = 0; j < i && !seen; j++)
+                seen = !(result.keys[j].flags & CMD_KEY_RO) && equalStringObjects(argv[result.keys[j].pos], argv[pos]);
+            if (seen) continue;
+            mmDerivedPropagateFullKey(copy_db >= 0 && pos == 2 ? copy_db : dbid, argv[pos], target, slot);
+        }
+        getKeysFreeResult(&result);
+    }
+    propagating--;
+    return 1;
+}
+
 /* Return 1 if a client write must be rejected, because it cannot replicate to the peers (MM only).
  * SWAPDB: the MVCC state and the order of frames are per key, and a swap of databases needs a global order of swaps (Q-20).
  * processCommand() rejects it before a transaction runs, and swapdbCommand() also from a script, a function or a module. */

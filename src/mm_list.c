@@ -2297,35 +2297,6 @@ void mmListAfterCall(client *c, mmListCall *mc) {
     }
 }
 
-/* The argv of a write of the full key: RESTORE ... REPLACE [ABSTTL], or DEL if the key does not exist. */
-static robj **mmlFullKeyArgv(int dbid, robj *key, int *argcp) {
-    serverDb *db = createDatabaseIfNeeded(dbid);
-    robj *o = dbFind(db, objectGetVal(key));
-    robj **argv;
-    if (o == NULL) {
-        argv = zmalloc(sizeof(robj *) * 2);
-        argv[0] = createStringObject("DEL", 3);
-        argv[1] = key;
-        incrRefCount(key);
-        *argcp = 2;
-        return argv;
-    }
-    rio payload;
-    createDumpPayload(&payload, o, key, dbid);
-    long long expire = getExpire(db, key);
-    int argc = expire == -1 ? 5 : 6;
-    argv = zmalloc(sizeof(robj *) * argc);
-    argv[0] = createStringObject("RESTORE", 7);
-    argv[1] = key;
-    incrRefCount(key);
-    argv[2] = createStringObjectFromLongLong(expire == -1 ? 0 : expire);
-    argv[3] = createObject(OBJ_STRING, payload.io.buffer.ptr);
-    argv[4] = createStringObject("REPLACE", 7);
-    if (expire != -1) argv[5] = createStringObject("ABSTTL", 6);
-    *argcp = argc;
-    return argv;
-}
-
 /* Propagate a local list write: a LISTOP for each written key, or a write of the full key. All have the clock of the
  * write: a key that waits for its base clock gets it from the first propagated command. */
 void mmListPropagate(mmListCall *mc, int target, int slot) {
@@ -2333,7 +2304,7 @@ void mmListPropagate(mmListCall *mc, int target, int slot) {
     for (int i = 0; i < mc->nops; i++) {
         if (mc->ops[i] == NULL) {
             int argc;
-            robj **argv = mmlFullKeyArgv(mc->dbid, mc->ops_key[i], &argc);
+            robj **argv = replicationMMFullKeyArgv(mc->dbid, mc->ops_key[i], &argc);
             server.mm_op_ts = mc->ts;
             alsoPropagate(mc->dbid, argv, argc, target, slot);
             for (int j = 0; j < argc; j++) decrRefCount(argv[j]);
@@ -2368,7 +2339,7 @@ int mmListNativePropagate(int dbid, robj **argv, int argc, int target, int slot)
         if (pos <= 0 || pos >= argc || (result.keys[i].flags & CMD_KEY_RO)) continue;
         int fargc;
         mmListNativeWrite(dbid, argv[pos], 0);
-        robj **fargv = mmlFullKeyArgv(dbid, argv[pos], &fargc);
+        robj **fargv = replicationMMFullKeyArgv(dbid, argv[pos], &fargc);
         alsoPropagate(dbid, fargv, fargc, target, slot);
         for (int j = 0; j < fargc; j++) decrRefCount(fargv[j]);
         zfree(fargv);

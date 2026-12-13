@@ -382,6 +382,101 @@ start_server {overrides {save {}}} {
         $nodeA select 9
     }
 
+    # Apply the frames {cmd...} of origin o0 to one node only, with the clock ts and the replay ids from rid.
+    proc mm_inject {node rid ts frames} {
+        $node config set multi-master-no-forward yes
+        set p [valkey_client [expr {$node eq $::nodeA_seq ? -1 : 0}]]
+        $p select 9
+        assert_equal OK [$p replconf capa rreplay-peer]
+        foreach f $frames {
+            $p rreplay $::mm_seq_o0 9 $rid $ts {*}$f
+            incr rid
+        }
+        $p close
+        $node config set multi-master-no-forward no
+    }
+
+    # Run setup on nodeA, then a write of another origin (frames) and script on nodeA at the same time: the write gets to nodeB before script and to nodeA after it.
+    # All keys (db 9) and the keys of db 10 must then be the same on both nodes.
+    proc mm_derived_check {nodeA nodeB name keys db10_keys setup frames script} {
+        test "MM write from other keys converges with a concurrent write to a source key: $name" {
+            foreach k $keys { $nodeA del $k }
+            $nodeA select 10
+            foreach k $db10_keys { $nodeA del $k }
+            $nodeA select 9
+            uplevel 1 $setup
+            wait_for_condition 50 50 {
+                [mm_same_on_peer $nodeA $nodeB $keys]
+            } else {
+                fail "the setup of $name did not replicate"
+            }
+            set ts [clock microseconds]
+            set rid [incr ::mm_seq_rid]
+            incr ::mm_seq_rid [llength $frames]
+            after 2
+            mm_inject $nodeB $rid $ts $frames
+            uplevel 1 $script
+            mm_inject $nodeA $rid $ts $frames
+            wait_for_condition 50 50 {
+                [mm_same_on_peer $nodeA $nodeB $keys] &&
+                [$nodeA select 10; $nodeB select 10; set same [mm_same_on_peer $nodeA $nodeB $db10_keys]; $nodeA select 9; $nodeB select 9; set same]
+            } else {
+                set detail {}
+                foreach k $keys { lappend detail "$k A=[mm_key_state $nodeA $k] B=[mm_key_state $nodeB $k]" }
+                fail "$name did not converge: $detail"
+            }
+        }
+    }
+    set ::mm_seq_o0 $o0
+
+    mm_derived_check $nodeA $nodeB {SUNIONSTORE} {d:s1 d:s2 d:dst} {} {
+        $nodeA sadd d:s1 a b
+        $nodeA sadd d:s2 c
+    } {{sadd d:s1 x} {srem d:s2 c}} {
+        $nodeA sunionstore d:dst d:s1 d:s2
+        assert_equal {a b c} [lsort [$nodeA smembers d:dst]]
+    }
+    mm_derived_check $nodeA $nodeB {RENAME of a hash} {d:h1 d:h2} {} {
+        $nodeA hset d:h1 f v
+    } {{hset d:h1 g w}} {
+        $nodeA rename d:h1 d:h2
+    }
+    mm_derived_check $nodeA $nodeB {SMOVE keeps the concurrent element writes} {d:sm1 d:sm2} {} {
+        $nodeA sadd d:sm1 m n
+        $nodeA sadd d:sm2 z
+    } {{srem d:sm1 m} {sadd d:sm2 y}} {
+        $nodeA smove d:sm1 d:sm2 m
+    }
+    test {MM write from other keys: SMOVE keeps the member that another node added to the destination} {
+        assert_equal {m y z} [lsort [$nodeA smembers d:sm2]]
+        assert_equal {m y z} [lsort [$nodeB smembers d:sm2]]
+        assert_equal {n} [$nodeB smembers d:sm1]
+    }
+    mm_derived_check $nodeA $nodeB {COPY to another database} {d:cp} {d:cp} {
+        $nodeA set d:cp v
+    } {{set d:cp w}} {
+        $nodeA copy d:cp d:cp DB 10
+    }
+    mm_derived_check $nodeA $nodeB {MOVE} {d:mv} {d:mv} {
+        $nodeA set d:mv v
+    } {{set d:mv w}} {
+        $nodeA move d:mv 10
+    }
+    mm_derived_check $nodeA $nodeB {SORT STORE and a push in the same transaction} {d:so d:sol} {} {
+        $nodeA sadd d:so b a
+    } {{sadd d:so x}} {
+        $nodeA multi
+        $nodeA sort d:so ALPHA STORE d:sol
+        $nodeA rpush d:sol z
+        $nodeA exec
+        assert_equal {a b z} [$nodeA lrange d:sol 0 -1]
+    }
+    mm_derived_check $nodeA $nodeB {ZUNIONSTORE in a script} {d:z1 d:zdst} {} {
+        $nodeA zadd d:z1 1 a 2 b
+    } {{zadd d:z1 5 c}} {
+        $nodeA eval {server.call('zunionstore', KEYS[2], 1, KEYS[1])} 2 d:z1 d:zdst
+    }
+
     test {MM command: the two nodes have the same data} {
         wait_for_digest_match [list $nodeA $nodeB]
     }
