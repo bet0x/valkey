@@ -340,6 +340,40 @@ start_server {overrides {save {}}} {
 
     set keys {mml:w:1 mml:w:2 mml:w:3}
 
+    test {MM lists: a push at one end of a list with base IDs and IDs at the other end keeps the order on all nodes} {
+        foreach {pusher end other} {B lpush rpush A rpush lpush} {
+            $A del mml:bnd mml:bsrc
+            $A rpush mml:bsrc {*}[lrepeat 10 s]
+            $A copy mml:bsrc mml:bnd
+            $A $other mml:bnd {*}[lrepeat 20 o]
+            wait_for_condition 100 50 {
+                [mml_same [list $A $B $R] {mml:bnd}] && [$B llen mml:bnd] == 30
+            } else {
+                fail "the list did not replicate"
+            }
+            [set $pusher] $end mml:bnd p1 p2 p3
+            set want [$A lrange mml:bnd 0 -1]
+            if {$end eq {lpush}} {
+                assert_equal [concat {p3 p2 p1} [lrepeat 10 s] [lrepeat 20 o]] [[set $pusher] lrange mml:bnd 0 -1]
+            } else {
+                assert_equal [concat [lrepeat 20 o] [lrepeat 10 s] {p1 p2 p3}] [[set $pusher] lrange mml:bnd 0 -1]
+            }
+            wait_for_condition 100 50 {
+                [mml_same [list $A $B $R] {mml:bnd}] && [$A llen mml:bnd] == 33
+            } else {
+                fail "the lists differ after $end on $pusher: A=[$A lrange mml:bnd 0 -1] B=[$B lrange mml:bnd 0 -1]"
+            }
+            [set $pusher] $end mml:bnd q
+            wait_for_condition 100 50 {
+                [mml_same [list $A $B $R] {mml:bnd}] && [$A llen mml:bnd] == 34
+            } else {
+                fail "the lists differ after a second $end on $pusher: A=[$A lrange mml:bnd 0 -1] B=[$B lrange mml:bnd 0 -1]"
+            }
+        }
+        foreach n [list $A $B] { assert_equal 0 [status $n mm_list_resyncs] }
+        $A del mml:bnd mml:bsrc
+    }
+
     test {MM lists: concurrent pushes on two nodes keep all elements} {
         set ca {}
         set cb {}

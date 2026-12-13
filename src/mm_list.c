@@ -1988,24 +1988,25 @@ static void mmlLocalDel(mmListState *st, mmlOpBuilder *b, size_t idx) {
     mmlDeleteAt(st, idx);
 }
 
-/* Insert n new elements at index idx of the sequence of a local write. value(i) gives the value of the i-th new element. */
+/* Insert n new elements at index idx of the sequence of a local write. value(i) gives the value of the i-th new element.
+ * A push at the head gets IDs below the head element and below the lowest ID that the state inserted (st->lo: a removed
+ * element can still be on a peer), a push at the tail IDs above the last element and above st->hi. The bounds have only
+ * inserted IDs, not the base IDs: a list with base IDs at the head and inserted IDs at the tail has its head below st->lo. */
 static void mmlLocalIns(mmListState *st, mmlOpBuilder *b, size_t idx, long n, int at_head, int at_tail, robj *o) {
     mmlId L, R;
     const mmlId *lp = NULL, *rp = NULL;
     if (at_head) {
-        if (st->has_bounds)
-            rp = &st->lo;
-        else if (st->len) {
+        if (st->len) {
             mmlIdAt(st, 0, &R);
             rp = &R;
         }
+        if (st->has_bounds && (rp == NULL || mmlIdCmp(&st->lo, rp) < 0)) rp = &st->lo;
     } else if (at_tail) {
-        if (st->has_bounds)
-            lp = &st->hi;
-        else if (st->len) {
+        if (st->len) {
             mmlIdAt(st, st->len - 1, &L);
             lp = &L;
         }
+        if (st->has_bounds && (lp == NULL || mmlIdCmp(&st->hi, lp) > 0)) lp = &st->hi;
     } else {
         if (idx > 0) {
             mmlIdAt(st, idx - 1, &L);
