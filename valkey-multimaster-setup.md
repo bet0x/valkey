@@ -312,8 +312,11 @@ valkey-cli -p 6379 CONFIG SET multi-master-no-forward no
    - `XSETID` from a peer is applied only if it moves the last ID up. A `DEL` of a stream that is older than an entry of another node keeps that entry, and the consumer groups go with the `DEL`.
    - Two nodes with the same stream tag (the first 8 hex characters of their origin IDs) are logged, and `mm_stream_tag_conflicts` counts them. Set another `multi-master-origin-id` on one of them.
    - A node of an older version sends trims as `XTRIM` or as `XADD` with `MAXLEN`. The node that gets such a frame applies it and sends the full value of the stream (`mvcc_sequence_repairs`). Upgrade all nodes.
-12. The clock skew check (`mm_clock_skew_us`, `mm-max-clock-skew`) uses only the part of the skew that the samples prove: each sample is moved to 0 by half of its round trip time. A link with a queue or a busy node does not give a false skew.
-13. Treat this guide as an experimental validation setup.
+12. Counters: INCR, INCRBY, DECR, DECRBY, INCRBYFLOAT, APPEND, GETSET, HINCRBY, HINCRBYFLOAT and ZINCRBY go to the peers as a write of their result (SET, HSET of the field, ZADD of the member), and the last write of the key or element wins (as KeyDB). Increments of one key on two nodes before each node gets the write of the other node are lost: 3 x 3000 INCR of one key, one node after the other, gave 8995 on all nodes, not 9000.
+   - Use one node for the writes of a counter key, for example by a hash of the key in the client.
+   - Or use one key for each node (`hits:{node-a}`, `hits:{node-b}`) and add the values when you read them.
+13. The clock skew check (`mm_clock_skew_us`, `mm-max-clock-skew`) uses only the part of the skew that the samples prove: each sample is moved to 0 by half of its round trip time. A link with a queue or a busy node does not give a false skew.
+14. Treat this guide as an experimental validation setup.
 
 ## 10) Multi-master between clusters (cluster mode)
 
