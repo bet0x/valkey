@@ -4070,6 +4070,7 @@ static void propagateToBgIteration(int dbid, int argc, robj **argv, int target) 
  *
  * While the payload of an RREPLAY frame executes, nothing goes to the replicas: the frame itself goes there. */
 void alsoPropagate(int dbid, robj **argv, int argc, int target, int slot) {
+    if (server.mm_content_tracking) mmContentPropagated(dbid, argv, argc);
     if (server.active_replica && server.multi_master && dbid >= 0 && (target & PROPAGATE_REPL) &&
         (mmListNativePropagate(dbid, argv, argc, target, slot) || replicationMMDerivedPropagate(dbid, argv, argc, target, slot)))
         return;
@@ -4424,9 +4425,11 @@ void call(client *c, int flags) {
 
     mmListCall mm_list_call;
     int mm_list = server.active_replica && server.multi_master && mmListBeforeCall(c, &mm_list_call);
+    int mm_content = server.mm_content_tracking && mmContentBeforeCall(c);
 
     c->cmd->proc(c);
 
+    if (mm_content) mmContentAfterCall(c);
     if (mm_list) mmListAfterCall(c, &mm_list_call);
 
     if (c->flag.argv_borrowed && server.enable_debug_assert) {

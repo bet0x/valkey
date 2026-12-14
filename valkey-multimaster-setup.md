@@ -14,8 +14,11 @@ Implemented behavior in this branch includes:
    FLUSHDB and FLUSHALL also use LWW.
 4. A queue of frames without ACK for each upstream. The node sends the queued frames again after a link outage.
 5. A full sync between two nodes merges the data with LWW. It does not remove the local data.
-6. A convergence check: the nodes compare digests of their LWW clocks (`mm-divergence-confirm-time`,
-   `mm-divergence-repair`).
+6. A convergence check: the nodes compare digests of their LWW clocks and of the content of lists, hashes, sets,
+   sorted sets and streams (`mm-divergence-confirm-time`, `mm-divergence-repair`). A key or a hash field with a TTL is
+   not in the content digest: each node expires it at its own time. The digest does not have the values of strings or
+   of list elements. `DEBUG MM-DIGEST-CHECK` (with `enable-debug-command`) computes the digest again from the data and
+   compares it with the kept digest.
 7. A clock skew check: each node measures the clocks of its peers (`mm_clock_skew_us`).
    With `mm-max-clock-skew`, a node whose clock is far from the median clock refuses its own writes (`-MMCLOCKSKEW`).
    LWW needs NTP on all nodes.
@@ -301,8 +304,8 @@ valkey-cli -p 6379 CONFIG SET multi-master-no-forward no
    keep the same value: the content gives the order. A hash, set or sorted set keeps the union of its elements; for an
    element on both nodes, the higher value (or score) wins. A key with a clock always wins against a key without one.
    A write that does not replicate (for example `DEBUG POPULATE`, or a module write without replication) makes a key
-   without a clock on one node only. The convergence check (`mm_digest`) compares clocks, so it does not see such a key.
-   Use `DEBUG DIGEST` on idle nodes to compare the data.
+   without a clock on one node only. The convergence check (`mm_digest`) sees such a list, hash, set, sorted set or
+   stream without a TTL (content digest), but not such a string. Use `DEBUG DIGEST` on idle nodes to compare the data.
 11. Lists and streams converge by element, also for concurrent writes on different nodes:
    - Each list element has an ID. A list write goes to the peers as `LISTOP` (insert, delete or set by ID), so concurrent pushes, pops and edits on two nodes keep all elements and give the same order on all nodes.
    - The convergence check (`mm_digest`) also compares the element IDs of each list, so two nodes with other elements in a list (a lost delete) get a divergence. The repair (`mm-divergence-repair yes`) then removes an element of the full-key write (RESTORE, COPY, a merge) that the other node removed (`mm_list_merge_removed`). The check does not compare the values of the elements.

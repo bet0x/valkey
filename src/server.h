@@ -2503,6 +2503,7 @@ struct valkeyServer {
     int mm_held_links;                                           /* A multi-master peer link kept frames in its query buffer during a load (canParseCommand()). */
     int mm_merging;                                              /* Depth of replicationMergeRdbMVCCState(): a merge of a peer RDB is in progress. */
     int mm_list_tracking;                                        /* The list writes of keys have IDs (mm_list.c): multi-master, or a replica of it. */
+    int mm_content_tracking;                                     /* The content of hashes, sets, sorted sets and streams is in the MM digest (mm_content.c). */
     uint64_t *mvcc_db_flush_clock;                               /* For each DB: clock of the last FLUSHDB/FLUSHALL. A key is never older than this clock. Not in cluster mode. */
     dict *mvcc_key_elems;                                        /* Element clocks of hashes, sets and sorted sets, and the reset clock of lists and streams. */
     unsigned long long mvcc_sequence_repairs;                    /* Full values of lists and streams sent after a concurrent write. */
@@ -3729,6 +3730,7 @@ typedef struct mmHealth {
     unsigned long long pending_frames;
 } mmHealth;
 void replicationMMHealth(mmHealth *h);
+int replicationMMDigestCheck(char **err);
 void replicationMMDigestToggle(sds mvcc_key, uint64_t h);
 sds replicationMMLinkStateInfo(sds info);
 sds replicationMMCoverInfo(sds info);
@@ -3849,6 +3851,7 @@ sds writeCommandsGetDiskErrorMessage(int);
 /* RDB persistence */
 #include "rdb.h"
 #include "mm_list.h"
+#include "mm_content.h"
 void killRDBChild(void);
 int bg_unlink(const char *filename);
 
@@ -4013,6 +4016,9 @@ unsigned long zsetLength(const robj *zobj);
 void zsetConvert(robj *zobj, int encoding);
 void zsetConvertToListpackIfNeeded(robj *zobj, size_t maxelelen, size_t totelelen);
 int zsetScore(robj *zobj, sds member, double *score);
+typedef void (*zsetElementCallback)(void *privdata, const char *ele, size_t len, double score);
+void zsetForEachInRank(robj *zobj, long start, long end, int reverse, zsetElementCallback fn, void *privdata);
+int zsetForEachInRange(robj *zobj, int bylex, robj *min, robj *max, zsetElementCallback fn, void *privdata);
 int zsetAdd(robj *zobj, double score, sds ele, int in_flags, int *out_flags, double *newscore);
 int zsetDel(robj *zobj, sds ele);
 robj *zsetDup(robj *o);

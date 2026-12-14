@@ -3936,3 +3936,68 @@ void zmpopCommand(client *c) {
 void bzmpopCommand(client *c) {
     zmpopGenericCommand(c, 2, 1);
 }
+
+typedef struct zsetEachCtx {
+    zsetElementCallback fn;
+    void *privdata;
+} zsetEachCtx;
+
+static void zsetEachBegin(zrange_result_handler *handler, long length) {
+    UNUSED(handler);
+    UNUSED(length);
+}
+
+static void zsetEachFinalize(zrange_result_handler *handler, size_t result_count) {
+    UNUSED(handler);
+    UNUSED(result_count);
+}
+
+static void zsetEachEmitCBuffer(zrange_result_handler *handler, const void *p, size_t len, double score) {
+    zsetEachCtx *ctx = handler->userdata;
+    ctx->fn(ctx->privdata, p, len, score);
+}
+
+static void zsetEachEmitLongLong(zrange_result_handler *handler, long long value, double score) {
+    char buf[LONG_STR_SIZE];
+    int len = ll2string(buf, sizeof(buf), value);
+    zsetEachEmitCBuffer(handler, buf, len, score);
+}
+
+static void zsetEachHandlerInit(zrange_result_handler *handler, zsetEachCtx *ctx) {
+    memset(handler, 0, sizeof(*handler));
+    handler->type = ZRANGE_CONSUMER_TYPE_INTERNAL;
+    handler->userdata = ctx;
+    handler->withscores = 1;
+    handler->beginResultEmission = zsetEachBegin;
+    handler->finalizeResultEmission = zsetEachFinalize;
+    handler->emitResultFromCBuffer = zsetEachEmitCBuffer;
+    handler->emitResultFromLongLong = zsetEachEmitLongLong;
+}
+
+/* Call fn for each element of zobj from index start to index end, as ZRANGE. With reverse the indexes count from
+ * the highest score, as ZREVRANGE. */
+void zsetForEachInRank(robj *zobj, long start, long end, int reverse, zsetElementCallback fn, void *privdata) {
+    zsetEachCtx ctx = {fn, privdata};
+    zrange_result_handler handler;
+    zsetEachHandlerInit(&handler, &ctx);
+    genericZrangebyrankCommand(&handler, zobj, start, end, 1, reverse);
+}
+
+/* Call fn for each element of zobj in the range min max of ZREMRANGEBYSCORE, or of ZREMRANGEBYLEX with bylex.
+ * Return C_ERR if the range is not valid. */
+int zsetForEachInRange(robj *zobj, int bylex, robj *min, robj *max, zsetElementCallback fn, void *privdata) {
+    zsetEachCtx ctx = {fn, privdata};
+    zrange_result_handler handler;
+    zsetEachHandlerInit(&handler, &ctx);
+    if (bylex) {
+        zlexrangespec range;
+        if (zsetParseLexRange(min, max, &range) != C_OK) return C_ERR;
+        genericZrangebylexCommand(&handler, &range, zobj, 1, 0, -1, 0);
+        zsetFreeLexRange(&range);
+    } else {
+        zrangespec range;
+        if (zslParseRange(min, max, &range) != C_OK) return C_ERR;
+        genericZrangebyscoreCommand(&handler, &range, zobj, 0, -1, 0);
+    }
+    return C_OK;
+}

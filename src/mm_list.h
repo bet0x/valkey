@@ -41,6 +41,7 @@ void mmListPropagate(mmListCall *mc, int target, int slot);
 void mmListCallRelease(mmListCall *mc);
 
 void mmListKeyChanged(struct serverDb *db, struct serverObject *key, struct serverObject *old, struct serverObject *val, int flags);
+void mmListExpireChanged(struct serverDb *db, struct serverObject *key);
 void mmListAlsoPropagated(uint64_t ts);
 void mmListResolvePending(uint64_t ts, const char *tie_break);
 void mmListUnitEnd(void);

@@ -1,8 +1,12 @@
 # Multi-master with AOF (T-104): an AOF load gives the MVCC state of the node before the restart (key clocks,
 # tie-breaks, element clocks, flush clocks, origin ID), and the node keeps its upstream list.
 
+# The MVCC state of a node. The digest is mm_digest without the content terms: a node with multi-master off has no content terms.
 proc mm_aof_state {r} {
-    return [list [status $r mm_digest] [status $r mvcc_key_clock_entries] [status $r mvcc_key_tie_break_entries] \
+    set all 0x[status $r mm_digest]
+    set content 0x[status $r mm_content_digest]
+    set clocks [format %016llx [expr {$all ^ $content}]]
+    return [list $clocks [status $r mvcc_key_clock_entries] [status $r mvcc_key_tie_break_entries] \
                 [status $r mvcc_key_elems_entries] [$r dbsize] [$r debug digest]]
 }
 

@@ -2355,7 +2355,9 @@ loadCommandResult loadCommandFromArgv(client *fakeClient, robj **argv, int argc,
          * anyway.*/
         queueMultiCommand(fakeClient, cmd->flags);
     } else {
+        int mm_content = server.mm_content_tracking && mmContentBeforeCall(fakeClient);
         cmd->proc(fakeClient);
+        if (mm_content) mmContentAfterCall(fakeClient);
     }
 
     /* The fake client should not have a reply */

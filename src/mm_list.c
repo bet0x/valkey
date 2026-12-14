@@ -488,8 +488,9 @@ static void mmlChunkId(const mmListState *st, const mmlChunk *ch, uint32_t off, 
  * - dbase: XOR of mmlBaseF(i) ^ mmlBaseF(i + 1) of each base ID i in the list. A run of base IDs [a, b) gives
  *   mmlBaseF(a) ^ mmlBaseF(b), so a list with only the base IDs [0, len) gives mmlBaseF(0) ^ mmlBaseF(len) in O(1).
  * A list with only the base IDs [0, len) has the term 0, as a list without a state (a node makes the state at the first
- * list write, which can be on one node only, for example a write that changed nothing). Else the term is a hash of the
- * key, the length, dbase and dexp. mmlMix() is the finalizer of MurmurHash3. */
+ * list write, which can be on one node only, for example a write that changed nothing). A key with a TTL has the term 0,
+ * as in mm_content.c: each node expires keys at its own time. Else the term is a hash of the key, the length, dbase and
+ * dexp. mmlMix() is the finalizer of MurmurHash3. */
 static uint64_t mmlMix(uint64_t x) {
     x ^= x >> 33;
     x *= 0xff51afd7ed558ccdULL;
@@ -549,8 +550,21 @@ static void mmlDigestRecalc(mmListState *st) {
     }
 }
 
+static int mmlKeyHasExpire(const mmListState *st) {
+    if (sdslen(st->mk) <= sizeof(uint64_t)) return 0;
+    uint64_t dbid_be;
+    memcpy(&dbid_be, st->mk, sizeof(dbid_be));
+    uint64_t dbid = ntohu64(dbid_be);
+    if (dbid >= (uint64_t)server.dbnum || server.db[dbid] == NULL) return 0;
+    sds name = sdsnewlen(st->mk + sizeof(uint64_t), sdslen(st->mk) - sizeof(uint64_t));
+    robj *o = dbFind(server.db[dbid], name);
+    sdsfree(name);
+    return o && objectGetExpire(o) != -1;
+}
+
 static uint64_t mmlDigestTerm(const mmListState *st) {
     if (st->dexp == 0 && st->dbase == (mmlBaseF(0) ^ mmlBaseF(st->len))) return 0;
+    if (mmlKeyHasExpire(st)) return 0;
     uint64_t parts[4];
     parts[0] = htonu64(siphash((const uint8_t *)st->mk, sdslen(st->mk), mml_digest_seed));
     parts[1] = htonu64((uint64_t)st->len);
@@ -1046,6 +1060,12 @@ void mmListKeyChanged(serverDb *db, robj *key, robj *old, robj *val, int flags) 
     st->floor = (old && (flags & DB_FLAG_KEY_EXPIRED) && objectGetExpire(old) > 0) ? (uint64_t)objectGetExpire(old) * 1000 : 0;
     mmlPendingAdd(mk);
     sdsfree(mk);
+}
+
+/* The TTL of a key changed: a list with a TTL has the content term 0. */
+void mmListExpireChanged(serverDb *db, robj *key) {
+    mmListState *st = mmlStateGet(db->id, key, 0, NULL);
+    if (st) mmlDigestSync(st);
 }
 
 /* A list write that is not LISTOP changed a key in place (a replayed frame of an older node, or a write that a module

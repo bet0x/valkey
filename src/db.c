@@ -234,6 +234,7 @@ static void dbAddInternal(serverDb *db, robj *key, robj **valref, int update_if_
     initObjectLRUOrLFU(val);
     kvstoreHashtableAdd(db->keys, dict_index, val);
     if (server.mm_list_tracking) mmListKeyChanged(db, key, NULL, val, 0);
+    if (server.mm_content_tracking) mmContentKeyChanged(db, key, NULL, val);
     signalKeyAsReady(db, key, val->type);
     notifyKeyspaceEvent(NOTIFY_NEW, "new", key, db->id);
     *valref = val;
@@ -310,6 +311,11 @@ int dbAddRDBLoad(serverDb *db, sds key, robj **valref) {
 
     /* Track hash objects containing volatile items, created by rdbLoadObject (which lacks DB context). */
     dbTrackKeyWithVolatileItems(db, val);
+    if (server.mm_content_tracking) {
+        robj keyobj;
+        initStaticStringObject(keyobj, key);
+        mmContentKeyChanged(db, &keyobj, NULL, val);
+    }
 
     *valref = val;
     return 1;
@@ -405,6 +411,7 @@ static void dbSetValue(serverDb *db, robj *key, robj **valref, int overwrite, vo
     /* If the new object is a hash with volatile items we need to track it again */
     dbTrackKeyWithVolatileItems(db, new);
     if (server.mm_list_tracking) mmListKeyChanged(db, key, old, new, 0);
+    if (server.mm_content_tracking) mmContentKeyChanged(db, key, old, new);
 
     /* For efficiency, let the I/O thread that allocated an object also deallocate it. */
     if (tryOffloadFreeObjToIOThreads(old) == C_OK) {
@@ -517,6 +524,7 @@ int dbGenericDeleteWithDictIndex(serverDb *db, robj *key, int async, int flags, 
         /* Because of dbUnshareStringValue, the val in de may change. */
         val = *ref;
         if (server.mm_list_tracking) mmListKeyChanged(db, key, val, NULL, flags);
+        if (server.mm_content_tracking) mmContentKeyChanged(db, key, val, NULL);
 
         /* Delete from keys and expires tables. This will not free the object.
          * (The expires table has no destructor callback.) */
@@ -719,6 +727,7 @@ long long emptyData(int dbnum, int flags, void(callback)(hashtable *)) {
 
     /* Empty the database structure. */
     removed = emptyDbStructure(server.db, dbnum, async, callback);
+    if (server.mm_content_tracking) mmContentEmptied(dbnum);
 
     if (hotkeysEnabled()) {
         if (dbnum == -1)
@@ -1915,6 +1924,7 @@ void swapMainDbWithTempDb(serverDb **tempDb) {
      * down any background iterators (e.g. a forkless save) borrowing live
      * references into it, before the old keyspace is handed off to be freed. */
     bgIteration_flushall();
+    if (server.mm_content_tracking) mmContentTempDbSwapped(tempDb);
 
     for (int i = 0; i < server.dbnum; i++) {
         if (tempDb[i] == NULL && server.db[i] == NULL) continue;
@@ -2007,9 +2017,12 @@ int removeExpire(serverDb *db, robj *key) {
     void *popped;
     if (kvstoreHashtablePop(db->expires, dict_index, objectGetVal(key), &popped)) {
         robj *val = popped;
+        long long old_when = objectGetExpire(val);
         robj *newval = objectSetExpire(val, -1);
         serverAssert(newval == val);
         debugServerAssert(getExpire(db, key) == -1);
+        if (server.mm_content_tracking) mmContentExpireChanged(db, key, val, old_when, -1);
+        if (server.mm_list_tracking && val->type == OBJ_LIST) mmListExpireChanged(db, key);
         return 1;
     }
     return 0;
@@ -2058,6 +2071,8 @@ robj *setExpire(client *c, serverDb *db, robj *key, long long when) {
         serverAssert(added);
     }
 
+    if (server.mm_content_tracking) mmContentExpireChanged(db, key, val, old_when, when);
+    if (server.mm_list_tracking && val->type == OBJ_LIST && old_when == -1) mmListExpireChanged(db, key);
     int writable_replica = server.primary_host && server.repl_replica_ro == 0;
     if (c && writable_replica && !c->flag.primary && !(server.active_replica && server.multi_master)) rememberReplicaKeyWithExpire(db, key);
     return val;

@@ -154,6 +154,46 @@ mm_start_two_clusters 3 1 3 1 {tags {"repl external:skip cluster"}} {
         }
     }
 
+    test "MM cluster: the content terms of each node and each slot are the same as a computation from the data" {
+        for {set i 0} {$i < 40} {incr i} {
+            $ca hset "c:h:$i" f1 v1 f2 v2
+            $cb sadd "c:s:$i" a b c
+            $ca zadd "c:z:$i" 1 a 2 b
+            $cb xadd "c:x:$i" 1-1 f v
+            $ca hdel "c:h:$i" f1
+            $cb spop "c:s:$i"
+            $ca zremrangebyrank "c:z:$i" 0 0
+        }
+        wait_for_condition 100 100 {
+            [R 0 DEBUG DIGEST] eq [R 4 DEBUG DIGEST] && [R 1 DEBUG DIGEST] eq [R 5 DEBUG DIGEST] &&
+            [R 2 DEBUG DIGEST] eq [R 6 DEBUG DIGEST] && [R 3 DEBUG DIGEST] eq [R 0 DEBUG DIGEST] &&
+            [R 7 DEBUG DIGEST] eq [R 4 DEBUG DIGEST]
+        } else {
+            fail "the writes did not replicate"
+        }
+        for {set i 0} {$i < 8} {incr i} {
+            assert_equal OK [R $i DEBUG MM-DIGEST-CHECK]
+            assert_equal 0 [s -$i mm_content_recomputes]
+        }
+        assert_equal 0 [s -0 mm_divergence_detected]
+    }
+
+    test "MM cluster: a replica that loads a full sync into temporary databases keeps the content terms" {
+        R 3 CONFIG SET repl-diskless-load swapdb
+        set full [s -0 sync_full]
+        R 0 DEBUG CHANGE-REPL-ID
+        R 3 CLIENT KILL TYPE primary
+        wait_for_condition 100 100 {
+            [s -0 sync_full] > $full && [s -3 master_link_status] eq {up} && [R 3 DEBUG DIGEST] eq [R 0 DEBUG DIGEST]
+        } else {
+            fail "the replica did not do a full sync"
+        }
+        verify_log_message -3 "*Swapping active DB with loaded DB*" 0
+        assert_equal 0 [s -3 mm_content_recomputes]
+        assert_equal OK [R 3 DEBUG MM-DIGEST-CHECK]
+        R 3 CONFIG SET repl-diskless-load disabled
+    }
+
     test "MM cluster: the GC by progress removes the tombstones on the replicas too, and not during a pause of the replication" {
         lassign [mm_tag_on 0] tag slot
         assert_equal [srv -4 port] [mm_slot_owner_port 4 $slot]
@@ -689,6 +729,35 @@ mm_start_two_clusters 3 0 2 0 {tags {"repl external:skip cluster"}} {
         }
         assert_equal 1 [expr {[s 0 mm_divergence_repairs] + [s -3 mm_divergence_repairs]}]
         foreach i {0 3} { R $i CONFIG SET mm-divergence-repair no }
+    }
+
+    test "MM cluster: other elements of a hash with the same key clock in the common slots of one link are a divergence" {
+        set tag [mm_key_in_slot cdiv: 300]
+        set origin 4444444444444444444444444444444444444444
+        set now [clock microseconds]
+        foreach {idx frame} [list 0 [list HSET "{$tag}:h" f1 a f2 b] 3 [list HSET "{$tag}:h" f1 a]] {
+            set peer [valkey_client -$idx]
+            assert_equal OK [$peer replconf capa rreplay-peer]
+            $peer rreplay $origin 0 1 $now {*}$frame
+            $peer close
+        }
+        wait_for_condition 100 100 {
+            [mm_links_digest {0 3 3 0} diverged]
+        } else {
+            fail "no divergence on the link A0-B0: [mm_origin_field 0 [mm_origin_id_of 3] digest] [mm_origin_field 3 [mm_origin_id_of 0] digest]"
+        }
+        assert_equal 1 [mm_links_digest {1 3 3 1 1 4 4 1 2 4 4 2} match]
+        foreach i {0 3} { assert_equal 2 [s -$i mm_divergence_detected] }
+        foreach i {0 3} { R $i CONFIG SET mm-divergence-repair yes }
+        wait_for_condition 200 100 {
+            [R 0 HLEN "{$tag}:h"] == [R 3 HLEN "{$tag}:h"] && [mm_links_digest $mm_links match]
+        } else {
+            fail "the repair did not make the link converge: [R 0 HLEN {$tag}:h] [R 3 HLEN {$tag}:h]"
+        }
+        foreach i {0 3} {
+            R $i CONFIG SET mm-divergence-repair no
+            assert_equal OK [R $i DEBUG MM-DIGEST-CHECK]
+        }
         foreach i {0 1 2 3 4} { R $i CONFIG SET mm-divergence-confirm-time 10 }
     }
 

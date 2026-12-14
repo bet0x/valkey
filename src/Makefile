@@ -604,6 +604,7 @@ ENGINE_SERVER_OBJ = \
     release.o \
     replication.o \
     mm_list.o \
+    mm_content.o \
     reply_blocking.o \
     post_commit_task.o \
     uncommitted_keys.o \

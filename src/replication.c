@@ -2560,9 +2560,14 @@ static int mmDigestHeartbeatCluster(client *c, sds value) {
     return mmDigestCompare(origin, p, progress, digest);
 }
 
+/* The MM digest of the node: the key clocks and the list terms, and the content terms (mm_content.c). */
+static uint64_t mmNodeDigest(void) {
+    return server.mvcc_digest ^ mmContentDigest();
+}
+
 /* REPLCONF mm-digest <applied>:<digest>:<repair> on the forward link of an origin, after mm-clock:
  * - applied: mmAppliedDigest() of the origin, in hexadecimal
- * - digest: the digest of the key clocks of the origin, in hexadecimal
+ * - digest: the MM digest of the origin (mmNodeDigest()), in hexadecimal
  * - repair: 1 if mm-divergence-repair is on at the origin
  * In cluster mode the format is the format of mmDigestHeartbeatCluster().
  * Return 1 if the origin must do a repair sync from this node, 0 if not, -1 if the value is not valid. */
@@ -2581,7 +2586,7 @@ static int mmDigestHeartbeat(client *c, sds value) {
     p->peer_applied = applied;
     p->peer_digest = digest;
     p->peer_repair = end[1] == '1';
-    return mmDigestCompare(origin, p, mmAppliedDigest(), server.mvcc_digest);
+    return mmDigestCompare(origin, p, mmAppliedDigest(), mmNodeDigest());
 }
 
 
@@ -3623,7 +3628,7 @@ static void upstreamRuntimeSendClockHeartbeats(void) {
         }
         if (digest_len < 0) {
             digest_len = snprintf(digest, sizeof(digest), "%016llx:%016llx:%d", (unsigned long long)mmAppliedDigest(),
-                                  (unsigned long long)server.mvcc_digest, server.mm_divergence_repair ? 1 : 0);
+                                  (unsigned long long)mmNodeDigest(), server.mm_divergence_repair ? 1 : 0);
         }
         const char *dargv[] = {"REPLCONF", "mm-digest", digest};
         size_t dlens[] = {8, 9, (size_t)digest_len};
@@ -3929,9 +3934,9 @@ sds replicationMMOriginProgressInfo(sds info) {
                         mm_repair_queue ? listLength(mm_repair_queue) : 0, server.mm_restart_repair);
     int diverged = replicationMMDivergedOrigins();
     info = sdscatprintf(info,
-                        "mm_digest:%016llx\r\nmm_applied_digest:%016llx\r\nmm_divergence_detected:%llu\r\nmm_divergence_repairs:%llu\r\nmm_diverged_origins:%d\r\nmm_merge_in_progress:%d\r\n",
-                        (unsigned long long)server.mvcc_digest, (unsigned long long)mmAppliedDigest(), server.mm_divergence_detected,
-                        server.mm_divergence_repairs, diverged, server.mm_merging > 0);
+                        "mm_digest:%016llx\r\nmm_applied_digest:%016llx\r\nmm_divergence_detected:%llu\r\nmm_divergence_repairs:%llu\r\nmm_diverged_origins:%d\r\nmm_merge_in_progress:%d\r\nmm_content_digest:%016llx\r\nmm_content_large_keys:%lu\r\nmm_content_full_writes:%llu\r\nmm_content_recomputes:%llu\r\n",
+                        (unsigned long long)mmNodeDigest(), (unsigned long long)mmAppliedDigest(), server.mm_divergence_detected,
+                        server.mm_divergence_repairs, diverged, server.mm_merging > 0, (unsigned long long)mmContentDigest(), mmContentLargeKeys(), mmContentFullWrites(), mmContentRecomputes());
     int n = 0;
     dictIterator *di = dictGetIterator(server.mm_origin_progress);
     dictEntry *de;
@@ -4062,6 +4067,32 @@ static void mvccDigestRecompute(void) {
         mvccDigestToggle(mvcc_key, mvccDigestOf(mvccDigestKeyHash(mvcc_key), *clockp, tb ? dictGetVal(tb) : NULL));
     }
     dictReleaseIterator(di);
+}
+
+/* DEBUG MM-DIGEST-CHECK: compute the digest of the key clocks and the list terms again and compare it with the kept
+ * digest (each slot in cluster mode), then the content terms (mmContentCheck()). Return 1 if all are equal, else 0
+ * and a description in err. */
+int replicationMMDigestCheck(char **err) {
+    *err = NULL;
+    uint64_t kept = server.mvcc_digest;
+    uint64_t *slots = NULL;
+    if (mm_slot_digest) {
+        slots = zmalloc(sizeof(uint64_t) * CLUSTER_SLOTS);
+        memcpy(slots, mm_slot_digest, sizeof(uint64_t) * CLUSTER_SLOTS);
+    }
+    mvccDigestRecompute();
+    sds e = NULL;
+    if (kept != server.mvcc_digest)
+        e = sdscatprintf(sdsempty(), "key clock and list digest %016llx, computed %016llx", (unsigned long long)kept, (unsigned long long)server.mvcc_digest);
+    for (int s = 0; e == NULL && slots && s < CLUSTER_SLOTS; s++)
+        if (slots[s] != (mm_slot_digest ? mm_slot_digest[s] : 0)) e = sdscatprintf(sdsempty(), "key clock and list digest of slot %d", s);
+    zfree(slots);
+    if (e) {
+        *err = zstrdup(e);
+        sdsfree(e);
+        return 0;
+    }
+    return mmContentCheck(err);
 }
 
 static uint64_t mvccGetOwnKeyClock(int dbid, robj *keyobj) {
@@ -10338,6 +10369,7 @@ static int mmClusterLinkCheck(valkeyUpstreamRuntime *runtime, const unsigned cha
         sbits[slot / 8] |= 1 << (slot % 8);
         count++;
         if (mm_slot_digest) digest ^= mm_slot_digest[slot];
+        digest ^= mmContentSlotDigest(slot);
         for (int j = 0; j < nothers; j++) {
             int o = others[j]->owner[slot];
             if (o >= 0) seen[j][o] = 1;
@@ -14374,12 +14406,15 @@ int replicationSupportSkipRDBChecksum(connection *conn, int is_replica_stream_ve
  * before socket-loading the new db from primary. The tempDb may be populated
  * by swapMainDbWithTempDb or freed by disklessLoadDiscardTempDb later. */
 serverDb **disklessLoadInitTempDb(void) {
-    return zcalloc(sizeof(serverDb *) * server.dbnum);
+    serverDb **tempDb = zcalloc(sizeof(serverDb *) * server.dbnum);
+    if (server.mm_content_tracking) mmContentTempDbCreated(tempDb);
+    return tempDb;
 }
 
 /* Helper function for replicaLoadPrimaryRDBFromSocket() to discard our tempDb
  * when the loading succeeded or failed. */
 void disklessLoadDiscardTempDb(serverDb **tempDb) {
+    mmContentTempDbDiscarded(tempDb);
     discardTempDb(tempDb);
 }
 
@@ -14498,6 +14533,7 @@ void replicationMMOwnReplidAfterLoad(const rdbSaveInfo *rsi, int rsi_is_valid) {
  * A cluster replica is a plain replica of its primary (its full sync replaces the data). It becomes active when it
  * is a primary. Call it after a change of the config or of the role. */
 void replicationMMUpdateActive(void) {
+    mmContentSetTracking(server.active_replica && server.multi_master_config);
     if (server.active_replica && server.multi_master_config)
         server.mm_list_tracking = 1;
     else if (server.mm_list_tracking && server.primary_host == NULL)
@@ -18109,6 +18145,7 @@ void replicationCron(void) {
     replicationMVCCTombstoneCron();
     upstreamRuntimeUpdateReplicatesFromUs();
     mmOriginProgressCron();
+    mmContentCron();
     mmRepairCron();
     upstreamRuntimeSendClockHeartbeats();
     mmCoverSendStreamClaim();

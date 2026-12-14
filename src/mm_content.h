@@ -1,0 +1,37 @@
+/*
+ * Copyright (c) Valkey Contributors
+ * All rights reserved.
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
+#ifndef MM_CONTENT_H
+#define MM_CONTENT_H
+
+#include <stdint.h>
+
+struct client;
+struct serverDb;
+struct serverObject;
+
+int mmContentBeforeCall(struct client *c);
+void mmContentAfterCall(struct client *c);
+void mmContentPropagated(int dbid, struct serverObject **argv, int argc);
+
+void mmContentKeyChanged(struct serverDb *db, struct serverObject *key, struct serverObject *old, struct serverObject *val);
+void mmContentExpireChanged(struct serverDb *db, struct serverObject *key, struct serverObject *val, long long old_when, long long new_when);
+void mmContentEmptied(int dbnum);
+void mmContentTempDbCreated(serverDb **tempDb);
+void mmContentTempDbSwapped(serverDb **tempDb);
+void mmContentTempDbDiscarded(serverDb **tempDb);
+void mmContentStartup(int on);
+void mmContentSetTracking(int on);
+void mmContentCron(void);
+
+uint64_t mmContentDigest(void);
+uint64_t mmContentSlotDigest(int slot);
+int mmContentCheck(char **err);
+unsigned long mmContentLargeKeys(void);
+unsigned long long mmContentFullWrites(void);
+unsigned long long mmContentRecomputes(void);
+
+#endif
