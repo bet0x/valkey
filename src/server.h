@@ -1867,6 +1867,7 @@ typedef struct rdbSaveInfo {
     sds mm_funcs_aux;                              /* mm-funcs AUX value: the clocks of the function libraries (T-117). */
     sds mvcc_slot_flush_aux;                       /* mvcc-slot-flush AUX value: "<db>:<first-slot>-<last-slot>:<ts>,...". */
     sds mm_cluster_synced_aux;                     /* mm-cluster-synced AUX value: "<origin>,<origin>,...". */
+    sds mm_slot_applied_aux;                       /* mm-slot-applied AUX value: the replay ids of each origin and slot. */
     list *mvcc_elems_aux;                          /* mvcc-elems-N AUX values (sds), element clocks of one key each. */
     list *mm_list_aux;                             /* mm-list-N AUX values (sds): u32 length, key, list state (mm_list.c). */
     char mm_origin_id[CONFIG_RUN_ID_SIZE + 1];     /* mm-origin-id AUX value, or an empty string. */
@@ -3740,6 +3741,7 @@ sds replicationMMLinkStateInfo(sds info);
 sds replicationMMCoverInfo(sds info);
 sds replicationMMCoverAux(void);
 sds replicationMMClusterSyncedAux(void);
+sds replicationMMSlotAppliedAux(void);
 void replicationMMClusterApplyRdb(const rdbSaveInfo *rsi);
 void replicationMMAofFeed(void);
 int replicationMMRewriteAof(rio *aof);

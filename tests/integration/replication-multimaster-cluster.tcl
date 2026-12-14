@@ -1,6 +1,6 @@
 # Multi-master between two clusters (multi-master-peers). See val-specs/specs/008-cluster-mode.md.
 
-# Return 1 if the cluster client gets value<i> for each key <prefix><i>, i < count.
+# Return the port of the owner of slot in the CLUSTER SLOTS reply of node idx (R index), or {} if no node owns it.
 proc mm_slot_owner_port {idx slot} {
     foreach r [R $idx CLUSTER SLOTS] {
         if {$slot >= [lindex $r 0] && $slot <= [lindex $r 1]} { return [lindex $r 2 1] }
@@ -34,7 +34,6 @@ proc mm_origin_clock {idx origin} {
     return {}
 }
 
-# Return 1 if each node first .. first+n-1 (R index) has a clock only for its keys (no tombstones).
 # The origin IDs in the progress table of node idx (INFO multimaster mm_origin_N).
 proc mm_origin_ids {idx} {
     set ids {}
@@ -58,6 +57,7 @@ proc mm_links_digest {links state} {
     return 1
 }
 
+# Return 1 if each node first .. first+n-1 (R index) has a clock only for its keys (no tombstones).
 proc mm_cluster_no_tombstones {first n} {
     for {set i $first} {$i < $first + $n} {incr i} {
         if {[getInfoProperty [R $i INFO replication multimaster] mvcc_key_clock_entries] != [R $i DBSIZE]} { return 0 }
@@ -1633,4 +1633,55 @@ mm_start_two_clusters 2 2 2 0 {tags {"repl external:skip cluster"}} {
 
     $ca close
     $cb close
+}
+
+# Two clusters of a primary and a replica each (A: R0 and R1, B: R2 and R3): the convergence check after a restart and after a merge, without new writes.
+mm_start_two_clusters 1 1 1 1 {tags {"repl external:skip cluster"}} {
+    test "MM cluster: the convergence check of a link is match again after a restart, without new writes" {
+        for {set i 0} {$i < 100} {incr i} {
+            R 0 SET "rs:a$i" $i
+            R 2 SET "rs:b$i" $i
+        }
+        wait_for_condition 100 100 {
+            [mm_links_digest {0 2 2 0} match]
+        } else {
+            fail "the convergence check is not match before the restart"
+        }
+        R 0 CONFIG REWRITE
+        R 2 CONFIG REWRITE
+        R 1 CONFIG REWRITE
+        R 3 CONFIG REWRITE
+        restart_server 0 true false 1 save
+        wait_for_condition 200 100 {
+            [mm_cluster_peers_ready 0 1] && [mm_cluster_peers_ready 2 1] && [s 0 mm_restart_repair] == 0
+        } else {
+            fail "the links did not come back after the restart"
+        }
+        wait_for_condition 100 100 {
+            [mm_links_digest {0 2 2 0} match]
+        } else {
+            fail "the convergence check is not match after the restart: [mm_origin_field 0 [mm_origin_id_of 2] digest] [mm_origin_field 2 [mm_origin_id_of 0] digest]"
+        }
+    }
+
+    test "MM cluster: the convergence check of a link is match after the merges of a restart without the RDB, without new writes" {
+        set old [mm_origin_id_of 0]
+        set dir [lindex [R 0 CONFIG GET dir] 1]
+        set rdb [file join $dir [lindex [R 0 CONFIG GET dbfilename] 1]]
+        catch {R 0 SHUTDOWN NOSAVE}
+        file delete $rdb
+        restart_server 0 true false
+        assert_not_equal $old [mm_origin_id_of 0]
+        wait_for_condition 200 100 {
+            [mm_cluster_peers_ready 0 1] && [mm_cluster_peers_ready 2 1] && [s 0 mm_restart_repair] == 0 &&
+            [R 0 GET rs:b99] eq {99} && [R 0 GET rs:a99] eq {99}
+        } else {
+            fail "the node did not get its data back from the merges"
+        }
+        wait_for_condition 100 100 {
+            [mm_links_digest {0 2 2 0} match]
+        } else {
+            fail "the convergence check is not match after the merges: [mm_origin_field 0 [mm_origin_id_of 2] digest] [mm_origin_field 2 [mm_origin_id_of 0] digest]"
+        }
+    }
 }

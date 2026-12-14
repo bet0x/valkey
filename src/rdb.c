@@ -1566,6 +1566,8 @@ void rdbFreeSaveInfo(rdbSaveInfo *rsi) {
     rsi->mvcc_slot_flush_aux = NULL;
     sdsfree(rsi->mm_cluster_synced_aux);
     rsi->mm_cluster_synced_aux = NULL;
+    sdsfree(rsi->mm_slot_applied_aux);
+    rsi->mm_slot_applied_aux = NULL;
     sdsfree(rsi->mm_applied_aux);
     rsi->mm_applied_aux = NULL;
     sdsfree(rsi->mm_cover_aux);
@@ -1805,6 +1807,12 @@ int rdbSaveInfoAuxFields(rio *rdb, int rdbflags, rdbSaveInfo *rsi) {
 
         if (replicationMVCCSaveAuxFields(rdb) == -1) return -1;
         if (replicationMMFuncSaveAux(rdb) == -1) return -1;
+        sds slot_applied = replicationMMSlotAppliedAux();
+        if (slot_applied) {
+            int ret = rdbSaveAuxField(rdb, "mm-slot-applied", 15, slot_applied, sdslen(slot_applied));
+            sdsfree(slot_applied);
+            if (ret == -1) return -1;
+        }
         if (server.active_replica && server.multi_master) {
             if (rdbSaveAuxFieldStrStr(rdb, "mm-origin-id", server.mm_origin_id) == -1) return -1;
             if (rdbSaveAuxFieldStrInt(rdb, "mm-replay-seq", (long long)server.rreplay_seq) == -1) return -1;
@@ -4552,6 +4560,11 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
                 if (rsi) {
                     sdsfree(rsi->mvcc_slot_flush_aux);
                     rsi->mvcc_slot_flush_aux = sdsdup(objectGetVal(auxval));
+                }
+            } else if (!strcasecmp(objectGetVal(auxkey), "mm-slot-applied")) {
+                if (rsi) {
+                    sdsfree(rsi->mm_slot_applied_aux);
+                    rsi->mm_slot_applied_aux = sdsdup(objectGetVal(auxval));
                 }
             } else if (!strcasecmp(objectGetVal(auxkey), "mm-cluster-synced")) {
                 if (rsi) {

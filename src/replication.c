@@ -91,6 +91,7 @@ static void mmClusterPeerOrigin(valkeyUpstreamRuntime *runtime, sds origin);
 static void mmSlotAppliedNote(const char *origin, int slot, unsigned long long replay_id);
 static void mmSlotAppliedNoteFrame(const char *origin, unsigned long long replay_id, robj **argv, int argc);
 static void mmSlotAppliedForget(const char *origin);
+static void mmSlotAppliedMerge(const rdbSaveInfo *rsi);
 static int mmClusterLinkCheck(valkeyUpstreamRuntime *runtime, const unsigned char *own, uint64_t *progressp, uint64_t *digestp);
 static uint64_t *mmClusterSlotGcCutoffs(void);
 static void mmClusterUnlinkReceive(sds origin, unsigned long long claim);
@@ -4566,6 +4567,7 @@ void replicationMergeRdbMVCCState(const rdbSaveInfo *rsi) {
     mmFuncMergeRdb(rsi);
     mvccMergeRdbState(rsi);
     mmAppliedLoad(rsi, 0);
+    mmSlotAppliedMerge(rsi);
     mvccDigestRecompute();
     mvcc_aof_paused--;
     server.mm_merging--;
@@ -10141,6 +10143,75 @@ static void mmSlotAppliedForget(const char *origin) {
         mm_slot_applied[i] = mm_slot_applied[--mm_slot_applied_count];
         return;
     }
+}
+
+/* The mm-slot-applied AUX value: for each origin "<origin>:<first>[-<last>]=<id>;..." (slots with the same id in one
+ * range, slots with id 0 left out), origins joined with ",". NULL if there is no value. */
+sds replicationMMSlotAppliedAux(void) {
+    if (!mmClusterActive() || mm_slot_applied_count == 0) return NULL;
+    sds aux = sdsempty();
+    for (int i = 0; i < mm_slot_applied_count; i++) {
+        uint64_t *ids = mm_slot_applied[i].ids;
+        int first = 1;
+        for (int slot = 0; slot < CLUSTER_SLOTS;) {
+            if (ids[slot] == 0) {
+                slot++;
+                continue;
+            }
+            int last = slot;
+            while (last + 1 < CLUSTER_SLOTS && ids[last + 1] == ids[slot]) last++;
+            if (first) aux = sdscatprintf(aux, "%s%s:", sdslen(aux) ? "," : "", mm_slot_applied[i].origin);
+            aux = sdscatprintf(aux, "%s%d", first ? "" : ";", slot);
+            if (last > slot) aux = sdscatprintf(aux, "-%d", last);
+            aux = sdscatprintf(aux, "=%llu", (unsigned long long)ids[slot]);
+            first = 0;
+            slot = last + 1;
+        }
+    }
+    if (sdslen(aux) == 0) {
+        sdsfree(aux);
+        return NULL;
+    }
+    return aux;
+}
+
+/* Merge the mm-slot-applied AUX value of a peer RDB: each slot of this node keeps the higher value, because the merged
+ * data has the writes of the frames of the peer in these slots. Other slots stay. Each restart in cluster mode merges
+ * from the peer nodes, so this also gives the values back after a restart. */
+static void mmSlotAppliedMerge(const rdbSaveInfo *rsi) {
+    if (!mmClusterActive() || rsi == NULL || rsi->mm_slot_applied_aux == NULL) return;
+    unsigned char own[CLUSTER_SLOTS / 8];
+    mmClusterOwnSlots(own);
+    int norigins = 0;
+    sds *origins = sdssplitlen(rsi->mm_slot_applied_aux, sdslen(rsi->mm_slot_applied_aux), ",", 1, &norigins);
+    for (int i = 0; origins && i < norigins; i++) {
+        sds o = origins[i];
+        if (sdslen(o) < CONFIG_RUN_ID_SIZE + 2 || o[CONFIG_RUN_ID_SIZE] != ':') continue;
+        sds origin = sdsnewlen(o, CONFIG_RUN_ID_SIZE);
+        if (!isValidReplicationUUID(origin)) {
+            sdsfree(origin);
+            continue;
+        }
+        int nranges = 0;
+        sds *ranges = sdssplitlen(o + CONFIG_RUN_ID_SIZE + 1, sdslen(o) - CONFIG_RUN_ID_SIZE - 1, ";", 1, &nranges);
+        for (int j = 0; ranges && j < nranges; j++) {
+            long first, last;
+            unsigned long long id;
+            char *end;
+            errno = 0;
+            first = strtol(ranges[j], &end, 10);
+            last = first;
+            if (*end == '-') last = strtol(end + 1, &end, 10);
+            if (*end != '=' || errno != 0 || first < 0 || last < first || last >= CLUSTER_SLOTS) continue;
+            id = strtoull(end + 1, &end, 10);
+            if (*end != '\0' || errno != 0 || id == 0) continue;
+            for (long slot = first; slot <= last; slot++)
+                if (own[slot / 8] & (1 << (slot % 8))) mmSlotAppliedNote(origin, (int)slot, id);
+        }
+        sdsfreesplitres(ranges, nranges);
+        sdsfree(origin);
+    }
+    sdsfreesplitres(origins, norigins);
 }
 
 /* Slot ranges of a bitmap: "<first>-<last>,...". */

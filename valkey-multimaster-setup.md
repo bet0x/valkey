@@ -394,5 +394,6 @@ Rules and limits:
 6. The convergence check works on each peer link, also with different layouts: the two nodes compare the clock digest
    of their common slots when they processed the same frames with writes into these slots (`digest=` on the
    `mm_origin_N` line of the peer node). A tombstone in a common slot stays until each owner of the slot in all clusters
-   can remove it (`gc_cutoff=` is the GC progress clock that the peer node sends), so the digests stay equal. After a
-   restart, a merge or a failover the state is `unknown` until each owner writes into the common slots again.
+   can remove it (`gc_cutoff=` is the GC progress clock that the peer node sends), so the digests stay equal. The RDB
+   keeps the progress values of the check (AUX `mm-slot-applied`), and the merges after a restart or a failover bring
+   them, so the state is `match` again without new writes.
