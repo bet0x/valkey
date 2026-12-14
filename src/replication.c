@@ -629,11 +629,18 @@ static void upstreamRuntimeUpdateReplicatesFromUs(void) {
  * - A FUNCTION LOAD, DELETE, FLUSH or RESTORE that is not in a frame is from a node of an older version, which keeps
  *   its libraries local (mmFuncIsWriteCommand()): ignore it.
  * - A consumer group command is local to the primary (streamIsGroupCommand()): ignore it.
- * In both cases, do not apply the command and do not proxy it to the replicas of this node.
+ * In these cases, do not apply the command and do not proxy it to the replicas of this node.
+ * - A SELECT is for the local commands after it: apply it, but do not proxy it. The replicas of this node get only
+ *   frames with their own database from the stream, and this node selects their database for its own commands
+ *   (replicas_eldb). A proxied SELECT changes it without this node knowing, and in a mesh it goes back and forth.
  * Return 1 if the command was handled here. */
 int replicationMMHandlePrimaryLocalCommand(client *c) {
     if (!server.active_replica || !server.multi_master || !c->flag.primary || server.rreplay_exec_depth != 0) return 0;
     if (c->cmd == NULL) return 0;
+    if (c->cmd->proc == selectCommand) {
+        c->flag.skip_stream_proxy = 1;
+        return 0;
+    }
     if (mmFuncIsWriteCommand(c->argv, c->argc) || c->cmd->proc == mvccstateCommand || streamIsGroupCommand(c->argv, c->argc)) {
         c->flag.skip_stream_proxy = 1;
         return 1;

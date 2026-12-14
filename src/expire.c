@@ -666,6 +666,13 @@ void flushReplicaKeysWithExpireList(int async) {
     }
 }
 
+/* A multi-master node with an upstream is a primary for its own writes (clients, scripts, modules, its cron), and a
+ * replica for the commands of its primary link and of RREPLAY frames. */
+static int mmOwnWrite(void) {
+    if (!server.active_replica || !server.multi_master || server.rreplay_exec_depth > 0) return 0;
+    return server.current_client == NULL || !server.current_client->flag.primary;
+}
+
 int checkAlreadyExpired(mstime_t when) {
     /* EXPIRE with negative TTL, or EXPIREAT with a timestamp into the past
      * should never be executed as a DEL when load the AOF or in the context
@@ -680,7 +687,7 @@ int checkAlreadyExpired(mstime_t when) {
      * If the server is receiving the key from a slot migration, we will accept
      * expired keys and wait for the source to propagate deletion. */
     if (server.current_client && server.current_client->slot_migration_job) return 0;
-    return (when <= commandTimeSnapshot() && !server.loading && !server.primary_host && !server.import_mode);
+    return (when <= commandTimeSnapshot() && !server.loading && (!server.primary_host || mmOwnWrite()) && !server.import_mode);
 }
 
 /* Parse additional flags of expire commands up to the specify max_index.

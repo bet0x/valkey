@@ -235,7 +235,7 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
     }
 }
 
-set ::mmc_mesh_skip {{hpexpireat h:1 1 FIELDS 1 f4} {hexpireat h:1 1 FIELDS 1 f5} {xadd x:2 MAXLEN 0 * f v}}
+set ::mmc_mesh_skip {{xadd x:2 MAXLEN 0 * f v}}
 
 proc mmc_digest_state {r id} {
     foreach line [split [$r info multimaster] "\r\n"] {

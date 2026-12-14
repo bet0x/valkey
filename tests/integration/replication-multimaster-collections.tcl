@@ -623,3 +623,81 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
     }
 }
 }
+
+start_server {tags {"repl external:skip"} overrides {save {}}} {
+start_server {overrides {save {}}} {
+    set A [srv -1 client]
+    set A_host [srv -1 host]
+    set A_port [srv -1 port]
+    set B [srv 0 client]
+    set B_host [srv 0 host]
+    set B_port [srv 0 port]
+    foreach n [list $A $B] {
+        $n config set active-replica yes
+        $n config set multi-master yes
+        $n config set replica-read-only no
+        $n config set repl-diskless-sync-delay 0
+        $n select 9
+    }
+    $A replicaof add $B_host $B_port
+    $B replicaof add $A_host $A_port
+    wait_for_condition 100 100 {
+        [status $A master_link_status] eq {up} && [status $B master_link_status] eq {up}
+    } else {
+        fail "the mesh did not come up"
+    }
+
+    test {MM hash field TTL in the past: the field goes on all nodes} {
+        $A hset c:past f1 1 f2 2 f3 3 f4 4 f5 5 keep k
+        $A hexpire c:past 1000 FIELDS 1 f1
+        wait_for_condition 100 50 {
+            [$B hlen c:past] == 6
+        } else {
+            fail "the hash did not replicate"
+        }
+        assert_equal {2} [$A hpexpireat c:past 1 FIELDS 1 f1]
+        assert_equal {2} [$A hexpireat c:past 1 FIELDS 1 f2]
+        assert_equal {2} [$A hpexpire c:past 0 FIELDS 1 f3]
+        assert_equal {4} [$A hgetex c:past PXAT 1 FIELDS 1 f4]
+        assert_equal {-2 -2} [$A hpexpireat c:past 1 FIELDS 2 nosuch f1]
+        $A set c:pastk v
+        assert_equal 1 [$A expire c:pastk -1]
+        assert_equal 0 [$A exists c:pastk]
+        assert_equal OK [$A set c:pastk2 v PXAT 1]
+        assert_equal 0 [$A exists c:pastk2]
+        $A hset c:past after a
+        wait_for_condition 100 50 {
+            [$B hexists c:past after] == 1
+        } else {
+            fail "the last write did not replicate"
+        }
+        assert_equal {f5 5 keep k after a} [$B hgetall c:past]
+        assert_equal 0 [$B exists c:pastk]
+        assert_equal 0 [$B exists c:pastk2]
+        assert_equal [$A hgetall c:past] [$B hgetall c:past]
+    }
+
+    test {MM: a local delete of a primary in a mesh does not send SELECT back and forth} {
+        $A select 5
+        $A hset c:loop f1 1 f2 2
+        $A hpexpire c:loop 20 FIELDS 1 f1
+        $A select 9
+        $A set c:loop:k v
+        $A pexpire c:loop:k 20
+        wait_for_condition 100 50 {
+            [status $A expired_fields] >= 1 && [status $A expired_keys] >= 1 && [$B exists c:loop:k] == 0
+        } else {
+            fail "the field and the key did not expire"
+        }
+        after 500
+        set offA [status $A master_repl_offset]
+        set offB [status $B master_repl_offset]
+        after 1000
+        assert_lessthan [expr {[status $A master_repl_offset] - $offA}] 2000
+        assert_lessthan [expr {[status $B master_repl_offset] - $offB}] 2000
+        $B select 5
+        assert_equal {f2 2} [$B hgetall c:loop]
+        $B select 9
+    }
+}
+}
