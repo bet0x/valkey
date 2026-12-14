@@ -18,7 +18,9 @@ Implemented behavior in this branch includes:
    sorted sets and streams (`mm-divergence-confirm-time`, `mm-divergence-repair`). A key or a hash field with a TTL is
    not in the content digest: each node expires it at its own time. The digest does not have the values of strings or
    of list elements. `DEBUG MM-DIGEST-CHECK` (with `enable-debug-command`) computes the digest again from the data and
-   compares it with the kept digest.
+   compares it with the kept digest. Each node removes old tombstones in its own order, so a difference is a divergence
+   only when the GC of both nodes has no work (`mvcc_gc_busy:0`). The GC scans the clock tables on each `hz` tick in a
+   time limit (5% of the tick), so a full scan of a large table takes seconds.
 7. A clock skew check: each node measures the clocks of its peers (`mm_clock_skew_us`).
    With `mm-max-clock-skew`, a node whose clock is far from the median clock refuses its own writes (`-MMCLOCKSKEW`).
    LWW needs NTP on all nodes.
@@ -231,6 +233,8 @@ Other fields (among others):
 - `master_<n>:host=...,port=...,state=...`: one line for each upstream
 - `mvcc_clock`, `mvcc_clock_ahead_frames`
 - `mm_mesh_closed`, `mm_digest`, `mm_divergence_detected`
+- `mvcc_gc_progress_clock`, `mvcc_gc_busy`, `mvcc_gc_key_clock_scans`: the GC cutoff by progress, 1 while the GC has
+  tombstones to remove, and the number of full scans of the key clock table
 
 Role output:
 

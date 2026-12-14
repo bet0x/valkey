@@ -1697,6 +1697,7 @@ long long serverCron(struct aeEventLoop *eventLoop, long long id, void *clientDa
 
     /* Handle background operations on databases. */
     databasesCron();
+    replicationMVCCGcCron();
 
     /* Start a scheduled AOF rewrite if this was requested by the user while
      * a BGSAVE was in progress. We don't start the rewrite if there is an
@@ -6822,6 +6823,8 @@ static sds genMultiMasterInfoString(sds info) {
             "mm_functions_deletes:%lu\r\n", mm_func_deletes,
             "mm_functions_digest:%016llx\r\n", mm_func_digest,
             "mvcc_gc_progress_clock:%llu\r\n", (unsigned long long)server.mvcc_gc_progress_clock,
+            "mvcc_gc_busy:%d\r\n", mvccGcBusy(),
+            "mvcc_gc_key_clock_scans:%llu\r\n", mvccGcKeyClockScans(),
             "rreplay_relay_skipped:%llu\r\n", server.rreplay_relay_skipped,
             "rreplay_relay_tree_skipped:%llu\r\n", server.rreplay_relay_tree_skipped,
             "rreplay_progress_dropped:%llu\r\n", server.rreplay_progress_dropped,

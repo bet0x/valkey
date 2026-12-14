@@ -2138,6 +2138,7 @@ typedef struct mmOriginProgress {
     int peer_repair;
     uint64_t peer_gc_clock;
     int peer_gc_known;
+    int peer_gc_busy;
     unsigned long long peer_waiting;
     time_t differ_since;
     uint64_t differ_applied;
@@ -2492,7 +2493,9 @@ static int mmDigestAsksRepair(sds origin, const mmOriginProgress *p) {
 
 /* Compare the digest of an origin with the digest of this node, only at the same progress: both nodes processed the
  * same frames, so the digests must be equal. A difference is a divergence only if it stays mm-divergence-confirm-time
- * seconds at the same progress: frames that arrive out of order, expires and GC make short differences.
+ * seconds at the same progress while the GC of this node and of the origin has no work (mvccGcBusy()): frames that
+ * arrive out of order and expires make short differences, and each node removes tombstones in its own order and at
+ * its own speed, so the digests are different until both GCs end.
  * The repair is a full sync with merge in the two directions: this node queues a sync from the origin (if the origin is
  * an upstream of this node), and the origin queues a sync from this node. Each side can have the newer value of a key.
  * Return 1 if this node asks the origin for a repair sync (one time for each divergence). */
@@ -2510,7 +2513,7 @@ static int mmDigestCompare(sds origin, mmOriginProgress *p, uint64_t applied, ui
         p->repair_asked = 0;
         return 0;
     }
-    if (p->differ_since == 0 || p->differ_applied != applied) {
+    if (p->differ_since == 0 || p->differ_applied != applied || p->peer_gc_busy || mvccGcBusy()) {
         p->differ_since = server.unixtime;
         p->differ_applied = applied;
         if (p->digest_state != MM_DIGEST_DIVERGED) p->digest_state = MM_DIGEST_DIFFER;
@@ -2535,9 +2538,25 @@ static int mmDigestCompare(sds origin, mmOriginProgress *p, uint64_t applied, ui
     return 1;
 }
 
-/* Cluster mode: REPLCONF mm-digest c:<progress>:<digest>:<gc-clock>:<repair> (008 C12). progress and digest are the
+#define MM_DIGEST_FLAG_REPAIR 1
+#define MM_DIGEST_FLAG_GC_BUSY 2
+
+/* The flags digit of REPLCONF mm-digest: MM_DIGEST_FLAG_REPAIR if mm-divergence-repair is on at the origin,
+ * MM_DIGEST_FLAG_GC_BUSY if the key clock GC of the origin has work (mvccGcBusy()). */
+static int mmDigestFlags(void) {
+    return (server.mm_divergence_repair ? MM_DIGEST_FLAG_REPAIR : 0) | (mvccGcBusy() ? MM_DIGEST_FLAG_GC_BUSY : 0);
+}
+
+/* Parse the flags digit at the end of a REPLCONF mm-digest value. Return the flags, or -1 if the value is not valid. */
+static int mmDigestFlagsParse(const char *s) {
+    if (s[0] < '0' || s[0] > '3' || s[1] != '\0') return -1;
+    return s[0] - '0';
+}
+
+/* Cluster mode: REPLCONF mm-digest c:<progress>:<digest>:<gc-clock>:<flags> (008 C12). progress and digest are the
  * values of mmClusterLinkCheck() for the link, in hexadecimal, or "-" if the origin cannot compute them. gc-clock is the
  * GC progress clock of the origin: the owners of a slot remove a key clock only below the lowest clock of all owners.
+ * flags is the flags digit of mmDigestFlags().
  * This node compares the digests only when it computes the same progress value for the link (same common slots, same
  * frames processed). A value in the format outside cluster mode is ignored. */
 static int mmDigestHeartbeatCluster(client *c, sds value) {
@@ -2559,13 +2578,16 @@ static int mmDigestHeartbeatCluster(client *c, sds value) {
     }
     if (*end != ':' || !isdigit((unsigned char)end[1])) return -1;
     unsigned long long gc_clock = strtoull(end + 1, &end, 10);
-    if (*end != ':' || (end[1] != '0' && end[1] != '1') || end[2] != '\0' || errno != 0) return -1;
+    if (*end != ':' || errno != 0) return -1;
+    int flags = mmDigestFlagsParse(end + 1);
+    if (flags < 0) return -1;
 
     sds origin = c->repl_data->replica_uuid;
     mmOriginProgress *p = mmOriginProgressLookup(origin, 1);
     p->peer_gc_clock = gc_clock;
     p->peer_gc_known = 1;
-    p->peer_repair = end[1] == '1';
+    p->peer_repair = (flags & MM_DIGEST_FLAG_REPAIR) != 0;
+    p->peer_gc_busy = (flags & MM_DIGEST_FLAG_GC_BUSY) != 0;
     uint64_t progress = 0, digest = 0;
     valkeyUpstreamRuntime *runtime = mmUpstreamRuntimeOfOrigin(origin);
     unsigned char own[CLUSTER_SLOTS / 8];
@@ -2585,10 +2607,10 @@ static uint64_t mmNodeDigest(void) {
     return server.mvcc_digest ^ mmContentDigest();
 }
 
-/* REPLCONF mm-digest <applied>:<digest>:<repair> on the forward link of an origin, after mm-clock:
+/* REPLCONF mm-digest <applied>:<digest>:<flags> on the forward link of an origin, after mm-clock:
  * - applied: mmAppliedDigest() of the origin, in hexadecimal
  * - digest: the MM digest of the origin (mmNodeDigest()), in hexadecimal
- * - repair: 1 if mm-divergence-repair is on at the origin
+ * - flags: the flags digit of mmDigestFlags()
  * In cluster mode the format is the format of mmDigestHeartbeatCluster().
  * Return 1 if the origin must do a repair sync from this node, 0 if not, -1 if the value is not valid. */
 static int mmDigestHeartbeat(client *c, sds value) {
@@ -2599,13 +2621,16 @@ static int mmDigestHeartbeat(client *c, sds value) {
     unsigned long long applied = strtoull(value, &end, 16);
     if (*end != ':' || !isxdigit((unsigned char)end[1])) return -1;
     unsigned long long digest = strtoull(end + 1, &end, 16);
-    if (*end != ':' || (end[1] != '0' && end[1] != '1') || end[2] != '\0' || errno != 0) return -1;
+    if (*end != ':' || errno != 0) return -1;
+    int flags = mmDigestFlagsParse(end + 1);
+    if (flags < 0) return -1;
 
     sds origin = c->repl_data->replica_uuid;
     mmOriginProgress *p = mmOriginProgressLookup(origin, 1);
     p->peer_applied = applied;
     p->peer_digest = digest;
-    p->peer_repair = end[1] == '1';
+    p->peer_repair = (flags & MM_DIGEST_FLAG_REPAIR) != 0;
+    p->peer_gc_busy = (flags & MM_DIGEST_FLAG_GC_BUSY) != 0;
     return mmDigestCompare(origin, p, mmAppliedDigest(), mmNodeDigest());
 }
 
@@ -3638,10 +3663,10 @@ static void upstreamRuntimeSendClockHeartbeats(void) {
             if (mmClusterLinkCheck(runtime, own, &progress, &sdigest))
                 cvalue_len = snprintf(cvalue, sizeof(cvalue), "c:%016llx:%016llx:%llu:%d", (unsigned long long)progress,
                                       (unsigned long long)sdigest, (unsigned long long)server.mvcc_gc_progress_clock,
-                                      server.mm_divergence_repair ? 1 : 0);
+                                      mmDigestFlags());
             else
                 cvalue_len = snprintf(cvalue, sizeof(cvalue), "c:-:-:%llu:%d", (unsigned long long)server.mvcc_gc_progress_clock,
-                                      server.mm_divergence_repair ? 1 : 0);
+                                      mmDigestFlags());
             const char *cargv[] = {"REPLCONF", "mm-digest", cvalue};
             size_t clens[] = {8, 9, (size_t)cvalue_len};
             queueUpstreamForwardCommand(runtime->link_client, 3, cargv, clens);
@@ -3649,7 +3674,7 @@ static void upstreamRuntimeSendClockHeartbeats(void) {
         }
         if (digest_len < 0) {
             digest_len = snprintf(digest, sizeof(digest), "%016llx:%016llx:%d", (unsigned long long)mmAppliedDigest(),
-                                  (unsigned long long)mmNodeDigest(), server.mm_divergence_repair ? 1 : 0);
+                                  (unsigned long long)mmNodeDigest(), mmDigestFlags());
         }
         const char *dargv[] = {"REPLCONF", "mm-digest", digest};
         size_t dlens[] = {8, 9, (size_t)digest_len};
@@ -3964,12 +3989,12 @@ sds replicationMMOriginProgressInfo(sds info) {
     while ((de = dictNext(di)) != NULL) {
         mmOriginProgress *p = dictGetVal(de);
         info = sdscatprintf(info,
-                            "mm_origin_%d:id=%s,direct=%d,heartbeat=%d,gap=%d,boot=%llu,replay_id=%llu,clock=%llu,cover=%llu,max_clock=%llu,peer_min=%llu,peer_members=%llx,peer_closed=%d,age=%lld,digest=%s,gc_cutoff=%llu,waiting=%llu\r\n",
+                            "mm_origin_%d:id=%s,direct=%d,heartbeat=%d,gap=%d,boot=%llu,replay_id=%llu,clock=%llu,cover=%llu,max_clock=%llu,peer_min=%llu,peer_members=%llx,peer_closed=%d,age=%lld,digest=%s,gc_cutoff=%llu,gc_busy=%d,waiting=%llu\r\n",
                             n++, (char *)dictGetKey(de), p->direct, p->heartbeat, p->gap, p->boot, p->replay_id, (unsigned long long)p->clock,
                             (unsigned long long)p->cover, (unsigned long long)p->max_clock,
                             (unsigned long long)p->peer_min, (unsigned long long)p->peer_members, p->peer_closed,
                             (long long)(server.unixtime - p->updated), mmDigestStateName(p->digest_state),
-                            (unsigned long long)(p->peer_gc_known ? p->peer_gc_clock : 0), p->peer_waiting);
+                            (unsigned long long)(p->peer_gc_known ? p->peer_gc_clock : 0), p->peer_gc_busy, p->peer_waiting);
     }
     dictReleaseIterator(di);
     return info;
@@ -5340,7 +5365,40 @@ typedef struct mvccGcScan {
     list *victims;
     uint64_t age_cutoff;
     const uint64_t *slot_cutoffs;
+    int count_only;
+    unsigned long long found;
 } mvccGcScan;
+
+/* The time limit of the GC scans on each call of replicationMVCCGcCron(), in percent of the period of serverCron(). */
+#define MVCC_GC_CYCLE_TIME_PERC 5
+
+/* The state of the incremental GC. replicationMVCCTombstoneCron() sets the cutoffs each second.
+ * replicationMVCCGcCron() scans the tables on each call of serverCron(), in the time limit.
+ * clock_found: the tombstones that the current scan of the key clocks found (removed, or counted during a pause).
+ * clock_last_found: the last full scan of the key clocks found tombstones. */
+static struct {
+    int active;
+    uint64_t cutoff;
+    uint64_t age_cutoff;
+    const uint64_t *slot_cutoffs;
+    unsigned long clock_cursor;
+    unsigned long elems_cursor;
+    unsigned long long clock_found;
+    int clock_last_found;
+    unsigned long long clock_scans;
+} mvcc_gc;
+
+/* Return 1 if the key clock GC has work: the current or the last full scan found tombstones that it removes, or that
+ * it cannot remove during a pause. The digest of the node then changes without new frames, and a peer that processed
+ * the same frames can have a different digest for some time (mmDigestCompare()). */
+int mvccGcBusy(void) {
+    return mvcc_gc.clock_found > 0 || mvcc_gc.clock_last_found;
+}
+
+/* The number of full scans of the key clock table by the GC. */
+unsigned long long mvccGcKeyClockScans(void) {
+    return mvcc_gc.clock_scans;
+}
 
 static int mvccComposedKeyExists(sds mvcc_key) {
     if (sdslen(mvcc_key) < sizeof(uint64_t)) return 0;
@@ -5364,7 +5422,9 @@ static void mvccGcKeyClockScan(void *privdata, void *entry) {
         cutoff = gc->slot_cutoffs[mvccComposedKeySlot(mvcc_key)];
         if (gc->age_cutoff > cutoff) cutoff = gc->age_cutoff;
     }
-    if (clockp && *clockp < cutoff && !mvccComposedKeyExists(mvcc_key)) listAddNodeTail(gc->victims, sdsdup(mvcc_key));
+    if (clockp == NULL || *clockp >= cutoff || mvccComposedKeyExists(mvcc_key)) return;
+    gc->found++;
+    if (!gc->count_only) listAddNodeTail(gc->victims, sdsdup(mvcc_key));
 }
 
 static void mvccGcKeyElemsScan(void *privdata, void *entry) {
@@ -5389,19 +5449,17 @@ static void mvccGcKeyElemsScan(void *privdata, void *entry) {
     dictReleaseIterator(di);
 }
 
-static unsigned long mvccGcScanStep(dict *d,
-                                    unsigned long cursor,
-                                    hashtableScanFunction fn,
-                                    uint64_t cutoff,
-                                    uint64_t age_cutoff,
-                                    const uint64_t *slot_cutoffs,
-                                    dict *also1,
-                                    dict *also2) {
-    mvccGcScan gc = {cutoff, listCreate(), age_cutoff, slot_cutoffs};
-    for (int i = 0; i < 100; i++) {
+/* Scan the table d from cursor until the end of the table or the deadline (ustime()), then remove the victims (not if
+ * gc->count_only). Return the next cursor, 0 at the end of a full scan. */
+static unsigned long mvccGcScanStep(dict *d, unsigned long cursor, hashtableScanFunction fn, mvccGcScan *scan, long long deadline, dict *also1, dict *also2) {
+    mvccGcScan gc = *scan;
+    gc.victims = listCreate();
+    gc.found = 0;
+    for (unsigned long i = 1;; i++) {
         cursor = hashtableScan(d, cursor, fn, &gc);
-        if (cursor == 0) break;
+        if (cursor == 0 || ((i & 15) == 0 && ustime() >= deadline)) break;
     }
+    scan->found = gc.found;
     listIter li;
     listNode *ln;
     listRewind(gc.victims, &li);
@@ -5419,7 +5477,50 @@ static unsigned long mvccGcScanStep(dict *d,
     return cursor;
 }
 
-/* Remove old MVCC state, a part on each call:
+/* One step of the scan of the key clocks, and the busy state of mvccGcBusy(). */
+static void mvccGcKeyClockStep(int count_only, long long deadline) {
+    mvccGcScan scan = {mvcc_gc.cutoff, NULL, mvcc_gc.age_cutoff, mvcc_gc.slot_cutoffs, count_only, 0};
+    mvcc_gc.clock_cursor = mvccGcScanStep(server.mvcc_key_clock, mvcc_gc.clock_cursor, mvccGcKeyClockScan, &scan, deadline,
+                                          server.mvcc_key_tie_break, server.mvcc_key_elems);
+    mvcc_gc.clock_found += scan.found;
+    if (mvcc_gc.clock_cursor != 0) return;
+    mvcc_gc.clock_last_found = mvcc_gc.clock_found > 0;
+    mvcc_gc.clock_found = 0;
+    mvcc_gc.clock_scans++;
+}
+
+/* Clear the GC state: multi-master is off, or no cutoff is known. */
+static void mvccGcReset(void) {
+    mvcc_gc.active = 0;
+    mvcc_gc.clock_cursor = 0;
+    mvcc_gc.elems_cursor = 0;
+    mvcc_gc.clock_found = 0;
+    mvcc_gc.clock_last_found = 0;
+}
+
+/* Scan the MVCC tables with the cutoffs of replicationMVCCTombstoneCron(), on each call of serverCron(), in a time limit
+ * of MVCC_GC_CYCLE_TIME_PERC percent of its period, one third for each table (key clocks, element clocks, list state).
+ * A full scan of a large table so takes some seconds, not hours. During a pause (DEBUG MM-GC-PAUSE, a pause of the
+ * replication in cluster mode) only the key clocks are scanned, and their tombstones are only counted: mvccGcBusy()
+ * stays 1 while the pause keeps tombstones that a peer can remove. */
+void replicationMVCCGcCron(void) {
+    if (!mvcc_gc.active || !server.active_replica || !server.multi_master) return;
+    long long budget = (long long)MVCC_GC_CYCLE_TIME_PERC * 1000000 / server.hz / 100 / 3;
+    if (budget < 1) budget = 1;
+    int count_only = server.debug_mm_gc_pause || (server.cluster_enabled && isPausedActions(PAUSE_ACTION_REPLICA));
+    if (server.mvcc_key_clock) mvccGcKeyClockStep(count_only, ustime() + budget);
+    if (count_only) return;
+    if (server.mvcc_key_elems) {
+        mvccGcScan scan = {mvcc_gc.cutoff, NULL, 0, NULL, 0, 0};
+        mvcc_gc.elems_cursor = mvccGcScanStep(server.mvcc_key_elems, mvcc_gc.elems_cursor, mvccGcKeyElemsScan, &scan,
+                                              ustime() + budget, NULL, NULL);
+    }
+    if (mmListGc(mvcc_gc.cutoff, ustime() + budget)) mvccListGcFeedReplicas(mvcc_gc.cutoff);
+    mvccGcFeedReplicas();
+    replicationMMSlotExportFeed();
+}
+
+/* Set the cutoffs of the MVCC GC each second (replicationMVCCGcCron() removes the old state):
  * - the clock of a key that does not exist (the tombstone of a DEL or an expire)
  * - the element entry of a key with an older key clock: each frame that can arrive is newer than all its clocks
  * - the element clocks of a key: the reset clock gets the newest removed clock, so older element writes are still rejected
@@ -5435,10 +5536,10 @@ static unsigned long mvccGcScanStep(dict *d,
 void replicationMVCCTombstoneCron(void) {
     if (!server.active_replica || !server.multi_master) {
         server.mvcc_gc_progress_clock = 0;
+        mvccGcReset();
         return;
     }
     mvccSlotStateCron();
-    static unsigned long clock_cursor = 0, elems_cursor = 0;
     long long now = ustime();
     uint64_t cutoff = 0;
     if (server.mvcc_tombstone_max_age > 0 && server.mvcc_tombstone_max_age < now / 1000000)
@@ -5448,16 +5549,16 @@ void replicationMVCCTombstoneCron(void) {
     mm_cover.safe = server.cluster_enabled ? 0 : mmCoverSafeClock();
     if (mm_cover.safe > server.mvcc_gc_progress_clock) server.mvcc_gc_progress_clock = mm_cover.safe;
     if (server.mvcc_gc_progress_clock > cutoff) cutoff = server.mvcc_gc_progress_clock;
-    if (cutoff == 0) return;
+    if (cutoff == 0) {
+        mvccGcReset();
+        return;
+    }
+    mvcc_gc.active = 1;
+    mvcc_gc.cutoff = cutoff;
+    mvcc_gc.age_cutoff = age_cutoff;
+    mvcc_gc.slot_cutoffs = mmClusterActive() ? mmClusterSlotGcCutoffs() : NULL;
     if (server.debug_mm_gc_pause || (server.cluster_enabled && isPausedActions(PAUSE_ACTION_REPLICA))) return;
     mmFuncGc(cutoff);
-    if (server.mvcc_key_clock)
-        clock_cursor = mvccGcScanStep(server.mvcc_key_clock, clock_cursor, mvccGcKeyClockScan, cutoff, age_cutoff,
-                                      mmClusterActive() ? mmClusterSlotGcCutoffs() : NULL, server.mvcc_key_tie_break, server.mvcc_key_elems);
-    if (server.mvcc_key_elems)
-        elems_cursor = mvccGcScanStep(server.mvcc_key_elems, elems_cursor, mvccGcKeyElemsScan, cutoff, 0, NULL, NULL, NULL);
-    if (mmListGc(cutoff)) mvccListGcFeedReplicas(cutoff);
-    mvccGcFeedReplicas();
     replicationMMSlotExportFeed();
 }
 

@@ -3684,15 +3684,16 @@ static void mmlGcDropVictims(mmlGcCtx *gc) {
 }
 
 /* Remove list state that no frame can use: tombstones, set clocks and pending sets older than the cutoff, and the
- * state of a missing key with an older base clock and nothing else. A part of the states on each call.
+ * state of a missing key with an older base clock and nothing else. A part of the states on each call: the scan stops
+ * at the end of the table or at the deadline (ustime()).
  * Return 1 at the end of a full scan that removed state: the replicas then do the same (mmListGcAll()). */
-int mmListGc(uint64_t cutoff) {
+int mmListGc(uint64_t cutoff, long long deadline) {
     if (mml.states == NULL || cutoff == 0 || dictSize(mml.states) == 0) return 0;
     unsigned long long removed = mml.gc_removed;
     mmlGcCtx gc = {cutoff, listCreate()};
-    for (int i = 0; i < 100; i++) {
+    for (unsigned long i = 1;; i++) {
         mml.gc_cursor = hashtableScan(mml.states, mml.gc_cursor, mmlGcScan, &gc);
-        if (mml.gc_cursor == 0) break;
+        if (mml.gc_cursor == 0 || ((i & 15) == 0 && ustime() >= deadline)) break;
     }
     mmlGcDropVictims(&gc);
     if (mml.gc_removed != removed) mml.gc_cycle_removed = 1;

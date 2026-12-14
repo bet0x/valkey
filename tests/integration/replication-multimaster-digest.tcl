@@ -195,3 +195,185 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         assert_error {*valid only on a multi-master peer link*} {r replconf mm-digest 0:0:0}
     }
 }
+
+# The GC of the key clocks: its speed, and the convergence check while it has work (mvcc_gc_busy). Each node removes
+# tombstones in its own order and at its own time, so the digests of two nodes that processed the same frames are
+# different until the GC of both nodes ends. A test origin sends no heartbeat and stops the progress clock: then the
+# age of a tombstone (mvcc-tombstone-max-age) is the cutoff.
+proc mm_gc_tombstones {r prefix count} {
+    set rd [valkey_deferring_client -1]
+    for {set i 0} {$i < $count} {incr i} {
+        $rd set $prefix:$i $i
+        $rd del $prefix:$i
+    }
+    for {set i 0} {$i < 2 * $count} {incr i} { $rd read }
+    $rd close
+}
+
+# count hashes with an element clock, and count list states of deleted lists.
+proc mm_gc_elems_and_lists {r count} {
+    set rd [valkey_deferring_client -1]
+    for {set i 0} {$i < $count} {incr i} {
+        $rd hset gce:$i f $i
+        $rd rpush gcl:$i a
+        $rd del gcl:$i
+    }
+    for {set i 0} {$i < 3 * $count} {incr i} { $rd read }
+    $rd close
+}
+
+proc mm_origin_field {r id field} {
+    foreach line [split [$r info multimaster] "\r\n"] {
+        if {[regexp "^mm_origin_\[0-9\]+:id=$id,.*,$field=(\[^,\]+)" $line -> value]} {return $value}
+    }
+    return {}
+}
+
+start_server {tags {"repl external:skip"} overrides {save {}}} {
+start_server {overrides {save {}}} {
+    set nodeA [srv -1 client]
+    set nodeB [srv 0 client]
+    foreach n [list $nodeA $nodeB] {
+        $n config set active-replica yes
+        $n config set multi-master yes
+        $n config set replica-read-only no
+        $n config set repl-diskless-sync-delay 0
+        $n config set mm-divergence-confirm-time 1
+    }
+    set idA [status $nodeA mm_origin_id]
+    set idB [status $nodeB mm_origin_id]
+    $nodeA replicaof add [srv 0 host] [srv 0 port]
+    $nodeB replicaof add [srv -1 host] [srv -1 port]
+    wait_for_condition 100 100 {
+        [status $nodeA master_link_status] eq {up} && [status $nodeB master_link_status] eq {up}
+    } else {
+        fail "the 2-node mesh did not connect"
+    }
+
+    test {MM GC: no divergence while the GC of one node removes tombstones and the GC of the other node is paused} {
+        $nodeA debug mm-gc-pause 1
+        $nodeB debug mm-gc-pause 1
+        mm_gc_tombstones $nodeA gc2 10000
+        wait_for_condition 100 100 {
+            [mm_digests_match $nodeA $nodeB $idA $idB] && [s -1 mvcc_key_clock_entries] == 10000 && [s 0 mvcc_key_clock_entries] == 10000
+        } else {
+            fail "the nodes did not converge before the GC"
+        }
+        $nodeA debug mm-gc-pause 0
+        wait_for_condition 50 100 {
+            [s -1 mvcc_key_clock_entries] == 0
+        } else {
+            fail "the GC of A did not run"
+        }
+        after 3000
+        assert_equal 10000 [s 0 mvcc_key_clock_entries]
+        assert_equal 1 [s 0 mvcc_gc_busy]
+        assert_equal 0 [s -1 mvcc_gc_busy]
+        assert_equal 1 [mm_origin_field $nodeA $idB gc_busy]
+        assert_equal 0 [mm_origin_field $nodeB $idA gc_busy]
+        assert_equal differ [mm_digest_state $nodeA $idB]
+        assert_equal 0 [s -1 mm_divergence_detected]
+        assert_equal 0 [s 0 mm_divergence_detected]
+        $nodeB debug mm-gc-pause 0
+        wait_for_condition 50 100 {
+            [s 0 mvcc_key_clock_entries] == 0 && [mm_digests_match $nodeA $nodeB $idA $idB] &&
+            [s -1 mvcc_gc_busy] == 0 && [s 0 mvcc_gc_busy] == 0
+        } else {
+            fail "the nodes did not converge after the GC of B"
+        }
+        assert_equal 0 [s -1 mm_divergence_detected]
+        assert_equal 0 [s 0 mm_divergence_detected]
+    }
+
+    test {MM GC: a full scan of large tables takes seconds, not minutes} {
+        $nodeA debug mm-gc-pause 1
+        $nodeB debug mm-gc-pause 1
+        mm_gc_tombstones $nodeA gc1 50000
+        mm_gc_elems_and_lists $nodeA 30000
+        $nodeA set gc:live 1
+        wait_for_condition 100 100 {
+            [mm_digests_match $nodeA $nodeB $idA $idB] && [s -1 mvcc_key_clock_entries] == 110001 && [s 0 mvcc_key_clock_entries] == 110001
+        } else {
+            fail "the nodes did not converge before the GC"
+        }
+        assert_morethan [s -1 mvcc_key_elems_entries] 29999
+        assert_morethan [s -1 mm_list_keys] 29999
+        set scans [s -1 mvcc_gc_key_clock_scans]
+        $nodeA debug mm-gc-pause 0
+        $nodeB debug mm-gc-pause 0
+        wait_for_condition 50 100 {
+            [s -1 mvcc_key_clock_entries] == 30001 && [s 0 mvcc_key_clock_entries] == 30001 &&
+            [s -1 mvcc_key_elems_entries] == 0 && [s 0 mvcc_key_elems_entries] == 0 &&
+            [s -1 mm_list_keys] == 0 && [s 0 mm_list_keys] == 0
+        } else {
+            fail "the GC did not remove the old state in 5 seconds: clocks [s -1 mvcc_key_clock_entries] [s 0 mvcc_key_clock_entries], elems [s -1 mvcc_key_elems_entries] [s 0 mvcc_key_elems_entries], lists [s -1 mm_list_keys] [s 0 mm_list_keys]"
+        }
+        assert_morethan [s -1 mvcc_gc_key_clock_scans] $scans
+        wait_for_condition 50 100 {
+            [mm_digests_match $nodeA $nodeB $idA $idB] && [s -1 mvcc_gc_busy] == 0 && [s 0 mvcc_gc_busy] == 0
+        } else {
+            fail "the digests are different after the GC"
+        }
+        assert_equal 0 [s -1 mm_divergence_detected]
+        assert_equal 0 [s 0 mm_divergence_detected]
+    }
+
+    test {MM GC: a divergence is found when the GC ends} {
+        foreach n [list $nodeA $nodeB] {
+            $n config set mvcc-tombstone-max-age 1
+            $n debug mm-gc-pause 1
+        }
+        mm_gc_tombstones $nodeA gc3 10000
+        wait_for_condition 100 100 {
+            [mm_digests_match $nodeA $nodeB $idA $idB] && [s -1 mvcc_key_clock_entries] == 40001
+        } else {
+            fail "the nodes did not converge before the GC"
+        }
+        wait_for_condition 100 100 {
+            [s -1 mvcc_gc_busy] == 1 && [s 0 mvcc_gc_busy] == 1
+        } else {
+            fail "the paused GC does not count the tombstones"
+        }
+        set origin 5555555555555555555555555555555555555555
+        set now [clock microseconds]
+        foreach n [list $nodeA $nodeB] {$n config set multi-master-no-forward yes}
+        set peerA [valkey_client -1]
+        set peerB [valkey_client 0]
+        foreach p [list $peerA $peerB] {
+            assert_equal OK [$p replconf capa rreplay-peer]
+        }
+        $peerA rreplay $origin 9 1 $now SET mm:gcdiv x
+        $peerB rreplay $origin 9 1 [expr {$now + 1}] SET mm:gcdiv y
+        $peerA close
+        $peerB close
+        foreach n [list $nodeA $nodeB] {$n config set multi-master-no-forward no}
+        after 3000
+        assert_equal 0 [s -1 mm_divergence_detected]
+        assert_equal 0 [s 0 mm_divergence_detected]
+        $nodeA debug mm-gc-pause 0
+        $nodeB debug mm-gc-pause 0
+        wait_for_condition 100 100 {
+            [mm_digest_state $nodeA $idB] eq {diverged} && [mm_digest_state $nodeB $idA] eq {diverged}
+        } else {
+            fail "no divergence after the GC: A=[mm_digest_state $nodeA $idB] B=[mm_digest_state $nodeB $idA]"
+        }
+        assert_equal 30002 [s -1 mvcc_key_clock_entries]
+        assert_equal 0 [s -1 mvcc_gc_busy]
+        assert_equal 1 [s -1 mm_divergence_detected]
+        assert_equal 1 [s 0 mm_divergence_detected]
+    }
+
+    test {MM GC: the flags of REPLCONF mm-digest} {
+        set peer [valkey_client -1]
+        assert_equal OK [$peer replconf uuid 6666666666666666666666666666666666666666]
+        assert_equal OK [$peer replconf capa rreplay-peer]
+        assert_equal OK [$peer replconf mm-digest 0:0:2]
+        assert_equal 1 [mm_origin_field $nodeA 6666666666666666666666666666666666666666 gc_busy]
+        assert_equal OK [$peer replconf mm-digest 0:0:0]
+        assert_equal 0 [mm_origin_field $nodeA 6666666666666666666666666666666666666666 gc_busy]
+        assert_error {*Invalid REPLCONF mm-digest value*} {$peer replconf mm-digest 0:0:4}
+        assert_error {*Invalid REPLCONF mm-digest value*} {$peer replconf mm-digest 0:0:12}
+        $peer close
+    }
+}
+}

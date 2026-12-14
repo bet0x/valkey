@@ -70,7 +70,7 @@ unsigned long mmListStateCount(void);
 int mmListForEach(int (*fn)(const char *mvcc_key, size_t len, void *privdata), void *privdata);
 int mmListBase(const char *mvcc_key, size_t len, uint64_t *ts, const char **origin);
 
-int mmListGc(uint64_t cutoff);
+int mmListGc(uint64_t cutoff, long long deadline);
 void mmListGcAll(uint64_t cutoff);
 char *mmListInfo(char *info);
 void mmListDigestRecompute(void);
