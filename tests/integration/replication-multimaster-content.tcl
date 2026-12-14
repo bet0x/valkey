@@ -233,6 +233,41 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         assert_equal OK [r debug mm-digest-check]
         mmc_run r {{expire l:1 1000} {rpush l:1 d} {persist l:1} {pexpire l:1 100000} {lpop l:1}}
     }
+
+    test {MM content: each list write keeps the list terms equal to a computation from the data} {
+        r flushall
+        r rpush l:src a b c d e f g h
+        set payload [r dump l:src]
+        r restore l:v 0 $payload
+        mmc_run r {
+            {lset l:v 1 X} {lset l:v 1 Y} {lset l:v 1 b} {lset l:v 2 Z} {lpush l:v p1 p2} {rpush l:v t1 12345}
+            {lset l:v 0 P} {lset l:v -1 999} {linsert l:v BEFORE c mid} {lset l:v 4 M}
+            {lrem l:v 1 mid} {lpop l:v} {rpop l:v} {lmove l:v l:v LEFT RIGHT} {rpoplpush l:v l:w}
+            {lmpop 1 l:v LEFT COUNT 2} {ltrim l:v 1 -2} {lset l:v 0 again} {blpop l:v 0}
+            {lset l:w 0 w0} {lmove l:w l:v RIGHT LEFT} {del l:w}
+        }
+        set big {}
+        for {set i 0} {$i < 300} {incr i} { lappend big $i }
+        r rpush l:big {*}$big
+        set payload [r dump l:big]
+        r del l:big
+        r restore l:big 0 $payload
+        mmc_run r {{lset l:big 150 x} {lset l:big 10 y} {ltrim l:big 5 -5} {lrem l:big 0 x} {lset l:big 0 150} {lpush l:big n} {lset l:big 0 m}}
+    }
+
+    test {MM content: a restart keeps the list terms with changed values} {
+        set before [status r mm_digest]
+        assert_not_equal {} $before
+        r debug reload
+        assert_equal $before [status r mm_digest]
+        assert_equal OK [r debug mm-digest-check]
+        r config set appendonly yes
+        waitForBgrewriteaof r
+        r debug loadaof
+        assert_equal $before [status r mm_digest]
+        assert_equal OK [r debug mm-digest-check]
+        r config set appendonly no
+    }
 }
 
 proc mmc_digest_state {r id} {
@@ -394,6 +429,129 @@ start_server {overrides {save {}}} {
         after 3000
         mmc_wait_state $A $B $idA $idB match
         assert_equal $before [status $A mm_divergence_detected]
+    }
+
+    test {MM content: the nodes of a mesh have the same list terms after list writes} {
+        $A rpush c:lm a b c d e f
+        set payload [$A dump c:lm]
+        $A del c:lm
+        $A restore c:lm 0 $payload
+        foreach cmd {{lset c:lm 1 X} {lpush c:lm p} {lset c:lm 0 P} {linsert c:lm AFTER c ins} {lset c:lm 4 I}
+                     {lrem c:lm 1 d} {rpop c:lm} {lset c:lm 1 b} {ltrim c:lm 0 4} {lmove c:lm c:lm LEFT RIGHT}} {
+            $A {*}$cmd
+        }
+        wait_for_condition 100 100 {
+            [$A lrange c:lm 0 -1] eq [$B lrange c:lm 0 -1] && [status $A mm_digest] eq [status $B mm_digest]
+        } else {
+            fail "the list or the digests differ: A=[$A lrange c:lm 0 -1] B=[$B lrange c:lm 0 -1]"
+        }
+        assert_equal OK [$A debug mm-digest-check]
+        assert_equal OK [$B debug mm-digest-check]
+    }
+
+    # Give the frames of fa to node A and the frames of fb to node B, with the same replay ids. A frame is {ts command}.
+    proc mmc_inject_frames {A B origin fa fb} {
+        foreach n [list $A $B] {$n config set multi-master-no-forward yes}
+        foreach {level frames} [list -1 $fa 0 $fb] {
+            set peer [valkey_client $level]
+            $peer select 9
+            assert_equal OK [$peer replconf capa rreplay-peer]
+            set rid $::mmc_rid
+            foreach f $frames {
+                $peer rreplay $origin 9 [incr rid] {*}$f
+            }
+            $peer close
+        }
+        incr ::mmc_rid [llength $fa]
+        foreach n [list $A $B] {$n config set multi-master-no-forward no}
+    }
+
+    $A rpush c:lsrc a b c d
+    set ::mmc_lpayload [$A dump c:lsrc]
+    $A del c:lsrc
+    set base1 "[expr {(1 << 62) + (1 << 20)}]:b"
+    set base999 "[expr {(1 << 62) + 999 * (1 << 20)}]:b"
+    foreach {kind ins setid other} [list inserted {INS 777 n} "777:%T1%:$origin" {} base {} $base1 {} "base, other values" {} $base1 Y] {
+        test "MM content: a lost LSET of a list element is a divergence ($kind)" {
+            set key c:lv:[string map {{ } _ , {}} $kind]
+            set before [status $A mm_divergence_detected]
+            set ts0 [clock microseconds]
+            set ts1 [expr {$ts0 + 1000}]
+            set ts2 [expr {$ts0 + 2000}]
+            set id [string map [list %T1% $ts1] $setid]
+            set common [list [list $ts0 RESTORE $key 0 $::mmc_lpayload] [list $ts1 LISTOP $key $ts1 $origin $ts0 $origin {*}$ins SET $base1 b]]
+            set fa [linsert $common end [list $ts2 LISTOP $key $ts2 $origin $ts0 $origin SET $id X]]
+            set fb [linsert $common end [list $ts2 LISTOP $key $ts2 $origin $ts0 $origin SET [expr {$other eq {} ? $base999 : $id}] Y]]
+            mmc_inject_frames $A $B $origin $fa $fb
+            assert_not_equal [$A lrange $key 0 -1] [$B lrange $key 0 -1]
+            assert_equal OK [$A debug mm-digest-check]
+            assert_equal OK [$B debug mm-digest-check]
+            mmc_wait_state $A $B $idA $idB diverged
+            assert_equal [status $A mm_applied_digest] [status $B mm_applied_digest]
+            assert_equal [expr {$before + 1}] [status $A mm_divergence_detected]
+        }
+
+        if {$kind ne "inserted"} {
+            $A del $key
+            mmc_wait_state $A $B $idA $idB match
+            continue
+        }
+
+        test "MM content: the repair makes the lists converge ($kind)" {
+            foreach n [list $A $B] {$n config set mm-divergence-repair yes}
+            wait_for_condition 200 100 {
+                [$A lrange $key 0 -1] eq [$B lrange $key 0 -1] && [status $A mm_digest] eq [status $B mm_digest] &&
+                [mmc_digest_state $A $idB] eq {match} && [mmc_digest_state $B $idA] eq {match}
+            } else {
+                fail "no convergence: A=[$A lrange $key 0 -1] B=[$B lrange $key 0 -1]"
+            }
+            foreach n [list $A $B] {
+                $n config set mm-divergence-repair no
+                assert_equal OK [$n debug mm-digest-check]
+            }
+            wait_for_condition 100 100 {
+                [status $A master_link_status] eq {up} && [status $B master_link_status] eq {up}
+            } else {
+                fail "the links did not come back"
+            }
+        }
+    }
+
+    test {MM content: the same list values after other LSET writes are not a divergence} {
+        set before [status $A mm_divergence_detected]
+        set ts0 [clock microseconds]
+        set ts1 [expr {$ts0 + 1000}]
+        set ts2 [expr {$ts0 + 2000}]
+        set ts3 [expr {$ts0 + 3000}]
+        set id "777:$ts1:$origin"
+        set common [list [list $ts0 RESTORE c:ls 0 $::mmc_lpayload] [list $ts1 LISTOP c:ls $ts1 $origin $ts0 $origin INS 777 n]]
+        set fa [concat $common [list [list $ts2 LISTOP c:ls $ts2 $origin $ts0 $origin SET $base1 X SET $id X]]]
+        set fb [concat $common [list [list $ts2 LISTOP c:ls $ts2 $origin $ts0 $origin SET $base1 Y SET $id Y]]]
+        lappend fa [list $ts3 LISTOP c:ls $ts3 $origin $ts0 $origin SET $base1 b SET $id n]
+        lappend fb [list $ts3 LISTOP c:ls $ts3 $origin $ts0 $origin SET $base1 b SET $id n]
+        mmc_inject_frames $A $B $origin $fa $fb
+        assert_equal {n a b c d} [$A lrange c:ls 0 -1]
+        assert_equal {n a b c d} [$B lrange c:ls 0 -1]
+        mmc_wait_state $A $B $idA $idB match
+        after 3000
+        mmc_wait_state $A $B $idA $idB match
+        assert_equal $before [status $A mm_divergence_detected]
+        assert_equal OK [$A debug mm-digest-check]
+    }
+
+    test {MM content: an old DEL after an LSET of a base element keeps the list terms} {
+        set ts0 [clock microseconds]
+        set ts1 [expr {$ts0 + 1000}]
+        set ts2 [expr {$ts0 + 2000}]
+        set ts3 [expr {$ts0 + 3000}]
+        set frames [list [list $ts0 RESTORE c:lr 0 $::mmc_lpayload] [list $ts2 LISTOP c:lr $ts2 $origin $ts0 $origin SET $base1 X] \
+                        [list $ts3 LISTOP c:lr $ts3 $origin $ts0 $origin INS 777 n] [list $ts1 DEL c:lr]]
+        mmc_inject_frames $A $B $origin $frames $frames
+        assert_equal {n} [$A lrange c:lr 0 -1]
+        assert_equal {n} [$B lrange c:lr 0 -1]
+        assert_equal OK [$A debug mm-digest-check]
+        assert_equal OK [$B debug mm-digest-check]
+        mmc_wait_state $A $B $idA $idB match
     }
 }
 }

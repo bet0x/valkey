@@ -28,7 +28,7 @@
 #define MML_DEL_RUN 16
 #define MML_INS_RUN 16
 #define MML_WALK_MAX 512
-#define MML_ENC_VERSION 1
+#define MML_ENC_VERSION 2
 
 typedef struct mmlClock {
     uint64_t ts;
@@ -47,6 +47,7 @@ typedef struct mmlId {
     uint32_t origin;
     uint32_t depth;
     mmlLevel *more;
+    uint64_t vh;
 } mmlId;
 
 typedef struct mmlChunk {
@@ -82,6 +83,8 @@ typedef struct mmListState {
     unsigned long long gen;
     uint64_t dbase;
     uint64_t dexp;
+    dict *bvals;
+    uint64_t dval;
     uint64_t dterm;
     sds mk;
 } mmListState;
@@ -286,6 +289,7 @@ static void mmlIdFromLevels(mmlId *id, const mmlLevel *levels, uint32_t n) {
     id->origin = levels[0].origin;
     id->depth = n - 1;
     id->more = NULL;
+    id->vh = 0;
     if (n > 1) {
         id->more = zmalloc(sizeof(mmlLevel) * (n - 1));
         memcpy(id->more, levels + 1, sizeof(mmlLevel) * (n - 1));
@@ -476,21 +480,23 @@ static void mmlChunkId(const mmListState *st, const mmlChunk *ch, uint32_t off, 
         out->origin = st->base.origin;
         out->depth = 0;
         out->more = NULL;
+        out->vh = 0;
     } else {
         *out = ch->ids[off];
     }
 }
 
 /* The content digest of a list state: a term of the key in the digest of the node (replicationMMDigestToggle()), so
- * that two nodes that processed the same frames but have other elements in a list see a divergence. Element values are
- * not in it.
- * - dexp: XOR of mmlIdHash() of each element without a base ID.
+ * that two nodes that processed the same frames but have other elements in a list see a divergence.
+ * - dexp: XOR of mmlExpHash() of each element without a base ID: its ID and the hash of its value (vh).
  * - dbase: XOR of mmlBaseF(i) ^ mmlBaseF(i + 1) of each base ID i in the list. A run of base IDs [a, b) gives
  *   mmlBaseF(a) ^ mmlBaseF(b), so a list with only the base IDs [0, len) gives mmlBaseF(0) ^ mmlBaseF(len) in O(1).
- * A list with only the base IDs [0, len) has the term 0, as a list without a state (a node makes the state at the first
+ * - dval: XOR of the entries of bvals: for each base ID i with a value that LSET changed, mmlBaseValF(i, value) ^
+ *   mmlBaseValF(i, value of the write of the full key). All nodes with the same base clock have the same base values.
+ * A list with only the base IDs [0, len) and the values of the write of the full key has the term 0, as a list without a state (a node makes the state at the first
  * list write, which can be on one node only, for example a write that changed nothing). A key with a TTL has the term 0,
- * as in mm_content.c: each node expires keys at its own time. Else the term is a hash of the key, the length, dbase and
- * dexp. mmlMix() is the finalizer of MurmurHash3. */
+ * as in mm_content.c: each node expires keys at its own time. Else the term is a hash of the key, the length, dbase,
+ * dexp and dval. mmlMix() is the finalizer of MurmurHash3. */
 static uint64_t mmlMix(uint64_t x) {
     x ^= x >> 33;
     x *= 0xff51afd7ed558ccdULL;
@@ -516,30 +522,79 @@ static uint64_t mmlIdHash(const mmlId *id) {
     return h;
 }
 
+static uint64_t mmlExpHash(const mmlId *id) {
+    return mmlMix(mmlIdHash(id) ^ mmlMix(id->vh ^ 0xbb67ae8584caa73bULL));
+}
+
+static uint64_t mmlBaseValF(uint64_t i, uint64_t vh) {
+    return mmlMix(mmlBaseF(i) ^ mmlMix(vh ^ 0x3c6ef372fe94f82bULL));
+}
+
+static uint64_t mmlValueHash(robj *v) {
+    if (v->encoding == OBJ_ENCODING_INT) {
+        char buf[LONG_STR_SIZE];
+        int len = ll2string(buf, sizeof(buf), (long)objectGetVal(v));
+        return siphash((const uint8_t *)buf, len, mml_digest_seed);
+    }
+    return siphash((const uint8_t *)objectGetVal(v), sdslen(objectGetVal(v)), mml_digest_seed);
+}
+
 /* 1 if id is a base ID of st: one level with the base clock and a base digit. */
 static int mmlIdIsBase(const mmListState *st, const mmlId *id) {
     return id->depth == 0 && id->ts == st->base.ts && id->origin == st->base.origin && id->digit >= MML_BASE &&
            (id->digit - MML_BASE) % MML_STEP == 0;
 }
 
+/* 1 if the element at offset off of chunk ch has a base ID. *i is its base index. */
+static int mmlBaseIndex(const mmListState *st, const mmlChunk *ch, uint32_t off, uint64_t *i) {
+    if (ch->base) {
+        *i = ch->first + off;
+        return 1;
+    }
+    if (!mmlIdIsBase(st, &ch->ids[off])) return 0;
+    *i = (ch->ids[off].digit - MML_BASE) / MML_STEP;
+    return 1;
+}
+
+static sds mmlBaseValKey(uint64_t i) {
+    uint64_t be = htonu64(i);
+    return sdsnewlen(&be, sizeof(be));
+}
+
 /* Add or remove the element at offset off of chunk ch in the content digest of st. */
 static void mmlDigestFlip(mmListState *st, const mmlChunk *ch, uint32_t off) {
     uint64_t i;
-    if (ch->base) {
-        i = ch->first + off;
-    } else if (mmlIdIsBase(st, &ch->ids[off])) {
-        i = (ch->ids[off].digit - MML_BASE) / MML_STEP;
-    } else {
-        st->dexp ^= mmlIdHash(&ch->ids[off]);
-        return;
-    }
-    st->dbase ^= mmlBaseF(i) ^ mmlBaseF(i + 1);
+    if (mmlBaseIndex(st, ch, off, &i))
+        st->dbase ^= mmlBaseF(i) ^ mmlBaseF(i + 1);
+    else
+        st->dexp ^= mmlExpHash(&ch->ids[off]);
 }
 
-/* Compute dbase and dexp of st again from its sequence. */
+/* The element at offset off of chunk ch goes: remove it from the content digest, with the change of its base value. */
+static void mmlElemRemoved(mmListState *st, const mmlChunk *ch, uint32_t off) {
+    mmlDigestFlip(st, ch, off);
+    uint64_t i;
+    if (st->bvals == NULL || dictSize(st->bvals) == 0 || !mmlBaseIndex(st, ch, off, &i)) return;
+    sds k = mmlBaseValKey(i);
+    dictEntry *de = dictFind(st->bvals, k);
+    if (de) {
+        st->dval ^= dictGetUnsignedIntegerVal(de);
+        dictDelete(st->bvals, k);
+    }
+    sdsfree(k);
+}
+
+/* Compute dbase, dexp and dval of st again from its sequence and its base values. */
 static void mmlDigestRecalc(mmListState *st) {
     st->dbase = 0;
     st->dexp = 0;
+    st->dval = 0;
+    if (st->bvals) {
+        dictIterator *di = dictGetIterator(st->bvals);
+        dictEntry *de;
+        while ((de = dictNext(di)) != NULL) st->dval ^= dictGetUnsignedIntegerVal(de);
+        dictReleaseIterator(di);
+    }
     for (size_t k = 0; k < st->nchunks; k++) {
         const mmlChunk *ch = &st->chunks[k];
         if (ch->base) {
@@ -563,13 +618,14 @@ static int mmlKeyHasExpire(const mmListState *st) {
 }
 
 static uint64_t mmlDigestTerm(const mmListState *st) {
-    if (st->dexp == 0 && st->dbase == (mmlBaseF(0) ^ mmlBaseF(st->len))) return 0;
+    if (st->dexp == 0 && st->dval == 0 && st->dbase == (mmlBaseF(0) ^ mmlBaseF(st->len))) return 0;
     if (mmlKeyHasExpire(st)) return 0;
-    uint64_t parts[4];
+    uint64_t parts[5];
     parts[0] = htonu64(siphash((const uint8_t *)st->mk, sdslen(st->mk), mml_digest_seed));
     parts[1] = htonu64((uint64_t)st->len);
     parts[2] = htonu64(st->dbase);
     parts[3] = htonu64(st->dexp);
+    parts[4] = htonu64(st->dval);
     return siphash((const uint8_t *)parts, sizeof(parts), mml_digest_seed);
 }
 
@@ -737,10 +793,12 @@ static void mmlBoundsAdd(mmListState *st, const mmlId *id) {
     }
 }
 
-/* Insert a copy of id at index idx of the sequence. */
-static void mmlInsertAt(mmListState *st, size_t idx, const mmlId *id) {
+/* Insert a copy of id at index idx of the sequence. vh is the hash of the value of the new element. */
+static void mmlInsertAt(mmListState *st, size_t idx, const mmlId *id, uint64_t vh) {
     mmlId nid;
     mmlIdCopy(&nid, id);
+    nid.vh = vh;
+    uint64_t eh = mmlExpHash(&nid);
     mmlChunk *ch;
     if (st->nchunks == 0) {
         ch = mmlChunkInsert(st, 0);
@@ -801,15 +859,57 @@ done:
     st->len++;
     mml.explicit_ids++;
     mmlBoundsAdd(st, id);
-    st->dexp ^= mmlIdHash(id);
+    st->dexp ^= eh;
     mmlDigestSync(st);
+}
+
+/* The element at index idx changed its value from the hash old_vh to new_vh. An inserted ID keeps the hash of its value
+ * (old_vh is not used). A base ID keeps the change against the value of the write of the full key, and no entry when
+ * the value is back. */
+static void mmlValueChanged(mmListState *st, size_t idx, uint64_t old_vh, uint64_t new_vh) {
+    uint32_t off;
+    mmlChunk *ch = &st->chunks[mmlLocate(st, idx, &off)];
+    uint64_t i;
+    if (!mmlBaseIndex(st, ch, off, &i)) {
+        st->dexp ^= mmlExpHash(&ch->ids[off]);
+        ch->ids[off].vh = new_vh;
+        st->dexp ^= mmlExpHash(&ch->ids[off]);
+        mmlDigestSync(st);
+        return;
+    }
+    uint64_t delta = mmlBaseValF(i, old_vh) ^ mmlBaseValF(i, new_vh);
+    if (delta == 0) return;
+    st->dval ^= delta;
+    if (st->bvals == NULL) st->bvals = dictCreate(&mmlSdsSetType);
+    sds k = mmlBaseValKey(i);
+    dictEntry *de = dictFind(st->bvals, k);
+    if (de == NULL) {
+        de = dictAddRaw(st->bvals, k, NULL);
+        dictSetUnsignedIntegerVal(de, delta);
+    } else {
+        uint64_t c = dictGetUnsignedIntegerVal(de) ^ delta;
+        if (c)
+            dictSetUnsignedIntegerVal(de, c);
+        else
+            dictDelete(st->bvals, k);
+        sdsfree(k);
+    }
+    mmlDigestSync(st);
+}
+
+/* 1 if the element at index idx has a base ID: a value change then needs the hash of the old value. */
+static int mmlIsBaseAt(mmListState *st, size_t idx) {
+    uint32_t off;
+    mmlChunk *ch = &st->chunks[mmlLocate(st, idx, &off)];
+    uint64_t i;
+    return mmlBaseIndex(st, ch, off, &i);
 }
 
 static void mmlDeleteAt(mmListState *st, size_t idx) {
     uint32_t off;
     size_t k = mmlLocate(st, idx, &off);
     mmlChunk *ch = &st->chunks[k];
-    mmlDigestFlip(st, ch, off);
+    mmlElemRemoved(st, ch, off);
     if (ch->base) {
         if (off == 0) {
             ch->first++;
@@ -851,6 +951,11 @@ static void mmlStateClear(mmListState *st) {
     st->fen_ok = 0;
     st->dbase = 0;
     st->dexp = 0;
+    st->dval = 0;
+    if (st->bvals) {
+        dictRelease(st->bvals);
+        st->bvals = NULL;
+    }
     mmlDigestSync(st);
     if (st->has_bounds) {
         mmlIdFree(&st->lo);
@@ -1241,8 +1346,9 @@ static void mmlApplyIns(mmlApplyCtx *a, const mmlId *id, robj *value) {
         dictDelete(st->psets, k);
     }
     mmlObjInsert(mmlEnsureList(a), idx, v);
+    uint64_t vh = mmlValueHash(v);
     decrRefCount(v);
-    mmlInsertAt(st, idx, id);
+    mmlInsertAt(st, idx, id, vh);
     if (has_set)
         mmlClockPut(&st->sets, k, setc, 0);
     else if (k)
@@ -1319,7 +1425,7 @@ static void mmlSeqDeleteSorted(mmListState *st, const size_t *idx, size_t n) {
             uint32_t start = 0;
             while (d < n && idx[d] < pos + count) {
                 uint32_t off = (uint32_t)(idx[d] - pos);
-                mmlDigestFlip(st, ch, off);
+                mmlElemRemoved(st, ch, off);
                 if (off > start) nc[nn++] = (mmlChunk){off - start, 1, ch->first + start, NULL};
                 start = off + 1;
                 d++;
@@ -1329,7 +1435,7 @@ static void mmlSeqDeleteSorted(mmListState *st, const size_t *idx, size_t n) {
             uint32_t w = 0;
             for (uint32_t i = 0; i < count; i++) {
                 if (d < n && idx[d] == pos + i) {
-                    mmlDigestFlip(st, ch, i);
+                    mmlElemRemoved(st, ch, i);
                     mmlIdFree(&ch->ids[i]);
                     mml.explicit_ids--;
                     d++;
@@ -1441,7 +1547,7 @@ static void mmlEmitId(mmlChunk *nc, size_t *nn, size_t *fresh, mmlId id) {
  * sequence. */
 static void mmlSeqInsertSorted(mmListState *st, mmlBulkIns *it, size_t n) {
     if (n == 0) return;
-    for (size_t i = 0; i < n; i++) st->dexp ^= mmlIdHash(&it[i].id);
+    for (size_t i = 0; i < n; i++) st->dexp ^= mmlExpHash(&it[i].id);
     size_t ncap = st->nchunks + 2 * n + 2;
     mmlChunk *nc = zmalloc(sizeof(mmlChunk) * ncap);
     size_t nn = 0, pos = 0, d = 0, fresh = SIZE_MAX;
@@ -1547,6 +1653,7 @@ static void mmlApplyInsRun(mmlApplyCtx *a, robj **argv, int argc, int from, int 
     robj *o = mmlEnsureList(a);
     for (size_t i = 0; i < u; i++) {
         mmlObjInsert(o, it[i].gap + i, it[i].value);
+        it[i].id.vh = mmlValueHash(it[i].value);
         decrRefCount(it[i].value);
         mmlBoundsAdd(st, &it[i].id);
     }
@@ -1571,7 +1678,14 @@ static void mmlApplySet(mmlApplyCtx *a, const mmlId *id, mmlClock sc, robj *valu
         mmlClock ref = cur ? *cur : mmlIdClock(id);
         if (mmlClockCmp(sc, ref) > 0) {
             if (k == NULL) k = mmlIdKey(id);
+            uint64_t old_vh = 0;
+            if (mmlIsBaseAt(st, idx)) {
+                robj *old = mmlObjGet(a->o, idx);
+                old_vh = mmlValueHash(old);
+                decrRefCount(old);
+            }
             mmlObjSet(a->o, idx, value);
+            mmlValueChanged(st, idx, old_vh, mmlValueHash(value));
             mmlClockPut(&st->sets, k, sc, 0);
             a->changes++;
             return;
@@ -1670,6 +1784,10 @@ static void mmlApplyReset(mmlApplyCtx *a, mmlClock rc) {
         while ((de = dictNext(di)) != NULL)
             if (mmlClockCmp(((mmlPendingSet *)dictGetVal(de))->clock, rc) <= 0) dictDelete(st->psets, dictGetKey(de));
         dictReleaseIterator(di);
+    }
+    if (st->bvals) {
+        dictRelease(st->bvals);
+        st->bvals = NULL;
     }
     st->base = rc;
     mmlDigestRecalc(st);
@@ -1995,7 +2113,12 @@ static void mmlCallPositions(client *c, mmListCall *mc, robj *o) {
         long long index;
         if (c->argc > 2 && getLongLongFromObject(c->argv[2], &index) == C_OK) {
             if (index < 0) index += len;
-            if (index >= 0 && index < len) mmlCallAddPos(mc, (long)index);
+            if (index >= 0 && index < len) {
+                mmlCallAddPos(mc, (long)index);
+                robj *v = mmlObjGet(o, (size_t)index);
+                mc->old_vh = mmlValueHash(v);
+                decrRefCount(v);
+            }
         }
     } else if (mc->kind == MML_KIND_REM) {
         long long count;
@@ -2181,8 +2304,9 @@ static void mmlLocalIns(mmListState *st, mmlOpBuilder *b, size_t idx, long n, in
     for (long i = 0; i < n; i++) {
         robj *v = mmlObjGet(o, idx + i);
         mmlOpAdd(b, "INS", &ids[i], v);
+        uint64_t vh = mmlValueHash(v);
         decrRefCount(v);
-        mmlInsertAt(st, idx + i, &ids[i]);
+        mmlInsertAt(st, idx + i, &ids[i], vh);
         mmlIdFree(&ids[i]);
     }
     zfree(ids);
@@ -2283,6 +2407,7 @@ void mmListAfterCall(client *c, mmListCall *mc) {
             mmlIdCopy(&copy, &id);
             robj *v = mmlObjGet(o, (size_t)mc->pos[0]);
             mmlOpAdd(&b, "SET", &copy, v);
+            mmlValueChanged(st, (size_t)mc->pos[0], mc->old_vh, mmlValueHash(v));
             decrRefCount(v);
             mmlClockPut(&st->sets, mmlIdKey(&copy), op, 0);
             mmlIdFree(&copy);
@@ -2453,7 +2578,8 @@ static void mmlWKeyedClocks(mmlWriter *w, dict *d) {
 }
 
 /* Binary form of the state of a key: version, origin table, then the body (base clock, flags (bit 0 pending, bit 1
- * native), floor, bounds, IDs, tombstones, set clocks, pending sets). Origins in the body are indexes into the table of the encoding. */
+ * native), floor, bounds, IDs, tombstones, set clocks, pending sets, base values). Origins in the body are indexes into the table of the encoding.
+ * The hashes of the values of inserted IDs are not in it: the load computes them from the list. */
 static sds mmlEncode(const mmListState *st) {
     mmlWriter w = {sdsempty(), sdsempty(), 0, zmalloc(sizeof(int32_t) * mml.norigins)};
     for (uint32_t i = 0; i < mml.norigins; i++) w.map[i] = -1;
@@ -2494,6 +2620,16 @@ static sds mmlEncode(const mmListState *st) {
             mmlPutU32(&w.body, (uint32_t)sdslen(objectGetVal(v)));
             w.body = sdscatsds(w.body, objectGetVal(v));
             decrRefCount(v);
+        }
+        dictReleaseIterator(di);
+    }
+    mmlPutU32(&w.body, st->bvals ? (uint32_t)dictSize(st->bvals) : 0);
+    if (st->bvals) {
+        dictIterator *di = dictGetIterator(st->bvals);
+        dictEntry *de;
+        while ((de = dictNext(di)) != NULL) {
+            w.body = sdscatsds(w.body, dictGetKey(de));
+            mmlPutU64(&w.body, dictGetUnsignedIntegerVal(de));
         }
         dictReleaseIterator(di);
     }
@@ -2578,7 +2714,8 @@ static int mmlRKeyedClocks(mmlReader *r, dict **d, int tombs) {
 
 static mmListState *mmlDecode(const char *buf, size_t len) {
     mmlReader r = {(const unsigned char *)buf, (const unsigned char *)buf + len, 0, NULL, 0};
-    if (mmlGetN(&r, 1) != MML_ENC_VERSION) return NULL;
+    uint64_t version = mmlGetN(&r, 1);
+    if (version != 1 && version != MML_ENC_VERSION) return NULL;
     uint32_t ntable = (uint32_t)mmlGetN(&r, 4);
     if (r.err || ntable > len) return NULL;
     r.map = zmalloc(sizeof(uint32_t) * (ntable ? ntable : 1));
@@ -2670,6 +2807,20 @@ static mmListState *mmlDecode(const char *buf, size_t len) {
             zfree(ps);
         }
     }
+    uint32_t nbvals = version >= 2 ? (uint32_t)mmlGetN(&r, 4) : 0;
+    for (uint32_t i = 0; i < nbvals && !r.err; i++) {
+        uint64_t idx = mmlGetN(&r, 8);
+        uint64_t c = mmlGetN(&r, 8);
+        if (r.err || c == 0) goto err;
+        if (st->bvals == NULL) st->bvals = dictCreate(&mmlSdsSetType);
+        sds k = mmlBaseValKey(idx);
+        dictEntry *de = dictAddRaw(st->bvals, k, NULL);
+        if (de == NULL) {
+            sdsfree(k);
+            goto err;
+        }
+        dictSetUnsignedIntegerVal(de, c);
+    }
     if (r.err || r.p != r.end) goto err;
     zfree(r.map);
     mmlDigestRecalc(st);
@@ -2695,7 +2846,45 @@ char *mmListEncodeState(const char *mvcc_key, size_t len) {
     return st ? mmlEncode(st) : NULL;
 }
 
-/* Set the state of a key from its binary form (RDB AUX field, MVCCSTATE LIST, slot migration). */
+/* The list of the key of st, or NULL. */
+static robj *mmlStateList(const mmListState *st) {
+    int d = mmlComposedDb(st->mk, sdslen(st->mk));
+    if (d < 0 || d >= server.dbnum || server.db[d] == NULL) return NULL;
+    sds name = sdsnewlen(st->mk + sizeof(uint64_t), sdslen(st->mk) - sizeof(uint64_t));
+    robj *o = dbFind(server.db[d], name);
+    sdsfree(name);
+    return o && o->type == OBJ_LIST ? o : NULL;
+}
+
+/* Walk the list o with the sequence of st. check 0: set the value hash of each inserted ID. check 1: return 0 if a
+ * value hash is not the hash of the value in o. */
+static int mmlWalkValues(mmListState *st, robj *o, int check) {
+    int ok = 1;
+    listTypeIterator *li = listTypeInitIterator(o, 0, LIST_TAIL);
+    listTypeEntry entry;
+    for (size_t k = 0; k < st->nchunks && ok; k++) {
+        mmlChunk *ch = &st->chunks[k];
+        for (uint32_t off = 0; off < ch->count && ok; off++) {
+            if (!listTypeNext(li, &entry)) {
+                ok = 0;
+                break;
+            }
+            if (ch->base || mmlIdIsBase(st, &ch->ids[off])) continue;
+            robj *v = listTypeGet(&entry);
+            uint64_t vh = mmlValueHash(v);
+            decrRefCount(v);
+            if (check)
+                ok = ch->ids[off].vh == vh;
+            else
+                ch->ids[off].vh = vh;
+        }
+    }
+    listTypeReleaseIterator(li);
+    return ok;
+}
+
+/* Set the state of a key from its binary form (RDB AUX field, MVCCSTATE LIST, slot migration). The list of the key is
+ * already loaded: it gives the value hashes of the inserted IDs. */
 int mmListLoadState(const char *mvcc_key, size_t keylen, const char *buf, size_t len) {
     mmListState *st = mmlDecode(buf, len);
     if (st == NULL) return C_ERR;
@@ -2711,14 +2900,38 @@ int mmListLoadState(const char *mvcc_key, size_t keylen, const char *buf, size_t
         dictAdd(mml.states, sdsdup(mk), st);
     }
     st->mk = sdsdup(mk);
+    robj *o = mmlStateList(st);
+    if (o && listTypeLength(o) == st->len) {
+        mmlWalkValues(st, o, 0);
+        mmlDigestRecalc(st);
+    }
     mmlDigestSync(st);
     if (st->pending) mmlPendingAdd(mk);
     sdsfree(mk);
     return C_OK;
 }
 
-/* DEBUG MM-DIGEST-CHECK: check the sequence of each list state. The chunk counts give its length, its length is the
- * length of the list, and the chunk array has room for cap chunks. Return 0 and set *err on the first error. */
+/* 1 if each entry of the base values of st is for a base ID in its sequence. */
+static int mmlBaseValsValid(const mmListState *st) {
+    if (st->bvals == NULL) return 1;
+    int ok = 1;
+    dictIterator *di = dictGetIterator(st->bvals);
+    dictEntry *de;
+    while (ok && (de = dictNext(di)) != NULL) {
+        uint64_t be;
+        memcpy(&be, dictGetKey(de), sizeof(be));
+        mmlId id = {MML_BASE + ntohu64(be) * MML_STEP, st->base.ts, st->base.origin, 0, NULL, 0};
+        size_t at;
+        ok = mmlFind(st, &id, &at);
+    }
+    dictReleaseIterator(di);
+    return ok;
+}
+
+/* DEBUG MM-DIGEST-CHECK: check each list state. The chunk counts give its length, its length is the length of the list,
+ * the chunk array has room for cap chunks, each base value is for a base ID in the sequence, and its content term
+ * computed again from its sequence, its base values and the values of its list is the term in the digest.
+ * Return 0 and set *err on the first error. */
 int mmListCheck(char **err) {
     *err = NULL;
     if (mml.states == NULL) return 1;
@@ -2727,21 +2940,30 @@ int mmListCheck(char **err) {
     dictEntry *de;
     while (ok && (de = dictNext(di)) != NULL) {
         mmListState *st = dictGetVal(de);
-        int d = mmlComposedDb(st->mk, sdslen(st->mk));
-        robj *o = NULL;
-        if (d >= 0 && d < server.dbnum && server.db[d]) {
-            sds name = sdsnewlen(st->mk + sizeof(uint64_t), sdslen(st->mk) - sizeof(uint64_t));
-            o = dbFind(server.db[d], name);
-            sdsfree(name);
-        }
-        size_t olen = o && o->type == OBJ_LIST ? listTypeLength(o) : 0;
+        robj *o = mmlStateList(st);
+        size_t olen = o ? listTypeLength(o) : 0;
+        const char *what = NULL;
+        uint64_t dbase = st->dbase, dexp = st->dexp, dval = st->dval;
         size_t seq = 0;
         for (size_t k = 0; k < st->nchunks; k++) seq += st->chunks[k].count;
-        const char *what = NULL;
-        if (seq != st->len || olen != st->len)
+        if (olen != st->len || seq != st->len) {
             what = "length";
-        else if (st->chunks && st->cap > zmalloc_usable_size(st->chunks) / sizeof(mmlChunk))
+        } else if (st->chunks && st->cap > zmalloc_usable_size(st->chunks) / sizeof(mmlChunk)) {
             what = "chunk array size";
+        } else if (!mmlBaseValsValid(st)) {
+            what = "base value of a missing element";
+        } else if (o && !mmlWalkValues(st, o, 1)) {
+            what = "value hash";
+        } else {
+            mmlDigestRecalc(st);
+            if (st->dbase != dbase || st->dexp != dexp || st->dval != dval)
+                what = "term parts";
+            else if (mmlDigestTerm(st) != st->dterm)
+                what = "term";
+        }
+        st->dbase = dbase;
+        st->dexp = dexp;
+        st->dval = dval;
         if (what) {
             sds name = sdscatrepr(sdsempty(), st->mk + sizeof(uint64_t), sdslen(st->mk) - sizeof(uint64_t));
             sds e = sdscatprintf(sdsempty(), "list %s of key %s", what, name);

@@ -28,6 +28,7 @@ typedef struct mmListCall {
     long *pos;
     long npos;
     long arg;
+    uint64_t old_vh;
     uint64_t ts;
     int nops;
     struct serverObject ***ops;
