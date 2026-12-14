@@ -1409,6 +1409,53 @@ static void zsetIndexDeleteCallback(const OrderedIndexItem *item, void *privdata
     hashtableDelete(ht, (sds)item);
 }
 
+#define ZSET_MM_REM_BATCH 1024
+
+typedef struct zsetMMRem {
+    client *c;
+    robj **argv;
+    int argc;
+} zsetMMRem;
+
+/* Multi-master: a write that removes the members that the node chose (the first or last members, or a range) goes out
+ * as ZREM of these members, so each node removes the same members, also with concurrent writes of other nodes.
+ * Not in a replayed frame: its commands go out as they are. */
+static int zsetMMRemStart(zsetMMRem *r, client *c, robj *key) {
+    if (!server.active_replica || !server.multi_master || server.rreplay_exec_depth > 0) return 0;
+    r->c = c;
+    r->argv = zmalloc(sizeof(robj *) * (2 + ZSET_MM_REM_BATCH));
+    r->argv[0] = createStringObject("ZREM", 4);
+    r->argv[1] = key;
+    r->argc = 2;
+    return 1;
+}
+
+static void zsetMMRemFlush(zsetMMRem *r) {
+    if (r->argc == 2) return;
+    alsoPropagate(r->c->db->id, r->argv, r->argc, PROPAGATE_AOF | PROPAGATE_REPL, r->c->slot);
+    for (int j = 2; j < r->argc; j++) decrRefCount(r->argv[j]);
+    r->argc = 2;
+}
+
+static void zsetMMRemAdd(void *privdata, const char *ele, size_t len, double score) {
+    UNUSED(score);
+    zsetMMRem *r = privdata;
+    r->argv[r->argc++] = createStringObject(ele, len);
+    if (r->argc == 2 + ZSET_MM_REM_BATCH) zsetMMRemFlush(r);
+}
+
+/* Send the rest, and not the command. A write that removed nothing sends nothing. */
+static void zsetMMRemEnd(zsetMMRem *r, int removed) {
+    if (removed) {
+        zsetMMRemFlush(r);
+        preventCommandPropagation(r->c);
+    } else {
+        for (int j = 2; j < r->argc; j++) decrRefCount(r->argv[j]);
+    }
+    decrRefCount(r->argv[0]);
+    zfree(r->argv);
+}
+
 /* Implements ZREMRANGEBYRANK, ZREMRANGEBYSCORE, ZREMRANGEBYLEX commands. */
 void zremrangeGenericCommand(client *c, zrange_type rangetype) {
     robj *key = c->argv[1];
@@ -1461,6 +1508,11 @@ void zremrangeGenericCommand(client *c, zrange_type rangetype) {
         if (end >= llen) end = llen - 1;
     }
 
+    zsetMMRem mm;
+    int mm_rem = zsetMMRemStart(&mm, c, key);
+    if (mm_rem && rangetype == ZRANGE_RANK) zsetForEachInRank(zobj, start, end, 0, zsetMMRemAdd, &mm);
+    if (mm_rem && rangetype != ZRANGE_RANK) zsetForEachInRange(zobj, rangetype == ZRANGE_LEX, c->argv[2], c->argv[3], zsetMMRemAdd, &mm);
+
     /* Step 3: Perform the range deletion operation. */
     if (zobj->encoding == OBJ_ENCODING_LISTPACK) {
         switch (rangetype) {
@@ -1498,6 +1550,7 @@ void zremrangeGenericCommand(client *c, zrange_type rangetype) {
         if (keyremoved) notifyKeyspaceEvent(NOTIFY_GENERIC, "del", key, c->db->id);
         server.dirty += deleted;
     }
+    if (mm_rem) zsetMMRemEnd(&mm, deleted > 0);
     addReplyLongLong(c, deleted);
 
 cleanup:
@@ -3424,6 +3477,8 @@ void genericZpopCommand(client *c,
 
     long llen = zsetLength(zobj);
     long rangelen = (count > llen) ? llen : count;
+    zsetMMRem mm;
+    int mm_rem = zsetMMRemStart(&mm, c, key);
 
     /* Remove the element. */
     do {
@@ -3485,6 +3540,7 @@ void genericZpopCommand(client *c,
         }
         addReplyBulkCBuffer(c, reply_ele, reply_ele_len);
         addReplyDouble(c, score);
+        if (mm_rem) zsetMMRemAdd(&mm, reply_ele, reply_ele_len, score);
         if (popped)
             orderedIndexItemFree(popped);
         else
@@ -3501,7 +3557,9 @@ void genericZpopCommand(client *c,
     }
     signalModifiedKey(c, c->db, key);
 
-    if (c->cmd->proc == zmpopCommand) {
+    if (mm_rem) {
+        zsetMMRemEnd(&mm, 1);
+    } else if (c->cmd->proc == zmpopCommand) {
         /* Always replicate it as ZPOP[MIN|MAX] with COUNT option instead of ZMPOP. */
         robj *count_obj = createStringObjectFromLongLong((count > llen) ? llen : count);
         rewriteClientCommandVector(c, 3, (where == ZSET_MAX) ? shared.zpopmax : shared.zpopmin, key, count_obj);

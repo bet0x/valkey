@@ -477,6 +477,44 @@ start_server {overrides {save {}}} {
         $nodeA eval {server.call('zunionstore', KEYS[2], 1, KEYS[1])} 2 d:z1 d:zdst
     }
 
+    mm_derived_check $nodeA $nodeB {ZPOPMIN with a concurrent ZADD of a lower score} {d:zp} {} {
+        $nodeA zadd d:zp 5 a 6 b 7 c
+    } {{zadd d:zp 1 low}} {
+        assert_equal {a 5 b 6} [$nodeA zpopmin d:zp 2]
+    }
+    mm_derived_check $nodeA $nodeB {ZPOPMAX of all members with a concurrent ZADD} {d:zpa} {} {
+        $nodeA zadd d:zpa 1 a 2 b
+    } {{zadd d:zpa 9 high}} {
+        $nodeA zpopmax d:zpa 5
+        assert_equal 0 [$nodeA exists d:zpa]
+    }
+    mm_derived_check $nodeA $nodeB {ZMPOP and BZPOPMIN with a concurrent ZADD} {d:zm1 d:zm2} {} {
+        $nodeA zadd d:zm1 5 a 6 b
+        $nodeA zadd d:zm2 5 x 6 y
+    } {{zadd d:zm1 1 low} {zadd d:zm2 1 low}} {
+        assert_equal {d:zm1 {{a 5}}} [$nodeA zmpop 2 d:zm1 d:zm2 MIN]
+        assert_equal {d:zm2 x 5} [$nodeA bzpopmin d:zm2 0]
+    }
+    mm_derived_check $nodeA $nodeB {ZREMRANGEBYSCORE, BYRANK and BYLEX with concurrent ZADDs} {d:zr d:zl} {} {
+        $nodeA zadd d:zr 1 a 2 b 3 c 4 d
+        $nodeA zadd d:zl 0 a 0 b 0 c 0 d
+    } {{zadd d:zr 2 new} {zadd d:zr 0 first} {zadd d:zl 0 bb}} {
+        assert_equal 1 [$nodeA zremrangebyscore d:zr 2 2]
+        assert_equal 1 [$nodeA zremrangebyrank d:zr 0 0]
+        assert_equal 2 [$nodeA zremrangebylex d:zl {[b} {[c}]
+    }
+    mm_derived_check $nodeA $nodeB {ZPOPMIN of more than one batch in a transaction} {d:zb} {} {
+        set args {}
+        for {set i 0} {$i < 2500} {incr i} { lappend args $i m$i }
+        $nodeA zadd d:zb {*}$args
+    } {{zadd d:zb -1 low}} {
+        $nodeA multi
+        $nodeA zpopmin d:zb 2100
+        $nodeA zremrangebyrank d:zb 0 9
+        $nodeA exec
+        assert_equal 390 [$nodeA zcard d:zb]
+    }
+
     test {MM command: the two nodes have the same data} {
         wait_for_digest_match [list $nodeA $nodeB]
     }
