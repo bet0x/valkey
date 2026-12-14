@@ -471,7 +471,8 @@ start_server {overrides {save {}}} {
     $A del c:lsrc
     set base1 "[expr {(1 << 62) + (1 << 20)}]:b"
     set base999 "[expr {(1 << 62) + 999 * (1 << 20)}]:b"
-    foreach {kind ins setid other} [list inserted {INS 777 n} "777:%T1%:$origin" {} base {} $base1 {} "base, other values" {} $base1 Y] {
+    foreach {kind ins setid other} [list inserted {INS 777 n} "777:%T1%:$origin" {} "inserted, other values" {INS 777 n} "777:%T1%:$origin" Y \
+                                         base {} $base1 {} "base, other values" {} $base1 Y] {
         test "MM content: a lost LSET of a list element is a divergence ($kind)" {
             set key c:lv:[string map {{ } _ , {}} $kind]
             set before [status $A mm_divergence_detected]
@@ -489,12 +490,6 @@ start_server {overrides {save {}}} {
             mmc_wait_state $A $B $idA $idB diverged
             assert_equal [status $A mm_applied_digest] [status $B mm_applied_digest]
             assert_equal [expr {$before + 1}] [status $A mm_divergence_detected]
-        }
-
-        if {$kind ne "inserted"} {
-            $A del $key
-            mmc_wait_state $A $B $idA $idB match
-            continue
         }
 
         test "MM content: the repair makes the lists converge ($kind)" {
@@ -552,6 +547,57 @@ start_server {overrides {save {}}} {
         assert_equal OK [$A debug mm-digest-check]
         assert_equal OK [$B debug mm-digest-check]
         mmc_wait_state $A $B $idA $idB match
+    }
+
+    set max_age [lindex [$A config get mvcc-tombstone-max-age] 1]
+    foreach {kind ins setid values} [list "base ID" {} $base1 {X W Q R K} "inserted ID" {INS 777 n} "777:%T1%:$origin" {X}] {
+        test "MM content: the repair makes the lists converge after the GC of the set clocks ($kind)" {
+            set fa {}
+            set fb {}
+            set keys {}
+            foreach v $values {
+                set key c:lg:[llength $ins]:$v
+                lappend keys $key
+                set ts0 [clock microseconds]
+                set ts1 [expr {$ts0 + 1000}]
+                set ts2 [expr {$ts0 + 2000}]
+                set id [string map [list %T1% $ts1] $setid]
+                set common [list [list $ts0 RESTORE $key 0 $::mmc_lpayload] [list $ts1 LISTOP $key $ts1 $origin $ts0 $origin {*}$ins SET $base1 b]]
+                lappend fa {*}$common [list $ts2 LISTOP $key $ts2 $origin $ts0 $origin SET $id $v]
+                lappend fb {*}$common [list $ts2 LISTOP $key $ts2 $origin $ts0 $origin SET $base999 Y]
+                after 3
+            }
+            mmc_inject_frames $A $B $origin $fa $fb
+            mmc_wait_state $A $B $idA $idB diverged
+            set gc [status $A mm_list_gc_removed]
+            foreach n [list $A $B] {$n config set mvcc-tombstone-max-age 1}
+            wait_for_condition 100 100 {
+                [status $A mm_list_gc_removed] >= $gc + [llength $values]
+            } else {
+                fail "the set clocks were not removed"
+            }
+            foreach n [list $A $B] {$n config set mm-divergence-repair yes}
+            wait_for_condition 200 100 {
+                [status $A mm_digest] eq [status $B mm_digest] &&
+                [mmc_digest_state $A $idB] eq {match} && [mmc_digest_state $B $idA] eq {match}
+            } else {
+                fail "no convergence: A=[status $A mm_digest] B=[status $B mm_digest]"
+            }
+            foreach key $keys v $values {
+                assert_equal [$A lrange $key 0 -1] [$B lrange $key 0 -1]
+                if {$ins eq {}} { assert_equal [list a $v c d] [$B lrange $key 0 -1] }
+            }
+            foreach n [list $A $B] {
+                $n config set mm-divergence-repair no
+                $n config set mvcc-tombstone-max-age $max_age
+                assert_equal OK [$n debug mm-digest-check]
+            }
+            wait_for_condition 100 100 {
+                [status $A master_link_status] eq {up} && [status $B master_link_status] eq {up}
+            } else {
+                fail "the links did not come back"
+            }
+        }
     }
 }
 }

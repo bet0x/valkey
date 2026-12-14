@@ -3179,16 +3179,69 @@ static void mmlNewerTombs(mmlOpBuilder *b, dict *d, mmlClock w, int psets) {
     zfree(ops);
 }
 
+typedef struct mmlBaseSet {
+    uint64_t idx;
+    mmlClock clock;
+} mmlBaseSet;
+
+static int mmlBaseSetCmp(const void *a, const void *b) {
+    uint64_t x = ((const mmlBaseSet *)a)->idx, y = ((const mmlBaseSet *)b)->idx;
+    return x < y ? -1 : (x > y);
+}
+
+/* The set clocks of base IDs of st that are newer than w, sorted by base index. */
+static mmlBaseSet *mmlNewerBaseSets(const mmListState *st, mmlClock w, size_t *np) {
+    *np = 0;
+    if (st->sets == NULL || dictSize(st->sets) == 0) return NULL;
+    mmlBaseSet *r = NULL;
+    size_t n = 0, cap = 0;
+    dictIterator *di = dictGetIterator(st->sets);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        mmlClock c = *(mmlClock *)dictGetVal(de);
+        if (mmlClockCmp(c, w) <= 0) continue;
+        mmlId id;
+        if (mmlIdFromKey(dictGetKey(de), &id) != C_OK) continue;
+        if (mmlIdIsBase(st, &id)) {
+            if (n == cap) {
+                cap = cap ? cap * 2 : 16;
+                r = zrealloc(r, sizeof(mmlBaseSet) * cap);
+            }
+            r[n++] = (mmlBaseSet){(id.digit - MML_BASE) / MML_STEP, c};
+        }
+        mmlIdFree(&id);
+    }
+    dictReleaseIterator(di);
+    if (n > 1) qsort(r, n, sizeof(mmlBaseSet), mmlBaseSetCmp);
+    *np = n;
+    return r;
+}
+
+/* Add TSET of the element with ID id, value v and set clock sc to b. */
+static void mmlOpTSet(mmlOpBuilder *b, const mmlId *id, mmlClock sc, robj *v) {
+    mmlClock none = {UINT64_MAX, 0};
+    sds t = sdsempty();
+    mmlIdCatText(&t, id, none, none);
+    mmlOpPush(b, createStringObject("TSET", 4));
+    mmlOpPush(b, createObject(OBJ_STRING, t));
+    mmlOpPush(b, createStringObjectFromLongLong((long long)sc.ts));
+    mmlOpPush(b, createStringObject(mml.origins[sc.origin], sdslen(mml.origins[sc.origin])));
+    incrRefCount(v);
+    mmlOpPush(b, v);
+}
+
 /* Add the operations that give the elements, set clocks, tombstones and pending sets of st that are newer than w to
  * another value of the key. IDs are written with explicit clocks. An element that the target state has (target, NULL if
  * unknown) gets no INS: the INS of a known ID changes nothing. Both sequences are in ID order: if the target is not much
- * longer than st, one walk over both finds the known IDs, else a search for each newer ID. Return the number of
- * elements. */
+ * longer than st, one walk over both finds the known IDs, else a search for each newer ID. An element with a base ID
+ * gets TSET if its set clock is newer than w (an LSET of a base element). Return the number of elements. */
 static long mmlNewerOps(mmListState *st, robj *o, mmlClock w, mmlOpBuilder *b, mmListState *target) {
     mmlClock none = {UINT64_MAX, 0};
     long ins = 0;
     int walk = target && target->len <= 8 * st->len + MML_CHUNK;
     mmlCursor cur = {0, 0};
+    size_t nbs = 0, pbs = 0;
+    mmlBaseSet *bs = o && st->len == listTypeLength(o) ? mmlNewerBaseSets(st, w, &nbs) : NULL;
     if (o && st->len == listTypeLength(o)) {
         listTypeIterator *li = listTypeInitIterator(o, 0, LIST_TAIL);
         listTypeEntry entry;
@@ -3199,6 +3252,15 @@ static long mmlNewerOps(mmListState *st, robj *o, mmlClock w, mmlOpBuilder *b, m
                 replicationMMMergeYield(1);
                 mmlId id;
                 mmlChunkId(st, ch, off, &id);
+                uint64_t bi;
+                if (pbs < nbs && mmlBaseIndex(st, ch, off, &bi)) {
+                    while (pbs < nbs && bs[pbs].idx < bi) pbs++;
+                    if (pbs < nbs && bs[pbs].idx == bi) {
+                        robj *v = listTypeGet(&entry);
+                        mmlOpTSet(b, &id, bs[pbs].clock, v);
+                        decrRefCount(v);
+                    }
+                }
                 if (ch->base || mmlClockCmp(mmlIdClock(&id), w) <= 0) continue;
                 size_t at;
                 int known = walk ? mmlCursorHas(target, &cur, &id) : (target && mmlFind(target, &id, &at));
@@ -3220,21 +3282,13 @@ static long mmlNewerOps(mmListState *st, robj *o, mmlClock w, mmlOpBuilder *b, m
                     incrRefCount(v);
                     mmlOpPush(b, v);
                 }
-                if (sc) {
-                    t = sdsempty();
-                    mmlIdCatText(&t, &id, none, none);
-                    mmlOpPush(b, createStringObject("TSET", 4));
-                    mmlOpPush(b, createObject(OBJ_STRING, t));
-                    mmlOpPush(b, createStringObjectFromLongLong((long long)sc->ts));
-                    mmlOpPush(b, createStringObject(mml.origins[sc->origin], sdslen(mml.origins[sc->origin])));
-                    incrRefCount(v);
-                    mmlOpPush(b, v);
-                }
+                if (sc) mmlOpTSet(b, &id, *sc, v);
                 decrRefCount(v);
             }
         }
         listTypeReleaseIterator(li);
     }
+    zfree(bs);
     mmlNewerTombs(b, st->tombs, w, 0);
     mmlNewerTombs(b, st->psets, w, 1);
     return ins;
@@ -3378,6 +3432,120 @@ static long mmlMergeBaseDeletes(int dbid, robj *key, mmListState *ls, mmListStat
     return removed;
 }
 
+static uint64_t mmlEntryHash(listTypeEntry *e) {
+    size_t vlen;
+    long long lval;
+    unsigned char *vstr = listTypeGetValue(e, &vlen, &lval);
+    if (vstr) return siphash(vstr, vlen, mml_digest_seed);
+    char buf[LONG_STR_SIZE];
+    int len = ll2string(buf, sizeof(buf), lval);
+    return siphash((const uint8_t *)buf, len, mml_digest_seed);
+}
+
+static uint64_t mmlBaseValGet(const mmListState *st, uint64_t i) {
+    if (st->bvals == NULL || dictSize(st->bvals) == 0) return 0;
+    sds k = mmlBaseValKey(i);
+    dictEntry *de = dictFind(st->bvals, k);
+    sdsfree(k);
+    return de ? dictGetUnsignedIntegerVal(de) : 0;
+}
+
+/* A walk over a list and its sequence. ck and coff are the chunk and offset of the current element. */
+typedef struct mmlSeqIter {
+    const mmListState *st;
+    size_t k, ck;
+    uint32_t off, coff;
+    listTypeIterator *li;
+    listTypeEntry e;
+    mmlId id;
+} mmlSeqIter;
+
+static int mmlSeqNext(mmlSeqIter *it) {
+    while (it->k < it->st->nchunks && it->off >= it->st->chunks[it->k].count) {
+        it->k++;
+        it->off = 0;
+    }
+    if (it->k >= it->st->nchunks || !listTypeNext(it->li, &it->e)) return 0;
+    it->ck = it->k;
+    it->coff = it->off++;
+    mmlChunkId(it->st, &it->st->chunks[it->ck], it->coff, &it->id);
+    return 1;
+}
+
+/* 1 if the peer value wins for an ID that both sides have with other values. A newer set clock decides (the TSET of
+ * the peer is already applied, so the local clock is newer). Without set clocks (after the GC) or with the same set
+ * clock, a changed value of a base ID wins over the base value, else the value with the higher hash wins: both sides
+ * of a merge choose the same value. */
+static int mmlMergePeerWins(mmListState *ls, mmListState *ps, mmlSeqIter *l, uint64_t vl, uint64_t vp) {
+    sds k = mmlIdKey(&l->id);
+    mmlClock *cl = ls->sets ? mmlClockGet(ls->sets, k) : NULL;
+    mmlClock *cp = ps->sets ? mmlClockGet(ps->sets, k) : NULL;
+    sdsfree(k);
+    if ((cl || cp) && !(cl && cp && mmlClockCmp(*cl, *cp) == 0)) return 0;
+    uint64_t i;
+    if (mmlBaseIndex(ls, &ls->chunks[l->ck], l->coff, &i)) {
+        uint64_t dl = mmlBaseValGet(ls, i), dp = mmlBaseValGet(ps, i);
+        if (dl == 0 && dp != 0) return 1;
+        if (dp == 0 && dl != 0) return 0;
+    }
+    return vp > vl;
+}
+
+/* Merge of a list with the same base clock on both sides, after the newer operations of the peer: give each ID that both
+ * sides have with other values one value (mmlMergePeerWins()). A value of the peer goes in as TSET with a new clock of
+ * this node, so a later merge in the other direction keeps it. One walk over both sequences. Return the number of
+ * changed elements. */
+static long mmlMergeValues(int dbid, robj *key, mmListState *ls, robj *local, mmListState *ps, robj *peer_val) {
+    if (local == NULL || peer_val == NULL || mmlClockCmp(ls->base, ps->base) != 0) return 0;
+    if (ls->len != listTypeLength(local) || ps->len != listTypeLength(peer_val)) return 0;
+    mmlSeqIter l = {ls, 0, 0, 0, 0, listTypeInitIterator(local, 0, LIST_TAIL)};
+    mmlSeqIter p = {ps, 0, 0, 0, 0, listTypeInitIterator(peer_val, 0, LIST_TAIL)};
+    mmlId *ids = NULL;
+    robj **vals = NULL;
+    size_t n = 0, cap = 0;
+    int hl = mmlSeqNext(&l), hp = mmlSeqNext(&p);
+    while (hl && hp) {
+        replicationMMMergeYield(1);
+        int c = mmlIdCmp(&l.id, &p.id);
+        if (c < 0) {
+            hl = mmlSeqNext(&l);
+            continue;
+        }
+        if (c > 0) {
+            hp = mmlSeqNext(&p);
+            continue;
+        }
+        uint64_t vl = mmlEntryHash(&l.e), vp = mmlEntryHash(&p.e);
+        if (vl != vp && mmlMergePeerWins(ls, ps, &l, vl, vp)) {
+            if (n == cap) {
+                cap = cap ? cap * 2 : 16;
+                ids = zrealloc(ids, sizeof(mmlId) * cap);
+                vals = zrealloc(vals, sizeof(robj *) * cap);
+            }
+            mmlIdCopy(&ids[n], &l.id);
+            vals[n++] = listTypeGet(&p.e);
+        }
+        hl = mmlSeqNext(&l);
+        hp = mmlSeqNext(&p);
+    }
+    listTypeReleaseIterator(l.li);
+    listTypeReleaseIterator(p.li);
+    if (n) {
+        mmlClock fc = {replicationMMNextLocalClock(), mmlOwnOrigin()};
+        mmlOpBuilder b;
+        mmlOpInit(&b, key, ls->base, ls->base);
+        for (size_t i = 0; i < n; i++) {
+            mmlOpTSet(&b, &ids[i], fc, vals[i]);
+            decrRefCount(vals[i]);
+            mmlIdFree(&ids[i]);
+        }
+        mmlExecOpsBatched(dbid, &b);
+    }
+    zfree(ids);
+    zfree(vals);
+    return (long)n;
+}
+
 /* Full sync with merge: merge the peer list of a key (peer_val, NULL if the peer has no key, and its state) into the
  * local list. The side with the newer base clock gives the start value; the newer list writes of the other side
  * are applied as LISTOP. With the same base clock, the base IDs that only this side has go (mmlMergeBaseDeletes()). A peer without a state has base IDs, and its key clock (peer_ts, peer_tie_break) as base clock.
@@ -3452,6 +3620,10 @@ int mmListMerge(int dbid, robj *key, robj *peer_val, const char *peer_state, siz
         long removed = local ? mmlMergeBaseDeletes(dbid, key, ls, ps) : 0;
         if (removed)
             serverLog(LL_NOTICE, "MM merge: removed %ld list elements with base IDs that the peer does not have (deletes that this node did not get).", removed);
+        robj *merged = dbFind(db, objectGetVal(key));
+        long values = mmlMergeValues(dbid, key, ls, merged && merged->type == OBJ_LIST ? merged : NULL, ps, peer_val);
+        if (values)
+            serverLog(LL_NOTICE, "MM merge: %ld list elements got the value of the peer (other values that the set clocks do not decide).", values);
         changed = mml.changes != changes;
     }
     sdsfree(mk);
