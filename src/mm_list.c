@@ -1304,7 +1304,8 @@ static void mmlObjDeleteSorted(robj *o, const size_t *idx, size_t n) {
  * at a time (mmlDeleteAt()) splits chunks of base IDs, and each next lookup builds the chunk index again. */
 static void mmlSeqDeleteSorted(mmListState *st, const size_t *idx, size_t n) {
     if (n == 0) return;
-    mmlChunk *nc = zmalloc(sizeof(mmlChunk) * (st->nchunks + n));
+    size_t ncap = st->nchunks + n;
+    mmlChunk *nc = zmalloc(sizeof(mmlChunk) * ncap);
     size_t nn = 0, pos = 0, d = 0;
     for (size_t k = 0; k < st->nchunks; k++) {
         mmlChunk *ch = &st->chunks[k];
@@ -1348,7 +1349,7 @@ static void mmlSeqDeleteSorted(mmListState *st, const size_t *idx, size_t n) {
     zfree(st->chunks);
     st->chunks = nc;
     st->nchunks = nn;
-    st->cap = st->nchunks + n;
+    st->cap = ncap;
     st->len -= n;
     st->fen_ok = 0;
     mmlDigestSync(st);
@@ -1441,7 +1442,8 @@ static void mmlEmitId(mmlChunk *nc, size_t *nn, size_t *fresh, mmlId id) {
 static void mmlSeqInsertSorted(mmListState *st, mmlBulkIns *it, size_t n) {
     if (n == 0) return;
     for (size_t i = 0; i < n; i++) st->dexp ^= mmlIdHash(&it[i].id);
-    mmlChunk *nc = zmalloc(sizeof(mmlChunk) * (st->nchunks + 2 * n + 2));
+    size_t ncap = st->nchunks + 2 * n + 2;
+    mmlChunk *nc = zmalloc(sizeof(mmlChunk) * ncap);
     size_t nn = 0, pos = 0, d = 0, fresh = SIZE_MAX;
     for (size_t k = 0; k < st->nchunks; k++) {
         mmlChunk *ch = &st->chunks[k];
@@ -1473,7 +1475,7 @@ static void mmlSeqInsertSorted(mmListState *st, mmlBulkIns *it, size_t n) {
     zfree(st->chunks);
     st->chunks = nc;
     st->nchunks = nn;
-    st->cap = st->nchunks + 2 * n + 2;
+    st->cap = ncap;
     st->len += n;
     mml.explicit_ids += n;
     st->fen_ok = 0;
@@ -2713,6 +2715,44 @@ int mmListLoadState(const char *mvcc_key, size_t keylen, const char *buf, size_t
     if (st->pending) mmlPendingAdd(mk);
     sdsfree(mk);
     return C_OK;
+}
+
+/* DEBUG MM-DIGEST-CHECK: check the sequence of each list state. The chunk counts give its length, its length is the
+ * length of the list, and the chunk array has room for cap chunks. Return 0 and set *err on the first error. */
+int mmListCheck(char **err) {
+    *err = NULL;
+    if (mml.states == NULL) return 1;
+    int ok = 1;
+    dictIterator *di = dictGetIterator(mml.states);
+    dictEntry *de;
+    while (ok && (de = dictNext(di)) != NULL) {
+        mmListState *st = dictGetVal(de);
+        int d = mmlComposedDb(st->mk, sdslen(st->mk));
+        robj *o = NULL;
+        if (d >= 0 && d < server.dbnum && server.db[d]) {
+            sds name = sdsnewlen(st->mk + sizeof(uint64_t), sdslen(st->mk) - sizeof(uint64_t));
+            o = dbFind(server.db[d], name);
+            sdsfree(name);
+        }
+        size_t olen = o && o->type == OBJ_LIST ? listTypeLength(o) : 0;
+        size_t seq = 0;
+        for (size_t k = 0; k < st->nchunks; k++) seq += st->chunks[k].count;
+        const char *what = NULL;
+        if (seq != st->len || olen != st->len)
+            what = "length";
+        else if (st->chunks && st->cap > zmalloc_usable_size(st->chunks) / sizeof(mmlChunk))
+            what = "chunk array size";
+        if (what) {
+            sds name = sdscatrepr(sdsempty(), st->mk + sizeof(uint64_t), sdslen(st->mk) - sizeof(uint64_t));
+            sds e = sdscatprintf(sdsempty(), "list %s of key %s", what, name);
+            *err = zstrdup(e);
+            sdsfree(e);
+            sdsfree(name);
+            ok = 0;
+        }
+    }
+    dictReleaseIterator(di);
+    return ok;
 }
 
 void mmListDropState(const char *mvcc_key, size_t len) {

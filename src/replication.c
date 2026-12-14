@@ -4099,6 +4099,7 @@ int replicationMMDigestCheck(char **err) {
         sdsfree(e);
         return 0;
     }
+    if (!mmListCheck(err)) return 0;
     return mmContentCheck(err);
 }
 

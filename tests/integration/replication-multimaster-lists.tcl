@@ -772,6 +772,7 @@ start_server {overrides {save {}}} {
         }
         assert_equal {b a b a} [$B lrange mml:ins 0 3]
         assert_equal {b a} [$B lrange mml:ins -2 -1]
+        assert_equal OK [$B debug mm-digest-check]
         $A replicaof add $B_host $B_port
         wait_for_condition 600 50 {
             [status $A master_link_status] eq {up} && [$A llen mml:ins] == 2 * $n && [$A debug digest-value mml:ins] eq [$B debug digest-value mml:ins]
@@ -853,6 +854,30 @@ start_server {overrides {save {}}} {
         }
         $A del mml:trim
     }
+
+    test {MM lists: chunks made by a delete or an insert of many elements in one pass, then more chunks, keep the list on all nodes} {
+        $A del mml:cs mml:ci mml:src
+        set vals {}
+        for {set i 0} {$i < 300} {incr i} { lappend vals [expr {$i % 10 == 5 ? "x" : "e$i"}] }
+        $A rpush mml:src {*}$vals
+        $A copy mml:src mml:cs
+        $A copy mml:src mml:ci
+        assert_equal 30 [$A lrem mml:cs 0 x]
+        for {set i 0} {$i < 30} {incr i} { $A linsert mml:cs BEFORE e[expr {$i * 10 + 2}] d$i }
+        $A lpush mml:ci {*}[lrepeat 20 p]
+        for {set i 0} {$i < 30} {incr i} { $A linsert mml:ci BEFORE e[expr {$i * 10 + 2}] i$i }
+        $A rpush mml:cs end
+        $A rpush mml:ci end
+        wait_for_condition 100 100 {
+            [mml_same [list $A $B $R] {mml:cs mml:ci}]
+        } else {
+            fail "the lists differ: A=[$A llen mml:ci] B=[$B llen mml:ci] R=[$R llen mml:ci]"
+        }
+        assert_equal 301 [$A llen mml:cs]
+        assert_equal 351 [$A llen mml:ci]
+        foreach n [list $A $B] { assert_equal OK [$n debug mm-digest-check] }
+        $A del mml:cs mml:ci mml:src
+    }
 }
 }
 }
@@ -925,6 +950,36 @@ start_server {overrides {save {}}} {
         }
         foreach n [list $A $B] { assert_equal 0 [status $n mm_list_resyncs] }
         $A del mml:dg mml:dg2 mml:dg3
+    }
+
+    test {MM lists: a LISTOP with a run of inserts between elements with base IDs keeps the chunk array of the list} {
+        $A rpush mml:src {*}[lrepeat 30 b]
+        set payload [$A dump mml:src]
+        $A del mml:src
+        wait_for_condition 100 50 {
+            [$B exists mml:src] == 0 && [status $A mm_applied_digest] eq [status $B mm_applied_digest]
+        } else {
+            fail "the source list did not replicate"
+        }
+        set origin 3333333333333333333333333333333333333333
+        set ts0 [clock microseconds]
+        set ts1 [expr {$ts0 + 1000}]
+        set ins {}
+        for {set i 0} {$i < 20} {incr i} { lappend ins INS [expr {(1 << 62) + $i * (1 << 20) + 1}] n$i }
+        foreach n [list $A $B] {$n config set multi-master-no-forward yes}
+        foreach level {-1 0} {
+            set peer [valkey_client $level]
+            $peer select 9
+            assert_equal OK [$peer replconf capa rreplay-peer]
+            $peer rreplay $origin 9 1 $ts0 RESTORE mml:run 0 $payload
+            $peer rreplay $origin 9 2 $ts1 LISTOP mml:run $ts1 $origin $ts0 $origin {*}$ins
+            $peer close
+        }
+        foreach n [list $A $B] {$n config set multi-master-no-forward no}
+        assert_equal 50 [$B llen mml:run]
+        assert_equal {b n0 b n1} [$B lrange mml:run 0 3]
+        foreach n [list $A $B] { assert_equal OK [$n debug mm-digest-check] }
+        $A del mml:run
     }
 
     test {MM lists: a list with other elements on two nodes at the same progress is a divergence} {
