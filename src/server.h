@@ -4810,6 +4810,7 @@ void replicationMMSlotExportFeed(void);
 int replicationMMSlotSnapshot(rio *aof, list *slot_ranges);
 int replicationMMRefuseSetSlot(client *c);
 int replicationMMCommandPausesWithWrites(client *c);
+void replicationMMBusyEnded(void);
 unsigned long replicationMVCCSlotFlushClockCount(void);
 extern dictType mvccKeyClockDictType;
 void migrateCommand(client *c);

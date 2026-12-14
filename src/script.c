@@ -48,6 +48,7 @@ static void exitScriptTimedOutMode(scriptRunCtx *run_ctx) {
     serverAssert(scriptIsTimedOut());
     run_ctx->flags &= ~SCRIPT_TIMEDOUT;
     blockingOperationEnds();
+    replicationMMBusyEnded();
     /* if we are a replica and we have an active primary, set it for continue processing.
      * A blocked primary (e.g. postponed by CLIENT PAUSE WRITE) is queued when it is unblocked.
      * A throttled primary is queued by the throttler when it releases it (throttlerTimeProc()). */

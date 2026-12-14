@@ -1,6 +1,7 @@
 # Multi-master during a pause of the client writes (CLIENT PAUSE WRITE, a shutdown that waits for the replicas, a
 # failover): the dataset and the replication offset of the paused node do not change. The frames of the peers apply
-# after the pause, and the REPLCONF ACKs of the replicas continue during the pause.
+# after the pause, and the REPLCONF ACKs of the replicas continue during the pause. The same for a busy script: the
+# frames apply after the script.
 
 proc mm_pause_setup {a b topo} {
     set a_addr [list [srv -1 host] [srv -1 port]]
@@ -82,6 +83,33 @@ foreach topo {mesh line classic} {
             } else {
                 fail "A did not apply the frames of B after the pause"
             }
+        }
+
+        test "MM busy ($topo): the frames of a peer apply after a busy script, not in the middle of it" {
+            $a config set busy-reply-threshold 100
+            set rd [valkey_deferring_client -1]
+            $rd eval {
+                local function now() local t = server.call('time') return t[1] * 1000000 + t[2] end
+                local start = now()
+                while now() - start < 2500000 do end
+                return server.call('get', KEYS[1])
+            } 1 "busy:$topo"
+            $rd flush
+            wait_for_condition 50 20 {
+                [catch {$a ping} e] && [string match "BUSY*" $e]
+            } else {
+                fail "the script of A is not busy"
+            }
+            $b set "busy:$topo" fromB
+            after 1000
+            assert_equal {} [$rd read]
+            $rd close
+            wait_for_condition 100 100 {
+                [$a get "busy:$topo"] eq {fromB}
+            } else {
+                fail "A did not apply the frame of B after the script"
+            }
+            $a config set busy-reply-threshold 5000
         }
     }
     }

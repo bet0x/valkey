@@ -10064,7 +10064,9 @@ static void mmClusterFirstContact(void) {
 /* Return 1 if the command of the client, or a command in its transaction for EXEC, applies multi-master changes that
  * go to the replicas of this node: RREPLAY and MVCCSTATE. These commands have no WRITE flag. processCommand() uses this
  * to postpone them during a pause of the client writes (a manual failover, a shutdown that waits for the replicas,
- * CLIENT PAUSE WRITE), the same as a write: the dataset of a paused node must not change. */
+ * CLIENT PAUSE WRITE), the same as a write: the dataset of a paused node must not change.
+ * It also postpones them while a script or a module command is busy and yields: a frame must not change the data in
+ * the middle of a script. replicationMMBusyEnded() continues them. */
 int replicationMMCommandPausesWithWrites(client *c) {
     if (!server.active_replica || c->cmd == NULL) return 0;
     if (c->cmd->proc == rreplayCommand || c->cmd->proc == mvccstateCommand) return 1;
@@ -10074,6 +10076,12 @@ int replicationMMCommandPausesWithWrites(client *c) {
         if (cmd->proc == rreplayCommand || cmd->proc == mvccstateCommand) return 1;
     }
     return 0;
+}
+
+/* At the end of a busy script: continue the multi-master commands that waited (replicationMMCommandPausesWithWrites()).
+ * The end of a busy module command does it in modulePostExecutionUnitOperations(). */
+void replicationMMBusyEnded(void) {
+    if (server.active_replica && server.multi_master) unblockPostponedClients();
 }
 
 /* Multi-master in cluster mode refuses the legacy slot migration (CLUSTER SETSLOT <slot> MIGRATING|IMPORTING). It is
