@@ -515,6 +515,35 @@ start_server {overrides {save {}}} {
         assert_equal 390 [$nodeA zcard d:zb]
     }
 
+    mm_derived_check $nodeA $nodeB {SETRANGE with a concurrent SET} {d:sr} {} {
+        $nodeA set d:sr hello
+    } {{set d:sr HELLO-WORLD}} {
+        assert_equal 5 [$nodeA setrange d:sr 0 X]
+    }
+    mm_derived_check $nodeA $nodeB {SETBIT and BITFIELD with a concurrent SET} {d:sb d:bf} {} {
+        $nodeA set d:sb a
+        $nodeA set d:bf ab
+    } {{set d:sb zz} {set d:bf qq}} {
+        $nodeA setbit d:sb 0 1
+        $nodeA bitfield d:bf INCRBY u8 0 1
+    }
+    mm_derived_check $nodeA $nodeB {PFADD with a concurrent PFADD} {d:pf} {} {
+        $nodeA pfadd d:pf a b
+    } {{pfadd d:pf x y z}} {
+        assert_equal 1 [$nodeA pfadd d:pf c]
+    }
+
+    test {MM command: a partial string write keeps the TTL on the peer} {
+        $nodeA set d:st abc PX 100000
+        assert_equal 3 [$nodeA setrange d:st 1 Z]
+        wait_for_condition 50 50 {
+            [$nodeB get d:st] eq {aZc}
+        } else {
+            fail "SETRANGE did not replicate"
+        }
+        assert_morethan [$nodeB pttl d:st] 0
+    }
+
     test {MM command: the two nodes have the same data} {
         wait_for_digest_match [list $nodeA $nodeB]
     }

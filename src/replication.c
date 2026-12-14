@@ -8349,9 +8349,17 @@ static int rreplayZaddHasIncr(robj **argv, int argc) {
     return 0;
 }
 
+/* A write that changes a part of a string (SETRANGE, SETBIT, BITFIELD, PFADD). It goes out as SET of the result, as
+ * APPEND. Such a frame of a node of an older version is applied as it is. */
+static int rreplayCommandIsPartialStringWrite(struct serverCommand *cmd) {
+    return cmd && (cmd->proc == setrangeCommand || cmd->proc == setbitCommand || cmd->proc == bitfieldCommand ||
+                   cmd->proc == pfaddCommand);
+}
+
 static int rreplayCommandIsRiskyRmw(struct serverCommand *cmd, robj **argv, int argc) {
     if (cmd == NULL) return 0;
     if (cmd->proc == zaddCommand) return rreplayZaddHasIncr(argv, argc);
+    if (rreplayCommandIsPartialStringWrite(cmd)) return 1;
     return (cmd->proc == appendCommand || cmd->proc == getsetCommand ||
             cmd->proc == incrCommand || cmd->proc == decrCommand ||
             cmd->proc == incrbyCommand || cmd->proc == decrbyCommand ||
@@ -8402,7 +8410,8 @@ static robj **rreplayBuildCanonicalRmwPayload(int dbid, struct serverCommand *cm
     }
 
     if (cmd->proc == appendCommand || cmd->proc == incrCommand || cmd->proc == decrCommand ||
-        cmd->proc == incrbyCommand || cmd->proc == decrbyCommand || cmd->proc == incrbyfloatCommand) {
+        cmd->proc == incrbyCommand || cmd->proc == decrbyCommand || cmd->proc == incrbyfloatCommand ||
+        rreplayCommandIsPartialStringWrite(cmd)) {
         robj *current = rreplayDupCurrentStringValueFromDb(dbid, argv[1]);
         if (current == NULL) {
             if (reason) *reason = "unable to read resulting string value for canonical replay";
@@ -8555,7 +8564,7 @@ static int rreplayCommandIsSupported(struct serverCommand *cmd, robj **argv, int
         return 0;
     }
 
-    if (rreplayCommandIsRiskyRmw(cmd, argv, argc)) {
+    if (rreplayCommandIsRiskyRmw(cmd, argv, argc) && !rreplayCommandIsPartialStringWrite(cmd)) {
         if (reason) *reason = "command is temporarily blocked in replay (risky read-modify-write semantics)";
         return 0;
     }
