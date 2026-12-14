@@ -92,6 +92,7 @@ static void mmSlotAppliedNote(const char *origin, int slot, unsigned long long r
 static void mmSlotAppliedNoteFrame(const char *origin, unsigned long long replay_id, robj **argv, int argc);
 static void mmSlotAppliedForget(const char *origin);
 static void mmSlotAppliedMerge(const rdbSaveInfo *rsi);
+static void mmClusterSendWaiting(int force);
 static int mmClusterLinkCheck(valkeyUpstreamRuntime *runtime, const unsigned char *own, uint64_t *progressp, uint64_t *digestp);
 static uint64_t *mmClusterSlotGcCutoffs(void);
 static void mmClusterUnlinkReceive(sds origin, unsigned long long claim);
@@ -879,6 +880,8 @@ static valkeyUpstreamRuntime *ensureUpstreamRuntimeEntry(const char *host, int p
     runtime->mm_digest_unsupported = 0;
     runtime->mm_links_unsupported = 0;
     runtime->mm_boot_unsupported = 0;
+    runtime->mm_waiting_unsupported = 0;
+    runtime->mm_waiting_sent = ULLONG_MAX;
     runtime->mm_cover_unsupported = 0;
     runtime->mm_wallclock_unsupported = 0;
     runtime->mm_wall_next = 0;
@@ -1203,6 +1206,11 @@ static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
                         serverLog(LL_NOTICE, "Upstream %s:%d does not support REPLCONF mm-boot. It uses only the dedupe window to find copies of frames of this node.",
                                   runtime->host ? runtime->host : "?", runtime->port);
                     runtime->mm_boot_unsupported = 1;
+                } else if (strstr(line, "mm-waiting")) {
+                    if (!runtime->mm_waiting_unsupported)
+                        serverLog(LL_NOTICE, "Upstream %s:%d does not support REPLCONF mm-waiting. Its convergence check does not know the frames of this node that wait for a map.",
+                                  runtime->host ? runtime->host : "?", runtime->port);
+                    runtime->mm_waiting_unsupported = 1;
                 } else if (strstr(line, "mm-links")) {
                     if (!runtime->mm_links_unsupported)
                         serverLog(LL_NOTICE, "Upstream %s:%d does not support REPLCONF mm-links. Relays use flooding while it is a member.",
@@ -1240,6 +1248,7 @@ static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
 
         if (should_disconnect) return C_ERR;
     }
+    mmClusterSendWaiting(0);
     return C_OK;
 }
 
@@ -1316,6 +1325,8 @@ static void connectConfiguredUpstreamForwardLink(connection *conn) {
     runtime->mm_digest_unsupported = 0;
     runtime->mm_links_unsupported = 0;
     runtime->mm_boot_unsupported = 0;
+    runtime->mm_waiting_unsupported = 0;
+    runtime->mm_waiting_sent = ULLONG_MAX;
     runtime->mm_cover_unsupported = 0;
     runtime->mm_wallclock_unsupported = 0;
     runtime->mm_wall_next = 0;
@@ -2127,6 +2138,7 @@ typedef struct mmOriginProgress {
     int peer_repair;
     uint64_t peer_gc_clock;
     int peer_gc_known;
+    unsigned long long peer_waiting;
     time_t differ_since;
     uint64_t differ_applied;
     int repair_asked;
@@ -3570,6 +3582,7 @@ static void upstreamRuntimeSendClockHeartbeats(void) {
         return;
     }
     mmClockSkewCron();
+    if (server.cluster_enabled) mmClusterSendWaiting(1);
     char value[96];
     int value_len = -1;
     char digest[64];
@@ -3951,12 +3964,12 @@ sds replicationMMOriginProgressInfo(sds info) {
     while ((de = dictNext(di)) != NULL) {
         mmOriginProgress *p = dictGetVal(de);
         info = sdscatprintf(info,
-                            "mm_origin_%d:id=%s,direct=%d,heartbeat=%d,gap=%d,boot=%llu,replay_id=%llu,clock=%llu,cover=%llu,max_clock=%llu,peer_min=%llu,peer_members=%llx,peer_closed=%d,age=%lld,digest=%s,gc_cutoff=%llu\r\n",
+                            "mm_origin_%d:id=%s,direct=%d,heartbeat=%d,gap=%d,boot=%llu,replay_id=%llu,clock=%llu,cover=%llu,max_clock=%llu,peer_min=%llu,peer_members=%llx,peer_closed=%d,age=%lld,digest=%s,gc_cutoff=%llu,waiting=%llu\r\n",
                             n++, (char *)dictGetKey(de), p->direct, p->heartbeat, p->gap, p->boot, p->replay_id, (unsigned long long)p->clock,
                             (unsigned long long)p->cover, (unsigned long long)p->max_clock,
                             (unsigned long long)p->peer_min, (unsigned long long)p->peer_members, p->peer_closed,
                             (long long)(server.unixtime - p->updated), mmDigestStateName(p->digest_state),
-                            (unsigned long long)(p->peer_gc_known ? p->peer_gc_clock : 0));
+                            (unsigned long long)(p->peer_gc_known ? p->peer_gc_clock : 0), p->peer_waiting);
     }
     dictReleaseIterator(di);
     return info;
@@ -10435,7 +10448,9 @@ static valkeyUpstreamRuntime *mmPeerClusterOwner(mmPeerCluster *pc, int slot) {
  * - digest: the XOR of the clock digests of the slots of S
  * - progress: a hash of S and, for each origin that owns a slot of S in a cluster (this node, the peer node, the owners in
  *   the other peer clusters), the highest replay id of its frames with a write in S that this node processed
- * Return 0 if S is empty or not known: no map, or an owner without a known origin ID. */
+ * Return 0 if S is empty or not known: no map, or an owner without a known origin ID. Also 0 while an origin has a
+ * frame for the cluster of this node that waits for a map (REPLCONF mm-waiting) and that is older than its highest
+ * replay id in S: this node has a newer frame of the origin without that frame. */
 static int mmClusterLinkCheck(valkeyUpstreamRuntime *runtime, const unsigned char *own, uint64_t *progressp, uint64_t *digestp) {
     mmPeerCluster *pc = runtime->mm_cluster;
     if (pc == NULL || pc->owner == NULL || runtime->peer_origin_id == NULL || !isValidReplicationUUID(runtime->peer_origin_id))
@@ -10508,6 +10523,11 @@ static int mmClusterLinkCheck(valkeyUpstreamRuntime *runtime, const unsigned cha
         uint64_t max = 0;
         for (int slot = 0; ids && slot < CLUSTER_SLOTS; slot++)
             if ((sbits[slot / 8] & (1 << (slot % 8))) && ids[slot] > max) max = ids[slot];
+        mmOriginProgress *p = k > 0 ? mmOriginProgressLookup((sds)origins[k], 0) : NULL;
+        if (p && p->peer_waiting != 0 && p->peer_waiting < max) {
+            zfree(origins);
+            return 0;
+        }
         progress ^= mmAppliedEntryHash(origins[k], (unsigned long long)max);
     }
     zfree(origins);
@@ -10555,6 +10575,53 @@ static void mmClusterQueueFrame(valkeyUpstreamRuntime *runtime, sds frame, unsig
     if (upstreamRuntimeLinkIsUp(runtime)) upstreamRuntimeSendReplayFrameNow(runtime, entry);
 }
 
+/* The lowest replay id of the frames of this node that wait for a map of a peer cluster (pc->moved), 0 if none. */
+static unsigned long long mmClusterWaitingMin(mmPeerCluster *pc) {
+    unsigned long long min = 0;
+    listIter li;
+    listNode *ln;
+    listRewind(pc->moved, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        rreplayPendingFrame *entry = listNodeValue(ln);
+        if (min == 0 || entry->replay_id < min) min = entry->replay_id;
+    }
+    return min;
+}
+
+static int mm_cluster_waiting_dirty = 0;
+
+/* Send REPLCONF mm-waiting <replay-id> (mmClusterWaitingMin() of its cluster) on each link to a peer node when the
+ * value changes, and once on each new link. The peer node can have a newer frame of this node without these frames, so
+ * its convergence check waits (mmClusterLinkCheck()). Without force only after a frame starts to wait, so the peer node
+ * knows it before the next frames of this node. A routed frame goes on a link before the new value. */
+static void mmClusterSendWaiting(int force) {
+    if (!force && !mm_cluster_waiting_dirty) return;
+    mm_cluster_waiting_dirty = 0;
+    if (!mmClusterActive() || server.mm_peer_clusters == NULL) return;
+    listIter li;
+    listNode *ln;
+    listRewind(server.mm_peer_clusters, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        mmPeerCluster *pc = listNodeValue(ln);
+        unsigned long long min = mmClusterWaitingMin(pc);
+        listIter ri;
+        listNode *rn;
+        listRewind(server.upstream_runtime, &ri);
+        while ((rn = listNext(&ri)) != NULL) {
+            valkeyUpstreamRuntime *runtime = listNodeValue(rn);
+            if (runtime->mm_cluster != pc || runtime->mm_waiting_unsupported || runtime->mm_unlink_sent || runtime->mm_waiting_sent == min ||
+                !upstreamRuntimeLinkIsUp(runtime))
+                continue;
+            char value[32];
+            int len = snprintf(value, sizeof(value), "%llu", min);
+            const char *argv[] = {"REPLCONF", "mm-waiting", value};
+            size_t lens[] = {8, 10, (size_t)len};
+            queueUpstreamForwardCommand(runtime->link_client, 3, argv, lens);
+            runtime->mm_waiting_sent = min;
+        }
+    }
+}
+
 static void mmPeerClusterParkFrame(mmPeerCluster *pc, sds frame, unsigned long long replay_id) {
     rreplayPendingFrame *entry = zmalloc(sizeof(*entry));
     entry->replay_id = replay_id;
@@ -10564,6 +10631,7 @@ static void mmPeerClusterParkFrame(mmPeerCluster *pc, sds frame, unsigned long l
     entry->clock = mmFrameClock(frame);
     listAddNodeTail(pc->moved, entry);
     pc->refresh = 1;
+    mm_cluster_waiting_dirty = 1;
     if (server.rreplay_pending_max_entries <= 0) return;
     unsigned long dropped = 0;
     while ((long long)listLength(pc->moved) > server.rreplay_pending_max_entries) {
@@ -10712,6 +10780,7 @@ static int mmClusterFrameMoved(valkeyUpstreamRuntime *runtime, const char *line,
     entry->moved = 1;
     listLinkNodeTail(pc->moved, ln);
     pc->refresh = 1;
+    mm_cluster_waiting_dirty = 1;
     return C_OK;
 }
 
@@ -11714,7 +11783,7 @@ static void mmClusterCron(void) {
             continue;
         }
         if (pc->conn && server.unixtime - pc->conn_time > MM_CLUSTER_MAP_TIMEOUT) mmPeerClusterFail(pc, "timeout");
-        if (pc->conn || server.unixtime - pc->last_attempt < 1) continue;
+        if (pc->conn || server.unixtime - pc->last_attempt < 1 || server.debug_mm_map_pause) continue;
         if (pc->owner == NULL || pc->refresh || server.unixtime - pc->map_time >= server.mm_cluster_map_interval) mmPeerClusterStartRefresh(pc);
     }
     if (!mmClusterActive()) {
@@ -11776,9 +11845,9 @@ sds replicationMMClusterInfo(sds info) {
         listNode *rn;
         listRewind(server.upstream_runtime, &ri);
         while ((rn = listNext(&ri)) != NULL) links += ((valkeyUpstreamRuntime *)listNodeValue(rn))->mm_cluster == pc;
-        info = sdscatprintf(info, "mm_cluster_peer%lu:seed=%s:%d,state=%s,primaries=%d,slots=%d,links=%lu,waiting_frames=%lu,map_age=%lld\r\n",
+        info = sdscatprintf(info, "mm_cluster_peer%lu:seed=%s:%d,state=%s,primaries=%d,slots=%d,links=%lu,waiting_frames=%lu,waiting_min=%llu,map_age=%lld\r\n",
                             id++, pc->seed_host, pc->seed_port, pc->owner == NULL ? "unknown" : (pc->error ? "stale" : "ok"),
-                            pc->nodes_count, slots, links, listLength(pc->moved),
+                            pc->nodes_count, slots, links, listLength(pc->moved), mmClusterWaitingMin(pc),
                             pc->owner ? (long long)(server.unixtime - pc->map_time) : -1LL);
     }
     return info;
@@ -11791,9 +11860,10 @@ static void rreplaySendLocalFrame(robj **frame_argv, int frame_argc, unsigned lo
     replicationFeedReplicas(-1, frame_argv, frame_argc);
 
     sds frame = encodeRespCommandFromArgv(frame_argv, frame_argc);
-    if (frame && server.cluster_enabled)
+    if (frame && server.cluster_enabled) {
         mmClusterRouteLocalFrame(frame_argv, frame_argc, frame, replay_id);
-    else if (frame)
+        mmClusterSendWaiting(0);
+    } else if (frame)
         fanoutRReplayFrameToUpstreams(frame, replay_id, NULL, 1, NULL);
     if (frame) sdsfree(frame);
     freeOwnedArgvVector(frame_argv, frame_argc);
@@ -13006,6 +13076,20 @@ void replconfCommand(client *c) {
                 return;
             }
             addReplyStatusFormat(c, "MMORIGIN %s", server.mm_origin_id);
+            return;
+        } else if (!strcasecmp(objectGetVal(c->argv[j]), "mm-waiting")) {
+            long long waiting;
+            if (!server.cluster_enabled || !server.active_replica || !server.multi_master || !clientIsRReplayPeerLink(c) ||
+                c->repl_data->replica_uuid == NULL) {
+                addReplyError(c, "REPLCONF mm-waiting is valid only on a multi-master peer link in cluster mode");
+                return;
+            }
+            if (getLongLongFromObject(c->argv[j + 1], &waiting) != C_OK || waiting < 0) {
+                addReplyError(c, "Invalid REPLCONF mm-waiting value");
+                return;
+            }
+            mmOriginProgressLookup(c->repl_data->replica_uuid, 1)->peer_waiting = (unsigned long long)waiting;
+            addReply(c, shared.ok);
             return;
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "mm-wallclock")) {
             long long t0;

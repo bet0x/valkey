@@ -358,8 +358,9 @@ Checks (`INFO multimaster` on a primary):
 
 - `multi_master:1` on each primary, `multi_master:0` and `mm_status:disabled` on each replica. A replica is a plain replica of its primary.
   After a failover, the new primary starts its links to the other cluster.
-- `mm_cluster_peer0:seed=...,state=ok,primaries=3,slots=16384,links=1,waiting_frames=0,map_age=...`: `links` is the
-  number of primaries of the peer cluster that own a slot of this node.
+- `mm_cluster_peer0:seed=...,state=ok,primaries=3,slots=16384,links=1,waiting_frames=0,waiting_min=0,map_age=...`:
+  `links` is the number of primaries of the peer cluster that own a slot of this node. `waiting_frames` is the number of
+  frames of this node that wait for a map of the peer cluster, and `waiting_min` the lowest replay id of them.
 - `mm_cluster_moved_rejected`, `mm_cluster_moved_frames`: frames for a slot that moved in the peer cluster, sent again
   to the new owner.
 - `mm_cluster_merge`, `mm_cluster_merges`, `mm_cluster_merge_failures`, `mm_cluster_merges_served`: full syncs with merge
@@ -396,4 +397,6 @@ Rules and limits:
    `mm_origin_N` line of the peer node). A tombstone in a common slot stays until each owner of the slot in all clusters
    can remove it (`gc_cutoff=` is the GC progress clock that the peer node sends), so the digests stay equal. The RDB
    keeps the progress values of the check (AUX `mm-slot-applied`), and the merges after a restart or a failover bring
-   them, so the state is `match` again without new writes.
+   them, so the state is `match` again without new writes. While a frame of an origin waits for a map of a peer cluster
+   (`waiting=` on the `mm_origin_N` line of the origin, sent with `REPLCONF mm-waiting`), the links that have a newer
+   frame of that origin stay `unknown`, not `diverged`.

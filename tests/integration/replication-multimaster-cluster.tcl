@@ -41,7 +41,7 @@ proc mm_origin_ids {idx} {
     return $ids
 }
 
-# Return field (digest or gc_cutoff) of the progress line of origin on node idx (R index), or {} if there is no line.
+# Return field (digest, gc_cutoff or waiting) of the progress line of origin on node idx (R index), or {} if there is no line.
 proc mm_origin_field {idx origin field} {
     foreach line [split [R $idx INFO replication multimaster] "\r\n"] {
         if {[regexp "^mm_origin_\[0-9\]+:id=$origin,.*,$field=(\[^,\]+)" $line -> value]} { return $value }
@@ -1683,5 +1683,132 @@ mm_start_two_clusters 1 1 1 1 {tags {"repl external:skip cluster"}} {
         } else {
             fail "the convergence check is not match after the merges: [mm_origin_field 0 [mm_origin_id_of 2] digest] [mm_origin_field 2 [mm_origin_id_of 0] digest]"
         }
+    }
+}
+
+# Three clusters: A (R0, replica R1), B (R2 and R3) and C (R4, replica R5). C0 is a third origin for the link A0-B0.
+mm_start_clusters {{1 1} {2 0} {1 1}} {tags {"repl external:skip cluster"}} {
+    foreach i {0 2 3 4} {
+        R $i CONFIG SET mm-divergence-confirm-time 1
+        R $i CONFIG SET multi-master-peers-map-interval 1
+    }
+    R 2 CONFIG SET cluster-require-full-coverage no
+    R 3 CONFIG SET cluster-require-full-coverage no
+    wait_for_condition 200 100 {
+        [mm_cluster_merges_done 0 1] && [mm_cluster_merges_done 2 3]
+    } else {
+        fail "the first contact merges did not complete"
+    }
+
+    test "MM cluster: a moved frame of a third origin does not make a divergence on a link (mm-waiting)" {
+        set slot 9000
+        while {[R 3 CLUSTER COUNTKEYSINSLOT $slot] != 0} { incr slot }
+        R 4 DEBUG MM-MAP-PAUSE 1
+        set b0 [R 2 CLUSTER MYID]
+        R 3 CLUSTER SETSLOT $slot NODE $b0
+        R 2 CLUSTER SETSLOT $slot NODE $b0
+        wait_for_condition 1000 50 {
+            [mm_cluster_consistent 2 2]
+        } else {
+            fail "cluster B did not agree on the new owner"
+        }
+        wait_for_condition 100 100 {
+            [mm_links_digest {0 2 2 0} match]
+        } else {
+            fail "the convergence check of A0-B0 is not match after the new map"
+        }
+        set k1 [mm_key_in_slot moved: $slot]
+        set k2 [mm_key_in_slot after: 100]
+        R 4 SET $k1 one
+        wait_for_condition 100 50 {
+            [regexp {mm_cluster_peer1:[^\r\n]*waiting_min=[1-9]} [R 4 INFO replication multimaster]]
+        } else {
+            fail "the frame of C0 did not wait for the map of cluster B"
+        }
+        R 2 CLIENT PAUSE 10000 WRITE
+        R 4 SET $k2 two
+        after 1500
+        assert_morethan [mm_origin_field 2 [mm_origin_id_of 4] waiting] 0
+        R 2 CLIENT UNPAUSE
+        wait_for_condition 100 50 {
+            [R 2 GET $k2] eq "two" && [R 0 GET $k2] eq "two" && [R 0 GET $k1] eq "one"
+        } else {
+            fail "the frames of C0 did not arrive"
+        }
+        assert_equal {} [R 2 GET $k1]
+        after 3500
+        assert_equal unknown [mm_origin_field 0 [mm_origin_id_of 2] digest]
+        assert_equal unknown [mm_origin_field 2 [mm_origin_id_of 0] digest]
+        assert_equal 0 [s 0 mm_divergence_detected]
+        assert_equal 0 [s -2 mm_divergence_detected]
+        R 4 DEBUG MM-MAP-PAUSE 0
+        wait_for_condition 100 100 {
+            [R 2 GET $k1] eq "one" && [mm_origin_field 2 [mm_origin_id_of 4] waiting] == 0 && [mm_links_digest {0 2 2 0} match]
+        } else {
+            fail "the convergence check of A0-B0 is not match after the moved frame arrived"
+        }
+        assert_equal 0 [s 0 mm_divergence_detected]
+        assert_equal 0 [s -2 mm_divergence_detected]
+    }
+
+    test "MM cluster: a frame of a third origin for a slot without an owner does not make a divergence on a link (mm-waiting)" {
+        R 4 DEBUG MM-MAP-PAUSE 0
+        set slot 12000
+        while {[R 3 CLUSTER COUNTKEYSINSLOT $slot] != 0} { incr slot }
+        R 3 CLUSTER DELSLOTS $slot
+        R 2 CLUSTER DELSLOTS $slot
+        wait_for_condition 1000 50 {
+            [mm_slot_owner_port 2 $slot] eq "" && [mm_cluster_consistent 2 2]
+        } else {
+            fail "cluster B did not remove the owner of the slot"
+        }
+        wait_for_condition 100 100 {
+            [regexp {mm_cluster_peer1:[^\r\n]*slots=16383,} [R 4 INFO replication multimaster]]
+        } else {
+            fail "C0 does not have the new map of cluster B"
+        }
+        R 4 DEBUG MM-MAP-PAUSE 1
+        R 2 CLUSTER ADDSLOTS $slot
+        wait_for_condition 1000 50 {
+            [mm_slot_owner_port 3 $slot] == [srv -2 port] && [mm_cluster_consistent 2 2]
+        } else {
+            fail "cluster B did not agree on the new owner"
+        }
+        wait_for_condition 100 100 {
+            [mm_links_digest {0 2 2 0} match]
+        } else {
+            fail "the convergence check of A0-B0 is not match after the new map"
+        }
+        set k3 [mm_key_in_slot parked: $slot]
+        set k4 [mm_key_in_slot after: 200]
+        R 2 CLIENT PAUSE 10000 WRITE
+        set rd [valkey_deferring_client -4]
+        $rd SET $k3 three
+        $rd SET $k4 four
+        $rd read
+        $rd read
+        $rd close
+        after 1500
+        assert_morethan [mm_origin_field 2 [mm_origin_id_of 4] waiting] 0
+        R 2 CLIENT UNPAUSE
+        wait_for_condition 100 50 {
+            [R 2 GET $k4] eq "four" && [R 0 GET $k4] eq "four" && [R 0 GET $k3] eq "three"
+        } else {
+            fail "the frames of C0 did not arrive"
+        }
+        assert_equal {} [R 2 GET $k3]
+        after 3500
+        assert_equal unknown [mm_origin_field 0 [mm_origin_id_of 2] digest]
+        assert_equal unknown [mm_origin_field 2 [mm_origin_id_of 0] digest]
+        assert_equal 0 [s 0 mm_divergence_detected]
+        assert_equal 0 [s -2 mm_divergence_detected]
+        R 4 DEBUG MM-MAP-PAUSE 0
+        wait_for_condition 100 100 {
+            [R 2 GET $k3] eq "three" && [mm_origin_field 2 [mm_origin_id_of 4] waiting] == 0 && [mm_links_digest {0 2 2 0} match]
+        } else {
+            fail "the convergence check of A0-B0 is not match after the parked frame arrived"
+        }
+        assert_equal 0 [s 0 mm_divergence_detected]
+        assert_equal 0 [s -2 mm_divergence_detected]
     }
 }

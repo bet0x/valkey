@@ -243,7 +243,8 @@ proc mm_cluster_setup_one {first primaries replicas} {
 proc mm_cluster_peers_ready {first primaries} {
     for {set i $first} {$i < $first + $primaries} {incr i} {
         set info [R $i INFO replication multimaster]
-        if {![regexp {mm_cluster_peer0:[^\r\n]*state=ok} $info]} { return 0 }
+        set peers [regexp -all -line {^mm_cluster_peer\d+:} $info]
+        if {$peers == 0 || [regexp -all -line {^mm_cluster_peer\d+:[^\r\n]*state=ok} $info] != $peers} { return 0 }
         if {[getInfoProperty $info active_upstream_runtime_links] < 1} { return 0 }
     }
     return 1
@@ -288,6 +289,57 @@ proc mm_two_clusters_connect {pa ra pb rb} {
     } else {
         fail "the primaries do not have links to the other cluster"
     }
+}
+
+# Start clusters with multi-master between each pair of them. layouts has a {primaries replicas} pair for each cluster.
+# The servers of each cluster follow the servers of the cluster before it (R index), primaries first, then replicas.
+# Each node has multi-master-peers with the first node of each other cluster. The code runs when all primaries have
+# links to the other clusters. options must not have overrides.
+proc mm_start_clusters {layouts options code} {
+    set n 0
+    foreach layout $layouts { incr n [expr {[lindex $layout 0] + [lindex $layout 1]}] }
+    set overrides [list cluster-enabled yes cluster-ping-interval 100 cluster-node-timeout 3000 \
+                       active-replica yes multi-master yes repl-diskless-sync-delay 0]
+    set options [concat [list overrides $overrides] $options]
+    set old_singledb $::singledb
+    set ::singledb 1
+    start_multiple_servers $n $options [list test_fixture "multi-master clusters" [list mm_clusters_setup $layouts] {} $code]
+    set ::singledb $old_singledb
+}
+
+proc mm_clusters_setup {layouts} {
+    set firsts {}
+    set first 0
+    foreach layout $layouts {
+        lassign $layout p r
+        mm_cluster_setup_one $first $p $r
+        lappend firsts $first
+        incr first [expr {$p + $r}]
+    }
+    set c 0
+    foreach layout $layouts {
+        set f [lindex $firsts $c]
+        set seeds {}
+        foreach o $firsts { if {$o != $f} { lappend seeds "127.0.0.1:[srv -$o port]" } }
+        for {set i $f} {$i < $f + [lindex $layout 0] + [lindex $layout 1]} {incr i} {
+            R $i CONFIG SET multi-master-peers [join $seeds " "]
+        }
+        incr c
+    }
+    wait_for_condition 200 50 {
+        [mm_clusters_ready $layouts $firsts]
+    } else {
+        fail "the primaries do not have links to the other clusters"
+    }
+}
+
+proc mm_clusters_ready {layouts firsts} {
+    set c 0
+    foreach layout $layouts {
+        if {![mm_cluster_peers_ready [lindex $firsts $c] [lindex $layout 0]]} { return 0 }
+        incr c
+    }
+    return 1
 }
 
 # Return 1 if the cluster client gets value<i> for each key <prefix><i>, i < count.

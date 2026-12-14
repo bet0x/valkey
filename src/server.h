@@ -1815,6 +1815,8 @@ typedef struct valkeyUpstreamRuntime {
     int mm_digest_unsupported;                   /* 1 if this upstream replied with an error to REPLCONF mm-digest. Reset on each new link. */
     int mm_links_unsupported;                    /* 1 if this upstream replied with an error to REPLCONF mm-links. Reset on each new link. */
     int mm_boot_unsupported;                     /* 1 if this upstream replied with an error to REPLCONF mm-boot. Reset on each new link. */
+    int mm_waiting_unsupported;                  /* 1 if this upstream replied with an error to REPLCONF mm-waiting. Reset on each new link. */
+    unsigned long long mm_waiting_sent;          /* Cluster mode: the last value of REPLCONF mm-waiting on this link, ULLONG_MAX if none. */
     int mm_cover_unsupported;                    /* 1 if this upstream replied with an error to REPLCONF mm-cover. Reset on each new link. */
     int mm_wallclock_unsupported;                /* 1 if this upstream replied with an error to REPLCONF mm-wallclock. Reset on each new link. */
     long long mm_wall_offset[MM_WALL_SAMPLES];   /* Wall clock of this upstream minus the wall clock of this node, in us, of each sample. */
@@ -2729,6 +2731,8 @@ struct valkeyServer {
     uint32_t debug_slot_migration_prevent_failover : 1;
     /* Multi-master debug config: when set, the old MVCC state is not removed (tombstone GC). */
     uint32_t debug_mm_gc_pause : 1;
+    /* Multi-master debug config: when set, the slot maps of the peer clusters are not refreshed. */
+    uint32_t debug_mm_map_pause : 1;
     /* Multi-master debug config: a wall clock reply of an upstream is handled as if it arrived this many us later. */
     long long debug_mm_wallclock_reply_delay;
     /* Debug config to override the failover delay (in ms). */
