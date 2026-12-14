@@ -2345,7 +2345,8 @@ static int streamRewriteStripAllLimits(client *c, int limit_idx, int end) {
 }
 
 /* XADD key [(MAXLEN [~|=] <count> | MINID [~|=] <id>) [LIMIT <entries>]] [NOMKSTREAM] <ID or *> [field value] [field
- * value] ... */
+ * value] ...
+ * With multi-master, a trim goes out as XDEL after the XADD, so the XDEL has the newer clock, also for the new entry. */
 void xaddCommand(client *c) {
     /* Parse options. */
     streamAddTrimArgs parsed_args;
@@ -2414,10 +2415,7 @@ void xaddCommand(client *c) {
         if (streamTrim(s, &parsed_args)) {
             notifyKeyspaceEvent(NOTIFY_STREAM, "xtrim", c->argv[1], c->db->id);
         }
-        if (mm) {
-            streamPropagateDelIDs(c, c->argv[1], stream_mm_trim_ids, (int)stream_mm_trim_count);
-            streamMMTrimCollect(0);
-        } else if (parsed_args.approx_trim) {
+        if (!mm && parsed_args.approx_trim) {
             /* In case our trimming was limited (by LIMIT or by ~) we must
              * re-write the relevant trim argument to make sure there will be
              * no inconsistencies in AOF loading or in the replica.
@@ -2450,6 +2448,12 @@ void xaddCommand(client *c) {
             incrRefCount(c->argv[j]);
         }
         replaceClientCommandVector(c, argc, argv);
+        if (stream_mm_trim_count) {
+            alsoPropagate(c->db->id, c->argv, c->argc, PROPAGATE_AOF | PROPAGATE_REPL, c->slot);
+            preventCommandPropagation(c);
+            streamPropagateDelIDs(c, c->argv[1], stream_mm_trim_ids, (int)stream_mm_trim_count);
+        }
+        if (parsed_args.trim_strategy != TRIM_STRATEGY_NONE) streamMMTrimCollect(0);
     } else if (!parsed_args.id_given || !parsed_args.seq_given) {
         robj *idarg = createObject(OBJ_STRING, replyid);
         rewriteClientCommandArgument(c, idpos, idarg);

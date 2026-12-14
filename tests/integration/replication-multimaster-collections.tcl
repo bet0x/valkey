@@ -677,6 +677,29 @@ start_server {overrides {save {}}} {
         assert_equal [$A hgetall c:past] [$B hgetall c:past]
     }
 
+    test {MM stream: a trim that removes the new entry of XADD removes it on all nodes} {
+        $A xadd c:xt 1-1 a 1
+        $A xadd c:xt 2-1 b 2
+        $A xadd c:xt MAXLEN 0 3-1 c 3
+        $A xadd c:xt2 MAXLEN 0 * c 3
+        $A xadd c:xt3 1-1 a 1
+        $A xadd c:xt3 MINID 9-0 5-1 d 4
+        $A xadd c:xt4 1-1 a 1
+        $A xadd c:xt4 MAXLEN 1 2-1 b 2
+        $A set c:xt:done 1
+        wait_for_condition 100 50 {
+            [$B exists c:xt:done] == 1
+        } else {
+            fail "the writes did not replicate"
+        }
+        foreach k {c:xt c:xt2 c:xt3} {
+            assert_equal 0 [$A xlen $k]
+            assert_equal 0 [$B xlen $k] "$k on B"
+        }
+        assert_equal [$A xrange c:xt4 - +] [$B xrange c:xt4 - +]
+        assert_equal {{2-1 {b 2}}} [$B xrange c:xt4 - +]
+    }
+
     test {MM: a local delete of a primary in a mesh does not send SELECT back and forth} {
         $A select 5
         $A hset c:loop f1 1 f2 2

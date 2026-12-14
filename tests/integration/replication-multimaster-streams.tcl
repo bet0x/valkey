@@ -168,7 +168,7 @@ start_server {overrides {save {}}} {
             $A xdel mms:out 9-9
         }]
         assert_equal 2 [llength $frames]
-        assert_match {multi 2 9 * 4 xdel mms:out 1-1 2-1 9 * 5 xadd mms:out 3-1 f c} [string tolower [lrange [lindex $frames 0] 5 end]]
+        assert_match {multi 2 9 * 5 xadd mms:out 3-1 f c 9 * 4 xdel mms:out 1-1 2-1} [string tolower [lrange [lindex $frames 0] 5 end]]
         assert_equal {xdel mms:out 3-1} [string tolower [lrange [lindex $frames 1] 5 end]]
     }
 

@@ -235,8 +235,6 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
     }
 }
 
-set ::mmc_mesh_skip {{xadd x:2 MAXLEN 0 * f v}}
-
 proc mmc_digest_state {r id} {
     foreach line [split [$r info multimaster] "\r\n"] {
         if {[regexp "^mm_origin_\[0-9\]+:id=$id,.*,digest=(\[a-z\]+)" $line -> state]} {return $state}
@@ -299,10 +297,7 @@ start_server {overrides {save {}}} {
 
     test {MM content: the nodes of a mesh have the same digest after element writes of each type} {
         foreach cmds [list [mmc_hash_cmds] [mmc_set_cmds] [mmc_zset_cmds] [mmc_stream_cmds]] {
-            foreach cmd $cmds {
-                if {[lsearch -exact $::mmc_mesh_skip $cmd] >= 0} continue
-                catch {$A {*}$cmd}
-            }
+            foreach cmd $cmds { catch {$A {*}$cmd} }
         }
         $B hset h:b a 1
         $B sadd s:b a
