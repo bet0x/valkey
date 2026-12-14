@@ -13,7 +13,6 @@ struct client;
 struct serverDb;
 struct serverCommand;
 struct serverObject;
-struct rio;
 
 /* A local list write of a multi-master node, from mmListBeforeCall() to mmListCallRelease(). */
 typedef struct mmListCall {
