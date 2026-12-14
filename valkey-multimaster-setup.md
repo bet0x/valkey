@@ -320,7 +320,15 @@ valkey-cli -p 6379 CONFIG SET multi-master-no-forward no
    - Or use one key for each node (`hits:{node-a}`, `hits:{node-b}`) and add the values when you read them.
 13. A write that computes a key from other keys (RENAME, COPY, MOVE, SUNIONSTORE and the other STORE commands, SORT STORE, BITOP, PFMERGE) goes to the peers as its result: a RESTORE of each written key (or a DEL), so all nodes get the same value, also if a source key has a concurrent write on another node. SMOVE goes as SREM and SADD of the member. A RENAME or a STORE of a large key sends the full value of the key.
 14. The clock skew check (`mm_clock_skew_us`, `mm-max-clock-skew`) uses only the part of the skew that the samples prove: each sample is moved to 0 by half of its round trip time. A link with a queue or a busy node does not give a false skew.
-15. Treat this guide as an experimental validation setup.
+15. Reply blocking (`bio-aof-offload-enabled yes` with `appendonly yes` and `appendfsync always`) holds the replies of
+   a primary until their AOF records are on disk. INFO multimaster `mm_aof_reply_blocking` shows the mode of a node:
+   - `on`: a node without an upstream, or a primary in a cluster. The ACK of a frame of a peer also waits for the
+     fsync, so the peer keeps the frame in its queue until then. After a merge (cluster mode) the node holds all
+     replies until the AOF rewrite of the merge ends: the merged keys are on disk only then.
+   - `sync`: a standalone node with an upstream. It writes and fsyncs the AOF before its replies, without the BIO
+     offload. Durability is the same.
+   - `off`: reply blocking is not configured.
+16. Treat this guide as an experimental validation setup.
 
 ## 10) Multi-master between clusters (cluster mode)
 

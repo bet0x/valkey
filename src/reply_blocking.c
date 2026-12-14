@@ -84,7 +84,7 @@ long long getAofDurableOffset(void) {
      * to an INCR file the manifest does not reference yet, so nothing new is
      * durable until the rewrite completes. Hold at what was already released,
      * like beforeSleep() holds fsynced_reploff for WAITAOF. */
-    if (server.aof_state == AOF_WAIT_REWRITE) {
+    if (server.aof_state == AOF_WAIT_REWRITE || replicationMMMergeNotOnDisk()) {
         return server.reply_blocking.previous_acked_offset;
     }
     if (server.reply_blocking.aof_paused) {
@@ -258,6 +258,8 @@ static bool clientEligibleForResponseTracking(client *c) {
      * connection to hold a reply on, and may be pooled and reused while it
      * would still be on clients_waiting_ack. */
     if (c->flag.fake) return false;
+
+    if (replicationMMAckWaitsForDisk(c)) return true;
 
     bool is_keyspace_global_cmd = IS_KEYSPACE_GLOBAL(c->cmd);
 
@@ -1035,6 +1037,8 @@ void finalizeCommandReplyBlocking(client *c) {
         blocking_repl_offset = server.primary_repl_offset;
     }
 
+    if (tracked && replicationMMAckWaitsForDisk(c)) blocking_repl_offset = server.primary_repl_offset;
+
     /* A key read in the same unit that modified it still carries the LLONG_MAX
      * placeholder when the read is checked. The unit has ended by now, so the
      * key's final offset is the current one. */
@@ -1165,6 +1169,16 @@ static void holdReadsUntilInitialRewriteDone(void) {
     }
 }
 
+/* A multi-master merge changed keys that are on disk only after the next AOF
+ * rewrite (replicationMMMergeNotOnDisk()). Hold all replies until then: reads
+ * of each database and the writes, as during the first rewrite of the AOF. */
+void replyBlockingHoldUntilRewrite(void) {
+    server.reply_blocking.previous_acked_offset = -1;
+    for (int i = 0; i < server.dbnum; i++) {
+        if (server.db[i] != NULL) server.db[i]->dirty_repl_offset = server.primary_repl_offset;
+    }
+}
+
 /* A replica writes its AOF synchronously and tracks no dirty keys, so once it
  * is promoted its reads are served right away. Write and fsync what it
  * received from its primary first, so nothing it serves as a primary is
@@ -1249,10 +1263,18 @@ static void dropUndurableTailOnDemotion(void) {
 }
 
 /* Clear the primary-only reply-blocking state when this node becomes a
- * replica. was_primary is true when it was a primary just before. */
+ * replica. was_primary is true when it was a primary just before.
+ *
+ * A multi-master node keeps its data when it gets an upstream (the sync is a
+ * merge), so its writes are not lost: write and fsync the AOF, then release the
+ * held replies. All its writes are then on disk, so nothing is tracked as not
+ * durable: the replica links (its peers) stay and reads are served. */
 void replyBlockingClearPrimaryState(bool was_primary) {
     if (!isReplyBlockingEnabled()) return;
-    if (was_primary) {
+    if (was_primary && server.active_replica && server.multi_master) {
+        replyBlockingResetPrimaryState(false);
+        replyBlockingClearDatasetState();
+    } else if (was_primary) {
         /* Drain already-durable tracking so demoted_with_undurable_writes is
          * only set when undurable writes remain. */
         long long durable = getDurablyCommittedOffset();

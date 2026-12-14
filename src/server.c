@@ -6813,6 +6813,7 @@ static sds genMultiMasterInfoString(sds info) {
             "mm_clock_skew_peers:%d\r\n", server.mm_clock_skew_peers,
             "mm_clock_skew_refusing:%d\r\n", server.mm_clock_skew_refusing,
             "mm_clock_skew_refused_writes:%llu\r\n", server.mm_clock_skew_refused_writes,
+            "mm_aof_reply_blocking:%s\r\n", !isReplyBlockingEnabled() ? "off" : (iAmPrimary() ? "on" : "sync"),
             "mm_functions_inactive:%lu\r\n", mm_func_inactive,
             "mm_functions_deletes:%lu\r\n", mm_func_deletes,
             "mm_functions_digest:%016llx\r\n", mm_func_digest,

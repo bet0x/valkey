@@ -7742,7 +7742,9 @@ static int mvccMergeLoadedKey(serverDb *db, sds key, robj *val, long long *expir
     mvccMergeTakePeerValue(db->id, &keyobj, pe, &pv, &meta, final_expire, val->type, 1);
     zfree(mtb);
     mvccMergeTakePeerList(db->id, &keyobj, rsi);
-    signalModifiedKey(NULL, db, &keyobj);
+    robj *signal_key = createStringObject(key, sdslen(key));
+    signalModifiedKey(NULL, db, signal_key);
+    decrRefCount(signal_key);
     return 1;
 }
 
@@ -9523,6 +9525,14 @@ void replicationFeedReplicas(int dictid, robj **argv, int argc) {
 
 static int clientIsRReplayPeerLink(const client *c) {
     return c && c->repl_data && (c->repl_data->replica_capa & REPLICA_CAPA_RREPLAY_PEER);
+}
+
+/* Return 1 if the reply of the command of c is the ACK of a frame on a peer link (RREPLAY). With reply blocking the ACK
+ * waits until all writes of this node up to the end of the command are on disk (finalizeCommandReplyBlocking()), for an
+ * applied frame and also for a stale frame, whose newer local value can still be lost. The sender removes a frame from
+ * its queue at the ACK, and its progress claim moves past it. */
+int replicationMMAckWaitsForDisk(const client *c) {
+    return c->cmd && c->cmd->proc == rreplayCommand && clientIsRReplayPeerLink(c);
 }
 
 /* Return 1 if c is a multi-master peer link: its frames wait while this node loads its data (canParseCommand()). */
@@ -11433,8 +11443,41 @@ static valkeyUpstreamRuntime *mmClusterRuntimeAt(const char *host, int port) {
     return runtime && runtime->mm_cluster ? runtime : NULL;
 }
 
+static int mm_merge_aof_wait = 0;
+
+/* With reply blocking, the keys that a merge changed are not on disk until the AOF rewrite that the merge schedules
+ * ends (the merge does not write them to the AOF). A primary holds all replies from the merge until then, as for the
+ * first rewrite of the AOF (replyBlockingHoldUntilRewrite()). mm_merge_aof_wait: 0 nothing waits, 1 a rewrite must
+ * start, 2 the rewrite that has the merged keys runs. A rewrite that fails or stops goes back to 1, and a new one is
+ * scheduled. */
+static void replicationMMMergeAofHold(void) {
+    if (!isPrimaryReplyBlockingEnabled() || server.aof_state != AOF_ON) return;
+    mm_merge_aof_wait = 1;
+    replyBlockingHoldUntilRewrite();
+}
+
+int replicationMMMergeNotOnDisk(void) {
+    return mm_merge_aof_wait != 0 && server.aof_state == AOF_ON;
+}
+
+void replicationMMAofRewriteStarted(void) {
+    if (mm_merge_aof_wait == 1) mm_merge_aof_wait = 2;
+}
+
+void replicationMMAofRewriteEnded(int ok) {
+    if (mm_merge_aof_wait != 2) return;
+    if (ok) {
+        mm_merge_aof_wait = 0;
+        notifyReplyBlockingProgress();
+    } else {
+        mm_merge_aof_wait = 1;
+        server.aof_rewrite_scheduled = 1;
+    }
+}
+
 /* Merge the received RDB into the local data (the code of the full sync with merge). If the merge changed the data,
- * the replicas of this node do a full sync, and the AOF is rewritten. Not during a pause of the replication (a manual
+ * the replicas of this node do a full sync, and the AOF is rewritten. The keys that the merge changed are stamped
+ * as one execution unit (postExecutionUnitOperations()), as for the other writers of the cron. Not during a pause of the replication (a manual
  * failover): the merge waits, so the replicas stay connected and the failover can complete. */
 static void mmMergeSessionLoad(void) {
     mmMergeSession *s = mm_merge;
@@ -11451,9 +11494,11 @@ static void mmMergeSessionLoad(void) {
         mvccMergeDiscardPending();
     }
     replicationMMAfterMerge();
+    if (server.execution_nesting == 0) postExecutionUnitOperations();
     if (server.mm_merge_changes_last > 0) {
         server.dirty += server.mm_merge_changes_last;
         if (server.aof_state == AOF_ON) server.aof_rewrite_scheduled = 1;
+        replicationMMMergeAofHold();
     }
     rdbFreeSaveInfo(&rsi);
     if (retval != RDB_OK) {
@@ -18353,9 +18398,12 @@ void replicationCron(void) {
 /* A replica sync must not start while reply blocking waits for the initial
  * AOF rewrite to be scheduled: the sync would wait for writes to become
  * durable, which they cannot until the rewrite runs, and the rewrite cannot
- * start while the sync runs. serverCron() starts the rewrite first. */
+ * start while the sync runs. serverCron() starts the rewrite first. The same
+ * for the rewrite after a multi-master merge (replicationMMMergeAofHold()): the
+ * sync would send merged keys that are not on disk yet. */
 int replicationWaitsForAofRewrite(void) {
-    return isReplyBlockingEnabled() && server.aof_state == AOF_WAIT_REWRITE && server.aof_rewrite_scheduled;
+    return isReplyBlockingEnabled() && (server.aof_state == AOF_WAIT_REWRITE || mm_merge_aof_wait == 1) &&
+           server.aof_rewrite_scheduled;
 }
 
 int shouldStartChildReplication(int *mincapa_out, int *req_out, int *rdbver_out) {

@@ -198,6 +198,7 @@ void replyBlockingTrackKeyRead(struct serverDb *db, struct serverObject *key);
 void beginCommandReplyBlocking(struct client *c);
 void finalizeCommandReplyBlocking(struct client *c);
 void notifyReplyBlockingProgress(void);
+void replyBlockingHoldUntilRewrite(void);
 void replyBlockingPublishDurableOffset(void);
 long long replyBlockingDurableOffsetForThreads(void);
 

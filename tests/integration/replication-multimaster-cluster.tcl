@@ -76,13 +76,6 @@ proc mm_cluster_merges_done {first n} {
     return 1
 }
 
-proc mm_cluster_has_keys {cluster prefix value count} {
-    for {set i 0} {$i < $count} {incr i} {
-        if {[$cluster get "$prefix$i"] ne "$value$i"} { return 0 }
-    }
-    return 1
-}
-
 start_server {tags {"repl external:skip"}} {
     test "MM cluster: multi-master-peers needs cluster mode" {
         catch {r CONFIG SET multi-master-peers 127.0.0.1:7000} err

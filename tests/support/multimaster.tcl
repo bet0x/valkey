@@ -290,6 +290,14 @@ proc mm_two_clusters_connect {pa ra pb rb} {
     }
 }
 
+# Return 1 if the cluster client gets value<i> for each key <prefix><i>, i < count.
+proc mm_cluster_has_keys {cluster prefix value count} {
+    for {set i 0} {$i < $count} {incr i} {
+        if {[$cluster get "$prefix$i"] ne "$value$i"} { return 0 }
+    }
+    return 1
+}
+
 # Return a key name that starts with prefix and is in the slot.
 proc mm_key_in_slot {prefix slot} {
     for {set i 0} {$i < 1000000} {incr i} {

@@ -3878,6 +3878,7 @@ int rewriteAppendOnlyFileBackground(void) {
         server.aof_rewrite_scheduled = 0;
         server.aof_rewrite_time_start = time(NULL);
         server.aof_rewrite_use_rdb_preamble = server.aof_use_rdb_preamble;
+        replicationMMAofRewriteStarted();
         return C_OK;
     }
     return C_OK; /* unreached */
@@ -3995,6 +3996,7 @@ int getBaseAndIncrAppendOnlyFilesNum(aofManifest *am) {
 /* A background append only file rewriting (BGREWRITEAOF) terminated its work.
  * Handle this. */
 void backgroundRewriteDoneHandler(int exitcode, int bysignal) {
+    int mm_rewrite_ok = 0;
     if (!bysignal && exitcode == 0) {
         char tmpfile[256];
         long long now = ustime();
@@ -4110,6 +4112,7 @@ void backgroundRewriteDoneHandler(int exitcode, int bysignal) {
         server.stat_aofrw_consecutive_failures = 0;
 
         serverLog(LL_NOTICE, "Background AOF rewrite finished successfully");
+        mm_rewrite_ok = 1;
         /* Change state from WAIT_REWRITE to ON if needed */
         if (server.aof_state == AOF_WAIT_REWRITE) {
             server.aof_state = AOF_ON;
@@ -4140,6 +4143,7 @@ void backgroundRewriteDoneHandler(int exitcode, int bysignal) {
     }
 
 cleanup:
+    replicationMMAofRewriteEnded(mm_rewrite_ok);
     aofRemoveTempFile(server.child_pid, 0);
     /* Clear AOF buffer and delete temp incr aof for next rewrite. */
     if (server.aof_state == AOF_WAIT_REWRITE) {
