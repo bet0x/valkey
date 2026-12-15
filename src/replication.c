@@ -4875,6 +4875,59 @@ static const mvccClock *mvccGetElemClock(mvccKeyElems *e, struct serverCommand *
     return de ? dictGetVal(de) : &e->reset;
 }
 
+typedef struct mvccPhElem {
+    int path;
+    int field;
+    int value;
+} mvccPhElem;
+
+/* The elements of a path hash write: PHSET and PHMSET (path, field and value), PHDEL with fields (path and field,
+ * value -1). Return the number of elements (*out, free it with zfree()), or 0 if the command is not such a write. */
+static int mvccPathHashElems(struct serverCommand *cmd, robj **argv, int argc, mvccPhElem **out) {
+    *out = NULL;
+    if (cmd == NULL || argc < 4) return 0;
+    if (cmd->proc == phdelCommand) {
+        mvccPhElem *el = zmalloc(sizeof(*el) * (argc - 3));
+        for (int i = 3; i < argc; i++) el[i - 3] = (mvccPhElem){2, i, -1};
+        *out = el;
+        return argc - 3;
+    }
+    if (cmd->proc != phsetCommand && cmd->proc != phmsetCommand) return 0;
+    int single = cmd->proc == phsetCommand;
+    mvccPhElem *el = NULL;
+    int n = 0, cap = 0, pos = 2;
+    while (pos < argc) {
+        int path = pos++;
+        if (single && pos < argc && sdsEncodedObject(argv[pos]) &&
+            (!strcasecmp(objectGetVal(argv[pos]), "FNX") || !strcasecmp(objectGetVal(argv[pos]), "FXX")))
+            pos++;
+        long long nf;
+        if (pos + 1 >= argc || !sdsEncodedObject(argv[pos]) || strcasecmp(objectGetVal(argv[pos]), "FIELDS") ||
+            getLongLongFromObject(argv[pos + 1], &nf) != C_OK || nf <= 0 || nf > (argc - pos - 2) / 2 || (single && pos + 2 + nf * 2 != argc)) {
+            zfree(el);
+            return 0;
+        }
+        pos += 2;
+        for (long long i = 0; i < nf; i++, pos += 2) {
+            if (n == cap) {
+                cap = cap ? cap * 2 : 8;
+                el = zrealloc(el, sizeof(*el) * cap);
+            }
+            el[n++] = (mvccPhElem){path, pos, pos + 1};
+        }
+    }
+    *out = el;
+    return n;
+}
+
+static sds mvccPathHashElemName(robj *path, robj *field) {
+    sds p = mvccObjectToSds(path), f = mvccObjectToSds(field);
+    sds name = pathHashElemName(p, sdslen(p), f, sdslen(f));
+    sdsfree(p);
+    sdsfree(f);
+    return name;
+}
+
 /* Find the elements of a write to one element of a hash, set, sorted set or stream.
  * Elements are at first, first + stride, ...; the name is at offset elem_off. count_pos is the FIELDS count, or -1.
  * ZADD with INCR is not an element write: its result depends on the old score.
@@ -4990,31 +5043,38 @@ static int mvccCommandKeyType(struct serverCommand *cmd) {
     case COMMAND_GROUP_GEO: return OBJ_ZSET;
     case COMMAND_GROUP_HASH: return OBJ_HASH;
     case COMMAND_GROUP_STREAM: return OBJ_STREAM;
+    case COMMAND_GROUP_PATH_HASH: return OBJ_PATH_HASH;
     default: return -1;
     }
 }
 
 /* Record the clock of an element write, a key TTL write or a write of the full key.
  * An element write or a TTL write never moves the key clock back. */
+static void mvccStampElemName(mvccKeyElems *e, sds name, uint64_t ts, const char *tie_break) {
+    dictEntry *de = dictFind(e->elems, name);
+    if (de == NULL) {
+        mvccClock *c = zcalloc(sizeof(*c));
+        mvccClockSet(c, ts, tie_break);
+        dictAdd(e->elems, name, c);
+    } else {
+        mvccClockSet(dictGetVal(de), ts, tie_break);
+        sdsfree(name);
+    }
+}
+
 static void mvccStampElementWrite(struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break) {
     int first, stride, elem_off, count_pos;
     int elem_write = mvccElementWriteSpec(cmd, argv, argc, &first, &stride, &elem_off, &count_pos);
+    mvccPhElem *ph;
+    int nph = elem_write ? 0 : mvccPathHashElems(cmd, argv, argc, &ph);
     mvccKeyElems *e = mvccGetKeyElems(dbid, argv[1], 1);
-    if (elem_write) {
+    if (elem_write || nph) {
         e->type = mvccCommandKeyType(cmd);
         if (mvccClockIsNewer(ts, tie_break, &e->value)) mvccClockSet(&e->value, ts, tie_break);
-        for (int i = first; i + elem_off < argc; i += stride) {
-            sds name = mvccElemName(cmd, argv[i + elem_off]);
-            dictEntry *de = dictFind(e->elems, name);
-            if (de == NULL) {
-                mvccClock *c = zcalloc(sizeof(*c));
-                mvccClockSet(c, ts, tie_break);
-                dictAdd(e->elems, name, c);
-            } else {
-                mvccClockSet(dictGetVal(de), ts, tie_break);
-                sdsfree(name);
-            }
-        }
+        if (elem_write)
+            for (int i = first; i + elem_off < argc; i += stride) mvccStampElemName(e, mvccElemName(cmd, argv[i + elem_off]), ts, tie_break);
+        for (int i = 0; i < nph; i++) mvccStampElemName(e, mvccPathHashElemName(argv[ph[i].path], argv[ph[i].field]), ts, tie_break);
+        if (nph) zfree(ph);
     } else {
         mvccClockSet(&e->meta, ts, tie_break);
         e->expire = mvccMetaCommandExpire(cmd, argv, argc);
@@ -5027,6 +5087,54 @@ static void mvccStampElementWrite(struct serverCommand *cmd, robj **argv, int ar
 
 /* Return a payload with only the elements that are newer than their element clock and the reset clock of the key, or NULL if no element is newer.
  * A TTL write of the key is compared with the meta clock. HSETNX becomes HSET: the origin applied it, so it wins as a normal write. */
+/* The path hash part of mvccBuildFreshElementPayload(): PHMSET key path FIELDS 1 field value ... of the newer sets,
+ * or PHDEL key path field ... of the newer deletes. */
+static robj **mvccBuildFreshPathHashPayload(struct serverCommand **cmdp, robj **argv, int argc, mvccKeyElems *e, int dbid, uint64_t ts, const char *tie_break, int *out_argc) {
+    mvccPhElem *el;
+    int n = mvccPathHashElems(*cmdp, argv, argc, &el);
+    int del = (*cmdp)->proc == phdelCommand;
+    robj **out = zmalloc(sizeof(robj *) * (del ? 3 + n : 2 + n * 5));
+    int o = 0, kept = 0;
+    out[o++] = del ? createStringObject("PHDEL", 5) : createStringObject("PHMSET", 6);
+    out[o++] = argv[1];
+    incrRefCount(argv[1]);
+    if (del) {
+        out[o++] = argv[2];
+        incrRefCount(argv[2]);
+    }
+    for (int i = 0; i < n; i++) {
+        if (e != NULL) {
+            sds name = mvccPathHashElemName(argv[el[i].path], argv[el[i].field]);
+            dictEntry *de = dictFind(e->elems, name);
+            sdsfree(name);
+            if (!mvccClockIsNewer(ts, tie_break, de ? dictGetVal(de) : &e->reset) || !mvccClockIsNewer(ts, tie_break, &e->reset)) continue;
+        } else if (!mvccKeyIsFresh(dbid, argv[1], ts, tie_break)) {
+            continue;
+        }
+        if (!del) {
+            out[o++] = argv[el[i].path];
+            out[o++] = createStringObject("FIELDS", 6);
+            out[o++] = createStringObjectFromLongLong(1);
+            incrRefCount(argv[el[i].path]);
+        }
+        out[o++] = argv[el[i].field];
+        incrRefCount(argv[el[i].field]);
+        if (!del) {
+            out[o++] = argv[el[i].value];
+            incrRefCount(argv[el[i].value]);
+        }
+        kept++;
+    }
+    zfree(el);
+    if (kept == 0) {
+        freeOwnedArgvVector(out, o);
+        return NULL;
+    }
+    *cmdp = lookupCommandByCString(del ? "phdel" : "phmset");
+    *out_argc = o;
+    return out;
+}
+
 static robj **mvccBuildFreshElementPayload(struct serverCommand **cmdp, robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break, int *out_argc) {
     struct serverCommand *cmd = *cmdp;
     *out_argc = 0;
@@ -5037,6 +5145,7 @@ static robj **mvccBuildFreshElementPayload(struct serverCommand **cmdp, robj **a
         *out_argc = argc;
         return cloneArgvWithRef(argv, argc);
     }
+    if (cmd->group == COMMAND_GROUP_PATH_HASH) return mvccBuildFreshPathHashPayload(cmdp, argv, argc, e, dbid, ts, tie_break, out_argc);
 
     int first, stride, elem_off, count_pos;
     mvccElementWriteSpec(cmd, argv, argc, &first, &stride, &elem_off, &count_pos);
@@ -5127,6 +5236,11 @@ static void mvccExecLocal(int dbid, robj **argv, int argc) {
 static int mvccMergeElemArgs(robj **argv, int argc, int j) {
     const char *name = objectGetVal(argv[0]);
     if (!strcasecmp(name, "HSET") || !strcasecmp(name, "ZADD")) return j + 1 < argc ? 2 : 0;
+    if (!strcasecmp(name, "PHMSET")) {
+        long long nf;
+        if (j + 2 >= argc || getLongLongFromObject(argv[j + 2], &nf) != C_OK || nf <= 0 || nf > (argc - j - 3) / 2) return 0;
+        return 3 + (int)nf * 2;
+    }
     if (!strcasecmp(name, "MVCCXADD")) {
         long long nf;
         if (j + 1 >= argc || getLongLongFromObject(argv[j + 1], &nf) != C_OK || nf < 0 || nf > (argc - j - 2) / 2) return 0;
@@ -5190,6 +5304,97 @@ static robj **mvccArgv(int argc, const char *name, robj *key) {
     return argv;
 }
 
+/* The value of path hash element name (pathHashElemName()) in o, or NULL. */
+static robj *mvccPathHashReadElem(robj *o, sds name) {
+    const char *path, *field;
+    size_t plen, flen;
+    if (pathHashElemSplit(name, sdslen(name), &path, &plen, &field, &flen) != C_OK) return NULL;
+    robj *payload = pathHashTypeGetPayload(o, path, plen);
+    if (payload == NULL) return NULL;
+    unsigned char *vstr = NULL;
+    unsigned int vlen = 0;
+    long long vll = 0, expiry = EXPIRY_NONE;
+    sds f = sdsnewlen(field, flen);
+    int found = hashTypeGetValue(payload, f, &vstr, &vlen, &vll, &expiry) == C_OK;
+    sdsfree(f);
+    if (!found) return NULL;
+    return vstr ? createStringObject((char *)vstr, vlen) : createStringObjectFromLongLong(vll);
+}
+
+/* Add "path FIELDS 1 field value" of path hash element name to a PHMSET argv. value is owned by the call. */
+static int mvccPathHashArgvAdd(robj **argv, int argc, sds name, robj *value) {
+    const char *path, *field;
+    size_t plen, flen;
+    if (pathHashElemSplit(name, sdslen(name), &path, &plen, &field, &flen) != C_OK) {
+        decrRefCount(value);
+        return argc;
+    }
+    argv[argc++] = createStringObject(path, plen);
+    argv[argc++] = createStringObject("FIELDS", 6);
+    argv[argc++] = createStringObjectFromLongLong(1);
+    argv[argc++] = createStringObject(field, flen);
+    argv[argc++] = value;
+    return argc;
+}
+
+static int mvccSdsCompare(const void *a, const void *b) {
+    return sdscmp(*(const sds *)a, *(const sds *)b);
+}
+
+/* Remove the path hash elements names[0..n) of a key: PHDEL key path field ... for each path, at most MVCC_MERGE_BATCH
+ * fields for each command. The names of one path are adjacent after the sort. The names are owned by the call. */
+static void mvccPathHashExecDeletes(int dbid, robj *keyobj, sds *names, int n) {
+    qsort(names, n, sizeof(sds), mvccSdsCompare);
+    robj **argv = NULL;
+    int argc = 0;
+    const char *cur = NULL;
+    size_t cur_len = 0;
+    for (int i = 0; i <= n; i++) {
+        const char *path = NULL, *field = NULL;
+        size_t plen = 0, flen = 0;
+        int ok = i < n && pathHashElemSplit(names[i], sdslen(names[i]), &path, &plen, &field, &flen) == C_OK;
+        int same = ok && argv != NULL && plen == cur_len && !memcmp(path, cur, plen) && argc < 3 + MVCC_MERGE_BATCH;
+        if (argv != NULL && (i == n || (ok && !same))) {
+            mvccExecLocal(dbid, argv, argc);
+            replicationMMMergeYield(argc - 3);
+            argv = NULL;
+        }
+        if (!ok) continue;
+        if (argv == NULL) {
+            argv = mvccArgv(3 + MVCC_MERGE_BATCH, "PHDEL", keyobj);
+            argv[2] = createStringObject(path, plen);
+            argc = 3;
+            cur = path;
+            cur_len = plen;
+        }
+        argv[argc++] = createStringObject(field, flen);
+    }
+    for (int i = 0; i < n; i++) sdsfree(names[i]);
+}
+
+/* Add the element names of path hash o to names. */
+static void mvccPathHashAddNames(dict *names, robj *o) {
+    raxIterator ri;
+    raxStart(&ri, ((pathHashObject *)objectGetVal(o))->index);
+    raxSeek(&ri, "^", NULL, 0);
+    while (raxNext(&ri)) {
+        hashTypeIterator hi;
+        hashTypeInitIterator(ri.data, &hi);
+        while (hashTypeNext(&hi) != C_ERR) {
+            replicationMMMergeYield(1);
+            sds f = hashTypeCurrentObjectNewSds(&hi, OBJ_HASH_FIELD);
+            sds name = pathHashElemName((char *)ri.key, ri.key_len, f, sdslen(f));
+            if (dictFind(names, name) == NULL)
+                dictAdd(names, name, NULL);
+            else
+                sdsfree(name);
+            sdsfree(f);
+        }
+        hashTypeResetIterator(&hi);
+    }
+    raxStop(&ri);
+}
+
 /* Apply an old delete of the full key (DEL or a flush, clock ts) to a hash, set, sorted set or stream that has newer element writes.
  * Elements that are not newer than ts go. Newer elements, with their values and field TTLs, stay. The key TTL stays only if it is newer than ts.
  * The consumer groups of a stream go with the delete. A list key gets it as LISTOP RESET (mmListApplyOldDelete()). A list that a frame
@@ -5211,7 +5416,7 @@ static void mvccApplyOldKeyDelete(int dbid, robj *keyobj, uint64_t ts, const cha
         if (mvccClockIsNewer(ts, tie_break, &e->value)) mvccClockSet(&e->value, ts, tie_break);
         return;
     }
-    if (o != NULL && o->type != OBJ_HASH && o->type != OBJ_SET && o->type != OBJ_ZSET && o->type != OBJ_STREAM) return;
+    if (o != NULL && o->type != OBJ_HASH && o->type != OBJ_SET && o->type != OBJ_ZSET && o->type != OBJ_STREAM && o->type != OBJ_PATH_HASH) return;
 
     int type = o ? o->type : OBJ_HASH;
     streamID *stream_ids = NULL;
@@ -5220,7 +5425,7 @@ static void mvccApplyOldKeyDelete(int dbid, robj *keyobj, uint64_t ts, const cha
     int ttl_newer = mvccClockIsNewer(e->meta.ts, e->meta.tie_break, &(mvccClock){ts, (char *)tie_break});
     int keep_ttl = key_expire != -1 && ttl_newer;
     unsigned long max = dictSize(e->elems);
-    robj **add = mvccArgv(2 + max * 2, type == OBJ_HASH ? "HSET" : (type == OBJ_SET ? "SADD" : "ZADD"), keyobj);
+    robj **add = mvccArgv(2 + max * 5, type == OBJ_PATH_HASH ? "PHMSET" : (type == OBJ_HASH ? "HSET" : (type == OBJ_SET ? "SADD" : "ZADD")), keyobj);
     int add_argc = 2;
     list *field_ttls = listCreate();
 
@@ -5236,6 +5441,9 @@ static void mvccApplyOldKeyDelete(int dbid, robj *keyobj, uint64_t ts, const cha
         if (o == NULL) continue;
         if (type == OBJ_STREAM) {
             mvccStreamIdsAdd(&stream_ids, &stream_count, &stream_cap, name);
+        } else if (type == OBJ_PATH_HASH) {
+            robj *v = mvccPathHashReadElem(o, name);
+            if (v) add_argc = mvccPathHashArgvAdd(add, add_argc, name, v);
         } else if (type == OBJ_HASH) {
             unsigned char *vstr = NULL;
             unsigned int vlen = 0;
@@ -5328,6 +5536,11 @@ static int mvccIsElementWrite(struct serverCommand *cmd, robj **argv, int argc, 
     int first, stride, elem_off, count_pos;
     if (argc < 2 || dbid < 0) return 0;
     if (mvccElementWriteSpec(cmd, argv, argc, &first, &stride, &elem_off, &count_pos)) return 1;
+    mvccPhElem *ph;
+    if (mvccPathHashElems(cmd, argv, argc, &ph)) {
+        zfree(ph);
+        return 1;
+    }
     return mvccIsKeyMetaCommand(cmd);
 }
 
@@ -5364,7 +5577,7 @@ static void mvccFlushKeyElems(int dbid, uint64_t ts, list *survivors, const unsi
 void replicationMVCCKeyExpired(int dbid, robj *keyobj, long long when) {
     if (when < 0 || dbid < 0) return;
     robj *o = sdsEncodedObject(keyobj) ? dbFind(createDatabaseIfNeeded(dbid), objectGetVal(keyobj)) : NULL;
-    if (o == NULL || (o->type != OBJ_HASH && o->type != OBJ_SET && o->type != OBJ_ZSET)) return;
+    if (o == NULL || (o->type != OBJ_HASH && o->type != OBJ_SET && o->type != OBJ_ZSET && o->type != OBJ_PATH_HASH)) return;
     uint64_t ts = (uint64_t)when * 1000;
     mvccKeyElems *e = mvccGetKeyElems(dbid, keyobj, 1);
     if (ts > e->reset.ts) mvccClockSet(&e->reset, ts, NULL);
@@ -7162,7 +7375,7 @@ void replicationMMFuncInfo(unsigned long *inactive, unsigned long *deletes, unsi
 }
 
 static int mvccIsCollection(robj *o) {
-    return o != NULL && (o->type == OBJ_HASH || o->type == OBJ_SET || o->type == OBJ_ZSET || o->type == OBJ_STREAM);
+    return o != NULL && (o->type == OBJ_HASH || o->type == OBJ_SET || o->type == OBJ_ZSET || o->type == OBJ_STREAM || o->type == OBJ_PATH_HASH);
 }
 
 static int mvccStreamIdCompare(const void *a, const void *b) {
@@ -7254,7 +7467,9 @@ static void mvccAddName(dict *names, sds name) {
 
 static void mvccAddObjectNames(dict *names, robj *o) {
     if (o == NULL) return;
-    if (o->type == OBJ_HASH) {
+    if (o->type == OBJ_PATH_HASH) {
+        mvccPathHashAddNames(names, o);
+    } else if (o->type == OBJ_HASH) {
         hashTypeIterator hi;
         hashTypeInitIterator(o, &hi);
         while (hashTypeNext(&hi) != C_ERR) {
@@ -7326,6 +7541,10 @@ static int mvccReadElement(robj *o, sds name, robj **out, long long *expiry) {
     *out = NULL;
     *expiry = EXPIRY_NONE;
     if (o == NULL) return 0;
+    if (o->type == OBJ_PATH_HASH) {
+        *out = mvccPathHashReadElem(o, name);
+        return *out != NULL;
+    }
     if (o->type == OBJ_HASH) {
         unsigned char *vstr = NULL;
         unsigned int vlen = 0;
@@ -7425,9 +7644,10 @@ static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long pe
     mvccAddObjectNames(names, peer);
 
     unsigned long max = dictSize(names);
-    robj **add = mvccArgv(2 + max * 2, type == OBJ_HASH ? "HSET" : (type == OBJ_SET ? "SADD" : "ZADD"), keyobj);
+    robj **add = mvccArgv(2 + max * 5, type == OBJ_PATH_HASH ? "PHMSET" : (type == OBJ_HASH ? "HSET" : (type == OBJ_SET ? "SADD" : "ZADD")), keyobj);
     robj **del = mvccArgv(2 + max, type == OBJ_HASH ? "HDEL" : (type == OBJ_SET ? "SREM" : (type == OBJ_ZSET ? "ZREM" : "XDEL")), keyobj);
-    int add_argc = 2, del_argc = 2;
+    sds *ph_del = type == OBJ_PATH_HASH ? zmalloc(sizeof(sds) * (max ? max : 1)) : NULL;
+    int add_argc = 2, del_argc = 2, ph_del_n = 0;
     list *field_ttls = listCreate();
     streamID *stream_ids = NULL;
     size_t stream_count = 0, stream_cap = 0;
@@ -7450,6 +7670,8 @@ static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long pe
             if (type == OBJ_STREAM) {
                 decrRefCount(value);
                 mvccStreamIdsAdd(&stream_ids, &stream_count, &stream_cap, name);
+            } else if (type == OBJ_PATH_HASH) {
+                add_argc = mvccPathHashArgvAdd(add, add_argc, name, value);
             } else if (type == OBJ_ZSET) {
                 add[add_argc++] = value;
                 add[add_argc++] = createStringObject(name, sdslen(name));
@@ -7467,7 +7689,10 @@ static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long pe
             }
         } else if (mvccReadElement(local, name, &value, &expiry)) {
             if (value) decrRefCount(value);
-            del[del_argc++] = createStringObject(name, sdslen(name));
+            if (ph_del)
+                ph_del[ph_del_n++] = sdsdup(name);
+            else
+                del[del_argc++] = createStringObject(name, sdslen(name));
         }
         if (unclocked) continue;
         mvccClock *copy = zcalloc(sizeof(*copy));
@@ -7486,6 +7711,10 @@ static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long pe
         mvccExecLocalBatched(dbid, del, del_argc);
     else
         freeOwnedArgvVector(del, del_argc);
+    if (ph_del) {
+        mvccPathHashExecDeletes(dbid, keyobj, ph_del, ph_del_n);
+        zfree(ph_del);
+    }
     if (add_argc > 2)
         mvccExecLocalBatched(dbid, add, add_argc);
     else
@@ -8101,7 +8330,7 @@ static void mvccOldWriteFree(list *saved) {
     listRelease(saved);
 }
 
-/* The object type of a DUMP payload (its first byte), or -1 if it is not a hash, a set or a sorted set. */
+/* The object type of a DUMP payload (its first byte), or -1 if it is not a hash, a set, a sorted set or a path hash. */
 static int mvccDumpPayloadType(robj *payload) {
     if (!sdsEncodedObject(payload) || sdslen(objectGetVal(payload)) < 1) return -1;
     switch ((unsigned char)((char *)objectGetVal(payload))[0]) {
@@ -8117,6 +8346,7 @@ static int mvccDumpPayloadType(robj *payload) {
     case RDB_TYPE_ZSET_2:
     case RDB_TYPE_ZSET_ZIPLIST:
     case RDB_TYPE_ZSET_LISTPACK: return OBJ_ZSET;
+    case RDB_TYPE_PATH_HASH: return OBJ_PATH_HASH;
     default: return -1;
     }
 }
@@ -8145,7 +8375,7 @@ static int mvccCollectionOldWriteSave(mvccOldWriteKey *k, int write_type, int db
     mvccKeyElems *e = mvccGetKeyElems(dbid, k->key, 0);
     if (e == NULL) return 0;
     int type = o ? o->type : e->type;
-    if ((type != OBJ_HASH && type != OBJ_SET && type != OBJ_ZSET) || write_type != type) return 0;
+    if ((type != OBJ_HASH && type != OBJ_SET && type != OBJ_ZSET && type != OBJ_PATH_HASH) || write_type != type) return 0;
     if (!mvccClockIsNewer(ts, tie_break, &e->reset)) return 0;
     k->type = type;
     k->value_ts = e->value.ts;
@@ -8165,7 +8395,10 @@ static int mvccCollectionOldWriteSave(mvccOldWriteKey *k, int write_type, int db
         mvccClockSet(&el->clock, c->ts, c->tie_break);
         el->expiry = EXPIRY_NONE;
         if (o == NULL) continue;
-        if (type == OBJ_HASH) {
+        if (type == OBJ_PATH_HASH) {
+            el->value = mvccPathHashReadElem(o, name);
+            el->present = el->value != NULL;
+        } else if (type == OBJ_HASH) {
             unsigned char *vstr = NULL;
             unsigned int vlen = 0;
             long long vll = 0, expiry = EXPIRY_NONE;
@@ -8252,11 +8485,12 @@ static void mvccCollectionOldWriteRestore(mvccOldWriteKey *k, int dbid, uint64_t
     robj *o = lookupKeyReadWithFlags(db, k->key, LOOKUP_NOEFFECTS);
     int type = o ? o->type : k->type;
     if (type != k->type) return;
-    const char *add_name = type == OBJ_HASH ? "HSET" : (type == OBJ_SET ? "SADD" : "ZADD");
+    const char *add_name = type == OBJ_PATH_HASH ? "PHMSET" : (type == OBJ_HASH ? "HSET" : (type == OBJ_SET ? "SADD" : "ZADD"));
     const char *rem_name = type == OBJ_HASH ? "HDEL" : (type == OBJ_SET ? "SREM" : "ZREM");
-    robj **add = mvccArgv(2 + k->nelems * 2, add_name, k->key);
+    robj **add = mvccArgv(2 + k->nelems * 5, add_name, k->key);
     robj **rem = mvccArgv(2 + k->nelems, rem_name, k->key);
-    int add_argc = 2, rem_argc = 2;
+    sds *ph_rem = type == OBJ_PATH_HASH ? zmalloc(sizeof(sds) * (k->nelems ? k->nelems : 1)) : NULL;
+    int add_argc = 2, rem_argc = 2, ph_rem_n = 0;
     list *field_ttls = listCreate();
     for (size_t i = 0; i < k->nelems; i++) {
         mvccOldElem *el = &k->elems[i];
@@ -8270,7 +8504,10 @@ static void mvccCollectionOldWriteRestore(mvccOldWriteKey *k, int dbid, uint64_t
         } else {
             dictAdd(e->elems, sdsdup(el->name), c);
         }
-        if (el->present) {
+        if (el->present && type == OBJ_PATH_HASH) {
+            incrRefCount(el->value);
+            add_argc = mvccPathHashArgvAdd(add, add_argc, el->name, el->value);
+        } else if (el->present) {
             if (type == OBJ_ZSET) {
                 add[add_argc++] = el->value;
                 add[add_argc++] = createStringObject(el->name, sdslen(el->name));
@@ -8287,9 +8524,15 @@ static void mvccCollectionOldWriteRestore(mvccOldWriteKey *k, int dbid, uint64_t
                 ttl[5] = createStringObject(el->name, sdslen(el->name));
                 listAddNodeTail(field_ttls, ttl);
             }
+        } else if (o && ph_rem) {
+            ph_rem[ph_rem_n++] = sdsdup(el->name);
         } else if (o) {
             rem[rem_argc++] = createStringObject(el->name, sdslen(el->name));
         }
+    }
+    if (ph_rem) {
+        mvccPathHashExecDeletes(dbid, k->key, ph_rem, ph_rem_n);
+        zfree(ph_rem);
     }
     if (rem_argc > 2) {
         mvccExecLocal(dbid, rem, rem_argc);

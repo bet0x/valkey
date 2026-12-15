@@ -1,4 +1,4 @@
-# Content of hashes, sets, sorted sets and streams in the MM digest (spec 014): each write keeps the digest equal to
+# Content of hashes, sets, sorted sets, streams and path hashes in the MM digest (spec 014, 016): each write keeps the digest equal to
 # a computation from the data (DEBUG MM-DIGEST-CHECK), and other elements with the same key clock are a divergence.
 
 proc mmc_run {r cmds} {
@@ -67,6 +67,22 @@ proc mmc_stream_cmds {} {
         [list xtrim x:1 MINID = $far-0] {xadd x:2 * f v} {xadd x:2 MAXLEN 0 * f v}]
 }
 
+proc mmc_path_cmds {} {
+    return [list \
+        {phset p:1 /a FIELDS 2 f1 v1 f2 2} {phset p:1 /a FNX FIELDS 1 f1 x} {phset p:1 /a FXX FIELDS 1 f1 y} \
+        {phset p:1 /a FXX FIELDS 1 nosuch y} {phset p:1 /b FIELDS 1 f1 z} {phmset p:1 /a FIELDS 1 f3 3 /c FIELDS 2 c1 1 c2 2} \
+        {phmset p:1 /a FIELDS 2 f3 4 f3 5} {phdel p:1 /a f1 nosuch} {phdel p:1 /b} {phdel p:1 nosuch} {phpathdel p:1 /c} \
+        {phset p:1 /x/1 FIELDS 1 a 1} {phset p:1 /x/2 FIELDS 1 b 2} {phset p:1 /y FIELDS 1 b 2} {phpathdel p:1 /x WITHSUBPATHS} \
+        {phset p:2 /a FIELDS 1 a 1} {phset p:2 /b FIELDS 1 a 1} {phpathdel p:2 {} WITHSUBPATHS} {phset p:3 /a FIELDS 1 a 1} \
+        {phdel p:3 /a a} {phset p:4 1 FIELDS 1 2 3} {phdel p:4 1 2}]
+}
+
+proc mmc_path_fill_cmds {} {
+    set cmd [list phmset p:1]
+    for {set n 0} {$n < 300} {incr n} { lappend cmd /p[expr {$n % 7}] FIELDS 1 f$n v$n }
+    return [list $cmd]
+}
+
 proc mmc_key_cmds {} {
     set far [expr {[clock milliseconds] + 1000000}]
     return [list \
@@ -87,6 +103,7 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         mmc_run r [mmc_set_cmds]
         mmc_run r [mmc_zset_cmds]
         mmc_run r [mmc_stream_cmds]
+        mmc_run r [mmc_path_cmds]
         assert_equal $full [status r mm_content_full_writes]
         assert_equal 0 [status r mm_content_large_keys]
     }
@@ -101,6 +118,11 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         mmc_run r [mmc_zset_cmds]
         mmc_run r [mmc_stream_cmds]
         mmc_run r {{spop s:1 5} {spop s:1 280} {spop s:i 250} {zpopmin z:1 100} {zremrangebyrank z:1 0 50}}
+        set large [status r mm_content_large_keys]
+        mmc_run r [mmc_path_fill_cmds]
+        assert_equal [expr {$large + 1}] [status r mm_content_large_keys]
+        mmc_run r [mmc_path_cmds]
+        mmc_run r {{phdel p:1 /p3} {phpathdel p:1 /p WITHSUBPATHS}}
         assert_equal $full [status r mm_content_full_writes]
     }
 
@@ -331,7 +353,7 @@ start_server {overrides {save {}}} {
     }
 
     test {MM content: the nodes of a mesh have the same digest after element writes of each type} {
-        foreach cmds [list [mmc_hash_cmds] [mmc_set_cmds] [mmc_zset_cmds] [mmc_stream_cmds]] {
+        foreach cmds [list [mmc_hash_cmds] [mmc_set_cmds] [mmc_zset_cmds] [mmc_stream_cmds] [mmc_path_cmds]] {
             foreach cmd $cmds { catch {$A {*}$cmd} }
         }
         $B hset h:b a 1
@@ -352,6 +374,7 @@ start_server {overrides {save {}}} {
         set {SADD c:s a b} {SADD c:s a} {{SADD c:s c}} {scard c:s}
         zset {ZADD c:z 1 a 2 b} {ZADD c:z 1 a} {{ZADD c:z 4 c}} {zscore c:z b}
         stream {XADD c:x 1-1 f a} {XADD c:x 1-2 f a} {{XADD c:x 2-1 f c}} {xrange c:x - +}
+        pathhash {PHSET c:p /a FIELDS 2 f1 a f2 b} {PHSET c:p /a FIELDS 1 f1 a} {{PHSET c:p /b FIELDS 1 f3 c}} {phgetall c:p /a}
     } {
         test "MM content: other elements with the same key clock are a divergence ($type)" {
             set before [status $A mm_divergence_detected]

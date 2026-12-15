@@ -377,6 +377,66 @@ void phpathexistsCommand(client *c) {
     addReplyLongLong(c, pathHashLookupPayload(o, c->argv[2]) != NULL);
 }
 
+/* The multi-master element name of field of path: "<path length>:<path><field>". */
+sds pathHashElemName(const char *path, size_t path_len, const char *field, size_t field_len) {
+    sds name = sdscatfmt(sdsempty(), "%U:", (unsigned long long)path_len);
+    name = sdscatlen(name, path, path_len);
+    return sdscatlen(name, field, field_len);
+}
+
+/* Split an element name of pathHashElemName() into its path and field. Return C_ERR if it is not such a name. */
+int pathHashElemSplit(const char *name, size_t len, const char **path, size_t *path_len, const char **field, size_t *field_len) {
+    size_t i = 0, plen = 0;
+    while (i < len && i < 20 && name[i] >= '0' && name[i] <= '9') plen = plen * 10 + (name[i++] - '0');
+    if (i == 0 || i >= len || name[i] != ':' || plen > len - i - 1) return C_ERR;
+    *path = name + i + 1;
+    *path_len = plen;
+    *field = *path + plen;
+    *field_len = len - i - 1 - plen;
+    return C_OK;
+}
+
+/* The hash payload of path in path hash o, or NULL. */
+robj *pathHashTypeGetPayload(robj *o, const char *path, size_t path_len) {
+    void *payload = NULL;
+    if (o == NULL || o->type != OBJ_PATH_HASH) return NULL;
+    if (!raxFind(((pathHashObject *)objectGetVal(o))->index, (unsigned char *)path, path_len, &payload)) return NULL;
+    return payload;
+}
+
+#define PATH_HASH_MM_DEL_BATCH 1024
+
+/* Multi-master: a client delete of full paths goes to the peers as PHDEL of the fields that it removed, so each node
+ * removes only these elements. Not in a replayed frame: its commands go out as they are. */
+static int pathHashMMRewrite(void) {
+    return server.active_replica && server.multi_master && server.rreplay_exec_depth == 0;
+}
+
+/* Send PHDEL key path field ... of all fields of payload, at most PATH_HASH_MM_DEL_BATCH fields for each command. */
+static void pathHashMMPropagatePath(client *c, const unsigned char *path, size_t path_len, robj *payload) {
+    robj **argv = zmalloc(sizeof(robj *) * (3 + PATH_HASH_MM_DEL_BATCH));
+    argv[0] = createStringObject("PHDEL", 5);
+    argv[1] = c->argv[1];
+    argv[2] = createStringObject((const char *)path, path_len);
+    int argc = 3;
+    hashTypeIterator hi;
+    hashTypeInitIterator(payload, &hi);
+    while (1) {
+        int more = hashTypeNext(&hi) != C_ERR;
+        if (more) argv[argc++] = createObject(OBJ_STRING, hashTypeCurrentObjectNewSds(&hi, OBJ_HASH_FIELD));
+        if (argc > 3 && (!more || argc == 3 + PATH_HASH_MM_DEL_BATCH)) {
+            alsoPropagate(c->db->id, argv, argc, PROPAGATE_AOF | PROPAGATE_REPL, c->slot);
+            for (int j = 3; j < argc; j++) decrRefCount(argv[j]);
+            argc = 3;
+        }
+        if (!more) break;
+    }
+    hashTypeResetIterator(&hi);
+    decrRefCount(argv[0]);
+    decrRefCount(argv[2]);
+    zfree(argv);
+}
+
 /* Remove one exact path and account for all fields in its payload. */
 static int pathHashDeletePath(pathHashObject *path_hash, sds path) {
     void *payload = NULL;
@@ -402,7 +462,12 @@ void phdelCommand(client *c) {
 
     long long deleted = 0;
     if (c->argc == 3) {
-        deleted = pathHashDeletePath(path_hash, objectGetVal(c->argv[2]));
+        sds path = objectGetVal(c->argv[2]);
+        if (pathHashMMRewrite()) {
+            pathHashMMPropagatePath(c, (unsigned char *)path, sdslen(path), payload);
+            preventCommandPropagation(c);
+        }
+        deleted = pathHashDeletePath(path_hash, path);
     } else {
         for (int i = 3; i < c->argc; i++) {
             if (hashTypeDelete(payload, objectGetVal(c->argv[i]))) {
@@ -583,10 +648,18 @@ void phpathdelCommand(client *c) {
     size_t path_len = sdslen(path);
     bool delete_all = withsubpaths && path_len == 0;
     long long deleted = 0;
+    int mm = pathHashMMRewrite();
     if (!withsubpaths) {
+        robj *payload = mm ? pathHashTypeGetPayload(o, path, path_len) : NULL;
+        if (payload) pathHashMMPropagatePath(c, (unsigned char *)path, path_len, payload);
         deleted = pathHashDeletePath(path_hash, path);
     } else if (delete_all) {
         deleted = raxSize(path_hash->index);
+        if (mm) {
+            robj *argv[2] = {createStringObject("DEL", 3), c->argv[1]};
+            alsoPropagate(c->db->id, argv, 2, PROPAGATE_AOF | PROPAGATE_REPL, c->slot);
+            decrRefCount(argv[0]);
+        }
     } else {
         /* Deletion invalidates the iterator, so collect a bounded number of path
          * copies before removing them. The index stores a shared prefix once, so
@@ -611,6 +684,7 @@ void phpathdelCommand(client *c) {
             for (size_t i = 0; i < chunk_len; i++) {
                 void *payload = NULL;
                 serverAssert(raxRemove(path_hash->index, (unsigned char *)paths[i], sdslen(paths[i]), &payload));
+                if (mm) pathHashMMPropagatePath(c, (unsigned char *)paths[i], sdslen(paths[i]), payload);
                 path_hash->num_fields -= hashTypeLength(payload);
                 decrRefCount(payload);
                 sdsfree(paths[i]);
@@ -618,6 +692,7 @@ void phpathdelCommand(client *c) {
             deleted += chunk_len;
         }
     }
+    if (mm) preventCommandPropagation(c);
     if (deleted) {
         bool keyremoved = delete_all || raxSize(path_hash->index) == 0;
         if (keyremoved) dbDelete(c->db, c->argv[1]);

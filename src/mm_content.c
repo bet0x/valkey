@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: BSD-3-Clause
  */
 
-/* The content of hashes, sets, sorted sets and streams in the digest of a multi-master node.
+/* The content of hashes, sets, sorted sets, streams and path hashes in the digest of a multi-master node.
  *
  * The term of a key is the XOR of a hash of each element and its value. A hash field with a TTL has no hash, and a key
  * with a TTL has term 0: each node expires keys and fields itself, at a different time. The terms go into the MM digest
@@ -118,6 +118,11 @@ static uint64_t mmcHashField(const uint8_t seed[16], const char *f, size_t flen,
     return mmcBind(siphash((const uint8_t *)f, flen, seed), seed, v, vlen);
 }
 
+static uint64_t mmcPathField(const uint8_t seed[16], const char *path, size_t plen, const char *f, size_t flen, const char *v, size_t vlen) {
+    uint64_t h = mmcBind(siphash((const uint8_t *)path, plen, seed), seed, f, flen);
+    return mmcBind(h ^ 0x9e3779b97f4a7c15ULL, seed, v, vlen);
+}
+
 static uint64_t mmcZsetMember(const uint8_t seed[16], const char *m, size_t len, double score) {
     uint64_t bits;
     memcpy(&bits, &score, sizeof(bits));
@@ -144,7 +149,7 @@ static uint64_t mmcStreamEntry(const uint8_t seed[16], streamIterator *si, const
 }
 
 static int mmcIsCollection(const robj *o) {
-    return o && (o->type == OBJ_HASH || o->type == OBJ_SET || o->type == OBJ_ZSET || o->type == OBJ_STREAM);
+    return o && (o->type == OBJ_HASH || o->type == OBJ_SET || o->type == OBJ_ZSET || o->type == OBJ_STREAM || o->type == OBJ_PATH_HASH);
 }
 
 static unsigned long mmcSize(robj *o) {
@@ -153,6 +158,7 @@ static unsigned long mmcSize(robj *o) {
     case OBJ_SET: return setTypeSize(o);
     case OBJ_ZSET: return zsetLength(o);
     case OBJ_STREAM: return streamLength(o);
+    case OBJ_PATH_HASH: return ((pathHashObject *)objectGetVal(o))->num_fields;
     default: return 0;
     }
 }
@@ -226,6 +232,23 @@ static uint64_t mmcContentWalk(int dbid, const char *name, size_t len, robj *o) 
         mmcZsetWalk w = {seed, 0};
         zsetForEachInRank(o, 0, -1, 0, mmcZsetWalkElement, &w);
         h = w.h;
+    } else if (o->type == OBJ_PATH_HASH) {
+        raxIterator ri;
+        raxStart(&ri, ((pathHashObject *)objectGetVal(o))->index);
+        raxSeek(&ri, "^", NULL, 0);
+        while (raxNext(&ri)) {
+            hashTypeIterator hi;
+            hashTypeInitIterator(ri.data, &hi);
+            while (hashTypeNext(&hi) != C_ERR) {
+                sds f = hashTypeCurrentObjectNewSds(&hi, OBJ_HASH_FIELD);
+                sds v = hashTypeCurrentObjectNewSds(&hi, OBJ_HASH_VALUE);
+                h ^= mmcPathField(seed, (const char *)ri.key, ri.key_len, f, sdslen(f), v, sdslen(v));
+                sdsfree(f);
+                sdsfree(v);
+            }
+            hashTypeResetIterator(&hi);
+        }
+        raxStop(&ri);
     } else {
         streamIterator si;
         streamIteratorStart(&si, objectGetVal(o), NULL, NULL, 0);
@@ -554,6 +577,26 @@ static uint64_t mmcElemHash(const mmcKey *k, const uint8_t seed[16], robj *o, sd
             vstr = (unsigned char *)buf;
         }
         return mmcHashField(seed, e, sdslen(e), (const char *)vstr, vlen);
+    }
+    if (k->type == OBJ_PATH_HASH) {
+        const char *path, *field;
+        size_t plen, flen;
+        if (pathHashElemSplit(e, sdslen(e), &path, &plen, &field, &flen) != C_OK) return 0;
+        robj *payload = pathHashTypeGetPayload(o, path, plen);
+        unsigned char *vstr = NULL;
+        unsigned int vlen = 0;
+        long long vll = 0;
+        mstime_t expiry = EXPIRY_NONE;
+        sds f = sdsnewlen(field, flen);
+        int found = payload && hashTypeGetValue(payload, f, &vstr, &vlen, &vll, &expiry) == C_OK;
+        sdsfree(f);
+        if (!found) return 0;
+        char buf[LONG_STR_SIZE];
+        if (vstr == NULL) {
+            vlen = ll2string(buf, sizeof(buf), vll);
+            vstr = (unsigned char *)buf;
+        }
+        return mmcPathField(seed, path, plen, field, flen, (const char *)vstr, vlen);
     }
     if (k->type == OBJ_SET) return setTypeIsMember(o, e) ? mmcSetMember(seed, e, sdslen(e)) : 0;
     if (k->type == OBJ_ZSET) {
@@ -910,6 +953,81 @@ static int mmcPlanMvccxadd(mmcPlan *p) {
     return 1;
 }
 
+static void mmcAddPathField(mmcKey *k, robj *path, robj *field) {
+    robj *p = getDecodedObject(path), *f = getDecodedObject(field);
+    sds name = pathHashElemName(objectGetVal(p), sdslen(objectGetVal(p)), objectGetVal(f), sdslen(objectGetVal(f)));
+    mmcAddElem(k, name, sdslen(name));
+    sdsfree(name);
+    decrRefCount(p);
+    decrRefCount(f);
+}
+
+/* All fields of a path (its payload). */
+static void mmcAddPathFields(mmcKey *k, const unsigned char *path, size_t plen, robj *payload) {
+    hashTypeIterator hi;
+    hashTypeInitIterator(payload, &hi);
+    while (hashTypeNext(&hi) != C_ERR) {
+        sds f = hashTypeCurrentObjectNewSds(&hi, OBJ_HASH_FIELD);
+        sds name = pathHashElemName((const char *)path, plen, f, sdslen(f));
+        mmcAddElem(k, name, sdslen(name));
+        sdsfree(name);
+        sdsfree(f);
+    }
+    hashTypeResetIterator(&hi);
+}
+
+/* PHSET key path [FNX|FXX] FIELDS n field value ..., PHMSET key path FIELDS n field value ... [path ...]. */
+static int mmcPlanPathSet(mmcPlan *p, int single) {
+    client *c = p->c;
+    mmcKey *k = mmcPlanKey(p, c->argv[1], OBJ_PATH_HASH, MMC_ELEM);
+    int pos = 2;
+    while (pos < c->argc) {
+        int path = pos++;
+        if (single && pos < c->argc && sdsEncodedObject(c->argv[pos]) &&
+            (!strcasecmp(objectGetVal(c->argv[pos]), "FNX") || !strcasecmp(objectGetVal(c->argv[pos]), "FXX")))
+            pos++;
+        long long nf;
+        if (pos + 1 >= c->argc || !sdsEncodedObject(c->argv[pos]) || strcasecmp(objectGetVal(c->argv[pos]), "FIELDS") ||
+            getLongLongFromObject(c->argv[pos + 1], &nf) != C_OK || nf <= 0 || nf > (c->argc - pos - 2) / 2)
+            return 0;
+        pos += 2;
+        for (long long i = 0; i < nf; i++, pos += 2)
+            if (k) mmcAddPathField(k, c->argv[path], c->argv[pos]);
+    }
+    return 1;
+}
+
+/* PHDEL key path [field ...]: the fields, or all fields of the path. PHPATHDEL key path [WITHSUBPATHS]: all fields of
+ * the path, or of all paths that start with it. */
+static int mmcPlanPathDel(mmcPlan *p, int subpaths_cmd) {
+    client *c = p->c;
+    if (c->argc < 3) return 0;
+    mmcKey *k = mmcPlanKey(p, c->argv[1], OBJ_PATH_HASH, MMC_ELEM);
+    if (k == NULL) return 1;
+    if (!subpaths_cmd && c->argc > 3) {
+        for (int i = 3; i < c->argc; i++) mmcAddPathField(k, c->argv[2], c->argv[i]);
+        return 1;
+    }
+    robj *o = mmcPlanObject(p, k);
+    if (o == NULL || o->type != OBJ_PATH_HASH) return 1;
+    robj *dec = getDecodedObject(c->argv[2]);
+    sds path = objectGetVal(dec);
+    int subpaths = subpaths_cmd && c->argc == 4 && sdsEncodedObject(c->argv[3]) && !strcasecmp(objectGetVal(c->argv[3]), "WITHSUBPATHS");
+    if (!subpaths) {
+        robj *payload = pathHashTypeGetPayload(o, path, sdslen(path));
+        if (payload) mmcAddPathFields(k, (unsigned char *)path, sdslen(path), payload);
+    } else {
+        raxIterator ri;
+        raxStart(&ri, ((pathHashObject *)objectGetVal(o))->index);
+        raxSeek(&ri, ">=", (unsigned char *)path, sdslen(path));
+        while (raxNext(&ri) && ri.key_len >= sdslen(path) && !memcmp(ri.key, path, sdslen(path)))
+            mmcAddPathFields(k, ri.key, ri.key_len, ri.data);
+        raxStop(&ri);
+    }
+    decrRefCount(dec);
+    return 1;
+}
+
 /* Full mode: the written keys of the command, with their content before the command. */
 static void mmcPlanFull(mmcPlan *p) {
     client *c = p->c;
@@ -991,6 +1109,10 @@ static int mmcPlanCommand(mmcPlan *p) {
         return mmcPlanStreamIds(p, 0, 1);
     } else if (proc == mvccxaddCommand) {
         return mmcPlanMvccxadd(p);
+    } else if (proc == phsetCommand || proc == phmsetCommand) {
+        return mmcPlanPathSet(p, proc == phsetCommand);
+    } else if (proc == phdelCommand || proc == phpathdelCommand) {
+        return mmcPlanPathDel(p, proc == phpathdelCommand);
     } else {
         return 0;
     }
@@ -1014,7 +1136,8 @@ static int mmcCommandGroupHasElements(struct serverCommand *cmd) {
     case COMMAND_GROUP_SET:
     case COMMAND_GROUP_SORTED_SET:
     case COMMAND_GROUP_GEO:
-    case COMMAND_GROUP_STREAM: return 1;
+    case COMMAND_GROUP_STREAM:
+    case COMMAND_GROUP_PATH_HASH: return 1;
     default: return 0;
     }
 }
