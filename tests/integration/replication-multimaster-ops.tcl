@@ -175,6 +175,113 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         assert_equal 2 [r get o:dup]
     }
 
+    test {MM ops: a late counter write is added to the current value without undo and redo} {
+        set undone [status r mm_ops_undone]
+        set commuted [status r mm_ops_commuted]
+        mmo_apply $peer o:cm {{100 SET KEY 10} {300 OP INCRBY 5} {400 OP INCR} {200 OP DECRBY 3} {250 OP INCR}}
+        mmo_apply $peer o:hcm {{100 HSET KEY f 1 g 1} {300 OP HINCRBY f 5} {400 OP HINCRBY g 2} {200 OP HINCRBY f 10} {250 OP HINCRBY g -1}}
+        assert_equal 14 [r get o:cm]
+        assert_equal {f 16 g 2} [lsort -stride 2 [r hgetall o:hcm]]
+        assert_equal $undone [status r mm_ops_undone]
+        assert_equal [expr {$commuted + 4}] [status r mm_ops_commuted]
+        mmo_apply $peer o:cm {{150 OP APPEND 0}}
+        assert_equal 104 [r get o:cm]
+        assert_equal OK [r debug mm-digest-check]
+    }
+
+    test {MM ops: a late counter write before a write that made the key converges to the clock order} {
+        mmo_converge $peer o:cbar {} {{100 OP INCRBY 1} {200 OP APPEND z} {300 OP INCRBY 5}}
+        assert_equal 1z [r get o:cbar:0]
+        mmo_converge $peer o:hbar {{50 HSET KEY x 1}} {{100 OP HINCRBY f 1} {200 OP HINCRBYFLOAT f 0.5} {300 OP HINCRBY f 5}}
+        assert_equal {f 1.5 x 1} [lsort -stride 2 [r hgetall o:hbar:0]]
+    }
+
+    test {MM ops: late counter writes that can overflow in another order converge to the clock order} {
+        mmo_converge $peer o:ovf {{100 SET KEY 9223372036854775797}} {{300 OP INCRBY 10} {200 OP INCRBY 5}}
+        assert_equal 9223372036854775802 [r get o:ovf:0]
+        mmo_converge $peer o:unf {{100 SET KEY -9223372036854775797}} {{300 OP DECRBY 10} {200 OP DECRBY 5}}
+        assert_equal -9223372036854775802 [r get o:unf:0]
+        mmo_converge $peer o:hovf {{100 HSET KEY f 9223372036854775797}} {{300 OP HINCRBY f 10} {200 OP HINCRBY f 5}}
+        assert_equal 9223372036854775802 [r hget o:hovf:0 f]
+        mmo_converge $peer o:ovf2 {{100 SET KEY 9223372036854775802}} {{300 OP DECRBY 10} {200 OP INCRBY 12}}
+        assert_equal 9223372036854775792 [r get o:ovf2:0]
+    }
+
+    test {MM ops: a late counter write is added without a rewind after a full write of an element removed the other entries} {
+        mmo_apply $peer o:hrm {{100 HSET KEY f 0 g 0} {300 OP HINCRBY f 9000000000000000000} {301 OP HINCRBY f -9000000000000000000} {305 OP HINCRBYFLOAT f 0.5} {320 OP HINCRBY g 1} {400 HSET KEY f 5}}
+        set commuted [status r mm_ops_commuted]
+        mmo_apply $peer o:hrm {{200 OP HINCRBY g 1}}
+        assert_equal [expr {$commuted + 1}] [status r mm_ops_commuted]
+        assert_equal {f 5 g 2} [lsort -stride 2 [r hgetall o:hrm]]
+    }
+
+    test {MM ops: long logs in any order give the value of the clock order} {
+        set n 1500
+        set order {}
+        for {set i 0} {$i < $n} {incr i} { lappend order $i }
+        set shuffled [lsort -command {apply {{a b} {expr {int(rand() * 3) - 1}}}} $order]
+        set want ""
+        foreach i $order { append want [format %c [expr {65 + $i % 26}]] }
+        set frames {}
+        set cframes {}
+        foreach i $shuffled {
+            set o [expr {$i % 2 ? $::mmo_origin : $::mmo_origin2}]
+            lappend frames "[expr {1000 + $i}] @$o OP APPEND [format %c [expr {65 + $i % 26}]]"
+            lappend cframes "[expr {1000 + $i}] @$o OP INCRBY [expr {$i + 1}]"
+        }
+        mmo_apply $peer o:long [concat {{900 SET KEY _}} $frames]
+        mmo_apply $peer o:clong [concat {{900 SET KEY 0}} $cframes]
+        assert_equal "_$want" [r get o:long]
+        assert_equal [expr {$n * ($n + 1) / 2}] [r get o:clong]
+        set entries [status r mm_ops_entries]
+        r debug reload
+        assert_equal $entries [status r mm_ops_entries]
+        mmo_apply $peer o:clong {{1200 OP APPEND x} {1200 @9999999999999999999999999999999999999999 SET KEY 7}}
+        assert_equal [expr {7 + ($n - 201) * ($n + 202) / 2}] [r get o:clong]
+        assert_equal OK [r debug mm-digest-check]
+    }
+
+    test {MM ops: the GC removes the old part of a long log, and late writes still go to their clock order} {
+        set now [clock microseconds]
+        set old [expr {$now - 100000000}]
+        set new [expr {$now + 100000000}]
+        set frames [list "[expr {$old - 1000}] SET KEY _"]
+        set cframes [list "[expr {$old - 1000}] SET KEY 0"]
+        for {set i 0} {$i < 700} {incr i} {
+            lappend frames "[expr {$old + $i}] OP APPEND o" "[expr {$new + 2 * $i}] OP APPEND [format %c [expr {65 + $i % 26}]]"
+            lappend cframes "[expr {$old + $i}] OP INCR" "[expr {$new + 2 * $i}] OP INCRBY 2"
+        }
+        mmo_apply $peer o:gcl $frames
+        mmo_apply $peer o:gcc $cframes
+        set entries [status r mm_ops_entries]
+        r config set mvcc-tombstone-max-age 10
+        r debug mm-gc-pause 0
+        wait_for_condition 100 50 {[status r mm_ops_entries] <= $entries - 1400} else {
+            fail "the GC did not remove the old entries: [status r mm_ops_entries] of $entries"
+        }
+        assert_morethan_equal [status r mm_ops_entries] 1400
+        r debug mm-gc-pause 1
+        r config set mvcc-tombstone-max-age 86400
+        set late {}
+        set clate {}
+        for {set i 0} {$i < 700} {incr i 7} {
+            lappend late "[expr {$new + 2 * $i + 1}] OP APPEND -"
+            lappend clate "[expr {$new + 2 * $i + 1}] OP INCRBY 1000"
+        }
+        mmo_apply $peer o:gcl [lreverse $late]
+        mmo_apply $peer o:gcc [lreverse $clate]
+        set want "_[string repeat o 700]"
+        for {set i 0} {$i < 700} {incr i} {
+            append want [format %c [expr {65 + $i % 26}]]
+            if {$i % 7 == 0} {append want -}
+        }
+        assert_equal $want [r get o:gcl]
+        assert_equal [expr {700 + 1400 + 100000}] [r get o:gcc]
+        mmo_apply $peer o:gcc [list "[expr {$new + 3}] OP APPEND x"]
+        assert_equal 1704x [r get o:gcc]
+        assert_equal OK [r debug mm-digest-check]
+    }
+
     test {MM ops: a client partial write goes out as MMOP with the clock and the origin of the write} {
         set repl [attach_to_replication_stream]
         r append o:out x
@@ -554,6 +661,39 @@ start_server {overrides {save {}}} {
         assert_equal baseXY [$A get m:s]
         assert_morethan [status $A mm_ops_rewinds] 0
     }
+
+    test {MM ops: late counter writes of a peer are added on the node and its replica, which keep the same log} {
+        $A set m:cc 0
+        $A hset m:hc f 0
+        wait_for_condition 50 100 {[mmo_same [list $A $B $R] m:cc] && [mmo_same [list $A $B $R] m:hc]} else {fail "the setup did not replicate"}
+        set t0 [clock microseconds]
+        after 2
+        set ca {}
+        for {set i 0} {$i < 300} {incr i} { lappend ca [list incr m:cc] [list hincrby m:hc f 2] }
+        set rcommuted [status $R mm_ops_commuted]
+        mmo_concurrent $A $B m:cc {{OP INCRBY 3000}} [list mmo_parallel [list [list -1 $ca]]]
+        mmo_concurrent $A $B m:hc {{OP HINCRBY f 1000}} [list mmo_parallel [list [list -1 $ca]]]
+        wait_for_condition 50 100 {[mmo_same [list $A $B $R] m:cc] && [mmo_same [list $A $B $R] m:hc]} else {
+            fail "the nodes differ: A=[$A get m:cc] B=[$B get m:cc] R=[$R get m:cc]"
+        }
+        assert_equal 3600 [$A get m:cc]
+        assert_equal 2200 [$A hget m:hc f]
+        assert_morethan [status $R mm_ops_commuted] $rcommuted
+        wait_for_condition 50 100 {[status $A mm_ops_entries] == [status $R mm_ops_entries]} else {
+            fail "the logs differ: A=[status $A mm_ops_entries] R=[status $R mm_ops_entries]"
+        }
+        set origin [format "7%039d" [incr ::mmo_ocount]]
+        set rid [incr ::mmo_rid]
+        foreach {node level} [list $B 0 $A -1] {
+            if {$node eq $B} {$node config set multi-master-no-forward yes}
+            set p [mmo_peer $level]
+            $p rreplay $origin 9 $rid $t0 MMOP m:cc $t0 $origin APPEND 9
+            $p close
+            $node config set multi-master-no-forward no
+        }
+        assert_equal 9 [string index [$A get m:cc] 1]
+        wait_for_condition 50 100 {[mmo_same [list $A $R] m:cc]} else {fail "the replica differs after a rewind: A=[$A get m:cc] R=[$R get m:cc]"}
+    }
 }
 }
 }
@@ -620,4 +760,47 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         assert_morethan [status $A mm_merge_replid_changes] $changes
     }
 }
+}
+
+source tests/support/aofmanifest.tcl
+
+proc mmo_bstr {s} {
+    return "[binary format I [string length $s]]$s"
+}
+
+# An encoded log of one APPEND entry of a string key: version, clock, flags (CHANGED 1, EXISTED 4, DELTA 64), undo bytes.
+proc mmo_enc_append {version ts key flags} {
+    set e [binary format W $ts][mmo_bstr "$::mmo_origin:0"][binary format c 0][binary format I -1]
+    append e [binary format I 3][mmo_bstr APPEND][mmo_bstr $key][mmo_bstr a]
+    append e [binary format c $flags][binary format W 4][binary format W 4][binary format W 1][mmo_bstr ""][binary format I -1][binary format W -1]
+    return "[binary format c $version][binary format I 1]$e"
+}
+
+set server_path [tmpdir server.mmops.aof]
+set aof_dirpath "$server_path/appendonlydir"
+set aof_file "$aof_dirpath/appendonly.aof.1$::incr_aof_suffix$::aof_format_suffix"
+set aof_manifest_file "$aof_dirpath/appendonly.aof$::manifest_suffix"
+set ::mmo_v1_ts [expr {[clock microseconds] + 1000000000}]
+create_aof $aof_dirpath $aof_file {
+    fconfigure $fp -translation binary
+    append_to_aof [formatCommand select 9]
+    append_to_aof [formatCommand set o:v1 basea]
+    append_to_aof [formatCommand mvccstate OPS "[binary format W 9]o:v1" [mmo_enc_append 1 $::mmo_v1_ts o:v1 5]]
+    append_to_aof [formatCommand set o:bad basea]
+    append_to_aof [formatCommand mvccstate OPS "[binary format W 9]o:bad" [mmo_enc_append 2 $::mmo_v1_ts o:bad 69]]
+}
+create_aof_manifest $aof_dirpath $aof_manifest_file {
+    append_to_manifest "file appendonly.aof.1.incr.aof seq 1 type i\n"
+}
+
+start_server [list tags {"repl external:skip"} overrides [list propagation-error-behavior ignore appendonly yes appenddirname appendonlydir appendfilename appendonly.aof auto-aof-rewrite-percentage 0 active-replica yes multi-master yes replica-read-only no dir $server_path] keep_persistence true] {
+    test {MM ops: a log of the first encoding version loads, and a counter undo record on another command does not} {
+        r select 9
+        r debug mm-gc-pause 1
+        assert_equal 1 [status r mm_ops_entries]
+        set peer [mmo_peer 0]
+        mmo_apply $peer o:v1 [list "[expr {$::mmo_v1_ts - 1}] OP APPEND _"]
+        assert_equal base_a [r get o:v1]
+        $peer close
+    }
 }
