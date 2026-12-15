@@ -606,6 +606,7 @@ ENGINE_SERVER_OBJ = \
     replication.o \
     mm_list.o \
     mm_ops.o \
+    mm_owner.o \
     mm_content.o \
     reply_blocking.o \
     post_commit_task.o \

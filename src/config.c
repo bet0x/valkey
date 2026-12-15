@@ -2730,6 +2730,25 @@ static int isValidMultiMasterPeers(char *val, const char **err) {
     return ok;
 }
 
+/* multi-master-key-owner: "self" on the owner, else "<host>:<port>" of the owner (in cluster mode: an entry of
+ * multi-master-peers). */
+static int isValidMultiMasterKeyOwner(char *val, const char **err) {
+    if (val == NULL || val[0] == '\0' || !strcasecmp(val, "self")) return 1;
+    char *colon = strrchr(val, ':');
+    long long port = 0;
+    if (colon == NULL || colon == val || !string2ll(colon + 1, strlen(colon + 1), &port) || port <= 0 || port > 65535) {
+        *err = "multi-master-key-owner must be self or <host>:<port>";
+        return 0;
+    }
+    return 1;
+}
+
+static int updateMultiMasterOwner(const char **err) {
+    UNUSED(err);
+    mmOwnerConfigChanged();
+    return 1;
+}
+
 /* The checks between active-replica, multi-master and multi-master-no-forward do not run while the config file is read,
  * because CONFIG REWRITE can write them in any order. loadServerConfigFromString() checks them after the last line. */
 static int isValidActiveReplicaConfig(int val, const char **err) {
@@ -3645,6 +3664,9 @@ standardConfig static_configs[] = {
     createBoolConfig("active-replica", NULL, MODIFIABLE_CONFIG, server.active_replica, 0, isValidActiveReplicaConfig, NULL),
     createBoolConfig("multi-master", NULL, MODIFIABLE_CONFIG, server.multi_master_config, 0, isValidMultiMasterConfig, updateMultiMaster),
     createStringConfig("multi-master-peers", NULL, MODIFIABLE_CONFIG, EMPTY_STRING_IS_NULL, server.mm_cluster_peers, NULL, isValidMultiMasterPeers, updateMultiMasterPeers),
+    createStringConfig("multi-master-owned-keys", NULL, MODIFIABLE_CONFIG, EMPTY_STRING_IS_NULL, server.mm_owned_keys, NULL, NULL, updateMultiMasterOwner),
+    createStringConfig("multi-master-key-owner", NULL, MODIFIABLE_CONFIG, EMPTY_STRING_IS_NULL, server.mm_key_owner, NULL, isValidMultiMasterKeyOwner, updateMultiMasterOwner),
+    createIntConfig("multi-master-owner-timeout", NULL, MODIFIABLE_CONFIG, 0, INT_MAX, server.mm_owner_timeout, 5000, INTEGER_CONFIG, NULL, NULL),
     createIntConfig("multi-master-peers-map-interval", NULL, MODIFIABLE_CONFIG, 1, 3600, server.mm_cluster_map_interval, 10, INTEGER_CONFIG, NULL, NULL),
     createBoolConfig("mm-divergence-repair", NULL, MODIFIABLE_CONFIG, server.mm_divergence_repair, 0, NULL, NULL),
     createBoolConfig("multi-master-no-forward", NULL, MODIFIABLE_CONFIG, server.multi_master_no_forward, 0, isValidMultiMasterNoForwardConfig, NULL),

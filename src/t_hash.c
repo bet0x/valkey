@@ -1236,21 +1236,22 @@ static int hashTypeRandomElement(robj *hashobj, unsigned long hashsize, listpack
  * Hash type commands
  *----------------------------------------------------------------------------*/
 
-void hincrbyCommand(client *c) {
-    long long value, incr, oldvalue;
+/* Increment the field c->argv[2] of the hash c->argv[1] by incr (HINCRBY). The result must not be more than max.
+ * On success store the new value in *result and return C_OK; on error reply with the error and return C_ERR. */
+static int hashIncrByField(client *c, long long incr, long long max, long long *result) {
+    long long value, oldvalue;
     robj *o;
     sds new;
     unsigned char *vstr;
     unsigned int vlen;
     mstime_t expiry = EXPIRY_NONE;
 
-    if (getLongLongFromObjectOrReply(c, c->argv[3], &incr, NULL) != C_OK) return;
-    if ((o = hashTypeLookupWriteOrCreate(c, c->argv[1])) == NULL) return;
+    if ((o = hashTypeLookupWriteOrCreate(c, c->argv[1])) == NULL) return C_ERR;
     if (hashTypeGetValue(o, objectGetVal(c->argv[2]), &vstr, &vlen, &value, &expiry) == C_OK) {
         if (vstr) {
             if (string2ll((char *)vstr, vlen, &value) == 0) {
                 addReplyError(c, "hash value is not an integer");
-                return;
+                return C_ERR;
             }
         } /* Else hashTypeGetValue() already stored it into &value */
     } else {
@@ -1259,9 +1260,9 @@ void hincrbyCommand(client *c) {
 
     oldvalue = value;
     if ((incr < 0 && oldvalue < 0 && incr < (LLONG_MIN - oldvalue)) ||
-        (incr > 0 && oldvalue > 0 && incr > (LLONG_MAX - oldvalue))) {
+        (incr > 0 && oldvalue > 0 && incr > (max - oldvalue))) {
         addReplyError(c, "increment or decrement would overflow");
-        return;
+        return C_ERR;
     }
     value += incr;
     new = sdsfromlonglong(value);
@@ -1279,7 +1280,7 @@ void hincrbyCommand(client *c) {
     }
     notifyKeyspaceEvent(NOTIFY_HASH, "hincrby", c->argv[1], c->db->id);
     server.dirty++;
-    addReplyLongLong(c, value);
+    *result = value;
 
     /* Always replicate HINCRBY as an HSET or HSETEX command with the final value
      * when hash has volatile item, since we do not know what will the field state be when the command reach the replica.
@@ -1307,6 +1308,30 @@ void hincrbyCommand(client *c) {
             replaceClientCommandVector(c, new_argc, new_argv);
         }
     }
+    return C_OK;
+}
+
+void hincrbyCommand(client *c) {
+    long long incr, value;
+    if (getLongLongFromObjectOrReply(c, c->argv[3], &incr, NULL) != C_OK) return;
+    if (hashIncrByField(c, incr, LLONG_MAX, &value) == C_OK) addReplyLongLong(c, value);
+}
+
+/* MMNEXTID <key>: a node-unique ID. The counter of this node is the field of the hash with the stream tag of the node.
+ * The reply is counter * 2^32 + tag. The write goes out as HINCRBY of the field; with multi-master not as MMOP but as HSET
+ * of the counter (a read-modify-write), so an old DEL of the key from another node does not move the counter back. */
+void mmnextidCommand(client *c) {
+    if (server.stat_mm_stream_tag_conflicts) {
+        addReplyError(c, "MMNEXTID another node has the same tag as this node");
+        return;
+    }
+    uint32_t tag = streamMMTag();
+    robj *field = createObject(OBJ_STRING, sdscatprintf(sdsempty(), "%08x", tag));
+    rewriteClientCommandVector(c, 4, shared.hincrby, c->argv[1], field, shared.integers[1]);
+    decrRefCount(field);
+    long long value;
+    if (hashIncrByField(c, 1, INT32_MAX, &value) != C_OK) return;
+    addReplyLongLong(c, (long long)(((unsigned long long)value << 32) | tag));
 }
 
 void hincrbyfloatCommand(client *c) {

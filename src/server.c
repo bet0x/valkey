@@ -2364,6 +2364,7 @@ void createSharedObjects(void) {
     shared.exec = createSharedString("EXEC");
     shared.hset = createSharedString("HSET");
     shared.hsetex = createSharedString("HSETEX");
+    shared.hincrby = createSharedString("HINCRBY");
     shared.hdel = createSharedString("HDEL");
     shared.hpexpireat = createSharedString("HPEXPIREAT");
     shared.hpersist = createSharedString("HPERSIST");
@@ -5272,6 +5273,19 @@ int processCommand(client *c) {
 
     if (replicationMMHandlePrimaryLocalCommand(c)) return C_OK;
 
+    if (mmOwnerActive() && !obey_client && c->cmd->proc != execCommand) {
+        int owner_class = mmOwnerClassify(c->cmd, c->argv, c->argc);
+        const char *owner_err = mmOwnerRejectReason(c, owner_class, 0);
+        if (owner_err) {
+            rejectCommandFormat(c, 0, "%s", owner_err);
+            return C_OK;
+        }
+        if (owner_class == MM_OWNER_REMOTE) {
+            mmOwnerForward(c);
+            return C_OK;
+        }
+    }
+
     /* Exec the command */
     if (c->flag.multi && c->cmd->proc != execCommand && c->cmd->proc != discardCommand &&
         c->cmd->proc != quitCommand &&
@@ -6849,6 +6863,7 @@ static sds genMultiMasterInfoString(sds info) {
     info = replicationMMOriginProgressInfo(info);
     info = mmListInfo(info);
     info = mmOpsInfo(info);
+    info = mmOwnerInfo(info);
     info = replicationMMLinkStateInfo(info);
     info = replicationMMCoverInfo(info);
     info = replicationMMClusterInfo(info);
@@ -8699,6 +8714,7 @@ __attribute__((weak)) int main(int argc, char **argv) {
     }
 
     initServer();
+    mmOwnerConfigChanged();
     if (background || server.pidfile) createPidFile();
     if (server.set_proc_title) serverSetProcTitle(NULL);
     serverAsciiArt();

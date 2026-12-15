@@ -1217,6 +1217,35 @@ mm_start_two_clusters 2 0 2 0 {tags {"repl external:skip cluster"}} {
         }
     }
 
+    test "MM cluster: the writes of owned keys go to the primary of the slot in the owner cluster" {
+        foreach i {0 1 2 3} { R $i CONFIG SET multi-master-owned-keys {own:*} }
+        foreach i {0 1} { R $i CONFIG SET multi-master-key-owner self }
+        foreach i {2 3} { R $i CONFIG SET multi-master-key-owner "127.0.0.1:[srv 0 port]" }
+        set keys {}
+        foreach i {0 1} {
+            lassign [mm_tag_on $i] tag slot
+            lappend keys "own:{$tag}"
+        }
+        foreach k $keys {
+            set replies {}
+            for {set j 0} {$j < 50} {incr j} {
+                lappend replies [$ca incr $k]
+                lappend replies [$cb incr $k]
+            }
+            assert_equal 100 [llength [lsort -unique $replies]]
+            assert_equal 100 [lindex [lsort -integer $replies] end]
+            wait_for_condition 100 50 {[$ca get $k] == 100 && [$cb get $k] == 100} else {fail "$k: A=[$ca get $k] B=[$cb get $k]"}
+        }
+        assert_equal 100 [expr {[s -2 mm_owner_forwarded] + [s -3 mm_owner_forwarded]}]
+        assert_morethan [s -2 mm_owner_forwarded] 0
+        assert_morethan [s -3 mm_owner_forwarded] 0
+        foreach i {0 1} { assert_equal 0 [s -$i mm_owner_forwarded] }
+        foreach i {0 1 2 3} {
+            R $i CONFIG SET multi-master-owned-keys {}
+            R $i CONFIG SET multi-master-key-owner {}
+        }
+    }
+
     $ca close
     $cb close
 } 0

@@ -378,7 +378,12 @@ void execCommand(client *c) {
          * they were changed after the commands were queued. */
         int acl_errpos;
         int acl_retval = ACLCheckAllPerm(c, &acl_errpos);
-        if (acl_retval != ACL_OK) {
+        const char *owner_err = mmOwnerActive() && !mustObeyClient(c)
+                                    ? mmOwnerRejectReason(c, mmOwnerClassify(c->cmd, c->argv, c->argc), 1)
+                                    : NULL;
+        if (owner_err) {
+            addReplyError(c, owner_err);
+        } else if (acl_retval != ACL_OK) {
             char *reason;
             switch (acl_retval) {
             case ACL_DENIED_CMD: reason = "no permission to execute the command or subcommand"; break;

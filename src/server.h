@@ -370,6 +370,7 @@ typedef enum blocking_type {
     BLOCKED_POSTPONE, /* Blocked by processCommand, re-try processing later. */
     BLOCKED_SHUTDOWN, /* SHUTDOWN. */
     BLOCKED_INUSE,    /* Key in use by background thread. */
+    BLOCKED_MMOWNER,  /* A write of an owned key waits for the reply of the owner (mm_owner.c). */
     BLOCKED_NUM,      /* Number of blocked states. */
     BLOCKED_END       /* End of enumeration */
 } blocking_type;
@@ -1096,6 +1097,9 @@ typedef struct blockingState {
     void *async_rm_call_handle; /* ValkeyModuleAsyncRMCallPromise structure.
                                    which is opaque for the Redis core, only
                                    handled in module.c. */
+
+    /* BLOCKED_MMOWNER */
+    void *mm_owner_req; /* The forwarded request (mm_owner.c). */
 } blockingState;
 
 /* The following structure represents a node in the server.ready_keys list,
@@ -1318,6 +1322,7 @@ typedef struct ClientFlags {
     uint64_t priority_source : 1;          /* Client connection originated from priority-subnets */
     uint64_t forkless_managed : 1;         /* Client is owned by forkless save. Written only on the
                                             * main thread. The save thread only reads it */
+    uint64_t mm_owner_proxy : 1;           /* A link that forwards writes of owned keys (REPLCONF mm-owner-proxy). */
 } ClientFlags;
 /* Ensure ClientFlags never silently grows beyond two uint64_t words.
  * If this fires, move a flag to a separate field or widen the limit. */
@@ -1639,7 +1644,7 @@ struct sharedObjectsStruct {
         *bgsaveerr_variants[2],
         *execaborterr, *noautherr, *noreplicaserr, *mmqueuefullerr, *busykeyerr, *oomerr, *plus, *messagebulk, *pmessagebulk,
         *subscribebulk, *unsubscribebulk, *psubscribebulk, *punsubscribebulk, *del, *unlink, *rpop, *lpop, *lpush, *zadd,
-        *rpoplpush, *lmove, *blmove, *zpopmin, *zpopmax, *emptyscan, *multi, *exec, *left, *right, *hset, *hsetex, *hdel, *hpexpireat, *hpersist, *srem,
+        *rpoplpush, *lmove, *blmove, *zpopmin, *zpopmax, *emptyscan, *multi, *exec, *left, *right, *hset, *hsetex, *hincrby, *hdel, *hpexpireat, *hpersist, *srem,
         *xgroup, *xclaim, *xdel, *xack, *script, *replconf, *eval, *cluster, *syncslots, *persist, *set, *pexpireat, *pexpire, *time, *pxat, *absttl,
         *retrycount, *force, *justid, *entriesread, *lastid, *ping, *setid, *keepttl, *load, *createconsumer, *getack,
         *special_asterisk, *special_equals, *default_username, *redacted, *ssubscribebulk, *sunsubscribebulk, *fields,
@@ -2513,6 +2518,9 @@ struct valkeyServer {
     int mm_held_links;                                           /* A multi-master peer link kept frames in its query buffer during a load (canParseCommand()). */
     int mm_merging;                                              /* Depth of replicationMergeRdbMVCCState(): a merge of a peer RDB is in progress. */
     int mm_ops_tracking;                                         /* Keys have logs of partial writes (mm_ops.c). */
+    char *mm_owned_keys;                                         /* multi-master-owned-keys: glob patterns of owned keys. */
+    char *mm_key_owner;                                          /* multi-master-key-owner: "self" or "<host>:<port>". */
+    int mm_owner_timeout;                                        /* multi-master-owner-timeout in milliseconds. */
     int mm_list_tracking;                                        /* The list writes of keys have IDs (mm_list.c): multi-master, or a replica of it. */
     int mm_content_tracking;                                     /* The content of hashes, sets, sorted sets and streams is in the MM digest (mm_content.c). */
     uint64_t *mvcc_db_flush_clock;                               /* For each DB: clock of the last FLUSHDB/FLUSHALL. A key is never older than this clock. Not in cluster mode. */
@@ -4762,6 +4770,22 @@ void zrevrankCommand(client *c);
 void hsetCommand(client *c);
 void hsetnxCommand(client *c);
 void hsetexCommand(client *c);
+void mmnextidCommand(client *c);
+
+#define MM_OWNER_NONE 0
+#define MM_OWNER_SELF 1
+#define MM_OWNER_REMOTE 2
+#define MM_OWNER_MIXED 3
+#define MM_OWNER_UNKNOWN 4
+int mmOwnerActive(void);
+int mmOwnerClassify(struct serverCommand *cmd, robj **argv, int argc);
+const char *mmOwnerRejectReason(client *c, int class, int nested);
+void mmOwnerForward(client *c);
+void mmOwnerTimedOut(client *c);
+void mmOwnerNotePeerWrite(struct serverCommand *cmd, robj **argv, int argc);
+void mmOwnerConfigChanged(void);
+sds mmOwnerInfo(sds info);
+int replicationMMPeerClusterSlotNode(const char *seed_host, int seed_port, int slot, const char **host, int *port);
 void hgetexCommand(client *c);
 void hgetCommand(client *c);
 void hgetdelCommand(client *c);

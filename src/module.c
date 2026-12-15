@@ -7014,6 +7014,15 @@ static void moduleCallCommandHelper(ValkeyModuleCtx *ctx, client *c, robj **argv
         }
     }
 
+    if (mmOwnerActive() && !mustObeyClient(ctx->client)) {
+        const char *owner_err = mmOwnerRejectReason(c, mmOwnerClassify(c->cmd, c->argv, c->argc), 1);
+        if (owner_err) {
+            if (error_as_call_replies) reply_error_msg = sdscatfmt(sdsempty(), "%s\r\n", owner_err);
+            errno = EPERM;
+            goto cleanup;
+        }
+    }
+
     /* Script mode tests */
     if (flags & VALKEYMODULE_CALL_ARGV_SCRIPT_MODE) {
         /* A write command, on an RO command or an RO script is rejected ASAP.

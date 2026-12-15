@@ -11154,6 +11154,23 @@ static void mmClusterForgetRuntime(valkeyUpstreamRuntime *runtime) {
     }
 }
 
+/* The address of the primary of a slot in the peer cluster with this seed (an entry of multi-master-peers). */
+int replicationMMPeerClusterSlotNode(const char *seed_host, int seed_port, int slot, const char **host, int *port) {
+    if (server.mm_peer_clusters == NULL || slot < 0 || slot >= CLUSTER_SLOTS) return C_ERR;
+    listIter li;
+    listNode *ln;
+    listRewind(server.mm_peer_clusters, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        mmPeerCluster *pc = listNodeValue(ln);
+        if (pc->seed_port != seed_port || strcasecmp(pc->seed_host, seed_host)) continue;
+        if (pc->owner == NULL || pc->owner[slot] < 0) return C_ERR;
+        *host = pc->nodes[pc->owner[slot]].host;
+        *port = pc->nodes[pc->owner[slot]].port;
+        return C_OK;
+    }
+    return C_ERR;
+}
+
 /* The link to the node of a peer cluster that owns a slot. NULL if the owner is not known. */
 static valkeyUpstreamRuntime *mmPeerClusterOwner(mmPeerCluster *pc, int slot) {
     if (pc->owner == NULL || slot < 0 || slot >= CLUSTER_SLOTS || pc->owner[slot] < 0) return NULL;
@@ -13917,6 +13934,8 @@ void replconfCommand(client *c) {
             sdsfree(host);
             addReply(c, shared.ok);
             return;
+        } else if (!strcasecmp(objectGetVal(c->argv[j]), "mm-owner-proxy")) {
+            c->flag.mm_owner_proxy = 1;
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "mm-merge")) {
             sds value = objectGetVal(c->argv[j + 1]);
             sds origin = sdslen(value) > CONFIG_RUN_ID_SIZE + 1 && value[CONFIG_RUN_ID_SIZE] == ':' ? sdsnewlen(value, CONFIG_RUN_ID_SIZE) : NULL;
@@ -14261,6 +14280,7 @@ static int rreplayApplyPayloadLWW(client *c, struct serverCommand *payload_cmd, 
  * A trim of a node without stream elements removes entries by count or ID on each node, so the nodes can keep
  * different entries: after it, this node sends the full value of the stream (mvccRepairSequenceKey()). */
 static int rreplayApplyPayload(client *c, struct serverCommand *payload_cmd, robj **payload_argv, int payload_argc, long long dbid, uint64_t mvcc_ts, const char *replay_tie_break) {
+    if (mmOwnerActive()) mmOwnerNotePeerWrite(payload_cmd, payload_argv, payload_argc);
     if (mmOpsIsOp(payload_cmd)) {
         if (dbid < 0) return RREPLAY_APPLY_ERR;
         int r = mmOpsApplyFrame((int)dbid, payload_argv, payload_argc);
