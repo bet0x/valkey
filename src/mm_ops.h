@@ -1,0 +1,59 @@
+/*
+ * Copyright (c) Valkey Contributors
+ * All rights reserved.
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
+#ifndef MM_OPS_H
+#define MM_OPS_H
+
+#include <stdint.h>
+#include <stddef.h>
+
+struct client;
+struct serverDb;
+struct serverCommand;
+struct serverObject;
+struct rdbSaveInfo;
+
+/* A local partial write of a multi-master node, from mmOpsBeforeCall() to mmOpsCallRelease(). */
+typedef struct mmOpsCall {
+    int active;
+    int dbid;
+    long long dirty;
+    void *entry;
+} mmOpsCall;
+
+int mmOpsBeforeCall(struct client *c, mmOpsCall *mc);
+void mmOpsAfterCall(struct client *c, mmOpsCall *mc);
+void mmOpsPropagate(mmOpsCall *mc, int target, int slot);
+void mmOpsCallRelease(mmOpsCall *mc);
+
+int mmOpsIsOp(struct serverCommand *cmd);
+int mmOpsApplyFrame(int dbid, struct serverObject **argv, int argc);
+void *mmOpsSaveNewer(struct serverCommand *cmd, struct serverObject **argv, int argc, int dbid, uint64_t ts, const char *tie_break);
+void *mmOpsSaveNewerDb(int dbid, uint64_t ts, const char *tie_break);
+void mmOpsRestoreNewer(void *saved);
+
+void mmOpsKeyChanged(struct serverDb *db, struct serverObject *key, struct serverObject *old, struct serverObject *val);
+void mmOpsFlushed(int dbid, const unsigned char *slots);
+void mmOpsDropSlots(const unsigned char *slots);
+void mmOpsClear(void);
+
+int mmOpsHasState(const char *mvcc_key, size_t len);
+char *mmOpsEncodeState(const char *mvcc_key, size_t len);
+int mmOpsLoadState(const char *mvcc_key, size_t len, const char *buf, size_t buflen);
+int mmOpsPutEntries(const char *mvcc_key, size_t len, const char *buf, size_t buflen);
+void mmOpsDropState(const char *mvcc_key, size_t len);
+int mmOpsForEach(int (*fn)(const char *mvcc_key, size_t len, void *privdata), void *privdata);
+unsigned long mmOpsKeyCount(void);
+
+void mmOpsMergeBegin(void);
+int mmOpsMergePeerKey(int dbid, const char *name, size_t len, struct serverObject **valp, long long *expire, const char *state, size_t state_len);
+unsigned long mmOpsMergeEnd(void);
+
+int mmOpsGc(uint64_t cutoff, long long deadline);
+void mmOpsGcAll(uint64_t cutoff);
+char *mmOpsInfo(char *info);
+
+#endif

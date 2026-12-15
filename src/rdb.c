@@ -1582,6 +1582,11 @@ void rdbFreeSaveInfo(rdbSaveInfo *rsi) {
         listRelease(rsi->mm_list_aux);
         rsi->mm_list_aux = NULL;
     }
+    if (rsi->mm_ops_aux) {
+        listSetFreeMethod(rsi->mm_ops_aux, sdsfreeVoid);
+        listRelease(rsi->mm_ops_aux);
+        rsi->mm_ops_aux = NULL;
+    }
 
     if (rsi->repl_runtime_entries) {
         for (int i = 0; i < rsi->repl_runtime_count; i++) {
@@ -4581,6 +4586,11 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
                     if (rsi->mm_list_aux == NULL) rsi->mm_list_aux = listCreate();
                     listAddNodeTail(rsi->mm_list_aux, sdsdup(objectGetVal(auxval)));
                 }
+            } else if (!strncasecmp(objectGetVal(auxkey), "mm-ops-", 7)) {
+                if (rsi) {
+                    if (rsi->mm_ops_aux == NULL) rsi->mm_ops_aux = listCreate();
+                    listAddNodeTail(rsi->mm_ops_aux, sdsdup(objectGetVal(auxval)));
+                }
             } else if (!strncasecmp(objectGetVal(auxkey), "mvcc-tb-", 8)) {
                 sds raw = objectGetVal(auxval);
                 uint32_t keylen_be = 0;
@@ -4849,9 +4859,9 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
             sdsfree(key);
             decrRefCount(val);
             server.rdb_last_load_keys_expired++;
-        } else if ((rdbflags & RDBFLAGS_MM_MERGE) && !replicationMVCCMergeLoadedKey(db, key, val, &expiretime, rsi)) {
+        } else if ((rdbflags & RDBFLAGS_MM_MERGE) && !replicationMVCCMergeLoadedKey(db, key, &val, &expiretime, rsi)) {
             sdsfree(key);
-            decrRefCount(val);
+            if (val) decrRefCount(val);
         } else {
             robj keyobj;
             initStaticStringObject(keyobj, key);

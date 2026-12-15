@@ -4426,13 +4426,16 @@ void call(client *c, int flags) {
     }
 
     mmListCall mm_list_call;
+    mmOpsCall mm_ops_call;
     int mm_list = server.active_replica && server.multi_master && mmListBeforeCall(c, &mm_list_call);
+    int mm_ops = server.active_replica && server.multi_master && mmOpsBeforeCall(c, &mm_ops_call);
     int mm_content = server.mm_content_tracking && mmContentBeforeCall(c);
 
     c->cmd->proc(c);
 
     if (mm_content) mmContentAfterCall(c);
     if (mm_list) mmListAfterCall(c, &mm_list_call);
+    if (mm_ops) mmOpsAfterCall(c, &mm_ops_call);
 
     if (c->flag.argv_borrowed && server.enable_debug_assert) {
         robj **argv = c->original_argv ? c->original_argv : c->argv;
@@ -4582,11 +4585,14 @@ void call(client *c, int flags) {
         if (propagate_flags != PROPAGATE_NONE) {
             if (mm_list)
                 mmListPropagate(&mm_list_call, propagate_flags, c->slot);
+            else if (mm_ops && mm_ops_call.entry)
+                mmOpsPropagate(&mm_ops_call, propagate_flags, c->slot);
             else
                 alsoPropagate(c->db->id, c->argv, c->argc, propagate_flags, c->slot);
         }
     }
     if (mm_list) mmListCallRelease(&mm_list_call);
+    if (mm_ops) mmOpsCallRelease(&mm_ops_call);
 
     /* Restore the old replication flags, since call() can be executed
      * recursively. */
@@ -6842,6 +6848,7 @@ static sds genMultiMasterInfoString(sds info) {
             "mm_publish_copies:%llu\r\n", server.mm_publish_copies));
     info = replicationMMOriginProgressInfo(info);
     info = mmListInfo(info);
+    info = mmOpsInfo(info);
     info = replicationMMLinkStateInfo(info);
     info = replicationMMCoverInfo(info);
     info = replicationMMClusterInfo(info);

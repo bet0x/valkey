@@ -1,0 +1,74 @@
+{
+    "MMOP": {
+        "summary": "Applies a multi-master partial write through the operation log of its key. Only the AOF load, an atomic slot migration and the primary link run it.",
+        "complexity": "O(N) where N is the cost of the partial write, plus the writes that it applies again.",
+        "group": "server",
+        "since": "255.255.255",
+        "arity": -5,
+        "function": "mmopCommand",
+        "doc_flags": [
+            "SYSCMD"
+        ],
+        "command_flags": [
+            "WRITE",
+            "DENYOOM",
+            "NOSCRIPT",
+            "STALE"
+        ],
+        "acl_categories": [
+            "DANGEROUS",
+            "SLOW",
+            "WRITE"
+        ],
+        "key_specs": [
+            {
+                "flags": [
+                    "RW",
+                    "ACCESS",
+                    "UPDATE",
+                    "INSERT"
+                ],
+                "begin_search": {
+                    "index": {
+                        "pos": 1
+                    }
+                },
+                "find_keys": {
+                    "range": {
+                        "lastkey": 0,
+                        "step": 1,
+                        "limit": 0
+                    }
+                }
+            }
+        ],
+        "reply_schema": {
+            "const": "OK"
+        },
+        "arguments": [
+            {
+                "name": "key",
+                "type": "key",
+                "key_spec_index": 0
+            },
+            {
+                "name": "ts",
+                "type": "integer"
+            },
+            {
+                "name": "origin",
+                "type": "string"
+            },
+            {
+                "name": "command",
+                "type": "string"
+            },
+            {
+                "name": "arg",
+                "type": "string",
+                "optional": true,
+                "multiple": true
+            }
+        ]
+    }
+}

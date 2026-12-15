@@ -1873,6 +1873,7 @@ typedef struct rdbSaveInfo {
     sds mm_slot_applied_aux;                       /* mm-slot-applied AUX value: the replay ids of each origin and slot. */
     list *mvcc_elems_aux;                          /* mvcc-elems-N AUX values (sds), element clocks of one key each. */
     list *mm_list_aux;                             /* mm-list-N AUX values (sds): u32 length, key, list state (mm_list.c). */
+    list *mm_ops_aux;                              /* mm-ops-N AUX values (sds): u32 length, key, log of partial writes (mm_ops.c). */
     char mm_origin_id[CONFIG_RUN_ID_SIZE + 1];     /* mm-origin-id AUX value, or an empty string. */
     unsigned long long rreplay_seq;                /* mm-replay-seq AUX value. */
     char mm_own_replid[CONFIG_RUN_ID_SIZE + 1];    /* mm-own-replid AUX value: the replication ID, if it was this node's own ID (MM). */
@@ -2511,6 +2512,7 @@ struct valkeyServer {
     uint64_t mm_feed_ts;                                         /* Clock of the command that propagateNow() sends, or 0. */
     int mm_held_links;                                           /* A multi-master peer link kept frames in its query buffer during a load (canParseCommand()). */
     int mm_merging;                                              /* Depth of replicationMergeRdbMVCCState(): a merge of a peer RDB is in progress. */
+    int mm_ops_tracking;                                         /* Keys have logs of partial writes (mm_ops.c). */
     int mm_list_tracking;                                        /* The list writes of keys have IDs (mm_list.c): multi-master, or a replica of it. */
     int mm_content_tracking;                                     /* The content of hashes, sets, sorted sets and streams is in the MM digest (mm_content.c). */
     uint64_t *mvcc_db_flush_clock;                               /* For each DB: clock of the last FLUSHDB/FLUSHALL. A key is never older than this clock. Not in cluster mode. */
@@ -3771,6 +3773,7 @@ int replicationMMWallclockOf(valkeyUpstreamRuntime *runtime, long long *offset, 
 int replicationMMCommandCannotReplicate(struct serverCommand *cmd);
 int replicationMMDerivedPropagate(int dbid, robj **argv, int argc, int target, int slot);
 robj **replicationMMFullKeyArgv(int dbid, robj *key, int *argcp);
+void replicationMMOpsMarkExport(int dbid, robj *keyobj);
 int replicationMMFuncDeleteInactive(sds name);
 int replicationMMFuncSaveAux(rio *rdb);
 int replicationMMFuncRewriteAof(rio *aof);
@@ -3804,7 +3807,7 @@ int mvccGcBusy(void);
 unsigned long long mvccGcKeyClockScans(void);
 int replicationMVCCSaveAuxFields(rio *rdb);
 void replicationMVCCSetKeyClock(int dbid, robj *key, uint64_t ts);
-int replicationMVCCMergeLoadedKey(serverDb *db, sds key, robj *val, long long *expire, rdbSaveInfo *rsi);
+int replicationMVCCMergeLoadedKey(serverDb *db, sds key, robj **valp, long long *expire, rdbSaveInfo *rsi);
 void refreshGoodReplicasCount(void);
 int checkGoodReplicasStatus(void);
 void processClientsWaitingReplicas(void);
@@ -3872,6 +3875,7 @@ sds writeCommandsGetDiskErrorMessage(int);
 #include "rdb.h"
 #include "mm_list.h"
 #include "mm_content.h"
+#include "mm_ops.h"
 void killRDBChild(void);
 int bg_unlink(const char *filename);
 
@@ -4817,6 +4821,7 @@ void restoreCommand(client *c);
 void mvccrestoreCommand(client *c);
 void mvccstateCommand(client *c);
 void listopCommand(client *c);
+void mmopCommand(client *c);
 void mvccxaddCommand(client *c);
 void replicationMMSlotExportFeed(void);
 int replicationMMSlotSnapshot(rio *aof, list *slot_ranges);

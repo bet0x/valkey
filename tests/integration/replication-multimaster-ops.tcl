@@ -1,0 +1,623 @@
+# Partial writes in clock order (spec 017): APPEND, SETRANGE, SETBIT, BITFIELD, PFADD, PFMERGE, the INCR commands, HINCRBY, HINCRBYFLOAT, ZINCRBY and ZADD INCR go out as MMOP.
+# The convergence cases apply the same RREPLAY frames in all orders, each order to a different key. All keys must have the state of the clock order.
+# The frames of one origin come out of order, so the servers that get them pause the GC (it removes the entries that are older than the progress of an origin).
+
+proc mmo_perms {l} {
+    if {[llength $l] <= 1} {return [list $l]}
+    set out {}
+    for {set i 0} {$i < [llength $l]} {incr i} {
+        foreach p [mmo_perms [lreplace $l $i $i]] {
+            lappend out [linsert $p 0 [lindex $l $i]]
+        }
+    }
+    return $out
+}
+
+proc mmo_state {r key} {
+    list [$r type $key] [$r debug digest-value $key] [$r pexpiretime $key]
+}
+
+proc mmo_peer {level} {
+    set peer [valkey_client $level]
+    $peer select 9
+    assert_equal OK [$peer replconf capa rreplay-peer]
+    return $peer
+}
+
+# A frame is {ts CMD args} (a full write of KEY) or {ts OP CMD args} (a partial write of KEY, as MMOP). An origin can follow ts as @origin.
+proc mmo_frame {key f} {
+    set ts [lindex $f 0]
+    set f [lrange $f 1 end]
+    set origin $::mmo_origin
+    if {[string index [lindex $f 0] 0] eq {@}} {
+        set origin [string range [lindex $f 0] 1 end]
+        set f [lrange $f 1 end]
+    }
+    set f [string map [list KEY $key] $f]
+    if {[lindex $f 0] eq {OP}} {
+        return [list $origin $ts MMOP $key $ts $origin {*}[lrange $f 1 end]]
+    }
+    return [list $origin $ts {*}$f]
+}
+
+proc mmo_apply {peer key frames} {
+    foreach f $frames {
+        set fr [mmo_frame $key $f]
+        $peer rreplay [lindex $fr 0] 9 [incr ::mmo_rid] [lindex $fr 1] {*}[lrange $fr 2 end]
+    }
+}
+
+# Apply base, then each order of frames to the key name:N. Return the state of name:0. Fail if a key differs.
+proc mmo_converge {peer name base frames} {
+    set i 0
+    set want {}
+    foreach order [mmo_perms $frames] {
+        set key "$name:$i"
+        mmo_apply $peer $key $base
+        mmo_apply $peer $key $order
+        set got [mmo_state r $key]
+        if {$i == 0} {
+            set want $got
+        } elseif {$got ne $want} {
+            fail "$name: order $order gives $got, order 0 gives $want"
+        }
+        incr i
+    }
+    assert_equal OK [r debug mm-digest-check]
+    return $want
+}
+
+set ::mmo_origin 3333333333333333333333333333333333333333
+set ::mmo_origin2 4444444444444444444444444444444444444444
+set ::mmo_rid 0
+set ::mmo_ocount 0
+
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no}} {
+    r select 9
+    r debug mm-gc-pause 1
+    set peer [mmo_peer 0]
+
+    test {MM ops: concurrent APPEND converges to the clock order} {
+        mmo_converge $peer o:app {{100 SET KEY base}} {{200 OP APPEND a} {300 OP APPEND b} {250 OP APPEND c}}
+        assert_equal baseacb [r get o:app:0]
+        assert_morethan [status r mm_ops_rewinds] 0
+        assert_morethan [status r mm_ops_undone] 0
+    }
+
+    test {MM ops: SETRANGE with padding and APPEND converge to the clock order} {
+        mmo_converge $peer o:rng {{100 SET KEY hello}} {{200 OP SETRANGE 8 xy} {300 OP APPEND zz} {150 OP SETRANGE 0 J}}
+        assert_equal "Jello\x00\x00\x00xyzz" [r get o:rng:0]
+        mmo_converge $peer o:rng2 {} {{200 OP SETRANGE 3 ab} {300 OP SETRANGE 1 Z} {250 OP APPEND q}}
+        assert_equal "\x00Z\x00abq" [r get o:rng2:0]
+    }
+
+    test {MM ops: SETBIT and BITFIELD with WRAP, SAT and FAIL converge to the clock order} {
+        mmo_converge $peer o:bit {} {{200 OP SETBIT 7 1} {250 OP BITFIELD INCRBY u8 0 10} {300 OP BITFIELD OVERFLOW SAT INCRBY u8 0 250} {350 OP BITFIELD OVERFLOW FAIL INCRBY u8 0 1}}
+        assert_equal {255} [r bitfield o:bit:0 GET u8 0]
+        mmo_converge $peer o:bit2 {{100 SET KEY a}} {{200 OP BITFIELD OVERFLOW WRAP INCRBY u8 0 200 SET u8 16 7} {300 OP SETBIT 30 1} {250 OP BITFIELD INCRBY i8 8 -100}}
+        assert_equal {41 -100 7} [r bitfield o:bit2:0 GET u8 0 GET i8 8 GET u8 16]
+        assert_equal 1 [r getbit o:bit2:0 30]
+    }
+
+    test {MM ops: INCR, INCRBY, DECR, DECRBY and INCRBYFLOAT converge to the clock order} {
+        mmo_converge $peer o:int {{100 SET KEY 10}} {{200 OP INCRBY 5} {300 OP DECR} {250 OP INCR} {260 OP DECRBY 3}}
+        assert_equal 12 [r get o:int:0]
+        mmo_converge $peer o:flt {{100 SET KEY 1.5}} {{200 OP INCRBYFLOAT 0.25} {300 OP INCRBYFLOAT 2}}
+        assert_equal 3.75 [r get o:flt:0]
+        mmo_converge $peer o:mix {{100 SET KEY 10}} {{200 OP APPEND 0} {300 OP INCR}}
+        assert_equal 101 [r get o:mix:0]
+    }
+
+    test {MM ops: an INCR that fails in one order and not in the other converges to the clock order} {
+        mmo_converge $peer o:fail {{100 SET KEY 5}} {{200 OP APPEND x} {300 OP INCR} {250 OP SETRANGE 1 7}}
+        assert_equal 58 [r get o:fail:0]
+    }
+
+    test {MM ops: HINCRBY and HINCRBYFLOAT converge to the clock order} {
+        mmo_converge $peer o:h {{100 HSET KEY f 1 g 2}} {{200 OP HINCRBY f 10} {300 OP HINCRBY f 100} {250 OP HINCRBYFLOAT g 0.5} {260 OP HINCRBY n 1}}
+        assert_equal {f 111 g 2.5 n 1} [lsort -stride 2 [r hgetall o:h:0]]
+    }
+
+    test {MM ops: ZINCRBY and ZADD INCR converge to the clock order} {
+        mmo_converge $peer o:z {{100 ZADD KEY 1 a}} {{200 OP ZINCRBY 2 a} {300 OP ZADD INCR 10 a} {250 OP ZADD XX INCR 5 b} {260 OP ZINCRBY 1 b}}
+        assert_equal {a 13 b 1} [lsort -stride 2 [r zrange o:z:0 0 -1 withscores]]
+    }
+
+    test {MM ops: PFADD and PFMERGE converge} {
+        r pfadd o:hsrc x y
+        set hll [r get o:hsrc]
+        mmo_converge $peer o:pf {} [list {200 OP PFADD a b} {300 OP PFADD c} [list 250 OP HLLMERGE $hll]]
+        assert_equal 5 [r pfcount o:pf:0]
+    }
+
+    test {MM ops: a full write between partial writes removes the older partial writes} {
+        set lost [status r mm_ops_lost]
+        mmo_converge $peer o:full {{100 SET KEY base}} {{200 OP APPEND a} {300 SET KEY new} {400 OP APPEND b} {250 OP APPEND c}}
+        assert_equal newb [r get o:full:0]
+        assert_morethan [status r mm_ops_lost] $lost
+    }
+
+    test {MM ops: a partial write older than the last full write is lost} {
+        set lost [status r mm_ops_lost]
+        mmo_apply $peer o:old {{500 SET KEY base} {400 OP APPEND x} {450 OP INCR}}
+        assert_equal base [r get o:old]
+        assert_equal [expr {$lost + 2}] [status r mm_ops_lost]
+    }
+
+    test {MM ops: a full write of a hash field resets only the partial writes of that field} {
+        mmo_converge $peer o:hf {{100 HSET KEY f 1}} {{200 OP HINCRBY f 5} {300 HSET KEY g x} {250 OP HINCRBY f 7} {350 HSET KEY f 100} {400 OP HINCRBY f 1} {320 OP HINCRBY h 2}}
+        assert_equal {f 101 g x h 2} [lsort -stride 2 [r hgetall o:hf:0]]
+    }
+
+    test {MM ops: a full write of a sorted set member resets only the partial writes of that member} {
+        mmo_converge $peer o:zf {{100 ZADD KEY 1 a 1 b}} {{200 OP ZINCRBY 5 a} {300 ZADD KEY 50 a} {250 OP ZINCRBY 7 b} {400 OP ZINCRBY 1 a}}
+        assert_equal {a 51 b 8} [lsort -stride 2 [r zrange o:zf:0 0 -1 withscores]]
+    }
+
+    test {MM ops: a partial write of another type changes nothing in all orders} {
+        mmo_converge $peer o:type {{100 SET KEY 5}} {{200 OP HINCRBY f 1} {300 OP INCR} {250 OP APPEND 1} {260 OP ZINCRBY 1 m}}
+        assert_equal 52 [r get o:type:0]
+    }
+
+    test {MM ops: a delete is a full write} {
+        mmo_converge $peer o:del {{100 SET KEY 5}} {{200 OP INCR} {300 DEL KEY} {400 OP INCRBY 7} {350 OP APPEND 3}}
+        assert_equal 10 [r get o:del:0]
+    }
+
+    test {MM ops: partial writes with the same clock from two origins are in origin order} {
+        mmo_converge $peer o:tie {{100 SET KEY _}} [list "200 @$::mmo_origin2 OP APPEND b" "200 @$::mmo_origin OP APPEND a"]
+        assert_equal _ab [r get o:tie:0]
+    }
+
+    test {MM ops: a frame that the log has is not applied again} {
+        mmo_apply $peer o:dup {{100 SET KEY 1} {200 OP INCR}}
+        mmo_apply $peer o:dup {{200 OP INCR}}
+        assert_equal 2 [r get o:dup]
+    }
+
+    test {MM ops: a client partial write goes out as MMOP with the clock and the origin of the write} {
+        set repl [attach_to_replication_stream]
+        r append o:out x
+        r incrbyfloat o:outf 1.5
+        r hincrby o:outh f 2
+        r zadd o:outz INCR 3 m
+        r zadd o:outz 1 INCR
+        r pfadd o:outp a
+        r pfmerge o:outm o:outp
+        catch {r incr o:out}
+        r set o:end 1
+        set frames {}
+        while 1 {
+            set cmd [read_from_replication_stream $repl]
+            if {$cmd eq {}} {fail "no end frame in the replication stream"}
+            if {[string tolower [lindex $cmd 0]] ne {rreplay}} continue
+            lappend frames [list [lindex $cmd 4] [lrange $cmd 5 end]]
+            if {[lrange $cmd 5 end] eq {set o:end 1}} break
+        }
+        close_replication_stream $repl
+        set origin [status r mm_origin_id]
+        set want {{APPEND x} {INCRBYFLOAT 1.5} {HINCRBY f 2} {ZADD INCR 3 m}}
+        for {set i 0} {$i < 4} {incr i} {
+            lassign [lindex $frames $i] ts payload
+            assert_equal [lindex $want $i] [list [string toupper [lindex $payload 4]] {*}[lrange $payload 5 end]]
+            assert_equal MMOP [lindex $payload 0]
+            assert_equal $ts [lindex $payload 2]
+            assert_equal $origin [lindex $payload 3]
+        }
+        assert_equal {zadd o:outz 1 INCR} [lindex $frames 4 1]
+        assert {[string match -nocase {MMOP o:outp * PFADD a} [lindex $frames 5 1]]}
+        assert_match {MMOP o:outm * HLLMERGE *} [lindex $frames 6 1]
+        assert_equal {set o:end 1} [lindex $frames 7 1]
+        assert_equal 1 [r pfcount o:outm]
+    }
+
+    test {MM ops: MMOP is refused from a normal client} {
+        assert_error {*only for the AOF load*} {r mmop o:refused 100 $::mmo_origin APPEND x}
+        assert_equal 0 [r exists o:refused]
+    }
+
+    test {MM ops: a client full write drops the log of the key} {
+        mmo_apply $peer o:drop {{100 SET KEY a} {200 OP APPEND b}}
+        set entries [status r mm_ops_entries]
+        r set o:drop z
+        assert_equal [expr {$entries - 1}] [status r mm_ops_entries]
+        r append o:drop y
+        mmo_apply $peer o:drop {{150 OP APPEND c}}
+        assert_equal zy [r get o:drop]
+    }
+
+    test {MM ops: the log of partial writes stays after DEBUG RELOAD} {
+        set t [expr {[clock microseconds] + 5000000}]
+        mmo_apply $peer o:rdb [list "$t SET KEY base" "[expr {$t + 200}] OP APPEND a" "[expr {$t + 400}] OP APPEND c"]
+        set keys [status r mm_ops_keys]
+        set entries [status r mm_ops_entries]
+        r debug reload
+        assert_equal $keys [status r mm_ops_keys]
+        assert_equal $entries [status r mm_ops_entries]
+        mmo_apply $peer o:rdb [list "[expr {$t + 300}] OP APPEND b"]
+        assert_equal baseabc [r get o:rdb]
+        assert_equal OK [r debug mm-digest-check]
+    }
+
+    test {MM ops: INFO has the fields of the logs of partial writes} {
+        foreach f {mm_ops_keys mm_ops_entries mm_ops_rewinds mm_ops_undone mm_ops_lost mm_ops_gc_removed} {
+            assert_match {[0-9]*} [status r $f]
+        }
+        assert_morethan [status r mm_ops_keys] 0
+    }
+
+    test {MM ops: multi-master no removes the logs of partial writes} {
+        assert_morethan [status r mm_ops_keys] 0
+        r config set multi-master no
+        assert_equal 0 [status r mm_ops_keys]
+        assert_equal 0 [status r mm_ops_entries]
+        r append o:plain x
+        assert_equal 0 [status r mm_ops_keys]
+        r config set multi-master yes
+    }
+
+    test {MM ops: the log of partial writes comes from the RDB after a restart} {
+        set t [expr {[clock microseconds] + 5000000}]
+        mmo_apply $peer o:rst [list "$t SET KEY base" "[expr {$t + 200}] OP APPEND a" "[expr {$t + 400}] OP APPEND c"]
+        mmo_apply $peer o:rsth [list "$t HSET KEY f 1" "[expr {$t + 200}] OP HINCRBY f 10"]
+        set keys [status r mm_ops_keys]
+        set entries [status r mm_ops_entries]
+        assert_morethan $entries 2
+        r save
+        $peer close
+        restart_server 0 true false
+        r select 9
+        r debug mm-gc-pause 1
+        set peer [mmo_peer 0]
+        assert_equal $keys [status r mm_ops_keys]
+        assert_equal $entries [status r mm_ops_entries]
+        mmo_apply $peer o:rst [list "[expr {$t + 300}] OP APPEND b"]
+        assert_equal baseabc [r get o:rst]
+        mmo_apply $peer o:rsth [list "[expr {$t + 100}] HSET KEY f 5"]
+        assert_equal 15 [r hget o:rsth f]
+        assert_equal OK [r debug mm-digest-check]
+        $peer close
+    }
+}
+
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no}} {
+    r select 9
+    r debug mm-gc-pause 1
+    set peer [mmo_peer 0]
+
+    test {MM ops: an old FLUSHALL removes only the older partial writes, and the logs of the removed keys} {
+        mmo_apply $peer o:fl {{100 SET KEY a} {200 OP APPEND b} {400 OP APPEND d}}
+        mmo_apply $peer o:fl2 {{100 SET KEY a} {150 OP APPEND b} {250 OP APPEND c}}
+        assert_equal 2 [status r mm_ops_keys]
+        mmo_apply $peer o:fl {{300 FLUSHALL}}
+        assert_equal d [r get o:fl]
+        assert_equal 0 [r exists o:fl2]
+        assert_equal 1 [status r mm_ops_keys]
+        assert_equal 1 [status r mm_ops_entries]
+    }
+
+    test {MM ops: a client FLUSHALL and FLUSHDB remove the logs of the removed keys} {
+        set t [expr {[clock microseconds] + 5000000}]
+        mmo_apply $peer o:cf [list "$t SET KEY a" "[expr {$t + 200}] OP APPEND b"]
+        set keys [status r mm_ops_keys]
+        assert_morethan $keys 0
+        r select 8
+        r flushdb
+        r select 9
+        assert_equal $keys [status r mm_ops_keys]
+        r flushdb
+        assert_equal 0 [status r mm_ops_keys]
+        mmo_apply $peer o:cf [list "[expr {$t + 1000}] SET KEY a" "[expr {$t + 1200}] OP APPEND b"]
+        assert_equal 1 [status r mm_ops_keys]
+        r flushall
+        assert_equal 0 [status r mm_ops_keys]
+        assert_equal 0 [status r mm_ops_entries]
+    }
+}
+
+proc mmo_aof_data {r} {
+    set dir [file join [lindex [$r config get dir] 1] [lindex [$r config get appenddirname] 1]]
+    set data {}
+    foreach f [lsort [glob -nocomplain [file join $dir *.incr.aof]]] {
+        set fh [open $f rb]
+        append data [read $fh]
+        close $fh
+    }
+    return $data
+}
+
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no appendonly yes aof-use-rdb-preamble no appendfsync always}} {
+    r select 9
+    r debug mm-gc-pause 1
+    set peer [mmo_peer 0]
+
+    test {MM ops: an AOF load gives the same values and logs, also after a rewind} {
+        set t [expr {[clock microseconds] + 5000000}]
+        mmo_apply $peer o:aof [list "$t SET KEY base" "[expr {$t + 200}] OP APPEND a" "[expr {$t + 400}] OP APPEND c" "[expr {$t + 300}] OP APPEND b"]
+        mmo_apply $peer o:aofh [list "$t HSET KEY f 1" "[expr {$t + 400}] OP HINCRBY f 100" "[expr {$t + 200}] OP HINCRBY f 10" "[expr {$t + 300}] OP HINCRBY g 5"]
+        mmo_apply $peer o:aofs [list "[expr {$t + 400}] OP SETRANGE 2 x" "[expr {$t + 200}] OP SETRANGE 0 abcd"]
+        r incr o:aofl
+        r append o:aofl 0
+        set want [list [r get o:aof] [r hgetall o:aofh] [r get o:aofs] [r get o:aofl] [status r mm_ops_entries]]
+        assert_equal {baseabc} [lindex $want 0]
+        assert_equal {abxd} [lindex $want 2]
+        r debug loadaof
+        r select 9
+        assert_equal $want [list [r get o:aof] [r hgetall o:aofh] [r get o:aofs] [r get o:aofl] [status r mm_ops_entries]]
+        mmo_apply $peer o:aof [list "[expr {$t + 250}] OP APPEND _"]
+        assert_equal basea_bc [r get o:aof]
+        assert_equal OK [r debug mm-digest-check]
+    }
+
+    test {MM ops: an AOF load gives the same large string after a rewind of its ranges} {
+        set t [expr {[clock microseconds] + 5000000}]
+        set big [string repeat x 5000]
+        mmo_apply $peer o:big [list "$t SET KEY $big" "[expr {$t + 400}] OP APPEND tail" "[expr {$t + 500}] OP SETRANGE 4990 0123456789ABCDEF" "[expr {$t + 200}] OP SETRANGE 10 abc" "[expr {$t + 300}] OP APPEND mid" "[expr {$t + 250}] OP SETBIT 40007 1"]
+        set want [r get o:big]
+        assert_equal "[string repeat x 10]abc[string repeat x 4977]0123456789ABCDEFil" $want
+        set aof [mmo_aof_data r]
+        assert_equal -1 [string first "RESTORE\r\n\$5\r\no:big" $aof]
+        assert_morethan [string first "SETRANGE\r\n\$5\r\no:big" $aof] -1
+        assert_morethan [string first "OPSPUT" $aof] -1
+        set entries [status r mm_ops_entries]
+        r debug loadaof
+        r select 9
+        assert_equal $want [r get o:big]
+        assert_equal $entries [status r mm_ops_entries]
+        mmo_apply $peer o:big [list "[expr {$t + 350}] OP APPEND _"]
+        assert_equal [string length $want] [expr {[r strlen o:big] - 1}]
+        assert_equal OK [r debug mm-digest-check]
+    }
+
+    test {MM ops: an AOF rewrite keeps the logs of partial writes} {
+        set t [expr {[clock microseconds] + 5000000}]
+        mmo_apply $peer o:rw [list "$t SET KEY base" "[expr {$t + 200}] OP APPEND a" "[expr {$t + 400}] OP APPEND c"]
+        r bgrewriteaof
+        waitForBgrewriteaof r
+        set entries [status r mm_ops_entries]
+        r debug loadaof
+        r select 9
+        assert_equal $entries [status r mm_ops_entries]
+        mmo_apply $peer o:rw [list "[expr {$t + 300}] OP APPEND b"]
+        assert_equal baseabc [r get o:rw]
+        assert_equal OK [r debug mm-digest-check]
+    }
+}
+
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no}} {
+    r select 9
+    r debug mm-gc-pause 1
+    set peer [mmo_peer 0]
+
+    test {MM ops: a partial write after the TTL of its key writes a new key in all orders} {
+        set t [clock microseconds]
+        set at [expr {$t / 1000 + 60000}]
+        mmo_converge $peer o:exp [list "$t SET KEY a PXAT $at"] [list "[expr {$t + 1000}] OP APPEND b" "[expr {$t + 61000000}] OP APPEND c" "[expr {$t + 62000000}] OP APPEND d"]
+        assert_equal cd [r get o:exp:0]
+        assert_equal -1 [r pttl o:exp:0]
+        mmo_converge $peer o:exph [list "$t HSET KEY f 1" "$t PEXPIREAT KEY $at"] [list "[expr {$t + 1000}] OP HINCRBY f 1" "[expr {$t + 61000000}] OP HINCRBY f 5"]
+        assert_equal {f 5} [r hgetall o:exph:0]
+    }
+}
+
+start_server {tags {"repl external:skip"} overrides {save {}}} {
+start_server {overrides {save {}}} {
+start_server {overrides {save {}}} {
+    set R [srv -2 client]
+    set A [srv -1 client]
+    set B [srv 0 client]
+    foreach n [list $A $B] {
+        $n config set active-replica yes
+        $n config set multi-master yes
+        $n config set replica-read-only no
+        $n config set repl-diskless-sync-delay 0
+    }
+    foreach n [list $A $B $R] { $n select 9 }
+    $A replicaof add [srv 0 host] [srv 0 port]
+    $B replicaof add [srv -1 host] [srv -1 port]
+    $R replicaof [srv -1 host] [srv -1 port]
+    wait_for_condition 100 100 {
+        [status $A master_link_status] eq {up} && [status $B master_link_status] eq {up} && [status $R master_link_status] eq {up}
+    } else {
+        fail "the nodes did not connect"
+    }
+
+    proc mmo_same {nodes key} {
+        set want [mmo_state [lindex $nodes 0] $key]
+        foreach n [lrange $nodes 1 end] {
+            if {[mmo_state $n $key] ne $want} {return 0}
+        }
+        return 1
+    }
+
+    # Give frames of a new origin to node B, then run script on node A, then give the frames to node A: the frames are concurrent with the script.
+    proc mmo_concurrent {A B key frames script} {
+        set ts [clock microseconds]
+        set origin [format "7%039d" [incr ::mmo_ocount]]
+        after 2
+        set rid [incr ::mmo_rid]
+        incr ::mmo_rid [llength $frames]
+        foreach {node level} [list $B 0 SCRIPT {} $A -1] {
+            if {$node eq {SCRIPT}} {
+                uplevel 1 $script
+                continue
+            }
+            if {$node eq $B} {$node config set multi-master-no-forward yes}
+            set p [mmo_peer $level]
+            set r $rid
+            foreach f $frames {
+                set fr [mmo_frame $key [list $ts @$origin {*}$f]]
+                $p rreplay [lindex $fr 0] 9 [incr r] [lindex $fr 1] {*}[lrange $fr 2 end]
+            }
+            $p close
+            $node config set multi-master-no-forward no
+        }
+    }
+
+    proc mmo_parallel {specs} {
+        set clients {}
+        foreach spec $specs {
+            lassign $spec level cmds
+            set c [valkey_deferring_client $level]
+            foreach cmd $cmds { $c {*}$cmd }
+            lappend clients [list $c [llength $cmds]]
+        }
+        foreach entry $clients {
+            lassign $entry c n
+            for {set i 0} {$i < $n} {incr i} { catch {$c read} }
+            $c close
+        }
+    }
+
+    test {MM ops: concurrent partial writes on two nodes lose no update} {
+        set ca {}
+        set cb {}
+        for {set i 0} {$i < 1000} {incr i} {
+            lappend ca [list incr m:n] [list hincrby m:h f 1] [list zincrby m:z 1 m] [list append m:a a] [list incrbyfloat m:f 0.5]
+            lappend cb [list incr m:n] [list hincrby m:h f 1] [list zincrby m:z 1 m] [list append m:a b] [list incrbyfloat m:f 0.5]
+        }
+        mmo_parallel [list [list -1 $ca] [list 0 $cb]]
+        wait_for_condition 100 100 {
+            [$A get m:n] == 2000 && [$B get m:n] == 2000 && [$R get m:n] == 2000
+        } else {
+            fail "updates were lost: A=[$A get m:n] B=[$B get m:n] R=[$R get m:n]"
+        }
+        foreach k {m:n m:h m:z m:a m:f} {
+            wait_for_condition 100 100 {[mmo_same [list $A $B $R] $k]} else {fail "$k differs"}
+        }
+        assert_equal 2000 [$A hget m:h f]
+        assert_equal 2000 [$A zscore m:z m]
+        assert_equal 1000 [$A get m:f]
+        assert_equal 2000 [$A strlen m:a]
+        assert_equal 1000 [regexp -all a [$A get m:a]]
+        assert_equal OK [$A debug mm-digest-check]
+        assert_equal OK [$B debug mm-digest-check]
+    }
+
+    test {MM ops: concurrent SETRANGE, SETBIT and PFADD on two nodes converge on both nodes and the replica} {
+        set ca {}
+        set cb {}
+        for {set i 0} {$i < 500} {incr i} {
+            lappend ca [list setrange m:r [expr {$i % 37}] a$i] [list setbit m:b [expr {$i * 3}] 1] [list pfadd m:p a$i] [list bitfield m:bf INCRBY u8 0 1]
+            lappend cb [list setrange m:r [expr {$i % 41}] b$i] [list setbit m:b [expr {$i * 5}] 1] [list pfadd m:p b$i] [list bitfield m:bf INCRBY u8 0 1]
+        }
+        mmo_parallel [list [list -1 $ca] [list 0 $cb]]
+        foreach k {m:r m:b m:p m:bf} {
+            wait_for_condition 100 100 {[mmo_same [list $A $B $R] $k]} else {fail "$k differs"}
+        }
+        assert_equal {232} [$A bitfield m:bf GET u8 0]
+        assert_equal [$A bitcount m:b] [$R bitcount m:b]
+    }
+
+    test {MM ops: the tombstone GC removes the logs on the nodes and the replica} {
+        wait_for_condition 100 100 {
+            [status $A mm_ops_entries] == 0 && [status $B mm_ops_entries] == 0 && [status $R mm_ops_entries] == 0
+        } else {
+            fail "the logs stay: A=[status $A mm_ops_entries] B=[status $B mm_ops_entries] R=[status $R mm_ops_entries]"
+        }
+        assert_morethan [status $A mm_ops_gc_removed] 0
+        assert_equal 0 [status $R mm_ops_keys]
+    }
+
+    test {MM ops: after an expire, a partial write older than the TTL is lost and a newer one writes a new key} {
+        $A debug mm-gc-pause 1
+        set t [clock microseconds]
+        $A set m:ttl v PX 200
+        $A set m:ttl2 v PX 200
+        wait_for_condition 50 100 {[$A exists m:ttl m:ttl2] == 0 && [$B exists m:ttl m:ttl2] == 0 && [$R exists m:ttl m:ttl2] == 0} else {fail "the keys did not expire"}
+        while {[clock microseconds] < $t + 450000} { after 10 }
+        set lost [status $A mm_ops_lost]
+        set p [mmo_peer -1]
+        mmo_apply $p m:ttl [list "[expr {$t + 1000}] @$::mmo_origin2 OP APPEND late"]
+        mmo_apply $p m:ttl2 [list "[expr {$t + 400000}] @$::mmo_origin2 OP APPEND late"]
+        $p close
+        assert_equal [expr {$lost + 1}] [status $A mm_ops_lost]
+        wait_for_condition 50 100 {[$B get m:ttl2] eq {late} && [$R get m:ttl2] eq {late}} else {fail "the new key did not replicate"}
+        foreach n [list $A $B $R] {
+            assert_equal 0 [$n exists m:ttl]
+            assert_equal late [$n get m:ttl2]
+            assert_equal -1 [$n pttl m:ttl2]
+        }
+        $A debug mm-gc-pause 0
+    }
+
+    test {MM ops: a partial write of a peer that comes after a newer local partial write is not lost} {
+        $A set m:c 10
+        $A set m:s base
+        wait_for_condition 50 100 {[mmo_same [list $A $B $R] m:c] && [mmo_same [list $A $B $R] m:s]} else {fail "the setup did not replicate"}
+        mmo_concurrent $A $B m:c {{OP INCRBY 100}} { $A incrby m:c 5 }
+        mmo_concurrent $A $B m:s {{OP APPEND X}} { $A append m:s Y }
+        wait_for_condition 50 100 {[mmo_same [list $A $B $R] m:c] && [mmo_same [list $A $B $R] m:s]} else {
+            fail "the nodes differ: A=[$A get m:c] [$A get m:s] B=[$B get m:c] [$B get m:s] R=[$R get m:c] [$R get m:s]"
+        }
+        assert_equal 115 [$A get m:c]
+        assert_equal baseXY [$A get m:s]
+        assert_morethan [status $A mm_ops_rewinds] 0
+    }
+}
+}
+}
+
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    test {MM ops: a full sync with merge applies the partial writes of both sides in clock order} {
+        set A [srv -1 client]
+        set B [srv 0 client]
+        $A select 9
+        $B select 9
+        $A set g:s base
+        $B set g:s base
+        $A set g:n 10
+        $B set g:n 10
+        $A hset g:h f 1
+        $B hset g:h f 1
+        after 2
+        $A append g:s A1
+        $A incrby g:n 5
+        $A hincrby g:h f 10
+        after 2
+        $B append g:s B1
+        $B incrby g:n 100
+        $B hincrby g:h f 100
+        after 2
+        $A append g:s A2
+        $A replicaof add [srv 0 host] [srv 0 port]
+        $B replicaof add [srv -1 host] [srv -1 port]
+        wait_for_condition 100 100 {
+            [status $A master_link_status] eq {up} && [status $B master_link_status] eq {up} && [$A get g:s] eq [$B get g:s] && [$A get g:n] eq [$B get g:n]
+        } else {
+            fail "the nodes did not converge: A=[$A get g:s] [$A get g:n] B=[$B get g:s] [$B get g:n]"
+        }
+        assert_equal baseA1B1A2 [$A get g:s]
+        assert_equal 115 [$A get g:n]
+        assert_equal 111 [$A hget g:h f]
+        assert_equal [$A hget g:h f] [$B hget g:h f]
+    }
+
+    test {MM ops: a full sync with merge counts the partial writes of the peer as changes} {
+        set A [srv -1 client]
+        set B [srv 0 client]
+        $A select 9
+        $B select 9
+        $A set g2:s base
+        wait_for_condition 50 100 {[$B get g2:s] eq {base}} else {fail "the key did not replicate"}
+        $A replicaof no one
+        $B replicaof no one
+        $A append g2:s A1
+        after 2
+        $B append g2:s B1
+        after 2
+        $A append g2:s A2
+        set changes [status $A mm_merge_replid_changes]
+        $A replicaof add [srv 0 host] [srv 0 port]
+        $B replicaof add [srv -1 host] [srv -1 port]
+        wait_for_condition 100 100 {
+            [status $A master_link_status] eq {up} && [status $B master_link_status] eq {up} && [$A get g2:s] eq [$B get g2:s]
+        } else {
+            fail "the nodes did not converge: A=[$A get g2:s] B=[$B get g2:s]"
+        }
+        assert_equal baseA1B1A2 [$A get g2:s]
+        assert_morethan [status $A mm_merge_replid_changes] $changes
+    }
+}
+}

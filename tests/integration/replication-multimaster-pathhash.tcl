@@ -61,6 +61,7 @@ set ::mmph_rid 0
 
 start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no mvcc-tombstone-max-age 0}} {
     r select 9
+    r debug mm-gc-pause 1
     set peer [mmph_peer 0]
 
     test {MM path hash: concurrent PHSET of other paths and fields converge} {

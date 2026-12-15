@@ -1886,6 +1886,65 @@ void pfmergeCommand(client *c) {
     addReply(c, shared.ok);
 }
 
+static int hllIsValidObject(robj *o) {
+    if (o->type != OBJ_STRING || !sdsEncodedObject(o) || stringObjectLen(o) < sizeof(struct hllhdr)) return 0;
+    struct hllhdr *hdr = objectGetVal(o);
+    if (hdr->magic[0] != 'H' || hdr->magic[1] != 'Y' || hdr->magic[2] != 'L' || hdr->magic[3] != 'L') return 0;
+    if (hdr->encoding > HLL_MAX_ENCODING) return 0;
+    return hdr->encoding != HLL_DENSE || stringObjectLen(o) == HLL_DENSE_SIZE;
+}
+
+/* Multi-master (mm_ops.c): merge the HyperLogLog hll into the key, as PFMERGE with the key and hll as sources.
+ * Return 1 if the value of the key changed, 0 if not, -1 if a value is not a valid HyperLogLog. */
+int hllMergeObject(serverDb *db, robj *key, robj *hll) {
+    uint8_t max[HLL_REGISTERS];
+    struct hllhdr *hdr;
+    memset(max, 0, sizeof(max));
+    if (!hllIsValidObject(hll)) return -1;
+    int use_dense = ((struct hllhdr *)objectGetVal(hll))->encoding == HLL_DENSE;
+    robj *o = dbFind(db, objectGetVal(key));
+    sds before = NULL;
+    if (o) {
+        if (!hllIsValidObject(o)) return -1;
+        if (((struct hllhdr *)objectGetVal(o))->encoding == HLL_DENSE) use_dense = 1;
+        if (hllMerge(max, o) == C_ERR) return -1;
+        before = sdsdup(objectGetVal(o));
+    }
+    if (hllMerge(max, hll) == C_ERR) {
+        sdsfree(before);
+        return -1;
+    }
+    if (o == NULL) {
+        o = createHLLObject();
+        dbAdd(db, key, &o);
+    } else {
+        o = dbUnshareStringValue(db, key, o);
+    }
+    if (use_dense && hllSparseToDense(o) == C_ERR) {
+        sdsfree(before);
+        return -1;
+    }
+    if (use_dense) {
+        hdr = objectGetVal(o);
+        hllDenseCompress(hdr->registers, max);
+    } else {
+        for (int j = 0; j < HLL_REGISTERS; j++) {
+            if (max[j] == 0) continue;
+            hdr = objectGetVal(o);
+            switch (hdr->encoding) {
+            case HLL_DENSE: hllDenseSet(hdr->registers, j, max[j]); break;
+            case HLL_SPARSE: hllSparseSet(o, j, max[j]); break;
+            }
+        }
+    }
+    hdr = objectGetVal(o);
+    HLL_INVALIDATE_CACHE(hdr);
+    sds after = objectGetVal(o);
+    int changed = before == NULL || sdslen(before) != sdslen(after) || memcmp(before, after, sdslen(after)) != 0;
+    sdsfree(before);
+    return changed;
+}
+
 /* ========================== Testing / Debugging  ========================== */
 
 /* PFSELFTEST

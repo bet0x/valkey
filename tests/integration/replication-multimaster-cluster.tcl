@@ -1424,6 +1424,117 @@ mm_start_two_clusters 2 2 2 0 {tags {"repl external:skip cluster"}} {
         assert_equal 0 [s -1 mm_list_fallbacks]
     }
 
+    test "MM cluster: an atomic slot migration moves the logs of partial writes, and partial writes of both clusters converge" {
+        lassign [mm_tag_on 0 $used] tag slot
+        lappend used $slot
+        set s "{$tag}:ops"
+        set n "{$tag}:cnt"
+        set h "{$tag}:hops"
+        $ca set $s base
+        $ca set $n 0
+        $ca hset $h f 0
+        wait_for_condition 100 50 {
+            [$cb get $s] eq {base} && [$cb get $n] eq {0} && [$cb hget $h f] eq {0}
+        } else {
+            fail "the keys did not converge before the migration"
+        }
+        set s2 "{$tag}:ops2"
+        set bad "{$tag}:bad"
+        $ca set $s2 base
+        wait_for_condition 100 50 {[$cb get $s2] eq {base}} else {fail "$s2 did not converge"}
+        set tb [clock microseconds]
+        after 2
+        $ca append $s p
+        $cb append $s q
+        $ca append $s2 p
+        $cb append $s2 q
+        wait_for_condition 100 50 {
+            [$ca get $s] eq {basepq} && [$cb get $s] eq {basepq} && [$ca get $s2] eq {basepq} && [$cb get $s2] eq {basepq}
+        } else {
+            fail "the partial writes did not converge before the migration: A=[$ca get $s] B=[$cb get $s]"
+        }
+        set bidx [expr {[mm_slot_owner_port 4 $slot] == [srv -4 port] ? 4 : 5}]
+        set before [s 0 mm_ops_keys]
+        set peer [valkey_client 0]
+        assert_equal OK [$peer replconf capa rreplay-peer]
+        set tbad [clock microseconds]
+        $peer rreplay 9999999999999999999999999999999999999999 0 1 $tbad MMOP $bad $tbad 9999999999999999999999999999999999999999 INCRBY notanumber
+        $peer close
+        assert_equal 0 [R 0 exists $bad]
+        set src_keys [s 0 mm_ops_keys]
+        assert_equal [expr {$before + 1}] $src_keys
+        R 0 DEBUG SLOTMIGRATION PREVENT-PAUSE 1
+        R 0 CLUSTER MIGRATESLOTS SLOTSRANGE $slot $slot NODE $id1
+        mm_wait_migration_state 0 $slot waiting-to-pause
+        set t1 [clock microseconds]
+        after 2
+        foreach c [list $ca $cb $ca $cb] tag2 {a b c d} {
+            $c append $s $tag2
+            $c incr $n
+            $c hincrby $h f 1
+        }
+        foreach idx [list 0 $bidx] {
+            set peer [valkey_client -$idx]
+            assert_equal OK [$peer replconf capa rreplay-peer]
+            $peer rreplay 5555555555555555555555555555555555555555 0 1 $t1 MMOP $s $t1 5555555555555555555555555555555555555555 APPEND X
+            $peer close
+        }
+        wait_for_condition 100 50 {
+            [string first X [R 0 get $s]] == 6
+        } else {
+            fail "the old partial write did not rewind the source: [R 0 get $s]"
+        }
+        R 0 DEBUG SLOTMIGRATION PREVENT-PAUSE 0
+        wait_for_condition 200 50 {
+            [R 0 CLUSTER COUNTKEYSINSLOT $slot] == 0 && [R 1 CLUSTER COUNTKEYSINSLOT $slot] == 4
+        } else {
+            fail "the slot did not move"
+        }
+        foreach c [list $ca $cb] tag2 {e f} {
+            $c append $s $tag2
+            $c incr $n
+            $c hincrby $h f 1
+        }
+        R 1 append $s g
+        R 1 incr $n
+        R 1 hincrby $h f 1
+        set t0 [expr {$t1 - 1}]
+        foreach idx [list 1 $bidx] {
+            set peer [valkey_client -$idx]
+            assert_equal OK [$peer replconf capa rreplay-peer]
+            $peer rreplay 6666666666666666666666666666666666666666 0 1 $t0 MMOP $s $t0 6666666666666666666666666666666666666666 APPEND Y
+            $peer close
+        }
+        foreach idx [list 1 $bidx] {
+            set peer [valkey_client -$idx]
+            assert_equal OK [$peer replconf capa rreplay-peer]
+            $peer rreplay 7777777777777777777777777777777777777777 0 1 $tb MMOP $s $tb 7777777777777777777777777777777777777777 APPEND Z
+            $peer rreplay 7777777777777777777777777777777777777777 0 2 $tb MMOP $s2 $tb 7777777777777777777777777777777777777777 APPEND W
+            $peer close
+        }
+        R 3 readonly
+        wait_for_condition 100 50 {
+            [R 1 get $n] == 7 && [$cb get $n] == 7 && [R 3 get $n] == 7 &&
+            [R 1 get $s] eq [$cb get $s] && [R 3 get $s] eq [R 1 get $s] && [R 1 strlen $s] == 16 &&
+            [R 1 hget $h f] == 7 && [$cb hget $h f] == 7 && [R 3 hget $h f] == 7
+        } else {
+            fail "the keys differ after the migration: A=[R 1 get $s] [R 1 get $n] [R 1 hget $h f] B=[$cb get $s] [$cb get $n] [$cb hget $h f]"
+        }
+        assert_equal baseZpqYX [string range [R 1 get $s] 0 8]
+        wait_for_condition 100 50 {
+            [s 0 mm_ops_keys] == $src_keys - 3
+        } else {
+            fail "the source kept the logs of the slot that it gave away: [s 0 mm_ops_keys] (before: $src_keys)"
+        }
+        assert_morethan [s -1 mm_ops_keys] 3
+        wait_for_condition 100 50 {
+            [R 1 get $s2] eq {baseWpq} && [$cb get $s2] eq {baseWpq} && [R 3 get $s2] eq {baseWpq}
+        } else {
+            fail "$s2 differs after the migration: A=[R 1 get $s2] B=[$cb get $s2] R3=[R 3 get $s2]"
+        }
+        assert_equal {a b c d e f g} [lsort [split [string range [R 1 get $s] 9 end] {}]]
+    }
+
     test "MM cluster: an atomic slot migration moves a stream with its consumer group, and stream writes of both clusters converge" {
         lassign [mm_tag_on 0 $used] tag slot
         lappend used $slot
