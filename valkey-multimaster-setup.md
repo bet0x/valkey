@@ -235,6 +235,8 @@ Other fields (among others):
 - `mm_mesh_closed`, `mm_digest`, `mm_divergence_detected`
 - `mvcc_gc_progress_clock`, `mvcc_gc_busy`, `mvcc_gc_key_clock_scans`: the GC cutoff by progress, 1 while the GC has
   tombstones to remove, and the number of full scans of the key clock table
+- `mm_publish_sent`, `mm_publish_received`, `mm_publish_copies`: the Pub/Sub messages of the clients of this node sent to
+  the mesh, the messages of other nodes published here, and the copies that this node dropped (note 16)
 
 Role output:
 
@@ -332,7 +334,17 @@ valkey-cli -p 6379 CONFIG SET multi-master-no-forward no
    - `sync`: a standalone node with an upstream. It writes and fsyncs the AOF before its replies, without the BIO
      offload. Durability is the same.
    - `off`: reply blocking is not configured.
-16. Treat this guide as an experimental validation setup.
+16. Pub/Sub: a message that a client publishes on a node (PUBLISH, SPUBLISH, also in a transaction or a script) goes
+   to the subscribers of each node of the mesh and of their plain replicas, once on each node. It goes as `MMPUBLISH`
+   on the links, with the origin ID, the process of the origin and a sequence number; a node drops a copy that came on
+   another link. The message is not queued: a node that has no link at that time does not get it (at most once, as a
+   Pub/Sub message of a cluster node that is down). Each node publishes the messages of one node in the order of that
+   node: a message that comes after a newer message of the same node (on a slower link, while the link state changes)
+   is dropped. A message is not ordered with the writes of the transaction or script that published it. In cluster mode the
+   cluster bus sends a message to the nodes of its own cluster only. A node of an older version does not get the
+   messages (logged once for each link). A command without the WRITE flag that changes a value (PFCOUNT updates the
+   cached cardinality of a HyperLogLog) goes only to the plain replicas of the node, as upstream, not to the peers.
+17. Treat this guide as an experimental validation setup.
 
 ## 10) Multi-master between clusters (cluster mode)
 

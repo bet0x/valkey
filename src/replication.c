@@ -631,6 +631,8 @@ static void upstreamRuntimeUpdateReplicatesFromUs(void) {
  * - A FUNCTION LOAD, DELETE, FLUSH or RESTORE that is not in a frame is from a node of an older version, which keeps
  *   its libraries local (mmFuncIsWriteCommand()): ignore it.
  * - A consumer group command is local to the primary (streamIsGroupCommand()): ignore it.
+ * - A command without the WRITE flag that the primary sent to its plain replicas (for example PFCOUNT, which updates the
+ *   cached cardinality of a HyperLogLog): ignore it.
  * In these cases, do not apply the command and do not proxy it to the replicas of this node.
  * - A SELECT is for the local commands after it: apply it, but do not proxy it. The replicas of this node get only
  *   frames with their own database from the stream, and this node selects their database for its own commands
@@ -643,7 +645,8 @@ int replicationMMHandlePrimaryLocalCommand(client *c) {
         c->flag.skip_stream_proxy = 1;
         return 0;
     }
-    if (mmFuncIsWriteCommand(c->argv, c->argc) || c->cmd->proc == mvccstateCommand || streamIsGroupCommand(c->argv, c->argc)) {
+    if (mmFuncIsWriteCommand(c->argv, c->argc) || c->cmd->proc == mvccstateCommand || streamIsGroupCommand(c->argv, c->argc) ||
+        (!(c->cmd->flags & CMD_WRITE) && (c->cmd->flags & CMD_MAY_REPLICATE))) {
         c->flag.skip_stream_proxy = 1;
         return 1;
     }
@@ -884,6 +887,7 @@ static valkeyUpstreamRuntime *ensureUpstreamRuntimeEntry(const char *host, int p
     runtime->mm_waiting_sent = ULLONG_MAX;
     runtime->mm_cover_unsupported = 0;
     runtime->mm_wallclock_unsupported = 0;
+    runtime->mm_publish_unsupported = 0;
     runtime->mm_wall_next = 0;
     memset(runtime->mm_wall_time, 0, sizeof(runtime->mm_wall_time));
     runtime->mm_links_peer_known = 0;
@@ -1177,7 +1181,12 @@ static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
                 }
             } else if (prefix == '-') {
                 sds line = sdsnewlen(runtime->replybuf, line_len);
-                if (line_len > 9 && !strncmp(line, "-MMMOVED ", 9)) {
+                if (line_len >= 32 && !strncmp(line, "-ERR unknown command 'MMPUBLISH'", 32)) {
+                    if (!runtime->mm_publish_unsupported)
+                        serverLog(LL_NOTICE, "Upstream %s:%d does not support MMPUBLISH. It does not get the Pub/Sub messages of the mesh.",
+                                  runtime->host ? runtime->host : "?", runtime->port);
+                    runtime->mm_publish_unsupported = 1;
+                } else if (line_len > 9 && !strncmp(line, "-MMMOVED ", 9)) {
                     if (mmClusterFrameMoved(runtime, line, line_len) != C_OK) {
                         serverLog(LL_WARNING, "Reply on multi-master peer link %s:%d does not match the queue: %s",
                                   runtime->host ? runtime->host : "?", runtime->port, line);
@@ -1329,6 +1338,7 @@ static void connectConfiguredUpstreamForwardLink(connection *conn) {
     runtime->mm_waiting_sent = ULLONG_MAX;
     runtime->mm_cover_unsupported = 0;
     runtime->mm_wallclock_unsupported = 0;
+    runtime->mm_publish_unsupported = 0;
     runtime->mm_wall_next = 0;
     memset(runtime->mm_wall_time, 0, sizeof(runtime->mm_wall_time));
     runtime->mm_links_peer_known = 0;
@@ -9790,6 +9800,135 @@ static void forwardRawRReplayFrameToUpstreams(robj **argv, int argc, client *exc
     sdsfree(frame);
 }
 
+#define MM_PUBLISH_MAX_ORIGINS 1024
+
+typedef struct mmPublishLast {
+    unsigned long long boot;
+    unsigned long long seq;
+    time_t seen;
+} mmPublishLast;
+
+/* Remove the entry of the origin that sent no Pub/Sub message for the longest time. */
+static void mmPublishEvictOldest(void) {
+    dictIterator *di = dictGetIterator(server.mm_publish_seen);
+    dictEntry *de, *oldest = NULL;
+    while ((de = dictNext(di)) != NULL) {
+        mmPublishLast *l = dictGetVal(de);
+        if (oldest == NULL || l->seen < ((mmPublishLast *)dictGetVal(oldest))->seen) oldest = de;
+    }
+    sds key = oldest ? sdsdup(dictGetKey(oldest)) : NULL;
+    dictReleaseIterator(di);
+    if (key) dictDelete(server.mm_publish_seen, key);
+    sdsfree(key);
+}
+
+/* Return 1 if the Pub/Sub message <seq> of the process <boot> of an origin is not newer than the last message of the
+ * origin that this node published: a copy, or a message that came after a newer one (on a slower link). Else keep it
+ * as the last message of the origin and return 0. Thus each node publishes the messages of an origin once and in the
+ * order of the origin. A higher boot (a restart of the origin) starts again from its first message. */
+static int mmPublishSeen(const char *origin, unsigned long long boot, unsigned long long seq) {
+    sds key = sdsnew(origin);
+    dictEntry *de = dictFind(server.mm_publish_seen, key);
+    mmPublishLast *l;
+    if (de == NULL) {
+        if (dictSize(server.mm_publish_seen) >= MM_PUBLISH_MAX_ORIGINS) mmPublishEvictOldest();
+        l = zcalloc(sizeof(*l));
+        dictAdd(server.mm_publish_seen, key, l);
+    } else {
+        sdsfree(key);
+        l = dictGetVal(de);
+    }
+    l->seen = server.unixtime;
+    if (boot < l->boot || (boot == l->boot && seq <= l->seq)) return 1;
+    l->boot = boot;
+    l->seq = seq;
+    return 0;
+}
+
+/* Send an MMPUBLISH message: to the replication stream of this node (to_stream), and to each upstream link except
+ * exclude (to_upstreams). A relayed message goes only to the upstreams on the link-state tree of its origin, as a
+ * relayed frame. The message is not queued and gets no ACK: a link that is down does not get it, as a Pub/Sub message
+ * of a cluster node that is down. An upstream of an older version (mm_publish_unsupported) does not get it. */
+static void mmPublishSend(robj **argv, int argc, client *exclude, int relay, int to_stream, int to_upstreams) {
+    if (to_stream) replicationFeedReplicasMMLocal(-1, argv, argc);
+    if (!to_upstreams || server.cluster_enabled || server.upstream_runtime == NULL) return;
+    sds frame = NULL;
+    listIter li;
+    listNode *ln;
+    listRewind(server.upstream_runtime, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        valkeyUpstreamRuntime *runtime = listNodeValue(ln);
+        if (runtime == NULL || runtime->mm_publish_unsupported || !upstreamRuntimeLinkIsUp(runtime)) continue;
+        if (exclude != NULL && runtime->link_client == exclude) continue;
+        if (relay && !mmLinkStateRelays(objectGetVal(argv[1]), runtime->peer_origin_id)) continue;
+        if (frame == NULL) frame = encodeRespCommandFromArgv(argv, argc);
+        runtime->link_client->flag.primary_force_reply = 1;
+        addReplyProto(runtime->link_client, frame, sdslen(frame));
+        runtime->link_client->flag.primary_force_reply = 0;
+    }
+    sdsfree(frame);
+}
+
+/* A PUBLISH or SPUBLISH of a client of this node (argv: the command, the channel, the message). It goes to the mesh as
+ * MMPUBLISH <origin> <boot> <seq> <channel> <message> [SHARDED]: each node of the mesh publishes it once to its
+ * subscribers and its plain replicas. Not in cluster mode: there the cluster bus sends a message to all nodes. */
+static void mmPublishOriginate(robj **argv, int argc, int sharded) {
+    if (argc != 3 || server.cluster_enabled) return;
+    robj *m[7];
+    int n = 6;
+    m[0] = createStringObject("MMPUBLISH", 9);
+    m[1] = createStringObject(server.mm_origin_id, CONFIG_RUN_ID_SIZE);
+    m[2] = createStringObjectFromLongLong((long long)server.rreplay_boot_seq);
+    m[3] = createStringObjectFromLongLong((long long)++server.mm_publish_seq);
+    m[4] = argv[1];
+    m[5] = argv[2];
+    incrRefCount(m[4]);
+    incrRefCount(m[5]);
+    if (sharded) m[n++] = createStringObject("SHARDED", 7);
+    mmPublishSend(m, n, NULL, 0, 1, 1);
+    server.mm_publish_sent++;
+    for (int j = 0; j < n; j++) decrRefCount(m[j]);
+}
+
+/* MMPUBLISH <origin> <boot> <seq> <channel> <message> [SHARDED]: a Pub/Sub message of a client of a node of the mesh,
+ * on the replication stream or on a peer link. A plain replica publishes it to its subscribers (its replicas get it
+ * from the stream). A multi-master node publishes a message of another origin once (mmPublishSeen()), sends it to its
+ * own replication stream (not as a proxy of the stream of its primary: a copy that came first on another link must
+ * reach the plain replicas too), and to its upstreams if the mesh is not closed, as RREPLAY relays a frame.
+ * There is no reply. */
+void mmpublishCommand(client *c) {
+    int from_primary = c->flag.primary;
+    if (!from_primary && !c->flag.replica && !clientIsRReplayPeerLink(c)) {
+        addReplyError(c, "MMPUBLISH is only accepted from replication or peer-forward links");
+        return;
+    }
+    long long boot = 0, seq = 0;
+    int sharded = c->argc == 7 && !strcasecmp(objectGetVal(c->argv[6]), "SHARDED");
+    if ((c->argc != 6 && !sharded) || !isValidReplicationUUID(objectGetVal(c->argv[1])) ||
+        getLongLongFromObject(c->argv[2], &boot) != C_OK || boot <= 0 || getLongLongFromObject(c->argv[3], &seq) != C_OK ||
+        seq <= 0) {
+        serverLog(LL_WARNING, "Invalid MMPUBLISH: bad arguments");
+        if (from_primary) c->flag.skip_stream_proxy = 1;
+        return;
+    }
+    if (!server.active_replica || !server.multi_master) {
+        pubsubPublishMessageAndPropagateToCluster(c->argv[4], c->argv[5], sharded);
+        server.mm_publish_received++;
+        return;
+    }
+    const char *origin = objectGetVal(c->argv[1]);
+    if (!strcasecmp(origin, server.mm_origin_id) || mmPublishSeen(origin, (unsigned long long)boot, (unsigned long long)seq)) {
+        server.mm_publish_copies++;
+        if (from_primary) c->flag.skip_stream_proxy = 1;
+        return;
+    }
+    pubsubPublishMessageAndPropagateToCluster(c->argv[4], c->argv[5], sharded);
+    server.mm_publish_received++;
+    if (from_primary) c->flag.skip_stream_proxy = 1;
+    if (server.multi_master_no_forward) return;
+    mmPublishSend(c->argv, c->argc, c, 1, 1, !mmOriginProgressMeshIsClosed());
+}
+
 /* An upstream was removed: send the frames of other origins in its queue to all other upstreams. On the link-state tree
  * this node was maybe the only path of these frames to other nodes. A copy is dropped by the receiver. */
 static void mmRelayPendingOfRemovedUpstream(valkeyUpstreamRuntime *runtime) {
@@ -12071,6 +12210,15 @@ void replicationFeedPrimaryWithRReplay(int dictid, robj **argv, int argc) {
     robj **payload_argv = argv;
     int payload_argc = argc;
     int payload_owned = 0;
+
+    if (payload_cmd && (payload_cmd->proc == publishCommand || payload_cmd->proc == spublishCommand)) {
+        mmPublishOriginate(argv, argc, payload_cmd->proc == spublishCommand);
+        return;
+    }
+    if (payload_cmd && !(payload_cmd->flags & CMD_WRITE)) {
+        replicationFeedReplicasMMLocal(dictid, argv, argc);
+        return;
+    }
 
     if (payload_cmd && payload_cmd->proc == functionRestoreCommand) {
         mmFuncFeedRestore(dictid, argv, argc);

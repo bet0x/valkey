@@ -1,0 +1,22 @@
+{
+    "MMPUBLISH": {
+        "summary": "Internal command used to send a Pub/Sub message to the nodes of a multi-master mesh.",
+        "complexity": "O(N+M) where N is the number of clients subscribed to the receiving channel and M is the total number of subscribed patterns (by any client).",
+        "group": "server",
+        "since": "255.255.255",
+        "arity": -6,
+        "function": "mmpublishCommand",
+        "doc_flags": ["SYSCMD"],
+        "command_flags": [
+            "ADMIN",
+            "NOSCRIPT",
+            "LOADING",
+            "STALE",
+            "ALLOW_BUSY"
+        ],
+        "acl_categories": ["ADMIN", "DANGEROUS", "SLOW"],
+        "reply_schema": {
+            "const": "OK"
+        }
+    }
+}

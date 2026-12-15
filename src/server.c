@@ -3195,6 +3195,7 @@ void initServer(void) {
     server.mvcc_key_clock = dictCreate(&mvccKeyClockDictType);
     server.mvcc_key_tie_break = dictCreate(&sdsKeyHeapPointerValueDictType);
     server.mm_origin_progress = dictCreate(&sdsKeyHeapPointerValueDictType);
+    server.mm_publish_seen = dictCreate(&sdsKeyHeapPointerValueDictType);
     server.mm_applied = dictCreate(&sdsKeyHeapPointerValueDictType);
     server.replicas_waiting_psync = raxNew();
     server.wait_before_rdb_client_free = DEFAULT_WAIT_BEFORE_RDB_CLIENT_FREE;
@@ -6835,7 +6836,10 @@ static sds genMultiMasterInfoString(sds info) {
             "mm_merge_replid_changes:%llu\r\n", server.mm_merge_replid_changes,
             "mvcc_rdb_clock_max_entries:%lld\r\n", server.mvcc_rdb_clock_max_entries,
             "mvcc_rdb_clock_entries_dropped_last_save:%llu\r\n", server.mvcc_rdb_clock_entries_dropped_last_save,
-            "rreplay_dedupe_entries:%lu\r\n", server.rreplay_seen ? dictSize(server.rreplay_seen) : 0));
+            "rreplay_dedupe_entries:%lu\r\n", server.rreplay_seen ? dictSize(server.rreplay_seen) : 0,
+            "mm_publish_sent:%llu\r\n", server.mm_publish_sent,
+            "mm_publish_received:%llu\r\n", server.mm_publish_received,
+            "mm_publish_copies:%llu\r\n", server.mm_publish_copies));
     info = replicationMMOriginProgressInfo(info);
     info = mmListInfo(info);
     info = replicationMMLinkStateInfo(info);

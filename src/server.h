@@ -1819,6 +1819,7 @@ typedef struct valkeyUpstreamRuntime {
     unsigned long long mm_waiting_sent;          /* Cluster mode: the last value of REPLCONF mm-waiting on this link, ULLONG_MAX if none. */
     int mm_cover_unsupported;                    /* 1 if this upstream replied with an error to REPLCONF mm-cover. Reset on each new link. */
     int mm_wallclock_unsupported;                /* 1 if this upstream replied with an error to REPLCONF mm-wallclock. Reset on each new link. */
+    int mm_publish_unsupported;                  /* 1 if this upstream replied with an error to MMPUBLISH. Reset on each new link. */
     long long mm_wall_offset[MM_WALL_SAMPLES];   /* Wall clock of this upstream minus the wall clock of this node, in us, of each sample. */
     long long mm_wall_rtt[MM_WALL_SAMPLES];      /* Round trip time of each sample, in us. */
     time_t mm_wall_time[MM_WALL_SAMPLES];        /* Time of each sample, 0 if the slot is empty. */
@@ -2492,6 +2493,11 @@ struct valkeyServer {
     int multi_master_no_forward;                                 /* If enabled, do not forward received replay frames. */
     dict *rreplay_seen;                                          /* Recent replay frames for dedupe. Key: "<origin-uuid>:<replay-id>" */
     list *rreplay_seen_order;                                    /* FIFO order for replay dedupe eviction. Values are sds keys in rreplay_seen. */
+    dict *mm_publish_seen;                                       /* Pub/Sub messages of other origins (MMPUBLISH). Key: origin ID, value: its window. */
+    unsigned long long mm_publish_seq;                           /* Sequence number of the last Pub/Sub message of this node. */
+    unsigned long long mm_publish_sent;                          /* Pub/Sub messages of the clients of this node sent to the mesh. */
+    unsigned long long mm_publish_received;                      /* Pub/Sub messages of other nodes published on this node. */
+    unsigned long long mm_publish_copies;                        /* Copies and old Pub/Sub messages of other nodes, dropped. */
     unsigned long long rreplay_seq;                              /* Local replay sequence generator used for outbound RREPLAY. */
     unsigned long long rreplay_boot_seq;                         /* First replay id of this process. A frame of this origin with a lower id is from before the restart. */
     char mm_origin_id[CONFIG_RUN_ID_SIZE + 1];                   /* Origin ID in RREPLAY frames. It stays the same after a restart (RDB or config). */
@@ -4868,6 +4874,7 @@ void bitcountCommand(client *c);
 void bitposCommand(client *c);
 void replconfCommand(client *c);
 void rreplayCommand(client *c);
+void mmpublishCommand(client *c);
 void waitCommand(client *c);
 void waitaofCommand(client *c);
 void georadiusbymemberCommand(client *c);
