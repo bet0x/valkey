@@ -58,6 +58,8 @@ unsigned long mmOpsMergeEnd(void);
 int mmOpsGc(uint64_t cutoff, long long deadline);
 void mmOpsFold(long long deadline);
 void mmOpsGcAll(uint64_t cutoff);
+void mmOpsGcRequest(uint64_t cutoff);
+void mmOpsGcCron(long long deadline);
 char *mmOpsInfo(char *info);
 
 #endif

@@ -121,6 +121,7 @@ typedef struct mmoKey {
     uint64_t hbar_ts;
     sds hbar_tb;
     uint64_t abs_sum;
+    uint8_t bar_stale;
 } mmoKey;
 
 typedef struct mmoSavedKey {
@@ -160,6 +161,8 @@ static struct {
     size_t fold_n, fold_pos;
     unsigned long gc_cursor;
     int gc_cycle_removed;
+    list *gc_resume;
+    uint64_t gc_requested;
 } mmo;
 
 /* ---------------------------------------------------------------------------------------------------------------- */
@@ -356,6 +359,7 @@ static void mmoKeyEmpty(mmoKey *k, int free_entries) {
     k->hbar_tb = NULL;
     k->hbar_ts = 0;
     k->abs_sum = 0;
+    k->bar_stale = 0;
 }
 
 static void mmoKeyFree(mmoKey *k) {
@@ -527,55 +531,61 @@ static void mmoDelBlock(mmoKey *k, size_t at) {
     k->nb--;
 }
 
-/* Find again the newest entry that is not a plain counter write (the barrier of mmoCommutes()) and the newest entry
- * that is not an entry of a run of HyperLogLog writes (the barrier of mmoHllCommutes()). */
-static void mmoFindBarrier(mmoKey *k) {
-    sdsfree(k->bar_tb);
-    k->bar_tb = NULL;
-    k->bar_ts = 0;
-    sdsfree(k->hbar_tb);
-    k->hbar_tb = NULL;
-    k->hbar_ts = 0;
-    for (size_t j = k->nb; j > 0 && (k->bar_tb == NULL || k->hbar_tb == NULL); j--) {
+#define MMO_BAR 1
+#define MMO_HBAR 2
+
+/* The two barriers of a key: the newest entry that is not a plain counter write (MMO_BAR, the barrier of
+ * mmoCommutes()) and the newest entry that is not an entry of a run of HyperLogLog writes (MMO_HBAR, the barrier of
+ * mmoHllCommutes()). The removal of a barrier entry only marks the barrier as stale (k->bar_stale): a stale barrier
+ * is newer than the real one, and mmoBarrier() finds it again when it is read. So a removal of many entries is O(1)
+ * for each entry. */
+static void mmoBarrierSet(mmoKey *k, int which, const mmoEntry *en) {
+    sds *tb = which == MMO_BAR ? &k->bar_tb : &k->hbar_tb;
+    uint64_t *ts = which == MMO_BAR ? &k->bar_ts : &k->hbar_ts;
+    sdsfree(*tb);
+    *tb = en ? sdsdup(en->tb) : NULL;
+    *ts = en ? en->ts : 0;
+}
+
+static int mmoIsBarrierEntry(int which, const mmoEntry *en) {
+    return which == MMO_BAR ? !mmoPlain(en) : !mmoPlainHll(en);
+}
+
+/* Find the barrier "which" again if it is stale: walk from the newest entry to the first barrier entry. */
+static void mmoBarrier(mmoKey *k, int which) {
+    if (!(k->bar_stale & which)) return;
+    k->bar_stale &= ~which;
+    const mmoEntry *found = NULL;
+    for (size_t j = k->nb; j > 0 && found == NULL; j--) {
         mmoBlock *b = k->b[j - 1];
-        for (size_t i = b->n; i > 0 && (k->bar_tb == NULL || k->hbar_tb == NULL); i--) {
-            mmoEntry *en = b->e[i - 1];
-            if (k->bar_tb == NULL && !mmoPlain(en)) {
-                k->bar_ts = en->ts;
-                k->bar_tb = sdsdup(en->tb);
-            }
-            if (k->hbar_tb == NULL && !mmoPlainHll(en)) {
-                k->hbar_ts = en->ts;
-                k->hbar_tb = sdsdup(en->tb);
-            }
+        for (size_t i = b->n; i > 0 && found == NULL; i--)
+            if (mmoIsBarrierEntry(which, b->e[i - 1])) found = b->e[i - 1];
+    }
+    mmoBarrierSet(k, which, found);
+}
+
+/* A new barrier entry that is newer than the barrier (stale or not) is the barrier: a stale barrier is not older than
+ * the real one. */
+static void mmoAccountAdd(mmoKey *k, mmoEntry *en) {
+    if (mmoPlain(en)) k->abs_sum = mmoSatAdd(k->abs_sum, mmoAbs(en->delta));
+    for (int which = MMO_BAR; which <= MMO_HBAR; which <<= 1) {
+        if (!mmoIsBarrierEntry(which, en)) continue;
+        sds tb = which == MMO_BAR ? k->bar_tb : k->hbar_tb;
+        uint64_t ts = which == MMO_BAR ? k->bar_ts : k->hbar_ts;
+        if (tb == NULL || mmoClockCmp(en->ts, en->tb, ts, tb) > 0) {
+            mmoBarrierSet(k, which, en);
+            k->bar_stale &= ~which;
         }
     }
 }
 
-static void mmoAccountAdd(mmoKey *k, mmoEntry *en) {
-    if (mmoPlain(en)) {
-        k->abs_sum = mmoSatAdd(k->abs_sum, mmoAbs(en->delta));
-    } else if (k->bar_tb == NULL || mmoClockCmp(en->ts, en->tb, k->bar_ts, k->bar_tb) > 0) {
-        sdsfree(k->bar_tb);
-        k->bar_ts = en->ts;
-        k->bar_tb = sdsdup(en->tb);
+static void mmoAccountRemove(mmoKey *k, mmoEntry *en) {
+    if (mmoPlain(en) && k->abs_sum != UINT64_MAX) k->abs_sum -= mmoAbs(en->delta);
+    for (int which = MMO_BAR; which <= MMO_HBAR; which <<= 1) {
+        sds tb = which == MMO_BAR ? k->bar_tb : k->hbar_tb;
+        uint64_t ts = which == MMO_BAR ? k->bar_ts : k->hbar_ts;
+        if (mmoIsBarrierEntry(which, en) && tb && mmoClockCmp(en->ts, en->tb, ts, tb) == 0) k->bar_stale |= which;
     }
-    if (!mmoPlainHll(en) && (k->hbar_tb == NULL || mmoClockCmp(en->ts, en->tb, k->hbar_ts, k->hbar_tb) > 0)) {
-        sdsfree(k->hbar_tb);
-        k->hbar_ts = en->ts;
-        k->hbar_tb = sdsdup(en->tb);
-    }
-}
-
-static int mmoAccountRemove(mmoKey *k, mmoEntry *en) {
-    int bar = 0;
-    if (mmoPlain(en)) {
-        if (k->abs_sum != UINT64_MAX) k->abs_sum -= mmoAbs(en->delta);
-    } else {
-        bar = k->bar_tb && mmoClockCmp(en->ts, en->tb, k->bar_ts, k->bar_tb) == 0;
-    }
-    if (!mmoPlainHll(en)) bar |= k->hbar_tb && mmoClockCmp(en->ts, en->tb, k->hbar_ts, k->hbar_tb) == 0;
-    return bar;
 }
 
 static void mmoInsertAt(mmoKey *k, size_t pos, mmoEntry *en) {
@@ -686,14 +696,13 @@ static void mmoRemoveAt(mmoKey *k, size_t pos) {
     size_t j, off;
     mmoLocate(k, pos, &j, &off);
     mmoBlock *b = k->b[j];
-    int bar = mmoAccountRemove(k, b->e[off]);
+    mmoAccountRemove(k, b->e[off]);
     memmove(b->e + off, b->e + off + 1, sizeof(mmoEntry *) * (b->n - off - 1));
     b->n--;
     mmoShiftStarts(k, j + 1, -1);
     if (b->n == 0) mmoDelBlock(k, j);
     k->n--;
     mmo.entries--;
-    if (bar) mmoFindBarrier(k);
 }
 
 static void mmoFreeAt(mmoKey *k, size_t pos) {
@@ -702,8 +711,7 @@ static void mmoFreeAt(mmoKey *k, size_t pos) {
     mmoEntryFree(en);
 }
 
-/* Free and remove the first cnt entries (the GC). The barrier can stay at a removed entry: no frame that is older than
- * the GC cutoff comes. */
+/* Free and remove the first cnt entries (the GC). */
 static void mmoDropPrefix(mmoKey *k, size_t cnt) {
     mmoHllDetach(k, cnt);
     while (cnt && k->nb) {
@@ -1172,6 +1180,7 @@ static void mmoRun(mmoKey *k, mmoEntry *en) {
  * than the barrier k->hbar). These entries found the key as a string, and did not expire it. */
 static int mmoHllCommutes(mmoKey *k, mmoEntry *x) {
     if (!mmoIsHll(x) || k->n == 0) return 0;
+    mmoBarrier(k, MMO_HBAR);
     return k->hbar_tb == NULL || mmoClockCmp(x->ts, x->tb, k->hbar_ts, k->hbar_tb) > 0;
 }
 
@@ -1785,6 +1794,7 @@ static int mmoCounterValue(robj *o, mmoEntry *x, long long *v) {
  * overflow (k->abs_sum: the sum of the deltas of the log). */
 static int mmoCommutes(mmoKey *k, mmoEntry *x) {
     if (!x->additive || k->n == 0) return 0;
+    mmoBarrier(k, MMO_BAR);
     if (k->bar_tb && mmoClockCmp(x->ts, x->tb, k->bar_ts, k->bar_tb) <= 0) return 0;
     robj *o = dbFind(createDatabaseIfNeeded(k->dbid), objectGetVal(k->key));
     if (o == NULL || o->type != (x->kind == MMO_STRING ? OBJ_STRING : OBJ_HASH)) return 0;
@@ -2320,9 +2330,18 @@ void mmOpsDropSlots(const unsigned char *slots) {
     listRelease(victims);
 }
 
+static void mmoGcResumeFree(void) {
+    if (mmo.gc_resume == NULL) return;
+    listSetFreeMethod(mmo.gc_resume, sdsfreeVoid);
+    listRelease(mmo.gc_resume);
+    mmo.gc_resume = NULL;
+}
+
 void mmOpsClear(void) {
     if (mmo.keys) dictEmpty(mmo.keys, NULL);
     mmo.gc_cursor = 0;
+    mmo.gc_requested = 0;
+    mmoGcResumeFree();
 }
 
 /* ---------------------------------------------------------------------------------------------------------------- */
@@ -2668,18 +2687,49 @@ unsigned long mmOpsMergeEnd(void) {
 
 /* ---------------------------------------------------------------------------------------------------------------- */
 
+#define MMO_GC_CHUNK 1024
+
 typedef struct mmoGcCtx {
     uint64_t cutoff;
     list *victims;
+    long long deadline;
+    int stop;
 } mmoGcCtx;
 
+/* Remove the entries of a log that are older than the cutoff, MMO_GC_CHUNK entries at a time. At the deadline (0: no
+ * deadline) the GC stops, and the key goes to mmo.gc_resume: the next call goes on with it first. */
 static void mmoGcKey(mmoGcCtx *gc, sds mk, mmoKey *k) {
-    size_t drop = 0;
-    while (drop < k->n && mmoAt(k, drop)->ts < gc->cutoff) drop++;
-    if (drop == 0) return;
-    mmoDropPrefix(k, drop);
-    mmo.gc_removed += drop;
-    if (k->n == 0) listAddNodeTail(gc->victims, sdsdup(mk));
+    size_t removed = 0;
+    while (k->n && mmoAt(k, 0)->ts < gc->cutoff) {
+        if (gc->stop) {
+            if (mmo.gc_resume == NULL) mmo.gc_resume = listCreate();
+            listAddNodeTail(mmo.gc_resume, sdsdup(mk));
+            return;
+        }
+        size_t drop = 0;
+        while (drop < k->n && drop < MMO_GC_CHUNK && mmoAt(k, drop)->ts < gc->cutoff) drop++;
+        mmoDropPrefix(k, drop);
+        mmo.gc_removed += drop;
+        removed += drop;
+        if (gc->deadline && ustime() >= gc->deadline) gc->stop = 1;
+    }
+    if (removed && k->n == 0) listAddNodeTail(gc->victims, sdsdup(mk));
+}
+
+static void mmoGcResume(mmoGcCtx *gc) {
+    list *keys = mmo.gc_resume;
+    mmo.gc_resume = NULL;
+    if (keys == NULL) return;
+    listIter li;
+    listNode *ln;
+    listRewind(keys, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        sds mk = listNodeValue(ln);
+        mmoKey *k = mmoFindComposed(mk, sdslen(mk));
+        if (k) mmoGcKey(gc, mk, k);
+        sdsfree(mk);
+    }
+    listRelease(keys);
 }
 
 static void mmoGcScan(void *privdata, void *entry) {
@@ -2703,14 +2753,15 @@ static void mmoGcDropVictims(mmoGcCtx *gc) {
 int mmOpsGc(uint64_t cutoff, long long deadline) {
     if (mmo.keys == NULL || cutoff == 0 || dictSize(mmo.keys) == 0) return 0;
     unsigned long long removed = mmo.gc_removed;
-    mmoGcCtx gc = {cutoff, listCreate()};
-    for (unsigned long i = 1;; i++) {
+    mmoGcCtx gc = {cutoff, listCreate(), deadline, 0};
+    mmoGcResume(&gc);
+    for (unsigned long i = 1; !gc.stop; i++) {
         mmo.gc_cursor = hashtableScan(mmo.keys, mmo.gc_cursor, mmoGcScan, &gc);
         if (mmo.gc_cursor == 0 || ((i & 15) == 0 && ustime() >= deadline)) break;
     }
     mmoGcDropVictims(&gc);
     if (mmo.gc_removed != removed) mmo.gc_cycle_removed = 1;
-    if (mmo.gc_cursor != 0 || !mmo.gc_cycle_removed) return 0;
+    if (mmo.gc_cursor != 0 || mmo.gc_resume != NULL || !mmo.gc_cycle_removed) return 0;
     mmo.gc_cycle_removed = 0;
     return 1;
 }
@@ -2784,10 +2835,22 @@ void mmOpsFold(long long deadline) {
     if (mmo.entries <= low || mmo.fold_pos == mmo.fold_n) mmoFoldListFree();
 }
 
-/* A replica: the GC of its primary did a full scan with this cutoff. */
+/* A replica: the GC of its primary did a full scan with this cutoff. mmOpsGcCron() removes the entries in steps. */
+void mmOpsGcRequest(uint64_t cutoff) {
+    if (cutoff > mmo.gc_requested) mmo.gc_requested = cutoff;
+}
+
+/* The GC that mmOpsGcRequest() asks for, in the time limit. */
+void mmOpsGcCron(long long deadline) {
+    if (mmo.gc_requested == 0) return;
+    mmOpsGc(mmo.gc_requested, deadline);
+    if (mmo.gc_cursor == 0 && mmo.gc_resume == NULL) mmo.gc_requested = 0;
+}
+
+/* The GC of all logs with this cutoff now (an AOF load, DEBUG MM-OPS-GC). */
 void mmOpsGcAll(uint64_t cutoff) {
     if (mmo.keys == NULL || cutoff == 0) return;
-    mmoGcCtx gc = {cutoff, listCreate()};
+    mmoGcCtx gc = {cutoff, listCreate(), 0, 0};
     unsigned long cursor = 0;
     do {
         cursor = hashtableScan(mmo.keys, cursor, mmoGcScan, &gc);

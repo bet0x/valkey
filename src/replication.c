@@ -6483,11 +6483,13 @@ static void mvccGcReset(void) {
  * of MVCC_GC_CYCLE_TIME_PERC percent of its period, one third for each table (key clocks, element clocks, list state).
  * A full scan of a large table so takes some seconds, not hours. During a pause (DEBUG MM-GC-PAUSE, a pause of the
  * replication in cluster mode) only the key clocks are scanned, and their tombstones are only counted: mvccGcBusy()
- * stays 1 while the pause keeps tombstones that a peer can remove. */
+ * stays 1 while the pause keeps tombstones that a peer can remove. A replica removes the log entries of an OPSGC of
+ * its primary here too (mmOpsGcCron()). */
 void replicationMVCCGcCron(void) {
-    if (!server.active_replica || !server.multi_master) return;
     long long budget = (long long)MVCC_GC_CYCLE_TIME_PERC * 1000000 / server.hz / 100 / 3;
     if (budget < 1) budget = 1;
+    mmOpsGcCron(ustime() + budget);
+    if (!server.active_replica || !server.multi_master) return;
     if (!isPausedActions(PAUSE_ACTION_REPLICA)) mmOpsFold(ustime() + budget);
     if (!mvcc_gc.active) return;
     int count_only = server.debug_mm_gc_pause || (server.cluster_enabled && isPausedActions(PAUSE_ACTION_REPLICA));
@@ -7431,7 +7433,10 @@ void mvccstateCommand(client *c) {
             decrRefCount(keyobj);
             j += 3;
         } else if (!strcasecmp(item, "OPSGC") && j + 1 < c->argc && getLongLongFromObject(c->argv[j + 1], &ts) == C_OK && ts > 0) {
-            mmOpsGcAll((uint64_t)ts);
+            if (c->id == CLIENT_ID_AOF)
+                mmOpsGcAll((uint64_t)ts);
+            else
+                mmOpsGcRequest((uint64_t)ts);
             j += 2;
         } else if (!strcasecmp(item, "DROP") && j + 1 < c->argc && server.cluster_enabled) {
             sds ranges = objectGetVal(c->argv[j + 1]);

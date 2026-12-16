@@ -1418,3 +1418,86 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
     }
     $peer close
 }
+
+# Send many frames to the server of level 0 with one deferring client, then read the replies.
+proc mmo_apply_bulk {key frames} {
+    set c [valkey_deferring_client 0]
+    $c select 9
+    $c read
+    $c replconf capa rreplay-peer
+    $c read
+    foreach f $frames {
+        set fr [mmo_frame $key $f]
+        $c rreplay [lindex $fr 0] 9 [incr ::mmo_rid] [lindex $fr 1] {*}[lrange $fr 2 end]
+    }
+    foreach f $frames {$c read}
+    $c close
+}
+
+proc mmo_counter_frames {t n} {
+    set frames [list "$t SET KEY 0"]
+    for {set i 1} {$i <= $n} {incr i} {lappend frames "[expr {$t + $i}] OP INCRBY 1"}
+    return $frames
+}
+
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no}} {
+    r select 9
+    r debug mm-gc-pause 1
+
+    test {MM ops: the GC removes a long log one chunk at a time and goes on with the same key} {
+        r flushall
+        assert_equal 0 [status r mm_ops_keys]
+        set t [expr {[clock microseconds] + 1000000}]
+        mmo_apply_bulk o:gc [mmo_counter_frames $t 3000]
+        set n [status r mm_ops_entries]
+        set keep 401
+        set removed [status r mm_ops_gc_removed]
+        set cutoff [expr {$t + 2600}]
+        assert_equal 0 [r debug mm-ops-gc $cutoff step]
+        assert_equal [expr {$removed + 1024}] [status r mm_ops_gc_removed]
+        assert_equal 0 [r debug mm-ops-gc $cutoff step]
+        assert_equal [expr {$removed + 2048}] [status r mm_ops_gc_removed]
+        set done 0
+        for {set i 0} {$i < 20 && !$done} {incr i} {
+            set done [r debug mm-ops-gc $cutoff step]
+        }
+        assert_equal 1 $done
+        assert_equal $keep [status r mm_ops_entries]
+        assert_equal [expr {$removed + $n - $keep}] [status r mm_ops_gc_removed]
+        assert_equal 0 [r debug mm-ops-gc $cutoff step]
+        assert_equal 3000 [r get o:gc]
+        assert_error {*syntax*} {r debug mm-ops-gc $cutoff now}
+    }
+
+    test {MM ops: the GC removes the key of a log that one full chunk empties} {
+        r flushall
+        set t [expr {[clock microseconds] + 10000000}]
+        mmo_apply_bulk o:gc2 [mmo_counter_frames $t 1023]
+        if {[status r mm_ops_entries] == 1023} {mmo_apply_bulk o:gc2 [list "[expr {$t + 1024}] OP INCRBY 1"]}
+        assert_equal 1024 [status r mm_ops_entries]
+        set done 0
+        for {set i 0} {$i < 20 && !$done} {incr i} {
+            set done [r debug mm-ops-gc [expr {$t + 5000}] step]
+        }
+        assert_equal 1 $done
+        assert_equal 0 [status r mm_ops_entries]
+        assert_equal 0 [status r mm_ops_keys]
+        assert_equal OK [r debug mm-digest-check]
+    }
+
+    test {MM ops: the fold of a long counter log takes linear time} {
+        set t [expr {[clock microseconds] + 20000000}]
+        mmo_apply_bulk o:big [mmo_counter_frames $t 150000]
+        assert_equal 150000 [r get o:big]
+        set folds [status r mm_ops_folds]
+        set start [clock milliseconds]
+        r config set multi-master-ops-max-entries 1000
+        wait_for_condition 500 10 {[status r mm_ops_folds] > $folds} else {fail "no fold"}
+        set elapsed [expr {[clock milliseconds] - $start}]
+        r config set multi-master-ops-max-entries 10000000
+        if {!$::valgrind} {assert_lessthan $elapsed 2000}
+        assert_equal 150000 [r get o:big]
+        assert_equal 0 [status r mm_ops_entries]
+        assert_equal OK [r debug mm-digest-check]
+    }
+}
