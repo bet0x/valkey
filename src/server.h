@@ -3789,7 +3789,6 @@ int replicationMMWallclockOf(valkeyUpstreamRuntime *runtime, long long *offset, 
 int replicationMMCommandCannotReplicate(struct serverCommand *cmd);
 int replicationMMDerivedPropagate(int dbid, robj **argv, int argc, int target, int slot);
 robj **replicationMMFullKeyArgv(int dbid, robj *key, int *argcp);
-void replicationMMOpsMarkExport(int dbid, robj *keyobj);
 int replicationMMFuncDeleteInactive(sds name);
 int replicationMMFuncSaveAux(rio *rdb);
 int replicationMMFuncRewriteAof(rio *aof);

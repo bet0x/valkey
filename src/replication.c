@@ -7016,12 +7016,21 @@ static void mvccAofFlush(int dbid, uint64_t ts, int delete_keys, const unsigned 
     zfree(r.argv);
 }
 
-/* The log of partial writes of a key changed outside of the AOF (a slot import): write the full log to the AOF. */
-static void mvccAofOpsState(const char *mvcc_key, size_t len) {
+/* The log of partial writes of a key changed outside of the AOF (a slot import, the primary link): write the full log
+ * to the AOF, or with put only the put entries (OPSPUT). */
+static void mvccAofOpsState(const char *mvcc_key, size_t len, robj *put) {
     if (!mvccAofTracking()) return;
     mvccStateRecord r = {0};
     mvccStateRecordAddClock(&r);
-    mvccStateRecordAddOps(&r, mvcc_key, len);
+    if (put) {
+        mvccStateRecordAdd(&r, createStringObject("OPSPUT", 6));
+        mvccStateRecordAdd(&r, createStringObject(mvcc_key, len));
+        incrRefCount(put);
+        mvccStateRecordAdd(&r, put);
+        r.keys++;
+    } else {
+        mvccStateRecordAddOps(&r, mvcc_key, len);
+    }
     mvccStateRecordWrite(&r, 1);
     zfree(r.argv);
 }
@@ -7128,7 +7137,9 @@ static void mvccAofDrop(const unsigned char *slots, int queued) {
 
 /* Called after the commands of an execution unit went to the slot export jobs: the state of each marked key of an
  * exporting slot follows its commands, as a KEY item. The clock of a local write is stamped after the export feed
- * (propagateNow()), so the item has the new clock. */
+ * (propagateNow()), so the item has the new clock.
+ * The log of partial writes goes once with the snapshot, then each change goes with the commands (MMOP, MVCCSTATE OPS,
+ * OPSPUT, OPSVAL). An entry that a newer full write made old can stay in the log of the target: no node applies it. */
 void replicationMMSlotExportFeed(void) {
     if (mvcc_export_dirty == NULL || dictSize(mvcc_export_dirty) == 0) return;
     dictIterator *di = dictGetIterator(mvcc_export_dirty);
@@ -7145,22 +7156,12 @@ void replicationMMSlotExportFeed(void) {
         mvccStateRecordAddClock(&r);
         mvccStateRecordAddKey(&r, mvcc_key, clockp ? *clockp : 0);
         mvccStateRecordAddList(&r, mvcc_key, sdslen(mvcc_key));
-        mvccStateRecordAddOps(&r, mvcc_key, sdslen(mvcc_key));
         clusterFeedSlotExportJobs((int)ntohu64(dbid_be), r.argv, r.argc, slot);
         mvccStateRecordReset(&r);
         zfree(r.argv);
     }
     dictReleaseIterator(di);
     dictEmpty(mvcc_export_dirty, NULL);
-}
-
-/* The log of partial writes of a key changed (mm_ops.c): if its slot is exporting, the full log goes to the export
- * jobs after the commands of the execution unit (replicationMMSlotExportFeed()). */
-void replicationMMOpsMarkExport(int dbid, robj *keyobj) {
-    if (!server.cluster_enabled || server.loading || !clusterIsAnySlotExporting()) return;
-    sds mk = mvccComposeKey(dbid, keyobj);
-    if (clusterIsSlotExporting(mvccComposedKeySlot(mk))) mvccMarkIn(&mvcc_export_dirty, mk);
-    sdsfree(mk);
 }
 
 /* A primary drops the MVCC state of each slot that another node owns and that it does not import: the source after an
@@ -7294,7 +7295,7 @@ void mvccstateCommand(client *c) {
                 mmOpsDropState(mk, sdslen(mk));
             else if ((put ? mmOpsPutEntries(mk, sdslen(mk), enc, sdslen(enc)) : mmOpsLoadState(mk, sdslen(mk), enc, sdslen(enc))) != C_OK)
                 break;
-            if (c->id != CLIENT_ID_AOF) mvccAofOpsState(mk, sdslen(mk));
+            if (c->id != CLIENT_ID_AOF) mvccAofOpsState(mk, sdslen(mk), put ? c->argv[j + 2] : NULL);
             j += 3;
         } else if (!strcasecmp(item, "OPSVAL") && j + 2 < c->argc && sdsEncodedObject(c->argv[j + 1]) &&
                    sdsEncodedObject(c->argv[j + 2])) {

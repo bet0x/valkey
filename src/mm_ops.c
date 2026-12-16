@@ -1272,11 +1272,13 @@ static mmoEntry **mmoDecodeEntries(const char *buf, size_t len, size_t *n) {
     return e;
 }
 
+/* An item of the log state of a key (MVCCSTATE OPS or OPSPUT) for the AOF and the replicas. It has the slot of the key,
+ * so the target of a slot export gets it in order with the writes of the key. */
 static void mmoEmitState(mmoKey *k, const char *item, mmoEntry **e, size_t n) {
     sds mk = mmoComposeKeyObj(k->dbid, k->key);
     robj *rec[4] = {createStringObject("MVCCSTATE", 9), createStringObject(item, strlen(item)), createObject(OBJ_STRING, mk),
                     createObject(OBJ_STRING, n ? mmoEncodeEntries(k->key, e, n) : sdsempty())};
-    alsoPropagate(-1, rec, 4, PROPAGATE_AOF | PROPAGATE_REPL, -1);
+    alsoPropagate(-1, rec, 4, PROPAGATE_AOF | PROPAGATE_REPL, mmoSlot(k->key));
     for (int i = 0; i < 4; i++) decrRefCount(rec[i]);
 }
 
@@ -1291,7 +1293,7 @@ static void mmoEmitValue(mmoKey *k, robj *o) {
     robj *dec = getDecodedObject(o);
     robj *rec[4] = {createStringObject("MVCCSTATE", 9), createStringObject("OPSVAL", 6),
                     createObject(OBJ_STRING, mmoComposeKeyObj(k->dbid, k->key)), createStringObject(objectGetVal(dec), sdslen(objectGetVal(dec)))};
-    alsoPropagate(-1, rec, 4, PROPAGATE_AOF | PROPAGATE_REPL, -1);
+    alsoPropagate(-1, rec, 4, PROPAGATE_AOF | PROPAGATE_REPL, mmoSlot(k->key));
     for (int i = 0; i < 4; i++) decrRefCount(rec[i]);
     decrRefCount(dec);
 }
@@ -1625,7 +1627,6 @@ int mmOpsApplyFrame(int dbid, robj **argv, int argc) {
     }
     server.rreplay_exec_depth--;
     zfree(em.puts);
-    if (r) replicationMMOpsMarkExport(dbid, k->key);
     mmoKeyDropIfEmpty(k);
     return r ? 1 : 0;
 }
@@ -1757,7 +1758,6 @@ void mmOpsAfterCall(client *c, mmOpsCall *mc) {
         mmoFreeAt(k, k->n - 1);
     }
     mmoInsertAt(k, k->n, en);
-    replicationMMOpsMarkExport(mc->dbid, k->key);
 }
 
 /* Propagate a local partial write as MMOP, with the clock of the write. PFMERGE goes out as HLLMERGE with the result:
@@ -1944,7 +1944,6 @@ void mmOpsRestoreNewer(void *saved) {
             mmoRedo(k, sk->e, sk->n, &em);
             if (n) mmoEmitChange(k, &em);
             zfree(em.puts);
-            replicationMMOpsMarkExport(k->dbid, k->key);
             mmoKeyDropIfEmpty(k);
         }
         sdsfree(sk->mk);

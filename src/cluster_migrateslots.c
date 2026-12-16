@@ -2048,7 +2048,7 @@ void clusterFeedSlotExportJobs(int dbid, robj **argv, int argc, int slot) {
             job->state < SLOT_EXPORT_SNAPSHOTTING) continue;
         if (!isSlotInSlotRanges(slot, job->slot_ranges)) continue;
 
-        if (dbid != job->client->db->id) {
+        if (dbid >= 0 && dbid != job->client->db->id) {
             serverAssert(selectDb(job->client, dbid) == C_OK);
             if (!selectcmd) {
                 selectcmd = generateSelectCommand(dbid);

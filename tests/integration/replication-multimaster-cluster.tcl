@@ -9,6 +9,11 @@ proc mm_slot_owner_port {idx slot} {
 }
 
 # Return {tag slot} for a hash tag whose slot node idx owns, and that is not in skip.
+proc mm_cmdstat_calls {idx cmd} {
+    if {[regexp "cmdstat_$cmd:calls=(\\d+)" [R $idx info commandstats] -> calls]} { return $calls }
+    return 0
+}
+
 proc mm_tag_on {idx {skip {}}} {
     set port [srv -$idx port]
     for {set t 0} {$t < 2000} {incr t} {
@@ -1562,6 +1567,129 @@ mm_start_two_clusters 2 2 2 0 {tags {"repl external:skip cluster"}} {
             fail "$s2 differs after the migration: A=[R 1 get $s2] B=[$cb get $s2] R3=[R 3 get $s2]"
         }
         assert_equal {a b c d e f g} [lsort [split [string range [R 1 get $s] 9 end] {}]]
+    }
+
+    test "MM cluster: during an atomic slot migration a partial write sends only its entry, a rewind only its change, and the target AOF keeps the log" {
+        lassign [mm_tag_on 0 $used] tag slot
+        lappend used $slot
+        set s "{$tag}:long"
+        set n "{$tag}:lcnt"
+        set h "{$tag}:lh"
+        R 1 CONFIG SET appendonly yes
+        waitForBgrewriteaof [srv -1 client]
+        $ca set $s base
+        $ca set $n 0
+        $ca hset $h f 0
+        wait_for_condition 100 50 {
+            [$cb get $s] eq {base} && [$cb get $n] eq {0} && [$cb hget $h f] eq {0}
+        } else {
+            fail "the keys did not converge before the migration"
+        }
+        set tl [clock microseconds]
+        after 2
+        for {set i 0} {$i < 300} {incr i} {
+            $ca append $s a
+            $ca incr $n
+            $ca hincrbyfloat $h f 1
+        }
+        set bidx [expr {[mm_slot_owner_port 4 $slot] == [srv -4 port] ? 4 : 5}]
+        wait_for_condition 100 50 {
+            [$cb get $n] == 300 && [$cb hget $h f] == 300
+        } else {
+            fail "the partial writes did not converge before the migration"
+        }
+        set tgt_entries [s -1 mm_ops_entries]
+        R 0 DEBUG SLOTMIGRATION PREVENT-PAUSE 1
+        R 0 CLUSTER MIGRATESLOTS SLOTSRANGE $slot $slot NODE $id1
+        mm_wait_migration_state 0 $slot waiting-to-pause
+        set calls [mm_cmdstat_calls 1 mvccstate]
+        set aof [s -1 aof_current_size]
+        set tm [clock microseconds]
+        after 2
+        for {set i 0} {$i < 100} {incr i} {
+            $ca append $s x
+            $ca incr $n
+            $ca hincrbyfloat $h f 1
+        }
+        for {set i 0} {$i < 20} {incr i} {
+            $cb incr $n
+            $cb hset $h g$i v
+        }
+        foreach idx [list 0 $bidx] {
+            set peer [valkey_client -$idx]
+            assert_equal OK [$peer replconf capa rreplay-peer]
+            $peer rreplay 4444444444444444444444444444444444444444 0 1 $tl MMOP $s $tl 4444444444444444444444444444444444444444 APPEND X
+            $peer rreplay 4444444444444444444444444444444444444444 0 2 $tl MMOP $h $tl 4444444444444444444444444444444444444444 HINCRBYFLOAT f 0.5
+            $peer close
+        }
+        set want [string cat baseX [string repeat a 300] [string repeat x 100]]
+        wait_for_condition 100 50 {
+            [R 0 get $s] eq $want && [R 0 hget $h f] == 400.5 && [R 0 get $n] == 420 && [R 0 hlen $h] == 21
+        } else {
+            fail "the source did not apply the writes: [R 0 hget $h f] [R 0 get $n]"
+        }
+        foreach idx [list 0 $bidx] {
+            set peer [valkey_client -$idx]
+            assert_equal OK [$peer replconf capa rreplay-peer]
+            for {set i 0} {$i < 20} {incr i} {
+                set t [expr {$tm + $i}]
+                $peer rreplay 4444444444444444444444444444444444444444 0 [expr {$i + 3}] $t MMOP $h $t 4444444444444444444444444444444444444444 HINCRBYFLOAT f 0.125
+            }
+            $peer close
+        }
+        wait_for_condition 100 50 {
+            [R 0 hget $h f] == 403
+        } else {
+            fail "the source did not apply the late writes: [R 0 hget $h f]"
+        }
+        set src_entries [s 0 mm_ops_entries]
+        R 0 DEBUG SLOTMIGRATION PREVENT-PAUSE 0
+        wait_for_condition 200 50 {
+            [R 0 CLUSTER COUNTKEYSINSLOT $slot] == 0 && [R 1 CLUSTER COUNTKEYSINSLOT $slot] == 3
+        } else {
+            fail "the slot did not move"
+        }
+        wait_for_condition 100 50 {
+            [s 0 mm_ops_entries] < $src_entries
+        } else {
+            fail "the source kept the logs of the slot that it gave away"
+        }
+        assert_equal [expr {$src_entries - [s 0 mm_ops_entries]}] [expr {[s -1 mm_ops_entries] - $tgt_entries}]
+        set tgt_entries [s -1 mm_ops_entries]
+        assert_lessthan [expr {[mm_cmdstat_calls 1 mvccstate] - $calls}] 60
+        assert_lessthan [expr {[s -1 aof_current_size] - $aof}] 1000000
+        assert_equal $want [R 1 get $s]
+        assert_equal 403 [R 1 hget $h f]
+        assert_equal 420 [R 1 get $n]
+        assert_equal 21 [R 1 hlen $h]
+        R 1 CONFIG REWRITE
+        exec kill -9 [srv -1 pid]
+        restart_server -1 true false
+        assert_equal $tgt_entries [s -1 mm_ops_entries]
+        R 1 DEBUG MM-GC-PAUSE 1
+        wait_for_condition 1000 50 {
+            [mm_cluster_consistent 0 4] && [s -1 mm_restart_repair] == 0
+        } else {
+            fail "cluster A is not ok after the restart"
+        }
+        assert_equal $want [R 1 get $s]
+        assert_equal 403 [R 1 hget $h f]
+        set t2 [expr {$tl - 1}]
+        foreach idx [list 1 $bidx] {
+            set peer [valkey_client -$idx]
+            assert_equal OK [$peer replconf capa rreplay-peer]
+            $peer rreplay 3333333333333333333333333333333333333333 0 1 $t2 MMOP $s $t2 3333333333333333333333333333333333333333 APPEND Y
+            $peer rreplay 3333333333333333333333333333333333333333 0 2 $t2 MMOP $h $t2 3333333333333333333333333333333333333333 HINCRBYFLOAT f 0.25
+            $peer close
+        }
+        set want [string cat baseYX [string repeat a 300] [string repeat x 100]]
+        R 3 readonly
+        wait_for_condition 100 50 {
+            [R 1 get $s] eq $want && [$cb get $s] eq $want && [R 3 get $s] eq $want &&
+            [R 1 hget $h f] == 403.25 && [$cb hget $h f] == 403.25 && [R 3 hget $h f] == 403.25
+        } else {
+            fail "the logs differ after the migration: A=[R 1 hget $h f] B=[$cb hget $h f] R3=[R 3 hget $h f]"
+        }
     }
 
     test "MM cluster: an atomic slot migration moves a stream with its consumer group, and stream writes of both clusters converge" {
