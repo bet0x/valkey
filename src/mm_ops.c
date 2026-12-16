@@ -1062,6 +1062,16 @@ static void mmoEmitFullLog(mmoKey *k) {
     zfree(e);
 }
 
+/* The value of a string key after a rewind (MVCCSTATE OPSVAL): the target keeps its log and the TTL of the key. */
+static void mmoEmitValue(mmoKey *k, robj *o) {
+    robj *dec = getDecodedObject(o);
+    robj *rec[4] = {createStringObject("MVCCSTATE", 9), createStringObject("OPSVAL", 6),
+                    createObject(OBJ_STRING, mmoComposeKeyObj(k->dbid, k->key)), createStringObject(objectGetVal(dec), sdslen(objectGetVal(dec)))};
+    alsoPropagate(-1, rec, 4, PROPAGATE_AOF | PROPAGATE_REPL, -1);
+    for (int i = 0; i < 4; i++) decrRefCount(rec[i]);
+    decrRefCount(dec);
+}
+
 static void mmoEmitFullKey(mmoKey *k) {
     int argc;
     robj **argv = replicationMMFullKeyArgv(k->dbid, k->key, &argc);
@@ -1133,9 +1143,14 @@ static void mmoEmitRanges(mmoKey *k, mmoEmit *em) {
     decrRefCount(dec);
 }
 
-/* Send the result of a change of the log of a key that is not an append of one entry at its end.
- * A write of the full key drops the log of the key where it is applied, so it goes out with the full log (OPS): a
- * key-level change, or a small string. Else the targets of the put entries and the put entries (MVCCSTATE OPSPUT). */
+/* Send the result of a change of the log of a key that is not an append of one entry at its end:
+ * - a key-level change, or a string key that does not exist after the rewind: the full key, and the full log (OPS),
+ *   because a write of the full key drops the log of the key where it is applied
+ * - a small string, or a string with a full undo record: its value (OPSVAL, the log stays). A rewind of the partial
+ *   writes of a string does not change the TTL of the key: a write after the TTL expired the key in both orders.
+ * - a large string: the changed bytes (SETRANGE)
+ * - elements: the targets of the put entries
+ * Then the put entries (MVCCSTATE OPSPUT). The cost does not depend on the length of the log. */
 static void mmoEmitChange(mmoKey *k, mmoEmit *em) {
     if (em->key_level) {
         mmoEmitFullKey(k);
@@ -1147,12 +1162,15 @@ static void mmoEmitChange(mmoKey *k, mmoEmit *em) {
     robj *o = dbFind(db, objectGetVal(k->key));
     int strings = 0;
     for (size_t i = 0; i < em->nputs; i++) strings |= em->puts[i]->kind == MMO_STRING;
-    if (strings && (em->any_full || o == NULL || o->type != OBJ_STRING || stringObjectLen(o) <= MMO_SMALL_STRING)) {
+    if (strings && (o == NULL || o->type != OBJ_STRING)) {
         mmoEmitFullKey(k);
         mmoEmitFullLog(k);
         return;
     }
-    if (strings) mmoEmitRanges(k, em);
+    if (strings && (em->any_full || stringObjectLen(o) <= MMO_SMALL_STRING))
+        mmoEmitValue(k, o);
+    else if (strings)
+        mmoEmitRanges(k, em);
     for (size_t i = 0; i < em->nputs; i++) {
         mmoEntry *en = em->puts[i];
         if (en->kind == MMO_STRING) continue;
@@ -1805,6 +1823,21 @@ static mmoKey *mmoKeyForComposed(const char *mvcc_key, size_t len) {
     mmoKey *k = mmoKeyGet(dbid, key, 1);
     decrRefCount(key);
     return k;
+}
+
+/* MVCCSTATE OPSVAL: the value of a string key after a rewind of its source. The log and the TTL of the key stay. */
+int mmOpsSetValue(const char *mvcc_key, size_t len, const char *val, size_t vlen) {
+    int dbid = mmoComposedDb(mvcc_key, len);
+    if (dbid < 0) return C_ERR;
+    serverDb *db = createDatabaseIfNeeded(dbid);
+    robj *key = createStringObject(mvcc_key + sizeof(uint64_t), len - sizeof(uint64_t));
+    robj *o = createStringObject(val, vlen);
+    mmo.applying++;
+    setKey(NULL, db, key, &o, SETKEY_KEEPTTL);
+    mmo.applying--;
+    server.dirty++;
+    decrRefCount(key);
+    return C_OK;
 }
 
 /* Replace the log of a key with an encoded log. Return C_ERR if it is not valid. */

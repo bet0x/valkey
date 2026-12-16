@@ -476,6 +476,32 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         assert_equal OK [r debug mm-digest-check]
     }
 
+    test {MM ops: a rewind of a small string with a long log sends its value and the put entries, not the full log} {
+        set t [expr {[clock microseconds] + 5000000}]
+        set frames [list "$t SET KEY 0"]
+        for {set i 1} {$i <= 2000} {incr i} {
+            lappend frames "[expr {$t + 10 * $i}] OP INCRBYFLOAT 0.5"
+        }
+        mmo_apply $peer o:flt $frames
+        set size [status r aof_current_size]
+        set late {}
+        for {set j 0} {$j < 50} {incr j} {
+            lappend late "[expr {$t + 19995 - 10 * $j}] OP INCRBYFLOAT 1"
+        }
+        mmo_apply $peer o:flt $late
+        assert_equal 1050 [r get o:flt]
+        assert_lessthan [expr {[status r aof_current_size] - $size}] 1000000
+        assert_morethan [string first "OPSVAL" [mmo_aof_data r]] -1
+        set entries [status r mm_ops_entries]
+        r debug loadaof
+        r select 9
+        assert_equal 1050 [r get o:flt]
+        assert_equal $entries [status r mm_ops_entries]
+        mmo_apply $peer o:flt [list "[expr {$t + 15}] OP INCRBYFLOAT 0.25"]
+        assert_equal 1050.25 [r get o:flt]
+        assert_equal OK [r debug mm-digest-check]
+    }
+
     test {MM ops: an AOF rewrite keeps the logs of partial writes} {
         set t [expr {[clock microseconds] + 5000000}]
         mmo_apply $peer o:rw [list "$t SET KEY base" "[expr {$t + 200}] OP APPEND a" "[expr {$t + 400}] OP APPEND c"]

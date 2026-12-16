@@ -44,6 +44,7 @@ int mmOpsHasState(const char *mvcc_key, size_t len);
 char *mmOpsEncodeState(const char *mvcc_key, size_t len);
 int mmOpsLoadState(const char *mvcc_key, size_t len, const char *buf, size_t buflen);
 int mmOpsPutEntries(const char *mvcc_key, size_t len, const char *buf, size_t buflen);
+int mmOpsSetValue(const char *mvcc_key, size_t len, const char *val, size_t vlen);
 void mmOpsDropState(const char *mvcc_key, size_t len);
 int mmOpsForEach(int (*fn)(const char *mvcc_key, size_t len, void *privdata), void *privdata);
 unsigned long mmOpsKeyCount(void);

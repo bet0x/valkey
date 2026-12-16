@@ -6784,6 +6784,7 @@ static dictType mvccNameSetDictType = {
  *   DROP <slot ranges>: remove all MVCC state of the slots (cluster mode, 008 C9)
  *   OPS <mvcc-key> <log>: the log of partial writes of a key (mm_ops.c), an empty log is no log
  *   OPSPUT <mvcc-key> <entries>: entries that a rewind put in the log of a key
+ *   OPSVAL <mvcc-key> <value>: the value of a string key after a rewind, the log and the TTL of the key stay
  *   OPSGC <cutoff>: remove the entries of the logs that are older than the cutoff (to the replicas)
  *   RESET <mvcc-key> <ts>: the reset clock of an expired string key (to the replicas) */
 
@@ -7291,6 +7292,11 @@ void mvccstateCommand(client *c) {
             else if ((put ? mmOpsPutEntries(mk, sdslen(mk), enc, sdslen(enc)) : mmOpsLoadState(mk, sdslen(mk), enc, sdslen(enc))) != C_OK)
                 break;
             if (c->id != CLIENT_ID_AOF) mvccAofOpsState(mk, sdslen(mk));
+            j += 3;
+        } else if (!strcasecmp(item, "OPSVAL") && j + 2 < c->argc && sdsEncodedObject(c->argv[j + 1]) &&
+                   sdsEncodedObject(c->argv[j + 2])) {
+            sds mk = objectGetVal(c->argv[j + 1]), val = objectGetVal(c->argv[j + 2]);
+            if (mmOpsSetValue(mk, sdslen(mk), val, sdslen(val)) != C_OK) break;
             j += 3;
         } else if (!strcasecmp(item, "RESET") && j + 2 < c->argc && sdsEncodedObject(c->argv[j + 1]) &&
                    getLongLongFromObject(c->argv[j + 2], &ts) == C_OK && ts > 0) {
