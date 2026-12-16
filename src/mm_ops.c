@@ -391,6 +391,21 @@ static int mmoEntryCmp(const mmoEntry *a, const mmoEntry *b) {
     return mmoClockCmp(a->ts, a->tb, b->ts, b->tb);
 }
 
+static int mmoSdsCmp(const sds a, const sds b) {
+    if (a == NULL || b == NULL) return (a != NULL) - (b != NULL);
+    return sdscmp(a, b);
+}
+
+/* Order of two entries with the same clock by their write (not their undo record), so that all nodes keep the same one. */
+static int mmoWriteCmp(const mmoEntry *a, const mmoEntry *b) {
+    if (a->cmd != b->cmd) return a->cmd < b->cmd ? -1 : 1;
+    if (a->kind != b->kind) return a->kind < b->kind ? -1 : 1;
+    if (a->additive != b->additive) return a->additive < b->additive ? -1 : 1;
+    if (a->delta != b->delta) return a->delta < b->delta ? -1 : 1;
+    int c = mmoSdsCmp(a->elem, b->elem);
+    return c ? c : mmoSdsCmp(a->args, b->args);
+}
+
 static int mmoSameTarget(const mmoEntry *a, int kind, const char *elem) {
     if (a->kind != kind) return 0;
     if (kind == MMO_STRING) return 1;
@@ -857,7 +872,7 @@ static sds mmoOwnTieBreak(void) {
 
 /* The bytes of a string key that a BITFIELD changes: [*lo, *hi). Return 1 with a range, 2 if it changes nothing, 0 if
  * the command is not valid (the undo record then keeps the full value). */
-static int mmoBitfieldSpan(robj **in, int inc, uint64_t *lo, uint64_t *hi) {
+int mmOpsBitfieldSpan(robj **in, int inc, uint64_t *lo, uint64_t *hi) {
     uint64_t mn = UINT64_MAX, mx = 0;
     for (int j = 2; j < inc;) {
         const char *sub = objectGetVal(in[j]);
@@ -926,7 +941,7 @@ static void mmoCaptureString(serverDb *db, robj *key, mmoEntry *en, robj **argv,
         lo = (uint64_t)v >> 3;
         hi = lo + 1;
     } else if (en->cmd == MMO_CMD_BITFIELD) {
-        int r = mmoBitfieldSpan(argv, argc, &lo, &hi);
+        int r = mmOpsBitfieldSpan(argv, argc, &lo, &hi);
         full = r == 0;
     } else {
         full = 1;
@@ -1128,7 +1143,9 @@ static int mmoExec(mmoKey *k, mmoEntry *en, robj **argv, int argc) {
     if (en->cmd != MMO_CMD_HLLMERGE) {
         changed = mmoCall(k->dbid, argv, argc);
     } else {
+        int frame = mmContentRangeBegin(db, k->key, 0, SIZE_MAX);
         changed = argc == 3 && hllMergeObject(db, k->key, argv[2]) == 1;
+        if (frame) mmContentRangeEnd(db);
         if (changed) {
             signalModifiedKey(NULL, db, k->key);
             notifyKeyspaceEvent(NOTIFY_STRING, "pfadd", k->key, k->dbid);
@@ -1245,15 +1262,18 @@ static void mmoUndoString(serverDb *db, robj *key, mmoEntry *en) {
             removeExpire(db, key);
         return;
     }
+    uint64_t old_len = mmoOldLen(en), lo = mmoOff(en);
+    if (stringObjectLen(o) < lo) lo = stringObjectLen(o);
+    int frame = mmContentRangeBegin(db, key, (size_t)lo, SIZE_MAX);
     o = dbUnshareStringValue(db, key, o);
     sds s = objectGetVal(o);
-    uint64_t old_len = mmoOldLen(en);
     if (sdslen(s) > old_len)
         sdssubstr(s, 0, old_len);
     else if (sdslen(s) < old_len)
         s = sdsgrowzero(s, old_len);
     if (sdslen(en->bytes)) memcpy(s + mmoOff(en), en->bytes, sdslen(en->bytes));
     objectSetVal(o, s);
+    if (frame) mmContentRangeEnd(db);
 }
 
 static void mmoUndoElement(int dbid, robj *key, mmoEntry *en) {
@@ -2501,7 +2521,8 @@ unsigned long mmOpsKeyCount(void) {
  * of both sides in clock order (spec 017):
  * - mmOpsMergeBegin(): undo all local entries; keep them for the end
  * - mmOpsMergePeerKey(): undo the peer entries of a loaded key on the loaded value; keep them for the end
- * - mmOpsMergeEnd(): apply the kept entries that are newer than the full write of their target after the merge */
+ * - mmOpsMergeEnd(): apply the kept entries that are newer than the full write of their target after the merge
+ * Two entries with the same clock and other writes are a divergence: the entry with the higher write stays (mmoWriteCmp()). */
 static void mmoMergeKeep(const char *mk, size_t len, mmoEntry **e, size_t n) {
     if (mmo.merge == NULL) mmo.merge = dictCreate(&mmoKeyDictType);
     sds key = sdsnewlen(mk, len);
@@ -2517,7 +2538,12 @@ static void mmoMergeKeep(const char *mk, size_t len, mmoEntry **e, size_t n) {
     for (size_t i = 0; i < n; i++) {
         size_t pos = mmoUpper(k, e[i]->ts, e[i]->tb);
         if (pos > 0 && mmoEntryCmp(mmoAt(k, pos - 1), e[i]) == 0) {
-            mmoEntryFree(e[i]);
+            if (mmoWriteCmp(e[i], mmoAt(k, pos - 1)) > 0) {
+                mmoFreeAt(k, pos - 1);
+                mmoInsertAt(k, pos - 1, e[i]);
+            } else {
+                mmoEntryFree(e[i]);
+            }
             continue;
         }
         mmoInsertAt(k, pos, e[i]);

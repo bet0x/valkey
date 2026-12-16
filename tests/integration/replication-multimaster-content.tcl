@@ -1,4 +1,4 @@
-# Content of hashes, sets, sorted sets, streams and path hashes in the MM digest (spec 014, 016): each write keeps the digest equal to
+# Content of strings, hashes, sets, sorted sets, streams and path hashes in the MM digest (spec 014, 016): each write keeps the digest equal to
 # a computation from the data (DEBUG MM-DIGEST-CHECK), and other elements with the same key clock are a divergence.
 
 proc mmc_run {r cmds} {
@@ -94,8 +94,85 @@ proc mmc_key_cmds {} {
         {set k:11 v} {getex k:9 PX 100000} {getdel k:2} {expire k:7 0}]
 }
 
+proc mmc_string_cmds {} {
+    set big [string repeat abcdefghij 500]
+    set many {}
+    for {set i 0} {$i < 40} {incr i} {lappend many e$i}
+    return [list \
+        {set s:1 hello} {append s:1 world} {append s:2 abc} {setrange s:1 3 XYZ} {setrange s:1 100 tail} {setrange s:3 5 x} \
+        {setrange s:3 0 {}} {append s:3 {}} {getset s:4 a} {set s:4 b GET} {setex s:5 100 v} {setnx s:6 v} {getex s:6 PX 100000} \
+        {setrange s:6 0 w} {getex s:6 PERSIST} {mset s:7 a s:8 b} {msetnx s:9 a} {set n:1 10} {incr n:1} {incrby n:1 1000000000000} \
+        {decr n:1} {decrby n:1 5} {incrbyfloat n:1 1.5} {set n:2 5} {increx n:2 BYINT 3} {increx n:2 BYINT 2 PX 100000} \
+        {increx n:2 BYINT 1 PERSIST} {incr n:3} {append n:3 7} {incr n:3} {setbit b:1 7 1} {setbit b:1 100000 1} {setbit b:1 7 0} \
+        {setbit b:1 x 1} {bitfield b:1 SET i8 0 -5 INCRBY u4 #3 7} {bitfield b:2 SET u16 64 1000} {bitfield b:1 GET u8 0} \
+        {bitfield b:1 SET u99 0 1} {bitop or b:3 b:1 b:2} {pfadd h:1 a b c} {pfcount h:1} {pfadd h:1 d e f} {pfmerge h:2 h:1} \
+        {pfadd h:2 zz} {pfdebug todense h:1} {pfadd h:1 g} [list pfadd h:1 {*}$many] {pfcount h:1 h:2} {pfadd s:1 x} [list set l:1 $big] {append l:1 xyz} \
+        {setrange l:1 5000 ABCDEFG} [list setrange l:1 1000 "[string repeat 0123456789 30]Z"] {setrange l:1 9 Q} {setbit l:1 1 1} {setrange l:1 20000 end} {bitfield l:1 SET u8 #100 7} \
+        {expire l:1 1000} {setrange l:1 7 W} {persist l:1} {copy l:1 l:3} {rename l:1 l:2} {append l:3 more} {set l:2 short} \
+        [list set y:1 [string repeat x 20]] [list setrange y:1 0 "HYLL\x00\x00\x00\x00"] {setrange y:1 9 Z} {setrange y:1 4 Q} \
+        {append y:2 HYLL} [list append y:2 [string repeat "\x00" 12]] {setrange y:2 10 V} {getdel s:2} {del s:1 n:1} {unlink b:2} \
+        {set s:k 123456 PX 100000} {set s:k 654321 KEEPTTL} {persist s:k} {set s:k 123457 PX 100000} {incr s:k} \
+        {set s:k 7654321 KEEPTTL} [list set s:k [string repeat r 60] KEEPTTL] {persist s:k}]
+}
+
 start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no}} {
     r select 9
+
+    test {MM content: each string write keeps the digest equal to a computation from the data} {
+        set full [status r mm_content_full_writes]
+        set recomputes [status r mm_content_recomputes]
+        mmc_run r [mmc_string_cmds]
+        assert_equal $full [status r mm_content_full_writes]
+        assert_equal $recomputes [status r mm_content_recomputes]
+        assert_equal 3 [status r mm_content_large_keys]
+        set d [status r mm_content_digest]
+        r pfcount h:1
+        r pfcount h:1 h:2
+        assert_equal $d [status r mm_content_digest]
+        r setrange l:3 2 x
+        assert_not_equal $d [status r mm_content_digest]
+        r setrange l:3 2 c
+        assert_equal $d [status r mm_content_digest]
+        r set s:x 1
+        r pexpire s:x 100000
+        assert_equal $d [status r mm_content_digest]
+        r flushall
+        assert_equal 0 [status r mm_content_large_keys]
+    }
+
+    test {MM content: string writes in transactions and scripts, a reload and an AOF load} {
+        r flushall
+        r multi
+        r append t:1 abc
+        r setrange t:1 1 Z
+        r incr t:2
+        r incr t:2
+        r pfadd t:3 a
+        r setbit t:4 3 1
+        r append t:1 d
+        r exec
+        assert_equal OK [r debug mm-digest-check]
+        r eval {redis.call('append', KEYS[1], 'x'); redis.call('setrange', KEYS[1], 0, 'yy'); redis.call('incr', KEYS[2]); redis.call('pfadd', KEYS[3], 'q'); redis.call('del', KEYS[1]); redis.call('append', KEYS[1], 'n')} 3 t:1 t:2 t:3
+        assert_equal OK [r debug mm-digest-check]
+        r set t:5 [string repeat z 5000]
+        r setrange t:5 4000 abc
+        set d [status r mm_content_digest]
+        set recomputes [status r mm_content_recomputes]
+        r debug reload
+        assert_equal $d [status r mm_content_digest]
+        assert_equal $recomputes [status r mm_content_recomputes]
+        assert_equal OK [r debug mm-digest-check]
+        r config set appendonly yes
+        waitForBgrewriteaof r
+        mmc_run r {{append t:5 more} {incr t:2} {setrange t:1 4 w} {pfadd t:3 b} {setbit t:4 100 1}}
+        set d [status r mm_content_digest]
+        r debug loadaof
+        assert_equal $d [status r mm_content_digest]
+        assert_equal $recomputes [status r mm_content_recomputes]
+        assert_equal OK [r debug mm-digest-check]
+        r config set appendonly no
+        r flushall
+    }
 
     test {MM content: each element write keeps the digest equal to a computation from the data (small keys)} {
         set full [status r mm_content_full_writes]
@@ -248,6 +325,73 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         foreach m {hash zset stream misc} { r module unload $m }
     }
 
+    test {MM content: a module that writes a string in place} {
+        set m [file normalize tests/modules/basics.so]
+        if {![file exists $m]} { fail "the test module $m is not built (make -C tests/modules)" }
+        r module load $m
+        r flushall
+        r select 0
+        set full [status r mm_content_full_writes]
+        set recomputes [status r mm_content_recomputes]
+        assert_equal OK [r test.string.truncate foo]
+        assert_equal [expr {$full + 1}] [status r mm_content_full_writes]
+        assert_equal OK [r debug mm-digest-check]
+        assert_equal $recomputes [status r mm_content_recomputes]
+        r set foo [string repeat q 6000]
+        assert_equal OK [r test.string.truncate]
+        assert_equal OK [r debug mm-digest-check]
+        assert_equal [expr {$recomputes + 1}] [status r mm_content_recomputes]
+        r module unload test
+        r module load [file normalize tests/modules/misc.so]
+        r set foo [string repeat q 6000]
+        assert_equal OK [r test.string.dmawrite foo 3000 abc]
+        assert_equal OK [r debug mm-digest-check]
+        assert_equal [expr {$recomputes + 2}] [status r mm_content_recomputes]
+        r test.rm_call append foo xyz
+        r test.rm_call setrange foo 10 w
+        assert_equal OK [r debug mm-digest-check]
+        assert_equal [expr {$recomputes + 2}] [status r mm_content_recomputes]
+        foreach mode {set append} {
+            r set nest:$mode [string repeat n 6000]
+            r set nest:s$mode hello
+            assert_equal OK [r test.string.onsetrange $mode]
+            r setrange nest:$mode 3000 abc
+            r setrange nest:s$mode 1 E
+            assert_equal OK [r test.string.onsetrange off]
+            assert_equal OK [r debug mm-digest-check] "after a $mode in the notification of a SETRANGE"
+        }
+        assert_equal replaced-by-the-module [r get nest:sset]
+        assert_equal hEllo+module [r get nest:sappend]
+        r module unload misc
+        r flushall
+        r select 9
+    }
+
+    test {MM content: late partial writes of a peer (a rewind) keep the string terms} {
+        r flushall
+        set peer [valkey_client]
+        $peer select 9
+        assert_equal OK [$peer replconf capa rreplay-peer]
+        set o 7777777777777777777777777777777777777777
+        set t [clock microseconds]
+        set rid 0
+        r pfadd o:src x y z
+        set src [r get o:src]
+        r set o:big [string repeat b 6000]
+        foreach {dt key cmd} [list \
+            100 o:rw {APPEND abc} 300 o:rw {SETRANGE 1 ZZ} 200 o:rw {APPEND defgh} 150 o:rw {SETRANGE 6 Q} \
+            100 o:big {SETRANGE 5000 abc} 300 o:big {APPEND tail} 200 o:big {SETRANGE 5990 XYZXYZXYZXYZXYZXYZXYZ} 250 o:big {SETRANGE 3 q} \
+            100 o:hl {PFADD a} 300 o:hl {PFADD b} 200 o:hl [list HLLMERGE $src] 250 o:hl {PFADD c d}] {
+            set ts [expr {$t + $dt}]
+            $peer rreplay $o 9 [incr rid] $ts MMOP $key $ts $o {*}$cmd
+            assert_equal OK [r debug mm-digest-check] "after $key $cmd"
+        }
+        $peer close
+        assert_equal "aZZ\x00\x00\x00Qdefgh" [r get o:rw]
+        assert_morethan [s mm_ops_rewinds] 0
+        assert_equal 7 [r pfcount o:hl]
+    }
+
     test {MM content: a list with a TTL has no content term} {
         r flushall
         r rpush l:1 a b c
@@ -327,6 +471,7 @@ start_server {overrides {save {}}} {
     set ::mmc_rid 0
 
     # Give frame a of origin to node A and frame b to node B with the same replay id, then the frames of rest to both nodes.
+    # In a frame, @TS is the clock of the frame and @O the origin (for MMOP).
     proc mmc_inject {A B origin ts a b rest} {
         foreach n [list $A $B] {$n config set multi-master-no-forward yes}
         foreach {level frame} [list -1 $a 0 $b] {
@@ -336,7 +481,8 @@ start_server {overrides {save {}}} {
             set rid $::mmc_rid
             set t $ts
             foreach f [list $frame {*}$rest] {
-                $peer rreplay $origin 9 [incr rid] [incr t] {*}$f
+                incr t
+                $peer rreplay $origin 9 [incr rid] $t {*}[string map [list @TS $t @O $origin] $f]
             }
             $peer close
         }
@@ -353,7 +499,7 @@ start_server {overrides {save {}}} {
     }
 
     test {MM content: the nodes of a mesh have the same digest after element writes of each type} {
-        foreach cmds [list [mmc_hash_cmds] [mmc_set_cmds] [mmc_zset_cmds] [mmc_stream_cmds] [mmc_path_cmds]] {
+        foreach cmds [list [mmc_hash_cmds] [mmc_set_cmds] [mmc_zset_cmds] [mmc_stream_cmds] [mmc_path_cmds] [mmc_string_cmds]] {
             foreach cmd $cmds { catch {$A {*}$cmd} }
         }
         $B hset h:b a 1
@@ -375,6 +521,12 @@ start_server {overrides {save {}}} {
         zset {ZADD c:z 1 a 2 b} {ZADD c:z 1 a} {{ZADD c:z 4 c}} {zscore c:z b}
         stream {XADD c:x 1-1 f a} {XADD c:x 1-2 f a} {{XADD c:x 2-1 f c}} {xrange c:x - +}
         pathhash {PHSET c:p /a FIELDS 2 f1 a f2 b} {PHSET c:p /a FIELDS 1 f1 a} {{PHSET c:p /b FIELDS 1 f3 c}} {phgetall c:p /a}
+        string {SET c:st a} {SET c:st b} {{SET c:o x}} {get c:st}
+        string-gone {SET c:d v} {DEL c:d} {{SET c:o y}} {exists c:d}
+        string-gone-on-a {DEL c:d2} {SET c:d2 v} {{SET c:o z}} {exists c:d2}
+        append {MMOP c:ap @TS @O APPEND xy} {MMOP c:ap @TS @O APPEND zz} {{MMOP c:ap @TS @O APPEND t}} {get c:ap}
+        counter {MMOP c:in @TS @O INCRBY 5} {MMOP c:in @TS @O INCRBY 7} {{MMOP c:in @TS @O INCRBY 1}} {get c:in}
+        hll {MMOP c:hl @TS @O PFADD a b} {MMOP c:hl @TS @O PFADD a} {{MMOP c:hl @TS @O PFADD c}} {pfcount c:hl}
     } {
         test "MM content: other elements with the same key clock are a divergence ($type)" {
             set before [status $A mm_divergence_detected]
@@ -393,6 +545,7 @@ start_server {overrides {save {}}} {
             } else {
                 fail "no convergence: A=[$A {*}$check] B=[$B {*}$check]"
             }
+            if {[string match string-gone* $type]} {assert_equal {1 1} [list [$A {*}$check] [$B {*}$check]]}
             foreach n [list $A $B] {
                 $n config set mm-divergence-repair no
                 assert_equal OK [$n debug mm-digest-check]
@@ -402,6 +555,33 @@ start_server {overrides {save {}}} {
             } else {
                 fail "the links did not come back"
             }
+        }
+    }
+
+    test {MM content: a large string with other bytes and the same key clock is a divergence, and the repair makes the nodes converge} {
+        set before [status $A mm_divergence_detected]
+        set va [string repeat a 9000]
+        set vb [string replace $va 5000 5000 b]
+        mmc_inject $A $B $origin [clock microseconds] [list SET c:lg $va] [list SET c:lg $vb] {{SETRANGE c:lg 8000 tail}}
+        assert_equal [$A strlen c:lg] [$B strlen c:lg]
+        mmc_wait_state $A $B $idA $idB diverged
+        assert_equal [expr {$before + 1}] [status $A mm_divergence_detected]
+        foreach n [list $A $B] {$n config set mm-divergence-repair yes}
+        wait_for_condition 200 100 {
+            [$A get c:lg] eq [$B get c:lg] && [status $A mm_digest] eq [status $B mm_digest] &&
+            [mmc_digest_state $A $idB] eq {match} && [mmc_digest_state $B $idA] eq {match}
+        } else {
+            fail "no convergence of the large string"
+        }
+        foreach n [list $A $B] {
+            $n config set mm-divergence-repair no
+            assert_equal OK [$n debug mm-digest-check]
+        }
+        assert_equal tail [$A getrange c:lg 8000 8003]
+        wait_for_condition 100 100 {
+            [status $A master_link_status] eq {up} && [status $B master_link_status] eq {up}
+        } else {
+            fail "the links did not come back"
         }
     }
 
@@ -487,6 +667,67 @@ start_server {overrides {save {}}} {
         }
         incr ::mmc_rid [llength $fa]
         foreach n [list $A $B] {$n config set multi-master-no-forward no}
+    }
+
+    foreach side {A B} {
+        test "MM content: with equal value clocks the key stays in the repair, also after a newer TTL clock of the side without it (key on $side)" {
+            set t [clock microseconds]
+            set key c:tg:$side
+            set fk [list [list $t SET $key v] [list [expr {$t + 1}] SET c:o $side]]
+            set fg [list [list $t DEL $key] [list [expr {$t + 1}] PEXPIREAT $key [expr {[clock milliseconds] + 1000000}]]]
+            if {$side eq {A}} {mmc_inject_frames $A $B $origin $fk $fg} else {mmc_inject_frames $A $B $origin $fg $fk}
+            assert_equal 1 [[set $side] exists $key]
+            mmc_wait_state $A $B $idA $idB diverged
+            foreach n [list $A $B] {$n config set mm-divergence-repair yes}
+            wait_for_condition 200 100 {
+                [$A exists $key] == 1 && [$B exists $key] == 1 && [status $A mm_digest] eq [status $B mm_digest] &&
+                [mmc_digest_state $A $idB] eq {match} && [mmc_digest_state $B $idA] eq {match}
+            } else {
+                fail "no convergence: A=[$A exists $key] B=[$B exists $key]"
+            }
+            foreach n [list $A $B] {
+                $n config set mm-divergence-repair no
+                assert_equal OK [$n debug mm-digest-check]
+            }
+            wait_for_condition 100 100 {
+                [status $A master_link_status] eq {up} && [status $B master_link_status] eq {up}
+            } else {
+                fail "the links did not come back"
+            }
+        }
+    }
+
+    test {MM content: with equal clocks the TTL of a key goes with its value in the repair} {
+        set t [clock microseconds]
+        set far [expr {[clock milliseconds] + 1000000}]
+        set fa {}
+        set fb {}
+        foreach {key va vb} {c:et1 a b c:et2 b a} {
+            lappend fa [list $t SET $key $va PXAT [expr {$far + [scan $va %c]}]]
+            lappend fb [list $t SET $key $vb PXAT [expr {$far + [scan $vb %c]}]]
+            incr t
+        }
+        lappend fa [list $t SET c:dv a]
+        lappend fb [list $t SET c:dv b]
+        mmc_inject_frames $A $B $origin $fa $fb
+        mmc_wait_state $A $B $idA $idB diverged
+        foreach n [list $A $B] {$n config set mm-divergence-repair yes}
+        wait_for_condition 200 100 {
+            [$A get c:dv] eq [$B get c:dv] && [mmc_digest_state $A $idB] eq {match} && [mmc_digest_state $B $idA] eq {match}
+        } else {
+            fail "no convergence of c:dv"
+        }
+        foreach n [list $A $B] {$n config set mm-divergence-repair no}
+        foreach n [list $A $B] {
+            foreach key {c:et1 c:et2} {
+                assert_equal [expr {$far + [scan [$n get $key] %c]}] [$n pexpiretime $key]
+            }
+        }
+        wait_for_condition 100 100 {
+            [status $A master_link_status] eq {up} && [status $B master_link_status] eq {up}
+        } else {
+            fail "the links did not come back"
+        }
     }
 
     $A rpush c:lsrc a b c d

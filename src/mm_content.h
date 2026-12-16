@@ -7,6 +7,7 @@
 #ifndef MM_CONTENT_H
 #define MM_CONTENT_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 struct client;
@@ -16,6 +17,9 @@ struct serverObject;
 int mmContentBeforeCall(struct client *c);
 void mmContentAfterCall(struct client *c);
 void mmContentPropagated(int dbid, struct serverObject **argv, int argc);
+int mmContentRangeBegin(struct serverDb *db, struct serverObject *key, size_t lo, size_t hi);
+void mmContentRangeEnd(struct serverDb *db);
+void mmContentDirectWrite(struct serverDb *db, struct serverObject *key);
 
 void mmContentKeyChanged(struct serverDb *db, struct serverObject *key, struct serverObject *old, struct serverObject *val);
 void mmContentExpireChanged(struct serverDb *db, struct serverObject *key, struct serverObject *val, long long old_when, long long new_when);

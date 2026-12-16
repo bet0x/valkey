@@ -405,6 +405,49 @@ int test_monotonic_time(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
     return VALKEYMODULE_OK;
 }
 
+static char *setrange_write = NULL;
+
+/* On a SETRANGE of a key, run the command that TEST.STRING.ONSETRANGE set with the key as the first argument. */
+static int KeySpace_NotificationSetrange(ValkeyModuleCtx *ctx, int type, const char *event, ValkeyModuleString *key) {
+    UNUSED(type);
+    if (setrange_write == NULL || strcmp(event, "setrange")) return VALKEYMODULE_OK;
+    ValkeyModuleCallReply *rep;
+    if (!strcmp(setrange_write, "set"))
+        rep = ValkeyModule_Call(ctx, "SET", "sc", key, "replaced-by-the-module");
+    else
+        rep = ValkeyModule_Call(ctx, "APPEND", "sc", key, "+module");
+    if (rep) ValkeyModule_FreeCallReply(rep);
+    return VALKEYMODULE_OK;
+}
+
+/* TEST.STRING.ONSETRANGE set|append|off -- write the key of each SETRANGE again from the keyspace notification. */
+int test_string_onsetrange(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    if (argc != 2) return ValkeyModule_WrongArity(ctx);
+    const char *mode = ValkeyModule_StringPtrLen(argv[1], NULL);
+    if (setrange_write) ValkeyModule_Free(setrange_write);
+    setrange_write = strcmp(mode, "off") ? ValkeyModule_Strdup(mode) : NULL;
+    return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
+}
+
+/* TEST.STRING.DMAWRITE key offset bytes -- write bytes into a string key in place with DMA. */
+int test_string_dmawrite(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    if (argc != 4) return ValkeyModule_WrongArity(ctx);
+    long long off;
+    if (ValkeyModule_StringToLongLong(argv[2], &off) != VALKEYMODULE_OK || off < 0)
+        return ValkeyModule_ReplyWithError(ctx, "ERR invalid offset");
+    size_t blen, len;
+    const char *bytes = ValkeyModule_StringPtrLen(argv[3], &blen);
+    ValkeyModuleKey *k = ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ | VALKEYMODULE_WRITE);
+    char *s = ValkeyModule_StringDMA(k, &len, VALKEYMODULE_WRITE);
+    if (s == NULL || (size_t)off + blen > len) {
+        ValkeyModule_CloseKey(k);
+        return ValkeyModule_ReplyWithError(ctx, "ERR out of range");
+    }
+    memcpy(s + off, bytes, blen);
+    ValkeyModule_CloseKey(k);
+    return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
+}
+
 /* wrapper for RM_Call */
 int test_rm_call(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc){
     if(argc < 2){
@@ -779,6 +822,12 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
     if (ValkeyModule_CreateCommand(ctx,"test.weird:cmd", test_weird_cmd,"readonly",0,0,0) == VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;
     if (ValkeyModule_CreateCommand(ctx,"test.monotonic_time", test_monotonic_time,"",0,0,0) == VALKEYMODULE_ERR)
+        return VALKEYMODULE_ERR;
+    if (ValkeyModule_CreateCommand(ctx, "test.string.dmawrite", test_string_dmawrite, "write", 0, 0, 0) == VALKEYMODULE_ERR)
+        return VALKEYMODULE_ERR;
+    if (ValkeyModule_CreateCommand(ctx, "test.string.onsetrange", test_string_onsetrange, "", 0, 0, 0) == VALKEYMODULE_ERR)
+        return VALKEYMODULE_ERR;
+    if (ValkeyModule_SubscribeToKeyspaceEvents(ctx, VALKEYMODULE_NOTIFY_STRING, KeySpace_NotificationSetrange) != VALKEYMODULE_OK)
         return VALKEYMODULE_ERR;
     if (ValkeyModule_CreateCommand(ctx, "test.rm_call", test_rm_call,"allow-stale", 0, 0, 0) == VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;

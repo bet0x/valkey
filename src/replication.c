@@ -8998,10 +8998,14 @@ static void mvccMergeTakePeerValue(int dbid, robj *keyobj, const mvccKeyElems *p
     if (meta_newer) mvccMergeRaiseKeyClock(dbid, keyobj, e, meta);
 }
 
+static int mvccClockEqual(const mvccClock *a, const mvccClock *b) {
+    return a->ts == b->ts && mvccTieBreakEqual(a->tie_break, b->tie_break);
+}
+
 /* Merge a loaded key that is not merged element by element: the newer value clock gives the value, and the newer
  * TTL clock gives the TTL, so a TTL write of one side and an older value write of the other side both stay.
- * If both sides have the key and neither side has a value clock, mvccUnclockedPeerWins() gives the value, and the TTL
- * goes with the value if neither side has a TTL clock.
+ * If both sides have the key and the value clocks are equal (no clock, or a divergence), mvccUnclockedPeerWins() gives
+ * the value, so that all nodes keep the same value, and the TTL goes with the value if the TTL clocks are equal too.
  * Return 1 if the caller adds the loaded key with the TTL in *expire, 0 if it discards it. */
 static int mvccMergeLoadedKey(serverDb *db, sds key, robj *val, long long *expire, const rdbSaveInfo *rsi) {
     robj keyobj;
@@ -9015,9 +9019,9 @@ static int mvccMergeLoadedKey(serverDb *db, sds key, robj *val, long long *expir
     int value_peer = mvccLoadedClockWins(&pv, &lv);
     int ttl_peer = mvccLoadedClockWins(&pm, &lm);
     robj *local = dbFind(db, key);
-    if (local != NULL && pv.ts == 0 && lv.ts == 0) {
+    if (local != NULL && ((pv.ts == 0 && lv.ts == 0) || mvccClockEqual(&pv, &lv))) {
         value_peer = mvccUnclockedPeerWins(db, &keyobj, val, pexp, local, lexp);
-        if (pm.ts == 0 && lm.ts == 0) ttl_peer = value_peer;
+        if ((pm.ts == 0 && lm.ts == 0) || mvccClockEqual(&pm, &lm)) ttl_peer = value_peer;
     }
     long long final_expire = ttl_peer ? pexp : lexp;
 
@@ -9050,7 +9054,8 @@ static int mvccMergeLoadedKey(serverDb *db, sds key, robj *val, long long *expir
 }
 
 /* A peer key clock is newer than the local key clock, and the peer has no such key (and it is not a collection merge).
- * The peer value clock (its DEL) removes the local key only if it is newer than the local value clock.
+ * The peer value clock (its DEL) removes the local key only if it is newer than the local value clock. With an equal
+ * value clock (a divergence) the key stays, as on the peer, which takes the key with the same rule.
  * The newer TTL clock gives the TTL. Return 1 if the local key was removed. */
 static int mvccMergeTombstone(int dbid, robj *keyobj, const rdbSaveInfo *rsi, sds mvcc_key, uint64_t ts) {
     UNUSED(ts);
@@ -9059,10 +9064,10 @@ static int mvccMergeTombstone(int dbid, robj *keyobj, const rdbSaveInfo *rsi, sd
     long long pexp, lexp;
     mvccKeyElems *pe = mvccMergeKeySide(dbid, keyobj, rsi, mvcc_key, -1, &pv, &pm, &pexp);
     mvccMergeKeySide(dbid, keyobj, NULL, NULL, -1, &lv, &lm, &lexp);
-    int value_peer = mvccLoadedClockWins(&pv, &lv);
+    robj *local = dbFind(db, objectGetVal(keyobj));
+    int value_peer = mvccLoadedClockWins(&pv, &lv) && !(local != NULL && pv.ts != 0 && mvccClockEqual(&pv, &lv));
     int ttl_peer = mvccLoadedClockWins(&pm, &lm);
     long long final_expire = ttl_peer ? pexp : lexp;
-    robj *local = dbFind(db, objectGetVal(keyobj));
     if (!value_peer) {
         if (local != NULL && getExpire(db, keyobj) != final_expire) {
             if (final_expire == -1)

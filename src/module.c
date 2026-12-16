@@ -4716,6 +4716,7 @@ char *VM_StringDMA(ValkeyModuleKey *key, size_t *len, int mode) {
      * we unshare the string (that has the side effect of decoding it). */
     if ((mode & VALKEYMODULE_WRITE) || objectGetEncoding(key->value) != OBJ_ENCODING_RAW)
         key->value = dbUnshareStringValue(key->db, key->key, key->value);
+    if ((mode & VALKEYMODULE_WRITE) && server.mm_content_tracking) mmContentDirectWrite(key->db, key->key);
 
     *len = sdslen(objectGetVal(key->value));
     return objectGetVal(key->value);
@@ -4750,6 +4751,7 @@ int VM_StringTruncate(ValkeyModuleKey *key, size_t newlen) {
     } else {
         /* Unshare and resize. */
         key->value = dbUnshareStringValue(key->db, key->key, key->value);
+        if (server.mm_content_tracking) mmContentDirectWrite(key->db, key->key);
         size_t curlen = sdslen(objectGetVal(key->value));
         if (newlen > curlen) {
             objectSetVal(key->value, sdsgrowzero(objectGetVal(key->value), newlen));

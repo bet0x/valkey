@@ -4,27 +4,34 @@
  * SPDX-License-Identifier: BSD-3-Clause
  */
 
-/* The content of hashes, sets, sorted sets, streams and path hashes in the digest of a multi-master node.
+/* The content of strings, hashes, sets, sorted sets, streams and path hashes in the digest of a multi-master node.
  *
- * The term of a key is the XOR of a hash of each element and its value. A hash field with a TTL has no hash, and a key
- * with a TTL has term 0: each node expires keys and fields itself, at a different time. The terms go into the MM digest
- * by XOR, so two nodes that processed the same frames have the same digest only if they have the same elements.
+ * The term of a collection is the XOR of a hash of each element and its value. The term of a string is a hash of its
+ * length and of a polynomial of its bytes (mmcStrPolyBytes()). A hash field with a TTL has no hash, and a key with a
+ * TTL has term 0: each node expires keys and fields itself, at a different time. The terms go into the MM digest by
+ * XOR, so two nodes that processed the same frames have the same digest only if they have the same content.
  *
  * An element write changes the term in O(1) for each element: a frame around the command in call() reads the element
- * hashes of the elements that the command can change before and after the command. A write of the full key, a delete,
- * a TTL write and a flush change the term with the hooks in db.c. A key with more than MMC_LARGE elements keeps its
- * content in a table, so these hooks are O(1) for it. */
+ * hashes of the elements that the command can change before and after the command. A write that changes a string in
+ * place has a frame with the bytes that it can change, and changes the polynomial in O(changed bytes). A write of the
+ * full key, a delete, a TTL write and a flush change the term with the hooks in db.c. A key with more than MMC_LARGE
+ * elements keeps its content in a table, and a string with more than MMC_LARGE_STRING bytes its polynomial, so these
+ * hooks are O(1) for it. */
 
 #include "server.h"
 #include "cluster.h"
 #include "mm_content.h"
 
 #define MMC_LARGE 128
+#define MMC_LARGE_STRING 4096
+#define MMC_MOD ((1ULL << 61) - 1)
+#define MMC_BASE 0x0c2d5a7e3b9f1468ULL
 
 enum {
     MMC_ELEM = 1,
     MMC_FULL,
     MMC_SPOP,
+    MMC_RANGE,
 };
 
 typedef struct mmcDb {
@@ -49,6 +56,13 @@ typedef struct mmcKey {
     uint64_t popped;
     int xadd;
     unsigned long long added;
+    size_t lo;
+    size_t hi;
+    sds saved;
+    size_t base;
+    size_t oldlen;
+    int str_before;
+    int hll_before;
 } mmcKey;
 
 typedef struct mmcFrame {
@@ -148,8 +162,117 @@ static uint64_t mmcStreamEntry(const uint8_t seed[16], streamIterator *si, const
     return h;
 }
 
+static uint64_t mmcModReduce(uint64_t r) {
+    r = (r & MMC_MOD) + (r >> 61);
+    r = (r & MMC_MOD) + (r >> 61);
+    return r == MMC_MOD ? 0 : r;
+}
+
+/* a x b mod 2^61-1, without 128-bit integers. */
+static uint64_t mmcModMul(uint64_t a, uint64_t b) {
+    uint64_t a0 = a & 0xffffffffULL, a1 = a >> 32, b0 = b & 0xffffffffULL, b1 = b >> 32;
+    uint64_t lo = a0 * b0, mid = a1 * b0 + a0 * b1, hi = a1 * b1;
+    return mmcModReduce((lo & MMC_MOD) + (lo >> 61) + (hi << 3) + (mid >> 29) + ((mid & 0x1fffffffULL) << 32));
+}
+
+static uint64_t mmcModPow(uint64_t e) {
+    uint64_t r = 1, b = MMC_BASE;
+    while (e) {
+        if (e & 1) r = mmcModMul(r, b);
+        b = mmcModMul(b, b);
+        e >>= 1;
+    }
+    return r;
+}
+
+/* The bytes of a string value. buf keeps the digits of an integer value. */
+static const char *mmcStrView(robj *o, char buf[LONG_STR_SIZE], size_t *len) {
+    if (objectGetEncoding(o) == OBJ_ENCODING_INT) {
+        *len = ll2string(buf, LONG_STR_SIZE, (long)objectGetVal(o));
+        return buf;
+    }
+    *len = sdslen(objectGetVal(o));
+    return objectGetVal(o);
+}
+
+/* A HyperLogLog header. Its cached cardinality (bytes 8 to 15) is not content: PFCOUNT writes it on one node only. */
+static int mmcStrIsHll(const char *s, size_t len) {
+    return len >= 16 && !memcmp(s, "HYLL", 4) && (unsigned char)s[4] <= 1 && !s[5] && !s[6] && !s[7];
+}
+
+/* Chunk j of a string of len bytes: bytes 7j to 7j+6, little endian, 0 after the end. s holds the bytes base to
+ * base+n-1 of the string. */
+static uint64_t mmcStrChunk(const char *s, size_t base, size_t n, size_t len, int hll, uint64_t j) {
+    size_t first = (size_t)j * 7;
+    if (first >= base && first + 8 <= base + n && first + 8 <= len && !(hll && first < 16)) {
+        uint64_t w;
+        memcpy(&w, s + first - base, sizeof(w));
+        memrev64ifbe(&w);
+        return w & 0x00ffffffffffffffULL;
+    }
+    uint64_t w = 0;
+    for (int b = 6; b >= 0; b--) {
+        size_t pos = first + b;
+        unsigned char c = 0;
+        if (pos < len && pos >= base && pos < base + n && !(hll && pos >= 8 && pos < 16)) c = (unsigned char)s[pos - base];
+        w = (w << 8) | c;
+    }
+    return w;
+}
+
+/* The polynomial of a string: the sum of chunk j x MMC_BASE^j, mod 2^61-1. A change of some bytes changes only the
+ * terms of their chunks, so a write in place changes it in O(changed bytes) (mmcStrPolyDelta()). */
+static uint64_t mmcStrPolyBytes(const char *s, size_t len) {
+    int hll = mmcStrIsHll(s, len);
+    uint64_t p = 0;
+    for (uint64_t j = (len + 6) / 7; j-- > 0;) p = mmcModReduce(mmcModMul(p, MMC_BASE) + mmcStrChunk(s, 0, len, len, hll, j));
+    return p;
+}
+
+static uint64_t mmcStrPoly(robj *o) {
+    char buf[LONG_STR_SIZE];
+    size_t len;
+    const char *s = mmcStrView(o, buf, &len);
+    return mmcStrPolyBytes(s, len);
+}
+
+/* The change of the polynomial of a string in the chunks of the bytes lo to hi-1. old holds the old bytes base to
+ * base+n-1 (whole chunks), cur the new bytes. */
+static uint64_t mmcStrPolyDelta(const char *old, size_t base, size_t n, size_t oldlen, int hll_old, const char *cur, size_t curlen, int hll_cur, size_t lo, size_t hi) {
+    size_t end = oldlen > curlen ? oldlen : curlen;
+    if (hi > end) hi = end;
+    if (lo >= hi) return 0;
+    uint64_t delta = 0, pw = 0, pj = UINT64_MAX, jend = (hi + 6) / 7;
+    for (uint64_t j = lo / 7; j < jend; j++) {
+        size_t first = (size_t)j * 7;
+        if ((j & 7) == 0 && j + 8 <= jend && first >= 16 && first >= base && first + 56 <= base + n && first + 56 <= curlen &&
+            !memcmp(old + first - base, cur + first, 56)) {
+            j += 7;
+            continue;
+        }
+        uint64_t a = mmcStrChunk(old, base, n, oldlen, hll_old, j), b = mmcStrChunk(cur, 0, curlen, curlen, hll_cur, j);
+        if (a == b) continue;
+        pw = pj != UINT64_MAX && j == pj + 1 ? mmcModMul(pw, MMC_BASE) : mmcModPow(j);
+        pj = j;
+        delta = mmcModReduce(delta + mmcModMul(mmcModReduce(b + MMC_MOD - a), pw));
+    }
+    return delta;
+}
+
+/* The term of a string: a hash of its polynomial and its length, with the SipHash key of the key. */
+static uint64_t mmcStrTerm(int dbid, const char *name, size_t nlen, uint64_t poly, size_t len) {
+    uint8_t seed[16];
+    mmcSeed(seed, dbid, name, nlen, OBJ_STRING);
+    uint64_t buf[2] = {htonu64(poly), htonu64((uint64_t)len)};
+    return siphash((const uint8_t *)buf, sizeof(buf), seed);
+}
+
 static int mmcIsCollection(const robj *o) {
     return o && (o->type == OBJ_HASH || o->type == OBJ_SET || o->type == OBJ_ZSET || o->type == OBJ_STREAM || o->type == OBJ_PATH_HASH);
+}
+
+static int mmcHasTerm(const robj *o) {
+    return o && (o->type == OBJ_STRING || mmcIsCollection(o));
 }
 
 static unsigned long mmcSize(robj *o) {
@@ -173,9 +296,10 @@ static void mmcZsetWalkElement(void *privdata, const char *ele, size_t len, doub
     w->h ^= mmcZsetMember(w->seed, ele, len, score);
 }
 
-/* The content of a key (the XOR of its element hashes, without the TTL rule of the key) with a walk of all elements.
- * 0 for a key of another type. */
+/* The content of a key (the XOR of its element hashes, or the string term, without the TTL rule of the key) with a
+ * walk of all elements or bytes. 0 for a key of another type. */
 static uint64_t mmcContentWalk(int dbid, const char *name, size_t len, robj *o) {
+    if (o && o->type == OBJ_STRING) return mmcStrTerm(dbid, name, len, mmcStrPoly(o), stringObjectLen(o));
     if (!mmcIsCollection(o)) return 0;
     uint8_t seed[16];
     mmcSeed(seed, dbid, name, len, o->type);
@@ -313,18 +437,37 @@ static void mmcLargeDel(mmcDb *d, sds name) {
     dictDelete(d->large, name);
 }
 
+static int mmcIsLarge(robj *o) {
+    if (o->type == OBJ_STRING) return stringObjectLen(o) > MMC_LARGE_STRING;
+    return mmcSize(o) > MMC_LARGE;
+}
+
+/* The content of a key from the value that the table keeps for a large key: the content of a collection, the
+ * polynomial of a string. */
+static uint64_t mmcContentOfLarge(int dbid, const char *name, size_t len, robj *o, uint64_t lv) {
+    return o->type == OBJ_STRING ? mmcStrTerm(dbid, name, len, lv, stringObjectLen(o)) : lv;
+}
+
+/* Walk a key: return its content, and in *lv the value for the table of large keys. */
+static uint64_t mmcWalk(int dbid, const char *name, size_t len, robj *o, uint64_t *lv) {
+    *lv = 0;
+    if (!mmcHasTerm(o)) return 0;
+    *lv = o->type == OBJ_STRING ? mmcStrPoly(o) : mmcContentWalk(dbid, name, len, o);
+    return mmcContentOfLarge(dbid, name, len, o, *lv);
+}
+
 /* The content of a key: from the table for a large key, else with a walk. */
 static uint64_t mmcContent(mmcDb *d, sds name, robj *o) {
-    if (!mmcIsCollection(o)) return 0;
+    if (!mmcHasTerm(o)) return 0;
     dictEntry *de = mmcLargeFind(d, name);
-    if (de) return dictGetUnsignedIntegerVal(de);
+    if (de) return mmcContentOfLarge(d->dbid, name, sdslen(name), o, dictGetUnsignedIntegerVal(de));
     return mmcContentWalk(d->dbid, name, sdslen(name), o);
 }
 
-/* Set the table entry of a key after a write of its full value: a large key gets its content, a small key no entry. */
-static void mmcLargeUpdate(mmcDb *d, sds name, robj *o, uint64_t content) {
-    if (mmcIsCollection(o) && mmcSize(o) > MMC_LARGE)
-        mmcLargeSet(d, name, content);
+/* Set the table entry of a key after a write of its full value: a large key gets lv, a small key no entry. */
+static void mmcLargeUpdate(mmcDb *d, sds name, robj *o, uint64_t lv) {
+    if (mmcHasTerm(o) && mmcIsLarge(o))
+        mmcLargeSet(d, name, lv);
     else
         mmcLargeDel(d, name);
 }
@@ -361,10 +504,10 @@ static void mmcRecompute(void) {
         void *next;
         while (kvstoreIteratorNext(it, &next)) {
             robj *o = next;
-            if (!mmcIsCollection(o)) continue;
+            if (!mmcHasTerm(o)) continue;
             sds name = objectGetKey(o);
-            uint64_t c = mmcContentWalk(j, name, sdslen(name), o);
-            if (mmcSize(o) > MMC_LARGE) mmcLargeSet(&mmc.dbs[j], name, c);
+            uint64_t lv, c = mmcWalk(j, name, sdslen(name), o, &lv);
+            if (mmcIsLarge(o)) mmcLargeSet(&mmc.dbs[j], name, lv);
             if (objectGetExpire(o) == -1) mmcToggle(&mmc.dbs[j], name, sdslen(name), c);
         }
         kvstoreIteratorRelease(it);
@@ -404,28 +547,31 @@ static mmcKey *mmcClaimed(int dbid, const char *name, size_t len) {
 /* ---------------------------------------------------------------------------------------------------------------- */
 
 /* A key changed in db.c: added (old NULL), replaced, or removed (val NULL). The old term goes and the new term comes.
- * A key of a frame gets no change here: the frame gives it after the command. */
+ * A replace keeps the TTL of the key, and old can be an object without the TTL (dbSetValue() swaps the values): val
+ * gives the TTL of both. A key of a frame gets no change here: the frame gives it after the command. A string of a
+ * frame that gets another value object can have other bytes out of the range of the frame: the frame then walks the
+ * new value. */
 void mmContentKeyChanged(serverDb *db, robj *key, robj *old, robj *val) {
-    if (!mmcIsCollection(old) && !mmcIsCollection(val)) return;
+    if (!mmcHasTerm(old) && !mmcHasTerm(val)) return;
     mmcDb *d = mmcStateOf(db);
     if (d == NULL) return;
     sds name = objectGetVal(key);
     mmcKey *k = d->main ? mmcClaimed(db->id, name, sdslen(name)) : NULL;
     if (k) {
-        if (val == NULL) k->reset = 1;
+        if (val == NULL || (k->mode == MMC_RANGE && old != NULL && old != val)) k->reset = 1;
         return;
     }
-    if (mmcIsCollection(old) && objectGetExpire(old) == -1) mmcToggle(d, name, sdslen(name), mmcContent(d, name, old));
+    if (mmcHasTerm(old) && objectGetExpire(val ? val : old) == -1) mmcToggle(d, name, sdslen(name), mmcContent(d, name, old));
     if (old) mmcLargeDel(d, name);
-    if (!mmcIsCollection(val)) return;
-    uint64_t c = mmcContentWalk(db->id, name, sdslen(name), val);
-    mmcLargeUpdate(d, name, val, c);
+    if (!mmcHasTerm(val)) return;
+    uint64_t lv, c = mmcWalk(db->id, name, sdslen(name), val, &lv);
+    mmcLargeUpdate(d, name, val, lv);
     if (objectGetExpire(val) == -1) mmcToggle(d, name, sdslen(name), c);
 }
 
 /* The TTL of a key changed: a key that gets a TTL loses its term, a key that loses its TTL gets it. */
 void mmContentExpireChanged(serverDb *db, robj *key, robj *val, long long old_when, long long new_when) {
-    if (!mmcIsCollection(val) || (old_when == -1) == (new_when == -1)) return;
+    if (!mmcHasTerm(val) || (old_when == -1) == (new_when == -1)) return;
     mmcDb *d = mmcStateOf(db);
     if (d == NULL) return;
     sds name = objectGetVal(key);
@@ -676,10 +822,12 @@ static void mmcKeyFree(mmcKey *k) {
     for (int i = 0; i < k->nelems; i++) sdsfree(k->elems[i]);
     zfree(k->elems);
     sdsfree(k->name);
+    sdsfree(k->saved);
 }
 
 typedef struct mmcPlan {
     client *c;
+    serverDb *db;
     mmcFrame fr;
 } mmcPlan;
 
@@ -688,7 +836,7 @@ typedef struct mmcPlan {
 static mmcKey *mmcPlanKey(mmcPlan *p, robj *keyobj, int type, int mode) {
     robj *dec = getDecodedObject(keyobj);
     sds name = objectGetVal(dec);
-    int dbid = p->c->db->id;
+    int dbid = p->db->id;
     mmcKey *k = NULL;
     for (int i = 0; i < p->fr.nkeys; i++) {
         if (sdscmp(p->fr.keys[i].name, name) == 0) {
@@ -697,7 +845,7 @@ static mmcKey *mmcPlanKey(mmcPlan *p, robj *keyobj, int type, int mode) {
         }
     }
     if (k == NULL && !mmcClaimed(dbid, name, sdslen(name))) {
-        lookupKeyWriteWithFlags(p->c->db, dec, LOOKUP_NOTOUCH | LOOKUP_NOHOTKEYS);
+        if (p->c) lookupKeyWriteWithFlags(p->db, dec, LOOKUP_NOTOUCH | LOOKUP_NOHOTKEYS);
         p->fr.keys = zrealloc(p->fr.keys, sizeof(mmcKey) * (p->fr.nkeys + 1));
         k = &p->fr.keys[p->fr.nkeys++];
         memset(k, 0, sizeof(*k));
@@ -711,7 +859,7 @@ static mmcKey *mmcPlanKey(mmcPlan *p, robj *keyobj, int type, int mode) {
 }
 
 static robj *mmcPlanObject(mmcPlan *p, mmcKey *k) {
-    return dbFind(p->c->db, k->name);
+    return dbFind(p->db, k->name);
 }
 
 static void mmcZsetCollectElement(void *privdata, const char *ele, size_t len, double score) {
@@ -1119,6 +1267,96 @@ static int mmcPlanCommand(mmcPlan *p) {
     return 1;
 }
 
+/* Add a string key to a frame that changes its bytes in place. A key that an outer frame of bytes has gets a walk
+ * there: the outer range can miss the bytes of this write. */
+static mmcKey *mmcPlanStringKey(mmcPlan *p, robj *keyobj, size_t lo, size_t hi) {
+    mmcKey *k = mmcPlanKey(p, keyobj, OBJ_STRING, MMC_RANGE);
+    if (k == NULL) {
+        robj *dec = getDecodedObject(keyobj);
+        mmcKey *outer = mmcClaimed(p->db->id, objectGetVal(dec), sdslen(objectGetVal(dec)));
+        if (outer && outer->mode == MMC_RANGE) outer->reset = 1;
+        decrRefCount(dec);
+        return NULL;
+    }
+    k->lo = lo;
+    k->hi = hi;
+    return k;
+}
+
+static robj *mmcPeek(mmcPlan *p, int pos) {
+    if (pos >= p->c->argc) return NULL;
+    robj *dec = getDecodedObject(p->c->argv[pos]);
+    robj *o = dbFind(p->db, objectGetVal(dec));
+    decrRefCount(dec);
+    return o;
+}
+
+static int mmcIsHllObject(robj *o) {
+    if (o == NULL || o->type != OBJ_STRING) return 0;
+    char buf[LONG_STR_SIZE];
+    size_t len;
+    const char *s = mmcStrView(o, buf, &len);
+    return mmcStrIsHll(s, len);
+}
+
+static int mmcBitfieldArgsAreStrings(client *c) {
+    for (int i = 2; i < c->argc; i++)
+        if (!sdsEncodedObject(c->argv[i])) return 0;
+    return 1;
+}
+
+/* Plan the frame of a write that can change a string in place: the bytes that it can change. Return 0 if the command
+ * is not such a write. A command that does not write in place (it fails, or it adds or replaces the value with the
+ * hooks in db.c) gets no key. */
+static int mmcPlanString(mmcPlan *p) {
+    client *c = p->c;
+    void (*proc)(client *) = c->cmd->proc;
+    int argc = c->argc;
+    robj *o;
+    if (proc == appendCommand) {
+        o = mmcPeek(p, 1);
+        if (argc != 3 || (o && o->type != OBJ_STRING)) return 1;
+        mmcKey *k = mmcPlanStringKey(p, c->argv[1], 0, 0);
+        if (k == NULL) return 1;
+        robj *cur = dbFind(p->db, k->name);
+        k->lo = cur ? stringObjectLen(cur) : 0;
+        k->hi = k->lo + stringObjectLen(c->argv[2]);
+    } else if (proc == setrangeCommand) {
+        long long off;
+        o = mmcPeek(p, 1);
+        if (argc != 4 || (o && o->type != OBJ_STRING) || getLongLongFromObject(c->argv[2], &off) != C_OK || off < 0 || (unsigned long long)off >= SIZE_MAX / 2) return 1;
+        mmcPlanStringKey(p, c->argv[1], (size_t)off, (size_t)off + stringObjectLen(c->argv[3]));
+    } else if (proc == incrCommand || proc == decrCommand || proc == incrbyCommand || proc == decrbyCommand || proc == increxCommand) {
+        o = mmcPeek(p, 1);
+        if (o == NULL || o->type != OBJ_STRING) return 1;
+        mmcPlanStringKey(p, c->argv[1], 0, SIZE_MAX);
+    } else if (proc == setbitCommand) {
+        unsigned long long bit;
+        o = mmcPeek(p, 1);
+        if (argc != 4 || (o && o->type != OBJ_STRING) || !sdsEncodedObject(c->argv[2]) ||
+            !string2ull(objectGetVal(c->argv[2]), sdslen(objectGetVal(c->argv[2])), &bit) || bit / 8 >= SIZE_MAX / 2)
+            return 1;
+        mmcPlanStringKey(p, c->argv[1], (size_t)(bit >> 3), (size_t)(bit >> 3) + 1);
+    } else if (proc == bitfieldCommand) {
+        o = mmcPeek(p, 1);
+        if (argc < 2 || (o && o->type != OBJ_STRING)) return 1;
+        uint64_t lo = 0, hi = SIZE_MAX;
+        int r = mmcBitfieldArgsAreStrings(c) ? mmOpsBitfieldSpan(c->argv, argc, &lo, &hi) : 0;
+        if (r == 2) return 1;
+        mmcPlanStringKey(p, c->argv[1], (size_t)lo, hi > SIZE_MAX ? SIZE_MAX : (size_t)hi);
+    } else if (proc == pfaddCommand || proc == pfmergeCommand) {
+        o = mmcPeek(p, 1);
+        if (argc < 2 || (o && o->type != OBJ_STRING)) return 1;
+        mmcPlanStringKey(p, c->argv[1], 0, SIZE_MAX);
+    } else if (proc == pfdebugCommand) {
+        if (!mmcIsHllObject(mmcPeek(p, 2))) return 1;
+        mmcPlanStringKey(p, c->argv[2], 0, SIZE_MAX);
+    } else {
+        return 0;
+    }
+    return 1;
+}
+
 /* Commands of the collection groups that do not change elements in place: they write a full key (dbAdd(), setKey()
  * and the db.c hooks give the change), or only change consumer groups. */
 static int mmcCommandHasNoFrame(struct serverCommand *cmd) {
@@ -1142,12 +1380,33 @@ static int mmcCommandGroupHasElements(struct serverCommand *cmd) {
     }
 }
 
+/* The state of a string before a write in place: its polynomial and length, and a copy of the whole chunks of the
+ * bytes that the write can change. */
+static void mmcRangeBefore(mmcKey *k, robj *o) {
+    k->str_before = o != NULL;
+    if (o == NULL) return;
+    char buf[LONG_STR_SIZE];
+    size_t len;
+    const char *s = mmcStrView(o, buf, &len);
+    dictEntry *de = mmcLargeFind(&mmc.dbs[k->dbid], k->name);
+    k->before = de ? dictGetUnsignedIntegerVal(de) : mmcStrPolyBytes(s, len);
+    k->oldlen = len;
+    k->hll_before = mmcStrIsHll(s, len);
+    size_t lo = k->lo / 7 * 7;
+    size_t hi = k->hi >= len ? len : (k->hi + 6) / 7 * 7;
+    if (hi > len) hi = len;
+    k->base = lo;
+    if (lo < hi) k->saved = sdsnewlen(s + lo, hi - lo);
+}
+
 static void mmcComputeBefore(mmcPlan *p) {
     for (int i = 0; i < p->fr.nkeys; i++) {
         mmcKey *k = &p->fr.keys[i];
-        robj *o = dbFind(p->c->db, k->name);
+        robj *o = dbFind(p->db, k->name);
         k->ttl_before = o && objectGetExpire(o) != -1;
-        if (k->mode == MMC_FULL) {
+        if (k->mode == MMC_RANGE) {
+            mmcRangeBefore(k, o);
+        } else if (k->mode == MMC_FULL) {
             k->before = mmcContent(&mmc.dbs[k->dbid], k->name, o);
         } else if (k->mode == MMC_ELEM) {
             mmcUniqueElems(k);
@@ -1156,14 +1415,31 @@ static void mmcComputeBefore(mmcPlan *p) {
     }
 }
 
-/* Start the frame of a write of a multi-master node that can change elements of a hash, set, sorted set or stream.
- * Return 1 if the node made a frame (mmContentAfterCall() ends it). */
+static void mmcPushFrame(mmcPlan *p) {
+    mmcComputeBefore(p);
+    if (mmc.nframes == mmc.capframes) {
+        mmc.capframes = mmc.capframes ? mmc.capframes * 2 : 4;
+        mmc.frames = zrealloc(mmc.frames, sizeof(mmcFrame) * mmc.capframes);
+    }
+    mmc.frames[mmc.nframes++] = p->fr;
+}
+
+/* Start the frame of a write of a multi-master node that can change elements of a hash, set, sorted set or stream, or
+ * the bytes of a string in place. Return 1 if the node made a frame (mmContentAfterCall() ends it). */
 int mmContentBeforeCall(client *c) {
     struct serverCommand *cmd = c->cmd;
     if (cmd == NULL || !(cmd->flags & CMD_WRITE) || !mmc.valid) return 0;
     int module = (cmd->flags & CMD_MODULE) != 0;
+    mmcPlan p = {c, c->db, {0, NULL}};
+    if (!module && mmcPlanString(&p)) {
+        if (p.fr.nkeys == 0) {
+            zfree(p.fr.keys);
+            return 0;
+        }
+        mmcPushFrame(&p);
+        return 1;
+    }
     if (!module && (!mmcCommandGroupHasElements(cmd) || mmcCommandHasNoFrame(cmd))) return 0;
-    mmcPlan p = {c, {0, NULL}};
     if (module || !mmcPlanCommand(&p)) {
         for (int i = 0; i < p.fr.nkeys; i++) {
             if (p.fr.keys[i].mode == MMC_SPOP) mmc.spop_keys--;
@@ -1179,12 +1455,23 @@ int mmContentBeforeCall(client *c) {
         zfree(p.fr.keys);
         return 0;
     }
-    mmcComputeBefore(&p);
-    if (mmc.nframes == mmc.capframes) {
-        mmc.capframes = mmc.capframes ? mmc.capframes * 2 : 4;
-        mmc.frames = zrealloc(mmc.frames, sizeof(mmcFrame) * mmc.capframes);
+    mmcPushFrame(&p);
+    return 1;
+}
+
+/* Start a frame for a write out of call() that changes the bytes lo to hi-1 of the string key in place (the writes and
+ * undo records of multi-master ops). Return 1 if the node made a frame (mmContentRangeEnd() ends it). */
+int mmContentRangeBegin(serverDb *db, robj *key, size_t lo, size_t hi) {
+    mmcDb *d = server.mm_content_tracking ? mmcStateOf(db) : NULL;
+    if (d == NULL || !d->main) return 0;
+    robj *o = dbFind(db, objectGetVal(key));
+    if (o && o->type != OBJ_STRING) return 0;
+    mmcPlan p = {NULL, db, {0, NULL}};
+    if (mmcPlanStringKey(&p, key, lo, hi) == NULL) {
+        zfree(p.fr.keys);
+        return 0;
     }
-    mmc.frames[mmc.nframes++] = p.fr;
+    mmcPushFrame(&p);
     return 1;
 }
 
@@ -1205,20 +1492,37 @@ void mmContentPropagated(int dbid, robj **argv, int argc) {
     }
 }
 
+/* The polynomial of a string after a write of a frame: the old polynomial and the change of the bytes of the range.
+ * A walk if the value object changed in the frame or the write changed the HyperLogLog header. */
+static uint64_t mmcRangeAfter(mmcKey *k, robj *o) {
+    char buf[LONG_STR_SIZE];
+    size_t len;
+    const char *s = mmcStrView(o, buf, &len);
+    int hll = mmcStrIsHll(s, len);
+    if (k->reset || hll != k->hll_before) return mmcStrPolyBytes(s, len);
+    size_t n = k->saved ? sdslen(k->saved) : 0;
+    return mmcModReduce(k->before + mmcStrPolyDelta(k->saved, k->base, n, k->oldlen, k->hll_before, s, len, hll, k->lo, k->hi));
+}
+
 /* End the change of one key of a frame: the table entry and the digest. A write of elements does not change the TTL of
  * the key, so a key with a TTL before or after it has term 0. */
-static void mmcFinishKey(client *c, mmcKey *k) {
-    robj *o = dbFind(c->db, k->name);
+static void mmcFinishKey(client *c, serverDb *sdb, mmcKey *k) {
+    robj *o = dbFind(sdb, k->name);
     int ttl_after = o && objectGetExpire(o) != -1;
     int coll = mmcIsCollection(o);
     size_t len = sdslen(k->name);
     mmcDb *db = &mmc.dbs[k->dbid];
-    if (k->mode == MMC_FULL) {
-        uint64_t after = coll ? mmcContentWalk(k->dbid, k->name, len, o) : 0;
-        mmcLargeUpdate(db, k->name, o, after);
-        uint64_t cb = k->ttl_before ? 0 : k->before;
-        uint64_t ca = ttl_after ? 0 : after;
-        mmcToggle(db, k->name, len, cb ^ ca);
+    if (k->mode == MMC_FULL || k->mode == MMC_RANGE) {
+        uint64_t lv, after, cb = k->before;
+        if (k->mode == MMC_RANGE && o && o->type == OBJ_STRING) {
+            lv = mmcRangeAfter(k, o);
+            after = mmcStrTerm(k->dbid, k->name, len, lv, stringObjectLen(o));
+        } else {
+            after = mmcWalk(k->dbid, k->name, len, o, &lv);
+        }
+        if (k->mode == MMC_RANGE) cb = k->str_before ? mmcStrTerm(k->dbid, k->name, len, k->before, k->oldlen) : 0;
+        mmcLargeUpdate(db, k->name, o, lv);
+        mmcToggle(db, k->name, len, (k->ttl_before ? 0 : cb) ^ (ttl_after ? 0 : after));
         return;
     }
     uint64_t d;
@@ -1246,16 +1550,34 @@ static void mmcFinishKey(client *c, mmcKey *k) {
     if (!k->ttl_before && !ttl_after) mmcToggle(db, k->name, len, d);
 }
 
-void mmContentAfterCall(client *c) {
+static void mmcEndFrame(client *c, serverDb *db) {
     mmcFrame fr = mmc.frames[mmc.nframes - 1];
     for (int i = 0; i < fr.nkeys; i++) {
         mmcKey *k = &fr.keys[i];
-        if (mmc.valid) mmcFinishKey(c, k);
+        if (mmc.valid) mmcFinishKey(c, db, k);
         if (k->mode == MMC_SPOP) mmc.spop_keys--;
     }
     mmc.nframes--;
     for (int i = 0; i < fr.nkeys; i++) mmcKeyFree(&fr.keys[i]);
     zfree(fr.keys);
+}
+
+void mmContentAfterCall(client *c) {
+    mmcEndFrame(c, c->db);
+}
+
+void mmContentRangeEnd(serverDb *db) {
+    mmcEndFrame(NULL, db);
+}
+
+/* A module writes a string in place (VM_StringDMA(), VM_StringTruncate()). Out of a frame of the key, all terms are
+ * computed again: the node does not know the bytes that the module changes. */
+void mmContentDirectWrite(serverDb *db, robj *key) {
+    mmcDb *d = server.mm_content_tracking ? mmcStateOf(db) : NULL;
+    if (d == NULL) return;
+    sds name = objectGetVal(key);
+    if (d->main && mmcClaimed(db->id, name, sdslen(name))) return;
+    mmcInvalidate();
 }
 
 /* ---------------------------------------------------------------------------------------------------------------- */
@@ -1310,7 +1632,9 @@ int mmContentCheck(char **err) {
             while (e == NULL && (de = dictNext(di)) != NULL) {
                 sds name = dictGetKey(de);
                 robj *o = server.db[j] ? dbFind(server.db[j], name) : NULL;
-                if (!mmcIsCollection(o) || dictGetUnsignedIntegerVal(de) != mmcContentWalk(j, name, sdslen(name), o))
+                uint64_t lv = 0;
+                mmcWalk(j, name, sdslen(name), o, &lv);
+                if (!mmcHasTerm(o) || dictGetUnsignedIntegerVal(de) != lv)
                     e = sdscatprintf(sdsempty(), "db %d key '%s': stale large key entry", j, name);
             }
             dictReleaseIterator(di);
