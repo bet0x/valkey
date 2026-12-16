@@ -846,13 +846,13 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         $rd read
         set jemalloc [string match jemalloc* [s mem_allocator]]
         foreach {cmd key args max} [list INCR o:mc$long {} 73 HINCRBY o:mh$long {f 3} 83 INCRBYFLOAT o:mf$long {1.5} 94 APPEND o:ma$long {x} 133] {
+            for {set i 0} {$i < 1000} {incr i} { $rd $cmd $key {*}$args }
+            for {set i 0} {$i < 1000} {incr i} { $rd read }
             set m0 [s used_memory]
             set e0 [status r mm_ops_entries]
-            for {set i 0} {$i < $n} {incr i} {
-                $rd $cmd $key {*}$args
-            }
-            for {set i 0} {$i < $n} {incr i} {
-                $rd read
+            for {set b 0} {$b < $n} {incr b 1000} {
+                for {set i 0} {$i < 1000} {incr i} { $rd $cmd $key {*}$args }
+                for {set i 0} {$i < 1000} {incr i} { $rd read }
             }
             assert_equal $n [expr {[status r mm_ops_entries] - $e0}]
             set per [expr {double([s used_memory] - $m0) / $n}]
@@ -861,6 +861,7 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
             }
         }
         $rd close
+        set n [expr {$n + 1000}]
         assert_equal $n [r get o:mc$long]
         assert_equal [expr {$n * 3}] [r hget o:mh$long f]
         assert_equal [expr {$n * 3 / 2}] [r get o:mf$long]
