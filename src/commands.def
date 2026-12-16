@@ -9160,6 +9160,94 @@ struct COMMAND_STRUCT MODULE_Subcommands[] = {
 #define MONITOR_Keyspecs NULL
 #endif
 
+/********** MULTIMASTER ADD ********************/
+
+#ifndef SKIP_CMD_HISTORY_TABLE
+/* MULTIMASTER ADD history */
+#define MULTIMASTER_ADD_History NULL
+#endif
+
+#ifndef SKIP_CMD_TIPS_TABLE
+/* MULTIMASTER ADD tips */
+#define MULTIMASTER_ADD_Tips NULL
+#endif
+
+#ifndef SKIP_CMD_KEY_SPECS_TABLE
+/* MULTIMASTER ADD key specs */
+#define MULTIMASTER_ADD_Keyspecs NULL
+#endif
+
+/* MULTIMASTER ADD argument table */
+struct COMMAND_ARG MULTIMASTER_ADD_Args[] = {
+{MAKE_ARG("host",ARG_TYPE_STRING,-1,NULL,NULL,NULL,CMD_ARG_NONE,0,NULL)},
+{MAKE_ARG("port",ARG_TYPE_INTEGER,-1,NULL,NULL,NULL,CMD_ARG_NONE,0,NULL)},
+};
+
+/********** MULTIMASTER HELP ********************/
+
+#ifndef SKIP_CMD_HISTORY_TABLE
+/* MULTIMASTER HELP history */
+#define MULTIMASTER_HELP_History NULL
+#endif
+
+#ifndef SKIP_CMD_TIPS_TABLE
+/* MULTIMASTER HELP tips */
+#define MULTIMASTER_HELP_Tips NULL
+#endif
+
+#ifndef SKIP_CMD_KEY_SPECS_TABLE
+/* MULTIMASTER HELP key specs */
+#define MULTIMASTER_HELP_Keyspecs NULL
+#endif
+
+/********** MULTIMASTER REMOVE ********************/
+
+#ifndef SKIP_CMD_HISTORY_TABLE
+/* MULTIMASTER REMOVE history */
+#define MULTIMASTER_REMOVE_History NULL
+#endif
+
+#ifndef SKIP_CMD_TIPS_TABLE
+/* MULTIMASTER REMOVE tips */
+#define MULTIMASTER_REMOVE_Tips NULL
+#endif
+
+#ifndef SKIP_CMD_KEY_SPECS_TABLE
+/* MULTIMASTER REMOVE key specs */
+#define MULTIMASTER_REMOVE_Keyspecs NULL
+#endif
+
+/* MULTIMASTER REMOVE argument table */
+struct COMMAND_ARG MULTIMASTER_REMOVE_Args[] = {
+{MAKE_ARG("host",ARG_TYPE_STRING,-1,NULL,NULL,NULL,CMD_ARG_NONE,0,NULL)},
+{MAKE_ARG("port",ARG_TYPE_INTEGER,-1,NULL,NULL,NULL,CMD_ARG_NONE,0,NULL)},
+};
+
+/* MULTIMASTER command table */
+struct COMMAND_STRUCT MULTIMASTER_Subcommands[] = {
+{MAKE_CMD("add","Adds an upstream to a multi-master node. The same as REPLICAOF ADD.","O(1)","255.255.255",CMD_DOC_NONE,NULL,NULL,"server",COMMAND_GROUP_SERVER,MULTIMASTER_ADD_History,0,MULTIMASTER_ADD_Tips,0,multimasterCommand,4,CMD_NO_ASYNC_LOADING|CMD_ADMIN|CMD_NOSCRIPT|CMD_STALE,ACL_CATEGORY_ADMIN|ACL_CATEGORY_DANGEROUS|ACL_CATEGORY_SLOW,NULL,MULTIMASTER_ADD_Keyspecs,0,NULL,2),.args=MULTIMASTER_ADD_Args},
+{MAKE_CMD("help","Returns helpful text about the different subcommands.","O(1)","255.255.255",CMD_DOC_NONE,NULL,NULL,"server",COMMAND_GROUP_SERVER,MULTIMASTER_HELP_History,0,MULTIMASTER_HELP_Tips,0,multimasterCommand,2,CMD_LOADING|CMD_STALE,ACL_CATEGORY_SLOW,NULL,MULTIMASTER_HELP_Keyspecs,0,NULL,0)},
+{MAKE_CMD("remove","Removes an upstream of a multi-master node. The same as REPLICAOF REMOVE.","O(1)","255.255.255",CMD_DOC_NONE,NULL,NULL,"server",COMMAND_GROUP_SERVER,MULTIMASTER_REMOVE_History,0,MULTIMASTER_REMOVE_Tips,0,multimasterCommand,4,CMD_NO_ASYNC_LOADING|CMD_ADMIN|CMD_NOSCRIPT|CMD_STALE,ACL_CATEGORY_ADMIN|ACL_CATEGORY_DANGEROUS|ACL_CATEGORY_SLOW,NULL,MULTIMASTER_REMOVE_Keyspecs,0,NULL,2),.args=MULTIMASTER_REMOVE_Args},
+{0}
+};
+
+/********** MULTIMASTER ********************/
+
+#ifndef SKIP_CMD_HISTORY_TABLE
+/* MULTIMASTER history */
+#define MULTIMASTER_History NULL
+#endif
+
+#ifndef SKIP_CMD_TIPS_TABLE
+/* MULTIMASTER tips */
+#define MULTIMASTER_Tips NULL
+#endif
+
+#ifndef SKIP_CMD_KEY_SPECS_TABLE
+/* MULTIMASTER key specs */
+#define MULTIMASTER_Keyspecs NULL
+#endif
+
 /********** MVCCRESTORE ********************/
 
 #ifndef SKIP_CMD_HISTORY_TABLE
@@ -13170,6 +13258,7 @@ struct COMMAND_STRUCT serverCommandTable[] = {
 {MAKE_CMD("mmpublish","Internal command used to send a Pub/Sub message to the nodes of a multi-master mesh.","O(N+M) where N is the number of clients subscribed to the receiving channel and M is the total number of subscribed patterns (by any client).","255.255.255",CMD_DOC_SYSCMD,NULL,NULL,"server",COMMAND_GROUP_SERVER,MMPUBLISH_History,0,MMPUBLISH_Tips,0,mmpublishCommand,-6,CMD_ADMIN|CMD_NOSCRIPT|CMD_LOADING|CMD_STALE|CMD_ALLOW_BUSY,ACL_CATEGORY_ADMIN|ACL_CATEGORY_DANGEROUS|ACL_CATEGORY_SLOW,NULL,MMPUBLISH_Keyspecs,0,NULL,0)},
 {MAKE_CMD("module","A container for module commands.","Depends on subcommand.","4.0.0",CMD_DOC_NONE,NULL,NULL,"server",COMMAND_GROUP_SERVER,MODULE_History,0,MODULE_Tips,0,NULL,-2,0,ACL_CATEGORY_SLOW,NULL,MODULE_Keyspecs,0,NULL,0),.subcommands=MODULE_Subcommands},
 {MAKE_CMD("monitor","Listens for all requests received by the server in real-time.",NULL,"1.0.0",CMD_DOC_NONE,NULL,NULL,"server",COMMAND_GROUP_SERVER,MONITOR_History,0,MONITOR_Tips,0,monitorCommand,1,CMD_ADMIN|CMD_NOSCRIPT|CMD_LOADING|CMD_STALE,ACL_CATEGORY_ADMIN|ACL_CATEGORY_DANGEROUS|ACL_CATEGORY_SLOW,NULL,MONITOR_Keyspecs,0,NULL,0)},
+{MAKE_CMD("multimaster","A container for multi-master upstream commands.","Depends on subcommand.","255.255.255",CMD_DOC_NONE,NULL,NULL,"server",COMMAND_GROUP_SERVER,MULTIMASTER_History,0,MULTIMASTER_Tips,0,NULL,-2,0,ACL_CATEGORY_SLOW,NULL,MULTIMASTER_Keyspecs,0,NULL,0),.subcommands=MULTIMASTER_Subcommands},
 {MAKE_CMD("mvccrestore","Restores a key from serialized payload with an explicit MVCC logical timestamp.","O(1) to create the new key and additional O(N*M) to reconstruct the serialized value, where N is the number of objects composing the value and M their average size.","255.255.255",CMD_DOC_SYSCMD,NULL,NULL,"server",COMMAND_GROUP_SERVER,MVCCRESTORE_History,0,MVCCRESTORE_Tips,0,mvccrestoreCommand,-5,CMD_WRITE|CMD_DENYOOM,ACL_CATEGORY_DANGEROUS|ACL_CATEGORY_KEYSPACE|ACL_CATEGORY_SLOW|ACL_CATEGORY_WRITE,NULL,MVCCRESTORE_Keyspecs,1,NULL,8),.args=MVCCRESTORE_Args},
 {MAKE_CMD("mvccstate","Sets the multi-master MVCC state of keys and slots. Only the AOF load, an atomic slot migration and the primary link run it.","O(N) where N is the number of items.","255.255.255",CMD_DOC_SYSCMD,NULL,NULL,"server",COMMAND_GROUP_SERVER,MVCCSTATE_History,0,MVCCSTATE_Tips,0,mvccstateCommand,-3,CMD_NOSCRIPT|CMD_LOADING|CMD_STALE,ACL_CATEGORY_DANGEROUS|ACL_CATEGORY_SLOW,NULL,MVCCSTATE_Keyspecs,0,NULL,1),.args=MVCCSTATE_Args},
 {MAKE_CMD("psync","An internal command used in replication.",NULL,"2.8.0",CMD_DOC_NONE,NULL,NULL,"server",COMMAND_GROUP_SERVER,PSYNC_History,0,PSYNC_Tips,0,syncCommand,-3,CMD_NO_ASYNC_LOADING|CMD_ADMIN|CMD_STALE|CMD_NO_MULTI|CMD_NOSCRIPT,ACL_CATEGORY_ADMIN|ACL_CATEGORY_DANGEROUS|ACL_CATEGORY_SLOW,NULL,PSYNC_Keyspecs,0,NULL,2),.args=PSYNC_Args},

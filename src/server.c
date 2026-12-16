@@ -6861,6 +6861,7 @@ static sds genMultiMasterInfoString(sds info) {
             "mm_publish_received:%llu\r\n", server.mm_publish_received,
             "mm_publish_copies:%llu\r\n", server.mm_publish_copies));
     info = replicationMMOriginProgressInfo(info);
+    info = replicationMMMeshInfo(info);
     info = mmListInfo(info);
     info = mmOpsInfo(info);
     info = mmOwnerInfo(info);

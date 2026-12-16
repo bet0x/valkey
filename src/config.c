@@ -3670,6 +3670,7 @@ standardConfig static_configs[] = {
     createIntConfig("multi-master-peers-map-interval", NULL, MODIFIABLE_CONFIG, 1, 3600, server.mm_cluster_map_interval, 10, INTEGER_CONFIG, NULL, NULL),
     createBoolConfig("mm-divergence-repair", NULL, MODIFIABLE_CONFIG, server.mm_divergence_repair, 0, NULL, NULL),
     createBoolConfig("multi-master-no-forward", NULL, MODIFIABLE_CONFIG, server.multi_master_no_forward, 0, isValidMultiMasterNoForwardConfig, NULL),
+    createBoolConfig("multi-master-auto-mesh", NULL, MODIFIABLE_CONFIG, server.mm_auto_mesh, 0, NULL, NULL),
     createBoolConfig("jemalloc-bg-thread", NULL, MODIFIABLE_CONFIG, server.jemalloc_bg_thread, 1, NULL, updateJemallocBgThread),
     createBoolConfig("activedefrag", NULL, DEBUG_CONFIG | MODIFIABLE_CONFIG, server.active_defrag_enabled, CONFIG_ACTIVE_DEFRAG_DEFAULT, isValidActiveDefrag, NULL),
     createBoolConfig("forkless-infrastructure-enabled", NULL, IMMUTABLE_CONFIG, server.forkless_infrastructure_enabled, 0, NULL, NULL),

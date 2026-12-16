@@ -1,0 +1,35 @@
+{
+    "REMOVE": {
+        "summary": "Removes an upstream of a multi-master node. The same as REPLICAOF REMOVE.",
+        "complexity": "O(1)",
+        "group": "server",
+        "since": "255.255.255",
+        "arity": 4,
+        "container": "MULTIMASTER",
+        "function": "multimasterCommand",
+        "command_flags": [
+            "NO_ASYNC_LOADING",
+            "ADMIN",
+            "NOSCRIPT",
+            "STALE"
+        ],
+        "acl_categories": [
+            "ADMIN",
+            "DANGEROUS",
+            "SLOW"
+        ],
+        "arguments": [
+            {
+                "name": "host",
+                "type": "string"
+            },
+            {
+                "name": "port",
+                "type": "integer"
+            }
+        ],
+        "reply_schema": {
+            "const": "OK"
+        }
+    }
+}

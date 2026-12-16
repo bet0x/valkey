@@ -106,6 +106,7 @@ static int mmSlotRangesDecode(const char *s, size_t len, unsigned char *bits);
 int RDBGeneratedByReplication = 0;
 
 #define MM_UPSTREAMS_STATE_FILENAME "repl-masters.local"
+#define MM_MESH_STATE_FILENAME "mm-mesh.local"
 
 /* Bumped by every cancelReplicationHandshake() that cancels a sync. Loading
  * a primary RDB from disk processes events, and one of them (e.g. a cluster
@@ -157,49 +158,17 @@ static void freeRReplayPendingFrame(void *ptr) {
     zfree(entry);
 }
 
-static void persistConfiguredUpstreamsState(void) {
-    if (mm_upstreams_state_io_in_progress) return;
-
-    const char *state_file = MM_UPSTREAMS_STATE_FILENAME;
-    if (!server.multi_master || server.upstreams == NULL || listLength(server.upstreams) == 0) {
-        if (unlink(state_file) == -1 && errno != ENOENT) {
-            serverLog(LL_WARNING, "Unable to remove '%s': %s", state_file, strerror(errno));
-        }
-        return;
-    }
-
+/* Write a state file: a temporary file, fsync, then rename. */
+static void mmWriteStateFile(const char *state_file, sds content) {
     char tmp_file[128];
     snprintf(tmp_file, sizeof(tmp_file), "%s.tmp", state_file);
-
     FILE *fp = fopen(tmp_file, "w");
     if (fp == NULL) {
         serverLog(LL_WARNING, "Unable to open '%s' for writing: %s", tmp_file, strerror(errno));
         return;
     }
-
-    listIter li;
-    listNode *ln;
-    listRewind(server.upstreams, &li);
-    while ((ln = listNext(&li)) != NULL) {
-        valkeyUpstream *upstream = listNodeValue(ln);
-        if (upstream == NULL || upstream->host == NULL) continue;
-        if (upstreamEndpointIsSelf(upstream->host, upstream->port)) continue;
-        if (fprintf(fp, "%s|%d\n", upstream->host, upstream->port) < 0) {
-            serverLog(LL_WARNING, "Unable to write '%s': %s", tmp_file, strerror(errno));
-            fclose(fp);
-            unlink(tmp_file);
-            return;
-        }
-    }
-
-    if (fflush(fp) == EOF) {
-        serverLog(LL_WARNING, "Unable to flush '%s': %s", tmp_file, strerror(errno));
-        fclose(fp);
-        unlink(tmp_file);
-        return;
-    }
-    if (fsync(fileno(fp)) == -1) {
-        serverLog(LL_WARNING, "Unable to fsync '%s': %s", tmp_file, strerror(errno));
+    if (fwrite(content, 1, sdslen(content), fp) != sdslen(content) || fflush(fp) == EOF || fsync(fileno(fp)) == -1) {
+        serverLog(LL_WARNING, "Unable to write '%s': %s", tmp_file, strerror(errno));
         fclose(fp);
         unlink(tmp_file);
         return;
@@ -212,8 +181,32 @@ static void persistConfiguredUpstreamsState(void) {
     if (rename(tmp_file, state_file) == -1) {
         serverLog(LL_WARNING, "Unable to rename '%s' to '%s': %s", tmp_file, state_file, strerror(errno));
         unlink(tmp_file);
+    }
+}
+
+static void persistConfiguredUpstreamsState(void) {
+    if (mm_upstreams_state_io_in_progress) return;
+
+    const char *state_file = MM_UPSTREAMS_STATE_FILENAME;
+    if (!server.multi_master || server.upstreams == NULL || listLength(server.upstreams) == 0) {
+        if (unlink(state_file) == -1 && errno != ENOENT) {
+            serverLog(LL_WARNING, "Unable to remove '%s': %s", state_file, strerror(errno));
+        }
         return;
     }
+
+    sds content = sdsempty();
+    listIter li;
+    listNode *ln;
+    listRewind(server.upstreams, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        valkeyUpstream *upstream = listNodeValue(ln);
+        if (upstream == NULL || upstream->host == NULL) continue;
+        if (upstreamEndpointIsSelf(upstream->host, upstream->port)) continue;
+        content = sdscatfmt(content, "%s|%i\n", upstream->host, upstream->port);
+    }
+    mmWriteStateFile(state_file, content);
+    sdsfree(content);
 }
 
 static int loadConfiguredUpstreamsState(void) {
@@ -891,6 +884,10 @@ static valkeyUpstreamRuntime *ensureUpstreamRuntimeEntry(const char *host, int p
     runtime->mm_wall_next = 0;
     memset(runtime->mm_wall_time, 0, sizeof(runtime->mm_wall_time));
     runtime->mm_links_peer_known = 0;
+    runtime->mm_mesh_unsupported = 0;
+    runtime->mm_mesh_peer_known = 0;
+    runtime->mm_mesh_peer_digest = 0;
+    runtime->mm_mesh_sent_changes = 0;
     runtime->mm_clock_sent = 0;
     runtime->repair_pending = 0;
     runtime->repair_requested_at = 0;
@@ -1102,6 +1099,9 @@ static void upstreamRuntimeRequestPeerFullResync(valkeyUpstreamRuntime *runtime)
 
 static void mmDivergenceRepairRequest(valkeyUpstreamRuntime *runtime);
 static void mmLinkStateReply(valkeyUpstreamRuntime *runtime, sds value);
+static void mmMeshReply(valkeyUpstreamRuntime *runtime, const char *p, size_t len);
+static void mmMeshLoad(void);
+static void mmMeshUpstreamOrigin(valkeyUpstreamRuntime *runtime);
 
 /* +MMWALLCLOCK <t0> <t1>: the reply to REPLCONF mm-wallclock <t0>, sent at t0, with the wall clock t1 of the upstream.
  * As NTP: the offset is t1 minus the middle of the round trip, with an error of at most half the round trip time.
@@ -1165,6 +1165,7 @@ static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
                         if (runtime->mm_cluster) mmClusterPeerOrigin(runtime, id);
                         sdsfree(runtime->peer_origin_id);
                         runtime->peer_origin_id = id;
+                        mmMeshUpstreamOrigin(runtime);
                     } else {
                         sdsfree(id);
                     }
@@ -1174,6 +1175,8 @@ static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
                     mmDivergenceRepairRequest(runtime);
                 } else if (line_len > 13 && !strncmp(runtime->replybuf, "+MMWALLCLOCK ", 13)) {
                     mmWallclockReply(runtime, runtime->replybuf + 13, line_len - 13);
+                } else if (line_len > 8 && !strncmp(runtime->replybuf, "+MMMESH ", 8)) {
+                    mmMeshReply(runtime, runtime->replybuf + 8, line_len - 8);
                 } else if (line_len > 9 && !strncmp(runtime->replybuf, "+MMLINKS ", 9)) {
                     sds value = sdsnewlen(runtime->replybuf + 9, line_len - 9);
                     mmLinkStateReply(runtime, value);
@@ -1220,6 +1223,11 @@ static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
                         serverLog(LL_NOTICE, "Upstream %s:%d does not support REPLCONF mm-waiting. Its convergence check does not know the frames of this node that wait for a map.",
                                   runtime->host ? runtime->host : "?", runtime->port);
                     runtime->mm_waiting_unsupported = 1;
+                } else if (strstr(line, "mm-mesh")) {
+                    if (!runtime->mm_mesh_unsupported)
+                        serverLog(LL_NOTICE, "Upstream %s:%d does not support REPLCONF mm-mesh. It is not in the automatic mesh.",
+                                  runtime->host ? runtime->host : "?", runtime->port);
+                    runtime->mm_mesh_unsupported = 1;
                 } else if (strstr(line, "mm-links")) {
                     if (!runtime->mm_links_unsupported)
                         serverLog(LL_NOTICE, "Upstream %s:%d does not support REPLCONF mm-links. Relays use flooding while it is a member.",
@@ -1342,6 +1350,10 @@ static void connectConfiguredUpstreamForwardLink(connection *conn) {
     runtime->mm_wall_next = 0;
     memset(runtime->mm_wall_time, 0, sizeof(runtime->mm_wall_time));
     runtime->mm_links_peer_known = 0;
+    runtime->mm_mesh_unsupported = 0;
+    runtime->mm_mesh_peer_known = 0;
+    runtime->mm_mesh_peer_digest = 0;
+    runtime->mm_mesh_sent_changes = 0;
     if (runtime->mm_cluster && runtime->peer_origin_id) {
         sdsfree(runtime->mm_prev_origin_id);
         runtime->mm_prev_origin_id = runtime->peer_origin_id;
@@ -1479,6 +1491,7 @@ static int addConfiguredUpstreamEndpoint(const char *host, int port) {
     valkeyUpstream *upstream = zmalloc(sizeof(*upstream));
     upstream->host = sdsnew(host);
     upstream->port = port;
+    upstream->mesh_explicit = 0;
     listAddNodeTail(server.upstreams, upstream);
     syncUpstreamRuntimeWithConfigured();
     persistConfiguredUpstreamsState();
@@ -2024,6 +2037,7 @@ void replicationInitOrigin(void) {
     server.rreplay_boot_seq = server.rreplay_seq + 1;
     mmCoverEnsureToken();
     if (server.active_replica && server.multi_master) serverLog(LL_NOTICE, "Multi-master origin ID: %s", server.mm_origin_id);
+    if (server.multi_master && !server.cluster_enabled) mmMeshLoad();
 }
 
 /* A replica announced the origin ID of this node: two nodes have one ID (for example, a copy of an RDB file).
@@ -2178,6 +2192,7 @@ typedef struct mmOriginProgress {
     uint64_t differ_applied;
     int repair_asked;
     unsigned long long links_reply_changes;
+    unsigned long long mesh_reply_changes;
     unsigned long long boot;
     uint64_t cover;
     uint64_t max_clock;
@@ -3050,6 +3065,577 @@ static void mmLinkStateReply(valkeyUpstreamRuntime *runtime, sds value) {
     }
     runtime->mm_links_peer_digest = digest;
     runtime->mm_links_peer_known = 1;
+}
+
+/* Automatic mesh (spec 019). With multi-master-auto-mesh yes, each node keeps a table of the members of the mesh, one
+ * entry for each origin ID, and exchanges it on the forward links (REPLCONF mm-mesh, reply +MMMESH).
+ * Merge (last writer wins): the higher clock wins, with the same clock "removed" wins.
+ * An entry that a node only sees has clock 1. An explicit action (ADD, REMOVE, REPLICAOF NO ONE) has a clock in ms. */
+typedef struct mmMeshEntry {
+    sds host;
+    int port;
+    uint64_t clock;
+    int removed;
+} mmMeshEntry;
+
+#define MM_MESH_MAX_ENTRIES 4096
+
+static dict *mm_mesh = NULL;
+static uint64_t mm_mesh_digest = 0;
+static unsigned long long mm_mesh_changes = 0;
+
+static valkeyUpstreamRuntime *mmMeshRuntimeByEndpoint(const char *host, int port) {
+    listNode *ln = findUpstreamRuntimeNode(host, port);
+    return ln ? listNodeValue(ln) : NULL;
+}
+
+static void mmMeshEntryFree(void *entry) {
+    dictEntry *de = entry;
+    mmMeshEntry *e = dictGetVal(de);
+    sdsfree(dictGetKey(de));
+    sdsfree(e->host);
+    zfree(e);
+    zfree(de);
+}
+
+static dictType mmMeshDictType = {
+    .entryGetKey = dictEntryGetKey,
+    .hashFunction = dictSdsCaseHash,
+    .keyCompare = dictSdsKeyCaseCompare,
+    .entryDestructor = mmMeshEntryFree,
+};
+
+static int mmMeshEnabled(void) {
+    return server.active_replica && server.multi_master && server.mm_auto_mesh && !server.cluster_enabled;
+}
+
+static mmMeshEntry *mmMeshGet(const char *origin) {
+    if (mm_mesh == NULL || origin == NULL) return NULL;
+    sds key = sdsnew(origin);
+    dictEntry *de = dictFind(mm_mesh, key);
+    sdsfree(key);
+    return de ? dictGetVal(de) : NULL;
+}
+
+static uint64_t mmMeshHash(const char *origin, const mmMeshEntry *e) {
+    sds buf = sdscatfmt(sdsnew(origin), ":%U:%s", (unsigned long long)e->clock, e->removed ? "r" : "m");
+    sdstolower(buf);
+    uint64_t h = siphash((const uint8_t *)buf, sdslen(buf), mm_digest_seed);
+    sdsfree(buf);
+    return h;
+}
+
+/* File mm-mesh.local: one line for each entry, "<origin> <clock> <m|r> <port> <host|-> [self]". */
+static void mmMeshSave(void) {
+    sds content = sdsempty();
+    dictIterator *di = dictGetIterator(mm_mesh);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        mmMeshEntry *e = dictGetVal(de);
+        content = sdscatfmt(content, "%s %U %s %i %s%s\n", (char *)dictGetKey(de), (unsigned long long)e->clock,
+                            e->removed ? "r" : "m", e->port, e->host ? e->host : "-",
+                            strcasecmp(dictGetKey(de), server.mm_origin_id) ? "" : " self");
+    }
+    dictReleaseIterator(di);
+    mmWriteStateFile(MM_MESH_STATE_FILENAME, content);
+    sdsfree(content);
+}
+
+/* A member at the address of a removed entry of another origin, with an older clock, is removed too: a node that lost
+ * its origin ID (no RDB) does not come back by itself. A new node at that address joins with an explicit clock. */
+static void mmMeshAddressTombstones(void) {
+    dictIterator *di = dictGetIterator(mm_mesh);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        mmMeshEntry *e = dictGetVal(de);
+        if (e->removed || e->host == NULL) continue;
+        dictIterator *dj = dictGetIterator(mm_mesh);
+        dictEntry *dr;
+        while ((dr = dictNext(dj)) != NULL) {
+            mmMeshEntry *r = dictGetVal(dr);
+            if (r->removed && r->host && r->clock > e->clock && r->port == e->port && !strcasecmp(r->host, e->host)) {
+                e->clock = r->clock;
+                e->removed = 1;
+                break;
+            }
+        }
+        dictReleaseIterator(dj);
+    }
+    dictReleaseIterator(di);
+}
+
+static void mmMeshChanged(void) {
+    mmMeshAddressTombstones();
+    uint64_t digest = 0;
+    dictIterator *di = dictGetIterator(mm_mesh);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) digest ^= mmMeshHash(dictGetKey(de), dictGetVal(de));
+    dictReleaseIterator(di);
+    mm_mesh_digest = digest;
+    mm_mesh_changes++;
+    mmMeshSave();
+}
+
+/* With direct (the entry of the node that sent the table), the address changes also if the entry does not win.
+ * The own entry has no address. Return 1 on a change. */
+static int mmMeshMerge(const char *origin, const char *host, int port, uint64_t clock, int removed, int direct) {
+    if (mm_mesh == NULL) mm_mesh = dictCreate(&mmMeshDictType);
+    if (!strcasecmp(origin, server.mm_origin_id)) host = NULL;
+    mmMeshEntry *e = mmMeshGet(origin);
+    if (e == NULL) {
+        e = zcalloc(sizeof(*e));
+        e->clock = clock;
+        e->removed = removed;
+        if (host) {
+            e->host = sdsnew(host);
+            e->port = port;
+        }
+        dictAdd(mm_mesh, sdsnew(origin), e);
+        return 1;
+    }
+    int wins = clock > e->clock || (clock == e->clock && removed && !e->removed);
+    int changed = 0;
+    if (wins) {
+        e->clock = clock;
+        e->removed = removed;
+        changed = 1;
+    }
+    if (host && (wins || direct) && (e->host == NULL || strcasecmp(e->host, host) || e->port != port)) {
+        sdsfree(e->host);
+        e->host = sdsnew(host);
+        e->port = port;
+        changed = 1;
+    }
+    return changed;
+}
+
+static void mmMeshExplicit(const char *origin, const char *host, int port, int removed) {
+    mmMeshEntry *e = mmMeshGet(origin);
+    uint64_t clock = (uint64_t)mstime();
+    if (e && e->clock >= clock) clock = e->clock + 1;
+    mmMeshMerge(origin, host, port, clock, removed, 0);
+    mmMeshChanged();
+}
+
+static void mmMeshSee(const char *origin, const char *host, int port) {
+    if (mmMeshMerge(origin, host, port, 1, 0, 0)) mmMeshChanged();
+}
+
+static void mmMeshOwnHost(connection *conn, char *buf, size_t buflen) {
+    if (server.replica_announce_ip && server.replica_announce_ip[0] != '\0') {
+        valkey_strlcpy(buf, server.replica_announce_ip, buflen);
+        return;
+    }
+    if (conn && connAddrSockName(conn, buf, buflen, NULL) != -1 && !addressIsWildcard(buf)) return;
+    valkey_strlcpy(buf, "-", buflen);
+}
+
+/* Entries "<origin>,<clock>,<m|r>,<port>,<host|->" joined with ";". The own entry has the address of this node on conn. */
+static sds mmMeshEncode(sds s, connection *conn) {
+    char own[NET_HOST_STR_LEN];
+    mmMeshOwnHost(conn, own, sizeof(own));
+    int first = 1;
+    dictIterator *di = dictGetIterator(mm_mesh);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        mmMeshEntry *e = dictGetVal(de);
+        const char *origin = dictGetKey(de);
+        int self = !strcasecmp(origin, server.mm_origin_id);
+        s = sdscatfmt(s, "%s%s,%U,%s,%i,%s", first ? "" : ";", origin, (unsigned long long)e->clock, e->removed ? "r" : "m",
+                      self ? upstreamForwardAdvertisedPort() : e->port, self ? own : (e->host ? e->host : "-"));
+        first = 0;
+    }
+    dictReleaseIterator(di);
+    return s;
+}
+
+static int mmMeshHostIsValid(sds host) {
+    if (sdslen(host) == 0 || sdslen(host) >= NET_HOST_STR_LEN) return 0;
+    for (size_t i = 0; i < sdslen(host); i++) {
+        if (isspace((unsigned char)host[i]) || host[i] == ',' || host[i] == ';') return 0;
+    }
+    return 1;
+}
+
+/* Parse "<digest>:<entries|->" and merge the entries. The entry of the sender gives its address (the peer address of
+ * conn if it has no address). Return -1 if the value is not valid: then no entry is merged. */
+static int mmMeshReceive(sds value, const char *sender, connection *conn, uint64_t *digest) {
+    char *colon = strchr(value, ':');
+    if (colon == NULL || colon - value != 16) return -1;
+    char *end;
+    errno = 0;
+    *digest = strtoull(value, &end, 16);
+    if (end != colon || errno) return -1;
+    if (!strcmp(colon + 1, "-")) return 0;
+    int count = 0;
+    sds *items = sdssplitlen(colon + 1, strlen(colon + 1), ";", 1, &count);
+    int ok = items != NULL && count > 0 && count <= MM_MESH_MAX_ENTRIES;
+    sds **fields = zcalloc(sizeof(sds *) * (count > 0 ? count : 1));
+    unsigned long long *clocks = zcalloc(sizeof(*clocks) * (count > 0 ? count : 1));
+    long *ports = zcalloc(sizeof(*ports) * (count > 0 ? count : 1));
+    for (int i = 0; ok && i < count; i++) {
+        int nf = 0;
+        fields[i] = sdssplitlen(items[i], sdslen(items[i]), ",", 1, &nf);
+        ok = fields[i] != NULL && nf == 5 && isValidReplicationUUID(fields[i][0]) &&
+             string2ull(fields[i][1], sdslen(fields[i][1]), &clocks[i]) && clocks[i] > 0 &&
+             (!strcmp(fields[i][2], "m") || !strcmp(fields[i][2], "r")) &&
+             string2l(fields[i][3], sdslen(fields[i][3]), &ports[i]) && ports[i] >= 0 && ports[i] <= 65535 &&
+             mmMeshHostIsValid(fields[i][4]);
+        if (fields[i] && nf != 5) {
+            sdsfreesplitres(fields[i], nf);
+            fields[i] = NULL;
+            ok = 0;
+        }
+    }
+    int changed = 0;
+    for (int i = 0; ok && i < count; i++) {
+        const char *origin = fields[i][0];
+        const char *host = strcmp(fields[i][4], "-") ? fields[i][4] : NULL;
+        int direct = sender && !strcasecmp(origin, sender);
+        char ip[NET_IP_STR_LEN];
+        if (direct && (host == NULL || addressIsWildcard(host)) && conn && connAddrPeerName(conn, ip, sizeof(ip), NULL) != -1)
+            host = ip;
+        if (host && addressIsWildcard(host)) host = NULL;
+        changed |= mmMeshMerge(origin, host, (int)ports[i], clocks[i], fields[i][2][0] == 'r', direct);
+    }
+    for (int i = 0; i < count; i++) {
+        if (fields[i]) sdsfreesplitres(fields[i], 5);
+    }
+    zfree(fields);
+    zfree(clocks);
+    zfree(ports);
+    if (items) sdsfreesplitres(items, count);
+    if (changed) mmMeshChanged();
+    return ok ? 0 : -1;
+}
+
+static void mmMeshOwn(void) {
+    if (mmMeshGet(server.mm_origin_id) == NULL) mmMeshSee(server.mm_origin_id, NULL, 0);
+}
+
+/* REPLCONF mm-mesh <digest>:<entries|-> on the forward link of a peer. Reply +MMMESH <digest>:<entries|->, with the
+ * entries if the table changed after the last reply to this peer or if the digests are different. */
+static sds mmMeshHeartbeat(client *c, sds value) {
+    if (!mmMeshEnabled()) return sdsnew("MMMESH -");
+    mmMeshOwn();
+    uint64_t peer_digest;
+    if (mmMeshReceive(value, c->repl_data->replica_uuid, c->conn, &peer_digest) != 0) return NULL;
+    mmOriginProgress *p = mmOriginProgressLookup(c->repl_data->replica_uuid, 1);
+    sds reply = sdscatprintf(sdsempty(), "MMMESH %016llx:", (unsigned long long)mm_mesh_digest);
+    if (p->mesh_reply_changes != mm_mesh_changes || peer_digest != mm_mesh_digest) {
+        reply = mmMeshEncode(reply, c->conn);
+        p->mesh_reply_changes = mm_mesh_changes;
+    } else {
+        reply = sdscatlen(reply, "-", 1);
+    }
+    return reply;
+}
+
+/* +MMMESH: "-" if the upstream has multi-master-auto-mesh no (then send the table only after a change). */
+static void mmMeshReply(valkeyUpstreamRuntime *runtime, const char *p, size_t len) {
+    if (!mmMeshEnabled()) return;
+    runtime->mm_mesh_peer_known = 1;
+    if (len == 1 && p[0] == '-') {
+        runtime->mm_mesh_peer_digest = mm_mesh_digest;
+        return;
+    }
+    sds value = sdsnewlen(p, len);
+    uint64_t digest;
+    if (mmMeshReceive(value, runtime->peer_origin_id, runtime->link_client ? runtime->link_client->conn : NULL, &digest) != 0) {
+        serverLog(LL_WARNING, "Invalid +MMMESH reply from upstream %s:%d", runtime->host ? runtime->host : "?", runtime->port);
+        runtime->mm_mesh_peer_known = 0;
+    } else {
+        runtime->mm_mesh_peer_digest = digest;
+    }
+    sdsfree(value);
+}
+
+static int mmAddUpstream(char *host, int port) {
+    if (addConfiguredUpstreamEndpoint(host, port) != C_OK) return C_ERR;
+    if (server.primary_host == NULL) replicationSetPrimary(host, port, 0, true);
+    return C_OK;
+}
+
+/* Remove a configured upstream. If it is the primary, the next upstream becomes the primary. */
+static int mmRemoveUpstream(const char *host, int port) {
+    int removing_current = server.primary_host && !strcasecmp(server.primary_host, host) && server.primary_port == port;
+    if (removeConfiguredUpstreamEndpoint(host, port) != C_OK) return C_ERR;
+    if (removing_current) {
+        if (listLength(server.upstreams) == 0) {
+            replicationUnsetPrimary();
+        } else {
+            valkeyUpstream *next = listNodeValue(listFirst(server.upstreams));
+            if (next && next->host) replicationSetPrimary(next->host, next->port, 0, true);
+        }
+    }
+    return C_OK;
+}
+
+static int mmMeshRuntimeHasAddress(valkeyUpstreamRuntime *r, mmMeshEntry *e) {
+    return e->host && r->host && !strcasecmp(r->host, e->host) && r->port == e->port;
+}
+
+/* An upstream without a known origin ID (its link never came up) at the address of a removed entry, with no member at
+ * that address. An upstream from MULTIMASTER ADD stays until it sends its origin ID. */
+static int mmMeshRemovedAddress(valkeyUpstreamRuntime *r) {
+    listNode *ln = findConfiguredUpstreamNode(r->host, r->port);
+    if (ln && ((valkeyUpstream *)listNodeValue(ln))->mesh_explicit) return 0;
+    int removed = 0;
+    dictIterator *di = dictGetIterator(mm_mesh);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        mmMeshEntry *e = dictGetVal(de);
+        if (!mmMeshRuntimeHasAddress(r, e)) continue;
+        if (!e->removed) {
+            removed = 0;
+            break;
+        }
+        removed = 1;
+    }
+    dictReleaseIterator(di);
+    return removed;
+}
+
+/* Remove an upstream of a removed entry, or a second upstream of one origin: keep the upstream with the address of the
+ * entry, else the first upstream. */
+static int mmMeshDropRuntime(valkeyUpstreamRuntime *r, mmMeshEntry *e) {
+    if (e->removed) return 1;
+    if (mmMeshRuntimeHasAddress(r, e)) return 0;
+    int before = 1, has_address = 0, earlier = 0;
+    listIter li;
+    listNode *ln;
+    listRewind(server.upstream_runtime, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        valkeyUpstreamRuntime *o = listNodeValue(ln);
+        if (o == r) {
+            before = 0;
+            continue;
+        }
+        if (o->host == NULL || o->peer_origin_id == NULL || strcasecmp(o->peer_origin_id, r->peer_origin_id)) continue;
+        if (mmMeshRuntimeHasAddress(o, e))
+            has_address = 1;
+        else if (before)
+            earlier = 1;
+    }
+    return has_address || earlier;
+}
+
+/* Make the upstreams match the table:
+ * - own entry removed: remove all upstreams (the node left the mesh)
+ * - remove the upstreams of removed entries (by origin ID, or by address before the origin ID is known), and the second
+ *   upstream of one origin (the one without the address of the entry)
+ * - add each member that has no upstream (same address, or same origin with a link that is up) */
+static void mmMeshApply(void) {
+    if (!mmMeshEnabled() || mm_mesh == NULL) return;
+    mmMeshEntry *own = mmMeshGet(server.mm_origin_id);
+    if (own && own->removed) {
+        if (listLength(server.upstreams) == 0 && server.primary_host == NULL) return;
+        serverLog(LL_WARNING, "This node is removed from the multi-master mesh: it removes its upstreams.");
+        if (server.primary_host) replicationUnsetPrimary();
+        clearConfiguredUpstreams();
+        return;
+    }
+    list *drop = listCreate();
+    listSetFreeMethod(drop, sdsfreeVoid);
+    listIter li;
+    listNode *ln;
+    listRewind(server.upstream_runtime, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        valkeyUpstreamRuntime *r = listNodeValue(ln);
+        if (r->host == NULL) continue;
+        if (r->peer_origin_id == NULL) {
+            if (mmMeshRemovedAddress(r)) {
+                serverLog(LL_NOTICE, "Multi-master mesh: remove upstream %s:%d (address of a node removed from the mesh).", r->host, r->port);
+                listAddNodeTail(drop, sdscatfmt(sdsempty(), "%i %s", r->port, r->host));
+            }
+            continue;
+        }
+        mmMeshEntry *e = mmMeshGet(r->peer_origin_id);
+        if (e == NULL) continue;
+        int remove = mmMeshDropRuntime(r, e);
+        if (remove) {
+            serverLog(LL_NOTICE, "Multi-master mesh: remove upstream %s:%d (origin %s, %s).", r->host, r->port, r->peer_origin_id,
+                      e->removed ? "removed from the mesh" : "second address of the node");
+            listAddNodeTail(drop, sdscatfmt(sdsempty(), "%i %s", r->port, r->host));
+        }
+    }
+    listRewind(drop, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        sds item = listNodeValue(ln);
+        char *sp = strchr(item, ' ');
+        mmRemoveUpstream(sp + 1, atoi(item));
+    }
+    listRelease(drop);
+    dictIterator *di = dictGetIterator(mm_mesh);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        mmMeshEntry *e = dictGetVal(de);
+        const char *origin = dictGetKey(de);
+        if (e->removed || e->host == NULL || !strcasecmp(origin, server.mm_origin_id)) continue;
+        int covered = findConfiguredUpstreamNode(e->host, e->port) != NULL;
+        listRewind(server.upstream_runtime, &li);
+        while (!covered && (ln = listNext(&li)) != NULL) {
+            valkeyUpstreamRuntime *r = listNodeValue(ln);
+            covered = r->peer_origin_id && !strcasecmp(r->peer_origin_id, origin) && upstreamRuntimeLinkIsUp(r);
+        }
+        if (covered || upstreamEndpointIsSelf(e->host, e->port)) continue;
+        serverLog(LL_NOTICE, "Multi-master mesh: add upstream %s:%d (origin %s).", e->host, e->port, origin);
+        mmAddUpstream(e->host, e->port);
+    }
+    dictReleaseIterator(di);
+}
+
+/* The upstream sent its origin ID. An upstream from MULTIMASTER ADD makes its entry a member with an explicit clock
+ * (the node joins again). */
+static void mmMeshUpstreamOrigin(valkeyUpstreamRuntime *runtime) {
+    if (!mmMeshEnabled() || runtime->host == NULL || runtime->peer_origin_id == NULL) return;
+    mmMeshOwn();
+    listNode *ln = findConfiguredUpstreamNode(runtime->host, runtime->port);
+    valkeyUpstream *u = ln ? listNodeValue(ln) : NULL;
+    mmMeshEntry *e = mmMeshGet(runtime->peer_origin_id);
+    if (u && u->mesh_explicit) {
+        u->mesh_explicit = 0;
+        if (e == NULL || e->removed) {
+            serverLog(LL_NOTICE, "Multi-master mesh: upstream %s:%d (origin %s) joins the mesh.", runtime->host, runtime->port,
+                      runtime->peer_origin_id);
+            mmMeshExplicit(runtime->peer_origin_id, runtime->host, runtime->port, 0);
+            return;
+        }
+    }
+    if (e == NULL) mmMeshSee(runtime->peer_origin_id, runtime->host, runtime->port);
+}
+
+/* MULTIMASTER ADD (or REPLICAOF ADD, REPLICAOF <host> <port>) of a client. The own entry gets an explicit clock: if this
+ * node left the mesh, it joins again. */
+static void mmMeshCommandAdd(const char *host, int port) {
+    if (!mmMeshEnabled()) return;
+    mmMeshExplicit(server.mm_origin_id, NULL, 0, 0);
+    listNode *ln = findConfiguredUpstreamNode(host, port);
+    if (ln == NULL) return;
+    ((valkeyUpstream *)listNodeValue(ln))->mesh_explicit = 1;
+    valkeyUpstreamRuntime *r = mmMeshRuntimeByEndpoint(host, port);
+    if (r && r->peer_origin_id) mmMeshUpstreamOrigin(r);
+}
+
+/* MULTIMASTER REMOVE of a client, before the upstream goes: the node leaves the mesh on all nodes. */
+static void mmMeshCommandRemove(const char *host, int port) {
+    if (!mmMeshEnabled() || mm_mesh == NULL) return;
+    valkeyUpstreamRuntime *r = mmMeshRuntimeByEndpoint(host, port);
+    sds origin = r && r->peer_origin_id ? sdsdup(r->peer_origin_id) : NULL;
+    if (origin == NULL) {
+        dictIterator *di = dictGetIterator(mm_mesh);
+        dictEntry *de;
+        while (origin == NULL && (de = dictNext(di)) != NULL) {
+            mmMeshEntry *e = dictGetVal(de);
+            if (e->host && !strcasecmp(e->host, host) && e->port == port) origin = sdsdup(dictGetKey(de));
+        }
+        dictReleaseIterator(di);
+    }
+    if (origin == NULL) {
+        serverLog(LL_NOTICE, "Multi-master mesh: the origin ID of %s:%d is not known. Only this node removes it.", host, port);
+        return;
+    }
+    serverLog(LL_NOTICE, "Multi-master mesh: %s:%d (origin %s) is removed from the mesh.", host, port, origin);
+    mmMeshExplicit(origin, host, port, 1);
+    sdsfree(origin);
+}
+
+/* REPLICAOF NO ONE of a client: this node leaves the mesh. The peers get the table on their forward links. */
+static void mmMeshCommandLeave(void) {
+    if (!mmMeshEnabled()) return;
+    mmMeshExplicit(server.mm_origin_id, NULL, 0, 1);
+}
+
+/* Load mm-mesh.local after the origin ID is known. If the own entry of the file is a member with another origin ID (no
+ * RDB and no multi-master-origin-id), the old origin ID is removed, and the new one gets the next clock (so the address
+ * rule does not remove it). */
+static void mmMeshLoad(void) {
+    FILE *fp = fopen(MM_MESH_STATE_FILENAME, "r");
+    if (fp == NULL) {
+        if (errno != ENOENT) serverLog(LL_WARNING, "Unable to open '%s' for reading: %s", MM_MESH_STATE_FILENAME, strerror(errno));
+        return;
+    }
+    if (mm_mesh) dictEmpty(mm_mesh, NULL);
+    char line[NET_HOST_STR_LEN + 128];
+    int loaded = 0;
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        int argc = 0;
+        sds *argv = sdssplitargs(line, &argc);
+        unsigned long long clock;
+        long port;
+        if (argv && (argc == 5 || (argc == 6 && !strcmp(argv[5], "self"))) && isValidReplicationUUID(argv[0]) &&
+            string2ull(argv[1], sdslen(argv[1]), &clock) && clock > 0 && (!strcmp(argv[2], "m") || !strcmp(argv[2], "r")) &&
+            string2l(argv[3], sdslen(argv[3]), &port) && port >= 0 && port <= 65535 && mmMeshHostIsValid(argv[4])) {
+            int removed = argv[2][0] == 'r';
+            mmMeshMerge(argv[0], strcmp(argv[4], "-") ? argv[4] : NULL, (int)port, clock, removed, 0);
+            if (argc == 6 && !removed && strcasecmp(argv[0], server.mm_origin_id)) {
+                serverLog(LL_NOTICE, "Multi-master mesh: origin ID %s of this node is replaced by %s.", argv[0], server.mm_origin_id);
+                mmMeshMerge(argv[0], NULL, 0, clock, 1, 0);
+                mmMeshMerge(server.mm_origin_id, NULL, 0, clock + 1, 0, 0);
+            }
+            loaded++;
+        }
+        if (argv) sdsfreesplitres(argv, argc);
+    }
+    fclose(fp);
+    if (loaded) {
+        mmMeshChanged();
+        serverLog(LL_NOTICE, "Loaded %d entries of the multi-master mesh from '%s'.", loaded, MM_MESH_STATE_FILENAME);
+    }
+}
+
+/* One time each second: see each upstream with a known origin, make the upstreams match the table (also after a link
+ * goes down), and send the table on each forward link. */
+static void mmMeshCron(void) {
+    if (!mmMeshEnabled()) return;
+    mmMeshOwn();
+    listIter li;
+    listNode *ln;
+    listRewind(server.upstream_runtime, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        valkeyUpstreamRuntime *r = listNodeValue(ln);
+        if (r->host && r->peer_origin_id && mmMeshGet(r->peer_origin_id) == NULL) mmMeshSee(r->peer_origin_id, r->host, r->port);
+    }
+    mmMeshApply();
+    listRewind(server.upstream_runtime, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        valkeyUpstreamRuntime *r = listNodeValue(ln);
+        if (r->mm_mesh_unsupported || r->link_client == NULL || !upstreamRuntimeLinkIsUp(r)) continue;
+        int full = r->mm_mesh_sent_changes != mm_mesh_changes || !r->mm_mesh_peer_known || r->mm_mesh_peer_digest != mm_mesh_digest;
+        sds v = sdscatprintf(sdsempty(), "%016llx:", (unsigned long long)mm_mesh_digest);
+        v = full ? mmMeshEncode(v, r->link_client->conn) : sdscatlen(v, "-", 1);
+        const char *argv[] = {"REPLCONF", "mm-mesh", v};
+        size_t lens[] = {8, 7, sdslen(v)};
+        queueUpstreamForwardCommand(r->link_client, 3, argv, lens);
+        if (full) r->mm_mesh_sent_changes = mm_mesh_changes;
+        sdsfree(v);
+    }
+}
+
+sds replicationMMMeshInfo(sds info) {
+    int members = 0, removed = 0, i = 0;
+    sds lines = sdsempty();
+    if (mm_mesh) {
+        dictIterator *di = dictGetIterator(mm_mesh);
+        dictEntry *de;
+        while ((de = dictNext(di)) != NULL) {
+            mmMeshEntry *e = dictGetVal(de);
+            const char *origin = dictGetKey(de);
+            if (e->removed)
+                removed++;
+            else
+                members++;
+            lines = sdscatfmt(lines, "mm_auto_mesh_%i:origin=%s,addr=%s:%i,state=%s,clock=%U,self=%i\r\n", i++, origin,
+                              e->host ? e->host : "-", e->port, e->removed ? "removed" : "member", (unsigned long long)e->clock,
+                              !strcasecmp(origin, server.mm_origin_id));
+        }
+        dictReleaseIterator(di);
+    }
+    info = sdscatfmt(info, "mm_auto_mesh:%i\r\nmm_auto_mesh_members:%i\r\nmm_auto_mesh_removed:%i\r\n", mmMeshEnabled(), members,
+                     removed);
+    info = sdscatsds(info, lines);
+    sdsfree(lines);
+    return info;
 }
 
 /* The upstreams (origin IDs, joined with ",") to which this node relays a frame of origin X on the tree of X.
@@ -13894,6 +14480,20 @@ void replconfCommand(client *c) {
             addReplyStatusLength(c, reply, sdslen(reply));
             sdsfree(reply);
             return;
+        } else if (!strcasecmp(objectGetVal(c->argv[j]), "mm-mesh")) {
+            if (!server.active_replica || !server.multi_master || !clientIsRReplayPeerLink(c) ||
+                c->repl_data->replica_uuid == NULL) {
+                addReplyError(c, "REPLCONF mm-mesh is valid only on a multi-master peer link");
+                return;
+            }
+            sds reply = mmMeshHeartbeat(c, objectGetVal(c->argv[j + 1]));
+            if (reply == NULL) {
+                addReplyError(c, "Invalid REPLCONF mm-mesh value");
+                return;
+            }
+            addReplyStatusLength(c, reply, sdslen(reply));
+            sdsfree(reply);
+            return;
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "mm-unlink")) {
             unsigned long long claim = 0;
             sds v = objectGetVal(c->argv[j + 1]);
@@ -18287,6 +18887,64 @@ void replicationHandlePrimaryDisconnection(void) {
     }
 }
 
+/* REPLICAOF ADD|REMOVE <host> <port> and MULTIMASTER ADD|REMOVE <host> <port>. */
+static void mmUpstreamCommand(client *c, const char *name) {
+    int add = !strcasecmp(objectGetVal(c->argv[1]), "add");
+    char *host = objectGetVal(c->argv[2]);
+    long port;
+    if (!server.multi_master) {
+        addReplyErrorFormat(c, "%s %s requires multi-master yes", name, add ? "ADD" : "REMOVE");
+        return;
+    }
+    if (add && c->flag.replica) {
+        addReplyError(c, "Command is not valid when client is a replica.");
+        return;
+    }
+    if (getRangeLongFromObjectOrReply(c, c->argv[3], 0, 65535, &port, "Invalid master port") != C_OK) return;
+    if (add) {
+        if (addConfiguredUpstreamEndpoint(host, port) != C_OK) {
+            addReplyError(c, "Failed to add upstream endpoint");
+            return;
+        }
+        if (server.primary_host == NULL) replicationSetPrimary(host, port, 0, true);
+        mmMeshCommandAdd(host, port);
+    } else {
+        if (findConfiguredUpstreamNode(host, port) == NULL) {
+            addReplyError(c, "No such configured upstream");
+            return;
+        }
+        mmMeshCommandRemove(host, port);
+        mmRemoveUpstream(host, port);
+    }
+    addReply(c, shared.ok);
+}
+
+void multimasterCommand(client *c) {
+    if (c->argc == 2 && !strcasecmp(objectGetVal(c->argv[1]), "help")) {
+        const char *help[] = {
+            "ADD <host> <port>",
+            "    Add an upstream (the same as REPLICAOF ADD). With multi-master-auto-mesh yes, the node joins the mesh of the upstream.",
+            "REMOVE <host> <port>",
+            "    Remove an upstream (the same as REPLICAOF REMOVE). With multi-master-auto-mesh yes, all nodes of the mesh remove it.",
+            NULL};
+        addReplyHelp(c, help);
+        return;
+    }
+    if (server.cluster_enabled) {
+        addReplyError(c, "MULTIMASTER not allowed in cluster mode.");
+        return;
+    }
+    if (server.failover_state != NO_FAILOVER) {
+        addReplyError(c, "MULTIMASTER not allowed while failing over.");
+        return;
+    }
+    if (c->argc != 4) {
+        addReplySubcommandSyntaxError(c);
+        return;
+    }
+    mmUpstreamCommand(c, "MULTIMASTER");
+}
+
 void replicaofCommand(client *c) {
     /* REPLICAOF is not allowed in cluster mode as replication is automatically
      * configured using the current address of the primary node. */
@@ -18300,51 +18958,8 @@ void replicaofCommand(client *c) {
         return;
     }
 
-    if (c->argc == 4 && !strcasecmp(objectGetVal(c->argv[1]), "add")) {
-        long port;
-        if (!server.multi_master) {
-            addReplyError(c, "REPLICAOF ADD requires multi-master yes");
-            return;
-        }
-        if (c->flag.replica) {
-            addReplyError(c, "Command is not valid when client is a replica.");
-            return;
-        }
-        if (getRangeLongFromObjectOrReply(c, c->argv[3], 0, 65535, &port, "Invalid master port") != C_OK) return;
-        if (addConfiguredUpstreamEndpoint(objectGetVal(c->argv[2]), port) != C_OK) {
-            addReplyError(c, "Failed to add upstream endpoint");
-            return;
-        }
-        if (server.primary_host == NULL) {
-            replicationSetPrimary(objectGetVal(c->argv[2]), port, 0, true);
-        }
-        addReply(c, shared.ok);
-        return;
-    } else if (c->argc == 4 && !strcasecmp(objectGetVal(c->argv[1]), "remove")) {
-        long port;
-        if (!server.multi_master) {
-            addReplyError(c, "REPLICAOF REMOVE requires multi-master yes");
-            return;
-        }
-        if (getRangeLongFromObjectOrReply(c, c->argv[3], 0, 65535, &port, "Invalid master port") != C_OK) return;
-
-        int removing_current =
-            server.primary_host && !strcasecmp(server.primary_host, objectGetVal(c->argv[2])) && server.primary_port == port;
-        if (removeConfiguredUpstreamEndpoint(objectGetVal(c->argv[2]), port) != C_OK) {
-            addReplyError(c, "No such configured upstream");
-            return;
-        }
-
-        if (removing_current) {
-            if (listLength(server.upstreams) == 0) {
-                replicationUnsetPrimary();
-            } else {
-                listNode *ln = listFirst(server.upstreams);
-                valkeyUpstream *next = listNodeValue(ln);
-                if (next && next->host) replicationSetPrimary(next->host, next->port, 0, true);
-            }
-        }
-        addReply(c, shared.ok);
+    if (c->argc == 4 && (!strcasecmp(objectGetVal(c->argv[1]), "add") || !strcasecmp(objectGetVal(c->argv[1]), "remove"))) {
+        mmUpstreamCommand(c, "REPLICAOF");
         return;
     } else if (c->argc != 3) {
         addReplyErrorObject(c, shared.syntaxerr);
@@ -18361,6 +18976,7 @@ void replicaofCommand(client *c) {
             sdsfree(client);
         }
         clearConfiguredUpstreams();
+        mmMeshCommandLeave();
     } else {
         long port;
 
@@ -18390,6 +19006,7 @@ void replicaofCommand(client *c) {
                 return;
             }
 
+            mmMeshCommandAdd(objectGetVal(c->argv[1]), port);
             if (server.primary_host == NULL) {
                 replicationSetPrimary(objectGetVal(c->argv[1]), port, 0, true);
             } else if (server.primary_host && !strcasecmp(server.primary_host, objectGetVal(c->argv[1])) &&
@@ -19134,6 +19751,7 @@ void replicationCron(void) {
     mmContentCron();
     mmRepairCron();
     upstreamRuntimeSendClockHeartbeats();
+    mmMeshCron();
     mmCoverSendStreamClaim();
 
     /* Non blocking connection timeout? */

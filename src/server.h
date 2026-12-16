@@ -1774,6 +1774,7 @@ typedef enum {
 typedef struct valkeyUpstream {
     sds host;
     int port;
+    int mesh_explicit; /* 1 after MULTIMASTER ADD, until the upstream sends its origin ID (automatic mesh). */
 } valkeyUpstream;
 
 struct mmPeerCluster;
@@ -1833,6 +1834,10 @@ typedef struct valkeyUpstreamRuntime {
     unsigned long long mm_links_sent_changes;    /* LSDB change count of the last records sent on this link. */
     uint64_t mm_links_peer_digest;               /* LSDB digest of the last +MMLINKS reply. */
     int mm_links_peer_known;                     /* 1 if mm_links_peer_digest is set on this link. */
+    int mm_mesh_unsupported;                     /* 1 if this upstream replied with an error to REPLCONF mm-mesh. Reset on each new link. */
+    int mm_mesh_peer_known;                      /* 1 if mm_mesh_peer_digest is set on this link. */
+    uint64_t mm_mesh_peer_digest;                /* Mesh table digest of the last +MMMESH reply. */
+    unsigned long long mm_mesh_sent_changes;     /* Mesh table change count of the last table sent on this link. */
     unsigned long long mm_clock_sent;            /* Total REPLCONF mm-clock heartbeats sent to this upstream. */
     int repair_pending;                          /* 1 after a sync request for lost frames, until this upstream is an online replica of this node. */
     time_t repair_requested_at;                  /* Time of the first sync request for lost frames. */
@@ -2497,6 +2502,7 @@ struct valkeyServer {
     unsigned long long mm_cluster_map_refreshes;                 /* Cluster mode: slot maps read from the peer clusters. */
     uint64_t **mvcc_slot_flush_clock;                            /* Cluster mode: for each DB, NULL or the flush clock of each slot. */
     int multi_master_no_forward;                                 /* If enabled, do not forward received replay frames. */
+    int mm_auto_mesh;                                            /* multi-master-auto-mesh: join and leave a full mesh automatically. */
     dict *rreplay_seen;                                          /* Recent replay frames for dedupe. Key: "<origin-uuid>:<replay-id>" */
     list *rreplay_seen_order;                                    /* FIFO order for replay dedupe eviction. Values are sds keys in rreplay_seen. */
     dict *mm_publish_seen;                                       /* Pub/Sub messages of other origins (MMPUBLISH). Key: origin ID, value: its window. */
@@ -4727,6 +4733,8 @@ void expiretimeCommand(client *c);
 void pexpiretimeCommand(client *c);
 void persistCommand(client *c);
 void replicaofCommand(client *c);
+void multimasterCommand(client *c);
+sds replicationMMMeshInfo(sds info);
 void roleCommand(client *c);
 void debugCommand(client *c);
 void msetCommand(client *c);

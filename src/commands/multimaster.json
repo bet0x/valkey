@@ -1,0 +1,12 @@
+{
+    "MULTIMASTER": {
+        "summary": "A container for multi-master upstream commands.",
+        "complexity": "Depends on subcommand.",
+        "group": "server",
+        "since": "255.255.255",
+        "arity": -2,
+        "acl_categories": [
+            "SLOW"
+        ]
+    }
+}
