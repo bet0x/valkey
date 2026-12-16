@@ -558,6 +558,8 @@ void debugCommand(client *c) {
             "    When set to 1, slot migrations will be prevented from performing the slot-level failover on the target node.",
             "MM-GC-PAUSE <0|1>",
             "    Multi-master: when set to 1, the old MVCC state (tombstones) is not removed. The progress clocks still move.",
+            "MM-OPS-GC <clock>",
+            "    Multi-master: remove the entries of the logs of partial writes that are older than the clock, as the GC does.",
             "MM-MAP-PAUSE <0|1>",
             "    Multi-master cluster mode: when set to 1, the slot maps of the peer clusters are not refreshed.",
             "MM-WALLCLOCK-REPLY-DELAY <microseconds>",
@@ -715,6 +717,15 @@ void debugCommand(client *c) {
         addReply(c, shared.ok);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "mm-gc-pause") && c->argc == 3) {
         server.debug_mm_gc_pause = (atoi(objectGetVal(c->argv[2])) != 0);
+        addReply(c, shared.ok);
+    } else if (!strcasecmp(objectGetVal(c->argv[1]), "mm-ops-gc") && c->argc == 3) {
+        long long cutoff;
+        if (getLongLongFromObjectOrReply(c, c->argv[2], &cutoff, NULL) != C_OK) return;
+        if (cutoff <= 0) {
+            addReplyError(c, "The clock must be more than 0");
+            return;
+        }
+        mmOpsGcAll((uint64_t)cutoff);
         addReply(c, shared.ok);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "mm-map-pause") && c->argc == 3) {
         server.debug_mm_map_pause = (atoi(objectGetVal(c->argv[2])) != 0);

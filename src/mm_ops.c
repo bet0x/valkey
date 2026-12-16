@@ -15,7 +15,12 @@
  * applies them again. An old full write of the key does the same. All nodes so get the value of the sequential run of
  * all writes in clock order. The GC removes the writes that are older than the cutoff of the tombstone GC.
  * Integer additions commute: a counter write (INCR, INCRBY, DECR, DECRBY, HINCRBY) that comes out of order is added to
- * the current value without undo and redo when all newer entries of the key are counter writes (mmoCommutes()). */
+ * the current value without undo and redo when all newer entries of the key are counter writes (mmoCommutes()).
+ * HyperLogLog writes (PFADD, HLLMERGE: the maximum of each register) commute in the same way with each other
+ * (mmoHllCommutes()). In a run of HyperLogLog entries only the first entry keeps the full value as its undo record; the
+ * value before another entry of the run is the value of the first entry with the writes of the run before it
+ * (mmoHllBefore()). After each HyperLogLog write the value gets its canonical form (hllCanonical()), so that the nodes
+ * have the same bytes in all orders. */
 
 #include "server.h"
 #include "mm_ops.h"
@@ -32,10 +37,12 @@
 #define MMO_EXPIRED (1 << 4)
 #define MMO_LOCAL_KEPT (1 << 5)
 #define MMO_DELTA (1 << 6)
+#define MMO_HLLRUN (1 << 7)
 #define MMO_PLAIN_MASK (MMO_CHANGED | MMO_EXISTED | MMO_DELTA | MMO_CREATED | MMO_EXPIRED)
 #define MMO_PLAIN (MMO_CHANGED | MMO_EXISTED | MMO_DELTA)
 
 #define MMO_ENC_VERSION 2
+#define MMO_ENC_VERSION_HLLRUN 3
 #define MMO_BLOCK 511
 #define MMO_SMALL_STRING 4096
 
@@ -44,6 +51,8 @@ int replicationMMOpIsFresh(int dbid, robj *keyobj, sds elem, uint64_t ts, const 
 robj **replicationMMFullKeyArgv(int dbid, robj *key, int *argcp);
 void replicationMMFold(int dbid, robj *key, uint64_t ts);
 int hllMergeObject(serverDb *db, robj *key, robj *hll);
+int hllApplyObject(robj *o, robj **ele, int n, robj *hll);
+sds hllCanonical(robj *o);
 
 typedef struct mmoUndoExt {
     uint64_t old_len;
@@ -108,6 +117,8 @@ typedef struct mmoKey {
     size_t n;
     uint64_t bar_ts;
     sds bar_tb;
+    uint64_t hbar_ts;
+    sds hbar_tb;
     uint64_t abs_sum;
 } mmoKey;
 
@@ -340,6 +351,9 @@ static void mmoKeyEmpty(mmoKey *k, int free_entries) {
     sdsfree(k->bar_tb);
     k->bar_tb = NULL;
     k->bar_ts = 0;
+    sdsfree(k->hbar_tb);
+    k->hbar_tb = NULL;
+    k->hbar_ts = 0;
     k->abs_sum = 0;
 }
 
@@ -438,6 +452,17 @@ static int mmoPlain(const mmoEntry *en) {
     return en->additive && (en->flags & MMO_PLAIN_MASK) == MMO_PLAIN;
 }
 
+static int mmoIsHll(const mmoEntry *en) {
+    return en->kind == MMO_STRING && (en->cmd == MMO_CMD_PFADD || en->cmd == MMO_CMD_HLLMERGE);
+}
+
+/* Return 1 if en is an entry of a run of HyperLogLog writes: a HyperLogLog write on a string that existed, which did
+ * not expire the key, with the full value before it (the first entry of the run) or after another such entry. */
+static int mmoPlainHll(const mmoEntry *en) {
+    if (!mmoIsHll(en) || !(en->flags & MMO_EXISTED) || (en->flags & (MMO_CREATED | MMO_EXPIRED | MMO_DELTA))) return 0;
+    return (en->flags & MMO_HLLRUN) ? en->bytes == NULL : ((en->flags & MMO_FULL) && en->bytes);
+}
+
 static uint64_t mmoAbs(long long v) {
     return v < 0 ? (uint64_t)0 - (uint64_t)v : (uint64_t)v;
 }
@@ -501,19 +526,27 @@ static void mmoDelBlock(mmoKey *k, size_t at) {
     k->nb--;
 }
 
-/* Find again the newest entry that is not a plain counter write: the barrier of mmoCommutes(). */
+/* Find again the newest entry that is not a plain counter write (the barrier of mmoCommutes()) and the newest entry
+ * that is not an entry of a run of HyperLogLog writes (the barrier of mmoHllCommutes()). */
 static void mmoFindBarrier(mmoKey *k) {
     sdsfree(k->bar_tb);
     k->bar_tb = NULL;
     k->bar_ts = 0;
-    for (size_t j = k->nb; j > 0; j--) {
+    sdsfree(k->hbar_tb);
+    k->hbar_tb = NULL;
+    k->hbar_ts = 0;
+    for (size_t j = k->nb; j > 0 && (k->bar_tb == NULL || k->hbar_tb == NULL); j--) {
         mmoBlock *b = k->b[j - 1];
-        for (size_t i = b->n; i > 0; i--) {
+        for (size_t i = b->n; i > 0 && (k->bar_tb == NULL || k->hbar_tb == NULL); i--) {
             mmoEntry *en = b->e[i - 1];
-            if (mmoPlain(en)) continue;
-            k->bar_ts = en->ts;
-            k->bar_tb = sdsdup(en->tb);
-            return;
+            if (k->bar_tb == NULL && !mmoPlain(en)) {
+                k->bar_ts = en->ts;
+                k->bar_tb = sdsdup(en->tb);
+            }
+            if (k->hbar_tb == NULL && !mmoPlainHll(en)) {
+                k->hbar_ts = en->ts;
+                k->hbar_tb = sdsdup(en->tb);
+            }
         }
     }
 }
@@ -526,14 +559,22 @@ static void mmoAccountAdd(mmoKey *k, mmoEntry *en) {
         k->bar_ts = en->ts;
         k->bar_tb = sdsdup(en->tb);
     }
+    if (!mmoPlainHll(en) && (k->hbar_tb == NULL || mmoClockCmp(en->ts, en->tb, k->hbar_ts, k->hbar_tb) > 0)) {
+        sdsfree(k->hbar_tb);
+        k->hbar_ts = en->ts;
+        k->hbar_tb = sdsdup(en->tb);
+    }
 }
 
 static int mmoAccountRemove(mmoKey *k, mmoEntry *en) {
+    int bar = 0;
     if (mmoPlain(en)) {
         if (k->abs_sum != UINT64_MAX) k->abs_sum -= mmoAbs(en->delta);
-        return 0;
+    } else {
+        bar = k->bar_tb && mmoClockCmp(en->ts, en->tb, k->bar_ts, k->bar_tb) == 0;
     }
-    return k->bar_tb && mmoClockCmp(en->ts, en->tb, k->bar_ts, k->bar_tb) == 0;
+    if (!mmoPlainHll(en)) bar |= k->hbar_tb && mmoClockCmp(en->ts, en->tb, k->hbar_ts, k->hbar_tb) == 0;
+    return bar;
 }
 
 static void mmoInsertAt(mmoKey *k, size_t pos, mmoEntry *en) {
@@ -602,6 +643,44 @@ static void mmoInsertSorted(mmoKey *k, mmoEntry *en) {
     mmoInsertAt(k, mmoUpper(k, en->ts, en->tb), en);
 }
 
+/* The value before the entry at index end of the log of k, when the entry before it is an entry of a run of
+ * HyperLogLog writes: the full value of the first entry of the run, with the writes of the run before end applied to
+ * it, in its canonical form if a write changed it. The writes commute, so their order does not change the registers.
+ * Return NULL if the run has no first entry. */
+static sds mmoHllBefore(mmoKey *k, size_t end) {
+    size_t r = end;
+    while (r > 0 && (mmoAt(k, r - 1)->flags & MMO_HLLRUN)) r--;
+    if (r == 0 || !mmoPlainHll(mmoAt(k, r - 1))) return NULL;
+    robj *v = createObject(OBJ_STRING, sdsdup(mmoAt(k, r - 1)->bytes));
+    int changed = 0;
+    for (size_t i = r - 1; i < end; i++) {
+        mmoEntry *en = mmoAt(k, i);
+        int argc;
+        robj **argv = mmoEntryCmdArgv(k->key, en, &argc);
+        if (en->cmd == MMO_CMD_HLLMERGE)
+            changed |= hllApplyObject(v, NULL, 0, argc == 3 ? argv[2] : NULL) == 1;
+        else
+            changed |= hllApplyObject(v, argv + 2, argc - 2, NULL) == 1;
+        mmoFreeArgv(argv, argc);
+    }
+    sds out = changed ? hllCanonical(v) : NULL;
+    if (out == NULL) out = sdsdup(objectGetVal(v));
+    decrRefCount(v);
+    return out;
+}
+
+/* Before the GC removes the entries before pos: if the entry at pos is an entry of a run of HyperLogLog writes without
+ * its own undo record, it becomes the first entry of its run and gets the full value before it. */
+static void mmoHllDetach(mmoKey *k, size_t pos) {
+    if (pos == 0 || pos >= k->n) return;
+    mmoEntry *en = mmoAt(k, pos);
+    if (!(en->flags & MMO_HLLRUN)) return;
+    sds v = mmoHllBefore(k, pos);
+    if (v == NULL) return;
+    en->flags = (en->flags & ~MMO_HLLRUN) | MMO_FULL;
+    en->bytes = v;
+}
+
 static void mmoRemoveAt(mmoKey *k, size_t pos) {
     size_t j, off;
     mmoLocate(k, pos, &j, &off);
@@ -625,6 +704,7 @@ static void mmoFreeAt(mmoKey *k, size_t pos) {
 /* Free and remove the first cnt entries (the GC). The barrier can stay at a removed entry: no frame that is older than
  * the GC cutoff comes. */
 static void mmoDropPrefix(mmoKey *k, size_t cnt) {
+    mmoHllDetach(k, cnt);
     while (cnt && k->nb) {
         mmoBlock *b = k->b[0];
         size_t take = cnt < b->n ? cnt : b->n;
@@ -801,8 +881,9 @@ static int mmoBitfieldSpan(robj **in, int inc, uint64_t *lo, uint64_t *hi) {
 
 /* Keep in en the undo record of a string write: the bytes of the range that the write changes and the old length,
  * or the full value (INCRBYFLOAT, HyperLogLog, a command that is not valid). The undo of a counter write subtracts
- * its delta (MMO_DELTA). */
-static void mmoCaptureString(serverDb *db, robj *key, mmoEntry *en, robj **argv, int argc) {
+ * its delta (MMO_DELTA). A HyperLogLog write after an entry of a run of HyperLogLog writes (prev, the entry before en in
+ * the log) keeps no value (MMO_HLLRUN, mmoHllBefore()). */
+static void mmoCaptureString(serverDb *db, robj *key, mmoEntry *en, robj **argv, int argc, mmoEntry *prev) {
     robj *o = dbFind(db, objectGetVal(key));
     if (o == NULL) {
         en->flags |= MMO_CREATED;
@@ -812,6 +893,10 @@ static void mmoCaptureString(serverDb *db, robj *key, mmoEntry *en, robj **argv,
     en->flags |= MMO_EXISTED;
     if (en->additive) {
         en->flags |= MMO_DELTA;
+        return;
+    }
+    if (mmoIsHll(en) && prev && mmoPlainHll(prev)) {
+        en->flags |= MMO_HLLRUN;
         return;
     }
     robj *dec = getDecodedObject(o);
@@ -928,6 +1013,36 @@ static int mmoCallArgs(int dbid, robj **argv, int argc) {
     return r;
 }
 
+/* Give the HyperLogLog value of key its canonical form (hllCanonical()). */
+static void mmoHllCanon(serverDb *db, robj *key) {
+    robj *o = dbFind(db, objectGetVal(key));
+    if (o == NULL || o->type != OBJ_STRING) return;
+    sds c = hllCanonical(o);
+    if (c == NULL) return;
+    robj *v = createObject(OBJ_STRING, c);
+    mmo.applying++;
+    setKey(NULL, db, key, &v, SETKEY_KEEPTTL | SETKEY_ALREADY_EXIST | SETKEY_NO_SIGNAL);
+    mmo.applying--;
+}
+
+/* Run the write of an entry (argv: the inner command). Return 1 if it changed the data set. */
+static int mmoExec(mmoKey *k, mmoEntry *en, robj **argv, int argc) {
+    serverDb *db = createDatabaseIfNeeded(k->dbid);
+    int changed;
+    if (en->cmd != MMO_CMD_HLLMERGE) {
+        changed = mmoCall(k->dbid, argv, argc);
+    } else {
+        changed = argc == 3 && hllMergeObject(db, k->key, argv[2]) == 1;
+        if (changed) {
+            signalModifiedKey(NULL, db, k->key);
+            notifyKeyspaceEvent(NOTIFY_STRING, "pfadd", k->key, k->dbid);
+            server.dirty++;
+        }
+    }
+    if (changed && mmoIsHll(en)) mmoHllCanon(db, k->key);
+    return changed;
+}
+
 /* Apply the write of an entry and keep its undo record. A key with a TTL that is before the time of the entry is
  * expired first: the entry keeps the dump of the key, so that its undo can restore the key. */
 static void mmoRun(mmoKey *k, mmoEntry *en) {
@@ -950,27 +1065,49 @@ static void mmoRun(mmoKey *k, mmoEntry *en) {
     int argc;
     robj **argv = mmoEntryCmdArgv(k->key, en, &argc);
     if (en->kind == MMO_STRING)
-        mmoCaptureString(db, k->key, en, argv, argc);
+        mmoCaptureString(db, k->key, en, argv, argc, k->n ? mmoAt(k, k->n - 1) : NULL);
     else
         mmoCaptureElement(db, k->key, en);
-    int changed;
-    if (en->cmd == MMO_CMD_HLLMERGE) {
-        changed = hllMergeObject(db, k->key, argv[2]) == 1;
-        if (changed) {
-            signalModifiedKey(NULL, db, k->key);
-            notifyKeyspaceEvent(NOTIFY_STRING, "pfadd", k->key, k->dbid);
-            server.dirty++;
-        }
-    } else {
-        changed = mmoCall(k->dbid, argv, argc);
-    }
+    int changed = mmoExec(k, en, argv, argc);
     mmoFreeArgv(argv, argc);
     if (changed) {
         en->flags |= MMO_CHANGED;
-    } else {
+    } else if (!mmoPlainHll(en)) {
         sdsfree(en->bytes);
         en->bytes = NULL;
     }
+    mmoEnd(&ctx);
+}
+
+/* Return 1 if a HyperLogLog write that is older than the end of the log gives the result of the clock order when it is
+ * applied to the current value: all newer entries of the key are entries of a run of HyperLogLog writes (they are newer
+ * than the barrier k->hbar). These entries found the key as a string, and did not expire it. */
+static int mmoHllCommutes(mmoKey *k, mmoEntry *x) {
+    if (!mmoIsHll(x) || k->n == 0) return 0;
+    return k->hbar_tb == NULL || mmoClockCmp(x->ts, x->tb, k->hbar_ts, k->hbar_tb) > 0;
+}
+
+/* Apply a HyperLogLog write that mmoHllCommutes() accepts, at index pos of the log (pos < k->n). After an entry of a
+ * run it keeps no value. Else it is the new first entry of the run: it takes the full value of the old first entry,
+ * which is also the value before it. */
+static void mmoRunHllAt(mmoKey *k, mmoEntry *x, size_t pos) {
+    mmoCtx ctx;
+    mmoEntryClearUndo(x);
+    mmoBegin(&ctx, x->ts);
+    x->flags |= MMO_EXISTED;
+    mmoEntry *prev = pos ? mmoAt(k, pos - 1) : NULL, *next = mmoAt(k, pos);
+    if (prev && mmoPlainHll(prev)) {
+        x->flags |= MMO_HLLRUN;
+    } else {
+        x->flags |= MMO_FULL;
+        x->bytes = next->bytes;
+        next->bytes = NULL;
+        next->flags = (next->flags & ~MMO_FULL) | MMO_HLLRUN;
+    }
+    int argc;
+    robj **argv = mmoEntryCmdArgv(k->key, x, &argc);
+    if (mmoExec(k, x, argv, argc)) x->flags |= MMO_CHANGED;
+    mmoFreeArgv(argv, argc);
     mmoEnd(&ctx);
 }
 
@@ -1044,12 +1181,20 @@ static void mmoUndoElement(int dbid, robj *key, mmoEntry *en) {
     }
 }
 
+/* Return 1 if the undo of en sets the value of its target: an entry that changed it, or the first entry of a run of
+ * HyperLogLog writes (its full value is the value before the run). An entry of a run without a value does not undo:
+ * mmoUndoTail() sets the value before the oldest undone entry (mmoHllBefore()). */
+static int mmoUndoesValue(const mmoEntry *en) {
+    if (en->flags & MMO_HLLRUN) return 0;
+    return (en->flags & MMO_CHANGED) || mmoPlainHll(en);
+}
+
 /* Undo the write of an entry: the target gets back the value that it had before the write. */
 static void mmoUndo(mmoKey *k, mmoEntry *en) {
     mmoCtx ctx;
     serverDb *db = createDatabaseIfNeeded(k->dbid);
     mmoBegin(&ctx, en->ts);
-    if (en->flags & MMO_CHANGED) {
+    if (mmoUndoesValue(en)) {
         if (en->kind == MMO_STRING) {
             mmoUndoString(db, k->key, en);
             signalModifiedKey(NULL, db, k->key);
@@ -1154,7 +1299,10 @@ static void mmoEncodeEntry(sds *s, robj *key, const mmoEntry *en) {
 
 static sds mmoEncodeEntries(robj *key, mmoEntry **e, size_t n) {
     sds s = sdsempty();
-    mmoPutU8(&s, MMO_ENC_VERSION);
+    int version = MMO_ENC_VERSION;
+    for (size_t i = 0; i < n && version == MMO_ENC_VERSION; i++)
+        if (e[i]->flags & MMO_HLLRUN) version = MMO_ENC_VERSION_HLLRUN;
+    mmoPutU8(&s, version);
     mmoPutU32(&s, (uint32_t)n);
     for (size_t i = 0; i < n; i++) mmoEncodeEntry(&s, key, e[i]);
     return s;
@@ -1230,7 +1378,8 @@ static mmoEntry *mmoDecodeEntry(mmoReader *r) {
     zfree(argv);
     int valid = r->ok && kind == en->kind && (kind == MMO_STRING ? en->elem == NULL : (en->elem && elem && sdscmp(en->elem, elem) == 0));
     if ((en->flags & MMO_EXPIRED) && mmoDump(en) == NULL) valid = 0;
-    if ((en->flags & MMO_CHANGED) && (en->flags & MMO_EXISTED) && !(en->flags & MMO_DELTA) && en->bytes == NULL) valid = 0;
+    if ((en->flags & MMO_CHANGED) && (en->flags & MMO_EXISTED) && !(en->flags & (MMO_DELTA | MMO_HLLRUN)) && en->bytes == NULL) valid = 0;
+    if ((en->flags & MMO_HLLRUN) && !mmoPlainHll(en)) valid = 0;
     if ((en->flags & MMO_DELTA) && (!en->additive || !(en->flags & MMO_EXISTED))) valid = 0;
     if (en->kind == MMO_STRING && en->bytes && !(en->flags & MMO_FULL) && mmoOff(en) + sdslen(en->bytes) > mmoOldLen(en)) valid = 0;
     if (en->kind == MMO_ZSET && en->bytes && sdslen(en->bytes) != sizeof(double)) valid = 0;
@@ -1243,18 +1392,35 @@ static mmoEntry *mmoDecodeEntry(mmoReader *r) {
     return en;
 }
 
-/* Decode a list of entries. Return the entries in clock order, or NULL with *n 0 if the buffer is not valid. */
-static mmoEntry **mmoDecodeEntries(const char *buf, size_t len, size_t *n) {
+/* Return 1 if each entry of a run of HyperLogLog writes without a value comes after another entry of a run. */
+static int mmoHllRunsValid(mmoEntry **e, size_t n) {
+    for (size_t i = 0; i < n; i++)
+        if ((e[i]->flags & MMO_HLLRUN) && (i == 0 || !mmoPlainHll(e[i - 1]))) return 0;
+    return 1;
+}
+
+static void mmoFreeEntries(mmoEntry **e, size_t n) {
+    for (size_t i = 0; i < n; i++) mmoEntryFree(e[i]);
+    zfree(e);
+}
+
+/* Decode a list of entries. A full log (full) must also have valid runs of HyperLogLog writes (mmoHllRunsValid()).
+ * Return the entries in clock order, or NULL with *n 0 if the buffer is not valid. */
+static mmoEntry **mmoDecodeEntries(const char *buf, size_t len, size_t *n, int full) {
     mmoReader r = {buf, buf + len, 1};
     *n = 0;
     uint64_t version = mmoGet(&r, 1);
-    if (version != 1 && version != MMO_ENC_VERSION) return NULL;
+    if (version != 1 && version != MMO_ENC_VERSION && version != MMO_ENC_VERSION_HLLRUN) return NULL;
     uint32_t count = (uint32_t)mmoGet(&r, 4);
     if (!r.ok || count > len) return NULL;
     mmoEntry **e = zmalloc(sizeof(mmoEntry *) * (count ? count : 1));
     size_t got = 0;
     for (uint32_t i = 0; i < count; i++) {
         mmoEntry *en = mmoDecodeEntry(&r);
+        if (en && (en->flags & MMO_HLLRUN) && version != MMO_ENC_VERSION_HLLRUN) {
+            mmoEntryFree(en);
+            en = NULL;
+        }
         if (en == NULL || (got && mmoEntryCmp(e[got - 1], en) >= 0)) {
             mmoEntryFree(en);
             for (size_t j = 0; j < got; j++) mmoEntryFree(e[j]);
@@ -1263,9 +1429,8 @@ static mmoEntry **mmoDecodeEntries(const char *buf, size_t len, size_t *n) {
         }
         e[got++] = en;
     }
-    if (r.p != r.end) {
-        for (size_t j = 0; j < got; j++) mmoEntryFree(e[j]);
-        zfree(e);
+    if (r.p != r.end || (full && !mmoHllRunsValid(e, got))) {
+        mmoFreeEntries(e, got);
         return NULL;
     }
     *n = got;
@@ -1428,6 +1593,23 @@ static int mmoTailIsLocal(mmoKey *k, size_t pos, int kind, uint64_t ts) {
     return when == -1 || when >= (long long)(newest / 1000);
 }
 
+/* After the undo of entries of a run of HyperLogLog writes without a value: set the value before them, from the run in
+ * the log (mmoHllBefore()). ts is the clock of the oldest undone entry. */
+static void mmoHllSetBefore(mmoKey *k, uint64_t ts) {
+    sds v = mmoHllBefore(k, k->n);
+    if (v == NULL) return;
+    mmoCtx ctx;
+    serverDb *db = createDatabaseIfNeeded(k->dbid);
+    mmoBegin(&ctx, ts);
+    robj *val = createObject(OBJ_STRING, v);
+    if (dbFind(db, objectGetVal(k->key)))
+        setKey(NULL, db, k->key, &val, SETKEY_KEEPTTL | SETKEY_ALREADY_EXIST | SETKEY_NO_SIGNAL);
+    else
+        dbAdd(db, k->key, &val);
+    signalModifiedKey(NULL, db, k->key);
+    mmoEnd(&ctx);
+}
+
 /* Undo the entries of k from pos to the end, newest first: all of them (key level), or only those of the targets in
  * elems (kind). An entry whose target got a newer full write is removed without undo. Return the undone entries,
  * in clock order (*n), removed from the log. */
@@ -1448,6 +1630,7 @@ static mmoEntry **mmoUndoTail(mmoKey *k, size_t pos, int key_level, int kind, sd
         out = zrealloc(out, sizeof(mmoEntry *) * (cnt + 1));
         out[cnt++] = en;
     }
+    if (cnt && (out[cnt - 1]->flags & MMO_HLLRUN)) mmoHllSetBefore(k, out[cnt - 1]->ts);
     for (size_t i = 0; i < cnt / 2; i++) {
         mmoEntry *t = out[i];
         out[i] = out[cnt - 1 - i];
@@ -1506,6 +1689,7 @@ static int mmoCommutes(mmoKey *k, mmoEntry *x) {
 }
 
 /* Add a partial write to the log of its key and apply it, at the position of its clock.
+ * A HyperLogLog write is applied to the current value when mmoHllCommutes() accepts it.
  * With rewind, the newer entries are undone and applied again after it (a frame), or a counter write is added to the
  * current value (mmoCommutes()). Without rewind (the primary link, the AOF), a counter write is added to the current
  * value: the source added it so. Else the entries that are newer than it are removed (they were removed at the source,
@@ -1514,6 +1698,12 @@ static int mmoCommutes(mmoKey *k, mmoEntry *x) {
 static int mmoInsert(mmoKey *k, mmoEntry *x, int rewind, mmoEmit *em) {
     size_t pos = mmoUpper(k, x->ts, x->tb);
     if (pos > 0 && mmoEntryCmp(mmoAt(k, pos - 1), x) == 0) return 0;
+    if (pos < k->n && mmoHllCommutes(k, x)) {
+        mmoRunHllAt(k, x, pos);
+        mmoInsertAt(k, pos, x);
+        mmo.commuted++;
+        return 1;
+    }
     if (pos < k->n && (rewind ? mmoCommutes(k, x) : x->additive)) {
         mmoRun(k, x);
         mmoInsertAt(k, pos, x);
@@ -1709,8 +1899,9 @@ int mmOpsBeforeCall(client *c, mmOpsCall *mc) {
     sds tb = mmoOwnTieBreak();
     mmoEntry *en = mmoEntryNew(ts, tb, kind, elem, in, inc);
     sdsfree(tb);
+    mmoKey *lk = en && en->kind == MMO_STRING ? mmoKeyGet(db->id, c->argv[1], 0) : NULL;
     if (en && en->kind == MMO_STRING)
-        mmoCaptureString(db, c->argv[1], en, in, inc);
+        mmoCaptureString(db, c->argv[1], en, in, inc, lk && lk->n ? mmoAt(lk, lk->n - 1) : NULL);
     else if (en)
         mmoCaptureElement(db, c->argv[1], en);
     mc->key = in[1];
@@ -1740,6 +1931,7 @@ void mmOpsAfterCall(client *c, mmOpsCall *mc) {
         return;
     }
     en->flags |= MMO_CHANGED;
+    if (mmoIsHll(en)) mmoHllCanon(c->db, mc->key);
     if (en->cmd == MMO_CMD_HLLMERGE) {
         robj *o = dbFind(c->db, objectGetVal(mc->key));
         if (o == NULL || o->type != OBJ_STRING) {
@@ -2077,7 +2269,7 @@ int mmOpsSetValue(const char *mvcc_key, size_t len, const char *val, size_t vlen
 /* Replace the log of a key with an encoded log. Return C_ERR if it is not valid. */
 int mmOpsLoadState(const char *mvcc_key, size_t len, const char *buf, size_t buflen) {
     size_t n;
-    mmoEntry **e = mmoDecodeEntries(buf, buflen, &n);
+    mmoEntry **e = mmoDecodeEntries(buf, buflen, &n, 1);
     if (e == NULL) return C_ERR;
     mmoKey *k = mmoKeyForComposed(mvcc_key, len);
     if (k == NULL) {
@@ -2094,10 +2286,12 @@ int mmOpsLoadState(const char *mvcc_key, size_t len, const char *buf, size_t buf
     return C_OK;
 }
 
-/* Put encoded entries into the log of a key: each replaces the entry with the same clock, or is added at its clock. */
+/* Put encoded entries into the log of a key: each replaces the entry with the same clock, or is added at its clock.
+ * If an entry of a run of HyperLogLog writes without a value is then not after another entry of a run, the log is not
+ * valid any more: it is dropped, and C_ERR is returned. */
 int mmOpsPutEntries(const char *mvcc_key, size_t len, const char *buf, size_t buflen) {
     size_t n;
-    mmoEntry **e = mmoDecodeEntries(buf, buflen, &n);
+    mmoEntry **e = mmoDecodeEntries(buf, buflen, &n, 0);
     if (e == NULL) return C_ERR;
     mmoKey *k = mmoKeyForComposed(mvcc_key, len);
     for (size_t i = 0; i < n; i++) {
@@ -2113,9 +2307,20 @@ int mmOpsPutEntries(const char *mvcc_key, size_t len, const char *buf, size_t bu
             mmoInsertAt(k, pos, e[i]);
         }
     }
+    int valid = 1;
+    for (size_t i = 0; k && i < n && valid; i++) {
+        size_t pos = mmoUpper(k, e[i]->ts, e[i]->tb) - 1;
+        for (size_t j = pos; j < pos + 2 && j < k->n && valid; j++)
+            valid = !(mmoAt(k, j)->flags & MMO_HLLRUN) || (j > 0 && mmoPlainHll(mmoAt(k, j - 1)));
+    }
     zfree(e);
-    if (k) mmoKeyDropIfEmpty(k);
-    return k ? C_OK : C_ERR;
+    if (k == NULL) return C_ERR;
+    if (!valid) {
+        mmoKeyDrop(k->dbid, k->key);
+        return C_ERR;
+    }
+    mmoKeyDropIfEmpty(k);
+    return C_OK;
 }
 
 void mmOpsDropState(const char *mvcc_key, size_t len) {
@@ -2205,7 +2410,7 @@ static robj *mmoLoadDump(sds dump, robj *key, int dbid) {
 
 /* Undo one peer entry on a loaded value that is not in the database. Return the new value (NULL: no key). */
 static robj *mmoUndoOnValue(robj *v, long long *expire, mmoEntry *en, robj *key, int dbid) {
-    if ((en->flags & MMO_CHANGED) && v) {
+    if (mmoUndoesValue(en) && v) {
         if (en->kind == MMO_STRING && (en->flags & MMO_CREATED)) {
             decrRefCount(v);
             v = NULL;
@@ -2282,7 +2487,7 @@ static robj *mmoUndoOnValue(robj *v, long long *expire, mmoEntry *en, robj *key,
  * if the key did not exist before them) and keep them for mmOpsMergeEnd(). Return C_ERR if the log is not valid. */
 int mmOpsMergePeerKey(int dbid, const char *name, size_t len, robj **valp, long long *expire, const char *state, size_t state_len) {
     size_t n;
-    mmoEntry **e = mmoDecodeEntries(state, state_len, &n);
+    mmoEntry **e = mmoDecodeEntries(state, state_len, &n, 1);
     if (e == NULL) return C_ERR;
     robj *key = createStringObject(name, len);
     for (size_t i = n; i > 0; i--) *valp = mmoUndoOnValue(*valp, expire, e[i - 1], key, dbid);

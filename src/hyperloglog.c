@@ -1894,36 +1894,19 @@ static int hllIsValidObject(robj *o) {
     return hdr->encoding != HLL_DENSE || stringObjectLen(o) == HLL_DENSE_SIZE;
 }
 
-/* Multi-master (mm_ops.c): merge the HyperLogLog hll into the key, as PFMERGE with the key and hll as sources.
- * Return 1 if the value of the key changed, 0 if not, -1 if a value is not a valid HyperLogLog. */
-int hllMergeObject(serverDb *db, robj *key, robj *hll) {
-    uint8_t max[HLL_REGISTERS];
+/* Merge the registers of the HyperLogLog hll into o, an unshared string object that is a valid HyperLogLog. The result
+ * is dense if one of them is dense. *changed (if not NULL) is 1 if a register of o changed. Return C_ERR if a value is
+ * not a valid HyperLogLog. */
+static int hllMergeIntoObject(robj *o, robj *hll, int *changed) {
+    uint8_t max[HLL_REGISTERS], old[HLL_REGISTERS];
     struct hllhdr *hdr;
     memset(max, 0, sizeof(max));
-    if (!hllIsValidObject(hll)) return -1;
-    int use_dense = ((struct hllhdr *)objectGetVal(hll))->encoding == HLL_DENSE;
-    robj *o = dbFind(db, objectGetVal(key));
-    sds before = NULL;
-    if (o) {
-        if (!hllIsValidObject(o)) return -1;
-        if (((struct hllhdr *)objectGetVal(o))->encoding == HLL_DENSE) use_dense = 1;
-        if (hllMerge(max, o) == C_ERR) return -1;
-        before = sdsdup(objectGetVal(o));
-    }
-    if (hllMerge(max, hll) == C_ERR) {
-        sdsfree(before);
-        return -1;
-    }
-    if (o == NULL) {
-        o = createHLLObject();
-        dbAdd(db, key, &o);
-    } else {
-        o = dbUnshareStringValue(db, key, o);
-    }
-    if (use_dense && hllSparseToDense(o) == C_ERR) {
-        sdsfree(before);
-        return -1;
-    }
+    int use_dense = ((struct hllhdr *)objectGetVal(o))->encoding == HLL_DENSE || ((struct hllhdr *)objectGetVal(hll))->encoding == HLL_DENSE;
+    if (hllMerge(max, o) == C_ERR) return C_ERR;
+    memcpy(old, max, sizeof(old));
+    if (hllMerge(max, hll) == C_ERR) return C_ERR;
+    if (changed) *changed = memcmp(old, max, sizeof(max)) != 0;
+    if (use_dense && hllSparseToDense(o) == C_ERR) return C_ERR;
     if (use_dense) {
         hdr = objectGetVal(o);
         hllDenseCompress(hdr->registers, max);
@@ -1939,10 +1922,121 @@ int hllMergeObject(serverDb *db, robj *key, robj *hll) {
     }
     hdr = objectGetVal(o);
     HLL_INVALIDATE_CACHE(hdr);
+    return C_OK;
+}
+
+/* Multi-master (mm_ops.c): merge the HyperLogLog hll into the key, as PFMERGE with the key and hll as sources.
+ * Return 1 if the value of the key changed, 0 if not, -1 if a value is not a valid HyperLogLog. */
+int hllMergeObject(serverDb *db, robj *key, robj *hll) {
+    if (!hllIsValidObject(hll)) return -1;
+    robj *o = dbFind(db, objectGetVal(key));
+    if (o && !hllIsValidObject(o)) return -1;
+    sds before = o ? sdsdup(objectGetVal(o)) : NULL;
+    if (o == NULL) {
+        o = createHLLObject();
+        dbAdd(db, key, &o);
+    } else {
+        o = dbUnshareStringValue(db, key, o);
+    }
+    if (hllMergeIntoObject(o, hll, NULL) == C_ERR) {
+        sdsfree(before);
+        return -1;
+    }
     sds after = objectGetVal(o);
     int changed = before == NULL || sdslen(before) != sdslen(after) || memcmp(before, after, sdslen(after)) != 0;
     sdsfree(before);
     return changed;
+}
+
+/* Multi-master (mm_ops.c): apply a HyperLogLog write to o, a raw string object that is not in a database: add the
+ * elements ele (PFADD), or merge the HyperLogLog hll (HLLMERGE, hll not NULL). Return 1 if a register changed, 0 if
+ * not, -1 if o or hll is not a valid HyperLogLog (o does not change). */
+int hllApplyObject(robj *o, robj **ele, int n, robj *hll) {
+    if (!hllIsValidObject(o) || (hll && !hllIsValidObject(hll))) return -1;
+    if (hll) {
+        int changed = 0;
+        return hllMergeIntoObject(o, hll, &changed) == C_OK ? changed : -1;
+    }
+    int updated = 0;
+    for (int j = 0; j < n; j++) {
+        robj *e = getDecodedObject(ele[j]);
+        int r = hllAdd(o, (unsigned char *)objectGetVal(e), sdslen(objectGetVal(e)));
+        decrRefCount(e);
+        if (r == -1) break;
+        if (r == 1) updated = 1;
+    }
+    if (updated) HLL_INVALIDATE_CACHE((struct hllhdr *)objectGetVal(o));
+    return updated;
+}
+
+/* Multi-master (mm_ops.c): the canonical form of the HyperLogLog o, a function of its registers only, so that nodes
+ * that applied the same writes in another order have the same bytes. It is sparse with the fewest opcodes, in register
+ * order, when it is not longer than hll-sparse-max-bytes and no register is above the sparse maximum, else dense. The
+ * header (the cached cardinality) stays. Return the new value, or NULL if o is already canonical or not valid. */
+sds hllCanonical(robj *o) {
+    uint8_t max[HLL_REGISTERS];
+    if (!hllIsValidObject(o)) return NULL;
+    memset(max, 0, sizeof(max));
+    if (hllMerge(max, o) == C_ERR) return NULL;
+    size_t len = HLL_HDR_SIZE;
+    int sparse = 1;
+    for (int i = 0; i < HLL_REGISTERS && sparse;) {
+        int j = i + 1;
+        while (j < HLL_REGISTERS && max[j] == max[i]) j++;
+        int run = j - i;
+        if (max[i] > HLL_SPARSE_VAL_MAX_VALUE) {
+            sparse = 0;
+        } else if (max[i] == 0) {
+            while (run > 0) {
+                int take = run > HLL_SPARSE_ZERO_MAX_LEN ? (run < HLL_SPARSE_XZERO_MAX_LEN ? run : HLL_SPARSE_XZERO_MAX_LEN) : run;
+                len += take > HLL_SPARSE_ZERO_MAX_LEN ? 2 : 1;
+                run -= take;
+            }
+        } else {
+            len += (run + HLL_SPARSE_VAL_MAX_LEN - 1) / HLL_SPARSE_VAL_MAX_LEN;
+        }
+        if (len > server.hll_sparse_max_bytes) sparse = 0;
+        i = j;
+    }
+    if (!sparse && ((struct hllhdr *)objectGetVal(o))->encoding == HLL_DENSE) return NULL;
+    sds out = sdsnewlen(NULL, sparse ? len : HLL_DENSE_SIZE);
+    memcpy(out, objectGetVal(o), HLL_HDR_SIZE);
+    struct hllhdr *hdr = (struct hllhdr *)out;
+    if (sparse) {
+        hdr->encoding = HLL_SPARSE;
+        uint8_t *p = (uint8_t *)out + HLL_HDR_SIZE;
+        for (int i = 0; i < HLL_REGISTERS;) {
+            int j = i + 1;
+            while (j < HLL_REGISTERS && max[j] == max[i]) j++;
+            int run = j - i;
+            while (run > 0) {
+                int take;
+                if (max[i] == 0 && run > HLL_SPARSE_ZERO_MAX_LEN) {
+                    take = run < HLL_SPARSE_XZERO_MAX_LEN ? run : HLL_SPARSE_XZERO_MAX_LEN;
+                    HLL_SPARSE_XZERO_SET(p, take);
+                    p += 2;
+                } else if (max[i] == 0) {
+                    take = run;
+                    HLL_SPARSE_ZERO_SET(p, take);
+                    p++;
+                } else {
+                    take = run < HLL_SPARSE_VAL_MAX_LEN ? run : HLL_SPARSE_VAL_MAX_LEN;
+                    HLL_SPARSE_VAL_SET(p, max[i], take);
+                    p++;
+                }
+                run -= take;
+            }
+            i = j;
+        }
+    } else {
+        hdr->encoding = HLL_DENSE;
+        hllDenseCompress(hdr->registers, max);
+    }
+    if (sdslen(out) == stringObjectLen(o) && memcmp(out, objectGetVal(o), sdslen(out)) == 0) {
+        sdsfree(out);
+        return NULL;
+    }
+    return out;
 }
 
 /* ========================== Testing / Debugging  ========================== */

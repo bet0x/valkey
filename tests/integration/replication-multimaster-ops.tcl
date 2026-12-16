@@ -130,6 +130,114 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         assert_equal 5 [r pfcount o:pf:0]
     }
 
+    # Sparse HyperLogLogs: src1 has registers 1 to 4 at 1, src2 has register 0 at 1. Merged in the two orders, the sparse
+    # code of Valkey gives different opcodes for the same registers.
+    set ::mmo_hll_hdr 48594c4c010000000000000000000080
+    set ::mmo_hll_src1 [binary format H* ${::mmo_hll_hdr}00837ffa]
+    set ::mmo_hll_src2 [binary format H* ${::mmo_hll_hdr}807ffe]
+    set ::mmo_hll_empty [binary format H* ${::mmo_hll_hdr}7fff]
+
+    test {MM ops: HyperLogLog writes that come out of order commute without a rewind and give the same bytes in all orders} {
+        set rewinds [status r mm_ops_rewinds]
+        set commuted [status r mm_ops_commuted]
+        mmo_converge $peer o:pfc [list [list 100 OP HLLMERGE $::mmo_hll_empty]] [list [list 200 OP HLLMERGE $::mmo_hll_src1] [list 300 OP HLLMERGE $::mmo_hll_src2] {250 OP PFADD a}]
+        assert_equal $rewinds [status r mm_ops_rewinds]
+        assert_morethan [status r mm_ops_commuted] $commuted
+        assert_equal sparse [r pfdebug encoding o:pfc:0]
+    }
+
+    test {MM ops: a local PFMERGE and PFADD leave the canonical form of the value} {
+        r set o:pls1 $::mmo_hll_src1
+        r set o:pls2 $::mmo_hll_src2
+        r pfmerge o:plm o:pls1
+        r pfmerge o:plm o:pls2
+        assert_equal [binary format H* ${::mmo_hll_hdr}83807ffa] [r get o:plm]
+        r set o:pla $::mmo_hll_src1
+        r pfadd o:pla a
+        r pfmerge o:pla o:pls2
+        r pfadd o:plb a
+        r pfmerge o:plb o:pls1 o:pls2
+        assert_equal [r get o:plb] [r get o:pla]
+    }
+
+    test {MM ops: an older partial write of another kind in a run of HyperLogLog writes gets the value before the run entries after it} {
+        mmo_converge $peer o:pfr {{100 OP PFADD seed}} {{200 OP PFADD a} {210 OP PFADD b} {220 OP PFADD c} {205 OP SETRANGE 0 XXXX}}
+        r pfadd o:pfr:ref seed a
+        assert_equal "XXXX[string range [r get o:pfr:ref] 4 end]" [r get o:pfr:0]
+    }
+
+    test {MM ops: the undo of the first entry of a run of HyperLogLog writes sets its value also when the entry changed nothing} {
+        mmo_converge $peer o:pfu {{100 OP PFADD seed}} {{200 OP PFADD seed} {210 OP PFADD b} {150 OP SETRANGE 0 XXXX}}
+        r pfadd o:pfu:ref seed
+        assert_equal "XXXX[string range [r get o:pfu:ref] 4 end]" [r get o:pfu:0]
+    }
+
+    test {MM ops: a HyperLogLog write that changed nothing stays in its run: an older HyperLogLog write still commutes} {
+        set rewinds [status r mm_ops_rewinds]
+        mmo_converge $peer o:pfz {{100 OP PFADD seed}} {{200 OP PFADD seed} {300 OP PFADD x} {150 OP PFADD y}}
+        assert_equal $rewinds [status r mm_ops_rewinds]
+    }
+
+    test {MM ops: the value before a run entry that a rewind sets has its canonical form} {
+        mmo_converge $peer o:pfm [list [list 100 OP HLLMERGE $::mmo_hll_empty]] [list [list 200 OP HLLMERGE $::mmo_hll_src1] [list 210 OP HLLMERGE $::mmo_hll_src2] {220 OP PFADD c} {215 OP SETRANGE 0 XXXX}]
+    }
+
+    test {MM ops: a HyperLogLog write after a partial write of another kind keeps the full value before it} {
+        mmo_converge $peer o:pfk {{100 OP PFADD seed}} {{205 OP SETRANGE 0 HYLL} {210 OP PFADD b} {220 OP PFADD c} {207 OP SETRANGE 0 XXXX}}
+        r pfadd o:pfk:ref seed
+        assert_equal "XXXX[string range [r get o:pfk:ref] 4 end]" [r get o:pfk:0]
+    }
+
+    test {MM ops: the GC of the first entries of a run of HyperLogLog writes keeps the value before the next entry} {
+        set removed [status r mm_ops_gc_removed]
+        mmo_apply $peer o:pfg {{100 OP PFADD seed} {200 OP PFADD a} {300 OP PFADD b} {400 OP PFADD c}}
+        assert_equal OK [r debug mm-ops-gc 350]
+        assert_morethan_equal [status r mm_ops_gc_removed] [expr {$removed + 3}]
+        mmo_apply $peer o:pfg {{380 OP SETRANGE 0 XXXX}}
+        r pfadd o:pfg:ref seed a b
+        assert_equal "XXXX[string range [r get o:pfg:ref] 4 end]" [r get o:pfg]
+    }
+
+    test {MM ops: late HyperLogLog writes of a peer on a long local run take no rewind and keep no value for each entry} {
+        set elems {}
+        for {set i 0} {$i < 6000} {incr i} { lappend elems e$i }
+        r pfadd o:pfl:src {*}$elems
+        assert_equal dense [r pfdebug encoding o:pfl:src]
+        r set o:pfl [r get o:pfl:src]
+        set t0 [clock microseconds]
+        after 5
+        set mem [s used_memory]
+        for {set i 0} {$i < 1000} {incr i} { r pfadd o:pfl l$i }
+        assert_lessthan [expr {[s used_memory] - $mem}] 3000000
+        set rewinds [status r mm_ops_rewinds]
+        set commuted [status r mm_ops_commuted]
+        set frames {}
+        for {set i 0} {$i < 1000} {incr i} { lappend frames [list [expr {$t0 + $i + 1}] OP PFADD p$i] }
+        set start [clock milliseconds]
+        mmo_apply $peer o:pfl $frames
+        assert_lessthan [expr {[clock milliseconds] - $start}] 5000
+        assert_equal $rewinds [status r mm_ops_rewinds]
+        assert_equal [expr {$commuted + 1000}] [status r mm_ops_commuted]
+        r set o:pfl:ref [r get o:pfl:src]
+        for {set i 999} {$i >= 0} {incr i -1} { r pfadd o:pfl:ref p$i l$i }
+        assert_equal [r get o:pfl:ref] [r get o:pfl]
+    }
+
+    test {MM ops: a run of HyperLogLog writes stays after DEBUG RELOAD, and a later rewind gets the value before the run} {
+        r set o:pfd [r get o:pfl:src]
+        set t0 [clock microseconds]
+        after 5
+        for {set i 0} {$i < 100} {incr i} { r pfadd o:pfd d$i }
+        set entries [status r mm_ops_entries]
+        r debug reload
+        assert_equal $entries [status r mm_ops_entries]
+        mmo_apply $peer o:pfd [list "[expr {$t0 + 1}] OP SETRANGE 0 HYLL"]
+        r set o:pfd:ref [r get o:pfl:src]
+        for {set i 0} {$i < 100} {incr i} { r pfadd o:pfd:ref d$i }
+        assert_equal [r get o:pfd:ref] [r get o:pfd]
+        assert_morethan [status r mm_ops_rewinds] 0
+    }
+
     test {MM ops: a full write between partial writes removes the older partial writes} {
         set lost [status r mm_ops_lost]
         mmo_converge $peer o:full {{100 SET KEY base}} {{200 OP APPEND a} {300 SET KEY new} {400 OP APPEND b} {250 OP APPEND c}}
@@ -723,6 +831,70 @@ start_server {overrides {save {}}} {
         assert_equal 9 [string index [$A get m:cc] 1]
         wait_for_condition 50 100 {[mmo_same [list $A $R] m:cc]} else {fail "the replica differs after a rewind: A=[$A get m:cc] R=[$R get m:cc]"}
     }
+
+    test {MM ops: concurrent PFADD on one key on two nodes takes no rewind and gives the same bytes on the nodes and the replica} {
+        $A pfadd m:hsrc init
+        $A set m:hp [$A get m:hsrc]
+        wait_for_condition 50 100 {[mmo_same [list $A $B $R] m:hp]} else {fail "the setup did not replicate"}
+        foreach n [list $A $B $R] { $n debug mm-gc-pause 1 }
+        set ra [status $A mm_ops_rewinds]
+        set rb [status $B mm_ops_rewinds]
+        set commuted [status $A mm_ops_commuted]
+        set ts [clock microseconds]
+        set origin [format "7%039d" [incr ::mmo_ocount]]
+        set rid $::mmo_rid
+        incr ::mmo_rid 2000
+        after 5
+        $B config set multi-master-no-forward yes
+        set p [mmo_peer 0]
+        for {set i 0} {$i < 2000} {incr i} { $p rreplay $origin 9 [expr {$rid + $i + 1}] [expr {$ts + $i}] MMOP m:hp [expr {$ts + $i}] $origin PFADD f$i }
+        $p close
+        $B config set multi-master-no-forward no
+        set ca {}
+        set cb {}
+        for {set i 0} {$i < 3000} {incr i} {
+            lappend ca [list pfadd m:hp a$i]
+            lappend cb [list pfadd m:hp b$i]
+        }
+        mmo_parallel [list [list -1 $ca] [list 0 $cb]]
+        set p [mmo_peer -1]
+        for {set i 0} {$i < 2000} {incr i} { $p rreplay $origin 9 [expr {$rid + $i + 1}] [expr {$ts + $i}] MMOP m:hp [expr {$ts + $i}] $origin PFADD f$i }
+        $p close
+        wait_for_condition 100 100 {[mmo_same [list $A $B $R] m:hp]} else {fail "m:hp differs"}
+        assert_equal $ra [status $A mm_ops_rewinds]
+        assert_equal $rb [status $B mm_ops_rewinds]
+        assert_morethan_equal [status $A mm_ops_commuted] [expr {$commuted + 2000}]
+        foreach n [list $A $B $R] { $n debug mm-gc-pause 0 }
+    }
+
+    test {MM ops: a rewind of a run of HyperLogLog writes gives the same value and log on the nodes and the replica} {
+        foreach n [list $A $B $R] { $n debug mm-gc-pause 1 }
+        set elems {}
+        for {set i 0} {$i < 6000} {incr i} { lappend elems e$i }
+        $A pfadd m:hrsrc {*}$elems
+        $A set m:hr [$A get m:hrsrc]
+        wait_for_condition 50 100 {[mmo_same [list $A $B $R] m:hr]} else {fail "the setup did not replicate"}
+        set t0 [clock microseconds]
+        after 5
+        set ca {}
+        set relems {}
+        for {set i 0} {$i < 1500} {incr i} {
+            lappend ca [list pfadd m:hr r$i]
+            lappend relems r$i
+        }
+        mmo_parallel [list [list -1 $ca]]
+        wait_for_condition 50 100 {[mmo_same [list $A $B $R] m:hr] && [status $A mm_ops_entries] == [status $R mm_ops_entries]} else {fail "the run did not replicate"}
+        set rewinds [status $A mm_ops_rewinds]
+        set p [mmo_peer -1]
+        mmo_apply $p m:hr [list "$t0 OP SETRANGE 0 HYLL"]
+        $p close
+        wait_for_condition 50 100 {[mmo_same [list $A $B $R] m:hr] && [status $A mm_ops_entries] == [status $R mm_ops_entries]} else {fail "the rewind did not replicate"}
+        assert_morethan [status $A mm_ops_rewinds] $rewinds
+        $A set m:hrref [$A get m:hrsrc]
+        $A pfadd m:hrref {*}$relems
+        assert_equal [$A get m:hrref] [$A get m:hr]
+        foreach n [list $A $B $R] { $n debug mm-gc-pause 0 }
+    }
 }
 }
 }
@@ -740,16 +912,25 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         $B set g:n 10
         $A hset g:h f 1
         $B hset g:h f 1
+        $A pfadd g:psrc x
+        set hb [$A get g:psrc]
+        $A set g:p $hb
+        $B set g:p $hb
         after 2
         $A append g:s A1
         $A incrby g:n 5
         $A hincrby g:h f 10
+        $A pfadd g:p a1
+        $A pfadd g:p a2
         after 2
         $B append g:s B1
         $B incrby g:n 100
         $B hincrby g:h f 100
+        $B pfadd g:p b1
+        $B pfadd g:p b2
         after 2
         $A append g:s A2
+        $A pfadd g:p a3
         $A replicaof add [srv 0 host] [srv 0 port]
         $B replicaof add [srv -1 host] [srv -1 port]
         wait_for_condition 100 100 {
@@ -761,6 +942,10 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         assert_equal 115 [$A get g:n]
         assert_equal 111 [$A hget g:h f]
         assert_equal [$A hget g:h f] [$B hget g:h f]
+        wait_for_condition 50 100 {[$A get g:p] eq [$B get g:p]} else {fail "g:p differs"}
+        $A set g:pref $hb
+        $A pfadd g:pref a1 a2 a3 b1 b2
+        assert_equal [$A get g:pref] [$A get g:p]
     }
 
     test {MM ops: a full sync with merge counts the partial writes of the peer as changes} {
@@ -831,6 +1016,55 @@ start_server [list tags {"repl external:skip"} overrides [list propagation-error
         mmo_apply $peer o:v1 [list "[expr {$::mmo_v1_ts - 1}] OP APPEND _"]
         assert_equal base_a [r get o:v1]
         $peer close
+    }
+}
+
+# An encoded PFADD entry: flags CHANGED 1, EXISTED 4, FULL 8, HLLRUN 128 (an entry of a run of HyperLogLog writes
+# without a value), the undo bytes ({} for none).
+proc mmo_enc_pf {ts key elem flags bytes} {
+    set e [binary format W $ts][mmo_bstr "$::mmo_origin:0"][binary format c 0][binary format I -1]
+    append e [binary format I 3][mmo_bstr PFADD][mmo_bstr $key][mmo_bstr $elem]
+    append e [binary format c $flags][binary format W 0][binary format W 0][binary format W 0]
+    if {$bytes eq {}} {
+        append e [binary format I -1]
+    } else {
+        append e [mmo_bstr $bytes]
+    }
+    append e [binary format I -1][binary format W -1]
+    return $e
+}
+
+proc mmo_enc_list {version entries} {
+    return "[binary format c $version][binary format I [llength $entries]][join $entries {}]"
+}
+
+set server_path [tmpdir server.mmops.hll.aof]
+set aof_dirpath "$server_path/appendonlydir"
+set aof_file "$aof_dirpath/appendonly.aof.1$::incr_aof_suffix$::aof_format_suffix"
+set aof_manifest_file "$aof_dirpath/appendonly.aof$::manifest_suffix"
+set ::mmo_h_ts [expr {[clock microseconds] + 1000000000}]
+create_aof $aof_dirpath $aof_file {
+    fconfigure $fp -translation binary
+    set t $::mmo_h_ts
+    append_to_aof [formatCommand select 9]
+    foreach key {o:h3 o:h2 o:h3first o:hput} { append_to_aof [formatCommand set $key v] }
+    append_to_aof [formatCommand mvccstate OPS "[binary format W 9]o:h3" [mmo_enc_list 3 [list [mmo_enc_pf $t o:h3 a 13 x] [mmo_enc_pf [expr {$t + 1}] o:h3 b 133 {}]]]]
+    append_to_aof [formatCommand mvccstate OPSPUT "[binary format W 9]o:h3" [mmo_enc_list 3 [list [mmo_enc_pf [expr {$t + 2}] o:h3 c 133 {}]]]]
+    append_to_aof [formatCommand mvccstate OPS "[binary format W 9]o:h2" [mmo_enc_list 2 [list [mmo_enc_pf $t o:h2 a 13 x] [mmo_enc_pf [expr {$t + 1}] o:h2 b 133 {}]]]]
+    append_to_aof [formatCommand mvccstate OPS "[binary format W 9]o:h3first" [mmo_enc_list 3 [list [mmo_enc_pf $t o:h3first a 133 {}]]]]
+    append_to_aof [formatCommand mvccstate OPS "[binary format W 9]o:hput" [mmo_enc_list 3 [list [mmo_enc_pf $t o:hput a 13 x] [mmo_enc_pf [expr {$t + 1}] o:hput b 133 {}]]]]
+    append_to_aof [formatCommand mvccstate OPSPUT "[binary format W 9]o:hput" [mmo_enc_list 3 [list [mmo_enc_pf [expr {$t - 1}] o:hput c 133 {}]]]]
+}
+create_aof_manifest $aof_dirpath $aof_manifest_file {
+    append_to_manifest "file appendonly.aof.1.incr.aof seq 1 type i\n"
+}
+
+start_server [list tags {"repl external:skip"} overrides [list propagation-error-behavior ignore appendonly yes appenddirname appendonlydir appendfilename appendonly.aof auto-aof-rewrite-percentage 0 active-replica yes multi-master yes replica-read-only no dir $server_path] keep_persistence true] {
+    test {MM ops: an entry of a run of HyperLogLog writes without a value loads only in the third encoding version and after another entry of a run} {
+        r select 9
+        r debug mm-gc-pause 1
+        assert_equal 3 [status r mm_ops_entries]
+        assert_equal 1 [status r mm_ops_keys]
     }
 }
 
