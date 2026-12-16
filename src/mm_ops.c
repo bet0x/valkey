@@ -7,8 +7,8 @@
 /* Ordered operation log of the partial writes of a multi-master node (spec 017).
  *
  * A partial write changes a part of a string key, a hash field or a sorted set member, and its result depends on the
- * old value: APPEND, SETRANGE, SETBIT, BITFIELD, PFADD, PFMERGE, INCR and the other counters, HINCRBY, HINCRBYFLOAT,
- * ZINCRBY, ZADD INCR. Such a write goes to the other nodes as MMOP <key> <ts> <origin> <command> <args>.
+ * old value: APPEND, SETRANGE, SETBIT, BITFIELD, PFADD, PFMERGE, INCR and the other counters, INCREX, HINCRBY,
+ * HINCRBYFLOAT, ZINCRBY, ZADD INCR. Such a write goes to the other nodes as MMOP <key> <ts> <origin> <command> <args>.
  *
  * Each node keeps, for each key, the partial writes that are newer than the last full write of their target, in clock
  * order, each with an undo record. A write that comes out of order undoes the newer writes, applies itself, and
@@ -95,12 +95,13 @@ enum {
     MMO_CMD_HINCRBYFLOAT,
     MMO_CMD_ZINCRBY,
     MMO_CMD_ZADD,
+    MMO_CMD_INCREX,
     MMO_CMD_HLLMERGE,
     MMO_CMD_COUNT
 };
 
 static const char *mmo_cmd_names[MMO_CMD_COUNT] = {"APPEND", "SETRANGE", "SETBIT", "BITFIELD", "PFADD", "INCR", "DECR", "INCRBY",
-                                                   "DECRBY", "INCRBYFLOAT", "HINCRBY", "HINCRBYFLOAT", "ZINCRBY", "ZADD", "HLLMERGE"};
+                                                   "DECRBY", "INCRBYFLOAT", "HINCRBY", "HINCRBYFLOAT", "ZINCRBY", "ZADD", "INCREX", "HLLMERGE"};
 static robj *mmo_cmd_objs[MMO_CMD_COUNT];
 
 typedef struct mmoBlock {
@@ -260,7 +261,7 @@ static int mmoCmdOf(robj **in, int inc) {
     void (*procs[MMO_CMD_HLLMERGE])(client *) = {appendCommand, setrangeCommand, setbitCommand, bitfieldCommand,
                                                  pfaddCommand, incrCommand, decrCommand, incrbyCommand,
                                                  decrbyCommand, incrbyfloatCommand, hincrbyCommand, hincrbyfloatCommand,
-                                                 zincrbyCommand, zaddCommand};
+                                                 zincrbyCommand, zaddCommand, increxCommand};
     for (int i = 0; i < MMO_CMD_HLLMERGE; i++)
         if (procs[i] == p) return i;
     return -1;
@@ -744,7 +745,8 @@ static int mmoInnerKind(robj **in, int inc, sds *elem) {
     if (cmd == NULL || !commandCheckArity(cmd, inc, NULL)) return -1;
     void (*p)(client *) = cmd->proc;
     if (p == appendCommand || p == setrangeCommand || p == setbitCommand || p == bitfieldCommand || p == pfaddCommand ||
-        p == incrCommand || p == decrCommand || p == incrbyCommand || p == decrbyCommand || p == incrbyfloatCommand)
+        p == incrCommand || p == decrCommand || p == incrbyCommand || p == decrbyCommand || p == incrbyfloatCommand ||
+        p == increxCommand)
         return MMO_STRING;
     if (p == hincrbyCommand || p == hincrbyfloatCommand) {
         *elem = sdsdup(objectGetVal(in[2]));
@@ -785,7 +787,7 @@ static int mmoCommandIsPartial(client *c) {
     }
     return p == appendCommand || p == setrangeCommand || p == setbitCommand || p == bitfieldCommand || p == pfaddCommand ||
            p == incrCommand || p == decrCommand || p == incrbyCommand || p == decrbyCommand || p == incrbyfloatCommand ||
-           p == hincrbyCommand || p == hincrbyfloatCommand || p == zincrbyCommand;
+           p == increxCommand || p == hincrbyCommand || p == hincrbyfloatCommand || p == zincrbyCommand;
 }
 
 static robj *mmoArgObj(robj *o) {
@@ -882,7 +884,7 @@ static int mmoBitfieldSpan(robj **in, int inc, uint64_t *lo, uint64_t *hi) {
 /* Keep in en the undo record of a string write: the bytes of the range that the write changes and the old length,
  * or the full value (INCRBYFLOAT, HyperLogLog, a command that is not valid). The undo of a counter write subtracts
  * its delta (MMO_DELTA). A HyperLogLog write after an entry of a run of HyperLogLog writes (prev, the entry before en in
- * the log) keeps no value (MMO_HLLRUN, mmoHllBefore()). */
+ * the log) keeps no value (MMO_HLLRUN, mmoHllBefore()). INCREX can change the TTL: it also keeps the old TTL. */
 static void mmoCaptureString(serverDb *db, robj *key, mmoEntry *en, robj **argv, int argc, mmoEntry *prev) {
     robj *o = dbFind(db, objectGetVal(key));
     if (o == NULL) {
@@ -899,6 +901,8 @@ static void mmoCaptureString(serverDb *db, robj *key, mmoEntry *en, robj **argv,
         en->flags |= MMO_HLLRUN;
         return;
     }
+    long long when = en->cmd == MMO_CMD_INCREX ? getExpire(db, key) : -1;
+    if (when != -1) mmoExt(en)->expire = when;
     robj *dec = getDecodedObject(o);
     sds s = objectGetVal(dec);
     uint64_t len = sdslen(s), lo = 0, hi = 0, span = 0;
@@ -1025,6 +1029,90 @@ static void mmoHllCanon(serverDb *db, robj *key) {
     mmo.applying--;
 }
 
+/* The options of INCREX: the position of the increment (by, 0 if none) and of the TTL option (ttl, 0 if none). */
+typedef struct mmoIncrexOpts {
+    int by, flt, ttl, persist, enx, cond, bounds;
+} mmoIncrexOpts;
+
+static int mmoIsToken(robj *a, const char *t) {
+    return sdsEncodedObject(a) && !strcasecmp(objectGetVal(a), t);
+}
+
+/* Parse the options of INCREX (arguments 2 to inc). Return 0 if they are not valid: INCREX then fails. */
+static int mmoIncrexParse(robj **in, int inc, mmoIncrexOpts *x) {
+    memset(x, 0, sizeof(*x));
+    for (int i = 2; i < inc; i++) {
+        robj *a = in[i];
+        int by = mmoIsToken(a, "BYINT") || mmoIsToken(a, "BYFLOAT");
+        int bound = mmoIsToken(a, "LBOUND") || mmoIsToken(a, "UBOUND");
+        int ttl = mmoIsToken(a, "EX") || mmoIsToken(a, "PX") || mmoIsToken(a, "EXAT") || mmoIsToken(a, "PXAT");
+        if ((by || bound || ttl) && i + 1 >= inc) return 0;
+        if (by) {
+            x->by = i + 1;
+            x->flt = mmoIsToken(a, "BYFLOAT");
+        } else if (ttl) {
+            x->ttl = i;
+        } else if (bound || mmoIsToken(a, "SATURATE")) {
+            x->bounds = 1;
+        } else if (mmoIsToken(a, "NX") || mmoIsToken(a, "XX")) {
+            x->cond = 1;
+        } else if (mmoIsToken(a, "PERSIST")) {
+            x->persist = 1;
+        } else if (mmoIsToken(a, "ENX")) {
+            x->enx = 1;
+        } else {
+            return 0;
+        }
+        if (by || bound || ttl) i++;
+    }
+    return 1;
+}
+
+/* The inner command of a local INCREX on key (*inp, *incp arguments):
+ * - without NX, XX, a TTL option, PERSIST, ENX, LBOUND, UBOUND and SATURATE it is INCRBY (BYINT, or no option) or
+ *   INCRBYFLOAT (BYFLOAT), with the TTL of the key: it goes out as such a counter write
+ * - else its TTL option becomes PXAT with the time that INCREX computes, so that all nodes set the same TTL.
+ * Return 0 if INCREX sets a TTL that is before the time of the command: it deletes the key, and goes out as a full
+ * write (DEL). */
+static int mmoIncrexForm(robj ***inp, int *incp, serverDb *db, robj *key) {
+    robj **in = *inp;
+    int inc = *incp;
+    mmoIncrexOpts x;
+    if (!mmoIncrexParse(in, inc, &x)) return 1;
+    if (x.ttl) {
+        long long v;
+        int sec = mmoIsToken(in[x.ttl], "EX") || mmoIsToken(in[x.ttl], "EXAT");
+        int rel = mmoIsToken(in[x.ttl], "EX") || mmoIsToken(in[x.ttl], "PX");
+        if (getLongLongFromObject(in[x.ttl + 1], &v) != C_OK || v <= 0 || (sec && v > LLONG_MAX / 1000)) return 1;
+        if (sec) v *= 1000;
+        if (rel && v > LLONG_MAX - commandTimeSnapshot()) return 1;
+        if (rel) v += commandTimeSnapshot();
+        robj *o = dbFind(db, objectGetVal(key));
+        if (!(x.enx && o && getExpire(db, key) != -1) && checkAlreadyExpired(v)) return 0;
+        decrRefCount(in[x.ttl]);
+        decrRefCount(in[x.ttl + 1]);
+        in[x.ttl] = createStringObject("PXAT", 4);
+        in[x.ttl + 1] = createObject(OBJ_STRING, sdsfromlonglong(v));
+        return 1;
+    }
+    if (x.cond || x.persist || x.enx || x.bounds) return 1;
+    robj **out = zmalloc(sizeof(robj *) * 3);
+    out[0] = x.flt ? createStringObject("INCRBYFLOAT", 11) : createStringObject("INCRBY", 6);
+    out[1] = in[1];
+    incrRefCount(in[1]);
+    if (x.by) {
+        out[2] = in[x.by];
+        incrRefCount(in[x.by]);
+    } else {
+        out[2] = createStringObject("1", 1);
+    }
+    for (int i = 0; i < inc; i++) decrRefCount(in[i]);
+    zfree(in);
+    *inp = out;
+    *incp = 3;
+    return 1;
+}
+
 /* Run the write of an entry (argv: the inner command). Return 1 if it changed the data set. */
 static int mmoExec(mmoKey *k, mmoEntry *en, robj **argv, int argc) {
     serverDb *db = createDatabaseIfNeeded(k->dbid);
@@ -1142,6 +1230,10 @@ static void mmoUndoString(serverDb *db, robj *key, mmoEntry *en) {
             setKey(NULL, db, key, &v, SETKEY_KEEPTTL | SETKEY_ALREADY_EXIST | SETKEY_NO_SIGNAL);
         else
             dbAdd(db, key, &v);
+        if (en->cmd == MMO_CMD_INCREX && mmoExpire(en) != -1)
+            setExpire(NULL, db, key, mmoExpire(en));
+        else if (en->cmd == MMO_CMD_INCREX)
+            removeExpire(db, key);
         return;
     }
     o = dbUnshareStringValue(db, key, o);
@@ -1220,6 +1312,7 @@ static void mmoUndo(mmoKey *k, mmoEntry *en) {
 typedef struct mmoEmit {
     int key_level;
     int any_full;
+    int ttl;
     mmoEntry **puts;
     size_t nputs, capputs;
 } mmoEmit;
@@ -1231,6 +1324,7 @@ static void mmoEmitPut(mmoEmit *em, mmoEntry *en) {
     }
     em->puts[em->nputs++] = en;
     if (en->flags & (MMO_FULL | MMO_EXPIRED | MMO_CREATED)) em->any_full = 1;
+    if (en->cmd == MMO_CMD_INCREX) em->ttl = 1;
 }
 
 static int mmoSlot(robj *key) {
@@ -1463,6 +1557,16 @@ static void mmoEmitValue(mmoKey *k, robj *o) {
     decrRefCount(dec);
 }
 
+/* The TTL of a key after a rewind that applied INCREX again (MVCCSTATE OPSTTL, -1 is no TTL). */
+static void mmoEmitTtl(mmoKey *k) {
+    serverDb *db = createDatabaseIfNeeded(k->dbid);
+    long long when = dbFind(db, objectGetVal(k->key)) ? getExpire(db, k->key) : -1;
+    robj *rec[4] = {createStringObject("MVCCSTATE", 9), createStringObject("OPSTTL", 6),
+                    createObject(OBJ_STRING, mmoComposeKeyObj(k->dbid, k->key)), createStringObjectFromLongLong(when)};
+    alsoPropagate(-1, rec, 4, PROPAGATE_AOF | PROPAGATE_REPL, mmoSlot(k->key));
+    for (int i = 0; i < 4; i++) decrRefCount(rec[i]);
+}
+
 static void mmoEmitFullKey(mmoKey *k) {
     int argc;
     robj **argv = replicationMMFullKeyArgv(k->dbid, k->key, &argc);
@@ -1563,6 +1667,7 @@ static void mmoEmitChange(mmoKey *k, mmoEmit *em) {
         mmoEmitValue(k, o);
     else if (strings)
         mmoEmitRanges(k, em);
+    if (em->ttl) mmoEmitTtl(k);
     for (size_t i = 0; i < em->nputs; i++) {
         mmoEntry *en = em->puts[i];
         if (en->kind == MMO_STRING) continue;
@@ -1877,6 +1982,11 @@ int mmOpsBeforeCall(client *c, mmOpsCall *mc) {
         in[2] = createStringObject("", 0);
     } else {
         for (int i = 0; i < c->argc; i++) in[i] = getDecodedObject(c->argv[i]);
+        if (c->cmd->proc == increxCommand && !mmoIncrexForm(&in, &inc, c->db, in[1])) {
+            for (int i = 0; i < inc; i++) decrRefCount(in[i]);
+            zfree(in);
+            return 0;
+        }
     }
     sds elem = NULL;
     int kind = pfmerge ? MMO_STRING : mmoInnerKind(in, inc, &elem);
@@ -2251,6 +2361,25 @@ static mmoKey *mmoKeyForComposed(const char *mvcc_key, size_t len) {
     return k;
 }
 
+/* MVCCSTATE OPSTTL: the TTL of a string key after a rewind of its source, -1 is no TTL. */
+int mmOpsSetTtl(const char *mvcc_key, size_t len, long long when) {
+    int dbid = mmoComposedDb(mvcc_key, len);
+    if (dbid < 0 || when < -1) return C_ERR;
+    serverDb *db = createDatabaseIfNeeded(dbid);
+    robj *key = createStringObject(mvcc_key + sizeof(uint64_t), len - sizeof(uint64_t));
+    if (dbFind(db, objectGetVal(key))) {
+        mmo.applying++;
+        if (when == -1)
+            removeExpire(db, key);
+        else
+            setExpire(NULL, db, key, when);
+        mmo.applying--;
+        server.dirty++;
+    }
+    decrRefCount(key);
+    return C_OK;
+}
+
 /* MVCCSTATE OPSVAL: the value of a string key after a rewind of its source. The log and the TTL of the key stay. */
 int mmOpsSetValue(const char *mvcc_key, size_t len, const char *val, size_t vlen) {
     int dbid = mmoComposedDb(mvcc_key, len);
@@ -2438,6 +2567,7 @@ static robj *mmoUndoOnValue(robj *v, long long *expire, mmoEntry *en, robj *key,
             decrRefCount(v);
             v = mmoStringValue(s);
             sdsfree(s);
+            if (en->cmd == MMO_CMD_INCREX) *expire = mmoExpire(en);
         } else if (en->kind == MMO_HASH && v->type == OBJ_HASH) {
             long long cur;
             if (en->flags & MMO_DELTA) {

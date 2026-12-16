@@ -1,4 +1,4 @@
-# Partial writes in clock order (spec 017): APPEND, SETRANGE, SETBIT, BITFIELD, PFADD, PFMERGE, the INCR commands, HINCRBY, HINCRBYFLOAT, ZINCRBY and ZADD INCR go out as MMOP.
+# Partial writes in clock order (spec 017): APPEND, SETRANGE, SETBIT, BITFIELD, PFADD, PFMERGE, the INCR commands, INCREX, HINCRBY, HINCRBYFLOAT, ZINCRBY and ZADD INCR go out as MMOP.
 # The convergence cases apply the same RREPLAY frames in all orders, each order to a different key. All keys must have the state of the clock order.
 # The frames of one origin come out of order, so the servers that get them pause the GC (it removes the entries that are older than the progress of an origin).
 
@@ -121,6 +121,31 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
     test {MM ops: ZINCRBY and ZADD INCR converge to the clock order} {
         mmo_converge $peer o:z {{100 ZADD KEY 1 a}} {{200 OP ZINCRBY 2 a} {300 OP ZADD INCR 10 a} {250 OP ZADD XX INCR 5 b} {260 OP ZINCRBY 1 b}}
         assert_equal {a 13 b 1} [lsort -stride 2 [r zrange o:z:0 0 -1 withscores]]
+    }
+
+    test {MM ops: INCREX with NX, XX, LBOUND, UBOUND and SATURATE converges to the clock order} {
+        mmo_converge $peer o:ixb {{100 SET KEY 5}} {{200 OP INCREX BYINT 3 UBOUND 9 SATURATE} {220 OP INCREX NX} {250 OP INCR} {280 OP INCREX BYINT 4 UBOUND 10 SATURATE} {300 OP INCREX BYINT -20 LBOUND 0}}
+        assert_equal 10 [r get o:ixb:0]
+        mmo_converge $peer o:ixf {{100 SET KEY 1.5}} {{200 OP INCREX BYFLOAT 0.25 UBOUND 2} {300 OP INCREX XX BYFLOAT 2 UBOUND 4}}
+        assert_equal 3.75 [r get o:ixf:0]
+    }
+
+    test {MM ops: INCREX with PXAT, PERSIST and ENX converges to the clock order with the TTL} {
+        set f1 [expr {[clock milliseconds] + 100000000}]
+        set f2 [expr {$f1 + 1000}]
+        set f3 [expr {$f1 + 2000}]
+        mmo_converge $peer o:ixt {{100 SET KEY 1}} [list "200 OP INCREX PXAT $f1" "300 OP INCREX BYINT 2 PXAT $f2 ENX" "250 OP INCREX PERSIST" "400 OP INCREX XX PXAT $f3 ENX"]
+        assert_equal 6 [r get o:ixt:0]
+        assert_equal $f2 [r pexpiretime o:ixt:0]
+        mmo_converge $peer o:ixk [list "100 SET KEY 1 PXAT $f1"] {{200 OP INCREX BYINT 2 UBOUND 100} {300 OP INCREX XX}}
+        assert_equal 4 [r get o:ixk:0]
+        assert_equal $f1 [r pexpiretime o:ixk:0]
+    }
+
+    test {MM ops: INCREX with a TTL before the time now but after the time of its entry keeps the key for the newer entries} {
+        mmo_converge $peer o:ixp {{100 SET KEY 1}} {{200 OP INCREX PXAT 5000} {300 OP INCREX BYINT 10 PERSIST}}
+        assert_equal 12 [r get o:ixp:0]
+        assert_equal -1 [r pttl o:ixp:0]
     }
 
     test {MM ops: PFADD and PFMERGE converge} {
@@ -429,6 +454,48 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         assert_equal 1 [r pfcount o:outm]
     }
 
+    test {MM ops: a client INCREX goes out as a counter write, or as INCREX with an absolute TTL, or as a full write if its TTL is before now} {
+        r set o:oxe 1 PX 100000000
+        r set o:oxd 5
+        set repl [attach_to_replication_stream]
+        r increx o:oxp
+        r increx o:oxp BYINT 5
+        r increx o:oxf BYFLOAT 1.5
+        r increx o:oxt EX 100000 BYINT 2
+        r increx o:oxn NX
+        r increx o:oxb BYINT 2 UBOUND 10
+        r increx o:oxt PERSIST
+        r increx o:oxe PXAT 5000 ENX
+        r increx o:oxd PXAT 5000
+        r set o:end 1
+        set frames {}
+        while 1 {
+            set cmd [read_from_replication_stream $repl]
+            if {$cmd eq {}} {fail "no end frame in the replication stream"}
+            if {[string tolower [lindex $cmd 0]] ne {rreplay}} continue
+            lappend frames [lrange $cmd 5 end]
+            if {[lrange $cmd 5 end] eq {set o:end 1}} break
+        }
+        close_replication_stream $repl
+        assert_match {MMOP o:oxp * INCRBY 1} [lindex $frames 0]
+        assert_match {MMOP o:oxp * INCRBY 5} [lindex $frames 1]
+        assert_match {MMOP o:oxf * INCRBYFLOAT 1.5} [lindex $frames 2]
+        set f [lindex $frames 3]
+        assert_equal {INCREX PXAT} [string toupper [lrange $f 4 5]]
+        assert_equal {BYINT 2} [lrange $f 7 8]
+        assert_range [lindex $f 6] [expr {[clock milliseconds] + 99000000}] [expr {[clock milliseconds] + 100000000}]
+        assert {[string match -nocase {MMOP o:oxn * INCREX NX} [lindex $frames 4]]}
+        assert {[string match -nocase {MMOP o:oxb * INCREX BYINT 2 UBOUND 10} [lindex $frames 5]]}
+        assert {[string match -nocase {MMOP o:oxt * INCREX PERSIST} [lindex $frames 6]]}
+        assert {[string match -nocase {MMOP o:oxe * INCREX PXAT 5000 ENX} [lindex $frames 7]]}
+        assert {[string tolower [lindex $frames 8]] in {{del o:oxd} {unlink o:oxd}}}
+        assert_equal {set o:end 1} [lindex $frames 9]
+        assert_equal 6 [r get o:oxp]
+        assert_equal 2 [r get o:oxe]
+        assert_equal 0 [r exists o:oxd]
+        assert_equal -1 [r pttl o:oxt]
+    }
+
     test {MM ops: MMOP is refused from a normal client} {
         assert_error {*only for the AOF load*} {r mmop o:refused 100 $::mmo_origin APPEND x}
         assert_equal 0 [r exists o:refused]
@@ -613,6 +680,20 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         assert_equal OK [r debug mm-digest-check]
     }
 
+    test {MM ops: a rewind that applies INCREX again sends the TTL of the key to the AOF} {
+        set f1 [expr {[clock milliseconds] + 100000000}]
+        set f2 [expr {$f1 + 1000}]
+        mmo_apply $peer o:xr [list "100 SET KEY 1" "300 OP INCREX PXAT $f2 ENX" "200 OP INCREX PXAT $f1"]
+        mmo_apply $peer o:xr2 [list "100 SET KEY 1 PXAT $f1" "300 OP INCREX XX" "200 OP INCREX PERSIST"]
+        set want [list 3 $f1 3 -1]
+        assert_equal $want [list [r get o:xr] [r pexpiretime o:xr] [r get o:xr2] [r pttl o:xr2]]
+        assert_morethan [string first "OPSTTL" [mmo_aof_data r]] -1
+        r debug loadaof
+        r select 9
+        assert_equal $want [list [r get o:xr] [r pexpiretime o:xr] [r get o:xr2] [r pttl o:xr2]]
+        assert_equal OK [r debug mm-digest-check]
+    }
+
     test {MM ops: an AOF rewrite keeps the logs of partial writes} {
         set t [expr {[clock microseconds] + 5000000}]
         mmo_apply $peer o:rw [list "$t SET KEY base" "[expr {$t + 200}] OP APPEND a" "[expr {$t + 400}] OP APPEND c"]
@@ -734,6 +815,27 @@ start_server {overrides {save {}}} {
         assert_equal 1000 [$A get m:f]
         assert_equal 2000 [$A strlen m:a]
         assert_equal 1000 [regexp -all a [$A get m:a]]
+        assert_equal OK [$A debug mm-digest-check]
+        assert_equal OK [$B debug mm-digest-check]
+    }
+
+    test {MM ops: concurrent INCREX on two nodes loses no update, and converges with bounds and TTL on both nodes and the replica} {
+        set at [expr {[clock milliseconds] + 100000000}]
+        set ca {}
+        set cb {}
+        for {set i 0} {$i < 500} {incr i} {
+            lappend ca [list increx m:x] [list increx m:xf BYFLOAT 0.5] [list increx m:xb BYINT 3 UBOUND 1000 SATURATE] [list increx m:xt PXAT [expr {$at + $i}]]
+            lappend cb [list increx m:x BYINT 2] [list increx m:xf BYFLOAT 0.5] [list increx m:xb BYINT 2 UBOUND 1000 SATURATE] [list increx m:xt EX 200000 ENX]
+        }
+        mmo_parallel [list [list -1 $ca] [list 0 $cb]]
+        foreach k {m:x m:xf m:xb m:xt} {
+            wait_for_condition 100 100 {[mmo_same [list $A $B $R] $k]} else {fail "$k differs: A=[$A get $k] B=[$B get $k] R=[$R get $k]"}
+        }
+        assert_equal 1500 [$A get m:x]
+        assert_equal 500 [$A get m:xf]
+        assert_equal 1000 [$A get m:xb]
+        assert_equal 1000 [$A get m:xt]
+        assert_morethan [$A pttl m:xt] 0
         assert_equal OK [$A debug mm-digest-check]
         assert_equal OK [$B debug mm-digest-check]
     }
@@ -895,6 +997,40 @@ start_server {overrides {save {}}} {
         assert_equal [$A get m:hrref] [$A get m:hr]
         foreach n [list $A $B $R] { $n debug mm-gc-pause 0 }
     }
+
+    test {MM ops: a rewind that applies INCREX again gives the same TTL on the nodes and the replica} {
+        set t [clock microseconds]
+        set f1 [expr {[clock milliseconds] + 100000000}]
+        set f2 [expr {$f1 + 1000}]
+        set origin [format "7%039d" [incr ::mmo_ocount]]
+        set frames {}
+        lappend frames [list m:xr [list $t @$origin SET KEY 1]] [list m:xr [list [expr {$t + 30}] @$origin OP INCREX PXAT $f2 ENX]]
+        lappend frames [list m:xr [list [expr {$t + 10}] @$origin OP INCREX PXAT $f1]]
+        lappend frames [list m:xr2 [list $t @$origin SET KEY 1 PXAT $f1]] [list m:xr2 [list [expr {$t + 30}] @$origin OP INCREX XX]]
+        lappend frames [list m:xr2 [list [expr {$t + 10}] @$origin OP INCREX PERSIST]]
+        set rid [incr ::mmo_rid]
+        incr ::mmo_rid [llength $frames]
+        foreach {node level} [list $B 0 $A -1] {
+            if {$node eq $B} {$node config set multi-master-no-forward yes}
+            set p [mmo_peer $level]
+            set r $rid
+            foreach kf $frames {
+                set fr [mmo_frame [lindex $kf 0] [lindex $kf 1]]
+                $p rreplay [lindex $fr 0] 9 [incr r] [lindex $fr 1] {*}[lrange $fr 2 end]
+            }
+            $p close
+            $node config set multi-master-no-forward no
+        }
+        assert_equal 3 [$A get m:xr]
+        assert_equal $f1 [$A pexpiretime m:xr]
+        assert_equal 3 [$A get m:xr2]
+        assert_equal -1 [$A pttl m:xr2]
+        foreach k {m:xr m:xr2} {
+            wait_for_condition 50 100 {[mmo_same [list $A $B $R] $k]} else {
+                fail "the TTL of $k differs: A=[$A pexpiretime $k] B=[$B pexpiretime $k] R=[$R pexpiretime $k]"
+            }
+        }
+    }
 }
 }
 }
@@ -912,6 +1048,8 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         $B set g:n 10
         $A hset g:h f 1
         $B hset g:h f 1
+        $A set g:x 1
+        $B set g:x 1
         $A pfadd g:psrc x
         set hb [$A get g:psrc]
         $A set g:p $hb
@@ -920,12 +1058,16 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         $A append g:s A1
         $A incrby g:n 5
         $A hincrby g:h f 10
+        $A increx g:x BYINT 2 PX 100000000 ENX
+        set ta [$A pexpiretime g:x]
         $A pfadd g:p a1
         $A pfadd g:p a2
         after 2
         $B append g:s B1
         $B incrby g:n 100
         $B hincrby g:h f 100
+        after 2
+        $B increx g:x BYINT 5 PX 200000000 ENX
         $B pfadd g:p b1
         $B pfadd g:p b2
         after 2
@@ -942,6 +1084,8 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         assert_equal 115 [$A get g:n]
         assert_equal 111 [$A hget g:h f]
         assert_equal [$A hget g:h f] [$B hget g:h f]
+        assert_equal {8 8} [list [$A get g:x] [$B get g:x]]
+        assert_equal [list $ta $ta] [list [$A pexpiretime g:x] [$B pexpiretime g:x]]
         wait_for_condition 50 100 {[$A get g:p] eq [$B get g:p]} else {fail "g:p differs"}
         $A set g:pref $hb
         $A pfadd g:pref a1 a2 a3 b1 b2

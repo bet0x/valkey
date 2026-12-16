@@ -6788,6 +6788,7 @@ static dictType mvccNameSetDictType = {
  *   OPS <mvcc-key> <log>: the log of partial writes of a key (mm_ops.c), an empty log is no log
  *   OPSPUT <mvcc-key> <entries>: entries that a rewind put in the log of a key
  *   OPSVAL <mvcc-key> <value>: the value of a string key after a rewind, the log and the TTL of the key stay
+ *   OPSTTL <mvcc-key> <ms>: the TTL of a string key after a rewind that applied INCREX again, -1 is no TTL
  *   OPSGC <cutoff>: remove the entries of the logs that are older than the cutoff (to the replicas)
  *   RESET <mvcc-key> <ts>: the reset clock of an expired string key (to the replicas) */
 
@@ -7301,6 +7302,11 @@ void mvccstateCommand(client *c) {
                    sdsEncodedObject(c->argv[j + 2])) {
             sds mk = objectGetVal(c->argv[j + 1]), val = objectGetVal(c->argv[j + 2]);
             if (mmOpsSetValue(mk, sdslen(mk), val, sdslen(val)) != C_OK) break;
+            j += 3;
+        } else if (!strcasecmp(item, "OPSTTL") && j + 2 < c->argc && sdsEncodedObject(c->argv[j + 1]) &&
+                   getLongLongFromObject(c->argv[j + 2], &ts) == C_OK) {
+            sds mk = objectGetVal(c->argv[j + 1]);
+            if (mmOpsSetTtl(mk, sdslen(mk), ts) != C_OK) break;
             j += 3;
         } else if (!strcasecmp(item, "RESET") && j + 2 < c->argc && sdsEncodedObject(c->argv[j + 1]) &&
                    getLongLongFromObject(c->argv[j + 2], &ts) == C_OK && ts > 0) {
