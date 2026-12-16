@@ -53,6 +53,7 @@
 #include <sys/time.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <sys/file.h>
 #include <stdatomic.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -107,6 +108,20 @@ int RDBGeneratedByReplication = 0;
 
 #define MM_UPSTREAMS_STATE_FILENAME "repl-masters.local"
 #define MM_MESH_STATE_FILENAME "mm-mesh.local"
+#define MM_NODE_FILENAME "mm-node.local"
+
+static int mm_node_fd = -1;
+static char mm_node_origin[CONFIG_RUN_ID_SIZE + 1];
+
+/* Return 1 if the RDB has the multi-master state of another node: its origin ID is not the one of mm-node.local (a copy
+ * of the RDB of another node). Not with multi-master-origin-id, the documented way to start from such a copy. */
+static int mmRdbIsForeign(const rdbSaveInfo *rsi) {
+    if (rsi == NULL || server.mm_origin_id_config != NULL || mm_node_origin[0] == '\0' || rsi->mm_origin_id[0] == '\0') return 0;
+    if (strlen(rsi->mm_origin_id) != CONFIG_RUN_ID_SIZE) return 0;
+    for (int i = 0; i < CONFIG_RUN_ID_SIZE; i++)
+        if (!isxdigit((unsigned char)rsi->mm_origin_id[i])) return 0;
+    return strcasecmp(mm_node_origin, rsi->mm_origin_id) != 0;
+}
 
 /* Bumped by every cancelReplicationHandshake() that cancels a sync. Loading
  * a primary RDB from disk processes events, and one of them (e.g. a cluster
@@ -1683,6 +1698,7 @@ static int decodeRdbUpstreamRuntime(sds encoded, sds *host, int *port, unsigned 
 
 /* Restore the upstream list at startup:
  * - repl-masters.local has priority: after a full sync the RDB file can be the snapshot of a peer, with its upstreams
+ * - the upstreams of the RDB of another node are not used (mmRdbIsForeign())
  * - an RDB loaded by a full sync does not change the local upstreams (they are relative to the peer)
  * - if the primary is not valid (none, this node, or not in the list), select one of the upstreams */
 void replicationApplyRdbConfiguredUpstreams(const rdbSaveInfo *rsi) {
@@ -1705,7 +1721,7 @@ void replicationApplyRdbConfiguredUpstreams(const rdbSaveInfo *rsi) {
         return;
     }
 
-    if (rsi == NULL || rsi->repl_masters_count <= 0 || rsi->repl_masters == NULL) return;
+    if (rsi == NULL || rsi->repl_masters_count <= 0 || rsi->repl_masters == NULL || mmRdbIsForeign(rsi)) return;
 
     if (server.multi_master && server.primary != NULL) {
         syncUpstreamRuntimeWithConfigured();
@@ -1748,9 +1764,9 @@ void replicationApplyRdbConfiguredUpstreams(const rdbSaveInfo *rsi) {
 
 /* Load the upstream links and their queued frames of the RDB. In cluster mode the links to the nodes of the peer clusters
  * are made again here: the maps of the peer clusters are read later. A queued frame is then sent as a moved frame,
- * because the order of the frames on its next link is not known. */
+ * because the order of the frames on its next link is not known. Not from the RDB of another node (mmRdbIsForeign()). */
 void replicationApplyRdbUpstreamRuntimeState(const rdbSaveInfo *rsi) {
-    if (rsi == NULL || rsi->repl_runtime_count <= 0 || rsi->repl_runtime_entries == NULL) return;
+    if (rsi == NULL || rsi->repl_runtime_count <= 0 || rsi->repl_runtime_entries == NULL || mmRdbIsForeign(rsi)) return;
     if (server.upstream_runtime == NULL) return;
     int cluster_links = server.cluster_enabled && server.active_replica && server.multi_master;
 
@@ -2012,16 +2028,108 @@ static int isValidReplicationUUID(sds uuid) {
 
 #define MVCC_MERGE_BATCH 1024
 #define RREPLAY_DEDUP_MAX_ENTRIES 10000
+
+/* Lock mm-node.local in the dir while the node runs with multi-master, and read the origin ID that it holds.
+ * Two nodes must not use one dir: they write the RDB, the AOF and the multi-master files of each other.
+ * Return C_ERR if another process has the lock. */
+int replicationMMNodeLock(void) {
+    if (mm_node_fd != -1) return C_OK;
+#if !defined(__sun)
+    int fd = open(MM_NODE_FILENAME, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (fd == -1) {
+        serverLog(LL_WARNING, "Can't open %s in order to acquire a lock: %s", MM_NODE_FILENAME, strerror(errno));
+        return C_ERR;
+    }
+    if (flock(fd, LOCK_EX | LOCK_NB) == -1) {
+        if (errno == EWOULDBLOCK)
+            serverLog(LL_WARNING, "The dir of this node is used by another multi-master node (%s is locked). Each node must have its own dir.", MM_NODE_FILENAME);
+        else
+            serverLog(LL_WARNING, "Impossible to lock %s: %s", MM_NODE_FILENAME, strerror(errno));
+        close(fd);
+        return C_ERR;
+    }
+    char buf[CONFIG_RUN_ID_SIZE + 1];
+    ssize_t n = pread(fd, buf, CONFIG_RUN_ID_SIZE, 0);
+    mm_node_origin[0] = '\0';
+    if (n == CONFIG_RUN_ID_SIZE) {
+        buf[CONFIG_RUN_ID_SIZE] = '\0';
+        sds id = sdsnew(buf);
+        if (isValidReplicationUUID(id)) memcpy(mm_node_origin, buf, sizeof(mm_node_origin));
+        sdsfree(id);
+    }
+    mm_node_fd = fd;
+#endif
+    return C_OK;
+}
+
+void replicationMMNodeUnlock(void) {
+    if (mm_node_fd == -1) return;
+    close(mm_node_fd);
+    mm_node_fd = -1;
+    mm_node_origin[0] = '\0';
+}
+
+/* The dir changed (CONFIG SET dir): lock mm-node.local of the new dir, and keep its origin ID up to date. The same
+ * file (the same dir, also by another path) keeps its lock: a second lock of it would fail. Return C_ERR, with the lock
+ * of the old dir kept, if another node uses the new dir: CONFIG SET then sets the old dir again. */
+int replicationMMNodeMove(void) {
+    if (mm_node_fd == -1) return C_OK;
+    struct stat cur, next;
+    if (fstat(mm_node_fd, &cur) == 0 && stat(MM_NODE_FILENAME, &next) == 0 && cur.st_dev == next.st_dev && cur.st_ino == next.st_ino)
+        return C_OK;
+    int old_fd = mm_node_fd;
+    char old_origin[sizeof(mm_node_origin)];
+    memcpy(old_origin, mm_node_origin, sizeof(old_origin));
+    mm_node_fd = -1;
+    if (replicationMMNodeLock() == C_ERR) {
+        mm_node_fd = old_fd;
+        memcpy(mm_node_origin, old_origin, sizeof(mm_node_origin));
+        return C_ERR;
+    }
+    close(old_fd);
+    replicationMMNodeSave();
+    return C_OK;
+}
+
+/* A forked child must not keep the lock: else the node can not start again while the child runs. */
+void replicationMMNodeCloseInChild(void) {
+    if (mm_node_fd != -1) close(mm_node_fd);
+}
+
+/* Write the origin ID of this node to mm-node.local when it changed. */
+void replicationMMNodeSave(void) {
+    if (mm_node_fd == -1 || server.mm_origin_id[0] == '\0' || !strcmp(mm_node_origin, server.mm_origin_id)) return;
+    char buf[CONFIG_RUN_ID_SIZE + 1];
+    memcpy(buf, server.mm_origin_id, CONFIG_RUN_ID_SIZE);
+    buf[CONFIG_RUN_ID_SIZE] = '\n';
+    if (ftruncate(mm_node_fd, 0) == -1 || pwrite(mm_node_fd, buf, sizeof(buf), 0) != (ssize_t)sizeof(buf) || fsync(mm_node_fd) == -1) {
+        serverLog(LL_WARNING, "Unable to write the origin ID to %s: %s", MM_NODE_FILENAME, strerror(errno));
+        return;
+    }
+    memcpy(mm_node_origin, server.mm_origin_id, sizeof(mm_node_origin));
+}
+
 /* Use the origin ID of the multi-master-origin-id config, else the origin ID of the RDB loaded at startup. Call it before
  * the other multi-master state of the RDB is applied: replicationMMCoverLoad() must know the own origin ID, else it
- * adds the own origin as a peer origin, and this node is never closed (mmOriginProgressLocalClosed()). */
+ * adds the own origin as a peer origin, and this node is never closed (mmOriginProgressLocalClosed()).
+ * An RDB with another origin ID than mm-node.local is a copy of the RDB of another node: this node keeps its origin ID,
+ * else both nodes have one origin ID and each drops the frames of the other. */
 void replicationApplyRdbOrigin(const rdbSaveInfo *rsi) {
     if (rsi == NULL) return;
     if (server.mm_origin_id_config != NULL) {
         memcpy(server.mm_origin_id, server.mm_origin_id_config, sizeof(server.mm_origin_id));
     } else if (rsi->mm_origin_id[0] != '\0') {
         sds id = sdsnew(rsi->mm_origin_id);
-        if (isValidReplicationUUID(id)) memcpy(server.mm_origin_id, rsi->mm_origin_id, sizeof(server.mm_origin_id));
+        if (isValidReplicationUUID(id)) {
+            if (mmRdbIsForeign(rsi)) {
+                serverLog(LL_WARNING,
+                          "The RDB has the multi-master state of another node (origin ID %s): a copy of the RDB of another node, or of a node that used this dir before. This node keeps its origin ID %s (%s).",
+                          rsi->mm_origin_id, mm_node_origin, MM_NODE_FILENAME);
+                memcpy(server.mm_origin_id, mm_node_origin, sizeof(server.mm_origin_id));
+            } else {
+                memcpy(server.mm_origin_id, rsi->mm_origin_id, sizeof(server.mm_origin_id));
+            }
+        }
         sdsfree(id);
     }
     if (rsi->rreplay_seq > server.rreplay_seq) server.rreplay_seq = rsi->rreplay_seq;
@@ -2036,6 +2144,7 @@ void replicationInitOrigin(void) {
     if (now > server.rreplay_seq) server.rreplay_seq = now;
     server.rreplay_boot_seq = server.rreplay_seq + 1;
     mmCoverEnsureToken();
+    replicationMMNodeSave();
     if (server.active_replica && server.multi_master) serverLog(LL_NOTICE, "Multi-master origin ID: %s", server.mm_origin_id);
     if (server.multi_master && !server.cluster_enabled) mmMeshLoad();
 }
@@ -2050,6 +2159,7 @@ static void replicationOriginIdConflict(client *c) {
     server.mm_applied_own = 0;
     serverLog(LL_WARNING, "Replica %s has the multi-master origin ID of this node (%s). New origin ID: %s",
               replicationGetReplicaName(c), old, server.mm_origin_id);
+    replicationMMNodeSave();
 }
 
 static int rreplayFrameAlreadySeen(sds origin_uuid, unsigned long long replay_id) {
@@ -16161,18 +16271,20 @@ static void replicationMMAfterMerge(void) {
               mm_merge_changes, server.replid, disconnected);
 }
 
-/* Multi-master: at startup, the replication ID from the RDB is the own ID of this node only if the RDB says so.
+/* Multi-master: at startup, the replication ID from the RDB is the own ID of this node only if the RDB says so, and
+ * the RDB is from this node (mmRdbIsForeign()).
  * Also note if the RDB is the last save before a shutdown (mm-shutdown-save): then its replay queues are complete.
  * An RDB from a node that took the ID of its primary (MM off, or an older version) can have the ID of another node,
  * with a different history: use a new ID, and do not PSYNC with it. */
 void replicationMMOwnReplidAfterLoad(const rdbSaveInfo *rsi, int rsi_is_valid) {
-    server.mm_loaded_shutdown_save = rsi != NULL && rsi->mm_shutdown_save[0] != '\0' && !strcmp(rsi->mm_shutdown_save, rsi->mm_origin_id);
+    int foreign = mmRdbIsForeign(rsi);
+    server.mm_loaded_shutdown_save = rsi != NULL && !foreign && rsi->mm_shutdown_save[0] != '\0' && !strcmp(rsi->mm_shutdown_save, rsi->mm_origin_id);
     if (!server.active_replica || !server.multi_master || server.cluster_enabled) {
         server.mm_own_replid = 0;
         return;
     }
     server.mm_own_replid = 1;
-    if (!rsi_is_valid || rsi == NULL || !strcmp(rsi->mm_own_replid, rsi->repl_id)) return;
+    if (!rsi_is_valid || rsi == NULL || (!foreign && !strcmp(rsi->mm_own_replid, rsi->repl_id))) return;
     if (iAmPrimary()) {
         clearReplicationId2();
     } else {

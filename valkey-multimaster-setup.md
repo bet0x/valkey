@@ -371,7 +371,8 @@ valkey-cli -p 6379 CONFIG SET multi-master-no-forward no
    - Join again: `MULTIMASTER ADD` on the removed node, or of the removed node on a node of the mesh. A new node at the address of a removed node joins in the same way.
    - A node that gets a new address (a new IP after a restart, `replica-announce-ip`, a new port) sends it on its links, and the other nodes move their upstream to the new address.
    - All nodes must reach the address of each node: the `replica-announce-ip` of the node, else the local address of its links. Set the same value of `multi-master-auto-mesh` on all masters. A node with `no` ignores the table.
-19. Treat this guide as an experimental validation setup.
+19. Each node must have its own `dir`. A multi-master node keeps its origin ID in `mm-node.local` in its `dir` and locks this file. A second multi-master node with the same `dir` does not start ("The dir of this node is used by another multi-master node"), and `CONFIG SET dir` or `CONFIG SET multi-master yes` with such a `dir` gives an error. A `dump.rdb` with another origin ID than `mm-node.local` (a copy of the RDB of another node) gives its data, but the node keeps its origin ID, does not take the upstreams, the replay queues and the replication ID of the RDB, repairs from its own upstreams as after a crash (merges), and logs "The RDB has the multi-master state of another node". With `multi-master-origin-id` set, the node takes the RDB as its own.
+20. Treat this guide as an experimental validation setup.
 
 ## 10) Multi-master between clusters (cluster mode)
 

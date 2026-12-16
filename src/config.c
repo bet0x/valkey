@@ -2699,7 +2699,14 @@ static int isValidMptcp(int val, const char **err) {
 
 /* With multi-master on, the replication ID of the node must be its own ID. */
 static int updateMultiMaster(const char **err) {
-    UNUSED(err);
+    if (server.multi_master_config && replicationMMNodeLock() == C_ERR) {
+        *err = "the dir is used by another multi-master node";
+        return 0;
+    }
+    if (server.multi_master_config)
+        replicationMMNodeSave();
+    else
+        replicationMMNodeUnlock();
     replicationMMUpdateActive();
     return 1;
 }
@@ -3166,6 +3173,10 @@ static int setConfigDirOption(standardConfig *config, sds *argv, int argc, const
     }
     if (chdir(argv[0]) == -1) {
         *err = strerror(errno);
+        return 0;
+    }
+    if (replicationMMNodeMove() == C_ERR) {
+        *err = "the dir is used by another multi-master node";
         return 0;
     }
     return 1;

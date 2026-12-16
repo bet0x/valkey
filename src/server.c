@@ -8055,6 +8055,7 @@ void closeChildUnusedResourceAfterFork(void) {
     closeListeningSockets(0);
     if (server.cluster_enabled && server.cluster_config_file_lock_fd != -1)
         close(server.cluster_config_file_lock_fd); /* don't care if this fails */
+    replicationMMNodeCloseInChild();
 
     /* Clear server.pidfile, this is the parent pidfile which should not
      * be touched (or deleted) by the child (on exit / crash) */
@@ -8756,6 +8757,7 @@ __attribute__((weak)) int main(int argc, char **argv) {
     if (!server.sentinel_mode) {
         /* Things not needed when running in Sentinel mode. */
         serverLog(LL_NOTICE, "Server initialized");
+        if (server.multi_master_config && replicationMMNodeLock() == C_ERR) exit(1);
         aofLoadManifestFromDisk();
         loadDataFromDisk();
         replicationInitOrigin();

@@ -608,3 +608,117 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         assert_error {*multi-master-origin-id*} {r config set multi-master-origin-id 0123456789abcdef0123456789abcdef01234568}
     }
 }
+
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes enable-protected-configs yes}} {
+    start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes enable-protected-configs yes}} {
+        set dir0 [lindex [R 0 config get dir] 1]
+        set dir1 [lindex [R 1 config get dir] 1]
+
+        test {MM node keeps its origin ID in mm-node.local, also after a new origin ID} {
+            assert_equal [status r mm_origin_id] [string trim [exec cat $dir0/mm-node.local]]
+            set id [status r mm_origin_id]
+            set c [valkey_client]
+            catch {$c replconf uuid $id}
+            $c close
+            assert_not_equal $id [status r mm_origin_id]
+            assert_equal [status r mm_origin_id] [string trim [exec cat $dir0/mm-node.local]]
+        }
+
+        test {MM node does not start in the dir of another multi-master node} {
+            set port [find_available_port $::baseport $::portcount]
+            set log $dir0/second.log
+            assert_equal 1 [catch {exec $::VALKEY_SERVER_BIN --port $port --dir $dir0 --active-replica yes --multi-master yes --logfile $log}]
+            assert_match "*The dir of this node is used by another multi-master node*" [exec cat $log]
+            assert_equal PONG [r ping]
+        }
+
+        test {MM node refuses CONFIG SET dir and CONFIG SET multi-master yes with the dir of another multi-master node} {
+            assert_equal OK [R 0 config set dir $dir0]
+            assert_equal OK [R 0 config set dir $dir0/.]
+            assert_error "*used by another multi-master node*" {R 0 config set dir $dir1}
+            assert_equal $dir0 [lindex [R 0 config get dir] 1]
+            assert_equal 0 [count_log_message 0 "Failed restoring"]
+            assert_equal [status r mm_origin_id] [string trim [exec cat $dir0/mm-node.local]]
+            set new $dir0/moved
+            file mkdir $new
+            assert_equal OK [R 0 config set dir $new]
+            assert_equal [status r mm_origin_id] [string trim [exec cat $new/mm-node.local]]
+            assert_equal OK [R 1 config set dir $dir0]
+            assert_equal OK [R 1 config set dir $dir1]
+            assert_equal OK [R 0 config set dir $dir0]
+            assert_equal OK [R 1 config set multi-master no]
+            assert_equal OK [R 1 config set dir $dir0]
+            assert_error "*used by another multi-master node*" {R 1 config set multi-master yes}
+            assert_equal no [lindex [R 1 config get multi-master] 1]
+            assert_equal OK [R 1 config set dir $dir1]
+            assert_equal OK [R 1 config set multi-master yes]
+        }
+
+        test {MM node that loads the RDB of another node keeps its origin ID and does not take its replication ID} {
+            set id0 [status r mm_origin_id]
+            set id1 [s -1 mm_origin_id]
+            R 1 debug populate 100 o:copy
+            close_replication_stream [attach_to_replication_stream_on_connection -1]
+            assert_equal 1 [s -1 repl_backlog_active]
+            R 1 save
+            set replid1 [s -1 master_replid]
+            exec kill -9 [srv 0 pid]
+            file copy -force $dir1/dump.rdb $dir0/dump.rdb
+            restart_server 0 true false
+            assert_equal $id0 [status r mm_origin_id]
+            assert_equal 100 [r dbsize]
+            verify_log_message 0 "*The RDB has the multi-master state of another node (origin ID $id1)*This node keeps its origin ID $id0*" 0
+            assert_not_equal $replid1 [status r master_replid]
+            assert_equal 0000000000000000000000000000000000000000 [status r master_replid2]
+        }
+
+        test {MM node that loads the RDB of another node does not take its upstreams} {
+            R 1 replicaof add 127.0.0.1 [find_available_port $::baseport $::portcount]
+            R 1 save
+            exec kill -9 [srv 0 pid]
+            file copy -force $dir1/dump.rdb $dir0/dump.rdb
+            restart_server 0 true false
+            assert_equal master [lindex [r role] 0]
+            R 1 replicaof no one
+        }
+
+        test {MM node that loads the last save before a shutdown of another node repairs from its own upstreams} {
+            R 0 replicaof add 127.0.0.1 [find_available_port $::baseport $::portcount]
+            restart_server -1 true false 1 save
+            exec kill -9 [srv 0 pid]
+            file copy -force $dir1/dump.rdb $dir0/dump.rdb
+            set lines [count_log_lines 0]
+            restart_server 0 true false
+            verify_log_message 0 "*The RDB has the multi-master state of another node*" $lines
+            verify_log_message 0 "*not loaded from the last save before a shutdown*Repair: a merge from each upstream*" $lines
+            R 0 replicaof no one
+        }
+
+        test {MM node starts again while a child of the killed node still runs} {
+            R 0 config set rdb-key-save-delay 5000000
+            R 0 bgsave
+            wait_for_condition 50 100 {
+                [get_child_pid 0] ne {}
+            } else {
+                fail "no child"
+            }
+            set child [get_child_pid 0]
+            exec kill -9 [srv 0 pid]
+            set port [find_available_port $::baseport $::portcount]
+            set log $dir0/restart.log
+            set pid [exec $::VALKEY_SERVER_BIN --port $port --dir $dir0 --save {} --active-replica yes --multi-master yes --logfile $log &]
+            wait_for_condition 50 100 {
+                ![process_is_alive $pid] || [string match "*Ready to accept connections*" [exec cat $log]]
+            } else {
+                fail "the node did not start"
+            }
+            assert_equal 1 [process_is_alive $pid]
+            assert_equal 1 [process_is_alive $child]
+            exec kill -9 $pid
+            exec kill -9 $child
+            wait_for_condition 50 100 {![process_is_alive $pid] && ![process_is_alive $child]} else {fail "the processes did not stop"}
+            restart_server 0 true false
+            assert_equal PONG [r ping]
+        }
+    }
+}
