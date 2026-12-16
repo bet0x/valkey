@@ -53,8 +53,12 @@ int mmOpsForEach(int (*fn)(const char *mvcc_key, size_t len, void *privdata), vo
 unsigned long mmOpsKeyCount(void);
 
 void mmOpsMergeBegin(void);
-int mmOpsMergePeerKey(int dbid, const char *name, size_t len, struct serverObject **valp, long long *expire, const char *state, size_t state_len);
-unsigned long mmOpsMergeEnd(void);
+int mmOpsMergePeerKey(int dbid, const char *name, size_t len, struct serverObject **valp, long long *expire, const char *state, size_t state_len, uint64_t floor);
+unsigned long mmOpsMergeEnd(uint64_t floor);
+uint64_t mmOpsGcFloor(void);
+void mmOpsSetGcFloor(uint64_t floor);
+uint64_t mmOpsMergeLocalFloor(void);
+int mmOpsMergeHasKey(int dbid, const char *name, size_t len);
 
 int mmOpsGc(uint64_t cutoff, long long deadline);
 void mmOpsFold(long long deadline);

@@ -1885,6 +1885,7 @@ typedef struct rdbSaveInfo {
     list *mvcc_elems_aux;                          /* mvcc-elems-N AUX values (sds), element clocks of one key each. */
     list *mm_list_aux;                             /* mm-list-N AUX values (sds): u32 length, key, list state (mm_list.c). */
     list *mm_ops_aux;                              /* mm-ops-N AUX values (sds): u32 length, key, log of partial writes (mm_ops.c). */
+    uint64_t mm_ops_floor;                         /* mm-ops-floor AUX value: the GC floor of the logs of partial writes. */
     char mm_origin_id[CONFIG_RUN_ID_SIZE + 1];     /* mm-origin-id AUX value, or an empty string. */
     unsigned long long rreplay_seq;                /* mm-replay-seq AUX value. */
     char mm_own_replid[CONFIG_RUN_ID_SIZE + 1];    /* mm-own-replid AUX value: the replication ID, if it was this node's own ID (MM). */

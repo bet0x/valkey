@@ -163,6 +163,8 @@ static struct {
     int gc_cycle_removed;
     list *gc_resume;
     uint64_t gc_requested;
+    uint64_t gc_floor;
+    uint64_t merge_floor;
 } mmo;
 
 /* ---------------------------------------------------------------------------------------------------------------- */
@@ -2517,11 +2519,50 @@ unsigned long mmOpsKeyCount(void) {
 
 /* ---------------------------------------------------------------------------------------------------------------- */
 
+/* The highest GC cutoff of this node: it got all writes that are older (mmOpsMergeEnd()). The RDB and the AOF keep it. */
+uint64_t mmOpsGcFloor(void) {
+    return mmo.gc_floor;
+}
+
+void mmOpsSetGcFloor(uint64_t floor) {
+    mmo.gc_floor = floor;
+}
+
+/* The GC floor of this node at the start of the current merge (mmOpsMergeBegin()). */
+uint64_t mmOpsMergeLocalFloor(void) {
+    return mmo.merge_floor;
+}
+
+/* Return 1 if one of the two sides of the current merge has a log of partial writes of the key. */
+int mmOpsMergeHasKey(int dbid, const char *name, size_t len) {
+    if (mmo.merge == NULL) return 0;
+    sds mk = mmoComposeKey(dbid, name, len);
+    int found = dictFind(mmo.merge, mk) != NULL;
+    sdsfree(mk);
+    return found;
+}
+
+static size_t mmoFirstNotOlder(mmoKey *k, uint64_t ts) {
+    size_t lo = 0, hi = k->n;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (mmoAt(k, mid)->ts < ts)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo;
+}
+
 /* A full sync merge (spec 005) merges the base values of the keys, and then applies the union of the partial writes
- * of both sides in clock order (spec 017):
- * - mmOpsMergeBegin(): undo all local entries; keep them for the end
- * - mmOpsMergePeerKey(): undo the peer entries of a loaded key on the loaded value; keep them for the end
- * - mmOpsMergeEnd(): apply the kept entries that are newer than the full write of their target after the merge
+ * of both sides in clock order (spec 017). The GC floor of a side (mmo.gc_floor) is the highest GC cutoff of the side:
+ * the side got all writes that are older, so its values hold each such write that is not in its logs.
+ * - mmOpsMergeBegin(): undo the local entries that are not older than the local floor; keep them for the end
+ * - mmOpsMergePeerKey(): undo the peer entries that are not older than the merge floor (the higher floor of the two
+ *   sides) on the loaded value; keep them for the end
+ * - mmOpsMergeEnd(): apply the kept entries that are not older than the merge floor and newer than the full write of
+ *   their target after the merge. The base value of the side with the higher floor wins over an equal clock, so it
+ *   holds the older entries (mvccMergeFloorCmp() in replication.c).
  * Two entries with the same clock and other writes are a divergence: the entry with the higher write stays (mmoWriteCmp()). */
 static void mmoMergeKeep(const char *mk, size_t len, mmoEntry **e, size_t n) {
     if (mmo.merge == NULL) mmo.merge = dictCreate(&mmoKeyDictType);
@@ -2550,10 +2591,11 @@ static void mmoMergeKeep(const char *mk, size_t len, mmoEntry **e, size_t n) {
     }
 }
 
-/* A full sync merge starts: undo the entries of all keys, so each value is its base value, and keep the entries for
- * mmOpsMergeEnd(). */
+/* A full sync merge starts: undo the entries of all keys that are not older than the GC floor, so each value is its base
+ * value, and keep these entries for mmOpsMergeEnd(). The merge uses this floor (mmo.merge_floor) to its end. */
 void mmOpsMergeBegin(void) {
-    mmOpsMergeEnd();
+    mmOpsMergeEnd(0);
+    mmo.merge_floor = mmo.gc_floor;
     if (mmo.keys == NULL || dictSize(mmo.keys) == 0) return;
     dictIterator *di = dictGetIterator(mmo.keys);
     dictEntry *de;
@@ -2561,7 +2603,7 @@ void mmOpsMergeBegin(void) {
         mmoKey *k = dictGetVal(de);
         sds mk = dictGetKey(de);
         size_t n;
-        mmoEntry **e = mmoUndoTail(k, 0, 1, 0, NULL, 0, &n);
+        mmoEntry **e = mmoUndoTail(k, mmoFirstNotOlder(k, mmo.merge_floor), 1, 0, NULL, 0, &n);
         for (size_t i = 0; i < n; i++) e[i]->flags |= MMO_LOCAL_KEPT;
         mmoMergeKeep(mk, sdslen(mk), e, n);
         zfree(e);
@@ -2658,25 +2700,29 @@ static robj *mmoUndoOnValue(robj *v, long long *expire, mmoEntry *en, robj *key,
     return v;
 }
 
-/* A key of the peer RDB of a merge, with its peer log (state): undo the peer entries on the loaded value (*valp, NULL
- * if the key did not exist before them) and keep them for mmOpsMergeEnd(). Return C_ERR if the log is not valid. */
-int mmOpsMergePeerKey(int dbid, const char *name, size_t len, robj **valp, long long *expire, const char *state, size_t state_len) {
+/* A key of the peer RDB of a merge, with its peer log (state): undo the peer entries that are not older than floor on
+ * the loaded value (*valp, NULL if the key did not exist before them) and keep them for mmOpsMergeEnd(). The older
+ * entries stay in the value. Return C_ERR if the log is not valid. */
+int mmOpsMergePeerKey(int dbid, const char *name, size_t len, robj **valp, long long *expire, const char *state, size_t state_len, uint64_t floor) {
     size_t n;
     mmoEntry **e = mmoDecodeEntries(state, state_len, &n, 1);
     if (e == NULL) return C_ERR;
+    size_t first = 0;
+    while (first < n && e[first]->ts < floor) mmoEntryFree(e[first++]);
     robj *key = createStringObject(name, len);
-    for (size_t i = n; i > 0; i--) *valp = mmoUndoOnValue(*valp, expire, e[i - 1], key, dbid);
+    for (size_t i = n; i > first; i--) *valp = mmoUndoOnValue(*valp, expire, e[i - 1], key, dbid);
     decrRefCount(key);
     sds mk = mmoComposeKey(dbid, name, len);
-    mmoMergeKeep(mk, sdslen(mk), e, n);
+    mmoMergeKeep(mk, sdslen(mk), e + first, n - first);
     sdsfree(mk);
     zfree(e);
     return C_OK;
 }
 
-/* After the merge of the values, or after a merge that failed: apply the kept entries of each key in clock order.
- * Return the number of applied peer entries that this node did not have. */
-unsigned long mmOpsMergeEnd(void) {
+/* After the merge of the values, or after a merge that failed (floor 0): apply the kept entries of each key that are not
+ * older than floor in clock order; the older entries are in the base values. Return the number of applied peer entries
+ * that this node did not have. */
+unsigned long mmOpsMergeEnd(uint64_t floor) {
     if (mmo.merge == NULL) return 0;
     dict *merge = mmo.merge;
     mmo.merge = NULL;
@@ -2692,7 +2738,7 @@ unsigned long mmOpsMergeEnd(void) {
         mmoKeyEmpty(m, 0);
         for (size_t i = 0; i < mn; i++) {
             mmoEntry *en = me[i];
-            if (!mmoFresh(k, en)) {
+            if (en->ts < floor || !mmoFresh(k, en)) {
                 mmoEntryFree(en);
                 continue;
             }
@@ -2708,6 +2754,7 @@ unsigned long mmOpsMergeEnd(void) {
     dictReleaseIterator(di);
     dictRelease(merge);
     if (applied) serverLog(LL_NOTICE, "MM merge: applied %lu partial writes of both sides in clock order", applied);
+    if (floor > mmo.gc_floor) mmo.gc_floor = floor;
     return changes;
 }
 
@@ -2777,6 +2824,7 @@ static void mmoGcDropVictims(mmoGcCtx *gc) {
 /* Remove the entries that are older than the cutoff of the tombstone GC: no frame that is older than the cutoff can
  * come any more. Return 1 at the end of a full scan that removed entries: the replicas then do the same. */
 int mmOpsGc(uint64_t cutoff, long long deadline) {
+    if (cutoff > mmo.gc_floor) mmo.gc_floor = cutoff;
     if (mmo.keys == NULL || cutoff == 0 || dictSize(mmo.keys) == 0) return 0;
     unsigned long long removed = mmo.gc_removed;
     mmoGcCtx gc = {cutoff, listCreate(), deadline, 0};
@@ -2875,6 +2923,7 @@ void mmOpsGcCron(long long deadline) {
 
 /* The GC of all logs with this cutoff now (an AOF load, DEBUG MM-OPS-GC). */
 void mmOpsGcAll(uint64_t cutoff) {
+    if (cutoff > mmo.gc_floor) mmo.gc_floor = cutoff;
     if (mmo.keys == NULL || cutoff == 0) return;
     mmoGcCtx gc = {cutoff, listCreate(), 0, 0};
     unsigned long cursor = 0;
@@ -2894,7 +2943,8 @@ char *mmOpsInfo(char *info) {
                         "mm_ops_gc_removed:%llu\r\n"
                         "mm_ops_commuted:%llu\r\n"
                         "mm_ops_folds:%llu\r\n"
-                        "mm_ops_folded:%llu\r\n",
+                        "mm_ops_folded:%llu\r\n"
+                        "mm_ops_gc_floor:%llu\r\n",
                         mmOpsKeyCount(), mmo.entries, mmo.rewinds, mmo.undone, mmo.lost, mmo.gc_removed, mmo.commuted, mmo.folds,
-                        mmo.folded);
+                        mmo.folded, (unsigned long long)mmo.gc_floor);
 }

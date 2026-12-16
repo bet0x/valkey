@@ -1615,6 +1615,7 @@ void rdbFreeSaveInfo(rdbSaveInfo *rsi) {
         rsi->rreplay_seen_count = 0;
     }
     rsi->mvcc_clock = 0;
+    rsi->mm_ops_floor = 0;
 }
 
 static int rdbSaveInfoEnsureMVCCClockMap(rdbSaveInfo *rsi) {
@@ -4634,6 +4635,8 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
                     if (rsi->mm_list_aux == NULL) rsi->mm_list_aux = listCreate();
                     listAddNodeTail(rsi->mm_list_aux, sdsdup(objectGetVal(auxval)));
                 }
+            } else if (!strcasecmp(objectGetVal(auxkey), "mm-ops-floor")) {
+                if (rsi) rsi->mm_ops_floor = strtoull(objectGetVal(auxval), NULL, 10);
             } else if (!strncasecmp(objectGetVal(auxkey), "mm-ops-", 7)) {
                 if (rsi) {
                     if (rsi->mm_ops_aux == NULL) rsi->mm_ops_aux = listCreate();

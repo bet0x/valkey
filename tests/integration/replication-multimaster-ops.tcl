@@ -863,6 +863,8 @@ start_server {overrides {save {}}} {
         }
         assert_morethan [status $A mm_ops_gc_removed] 0
         assert_equal 0 [status $R mm_ops_keys]
+        assert_morethan [status $A mm_ops_gc_floor] 0
+        assert_morethan [status $R mm_ops_gc_floor] 0
     }
 
     test {MM ops: after an expire, a partial write older than the TTL is lost and a newer one writes a new key} {
@@ -1499,5 +1501,141 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         assert_equal 150000 [r get o:big]
         assert_equal 0 [status r mm_ops_entries]
         assert_equal OK [r debug mm-digest-check]
+    }
+}
+
+# The same partial writes of one origin to A (level -1) and B (level 0), one GC step of A at ts+gca and of B at ts+gcb
+# (the other keys keep their entries that are older than the floor), then a full sync merge of B from A.
+# f:lag has all 100 writes only on the side with the higher GC cutoff.
+proc mmo_floor_case {gca gcb} {
+    set A [srv -1 client]
+    set B [srv 0 client]
+    $A select 9
+    $B select 9
+    $A debug mm-gc-pause 1
+    $B debug mm-gc-pause 1
+    set t [expr {[clock microseconds] + 1000000}]
+    set frames {}
+    lappend frames [list f:c {}] [list f:s [list "$t SET KEY 0"]] [list f:h [list "$t HSET KEY f 0"]] [list f:z [list "$t ZADD KEY 0 m"]] [list f:a [list "$t SET KEY x"]] [list f:lag {}]
+    set rid $::mmo_rid
+    foreach {node level} [list $A -1 $B 0] {
+        set p [mmo_peer $level]
+        set ::mmo_rid $rid
+        foreach kf $frames {
+            set key [lindex $kf 0]
+            mmo_apply $p $key [lindex $kf 1]
+            set n [expr {$key eq {f:lag} && (($level == -1) != ($gca > $gcb)) ? 50 : 100}]
+            for {set i 1} {$i <= 100} {incr i} {
+                set op [dict get {f:c {INCRBY 1} f:s {INCRBY 1} f:h {HINCRBY f 1} f:z {ZINCRBY 1 m} f:a {APPEND y} f:lag {INCRBY 1}} $key]
+                if {$i <= $n} {
+                    mmo_apply $p $key [list "[expr {$t + $i}] OP $op"]
+                } else {
+                    incr ::mmo_rid
+                }
+            }
+        }
+        $p close
+    }
+    assert_equal 0 [$A debug mm-ops-gc [expr {$t + $gca}] step]
+    assert_equal 0 [$B debug mm-ops-gc [expr {$t + $gcb}] step]
+    assert_equal [expr {$t + $gca}] [status $A mm_ops_gc_floor]
+    $B replicaof add [srv -1 host] [srv -1 port]
+    wait_for_condition 100 100 {[status $B master_link_status] eq {up}} else {fail "no link"}
+    wait_for_condition 50 100 {[status $B mm_merge_in_progress] == 0} else {fail "the merge does not end"}
+    assert_equal 100 [$B get f:c]
+    assert_equal 100 [$B get f:s]
+    assert_equal 100 [$B hget f:h f]
+    assert_equal 100 [$B zscore f:z m]
+    assert_equal "x[string repeat y 100]" [$B get f:a]
+    assert_equal 100 [$B get f:lag]
+    assert_equal [expr {$t + ($gca > $gcb ? $gca : $gcb)}] [status $B mm_ops_gc_floor]
+    assert_equal OK [$B debug mm-digest-check]
+}
+
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    test {MM ops: a full sync merge does not apply again the partial writes that the GC of the peer put in its values} {
+        mmo_floor_case 1000 40
+    }
+}
+}
+
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    test {MM ops: a full sync merge does not apply again the partial writes of the peer that the local GC put in the local values} {
+        mmo_floor_case 40 1000
+    }
+}
+}
+
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no appendonly yes aof-use-rdb-preamble no appendfsync always}} {
+    test {MM ops: the RDB and the AOF keep the GC floor} {
+        assert_equal 0 [status r mm_ops_gc_floor]
+        assert_equal OK [r debug mm-ops-gc 123456]
+        assert_equal 123456 [status r mm_ops_gc_floor]
+        r debug reload
+        assert_equal 123456 [status r mm_ops_gc_floor]
+        r bgrewriteaof
+        waitForBgrewriteaof r
+        restart_server 0 true false
+        assert_equal 123456 [status r mm_ops_gc_floor]
+    }
+}
+
+start_server {tags {"repl external:skip"} overrides {save {} repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} repl-diskless-sync-delay 0}} {
+    test {MM ops: with a higher GC floor on the peer, an element without a clock that only the local key has stays} {
+        set A [srv -1 client]
+        set B [srv 0 client]
+        $A hset f:u p 1
+        $B hset f:u u 1
+        foreach n [list $A $B] {
+            $n config set active-replica yes
+            $n config set multi-master yes
+            $n config set replica-read-only no
+        }
+        assert_equal OK [$A debug mm-ops-gc 5000]
+        $B replicaof add [srv -1 host] [srv -1 port]
+        wait_for_condition 100 100 {[status $B master_link_status] eq {up}} else {fail "no link"}
+        wait_for_condition 50 100 {[status $B mm_merge_in_progress] == 0} else {fail "the merge does not end"}
+        assert_equal {p 1 u 1} [lsort -stride 2 [$B hgetall f:u]]
+    }
+}
+}
+
+start_server {tags {"repl external:skip"} overrides {save {} repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} repl-diskless-sync-delay 0}} {
+    test {MM ops: with a higher GC floor on the peer, keys without clocks and without logs keep the merge rules without clocks} {
+        set A [srv -1 client]
+        set B [srv 0 client]
+        $A set f:v1 y
+        $B set f:v1 x
+        $A hset f:v2 e x
+        $B hset f:v2 e y
+        foreach n [list $A $B] {
+            $n config set active-replica yes
+            $n config set multi-master yes
+            $n config set replica-read-only no
+        }
+        $A incrby f:cnt 1
+        $B incrby f:cnt 2
+        assert_morethan [status $A mm_ops_entries] 0
+        assert_equal OK [$A debug mm-ops-gc 5000]
+        $B replicaof add [srv -1 host] [srv -1 port]
+        wait_for_condition 100 100 {[status $B master_link_status] eq {up}} else {fail "no link"}
+        wait_for_condition 50 100 {[status $B mm_merge_in_progress] == 0} else {fail "the merge does not end"}
+        assert_equal y [$B hget f:v2 e]
+        assert_equal x [$B get f:v1]
+        assert_equal 3 [$B get f:cnt]
+    }
+}
+}
+
+start_server {tags {"repl external:skip"} overrides {active-replica yes multi-master yes replica-read-only no}} {
+    test {MM ops: a restart from the RDB keeps the GC floor} {
+        assert_equal OK [r debug mm-ops-gc 777]
+        r save
+        restart_server 0 true false
+        assert_equal 777 [status r mm_ops_gc_floor]
     }
 }
