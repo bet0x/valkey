@@ -42,6 +42,7 @@
 uint64_t replicationMMNextLocalClock(void);
 int replicationMMOpIsFresh(int dbid, robj *keyobj, sds elem, uint64_t ts, const char *tie_break);
 robj **replicationMMFullKeyArgv(int dbid, robj *key, int *argcp);
+void replicationMMFold(int dbid, robj *key, uint64_t ts);
 int hllMergeObject(serverDb *db, robj *key, robj *hll);
 
 typedef struct mmoUndoExt {
@@ -141,6 +142,10 @@ static struct {
     unsigned long long lost;
     unsigned long long gc_removed;
     unsigned long long commuted;
+    unsigned long long folds;
+    unsigned long long folded;
+    sds *fold_keys;
+    size_t fold_n, fold_pos;
     unsigned long gc_cursor;
     int gc_cycle_removed;
 } mmo;
@@ -2376,6 +2381,75 @@ int mmOpsGc(uint64_t cutoff, long long deadline) {
     return 1;
 }
 
+typedef struct mmoFoldCand {
+    sds mk;
+    size_t n;
+} mmoFoldCand;
+
+static int mmoFoldCandCmp(const void *a, const void *b) {
+    size_t na = ((const mmoFoldCand *)a)->n, nb = ((const mmoFoldCand *)b)->n;
+    return na < nb ? 1 : (na > nb ? -1 : 0);
+}
+
+static void mmoFoldListFree(void) {
+    for (size_t i = 0; i < mmo.fold_n; i++) sdsfree(mmo.fold_keys[i]);
+    zfree(mmo.fold_keys);
+    mmo.fold_keys = NULL;
+    mmo.fold_n = mmo.fold_pos = 0;
+}
+
+/* The keys that have a log, the key with the most entries first. */
+static void mmoFoldListMake(void) {
+    size_t cnt = dictSize(mmo.keys), n = 0;
+    mmoFoldCand *c = zmalloc(sizeof(*c) * (cnt ? cnt : 1));
+    dictIterator *di = dictGetIterator(mmo.keys);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL && n < cnt) {
+        mmoKey *k = dictGetVal(de);
+        c[n].mk = sdsdup(dictGetKey(de));
+        c[n++].n = k->n;
+    }
+    dictReleaseIterator(di);
+    qsort(c, n, sizeof(*c), mmoFoldCandCmp);
+    mmo.fold_keys = zmalloc(sizeof(sds) * (n ? n : 1));
+    for (size_t i = 0; i < n; i++) mmo.fold_keys[i] = c[i].mk;
+    mmo.fold_n = n;
+    mmo.fold_pos = 0;
+    zfree(c);
+}
+
+/* The limit of the logs (multi-master-ops-max-entries): above it, fold the logs of the keys with the most entries, in
+ * the time limit, until the logs hold 90% of the limit. A fold is a write of the full key at the clock of the newest entry
+ * of its log (replicationMMFold()): the log goes on all nodes, and a partial write that is not newer and comes later is
+ * lost on all nodes. */
+void mmOpsFold(long long deadline) {
+    long long max = server.mm_ops_max_entries;
+    if (max <= 0 || mmo.keys == NULL || (mmo.fold_n == 0 && mmo.entries <= (unsigned long long)max)) {
+        mmoFoldListFree();
+        return;
+    }
+    unsigned long long low = (unsigned long long)(max - max / 10);
+    if (mmo.fold_pos == mmo.fold_n) {
+        mmoFoldListFree();
+        mmoFoldListMake();
+    }
+    while (mmo.fold_pos < mmo.fold_n && mmo.entries > low) {
+        sds mk = mmo.fold_keys[mmo.fold_pos++];
+        mmoKey *k = mmoFindComposed(mk, sdslen(mk));
+        if (k == NULL) continue;
+        unsigned long long before = mmo.entries;
+        robj *key = k->key;
+        incrRefCount(key);
+        replicationMMFold(k->dbid, key, mmoAt(k, k->n - 1)->ts);
+        decrRefCount(key);
+        mmo.folds++;
+        mmo.folded += before - mmo.entries;
+        postExecutionUnitOperations();
+        if (ustime() >= deadline) break;
+    }
+    if (mmo.entries <= low || mmo.fold_pos == mmo.fold_n) mmoFoldListFree();
+}
+
 /* A replica: the GC of its primary did a full scan with this cutoff. */
 void mmOpsGcAll(uint64_t cutoff) {
     if (mmo.keys == NULL || cutoff == 0) return;
@@ -2395,6 +2469,9 @@ char *mmOpsInfo(char *info) {
                         "mm_ops_undone:%llu\r\n"
                         "mm_ops_lost:%llu\r\n"
                         "mm_ops_gc_removed:%llu\r\n"
-                        "mm_ops_commuted:%llu\r\n",
-                        mmOpsKeyCount(), mmo.entries, mmo.rewinds, mmo.undone, mmo.lost, mmo.gc_removed, mmo.commuted);
+                        "mm_ops_commuted:%llu\r\n"
+                        "mm_ops_folds:%llu\r\n"
+                        "mm_ops_folded:%llu\r\n",
+                        mmOpsKeyCount(), mmo.entries, mmo.rewinds, mmo.undone, mmo.lost, mmo.gc_removed, mmo.commuted, mmo.folds,
+                        mmo.folded);
 }

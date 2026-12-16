@@ -1,0 +1,77 @@
+{
+    "MMFOLD": {
+        "summary": "Folds the log of multi-master partial writes of a key: a write of the full key at the clock of the fold. Only an RREPLAY frame carries it.",
+        "complexity": "O(N) where N is the size of the value, plus the partial writes that it applies again.",
+        "group": "server",
+        "since": "255.255.255",
+        "arity": -4,
+        "function": "mmfoldCommand",
+        "doc_flags": [
+            "SYSCMD"
+        ],
+        "command_flags": [
+            "WRITE",
+            "DENYOOM",
+            "NOSCRIPT",
+            "STALE"
+        ],
+        "acl_categories": [
+            "DANGEROUS",
+            "SLOW",
+            "WRITE"
+        ],
+        "key_specs": [
+            {
+                "flags": [
+                    "OW",
+                    "UPDATE"
+                ],
+                "begin_search": {
+                    "index": {
+                        "pos": 1
+                    }
+                },
+                "find_keys": {
+                    "range": {
+                        "lastkey": 0,
+                        "step": 1,
+                        "limit": 0
+                    }
+                }
+            }
+        ],
+        "reply_schema": {
+            "const": "OK"
+        },
+        "arguments": [
+            {
+                "name": "key",
+                "type": "key",
+                "key_spec_index": 0
+            },
+            {
+                "name": "ts",
+                "type": "integer"
+            },
+            {
+                "name": "tie-break",
+                "type": "string"
+            },
+            {
+                "name": "value",
+                "type": "block",
+                "optional": true,
+                "arguments": [
+                    {
+                        "name": "ttl",
+                        "type": "integer"
+                    },
+                    {
+                        "name": "serialized-value",
+                        "type": "string"
+                    }
+                ]
+            }
+        ]
+    }
+}

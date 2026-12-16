@@ -8960,6 +8960,39 @@ struct COMMAND_STRUCT MEMORY_Subcommands[] = {
 #define MEMORY_Keyspecs NULL
 #endif
 
+/********** MMFOLD ********************/
+
+#ifndef SKIP_CMD_HISTORY_TABLE
+/* MMFOLD history */
+#define MMFOLD_History NULL
+#endif
+
+#ifndef SKIP_CMD_TIPS_TABLE
+/* MMFOLD tips */
+#define MMFOLD_Tips NULL
+#endif
+
+#ifndef SKIP_CMD_KEY_SPECS_TABLE
+/* MMFOLD key specs */
+keySpec MMFOLD_Keyspecs[1] = {
+{NULL,CMD_KEY_OW|CMD_KEY_UPDATE,KSPEC_BS_INDEX,.bs.index={1},KSPEC_FK_RANGE,.fk.range={0,1,0}}
+};
+#endif
+
+/* MMFOLD value argument table */
+struct COMMAND_ARG MMFOLD_value_Subargs[] = {
+{MAKE_ARG("ttl",ARG_TYPE_INTEGER,-1,NULL,NULL,NULL,CMD_ARG_NONE,0,NULL)},
+{MAKE_ARG("serialized-value",ARG_TYPE_STRING,-1,NULL,NULL,NULL,CMD_ARG_NONE,0,NULL)},
+};
+
+/* MMFOLD argument table */
+struct COMMAND_ARG MMFOLD_Args[] = {
+{MAKE_ARG("key",ARG_TYPE_KEY,0,NULL,NULL,NULL,CMD_ARG_NONE,0,NULL)},
+{MAKE_ARG("ts",ARG_TYPE_INTEGER,-1,NULL,NULL,NULL,CMD_ARG_NONE,0,NULL)},
+{MAKE_ARG("tie-break",ARG_TYPE_STRING,-1,NULL,NULL,NULL,CMD_ARG_NONE,0,NULL)},
+{MAKE_ARG("value",ARG_TYPE_BLOCK,-1,NULL,NULL,NULL,CMD_ARG_OPTIONAL,2,NULL),.subargs=MMFOLD_value_Subargs},
+};
+
 /********** MMOP ********************/
 
 #ifndef SKIP_CMD_HISTORY_TABLE
@@ -13254,6 +13287,7 @@ struct COMMAND_STRUCT serverCommandTable[] = {
 {MAKE_CMD("latency","A container for latency diagnostics commands.","Depends on subcommand.","2.8.13",CMD_DOC_NONE,NULL,NULL,"server",COMMAND_GROUP_SERVER,LATENCY_History,0,LATENCY_Tips,0,NULL,-2,0,ACL_CATEGORY_SLOW,NULL,LATENCY_Keyspecs,0,NULL,0),.subcommands=LATENCY_Subcommands},
 {MAKE_CMD("lolwut","Displays computer art and the server version.",NULL,"5.0.0",CMD_DOC_NONE,NULL,NULL,"server",COMMAND_GROUP_SERVER,LOLWUT_History,0,LOLWUT_Tips,0,lolwutCommand,-1,CMD_READONLY|CMD_FAST,ACL_CATEGORY_FAST|ACL_CATEGORY_READ,NULL,LOLWUT_Keyspecs,0,NULL,1),.args=LOLWUT_Args},
 {MAKE_CMD("memory","A container for memory diagnostics commands.","Depends on subcommand.","4.0.0",CMD_DOC_NONE,NULL,NULL,"server",COMMAND_GROUP_SERVER,MEMORY_History,0,MEMORY_Tips,0,NULL,-2,0,ACL_CATEGORY_SLOW,NULL,MEMORY_Keyspecs,0,NULL,0),.subcommands=MEMORY_Subcommands},
+{MAKE_CMD("mmfold","Folds the log of multi-master partial writes of a key: a write of the full key at the clock of the fold. Only an RREPLAY frame carries it.","O(N) where N is the size of the value, plus the partial writes that it applies again.","255.255.255",CMD_DOC_SYSCMD,NULL,NULL,"server",COMMAND_GROUP_SERVER,MMFOLD_History,0,MMFOLD_Tips,0,mmfoldCommand,-4,CMD_WRITE|CMD_DENYOOM|CMD_NOSCRIPT|CMD_STALE,ACL_CATEGORY_DANGEROUS|ACL_CATEGORY_SLOW|ACL_CATEGORY_WRITE,NULL,MMFOLD_Keyspecs,1,NULL,4),.args=MMFOLD_Args},
 {MAKE_CMD("mmop","Applies a multi-master partial write through the operation log of its key. Only the AOF load, an atomic slot migration and the primary link run it.","O(N) where N is the cost of the partial write, plus the writes that it applies again.","255.255.255",CMD_DOC_SYSCMD,NULL,NULL,"server",COMMAND_GROUP_SERVER,MMOP_History,0,MMOP_Tips,0,mmopCommand,-5,CMD_WRITE|CMD_DENYOOM|CMD_NOSCRIPT|CMD_STALE,ACL_CATEGORY_DANGEROUS|ACL_CATEGORY_SLOW|ACL_CATEGORY_WRITE,NULL,MMOP_Keyspecs,1,NULL,5),.args=MMOP_Args},
 {MAKE_CMD("mmpublish","Internal command used to send a Pub/Sub message to the nodes of a multi-master mesh.","O(N+M) where N is the number of clients subscribed to the receiving channel and M is the total number of subscribed patterns (by any client).","255.255.255",CMD_DOC_SYSCMD,NULL,NULL,"server",COMMAND_GROUP_SERVER,MMPUBLISH_History,0,MMPUBLISH_Tips,0,mmpublishCommand,-6,CMD_ADMIN|CMD_NOSCRIPT|CMD_LOADING|CMD_STALE|CMD_ALLOW_BUSY,ACL_CATEGORY_ADMIN|ACL_CATEGORY_DANGEROUS|ACL_CATEGORY_SLOW,NULL,MMPUBLISH_Keyspecs,0,NULL,0)},
 {MAKE_CMD("module","A container for module commands.","Depends on subcommand.","4.0.0",CMD_DOC_NONE,NULL,NULL,"server",COMMAND_GROUP_SERVER,MODULE_History,0,MODULE_Tips,0,NULL,-2,0,ACL_CATEGORY_SLOW,NULL,MODULE_Keyspecs,0,NULL,0),.subcommands=MODULE_Subcommands},

@@ -877,3 +877,165 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         $peer close
     }
 }
+
+proc mmo_fold {peer key ts tb value {ttl 0}} {
+    set args {}
+    if {$value ne {}} {
+        r set o:fold:tmp $value
+        set args [list $ttl [r dump o:fold:tmp]]
+        r del o:fold:tmp
+    }
+    $peer rreplay $::mmo_origin 9 [incr ::mmo_rid] [expr {[clock microseconds] + 60000000}] MMFOLD $key $ts $tb {*}$args
+}
+
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no appendonly yes appendfsync always}} {
+    r select 9
+    r debug mm-gc-pause 1
+    set peer [mmo_peer 0]
+
+    test {MM ops: above multi-master-ops-max-entries the log of the largest key folds into a write of the full key at the clock of its newest entry} {
+        assert_error {*only a payload of an RREPLAY frame*} {r mmfold o:x 1 ~a}
+        set t [expr {[clock microseconds] - 5000000}]
+        set frames [list "$t SET KEY base"]
+        for {set i 1} {$i <= 30} {incr i} {
+            lappend frames "[expr {$t + 10 * $i}] OP APPEND [expr {$i % 10}]"
+        }
+        mmo_apply $peer o:f $frames
+        mmo_apply $peer o:g [list "$t SET KEY g" "[expr {$t + 10}] OP APPEND 1" "[expr {$t + 20}] OP APPEND 2"]
+        set want [r get o:f]
+        set folds [status r mm_ops_folds]
+        set repl [attach_to_replication_stream]
+        r config set multi-master-ops-max-entries 20
+        wait_for_condition 50 100 {
+            [status r mm_ops_folds] == $folds + 1
+        } else {
+            fail "no fold"
+        }
+        r config set multi-master-ops-max-entries 10000000
+        r set o:fold:end 1
+        set fold {}
+        while 1 {
+            set cmd [read_from_replication_stream $repl]
+            if {$cmd eq {}} {fail "no end frame in the replication stream"}
+            if {[string tolower [lindex $cmd 0]] ne {rreplay}} continue
+            if {[lindex $cmd 5] eq {MMFOLD}} {set fold $cmd}
+            if {[lrange $cmd 5 end] eq {set o:fold:end 1}} break
+        }
+        close_replication_stream $repl
+        assert_equal [list MMFOLD o:f [expr {$t + 300}] "~[status r mm_origin_id]" 0] [lrange $fold 5 9]
+        assert_equal 2 [status r mm_ops_entries]
+        assert_equal 30 [status r mm_ops_folded]
+        assert_equal $want [r get o:f]
+        set lost [status r mm_ops_lost]
+        mmo_apply $peer o:f [list "[expr {$t + 55}] OP APPEND _" "[expr {$t + 300}] @$::mmo_origin2 OP APPEND _"]
+        assert_equal [expr {$lost + 2}] [status r mm_ops_lost]
+        assert_equal $want [r get o:f]
+        mmo_apply $peer o:f [list "[expr {$t + 301}] OP APPEND +"]
+        assert_equal $want+ [r get o:f]
+        r debug loadaof
+        r select 9
+        assert_equal $want+ [r get o:f]
+        assert_equal OK [r debug mm-digest-check]
+    }
+
+    test {MM ops: MMFOLD of a peer replaces the older entries with its value and applies the newer entries again} {
+        set t [expr {[clock microseconds] + 5000000}]
+        mmo_apply $peer o:fp [list "$t SET KEY b" "[expr {$t + 10}] OP APPEND 1" "[expr {$t + 20}] OP APPEND 2" "[expr {$t + 30}] OP APPEND 3" "[expr {$t + 40}] OP APPEND 4"]
+        assert_equal b1234 [r get o:fp]
+        set ttl [expr {[clock milliseconds] + 1000000}]
+        mmo_fold $peer o:fp [expr {$t + 25}] ~$::mmo_origin b2 $ttl
+        assert_equal b234 [r get o:fp]
+        assert_equal $ttl [r pexpiretime o:fp]
+        set lost [status r mm_ops_lost]
+        mmo_apply $peer o:fp [list "[expr {$t + 15}] OP APPEND _" "[expr {$t + 35}] OP APPEND 5"]
+        assert_equal [expr {$lost + 1}] [status r mm_ops_lost]
+        assert_equal b2354 [r get o:fp]
+        mmo_fold $peer o:fp [expr {$t + 5}] ~$::mmo_origin old
+        assert_equal b2354 [r get o:fp]
+        mmo_fold $peer o:fpd [expr {$t + 5}] ~$::mmo_origin {}
+        assert_equal 0 [r exists o:fpd]
+        r debug loadaof
+        r select 9
+        assert_equal b2354 [r get o:fp]
+        assert_equal $ttl [r pexpiretime o:fp]
+        assert_equal OK [r debug mm-digest-check]
+    }
+
+    test {MM ops: two folds with the same clock of two nodes converge in both orders} {
+        set t [expr {[clock microseconds] + 5000000}]
+        foreach {key first second} {o:f2a a b o:f2b b a} {
+            mmo_apply $peer $key [list "$t SET KEY base" "[expr {$t + 10}] OP APPEND x" "[expr {$t + 30}] OP APPEND y"]
+            mmo_fold $peer $key [expr {$t + 10}] ~$first $first
+            mmo_fold $peer $key [expr {$t + 10}] ~$second $second
+        }
+        assert_equal by [r get o:f2a]
+        assert_equal by [r get o:f2b]
+        assert_equal OK [r debug mm-digest-check]
+    }
+
+    test {MM ops: the fold stops at 90% of multi-master-ops-max-entries, not during a pause, and an owned key is not a conflict} {
+        set t [expr {[clock microseconds] - 5000000}]
+        set base [status r mm_ops_entries]
+        for {set k 0} {$k < 11} {incr k} {
+            set frames [list "$t SET KEY base"]
+            for {set i 1} {$i <= 10} {incr i} {
+                lappend frames "[expr {$t + 10 * $i}] OP APPEND $i"
+            }
+            mmo_apply $peer o:fl$k $frames
+        }
+        assert_equal [expr {$base + 110}] [status r mm_ops_entries]
+        set folds [status r mm_ops_folds]
+        r client pause 3000 write
+        r config set multi-master-ops-max-entries [expr {$base + 100}]
+        after 500
+        assert_equal $folds [status r mm_ops_folds]
+        r client unpause
+        wait_for_condition 50 100 {
+            [status r mm_ops_folds] == $folds + 2
+        } else {
+            fail "no fold after the pause"
+        }
+        after 300
+        assert_equal [expr {$folds + 2}] [status r mm_ops_folds]
+        assert_equal [expr {$base + 90}] [status r mm_ops_entries]
+        r config set multi-master-ops-max-entries 10000000
+        r config set multi-master-owned-keys o:own*
+        r config set multi-master-key-owner self
+        for {set i 0} {$i < 30} {incr i} {
+            r incrbyfloat o:own 1
+        }
+        set folds [status r mm_ops_folds]
+        r config set multi-master-ops-max-entries [expr {[status r mm_ops_entries] - 5}]
+        wait_for_condition 50 100 {
+            [status r mm_ops_folds] > $folds
+        } else {
+            fail "no fold of the owned key"
+        }
+        r config set multi-master-ops-max-entries 10000000
+        r config set multi-master-key-owner ""
+        r config set multi-master-owned-keys ""
+        assert_equal 30 [r get o:own]
+        assert_equal 0 [status r mm_owner_conflicts]
+        assert_equal OK [r debug mm-digest-check]
+    }
+
+    test {MM ops: an MMFOLD frame that is not valid closes the link} {
+        catch {$peer rreplay $::mmo_origin 9 [incr ::mmo_rid] [clock microseconds] MMFOLD o:fbad 5 notilde}
+        wait_for_log_messages 0 {"*MMFOLD is not valid*"} 0 50 100
+        $peer close
+        set peer [mmo_peer 0]
+    }
+
+    test {MM ops: the fold of a hash keeps a newer field write and applies the newer partial writes again} {
+        set t [expr {[clock microseconds] + 5000000}]
+        mmo_apply $peer o:fh [list "$t HSET KEY f 1 g 1" "[expr {$t + 10}] OP HINCRBY f 10" "[expr {$t + 30}] OP HINCRBYFLOAT f 0.5" "[expr {$t + 40}] HSET KEY g new"]
+        assert_equal {f 11.5 g new} [lsort -stride 2 [r hgetall o:fh]]
+        r hset o:fold:tmph f 100 g old
+        set dump [r dump o:fold:tmph]
+        r del o:fold:tmph
+        $peer rreplay $::mmo_origin 9 [incr ::mmo_rid] [expr {[clock microseconds] + 60000000}] MMFOLD o:fh [expr {$t + 20}] ~$::mmo_origin 0 $dump
+        assert_equal {f 100.5 g new} [lsort -stride 2 [r hgetall o:fh]]
+        assert_equal OK [r debug mm-digest-check]
+    }
+    $peer close
+}

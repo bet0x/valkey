@@ -55,6 +55,7 @@ int mmOpsMergePeerKey(int dbid, const char *name, size_t len, struct serverObjec
 unsigned long mmOpsMergeEnd(void);
 
 int mmOpsGc(uint64_t cutoff, long long deadline);
+void mmOpsFold(long long deadline);
 void mmOpsGcAll(uint64_t cutoff);
 char *mmOpsInfo(char *info);
 

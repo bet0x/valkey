@@ -6368,15 +6368,18 @@ static void mvccGcReset(void) {
     mvcc_gc.clock_last_found = 0;
 }
 
-/* Scan the MVCC tables with the cutoffs of replicationMVCCTombstoneCron(), on each call of serverCron(), in a time limit
+/* Fold the partial write logs above their limit (mmOpsFold()), not during a pause of the replication.
+ * Scan the MVCC tables with the cutoffs of replicationMVCCTombstoneCron(), on each call of serverCron(), in a time limit
  * of MVCC_GC_CYCLE_TIME_PERC percent of its period, one third for each table (key clocks, element clocks, list state).
  * A full scan of a large table so takes some seconds, not hours. During a pause (DEBUG MM-GC-PAUSE, a pause of the
  * replication in cluster mode) only the key clocks are scanned, and their tombstones are only counted: mvccGcBusy()
  * stays 1 while the pause keeps tombstones that a peer can remove. */
 void replicationMVCCGcCron(void) {
-    if (!mvcc_gc.active || !server.active_replica || !server.multi_master) return;
+    if (!server.active_replica || !server.multi_master) return;
     long long budget = (long long)MVCC_GC_CYCLE_TIME_PERC * 1000000 / server.hz / 100 / 3;
     if (budget < 1) budget = 1;
+    if (!isPausedActions(PAUSE_ACTION_REPLICA)) mmOpsFold(ustime() + budget);
+    if (!mvcc_gc.active) return;
     int count_only = server.debug_mm_gc_pause || (server.cluster_enabled && isPausedActions(PAUSE_ACTION_REPLICA));
     if (server.mvcc_key_clock) mvccGcKeyClockStep(count_only, ustime() + budget);
     if (count_only) return;
@@ -9460,7 +9463,7 @@ static robj **mvccBuildFreshMsetPayload(robj **argv, int argc, int dbid, uint64_
  * MVCCRESTORE gives the key the clock of its mvcc-ts argument, not the clock of the frame: the restored value keeps its
  * own clock, so a write that is newer than it and older than the frame still wins. */
 static void mvccStampCommandKeys(struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break) {
-    if (ts == 0 || dbid < 0 || cmd == NULL || mmOpsIsOp(cmd)) return;
+    if (ts == 0 || dbid < 0 || cmd == NULL || mmOpsIsOp(cmd) || cmd->proc == mmfoldCommand) return;
     long long restore_ts = 0;
     if (cmd->proc == mvccrestoreCommand && argc > 4 && getLongLongFromObject(argv[4], &restore_ts) == C_OK && restore_ts > 0)
         ts = (uint64_t)restore_ts;
@@ -14877,6 +14880,59 @@ static int mvccIsOldStreamTrim(struct serverCommand *cmd, robj **argv, int argc)
 }
 
 static int rreplayApplyPayloadLWW(client *c, struct serverCommand *payload_cmd, robj **payload_argv, int payload_argc, long long dbid, uint64_t mvcc_ts, const char *replay_tie_break);
+static int rreplayApplyPayload(client *c, struct serverCommand *payload_cmd, robj **payload_argv, int payload_argc, long long dbid, uint64_t mvcc_ts, const char *replay_tie_break);
+
+/* MMFOLD <key> <ts> <tie-break> [<ttl> <serialized-value>]: the fold of the log of partial writes of a key (spec 017).
+ * It is a write of the full key (RESTORE REPLACE, ABSTTL if ttl is not 0, or DEL without a value) at the clock
+ * (ts, tie-break) of the fold, not at the clock of the frame. The tie-break "~<origin>" sorts after each partial write
+ * with the same ts. c is NULL for the fold of this node. */
+static int mmFoldApply(client *c, robj **argv, int argc, long long dbid) {
+    long long ts = 0, ttl = 0;
+    if ((argc != 4 && argc != 6) || dbid < 0 || getLongLongFromObject(argv[2], &ts) != C_OK || ts <= 0 || !sdsEncodedObject(argv[3]) ||
+        ((char *)objectGetVal(argv[3]))[0] != '~' ||
+        (argc == 6 && (getLongLongFromObject(argv[4], &ttl) != C_OK || ttl < 0 || !sdsEncodedObject(argv[5])))) {
+        serverLog(LL_WARNING, "Invalid RREPLAY from primary: MMFOLD is not valid");
+        return RREPLAY_APPLY_ERR;
+    }
+    int n = argc == 4 ? 2 : (ttl ? 6 : 5);
+    robj **inner = mvccArgv(n, argc == 4 ? "DEL" : "RESTORE", argv[1]);
+    if (argc == 6) {
+        inner[2] = createObject(OBJ_STRING, sdsfromlonglong(ttl));
+        inner[3] = argv[5];
+        incrRefCount(argv[5]);
+        inner[4] = createStringObject("REPLACE", 7);
+        if (ttl) inner[5] = createStringObject("ABSTTL", 6);
+    }
+    int r = rreplayApplyPayload(c, lookupCommand(inner, n), inner, n, dbid, (uint64_t)ts, objectGetVal(argv[3]));
+    freeOwnedArgvVector(inner, n);
+    return r;
+}
+
+/* Fold the log of partial writes of a key (mm_ops.c, multi-master-ops-max-entries): a write of the full key at the clock
+ * (ts, "~<origin>"), ts the clock of the newest entry of the log. It is applied here and goes to all nodes as MMFOLD. */
+void replicationMMFold(int dbid, robj *key, uint64_t ts) {
+    serverDb *db = createDatabaseIfNeeded(dbid);
+    robj *o = dbFind(db, objectGetVal(key));
+    int argc = o ? 6 : 4;
+    robj **argv = mvccArgv(argc, "MMFOLD", key);
+    argv[2] = createObject(OBJ_STRING, sdsfromlonglong((long long)ts));
+    argv[3] = createObject(OBJ_STRING, sdscatfmt(sdsnew("~"), "%s", server.mm_origin_id));
+    if (o) {
+        rio payload;
+        createDumpPayload(&payload, o, key, dbid);
+        long long expire = getExpire(db, key);
+        argv[4] = createObject(OBJ_STRING, sdsfromlonglong(expire == -1 ? 0 : expire));
+        argv[5] = createObject(OBJ_STRING, payload.io.buffer.ptr);
+    }
+    mmFoldApply(NULL, argv, argc, dbid);
+    replicationFeedPrimaryWithRReplay(dbid, argv, argc);
+    freeOwnedArgvVector(argv, argc);
+}
+
+/* MMFOLD is only a payload of an RREPLAY frame (mmFoldApply()). */
+void mmfoldCommand(client *c) {
+    addReplyError(c, "MMFOLD is only a payload of an RREPLAY frame");
+}
 
 /* Apply one payload command of an RREPLAY frame with the LWW checks.
  * Return RREPLAY_APPLY_ERR for a bad frame (the caller disconnects the link), RREPLAY_APPLY_STALE if no part of
@@ -14886,7 +14942,8 @@ static int rreplayApplyPayloadLWW(client *c, struct serverCommand *payload_cmd, 
  * A trim of a node without stream elements removes entries by count or ID on each node, so the nodes can keep
  * different entries: after it, this node sends the full value of the stream (mvccRepairSequenceKey()). */
 static int rreplayApplyPayload(client *c, struct serverCommand *payload_cmd, robj **payload_argv, int payload_argc, long long dbid, uint64_t mvcc_ts, const char *replay_tie_break) {
-    if (mmOwnerActive()) mmOwnerNotePeerWrite(payload_cmd, payload_argv, payload_argc);
+    if (payload_cmd->proc == mmfoldCommand) return mmFoldApply(c, payload_argv, payload_argc, dbid);
+    if (c && mmOwnerActive()) mmOwnerNotePeerWrite(payload_cmd, payload_argv, payload_argc);
     if (mmOpsIsOp(payload_cmd)) {
         if (dbid < 0) return RREPLAY_APPLY_ERR;
         int r = mmOpsApplyFrame((int)dbid, payload_argv, payload_argc);
