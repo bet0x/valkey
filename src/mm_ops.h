@@ -22,6 +22,7 @@ typedef struct mmOpsCall {
     int dbid;
     long long dirty;
     void *entry;
+    struct serverObject *key;
 } mmOpsCall;
 
 int mmOpsBeforeCall(struct client *c, mmOpsCall *mc);

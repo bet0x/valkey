@@ -36,7 +36,7 @@
 #define MMO_PLAIN (MMO_CHANGED | MMO_EXISTED | MMO_DELTA)
 
 #define MMO_ENC_VERSION 2
-#define MMO_BLOCK 512
+#define MMO_BLOCK 511
 #define MMO_SMALL_STRING 4096
 
 uint64_t replicationMMNextLocalClock(void);
@@ -44,23 +44,54 @@ int replicationMMOpIsFresh(int dbid, robj *keyobj, sds elem, uint64_t ts, const 
 robj **replicationMMFullKeyArgv(int dbid, robj *key, int *argcp);
 int hllMergeObject(serverDb *db, robj *key, robj *hll);
 
-typedef struct mmoEntry {
-    uint64_t ts;
-    sds tb;
-    int kind;
-    sds elem;
-    int argc;
-    robj **argv;
-    uint8_t flags;
+typedef struct mmoUndoExt {
     uint64_t old_len;
     uint64_t off;
     uint64_t span;
-    sds bytes;
     sds dump;
     long long expire;
-    int additive;
+} mmoUndoExt;
+
+/* An entry of the log of a key. The key is in the log (mmoKey), the tie-break is shared (mmoTbGet()), the command is
+ * an index of mmo_cmd_names and the arguments after the key are packed (mmoPackArgs()). A counter write keeps only
+ * its delta. The range of a partial write of a string and the dump of an expired key are in x, which is allocated only
+ * when necessary. */
+typedef struct mmoEntry {
+    uint64_t ts;
+    sds tb;
+    sds elem;
+    sds args;
+    sds bytes;
+    mmoUndoExt *x;
     long long delta;
+    uint8_t kind;
+    uint8_t flags;
+    uint8_t additive;
+    uint8_t cmd;
 } mmoEntry;
+
+enum {
+    MMO_CMD_APPEND,
+    MMO_CMD_SETRANGE,
+    MMO_CMD_SETBIT,
+    MMO_CMD_BITFIELD,
+    MMO_CMD_PFADD,
+    MMO_CMD_INCR,
+    MMO_CMD_DECR,
+    MMO_CMD_INCRBY,
+    MMO_CMD_DECRBY,
+    MMO_CMD_INCRBYFLOAT,
+    MMO_CMD_HINCRBY,
+    MMO_CMD_HINCRBYFLOAT,
+    MMO_CMD_ZINCRBY,
+    MMO_CMD_ZADD,
+    MMO_CMD_HLLMERGE,
+    MMO_CMD_COUNT
+};
+
+static const char *mmo_cmd_names[MMO_CMD_COUNT] = {"APPEND", "SETRANGE", "SETBIT", "BITFIELD", "PFADD", "INCR", "DECR", "INCRBY",
+                                                   "DECRBY", "INCRBYFLOAT", "HINCRBY", "HINCRBYFLOAT", "ZINCRBY", "ZADD", "HLLMERGE"};
+static robj *mmo_cmd_objs[MMO_CMD_COUNT];
 
 typedef struct mmoBlock {
     size_t n;
@@ -101,6 +132,7 @@ typedef struct mmoSaved {
 static struct {
     dict *keys;
     dict *merge;
+    dict *tbs;
     int applying;
     mmoSaved *wrap;
     unsigned long long entries;
@@ -115,24 +147,175 @@ static struct {
 
 /* ---------------------------------------------------------------------------------------------------------------- */
 
+static void mmoTbEntryFree(void *entry) {
+    dictEntry *de = entry;
+    sdsfree(dictGetKey(de));
+    zfree(de);
+}
+
+static dictType mmoTbDictType = {
+    .entryGetKey = dictEntryGetKey,
+    .hashFunction = dictSdsHash,
+    .keyCompare = dictSdsKeyCompare,
+    .entryDestructor = mmoTbEntryFree,
+};
+
+/* The shared copy of a tie-break, with one more reference. All entries of an origin use one copy. */
+static sds mmoTbGet(const char *tb, size_t len) {
+    if (mmo.tbs == NULL) mmo.tbs = dictCreate(&mmoTbDictType);
+    sds key = sdsnewlen(tb, len);
+    dictEntry *de = dictFind(mmo.tbs, key);
+    if (de) {
+        sdsfree(key);
+    } else {
+        dictAdd(mmo.tbs, key, NULL);
+        de = dictFind(mmo.tbs, key);
+    }
+    dictIncrUnsignedIntegerVal(de, 1);
+    return dictGetKey(de);
+}
+
+static void mmoTbRelease(sds tb) {
+    if (tb == NULL) return;
+    dictEntry *de = dictFind(mmo.tbs, tb);
+    if (de && dictIncrUnsignedIntegerVal(de, (uint64_t)-1) == 0) dictDelete(mmo.tbs, tb);
+}
+
+static mmoUndoExt *mmoExt(mmoEntry *en) {
+    if (en->x == NULL) {
+        en->x = zcalloc(sizeof(mmoUndoExt));
+        en->x->expire = -1;
+    }
+    return en->x;
+}
+
+static uint64_t mmoOldLen(const mmoEntry *en) {
+    return en->x ? en->x->old_len : 0;
+}
+
+static uint64_t mmoOff(const mmoEntry *en) {
+    return en->x ? en->x->off : 0;
+}
+
+static uint64_t mmoSpan(const mmoEntry *en) {
+    return en->x ? en->x->span : 0;
+}
+
+static sds mmoDump(const mmoEntry *en) {
+    return en->x ? en->x->dump : NULL;
+}
+
+static long long mmoExpire(const mmoEntry *en) {
+    return en->x ? en->x->expire : -1;
+}
+
 static void mmoEntryClearUndo(mmoEntry *en) {
     sdsfree(en->bytes);
-    sdsfree(en->dump);
     en->bytes = NULL;
-    en->dump = NULL;
     en->flags = 0;
-    en->old_len = en->off = en->span = 0;
-    en->expire = -1;
+    if (en->x) {
+        sdsfree(en->x->dump);
+        zfree(en->x);
+        en->x = NULL;
+    }
 }
 
 static void mmoEntryFree(mmoEntry *en) {
     if (en == NULL) return;
     mmoEntryClearUndo(en);
-    sdsfree(en->tb);
+    mmoTbRelease(en->tb);
     sdsfree(en->elem);
-    for (int i = 0; i < en->argc; i++) decrRefCount(en->argv[i]);
-    zfree(en->argv);
+    sdsfree(en->args);
     zfree(en);
+}
+
+static robj *mmoCmdObj(int cmd) {
+    if (mmo_cmd_objs[cmd] == NULL) mmo_cmd_objs[cmd] = createStringObject(mmo_cmd_names[cmd], strlen(mmo_cmd_names[cmd]));
+    incrRefCount(mmo_cmd_objs[cmd]);
+    return mmo_cmd_objs[cmd];
+}
+
+/* The command of a partial write (the inner command: name, key, arguments), or -1. */
+static int mmoCmdOf(robj **in, int inc) {
+    if (!strcasecmp(objectGetVal(in[0]), "HLLMERGE")) return MMO_CMD_HLLMERGE;
+    struct serverCommand *cmd = lookupCommand(in, inc);
+    if (cmd == NULL) return -1;
+    void (*p)(client *) = cmd->proc;
+    void (*procs[MMO_CMD_HLLMERGE])(client *) = {appendCommand, setrangeCommand, setbitCommand, bitfieldCommand,
+                                                 pfaddCommand, incrCommand, decrCommand, incrbyCommand,
+                                                 decrbyCommand, incrbyfloatCommand, hincrbyCommand, hincrbyfloatCommand,
+                                                 zincrbyCommand, zaddCommand};
+    for (int i = 0; i < MMO_CMD_HLLMERGE; i++)
+        if (procs[i] == p) return i;
+    return -1;
+}
+
+/* Pack arguments in one string: for each, its length (1 byte, or 255 and 8 bytes) and its bytes. */
+static sds mmoPackArgs(robj **a, int n) {
+    size_t total = 0;
+    for (int i = 0; i < n; i++) {
+        size_t len = sdslen(objectGetVal(a[i]));
+        total += (len < 255 ? 1 : 9) + len;
+    }
+    sds s = sdsnewlen(SDS_NOINIT, total);
+    char *p = s;
+    for (int i = 0; i < n; i++) {
+        sds v = objectGetVal(a[i]);
+        size_t len = sdslen(v);
+        if (len < 255) {
+            *p++ = (char)len;
+        } else {
+            uint64_t l = len;
+            *p++ = (char)255;
+            memcpy(p, &l, sizeof(l));
+            p += sizeof(l);
+        }
+        memcpy(p, v, len);
+        p += len;
+    }
+    return s;
+}
+
+/* Unpack the packed arguments into out (NULL: only count them). Return the number of arguments. */
+static int mmoUnpackArgs(sds args, robj **out) {
+    const char *p = args, *end = args + sdslen(args);
+    int n = 0;
+    while (p < end) {
+        uint64_t len = (unsigned char)*p++;
+        if (len == 255) {
+            memcpy(&len, p, sizeof(len));
+            p += sizeof(len);
+        }
+        if (out) out[n] = createStringObject(p, len);
+        n++;
+        p += len;
+    }
+    return n;
+}
+
+/* The argv of the write of an entry on key: the command, the key and the arguments. Free it with mmoFreeArgv(). */
+static robj **mmoEntryCmdArgv(robj *key, const mmoEntry *en, int *argcp) {
+    int extra = en->args ? mmoUnpackArgs(en->args, NULL) : (en->kind == MMO_HASH ? 2 : 1);
+    int argc = 2 + extra;
+    robj **argv = zmalloc(sizeof(robj *) * argc);
+    argv[0] = mmoCmdObj(en->cmd);
+    argv[1] = key;
+    incrRefCount(key);
+    if (en->args) {
+        mmoUnpackArgs(en->args, argv + 2);
+    } else if (en->kind == MMO_HASH) {
+        argv[2] = createStringObject(en->elem, sdslen(en->elem));
+        argv[3] = createStringObjectFromLongLong(en->delta);
+    } else {
+        argv[2] = createStringObjectFromLongLong(en->delta);
+    }
+    *argcp = argc;
+    return argv;
+}
+
+static void mmoFreeArgv(robj **argv, int argc) {
+    for (int i = 0; i < argc; i++) decrRefCount(argv[i]);
+    zfree(argv);
 }
 
 /* Remove all entries of a log; with free_entries the entries are freed too. */
@@ -258,8 +441,9 @@ static uint64_t mmoSatAdd(uint64_t a, uint64_t b) {
     return a > UINT64_MAX - b ? UINT64_MAX : a + b;
 }
 
-/* The log of a key is a sorted array in blocks of MMO_BLOCK entries: start[j] is the index of the first entry of
- * block j. An insert or a remove moves at most one block, also in a long log of a node that has a large lag. */
+/* The log of a key is a sorted array in blocks of MMO_BLOCK entries (a block is 4096 bytes): start[j] is the index of the first entry of
+ * block j. An insert or a remove moves at most one block, also in a long log of a node that has a large lag.
+ * An insert at the end of a full block starts a new block, so a log that only grows at its end has full blocks. */
 static void mmoLocate(mmoKey *k, size_t i, size_t *j, size_t *off) {
     size_t lo = 0, hi = k->nb;
     while (hi - lo > 1) {
@@ -357,7 +541,12 @@ static void mmoInsertAt(mmoKey *k, size_t pos, mmoEntry *en) {
         mmoLocate(k, pos, &j, &off);
     }
     mmoBlock *b = k->b[j];
-    if (b->n == MMO_BLOCK) {
+    if (b->n == MMO_BLOCK && off == MMO_BLOCK) {
+        mmoAddBlock(k, j + 1, zcalloc(sizeof(mmoBlock)), k->start[j] + MMO_BLOCK);
+        j++;
+        off = 0;
+        b = k->b[j];
+    } else if (b->n == MMO_BLOCK) {
         mmoBlock *nbk = zcalloc(sizeof(mmoBlock));
         size_t half = MMO_BLOCK / 2;
         memcpy(nbk->e, b->e + half, sizeof(mmoEntry *) * (MMO_BLOCK - half));
@@ -521,38 +710,47 @@ static robj *mmoArgObj(robj *o) {
     return a;
 }
 
-/* A counter write adds an integer to its target: INCR, DECR, INCRBY and DECRBY of a string, HINCRBY of a hash field. */
-static void mmoEntrySetDelta(mmoEntry *en) {
-    en->additive = 0;
-    en->delta = 0;
-    if (en->argc < 2) return;
-    const char *name = objectGetVal(en->argv[0]);
-    long long d;
-    if (en->kind == MMO_STRING && en->argc == 2 && (!strcasecmp(name, "INCR") || !strcasecmp(name, "DECR"))) {
-        d = !strcasecmp(name, "INCR") ? 1 : -1;
-    } else if (en->kind == MMO_STRING && en->argc == 3 && (!strcasecmp(name, "INCRBY") || !strcasecmp(name, "DECRBY"))) {
-        if (getLongLongFromObject(en->argv[2], &d) != C_OK || d == LLONG_MIN) return;
-        if (!strcasecmp(name, "DECRBY")) d = -d;
-    } else if (en->kind == MMO_HASH && en->argc == 4 && !strcasecmp(name, "HINCRBY")) {
-        if (getLongLongFromObject(en->argv[3], &d) != C_OK || d == LLONG_MIN) return;
-    } else {
-        return;
+/* Set the command of an entry from its inner command. A counter write (INCR, DECR, INCRBY and DECRBY of a string,
+ * HINCRBY of a hash field) adds an integer to its target: it keeps only its delta, and its command is INCRBY or HINCRBY.
+ * Return C_ERR if the command is not a partial write. */
+static int mmoEntrySetCommand(mmoEntry *en, robj **in, int inc) {
+    int cmd = mmoCmdOf(in, inc);
+    if (cmd < 0) return C_ERR;
+    long long d = 0;
+    int additive = 0;
+    if (en->kind == MMO_STRING && inc == 2 && (cmd == MMO_CMD_INCR || cmd == MMO_CMD_DECR)) {
+        d = cmd == MMO_CMD_INCR ? 1 : -1;
+        additive = 1;
+    } else if (en->kind == MMO_STRING && inc == 3 && (cmd == MMO_CMD_INCRBY || cmd == MMO_CMD_DECRBY)) {
+        additive = getLongLongFromObject(in[2], &d) == C_OK && d != LLONG_MIN;
+        if (cmd == MMO_CMD_DECRBY) d = -d;
+    } else if (en->kind == MMO_HASH && inc == 4 && cmd == MMO_CMD_HINCRBY) {
+        additive = getLongLongFromObject(in[3], &d) == C_OK && d != LLONG_MIN;
     }
-    en->additive = 1;
-    en->delta = d;
+    sdsfree(en->args);
+    en->args = NULL;
+    en->additive = additive;
+    en->delta = additive ? d : 0;
+    if (additive) {
+        en->cmd = en->kind == MMO_HASH ? MMO_CMD_HINCRBY : MMO_CMD_INCRBY;
+    } else {
+        en->cmd = cmd;
+        en->args = mmoPackArgs(in + 2, inc - 2);
+    }
+    return C_OK;
 }
 
-static mmoEntry *mmoEntryNew(uint64_t ts, const char *tb, int kind, sds elem, robj **in, int inc) {
+/* A new entry. elem is owned by the entry. Return NULL if the command is not a partial write. */
+static mmoEntry *mmoEntryNew(uint64_t ts, sds tb, int kind, sds elem, robj **in, int inc) {
     mmoEntry *en = zcalloc(sizeof(*en));
     en->ts = ts;
-    en->tb = sdsnew(tb);
     en->kind = kind;
     en->elem = elem;
-    en->argc = inc;
-    en->argv = zmalloc(sizeof(robj *) * inc);
-    for (int i = 0; i < inc; i++) en->argv[i] = mmoArgObj(in[i]);
-    en->expire = -1;
-    mmoEntrySetDelta(en);
+    if (mmoEntrySetCommand(en, in, inc) != C_OK) {
+        mmoEntryFree(en);
+        return NULL;
+    }
+    en->tb = mmoTbGet(tb, sdslen(tb));
     return en;
 }
 
@@ -599,7 +797,7 @@ static int mmoBitfieldSpan(robj **in, int inc, uint64_t *lo, uint64_t *hi) {
 /* Keep in en the undo record of a string write: the bytes of the range that the write changes and the old length,
  * or the full value (INCRBYFLOAT, HyperLogLog, a command that is not valid). The undo of a counter write subtracts
  * its delta (MMO_DELTA). */
-static void mmoCaptureString(serverDb *db, robj *key, mmoEntry *en) {
+static void mmoCaptureString(serverDb *db, robj *key, mmoEntry *en, robj **argv, int argc) {
     robj *o = dbFind(db, objectGetVal(key));
     if (o == NULL) {
         en->flags |= MMO_CREATED;
@@ -613,32 +811,32 @@ static void mmoCaptureString(serverDb *db, robj *key, mmoEntry *en) {
     }
     robj *dec = getDecodedObject(o);
     sds s = objectGetVal(dec);
-    uint64_t len = sdslen(s), lo = 0, hi = 0;
+    uint64_t len = sdslen(s), lo = 0, hi = 0, span = 0;
     int full = 0;
-    struct serverCommand *cmd = strcasecmp(objectGetVal(en->argv[0]), "HLLMERGE") ? lookupCommand(en->argv, en->argc) : NULL;
     long long v;
-    if (cmd && cmd->proc == appendCommand) {
+    if (en->cmd == MMO_CMD_APPEND) {
         lo = hi = len;
-        en->span = stringObjectLen(en->argv[2]);
-    } else if (cmd && cmd->proc == setrangeCommand && getLongLongFromObject(en->argv[2], &v) == C_OK && v >= 0) {
+        span = stringObjectLen(argv[2]);
+    } else if (en->cmd == MMO_CMD_SETRANGE && getLongLongFromObject(argv[2], &v) == C_OK && v >= 0) {
         lo = (uint64_t)v;
-        hi = lo + stringObjectLen(en->argv[3]);
-    } else if (cmd && cmd->proc == setbitCommand && getLongLongFromObject(en->argv[2], &v) == C_OK && v >= 0) {
+        hi = lo + stringObjectLen(argv[3]);
+    } else if (en->cmd == MMO_CMD_SETBIT && getLongLongFromObject(argv[2], &v) == C_OK && v >= 0) {
         lo = (uint64_t)v >> 3;
         hi = lo + 1;
-    } else if (cmd && cmd->proc == bitfieldCommand) {
-        int r = mmoBitfieldSpan(en->argv, en->argc, &lo, &hi);
+    } else if (en->cmd == MMO_CMD_BITFIELD) {
+        int r = mmoBitfieldSpan(argv, argc, &lo, &hi);
         full = r == 0;
     } else {
         full = 1;
     }
-    en->old_len = len;
     if (full) {
         en->flags |= MMO_FULL;
         en->bytes = sdsdup(s);
     } else {
-        if (en->span == 0) en->span = hi - lo;
-        en->off = lo;
+        mmoUndoExt *x = mmoExt(en);
+        x->old_len = len;
+        x->span = span ? span : hi - lo;
+        x->off = lo;
         uint64_t a = lo < len ? lo : len, b = hi < len ? hi : len;
         en->bytes = sdsnewlen(s + a, b > a ? b - a : 0);
     }
@@ -737,27 +935,31 @@ static void mmoRun(mmoKey *k, mmoEntry *en) {
     if (o && when != -1 && when < (long long)(en->ts / 1000)) {
         rio payload;
         createDumpPayload(&payload, o, k->key, k->dbid);
-        en->dump = payload.io.buffer.ptr;
-        en->expire = when;
+        mmoUndoExt *x = mmoExt(en);
+        x->dump = payload.io.buffer.ptr;
+        x->expire = when;
         en->flags |= MMO_EXPIRED;
         dbDelete(db, k->key);
         signalModifiedKey(NULL, db, k->key);
     }
+    int argc;
+    robj **argv = mmoEntryCmdArgv(k->key, en, &argc);
     if (en->kind == MMO_STRING)
-        mmoCaptureString(db, k->key, en);
+        mmoCaptureString(db, k->key, en, argv, argc);
     else
         mmoCaptureElement(db, k->key, en);
     int changed;
-    if (!strcasecmp(objectGetVal(en->argv[0]), "HLLMERGE")) {
-        changed = hllMergeObject(db, k->key, en->argv[2]) == 1;
+    if (en->cmd == MMO_CMD_HLLMERGE) {
+        changed = hllMergeObject(db, k->key, argv[2]) == 1;
         if (changed) {
             signalModifiedKey(NULL, db, k->key);
             notifyKeyspaceEvent(NOTIFY_STRING, "pfadd", k->key, k->dbid);
             server.dirty++;
         }
     } else {
-        changed = mmoCall(k->dbid, en->argv, en->argc);
+        changed = mmoCall(k->dbid, argv, argc);
     }
+    mmoFreeArgv(argv, argc);
     if (changed) {
         en->flags |= MMO_CHANGED;
     } else {
@@ -790,8 +992,8 @@ static void mmoUndoString(serverDb *db, robj *key, mmoEntry *en) {
         if (en->flags & MMO_FULL) {
             v = mmoStringValue(en->bytes);
         } else {
-            sds s = sdsgrowzero(sdsempty(), en->old_len);
-            memcpy(s + en->off, en->bytes, sdslen(en->bytes));
+            sds s = sdsgrowzero(sdsempty(), mmoOldLen(en));
+            memcpy(s + mmoOff(en), en->bytes, sdslen(en->bytes));
             v = createObject(OBJ_STRING, s);
         }
         if (o)
@@ -802,11 +1004,12 @@ static void mmoUndoString(serverDb *db, robj *key, mmoEntry *en) {
     }
     o = dbUnshareStringValue(db, key, o);
     sds s = objectGetVal(o);
-    if (sdslen(s) > en->old_len)
-        sdssubstr(s, 0, en->old_len);
-    else if (sdslen(s) < en->old_len)
-        s = sdsgrowzero(s, en->old_len);
-    if (sdslen(en->bytes)) memcpy(s + en->off, en->bytes, sdslen(en->bytes));
+    uint64_t old_len = mmoOldLen(en);
+    if (sdslen(s) > old_len)
+        sdssubstr(s, 0, old_len);
+    else if (sdslen(s) < old_len)
+        s = sdsgrowzero(s, old_len);
+    if (sdslen(en->bytes)) memcpy(s + mmoOff(en), en->bytes, sdslen(en->bytes));
     objectSetVal(o, s);
 }
 
@@ -851,10 +1054,10 @@ static void mmoUndo(mmoKey *k, mmoEntry *en) {
     }
     if (en->flags & MMO_EXPIRED) {
         incrRefCount(k->key);
-        robj *argv[5] = {createStringObject("RESTORE", 7), k->key, createStringObjectFromLongLong(0), createObject(OBJ_STRING, sdsdup(en->dump)),
+        robj *argv[5] = {createStringObject("RESTORE", 7), k->key, createStringObjectFromLongLong(0), createObject(OBJ_STRING, sdsdup(mmoDump(en))),
                          createStringObject("REPLACE", 7)};
         mmoCallArgs(k->dbid, argv, 5);
-        if (dbFind(db, objectGetVal(k->key))) setExpire(NULL, db, k->key, en->expire);
+        if (dbFind(db, objectGetVal(k->key))) setExpire(NULL, db, k->key, mmoExpire(en));
     }
     mmoEnd(&ctx);
     mmo.undone++;
@@ -921,30 +1124,34 @@ static void mmoPutOptStr(sds *s, sds p) {
     mmoPutStr(s, p, sdslen(p));
 }
 
-static void mmoEncodeEntry(sds *s, const mmoEntry *en) {
+static void mmoEncodeEntry(sds *s, robj *key, const mmoEntry *en) {
     mmoPutU64(s, en->ts);
     mmoPutStr(s, en->tb, sdslen(en->tb));
-    mmoPutU8(s, (uint8_t)en->kind);
+    mmoPutU8(s, en->kind);
     mmoPutOptStr(s, en->elem);
-    mmoPutU32(s, (uint32_t)en->argc);
-    for (int i = 0; i < en->argc; i++) {
-        sds a = objectGetVal(en->argv[i]);
-        mmoPutStr(s, a, sdslen(a));
+    int argc;
+    robj **argv = mmoEntryCmdArgv(key, en, &argc);
+    mmoPutU32(s, (uint32_t)argc);
+    for (int i = 0; i < argc; i++) {
+        robj *a = getDecodedObject(argv[i]);
+        mmoPutStr(s, objectGetVal(a), sdslen(objectGetVal(a)));
+        decrRefCount(a);
     }
+    mmoFreeArgv(argv, argc);
     mmoPutU8(s, en->flags);
-    mmoPutU64(s, en->old_len);
-    mmoPutU64(s, en->off);
-    mmoPutU64(s, en->span);
+    mmoPutU64(s, mmoOldLen(en));
+    mmoPutU64(s, mmoOff(en));
+    mmoPutU64(s, mmoSpan(en));
     mmoPutOptStr(s, en->bytes);
-    mmoPutOptStr(s, en->dump);
-    mmoPutU64(s, (uint64_t)en->expire);
+    mmoPutOptStr(s, mmoDump(en));
+    mmoPutU64(s, (uint64_t)mmoExpire(en));
 }
 
-static sds mmoEncodeEntries(mmoEntry **e, size_t n) {
+static sds mmoEncodeEntries(robj *key, mmoEntry **e, size_t n) {
     sds s = sdsempty();
     mmoPutU8(&s, MMO_ENC_VERSION);
     mmoPutU32(&s, (uint32_t)n);
-    for (size_t i = 0; i < n; i++) mmoEncodeEntry(&s, e[i]);
+    for (size_t i = 0; i < n; i++) mmoEncodeEntry(&s, key, e[i]);
     return s;
 }
 
@@ -980,35 +1187,47 @@ static sds mmoGetStr(mmoReader *r, int optional) {
 static mmoEntry *mmoDecodeEntry(mmoReader *r) {
     mmoEntry *en = zcalloc(sizeof(*en));
     en->ts = mmoGet(r, 8);
-    en->tb = mmoGetStr(r, 0);
-    en->kind = (int)mmoGet(r, 1);
+    sds tb = mmoGetStr(r, 0);
+    en->kind = (uint8_t)mmoGet(r, 1);
     en->elem = mmoGetStr(r, 1);
     uint32_t argc = (uint32_t)mmoGet(r, 4);
+    robj **argv = NULL;
+    int got = 0;
     if (r->ok && argc >= 2 && argc <= (uint32_t)(r->end - r->p) / 4) {
-        en->argv = zmalloc(sizeof(robj *) * argc);
+        argv = zmalloc(sizeof(robj *) * argc);
         for (uint32_t i = 0; i < argc && r->ok; i++) {
             sds a = mmoGetStr(r, 0);
             if (a == NULL) break;
-            en->argv[en->argc++] = createObject(OBJ_STRING, a);
+            argv[got++] = createObject(OBJ_STRING, a);
         }
     } else {
         r->ok = 0;
     }
     en->flags = (uint8_t)mmoGet(r, 1);
-    en->old_len = mmoGet(r, 8);
-    en->off = mmoGet(r, 8);
-    en->span = mmoGet(r, 8);
+    uint64_t old_len = mmoGet(r, 8), off = mmoGet(r, 8), span = mmoGet(r, 8);
     en->bytes = mmoGetStr(r, 1);
-    en->dump = mmoGetStr(r, 1);
-    en->expire = (long long)mmoGet(r, 8);
-    if (r->ok && en->argc >= 2) mmoEntrySetDelta(en);
+    sds dump = mmoGetStr(r, 1);
+    long long expire = (long long)mmoGet(r, 8);
+    if (tb) en->tb = mmoTbGet(tb, sdslen(tb));
+    sdsfree(tb);
+    if (old_len || off || span || dump || expire != -1) {
+        mmoUndoExt *x = mmoExt(en);
+        x->old_len = old_len;
+        x->off = off;
+        x->span = span;
+        x->dump = dump;
+        x->expire = expire;
+    }
     sds elem = NULL;
-    int kind = r->ok && en->tb && en->argc == (int)argc ? mmoInnerKind(en->argv, en->argc, &elem) : -1;
+    int kind = r->ok && en->tb && got == (int)argc ? mmoInnerKind(argv, got, &elem) : -1;
+    if (kind >= 0 && mmoEntrySetCommand(en, argv, got) != C_OK) kind = -1;
+    for (int i = 0; i < got; i++) decrRefCount(argv[i]);
+    zfree(argv);
     int valid = r->ok && kind == en->kind && (kind == MMO_STRING ? en->elem == NULL : (en->elem && elem && sdscmp(en->elem, elem) == 0));
-    if ((en->flags & MMO_EXPIRED) && en->dump == NULL) valid = 0;
+    if ((en->flags & MMO_EXPIRED) && mmoDump(en) == NULL) valid = 0;
     if ((en->flags & MMO_CHANGED) && (en->flags & MMO_EXISTED) && !(en->flags & MMO_DELTA) && en->bytes == NULL) valid = 0;
     if ((en->flags & MMO_DELTA) && (!en->additive || !(en->flags & MMO_EXISTED))) valid = 0;
-    if (en->kind == MMO_STRING && en->bytes && !(en->flags & MMO_FULL) && en->off + sdslen(en->bytes) > en->old_len) valid = 0;
+    if (en->kind == MMO_STRING && en->bytes && !(en->flags & MMO_FULL) && mmoOff(en) + sdslen(en->bytes) > mmoOldLen(en)) valid = 0;
     if (en->kind == MMO_ZSET && en->bytes && sdslen(en->bytes) != sizeof(double)) valid = 0;
     sdsfree(elem);
     if (!valid) {
@@ -1051,7 +1270,7 @@ static mmoEntry **mmoDecodeEntries(const char *buf, size_t len, size_t *n) {
 static void mmoEmitState(mmoKey *k, const char *item, mmoEntry **e, size_t n) {
     sds mk = mmoComposeKeyObj(k->dbid, k->key);
     robj *rec[4] = {createStringObject("MVCCSTATE", 9), createStringObject(item, strlen(item)), createObject(OBJ_STRING, mk),
-                    createObject(OBJ_STRING, n ? mmoEncodeEntries(e, n) : sdsempty())};
+                    createObject(OBJ_STRING, n ? mmoEncodeEntries(k->key, e, n) : sdsempty())};
     alsoPropagate(-1, rec, 4, PROPAGATE_AOF | PROPAGATE_REPL, -1);
     for (int i = 0; i < 4; i++) decrRefCount(rec[i]);
 }
@@ -1136,8 +1355,9 @@ static void mmoEmitRanges(mmoKey *k, mmoEmit *em) {
     for (size_t i = 0; i < em->nputs; i++) {
         mmoEntry *en = em->puts[i];
         if (en->kind != MMO_STRING || !(en->flags & MMO_CHANGED)) continue;
-        if (en->old_len < tail) tail = en->old_len;
-        if (en->off < tail) mmoEmitRange(k, s, en->off, en->off + en->span < tail ? en->off + en->span : tail);
+        uint64_t off = mmoOff(en), end = off + mmoSpan(en);
+        if (mmoOldLen(en) < tail) tail = mmoOldLen(en);
+        if (off < tail) mmoEmitRange(k, s, off, end < tail ? end : tail);
     }
     mmoEmitRange(k, s, tail, sdslen(s));
     decrRefCount(dec);
@@ -1346,6 +1566,8 @@ static mmoEntry *mmoParse(robj **argv, int argc) {
         sds tb = sdscatfmt(sdsempty(), "%s:0", (char *)objectGetVal(origin));
         en = mmoEntryNew((uint64_t)ts, tb, kind, elem, in, inc);
         sdsfree(tb);
+    } else {
+        sdsfree(elem);
     }
     decrRefCount(origin);
     for (int i = 0; i < inc; i++) decrRefCount(in[i]);
@@ -1353,21 +1575,19 @@ static mmoEntry *mmoParse(robj **argv, int argc) {
     return en;
 }
 
-/* The argv of MMOP for an entry. */
-static robj **mmoEntryArgv(mmoEntry *en, int *argcp) {
-    int argc = en->argc + 3;
+/* The argv of MMOP for an entry of key. */
+static robj **mmoEntryArgv(robj *key, mmoEntry *en, int *argcp) {
+    int cargc;
+    robj **cargv = mmoEntryCmdArgv(key, en, &cargc);
+    int argc = cargc + 3;
     robj **argv = zmalloc(sizeof(robj *) * argc);
     argv[0] = createStringObject("MMOP", 4);
-    argv[1] = en->argv[1];
-    incrRefCount(argv[1]);
+    argv[1] = cargv[1];
     argv[2] = createStringObjectFromLongLong((long long)en->ts);
     argv[3] = createStringObject(en->tb, sdslen(en->tb) - 2);
-    argv[4] = en->argv[0];
-    incrRefCount(argv[4]);
-    for (int i = 2; i < en->argc; i++) {
-        argv[i + 3] = en->argv[i];
-        incrRefCount(argv[i + 3]);
-    }
+    argv[4] = cargv[0];
+    for (int i = 2; i < cargc; i++) argv[i + 3] = cargv[i];
+    zfree(cargv);
     *argcp = argc;
     return argv;
 }
@@ -1377,7 +1597,7 @@ static robj **mmoEntryArgv(mmoEntry *en, int *argcp) {
 int mmOpsApplyFrame(int dbid, robj **argv, int argc) {
     mmoEntry *x = mmoParse(argv, argc);
     if (x == NULL) return -1;
-    mmoKey *k = mmoKeyGet(dbid, x->argv[1], 1);
+    mmoKey *k = mmoKeyGet(dbid, argv[1], 1);
     if (!mmoFresh(k, x)) {
         mmo.lost++;
         mmoEntryFree(x);
@@ -1391,7 +1611,7 @@ int mmOpsApplyFrame(int dbid, robj **argv, int argc) {
         mmoEntryFree(x);
     } else if (r == 1) {
         int margc;
-        robj **margv = mmoEntryArgv(x, &margc);
+        robj **margv = mmoEntryArgv(k->key, x, &margc);
         alsoPropagate(dbid, margv, margc, PROPAGATE_AOF | PROPAGATE_REPL, mmoSlot(margv[1]));
         for (int i = 0; i < margc; i++) decrRefCount(margv[i]);
         zfree(margv);
@@ -1430,7 +1650,7 @@ void mmopCommand(client *c) {
         addReplyError(c, "MMOP is not valid");
         return;
     }
-    mmoKey *k = mmoKeyGet(c->db->id, x->argv[1], 1);
+    mmoKey *k = mmoKeyGet(c->db->id, c->argv[1], 1);
     if (mmoInsert(k, x, 0, NULL) == 0) mmoEntryFree(x);
     mmoKeyDropIfEmpty(k);
     server.dirty++;
@@ -1483,12 +1703,19 @@ int mmOpsBeforeCall(client *c, mmOpsCall *mc) {
     sds tb = mmoOwnTieBreak();
     mmoEntry *en = mmoEntryNew(ts, tb, kind, elem, in, inc);
     sdsfree(tb);
+    if (en && en->kind == MMO_STRING)
+        mmoCaptureString(db, c->argv[1], en, in, inc);
+    else if (en)
+        mmoCaptureElement(db, c->argv[1], en);
+    mc->key = in[1];
+    incrRefCount(mc->key);
     for (int i = 0; i < inc; i++) decrRefCount(in[i]);
     zfree(in);
-    if (en->kind == MMO_STRING)
-        mmoCaptureString(db, c->argv[1], en);
-    else
-        mmoCaptureElement(db, c->argv[1], en);
+    if (en == NULL) {
+        decrRefCount(mc->key);
+        mc->key = NULL;
+        return 0;
+    }
     mc->dbid = db->id;
     mc->dirty = server.dirty;
     mc->entry = en;
@@ -1507,17 +1734,19 @@ void mmOpsAfterCall(client *c, mmOpsCall *mc) {
         return;
     }
     en->flags |= MMO_CHANGED;
-    if (!strcasecmp(objectGetVal(en->argv[0]), "HLLMERGE")) {
-        robj *o = dbFind(c->db, objectGetVal(en->argv[1]));
+    if (en->cmd == MMO_CMD_HLLMERGE) {
+        robj *o = dbFind(c->db, objectGetVal(mc->key));
         if (o == NULL || o->type != OBJ_STRING) {
             mmoEntryFree(en);
             mc->entry = NULL;
             return;
         }
-        decrRefCount(en->argv[2]);
-        en->argv[2] = mmoArgObj(o);
+        robj *v = mmoArgObj(o);
+        sdsfree(en->args);
+        en->args = mmoPackArgs(&v, 1);
+        decrRefCount(v);
     }
-    mmoKey *k = mmoKeyGet(mc->dbid, en->argv[1], 1);
+    mmoKey *k = mmoKeyGet(mc->dbid, mc->key, 1);
     size_t pos = mmoUpper(k, en->ts, en->tb);
     while (k->n > pos) {
         mmoFreeAt(k, k->n - 1);
@@ -1533,7 +1762,7 @@ void mmOpsPropagate(mmOpsCall *mc, int target, int slot) {
     int argc;
     robj **argv;
     if (en == NULL) return;
-    argv = mmoEntryArgv(en, &argc);
+    argv = mmoEntryArgv(mc->key, en, &argc);
     server.mm_op_ts = en->ts;
     alsoPropagate(mc->dbid, argv, argc, target, slot);
     for (int i = 0; i < argc; i++) decrRefCount(argv[i]);
@@ -1541,6 +1770,7 @@ void mmOpsPropagate(mmOpsCall *mc, int target, int slot) {
 }
 
 void mmOpsCallRelease(mmOpsCall *mc) {
+    if (mc->key) decrRefCount(mc->key);
     memset(mc, 0, sizeof(*mc));
 }
 
@@ -1811,7 +2041,7 @@ char *mmOpsEncodeState(const char *mvcc_key, size_t len) {
     size_t n = 0;
     for (size_t i = 0; i < k->n; i++)
         if (mmoFresh(k, mmoAt(k, i))) e[n++] = mmoAt(k, i);
-    sds enc = n ? mmoEncodeEntries(e, n) : NULL;
+    sds enc = n ? mmoEncodeEntries(k->key, e, n) : NULL;
     zfree(e);
     return enc;
 }
@@ -1989,11 +2219,12 @@ static robj *mmoUndoOnValue(robj *v, long long *expire, mmoEntry *en, robj *key,
                 sdsfree(s);
                 s = sdsdup(en->bytes);
             } else {
-                if (sdslen(s) > en->old_len)
-                    sdssubstr(s, 0, en->old_len);
-                else if (sdslen(s) < en->old_len)
-                    s = sdsgrowzero(s, en->old_len);
-                if (sdslen(en->bytes)) memcpy(s + en->off, en->bytes, sdslen(en->bytes));
+                uint64_t old_len = mmoOldLen(en);
+                if (sdslen(s) > old_len)
+                    sdssubstr(s, 0, old_len);
+                else if (sdslen(s) < old_len)
+                    s = sdsgrowzero(s, old_len);
+                if (sdslen(en->bytes)) memcpy(s + mmoOff(en), en->bytes, sdslen(en->bytes));
             }
             decrRefCount(v);
             v = mmoStringValue(s);
@@ -2033,11 +2264,11 @@ static robj *mmoUndoOnValue(robj *v, long long *expire, mmoEntry *en, robj *key,
         }
     }
     if (en->flags & MMO_EXPIRED) {
-        robj *old = mmoLoadDump(en->dump, key, dbid);
+        robj *old = mmoLoadDump(mmoDump(en), key, dbid);
         if (old) {
             if (v) decrRefCount(v);
             v = old;
-            *expire = en->expire;
+            *expire = mmoExpire(en);
         }
     }
     return v;

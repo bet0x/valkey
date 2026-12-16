@@ -291,6 +291,7 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         r zadd o:outz 1 INCR
         r pfadd o:outp a
         r pfmerge o:outm o:outp
+        r decr o:outd
         catch {r incr o:out}
         r set o:end 1
         set frames {}
@@ -314,7 +315,9 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         assert_equal {zadd o:outz 1 INCR} [lindex $frames 4 1]
         assert {[string match -nocase {MMOP o:outp * PFADD a} [lindex $frames 5 1]]}
         assert_match {MMOP o:outm * HLLMERGE *} [lindex $frames 6 1]
-        assert_equal {set o:end 1} [lindex $frames 7 1]
+        assert_equal [r get o:outm] [lindex $frames 6 1 end]
+        assert_match {MMOP o:outd * INCRBY -1} [lindex $frames 7 1]
+        assert_equal {set o:end 1} [lindex $frames 8 1]
         assert_equal 1 [r pfcount o:outm]
     }
 
@@ -827,6 +830,50 @@ start_server [list tags {"repl external:skip"} overrides [list propagation-error
         set peer [mmo_peer 0]
         mmo_apply $peer o:v1 [list "[expr {$::mmo_v1_ts - 1}] OP APPEND _"]
         assert_equal base_a [r get o:v1]
+        $peer close
+    }
+}
+
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no}} {
+    r select 9
+    r debug mm-gc-pause 1
+
+    test {MM ops: an entry of the log is small: the key and the tie-break are not in each entry, a counter write has no arguments} {
+        set n 20000
+        set long [string repeat k 200]
+        set rd [valkey_deferring_client]
+        $rd select 9
+        $rd read
+        set jemalloc [string match jemalloc* [s mem_allocator]]
+        foreach {cmd key args max} [list INCR o:mc$long {} 73 HINCRBY o:mh$long {f 3} 83 INCRBYFLOAT o:mf$long {1.5} 94 APPEND o:ma$long {x} 133] {
+            set m0 [s used_memory]
+            set e0 [status r mm_ops_entries]
+            for {set i 0} {$i < $n} {incr i} {
+                $rd $cmd $key {*}$args
+            }
+            for {set i 0} {$i < $n} {incr i} {
+                $rd read
+            }
+            assert_equal $n [expr {[status r mm_ops_entries] - $e0}]
+            set per [expr {double([s used_memory] - $m0) / $n}]
+            if {$jemalloc && $per > $max} {
+                fail "$cmd: $per bytes for each entry, more than $max"
+            }
+        }
+        $rd close
+        assert_equal $n [r get o:mc$long]
+        assert_equal [expr {$n * 3}] [r hget o:mh$long f]
+        assert_equal [expr {$n * 3 / 2}] [r get o:mf$long]
+        set entries [status r mm_ops_entries]
+        r debug reload
+        assert_equal $entries [status r mm_ops_entries]
+        set peer [mmo_peer 0]
+        set t [expr {[clock microseconds] - 1000000}]
+        mmo_apply $peer o:mc$long [list "$t OP INCRBY 5" "[expr {$t + 1}] OP DECR"]
+        mmo_apply $peer o:mf$long [list "$t OP INCRBYFLOAT 2"]
+        assert_equal [expr {$n + 4}] [r get o:mc$long]
+        assert_equal [expr {$n * 3 / 2 + 2}] [r get o:mf$long]
+        assert_equal OK [r debug mm-digest-check]
         $peer close
     }
 }
