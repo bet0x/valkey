@@ -82,6 +82,15 @@ start_server {tags {"repl external:skip"} overrides {save {}}} {
         assert_equal a [r hget c:hsetnx:0 f1]
     }
 
+    test {MM collections: HGETDEL is a delete of its fields} {
+        mm_converge $peer c:hgetdel {{100 HSET KEY f0 v0 f1 v1 f2 v2}} {{200 HGETDEL KEY FIELDS 2 f0 f2} {150 HSET KEY f0 x} {300 HSET KEY f1 y} {250 HSET KEY f2 z}}
+        assert_equal {f1 y f2 z} [lsort -stride 2 [r hgetall c:hgetdel:0]]
+        mm_converge $peer c:hgetdel2 {{100 HSET KEY f0 v0 f8 v8}} {{200 HGETDEL KEY FIELDS 1 f8} {250 HSET KEY f0 y} {150 HSET KEY f9 z}}
+        assert_equal {f0 y f9 z} [lsort -stride 2 [r hgetall c:hgetdel2:0]]
+        mm_converge $peer c:hgetdel3 {{100 HSET KEY f0 v0 f8 v8 f9 v9}} {{200 HGETDEL KEY FIELDS 1 f8} {300 HGETDEL KEY FIELDS 1 f9} {250 HSET KEY f9 q} {150 HSET KEY f8 w}}
+        assert_equal {f0 v0} [r hgetall c:hgetdel3:0]
+    }
+
     test {MM collections: old DEL removes only older elements} {
         mm_converge $peer c:del {{100 HSET KEY f0 v0}} {{200 DEL KEY} {300 HSET KEY f1 a} {150 HSET KEY f2 b}}
         assert_equal {f1 a} [r hgetall c:del:0]

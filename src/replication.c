@@ -5804,7 +5804,7 @@ static sds mvccPathHashElemName(robj *path, robj *field) {
 
 /* Find the elements of a write to one element of a hash, set, sorted set or stream.
  * Elements are at first, first + stride, ...; the name is at offset elem_off. count_pos is the FIELDS count, or -1.
- * ZADD with INCR is not an element write: its result depends on the old score.
+ * ZADD with INCR is not an element write: its result depends on the old score. HGETDEL is a delete of its fields.
  * XADD and MVCCXADD with one entry write one element, the entry ID (options of XADD from an older node are skipped). */
 static int mvccElementWriteSpec(struct serverCommand *cmd, robj **argv, int argc, int *first, int *stride, int *elem_off, int *count_pos) {
     *elem_off = 0;
@@ -5863,7 +5863,8 @@ static int mvccElementWriteSpec(struct serverCommand *cmd, robj **argv, int argc
         *elem_off = 1;
         return i < argc && (argc - i) % 2 == 0;
     }
-    if (cmd->proc == hsetexCommand || cmd->proc == hpexpireatCommand || cmd->proc == hexpireatCommand || cmd->proc == hpersistCommand) {
+    if (cmd->proc == hsetexCommand || cmd->proc == hpexpireatCommand || cmd->proc == hexpireatCommand || cmd->proc == hpersistCommand ||
+        cmd->proc == hgetdelCommand) {
         for (int i = 2; i + 1 < argc; i++) {
             if (!sdsEncodedObject(argv[i]) || strcasecmp(objectGetVal(argv[i]), "FIELDS")) continue;
             long long n = 0;
