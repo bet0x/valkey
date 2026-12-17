@@ -5599,6 +5599,7 @@ typedef struct mvccKeyElems {
     int type;         /* Type of the last write that needs a type (OBJ_HASH and so on), also when the key is now empty. -1: not known. */
     mvccClock value;  /* Last write of the value: an element, list or stream write, a write of the full key, or a DEL. */
     long long expire; /* Key TTL (unix ms, -1: none) that the last TTL write (meta clock) gave, also when the key is now missing. */
+    dict *groups;     /* Stream: the clock of XGROUP CREATE of each consumer group of this node (NULL: none). Not from peers. */
 } mvccKeyElems;
 
 #define MVCC_EXPIRE_UNKNOWN LLONG_MIN
@@ -5628,6 +5629,8 @@ static void mvccClockDictValDestructor(void *val) {
     zfree(c);
 }
 
+static void mvccGroupClocksRelease(mvccKeyElems *e);
+
 static void mvccKeyElemsDestructor(void *val) {
     mvccKeyElems *e = val;
     zfree(e->key.tie_break);
@@ -5635,6 +5638,7 @@ static void mvccKeyElemsDestructor(void *val) {
     zfree(e->meta.tie_break);
     zfree(e->value.tie_break);
     dictRelease(e->elems);
+    mvccGroupClocksRelease(e);
     zfree(e);
 }
 
@@ -5664,6 +5668,31 @@ static dictType mvccKeyElemsDictType = {
     .keyCompare = dictSdsKeyCompare,
     .entryDestructor = mvccKeyElemsEntryFree,
 };
+
+/* Set the clock of XGROUP CREATE of the consumer group name of a stream (ts 0: remove it). The caller keeps name.
+ * server.mm_stream_group_clocks counts the clocks of all element entries. */
+static void mvccGroupClockSet(mvccKeyElems *e, sds name, uint64_t ts, const char *tie_break) {
+    if (ts == 0) {
+        if (e->groups && dictDelete(e->groups, name) == DICT_OK) server.mm_stream_group_clocks--;
+        return;
+    }
+    if (e->groups == NULL) e->groups = dictCreate(&mvccElemClockDictType);
+    dictEntry *de = dictFind(e->groups, name);
+    mvccClock *c = de ? dictGetVal(de) : zcalloc(sizeof(*c));
+    mvccClockSet(c, ts, tie_break);
+    if (de == NULL) {
+        dictAdd(e->groups, sdsdup(name), c);
+        server.mm_stream_group_clocks++;
+    }
+}
+
+/* Remove all clocks of XGROUP CREATE of an element entry. */
+static void mvccGroupClocksRelease(mvccKeyElems *e) {
+    if (e->groups == NULL) return;
+    server.mm_stream_group_clocks -= dictSize(e->groups);
+    dictRelease(e->groups);
+    e->groups = NULL;
+}
 
 static void mvccServerKeyElemsEntryFree(void *entry) {
     mvccSlotSetDelete(mvcc_slot_elems, dictGetKey((dictEntry *)entry));
@@ -6306,10 +6335,85 @@ static void mvccPathHashAddNames(dict *names, robj *o) {
     raxStop(&ri);
 }
 
+/* Apply an old delete (clock ts) to stream o in place: XDEL of each entry that has no element clock newer than ts, XGROUP
+ * DESTROY of each consumer group that this node did not make after ts (a group without a clock came with the value of the
+ * key, so it is older), and PERSIST of a TTL that is not newer. A group that stays keeps its PEL, also for removed
+ * entries (as after XDEL). If no entry and no element 0-0 (the key of an XGROUP CREATE) is newer than ts, the key goes:
+ * a group can then not be newer, because its XGROUP CREATE also wrote the element 0-0 after its group clock. */
+static void mvccStreamApplyOldDelete(int dbid, robj *keyobj, robj *o, mvccKeyElems *e, uint64_t ts, const char *tie_break, int keep_ttl) {
+    stream *s = objectGetVal(o);
+    sds zero = sdsnew("0-0");
+    int kept = dictFind(e->elems, zero) != NULL;
+    sdsfree(zero);
+    robj **del = mvccArgv(2 + (int)s->length, "XDEL", keyobj);
+    int del_argc = 2;
+    streamIterator si;
+    streamID id;
+    int64_t numfields;
+    streamIteratorStart(&si, s, NULL, NULL, 0);
+    while (streamIteratorGetID(&si, &id, &numfields)) {
+        sds name = createStreamIDString(&id);
+        if (dictFind(e->elems, name) != NULL) {
+            kept = 1;
+            sdsfree(name);
+        } else {
+            del[del_argc++] = createObject(OBJ_STRING, name);
+        }
+        while (numfields--) {
+            unsigned char *f, *v;
+            int64_t flen, vlen;
+            streamIteratorGetField(&si, &f, &v, &flen, &vlen);
+        }
+    }
+    streamIteratorStop(&si);
+    if (!kept) {
+        freeOwnedArgvVector(del, del_argc);
+        mvccGroupClocksRelease(e);
+        mvccExecLocal(dbid, mvccArgv(2, "DEL", keyobj), 2);
+        return;
+    }
+    list *gone = listCreate();
+    if (s->cgroups) {
+        raxIterator ri;
+        raxStart(&ri, s->cgroups);
+        raxSeek(&ri, "^", NULL, 0);
+        while (raxNext(&ri)) {
+            sds name = sdsnewlen(ri.key, ri.key_len);
+            dictEntry *ge = e->groups ? dictFind(e->groups, name) : NULL;
+            mvccClock *gc = ge ? dictGetVal(ge) : NULL;
+            if (gc && mvccClockIsNewer(gc->ts, gc->tie_break, &(mvccClock){ts, (char *)tie_break}))
+                sdsfree(name);
+            else
+                listAddNodeTail(gone, name);
+        }
+        raxStop(&ri);
+    }
+    if (del_argc > 2)
+        mvccExecLocal(dbid, del, del_argc);
+    else
+        freeOwnedArgvVector(del, del_argc);
+    listIter li;
+    listNode *ln;
+    listRewind(gone, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        sds name = listNodeValue(ln);
+        robj **x = mvccArgv(4, "XGROUP", keyobj);
+        decrRefCount(x[1]);
+        x[1] = createStringObject("DESTROY", 7);
+        x[2] = keyobj;
+        incrRefCount(keyobj);
+        x[3] = createObject(OBJ_STRING, name);
+        mvccGroupClockSet(e, name, 0, NULL);
+        mvccExecLocal(dbid, x, 4);
+    }
+    listRelease(gone);
+    if (!keep_ttl && getExpire(createDatabaseIfNeeded(dbid), keyobj) != -1) mvccExecLocal(dbid, mvccArgv(2, "PERSIST", keyobj), 2);
+}
+
 /* Apply an old delete of the full key (DEL or a flush, clock ts) to a hash, set, sorted set or stream that has newer element writes.
  * Elements that are not newer than ts go. Newer elements, with their values and field TTLs, stay. The key TTL stays only if it is newer than ts.
- * The consumer groups of a stream go with the delete. A list key gets it as LISTOP RESET (mmListApplyOldDelete()). A list that a frame
- * of a node without list IDs changed gets the full-value repair. */
+ * A stream gets it in place (mvccStreamApplyOldDelete()): its consumer groups that are newer than ts stay. A list key gets it as
+ * LISTOP RESET (mmListApplyOldDelete()). A list that a frame of a node without list IDs changed gets the full-value repair. */
 static void mvccApplyOldKeyDelete(int dbid, robj *keyobj, uint64_t ts, const char *tie_break) {
     serverDb *db = createDatabaseIfNeeded(dbid);
     robj *o = lookupKeyReadWithFlags(db, keyobj, LOOKUP_NOEFFECTS);
@@ -6330,8 +6434,6 @@ static void mvccApplyOldKeyDelete(int dbid, robj *keyobj, uint64_t ts, const cha
     if (o != NULL && o->type != OBJ_HASH && o->type != OBJ_SET && o->type != OBJ_ZSET && o->type != OBJ_STREAM && o->type != OBJ_PATH_HASH) return;
 
     int type = o ? o->type : OBJ_HASH;
-    streamID *stream_ids = NULL;
-    size_t stream_count = 0, stream_cap = 0;
     long long key_expire = o ? getExpire(db, keyobj) : -1;
     int ttl_newer = mvccClockIsNewer(e->meta.ts, e->meta.tie_break, &(mvccClock){ts, (char *)tie_break});
     int keep_ttl = key_expire != -1 && ttl_newer;
@@ -6349,10 +6451,8 @@ static void mvccApplyOldKeyDelete(int dbid, robj *keyobj, uint64_t ts, const cha
             dictDelete(e->elems, name);
             continue;
         }
-        if (o == NULL) continue;
-        if (type == OBJ_STREAM) {
-            mvccStreamIdsAdd(&stream_ids, &stream_count, &stream_cap, name);
-        } else if (type == OBJ_PATH_HASH) {
+        if (o == NULL || type == OBJ_STREAM) continue;
+        if (type == OBJ_PATH_HASH) {
             robj *v = mvccPathHashReadElem(o, name);
             if (v) add_argc = mvccPathHashArgvAdd(add, add_argc, name, v);
         } else if (type == OBJ_HASH) {
@@ -6382,14 +6482,11 @@ static void mvccApplyOldKeyDelete(int dbid, robj *keyobj, uint64_t ts, const cha
     }
     dictReleaseIterator(di);
 
-    if (o != NULL) {
-        int xargc = 0, kept = 0;
-        robj **x = stream_count ? mvccStreamAddArgv(keyobj, o, stream_ids, stream_count, &xargc) : NULL;
+    if (o != NULL && type == OBJ_STREAM) {
+        mvccStreamApplyOldDelete(dbid, keyobj, o, e, ts, tie_break, keep_ttl);
+    } else if (o != NULL) {
+        int kept = 0;
         mvccExecLocal(dbid, mvccArgv(2, "DEL", keyobj), 2);
-        if (x) {
-            mvccExecLocal(dbid, x, xargc);
-            kept = 1;
-        }
         if (add_argc > 2) {
             mvccExecLocal(dbid, add, add_argc);
             add = NULL;
@@ -6411,7 +6508,6 @@ static void mvccApplyOldKeyDelete(int dbid, robj *keyobj, uint64_t ts, const cha
         while ((ln = listNext(&li)) != NULL) freeOwnedArgvVector(listNodeValue(ln), 6);
     }
     if (add) freeOwnedArgvVector(add, add_argc);
-    zfree(stream_ids);
     listRelease(field_ttls);
 
     mvccClockSet(&e->reset, ts, tie_break);
@@ -6762,9 +6858,10 @@ static int mvccDecodeClock(const char **p, const char *end, mvccClock *c) {
 /* Save the flush clocks ("mvcc-flush": "<db>:<ts>,..."; in cluster mode "mvcc-slot-flush": "<db>:<first-slot>-<last-slot>:<ts>,...")
  * and the element clocks of each key ("mvcc-elems-N") as RDB AUX fields.
  * mvcc-elems-N: [u32 keylen][mvcc key][key clock][reset clock][meta clock][u32 count] then count x ([u32 len][element][clock]),
- * then [u8 type + 1] (0: not known), [value clock], [i64 expire] (the TTL of the last TTL write, -1: none).
+ * then [u8 type + 1] (0: not known), [value clock], [i64 expire] (the TTL of the last TTL write, -1: none),
+ * then [u32 count] count x ([u32 len][consumer group][clock]) (the clocks of XGROUP CREATE of a stream on this node).
  * An older version ignores these last fields. A value without them has no known type, the key clock as value clock,
- * and the TTL of the key.
+ * the TTL of the key, and no group clocks.
  * A clock is [u64 ts][u16 tie-break length][tie-break]. All numbers are big endian. */
 static sds mvccEncodeKeyElems(sds mvcc_key, mvccKeyElems *e) {
     uint32_t len_be = htonl((uint32_t)sdslen(mvcc_key));
@@ -6789,7 +6886,20 @@ static sds mvccEncodeKeyElems(sds mvcc_key, mvccKeyElems *e) {
     blob = sdscatlen(blob, &type, 1);
     mvccEncodeClock(&blob, &e->value);
     uint64_t expire_be = htonu64((uint64_t)e->expire);
-    return sdscatlen(blob, &expire_be, sizeof(expire_be));
+    blob = sdscatlen(blob, &expire_be, sizeof(expire_be));
+    len_be = htonl(e->groups ? (uint32_t)dictSize(e->groups) : 0);
+    blob = sdscatlen(blob, &len_be, sizeof(len_be));
+    if (e->groups == NULL) return blob;
+    ei = dictGetIterator(e->groups);
+    while ((ee = dictNext(ei)) != NULL) {
+        sds name = dictGetKey(ee);
+        len_be = htonl((uint32_t)sdslen(name));
+        blob = sdscatlen(blob, &len_be, sizeof(len_be));
+        blob = sdscatlen(blob, name, sdslen(name));
+        mvccEncodeClock(&blob, dictGetVal(ee));
+    }
+    dictReleaseIterator(ei);
+    return blob;
 }
 
 typedef struct mvccListAux {
@@ -6893,6 +7003,25 @@ static int mvccListAuxDecode(sds aux, const char **mk, size_t *mklen, const char
 }
 
 /* Decode one mvcc-elems-N AUX value. Return NULL if it is not valid. */
+/* Decode the clocks of the consumer groups of an element entry (mvccEncodeKeyElems()). Return 0 if they are not valid. */
+static int mvccDecodeGroupClocks(const char **p, const char *end, mvccKeyElems *e) {
+    uint32_t len_be;
+    if (!mvccDecodeBytes(p, end, &len_be, sizeof(len_be))) return 0;
+    for (uint32_t i = 0, n = ntohl(len_be); i < n; i++) {
+        uint32_t nlen_be;
+        if (!mvccDecodeBytes(p, end, &nlen_be, sizeof(nlen_be)) || (size_t)(end - *p) < ntohl(nlen_be)) return 0;
+        sds name = sdsnewlen(*p, ntohl(nlen_be));
+        *p += ntohl(nlen_be);
+        mvccClock c = {0};
+        int ok = mvccDecodeClock(p, end, &c);
+        if (ok) mvccGroupClockSet(e, name, c.ts, c.tie_break);
+        zfree(c.tie_break);
+        sdsfree(name);
+        if (!ok) return 0;
+    }
+    return 1;
+}
+
 static mvccKeyElems *mvccDecodeKeyElems(sds blob, sds *mvcc_key) {
     const char *p = blob, *end = blob + sdslen(blob);
     uint32_t len_be;
@@ -6928,6 +7057,7 @@ static mvccKeyElems *mvccDecodeKeyElems(sds blob, sds *mvcc_key) {
             e->expire = (long long)ntohu64(expire_be);
         else
             mvccClockSet(&e->value, e->key.ts, e->key.tie_break);
+        if (p < end) ok = mvccDecodeGroupClocks(&p, end, e);
     }
     if (!ok) {
         sdsfree(*mvcc_key);
@@ -7080,7 +7210,9 @@ static dictType mvccNameSetDictType = {
  *   OPSVAL <mvcc-key> <value>: the value of a string key after a rewind, the log and the TTL of the key stay
  *   OPSTTL <mvcc-key> <ms>: the TTL of a string key after a rewind that applied INCREX again, -1 is no TTL
  *   OPSGC <cutoff>: remove the entries of the logs that are older than the cutoff (to the replicas)
- *   RESET <mvcc-key> <ts>: the reset clock of an expired string key (to the replicas) */
+ *   RESET <mvcc-key> <ts>: the reset clock of an expired string key (to the replicas)
+ *   GROUP <mvcc-key> <group> <ts> <tie-break>: the clock of XGROUP CREATE of a consumer group of a stream of the primary,
+ *     ts 0 removes it (to the replicas: mvccStreamGroupChanged()) */
 
 #define MVCC_STATE_KEYS_PER_RECORD 512
 
@@ -7521,6 +7653,49 @@ static int mvccStateApplyKey(sds mvcc_key, long long ts, sds tie_break, sds entr
     return C_OK;
 }
 
+/* GROUP item: set (ts > 0) or remove (ts 0) the clock of XGROUP CREATE of a consumer group of a stream. The key gets
+ * its state in the AOF of this node (a KEY record). */
+static int mvccStateApplyGroup(sds mvcc_key, sds group, uint64_t ts, sds tie_break) {
+    uint64_t dbid_be;
+    if (sdslen(mvcc_key) < sizeof(dbid_be)) return C_ERR;
+    memcpy(&dbid_be, mvcc_key, sizeof(dbid_be));
+    uint64_t dbid = ntohu64(dbid_be);
+    if (dbid >= (uint64_t)server.dbnum) return C_ERR;
+    robj *keyobj = createStringObject(mvcc_key + sizeof(dbid_be), sdslen(mvcc_key) - sizeof(dbid_be));
+    mvccKeyElems *e = mvccGetKeyElems((int)dbid, keyobj, ts > 0);
+    if (e) mvccGroupClockSet(e, group, ts, sdslen(tie_break) ? tie_break : NULL);
+    if (ts > server.mvcc_clock) server.mvcc_clock = ts;
+    mvccMarkKey((int)dbid, keyobj);
+    decrRefCount(keyobj);
+    return C_OK;
+}
+
+/* Multi-master: a client of this node made (created 1) or removed (created 0) the consumer group name of the stream
+ * key. Keep the clock of XGROUP CREATE (a new local clock), so that a DEL of another node that is older than the
+ * group does not remove the group (mvccApplyOldKeyDelete()). The AOF gets the state of the key (a KEY record), the
+ * replicas of this node get the clock (MVCCSTATE GROUP). Not in a replayed frame, the AOF load or a command of the
+ * primary or of a slot import: these get the state as MVCCSTATE items. */
+void mvccStreamGroupChanged(client *c, robj *key, sds name, int created) {
+    if (!server.active_replica || !server.multi_master || server.rreplay_exec_depth > 0 || server.loading || c == NULL ||
+        c->id == CLIENT_ID_AOF || c->flag.primary || (c->slot_migration_job && isImportSlotMigrationJob(c->slot_migration_job)))
+        return;
+    uint64_t ts = created ? mvccNextLocalClock() : 0;
+    mvccKeyElems *e = mvccGetKeyElems(c->db->id, key, created);
+    if (e) mvccGroupClockSet(e, name, ts, server.mm_origin_id);
+    mvccMarkKey(c->db->id, key);
+    if (server.repl_backlog == NULL && listLength(server.replicas) == 0) return;
+    sds mvcc_key = mvccComposeKey(c->db->id, key);
+    mvccStateRecord r = {0};
+    mvccStateRecordAdd(&r, createStringObject("GROUP", 5));
+    mvccStateRecordAdd(&r, createObject(OBJ_STRING, mvcc_key));
+    mvccStateRecordAdd(&r, createStringObject(name, sdslen(name)));
+    mvccStateRecordAdd(&r, createStringObjectFromLongLong((long long)ts));
+    mvccStateRecordAdd(&r, createStringObject(server.mm_origin_id, strlen(server.mm_origin_id)));
+    alsoPropagate(-1, r.argv, r.argc, PROPAGATE_MM_LOCAL, -1);
+    mvccStateRecordReset(&r);
+    zfree(r.argv);
+}
+
 /* Return 1 if the client can run MVCCSTATE: the AOF load, the primary link (the items in the stream of a multi-master
  * primary, also on a plain replica) and on a multi-master node the slot import client of an atomic slot migration.
  * An active multi-master node ignores the items of its primary link (replicationMMHandlePrimaryLocalCommand()). */
@@ -7610,6 +7785,10 @@ void mvccstateCommand(client *c) {
             if (mvccRaiseReset((int)dbid, keyobj, (uint64_t)ts) && c->id != CLIENT_ID_AOF) mvccMarkComposed(mk);
             decrRefCount(keyobj);
             j += 3;
+        } else if (!strcasecmp(item, "GROUP") && j + 4 < c->argc && sdsEncodedObject(c->argv[j + 1]) && sdsEncodedObject(c->argv[j + 2]) &&
+                   getLongLongFromObject(c->argv[j + 3], &ts) == C_OK && ts >= 0 && sdsEncodedObject(c->argv[j + 4])) {
+            if (mvccStateApplyGroup(objectGetVal(c->argv[j + 1]), objectGetVal(c->argv[j + 2]), (uint64_t)ts, objectGetVal(c->argv[j + 4])) != C_OK) break;
+            j += 5;
         } else if (!strcasecmp(item, "OPSGC") && j + 1 < c->argc && getLongLongFromObject(c->argv[j + 1], &ts) == C_OK && ts > 0) {
             if (c->id == CLIENT_ID_AOF)
                 mmOpsGcAll((uint64_t)ts);

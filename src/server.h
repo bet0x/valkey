@@ -2559,6 +2559,7 @@ struct valkeyServer {
     uint64_t *mvcc_db_flush_clock;                               /* For each DB: clock of the last FLUSHDB/FLUSHALL. A key is never older than this clock. Not in cluster mode. */
     dict *mvcc_key_elems;                                        /* Element clocks of hashes, sets and sorted sets, and the reset clock of lists and streams. */
     unsigned long long mvcc_sequence_repairs;                    /* Full values of lists and streams sent after a concurrent write. */
+    unsigned long long mm_stream_group_clocks;                   /* Clocks of XGROUP CREATE that this node keeps (mvccStreamGroupChanged()). */
     unsigned long long stat_mm_stream_inserts;                   /* Stream entries of other nodes added below the last ID of the stream. */
     unsigned long long stat_mm_stream_tag_conflicts;             /* Known origins with the same stream tag as this node. */
     unsigned long long mvcc_type_conflicts;                      /* Replayed writes to a key of another type, resolved with LWW. */

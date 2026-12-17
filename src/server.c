@@ -6839,6 +6839,7 @@ static sds genMultiMasterInfoString(sds info) {
             "mvcc_type_conflicts:%llu\r\n", server.mvcc_type_conflicts,
             "mm_stream_tag:%u\r\n", streamMMTag(),
             "mm_stream_inserts:%llu\r\n", server.stat_mm_stream_inserts,
+            "mm_stream_group_clocks:%llu\r\n", server.mm_stream_group_clocks,
             "mm_stream_tag_conflicts:%llu\r\n", server.stat_mm_stream_tag_conflicts,
             "mvcc_clock_ahead_us:%lld\r\n", (long long)server.mvcc_clock > ustime() ? (long long)server.mvcc_clock - ustime() : 0,
             "mvcc_clock_ahead_frames:%llu\r\n", server.mvcc_clock_ahead_frames,

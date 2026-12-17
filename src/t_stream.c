@@ -2982,9 +2982,10 @@ void streamDelConsumer(streamCG *cg, streamConsumer *consumer) {
  * Consumer groups commands
  * ----------------------------------------------------------------------- */
 
-/* Multi-master: XGROUP CREATE with MKSTREAM made the stream key. The consumer group is local to the node, but the key is
- * not: the key goes out as MVCCXADD <key> 0-0 0, which makes an empty stream if the key does not exist. Its element
- * clock (the ID 0-0, which no entry can have) keeps the key against an older DEL, as an entry would. Not in a replayed
+/* Multi-master: XGROUP CREATE made a consumer group (with MKSTREAM also the stream key). The consumer group is local to
+ * the node, but the key is not: the key goes out as MVCCXADD <key> 0-0 0, which makes an empty stream if the key does
+ * not exist. Its element clock (the ID 0-0, which no entry can have) keeps the key against an older DEL, as an entry
+ * would, so a group that is newer than such a DEL keeps its stream (mvccApplyOldKeyDelete()). Not in a replayed
  * frame. */
 static void streamMMPropagateCreate(client *c, robj *key) {
     if (!streamMMActive() || server.rreplay_exec_depth > 0) return;
@@ -3101,11 +3102,12 @@ void xgroupCommand(client *c) {
             o = createStreamObject();
             dbAdd(c->db, c->argv[2], &o);
             s = objectGetVal(o);
-            streamMMPropagateCreate(c, c->argv[2]);
         }
 
         streamCG *cg = streamCreateCG(s, grpname, sdslen(grpname), &id, entries_read);
         if (cg) {
+            streamMMPropagateCreate(c, c->argv[2]);
+            if (streamMMActive()) mvccStreamGroupChanged(c, c->argv[2], grpname, 1);
             signalModifiedKey(c, c->db, c->argv[2]);
             server.dirty++;
             notifyKeyspaceEvent(NOTIFY_STREAM, "xgroup-create", c->argv[2], c->db->id);
@@ -3130,6 +3132,7 @@ void xgroupCommand(client *c) {
         if (cg) {
             raxRemove(s->cgroups, (unsigned char *)grpname, sdslen(grpname), NULL);
             streamFreeCG(cg);
+            if (streamMMActive()) mvccStreamGroupChanged(c, c->argv[2], grpname, 0);
             signalModifiedKey(c, c->db, c->argv[2]);
             server.dirty++;
             notifyKeyspaceEvent(NOTIFY_STREAM, "xgroup-destroy", c->argv[2], c->db->id);

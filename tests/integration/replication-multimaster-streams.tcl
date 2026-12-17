@@ -186,6 +186,106 @@ start_server {overrides {save {}}} {
         foreach n [list $A $B] {assert_equal 0 [$n exists mms:mkstream2]}
     }
 
+    proc mms_groups {r key} {
+        set names {}
+        foreach g [$r xinfo groups $key] {lappend names [dict get $g name]}
+        return [lsort $names]
+    }
+
+    test {MM streams: an old DEL keeps the consumer groups of the node that are newer than the DEL, also after a reload} {
+        foreach reload {none rdb aof} {
+            set k mms:grp:$reload
+            mms_feed $addrB [mms_frames $A -2 [list $A xadd $k 1-1 f a]] {}
+            $B xgroup create $k gold 0
+            after 2
+            set fa [mms_frames $A -2 [list $A del $k]]
+            after 2
+            $B xadd $k 2-1 f b
+            $B xgroup create $k gnew 0
+            $B xreadgroup group gnew c1 streams $k >
+            if {$reload eq {rdb}} {
+                $B debug reload
+            } elseif {$reload eq {aof}} {
+                $B config set appendonly yes
+                waitForBgrewriteaof $B
+                $B xgroup create $k gnew2 0
+                $B debug loadaof
+            }
+            mms_feed $addrB $fa {}
+            assert_equal {2-1} [mms_ids [$B xrange $k - +]]
+            if {$reload eq {aof}} {
+                assert_equal {gnew gnew2} [mms_groups $B $k]
+                $B config set appendonly no
+            } else {
+                assert_equal {gnew} [mms_groups $B $k]
+            }
+            assert_equal 2 [lindex [$B xpending $k gnew] 0]
+        }
+    }
+
+    test {MM streams: an old DEL keeps the empty stream of a newer XGROUP CREATE on all nodes, with the group only on its node} {
+        set k mms:grp:empty
+        set f0 [mms_frames $A -2 [list $A xadd $k 1-1 f a]]
+        mms_feed $addrB $f0 {}
+        after 2
+        set fa [mms_frames $A -2 [list $A del $k]]
+        after 2
+        set fb [mms_frames $B -1 [list $B xgroup create $k g 0]]
+        assert_match {mvccxadd * 0-0 0} [string tolower [lrange [lindex $fb 0] 5 end]]
+        mms_feed $addrB $fa {}
+        mms_feed $addrA $fb {}
+        foreach n [list $A $B] {
+            assert_equal stream [$n type $k]
+            assert_equal 0 [$n xlen $k]
+        }
+        assert_equal {g} [mms_groups $B $k]
+        assert_equal {} [mms_groups $A $k]
+        assert_equal [$A debug digest-value $k] [$B debug digest-value $k]
+    }
+
+    test {MM streams: the node keeps the clock of each consumer group only while the group exists} {
+        set before [status $B mm_stream_group_clocks]
+        $B xadd mms:grp:count 1-1 f a
+        $B xgroup create mms:grp:count g1 0
+        $B xgroup create mms:grp:count g2 0
+        assert_equal [expr {$before + 2}] [status $B mm_stream_group_clocks]
+        assert_equal 1 [$B xgroup destroy mms:grp:count g1]
+        assert_equal [expr {$before + 1}] [status $B mm_stream_group_clocks]
+        $B del mms:grp:count
+        assert_equal $before [status $B mm_stream_group_clocks]
+    }
+
+    test {MM streams: an old DEL removes the older TTL of a stream that stays, a newer TTL stays} {
+        set at [expr {[clock milliseconds] + 1000000}]
+        foreach {k newer} {mms:grp:ttl1 0 mms:grp:ttl2 1} {
+            mms_feed $addrB [mms_frames $A -2 [list $A xadd $k 1-1 f a]] {}
+            if {!$newer} {mms_feed $addrB [mms_frames $A -2 [list $A pexpireat $k $at]] {}}
+            after 2
+            set fa [mms_frames $A -2 [list $A del $k]]
+            after 2
+            $B xadd $k 2-1 f b
+            if {$newer} {$B pexpireat $k $at}
+            mms_feed $addrB $fa {}
+            assert_equal {2-1} [mms_ids [$B xrange $k - +]]
+            if {$newer} {
+                assert_equal $at [$B pexpiretime $k]
+            } else {
+                assert_equal -1 [$B pttl $k]
+            }
+        }
+    }
+
+    test {MM streams: a newer DEL removes the stream with its consumer groups} {
+        set k mms:grp:newer
+        mms_feed $addrB [mms_frames $A -2 [list $A xadd $k 1-1 f a]] {}
+        $B xgroup create $k g 0
+        after 2
+        mms_feed $addrB [mms_frames $A -2 [list $A del $k]] {}
+        assert_equal 0 [$B exists $k]
+        $B xadd $k 1-1 f a
+        assert_equal {} [mms_groups $B $k]
+    }
+
     test {MM streams: an old write of another type loses to newer stream writes} {
         set e [mms_converge type {$A xadd %K% 1-1 f a} {$A set %K% str} {$B xadd %K% 2-1 f m}]
         assert_equal {2-1} [mms_ids $e]
@@ -204,7 +304,7 @@ start_server {overrides {save {}}} {
         assert_match {*-*} [$B xadd mms:setid * f v]
     }
 
-    test {MM streams: consumer group commands do not go to the peers} {
+    test {MM streams: consumer group commands do not go to the peers, XGROUP CREATE sends only the element 0-0 of the key} {
         $A del mms:grp
         $A xadd mms:grp 1-1 f a
         set frames [mms_frames $A -2 {
@@ -215,8 +315,10 @@ start_server {overrides {save {}}} {
             $A xclaim mms:grp g c2 0 1-1
             $A xautoclaim mms:grp g c2 0 0
             $A xgroup setid mms:grp g 0
+            $A xgroup destroy mms:grp g
         }]
-        assert_equal {} $frames
+        assert_equal 1 [llength $frames]
+        assert_equal {mvccxadd mms:grp 0-0 0} [string tolower [lrange [lindex $frames 0] 5 end]]
     }
 
     test {MM streams: a consumer group frame of an older node is not applied} {
@@ -381,6 +483,36 @@ start_server {overrides {save {}}} {
         assert_equal 1 [llength [$A xinfo groups mms:g]]
     }
 
+    test {MM streams: the replica of a node keeps the consumer groups of the node that are newer than an old DEL} {
+        $A xadd mms:grpr 1-1 f a
+        after 2
+        set mid [clock microseconds]
+        after 2
+        $A xgroup create mms:grpr g 0
+        wait_for_condition 50 50 {
+            [llength [$R xinfo groups mms:grpr]] == 1 && [$B xlen mms:grpr] == 1
+        } else {
+            fail "the group did not get to the replica"
+        }
+        set peer [valkey_deferring_client -2]
+        $peer select 9
+        $peer read
+        $peer replconf capa rreplay-peer
+        $peer read
+        $peer rreplay 9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a 9 1 $mid del mms:grpr
+        $peer read
+        $peer close
+        wait_for_condition 50 50 {
+            [$A xlen mms:grpr] == 0 && [$R xlen mms:grpr] == 0 && [$B xlen mms:grpr] == 0
+        } else {
+            fail "the old DEL did not get to all nodes"
+        }
+        foreach n [list $A $B $R] {assert_equal stream [$n type mms:grpr]}
+        assert_equal {g} [dict get [lindex [$A xinfo groups mms:grpr] 0] name]
+        assert_equal {g} [dict get [lindex [$R xinfo groups mms:grpr] 0] name]
+        assert_equal {} [$B xinfo groups mms:grpr]
+    }
+
     test {MM streams: XGROUP CREATE MKSTREAM makes the empty stream on the peer and the replica, the group only on the replica} {
         set full [status $B mm_content_full_writes]
         $A xgroup create mms:mk g $ MKSTREAM
@@ -437,6 +569,39 @@ start_server {overrides {save {}}} {
         }
         wait_for_digest_match [list $A $B $R]
         assert_equal {1-1 2-1 3-1} [mms_ids [$B xrange mms:merge - +]]
+    }
+
+    test {MM streams: a full sync with merge does not take the consumer group clocks of the peer} {
+        $A replicaof remove $B_host $B_port
+        $B replicaof remove $A_host $A_port
+        $A xadd mms:mg 1-1 f a
+        after 2
+        set mid [clock microseconds]
+        after 2
+        $A xgroup create mms:mg g 0
+        $A replicaof add $B_host $B_port
+        $B replicaof add $A_host $A_port
+        wait_for_condition 200 50 {
+            [$B xlen mms:mg] == 1 && [status $A master_link_status] eq {up} && [status $B master_link_status] eq {up}
+        } else {
+            fail "the merge did not end"
+        }
+        assert_equal {g} [dict get [lindex [$B xinfo groups mms:mg] 0] name]
+        set peer [valkey_deferring_client -1]
+        $peer select 9
+        $peer read
+        $peer replconf capa rreplay-peer
+        $peer read
+        $peer rreplay 9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b 9 1 $mid del mms:mg
+        $peer read
+        $peer close
+        wait_for_condition 50 50 {
+            [$A xlen mms:mg] == 0 && [$B xlen mms:mg] == 0
+        } else {
+            fail "the old DEL did not get to the nodes"
+        }
+        assert_equal {} [$B xinfo groups mms:mg]
+        assert_equal {g} [dict get [lindex [$A xinfo groups mms:mg] 0] name]
     }
 }
 }
