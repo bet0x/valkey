@@ -2207,9 +2207,126 @@ static int rreplayDedupKeyIsValid(sds dedup_key) {
     return 1;
 }
 
-/* Remove the dedupe keys of an origin with a replay id from first_id. The replay ids of the origin went back, so a new
- * frame can have the replay id of a frame from before. */
+typedef struct rreplayIdRange {
+    unsigned long long lo, hi;
+} rreplayIdRange;
+
+typedef struct rreplaySeenRanges {
+    rreplayIdRange *r;
+    size_t n, cap;
+} rreplaySeenRanges;
+
+#define RREPLAY_SEEN_MAX_RANGES 65536
+
+static void rreplaySeenRangesEntryFree(void *entry) {
+    dictEntry *de = entry;
+    rreplaySeenRanges *s = dictGetVal(de);
+    dictSdsDestructor(dictGetKey(de));
+    zfree(s->r);
+    zfree(s);
+    zfree(de);
+}
+
+static dictType rreplaySeenRangesDictType = {
+    .entryGetKey = dictEntryGetKey,
+    .hashFunction = dictSdsCaseHash,
+    .keyCompare = dictSdsKeyCaseCompare,
+    .entryDestructor = rreplaySeenRangesEntryFree,
+};
+
+/* The replay ids of each origin that this node processed (applied or stale) from any link, as sorted ranges that do
+ * not touch. A copy of a frame can come on another link after the frames that the dedupe window keeps, for example
+ * from a relay while the direct link of the origin is behind: the ranges find each such copy. Each id is above the
+ * progress of the direct link of the origin when it is added (mmOriginProgressIsCopy() finds the others), and a range
+ * goes when the progress covers it. Contiguous ids are one range. */
+static dict *rreplay_seen_ranges = NULL;
+
+static rreplaySeenRanges *rreplaySeenRangesOf(sds origin, int create) {
+    if (rreplay_seen_ranges == NULL) {
+        if (!create) return NULL;
+        rreplay_seen_ranges = dictCreate(&rreplaySeenRangesDictType);
+    }
+    dictEntry *de = dictFind(rreplay_seen_ranges, origin);
+    if (de) return dictGetVal(de);
+    if (!create) return NULL;
+    rreplaySeenRanges *s = zcalloc(sizeof(*s));
+    dictAdd(rreplay_seen_ranges, sdsdup(origin), s);
+    return s;
+}
+
+/* The index of the first range with lo > id. */
+static size_t rreplaySeenUpper(rreplaySeenRanges *s, unsigned long long id) {
+    size_t lo = 0, hi = s->n;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (s->r[mid].lo <= id)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo;
+}
+
+/* Return 1 if this node processed the frame of the origin with this replay id, else add the id and return 0.
+ * Above RREPLAY_SEEN_MAX_RANGES ranges for an origin, the oldest range goes. */
+static int rreplaySeenCheckAdd(sds origin, unsigned long long id) {
+    rreplaySeenRanges *s = rreplaySeenRangesOf(origin, 1);
+    size_t i = rreplaySeenUpper(s, id);
+    if (i > 0 && id <= s->r[i - 1].hi) return 1;
+    int join_prev = i > 0 && s->r[i - 1].hi + 1 == id;
+    int join_next = i < s->n && s->r[i].lo == id + 1;
+    if (join_prev && join_next) {
+        s->r[i - 1].hi = s->r[i].hi;
+        memmove(s->r + i, s->r + i + 1, sizeof(*s->r) * (s->n - i - 1));
+        s->n--;
+    } else if (join_prev) {
+        s->r[i - 1].hi = id;
+    } else if (join_next) {
+        s->r[i].lo = id;
+    } else {
+        if (s->n == s->cap) {
+            s->cap = s->cap ? s->cap * 2 : 4;
+            s->r = zrealloc(s->r, sizeof(*s->r) * s->cap);
+        }
+        memmove(s->r + i + 1, s->r + i, sizeof(*s->r) * (s->n - i));
+        s->r[i] = (rreplayIdRange){id, id};
+        s->n++;
+        if (s->n > RREPLAY_SEEN_MAX_RANGES) {
+            memmove(s->r, s->r + 1, sizeof(*s->r) * (s->n - 1));
+            s->n--;
+            if (server.rreplay_ranges_overflow++ == 0)
+                serverLog(LL_WARNING, "Origin %s has more than %d ranges of processed replay ids. The oldest ranges go (rreplay_ranges_overflow).",
+                          origin, RREPLAY_SEEN_MAX_RANGES);
+        }
+    }
+    return 0;
+}
+
+/* Remove the ranges of an origin that end at or before upto: the progress of the direct link of the origin covers them. */
+static void rreplaySeenPrune(sds origin, unsigned long long upto) {
+    rreplaySeenRanges *s = rreplaySeenRangesOf(origin, 0);
+    if (s == NULL) return;
+    size_t first = 0;
+    while (first < s->n && s->r[first].hi <= upto) first++;
+    memmove(s->r, s->r + first, sizeof(*s->r) * (s->n - first));
+    s->n -= first;
+}
+
+size_t rreplaySeenRangeCount(void) {
+    size_t n = 0;
+    if (rreplay_seen_ranges == NULL) return 0;
+    dictIterator *di = dictGetIterator(rreplay_seen_ranges);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) n += ((rreplaySeenRanges *)dictGetVal(de))->n;
+    dictReleaseIterator(di);
+    return n;
+}
+
+/* Remove the dedupe keys of an origin with a replay id from first_id, and all its ranges of processed replay ids (they
+ * are above its progress, so above first_id). The replay ids of the origin went back, so a new frame can have the
+ * replay id of a frame from before. */
 static void rreplayDedupForgetOrigin(sds origin, unsigned long long first_id) {
+    if (rreplay_seen_ranges) dictDelete(rreplay_seen_ranges, origin);
     if (server.rreplay_seen == NULL || server.rreplay_seen_order == NULL) return;
     size_t removed = 0;
     listIter li;
@@ -2358,7 +2475,10 @@ static void mmOriginProgressDirect(sds origin, unsigned long long replay_id, uin
     p->direct = 1;
     p->updated = server.unixtime;
     if (p->gap) return;
-    if (replay_id > p->replay_id) p->replay_id = replay_id;
+    if (replay_id > p->replay_id) {
+        p->replay_id = replay_id;
+        rreplaySeenPrune(origin, p->replay_id);
+    }
     if (server.cluster_enabled) return;
     if (clock > p->clock) p->clock = clock;
     if (p->clock > p->cover) p->cover = p->clock;
@@ -15420,6 +15540,13 @@ void rreplayCommand(client *c) {
 
     if (!moved && server.active_replica && server.multi_master && mmOriginProgressIsCopy(origin_uuid, replay_id)) {
         server.rreplay_progress_dropped++;
+        if (from_primary_link) c->flag.skip_stream_proxy = 1;
+        if (should_ack_peer_sender) rreplayAckPeer(c, origin_uuid, replay_id_ll);
+        return;
+    }
+
+    if (server.active_replica && server.multi_master && rreplaySeenCheckAdd(origin_uuid, replay_id) && !moved) {
+        server.rreplay_range_dropped++;
         if (from_primary_link) c->flag.skip_stream_proxy = 1;
         if (should_ack_peer_sender) rreplayAckPeer(c, origin_uuid, replay_id_ll);
         return;

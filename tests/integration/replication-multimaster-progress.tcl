@@ -624,6 +624,114 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         $peer close
     }
 
+    proc mmp_link {origin boot} {
+        set c [valkey_deferring_client]
+        set cmds [list {select 9} {replconf capa rreplay-peer}]
+        if {$origin ne {}} {lappend cmds [list replconf uuid $origin] [list replconf mm-boot $boot]}
+        foreach cmd $cmds {
+            $c {*}$cmd
+            assert_equal OK [$c read]
+        }
+        return $c
+    }
+
+    proc mmp_send {c origin ids key ts} {
+        foreach i $ids {$c rreplay $origin 9 $i [expr {$ts + $i}] RPUSH $key:$i $i}
+        foreach i $ids {assert_equal $i [$c read]}
+    }
+
+    proc mmp_lens {key ids} {
+        set l {}
+        foreach i $ids {lappend l [r llen $key:$i]}
+        return $l
+    }
+
+    proc mmp_range {a b} {
+        set l {}
+        for {set i $a} {$i <= $b} {incr i} {lappend l $i}
+        return $l
+    }
+
+    test {MM progress: a copy of a frame on the direct link after the dedupe window, when a relay sent the frame first, is not applied again} {
+        set origin 7777777777777777777777777777777777777777
+        set other 7878787878787878787878787878787878787878
+        set direct [mmp_link $origin 1]
+        set relay [mmp_link {} 0]
+        set ts [clock microseconds]
+        r select 9
+        set ranges [status r rreplay_ranges]
+        mmp_send $relay $origin {5} mm:copy:l $ts
+        mmp_send $relay $other [mmp_range 1 10001] mm:copy:other $ts
+        assert_equal [expr {$ranges + 2}] [status r rreplay_ranges]
+        set dropped [status r rreplay_range_dropped]
+        mmp_send $direct $origin {1 2 3 4 5} mm:copy:l $ts
+        assert_equal {1 1 1 1 1} [mmp_lens mm:copy:l {1 2 3 4 5}]
+        assert_equal [expr {$dropped + 1}] [status r rreplay_range_dropped]
+        assert_equal [expr {$ranges + 1}] [status r rreplay_ranges]
+        mmp_send $relay $origin {5} mm:copy:l $ts
+        assert_equal 1 [r llen mm:copy:l:5]
+        $direct close
+        $relay close
+    }
+
+    test {MM progress: the processed replay ids of an origin without a direct link join in ranges in each order} {
+        set origin 7979797979797979797979797979797979797979
+        set relay [mmp_link {} 0]
+        set ts [clock microseconds]
+        r select 9
+        set ranges [status r rreplay_ranges]
+        mmp_send $relay $origin {10 12} mm:join:l $ts
+        assert_equal [expr {$ranges + 2}] [status r rreplay_ranges]
+        mmp_send $relay $origin {11} mm:join:l $ts
+        assert_equal [expr {$ranges + 1}] [status r rreplay_ranges]
+        mmp_send $relay $origin {9 13} mm:join:l $ts
+        assert_equal [expr {$ranges + 1}] [status r rreplay_ranges]
+        set dropped [status r rreplay_range_dropped]
+        mmp_send $relay $origin {9 11 13} mm:join:l $ts
+        assert_equal [expr {$dropped + 3}] [status r rreplay_range_dropped]
+        assert_equal {1 1 1 1 1} [mmp_lens mm:join:l {9 10 11 12 13}]
+        $relay close
+    }
+
+    test {MM progress: an origin that starts with a lower replay id forgets the replay ids of its relayed frames from it} {
+        set origin 7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a
+        set direct [mmp_link $origin 1]
+        set relay [mmp_link {} 0]
+        set ts [clock microseconds]
+        r select 9
+        mmp_send $direct $origin [mmp_range 1 300] mm:boot:l $ts
+        mmp_send $relay $origin [mmp_range 301 310] mm:boot:l $ts
+        assert_equal 1 [r llen mm:boot:l:310]
+        $direct close
+        set direct [mmp_link $origin 250]
+        wait_for_log_messages 0 {"*Origin 7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a started with replay id 250, not higher than its progress 300*"} 0 100 100
+        mmp_send $direct $origin {250 305} mm:boot:new [clock microseconds]
+        assert_equal {1 1} [mmp_lens mm:boot:new {250 305}]
+        $direct close
+        $relay close
+    }
+
+    test {MM progress: an origin with too many ranges of processed replay ids loses the oldest range} {
+        set origin 7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b
+        set relay [mmp_link {} 0]
+        set ts [clock microseconds]
+        r select 9
+        set ranges [status r rreplay_ranges]
+        set ids {}
+        for {set i 1} {$i <= 65537} {incr i} {lappend ids [expr {$i * 2}]}
+        foreach i $ids {$relay rreplay $origin 9 $i [expr {$ts + $i}] SET mm:ov:k $i}
+        foreach i $ids {assert_equal $i [$relay read]}
+        assert_equal 1 [status r rreplay_ranges_overflow]
+        assert_equal [expr {$ranges + 65536}] [status r rreplay_ranges]
+        set dropped [status r rreplay_range_dropped]
+        mmp_send $relay $origin {4} mm:ov:l $ts
+        assert_equal [expr {$dropped + 1}] [status r rreplay_range_dropped]
+        mmp_send $relay $origin {2} mm:ov:l $ts
+        assert_equal [expr {$dropped + 1}] [status r rreplay_range_dropped]
+        assert_equal 1 [r llen mm:ov:l:2]
+        $relay close
+    }
+
     test {MM progress: REPLCONF mm-boot is valid only on a peer link with an origin ID, and needs a valid replay id} {
         assert_error {*valid only on a multi-master peer link*} {r replconf mm-boot 5}
         set peer [valkey_client]
@@ -636,4 +744,56 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         assert_equal OK [$peer replconf mm-boot 7]
         $peer close
     }
+}
+
+proc mmp_rreplay_calls {n} {
+    if {[regexp {cmdstat_rreplay:calls=([0-9]+)} [$n info commandstats] -> c]} {return $c}
+    return 0
+}
+
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} repl-diskless-sync-delay 0}} {
+    test {MM progress: a copy of a frame on the primary link that the ranges find does not go to the replicas} {
+        set U [srv -2 client]
+        set A [srv -1 client]
+        set R [srv 0 client]
+        $A replicaof add [srv -2 host] [srv -2 port]
+        $R replicaof [srv -1 host] [srv -1 port]
+        wait_for_condition 100 100 {
+            [status $A master_link_status] eq {up} && [status $R master_link_status] eq {up}
+        } else {
+            fail "the links are not up"
+        }
+        set origin 7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c
+        set relayA [valkey_deferring_client -1]
+        set relayU [valkey_deferring_client -2]
+        foreach c [list $relayA $relayU] {
+            foreach cmd [list {select 9} {replconf capa rreplay-peer}] {
+                $c {*}$cmd
+                assert_equal OK [$c read]
+            }
+        }
+        set ts [clock microseconds]
+        $A config set multi-master-no-forward yes
+        $relayA rreplay $origin 9 50 [expr {$ts + 50}] RPUSH mm:px:l x
+        assert_equal 50 [$relayA read]
+        $A config set multi-master-no-forward no
+        set calls [mmp_rreplay_calls $R]
+        set dropped [status $A rreplay_range_dropped]
+        $relayU rreplay $origin 9 50 [expr {$ts + 50}] RPUSH mm:px:l x
+        assert_equal 50 [$relayU read]
+        $relayU rreplay $origin 9 51 [expr {$ts + 51}] RPUSH mm:px:m y
+        assert_equal 51 [$relayU read]
+        $R select 9
+        wait_for_condition 100 100 {[$R exists mm:px:m]} else {fail "R did not get the last frame"}
+        assert_equal [expr {$dropped + 1}] [status $A rreplay_range_dropped]
+        assert_equal [expr {$calls + 1}] [mmp_rreplay_calls $R]
+        $A select 9
+        assert_equal 1 [$A llen mm:px:l]
+        $relayA close
+        $relayU close
+    }
+}
+}
 }

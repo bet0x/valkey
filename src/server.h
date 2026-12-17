@@ -2562,6 +2562,8 @@ struct valkeyServer {
     unsigned long long rreplay_relay_skipped;                    /* Frames not relayed to the upstreams, because the mesh is closed. */
     unsigned long long rreplay_stale_relayed;                    /* Frames that were stale here and were relayed, so that all nodes process them. */
     unsigned long long rreplay_progress_dropped;                 /* Copies of frames that the progress of the direct link of the origin shows as processed. */
+    unsigned long long rreplay_range_dropped;                    /* Copies of frames that the processed replay id ranges of the origin show as processed. */
+    unsigned long long rreplay_ranges_overflow;                  /* Oldest processed replay id ranges removed because an origin had too many ranges. */
     unsigned long long rreplay_relay_tree_skipped;               /* Relays to an upstream that the link-state tree of the origin made unnecessary. */
     long long mvcc_rdb_clock_max_entries;                        /* Configurable cap for persisted MVCC key clocks in RDB AUX. */
     long long mvcc_tombstone_max_age;                            /* Seconds. MVCC clocks of deleted keys and elements older than this are removed. 0: never. */
@@ -3826,6 +3828,7 @@ void replicationMVCCTombstoneCron(void);
 void replicationMVCCGcCron(void);
 int mvccGcBusy(void);
 unsigned long long mvccGcKeyClockScans(void);
+size_t rreplaySeenRangeCount(void);
 int replicationMVCCSaveAuxFields(rio *rdb);
 void replicationMVCCSetKeyClock(int dbid, robj *key, uint64_t ts);
 int replicationMVCCMergeLoadedKey(serverDb *db, sds key, robj **valp, long long *expire, rdbSaveInfo *rsi);
