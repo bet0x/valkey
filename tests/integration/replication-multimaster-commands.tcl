@@ -228,6 +228,45 @@ start_server {overrides {save {}}} {
         }
     }
 
+    test {MM ZADD and GEOADD with NX, XX, GT or LT go to the peer as ZADD of the changed members only} {
+        $nodeB select 9
+        $nodeB del c:zg c:geo
+        $nodeB zadd c:zg 5 m 1 k
+        $nodeB geoadd c:geo 13.361389 38.115556 pa
+        set repl [attach_to_replication_stream]
+        assert_equal 0 [$nodeB zadd c:zg GT 3 m 4 k]
+        assert_equal 1 [$nodeB zadd c:zg NX 9 m 2 p]
+        assert_equal 1 [$nodeB zadd c:zg XX CH 8 q 6 m]
+        assert_equal 0 [$nodeB zadd c:zg LT 7 k 0 m]
+        assert_equal 0 [$nodeB zadd c:zg GT CH -1 m]
+        assert_equal 0 [$nodeB geoadd c:geo XX 15.087269 37.502669 ct 13.4 38.2 pa]
+        $nodeB set c:zgend 1
+        set got {}
+        while 1 {
+            set f [mm_next_rreplay $repl]
+            set cmd [string tolower [lrange $f 5 end]]
+            if {[lindex $cmd 1] eq {c:zgend}} break
+            lappend got $cmd
+        }
+        close_replication_stream $repl
+        assert_equal 5 [llength $got]
+        assert_equal {zadd c:zg 4 k} [lindex $got 0]
+        assert_equal {zadd c:zg 2 p} [lindex $got 1]
+        assert_equal {zadd c:zg 6 m} [lindex $got 2]
+        assert_equal {zadd c:zg 0 m} [lindex $got 3]
+        assert_equal {zadd c:geo} [lrange [lindex $got 4] 0 1]
+        assert_equal 4 [llength [lindex $got 4]]
+        assert_equal pa [lindex $got 4 3]
+        $nodeA select 9
+        wait_for_condition 50 50 {
+            [$nodeA zrange c:zg 0 -1 withscores] eq [$nodeB zrange c:zg 0 -1 withscores] &&
+            [$nodeA debug digest-value c:geo] eq [$nodeB debug digest-value c:geo]
+        } else {
+            fail "the sorted set writes of nodeB did not replicate to nodeA"
+        }
+        assert_equal {m 0 p 2 k 4} [$nodeA zrange c:zg 0 -1 withscores]
+    }
+
     test {MM RREPLAY batch applies each command with its own clock} {
         set t0 [clock microseconds]
         after 2

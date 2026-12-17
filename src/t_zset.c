@@ -1222,6 +1222,31 @@ static void zsetTypeRandomElement(robj *zsetobj, unsigned long zsetsize, listpac
  * Sorted set commands
  *----------------------------------------------------------------------------*/
 
+/* Multi-master: a ZADD with NX, XX, GT or LT goes out as ZADD of only the members that it added or updated, without
+ * the options. Another node can have other scores, so the options can give another result there. A member that the
+ * write did not change does not go out, so it does not win against a concurrent write of another node.
+ * Not in a replayed frame: its commands go out as they are. Return 1 if the caller must not send the command. */
+static int zaddMMPropagateChanged(client *c, int scoreidx, int elements, const unsigned char *changed, int count) {
+    if (!server.active_replica || !server.multi_master || server.rreplay_exec_depth > 0 || count == 0) return 0;
+    robj **argv = zmalloc(sizeof(robj *) * (2 + count * 2));
+    int argc = 0;
+    argv[argc++] = createStringObject("ZADD", 4);
+    argv[argc++] = c->argv[1];
+    incrRefCount(c->argv[1]);
+    for (int j = 0; j < elements; j++) {
+        if (!changed[j]) continue;
+        argv[argc] = c->argv[scoreidx + j * 2];
+        incrRefCount(argv[argc++]);
+        argv[argc] = c->argv[scoreidx + 1 + j * 2];
+        incrRefCount(argv[argc++]);
+    }
+    alsoPropagate(c->db->id, argv, argc, PROPAGATE_AOF | PROPAGATE_REPL, c->slot);
+    for (int j = 0; j < argc; j++) decrRefCount(argv[j]);
+    zfree(argv);
+    preventCommandPropagation(c);
+    return 1;
+}
+
 /* This generic command implements both ZADD and ZINCRBY. */
 static void zaddGenericCommand(client *c, int flags) {
     static char *nanerr = "resulting score is not a number (NaN)";
@@ -1229,6 +1254,7 @@ static void zaddGenericCommand(client *c, int flags) {
     robj *zobj;
     sds ele;
     double score = 0, *scores = NULL;
+    unsigned char *changed = NULL;
     int j, elements, ch = 0;
     size_t maxelelen = 0;
     int scoreidx = 0;
@@ -1308,6 +1334,9 @@ static void zaddGenericCommand(client *c, int flags) {
         if (elelen > maxelelen) maxelelen = elelen;
     }
 
+    if (!incr && (nx || xx || gt || lt) && server.active_replica && server.multi_master && server.rreplay_exec_depth == 0)
+        changed = zcalloc(elements);
+
     /* Lookup the key and create the sorted set if does not exist. */
     zobj = lookupKeyWrite(c->db, key);
     if (checkType(c, zobj, OBJ_ZSET)) goto cleanup;
@@ -1332,11 +1361,13 @@ static void zaddGenericCommand(client *c, int flags) {
         }
         if (retflags & ZADD_OUT_ADDED) added++;
         if (retflags & ZADD_OUT_UPDATED) updated++;
+        if (changed && (retflags & (ZADD_OUT_ADDED | ZADD_OUT_UPDATED))) changed[j] = 1;
         if (!(retflags & ZADD_OUT_NOP)) processed++;
         score = newscore;
     }
     if (!reply_err) {
         server.dirty += (added + updated);
+        if (changed) zaddMMPropagateChanged(c, scoreidx, elements, changed, added + updated);
     }
     if (added || updated) {
         signalModifiedKey(c, c->db, key);
@@ -1356,6 +1387,7 @@ reply_to_client:
     }
 cleanup:
     zfree(scores);
+    zfree(changed);
 }
 
 void zaddCommand(client *c) {
