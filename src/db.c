@@ -963,6 +963,8 @@ void delGenericCommand(client *c, int lazy) {
             numdel++;
         }
     }
+    if (numdel && server.mm_list_tracking)
+        for (j = 1; j < c->argc; j++) mmListMissingKeyDeleted(c->db, c->argv[j]);
     addReplyLongLong(c, numdel);
 }
 

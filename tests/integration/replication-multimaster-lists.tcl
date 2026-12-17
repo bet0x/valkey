@@ -167,6 +167,241 @@ start_server {overrides {save {}}} {
         assert_equal 0 [$A exists mml:x]
     }
 
+    test {MM lists: RENAME and SORT ... STORE of lists with pushes of another node converge in each order} {
+        assert_equal {s1 s2 m} [mml_converge rn1 {$A rpush %K% a b; $A rpush %K%:s s1 s2} {$A rename %K%:s %K%} {$B rpush %K% m}]
+        assert_equal {s1 s2} [mml_converge rn2 {$A rpush %K% a b; $A rpush %K%:s s1 s2} {$A rpush %K% m} {$B rename %K%:s %K%}]
+        assert_equal {m} [mml_converge rn3 {$A rpush %K% a b; $A rpush %K%:s s1 s2} {$A rename %K% %K%:s} {$B rpush %K% m}]
+        assert_equal {s1 s2 n m} [mml_converge rn5 {$A rpush %K% a b c; $A rpush %K%:s s1 s2} {$A rename %K%:s %K%; $A rpush %K% n} {$B lpop %K%; $B rpush %K% m}]
+        assert_equal {y z m} [mml_converge so1 {$A rpush %K% a b; $A rpush %K%:s z y} {$A sort %K%:s alpha store %K%} {$B rpush %K% m}]
+        assert_equal {y z} [mml_converge so2 {$A rpush %K% a b; $A rpush %K%:s z y} {$A rpush %K% m} {$B sort %K%:s alpha store %K%}]
+    }
+
+    # Return the elements of l in a random order.
+    proc mml_shuffle {l} {
+        set n [llength $l]
+        for {set i [expr {$n - 1}]} {$i > 0} {incr i -1} {
+            set j [expr {int(rand() * ($i + 1))}]
+            set t [lindex $l $i]
+            lset l $i [lindex $l $j]
+            lset l $j $t
+        }
+        return $l
+    }
+    # Return a script of n random writes of node r on the keys %K%:0, %K%:1 and %K%:2: list writes, RENAME, COPY,
+    # SORT ... STORE and DEL, with values that repeat. tag makes the new values of each node different.
+    # MML_FUZZ_ROUNDS and MML_FUZZ_FIRST set the rounds of the random tests that use it.
+    proc mml_random_ops {r tag n} {
+        set out {}
+        for {set i 0} {$i < $n} {incr i} {
+            set a "%K%:[expr {int(rand()*3)}]"
+            set b "%K%:[expr {int(rand()*3)}]"
+            set c "%K%:[expr {int(rand()*3)}]"
+            set v "v[expr {int(rand()*6)}]"
+            set w "v[expr {int(rand()*6)}]"
+            set side [lindex {left right} [expr {int(rand()*2)}]]
+            set side2 [lindex {left right} [expr {int(rand()*2)}]]
+            set x [expr {rand()}]
+            if {$x < 0.14} {
+                append out "catch {\$$r rpush $a $v $w}; "
+            } elseif {$x < 0.24} {
+                append out "catch {\$$r lpush $a $v}; "
+            } elseif {$x < 0.34} {
+                append out "catch {\$$r rename $a $b}; "
+            } elseif {$x < 0.40} {
+                append out "catch {\$$r lpop $a [expr {1 + int(rand()*2)}]}; "
+            } elseif {$x < 0.44} {
+                append out "catch {\$$r rpop $a}; "
+            } elseif {$x < 0.50} {
+                append out "catch {\$$r sort $a alpha limit 0 10 store $b}; "
+            } elseif {$x < 0.53} {
+                append out "catch {\$$r sort %K%:none alpha store $b}; "
+            } elseif {$x < 0.58} {
+                append out "catch {\$$r lset $a [expr {int(rand()*5) - 2}] $tag$i}; "
+            } elseif {$x < 0.62} {
+                append out "catch {\$$r ltrim $a [expr {int(rand()*2)}] [expr {1 + int(rand()*4)}]}; "
+            } elseif {$x < 0.67} {
+                append out "catch {\$$r lrem $a [expr {int(rand()*5) - 2}] $v}; "
+            } elseif {$x < 0.72} {
+                append out "catch {\$$r linsert $a [lindex {before after} [expr {int(rand()*2)}]] $v $tag$i}; "
+            } elseif {$x < 0.78} {
+                append out "catch {\$$r lmove $a $b $side $side2}; "
+            } elseif {$x < 0.84} {
+                append out "catch {\$$r copy $a $b [lindex {{} replace} [expr {int(rand()*2)}]]}; "
+            } elseif {$x < 0.90} {
+                append out "catch {\$$r del $a $c}; "
+            } elseif {$x < 0.94} {
+                append out "catch {\$$r rpoplpush $a $b}; "
+            } elseif {$x < 0.97} {
+                append out "catch {\$$r renamenx $a $b}; "
+            } else {
+                append out "catch {\$$r unlink $a}; "
+            }
+        }
+        return $out
+    }
+
+    test {MM lists: a RENAME and the pops of its elements on the same node converge (one clock for the effects of a derived write)} {
+        set l [mml_converge rnpop {$A rpush %K% a b; $A rpush %K%:s s1 s2 s3} {$A rename %K%:s %K%; $A lpop %K%; $A rpop %K%} {$B rpush %K% m}]
+        assert_equal {s2 m} $l
+    }
+
+    test {MM lists: a MOVE of a list to another database and the pops of its elements on the same node converge} {
+        set f0 [mml_frames $A -2 {$A rpush mml:mv a b c}]
+        mml_feed $addrB $f0 {}
+        set fa [mml_frames $A -2 {$A move mml:mv 10; $A select 10; $A lpop mml:mv; $A select 9}]
+        mml_feed $addrB $fa {}
+        foreach n [list $A $B] {
+            $n select 10
+            assert_equal {b c} [$n lrange mml:mv 0 -1]
+            $n del mml:mv
+            $n select 9
+            assert_equal 0 [$n exists mml:mv]
+        }
+    }
+
+    test {MM lists: SORT ... STORE of a list into itself goes out as its value} {
+        set l [mml_converge sortself {$A rpush %K% c a b} {$A sort %K% alpha limit 0 3 store %K%} {$B lpush %K% a0}]
+        assert_equal {a0 a b c} $l
+    }
+
+    test {MM lists: a write that replaces a key that it reads (ZRANGESTORE k k) goes out as its value} {
+        set f0 [mml_frames $A -2 {$A zadd mml:zr 1 a 2 b 3 c}]
+        mml_feed $addrB $f0 {}
+        set fa [mml_frames $A -2 {$A zrangestore mml:zr mml:zr 0 1}]
+        set fb [mml_frames $B -1 {$B zadd mml:zr 0 z}]
+        assert_equal restore [string tolower [lindex $fa 0 5]]
+        mml_feed $addrB $fa {}
+        mml_feed $addrA $fb {}
+        assert_equal {z 0 a 1 b 2} [$A zrange mml:zr 0 -1 withscores]
+        assert_equal {z 0 a 1 b 2} [$B zrange mml:zr 0 -1 withscores]
+        $A del mml:zr
+        $B del mml:zr
+    }
+
+    test {MM lists: frames of one origin out of order: a pop and an LSET of elements that come before the write that made them} {
+        set l [mml_converge carry {$A rpush %K%:s s1 s2 s3} {$A rpush %K%:o o1} {$B rename %K%:s %K%; $B lpop %K%; $B lset %K% 0 X}]
+        assert_equal {X s3} $l
+        set l [mml_converge carry2 {$A rpush %K%:s s1 s2 s3} {$A rpush %K%:o o1} {$B rename %K%:s %K%; $B lset %K% 1 Y}]
+        assert_equal {s1 Y s3} $l
+    }
+
+    test {MM lists: frames out of order: an old write of the full key does not make the key clock older, so an old DEL that comes later stays old} {
+        set l [mml_converge oldclock {$A rpush %K%:0 z y; $A rpush %K% a2 a3} {$A sort %K%:0 alpha store %K%} {$B rename %K% %K%:1; $B sort %K%:0 alpha store %K%; $B rpush %K% b5}]
+        assert_equal {y z b5} $l
+    }
+
+    test {MM lists: a delete of a list that this node removed before resets the list: an older push that comes later does not make the key again} {
+        set l [mml_converge delmissing {$A rpush %K% a b} {$A rename %K% %K%:2; $A rpush %K% a4} {$B rename %K% %K%:2}]
+        assert_equal {} $l
+    }
+
+    test {MM lists: a local DEL of a list that does not exist here, with another key, resets the list for older pushes} {
+        set f0 [mml_frames $A -2 {$A rpush mml:dm a; $A rpush mml:dm:x x}]
+        mml_feed $addrB $f0 {}
+        set fb1 [mml_frames $B -1 {$B del mml:dm}]
+        set fa [mml_frames $A -2 {$A rpush mml:dm m}]
+        set fb2 [mml_frames $B -1 {$B del mml:dm mml:dm:x}]
+        mml_feed $addrB $fa {}
+        mml_feed $addrA [concat $fb1 $fb2] {}
+        assert_equal 0 [$A exists mml:dm]
+        assert_equal 0 [$B exists mml:dm]
+        assert_equal 0 [$B exists mml:dm:x]
+    }
+
+    # Return one random write of node r on the keys of key.
+    proc mml_random_op {r tag i key} {
+        set out [mml_random_ops $r $tag$i 1]
+        return [string map [list %K% $key] $out]
+    }
+    test {MM lists: random list writes, RENAME, COPY, SORT ... STORE and DEL on three nodes with frames delivered late and out of order converge} {
+        set rounds [expr {[info exists ::env(MML_FUZZ_ROUNDS)] ? $::env(MML_FUZZ_ROUNDS) : 12}]
+        set r0 [expr {[info exists ::env(MML_FUZZ_FIRST)] ? $::env(MML_FUZZ_FIRST) : 0}]
+        set nodes [list A $A -2 $addrA B $B -1 $addrB C $C 0 $addrC]
+        for {set round $r0} {$round < $rounds} {incr round} {
+            expr {srand(5000 + $round)}
+            set key "mml:iz$round"
+            set base {}
+            foreach i {0 1 2} { append base "\$A rpush $key:$i b${i}x b${i}y; " }
+            set f0 [mml_frames $A -2 $base]
+            mml_feed $addrB $f0 {}
+            mml_feed $addrC $f0 {}
+            array unset pend
+            foreach n {A B C} { set pend($n) {} }
+            set log {}
+            for {set step 0} {$step < 18} {incr step} {
+                set w [lindex {A B C} [expr {int(rand() * 3)}]]
+                foreach {n cl lvl ad} $nodes {
+                    if {$n ne $w} continue
+                    set op [mml_random_op $n [string tolower $n] $step $key]
+                    set f [mml_frames $cl $lvl $op]
+                    lappend log "$n: $op"
+                    foreach {m - - -} $nodes { if {$m ne $n} { foreach x $f { lappend pend($m) $x } } }
+                }
+                foreach {n cl lvl ad} $nodes {
+                    if {rand() < 0.35 && [llength $pend($n)]} {
+                        set k [expr {1 + int(rand() * [llength $pend($n)])}]
+                        set sh [mml_shuffle $pend($n)]
+                        mml_feed $ad [lrange $sh 0 [expr {$k - 1}]] {}
+                        lappend log "deliver $k to $n"
+                        set pend($n) [lrange $sh $k end]
+                    }
+                }
+            }
+            foreach {n cl lvl ad} $nodes { mml_feed $ad [mml_shuffle $pend($n)] {} }
+            foreach i {0 1 2} {
+                set gA [mml_state $A $key:$i]; set gB [mml_state $B $key:$i]; set gC [mml_state $C $key:$i]
+                if {$gA ne $gB || $gA ne $gC} {
+                    puts "round $round key $i: A $gA B $gB C $gC"
+                    foreach l $log { puts "LOG $l" }
+                    fail "the nodes diverged"
+                }
+            }
+        }
+        foreach n [list $A $B $C] { foreach k [$n keys mml:iz*] { $n del $k } }
+    }
+
+    test {MM lists: random list writes, RENAME, COPY, SORT ... STORE and DEL of two nodes converge in each order on a third node} {
+        for {set round [expr {[info exists ::env(MML_FUZZ_FIRST)] ? $::env(MML_FUZZ_FIRST) : 0}]} {$round < ([info exists ::env(MML_FUZZ_ROUNDS)] ? $::env(MML_FUZZ_ROUNDS) : 25)} {incr round} {
+            expr {srand(1000 + $round)}
+            set key "mml:fz$round"
+            set base {}
+            foreach i {0 1 2} { append base "\$A rpush %K%:$i b${i}x b${i}y; " }
+            set sa [mml_random_ops A a 6]
+            set sb [mml_random_ops B b 6]
+            set frames0 [mml_frames $A -2 [string map [list %K% $key] $base]]
+            mml_feed $addrB $frames0 {}
+            set fa [mml_frames $A -2 [string map [list %K% $key] $sa]]
+            set fb [mml_frames $B -1 [string map [list %K% $key] $sb]]
+            set want {}
+            for {set o 0} {$o < 12} {incr o} {
+                set k "$key:o$o"
+                mml_feed $addrC $frames0 [list $key $k]
+                if {$o == 0} {set order [concat $fa $fb]} elseif {$o == 1} {set order [concat $fb $fa]} else {set order [mml_shuffle [concat $fa $fb]]}
+                mml_feed $addrC $order [list $key $k]
+                set got {}
+                foreach i {0 1 2} { lappend got [mml_state $C $k:$i] }
+                if {$o == 0} {set want $got} elseif {$got ne $want} {
+                    puts "round $round order $o: got $got want $want"
+                    puts "A: $sa"
+                    puts "B: $sb"
+                    fail "two orders gave other lists"
+                }
+            }
+            mml_feed $addrB $fa {}
+            mml_feed $addrA $fb {}
+            foreach i {0 1 2} {
+                set gA [mml_state $A $key:$i]; set gB [mml_state $B $key:$i]
+                if {$gA ne [lindex $want $i] || $gB ne [lindex $want $i]} {
+                    puts "round $round key $i: A $gA B $gB C [lindex $want $i]"
+                    puts "A: $sa"
+                    puts "B: $sb"
+                    fail "the nodes A and B diverged"
+                }
+            }
+        }
+        foreach n [list $A $B $C] { foreach k [$n keys mml:fz*] { $n del $k } }
+    }
+
     test {MM lists: an old FLUSHALL removes only the older elements} {
         set l [mml_converge flush {$A rpush %K% a b} {$A flushall} {$B rpush %K% m; $B lpush %K% n}]
         assert_equal {n m} $l
@@ -184,10 +419,11 @@ start_server {overrides {save {}}} {
         $A config set appendonly yes
         waitForBgrewriteaof $A
         foreach n [list $A $B] { $n debug set-active-expire 0 }
-        set frames0 [mml_frames $A -2 {$A rpush mml:aofbase a b; $A pexpire mml:aofbase 100}]
+        set frames0 [mml_frames $A -2 {$A rpush mml:aofbase a b; $A pexpire mml:aofbase 1000}]
         mml_feed $addrB $frames0 {}
         set fb [mml_frames $B -1 {$B rpush mml:aofbase y}]
-        after 200
+        assert_equal {a b y} [$B lrange mml:aofbase 0 -1]
+        after 1100
         assert_equal 0 [$A exists mml:aofbase]
         assert_equal 0 [$B exists mml:aofbase]
         $A debug loadaof
@@ -950,6 +1186,45 @@ start_server {overrides {save {}}} {
         }
         foreach n [list $A $B] { assert_equal 0 [status $n mm_list_resyncs] }
         $A del mml:dg mml:dg2 mml:dg3
+    }
+
+    test {MM lists: the content digest of the lists is the same after RENAME, MOVE and SORT ... STORE and pops of their elements} {
+        set steps [list [list A rpush mml:rs {*}[lrepeat 20 s]] {A rename mml:rs mml:rd} {A lpop mml:rd 3} \
+                       [list B rpush mml:so c a b] {B sort mml:so alpha store mml:so} {B rpop mml:so} \
+                       [list A rpush mml:mv2 m1 m2 m3] {A move mml:mv2 10}]
+        foreach step $steps {
+            set r [set [lindex $step 0]]
+            $r {*}[lrange $step 1 end]
+            wait_for_condition 100 50 {
+                [status $A mm_applied_digest] eq [status $B mm_applied_digest]
+            } else {
+                fail "the step did not replicate: $step"
+            }
+        }
+        $A select 10
+        $A lpop mml:mv2
+        $A select 9
+        wait_for_condition 100 50 {
+            [status $A mm_applied_digest] eq [status $B mm_applied_digest] &&
+            [$A lrange mml:rd 0 -1] eq [$B lrange mml:rd 0 -1] && [$A lrange mml:so 0 -1] eq [$B lrange mml:so 0 -1]
+        } else {
+            fail "the lists did not converge"
+        }
+        assert_equal {a b} [$B lrange mml:so 0 -1]
+        assert_equal 17 [$B llen mml:rd]
+        $B select 10
+        wait_for_condition 100 50 {[$B lrange mml:mv2 0 -1] eq {m2 m3}} else {fail "the MOVE target did not converge"}
+        $B select 9
+        assert_equal [status $A mm_digest] [status $B mm_digest]
+        wait_for_condition 100 100 {
+            [mml_digest_state $A $idB] eq {match} && [mml_digest_state $B $idA] eq {match}
+        } else {
+            fail "the digests do not match: A=[mml_digest_state $A $idB] B=[mml_digest_state $B $idA]"
+        }
+        $A del mml:rd mml:so
+        $A select 10
+        $A del mml:mv2
+        $A select 9
     }
 
     test {MM lists: a LISTOP with a run of inserts between elements with base IDs keeps the chunk array of the list} {

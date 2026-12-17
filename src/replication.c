@@ -474,7 +474,10 @@ static int mmCopyTargetDb(robj **argv, int argc) {
 }
 
 /* Return 1 if a local write computes a written key from another key: a written key and a key that the write reads
- * (CMD_KEY_ACCESS) have different names, or MOVE, or COPY with DB. A list write (mm_list.c) and a consumer group command are not such writes. */
+ * (CMD_KEY_ACCESS) have different names, or a written key that the write replaces (CMD_KEY_OW, for example SORT k STORE k
+ * or SUNIONSTORE k k) is also a key that it reads, or MOVE, or COPY with DB. A peer that applies such a write computes
+ * the value from its own keys, so the effect must go out. A list write (mm_list.c) and a consumer group command are not
+ * such writes. */
 static int mmDerivedWrite(struct serverCommand *cmd, robj **argv, int argc) {
     if (cmd == NULL || !(cmd->flags & CMD_WRITE) || streamIsGroupCommand(argv, argc)) return 0;
     if (cmd->proc == moveCommand) return argc == 3;
@@ -490,7 +493,7 @@ static int mmDerivedWrite(struct serverCommand *cmd, robj **argv, int argc) {
         if (result.keys[i].flags & CMD_KEY_RO) continue;
         for (int j = 0; j < numkeys && !derived; j++) {
             if (i == j || !(result.keys[j].flags & CMD_KEY_ACCESS)) continue;
-            derived = !equalStringObjects(argv[result.keys[i].pos], argv[result.keys[j].pos]);
+            derived = (result.keys[i].flags & CMD_KEY_OW) || !equalStringObjects(argv[result.keys[i].pos], argv[result.keys[j].pos]);
         }
     }
     getKeysFreeResult(&result);
@@ -499,15 +502,17 @@ static int mmDerivedWrite(struct serverCommand *cmd, robj **argv, int argc) {
 
 static void freeOwnedArgvVector(robj **argv, int argc);
 
-static void mmDerivedPropagateFullKey(int dbid, robj *key, int target, int slot) {
+static void mmDerivedPropagateFullKey(int dbid, robj *key, uint64_t ts, int target, int slot) {
     int argc;
     robj **argv = replicationMMFullKeyArgv(dbid, key, &argc);
+    server.mm_op_ts = ts;
     alsoPropagate(dbid, argv, argc, target, slot);
     freeOwnedArgvVector(argv, argc);
 }
 
-static void mmDerivedPropagateOp(int dbid, const char *name, robj *key, robj *arg, int target, int slot) {
+static void mmDerivedPropagateOp(int dbid, const char *name, robj *key, robj *arg, uint64_t ts, int target, int slot) {
     robj *argv[3] = {createStringObject(name, strlen(name)), key, arg};
+    server.mm_op_ts = ts;
     alsoPropagate(dbid, argv, arg ? 3 : 2, target, slot);
     decrRefCount(argv[0]);
 }
@@ -517,6 +522,9 @@ static void mmDerivedPropagateOp(int dbid, const char *name, robj *key, robj *ar
  * - SMOVE: SREM of the member from the source and SADD to the destination
  * - MOVE: DEL of the key, and a write of the full key in the target database
  * - other writes: a write of the full key (RESTORE, or DEL if the key does not exist) for each written key, in the target database for COPY with DB
+ * All these effects have the clock of the write. A list key that the write changed gets this clock as base clock on
+ * this node (mmListAlsoPropagated() at the first effect) and on the peers (the clock of its own effect), so the list
+ * writes of this node that follow find the same base IDs on all nodes.
  * Return 1 if the write was propagated here. */
 int replicationMMDerivedPropagate(int dbid, robj **argv, int argc, int target, int slot) {
     static int propagating = 0;
@@ -526,14 +534,15 @@ int replicationMMDerivedPropagate(int dbid, robj **argv, int argc, int target, i
     struct serverCommand *cmd = lookupCommand(argv, argc);
     if (!mmDerivedWrite(cmd, argv, argc)) return 0;
     propagating++;
+    uint64_t ts = server.mm_op_ts ? server.mm_op_ts : replicationMMNextLocalClock();
     if (cmd->proc == smoveCommand) {
-        mmDerivedPropagateOp(dbid, "SREM", argv[1], argv[3], target, slot);
-        mmDerivedPropagateOp(dbid, "SADD", argv[2], argv[3], target, slot);
+        mmDerivedPropagateOp(dbid, "SREM", argv[1], argv[3], ts, target, slot);
+        mmDerivedPropagateOp(dbid, "SADD", argv[2], argv[3], ts, target, slot);
     } else if (cmd->proc == moveCommand) {
         long long db;
         if (getLongLongFromObject(argv[2], &db) == C_OK) {
-            mmDerivedPropagateOp(dbid, "DEL", argv[1], NULL, target, slot);
-            mmDerivedPropagateFullKey((int)db, argv[1], target, slot);
+            mmDerivedPropagateOp(dbid, "DEL", argv[1], NULL, ts, target, slot);
+            mmDerivedPropagateFullKey((int)db, argv[1], ts, target, slot);
         }
     } else {
         int copy_db = cmd->proc == copyCommand ? mmCopyTargetDb(argv, argc) : -1;
@@ -547,10 +556,11 @@ int replicationMMDerivedPropagate(int dbid, robj **argv, int argc, int target, i
             for (int j = 0; j < i && !seen; j++)
                 seen = !(result.keys[j].flags & CMD_KEY_RO) && equalStringObjects(argv[result.keys[j].pos], argv[pos]);
             if (seen) continue;
-            mmDerivedPropagateFullKey(copy_db >= 0 && pos == 2 ? copy_db : dbid, argv[pos], target, slot);
+            mmDerivedPropagateFullKey(copy_db >= 0 && pos == 2 ? copy_db : dbid, argv[pos], ts, target, slot);
         }
         getKeysFreeResult(&result);
     }
+    server.mm_op_ts = 0;
     propagating--;
     return 1;
 }
@@ -6518,14 +6528,18 @@ static void mvccApplyOldKeyDelete(int dbid, robj *keyobj, uint64_t ts, const cha
     }
 }
 
-/* DEL and UNLINK with LWW for each key. A key that is newer than the delete stays, but its element writes that are older than the delete go. */
+/* DEL and UNLINK with LWW for each key. A key that is newer than the delete stays, but its element writes that are older than the delete go.
+ * A fresh delete of a list key that this node does not have (a delete of another node came first) is a reset of the
+ * list state: a list insert that is older than the delete and comes later does not make the key again. */
 static robj **mvccBuildFreshDeletePayload(robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break, int *out_argc) {
     robj **out = zmalloc(sizeof(robj *) * argc);
     out[0] = argv[0];
     incrRefCount(out[0]);
     int n = 1;
+    serverDb *db = createDatabaseIfNeeded(dbid);
     for (int i = 1; i < argc; i++) {
         if (mvccKeyIsFresh(dbid, argv[i], ts, tie_break)) {
+            if (dbFind(db, objectGetVal(argv[i])) == NULL) mmListApplyOldDelete(dbid, argv[i], ts, tie_break);
             out[n] = argv[i];
             incrRefCount(out[n++]);
         } else {
@@ -9817,11 +9831,11 @@ static list *mvccOldWriteSave(struct serverCommand *cmd, robj **argv, int argc, 
     while ((ln = listNext(&li)) != NULL) {
         mvccOldWriteKey *k = listNodeValue(ln);
         if (k->type != -1) continue;
-        mvccKeyElems *e = mvccGetKeyElems(dbid, k->key, 0);
-        if (e) {
-            k->value_ts = e->value.ts;
-            k->value_tie_break = e->value.tie_break ? zstrdup(e->value.tie_break) : NULL;
-        }
+        uint64_t value_ts;
+        char *value_tie_break;
+        mvccGetValueClock(dbid, k->key, &value_ts, &value_tie_break);
+        k->value_ts = value_ts;
+        k->value_tie_break = value_tie_break ? zstrdup(value_tie_break) : NULL;
         k->saved = mmListSaveNewer(dbid, k->key, ts, tie_break);
     }
     return saved;
@@ -9916,7 +9930,9 @@ static void mvccCollectionOldWriteRestore(mvccOldWriteKey *k, int dbid, uint64_t
 }
 
 /* After an old write of the full key and its stamp: apply the kept newer writes again. For a list key, set back the newer
- * value clock (the stamp of a write of the full key sets the value clock to the clock of the write). */
+ * value clock (the stamp of a write of the full key sets the value clock to the clock of the write). The kept value clock
+ * of a key without an element entry is its key clock (mvccGetValueClock()), so the stamp does not make the value clock
+ * of the key older, and an old delete that comes later stays old. */
 static void mvccOldWriteRestore(list *saved, int dbid, uint64_t ts, const char *tie_break) {
     if (saved == NULL) return;
     listIter li;
@@ -9931,7 +9947,11 @@ static void mvccOldWriteRestore(list *saved, int dbid, uint64_t ts, const char *
         mmListRestoreNewer(k->saved);
         k->saved = NULL;
         mvccKeyElems *e = mvccGetKeyElems(dbid, k->key, 0);
-        if (e == NULL) continue;
+        if (e == NULL) {
+            if (k->value_ts && mvccClockIsNewer(k->value_ts, k->value_tie_break, &(mvccClock){mvccGetKeyClock(dbid, k->key), mvccGetKeyTieBreak(dbid, k->key)}))
+                mvccSetKeyClockAndTieBreak(dbid, k->key, k->value_ts, k->value_tie_break);
+            continue;
+        }
         if (k->value_ts && mvccClockIsNewer(k->value_ts, k->value_tie_break, &e->value)) mvccClockSet(&e->value, k->value_ts, k->value_tie_break);
         robj *o = dbFind(createDatabaseIfNeeded(dbid), objectGetVal(k->key));
         if (o) e->type = o->type;

@@ -1167,6 +1167,25 @@ void mmListKeyChanged(serverDb *db, robj *key, robj *old, robj *val, int flags) 
     sdsfree(mk);
 }
 
+/* A DEL or UNLINK that removed other keys (so it goes out) named this key, and the key does not exist here. A list
+ * state of the key gets the reset of a delete, as for a key that the command removed (mmListKeyChanged()): the peers
+ * apply the delete to their list, so a list insert of another node that is older than the delete must not make the
+ * key again here. */
+void mmListMissingKeyDeleted(serverDb *db, robj *key) {
+    if (mml.states == NULL) return;
+    sds mk = NULL;
+    mmListState *st = mmlStateGet(db->id, key, 0, &mk);
+    if (st == NULL || st->pending || st->len) {
+        sdsfree(mk);
+        return;
+    }
+    mmlStateSetBase(st, 0);
+    st->pending = 1;
+    st->floor = 0;
+    mmlPendingAdd(mk);
+    sdsfree(mk);
+}
+
 /* The TTL of a key changed: a list with a TTL has the content term 0. */
 void mmListExpireChanged(serverDb *db, robj *key) {
     mmListState *st = mmlStateGet(db->id, key, 0, NULL);
