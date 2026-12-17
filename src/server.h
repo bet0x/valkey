@@ -1364,6 +1364,14 @@ typedef struct replicaCompressionState {
     long long uncompressed_bytes;    /* Completed batches, for INFO replication. */
 } replicaCompressionState;
 
+/* Multi-master flow control: the state of one link of this node to a peer (replicationMMFlowCron()). */
+typedef struct mmFlowSource {
+    int state;          /* 0: below the high mark, 1: above it (the mesh holds its writes), 2: no progress (ignored) */
+    size_t min;         /* The lowest lag since the link went above the high mark. */
+    long long progress; /* The last time (ms) that the lag went below min. */
+    int peer;           /* A replica: 1 if it is a multi-master peer (set each MM_FLOW_CHECK_MS). */
+} mmFlowSource;
+
 typedef struct ClientReplicationData {
     int repl_state;                      /* Replication state if this is a replica. */
     int repl_start_cmd_stream_on_ack;    /* Install replica write handler on first ACK. */
@@ -1402,6 +1410,7 @@ typedef struct ClientReplicationData {
     sds replica_nodeid;                  /* Node id in cluster mode. */
 
     replicaCompressionState *repl_compression; /* Primary-side compression state for this link, or NULL for plaintext. */
+    mmFlowSource mm_flow;                      /* Multi-master flow control: the lag of this replica (a peer). */
 } ClientReplicationData;
 
 typedef struct ClientModuleData {
@@ -1848,6 +1857,8 @@ typedef struct valkeyUpstreamRuntime {
     struct mmPeerCluster *mm_cluster;            /* Cluster mode: the peer cluster of this node. NULL if not known yet. */
     time_t mm_unlink_sent;                       /* Cluster mode: time of REPLCONF mm-unlink before the removal of the link, 0 if not sent. */
     int mm_unlinked;                             /* Cluster mode: 1 if the peer confirmed REPLCONF mm-unlink (or does not support it). */
+    mmFlowSource mm_flow;                        /* Multi-master flow control: the frames of the queue without ACK. */
+    int mm_hold_unsupported;                     /* The peer does not support REPLCONF mm-hold. */
 } valkeyUpstreamRuntime;
 
 /* This structure can be optionally passed to RDB save/load functions in
@@ -2526,7 +2537,18 @@ struct valkeyServer {
     uint64_t mm_feed_ts;                                         /* Clock of the command that propagateNow() sends, or 0. */
     int mm_held_links;                                           /* A multi-master peer link kept frames in its query buffer during a load (canParseCommand()). */
     int mm_merging;                                              /* Depth of replicationMergeRdbMVCCState(): a merge of a peer RDB is in progress. */
+    int mm_flow_control;                                         /* multi-master-flow-control: hold client writes while a link to a peer lags. */
     int mm_merge_step_delay;                                     /* Microseconds of sleep for each 1024 steps of a full sync merge (hidden, test only). */
+    long long mm_flow_hold_until;                                /* Monotonic time (ms) to which this node holds the writes of its clients. */
+    int mm_flow_holding;                                         /* 1 while this node holds the writes of its clients. */
+    int mm_flow_local;                                           /* 1 while a link of this node lags (it asks the mesh to hold). */
+    long long mm_flow_hold_start;                                /* Start (ms) of the current hold. */
+    unsigned long long mm_flow_holds;                            /* Holds of the client writes. */
+    unsigned long long mm_flow_hold_ms;                          /* Time of all ended holds, in ms. */
+    unsigned long long mm_flow_postponed;                        /* Client commands that waited for the end of a hold. */
+    unsigned long long mm_flow_stalls;                           /* Links that did not get less lag in the stall time: no hold for them. */
+    unsigned long long mm_flow_received;                         /* Hold requests from peers. */
+    char mm_flow_reason[NET_HOST_PORT_STR_LEN + 16];             /* The link that started the current local lag. */
     int mm_ops_tracking;                                         /* Keys have logs of partial writes (mm_ops.c). */
     char *mm_owned_keys;                                         /* multi-master-owned-keys: glob patterns of owned keys. */
     char *mm_key_owner;                                          /* multi-master-key-owner: "self" or "<host>:<port>". */
@@ -3831,6 +3853,8 @@ void replicationMVCCGcCron(void);
 int mvccGcBusy(void);
 unsigned long long mvccGcKeyClockScans(void);
 size_t rreplaySeenRangeCount(void);
+int replicationMMFlowHolds(int is_may_replicate_command);
+void replicationMMFlowCron(void);
 int replicationMVCCSaveAuxFields(rio *rdb);
 void replicationMVCCSetKeyClock(int dbid, robj *key, uint64_t ts);
 int replicationMVCCMergeLoadedKey(serverDb *db, sds key, robj **valp, long long *expire, rdbSaveInfo *rsi);

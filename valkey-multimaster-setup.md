@@ -81,6 +81,8 @@ Optional settings (the values are the defaults, see `valkey.conf` "Multi-master"
 ```conf
 # Frames without ACK that a node keeps for each upstream. When the queue of the primary is full, writes get MMQUEUEFULL.
 rreplay-pending-max-entries 50000
+# Hold the client writes (they wait, no error) while a link to a peer lags, also on the other nodes (see note 21).
+multi-master-flow-control yes
 # Age in seconds after which the clock of a deleted key is removed. Set it higher than the longest link outage.
 mvcc-tombstone-max-age 86400
 # Entries of the partial write logs. Above it, the largest logs fold into a write of the full key (see note on partial writes).
@@ -255,6 +257,13 @@ Other fields (among others):
   tombstones to remove, and the number of full scans of the key clock table
 - `mm_publish_sent`, `mm_publish_received`, `mm_publish_copies`: the Pub/Sub messages of the clients of this node sent to
   the mesh, the messages of other nodes published here, and the copies that this node dropped (note 16)
+- Flow control (note 21): `mm_flow_control` (the config), `mm_flow_holding` (1 while the client writes wait),
+  `mm_flow_lag` (1 while a link of this node lags), `mm_flow_lag_link` (the last link that lagged: `upstream host:port`
+  or `replica ip:port`), `mm_flow_holds` (number of holds), `mm_flow_hold_ms` (total time of the holds),
+  `mm_flow_postponed` (client commands that waited), `mm_flow_requests` (hold requests received from peers),
+  `mm_flow_stalls` (links that did not catch up in 2 seconds)
+- `mm_ops_summed`: entries of the logs of partial writes that a full sync with merge applied or removed as one counter
+  write for a run of counter writes of the same target
 
 Role output:
 
@@ -378,6 +387,21 @@ valkey-cli -p 6379 CONFIG SET multi-master-no-forward no
    - All nodes must reach the address of each node: the `replica-announce-ip` of the node, else the local address of its links. Set the same value of `multi-master-auto-mesh` on all masters. A node with `no` ignores the table.
 19. Each node must have its own `dir`. A multi-master node keeps its origin ID in `mm-node.local` in its `dir` and locks this file. A second multi-master node with the same `dir` does not start ("The dir of this node is used by another multi-master node"), and `CONFIG SET dir` or `CONFIG SET multi-master yes` with such a `dir` gives an error. A `dump.rdb` with another origin ID than `mm-node.local` (a copy of the RDB of another node) gives its data, but the node keeps its origin ID, does not take the upstreams, the replay queues and the replication ID of the RDB, repairs from its own upstreams as after a crash (merges), and logs "The RDB has the multi-master state of another node". With `multi-master-origin-id` set, the node takes the RDB as its own.
 20. Treat this guide as an experimental validation setup.
+21. Flow control (`multi-master-flow-control yes`, the default). A node holds the writes of its clients while one of its
+    links to a peer lags: the frames without ACK of an upstream are half of `rreplay-pending-max-entries` or more, or
+    the output buffer of a peer replica is half or more of the smaller of the `client-output-buffer-limit replica` soft
+    limit (else the hard limit) and `repl-backlog-size`. The commands that can write wait (`blockPostponeClient`, the
+    clients get no error) and run when the lag goes below half of that mark; a slot import waits in the same way.
+    The node asks its peers to hold for 200 ms at a time (`REPLCONF mm-hold` on its forward links, `+MMHOLD` on the
+    links of its peer replicas), and the peers relay the request (at most 8 hops), so all writers of the mesh slow down
+    to the speed of the slowest link. Reads and the frames of the peer links do not wait. A link whose lag does not go
+    down for 2 seconds (a stopped peer) stops to hold the writes (`mm_flow_stalls`, log "does not catch up") until its
+    lag goes below half of the mark; then the old limits apply (`MMQUEUEFULL`, output buffer limits). So a client write
+    gets `MMQUEUEFULL` only for a primary link that does not catch up. Without flow control, a write load higher than a
+    link can send fills the output buffer of the replica link or the replay queue: the link closes, the backlog is not
+    sufficient, and a full sync with merge follows. A node with an older version answers `REPLCONF mm-hold` with an
+    error: the node logs it once, does not send it on that link again, and shows `mm_hold_unsupported=1` in the
+    `master_<n>` line of that upstream.
 
 ## 10) Multi-master between clusters (cluster mode)
 

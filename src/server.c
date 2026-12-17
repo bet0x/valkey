@@ -1994,6 +1994,8 @@ void beforeSleep(struct aeEventLoop *eventLoop) {
         return;
     }
 
+    replicationMMFlowCron();
+
     /* We should handle pending reads clients ASAP after event loop. */
     int io_responses = processIOThreadsResponses();
     if (io_responses > 0) server.el_iteration_active = true;
@@ -5155,6 +5157,11 @@ int processCommand(client *c) {
         return C_OK;
     }
 
+    if (replicationMMFlowHolds(is_may_replicate_command)) {
+        blockPostponeClient(c);
+        return C_OK;
+    }
+
     if (is_write_command && !obey_client && !c->flag.replica && replicationPrimaryReplayQueueIsFull()) {
         rejectCommand(c, shared.mmqueuefullerr, 1);
         return C_OK;
@@ -6863,6 +6870,20 @@ static sds genMultiMasterInfoString(sds info) {
             "mm_publish_sent:%llu\r\n", server.mm_publish_sent,
             "mm_publish_received:%llu\r\n", server.mm_publish_received,
             "mm_publish_copies:%llu\r\n", server.mm_publish_copies));
+    info = sdscatprintf(info,
+                        "mm_flow_control:%d\r\n"
+                        "mm_flow_holding:%d\r\n"
+                        "mm_flow_lag:%d\r\n"
+                        "mm_flow_lag_link:%s\r\n"
+                        "mm_flow_holds:%llu\r\n"
+                        "mm_flow_hold_ms:%llu\r\n"
+                        "mm_flow_postponed:%llu\r\n"
+                        "mm_flow_requests:%llu\r\n"
+                        "mm_flow_stalls:%llu\r\n",
+                        server.mm_flow_control, server.mm_flow_holding, server.mm_flow_local,
+                        server.mm_flow_local ? server.mm_flow_reason : "", server.mm_flow_holds,
+                        server.mm_flow_hold_ms + (server.mm_flow_holding ? (unsigned long long)(getMonotonicUs() / 1000 - server.mm_flow_hold_start) : 0),
+                        server.mm_flow_postponed, server.mm_flow_received, server.mm_flow_stalls);
     info = replicationMMOriginProgressInfo(info);
     info = replicationMMMeshInfo(info);
     info = mmListInfo(info);
@@ -6901,6 +6922,7 @@ static sds genMultiMasterInfoString(sds info) {
             int links_to_us = 0;
             const char *peer_origin = "-";
             int mm_clock_unsupported = 0;
+            int mm_hold_unsupported = 0;
             int mm_digest_unsupported = 0;
             int mm_links_unsupported = 0;
             int mm_boot_unsupported = 0;
@@ -6937,6 +6959,7 @@ static sds genMultiMasterInfoString(sds info) {
                     mm_links_unsupported = runtime->mm_links_unsupported;
                     mm_boot_unsupported = runtime->mm_boot_unsupported;
                     mm_cover_unsupported = runtime->mm_cover_unsupported;
+                    mm_hold_unsupported = runtime->mm_hold_unsupported;
                     if (!replicationMMWallclockOf(runtime, &clock_offset, &clock_rtt)) clock_rtt = -1;
                     mm_clock_sent = runtime->mm_clock_sent;
                     repair_pending = runtime->repair_pending;
@@ -6966,7 +6989,7 @@ static sds genMultiMasterInfoString(sds info) {
                 }
             }
             info = sdscatprintf(info,
-                                "master_%lu:host=%s,port=%d,state=%s,active=%d,offset=%lld,last_io_seconds_ago=%d,replay_last_sent=%llu,replay_last_acked=%llu,replay_backlog=%llu,replay_tx_frames=%llu,replay_rx_frames=%llu,replay_ack_frames=%llu,replay_pending_frames=%llu,replay_pending_dropped=%llu,replay_fullsync_requests=%llu,replay_fullsync_required=%d,replicates_from_us=%d,links_to_us=%d,origin=%s,mm_clock_sent=%llu,mm_clock_unsupported=%d,mm_digest_unsupported=%d,mm_links_unsupported=%d,mm_boot_unsupported=%d,mm_cover_unsupported=%d,repair_pending=%d,clock_offset_us=%lld,clock_rtt_us=%lld\r\n",
+                                "master_%lu:host=%s,port=%d,state=%s,active=%d,offset=%lld,last_io_seconds_ago=%d,replay_last_sent=%llu,replay_last_acked=%llu,replay_backlog=%llu,replay_tx_frames=%llu,replay_rx_frames=%llu,replay_ack_frames=%llu,replay_pending_frames=%llu,replay_pending_dropped=%llu,replay_fullsync_requests=%llu,replay_fullsync_required=%d,replicates_from_us=%d,links_to_us=%d,origin=%s,mm_clock_sent=%llu,mm_clock_unsupported=%d,mm_digest_unsupported=%d,mm_links_unsupported=%d,mm_boot_unsupported=%d,mm_cover_unsupported=%d,repair_pending=%d,clock_offset_us=%lld,clock_rtt_us=%lld,mm_hold_unsupported=%d\r\n",
                                 upstream_id, host, port, upstream_state, is_current ? 1 : 0, upstream_offset,
                                 upstream_last_io,
                                 replay_last_sent_id, replay_last_acked_id, replay_backlog,
@@ -6974,7 +6997,7 @@ static sds genMultiMasterInfoString(sds info) {
                                 replay_pending_frames, replay_pending_dropped,
                                 replay_fullsync_requests, replay_fullsync_required, replicates_from_us, links_to_us,
                                 peer_origin, mm_clock_sent, mm_clock_unsupported, mm_digest_unsupported, mm_links_unsupported, mm_boot_unsupported, mm_cover_unsupported, repair_pending,
-                                clock_offset, clock_rtt);
+                                clock_offset, clock_rtt, mm_hold_unsupported);
             upstream_id++;
         }
     }

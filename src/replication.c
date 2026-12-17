@@ -895,6 +895,7 @@ static valkeyUpstreamRuntime *ensureUpstreamRuntimeEntry(const char *host, int p
     runtime->mm_waiting_sent = ULLONG_MAX;
     runtime->mm_cover_unsupported = 0;
     runtime->mm_wallclock_unsupported = 0;
+    runtime->mm_hold_unsupported = 0;
     runtime->mm_publish_unsupported = 0;
     runtime->mm_wall_next = 0;
     memset(runtime->mm_wall_time, 0, sizeof(runtime->mm_wall_time));
@@ -1117,6 +1118,8 @@ static void mmLinkStateReply(valkeyUpstreamRuntime *runtime, sds value);
 static void mmMeshReply(valkeyUpstreamRuntime *runtime, const char *p, size_t len);
 static void mmMeshLoad(void);
 static void mmMeshUpstreamOrigin(valkeyUpstreamRuntime *runtime);
+static void mmFlowReceive(long long ttl, long long hops, const char *from);
+static int mmFlowParse(const char *p, size_t len, long long *ttl, long long *hops);
 
 /* +MMWALLCLOCK <t0> <t1>: the reply to REPLCONF mm-wallclock <t0>, sent at t0, with the wall clock t1 of the upstream.
  * As NTP: the offset is t1 minus the middle of the round trip, with an error of at most half the round trip time.
@@ -1192,6 +1195,9 @@ static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
                     mmWallclockReply(runtime, runtime->replybuf + 13, line_len - 13);
                 } else if (line_len > 8 && !strncmp(runtime->replybuf, "+MMMESH ", 8)) {
                     mmMeshReply(runtime, runtime->replybuf + 8, line_len - 8);
+                } else if (line_len > 8 && !strncmp(runtime->replybuf, "+MMHOLD ", 8)) {
+                    long long ttl, hops;
+                    if (mmFlowParse(runtime->replybuf + 8, line_len - 8, &ttl, &hops) == C_OK) mmFlowReceive(ttl, hops, runtime->peer_origin_id);
                 } else if (line_len > 9 && !strncmp(runtime->replybuf, "+MMLINKS ", 9)) {
                     sds value = sdsnewlen(runtime->replybuf + 9, line_len - 9);
                     mmLinkStateReply(runtime, value);
@@ -1253,6 +1259,11 @@ static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
                         serverLog(LL_NOTICE, "Upstream %s:%d does not support REPLCONF mm-digest. The convergence check stops for this upstream.",
                                   runtime->host ? runtime->host : "?", runtime->port);
                     runtime->mm_digest_unsupported = 1;
+                } else if (strstr(line, "mm-hold")) {
+                    if (!runtime->mm_hold_unsupported)
+                        serverLog(LL_NOTICE, "Upstream %s:%d does not support REPLCONF mm-hold. It does not hold its client writes while a link of this node lags.",
+                                  runtime->host ? runtime->host : "?", runtime->port);
+                    runtime->mm_hold_unsupported = 1;
                 } else if (strstr(line, "mm-wallclock")) {
                     if (!runtime->mm_wallclock_unsupported)
                         serverLog(LL_NOTICE, "Upstream %s:%d does not support REPLCONF mm-wallclock. Its clock is not in the clock skew check.",
@@ -1361,6 +1372,7 @@ static void connectConfiguredUpstreamForwardLink(connection *conn) {
     runtime->mm_waiting_sent = ULLONG_MAX;
     runtime->mm_cover_unsupported = 0;
     runtime->mm_wallclock_unsupported = 0;
+    runtime->mm_hold_unsupported = 0;
     runtime->mm_publish_unsupported = 0;
     runtime->mm_wall_next = 0;
     memset(runtime->mm_wall_time, 0, sizeof(runtime->mm_wall_time));
@@ -11057,6 +11069,242 @@ void replicationMMQueueHeldLinks(void) {
     }
 }
 
+/* Multi-master flow control (spec 007 D10). All nodes of a mesh apply all writes: a node that writes at full speed
+ * makes more frames than a peer that also applies the frames of other nodes can apply. Without a limit the lag of the
+ * peer grows until its link closes (client-output-buffer-limit, rreplay-pending-max-entries), and the full sync with
+ * merge that follows makes more lag. A link to a peer lags when its lag is above the high mark: half of the smaller of
+ * the replica output buffer limit (soft, else hard) and repl-backlog-size for the replication stream to a peer
+ * replica, half of rreplay-pending-max-entries for the frames without ACK of a forward link. Then this node holds the
+ * writes of its clients (they wait, as in a pause) and asks its peers to hold theirs (REPLCONF mm-hold on its forward
+ * links, +MMHOLD on the forward links of its replicas). A node relays a request that extends its hold to its other
+ * peers (at most MM_FLOW_HOPS links), so all writers of the mesh hold. Frames and the commands of peer links do not
+ * wait. The hold ends when no link is above half of its high mark, and MM_FLOW_TTL_MS after the last request. A link
+ * that does not get less lag in MM_FLOW_STALL_MS (a peer that stopped) does not hold the writes any more: its limits
+ * apply as without flow control. */
+#define MM_FLOW_CHECK_MS 10
+#define MM_FLOW_TTL_MS 200
+#define MM_FLOW_SEND_MS 50
+#define MM_FLOW_HOPS 8
+#define MM_FLOW_STALL_MS 2000
+
+static long long mm_flow_timer_id = -1;
+
+static long long mmFlowNow(void) {
+    return (long long)(getMonotonicUs() / 1000);
+}
+
+/* Update the state of a link with its lag and its high mark (0: no limit). Return 1 if the link holds the writes, 2
+ * if it stops to hold them now (no progress in MM_FLOW_STALL_MS), else 0. */
+static int mmFlowSourceLags(mmFlowSource *f, size_t lag, size_t high, long long now) {
+    if (high == 0 || lag <= high / 2) {
+        f->state = 0;
+        return 0;
+    }
+    if (f->state == 0) {
+        if (lag < high) return 0;
+        f->state = 1;
+        f->min = lag;
+        f->progress = now;
+        return 1;
+    }
+    if (lag < f->min) {
+        f->min = lag;
+        f->progress = now;
+    }
+    if (f->state == 1 && now - f->progress > MM_FLOW_STALL_MS) {
+        f->state = 2;
+        server.mm_flow_stalls++;
+        return 2;
+    }
+    return f->state == 1;
+}
+
+/* Note the result r of mmFlowSourceLags() for the link name. Return 1 if the link holds the writes. */
+static int mmFlowNote(int r, int lag, const char *kind, const char *name, size_t value) {
+    if (r == 2) serverLog(LL_WARNING, "MM flow control: the link to %s %s does not catch up (lag %zu). Client writes do not wait for it.", kind, name, value);
+    if (r == 1 && !lag) snprintf(server.mm_flow_reason, sizeof(server.mm_flow_reason), "%s %s", kind, name);
+    return r == 1;
+}
+
+/* Return 1 if the replica is a multi-master peer: its forward link to this node sent frames or a heartbeat. */
+static int mmFlowReplicaIsPeer(client *r) {
+    if (r->repl_data->replica_uuid == NULL) return 0;
+    mmOriginProgress *p = mmOriginProgressLookup(r->repl_data->replica_uuid, 0);
+    return p && p->direct;
+}
+
+/* The high mark of the replication stream to a peer replica, in bytes (0: no limit). */
+static size_t mmFlowReplicaHigh(void) {
+    clientBufferLimitsConfig *l = &server.client_obuf_limits[CLIENT_TYPE_REPLICA];
+    unsigned long long limit = l->soft_limit_bytes ? l->soft_limit_bytes : l->hard_limit_bytes;
+    if (server.repl_backlog_size > 0 && (limit == 0 || (unsigned long long)server.repl_backlog_size < limit))
+        limit = (unsigned long long)server.repl_backlog_size;
+    return (size_t)(limit / 2);
+}
+
+/* Return 1 if a link of this node to a peer lags (mmFlowSourceLags()). With refresh, also find again which replicas
+ * are peers. */
+static int mmFlowLocalLag(long long now, int refresh) {
+    int lag = 0;
+    char name[NET_HOST_PORT_STR_LEN];
+    listIter li;
+    listNode *ln;
+    size_t rhigh = mmFlowReplicaHigh();
+    listRewind(server.replicas, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        client *r = listNodeValue(ln);
+        if (r->repl_data == NULL) continue;
+        if (refresh) r->repl_data->mm_flow.peer = mmFlowReplicaIsPeer(r);
+        if (r->repl_data->repl_state != REPLICA_STATE_ONLINE || !r->repl_data->mm_flow.peer) {
+            r->repl_data->mm_flow.state = 0;
+            continue;
+        }
+        size_t value = getClientOutputBufferMemoryUsage(r);
+        int res = mmFlowSourceLags(&r->repl_data->mm_flow, value, rhigh, now);
+        if (res) lag |= mmFlowNote(res, lag, "replica", replicationGetReplicaName(r), value);
+    }
+    if (server.upstream_runtime == NULL) return lag;
+    size_t fhigh = server.rreplay_pending_max_entries > 0 ? (size_t)(server.rreplay_pending_max_entries / 2) : 0;
+    listRewind(server.upstream_runtime, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        valkeyUpstreamRuntime *rt = listNodeValue(ln);
+        if (!upstreamRuntimeLinkIsUp(rt) || rt->replay_pending_frames == NULL) {
+            rt->mm_flow.state = 0;
+            continue;
+        }
+        size_t value = listLength(rt->replay_pending_frames);
+        int res = mmFlowSourceLags(&rt->mm_flow, value, fhigh, now);
+        if (res) {
+            snprintf(name, sizeof(name), "%s:%d", rt->host ? rt->host : "?", rt->port);
+            lag |= mmFlowNote(res, lag, "upstream", name, value);
+        }
+    }
+    return lag;
+}
+
+/* Ask the peers of this node to hold the writes of their clients for ttl ms: the forward links of this node
+ * (REPLCONF mm-hold) and the forward links of the peers to this node (+MMHOLD). Not to the peer except (the origin ID
+ * of the peer that sent the request, or NULL). */
+static void mmFlowSend(long long ttl, int hops, const char *except) {
+    char v[64];
+    int vlen = snprintf(v, sizeof(v), "%lld:%d", ttl, hops);
+    listIter li;
+    listNode *ln;
+    if (server.upstream_runtime) {
+        listRewind(server.upstream_runtime, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            valkeyUpstreamRuntime *rt = listNodeValue(ln);
+            if (!upstreamRuntimeLinkIsUp(rt) || rt->mm_hold_unsupported) continue;
+            if (except && rt->peer_origin_id && !strcasecmp(rt->peer_origin_id, except)) continue;
+            const char *argv[] = {"REPLCONF", "mm-hold", v};
+            size_t lens[] = {8, 7, (size_t)vlen};
+            queueUpstreamForwardCommand(rt->link_client, 3, argv, lens);
+        }
+    }
+    listRewind(server.clients, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        client *c = listNodeValue(ln);
+        if (!clientIsRReplayPeerLink(c) || c->flag.close_asap) continue;
+        if (except && c->repl_data->replica_uuid && !strcasecmp(c->repl_data->replica_uuid, except)) continue;
+        addReplyStatusFormat(c, "MMHOLD %s", v);
+    }
+}
+
+static long long mmFlowTimer(struct aeEventLoop *el, long long id, void *data);
+
+/* Start or end a hold of the client writes. At the end the waiting commands run. */
+static void mmFlowUpdateHolding(long long now) {
+    int holding = server.mm_flow_local || now < server.mm_flow_hold_until;
+    if (holding == server.mm_flow_holding) return;
+    server.mm_flow_holding = holding;
+    if (holding) {
+        server.mm_flow_holds++;
+        server.mm_flow_hold_start = now;
+        if (mm_flow_timer_id == -1) mm_flow_timer_id = aeCreateTimeEvent(server.el, MM_FLOW_CHECK_MS, mmFlowTimer, NULL, NULL);
+    } else {
+        server.mm_flow_hold_ms += (unsigned long long)(now - server.mm_flow_hold_start);
+        unblockPostponedClients();
+    }
+}
+
+/* A peer asks this node to hold the writes of its clients for ttl ms. A request that extends the hold by more than
+ * half of the send interval goes on to the other peers, with one hop less. */
+static void mmFlowReceive(long long ttl, long long hops, const char *from) {
+    if (!server.active_replica || !server.multi_master || !server.mm_flow_control) return;
+    server.mm_flow_received++;
+    if (ttl <= 0) return;
+    if (ttl > MM_FLOW_TTL_MS) ttl = MM_FLOW_TTL_MS;
+    long long now = mmFlowNow();
+    if (now + ttl <= server.mm_flow_hold_until + MM_FLOW_SEND_MS / 2) return;
+    server.mm_flow_hold_until = now + ttl;
+    mmFlowUpdateHolding(now);
+    if (hops > 1) mmFlowSend(ttl, (int)(hops > MM_FLOW_HOPS ? MM_FLOW_HOPS - 1 : hops - 1), from);
+}
+
+/* The value of REPLCONF mm-hold or +MMHOLD: "<ttl ms>:<hops>". */
+static int mmFlowParse(const char *p, size_t len, long long *ttl, long long *hops) {
+    const char *colon = memchr(p, ':', len);
+    if (colon == NULL || !string2ll(p, colon - p, ttl) || !string2ll(colon + 1, len - (colon + 1 - p), hops)) return C_ERR;
+    return C_OK;
+}
+
+static long long mm_flow_last_send = 0;
+
+/* Check the links of this node now, and ask the peers to hold while a link lags (at most every MM_FLOW_SEND_MS). */
+static void mmFlowCheck(long long now, int refresh) {
+    server.mm_flow_local = mmFlowLocalLag(now, refresh);
+    if (server.mm_flow_local && now - mm_flow_last_send >= MM_FLOW_SEND_MS) {
+        mmFlowSend(MM_FLOW_TTL_MS, MM_FLOW_HOPS, NULL);
+        mm_flow_last_send = now;
+    }
+}
+
+/* Check the links of this node (at most every MM_FLOW_CHECK_MS), and start or end the hold of the client writes. Called
+ * before each sleep of the event loop and by a timer while a hold lasts. */
+void replicationMMFlowCron(void) {
+    static long long last_check = 0;
+    long long now = mmFlowNow();
+    if (!server.active_replica || !server.multi_master || !server.mm_flow_control) {
+        server.mm_flow_local = 0;
+        server.mm_flow_hold_until = 0;
+        mmFlowUpdateHolding(now);
+        return;
+    }
+    if (now - last_check >= MM_FLOW_CHECK_MS) {
+        last_check = now;
+        mmFlowCheck(now, 1);
+    }
+    mmFlowUpdateHolding(now);
+}
+
+static long long mmFlowTimer(struct aeEventLoop *el, long long id, void *data) {
+    UNUSED(el);
+    UNUSED(id);
+    UNUSED(data);
+    replicationMMFlowCron();
+    if (server.mm_flow_holding) return MM_FLOW_CHECK_MS;
+    mm_flow_timer_id = -1;
+    return AE_NOMORE;
+}
+
+/* Return 1 if the command of a client waits for the end of a hold (blockPostponeClient()): a command that can write, of a
+ * client of this node or of a slot import (they make frames for the peers). The links between multi-master nodes send
+ * no such command (RREPLAY, REPLCONF, REPLICAOF and the stream of the primary are not writes), so the frames of the
+ * peers never wait. Each write checks the links first, so a pipeline of writes cannot pass the high mark by much.
+ * processCommand() checks it before the full replay queue of the primary (MMQUEUEFULL): a write waits while that link
+ * catches up, and gets the error only when the link does not catch up (no progress in MM_FLOW_STALL_MS). */
+int replicationMMFlowHolds(int is_may_replicate_command) {
+    if (!is_may_replicate_command || !server.active_replica || !server.multi_master || !server.mm_flow_control) return 0;
+    if (!server.mm_flow_holding) {
+        long long now = mmFlowNow();
+        mmFlowCheck(now, 0);
+        mmFlowUpdateHolding(now);
+        if (!server.mm_flow_holding) return 0;
+    }
+    server.mm_flow_postponed++;
+    return 1;
+}
+
 /* Encode argv/argc as one RESP array frame for reuse across multiple targets. The buffer is allocated one time,
  * at the size of the full frame. */
 static sds encodeRespCommandFromArgv(robj **argv, int argc) {
@@ -14739,6 +14987,19 @@ void replconfCommand(client *c) {
             }
             mmOriginProgressLookup(c->repl_data->replica_uuid, 1)->peer_waiting = (unsigned long long)waiting;
             addReply(c, shared.ok);
+            return;
+        } else if (!strcasecmp(objectGetVal(c->argv[j]), "mm-hold")) {
+            long long ttl, hops;
+            if (!server.active_replica || !server.multi_master || !clientIsRReplayPeerLink(c)) {
+                addReplyError(c, "REPLCONF mm-hold is valid only on a multi-master peer link");
+                return;
+            }
+            sds v = objectGetVal(c->argv[j + 1]);
+            if (mmFlowParse(v, sdslen(v), &ttl, &hops) != C_OK) {
+                addReplyError(c, "Invalid REPLCONF mm-hold value");
+                return;
+            }
+            mmFlowReceive(ttl, hops, c->repl_data->replica_uuid);
             return;
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "mm-wallclock")) {
             long long t0;
