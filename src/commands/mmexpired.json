@@ -1,0 +1,57 @@
+{
+    "MMEXPIRED": {
+        "summary": "The expire of a key on a multi-master node at its absolute TTL: a delete of the key at the clock of the expire time. Only an RREPLAY frame carries it.",
+        "complexity": "O(N) where N is the number of elements of the key that are older than the expire time.",
+        "group": "server",
+        "since": "255.255.255",
+        "arity": 3,
+        "function": "mmexpiredCommand",
+        "doc_flags": [
+            "SYSCMD"
+        ],
+        "command_flags": [
+            "WRITE",
+            "NOSCRIPT",
+            "STALE"
+        ],
+        "acl_categories": [
+            "DANGEROUS",
+            "SLOW",
+            "WRITE"
+        ],
+        "key_specs": [
+            {
+                "flags": [
+                    "RW",
+                    "DELETE"
+                ],
+                "begin_search": {
+                    "index": {
+                        "pos": 1
+                    }
+                },
+                "find_keys": {
+                    "range": {
+                        "lastkey": 0,
+                        "step": 1,
+                        "limit": 0
+                    }
+                }
+            }
+        ],
+        "reply_schema": {
+            "const": "OK"
+        },
+        "arguments": [
+            {
+                "name": "key",
+                "type": "key",
+                "key_spec_index": 0
+            },
+            {
+                "name": "unix-time-milliseconds",
+                "type": "unix-time"
+            }
+        ]
+    }
+}

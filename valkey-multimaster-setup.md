@@ -402,6 +402,18 @@ valkey-cli -p 6379 CONFIG SET multi-master-no-forward no
     sufficient, and a full sync with merge follows. A node with an older version answers `REPLCONF mm-hold` with an
     error: the node logs it once, does not send it on that link again, and shows `mm_hold_unsupported=1` in the
     `master_<n>` line of that upstream.
+22. Expires. Each node expires keys itself at the absolute TTL of the key. An expire is a delete of the key at the time
+    of the TTL: the writes from before the TTL go, the writes after it stay (all types). A node that expires a key
+    sends the expire to its peers (`MMEXPIRED <key> <ms>` in an RREPLAY frame), so a peer that has a later TTL (from a
+    TTL write that was still on its way) deletes the same writes: the earliest expire of all nodes wins. A TTL write that
+    makes the TTL later and arrives at a node after its expire time is lost on all nodes, if it is from before the TTL.
+    A TTL write from after the TTL stays: the next write that makes the key gets that TTL on each node, also on the
+    node where a client wrote the key (the TTL of a key is the TTL of its last TTL write). A TTL write that arrives
+    after newer writes of other nodes expires the key at once, before these writes. A node that applied all frames from
+    before the TTL from each peer (a full mesh with heartbeats) sends no frame, because all nodes then expire the key
+    in the same way. INFO multimaster: `mm_expire_sent`, `mm_expire_skipped` (no frame), `mm_expire_received`,
+    `mm_expire_split` (an expire that kept newer writes). A node of an older version closes the link on `MMEXPIRED`:
+    upgrade all nodes of a mesh together.
 
 ## 10) Multi-master between clusters (cluster mode)
 

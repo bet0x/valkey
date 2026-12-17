@@ -3182,6 +3182,7 @@ void initServer(void) {
     server.rdb_child_exit_pipe = -1;
     server.slot_migration_pipe_read = -1;
     server.slot_migration_child_exit_pipe = -1;
+    server.mm_expire_same_when = -1;
     server.main_thread_id = pthread_self();
     server.current_client = NULL;
     server.errors = raxNew();
@@ -4282,6 +4283,12 @@ void postExecutionUnitOperations(void) {
 
         /* Module subsystem post-execution-unit logic */
         modulePostExecutionUnitOperations();
+    }
+    if (server.mm_expire_pending && listLength(server.mm_expire_pending)) {
+        enterExecutionUnit(1, 0);
+        replicationMMExpirePendingRun();
+        exitExecutionUnit();
+        postExecutionUnitOperations();
     }
 }
 
@@ -6861,6 +6868,10 @@ static sds genMultiMasterInfoString(sds info) {
             "rreplay_ranges:%llu\r\n", (unsigned long long)rreplaySeenRangeCount(),
             "rreplay_ranges_overflow:%llu\r\n", server.rreplay_ranges_overflow,
             "rreplay_stale_relayed:%llu\r\n", server.rreplay_stale_relayed,
+            "mm_expire_sent:%llu\r\n", server.mm_expire_sent,
+            "mm_expire_skipped:%llu\r\n", server.mm_expire_skipped,
+            "mm_expire_received:%llu\r\n", server.mm_expire_received,
+            "mm_expire_split:%llu\r\n", server.mm_expire_split,
             "mm_own_replid:%d\r\n", server.mm_own_replid,
             "mm_merge_changes_last:%llu\r\n", server.mm_merge_changes_last,
             "mm_merge_last_ms:%lld\r\n", server.mm_merge_last_ms,

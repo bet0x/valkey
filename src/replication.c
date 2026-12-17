@@ -1884,6 +1884,7 @@ static void mvccMergeNoteChange(void);
 static void mvccMergeNoteChanges(unsigned long n);
 static int mvccGcPassed(uint64_t ts);
 static int mvccRaiseReset(int dbid, robj *keyobj, uint64_t ts);
+static void mvccExpireNoteLocalWrite(struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts);
 #define RREPLAY_APPLY_ERR -1
 #define RREPLAY_APPLY_STALE 0
 #define RREPLAY_APPLY_RELAY 1
@@ -6429,6 +6430,7 @@ static void mvccApplyOldKeyDelete(int dbid, robj *keyobj, uint64_t ts, const cha
     robj *o = lookupKeyReadWithFlags(db, keyobj, LOOKUP_NOEFFECTS);
     int native = o && o->type == OBJ_LIST && mmListIsNative(dbid, keyobj);
     if ((o == NULL || o->type == OBJ_LIST) && !native && mmListApplyOldDelete(dbid, keyobj, ts, tie_break)) mvccMarkKey(dbid, keyobj);
+    o = lookupKeyReadWithFlags(db, keyobj, LOOKUP_NOEFFECTS);
     mvccKeyElems *e = mvccGetKeyElems(dbid, keyobj, 0);
     if (e == NULL || !mvccClockIsNewer(ts, tie_break, &e->reset)) return;
     mvccMarkKey(dbid, keyobj);
@@ -6439,6 +6441,11 @@ static void mvccApplyOldKeyDelete(int dbid, robj *keyobj, uint64_t ts, const cha
     if (o && o->type == OBJ_LIST) {
         mvccClockSet(&e->reset, ts, tie_break);
         if (mvccClockIsNewer(ts, tie_break, &e->value)) mvccClockSet(&e->value, ts, tie_break);
+        if (mvccClockIsNewer(ts, tie_break, &e->meta)) {
+            if (dbFind(db, objectGetVal(keyobj)) && getExpire(db, keyobj) != -1) mvccExecLocal(dbid, mvccArgv(2, "PERSIST", keyobj), 2);
+            mvccClockSet(&e->meta, ts, tie_break);
+            e->expire = -1;
+        }
         return;
     }
     if (o != NULL && o->type != OBJ_HASH && o->type != OBJ_SET && o->type != OBJ_ZSET && o->type != OBJ_STREAM && o->type != OBJ_PATH_HASH) return;
@@ -6593,14 +6600,17 @@ static void mvccFlushKeyElems(int dbid, uint64_t ts, list *survivors, const unsi
     }
 }
 
-/* A hash, set, sorted set or string expired on this node at its absolute TTL (when, in ms).
- * Element writes and partial writes of a string (replicationMMOpIsFresh()) that are older than the expire time were for
- * the expired key, so the reset clock becomes the expire time. */
+/* A key expired on this node at its absolute TTL (when, in ms).
+ * Element writes, TTL writes and partial writes of a string (replicationMMOpIsFresh()) that are older than the expire were
+ * for the expired key, so the reset clock becomes the clock of the expire (mmExpireClock()). For a key that is not a
+ * string the TTL register also gets the clock of the expire with no TTL: a TTL write older than the expire is for the
+ * expired key, and a key that a later write makes has no TTL from it. A write of another type that replaces a key also
+ * sets the reset clock, but keeps the TTL (it is not a delete). */
 void replicationMVCCKeyExpired(int dbid, robj *keyobj, long long when) {
     if (when < 0 || dbid < 0) return;
     robj *o = sdsEncodedObject(keyobj) ? dbFind(createDatabaseIfNeeded(dbid), objectGetVal(keyobj)) : NULL;
-    if (o == NULL || (o->type != OBJ_HASH && o->type != OBJ_SET && o->type != OBJ_ZSET && o->type != OBJ_PATH_HASH && o->type != OBJ_STRING)) return;
-    uint64_t ts = (uint64_t)when * 1000;
+    if (o == NULL) return;
+    uint64_t ts = mmExpireClock(when);
     if (o->type == OBJ_STRING) {
         if (mvccGcPassed(ts) || !mvccRaiseReset(dbid, keyobj, ts)) return;
         mvccMarkKey(dbid, keyobj);
@@ -6612,6 +6622,29 @@ void replicationMVCCKeyExpired(int dbid, robj *keyobj, long long when) {
     }
     mvccKeyElems *e = mvccGetKeyElems(dbid, keyobj, 1);
     if (ts > e->reset.ts) mvccClockSet(&e->reset, ts, NULL);
+    if (mvccClockIsNewer(ts, NULL, &e->meta)) {
+        mvccClockSet(&e->meta, ts, NULL);
+        e->expire = -1;
+    }
+}
+
+/* Send an expire of this node (the key reached its absolute TTL when, in ms) to the peers as an MMEXPIRED frame, so that
+ * each node deletes the key at the clock of the expire (mmExpireClock()). A node can expire a key before a TTL write of
+ * a peer that is older than the expire arrives (a TTL write that makes the TTL later): without the frame the peers keep
+ * the key, and the later writes of each node go to keys with other elements. No frame if this node applied all frames of
+ * each origin up to the expire (a closed mesh): each node then has the same TTL and expires the key at the same time.
+ * No frame for an MMEXPIRED of a peer that this node applies as its own expire at the same time. */
+void replicationMMExpireSend(int dbid, robj *keyobj, long long when) {
+    if (when < 0 || dbid < 0 || !server.active_replica || !server.multi_master || server.mm_expire_same_when == when) return;
+    if (mmOriginProgressMeshIsClosed() && mmOriginProgressLocalMin() >= mmExpireClock(when)) {
+        server.mm_expire_skipped++;
+        return;
+    }
+    robj *argv[3] = {createStringObject("MMEXPIRED", 9), keyobj, createStringObjectFromLongLong(when)};
+    incrRefCount(keyobj);
+    replicationFeedPrimaryWithRReplay(dbid, argv, 3);
+    for (int i = 0; i < 3; i++) decrRefCount(argv[i]);
+    server.mm_expire_sent++;
 }
 
 /* Raise the reset clock of a key to ts. Return 1 if it changed. */
@@ -10012,7 +10045,7 @@ static robj **mvccBuildFreshMsetPayload(robj **argv, int argc, int dbid, uint64_
  * MVCCRESTORE gives the key the clock of its mvcc-ts argument, not the clock of the frame: the restored value keeps its
  * own clock, so a write that is newer than it and older than the frame still wins. */
 static void mvccStampCommandKeys(struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break) {
-    if (ts == 0 || dbid < 0 || cmd == NULL || mmOpsIsOp(cmd) || cmd->proc == mmfoldCommand) return;
+    if (ts == 0 || dbid < 0 || cmd == NULL || mmOpsIsOp(cmd) || cmd->proc == mmfoldCommand || cmd->proc == mmexpiredCommand) return;
     long long restore_ts = 0;
     if (cmd->proc == mvccrestoreCommand && argc > 4 && getLongLongFromObject(argv[4], &restore_ts) == C_OK && restore_ts > 0)
         ts = (uint64_t)restore_ts;
@@ -14158,6 +14191,7 @@ void replicationFeedPrimaryWithRReplay(int dictid, robj **argv, int argc) {
     char replay_tie_break[CONFIG_RUN_ID_SIZE + 32];
     snprintf(replay_tie_break, sizeof(replay_tie_break), "%s:%llu", server.mm_origin_id, replay_id);
     mvccStampCommandKeys(payload_cmd, payload_argv, payload_argc, dictid, mvcc_ts, replay_tie_break);
+    mvccExpireNoteLocalWrite(payload_cmd, payload_argv, payload_argc, dictid, mvcc_ts);
     if (mmFuncIsPayload(payload_cmd)) mmFuncStampLocal(payload_cmd, payload_argv, payload_argc, mvcc_ts, replay_tie_break);
     if (mvccIsFlushCommand(payload_cmd)) {
         int flush_db = payload_cmd->proc == flushallCommand ? -1 : dictid;
@@ -15590,9 +15624,128 @@ static robj **mvccBuildStreamSetIdPayload(robj **argv, int argc, int dbid, int *
     return out;
 }
 
-/* After a replayed write: give each written key that has an element entry the TTL of the last TTL write of the key.
- * The TTL part of the write can be older than that TTL write, or the write can make a key that a DEL removed.
- * A TTL that is expired at the time of the write does not apply: the expire was a delete before the write. */
+/* A key with a TTL and a write that is newer than the expire (mmExpireClock()): the key expired before that write. A node
+ * that applies the write after the expire deletes the key first, so here the expire is a delete at the clock of the
+ * expire: the elements and the value that are older than it go, the newer ones stay, and the TTL goes if the TTL write
+ * is older (mvccApplyOldKeyDelete()). This occurs when a TTL write arrives after newer writes of other nodes, or when
+ * the clock of a local write is after the TTL that the write did not see expired. The key is not expired by the time
+ * of the command during this change. Return 1 if the key had such a write. */
+static int mvccExpireBeforeNewerWrite(int dbid, robj *keyobj) {
+    serverDb *db = createDatabaseIfNeeded(dbid);
+    robj *o = dbFind(db, objectGetVal(keyobj));
+    long long when = o ? getExpire(db, keyobj) : -1;
+    if (when == -1) return 0;
+    uint64_t ts = mmExpireClock(when);
+    mvccKeyElems *e = mvccGetKeyElems(dbid, keyobj, 0);
+    if (e == NULL || e->value.ts <= ts) return 0;
+    mstime_t snapshot = server.cmd_time_snapshot;
+    server.cmd_time_snapshot = when;
+    if (o->type == OBJ_STRING) {
+        replicationMVCCKeyExpired(dbid, keyobj, when);
+        if (!mvccClockIsNewer(e->meta.ts, e->meta.tie_break, &(mvccClock){ts, ""})) {
+            mvccExecLocal(dbid, mvccArgv(2, "PERSIST", keyobj), 2);
+            mvccClockSet(&e->meta, ts, "");
+            e->expire = -1;
+        }
+    } else {
+        mvccApplyOldKeyDelete(dbid, keyobj, ts, "");
+    }
+    server.cmd_time_snapshot = snapshot;
+    notifyKeyspaceEvent(NOTIFY_EXPIRED, "expired", keyobj, dbid);
+    server.stat_expiredkeys++;
+    server.mm_expire_split++;
+    return 1;
+}
+
+/* After a write: apply mvccExpireBeforeNewerWrite() to each key of the write. */
+static void mvccExpireBeforeNewerWrites(struct serverCommand *cmd, robj **argv, int argc, int dbid) {
+    if (cmd == NULL || dbid < 0 || !server.multi_master) return;
+    getKeysResult result;
+    initGetKeysResult(&result);
+    int numkeys = getKeysFromCommandWithSpecs(cmd, argv, argc, GET_KEYSPEC_DEFAULT, &result);
+    for (int i = 0; i < numkeys; i++) {
+        int pos = result.keys[i].pos;
+        if (pos < 0 || pos >= argc || (result.keys[i].flags & CMD_KEY_RO)) continue;
+        mvccExpireBeforeNewerWrite(dbid, argv[pos]);
+    }
+    getKeysFreeResult(&result);
+}
+
+typedef struct mmExpirePending {
+    int dbid;
+    robj *key;
+    long long ttl; /* -1: expire the key before the write. Else the TTL of the TTL register to give to the key. */
+} mmExpirePending;
+
+/* Return the TTL of the TTL register of a key that has no TTL (mvccApplyKeyTTLRegister()), or -1: a TTL write of another
+ * node that no delete or expire came after, and that is not expired now. */
+static long long mvccKeyTTLRegisterMissing(int dbid, robj *key) {
+    mvccKeyElems *e = mvccGetKeyElems(dbid, key, 0);
+    if (e == NULL || e->expire == MVCC_EXPIRE_UNKNOWN || e->expire == -1 || timestampIsExpired(e->expire)) return -1;
+    return e->expire;
+}
+
+/* A local write of a key with a TTL got a clock after the expire (the time of the command was not after the TTL, the
+ * clock was). The key goes to server.mm_expire_pending: at the end of the execution unit, after the frame of the write
+ * went out, replicationMMExpirePendingRun() applies the expire before the write, as each other node does. A local write
+ * that leaves a key without a TTL while the TTL register of the key has one (a write that makes the key after a TTL write
+ * of another node) gives the key that TTL at the end of the execution unit, as each other node does when it applies the
+ * write (mvccApplyKeyTTLRegister()). */
+static void mvccExpireNoteLocalWrite(struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts) {
+    if (cmd == NULL || dbid < 0 || server.rreplay_exec_depth > 0) return;
+    serverDb *db = createDatabaseIfNeeded(dbid);
+    getKeysResult result;
+    initGetKeysResult(&result);
+    int numkeys = getKeysFromCommandWithSpecs(cmd, argv, argc, GET_KEYSPEC_DEFAULT, &result);
+    for (int i = 0; i < numkeys; i++) {
+        int pos = result.keys[i].pos;
+        if (pos < 0 || pos >= argc || (result.keys[i].flags & CMD_KEY_RO)) continue;
+        if (dbFind(db, objectGetVal(argv[pos])) == NULL) continue;
+        long long when = getExpire(db, argv[pos]);
+        long long ttl = when == -1 ? mvccKeyTTLRegisterMissing(dbid, argv[pos]) : -1;
+        if (when == -1 ? ttl == -1 : ts <= mmExpireClock(when)) continue;
+        if (server.mm_expire_pending == NULL) server.mm_expire_pending = listCreate();
+        mmExpirePending *p = zmalloc(sizeof(*p));
+        p->dbid = dbid;
+        p->key = createStringObject(objectGetVal(argv[pos]), sdslen(objectGetVal(argv[pos])));
+        p->ttl = ttl;
+        listAddNodeTail(server.mm_expire_pending, p);
+    }
+    getKeysFreeResult(&result);
+}
+
+/* End of an execution unit: apply the expires and the TTLs of server.mm_expire_pending (mvccExpireNoteLocalWrite()). */
+void replicationMMExpirePendingRun(void) {
+    list *l = server.mm_expire_pending;
+    server.mm_expire_pending = NULL;
+    if (l == NULL) return;
+    listIter li;
+    listNode *ln;
+    listRewind(l, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        mmExpirePending *p = listNodeValue(ln);
+        if (server.multi_master && server.active_replica) {
+            if (p->ttl == -1) {
+                mvccExpireBeforeNewerWrite(p->dbid, p->key);
+            } else if (server.db[p->dbid] && dbFind(server.db[p->dbid], objectGetVal(p->key)) && getExpire(server.db[p->dbid], p->key) == -1 &&
+                       mvccKeyTTLRegisterMissing(p->dbid, p->key) == p->ttl) {
+                robj **ttl = mvccArgv(3, "PEXPIREAT", p->key);
+                ttl[2] = createStringObjectFromLongLong(p->ttl);
+                mvccExecLocal(p->dbid, ttl, 3);
+            }
+        }
+        decrRefCount(p->key);
+        zfree(p);
+    }
+    listRelease(l);
+}
+
+/* After a replayed write: give each written key that has an element entry the TTL of the last TTL write of the key (the
+ * TTL register). The TTL part of the write can be older than that TTL write, the write can make a key that a DEL removed,
+ * or the write replaces a key of another type (the TTL stays). A delete or an expire that is newer than the TTL write
+ * sets the register to no TTL (mvccApplyOldKeyDelete(), replicationMVCCKeyExpired()). A local write applies the register
+ * too (mvccExpireNoteLocalWrite()), so a key that a write makes after a TTL write of another node gets the same TTL on
+ * each node. A TTL that is expired at the time of the write does not apply: the expire was a delete before the write. */
 static void mvccApplyKeyTTLRegister(struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts) {
     if (cmd == NULL || dbid < 0) return;
     serverDb *db = createDatabaseIfNeeded(dbid);
@@ -15604,13 +15757,14 @@ static void mvccApplyKeyTTLRegister(struct serverCommand *cmd, robj **argv, int 
         if (pos < 0 || pos >= argc || (result.keys[i].flags & CMD_KEY_RO)) continue;
         mvccKeyElems *e = mvccGetKeyElems(dbid, argv[pos], 0);
         if (e == NULL || e->expire == MVCC_EXPIRE_UNKNOWN || dbFind(db, objectGetVal(argv[pos])) == NULL) continue;
-        if (e->expire != -1 && e->expire <= (long long)(ts / 1000)) continue;
-        if (getExpire(db, argv[pos]) == e->expire) continue;
-        if (e->expire == -1) {
+        long long expire = e->expire;
+        if (expire != -1 && expire <= (long long)(ts / 1000)) continue;
+        if (getExpire(db, argv[pos]) == expire) continue;
+        if (expire == -1) {
             mvccExecLocal(dbid, mvccArgv(2, "PERSIST", argv[pos]), 2);
         } else {
             robj **ttl = mvccArgv(3, "PEXPIREAT", argv[pos]);
-            ttl[2] = createStringObjectFromLongLong(e->expire);
+            ttl[2] = createStringObjectFromLongLong(expire);
             mvccExecLocal(dbid, ttl, 3);
         }
     }
@@ -15727,6 +15881,39 @@ void replicationMMFold(int dbid, robj *key, uint64_t ts) {
     freeOwnedArgvVector(argv, argc);
 }
 
+/* MMEXPIRED <key> <when>: a peer expired the key at its absolute TTL when (ms). If the key has a TTL here that is not later
+ * than when, this node expires it now as its own expire (keyspace event "expired"; no frame of its own for the same time).
+ * Else the expire is a delete of the key at the clock of the expire (mmExpireClock(), the empty tie-break): the value, the
+ * elements and the TTL write that are older than the expire go, newer ones stay. A node with a later TTL (from a TTL write
+ * that the origin did not have at the expire) thus keeps the same data as the origin. */
+static int mmExpiredApply(client *c, robj **argv, int argc, long long dbid) {
+    long long when;
+    if (argc != 3 || dbid < 0 || dbid >= server.dbnum || !sdsEncodedObject(argv[1]) || getLongLongFromObject(argv[2], &when) != C_OK || when < 0) {
+        serverLog(LL_WARNING, "Invalid RREPLAY from primary: MMEXPIRED is not valid");
+        return RREPLAY_APPLY_ERR;
+    }
+    server.mm_expire_received++;
+    serverDb *db = createDatabaseIfNeeded((int)dbid);
+    robj *o = dbFind(db, objectGetVal(argv[1]));
+    long long expire = o ? getExpire(db, argv[1]) : -1;
+    if (o && expire != -1 && expire <= when) {
+        long long prev = server.mm_expire_same_when;
+        server.mm_expire_same_when = expire == when ? when : -1;
+        deleteExpiredKeyAndPropagateWithDictIndex(db, argv[1], getKVStoreIndexForKey(objectGetVal(argv[1])));
+        server.mm_expire_same_when = prev;
+        return RREPLAY_APPLY_RELAY;
+    }
+    robj **inner = mvccArgv(2, "DEL", argv[1]);
+    int r = rreplayApplyPayload(c, lookupCommand(inner, 2), inner, 2, dbid, mmExpireClock(when), "");
+    freeOwnedArgvVector(inner, 2);
+    return r == RREPLAY_APPLY_ERR ? r : RREPLAY_APPLY_RELAY;
+}
+
+/* MMEXPIRED is only a payload of an RREPLAY frame (mmExpiredApply()). */
+void mmexpiredCommand(client *c) {
+    addReplyError(c, "MMEXPIRED is only a payload of an RREPLAY frame");
+}
+
 /* MMFOLD is only a payload of an RREPLAY frame (mmFoldApply()). */
 void mmfoldCommand(client *c) {
     addReplyError(c, "MMFOLD is only a payload of an RREPLAY frame");
@@ -15741,6 +15928,7 @@ void mmfoldCommand(client *c) {
  * different entries: after it, this node sends the full value of the stream (mvccRepairSequenceKey()). */
 static int rreplayApplyPayload(client *c, struct serverCommand *payload_cmd, robj **payload_argv, int payload_argc, long long dbid, uint64_t mvcc_ts, const char *replay_tie_break) {
     if (payload_cmd->proc == mmfoldCommand) return mmFoldApply(c, payload_argv, payload_argc, dbid);
+    if (payload_cmd->proc == mmexpiredCommand) return mmExpiredApply(c, payload_argv, payload_argc, dbid);
     if (c && mmOwnerActive()) mmOwnerNotePeerWrite(payload_cmd, payload_argv, payload_argc);
     if (mmOpsIsOp(payload_cmd)) {
         if (dbid < 0) return RREPLAY_APPLY_ERR;
@@ -15857,6 +16045,7 @@ static int rreplayApplyPayloadLWW(client *c, struct serverCommand *payload_cmd, 
     mmListResolvePending(mvcc_ts, replay_tie_break);
     mvccApplyKeyTTLRegister(payload_cmd, exec_payload_argv, exec_payload_argc, (int)dbid, mvcc_ts);
     mvccOldWriteRestore(list_saved, (int)dbid, mvcc_ts, replay_tie_break);
+    mvccExpireBeforeNewerWrites(payload_cmd, exec_payload_argv, exec_payload_argc, (int)dbid);
     if (exec_client->flag.blocked) {
         serverLog(LL_WARNING, "Invalid RREPLAY from primary: payload command '%s' blocked", payload_cmd->fullname);
         freeClient(exec_client);

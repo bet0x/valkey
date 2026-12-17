@@ -2107,8 +2107,11 @@ long long getExpire(serverDb *db, robj *key) {
  * it themselves if necessary. */
 void deleteExpiredKeyAndPropagateWithDictIndex(serverDb *db, robj *keyobj, int dict_index) {
     mstime_t expire_latency;
-    if (server.active_replica && server.multi_master)
-        replicationMVCCKeyExpired(db->id, keyobj, getExpireWithDictIndex(db, keyobj, dict_index));
+    if (server.active_replica && server.multi_master) {
+        long long when = getExpireWithDictIndex(db, keyobj, dict_index);
+        replicationMVCCKeyExpired(db->id, keyobj, when);
+        replicationMMExpireSend(db->id, keyobj, when);
+    }
     latencyStartMonitor(expire_latency);
     int deleted = dbGenericDeleteWithDictIndex(db, keyobj, server.lazyfree_lazy_expire, DB_FLAG_KEY_EXPIRED, dict_index);
     serverAssertWithInfo(NULL, keyobj, deleted);

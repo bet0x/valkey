@@ -162,9 +162,17 @@ start_server {overrides {save {}}} {
         }
     }
 
-    test {MM node with a primary expires keys itself, also keys from an RDB, without a DEL to the peer} {
+    proc mm_cmdstat_calls {r cmd} {
+        if {[regexp "cmdstat_$cmd:calls=(\\d+)" [$r info commandstats] -> n]} {return $n}
+        return 0
+    }
+
+    test {MM node with a primary expires keys itself, also keys from an RDB, and sends the expire to the peer as MMEXPIRED, not as DEL} {
         $nodeB debug set-active-expire 0
         set before [$nodeA dbsize]
+        set received [status $nodeB mm_expire_received]
+        set expired [status $nodeB expired_keys]
+        set dels [mm_cmdstat_calls $nodeB del]
         $nodeB set c:expire v px 1000
         wait_for_condition 50 20 {
             [$nodeA dbsize] == $before + 1
@@ -177,8 +185,14 @@ start_server {overrides {save {}}} {
         } else {
             fail "nodeA did not expire the key"
         }
-        after 200
-        assert_equal [expr {$before + 1}] [$nodeB dbsize]
+        wait_for_condition 50 20 {
+            [status $nodeB mm_expire_received] == $received + 1
+        } else {
+            fail "nodeB did not get the expire of nodeA"
+        }
+        assert_equal $before [$nodeB dbsize]
+        assert_equal [expr {$expired + 1}] [status $nodeB expired_keys]
+        assert_equal $dels [mm_cmdstat_calls $nodeB del]
         $nodeB debug set-active-expire 1
     }
 

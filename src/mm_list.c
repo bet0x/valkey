@@ -1147,7 +1147,8 @@ void mmListLoadDone(void) {
 
 /* A key changed outside of the list operations: a write of the full key, a delete, or a write of another type.
  * The list gets base IDs and waits for its base clock (the clock of the write). An empty list that a list write
- * makes or removes is not a change of the full key. */
+ * makes or removes is not a change of the full key. A key that its TTL expired gets the clock of the expire as base
+ * clock; a key that a TTL in the past removed (EXPIREAT, SET EXAT) is a delete with the clock of that write. */
 void mmListKeyChanged(serverDb *db, robj *key, robj *old, robj *val, int flags) {
     int was_list = old && old->type == OBJ_LIST;
     int is_list = val && val->type == OBJ_LIST;
@@ -1162,7 +1163,8 @@ void mmListKeyChanged(serverDb *db, robj *key, robj *old, robj *val, int flags) 
     }
     mmlStateSetBase(st, is_list ? listTypeLength(val) : 0);
     st->pending = 1;
-    st->floor = (old && (flags & DB_FLAG_KEY_EXPIRED) && objectGetExpire(old) > 0) ? (uint64_t)objectGetExpire(old) * 1000 : 0;
+    long long expire = old && (flags & DB_FLAG_KEY_EXPIRED) ? objectGetExpire(old) : -1;
+    st->floor = expire > 0 && timestampIsExpired(expire) ? mmExpireClock(expire) : 0;
     mmlPendingAdd(mk);
     sdsfree(mk);
 }
