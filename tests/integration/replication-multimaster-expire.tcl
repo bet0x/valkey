@@ -34,6 +34,18 @@ proc mme_feed {r frames} {
     $peer close
 }
 
+# Note the end of a TTL of ms milliseconds that a command set just now (the TTL is long, so that the writes of the test
+# before the expire are older than the expire also on a slow host).
+proc mme_ttl_mark {ms} {
+    set ::mme_ttl_end [expr {[clock milliseconds] + $ms + 50}]
+}
+
+# Wait until the TTL of mme_ttl_mark is over.
+proc mme_after_ttl {} {
+    set d [expr {$::mme_ttl_end - [clock milliseconds]}]
+    if {$d > 0} {after $d}
+}
+
 # Return 1 if one of the frames has the payload command cmd.
 proc mme_has {frames cmd} {
     foreach f $frames {
@@ -95,12 +107,12 @@ start_server {overrides {save {}}} {
                 set k "mme:peer:$name:$order"
                 set w1 [string map [list %K% $k] $first]
                 set w2 [string map [list %K% $k] $second]
-                set f0 [mme_frames $A -2 "\$A $w1; \$A pexpire $k 300"]
+                set f0 [mme_frames $A -2 "\$A $w1; \$A pexpire $k 1000; mme_ttl_mark 1000"]
                 mme_feed $addrB $f0
                 mme_feed $addrC $f0
                 set fb1 [mme_frames $B -1 "\$B pexpire $k 100000"]
                 set sent [status $C mm_expire_sent]
-                set fc [mme_frames $C 0 {after 500; $C exists $k}]
+                set fc [mme_frames $C 0 {mme_after_ttl; $C exists $k}]
                 assert_equal 1 [mme_has $fc MMEXPIRED]
                 assert_equal [expr {$sent + 1}] [status $C mm_expire_sent]
                 set fa [mme_frames $A -2 "\$A exists $k"]
@@ -126,8 +138,8 @@ start_server {overrides {save {}}} {
             set f0 [mme_frames $A -2 "\$A $w1"]
             mme_feed $addrB $f0
             mme_feed $addrC $f0
-            set fa [mme_frames $A -2 "\$A pexpire $k 300"]
-            set fa2 [mme_frames $A -2 "after 400; \$A exists $k"]
+            set fa [mme_frames $A -2 "\$A pexpire $k 1000; mme_ttl_mark 1000"]
+            set fa2 [mme_frames $A -2 "mme_after_ttl; \$A exists $k"]
             set fb [mme_frames $B -1 "\$B $w2"]
             mme_feed $addrA $fb
             mme_feed $addrC $fb
@@ -154,11 +166,11 @@ start_server {overrides {save {}}} {
             set k "mme:old:$name"
             set w1 [string map [list %K% $k] $first]
             set w2 [string map [list %K% $k] $second]
-            set f0 [mme_frames $A -2 "\$A $w1; \$A pexpire $k 300"]
+            set f0 [mme_frames $A -2 "\$A $w1; \$A pexpire $k 1000; mme_ttl_mark 1000"]
             mme_feed $addrB $f0
             mme_feed $addrC $f0
             set fb [mme_frames $B -1 "\$B $w2"]
-            set fc [mme_frames $C 0 "after 400; \$C exists $k"]
+            set fc [mme_frames $C 0 "mme_after_ttl; \$C exists $k"]
             mme_feed $addrC $fb
             assert_equal {none {} -2} [mme_state $C $k]
             mme_feed $addrA $fb
@@ -169,10 +181,11 @@ start_server {overrides {save {}}} {
 
     test {MM expire: a write in the millisecond of the TTL goes with the key} {
         set k mme:samems
-        set when [expr {[clock milliseconds] + 300}]
+        set when [expr {[clock milliseconds] + 1000}]
+        set ::mme_ttl_end [expr {$when + 50}]
         set f0 [mme_frames $A -2 "\$A hset $k f1 a; \$A pexpireat $k $when"]
         mme_feed $addrC $f0
-        set fc [mme_frames $C 0 "after 400; \$C exists $k"]
+        set fc [mme_frames $C 0 "mme_after_ttl; \$C exists $k"]
         assert_equal {none {} -2} [mme_state $C $k]
         set peer [valkey_client_by_addr [lindex $addrC 0] [lindex $addrC 1]]
         $peer select 9
@@ -182,15 +195,31 @@ start_server {overrides {save {}}} {
         assert_equal {none {} -2} [mme_state $C $k]
     }
 
+    test {MM expire: an old DEL of a list removes its TTL, also for later writes (the TTL register)} {
+        set k mme:olddel
+        set f0 [mme_frames $A -2 "\$A rpush $k a; \$A pexpire $k 100000"]
+        mme_feed $addrB $f0
+        set fd [mme_frames $A -2 "\$A del $k"]
+        set fb [mme_frames $B -1 "\$B rpush $k b"]
+        mme_feed $addrB $fd
+        assert_equal {list b -1} [mme_state $B $k]
+        mme_feed $addrA $fb
+        assert_equal {list b -1} [mme_state $A $k]
+        set fa [mme_frames $A -2 "\$A rpush $k c"]
+        mme_feed $addrB $fa
+        assert_equal {list {b c} -1} [mme_state $B $k]
+        assert_equal {list {b c} -1} [mme_state $A $k]
+    }
+
     test {MM expire: a TTL write after the expire that a peer sent gives its TTL to a key that a newer write makes, on each node} {
         set k mme:register
         set f0 [mme_frames $A -2 "\$A rpush $k a"]
         mme_feed $addrB $f0
         mme_feed $addrC $f0
-        set fa [mme_frames $A -2 "\$A pexpire $k 300"]
+        set fa [mme_frames $A -2 "\$A pexpire $k 1000; mme_ttl_mark 1000"]
         mme_feed $addrB $fa
         set fc1 [mme_frames $C 0 "\$C pexpire $k 100000"]
-        set fb [mme_frames $B -1 "after 400; \$B exists $k"]
+        set fb [mme_frames $B -1 "mme_after_ttl; \$B exists $k"]
         assert_equal 1 [mme_has $fb MMEXPIRED]
         set fc2 [mme_frames $C 0 "\$C pexpire $k 200000"]
         mme_feed $addrC [concat $fa $fb]
@@ -212,9 +241,9 @@ start_server {overrides {save {}}} {
         mme_feed $addrB $f0
         mme_feed $addrC $f0
         set fb [mme_frames $B -1 "\$B rpush $k x"]
-        set fa [mme_frames $A -2 "\$A pexpire $k 300"]
+        set fa [mme_frames $A -2 "\$A pexpire $k 1000; mme_ttl_mark 1000"]
         mme_feed $addrC $fa
-        set fc [mme_frames $C 0 "after 400; \$C exists $k"]
+        set fc [mme_frames $C 0 "mme_after_ttl; \$C exists $k"]
         set fa2 [mme_frames $A -2 "\$A rpush $k b"]
         mme_feed $addrC $fa2
         mme_feed $addrC $fb
@@ -241,9 +270,9 @@ start_server {overrides {save {}}} {
 
     test {MM expire: a peer with the same TTL applies an MMEXPIRED as its own expire, without a frame of its own} {
         set k mme:same
-        set f0 [mme_frames $A -2 "\$A hset $k f v; \$A pexpire $k 300"]
+        set f0 [mme_frames $A -2 "\$A hset $k f v; \$A pexpire $k 1000; mme_ttl_mark 1000"]
         mme_feed $addrB $f0
-        set fa [mme_frames $A -2 "after 400; \$A exists $k"]
+        set fa [mme_frames $A -2 "mme_after_ttl; \$A exists $k"]
         assert_equal 1 [mme_has $fa MMEXPIRED]
         set rd [valkey_deferring_client -1]
         $rd select 9
