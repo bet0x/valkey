@@ -1660,3 +1660,132 @@ start_server {tags {"repl external:skip"} overrides {active-replica yes multi-ma
         assert_equal 777 [status r mm_ops_gc_floor]
     }
 }
+
+# Logs of partial writes on both sides of a full sync with merge: counter writes of a string and of a hash field, and
+# APPEND of one key, in rounds on A and B, so the clocks of the two logs interleave. multi-master-merge-step-delay
+# makes each step of the merge slow (a sleep for each 1024 steps), so a step that does not process events stops the
+# event loop of B for more than 500 ms: each step has at least 40000 entries.
+proc mm_merge_probe {B done_script} {
+    set seen 0
+    set max_ms 0
+    set done 0
+    set deadline [expr {[clock milliseconds] + 120000}]
+    while {[clock milliseconds] < $deadline} {
+        set t [clock milliseconds]
+        set info [$B info replication multimaster]
+        set d [expr {[clock milliseconds] - $t}]
+        if {$d > $max_ms} { set max_ms $d }
+        if {[string match {*mm_merge_in_progress:1*} $info]} { set seen 1 }
+        if {[string match {*master_link_status:up*} $info] && [string match {*mm_merge_in_progress:0*} $info] &&
+            [uplevel 1 $done_script]} {
+            set done 1
+            break
+        }
+    }
+    list $done $seen $max_ms
+}
+
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    test {MM ops: each step of a full sync merge of long logs processes events, and the merge sums the counter writes of a run} {
+        set A [srv -1 client]
+        set B [srv 0 client]
+        set nc 5000
+        set na 10000
+        foreach node [list $A $B] {
+            $node select 9
+            $node debug mm-gc-pause 1
+            $node set big:c 0
+            $node hset big:h f 0
+            $node set big:s x
+        }
+        for {set r 0} {$r < 4} {incr r} {
+            foreach node [list $A $B] {
+                $node eval {for i = 1, tonumber(ARGV[1]) do
+                    redis.call('INCRBY', KEYS[1], 1)
+                    redis.call('HINCRBY', KEYS[2], 'f', 2)
+                end
+                for i = 1, tonumber(ARGV[2]) do redis.call('APPEND', KEYS[3], 'y') end} 3 big:c big:h big:s $nc $na
+            }
+        }
+        assert_equal [expr {8 * $nc + 4 * $na}] [status $B mm_ops_entries]
+        set summed [status $B mm_ops_summed]
+        $B config set multi-master-merge-step-delay 16000
+        $B replicaof add [srv -1 host] [srv -1 port]
+        lassign [mm_merge_probe $B {expr {![catch {$B get big:c} c] && $c == 8 * $nc}}] done seen max_ms
+        $B config set multi-master-merge-step-delay 0
+        assert_equal 1 $done
+        assert_equal 1 $seen
+        if {!$::valgrind} { assert_lessthan $max_ms 400 }
+        assert_equal [expr {16 * $nc}] [$B hget big:h f]
+        assert_equal [expr {1 + 8 * $na}] [$B strlen big:s]
+        assert_equal [expr {32 * $nc}] [expr {[status $B mm_ops_summed] - $summed}]
+        assert_equal OK [$B debug mm-digest-check]
+    }
+}
+}
+
+# The undo of a write of a long string on the loaded value of the peer changes the value in place: a full sync merge of
+# 20000 APPEND to a string of 8 MB does not copy the string for each entry (20000 copies take more than 10 seconds).
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    test {MM ops: a full sync merge undoes the APPEND writes of a long string in place} {
+        set A [srv -1 client]
+        set B [srv 0 client]
+        set n 20000
+        foreach node [list $A $B] {
+            $node select 9
+            $node debug mm-gc-pause 1
+        }
+        $A setrange long:s [expr {8 * 1024 * 1024 - 1}] x
+        $A eval {for i = 1, tonumber(ARGV[1]) do redis.call('APPEND', KEYS[1], 'y') end} 1 long:s $n
+        $B append long:s z
+        set t0 [clock milliseconds]
+        $B replicaof add [srv -1 host] [srv -1 port]
+        lassign [mm_merge_probe $B {expr {[$B strlen long:s] == 8 * 1024 * 1024 + $n + 1}}] done seen max_ms
+        assert_equal 1 $done
+        if {!$::valgrind} { assert_lessthan [expr {[clock milliseconds] - $t0}] 5000 }
+        assert_equal OK [$B debug mm-digest-check]
+    }
+}
+}
+
+# The merge of the logs of one key is linear in their length: the peer entries go into the kept local entries in one
+# pass. Two pairs of nodes with 3000000 counter writes on each node: in the first pair the entries of the peer are all
+# older than the local entries, in the second pair all newer. An insert of each entry at its place takes seconds more
+# for older entries (each insert moves the start of each later block of the log). A run of counter writes that the
+# merge sums has at most 1024 entries, so the merge processes events between runs also for one key.
+start_server {tags {"repl external:skip large-memory"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    test {MM ops: a full sync merge of the logs of one key is linear when the peer entries are older, and processes events} {
+        set n 3000000
+        set ms {}
+        foreach {pa pb first} {-3 -2 a -1 0 b} {
+            set A [srv $pa client]
+            set B [srv $pb client]
+            foreach node [list $A $B] {
+                $node select 9
+                $node debug mm-gc-pause 1
+            }
+            set order [expr {$first eq {a} ? [list $A $B] : [list $B $A]}]
+            foreach node $order {
+                $node eval {for i = 1, tonumber(ARGV[1]) do redis.call('INCRBY', KEYS[1], 1) end} 1 one:c $n
+            }
+            set t0 [clock milliseconds]
+            $B replicaof add [srv $pa host] [srv $pa port]
+            lassign [mm_merge_probe $B {expr {![catch {$B get one:c} c] && $c == 2 * $n}}] done seen max_ms
+            assert_equal 1 $done
+            lappend ms [expr {[clock milliseconds] - $t0}]
+            if {!$::valgrind} { assert_lessthan $max_ms 400 }
+            $B replicaof no one
+            foreach node [list $A $B] { $node flushall }
+        }
+        lassign $ms older newer
+        if {!$::valgrind} { assert_lessthan $older [expr {$newer * 3 / 2 + 1000}] }
+    }
+}
+}
+}
+}

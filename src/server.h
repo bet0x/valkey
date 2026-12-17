@@ -2526,6 +2526,7 @@ struct valkeyServer {
     uint64_t mm_feed_ts;                                         /* Clock of the command that propagateNow() sends, or 0. */
     int mm_held_links;                                           /* A multi-master peer link kept frames in its query buffer during a load (canParseCommand()). */
     int mm_merging;                                              /* Depth of replicationMergeRdbMVCCState(): a merge of a peer RDB is in progress. */
+    int mm_merge_step_delay;                                     /* Microseconds of sleep for each 1024 steps of a full sync merge (hidden, test only). */
     int mm_ops_tracking;                                         /* Keys have logs of partial writes (mm_ops.c). */
     char *mm_owned_keys;                                         /* multi-master-owned-keys: glob patterns of owned keys. */
     char *mm_key_owner;                                          /* multi-master-key-owner: "self" or "<host>:<port>". */

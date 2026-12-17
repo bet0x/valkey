@@ -157,6 +157,7 @@ static struct {
     unsigned long long commuted;
     unsigned long long folds;
     unsigned long long folded;
+    unsigned long long summed;
     sds *fold_keys;
     size_t fold_n, fold_pos;
     unsigned long gc_cursor;
@@ -1555,6 +1556,7 @@ static mmoEntry **mmoDecodeEntries(const char *buf, size_t len, size_t *n, int f
             return NULL;
         }
         e[got++] = en;
+        replicationMMMergeYield(1);
     }
     if (r.p != r.end || (full && !mmoHllRunsValid(e, got))) {
         mmoFreeEntries(e, got);
@@ -1748,12 +1750,63 @@ static void mmoHllSetBefore(mmoKey *k, uint64_t ts) {
     mmoEnd(&ctx);
 }
 
+/* Add sum to the counter target of en (a string, or the field of a hash) with one INCRBY or HINCRBY at the clock ts. */
+static void mmoAddToCounter(mmoKey *k, const mmoEntry *en, long long sum, uint64_t ts) {
+    mmoCtx ctx;
+    mmoBegin(&ctx, ts);
+    incrRefCount(k->key);
+    if (en->kind == MMO_HASH) {
+        robj *argv[4] = {createStringObject("HINCRBY", 7), k->key, createStringObject(en->elem, sdslen(en->elem)),
+                         createStringObjectFromLongLong(sum)};
+        mmoCallArgs(k->dbid, argv, 4);
+    } else {
+        robj *argv[3] = {createStringObject("INCRBY", 6), k->key, createStringObjectFromLongLong(sum)};
+        mmoCallArgs(k->dbid, argv, 3);
+        signalModifiedKey(NULL, createDatabaseIfNeeded(k->dbid), k->key);
+    }
+    mmoEnd(&ctx);
+}
+
+/* A run of counter writes of one target that mmoUndoTail() undoes with one command: the sum of their deltas. */
+typedef struct mmoUndoRun {
+    const mmoEntry *first;
+    long long sum;
+    uint64_t ts;
+    size_t n;
+} mmoUndoRun;
+
+static void mmoUndoRunFlush(mmoKey *k, mmoUndoRun *r) {
+    if (r->n) mmoAddToCounter(k, r->first, -r->sum, r->ts);
+    if (r->n > 1) mmo.summed += r->n;
+    mmo.undone += r->n;
+    r->n = 0;
+}
+
+/* Undo en as a part of the run r if en is a counter write that changed an existing value of the target of the run (or
+ * starts a run). Return 0 if en is not such a write: the caller undoes it alone, after mmoUndoRunFlush(). */
+static int mmoUndoRunAdd(mmoKey *k, mmoUndoRun *r, mmoEntry *en) {
+    if (!mmoPlain(en) || !(en->flags & MMO_CHANGED)) return 0;
+    long long sum = 0;
+    if (r->n && (!mmoSameTarget(r->first, en->kind, en->elem) || __builtin_add_overflow(r->sum, en->delta, &sum)))
+        mmoUndoRunFlush(k, r);
+    if (r->n == 0) {
+        r->first = en;
+        r->sum = en->delta;
+    } else {
+        r->sum = sum;
+    }
+    r->ts = en->ts;
+    r->n++;
+    return 1;
+}
+
 /* Undo the entries of k from pos to the end, newest first: all of them (key level), or only those of the targets in
  * elems (kind). An entry whose target got a newer full write is removed without undo. Return the undone entries,
  * in clock order (*n), removed from the log. */
 static mmoEntry **mmoUndoTail(mmoKey *k, size_t pos, int key_level, int kind, sds *elems, int nelems, size_t *n) {
     mmoEntry **out = NULL;
-    size_t cnt = 0;
+    size_t cnt = 0, cap = 0;
+    mmoUndoRun run = {0};
     for (size_t i = k->n; i > pos; i--) {
         mmoEntry *en = mmoAt(k, i - 1);
         int match = key_level;
@@ -1764,10 +1817,18 @@ static mmoEntry **mmoUndoTail(mmoKey *k, size_t pos, int key_level, int kind, sd
             mmoEntryFree(en);
             continue;
         }
-        mmoUndo(k, en);
-        out = zrealloc(out, sizeof(mmoEntry *) * (cnt + 1));
+        if (!mmoUndoRunAdd(k, &run, en)) {
+            mmoUndoRunFlush(k, &run);
+            mmoUndo(k, en);
+        }
+        if (cnt == cap) {
+            cap = cap ? cap * 2 : 16;
+            out = zrealloc(out, sizeof(mmoEntry *) * cap);
+        }
         out[cnt++] = en;
+        replicationMMMergeYield(1);
     }
+    mmoUndoRunFlush(k, &run);
     if (cnt && (out[cnt - 1]->flags & MMO_HLLRUN)) mmoHllSetBefore(k, out[cnt - 1]->ts);
     for (size_t i = 0; i < cnt / 2; i++) {
         mmoEntry *t = out[i];
@@ -2556,6 +2617,12 @@ static size_t mmoFirstNotOlder(mmoKey *k, uint64_t ts) {
     return lo;
 }
 
+#define MMO_MERGE_RUN_MAX 1024
+
+static int mmoEntryPtrCmp(const void *a, const void *b) {
+    return mmoEntryCmp(*(mmoEntry *const *)a, *(mmoEntry *const *)b);
+}
+
 /* A full sync merge (spec 005) merges the base values of the keys, and then applies the union of the partial writes
  * of both sides in clock order (spec 017). The GC floor of a side (mmo.gc_floor) is the highest GC cutoff of the side:
  * the side got all writes that are older, so its values hold each such write that is not in its logs.
@@ -2578,19 +2645,42 @@ static void mmoMergeKeep(const char *mk, size_t len, mmoEntry **e, size_t n) {
         k = mmoKeyNew(mmoComposedDb(mk, len), mk + sizeof(uint64_t), len - sizeof(uint64_t));
         dictAdd(mmo.merge, key, k);
     }
-    for (size_t i = 0; i < n; i++) {
-        size_t pos = mmoUpper(k, e[i]->ts, e[i]->tb);
-        if (pos > 0 && mmoEntryCmp(mmoAt(k, pos - 1), e[i]) == 0) {
-            if (mmoWriteCmp(e[i], mmoAt(k, pos - 1)) > 0) {
-                mmoFreeAt(k, pos - 1);
-                mmoInsertAt(k, pos - 1, e[i]);
-            } else {
-                mmoEntryFree(e[i]);
-            }
-            continue;
+    if (n == 0) return;
+    for (size_t i = 1; i < n; i++) {
+        if (mmoEntryCmp(e[i - 1], e[i]) > 0) {
+            qsort(e, n, sizeof(*e), mmoEntryPtrCmp);
+            break;
         }
-        mmoInsertAt(k, pos, e[i]);
     }
+    size_t on = k->n, i = 0, j = 0;
+    mmoEntry **old = mmoKeyArray(k);
+    mmoKeyEmpty(k, 0);
+    while (i < on || j < n) {
+        mmoEntry *pick;
+        int c = i == on ? 1 : (j == n ? -1 : mmoEntryCmp(old[i], e[j]));
+        if (c < 0) {
+            pick = old[i++];
+        } else if (c > 0) {
+            pick = e[j++];
+        } else if (mmoWriteCmp(e[j], old[i]) > 0) {
+            mmoEntryFree(old[i++]);
+            pick = e[j++];
+        } else {
+            mmoEntryFree(e[j++]);
+            pick = old[i++];
+        }
+        if (k->n && mmoEntryCmp(mmoAt(k, k->n - 1), pick) == 0) {
+            if (mmoWriteCmp(pick, mmoAt(k, k->n - 1)) > 0) {
+                mmoFreeAt(k, k->n - 1);
+            } else {
+                mmoEntryFree(pick);
+                continue;
+            }
+        }
+        mmoInsertAt(k, k->n, pick);
+        replicationMMMergeYield(1);
+    }
+    zfree(old);
 }
 
 /* A full sync merge starts: undo the entries of all keys that are not older than the GC floor, so each value is its base
@@ -2599,7 +2689,7 @@ void mmOpsMergeBegin(void) {
     mmOpsMergeEnd(0);
     mmo.merge_floor = mmo.gc_floor;
     if (mmo.keys == NULL || dictSize(mmo.keys) == 0) return;
-    dictIterator *di = dictGetIterator(mmo.keys);
+    dictIterator *di = dictGetSafeIterator(mmo.keys);
     dictEntry *de;
     while ((de = dictNext(di)) != NULL) {
         mmoKey *k = dictGetVal(de);
@@ -2626,6 +2716,17 @@ static robj *mmoLoadDump(sds dump, robj *key, int dbid) {
     return error ? NULL : o;
 }
 
+/* Return a string value with one reference and a raw encoding that the caller can change in place: v itself, or a
+ * copy of it (v goes). */
+static robj *mmoOwnRawString(robj *v) {
+    if (v->encoding == OBJ_ENCODING_RAW && v->refcount == 1) return v;
+    robj *dec = getDecodedObject(v);
+    robj *raw = createRawStringObject(objectGetVal(dec), sdslen(objectGetVal(dec)));
+    decrRefCount(dec);
+    decrRefCount(v);
+    return raw;
+}
+
 /* Undo one peer entry on a loaded value that is not in the database. Return the new value (NULL: no key). */
 static robj *mmoUndoOnValue(robj *v, long long *expire, mmoEntry *en, robj *key, int dbid) {
     if (mmoUndoesValue(en) && v) {
@@ -2639,23 +2740,20 @@ static robj *mmoUndoOnValue(robj *v, long long *expire, mmoEntry *en, robj *key,
                 v = createStringObjectFromLongLongForValue(cur - en->delta);
             }
         } else if (en->kind == MMO_STRING && v->type == OBJ_STRING) {
-            robj *dec = getDecodedObject(v);
-            sds s = sdsdup(objectGetVal(dec));
-            decrRefCount(dec);
             if (en->flags & MMO_FULL) {
-                sdsfree(s);
-                s = sdsdup(en->bytes);
+                decrRefCount(v);
+                v = mmoStringValue(en->bytes);
             } else {
+                v = mmoOwnRawString(v);
+                sds s = objectGetVal(v);
                 uint64_t old_len = mmoOldLen(en);
                 if (sdslen(s) > old_len)
                     sdssubstr(s, 0, old_len);
                 else if (sdslen(s) < old_len)
                     s = sdsgrowzero(s, old_len);
                 if (sdslen(en->bytes)) memcpy(s + mmoOff(en), en->bytes, sdslen(en->bytes));
+                objectSetVal(v, s);
             }
-            decrRefCount(v);
-            v = mmoStringValue(s);
-            sdsfree(s);
             if (en->cmd == MMO_CMD_INCREX) *expire = mmoExpire(en);
         } else if (en->kind == MMO_HASH && v->type == OBJ_HASH) {
             long long cur;
@@ -2702,9 +2800,32 @@ static robj *mmoUndoOnValue(robj *v, long long *expire, mmoEntry *en, robj *key,
     return v;
 }
 
+/* Undo on a loaded value v the counter writes e[lo..hi) (newest is e[hi - 1]) of one target that each changed an existing
+ * value: subtract the sum of their deltas once. Return 0 (v not changed) if the target is not an integer or the sum
+ * overflows: the caller then undoes them one by one. */
+static int mmoUndoDeltasOnValue(robj **v, mmoEntry **e, size_t lo, size_t hi) {
+    mmoEntry *a = e[hi - 1];
+    long long sum = 0, cur, nv;
+    for (size_t i = lo; i < hi; i++)
+        if (__builtin_add_overflow(sum, e[i]->delta, &sum)) return 0;
+    if (a->kind == MMO_STRING) {
+        if ((*v)->type != OBJ_STRING || getLongLongFromObject(*v, &cur) != C_OK || __builtin_sub_overflow(cur, sum, &nv)) return 0;
+        decrRefCount(*v);
+        *v = createStringObjectFromLongLongForValue(nv);
+        return 1;
+    }
+    if ((*v)->type != OBJ_HASH || !mmoCounterValue(*v, a, &cur) || __builtin_sub_overflow(cur, sum, &nv)) return 0;
+    bool expired = false;
+    sds s = sdsfromlonglong(nv);
+    hashTypeSet(*v, a->elem, s, EXPIRY_NONE, HASH_SET_KEEP_EXPIRY, &expired);
+    sdsfree(s);
+    return 1;
+}
+
 /* A key of the peer RDB of a merge, with its peer log (state): undo the peer entries that are not older than floor on
  * the loaded value (*valp, NULL if the key did not exist before them) and keep them for mmOpsMergeEnd(). The older
- * entries stay in the value. Return C_ERR if the log is not valid. */
+ * entries stay in the value. A run of counter writes of one target (at most MMO_MERGE_RUN_MAX) is undone as one sum.
+ * Return C_ERR if the log is not valid. */
 int mmOpsMergePeerKey(int dbid, const char *name, size_t len, robj **valp, long long *expire, const char *state, size_t state_len, uint64_t floor) {
     size_t n;
     mmoEntry **e = mmoDecodeEntries(state, state_len, &n, 1);
@@ -2712,13 +2833,70 @@ int mmOpsMergePeerKey(int dbid, const char *name, size_t len, robj **valp, long 
     size_t first = 0;
     while (first < n && e[first]->ts < floor) mmoEntryFree(e[first++]);
     robj *key = createStringObject(name, len);
-    for (size_t i = n; i > first; i--) *valp = mmoUndoOnValue(*valp, expire, e[i - 1], key, dbid);
+    for (size_t i = n; i > first;) {
+        size_t lo = i;
+        while (lo > first && i - lo < MMO_MERGE_RUN_MAX && mmoPlain(e[lo - 1]) && (e[lo - 1]->flags & MMO_CHANGED) &&
+               mmoSameTarget(e[i - 1], e[lo - 1]->kind, e[lo - 1]->elem))
+            lo--;
+        if (i - lo >= 2 && *valp && mmoUndoDeltasOnValue(valp, e, lo, i)) {
+            mmo.summed += i - lo;
+            replicationMMMergeYield(i - lo);
+            i = lo;
+            continue;
+        }
+        *valp = mmoUndoOnValue(*valp, expire, e[i - 1], key, dbid);
+        replicationMMMergeYield(1);
+        i--;
+    }
     decrRefCount(key);
     sds mk = mmoComposeKey(dbid, name, len);
     mmoMergeKeep(mk, sdslen(mk), e + first, n - first);
     sdsfree(mk);
     zfree(e);
     return C_OK;
+}
+
+/* The number of kept entries from e[i] (mmOpsMergeEnd()) that are counter writes of one target and apply as one sum:
+ * the target exists with an integer value, no TTL of the key ends before their clocks, and no partial sum overflows.
+ * Each one then gets the undo record that mmoRun() gives it (an existing value that changed by its delta). Return 0
+ * if fewer than two entries qualify: they apply one by one. A run has at most MMO_MERGE_RUN_MAX entries, so the merge
+ * processes events between two runs (replicationMMMergeYield()). */
+static size_t mmoMergeCounterRun(mmoKey *k, mmoEntry **e, size_t i, size_t n, uint64_t floor, long long *sum) {
+    mmoEntry *a = e[i];
+    if (!a->additive || a->ts < floor) return 0;
+    serverDb *db = createDatabaseIfNeeded(k->dbid);
+    robj *o = dbFind(db, objectGetVal(k->key));
+    if (o == NULL || o->type != (a->kind == MMO_STRING ? OBJ_STRING : OBJ_HASH)) return 0;
+    long long v;
+    if (a->kind == MMO_STRING) {
+        if (getLongLongFromObject(o, &v) != C_OK) return 0;
+    } else {
+        unsigned char *vstr = NULL;
+        unsigned int vlen = 0;
+        long long vll = 0, expiry = EXPIRY_NONE;
+        if (hashTypeGetValue(o, a->elem, &vstr, &vlen, &vll, &expiry) != C_OK || expiry != EXPIRY_NONE) return 0;
+        if (vstr == NULL)
+            v = vll;
+        else if (!string2ll((char *)vstr, vlen, &v))
+            return 0;
+    }
+    long long when = getExpire(db, k->key);
+    size_t j = i;
+    long long acc = 0;
+    while (j < n && j - i < MMO_MERGE_RUN_MAX) {
+        mmoEntry *x = e[j];
+        long long nv, nacc;
+        if (!x->additive || x->ts < floor || !mmoSameTarget(a, x->kind, x->elem) || !mmoFresh(k, x) ||
+            (when != -1 && when < (long long)(x->ts / 1000)) || __builtin_add_overflow(v, x->delta, &nv) ||
+            __builtin_add_overflow(acc, x->delta, &nacc))
+            break;
+        v = nv;
+        acc = nacc;
+        j++;
+    }
+    if (j - i < 2) return 0;
+    *sum = acc;
+    return j - i;
 }
 
 /* After the merge of the values, or after a merge that failed (floor 0): apply the kept entries of each key that are not
@@ -2740,6 +2918,23 @@ unsigned long mmOpsMergeEnd(uint64_t floor) {
         mmoKeyEmpty(m, 0);
         for (size_t i = 0; i < mn; i++) {
             mmoEntry *en = me[i];
+            long long sum;
+            size_t run = mmoMergeCounterRun(k, me, i, mn, floor, &sum);
+            if (run) {
+                mmoAddToCounter(k, en, sum, me[i + run - 1]->ts);
+                for (size_t r = i; r < i + run; r++) {
+                    mmoEntry *x = me[r];
+                    if (!(x->flags & MMO_LOCAL_KEPT)) changes++;
+                    mmoEntryClearUndo(x);
+                    x->flags = MMO_EXISTED | MMO_DELTA | MMO_CHANGED;
+                    mmoInsertSorted(k, x);
+                    replicationMMMergeYield(1);
+                }
+                applied += run;
+                mmo.summed += run;
+                i += run - 1;
+                continue;
+            }
             if (en->ts < floor || !mmoFresh(k, en)) {
                 mmoEntryFree(en);
                 continue;
@@ -2749,6 +2944,7 @@ unsigned long mmOpsMergeEnd(uint64_t floor) {
             mmoRun(k, en);
             mmoInsertSorted(k, en);
             applied++;
+            replicationMMMergeYield(1);
         }
         zfree(me);
         mmoKeyDropIfEmpty(k);
@@ -2946,7 +3142,8 @@ char *mmOpsInfo(char *info) {
                         "mm_ops_commuted:%llu\r\n"
                         "mm_ops_folds:%llu\r\n"
                         "mm_ops_folded:%llu\r\n"
-                        "mm_ops_gc_floor:%llu\r\n",
+                        "mm_ops_gc_floor:%llu\r\n"
+                        "mm_ops_summed:%llu\r\n",
                         mmOpsKeyCount(), mmo.entries, mmo.rewinds, mmo.undone, mmo.lost, mmo.gc_removed, mmo.commuted, mmo.folds,
-                        mmo.folded, (unsigned long long)mmo.gc_floor);
+                        mmo.folded, (unsigned long long)mmo.gc_floor, mmo.summed);
 }

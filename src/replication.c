@@ -5435,11 +5435,22 @@ void replicationMMMergeLoadEnds(void) {
     mmYieldRegionEnd();
 }
 
+/* Test only (multi-master-merge-step-delay): sleep for each 1024 steps of a merge, so a test sees a step that does not
+ * process events (replicationMMMergeYield()). */
+static void mmMergeStepDelay(unsigned long steps) {
+    static unsigned long acc = 0;
+    acc += steps;
+    if (acc < 1024) return;
+    usleep((useconds_t)server.mm_merge_step_delay * (acc / 1024));
+    acc %= 1024;
+}
+
 /* Steps of a merge (mmYieldRegionStart()), for example list elements: at most once in loading-process-events-interval-ms,
  * process the events of the clients as during a load. Clients get LOADING, INFO answers, the frames of peer links wait
  * (replicationMMHoldsInput()). server.loading is set only for the events. Not inside a command (the local commands of
  * the merge). */
 void replicationMMMergeYield(unsigned long steps) {
+    if (server.mm_merge_step_delay) mmMergeStepDelay(steps);
     if (mm_yield_depth == 0 || ProcessingEventsWhileBlocked || server.in_fork_child || server.execution_nesting) return;
     mm_merge_steps += steps;
     if (mm_merge_steps < 1024) return;
@@ -16415,7 +16426,11 @@ static void replicationMMBeforeMerge(void) {
     mmFuncMergeDiscard();
     mm_merge_changes = 0;
     mvcc_merge_peer_floor = 0;
+    server.mm_merging++;
+    mmYieldRegionStart();
     mmOpsMergeBegin();
+    mmYieldRegionEnd();
+    server.mm_merging--;
 }
 
 /* Return 1 if the replica is the node at host:port (its announced address, or the address of its connection). */
