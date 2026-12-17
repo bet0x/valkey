@@ -2426,6 +2426,7 @@ struct valkeyServer {
                                            * writing aof or rdb. (for testings). negative
                                            * value means fractions of microseconds (on average). */
     int forkless_policy;                  /* Fork vs forkless policy: FORKLESS_POLICY_REQUIRE_FORK or _PREFER_FORKLESS */
+    int mm_node_fsync_delay;              /* Delay in microseconds of the flush of mm-node.local (tests). */
     int key_load_delay;                   /* Delay in microseconds between keys while
                                            * loading aof or rdb. (for testings). negative
                                            * value means fractions of microseconds (on average). */

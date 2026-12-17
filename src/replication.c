@@ -2112,13 +2112,37 @@ void replicationMMNodeCloseInChild(void) {
     if (mm_node_fd != -1) close(mm_node_fd);
 }
 
-/* Write the origin ID of this node to mm-node.local when it changed. */
+/* fsync() of mm-node.local, after the delay of mm-node-fsync-delay (tests). */
+static int replicationMMNodeFsync(int fd) {
+    if (server.mm_node_fsync_delay > 0) debugDelay(server.mm_node_fsync_delay);
+    return fsync(fd);
+}
+
+/* Flush mm-node.local to the disk in a background thread, then close args[0], a second descriptor of the file. It is
+ * not a copy of the locked descriptor: a copy keeps the lock until it is closed, so the node could not use the dir
+ * again at once. An fsync can take seconds on a busy disk, and the node writes the file at start-up and in commands
+ * (CONFIG SET dir, a new origin ID). */
+static void replicationMMNodeSyncJob(void *args[]) {
+    int fd = (int)(intptr_t)args[0];
+    if (replicationMMNodeFsync(fd) == -1) serverLog(LL_WARNING, "Unable to flush %s to the disk: %s", MM_NODE_FILENAME, strerror(errno));
+    close(fd);
+}
+
+/* Write the origin ID of this node to mm-node.local when it changed. The flush to the disk occurs in a background
+ * thread (replicationMMNodeSyncJob()); if the file can not be opened again, it occurs here. */
 void replicationMMNodeSave(void) {
     if (mm_node_fd == -1 || server.mm_origin_id[0] == '\0' || !strcmp(mm_node_origin, server.mm_origin_id)) return;
     char buf[CONFIG_RUN_ID_SIZE + 1];
     memcpy(buf, server.mm_origin_id, CONFIG_RUN_ID_SIZE);
     buf[CONFIG_RUN_ID_SIZE] = '\n';
-    if (ftruncate(mm_node_fd, 0) == -1 || pwrite(mm_node_fd, buf, sizeof(buf), 0) != (ssize_t)sizeof(buf) || fsync(mm_node_fd) == -1) {
+    if (ftruncate(mm_node_fd, 0) == -1 || pwrite(mm_node_fd, buf, sizeof(buf), 0) != (ssize_t)sizeof(buf)) {
+        serverLog(LL_WARNING, "Unable to write the origin ID to %s: %s", MM_NODE_FILENAME, strerror(errno));
+        return;
+    }
+    int fd = open(MM_NODE_FILENAME, O_RDONLY | O_CLOEXEC);
+    if (fd != -1) {
+        bioCreateLazyFreeJob(replicationMMNodeSyncJob, 1, (void *)(intptr_t)fd);
+    } else if (replicationMMNodeFsync(mm_node_fd) == -1) {
         serverLog(LL_WARNING, "Unable to write the origin ID to %s: %s", MM_NODE_FILENAME, strerror(errno));
         return;
     }

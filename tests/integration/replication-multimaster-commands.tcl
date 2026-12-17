@@ -684,6 +684,31 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
     }
 }
 
+proc mm_log_ms {line} {
+    if {![regexp {(\d+) (\w+) (\d+) (\d+):(\d+):(\d+)\.(\d+)} $line -> d mon y h m sec ms]} {return -1}
+    return [expr {(([scan $h %d] * 60 + [scan $m %d]) * 60 + [scan $sec %d]) * 1000 + [scan $ms %d]}]
+}
+
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes enable-protected-configs yes mm-node-fsync-delay 3000000}} {
+    test {MM node flushes mm-node.local to the disk in the background, at start-up and after CONFIG SET dir} {
+        set log [srv 0 stdout]
+        set init [mm_log_ms [exec grep "Server initialized" $log]]
+        set ready [mm_log_ms [lindex [split [exec grep "Ready to accept connections" $log] "\n"] 0]]
+        assert_range [expr {$ready - $init}] 0 1500
+        set dir [lindex [r config get dir] 1]
+        assert_equal [status r mm_origin_id] [string trim [exec cat $dir/mm-node.local]]
+        set new $dir/moved
+        file mkdir $new
+        set t0 [clock milliseconds]
+        assert_equal OK [r config set dir $new]
+        assert_equal PONG [r ping]
+        assert_range [expr {[clock milliseconds] - $t0}] 0 1500
+        assert_equal [status r mm_origin_id] [string trim [exec cat $new/mm-node.local]]
+        r config set mm-node-fsync-delay 0
+        r config set dir $dir
+    }
+}
+
 start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes enable-protected-configs yes}} {
     start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes enable-protected-configs yes}} {
         set dir0 [lindex [R 0 config get dir] 1]
