@@ -1,10 +1,10 @@
 {
     "MVCCXADD": {
-        "summary": "Adds or replaces multi-master stream entries at their place by ID. Only the AOF load, an atomic slot migration and the primary link run it.",
+        "summary": "Adds or replaces multi-master stream entries at their place by ID, or makes an empty stream (ID 0-0 without fields). Only the AOF load, an atomic slot migration and the primary link run it.",
         "complexity": "O(N*M) where N is the number of entries and M the number of entries in a stream node.",
         "group": "stream",
         "since": "255.255.255",
-        "arity": -6,
+        "arity": -4,
         "function": "mvccxaddCommand",
         "doc_flags": [
             "SYSCMD"
@@ -67,6 +67,7 @@
                     {
                         "name": "data",
                         "type": "block",
+                        "optional": true,
                         "multiple": true,
                         "arguments": [
                             {

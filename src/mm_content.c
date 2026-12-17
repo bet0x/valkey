@@ -1089,7 +1089,7 @@ static int mmcPlanStreamIds(mmcPlan *p, int first, int ids_keyword) {
 static int mmcPlanMvccxadd(mmcPlan *p) {
     client *c = p->c;
     mmcKey *k = mmcPlanKey(p, c->argv[1], OBJ_STREAM, MMC_ELEM);
-    if (k == NULL) return 1;
+    if (k == NULL || streamIsMvccCreate(c->argv, c->argc)) return 1;
     for (int j = 2; j < c->argc;) {
         streamID id;
         long long n;

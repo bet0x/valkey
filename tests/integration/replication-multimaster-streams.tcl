@@ -177,6 +177,15 @@ start_server {overrides {save {}}} {
         assert_equal {1-5 3-1} [mms_ids $e]
     }
 
+    test {MM streams: the stream key of XGROUP CREATE MKSTREAM goes to the peers without the group, an older DEL keeps it} {
+        set e [mms_converge mkstream {} {$A xadd %K% 1-1 f a; $A del %K%} {$B xgroup create %K% g $ MKSTREAM}]
+        assert_equal {} $e
+        foreach n [list $A $B] {assert_equal stream [$n type mms:mkstream]}
+        assert_equal {} [$A xinfo groups mms:mkstream]
+        set e [mms_converge mkstream2 {} {$A xgroup create %K% g $ MKSTREAM} {$B xadd %K% 5-1 f b; $B del %K%}]
+        foreach n [list $A $B] {assert_equal 0 [$n exists mms:mkstream2]}
+    }
+
     test {MM streams: an old write of another type loses to newer stream writes} {
         set e [mms_converge type {$A xadd %K% 1-1 f a} {$A set %K% str} {$B xadd %K% 2-1 f m}]
         assert_equal {2-1} [mms_ids $e]
@@ -370,6 +379,25 @@ start_server {overrides {save {}}} {
         }
         assert_equal {g1} [dict get [lindex [$A xinfo groups mms:g] 0] name]
         assert_equal 1 [llength [$A xinfo groups mms:g]]
+    }
+
+    test {MM streams: XGROUP CREATE MKSTREAM makes the empty stream on the peer and the replica, the group only on the replica} {
+        set full [status $B mm_content_full_writes]
+        $A xgroup create mms:mk g $ MKSTREAM
+        wait_for_condition 50 50 {
+            [$B type mms:mk] eq {stream} && [llength [$R xinfo groups mms:mk]] == 1
+        } else {
+            fail "the stream of MKSTREAM did not get to the peer and the replica"
+        }
+        assert_equal $full [status $B mm_content_full_writes]
+        assert_equal 0 [$B xlen mms:mk]
+        assert_equal {} [$B xinfo groups mms:mk]
+        wait_for_digest_match [list $A $B $R]
+        wait_for_condition 50 50 {
+            [status $A mm_digest] eq [status $B mm_digest]
+        } else {
+            fail "mm_digest differs: A [status $A mm_digest] B [status $B mm_digest]"
+        }
     }
 
     test {MM streams: entries below the last ID stay after an AOF load} {

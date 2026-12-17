@@ -158,6 +158,7 @@ int streamInsertItem(stream *s, robj **argv, int64_t numfields, streamID *id);
 uint32_t streamMMTag(void);
 uint32_t streamMMTagOf(const char *origin);
 int streamIsGroupCommand(robj **argv, int argc);
+int streamIsMvccCreate(robj **argv, int argc);
 int streamDeleteItem(stream *s, streamID *id);
 void streamGetEdgeID(stream *s, int first, int skip_tombstones, streamID *edge_id);
 long long streamEstimateDistanceFromFirstEverEntry(stream *s, streamID *id);

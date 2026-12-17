@@ -5805,7 +5805,8 @@ static sds mvccPathHashElemName(robj *path, robj *field) {
 /* Find the elements of a write to one element of a hash, set, sorted set or stream.
  * Elements are at first, first + stride, ...; the name is at offset elem_off. count_pos is the FIELDS count, or -1.
  * ZADD with INCR is not an element write: its result depends on the old score. HGETDEL is a delete of its fields.
- * XADD and MVCCXADD with one entry write one element, the entry ID (options of XADD from an older node are skipped). */
+ * XADD and MVCCXADD with one entry write one element, the entry ID (options of XADD from an older node are skipped).
+ * MVCCXADD <key> 0-0 0 (the stream key of an MKSTREAM) writes the element 0-0. */
 static int mvccElementWriteSpec(struct serverCommand *cmd, robj **argv, int argc, int *first, int *stride, int *elem_off, int *count_pos) {
     *elem_off = 0;
     *count_pos = -1;
@@ -5834,7 +5835,7 @@ static int mvccElementWriteSpec(struct serverCommand *cmd, robj **argv, int argc
         long long n = 0;
         *first = 2;
         *stride = argc - 2;
-        return argc >= 6 && getLongLongFromObject(argv[3], &n) == C_OK && n > 0 && argc == 4 + 2 * n;
+        return streamIsMvccCreate(argv, argc) || (argc >= 6 && getLongLongFromObject(argv[3], &n) == C_OK && n > 0 && argc == 4 + 2 * n);
     }
     if (cmd->proc == xdelCommand) {
         *first = 2;
@@ -8442,10 +8443,12 @@ static robj *mvccStreamEntryValue(robj *o, sds name) {
     return v ? createObject(OBJ_STRING, v) : NULL;
 }
 
-/* MVCCXADD <key> with the entries ids[0..count) of stream src, in ID order. Return NULL if src has none of them. */
+/* MVCCXADD <key> with the entries ids[0..count) of stream src, in ID order. Return NULL if src has none of them. If src
+ * has none of them and ids has 0-0 (the element of an MKSTREAM), return MVCCXADD <key> 0-0 0: the key stays. */
 static robj **mvccStreamAddArgv(robj *keyobj, robj *src, streamID *ids, size_t count, int *out_argc) {
     qsort(ids, count, sizeof(streamID), mvccStreamIdCompare);
     size_t cap = 16, argc = 2;
+    int create = count > 0 && ids[0].ms == 0 && ids[0].seq == 0;
     robj **argv = zmalloc(sizeof(robj *) * cap);
     argv[0] = createStringObject("MVCCXADD", 8);
     argv[1] = keyobj;
@@ -8472,6 +8475,10 @@ static robj **mvccStreamAddArgv(robj *keyobj, robj *src, streamID *ids, size_t c
             }
         }
         streamIteratorStop(&si);
+    }
+    if (argc == 2 && create) {
+        argv[argc++] = createStringObject("0-0", 3);
+        argv[argc++] = createStringObjectFromLongLong(0);
     }
     if (argc == 2) {
         freeOwnedArgvVector(argv, (int)argc);

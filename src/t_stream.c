@@ -2982,6 +2982,19 @@ void streamDelConsumer(streamCG *cg, streamConsumer *consumer) {
  * Consumer groups commands
  * ----------------------------------------------------------------------- */
 
+/* Multi-master: XGROUP CREATE with MKSTREAM made the stream key. The consumer group is local to the node, but the key is
+ * not: the key goes out as MVCCXADD <key> 0-0 0, which makes an empty stream if the key does not exist. Its element
+ * clock (the ID 0-0, which no entry can have) keeps the key against an older DEL, as an entry would. Not in a replayed
+ * frame. */
+static void streamMMPropagateCreate(client *c, robj *key) {
+    if (!streamMMActive() || server.rreplay_exec_depth > 0) return;
+    robj *argv[4] = {createStringObject("MVCCXADD", 8), key, createStringObject("0-0", 3), createStringObject("0", 1)};
+    alsoPropagate(c->db->id, argv, 4, PROPAGATE_AOF | PROPAGATE_REPL, c->slot);
+    decrRefCount(argv[0]);
+    decrRefCount(argv[2]);
+    decrRefCount(argv[3]);
+}
+
 /* XGROUP CREATE <key> <groupname> <id or $> [MKSTREAM] [ENTRIESREAD entries_read]
  * XGROUP SETID <key> <groupname> <id or $> [ENTRIESREAD entries_read]
  * XGROUP DESTROY <key> <groupname>
@@ -3088,6 +3101,7 @@ void xgroupCommand(client *c) {
             o = createStreamObject();
             dbAdd(c->db, c->argv[2], &o);
             s = objectGetVal(o);
+            streamMMPropagateCreate(c, c->argv[2]);
         }
 
         streamCG *cg = streamCreateCG(s, grpname, sdslen(grpname), &id, entries_read);
@@ -4305,13 +4319,33 @@ static int streamEntryHasFields(stream *s, streamID *id, robj **argv, int64_t nu
     return same;
 }
 
+/* Return 1 for MVCCXADD <key> 0-0 0: make an empty stream if the key does not exist (MKSTREAM of another node). */
+int streamIsMvccCreate(robj **argv, int argc) {
+    long long n;
+    return argc == 4 && sdsEncodedObject(argv[2]) && !strcmp(objectGetVal(argv[2]), "0-0") &&
+           getLongLongFromObject(argv[3], &n) == C_OK && n == 0;
+}
+
 /* MVCCXADD <key> <id> <n> <field> <value> ... [<id> <n> <field> <value> ...]
  * Add or replace stream entries at their place by ID (multi-master, streamInsertItem()). Only the AOF load, an atomic
- * slot migration, the primary link and the replay path run it. */
+ * slot migration, the primary link and the replay path run it. MVCCXADD <key> 0-0 0 only makes an empty stream if the
+ * key does not exist (streamMMPropagateCreate()). */
 void mvccxaddCommand(client *c) {
     if (!(c->id == CLIENT_ID_AOF || server.rreplay_exec_depth > 0 || c->flag.primary ||
           (c->slot_migration_job && isImportSlotMigrationJob(c->slot_migration_job)))) {
         addReplyError(c, "MVCCXADD is only for the AOF load, an atomic slot migration and the primary link of a multi-master node");
+        return;
+    }
+    if (streamIsMvccCreate(c->argv, c->argc)) {
+        robj *o = lookupKeyWrite(c->db, c->argv[1]);
+        if (checkType(c, o, OBJ_STREAM)) return;
+        if (o == NULL) {
+            o = createStreamObject();
+            dbAdd(c->db, c->argv[1], &o);
+            signalModifiedKey(c, c->db, c->argv[1]);
+            server.dirty++;
+        }
+        addReply(c, shared.ok);
         return;
     }
     for (int j = 2; j < c->argc;) {
