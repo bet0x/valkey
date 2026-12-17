@@ -7413,6 +7413,24 @@ static void mvccGcFeedReplicas(void) {
 
 /* The list GC (LISTGC) or the GC of the logs of partial writes (OPSGC) did a full scan with this cutoff: the replicas
  * of this node do the same. */
+/* Remove the list states of this node (multi-master is off and the node is a primary). The replicas remove their list
+ * states too (MVCCSTATE LISTCLEAR ALL): the list IDs of this node are gone, so if multi-master is on again, this node gives
+ * its lists new base IDs, and the IDs of the replicas must not stay. */
+static void mmListClearAndFeedReplicas(void) {
+    mmListClear();
+    if (server.repl_backlog == NULL && listLength(server.replicas) == 0) return;
+    robj *argv[3] = {createStringObject("MVCCSTATE", 9), createStringObject("LISTCLEAR", 9), createStringObject("ALL", 3)};
+    if (server.execution_nesting > 0) {
+        alsoPropagate(-1, argv, 3, PROPAGATE_REPL, -1);
+    } else {
+        enterExecutionUnit(1, 0);
+        alsoPropagate(-1, argv, 3, PROPAGATE_REPL, -1);
+        exitExecutionUnit();
+        postExecutionUnitOperations();
+    }
+    for (int i = 0; i < 3; i++) decrRefCount(argv[i]);
+}
+
 static void mvccListGcFeedReplicas(uint64_t cutoff, const char *item) {
     if (server.repl_backlog == NULL && listLength(server.replicas) == 0) return;
     enterExecutionUnit(1, 0);
@@ -7797,6 +7815,9 @@ void mvccstateCommand(client *c) {
             mmListApplyBase(mk, sdslen(mk), (uint64_t)ts, objectGetVal(c->argv[j + 3]));
             if (c->id != CLIENT_ID_AOF) mvccMarkComposed(mk);
             j += 4;
+        } else if (!strcasecmp(item, "LISTCLEAR") && j + 1 < c->argc && !strcasecmp(objectGetVal(c->argv[j + 1]), "ALL")) {
+            if (!(server.active_replica && server.multi_master)) mmListClear();
+            j += 2;
         } else if (!strcasecmp(item, "LISTGC") && j + 1 < c->argc && getLongLongFromObject(c->argv[j + 1], &ts) == C_OK && ts > 0) {
             mmListGcAll((uint64_t)ts);
             j += 2;
@@ -17187,7 +17208,7 @@ void replicationMMUpdateActive(void) {
     if (server.active_replica && server.multi_master_config)
         server.mm_list_tracking = 1;
     else if (server.mm_list_tracking && server.primary_host == NULL)
-        mmListClear();
+        mmListClearAndFeedReplicas();
     if (!server.multi_master_config && server.primary_host == NULL) mmOpsClear();
     clusterNode *me = server.cluster_enabled && server.cluster ? getMyClusterNode() : NULL;
     int active = server.multi_master_config &&

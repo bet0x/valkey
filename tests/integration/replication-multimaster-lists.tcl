@@ -1380,3 +1380,43 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         assert_equal $before [status $r mm_digest]
     }
 }
+
+start_server {tags {"repl external:skip"} overrides {save {}}} {
+start_server {overrides {save {}}} {
+    set P [srv -1 client]
+    set Q [srv 0 client]
+    $P config set active-replica yes
+    $P config set multi-master yes
+    $Q replicaof [srv -1 host] [srv -1 port]
+    wait_for_condition 100 100 {
+        [status $Q master_link_status] eq {up}
+    } else {
+        fail "the replica did not connect"
+    }
+
+    test {MM lists: a plain replica keeps the list IDs of its primary when the primary has multi-master off and on again} {
+        $P rpush mml:off:0 a
+        $P rpush mml:off:2 p q r
+        wait_for_condition 100 50 {
+            [$Q lrange mml:off:0 0 -1] eq {a} && [$Q lrange mml:off:2 0 -1] eq {p q r}
+        } else {
+            fail "the list did not replicate"
+        }
+        set resyncs [status $Q mm_list_resyncs]
+        $P config set multi-master no
+        $P rpush mml:off:0 b
+        $P rpush mml:off:1 x y
+        $P config set multi-master yes
+        $P rpush mml:off:0 c
+        $P lpop mml:off:0
+        $P lpop mml:off:1
+        $P lrem mml:off:2 1 q
+        wait_for_condition 100 50 {
+            [$Q lrange mml:off:0 0 -1] eq {b c} && [$Q lrange mml:off:1 0 -1] eq {y} && [$Q lrange mml:off:2 0 -1] eq {p r}
+        } else {
+            fail "the lists differ: [$Q lrange mml:off:0 0 -1] [$Q lrange mml:off:1 0 -1] [$Q lrange mml:off:2 0 -1]"
+        }
+        assert_equal $resyncs [status $Q mm_list_resyncs]
+        assert_equal 0 [status $P mm_list_resyncs]
+    }
+}}

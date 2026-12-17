@@ -414,6 +414,11 @@ valkey-cli -p 6379 CONFIG SET multi-master-no-forward no
     in the same way. INFO multimaster: `mm_expire_sent`, `mm_expire_skipped` (no frame), `mm_expire_received`,
     `mm_expire_split` (an expire that kept newer writes). A node of an older version closes the link on `MMEXPIRED`:
     upgrade all nodes of a mesh together.
+23. A plain replica of a multi-master node keeps the list IDs of its primary. If multi-master goes off on the primary,
+    the primary removes its list IDs and sends `MVCCSTATE LISTCLEAR ALL` to its replicas, which remove theirs too. If
+    multi-master is on again, the replicas take the new list IDs from the writes of the primary. A replica of an older
+    version answers an error to this item (it logs the error and goes on with `propagation-error-behavior ignore`, the
+    default): upgrade the replicas with their primary.
 
 ## 10) Multi-master between clusters (cluster mode)
 
