@@ -1064,6 +1064,24 @@ robj *tryObjectEncoding(robj *o) {
     return tryObjectEncodingEx(o, 1);
 }
 
+/* Replace each argument after the command name that tryObjectEncoding() can encode as an integer with a copy that
+ * has one reference. The caller owns one reference of each argument, and other owners keep the argument:
+ * tryObjectEncoding() does not change an argument with more than one reference. A command that runs on these
+ * arguments then keeps a value with the same encoding as the value of the same command of a client. Other arguments
+ * are not copied: a short argument from a replication or peer link, or from a log of partial writes, is already
+ * embedded, and a large one has no free space to trim. */
+void ownEncodableStringArgs(robj **argv, int argc) {
+    for (int i = 1; i < argc; i++) {
+        robj *o = argv[i];
+        long value;
+        if (objectGetType(o) != OBJ_STRING || !sdsEncodedObject(o)) continue;
+        sds s = objectGetVal(o);
+        if (sdslen(s) > 20 || !string2l(s, sdslen(s), &value)) continue;
+        argv[i] = createStringObject(s, sdslen(s));
+        decrRefCount(o);
+    }
+}
+
 /* Get a decoded version of an encoded object (returned as a new object).
  * If the object is already raw-encoded just increment the ref count. */
 robj *getDecodedObject(robj *o) {

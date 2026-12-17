@@ -544,6 +544,42 @@ start_server {overrides {save {}}} {
         assert_morethan [$nodeB pttl d:st] 0
     }
 
+    # A script on the origin keeps the cached argument (embstr), as on an upstream primary. The peer gets the command
+    # as a replica of an upstream primary gets it.
+    test {MM command: a replayed string value has the encoding of the value on the origin} {
+        set keys {c:enc:set c:enc:setex c:enc:psetex c:enc:setnx c:enc:getset c:enc:setget c:enc:m1 c:enc:m2 c:enc:mnx1 c:enc:mnx2 c:enc:short c:enc:append c:enc:multi c:enc:lua c:enc:float}
+        foreach k $keys { $nodeA del $k }
+        $nodeA set c:enc:set 12345
+        $nodeA setex c:enc:setex 100 777
+        $nodeA psetex c:enc:psetex 100000 -88
+        $nodeA setnx c:enc:setnx 4
+        $nodeA set c:enc:getset x
+        $nodeA getset c:enc:getset 99
+        $nodeA set c:enc:setget 5 GET
+        $nodeA mset c:enc:m1 42 c:enc:m2 abc
+        $nodeA msetnx c:enc:mnx1 7 c:enc:mnx2 8
+        $nodeA set c:enc:short "a short value"
+        $nodeA append c:enc:append 555
+        $nodeA multi
+        $nodeA set c:enc:multi 31
+        $nodeA exec
+        $nodeA eval {redis.call('set', KEYS[1], '64')} 1 c:enc:lua
+        $nodeA set c:enc:float 1.5
+        wait_for_condition 50 50 {
+            [$nodeB get c:enc:float] eq {1.5}
+        } else {
+            fail "the writes did not replicate"
+        }
+        set gotA {}
+        set gotB {}
+        foreach k $keys {
+            lappend gotA [$nodeA object encoding $k]
+            lappend gotB [$nodeB object encoding $k]
+        }
+        assert_equal {int int int int int int int embstr int int embstr int int embstr embstr} $gotA
+        assert_equal {int int int int int int int embstr int int embstr int int int embstr} $gotB
+    }
+
     test {MM command: the two nodes have the same data} {
         wait_for_digest_match [list $nodeA $nodeB]
     }

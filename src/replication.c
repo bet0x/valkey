@@ -15335,6 +15335,7 @@ static int rreplayApplyPayloadLWW(client *c, struct serverCommand *payload_cmd, 
     } else {
         selectDb(exec_client, c->db->id);
     }
+    ownEncodableStringArgs(exec_payload_argv, exec_payload_argc);
     exec_client->argc = exec_payload_argc;
     exec_client->argv = exec_payload_argv;
     exec_client->argv_len = exec_payload_argc;

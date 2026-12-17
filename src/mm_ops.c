@@ -1011,7 +1011,8 @@ static void mmoEnd(mmoCtx *ctx) {
     server.cmd_time_snapshot = ctx->snapshot;
 }
 
-/* Run a command on a fake client with no propagation. Return 1 if it changed the data set. argv is not owned. */
+/* Run a command on a fake client with no propagation. Return 1 if it changed the data set. argv is not owned: an
+ * argument that the command can encode is copied (ownEncodableStringArgs()). */
 static int mmoCall(int dbid, robj **argv, int argc) {
     struct serverCommand *cmd = lookupCommand(argv, argc);
     if (cmd == NULL) return 0;
@@ -1026,6 +1027,7 @@ static int mmoCall(int dbid, robj **argv, int argc) {
         c->argv[i] = argv[i];
         incrRefCount(argv[i]);
     }
+    ownEncodableStringArgs(c->argv, argc);
     c->argc = argc;
     c->argv_len = argc;
     c->cmd = c->lastcmd = c->realcmd = cmd;

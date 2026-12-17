@@ -297,6 +297,27 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         assert_equal 10 [r get o:del:0]
     }
 
+    test {MM ops: a partial write that makes the key again in a rewind gives the value the encoding of a client write} {
+        mmo_apply $peer o:enc1 {{100 SET KEY base} {300 OP APPEND 678} {200 DEL KEY}}
+        assert_equal 678 [r get o:enc1]
+        assert_equal int [r object encoding o:enc1]
+        mmo_apply $peer o:enc2 {{100 SET KEY base} {300 OP APPEND -45} {400 OP INCRBY 5} {200 DEL KEY}}
+        assert_equal -40 [r get o:enc2]
+        assert_equal int [r object encoding o:enc2]
+    }
+
+    test {MM ops: a partial write of the log from the RDB that makes the key again in a rewind gives the value the encoding of a client write} {
+        mmo_apply $peer o:enc3 {{100 SET KEY base} {300 OP APPEND ab}}
+        mmo_apply $peer o:enc4 {{100 SET KEY base} {300 OP APPEND 9012}}
+        r debug reload
+        mmo_apply $peer o:enc3 {{200 DEL KEY}}
+        mmo_apply $peer o:enc4 {{200 DEL KEY}}
+        assert_equal ab [r get o:enc3]
+        assert_equal embstr [r object encoding o:enc3]
+        assert_equal 9012 [r get o:enc4]
+        assert_equal int [r object encoding o:enc4]
+    }
+
     test {MM ops: partial writes with the same clock from two origins are in origin order} {
         mmo_converge $peer o:tie {{100 SET KEY _}} [list "200 @$::mmo_origin2 OP APPEND b" "200 @$::mmo_origin OP APPEND a"]
         assert_equal _ab [r get o:tie:0]
