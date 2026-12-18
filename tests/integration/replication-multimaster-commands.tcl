@@ -969,5 +969,13 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         assert_equal [list c $far] [list [$X get q:kt5:0] [$X pexpiretime q:kt5:0]]
     }
 
+    test {MM conditional writes: XSETID of peers gives the same last ID and key clock in each order} {
+        mmq_converge $X $Y q:xs {{100 XADD KEY 1-1 f a}} {{200 XSETID KEY 50-0} {210 XSETID KEY 40-0} {205 XADD KEY 45-1 f b}}
+        assert_equal 50-0 [dict get [$X xinfo stream q:xs:0] last-generated-id]
+        mmq_converge $X $Y q:xs2 {{100 XADD KEY 1-1 f a}} {{150 DEL KEY} {200 MULTI 2 9 199 4 MVCCXADD KEY 0-0 0 9 200 3 XSETID KEY 50-0}}
+        assert_equal [list stream 0 50-0] [list [$X type q:xs2:0] [$X xlen q:xs2:0] [dict get [$X xinfo stream q:xs2:0] last-generated-id]]
+        mmq_converge $X $Y q:xs3 {{100 XADD KEY 1-1 f a} {300 DEL KEY}} {{200 XSETID KEY 50-0} {400 XADD KEY 2-1 f b}}
+        assert_equal 2-1 [dict get [$X xinfo stream q:xs3:0] last-generated-id]
+    }
 }
 }

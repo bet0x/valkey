@@ -15691,17 +15691,27 @@ static int rreplayPayloadIsValid(struct serverCommand *payload_cmd, robj **paylo
 }
 
 /* XSETID of a peer: applied, as XSETID <key> <id>, only if it raises the last ID of the local stream. Thus the last ID
- * is the highest of the nodes. The other XSETID options are local stream metadata. */
-static robj **mvccBuildStreamSetIdPayload(robj **argv, int argc, int dbid, int *out_argc) {
+ * is the highest of the nodes. The other XSETID options are local stream metadata.
+ * An XSETID that is older than the last write of the full key (the reset clock) is lost, as an older element write.
+ * An XSETID that does not raise the last ID still gives its clock to the key (*stamp is 1), as on the origin. */
+static robj **mvccBuildStreamSetIdPayload(robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break, int *stamp, int *out_argc) {
+    *stamp = 0;
     if (argc < 3) return NULL;
     robj *o = dbFind(createDatabaseIfNeeded(dbid), objectGetVal(argv[1]));
     if (o == NULL || o->type != OBJ_STREAM) return NULL;
+    mvccKeyElems *e = mvccGetKeyElems(dbid, argv[1], 0);
+    mvccClock reset = e ? e->reset : (mvccClock){mvccGetKeyClock(dbid, argv[1]), mvccGetKeyTieBreak(dbid, argv[1])};
+    if (ts > 0 && !mvccClockIsNewer(ts, tie_break, &reset)) return NULL;
     robj *dec = getDecodedObject(argv[2]);
     streamID id;
     int ok = streamGenericParseIDOrReply(NULL, dec, &id, 0, 1, NULL) == C_OK;
     decrRefCount(dec);
     stream *st = objectGetVal(o);
-    if (!ok || streamCompareID(&id, &st->last_id) <= 0 || streamCompareID(&id, &st->max_deleted_entry_id) < 0) return NULL;
+    if (!ok) return NULL;
+    if (streamCompareID(&id, &st->last_id) <= 0) {
+        *stamp = 1;
+        return NULL;
+    }
     robj **out = mvccArgv(3, "XSETID", argv[1]);
     out[2] = createObject(OBJ_STRING, createStreamIDString(&id));
     *out_argc = 3;
@@ -16094,7 +16104,12 @@ static int rreplayApplyPayloadLWW(client *c, struct serverCommand *payload_cmd, 
         exec_payload_argv = mvccBuildFreshElementPayload(&payload_cmd, payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break, &exec_payload_argc);
         if (exec_payload_argv == NULL) return RREPLAY_APPLY_RELAY;
     } else if (payload_cmd->proc == xsetidCommand && dbid >= 0) {
-        exec_payload_argv = mvccBuildStreamSetIdPayload(payload_argv, payload_argc, (int)dbid, &exec_payload_argc);
+        int stamp = 0;
+        exec_payload_argv = mvccBuildStreamSetIdPayload(payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break, &stamp, &exec_payload_argc);
+        if (exec_payload_argv == NULL && stamp) {
+            mvccStampCommandKeys(payload_cmd, payload_argv, payload_argc, dbid, mvcc_ts, replay_tie_break);
+            return RREPLAY_APPLY_RELAY;
+        }
         if (exec_payload_argv == NULL) return RREPLAY_APPLY_STALE;
     } else if ((payload_cmd->proc == msetCommand || payload_cmd->proc == msetexCommand) && mvcc_ts > 0 && dbid >= 0) {
         int ttl_applied = mvccApplyStaleStringTTL(c, payload_cmd, payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break);

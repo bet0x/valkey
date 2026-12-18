@@ -2982,11 +2982,11 @@ void streamDelConsumer(streamCG *cg, streamConsumer *consumer) {
  * Consumer groups commands
  * ----------------------------------------------------------------------- */
 
-/* Multi-master: XGROUP CREATE made a consumer group (with MKSTREAM also the stream key). The consumer group is local to
- * the node, but the key is not: the key goes out as MVCCXADD <key> 0-0 0, which makes an empty stream if the key does
- * not exist. Its element clock (the ID 0-0, which no entry can have) keeps the key against an older DEL, as an entry
- * would, so a group that is newer than such a DEL keeps its stream (mvccApplyOldKeyDelete()). Not in a replayed
- * frame. */
+/* Multi-master: XGROUP CREATE made a consumer group (with MKSTREAM also the stream key), or XSETID set the last ID. The
+ * consumer group is local to the node, but the key is not: the key goes out as MVCCXADD <key> 0-0 0, which makes an
+ * empty stream if the key does not exist. Its element clock (the ID 0-0, which no entry can have) keeps the key against
+ * an older DEL, as an entry would, so a group or a last ID that is newer than such a DEL keeps its stream
+ * (mvccApplyOldKeyDelete()). Not in a replayed frame. */
 static void streamMMPropagateCreate(client *c, robj *key) {
     if (!streamMMActive() || server.rreplay_exec_depth > 0) return;
     robj *argv[4] = {createStringObject("MVCCXADD", 8), key, createStringObject("0-0", 3), createStringObject("0", 1)};
@@ -3164,6 +3164,15 @@ void xgroupCommand(client *c) {
     }
 }
 
+/* Multi-master: the last ID of a stream is the highest last ID of all nodes (a peer applies XSETID only if it raises the
+ * last ID), so XSETID of a client cannot make it lower. Reply with an error and return 1 if id is lower than the last ID.
+ * Not for the AOF and a primary link: they apply the writes of this node or of its primary as they are. */
+static int streamMMSetIdLowers(client *c, stream *s, streamID *id) {
+    if (!streamMMActive() || mustObeyClient(c) || streamCompareID(id, &s->last_id) >= 0) return 0;
+    addReplyError(c, "The ID specified in XSETID is smaller than the last ID of the stream (multi-master)");
+    return 1;
+}
+
 /* XSETID <stream> <id> [ENTRIESADDED entries_added] [MAXDELETEDID max_deleted_entry_id]
  *
  * Set the internal "last ID", "added entries" and "maximal deleted entry ID"
@@ -3228,11 +3237,13 @@ void xsetidCommand(client *c) {
         }
     }
 
+    if (streamMMSetIdLowers(c, s, &id)) return;
     s->last_id = id;
     if (entries_added != -1) s->entries_added = entries_added;
     if (!streamIDEqZero(&max_xdel_id)) s->max_deleted_entry_id = max_xdel_id;
     signalModifiedKey(c, c->db, c->argv[1]);
     server.dirty++;
+    streamMMPropagateCreate(c, c->argv[1]);
     notifyKeyspaceEvent(NOTIFY_STREAM, "xsetid", c->argv[1], c->db->id);
     addReply(c, shared.ok);
 }

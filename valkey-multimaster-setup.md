@@ -348,7 +348,7 @@ valkey-cli -p 6379 CONFIG SET multi-master-no-forward no
    - Each stream entry is an element with a clock. An automatic ID (`XADD key *` or `ms-*`) of a node has the stream tag of the node in the low 32 bits of the sequence number (`mm_stream_tag` in INFO multimaster), so two nodes never make the same ID. An entry of another node with a lower ID goes into its place by ID (`mm_stream_inserts`).
    - A trim (`XADD` with `MAXLEN` or `MINID`, and `XTRIM`) and `XDEL` go to the peers as `XDEL` of the IDs that they removed. A trim on one node does not remove entries that it did not see.
    - The consumer groups (`XGROUP`, `XREADGROUP`, `XACK`, `XCLAIM`, `XAUTOCLAIM`) stay on the node and its plain replicas. Each node has its own groups. A group whose last delivered ID is above an entry that comes later from another node gets that entry again (at-least-once delivery): its last delivered ID moves back to before the entry.
-   - `XSETID` from a peer is applied only if it moves the last ID up. A `DEL` of a stream that is older than an entry of another node keeps that entry. It also keeps the consumer groups that the node made after the `DEL` (each `XGROUP CREATE` keeps a clock, `mm_stream_group_clocks` in INFO multimaster), and removes the older groups. `XGROUP CREATE` also sends the stream key to the peers (an empty stream if the key does not exist), so the key of a newer group stays on all nodes.
+   - `XSETID` from a peer is applied only if it moves the last ID up, and a client `XSETID` cannot make the last ID lower (see note 24). A `DEL` of a stream that is older than an entry of another node keeps that entry. It also keeps the consumer groups that the node made after the `DEL` (each `XGROUP CREATE` keeps a clock, `mm_stream_group_clocks` in INFO multimaster), and removes the older groups. `XGROUP CREATE` also sends the stream key to the peers (an empty stream if the key does not exist), so the key of a newer group stays on all nodes.
    - Two nodes with the same stream tag (the first 8 hex characters of their origin IDs) are logged, and `mm_stream_tag_conflicts` counts them. Set another `multi-master-origin-id` on one of them.
    - A node of an older version sends trims as `XTRIM` or as `XADD` with `MAXLEN`. The node that gets such a frame applies it and sends the full value of the stream (`mvcc_sequence_repairs`). Upgrade all nodes.
 12. Partial writes: INCR, INCRBY, DECR, DECRBY, INCRBYFLOAT, INCREX, APPEND, SETRANGE, SETBIT, BITFIELD, PFADD, PFMERGE, HINCRBY, HINCRBYFLOAT, ZINCRBY and ZADD INCR go to the peers as the operation (`MMOP <key> <ts> <origin> <command> <args>`), not as their result. Each node applies all operations of a key (or of a hash field, a sorted set member) in the order of their clocks, so no update is lost and all nodes get the same value: concurrent INCR on two nodes give the full total, concurrent APPEND keep all parts. A full write (SET, DEL, HSET of the field, an expire) replaces the operations that are older than it; the operations that are newer than it are applied on its value.
@@ -431,6 +431,14 @@ valkey-cli -p 6379 CONFIG SET multi-master-no-forward no
     - `HSETEX` with `KEEPTTL` goes to the peers as `HSETEX` of each field with the TTL that the field has after the
       command (`PXAT`, or no TTL). The value and the TTL of a hash field have one clock, and another node can have
       another TTL for the field.
+    - `XSETID` cannot make the last ID of a stream lower on a multi-master node: the error is "The ID specified in
+      XSETID is smaller than the last ID of the stream (multi-master)". The last ID of a stream is the highest last ID
+      of the nodes. The AOF and a primary link apply `XSETID` as upstream. `XSETID` also sends the stream key
+      (`MVCCXADD <key> 0-0 0`, as `XGROUP CREATE`), so a `DEL` that is older than the `XSETID` keeps the stream (empty
+      if it has no newer entry) with its last ID on all nodes. A peer gives the clock of an `XSETID` to the key also
+      when the `XSETID` does not move the last ID up, so the nodes have the same `mm_digest`.
+    - Known limit: a `DEL` that is older than newer entries is applied in place, and the stream keeps its last ID. A
+      node that got the `DEL` before these entries has the last ID of the newer entries only. The entries are the same.
     - A node of an older version applies the conditions again and can keep another value: upgrade all nodes of a mesh
       together.
 

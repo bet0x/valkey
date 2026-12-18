@@ -304,6 +304,21 @@ start_server {overrides {save {}}} {
         assert_match {*-*} [$B xadd mms:setid * f v]
     }
 
+    test {MM streams: XSETID goes out with the element 0-0 of the key, and a client cannot make the last ID lower} {
+        $A del mms:sid
+        $A xadd mms:sid 5-1 f a
+        set frames [mms_frames $A -2 {$A xsetid mms:sid 9-0}]
+        assert_equal 1 [llength $frames]
+        assert_match {rreplay * 9 * * MULTI 2 9 * 4 MVCCXADD mms:sid 0-0 0 9 * 3 xsetid mms:sid 9-0} [lindex $frames 0]
+        assert_error {*smaller than the last ID of the stream*} {$A xsetid mms:sid 7-0}
+        assert_equal 9-0 [dict get [$A xinfo stream mms:sid] last-generated-id]
+        assert_equal OK [$A xsetid mms:sid 9-0]
+        $A config set multi-master no
+        assert_equal OK [$A xsetid mms:sid 7-0]
+        $A config set multi-master yes
+        assert_equal 7-0 [dict get [$A xinfo stream mms:sid] last-generated-id]
+    }
+
     test {MM streams: consumer group commands do not go to the peers, XGROUP CREATE sends only the element 0-0 of the key} {
         $A del mms:grp
         $A xadd mms:grp 1-1 f a
@@ -546,10 +561,16 @@ start_server {overrides {save {}}} {
         $cb close
         wait_for_digest_match [list $A $B]
         assert_morethan [status $A mm_stream_inserts] 0
+        $A xadd mms:sidaof 5-1 f a
+        $A xsetid mms:sidaof 9-0
+        $A config set multi-master no
+        assert_equal OK [$A xsetid mms:sidaof 6-0]
+        $A config set multi-master yes
         set digest [$A debug digest]
         $A debug loadaof
         assert_equal $digest [$A debug digest]
         assert_equal 1000 [$A xlen mms:aof]
+        assert_equal 6-0 [dict get [$A xinfo stream mms:sidaof] last-generated-id]
         $A config set appendonly no
     }
 
