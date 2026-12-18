@@ -47,6 +47,25 @@ proc mmo_apply {peer key frames} {
     }
 }
 
+# As mmo_apply, with the frames in a pipeline on a new peer link.
+proc mmo_apply_fast {key frames} {
+    set rd [valkey_deferring_client]
+    $rd select 9
+    $rd read
+    $rd replconf capa rreplay-peer
+    $rd read
+    set n 0
+    foreach f $frames {
+        set fr [mmo_frame $key $f]
+        $rd rreplay [lindex $fr 0] 9 [incr ::mmo_rid] [lindex $fr 1] {*}[lrange $fr 2 end]
+        if {[incr n] % 1000 == 0} {
+            for {set i 0} {$i < 1000} {incr i} { $rd read }
+        }
+    }
+    for {set i 0} {$i < $n % 1000} {incr i} { $rd read }
+    $rd close
+}
+
 # Apply base, then each order of frames to the key name:N. Return the state of name:0. Fail if a key differs.
 proc mmo_converge {peer name base frames} {
     set i 0
@@ -546,7 +565,7 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
     }
 
     test {MM ops: INFO has the fields of the logs of partial writes} {
-        foreach f {mm_ops_keys mm_ops_entries mm_ops_rewinds mm_ops_undone mm_ops_lost mm_ops_gc_removed} {
+        foreach f {mm_ops_keys mm_ops_entries mm_ops_rewinds mm_ops_key_rewinds mm_ops_undone mm_ops_lost mm_ops_gc_removed} {
             assert_match {[0-9]*} [status r $f]
         }
         assert_morethan [status r mm_ops_keys] 0
@@ -743,6 +762,111 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         assert_equal -1 [r pttl o:exp:0]
         mmo_converge $peer o:exph [list "$t HSET KEY f 1" "$t PEXPIREAT KEY $at"] [list "[expr {$t + 1000}] OP HINCRBY f 1" "[expr {$t + 61000000}] OP HINCRBY f 5"]
         assert_equal {f 5} [r hgetall o:exph:0]
+    }
+
+    test {MM ops: element writes and partial writes of other elements of a hash or a sorted set converge to the clock order} {
+        mmo_converge $peer o:eh {{100 HSET KEY f 1 g 2 h 3}} {{200 OP HINCRBY f 10} {300 HDEL KEY f g} {250 OP HINCRBYFLOAT g 0.5} {350 OP HINCRBY f 1} {320 HSETEX KEY FIELDS 1 h 7}}
+        assert_equal {f 1 h 7} [lsort -stride 2 [r hgetall o:eh:0]]
+        mmo_converge $peer o:ehd {{100 HSET KEY f 1}} {{200 OP HINCRBY f 2} {300 HGETDEL KEY FIELDS 1 f} {250 OP HINCRBY g 1} {400 OP HINCRBYFLOAT f 3}}
+        assert_equal {f 3 g 1} [lsort -stride 2 [r hgetall o:ehd:0]]
+        mmo_converge $peer o:ez {{100 ZADD KEY 1 a 2 b 3 c}} {{200 OP ZINCRBY 5 a} {300 ZREM KEY a b} {250 OP ZADD INCR 1 b} {350 OP ZINCRBY 2 a} {320 ZADD KEY 9 c}}
+        assert_equal {a 2 c 9} [r zrange o:ez:0 0 -1 withscores]
+        assert_equal OK [r debug mm-ops-check]
+    }
+
+    test {MM ops: a late element write before a partial write that expired the key undoes the entries of all elements} {
+        set t [clock microseconds]
+        set at [expr {$t / 1000 + 60000}]
+        set kr [status r mm_ops_key_rewinds]
+        mmo_converge $peer o:exe [list "$t HSET KEY f 1" "$t PEXPIREAT KEY $at"] [list "[expr {$t + 1000}] HSET KEY g 1" "[expr {$t + 61000000}] OP HINCRBY f 5"]
+        assert_equal {f 5} [r hgetall o:exe:0]
+        mmo_converge $peer o:exz [list "$t ZADD KEY 1 a" "$t PEXPIREAT KEY $at"] [list "[expr {$t + 1000}] ZADD KEY 1 b" "[expr {$t + 61000000}] OP ZINCRBY 5 a"]
+        assert_equal {a 5} [r zrange o:exz:0 0 -1 withscores]
+        assert_morethan [status r mm_ops_key_rewinds] $kr
+        assert_equal OK [r debug mm-ops-check]
+    }
+
+    test {MM ops: a late write undoes only the entries of its element, also after an old failed entry of another element} {
+        set t0 [expr {[clock microseconds] - 3600000000}]
+        set kr [status r mm_ops_key_rewinds]
+        mmo_apply $peer o:kb [list "$t0 HSET KEY f 1 g x" "[expr {$t0 + 200}] OP HINCRBY g 1"]
+        r hset o:kb g 5
+        mmo_apply $peer o:kb [list "[expr {$t0 + 100}] OP HINCRBYFLOAT f 2"]
+        assert_equal {f 3 g 5} [lsort -stride 2 [r hgetall o:kb]]
+        assert_equal $kr [status r mm_ops_key_rewinds]
+        mmo_apply $peer o:kb2 [list "$t0 HSET KEY f 1 g x" "[expr {$t0 + 200}] OP HINCRBY g 1" "[expr {$t0 + 100}] OP HINCRBYFLOAT f 2"]
+        assert_equal {f 3 g x} [lsort -stride 2 [r hgetall o:kb2]]
+        assert_equal [expr {$kr + 1}] [status r mm_ops_key_rewinds]
+        assert_equal OK [r debug mm-ops-check]
+    }
+
+    test {MM ops: replayed element writes newer than a long log of other elements do not scan the log, and remove the older entries of their elements} {
+        set t0 [expr {[clock microseconds] - 3600000000}]
+        set n 30000
+        set hf [list "$t0 HSET KEY seed 1"]
+        set zf [list "$t0 ZADD KEY 1 seed"]
+        for {set i 0} {$i < $n} {incr i} {
+            lappend hf "[expr {$t0 + 1 + $i}] OP HINCRBYFLOAT f$i 1.5"
+            lappend zf "[expr {$t0 + 1 + $i}] OP ZINCRBY 2 m$i"
+        }
+        mmo_apply_fast o:lh $hf
+        mmo_apply_fast o:lz $zf
+        set entries [status r mm_ops_entries]
+        set t1 [expr {$t0 + 1000000}]
+        set hw {}
+        set zw {}
+        for {set i 0} {$i < 1000} {incr i} {
+            lappend hw "[expr {$t1 + 2 * $i}] HSET KEY g$i x" "[expr {$t1 + 2 * $i + 1}] HDEL KEY g$i"
+            lappend zw "[expr {$t1 + 2 * $i}] ZADD KEY 1 z$i" "[expr {$t1 + 2 * $i + 1}] ZREM KEY z$i"
+        }
+        set start [clock milliseconds]
+        mmo_apply_fast o:lh $hw
+        mmo_apply_fast o:lz $zw
+        set ms [expr {[clock milliseconds] - $start}]
+        assert_equal $entries [status r mm_ops_entries]
+        if {!$::valgrind} { assert_lessthan $ms 3000 }
+        set hs {}
+        for {set i 1000} {$i < 1100} {incr i} { lappend hs "[expr {$t1 + 5000 + $i}] HSET KEY f$i 7" }
+        mmo_apply_fast o:lh $hs
+        assert_equal [expr {$entries - 100}] [status r mm_ops_entries]
+        assert_equal 7 [r hget o:lh f1000]
+        assert_equal 1.5 [r hget o:lh f0]
+        assert_equal 1.5 [r hget o:lh f1100]
+        mmo_apply $peer o:lz [list "[expr {$t1 + 6000}] DEL KEY"]
+        assert_equal [expr {$entries - 100 - $n}] [status r mm_ops_entries]
+        assert_equal 0 [r exists o:lz]
+        assert_equal OK [r debug mm-ops-check]
+        assert_equal OK [r debug mm-digest-check]
+    }
+
+    test {MM ops: late element writes and late partial writes of an element undo only the entries of that element} {
+        set n 200000
+        set t0 [expr {[clock microseconds] - 3600000000}]
+        set script {for i = 1, tonumber(ARGV[1]) do redis.call('HINCRBYFLOAT', KEYS[1], 'f' .. i, 1.5) end}
+        set late {}
+        for {set j 1} {$j <= 400} {incr j} {
+            set ts [expr {$t0 + 10 * $j}]
+            lappend late "$ts OP HINCRBYFLOAT x$j 1" "[expr {$ts + 1}] HSET KEY y$j 1" "[expr {$ts + 2}] HDEL KEY f$j" \
+                "[expr {$ts + 3}] HSETEX KEY FIELDS 1 z$j 1" "[expr {$ts + 4}] OP HINCRBYFLOAT f[expr {$j + 500}] 1"
+        }
+        mmo_apply $peer o:th [list "$t0 HSET KEY seed 1"]
+        mmo_apply $peer o:tr [list "$t0 HSET KEY seed 1"]
+        r eval $script 1 o:th $n
+        mmo_apply_fast o:tr $late
+        r eval $script 1 o:tr $n
+        set kr [status r mm_ops_key_rewinds]
+        set start [clock milliseconds]
+        mmo_apply_fast o:th $late
+        set ms [expr {[clock milliseconds] - $start}]
+        assert_equal $kr [status r mm_ops_key_rewinds]
+        if {!$::valgrind} { assert_lessthan $ms 1000 }
+        assert_equal [r debug digest-value o:tr] [r debug digest-value o:th]
+        assert_equal 1.5 [r hget o:th f1]
+        assert_equal 2.5 [r hget o:th f501]
+        assert_equal 2.5 [r hget o:th f900]
+        assert_equal OK [r debug mm-ops-check]
+        assert_equal OK [r debug mm-digest-check]
+        r del o:th o:tr
     }
 }
 
@@ -1246,7 +1370,7 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         $rd select 9
         $rd read
         set jemalloc [string match jemalloc* [s mem_allocator]]
-        foreach {cmd key args max} [list INCR o:mc$long {} 73 HINCRBY o:mh$long {f 3} 83 INCRBYFLOAT o:mf$long {1.5} 94 APPEND o:ma$long {x} 133] {
+        foreach {cmd key args max} [list INCR o:mc$long {} 73 HINCRBY o:mh$long {f 3} 100 INCRBYFLOAT o:mf$long {1.5} 94 APPEND o:ma$long {x} 133] {
             for {set i 0} {$i < 1000} {incr i} { $rd $cmd $key {*}$args }
             for {set i 0} {$i < 1000} {incr i} { $rd read }
             set m0 [s used_memory]

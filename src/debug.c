@@ -561,6 +561,8 @@ void debugCommand(client *c) {
             "MM-OPS-GC <clock> [STEP]",
             "    Multi-master: remove the entries of the logs of partial writes that are older than the clock, as the GC does.",
             "    STEP: do one step of the GC with no time left: it removes one chunk of entries. Reply 1 at the end of a full scan that removed entries.",
+            "MM-OPS-CHECK",
+            "    Multi-master: check the element lists of the logs of partial writes.",
             "MM-MAP-PAUSE <0|1>",
             "    Multi-master cluster mode: when set to 1, the slot maps of the peer clusters are not refreshed.",
             "MM-WALLCLOCK-REPLY-DELAY <microseconds>",
@@ -736,6 +738,14 @@ void debugCommand(client *c) {
         }
         mmOpsGcAll((uint64_t)cutoff);
         addReply(c, shared.ok);
+    } else if (!strcasecmp(objectGetVal(c->argv[1]), "mm-ops-check") && c->argc == 2) {
+        char *err = NULL;
+        if (mmOpsCheck(&err)) {
+            addReply(c, shared.ok);
+        } else {
+            addReplyErrorFormat(c, "MM ops check failed: %s", err);
+            zfree(err);
+        }
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "mm-map-pause") && c->argc == 3) {
         server.debug_mm_map_pause = (atoi(objectGetVal(c->argv[2])) != 0);
         addReply(c, shared.ok);

@@ -6203,6 +6203,20 @@ static void mvccStampElemName(mvccKeyElems *e, sds name, uint64_t ts, const char
     }
 }
 
+/* The names of the elements that an element write stamps with its clock (mvccStampElementWrite()), for the log of
+ * partial writes. Return their number (*elems: free each name and the array), or 0 if the write is not an element write. */
+int replicationMMWriteElems(struct serverCommand *cmd, robj **argv, int argc, sds **elems) {
+    int first, stride, elem_off, count_pos, n = 0;
+    *elems = NULL;
+    if (!mvccElementWriteSpec(cmd, argv, argc, &first, &stride, &elem_off, &count_pos)) return 0;
+    for (int i = first; i + elem_off < argc; i += stride) n++;
+    if (n == 0) return 0;
+    *elems = zmalloc(sizeof(sds) * n);
+    n = 0;
+    for (int i = first; i + elem_off < argc; i += stride) (*elems)[n++] = mvccElemName(cmd, argv[i + elem_off]);
+    return n;
+}
+
 static void mvccStampElementWrite(struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break) {
     int first, stride, elem_off, count_pos;
     int elem_write = mvccElementWriteSpec(cmd, argv, argc, &first, &stride, &elem_off, &count_pos);
