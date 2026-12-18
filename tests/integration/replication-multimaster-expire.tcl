@@ -600,3 +600,93 @@ start_server [list tags {"repl external:skip"} overrides [list appendonly yes ap
         assert_equal OK [r debug mm-digest-check]
     }
 }
+
+# A plain replica applies the MMEXPIRED of its primary with the rules of its primary: its expire gives the key the clock
+# of the expire, as on the primary. A later frame of a write that is older than the expire is then stale on the primary,
+# on its replica and on the replica of the replica.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no mvcc-tombstone-max-age 0}} {
+start_server {overrides {save {}}} {
+start_server {overrides {save {}}} {
+    set N [srv -2 client]
+    set R [srv -1 client]
+    set R2 [srv 0 client]
+    $R replicaof [srv -2 host] [srv -2 port]
+    wait_for_condition 100 100 {
+        [status $R master_link_status] eq {up}
+    } else {
+        fail "the replica did not connect"
+    }
+    $R2 replicaof [srv -1 host] [srv -1 port]
+    wait_for_condition 100 100 {
+        [status $R2 master_link_status] eq {up}
+    } else {
+        fail "the replica of the replica did not connect"
+    }
+    foreach n [list $N $R $R2] {$n select 9}
+    set ::mmer_rid 0
+
+    proc mmer_frame {ts args} {
+        set p [valkey_client -2]
+        $p select 9
+        assert_equal OK [$p replconf capa rreplay-peer]
+        $p rreplay 4444444444444444444444444444444444444444 9 [incr ::mmer_rid] $ts {*}$args
+        $p close
+    }
+
+    proc mmer_sync {N R R2} {
+        $N incr mmer:sentinel
+        wait_for_condition 100 50 {
+            [$R2 get mmer:sentinel] eq [$N get mmer:sentinel]
+        } else {
+            fail "the frames did not reach the replicas"
+        }
+    }
+
+    test {MM expire: a plain replica applies the expire of its primary with the clock of the expire} {
+        foreach {k write late newer} {
+            mmer:s {SET mmer:s v PXAT WHEN} {SET mmer:s late} {SET mmer:s new}
+            mmer:h {HSET mmer:h f v} {HSET mmer:h g late} {HSET mmer:h n new}
+        } {
+            set when [expr {[clock milliseconds] + 300}]
+            set ts [clock microseconds]
+            mmer_frame $ts {*}[string map [list WHEN $when] $write]
+            if {$k eq {mmer:h}} {mmer_frame [expr {$ts + 1}] PEXPIREAT $k $when}
+            mmer_sync $N $R $R2
+            wait_for_condition 100 20 {
+                [$N exists $k] == 0 && [$R exists $k] == 0 && [$R2 exists $k] == 0
+            } else {
+                fail "the key $k did not expire"
+            }
+            assert_morethan [status $N mm_expire_sent] 0
+            mmer_frame [expr {$ts + 10}] {*}$late
+            mmer_sync $N $R $R2
+            assert_equal {0 0 0} [list [$N exists $k] [$R exists $k] [$R2 exists $k]]
+            mmer_frame [expr {$when * 1000 + 5000}] {*}$newer
+            mmer_sync $N $R $R2
+            set want [list [$N type $k] [$N debug digest-value $k] [$N pexpiretime $k]]
+            assert_equal 1 [$N exists $k]
+            assert_equal $want [list [$R type $k] [$R debug digest-value $k] [$R pexpiretime $k]]
+            assert_equal $want [list [$R2 type $k] [$R2 debug digest-value $k] [$R2 pexpiretime $k]]
+        }
+    }
+
+    test {MM expire: an active replica without multi-master applies the expire of a multi-master primary as before} {
+        $R2 config set active-replica yes
+        assert_equal {1 0} [list [status $R mm_rules] [status $R2 mm_rules]]
+        set when [expr {[clock milliseconds] + 300}]
+        set ts [clock microseconds]
+        mmer_frame $ts SET mmer:a v PXAT $when
+        mmer_sync $N $R $R2
+        wait_for_condition 100 20 {
+            [$N exists mmer:a] == 0 && [$R exists mmer:a] == 0 && [$R2 exists mmer:a] == 0
+        } else {
+            fail "the key mmer:a did not expire"
+        }
+        mmer_frame [expr {$ts + 10}] SET mmer:a late
+        mmer_sync $N $R $R2
+        assert_equal {0 0 late} [list [$N exists mmer:a] [$R exists mmer:a] [$R2 get mmer:a]]
+        $R2 config set active-replica no
+    }
+}
+}
+}

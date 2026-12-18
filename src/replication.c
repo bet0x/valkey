@@ -16659,7 +16659,11 @@ void replicationMMFold(int dbid, robj *key, uint64_t ts) {
  * than when, this node expires it now as its own expire (keyspace event "expired"; no frame of its own for the same time).
  * Else the expire is a delete of the key at the clock of the expire (mmExpireClock(), the empty tie-break): the value, the
  * elements and the TTL write that are older than the expire go, newer ones stay. A node with a later TTL (from a TTL write
- * that the origin did not have at the expire) thus keeps the same data as the origin. */
+ * that the origin did not have at the expire) thus keeps the same data as the origin.
+ * The expire sets the clock of the expire with the multi-master rules (replicationMMRules()), also on a plain replica
+ * of a multi-master node: there deleteExpiredKeyAndPropagateWithDictIndex() does not set it (the replica is not a
+ * multi-master node), and a later frame of a write that is older than the expire made the key again on the replica only.
+ * On a multi-master node the clock is already set. */
 static int mmExpiredApply(client *c, robj **argv, int argc, long long dbid) {
     long long when;
     if (argc != 3 || dbid < 0 || dbid >= server.dbnum || !sdsEncodedObject(argv[1]) || getLongLongFromObject(argv[2], &when) != C_OK || when < 0) {
@@ -16675,6 +16679,7 @@ static int mmExpiredApply(client *c, robj **argv, int argc, long long dbid) {
         server.mm_expire_same_when = expire == when ? when : -1;
         deleteExpiredKeyAndPropagateWithDictIndex(db, argv[1], getKVStoreIndexForKey(objectGetVal(argv[1])));
         server.mm_expire_same_when = prev;
+        if (replicationMMRules()) replicationMVCCKeyExpireDeleted((int)dbid, argv[1], expire);
         return RREPLAY_APPLY_RELAY;
     }
     robj **inner = mvccArgv(2, "DEL", argv[1]);
