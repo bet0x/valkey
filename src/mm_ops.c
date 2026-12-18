@@ -2151,10 +2151,10 @@ static void mmoRangeFix(mmoKey *k, mmoEntry *en, uint64_t old_len) {
     if (en->bytes && sdslen(en->bytes) > keep) sdssubstr(en->bytes, 0, keep);
 }
 
-/* Return 1 if the range write x (mmoRangeEntry()) can run on the current value, at index pos of the log (pos < k->n):
+/* Return 1 if the range write x (mmoRangeEntry()), which is older than the end of the log, can run on the current value:
  * all newer entries are range writes (they are newer than the barrier MMO_RBAR), the key is a string, and its TTL is
  * after all entries. The range of x is [*lo, *lo + *span). */
-static int mmoRangeCommutes(mmoKey *k, mmoEntry *x, size_t pos, uint64_t *lo, uint64_t *span) {
+static int mmoRangeCommutes(mmoKey *k, mmoEntry *x, uint64_t *lo, uint64_t *span) {
     if (x->kind != MMO_STRING || (x->cmd != MMO_CMD_SETRANGE && x->cmd != MMO_CMD_SETBIT && x->cmd != MMO_CMD_BITFIELD)) return 0;
     mmoBarrier(k, MMO_RBAR);
     if (k->bar_tb[3] && mmoClockCmp(k->bar_ts[3], k->bar_tb[3], x->ts, x->tb) > 0) return 0;
@@ -2167,7 +2167,7 @@ static int mmoRangeCommutes(mmoKey *k, mmoEntry *x, size_t pos, uint64_t *lo, ui
     robj **argv = mmoEntryCmdArgv(k->key, x, &argc);
     int ok = mmoStringRange(x, argv, argc, stringObjectLen(o), lo, span);
     mmoFreeArgv(argv, argc);
-    return ok && mmoRangeEntry(mmoAt(k, pos));
+    return ok;
 }
 
 /* Apply a range write x that mmoRangeCommutes() accepts at index pos of the log. The newer entries that write bytes of
@@ -2222,12 +2222,12 @@ static void mmoRangeApply(mmoKey *k, mmoEntry *x, size_t pos, uint64_t lo, uint6
     mmo.commuted++;
 }
 
-/* Return 1 if the APPEND x can go in at index pos of the log (pos < k->n) without a rewind: all newer entries are
+/* Return 1 if the APPEND x, which is older than the end of the log, can go in without a rewind: all newer entries are
  * APPEND writes to the existing string (they are newer than the barrier MMO_ABAR), the key is a string, its TTL is
- * after all entries, and the string with x is not longer than the limit of a string (so each write of the clock order
- * gives no error). */
-static int mmoAppendCommutes(mmoKey *k, mmoEntry *x, size_t pos) {
-    if (x->kind != MMO_STRING || x->cmd != MMO_CMD_APPEND || x->args == NULL) return 0;
+ * after all entries, and the string with the packed argument of x is not longer than the limit of a string (so each
+ * write of the clock order gives no error). */
+static int mmoAppendCommutes(mmoKey *k, mmoEntry *x) {
+    if (x->kind != MMO_STRING || x->cmd != MMO_CMD_APPEND) return 0;
     mmoBarrier(k, MMO_ABAR);
     if (k->bar_tb[4] && mmoClockCmp(k->bar_ts[4], k->bar_tb[4], x->ts, x->tb) > 0) return 0;
     serverDb *db = createDatabaseIfNeeded(k->dbid);
@@ -2235,8 +2235,6 @@ static int mmoAppendCommutes(mmoKey *k, mmoEntry *x, size_t pos) {
     if (o == NULL || o->type != OBJ_STRING) return 0;
     long long when = getExpire(db, k->key);
     if (when != -1 && when < (long long)(mmoAt(k, k->n - 1)->ts / 1000)) return 0;
-    mmoEntry *first = mmoAt(k, pos);
-    if (!mmoAppendEntry(first) || mmoOldLen(first) > stringObjectLen(o)) return 0;
     return stringObjectLen(o) + sdslen(x->args) <= (uint64_t)server.proto_max_bulk_len;
 }
 
@@ -2313,11 +2311,11 @@ static int mmoInsert(mmoKey *k, mmoEntry *x, int rewind, mmoEmit *em) {
         return 1;
     }
     uint64_t lo, span;
-    if (pos < k->n && mmoRangeCommutes(k, x, pos, &lo, &span)) {
+    if (pos < k->n && mmoRangeCommutes(k, x, &lo, &span)) {
         mmoRangeApply(k, x, pos, lo, span);
         return 1;
     }
-    if (pos < k->n && mmoAppendCommutes(k, x, pos)) {
+    if (pos < k->n && mmoAppendCommutes(k, x)) {
         mmoAppendApply(k, x, pos);
         return 1;
     }

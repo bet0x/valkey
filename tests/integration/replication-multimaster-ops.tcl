@@ -113,6 +113,18 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         assert_morethan [status r mm_ops_rewinds] 0
     }
 
+    test {MM ops: a late APPEND or range write that passes the string size limit in the clock order converges to the clock order} {
+        r config set proto-max-bulk-len 1048576
+        set big [string repeat a 1048571]
+        mmo_converge $peer o:lim [list "100 SET KEY $big"] {{200 OP APPEND xyz} {300 OP APPEND abc}}
+        assert_equal [expr {1048571 + 3}] [r strlen o:lim:0]
+        assert_equal axyz [r getrange o:lim:0 1048570 -1]
+        mmo_converge $peer o:lim2 [list "100 SET KEY $big"] {{200 OP SETRANGE 1048575 xy} {300 OP SETBIT 0 1} {150 OP APPEND q}}
+        assert_equal [expr {1048571 + 1}] [r strlen o:lim2:0]
+        assert_equal {225} [r bitfield_ro o:lim2:0 GET u8 0]
+        r config set proto-max-bulk-len 536870912
+    }
+
     test {MM ops: SETRANGE with padding and APPEND converge to the clock order} {
         mmo_converge $peer o:rng {{100 SET KEY hello}} {{200 OP SETRANGE 8 xy} {300 OP APPEND zz} {150 OP SETRANGE 0 J}}
         assert_equal "Jello\x00\x00\x00xyzz" [r get o:rng:0]
