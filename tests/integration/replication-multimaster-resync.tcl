@@ -177,14 +177,18 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 }
 
 start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no}} {
-    test {MM resync: a node without peers does not move its GC floor to its own clock} {
+    test {MM resync: a node without peers does not move its GC floor to its own clock and keeps its tombstones} {
         r select 9
         set t [clock microseconds]
         r incrby f:k 1
+        set clocks [status r mvcc_key_clock_entries]
+        r set f:d x
+        r del f:d
         after 2500
         assert_equal 0 [status r mm_cover_safe_clock]
         assert_lessthan [status r mm_ops_gc_floor] $t
         assert_equal 1 [status r mm_ops_entries]
+        assert_equal [expr {$clocks + 1}] [status r mvcc_key_clock_entries]
     }
 }
 
@@ -195,13 +199,16 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
     $A select 9
     $C select 9
 
+    # C has two writes of f:k: a GC by cover would put the first one in a base value that stays in the merge.
     test {MM resync: a node that starts alone and then joins keeps the partial writes of the peer in the merge} {
         for {set i 0} {$i < 100} {incr i} {$A incrby f:k 1}
+        $C incrby f:k 1
+        after 10
         $C incrby f:k 1
         after 2500
         $C replicaof add [srv -1 host] [srv -1 port]
         mmrs_wait_merged $C
-        assert_equal 101 [$C get f:k]
+        assert_equal 102 [$C get f:k]
         assert_equal OK [$C debug mm-digest-check]
     }
 }

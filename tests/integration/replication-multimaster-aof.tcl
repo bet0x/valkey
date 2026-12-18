@@ -47,7 +47,10 @@ start_server {tags {"repl external:skip"} overrides {save {} appendonly yes appe
     test {MM AOF: the MVCC state is the same after a crash (AOF records only, GC and a flush)} {
         r flushall
         mm_aof_writes r a
-        # A node without peers removes old tombstones (GC): the tombstone of a:d goes, and the GC goes into the AOF too.
+        # A node without peers does not know the nodes that join later, so it removes tombstones only by age
+        # (mvcc-tombstone-max-age), not by cover. The tombstone of a:d goes, and the GC goes into the AOF too.
+        assert_equal 0 [status r mm_cover_safe_clock]
+        r config set mvcc-tombstone-max-age 1
         wait_for_condition 100 100 {
             [status r mvcc_key_clock_entries] == [r dbsize]
         } else {
@@ -59,6 +62,7 @@ start_server {tags {"repl external:skip"} overrides {save {} appendonly yes appe
         r config set multi-master no
         mm_aof_crash_restart
         assert_equal $state [mm_aof_state r]
+        r config set mvcc-tombstone-max-age 86400
         r config set multi-master yes
     }
 
