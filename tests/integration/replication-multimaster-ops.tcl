@@ -802,6 +802,22 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         assert_equal OK [r debug mm-digest-check]
     }
 
+    test {MM ops: a range write that runs again after a late range write keeps only the undo bytes of the old length of the clock order} {
+        set t [expr {[clock microseconds] + 5000000}]
+        mmo_apply $peer o:trim [list "$t SET KEY ab" "[expr {$t + 300}] OP SETRANGE 4 zz" "[expr {$t + 250}] OP SETRANGE 1 QQQQ"]
+        assert_equal aQQQzz [r get o:trim]
+        set entries [status r mm_ops_entries]
+        r bgrewriteaof
+        waitForBgrewriteaof r
+        r debug loadaof
+        r select 9
+        assert_equal $entries [status r mm_ops_entries]
+        mmo_apply $peer o:trim [list "[expr {$t + 100}] OP SETRANGE 0 X"]
+        assert_equal XQQQzz [r get o:trim]
+        mmo_apply $peer o:trim [list "[expr {$t + 280}] OP APPEND !!!"]
+        assert_equal XQQQzz!! [r get o:trim]
+    }
+
     test {MM ops: an AOF load gives the same large string after a rewind of its ranges} {
         set t [expr {[clock microseconds] + 5000000}]
         set big [string repeat x 5000]
@@ -2352,4 +2368,16 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         assert_equal abcdefghXYZ [r get o:ttca]
     }
 
+    test {MM ops: a late range write past the string size limit does not change the old length of the newer entries} {
+        r config set proto-max-bulk-len 1048576
+        set big [string repeat a 1048571]
+        set t [expr {[clock microseconds] + 5000000}]
+        mmo_apply $peer o:limg [list "$t SET KEY $big" "[expr {$t + 300}] OP SETBIT 0 1" "[expr {$t + 200}] OP SETRANGE 1048575 xy"]
+        r debug mm-ops-gc [expr {$t + 250}]
+        mmo_apply $peer o:limg [list "[expr {$t + 260}] OP APPEND q"]
+        r config set proto-max-bulk-len 536870912
+        assert_equal 1048572 [r strlen o:limg]
+        assert_equal aq [r getrange o:limg 1048570 -1]
+        assert_equal 225 [r bitfield_ro o:limg GET u8 0]
+    }
 }
