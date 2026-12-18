@@ -1570,6 +1570,8 @@ void rdbFreeSaveInfo(rdbSaveInfo *rsi) {
     rsi->mm_slot_applied_aux = NULL;
     sdsfree(rsi->mm_applied_aux);
     rsi->mm_applied_aux = NULL;
+    sdsfree(rsi->mm_seen_aux);
+    rsi->mm_seen_aux = NULL;
     sdsfree(rsi->mm_cover_aux);
     rsi->mm_cover_aux = NULL;
     if (rsi->mvcc_elems_aux) {
@@ -1826,6 +1828,12 @@ int rdbSaveInfoAuxFields(rio *rdb, int rdbflags, rdbSaveInfo *rsi) {
             if (applied) {
                 int ret = rdbSaveAuxField(rdb, "mm-applied", 10, applied, sdslen(applied));
                 sdsfree(applied);
+                if (ret == -1) return -1;
+            }
+            sds seen = replicationMMSeenAux();
+            if (seen) {
+                int ret = rdbSaveAuxField(rdb, "mm-seen", 7, seen, sdslen(seen));
+                sdsfree(seen);
                 if (ret == -1) return -1;
             }
             sds cover = replicationMMCoverAux();
@@ -4510,6 +4518,11 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
                 if (rsi) {
                     sdsfree(rsi->mm_applied_aux);
                     rsi->mm_applied_aux = sdsdup(objectGetVal(auxval));
+                }
+            } else if (!strcasecmp(objectGetVal(auxkey), "mm-seen")) {
+                if (rsi) {
+                    sdsfree(rsi->mm_seen_aux);
+                    rsi->mm_seen_aux = sdsdup(objectGetVal(auxval));
                 }
             } else if (!strcasecmp(objectGetVal(auxkey), "mm-cover")) {
                 if (rsi) {

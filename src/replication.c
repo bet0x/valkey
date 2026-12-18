@@ -1928,6 +1928,7 @@ static robj **mvccStreamAddArgv(robj *keyobj, robj *src, streamID *ids, size_t c
 static long long mvccUnclockedTtlRank(long long expire);
 
 static void mmAppliedLoad(const rdbSaveInfo *rsi, int replace);
+static void mmSeenLoad(const rdbSaveInfo *rsi);
 static void mvccDigestRecompute(void);
 static void mvccMarkKey(int dbid, robj *keyobj);
 static void mvccMarkComposed(sds mvcc_key);
@@ -2010,6 +2011,7 @@ void replicationApplyRdbMVCCState(const rdbSaveInfo *rsi) {
     mmOpsSetGcFloor(rsi ? rsi->mm_ops_floor : 0);
     mmFuncLoadRdb(rsi);
     mmAppliedLoad(rsi, 1);
+    mmSeenLoad(rsi);
     mvccDigestRecompute();
 }
 
@@ -2349,6 +2351,42 @@ static int rreplaySeenCheckAdd(sds origin, unsigned long long id) {
     return 0;
 }
 
+static int rreplayIdRangeCmp(const void *a, const void *b) {
+    const rreplayIdRange *x = a, *y = b;
+    return x->lo < y->lo ? -1 : (x->lo > y->lo);
+}
+
+/* Add the ranges add[0..n) of an origin to its processed ranges in one pass (add is sorted here). Above
+ * RREPLAY_SEEN_MAX_RANGES ranges for the origin, the oldest ranges go. */
+static void rreplaySeenMerge(sds origin, rreplayIdRange *add, size_t n) {
+    if (n == 0) return;
+    qsort(add, n, sizeof(*add), rreplayIdRangeCmp);
+    rreplaySeenRanges *s = rreplaySeenRangesOf(origin, 1);
+    size_t cap = s->n + n, i = 0, j = 0, k = 0;
+    rreplayIdRange *out = zmalloc(sizeof(*out) * cap);
+    while (i < s->n || j < n) {
+        rreplayIdRange next = (j == n || (i < s->n && s->r[i].lo <= add[j].lo)) ? s->r[i++] : add[j++];
+        if (k > 0 && next.lo <= out[k - 1].hi + 1) {
+            if (next.hi > out[k - 1].hi) out[k - 1].hi = next.hi;
+        } else {
+            out[k++] = next;
+        }
+    }
+    if (k > RREPLAY_SEEN_MAX_RANGES) {
+        size_t drop = k - RREPLAY_SEEN_MAX_RANGES;
+        memmove(out, out + drop, sizeof(*out) * RREPLAY_SEEN_MAX_RANGES);
+        k = RREPLAY_SEEN_MAX_RANGES;
+        if (server.rreplay_ranges_overflow == 0)
+            serverLog(LL_WARNING, "Origin %s has more than %d ranges of processed replay ids. The oldest ranges go (rreplay_ranges_overflow).",
+                      origin, RREPLAY_SEEN_MAX_RANGES);
+        server.rreplay_ranges_overflow += drop;
+    }
+    zfree(s->r);
+    s->r = out;
+    s->n = k;
+    s->cap = cap;
+}
+
 /* Remove the ranges of an origin that end at or before upto: the progress of the direct link of the origin covers them. */
 static void rreplaySeenPrune(sds origin, unsigned long long upto) {
     rreplaySeenRanges *s = rreplaySeenRangesOf(origin, 0);
@@ -2513,12 +2551,22 @@ static mmOriginProgress *mmOriginProgressLookup(sds origin, int create) {
     return p;
 }
 
-/* All frames of the origin up to this replay id and clock were applied: they arrived in order on its forward link.
+/* The progress of the origin of the forward link c. A progress that was removed while the link stayed up (REPLICAOF
+ * REMOVE of the upstream of the origin) gets the boot of the link again (REPLCONF mm-boot is sent only once on each
+ * link): without it, mmOriginProgressIsCopy() does not find the copies of the frames of the origin. */
+static mmOriginProgress *mmOriginProgressOfLink(client *c) {
+    mmOriginProgress *p = mmOriginProgressLookup(c->repl_data->replica_uuid, 1);
+    if (p->boot == 0) p->boot = c->repl_data->mm_boot;
+    return p;
+}
+
+/* All frames of the origin up to this replay id and clock were applied: they arrived in order on its forward link c.
  * After a gap (frames of the origin were lost) the progress stays until the sync from the origin completes.
  * In cluster mode a frame does not move the clock: an older frame of the origin can come later from another link
  * (-MMMOVED). Only the heartbeat moves it (mmClusterHeartbeatClock() at the origin). */
-static void mmOriginProgressDirect(sds origin, unsigned long long replay_id, uint64_t clock) {
-    mmOriginProgress *p = mmOriginProgressLookup(origin, 1);
+static void mmOriginProgressDirect(client *c, unsigned long long replay_id, uint64_t clock) {
+    sds origin = c->repl_data->replica_uuid;
+    mmOriginProgress *p = mmOriginProgressOfLink(c);
     p->direct = 1;
     p->updated = server.unixtime;
     if (p->gap) return;
@@ -2558,6 +2606,7 @@ static int mmOriginProgressBoot(client *c, const char *value) {
         rreplayDedupForgetOrigin(origin, boot);
     }
     p->boot = boot;
+    c->repl_data->mm_boot = boot;
     return C_OK;
 }
 
@@ -2690,7 +2739,7 @@ static int mmOriginProgressHeartbeat(client *c, sds value) {
     int closed = end[1] == '1';
 
     sds origin = c->repl_data->replica_uuid;
-    mmOriginProgress *p = mmOriginProgressLookup(origin, 1);
+    mmOriginProgress *p = mmOriginProgressOfLink(c);
     p->direct = 1;
     p->heartbeat = 1;
     if (clock > p->clock && !p->gap) p->clock = clock;
@@ -2774,6 +2823,95 @@ sds replicationMMAppliedAux(void) {
         return NULL;
     }
     return aux;
+}
+
+static void mmSeenAuxAdd(sds *aux, const char *origin, unsigned long long first, unsigned long long last) {
+    *aux = sdscatprintf(*aux, "%s%.*s:%llu-%llu", sdslen(*aux) ? "," : "", CONFIG_RUN_ID_SIZE, origin, first, last);
+}
+
+/* The mm-seen AUX value: the replay ids of each origin that this node processed, so the data holds their writes. A full
+ * sync with merge adds them to the processed ranges of the receiver (mmSeenLoad()): a copy of such a frame that comes
+ * later on another link is not applied again. The ids:
+ * - of this node: its frames from the boot of the process to the last replay id
+ * - of an origin with a forward link to this node: up to its progress (mmOriginProgressIsCopy())
+ * - of each origin: its processed ranges
+ * NULL if there is no id. */
+sds replicationMMSeenAux(void) {
+    if (!server.active_replica || !server.multi_master || server.mm_origin_progress == NULL) return NULL;
+    sds aux = sdsempty();
+    if (server.rreplay_boot_seq && server.rreplay_seq >= server.rreplay_boot_seq)
+        mmSeenAuxAdd(&aux, server.mm_origin_id, server.rreplay_boot_seq, server.rreplay_seq);
+    dictIterator *di = dictGetIterator(server.mm_origin_progress);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        sds origin = dictGetKey(de);
+        if (sdslen(origin) == CONFIG_RUN_ID_SIZE && mmOriginProgressIsCopy(origin, 1))
+            mmSeenAuxAdd(&aux, origin, 1, ((mmOriginProgress *)dictGetVal(de))->replay_id);
+    }
+    dictReleaseIterator(di);
+    if (rreplay_seen_ranges) {
+        di = dictGetIterator(rreplay_seen_ranges);
+        while ((de = dictNext(di)) != NULL) {
+            sds origin = dictGetKey(de);
+            rreplaySeenRanges *rs = dictGetVal(de);
+            if (sdslen(origin) != CONFIG_RUN_ID_SIZE) continue;
+            for (size_t i = 0; i < rs->n; i++) mmSeenAuxAdd(&aux, origin, rs->r[i].lo, rs->r[i].hi);
+        }
+        dictReleaseIterator(di);
+    }
+    if (sdslen(aux) == 0) {
+        sdsfree(aux);
+        return NULL;
+    }
+    return aux;
+}
+
+/* Add the mm-seen AUX value of an RDB to the processed ranges (replicationMMSeenAux()). Not in cluster mode: there an
+ * RDB has only some slots, and a moved frame is not a copy. */
+static void mmSeenLoad(const rdbSaveInfo *rsi) {
+    if (!server.active_replica || !server.multi_master || server.cluster_enabled) return;
+    if (rsi == NULL || rsi->mm_seen_aux == NULL) return;
+    dict *loaded = dictCreate(&rreplaySeenRangesDictType);
+    int count = 0;
+    sds *parts = sdssplitlen(rsi->mm_seen_aux, sdslen(rsi->mm_seen_aux), ",", 1, &count);
+    for (int i = 0; parts && i < count; i++) {
+        sds p = parts[i];
+        if (sdslen(p) < CONFIG_RUN_ID_SIZE + 4 || p[CONFIG_RUN_ID_SIZE] != ':') continue;
+        char *end;
+        errno = 0;
+        unsigned long long first = strtoull(p + CONFIG_RUN_ID_SIZE + 1, &end, 10);
+        if (*end != '-' || errno != 0) continue;
+        unsigned long long last = strtoull(end + 1, &end, 10);
+        if (*end != '\0' || errno != 0 || first == 0 || first > last || last == ULLONG_MAX) continue;
+        sds origin = sdsnewlen(p, CONFIG_RUN_ID_SIZE);
+        if (!isValidReplicationUUID(origin)) {
+            sdsfree(origin);
+            continue;
+        }
+        dictEntry *de = dictFind(loaded, origin);
+        rreplaySeenRanges *rs;
+        if (de) {
+            rs = dictGetVal(de);
+            sdsfree(origin);
+        } else {
+            rs = zcalloc(sizeof(*rs));
+            dictAdd(loaded, origin, rs);
+        }
+        if (rs->n == rs->cap) {
+            rs->cap = rs->cap ? rs->cap * 2 : 4;
+            rs->r = zrealloc(rs->r, sizeof(*rs->r) * rs->cap);
+        }
+        rs->r[rs->n++] = (rreplayIdRange){first, last};
+    }
+    sdsfreesplitres(parts, count);
+    dictIterator *di = dictGetIterator(loaded);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        rreplaySeenRanges *rs = dictGetVal(de);
+        rreplaySeenMerge(dictGetKey(de), rs->r, rs->n);
+    }
+    dictReleaseIterator(di);
+    dictRelease(loaded);
 }
 
 /* Load the mm-applied AUX value of an RDB. With replace (a full dataset), the loaded values replace the values of the
@@ -2870,7 +3008,6 @@ static int mmDigestCompare(sds origin, mmOriginProgress *p, uint64_t applied, ui
 
 #define MM_DIGEST_FLAG_REPAIR 1
 #define MM_DIGEST_FLAG_GC_BUSY 2
-
 /* The flags digit of REPLCONF mm-digest: MM_DIGEST_FLAG_REPAIR if mm-divergence-repair is on at the origin,
  * MM_DIGEST_FLAG_GC_BUSY if the key clock GC of the origin has work (mvccGcBusy()). */
 static int mmDigestFlags(void) {
@@ -5522,6 +5659,7 @@ void replicationMergeRdbMVCCState(const rdbSaveInfo *rsi) {
     mvccMergeRdbState(rsi);
     mvccMergeOpsEnd(rsi);
     mmAppliedLoad(rsi, 0);
+    mmSeenLoad(rsi);
     mmSlotAppliedMerge(rsi);
     mvccDigestRecompute();
     mvcc_aof_paused--;
@@ -16266,7 +16404,7 @@ static void rreplayAckPeer(client *c, sds origin, long long replay_id) {
     if (!rreplayClientIsOriginLink(c, origin)) return;
     long long ts = 0;
     if (c->argc >= 6 && getLongLongFromObject(c->argv[4], &ts) != C_OK) ts = 0;
-    mmOriginProgressDirect(origin, (unsigned long long)replay_id, ts > 0 ? (uint64_t)ts : 0);
+    mmOriginProgressDirect(c, (unsigned long long)replay_id, ts > 0 ? (uint64_t)ts : 0);
 }
 
 /* A frame that is stale here (no part of it applied). With multi-master it goes on like an applied frame, so that each

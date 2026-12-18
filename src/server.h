@@ -1396,6 +1396,7 @@ typedef struct ClientReplicationData {
     char *replica_addr;                  /* Optionally given by REPLCONF ip-address */
     sds replica_uuid;                    /* Optionally given by REPLCONF uuid */
     unsigned long long mm_moved_id;      /* REPLCONF mm-moved: the next frame with this replay id was moved from another node. */
+    unsigned long long mm_boot;          /* REPLCONF mm-boot: the first replay id of the process of the origin of this link. */
     int replica_version;                 /* Version on the form 0xMMmmpp. */
     short replica_capa;                  /* Replica capabilities: REPLICA_CAPA_* bitwise OR. */
     _Atomic(int) forkless_pending_close; /* Main thread asks the forkless save to hand this replica
@@ -1902,6 +1903,7 @@ typedef struct rdbSaveInfo {
     char mm_own_replid[CONFIG_RUN_ID_SIZE + 1];    /* mm-own-replid AUX value: the replication ID, if it was this node's own ID (MM). */
     char mm_shutdown_save[CONFIG_RUN_ID_SIZE + 1]; /* mm-shutdown-save AUX value: the origin ID, if the file is the last save before a shutdown (MM). */
     sds mm_applied_aux;                            /* mm-applied AUX value: "<origin>:<replay-id>,...". */
+    sds mm_seen_aux;                               /* mm-seen AUX value: "<origin>:<first>-<last>,...", the processed replay ids. */
     sds mm_cover_aux;                              /* mm-cover AUX value: "<token>|<primary-token>|<origin>:<cover>:<max-clock>,...". */
 } rdbSaveInfo;
 
@@ -3854,6 +3856,7 @@ void replicationInitOrigin(void);
 void replicationApplyRdbMVCCState(const rdbSaveInfo *rsi);
 void replicationMergeRdbMVCCState(const rdbSaveInfo *rsi);
 sds replicationMMAppliedAux(void);
+sds replicationMMSeenAux(void);
 uint64_t replicationMVCCGetKeyClock(int dbid, robj *key);
 void replicationMVCCKeyExpired(int dbid, robj *key, long long when);
 void replicationMMExpireSend(int dbid, robj *key, long long when);

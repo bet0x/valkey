@@ -250,7 +250,9 @@ Other fields (among others):
 - `mm_mesh_closed`, `mm_digest`, `mm_divergence_detected`
 - `rreplay_progress_dropped`, `rreplay_range_dropped`: copies of frames that this node dropped, by the progress of the
   direct link of the origin and by the replay ids of the origin that it processed (a relayed copy can come long before
-  or after the frame on the direct link)
+  or after the frame on the direct link). The RDB has the processed replay ids of each origin (AUX `mm-seen`): a full
+  sync with merge and a restart from the RDB add them, so a copy of a frame that the merged data already has is dropped
+  when it comes later on another link
 - `rreplay_ranges`, `rreplay_ranges_overflow`: the ranges of processed replay ids that this node keeps (they go when the
   direct link of the origin passes them), and the oldest ranges removed because an origin had more than 65536 ranges
 - `mvcc_gc_progress_clock`, `mvcc_gc_busy`, `mvcc_gc_key_clock_scans`: the GC cutoff by progress, 1 while the GC has
