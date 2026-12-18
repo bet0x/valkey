@@ -10456,7 +10456,9 @@ static int mvccCollectionOldWriteSave(mvccOldWriteKey *k, int write_type, int db
 /* An old write of the full key that is not fresh: it is applied if each written key is fresh, or is a list key with list
  * writes that are concurrent with it (the write is newer than the base clock of the list), or is a hash, set or sorted
  * set key with element writes that are concurrent with it (mvccCollectionOldWriteSave()). Keep the newer writes of each
- * such key: mvccOldWriteRestore() applies them again after the write. Return NULL if the write is not applied for this reason. */
+ * such key: mvccOldWriteRestore() applies them again after the write. Return NULL if the write is not applied for this reason.
+ * A key that was a list keeps its list state after a write of another type. Thus the list rules apply only to a list key
+ * (also an empty list: a missing key with the list type in its element entry). */
 static list *mvccOldWriteSave(struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break) {
     if (cmd == NULL || mvccIsSequenceWrite(cmd) || ts == 0 || dbid < 0 || cmd->proc == mvccrestoreCommand) return NULL;
     getKeysResult result;
@@ -10472,10 +10474,10 @@ static list *mvccOldWriteSave(struct serverCommand *cmd, robj **argv, int argc, 
         k->key = argv[pos];
         incrRefCount(k->key);
         k->type = -1;
-        if (!mmListKeyIsConcurrent(dbid, argv[pos], ts, tie_break)) {
-            robj *o = lookupKeyReadWithFlags(createDatabaseIfNeeded(dbid), argv[pos], LOOKUP_NOEFFECTS);
-            mvccKeyElems *e = mvccGetKeyElems(dbid, argv[pos], 0);
-            int key_type = o ? o->type : (e ? e->type : -1);
+        robj *o = lookupKeyReadWithFlags(createDatabaseIfNeeded(dbid), argv[pos], LOOKUP_NOEFFECTS);
+        mvccKeyElems *e = mvccGetKeyElems(dbid, argv[pos], 0);
+        int key_type = o ? o->type : (e ? e->type : -1);
+        if (key_type != OBJ_LIST || !mmListKeyIsConcurrent(dbid, argv[pos], ts, tie_break)) {
             int write_type = mvccOldWriteType(cmd, argv, argc, pos, result.keys[i].flags, dbid, key_type);
             k->ttl_write = mvccWriteSetsKeyTTL(cmd, argv, argc, result.keys[i].flags);
             if (!mvccCollectionOldWriteSave(k, write_type, dbid, ts, tie_break)) {

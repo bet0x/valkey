@@ -558,6 +558,21 @@ start_server {overrides {save {}}} {
     } {{zadd d:zp 1 low}} {
         assert_equal {a 5 b 6} [$nodeA zpopmin d:zp 2]
     }
+
+    $nodeA sadd d:pay b
+    set spay [$nodeA dump d:pay]
+    $nodeA del d:pay
+    mm_derived_check $nodeA $nodeB {RESTORE of another node and a newer SADD to a key that was a list} {d:wl} {} {
+        $nodeA rpush d:wl x y
+        $nodeA del d:wl
+        $nodeA sadd d:wl a
+    } [list [list restore d:wl 0 $spay replace]] {
+        $nodeA sadd d:wl c
+    }
+    test {MM write from other keys: an old RESTORE keeps the newer SADD of a key that was a list} {
+        assert_equal {b c} [lsort [$nodeA smembers d:wl]]
+        assert_equal {b c} [lsort [$nodeB smembers d:wl]]
+    }
     mm_derived_check $nodeA $nodeB {ZPOPMAX of all members with a concurrent ZADD} {d:zpa} {} {
         $nodeA zadd d:zpa 1 a 2 b
     } {{zadd d:zpa 9 high}} {
@@ -1297,6 +1312,42 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         $X config set multi-master yes
         assert_equal [status $X mm_digest] [status $Y mm_digest]
         assert_equal OK [$X debug mm-digest-check]
+    }
+
+    # The DUMP payload of a key that the commands make (each {command ...}, KEY is the key name). Frames make the key
+    # and remove it on both nodes, so the nodes stay the same.
+    proc mmq_payload {X name cmds} {
+        set key q:pl:$name
+        set ts 50
+        foreach c [concat $cmds {{DEL KEY}}] {
+            incr ts
+            set rid [incr ::mmq_rid]
+            if {$c eq {DEL KEY}} {set dump [$X dump $key]}
+            foreach level {-1 0} {
+                set p [valkey_client $level]
+                $p select 9
+                assert_equal OK [$p replconf capa rreplay-peer]
+                $p rreplay [format %040d 91] 9 $rid $ts {*}[string map [list KEY $key] $c]
+                $p close
+            }
+        }
+        return $dump
+    }
+
+    # A key that was a list keeps its list state after a delete. An old write of the full key of a set, a hash or a
+    # sorted set keeps the newer element writes of the key also then.
+    test {MM old write of the full key keeps the newer element writes of a key that was a list} {
+        set lpay [mmq_payload $X l {{RPUSH KEY x y}}]
+        set spay [mmq_payload $X s {{SADD KEY b}}]
+        set hpay [mmq_payload $X h {{HSET KEY g b}}]
+        set zpay [mmq_payload $X z {{ZADD KEY 2 b}}]
+        set wasl [list [list 100 RESTORE KEY 0 $lpay REPLACE] {150 DEL KEY}]
+        mmq_converge $X $Y q:owl:s [concat $wasl {{200 SADD KEY a}}] [list [list 300 RESTORE KEY 0 $spay REPLACE] {400 SADD KEY c}]
+        assert_equal {b c} [lsort [$X smembers q:owl:s:0]]
+        mmq_converge $X $Y q:owl:h [concat $wasl {{200 HSET KEY f a}}] [list [list 300 RESTORE KEY 0 $hpay REPLACE] {400 HSET KEY h c}]
+        assert_equal {g b h c} [$X hgetall q:owl:h:0]
+        mmq_converge $X $Y q:owl:z [concat $wasl {{200 ZADD KEY 1 a}}] [list [list 300 RESTORE KEY 0 $zpay REPLACE] {400 ZADD KEY 3 c}]
+        assert_equal {b 2 c 3} [$X zrange q:owl:z:0 0 -1 WITHSCORES]
     }
 }
 }
