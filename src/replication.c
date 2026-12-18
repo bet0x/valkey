@@ -1973,6 +1973,7 @@ static void mvccLoadRdbOpsStates(const rdbSaveInfo *rsi);
 static int mvccListAuxDecode(sds aux, const char **mk, size_t *mklen, const char **enc, size_t *enclen);
 static sds mvccFindPeerList(const rdbSaveInfo *rsi, sds mvcc_key);
 static int mvccApplyOldKeyDelete(int dbid, robj *keyobj, uint64_t ts, const char *tie_break);
+static void mvccApplyLostTypeConflict(int dbid, robj *keyobj, uint64_t ts, const char *tie_break);
 static void mvccGetValueClock(int dbid, robj *keyobj, uint64_t *ts, char **tie_break);
 static int mvccKeyIsFresh(int dbid, robj *keyobj, uint64_t ts, const char *tie_break);
 static void mvccMergeTypeConflictsAfterLoad(void);
@@ -5653,7 +5654,7 @@ static void mvccMergeTypeConflictsAfterLoad(void) {
     listRewind(mvcc_merge_type_conflicts, &li);
     while ((ln = listNext(&li)) != NULL) {
         mvccMergeTypeConflict *t = listNodeValue(ln);
-        mvccApplyOldKeyDelete(t->dbid, t->key, t->ts, t->tie_break);
+        mvccApplyLostTypeConflict(t->dbid, t->key, t->ts, t->tie_break);
         decrRefCount(t->key);
         sdsfree(t->tie_break);
         zfree(t);
@@ -6755,10 +6756,25 @@ static void mvccStreamApplyOldDelete(int dbid, robj *keyobj, robj *o, mvccKeyEle
     if (!keep_ttl && getExpire(createDatabaseIfNeeded(dbid), keyobj) != -1) mvccExecLocal(dbid, mvccArgv(2, "PERSIST", keyobj), 2);
 }
 
+/* An old delete (clock ts) of a string key with a newer value and its own TTL clock (a SET with KEEPTTL, or another
+ * string write that keeps the TTL, came after the last TTL write). The value stays. The TTL of the key goes if the last
+ * TTL write is older than ts, and ts becomes the TTL clock: in clock order the delete removed the key with its TTL, and
+ * the newer write that keeps the TTL then had no TTL to keep. Return 1 if the TTL clock changed. */
+static int mvccApplyOldStringDelete(int dbid, robj *keyobj, mvccKeyElems *e, uint64_t ts, const char *tie_break) {
+    if (!server.active_replica || !server.multi_master || !mvccClockIsNewer(ts, tie_break, &e->meta)) return 0;
+    serverDb *db = createDatabaseIfNeeded(dbid);
+    mvccMarkKey(dbid, keyobj);
+    if (getExpire(db, keyobj) != -1) mvccExecLocal(dbid, mvccArgv(2, "PERSIST", keyobj), 2);
+    mvccClockSet(&e->meta, ts, tie_break);
+    e->expire = -1;
+    return 1;
+}
+
 /* Apply an old delete of the full key (DEL or a flush, clock ts) to a hash, set, sorted set or stream that has newer element writes.
  * Elements that are not newer than ts go. Newer elements, with their values and field TTLs, stay. The key TTL stays only if it is newer than ts.
  * A stream gets it in place (mvccStreamApplyOldDelete()): its consumer groups that are newer than ts stay. A list key gets it as
  * LISTOP RESET (mmListApplyOldDelete()). A list that a frame of a node without list IDs changed gets the full-value repair.
+ * A string key with its own TTL clock gets it as a TTL write (mvccApplyOldStringDelete()).
  * Return 1 if the delete changed the key or its clocks (the reset clock is the clock of the delete), 0 if it changed nothing. */
 static int mvccApplyOldKeyDelete(int dbid, robj *keyobj, uint64_t ts, const char *tie_break) {
     serverDb *db = createDatabaseIfNeeded(dbid);
@@ -6767,6 +6783,7 @@ static int mvccApplyOldKeyDelete(int dbid, robj *keyobj, uint64_t ts, const char
     if ((o == NULL || o->type == OBJ_LIST) && !native && mmListApplyOldDelete(dbid, keyobj, ts, tie_break)) mvccMarkKey(dbid, keyobj);
     o = lookupKeyReadWithFlags(db, keyobj, LOOKUP_NOEFFECTS);
     mvccKeyElems *e = mvccGetKeyElems(dbid, keyobj, 0);
+    if (e != NULL && o != NULL && o->type == OBJ_STRING) return mvccApplyOldStringDelete(dbid, keyobj, e, ts, tie_break);
     if (e == NULL || !mvccClockIsNewer(ts, tie_break, &e->reset)) return 0;
     mvccMarkKey(dbid, keyobj);
     if (native) {
@@ -6869,6 +6886,15 @@ static int mvccApplyOldKeyDelete(int dbid, robj *keyobj, uint64_t ts, const char
         e->expire = -1;
     }
     return 1;
+}
+
+/* A write of another type with clock ts lost a type conflict on keyobj: it is an old DEL of the key
+ * (mvccApplyOldKeyDelete()). A write of another type that replaces a key keeps the TTL (replicationMVCCKeyExpired()),
+ * so a string key with a newer value keeps its TTL: such a write changes nothing on it. */
+static void mvccApplyLostTypeConflict(int dbid, robj *keyobj, uint64_t ts, const char *tie_break) {
+    robj *o = lookupKeyReadWithFlags(createDatabaseIfNeeded(dbid), keyobj, LOOKUP_NOEFFECTS);
+    if (o != NULL && o->type == OBJ_STRING) return;
+    mvccApplyOldKeyDelete(dbid, keyobj, ts, tie_break);
 }
 
 /* DEL and UNLINK with LWW for each key. A key that is newer than the delete stays, but its element writes that are older than the delete go.
@@ -10454,12 +10480,25 @@ static robj **mvccBuildFreshMsetPayload(struct serverCommand *cmd, robj **argv, 
     return subset;
 }
 
-/* A conditional string write of a peer is applied as the plain write: SETNX as SET, MSETNX as MSET, and SET or MSETEX
- * without NX, XX, IFEQ and IFNE. The origin applied the write, so it wins as a normal write. Another node can have
- * another value, so the condition can give another result there. Return the new payload, or NULL if the write has no
- * condition. */
-static robj **mvccUnconditionalStringPayload(struct serverCommand **cmdp, robj **argv, int argc, int *out_argc) {
+/* A conditional write of a peer is applied as the plain write: SETNX as SET, MSETNX as MSET, SET or MSETEX without NX,
+ * XX, IFEQ and IFNE, and with multi-master RESTORE with REPLACE (the condition of RESTORE is that the key does not
+ * exist). The origin applied the write, so it wins as a normal write. Another node can have another value, so the
+ * condition can give another result there. Return the new payload, or NULL if the write has no condition. */
+static robj **mvccUnconditionalPayload(struct serverCommand **cmdp, robj **argv, int argc, int *out_argc) {
     struct serverCommand *cmd = *cmdp;
+    if (cmd->proc == restoreCommand) {
+        if (!server.active_replica || !server.multi_master || argc < 4) return NULL;
+        for (int i = 4; i < argc; i++)
+            if (sdsEncodedObject(argv[i]) && !strcasecmp(objectGetVal(argv[i]), "REPLACE")) return NULL;
+        robj **out = zmalloc(sizeof(robj *) * (argc + 1));
+        for (int i = 0; i < argc; i++) {
+            out[i] = argv[i];
+            incrRefCount(out[i]);
+        }
+        out[argc] = createStringObject("REPLACE", 7);
+        *out_argc = argc + 1;
+        return out;
+    }
     if (cmd->proc == setnxCommand || cmd->proc == msetnxCommand) {
         int set = cmd->proc == setnxCommand;
         robj **out = cloneArgvWithRef(argv, argc);
@@ -16273,7 +16312,7 @@ static int mvccResolveTypeConflicts(struct serverCommand *cmd, robj **argv, int 
             mvccClockSet(&te->reset, te->value.ts, te->value.tie_break);
             te->type = -1;
         } else {
-            mvccApplyOldKeyDelete(dbid, argv[pos], ts, tie_break);
+            mvccApplyLostTypeConflict(dbid, argv[pos], ts, tie_break);
             lost = 1;
         }
     }
@@ -16303,19 +16342,40 @@ static int mvccIsOldStreamTrim(struct serverCommand *cmd, robj **argv, int argc)
 static int rreplayApplyPayloadLWW(client *c, struct serverCommand *payload_cmd, robj **payload_argv, int payload_argc, long long dbid, uint64_t mvcc_ts, const char *replay_tie_break);
 static int rreplayApplyPayload(client *c, struct serverCommand *payload_cmd, robj **payload_argv, int payload_argc, long long dbid, uint64_t mvcc_ts, const char *replay_tie_break);
 
-/* A string write of the full key of a peer (SET, MSET, MSETEX, not with KEEPTTL) also writes the TTL of its keys. For a
- * key where the write is older than the value, its TTL part is a TTL write (PEXPIREAT of its TTL, or PERSIST) with the
- * clock of the write, applied if it is newer than the last TTL write. Thus the TTL of the key is the TTL of the newest
- * TTL write in each order, also when a newer SET with KEEPTTL came first. Return 1 if such a TTL part was applied: a
- * write that is older than the value and the TTL is a stale frame (rreplay_stale_relayed). */
+/* The TTL part of a RESTORE: -1 for no TTL (TTL 0), else the absolute TTL (ms). A relative TTL starts at the clock ts
+ * of the write. IDLETIME and FREQ are local LRU and LFU data, not a part of the TTL. Return 0 if the TTL is not valid. */
+static int mvccRestoreTTL(robj **argv, int argc, uint64_t ts, long long *when) {
+    long long ttl;
+    if (argc < 4 || getLongLongFromObject(argv[2], &ttl) != C_OK || ttl < 0) return 0;
+    int absttl = 0;
+    for (int i = 4; i < argc; i++)
+        if (sdsEncodedObject(argv[i]) && !strcasecmp(objectGetVal(argv[i]), "ABSTTL")) absttl = 1;
+    if (!absttl && ttl > LLONG_MAX - (long long)(ts / 1000)) return 0;
+    *when = ttl == 0 ? -1 : ttl + (absttl ? 0 : (long long)(ts / 1000));
+    return 1;
+}
+
+/* A string write of the full key of a peer (SET, MSET, MSETEX, not with KEEPTTL, and with multi-master a RESTORE, also
+ * the RESTORE of a derived write such as RENAME, COPY or MOVE) also writes the TTL of its keys. For a string key where
+ * the write is older than the value, its TTL part is a TTL write (PEXPIREAT of its TTL, or PERSIST) with the clock
+ * of the write, applied if it is newer than the last TTL write. Thus the TTL of the key is the TTL of the newest TTL
+ * write in each order, also when a newer SET with KEEPTTL came first. Return 1 if such a TTL part was applied: a write
+ * that is older than the value and the TTL is a stale frame (rreplay_stale_relayed). */
 static int mvccApplyStaleStringTTL(client *c, struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break) {
-    if (ts == 0 || dbid < 0 || (cmd->proc != setCommand && cmd->proc != msetCommand && cmd->proc != msetexCommand)) return 0;
-    if (!mvccWriteSetsKeyTTL(cmd, argv, argc, CMD_KEY_OW)) return 0;
-    int first = cmd->proc == msetexCommand ? 2 : 1;
-    int end = cmd->proc == msetCommand ? argc : mvccStringWriteOptionsStart(cmd, argv, argc);
-    if (end < 0) return 0;
+    if (ts == 0 || dbid < 0) return 0;
+    int first = 1, end;
     long long when = -1;
-    for (int i = end; i + 1 < argc; i++) {
+    if (cmd->proc == restoreCommand) {
+        if (!server.active_replica || !server.multi_master || !mvccRestoreTTL(argv, argc, ts, &when)) return 0;
+        end = 3;
+    } else {
+        if (cmd->proc != setCommand && cmd->proc != msetCommand && cmd->proc != msetexCommand) return 0;
+        if (!mvccWriteSetsKeyTTL(cmd, argv, argc, CMD_KEY_OW)) return 0;
+        first = cmd->proc == msetexCommand ? 2 : 1;
+        end = cmd->proc == msetCommand ? argc : mvccStringWriteOptionsStart(cmd, argv, argc);
+        if (end < 0) return 0;
+    }
+    for (int i = end; i + 1 < argc && cmd->proc != restoreCommand; i++) {
         if (!sdsEncodedObject(argv[i])) continue;
         sds opt = objectGetVal(argv[i]);
         long long v;
@@ -16442,7 +16502,7 @@ static int rreplayApplyPayload(client *c, struct serverCommand *payload_cmd, rob
         return r < 0 ? RREPLAY_APPLY_ERR : (r ? RREPLAY_APPLY_RELAY : RREPLAY_APPLY_STALE);
     }
     int plain_argc = 0;
-    robj **plain = mvccUnconditionalStringPayload(&payload_cmd, payload_argv, payload_argc, &plain_argc);
+    robj **plain = mvccUnconditionalPayload(&payload_cmd, payload_argv, payload_argc, &plain_argc);
     if (plain) {
         payload_argv = plain;
         payload_argc = plain_argc;

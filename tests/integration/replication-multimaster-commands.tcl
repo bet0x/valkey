@@ -1017,6 +1017,131 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         assert_equal [list c $far] [list [$X get q:kt5:0] [$X pexpiretime q:kt5:0]]
     }
 
+    # A RESTORE of a string is a write of the full key with a TTL part, as SET. A derived write (RENAME, COPY, MOVE) goes
+    # out as RESTORE <key> <abs-ttl|0> <payload> REPLACE ABSTTL, and its source as DEL. When the RESTORE is older than
+    # the value, its TTL part is a TTL write with its clock. An old DEL removes an older TTL of a string that a newer
+    # write with KEEPTTL kept. A lost write of another type keeps the TTL. All orders give the clock-order result.
+    test {MM conditional writes: RESTORE, DEL and a lost type conflict of a string keep the TTL of the newest TTL write in each order} {
+        set p [valkey_client -1]
+        set p2 [valkey_client 0]
+        set rid [incr ::mmq_rid]
+        foreach c [list $p $p2] {
+            $c select 9
+            assert_equal OK [$c replconf capa rreplay-peer]
+            $c rreplay [format %040d 90] 9 $rid 50 MSET q:rsrc hello
+            $c rreplay [format %040d 91] 9 $rid 50 HSET q:rhsrc f v
+        }
+        set dump [$X dump q:rsrc]
+        set hdump [$X dump q:rhsrc]
+        set rid [incr ::mmq_rid]
+        foreach c [list $p $p2] {
+            $c rreplay [format %040d 90] 9 $rid 60 DEL q:rsrc q:rhsrc
+            $c close
+        }
+        set base [list {100 SET KEY base} [list 150 PEXPIREAT KEY $far2]]
+        mmq_converge $X $Y q:rs1 $base [list [list 200 RESTORE KEY $far $dump REPLACE ABSTTL] {250 SET KEY c KEEPTTL}]
+        assert_equal [list c $far] [list [$X get q:rs1:0] [$X pexpiretime q:rs1:0]]
+        mmq_converge $X $Y q:rs2 $base [list [list 200 RESTORE KEY 0 $dump REPLACE ABSTTL] {250 SET KEY c KEEPTTL}]
+        assert_equal [list c -1] [list [$X get q:rs2:0] [$X pexpiretime q:rs2:0]]
+        mmq_converge $X $Y q:rs3 $base [list [list 200 RESTORE KEY 0 $dump] {250 SET KEY c KEEPTTL}]
+        assert_equal [list c -1] [list [$X get q:rs3:0] [$X pexpiretime q:rs3:0]]
+        set t0 [clock microseconds]
+        mmq_converge $X $Y q:rs4 [list [list $t0 SET KEY base] [list [expr {$t0 + 1000}] PEXPIREAT KEY $far2]] \
+            [list [list [expr {$t0 + 2000}] RESTORE KEY 3600000 $dump REPLACE IDLETIME 5] [list [expr {$t0 + 3000}] SET KEY c KEEPTTL]]
+        assert_equal [list c [expr {$t0 / 1000 + 2 + 3600000}]] [list [$X get q:rs4:0] [$X pexpiretime q:rs4:0]]
+        mmq_converge $X $Y q:rs5 {{100 SET KEY base}} [list [list 200 RESTORE KEY $far $dump REPLACE ABSTTL] [list 220 PEXPIREAT KEY $far2] {250 SET KEY c KEEPTTL}]
+        assert_equal [list c $far2] [list [$X get q:rs5:0] [$X pexpiretime q:rs5:0]]
+        mmq_converge $X $Y q:rs6 [list {100 SET KEY base} [list 230 PEXPIREAT KEY $far2]] [list [list 200 RESTORE KEY $far $dump REPLACE ABSTTL] {250 SET KEY c KEEPTTL}]
+        assert_equal [list c $far2] [list [$X get q:rs6:0] [$X pexpiretime q:rs6:0]]
+        mmq_converge $X $Y q:rs7 $base {{200 DEL KEY} {250 SET KEY c KEEPTTL}}
+        assert_equal [list c -1] [list [$X get q:rs7:0] [$X pexpiretime q:rs7:0]]
+        mmq_converge $X $Y q:rs8 $base {{200 UNLINK KEY KEYb} {250 SET KEY c KEEPTTL}}
+        assert_equal [list c -1] [list [$X get q:rs8:0] [$X pexpiretime q:rs8:0]]
+        mmq_converge $X $Y q:rs9 $base {{200 HSET KEY f a} {250 SET KEY c KEEPTTL}}
+        assert_equal [list c $far2] [list [$X get q:rs9:0] [$X pexpiretime q:rs9:0]]
+        mmq_converge $X $Y q:rs10 $base [list [list 200 RESTORE KEY $far $hdump REPLACE ABSTTL] {250 SET KEY c KEEPTTL}]
+        assert_equal [list c $far] [list [$X get q:rs10:0] [$X pexpiretime q:rs10:0]]
+    }
+
+    # A RESTORE without REPLACE of a peer: the origin applied it (the key was missing there), so it wins as a write of
+    # the full key, also where the key exists. An older RESTORE loses to the newer value.
+    test {MM conditional writes: RESTORE without REPLACE of a peer converges in each order} {
+        set p [valkey_client -1]
+        set p2 [valkey_client 0]
+        set rid [incr ::mmq_rid]
+        foreach c [list $p $p2] {
+            $c select 9
+            assert_equal OK [$c replconf capa rreplay-peer]
+            $c rreplay [format %040d 90] 9 $rid 50 SET q:rnsrc hello
+        }
+        set dump [$X dump q:rnsrc]
+        set rid [incr ::mmq_rid]
+        foreach c [list $p $p2] {
+            $c rreplay [format %040d 90] 9 $rid 60 DEL q:rnsrc
+            $c close
+        }
+        mmq_converge $X $Y q:rn1 {} [list {100 SET KEY base} [list 200 RESTORE KEY $far $dump ABSTTL]]
+        assert_equal [list hello $far] [list [$X get q:rn1:0] [$X pexpiretime q:rn1:0]]
+        mmq_converge $X $Y q:rn2 {} [list {300 SET KEY base} [list 200 RESTORE KEY $far $dump ABSTTL]]
+        assert_equal [list base -1] [list [$X get q:rn2:0] [$X pexpiretime q:rn2:0]]
+        mmq_converge $X $Y q:rn3 {} [list {100 HSET KEY f a} [list 200 RESTORE KEY 0 $dump]]
+        assert_equal [list string hello] [list [$X type q:rn3:0] [$X get q:rn3:0]]
+    }
+
+    # The TTL part of an old RESTORE of a string, and an old DEL of a string with a newer value, are applied only if they
+    # are newer than the last TTL write: else the frame is stale.
+    test {MM conditional writes: an old RESTORE or DEL of a string with a newer TTL part is applied, else it is a stale frame} {
+        set p [valkey_client -1]
+        set p2 [valkey_client 0]
+        set rid [incr ::mmq_rid]
+        foreach c [list $p $p2] {
+            $c select 9
+            assert_equal OK [$c replconf capa rreplay-peer]
+            $c rreplay [format %040d 90] 9 $rid 50 SET q:rtsrc hello
+        }
+        set dump [$X dump q:rtsrc]
+        set j 70
+        foreach {frame stale} [list {60 DEL q:rtsrc} 0 {100 SET q:rt base} 0 [list 150 PEXPIREAT q:rt $far2] 0 {300 SET q:rt c KEEPTTL} 0 \
+                                    [list 200 RESTORE q:rt $far $dump REPLACE ABSTTL] 0 [list 180 RESTORE q:rt 0 $dump REPLACE ABSTTL] 1 \
+                                    {100 SET q:rt2 base} 0 [list 150 PEXPIREAT q:rt2 $far2] 0 {300 SET q:rt2 c KEEPTTL} 0 \
+                                    {120 DEL q:rt2} 1 {200 DEL q:rt2} 0 {180 UNLINK q:rt2} 1] {
+            set origin [format %040d [incr j]]
+            set rid [incr ::mmq_rid]
+            foreach n [list $X $Y] c [list $p $p2] {
+                set before [status $n rreplay_stale_relayed]
+                $c rreplay $origin 9 $rid [lindex $frame 0] {*}[lrange $frame 1 end]
+                if {[status $n rreplay_stale_relayed] != $before + $stale} {fail "frame $frame: stale count [status $n rreplay_stale_relayed], before $before"}
+            }
+        }
+        $p close
+        $p2 close
+        assert_equal [list c $far] [list [$X get q:rt] [$X pexpiretime q:rt]]
+        assert_equal [list c $far] [list [$Y get q:rt] [$Y pexpiretime q:rt]]
+        assert_equal [list c -1 c -1] [list [$X get q:rt2] [$X pexpiretime q:rt2] [$Y get q:rt2] [$Y pexpiretime q:rt2]]
+        assert_equal [status $X mm_digest] [status $Y mm_digest]
+    }
+
+    # An old FLUSHDB is an old DEL of each newer key: it removes an older TTL of a string that a newer write with KEEPTTL
+    # kept. Database 10, so that the flush clock does not change the keys of the other tests.
+    test {MM conditional writes: an old FLUSHDB removes the older TTL of a string with a newer value in each order} {
+        set frames [list {100 SET q:fl base} [list 150 PEXPIREAT q:fl $far2] {200 FLUSHDB} {250 SET q:fl c KEEPTTL}]
+        set rid [incr ::mmq_rid]
+        foreach n [list $X $Y] level {-1 0} seq {{0 1 2 3} {0 1 3 2}} {
+            set c [valkey_client $level]
+            $c select 10
+            assert_equal OK [$c replconf capa rreplay-peer]
+            foreach j $seq {
+                set f [lindex $frames $j]
+                $c rreplay [format %040d [expr {80 + $j}]] 10 $rid [lindex $f 0] {*}[lrange $f 1 end]
+            }
+            $c close
+            $n select 10
+            assert_equal [list c -1] [list [$n get q:fl] [$n pexpiretime q:fl]]
+            $n select 9
+        }
+        assert_equal [status $X mm_digest] [status $Y mm_digest]
+    }
+
     # A frame of a string write that is older than the value and the TTL of the key changes nothing: it is a stale
     # frame (rreplay_stale_relayed). A frame with a newer TTL part is applied (its TTL clock), so it is not stale.
     test {MM conditional writes: a string write that is older than the value and the TTL of the key is a stale frame} {
@@ -1140,6 +1265,28 @@ start_server {overrides {save {}}} {
         assert_equal new [$N get q:ar2]
         assert_equal new [$N hget q:ar f]
         assert_equal 0 [status $N rreplay_stale_relayed]
+    }
+
+    # The rules of multi-master for RESTORE and for an old DEL of a string do not apply without multi-master.
+    test {Active replica without multi-master: RESTORE without REPLACE and an old DEL of a string work as before} {
+        set p [valkey_client -1]
+        $p select 9
+        assert_equal OK [$p replconf capa rreplay-peer]
+        set origin [format %040d 8]
+        set ts [clock microseconds]
+        set far [expr {[clock milliseconds] + 3600000}]
+        $N set q:arsrc hello
+        set dump [$N dump q:arsrc]
+        $p rreplay $origin 9 1 [expr {$ts + 1000}] SET q:ar3 base
+        $p rreplay $origin 9 2 [expr {$ts + 2000}] RESTORE q:ar3 0 $dump
+        assert_equal base [$N get q:ar3]
+        $p rreplay $origin 9 3 [expr {$ts + 1000}] SET q:ar4 base
+        $p rreplay $origin 9 4 [expr {$ts + 1500}] PEXPIREAT q:ar4 $far
+        $p rreplay $origin 9 5 [expr {$ts + 3000}] SET q:ar4 c KEEPTTL
+        $p rreplay $origin 9 6 [expr {$ts + 2000}] DEL q:ar4
+        $p rreplay $origin 9 7 [expr {$ts + 2500}] RESTORE q:ar4 0 $dump REPLACE
+        $p close
+        assert_equal [list c $far] [list [$N get q:ar4] [$N pexpiretime q:ar4]]
     }
 }
 }

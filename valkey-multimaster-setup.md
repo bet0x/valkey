@@ -445,6 +445,13 @@ valkey-cli -p 6379 CONFIG SET multi-master-no-forward no
       (no TTL), that is older than the value of the key but newer than its last TTL write, still sets the TTL of the
       key. Thus a newer `SET ... KEEPTTL` keeps the same TTL in each order of the frames. Such a write that is also
       older than the last TTL write changes nothing, and counts as a stale frame (`rreplay_stale_relayed`).
+    - `RESTORE` of a string has the same TTL rule, with `ABSTTL` or with a TTL from the time of the write (`0` is no
+      TTL; `IDLETIME` and `FREQ` stay local). This includes the writes that go to the peers as `RESTORE ... REPLACE
+      ABSTTL`: `RENAME`, `COPY`, `MOVE` and the other derived writes. A peer applies `RESTORE` without `REPLACE` as
+      `RESTORE ... REPLACE`, because the origin applied it; an older `RESTORE` still loses to a newer value.
+    - A `DEL`, `UNLINK` or flush that is older than the value of a string key, but newer than its last TTL write (a
+      newer `SET ... KEEPTTL` came first), removes the TTL of the key: in clock order the key had no TTL to keep. A
+      write of another type that loses to the string key does not change its TTL.
     - `HSETEX` with `KEEPTTL` goes to the peers as `HSETEX` of each field with the TTL that the field has after the
       command (`PXAT`, or no TTL). The value and the TTL of a hash field have one clock, and another node can have
       another TTL for the field.
