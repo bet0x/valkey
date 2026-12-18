@@ -126,8 +126,8 @@ typedef struct mmoKey {
     size_t *start;
     size_t nb, capb;
     size_t n;
-    uint64_t bar_ts[3];
-    sds bar_tb[3];
+    uint64_t bar_ts[4];
+    sds bar_tb[4];
     uint64_t abs_sum;
     uint8_t bar_stale;
     hashtable *elems;
@@ -372,7 +372,7 @@ static void mmoKeyEmpty(mmoKey *k, int free_entries) {
     k->nb = k->capb = 0;
     mmo.entries -= k->n;
     k->n = 0;
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 4; i++) {
         sdsfree(k->bar_tb[i]);
         k->bar_tb[i] = NULL;
         k->bar_ts[i] = 0;
@@ -570,6 +570,7 @@ static void mmoDelBlock(mmoKey *k, size_t at) {
 #define MMO_BAR 1
 #define MMO_HBAR 2
 #define MMO_KBAR 4
+#define MMO_RBAR 8
 
 /* Return 1 if the entry changes more than its own target in a rewind: it failed (a run again can give another
  * result), made the key or expired it. Such an entry in the tail makes a rewind undo all targets (mmoTailIsLocal()). */
@@ -577,13 +578,23 @@ static int mmoKeyLevelEntry(const mmoEntry *en) {
     return !(en->flags & MMO_CHANGED) || (en->flags & (MMO_CREATED | MMO_EXPIRED));
 }
 
-static int mmoBarIdx(int which) {
-    return which == MMO_BAR ? 0 : (which == MMO_HBAR ? 1 : 2);
+/* Return 1 if the entry is a range write of a string: SETRANGE, SETBIT or BITFIELD with a valid range, on a string
+ * that existed, which did not expire the key. Such a write reads and writes only the bytes of its range, and makes the
+ * string at least as long as the end of its range (if the range is not empty). So two range writes on other bytes
+ * commute, and the length after them is the maximum of the lengths (mmoRangeApply()). */
+static int mmoRangeEntry(const mmoEntry *en) {
+    if (en->kind != MMO_STRING || (en->cmd != MMO_CMD_SETRANGE && en->cmd != MMO_CMD_SETBIT && en->cmd != MMO_CMD_BITFIELD)) return 0;
+    return en->x != NULL && (en->flags & MMO_EXISTED) && !(en->flags & (MMO_FULL | MMO_CREATED | MMO_EXPIRED));
 }
 
-/* The three barriers of a key: the newest entry that is not a plain counter write (MMO_BAR, the barrier of
+static int mmoBarIdx(int which) {
+    return which == MMO_BAR ? 0 : (which == MMO_HBAR ? 1 : (which == MMO_KBAR ? 2 : 3));
+}
+
+/* The four barriers of a key: the newest entry that is not a plain counter write (MMO_BAR, the barrier of
  * mmoCommutes()), the newest entry that is not an entry of a run of HyperLogLog writes (MMO_HBAR, the barrier of
- * mmoHllCommutes()) and the newest entry that mmoKeyLevelEntry() accepts (MMO_KBAR, the barrier of mmoTailIsLocal()).
+ * mmoHllCommutes()), the newest entry that mmoKeyLevelEntry() accepts (MMO_KBAR, the barrier of mmoTailIsLocal()) and
+ * the newest entry that is not a range write (MMO_RBAR, the barrier of mmoRangeCommutes()).
  * The removal of a barrier entry only marks the barrier as stale (k->bar_stale): a stale barrier is newer than the
  * real one, and mmoBarrier() finds it again when it is read. So a removal of many entries is O(1) for each entry. */
 static void mmoBarrierSet(mmoKey *k, int which, const mmoEntry *en) {
@@ -596,7 +607,8 @@ static void mmoBarrierSet(mmoKey *k, int which, const mmoEntry *en) {
 static int mmoIsBarrierEntry(int which, const mmoEntry *en) {
     if (which == MMO_BAR) return !mmoPlain(en);
     if (which == MMO_HBAR) return !mmoPlainHll(en);
-    return mmoKeyLevelEntry(en);
+    if (which == MMO_KBAR) return mmoKeyLevelEntry(en);
+    return !mmoRangeEntry(en);
 }
 
 /* Find the barrier "which" again if it is stale: walk from the newest entry to the first barrier entry. */
@@ -616,7 +628,7 @@ static void mmoBarrier(mmoKey *k, int which) {
  * the real one. */
 static void mmoAccountAdd(mmoKey *k, mmoEntry *en) {
     if (mmoPlain(en)) k->abs_sum = mmoSatAdd(k->abs_sum, mmoAbs(en->delta));
-    for (int which = MMO_BAR; which <= MMO_KBAR; which <<= 1) {
+    for (int which = MMO_BAR; which <= MMO_RBAR; which <<= 1) {
         if (!mmoIsBarrierEntry(which, en)) continue;
         int i = mmoBarIdx(which);
         if (k->bar_tb[i] == NULL || mmoClockCmp(en->ts, en->tb, k->bar_ts[i], k->bar_tb[i]) > 0) {
@@ -628,7 +640,7 @@ static void mmoAccountAdd(mmoKey *k, mmoEntry *en) {
 
 static void mmoAccountRemove(mmoKey *k, mmoEntry *en) {
     if (mmoPlain(en) && k->abs_sum != UINT64_MAX) k->abs_sum -= mmoAbs(en->delta);
-    for (int which = MMO_BAR; which <= MMO_KBAR; which <<= 1) {
+    for (int which = MMO_BAR; which <= MMO_RBAR; which <<= 1) {
         int i = mmoBarIdx(which);
         if (mmoIsBarrierEntry(which, en) && k->bar_tb[i] && mmoClockCmp(en->ts, en->tb, k->bar_ts[i], k->bar_tb[i]) == 0)
             k->bar_stale |= which;
@@ -1042,6 +1054,31 @@ int mmOpsBitfieldSpan(robj **in, int inc, uint64_t *lo, uint64_t *hi) {
     return 1;
 }
 
+/* The bytes that a string write changes: [*lo, *lo + *span), len is the length of the string. Return 0 if the undo
+ * record must keep the full value: INCRBYFLOAT, HyperLogLog, a command that is not valid, or a range past the limit of
+ * the string length (the write fails). */
+static int mmoStringRange(const mmoEntry *en, robj **argv, int argc, uint64_t len, uint64_t *lo, uint64_t *span) {
+    uint64_t l = 0, h = 0;
+    long long v;
+    if (en->cmd == MMO_CMD_APPEND) {
+        *lo = len;
+        *span = stringObjectLen(argv[2]);
+        return 1;
+    } else if (en->cmd == MMO_CMD_SETRANGE && getLongLongFromObject(argv[2], &v) == C_OK && v >= 0) {
+        l = (uint64_t)v;
+        h = l + stringObjectLen(argv[3]);
+    } else if (en->cmd == MMO_CMD_SETBIT && getLongLongFromObject(argv[2], &v) == C_OK && v >= 0) {
+        l = (uint64_t)v >> 3;
+        h = l + 1;
+    } else if (en->cmd != MMO_CMD_BITFIELD || mmOpsBitfieldSpan(argv, argc, &l, &h) == 0) {
+        return 0;
+    }
+    if (h > (uint64_t)server.proto_max_bulk_len) return 0;
+    *lo = l;
+    *span = h - l;
+    return 1;
+}
+
 /* Keep in en the undo record of a string write: the bytes of the range that the write changes and the old length,
  * or the full value (INCRBYFLOAT, HyperLogLog, a command that is not valid). The undo of a counter write subtracts
  * its delta (MMO_DELTA). A HyperLogLog write after an entry of a run of HyperLogLog writes (prev, the entry before en in
@@ -1066,32 +1103,16 @@ static void mmoCaptureString(serverDb *db, robj *key, mmoEntry *en, robj **argv,
     if (when != -1) mmoExt(en)->expire = when;
     robj *dec = getDecodedObject(o);
     sds s = objectGetVal(dec);
-    uint64_t len = sdslen(s), lo = 0, hi = 0, span = 0;
-    int full = 0;
-    long long v;
-    if (en->cmd == MMO_CMD_APPEND) {
-        lo = hi = len;
-        span = stringObjectLen(argv[2]);
-    } else if (en->cmd == MMO_CMD_SETRANGE && getLongLongFromObject(argv[2], &v) == C_OK && v >= 0) {
-        lo = (uint64_t)v;
-        hi = lo + stringObjectLen(argv[3]);
-    } else if (en->cmd == MMO_CMD_SETBIT && getLongLongFromObject(argv[2], &v) == C_OK && v >= 0) {
-        lo = (uint64_t)v >> 3;
-        hi = lo + 1;
-    } else if (en->cmd == MMO_CMD_BITFIELD) {
-        int r = mmOpsBitfieldSpan(argv, argc, &lo, &hi);
-        full = r == 0;
-    } else {
-        full = 1;
-    }
-    if (full) {
+    uint64_t len = sdslen(s), lo = 0, span = 0;
+    if (!mmoStringRange(en, argv, argc, len, &lo, &span)) {
         en->flags |= MMO_FULL;
         en->bytes = sdsdup(s);
     } else {
         mmoUndoExt *x = mmoExt(en);
         x->old_len = len;
-        x->span = span ? span : hi - lo;
+        x->span = span;
         x->off = lo;
+        uint64_t hi = en->cmd == MMO_CMD_APPEND ? lo : lo + span;
         uint64_t a = lo < len ? lo : len, b = hi < len ? hi : len;
         en->bytes = sdsnewlen(s + a, b > a ? b - a : 0);
     }
@@ -1371,6 +1392,8 @@ static robj *mmoStringValue(sds bytes) {
     return createStringObject(bytes, sdslen(bytes));
 }
 
+/* Undo a string write. The record of a range keeps the old length and the old bytes of the start of the range: the
+ * rest of the range before the old length was zeros (mmoRangeApply() can make the old length longer). */
 static void mmoUndoString(serverDb *db, robj *key, mmoEntry *en) {
     robj *o = dbFind(db, objectGetVal(key));
     if (en->flags & MMO_CREATED) {
@@ -1412,8 +1435,35 @@ static void mmoUndoString(serverDb *db, robj *key, mmoEntry *en) {
     else if (sdslen(s) < old_len)
         s = sdsgrowzero(s, old_len);
     if (sdslen(en->bytes)) memcpy(s + mmoOff(en), en->bytes, sdslen(en->bytes));
+    uint64_t done = mmoOff(en) + sdslen(en->bytes), end = mmoOff(en) + mmoSpan(en);
+    if (end > old_len) end = old_len;
+    if (end > done) memset(s + done, 0, end - done);
     objectSetVal(o, s);
     if (frame) mmContentRangeEnd(db);
+}
+
+/* Undo a range write (mmoRangeEntry()) in its range only: the old bytes, zeros for the rest of the range. The length
+ * does not change: the range writes that mmoRangeApply() runs again make the string as long as before. */
+static void mmoUndoRange(mmoKey *k, mmoEntry *en) {
+    if (!(en->flags & MMO_CHANGED)) return;
+    serverDb *db = createDatabaseIfNeeded(k->dbid);
+    robj *o = dbFind(db, objectGetVal(k->key));
+    uint64_t off = mmoOff(en), end = off + mmoSpan(en), len = stringObjectLen(o);
+    if (end > len) end = len;
+    if (off >= end) return;
+    mmoCtx ctx;
+    mmoBegin(&ctx, en->ts);
+    int frame = mmContentRangeBegin(db, k->key, (size_t)off, (size_t)end);
+    o = dbUnshareStringValue(db, k->key, o);
+    sds s = objectGetVal(o);
+    size_t n = en->bytes ? sdslen(en->bytes) : 0;
+    if (n > end - off) n = end - off;
+    if (n) memcpy(s + off, en->bytes, n);
+    memset(s + off + n, 0, end - off - n);
+    if (frame) mmContentRangeEnd(db);
+    signalModifiedKey(NULL, db, k->key);
+    mmoEnd(&ctx);
+    mmo.undone++;
 }
 
 static void mmoUndoElement(int dbid, robj *key, mmoEntry *en) {
@@ -2072,6 +2122,95 @@ static int mmoCommutes(mmoKey *k, mmoEntry *x) {
     return mmoSatAdd(mmoSatAdd(mmoAbs(v), mmoAbs(x->delta)), k->abs_sum) <= (uint64_t)LLONG_MAX;
 }
 
+/* Set the old length of the record of a range write that ran out of clock order to the length before it in clock order.
+ * The bytes of its range after that length were not in the string: a write there made the string longer. */
+static void mmoRangeFix(mmoKey *k, mmoEntry *en, uint64_t old_len) {
+    mmoUndoExt *x = mmoExt(en);
+    uint64_t keep = x->off < old_len ? old_len - x->off : 0;
+    if (keep > x->span) keep = x->span;
+    x->old_len = old_len;
+    if (!(en->flags & MMO_CHANGED) && x->span && x->off + x->span > old_len) {
+        robj *o = dbFind(createDatabaseIfNeeded(k->dbid), objectGetVal(k->key));
+        robj *dec = getDecodedObject(o);
+        sdsfree(en->bytes);
+        en->bytes = sdsnewlen((char *)objectGetVal(dec) + x->off, keep);
+        decrRefCount(dec);
+        en->flags |= MMO_CHANGED;
+    }
+    if (en->bytes && sdslen(en->bytes) > keep) sdssubstr(en->bytes, 0, keep);
+}
+
+/* Return 1 if the range write x (mmoRangeEntry()) can run on the current value, at index pos of the log (pos < k->n):
+ * all newer entries are range writes (they are newer than the barrier MMO_RBAR), the key is a string, and its TTL is
+ * after all entries. The range of x is [*lo, *lo + *span). */
+static int mmoRangeCommutes(mmoKey *k, mmoEntry *x, size_t pos, uint64_t *lo, uint64_t *span) {
+    if (x->kind != MMO_STRING || (x->cmd != MMO_CMD_SETRANGE && x->cmd != MMO_CMD_SETBIT && x->cmd != MMO_CMD_BITFIELD)) return 0;
+    mmoBarrier(k, MMO_RBAR);
+    if (k->bar_tb[3] && mmoClockCmp(k->bar_ts[3], k->bar_tb[3], x->ts, x->tb) > 0) return 0;
+    serverDb *db = createDatabaseIfNeeded(k->dbid);
+    robj *o = dbFind(db, objectGetVal(k->key));
+    if (o == NULL || o->type != OBJ_STRING) return 0;
+    long long when = getExpire(db, k->key);
+    if (when != -1 && when < (long long)(mmoAt(k, k->n - 1)->ts / 1000)) return 0;
+    int argc;
+    robj **argv = mmoEntryCmdArgv(k->key, x, &argc);
+    int ok = mmoStringRange(x, argv, argc, stringObjectLen(o), lo, span);
+    mmoFreeArgv(argv, argc);
+    return ok && mmoRangeEntry(mmoAt(k, pos));
+}
+
+/* Apply a range write x that mmoRangeCommutes() accepts at index pos of the log. The newer entries that write bytes of
+ * its range (and the newer entries that write bytes of those) are undone in their ranges, x runs, and they run again.
+ * The other newer entries stay: their old length becomes at least the end of x. The length before x is the old length
+ * of the entry at pos. Only the entries that write the same bytes run again: the other newer entries cost one compare
+ * each. All nodes (also a replica and the AOF load, which get MMOP) do the same steps on the same log. */
+static void mmoRangeApply(mmoKey *k, mmoEntry *x, size_t pos, uint64_t lo, uint64_t span) {
+    uint64_t len_at = mmoOldLen(mmoAt(k, pos)), end = span ? lo + span : 0, hl = lo, hh = lo + span;
+    mmoEntry **o = NULL;
+    uint64_t *prev = NULL;
+    size_t no = 0, cap = 0;
+    size_t j, off;
+    mmoLocate(k, pos, &j, &off);
+    for (; j < k->nb; j++, off = 0) {
+        for (size_t i = off; i < k->b[j]->n; i++) {
+            mmoEntry *en = k->b[j]->e[i];
+            uint64_t a = en->x->off, b = a + en->x->span;
+            if (span && b > a && a < hh && hl < b) {
+                if (no == cap) {
+                    cap = cap ? cap * 2 : 8;
+                    o = zrealloc(o, sizeof(mmoEntry *) * cap);
+                    prev = zrealloc(prev, sizeof(uint64_t) * cap);
+                }
+                o[no] = en;
+                prev[no++] = en->x->old_len;
+                if (a < hl) hl = a;
+                if (b > hh) hh = b;
+            } else if (en->x->old_len < end) {
+                en->x->old_len = end;
+            }
+        }
+    }
+    for (size_t i = no; i > 0; i--) {
+        mmoRemoveAt(k, mmoPosOf(k, o[i - 1]));
+        mmoUndoRange(k, o[i - 1]);
+    }
+    mmoRun(k, x);
+    mmoRangeFix(k, x, len_at);
+    mmoInsertSorted(k, x);
+    for (size_t i = 0; i < no; i++) {
+        if (!mmoFresh(k, o[i])) {
+            mmoEntryFree(o[i]);
+            continue;
+        }
+        mmoRun(k, o[i]);
+        mmoRangeFix(k, o[i], prev[i] > end ? prev[i] : end);
+        mmoInsertSorted(k, o[i]);
+    }
+    zfree(o);
+    zfree(prev);
+    mmo.commuted++;
+}
+
 /* Add a partial write to the log of its key and apply it, at the position of its clock.
  * A HyperLogLog write is applied to the current value when mmoHllCommutes() accepts it.
  * With rewind, the newer entries are undone and applied again after it (a frame), or a counter write is added to the
@@ -2094,6 +2233,11 @@ static int mmoInsert(mmoKey *k, mmoEntry *x, int rewind, mmoEmit *em) {
         mmoRun(k, x);
         mmoInsertAt(k, pos, x);
         mmo.commuted++;
+        return 1;
+    }
+    uint64_t lo, span;
+    if (pos < k->n && mmoRangeCommutes(k, x, pos, &lo, &span)) {
+        mmoRangeApply(k, x, pos, lo, span);
         return 1;
     }
     if (!rewind || pos == k->n) {
@@ -2886,6 +3030,9 @@ static robj *mmoUndoOnValue(robj *v, long long *expire, mmoEntry *en, robj *key,
                 else if (sdslen(s) < old_len)
                     s = sdsgrowzero(s, old_len);
                 if (sdslen(en->bytes)) memcpy(s + mmoOff(en), en->bytes, sdslen(en->bytes));
+                uint64_t done = mmoOff(en) + sdslen(en->bytes), end = mmoOff(en) + mmoSpan(en);
+                if (end > old_len) end = old_len;
+                if (end > done) memset(s + done, 0, end - done);
                 objectSetVal(v, s);
             }
             if (en->cmd == MMO_CMD_INCREX) *expire = mmoExpire(en);

@@ -110,6 +110,64 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         assert_equal "\x00Z\x00abq" [r get o:rng2:0]
     }
 
+    test {MM ops: range writes of other bytes of a string apply without a rewind in all orders} {
+        set rw [status r mm_ops_rewinds]
+        set cm [status r mm_ops_commuted]
+        mmo_converge $peer o:rc {{100 SET KEY abcdefgh}} {{200 OP SETBIT 70 1} {300 OP SETRANGE 12 xy} {250 OP BITFIELD SET u8 #20 65} {350 OP SETBIT 3 1}}
+        assert_equal "qbcdefgh\x02\x00\x00\x00xy\x00\x00\x00\x00\x00\x00A" [r get o:rc:0]
+        assert_equal $rw [status r mm_ops_rewinds]
+        assert_morethan [status r mm_ops_commuted] $cm
+    }
+
+    test {MM ops: range writes of the same bytes, writes that make the string longer and APPEND converge to the clock order} {
+        mmo_converge $peer o:rc2 {{100 SET KEY ab}} {{200 OP SETBIT 30 1} {300 OP SETBIT 31 1} {250 OP BITFIELD INCRBY u8 24 5} {400 OP APPEND zz} {350 OP SETRANGE 2 Q}}
+        assert_equal "abQ\x07zz" [r get o:rc2:0]
+        mmo_converge $peer o:rc3 {{100 SET KEY ab}} {{200 OP SETRANGE 1 x} {300 OP SETBIT 47 1} {250 OP SETBIT 38 1} {150 OP APPEND tail}}
+        assert_equal "axtakm" [r get o:rc3:0]
+        mmo_converge $peer o:rc4 {{100 SET KEY ab}} {{200 OP SETBIT 30 0} {300 OP SETRANGE 6 Z} {250 OP BITFIELD OVERFLOW FAIL INCRBY u8 0 200} {150 OP APPEND c}}
+        assert_equal "abc\x00\x00\x00Z" [r get o:rc4:0]
+        mmo_converge $peer o:rc5 {} {{200 OP SETBIT 10 1} {300 OP SETRANGE 0 Z} {250 OP SETBIT 30 1} {220 OP SETRANGE 5 q}}
+        assert_equal "Z \x00\x02\x00q" [r get o:rc5:0]
+        assert_equal OK [r debug mm-digest-check]
+    }
+
+    test {MM ops: random range writes and APPEND in any order give the value of the clock order} {
+        set t0 [expr {[clock microseconds] - 3600000000}]
+        set cm [status r mm_ops_commuted]
+        for {set round 0} {$round < 40} {incr round} {
+            expr {srand($round + 1)}
+            set frames {}
+            for {set i 1} {$i <= 40} {incr i} {
+                set ts [expr {$t0 + $round * 1000 + $i * 10}]
+                set kind [expr {int(rand() * 12)}]
+                set off [expr {int(rand() * 24)}]
+                if {$kind < 4} {
+                    lappend frames "$ts OP SETBIT [expr {$off * 8 + int(rand() * 8)}] [expr {int(rand() * 2)}]"
+                } elseif {$kind < 6} {
+                    lappend frames "$ts OP SETRANGE $off [string range abcdefgh 0 [expr {int(rand() * 4)}]]"
+                } elseif {$kind < 8} {
+                    lappend frames "$ts OP BITFIELD INCRBY u8 [expr {$off * 8 + int(rand() * 8)}] [expr {int(rand() * 200)}]"
+                } elseif {$kind < 9} {
+                    lappend frames "$ts OP BITFIELD SET u16 [expr {$off * 8}] [expr {int(rand() * 60000)}] GET u8 0"
+                } elseif {$kind < 10} {
+                    lappend frames "$ts OP BITFIELD OVERFLOW FAIL INCRBY u8 [expr {$off * 8}] 100"
+                } elseif {$kind < 11} {
+                    lappend frames "$ts OP SETRANGE [expr {$off + 30}] {}"
+                } else {
+                    lappend frames "$ts OP APPEND [string range xyz 0 [expr {int(rand() * 3)}]]"
+                }
+            }
+            set shuffled [lsort -command {apply {{a b} {expr {int(rand() * 3) - 1}}}} $frames]
+            mmo_apply $peer o:rf$round:ref [list "$t0 SET KEY base" {*}$frames]
+            mmo_apply $peer o:rf$round [list "$t0 SET KEY base" {*}$shuffled]
+            if {[r get o:rf$round] ne [r get o:rf$round:ref]} {
+                fail "round $round: [r get o:rf$round] is not the clock order [r get o:rf$round:ref]"
+            }
+        }
+        assert_morethan [status r mm_ops_commuted] $cm
+        assert_equal OK [r debug mm-digest-check]
+    }
+
     test {MM ops: SETBIT and BITFIELD with WRAP, SAT and FAIL converge to the clock order} {
         mmo_converge $peer o:bit {} {{200 OP SETBIT 7 1} {250 OP BITFIELD INCRBY u8 0 10} {300 OP BITFIELD OVERFLOW SAT INCRBY u8 0 250} {350 OP BITFIELD OVERFLOW FAIL INCRBY u8 0 1}}
         assert_equal {255} [r bitfield o:bit:0 GET u8 0]
@@ -697,6 +755,18 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         assert_equal OK [r debug mm-digest-check]
     }
 
+    test {MM ops: an AOF load gives the same string and log after range writes out of clock order} {
+        set t [expr {[clock microseconds] + 5000000}]
+        mmo_apply $peer o:aofr [list "$t SET KEY ab" "[expr {$t + 200}] OP SETRANGE 1 x" "[expr {$t + 300}] OP SETBIT 47 1" "[expr {$t + 250}] OP SETBIT 38 1" "[expr {$t + 260}] OP BITFIELD INCRBY u8 40 1"]
+        set want [list [r get o:aofr] [status r mm_ops_entries]]
+        r debug loadaof
+        r select 9
+        assert_equal $want [list [r get o:aofr] [status r mm_ops_entries]]
+        mmo_apply $peer o:aofr [list "[expr {$t + 150}] OP APPEND tail"]
+        assert_equal "axtakm" [r get o:aofr]
+        assert_equal OK [r debug mm-digest-check]
+    }
+
     test {MM ops: an AOF load gives the same large string after a rewind of its ranges} {
         set t [expr {[clock microseconds] + 5000000}]
         set big [string repeat x 5000]
@@ -785,6 +855,8 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         assert_equal -1 [r pttl o:exp:0]
         mmo_converge $peer o:exph [list "$t HSET KEY f 1" "$t PEXPIREAT KEY $at"] [list "[expr {$t + 1000}] OP HINCRBY f 1" "[expr {$t + 61000000}] OP HINCRBY f 5"]
         assert_equal {f 5} [r hgetall o:exph:0]
+        mmo_converge $peer o:expr [list "$t SET KEY abc PXAT $at"] [list "[expr {$t + 1000}] OP SETRANGE 0 x" "[expr {$t + 61000000}] OP SETBIT 3 1" "[expr {$t + 62000000}] OP SETRANGE 3 z"]
+        assert_equal "\x10\x00\x00z" [r get o:expr:0]
     }
 
     test {MM ops: element writes and partial writes of other elements of a hash or a sorted set converge to the clock order} {
@@ -859,6 +931,32 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         assert_equal [expr {$entries - 100 - $n}] [status r mm_ops_entries]
         assert_equal 0 [r exists o:lz]
         assert_equal OK [r debug mm-ops-check]
+        assert_equal OK [r debug mm-digest-check]
+    }
+
+    test {MM ops: late range writes before a long log of range writes run again only the entries of their bytes} {
+        set n 20000
+        set t0 [expr {[clock microseconds] - 3600000000}]
+        set script {for i = 1, tonumber(ARGV[1]) do redis.call('SETBIT', KEYS[1], i * 3, 1) end}
+        set late {}
+        for {set j 1} {$j <= 500} {incr j} {
+            lappend late "[expr {$t0 + 10 * $j}] OP SETBIT [expr {$j * 3 + 1}] 1" "[expr {$t0 + 10 * $j + 1}] OP BITFIELD INCRBY u8 [expr {($n + $j) * 8}] 3"
+        }
+        mmo_apply $peer o:tb [list "$t0 SET KEY x"]
+        mmo_apply $peer o:tbr [list "$t0 SET KEY x"]
+        r eval $script 1 o:tb $n
+        mmo_apply_fast o:tbr $late
+        r eval $script 1 o:tbr $n
+        set rw [status r mm_ops_rewinds]
+        set cm [status r mm_ops_commuted]
+        set start [clock milliseconds]
+        mmo_apply_fast o:tb $late
+        set ms [expr {[clock milliseconds] - $start}]
+        assert_equal $rw [status r mm_ops_rewinds]
+        assert_equal [expr {$cm + 1000}] [status r mm_ops_commuted]
+        if {!$::valgrind} { assert_lessthan $ms 1000 }
+        assert_equal [r get o:tbr] [r get o:tb]
+        r del o:tb o:tbr
         assert_equal OK [r debug mm-digest-check]
     }
 
@@ -1069,6 +1167,26 @@ start_server {overrides {save {}}} {
         assert_equal 115 [$A get m:c]
         assert_equal baseXY [$A get m:s]
         assert_morethan [status $A mm_ops_rewinds] 0
+    }
+
+    test {MM ops: late range writes of a peer run on the node and its replica without a rewind, which keep the same string and log} {
+        $A set m:rb [string repeat a 600]
+        wait_for_condition 50 100 {[mmo_same [list $A $B $R] m:rb]} else {fail "the setup did not replicate"}
+        set rw [list [status $A mm_ops_rewinds] [status $R mm_ops_rewinds]]
+        set cr [status $R mm_ops_commuted]
+        foreach {part frame} {0 {OP SETBIT 3201 0} 1 {OP BITFIELD INCRBY u8 80 1} 2 {OP SETRANGE 650 zz}} {
+            set ca {}
+            for {set i [expr {$part * 100}]} {$i < ($part + 1) * 100} {incr i} { lappend ca [list setbit m:rb [expr {$i * 8}] 1] }
+            mmo_concurrent $A $B m:rb [list $frame] [list mmo_parallel [list [list -1 $ca]]]
+        }
+        wait_for_condition 50 100 {[mmo_same [list $A $B $R] m:rb]} else {fail "the nodes differ"}
+        set want "[string repeat \xe1 10]\xe2[string repeat \xe1 289][string repeat a 100]![string repeat a 199][string repeat \x00 50]zz"
+        assert_equal [encoding convertto iso8859-1 $want] [$A get m:rb]
+        assert_equal $rw [list [status $A mm_ops_rewinds] [status $R mm_ops_rewinds]]
+        assert_morethan [status $R mm_ops_commuted] $cr
+        wait_for_condition 50 100 {[status $A mm_ops_entries] == [status $R mm_ops_entries]} else {
+            fail "the logs differ: A=[status $A mm_ops_entries] R=[status $R mm_ops_entries]"
+        }
     }
 
     test {MM ops: late counter writes of a peer are added on the node and its replica, which keep the same log} {
@@ -1320,6 +1438,41 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         assert_equal [$A get g3:ref] [$A get g3:s]
         assert_equal 0 [count_log_message -1 "peer log of partial writes of a key is not valid"]
         assert_equal 0 [count_log_message 0 "peer log of partial writes of a key is not valid"]
+    }
+}
+}
+
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    test {MM ops: a full sync with merge undoes a peer range write that ran before an older write that made the string longer} {
+        set A [srv -1 client]
+        set B [srv 0 client]
+        $A select 9
+        $B select 9
+        $A debug mm-gc-pause 1
+        $B debug mm-gc-pause 1
+        set t [expr {[clock microseconds] + 1000000}]
+        set pa [mmo_peer -1]
+        set pb [mmo_peer 0]
+        set rid $::mmo_rid
+        mmo_apply $pa g5:s [list "$t SET KEY abcdefgh"]
+        set ::mmo_rid $rid
+        mmo_apply $pb g5:s [list "$t SET KEY abcdefgh"]
+        mmo_apply $pa g5:s [list "[expr {$t + 200}] OP SETBIT 79 1" "[expr {$t + 250}] OP BITFIELD OVERFLOW FAIL INCRBY u16 64 65000"]
+        set cm [status $B mm_ops_commuted]
+        mmo_apply $pb g5:s [list "[expr {$t + 300}] OP SETRANGE 6 xyz" "[expr {$t + 200}] OP SETBIT 79 1"]
+        assert_equal [expr {$cm + 1}] [status $B mm_ops_commuted]
+        $pa close
+        $pb close
+        $B debug mm-ops-gc [expr {$t + 220}]
+        assert_equal 1 [status $B mm_ops_entries]
+        $A replicaof add [srv 0 host] [srv 0 port]
+        wait_for_condition 100 100 {[status $A master_link_status] eq {up}} else {fail "no link"}
+        wait_for_condition 50 100 {[status $A mm_merge_in_progress] == 0} else {fail "the merge does not end"}
+        assert_equal abcdefxyz [$A getrange g5:s 0 8]
+        assert_equal {233} [$A bitfield_ro g5:s GET u8 72]
+        assert_equal 10 [$A strlen g5:s]
+        assert_equal 0 [count_log_message -1 "peer log of partial writes of a key is not valid"]
     }
 }
 }
