@@ -807,6 +807,102 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 }
 }
 
+# B loads its data (DEBUG RELOAD, 3000 keys with key-load-delay 1000 us: about 3 s) while A writes. A node that loads
+# does not read the frames of its links: it tells its direct peers each 500 ms, and at the end of the load. A does not
+# hold its client writes for its links to B. With blink "forward" only A replicates from B (the forward link of A, the
+# notice comes as +MMHOLD), with "stream" only B replicates from A (the replication stream of A to B, the notice comes
+# as REPLCONF mm-hold on the forward link of B).
+proc mmf_load_writes {A B bidx} {
+    set postponed [mmf_info $A mm_flow_postponed]
+    set stalls [mmf_info $A mm_flow_stalls]
+    $B config set key-load-delay 1000
+    $B config set loading-process-events-interval-bytes 1024
+    set rd [valkey_deferring_client $bidx]
+    $rd debug reload
+    wait_for_condition 100 10 {[s $bidx loading] == 1} else {fail "B does not load"}
+    set t0 [clock milliseconds]
+    set n 0
+    set maxw 0
+    while {[clock milliseconds] - $t0 < 2600} {
+        set t [clock milliseconds]
+        $A incr ld:w
+        incr n
+        set w [expr {[clock milliseconds] - $t}]
+        if {$w > $maxw} { set maxw $w }
+        after 2
+    }
+    assert_equal 1 [s $bidx loading]
+    assert_equal 1 [mmf_info $A mm_flow_loading_peers]
+    assert_equal OK [$rd read]
+    $rd close
+    set t1 [clock milliseconds]
+    wait_for_condition 100 10 {[mmf_info $A mm_flow_loading_peers] == 0} else {fail "A did not get the end of the load"}
+    assert_lessthan [expr {[clock milliseconds] - $t1}] 500
+    $B config set key-load-delay 0
+    $B config set loading-process-events-interval-bytes 2097152
+    wait_for_condition 200 50 {[$B get ld:w] eq [$A get ld:w]} else {fail "B did not apply the writes of A"}
+    assert_lessthan $maxw 300
+    assert_equal $postponed [mmf_info $A mm_flow_postponed]
+    assert_equal $stalls [mmf_info $A mm_flow_stalls]
+    return $n
+}
+
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    set A [srv -1 client]
+    set B [srv 0 client]
+    set A_host [srv -1 host]
+    set A_port [srv -1 port]
+    set B_host [srv 0 host]
+    set B_port [srv 0 port]
+    foreach n [list $A $B] { $n select 9 }
+    $B debug populate 3000 ld:pre 10
+    $A config set multi-master-flow-max-lag 200
+
+    test {MM flow: a node does not hold client writes for a forward link to a peer that loads its data} {
+        $A replicaof add $B_host $B_port
+        wait_for_condition 300 100 {[mmf_info $A active_upstream_runtime_links] == 1 && [status $A master_link_status] eq {up}} else {
+            fail "the link did not connect"
+        }
+        $A set ld:ready 1
+        wait_for_condition 100 100 {[$B get ld:ready] eq {1}} else {fail "no replication"}
+        assert_morethan [mmf_load_writes $A $B 0] 100
+        $A replicaof remove $B_host $B_port
+    }
+
+    test {MM flow: a node does not hold client writes for the stream to a peer replica that loads its data} {
+        $B replicaof add $A_host $A_port
+        wait_for_condition 300 100 {[mmf_info $B active_upstream_runtime_links] == 1 && [status $B master_link_status] eq {up}} else {
+            fail "the link did not connect"
+        }
+        $A incr ld:w
+        wait_for_condition 100 100 {[$B get ld:w] eq [$A get ld:w] && [mmf_replica_ack $A $B_port] ne {}} else {fail "no replication"}
+        assert_morethan [mmf_load_writes $A $B 0] 100
+    }
+
+    # A holds for B, which applies slowly. A load notice of B (here from a test client on a peer link) ends the hold at
+    # once, not after the stall time. A notice for a longer time than 2 s ends after 2 s.
+    test {MM flow: a load notice of a peer ends a hold for its links at once, and ends after 2 s without a new notice} {
+        set origin [status $B mm_origin_id]
+        set stalls [mmf_info $A mm_flow_stalls]
+        $B config set multi-master-apply-delay 20000
+        assert_equal 30 [mmf_read_all [mmf_writes -1 30 {incr ld:h}] 30]
+        wait_for_condition 50 10 {[mmf_info $A mm_flow_holding] == 1} else {fail "A does not hold"}
+        set link [mmf_peer_link -1 [string repeat 9 40]]
+        $link replconf mm-hold 0:1 mm-hold-id $origin:[clock microseconds] mm-hold-load 60000
+        wait_for_condition 20 10 {[mmf_info $A mm_flow_holding] == 0} else {fail "A holds after the load notice"}
+        assert_equal 1 [mmf_info $A mm_flow_loading_peers]
+        assert_equal $stalls [mmf_info $A mm_flow_stalls]
+        after 1500
+        assert_equal 1 [mmf_info $A mm_flow_loading_peers]
+        wait_for_condition 100 10 {[mmf_info $A mm_flow_loading_peers] == 0} else {fail "the notice does not end"}
+        $link close
+        $B config set multi-master-apply-delay 0
+        wait_for_condition 100 50 {[$B get ld:h] == 30} else {fail "no catch up"}
+    }
+}
+}
+
 # The round trip of a link is not apply time of the peer. A proxy in front of B adds 75 ms in each direction, and B
 # does not replicate from A, so the forward link is the only link of A to B. The delay is set before the link connects:
 # the round trip of the link is the lowest time from a send to its ACK. A steady flow of single frames (one each 60 ms,

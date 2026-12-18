@@ -1384,6 +1384,7 @@ typedef struct mmFlowSource {
     long long busy_us;    /* Time (us) in the current rate window that the peer used for units of this link. */
     long long busy_done;  /* Units with ACK in that time. */
     double rate;          /* Units that the peer applies in each ms, 0 if not known. */
+    long long load_until; /* A forward link: time (ms) to which its upstream loads its data (a load notice), 0: no load. */
 } mmFlowSource;
 
 typedef struct ClientReplicationData {
@@ -2564,6 +2565,7 @@ struct valkeyServer {
     int mm_apply_delay;                                          /* Microseconds of sleep before each RREPLAY frame (hidden, test only). */
     long long mm_flow_hold_until;                                /* Monotonic time (ms) to which this node holds the writes of its clients. */
     int mm_flow_hold_origins;                                    /* Origin nodes that ask this node to hold now. */
+    int mm_flow_loading_peers;                                   /* Peers that load their data now (load notices): no hold for their links. */
     unsigned long long mm_flow_releases;                         /* Releases from peers that ended a hold. */
     int mm_flow_holding;                                         /* 1 while this node holds the writes of its clients. */
     int mm_flow_local;                                           /* 1 while a link of this node lags (it asks the mesh to hold). */
@@ -3804,6 +3806,7 @@ void replicationFeedReplicasMMLocal(int dictid, robj **argv, int argc);
 int replicationMMHandlePrimaryLocalCommand(client *c);
 int replicationMMHoldsInput(client *c);
 int replicationMMLoadPostpones(client *c);
+void replicationMMLoadCron(void);
 int replicationMMAckWaitsForDisk(const client *c);
 int replicationMMMergeNotOnDisk(void);
 void replicationMMAofRewriteStarted(void);

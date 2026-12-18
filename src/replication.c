@@ -12046,12 +12046,15 @@ int replicationMMLoadPostpones(client *c) {
     return 1;
 }
 
+static void mmFlowLoadNotice(int loading);
+
 /* At the end of a load: the links that kept frames in their query buffer during the load are processed again
  * (before the next sleep of the event loop, so after the steps that follow the load, such as the merge), and the
- * replica links that wait (replicationMMLoadPostpones()) continue. */
+ * replica links that wait (replicationMMLoadPostpones()) continue. The peers get the end of the load notice. */
 void replicationMMQueueHeldLinks(void) {
     if (!server.mm_held_links) return;
     server.mm_held_links = 0;
+    mmFlowLoadNotice(0);
     listIter li;
     listNode *ln;
     listRewind(server.clients, &li);
@@ -12081,7 +12084,8 @@ void replicationMMQueueHeldLinks(void) {
  * links do not wait. The hold of this node ends when no link is above half of its high marks; then it sends a release
  * (ttl 0), so the peers end the hold for this origin at once. A request without release ends MM_FLOW_TTL_MS after it
  * came. A link that gets no ACK in MM_FLOW_STALL_MS (a peer that stopped) does not hold the writes any more: its
- * limits apply as without flow control. */
+ * limits apply as without flow control. A peer that loads its data tells its direct peers (mmFlowLoadNotice()): their
+ * links to it do not hold the writes during the load. */
 #define MM_FLOW_CHECK_MS 10
 #define MM_FLOW_TTL_MS 200
 #define MM_FLOW_SEND_MS 50
@@ -12093,6 +12097,8 @@ void replicationMMQueueHeldLinks(void) {
 #define MM_FLOW_RATE_KEEP_MS 1000
 #define MM_FLOW_LAT_KEEP_MS 10000
 #define MM_FLOW_OFFSETS 256
+#define MM_FLOW_LOAD_MS 2000
+#define MM_FLOW_LOAD_SEND_MS 500
 
 static long long mm_flow_timer_id = -1;
 
@@ -12111,8 +12117,9 @@ static long long mmFlowNow(void) {
 /* Update the state of a link: its size and size mark (0: no mark), its apply lag in ms (mark multi-master-flow-max-lag,
  * 0: no mark), and its count of units with ACK. A link goes above at a mark and comes back below half of each mark.
  * Return 1 if the link holds the writes, 2 if it stops to hold them now, else 0: the link got no ACK in
- * MM_FLOW_STALL_MS while it had units to send or without ACK. */
-static int mmFlowSourceLags(mmFlowSource *f, size_t size, size_t high, long long lag_ms, long long done, long long now) {
+ * MM_FLOW_STALL_MS while it had units to send or without ACK. A link to a peer that loads its data (loading) does not
+ * hold the writes: above a mark it goes to state 2 at once, as a link that does not catch up, but it is not a stall. */
+static int mmFlowSourceLags(mmFlowSource *f, size_t size, size_t high, long long lag_ms, long long done, long long now, int loading) {
     long long tmark = server.mm_flow_max_lag;
     if (done != f->done || (size == 0 && lag_ms == 0)) {
         f->done = done;
@@ -12131,6 +12138,10 @@ static int mmFlowSourceLags(mmFlowSource *f, size_t size, size_t high, long long
             server.mm_flow_time_lags++;
         else
             server.mm_flow_size_lags++;
+    }
+    if (f->state == 1 && loading) {
+        f->state = 2;
+        return 0;
     }
     if (f->state == 1 && now - f->progress > MM_FLOW_STALL_MS) {
         f->state = 2;
@@ -12303,6 +12314,8 @@ static long long mmFlowPeerLag(const char *id, long long lag) {
     return lag;
 }
 
+static int mmFlowPeerLoads(const char *id, long long now);
+
 /* Return 1 if a link of this node to a peer lags (mmFlowSourceLags()). With refresh, also find again which replicas
  * are peers and note the stream offset. First the apply lag of each link is set, then each link is checked with the
  * apply lag of its peer (mmFlowPeerLag()). A peer replica has an apply lag only if mmFlowReplicaTimed(). */
@@ -12351,7 +12364,7 @@ static int mmFlowLocalLag(long long now, int refresh) {
         long long plag = mmFlowPeerLag(r->repl_data->replica_uuid, f->lag_ms);
         if (plag > max_lag) max_lag = plag;
         size_t value = getClientOutputBufferMemoryUsage(r);
-        int res = mmFlowSourceLags(f, value, rhigh, plag, r->repl_data->repl_ack_off, now);
+        int res = mmFlowSourceLags(f, value, rhigh, plag, r->repl_data->repl_ack_off, now, mmFlowPeerLoads(r->repl_data->replica_uuid, now));
         if (res) lag |= mmFlowNote(res, lag, "replica", replicationGetReplicaName(r), value, f);
     }
     if (server.upstream_runtime) {
@@ -12362,7 +12375,7 @@ static int mmFlowLocalLag(long long now, int refresh) {
             size_t value = listLength(rt->replay_pending_frames);
             long long plag = mmFlowPeerLag(rt->peer_origin_id, rt->mm_flow.lag_ms);
             if (plag > max_lag) max_lag = plag;
-            int res = mmFlowSourceLags(&rt->mm_flow, value, fhigh, plag, (long long)rt->replay_ack_frames, now);
+            int res = mmFlowSourceLags(&rt->mm_flow, value, fhigh, plag, (long long)rt->replay_ack_frames, now, rt->mm_flow.load_until > now);
             if (res) {
                 snprintf(name, sizeof(name), "%s:%d", rt->host ? rt->host : "?", rt->port);
                 lag |= mmFlowNote(res, lag, "upstream", name, value, &rt->mm_flow);
@@ -12377,9 +12390,10 @@ static int mmFlowLocalLag(long long now, int refresh) {
  * that sent it is the origin, and seq is 0. */
 typedef struct mmFlowHolder {
     char id[CONFIG_RUN_ID_SIZE + 1];
-    long long seq;   /* Sequence number of the last request of the origin. */
-    long long until; /* Monotonic time (ms) to which the origin asks to hold, 0 after a release. */
-    long long seen;  /* Monotonic time (ms) of the last request of the origin. */
+    long long seq;        /* Sequence number of the last request of the origin. */
+    long long until;      /* Monotonic time (ms) to which the origin asks to hold, 0 after a release. */
+    long long seen;       /* Monotonic time (ms) of the last request of the origin. */
+    long long load_until; /* Monotonic time (ms) to which the origin loads its data (it does not read its links), 0: no load. */
 } mmFlowHolder;
 
 #define MM_FLOW_HOLDERS 64
@@ -12391,11 +12405,14 @@ static long long mm_flow_seq = 0;
  * node: on the forward links of this node (REPLCONF mm-hold, with the pair mm-hold-id that an older node ignores) and
  * on the forward links of the peers to this node (+MMHOLD, with the origin only if the peer sent capa mm-hold-id).
  * Not to the peer except (origin ID of the peer that sent the request, or NULL). A NULL origin sends the request
- * without origin (a request of an older node that goes on). */
-static void mmFlowSend(long long ttl, int hops, const char *except, const char *origin, long long seq) {
-    char v[64], id[CONFIG_RUN_ID_SIZE + 32];
+ * without origin (a request of an older node that goes on). A load notice of the origin (load_ms >= 0, with a
+ * release) adds the pair mm-hold-load, or a third field on +MMHOLD: the origin loads its data for load_ms (0: the load
+ * ended). */
+static void mmFlowSend(long long ttl, int hops, const char *except, const char *origin, long long seq, long long load_ms) {
+    char v[64], id[CONFIG_RUN_ID_SIZE + 32], load[32];
     int vlen = snprintf(v, sizeof(v), "%lld:%d", ttl, hops);
     int idlen = origin ? snprintf(id, sizeof(id), "%s:%lld", origin, seq) : 0;
+    int loadlen = origin && load_ms >= 0 ? snprintf(load, sizeof(load), "%lld", load_ms) : 0;
     listIter li;
     listNode *ln;
     if (server.upstream_runtime) {
@@ -12404,9 +12421,9 @@ static void mmFlowSend(long long ttl, int hops, const char *except, const char *
             valkeyUpstreamRuntime *rt = listNodeValue(ln);
             if (!upstreamRuntimeLinkIsUp(rt) || rt->mm_hold_unsupported) continue;
             if (except && rt->peer_origin_id && !strcasecmp(rt->peer_origin_id, except)) continue;
-            const char *argv[] = {"REPLCONF", "mm-hold", v, "mm-hold-id", id};
-            size_t lens[] = {8, 7, (size_t)vlen, 10, (size_t)idlen};
-            queueUpstreamForwardCommand(rt->link_client, origin ? 5 : 3, argv, lens);
+            const char *argv[] = {"REPLCONF", "mm-hold", v, "mm-hold-id", id, "mm-hold-load", load};
+            size_t lens[] = {8, 7, (size_t)vlen, 10, (size_t)idlen, 12, (size_t)loadlen};
+            queueUpstreamForwardCommand(rt->link_client, loadlen ? 7 : (origin ? 5 : 3), argv, lens);
         }
     }
     listRewind(server.clients, &li);
@@ -12414,7 +12431,9 @@ static void mmFlowSend(long long ttl, int hops, const char *except, const char *
         client *c = listNodeValue(ln);
         if (!clientIsRReplayPeerLink(c) || c->flag.close_asap) continue;
         if (except && c->repl_data->replica_uuid && !strcasecmp(c->repl_data->replica_uuid, except)) continue;
-        if (origin && (c->repl_data->replica_capa & REPLICA_CAPA_MM_HOLD_ID))
+        if (origin && (c->repl_data->replica_capa & REPLICA_CAPA_MM_HOLD_ID) && loadlen)
+            addReplyStatusFormat(c, "MMHOLD %s %s %s", v, id, load);
+        else if (origin && (c->repl_data->replica_capa & REPLICA_CAPA_MM_HOLD_ID))
             addReplyStatusFormat(c, "MMHOLD %s %s", v, id);
         else if (origin == NULL || ttl > 0)
             addReplyStatusFormat(c, "MMHOLD %s", v);
@@ -12422,11 +12441,35 @@ static void mmFlowSend(long long ttl, int hops, const char *except, const char *
 }
 
 /* Send a request of this node: a new sequence number for each request. The first number is the wall clock in us, so
- * the numbers of a node that restarts are higher than the numbers before. */
-static void mmFlowSendOwn(long long ttl) {
+ * the numbers of a node that restarts are higher than the numbers before. A load notice (load_ms >= 0) goes only to
+ * the direct peers (one hop). */
+static void mmFlowSendOwn(long long ttl, long long load_ms) {
     long long seq = ustime();
     mm_flow_seq = seq > mm_flow_seq ? seq : mm_flow_seq + 1;
-    mmFlowSend(ttl, MM_FLOW_HOPS, NULL, server.mm_origin_id, mm_flow_seq);
+    mmFlowSend(ttl, load_ms >= 0 ? 1 : MM_FLOW_HOPS, NULL, server.mm_origin_id, mm_flow_seq, load_ms);
+}
+
+static long long mm_flow_load_sent = 0;
+
+/* While this node loads its data and keeps the frames of its links in their query buffer (replicationMMHoldsInput()),
+ * tell the direct peers each MM_FLOW_LOAD_SEND_MS that it loads (for MM_FLOW_LOAD_MS): their links to this node get no
+ * ACK during the load, and they do not hold the writes of the mesh for them. At the end of the load (loading 0), tell
+ * them that the load ended. Called by whileBlockedCron() during a load and by replicationMMQueueHeldLinks(). */
+static void mmFlowLoadNotice(int loading) {
+    if (!loading) {
+        if (mm_flow_load_sent && server.active_replica && server.multi_master) mmFlowSendOwn(0, 0);
+        mm_flow_load_sent = 0;
+        return;
+    }
+    long long now = mmFlowNow();
+    if (mm_flow_load_sent && now - mm_flow_load_sent < MM_FLOW_LOAD_SEND_MS) return;
+    mm_flow_load_sent = now;
+    mmFlowSendOwn(0, MM_FLOW_LOAD_MS);
+}
+
+/* Called by whileBlockedCron(): the load notice of a multi-master node that keeps the frames of its links. */
+void replicationMMLoadCron(void) {
+    if (server.active_replica && server.multi_master && server.loading && server.mm_held_links) mmFlowLoadNotice(1);
 }
 
 static long long mmFlowTimer(struct aeEventLoop *el, long long id, void *data);
@@ -12449,14 +12492,16 @@ static void mmFlowUpdateHolding(long long now) {
 /* Set mm_flow_hold_until to the end of the last request of all origins, and count the origins that ask to hold. */
 static void mmFlowHoldersUpdate(long long now) {
     long long until = 0;
-    int count = 0;
+    int count = 0, loading = 0;
     for (int i = 0; i < MM_FLOW_HOLDERS; i++) {
+        if (mm_flow_holders[i].load_until > now) loading++;
         if (mm_flow_holders[i].until <= now) continue;
         count++;
         if (mm_flow_holders[i].until > until) until = mm_flow_holders[i].until;
     }
     server.mm_flow_hold_until = until;
     server.mm_flow_hold_origins = count;
+    server.mm_flow_loading_peers = loading;
 }
 
 /* Remove all requests (flow control off). */
@@ -12464,10 +12509,11 @@ static void mmFlowHoldersClear(void) {
     memset(mm_flow_holders, 0, sizeof(mm_flow_holders));
     server.mm_flow_hold_until = 0;
     server.mm_flow_hold_origins = 0;
+    server.mm_flow_loading_peers = 0;
 }
 
 /* The request slot of the origin id: the slot of the origin, else a free slot, else the slot used last the longest
- * time ago. */
+ * time ago. The slot of a peer that loads is not free: its load ends at most MM_FLOW_LOAD_MS after its last notice. */
 static mmFlowHolder *mmFlowHolderGet(const char *id, long long now) {
     mmFlowHolder *free_slot = NULL, *old = NULL;
     for (int i = 0; i < MM_FLOW_HOLDERS; i++) {
@@ -12482,13 +12528,30 @@ static mmFlowHolder *mmFlowHolderGet(const char *id, long long now) {
     return h;
 }
 
+/* The end time (ms) of a load notice for load_ms (0: the load ended). */
+static long long mmFlowLoadUntil(long long load_ms, long long now) {
+    return load_ms > 0 ? now + (load_ms > MM_FLOW_LOAD_MS ? MM_FLOW_LOAD_MS : load_ms) : 0;
+}
+
+/* 1 if the peer with origin ID id loads its data now (a load notice, mmFlowReceive()). For the links of peer replicas:
+ * a forward link keeps the notice of its upstream (mmFlowReplyHold()). */
+static int mmFlowPeerLoads(const char *id, long long now) {
+    if (id == NULL) return 0;
+    for (int i = 0; i < MM_FLOW_HOLDERS; i++) {
+        mmFlowHolder *h = &mm_flow_holders[i];
+        if (h->id[0] && !strcasecmp(h->id, id)) return h->load_until > now;
+    }
+    return 0;
+}
+
 /* A peer (origin ID from) sends a hold request of the origin node for ttl ms, or a release (ttl 0): the origin has no
  * lag now. This node holds while one origin asks to hold. A request goes on to the other peers with one hop less,
  * once: a request with a sequence number that is not higher than the last one of the origin is a copy (on another
  * path) or older, and this node ignores it. A request of this node that comes back is also ignored. A request without
  * origin (from an older node) is a request of the peer that sent it: it goes on only if it extends the hold by more
- * than half of the send interval. An older node ignores a release. */
-static void mmFlowReceive(long long ttl, long long hops, const char *from, const char *origin, long long seq) {
+ * than half of the send interval. An older node ignores a release. A load notice (load_ms >= 0, with a release) of the
+ * origin sets the time to which it loads its data (0: the load ended). */
+static void mmFlowReceive(long long ttl, long long hops, const char *from, const char *origin, long long seq, long long load_ms) {
     if (!server.active_replica || !server.multi_master || !server.mm_flow_control) return;
     server.mm_flow_received++;
     long long now = mmFlowNow();
@@ -12502,6 +12565,11 @@ static void mmFlowReceive(long long ttl, long long hops, const char *from, const
         h->seq = seq;
     }
     h->seen = now;
+    if (origin && load_ms >= 0) {
+        if (load_ms > 0 && h->load_until <= now)
+            serverLog(LL_NOTICE, "MM flow control: peer %s loads its data. Client writes do not wait for its links.", origin);
+        h->load_until = mmFlowLoadUntil(load_ms, now);
+    }
     if (ttl <= 0) {
         if (h->until > now) server.mm_flow_releases++;
         h->until = 0;
@@ -12512,9 +12580,9 @@ static void mmFlowReceive(long long ttl, long long hops, const char *from, const
     mmFlowUpdateHolding(now);
     if (hops <= 1) return;
     if (origin)
-        mmFlowSend(ttl, (int)hops - 1, from, origin, seq);
+        mmFlowSend(ttl, (int)hops - 1, from, origin, seq, -1);
     else if (ttl > 0 && now + ttl > last + MM_FLOW_SEND_MS / 2)
-        mmFlowSend(ttl, (int)hops - 1, from, NULL, 0);
+        mmFlowSend(ttl, (int)hops - 1, from, NULL, 0, -1);
 }
 
 /* The value of REPLCONF mm-hold or +MMHOLD: "<ttl ms>:<hops>". */
@@ -12534,15 +12602,28 @@ static int mmFlowParseId(const char *p, size_t len, char *origin, long long *seq
 }
 
 /* A +MMHOLD line from the upstream of a forward link: "<ttl>:<hops>" and, from a node that knows the origin of
- * requests, " <origin ID>:<seq>". */
+ * requests, " <origin ID>:<seq>", and for a load notice " <load ms>". A load notice is never relayed, so it is the
+ * notice of the upstream: it is kept on the link (the link can get it before it knows the origin ID of the upstream,
+ * which comes in the reply to REPLCONF mm-clock). The links of peer replicas use the notice by origin
+ * (mmFlowPeerLoads()). */
 static void mmFlowReplyHold(valkeyUpstreamRuntime *runtime, const char *p, size_t len) {
-    long long ttl, hops, seq = 0;
+    long long ttl, hops, seq = 0, load_ms = -1;
     char origin[CONFIG_RUN_ID_SIZE + 1];
     const char *sp = memchr(p, ' ', len);
     size_t vlen = sp ? (size_t)(sp - p) : len;
     if (mmFlowParse(p, vlen, &ttl, &hops) != C_OK) return;
-    if (sp && mmFlowParseId(sp + 1, len - vlen - 1, origin, &seq) != C_OK) return;
-    mmFlowReceive(ttl, hops, runtime->peer_origin_id, sp ? origin : NULL, seq);
+    if (sp) {
+        const char *idp = sp + 1;
+        size_t idlen = len - vlen - 1;
+        const char *sp2 = memchr(idp, ' ', idlen);
+        if (sp2) {
+            if (!string2ll(sp2 + 1, idlen - (sp2 + 1 - idp), &load_ms) || load_ms < 0) return;
+            idlen = sp2 - idp;
+        }
+        if (mmFlowParseId(idp, idlen, origin, &seq) != C_OK) return;
+    }
+    if (load_ms >= 0) runtime->mm_flow.load_until = mmFlowLoadUntil(load_ms, mmFlowNow());
+    mmFlowReceive(ttl, hops, runtime->peer_origin_id, sp ? origin : NULL, seq, load_ms);
 }
 
 static long long mm_flow_last_send = 0;
@@ -12553,10 +12634,10 @@ static void mmFlowCheck(long long now, int refresh) {
     int was = server.mm_flow_local;
     server.mm_flow_local = mmFlowLocalLag(now, refresh);
     if (server.mm_flow_local && now - mm_flow_last_send >= MM_FLOW_SEND_MS) {
-        mmFlowSendOwn(MM_FLOW_TTL_MS);
+        mmFlowSendOwn(MM_FLOW_TTL_MS, -1);
         mm_flow_last_send = now;
     } else if (was && !server.mm_flow_local) {
-        mmFlowSendOwn(0);
+        mmFlowSendOwn(0, -1);
         mm_flow_last_send = 0;
     }
 }
@@ -16308,6 +16389,7 @@ void replconfCommand(client *c) {
             }
             char origin[CONFIG_RUN_ID_SIZE + 1];
             long long seq = 0;
+            long long load_ms = -1;
             int has_id = j + 3 < c->argc && !strcasecmp(objectGetVal(c->argv[j + 2]), "mm-hold-id");
             if (has_id) {
                 sds id = objectGetVal(c->argv[j + 3]);
@@ -16315,8 +16397,13 @@ void replconfCommand(client *c) {
                     addReplyError(c, "Invalid REPLCONF mm-hold-id value");
                     return;
                 }
+                if (j + 5 < c->argc && !strcasecmp(objectGetVal(c->argv[j + 4]), "mm-hold-load") &&
+                    (getLongLongFromObject(c->argv[j + 5], &load_ms) != C_OK || load_ms < 0)) {
+                    addReplyError(c, "Invalid REPLCONF mm-hold-load value");
+                    return;
+                }
             }
-            mmFlowReceive(ttl, hops, c->repl_data->replica_uuid, has_id ? origin : NULL, seq);
+            mmFlowReceive(ttl, hops, c->repl_data->replica_uuid, has_id ? origin : NULL, seq, load_ms);
             return;
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "mm-wallclock")) {
             long long t0;

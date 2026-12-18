@@ -285,7 +285,8 @@ Other fields (among others):
   `mm_flow_link_lag_ms` (the largest apply lag of the links of this node now), `mm_flow_lag_reason` (`time` or `size`:
   the mark that the lagging link went above; empty while no link lags), `mm_flow_time_lags` and `mm_flow_size_lags`
   (links that went above the apply lag mark or the size mark), `mm_flow_releases` (holds that a peer ended with a
-  release before their 200 ms), `mm_flow_hold_origins` (nodes that ask this node to hold now). The `master_<n>` line of
+  release before their 200 ms), `mm_flow_hold_origins` (nodes that ask this node to hold now),
+  `mm_flow_loading_peers` (peers that load their data now: no hold for their links). The `master_<n>` line of
   an upstream has `replay_lag_ms` (the apply lag of its forward link)
 - `mm_stream_last_ids`: the writes that this node keeps to give each stream the last ID of the clock order after an
   old `DEL` (note 24); the GC removes them
@@ -444,6 +445,12 @@ valkey-cli -p 6379 CONFIG SET multi-master-no-forward no
     error: the node logs it once, does not send it on that link again, and shows `mm_hold_unsupported=1` in the
     `master_<n>` line of that upstream. An older node ignores the origin of a request and a release: it holds for the
     200 ms of the request. A peer replica of an older version (no capability `mm-ack`) is checked only by its size.
+    A node that loads its data while its links are up (`DEBUG RELOAD`, `DEBUG LOADAOF`, the load or the merge of a
+    full sync) does not read the frames of its links until the end of the load. It tells its direct peers each 500 ms
+    (a release with the pair `mm-hold-load <ms>`, or a third field on `+MMHOLD`), and again at the end of the load. A
+    peer does not hold the writes for its links to a node that loads (`mm_flow_loading_peers`): such a link stops to
+    hold at once, as a link that does not catch up, and the node catches up after the load without a hold. Without a
+    notice for 2 seconds the load of that peer ends for its peers.
 22. Expires. Each node expires keys itself at the absolute TTL of the key. An expire is a delete of the key at the time
     of the TTL: the writes from before the TTL go, the writes after it stay (all types). A node that expires a key
     sends the expire to its peers (`MMEXPIRED <key> <ms>` in an RREPLAY frame), so a peer that has a later TTL (from a

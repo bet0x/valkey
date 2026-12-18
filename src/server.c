@@ -1882,6 +1882,7 @@ void whileBlockedCron(void) {
     serverAssert(server.blocked_last_cron);
     if (server.active_replica && server.multi_master && server.mm_merging > 0 && server.watchdog_period)
         watchdogScheduleSignal(server.watchdog_period);
+    replicationMMLoadCron();
 
     /* In case we were called too soon, leave right away. This way one time
      * jobs after the loop below don't need an if. and we don't bother to start
@@ -6906,14 +6907,15 @@ static sds genMultiMasterInfoString(sds info) {
                         "mm_flow_time_lags:%llu\r\n"
                         "mm_flow_size_lags:%llu\r\n"
                         "mm_flow_releases:%llu\r\n"
-                        "mm_flow_hold_origins:%d\r\n",
+                        "mm_flow_hold_origins:%d\r\n"
+                        "mm_flow_loading_peers:%d\r\n",
                         server.mm_flow_control, server.mm_flow_holding, server.mm_flow_local,
                         server.mm_flow_local ? server.mm_flow_reason : "", server.mm_flow_holds,
                         server.mm_flow_hold_ms + (server.mm_flow_holding ? (unsigned long long)(getMonotonicUs() / 1000 - server.mm_flow_hold_start) : 0),
                         server.mm_flow_postponed, server.mm_flow_received, server.mm_flow_stalls, server.mm_flow_max_lag,
                         server.mm_flow_link_lag_ms, server.mm_flow_local ? (server.mm_flow_reason_time ? "time" : "size") : "",
                         server.mm_flow_time_lags, server.mm_flow_size_lags, server.mm_flow_releases,
-                        server.mm_flow_hold_origins);
+                        server.mm_flow_hold_origins, server.mm_flow_loading_peers);
     info = replicationMMOriginProgressInfo(info);
     info = replicationMMMeshInfo(info);
     info = mmListInfo(info);
