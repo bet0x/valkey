@@ -1169,6 +1169,8 @@ int replicationMMWallclockOf(valkeyUpstreamRuntime *runtime, long long *offset, 
     return 1;
 }
 
+static void mmDigestUpstreamDiverged(valkeyUpstreamRuntime *runtime);
+
 static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
     if (runtime == NULL || runtime->replybuf == NULL) return C_OK;
 
@@ -1201,6 +1203,8 @@ static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
                     runtime->mm_unlinked = 1;
                 } else if (line_len == 9 && !strncmp(runtime->replybuf, "+MMREPAIR", 9)) {
                     mmDivergenceRepairRequest(runtime);
+                } else if (line_len == 11 && !strncmp(runtime->replybuf, "+MMDIVERGED", 11)) {
+                    mmDigestUpstreamDiverged(runtime);
                 } else if (line_len > 13 && !strncmp(runtime->replybuf, "+MMWALLCLOCK ", 13)) {
                     mmWallclockReply(runtime, runtime->replybuf + 13, line_len - 13);
                 } else if (line_len > 8 && !strncmp(runtime->replybuf, "+MMMESH ", 8)) {
@@ -3008,6 +3012,43 @@ static int mmDigestCompare(sds origin, mmOriginProgress *p, uint64_t applied, ui
 
 #define MM_DIGEST_FLAG_REPAIR 1
 #define MM_DIGEST_FLAG_GC_BUSY 2
+#define MM_DIGEST_VERDICT_TTL 3
+
+/* Return 1 if this node compares its digest with the digest of the origin itself: the origin sends heartbeats on its
+ * forward link to this node (mmDigestCompare()). */
+static int mmDigestComparedHere(sds origin) {
+    mmOriginProgress *p = mmOriginProgressLookup(origin, 0);
+    return p != NULL && p->heartbeat;
+}
+
+/* Return 1 if the upstream of runtime replied in the last MM_DIGEST_VERDICT_TTL seconds that the digest of this node
+ * differs from its own digest at the same progress (+MMDIVERGED). The upstream sends this reply to each REPLCONF
+ * mm-digest while the divergence stays. */
+static int mmDigestUpstreamReportsDivergence(const valkeyUpstreamRuntime *runtime) {
+    return runtime && runtime->peer_origin_id && runtime->mm_peer_diverged &&
+           server.unixtime - runtime->mm_peer_diverged <= MM_DIGEST_VERDICT_TTL;
+}
+
+/* The upstream of runtime compares the digest of this node with its own digest, and found a divergence. A node that gets
+ * no frames on a direct link (a leaf of a tree) cannot compare digests itself, so without this it shows mm_status:ok.
+ * A node that compares its digest with the upstream itself keeps its own result (its own confirm time). */
+static void mmDigestUpstreamDiverged(valkeyUpstreamRuntime *runtime) {
+    if (runtime->peer_origin_id == NULL || mmDigestComparedHere(runtime->peer_origin_id)) return;
+    if (!mmDigestUpstreamReportsDivergence(runtime)) {
+        server.mm_divergence_detected++;
+        serverLog(LL_WARNING, "MM convergence check: upstream %s:%d (origin %s) processed the same frames as this node, but their digests are different.",
+                  runtime->host ? runtime->host : "?", runtime->port, runtime->peer_origin_id);
+    }
+    runtime->mm_peer_diverged = server.unixtime;
+}
+
+/* Return 1 if this node found a divergence with the origin of the forward link c: the reply to its REPLCONF mm-digest
+ * is then +MMDIVERGED (mmDigestUpstreamDiverged() at the origin). */
+static int mmDigestLinkDiverged(client *c) {
+    mmOriginProgress *p = mmOriginProgressLookup(c->repl_data->replica_uuid, 0);
+    return p != NULL && p->digest_state == MM_DIGEST_DIVERGED;
+}
+
 /* The flags digit of REPLCONF mm-digest: MM_DIGEST_FLAG_REPAIR if mm-divergence-repair is on at the origin,
  * MM_DIGEST_FLAG_GC_BUSY if the key clock GC of the origin has work (mvccGcBusy()). */
 static int mmDigestFlags(void) {
@@ -4942,7 +4983,8 @@ static void mmRepairCron(void) {
     replicationSetPrimary(r->host, r->port, 1, true);
 }
 
-/* The origins with a confirmed divergence of the digest. */
+/* The origins with a confirmed divergence of the digest: this node found it (mmDigestCompare()), or an upstream that
+ * compares the digest of this node found it (mmDigestUpstreamDiverged()). */
 int replicationMMDivergedOrigins(void) {
     int diverged = 0;
     dictIterator *dit = dictGetIterator(server.mm_origin_progress);
@@ -4952,6 +4994,14 @@ int replicationMMDivergedOrigins(void) {
         if (p->digest_state == MM_DIGEST_DIVERGED) diverged++;
     }
     dictReleaseIterator(dit);
+    if (server.upstream_runtime == NULL) return diverged;
+    listIter li;
+    listNode *ln;
+    listRewind(server.upstream_runtime, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        valkeyUpstreamRuntime *runtime = listNodeValue(ln);
+        if (mmDigestUpstreamReportsDivergence(runtime)) diverged++;
+    }
     return diverged;
 }
 
@@ -15641,6 +15691,8 @@ void replconfCommand(client *c) {
             }
             if (repair)
                 addReplyStatus(c, "MMREPAIR");
+            else if (mmDigestLinkDiverged(c))
+                addReplyStatus(c, "MMDIVERGED");
             else
                 addReply(c, shared.ok);
             return;

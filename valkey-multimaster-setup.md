@@ -221,7 +221,9 @@ The section starts with a summary for a quick check (for example a health check 
   - `merging`: a full sync with merge runs (clients get LOADING)
   - `clock_skew`: local writes are refused (`mm-max-clock-skew`)
   - `queue_full`: local writes are refused (`MMQUEUEFULL`)
-  - `diverged`: the digest of an origin differs
+  - `diverged`: the digest of an origin differs. A node that does not get the digest of its upstream (a leaf of a tree: the
+    upstream sends its frames only in its stream) learns the divergence from the upstream: the upstream replies
+    `+MMDIVERGED` to `REPLCONF mm-digest` while it sees the divergence (`mm_diverged_origins`, `mm_divergence_detected`)
   - `no_peers`: no peer is configured
   - `degraded`: a peer link is not up
   - `syncing`: a peer link needs a full sync or a repair of lost frames

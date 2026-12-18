@@ -377,3 +377,87 @@ start_server {overrides {save {}}} {
     }
 }
 }
+
+# A tree: node A forwards its frames to its upstream B and gets the frames of B only in the stream of B. Only B compares
+# the digests (A sends REPLCONF mm-digest to B), so A learns of a divergence from the reply of B.
+start_server {tags {"repl external:skip"} overrides {save {}}} {
+start_server {overrides {save {}}} {
+    set nodeA [srv -1 client]
+    set nodeB [srv 0 client]
+    foreach n [list $nodeA $nodeB] {
+        $n config set active-replica yes
+        $n config set multi-master yes
+        $n config set replica-read-only no
+        $n config set repl-diskless-sync-delay 0
+        $n config set mvcc-tombstone-max-age 0
+        $n config set mm-divergence-confirm-time 1
+        $n select 9
+    }
+    $nodeA replicaof add [srv 0 host] [srv 0 port]
+    wait_for_condition 100 100 {[status $nodeA master_link_status] eq {up}} else {fail "no link"}
+    set idA [status $nodeA mm_origin_id]
+
+    test {MM digest: a node that does not compare digests itself gets the divergence from its upstream} {
+        set origin 7777777777777777777777777777777777777777
+        set now [clock microseconds]
+        foreach n [list $nodeA $nodeB] {$n config set multi-master-no-forward yes}
+        set peerA [valkey_client -1]
+        set peerB [valkey_client 0]
+        foreach p [list $peerA $peerB] {
+            $p select 9
+            assert_equal OK [$p replconf capa rreplay-peer]
+        }
+        $peerA rreplay $origin 9 1 $now SET mm:tree x
+        $peerB rreplay $origin 9 1 [expr {$now + 1}] SET mm:tree y
+        wait_for_condition 100 100 {[mm_digest_state $nodeB $idA] eq {diverged}} else {
+            fail "B found no divergence: [mm_digest_state $nodeB $idA]"
+        }
+        wait_for_condition 50 100 {[status $nodeA mm_status] eq {diverged}} else {
+            fail "A does not show the divergence: [status $nodeA mm_status]"
+        }
+        assert_equal 1 [status $nodeA mm_diverged_origins]
+        assert_equal 1 [status $nodeA mm_divergence_detected]
+        verify_log_message -1 "*upstream * processed the same frames as this node, but their digests are different*" 0
+        $peerA rreplay $origin 9 2 [expr {$now + 2}] SET mm:tree z
+        $peerB rreplay $origin 9 2 [expr {$now + 2}] SET mm:tree z
+        $peerA close
+        $peerB close
+        foreach n [list $nodeA $nodeB] {$n config set multi-master-no-forward no}
+        wait_for_condition 100 100 {[status $nodeA mm_diverged_origins] == 0 && [status $nodeA mm_status] eq {ok}} else {
+            fail "A still shows the divergence: [status $nodeA mm_status]"
+        }
+        assert_equal 1 [status $nodeA mm_divergence_detected]
+    }
+
+    test {MM digest: a node that compares the digests itself does not take the divergence of its upstream} {
+        $nodeA config set mm-divergence-confirm-time 1000
+        $nodeB replicaof add [srv -1 host] [srv -1 port]
+        wait_for_condition 100 100 {[status $nodeB master_link_status] eq {up}} else {fail "no link"}
+        set idB [status $nodeB mm_origin_id]
+        wait_for_condition 100 100 {[mm_digest_state $nodeA $idB] eq {match}} else {
+            fail "A does not compare the digests: [mm_digest_state $nodeA $idB]"
+        }
+        set origin 7777777777777777777777777777777777777777
+        set now [clock microseconds]
+        foreach n [list $nodeA $nodeB] {$n config set multi-master-no-forward yes}
+        set peerA [valkey_client -1]
+        set peerB [valkey_client 0]
+        foreach p [list $peerA $peerB] {
+            $p select 9
+            assert_equal OK [$p replconf capa rreplay-peer]
+        }
+        $peerA rreplay $origin 9 3 $now SET mm:tree2 x
+        $peerB rreplay $origin 9 3 [expr {$now + 1}] SET mm:tree2 y
+        $peerA close
+        $peerB close
+        wait_for_condition 100 100 {[mm_digest_state $nodeB $idA] eq {diverged}} else {
+            fail "B found no divergence: [mm_digest_state $nodeB $idA]"
+        }
+        after 2000
+        assert_equal differ [mm_digest_state $nodeA $idB]
+        assert_equal 0 [status $nodeA mm_diverged_origins]
+        assert_equal 1 [status $nodeA mm_divergence_detected]
+        foreach n [list $nodeA $nodeB] {$n config set multi-master-no-forward no}
+    }
+}
+}
