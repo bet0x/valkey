@@ -1439,6 +1439,38 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         assert_equal 0 [count_log_message -1 "peer log of partial writes of a key is not valid"]
         assert_equal 0 [count_log_message 0 "peer log of partial writes of a key is not valid"]
     }
+
+    test {MM ops: a full sync with merge keeps the increments and the new slots of BITFIELD writes on both sides} {
+        set A [srv -1 client]
+        set B [srv 0 client]
+        $A select 9
+        $B select 9
+        $A bitfield g4:b SET u16 #0 1000 SET u16 #1 2000
+        wait_for_condition 50 100 {[$B bitfield_ro g4:b GET u16 #1] eq {2000}} else {fail "the key did not replicate"}
+        $A replicaof no one
+        $B replicaof no one
+        $A bitfield g4:b INCRBY u16 #0 5
+        after 2
+        $B bitfield g4:b INCRBY u16 #0 7 SET u16 #6 66
+        $B bitfield g4:b INCRBY u16 #1 3
+        after 2
+        $A bitfield g4:b SET u16 #8 88
+        $A bitfield g4:b INCRBY u16 #0 11
+        $A replicaof add [srv 0 host] [srv 0 port]
+        $B replicaof add [srv -1 host] [srv -1 port]
+        set want {1023 2003 66 88}
+        wait_for_condition 100 100 {
+            [status $A master_link_status] eq {up} && [status $B master_link_status] eq {up} &&
+            [$A bitfield_ro g4:b GET u16 #0 GET u16 #1 GET u16 #6 GET u16 #8] eq $want &&
+            [$B bitfield_ro g4:b GET u16 #0 GET u16 #1 GET u16 #6 GET u16 #8] eq $want
+        } else {
+            fail "the nodes did not converge: A=[$A bitfield_ro g4:b GET u16 #0 GET u16 #1 GET u16 #6 GET u16 #8] B=[$B bitfield_ro g4:b GET u16 #0 GET u16 #1 GET u16 #6 GET u16 #8]"
+        }
+        assert_equal [$A get g4:b] [$B get g4:b]
+        assert_equal 18 [$A strlen g4:b]
+        assert_equal 0 [count_log_message -1 "peer log of partial writes of a key is not valid"]
+        assert_equal 0 [count_log_message 0 "peer log of partial writes of a key is not valid"]
+    }
 }
 }
 
