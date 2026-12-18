@@ -1762,6 +1762,48 @@ void hsetCommand(client *c) {
     }
 }
 
+/* Multi-master: HSETEX with KEEPTTL goes out as HSETEX of each field with the TTL that it has after the command (PXAT),
+ * or with no TTL, and without KEEPTTL. Another node can have another TTL for a field, and KEEPTTL keeps that TTL there,
+ * while the value and the TTL of a field have one element clock. Not in a replayed frame. */
+static void hsetexMMPropagateKeepTTL(client *c, robj *o, int fields_index) {
+    if (!server.active_replica || !server.multi_master || server.rreplay_exec_depth > 0) return;
+    int nfields = (c->argc - fields_index) / 2;
+    robj **plain = zmalloc(sizeof(robj *) * (4 + nfields * 2));
+    int plain_argc = 4;
+    for (int i = fields_index; i < c->argc; i += 2) {
+        unsigned char *vstr = NULL;
+        unsigned int vlen = 0;
+        long long vll = 0;
+        mstime_t expiry = EXPIRY_NONE;
+        if (hashTypeGetValue(o, objectGetVal(c->argv[i]), &vstr, &vlen, &vll, &expiry) != C_OK) continue;
+        robj *value = vstr ? createStringObject((char *)vstr, vlen) : createStringObjectFromLongLong(vll);
+        if (expiry == EXPIRY_NONE) {
+            plain[plain_argc++] = c->argv[i];
+            incrRefCount(c->argv[i]);
+            plain[plain_argc++] = value;
+            continue;
+        }
+        robj *when = createObject(OBJ_STRING, sdsfromlonglong(expiry));
+        robj *one = createObject(OBJ_STRING, sdsnew("1"));
+        robj *argv[8] = {shared.hsetex, c->argv[1], shared.pxat, when, shared.fields, one, c->argv[i], value};
+        alsoPropagate(c->db->id, argv, 8, PROPAGATE_AOF | PROPAGATE_REPL, c->slot);
+        decrRefCount(when);
+        decrRefCount(one);
+        decrRefCount(value);
+    }
+    if (plain_argc > 4) {
+        plain[0] = shared.hsetex;
+        plain[1] = c->argv[1];
+        plain[2] = shared.fields;
+        plain[3] = createObject(OBJ_STRING, sdsfromlonglong((plain_argc - 4) / 2));
+        alsoPropagate(c->db->id, plain, plain_argc, PROPAGATE_AOF | PROPAGATE_REPL, c->slot);
+        decrRefCount(plain[3]);
+        for (int i = 4; i < plain_argc; i++) decrRefCount(plain[i]);
+    }
+    zfree(plain);
+    preventCommandPropagation(c);
+}
+
 /* High-Level Algorithm of HSETEX Command:
  *
  * - Parse arguments and options:
@@ -2005,6 +2047,7 @@ void hsetexCommand(client *c) {
             }
         }
 
+        if (flags & ARGS_KEEPTTL) hsetexMMPropagateKeepTTL(c, o, fields_index);
         if (need_rewrite_argv) {
             replaceClientCommandVector(c, new_argc, new_argv);
         }

@@ -82,6 +82,20 @@ start_server {tags {"repl external:skip"} overrides {save {}}} {
         assert_equal a [r hget c:hsetnx:0 f1]
     }
 
+    test {MM collections: a replayed HSETEX with KEEPTTL goes to the AOF as it is} {
+        r config set appendonly yes
+        wait_for_condition 100 100 {
+            [status r aof_rewrite_in_progress] == 0 && [status r aof_rewrite_scheduled] == 0
+        } else {
+            fail "the AOF rewrite did not end"
+        }
+        mm_apply $peer c:hkaof {{100 HSET KEY f v0} {200 HSETEX KEY KEEPTTL FIELDS 1 f v1}}
+        assert_equal v1 [r hget c:hkaof f]
+        set aof [exec cat {*}[glob [lindex [r config get dir] 1]/appendonlydir/*.incr.aof]]
+        r config set appendonly no
+        assert_match {*KEEPTTL*} $aof
+    }
+
     test {MM collections: HGETDEL is a delete of its fields} {
         mm_converge $peer c:hgetdel {{100 HSET KEY f0 v0 f1 v1 f2 v2}} {{200 HGETDEL KEY FIELDS 2 f0 f2} {150 HSET KEY f0 x} {300 HSET KEY f1 y} {250 HSET KEY f2 z}}
         assert_equal {f1 y f2 z} [lsort -stride 2 [r hgetall c:hgetdel:0]]

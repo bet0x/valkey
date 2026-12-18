@@ -281,6 +281,29 @@ start_server {overrides {save {}}} {
         assert_equal {m 0 p 2 k 4} [$nodeA zrange c:zg 0 -1 withscores]
     }
 
+    test {MM HSETEX with KEEPTTL goes to the peer as HSETEX of each field with the TTL that it has} {
+        $nodeB select 9
+        $nodeB del c:hk
+        set far [expr {[clock milliseconds] + 3600000}]
+        $nodeB hsetex c:hk PXAT $far FIELDS 2 f1 a f2 b
+        $nodeB hset c:hk f3 c
+        set repl [attach_to_replication_stream]
+        assert_equal 1 [$nodeB hsetex c:hk KEEPTTL FIELDS 4 f1 x f3 y f4 z f2 w]
+        assert_equal 1 [$nodeB hsetex c:hk FXX KEEPTTL FIELDS 1 f3 v]
+        set f [mm_next_rreplay $repl]
+        set f2 [mm_next_rreplay $repl]
+        close_replication_stream $repl
+        assert_match "rreplay * 9 * * multi 3 9 * 8 hsetex c:hk pxat $far fields 1 f1 x 9 * 8 hsetex c:hk pxat $far fields 1 f2 w 9 * 8 hsetex c:hk fields 2 f3 y f4 z" [string tolower $f]
+        assert_match {rreplay * 9 * * hsetex c:hk fields 1 f3 v} [string tolower $f2]
+        $nodeA select 9
+        wait_for_condition 50 50 {
+            [mm_key_state $nodeA c:hk] eq [mm_key_state $nodeB c:hk] && [$nodeA hget c:hk f3] eq {v}
+        } else {
+            fail "the HSETEX of nodeB did not replicate to nodeA"
+        }
+        assert_equal [list $far -1 -1 $far] [$nodeA hpexpiretime c:hk FIELDS 4 f1 f3 f4 f2]
+    }
+
     test {MM RREPLAY batch applies each command with its own clock} {
         set t0 [clock microseconds]
         after 2
