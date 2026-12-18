@@ -1049,6 +1049,46 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         assert_equal [status $X mm_digest] [status $Y mm_digest]
     }
 
+    # An element write or a delete of a peer that changes nothing (no part of it is newer) is a stale frame
+    # (rreplay_stale_relayed) on each node. A delete that removes older elements or records its clock is applied.
+    test {MM stale frames: an element write or a delete without a newer part is a stale frame} {
+        set px [valkey_client -1]
+        set py [valkey_client 0]
+        foreach p [list $px $py] {
+            $p select 9
+            assert_equal OK [$p replconf capa rreplay-peer]
+        }
+        set j 200
+        set secs [expr {$far2 / 1000}]
+        foreach {key frame stale} [list \
+            q:se:h {300 HSET KEY f new g new} 0 q:se:h {200 HSET KEY f old} 1 q:se:h {210 HSETNX KEY f old} 1 \
+            q:se:h {220 HDEL KEY f} 1 q:se:h {350 HDEL KEY x} 0 q:se:h [list 230 HSETEX KEY PXAT $far FIELDS 1 f v] 1 \
+            q:se:h [list 400 PEXPIREAT KEY $far] 0 \
+            q:se:h [list 330 PEXPIREAT KEY $far2] 1 q:se:h {340 PERSIST KEY} 1 q:se:h [list 345 EXPIREAT KEY $secs] 1 \
+            q:se:h {150 MULTI 2 9 150 4 HSET KEY f z 9 150 2 PERSIST KEY} 1 \
+            q:se:s {300 SADD KEY m} 0 q:se:s {200 SADD KEY m} 1 q:se:s {210 SREM KEY m} 1 \
+            q:se:z {300 ZADD KEY 1 m} 0 q:se:z {200 ZADD KEY 2 m} 1 q:se:z {210 ZREM KEY m} 1 \
+            q:se:x {300 XADD KEY 5-1 f a} 0 q:se:x {200 XADD KEY 5-1 f b} 1 q:se:x {210 XDEL KEY 5-1} 1 \
+            q:se:x {220 MVCCXADD KEY 0-0 0} 0 q:se:x {215 MVCCXADD KEY 0-0 0} 1 \
+            q:se:p {300 PHSET KEY /a FIELDS 1 f v} 0 q:se:p {200 PHSET KEY /a FIELDS 1 f w} 1 q:se:p {210 PHDEL KEY /a f} 1 \
+            q:se:d {300 SET KEY v} 0 q:se:d {200 DEL KEY} 1 q:se:d {210 UNLINK KEY} 1 \
+            q:se:o {100 HSET KEY a 1} 0 q:se:o {300 HSET KEY b 2} 0 q:se:o {200 DEL KEY} 0 q:se:o {150 DEL KEY} 1] {
+            set origin [format %040d [incr j]]
+            set rid [incr ::mmq_rid]
+            foreach n [list $X $Y] p [list $px $py] {
+                set before [status $n rreplay_stale_relayed]
+                $p rreplay $origin 9 $rid [lindex $frame 0] {*}[string map [list KEY $key] [lrange $frame 1 end]]
+                if {[status $n rreplay_stale_relayed] != $before + $stale} {fail "$key: frame $frame: stale count [status $n rreplay_stale_relayed], before $before"}
+            }
+        }
+        $px close
+        $py close
+        assert_equal {f new g new} [$X hgetall q:se:h]
+        assert_equal $far [$X pexpiretime q:se:h]
+        assert_equal {1 b 2} [list [$X exists q:se:o] {*}[$X hgetall q:se:o]]
+        assert_equal [status $X mm_digest] [status $Y mm_digest]
+    }
+
     test {MM conditional writes: XSETID of peers gives the same last ID and key clock in each order} {
         mmq_converge $X $Y q:xs {{100 XADD KEY 1-1 f a}} {{200 XSETID KEY 50-0} {210 XSETID KEY 40-0} {205 XADD KEY 45-1 f b}}
         assert_equal 50-0 [dict get [$X xinfo stream q:xs:0] last-generated-id]
@@ -1056,6 +1096,50 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         assert_equal [list stream 0 50-0] [list [$X type q:xs2:0] [$X xlen q:xs2:0] [dict get [$X xinfo stream q:xs2:0] last-generated-id]]
         mmq_converge $X $Y q:xs3 {{100 XADD KEY 1-1 f a} {300 DEL KEY}} {{200 XSETID KEY 50-0} {400 XADD KEY 2-1 f b}}
         assert_equal 2-1 [dict get [$X xinfo stream q:xs3:0] last-generated-id]
+    }
+}
+}
+
+# With active-replica and without multi-master, a frame that changes nothing goes on as before: an element write or a
+# delete without a newer part is relayed to the replicas of the node, as an applied frame (a stale write of the full key
+# stops at the node).
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes replica-read-only no}} {
+start_server {overrides {save {}}} {
+    set N [srv -1 client]
+    set R [srv 0 client]
+    $R replicaof [srv -1 host] [srv -1 port]
+    wait_for_condition 100 100 {
+        [status $R master_link_status] eq {up}
+    } else {
+        fail "the replica did not connect"
+    }
+
+    test {Active replica without multi-master: an element write without a newer part goes on to the replicas} {
+        set p [valkey_client -1]
+        $p select 9
+        assert_equal OK [$p replconf capa rreplay-peer]
+        set origin [format %040d 7]
+        set ts [clock microseconds]
+        $p rreplay $origin 9 1 [expr {$ts + 1000}] HSET q:ar f new
+        $p rreplay $origin 9 2 [expr {$ts + 1000}] SET q:ar2 new
+        wait_for_condition 100 100 {
+            [$R hget q:ar f] eq {new} && [$R get q:ar2] eq {new}
+        } else {
+            fail "the frames did not reach the replica"
+        }
+        set offset [status $N master_repl_offset]
+        $p rreplay $origin 9 3 [expr {$ts + 1}] HSET q:ar f old
+        assert_morethan [status $N master_repl_offset] $offset
+        set offset [status $N master_repl_offset]
+        $p rreplay $origin 9 4 [expr {$ts + 1}] DEL q:ar2
+        assert_morethan [status $N master_repl_offset] $offset
+        set offset [status $N master_repl_offset]
+        $p rreplay $origin 9 5 [expr {$ts + 1}] SET q:ar2 old
+        assert_equal $offset [status $N master_repl_offset]
+        $p close
+        assert_equal new [$N get q:ar2]
+        assert_equal new [$N hget q:ar f]
+        assert_equal 0 [status $N rreplay_stale_relayed]
     }
 }
 }

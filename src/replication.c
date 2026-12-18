@@ -1972,7 +1972,7 @@ static void mvccLoadRdbListStates(const rdbSaveInfo *rsi);
 static void mvccLoadRdbOpsStates(const rdbSaveInfo *rsi);
 static int mvccListAuxDecode(sds aux, const char **mk, size_t *mklen, const char **enc, size_t *enclen);
 static sds mvccFindPeerList(const rdbSaveInfo *rsi, sds mvcc_key);
-static void mvccApplyOldKeyDelete(int dbid, robj *keyobj, uint64_t ts, const char *tie_break);
+static int mvccApplyOldKeyDelete(int dbid, robj *keyobj, uint64_t ts, const char *tie_break);
 static void mvccGetValueClock(int dbid, robj *keyobj, uint64_t *ts, char **tie_break);
 static int mvccKeyIsFresh(int dbid, robj *keyobj, uint64_t ts, const char *tie_break);
 static void mvccMergeTypeConflictsAfterLoad(void);
@@ -6758,19 +6758,20 @@ static void mvccStreamApplyOldDelete(int dbid, robj *keyobj, robj *o, mvccKeyEle
 /* Apply an old delete of the full key (DEL or a flush, clock ts) to a hash, set, sorted set or stream that has newer element writes.
  * Elements that are not newer than ts go. Newer elements, with their values and field TTLs, stay. The key TTL stays only if it is newer than ts.
  * A stream gets it in place (mvccStreamApplyOldDelete()): its consumer groups that are newer than ts stay. A list key gets it as
- * LISTOP RESET (mmListApplyOldDelete()). A list that a frame of a node without list IDs changed gets the full-value repair. */
-static void mvccApplyOldKeyDelete(int dbid, robj *keyobj, uint64_t ts, const char *tie_break) {
+ * LISTOP RESET (mmListApplyOldDelete()). A list that a frame of a node without list IDs changed gets the full-value repair.
+ * Return 1 if the delete changed the key or its clocks (the reset clock is the clock of the delete), 0 if it changed nothing. */
+static int mvccApplyOldKeyDelete(int dbid, robj *keyobj, uint64_t ts, const char *tie_break) {
     serverDb *db = createDatabaseIfNeeded(dbid);
     robj *o = lookupKeyReadWithFlags(db, keyobj, LOOKUP_NOEFFECTS);
     int native = o && o->type == OBJ_LIST && mmListIsNative(dbid, keyobj);
     if ((o == NULL || o->type == OBJ_LIST) && !native && mmListApplyOldDelete(dbid, keyobj, ts, tie_break)) mvccMarkKey(dbid, keyobj);
     o = lookupKeyReadWithFlags(db, keyobj, LOOKUP_NOEFFECTS);
     mvccKeyElems *e = mvccGetKeyElems(dbid, keyobj, 0);
-    if (e == NULL || !mvccClockIsNewer(ts, tie_break, &e->reset)) return;
+    if (e == NULL || !mvccClockIsNewer(ts, tie_break, &e->reset)) return 0;
     mvccMarkKey(dbid, keyobj);
     if (native) {
         mvccRepairSequenceKey(dbid, keyobj);
-        return;
+        return 1;
     }
     if (o && o->type == OBJ_LIST) {
         mvccClockSet(&e->reset, ts, tie_break);
@@ -6780,9 +6781,9 @@ static void mvccApplyOldKeyDelete(int dbid, robj *keyobj, uint64_t ts, const cha
             mvccClockSet(&e->meta, ts, tie_break);
             e->expire = -1;
         }
-        return;
+        return 1;
     }
-    if (o != NULL && o->type != OBJ_HASH && o->type != OBJ_SET && o->type != OBJ_ZSET && o->type != OBJ_STREAM && o->type != OBJ_PATH_HASH) return;
+    if (o != NULL && o->type != OBJ_HASH && o->type != OBJ_SET && o->type != OBJ_ZSET && o->type != OBJ_STREAM && o->type != OBJ_PATH_HASH) return 0;
 
     int type = o ? o->type : OBJ_HASH;
     long long key_expire = o ? getExpire(db, keyobj) : -1;
@@ -6867,24 +6868,27 @@ static void mvccApplyOldKeyDelete(int dbid, robj *keyobj, uint64_t ts, const cha
         mvccClockSet(&e->meta, ts, tie_break);
         e->expire = -1;
     }
+    return 1;
 }
 
 /* DEL and UNLINK with LWW for each key. A key that is newer than the delete stays, but its element writes that are older than the delete go.
  * A fresh delete of a list key that this node does not have (a delete of another node came first) is a reset of the
- * list state: a list insert that is older than the delete and comes later does not make the key again. */
-static robj **mvccBuildFreshDeletePayload(robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break, int *out_argc) {
+ * list state: a list insert that is older than the delete and comes later does not make the key again.
+ * *changed is 1 if the old delete of a key that is not fresh changed it (mvccApplyOldKeyDelete()). */
+static robj **mvccBuildFreshDeletePayload(robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break, int *out_argc, int *changed) {
     robj **out = zmalloc(sizeof(robj *) * argc);
     out[0] = argv[0];
     incrRefCount(out[0]);
     int n = 1;
+    *changed = 0;
     serverDb *db = createDatabaseIfNeeded(dbid);
     for (int i = 1; i < argc; i++) {
         if (mvccKeyIsFresh(dbid, argv[i], ts, tie_break)) {
             if (dbFind(db, objectGetVal(argv[i])) == NULL) mmListApplyOldDelete(dbid, argv[i], ts, tie_break);
             out[n] = argv[i];
             incrRefCount(out[n++]);
-        } else {
-            mvccApplyOldKeyDelete(dbid, argv[i], ts, tie_break);
+        } else if (mvccApplyOldKeyDelete(dbid, argv[i], ts, tie_break)) {
+            *changed = 1;
         }
     }
     *out_argc = n;
@@ -16459,6 +16463,13 @@ static int rreplayApplyPayload(client *c, struct serverCommand *payload_cmd, rob
     return ret;
 }
 
+/* The result of an element write or a delete of a peer that changed nothing here (no part of it is newer). With
+ * multi-master it is a stale frame: it still goes on, and counts in rreplay_stale_relayed. Without multi-master it is
+ * relayed as an applied frame. */
+static int rreplayUnchangedResult(void) {
+    return server.active_replica && server.multi_master ? RREPLAY_APPLY_STALE : RREPLAY_APPLY_RELAY;
+}
+
 static int rreplayApplyPayloadLWW(client *c, struct serverCommand *payload_cmd, robj **payload_argv, int payload_argc, long long dbid, uint64_t mvcc_ts, const char *replay_tie_break) {
     int repair = 0;
     list *list_saved = NULL;
@@ -16470,11 +16481,12 @@ static int rreplayApplyPayloadLWW(client *c, struct serverCommand *payload_cmd, 
     if (mvcc_ts > 0 && dbid >= 0 && mvccResolveTypeConflicts(payload_cmd, payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break))
         return RREPLAY_APPLY_RELAY;
     if (mvcc_ts > 0 && dbid >= 0 && mvccIsKeyDeleteCommand(payload_cmd)) {
-        exec_payload_argv = mvccBuildFreshDeletePayload(payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break, &exec_payload_argc);
-        if (exec_payload_argv == NULL) return RREPLAY_APPLY_RELAY;
+        int changed;
+        exec_payload_argv = mvccBuildFreshDeletePayload(payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break, &exec_payload_argc, &changed);
+        if (exec_payload_argv == NULL) return changed ? RREPLAY_APPLY_RELAY : rreplayUnchangedResult();
     } else if (mvcc_ts > 0 && mvccIsElementWrite(payload_cmd, payload_argv, payload_argc, (int)dbid)) {
         exec_payload_argv = mvccBuildFreshElementPayload(&payload_cmd, payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break, &exec_payload_argc);
-        if (exec_payload_argv == NULL) return RREPLAY_APPLY_RELAY;
+        if (exec_payload_argv == NULL) return rreplayUnchangedResult();
     } else if (payload_cmd->proc == xsetidCommand && dbid >= 0) {
         int stamp = 0;
         exec_payload_argv = mvccBuildStreamSetIdPayload(payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break, &stamp, &exec_payload_argc);

@@ -261,6 +261,14 @@ Other fields (among others):
   when it comes later on another link
 - `rreplay_ranges`, `rreplay_ranges_overflow`: the ranges of processed replay ids that this node keeps (they go when the
   direct link of the origin passes them), and the oldest ranges removed because an origin had more than 65536 ranges
+- `rreplay_stale_relayed`: frames that changed nothing on this node and that it still relayed, so that all nodes
+  process the same frames. A frame is stale when no part of it is newer than the data of the node: a write of the full
+  key that is older than the value (and, for a string, than the last TTL write), an element write (`HSET`, `SADD`,
+  `ZADD`, `XADD`, `XDEL`, `PEXPIREAT`, `PERSIST` and so on) without a newer element, or a `DEL` that removes nothing
+  and records nothing (each key is newer). A `DEL` that removes older elements of a key, or records its clock for the
+  key, is applied. A `LISTOP` frame counts as applied (the list state applies its operations). Without multi-master
+  (`active-replica yes` only) the counter does not change: a stale write of the full key stops at the node, and an
+  element write or a `DEL` without a newer part goes on as an applied frame
 - `mvcc_gc_progress_clock`, `mvcc_gc_busy`, `mvcc_gc_key_clock_scans`: the GC cutoff by progress, 1 while the GC has
   tombstones to remove, and the number of full scans of the key clock table
 - `mm_publish_sent`, `mm_publish_received`, `mm_publish_copies`: the Pub/Sub messages of the clients of this node sent to
