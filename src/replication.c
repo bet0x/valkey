@@ -7034,7 +7034,8 @@ static int mvccApplyOldKeyDelete(int dbid, robj *keyobj, uint64_t ts, const char
 /* A write of another type with clock ts lost a type conflict on keyobj: it is an old DEL of the key with the TTL part
  * ttl of the write (mvccApplyOldKeyDelete()). A write that keeps the TTL (an element write, SET KEEPTTL) gives
  * MVCC_TTL_KEEP: in clock order the newer write of the type of the key got the TTL of the key.
- * A string key with a newer value keeps its TTL: such a write changes nothing on it. */
+ * A string key with a newer value keeps its value: the TTL part of such a write (a RESTORE) is a TTL write
+ * (mvccApplyStaleStringTTL()). */
 static void mvccApplyLostTypeConflict(int dbid, robj *keyobj, uint64_t ts, const char *tie_break, long long ttl) {
     robj *o = lookupKeyReadWithFlags(createDatabaseIfNeeded(dbid), keyobj, LOOKUP_NOEFFECTS);
     if (o != NULL && o->type == OBJ_STRING) return;
@@ -10379,10 +10380,18 @@ static void mvccOldWriteFree(list *saved) {
     listRelease(saved);
 }
 
-/* The object type of a DUMP payload (its first byte), or -1 if it is not a hash, a set, a sorted set or a path hash. */
+/* The object type of a DUMP payload (its first byte), or -1 if the type is not known (a module type). */
 static int mvccDumpPayloadType(robj *payload) {
     if (!sdsEncodedObject(payload) || sdslen(objectGetVal(payload)) < 1) return -1;
     switch ((unsigned char)((char *)objectGetVal(payload))[0]) {
+    case RDB_TYPE_STRING: return OBJ_STRING;
+    case RDB_TYPE_LIST:
+    case RDB_TYPE_LIST_ZIPLIST:
+    case RDB_TYPE_LIST_QUICKLIST:
+    case RDB_TYPE_LIST_QUICKLIST_2: return OBJ_LIST;
+    case RDB_TYPE_STREAM_LISTPACKS:
+    case RDB_TYPE_STREAM_LISTPACKS_2:
+    case RDB_TYPE_STREAM_LISTPACKS_3: return OBJ_STREAM;
     case RDB_TYPE_HASH:
     case RDB_TYPE_HASH_ZIPMAP:
     case RDB_TYPE_HASH_ZIPLIST:
@@ -16959,7 +16968,8 @@ static void mvccApplyKeyTTLRegister(struct serverCommand *cmd, robj **argv, int 
     getKeysFreeResult(&result);
 }
 
-/* Resolve the type conflicts of a replayed write: a written key that has another type than the write. LWW gives the type:
+/* Resolve the type conflicts of a replayed write: a written key that has another type than the write (with the
+ * multi-master rules, for a RESTORE the type of its payload). LWW gives the type:
  * - the write is newer than the value of the key: remove the key (a DEL to the AOF), and apply the write to a new key;
  *   the element entry keeps the TTL clock and the TTL (T-82), because a write that needs a type does not write the TTL
  * - the write is older: it is lost, but it is an old DEL with its clock for the key (mvccApplyOldKeyDelete()),
@@ -16968,7 +16978,7 @@ static void mvccApplyKeyTTLRegister(struct serverCommand *cmd, robj **argv, int 
  * A key that is expired at the time of the write is a missing key, as for the payload.
  * Return 1 if the write is lost because of a conflict, else 0. */
 static int mvccResolveTypeConflicts(struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break) {
-    int type = mvccCommandKeyType(cmd);
+    int type = cmd->proc != restoreCommand ? mvccCommandKeyType(cmd) : (argc > 3 && replicationMMRules() ? mvccDumpPayloadType(argv[3]) : -1);
     if (type < 0 || ts == 0 || dbid < 0) return 0;
     serverDb *db = createDatabaseIfNeeded(dbid);
     getKeysResult result;
@@ -17263,8 +17273,10 @@ static int rreplayApplyPayloadLWW(client *c, struct serverCommand *payload_cmd, 
     if (streamIsGroupCommand(payload_argv, payload_argc)) return RREPLAY_APPLY_STALE;
     robj **exec_payload_argv = NULL;
     int exec_payload_argc = 0;
-    if (mvcc_ts > 0 && dbid >= 0 && mvccResolveTypeConflicts(payload_cmd, payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break))
+    if (mvcc_ts > 0 && dbid >= 0 && mvccResolveTypeConflicts(payload_cmd, payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break)) {
+        mvccApplyStaleStringTTL(c, payload_cmd, payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break);
         return RREPLAY_APPLY_RELAY;
+    }
     if (mvcc_ts > 0 && dbid >= 0 && mvccIsKeyDeleteCommand(payload_cmd)) {
         int changed;
         exec_payload_argv = mvccBuildFreshDeletePayload(payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break, &exec_payload_argc, &changed);
