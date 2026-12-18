@@ -6276,13 +6276,20 @@ static robj **mvccBuildFreshPathHashPayload(struct serverCommand **cmdp, robj **
     return out;
 }
 
+/* Return 1 if a TTL write of a key (PEXPIREAT, EXPIREAT, PERSIST) with clock (ts, tie_break) is newer than the last
+ * TTL write. The TTL clock is in the element entry of the key, if it has one. Without an entry, it is the key clock. */
+static int mvccKeyTTLIsFresh(int dbid, robj *keyobj, uint64_t ts, const char *tie_break) {
+    mvccKeyElems *e = mvccGetKeyElems(dbid, keyobj, 0);
+    if (e != NULL) return mvccClockIsNewer(ts, tie_break, &e->meta);
+    return mvccKeyIsFresh(dbid, keyobj, ts, tie_break);
+}
+
 static robj **mvccBuildFreshElementPayload(struct serverCommand **cmdp, robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break, int *out_argc) {
     struct serverCommand *cmd = *cmdp;
     *out_argc = 0;
     mvccKeyElems *e = mvccGetKeyElems(dbid, argv[1], 0);
     if (mvccIsKeyMetaCommand(cmd)) {
-        if (e != NULL && !mvccClockIsNewer(ts, tie_break, &e->meta)) return NULL;
-        if (e == NULL && !mvccKeyIsFresh(dbid, argv[1], ts, tie_break)) return NULL;
+        if (!mvccKeyTTLIsFresh(dbid, argv[1], ts, tie_break)) return NULL;
         *out_argc = argc;
         return cloneArgvWithRef(argv, argc);
     }
@@ -16124,7 +16131,8 @@ static int rreplayApplyPayload(client *c, struct serverCommand *payload_cmd, rob
 /* A string write of the full key of a peer (SET, MSET, MSETEX, not with KEEPTTL) also writes the TTL of its keys. For a
  * key where the write is older than the value, its TTL part is a TTL write (PEXPIREAT of its TTL, or PERSIST) with the
  * clock of the write, applied if it is newer than the last TTL write. Thus the TTL of the key is the TTL of the newest
- * TTL write in each order, also when a newer SET with KEEPTTL came first. Return 1 if the write had such a TTL part. */
+ * TTL write in each order, also when a newer SET with KEEPTTL came first. Return 1 if such a TTL part was applied: a
+ * write that is older than the value and the TTL is a stale frame (rreplay_stale_relayed). */
 static int mvccApplyStaleStringTTL(client *c, struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break) {
     if (ts == 0 || dbid < 0 || (cmd->proc != setCommand && cmd->proc != msetCommand && cmd->proc != msetexCommand)) return 0;
     if (!mvccWriteSetsKeyTTL(cmd, argv, argc, CMD_KEY_OW)) return 0;
@@ -16144,7 +16152,7 @@ static int mvccApplyStaleStringTTL(client *c, struct serverCommand *cmd, robj **
     serverDb *db = createDatabaseIfNeeded(dbid);
     int applied = 0;
     for (int i = first; i + 1 < end; i += 2) {
-        if (mvccKeyIsFresh(dbid, argv[i], ts, tie_break)) continue;
+        if (mvccKeyIsFresh(dbid, argv[i], ts, tie_break) || !mvccKeyTTLIsFresh(dbid, argv[i], ts, tie_break)) continue;
         robj *o = dbFind(db, objectGetVal(argv[i]));
         if (o == NULL || o->type != OBJ_STRING) continue;
         int n = when == -1 ? 2 : 3;

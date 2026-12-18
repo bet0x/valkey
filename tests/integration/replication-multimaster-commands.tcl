@@ -969,6 +969,38 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         assert_equal [list c $far] [list [$X get q:kt5:0] [$X pexpiretime q:kt5:0]]
     }
 
+    # A frame of a string write that is older than the value and the TTL of the key changes nothing: it is a stale
+    # frame (rreplay_stale_relayed). A frame with a newer TTL part is applied (its TTL clock), so it is not stale.
+    test {MM conditional writes: a string write that is older than the value and the TTL of the key is a stale frame} {
+        set px [valkey_client -1]
+        set py [valkey_client 0]
+        foreach p [list $px $py] {
+            $p select 9
+            assert_equal OK [$p replconf capa rreplay-peer]
+        }
+        set j 50
+        foreach {key frame stale} [list \
+            q:st1 {300 SET KEY new} 0 q:st1 {200 SET KEY old} 1 q:st1 {250 MSET KEY old} 1 \
+            q:st2 [list 300 SET KEY a PXAT $far] 0 q:st2 {400 SET KEY c KEEPTTL} 0 q:st2 {200 SET KEY old} 1 \
+            q:st2 {250 MSET KEY old} 1 q:st2 [list 280 MSETEX 1 KEY old PXAT $far2] 1 \
+            q:st3 [list 200 SET KEY a PXAT $far] 0 q:st3 {400 SET KEY c KEEPTTL} 0 q:st3 {300 SET KEY d} 0 \
+            q:st3 [list 350 MSETEX 1 KEY e PXAT $far2] 0] {
+            set origin [format %040d [incr j]]
+            set rid [incr ::mmq_rid]
+            foreach n [list $X $Y] p [list $px $py] {
+                set before [status $n rreplay_stale_relayed]
+                $p rreplay $origin 9 $rid [lindex $frame 0] {*}[string map [list KEY $key] [lrange $frame 1 end]]
+                if {[status $n rreplay_stale_relayed] != $before + $stale} {fail "$key: frame $frame: stale count [status $n rreplay_stale_relayed], before $before"}
+            }
+        }
+        $px close
+        $py close
+        assert_equal [list new -1] [list [$X get q:st1] [$X pexpiretime q:st1]]
+        assert_equal [list c $far] [list [$X get q:st2] [$X pexpiretime q:st2]]
+        assert_equal [list c $far2] [list [$X get q:st3] [$X pexpiretime q:st3]]
+        assert_equal [status $X mm_digest] [status $Y mm_digest]
+    }
+
     test {MM conditional writes: XSETID of peers gives the same last ID and key clock in each order} {
         mmq_converge $X $Y q:xs {{100 XADD KEY 1-1 f a}} {{200 XSETID KEY 50-0} {210 XSETID KEY 40-0} {205 XADD KEY 45-1 f b}}
         assert_equal 50-0 [dict get [$X xinfo stream q:xs:0] last-generated-id]

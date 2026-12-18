@@ -431,7 +431,8 @@ valkey-cli -p 6379 CONFIG SET multi-master-no-forward no
     clock.
     - The TTL of a string key is the TTL of its newest TTL write. A `SET` or `MSETEX` with a TTL, or without `KEEPTTL`
       (no TTL), that is older than the value of the key but newer than its last TTL write, still sets the TTL of the
-      key. Thus a newer `SET ... KEEPTTL` keeps the same TTL in each order of the frames.
+      key. Thus a newer `SET ... KEEPTTL` keeps the same TTL in each order of the frames. Such a write that is also
+      older than the last TTL write changes nothing, and counts as a stale frame (`rreplay_stale_relayed`).
     - `HSETEX` with `KEEPTTL` goes to the peers as `HSETEX` of each field with the TTL that the field has after the
       command (`PXAT`, or no TTL). The value and the TTL of a hash field have one clock, and another node can have
       another TTL for the field.
