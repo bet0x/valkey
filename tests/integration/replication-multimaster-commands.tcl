@@ -923,5 +923,28 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         assert_equal $far [$X pexpiretime q:setc2:0]
     }
 
+    test {MM conditional writes: MSETNX and MSETEX with NX or XX of peers converge key by key} {
+        mmq_converge $X $Y q:mset {{100 SET KEY base}} [list {200 MSETNX KEY a KEYb a} {300 MSETEX 1 KEY b XX} [list 250 MSETEX 2 KEYb c KEY c NX PXAT $far]]
+        assert_equal b [$X get q:mset:0]
+        assert_equal -1 [$X pexpiretime q:mset:0]
+        assert_equal c [$X get q:mset:0b]
+        assert_equal $far [$X pexpiretime q:mset:0b]
+        mmq_converge $X $Y q:mset2 {{100 SET KEY base}} {{300 MSETNX KEY a KEYb a} {250 SET KEYb c}}
+        assert_equal {a a} [list [$X get q:mset2:0] [$X get q:mset2:0b]]
+    }
+
+    test {MM conditional writes: SET and MSETEX with KEEPTTL keep the TTL of the newest TTL write in each order} {
+        mmq_converge $X $Y q:kt {} [list [list 200 SET KEY a PXAT $far] {250 SET KEY c KEEPTTL} [list 150 PEXPIREAT KEY $far2]]
+        assert_equal [list c $far] [list [$X get q:kt:0] [$X pexpiretime q:kt:0]]
+        mmq_converge $X $Y q:kt2 {} [list {200 SET KEY a} {250 SET KEY c KEEPTTL} [list 150 PEXPIREAT KEY $far2]]
+        assert_equal [list c -1] [list [$X get q:kt2:0] [$X pexpiretime q:kt2:0]]
+        mmq_converge $X $Y q:kt3 {} [list [list 200 MSETEX 2 KEY a KEYb a PXAT $far] {250 MSETEX 2 KEY c KEYb c KEEPTTL} {220 MSET KEYb d}]
+        assert_equal [list c $far c -1] [list [$X get q:kt3:0] [$X pexpiretime q:kt3:0] [$X get q:kt3:0b] [$X pexpiretime q:kt3:0b]]
+        mmq_converge $X $Y q:kt4 {} [list [list 200 MSETEX 1 KEY a PXAT $far] [list 250 MSETEX 1 KEY c KEEPTTL] [list 300 PEXPIREAT KEY $far2]]
+        assert_equal [list c $far2] [list [$X get q:kt4:0] [$X pexpiretime q:kt4:0]]
+        mmq_converge $X $Y q:kt5 {{100 SET KEY base}} [list [list 150 PEXPIREAT KEY $far] {200 SET KEY a KEEPTTL} {250 MSETEX 1 KEY c KEEPTTL}]
+        assert_equal [list c $far] [list [$X get q:kt5:0] [$X pexpiretime q:kt5:0]]
+    }
+
 }
 }

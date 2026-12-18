@@ -421,8 +421,13 @@ valkey-cli -p 6379 CONFIG SET multi-master-no-forward no
     default): upgrade the replicas with their primary.
 
 24. Conditional writes. A write with a condition goes to the peers only if it changed the data on its node, and each
-    peer applies it as the plain write, because the origin applied it: `SETNX` as `SET`, and `SET` without `NX`, `XX`,
-    `IFEQ` or `IFNE`. Another node can have another value, so the condition can give another result there.
+    peer applies it as the plain write, because the origin applied it: `SETNX` as `SET`, `MSETNX` as `MSET`, `SET` and
+    `MSETEX` without `NX`, `XX`, `IFEQ` or `IFNE`. Another node can have another value, so the condition can give
+    another result there. `MSET`, `MSETNX` and `MSETEX` are a write of each key, and each key wins or loses by its own
+    clock.
+    - The TTL of a string key is the TTL of its newest TTL write. A `SET` or `MSETEX` with a TTL, or without `KEEPTTL`
+      (no TTL), that is older than the value of the key but newer than its last TTL write, still sets the TTL of the
+      key. Thus a newer `SET ... KEEPTTL` keeps the same TTL in each order of the frames.
     - A node of an older version applies the conditions again and can keep another value: upgrade all nodes of a mesh
       together.
 

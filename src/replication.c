@@ -5954,16 +5954,26 @@ static long long mvccMetaCommandExpire(struct serverCommand *cmd, robj **argv, i
     return cmd->proc == expireatCommand ? when * 1000 : when;
 }
 
+/* Return the index of the first option of a SET or MSETEX (after the key and value pairs), or -1 for another command
+ * or an MSETEX with a bad numkeys. */
+static int mvccStringWriteOptionsStart(struct serverCommand *cmd, robj **argv, int argc) {
+    if (cmd->proc == setCommand) return 3;
+    if (cmd->proc != msetexCommand) return -1;
+    long long numkeys;
+    if (argc < 2 || getLongLongFromObject(argv[1], &numkeys) != C_OK || numkeys <= 0 || numkeys > (argc - 2) / 2) return -1;
+    return 2 + (int)numkeys * 2;
+}
+
 /* Return 1 if a write of the full key also writes its TTL: DEL and UNLINK, and a key that the command removes or
- * overwrites (RM or OW key flag), except SET with KEEPTTL. Other writes (SET KEEPTTL, SETRANGE, list and stream
- * writes) keep the TTL. */
+ * overwrites (RM or OW key flag), except SET and MSETEX with KEEPTTL. Other writes (SET KEEPTTL, SETRANGE, list and
+ * stream writes) keep the TTL. */
 static int mvccWriteSetsKeyTTL(struct serverCommand *cmd, robj **argv, int argc, uint64_t key_flags) {
     if (cmd->proc == delCommand || cmd->proc == unlinkCommand) return 1;
     if (!(key_flags & (CMD_KEY_OW | CMD_KEY_RM))) return 0;
-    if (cmd->proc == setCommand) {
-        for (int i = 3; i < argc; i++)
-            if (sdsEncodedObject(argv[i]) && !strcasecmp(objectGetVal(argv[i]), "KEEPTTL")) return 0;
-    }
+    int first = mvccStringWriteOptionsStart(cmd, argv, argc);
+    if (first < 0) return 1;
+    for (int i = first; i < argc; i++)
+        if (sdsEncodedObject(argv[i]) && !strcasecmp(objectGetVal(argv[i]), "KEEPTTL")) return 0;
     return 1;
 }
 
@@ -10030,19 +10040,23 @@ static void mvccListNativeWrites(struct serverCommand *cmd, robj **argv, int arg
     getKeysFreeResult(&result);
 }
 
-/* Build an MSET payload containing only fresh key/value pairs.
+/* Build an MSET or MSETEX payload with only the fresh key/value pairs: each key is a write of its own, with LWW.
+ * MSETEX keeps its options and gets the new numkeys. Return NULL if no key is fresh or the payload is not valid.
  * Returns a newly allocated argv array with owned references. */
-static robj **mvccBuildFreshMsetPayload(robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break, int *out_argc) {
+static robj **mvccBuildFreshMsetPayload(struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break, int *out_argc) {
     if (out_argc) *out_argc = 0;
-    if (argv == NULL || argc < 3 || (argc % 2) == 0) return NULL;
+    int first = cmd->proc == msetexCommand ? 2 : 1;
+    int end = cmd->proc == msetexCommand ? mvccStringWriteOptionsStart(cmd, argv, argc) : argc;
+    if (argv == NULL || end < 0 || argc < first + 2 || (end - first) % 2) return NULL;
 
     robj **subset = zmalloc(sizeof(robj *) * argc);
-    subset[0] = argv[0];
-    incrRefCount(subset[0]);
-    int next = 1;
+    int next = 0;
+    for (int i = 0; i < first; i++) {
+        subset[next] = argv[i];
+        incrRefCount(subset[next++]);
+    }
 
-    for (int i = 1; i < argc; i += 2) {
-        if (i + 1 >= argc) break;
+    for (int i = first; i + 1 < end; i += 2) {
         if (!mvccKeyIsFresh(dbid, argv[i], ts, tie_break)) continue;
         subset[next++] = argv[i];
         incrRefCount(subset[next - 1]);
@@ -10050,31 +10064,40 @@ static robj **mvccBuildFreshMsetPayload(robj **argv, int argc, int dbid, uint64_
         incrRefCount(subset[next - 1]);
     }
 
-    if (next <= 1) {
+    if (next <= first) {
         freeOwnedArgvVector(subset, next);
         return NULL;
+    }
+    if (first == 2) {
+        decrRefCount(subset[1]);
+        subset[1] = createObject(OBJ_STRING, sdsfromlonglong((next - first) / 2));
+    }
+    for (int i = end; i < argc; i++) {
+        subset[next] = argv[i];
+        incrRefCount(subset[next++]);
     }
 
     if (out_argc) *out_argc = next;
     return subset;
 }
 
-/* A conditional string write of a peer is applied as the plain write: SETNX as SET, and SET without NX, XX, IFEQ and
- * IFNE. The origin applied the write, so it wins as a normal write. Another node can have
+/* A conditional string write of a peer is applied as the plain write: SETNX as SET, MSETNX as MSET, and SET or MSETEX
+ * without NX, XX, IFEQ and IFNE. The origin applied the write, so it wins as a normal write. Another node can have
  * another value, so the condition can give another result there. Return the new payload, or NULL if the write has no
  * condition. */
 static robj **mvccUnconditionalStringPayload(struct serverCommand **cmdp, robj **argv, int argc, int *out_argc) {
     struct serverCommand *cmd = *cmdp;
-    if (cmd->proc == setnxCommand) {
+    if (cmd->proc == setnxCommand || cmd->proc == msetnxCommand) {
+        int set = cmd->proc == setnxCommand;
         robj **out = cloneArgvWithRef(argv, argc);
         decrRefCount(out[0]);
-        out[0] = createStringObject("SET", 3);
-        *cmdp = lookupCommandByCString("set");
+        out[0] = set ? createStringObject("SET", 3) : createStringObject("MSET", 4);
+        *cmdp = lookupCommandByCString(set ? "set" : "mset");
         *out_argc = argc;
         return out;
     }
-    if (cmd->proc != setCommand) return NULL;
-    int first = 3;
+    int first = mvccStringWriteOptionsStart(cmd, argv, argc);
+    if (first < 0) return NULL;
     robj **out = zmalloc(sizeof(robj *) * argc);
     int n = 0, dropped = 0;
     for (int i = 0; i < argc; i++) {
@@ -15895,6 +15918,41 @@ static int mvccIsOldStreamTrim(struct serverCommand *cmd, robj **argv, int argc)
 static int rreplayApplyPayloadLWW(client *c, struct serverCommand *payload_cmd, robj **payload_argv, int payload_argc, long long dbid, uint64_t mvcc_ts, const char *replay_tie_break);
 static int rreplayApplyPayload(client *c, struct serverCommand *payload_cmd, robj **payload_argv, int payload_argc, long long dbid, uint64_t mvcc_ts, const char *replay_tie_break);
 
+/* A string write of the full key of a peer (SET, MSET, MSETEX, not with KEEPTTL) also writes the TTL of its keys. For a
+ * key where the write is older than the value, its TTL part is a TTL write (PEXPIREAT of its TTL, or PERSIST) with the
+ * clock of the write, applied if it is newer than the last TTL write. Thus the TTL of the key is the TTL of the newest
+ * TTL write in each order, also when a newer SET with KEEPTTL came first. Return 1 if the write had such a TTL part. */
+static int mvccApplyStaleStringTTL(client *c, struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break) {
+    if (ts == 0 || dbid < 0 || (cmd->proc != setCommand && cmd->proc != msetCommand && cmd->proc != msetexCommand)) return 0;
+    if (!mvccWriteSetsKeyTTL(cmd, argv, argc, CMD_KEY_OW)) return 0;
+    int first = cmd->proc == msetexCommand ? 2 : 1;
+    int end = cmd->proc == msetCommand ? argc : mvccStringWriteOptionsStart(cmd, argv, argc);
+    if (end < 0) return 0;
+    long long when = -1;
+    for (int i = end; i + 1 < argc; i++) {
+        if (!sdsEncodedObject(argv[i])) continue;
+        sds opt = objectGetVal(argv[i]);
+        long long v;
+        long long unit = !strcasecmp(opt, "EX") || !strcasecmp(opt, "EXAT") ? 1000 : (!strcasecmp(opt, "PX") || !strcasecmp(opt, "PXAT") ? 1 : 0);
+        if (unit == 0 || getLongLongFromObject(argv[i + 1], &v) != C_OK) continue;
+        when = v * unit + (sdslen(opt) == 2 ? (long long)(ts / 1000) : 0);
+        i++;
+    }
+    serverDb *db = createDatabaseIfNeeded(dbid);
+    int applied = 0;
+    for (int i = first; i + 1 < end; i += 2) {
+        if (mvccKeyIsFresh(dbid, argv[i], ts, tie_break)) continue;
+        robj *o = dbFind(db, objectGetVal(argv[i]));
+        if (o == NULL || o->type != OBJ_STRING) continue;
+        int n = when == -1 ? 2 : 3;
+        robj **ttl = mvccArgv(n, when == -1 ? "PERSIST" : "PEXPIREAT", argv[i]);
+        if (when != -1) ttl[2] = createObject(OBJ_STRING, sdsfromlonglong(when));
+        if (rreplayApplyPayloadLWW(c, lookupCommand(ttl, n), ttl, n, dbid, ts, tie_break) == RREPLAY_APPLY_RELAY) applied = 1;
+        freeOwnedArgvVector(ttl, n);
+    }
+    return applied;
+}
+
 /* MMFOLD <key> <ts> <tie-break> [<ttl> <serialized-value>]: the fold of the log of partial writes of a key (spec 017).
  * It is a write of the full key (RESTORE REPLACE, ABSTTL if ttl is not 0, or DEL without a value) at the clock
  * (ts, tie-break) of the fold, not at the clock of the frame. The tie-break "~<origin>" sorts after each partial write
@@ -16038,18 +16096,15 @@ static int rreplayApplyPayloadLWW(client *c, struct serverCommand *payload_cmd, 
     } else if (payload_cmd->proc == xsetidCommand && dbid >= 0) {
         exec_payload_argv = mvccBuildStreamSetIdPayload(payload_argv, payload_argc, (int)dbid, &exec_payload_argc);
         if (exec_payload_argv == NULL) return RREPLAY_APPLY_STALE;
-    } else if (payload_cmd->proc == msetCommand && mvcc_ts > 0 && dbid >= 0) {
-        exec_payload_argv = mvccBuildFreshMsetPayload(payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break,
-                                                      &exec_payload_argc);
-        if (exec_payload_argv == NULL || exec_payload_argc <= 1) {
-            if (exec_payload_argv) freeOwnedArgvVector(exec_payload_argv, exec_payload_argc);
-            return RREPLAY_APPLY_STALE;
-        }
+    } else if ((payload_cmd->proc == msetCommand || payload_cmd->proc == msetexCommand) && mvcc_ts > 0 && dbid >= 0) {
+        int ttl_applied = mvccApplyStaleStringTTL(c, payload_cmd, payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break);
+        exec_payload_argv = mvccBuildFreshMsetPayload(payload_cmd, payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break, &exec_payload_argc);
+        if (exec_payload_argv == NULL) return ttl_applied ? RREPLAY_APPLY_RELAY : RREPLAY_APPLY_STALE;
     } else if (!mmListIsOp(payload_cmd) && !mvccCommandIsFresh(payload_cmd, payload_argv, payload_argc, dbid, mvcc_ts, replay_tie_break) &&
                !(list_saved = mvccOldWriteSave(payload_cmd, payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break)) &&
                !(repair = mvccSequenceWriteIsConcurrent(payload_cmd, payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break))) {
         mvccRepairSequenceKeys(payload_cmd, payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break, 0);
-        return RREPLAY_APPLY_STALE;
+        return mvccApplyStaleStringTTL(c, payload_cmd, payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break) ? RREPLAY_APPLY_RELAY : RREPLAY_APPLY_STALE;
     } else {
         exec_payload_argv = cloneArgvWithRef(payload_argv, payload_argc);
         exec_payload_argc = payload_argc;
