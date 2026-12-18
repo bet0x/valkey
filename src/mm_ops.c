@@ -1600,6 +1600,8 @@ static sds mmoGetStr(mmoReader *r, int optional) {
     return s;
 }
 
+/* Decode one entry and check it. The undo bytes of a string range must be in the old value. A write past the end of the
+ * old value (SETRANGE, SETBIT, BITFIELD) has no undo bytes, and its offset is after the old length. */
 static mmoEntry *mmoDecodeEntry(mmoReader *r) {
     uint64_t ts = mmoGet(r, 8);
     sds tb = mmoGetStr(r, 0);
@@ -1644,7 +1646,9 @@ static mmoEntry *mmoDecodeEntry(mmoReader *r) {
     if ((en->flags & MMO_CHANGED) && (en->flags & MMO_EXISTED) && !(en->flags & (MMO_DELTA | MMO_HLLRUN)) && en->bytes == NULL) valid = 0;
     if ((en->flags & MMO_HLLRUN) && !mmoPlainHll(en)) valid = 0;
     if ((en->flags & MMO_DELTA) && (!en->additive || !(en->flags & MMO_EXISTED))) valid = 0;
-    if (en->kind == MMO_STRING && en->bytes && !(en->flags & MMO_FULL) && mmoOff(en) + sdslen(en->bytes) > mmoOldLen(en)) valid = 0;
+    if (en->kind == MMO_STRING && en->bytes && sdslen(en->bytes) && !(en->flags & MMO_FULL) &&
+        (mmoOff(en) > mmoOldLen(en) || sdslen(en->bytes) > mmoOldLen(en) - mmoOff(en)))
+        valid = 0;
     if (en->kind == MMO_ZSET && en->bytes && sdslen(en->bytes) != sizeof(double)) valid = 0;
     sdsfree(elem);
     if (!valid) {

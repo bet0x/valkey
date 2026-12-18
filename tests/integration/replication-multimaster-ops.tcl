@@ -603,6 +603,29 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         assert_equal OK [r debug mm-digest-check]
         $peer close
     }
+
+    test {MM ops: a partial write past the end of the string stays in the log after a restart from the RDB} {
+        set peer [mmo_peer 0]
+        set t [expr {[clock microseconds] + 5000000}]
+        mmo_apply $peer o:past [list "$t SET KEY ab" "[expr {$t + 200}] OP SETRANGE 5 X" "[expr {$t + 250}] OP SETBIT 100 1" "[expr {$t + 400}] OP APPEND c"]
+        set entries [status r mm_ops_entries]
+        r save
+        $peer close
+        restart_server 0 true false
+        r select 9
+        r debug mm-gc-pause 1
+        set peer [mmo_peer 0]
+        assert_equal $entries [status r mm_ops_entries]
+        mmo_apply $peer o:past [list "[expr {$t + 300}] OP APPEND b"]
+        r set o:pastref ab
+        r setrange o:pastref 5 X
+        r setbit o:pastref 100 1
+        r append o:pastref b
+        r append o:pastref c
+        assert_equal [r get o:pastref] [r get o:past]
+        assert_equal OK [r debug mm-digest-check]
+        $peer close
+    }
 }
 
 start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no}} {
@@ -1264,6 +1287,40 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         assert_equal baseA1B1A2 [$A get g2:s]
         assert_morethan [status $A mm_merge_replid_changes] $changes
     }
+
+    test {MM ops: a full sync with merge keeps the peer log of a partial write past the end of the string} {
+        set A [srv -1 client]
+        set B [srv 0 client]
+        $A select 9
+        $B select 9
+        $A set g3:s ab
+        wait_for_condition 50 100 {[$B get g3:s] eq {ab}} else {fail "the key did not replicate"}
+        $A replicaof no one
+        $B replicaof no one
+        $A append g3:s A1
+        after 2
+        $B setrange g3:s 5 X
+        $B setbit g3:s 100 1
+        $B append g3:s B1
+        after 2
+        $A append g3:s A2
+        $A replicaof add [srv 0 host] [srv 0 port]
+        $B replicaof add [srv -1 host] [srv -1 port]
+        wait_for_condition 100 100 {
+            [status $A master_link_status] eq {up} && [status $B master_link_status] eq {up} && [$A get g3:s] eq [$B get g3:s]
+        } else {
+            fail "the nodes did not converge: A=[$A get g3:s] B=[$B get g3:s]"
+        }
+        $A set g3:ref ab
+        $A append g3:ref A1
+        $A setrange g3:ref 5 X
+        $A setbit g3:ref 100 1
+        $A append g3:ref B1
+        $A append g3:ref A2
+        assert_equal [$A get g3:ref] [$A get g3:s]
+        assert_equal 0 [count_log_message -1 "peer log of partial writes of a key is not valid"]
+        assert_equal 0 [count_log_message 0 "peer log of partial writes of a key is not valid"]
+    }
 }
 }
 
@@ -1356,6 +1413,49 @@ start_server [list tags {"repl external:skip"} overrides [list propagation-error
         r debug mm-gc-pause 1
         assert_equal 3 [status r mm_ops_entries]
         assert_equal 1 [status r mm_ops_keys]
+    }
+}
+
+# An encoded SETRANGE entry (flags CHANGED 1, EXISTED 4) with its undo range: the old length, the offset of the range,
+# the undo bytes.
+proc mmo_enc_range {ts key old_len off bytes} {
+    set e [binary format W $ts][mmo_bstr "$::mmo_origin:0"][binary format c 0][binary format I -1]
+    append e [binary format I 4][mmo_bstr SETRANGE][mmo_bstr $key][mmo_bstr 9][mmo_bstr x]
+    append e [binary format c 5][binary format W $old_len][binary format W $off][binary format W 1][mmo_bstr $bytes]
+    append e [binary format I -1][binary format W -1]
+    return $e
+}
+
+set server_path [tmpdir server.mmops.range.aof]
+set aof_dirpath "$server_path/appendonlydir"
+set aof_file "$aof_dirpath/appendonly.aof.1$::incr_aof_suffix$::aof_format_suffix"
+set aof_manifest_file "$aof_dirpath/appendonly.aof$::manifest_suffix"
+set ::mmo_r_ts [expr {[clock microseconds] + 1000000000}]
+create_aof $aof_dirpath $aof_file {
+    fconfigure $fp -translation binary
+    set t $::mmo_r_ts
+    append_to_aof [formatCommand select 9]
+    append_to_aof [formatCommand set o:rpast "abcd\x00\x00\x00\x00\x00x"]
+    append_to_aof [formatCommand mvccstate OPS "[binary format W 9]o:rpast" [mmo_enc_list 2 [list [mmo_enc_range $t o:rpast 4 9 {}]]]]
+    append_to_aof [formatCommand set o:rwrap abcd]
+    append_to_aof [formatCommand mvccstate OPS "[binary format W 9]o:rwrap" [mmo_enc_list 2 [list [mmo_enc_range $t o:rwrap 4 -1 z]]]]
+    append_to_aof [formatCommand set o:rlong abcd]
+    append_to_aof [formatCommand mvccstate OPS "[binary format W 9]o:rlong" [mmo_enc_list 2 [list [mmo_enc_range $t o:rlong 4 3 zz]]]]
+}
+create_aof_manifest $aof_dirpath $aof_manifest_file {
+    append_to_manifest "file appendonly.aof.1.incr.aof seq 1 type i\n"
+}
+
+start_server [list tags {"repl external:skip"} overrides [list propagation-error-behavior ignore appendonly yes appenddirname appendonlydir appendfilename appendonly.aof auto-aof-rewrite-percentage 0 active-replica yes multi-master yes replica-read-only no dir $server_path] keep_persistence true] {
+    test {MM ops: an entry past the end of the old value loads without undo bytes, and undo bytes out of the old value do not load} {
+        r select 9
+        r debug mm-gc-pause 1
+        assert_equal 1 [status r mm_ops_entries]
+        assert_equal 1 [status r mm_ops_keys]
+        set peer [mmo_peer 0]
+        mmo_apply $peer o:rpast [list "[expr {$::mmo_r_ts - 1}] OP APPEND _"]
+        assert_equal "abcd_\x00\x00\x00\x00x" [r get o:rpast]
+        $peer close
     }
 }
 
