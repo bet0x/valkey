@@ -4425,9 +4425,12 @@ static uint64_t mmCoverOwnMin(void) {
  * the lowest cover minimum of the members. 0 if:
  * - the LSDB is not stable, or a known node is not a member (it is down: it can bring old data back)
  * - an upstream does not send link state or cover claims (an older version)
- * - an origin with progress is not a member, or has a gap */
+ * - an origin with progress is not a member, or has a gap
+ * - the LSDB has no other member: a node that starts alone does not know the mesh that it joins later, and a GC floor
+ *   above the data of the peers keeps the local value in a merge (mvccMergeFloorCmp()) */
 static uint64_t mmCoverSafeClock(void) {
     if (!mmCoverCanClaim() || mm_lsdb == NULL || !mm_lsdb_stable || mm_lsdb_member_ids == NULL) return 0;
+    if (mm_lsdb_members < 2) return 0;
     if (dictSize(mm_lsdb) != (unsigned long)mm_lsdb_members) return 0;
     if (server.upstream_runtime) {
         listIter li;
