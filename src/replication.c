@@ -1975,8 +1975,9 @@ static void mvccLoadRdbListStates(const rdbSaveInfo *rsi);
 static void mvccLoadRdbOpsStates(const rdbSaveInfo *rsi);
 static int mvccListAuxDecode(sds aux, const char **mk, size_t *mklen, const char **enc, size_t *enclen);
 static sds mvccFindPeerList(const rdbSaveInfo *rsi, sds mvcc_key);
-static int mvccApplyOldKeyDelete(int dbid, robj *keyobj, uint64_t ts, const char *tie_break);
-static void mvccApplyLostTypeConflict(int dbid, robj *keyobj, uint64_t ts, const char *tie_break);
+static int mvccApplyOldKeyDelete(int dbid, robj *keyobj, uint64_t ts, const char *tie_break, long long ttl);
+static void mvccApplyLostTypeConflict(int dbid, robj *keyobj, uint64_t ts, const char *tie_break, long long ttl);
+static long long mvccWriteTTL(struct serverCommand *cmd, robj **argv, int argc, uint64_t key_flags, uint64_t ts);
 static void mvccGetValueClock(int dbid, robj *keyobj, uint64_t *ts, char **tie_break);
 static int mvccKeyIsFresh(int dbid, robj *keyobj, uint64_t ts, const char *tie_break);
 static void mvccMergeTypeConflictsAfterLoad(void);
@@ -5659,7 +5660,7 @@ static void mvccMergeTypeConflictsAfterLoad(void) {
     listRewind(mvcc_merge_type_conflicts, &li);
     while ((ln = listNext(&li)) != NULL) {
         mvccMergeTypeConflict *t = listNodeValue(ln);
-        mvccApplyLostTypeConflict(t->dbid, t->key, t->ts, t->tie_break);
+        mvccApplyLostTypeConflict(t->dbid, t->key, t->ts, t->tie_break, -1);
         decrRefCount(t->key);
         sdsfree(t->tie_break);
         zfree(t);
@@ -5931,6 +5932,7 @@ typedef struct mvccKeyElems {
 } mvccKeyElems;
 
 #define MVCC_EXPIRE_UNKNOWN LLONG_MIN
+#define MVCC_TTL_KEEP (LLONG_MIN + 1)
 
 static void mvccClockSet(mvccClock *c, uint64_t ts, const char *tie_break) {
     zfree(c->tie_break);
@@ -6798,16 +6800,29 @@ static void mvccPathHashAddNames(dict *names, robj *o) {
     raxStop(&ri);
 }
 
+/* Give an existing key the TTL expire (absolute ms, -1: no TTL) if it has another TTL. */
+static void mvccSetKeyTTL(int dbid, robj *keyobj, long long expire) {
+    serverDb *db = createDatabaseIfNeeded(dbid);
+    if (dbFind(db, objectGetVal(keyobj)) == NULL || getExpire(db, keyobj) == expire) return;
+    if (expire == -1) {
+        mvccExecLocal(dbid, mvccArgv(2, "PERSIST", keyobj), 2);
+        return;
+    }
+    robj **argv = mvccArgv(3, "PEXPIREAT", keyobj);
+    argv[2] = createStringObjectFromLongLong(expire);
+    mvccExecLocal(dbid, argv, 3);
+}
+
 /* Apply an old delete (clock ts) to stream o in place: XDEL of each entry that has no element clock newer than ts,
  * XGROUP DESTROY of each consumer group that this node did not make after ts (a group without a clock came with the
- * value of the key, so it is older), and PERSIST of a TTL that is not newer. A group that stays keeps its PEL, also for
+ * value of the key, so it is older), and the TTL expire (-1: no TTL). A group that stays keeps its PEL, also for
  * removed entries (as after XDEL). If no entry, no element 0-0 (the key of an XGROUP CREATE) and, with the multi-master
  * rules, no write of the last-ID register is newer than ts, the key goes: a group can then not be newer, because its
  * XGROUP CREATE also wrote the element 0-0 after its group clock. With the multi-master rules the last ID becomes the
  * last ID of the clock order: the highest ID of the writes of the register that are newer than ts (0-0 if none). An
  * entry that stays has a write in the register that is newer than ts and has the same or a higher ID, so the last ID is
  * not lower than the top entry. */
-static void mvccStreamApplyOldDelete(int dbid, robj *keyobj, robj *o, mvccKeyElems *e, uint64_t ts, const char *tie_break, int keep_ttl) {
+static void mvccStreamApplyOldDelete(int dbid, robj *keyobj, robj *o, mvccKeyElems *e, uint64_t ts, const char *tie_break, long long expire) {
     stream *s = objectGetVal(o);
     sds zero = sdsnew("0-0");
     int kept = dictFind(e->elems, zero) != NULL;
@@ -6877,7 +6892,7 @@ static void mvccStreamApplyOldDelete(int dbid, robj *keyobj, robj *o, mvccKeyEle
         mvccExecLocal(dbid, x, 4);
     }
     listRelease(gone);
-    if (!keep_ttl && getExpire(createDatabaseIfNeeded(dbid), keyobj) != -1) mvccExecLocal(dbid, mvccArgv(2, "PERSIST", keyobj), 2);
+    mvccSetKeyTTL(dbid, keyobj, expire);
     robj *cur = dbFind(createDatabaseIfNeeded(dbid), objectGetVal(keyobj));
     if (!mm || cur == NULL || cur->type != OBJ_STREAM) return;
     streamID last = e->nlasts ? e->lasts[0].id : (streamID){0, 0};
@@ -6900,12 +6915,14 @@ static int mvccApplyOldStringDelete(int dbid, robj *keyobj, mvccKeyElems *e, uin
 }
 
 /* Apply an old delete of the full key (DEL or a flush, clock ts) to a hash, set, sorted set or stream that has newer element writes.
- * Elements that are not newer than ts go. Newer elements, with their values and field TTLs, stay. The key TTL stays only if it is newer than ts.
+ * Elements that are not newer than ts go. Newer elements, with their values and field TTLs, stay.
+ * ttl is the TTL part of the delete: -1 (no TTL) for a DEL, an absolute TTL (ms), or MVCC_TTL_KEEP for a write that keeps the TTL.
+ * It is a TTL write with the clock ts: it replaces the key TTL if the last TTL write is not newer than ts.
  * A stream gets it in place (mvccStreamApplyOldDelete()): its consumer groups that are newer than ts stay. A list key gets it as
  * LISTOP RESET (mmListApplyOldDelete()). A list that a frame of a node without list IDs changed gets the full-value repair.
  * A string key with its own TTL clock gets it as a TTL write (mvccApplyOldStringDelete()).
  * Return 1 if the delete changed the key or its clocks (the reset clock is the clock of the delete), 0 if it changed nothing. */
-static int mvccApplyOldKeyDelete(int dbid, robj *keyobj, uint64_t ts, const char *tie_break) {
+static int mvccApplyOldKeyDelete(int dbid, robj *keyobj, uint64_t ts, const char *tie_break, long long ttl) {
     serverDb *db = createDatabaseIfNeeded(dbid);
     robj *o = lookupKeyReadWithFlags(db, keyobj, LOOKUP_NOEFFECTS);
     int native = o && o->type == OBJ_LIST && mmListIsNative(dbid, keyobj);
@@ -6922,10 +6939,10 @@ static int mvccApplyOldKeyDelete(int dbid, robj *keyobj, uint64_t ts, const char
     if (o && o->type == OBJ_LIST) {
         mvccClockSet(&e->reset, ts, tie_break);
         if (mvccClockIsNewer(ts, tie_break, &e->value)) mvccClockSet(&e->value, ts, tie_break);
-        if (mvccClockIsNewer(ts, tie_break, &e->meta)) {
-            if (dbFind(db, objectGetVal(keyobj)) && getExpire(db, keyobj) != -1) mvccExecLocal(dbid, mvccArgv(2, "PERSIST", keyobj), 2);
+        if (ttl != MVCC_TTL_KEEP && mvccClockIsNewer(ts, tie_break, &e->meta)) {
+            mvccSetKeyTTL(dbid, keyobj, ttl);
             mvccClockSet(&e->meta, ts, tie_break);
-            e->expire = -1;
+            e->expire = ttl;
         }
         return 1;
     }
@@ -6934,7 +6951,8 @@ static int mvccApplyOldKeyDelete(int dbid, robj *keyobj, uint64_t ts, const char
     int type = o ? o->type : OBJ_HASH;
     long long key_expire = o ? getExpire(db, keyobj) : -1;
     int ttl_newer = mvccClockIsNewer(e->meta.ts, e->meta.tie_break, &(mvccClock){ts, (char *)tie_break});
-    int keep_ttl = key_expire != -1 && ttl_newer;
+    int ttl_write = ttl != MVCC_TTL_KEEP && !ttl_newer;
+    long long expire = ttl_write ? ttl : key_expire;
     unsigned long max = dictSize(e->elems);
     robj **add = mvccArgv(2 + max * 5, type == OBJ_PATH_HASH ? "PHMSET" : (type == OBJ_HASH ? "HSET" : (type == OBJ_SET ? "SADD" : "ZADD")), keyobj);
     int add_argc = 2;
@@ -6981,7 +6999,7 @@ static int mvccApplyOldKeyDelete(int dbid, robj *keyobj, uint64_t ts, const char
     dictReleaseIterator(di);
 
     if (o != NULL && type == OBJ_STREAM) {
-        mvccStreamApplyOldDelete(dbid, keyobj, o, e, ts, tie_break, keep_ttl);
+        mvccStreamApplyOldDelete(dbid, keyobj, o, e, ts, tie_break, expire);
     } else if (o != NULL) {
         int kept = 0;
         mvccExecLocal(dbid, mvccArgv(2, "DEL", keyobj), 2);
@@ -6994,11 +7012,7 @@ static int mvccApplyOldKeyDelete(int dbid, robj *keyobj, uint64_t ts, const char
         listNode *ln;
         listRewind(field_ttls, &li);
         while ((ln = listNext(&li)) != NULL) mvccExecLocal(dbid, listNodeValue(ln), 6);
-        if (keep_ttl && kept) {
-            robj **ttl = mvccArgv(3, "PEXPIREAT", keyobj);
-            ttl[2] = createStringObjectFromLongLong(key_expire);
-            mvccExecLocal(dbid, ttl, 3);
-        }
+        if (kept) mvccSetKeyTTL(dbid, keyobj, expire);
     } else {
         listIter li;
         listNode *ln;
@@ -7010,20 +7024,21 @@ static int mvccApplyOldKeyDelete(int dbid, robj *keyobj, uint64_t ts, const char
 
     mvccClockSet(&e->reset, ts, tie_break);
     if (mvccClockIsNewer(ts, tie_break, &e->value)) mvccClockSet(&e->value, ts, tie_break);
-    if (!ttl_newer) {
+    if (ttl_write) {
         mvccClockSet(&e->meta, ts, tie_break);
-        e->expire = -1;
+        e->expire = ttl;
     }
     return 1;
 }
 
-/* A write of another type with clock ts lost a type conflict on keyobj: it is an old DEL of the key
- * (mvccApplyOldKeyDelete()). A write of another type that replaces a key keeps the TTL (replicationMVCCKeyExpired()),
- * so a string key with a newer value keeps its TTL: such a write changes nothing on it. */
-static void mvccApplyLostTypeConflict(int dbid, robj *keyobj, uint64_t ts, const char *tie_break) {
+/* A write of another type with clock ts lost a type conflict on keyobj: it is an old DEL of the key with the TTL part
+ * ttl of the write (mvccApplyOldKeyDelete()). A write that keeps the TTL (an element write, SET KEEPTTL) gives
+ * MVCC_TTL_KEEP: in clock order the newer write of the type of the key got the TTL of the key.
+ * A string key with a newer value keeps its TTL: such a write changes nothing on it. */
+static void mvccApplyLostTypeConflict(int dbid, robj *keyobj, uint64_t ts, const char *tie_break, long long ttl) {
     robj *o = lookupKeyReadWithFlags(createDatabaseIfNeeded(dbid), keyobj, LOOKUP_NOEFFECTS);
     if (o != NULL && o->type == OBJ_STRING) return;
-    mvccApplyOldKeyDelete(dbid, keyobj, ts, tie_break);
+    mvccApplyOldKeyDelete(dbid, keyobj, ts, tie_break, ttl);
 }
 
 /* DEL and UNLINK with LWW for each key. A key that is newer than the delete stays, but its element writes that are older than the delete go.
@@ -7042,7 +7057,7 @@ static robj **mvccBuildFreshDeletePayload(robj **argv, int argc, int dbid, uint6
             if (dbFind(db, objectGetVal(argv[i])) == NULL) mmListApplyOldDelete(dbid, argv[i], ts, tie_break);
             out[n] = argv[i];
             incrRefCount(out[n++]);
-        } else if (mvccApplyOldKeyDelete(dbid, argv[i], ts, tie_break)) {
+        } else if (mvccApplyOldKeyDelete(dbid, argv[i], ts, tie_break, -1)) {
             *changed = 1;
         }
     }
@@ -7089,7 +7104,7 @@ static void mvccFlushKeyElems(int dbid, uint64_t ts, list *survivors, const unsi
     listRewind(survivors, &li);
     while ((ln = listNext(&li)) != NULL) {
         robj *keyobj = listNodeValue(ln);
-        mvccApplyOldKeyDelete(dbid, keyobj, ts, NULL);
+        mvccApplyOldKeyDelete(dbid, keyobj, ts, NULL, -1);
     }
 }
 
@@ -16821,7 +16836,7 @@ static int mvccExpireBeforeNewerWrite(int dbid, robj *keyobj) {
             e->expire = -1;
         }
     } else {
-        mvccApplyOldKeyDelete(dbid, keyobj, ts, "");
+        mvccApplyOldKeyDelete(dbid, keyobj, ts, "", -1);
     }
     server.cmd_time_snapshot = snapshot;
     notifyKeyspaceEvent(NOTIFY_EXPIRED, "expired", keyobj, dbid);
@@ -16977,7 +16992,7 @@ static int mvccResolveTypeConflicts(struct serverCommand *cmd, robj **argv, int 
             mvccClockSet(&te->reset, te->value.ts, te->value.tie_break);
             te->type = -1;
         } else {
-            mvccApplyLostTypeConflict(dbid, argv[pos], ts, tie_break);
+            mvccApplyLostTypeConflict(dbid, argv[pos], ts, tie_break, mvccWriteTTL(cmd, argv, argc, result.keys[i].flags, ts));
             lost = 1;
         }
     }
@@ -17020,6 +17035,25 @@ static int mvccRestoreTTL(robj **argv, int argc, uint64_t ts, long long *when) {
     return 1;
 }
 
+/* The TTL part of a write (clock ts) for its key with the key flags key_flags: MVCC_TTL_KEEP if the write keeps the TTL
+ * (mvccWriteSetsKeyTTL()), else -1 for no TTL or the absolute TTL (ms) of its EX, PX, EXAT or PXAT option or of a RESTORE. */
+static long long mvccWriteTTL(struct serverCommand *cmd, robj **argv, int argc, uint64_t key_flags, uint64_t ts) {
+    if (!mvccWriteSetsKeyTTL(cmd, argv, argc, key_flags)) return MVCC_TTL_KEEP;
+    long long when = -1;
+    if (cmd->proc == restoreCommand) return mvccRestoreTTL(argv, argc, ts, &when) ? when : -1;
+    int first = mvccStringWriteOptionsStart(cmd, argv, argc);
+    for (int i = first; first >= 0 && i + 1 < argc; i++) {
+        if (!sdsEncodedObject(argv[i])) continue;
+        sds opt = objectGetVal(argv[i]);
+        long long v;
+        long long unit = !strcasecmp(opt, "EX") || !strcasecmp(opt, "EXAT") ? 1000 : (!strcasecmp(opt, "PX") || !strcasecmp(opt, "PXAT") ? 1 : 0);
+        if (unit == 0 || getLongLongFromObject(argv[i + 1], &v) != C_OK) continue;
+        when = v * unit + (sdslen(opt) == 2 ? (long long)(ts / 1000) : 0);
+        i++;
+    }
+    return when;
+}
+
 /* A string write of the full key of a peer (SET, MSET, MSETEX, not with KEEPTTL, and with multi-master a RESTORE, also
  * the RESTORE of a derived write such as RENAME, COPY or MOVE) also writes the TTL of its keys. For a string key where
  * the write is older than the value, its TTL part is a TTL write (PEXPIREAT of its TTL, or PERSIST) with the clock
@@ -17039,15 +17073,7 @@ static int mvccApplyStaleStringTTL(client *c, struct serverCommand *cmd, robj **
         first = cmd->proc == msetexCommand ? 2 : 1;
         end = cmd->proc == msetCommand ? argc : mvccStringWriteOptionsStart(cmd, argv, argc);
         if (end < 0) return 0;
-    }
-    for (int i = end; i + 1 < argc && cmd->proc != restoreCommand; i++) {
-        if (!sdsEncodedObject(argv[i])) continue;
-        sds opt = objectGetVal(argv[i]);
-        long long v;
-        long long unit = !strcasecmp(opt, "EX") || !strcasecmp(opt, "EXAT") ? 1000 : (!strcasecmp(opt, "PX") || !strcasecmp(opt, "PXAT") ? 1 : 0);
-        if (unit == 0 || getLongLongFromObject(argv[i + 1], &v) != C_OK) continue;
-        when = v * unit + (sdslen(opt) == 2 ? (long long)(ts / 1000) : 0);
-        i++;
+        when = mvccWriteTTL(cmd, argv, argc, CMD_KEY_OW, ts);
     }
     serverDb *db = createDatabaseIfNeeded(dbid);
     int applied = 0;

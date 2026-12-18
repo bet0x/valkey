@@ -573,6 +573,17 @@ start_server {overrides {save {}}} {
         assert_equal {b c} [lsort [$nodeA smembers d:wl]]
         assert_equal {b c} [lsort [$nodeB smembers d:wl]]
     }
+    set far [expr {[clock milliseconds] + 3600000}]
+    mm_derived_check $nodeA $nodeB {SET with a TTL of another node and a newer RPUSH} {d:tl} {} {
+        $nodeA rpush d:tl a
+        $nodeA pexpireat d:tl [expr {$far - 1000}]
+    } [list [list set d:tl v pxat $far]] {
+        $nodeA rpush d:tl b
+    }
+    test {MM write from other keys: an old SET of another type gives its TTL to a list with a newer RPUSH} {
+        assert_equal [list b $far] [list [$nodeA lrange d:tl 0 -1] [$nodeA pexpiretime d:tl]]
+        assert_equal [list b $far] [list [$nodeB lrange d:tl 0 -1] [$nodeB pexpiretime d:tl]]
+    }
     mm_derived_check $nodeA $nodeB {ZPOPMAX of all members with a concurrent ZADD} {d:zpa} {} {
         $nodeA zadd d:zpa 1 a 2 b
     } {{zadd d:zpa 9 high}} {
@@ -1348,6 +1359,24 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         assert_equal {g b h c} [$X hgetall q:owl:h:0]
         mmq_converge $X $Y q:owl:z [concat $wasl {{200 ZADD KEY 1 a}}] [list [list 300 RESTORE KEY 0 $zpay REPLACE] {400 ZADD KEY 3 c}]
         assert_equal {b 2 c 3} [$X zrange q:owl:z:0 0 -1 WITHSCORES]
+    }
+
+    # A write of another type that is older than the newer writes of the key loses the type conflict: it is an old
+    # delete of the key with the TTL part of the write. An element write and SET KEEPTTL keep the TTL of the key.
+    test {MM lost type conflict: the TTL part of the write is a TTL write with the clock of the write} {
+        set ttl [list 60 PEXPIREAT KEY $far]
+        foreach {name base frames val exp} [list \
+            sadd [list {50 HSET KEY f a} $ttl] {{200 SADD KEY b} {300 HSET KEY g b}} {g b} $far \
+            keepttl [list {50 HSET KEY f a} $ttl] {{200 SET KEY v KEEPTTL} {300 HSET KEY g b}} {g b} $far \
+            pxat {{50 HSET KEY f a}} [list [list 200 SET KEY v PXAT $far2] {300 HSET KEY g b}] {g b} $far2 \
+            nottl [list {50 HSET KEY f a} $ttl] {{200 SET KEY v} {300 HSET KEY g b}} {g b} -1] {
+            mmq_converge $X $Y q:ltt:$name $base $frames
+            assert_equal [list $val $exp] [list [$X hgetall q:ltt:$name:0] [$X pexpiretime q:ltt:$name:0]]
+        }
+        mmq_converge $X $Y q:ltt:x [list {50 XADD KEY 5-1 f a} $ttl] [list [list 200 SET KEY v PXAT $far2] {300 XADD KEY 6-1 f b}]
+        assert_equal [list {{6-1 {f b}}} $far2] [list [$X xrange q:ltt:x:0 - +] [$X pexpiretime q:ltt:x:0]]
+        mmq_converge $X $Y q:ltt:r {{50 SADD KEY a}} [list {300 SREM KEY a} [list 200 SET KEY v PXAT $far2] {400 SADD KEY b}]
+        assert_equal [list b $far2] [list [$X smembers q:ltt:r:0] [$X pexpiretime q:ltt:r:0]]
     }
 }
 }
