@@ -1408,7 +1408,9 @@ static robj *mmoStringValue(sds bytes) {
 }
 
 /* Undo a string write. The record of a range keeps the old length and the old bytes of the start of the range: the
- * rest of the range before the old length was zeros (mmoRangeApply() can make the old length longer). */
+ * rest of the range before the old length was zeros (mmoRangeApply() can make the old length longer).
+ * If the length does not change, the content digest reads only the range of the entry, else the bytes up to the end:
+ * on a long string a full read for each undone entry made a rewind O(entries x length). */
 static void mmoUndoString(serverDb *db, robj *key, mmoEntry *en) {
     robj *o = dbFind(db, objectGetVal(key));
     if (en->flags & MMO_CREATED) {
@@ -1440,9 +1442,12 @@ static void mmoUndoString(serverDb *db, robj *key, mmoEntry *en) {
             removeExpire(db, key);
         return;
     }
-    uint64_t old_len = mmoOldLen(en), lo = mmoOff(en);
-    if (stringObjectLen(o) < lo) lo = stringObjectLen(o);
-    int frame = mmContentRangeBegin(db, key, (size_t)lo, SIZE_MAX);
+    uint64_t old_len = mmoOldLen(en), lo = mmoOff(en), cur = stringObjectLen(o), hi = UINT64_MAX;
+    uint64_t bend = mmoOff(en) + sdslen(en->bytes), send = mmoOff(en) + mmoSpan(en);
+    if (cur < lo) lo = cur;
+    if (cur == old_len && bend <= old_len) hi = send < old_len ? (send > bend ? send : bend) : old_len;
+    if (hi < lo) hi = lo;
+    int frame = mmContentRangeBegin(db, key, (size_t)lo, hi == UINT64_MAX ? SIZE_MAX : (size_t)hi);
     o = dbUnshareStringValue(db, key, o);
     sds s = objectGetVal(o);
     if (sdslen(s) > old_len)

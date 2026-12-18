@@ -1041,6 +1041,28 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         assert_equal OK [r debug mm-digest-check]
     }
 
+    test {MM ops: a rewind of range writes and APPEND writes on a long string reads only the changed bytes for the content digest} {
+        set t0 [expr {[clock microseconds] - 3600000000}]
+        set big [string repeat a 4000000]
+        set script {for i = 1, tonumber(ARGV[1]) do redis.call('SETRANGE', KEYS[1], 5, 'x'); redis.call('APPEND', KEYS[1], 'y') end}
+        set late {}
+        for {set j 1} {$j <= 40} {incr j} { lappend late "[expr {$t0 + 10 * $j}] OP SETRANGE 3 z$j" }
+        mmo_apply $peer o:tl [list "$t0 SET KEY $big"]
+        mmo_apply $peer o:tlr [list "$t0 SET KEY $big"]
+        mmo_apply_fast o:tlr $late
+        r eval $script 1 o:tlr 150
+        r eval $script 1 o:tl 150
+        set rw [status r mm_ops_rewinds]
+        set start [clock milliseconds]
+        mmo_apply_fast o:tl $late
+        set ms [expr {[clock milliseconds] - $start}]
+        assert_equal [expr {$rw + 40}] [status r mm_ops_rewinds]
+        if {!$::valgrind} { assert_lessthan $ms 600 }
+        assert_equal [r get o:tlr] [r get o:tl]
+        assert_equal OK [r debug mm-digest-check]
+        r del o:tl o:tlr
+    }
+
     test {MM ops: late element writes and late partial writes of an element undo only the entries of that element} {
         set n 200000
         set t0 [expr {[clock microseconds] - 3600000000}]
