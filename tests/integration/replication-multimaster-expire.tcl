@@ -359,3 +359,244 @@ start_server {overrides {save {}}} {
         $B debug set-active-expire 1
     }
 }}
+
+# Two nodes with fake peer links. The nodes keep the multi-master config in their config file, so that a restart (from
+# the RDB or from the AOF) has multi-master on at the load.
+set mme_mm_overrides {save {} active-replica yes multi-master yes replica-read-only no mvcc-tombstone-max-age 0}
+start_server [list tags {"repl external:skip"} overrides $mme_mm_overrides] {
+start_server [list overrides $mme_mm_overrides] {
+    set A [srv -1 client]
+    set B [srv 0 client]
+    foreach n [list $A $B] {
+        $n debug set-active-expire 0
+        $n select 9
+    }
+    set ::mme_origin1 5555555555555555555555555555555555555555
+    set ::mme_origin2 6666666666666666666666666666666666666666
+
+    # Apply one RREPLAY frame of a fake origin (with the frame id rid) on the node at level.
+    proc mme_frame_to {level origin rid ts args} {
+        set peer [valkey_client $level]
+        $peer select 9
+        assert_equal OK [$peer replconf capa rreplay-peer]
+        $peer rreplay $origin 9 $rid $ts {*}$args
+        $peer close
+    }
+
+    # Apply one RREPLAY frame of a fake origin on both nodes.
+    proc mme_frame_both {origin ts args} {
+        set rid [incr ::mme_rid]
+        foreach level {-1 0} {mme_frame_to $level $origin $rid $ts {*}$args}
+    }
+
+    # Restart node B (level 0) and return its new client. With aof, B loads an AOF without an RDB preamble, else the RDB.
+    proc mme_restart_b {aof} {
+        set b [srv 0 client]
+        if {$aof} {
+            $b config set aof-use-rdb-preamble no
+            $b config set appendonly yes
+            waitForBgrewriteaof $b
+        } else {
+            $b save
+        }
+        $b config rewrite
+        restart_server 0 true false
+        set b [srv 0 client]
+        $b debug set-active-expire 0
+        $b select 9
+        if {$aof} {
+            $b config set appendonly no
+            $b config rewrite
+        }
+        return $b
+    }
+
+    test {MM expire: a local expire and the MMEXPIRED of a peer for a key that is not there any more give the same key clock} {
+        set when [expr {[clock milliseconds] + 300}]
+        mme_frame_both $::mme_origin1 [clock microseconds] SET mme:tomb v PXAT $when
+        assert_equal [status $A mm_digest] [status $B mm_digest]
+        after [expr {$when - [clock milliseconds] + 50}]
+        assert_equal 0 [$A exists mme:tomb]
+        assert_equal 0 [$B exists mme:tomb]
+        mme_frame_to 0 $::mme_origin2 [incr ::mme_rid] [clock microseconds] MMEXPIRED mme:tomb $when
+        assert_equal [status $A mm_digest] [status $B mm_digest]
+        assert_equal 0 [$A dbsize]
+    }
+
+    test {MM expire: the clock of an expire stays the same after a restart from the RDB} {
+        set B [mme_restart_b 0]
+        assert_equal [status $A mm_digest] [status $B mm_digest]
+        assert_equal OK [$B debug mm-digest-check]
+    }
+
+    test {MM expire: the clock of an expire stays the same after a restart from the AOF} {
+        set B [mme_restart_b 1]
+        assert_equal [status $A mm_digest] [status $B mm_digest]
+        assert_equal OK [$B debug mm-digest-check]
+    }
+
+    test {MM expire: a field that is newer than the expire of its hash keeps its clock after a restart} {
+        set when [expr {[clock milliseconds] + 300}]
+        set ts [clock microseconds]
+        mme_frame_both $::mme_origin1 $ts HSET mme:h f0 a
+        mme_frame_both $::mme_origin1 [expr {$ts + 1}] PEXPIREAT mme:h $when
+        after [expr {$when - [clock milliseconds] + 50}]
+        assert_equal 0 [$A exists mme:h]
+        assert_equal 0 [$B exists mme:h]
+        set f1 [expr {$when * 1000 + 999 + 100}]
+        mme_frame_both $::mme_origin1 $f1 HSET mme:h f1 b
+        assert_equal [status $A mm_digest] [status $B mm_digest]
+        foreach aof {0 1} {
+            set B [mme_restart_b $aof]
+            mme_frame_both $::mme_origin2 [expr {$f1 - 50}] HDEL mme:h f1
+            assert_equal b [$A hget mme:h f1]
+            assert_equal b [$B hget mme:h f1]
+            assert_equal [status $A mm_digest] [status $B mm_digest]
+        }
+    }
+
+    test {MM expire: a late MMEXPIRED of a peer does not delete a newer field after a restart} {
+        foreach aof {0 1} {
+            set k mme:late$aof
+            set when [expr {[clock milliseconds] + 300}]
+            set ts [clock microseconds]
+            mme_frame_both $::mme_origin1 $ts HSET $k f0 a
+            mme_frame_both $::mme_origin1 [expr {$ts + 1}] PEXPIREAT $k $when
+            after [expr {$when - [clock milliseconds] + 50}]
+            assert_equal 0 [$A exists $k]
+            assert_equal 0 [$B exists $k]
+            mme_frame_both $::mme_origin1 [expr {$when * 1000 + 999 + 100}] HSET $k f1 b
+            set B [mme_restart_b $aof]
+            mme_frame_both $::mme_origin2 [clock microseconds] MMEXPIRED $k $when
+            assert_equal b [$A hget $k f1]
+            assert_equal b [$B hget $k f1]
+            assert_equal [status $A mm_digest] [status $B mm_digest]
+            assert_equal OK [$B debug mm-digest-check]
+        }
+    }
+
+    # Return the element entry of the MVCCSTATE KEY item of the mvcc key mk in the base of the AOF of node r.
+    proc mme_aof_key_entry {r mk} {
+        set fp [open [get_base_aof_path $r] r]
+        fconfigure $fp -translation binary -blocking 1
+        set entry {}
+        while {[set argv [read_from_aof $fp]] ne {}} {
+            if {[lindex $argv 0] ne "mvccstate"} continue
+            for {set j 1} {$j + 4 < [llength $argv]} {incr j} {
+                if {[lindex $argv $j] eq "KEY" && [lindex $argv [expr {$j + 1}]] eq $mk} {
+                    set entry [lindex $argv [expr {$j + 4}]]
+                }
+            }
+        }
+        close $fp
+        return $entry
+    }
+
+    # Return {ts tie-break-length tie-break} of the reset clock of an element entry (mvccEncodeKeyElems()).
+    proc mme_entry_reset_clock {entry} {
+        binary scan $entry Iu keylen
+        set off [expr {4 + $keylen}]
+        binary scan $entry "@${off}WuSu" ts tblen
+        incr off [expr {10 + $tblen}]
+        binary scan $entry "@${off}WuSu" ts tblen
+        return [list $ts $tblen [string range $entry [expr {$off + 10}] [expr {$off + 9 + $tblen}]]]
+    }
+
+    test {MM expire: an element entry keeps the empty tie-break of an expire clock after a restart} {
+        set k mme:etb
+        set when [expr {[clock milliseconds] + 300}]
+        set ts [clock microseconds]
+        mme_frame_both $::mme_origin1 $ts HSET $k f0 a
+        mme_frame_both $::mme_origin1 [expr {$ts + 1}] PEXPIREAT $k $when
+        after [expr {$when - [clock milliseconds] + 50}]
+        assert_equal 0 [$A exists $k]
+        assert_equal 0 [$B exists $k]
+        mme_frame_both $::mme_origin1 [expr {$when * 1000 + 999 + 100}] HSET $k f1 b
+        foreach aof {0 1} {
+            set B [mme_restart_b $aof]
+            $B config set aof-use-rdb-preamble no
+            $B config set appendonly yes
+            waitForBgrewriteaof $B
+            set entry [mme_aof_key_entry $B "[binary format W 9]$k"]
+            $B config set appendonly no
+            assert_equal [list [expr {$when * 1000 + 999}] 1 "\x00"] [mme_entry_reset_clock $entry]
+            assert_equal [status $A mm_digest] [status $B mm_digest]
+        }
+    }
+
+    test {MM expire: a TTL write that is newer than the expire of a key that is not there stays after a restart} {
+        foreach aof {0 1} {
+            set k mme:reg$aof
+            set when [expr {[clock milliseconds] + 300}]
+            set ts [clock microseconds]
+            mme_frame_both $::mme_origin1 $ts HSET $k f0 a
+            mme_frame_both $::mme_origin1 [expr {$ts + 1}] PEXPIREAT $k $when
+            after [expr {$when - [clock milliseconds] + 50}]
+            assert_equal 0 [$A exists $k]
+            assert_equal 0 [$B exists $k]
+            set reg [expr {$when * 1000 + 999 + 100}]
+            mme_frame_both $::mme_origin1 $reg PEXPIREAT $k [expr {[clock milliseconds] + 1000000}]
+            set B [mme_restart_b $aof]
+            mme_frame_both $::mme_origin2 [expr {$reg + 100}] HSET $k f1 b
+            assert_equal b [$A hget $k f1]
+            assert_equal b [$B hget $k f1]
+            assert_morethan [$A pttl $k] 0
+            assert_morethan [$B pttl $k] 0
+            assert_equal [status $A mm_digest] [status $B mm_digest]
+        }
+    }
+
+    test {MM expire: a key that expired while the node was down is expired with the clock of the expire after the restart} {
+        set when [expr {[clock milliseconds] + 1000}]
+        mme_frame_both $::mme_origin1 [clock microseconds] SET mme:down v PXAT $when
+        set b [srv 0 client]
+        $b save
+        $b config rewrite
+        restart_server 0 true false false
+        after [expr {$when - [clock milliseconds] + 50}]
+        assert_equal 0 [$A exists mme:down]
+        restart_server 0 true false
+        set B [srv 0 client]
+        $B debug set-active-expire 0
+        $B select 9
+        assert_equal 0 [$B exists mme:down]
+        assert_equal [status $A mm_digest] [status $B mm_digest]
+        assert_equal OK [$B debug mm-digest-check]
+    }
+}}
+
+# A key with a key clock that is newer than the clock of its expire (MVCCSTATE in the AOF). The expire does not make the
+# key clock older: a write of a peer between the two clocks stays a stale write.
+set server_path [tmpdir server.mme.fresh.aof]
+set aof_dirpath "$server_path/appendonlydir"
+set aof_file "$aof_dirpath/appendonly.aof.1$::incr_aof_suffix$::aof_format_suffix"
+set aof_manifest_file "$aof_dirpath/appendonly.aof$::manifest_suffix"
+set ::mme_fresh_when [expr {[clock milliseconds] + 3000}]
+set ::mme_fresh_ts [expr {[clock microseconds] + 1000000000}]
+create_aof $aof_dirpath $aof_file {
+    fconfigure $fp -translation binary
+    append_to_aof [formatCommand select 9]
+    append_to_aof [formatCommand set mme:fresh v pxat $::mme_fresh_when]
+    append_to_aof [formatCommand mvccstate KEY "[binary format W 9]mme:fresh" $::mme_fresh_ts 7777777777777777777777777777777777777777:1 {}]
+}
+create_aof_manifest $aof_dirpath $aof_manifest_file {
+    append_to_manifest "file appendonly.aof.1.incr.aof seq 1 type i\n"
+}
+
+start_server [list tags {"repl external:skip"} overrides [list appendonly yes appenddirname appendonlydir appendfilename appendonly.aof auto-aof-rewrite-percentage 0 active-replica yes multi-master yes replica-read-only no dir $server_path] keep_persistence true] {
+    test {MM expire: the expire of a key does not make a newer key clock older} {
+        r debug set-active-expire 0
+        r select 9
+        assert_equal v [r get mme:fresh]
+        set d [expr {$::mme_fresh_when - [clock milliseconds] + 50}]
+        if {$d > 0} {after $d}
+        assert_equal 0 [r exists mme:fresh]
+        set peer [valkey_client]
+        $peer select 9
+        assert_equal OK [$peer replconf capa rreplay-peer]
+        $peer rreplay 5555555555555555555555555555555555555555 9 1 [expr {$::mme_fresh_when * 1000 + 999 + 1000}] SET mme:fresh w
+        $peer close
+        assert_equal 0 [r exists mme:fresh]
+        assert_equal OK [r debug mm-digest-check]
+    }
+}

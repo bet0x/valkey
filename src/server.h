@@ -3861,6 +3861,7 @@ sds replicationMMSeenAux(void);
 uint64_t replicationMVCCGetKeyClock(int dbid, robj *key);
 void replicationMVCCKeyExpired(int dbid, robj *key, long long when);
 void replicationMMExpireSend(int dbid, robj *key, long long when);
+void replicationMVCCKeyExpireDeleted(int dbid, robj *key, long long when);
 void replicationMMExpirePendingRun(void);
 /* The clock of the expire of a key with the absolute TTL when (ms): the last microsecond of the millisecond when. A key is
  * expired when the time is after when (timestampIsExpired()), so a write with a clock in the millisecond when was for the key. */

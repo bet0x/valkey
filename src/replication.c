@@ -1942,6 +1942,7 @@ static void mvccGcMarkForReplicas(sds mvcc_key);
 static void mvccGcFeedReplicas(void);
 static void mvccSlotStateCron(void);
 static int mvccKeyClockAdd(sds mvcc_key, uint64_t *clockp);
+static void mvccStampCommandKeys(struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break);
 static int mvcc_aof_paused;
 
 /* Replace the MVCC state with the state of the RDB: key clocks, tie-breaks, flush clocks and element clocks. */
@@ -6850,6 +6851,17 @@ void replicationMVCCKeyExpired(int dbid, robj *keyobj, long long when) {
     }
 }
 
+/* The expire of this node deleted the key (its absolute TTL was when, in ms). The expire is a delete at the clock of the
+ * expire with the empty tie-break (mmExpireClock()): the key clock gets the clock of the delete that a peer applies for
+ * the MMEXPIRED of another node. So all nodes keep the same key clock, also when only some of them get an MMEXPIRED. */
+void replicationMVCCKeyExpireDeleted(int dbid, robj *keyobj, long long when) {
+    if (when < 0 || dbid < 0) return;
+    uint64_t ts = mmExpireClock(when);
+    if (!mvccKeyIsFresh(dbid, keyobj, ts, "")) return;
+    robj *argv[2] = {shared.del, keyobj};
+    mvccStampCommandKeys(lookupCommand(argv, 2), argv, 2, dbid, ts, "");
+}
+
 /* Send an expire of this node (the key reached its absolute TTL when, in ms) to the peers as an MMEXPIRED frame, so that
  * each node deletes the key at the clock of the expire (mmExpireClock()). A node can expire a key before a TTL write of
  * a peer that is older than the expire arrives (a TTL write that makes the TTL later): without the frame the peers keep
@@ -7090,9 +7102,12 @@ void replicationMVCCTombstoneCron(void) {
     replicationMMSlotExportFeed();
 }
 
+/* Encode a clock: ts, the length of the tie-break and its bytes. No tie-break (NULL) has the length 0. The empty tie-break
+ * (the clock of an expire) is one NUL byte, so that it decodes as the empty tie-break and not as no tie-break. */
 static void mvccEncodeClock(sds *s, const mvccClock *c) {
     uint64_t ts_be = htonu64(c->ts);
     uint16_t tblen = c->tie_break ? (uint16_t)strlen(c->tie_break) : 0;
+    if (c->tie_break && tblen == 0) tblen = 1;
     uint16_t tblen_be = htons(tblen);
     *s = sdscatlen(*s, &ts_be, sizeof(ts_be));
     *s = sdscatlen(*s, &tblen_be, sizeof(tblen_be));
@@ -7539,15 +7554,19 @@ static void mvccStateRecordAddClock(mvccStateRecord *r) {
     mvccStateRecordAdd(r, createStringObjectFromLongLong((long long)server.mvcc_clock));
 }
 
-/* Add the full MVCC state of one key: its key clock (ts, from the caller), its tie-break and its element entry. */
+/* Add the full MVCC state of one key: its key clock (ts, from the caller), its tie-break and its element entry. No
+ * tie-break is an empty string. The empty tie-break (the clock of an expire) is one NUL byte: mvccStateApplyKey() then
+ * sets the empty tie-break and not no tie-break. */
 static void mvccStateRecordAddKey(mvccStateRecord *r, sds mvcc_key, uint64_t ts) {
     dictEntry *tb = ts && server.mvcc_key_tie_break ? dictFind(server.mvcc_key_tie_break, mvcc_key) : NULL;
     dictEntry *ee = server.mvcc_key_elems ? dictFind(server.mvcc_key_elems, mvcc_key) : NULL;
     const char *tie_break = tb ? dictGetVal(tb) : NULL;
+    size_t tblen = tie_break ? strlen(tie_break) : 0;
+    if (tie_break && tblen == 0) tblen = 1;
     mvccStateRecordAdd(r, createStringObject("KEY", 3));
     mvccStateRecordAdd(r, createStringObject(mvcc_key, sdslen(mvcc_key)));
     mvccStateRecordAdd(r, createStringObjectFromLongLong((long long)ts));
-    mvccStateRecordAdd(r, createStringObject(tie_break ? tie_break : "", tie_break ? strlen(tie_break) : 0));
+    mvccStateRecordAdd(r, createStringObject(tie_break ? tie_break : "", tblen));
     mvccStateRecordAdd(r, createObject(OBJ_STRING, ee ? mvccEncodeKeyElems(mvcc_key, dictGetVal(ee)) : sdsempty()));
     r->keys++;
 }

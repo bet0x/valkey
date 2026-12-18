@@ -4661,7 +4661,7 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
                 if (rsi && sdslen(raw) > sizeof(keylen_be)) {
                     memcpy(&keylen_be, raw, sizeof(keylen_be));
                     size_t keylen = ntohl(keylen_be);
-                    if (keylen < sdslen(raw) - sizeof(keylen_be)) {
+                    if (keylen <= sdslen(raw) - sizeof(keylen_be)) {
                         if (rsi->mvcc_key_tie_break == NULL)
                             rsi->mvcc_key_tie_break = dictCreate(&sdsKeyHeapPointerValueDictType);
                         sds mvcc_key = sdsnewlen(raw + sizeof(keylen_be), keylen);
@@ -4904,8 +4904,8 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
                 sdsfree(key);
                 goto eoferr;
             }
-        } else if (expiretime < -1 ||
-                   (iAmPrimary() && !(rdbflags & RDBFLAGS_AOF_PREAMBLE) && expiretime != -1 && expiretime < now)) {
+        } else if (expiretime < -1 || (iAmPrimary() && !(rdbflags & RDBFLAGS_AOF_PREAMBLE) && expiretime != -1 &&
+                                       expiretime < now && !(server.active_replica && server.multi_master_config))) {
             /* A negative expire is dropped on every node, not just a primary,
              * since active expire asserts that expire times are non-negative. */
             if (rdbflags & RDBFLAGS_FEED_REPL) {
