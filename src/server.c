@@ -5613,6 +5613,8 @@ int finishShutdown(void) {
     /* Handle cluster-related matters when shutdown. */
     if (server.cluster_enabled) clusterHandleServerShutdown(failover);
 
+    replicationMMStateFilesFlush();
+
     /* The auto failover above feeds CLUSTER FAILOVER to the replicas but not
      * to the AOF, which was fsynced already. With the AOF buffer empty this
      * marks everything propagated as fsynced, so reply blocking's replica

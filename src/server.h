@@ -3853,6 +3853,7 @@ void replicationMMNodeUnlock(void);
 int replicationMMNodeMove(void);
 void replicationMMNodeCloseInChild(void);
 void replicationMMNodeSave(void);
+void replicationMMStateFilesFlush(void);
 void replicationInitOrigin(void);
 void replicationApplyRdbMVCCState(const rdbSaveInfo *rsi);
 void replicationMergeRdbMVCCState(const rdbSaveInfo *rsi);

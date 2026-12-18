@@ -173,30 +173,88 @@ static void freeRReplayPendingFrame(void *ptr) {
     zfree(entry);
 }
 
-/* Write a state file: a temporary file, fsync, then rename. */
+static _Atomic long mm_state_jobs = 0;
+
+/* Write content to the state file name in the dir dirfd: a temporary file, fsync, rename, then fsync of the dir.
+ * A NULL content removes the file. */
+static void mmStateFileWrite(int dirfd, const char *name, sds content) {
+    if (content == NULL) {
+        if (unlinkat(dirfd, name, 0) == -1 && errno != ENOENT) serverLog(LL_WARNING, "Unable to remove '%s': %s", name, strerror(errno));
+        return;
+    }
+    char tmp[128];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", name);
+    int fd = openat(dirfd, tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd == -1) {
+        serverLog(LL_WARNING, "Unable to open '%s' for writing: %s", tmp, strerror(errno));
+        return;
+    }
+    size_t off = 0, len = sdslen(content);
+    int err = 0;
+    while (off < len) {
+        ssize_t n = write(fd, content + off, len - off);
+        if (n > 0) {
+            off += (size_t)n;
+        } else if (n == -1 && errno == EINTR) {
+            continue;
+        } else {
+            err = n == -1 ? errno : EIO;
+            break;
+        }
+    }
+    if (err == 0 && fsync(fd) == -1) err = errno;
+    if (close(fd) == -1 && err == 0) err = errno;
+    if (err) {
+        serverLog(LL_WARNING, "Unable to write '%s': %s", tmp, strerror(err));
+        unlinkat(dirfd, tmp, 0);
+        return;
+    }
+    if (renameat(dirfd, tmp, dirfd, name) == -1) {
+        serverLog(LL_WARNING, "Unable to rename '%s' to '%s': %s", tmp, name, strerror(errno));
+        unlinkat(dirfd, tmp, 0);
+        return;
+    }
+    if (fsync(dirfd) == -1) serverLog(LL_WARNING, "Unable to flush the dir of '%s': %s", name, strerror(errno));
+}
+
+/* Background part of mmWriteStateFile(): args are the dir descriptor, the file name and the content (or NULL). */
+static void mmStateFileJob(void *args[]) {
+    int dirfd = (int)(intptr_t)args[0];
+    mmStateFileWrite(dirfd, args[1], args[2]);
+    close(dirfd);
+    zfree(args[1]);
+    sdsfree(args[2]);
+    atomic_fetch_sub_explicit(&mm_state_jobs, 1, memory_order_release);
+}
+
+/* Write a state file in the lazy free thread (mmStateFileJob()), or remove it if content is NULL. An fsync can take
+ * seconds on a busy disk. The jobs run in order in one thread, so the last write wins. The file goes to the dir of
+ * the time of the call, also after a CONFIG SET dir. */
 static void mmWriteStateFile(const char *state_file, sds content) {
-    char tmp_file[128];
-    snprintf(tmp_file, sizeof(tmp_file), "%s.tmp", state_file);
-    FILE *fp = fopen(tmp_file, "w");
-    if (fp == NULL) {
-        serverLog(LL_WARNING, "Unable to open '%s' for writing: %s", tmp_file, strerror(errno));
+    int dirfd = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dirfd == -1) {
+        serverLog(LL_WARNING, "Unable to open the dir of '%s': %s", state_file, strerror(errno));
         return;
     }
-    if (fwrite(content, 1, sdslen(content), fp) != sdslen(content) || fflush(fp) == EOF || fsync(fileno(fp)) == -1) {
-        serverLog(LL_WARNING, "Unable to write '%s': %s", tmp_file, strerror(errno));
-        fclose(fp);
-        unlink(tmp_file);
+    atomic_fetch_add_explicit(&mm_state_jobs, 1, memory_order_relaxed);
+    bioCreateLazyFreeJob(mmStateFileJob, 3, (void *)(intptr_t)dirfd, zstrdup(state_file), content ? sdsdup(content) : NULL);
+}
+
+/* Remove a state file. If writes of state files wait in the background thread, the remove waits after them. */
+static void mmRemoveStateFile(const char *state_file) {
+    if (atomic_load_explicit(&mm_state_jobs, memory_order_acquire) > 0) {
+        mmWriteStateFile(state_file, NULL);
         return;
     }
-    if (fclose(fp) == EOF) {
-        serverLog(LL_WARNING, "Unable to close '%s': %s", tmp_file, strerror(errno));
-        unlink(tmp_file);
-        return;
-    }
-    if (rename(tmp_file, state_file) == -1) {
-        serverLog(LL_WARNING, "Unable to rename '%s' to '%s': %s", tmp_file, state_file, strerror(errno));
-        unlink(tmp_file);
-    }
+    if (unlink(state_file) == -1 && errno != ENOENT) serverLog(LL_WARNING, "Unable to remove '%s': %s", state_file, strerror(errno));
+}
+
+/* Wait until the background writes of the state files are done, so a restart reads the last state (finishShutdown()).
+ * Do not rely on other waits for the lazy free thread in the shutdown: a build without Lua has none. */
+void replicationMMStateFilesFlush(void) {
+    if (atomic_load_explicit(&mm_state_jobs, memory_order_acquire) == 0) return;
+    serverLog(LL_NOTICE, "Waiting for the background writes of the multi-master state files.");
+    while (atomic_load_explicit(&mm_state_jobs, memory_order_acquire) > 0) usleep(100);
 }
 
 static void persistConfiguredUpstreamsState(void) {
@@ -204,9 +262,7 @@ static void persistConfiguredUpstreamsState(void) {
 
     const char *state_file = MM_UPSTREAMS_STATE_FILENAME;
     if (!server.multi_master || server.upstreams == NULL || listLength(server.upstreams) == 0) {
-        if (unlink(state_file) == -1 && errno != ENOENT) {
-            serverLog(LL_WARNING, "Unable to remove '%s': %s", state_file, strerror(errno));
-        }
+        mmRemoveStateFile(state_file);
         return;
     }
 

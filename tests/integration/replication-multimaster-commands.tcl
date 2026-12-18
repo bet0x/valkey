@@ -746,6 +746,54 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
     }
 }
 
+# The state files repl-masters.local and mm-mesh.local: with a slow fsync (shim), the commands return at once, the
+# writes and removes occur in order in the background, a write goes to the dir of the time of the command, and a
+# shutdown waits for the writes. The unload of the Lua engine in the shutdown also waits for the lazy free thread, so
+# the test also checks the log line of the wait (a build without Lua has only this wait).
+set mm_fsync_file [tmpfile fsync_delay]
+start_server_with_fsync_delay $mm_fsync_file {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes}} {
+    test {MM node writes its state files in the background, in order, and a shutdown waits for them} {
+        set dir [lindex [r config get dir] 1]
+        set p1 [find_available_port $::baseport $::portcount]
+        set p2 [expr {$p1 + 1}]
+        mm_fsync_delay_set $mm_fsync_file 1000000
+
+        set t0 [clock milliseconds]
+        assert_equal OK [r replicaof add 127.0.0.1 $p1]
+        assert_equal OK [r replicaof remove 127.0.0.1 $p1]
+        assert_equal PONG [r ping]
+        assert_range [expr {[clock milliseconds] - $t0}] 0 800
+        after 3000
+        assert_equal 0 [file exists $dir/repl-masters.local.tmp]
+        assert_equal 0 [file exists $dir/repl-masters.local]
+
+        set new $dir/moved
+        file mkdir $new
+        set t0 [clock milliseconds]
+        assert_equal OK [r replicaof add 127.0.0.1 $p2]
+        assert_equal OK [r config set dir $new]
+        assert_range [expr {[clock milliseconds] - $t0}] 0 800
+        wait_for_condition 100 100 {
+            [file exists $dir/repl-masters.local]
+        } else {
+            fail "the state file is not in the dir of the time of the command"
+        }
+        assert_equal "127.0.0.1|$p2" [string trim [exec cat $dir/repl-masters.local]]
+        assert_equal 0 [file exists $new/repl-masters.local]
+        assert_equal OK [r config set dir $dir]
+
+        set p3 [expr {$p1 + 2}]
+        assert_equal OK [r replicaof add 127.0.0.1 $p1]
+        assert_equal OK [r replicaof add 127.0.0.1 $p3]
+        assert_equal OK [r replicaof remove 127.0.0.1 $p3]
+        set lines [count_log_lines 0]
+        restart_server 0 true false
+        mm_fsync_delay_set $mm_fsync_file 0
+        verify_log_message 0 "*Waiting for the background writes of the multi-master state files*" $lines
+        assert_equal "127.0.0.1|$p2\n127.0.0.1|$p1" [string trim [exec cat $dir/repl-masters.local]]
+    }
+}
+
 start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes enable-protected-configs yes}} {
     start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes enable-protected-configs yes}} {
         set dir0 [lindex [R 0 config get dir] 1]

@@ -176,13 +176,50 @@ proc start_server_with_clock_skew {skew_file options code} {
 
 # Restore the environment of the test after a server with the clock skew shim started.
 proc mm_skew_restore_env {saved} {
-    foreach name {LD_PRELOAD SKEW_FILE} {
+    foreach name {LD_PRELOAD SKEW_FILE FSYNC_DELAY_FILE} {
         if {[dict exists $saved $name]} {
             set ::env($name) [dict get $saved $name]
         } else {
             unset -nocomplain ::env($name)
         }
     }
+}
+
+# Return the path of the fsync delay shim (tests/helpers/fsync_delay.c), built one time for each test run, or an
+# empty string if the shim cannot operate (as mm_skew_shim).
+proc mm_fsync_shim {} {
+    if {[info exists ::mm_fsync_shim_path]} { return $::mm_fsync_shim_path }
+    set ::mm_fsync_shim_path ""
+    if {$::valgrind} { return "" }
+    if {![catch {exec grep -a -c -E {__(asan|msan|tsan)_init} $::VALKEY_SERVER_BIN}]} { return "" }
+    set out [file normalize [tmpfile fsync_delay].so]
+    if {[catch {exec cc -O2 -shared -fPIC -o $out tests/helpers/fsync_delay.c -ldl} err]} {
+        puts "The fsync delay shim was not built: $err"
+        return ""
+    }
+    set ::mm_fsync_shim_path $out
+    return $out
+}
+
+# Write the delay (microseconds) of each fsync() and fdatasync() of the servers that use delay_file.
+proc mm_fsync_delay_set {delay_file usec} {
+    set fd [open $delay_file w]
+    puts $fd $usec
+    close $fd
+}
+
+# Like start_server, but each fsync() and fdatasync() of the server waits for the delay in delay_file
+# (mm_fsync_delay_set). Only this server has the shim, as for start_server_with_clock_skew.
+proc start_server_with_fsync_delay {delay_file options code} {
+    set shim [mm_fsync_shim]
+    if {$shim eq ""} { error "the fsync delay shim is not available" }
+    if {![file exists $delay_file]} { mm_fsync_delay_set $delay_file 0 }
+    set saved [array get ::env]
+    set ::env(LD_PRELOAD) $shim
+    set ::env(FSYNC_DELAY_FILE) [file normalize $delay_file]
+    set rc [catch {uplevel 1 [list start_server $options "mm_skew_restore_env [list $saved]\n$code"]} result opts]
+    mm_skew_restore_env $saved
+    return -options $opts $result
 }
 
 # Return 1 if the n nodes of one cluster from server index first (R index) know each other, have the same slot map
