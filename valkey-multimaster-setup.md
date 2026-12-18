@@ -417,8 +417,8 @@ valkey-cli -p 6379 CONFIG SET multi-master-no-forward no
 20. Treat this guide as an experimental validation setup.
 21. Flow control (`multi-master-flow-control yes`, the default). A node holds the writes of its clients while one of its
     links to a peer lags: the frames without ACK of an upstream are half of `rreplay-pending-max-entries` or more, or
-    the output buffer of a peer replica is half or more of the smaller of the `client-output-buffer-limit replica` soft
-    limit (else the hard limit) and `repl-backlog-size`, or the apply lag of the link is `multi-master-flow-max-lag` ms
+    the bytes of the stream that a peer replica did not get yet are half or more of the smaller of the
+    `client-output-buffer-limit replica` soft limit (else the hard limit) and `repl-backlog-size`, or the apply lag of the link is `multi-master-flow-max-lag` ms
     or more (default 500). The apply lag is the age of the oldest frame without ACK of an upstream, or of the oldest
     bytes of the stream that a peer replica did not acknowledge (a multi-master replica sends `REPLCONF ACK` each 10 ms
     while it applies the stream, capability `mm-ack`), or, if that is more, the time that the peer needs for all of

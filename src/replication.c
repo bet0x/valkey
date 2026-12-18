@@ -12240,6 +12240,17 @@ static size_t mmFlowReplicaHigh(void) {
     return (size_t)(limit / 2);
 }
 
+/* The size of the replication stream to the replica r for the high mark: the bytes that it did not get yet. The memory
+ * of its output buffer (getClientOutputBufferMemoryUsage()) also counts the sent part and the free space of the blocks,
+ * so a replica that got all the stream can stay above a small mark, and its ACKs keep the link from a stall. */
+static size_t mmFlowReplicaUnsent(client *r) {
+    if (r->repl_data->ref_repl_buf_node == NULL || listLength(server.repl_buffer_blocks) == 0) return 0;
+    replBufBlock *last = listNodeValue(listLast(server.repl_buffer_blocks));
+    replBufBlock *cur = listNodeValue(r->repl_data->ref_repl_buf_node);
+    long long unsent = last->repl_offset + (long long)last->used - cur->repl_offset - (long long)r->repl_data->ref_block_pos;
+    return unsent > 0 ? (size_t)unsent : 0;
+}
+
 /* Note the end offset of the replication stream with the time, if it moved. The interval is MM_FLOW_CHECK_MS, and
  * longer for a large multi-master-flow-max-lag, so the samples cover at least 4 times the mark. An offset that goes
  * back (a new replication history) removes the samples of the old one. */
@@ -12363,7 +12374,7 @@ static int mmFlowLocalLag(long long now, int refresh) {
         mmFlowSource *f = &r->repl_data->mm_flow;
         long long plag = mmFlowPeerLag(r->repl_data->replica_uuid, f->lag_ms);
         if (plag > max_lag) max_lag = plag;
-        size_t value = getClientOutputBufferMemoryUsage(r);
+        size_t value = mmFlowReplicaUnsent(r);
         int res = mmFlowSourceLags(f, value, rhigh, plag, r->repl_data->repl_ack_off, now, mmFlowPeerLoads(r->repl_data->replica_uuid, now));
         if (res) lag |= mmFlowNote(res, lag, "replica", replicationGetReplicaName(r), value, f);
     }

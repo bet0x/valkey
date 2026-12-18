@@ -807,6 +807,46 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 }
 }
 
+# A small repl-backlog-size (16 KB) gives a small size mark for the stream to a peer replica (8 KB). The size counts
+# only the bytes that the replica did not get: the memory of a block of the replication buffer (16 KB) is more than
+# the mark also when the replica got all the stream, and its ACKs keep the link from a stall, so both nodes held the
+# writes for ever.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 repl-backlog-size 16384}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 repl-backlog-size 16384}} {
+    set A [srv -1 client]
+    set B [srv 0 client]
+    foreach n [list $A $B] { $n select 9 }
+    mmf_mesh [list [list $A [srv -1 host] [srv -1 port]] [list $B [srv 0 host] [srv 0 port]]]
+    wait_for_condition 300 100 {
+        [mmf_info $A active_upstream_runtime_links] == 1 && [mmf_info $B active_upstream_runtime_links] == 1 &&
+        [status $A master_link_status] eq {up} && [status $B master_link_status] eq {up}
+    } else {
+        fail "the mesh did not connect"
+    }
+
+    test {MM flow: the size of the stream to a peer replica is the bytes that it did not get} {
+        set sl [expr {[mmf_info $A mm_flow_size_lags] + [mmf_info $B mm_flow_size_lags]}]
+        set pad [string repeat x 1000]
+        set w [mmf_writes -1 10 [list set s:@ $pad]]
+        wait_for_condition 100 50 {[$B get s:9] eq $pad} else {
+            $w close
+            fail "the writes wait: [mmf_info $A mm_flow_lag_link] [mmf_info $B mm_flow_lag_link]"
+        }
+        assert_equal OK [mmf_read_all $w 10]
+        after 300
+        assert_equal 0 [mmf_info $A mm_flow_holding]
+        assert_equal 0 [mmf_info $B mm_flow_holding]
+        assert_equal $sl [expr {[mmf_info $A mm_flow_size_lags] + [mmf_info $B mm_flow_size_lags]}]
+        set w [mmf_writes -1 5 {set s:w @}]
+        wait_for_condition 50 10 {[$B get s:w] eq {4}} else {
+            $w close
+            fail "the writes wait: [mmf_info $A mm_flow_lag_link] [mmf_info $B mm_flow_lag_link]"
+        }
+        assert_equal OK [mmf_read_all $w 5]
+    }
+}
+}
+
 # B loads its data (DEBUG RELOAD, 3000 keys with key-load-delay 1000 us: about 3 s) while A writes. A node that loads
 # does not read the frames of its links: it tells its direct peers each 500 ms, and at the end of the load. A does not
 # hold its client writes for its links to B. With blink "forward" only A replicates from B (the forward link of A, the
