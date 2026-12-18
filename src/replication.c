@@ -5245,15 +5245,19 @@ void replicationMMDigestToggle(sds mvcc_key, uint64_t h) {
 
 /* Compute the digest of all key clocks and list content terms again, after the load of an RDB. Each change of a key clock or tie-break
  * changes the digest in O(1) (mvccSetKeyClockAndTieBreak(), flush and GC). The loop reads the clock from the entry:
- * a lookup in the table that the loop iterates can do a rehash step, which an unsafe iterator does not allow. */
+ * a lookup in the table that the loop iterates can do a rehash step, which an unsafe iterator does not allow.
+ * In a merge the loop processes events (replicationMMMergeYield()): during them no client or peer frame changes the
+ * clock table (LOADING, held peer links, no DEBUG MM-DIGEST-CHECK), and the safe iterator stops the rehash steps of
+ * the table, as a lookup during the events can do a rehash step. */
 static void mvccDigestRecompute(void) {
     server.mvcc_digest = 0;
     if (mm_slot_digest) memset(mm_slot_digest, 0, sizeof(uint64_t) * CLUSTER_SLOTS);
     mmListDigestRecompute();
     if (server.mvcc_key_clock == NULL) return;
-    dictIterator *di = dictGetIterator(server.mvcc_key_clock);
+    dictIterator *di = dictGetSafeIterator(server.mvcc_key_clock);
     dictEntry *de;
     while ((de = dictNext(di)) != NULL) {
+        replicationMMMergeYield(1);
         sds mvcc_key = dictGetKey(de);
         uint64_t *clockp = dictGetVal(de);
         if (clockp == NULL || *clockp == 0) continue;
@@ -5265,9 +5269,13 @@ static void mvccDigestRecompute(void) {
 
 /* DEBUG MM-DIGEST-CHECK: compute the digest of the key clocks and the list terms again and compare it with the kept
  * digest (each slot in cluster mode), then the content terms (mmContentCheck()). Return 1 if all are equal, else 0
- * and a description in err. */
+ * and a description in err. Not during a merge: the digests change during the merge, and the merge computes them again. */
 int replicationMMDigestCheck(char **err) {
     *err = NULL;
+    if (server.mm_merging > 0) {
+        *err = zstrdup("a merge is in progress");
+        return 0;
+    }
     uint64_t kept = server.mvcc_digest;
     uint64_t *slots = NULL;
     if (mm_slot_digest) {
@@ -5575,6 +5583,34 @@ static void mvccAcceptKeyClock(int dbid, robj *keyobj, uint64_t ts, const char *
     if (ts > server.mvcc_clock) server.mvcc_clock = ts;
 }
 
+/* The RDB serialization of a value (type and object) without compression. */
+static sds mvccValueSerialize(robj *o, robj *keyobj, int dbid) {
+    rio r;
+    rioInitWithBuffer(&r, sdsempty());
+    int compression = server.rdb_compression;
+    server.rdb_compression = RDB_COMPRESSION_NO;
+    int type = rdbGetObjectType(o, RDB_VERSION);
+    serverAssert(type >= 0);
+    int ok = rdbSaveType(&r, type) != -1 && rdbSaveObject(&r, o, keyobj, dbid, type) != -1;
+    server.rdb_compression = compression;
+    serverAssert(ok);
+    return r.io.buffer.ptr;
+}
+
+/* Return 1 if two values of a key in a merge are equal: two strings have the same bytes, other values have the same
+ * RDB serialization without compression (mvccValueSerialize()). Equal DUMP payloads give equal serializations and
+ * the reverse, but this check needs no LZF and no CRC. */
+static int mvccValueEqual(robj *a, robj *b, robj *keyobj, int dbid) {
+    if (a->type != b->type) return 0;
+    if (a->type == OBJ_STRING) return compareStringObjects(a, b) == 0;
+    sds sa = mvccValueSerialize(a, keyobj, dbid);
+    sds sb = mvccValueSerialize(b, keyobj, dbid);
+    int equal = sdslen(sa) == sdslen(sb) && memcmp(sa, sb, sdslen(sa)) == 0;
+    sdsfree(sa);
+    sdsfree(sb);
+    return equal;
+}
+
 /* Return 1 if a loaded key that wins the LWW check changes the local data: it is a new key, it has a newer clock,
  * or (with the same clock) a different value or TTL. A key of the same write is not a change. */
 static int mvccLoadedKeyChanges(serverDb *db, robj *keyobj, robj *local, uint64_t ts, const char *tie_break, robj *val, long long expire) {
@@ -5583,14 +5619,7 @@ static int mvccLoadedKeyChanges(serverDb *db, robj *keyobj, robj *local, uint64_
     if (ts != local_ts) return 1;
     if (ts != 0 && !mvccTieBreakEqual(tie_break, mvccGetKeyTieBreak(db->id, keyobj))) return 1;
     if (getExpire(db, keyobj) != expire) return 1;
-    rio a, b;
-    createDumpPayload(&a, local, keyobj, db->id);
-    createDumpPayload(&b, val, keyobj, db->id);
-    int changed = sdslen(a.io.buffer.ptr) != sdslen(b.io.buffer.ptr) ||
-                  memcmp(a.io.buffer.ptr, b.io.buffer.ptr, sdslen(a.io.buffer.ptr)) != 0;
-    sdsfree(a.io.buffer.ptr);
-    sdsfree(b.io.buffer.ptr);
-    return changed;
+    return !mvccValueEqual(local, val, keyobj, db->id);
 }
 
 typedef struct mvccMergeTypeConflict {
@@ -5739,16 +5768,16 @@ static void mmMergeStepDelay(unsigned long steps) {
     acc %= 1024;
 }
 
-/* Steps of a merge (mmYieldRegionStart()), for example list elements: at most once in loading-process-events-interval-ms,
- * process the events of the clients as during a load. Clients get LOADING, INFO answers, the frames of peer links wait
- * (replicationMMHoldsInput()). server.loading is set only for the events. Not inside a command (the local commands of
- * the merge). */
-void replicationMMMergeYield(unsigned long steps) {
-    if (server.mm_merge_step_delay) mmMergeStepDelay(steps);
-    if (mm_yield_depth == 0 || ProcessingEventsWhileBlocked || server.in_fork_child || server.execution_nesting) return;
-    mm_merge_steps += steps;
-    if (mm_merge_steps < 1024) return;
-    mm_merge_steps = 0;
+/* Return 1 if a merge step can process events: in a merge (mmYieldRegionStart()), not inside a command (the local
+ * commands of the merge), and not in the events of a step. */
+static int mmMergeCanYield(void) {
+    return mm_yield_depth > 0 && !ProcessingEventsWhileBlocked && !server.in_fork_child && !server.execution_nesting;
+}
+
+/* Process the events of the clients as during a load, if loading-process-events-interval-ms passed since the last
+ * time. Clients get LOADING, INFO answers, the frames of peer links wait (replicationMMHoldsInput()). server.loading
+ * is set only for the events. */
+static void mmMergeYieldIfDue(void) {
     monotime now = getMonotonicUs();
     if (now - mm_merge_yield_last < (monotime)server.loading_process_events_interval_ms * 1000) return;
     int loading = server.loading;
@@ -5758,9 +5787,34 @@ void replicationMMMergeYield(unsigned long steps) {
     mm_merge_yield_last = getMonotonicUs();
 }
 
+/* Steps of a merge, for example list elements: check the time each 1024 steps (mmMergeYieldIfDue()). */
+void replicationMMMergeYield(unsigned long steps) {
+    if (server.mm_merge_step_delay) mmMergeStepDelay(steps);
+    if (!mmMergeCanYield()) return;
+    mm_merge_steps += steps;
+    if (mm_merge_steps < 1024) return;
+    mm_merge_steps = 0;
+    mmMergeYieldIfDue();
+}
+
+/* A unit of a merge that can have much work, for example a key of a merge load: check the time at once. */
+void replicationMMMergeYieldUnit(void) {
+    if (!mmMergeCanYield()) return;
+    mmMergeYieldIfDue();
+}
+
+/* After a merge: the key clocks and tie-breaks of the peer RDB have an entry for each key of the peer, so the lazy free
+ * thread frees them. */
+static void mvccFreeRdbClocks(rdbSaveInfo *rsi) {
+    freeDictAsync(rsi->mvcc_key_clock);
+    freeDictAsync(rsi->mvcc_key_tie_break);
+    rsi->mvcc_key_clock = NULL;
+    rsi->mvcc_key_tie_break = NULL;
+}
+
 /* Merge the MVCC state and the processed replay ids of a peer RDB into the local state. The merge does not mark keys
  * for the AOF: a merge with changes rewrites the AOF. The time of the merge goes to mm_merge_last_ms. */
-void replicationMergeRdbMVCCState(const rdbSaveInfo *rsi) {
+void replicationMergeRdbMVCCState(rdbSaveInfo *rsi) {
     monotime start = getMonotonicUs();
     server.mm_merging++;
     mmYieldRegionStart();
@@ -5776,6 +5830,7 @@ void replicationMergeRdbMVCCState(const rdbSaveInfo *rsi) {
     server.mm_merging--;
     server.mm_merge_last_ms = (long long)((getMonotonicUs() - start) / 1000);
     mmYieldRegionEnd();
+    if (rsi) mvccFreeRdbClocks(rsi);
 }
 
 static int mvccCommandIsFresh(struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break) {
@@ -9474,11 +9529,27 @@ static void mvccBuildPeerKeyElems(const rdbSaveInfo *rsi) {
     }
 }
 
+/* Free a table of the peer RDB of a merge entry by entry. In a merge, events are processed between the entries
+ * (replicationMMMergeYield()): a table has an entry for each key of the peer that has element clocks. The entry
+ * destructors change counters of the server (mvccGroupClocksRelease()), thus the free occurs in the main thread. */
+static void mvccFreePeerDict(dict *d) {
+    if (d == NULL) return;
+    dictIterator *di = dictGetSafeIterator(d);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        dictDelete(d, dictGetKey(de));
+        replicationMMMergeYield(1);
+    }
+    dictReleaseIterator(di);
+    dictRelease(d);
+}
+
 static void mvccFreePeerKeyElems(void) {
-    if (mvcc_peer_elems) dictRelease(mvcc_peer_elems);
+    dict *elems = mvcc_peer_elems, *lists = mvcc_peer_lists;
     mvcc_peer_elems = NULL;
-    if (mvcc_peer_lists) dictRelease(mvcc_peer_lists);
     mvcc_peer_lists = NULL;
+    mvccFreePeerDict(elems);
+    mvccFreePeerDict(lists);
 }
 
 static dict *mvcc_peer_ops = NULL;
@@ -9542,8 +9613,9 @@ static void mvccMergeOpsEnd(const rdbSaveInfo *rsi) {
             if (v) decrRefCount(v);
         }
         dictReleaseIterator(di);
-        dictRelease(mvcc_peer_ops);
+        dict *ops = mvcc_peer_ops;
         mvcc_peer_ops = NULL;
+        mvccFreePeerDict(ops);
     }
     mvccMergeNoteChanges(mmOpsMergeEnd(mvccMergeOpsFloor()));
 }
@@ -9624,27 +9696,37 @@ static long long mvccUnclockedTtlRank(long long expire) {
     return expire == -1 ? LLONG_MAX : expire;
 }
 
+/* Compare the DUMP payloads of two values in byte order, then by length. Return -1, 0 or 1. */
+static int mvccDumpCompare(robj *a, robj *b, robj *keyobj, int dbid) {
+    rio ra, rb;
+    createDumpPayload(&ra, a, keyobj, dbid);
+    createDumpPayload(&rb, b, keyobj, dbid);
+    size_t la = sdslen(ra.io.buffer.ptr), lb = sdslen(rb.io.buffer.ptr);
+    int cmp = memcmp(ra.io.buffer.ptr, rb.io.buffer.ptr, la < lb ? la : lb);
+    if (cmp == 0) cmp = (la > lb) - (la < lb);
+    sdsfree(ra.io.buffer.ptr);
+    sdsfree(rb.io.buffer.ptr);
+    return (cmp > 0) - (cmp < 0);
+}
+
 /* Both sides of a merge have the key, and neither side has a clock for its value: the data was written before
  * multi-master was on, or loaded from an RDB without MVCC state. No clock gives the order, so the content gives it:
  * the value with the higher value digest wins; with the same value, the TTL with the higher rank wins; then the higher
- * dump payload wins (for a module type without a digest). All nodes compare the same two keys, so all nodes keep the
- * same key, in each merge order. Return 1 if the peer key wins. */
+ * DUMP payload wins (for a module type without a digest, or one value in two encodings). All nodes compare the same
+ * two keys, so all nodes keep the same key, in each merge order. Equal values (mvccValueEqual()) need no digest and
+ * no DUMP payload: a large value that both sides have does not stop the event loop for long.
+ * Return 1 if the peer key wins. */
 static int mvccUnclockedPeerWins(serverDb *db, robj *keyobj, robj *peer, long long peer_expire, robj *local, long long local_expire) {
-    unsigned char pd[20] = {0}, ld[20] = {0};
-    mixObjectValueDigest(db, keyobj, pd, peer);
-    mixObjectValueDigest(db, keyobj, ld, local);
-    int cmp = memcmp(pd, ld, sizeof(pd));
-    if (cmp != 0) return cmp > 0;
+    int equal = mvccValueEqual(peer, local, keyobj, db->id);
+    if (!equal) {
+        unsigned char pd[20] = {0}, ld[20] = {0};
+        mixObjectValueDigest(db, keyobj, pd, peer);
+        mixObjectValueDigest(db, keyobj, ld, local);
+        int cmp = memcmp(pd, ld, sizeof(pd));
+        if (cmp != 0) return cmp > 0;
+    }
     if (peer_expire != local_expire) return mvccUnclockedTtlRank(peer_expire) > mvccUnclockedTtlRank(local_expire);
-    rio a, b;
-    createDumpPayload(&a, peer, keyobj, db->id);
-    createDumpPayload(&b, local, keyobj, db->id);
-    size_t alen = sdslen(a.io.buffer.ptr), blen = sdslen(b.io.buffer.ptr);
-    cmp = memcmp(a.io.buffer.ptr, b.io.buffer.ptr, alen < blen ? alen : blen);
-    if (cmp == 0) cmp = (alen > blen) - (alen < blen);
-    sdsfree(a.io.buffer.ptr);
-    sdsfree(b.io.buffer.ptr);
-    return cmp > 0;
+    return !equal && mvccDumpCompare(peer, local, keyobj, db->id) > 0;
 }
 
 /* Merge of one element of a hash, set or sorted set when neither side has a clock for the element. Return 1 if the
@@ -18038,9 +18120,12 @@ static int replicaMergePrimaryRDBFromDisk(rdbSaveInfo *rsi) {
     return C_OK;
 }
 
+/* Load the RDB file of a full sync. With multi-master the file is merged into the local data and then removed: it is
+ * not used for persistence, so it gets no fsync (an fsync of a large file in the event loop can take seconds). */
 int replicaLoadPrimaryRDBFromDisk(rdbSaveInfo *rsi) {
     int empty_db_flags = server.repl_replica_lazy_flush ? EMPTYDB_ASYNC : EMPTYDB_NO_FLAGS;
     int mm_merge = server.active_replica && server.multi_master;
+    if (mm_merge) return replicaMergePrimaryRDBFromDisk(rsi);
     /* Make sure the new file (also used for persistence) is fully synced
      * (not covered by earlier calls to rdb_fsync_range). */
     if (fsync(server.repl_transfer_fd) == -1) {
@@ -18050,8 +18135,6 @@ int replicaLoadPrimaryRDBFromDisk(rdbSaveInfo *rsi) {
                   strerror(errno));
         return C_ERR;
     }
-
-    if (mm_merge) return replicaMergePrimaryRDBFromDisk(rsi);
 
     /* Rename rdb like renaming rewrite aof asynchronously. */
     int old_rdb_fd = open(server.rdb_filename, O_RDONLY | O_NONBLOCK);

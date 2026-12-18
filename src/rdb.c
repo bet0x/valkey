@@ -4969,6 +4969,7 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
         /* Loading the database more slowly is useful in order to test
          * certain edge cases. */
         if (server.key_load_delay) debugDelay(server.key_load_delay);
+        if (rdbflags & RDBFLAGS_MM_MERGE) replicationMMMergeYieldUnit();
 
         /* Reset the state that is key-specified and is populated by
          * opcodes before the key, so that we start from scratch again. */

@@ -1870,7 +1870,9 @@ void blockingOperationEnds(void) {
  * also during blocked scripts.
  * It attempts to do its duties at a similar rate as the configured server.hz,
  * and updates cronloops variable so that similarly to serverCron, the
- * run_with_period can be used. */
+ * run_with_period can be used.
+ * In a multi-master merge it also starts the watchdog timer again: the merge processes events, so the watchdog
+ * measures the time from the last event step, as serverCron() does. */
 void whileBlockedCron(void) {
     /* Here we may want to perform some cron jobs (normally done server.hz times
      * per second). */
@@ -1878,6 +1880,8 @@ void whileBlockedCron(void) {
     /* Since this function depends on a call to blockingOperationStarts, let's
      * make sure it was done. */
     serverAssert(server.blocked_last_cron);
+    if (server.active_replica && server.multi_master && server.mm_merging > 0 && server.watchdog_period)
+        watchdogScheduleSignal(server.watchdog_period);
 
     /* In case we were called too soon, leave right away. This way one time
      * jobs after the loop below don't need an if. and we don't bother to start

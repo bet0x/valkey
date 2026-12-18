@@ -15,12 +15,15 @@ Implemented behavior in this branch includes:
    the node has: a concurrent new field of the path on another node stays.
    FLUSHDB and FLUSHALL also use LWW.
 4. A queue of frames without ACK for each upstream. The node sends the queued frames again after a link outage.
-5. A full sync between two nodes merges the data with LWW. It does not remove the local data.
+5. A full sync between two nodes merges the data with LWW. It does not remove the local data. The merge processes the
+   events of the clients between keys and between its steps, so the node replies during the merge (LOADING for
+   most commands; PING and INFO operate). A disk-based merge does not flush the received RDB file to the disk: the
+   node removes the file after the merge.
 6. A convergence check: the nodes compare digests of their LWW clocks and of the content of lists, hashes, sets,
    sorted sets, streams and path hashes (`mm-divergence-confirm-time`, `mm-divergence-repair`). A key or a hash field with a TTL is
    not in the content digest: each node expires it at its own time. The digest does not have the values of strings or
    of list elements. `DEBUG MM-DIGEST-CHECK` (with `enable-debug-command`) computes the digest again from the data and
-   compares it with the kept digest. Each node removes old tombstones in its own order, so a difference is a divergence
+   compares it with the kept digest (during a full sync merge it replies with the error "a merge is in progress"). Each node removes old tombstones in its own order, so a difference is a divergence
    only when the GC of both nodes has no work (`mvcc_gc_busy:0`). The GC scans the clock tables on each `hz` tick in a
    time limit (5% of the tick), so a full scan of a large table takes seconds.
 7. A clock skew check: each node measures the clocks of its peers (`mm_clock_skew_us`).

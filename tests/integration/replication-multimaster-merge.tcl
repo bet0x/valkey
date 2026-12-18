@@ -392,3 +392,247 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
     }
 }
 }
+
+# Probe a node during a full sync with merge until done_script is true: INFO, and (if check is 1) DEBUG MM-DIGEST-CHECK
+# while INFO shows the merge. Return {done seen max_ms refused}: seen is 1 if an INFO showed the merge, max_ms the
+# longest wait of an INFO or a DEBUG MM-DIGEST-CHECK (a step that blocks the event loop can occur during each of the
+# two), refused 1 if DEBUG MM-DIGEST-CHECK was refused because of the merge. A DEBUG MM-DIGEST-CHECK just after the
+# end of the merge checks all keys: with millions of keys it takes seconds, so such a test uses check 0.
+proc mm_merge_probe_loop {B done_script {check 1}} {
+    set seen 0
+    set max_ms 0
+    set refused 0
+    set done 0
+    set deadline [expr {[clock milliseconds] + 120000}]
+    while {[clock milliseconds] < $deadline} {
+        set t [clock milliseconds]
+        set info [$B info replication multimaster]
+        set d [expr {[clock milliseconds] - $t}]
+        if {$d > $max_ms} { set max_ms $d }
+        if {[string match {*mm_merge_in_progress:1*} $info]} {
+            set seen 1
+            if {$check} {
+                set t [clock milliseconds]
+                set rc [catch {$B debug mm-digest-check} e]
+                set d [expr {[clock milliseconds] - $t}]
+                if {$d > $max_ms} { set max_ms $d }
+                if {$rc && [string match {*merge is in progress*} $e]} { set refused 1 }
+            }
+        }
+        if {[string match {*master_link_status:up*} $info] && [string match {*mm_merge_in_progress:0*} $info] &&
+            [uplevel 1 $done_script]} {
+            set done 1
+            break
+        }
+    }
+    list $done $seen $max_ms $refused
+}
+
+# A full sync merge of small keys: key-load-delay makes each key of the load take 1 ms, and the RDB is smaller than
+# loading-process-events-interval-bytes, so only the merge load processes events between the keys, and it checks the
+# time after each key, not after 1024 keys. The watchdog does
+# not fire in the merge (each event step of a merge starts its timer again), DEBUG MM-DIGEST-CHECK is refused during
+# the merge, and the lazy free thread frees the key clocks of the peer RDB.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    set A [srv -1 client]
+    set A_host [srv -1 host]
+    set A_port [srv -1 port]
+    set B [srv 0 client]
+
+    test {MM merge: each key of a merge load processes events, and the watchdog does not fire in the merge} {
+        set n 4000
+        $A eval {for i=1,tonumber(ARGV[1]) do server.call('set','mmy:'..i,'v') end} 0 $n
+        $B config set key-load-delay 1000
+        $B config set watchdog-period 1000
+        set watchdogs [count_log_message 0 "WATCHDOG TIMER EXPIRED"]
+        set freed [s 0 lazyfreed_objects]
+        $B replicaof add $A_host $A_port
+        lassign [mm_merge_probe_loop $B {expr {[$B dbsize] == $n}}] done seen max_ms refused
+        $B config set watchdog-period 0
+        $B config set key-load-delay 0
+        assert_equal 1 $done
+        assert_equal 1 $seen
+        assert_equal 1 $refused
+        if {!$::valgrind} { assert_lessthan $max_ms 400 }
+        assert_equal $watchdogs [count_log_message 0 "WATCHDOG TIMER EXPIRED"]
+        assert_morethan_equal [expr {[s 0 lazyfreed_objects] - $freed}] $n
+        assert_equal OK [$B debug mm-digest-check]
+    }
+}
+}
+
+# A random string of 96 MB: LZF does not compress it.
+proc mm_merge_big_value {} {
+    set words {}
+    for {set i 0} {$i < 262144} {incr i} { lappend words [expr {int(rand() * 4294967296) - 2147483648}] }
+    string repeat [binary format i* $words] 96
+}
+
+# Both nodes have one large string with the same clock. The merge compares the two values in place: the digests and
+# DUMP payloads (LZF and CRC) of both values stop the event loop for more than a second. In the second test the peer
+# has the higher GC floor of the logs of partial writes and no log, so the peer value wins and the merge checks if it
+# changes the local value: the merge undoes the APPEND of the local log first, so the local value is shorter, and the
+# merge counts one change.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    set A [srv -1 client]
+    set A_host [srv -1 host]
+    set A_port [srv -1 port]
+    set B [srv 0 client]
+
+    test {MM merge: a large value that both nodes have with the same clock is compared without LZF} {
+        $B replicaof add $A_host $A_port
+        wait_for_condition 100 100 {
+            [status $B master_link_status] eq {up}
+        } else {
+            fail "B did not connect"
+        }
+        $A set mmbig [mm_merge_big_value]
+        wait_for_condition 300 100 {
+            [$B strlen mmbig] == 96 * 1048576
+        } else {
+            fail "the value did not replicate"
+        }
+        assert_equal [$A debug digest-value mmbig] [$B debug digest-value mmbig]
+        $B replicaof no one
+        $A debug change-repl-id
+        $B replicaof add $A_host $A_port
+        lassign [mm_merge_probe_loop $B {expr {[$B strlen mmbig] == 96 * 1048576}}] done seen max_ms refused
+        assert_equal 1 $done
+        assert_equal 1 $seen
+        if {!$::valgrind} { assert_lessthan $max_ms 400 }
+        assert_equal 0 [status $B mm_merge_changes_last]
+        assert_equal [$A debug digest-value mmbig] [$B debug digest-value mmbig]
+        assert_equal OK [$B debug mm-digest-check]
+    }
+
+    test {MM merge: a large value that the side with the higher GC floor gives is compared without LZF} {
+        foreach n [list $A $B] { $n debug mm-gc-pause 1 }
+        $A del mmbig
+        $A set mmbig2 [mm_merge_big_value]
+        $A append mmbig2 x
+        wait_for_condition 300 100 {
+            [$B strlen mmbig2] == 96 * 1048576 + 1
+        } else {
+            fail "the value did not replicate"
+        }
+        assert_morethan [status $B mm_ops_entries] 0
+        assert_equal [$A debug digest-value mmbig2] [$B debug digest-value mmbig2]
+        assert_equal OK [$A debug mm-ops-gc [clock microseconds]]
+        assert_equal 0 [status $A mm_ops_entries]
+        $B replicaof no one
+        $A debug change-repl-id
+        $B replicaof add $A_host $A_port
+        lassign [mm_merge_probe_loop $B {expr {[$B strlen mmbig2] == 96 * 1048576 + 1}}] done seen max_ms refused
+        foreach n [list $A $B] { $n debug mm-gc-pause 0 }
+        assert_equal 1 $done
+        assert_equal 1 $seen
+        if {!$::valgrind} { assert_lessthan $max_ms 400 }
+        assert_equal 1 [status $B mm_merge_changes_last]
+        assert_equal [$A debug digest-value mmbig2] [$B debug digest-value mmbig2]
+        assert_equal OK [$B debug mm-digest-check]
+    }
+}
+}
+
+# Both nodes have one large string and one large list that they wrote before multi-master was on: neither side has a
+# clock. The merge compares the two values in place: the digests (SHA1 of each list element) and the DUMP payloads of
+# both values stop the event loop for more than a second.
+start_server {tags {"repl external:skip"} overrides {save {}}} {
+start_server {overrides {save {}}} {
+    set A [srv -1 client]
+    set A_host [srv -1 host]
+    set A_port [srv -1 port]
+    set B [srv 0 client]
+
+    test {MM merge: a large value that both nodes have without a clock is compared without digest and LZF} {
+        set v [mm_merge_big_value]
+        $A set mmbig $v
+        $B set mmbig $v
+        unset v
+        foreach n [list $A $B] {
+            $n eval {for i=1,2000000 do server.call('rpush','mmlist',i..'xxxxxxxxxx') end} 0
+        }
+        foreach n [list $A $B] {
+            $n config set active-replica yes
+            $n config set multi-master yes
+            $n config set replica-read-only no
+            $n config set repl-diskless-sync-delay 0
+        }
+        $B replicaof add $A_host $A_port
+        lassign [mm_merge_probe_loop $B {expr {[$B strlen mmbig] == 96 * 1048576}}] done seen max_ms refused
+        assert_equal 1 $done
+        assert_equal 1 $seen
+        if {!$::valgrind} { assert_lessthan $max_ms 400 }
+        assert_equal [$A debug digest-value mmbig mmlist] [$B debug digest-value mmbig mmlist]
+        assert_equal 2000000 [$B llen mmlist]
+        assert_equal OK [$B debug mm-digest-check]
+    }
+}
+}
+
+# A disk-based full sync with merge does not flush the received RDB file to the disk: the file is merged and removed.
+# The fsync shim makes each fsync take 3 seconds.
+set mm_fsync_file [tmpfile fsync_delay]
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server_with_fsync_delay $mm_fsync_file {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 repl-diskless-load disabled}} {
+    set A [srv -1 client]
+    set A_host [srv -1 host]
+    set A_port [srv -1 port]
+    set B [srv 0 client]
+
+    test {MM merge: a disk-based merge does not flush the received RDB file in the event loop} {
+        $A eval {for i=1,1000 do server.call('set','mmf:'..i,'v') end} 0
+        mm_fsync_delay_set $mm_fsync_file 3000000
+        $B replicaof add $A_host $A_port
+        lassign [mm_merge_probe_loop $B {expr {[$B dbsize] == 1000}}] done seen max_ms refused
+        mm_fsync_delay_set $mm_fsync_file 0
+        assert_equal 1 $done
+        if {!$::valgrind} { assert_lessthan $max_ms 1500 }
+        verify_log_message 0 "*Merging DB in memory (multi-master)*" 0
+    }
+}
+}
+
+# A full sync merge of 2 million strings and 1 million hashes that both nodes have: the steps after the load (the
+# digest of the key clocks of all keys, the free of the key clocks and of the element clocks of the peer RDB) take
+# more than 500 ms each without events.
+start_server {tags {"repl external:skip large-memory"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    set A [srv -1 client]
+    set A_host [srv -1 host]
+    set A_port [srv -1 port]
+    set B [srv 0 client]
+
+    test {MM merge: each step of a full sync merge of 3 million keys processes events} {
+        for {set i 0} {$i < 2000000} {incr i 500000} {
+            $A eval {for i=tonumber(ARGV[1]),tonumber(ARGV[1])+499999 do server.call('set','mml:'..i,'v') end} 0 $i
+        }
+        for {set i 0} {$i < 1000000} {incr i 500000} {
+            $A eval {for i=tonumber(ARGV[1]),tonumber(ARGV[1])+499999 do server.call('hset','mmh:'..i,'f1','v','f2','w') end} 0 $i
+        }
+        set n [$A dbsize]
+        $B replicaof add $A_host $A_port
+        wait_for_condition 600 100 {
+            [status $B mm_merge_in_progress] == 0 && [status $B master_link_status] eq {up} && [$B dbsize] == $n
+        } else {
+            fail "the first sync did not end"
+        }
+        $B replicaof no one
+        $A debug change-repl-id
+        $B config set watchdog-period 1000
+        set watchdogs [count_log_message 0 "WATCHDOG TIMER EXPIRED"]
+        $B replicaof add $A_host $A_port
+        lassign [mm_merge_probe_loop $B {expr {[$B dbsize] == $n}} 0] done seen max_ms refused
+        $B config set watchdog-period 0
+        assert_equal 1 $done
+        assert_equal 1 $seen
+        if {!$::valgrind} { assert_lessthan $max_ms 400 }
+        assert_equal $watchdogs [count_log_message 0 "WATCHDOG TIMER EXPIRED"]
+        assert_equal 0 [status $B mm_merge_changes_last]
+        assert_equal [status $A mm_digest] [status $B mm_digest]
+        assert_equal OK [$B debug mm-digest-check]
+    }
+}
+}

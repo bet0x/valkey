@@ -95,6 +95,15 @@ void lazyFreeReplicaKeysWithExpire(void *args[]) {
     atomic_fetch_add_explicit(&lazyfreed_objects, len, memory_order_relaxed);
 }
 
+/* Release a dict (args[0]) whose entries the dict type frees. */
+void lazyFreeDict(void *args[]) {
+    dict *d = args[0];
+    size_t len = dictSize(d);
+    dictRelease(d);
+    atomic_fetch_sub_explicit(&lazyfree_objects, len, memory_order_relaxed);
+    atomic_fetch_add_explicit(&lazyfreed_objects, len, memory_order_relaxed);
+}
+
 /* Release the pending_repl_data.blocks list. */
 void lazyfreePendingReplDataBuf(void *args[]) {
     list *pending_repl_data_blocks = args[0];
@@ -296,6 +305,17 @@ void freeReplicaKeysWithExpireAsync(dict *replica_keys_with_expire) {
         bioCreateLazyFreeJob(lazyFreeReplicaKeysWithExpire, 1, replica_keys_with_expire);
     } else {
         dictRelease(replica_keys_with_expire);
+    }
+}
+
+/* Free a dict in the lazy free thread if it is large. Its dict type must free its entries without shared objects. */
+void freeDictAsync(dict *d) {
+    if (d == NULL) return;
+    if (dictSize(d) > LAZYFREE_THRESHOLD) {
+        atomic_fetch_add_explicit(&lazyfree_objects, dictSize(d), memory_order_relaxed);
+        bioCreateLazyFreeJob(lazyFreeDict, 1, d);
+    } else {
+        dictRelease(d);
     }
 }
 
