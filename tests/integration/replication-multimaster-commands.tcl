@@ -836,3 +836,92 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         }
     }
 }
+
+# Conditional writes of peers: two nodes that apply the same frames in another order must have the same data and the
+# same mm_digest (it has the key clocks). Each frame comes from its own origin, so it has the same tie-break on both nodes.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no mvcc-tombstone-max-age 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no mvcc-tombstone-max-age 0}} {
+    set X [srv -1 client]
+    set Y [srv 0 client]
+    set ::mmq_rid 0
+    set far [expr {[clock milliseconds] + 3600000}]
+    set far2 [expr {[clock milliseconds] + 7200000}]
+
+    proc mmq_perms {l} {
+        if {[llength $l] <= 1} {return [list $l]}
+        set out {}
+        for {set i 0} {$i < [llength $l]} {incr i} {
+            foreach p [mmq_perms [lreplace $l $i $i]] {
+                lappend out [linsert $p 0 [lindex $l $i]]
+            }
+        }
+        return $out
+    }
+
+    proc mmq_state {r key} {
+        set t [$r type $key]
+        set state [list $t [$r debug digest-value $key] [$r pexpiretime $key]]
+        if {$t eq {hash}} {
+            foreach f [lsort [$r hkeys $key]] {lappend state $f [lindex [$r hpexpiretime $key FIELDS 1 $f] 0]}
+        }
+        if {$t eq {stream}} {lappend state [dict get [$r xinfo stream $key] last-generated-id]}
+        return $state
+    }
+
+    # Give the frames (each {ts command ...}, KEY is the key name) to node level in the order of the index list seq.
+    proc mmq_feed {level key frames seq rid} {
+        set peer [valkey_client $level]
+        $peer select 9
+        assert_equal OK [$peer replconf capa rreplay-peer]
+        foreach j $seq {
+            set f [lindex $frames $j]
+            $peer rreplay [format %040d [expr {$j + 1}]] 9 $rid [lindex $f 0] {*}[string map [list KEY $key] [lrange $f 1 end]]
+        }
+        $peer close
+    }
+
+    # Apply base and then frames to the key name:i: on X in the order of the list, on Y in order i. The keys name:i and
+    # name:ib must be the same on X and Y, and mm_digest must be the same. Return the state of name:0 and name:0b.
+    proc mmq_converge {X Y name base frames} {
+        set all [concat $base $frames]
+        set nb [llength $base]
+        set ids {}
+        for {set j 0} {$j < [llength $frames]} {incr j} {lappend ids [expr {$nb + $j}]}
+        set baseseq {}
+        for {set j 0} {$j < $nb} {incr j} {lappend baseseq $j}
+        set i 0
+        foreach order [mmq_perms $ids] {
+            set key $name:$i
+            set rid [incr ::mmq_rid]
+            mmq_feed -1 $key $all [concat $baseseq $ids] $rid
+            mmq_feed 0 $key $all [concat $baseseq $order] $rid
+            foreach k [list $key ${key}b] {
+                set sx [mmq_state $X $k]
+                set sy [mmq_state $Y $k]
+                if {$sx ne $sy} {fail "$name: $k differs with order $order: X $sx Y $sy"}
+            }
+            if {[status $X mm_digest] ne [status $Y mm_digest]} {fail "$name: mm_digest differs with order $order"}
+            incr i
+        }
+        assert_equal OK [$X debug mm-digest-check]
+        assert_equal OK [$Y debug mm-digest-check]
+        return [list [mmq_state $X $name:0] [mmq_state $X $name:0b]]
+    }
+
+    test {MM conditional writes: SETNX and DEL of peers converge in each order} {
+        set s [mmq_converge $X $Y q:setnx {{100 SET KEY base}} {{200 SETNX KEY a} {300 SETNX KEY b} {250 DEL KEY}}]
+        assert_equal b [$X get q:setnx:0]
+        set s [mmq_converge $X $Y q:setnx2 {} {{200 SETNX KEY a} {300 SETNX KEY b}}]
+        assert_equal b [$X get q:setnx2:0]
+    }
+
+    test {MM conditional writes: SET with NX, XX, IFEQ or IFNE of peers converges in each order} {
+        mmq_converge $X $Y q:setc {{100 SET KEY base}} {{200 SET KEY a NX} {300 SET KEY b XX} {250 SET KEY c IFEQ zz}}
+        assert_equal b [$X get q:setc:0]
+        mmq_converge $X $Y q:setc2 {{100 SET KEY base}} [list [list 300 SET KEY a IFNE base PXAT $far] {200 SET KEY NX IFEQ NX}]
+        assert_equal a [$X get q:setc2:0]
+        assert_equal $far [$X pexpiretime q:setc2:0]
+    }
+
+}
+}

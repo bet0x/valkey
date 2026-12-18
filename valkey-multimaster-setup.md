@@ -420,6 +420,12 @@ valkey-cli -p 6379 CONFIG SET multi-master-no-forward no
     version answers an error to this item (it logs the error and goes on with `propagation-error-behavior ignore`, the
     default): upgrade the replicas with their primary.
 
+24. Conditional writes. A write with a condition goes to the peers only if it changed the data on its node, and each
+    peer applies it as the plain write, because the origin applied it: `SETNX` as `SET`, and `SET` without `NX`, `XX`,
+    `IFEQ` or `IFNE`. Another node can have another value, so the condition can give another result there.
+    - A node of an older version applies the conditions again and can keep another value: upgrade all nodes of a mesh
+      together.
+
 ## 10) Multi-master between clusters (cluster mode)
 
 Each cluster accepts writes for all its slots. Each primary sends its writes, in each other cluster, to the primary

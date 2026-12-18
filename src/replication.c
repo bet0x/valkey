@@ -10059,6 +10059,46 @@ static robj **mvccBuildFreshMsetPayload(robj **argv, int argc, int dbid, uint64_
     return subset;
 }
 
+/* A conditional string write of a peer is applied as the plain write: SETNX as SET, and SET without NX, XX, IFEQ and
+ * IFNE. The origin applied the write, so it wins as a normal write. Another node can have
+ * another value, so the condition can give another result there. Return the new payload, or NULL if the write has no
+ * condition. */
+static robj **mvccUnconditionalStringPayload(struct serverCommand **cmdp, robj **argv, int argc, int *out_argc) {
+    struct serverCommand *cmd = *cmdp;
+    if (cmd->proc == setnxCommand) {
+        robj **out = cloneArgvWithRef(argv, argc);
+        decrRefCount(out[0]);
+        out[0] = createStringObject("SET", 3);
+        *cmdp = lookupCommandByCString("set");
+        *out_argc = argc;
+        return out;
+    }
+    if (cmd->proc != setCommand) return NULL;
+    int first = 3;
+    robj **out = zmalloc(sizeof(robj *) * argc);
+    int n = 0, dropped = 0;
+    for (int i = 0; i < argc; i++) {
+        sds opt = i >= first && sdsEncodedObject(argv[i]) ? objectGetVal(argv[i]) : NULL;
+        if (opt && (!strcasecmp(opt, "NX") || !strcasecmp(opt, "XX"))) {
+            dropped++;
+            continue;
+        }
+        if (opt && (!strcasecmp(opt, "IFEQ") || !strcasecmp(opt, "IFNE")) && i + 1 < argc) {
+            dropped++;
+            i++;
+            continue;
+        }
+        out[n] = argv[i];
+        incrRefCount(out[n++]);
+    }
+    if (!dropped) {
+        freeOwnedArgvVector(out, n);
+        return NULL;
+    }
+    *out_argc = n;
+    return out;
+}
+
 /* Record the clocks of a write that was applied (or sent, for a local write). A write of the full key that also writes
  * the TTL, and is newer than the last TTL write, gives the key one clock and removes its element entry. Else the entry
  * keeps the TTL clock and the TTL of the last TTL write, and gets the new value clock.
@@ -15957,6 +15997,12 @@ static int rreplayApplyPayload(client *c, struct serverCommand *payload_cmd, rob
         if (r < 0) serverLog(LL_WARNING, "Invalid RREPLAY from primary: MMOP is not valid");
         return r < 0 ? RREPLAY_APPLY_ERR : (r ? RREPLAY_APPLY_RELAY : RREPLAY_APPLY_STALE);
     }
+    int plain_argc = 0;
+    robj **plain = mvccUnconditionalStringPayload(&payload_cmd, payload_argv, payload_argc, &plain_argc);
+    if (plain) {
+        payload_argv = plain;
+        payload_argc = plain_argc;
+    }
     int old_trim = dbid >= 0 && payload_argc >= 2 && mvccIsOldStreamTrim(payload_cmd, payload_argv, payload_argc);
     void *ops_saved = NULL;
     if (mvcc_ts > 0 && mvccIsFlushCommand(payload_cmd))
@@ -15969,6 +16015,7 @@ static int rreplayApplyPayload(client *c, struct serverCommand *payload_cmd, rob
         robj *o = dbFind(createDatabaseIfNeeded((int)dbid), objectGetVal(payload_argv[1]));
         if (o && o->type == OBJ_STREAM) mvccRepairSequenceKey((int)dbid, payload_argv[1]);
     }
+    if (plain) freeOwnedArgvVector(plain, plain_argc);
     return ret;
 }
 
