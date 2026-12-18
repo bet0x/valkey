@@ -2321,3 +2321,35 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 }
 }
 }
+
+# The frames of these tests have a clock 5 s after the wall time, so they have their own server.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no}} {
+    r select 9
+    r debug mm-gc-pause 1
+    set peer [mmo_peer 0]
+
+    test {MM ops: a late range write or APPEND before entries that ran before a newer TTL write keeps the value and the TTL of the clock order} {
+        foreach {name late tail} {
+            r {OP SETRANGE 0 X} {{200 OP SETRANGE 0 YZ} {250 OP SETRANGE 4 Q} {300 OP SETBIT 63 1}}
+            a {OP APPEND X} {{200 OP APPEND Y} {300 OP APPEND Z}}
+        } {
+            set t [expr {[clock microseconds] + 5000000}]
+            set at [expr {[clock milliseconds] + 2000}]
+            set tl {}
+            foreach f $tail { lappend tl "[expr {$t + [lindex $f 0]}] [lrange $f 1 end]" }
+            set lf "[expr {$t + 150}] $late"
+            mmo_apply $peer o:ttc$name:ref [concat [list "$t SET KEY abcdefgh" $lf] $tl]
+            r pexpireat o:ttc$name:ref $at
+            mmo_apply $peer o:ttc$name [concat [list "$t SET KEY abcdefgh"] $tl]
+            r pexpireat o:ttc$name $at
+            set cm [status r mm_ops_commuted]
+            mmo_apply $peer o:ttc$name [list $lf]
+            assert_equal [expr {$cm + 1}] [status r mm_ops_commuted]
+            assert_equal [mmo_state r o:ttc$name:ref] [mmo_state r o:ttc$name]
+            assert_equal $at [r pexpiretime o:ttc$name]
+        }
+        assert_equal YZcdQfgi [r get o:ttcr]
+        assert_equal abcdefghXYZ [r get o:ttca]
+    }
+
+}

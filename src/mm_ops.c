@@ -1328,15 +1328,15 @@ static int mmoExec(mmoKey *k, mmoEntry *en, robj **argv, int argc) {
     return changed;
 }
 
-/* Apply the write of an entry and keep its undo record. A key with a TTL that is before the time of the entry is
- * expired first: the entry keeps the dump of the key, so that its undo can restore the key. */
-static void mmoRun(mmoKey *k, mmoEntry *en) {
+/* Apply the write of an entry and keep its undo record. If expire is 1, a key with a TTL that is before the time of the
+ * entry is expired first: the entry keeps the dump of the key, so that its undo can restore the key. */
+static void mmoRunTtl(mmoKey *k, mmoEntry *en, int expire) {
     mmoCtx ctx;
     serverDb *db = createDatabaseIfNeeded(k->dbid);
     mmoEntryClearUndo(en);
     mmoBegin(&ctx, en->ts);
     robj *o = dbFind(db, objectGetVal(k->key));
-    long long when = o ? getExpire(db, k->key) : -1;
+    long long when = o && expire ? getExpire(db, k->key) : -1;
     if (o && when != -1 && when < (long long)(en->ts / 1000)) {
         rio payload;
         createDumpPayload(&payload, o, k->key, k->dbid);
@@ -1362,6 +1362,10 @@ static void mmoRun(mmoKey *k, mmoEntry *en) {
         en->bytes = NULL;
     }
     mmoEnd(&ctx);
+}
+
+static void mmoRun(mmoKey *k, mmoEntry *en) {
+    mmoRunTtl(k, en, 1);
 }
 
 /* Return 1 if a HyperLogLog write that is older than the end of the log gives the result of the clock order when it is
@@ -2152,8 +2156,10 @@ static void mmoRangeFix(mmoKey *k, mmoEntry *en, uint64_t old_len) {
 }
 
 /* Return 1 if the range write x (mmoRangeEntry()), which is older than the end of the log, can run on the current value:
- * all newer entries are range writes (they are newer than the barrier MMO_RBAR), the key is a string, and its TTL is
- * after all entries. The range of x is [*lo, *lo + *span). */
+ * all newer entries are range writes (they are newer than the barrier MMO_RBAR) and the key is a string. The range of x
+ * is [*lo, *lo + *span).
+ * The TTL of the key does not count: no newer entry expired the key, so in clock order no TTL before them was there, and
+ * a TTL before them now comes from a newer write. x and the entries that run again do not expire the key. */
 static int mmoRangeCommutes(mmoKey *k, mmoEntry *x, uint64_t *lo, uint64_t *span) {
     if (x->kind != MMO_STRING || (x->cmd != MMO_CMD_SETRANGE && x->cmd != MMO_CMD_SETBIT && x->cmd != MMO_CMD_BITFIELD)) return 0;
     mmoBarrier(k, MMO_RBAR);
@@ -2161,8 +2167,6 @@ static int mmoRangeCommutes(mmoKey *k, mmoEntry *x, uint64_t *lo, uint64_t *span
     serverDb *db = createDatabaseIfNeeded(k->dbid);
     robj *o = dbFind(db, objectGetVal(k->key));
     if (o == NULL || o->type != OBJ_STRING) return 0;
-    long long when = getExpire(db, k->key);
-    if (when != -1 && when < (long long)(mmoAt(k, k->n - 1)->ts / 1000)) return 0;
     int argc;
     robj **argv = mmoEntryCmdArgv(k->key, x, &argc);
     int ok = mmoStringRange(x, argv, argc, stringObjectLen(o), lo, span);
@@ -2205,7 +2209,7 @@ static void mmoRangeApply(mmoKey *k, mmoEntry *x, size_t pos, uint64_t lo, uint6
         mmoRemoveAt(k, mmoPosOf(k, o[i - 1]));
         mmoUndoRange(k, o[i - 1]);
     }
-    mmoRun(k, x);
+    mmoRunTtl(k, x, 0);
     mmoRangeFix(k, x, len_at);
     mmoInsertSorted(k, x);
     for (size_t i = 0; i < no; i++) {
@@ -2213,7 +2217,7 @@ static void mmoRangeApply(mmoKey *k, mmoEntry *x, size_t pos, uint64_t lo, uint6
             mmoEntryFree(o[i]);
             continue;
         }
-        mmoRun(k, o[i]);
+        mmoRunTtl(k, o[i], 0);
         mmoRangeFix(k, o[i], prev[i] > end ? prev[i] : end);
         mmoInsertSorted(k, o[i]);
     }
@@ -2223,9 +2227,9 @@ static void mmoRangeApply(mmoKey *k, mmoEntry *x, size_t pos, uint64_t lo, uint6
 }
 
 /* Return 1 if the APPEND x, which is older than the end of the log, can go in without a rewind: all newer entries are
- * APPEND writes to the existing string (they are newer than the barrier MMO_ABAR), the key is a string, its TTL is
- * after all entries, and the string with the packed argument of x is not longer than the limit of a string (so each
- * write of the clock order gives no error). */
+ * APPEND writes to the existing string (they are newer than the barrier MMO_ABAR), the key is a string, and the string
+ * with the packed argument of x is not longer than the limit of a string (so each write of the clock order gives no
+ * error). As for mmoRangeCommutes(), the TTL of the key does not count. */
 static int mmoAppendCommutes(mmoKey *k, mmoEntry *x) {
     if (x->kind != MMO_STRING || x->cmd != MMO_CMD_APPEND) return 0;
     mmoBarrier(k, MMO_ABAR);
@@ -2233,8 +2237,6 @@ static int mmoAppendCommutes(mmoKey *k, mmoEntry *x) {
     serverDb *db = createDatabaseIfNeeded(k->dbid);
     robj *o = dbFind(db, objectGetVal(k->key));
     if (o == NULL || o->type != OBJ_STRING) return 0;
-    long long when = getExpire(db, k->key);
-    if (when != -1 && when < (long long)(mmoAt(k, k->n - 1)->ts / 1000)) return 0;
     return stringObjectLen(o) + sdslen(x->args) <= (uint64_t)server.proto_max_bulk_len;
 }
 
