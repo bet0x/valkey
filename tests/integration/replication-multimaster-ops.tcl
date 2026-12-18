@@ -125,6 +125,39 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         r config set proto-max-bulk-len 536870912
     }
 
+    test {MM ops: late range writes and APPEND writes before a tail of both go in without a rewind when no length or offset changes} {
+        set steps {
+            {300 OP SETRANGE 2 QQ} {} {}
+            {350 OP APPEND ab} {} {}
+            {200 OP APPEND cd} commuted 01QQ456789cdab
+            {250 OP SETRANGE 5 Z} commuted 01QQ4Z6789cdab
+            {260 OP SETRANGE 11 Y} commuted 01QQ4Z6789cYab
+            {270 OP SETRANGE 13 W} rewind "01QQ4Z6789cY\x00Wab"
+            {160 OP APPEND !} rewind "01QQ4Z6789!YdWab"
+            {150 OP BITFIELD INCRBY u8 0 1} commuted "11QQ4Z6789!YdWab"
+            {140 OP APPEND -} rewind "11QQ4Z6789-YcWab"
+        }
+        mmo_apply $peer o:mix {{100 SET KEY 0123456789}}
+        set all {}
+        foreach {f kind want} $steps {
+            lappend all $f
+            set rw [status r mm_ops_rewinds]
+            set cm [status r mm_ops_commuted]
+            mmo_apply $peer o:mix [list $f]
+            if {$kind eq {}} continue
+            assert_equal $want [r get o:mix]
+            if {$kind eq {commuted}} {
+                assert_equal [list $rw [expr {$cm + 1}]] [list [status r mm_ops_rewinds] [status r mm_ops_commuted]]
+            } else {
+                assert_equal [expr {$rw + 1}] [status r mm_ops_rewinds]
+            }
+        }
+        set mmo_order [lsort -integer -index 0 $all]
+        mmo_apply $peer o:mixref [concat [list {100 SET KEY 0123456789}] $mmo_order]
+        assert_equal [mmo_state r o:mixref] [mmo_state r o:mix]
+        mmo_converge $peer o:mix2 {{100 SET KEY 0123456789}} {{300 OP SETRANGE 2 QQ} {350 OP APPEND ab} {200 OP APPEND cd} {250 OP SETRANGE 5 Z} {260 OP SETBIT 90 1}}
+    }
+
     test {MM ops: SETRANGE with padding and APPEND converge to the clock order} {
         mmo_converge $peer o:rng {{100 SET KEY hello}} {{200 OP SETRANGE 8 xy} {300 OP APPEND zz} {150 OP SETRANGE 0 J}}
         assert_equal "Jello\x00\x00\x00xyzz" [r get o:rng:0]
@@ -1046,7 +1079,7 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         set big [string repeat a 4000000]
         set script {for i = 1, tonumber(ARGV[1]) do redis.call('SETRANGE', KEYS[1], 5, 'x'); redis.call('APPEND', KEYS[1], 'y') end}
         set late {}
-        for {set j 1} {$j <= 40} {incr j} { lappend late "[expr {$t0 + 10 * $j}] OP SETRANGE 3 z$j" }
+        for {set j 1} {$j <= 40} {incr j} { lappend late "[expr {$t0 + 10 * $j}] OP SETRANGE [expr {4000000 + $j}] z" }
         mmo_apply $peer o:tl [list "$t0 SET KEY $big"]
         mmo_apply $peer o:tlr [list "$t0 SET KEY $big"]
         mmo_apply_fast o:tlr $late
