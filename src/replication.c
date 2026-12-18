@@ -2065,6 +2065,7 @@ static void mvccApplyRdbState(const rdbSaveInfo *rsi) {
 
 /* Replace the MVCC state and the processed replay ids with the state of the RDB. */
 void replicationApplyRdbMVCCState(const rdbSaveInfo *rsi) {
+    server.mm_primary_rules = rsi ? rsi->mm_rules : 0;
     mmListClear();
     mmOpsClear();
     mvccApplyRdbState(rsi);
@@ -6761,7 +6762,7 @@ static void mvccStreamApplyOldDelete(int dbid, robj *keyobj, robj *o, mvccKeyEle
  * TTL write is older than ts, and ts becomes the TTL clock: in clock order the delete removed the key with its TTL, and
  * the newer write that keeps the TTL then had no TTL to keep. Return 1 if the TTL clock changed. */
 static int mvccApplyOldStringDelete(int dbid, robj *keyobj, mvccKeyElems *e, uint64_t ts, const char *tie_break) {
-    if (!server.active_replica || !server.multi_master || !mvccClockIsNewer(ts, tie_break, &e->meta)) return 0;
+    if (!replicationMMRules() || !mvccClockIsNewer(ts, tie_break, &e->meta)) return 0;
     serverDb *db = createDatabaseIfNeeded(dbid);
     mvccMarkKey(dbid, keyobj);
     if (getExpire(db, keyobj) != -1) mvccExecLocal(dbid, mvccArgv(2, "PERSIST", keyobj), 2);
@@ -7637,7 +7638,9 @@ static dictType mvccNameSetDictType = {
  *   OPSGC <cutoff>: remove the entries of the logs that are older than the cutoff (to the replicas)
  *   RESET <mvcc-key> <ts>: the reset clock of an expired string key (to the replicas)
  *   GROUP <mvcc-key> <group> <ts> <tie-break>: the clock of XGROUP CREATE of a consumer group of a stream of the primary,
- *     ts 0 removes it (to the replicas: mvccStreamGroupChanged()) */
+ *     ts 0 removes it (to the replicas: mvccStreamGroupChanged())
+ *   RULES <0|1>: the primary applies the frames with the multi-master rules, or not (to the replicas:
+ *     replicationMMRules()) */
 
 #define MVCC_STATE_KEYS_PER_RECORD 512
 
@@ -8199,6 +8202,9 @@ void mvccstateCommand(client *c) {
             j += 4;
         } else if (!strcasecmp(item, "LISTCLEAR") && j + 1 < c->argc && !strcasecmp(objectGetVal(c->argv[j + 1]), "ALL")) {
             if (!(server.active_replica && server.multi_master)) mmListClear();
+            j += 2;
+        } else if (!strcasecmp(item, "RULES") && j + 1 < c->argc && getLongLongFromObject(c->argv[j + 1], &ts) == C_OK && (ts == 0 || ts == 1)) {
+            server.mm_primary_rules = (int)ts;
             j += 2;
         } else if (!strcasecmp(item, "LISTGC") && j + 1 < c->argc && getLongLongFromObject(c->argv[j + 1], &ts) == C_OK && ts > 0) {
             mmListGcAll((uint64_t)ts);
@@ -10487,7 +10493,7 @@ static robj **mvccBuildFreshMsetPayload(struct serverCommand *cmd, robj **argv, 
 static robj **mvccUnconditionalPayload(struct serverCommand **cmdp, robj **argv, int argc, int *out_argc) {
     struct serverCommand *cmd = *cmdp;
     if (cmd->proc == restoreCommand) {
-        if (!server.active_replica || !server.multi_master || argc < 4) return NULL;
+        if (!replicationMMRules() || argc < 4) return NULL;
         for (int i = 4; i < argc; i++)
             if (sdsEncodedObject(argv[i]) && !strcasecmp(objectGetVal(argv[i]), "REPLACE")) return NULL;
         robj **out = zmalloc(sizeof(robj *) * (argc + 1));
@@ -16366,7 +16372,7 @@ static int mvccApplyStaleStringTTL(client *c, struct serverCommand *cmd, robj **
     int first = 1, end;
     long long when = -1;
     if (cmd->proc == restoreCommand) {
-        if (!server.active_replica || !server.multi_master || !mvccRestoreTTL(argv, argc, ts, &when)) return 0;
+        if (!replicationMMRules() || !mvccRestoreTTL(argv, argc, ts, &when)) return 0;
         end = 3;
     } else {
         if (cmd->proc != setCommand && cmd->proc != msetCommand && cmd->proc != msetexCommand) return 0;
@@ -17761,10 +17767,40 @@ void replicationMMOwnReplidAfterLoad(const rdbSaveInfo *rsi, int rsi_is_valid) {
               server.replid);
 }
 
+/* Return 1 if this node applies the frames with the multi-master rules: a multi-master node, and a replica (a plain
+ * replica, or a cluster replica) of a primary that applies them. A replica gets the mode of its primary from the RDB of
+ * the full sync (AUX mm-rules) and from MVCCSTATE RULES when the mode of the primary changes, so it applies each frame
+ * as its primary did. An active replica without multi-master applies the frames as before multi-master. */
+int replicationMMRules(void) {
+    if (server.active_replica && server.multi_master) return 1;
+    if (server.active_replica && !server.cluster_enabled) return 0;
+    return server.primary_host != NULL && server.mm_primary_rules;
+}
+
+/* The rules of this primary changed from rules (replicationMMRules()): send MVCCSTATE RULES with the new value to the
+ * replicas, before the next frame. With multi-master on, only to the replication stream of this node (PROPAGATE_MM_LOCAL:
+ * the peers ignore MVCCSTATE). */
+static void replicationMMFeedRules(int rules) {
+    int now = replicationMMRules();
+    if (now == rules || server.primary_host != NULL || (server.repl_backlog == NULL && listLength(server.replicas) == 0)) return;
+    robj *argv[3] = {createStringObject("MVCCSTATE", 9), createStringObject("RULES", 5), createStringObjectFromLongLong(now)};
+    int target = server.active_replica && server.multi_master ? PROPAGATE_MM_LOCAL : PROPAGATE_REPL;
+    if (server.execution_nesting > 0) {
+        alsoPropagate(-1, argv, 3, target, -1);
+    } else {
+        enterExecutionUnit(1, 0);
+        alsoPropagate(-1, argv, 3, target, -1);
+        exitExecutionUnit();
+        postExecutionUnitOperations();
+    }
+    for (int i = 0; i < 3; i++) decrRefCount(argv[i]);
+}
+
 /* Set server.multi_master, multi-master is active: the multi-master config, and in cluster mode only on a primary.
  * A cluster replica is a plain replica of its primary (its full sync replaces the data). It becomes active when it
  * is a primary. Call it after a change of the config or of the role. */
 void replicationMMUpdateActive(void) {
+    int rules = replicationMMRules();
     mmContentSetTracking(server.active_replica && server.multi_master_config);
     if (server.active_replica && server.multi_master_config)
         server.mm_list_tracking = 1;
@@ -17776,6 +17812,7 @@ void replicationMMUpdateActive(void) {
                  (!server.cluster_enabled || (me != NULL && server.primary_host == NULL && clusterNodeIsPrimary(me)));
     if (active == server.multi_master) return;
     server.multi_master = active;
+    replicationMMFeedRules(rules);
     if (server.cluster_enabled)
         serverLog(LL_NOTICE, "Multi-master is %s on this node: it is a cluster %s.", active ? "active" : "not active",
                   active ? "primary" : "replica");

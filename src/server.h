@@ -1900,6 +1900,7 @@ typedef struct rdbSaveInfo {
     list *mm_ops_aux;                              /* mm-ops-N AUX values (sds): u32 length, key, log of partial writes (mm_ops.c). */
     uint64_t mm_ops_floor;                         /* mm-ops-floor AUX value: the GC floor of the logs of partial writes. */
     char mm_origin_id[CONFIG_RUN_ID_SIZE + 1];     /* mm-origin-id AUX value, or an empty string. */
+    int mm_rules;                                  /* mm-rules AUX value: the node applied the frames with the multi-master rules. */
     unsigned long long rreplay_seq;                /* mm-replay-seq AUX value. */
     char mm_own_replid[CONFIG_RUN_ID_SIZE + 1];    /* mm-own-replid AUX value: the replication ID, if it was this node's own ID (MM). */
     char mm_shutdown_save[CONFIG_RUN_ID_SIZE + 1]; /* mm-shutdown-save AUX value: the origin ID, if the file is the last save before a shutdown (MM). */
@@ -2511,6 +2512,7 @@ struct valkeyServer {
     int active_replica;                                          /* If enabled, this node may accept writes while being a replica. */
     int multi_master_config;                                     /* The multi-master config. */
     int multi_master;                                            /* Multi-master is active: multi_master_config, and in cluster mode only on a primary. */
+    int mm_primary_rules;                                        /* A replica: its primary applies the frames with the multi-master rules (replicationMMRules()). */
     char *mm_cluster_peers;                                      /* multi-master-peers config: "<host>:<port> ...", one node of each peer cluster. */
     list *mm_peer_clusters;                                      /* Cluster mode: one mmPeerCluster (replication.c) for each peer cluster. */
     int mm_cluster_map_interval;                                 /* multi-master-peers-map-interval: seconds between two reads of the slot map of a peer cluster. */
@@ -3820,6 +3822,7 @@ void replicationMMOwnReplidAfterLoad(const rdbSaveInfo *rsi, int rsi_is_valid);
 void replicationMMStartupRepair(void);
 void replicationMMOwnReplidConfigChanged(void);
 void replicationMMUpdateActive(void);
+int replicationMMRules(void);
 void replicationMMClusterPeersChanged(void);
 sds replicationMMClusterInfo(sds info);
 int replicationPrimaryReplayQueueIsFull(void);

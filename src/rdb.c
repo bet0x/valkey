@@ -1821,6 +1821,7 @@ int rdbSaveInfoAuxFields(rio *rdb, int rdbflags, rdbSaveInfo *rsi) {
             sdsfree(slot_applied);
             if (ret == -1) return -1;
         }
+        if (replicationMMRules() && rdbSaveAuxFieldStrInt(rdb, "mm-rules", 1) == -1) return -1;
         if (server.active_replica && server.multi_master) {
             if (rdbSaveAuxFieldStrStr(rdb, "mm-origin-id", server.mm_origin_id) == -1) return -1;
             if (rdbSaveAuxFieldStrInt(rdb, "mm-replay-seq", (long long)server.rreplay_seq) == -1) return -1;
@@ -4508,6 +4509,8 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
             } else if (!strcasecmp(objectGetVal(auxkey), "mm-origin-id")) {
                 if (rsi && sdslen(objectGetVal(auxval)) == CONFIG_RUN_ID_SIZE)
                     memcpy(rsi->mm_origin_id, objectGetVal(auxval), CONFIG_RUN_ID_SIZE + 1);
+            } else if (!strcasecmp(objectGetVal(auxkey), "mm-rules")) {
+                if (rsi) rsi->mm_rules = atoi(objectGetVal(auxval)) == 1;
             } else if (!strcasecmp(objectGetVal(auxkey), "mm-shutdown-save")) {
                 if (rsi && sdslen(objectGetVal(auxval)) == CONFIG_RUN_ID_SIZE)
                     memcpy(rsi->mm_shutdown_save, objectGetVal(auxval), CONFIG_RUN_ID_SIZE + 1);

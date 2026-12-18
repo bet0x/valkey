@@ -1287,6 +1287,119 @@ start_server {overrides {save {}}} {
         $p rreplay $origin 9 7 [expr {$ts + 2500}] RESTORE q:ar4 0 $dump REPLACE
         $p close
         assert_equal [list c $far] [list [$N get q:ar4] [$N pexpiretime q:ar4]]
+        $N incr q:arsentinel
+        wait_for_condition 100 100 {
+            [$R get q:arsentinel] eq [$N get q:arsentinel]
+        } else {
+            fail "the frames did not reach the replica"
+        }
+        foreach k {q:ar3 q:ar4} {
+            assert_equal [list [$N get $k] [$N pexpiretime $k]] [list [$R get $k] [$R pexpiretime $k]]
+        }
+        assert_equal {0 0} [list [status $N mm_rules] [status $R mm_rules]]
     }
+}
+}
+
+# A replica applies the frames of its primary with the rules of its primary. A plain replica of a multi-master node
+# applies the multi-master rules: it gets the mode of its primary from the RDB of the full sync (AUX mm-rules, also from
+# a replica that is itself a replica) and from MVCCSTATE RULES when the mode of the primary changes. An active replica
+# without multi-master applies the frames as before.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no}} {
+start_server {overrides {save {}}} {
+start_server {overrides {save {}}} {
+    set N [srv -2 client]
+    set R [srv -1 client]
+    set R2 [srv 0 client]
+    $R replicaof [srv -2 host] [srv -2 port]
+    wait_for_condition 100 100 {
+        [status $R master_link_status] eq {up}
+    } else {
+        fail "the replica did not connect"
+    }
+    $R2 replicaof [srv -1 host] [srv -1 port]
+    wait_for_condition 100 100 {
+        [status $R2 master_link_status] eq {up}
+    } else {
+        fail "the replica of the replica did not connect"
+    }
+    $N set mmr:src hello
+    set ::mmr_dump [$N dump mmr:src]
+    set ::mmr_far [expr {[clock milliseconds] + 3600000}]
+    set ::mmr_origin 300
+
+    # Send the frames of one case to N, for keys with the suffix sfx: an old DEL of a string with a newer value and an
+    # older TTL (key d), an old RESTORE with a newer TTL part (key t), a RESTORE without REPLACE of an existing key (key
+    # r). Return the state of these keys on N, R and R2 when the replicas have the frames.
+    proc mmr_case {N R R2 sfx} {
+        set p [valkey_client -2]
+        $p select 9
+        assert_equal OK [$p replconf capa rreplay-peer]
+        set origin [format %040d [incr ::mmr_origin]]
+        set ts [clock microseconds]
+        set rid 0
+        foreach f [list {1000 SET d base} [list 1500 PEXPIREAT d $::mmr_far] {3000 SET d c KEEPTTL} {2000 DEL d} \
+                        {1000 SET t base} {3000 SET t c KEEPTTL} [list 2000 RESTORE t $::mmr_far $::mmr_dump REPLACE ABSTTL] \
+                        {1000 SET r base} [list 2000 RESTORE r 0 $::mmr_dump]] {
+            catch {$p rreplay $origin 9 [incr rid] [expr {$ts + [lindex $f 0]}] [lindex $f 1] mmr:[lindex $f 2]:$sfx {*}[lrange $f 3 end]}
+        }
+        $p close
+        $N incr mmr:sentinel
+        wait_for_condition 100 100 {
+            [$R2 get mmr:sentinel] eq [$N get mmr:sentinel]
+        } else {
+            fail "the frames did not reach the replicas"
+        }
+        set out {}
+        foreach n [list $N $R $R2] {
+            lappend out [list [$n get mmr:d:$sfx] [$n pexpiretime mmr:d:$sfx] [$n get mmr:t:$sfx] [$n pexpiretime mmr:t:$sfx] [$n get mmr:r:$sfx]]
+        }
+        return $out
+    }
+
+    test {A plain replica of a multi-master node applies the frames with the multi-master rules} {
+        assert_equal {1 1 1} [list [status $N mm_rules] [status $R mm_rules] [status $R2 mm_rules]]
+        set mm [list c -1 c $::mmr_far hello]
+        assert_equal [list $mm $mm $mm] [mmr_case $N $R $R2 a]
+    }
+
+    test {A plain replica follows the mode of its primary: multi-master off, then on again} {
+        set old [list c $::mmr_far c -1 base]
+        set mm [list c -1 c $::mmr_far hello]
+        $N config set multi-master no
+        wait_for_condition 100 50 {
+            [status $R mm_rules] == 0 && [status $R2 mm_rules] == 0
+        } else {
+            fail "the replicas did not get the mode of the primary: [status $R mm_rules] [status $R2 mm_rules]"
+        }
+        assert_equal [list $old $old $old] [mmr_case $N $R $R2 b]
+        $N config set multi-master yes
+        wait_for_condition 100 50 {
+            [status $R mm_rules] == 1 && [status $R2 mm_rules] == 1
+        } else {
+            fail "the replicas did not get the mode of the primary: [status $R mm_rules] [status $R2 mm_rules]"
+        }
+        assert_equal [list $mm $mm $mm] [mmr_case $N $R $R2 c]
+    }
+
+    test {An active replica without multi-master applies the frames of a multi-master primary as before, and a node that is not a replica has no rules of a primary} {
+        set old [list c $::mmr_far c -1 base]
+        set mm [list c -1 c $::mmr_far hello]
+        $R2 config set active-replica yes
+        assert_equal 0 [status $R2 mm_rules]
+        assert_equal [list $mm $mm $old] [mmr_case $N $R $R2 d]
+        $R2 config set active-replica no
+        assert_equal 1 [status $R2 mm_rules]
+        $R2 replicaof no one
+        assert_equal 0 [status $R2 mm_rules]
+        $R2 replicaof [srv -1 host] [srv -1 port]
+        wait_for_condition 100 100 {
+            [status $R2 master_link_status] eq {up}
+        } else {
+            fail "the replica of the replica did not connect again"
+        }
+        assert_equal 1 [status $R2 mm_rules]
+    }
+}
 }
 }

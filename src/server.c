@@ -6830,6 +6830,7 @@ static sds genMultiMasterInfoString(sds info) {
         FMTARGS(
             "active_replica:%d\r\n", server.active_replica,
             "multi_master:%d\r\n", server.multi_master,
+            "mm_rules:%d\r\n", replicationMMRules(),
             "multi_master_no_forward:%d\r\n", server.multi_master_no_forward,
             "master_global_link_status:%s\r\n", master_global_link_status,
             "connected_masters:%d\r\n", connected_masters,

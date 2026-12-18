@@ -243,6 +243,8 @@ valkey-cli -p 6379 INFO multimaster | head -8
 Other fields (among others):
 - `active_replica:1`
 - `multi_master:1`
+- `mm_rules`: 1 if the node applies the frames with the multi-master rules: a multi-master node, and a plain replica (or
+  a cluster replica) of a primary that applies them (note 23). 0 on an active replica without multi-master
 - `configured_upstreams`
 - `connected_masters`
 - `upstream_runtime_entries`
@@ -435,6 +437,13 @@ valkey-cli -p 6379 CONFIG SET multi-master-no-forward no
     multi-master is on again, the replicas take the new list IDs from the writes of the primary. A replica of an older
     version answers an error to this item (it logs the error and goes on with `propagation-error-behavior ignore`, the
     default): upgrade the replicas with their primary.
+    A replica applies the frames of its primary itself, with the rules of its primary (`mm_rules`): the RDB of a full
+    sync has the AUX field `mm-rules` (also the RDB of a replica, for its own replicas), and the primary sends
+    `MVCCSTATE RULES 0` or `1` to its replicas when multi-master goes off or on. Thus a plain replica of a multi-master
+    node applies the multi-master rules (for example the TTL part of an old `RESTORE`, note 24), and a replica of an
+    active replica without multi-master applies the frames as before. An active replica without multi-master applies the
+    frames as before also when it is a replica of a multi-master node. A replica of an older version answers an error
+    to `MVCCSTATE RULES` and applies the frames as before: upgrade the replicas with their primary.
 
 24. Conditional writes. A write with a condition goes to the peers only if it changed the data on its node, and each
     peer applies it as the plain write, because the origin applied it: `SETNX` as `SET`, `MSETNX` as `MSET`, `SET` and
