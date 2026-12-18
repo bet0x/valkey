@@ -96,11 +96,21 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
     r debug mm-gc-pause 1
     set peer [mmo_peer 0]
 
-    test {MM ops: concurrent APPEND converges to the clock order} {
-        mmo_converge $peer o:app {{100 SET KEY base}} {{200 OP APPEND a} {300 OP APPEND b} {250 OP APPEND c}}
+    test {MM ops: concurrent APPEND converges to the clock order without a rewind} {
+        set rw [status r mm_ops_rewinds]
+        set cm [status r mm_ops_commuted]
+        mmo_converge $peer o:app {{100 SET KEY base}} {{200 OP APPEND a} {300 OP APPEND b} {250 OP APPEND c} {220 OP APPEND {}}}
         assert_equal baseacb [r get o:app:0]
+        assert_equal $rw [status r mm_ops_rewinds]
+        assert_morethan [status r mm_ops_commuted] $cm
+    }
+
+    test {MM ops: a late APPEND before an APPEND that made the key, or after another partial write, converges to the clock order} {
+        mmo_converge $peer o:app2 {} {{200 OP APPEND a} {300 OP APPEND b} {150 OP APPEND c}}
+        assert_equal cab [r get o:app2:0]
+        mmo_converge $peer o:app3 {{100 SET KEY base}} {{200 OP APPEND a} {300 OP SETRANGE 1 Z} {250 OP APPEND c} {350 OP APPEND d}}
+        assert_equal bZseacd [r get o:app3:0]
         assert_morethan [status r mm_ops_rewinds] 0
-        assert_morethan [status r mm_ops_undone] 0
     }
 
     test {MM ops: SETRANGE with padding and APPEND converge to the clock order} {
@@ -767,6 +777,19 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         assert_equal OK [r debug mm-digest-check]
     }
 
+    test {MM ops: an AOF load gives the same string and log after APPEND writes out of clock order} {
+        set t [expr {[clock microseconds] + 5000000}]
+        mmo_apply $peer o:aofa [list "$t SET KEY ab" "[expr {$t + 300}] OP APPEND c" "[expr {$t + 400}] OP APPEND d" "[expr {$t + 200}] OP APPEND b" "[expr {$t + 350}] OP APPEND _"]
+        assert_equal abbc_d [r get o:aofa]
+        set want [list [r get o:aofa] [status r mm_ops_entries]]
+        r debug loadaof
+        r select 9
+        assert_equal $want [list [r get o:aofa] [status r mm_ops_entries]]
+        mmo_apply $peer o:aofa [list "[expr {$t + 250}] OP APPEND =" "[expr {$t + 100}] OP APPEND <"]
+        assert_equal ab<b=c_d [r get o:aofa]
+        assert_equal OK [r debug mm-digest-check]
+    }
+
     test {MM ops: an AOF load gives the same large string after a rewind of its ranges} {
         set t [expr {[clock microseconds] + 5000000}]
         set big [string repeat x 5000]
@@ -957,6 +980,36 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         if {!$::valgrind} { assert_lessthan $ms 1000 }
         assert_equal [r get o:tbr] [r get o:tb]
         r del o:tb o:tbr
+        assert_equal OK [r debug mm-digest-check]
+    }
+
+    test {MM ops: late APPEND writes before a long log of APPEND writes go in without a rewind} {
+        set n 20000
+        set t0 [expr {[clock microseconds] - 3600000000}]
+        set script {for i = 1, tonumber(ARGV[1]) do redis.call('APPEND', KEYS[1], 'L') end}
+        set late {}
+        for {set j 1} {$j <= 500} {incr j} {
+            lappend late "[expr {$t0 + 10 * $j}] OP APPEND p$j,"
+        }
+        mmo_apply $peer o:ta [list "$t0 SET KEY x"]
+        mmo_apply $peer o:tar [list "$t0 SET KEY x"]
+        r eval $script 1 o:ta $n
+        mmo_apply_fast o:tar $late
+        r eval $script 1 o:tar $n
+        set rw [status r mm_ops_rewinds]
+        set cm [status r mm_ops_commuted]
+        set start [clock milliseconds]
+        mmo_apply_fast o:ta $late
+        set ms [expr {[clock milliseconds] - $start}]
+        assert_equal $rw [status r mm_ops_rewinds]
+        assert_equal [expr {$cm + 500}] [status r mm_ops_commuted]
+        if {!$::valgrind} { assert_lessthan $ms 2000 }
+        assert_equal [r get o:tar] [r get o:ta]
+        mmo_apply $peer o:ta [list "[expr {$t0 + 5}] OP APPEND ="]
+        mmo_apply $peer o:tar [list "[expr {$t0 + 5}] OP APPEND ="]
+        assert_equal x=p1, [r getrange o:ta 0 4]
+        assert_equal [r get o:tar] [r get o:ta]
+        r del o:ta o:tar
         assert_equal OK [r debug mm-digest-check]
     }
 
@@ -1166,7 +1219,31 @@ start_server {overrides {save {}}} {
         }
         assert_equal 115 [$A get m:c]
         assert_equal baseXY [$A get m:s]
-        assert_morethan [status $A mm_ops_rewinds] 0
+        assert_morethan [status $A mm_ops_commuted] 0
+    }
+
+    test {MM ops: late APPEND writes of a peer go in on the node and its replica without a rewind, which keep the same string and log} {
+        $A set m:ap base
+        wait_for_condition 50 100 {[mmo_same [list $A $B $R] m:ap]} else {fail "the setup did not replicate"}
+        set rw [list [status $A mm_ops_rewinds] [status $R mm_ops_rewinds]]
+        set cr [status $R mm_ops_commuted]
+        set want base
+        foreach {part frame} {0 {OP APPEND X1,} 1 {OP APPEND X2,}} {
+            set ca {}
+            append want [lindex $frame 2]
+            for {set i [expr {$part * 100}]} {$i < ($part + 1) * 100} {incr i} {
+                lappend ca [list append m:ap "a$i,"]
+                append want "a$i,"
+            }
+            mmo_concurrent $A $B m:ap [list $frame] [list mmo_parallel [list [list -1 $ca]]]
+        }
+        wait_for_condition 50 100 {[mmo_same [list $A $B $R] m:ap]} else {fail "the nodes differ"}
+        assert_equal $want [$A get m:ap]
+        assert_equal $rw [list [status $A mm_ops_rewinds] [status $R mm_ops_rewinds]]
+        assert_morethan [status $R mm_ops_commuted] $cr
+        wait_for_condition 50 100 {[status $A mm_ops_entries] == [status $R mm_ops_entries]} else {
+            fail "the logs differ: A=[status $A mm_ops_entries] R=[status $R mm_ops_entries]"
+        }
     }
 
     test {MM ops: late range writes of a peer run on the node and its replica without a rewind, which keep the same string and log} {
@@ -1504,6 +1581,40 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         assert_equal abcdefxyz [$A getrange g5:s 0 8]
         assert_equal {233} [$A bitfield_ro g5:s GET u8 72]
         assert_equal 10 [$A strlen g5:s]
+        assert_equal 0 [count_log_message -1 "peer log of partial writes of a key is not valid"]
+    }
+}
+}
+
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    test {MM ops: a full sync with merge undoes a peer APPEND that went in after an older APPEND} {
+        set A [srv -1 client]
+        set B [srv 0 client]
+        $A select 9
+        $B select 9
+        $A debug mm-gc-pause 1
+        $B debug mm-gc-pause 1
+        set t [expr {[clock microseconds] + 1000000}]
+        set pa [mmo_peer -1]
+        set pb [mmo_peer 0]
+        set rid $::mmo_rid
+        mmo_apply $pa g6:s [list "$t SET KEY base"]
+        set ::mmo_rid $rid
+        mmo_apply $pb g6:s [list "$t SET KEY base"]
+        mmo_apply $pa g6:s [list "[expr {$t + 200}] OP APPEND q" "[expr {$t + 250}] OP APPEND M"]
+        set cm [status $B mm_ops_commuted]
+        mmo_apply $pb g6:s [list "[expr {$t + 300}] OP APPEND yz" "[expr {$t + 200}] OP APPEND q"]
+        assert_equal [expr {$cm + 1}] [status $B mm_ops_commuted]
+        assert_equal baseqyz [$B get g6:s]
+        $pa close
+        $pb close
+        $B debug mm-ops-gc [expr {$t + 220}]
+        assert_equal 1 [status $B mm_ops_entries]
+        $A replicaof add [srv 0 host] [srv 0 port]
+        wait_for_condition 100 100 {[status $A master_link_status] eq {up}} else {fail "no link"}
+        wait_for_condition 50 100 {[status $A mm_merge_in_progress] == 0} else {fail "the merge does not end"}
+        assert_equal baseqMyz [$A get g6:s]
         assert_equal 0 [count_log_message -1 "peer log of partial writes of a key is not valid"]
     }
 }

@@ -126,8 +126,8 @@ typedef struct mmoKey {
     size_t *start;
     size_t nb, capb;
     size_t n;
-    uint64_t bar_ts[4];
-    sds bar_tb[4];
+    uint64_t bar_ts[5];
+    sds bar_tb[5];
     uint64_t abs_sum;
     uint8_t bar_stale;
     hashtable *elems;
@@ -372,7 +372,7 @@ static void mmoKeyEmpty(mmoKey *k, int free_entries) {
     k->nb = k->capb = 0;
     mmo.entries -= k->n;
     k->n = 0;
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 5; i++) {
         sdsfree(k->bar_tb[i]);
         k->bar_tb[i] = NULL;
         k->bar_ts[i] = 0;
@@ -571,6 +571,7 @@ static void mmoDelBlock(mmoKey *k, size_t at) {
 #define MMO_HBAR 2
 #define MMO_KBAR 4
 #define MMO_RBAR 8
+#define MMO_ABAR 16
 
 /* Return 1 if the entry changes more than its own target in a rewind: it failed (a run again can give another
  * result), made the key or expired it. Such an entry in the tail makes a rewind undo all targets (mmoTailIsLocal()). */
@@ -587,14 +588,23 @@ static int mmoRangeEntry(const mmoEntry *en) {
     return en->x != NULL && (en->flags & MMO_EXISTED) && !(en->flags & (MMO_FULL | MMO_CREATED | MMO_EXPIRED));
 }
 
-static int mmoBarIdx(int which) {
-    return which == MMO_BAR ? 0 : (which == MMO_HBAR ? 1 : (which == MMO_KBAR ? 2 : 3));
+/* Return 1 if the entry is an APPEND to a string that existed, which did not expire the key. Such a write writes its
+ * bytes at the length before it, so a late APPEND before a tail of such entries goes in at the old length of the first
+ * entry of the tail (mmoAppendApply()). */
+static int mmoAppendEntry(const mmoEntry *en) {
+    if (en->kind != MMO_STRING || en->cmd != MMO_CMD_APPEND) return 0;
+    return en->x != NULL && (en->flags & MMO_EXISTED) && !(en->flags & (MMO_FULL | MMO_CREATED | MMO_EXPIRED));
 }
 
-/* The four barriers of a key: the newest entry that is not a plain counter write (MMO_BAR, the barrier of
+static int mmoBarIdx(int which) {
+    return which == MMO_BAR ? 0 : (which == MMO_HBAR ? 1 : (which == MMO_KBAR ? 2 : (which == MMO_RBAR ? 3 : 4)));
+}
+
+/* The five barriers of a key: the newest entry that is not a plain counter write (MMO_BAR, the barrier of
  * mmoCommutes()), the newest entry that is not an entry of a run of HyperLogLog writes (MMO_HBAR, the barrier of
- * mmoHllCommutes()), the newest entry that mmoKeyLevelEntry() accepts (MMO_KBAR, the barrier of mmoTailIsLocal()) and
- * the newest entry that is not a range write (MMO_RBAR, the barrier of mmoRangeCommutes()).
+ * mmoHllCommutes()), the newest entry that mmoKeyLevelEntry() accepts (MMO_KBAR, the barrier of mmoTailIsLocal()),
+ * the newest entry that is not a range write (MMO_RBAR, the barrier of mmoRangeCommutes()) and the newest entry that
+ * is not an APPEND to a string that existed (MMO_ABAR, the barrier of mmoAppendCommutes()).
  * The removal of a barrier entry only marks the barrier as stale (k->bar_stale): a stale barrier is newer than the
  * real one, and mmoBarrier() finds it again when it is read. So a removal of many entries is O(1) for each entry. */
 static void mmoBarrierSet(mmoKey *k, int which, const mmoEntry *en) {
@@ -608,7 +618,8 @@ static int mmoIsBarrierEntry(int which, const mmoEntry *en) {
     if (which == MMO_BAR) return !mmoPlain(en);
     if (which == MMO_HBAR) return !mmoPlainHll(en);
     if (which == MMO_KBAR) return mmoKeyLevelEntry(en);
-    return !mmoRangeEntry(en);
+    if (which == MMO_RBAR) return !mmoRangeEntry(en);
+    return !mmoAppendEntry(en);
 }
 
 /* Find the barrier "which" again if it is stale: walk from the newest entry to the first barrier entry. */
@@ -628,7 +639,7 @@ static void mmoBarrier(mmoKey *k, int which) {
  * the real one. */
 static void mmoAccountAdd(mmoKey *k, mmoEntry *en) {
     if (mmoPlain(en)) k->abs_sum = mmoSatAdd(k->abs_sum, mmoAbs(en->delta));
-    for (int which = MMO_BAR; which <= MMO_RBAR; which <<= 1) {
+    for (int which = MMO_BAR; which <= MMO_ABAR; which <<= 1) {
         if (!mmoIsBarrierEntry(which, en)) continue;
         int i = mmoBarIdx(which);
         if (k->bar_tb[i] == NULL || mmoClockCmp(en->ts, en->tb, k->bar_ts[i], k->bar_tb[i]) > 0) {
@@ -640,7 +651,7 @@ static void mmoAccountAdd(mmoKey *k, mmoEntry *en) {
 
 static void mmoAccountRemove(mmoKey *k, mmoEntry *en) {
     if (mmoPlain(en) && k->abs_sum != UINT64_MAX) k->abs_sum -= mmoAbs(en->delta);
-    for (int which = MMO_BAR; which <= MMO_RBAR; which <<= 1) {
+    for (int which = MMO_BAR; which <= MMO_ABAR; which <<= 1) {
         int i = mmoBarIdx(which);
         if (mmoIsBarrierEntry(which, en) && k->bar_tb[i] && mmoClockCmp(en->ts, en->tb, k->bar_ts[i], k->bar_tb[i]) == 0)
             k->bar_stale |= which;
@@ -2211,6 +2222,72 @@ static void mmoRangeApply(mmoKey *k, mmoEntry *x, size_t pos, uint64_t lo, uint6
     mmo.commuted++;
 }
 
+/* Return 1 if the APPEND x can go in at index pos of the log (pos < k->n) without a rewind: all newer entries are
+ * APPEND writes to the existing string (they are newer than the barrier MMO_ABAR), the key is a string, its TTL is
+ * after all entries, and the string with x is not longer than the limit of a string (so each write of the clock order
+ * gives no error). */
+static int mmoAppendCommutes(mmoKey *k, mmoEntry *x, size_t pos) {
+    if (x->kind != MMO_STRING || x->cmd != MMO_CMD_APPEND || x->args == NULL) return 0;
+    mmoBarrier(k, MMO_ABAR);
+    if (k->bar_tb[4] && mmoClockCmp(k->bar_ts[4], k->bar_tb[4], x->ts, x->tb) > 0) return 0;
+    serverDb *db = createDatabaseIfNeeded(k->dbid);
+    robj *o = dbFind(db, objectGetVal(k->key));
+    if (o == NULL || o->type != OBJ_STRING) return 0;
+    long long when = getExpire(db, k->key);
+    if (when != -1 && when < (long long)(mmoAt(k, k->n - 1)->ts / 1000)) return 0;
+    mmoEntry *first = mmoAt(k, pos);
+    if (!mmoAppendEntry(first) || mmoOldLen(first) > stringObjectLen(o)) return 0;
+    return stringObjectLen(o) + sdslen(x->args) <= (uint64_t)server.proto_max_bulk_len;
+}
+
+/* Put the bytes of an APPEND x that mmoAppendCommutes() accepts in the string at the old length of the entry at index
+ * pos: this is the length before x in clock order. The newer entries get an old length and an offset that are longer by
+ * the length of x. The cost is the length of the tail, with no undo and no run again. */
+static void mmoAppendApply(mmoKey *k, mmoEntry *x, size_t pos) {
+    serverDb *db = createDatabaseIfNeeded(k->dbid);
+    uint64_t at = mmoOldLen(mmoAt(k, pos));
+    robj *add;
+    mmoUnpackArgs(x->args, &add);
+    size_t n = sdslen(objectGetVal(add));
+    mmoCtx ctx;
+    mmoBegin(&ctx, x->ts);
+    mmoEntryClearUndo(x);
+    x->flags = MMO_EXISTED | MMO_CHANGED;
+    mmoUndoExt *ux = mmoExt(x);
+    ux->old_len = ux->off = at;
+    ux->span = n;
+    x->bytes = sdsempty();
+    if (n) {
+        int frame = mmContentRangeBegin(db, k->key, (size_t)at, SIZE_MAX);
+        robj *o = dbUnshareStringValue(db, k->key, dbFind(db, objectGetVal(k->key)));
+        sds s = objectGetVal(o);
+        size_t len = sdslen(s);
+        s = sdsMakeRoomFor(s, n);
+        memmove(s + at + n, s + at, len - at);
+        memcpy(s + at, objectGetVal(add), n);
+        sdssetlen(s, len + n);
+        s[len + n] = '\0';
+        objectSetVal(o, s);
+        if (frame) mmContentRangeEnd(db);
+        size_t j, off;
+        mmoLocate(k, pos, &j, &off);
+        for (; j < k->nb; j++, off = 0) {
+            for (size_t i = off; i < k->b[j]->n; i++) {
+                mmoUndoExt *ex = k->b[j]->e[i]->x;
+                ex->old_len += n;
+                ex->off += n;
+            }
+        }
+    }
+    decrRefCount(add);
+    signalModifiedKey(NULL, db, k->key);
+    notifyKeyspaceEvent(NOTIFY_STRING, "append", k->key, k->dbid);
+    server.dirty++;
+    mmoEnd(&ctx);
+    mmoInsertAt(k, pos, x);
+    mmo.commuted++;
+}
+
 /* Add a partial write to the log of its key and apply it, at the position of its clock.
  * A HyperLogLog write is applied to the current value when mmoHllCommutes() accepts it.
  * With rewind, the newer entries are undone and applied again after it (a frame), or a counter write is added to the
@@ -2238,6 +2315,10 @@ static int mmoInsert(mmoKey *k, mmoEntry *x, int rewind, mmoEmit *em) {
     uint64_t lo, span;
     if (pos < k->n && mmoRangeCommutes(k, x, pos, &lo, &span)) {
         mmoRangeApply(k, x, pos, lo, span);
+        return 1;
+    }
+    if (pos < k->n && mmoAppendCommutes(k, x, pos)) {
+        mmoAppendApply(k, x, pos);
         return 1;
     }
     if (!rewind || pos == k->n) {
