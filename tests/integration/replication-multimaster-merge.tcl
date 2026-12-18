@@ -393,6 +393,191 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 }
 }
 
+# A command as RESP, for a raw connection.
+proc mm_resp {args} {
+    set out "*[llength $args]\r\n"
+    foreach a $args { append out "\$[string length $a]\r\n$a\r\n" }
+    return $out
+}
+
+# DEBUG RELOAD while the links are up, on a node of a mesh and on a plain replica of a multi-master node. The frames of
+# the primary link, of the peer links and of a replica link (RREPLAY and MVCCSTATE run during a load) wait for the end
+# of the load: a frame could make a key that the load adds later ("Duplicated key found in RDB file").
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} repl-diskless-sync-delay 0}} {
+    set A [srv -2 client]
+    set B [srv -1 client]
+    set R [srv 0 client]
+    set A_host [srv -2 host]
+    set A_port [srv -2 port]
+    set B_host [srv -1 host]
+    set B_port [srv -1 port]
+    $A select 9
+    $B select 9
+    $R select 9
+    set n 2000
+
+    test {MM DEBUG RELOAD: the frames of the primary link and of the peer link wait for the end of the load} {
+        $A replicaof add $B_host $B_port
+        $B replicaof add $A_host $A_port
+        $R replicaof $A_host $A_port
+        wait_for_condition 100 100 {
+            [status $A master_link_status] eq {up} && [status $B master_link_status] eq {up} &&
+            [status $R master_link_status] eq {up}
+        } else {
+            fail "the nodes did not connect"
+        }
+        $A eval {for i=0,tonumber(ARGV[1])-1 do server.call('set','rl:'..i,'v0') end} 0 $n
+        wait_for_condition 100 100 {
+            [$B dbsize] == $n && [$R dbsize] == $n
+        } else {
+            fail "the keys did not replicate"
+        }
+        set sleeper [valkey_deferring_client -2]
+        $B config set key-load-delay 1000
+        $B config set loading-process-events-interval-bytes 1024
+        set rd [valkey_deferring_client -1]
+        $rd debug reload
+        set j 0
+        lassign [mm_load_commands_probe $B {
+            for {set w 0} {$w < 20 && $j < 400} {incr w} { $A set rl:$j v1; incr j }
+            if {$j == 400} { $sleeper debug sleep 4; incr j }
+        }] first last
+        assert_equal OK [$rd read]
+        $rd close
+        assert {$first >= 0}
+        assert_equal $first $last
+        assert_equal 401 $j
+        assert_equal v1 [$B get rl:399]
+        assert_equal OK [$sleeper read]
+        $sleeper close
+        $B config set key-load-delay 0
+        $B config set loading-process-events-interval-bytes 2097152
+        wait_for_digest_match [list $A $B $R]
+        assert_equal 0 [count_log_message -1 "Duplicated key"]
+    }
+
+    test {MM DEBUG RELOAD: on a plain replica of a multi-master node the frames of the primary link wait for the end of the load} {
+        set sleeper [valkey_deferring_client -2]
+        $R config set key-load-delay 1000
+        $R config set loading-process-events-interval-bytes 1024
+        set rd [valkey_deferring_client 0]
+        $rd debug reload
+        set j 0
+        lassign [mm_load_commands_probe $R {
+            for {set w 0} {$w < 20 && $j < 400} {incr w} { $A set rl:$j v2; incr j }
+            if {$j == 400} { $sleeper debug sleep 4; incr j }
+        }] first last
+        assert_equal OK [$rd read]
+        $rd close
+        assert {$first >= 0}
+        assert_equal $first $last
+        assert_equal 401 $j
+        assert_equal v2 [$R get rl:399]
+        assert_equal OK [$sleeper read]
+        $sleeper close
+        $R config set key-load-delay 0
+        $R config set loading-process-events-interval-bytes 2097152
+        wait_for_digest_match [list $A $B $R]
+        assert_equal 0 [count_log_message 0 "Duplicated key"]
+    }
+
+}
+}
+}
+
+# A replica link of a node without peers: only the replica link has frames that wait.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    set B [srv 0 client]
+    $B select 9
+    set n 2000
+
+    test {MM DEBUG RELOAD: the frames of a replica link wait for the end of the load} {
+        $B eval {for i=0,tonumber(ARGV[1])-1 do server.call('set','rl:'..i,'v0') end} 0 $n
+        set s [attach_to_replication_stream]
+        set o 7777777777777777777777777777777777777777
+        set ts [expr {[clock microseconds] * 1000}]
+        $B config set key-load-delay 1000
+        $B config set loading-process-events-interval-bytes 1024
+        set rd [valkey_deferring_client]
+        $rd debug reload
+        set j 0
+        lassign [mm_load_commands_probe $B {
+            for {set w 0} {$w < 20} {incr w} {
+                incr j
+                puts -nonewline $s [mm_resp RREPLAY $o 9 $j [expr {$ts + $j}] SET rl:[expr {$j % $n}] v3]
+            }
+            flush $s
+        }] first last
+        assert_equal OK [$rd read]
+        $rd close
+        $B config set key-load-delay 0
+        $B config set loading-process-events-interval-bytes 2097152
+        assert {$first >= 0}
+        assert_equal $first $last
+        assert_morethan $j 100
+        wait_for_condition 100 100 {
+            [$B get rl:[expr {$j % $n}]] eq {v3}
+        } else {
+            fail "the frames of the replica link were not applied after the load"
+        }
+        close $s
+        assert_equal 0 [count_log_message 0 "Duplicated key"]
+    }
+}
+
+# The merge load of a full sync: the frames of a replica link wait for the end of the load, as the frames of the peer
+# links do. A has the data of B, so the merge changes nothing and B keeps its replicas.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    set A [srv -1 client]
+    set B [srv 0 client]
+    $A select 9
+    $B select 9
+
+    test {MM merge: the frames of a replica link wait for the end of the merge load} {
+        set n 2000
+        $B eval {for i=0,tonumber(ARGV[1])-1 do server.call('set','ml:b:'..i,'v') end} 0 $n
+        $A replicaof add [srv 0 host] [srv 0 port]
+        wait_for_condition 100 100 {
+            [status $A master_link_status] eq {up} && [$A dbsize] == $n
+        } else {
+            fail "A did not sync from B"
+        }
+        set s [attach_to_replication_stream_on_connection 0]
+        set o 7777777777777777777777777777777777777777
+        set ts [expr {[clock microseconds] * 1000}]
+        $B config set key-load-delay 1000
+        $B config set loading-process-events-interval-bytes 1024
+        $B replicaof add [srv -1 host] [srv -1 port]
+        set j 0
+        lassign [mm_load_commands_probe $B {
+            for {set w 0} {$w < 20} {incr w} {
+                incr j
+                puts -nonewline $s [mm_resp RREPLAY $o 9 $j [expr {$ts + $j}] SET ml:r:$j v]
+            }
+            flush $s
+            after 1
+        }] first last
+        $B config set key-load-delay 0
+        $B config set loading-process-events-interval-bytes 2097152
+        assert {$first >= 0}
+        assert_equal $first $last
+        assert_morethan $j 100
+        wait_for_condition 100 100 {
+            [status $B mm_merge_in_progress] == 0 && [$B dbsize] == $n + $j
+        } else {
+            fail "the merge or the frames of the replica link did not end"
+        }
+        assert_equal 0 [status $B mm_merge_changes_last]
+        close $s
+        wait_for_digest_match [list $A $B]
+        assert_equal 0 [count_log_message 0 "Duplicated key"]
+    }
+}
+}
+
 # Probe a node during a full sync with merge until done_script is true: INFO, and (if check is 1) DEBUG MM-DIGEST-CHECK
 # while INFO shows the merge. Return {done seen max_ms refused}: seen is 1 if an INFO showed the merge, max_ms the
 # longest wait of an INFO or a DEBUG MM-DIGEST-CHECK (a step that blocks the event loop can occur during each of the

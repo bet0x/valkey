@@ -225,3 +225,46 @@ start_server {overrides {save {} appendonly yes appendfsync always}} {
     }
 }
 }
+
+# DEBUG LOADAOF while the links are up: the frames of the primary link and of the peer link wait for the end of the
+# load, so no frame makes a key that the RDB preamble of the AOF adds later.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} appendonly yes active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    set A [srv -1 client]
+    set B [srv 0 client]
+    $A select 9
+    $B select 9
+
+    test {MM AOF: the frames of the links wait for the end of DEBUG LOADAOF} {
+        $A replicaof add [srv 0 host] [srv 0 port]
+        $B replicaof add [srv -1 host] [srv -1 port]
+        wait_for_condition 100 100 {
+            [status $A master_link_status] eq {up} && [status $B master_link_status] eq {up}
+        } else {
+            fail "the nodes did not connect"
+        }
+        set n 2000
+        $A eval {for i=0,tonumber(ARGV[1])-1 do server.call('set','la:'..i,'v0') end} 0 $n
+        wait_for_condition 100 100 {[$B dbsize] == $n} else {fail "the keys did not replicate"}
+        $B bgrewriteaof
+        waitForBgrewriteaof $B
+        $B config set key-load-delay 1000
+        $B config set loading-process-events-interval-bytes 1024
+        set rd [valkey_deferring_client]
+        $rd debug loadaof
+        set j 0
+        lassign [mm_load_commands_probe $B {
+            for {set w 0} {$w < 20} {incr w} { $A set la:[expr {$j % $n}] v1; incr j }
+        }] first last
+        assert_equal OK [$rd read]
+        $rd close
+        $B config set key-load-delay 0
+        $B config set loading-process-events-interval-bytes 2097152
+        assert {$first >= 0}
+        assert_equal $first $last
+        assert_morethan $j 100
+        wait_for_digest_match [list $A $B]
+        assert_equal 0 [count_log_message 0 "Duplicated key"]
+    }
+}
+}

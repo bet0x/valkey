@@ -2541,7 +2541,7 @@ struct valkeyServer {
     int rreplay_exec_depth;                                      /* > 0 while the payload of an RREPLAY frame executes. */
     uint64_t mm_op_ts;                                           /* Clock that the next alsoPropagate() of a local write uses, or 0. */
     uint64_t mm_feed_ts;                                         /* Clock of the command that propagateNow() sends, or 0. */
-    int mm_held_links;                                           /* A multi-master peer link kept frames in its query buffer during a load (canParseCommand()). */
+    int mm_held_links;                                           /* A multi-master link kept frames during a load (canParseCommand(), replicationMMLoadPostpones()). */
     int mm_merging;                                              /* Depth of replicationMergeRdbMVCCState(): a merge of a peer RDB is in progress. */
     int mm_flow_control;                                         /* multi-master-flow-control: hold client writes while a link to a peer lags. */
     int mm_merge_step_delay;                                     /* Microseconds of sleep for each 1024 steps of a full sync merge (hidden, test only). */
@@ -3780,6 +3780,7 @@ void replicationFeedReplicas(int dictid, robj **argv, int argc);
 void replicationFeedReplicasMMLocal(int dictid, robj **argv, int argc);
 int replicationMMHandlePrimaryLocalCommand(client *c);
 int replicationMMHoldsInput(client *c);
+int replicationMMLoadPostpones(client *c);
 int replicationMMAckWaitsForDisk(const client *c);
 int replicationMMMergeNotOnDisk(void);
 void replicationMMAofRewriteStarted(void);

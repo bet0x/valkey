@@ -1134,6 +1134,30 @@ proc debug_digest {{level 0}} {
     r $level debug digest
 }
 
+# Run write_script in the caller again and again until node r ends a load, and read the command stats of r after each
+# run. Return {first last}: the calls of the commands of the links of r (all commands but INFO and REPLCONF) in the
+# first and in the last INFO that showed the load. first is -1 if no INFO showed the load.
+proc mm_load_commands_probe {r write_script {timeout_ms 60000}} {
+    set first -1
+    set last -1
+    set deadline [expr {[clock milliseconds] + $timeout_ms}]
+    while {[clock milliseconds] < $deadline} {
+        uplevel 1 $write_script
+        set info [$r info persistence commandstats]
+        set calls 0
+        foreach {- cmd n rejected} [regexp -all -inline {cmdstat_([^:]+):calls=(\d+),[^\r\n]*rejected_calls=(\d+)} $info] {
+            if {$cmd ne "info" && $cmd ne "replconf"} {incr calls [expr {$n + $rejected}]}
+        }
+        if {[string match "*loading:1*" $info]} {
+            if {$first < 0} {set first $calls}
+            set last $calls
+        } elseif {$first >= 0} {
+            break
+        }
+    }
+    list $first $last
+}
+
 # Wait until all the given clients have the same DEBUG DIGEST (the full dataset, all databases).
 # On a timeout, fail with the dbsize and digest of each client, and up to 10 keys of the selected database
 # with a different value or TTL than on the first client.

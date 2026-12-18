@@ -5248,7 +5248,7 @@ int processCommand(client *c) {
      * the MULTI plus a few initial commands refused, then the timeout
      * condition resolves, and the bottom-half of the transaction gets
      * executed, see Github PR #7022. */
-    if (isInsideYieldingLongCommand() && replicationMMCommandPausesWithWrites(c)) {
+    if ((isInsideYieldingLongCommand() && replicationMMCommandPausesWithWrites(c)) || replicationMMLoadPostpones(c)) {
         blockPostponeClient(c);
         return C_OK;
     }

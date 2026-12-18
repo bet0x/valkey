@@ -12019,15 +12019,33 @@ int replicationMMAckWaitsForDisk(const client *c) {
     return c->cmd && c->cmd->proc == rreplayCommand && clientIsRReplayPeerLink(c);
 }
 
-/* Return 1 if c is a multi-master peer link: its frames wait while this node loads its data (canParseCommand()). */
+/* Return 1 if the input of c waits while this node loads its data: a peer link of a multi-master node, and the primary
+ * link of a node that applies the frames with the multi-master rules (a multi-master node, a plain or cluster replica
+ * of one). RREPLAY and MVCCSTATE run during a load, so a frame could make a key that the load adds later. */
+static int mmClientHeldInLoad(const client *c) {
+    if (clientIsRReplayPeerLink(c)) return server.active_replica && server.multi_master;
+    return c->flag.primary && replicationMMRules();
+}
+
+/* Return 1 if the frames of c wait while this node loads its data (canParseCommand()). */
 int replicationMMHoldsInput(client *c) {
-    if (!server.active_replica || !server.multi_master || !clientIsRReplayPeerLink(c)) return 0;
+    if (!mmClientHeldInLoad(c)) return 0;
     server.mm_held_links = 1;
     return 1;
 }
 
-/* At the end of a load: the peer links that kept frames in their query buffer during the load are processed again
- * (before the next sleep of the event loop, so after the steps that follow the load, such as the merge). */
+/* Return 1 if the RREPLAY or MVCCSTATE of the replica link c waits for the end of the load (blockPostponeClient()):
+ * the frames of a replica that sends its writes up on its replication connection. The other commands of a replica
+ * link (REPLCONF ACK) continue during the load. */
+int replicationMMLoadPostpones(client *c) {
+    if (!server.loading || server.async_loading || !c->flag.replica || !replicationMMCommandPausesWithWrites(c)) return 0;
+    server.mm_held_links = 1;
+    return 1;
+}
+
+/* At the end of a load: the links that kept frames in their query buffer during the load are processed again
+ * (before the next sleep of the event loop, so after the steps that follow the load, such as the merge), and the
+ * replica links that wait (replicationMMLoadPostpones()) continue. */
 void replicationMMQueueHeldLinks(void) {
     if (!server.mm_held_links) return;
     server.mm_held_links = 0;
@@ -12036,8 +12054,9 @@ void replicationMMQueueHeldLinks(void) {
     listRewind(server.clients, &li);
     while ((ln = listNext(&li)) != NULL) {
         client *c = listNodeValue(ln);
-        if (clientIsRReplayPeerLink(c) && c->querybuf && sdslen(c->querybuf) > c->qb_pos && !c->flag.blocked) queueClientForReprocessing(c);
+        if (mmClientHeldInLoad(c) && c->querybuf && sdslen(c->querybuf) > c->qb_pos && !c->flag.blocked) queueClientForReprocessing(c);
     }
+    unblockPostponedClients();
 }
 
 /* Multi-master flow control (spec 007 D10). All nodes of a mesh apply all writes: a node that writes at full speed
