@@ -806,3 +806,46 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
     }
 }
 }
+
+# The round trip of a link is not apply time of the peer. A proxy in front of B adds 75 ms in each direction, and B
+# does not replicate from A, so the forward link is the only link of A to B. The delay is set before the link connects:
+# the round trip of the link is the lowest time from a send to its ACK. A steady flow of single frames (one each 60 ms,
+# about 3 frames on the way) comes before a burst of 150 frames: B applies each frame fast, so the burst does not hold
+# the writes. A rate that counted the time from the previous ACK would be one frame each 60 ms (the send interval) and
+# would project the burst to about 9 s.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    set A [srv -1 client]
+    set B [srv 0 client]
+    foreach n [list $A $B] { $n select 9 }
+    set proxy [mm_net_proxy 0]
+    mm_net_control $proxy "delay 75"
+    $A replicaof add 127.0.0.1 [dict get $proxy proxy_port]
+    wait_for_condition 300 100 {[mmf_info $A active_upstream_runtime_links] == 1} else {
+        fail "the link did not connect"
+    }
+    $A set d:ready 1
+    wait_for_condition 100 100 {[$B get d:ready] eq {1}} else {fail "no replication"}
+    $A config set multi-master-flow-max-lag 1000
+
+    test {MM flow: the round trip of a link does not count as apply time of the peer} {
+        set p [valkey 127.0.0.1 [dict get $proxy proxy_port]]
+        set t0 [clock milliseconds]
+        assert_equal PONG [$p ping]
+        assert_morethan_equal [expr {[clock milliseconds] - $t0}] 150
+        $p close
+        set tl [mmf_info $A mm_flow_time_lags]
+        set postponed [mmf_info $A mm_flow_postponed]
+        for {set i 0} {$i < 40} {incr i} {
+            $A incr d:t
+            after 60
+        }
+        assert_equal 150 [mmf_read_all [mmf_writes -1 150 {incr d:b}] 150]
+        wait_for_condition 100 50 {[$B get d:b] == 150 && [$B get d:t] == 40} else {fail "no catch up"}
+        assert_equal $tl [mmf_info $A mm_flow_time_lags]
+        assert_equal $postponed [mmf_info $A mm_flow_postponed]
+    }
+
+    mm_net_stop [list $proxy]
+}
+}

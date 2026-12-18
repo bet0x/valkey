@@ -38,6 +38,23 @@ proc mm_net_control {node line} {
     return $reply
 }
 
+# Start a proxy in front of the server at level (tests/helpers/mm_proxy.tcl).
+# Return a dict: level, client, host, port, proxy_port, control_port, pid. Stop it with mm_net_stop.
+proc mm_net_proxy {level} {
+    set host [srv $level host]
+    set port [srv $level port]
+    set proxy_port [find_available_port $::baseport $::portcount]
+    set control_port [find_available_port $::baseport $::portcount]
+    set pid [exec [info nameofexecutable] tests/helpers/mm_proxy.tcl $proxy_port $host $port $control_port [pid] &]
+    wait_for_condition 50 100 {
+        ![catch {mm_net_control_port $control_port ping} reply] && $reply eq {PONG}
+    } else {
+        fail "the proxy of the server at level $level did not start"
+    }
+    return [dict create level $level client [srv $level client] host $host port $port \
+                proxy_port $proxy_port control_port $control_port pid $pid]
+}
+
 # Put a proxy in front of each server at the levels (for example {-2 -1 0}) and send all links between them through the proxies:
 # - node i connects from the source address 127.0.0.<i+2> (bind-source-addr), so that a proxy can cut the links of some nodes only
 # - node i announces 127.0.0.1 and the port of its proxy (replica-announce-ip, replica-announce-port), so that a sync that a node asks for also goes through the proxy
@@ -47,23 +64,13 @@ proc mm_net_setup {levels} {
     set net {}
     set i 0
     foreach level $levels {
-        set host [srv $level host]
-        set port [srv $level port]
-        set proxy_port [find_available_port $::baseport $::portcount]
-        set control_port [find_available_port $::baseport $::portcount]
-        set pid [exec [info nameofexecutable] tests/helpers/mm_proxy.tcl $proxy_port $host $port $control_port [pid] &]
-        wait_for_condition 50 100 {
-            ![catch {mm_net_control_port $control_port ping} reply] && $reply eq {PONG}
-        } else {
-            fail "the proxy of node $i did not start"
-        }
+        set node [mm_net_proxy $level]
         set src 127.0.0.[expr {$i + 2}]
-        set r [srv $level client]
+        set r [dict get $node client]
         $r config set bind-source-addr $src
         $r config set replica-announce-ip 127.0.0.1
-        $r config set replica-announce-port $proxy_port
-        lappend net [dict create level $level client $r host $host port $port src $src \
-                         proxy_port $proxy_port control_port $control_port pid $pid]
+        $r config set replica-announce-port [dict get $node proxy_port]
+        lappend net [dict replace $node src $src]
         incr i
     }
     return $net
