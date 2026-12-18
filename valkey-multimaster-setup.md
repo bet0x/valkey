@@ -280,6 +280,8 @@ Other fields (among others):
   or `replica ip:port`), `mm_flow_holds` (number of holds), `mm_flow_hold_ms` (total time of the holds),
   `mm_flow_postponed` (client commands that waited), `mm_flow_requests` (hold requests received from peers),
   `mm_flow_stalls` (links that did not catch up in 2 seconds)
+- `mm_stream_last_ids`: the writes that this node keeps to give each stream the last ID of the clock order after an
+  old `DEL` (note 24); the GC removes them
 - `mm_ops_summed`: entries of the logs of partial writes that a full sync with merge applied or removed as one counter
   write for a run of counter writes of the same target
 
@@ -465,13 +467,17 @@ valkey-cli -p 6379 CONFIG SET multi-master-no-forward no
       command (`PXAT`, or no TTL). The value and the TTL of a hash field have one clock, and another node can have
       another TTL for the field.
     - `XSETID` cannot make the last ID of a stream lower on a multi-master node: the error is "The ID specified in
-      XSETID is smaller than the last ID of the stream (multi-master)". The last ID of a stream is the highest last ID
-      of the nodes. The AOF and a primary link apply `XSETID` as upstream. `XSETID` also sends the stream key
+      XSETID is smaller than the last ID of the stream (multi-master)", so `XSETID` only moves the last ID up on all
+      nodes. The AOF and a primary link apply `XSETID` as upstream. `XSETID` also sends the stream key
       (`MVCCXADD <key> 0-0 0`, as `XGROUP CREATE`), so a `DEL` that is older than the `XSETID` keeps the stream (empty
       if it has no newer entry) with its last ID on all nodes. A peer gives the clock of an `XSETID` to the key also
       when the `XSETID` does not move the last ID up, so the nodes have the same `mm_digest`.
-    - Known limit: a `DEL` that is older than newer entries is applied in place, and the stream keeps its last ID. A
-      node that got the `DEL` before these entries has the last ID of the newer entries only. The entries are the same.
+    - The last ID of a stream is the last ID of the clock order of the writes, in each order of the frames: after a
+      `DEL` that is older than newer entries (applied in place) it is the highest ID of the `XADD` and `XSETID` writes
+      that are newer than the `DEL`, and an `XADD` that is older than a newer `XDEL` of its entry still makes the
+      stream and moves its last ID up. Each node keeps these writes for each stream until the GC removes them
+      (`mm_stream_last_ids`). The last ID is in `mm_digest`; the entries-added counter and the max deleted entry ID
+      are local to each node, as the consumer groups. A plain replica gets the same last ID as its primary (note 23).
     - A node of an older version applies the conditions again and can keep another value: upgrade all nodes of a mesh
       together.
 

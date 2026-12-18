@@ -6,10 +6,11 @@
 
 /* The content of strings, hashes, sets, sorted sets, streams and path hashes in the digest of a multi-master node.
  *
- * The term of a collection is the XOR of a hash of each element and its value. The term of a string is a hash of its
- * length and of a polynomial of its bytes (mmcStrPolyBytes()). A hash field with a TTL has no hash, and a key with a
- * TTL has term 0: each node expires keys and fields itself, at a different time. The terms go into the MM digest by
- * XOR, so two nodes that processed the same frames have the same digest only if they have the same content.
+ * The term of a collection is the XOR of a hash of each element and its value; the term of a stream also has a hash of
+ * its last ID (the nodes give a stream the same last ID, spec 020), so an empty stream has a term. The term of a string
+ * is a hash of its length and of a polynomial of its bytes (mmcStrPolyBytes()). A hash field with a TTL has no hash, and
+ * a key with a TTL has term 0: each node expires keys and fields itself, at a different time. The terms go into the MM
+ * digest by XOR, so two nodes that processed the same frames have the same digest only if they have the same content.
  *
  * An element write changes the term in O(1) for each element: a frame around the command in call() reads the element
  * hashes of the elements that the command can change before and after the command. A write that changes a string in
@@ -147,6 +148,11 @@ static uint64_t mmcZsetMember(const uint8_t seed[16], const char *m, size_t len,
 static uint64_t mmcStreamId(const uint8_t seed[16], const streamID *id) {
     uint64_t buf[2] = {htonu64(id->ms), htonu64(id->seq)};
     return siphash((const uint8_t *)buf, sizeof(buf), seed);
+}
+
+/* The hash of the last ID of a stream: not the hash of an entry with the same ID. */
+static uint64_t mmcStreamLastId(const uint8_t seed[16], const streamID *id) {
+    return mmcBind(0x6c6173742d696421ULL, seed, (uint64_t[2]){htonu64(id->ms), htonu64(id->seq)}, 2 * sizeof(uint64_t));
 }
 
 /* The hash of the entry at the position of si: its ID and its fields and values, in their order. */
@@ -380,6 +386,7 @@ static uint64_t mmcContentWalk(int dbid, const char *name, size_t len, robj *o) 
         int64_t numfields;
         while (streamIteratorGetID(&si, &id, &numfields)) h ^= mmcStreamEntry(seed, &si, &id, numfields);
         streamIteratorStop(&si);
+        h ^= mmcStreamLastId(seed, &((stream *)objectGetVal(o))->last_id);
     }
     return h;
 }
@@ -764,12 +771,15 @@ static uint64_t mmcElemHash(const mmcKey *k, const uint8_t seed[16], robj *o, sd
     return 0;
 }
 
+/* The hashes of the elements of a frame key, and for a stream the hash of its last ID: a stream write of a frame can
+ * change the last ID (XADD, MVCCXADD, XSETID). */
 static uint64_t mmcElemsHash(const mmcKey *k, robj *o) {
-    if (o == NULL || o->type != k->type || k->nelems == 0) return 0;
+    if (o == NULL || o->type != k->type || (k->nelems == 0 && k->type != OBJ_STREAM)) return 0;
     uint8_t seed[16];
     mmcSeed(seed, k->dbid, k->name, sdslen(k->name), k->type);
     uint64_t h = 0;
     for (int i = 0; i < k->nelems; i++) h ^= mmcElemHash(k, seed, o, k->elems[i]);
+    if (k->type == OBJ_STREAM) h ^= mmcStreamLastId(seed, &((stream *)objectGetVal(o))->last_id);
     return h;
 }
 
@@ -1089,7 +1099,7 @@ static int mmcPlanStreamIds(mmcPlan *p, int first, int ids_keyword) {
 static int mmcPlanMvccxadd(mmcPlan *p) {
     client *c = p->c;
     mmcKey *k = mmcPlanKey(p, c->argv[1], OBJ_STREAM, MMC_ELEM);
-    if (k == NULL || streamIsMvccCreate(c->argv, c->argc)) return 1;
+    if (k == NULL || streamIsMvccCreate(c->argv, c->argc) || streamIsMvccLastId(c->argv, c->argc)) return 1;
     for (int j = 2; j < c->argc;) {
         streamID id;
         long long n;
@@ -1257,6 +1267,8 @@ static int mmcPlanCommand(mmcPlan *p) {
         return mmcPlanStreamIds(p, 0, 1);
     } else if (proc == mvccxaddCommand) {
         return mmcPlanMvccxadd(p);
+    } else if (proc == xsetidCommand) {
+        mmcPlanKey(p, c->argv[1], OBJ_STREAM, MMC_ELEM);
     } else if (proc == phsetCommand || proc == phmsetCommand) {
         return mmcPlanPathSet(p, proc == phsetCommand);
     } else if (proc == phdelCommand || proc == phpathdelCommand) {
@@ -1358,13 +1370,13 @@ static int mmcPlanString(mmcPlan *p) {
 }
 
 /* Commands of the collection groups that do not change elements in place: they write a full key (dbAdd(), setKey()
- * and the db.c hooks give the change), or only change consumer groups. */
+ * and the db.c hooks give the change), or only change consumer groups. XSETID has a frame: it changes the last ID. */
 static int mmcCommandHasNoFrame(struct serverCommand *cmd) {
     void (*proc)(client *) = cmd->proc;
     return proc == sinterstoreCommand || proc == sunionstoreCommand || proc == sdiffstoreCommand ||
            proc == zunionstoreCommand || proc == zinterstoreCommand || proc == zdiffstoreCommand ||
            proc == zrangestoreCommand || proc == georadiusCommand || proc == georadiusbymemberCommand ||
-           proc == geosearchstoreCommand || proc == xsetidCommand || proc == xackCommand || proc == xclaimCommand ||
+           proc == geosearchstoreCommand || proc == xackCommand || proc == xclaimCommand ||
            proc == xautoclaimCommand || proc == xreadCommand || cmd->parent != NULL;
 }
 

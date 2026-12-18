@@ -159,6 +159,7 @@ uint32_t streamMMTag(void);
 uint32_t streamMMTagOf(const char *origin);
 int streamIsGroupCommand(robj **argv, int argc);
 int streamIsMvccCreate(robj **argv, int argc);
+int streamIsMvccLastId(robj **argv, int argc);
 void mvccStreamGroupChanged(client *c, robj *key, sds name, int created);
 int streamDeleteItem(stream *s, streamID *id);
 void streamGetEdgeID(stream *s, int first, int skip_tombstones, streamID *edge_id);

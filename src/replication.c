@@ -5907,6 +5907,12 @@ typedef struct mvccClock {
 
 static int mvccClockEqual(const mvccClock *a, const mvccClock *b);
 
+/* A write that set the last ID of a stream to id (XADD, MVCCXADD, XSETID), with its clock. */
+typedef struct mvccStreamLast {
+    streamID id;
+    mvccClock clock;
+} mvccStreamLast;
+
 typedef struct mvccKeyElems {
     mvccClock key;
     mvccClock reset;
@@ -5916,6 +5922,8 @@ typedef struct mvccKeyElems {
     mvccClock value;  /* Last write of the value: an element, list or stream write, a write of the full key, or a DEL. */
     long long expire; /* Key TTL (unix ms, -1: none) that the last TTL write (meta clock) gave, also when the key is now missing. */
     dict *groups;     /* Stream: the clock of XGROUP CREATE of each consumer group of this node (NULL: none). Not from peers. */
+    mvccStreamLast *lasts; /* Stream: the last-ID register (mvccStreamLastAdd()), by clock up and ID down. */
+    uint32_t nlasts;
 } mvccKeyElems;
 
 #define MVCC_EXPIRE_UNKNOWN LLONG_MIN
@@ -5946,6 +5954,7 @@ static void mvccClockDictValDestructor(void *val) {
 }
 
 static void mvccGroupClocksRelease(mvccKeyElems *e);
+static uint32_t mvccStreamLastPrune(mvccKeyElems *e, uint64_t ts, const char *tie_break, int below);
 
 static void mvccKeyElemsDestructor(void *val) {
     mvccKeyElems *e = val;
@@ -5955,6 +5964,8 @@ static void mvccKeyElemsDestructor(void *val) {
     zfree(e->value.tie_break);
     dictRelease(e->elems);
     mvccGroupClocksRelease(e);
+    mvccStreamLastPrune(e, 0, NULL, 0);
+    zfree(e->lasts);
     zfree(e);
 }
 
@@ -6008,6 +6019,91 @@ static void mvccGroupClocksRelease(mvccKeyElems *e) {
     server.mm_stream_group_clocks -= dictSize(e->groups);
     dictRelease(e->groups);
     e->groups = NULL;
+}
+
+/* Compare clock c with the clock (ts, tie_break): ts first, then the tie-break (a missing tie-break is empty). A total
+ * order for the last-ID register. */
+static int mvccClockCmp(const mvccClock *c, uint64_t ts, const char *tie_break) {
+    if (c->ts != ts) return c->ts < ts ? -1 : 1;
+    return strcmp(c->tie_break ? c->tie_break : "", tie_break ? tie_break : "");
+}
+
+/* The last-ID register of a stream: the writes that set its last ID (XADD and MVCCXADD of an entry, XSETID) that are
+ * newer than the reset clock of the key. In clock order the last ID after an old DEL with clock w is the highest ID of
+ * the writes that are newer than w. A write with a lower ID and an older clock than another write can never give it,
+ * so the register keeps only the other writes: by clock up, the IDs go down, and the first one has the highest ID.
+ * Add the write (id, ts, tie_break). Return 1 if the register changed. server.mm_stream_last_ids counts the writes of
+ * all registers. */
+static int mvccStreamLastAdd(mvccKeyElems *e, const streamID *id, uint64_t ts, const char *tie_break) {
+    for (uint32_t i = 0; i < e->nlasts; i++)
+        if (mvccClockCmp(&e->lasts[i].clock, ts, tie_break) >= 0 && streamCompareID(&e->lasts[i].id, (streamID *)id) >= 0) return 0;
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < e->nlasts; i++) {
+        mvccStreamLast *w = &e->lasts[i];
+        if (mvccClockCmp(&w->clock, ts, tie_break) <= 0 && streamCompareID(&w->id, (streamID *)id) <= 0) {
+            zfree(w->clock.tie_break);
+            server.mm_stream_last_ids--;
+            continue;
+        }
+        e->lasts[n++] = *w;
+    }
+    e->lasts = zrealloc(e->lasts, sizeof(*e->lasts) * (n + 1));
+    uint32_t pos = 0;
+    while (pos < n && mvccClockCmp(&e->lasts[pos].clock, ts, tie_break) < 0) pos++;
+    memmove(&e->lasts[pos + 1], &e->lasts[pos], sizeof(*e->lasts) * (n - pos));
+    e->lasts[pos].id = *id;
+    e->lasts[pos].clock = (mvccClock){0, NULL};
+    mvccClockSet(&e->lasts[pos].clock, ts, tie_break);
+    e->nlasts = n + 1;
+    server.mm_stream_last_ids++;
+    return 1;
+}
+
+/* Remove the writes of the last-ID register that are not newer than (ts, tie_break), or with below the writes with a
+ * ts lower than ts (the GC). ts 0 without below removes all writes. Return the number of removed writes. */
+static uint32_t mvccStreamLastPrune(mvccKeyElems *e, uint64_t ts, const char *tie_break, int below) {
+    uint32_t n = 0, removed = 0;
+    for (uint32_t i = 0; i < e->nlasts; i++) {
+        mvccStreamLast *w = &e->lasts[i];
+        int keep = below ? w->clock.ts >= ts : (ts != 0 && mvccClockIsNewer(w->clock.ts, w->clock.tie_break, &(mvccClock){ts, (char *)tie_break}));
+        if (keep) {
+            e->lasts[n++] = *w;
+        } else {
+            zfree(w->clock.tie_break);
+            removed++;
+        }
+    }
+    e->nlasts = n;
+    server.mm_stream_last_ids -= removed;
+    if (n == 0) {
+        zfree(e->lasts);
+        e->lasts = NULL;
+    }
+    return removed;
+}
+
+/* Parse a stream ID argument (an entry ID of XADD, MVCCXADD or XSETID). Return 0 if it is not a valid ID. */
+static int mvccParseStreamIdArg(robj *arg, streamID *id) {
+    robj *dec = getDecodedObject(arg);
+    int ok = streamGenericParseIDOrReply(NULL, dec, id, 0, 1, NULL) == C_OK;
+    decrRefCount(dec);
+    return ok;
+}
+
+/* Set the last ID of stream key to last (MVCCXADD <key> 0-0 0 LASTID), and make the empty stream if the key does not
+ * exist. The max deleted entry ID becomes maxdel, or last if maxdel is higher. */
+static void mvccExecLocal(int dbid, robj **argv, int argc);
+static robj **mvccArgv(int argc, const char *name, robj *key);
+static void mvccStreamSetLastId(int dbid, robj *keyobj, const streamID *last, const streamID *maxdel) {
+    streamID md = *maxdel;
+    if (streamCompareID(&md, (streamID *)last) > 0) md = *last;
+    robj **argv = mvccArgv(7, "MVCCXADD", keyobj);
+    argv[2] = createStringObject("0-0", 3);
+    argv[3] = createStringObjectFromLongLong(0);
+    argv[4] = createStringObject("LASTID", 6);
+    argv[5] = createObject(OBJ_STRING, createStreamIDString((streamID *)last));
+    argv[6] = createObject(OBJ_STRING, createStreamIDString(&md));
+    mvccExecLocal(dbid, argv, 7);
 }
 
 static void mvccServerKeyElemsEntryFree(void *entry) {
@@ -6331,6 +6427,21 @@ int replicationMMWriteElems(struct serverCommand *cmd, robj **argv, int argc, sd
     return n;
 }
 
+/* Add the entry IDs of an XADD or MVCCXADD (not the element 0-0 of MVCCXADD <key> 0-0 0) to the last-ID register of
+ * the stream, with the multi-master rules (replicationMMRules()). Return 1 if the register changed. */
+static int mvccStreamLastAddWrite(mvccKeyElems *e, struct serverCommand *cmd, robj **argv, int argc, int first, int stride, int elem_off, uint64_t ts, const char *tie_break) {
+    if (!replicationMMRules() || (cmd->proc != xaddCommand && cmd->proc != mvccxaddCommand) ||
+        streamIsMvccCreate(argv, argc) || !mvccClockIsNewer(ts, tie_break, &e->reset))
+        return 0;
+    int changed = 0;
+    for (int i = first; i + elem_off < argc; i += stride) {
+        streamID id;
+        if (!mvccParseStreamIdArg(argv[i + elem_off], &id) || (id.ms == 0 && id.seq == 0)) continue;
+        if (mvccStreamLastAdd(e, &id, ts, tie_break)) changed = 1;
+    }
+    return changed;
+}
+
 static void mvccStampElementWrite(struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break) {
     int first, stride, elem_off, count_pos;
     int elem_write = mvccElementWriteSpec(cmd, argv, argc, &first, &stride, &elem_off, &count_pos);
@@ -6344,6 +6455,7 @@ static void mvccStampElementWrite(struct serverCommand *cmd, robj **argv, int ar
             for (int i = first; i + elem_off < argc; i += stride) mvccStampElemName(e, mvccElemName(cmd, argv[i + elem_off]), ts, tie_break);
         for (int i = 0; i < nph; i++) mvccStampElemName(e, mvccPathHashElemName(argv[ph[i].path], argv[ph[i].field]), ts, tie_break);
         if (nph) zfree(ph);
+        if (elem_write) mvccStreamLastAddWrite(e, cmd, argv, argc, first, stride, elem_off, ts, tie_break);
     } else {
         mvccClockSet(&e->meta, ts, tie_break);
         e->expire = mvccMetaCommandExpire(cmd, argv, argc);
@@ -6682,16 +6794,23 @@ static void mvccPathHashAddNames(dict *names, robj *o) {
     raxStop(&ri);
 }
 
-/* Apply an old delete (clock ts) to stream o in place: XDEL of each entry that has no element clock newer than ts, XGROUP
- * DESTROY of each consumer group that this node did not make after ts (a group without a clock came with the value of the
- * key, so it is older), and PERSIST of a TTL that is not newer. A group that stays keeps its PEL, also for removed
- * entries (as after XDEL). If no entry and no element 0-0 (the key of an XGROUP CREATE) is newer than ts, the key goes:
- * a group can then not be newer, because its XGROUP CREATE also wrote the element 0-0 after its group clock. */
+/* Apply an old delete (clock ts) to stream o in place: XDEL of each entry that has no element clock newer than ts,
+ * XGROUP DESTROY of each consumer group that this node did not make after ts (a group without a clock came with the
+ * value of the key, so it is older), and PERSIST of a TTL that is not newer. A group that stays keeps its PEL, also for
+ * removed entries (as after XDEL). If no entry, no element 0-0 (the key of an XGROUP CREATE) and, with the multi-master
+ * rules, no write of the last-ID register is newer than ts, the key goes: a group can then not be newer, because its
+ * XGROUP CREATE also wrote the element 0-0 after its group clock. With the multi-master rules the last ID becomes the
+ * last ID of the clock order: the highest ID of the writes of the register that are newer than ts (0-0 if none). An
+ * entry that stays has a write in the register that is newer than ts and has the same or a higher ID, so the last ID is
+ * not lower than the top entry. */
 static void mvccStreamApplyOldDelete(int dbid, robj *keyobj, robj *o, mvccKeyElems *e, uint64_t ts, const char *tie_break, int keep_ttl) {
     stream *s = objectGetVal(o);
     sds zero = sdsnew("0-0");
     int kept = dictFind(e->elems, zero) != NULL;
     sdsfree(zero);
+    int mm = replicationMMRules();
+    if (mvccStreamLastPrune(e, ts, tie_break, 0)) mvccMarkKey(dbid, keyobj);
+    if (mm && e->nlasts) kept = 1;
     robj **del = mvccArgv(2 + (int)s->length, "XDEL", keyobj);
     int del_argc = 2;
     streamIterator si;
@@ -6755,6 +6874,11 @@ static void mvccStreamApplyOldDelete(int dbid, robj *keyobj, robj *o, mvccKeyEle
     }
     listRelease(gone);
     if (!keep_ttl && getExpire(createDatabaseIfNeeded(dbid), keyobj) != -1) mvccExecLocal(dbid, mvccArgv(2, "PERSIST", keyobj), 2);
+    robj *cur = dbFind(createDatabaseIfNeeded(dbid), objectGetVal(keyobj));
+    if (!mm || cur == NULL || cur->type != OBJ_STREAM) return;
+    streamID last = e->nlasts ? e->lasts[0].id : (streamID){0, 0};
+    stream *cs = objectGetVal(cur);
+    if (streamCompareID(&last, &cs->last_id) != 0) mvccStreamSetLastId(dbid, keyobj, &last, &cs->max_deleted_entry_id);
 }
 
 /* An old delete (clock ts) of a string key with a newer value and its own TTL clock (a SET with KEEPTTL, or another
@@ -7123,6 +7247,10 @@ static void mvccGcKeyElemsScan(void *privdata, void *entry) {
         dictDelete(e->elems, dictGetKey(ede));
     }
     dictReleaseIterator(di);
+    if (e->nlasts && e->lasts[0].clock.ts < gc->cutoff && mvccStreamLastPrune(e, gc->cutoff, NULL, 1)) {
+        mvccMarkComposed(mvcc_key);
+        mvccGcMarkForReplicas(mvcc_key);
+    }
 }
 
 /* Scan the table d from cursor until the end of the table or the deadline (ustime()), then remove the victims (not if
@@ -7285,9 +7413,11 @@ static int mvccDecodeClock(const char **p, const char *end, mvccClock *c) {
  * and the element clocks of each key ("mvcc-elems-N") as RDB AUX fields.
  * mvcc-elems-N: [u32 keylen][mvcc key][key clock][reset clock][meta clock][u32 count] then count x ([u32 len][element][clock]),
  * then [u8 type + 1] (0: not known), [value clock], [i64 expire] (the TTL of the last TTL write, -1: none),
- * then [u32 count] count x ([u32 len][consumer group][clock]) (the clocks of XGROUP CREATE of a stream on this node).
+ * then [u32 count] count x ([u32 len][consumer group][clock]) (the clocks of XGROUP CREATE of a stream on this node),
+ * then, only for a stream with a last-ID register, [u32 count] count x ([u64 ms][u64 seq][clock])
+ * (mvccStreamLastAdd()).
  * An older version ignores these last fields. A value without them has no known type, the key clock as value clock,
- * the TTL of the key, and no group clocks.
+ * the TTL of the key, no group clocks and no last-ID register.
  * A clock is [u64 ts][u16 tie-break length][tie-break]. All numbers are big endian. */
 static sds mvccEncodeKeyElems(sds mvcc_key, mvccKeyElems *e) {
     uint32_t len_be = htonl((uint32_t)sdslen(mvcc_key));
@@ -7315,16 +7445,25 @@ static sds mvccEncodeKeyElems(sds mvcc_key, mvccKeyElems *e) {
     blob = sdscatlen(blob, &expire_be, sizeof(expire_be));
     len_be = htonl(e->groups ? (uint32_t)dictSize(e->groups) : 0);
     blob = sdscatlen(blob, &len_be, sizeof(len_be));
-    if (e->groups == NULL) return blob;
-    ei = dictGetIterator(e->groups);
-    while ((ee = dictNext(ei)) != NULL) {
-        sds name = dictGetKey(ee);
-        len_be = htonl((uint32_t)sdslen(name));
-        blob = sdscatlen(blob, &len_be, sizeof(len_be));
-        blob = sdscatlen(blob, name, sdslen(name));
-        mvccEncodeClock(&blob, dictGetVal(ee));
+    if (e->groups) {
+        ei = dictGetIterator(e->groups);
+        while ((ee = dictNext(ei)) != NULL) {
+            sds name = dictGetKey(ee);
+            len_be = htonl((uint32_t)sdslen(name));
+            blob = sdscatlen(blob, &len_be, sizeof(len_be));
+            blob = sdscatlen(blob, name, sdslen(name));
+            mvccEncodeClock(&blob, dictGetVal(ee));
+        }
+        dictReleaseIterator(ei);
     }
-    dictReleaseIterator(ei);
+    if (e->nlasts == 0) return blob;
+    len_be = htonl(e->nlasts);
+    blob = sdscatlen(blob, &len_be, sizeof(len_be));
+    for (uint32_t i = 0; i < e->nlasts; i++) {
+        uint64_t id_be[2] = {htonu64(e->lasts[i].id.ms), htonu64(e->lasts[i].id.seq)};
+        blob = sdscatlen(blob, id_be, sizeof(id_be));
+        mvccEncodeClock(&blob, &e->lasts[i].clock);
+    }
     return blob;
 }
 
@@ -7428,7 +7567,24 @@ static int mvccListAuxDecode(sds aux, const char **mk, size_t *mklen, const char
     return C_OK;
 }
 
-/* Decode one mvcc-elems-N AUX value. Return NULL if it is not valid. */
+/* Decode the last-ID register of an element entry (mvccEncodeKeyElems()). Return 0 if it is not valid. */
+static int mvccDecodeStreamLasts(const char **p, const char *end, mvccKeyElems *e) {
+    uint32_t len_be;
+    if (!mvccDecodeBytes(p, end, &len_be, sizeof(len_be))) return 0;
+    for (uint32_t i = 0, n = ntohl(len_be); i < n; i++) {
+        uint64_t id_be[2];
+        mvccClock c = {0};
+        if (!mvccDecodeBytes(p, end, id_be, sizeof(id_be)) || !mvccDecodeClock(p, end, &c)) {
+            zfree(c.tie_break);
+            return 0;
+        }
+        streamID id = {ntohu64(id_be[0]), ntohu64(id_be[1])};
+        mvccStreamLastAdd(e, &id, c.ts, c.tie_break);
+        zfree(c.tie_break);
+    }
+    return 1;
+}
+
 /* Decode the clocks of the consumer groups of an element entry (mvccEncodeKeyElems()). Return 0 if they are not valid. */
 static int mvccDecodeGroupClocks(const char **p, const char *end, mvccKeyElems *e) {
     uint32_t len_be;
@@ -7448,6 +7604,7 @@ static int mvccDecodeGroupClocks(const char **p, const char *end, mvccKeyElems *
     return 1;
 }
 
+/* Decode one mvcc-elems-N AUX value. Return NULL if it is not valid. */
 static mvccKeyElems *mvccDecodeKeyElems(sds blob, sds *mvcc_key) {
     const char *p = blob, *end = blob + sdslen(blob);
     uint32_t len_be;
@@ -7484,6 +7641,7 @@ static mvccKeyElems *mvccDecodeKeyElems(sds blob, sds *mvcc_key) {
         else
             mvccClockSet(&e->value, e->key.ts, e->key.tie_break);
         if (p < end) ok = mvccDecodeGroupClocks(&p, end, e);
+        if (ok && p < end) ok = mvccDecodeStreamLasts(&p, end, e);
     }
     if (!ok) {
         sdsfree(*mvcc_key);
@@ -9335,6 +9493,31 @@ static void mvccMergeKeyMeta(serverDb *db, int dbid, robj *keyobj, robj *peer, l
     }
 }
 
+/* The end of the merge of a stream key: the last-ID registers and the last ID. The register gets the writes of both
+ * registers that are newer than the merged reset clock. The last ID is the highest of these writes and of the last ID
+ * of each side whose reset clock is the merged reset clock (its base is the newest write of the full key). Thus the
+ * merge gives the last ID of the clock order of the writes of both sides, as an old DEL does. The stream is made
+ * (empty) if it is missing and the register keeps a write. A merge runs with multi-master only. */
+static void mvccMergeStreamLast(int dbid, robj *keyobj, robj *peer, mvccKeyElems *pe, mvccKeyElems *le, int had_local, streamID *local_last, mvccClock *local_reset) {
+    int changed = 0;
+    for (uint32_t i = 0; i < pe->nlasts; i++)
+        if (mvccClockIsNewer(pe->lasts[i].clock.ts, pe->lasts[i].clock.tie_break, &le->reset))
+            changed |= mvccStreamLastAdd(le, &pe->lasts[i].id, pe->lasts[i].clock.ts, pe->lasts[i].clock.tie_break);
+    if (mvccStreamLastPrune(le, le->reset.ts, le->reset.tie_break, 0)) changed = 1;
+    if (changed) mvccMarkKey(dbid, keyobj);
+    streamID last = le->nlasts ? le->lasts[0].id : (streamID){0, 0};
+    if (had_local && mvccClockEqual(local_reset, &le->reset) && streamCompareID(local_last, &last) > 0) last = *local_last;
+    if (peer && peer->type == OBJ_STREAM && mvccClockEqual(&pe->reset, &le->reset) && streamCompareID(&((stream *)objectGetVal(peer))->last_id, &last) > 0)
+        last = ((stream *)objectGetVal(peer))->last_id;
+    robj *o = dbFind(createDatabaseIfNeeded(dbid), objectGetVal(keyobj));
+    if (o && o->type != OBJ_STREAM) return;
+    if (o == NULL && le->nlasts == 0) return;
+    stream *s = o ? objectGetVal(o) : NULL;
+    if (s && streamCompareID(&last, &s->last_id) == 0) return;
+    mvccMergeNoteChange();
+    mvccStreamSetLastId(dbid, keyobj, &last, s ? &s->max_deleted_entry_id : &(streamID){0, 0});
+}
+
 /* Merge a hash, set or sorted set of a peer RDB into the local key, element by element.
  * peer is the loaded object (NULL if the peer has no such key), pe the element clocks of the peer (NULL if it has none).
  * For each element, the side with the newer element clock (or reset clock, if the element has no clock) wins.
@@ -9352,6 +9535,10 @@ static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long pe
     mvccKeyElems *synthetic = NULL;
     if (pe == NULL || pe->key.ts != peer_ts || !mvccTieBreakEqual(pe->key.tie_break, peer_tb)) pe = synthetic = mvccSyntheticKeyElems(peer_ts, peer_tb);
     mvccKeyElems *le = mvccGetKeyElems(dbid, keyobj, 1);
+    mvccClock local_reset = {0, NULL};
+    mvccClockSet(&local_reset, le->reset.ts, le->reset.tie_break);
+    streamID local_last = {0, 0};
+    if (local && local->type == OBJ_STREAM) local_last = ((stream *)objectGetVal(local))->last_id;
 
     dict *names = dictCreate(&mvccNameSetDictType);
     dictIterator *di = dictGetIterator(le->elems);
@@ -9464,6 +9651,8 @@ static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long pe
     listRelease(field_ttls);
 
     mvccMergeKeyMeta(db, dbid, keyobj, peer, peer_expire, local, local_expire, pe, le, peer_ts, peer_tb);
+    if (type == OBJ_STREAM) mvccMergeStreamLast(dbid, keyobj, peer, pe, le, local != NULL, &local_last, &local_reset);
+    zfree(local_reset.tie_break);
     if (synthetic) mvccKeyElemsDestructor(synthetic);
 }
 
@@ -9849,9 +10038,10 @@ static void mvccMergeKeepLocalValue(int dbid, robj *keyobj, int ttl_peer, const 
     mvccMergeRaiseKeyClock(dbid, keyobj, e, meta);
 }
 
-/* The peer value wins in a merge. The local element entry goes; a copy of the peer entry (pe, or NULL) takes its place.
- * The TTL clock and the TTL are the newer ones. Without a peer entry, the key gets an entry only if it needs one:
- * a TTL clock that is newer than the value clock, or a missing key with a known type (type, exists). */
+/* The peer value wins in a merge. The local element entry goes; a copy of the peer entry (pe, or NULL) takes its place,
+ * with the writes of the last-ID register of a stream that are newer than the reset clock (not the consumer group
+ * clocks). The TTL clock and the TTL are the newer ones. Without a peer entry, the key gets an entry only if it needs
+ * one: a TTL clock that is newer than the value clock, or a missing key with a known type (type, exists). */
 static void mvccMergeTakePeerValue(int dbid, robj *keyobj, const mvccKeyElems *pe, const mvccClock *value, const mvccClock *meta, long long expire, int type, int exists) {
     mvccDropKeyElems(dbid, keyobj);
     mvccSetKeyClockAndTieBreak(dbid, keyobj, value->ts, value->tie_break);
@@ -9870,6 +10060,9 @@ static void mvccMergeTakePeerValue(int dbid, robj *keyobj, const mvccKeyElems *p
             dictAdd(e->elems, sdsdup(dictGetKey(de)), c);
         }
         dictReleaseIterator(di);
+        for (uint32_t i = 0; i < pe->nlasts; i++)
+            if (mvccClockIsNewer(pe->lasts[i].clock.ts, pe->lasts[i].clock.tie_break, &e->reset))
+                mvccStreamLastAdd(e, &pe->lasts[i].id, pe->lasts[i].clock.ts, pe->lasts[i].clock.tie_break);
         if (pe->type >= 0) type = pe->type;
     } else {
         mvccClockSet(&e->reset, value->ts, value->tie_break);
@@ -10540,6 +10733,15 @@ static robj **mvccUnconditionalPayload(struct serverCommand **cmdp, robj **argv,
     return out;
 }
 
+/* Add the ID of an XSETID to the last-ID register of the stream (mvccStreamLastAdd()), with the multi-master rules. The
+ * XSETID of a peer that does not raise the last ID is also a write of the register. */
+static void mvccStreamLastAddSetId(int dbid, robj **argv, int argc, uint64_t ts, const char *tie_break) {
+    streamID id;
+    if (!replicationMMRules() || argc < 3 || !mvccParseStreamIdArg(argv[2], &id)) return;
+    mvccKeyElems *e = mvccGetKeyElems(dbid, argv[1], 1);
+    if (mvccClockIsNewer(ts, tie_break, &e->reset)) mvccStreamLastAdd(e, &id, ts, tie_break);
+}
+
 /* Record the clocks of a write that was applied (or sent, for a local write). A write of the full key that also writes
  * the TTL, and is newer than the last TTL write, gives the key one clock and removes its element entry. Else the entry
  * keeps the TTL clock and the TTL of the last TTL write, and gets the new value clock.
@@ -10570,6 +10772,7 @@ static void mvccStampCommandKeys(struct serverCommand *cmd, robj **argv, int arg
         if (pos < 0 || pos >= argc || (result.keys[i].flags & CMD_KEY_RO)) continue;
         if (sequence) {
             mvccStampSequenceKey(dbid, argv[pos], mvccCommandKeyType(cmd), ts, tie_break);
+            if (cmd->proc == xsetidCommand) mvccStreamLastAddSetId(dbid, argv, argc, ts, tie_break);
             continue;
         }
         mvccKeyElems *e = mvccGetKeyElems(dbid, argv[pos], 0);
@@ -16529,6 +16732,35 @@ static int rreplayApplyPayload(client *c, struct serverCommand *payload_cmd, rob
     return ret;
 }
 
+/* An XADD or MVCCXADD of a peer with entries that are all older than their element clocks (a newer XDEL, or a newer
+ * XADD of the same ID, came first), but newer than the reset clock of the key. In clock order this write made the
+ * stream and moved its last ID up to its ID, before the newer write. Thus, with the multi-master rules, add it to the
+ * last-ID register, and make the empty stream or raise its last ID if it is lower (MVCCXADD <key> 0-0 0 LASTID). Return
+ * 1 if the register or the stream changed. */
+static int mvccStreamStaleAdd(struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break) {
+    int first, stride, elem_off, count_pos;
+    if (!replicationMMRules() || ts == 0 || dbid < 0 || (cmd->proc != xaddCommand && cmd->proc != mvccxaddCommand) ||
+        !mvccElementWriteSpec(cmd, argv, argc, &first, &stride, &elem_off, &count_pos))
+        return 0;
+    robj *o = dbFind(createDatabaseIfNeeded(dbid), objectGetVal(argv[1]));
+    mvccKeyElems *e = mvccGetKeyElems(dbid, argv[1], 0);
+    if ((o && o->type != OBJ_STREAM) || e == NULL) return 0;
+    int changed = mvccStreamLastAddWrite(e, cmd, argv, argc, first, stride, elem_off, ts, tie_break);
+    streamID max = {0, 0};
+    for (int i = first; i + elem_off < argc; i += stride) {
+        streamID id;
+        if (mvccParseStreamIdArg(argv[i + elem_off], &id) && streamCompareID(&id, &max) > 0) max = id;
+    }
+    stream *st = o ? objectGetVal(o) : NULL;
+    if (mvccClockIsNewer(ts, tie_break, &e->reset) && (max.ms || max.seq) && (st == NULL || streamCompareID(&max, &st->last_id) > 0)) {
+        streamID md = st ? st->max_deleted_entry_id : (streamID){0, 0};
+        mvccStreamSetLastId(dbid, argv[1], &max, &md);
+        changed = 1;
+    }
+    if (changed) mvccMarkKey(dbid, argv[1]);
+    return changed;
+}
+
 /* The result of an element write or a delete of a peer that changed nothing here (no part of it is newer). With
  * multi-master it is a stale frame: it still goes on, and counts in rreplay_stale_relayed. Without multi-master it is
  * relayed as an applied frame. */
@@ -16552,7 +16784,8 @@ static int rreplayApplyPayloadLWW(client *c, struct serverCommand *payload_cmd, 
         if (exec_payload_argv == NULL) return changed ? RREPLAY_APPLY_RELAY : rreplayUnchangedResult();
     } else if (mvcc_ts > 0 && mvccIsElementWrite(payload_cmd, payload_argv, payload_argc, (int)dbid)) {
         exec_payload_argv = mvccBuildFreshElementPayload(&payload_cmd, payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break, &exec_payload_argc);
-        if (exec_payload_argv == NULL) return rreplayUnchangedResult();
+        if (exec_payload_argv == NULL)
+            return mvccStreamStaleAdd(payload_cmd, payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break) ? RREPLAY_APPLY_RELAY : rreplayUnchangedResult();
     } else if (payload_cmd->proc == xsetidCommand && dbid >= 0) {
         int stamp = 0;
         exec_payload_argv = mvccBuildStreamSetIdPayload(payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break, &stamp, &exec_payload_argc);

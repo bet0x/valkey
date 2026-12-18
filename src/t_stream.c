@@ -4340,14 +4340,53 @@ int streamIsMvccCreate(robj **argv, int argc) {
            getLongLongFromObject(argv[3], &n) == C_OK && n == 0;
 }
 
+/* Return 1 for MVCCXADD <key> 0-0 0 LASTID <last-id> <max-deleted-id>: set the last ID of the stream (multi-master, the
+ * last-ID register of replication.c), and make an empty stream if the key does not exist. */
+int streamIsMvccLastId(robj **argv, int argc) {
+    long long n;
+    return argc == 7 && sdsEncodedObject(argv[2]) && !strcmp(objectGetVal(argv[2]), "0-0") &&
+           getLongLongFromObject(argv[3], &n) == C_OK && n == 0 && sdsEncodedObject(argv[4]) &&
+           !strcasecmp(objectGetVal(argv[4]), "LASTID");
+}
+
+/* MVCCXADD <key> 0-0 0 LASTID <last-id> <max-deleted-id>: the last ID can be lower than the current last ID (an old DEL
+ * of a peer removed the writes that raised it), but not lower than the top entry; the max deleted entry ID must not be
+ * higher than the last ID. The entries-added counter stays. */
+static void mvccxaddLastId(client *c) {
+    streamID last, maxdel, top = {0, 0};
+    if (streamParseStrictIDOrReply(c, c->argv[5], &last, 0, NULL) != C_OK) return;
+    if (streamParseStrictIDOrReply(c, c->argv[6], &maxdel, 0, NULL) != C_OK) return;
+    robj *o = lookupKeyWrite(c->db, c->argv[1]);
+    if (checkType(c, o, OBJ_STREAM)) return;
+    if (o && ((stream *)objectGetVal(o))->length) streamLastValidID(objectGetVal(o), &top);
+    if (streamCompareID(&maxdel, &last) > 0 || streamCompareID(&last, &top) < 0) {
+        addReplyError(c, "The last ID of MVCCXADD LASTID is lower than the top entry or the max deleted entry ID");
+        return;
+    }
+    if (o == NULL) {
+        o = createStreamObject();
+        dbAdd(c->db, c->argv[1], &o);
+    }
+    stream *s = objectGetVal(o);
+    s->last_id = last;
+    s->max_deleted_entry_id = maxdel;
+    signalModifiedKey(c, c->db, c->argv[1]);
+    server.dirty++;
+    addReply(c, shared.ok);
+}
+
 /* MVCCXADD <key> <id> <n> <field> <value> ... [<id> <n> <field> <value> ...]
  * Add or replace stream entries at their place by ID (multi-master, streamInsertItem()). Only the AOF load, an atomic
  * slot migration, the primary link and the replay path run it. MVCCXADD <key> 0-0 0 only makes an empty stream if the
- * key does not exist (streamMMPropagateCreate()). */
+ * key does not exist (streamMMPropagateCreate()). MVCCXADD <key> 0-0 0 LASTID sets the last ID (mvccxaddLastId()). */
 void mvccxaddCommand(client *c) {
     if (!(c->id == CLIENT_ID_AOF || server.rreplay_exec_depth > 0 || c->flag.primary ||
           (c->slot_migration_job && isImportSlotMigrationJob(c->slot_migration_job)))) {
         addReplyError(c, "MVCCXADD is only for the AOF load, an atomic slot migration and the primary link of a multi-master node");
+        return;
+    }
+    if (streamIsMvccLastId(c->argv, c->argc)) {
+        mvccxaddLastId(c);
         return;
     }
     if (streamIsMvccCreate(c->argv, c->argc)) {

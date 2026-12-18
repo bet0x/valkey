@@ -1222,6 +1222,82 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         mmq_converge $X $Y q:xs3 {{100 XADD KEY 1-1 f a} {300 DEL KEY}} {{200 XSETID KEY 50-0} {400 XADD KEY 2-1 f b}}
         assert_equal 2-1 [dict get [$X xinfo stream q:xs3:0] last-generated-id]
     }
+
+    # The last ID of a stream is the last ID of the clock order of the writes, in each order of the frames: after an
+    # old DEL it is the highest ID of the writes that are newer than the DEL (the last-ID register), and an XADD that is
+    # older than a newer XDEL of its entry still made the stream and moved its last ID up.
+    test {MM streams: the last ID and the key of a stream are the result of the clock order in each order} {
+        proc mmq_last {r key} {
+            if {[$r exists $key] == 0} {return none}
+            list [$r xlen $key] [dict get [$r xinfo stream $key] last-generated-id]
+        }
+        mmq_converge $X $Y q:sl1 {{100 XADD KEY 10-1 f a}} {{200 DEL KEY} {300 XADD KEY 5-1 f b}}
+        assert_equal {1 5-1} [mmq_last $X q:sl1:0]
+        mmq_converge $X $Y q:sl2 {{100 XADD KEY 80-1 f a}} {{200 DEL KEY} {300 MULTI 2 9 300 4 MVCCXADD KEY 0-0 0 9 300 3 XSETID KEY 50-0}}
+        assert_equal {0 50-0} [mmq_last $X q:sl2:0]
+        mmq_converge $X $Y q:sl3 {{100 XADD KEY 1-1 f a}} {{300 XADD KEY 9-1 f b} {400 XDEL KEY 9-1}}
+        assert_equal {1 9-1} [mmq_last $X q:sl3:0]
+        mmq_converge $X $Y q:sl4 {} {{300 XADD KEY 9-1 f b} {400 XDEL KEY 9-1}}
+        assert_equal {0 9-1} [mmq_last $X q:sl4:0]
+        mmq_converge $X $Y q:sl5 {{100 XADD KEY 1-1 f a}} {{200 DEL KEY} {300 XADD KEY 9-1 f b} {400 XDEL KEY 9-1}}
+        assert_equal {0 9-1} [mmq_last $X q:sl5:0]
+        mmq_converge $X $Y q:sl6 {{100 XADD KEY 10-1 f a}} {{200 DEL KEY} {300 XADD KEY 5-1 f b} {250 XDEL KEY 10-1}}
+        assert_equal {1 5-1} [mmq_last $X q:sl6:0]
+        mmq_converge $X $Y q:sl7 {{100 XADD KEY 10-1 f a}} {{300 XADD KEY 5-1 f b} {250 XADD KEY 7-1 f c} {200 DEL KEY}}
+        assert_equal {2 7-1} [mmq_last $X q:sl7:0]
+        mmq_converge $X $Y q:sl8 {{100 XADD KEY 10-1 f a} {250 XADD KEY 7-1 f c}} {{300 XADD KEY 5-1 f b} {260 DEL KEY}}
+        assert_equal {1 5-1} [mmq_last $X q:sl8:0]
+        mmq_converge $X $Y q:sl9 {} {{300 XADD KEY 9-1 f b} {400 XDEL KEY 9-1} {350 DEL KEY}}
+        assert_equal none [mmq_last $X q:sl9:0]
+        mmq_converge $X $Y q:sl10 {{100 XADD KEY 10-1 f a}} {{200 DEL KEY} {300 MVCCXADD KEY 0-0 0}}
+        assert_equal {0 0-0} [mmq_last $X q:sl10:0]
+        mmq_converge $X $Y q:sl11 {{100 XADD KEY 1-1 f a}} {{300 XADD KEY 9-1 f b} {300 XADD KEY 9-1 f c} {400 XDEL KEY 9-1}}
+        assert_equal {1 9-1} [mmq_last $X q:sl11:0]
+    }
+
+    # An XADD that is older than a newer write of its entry changes the last ID or the register: an applied frame. An
+    # XADD that changes nothing (a newer write has the same or a higher ID) is a stale frame.
+    test {MM streams: an old XADD that moves the last ID up is an applied frame, else a stale frame} {
+        set px [valkey_client -1]
+        set py [valkey_client 0]
+        foreach p [list $px $py] {
+            $p select 9
+            assert_equal OK [$p replconf capa rreplay-peer]
+        }
+        set j 120
+        foreach {frame stale} [list {400 XDEL q:sls 9-1} 0 {300 XADD q:sls 9-1 f a} 0 {200 XADD q:sls 9-1 f b} 1 \
+                                    {500 XADD q:sls2 9-1 f a} 0 {300 XADD q:sls2 9-1 f b} 1 {310 XADD q:sls2 8-1 f b} 0] {
+            set origin [format %040d [incr j]]
+            set rid [incr ::mmq_rid]
+            foreach n [list $X $Y] p [list $px $py] {
+                set before [status $n rreplay_stale_relayed]
+                $p rreplay $origin 9 $rid [lindex $frame 0] {*}[lrange $frame 1 end]
+                if {[status $n rreplay_stale_relayed] != $before + $stale} {fail "frame $frame: stale count [status $n rreplay_stale_relayed], before $before"}
+            }
+        }
+        $px close
+        $py close
+        assert_equal {0 9-1} [mmq_last $X q:sls]
+        assert_equal {2 9-1} [mmq_last $X q:sls2]
+        assert_equal [status $X mm_digest] [status $Y mm_digest]
+    }
+
+    # The last ID is in the content term of a stream: two nodes with the same entries and another last ID have another
+    # mm_digest. Without multi-master a client can make it lower (as upstream).
+    test {MM streams: the last ID is in mm_digest} {
+        mmq_converge $X $Y q:sld {} {{100 XADD KEY 5-1 f a} {200 MULTI 2 9 200 4 MVCCXADD KEY 0-0 0 9 200 3 XSETID KEY 9-0}}
+        assert_equal [status $X mm_digest] [status $Y mm_digest]
+        $X config set multi-master no
+        assert_equal OK [$X xsetid q:sld:0 6-0]
+        $X config set multi-master yes
+        assert {[status $X mm_digest] ne [status $Y mm_digest]}
+        assert_equal OK [$X debug mm-digest-check]
+        $X config set multi-master no
+        assert_equal OK [$X xsetid q:sld:0 9-0]
+        $X config set multi-master yes
+        assert_equal [status $X mm_digest] [status $Y mm_digest]
+        assert_equal OK [$X debug mm-digest-check]
+    }
 }
 }
 
@@ -1267,8 +1343,9 @@ start_server {overrides {save {}}} {
         assert_equal 0 [status $N rreplay_stale_relayed]
     }
 
-    # The rules of multi-master for RESTORE and for an old DEL of a string do not apply without multi-master.
-    test {Active replica without multi-master: RESTORE without REPLACE and an old DEL of a string work as before} {
+    # The rules of multi-master for RESTORE, for an old DEL of a string and for the last ID of a stream do not apply
+    # without multi-master.
+    test {Active replica without multi-master: RESTORE without REPLACE, an old DEL of a string and of a stream work as before} {
         set p [valkey_client -1]
         $p select 9
         assert_equal OK [$p replconf capa rreplay-peer]
@@ -1285,8 +1362,29 @@ start_server {overrides {save {}}} {
         $p rreplay $origin 9 5 [expr {$ts + 3000}] SET q:ar4 c KEEPTTL
         $p rreplay $origin 9 6 [expr {$ts + 2000}] DEL q:ar4
         $p rreplay $origin 9 7 [expr {$ts + 2500}] RESTORE q:ar4 0 $dump REPLACE
-        $p close
+        $p rreplay $origin 9 8 [expr {$ts + 3000}] MVCCXADD q:ar5 0-0 0
+        $p rreplay $origin 9 9 [expr {$ts + 1000}] XADD q:ar5 10-1 f a
+        $p rreplay $origin 9 10 [expr {$ts + 1500}] XADD q:ar5 5-1 f b
+        $p rreplay $origin 9 11 [expr {$ts + 2000}] DEL q:ar5
+        $p rreplay $origin 9 12 [expr {$ts + 1000}] XADD q:ar6 1-1 f a
+        $p rreplay $origin 9 13 [expr {$ts + 2000}] XDEL q:ar6 9-1
+        $p rreplay $origin 9 14 [expr {$ts + 1500}] XADD q:ar6 9-1 f b
+        $p rreplay $origin 9 15 [expr {$ts + 1000}] XADD q:ar7 1-1 f a
+        $p rreplay $origin 9 16 [expr {$ts + 2000}] XSETID q:ar7 20-0
+        assert_equal [list {1-1} 1-1] [list [lmap e [$N xrange q:ar6 - +] {lindex $e 0}] [dict get [$N xinfo stream q:ar6] last-generated-id]]
         assert_equal [list c $far] [list [$N get q:ar4] [$N pexpiretime q:ar4]]
+        assert_equal 0 [status $N mm_stream_last_ids]
+        assert_equal 10-1 [dict get [$N xinfo stream q:ar5] last-generated-id]
+        assert_equal 20-0 [dict get [$N xinfo stream q:ar7] last-generated-id]
+        # A last-ID register that the node made with multi-master on does not keep a stream after multi-master is off.
+        $N config set multi-master yes
+        $p rreplay $origin 9 17 [expr {$ts + 2500}] XADD q:ar8 9-1 f a
+        $p rreplay $origin 9 18 [expr {$ts + 3000}] XDEL q:ar8 9-1
+        $N config set multi-master no
+        assert_equal 1 [status $N mm_stream_last_ids]
+        $p rreplay $origin 9 19 [expr {$ts + 2000}] DEL q:ar8
+        $p close
+        assert_equal 0 [$N exists q:ar8]
         $N incr q:arsentinel
         wait_for_condition 100 100 {
             [$R get q:arsentinel] eq [$N get q:arsentinel]
@@ -1296,6 +1394,11 @@ start_server {overrides {save {}}} {
         foreach k {q:ar3 q:ar4} {
             assert_equal [list [$N get $k] [$N pexpiretime $k]] [list [$R get $k] [$R pexpiretime $k]]
         }
+        foreach k {q:ar5 q:ar6 q:ar7} {
+            assert_equal [list [$N xrange $k - +] [dict get [$N xinfo stream $k] last-generated-id]] \
+                         [list [$R xrange $k - +] [dict get [$R xinfo stream $k] last-generated-id]]
+        }
+        assert_equal 0 [$R exists q:ar8]
         assert_equal {0 0} [list [status $N mm_rules] [status $R mm_rules]]
     }
 }
@@ -1330,7 +1433,9 @@ start_server {overrides {save {}}} {
 
     # Send the frames of one case to N, for keys with the suffix sfx: an old DEL of a string with a newer value and an
     # older TTL (key d), an old RESTORE with a newer TTL part (key t), a RESTORE without REPLACE of an existing key (key
-    # r). Return the state of these keys on N, R and R2 when the replicas have the frames.
+    # r), an XADD that is older than a newer XDEL of its entry (stream x), an old DEL of a stream with a newer entry
+    # below the last ID (stream y), and an old DEL of a stream with a newer XSETID (stream z). Return the state of these
+    # keys on N, R and R2 when the replicas have the frames.
     proc mmr_case {N R R2 sfx} {
         set p [valkey_client -2]
         $p select 9
@@ -1340,7 +1445,10 @@ start_server {overrides {save {}}} {
         set rid 0
         foreach f [list {1000 SET d base} [list 1500 PEXPIREAT d $::mmr_far] {3000 SET d c KEEPTTL} {2000 DEL d} \
                         {1000 SET t base} {3000 SET t c KEEPTTL} [list 2000 RESTORE t $::mmr_far $::mmr_dump REPLACE ABSTTL] \
-                        {1000 SET r base} [list 2000 RESTORE r 0 $::mmr_dump]] {
+                        {1000 SET r base} [list 2000 RESTORE r 0 $::mmr_dump] \
+                        {1000 XADD x 1-1 f a} {2000 XDEL x 9-1} {1500 XADD x 9-1 f b} \
+                        {1000 XADD y 10-1 f a} {3000 XADD y 5-1 f b} {2000 DEL y} \
+                        {1000 XADD z 10-1 f a} {3000 XSETID z 20-0} {2000 DEL z}] {
             catch {$p rreplay $origin 9 [incr rid] [expr {$ts + [lindex $f 0]}] [lindex $f 1] mmr:[lindex $f 2]:$sfx {*}[lrange $f 3 end]}
         }
         $p close
@@ -1352,20 +1460,22 @@ start_server {overrides {save {}}} {
         }
         set out {}
         foreach n [list $N $R $R2] {
-            lappend out [list [$n get mmr:d:$sfx] [$n pexpiretime mmr:d:$sfx] [$n get mmr:t:$sfx] [$n pexpiretime mmr:t:$sfx] [$n get mmr:r:$sfx]]
+            lappend out [list [$n get mmr:d:$sfx] [$n pexpiretime mmr:d:$sfx] [$n get mmr:t:$sfx] [$n pexpiretime mmr:t:$sfx] [$n get mmr:r:$sfx] \
+                             [dict get [$n xinfo stream mmr:x:$sfx] last-generated-id] [dict get [$n xinfo stream mmr:y:$sfx] last-generated-id] \
+                             [expr {[$n exists mmr:z:$sfx] ? [dict get [$n xinfo stream mmr:z:$sfx] last-generated-id] : {none}}]]
         }
         return $out
     }
 
     test {A plain replica of a multi-master node applies the frames with the multi-master rules} {
         assert_equal {1 1 1} [list [status $N mm_rules] [status $R mm_rules] [status $R2 mm_rules]]
-        set mm [list c -1 c $::mmr_far hello]
+        set mm [list c -1 c $::mmr_far hello 9-1 5-1 20-0]
         assert_equal [list $mm $mm $mm] [mmr_case $N $R $R2 a]
     }
 
     test {A plain replica follows the mode of its primary: multi-master off, then on again} {
-        set old [list c $::mmr_far c -1 base]
-        set mm [list c -1 c $::mmr_far hello]
+        set old [list c $::mmr_far c -1 base 1-1 10-1 none]
+        set mm [list c -1 c $::mmr_far hello 9-1 5-1 20-0]
         $N config set multi-master no
         wait_for_condition 100 50 {
             [status $R mm_rules] == 0 && [status $R2 mm_rules] == 0
@@ -1383,8 +1493,8 @@ start_server {overrides {save {}}} {
     }
 
     test {An active replica without multi-master applies the frames of a multi-master primary as before, and a node that is not a replica has no rules of a primary} {
-        set old [list c $::mmr_far c -1 base]
-        set mm [list c -1 c $::mmr_far hello]
+        set old [list c $::mmr_far c -1 base 1-1 10-1 none]
+        set mm [list c -1 c $::mmr_far hello 9-1 5-1 20-0]
         $R2 config set active-replica yes
         assert_equal 0 [status $R2 mm_rules]
         assert_equal [list $mm $mm $old] [mmr_case $N $R $R2 d]

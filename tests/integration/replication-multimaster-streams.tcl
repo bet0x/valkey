@@ -44,8 +44,10 @@ proc mms_feed {r frames keymap} {
     $peer close
 }
 
+# The type, the entries and the last ID of a stream key.
 proc mms_state {r key} {
-    return [list [$r type $key] [$r xrange $key - +]]
+    set last [expr {[$r type $key] eq {stream} ? [dict get [$r xinfo stream $key] last-generated-id] : {}}]
+    return [list [$r type $key] [$r xrange $key - +] $last]
 }
 
 proc mms_ids {entries} {
@@ -302,6 +304,19 @@ start_server {overrides {save {}}} {
             assert_equal 50-0 [dict get [$n xinfo stream mms:setid] last-generated-id]
         }
         assert_match {*-*} [$B xadd mms:setid * f v]
+    }
+
+    # The last ID after an old DEL is the last ID of the clock order on all nodes and in all orders (mms_state has it).
+    test {MM streams: an old DEL gives the last ID of the clock order on all nodes} {
+        set e [mms_converge lastdel {$A xadd %K% 10-1 f a} {$A del %K%; $A xadd %K% 5-1 f b} {$B xsetid %K% 20-0}]
+        assert_equal {5-1} [mms_ids $e]
+        foreach n [list $A $B] {assert_equal 20-0 [dict get [$n xinfo stream mms:lastdel] last-generated-id]}
+        set e [mms_converge lastdel2 {$A xadd %K% 10-1 f a} {$A del %K%} {$B xadd %K% 30-1 f x; $B xdel %K% 30-1}]
+        assert_equal {} $e
+        foreach n [list $A $B] {assert_equal [list 0 30-1] [list [$n xlen mms:lastdel2] [dict get [$n xinfo stream mms:lastdel2] last-generated-id]]}
+        set e [mms_converge lastdel3 {$A xadd %K% 10-1 f a} {$A del %K%} {set ::mms_auto [$B xadd %K% * f b]; $B xdel %K% $::mms_auto}]
+        assert_equal {} $e
+        foreach n [list $A $B] {assert_equal [list 0 $::mms_auto] [list [$n xlen mms:lastdel3] [dict get [$n xinfo stream mms:lastdel3] last-generated-id]]}
     }
 
     test {MM streams: XSETID goes out with the element 0-0 of the key, and a client cannot make the last ID lower} {
@@ -592,6 +607,89 @@ start_server {overrides {save {}}} {
         assert_equal {1-1 2-1 3-1} [mms_ids [$B xrange mms:merge - +]]
     }
 
+    # A full sync with merge gives the last ID of the clock order of the writes of both nodes: the last-ID registers of
+    # the sides and the last ID of the side with the newest write of the full key (mms:ml3: a RESTORE on A of an empty
+    # stream with last ID 30-0 is newer than the stream of B, and no write is in a register; mms:ml4: the same on B).
+    # Each node merges the RDB of the other node, in any order: each merge has one key where the local side gives the
+    # last ID and one key where the peer side gives it.
+    test {MM streams: a full sync with merge gives the last ID of the clock order} {
+        $A xadd mms:mlsrc 10-1 f a
+        $A xdel mms:mlsrc 10-1
+        $A xsetid mms:mlsrc 30-0
+        set dump [$A dump mms:mlsrc]
+        $A xadd mms:ml 10-1 f a
+        $A xadd mms:ml2 10-1 f a
+        wait_for_condition 100 50 {
+            [$B exists mms:ml] && [$B exists mms:ml2] && [$R exists mms:ml2]
+        } else {
+            fail "the streams did not reach B"
+        }
+        $A replicaof remove $B_host $B_port
+        $B replicaof remove $A_host $A_port
+        $B del mms:ml
+        $B xadd mms:ml 5-1 f b
+        $B del mms:ml2
+        after 2
+        $A xsetid mms:ml2 20-0
+        after 2
+        $B xadd mms:ml2 5-1 f b
+        $B xadd mms:ml3 5-1 f b
+        $A xadd mms:ml4 5-1 f b
+        after 2
+        $A restore mms:ml3 0 $dump
+        $B restore mms:ml4 0 $dump
+        $A replicaof add $B_host $B_port
+        $B replicaof add $A_host $A_port
+        wait_for_condition 200 50 {
+            [status $A master_link_status] eq {up} && [status $B master_link_status] eq {up} &&
+            [dict get [$A xinfo stream mms:ml] last-generated-id] eq {5-1} && [$A xlen mms:ml2] == 1
+        } else {
+            fail "merge: A [$A xrange mms:ml - +] B [$B xrange mms:ml - +]"
+        }
+        wait_for_digest_match [list $A $B $R]
+        foreach n [list $A $B $R] {
+            assert_equal [list {5-1} 5-1] [list [mms_ids [$n xrange mms:ml - +]] [dict get [$n xinfo stream mms:ml] last-generated-id]]
+            assert_equal [list {5-1} 20-0] [list [mms_ids [$n xrange mms:ml2 - +]] [dict get [$n xinfo stream mms:ml2] last-generated-id]]
+            assert_equal [list 0 30-0] [list [$n xlen mms:ml3] [dict get [$n xinfo stream mms:ml3] last-generated-id]]
+            assert_equal [list 0 30-0] [list [$n xlen mms:ml4] [dict get [$n xinfo stream mms:ml4] last-generated-id]]
+        }
+    }
+
+    # A node without the stream takes the stream of the peer in a full sync with merge, with its last-ID register: an
+    # old DEL then gives the same last ID on all nodes.
+    test {MM streams: a full sync with merge that takes the stream of the peer takes its last-ID register} {
+        $A replicaof remove $B_host $B_port
+        $B replicaof remove $A_host $A_port
+        $B xadd mms:mt 10-1 f a
+        after 2
+        set mid [clock microseconds]
+        after 2
+        set peer [valkey_client -1]
+        $peer select 9
+        assert_equal OK [$peer replconf capa rreplay-peer]
+        $peer rreplay 9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c 9 1 [clock microseconds] xadd mms:mt 5-1 f b
+        assert_equal {5-1 10-1} [mms_ids [$B xrange mms:mt - +]]
+        $A replicaof add $B_host $B_port
+        $B replicaof add $A_host $A_port
+        wait_for_condition 200 50 {
+            [$A xlen mms:mt] == 2 && [status $A master_link_status] eq {up} && [status $B master_link_status] eq {up}
+        } else {
+            fail "the merge did not end"
+        }
+        wait_for_digest_match [list $A $B $R]
+        $peer rreplay 9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c 9 2 $mid del mms:mt
+        $peer close
+        wait_for_condition 50 50 {
+            [$A xlen mms:mt] == 1 && [$B xlen mms:mt] == 1 && [$R xlen mms:mt] == 1
+        } else {
+            fail "the old DEL did not get to the nodes"
+        }
+        wait_for_digest_match [list $A $B $R]
+        foreach n [list $A $B $R] {
+            assert_equal [list {5-1} 5-1] [list [mms_ids [$n xrange mms:mt - +]] [dict get [$n xinfo stream mms:mt] last-generated-id]]
+        }
+    }
+
     test {MM streams: a full sync with merge does not take the consumer group clocks of the peer} {
         $A replicaof remove $B_host $B_port
         $B replicaof remove $A_host $A_port
@@ -626,4 +724,76 @@ start_server {overrides {save {}}} {
     }
 }
 }
+}
+
+# The last-ID register of a stream stays after a restart from the RDB and after an AOF load, and the GC removes its
+# writes that are older than the cutoff (mm_stream_last_ids).
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no mvcc-tombstone-max-age 0}} {
+    set r [srv 0 client]
+    $r select 9
+    set ::mms_rid 0
+
+    proc mms_peer_frames {r frames} {
+        set peer [valkey_client]
+        $peer select 9
+        assert_equal OK [$peer replconf capa rreplay-peer]
+        foreach f $frames {
+            $peer rreplay [format %040d [incr ::mms_rid]] 9 1 {*}$f
+        }
+        $peer close
+    }
+
+    test {MM streams: the last-ID register stays after a restart from the RDB and after an AOF load} {
+        set t [expr {[clock microseconds] - 60000000}]
+        set before [status $r mm_stream_last_ids]
+        mms_peer_frames $r [list [list $t XADD mms:rg 10-1 f a] [list [expr {$t + 300}] XADD mms:rg 5-1 f b] \
+                                 [list $t XADD mms:rg2 10-1 f a] [list [expr {$t + 300}] XADD mms:rg2 5-1 f b]]
+        assert_equal [expr {$before + 4}] [status $r mm_stream_last_ids]
+        $r debug reload
+        assert_equal [expr {$before + 4}] [status $r mm_stream_last_ids]
+        mms_peer_frames $r [list [list [expr {$t + 200}] DEL mms:rg]]
+        assert_equal [list {5-1} 5-1] [list [mms_ids [$r xrange mms:rg - +]] [dict get [$r xinfo stream mms:rg] last-generated-id]]
+        $r config set appendonly yes
+        waitForBgrewriteaof $r
+        mms_peer_frames $r [list [list [expr {$t + 400}] XADD mms:rg3 10-1 f a] [list [expr {$t + 500}] XADD mms:rg3 5-1 f b]]
+        $r debug loadaof
+        mms_peer_frames $r [list [list [expr {$t + 200}] DEL mms:rg2] [list [expr {$t + 450}] DEL mms:rg3]]
+        foreach k {mms:rg2 mms:rg3} {
+            assert_equal [list {5-1} 5-1] [list [mms_ids [$r xrange $k - +]] [dict get [$r xinfo stream $k] last-generated-id]]
+        }
+        assert_equal OK [$r debug mm-digest-check]
+        $r config set appendonly no
+    }
+
+    test {MM streams: the GC removes the writes of the last-ID register that are older than the cutoff} {
+        assert_morethan [status $r mm_stream_last_ids] 0
+        set now [clock microseconds]
+        mms_peer_frames $r [list [list $now XDEL mms:rg 9-9] [list $now XDEL mms:rg2 9-9] [list $now XDEL mms:rg3 9-9]]
+        set entries [status $r mvcc_key_elems_entries]
+        $r config set mvcc-tombstone-max-age 30
+        wait_for_condition 100 100 {
+            [status $r mm_stream_last_ids] == 0
+        } else {
+            fail "the GC did not remove the last-ID register: [status $r mm_stream_last_ids]"
+        }
+        assert_equal $entries [status $r mvcc_key_elems_entries]
+        $r config set mvcc-tombstone-max-age 0
+        assert_equal 5-1 [dict get [$r xinfo stream mms:rg] last-generated-id]
+    }
+
+    # MVCCXADD <key> 0-0 0 LASTID <last-id> <max-deleted-id> (the internal write of the last ID of an old DEL, a stale
+    # XADD and a merge) sets the last ID, also lower, but not below the top entry, and not below the max deleted ID.
+    test {MM streams: MVCCXADD LASTID sets the last ID and makes the stream, but not below the top entry} {
+        set t [clock microseconds]
+        mms_peer_frames $r [list [list $t XADD mms:li 5-1 f a] [list [expr {$t + 1}] MVCCXADD mms:li 0-0 0 LASTID 9-0 3-0]]
+        set info [$r xinfo stream mms:li]
+        assert_equal {9-0 3-0} [list [dict get $info last-generated-id] [dict get $info max-deleted-entry-id]]
+        mms_peer_frames $r [list [list [expr {$t + 2}] MVCCXADD mms:li 0-0 0 LASTID 4-0 0-0] [list [expr {$t + 3}] MVCCXADD mms:li 0-0 0 LASTID 6-0 7-0]]
+        assert_equal 9-0 [dict get [$r xinfo stream mms:li] last-generated-id]
+        mms_peer_frames $r [list [list [expr {$t + 4}] MVCCXADD mms:li 0-0 0 LASTID 5-1 0-0]]
+        assert_equal 5-1 [dict get [$r xinfo stream mms:li] last-generated-id]
+        mms_peer_frames $r [list [list $t MVCCXADD mms:lin 0-0 0 LASTID 2-0 0-0]]
+        assert_equal [list 0 2-0] [list [$r xlen mms:lin] [dict get [$r xinfo stream mms:lin] last-generated-id]]
+        assert_equal OK [$r debug mm-digest-check]
+    }
 }
