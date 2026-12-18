@@ -6899,11 +6899,21 @@ static sds genMultiMasterInfoString(sds info) {
                         "mm_flow_hold_ms:%llu\r\n"
                         "mm_flow_postponed:%llu\r\n"
                         "mm_flow_requests:%llu\r\n"
-                        "mm_flow_stalls:%llu\r\n",
+                        "mm_flow_stalls:%llu\r\n"
+                        "mm_flow_max_lag:%d\r\n"
+                        "mm_flow_link_lag_ms:%lld\r\n"
+                        "mm_flow_lag_reason:%s\r\n"
+                        "mm_flow_time_lags:%llu\r\n"
+                        "mm_flow_size_lags:%llu\r\n"
+                        "mm_flow_releases:%llu\r\n"
+                        "mm_flow_hold_origins:%d\r\n",
                         server.mm_flow_control, server.mm_flow_holding, server.mm_flow_local,
                         server.mm_flow_local ? server.mm_flow_reason : "", server.mm_flow_holds,
                         server.mm_flow_hold_ms + (server.mm_flow_holding ? (unsigned long long)(getMonotonicUs() / 1000 - server.mm_flow_hold_start) : 0),
-                        server.mm_flow_postponed, server.mm_flow_received, server.mm_flow_stalls);
+                        server.mm_flow_postponed, server.mm_flow_received, server.mm_flow_stalls, server.mm_flow_max_lag,
+                        server.mm_flow_link_lag_ms, server.mm_flow_local ? (server.mm_flow_reason_time ? "time" : "size") : "",
+                        server.mm_flow_time_lags, server.mm_flow_size_lags, server.mm_flow_releases,
+                        server.mm_flow_hold_origins);
     info = replicationMMOriginProgressInfo(info);
     info = replicationMMMeshInfo(info);
     info = mmListInfo(info);
@@ -6943,6 +6953,7 @@ static sds genMultiMasterInfoString(sds info) {
             const char *peer_origin = "-";
             int mm_clock_unsupported = 0;
             int mm_hold_unsupported = 0;
+            long long replay_lag_ms = 0;
             int mm_digest_unsupported = 0;
             int mm_links_unsupported = 0;
             int mm_boot_unsupported = 0;
@@ -6980,6 +6991,7 @@ static sds genMultiMasterInfoString(sds info) {
                     mm_boot_unsupported = runtime->mm_boot_unsupported;
                     mm_cover_unsupported = runtime->mm_cover_unsupported;
                     mm_hold_unsupported = runtime->mm_hold_unsupported;
+                    replay_lag_ms = runtime->mm_flow.lag_ms;
                     if (!replicationMMWallclockOf(runtime, &clock_offset, &clock_rtt)) clock_rtt = -1;
                     mm_clock_sent = runtime->mm_clock_sent;
                     repair_pending = runtime->repair_pending;
@@ -7009,7 +7021,7 @@ static sds genMultiMasterInfoString(sds info) {
                 }
             }
             info = sdscatprintf(info,
-                                "master_%lu:host=%s,port=%d,state=%s,active=%d,offset=%lld,last_io_seconds_ago=%d,replay_last_sent=%llu,replay_last_acked=%llu,replay_backlog=%llu,replay_tx_frames=%llu,replay_rx_frames=%llu,replay_ack_frames=%llu,replay_pending_frames=%llu,replay_pending_dropped=%llu,replay_fullsync_requests=%llu,replay_fullsync_required=%d,replicates_from_us=%d,links_to_us=%d,origin=%s,mm_clock_sent=%llu,mm_clock_unsupported=%d,mm_digest_unsupported=%d,mm_links_unsupported=%d,mm_boot_unsupported=%d,mm_cover_unsupported=%d,repair_pending=%d,clock_offset_us=%lld,clock_rtt_us=%lld,mm_hold_unsupported=%d\r\n",
+                                "master_%lu:host=%s,port=%d,state=%s,active=%d,offset=%lld,last_io_seconds_ago=%d,replay_last_sent=%llu,replay_last_acked=%llu,replay_backlog=%llu,replay_tx_frames=%llu,replay_rx_frames=%llu,replay_ack_frames=%llu,replay_pending_frames=%llu,replay_pending_dropped=%llu,replay_fullsync_requests=%llu,replay_fullsync_required=%d,replicates_from_us=%d,links_to_us=%d,origin=%s,mm_clock_sent=%llu,mm_clock_unsupported=%d,mm_digest_unsupported=%d,mm_links_unsupported=%d,mm_boot_unsupported=%d,mm_cover_unsupported=%d,repair_pending=%d,clock_offset_us=%lld,clock_rtt_us=%lld,mm_hold_unsupported=%d,replay_lag_ms=%lld\r\n",
                                 upstream_id, host, port, upstream_state, is_current ? 1 : 0, upstream_offset,
                                 upstream_last_io,
                                 replay_last_sent_id, replay_last_acked_id, replay_backlog,
@@ -7017,7 +7029,7 @@ static sds genMultiMasterInfoString(sds info) {
                                 replay_pending_frames, replay_pending_dropped,
                                 replay_fullsync_requests, replay_fullsync_required, replicates_from_us, links_to_us,
                                 peer_origin, mm_clock_sent, mm_clock_unsupported, mm_digest_unsupported, mm_links_unsupported, mm_boot_unsupported, mm_cover_unsupported, repair_pending,
-                                clock_offset, clock_rtt, mm_hold_unsupported);
+                                clock_offset, clock_rtt, mm_hold_unsupported, replay_lag_ms);
             upstream_id++;
         }
     }

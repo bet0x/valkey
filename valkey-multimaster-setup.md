@@ -86,6 +86,8 @@ Optional settings (the values are the defaults, see `valkey.conf` "Multi-master"
 rreplay-pending-max-entries 50000
 # Hold the client writes (they wait, no error) while a link to a peer lags, also on the other nodes (see note 21).
 multi-master-flow-control yes
+# Hold the client writes also while a peer did not apply a write for this time in ms (0: no time limit, see note 21).
+multi-master-flow-max-lag 500
 # Age in seconds after which the clock of a deleted key is removed. Set it higher than the longest link outage.
 # A node without peers removes old clocks only by this age.
 mvcc-tombstone-max-age 86400
@@ -279,7 +281,12 @@ Other fields (among others):
   `mm_flow_lag` (1 while a link of this node lags), `mm_flow_lag_link` (the last link that lagged: `upstream host:port`
   or `replica ip:port`), `mm_flow_holds` (number of holds), `mm_flow_hold_ms` (total time of the holds),
   `mm_flow_postponed` (client commands that waited), `mm_flow_requests` (hold requests received from peers),
-  `mm_flow_stalls` (links that did not catch up in 2 seconds)
+  `mm_flow_stalls` (links that got no ACK in 2 seconds), `mm_flow_max_lag` (the config `multi-master-flow-max-lag`),
+  `mm_flow_link_lag_ms` (the largest apply lag of the links of this node now), `mm_flow_lag_reason` (`time` or `size`:
+  the mark that the lagging link went above; empty while no link lags), `mm_flow_time_lags` and `mm_flow_size_lags`
+  (links that went above the apply lag mark or the size mark), `mm_flow_releases` (holds that a peer ended with a
+  release before their 200 ms), `mm_flow_hold_origins` (nodes that ask this node to hold now). The `master_<n>` line of
+  an upstream has `replay_lag_ms` (the apply lag of its forward link)
 - `mm_stream_last_ids`: the writes that this node keeps to give each stream the last ID of the clock order after an
   old `DEL` (note 24); the GC removes them
 - `mm_ops_summed`: entries of the logs of partial writes that a full sync with merge applied or removed as one counter
@@ -410,18 +417,33 @@ valkey-cli -p 6379 CONFIG SET multi-master-no-forward no
 21. Flow control (`multi-master-flow-control yes`, the default). A node holds the writes of its clients while one of its
     links to a peer lags: the frames without ACK of an upstream are half of `rreplay-pending-max-entries` or more, or
     the output buffer of a peer replica is half or more of the smaller of the `client-output-buffer-limit replica` soft
-    limit (else the hard limit) and `repl-backlog-size`. The commands that can write wait (`blockPostponeClient`, the
-    clients get no error) and run when the lag goes below half of that mark; a slot import waits in the same way.
-    The node asks its peers to hold for 200 ms at a time (`REPLCONF mm-hold` on its forward links, `+MMHOLD` on the
-    links of its peer replicas), and the peers relay the request (at most 8 hops), so all writers of the mesh slow down
-    to the speed of the slowest link. Reads and the frames of the peer links do not wait. A link whose lag does not go
-    down for 2 seconds (a stopped peer) stops to hold the writes (`mm_flow_stalls`, log "does not catch up") until its
-    lag goes below half of the mark; then the old limits apply (`MMQUEUEFULL`, output buffer limits). So a client write
+    limit (else the hard limit) and `repl-backlog-size`, or the apply lag of the link is `multi-master-flow-max-lag` ms
+    or more (default 500). The apply lag is the age of the oldest frame without ACK of an upstream, or of the oldest
+    bytes of the stream that a peer replica did not acknowledge (a multi-master replica sends `REPLCONF ACK` each 10 ms
+    while it applies the stream, capability `mm-ack`), or, if that is more, the time that the peer needs for all of
+    them at the rate at which it applied the units of that link. When this node has two links to a peer (the peer is
+    its replica and its upstream), the lower apply lag of the two counts: they carry the same writes. A few writes that are slow to apply, as `ZUNIONSTORE` or
+    `SUNIONSTORE` of large keys (they go to the peers as `RESTORE` of the full value), make a large apply lag with few
+    frames, and many writes that a peer applies slower than they come make a large lag before the oldest one is old:
+    without the time mark, the writes of the other nodes became visible on the peers 8 to 20 seconds late. A lower
+    value gives a lower lag and less write throughput under such a load; on links with a long round trip, keep it well
+    above the round trip.
+    The commands that can write wait (`blockPostponeClient`, the clients get no error) and run when the link is below
+    half of each mark; a slot import waits in the same way.
+    The node asks its peers to hold for 200 ms at a time, each 50 ms (`REPLCONF mm-hold` on its forward links, `+MMHOLD`
+    on the forward links of its peers to it). A request has the origin ID of the node that lags and a sequence number:
+    the peers relay each new request once (at most 8 hops) and ignore copies and older requests, so all writers of the
+    mesh slow down to the speed of the slowest link. When the link catches up, the node sends a release (a request with
+    ttl 0): the peers end the hold for that node at once. Reads and the frames of the peer links do not wait. A link
+    that gets no ACK for 2 seconds while it has frames for the peer (a stopped peer) stops to hold the writes
+    (`mm_flow_stalls`, log "does not catch up") until it is below half of each mark; then the old limits apply
+    (`MMQUEUEFULL`, output buffer limits). A node that relays writes to the stopped peer can hold for 2 seconds more. So a client write
     gets `MMQUEUEFULL` only for a primary link that does not catch up. Without flow control, a write load higher than a
     link can send fills the output buffer of the replica link or the replay queue: the link closes, the backlog is not
     sufficient, and a full sync with merge follows. A node with an older version answers `REPLCONF mm-hold` with an
     error: the node logs it once, does not send it on that link again, and shows `mm_hold_unsupported=1` in the
-    `master_<n>` line of that upstream.
+    `master_<n>` line of that upstream. An older node ignores the origin of a request and a release: it holds for the
+    200 ms of the request. A peer replica of an older version (no capability `mm-ack`) is checked only by its size.
 22. Expires. Each node expires keys itself at the absolute TTL of the key. An expire is a delete of the key at the time
     of the TTL: the writes from before the TTL go, the writes after it stay (all types). A node that expires a key
     sends the expire to its peers (`MMEXPIRED <key> <ms>` in an RREPLAY frame), so a peer that has a later TTL (from a

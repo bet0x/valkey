@@ -483,6 +483,8 @@ typedef enum {
 #define REPLICA_CAPA_INBAND_REPL (1 << 6)       /* Supports RDB_OPCODE_UPDATE for inline replication. */
 #define REPLICA_CAPA_COMPRESSION_MASK (REPLICA_CAPA_LZ4 | REPLICA_CAPA_ZSTD)
 #define REPLICA_CAPA_RREPLAY_PEER (1 << 7) /* Internal peer link for multi-master RREPLAY forwarding. */
+#define REPLICA_CAPA_MM_ACK (1 << 8)       /* A multi-master replica: it sends REPLCONF ACK each few ms while it applies the stream. */
+#define REPLICA_CAPA_MM_HOLD_ID (1 << 9)   /* A multi-master peer link: it reads the origin of +MMHOLD requests. */
 
 /* Replica capability strings */
 #define REPLICA_CAPA_SKIP_RDB_CHECKSUM_STR "skip-rdb-checksum" /* Supports skipping RDB checksum for sync requests. */
@@ -490,6 +492,8 @@ typedef enum {
 #define REPLICA_CAPA_ZSTD_STR "zstd"                           /* Accepts Zstd streaming-compressed replication payloads. */
 #define REPLICA_CAPA_INBAND_REPL_STR "inband-repl"             /* Supports RDB_OPCODE_UPDATE for inline replication. */
 #define REPLICA_CAPA_RREPLAY_PEER_STR "rreplay-peer"
+#define REPLICA_CAPA_MM_ACK_STR "mm-ack"
+#define REPLICA_CAPA_MM_HOLD_ID_STR "mm-hold-id"
 
 /* Replica requirements */
 #define REPLICA_REQ_NONE 0
@@ -1366,10 +1370,20 @@ typedef struct replicaCompressionState {
 
 /* Multi-master flow control: the state of one link of this node to a peer (replicationMMFlowCron()). */
 typedef struct mmFlowSource {
-    int state;          /* 0: below the high mark, 1: above it (the mesh holds its writes), 2: no progress (ignored) */
-    size_t min;         /* The lowest lag since the link went above the high mark. */
-    long long progress; /* The last time (ms) that the lag went below min. */
-    int peer;           /* A replica: 1 if it is a multi-master peer (set each MM_FLOW_CHECK_MS). */
+    int state;            /* 0: below the high marks, 1: above a mark (the mesh holds its writes), 2: no progress (ignored) */
+    int by_time;          /* 1 if the link went above the apply lag mark, 0 if above the size mark. */
+    long long done;       /* Units with ACK (frames, or bytes of the stream) at the last progress. */
+    long long progress;   /* The last time (ms) that a unit got its ACK, or that the link had no units. */
+    int peer;             /* A replica: 1 if it is a multi-master peer (set each MM_FLOW_CHECK_MS). */
+    long long lag_ms;     /* The apply lag of the link at the last check, in ms. */
+    int acked;            /* A replica: 1 after its first REPLCONF ACK while online (its apply lag counts after it). */
+    long long ack_us;     /* Time (us) of the last ACK. */
+    long long start_us;   /* Time (us) of the first ACK after the link had no units without ACK. */
+    long long lat_min_us; /* The lowest time (us) from the send of a unit to its ACK: the round trip of the link. */
+    long long lat_at_us;  /* Time (us) of lat_min_us. */
+    long long busy_us;    /* Time (us) in the current rate window that the peer used for units of this link. */
+    long long busy_done;  /* Units with ACK in that time. */
+    double rate;          /* Units that the peer applies in each ms, 0 if not known. */
 } mmFlowSource;
 
 typedef struct ClientReplicationData {
@@ -1796,6 +1810,7 @@ typedef struct rreplayPendingFrame {
     int sent_once;  /* 1 if the frame was sent on the current connection and is awaiting ACK. */
     int moved;      /* Cluster mode: 1 if the frame was moved from the link of a node that does not own its slot (-MMMOVED). */
     uint64_t clock; /* Cluster mode: the clock in the frame header (the lowest clock of the frame), 0 if not known. */
+    long long sent_us; /* Monotonic time (us) of the last send of the frame. */
 } rreplayPendingFrame;
 
 /* Runtime state holder for configured upstreams. */
@@ -2545,7 +2560,11 @@ struct valkeyServer {
     int mm_merging;                                              /* Depth of replicationMergeRdbMVCCState(): a merge of a peer RDB is in progress. */
     int mm_flow_control;                                         /* multi-master-flow-control: hold client writes while a link to a peer lags. */
     int mm_merge_step_delay;                                     /* Microseconds of sleep for each 1024 steps of a full sync merge (hidden, test only). */
+    int mm_flow_max_lag;                                         /* multi-master-flow-max-lag: apply lag (ms) of a link to a peer that holds client writes, 0: none. */
+    int mm_apply_delay;                                          /* Microseconds of sleep before each RREPLAY frame (hidden, test only). */
     long long mm_flow_hold_until;                                /* Monotonic time (ms) to which this node holds the writes of its clients. */
+    int mm_flow_hold_origins;                                    /* Origin nodes that ask this node to hold now. */
+    unsigned long long mm_flow_releases;                         /* Releases from peers that ended a hold. */
     int mm_flow_holding;                                         /* 1 while this node holds the writes of its clients. */
     int mm_flow_local;                                           /* 1 while a link of this node lags (it asks the mesh to hold). */
     long long mm_flow_hold_start;                                /* Start (ms) of the current hold. */
@@ -2555,6 +2574,10 @@ struct valkeyServer {
     unsigned long long mm_flow_stalls;                           /* Links that did not get less lag in the stall time: no hold for them. */
     unsigned long long mm_flow_received;                         /* Hold requests from peers. */
     char mm_flow_reason[NET_HOST_PORT_STR_LEN + 16];             /* The link that started the current local lag. */
+    int mm_flow_reason_time;                                     /* 1 if that link lags by its apply lag, 0 by its size. */
+    long long mm_flow_link_lag_ms;                               /* The highest apply lag (ms) of a link to a peer at the last check. */
+    unsigned long long mm_flow_time_lags;                        /* Links that went above the apply lag mark. */
+    unsigned long long mm_flow_size_lags;                        /* Links that went above the size mark (frames or bytes). */
     int mm_ops_tracking;                                         /* Keys have logs of partial writes (mm_ops.c). */
     char *mm_owned_keys;                                         /* multi-master-owned-keys: glob patterns of owned keys. */
     char *mm_key_owner;                                          /* multi-master-key-owner: "self" or "<host>:<port>". */

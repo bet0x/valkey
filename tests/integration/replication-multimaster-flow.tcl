@@ -39,6 +39,78 @@ proc mmf_upstream_field {n port field} {
     return {}
 }
 
+# The acknowledged offset of the replica at port of node n (INFO replication), or {} if not found.
+proc mmf_replica_ack {n port} {
+    foreach line [split [$n info replication] "\r\n"] {
+        if {[regexp {^slave[0-9]+:} $line] && [string match "*,port=$port,*" $line] && [regexp {offset=([0-9]+)} $line -> v]} {
+            return $v
+        }
+    }
+    return {}
+}
+
+# A deferring client of node idx that acts as the forward link of a peer with origin ID id.
+proc mmf_peer_link {idx id {capa {}}} {
+    set link [valkey_deferring_client $idx]
+    foreach cmd [list {select 9} [list replconf capa rreplay-peer {*}$capa] [list replconf uuid $id]] {
+        $link {*}$cmd
+        assert_equal OK [$link read]
+    }
+    return $link
+}
+
+# Wait until no node of the list holds writes or has a link with a lag (the peers applied the writes of a test before).
+proc mmf_calm {nodes} {
+    wait_for_condition 200 50 {
+        [llength [lsearch -all -inline -not -exact [lmap n $nodes {expr {[mmf_info $n mm_flow_holding] + [mmf_info $n mm_flow_lag] + ([mmf_info $n mm_flow_link_lag_ms] > 50)}}] 0]] == 0
+    } else {
+        fail "the nodes do not become calm"
+    }
+}
+
+# Wait until the node processed the commands sent before on the link (it can also get +MMHOLD relays).
+proc mmf_sync {link} {
+    $link ping
+    while {[$link read] ne {PONG}} {}
+}
+
+# A replica of node idx that announces the origin ID id but not capa mm-ack (a multi-master node of an older version).
+# It reads the RDB, sends one ACK (not with ack 0) and then does not read the stream. With capa, it also sends these
+# capabilities.
+proc mmf_old_replica {idx id {capa {}} {ack 1}} {
+    set s [socket [srv $idx host] [srv $idx port]]
+    fconfigure $s -translation binary
+    puts -nonewline $s "REPLCONF uuid $id\r\n"
+    flush $s
+    assert_equal {+OK} [string trim [gets $s]]
+    foreach c $capa {
+        puts -nonewline $s "REPLCONF capa $c\r\n"
+        flush $s
+        assert_equal {+OK} [string trim [gets $s]]
+    }
+    puts -nonewline $s "SYNC\r\n"
+    flush $s
+    while 1 {
+        set count [gets $s]
+        if {[string range $count 0 0] ne {}} break
+    }
+    assert_equal {$} [string range $count 0 0]
+    set count [string range $count 1 end]
+    while {$count} {
+        set buf [read $s $count]
+        set count [expr {$count - [string length $buf]}]
+    }
+    if {$ack} { mmf_old_replica_ack $idx $s }
+    return $s
+}
+
+# The replica socket s of node idx (mmf_old_replica) sends REPLCONF ACK with the current offset of the node.
+proc mmf_old_replica_ack {idx s} {
+    set off [getInfoProperty [[srv $idx client] info replication] master_repl_offset]
+    puts -nonewline $s "*3\r\n\$8\r\nREPLCONF\r\n\$3\r\nACK\r\n\$[string length $off]\r\n$off\r\n"
+    flush $s
+}
+
 proc mmf_read_all {c n} {
     set last {}
     for {set i 0} {$i < $n} {incr i} { set last [$c read] }
@@ -69,6 +141,7 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         set holds_a [mmf_info $A mm_flow_holds]
         set requests_c [mmf_info $C mm_flow_requests]
         set postponed_c [mmf_info $C mm_flow_postponed]
+        set releases_c [mmf_info $C mm_flow_releases]
         set sleeper [mmf_sleep -1 1.5]
         after 100
         set wa [mmf_writes -2 200 {incr f:c}]
@@ -90,6 +163,7 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
             fail "the writes did not reach all nodes"
         }
         assert_morethan [mmf_info $A mm_flow_holds] $holds_a
+        assert_morethan [mmf_info $C mm_flow_releases] $releases_c
         assert_equal 0 [count_log_message -2 "Dropped"]
         assert_equal 0 [count_log_message -2 "dropped frames without ACK"]
         $A config set rreplay-pending-max-entries 50000
@@ -136,10 +210,13 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         $A config set rreplay-pending-max-entries 50000
     }
 
+    # B stops for 6 s. The links of A to B stop to hold 2 s after their last ACK; then the writes of A go on, C relays
+    # them to B, and its link to B holds the mesh for 2 s more. The writes end before B comes back.
     test {MM flow: a link that does not catch up stops to hold the writes} {
+        mmf_calm [list $A $B $C]
         $A config set rreplay-pending-max-entries 40
         set stalls [mmf_info $A mm_flow_stalls]
-        set sleeper [mmf_sleep -1 4]
+        set sleeper [mmf_sleep -1 6]
         set t0 [clock milliseconds]
         after 100
         set wa [mmf_writes -2 200 {incr f:s}]
@@ -148,11 +225,39 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
             fail "the link does not stop to hold the writes"
         }
         assert_equal 200 [mmf_read_all $wa 200]
-        assert_lessthan [expr {[clock milliseconds] - $t0}] 3800
+        assert_lessthan [expr {[clock milliseconds] - $t0}] 5200
         $sleeper read
         $sleeper close
         $A config set rreplay-pending-max-entries 50000
         wait_for_condition 300 100 {[$B get f:s] == 200 && [$C get f:s] == 200} else {fail "the nodes did not converge"}
+    }
+
+    # B stops for 5 s. A sends a few frames (below the marks), and after 1.5 s many frames: the links to B lag only
+    # then, but they got no ACK since the first frames, so they stop to hold about 0.5 s later, not 2 s later.
+    test {MM flow: a link stops to hold 2 s after its last ACK, also if it lags only since a short time} {
+        mmf_calm [list $A $B $C]
+        foreach n [list $A $B $C] {
+            $n config set multi-master-flow-max-lag 0
+            $n config set rreplay-pending-max-entries 40
+        }
+        set stalls [mmf_info $A mm_flow_stalls]
+        set sleeper [mmf_sleep -1 5]
+        after 100
+        set t0 [clock milliseconds]
+        assert_equal 10 [mmf_read_all [mmf_writes -2 10 {incr f:l}] 10]
+        after 1500
+        assert_equal 0 [mmf_info $A mm_flow_holding]
+        set wa [mmf_writes -2 200 {incr f:l}]
+        assert_equal 210 [mmf_read_all $wa 200]
+        assert_lessthan [expr {[clock milliseconds] - $t0}] 3000
+        assert_morethan [mmf_info $A mm_flow_stalls] $stalls
+        $sleeper read
+        $sleeper close
+        foreach n [list $A $B $C] {
+            $n config set multi-master-flow-max-lag 500
+            $n config set rreplay-pending-max-entries 50000
+        }
+        wait_for_condition 300 100 {[$B get f:l] == 210 && [$C get f:l] == 210} else {fail "the nodes did not converge"}
     }
 
     test {MM flow: an upstream that rejects mm-hold does not stop the link, and a new link sends it again} {
@@ -221,10 +326,132 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
             set wc [mmf_writes 0 1 {incr f:t}]
             assert_equal $i [mmf_read_all $wc 1]
             assert_lessthan [expr {[clock milliseconds] - $t0}] 300
+            assert_equal 0 [mmf_info $C mm_flow_hold_origins]
             after [expr {50 + int(rand() * 200)}]
         }
         $link close
         $C config set hz 10
+    }
+
+    test {MM flow: a release of the origin ends its hold at once, and copies, older requests and own requests do not change the hold} {
+        set o [string repeat 7a 20]
+        set l1 [mmf_peer_link 0 [string repeat 7c 20]]
+        set l2 [mmf_peer_link 0 [string repeat 7d 20]]
+        set releases [mmf_info $C mm_flow_releases]
+        $l1 replconf mm-hold 200:1 mm-hold-id $o:10
+        wait_for_condition 50 5 {[mmf_info $C mm_flow_holding] == 1} else {fail "C does not hold"}
+        assert_equal 1 [mmf_info $C mm_flow_hold_origins]
+        foreach id [list $o:9 $o:10] {
+            $l2 replconf mm-hold 0:1 mm-hold-id $id
+            mmf_sync $l2
+            assert_equal 1 [mmf_info $C mm_flow_holding]
+        }
+        $l2 replconf mm-hold 0:1
+        mmf_sync $l2
+        assert_equal 1 [mmf_info $C mm_flow_holding]
+        set t0 [clock milliseconds]
+        $l1 replconf mm-hold 200:1 mm-hold-id $o:11
+        mmf_sync $l1
+        $l2 replconf mm-hold 0:1 mm-hold-id $o:12
+        mmf_sync $l2
+        assert_equal 0 [mmf_info $C mm_flow_holding]
+        assert_lessthan [expr {[clock milliseconds] - $t0}] 150
+        assert_equal [expr {$releases + 1}] [mmf_info $C mm_flow_releases]
+        assert_equal 0 [mmf_info $C mm_flow_hold_origins]
+        foreach id [list $o:10 [mmf_info $C mm_origin_id]:99] {
+            $l1 replconf mm-hold 200:1 mm-hold-id $id
+            mmf_sync $l1
+            assert_equal 0 [mmf_info $C mm_flow_holding]
+        }
+        $l1 replconf mm-hold 200:1
+        wait_for_condition 50 5 {[mmf_info $C mm_flow_holding] == 1} else {fail "C does not hold for a request without origin"}
+        $l2 replconf mm-hold 0:1
+        mmf_sync $l2
+        assert_equal 1 [mmf_info $C mm_flow_holding]
+        $l1 replconf mm-hold 0:1
+        wait_for_condition 100 2 {[mmf_info $C mm_flow_holding] == 0} else {fail "the release without origin does not end the hold"}
+        $l1 replconf mm-hold 200:1 mm-hold-id bad:1
+        assert_error {*mm-hold-id*} {$l1 read}
+        $l1 close
+        $l2 close
+    }
+
+    test {MM flow: a node relays a request of an origin once, and the relay holds its peers} {
+        set o [string repeat 7b 20]
+        set l1 [mmf_peer_link 0 [string repeat 7c 20]]
+        set l2 [mmf_peer_link 0 [string repeat 7d 20]]
+        set l3 [mmf_peer_link 0 [string repeat 7f 20] {capa mm-hold-id}]
+        set received [mmf_info $A mm_flow_requests]
+        $l1 replconf mm-hold 200:2 mm-hold-id $o:20
+        assert_equal "MMHOLD 200:1 $o:20" [$l3 read]
+        assert_equal "MMHOLD 200:1" [$l2 read]
+        wait_for_condition 50 5 {[mmf_info $A mm_flow_holding] == 1 && [mmf_info $B mm_flow_holding] == 1} else {
+            fail "the relay does not hold A and B"
+        }
+        wait_for_condition 50 5 {[mmf_info $A mm_flow_requests] > $received} else {fail "A gets no relay"}
+        after 50
+        set received [mmf_info $A mm_flow_requests]
+        $l2 replconf mm-hold 200:2 mm-hold-id $o:20
+        mmf_sync $l2
+        after 50
+        assert_equal $received [mmf_info $A mm_flow_requests]
+        $l1 replconf mm-hold 0:2 mm-hold-id $o:21
+        assert_equal "MMHOLD 0:1 $o:21" [$l3 read]
+        wait_for_condition 40 2 {[mmf_info $A mm_flow_holding] == 0 && [mmf_info $B mm_flow_holding] == 0} else {
+            fail "the relayed release does not end the hold of A and B"
+        }
+        $l2 ping
+        assert_equal PONG [$l2 read]
+        $l1 close
+        $l2 close
+        $l3 close
+    }
+
+    test {MM flow: the apply lag of a peer replica without capa mm-ack (an older node) does not hold the writes} {
+        set id [string repeat 7e 20]
+        set link [mmf_peer_link -2 $id]
+        $link rreplay $id 9 1 [clock microseconds] SET f:old v
+        assert_equal 1 [$link read]
+        set s [mmf_old_replica -2 $id]
+        wait_for_condition 100 50 {[regexp "state=online\[^\r\n\]*uuid=$id|uuid=$id\[^\r\n\]*state=online" [$A info replication]]} else {
+            fail "the replica is not online"
+        }
+        mmf_old_replica_ack -2 $s
+        set tl [mmf_info $A mm_flow_time_lags]
+        for {set i 0} {$i < 20} {incr i} {
+            $A incr f:old:c
+            after 50
+        }
+        assert_equal $tl [mmf_info $A mm_flow_time_lags]
+        assert_equal 0 [mmf_info $A mm_flow_holding]
+        close $s
+        $link close
+    }
+
+    # A replica with capa mm-ack that does not send an ACK after the RDB (as while it loads the RDB) has no apply lag.
+    # After its first ACK while online it has one: it does not read the stream, so A holds its writes.
+    test {MM flow: a peer replica has an apply lag only after its first ACK while online} {
+        set id [string repeat 6e 20]
+        set link [mmf_peer_link -2 $id]
+        $link rreplay $id 9 1 [clock microseconds] SET f:new v
+        assert_equal 1 [$link read]
+        set s [mmf_old_replica -2 $id {mm-ack} 0]
+        wait_for_condition 100 50 {[regexp "state=online\[^\r\n\]*uuid=$id|uuid=$id\[^\r\n\]*state=online" [$A info replication]]} else {
+            fail "the replica is not online"
+        }
+        set tl [mmf_info $A mm_flow_time_lags]
+        for {set i 0} {$i < 20} {incr i} {
+            $A incr f:new:c
+            after 50
+        }
+        assert_equal $tl [mmf_info $A mm_flow_time_lags]
+        mmf_old_replica_ack -2 $s
+        wait_for_condition 100 50 {[$A incr f:new:c] > 0 && [mmf_info $A mm_flow_time_lags] > $tl} else {
+            fail "the replica has no apply lag after its first ACK"
+        }
+        close $s
+        $link close
+        wait_for_condition 100 50 {[mmf_info $A mm_flow_holding] == 0} else {fail "A still holds"}
     }
 }
 }
@@ -321,6 +548,9 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
     wait_for_condition 300 100 {[mmf_info $X active_upstream_runtime_links] == 1} else {fail "the link did not connect"}
     $X set q:ready 1
     wait_for_condition 100 100 {[$Y get q:ready] eq {1}} else {fail "no replication"}
+    wait_for_condition 100 100 {[string match "*state=online*" [$Y info replication]] && [mmf_replica_ack $Y [srv -1 port]] > 0} else {
+        fail "X is not an online replica of Y"
+    }
 
     test {MM flow: a client write on a leaf node waits while the replay queue of its primary is full, without MMQUEUEFULL} {
         $X config set rreplay-pending-max-entries 40
@@ -346,6 +576,233 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         $sleeper close
         $X config set rreplay-pending-max-entries 50000
         wait_for_condition 100 50 {[$Y get q:c] == 1 && [$Y get q:r:60] eq {v}} else {fail "the writes did not reach Y"}
+    }
+
+    test {MM flow: a peer replica that applies the stream slowly holds the writes of its primary by its apply lag} {
+        set xport [srv -1 port]
+        $Y config set multi-master-flow-max-lag 200
+        $X config set multi-master-apply-delay 50000
+        set tl [mmf_info $Y mm_flow_time_lags]
+        assert_equal 20 [mmf_read_all [mmf_writes 0 20 {incr q:s}] 20]
+        wait_for_condition 50 20 {[mmf_info $Y mm_flow_holding] == 1} else {
+            fail "Y does not hold: stalls [mmf_info $Y mm_flow_stalls] lags [mmf_info $Y mm_flow_time_lags] link lag [mmf_info $Y mm_flow_link_lag_ms] [$Y info replication]"
+        }
+        assert_match "replica *:$xport" [mmf_info $Y mm_flow_lag_link]
+        assert_equal time [mmf_info $Y mm_flow_lag_reason]
+        assert_morethan [mmf_info $Y mm_flow_time_lags] $tl
+        wait_for_condition 100 20 {[$X get q:s] == 20} else {
+            $X config set multi-master-apply-delay 0
+            fail "X did not apply the frames"
+        }
+        $X config set multi-master-apply-delay 0
+        wait_for_condition 100 5 {[mmf_info $Y mm_flow_holding] == 0} else {fail "Y holds after X applied the frames"}
+    }
+
+    test {MM flow: an upstream that applies the frames of a forward link slowly holds the writes by the apply lag} {
+        set yport [srv 0 port]
+        $X config set multi-master-flow-max-lag 200
+        $Y config set multi-master-apply-delay 50000
+        set tl [mmf_info $X mm_flow_time_lags]
+        assert_equal 20 [mmf_read_all [mmf_writes -1 20 {incr q:u}] 20]
+        wait_for_condition 50 20 {[mmf_info $X mm_flow_holding] == 1} else {
+            fail "X does not hold: stalls [mmf_info $X mm_flow_stalls] lags [mmf_info $X mm_flow_time_lags] link lag [mmf_info $X mm_flow_link_lag_ms]"
+        }
+        assert_match "upstream *:$yport" [mmf_info $X mm_flow_lag_link]
+        assert_equal time [mmf_info $X mm_flow_lag_reason]
+        assert_morethan [mmf_info $X mm_flow_time_lags] $tl
+        assert_morethan_equal [mmf_upstream_field $X $yport replay_lag_ms] 200
+        wait_for_condition 100 20 {[$Y get q:u] == 20} else {
+            $Y config set multi-master-apply-delay 0
+            fail "Y did not apply the frames"
+        }
+        $Y config set multi-master-apply-delay 0
+        wait_for_condition 100 5 {[mmf_info $X mm_flow_holding] == 0} else {fail "X holds after Y applied the frames"}
+        $X config set multi-master-flow-max-lag 500
+    }
+
+    # Y first applies slowly (20 ms for each frame, a frame each 10 ms), then fast. With a short mark (100 ms) the projection starts at an
+    # age of 12 ms, before the current rate window has 20 ms of busy time: only the rate that X forgot after the idle
+    # time keeps the short bursts from a hold. The forward link is the only link of X to Y.
+    test {MM flow: an upstream that applies fast again after an idle time is not judged by its old rate, also with a short mark} {
+        $X config set multi-master-flow-max-lag 100
+        $Y config set multi-master-apply-delay 20000
+        for {set i 0} {$i < 30} {incr i} {
+            $X incr q:h
+            after 10
+        }
+        wait_for_condition 100 20 {[$Y get q:h] == 30} else {fail "no catch up"}
+        $Y config set multi-master-apply-delay 100
+        set tl [mmf_info $X mm_flow_time_lags]
+        for {set i 0} {$i < 3} {incr i} {
+            after 1100
+            assert_equal [expr {($i + 1) * 300}] [mmf_read_all [mmf_writes -1 300 {incr q:i}] 300]
+        }
+        assert_equal $tl [mmf_info $X mm_flow_time_lags]
+        $Y config set multi-master-apply-delay 0
+        $X config set multi-master-flow-max-lag 500
+        wait_for_condition 100 50 {[$Y get q:i] == 900} else {fail "no catch up"}
+    }
+
+    # Y stops for 300 ms when a burst of X starts, then applies the burst fast. The forward link is the only link of X
+    # to Y. The time to the first ACK is not apply time of the burst: the burst does not hold the writes (mark 1000 ms,
+    # the burst is visible on Y in about 700 ms).
+    test {MM flow: an upstream that stops for a short time and then applies fast is not judged by the stop} {
+        $X config set multi-master-flow-max-lag 1000
+        $Y config set multi-master-apply-delay 100
+        set tl [mmf_info $X mm_flow_time_lags]
+        for {set i 0} {$i < 3} {incr i} {
+            after 1100
+            set sleeper [mmf_sleep 0 0.3]
+            after 5
+            assert_equal [expr {($i + 1) * 2000}] [mmf_read_all [mmf_writes -1 2000 {incr q:j}] 2000]
+            $sleeper read
+            $sleeper close
+            wait_for_condition 100 20 {[$Y get q:j] == ($i + 1) * 2000} else {fail "no catch up"}
+        }
+        assert_equal $tl [mmf_info $X mm_flow_time_lags]
+        $Y config set multi-master-apply-delay 0
+        $X config set multi-master-flow-max-lag 500
+    }
+
+    test {MM flow: a multi-master replica acknowledges the stream each few ms while it applies it} {
+        set xport [srv -1 port]
+        $Y config set multi-master-flow-max-lag 0
+        $X config set multi-master-apply-delay 20000
+        set acks {}
+        for {set i 0} {$i < 10} {incr i} {
+            $Y incr q:k
+            after 50
+            lappend acks [mmf_replica_ack $Y $xport]
+        }
+        $X config set multi-master-apply-delay 0
+        $Y config set multi-master-flow-max-lag 500
+        assert_morethan [llength [lsort -unique $acks]] 6
+    }
+
+    test {MM flow: a peer replica that comes online again is not held for the stream that it missed} {
+        set xport [srv -1 port]
+        $Y config set multi-master-flow-max-lag 200
+        set tl [mmf_info $Y mm_flow_time_lags]
+        $X client kill type master
+        for {set i 0} {$i < 20} {incr i} {
+            $Y incr q:o
+            after 25
+        }
+        wait_for_condition 100 50 {[mmf_replica_ack $Y $xport] ne {} && [$X get q:o] == 20} else {fail "X did not come back"}
+        after 100
+        assert_equal $tl [mmf_info $Y mm_flow_time_lags]
+        $Y config set multi-master-flow-max-lag 500
+    }
+}
+}
+
+# The apply lag of a link (multi-master-flow-max-lag): a few frames that a peer applies slowly hold the writes, long
+# before their count is near the size mark. multi-master-apply-delay makes each frame slow to apply on B.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    set A [srv -1 client]
+    set B [srv 0 client]
+    set bport [srv 0 port]
+    foreach n [list $A $B] { $n select 9 }
+    mmf_mesh [list [list $A [srv -1 host] [srv -1 port]] [list $B [srv 0 host] [srv 0 port]]]
+    wait_for_condition 300 100 {
+        [mmf_info $A active_upstream_runtime_links] == 1 && [mmf_info $B active_upstream_runtime_links] == 1
+    } else {
+        fail "the mesh did not connect"
+    }
+    $A set l:ready 1
+    wait_for_condition 100 100 {[$B get l:ready] eq {1}} else {fail "no replication"}
+    $A config set multi-master-flow-max-lag 200
+
+    test {MM flow: a node holds client writes when a few frames wait longer than multi-master-flow-max-lag for a peer} {
+        set tl [mmf_info $A mm_flow_time_lags]
+        set sl [mmf_info $A mm_flow_size_lags]
+        set sleeper [mmf_sleep 0 1.5]
+        after 100
+        assert_equal 5 [mmf_read_all [mmf_writes -1 5 {incr l:a}] 5]
+        wait_for_condition 50 20 {[mmf_info $A mm_flow_holding] == 1} else {fail "A does not hold"}
+        assert_equal time [mmf_info $A mm_flow_lag_reason]
+        assert_match "* *:$bport" [mmf_info $A mm_flow_lag_link]
+        assert_morethan [mmf_info $A mm_flow_time_lags] $tl
+        assert_equal $sl [mmf_info $A mm_flow_size_lags]
+        assert_morethan_equal [mmf_info $A mm_flow_link_lag_ms] 200
+        assert_morethan_equal [mmf_upstream_field $A $bport replay_lag_ms] 200
+        assert_lessthan [mmf_upstream_field $A $bport replay_pending_frames] 10
+        set postponed [mmf_info $A mm_flow_postponed]
+        set t0 [clock milliseconds]
+        set wa [mmf_writes -1 1 {incr l:a}]
+        wait_for_condition 50 20 {[mmf_info $A mm_flow_postponed] > $postponed} else {fail "the write does not wait"}
+        assert_equal 6 [mmf_read_all $wa 1]
+        assert_morethan [expr {[clock milliseconds] - $t0}] 500
+        $sleeper read
+        $sleeper close
+        wait_for_condition 100 50 {[mmf_info $A mm_flow_holding] == 0 && [$B get l:a] == 6} else {fail "no catch up"}
+        assert_equal 0 [mmf_info $A mm_flow_stalls]
+    }
+
+    test {MM flow: the time that a peer needs for the frames without ACK holds the writes before the oldest frame is old} {
+        $B config set multi-master-apply-delay 10000
+        for {set i 1} {$i <= 3} {incr i} {
+            assert_equal [expr {$i * 10}] [mmf_read_all [mmf_writes -1 10 {incr l:w}] 10]
+            wait_for_condition 200 20 {
+                [mmf_upstream_field $A $bport replay_pending_frames] == 0 && [mmf_info $A mm_flow_holding] == 0
+            } else {
+                fail "no warm up"
+            }
+        }
+        set wa [valkey_deferring_client -1]
+        $wa select 9
+        $wa read
+        set maxp 0
+        set trace {}
+        for {set i 1} {$i <= 15} {incr i} {
+            for {set j 0} {$j < 10} {incr j} { $wa incr l:p }
+            $wa flush
+            after 10
+            set p [mmf_upstream_field $A $bport replay_pending_frames]
+            if {$p > $maxp} { set maxp $p }
+            lappend trace "$p/[mmf_upstream_field $A $bport replay_lag_ms]/[mmf_info $A mm_flow_holding]"
+            for {set j 0} {$j < 10} {incr j} { set v [$wa read] }
+            assert_equal [expr {$i * 10}] $v
+        }
+        $B config set multi-master-apply-delay 0
+        $wa close
+        assert_lessthan $maxp 60 "pending/lag/holding: $trace"
+        wait_for_condition 100 50 {[$B get l:p] == 150 && [mmf_info $A mm_flow_holding] == 0} else {fail "no catch up"}
+    }
+
+    # B first applies slowly (20 ms for each frame), then fast. After an idle time A forgets the old rate: a long burst
+    # of fast frames does not hold the writes.
+    test {MM flow: a peer that applies fast again after an idle time is not judged by its old rate} {
+        $A config set multi-master-flow-max-lag 500
+        $B config set multi-master-apply-delay 20000
+        for {set i 0} {$i < 15} {incr i} { $A incr l:g }
+        wait_for_condition 100 20 {[$B get l:g] == 15} else {fail "no catch up"}
+        $B config set multi-master-apply-delay 100
+        set tl [mmf_info $A mm_flow_time_lags]
+        for {set i 0} {$i < 3} {incr i} {
+            after 1100
+            assert_equal [expr {($i + 1) * 1500}] [mmf_read_all [mmf_writes -1 1500 {incr l:f}] 1500]
+        }
+        assert_equal $tl [mmf_info $A mm_flow_time_lags]
+        $B config set multi-master-apply-delay 0
+        wait_for_condition 100 50 {[$B get l:f] == 4500} else {fail "no catch up"}
+    }
+
+    test {MM flow: with multi-master-flow-max-lag 0 the apply lag does not hold the writes} {
+        $A config set multi-master-flow-max-lag 0
+        set tl [mmf_info $A mm_flow_time_lags]
+        set sleeper [mmf_sleep 0 1]
+        after 100
+        assert_equal 5 [mmf_read_all [mmf_writes -1 5 {incr l:z}] 5]
+        after 400
+        assert_equal 0 [mmf_info $A mm_flow_holding]
+        assert_equal $tl [mmf_info $A mm_flow_time_lags]
+        assert_equal 10 [mmf_read_all [mmf_writes -1 5 {incr l:z}] 5]
+        $sleeper read
+        $sleeper close
+        $A config set multi-master-flow-max-lag 500
+        wait_for_condition 100 50 {[$B get l:z] == 10} else {fail "no catch up"}
     }
 }
 }
