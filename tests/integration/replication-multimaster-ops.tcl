@@ -2436,3 +2436,40 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         assert_equal 225 [r bitfield_ro o:limg GET u8 0]
     }
 }
+
+# The table of the logs grows with each new key. A save right after a new log iterates the table while it rehashes, and
+# the encode of each log looks it up.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    set A [srv -1 client]
+    set B [srv 0 client]
+
+    test {MM ops: SAVE and DEBUG RELOAD right after a new log of partial writes, while the table of the logs rehashes} {
+        $A replicaof add [srv 0 host] [srv 0 port]
+        $B replicaof add [srv -1 host] [srv -1 port]
+        wait_for_condition 100 100 {
+            [status $A master_link_status] eq {up} && [status $B master_link_status] eq {up}
+        } else {
+            fail "the nodes did not connect"
+        }
+        set rd [valkey_deferring_client -1]
+        $rd select 9
+        $rd read
+        for {set i 0} {$i < 300} {incr i} {
+            $rd incr o:save:$i
+            $rd save
+            assert_equal 1 [$rd read]
+            assert_equal OK [$rd read]
+        }
+        for {set i 300} {$i < 340} {incr i} {
+            $rd incr o:save:$i
+            $rd debug reload
+            assert_equal 1 [$rd read]
+            assert_equal OK [$rd read]
+        }
+        $rd close
+        wait_for_digest_match [list $A $B]
+        assert_equal 1 [$B get o:save:339]
+    }
+}
+}

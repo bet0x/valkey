@@ -2951,10 +2951,12 @@ void mmOpsDropState(const char *mvcc_key, size_t len) {
     sdsfree(mk);
 }
 
+/* Call fn for the composed key of each log. fn can look up a log (mmOpsEncodeState()): a lookup moves entries while
+ * the table rehashes, so the iterator is safe (it stops the rehash). */
 int mmOpsForEach(int (*fn)(const char *mvcc_key, size_t len, void *privdata), void *privdata) {
     if (mmo.keys == NULL) return C_OK;
     int ret = C_OK;
-    dictIterator *di = dictGetIterator(mmo.keys);
+    dictIterator *di = dictGetSafeIterator(mmo.keys);
     dictEntry *de;
     while (ret == C_OK && (de = dictNext(di)) != NULL) {
         sds mk = dictGetKey(de);

@@ -355,3 +355,58 @@ foreach preamble {yes no} {
     }
     }
 }
+
+# The function state table and the table of the active libraries grow with each library. A save right after a new
+# library iterates each table while it rehashes, and the encode looks up both tables.
+start_server [list tags {"repl external:skip"} overrides $mm_fn_overrides] {
+start_server [list overrides $mm_fn_overrides] {
+    set A [srv -1 client]
+    set B [srv 0 client]
+
+    test {MM functions: SAVE right after FUNCTION LOAD, while the function tables rehash} {
+        $A replicaof add [srv 0 host] [srv 0 port]
+        $B replicaof add [srv -1 host] [srv -1 port]
+        wait_for_condition 100 100 {
+            [status $A master_link_status] eq {up} && [status $B master_link_status] eq {up}
+        } else {
+            fail "the nodes did not connect"
+        }
+        set rd [valkey_deferring_client -1]
+        for {set i 0} {$i < 120} {incr i} {
+            $rd function load "#!lua name=sv$i\nserver.register_function('sv$i', function() return $i end)"
+            $rd save
+            assert_equal sv$i [$rd read]
+            assert_equal OK [$rd read]
+        }
+        $rd close
+        wait_for_condition 100 100 {
+            [llength [$B function list]] == 120
+        } else {
+            fail "the libraries did not replicate"
+        }
+        assert_equal 119 [$B fcall sv119 0]
+    }
+}
+}
+
+# Libraries loaded before multi-master is on have no state entry: the second pass of the encode looks up each of them
+# in the table of the active libraries while it iterates that table.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master no replica-read-only no}} {
+    test {MM functions: SAVE right after FUNCTION LOAD, with libraries from before multi-master was on} {
+        for {set i 0} {$i < 200} {incr i} {
+            r function load "#!lua name=old$i\nserver.register_function('old$i', function() return $i end)"
+        }
+        r config set multi-master yes
+        set rd [valkey_deferring_client]
+        for {set i 0} {$i < 120} {incr i} {
+            $rd function load "#!lua name=new$i\nserver.register_function('new$i', function() return $i end)"
+            $rd save
+            assert_equal new$i [$rd read]
+            assert_equal OK [$rd read]
+        }
+        $rd close
+        r debug reload
+        assert_equal 320 [llength [r function list]]
+        assert_equal 199 [r fcall old199 0]
+    }
+}

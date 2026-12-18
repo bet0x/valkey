@@ -231,3 +231,33 @@ start_server {tags {"repl external:skip"} overrides {active-replica yes multi-ma
         assert_equal 12000 [status r rreplay_range_dropped]
     }
 }
+
+# The progress table has an entry for each origin. A save right after a new origin iterates the table while it rehashes,
+# and the mm-seen AUX value looks up each origin in it.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    set A [srv -1 client]
+    set B [srv 0 client]
+
+    test {MM resync: SAVE right after a new origin, while the progress table rehashes} {
+        $A replicaof add [srv 0 host] [srv 0 port]
+        $B replicaof add [srv -1 host] [srv -1 port]
+        wait_for_condition 100 100 {
+            [status $A master_link_status] eq {up} && [status $B master_link_status] eq {up}
+        } else {
+            fail "the nodes did not connect"
+        }
+        for {set i 0} {$i < 120} {incr i} {
+            set rd [valkey_deferring_client -1]
+            $rd replconf capa rreplay-peer
+            $rd replconf uuid [format %040x [expr {$i + 4096}]]
+            $rd replconf mm-boot 1
+            $rd save
+            for {set j 0} {$j < 4} {incr j} { assert_equal OK [$rd read] }
+            $rd close
+        }
+        $A set rs:after v
+        wait_for_digest_match [list $A $B]
+    }
+}
+}

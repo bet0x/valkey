@@ -2896,7 +2896,8 @@ static void mmSeenAuxAdd(sds *aux, const char *origin, unsigned long long first,
  * sync with merge adds them to the processed ranges of the receiver (mmSeenLoad()): a copy of such a frame that comes
  * later on another link is not applied again. The ids:
  * - of this node: its frames from the boot of the process to the last replay id
- * - of an origin with a forward link to this node: up to its progress (mmOriginProgressIsCopy())
+ * - of an origin with a forward link to this node: up to its progress (mmOriginProgressIsCopy(), a lookup in the
+ *   progress table, so the iterator of the table is safe)
  * - of each origin: its processed ranges
  * NULL if there is no id. */
 sds replicationMMSeenAux(void) {
@@ -2904,7 +2905,7 @@ sds replicationMMSeenAux(void) {
     sds aux = sdsempty();
     if (server.rreplay_boot_seq && server.rreplay_seq >= server.rreplay_boot_seq)
         mmSeenAuxAdd(&aux, server.mm_origin_id, server.rreplay_boot_seq, server.rreplay_seq);
-    dictIterator *di = dictGetIterator(server.mm_origin_progress);
+    dictIterator *di = dictGetSafeIterator(server.mm_origin_progress);
     dictEntry *de;
     while ((de = dictNext(di)) != NULL) {
         sds origin = dictGetKey(de);
@@ -8862,7 +8863,8 @@ static int mmFuncIsPayload(struct serverCommand *cmd) {
 /* Encode the state: [u64 flush clock][u32 count] then count x ([u32 name length][name][u64 ts][u16 tie-break length]
  * [tie-break][u8 flags][u32 code length][code]). Flags: 1 deleted, 2 the code is in the item, 4 not active.
  * with_active_code: also the active libraries with their code (an AOF record, which must give all libraries). Else only
- * the code of the libraries that are not active (an RDB, whose function section has the active libraries). */
+ * the code of the libraries that are not active (an RDB, whose function section has the active libraries).
+ * Each pass looks up both tables, so the iterators are safe (a lookup in a table that rehashes moves entries). */
 static sds mmFuncEncode(int with_active_code) {
     sds items = sdsempty();
     uint32_t count = 0;
@@ -8871,7 +8873,7 @@ static sds mmFuncEncode(int with_active_code) {
     dict *active = functionsLibGet();
     for (int pass = 0; pass < 2; pass++) {
         if (pass == 0 && mm_func_state == NULL) continue;
-        di = dictGetIterator(pass == 0 ? mm_func_state : active);
+        di = dictGetSafeIterator(pass == 0 ? mm_func_state : active);
         while ((de = dictNext(di)) != NULL) {
             sds name = dictGetKey(de);
             mmFuncEntry *e = mmFuncGet(name);
