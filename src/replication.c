@@ -1948,6 +1948,8 @@ static void mvccMergeNoteChanges(unsigned long n);
 static int mvccGcPassed(uint64_t ts);
 static int mvccRaiseReset(int dbid, robj *keyobj, uint64_t ts);
 static void mvccExpireNoteLocalWrite(struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts);
+static void mvccExecLocal(int dbid, robj **argv, int argc);
+static robj **mvccArgv(int argc, const char *name, robj *key);
 #define RREPLAY_APPLY_ERR -1
 #define RREPLAY_APPLY_STALE 0
 #define RREPLAY_APPLY_RELAY 1
@@ -5920,6 +5922,15 @@ typedef struct mvccStreamLast {
     mvccClock clock;
 } mvccStreamLast;
 
+/* The field TTL register of a hash field: the last field TTL write (HPEXPIREAT, HPERSIST) of the field, when it is
+ * newer than the last value write of the field (its element clock). expire: the TTL that it gave (EXPIRY_NONE: no TTL).
+ * epoch: the replayed write that gave the field the TTL of the register last (mvccFieldTtlCross()). */
+typedef struct mvccFieldTtl {
+    mvccClock clock;
+    long long expire;
+    uint64_t epoch;
+} mvccFieldTtl;
+
 typedef struct mvccKeyElems {
     mvccClock key;
     mvccClock reset;
@@ -5931,6 +5942,7 @@ typedef struct mvccKeyElems {
     dict *groups;     /* Stream: the clock of XGROUP CREATE of each consumer group of this node (NULL: none). Not from peers. */
     mvccStreamLast *lasts; /* Stream: the last-ID register (mvccStreamLastAdd()), by clock up and ID down. */
     uint32_t nlasts;
+    dict *fttl; /* Hash: the field TTL registers (mvccFieldTtl) of the fields (NULL: none). */
 } mvccKeyElems;
 
 #define MVCC_EXPIRE_UNKNOWN LLONG_MIN
@@ -5973,6 +5985,7 @@ static void mvccKeyElemsDestructor(void *val) {
     mvccGroupClocksRelease(e);
     mvccStreamLastPrune(e, 0, NULL, 0);
     zfree(e->lasts);
+    if (e->fttl) dictRelease(e->fttl);
     zfree(e);
 }
 
@@ -6002,6 +6015,57 @@ static dictType mvccKeyElemsDictType = {
     .keyCompare = dictSdsKeyCompare,
     .entryDestructor = mvccKeyElemsEntryFree,
 };
+
+static void mvccFieldTtlEntryFree(void *entry) {
+    dictEntry *de = entry;
+    mvccFieldTtl *r = dictGetVal(de);
+    sdsfree(dictGetKey(de));
+    zfree(r->clock.tie_break);
+    zfree(r);
+    zfree(de);
+}
+
+static dictType mvccFieldTtlDictType = {
+    .entryGetKey = dictEntryGetKey,
+    .hashFunction = dictSdsHash,
+    .keyCompare = dictSdsKeyCompare,
+    .entryDestructor = mvccFieldTtlEntryFree,
+};
+
+static mvccFieldTtl *mvccFieldTtlFind(mvccKeyElems *e, sds name) {
+    if (e == NULL || e->fttl == NULL) return NULL;
+    dictEntry *de = dictFind(e->fttl, name);
+    return de ? dictGetVal(de) : NULL;
+}
+
+/* Set the field TTL register of field name (the caller keeps name). */
+static void mvccFieldTtlSet(mvccKeyElems *e, sds name, uint64_t ts, const char *tie_break, long long expire) {
+    if (e->fttl == NULL) e->fttl = dictCreate(&mvccFieldTtlDictType);
+    mvccFieldTtl *r = mvccFieldTtlFind(e, name);
+    if (r == NULL) {
+        r = zcalloc(sizeof(*r));
+        dictAdd(e->fttl, sdsdup(name), r);
+    }
+    mvccClockSet(&r->clock, ts, tie_break);
+    r->expire = expire;
+    r->epoch = 0;
+}
+
+/* Release the table of field TTL registers if it is empty. Not during an iteration of it. */
+static void mvccFieldTtlCompact(mvccKeyElems *e) {
+    if (e->fttl && dictSize(e->fttl) == 0) {
+        dictRelease(e->fttl);
+        e->fttl = NULL;
+    }
+}
+
+/* The TTL clock of a hash field: its field TTL register, else its element clock, else the reset clock. */
+static const mvccClock *mvccFieldTtlClock(mvccKeyElems *e, sds name) {
+    mvccFieldTtl *r = mvccFieldTtlFind(e, name);
+    if (r) return &r->clock;
+    dictEntry *de = dictFind(e->elems, name);
+    return de ? dictGetVal(de) : &e->reset;
+}
 
 /* Set the clock of XGROUP CREATE of the consumer group name of a stream (ts 0: remove it). The caller keeps name.
  * server.mm_stream_group_clocks counts the clocks of all element entries. */
@@ -6214,6 +6278,14 @@ static sds mvccElemName(struct serverCommand *cmd, robj *arg) {
     return name;
 }
 
+/* The TTL clock of hash field elem (mvccFieldTtlClock()). */
+static const mvccClock *mvccFieldTtlClockOf(mvccKeyElems *e, robj *elem) {
+    sds name = mvccObjectToSds(elem);
+    const mvccClock *c = mvccFieldTtlClock(e, name);
+    sdsfree(name);
+    return c;
+}
+
 static const mvccClock *mvccGetElemClock(mvccKeyElems *e, struct serverCommand *cmd, robj *elem) {
     sds name = mvccElemName(cmd, elem);
     dictEntry *de = dictFind(e->elems, name);
@@ -6406,6 +6478,141 @@ static int mvccCommandKeyType(struct serverCommand *cmd) {
     }
 }
 
+/* Return 1 if cmd is a field TTL write of a hash (HPEXPIREAT, HEXPIREAT, HPERSIST) that has its own clock (the field TTL
+ * register, mvccFieldTtl): with the multi-master rules. Without them it is a write of the element (spec 017). */
+static int mvccIsFieldTtlWrite(struct serverCommand *cmd) {
+    return cmd != NULL && (cmd->proc == hpexpireatCommand || cmd->proc == hexpireatCommand || cmd->proc == hpersistCommand) &&
+           replicationMMRules();
+}
+
+/* The field TTL that a field TTL write gives (unix ms, EXPIRY_NONE for HPERSIST). */
+static long long mvccFieldTtlWriteExpire(struct serverCommand *cmd, robj **argv, int argc) {
+    long long when;
+    if (cmd->proc == hpersistCommand || argc < 3 || getLongLongFromObject(argv[2], &when) != C_OK) return EXPIRY_NONE;
+    return cmd->proc == hexpireatCommand ? when * 1000 : when;
+}
+
+/* Return 1 if HSETEX keeps the TTL of its fields (KEEPTTL before FIELDS). */
+static int mvccHsetexKeepsTtl(robj **argv, int argc) {
+    for (int i = 2; i < argc; i++) {
+        if (!sdsEncodedObject(argv[i])) continue;
+        if (!strcasecmp(objectGetVal(argv[i]), "FIELDS")) return 0;
+        if (!strcasecmp(objectGetVal(argv[i]), "KEEPTTL")) return 1;
+    }
+    return 0;
+}
+
+/* Return 1 if the hash keyobj has field name, also with a TTL that is over (it can be the TTL of a field TTL register
+ * that is newer than the current write). *expiry gets the TTL of the field. */
+static int mvccHashFieldTtl(serverDb *db, robj *keyobj, sds name, long long *expiry) {
+    *expiry = EXPIRY_NONE;
+    robj *o = dbFind(db, objectGetVal(keyobj));
+    if (o == NULL || o->type != OBJ_HASH) return 0;
+    unsigned char *vstr = NULL;
+    unsigned int vlen = 0;
+    long long vll = 0;
+    server.mm_field_expire_hold++;
+    int found = hashTypeGetValue(o, name, &vstr, &vlen, &vll, expiry) == C_OK;
+    server.mm_field_expire_hold--;
+    return found;
+}
+
+/* Give hash field name the TTL expire (EXPIRY_NONE: no TTL) with HPEXPIREAT or HPERSIST: the AOF gets it. A field with
+ * a TTL that is over also gets it. */
+static void mvccExecFieldTtl(int dbid, robj *keyobj, sds name, long long expire) {
+    int persist = expire == EXPIRY_NONE;
+    robj **argv = mvccArgv(persist ? 5 : 6, persist ? "HPERSIST" : "HPEXPIREAT", keyobj);
+    int i = 2;
+    if (!persist) argv[i++] = createStringObjectFromLongLong(expire);
+    argv[i++] = createStringObject("FIELDS", 6);
+    argv[i++] = createStringObjectFromLongLong(1);
+    argv[i++] = createStringObject(name, sdslen(name));
+    server.mm_field_expire_hold++;
+    mvccExecLocal(dbid, argv, i);
+    server.mm_field_expire_hold--;
+}
+
+static uint64_t mvcc_fttl_epoch = 0;
+
+/* Give a field the TTL of its field TTL register, as in clock order at the clock of the register: a field that is
+ * there gets the TTL of the register (HPEXPIREAT or HPERSIST, the AOF gets it); a missing field stays missing. Keep in
+ * the register the current replayed write (epoch). Return 1 if the TTL changed. */
+static int mvccFieldTtlCross(int dbid, robj *keyobj, sds name, mvccFieldTtl *r) {
+    long long cur;
+    r->epoch = mvcc_fttl_epoch;
+    if (!mvccHashFieldTtl(createDatabaseIfNeeded(dbid), keyobj, name, &cur) || cur == r->expire) return 0;
+    mvccExecFieldTtl(dbid, keyobj, name, r->expire);
+    return 1;
+}
+
+/* The field TTL registers of a key that are newer than the clock (ts, tie_break), of the fields elems (all if nelems is
+ * -1), for the runs of the log of partial writes (mmoSeq in mm_ops.c). Return their number (*out: free each name and tb
+ * with sdsfree(), then the array). */
+int replicationMMFieldTtlRegs(int dbid, robj *key, uint64_t ts, const char *tie_break, sds *elems, int nelems, mmFieldTtlReg **out) {
+    *out = NULL;
+    mvccKeyElems *e = replicationMMRules() ? mvccGetKeyElems(dbid, key, 0) : NULL;
+    if (e == NULL || e->fttl == NULL) return 0;
+    int n = 0;
+    dictIterator *di = dictGetIterator(e->fttl);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        sds name = dictGetKey(de);
+        mvccFieldTtl *r = dictGetVal(de);
+        if (!mvccClockIsNewer(r->clock.ts, r->clock.tie_break, &(mvccClock){ts, (char *)tie_break})) continue;
+        int want = nelems < 0;
+        for (int i = 0; i < nelems && !want; i++) want = sdscmp(elems[i], name) == 0;
+        if (!want) continue;
+        *out = zrealloc(*out, sizeof(mmFieldTtlReg) * (n + 1));
+        (*out)[n++] = (mmFieldTtlReg){sdsdup(name), r->clock.ts, r->clock.tie_break ? sdsnew(r->clock.tie_break) : NULL};
+    }
+    dictReleaseIterator(di);
+    return n;
+}
+
+/* The runs of the log come to the clock of the field TTL register of field name: apply it (mvccFieldTtlCross()). */
+void replicationMMFieldTtlCross(int dbid, robj *key, sds name) {
+    mvccKeyElems *e = mvccGetKeyElems(dbid, key, 0);
+    mvccFieldTtl *r = mvccFieldTtlFind(e, name);
+    if (r) mvccFieldTtlCross(dbid, key, name, r);
+}
+
+/* A field TTL write stamps the field TTL register of each field, not the element clock: the TTL write does not make the
+ * older partial writes of the field old, and they keep the TTL in clock order (mvccFieldTtlCross()). */
+static void mvccStampFieldTtlWrite(mvccKeyElems *e, struct serverCommand *cmd, robj **argv, int argc, int first, uint64_t ts, const char *tie_break) {
+    long long expire = mvccFieldTtlWriteExpire(cmd, argv, argc);
+    for (int i = first; i < argc; i++) {
+        sds name = mvccObjectToSds(argv[i]);
+        mvccFieldTtl *r = mvccFieldTtlFind(e, name);
+        if (r == NULL || mvccClockIsNewer(ts, tie_break, &r->clock)) mvccFieldTtlSet(e, name, ts, tie_break, expire);
+        sdsfree(name);
+    }
+}
+
+/* Before the element clocks of a value write of hash fields: a write that is newer than the field TTL register of a
+ * field removes it (the write gave the field its TTL). HSETEX KEEPTTL does not give a TTL: the TTL clock of the field
+ * stays, as a register with the old element clock and the current TTL. An older write keeps the register, and the field
+ * gets the TTL of the register after the write (mvccFieldTtlCrossAfter()). */
+static void mvccFieldTtlNoteValueWrite(mvccKeyElems *e, struct serverCommand *cmd, robj **argv, int argc, int first, int stride, int elem_off, int dbid, uint64_t ts, const char *tie_break) {
+    int keep = cmd->proc == hsetexCommand && mvccHsetexKeepsTtl(argv, argc);
+    if (!keep && e->fttl == NULL) return;
+    serverDb *db = createDatabaseIfNeeded(dbid);
+    for (int i = first; i + elem_off < argc; i += stride) {
+        sds name = mvccObjectToSds(argv[i + elem_off]);
+        mvccFieldTtl *r = mvccFieldTtlFind(e, name);
+        if (keep && r == NULL) {
+            dictEntry *de = dictFind(e->elems, name);
+            const mvccClock *c = de ? dictGetVal(de) : &e->reset;
+            long long cur;
+            mvccHashFieldTtl(db, argv[1], name, &cur);
+            mvccFieldTtlSet(e, name, c->ts, c->tie_break, cur);
+        } else if (!keep && r && !mvccClockIsNewer(r->clock.ts, r->clock.tie_break, &(mvccClock){ts, (char *)tie_break})) {
+            dictDelete(e->fttl, name);
+        }
+        sdsfree(name);
+    }
+    mvccFieldTtlCompact(e);
+}
+
 /* Record the clock of an element write, a key TTL write or a write of the full key.
  * An element write or a TTL write never moves the key clock back. */
 static void mvccStampElemName(mvccKeyElems *e, sds name, uint64_t ts, const char *tie_break) {
@@ -6458,6 +6665,12 @@ static void mvccStampElementWrite(struct serverCommand *cmd, robj **argv, int ar
     if (elem_write || nph) {
         e->type = mvccCommandKeyType(cmd);
         if (mvccClockIsNewer(ts, tie_break, &e->value)) mvccClockSet(&e->value, ts, tie_break);
+        if (elem_write && mvccIsFieldTtlWrite(cmd)) {
+            mvccStampFieldTtlWrite(e, cmd, argv, argc, first, ts, tie_break);
+            elem_write = 0;
+        } else if (elem_write && cmd->group == COMMAND_GROUP_HASH && replicationMMRules()) {
+            mvccFieldTtlNoteValueWrite(e, cmd, argv, argc, first, stride, elem_off, dbid, ts, tie_break);
+        }
         if (elem_write)
             for (int i = first; i + elem_off < argc; i += stride) mvccStampElemName(e, mvccElemName(cmd, argv[i + elem_off]), ts, tie_break);
         for (int i = 0; i < nph; i++) mvccStampElemName(e, mvccPathHashElemName(argv[ph[i].path], argv[ph[i].field]), ts, tie_break);
@@ -6474,7 +6687,8 @@ static void mvccStampElementWrite(struct serverCommand *cmd, robj **argv, int ar
 }
 
 /* Return a payload with only the elements that are newer than their element clock and the reset clock of the key, or NULL if no element is newer.
- * A TTL write of the key is compared with the meta clock. HSETNX becomes HSET: the origin applied it, so it wins as a normal write. */
+ * A TTL write of the key is compared with the meta clock, a field TTL write with the TTL clock of each field
+ * (mvccFieldTtlClock()). HSETNX becomes HSET: the origin applied it, so it wins as a normal write. */
 /* The path hash part of mvccBuildFreshElementPayload(): PHMSET key path FIELDS 1 field value ... of the newer sets,
  * or PHDEL key path field ... of the newer deletes. */
 static robj **mvccBuildFreshPathHashPayload(struct serverCommand **cmdp, robj **argv, int argc, mvccKeyElems *e, int dbid, uint64_t ts, const char *tie_break, int *out_argc) {
@@ -6551,8 +6765,10 @@ static robj **mvccBuildFreshElementPayload(struct serverCommand **cmdp, robj **a
         incrRefCount(out[n++]);
     }
     int kept = 0;
+    int fttl = mvccIsFieldTtlWrite(cmd);
     for (int i = first; i + stride <= argc; i += stride) {
-        if (e != NULL && !mvccClockIsNewer(ts, tie_break, mvccGetElemClock(e, cmd, argv[i + elem_off]))) continue;
+        if (e != NULL && !mvccClockIsNewer(ts, tie_break, fttl ? mvccFieldTtlClockOf(e, argv[i + elem_off]) : mvccGetElemClock(e, cmd, argv[i + elem_off])))
+            continue;
         if (e != NULL && !mvccClockIsNewer(ts, tie_break, &e->reset)) continue;
         if (e == NULL && !mvccKeyIsFresh(dbid, argv[1], ts, tie_break)) continue;
         for (int j = 0; j < stride; j++) {
@@ -7280,6 +7496,19 @@ static void mvccGcKeyElemsScan(void *privdata, void *entry) {
         dictDelete(e->elems, dictGetKey(ede));
     }
     dictReleaseIterator(di);
+    if (e->fttl) {
+        di = dictGetSafeIterator(e->fttl);
+        while ((ede = dictNext(di)) != NULL) {
+            mvccFieldTtl *r = dictGetVal(ede);
+            if (r->clock.ts >= gc->cutoff) continue;
+            mvccMarkComposed(mvcc_key);
+            mvccGcMarkForReplicas(mvcc_key);
+            if (r->clock.ts > e->reset.ts) mvccClockSet(&e->reset, r->clock.ts, r->clock.tie_break);
+            dictDelete(e->fttl, dictGetKey(ede));
+        }
+        dictReleaseIterator(di);
+        mvccFieldTtlCompact(e);
+    }
     if (e->nlasts && e->lasts[0].clock.ts < gc->cutoff && mvccStreamLastPrune(e, gc->cutoff, NULL, 1)) {
         mvccMarkComposed(mvcc_key);
         mvccGcMarkForReplicas(mvcc_key);
@@ -7447,10 +7676,12 @@ static int mvccDecodeClock(const char **p, const char *end, mvccClock *c) {
  * mvcc-elems-N: [u32 keylen][mvcc key][key clock][reset clock][meta clock][u32 count] then count x ([u32 len][element][clock]),
  * then [u8 type + 1] (0: not known), [value clock], [i64 expire] (the TTL of the last TTL write, -1: none),
  * then [u32 count] count x ([u32 len][consumer group][clock]) (the clocks of XGROUP CREATE of a stream on this node),
- * then, only for a stream with a last-ID register, [u32 count] count x ([u64 ms][u64 seq][clock])
- * (mvccStreamLastAdd()).
+ * then, only for a stream with a last-ID register or a hash with field TTL registers, [u32 count] count x
+ * ([u64 ms][u64 seq][clock]) (mvccStreamLastAdd()),
+ * then, only for a hash with field TTL registers, [u32 count] count x ([u32 len][field][clock][i64 TTL])
+ * (mvccFieldTtl, the TTL -1: none).
  * An older version ignores these last fields. A value without them has no known type, the key clock as value clock,
- * the TTL of the key, no group clocks and no last-ID register.
+ * the TTL of the key, no group clocks, no last-ID register and no field TTL registers.
  * A clock is [u64 ts][u16 tie-break length][tie-break]. All numbers are big endian. */
 static sds mvccEncodeKeyElems(sds mvcc_key, mvccKeyElems *e) {
     uint32_t len_be = htonl((uint32_t)sdslen(mvcc_key));
@@ -7489,7 +7720,7 @@ static sds mvccEncodeKeyElems(sds mvcc_key, mvccKeyElems *e) {
         }
         dictReleaseIterator(ei);
     }
-    if (e->nlasts == 0) return blob;
+    if (e->nlasts == 0 && e->fttl == NULL) return blob;
     len_be = htonl(e->nlasts);
     blob = sdscatlen(blob, &len_be, sizeof(len_be));
     for (uint32_t i = 0; i < e->nlasts; i++) {
@@ -7497,8 +7728,24 @@ static sds mvccEncodeKeyElems(sds mvcc_key, mvccKeyElems *e) {
         blob = sdscatlen(blob, id_be, sizeof(id_be));
         mvccEncodeClock(&blob, &e->lasts[i].clock);
     }
+    if (e->fttl == NULL) return blob;
+    len_be = htonl((uint32_t)dictSize(e->fttl));
+    blob = sdscatlen(blob, &len_be, sizeof(len_be));
+    ei = dictGetIterator(e->fttl);
+    while ((ee = dictNext(ei)) != NULL) {
+        sds name = dictGetKey(ee);
+        mvccFieldTtl *r = dictGetVal(ee);
+        len_be = htonl((uint32_t)sdslen(name));
+        blob = sdscatlen(blob, &len_be, sizeof(len_be));
+        blob = sdscatlen(blob, name, sdslen(name));
+        mvccEncodeClock(&blob, &r->clock);
+        uint64_t ttl_be = htonu64((uint64_t)r->expire);
+        blob = sdscatlen(blob, &ttl_be, sizeof(ttl_be));
+    }
+    dictReleaseIterator(ei);
     return blob;
 }
+
 
 typedef struct mvccListAux {
     rio *rdb;
@@ -7637,6 +7884,26 @@ static int mvccDecodeGroupClocks(const char **p, const char *end, mvccKeyElems *
     return 1;
 }
 
+/* Decode the field TTL registers of an mvcc-elems-N value (mvccEncodeKeyElems()). Return 0 if they are not valid. */
+static int mvccDecodeFieldTtls(const char **p, const char *end, mvccKeyElems *e) {
+    uint32_t n_be;
+    if (!mvccDecodeBytes(p, end, &n_be, sizeof(n_be))) return 0;
+    for (uint32_t i = 0, n = ntohl(n_be); i < n; i++) {
+        uint32_t len_be;
+        if (!mvccDecodeBytes(p, end, &len_be, sizeof(len_be)) || (size_t)(end - *p) < ntohl(len_be)) return 0;
+        sds name = sdsnewlen(*p, ntohl(len_be));
+        *p += ntohl(len_be);
+        mvccClock c = {0, NULL};
+        uint64_t ttl_be;
+        int ok = mvccDecodeClock(p, end, &c) && mvccDecodeBytes(p, end, &ttl_be, sizeof(ttl_be));
+        if (ok) mvccFieldTtlSet(e, name, c.ts, c.tie_break, (long long)ntohu64(ttl_be));
+        zfree(c.tie_break);
+        sdsfree(name);
+        if (!ok) return 0;
+    }
+    return 1;
+}
+
 /* Decode one mvcc-elems-N AUX value. Return NULL if it is not valid. */
 static mvccKeyElems *mvccDecodeKeyElems(sds blob, sds *mvcc_key) {
     const char *p = blob, *end = blob + sdslen(blob);
@@ -7675,6 +7942,7 @@ static mvccKeyElems *mvccDecodeKeyElems(sds blob, sds *mvcc_key) {
             mvccClockSet(&e->value, e->key.ts, e->key.tie_break);
         if (p < end) ok = mvccDecodeGroupClocks(&p, end, e);
         if (ok && p < end) ok = mvccDecodeStreamLasts(&p, end, e);
+        if (ok && p < end) ok = mvccDecodeFieldTtls(&p, end, e);
     }
     if (!ok) {
         sdsfree(*mvcc_key);
@@ -9570,6 +9838,44 @@ static void mvccMergeStreamLast(int dbid, robj *keyobj, robj *peer, mvccKeyElems
     mvccStreamSetLastId(dbid, keyobj, &last, s ? &s->max_deleted_entry_id : &(streamID){0, 0});
 }
 
+/* The field TTL registers of a merged hash: for each field the newer register of the two sides, if it is newer than the
+ * merged element clock of the field. A field that is there gets the TTL of its register: its value is older than the
+ * register, so the field was there at the clock of the register. The partial writes of a field that are newer than the
+ * register run after it in clock order (mmOpsMergeEnd()). */
+static void mvccMergeFieldTtls(int dbid, robj *keyobj, mvccKeyElems *pe, mvccKeyElems *le) {
+    dictIterator *di;
+    dictEntry *de;
+    if (pe->fttl) {
+        di = dictGetIterator(pe->fttl);
+        while ((de = dictNext(di)) != NULL) {
+            mvccFieldTtl *pr = dictGetVal(de);
+            mvccFieldTtl *lr = mvccFieldTtlFind(le, dictGetKey(de));
+            if (lr != NULL && !mvccClockIsNewer(pr->clock.ts, pr->clock.tie_break, &lr->clock)) continue;
+            mvccFieldTtlSet(le, dictGetKey(de), pr->clock.ts, pr->clock.tie_break, pr->expire);
+        }
+        dictReleaseIterator(di);
+    }
+    if (le->fttl == NULL) return;
+    serverDb *db = createDatabaseIfNeeded(dbid);
+    di = dictGetSafeIterator(le->fttl);
+    while ((de = dictNext(di)) != NULL) {
+        replicationMMMergeYield(1);
+        sds name = dictGetKey(de);
+        mvccFieldTtl *r = dictGetVal(de);
+        dictEntry *ve = dictFind(le->elems, name);
+        if (!mvccClockIsNewer(r->clock.ts, r->clock.tie_break, ve ? dictGetVal(ve) : &le->reset)) {
+            dictDelete(le->fttl, name);
+            continue;
+        }
+        long long cur;
+        if (!mvccHashFieldTtl(db, keyobj, name, &cur) || cur == r->expire) continue;
+        mvccMergeNoteChange();
+        mvccExecFieldTtl(dbid, keyobj, name, r->expire);
+    }
+    dictReleaseIterator(di);
+    mvccFieldTtlCompact(le);
+}
+
 /* Merge a hash, set or sorted set of a peer RDB into the local key, element by element.
  * peer is the loaded object (NULL if the peer has no such key), pe the element clocks of the peer (NULL if it has none).
  * For each element, the side with the newer element clock (or reset clock, if the element has no clock) wins.
@@ -9701,6 +10007,7 @@ static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long pe
     listRewind(field_ttls, &li);
     while ((ln = listNext(&li)) != NULL) mvccExecLocal(dbid, listNodeValue(ln), 6);
     listRelease(field_ttls);
+    if (type == OBJ_HASH) mvccMergeFieldTtls(dbid, keyobj, pe, le);
 
     mvccMergeKeyMeta(db, dbid, keyobj, peer, peer_expire, local, local_expire, pe, le, peer_ts, peer_tb);
     if (type == OBJ_STREAM) mvccMergeStreamLast(dbid, keyobj, peer, pe, le, local != NULL, &local_last, &local_reset);
@@ -10855,6 +11162,10 @@ static void mvccStampCommandKeys(struct serverCommand *cmd, robj **argv, int arg
         mvccClockSet(&e->value, ts, tie_break);
         mvccClockSet(&e->reset, ts, tie_break);
         dictEmpty(e->elems, NULL);
+        if (e->fttl) {
+            dictRelease(e->fttl);
+            e->fttl = NULL;
+        }
         e->type = o ? o->type : -1;
         if (mvccClockIsNewer(ts, tie_break, &e->key)) {
             mvccSetKeyClockAndTieBreak(dbid, argv[pos], ts, tie_break);
@@ -10892,8 +11203,8 @@ static int rreplayHsetexUsesRelativeTtl(robj **argv, int argc) {
 }
 
 /* Raw read-modify-write commands are not replay-safe with command-level MVCC.
- * Incoming replay frames with these commands are rejected. Local writes are
- * canonicalized to deterministic absolute writes before wrapping in RREPLAY. */
+ * Incoming replay frames with these commands are rejected, except the field TTL writes HPEXPIREAT and HPERSIST (their
+ * canonical form). Local writes are canonicalized to deterministic absolute writes before wrapping in RREPLAY. */
 static int rreplayZaddHasIncr(robj **argv, int argc) {
     for (int i = 2; i < argc && sdsEncodedObject(argv[i]); i++) {
         sds opt = objectGetVal(argv[i]);
@@ -10945,7 +11256,10 @@ static robj **rreplayBuildSetCanonicalPayload(robj *keyobj, robj *valueobj, int 
 
 /* Convert risky local RMW writes into deterministic absolute writes before
  * wrapping them in RREPLAY, so replay stays convergent.
- * A field TTL write becomes HSETEX PXAT or HSET with the current values: the value and the TTL of a field then have one element clock. */
+ * A field TTL write becomes HPEXPIREAT or HPERSIST of the fields that have the resulting TTL, without the conditions.
+ * With the multi-master rules it has its own clock (the field TTL register, mvccFieldTtl), so it does not send the
+ * values. Without them it becomes HSETEX PXAT or HSET with the current values: the value and the TTL of a field then
+ * have one element clock. */
 static robj **rreplayBuildCanonicalRmwPayload(int dbid, struct serverCommand *cmd, robj **argv, int argc, int *out_argc, const char **reason) {
     if (out_argc) *out_argc = 0;
     if (reason) *reason = "invalid";
@@ -11044,7 +11358,8 @@ static robj **rreplayBuildCanonicalRmwPayload(int dbid, struct serverCommand *cm
             return NULL;
         }
 
-        int head = persist ? 2 : 6;
+        int ttl_only = replicationMMRules();
+        int head = persist ? (ttl_only ? 4 : 2) : (ttl_only ? 5 : 6);
         robj **payload = zmalloc(sizeof(robj *) * (head + 2 * (argc - first)));
         int n = head;
         for (int i = first; i < argc; i++) {
@@ -11054,7 +11369,7 @@ static robj **rreplayBuildCanonicalRmwPayload(int dbid, struct serverCommand *cm
             long long vll = 0, expiry = EXPIRY_NONE;
             if (hashTypeGetValue(o, objectGetVal(field), &vstr, &vlen, &vll, &expiry) == C_OK && expiry == (persist ? EXPIRY_NONE : when)) {
                 payload[n++] = field;
-                payload[n++] = vstr ? createStringObject((char *)vstr, vlen) : createStringObjectFromLongLong(vll);
+                if (!ttl_only) payload[n++] = vstr ? createStringObject((char *)vstr, vlen) : createStringObjectFromLongLong(vll);
             } else {
                 decrRefCount(field);
             }
@@ -11063,6 +11378,15 @@ static robj **rreplayBuildCanonicalRmwPayload(int dbid, struct serverCommand *cm
             zfree(payload);
             if (reason) *reason = "no hash field has the resulting TTL";
             return NULL;
+        }
+        if (ttl_only) {
+            payload[0] = persist ? createStringObject("HPERSIST", 8) : createStringObject("HPEXPIREAT", 10);
+            payload[1] = dupStringObject(argv[1]);
+            if (!persist) payload[2] = createStringObjectFromLongLong(when);
+            payload[head - 2] = createStringObject("FIELDS", 6);
+            payload[head - 1] = createStringObjectFromLongLong(n - head);
+            if (out_argc) *out_argc = n;
+            return payload;
         }
         payload[0] = persist ? createStringObject("HSET", 4) : createStringObject("HSETEX", 6);
         payload[1] = dupStringObject(argv[1]);
@@ -11118,7 +11442,8 @@ static int rreplayCommandIsSupported(struct serverCommand *cmd, robj **argv, int
         return 0;
     }
 
-    if (rreplayCommandIsRiskyRmw(cmd, argv, argc) && !rreplayCommandIsPartialStringWrite(cmd)) {
+    if (rreplayCommandIsRiskyRmw(cmd, argv, argc) && !rreplayCommandIsPartialStringWrite(cmd) && cmd->proc != hpexpireatCommand &&
+        cmd->proc != hpersistCommand) {
         if (reason) *reason = "command is temporarily blocked in replay (risky read-modify-write semantics)";
         return 0;
     }
@@ -16961,14 +17286,31 @@ typedef struct mvccExpireHold {
     int dbid;
     int n;
     robj **keys;
+    int fields;
     struct mvccExpireHold *prev;
 } mvccExpireHold;
 
+/* Return 1 if a hash key has a field TTL register that is newer than the clock (ts, tie_break). */
+static int mvccFieldTtlNewer(int dbid, robj *keyobj, uint64_t ts, const char *tie_break) {
+    mvccKeyElems *e = mvccGetKeyElems(dbid, keyobj, 0);
+    if (e == NULL || e->fttl == NULL) return 0;
+    dictIterator *di = dictGetIterator(e->fttl);
+    dictEntry *de;
+    int newer = 0;
+    while (!newer && (de = dictNext(di)) != NULL) {
+        mvccFieldTtl *r = dictGetVal(de);
+        newer = mvccClockIsNewer(r->clock.ts, r->clock.tie_break, &(mvccClock){ts, (char *)tie_break});
+    }
+    dictReleaseIterator(di);
+    return newer;
+}
+
 static mvccExpireHold *mvcc_expire_hold = NULL;
 
-/* Before a replayed write: hold the lazy expire of each written key that mvccExpireIsHeld() accepts, until
- * mvccExpireHoldEnd(). */
-static void mvccExpireHoldBegin(mvccExpireHold *h, struct serverCommand *cmd, robj **argv, int argc, int dbid) {
+/* Before a replayed write with clock (ts, tie_break): hold the lazy expire of each written key that mvccExpireIsHeld()
+ * accepts, and the expire of the hash fields if a written key has a newer field TTL register (the field has the TTL of
+ * a newer TTL write), until mvccExpireHoldEnd(). */
+static void mvccExpireHoldBegin(mvccExpireHold *h, struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break) {
     memset(h, 0, sizeof(*h));
     h->dbid = dbid;
     if (cmd == NULL || dbid < 0 || !replicationMMRules()) return;
@@ -16979,6 +17321,10 @@ static void mvccExpireHoldBegin(mvccExpireHold *h, struct serverCommand *cmd, ro
     for (int i = 0; i < numkeys; i++) {
         int pos = result.keys[i].pos;
         if (pos < 0 || pos >= argc || (result.keys[i].flags & CMD_KEY_RO) || !sdsEncodedObject(argv[pos])) continue;
+        if (!h->fields && mvccFieldTtlNewer(dbid, argv[pos], ts, tie_break)) {
+            h->fields = 1;
+            server.mm_field_expire_hold++;
+        }
         if (dbFind(db, objectGetVal(argv[pos])) == NULL || !mvccExpireIsHeld(dbid, argv[pos], getExpire(db, argv[pos]))) continue;
         h->keys = zrealloc(h->keys, sizeof(robj *) * (h->n + 1));
         h->keys[h->n++] = argv[pos];
@@ -16992,11 +17338,42 @@ static void mvccExpireHoldBegin(mvccExpireHold *h, struct serverCommand *cmd, ro
 }
 
 static void mvccExpireHoldEnd(mvccExpireHold *h) {
+    if (h->fields) server.mm_field_expire_hold--;
     if (h->n == 0) return;
     mvcc_expire_hold = h->prev;
     server.mm_expire_hold--;
     for (int i = 0; i < h->n; i++) decrRefCount(h->keys[i]);
     zfree(h->keys);
+}
+
+/* After a replayed write with clock (ts, tie_break) and the runs again of the newer partial writes: give each field of
+ * a written key the TTL of its field TTL register, if the register is newer than the write and the runs did not give it
+ * (mvccFieldTtlCross(), epoch). A field that the write did not change has this TTL already. A TTL write of the key and
+ * an element write of another type change no hash field. */
+static void mvccFieldTtlCrossAfter(struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break) {
+    if (cmd == NULL || dbid < 0 || !replicationMMRules() || mvccIsKeyMetaCommand(cmd) || mvccIsFlushCommand(cmd)) return;
+    int first, stride, elem_off, count_pos;
+    if (mvccElementWriteSpec(cmd, argv, argc, &first, &stride, &elem_off, &count_pos) && cmd->group != COMMAND_GROUP_HASH) return;
+    mvccClock w = {ts, (char *)tie_break};
+    getKeysResult result;
+    initGetKeysResult(&result);
+    int numkeys = getKeysFromCommandWithSpecs(cmd, argv, argc, GET_KEYSPEC_DEFAULT, &result);
+    for (int i = 0; i < numkeys; i++) {
+        int pos = result.keys[i].pos;
+        if (pos < 0 || pos >= argc || (result.keys[i].flags & CMD_KEY_RO)) continue;
+        mvccKeyElems *e = mvccGetKeyElems(dbid, argv[pos], 0);
+        if (e == NULL || e->fttl == NULL) continue;
+        dictIterator *di = dictGetSafeIterator(e->fttl);
+        dictEntry *de;
+        while ((de = dictNext(di)) != NULL) {
+            sds name = dictGetKey(de);
+            mvccFieldTtl *r = dictGetVal(de);
+            if (r->epoch == mvcc_fttl_epoch || !mvccClockIsNewer(r->clock.ts, r->clock.tie_break, &w)) continue;
+            mvccFieldTtlCross(dbid, argv[pos], name, r);
+        }
+        dictReleaseIterator(di);
+    }
+    getKeysFreeResult(&result);
 }
 
 /* Return 1 if a replayed write holds the lazy expire of the key (mvccExpireHoldBegin()). */
@@ -17424,12 +17801,14 @@ static int rreplayApplyPayload(client *c, struct serverCommand *payload_cmd, rob
     }
     int old_trim = dbid >= 0 && payload_argc >= 2 && mvccIsOldStreamTrim(payload_cmd, payload_argv, payload_argc);
     void *ops_saved = NULL;
+    mvcc_fttl_epoch++;
     if (mvcc_ts > 0 && mvccIsFlushCommand(payload_cmd))
         ops_saved = mmOpsSaveNewerDb(payload_cmd->proc == flushallCommand ? -1 : (int)dbid, mvcc_ts, replay_tie_break);
     else if (mvcc_ts > 0 && dbid >= 0)
         ops_saved = mmOpsSaveNewer(payload_cmd, payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break);
     int ret = rreplayApplyPayloadLWW(c, payload_cmd, payload_argv, payload_argc, dbid, mvcc_ts, replay_tie_break);
     mmOpsRestoreNewer(ops_saved);
+    if (ret == RREPLAY_APPLY_RELAY && mvcc_ts > 0) mvccFieldTtlCrossAfter(payload_cmd, payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break);
     if (old_trim && ret != RREPLAY_APPLY_ERR) {
         robj *o = dbFind(createDatabaseIfNeeded((int)dbid), objectGetVal(payload_argv[1]));
         if (o && o->type == OBJ_STREAM) mvccRepairSequenceKey((int)dbid, payload_argv[1]);
@@ -17570,7 +17949,7 @@ static int rreplayApplyPayloadLWW(client *c, struct serverCommand *payload_cmd, 
     mstime_t time_snapshot = server.cmd_time_snapshot;
     if (mvcc_ts > 0) server.cmd_time_snapshot = (mstime_t)(mvcc_ts / 1000);
     mvccExpireHold hold;
-    mvccExpireHoldBegin(&hold, payload_cmd, exec_payload_argv, exec_payload_argc, (int)dbid);
+    mvccExpireHoldBegin(&hold, payload_cmd, exec_payload_argv, exec_payload_argc, (int)dbid, mvcc_ts, replay_tie_break);
     server.rreplay_exec_depth++;
     call(exec_client, mvccReplayCallFlags(exec_client));
     server.rreplay_exec_depth--;

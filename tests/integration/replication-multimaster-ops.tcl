@@ -32,6 +32,35 @@ proc mmo_value {n k} {
     list $t $v [$n pexpiretime $k]
 }
 
+# The fields of a hash with their values and their absolute TTLs, in a fixed order, and the TTL of the key.
+proc mmo_fields {n k} {
+    set out {}
+    foreach {f v} [lsort -stride 2 [$n hgetall $k]] {
+        lappend out $f $v [lindex [$n hpexpiretime $k FIELDS 1 $f] 0]
+    }
+    list $out [$n pexpiretime $k]
+}
+
+# Apply base, then each order of frames to the hash name:N. Return the fields of name:0 (mmo_fields). Fail if a key differs.
+proc mmo_fconverge {peer name base frames} {
+    set i 0
+    set want {}
+    foreach order [mmo_perms $frames] {
+        set key "$name:$i"
+        mmo_apply $peer $key $base
+        mmo_apply $peer $key $order
+        set got [mmo_fields r $key]
+        if {$i == 0} {
+            set want $got
+        } elseif {$got ne $want} {
+            fail "$name: order $order gives $got, order 0 gives $want"
+        }
+        incr i
+    }
+    assert_equal OK [r debug mm-digest-check]
+    return $want
+}
+
 proc mmo_peer {level} {
     set peer [valkey_client $level]
     $peer select 9
@@ -960,6 +989,25 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         assert_equal baseabc [r get o:rw]
         assert_equal OK [r debug mm-digest-check]
     }
+
+    test {MM ops: an AOF load and an AOF rewrite keep the field TTL registers} {
+        set t [expr {[clock microseconds] - 5000000}]
+        set far [expr {[clock milliseconds] + 1000000}]
+        mmo_apply $peer o:fa [list "$t HSET KEY f 1 g 1" "[expr {$t + 100}] OP HINCRBY f 2" "[expr {$t + 200}] HPEXPIREAT KEY $far FIELDS 1 f"]
+        set want [list [list f 3 $far g 1 -1] -1]
+        assert_equal $want [mmo_fields r o:fa]
+        r debug loadaof
+        r select 9
+        assert_equal $want [mmo_fields r o:fa]
+        r bgrewriteaof
+        waitForBgrewriteaof r
+        r debug loadaof
+        r select 9
+        assert_equal $want [mmo_fields r o:fa]
+        mmo_apply $peer o:fa [list "[expr {$t + 50}] OP HINCRBY f 5" "[expr {$t + 150}] HSET KEY g 4" "[expr {$t + 160}] HPEXPIREAT KEY [expr {$far + 1}] FIELDS 1 f"]
+        assert_equal [list [list f 8 $far g 4 -1] -1] [mmo_fields r o:fa]
+        assert_equal OK [r debug mm-digest-check]
+    }
 }
 
 start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no}} {
@@ -1382,6 +1430,71 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         assert_equal [list hash {f 1} -1] [mmo_value r o:tk:h]
         assert_equal [list string a -1] [mmo_value r o:tk:k]
         assert_equal [list $split $expired] [list [status r mm_expire_split] [status r expired_keys]]
+    }
+
+    test {MM ops: a field TTL write does not make the older partial writes of the field old, and the field keeps the TTL in any order} {
+        set t [expr {[clock microseconds] - 5000000}]
+        set far [expr {[clock milliseconds] + 1000000}]
+        set far2 [expr {$far + 1000}]
+        set base [list "$t HSET KEY f 1 g 1"]
+        set cases [list \
+            px $base [list "[expr {$t + 100}] OP HINCRBY f 2" "[expr {$t + 200}] HPEXPIREAT KEY $far FIELDS 1 f" "[expr {$t + 50}] OP HINCRBY f 5"] \
+                [list f 8 $far g 1 -1] \
+            pp [list "$t HSETEX KEY PXAT $far FIELDS 2 f 1 g 1"] [list "[expr {$t + 100}] OP HINCRBYFLOAT f 0.5" "[expr {$t + 200}] HPERSIST KEY FIELDS 1 f" "[expr {$t + 50}] OP HINCRBY f 5"] \
+                [list f 6.5 -1 g 1 $far] \
+            hd $base [list "[expr {$t + 100}] HDEL KEY f" "[expr {$t + 200}] HPEXPIREAT KEY $far FIELDS 1 f" "[expr {$t + 300}] OP HINCRBY f 5"] \
+                [list f 5 -1 g 1 -1] \
+            hs $base [list "[expr {$t + 100}] HSET KEY f 3" "[expr {$t + 200}] HPEXPIREAT KEY $far FIELDS 2 f g" "[expr {$t + 300}] OP HINCRBY f 5"] \
+                [list f 8 $far g 1 $far] \
+            hn $base [list "[expr {$t + 200}] HPEXPIREAT KEY $far FIELDS 1 f" "[expr {$t + 300}] HSET KEY f 2" "[expr {$t + 100}] OP HINCRBY f 5"] \
+                [list f 2 -1 g 1 -1] \
+            kt $base [list "[expr {$t + 200}] HPEXPIREAT KEY $far FIELDS 1 f" "[expr {$t + 300}] HSETEX KEY KEEPTTL FIELDS 1 f 5" "[expr {$t + 250}] HPERSIST KEY FIELDS 1 f"] \
+                [list f 5 -1 g 1 -1] \
+            kk $base [list "[expr {$t + 300}] HSETEX KEY KEEPTTL FIELDS 1 f 5" "[expr {$t + 200}] HPEXPIREAT KEY $far FIELDS 1 f" "[expr {$t + 100}] HPEXPIREAT KEY $far2 FIELDS 1 f"] \
+                [list f 5 $far g 1 -1] \
+            dl $base [list "[expr {$t + 150}] DEL KEY" "[expr {$t + 200}] HPEXPIREAT KEY $far FIELDS 1 f" "[expr {$t + 300}] OP HINCRBY f 5"] \
+                [list f 5 -1] \
+            dn $base [list "[expr {$t + 150}] DEL KEY" "[expr {$t + 250}] OP HINCRBY f 5" "[expr {$t + 300}] HPEXPIREAT KEY $far FIELDS 1 f"] \
+                [list f 5 $far] \
+            dr $base [list "[expr {$t + 100}] HPEXPIREAT KEY $far FIELDS 1 f" "[expr {$t + 200}] DEL KEY" "[expr {$t + 250}] OP HINCRBY f 5" "[expr {$t + 150}] HPEXPIREAT KEY $far2 FIELDS 1 f"] \
+                [list f 5 -1] \
+        ]
+        foreach {name base frames want} $cases {
+            assert_equal [list $want -1] [mmo_fconverge $peer o:ft:$name $base $frames]
+        }
+        foreach {name base frames want} $cases {
+            for {set i 0} {$i < [expr {[llength $frames] == 3 ? 6 : 24}]} {incr i} {
+                wait_for_condition 50 100 {[mmo_fields $B o:ft:$name:$i] eq [mmo_fields r o:ft:$name:$i]} else {
+                    fail "o:ft:$name:$i differs: r=[mmo_fields r o:ft:$name:$i] B=[mmo_fields $B o:ft:$name:$i]"
+                }
+            }
+        }
+        assert_equal OK [r debug mm-ops-check]
+    }
+
+    test {MM ops: a partial write that is older than a field TTL write with a TTL before its clock keeps the field and the TTL in any order} {
+        lassign [mmo_ttl_clocks] t at m
+        set w "$m HPEXPIREAT KEY $at FIELDS 1 f"
+        set base [list "$t HSET KEY f 1 g 1"]
+        assert_equal [list [list f 6 $at g 1 -1] -1] [mmo_fconverge $peer o:fl:a $base [list "[expr {$t + 100}] OP HINCRBY f 5" $w]]
+        assert_equal [list [list f 8 $at g 1 -1] -1] [mmo_fconverge $peer o:fl:b $base [list "[expr {$t + 100}] OP HINCRBY f 5" "[expr {$t + 200}] OP HINCRBY f 2" $w]]
+        assert_equal [list [list f 3 -1 g 1 -1] -1] [mmo_fconverge $peer o:fl:c $base [list "[expr {$t + 100}] OP HINCRBY f 5" $w "[expr {$m + 100}] OP HINCRBY f 3"]]
+        assert_equal [list [list f 3 $at g 1 -1] -1] [mmo_fconverge $peer o:fl:d $base [list "[expr {$t + 100}] HSET KEY f 3" $w]]
+        set lp [lindex [r config get hash-max-listpack-entries] 1]
+        foreach n [list r $B] {$n config set hash-max-listpack-entries 0}
+        assert_equal [list [list f 8 $at g 1 -1] -1] [mmo_fconverge $peer o:fl:e $base [list "[expr {$t + 100}] OP HINCRBY f 5" "[expr {$t + 200}] OP HINCRBY f 2" $w]]
+        assert_encoding hashtable o:fl:e:0
+        foreach n [list r $B] {$n config set hash-max-listpack-entries $lp}
+        assert_equal [list [list f 3 $at g 5 -1] -1] [mmo_fconverge $peer o:fl:f [list "$t HSET KEY f 1"] [list $w "[expr {$t + 100}] HSET KEY g 5" "[expr {$t + 50}] OP HINCRBY f 2"]]
+        assert_equal [list [list g 1 -1] -1] [mmo_fconverge $peer o:fl:g $base [list $w "[expr {$t + 100}] HDEL KEY f"]]
+        assert_equal [list [list g 1 -1] -1] [mmo_fconverge $peer o:fl:h $base [list $w "[expr {$t + 100}] HGETDEL KEY FIELDS 1 f"]]
+        foreach {name n} {a 2 b 6 c 6 d 2 e 6 f 6 g 2 h 2} {
+            for {set i 0} {$i < $n} {incr i} {
+                wait_for_condition 50 100 {[mmo_fields $B o:fl:$name:$i] eq [mmo_fields r o:fl:$name:$i]} else {
+                    fail "o:fl:$name:$i differs: r=[mmo_fields r o:fl:$name:$i] B=[mmo_fields $B o:fl:$name:$i]"
+                }
+            }
+        }
     }
 
     test {MM ops: an element write with the time of a TTL write with a TTL before it is before or after it by the tie-break in any order} {
@@ -1833,6 +1946,31 @@ start_server {overrides {save {}}} {
         }
     }
 
+    test {MM ops: a late partial write after a local field TTL write keeps the value and the field TTL on the nodes and the replica} {
+        set t [expr {[clock microseconds] - 5000000}]
+        set far [expr {[clock milliseconds] + 1000000}]
+        set far2 [expr {$far + 5000}]
+        set p [mmo_peer -1]
+        foreach {k cmd want} [list m:ft:x [list hpexpireat KEY $far2 FIELDS 1 f] $far2 m:ft:p {hpersist KEY FIELDS 1 f} -1 m:ft:g {hgetex KEY PERSIST FIELDS 1 f} -1 m:ft:e {hexpire KEY 1000 FIELDS 1 f} {}] {
+            foreach f [list "$t HSETEX KEY PXAT $far FIELDS 2 f 1 g 1" "[expr {$t + 100}] OP HINCRBY f 2"] {
+                set fr [mmo_frame $k $f]
+                $p rreplay [lindex $fr 0] 9 [incr ::mmo_rid] [lindex $fr 1] {*}[lrange $fr 2 end]
+            }
+            $A {*}[string map [list KEY $k] $cmd]
+            set fr [mmo_frame $k [list [expr {$t + 50}] OP HINCRBY f 5]]
+            $p rreplay [lindex $fr 0] 9 [incr ::mmo_rid] [lindex $fr 1] {*}[lrange $fr 2 end]
+            set got [mmo_fields $A $k]
+            if {$want eq {}} {set want [lindex $got 0 2]}
+            assert_equal [list [list f 8 $want g 1 $far] -1] $got
+        }
+        $p close
+        foreach k {m:ft:x m:ft:p m:ft:g m:ft:e} {
+            wait_for_condition 50 100 {[mmo_fields $A $k] eq [mmo_fields $B $k] && [mmo_fields $A $k] eq [mmo_fields $R $k]} else {
+                fail "$k differs: A=[mmo_fields $A $k] B=[mmo_fields $B $k] R=[mmo_fields $R $k]"
+            }
+        }
+    }
+
     test {MM ops: a late partial write after a local TTL write that is newer than the log keeps the value and the TTL on the nodes and the replica} {
         set t [expr {[clock microseconds] + 70000000}]
         set at [expr {[clock milliseconds] + 60000}]
@@ -2015,6 +2153,105 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         assert_equal 18 [$A strlen g4:b]
         assert_equal 0 [count_log_message -1 "peer log of partial writes of a key is not valid"]
         assert_equal 0 [count_log_message 0 "peer log of partial writes of a key is not valid"]
+    }
+
+    test {MM ops: a full sync with merge keeps the field TTL writes of both sides and the partial writes of the fields in clock order} {
+        set A [srv -1 client]
+        set B [srv 0 client]
+        $A select 9
+        $B select 9
+        set far [expr {[clock milliseconds] + 1000000}]
+        set far2 [expr {$far + 1000}]
+        if {[status $A master_link_status] ne {up}} {
+            $A replicaof add [srv 0 host] [srv 0 port]
+            $B replicaof add [srv -1 host] [srv -1 port]
+            wait_for_condition 100 100 {[status $A master_link_status] eq {up} && [status $B master_link_status] eq {up}} else {fail "no link"}
+        }
+        $A hset g5:h f 1 g 1 k 1
+        wait_for_condition 50 100 {[$B hget g5:h k] eq {1}} else {fail "the key did not replicate"}
+        $A replicaof no one
+        $B replicaof no one
+        $A hincrby g5:h f 5
+        after 2
+        $B hpexpireat g5:h $far FIELDS 1 f
+        $B hincrby g5:h g 2
+        after 2
+        $A hpexpireat g5:h $far2 FIELDS 1 g
+        $A hincrby g5:h f 1
+        $A replicaof add [srv 0 host] [srv 0 port]
+        $B replicaof add [srv -1 host] [srv -1 port]
+        set want [list [list f 7 $far g 3 $far2 k 1 -1] -1]
+        wait_for_condition 100 100 {
+            [status $A master_link_status] eq {up} && [status $B master_link_status] eq {up} &&
+            [mmo_fields $A g5:h] eq $want && [mmo_fields $B g5:h] eq $want
+        } else {
+            fail "the nodes did not converge: A=[mmo_fields $A g5:h] B=[mmo_fields $B g5:h]"
+        }
+    }
+
+    test {MM ops: a full sync with merge gives no TTL to a field that a newer partial write made after a field TTL write that found no field} {
+        set A [srv -1 client]
+        set B [srv 0 client]
+        $A select 9
+        $B select 9
+        set far [expr {[clock milliseconds] + 1000000}]
+        if {[status $A master_link_status] ne {up}} {
+            $A replicaof add [srv 0 host] [srv 0 port]
+            $B replicaof add [srv -1 host] [srv -1 port]
+            wait_for_condition 100 100 {[status $A master_link_status] eq {up} && [status $B master_link_status] eq {up}} else {fail "no link"}
+        }
+        $A hset g6:h g 1
+        wait_for_condition 50 100 {[$B hget g6:h g] eq {1}} else {fail "the key did not replicate"}
+        $A replicaof no one
+        $B replicaof no one
+        set t [expr {[clock microseconds] - 1000000}]
+        set p [mmo_peer -1]
+        set fr [mmo_frame g6:h [list $t HPEXPIREAT KEY $far FIELDS 1 f]]
+        $p rreplay [lindex $fr 0] 9 [incr ::mmo_rid] [lindex $fr 1] {*}[lrange $fr 2 end]
+        $p close
+        $B hincrby g6:h f 5
+        $A replicaof add [srv 0 host] [srv 0 port]
+        $B replicaof add [srv -1 host] [srv -1 port]
+        set want [list [list f 5 -1 g 1 -1] -1]
+        wait_for_condition 100 100 {
+            [status $A master_link_status] eq {up} && [status $B master_link_status] eq {up} &&
+            [mmo_fields $A g6:h] eq $want && [mmo_fields $B g6:h] eq $want
+        } else {
+            fail "the nodes did not converge: A=[mmo_fields $A g6:h] B=[mmo_fields $B g6:h]"
+        }
+    }
+
+    test {MM ops: a full sync with merge gives the TTL of a field TTL write that found no field to the field of the peer with an older value} {
+        set A [srv -1 client]
+        set B [srv 0 client]
+        $A select 9
+        $B select 9
+        set far [expr {[clock milliseconds] + 1000000}]
+        if {[status $A master_link_status] ne {up}} {
+            $A replicaof add [srv 0 host] [srv 0 port]
+            $B replicaof add [srv -1 host] [srv -1 port]
+            wait_for_condition 100 100 {[status $A master_link_status] eq {up} && [status $B master_link_status] eq {up}} else {fail "no link"}
+        }
+        $A hset g7:h g 1
+        wait_for_condition 50 100 {[$B hget g7:h g] eq {1}} else {fail "the key did not replicate"}
+        $A replicaof no one
+        $B replicaof no one
+        $B hset g7:h f 1
+        set t [expr {[clock microseconds] + 1000000}]
+        set p [mmo_peer -1]
+        set fr [mmo_frame g7:h [list $t HPEXPIREAT KEY $far FIELDS 1 f]]
+        $p rreplay [lindex $fr 0] 9 [incr ::mmo_rid] [lindex $fr 1] {*}[lrange $fr 2 end]
+        $p close
+        assert_equal [list [list g 1 -1] -1] [mmo_fields $A g7:h]
+        $A replicaof add [srv 0 host] [srv 0 port]
+        $B replicaof add [srv -1 host] [srv -1 port]
+        set want [list [list f 1 $far g 1 -1] -1]
+        wait_for_condition 100 100 {
+            [status $A master_link_status] eq {up} && [status $B master_link_status] eq {up} &&
+            [mmo_fields $A g7:h] eq $want && [mmo_fields $B g7:h] eq $want
+        } else {
+            fail "the nodes did not converge: A=[mmo_fields $A g7:h] B=[mmo_fields $B g7:h]"
+        }
     }
 }
 }

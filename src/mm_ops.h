@@ -16,6 +16,13 @@ struct serverCommand;
 struct serverObject;
 struct rdbSaveInfo;
 
+/* A field TTL register of a hash field (replicationMMFieldTtlRegs()): the field and the clock of the field TTL write. */
+typedef struct mmFieldTtlReg {
+    char *name;
+    uint64_t ts;
+    char *tb;
+} mmFieldTtlReg;
+
 /* A local partial write of a multi-master node, from mmOpsBeforeCall() to mmOpsCallRelease(). */
 typedef struct mmOpsCall {
     int active;

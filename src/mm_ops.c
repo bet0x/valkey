@@ -50,6 +50,8 @@ uint64_t replicationMMNextLocalClock(void);
 int replicationMMOpIsFresh(int dbid, robj *keyobj, sds elem, uint64_t ts, const char *tie_break);
 int replicationMMTtlWriteAfter(int dbid, robj *keyobj, uint64_t ts, const char *tie_break, uint64_t *wts, sds *wtb, long long *expire);
 int replicationMMWriteElems(struct serverCommand *cmd, robj **argv, int argc, sds **elems);
+int replicationMMFieldTtlRegs(int dbid, robj *key, uint64_t ts, const char *tie_break, sds *elems, int nelems, mmFieldTtlReg **out);
+void replicationMMFieldTtlCross(int dbid, robj *key, sds name);
 robj **replicationMMFullKeyArgv(int dbid, robj *key, int *argcp);
 void replicationMMFold(int dbid, robj *key, uint64_t ts);
 int hllMergeObject(serverDb *db, robj *key, robj *hll);
@@ -1342,7 +1344,8 @@ static int mmoExec(mmoKey *k, mmoEntry *en, robj **argv, int argc) {
 /* The last TTL write of a key while the log runs entries of the key in clock order (mmoSeqBegin() to mmoSeqEnd()).
  * pending: the runs so far are older than the TTL write. changed: a run older than the TTL write changed the TTL of the
  * key (an expire removes it). held: a run did not take the expire decision of the TTL of the key, or the clock of the
- * TTL write gave the key its TTL again, so a node without the clock of this TTL write gets the result (mmoSeqEnd()). */
+ * TTL write gave the key its TTL again, so a node without the clock of this TTL write gets the result (mmoSeqEnd()).
+ * fr: the field TTL registers of hash fields that are newer than the runs so far (mmoSeqFields()). */
 typedef struct mmoSeq {
     int pending;
     int changed;
@@ -1350,6 +1353,8 @@ typedef struct mmoSeq {
     uint64_t ts;
     sds tb;
     long long expire;
+    mmFieldTtlReg *fr;
+    int nfr;
 } mmoSeq;
 
 static void mmoSeqBegin(mmoKey *k, mmoSeq *s, const mmoEntry *first) {
@@ -1357,10 +1362,55 @@ static void mmoSeqBegin(mmoKey *k, mmoSeq *s, const mmoEntry *first) {
     s->pending = replicationMMTtlWriteAfter(k->dbid, k->key, first->ts, first->tb, &s->ts, &s->tb, &s->expire);
 }
 
-/* Same order as the TTL clock (mvccClockIsNewer() in replication.c). */
+/* Return 1 if en is after the clock (ts, tb): the same order as the TTL clock (mvccClockIsNewer() in replication.c). */
+static int mmoAfterClock(const mmoEntry *en, uint64_t ts, const char *tb) {
+    if (en->ts != ts) return en->ts > ts;
+    return tb == NULL || strcmp(en->tb, tb) > 0;
+}
+
 static int mmoSeqAfter(const mmoSeq *s, const mmoEntry *en) {
-    if (en->ts != s->ts) return en->ts > s->ts;
-    return s->tb == NULL || strcmp(en->tb, s->tb) > 0;
+    return mmoAfterClock(en, s->ts, s->tb);
+}
+
+/* The runs of the sequence also change the hash fields elems (all if nelems is -1) of the field TTL registers that are
+ * newer than the clock (ts, tb), the clock from which the fields changed (replicationMMFieldTtlRegs()). Such a field
+ * gets the TTL of its register when the runs come to its clock (mmoSeqCrossFields()), and a run before it does not
+ * expire the field: in clock order the field did not have this TTL then. */
+static void mmoSeqFields(mmoKey *k, mmoSeq *s, uint64_t ts, const char *tb, sds *elems, int nelems) {
+    s->nfr = replicationMMFieldTtlRegs(k->dbid, k->key, ts, tb, elems, nelems, &s->fr);
+}
+
+static void mmoSeqFieldsOf(mmoKey *k, mmoSeq *s, const mmoEntry *x, int key_level) {
+    sds elems[1] = {x->elem};
+    if (key_level || x->kind == MMO_HASH) mmoSeqFields(k, s, x->ts, x->tb, elems, key_level ? -1 : 1);
+}
+
+/* The runs come to en (NULL: the end of the runs): the fields of the field TTL registers that are older than en get the
+ * TTL of their register (replicationMMFieldTtlCross()), and the registers leave the sequence. */
+static void mmoSeqCrossFields(mmoKey *k, mmoSeq *s, const mmoEntry *en) {
+    for (int i = 0; i < s->nfr;) {
+        mmFieldTtlReg *r = &s->fr[i];
+        if (en && !mmoAfterClock(en, r->ts, r->tb)) {
+            i++;
+            continue;
+        }
+        replicationMMFieldTtlCross(k->dbid, k->key, r->name);
+        sdsfree(r->name);
+        sdsfree(r->tb);
+        s->fr[i] = s->fr[--s->nfr];
+    }
+    if (s->nfr == 0) {
+        zfree(s->fr);
+        s->fr = NULL;
+    }
+}
+
+/* Return 1 if en is a run of a hash field with a field TTL register that is newer than it (mmoSeqFields()). */
+static int mmoSeqFieldHeld(const mmoSeq *s, const mmoEntry *en) {
+    if (s == NULL || en->kind != MMO_HASH) return 0;
+    for (int i = 0; i < s->nfr; i++)
+        if (sdslen(en->elem) == sdslen(s->fr[i].name) && memcmp(en->elem, s->fr[i].name, sdslen(en->elem)) == 0) return 1;
+    return 0;
 }
 
 /* The runs come to the clock of the TTL write: the key gets its TTL, as in clock order. A run before it can have expired
@@ -1389,8 +1439,11 @@ static void mmoRun(mmoKey *k, mmoEntry *en, mmoSeq *s) {
     serverDb *db = createDatabaseIfNeeded(k->dbid);
     int was_expired = (en->flags & MMO_EXPIRED) != 0;
     if (s && s->pending && mmoSeqAfter(s, en)) mmoSeqCross(k, s);
+    if (s && s->nfr) mmoSeqCrossFields(k, s, en);
+    int field_held = mmoSeqFieldHeld(s, en);
     mmoEntryClearUndo(en);
     mmoBegin(&ctx, en->ts);
+    server.mm_field_expire_hold += field_held;
     robj *o = dbFind(db, objectGetVal(k->key));
     long long when = o ? getExpire(db, k->key) : -2;
     int expire = s && when >= 0 && when < (long long)(en->ts / 1000);
@@ -1424,6 +1477,7 @@ static void mmoRun(mmoKey *k, mmoEntry *en, mmoSeq *s) {
         en->bytes = NULL;
     }
     if (s && s->pending && (dbFind(db, objectGetVal(k->key)) ? getExpire(db, k->key) : -2) != when) s->changed = 1;
+    server.mm_field_expire_hold -= field_held;
     mmoEnd(&ctx);
 }
 
@@ -1579,7 +1633,8 @@ static int mmoUndoesValue(const mmoEntry *en) {
     return (en->flags & MMO_CHANGED) || mmoPlainHll(en);
 }
 
-/* Undo the write of an entry: the target gets back the value that it had before the write. */
+/* Undo the write of an entry: the target gets back the value that it had before the write. A hash field keeps its TTL
+ * also when the TTL is over at the time of the entry: the undo sets the value back, not the expire of the field. */
 static void mmoUndo(mmoKey *k, mmoEntry *en) {
     mmoCtx ctx;
     serverDb *db = createDatabaseIfNeeded(k->dbid);
@@ -1589,7 +1644,9 @@ static void mmoUndo(mmoKey *k, mmoEntry *en) {
             mmoUndoString(db, k->key, en);
             signalModifiedKey(NULL, db, k->key);
         } else {
+            server.mm_field_expire_hold += en->kind == MMO_HASH;
             mmoUndoElement(k->dbid, k->key, en);
+            server.mm_field_expire_hold -= en->kind == MMO_HASH;
         }
     }
     if (en->flags & MMO_EXPIRED) {
@@ -1631,6 +1688,7 @@ static void mmoEmitPut(mmoEmit *em, mmoEntry *en) {
  * the file). The TTL that the clock of the TTL write gives the key again is the TTL that this write sent before. */
 static int mmoSeqEnd(mmoKey *k, mmoSeq *s, mmoEmit *em, mmoEntry *x) {
     if (s->pending) mmoSeqCross(k, s);
+    if (s->nfr) mmoSeqCrossFields(k, s, NULL);
     sdsfree(s->tb);
     s->tb = NULL;
     if (em == NULL || !s->held) return 1;
@@ -2408,6 +2466,7 @@ static int mmoInsert(mmoKey *k, mmoEntry *x, int rewind, mmoEmit *em) {
     mmoSeq s;
     if (pos < k->n && (rewind ? mmoCommutes(k, x) : x->additive)) {
         mmoSeqBegin(k, &s, x);
+        mmoSeqFieldsOf(k, &s, x, 0);
         mmoRun(k, x, &s);
         mmoInsertAt(k, pos, x);
         mmo.commuted++;
@@ -2427,6 +2486,7 @@ static int mmoInsert(mmoKey *k, mmoEntry *x, int rewind, mmoEmit *em) {
             mmoFreeAt(k, k->n - 1);
         }
         mmoSeqBegin(k, &s, x);
+        mmoSeqFieldsOf(k, &s, x, 0);
         mmoRun(k, x, &s);
         mmoInsertAt(k, k->n, x);
         return mmoSeqEnd(k, &s, em, x);
@@ -2437,6 +2497,7 @@ static int mmoInsert(mmoKey *k, mmoEntry *x, int rewind, mmoEmit *em) {
     mmoEntry **tail = mmoUndoTail(k, pos, key_level, x->kind, elems, 1, &n);
     em->key_level = key_level;
     mmoSeqBegin(k, &s, x);
+    mmoSeqFieldsOf(k, &s, x, key_level);
     mmoRun(k, x, &s);
     mmoInsertSorted(k, x);
     mmoEmitPut(em, x);
@@ -2802,7 +2863,10 @@ void mmOpsRestoreNewer(void *saved) {
             em.key_level = sk->key_level;
             size_t n = sk->n;
             mmoSeq seq = {0};
-            if (n) mmoSeqBegin(k, &seq, sk->e[0]);
+            if (n) {
+                mmoSeqBegin(k, &seq, sk->e[0]);
+                mmoSeqFields(k, &seq, s->ts, s->tb, sk->elems, sk->key_level ? -1 : sk->nelems);
+            }
             mmoRedo(k, sk->e, sk->n, &em, &seq);
             if (n) mmoSeqEnd(k, &seq, &em, NULL);
             if (n) mmoEmitChange(k, &em);
@@ -3389,7 +3453,10 @@ unsigned long mmOpsMergeEnd(uint64_t floor) {
         size_t mn = m->n;
         mmoKeyEmpty(m, 0);
         mmoSeq seq = {0};
-        if (mn) mmoSeqBegin(k, &seq, me[0]);
+        if (mn) {
+            mmoSeqBegin(k, &seq, me[0]);
+            mmoSeqFields(k, &seq, me[0]->ts, me[0]->tb, NULL, -1);
+        }
         for (size_t i = 0; i < mn; i++) {
             mmoEntry *en = me[i];
             long long sum;

@@ -243,6 +243,7 @@ static void hashTypeTrackUpdateEntry(robj *o, entry *old_entry, entry *new_entry
 bool hashHashtableTypeValidate(hashtable *ht, void *entryptr) {
     UNUSED(ht);
     entry *entry = entryptr;
+    if (server.mm_field_expire_hold) return true;
     expirationPolicy policy = getExpirationPolicyWithFlags(0);
     if (policy == POLICY_IGNORE_EXPIRE) return true;
 
@@ -263,6 +264,7 @@ bool hashTypeListpackFieldIsValid(long long expiry) {
      * expired field) every field is visible, mirroring the hashtable
      * encoding's type swap to the non-validating hashHashtableType. */
     if (listpack_ttl_ignored) return true;
+    if (server.mm_field_expire_hold) return true;
     if (getExpirationPolicyWithFlags(0) == POLICY_IGNORE_EXPIRE) return true;
     return !timestampIsExpired(expiry);
 }
