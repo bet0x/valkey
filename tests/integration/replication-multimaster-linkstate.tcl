@@ -277,3 +277,59 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         assert_equal 500 [mm_cover_of r $other]
     }
 }
+
+proc mm_origin_listed {n id} {
+    expr {[string first "id=$id," [$n info multimaster]] >= 0}
+}
+
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 mvcc-tombstone-max-age 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 mvcc-tombstone-max-age 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 mvcc-tombstone-max-age 0}} {
+    set nodeA [srv -2 client]
+    set nodeB [srv -1 client]
+    set nodeC [srv 0 client]
+    set nodes [list $nodeA $nodeB $nodeC]
+    set addrs [list [srv -2 host] [srv -2 port] [srv -1 host] [srv -1 port] [srv 0 host] [srv 0 port]]
+    foreach {i j} {0 1 0 2 1 0 1 2 2 0 2 1} {
+        [lindex $nodes $i] replicaof add [lindex $addrs [expr {2 * $j}]] [lindex $addrs [expr {2 * $j + 1}]]
+    }
+
+    test {MM link state: a node that restarts without its data retires its old origin ID, so the GC by cover goes on} {
+        wait_for_condition 100 100 {
+            [mm_lsdb_stable_on $nodes 3] && [mm_cover_safe_on $nodes]
+        } else {
+            fail "the mesh is not stable: [lmap n $nodes {list [status $n mm_lsdb_stable] [status $n mm_lsdb_members] [status $n mm_cover_safe_clock]}]"
+        }
+        set old [status $nodeC mm_origin_id]
+        catch {exec kill -9 [srv 0 pid]}
+        restart_server 0 true false
+        set nodeC [srv 0 client]
+        set nodes [list $nodeA $nodeB $nodeC]
+        assert_not_equal $old [status $nodeC mm_origin_id]
+        $nodeC replicaof add [lindex $addrs 0] [lindex $addrs 1]
+        $nodeC replicaof add [lindex $addrs 2] [lindex $addrs 3]
+        set restart [clock microseconds]
+        wait_for_condition 200 100 {
+            [mm_lsdb_stable_on $nodes 3] && [status $nodeA mm_cover_safe_clock] > $restart &&
+            [status $nodeB mm_cover_safe_clock] > $restart && [status $nodeC mm_cover_safe_clock] > $restart
+        } else {
+            fail "the GC by cover did not go on after the restart: [lmap n $nodes {list [status $n mm_lsdb_stable] [status $n mm_lsdb_members] [status $n mm_lsdb_records] [status $n mm_lsdb_retired] [status $n mm_cover_safe_clock]}]"
+        }
+        foreach n $nodes {
+            assert_equal 1 [status $n mm_lsdb_retired]
+            assert_equal 0 [mm_origin_listed $n $old]
+        }
+        set counts [lmap n $nodes {status $n mvcc_key_clock_entries}]
+        $nodeB set ls:retire v
+        $nodeB del ls:retire
+        wait_for_condition 100 100 {
+            [lmap n $nodes {status $n mvcc_key_clock_entries}] eq $counts
+        } else {
+            fail "the tombstone was not removed: $counts [lmap n $nodes {status $n mvcc_key_clock_entries}]"
+        }
+        verify_log_message 0 "*the peers retire it*" 0
+    }
+}
+}
+}
+

@@ -112,6 +112,7 @@ int RDBGeneratedByReplication = 0;
 
 static int mm_node_fd = -1;
 static char mm_node_origin[CONFIG_RUN_ID_SIZE + 1];
+static char mm_retired_origin[CONFIG_RUN_ID_SIZE + 1];
 
 /* Return 1 if the RDB has the multi-master state of another node: its origin ID is not the one of mm-node.local (a copy
  * of the RDB of another node). Not with multi-master-origin-id, the documented way to start from such a copy. */
@@ -2260,13 +2261,21 @@ void replicationApplyRdbOrigin(const rdbSaveInfo *rsi) {
 
 /* Set the origin ID and the first replay id of this process, after the data is loaded.
  * The config has priority over the RDB. The replay ids start at the current time in microseconds (or after the
- * last replay id of the RDB), so a new frame never has the replay id of a frame from before the restart. */
+ * last replay id of the RDB), so a new frame never has the replay id of a frame from before the restart.
+ * A start without the data of this node (no RDB, no config) gives a new origin ID. The old ID of mm-node.local then
+ * never sends a frame again: mmLinkStateRetire() retires it in the link state of the mesh. */
 void replicationInitOrigin(void) {
     if (server.mm_origin_id_config != NULL) memcpy(server.mm_origin_id, server.mm_origin_id_config, sizeof(server.mm_origin_id));
     unsigned long long now = (unsigned long long)ustime();
     if (now > server.rreplay_seq) server.rreplay_seq = now;
     server.rreplay_boot_seq = server.rreplay_seq + 1;
     mmCoverEnsureToken();
+    mm_retired_origin[0] = '\0';
+    if (server.active_replica && server.multi_master && server.mm_origin_id_config == NULL && mm_node_origin[0] != '\0' &&
+        strcasecmp(mm_node_origin, server.mm_origin_id)) {
+        memcpy(mm_retired_origin, mm_node_origin, sizeof(mm_retired_origin));
+        serverLog(LL_NOTICE, "The data of this node does not have its origin ID %s (%s): the peers retire it.", mm_retired_origin, MM_NODE_FILENAME);
+    }
     replicationMMNodeSave();
     if (server.active_replica && server.multi_master) serverLog(LL_NOTICE, "Multi-master origin ID: %s", server.mm_origin_id);
     if (server.multi_master && !server.cluster_enabled) mmMeshLoad();
@@ -3233,7 +3242,17 @@ static uint64_t mm_lsdb_digest = 0;
 static unsigned long long mm_lsdb_changes = 0;
 static int mm_lsdb_stable = 0;
 static int mm_lsdb_members = 0;
+static int mm_lsdb_retired = 0;
 static sds mm_lsdb_member_ids = NULL;
+static uint64_t mm_retired_version = 0;
+
+#define MM_LINK_RETIRED UINT64_MAX
+
+/* A retired record: an origin that never sends a frame again (mmLinkStateRetire()). It has no edges and the cover
+ * MM_LINK_RETIRED, so an older node takes it as a record without edges. */
+static int mmLinkRecordIsRetired(const mmLinkRecord *r) {
+    return r->nedges == 0 && r->cover == MM_LINK_RETIRED;
+}
 
 static void mmLinkRecordFree(void *val) {
     mmLinkRecord *r = val;
@@ -3281,6 +3300,15 @@ static mmLinkRecord *mmLinkRecordGet(const char *origin) {
     dictEntry *de = dictFind(mm_lsdb, key);
     sdsfree(key);
     return de ? dictGetVal(de) : NULL;
+}
+
+/* 1 if origin has a retired record (mmLinkRecordIsRetired()) and is not a member. */
+static int mmLinkOriginIsRetired(const char *origin) {
+    mmLinkRecord *r = mmLinkRecordGet(origin);
+    if (r == NULL || !mmLinkRecordIsRetired(r) || mm_lsdb_member_ids == NULL) return 0;
+    char needle[CONFIG_RUN_ID_SIZE + 2];
+    snprintf(needle, sizeof(needle), "%.*s,", CONFIG_RUN_ID_SIZE, origin);
+    return strstr(mm_lsdb_member_ids, needle) == NULL;
 }
 
 /* Index of each member in members, or -1. */
@@ -3351,6 +3379,13 @@ static void mmLinkStateEvaluate(void) {
         if (r) digest ^= mmLinkRecordHash(members[i], r);
     }
     mm_lsdb_digest = digest;
+    mm_lsdb_retired = 0;
+    dictIterator *di = dictGetIterator(mm_lsdb);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        if (mmLinkRecordIsRetired(dictGetVal(de)) && mmLinkMemberIndex(members, count, dictGetKey(de)) < 0) mm_lsdb_retired++;
+    }
+    dictReleaseIterator(di);
     mmLinkRecord *own = mmLinkRecordGet(server.mm_origin_id);
     int stable = own != NULL;
     for (int i = 0; i < count && stable; i++) {
@@ -3386,6 +3421,33 @@ static int mmLinkRecordStore(sds origin, mmLinkRecord *r) {
     }
     mm_lsdb_changes++;
     return 1;
+}
+
+/* Retire the origin ID that this node had before a start without its data (replicationInitOrigin()): its record goes
+ * out with a higher version, no edges and the cover MM_LINK_RETIRED. It is then not a member, so the GC by cover does
+ * not wait for it, and each node removes its progress (mmOriginProgressCron()). Without this, its old record kept it a
+ * member for ever, and the GC by cover stopped. If the old ID sends a newer record later, it is not retired: an origin
+ * that runs again (a copy of the dir) is not stopped. */
+static void mmLinkStateRetire(void) {
+    if (mm_retired_origin[0] == '\0' || mm_lsdb == NULL) return;
+    mmLinkRecord *cur = mmLinkRecordGet(mm_retired_origin);
+    if (cur == NULL || mmLinkRecordIsRetired(cur)) return;
+    if (mm_retired_version && cur->version > mm_retired_version) {
+        serverLog(LL_WARNING, "MM link state: origin %s sent a new record after it was retired: it runs, so it stays.", mm_retired_origin);
+        mm_retired_origin[0] = '\0';
+        return;
+    }
+    mmLinkRecord *r = zcalloc(sizeof(*r));
+    r->edges = zcalloc(sizeof(mmLinkEdge));
+    r->version = cur->version + 1;
+    r->cover = MM_LINK_RETIRED;
+    r->updated = server.unixtime;
+    mm_retired_version = r->version;
+    sds origin = sdsnew(mm_retired_origin);
+    mmLinkRecordStore(origin, r);
+    sdsfree(origin);
+    mmLinkStateEvaluate();
+    serverLog(LL_NOTICE, "MM link state: the old origin ID %s of this node is retired.", mm_retired_origin);
 }
 
 /* Build the own record from the upstream links, and set seen to the current digest and cover to the own cover minimum
@@ -3448,9 +3510,11 @@ static void mmLinkStateRefreshOwn(void) {
         mm_lsdb_changes++;
     }
     sdsfree(self);
+    mmLinkStateRetire();
 }
 
-/* Remove the records of nodes that are not members for one hour (removed nodes). */
+/* Remove the records of nodes that are not members for one hour (removed nodes). A retired record stays for
+ * mvcc-tombstone-max-age if that is longer: a node that was away for a long time can still send the old record. */
 static void mmLinkStatePrune(void) {
     if (mm_lsdb == NULL) return;
     int count, removed = 0;
@@ -3463,7 +3527,9 @@ static void mmLinkStatePrune(void) {
             r->updated = server.unixtime;
             continue;
         }
-        if (server.unixtime - r->updated > 3600) {
+        time_t keep = 3600;
+        if (mmLinkRecordIsRetired(r) && server.mvcc_tombstone_max_age > keep) keep = (time_t)server.mvcc_tombstone_max_age;
+        if (server.unixtime - r->updated > keep) {
             dictDelete(mm_lsdb, dictGetKey(de));
             removed = 1;
         }
@@ -3549,7 +3615,10 @@ static int mmLinkStateMerge(const char *records) {
         if (f) sdsfreesplitres(f, nf);
     }
     if (parts) sdsfreesplitres(parts, count);
-    if (changed) mmLinkStateEvaluate();
+    if (changed) {
+        mmLinkStateEvaluate();
+        mmLinkStateRetire();
+    }
     return err ? -1 : 0;
 }
 
@@ -4254,9 +4323,9 @@ static int mmLinkStateRelays(sds origin, const char *peer) {
 }
 
 sds replicationMMLinkStateInfo(sds info) {
-    return sdscatprintf(info, "mm_lsdb_digest:%016llx\r\nmm_lsdb_members:%d\r\nmm_lsdb_stable:%d\r\nmm_lsdb_records:%lu\r\n",
+    return sdscatprintf(info, "mm_lsdb_digest:%016llx\r\nmm_lsdb_members:%d\r\nmm_lsdb_stable:%d\r\nmm_lsdb_records:%lu\r\nmm_lsdb_retired:%d\r\n",
                         (unsigned long long)mm_lsdb_digest, mm_lsdb_members, mm_lsdb_stable,
-                        mm_lsdb ? dictSize(mm_lsdb) : 0UL);
+                        mm_lsdb ? dictSize(mm_lsdb) : 0UL, mm_lsdb_retired);
 }
 
 static void mmLinkStateReset(void) {
@@ -4265,6 +4334,7 @@ static void mmLinkStateReset(void) {
     dictEmpty(mm_lsdb_targets, NULL);
     mm_lsdb_stable = 0;
     mm_lsdb_members = 0;
+    mm_lsdb_retired = 0;
     mm_lsdb_digest = 0;
     mm_lsdb_changes++;
     if (mm_lsdb_member_ids) sdsclear(mm_lsdb_member_ids);
@@ -4533,13 +4603,13 @@ static uint64_t mmCoverOwnMin(void) {
  * the lowest cover minimum of the members. 0 if:
  * - the LSDB is not stable, or a known node is not a member (it is down: it can bring old data back)
  * - an upstream does not send link state or cover claims (an older version)
- * - an origin with progress is not a member, or has a gap
+ * - an origin with progress is not a member, or has a gap (a retired origin that is not a member does not count)
  * - the LSDB has no other member: a node that starts alone does not know the mesh that it joins later, and a GC floor
  *   above the data of the peers keeps the local value in a merge (mvccMergeFloorCmp()) */
 static uint64_t mmCoverSafeClock(void) {
     if (!mmCoverCanClaim() || mm_lsdb == NULL || !mm_lsdb_stable || mm_lsdb_member_ids == NULL) return 0;
     if (mm_lsdb_members < 2) return 0;
-    if (dictSize(mm_lsdb) != (unsigned long)mm_lsdb_members) return 0;
+    if (dictSize(mm_lsdb) - mm_lsdb_retired != (unsigned long)mm_lsdb_members) return 0;
     if (server.upstream_runtime) {
         listIter li;
         listNode *ln;
@@ -4556,6 +4626,7 @@ static uint64_t mmCoverSafeClock(void) {
         mmOriginProgress *p = dictGetVal(de);
         char needle[CONFIG_RUN_ID_SIZE + 2];
         snprintf(needle, sizeof(needle), "%.*s,", CONFIG_RUN_ID_SIZE, (char *)dictGetKey(de));
+        if (strstr(mm_lsdb_member_ids, needle) == NULL && mmLinkOriginIsRetired(dictGetKey(de))) continue;
         if (p->gap || strstr(mm_lsdb_member_ids, needle) == NULL) ok = 0;
     }
     dictReleaseIterator(di);
@@ -4847,15 +4918,18 @@ static void upstreamRuntimeSendClockHeartbeats(void) {
     sdsfree(links_short);
 }
 
-/* Remove the progress of an origin that sent nothing for mvcc-tombstone-max-age seconds (a removed node). */
+/* Remove the progress of an origin that sent nothing for mvcc-tombstone-max-age seconds (a removed node), and of a
+ * retired origin that is not a member (mmLinkStateRetire()). */
 static void mmOriginProgressCron(void) {
     mmLinkStatePrune();
-    if (server.mvcc_tombstone_max_age <= 0) return;
     dictIterator *di = dictGetSafeIterator(server.mm_origin_progress);
     dictEntry *de;
     while ((de = dictNext(di)) != NULL) {
         mmOriginProgress *p = dictGetVal(de);
-        if (server.unixtime - p->updated > server.mvcc_tombstone_max_age) {
+        int old = server.mvcc_tombstone_max_age > 0 && server.unixtime - p->updated > server.mvcc_tombstone_max_age;
+        int retired = mm_lsdb_retired && mmLinkOriginIsRetired(dictGetKey(de));
+        if (retired) serverLog(LL_NOTICE, "MM link state: origin %s is retired: its progress is removed.", (char *)dictGetKey(de));
+        if (old || retired) {
             mmCoverForget(p);
             dictDelete(server.mm_origin_progress, dictGetKey(de));
         }
