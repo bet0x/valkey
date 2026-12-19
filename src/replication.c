@@ -12541,6 +12541,7 @@ int replicationMMHoldsInput(client *c) {
 
 static list *mm_sliced_ids;
 static monotime mm_slice_used;
+static unsigned long mm_slice_links = 1;
 
 /* Return 1 if the input of c is processed in time slices: c is a multi-master peer link or primary link. */
 int replicationMMLinkSlices(client *c) {
@@ -12548,12 +12549,15 @@ int replicationMMLinkSlices(client *c) {
 }
 
 /* Return 1 if the link c stops to process its input for this event loop iteration: the links used MM_LINK_SLICE_US in
- * this iteration (with the time of c since start), or the late frames of its input batch cost too much to apply at its end
- * (mmOpsBatchFull()). The rest waits in its query buffer, and the next iteration goes on
- * with it (replicationMMLinkSlicesStart()). So a node that catches up (after a load, or a stall) processes events, and
- * its links take turns: the frames of each link come behind fewer newer entries of the other links. */
+ * this iteration (with the time of c since start) and c had its share of it (MM_LINK_SLICE_US divided by the links that
+ * stopped in the last iteration), or the late frames of its input batch cost too much to apply at its end
+ * (mmOpsBatchFull()). The rest waits in its query buffer, and the next iteration goes on with it
+ * (replicationMMLinkSlicesStart()). So a node that catches up (after a load, or a stall) processes events, and its links
+ * take turns: the first link of an iteration does not take all the time, and the frames of each link come behind fewer
+ * newer entries of the other links. */
 int replicationMMLinkSliceEnds(client *c, monotime start) {
-    if (!mmOpsBatchFull() && mm_slice_used + (getMonotonicUs() - start) < MM_LINK_SLICE_US) return 0;
+    monotime used = getMonotonicUs() - start;
+    if (!mmOpsBatchFull() && (mm_slice_used + used < MM_LINK_SLICE_US || used < MM_LINK_SLICE_US / mm_slice_links)) return 0;
     if (mm_sliced_ids == NULL) mm_sliced_ids = listCreate();
     void *id = (void *)(uintptr_t)c->id;
     if (listSearchKey(mm_sliced_ids, id) == NULL) listAddNodeTail(mm_sliced_ids, id);
@@ -12573,8 +12577,10 @@ void replicationMMLinkSliceDone(monotime start) {
  * not sleep (beforeSleep()): else each slice waited for the next event. */
 void replicationMMLinkSlicesStart(void) {
     mm_slice_used = 0;
+    mm_slice_links = 1;
     if (!server.mm_sliced_links) return;
     server.mm_sliced_links = 0;
+    if (mm_sliced_ids && listLength(mm_sliced_ids) > 1) mm_slice_links = listLength(mm_sliced_ids);
     while (mm_sliced_ids && listLength(mm_sliced_ids)) {
         listNode *ln = listFirst(mm_sliced_ids);
         client *c = lookupClientByID((uint64_t)(uintptr_t)listNodeValue(ln));
