@@ -2277,6 +2277,43 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
             fail "the nodes did not converge: A=[mmo_fields $A g7:h] B=[mmo_fields $B g7:h]"
         }
     }
+
+    test {MM ops: a full sync with merge keeps the field TTL registers of a key that only the peer has} {
+        set A [srv -1 client]
+        set B [srv 0 client]
+        $A select 9
+        $B select 9
+        set t [expr {[clock microseconds] - 5000000}]
+        set m [expr {$t + 1000}]
+        set far [expr {[clock milliseconds] + 1000000}]
+        set far2 [expr {$far + 1000}]
+        if {[status $A master_link_status] ne {up}} {
+            $A replicaof add [srv 0 host] [srv 0 port]
+            $B replicaof add [srv -1 host] [srv -1 port]
+            wait_for_condition 100 100 {[status $A master_link_status] eq {up} && [status $B master_link_status] eq {up}} else {fail "no link"}
+        }
+        $A replicaof no one
+        $B replicaof no one
+        set peer [mmo_peer 0]
+        mmo_apply $peer g8:h [list "$t HSETEX KEY PXAT $far FIELDS 2 f 1 g 1" "$m HPERSIST KEY FIELDS 1 f"]
+        mmo_apply $peer g8:d [list "$t HSET KEY f 1" "[expr {$t + 100}] DEL KEY" "$m HPEXPIREAT KEY $far FIELDS 1 f"]
+        $A set g8:a 1
+        $A replicaof add [srv 0 host] [srv 0 port]
+        $B replicaof add [srv -1 host] [srv -1 port]
+        wait_for_condition 100 100 {
+            [status $A master_link_status] eq {up} && [status $B master_link_status] eq {up} && [$B get g8:a] eq {1}
+        } else {
+            fail "the nodes did not sync"
+        }
+        mmo_apply $peer g8:h [list "[expr {$t + 100}] HSETEX KEY PXAT $far2 FIELDS 1 f 9"]
+        mmo_apply $peer g8:d [list "[expr {$t + 200}] OP HINCRBY f 5"]
+        $peer close
+        foreach {k want} [list g8:h [list [list f 9 -1 g 1 $far] -1] g8:d [list [list f 5 $far] -1]] {
+            wait_for_condition 50 100 {[mmo_fields $A $k] eq $want && [mmo_fields $B $k] eq $want} else {
+                fail "$k: A=[mmo_fields $A $k] B=[mmo_fields $B $k], want $want"
+            }
+        }
+    }
 }
 }
 

@@ -10402,8 +10402,8 @@ static void mvccMergeKeepLocalValue(int dbid, robj *keyobj, int ttl_peer, const 
 }
 
 /* The peer value wins in a merge. The local element entry goes; a copy of the peer entry (pe, or NULL) takes its place,
- * with the writes of the last-ID register of a stream that are newer than the reset clock (not the consumer group
- * clocks). The TTL clock and the TTL of the TTL write (expire) are the newer ones. Without a peer entry, the key gets an
+ * with its field TTL registers and the writes of the last-ID register of a stream that are newer than the reset clock
+ * (not the consumer group clocks). The TTL clock and the TTL of the TTL write (expire) are the newer ones. Without a peer entry, the key gets an
  * entry only if it needs one: a TTL clock that is newer than the value clock, or a missing key with a known type (type,
  * exists). */
 static void mvccMergeTakePeerValue(int dbid, robj *keyobj, const mvccKeyElems *pe, const mvccClock *value, const mvccClock *meta, long long expire, int type, int exists) {
@@ -10424,6 +10424,14 @@ static void mvccMergeTakePeerValue(int dbid, robj *keyobj, const mvccKeyElems *p
             dictAdd(e->elems, sdsdup(dictGetKey(de)), c);
         }
         dictReleaseIterator(di);
+        if (pe->fttl) {
+            di = dictGetIterator(pe->fttl);
+            while ((de = dictNext(di)) != NULL) {
+                mvccFieldTtl *r = dictGetVal(de);
+                mvccFieldTtlSet(e, dictGetKey(de), r->clock.ts, r->clock.tie_break, r->expire);
+            }
+            dictReleaseIterator(di);
+        }
         for (uint32_t i = 0; i < pe->nlasts; i++)
             if (mvccClockIsNewer(pe->lasts[i].clock.ts, pe->lasts[i].clock.tie_break, &e->reset))
                 mvccStreamLastAdd(e, &pe->lasts[i].id, pe->lasts[i].clock.ts, pe->lasts[i].clock.tie_break);
