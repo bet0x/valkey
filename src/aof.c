@@ -2855,8 +2855,7 @@ int loadSingleAppendOnlyFile(char *filename, aof_file_type type, int integrity, 
         rioInitWithFile(&rdb, fp);
         rioSetFileBuffer(&rdb, RIO_FILE_BUFFER_SIZE);
         rdbSaveInfo rsi = RDB_SAVE_INFO_INIT;
-        rdbSaveInfo *rsiptr = (repl || (server.active_replica && server.multi_master)) ? &rsi : NULL;
-        int rdb_ret = rdbLoadRio(&rdb, RDBFLAGS_AOF_PREAMBLE | (verify_crc ? RDBFLAGS_AOF_INTEGRITY : 0), rsiptr,
+        int rdb_ret = rdbLoadRio(&rdb, RDBFLAGS_AOF_PREAMBLE | (verify_crc ? RDBFLAGS_AOF_INTEGRITY : 0), &rsi,
                                  aof_filepath);
         /* Seek fp back over the bytes the rio read ahead. Its read-ahead may
          * have set the EOF indicator of fp, so readerr can't tell a failed seek
@@ -2867,7 +2866,7 @@ int loadSingleAppendOnlyFile(char *filename, aof_file_type type, int integrity, 
             ret = AOF_FAILED;
             goto cleanup;
         }
-        if (rdb_ret == RDB_OK) replicationMMAofBaseLoaded(rsiptr);
+        if (rdb_ret == RDB_OK) replicationMMAofBaseLoaded(&rsi);
         rdbFreeSaveInfo(&rsi);
         if (rdb_ret != RDB_OK) {
             if (old_style)

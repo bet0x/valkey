@@ -7835,9 +7835,10 @@ static dict *mvcc_export_dirty = NULL;
 static dict *mvcc_gc_dirty = NULL;
 static int mvcc_aof_paused = 0;
 
+/* The MVCC state goes into the AOF on a node with the multi-master rules: a multi-master node, and a replica of one. A
+ * replica can continue with a partial sync after a restart, and a replica can become a multi-master node. */
 static int mvccAofTracking(void) {
-    return server.aof_state != AOF_OFF && !server.loading && mvcc_aof_paused == 0 && server.active_replica &&
-           server.multi_master;
+    return server.aof_state != AOF_OFF && !server.loading && mvcc_aof_paused == 0 && replicationMMRules();
 }
 
 static void mvccMarkIn(dict **set, sds mvcc_key) {
@@ -8187,6 +8188,17 @@ static void mvccAofDrop(const unsigned char *slots, int queued) {
     zfree(r.argv);
 }
 
+/* The mode of the primary of this replica changed (MVCCSTATE RULES): write it to the AOF, also when the new mode stops
+ * the MVCC records, so an AOF load gives the mode of the primary. */
+static void mvccAofRules(int rules) {
+    if (server.aof_state == AOF_OFF || server.loading) return;
+    mvccStateRecord r = {0};
+    mvccStateRecordAdd(&r, createStringObject("RULES", 5));
+    mvccStateRecordAdd(&r, createStringObjectFromLongLong(rules));
+    mvccStateRecordWrite(&r, 1);
+    zfree(r.argv);
+}
+
 /* Called after the commands of an execution unit went to the slot export jobs: the state of each marked key of an
  * exporting slot follows its commands, as a KEY item. The clock of a local write is stamped after the export feed
  * (propagateNow()), so the item has the new clock.
@@ -8384,6 +8396,7 @@ void mvccstateCommand(client *c) {
             j += 2;
         } else if (!strcasecmp(item, "RULES") && j + 1 < c->argc && getLongLongFromObject(c->argv[j + 1], &ts) == C_OK && (ts == 0 || ts == 1)) {
             server.mm_primary_rules = (int)ts;
+            if (c->id != CLIENT_ID_AOF) mvccAofRules((int)ts);
             j += 2;
         } else if (!strcasecmp(item, "LISTGC") && j + 1 < c->argc && getLongLongFromObject(c->argv[j + 1], &ts) == C_OK && ts > 0) {
             mmListGcAll((uint64_t)ts);
@@ -8495,12 +8508,17 @@ static int mvccListRioWrite(const char *mvcc_key, size_t len, void *privdata) {
     return C_OK;
 }
 
-/* AOF rewrite without an RDB preamble: write the full MVCC state as MVCCSTATE records, after the keys. */
+/* AOF rewrite without an RDB preamble: write the full MVCC state as MVCCSTATE records, after the keys. A replica also
+ * writes the mode of its primary (RULES). */
 int replicationMMRewriteAof(rio *aof) {
-    if (!server.active_replica || !server.multi_master || server.mvcc_db_flush_clock == NULL) return C_OK;
+    if (!replicationMMRules() || server.mvcc_db_flush_clock == NULL) return C_OK;
     mvccStateRecord r = {0};
     int ret = C_OK;
     mvccStateRecordAddClock(&r);
+    if (replicationFollowsPrimaryFrames()) {
+        mvccStateRecordAdd(&r, createStringObject("RULES", 5));
+        mvccStateRecordAdd(&r, createStringObjectFromLongLong(1));
+    }
     for (int d = 0; d < server.dbnum; d++) {
         if (server.mvcc_db_flush_clock[d]) mvccStateRecordAddFlush(&r, d, server.mvcc_db_flush_clock[d], 0, NULL);
         uint64_t *clocks = server.mvcc_slot_flush_clock ? server.mvcc_slot_flush_clock[d] : NULL;
@@ -8603,13 +8621,13 @@ int replicationMMSlotSnapshot(rio *aof, list *slot_ranges) {
     return ret;
 }
 
-/* The base of an AOF (RDB preamble) is loaded: take its MVCC state, as from an RDB at startup. The origin ID of the
- * base is used only before this process sets its origin ID (startup). Without multi-master only the clocks of the
- * function libraries are used (a plain replica of a multi-master node). */
+/* The base of an AOF (RDB preamble) is loaded: take its MVCC state, as from an RDB at startup, on a multi-master node
+ * and from the base of a node with the multi-master rules (AUX mm-rules: a replica of a multi-master node). The origin
+ * ID of the base is used only on a multi-master node, before this process sets its origin ID (startup). */
 void replicationMMAofBaseLoaded(const rdbSaveInfo *rsi) {
-    if (rsi && !(server.active_replica && server.multi_master)) mmFuncLoadRdb(rsi);
-    if (rsi == NULL || !server.active_replica || !server.multi_master) return;
-    if (server.rreplay_boot_seq == 0) replicationApplyRdbOrigin(rsi);
+    int mm = server.active_replica && server.multi_master;
+    if (rsi == NULL || (!mm && !rsi->mm_rules)) return;
+    if (mm && server.rreplay_boot_seq == 0) replicationApplyRdbOrigin(rsi);
     replicationApplyRdbMVCCState(rsi);
     replicationMMCoverLoad(rsi, 0, 1);
     replicationApplyRdbRReplaySeen(rsi);

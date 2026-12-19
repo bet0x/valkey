@@ -2,9 +2,10 @@
 # tie-breaks, element clocks, flush clocks, origin ID), and the node keeps its upstream list.
 
 # The MVCC state of a node. The digest is mm_digest without the content terms: a node with multi-master off has no content terms.
+# A node without active-replica and without an HLC has no multimaster section: its digest is 0.
 proc mm_aof_state {r} {
-    set all 0x[status $r mm_digest]
-    set content 0x[status $r mm_content_digest]
+    set all 0x[string cat 0 [status $r mm_digest]]
+    set content 0x[string cat 0 [status $r mm_content_digest]]
     set clocks [format %016llx [expr {$all ^ $content}]]
     return [list $clocks [status $r mvcc_key_clock_entries] [status $r mvcc_key_tie_break_entries] \
                 [status $r mvcc_key_elems_entries] [$r dbsize] [$r debug digest]]
@@ -265,6 +266,169 @@ start_server {overrides {save {} appendonly yes active-replica yes multi-master 
         assert_morethan $j 100
         wait_for_digest_match [list $A $B]
         assert_equal 0 [count_log_message 0 "Duplicated key"]
+    }
+}
+}
+
+# A plain replica of a multi-master node applies the frames with the multi-master rules (element clocks, tombstones).
+# Its AOF keeps this MVCC state (records, and the base of a rewrite with and without the RDB preamble) and the mode of
+# its primary, so an AOF load gives the state of the replica before the restart: for a partial sync after the restart,
+# and for a replica that becomes a multi-master node.
+proc mmr_aof_idle {r} {
+    expr {[status $r master_link_status] eq {up} && [status $r aof_rewrite_in_progress] == 0 &&
+          [status $r aof_rewrite_scheduled] == 0 && [status $r aof_pending_rewrite] == 0}
+}
+
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} appendonly yes appendfsync always aof-use-rdb-preamble yes}} {
+    set N [srv -1 client]
+    set R [srv 0 client]
+    $N select 9
+    $R select 9
+    $R replicaof [srv -1 host] [srv -1 port]
+    wait_for_condition 100 100 {[mmr_aof_idle $R]} else {fail "the replica did not connect"}
+
+    # The replica gets the frames of tag on N.
+    proc mmr_aof_feed {N R tag} {
+        mm_aof_writes $N $tag
+        $N hset $tag:h f4 d
+        $N hdel $tag:h f4
+        $N set mmr:aof:sentinel [incr ::mmr_aof_sentinel]
+        wait_for_condition 100 100 {
+            [$R get mmr:aof:sentinel] eq [$N get mmr:aof:sentinel]
+        } else {
+            fail "the frames did not reach the replica"
+        }
+    }
+
+    # Crash and restart the replica. Its primary waits before the full sync, so the replica has only the state of its AOF.
+    proc mmr_aof_crash_restart {N} {
+        $N config set repl-diskless-sync-delay 3600
+        [srv 0 client] config rewrite
+        exec kill -9 [srv 0 pid]
+        restart_server 0 true false
+        set R [srv 0 client]
+        $R select 9
+        return $R
+    }
+
+    proc mmr_aof_sync {N R} {
+        $N config set repl-diskless-sync-delay 0
+        wait_for_condition 100 100 {[mmr_aof_idle $R]} else {fail "the replica did not sync again"}
+    }
+
+    test {MM AOF: a plain replica keeps the MVCC state in its AOF (RDB preamble base and records)} {
+        mmr_aof_feed $N $R a
+        $R bgrewriteaof
+        waitForBgrewriteaof $R
+        mmr_aof_feed $N $R b
+        set state [mm_aof_state $R]
+        assert_equal [lrange [mm_aof_state $N] 0 3] [lrange $state 0 3]
+        assert_morethan [lindex $state 3] 0
+        set R [mmr_aof_crash_restart $N]
+        assert_equal $state [mm_aof_state $R]
+        assert_equal 1 [status $R mm_rules]
+        # A rewrite before the replica has its primary again (no primary client and no cached primary).
+        $R bgrewriteaof
+        waitForBgrewriteaof $R
+        set R [mmr_aof_crash_restart $N]
+        assert_equal $state [mm_aof_state $R]
+        mmr_aof_sync $N $R
+        assert_equal [lrange [mm_aof_state $N] 0 5] [lrange [mm_aof_state $R] 0 5]
+    }
+
+    test {MM AOF: a plain replica keeps the MVCC state in its AOF (base without the RDB preamble and records)} {
+        $R config set aof-use-rdb-preamble no
+        mmr_aof_feed $N $R c
+        $R bgrewriteaof
+        waitForBgrewriteaof $R
+        mmr_aof_feed $N $R d
+        set state [mm_aof_state $R]
+        set R [mmr_aof_crash_restart $N]
+        assert_equal $state [mm_aof_state $R]
+        assert_equal 1 [status $R mm_rules]
+        mmr_aof_sync $N $R
+        $R config set aof-use-rdb-preamble yes
+    }
+
+    test {MM AOF: a plain replica keeps the mode of its primary in its AOF} {
+        $N config set multi-master no
+        wait_for_condition 100 50 {[status $R mm_rules] == 0} else {fail "the replica did not get the mode of the primary"}
+        set R [mmr_aof_crash_restart $N]
+        assert_equal 0 [status $R mm_rules]
+        $N config set multi-master yes
+        mmr_aof_sync $N $R
+        assert_equal 1 [status $R mm_rules]
+    }
+
+    # A plain replica has no list IDs (a node with multi-master makes them from the list writes of its AOF), so the
+    # lists go before this test.
+    test {MM AOF: a plain replica that becomes a multi-master node keeps the MVCC state after a crash} {
+        $N del a:l b:l c:l d:l
+        $N hset e:h f1 a f2 b
+        $N hdel e:h f1
+        $N sadd e:s a b
+        $N srem e:s a
+        $N set e:d x
+        $N del e:d
+        $N set mmr:aof:sentinel [incr ::mmr_aof_sentinel]
+        wait_for_condition 100 100 {[$R get mmr:aof:sentinel] eq [$N get mmr:aof:sentinel]} else {fail "the frames did not reach the replica"}
+        $R replicaof no one
+        $R config set active-replica yes
+        $R config set multi-master yes
+        set state [mm_aof_stable_state $R]
+        assert_morethan [lindex $state 3] 0
+        $R config rewrite
+        exec kill -9 [srv 0 pid]
+        restart_server 0 true false
+        set R [srv 0 client]
+        $R select 9
+        assert_equal $state [mm_aof_state $R]
+        $N config set repl-diskless-sync-delay 0
+    }
+}
+}
+
+# A plain replica of a multi-master node that restarts from its RDB continues with a partial sync: the RDB has its MVCC
+# state and the mode of its primary (AUX mm-rules), so the next frames apply as on the primary.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {}}} {
+    set N [srv -1 client]
+    set R [srv 0 client]
+    $N select 9
+    $R select 9
+    $R replicaof [srv -1 host] [srv -1 port]
+    wait_for_condition 100 100 {[status $R master_link_status] eq {up}} else {fail "the replica did not connect"}
+
+    test {MM RDB: a plain replica restarts from its RDB with the MVCC state and continues with a partial sync} {
+        set p [valkey_client -1]
+        $p select 9
+        assert_equal OK [$p replconf capa rreplay-peer]
+        set origin [format %040d 241]
+        set ts [clock microseconds]
+        $p rreplay $origin 9 1 [expr {$ts + 1000}] HSET rdb:h f a g a
+        $p rreplay $origin 9 2 [expr {$ts + 3000}] HDEL rdb:h f
+        $N incr rdb:sentinel
+        wait_for_condition 100 100 {[$R get rdb:sentinel] eq [$N get rdb:sentinel]} else {fail "the frames did not reach the replica"}
+        set state [mm_aof_state $R]
+        set partial [status $N sync_partial_ok]
+        $R save
+        $R config rewrite
+        exec kill -9 [srv 0 pid]
+        restart_server 0 true false
+        set R [srv 0 client]
+        $R select 9
+        assert_equal $state [mm_aof_state $R]
+        assert_equal 1 [status $R mm_rules]
+        wait_for_condition 100 100 {[status $R master_link_status] eq {up}} else {fail "the replica did not connect again"}
+        assert_equal [expr {$partial + 1}] [status $N sync_partial_ok]
+        $p rreplay $origin 9 3 [expr {$ts + 2000}] HSET rdb:h f b
+        $p close
+        $N incr rdb:sentinel
+        wait_for_condition 100 100 {[$R get rdb:sentinel] eq [$N get rdb:sentinel]} else {fail "the frame did not reach the replica"}
+        assert_equal {g} [$N hkeys rdb:h]
+        assert_equal {g} [$R hkeys rdb:h]
+        assert_equal [lindex [mm_aof_state $N] 0] [lindex [mm_aof_state $R] 0]
     }
 }
 }

@@ -5521,7 +5521,7 @@ rdbSaveInfo *rdbPopulateSaveInfo(rdbSaveInfo *rsi) {
         return rsi;
     }
 
-    if (server.active_replica && server.multi_master) return rsi;
+    if (replicationMMRules()) return rsi;
     return NULL;
 }
 
