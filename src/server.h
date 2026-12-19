@@ -1849,6 +1849,7 @@ typedef struct valkeyUpstreamRuntime {
     sds mm_prev_origin_id;                       /* Cluster mode: the origin ID of the last connection, until the peer node sends its origin ID again. */
     int mm_clock_unsupported;                    /* 1 if this upstream replied with an error to REPLCONF mm-clock. Reset on each new link. */
     int mm_digest_unsupported;                   /* 1 if this upstream replied with an error to REPLCONF mm-digest. Reset on each new link. */
+    int mm_epoch_unsupported;                    /* 1 if this upstream replied with an error to REPLCONF mm-epoch. Reset on each new link. */
     time_t mm_peer_diverged;                     /* Time of the last +MMDIVERGED reply: the digest of this upstream and of this node differ. */
     int mm_links_unsupported;                    /* 1 if this upstream replied with an error to REPLCONF mm-links. Reset on each new link. */
     int mm_boot_unsupported;                     /* 1 if this upstream replied with an error to REPLCONF mm-boot. Reset on each new link. */
@@ -3860,6 +3861,9 @@ typedef struct mmHealth {
 void replicationMMHealth(mmHealth *h);
 int replicationMMDigestCheck(char **err);
 void replicationMMDigestToggle(sds mvcc_key, uint64_t h);
+uint64_t replicationMMKeyClockTerm(sds mk);
+int replicationMMEpochCanClose(uint64_t boundary, uint64_t *lsdb);
+void replicationMMEpochRebuild(int check);
 sds replicationMMLinkStateInfo(sds info);
 sds replicationMMCoverInfo(sds info);
 sds replicationMMCoverAux(void);
@@ -4005,6 +4009,7 @@ sds writeCommandsGetDiskErrorMessage(int);
 #include "rdb.h"
 #include "mm_list.h"
 #include "mm_content.h"
+#include "mm_epoch.h"
 #include "mm_ops.h"
 void killRDBChild(void);
 int bg_unlink(const char *filename);

@@ -639,6 +639,26 @@ static void mmlDigestSync(mmListState *st) {
     st->dterm = t;
 }
 
+/* The list term of the key mk (an sds composed key) in the digest, 0 if it has no list state. */
+uint64_t mmListKeyTerm(const char *mk) {
+    if (mml.states == NULL) return 0;
+    dictEntry *de = dictFind(mml.states, mk);
+    mmListState *st = de ? dictGetVal(de) : NULL;
+    return st ? st->dterm : 0;
+}
+
+/* Call fn for the key and the term of each list state with a term in the digest. */
+void mmListForEachTerm(void (*fn)(const char *mk, size_t len, uint64_t term)) {
+    if (mml.states == NULL) return;
+    dictIterator *di = dictGetIterator(mml.states);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        mmListState *st = dictGetVal(de);
+        if (st->dterm && st->mk) fn(st->mk, sdslen(st->mk), st->dterm);
+    }
+    dictReleaseIterator(di);
+}
+
 /* After the digest of the node was set to 0 (replicationMMDigestToggle() of all keys again): add the term of each list. */
 void mmListDigestRecompute(void) {
     if (mml.states == NULL) return;

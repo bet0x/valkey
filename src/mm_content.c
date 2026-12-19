@@ -412,7 +412,10 @@ static void mmcEnsureDbs(void) {
 static void mmcToggle(mmcDb *d, const char *name, size_t len, uint64_t h) {
     if (h == 0 || d == NULL) return;
     d->digest ^= h;
-    if (d->main) mmc.total ^= h;
+    if (d->main) {
+        mmc.total ^= h;
+        mmEpochToggleKey(d->dbid, name, len, h);
+    }
     if (!server.cluster_enabled) return;
     int slot = (int)keyHashSlot(name, (int)len);
     if (d->slots == NULL) d->slots = zcalloc(sizeof(uint64_t) * CLUSTER_SLOTS);
@@ -500,8 +503,10 @@ static void mmcClear(void) {
     if (mmc.slot_total) memset(mmc.slot_total, 0, sizeof(uint64_t) * CLUSTER_SLOTS);
 }
 
-/* Compute all terms again from the data, with a walk of all keys. */
+/* Compute all terms again from the data, with a walk of all keys. The epoch digest gets no change: the caller makes
+ * its terms not valid if the content terms were not valid. */
 static void mmcRecompute(void) {
+    mmEpochPause(1);
     mmcEnsureDbs();
     mmcClear();
     for (int j = 0; j < server.dbnum && j < mmc.ndbs; j++) {
@@ -520,11 +525,13 @@ static void mmcRecompute(void) {
         kvstoreIteratorRelease(it);
     }
     mmc.valid = 1;
+    mmEpochPause(0);
 }
 
 /* Compute the terms if they are not valid, but not during a load or a command. */
 static void mmcEnsure(void) {
     if (!server.mm_content_tracking || mmc.valid || server.loading || server.async_loading || mmc.nframes) return;
+    mmEpochInvalidate();
     mmcRecompute();
     mmc.recomputes++;
 }
@@ -589,6 +596,7 @@ void mmContentExpireChanged(serverDb *db, robj *key, robj *val, long long old_wh
 /* emptyData(): the terms of the database dbnum (-1: all) go. */
 void mmContentEmptied(int dbnum) {
     if (!server.mm_content_tracking || mmc.dbs == NULL) return;
+    mmEpochInvalidate();
     if (dbnum == -1) {
         mmcClear();
     } else if (dbnum < mmc.ndbs) {
@@ -598,6 +606,7 @@ void mmContentEmptied(int dbnum) {
 
 /* The data changed without the hooks (a swap with temporary databases without their terms): the terms are computed again. */
 static void mmcInvalidate(void) {
+    mmEpochInvalidate();
     mmc.valid = 0;
     if (mmc.dbs) mmcClear();
 }
@@ -634,6 +643,7 @@ void mmContentTempDbSwapped(serverDb **tempDb) {
         mmcInvalidate();
         return;
     }
+    mmEpochInvalidate();
     for (int j = 0; j < mmc.ndbs; j++) {
         mmcDb *m = &mmc.dbs[j], *t = &mmc.temp[j];
         mmc.total ^= m->digest ^ t->digest;
@@ -691,6 +701,22 @@ void mmContentCron(void) {
 uint64_t mmContentDigest(void) {
     mmcEnsure();
     return server.mm_content_tracking && mmc.valid ? mmc.total : 0;
+}
+
+/* Return 1 if the content terms of the keyspace are valid. */
+int mmContentTermsValid(void) {
+    return server.mm_content_tracking && mmc.valid;
+}
+
+/* Return 1 while a frame is open: the content terms of its keys change at its end. */
+int mmContentInFrame(void) {
+    return mmc.nframes > 0;
+}
+
+/* The content term of the key name with the value o in the database dbid of the keyspace: 0 for a key with a TTL. */
+uint64_t mmContentKeyTerm(int dbid, sds name, robj *o) {
+    if (!mmContentTermsValid() || dbid < 0 || dbid >= mmc.ndbs || o == NULL || objectGetExpire(o) != -1) return 0;
+    return mmcContent(&mmc.dbs[dbid], name, o);
 }
 
 uint64_t mmContentSlotDigest(int slot) {

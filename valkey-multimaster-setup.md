@@ -26,6 +26,23 @@ Implemented behavior in this branch includes:
    compares it with the kept digest (during a full sync merge it replies with the error "a merge is in progress"). Each node removes old tombstones in its own order, so a difference is a divergence
    only when the GC of both nodes has no work (`mvcc_gc_busy:0`). The GC scans the clock tables on each `hz` tick in a
    time limit (5% of the tick), so a full scan of a large table takes seconds.
+   The nodes compare two digests on each peer link (once a second):
+   - The full digest (`mm_digest`) at the same progress: both nodes processed the same frames. While the nodes write,
+     their progress is almost never the same, so this check works only when the mesh has no writes.
+   - The epoch digest (`REPLCONF mm-epoch`), also while all nodes write. Each second of the MVCC clock is the boundary of
+     an epoch. A node closes an epoch when it has all frames of the mesh with an older clock (its cover of each member of
+     a stable mesh), and computes the digest of its data at that cut. The epoch digest has no key with a write in the
+     last second before the boundary (a frame of that second can come late), no key with a TTL and no tombstone. Two
+     nodes compare the digests of the same epoch and the same mesh (LSDB digest): equal data gives equal digests at
+     once. A divergence is confirmed when the compared epochs stay different for `mm-divergence-confirm-time` seconds:
+     about `mm-divergence-confirm-time` + 3 seconds after it starts (13 seconds with the default). The verdict ends 1 to
+     3 seconds after the data of the two nodes is equal again. A difference only in keys with a TTL is found only when
+     the mesh has no writes.
+   - A load, a merge, `FLUSHDB` and `FLUSHALL` make the open epochs not valid: the node computes the terms of the epoch
+     digest again in the next cron tick (one pass over the key clocks) and compares again after about 2 seconds.
+   - Cluster mode has only the check at the same progress (for each slot). An upstream of an older version replies
+     with an error to `REPLCONF mm-epoch` (`mm_epoch_unsupported=1` on its `master_<n>` line): the check with it is the
+     check at the same progress only.
 7. A clock skew check: each node measures the clocks of its peers (`mm_clock_skew_us`).
    With `mm-max-clock-skew`, a node whose clock is far from the median clock refuses its own writes (`-MMCLOCKSKEW`).
    LWW needs NTP on all nodes.
@@ -260,6 +277,15 @@ Other fields (among others):
 - `master_<n>:host=...,port=...,state=...`: one line for each upstream
 - `mvcc_clock`, `mvcc_clock_ahead_frames`
 - `mm_mesh_closed`, `mm_digest`, `mm_divergence_detected`
+- `mm_origin_<n>:id=...`: one line for each origin. `digest=` is the verdict of the convergence check with the origin
+  (`unknown`, `match`, `differ`, `diverged`), `epoch=` the result of the epoch check, `epoch_last=` the last compared
+  epoch
+- Epoch check: `mm_epoch_last` and `mm_epoch_digest` (the newest closed epoch of this node and its digest),
+  `mm_epoch_closed`, `mm_epoch_invalid` (epochs that a load, a merge, a flush or a late frame made not valid),
+  `mm_epoch_skipped`, `mm_epoch_tracked`, `mm_epoch_keys` (keys that the open epochs keep from before a write after
+  their boundary), `mm_epoch_windows`, `mm_epoch_walks`, `mm_epoch_rebuilds`,
+  `mm_epoch_compared` and `mm_epoch_mismatches` (epoch digests of peers compared with the digest of this node, and
+  the compared digests that were different)
 - `rreplay_progress_dropped`, `rreplay_range_dropped`: copies of frames that this node dropped, by the progress of the
   direct link of the origin and by the replay ids of the origin that it processed (a relayed copy can come long before
   or after the frame on the direct link). The RDB has the processed replay ids of each origin (AUX `mm-seen`): a full

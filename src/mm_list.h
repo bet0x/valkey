@@ -75,6 +75,8 @@ int mmListGc(uint64_t cutoff, long long deadline);
 void mmListGcAll(uint64_t cutoff);
 char *mmListInfo(char *info);
 void mmListDigestRecompute(void);
+uint64_t mmListKeyTerm(const char *mk);
+void mmListForEachTerm(void (*fn)(const char *mk, size_t len, uint64_t term));
 int mmListCheck(char **err);
 
 uint64_t replicationMMNextLocalClock(void);

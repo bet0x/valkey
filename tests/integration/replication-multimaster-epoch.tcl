@@ -1,0 +1,370 @@
+# Epoch check of the convergence (REPLCONF mm-epoch): the nodes compare the MM digest of the data at a common cut of
+# the frames (each second of the MVCC clock), so they find a divergence also while all nodes write.
+
+# Writes of all nodes to shared keys. A hash, a set, a counter and a list key keep their old key clock after an element
+# write, so a write after the boundary of an epoch changes a key of the cut. Some keys get a short TTL.
+proc mm_epoch_writes {nodes n} {
+    set count [llength $nodes]
+    for {set i 0} {$i < $n} {incr i} {
+        set r [lindex $nodes [expr {int(rand() * $count)}]]
+        set k [expr {int(rand() * 2000)}]
+        switch [expr {int(rand() * 10)}] {
+            0 {$r set ep:s:$k $i}
+            1 {$r hset ep:h:[expr {$k % 60}] f[expr {$k % 13}] $i}
+            2 {$r sadd ep:set:[expr {$k % 40}] m[expr {$k % 17}]}
+            3 {$r srem ep:set:[expr {$k % 40}] m[expr {$k % 17}]}
+            4 {$r incr ep:c:[expr {$k % 30}]}
+            5 {$r rpush ep:l:[expr {$k % 20}] $i}
+            6 {$r del ep:s:$k}
+            7 {$r set ep:t:$k $i px [expr {200 + int(rand() * 1500)}]}
+            8 {$r zadd ep:z:[expr {$k % 20}] $i m[expr {$k % 11}]}
+            9 {$r persist ep:t:$k}
+        }
+    }
+    return 1
+}
+
+# Writes of all nodes for the given seconds.
+proc mm_epoch_load {nodes seconds} {
+    set end [expr {[clock milliseconds] + $seconds * 1000}]
+    while {[clock milliseconds] < $end} {
+        mm_epoch_writes $nodes 20
+        after 10
+    }
+}
+
+proc mm_epoch_all_status {nodes status} {
+    foreach r $nodes {
+        if {[status $r mm_status] ne $status} { return 0 }
+    }
+    return 1
+}
+
+# Wait until the wall clock is between lo and hi milliseconds of a second.
+proc mm_epoch_wait_ms {lo hi} {
+    while {1} {
+        set ms [expr {[clock milliseconds] % 1000}]
+        if {$ms >= $lo && $ms <= $hi} { return }
+        after 1
+    }
+}
+
+# Writes of node r to the keys of the late write test: an element of a hash, a set and a sorted set, an append and a
+# push to a list.
+proc mm_epoch_late_writes {r tag} {
+    $r hset ep:late:h f$tag $tag
+    $r sadd ep:late:s m$tag
+    $r zadd ep:late:z 1 m$tag
+    $r append ep:late:a $tag
+    $r rpush ep:late:l $tag
+}
+
+# Return the value of the INFO field of r, or an empty string if r does not reply (for example while it loads).
+proc mm_epoch_try_status {r field} {
+    if {[catch {status $r $field} value]} { return {} }
+    return $value
+}
+
+proc mm_epoch_upstream_field {r port field} {
+    foreach line [split [$r info multimaster] "\r\n"] {
+        if {[regexp "^master_\[0-9\]+:host=\[^,\]*,port=$port,.*$field=(\[^,\]+)" $line -> value]} { return $value }
+    }
+    return {}
+}
+
+if {[mm_net_supported]} {
+set mm_epoch_overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 mm-divergence-confirm-time 2}
+start_server [list tags {"repl external:skip"} overrides $mm_epoch_overrides] {
+start_server [list overrides $mm_epoch_overrides] {
+start_server [list overrides $mm_epoch_overrides] {
+    set nodes [list [srv -2 client] [srv -1 client] [srv 0 client]]
+    lassign $nodes nodeA nodeB nodeC
+    set net [mm_net_setup {-2 -1 0}]
+
+    test {MM epoch: setup of a 3-node mesh through the proxies, the nodes close epochs and compare them} {
+        for {set i 0} {$i < 3} {incr i} {
+            for {set j 0} {$j < 3} {incr j} {
+                if {$i != $j} { [lindex $nodes $i] replicaof add {*}[mm_net_addr $net $j] }
+            }
+        }
+        wait_for_condition 100 100 {
+            [status $nodeA mm_mesh_closed] == 1 && [status $nodeB mm_mesh_closed] == 1 && [status $nodeC mm_mesh_closed] == 1
+        } else {
+            fail "the mesh did not close"
+        }
+        wait_for_condition 100 100 {
+            [status $nodeA mm_epoch_compared] > 2 && [status $nodeB mm_epoch_compared] > 2 && [status $nodeC mm_epoch_compared] > 2
+        } else {
+            fail "the nodes do not compare epochs: [$nodeA info multimaster]"
+        }
+        foreach r $nodes {
+            assert_equal 0 [status $r mm_epoch_mismatches]
+        }
+    }
+
+    test {MM epoch: under writes on all nodes (one node with a long round trip) the epoch digests are equal} {
+        set compared {}
+        foreach r $nodes { lappend compared [status $r mm_epoch_compared] }
+        foreach delay {700 1300} {
+            mm_net_control [lindex $net 2] "delay $delay"
+            mm_epoch_load $nodes 8
+        }
+        mm_net_control [lindex $net 2] "delay 0"
+        after 3000
+        foreach r $nodes c $compared {
+            assert_morethan [status $r mm_epoch_compared] [expr {$c + 5}]
+            assert_equal 0 [status $r mm_epoch_mismatches]
+            assert_equal 0 [status $r mm_divergence_detected]
+            assert_equal ok [status $r mm_status]
+        }
+        foreach r $nodes {
+            assert_equal OK [$r debug mm-digest-check]
+        }
+    }
+
+    test {MM epoch: a key with a TTL is out of the epoch digest, because each node expires it at its own time} {
+        # Keys with a TTL that only C has, as on a node that did not expire the keys yet. DEBUG POPULATE goes to no peer,
+        # and the PEXPIRE finds no key on A and B. The transaction gives the keys their TTL in one execution unit.
+        set sizes {}
+        set mismatches {}
+        foreach r $nodes {
+            lappend sizes [$r dbsize]
+            lappend mismatches [status $r mm_epoch_mismatches]
+        }
+        $nodeC multi
+        $nodeC debug populate 30 ep:ttlc
+        for {set i 0} {$i < 30} {incr i} { $nodeC pexpire ep:ttlc:$i 12000 }
+        $nodeC exec
+        set compared {}
+        foreach r $nodes { lappend compared [status $r mm_epoch_compared] }
+        wait_for_condition 100 100 {
+            [status $nodeA mm_epoch_compared] > [lindex $compared 0] + 6 &&
+            [status $nodeB mm_epoch_compared] > [lindex $compared 1] + 6 &&
+            [status $nodeC mm_epoch_compared] > [lindex $compared 2] + 6
+        } else {
+            fail "the nodes do not compare epochs"
+        }
+        assert_equal [lindex $sizes 0] [$nodeA dbsize]
+        assert_equal [lindex $sizes 1] [$nodeB dbsize]
+        assert_equal [expr {[lindex $sizes 2] + 30}] [$nodeC dbsize]
+        foreach r $nodes m $mismatches {
+            assert_equal $m [status $r mm_epoch_mismatches]
+            assert_equal ok [status $r mm_status]
+        }
+        wait_for_condition 200 100 {
+            [$nodeC dbsize] == [lindex $sizes 2]
+        } else {
+            fail "C did not expire the keys"
+        }
+    }
+
+    test {MM epoch: the writes of a transaction that runs over the boundary of an epoch have the clock of the transaction on all nodes} {
+        $nodeA hset ep:slow f0 v
+        set compared [status $nodeB mm_epoch_compared]
+        set invalid {}
+        foreach r $nodes { lappend invalid [status $r mm_epoch_invalid] }
+        after 2500
+        for {set round 0} {$round < 3} {incr round} {
+            while {[clock milliseconds] % 1000 < 600 || [clock milliseconds] % 1000 > 650} { after 1 }
+            $nodeA multi
+            $nodeA hset ep:slow f$round v
+            $nodeA debug sleep 0.6
+            $nodeA exec
+            after 2500
+        }
+        wait_for_condition 50 100 {
+            [status $nodeB mm_epoch_compared] > $compared + 8
+        } else {
+            fail "B does not compare epochs"
+        }
+        foreach r $nodes i $invalid {
+            assert_equal 0 [status $r mm_epoch_mismatches]
+            assert_equal $i [status $r mm_epoch_invalid]
+        }
+    }
+
+    test {MM epoch: a write of the last second before a boundary that comes after a newer write is out of the epoch on all nodes} {
+        mm_epoch_late_writes $nodeA 0
+        after 2500
+        set invalid [status $nodeA mm_epoch_invalid]
+        set invalid_b [status $nodeB mm_epoch_invalid]
+        set compared {}
+        foreach r $nodes { lappend compared [status $r mm_epoch_compared] }
+        # C writes 300 ms before a boundary and A 100 ms after it. A and B get the write of C after the write of A, C gets
+        # the write of A after its own write.
+        mm_epoch_wait_ms 650 700
+        mm_net_cut $net {2} {0 1} drop
+        mm_epoch_late_writes $nodeC c
+        mm_epoch_wait_ms 100 150
+        assert_equal {} [$nodeA hget ep:late:h fc]
+        mm_epoch_late_writes $nodeA a
+        after 300
+        mm_net_heal $net
+        after 2000
+        assert_equal $invalid [status $nodeA mm_epoch_invalid]
+        # C writes 1400 ms before a boundary: A and B changed the keys after the boundary before they got the write of C,
+        # so they cannot know the state of the keys at the cut. Their epoch is not valid.
+        mm_epoch_wait_ms 650 700
+        mm_net_cut $net {2} {0 1} drop
+        mm_epoch_late_writes $nodeC d
+        after 500
+        mm_epoch_wait_ms 100 150
+        assert_equal {} [$nodeA hget ep:late:h fd]
+        mm_epoch_late_writes $nodeA e
+        after 300
+        mm_net_heal $net
+        wait_for_condition 100 100 {
+            [status $nodeA mm_epoch_compared] > [lindex $compared 0] + 8 &&
+            [status $nodeB mm_epoch_compared] > [lindex $compared 1] + 8 &&
+            [status $nodeC mm_epoch_compared] > [lindex $compared 2] + 8
+        } else {
+            fail "the nodes do not compare epochs after the late writes"
+        }
+        assert_morethan [status $nodeA mm_epoch_invalid] $invalid
+        assert_morethan [status $nodeB mm_epoch_invalid] $invalid_b
+        # C writes 1300 ms before a boundary, and A and B get the write after the boundary, without a newer write: the
+        # keys are in the cut on all nodes (also the list, whose term changes at the end of the execution unit).
+        after 2500
+        set invalid [status $nodeA mm_epoch_invalid]
+        set invalid_b [status $nodeB mm_epoch_invalid]
+        set compared {}
+        foreach r $nodes { lappend compared [status $r mm_epoch_compared] }
+        mm_epoch_wait_ms 650 700
+        mm_net_cut $net {2} {0 1} drop
+        mm_epoch_late_writes $nodeC g
+        after 1000
+        mm_epoch_wait_ms 0 50
+        mm_net_heal $net
+        wait_for_condition 100 100 {
+            [status $nodeA mm_epoch_compared] > [lindex $compared 0] + 6 &&
+            [status $nodeB mm_epoch_compared] > [lindex $compared 1] + 6 &&
+            [status $nodeC mm_epoch_compared] > [lindex $compared 2] + 6
+        } else {
+            fail "the nodes do not compare epochs after the late writes"
+        }
+        assert_equal $invalid [status $nodeA mm_epoch_invalid]
+        assert_equal $invalid_b [status $nodeB mm_epoch_invalid]
+        foreach r $nodes {
+            assert_equal 0 [status $r mm_epoch_mismatches]
+            assert_equal ok [status $r mm_status]
+            assert_equal OK [$r debug mm-digest-check]
+        }
+        assert_equal [lsort [$nodeA hgetall ep:late:h]] [lsort [$nodeC hgetall ep:late:h]]
+        assert_equal [$nodeA get ep:late:a] [$nodeB get ep:late:a]
+    }
+
+    test {MM epoch: a divergence under writes on all nodes is confirmed in a bounded time} {
+        set start [clock milliseconds]
+        $nodeB debug populate 50 ep:div
+        wait_for_condition 200 100 {
+            [mm_epoch_writes $nodes 10] && [mm_epoch_all_status $nodes diverged]
+        } else {
+            fail "the divergence was not confirmed under writes: A=[status $nodeA mm_status] B=[status $nodeB mm_status] C=[status $nodeC mm_status]"
+        }
+        set elapsed [expr {[clock milliseconds] - $start}]
+        assert_lessthan $elapsed 12000
+        # B has a divergence with A and with C, A and C only with B.
+        wait_for_condition 100 100 {
+            [mm_epoch_writes $nodes 10] && [status $nodeA mm_diverged_origins] == 1 &&
+            [status $nodeB mm_diverged_origins] == 2 && [status $nodeC mm_diverged_origins] == 1
+        } else {
+            fail "the divergences are not the expected ones: A=[status $nodeA mm_diverged_origins] B=[status $nodeB mm_diverged_origins] C=[status $nodeC mm_diverged_origins]"
+        }
+        foreach r $nodes {
+            assert_morethan [status $r mm_epoch_mismatches] 0
+            assert_morethan [status $r mm_divergence_detected] 0
+        }
+        verify_log_message -1 "*processed the same frames, but their digests are different for * seconds (epoch *" 0
+    }
+
+    test {MM epoch: after the fix of the data the divergence ends under writes in a bounded time} {
+        # Without writes the check at the same progress confirms the divergence too. Then only the epoch check can see
+        # the fix under writes.
+        after 4000
+        set detected {}
+        foreach r $nodes { lappend detected [status $r mm_divergence_detected] }
+        for {set i 0} {$i < 50} {incr i} { $nodeB del ep:div:$i }
+        set start [clock milliseconds]
+        wait_for_condition 200 100 {
+            [mm_epoch_writes $nodes 10] && [mm_epoch_all_status $nodes ok]
+        } else {
+            fail "the divergence did not end under writes: A=[status $nodeA mm_status] B=[status $nodeB mm_status] C=[status $nodeC mm_status]"
+        }
+        assert_lessthan [expr {[clock milliseconds] - $start}] 8000
+        mm_epoch_load $nodes 4
+        after 2000
+        foreach r $nodes d $detected {
+            assert_equal ok [status $r mm_status]
+            assert_equal $d [status $r mm_divergence_detected]
+        }
+    }
+
+    test {MM epoch: the full syncs with merge of a divergence repair give no epoch mismatch} {
+        set rebuilds [status $nodeA mm_epoch_rebuilds]
+        set detected {}
+        foreach r $nodes {
+            lappend detected [status $r mm_divergence_detected]
+            $r config set mm-divergence-repair yes
+        }
+        # Keys that only B has (DEBUG POPULATE goes to no peer): the repair merges them into A and C.
+        $nodeB debug populate 3000 ep:merge
+        wait_for_condition 200 100 {
+            [mm_epoch_writes $nodes 5] && [status $nodeB mm_divergence_repairs] + [status $nodeA mm_divergence_repairs] > 0 &&
+            [$nodeA dbsize] == [$nodeB dbsize] && [$nodeC dbsize] == [$nodeB dbsize] &&
+            [status $nodeA mm_merge_in_progress] == 0 && [status $nodeB mm_merge_in_progress] == 0 &&
+            [status $nodeC mm_merge_in_progress] == 0 && [status $nodeA mm_repair_queue] == 0 &&
+            [status $nodeB mm_repair_queue] == 0 && [status $nodeC mm_repair_queue] == 0
+        } else {
+            fail "the repair did not merge the keys of B: A [$nodeA dbsize] B [$nodeB dbsize] C [$nodeC dbsize]"
+        }
+        assert_morethan [status $nodeA mm_epoch_rebuilds] $rebuilds
+        set mismatches {}
+        foreach r $nodes { lappend mismatches [status $r mm_epoch_mismatches] }
+        set compared [status $nodeA mm_epoch_compared]
+        wait_for_condition 300 100 {
+            [mm_epoch_writes $nodes 10] && [status $nodeA mm_epoch_compared] > $compared + 6
+        } else {
+            fail "A does not compare epochs after the repair: [$nodeA info multimaster]"
+        }
+        foreach r $nodes m $mismatches {
+            assert_equal $m [status $r mm_epoch_mismatches]
+            $r config set mm-divergence-repair no
+        }
+        wait_for_condition 50 100 {
+            [mm_epoch_all_status $nodes ok]
+        } else {
+            fail "the nodes do not see the same data after the repair"
+        }
+    }
+
+    test {MM epoch: an upstream that rejects mm-epoch does not stop the link, and a new link sends it again} {
+        set bport [dict get [lindex $net 1] proxy_port]
+        set unsupported [count_log_message -2 "does not support REPLCONF mm-epoch"]
+        set connects [count_log_message -2 "Connected multi-master peer forwarding link"]
+        assert_equal 0 [mm_epoch_upstream_field $nodeA $bport mm_epoch_unsupported]
+        $nodeB config set multi-master no
+        wait_for_condition 50 100 {
+            [mm_epoch_upstream_field $nodeA $bport mm_epoch_unsupported] == 1
+        } else {
+            fail "A did not see the error reply to mm-epoch"
+        }
+        after 1500
+        assert_equal [expr {$unsupported + 1}] [count_log_message -2 "does not support REPLCONF mm-epoch"]
+        assert_equal $connects [count_log_message -2 "Connected multi-master peer forwarding link"]
+        assert_equal 0 [count_log_message -2 "Error reply on multi-master peer link"]
+        $nodeB config set multi-master yes
+        $nodeB client kill type normal skipme yes
+        wait_for_condition 100 100 {
+            [mm_epoch_upstream_field $nodeA $bport mm_epoch_unsupported] == 0
+        } else {
+            fail "the new link did not reset mm_epoch_unsupported"
+        }
+    }
+
+    mm_net_stop $net
+}
+}
+}
+} else {
+    puts "Skip the MM epoch tests with proxies: the loopback addresses 127.0.0.2 and higher are not available."
+}

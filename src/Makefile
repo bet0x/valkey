@@ -608,6 +608,7 @@ ENGINE_SERVER_OBJ = \
     mm_ops.o \
     mm_owner.o \
     mm_content.o \
+    mm_epoch.o \
     reply_blocking.o \
     post_commit_task.o \
     uncommitted_keys.o \

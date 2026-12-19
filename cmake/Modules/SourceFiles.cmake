@@ -36,6 +36,7 @@ set(VALKEY_SERVER_SRCS
     ${CMAKE_SOURCE_DIR}/src/mm_ops.c
     ${CMAKE_SOURCE_DIR}/src/mm_owner.c
     ${CMAKE_SOURCE_DIR}/src/mm_content.c
+    ${CMAKE_SOURCE_DIR}/src/mm_epoch.c
     ${CMAKE_SOURCE_DIR}/src/rdb.c
     ${CMAKE_SOURCE_DIR}/src/rdb_transcoder.c
     ${CMAKE_SOURCE_DIR}/src/t_string.c

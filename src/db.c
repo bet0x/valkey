@@ -233,6 +233,7 @@ static void dbAddInternal(serverDb *db, robj *key, robj **valref, int update_if_
     dbTrackKeyWithVolatileItems(db, val);
     initObjectLRUOrLFU(val);
     kvstoreHashtableAdd(db->keys, dict_index, val);
+    if (server.mm_content_tracking) mmEpochKeyChanged(db, key, NULL, val);
     if (server.mm_list_tracking) mmListKeyChanged(db, key, NULL, val, 0);
     if (server.mm_content_tracking) mmContentKeyChanged(db, key, NULL, val);
     if (server.mm_ops_tracking) mmOpsKeyChanged(db, key, NULL, val);
@@ -526,6 +527,7 @@ int dbGenericDeleteWithDictIndex(serverDb *db, robj *key, int async, int flags, 
         /* Because of dbUnshareStringValue, the val in de may change. */
         val = *ref;
         if (server.mm_list_tracking) mmListKeyChanged(db, key, val, NULL, flags);
+        if (server.mm_content_tracking) mmEpochKeyChanged(db, key, val, NULL);
         if (server.mm_content_tracking) mmContentKeyChanged(db, key, val, NULL);
         if (server.mm_ops_tracking) mmOpsKeyChanged(db, key, val, NULL);
 
@@ -2027,6 +2029,7 @@ int removeExpire(serverDb *db, robj *key) {
         serverAssert(newval == val);
         debugServerAssert(getExpire(db, key) == -1);
         if (server.mm_content_tracking) mmContentExpireChanged(db, key, val, old_when, -1);
+        if (server.mm_content_tracking) mmEpochExpireChanged(db, key, old_when, -1);
         if (server.mm_list_tracking && val->type == OBJ_LIST) mmListExpireChanged(db, key);
         return 1;
     }
@@ -2077,6 +2080,7 @@ robj *setExpire(client *c, serverDb *db, robj *key, long long when) {
     }
 
     if (server.mm_content_tracking) mmContentExpireChanged(db, key, val, old_when, when);
+    if (server.mm_content_tracking) mmEpochExpireChanged(db, key, old_when, when);
     if (server.mm_list_tracking && val->type == OBJ_LIST && old_when == -1) mmListExpireChanged(db, key);
     int writable_replica = server.primary_host && server.repl_replica_ro == 0;
     if (c && writable_replica && !c->flag.primary && !(server.active_replica && server.multi_master)) rememberReplicaKeyWithExpire(db, key);

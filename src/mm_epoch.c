@@ -1,0 +1,661 @@
+/*
+ * Copyright (c) Valkey Contributors
+ * All rights reserved.
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
+/* The epoch digest of a multi-master node: the MM digest of the data at a cut that all nodes agree on, so two nodes
+ * can compare their data also while all nodes write.
+ *
+ * Epoch j has the boundary T = j seconds of the MVCC clock. Its cut is all frames with a clock lower than T. A node
+ * closes the epoch when it has all these frames (its cover of each member of the mesh is at T or higher). The epoch
+ * digest is the XOR of the term of each key in the state of the cut, without:
+ * - a key that got a write with a clock in the last second before T (its key clock is in that second, or a write of
+ *   that second did not change its key clock): a frame of that second can come late, after a newer write of the key
+ * - the key clock of a key with a TTL and of a deleted key: each node expires keys and removes tombstones at its own time
+ * The term of a key is the XOR of its key clock hash, its list term and its content term (the parts of the MM digest).
+ *
+ * The node keeps the sum of the terms of all keys (the total), and for each second of the clock after the line of the
+ * oldest tracked epoch the sum of the keys with a key clock in that second (a window). The sum of the old keys of an
+ * epoch is the total without the windows from one second before its boundary. A write at or after the boundary to a key
+ * with an old key clock changes the key after the cut: the epoch keeps the term of the key from before the write
+ * (frozen). A write of the last second before the boundary that comes after that write excludes the key, as on a node
+ * that got the writes in order. An older write that comes after it makes the epoch not valid.
+ *
+ * Each change of the term of a key comes here with the key. The changes of one execution unit are kept for each key
+ * (pending) up to mmEpochSettle(): then the content of each key is final, and a key that moved to another window moves
+ * with its full term (a walk of the key, as for the content digest). */
+
+#include "server.h"
+#include "mm_epoch.h"
+
+#define MME_TRACK 4
+#define MME_RESULTS 16
+#define MME_PENDING_MAX 100000
+#define MME_KEYS_MAX 1000000
+#define MME_OPEN_MAX 30
+
+typedef struct mmeWindow {
+    long long w;
+    uint64_t x;
+} mmeWindow;
+
+typedef struct mmeWindows {
+    mmeWindow *win;
+    int n;
+    int cap;
+} mmeWindows;
+
+typedef struct mmePending {
+    uint64_t clock;
+    uint64_t delta;
+    uint64_t cause;
+    int stamped;
+} mmePending;
+
+typedef struct mmeKey {
+    int excluded;
+    uint64_t before;
+} mmeKey;
+
+typedef struct mmeEpoch {
+    long long j;
+    int valid;
+    dict *keys;
+} mmeEpoch;
+
+typedef struct mmeResult {
+    long long j;
+    uint64_t lsdb;
+    uint64_t digest;
+} mmeResult;
+
+static struct {
+    int ready;
+    int dirty;
+    int rebuilding;
+    int paused;
+    int checking;
+    uint64_t total;
+    uint64_t rebuild_x;
+    mmeWindows win;
+    mmeWindows chk;
+    uint64_t chk_total;
+    long long line;
+    dict *pending;
+    uint64_t unit_ts;
+    mmeEpoch ep[MME_TRACK];
+    int nep;
+    long long next_j;
+    mmeResult res[MME_RESULTS];
+    int nres;
+    sds mk;
+    sds name;
+    unsigned long long closed;
+    unsigned long long invalid;
+    unsigned long long skipped;
+    unsigned long long rebuilds;
+    unsigned long long walks;
+} mme;
+
+static int mmeActive(void) {
+    return server.active_replica && server.multi_master && !server.cluster_enabled && server.mm_content_tracking;
+}
+
+/* Return 1 if the changes of the terms go to the total and the windows. A load or a merge changes the data out of the
+ * order of the frames: the terms are computed again after it. */
+static int mmeRouting(void) {
+    if (!mme.ready || mme.dirty || mme.rebuilding || mme.paused || !mmeActive()) return 0;
+    if (server.loading || server.async_loading || server.mm_merging > 0) {
+        mmEpochInvalidate();
+        return 0;
+    }
+    return 1;
+}
+
+static long long mmeWin(uint64_t clock) {
+    return (long long)(clock / MM_EPOCH_US);
+}
+
+static uint64_t mmeNow(void) {
+    uint64_t now = (uint64_t)ustime();
+    return now > server.mvcc_clock ? now : server.mvcc_clock;
+}
+
+static uint64_t mmeBoundary(const mmeEpoch *e) {
+    return (uint64_t)e->j * MM_EPOCH_US;
+}
+
+/* ---------------------------------------------------------------------------------------------------------------- */
+
+static uint64_t *mmeWindowSlot(mmeWindows *ws, long long w, int create) {
+    for (int i = 0; i < ws->n; i++)
+        if (ws->win[i].w == w) return &ws->win[i].x;
+    if (!create) return NULL;
+    if (ws->n == ws->cap) {
+        ws->cap = ws->cap ? ws->cap * 2 : 16;
+        ws->win = zrealloc(ws->win, sizeof(*ws->win) * ws->cap);
+    }
+    ws->win[ws->n] = (mmeWindow){w, 0};
+    return &ws->win[ws->n++].x;
+}
+
+static uint64_t mmeWindowGet(mmeWindows *ws, long long w) {
+    uint64_t *x = mmeWindowSlot(ws, w, 0);
+    return x ? *x : 0;
+}
+
+static void mmeWindowToggle(long long w, uint64_t h) {
+    if (h == 0 || w < mme.line) return;
+    *mmeWindowSlot(&mme.win, w, 1) ^= h;
+}
+
+/* The windows below the line have no key of a tracked epoch: their keys are only in the total. */
+static void mmeSetLine(long long line) {
+    if (line <= mme.line) return;
+    mme.line = line;
+    int n = 0;
+    for (int i = 0; i < mme.win.n; i++)
+        if (mme.win.win[i].w >= line && mme.win.win[i].x) mme.win.win[n++] = mme.win.win[i];
+    mme.win.n = n;
+}
+
+static sds mmeCompose(int dbid, const char *name, size_t len) {
+    uint64_t dbid_be = htonu64((uint64_t)(uint32_t)dbid);
+    if (mme.mk == NULL) mme.mk = sdsempty();
+    sdsclear(mme.mk);
+    mme.mk = sdscatlen(mme.mk, &dbid_be, sizeof(dbid_be));
+    mme.mk = sdscatlen(mme.mk, name, len);
+    return mme.mk;
+}
+
+static sds mmeComposed(const char *mvcc_key, size_t len) {
+    if (mme.mk == NULL) mme.mk = sdsempty();
+    sdsclear(mme.mk);
+    mme.mk = sdscatlen(mme.mk, mvcc_key, len);
+    return mme.mk;
+}
+
+static uint64_t mmeClockOf(sds mk) {
+    if (server.mvcc_key_clock == NULL) return 0;
+    dictEntry *de = dictFind(server.mvcc_key_clock, mk);
+    uint64_t *clockp = de ? dictGetVal(de) : NULL;
+    return clockp ? *clockp : 0;
+}
+
+/* The value of the key of mk, or NULL. The name of the key is then in mme.name. */
+static robj *mmeLookup(sds mk, int *dbid) {
+    if (sdslen(mk) < sizeof(uint64_t)) return NULL;
+    uint64_t dbid_be;
+    memcpy(&dbid_be, mk, sizeof(dbid_be));
+    uint64_t id = ntohu64(dbid_be);
+    if (id >= (uint64_t)server.dbnum || server.db[id] == NULL) return NULL;
+    if (mme.name == NULL) mme.name = sdsempty();
+    sdsclear(mme.name);
+    mme.name = sdscatlen(mme.name, mk + sizeof(uint64_t), sdslen(mk) - sizeof(uint64_t));
+    if (dbid) *dbid = (int)id;
+    return dbFind(server.db[id], mme.name);
+}
+
+/* Return 1 if the key clock of the key is in its term: the key exists and has no TTL. */
+static int mmeClockCounts(sds mk) {
+    robj *o = mmeLookup(mk, NULL);
+    return o != NULL && objectGetExpire(o) == -1;
+}
+
+/* The term of a key now: the hash of its key clock, its list term and its content term, if it exists without a TTL. */
+static uint64_t mmeKeyTerm(sds mk) {
+    mme.walks++;
+    int dbid = 0;
+    robj *o = mmeLookup(mk, &dbid);
+    if (o == NULL || objectGetExpire(o) != -1) return 0;
+    return replicationMMKeyClockTerm(mk) ^ mmListKeyTerm(mk) ^ mmContentKeyTerm(dbid, mme.name, o);
+}
+
+/* ---------------------------------------------------------------------------------------------------------------- */
+
+static void mmeEpochFree(mmeEpoch *e) {
+    if (e->keys) dictRelease(e->keys);
+    e->keys = NULL;
+}
+
+static void mmeEpochInvalid(mmeEpoch *e) {
+    if (e->valid) mme.invalid++;
+    e->valid = 0;
+    mmeEpochFree(e);
+}
+
+static void mmeDropEpoch(int i) {
+    mmeEpochFree(&mme.ep[i]);
+    memmove(&mme.ep[i], &mme.ep[i + 1], sizeof(mme.ep[0]) * (mme.nep - i - 1));
+    mme.nep--;
+}
+
+static void mmeInvalidateEpochs(void) {
+    for (int i = 0; i < mme.nep; i++) mmeEpochInvalid(&mme.ep[i]);
+}
+
+static void mmeUpdateLine(void) {
+    long long line = mme.next_j - 1;
+    for (int i = 0; i < mme.nep; i++)
+        if (mme.ep[i].j - 1 < line) line = mme.ep[i].j - 1;
+    mmeSetLine(line);
+}
+
+/* Track the epochs that start at or before clock: epoch j starts one second before its boundary. Each event calls this
+ * before it changes data, so an epoch sees all writes of its last second. The first epoch is the next one that starts
+ * after the first call: the events before were not seen. An epoch needs the windows from one second before its
+ * boundary on, so it starts after the line. */
+static void mmeObserve(uint64_t clock) {
+    long long last = mmeWin(clock) + 1;
+    if (mme.next_j == 0) mme.next_j = last + 1;
+    if (last < mme.next_j) return;
+    long long first = last - MME_TRACK + 1;
+    if (first < mme.line + 1) first = mme.line + 1;
+    if (mme.next_j < first) {
+        mme.skipped += (unsigned long long)(first - mme.next_j);
+        mme.next_j = first;
+    }
+    for (; mme.next_j <= last; mme.next_j++) {
+        if (mme.nep == MME_TRACK) {
+            mme.skipped++;
+            continue;
+        }
+        mmeEpoch *e = &mme.ep[mme.nep++];
+        e->j = mme.next_j;
+        e->valid = mmeRouting();
+        e->keys = NULL;
+    }
+    mmeUpdateLine();
+}
+
+static mmeKey *mmeEpochKey(mmeEpoch *e, sds mk) {
+    if (e->keys == NULL) return NULL;
+    dictEntry *de = dictFind(e->keys, mk);
+    return de ? dictGetVal(de) : NULL;
+}
+
+static void mmeEpochKeyAdd(mmeEpoch *e, sds mk, int excluded, uint64_t before) {
+    if (e->keys == NULL) e->keys = dictCreate(&sdsKeyHeapPointerValueDictType);
+    if (dictSize(e->keys) >= MME_KEYS_MAX) {
+        mmeEpochInvalid(e);
+        return;
+    }
+    mmeKey *k = zmalloc(sizeof(*k));
+    k->excluded = excluded;
+    k->before = before;
+    dictAdd(e->keys, sdsdup(mk), k);
+}
+
+/* ---------------------------------------------------------------------------------------------------------------- */
+
+/* The terms are computed again before the next epoch (replicationMMEpochRebuild()): after a load, a merge, a flush, or
+ * more pending keys than MME_PENDING_MAX in one execution unit. The tracked epochs are not valid. */
+void mmEpochInvalidate(void) {
+    mme.dirty = 1;
+    if (mme.pending) dictEmpty(mme.pending, NULL);
+    mmeInvalidateEpochs();
+}
+
+/* Change the term of the key mk by h. The change goes to the window of the key clock that the key had at its first
+ * change of this execution unit, as all its changes up to mmEpochSettle(). The cause of the change is the clock of the
+ * write that names the key (mmEpochWriteTouched(): an applied frame, or a local write when it is propagated), not the
+ * time of the change: a write in a transaction has the clock of the transaction, and the list term of a frame changes
+ * at the end of the execution unit. A change of a key that no write of the execution unit names gets the highest clock
+ * of its writes, and without a write the current clock. */
+static void mmeRoute(sds mk, uint64_t h) {
+    uint64_t cause = mmeNow();
+    mmeObserve(cause);
+    if (mme.pending == NULL) mme.pending = dictCreate(&sdsKeyHeapPointerValueDictType);
+    dictEntry *de = dictFind(mme.pending, mk);
+    mmePending *pe;
+    if (de) {
+        pe = dictGetVal(de);
+    } else {
+        if (h == 0) return;
+        if (dictSize(mme.pending) >= MME_PENDING_MAX) {
+            mmEpochInvalidate();
+            return;
+        }
+        pe = zmalloc(sizeof(*pe));
+        pe->clock = mmeClockOf(mk);
+        pe->delta = 0;
+        pe->cause = cause;
+        pe->stamped = 0;
+        dictAdd(mme.pending, sdsdup(mk), pe);
+    }
+    if (cause > pe->cause) pe->cause = cause;
+    pe->delta ^= h;
+    mme.total ^= h;
+    mmeWindowToggle(mmeWin(pe->clock), h);
+}
+
+/* A content term of the key name in the database dbid changed by h (mm_content.c). */
+void mmEpochToggleKey(int dbid, const char *name, size_t len, uint64_t h) {
+    if (h == 0 || !mmeRouting()) return;
+    mmeRoute(mmeCompose(dbid, name, len), h);
+}
+
+/* A list term changed by h (mm_list.c). It counts only for a key that exists without a TTL. */
+void mmEpochToggleComposed(const char *mvcc_key, size_t len, uint64_t h) {
+    if (h == 0 || !mmeRouting()) return;
+    sds mk = mmeComposed(mvcc_key, len);
+    if (mmeClockCounts(mk)) mmeRoute(mk, h);
+}
+
+/* Stop (on 1) or start again (on 0) the changes, while a digest is computed again with the same result
+ * (mmListDigestRecompute() gives each list term again). */
+void mmEpochPause(int on) {
+    mme.paused += on ? 1 : -1;
+}
+
+/* The key clock entry of a key changes from the hash old_h to new_h (0: no entry). Call it before the table changes, so
+ * the key keeps its old window up to mmEpochSettle(). The key clock of a key that does not count has no term. */
+void mmEpochKeyClockChange(const char *mvcc_key, size_t len, uint64_t old_h, uint64_t new_h) {
+    if (!mmeRouting()) return;
+    sds mk = mmeComposed(mvcc_key, len);
+    if (mmeClockCounts(mk)) mmeRoute(mk, old_h ^ new_h);
+}
+
+/* A key was added (old NULL), replaced, or removed (val NULL) in db.c: its key clock and list terms count only while it
+ * exists without a TTL. A replace keeps the TTL of the key, so it changes nothing here. Call it after the key is in the
+ * table and before the list hook for an add, after the list hook for a remove. */
+void mmEpochKeyChanged(serverDb *db, robj *key, robj *old, robj *val) {
+    if ((old != NULL) == (val != NULL) || !mmeRouting() || db == NULL || db->id < 0 || server.db[db->id] != db) return;
+    if (objectGetExpire(val ? val : old) != -1) return;
+    sds name = objectGetVal(key);
+    sds mk = mmeCompose(db->id, name, sdslen(name));
+    mmeRoute(mk, replicationMMKeyClockTerm(mk) ^ mmListKeyTerm(mk));
+}
+
+/* The TTL of a key changed: a key that gets a TTL loses its key clock and list terms, a key that loses its TTL gets
+ * them. Call it after the change and before the list hook. */
+void mmEpochExpireChanged(serverDb *db, robj *key, long long old_when, long long new_when) {
+    if ((old_when == -1) == (new_when == -1) || !mmeRouting() || db == NULL || db->id < 0 || server.db[db->id] != db) return;
+    sds name = objectGetVal(key);
+    sds mk = mmeCompose(db->id, name, sdslen(name));
+    mmeRoute(mk, replicationMMKeyClockTerm(mk) ^ mmListKeyTerm(mk));
+}
+
+/* End the changes of one key: a key in another window moves with its full term. A key of the old part of an epoch that
+ * a write at or after the boundary changed keeps its term from before this execution unit in the epoch. */
+static void mmeSettleKey(sds mk, mmePending *pe) {
+    if (!pe->stamped && mme.unit_ts) pe->cause = mme.unit_ts;
+    long long wa = mmeWin(pe->clock), wb = mmeWin(mmeClockOf(mk));
+    int move = wa != wb && (wa >= mme.line || wb >= mme.line);
+    int freeze[MME_TRACK] = {0}, any = 0;
+    for (int i = 0; i < mme.nep; i++) {
+        mmeEpoch *e = &mme.ep[i];
+        if (!e->valid || pe->cause < mmeBoundary(e) || wa >= e->j - 1 || mmeEpochKey(e, mk)) continue;
+        freeze[i] = 1;
+        any = 1;
+    }
+    if (!move && !any) return;
+    uint64_t t = mmeKeyTerm(mk);
+    if (move) {
+        mmeWindowToggle(wa, t);
+        mmeWindowToggle(wb, t);
+    }
+    for (int i = 0; i < mme.nep; i++)
+        if (freeze[i] && mme.ep[i].valid) mmeEpochKeyAdd(&mme.ep[i], mk, 0, t ^ pe->delta);
+}
+
+/* The end of an execution unit (a command, an AOF command, an event loop iteration): settle each pending key. Not while
+ * a content frame is open: the content of its keys is not final. */
+void mmEpochSettle(void) {
+    if (mmContentInFrame()) return;
+    if (mme.pending && dictSize(mme.pending)) {
+        if (mmeRouting()) {
+            dictIterator *di = dictGetIterator(mme.pending);
+            dictEntry *de;
+            while ((de = dictNext(di)) != NULL) mmeSettleKey(dictGetKey(de), dictGetVal(de));
+            dictReleaseIterator(di);
+        }
+        dictEmpty(mme.pending, NULL);
+    }
+    mme.unit_ts = 0;
+}
+
+/* A write with the clock ts (a frame after it was applied, or a local write when it gets its clock) wrote the keys of
+ * argv. A pending change of a key of the write gets ts as its cause. Then for each tracked epoch with a boundary after
+ * ts:
+ * - ts in the last second before the boundary: the key is excluded from the epoch, if its key clock is still older than
+ *   that second (the write did not change the key clock) or if the key is frozen (the write came after a newer write)
+ * - ts older: a frozen key makes the epoch not valid, the node cannot know the state of the key at the cut
+ * Call it for each frame, also if it did not change the data: all nodes exclude the same keys. */
+void mmEpochWriteTouched(struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts) {
+    if (!mmeRouting() || cmd == NULL || dbid < 0) return;
+    if (ts == 0) ts = mmeNow();
+    mmeObserve(ts);
+    if (ts > mme.unit_ts) mme.unit_ts = ts;
+    int pending = mme.pending && dictSize(mme.pending);
+    int any = 0;
+    for (int i = 0; i < mme.nep; i++)
+        if (mme.ep[i].valid && ts < mmeBoundary(&mme.ep[i])) any = 1;
+    if (!any && !pending) return;
+    getKeysResult result;
+    initGetKeysResult(&result);
+    int numkeys = getKeysFromCommandWithSpecs(cmd, argv, argc, GET_KEYSPEC_DEFAULT, &result);
+    for (int k = 0; k < numkeys; k++) {
+        int pos = result.keys[k].pos;
+        if (pos < 0 || pos >= argc || (result.keys[k].flags & CMD_KEY_RO) || !sdsEncodedObject(argv[pos])) continue;
+        sds name = objectGetVal(argv[pos]);
+        sds mk = mmeCompose(dbid, name, sdslen(name));
+        dictEntry *pde = pending ? dictFind(mme.pending, mk) : NULL;
+        mmePending *pe = pde ? dictGetVal(pde) : NULL;
+        if (pe && (!pe->stamped || ts > pe->cause)) {
+            pe->cause = ts;
+            pe->stamped = 1;
+        }
+        if (!any) continue;
+        long long w = mmeWin(mmeClockOf(mk));
+        for (int i = 0; i < mme.nep; i++) {
+            mmeEpoch *e = &mme.ep[i];
+            if (!e->valid || ts >= mmeBoundary(e)) continue;
+            mmeKey *ek = mmeEpochKey(e, mk);
+            if (ts + MM_EPOCH_US >= mmeBoundary(e)) {
+                if (ek)
+                    ek->excluded = 1;
+                else if (w < e->j - 1)
+                    mmeEpochKeyAdd(e, mk, 1, 0);
+            } else if (ek && !ek->excluded) {
+                mmeEpochInvalid(e);
+            }
+        }
+    }
+    getKeysFreeResult(&result);
+}
+
+/* ---------------------------------------------------------------------------------------------------------------- */
+
+/* Compute the total and the windows again (replicationMMEpochRebuild()): mmEpochRebuildEntry() for each key clock entry,
+ * mmEpochRebuildList() for each list state, then mmEpochRebuildEnd(). With check, the result goes to the check values
+ * (mmEpochCheck()), and the kept values do not change. Only a key with a key clock from the last second before the
+ * line on gets a walk: the next epoch starts after it. */
+void mmEpochRebuildBegin(int check) {
+    mme.checking = check;
+    mme.rebuilding = 1;
+    mme.rebuild_x = 0;
+    if (check) {
+        mme.chk.n = 0;
+        return;
+    }
+    mme.win.n = 0;
+    if (mme.pending) dictEmpty(mme.pending, NULL);
+    mmeInvalidateEpochs();
+    mmeSetLine(mmeWin(mmeNow()) - 1);
+}
+
+/* A key clock entry with the hash h. */
+void mmEpochRebuildEntry(const char *mvcc_key, size_t len, uint64_t clock, uint64_t h) {
+    if (!mme.rebuilding) return;
+    sds mk = mmeComposed(mvcc_key, len);
+    if (!mmeClockCounts(mk)) return;
+    mme.rebuild_x ^= h;
+    long long w = mmeWin(clock);
+    if (w < mme.line) return;
+    uint64_t t = mmeKeyTerm(mk);
+    if (t) *mmeWindowSlot(mme.checking ? &mme.chk : &mme.win, w, 1) ^= t;
+}
+
+/* A list state with the term h. */
+void mmEpochRebuildList(const char *mvcc_key, size_t len, uint64_t h) {
+    if (!mme.rebuilding || h == 0) return;
+    if (mmeClockCounts(mmeComposed(mvcc_key, len))) mme.rebuild_x ^= h;
+}
+
+void mmEpochRebuildEnd(void) {
+    if (!mme.rebuilding) return;
+    mme.rebuilding = 0;
+    uint64_t total = mme.rebuild_x ^ mmContentDigest();
+    if (mme.checking) {
+        mme.chk_total = total;
+        mme.checking = 0;
+        return;
+    }
+    if (!mmeActive() || !mmContentTermsValid()) {
+        mme.ready = 0;
+        mme.dirty = 1;
+        return;
+    }
+    mme.total = total;
+    mme.ready = 1;
+    mme.dirty = 0;
+    mme.rebuilds++;
+}
+
+/* Return 1 if the terms are not valid and the node can compute them now. */
+int mmEpochNeedsRebuild(void) {
+    return mmeActive() && (!mme.ready || mme.dirty) && !server.loading && !server.async_loading && server.mm_merging == 0 &&
+           mmContentTermsValid() && !mmContentInFrame() && !mme.rebuilding && !mme.paused;
+}
+
+/* ---------------------------------------------------------------------------------------------------------------- */
+
+static void mmePushResult(long long j, uint64_t lsdb, uint64_t digest) {
+    if (mme.nres == MME_RESULTS) {
+        memmove(&mme.res[0], &mme.res[1], sizeof(mme.res[0]) * (MME_RESULTS - 1));
+        mme.nres--;
+    }
+    mme.res[mme.nres++] = (mmeResult){j, lsdb, digest};
+}
+
+/* The epoch digest of e: the total without the windows from one second before the boundary, without the current term of
+ * each key of the epoch that is still in the old part, with the frozen term of each frozen key. */
+static uint64_t mmeEpochDigest(mmeEpoch *e) {
+    uint64_t d = mme.total;
+    for (int i = 0; i < mme.win.n; i++)
+        if (mme.win.win[i].w >= e->j - 1) d ^= mme.win.win[i].x;
+    if (e->keys == NULL) return d;
+    dictIterator *di = dictGetIterator(e->keys);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        sds mk = dictGetKey(de);
+        mmeKey *k = dictGetVal(de);
+        if (mmeWin(mmeClockOf(mk)) < e->j - 1) d ^= mmeKeyTerm(mk);
+        if (!k->excluded) d ^= k->before;
+    }
+    dictReleaseIterator(di);
+    return d;
+}
+
+static void mmeReset(void) {
+    for (int i = 0; i < mme.nep; i++) mmeEpochFree(&mme.ep[i]);
+    mme.nep = 0;
+    mme.win.n = 0;
+    mme.ready = 0;
+    mme.dirty = 1;
+    mme.next_j = 0;
+    mme.line = 0;
+    mme.nres = 0;
+    if (mme.pending) dictEmpty(mme.pending, NULL);
+}
+
+/* Each serverCron(): compute the terms again if they are not valid, track new epochs, and close the oldest tracked
+ * epochs when this node has all frames of their cut (replicationMMEpochCanClose()). During a load or a merge no epoch is
+ * valid (mmeRouting()). An epoch that stays open MME_OPEN_MAX seconds goes. */
+void mmEpochCron(void) {
+    if (!mmeActive()) {
+        if (mme.ready || mme.nep || mme.nres) mmeReset();
+        return;
+    }
+    if (mmEpochNeedsRebuild()) replicationMMEpochRebuild(0);
+    if (!mmeRouting()) mmeInvalidateEpochs();
+    mmEpochSettle();
+    uint64_t now = mmeNow();
+    mmeObserve(now);
+    while (mme.nep > 0) {
+        mmeEpoch *e = &mme.ep[0];
+        uint64_t lsdb = 0;
+        int closable = replicationMMEpochCanClose(mmeBoundary(e), &lsdb);
+        if (!closable && mmeWin(now) - e->j < MME_OPEN_MAX) break;
+        if (closable && e->valid) {
+            mmePushResult(e->j, lsdb, mmeEpochDigest(e));
+            mme.closed++;
+        } else {
+            mmeEpochInvalid(e);
+        }
+        mmeDropEpoch(0);
+    }
+    mmeUpdateLine();
+}
+
+/* The newest result. Return 0 if there is none. */
+int mmEpochLatest(long long *epoch, uint64_t *lsdb, uint64_t *digest) {
+    if (mme.nres == 0) return 0;
+    mmeResult *r = &mme.res[mme.nres - 1];
+    *epoch = r->j;
+    *lsdb = r->lsdb;
+    *digest = r->digest;
+    return 1;
+}
+
+/* The result of an epoch. Return 0 if this node has no valid result for it. */
+int mmEpochResult(long long epoch, uint64_t *lsdb, uint64_t *digest) {
+    for (int i = mme.nres - 1; i >= 0; i--) {
+        if (mme.res[i].j != epoch) continue;
+        *lsdb = mme.res[i].lsdb;
+        *digest = mme.res[i].digest;
+        return 1;
+    }
+    return 0;
+}
+
+/* The oldest epoch that this node can still have a result for: a result of a peer for an older epoch has no match here. */
+long long mmEpochOldestResult(void) {
+    if (mme.nres == MME_RESULTS) return mme.res[0].j;
+    return mme.nres ? mme.res[0].j : (long long)mmeWin(mmeNow()) - MME_OPEN_MAX;
+}
+
+/* DEBUG MM-DIGEST-CHECK: the total and the windows, computed again from the data, are the kept values. */
+int mmEpochCheck(char **err) {
+    *err = NULL;
+    if (!mmeActive() || !mme.ready || mme.dirty) return 1;
+    mmEpochSettle();
+    replicationMMEpochRebuild(1);
+    sds e = NULL;
+    if (mme.chk_total != mme.total)
+        e = sdscatprintf(sdsempty(), "epoch total %016llx, computed %016llx", (unsigned long long)mme.total, (unsigned long long)mme.chk_total);
+    for (int i = 0; e == NULL && i < mme.win.n; i++)
+        if (mmeWindowGet(&mme.chk, mme.win.win[i].w) != mme.win.win[i].x) e = sdscatprintf(sdsempty(), "epoch window %lld", mme.win.win[i].w);
+    for (int i = 0; e == NULL && i < mme.chk.n; i++)
+        if (mmeWindowGet(&mme.win, mme.chk.win[i].w) != mme.chk.win[i].x) e = sdscatprintf(sdsempty(), "epoch window %lld", mme.chk.win[i].w);
+    if (e == NULL) return 1;
+    *err = zstrdup(e);
+    sdsfree(e);
+    return 0;
+}
+
+char *mmEpochInfo(char *info) {
+    long long last = mme.nres ? mme.res[mme.nres - 1].j : 0;
+    uint64_t digest = mme.nres ? mme.res[mme.nres - 1].digest : 0;
+    unsigned long keys = 0;
+    for (int i = 0; i < mme.nep; i++)
+        if (mme.ep[i].keys) keys += dictSize(mme.ep[i].keys);
+    return sdscatprintf(info,
+                        "mm_epoch_last:%lld\r\nmm_epoch_digest:%016llx\r\nmm_epoch_closed:%llu\r\nmm_epoch_invalid:%llu\r\n"
+                        "mm_epoch_skipped:%llu\r\nmm_epoch_tracked:%d\r\nmm_epoch_keys:%lu\r\nmm_epoch_windows:%d\r\n"
+                        "mm_epoch_walks:%llu\r\nmm_epoch_rebuilds:%llu\r\n",
+                        last, (unsigned long long)digest, mme.closed, mme.invalid, mme.skipped, mme.nep, keys, mme.win.n,
+                        mme.walks, mme.rebuilds);
+}

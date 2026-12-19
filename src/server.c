@@ -1715,6 +1715,7 @@ long long serverCron(struct aeEventLoop *eventLoop, long long id, void *clientDa
     /* Handle background operations on databases. */
     databasesCron();
     replicationMVCCGcCron();
+    if (server.mm_content_tracking) mmEpochCron();
 
     /* Start a scheduled AOF rewrite if this was requested by the user while
      * a BGSAVE was in progress. We don't start the rewrite if there is an
@@ -4316,6 +4317,7 @@ void postExecutionUnitOperations(void) {
         /* Module subsystem post-execution-unit logic */
         modulePostExecutionUnitOperations();
     }
+    if (server.mm_content_tracking) mmEpochSettle();
     if (server.mm_expire_pending && listLength(server.mm_expire_pending)) {
         enterExecutionUnit(1, 0);
         replicationMMExpirePendingRun();
@@ -7003,6 +7005,7 @@ static sds genMultiMasterInfoString(sds info) {
             int mm_hold_unsupported = 0;
             long long replay_lag_ms = 0;
             int mm_digest_unsupported = 0;
+            int mm_epoch_unsupported = 0;
             int mm_links_unsupported = 0;
             int mm_boot_unsupported = 0;
             int mm_cover_unsupported = 0;
@@ -7035,6 +7038,7 @@ static sds genMultiMasterInfoString(sds info) {
                     if (runtime->peer_origin_id) peer_origin = runtime->peer_origin_id;
                     mm_clock_unsupported = runtime->mm_clock_unsupported;
                     mm_digest_unsupported = runtime->mm_digest_unsupported;
+                    mm_epoch_unsupported = runtime->mm_epoch_unsupported;
                     mm_links_unsupported = runtime->mm_links_unsupported;
                     mm_boot_unsupported = runtime->mm_boot_unsupported;
                     mm_cover_unsupported = runtime->mm_cover_unsupported;
@@ -7069,7 +7073,7 @@ static sds genMultiMasterInfoString(sds info) {
                 }
             }
             info = sdscatprintf(info,
-                                "master_%lu:host=%s,port=%d,state=%s,active=%d,offset=%lld,last_io_seconds_ago=%d,replay_last_sent=%llu,replay_last_acked=%llu,replay_backlog=%llu,replay_tx_frames=%llu,replay_rx_frames=%llu,replay_ack_frames=%llu,replay_pending_frames=%llu,replay_pending_dropped=%llu,replay_fullsync_requests=%llu,replay_fullsync_required=%d,replicates_from_us=%d,links_to_us=%d,origin=%s,mm_clock_sent=%llu,mm_clock_unsupported=%d,mm_digest_unsupported=%d,mm_links_unsupported=%d,mm_boot_unsupported=%d,mm_cover_unsupported=%d,repair_pending=%d,clock_offset_us=%lld,clock_rtt_us=%lld,mm_hold_unsupported=%d,replay_lag_ms=%lld\r\n",
+                                "master_%lu:host=%s,port=%d,state=%s,active=%d,offset=%lld,last_io_seconds_ago=%d,replay_last_sent=%llu,replay_last_acked=%llu,replay_backlog=%llu,replay_tx_frames=%llu,replay_rx_frames=%llu,replay_ack_frames=%llu,replay_pending_frames=%llu,replay_pending_dropped=%llu,replay_fullsync_requests=%llu,replay_fullsync_required=%d,replicates_from_us=%d,links_to_us=%d,origin=%s,mm_clock_sent=%llu,mm_clock_unsupported=%d,mm_digest_unsupported=%d,mm_links_unsupported=%d,mm_boot_unsupported=%d,mm_cover_unsupported=%d,repair_pending=%d,clock_offset_us=%lld,clock_rtt_us=%lld,mm_hold_unsupported=%d,replay_lag_ms=%lld,mm_epoch_unsupported=%d\r\n",
                                 upstream_id, host, port, upstream_state, is_current ? 1 : 0, upstream_offset,
                                 upstream_last_io,
                                 replay_last_sent_id, replay_last_acked_id, replay_backlog,
@@ -7077,7 +7081,7 @@ static sds genMultiMasterInfoString(sds info) {
                                 replay_pending_frames, replay_pending_dropped,
                                 replay_fullsync_requests, replay_fullsync_required, replicates_from_us, links_to_us,
                                 peer_origin, mm_clock_sent, mm_clock_unsupported, mm_digest_unsupported, mm_links_unsupported, mm_boot_unsupported, mm_cover_unsupported, repair_pending,
-                                clock_offset, clock_rtt, mm_hold_unsupported, replay_lag_ms);
+                                clock_offset, clock_rtt, mm_hold_unsupported, replay_lag_ms, mm_epoch_unsupported);
             upstream_id++;
         }
     }

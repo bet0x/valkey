@@ -33,6 +33,9 @@ void mmContentCron(void);
 
 uint64_t mmContentDigest(void);
 uint64_t mmContentSlotDigest(int slot);
+int mmContentTermsValid(void);
+int mmContentInFrame(void);
+uint64_t mmContentKeyTerm(int dbid, char *name, struct serverObject *o);
 int mmContentCheck(char **err);
 unsigned long mmContentLargeKeys(void);
 unsigned long long mmContentFullWrites(void);
