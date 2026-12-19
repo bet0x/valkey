@@ -285,6 +285,53 @@ start_server {overrides {save {}}} {
         assert_equal 0 [s 0 mm_divergence_detected]
     }
 
+    # A key that a partial write makes again after a DEL: the GC of A removes the tombstone before the write, B gets
+    # the write while it has the tombstone. The data is the same: the digests must be the same while B keeps the
+    # tombstone (also the epoch digests, for more than the confirm time), and the GC of B must remove it.
+    test {MM GC: a partial write that makes a deleted key again leaves the same key clocks on all nodes} {
+        $nodeA debug mm-gc-pause 1
+        $nodeB debug mm-gc-pause 1
+        set before [s -1 mvcc_key_clock_entries]
+        $nodeA set gcmade:k 5
+        $nodeA del gcmade:k
+        wait_for_condition 100 100 {
+            [mm_digests_match $nodeA $nodeB $idA $idB] && [s -1 mvcc_key_clock_entries] == $before + 1 &&
+            [s 0 mvcc_key_clock_entries] == $before + 1
+        } else {
+            fail "the tombstone did not get to B"
+        }
+        $nodeA debug mm-gc-pause 0
+        wait_for_condition 50 100 {
+            [s -1 mvcc_key_clock_entries] == $before
+        } else {
+            fail "the GC of A did not remove the tombstone"
+        }
+        $nodeA incrby gcmade:k 3
+        wait_for_condition 100 100 {
+            [$nodeB get gcmade:k] eq {3}
+        } else {
+            fail "the partial writes did not get to B"
+        }
+        assert_equal [expr {$before + 1}] [s 0 mvcc_key_clock_entries]
+        wait_for_condition 50 100 {
+            [mm_digests_match $nodeA $nodeB $idA $idB]
+        } else {
+            fail "the tombstone that the partial write passed is in the digest of B: [s -1 mm_digest] [s 0 mm_digest]"
+        }
+        after 3000
+        assert_equal 0 [s -1 mm_divergence_detected]
+        assert_equal 0 [s 0 mm_divergence_detected]
+        $nodeB debug mm-gc-pause 0
+        wait_for_condition 50 100 {
+            [s 0 mvcc_key_clock_entries] == $before && [mm_digests_match $nodeA $nodeB $idA $idB] &&
+            [s -1 mvcc_gc_busy] == 0 && [s 0 mvcc_gc_busy] == 0
+        } else {
+            fail "the key clocks are different: A [s -1 mvcc_key_clock_entries] B [s 0 mvcc_key_clock_entries], digests [s -1 mm_digest] [s 0 mm_digest]"
+        }
+        assert_equal 0 [s -1 mm_divergence_detected]
+        assert_equal 0 [s 0 mm_divergence_detected]
+    }
+
     test {MM GC: a full scan of large tables takes seconds, not minutes} {
         $nodeA debug mm-gc-pause 1
         $nodeB debug mm-gc-pause 1

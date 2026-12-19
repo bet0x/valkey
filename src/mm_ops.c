@@ -55,6 +55,7 @@ int replicationMMFieldTtlRegs(int dbid, robj *key, uint64_t ts, const char *tie_
 void replicationMMFieldTtlCross(int dbid, robj *key, sds name);
 robj **replicationMMFullKeyArgv(int dbid, robj *key, int *argcp);
 void replicationMMFold(int dbid, robj *key, uint64_t ts);
+void replicationMMOpsMakesKey(int dbid, robj *key, uint64_t ts, const char *tie_break);
 int hllMergeObject(serverDb *db, robj *key, robj *hll);
 int hllApplyObject(robj *o, robj **ele, int n, robj *hll);
 sds hllCanonical(robj *o);
@@ -1137,11 +1138,13 @@ static int mmoStringRange(const mmoEntry *en, robj **argv, int argc, uint64_t le
 /* Keep in en the undo record of a string write: the bytes of the range that the write changes and the old length,
  * or the full value (INCRBYFLOAT, HyperLogLog, a command that is not valid). The undo of a counter write subtracts
  * its delta (MMO_DELTA). A HyperLogLog write after an entry of a run of HyperLogLog writes (prev, the entry before en in
- * the log) keeps no value (MMO_HLLRUN, mmoHllBefore()). INCREX can change the TTL: it also keeps the old TTL. */
+ * the log) keeps no value (MMO_HLLRUN, mmoHllBefore()). INCREX can change the TTL: it also keeps the old TTL. A write
+ * that makes the key marks an older key clock as a tombstone that it passed (replicationMMOpsMakesKey()). */
 static void mmoCaptureString(serverDb *db, robj *key, mmoEntry *en, robj **argv, int argc, mmoEntry *prev) {
     robj *o = dbFind(db, objectGetVal(key));
     if (o == NULL) {
         en->flags |= MMO_CREATED;
+        replicationMMOpsMakesKey(db->id, key, en->ts, en->tb);
         return;
     }
     if (o->type != OBJ_STRING) return;
@@ -1174,10 +1177,13 @@ static void mmoCaptureString(serverDb *db, robj *key, mmoEntry *en, robj **argv,
     decrRefCount(dec);
 }
 
+/* Keep in en the undo record of an element write. A write that makes the key marks an older key clock as a tombstone
+ * that it passed (replicationMMOpsMakesKey()). */
 static void mmoCaptureElement(serverDb *db, robj *key, mmoEntry *en) {
     robj *o = dbFind(db, objectGetVal(key));
     if (o == NULL) {
         en->flags |= MMO_CREATED;
+        replicationMMOpsMakesKey(db->id, key, en->ts, en->tb);
         return;
     }
     if (en->kind == MMO_HASH && o->type == OBJ_HASH) {

@@ -5517,9 +5517,19 @@ static uint64_t mvccDigestKeyHash(sds mvcc_key) {
     return siphash((const uint8_t *)mvcc_key, sdslen(mvcc_key), mm_digest_seed);
 }
 
-/* Hash of one key clock from its parts: (hash of the database and key, clock, tie-break). 0 if the clock is 0. */
+/* The mark at the end of the tie-break of a key clock that a partial write passed (replicationMMOpsMakesKey()). */
+#define MVCC_TIE_MADE_OVER '#'
+
+/* Return 1 if the tie-break has the mark of replicationMMOpsMakesKey(). */
+static int mvccTieBreakMadeOver(const char *tie_break) {
+    size_t len = tie_break ? strlen(tie_break) : 0;
+    return len && tie_break[len - 1] == MVCC_TIE_MADE_OVER;
+}
+
+/* Hash of one key clock from its parts: (hash of the database and key, clock, tie-break). 0 if the clock is 0, and 0
+ * for a tombstone that a partial write passed (mvccTieBreakMadeOver()): some nodes removed it before the write came. */
 static uint64_t mvccDigestOf(uint64_t key_hash, uint64_t clock, const char *tie_break) {
-    if (clock == 0) return 0;
+    if (clock == 0 || mvccTieBreakMadeOver(tie_break)) return 0;
     uint64_t parts[3];
     parts[0] = htonu64(key_hash);
     parts[1] = htonu64(clock);
@@ -6305,6 +6315,28 @@ static int mvccClockIsNewer(uint64_t ts, const char *tie_break, const mvccClock 
     if (ts != c->ts) return ts > c->ts;
     if (tie_break == NULL || c->tie_break == NULL) return 1;
     return strcmp(tie_break, c->tie_break) > 0;
+}
+
+static mvccKeyElems *mvccGetKeyElems(int dbid, robj *keyobj, int create);
+
+/* A partial write with the clock (ts, tie_break) makes the key, which does not exist (mm_ops.c). A partial write does
+ * not set the key clock, so a key clock that is older is the tombstone of the write that removed the key. The GC of a
+ * node can remove that tombstone before the partial write comes, and another node can get the partial write first and
+ * keep it. The data is then the same, but the key clocks are not. Thus the tombstone gets a mark at the end of its
+ * tie-break: it still refuses the older writes, it has no term in the digests (mvccDigestOf()), and the GC removes it
+ * as the tombstone of a key that does not exist (mvccGcKeyClockScan()). The element entry of the key stays valid: its key
+ * clock gets the mark too (mvccGetKeyElems()). The mark goes with the tie-break to the RDB, the AOF and a full sync. */
+void replicationMMOpsMakesKey(int dbid, robj *key, uint64_t ts, const char *tie_break) {
+    if (server.mvcc_key_clock == NULL || dbid < 0 || key == NULL) return;
+    uint64_t clock = mvccGetKeyClock(dbid, key);
+    char *old = mvccGetKeyTieBreak(dbid, key);
+    mvccClock c = {clock, old};
+    if (clock == 0 || mvccTieBreakMadeOver(old) || !mvccClockIsNewer(ts, tie_break, &c)) return;
+    mvccKeyElems *e = mvccGetKeyElems(dbid, key, 0);
+    sds marked = sdscatlen(sdsnew(old ? old : ""), "#", 1);
+    mvccSetKeyClockAndTieBreak(dbid, key, clock, marked);
+    if (e) mvccClockSet(&e->key, clock, marked);
+    sdsfree(marked);
 }
 
 /* Return 1 if a clock that mvccClockIsNewer() accepts is a real change: a newer clock, or the same clock with a different tie-break. */
@@ -7825,6 +7857,12 @@ static int mvccComposedKeyExists(sds mvcc_key) {
     return exists;
 }
 
+/* Return 1 if the key clock of an existing key is a tombstone that a partial write passed (mvccTieBreakMadeOver()). */
+static int mvccKeyClockMadeOver(sds mvcc_key) {
+    dictEntry *de = server.mvcc_key_tie_break ? dictFind(server.mvcc_key_tie_break, mvcc_key) : NULL;
+    return de && mvccTieBreakMadeOver(dictGetVal(de));
+}
+
 static void mvccGcKeyClockScan(void *privdata, void *entry) {
     const dictEntry *de = entry;
     mvccGcScan *gc = privdata;
@@ -7835,7 +7873,7 @@ static void mvccGcKeyClockScan(void *privdata, void *entry) {
         cutoff = gc->slot_cutoffs[mvccComposedKeySlot(mvcc_key)];
         if (gc->age_cutoff > cutoff) cutoff = gc->age_cutoff;
     }
-    if (clockp == NULL || *clockp >= cutoff || mvccComposedKeyExists(mvcc_key)) return;
+    if (clockp == NULL || *clockp >= cutoff || (mvccComposedKeyExists(mvcc_key) && !mvccKeyClockMadeOver(mvcc_key))) return;
     gc->found++;
     if (!gc->count_only) listAddNodeTail(gc->victims, sdsdup(mvcc_key));
 }
