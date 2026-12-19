@@ -1521,20 +1521,24 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         }
     }
 
-    test {MM ops: an old delete of a hash keeps a newer field with a newer field TTL write with a TTL before its clock in any order} {
+    test {MM ops: an old delete of a hash keeps a newer field with a newer field TTL write with a TTL before its clock in any order, also with newer partial writes} {
         lassign [mmo_ttl_clocks] t at m
         set x [expr {($t + 150000) / 1000}]
         set r "$m HPEXPIREAT KEY $at FIELDS 1 h"
+        set i "[expr {$t + 400000}] OP HINCRBY h 5"
         set base [list "$t HSET KEY f 1 g 1" "[expr {$t + 200000}] HSET KEY h 1"]
         set cases [list \
             p [list "[expr {$t + 100000}] PEXPIREAT KEY $x" $r] [list h 1 $at] \
             d [list "[expr {$t + 100000}] DEL KEY" $r] [list h 1 $at] \
             s [list "[expr {$t + 100000}] SET KEY v PXAT $x" $r] [list h 1 $at] \
+            pi [list "[expr {$t + 100000}] PEXPIREAT KEY $x" $r $i] [list h 6 $at] \
+            di [list "[expr {$t + 100000}] DEL KEY" $r $i] [list h 6 $at] \
+            si [list "[expr {$t + 100000}] SET KEY v PXAT $x" $r $i] [list h 6 $at] \
         ]
         foreach {name frames want} $cases {
             assert_equal [list $want -1] [mmo_fconverge $peer o:fo:$name $base $frames]
         }
-        foreach {name n} {p 2 d 2 s 2} {
+        foreach {name n} {p 2 d 2 s 2 pi 6 di 6 si 6} {
             for {set j 0} {$j < $n} {incr j} {
                 wait_for_condition 50 100 {[mmo_fields $B o:fo:$name:$j] eq [mmo_fields r o:fo:$name:$j]} else {
                     fail "o:fo:$name:$j differs: r=[mmo_fields r o:fo:$name:$j] B=[mmo_fields $B o:fo:$name:$j]"

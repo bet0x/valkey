@@ -2131,7 +2131,8 @@ static void mmoAddToCounter(mmoKey *k, const mmoEntry *en, long long sum, uint64
     mmoEnd(&ctx);
 }
 
-/* A run of counter writes of one target that mmoUndoTail() undoes with one command: the sum of their deltas. */
+/* A run of counter writes of one target that mmoUndoTail() undoes with one command: the sum of their deltas. As for
+ * mmoUndo(), a hash field keeps its TTL also when the TTL is over at the time of the entries. */
 typedef struct mmoUndoRun {
     const mmoEntry *first;
     long long sum;
@@ -2140,7 +2141,11 @@ typedef struct mmoUndoRun {
 } mmoUndoRun;
 
 static void mmoUndoRunFlush(mmoKey *k, mmoUndoRun *r) {
-    if (r->n) mmoAddToCounter(k, r->first, -r->sum, r->ts);
+    if (r->n) {
+        server.mm_field_expire_hold += r->first->kind == MMO_HASH;
+        mmoAddToCounter(k, r->first, -r->sum, r->ts);
+        server.mm_field_expire_hold -= r->first->kind == MMO_HASH;
+    }
     if (r->n > 1) mmo.summed += r->n;
     mmo.undone += r->n;
     r->n = 0;
