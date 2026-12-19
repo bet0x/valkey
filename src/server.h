@@ -2599,6 +2599,7 @@ struct valkeyServer {
     unsigned long long mm_flow_guards;                           /* Links that held the writes near the limit that closes them. */
     int mm_sliced_links;                                         /* A multi-master link stopped its input for this event loop iteration. */
     unsigned long long mm_link_slices;                           /* Times that a multi-master link stopped its input at the end of its time slice or batch budget. */
+    unsigned long long mm_link_iteration_max_us;                 /* The longest time of the multi-master links in one event loop iteration. */
     int mm_ops_tracking;                                         /* Keys have logs of partial writes (mm_ops.c). */
     int mm_ops_pending;                                          /* Frames of partial writes wait for the end of an input batch (mmOpsFlushPending()). */
     char *mm_owned_keys;                                         /* multi-master-owned-keys: glob patterns of owned keys. */
@@ -3835,7 +3836,7 @@ void replicationMMAofRewriteStarted(void);
 void replicationMMAofRewriteEnded(int ok);
 void replicationMMQueueHeldLinks(void);
 int replicationMMLinkSlices(client *c);
-int replicationMMLinkSliceEnds(client *c, monotime start);
+int replicationMMLinkSliceEnds(client *c, monotime start, int first);
 void replicationMMLinkSliceDone(monotime start);
 void replicationMMLinkSlicesStart(void);
 void replicationMMMergeYield(unsigned long steps);

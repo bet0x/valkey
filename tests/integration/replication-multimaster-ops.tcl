@@ -1102,7 +1102,7 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         assert_equal OK [r debug mm-digest-check]
     }
 
-    test {MM ops: late range writes before a long log of range writes run again only the entries of their bytes} {
+    test {MM ops: late range writes before a long log of range writes run again only the entries of their bytes, to the work of one rewind in a batch} {
         set n 20000
         set t0 [expr {[clock microseconds] - 3600000000}]
         set script {for i = 1, tonumber(ARGV[1]) do redis.call('SETBIT', KEYS[1], i * 3, 1) end}
@@ -1120,15 +1120,15 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         set start [clock milliseconds]
         mmo_apply_fast o:tb $late
         set ms [expr {[clock milliseconds] - $start}]
-        assert_equal $rw [status r mm_ops_rewinds]
-        assert_equal [expr {$cm + 1000}] [status r mm_ops_commuted]
+        assert_lessthan [expr {[status r mm_ops_rewinds] - $rw}] 40
+        assert_morethan [expr {[status r mm_ops_commuted] - $cm}] 500
         if {!$::valgrind} { assert_lessthan $ms 1000 }
         assert_equal [r get o:tbr] [r get o:tb]
         r del o:tb o:tbr
         assert_equal OK [r debug mm-digest-check]
     }
 
-    test {MM ops: late APPEND writes before a long log of APPEND writes go in without a rewind} {
+    test {MM ops: late APPEND writes before a long log of APPEND writes go in without a rewind, to the work of one rewind in a batch} {
         set n 20000
         set t0 [expr {[clock microseconds] - 3600000000}]
         set script {for i = 1, tonumber(ARGV[1]) do redis.call('APPEND', KEYS[1], 'L') end}
@@ -1146,8 +1146,8 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         set start [clock milliseconds]
         mmo_apply_fast o:ta $late
         set ms [expr {[clock milliseconds] - $start}]
-        assert_equal $rw [status r mm_ops_rewinds]
-        assert_equal [expr {$cm + 500}] [status r mm_ops_commuted]
+        assert_lessthan [expr {[status r mm_ops_rewinds] - $rw}] 20
+        assert_morethan [expr {[status r mm_ops_commuted] - $cm}] 250
         if {!$::valgrind} { assert_lessthan $ms 2000 }
         assert_equal [r get o:tar] [r get o:ta]
         mmo_apply $peer o:ta [list "[expr {$t0 + 5}] OP APPEND ="]
@@ -3733,6 +3733,26 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         wait_for_condition 100 100 {[$R get o:ov] eq [$M get o:ov-seq]} else {fail "the replica differs"}
     }
 
+    test {MM ops: the late APPEND writes of one input batch that commute with a long log stop at the work of one rewind} {
+        set t [expr {[clock microseconds] + 5000000}]
+        set n 20000
+        set frames [list "$t SET KEY [string repeat a 32]"]
+        for {set i 1} {$i <= $n} {incr i} {lappend frames "[expr {$t + 10 * $i}] OP APPEND x"}
+        lappend frames "[expr {$t + 10 * $n + 10}] OP SETRANGE 0 b"
+        set late {}
+        for {set i 1} {$i <= 300} {incr i} {lappend late "[expr {$t + 10 * $i + 5}] OP APPEND y"}
+        mmo_apply_bulk o:sc-seq [lsort -integer -index 0 [concat $frames $late]]
+        mmo_apply_bulk o:sc $frames
+        set scanned [s mm_ops_scanned]
+        set batched [s mm_ops_batched]
+        mmo_apply_bulk o:sc $late
+        assert_equal [$M get o:sc-seq] [$M get o:sc]
+        assert_morethan [expr {[s mm_ops_batched] - $batched}] 0
+        assert_lessthan [expr {[s mm_ops_scanned] - $scanned}] [expr {400 * $n}]
+        assert_equal OK [$M debug mm-ops-check]
+        wait_for_condition 100 100 {[$R get o:sc] eq [$M get o:sc-seq]} else {fail "the replica differs"}
+    }
+
     test {MM ops: an input batch of a peer link ends when the rewinds of its late frames reach the hard cost} {
         set t [expr {[clock microseconds] + 5000000}]
         set n 70000
@@ -3852,4 +3872,51 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         assert_equal OK [$M debug mm-ops-check]
     }
 }
+}
+
+# The links of one event loop iteration (mm_link_iteration_max_us): a link has no share of the slice when the links before
+# it used the slice.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no}} {
+    r select 9
+    r debug mm-gc-pause 1
+
+    test {MM ops: the rewinds of two peer links with input in one event loop iteration run in two iterations} {
+        set t [expr {[clock microseconds] + 5000000}]
+        set n 60000
+        for {set k 0} {$k < 3} {incr k} {
+            set frames [list "$t SET KEY [string repeat a 32]"]
+            for {set i 1} {$i <= $n} {incr i} {lappend frames "[expr {$t + 10 * $i}] OP APPEND x"}
+            mmo_apply_bulk o:st$k $frames
+        }
+        set rw [s mm_ops_rewinds]
+        mmo_apply_bulk o:st2 [list "[expr {$t + 15}] OP SETRANGE 100 z"]
+        assert_equal 1 [expr {[s mm_ops_rewinds] - $rw}]
+        set one [s mm_link_iteration_max_us]
+        set links {}
+        for {set k 0} {$k < 2} {incr k} {
+            set c [valkey_deferring_client]
+            $c select 9
+            $c read
+            $c replconf capa rreplay-peer
+            $c read
+            lappend links $c
+        }
+        set sleeper [valkey_deferring_client]
+        $sleeper debug sleep 0.5
+        $sleeper flush
+        after 100
+        for {set k 0} {$k < 2} {incr k} {
+            set c [lindex $links $k]
+            set fr [mmo_frame o:st$k "[expr {$t + 15}] OP SETRANGE 100 z"]
+            $c rreplay [lindex $fr 0] 9 [incr ::mmo_rid] [lindex $fr 1] {*}[lrange $fr 2 end]
+            $c flush
+        }
+        assert_equal OK [$sleeper read]
+        foreach c $links {$c read; $c close}
+        $sleeper close
+        assert_equal 3 [expr {[s mm_ops_rewinds] - $rw}]
+        assert_lessthan [s mm_link_iteration_max_us] [expr {$one * 3 / 2}]
+        for {set k 0} {$k < 3} {incr k} {assert_equal [string range [r get o:st2] 0 120] [string range [r get o:st$k] 0 120]}
+        assert_equal OK [r debug mm-ops-check]
+    }
 }

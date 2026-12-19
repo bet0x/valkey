@@ -48,6 +48,7 @@
 #define MMO_BATCH_COST_MAX 65536
 #define MMO_BATCH_COST_HARD (8 * MMO_BATCH_COST_MAX)
 #define MMO_BATCH_FRAME_COST 64
+#define MMO_SCAN_COST 64
 
 uint64_t replicationMMNextLocalClock(void);
 int replicationMMOpIsFresh(int dbid, robj *keyobj, sds elem, uint64_t ts, const char *tie_break);
@@ -176,6 +177,7 @@ static struct {
     unsigned long long lost;
     unsigned long long gc_removed;
     unsigned long long commuted;
+    unsigned long long scanned;
     unsigned long long folds;
     unsigned long long folded;
     unsigned long long summed;
@@ -1805,11 +1807,18 @@ static void mmoEncodeEntry(sds *s, robj *key, const mmoEntry *en) {
     mmoPutU64(s, (uint64_t)mmoExpire(en));
 }
 
+/* Encode n entries of key (mmoDecodeEntries()). The buffer gets its size first: the OPSPUT of a rewind of a long log has
+ * megabytes, and an sds that grows in steps of 1 MB copied all of it again at each step. */
 static sds mmoEncodeEntries(robj *key, mmoEntry **e, size_t n) {
-    sds s = sdsempty();
     int version = MMO_ENC_VERSION;
-    for (size_t i = 0; i < n && version == MMO_ENC_VERSION; i++)
-        if (e[i]->flags & MMO_HLLRUN) version = MMO_ENC_VERSION_HLLRUN;
+    size_t size = 5, klen = stringObjectLen(key);
+    for (size_t i = 0; i < n; i++) {
+        const mmoEntry *en = e[i];
+        if (en->flags & MMO_HLLRUN) version = MMO_ENC_VERSION_HLLRUN;
+        size += 96 + klen + sdslen(en->tb) + (en->elem ? sdslen(en->elem) : 0) + (en->args ? sdslen(en->args) + 64 : LONG_STR_SIZE) +
+                (en->bytes ? sdslen(en->bytes) : 0) + (mmoDump(en) ? sdslen(mmoDump(en)) : 0);
+    }
+    sds s = sdsMakeRoomForNonGreedy(sdsempty(), size);
     mmoPutU8(&s, version);
     mmoPutU32(&s, (uint32_t)n);
     for (size_t i = 0; i < n; i++) mmoEncodeEntry(&s, key, e[i]);
@@ -2385,6 +2394,7 @@ static void mmoRangeApply(mmoKey *k, mmoEntry *x, size_t pos, uint64_t lo, uint6
     size_t j, off;
     mmoLocate(k, pos, &j, &off);
     for (; j < k->nb; j++, off = 0) {
+        mmo.scanned += k->b[j]->n - off;
         for (size_t i = off; i < k->b[j]->n; i++) {
             mmoEntry *en = k->b[j]->e[i];
             uint64_t a = en->x->off, b = a + en->x->span;
@@ -2441,6 +2451,7 @@ static int mmoAppendCommutes(mmoKey *k, mmoEntry *x, size_t pos) {
     size_t j, off;
     mmoLocate(k, pos, &j, &off);
     for (; j < k->nb; j++, off = 0) {
+        mmo.scanned += k->b[j]->n - off;
         for (size_t i = off; i < k->b[j]->n; i++) {
             mmoEntry *en = k->b[j]->e[i];
             if (en->cmd != MMO_CMD_APPEND && en->x->off + en->x->span > at) return 0;
@@ -2482,6 +2493,7 @@ static void mmoAppendApply(mmoKey *k, mmoEntry *x, size_t pos) {
         size_t j, off;
         mmoLocate(k, pos, &j, &off);
         for (; j < k->nb; j++, off = 0) {
+            mmo.scanned += k->b[j]->n - off;
             for (size_t i = off; i < k->b[j]->n; i++) {
                 mmoEntry *en = k->b[j]->e[i];
                 en->x->old_len += n;
@@ -2686,10 +2698,13 @@ static int mmoQueue(mmoKey *k, mmoEntry *x) {
 }
 
 /* Apply the pending entries of k (mmoQueue()) in clock order. An entry that goes in without a rewind (it commutes, or
- * it is the newest) applies as a frame, while the commutes undid fewer entries than one rewind from the oldest pending
- * entry. From the first entry that needs a rewind, or after that many undone entries: undo the entries that are newer
- * than it, then apply the rest of the pending entries and the undone entries in clock order, and send the change once
- * (mmoEmitChange()). So the cost of a batch is at most about two rewinds. */
+ * it is the newest) applies as a frame, while the work of the commutes is less than one rewind from the oldest pending
+ * entry: the undone entries, and the newer entries that the commutes passed (mmo.scanned: a range write or an APPEND
+ * that commutes looks at each newer entry), MMO_SCAN_COST of them for one undone entry (an undo and a redo take about 2
+ * microseconds, a step of a scan a few nanoseconds). Before, many late writes of one batch on a long log passed the log
+ * once each, and the event loop stopped. From the first entry that needs a rewind, or after that work: undo the entries
+ * that are newer than it, then apply the rest of the pending entries and the undone entries in clock order, and send the
+ * change once (mmoEmitChange()). So the cost of a batch is at most about two rewinds. */
 static void mmoKeyFlush(mmoKey *k) {
     mmoEntry **all = k->pend, **p = k->pend;
     size_t n = k->npend;
@@ -2702,8 +2717,9 @@ static void mmoKeyFlush(mmoKey *k) {
         server.mm_ops_pending = 0;
         mmo.batch_cost = mmo.batch_frames = 0;
     }
-    unsigned long long undone = mmo.undone;
-    while (n > 1 && mmo.undone - undone <= k->n - mmoUpper(k, p[0]->ts, p[0]->tb) && mmoApplyNow(k, p[0], 2) >= 0) {
+    unsigned long long work = mmo.undone * MMO_SCAN_COST + mmo.scanned;
+    while (n > 1 && mmo.undone * MMO_SCAN_COST + mmo.scanned - work <= MMO_SCAN_COST * (k->n - mmoUpper(k, p[0]->ts, p[0]->tb)) &&
+           mmoApplyNow(k, p[0], 2) >= 0) {
         p++;
         n--;
     }
@@ -4051,6 +4067,7 @@ char *mmOpsInfo(char *info) {
                         "mm_ops_lost:%llu\r\n"
                         "mm_ops_gc_removed:%llu\r\n"
                         "mm_ops_commuted:%llu\r\n"
+                        "mm_ops_scanned:%llu\r\n"
                         "mm_ops_folds:%llu\r\n"
                         "mm_ops_folded:%llu\r\n"
                         "mm_ops_gc_floor:%llu\r\n"
@@ -4059,7 +4076,7 @@ char *mmOpsInfo(char *info) {
                         "mm_ops_batched:%llu\r\n"
                         "mm_ops_key_folds:%llu\r\n"
                         "mm_ops_folds_below_floor:%llu\r\n",
-                        mmOpsKeyCount(), mmo.entries, mmo.rewinds, mmo.key_rewinds, mmo.undone, mmo.lost, mmo.gc_removed, mmo.commuted, mmo.folds,
+                        mmOpsKeyCount(), mmo.entries, mmo.rewinds, mmo.key_rewinds, mmo.undone, mmo.lost, mmo.gc_removed, mmo.commuted, mmo.scanned, mmo.folds,
                         mmo.folded, (unsigned long long)mmo.gc_floor, mmo.summed, mmo.batches, mmo.batched, mmo.key_folds,
                         mmo.folds_below_floor);
 }

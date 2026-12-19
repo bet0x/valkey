@@ -324,12 +324,16 @@ Other fields (among others):
   `rreplay-pending-max-entries`). The `master_<n>` line of an upstream has `replay_lag_ms` (the apply lag of its
   forward link)
 - `mm_link_slices`: times that a peer link or a primary link stopped its input at the end of its time slice (20 ms for
-  each turn of the event loop for all links) or of its batch budget; the rest applies in the next turn
+  each turn of the event loop for all links) or of its batch budget; the rest applies in the next turn; a link has
+  no share of the slice when the links before it in the same turn used it (their rewinds can take longer than the
+  slice), and a link that got no time goes first in the next turn. `mm_link_iteration_max_us`: the longest time of the
+  links in one turn of the event loop
 - `mm_lsdb_retired`: records of old origin IDs that the nodes retired after
   a start without data; `mm_cover_unsynced`: 1 after a start without data until the first full sync is done (the node
   claims no cover in this time)
 - `mm_ops_batches`, `mm_ops_batched`: input batches with late string frames, and the late frames that waited for the
-  end of their batch (one rewind for each key); `mm_ops_key_folds`: folds of a string key above
+  end of their batch (one rewind for each key); `mm_ops_scanned`: newer entries that late range writes and APPEND
+  writes passed when they went in without a rewind (in a batch, these commutes stop at the cost of one rewind); `mm_ops_key_folds`: folds of a string key above
   `multi-master-ops-key-max-entries`; `mm_ops_folds_below_floor`: folds of a peer that did not apply because they are
   older than the GC floor of this node
 - `mm_stream_last_ids`: the writes that this node keeps to give each stream the last ID of the clock order after an

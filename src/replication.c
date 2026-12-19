@@ -12913,13 +12913,22 @@ int replicationMMLinkSlices(client *c) {
  * (mmOpsBatchFull()). The rest waits in its query buffer, and the next iteration goes on with it
  * (replicationMMLinkSlicesStart()). So a node that catches up (after a load, or a stall) processes events, and its links
  * take turns: the first link of an iteration does not take all the time, and the frames of each link come behind fewer
- * newer entries of the other links. */
-int replicationMMLinkSliceEnds(client *c, monotime start) {
+ * newer entries of the other links. A link has no share when the links before it used the slice of the iteration: the
+ * batch of each link can apply rewinds for longer than the slice, and the batches of all links in one iteration stopped
+ * the events for seconds. A link that stops before its first command (first) goes first in the next iteration. */
+int replicationMMLinkSliceEnds(client *c, monotime start, int first) {
     monotime used = getMonotonicUs() - start;
-    if (!mmOpsBatchFull() && (mm_slice_used + used < MM_LINK_SLICE_US || used < MM_LINK_SLICE_US / mm_slice_links)) return 0;
+    int share = used < MM_LINK_SLICE_US / mm_slice_links && mm_slice_used < MM_LINK_SLICE_US;
+    if (!mmOpsBatchFull() && (mm_slice_used + used < MM_LINK_SLICE_US || share)) return 0;
     if (mm_sliced_ids == NULL) mm_sliced_ids = listCreate();
     void *id = (void *)(uintptr_t)c->id;
-    if (listSearchKey(mm_sliced_ids, id) == NULL) listAddNodeTail(mm_sliced_ids, id);
+    listNode *ln = listSearchKey(mm_sliced_ids, id);
+    if (first) {
+        if (ln) listDelNode(mm_sliced_ids, ln);
+        listAddNodeHead(mm_sliced_ids, id);
+    } else if (ln == NULL) {
+        listAddNodeTail(mm_sliced_ids, id);
+    }
     server.mm_sliced_links = 1;
     server.mm_link_slices++;
     return 1;
@@ -12935,6 +12944,7 @@ void replicationMMLinkSliceDone(monotime start) {
  * links that stopped at the end of the last slice go on with their input. While a link has a rest, the event loop does
  * not sleep (beforeSleep()): else each slice waited for the next event. */
 void replicationMMLinkSlicesStart(void) {
+    if ((unsigned long long)mm_slice_used > server.mm_link_iteration_max_us) server.mm_link_iteration_max_us = (unsigned long long)mm_slice_used;
     mm_slice_used = 0;
     mm_slice_links = 1;
     if (!server.mm_sliced_links) return;
