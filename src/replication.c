@@ -3430,7 +3430,8 @@ static int mmLinkRecordStore(sds origin, mmLinkRecord *r) {
  * out with a higher version, no edges and the cover MM_LINK_RETIRED. It is then not a member, so the GC by cover does
  * not wait for it, and each node removes its progress (mmOriginProgressCron()). Without this, its old record kept it a
  * member for ever, and the GC by cover stopped. If the old ID sends a newer record later, it is not retired: an origin
- * that runs again (a copy of the dir) is not stopped. */
+ * that runs again (a copy of the dir) is not stopped. mmLinkStateMerge() calls it: the old record comes only from a
+ * peer. */
 static void mmLinkStateRetire(void) {
     if (mm_retired_origin[0] == '\0' || mm_lsdb == NULL) return;
     mmLinkRecord *cur = mmLinkRecordGet(mm_retired_origin);
@@ -3513,7 +3514,6 @@ static void mmLinkStateRefreshOwn(void) {
         mm_lsdb_changes++;
     }
     sdsfree(self);
-    mmLinkStateRetire();
 }
 
 /* Remove the records of nodes that are not members for one hour (removed nodes). A retired record stays for
@@ -4609,7 +4609,8 @@ static uint64_t mmCoverOwnMin(void) {
  * the lowest cover minimum of the members. 0 if:
  * - the LSDB is not stable, or a known node is not a member (it is down: it can bring old data back)
  * - an upstream does not send link state or cover claims (an older version)
- * - an origin with progress is not a member, or has a gap (a retired origin that is not a member does not count)
+ * - an origin with progress is not a member, or has a gap (mmOriginProgressCron() removes the progress of a retired
+ *   origin)
  * - the LSDB has no other member: a node that starts alone does not know the mesh that it joins later, and a GC floor
  *   above the data of the peers keeps the local value in a merge (mvccMergeFloorCmp()) */
 static uint64_t mmCoverSafeClock(void) {
@@ -4632,7 +4633,6 @@ static uint64_t mmCoverSafeClock(void) {
         mmOriginProgress *p = dictGetVal(de);
         char needle[CONFIG_RUN_ID_SIZE + 2];
         snprintf(needle, sizeof(needle), "%.*s,", CONFIG_RUN_ID_SIZE, (char *)dictGetKey(de));
-        if (strstr(mm_lsdb_member_ids, needle) == NULL && mmLinkOriginIsRetired(dictGetKey(de))) continue;
         if (p->gap || strstr(mm_lsdb_member_ids, needle) == NULL) ok = 0;
     }
     dictReleaseIterator(di);
