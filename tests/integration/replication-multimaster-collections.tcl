@@ -524,6 +524,40 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 
 start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no mvcc-tombstone-max-age 0 repl-diskless-sync-delay 0}} {
 start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no mvcc-tombstone-max-age 0 repl-diskless-sync-delay 0}} {
+    test {MM full sync merge keeps the TTL of a key that loses a type conflict as the replay does} {
+        set nodeA [srv -1 client]
+        set nodeB [srv 0 client]
+        set peerA [valkey_client -1]
+        set peerB [valkey_client]
+        foreach p [list $peerA $peerB] {
+            $p select 9
+            assert_equal OK [$p replconf capa rreplay-peer]
+        }
+        set far [expr {[clock milliseconds] + 3600000}]
+        mm_apply $peerA t:ttlpeer {{100 HSET KEY f a} {300 HSET KEY g b}}
+        mm_apply $peerB t:ttlpeer [list [list 200 SET KEY s PXAT $far]]
+        mm_apply $peerA t:ttllocal [list [list 200 SET KEY s PXAT $far]]
+        mm_apply $peerB t:ttllocal {{100 HSET KEY f a} {300 HSET KEY g b}}
+        mm_apply $peerA t:keep [list {100 HSET KEY f a} [list 150 PEXPIREAT KEY $far] {300 HSET KEY g b}]
+        mm_apply $peerB t:keep {{200 SADD KEY m}}
+        $nodeA select 9
+        $nodeA replicaof [srv 0 host] [srv 0 port]
+        wait_for_condition 100 100 {
+            [status $nodeA master_link_status] eq {up}
+        } else {
+            fail "nodeA did not sync from nodeB"
+        }
+        foreach k {t:ttlpeer t:ttllocal t:keep} {
+            assert_equal [list $k g $far] [list $k [$nodeA hkeys $k] [$nodeA pexpiretime $k]]
+        }
+        $peerA close
+        $peerB close
+    }
+}
+}
+
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no mvcc-tombstone-max-age 0 repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no mvcc-tombstone-max-age 0 repl-diskless-sync-delay 0}} {
     test {MM full sync merge takes the value and the TTL from the side with the newer clock of each} {
         set nodeA [srv -1 client]
         set nodeB [srv 0 client]

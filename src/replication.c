@@ -1978,6 +1978,7 @@ static sds mvccFindPeerList(const rdbSaveInfo *rsi, sds mvcc_key);
 static int mvccApplyOldKeyDelete(int dbid, robj *keyobj, uint64_t ts, const char *tie_break, long long ttl);
 static void mvccApplyLostTypeConflict(int dbid, robj *keyobj, uint64_t ts, const char *tie_break, long long ttl);
 static long long mvccWriteTTL(struct serverCommand *cmd, robj **argv, int argc, uint64_t key_flags, uint64_t ts);
+#define MVCC_TTL_KEEP (LLONG_MIN + 1)
 static void mvccGetValueClock(int dbid, robj *keyobj, uint64_t *ts, char **tie_break);
 static int mvccKeyIsFresh(int dbid, robj *keyobj, uint64_t ts, const char *tie_break);
 static void mvccMergeTypeConflictsAfterLoad(void);
@@ -5652,7 +5653,8 @@ static void mvccMergeNoteTypeConflict(int dbid, robj *keyobj, uint64_t ts, const
     server.mvcc_type_conflicts++;
 }
 
-/* After the load and the element merge: apply the clock of each key that lost a type conflict as an old DEL. */
+/* After the load and the element merge: apply the clock of each key that lost a type conflict as an old DEL.
+ * The old DEL keeps the TTL: the merge gave the key the TTL of the newer TTL clock of the two sides, also of the side that lost. */
 static void mvccMergeTypeConflictsAfterLoad(void) {
     if (mvcc_merge_type_conflicts == NULL) return;
     listIter li;
@@ -5660,7 +5662,7 @@ static void mvccMergeTypeConflictsAfterLoad(void) {
     listRewind(mvcc_merge_type_conflicts, &li);
     while ((ln = listNext(&li)) != NULL) {
         mvccMergeTypeConflict *t = listNodeValue(ln);
-        mvccApplyLostTypeConflict(t->dbid, t->key, t->ts, t->tie_break, -1);
+        mvccApplyLostTypeConflict(t->dbid, t->key, t->ts, t->tie_break, MVCC_TTL_KEEP);
         decrRefCount(t->key);
         sdsfree(t->tie_break);
         zfree(t);
@@ -5932,7 +5934,6 @@ typedef struct mvccKeyElems {
 } mvccKeyElems;
 
 #define MVCC_EXPIRE_UNKNOWN LLONG_MIN
-#define MVCC_TTL_KEEP (LLONG_MIN + 1)
 
 static void mvccClockSet(mvccClock *c, uint64_t ts, const char *tie_break) {
     zfree(c->tie_break);
