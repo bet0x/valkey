@@ -670,6 +670,34 @@ start_server {overrides {save {}}} {
         }
     }
 
+    proc mmer_state {n k} {
+        list [$n type $k] [$n debug digest-value $k] [$n pexpiretime $k]
+    }
+
+    # A frame that finds a key expired at the time of its write: the primary expires the key before the write, and its
+    # replicas get the delete (and the MMEXPIRED) before the frame. Before, the delete came after the frame and removed
+    # the new key on the replicas. The same for a key that expires between two commands of a batch frame. A later frame
+    # of a write that is older than the expire is stale on all nodes.
+    test {MM expire: the replicas get the delete of a key that a frame finds expired before the frame} {
+        set when [expr {[clock milliseconds] + 500}]
+        set ts [clock microseconds]
+        mmer_frame $ts HSET mmer:e f a
+        mmer_frame [expr {$ts + 1}] PEXPIREAT mmer:e $when
+        mmer_frame [expr {$ts + 2}] SET mmer:es v PXAT $when
+        mmer_frame [expr {$ts + 1000000}] HSET mmer:e g b
+        mmer_frame [expr {$ts + 1000000}] SET mmer:es new
+        mmer_frame [expr {$ts + 3}] MULTI 3 9 [expr {$ts + 3}] 4 HSET mmer:b f a 9 [expr {$ts + 4}] 3 PEXPIREAT mmer:b $when 9 [expr {$ts + 1000000}] 4 HSET mmer:b g b
+        mmer_sync $N $R $R2
+        assert_equal {{g b} -1 new -1 {g b} -1} [list [$N hgetall mmer:e] [$N pexpiretime mmer:e] [$N get mmer:es] [$N pexpiretime mmer:es] [$N hgetall mmer:b] [$N pexpiretime mmer:b]]
+        foreach k {mmer:e mmer:es mmer:b} {
+            assert_equal [mmer_state $N $k] [mmer_state $R $k]
+            assert_equal [mmer_state $N $k] [mmer_state $R2 $k]
+        }
+        mmer_frame [expr {$ts + 10}] HSET mmer:b late x
+        mmer_sync $N $R $R2
+        assert_equal {g g g} [list [$N hkeys mmer:b] [$R hkeys mmer:b] [$R2 hkeys mmer:b]]
+    }
+
     test {MM expire: an active replica without multi-master applies the expire of a multi-master primary as before} {
         $R2 config set active-replica yes
         assert_equal {1 0} [list [status $R mm_rules] [status $R2 mm_rules]]

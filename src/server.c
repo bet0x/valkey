@@ -4079,7 +4079,9 @@ static void propagateToBgIteration(int dbid, int argc, robj **argv, int target) 
  * stack allocated).  The function automatically increments ref count of
  * passed objects, so the caller does not need to.
  *
- * While the payload of an RREPLAY frame executes, nothing goes to the replicas: the frame itself goes there. */
+ * While the payload of an RREPLAY frame executes, nothing goes to the replicas: the frame itself goes there. An item for
+ * the replication stream of a multi-master node only (the delete of a key that the payload found expired) goes to the
+ * replicas at once: it is before the write, and the frame goes to the replicas before the end of the execution unit. */
 void alsoPropagate(int dbid, robj **argv, int argc, int target, int slot) {
     if (server.mm_content_tracking) mmContentPropagated(dbid, argv, argc);
     if (server.active_replica && server.multi_master && dbid >= 0 && (target & PROPAGATE_REPL) &&
@@ -4091,6 +4093,10 @@ void alsoPropagate(int dbid, robj **argv, int argc, int target, int slot) {
     int j;
 
     if (server.rreplay_exec_depth > 0 && (target & PROPAGATE_REPL)) target = (target & ~PROPAGATE_REPL) | PROPAGATE_SLOT_EXPORT;
+    if (server.rreplay_exec_depth > 0 && (target & PROPAGATE_MM_LOCAL)) {
+        propagateNow(dbid, argv, argc, PROPAGATE_MM_LOCAL, slot);
+        target &= ~PROPAGATE_MM_LOCAL;
+    }
     if (!shouldPropagate(target)) return;
 
     /* Don't propagate what executing a command of a slot import client produces,
