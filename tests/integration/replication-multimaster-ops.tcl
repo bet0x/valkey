@@ -2784,6 +2784,53 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         assert_equal OK [r debug mm-digest-check]
     }
 
+    test {MM ops: above multi-master-ops-key-max-entries the log of a key folds its older entries and keeps the newest half} {
+        set t [expr {[clock microseconds] - 5000000}]
+        set frames [list "$t SET KEY base"]
+        for {set i 1} {$i <= 30} {incr i} {
+            lappend frames "[expr {$t + 10 * $i}] OP APPEND [expr {$i % 10}]"
+        }
+        set extra "[expr {$t + 210}] @$::mmo_origin2 OP APPEND Q"
+        mmo_apply $peer o:kf-seq [concat $frames [list $extra]]
+        mmo_apply $peer o:kf $frames
+        set base [status r mm_ops_entries]
+        set folds [status r mm_ops_key_folds]
+        set gfolds [status r mm_ops_folds]
+        set repl [attach_to_replication_stream]
+        r config set multi-master-ops-key-max-entries 20
+        mmo_apply $peer o:kf [list $extra]
+        wait_for_condition 50 100 {
+            [status r mm_ops_key_folds] == $folds + 1
+        } else {
+            fail "no fold"
+        }
+        r config set multi-master-ops-key-max-entries 100000
+        r set o:fold:end 1
+        set fold {}
+        while 1 {
+            set cmd [read_from_replication_stream $repl]
+            if {$cmd eq {}} {fail "no end frame in the replication stream"}
+            if {[string tolower [lindex $cmd 0]] ne {rreplay}} continue
+            if {[lindex $cmd 5] eq {MMFOLD}} {set fold $cmd}
+            if {[lrange $cmd 5 end] eq {set o:fold:end 1}} break
+        }
+        close_replication_stream $repl
+        assert_equal [list MMFOLD o:kf [expr {$t + 210}] "~[status r mm_origin_id]"] [lrange $fold 5 8]
+        assert_equal [expr {$base + 1 - 22}] [status r mm_ops_entries]
+        assert_equal $gfolds [status r mm_ops_folds]
+        assert_equal [r get o:kf-seq] [r get o:kf]
+        set lost [status r mm_ops_lost]
+        mmo_apply $peer o:kf [list "[expr {$t + 205}] OP APPEND _" "[expr {$t + 215}] OP APPEND +"]
+        mmo_apply $peer o:kf-seq [list "[expr {$t + 215}] OP APPEND +"]
+        assert_equal [expr {$lost + 1}] [status r mm_ops_lost]
+        assert_equal [r get o:kf-seq] [r get o:kf]
+        r debug loadaof
+        r select 9
+        assert_equal [r get o:kf-seq] [r get o:kf]
+        assert_equal OK [r debug mm-digest-check]
+        assert_equal OK [r debug mm-ops-check]
+    }
+
     test {MM ops: the fold stops at 90% of multi-master-ops-max-entries, not during a pause, and an owned key is not a conflict} {
         set t [expr {[clock microseconds] - 5000000}]
         set base [status r mm_ops_entries]
@@ -2849,6 +2896,48 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         assert_equal OK [r debug mm-digest-check]
     }
     $peer close
+}
+
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    test {MM ops: the fold of a key above multi-master-ops-key-max-entries does not apply on a peer with a higher GC floor, and the nodes keep the same value} {
+        set A [srv -1 client]
+        set B [srv 0 client]
+        $A select 9
+        $B select 9
+        $A debug mm-gc-pause 1
+        $B debug mm-gc-pause 1
+        $B replicaof add [srv -1 host] [srv -1 port]
+        wait_for_condition 100 100 {[status $B master_link_status] eq {up}} else {fail "no link"}
+        wait_for_condition 50 100 {[status $B mm_merge_in_progress] == 0} else {fail "the merge does not end"}
+        set t [expr {[clock microseconds] - 5000000}]
+        set frames [list "$t SET KEY base"]
+        for {set i 1} {$i <= 40} {incr i} {
+            lappend frames "[expr {$t + 10 * $i}] OP APPEND [expr {$i % 10}]"
+        }
+        set pa [mmo_peer -1]
+        mmo_apply $pa kf2:s $frames
+        wait_for_condition 50 100 {[$B get kf2:s] eq [$A get kf2:s]} else {fail "B did not get the frames"}
+        $B debug mm-ops-gc [expr {$t + 350}]
+        assert_equal [expr {$t + 350}] [status $B mm_ops_gc_floor]
+        set below [status $B mm_ops_folds_below_floor]
+        set folds [status $A mm_ops_key_folds]
+        $A config set multi-master-ops-key-max-entries 20
+        mmo_apply $pa kf2:s [list "[expr {$t + 420}] OP APPEND Q"]
+        wait_for_condition 50 100 {[status $A mm_ops_key_folds] == $folds + 1} else {fail "no fold"}
+        $A config set multi-master-ops-key-max-entries 100000
+        $A set kf2:end 1
+        wait_for_condition 50 100 {[$B get kf2:end] eq {1}} else {fail "B did not get the fold"}
+        assert_equal base1234567890123456789012345678901234567890Q [$A get kf2:s]
+        assert_equal [$A get kf2:s] [$B get kf2:s]
+        assert_equal [expr {$below + 1}] [status $B mm_ops_folds_below_floor]
+        mmo_apply $pa kf2:s [list "[expr {$t + 430}] OP APPEND +"]
+        wait_for_condition 50 100 {[$B get kf2:s] eq [$A get kf2:s]} else {fail "the nodes differ: [$A get kf2:s] [$B get kf2:s]"}
+        assert_equal base1234567890123456789012345678901234567890Q+ [$A get kf2:s]
+        assert_equal [$A debug digest-value kf2:s] [$B debug digest-value kf2:s]
+        $pa close
+    }
+}
 }
 
 # Send many frames to the server of level 0 with one deferring client, then read the replies.

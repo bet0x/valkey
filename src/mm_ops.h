@@ -68,6 +68,7 @@ void mmOpsMergeBegin(void);
 int mmOpsMergePeerKey(int dbid, const char *name, size_t len, struct serverObject **valp, long long *expire, const char *state, size_t state_len, uint64_t floor);
 unsigned long mmOpsMergeEnd(uint64_t floor);
 uint64_t mmOpsGcFloor(void);
+int mmOpsFoldBelowFloor(uint64_t ts);
 void mmOpsSetGcFloor(uint64_t floor);
 uint64_t mmOpsMergeLocalFloor(void);
 int mmOpsMergeHasKey(int dbid, const char *name, size_t len);

@@ -17881,7 +17881,8 @@ static int mvccApplyStaleStringTTL(client *c, struct serverCommand *cmd, robj **
 /* MMFOLD <key> <ts> <tie-break> [<ttl> <serialized-value>]: the fold of the log of partial writes of a key (spec 017).
  * It is a write of the full key (RESTORE REPLACE, ABSTTL if ttl is not 0, or DEL without a value) at the clock
  * (ts, tie-break) of the fold, not at the clock of the frame. The tie-break "~<origin>" sorts after each partial write
- * with the same ts. c is NULL for the fold of this node. */
+ * with the same ts. c is NULL for the fold of this node. A fold of a peer that is older than the GC floor of this node
+ * does not apply (mmOpsFoldBelowFloor()). */
 static int mmFoldApply(client *c, robj **argv, int argc, long long dbid) {
     long long ts = 0, ttl = 0;
     if ((argc != 4 && argc != 6) || dbid < 0 || getLongLongFromObject(argv[2], &ts) != C_OK || ts <= 0 || !sdsEncodedObject(argv[3]) ||
@@ -17890,6 +17891,7 @@ static int mmFoldApply(client *c, robj **argv, int argc, long long dbid) {
         serverLog(LL_WARNING, "Invalid RREPLAY from primary: MMFOLD is not valid");
         return RREPLAY_APPLY_ERR;
     }
+    if (c != NULL && mmOpsFoldBelowFloor((uint64_t)ts)) return RREPLAY_APPLY_STALE;
     int n = argc == 4 ? 2 : (ttl ? 6 : 5);
     robj **inner = mvccArgv(n, argc == 4 ? "DEL" : "RESTORE", argv[1]);
     if (argc == 6) {

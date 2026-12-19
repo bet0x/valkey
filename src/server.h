@@ -175,6 +175,7 @@ struct ValkeyModule;
 #define CONFIG_DEFAULT_MVCC_TOMBSTONE_MAX_AGE 86400
 #define CONFIG_DEFAULT_RREPLAY_PENDING_MAX_ENTRIES 50000
 #define CONFIG_DEFAULT_MM_OPS_MAX_ENTRIES 10000000
+#define CONFIG_DEFAULT_MM_OPS_KEY_MAX_ENTRIES 100000
 #define CONFIG_DEFAULT_PID_FILE "/var/run/valkey.pid"
 #define CONFIG_DEFAULT_BINDADDR_COUNT 2
 #define CONFIG_DEFAULT_BINDADDR \
@@ -2563,6 +2564,7 @@ struct valkeyServer {
     char *mm_origin_id_config;                                   /* multi-master-origin-id config, or NULL. */
     long long rreplay_pending_max_entries;                       /* Per-upstream pending replay frame queue cap. */
     long long mm_ops_max_entries;                                /* Limit of the entries of the partial write logs (0: no limit). */
+    long long mm_ops_key_max_entries;                            /* Limit of the entries of the partial write log of one key (0: no limit). */
     dict *mvcc_key_clock;                                        /* Key-level LWW clock map. Key: binary(dbid)+key-bytes, Value: uint64_t*. */
     dict *mvcc_key_tie_break;                                    /* Deterministic tie-break map. Key: binary(dbid)+key-bytes, Value: zstrdup("<uuid>:<id>"). */
     uint64_t mvcc_clock;                                         /* Monotonic local logical clock used by replay frames. */

@@ -138,6 +138,7 @@ typedef struct mmoKey {
     mmoEntry **pend;
     size_t npend, cappend;
     size_t pcost;
+    int long_log;
 } mmoKey;
 
 typedef struct mmoSavedKey {
@@ -177,6 +178,9 @@ static struct {
     unsigned long long summed;
     sds *fold_keys;
     size_t fold_n, fold_pos;
+    list *long_logs;
+    unsigned long long key_folds;
+    unsigned long long folds_below_floor;
     unsigned long gc_cursor;
     int gc_cycle_removed;
     list *gc_resume;
@@ -779,6 +783,14 @@ static void mmoInsertAt(mmoKey *k, size_t pos, mmoEntry *en) {
     mmo.entries++;
     mmoAccountAdd(k, en);
     mmoElemLink(k, en);
+    if (server.mm_ops_key_max_entries > 0 && k->n > (size_t)server.mm_ops_key_max_entries && !k->long_log) {
+        if (mmo.long_logs == NULL) {
+            mmo.long_logs = listCreate();
+            listSetFreeMethod(mmo.long_logs, sdsfreeVoid);
+        }
+        listAddNodeTail(mmo.long_logs, mmoComposeKeyObj(k->dbid, k->key));
+        k->long_log = 1;
+    }
 }
 
 /* The index of the first entry that is newer than the clock. */
@@ -3163,6 +3175,7 @@ static void mmoGcResumeFree(void) {
 
 void mmOpsClear(void) {
     if (mmo.keys) dictEmpty(mmo.keys, NULL);
+    if (mmo.long_logs) listEmpty(mmo.long_logs);
     mmo.gc_cursor = 0;
     mmo.gc_requested = 0;
     mmoGcResumeFree();
@@ -3326,6 +3339,16 @@ unsigned long mmOpsKeyCount(void) {
 /* The highest GC cutoff of this node: it got all writes that are older (mmOpsMergeEnd()). The RDB and the AOF keep it. */
 uint64_t mmOpsGcFloor(void) {
     return mmo.gc_floor;
+}
+
+/* Return 1 if a fold of a peer at the clock ts is older than the GC floor of this node. This node then has all writes up
+ * to its floor in its values, and the GC removed its entries that are newer than ts: the fold cannot apply them again,
+ * and its value has nothing that this node does not have. The fold of a key is at the clock of an older entry of its log
+ * (multi-master-ops-key-max-entries), so it can be older than the floor of a peer with a higher GC cutoff. */
+int mmOpsFoldBelowFloor(uint64_t ts) {
+    if (ts >= mmo.gc_floor) return 0;
+    mmo.folds_below_floor++;
+    return 1;
 }
 
 void mmOpsSetGcFloor(uint64_t floor) {
@@ -3845,12 +3868,66 @@ static void mmoFoldListMake(void) {
     zfree(c);
 }
 
+/* Fold the entries of k that are not newer than the entry at pos - 1 (pos > 0): undo the newer entries, so the value is
+ * the value at the clock of the fold, fold it (replicationMMFold()), apply the newer entries again and send the result to
+ * the AOF and the replicas (the fold goes there as a write of the full key). A partial write that is not newer than the
+ * fold and comes later is lost on all nodes. */
+static void mmoFoldOlder(mmoKey *k, size_t pos) {
+    uint64_t ts = mmoAt(k, pos - 1)->ts;
+    pos = mmoFirstNotOlder(k, ts + 1);
+    int dbid = k->dbid;
+    robj *key = k->key;
+    incrRefCount(key);
+    size_t n = 0;
+    mmoEntry **e = pos < k->n ? mmoUndoTail(k, pos, 1, 0, NULL, 0, &n) : NULL;
+    replicationMMFold(dbid, key, ts);
+    if (n) {
+        server.rreplay_exec_depth++;
+        mmoKey *nk = mmoKeyGet(dbid, key, 1);
+        mmoEmit em = {0};
+        em.key_level = 1;
+        mmoSeq seq;
+        mmoSeqBegin(nk, &seq, e[0]);
+        mmoRedo(nk, e, n, &em, &seq);
+        mmoSeqEnd(nk, &seq, &em, NULL);
+        mmoEmitChange(nk, &em);
+        zfree(em.puts);
+        mmoKeyDropIfEmpty(nk);
+        server.rreplay_exec_depth--;
+    } else {
+        zfree(e);
+    }
+    decrRefCount(key);
+}
+
+/* The logs of keys above multi-master-ops-key-max-entries: fold the older entries of each, so it keeps half of the limit.
+ * A late write undoes and applies again the newer entries of its key, so the limit bounds the cost of one late write. */
+static void mmoFoldLongLogs(long long deadline) {
+    long long max = server.mm_ops_key_max_entries;
+    while (mmo.long_logs && listLength(mmo.long_logs)) {
+        listNode *ln = listFirst(mmo.long_logs);
+        sds mk = listNodeValue(ln);
+        mmoKey *k = mmoFindComposed(mk, sdslen(mk));
+        listDelNode(mmo.long_logs, ln);
+        if (k == NULL) continue;
+        k->long_log = 0;
+        if (max <= 0 || k->n <= (size_t)max) continue;
+        unsigned long long before = mmo.entries;
+        mmoFoldOlder(k, k->n - (size_t)max / 2);
+        mmo.key_folds++;
+        mmo.folded += before > mmo.entries ? before - mmo.entries : 0;
+        postExecutionUnitOperations();
+        if (ustime() >= deadline) break;
+    }
+}
+
 /* The limit of the logs (multi-master-ops-max-entries): above it, fold the logs of the keys with the most entries, in
  * the time limit, until the logs hold 90% of the limit. A fold is a write of the full key at the clock of the newest entry
  * of its log (replicationMMFold()): the log goes on all nodes, and a partial write that is not newer and comes later is
  * lost on all nodes. */
 void mmOpsFold(long long deadline) {
     mmOpsFlushPending();
+    mmoFoldLongLogs(deadline);
     long long max = server.mm_ops_max_entries;
     if (max <= 0 || mmo.keys == NULL || (mmo.fold_n == 0 && mmo.entries <= (unsigned long long)max)) {
         mmoFoldListFree();
@@ -3963,7 +4040,10 @@ char *mmOpsInfo(char *info) {
                         "mm_ops_gc_floor:%llu\r\n"
                         "mm_ops_summed:%llu\r\n"
                         "mm_ops_batches:%llu\r\n"
-                        "mm_ops_batched:%llu\r\n",
+                        "mm_ops_batched:%llu\r\n"
+                        "mm_ops_key_folds:%llu\r\n"
+                        "mm_ops_folds_below_floor:%llu\r\n",
                         mmOpsKeyCount(), mmo.entries, mmo.rewinds, mmo.key_rewinds, mmo.undone, mmo.lost, mmo.gc_removed, mmo.commuted, mmo.folds,
-                        mmo.folded, (unsigned long long)mmo.gc_floor, mmo.summed, mmo.batches, mmo.batched);
+                        mmo.folded, (unsigned long long)mmo.gc_floor, mmo.summed, mmo.batches, mmo.batched, mmo.key_folds,
+                        mmo.folds_below_floor);
 }
