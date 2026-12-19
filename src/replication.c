@@ -6812,6 +6812,16 @@ static robj **mvccBuildFreshElementPayload(struct serverCommand **cmdp, robj **a
     return out;
 }
 
+/* Look up a key as a local command of the replay path does (mvccExecLocal()): if the TTL of the key ended, the key expires now.
+ * Use it before a function keeps the element entry of a key and runs local commands on the key. Else a local command can
+ * expire the key, and the expire removes the entry (replicationMVCCKeyExpireDeleted()). */
+static robj *mvccLookupReplayKey(serverDb *db, robj *keyobj) {
+    server.rreplay_exec_depth++;
+    robj *o = lookupKeyReadWithFlags(db, keyobj, LOOKUP_NONOTIFY | LOOKUP_NOSTATS | LOOKUP_NOTOUCH | LOOKUP_NOHOTKEYS);
+    server.rreplay_exec_depth--;
+    return o;
+}
+
 /* Run a command on behalf of the replay path. argv is owned by the call. AOF gets the command, the replicas do not.
  * Commands expect string arguments, as from the network, so an integer-encoded argument is decoded first. */
 static void mvccExecLocal(int dbid, robj **argv, int argc) {
@@ -7151,10 +7161,11 @@ static int mvccApplyOldStringDelete(int dbid, robj *keyobj, mvccKeyElems *e, uin
  * A stream gets it in place (mvccStreamApplyOldDelete()): its consumer groups that are newer than ts stay. A list key gets it as
  * LISTOP RESET (mmListApplyOldDelete()). A list that a frame of a node without list IDs changed gets the full-value repair.
  * A string key with its own TTL clock gets it as a TTL write (mvccApplyOldStringDelete()).
+ * A key whose TTL ended expires first (mvccLookupReplayKey()), so the local commands of the delete do not expire it.
  * Return 1 if the delete changed the key or its clocks (the reset clock is the clock of the delete), 0 if it changed nothing. */
 static int mvccApplyOldKeyDelete(int dbid, robj *keyobj, uint64_t ts, const char *tie_break, long long ttl) {
     serverDb *db = createDatabaseIfNeeded(dbid);
-    robj *o = lookupKeyReadWithFlags(db, keyobj, LOOKUP_NOEFFECTS);
+    robj *o = mvccLookupReplayKey(db, keyobj);
     int native = o && o->type == OBJ_LIST && mmListIsNative(dbid, keyobj);
     if ((o == NULL || o->type == OBJ_LIST) && !native && mmListApplyOldDelete(dbid, keyobj, ts, tie_break)) mvccMarkKey(dbid, keyobj);
     o = lookupKeyReadWithFlags(db, keyobj, LOOKUP_NOEFFECTS);
@@ -17509,10 +17520,11 @@ static void mvccApplyKeyTTLRegister(struct serverCommand *cmd, robj **argv, int 
 
 /* The type of a written key for a write with clock ts: the type of the key (*o), -1 if the key is missing or expired at
  * the time of the write (*o is NULL; not for a held expire, mvccExpireIsHeld()), else the type of the write that made it
- * empty (its element entry). */
+ * empty (its element entry).
+ * A key whose TTL ended expires first (mvccLookupReplayKey()), so the DEL of a type conflict does not expire it. */
 static int mvccWrittenKeyType(int dbid, robj *keyobj, uint64_t ts, robj **o) {
     serverDb *db = createDatabaseIfNeeded(dbid);
-    *o = lookupKeyReadWithFlags(db, keyobj, LOOKUP_NOEFFECTS);
+    *o = mvccLookupReplayKey(db, keyobj);
     long long when = *o ? getExpire(db, keyobj) : -1;
     if (when != -1 && when <= (long long)(ts / 1000) && !mvccExpireIsHeld(dbid, keyobj, when)) *o = NULL;
     mvccKeyElems *e = *o ? NULL : mvccGetKeyElems(dbid, keyobj, 0);

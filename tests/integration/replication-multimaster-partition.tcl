@@ -134,3 +134,61 @@ start_server [list overrides $mm_part_overrides] {
 }
 }
 }
+
+# A frame that comes on a peer link after a partition can find a key whose TTL ended during the partition and that no
+# command read (active expire is off). The key expires before an old DEL or a type conflict of the frame changes it,
+# as for a command of the frame: each node then deletes it (MMEXPIRED), and no node keeps a part of it.
+start_server [list tags {"repl external:skip"} overrides $mm_part_overrides] {
+start_server [list overrides $mm_part_overrides] {
+    set nodeA [srv -1 client]
+    set nodeB [srv 0 client]
+    set net [mm_net_setup {-1 0}]
+    foreach n [list $nodeA $nodeB] {
+        $n config set multi-master-flow-control no
+        $n debug set-active-expire 0
+    }
+    $nodeA replicaof add {*}[mm_net_addr $net 1]
+    $nodeB replicaof add {*}[mm_net_addr $net 0]
+    wait_for_condition 100 100 {
+        [status $nodeA master_link_status] eq {up} && [status $nodeB master_link_status] eq {up} &&
+        [status $nodeA active_upstream_runtime_links] == 1 && [status $nodeB active_upstream_runtime_links] == 1
+    } else {
+        fail "the nodes did not connect through the proxies"
+    }
+
+    proc mm_part_expired_both {nodeA nodeB} {
+        wait_for_condition 100 100 {
+            [$nodeA dbsize] == 0 && [$nodeB dbsize] == 0
+        } else {
+            fail "a node keeps an expired key: A=[$nodeA dbsize] B=[$nodeB dbsize]"
+        }
+        wait_for_digest_match [list $nodeA $nodeB]
+    }
+
+    test {MM partition: an old DEL of a hash whose TTL ended during the partition expires the key first} {
+        $nodeA hset mm:ptl:del f a
+        wait_for_digest_match [list $nodeA $nodeB]
+        mm_net_cut $net {0} {1} drop
+        $nodeA del mm:ptl:del
+        after 5
+        $nodeB hset mm:ptl:del g b
+        $nodeB pexpire mm:ptl:del 300
+        after 500
+        mm_net_heal $net
+        mm_part_expired_both $nodeA $nodeB
+    }
+
+    test {MM partition: a type conflict with a key whose TTL ended during the partition expires the key first} {
+        mm_net_cut $net {0} {1} drop
+        $nodeB sadd mm:ptl:type m
+        $nodeB pexpire mm:ptl:type 300
+        after 5
+        $nodeA hset mm:ptl:type f v
+        after 500
+        mm_net_heal $net
+        mm_part_expired_both $nodeA $nodeB
+    }
+
+    mm_net_stop $net
+}
+}
