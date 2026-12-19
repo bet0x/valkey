@@ -1346,6 +1346,30 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         assert_equal OK [r debug mm-ops-check]
     }
 
+    test {MM ops: an expire before a newer write keeps the fields and members that have only partial writes newer than the expire in any order} {
+        set t [expr {[clock microseconds] + 70000000}]
+        set w "[expr {$t + 10}] PEXPIREAT KEY [expr {$t / 1000 + 50}]"
+        mmo_converge $peer o:sp:h {} [list "$t HSET KEY f 1" $w "[expr {$t + 100000}] OP HINCRBY g 2" "[expr {$t + 300000}] HSET KEY h 1"]
+        mmo_converge $peer o:sp:z {} [list "$t ZADD KEY 1 a" $w "[expr {$t + 100000}] OP ZINCRBY 2 b" "[expr {$t + 300000}] ZADD KEY 3 c"]
+        assert_equal {hash {g 2 h 1} -1} [mmo_value r o:sp:h:0]
+        assert_equal {zset {b 2 c 3} -1} [mmo_value r o:sp:z:0]
+        wait_for_condition 50 100 {[mmo_state $B o:sp:h:5] eq [mmo_state r o:sp:h:5] && [mmo_state $B o:sp:z:5] eq [mmo_state r o:sp:z:5]} else {
+            fail "the nodes differ"
+        }
+    }
+
+    test {MM ops: an old delete that is older than a TTL write with a TTL before its clock runs the newer partial writes before the TTL write in any order} {
+        lassign [mmo_ttl_clocks] t at m
+        set del "[expr {$t + 50}] DEL KEY"
+        mmo_converge $peer o:od:h {} [list "$t HSET KEY f 1 g 1" "[expr {$t + 100}] OP HINCRBY g 5" "[expr {$t + 150}] HSET KEY h 1" "[expr {$t + 200}] OP HINCRBY g 7" "$m PEXPIREAT KEY $at" $del]
+        mmo_converge $peer o:od:s {} [list "$t SET KEY 10" "[expr {$t + 100}] OP INCRBY 5" "[expr {$t + 200}] OP INCRBY 7" "$m PEXPIREAT KEY $at" $del]
+        assert_equal [list hash {g 12 h 1} $at] [mmo_value r o:od:h:0]
+        assert_equal [list string 12 $at] [mmo_value r o:od:s:0]
+        wait_for_condition 50 100 {[mmo_state $B o:od:h:719] eq [mmo_state r o:od:h:719] && [mmo_state $B o:od:s:119] eq [mmo_state r o:od:s:119]} else {
+            fail "the nodes differ"
+        }
+    }
+
     test {MM ops: the nodes of the mesh and an AOF load have the same keys after TTL writes that are newer than the partial writes, also in one write to the AOF} {
         lassign [mmo_ttl_clocks] t at m
         mmo_apply $peer o:tw:aof [list "$t SET KEY 10" "[expr {$t + 200}] OP INCRBY 1"]
