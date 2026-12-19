@@ -17253,7 +17253,7 @@ static int mvccExpireBeforeNewerWrite(int dbid, robj *keyobj) {
         }
     } else {
         robj *del[2] = {shared.del, keyobj};
-        void *ops = mvccClockIsNewer(at.ts, tb, &e->reset) ? mmOpsSaveNewer(lookupCommand(del, 2), del, 2, dbid, at.ts, tb) : NULL;
+        void *ops = mmOpsSaveNewer(lookupCommand(del, 2), del, 2, dbid, at.ts, tb);
         mvccApplyOldKeyDelete(dbid, keyobj, at.ts, tb, -1);
         mmOpsRestoreNewer(ops);
         if (late && dbFind(db, objectGetVal(keyobj)) && getExpire(db, keyobj) == when) {
