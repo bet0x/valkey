@@ -3254,6 +3254,66 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 }
 }
 
+# A fold (MMFOLD) of a peer origin at ts+200 goes to A (GC floor 0: it applies) and to B (GC floor ts+350: it gives only
+# its clocks). A second fold is not on B yet. A then merges B: its fold clock is newer, but its floor is lower.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {}}} {
+    test {MM ops: a full sync merge keeps the partial writes between the two GC floors when the side with the lower floor has a fold that the other side did not apply} {
+        set A [srv -2 client]
+        set B [srv -1 client]
+        set P [srv 0 client]
+        $A select 9
+        $B select 9
+        $P select 9
+        $A debug mm-gc-pause 1
+        $B debug mm-gc-pause 1
+        set t [expr {[clock microseconds] - 5000000}]
+        set frames [list "$t SET KEY base"]
+        for {set i 1} {$i <= 40} {incr i} {
+            lappend frames "[expr {$t + 10 * $i}] OP APPEND [expr {$i % 10}]"
+        }
+        set full base1234567890123456789012345678901234567890
+        $P set tmp [string range $full 0 23]
+        set dump [$P dump tmp]
+        set rid $::mmo_rid
+        foreach node [list $A $B] level {-2 -1} {
+            set ::mmo_rid $rid
+            set p [mmo_peer $level]
+            foreach key {kf3:got kf3:late} {
+                mmo_apply $p $key $frames
+            }
+            $p close
+        }
+        assert_equal 0 [$B debug mm-ops-gc [expr {$t + 350}] step]
+        assert_equal [expr {$t + 350}] [status $B mm_ops_gc_floor]
+        set pa [mmo_peer -2]
+        set pb [mmo_peer -1]
+        foreach key {kf3:got kf3:late} {
+            $pa rreplay $::mmo_origin 9 [incr ::mmo_rid] [clock microseconds] MMFOLD $key [expr {$t + 200}] ~$::mmo_origin 0 $dump
+        }
+        $pb rreplay $::mmo_origin 9 [expr {$::mmo_rid - 1}] [clock microseconds] MMFOLD kf3:got [expr {$t + 200}] ~$::mmo_origin 0 $dump
+        assert_equal 1 [status $B mm_ops_folds_below_floor]
+        assert_equal $full [$A get kf3:got]
+        assert_equal $full [$B get kf3:got]
+        $A replicaof add [srv -1 host] [srv -1 port]
+        wait_for_condition 100 100 {[status $A master_link_status] eq {up}} else {fail "no link"}
+        wait_for_condition 50 100 {[status $A mm_merge_in_progress] == 0} else {fail "the merge does not end"}
+        assert_equal $full [$A get kf3:got]
+        assert_equal $full [$A get kf3:late]
+        $pb rreplay $::mmo_origin 9 [incr ::mmo_rid] [clock microseconds] MMFOLD kf3:late [expr {$t + 200}] ~$::mmo_origin 0 $dump
+        assert_equal 2 [status $B mm_ops_folds_below_floor]
+        assert_equal $full [$B get kf3:late]
+        wait_for_condition 50 100 {[status $A mm_digest] eq [status $B mm_digest]} else {fail "other MM digests: [status $A mm_digest] [status $B mm_digest]"}
+        assert_equal OK [$A debug mm-digest-check]
+        assert_equal OK [$B debug mm-digest-check]
+        $pa close
+        $pb close
+    }
+}
+}
+}
+
 start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no appendonly yes aof-use-rdb-preamble no appendfsync always}} {
     test {MM ops: the RDB and the AOF keep the GC floor} {
         assert_equal 0 [status r mm_ops_gc_floor]

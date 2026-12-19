@@ -6319,6 +6319,18 @@ static int mvccClockIsNewer(uint64_t ts, const char *tie_break, const mvccClock 
 
 static mvccKeyElems *mvccGetKeyElems(int dbid, robj *keyobj, int create);
 
+/* Put the mark of replicationMMOpsMakesKey() on the key clock of a key, if it has a clock without the mark. */
+static void mvccMarkKeyClockMadeOver(int dbid, robj *key) {
+    uint64_t clock = mvccGetKeyClock(dbid, key);
+    char *old = mvccGetKeyTieBreak(dbid, key);
+    if (clock == 0 || mvccTieBreakMadeOver(old)) return;
+    mvccKeyElems *e = mvccGetKeyElems(dbid, key, 0);
+    sds marked = sdscatlen(sdsnew(old ? old : ""), "#", 1);
+    mvccSetKeyClockAndTieBreak(dbid, key, clock, marked);
+    if (e) mvccClockSet(&e->key, clock, marked);
+    sdsfree(marked);
+}
+
 /* A partial write with the clock (ts, tie_break) makes the key, which does not exist (mm_ops.c). A partial write does
  * not set the key clock, so a key clock that is older is the tombstone of the write that removed the key. The GC of a
  * node can remove that tombstone before the partial write comes, and another node can get the partial write first and
@@ -6328,15 +6340,9 @@ static mvccKeyElems *mvccGetKeyElems(int dbid, robj *keyobj, int create);
  * clock gets the mark too (mvccGetKeyElems()). The mark goes with the tie-break to the RDB, the AOF and a full sync. */
 void replicationMMOpsMakesKey(int dbid, robj *key, uint64_t ts, const char *tie_break) {
     if (server.mvcc_key_clock == NULL || dbid < 0 || key == NULL) return;
-    uint64_t clock = mvccGetKeyClock(dbid, key);
-    char *old = mvccGetKeyTieBreak(dbid, key);
-    mvccClock c = {clock, old};
-    if (clock == 0 || mvccTieBreakMadeOver(old) || !mvccClockIsNewer(ts, tie_break, &c)) return;
-    mvccKeyElems *e = mvccGetKeyElems(dbid, key, 0);
-    sds marked = sdscatlen(sdsnew(old ? old : ""), "#", 1);
-    mvccSetKeyClockAndTieBreak(dbid, key, clock, marked);
-    if (e) mvccClockSet(&e->key, clock, marked);
-    sdsfree(marked);
+    mvccClock c = {mvccGetKeyClock(dbid, key), mvccGetKeyTieBreak(dbid, key)};
+    if (c.ts == 0 || !mvccClockIsNewer(ts, tie_break, &c)) return;
+    mvccMarkKeyClockMadeOver(dbid, key);
 }
 
 /* Return 1 if a clock that mvccClockIsNewer() accepts is a real change: a newer clock, or the same clock with a different tie-break. */
@@ -10859,6 +10865,42 @@ static int mvccClockEqual(const mvccClock *a, const mvccClock *b) {
     return a->ts == b->ts && mvccTieBreakEqual(a->tie_break, b->tie_break);
 }
 
+/* Give a key the clocks of a fold (ts, tie_break) without its value, as the RESTORE of the fold (the DEL if del is 1) does
+ * on the folding node. A fold that is older than the GC floor of this node has no write that the value does not have
+ * (mmOpsFoldBelowFloor()), so only its clocks apply: the key clocks, the MM digests and the clocks that a full sync merge
+ * compares stay equal on all nodes. A DEL fold of a key that exists (a newer partial write made it again) gets the mark
+ * of replicationMMOpsMakesKey(), as on the folding node. */
+static void mvccStampFoldClock(int dbid, robj *key, uint64_t ts, const char *tie_break, int del, int exists) {
+    if (!mvccKeyIsFresh(dbid, key, ts, tie_break)) return;
+    int argc = del ? 2 : 3;
+    robj *name = createStringObject(objectGetVal(key), sdslen(objectGetVal(key)));
+    robj **argv = mvccArgv(argc, del ? "DEL" : "RESTORE", name);
+    decrRefCount(name);
+    if (!del) argv[2] = createStringObject("0", 1);
+    mvccStampCommandKeys(lookupCommand(argv, argc), argv, argc, dbid, ts, tie_break);
+    freeOwnedArgvVector(argv, argc);
+    if (del && exists) mvccMarkKeyClockMadeOver(dbid, key);
+    if (ts > server.mvcc_clock) server.mvcc_clock = ts;
+}
+
+/* In a merge the side with the newer value clock gives the value. But a fold (MMFOLD, tie-break "~<origin>") that is
+ * older than the GC floor of a node gives only its clocks there (mvccStampFoldClock()), and a node that did not get the
+ * fold yet has the same value. The side with the higher floor has all writes up to its floor, and the base of the other
+ * side does not have its own entries between the two floors (mmOpsMergeEnd() applies only the entries from the merge
+ * floor). So if the newer value clock is such a fold, older than the merge floor, the side with the higher floor gives
+ * the value, and the key gets the clocks of the fold (*fold: a copy of the fold clock, else ts 0).
+ * Return 1 if the peer gives the value. */
+static int mvccMergeFoldSide(int dbid, robj *keyobj, const mvccClock *pv, const mvccClock *lv, int value_peer, mvccClock *fold) {
+    int floor = mvccMergeFloorCmp(dbid, keyobj);
+    const mvccClock *newer = value_peer ? pv : lv;
+    if (floor == 0 || (floor > 0) == value_peer || newer->ts == 0 || newer->ts >= mvccMergeOpsFloor() || newer->tie_break == NULL ||
+        newer->tie_break[0] != '~')
+        return value_peer;
+    fold->ts = newer->ts;
+    fold->tie_break = zstrdup(newer->tie_break);
+    return floor > 0;
+}
+
 /* Merge a loaded key that is not merged element by element: the newer value clock gives the value, and the newer
  * TTL clock gives the TTL, so a TTL write of one side and an older value write of the other side both stay.
  * If both sides have the key and the value clocks are equal (no clock, or a divergence), the side with the higher GC
@@ -10877,10 +10919,13 @@ static int mvccMergeLoadedKey(serverDb *db, sds key, robj *val, long long *expir
     int value_peer = mvccLoadedClockWins(&pv, &lv);
     int ttl_peer = mvccLoadedClockWins(&pm, &lm);
     robj *local = dbFind(db, key);
+    mvccClock fold = {0, NULL};
     if (local != NULL && ((pv.ts == 0 && lv.ts == 0) || mvccClockEqual(&pv, &lv))) {
         int floor = mvccMergeFloorCmp(db->id, &keyobj);
         value_peer = floor ? floor > 0 : mvccUnclockedPeerWins(db, &keyobj, val, pexp, local, lexp);
         if ((pm.ts == 0 && lm.ts == 0) || mvccClockEqual(&pm, &lm)) ttl_peer = value_peer;
+    } else {
+        value_peer = mvccMergeFoldSide(db->id, &keyobj, &pv, &lv, value_peer, &fold);
     }
     long long final_expire = ttl_peer ? pexp : lexp;
 
@@ -10894,6 +10939,8 @@ static int mvccMergeLoadedKey(serverDb *db, sds key, robj *val, long long *expir
             mvccMergeNoteChange();
         }
         mvccMergeKeepLocalValue(db->id, &keyobj, ttl_peer, &pm, final_expire);
+        if (fold.ts) mvccStampFoldClock(db->id, &keyobj, fold.ts, fold.tie_break, 0, 1);
+        zfree(fold.tie_break);
         return 0;
     }
     if (local != NULL && local->type != val->type) mvccMergeNoteTypeConflict(db->id, &keyobj, lv.ts, lv.tie_break);
@@ -10906,6 +10953,8 @@ static int mvccMergeLoadedKey(serverDb *db, sds key, robj *val, long long *expir
     mvccMergeTakePeerValue(db->id, &keyobj, pe, &pv, &meta, ttl_peer ? preg : lreg, val->type, 1);
     zfree(mtb);
     mvccMergeTakePeerList(db->id, &keyobj, rsi);
+    if (fold.ts) mvccStampFoldClock(db->id, &keyobj, fold.ts, fold.tie_break, local == NULL, 1);
+    zfree(fold.tie_break);
     robj *signal_key = createStringObject(key, sdslen(key));
     signalModifiedKey(NULL, db, signal_key);
     decrRefCount(signal_key);
@@ -10927,6 +10976,8 @@ static int mvccMergeTombstone(int dbid, robj *keyobj, const rdbSaveInfo *rsi, sd
     int value_peer = mvccLoadedClockWins(&pv, &lv) && !(local != NULL && pv.ts != 0 && mvccClockEqual(&pv, &lv));
     int ttl_peer = mvccLoadedClockWins(&pm, &lm);
     long long final_expire = ttl_peer ? pexp : lexp;
+    mvccClock fold = {0, NULL};
+    if (value_peer && local != NULL) value_peer = mvccMergeFoldSide(dbid, keyobj, &pv, &lv, value_peer, &fold);
     if (!value_peer) {
         if (local != NULL && getExpire(db, keyobj) != final_expire) {
             if (final_expire == -1)
@@ -10935,6 +10986,8 @@ static int mvccMergeTombstone(int dbid, robj *keyobj, const rdbSaveInfo *rsi, sd
                 setExpire(NULL, db, keyobj, final_expire);
         }
         mvccMergeKeepLocalValue(dbid, keyobj, ttl_peer, &pm, final_expire);
+        if (fold.ts) mvccStampFoldClock(dbid, keyobj, fold.ts, fold.tie_break, 1, 1);
+        zfree(fold.tie_break);
         return 0;
     }
     if (local != NULL) {
@@ -18211,7 +18264,7 @@ static int mvccApplyStaleStringTTL(client *c, struct serverCommand *cmd, robj **
  * It is a write of the full key (RESTORE REPLACE, ABSTTL if ttl is not 0, or DEL without a value) at the clock
  * (ts, tie-break) of the fold, not at the clock of the frame. The tie-break "~<origin>" sorts after each partial write
  * with the same ts. c is NULL for the fold of this node. A fold of a peer that is older than the GC floor of this node
- * does not apply (mmOpsFoldBelowFloor()). */
+ * gives only its clocks (mvccStampFoldClock()). */
 static int mmFoldApply(client *c, robj **argv, int argc, long long dbid) {
     long long ts = 0, ttl = 0;
     if ((argc != 4 && argc != 6) || dbid < 0 || getLongLongFromObject(argv[2], &ts) != C_OK || ts <= 0 || !sdsEncodedObject(argv[3]) ||
@@ -18220,7 +18273,11 @@ static int mmFoldApply(client *c, robj **argv, int argc, long long dbid) {
         serverLog(LL_WARNING, "Invalid RREPLAY from primary: MMFOLD is not valid");
         return RREPLAY_APPLY_ERR;
     }
-    if (c != NULL && mmOpsFoldBelowFloor((uint64_t)ts)) return RREPLAY_APPLY_STALE;
+    if (c != NULL && mmOpsFoldBelowFloor((uint64_t)ts)) {
+        int exists = dbFind(createDatabaseIfNeeded((int)dbid), objectGetVal(argv[1])) != NULL;
+        mvccStampFoldClock((int)dbid, argv[1], (uint64_t)ts, objectGetVal(argv[3]), argc == 4, exists);
+        return RREPLAY_APPLY_STALE;
+    }
     int n = argc == 4 ? 2 : (ttl ? 6 : 5);
     robj **inner = mvccArgv(n, argc == 4 ? "DEL" : "RESTORE", argv[1]);
     if (argc == 6) {
