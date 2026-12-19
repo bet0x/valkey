@@ -7144,7 +7144,8 @@ static int mvccApplyOldStringDelete(int dbid, robj *keyobj, mvccKeyElems *e, uin
 }
 
 /* Apply an old delete of the full key (DEL or a flush, clock ts) to a hash, set, sorted set or stream that has newer element writes.
- * Elements that are not newer than ts go. Newer elements, with their values and field TTLs, stay.
+ * Elements that are not newer than ts go. Newer elements, with their values and field TTLs, stay. A field with a field TTL
+ * register that is newer than ts stays also when its TTL is over at ts: in clock order that TTL came after ts.
  * ttl is the TTL part of the delete: -1 (no TTL) for a DEL, an absolute TTL (ms), or MVCC_TTL_KEEP for a write that keeps the TTL.
  * It is a TTL write with the clock ts: it replaces the key TTL if the last TTL write is not newer than ts.
  * A stream gets it in place (mvccStreamApplyOldDelete()): its consumer groups that are newer than ts stay. A list key gets it as
@@ -7204,7 +7205,12 @@ static int mvccApplyOldKeyDelete(int dbid, robj *keyobj, uint64_t ts, const char
             unsigned char *vstr = NULL;
             unsigned int vlen = 0;
             long long vll = 0, expiry = EXPIRY_NONE;
-            if (hashTypeGetValue(o, name, &vstr, &vlen, &vll, &expiry) == C_ERR) continue;
+            mvccFieldTtl *r = mvccFieldTtlFind(e, name);
+            int held = r && mvccClockIsNewer(r->clock.ts, r->clock.tie_break, &(mvccClock){ts, (char *)tie_break});
+            server.mm_field_expire_hold += held;
+            int found = hashTypeGetValue(o, name, &vstr, &vlen, &vll, &expiry) == C_OK;
+            server.mm_field_expire_hold -= held;
+            if (!found) continue;
             add[add_argc++] = createStringObject(name, sdslen(name));
             add[add_argc++] = vstr ? createStringObject((char *)vstr, vlen) : createStringObjectFromLongLong(vll);
             if (expiry != EXPIRY_NONE) {
