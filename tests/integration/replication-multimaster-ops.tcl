@@ -1346,7 +1346,7 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         assert_equal OK [r debug mm-ops-check]
     }
 
-    test {MM ops: an expire before a newer write keeps the fields and members that have only partial writes newer than the expire in any order} {
+    test {MM ops: an expire before a newer write keeps the fields and members that have only partial writes newer than the expire in any order, also after an AOF load} {
         set t [expr {[clock microseconds] + 70000000}]
         set w "[expr {$t + 10}] PEXPIREAT KEY [expr {$t / 1000 + 50}]"
         mmo_converge $peer o:sp:h {} [list "$t HSET KEY f 1" $w "[expr {$t + 100000}] OP HINCRBY g 2" "[expr {$t + 300000}] HSET KEY h 1"]
@@ -1356,9 +1356,14 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         wait_for_condition 50 100 {[mmo_state $B o:sp:h:5] eq [mmo_state r o:sp:h:5] && [mmo_state $B o:sp:z:5] eq [mmo_state r o:sp:z:5]} else {
             fail "the nodes differ"
         }
+        set keys [lsort [r keys o:sp:*]]
+        set states [lmap k $keys {mmo_state r $k}]
+        r debug loadaof
+        r select 9
+        assert_equal $states [lmap k $keys {mmo_state r $k}]
     }
 
-    test {MM ops: an old delete that is older than a TTL write with a TTL before its clock runs the newer partial writes before the TTL write in any order} {
+    test {MM ops: an old delete that is older than a TTL write with a TTL before its clock runs the newer partial writes before the TTL write in any order, also after an AOF load} {
         lassign [mmo_ttl_clocks] t at m
         set del "[expr {$t + 50}] DEL KEY"
         mmo_converge $peer o:od:h {} [list "$t HSET KEY f 1 g 1" "[expr {$t + 100}] OP HINCRBY g 5" "[expr {$t + 150}] HSET KEY h 1" "[expr {$t + 200}] OP HINCRBY g 7" "$m PEXPIREAT KEY $at" $del]
@@ -1367,6 +1372,16 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         assert_equal [list string 12 $at] [mmo_value r o:od:s:0]
         wait_for_condition 50 100 {[mmo_state $B o:od:h:719] eq [mmo_state r o:od:h:719] && [mmo_state $B o:od:s:119] eq [mmo_state r o:od:s:119]} else {
             fail "the nodes differ"
+        }
+        set keys [lsort [r keys o:od:*]]
+        set states [lmap k $keys {mmo_state r $k}]
+        r debug loadaof
+        r select 9
+        foreach k $keys want $states {
+            set got [mmo_state r $k]
+            if {$got ne $want} {
+                fail "$k after the AOF load: $got, before: $want"
+            }
         }
     }
 

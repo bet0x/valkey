@@ -1345,11 +1345,13 @@ static int mmoExec(mmoKey *k, mmoEntry *en, robj **argv, int argc) {
  * pending: the runs so far are older than the TTL write. changed: a run older than the TTL write changed the TTL of the
  * key (an expire removes it). held: a run did not take the expire decision of the TTL of the key, or the clock of the
  * TTL write gave the key its TTL again, so a node without the clock of this TTL write gets the result (mmoSeqEnd()).
+ * ttl: the clock of the TTL write gave the key its TTL again, so the result also has the TTL (mmoSeqEnd()).
  * fr: the field TTL registers of hash fields that are newer than the runs so far (mmoSeqFields()). */
 typedef struct mmoSeq {
     int pending;
     int changed;
     int held;
+    int ttl;
     uint64_t ts;
     sds tb;
     long long expire;
@@ -1428,6 +1430,7 @@ static void mmoSeqCross(mmoKey *k, mmoSeq *s) {
     mmo.applying--;
     signalModifiedKey(NULL, db, k->key);
     s->held = 1;
+    s->ttl = 1;
 }
 
 /* Apply the write of an entry and keep its undo record. With s, a key with a TTL that is before the time of the entry is
@@ -1685,7 +1688,8 @@ static void mmoEmitPut(mmoEmit *em, mmoEntry *en) {
 /* End the runs. Return 1, or 2 if a run of x (the write of a frame that goes out as MMOP) did not take the expire
  * decision of the TTL of the key: then x goes out as a change (mmoEmitChange()), because a node that applies MMOP can
  * have the TTL without the clock of its write (an AOF load: the clocks of the keys follow the commands of one write to
- * the file). The TTL that the clock of the TTL write gives the key again is the TTL that this write sent before. */
+ * the file). If the clock of the TTL write gave the key its TTL again, the change also has the TTL (MVCCSTATE OPSTTL):
+ * the AOF can have the key without that TTL, for example after an older delete that came after the TTL write. */
 static int mmoSeqEnd(mmoKey *k, mmoSeq *s, mmoEmit *em, mmoEntry *x) {
     if (s->pending) mmoSeqCross(k, s);
     if (s->nfr) mmoSeqCrossFields(k, s, NULL);
@@ -1693,6 +1697,7 @@ static int mmoSeqEnd(mmoKey *k, mmoSeq *s, mmoEmit *em, mmoEntry *x) {
     s->tb = NULL;
     if (em == NULL || !s->held) return 1;
     if (x) mmoEmitPut(em, x);
+    if (s->ttl) em->ttl = 1;
     return 2;
 }
 
@@ -1931,7 +1936,8 @@ static void mmoEmitValue(mmoKey *k, robj *o) {
     decrRefCount(dec);
 }
 
-/* The TTL of a key after a rewind that applied INCREX again (MVCCSTATE OPSTTL, -1 is no TTL). */
+/* The TTL of a key after a rewind that applied INCREX again, or after the clock of a TTL write gave the key its TTL
+ * again (MVCCSTATE OPSTTL, -1 is no TTL). */
 static void mmoEmitTtl(mmoKey *k) {
     serverDb *db = createDatabaseIfNeeded(k->dbid);
     long long when = dbFind(db, objectGetVal(k->key)) ? getExpire(db, k->key) : -1;
@@ -2020,6 +2026,8 @@ static void mmoEmitRanges(mmoKey *k, mmoEmit *em) {
  *   writes of a string does not change the TTL of the key: a write after the TTL expired the key in both orders.
  * - a large string: the changed bytes (SETRANGE)
  * - elements: the targets of the put entries
+ * - the TTL of the key (OPSTTL) after a run applied INCREX again or the clock of a TTL write gave the key its TTL again
+ *   (mmoSeqEnd())
  * Then the put entries (MVCCSTATE OPSPUT). The cost does not depend on the length of the log. */
 static void mmoEmitChange(mmoKey *k, mmoEmit *em) {
     if (em->key_level) {
@@ -2042,7 +2050,6 @@ static void mmoEmitChange(mmoKey *k, mmoEmit *em) {
         mmoEmitValue(k, o);
     else if (strings)
         mmoEmitRanges(k, em);
-    if (em->ttl) mmoEmitTtl(k);
     for (size_t i = 0; i < em->nputs; i++) {
         mmoEntry *en = em->puts[i];
         if (en->kind == MMO_STRING) continue;
@@ -2050,6 +2057,7 @@ static void mmoEmitChange(mmoKey *k, mmoEmit *em) {
         for (size_t j = 0; j < i && !seen; j++) seen = mmoSameTarget(em->puts[j], en->kind, en->elem);
         if (!seen) mmoEmitElement(k, en->kind, en->elem);
     }
+    if (em->ttl) mmoEmitTtl(k);
     mmoEmitState(k, "OPSPUT", em->puts, em->nputs);
 }
 
@@ -3000,7 +3008,7 @@ static mmoKey *mmoKeyForComposed(const char *mvcc_key, size_t len) {
     return k;
 }
 
-/* MVCCSTATE OPSTTL: the TTL of a string key after a rewind of its source, -1 is no TTL. */
+/* MVCCSTATE OPSTTL: the TTL of a key after a rewind of its source, -1 is no TTL. */
 int mmOpsSetTtl(const char *mvcc_key, size_t len, long long when) {
     int dbid = mmoComposedDb(mvcc_key, len);
     if (dbid < 0 || when < -1) return C_ERR;

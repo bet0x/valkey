@@ -8110,7 +8110,8 @@ static dictType mvccNameSetDictType = {
  *   OPS <mvcc-key> <log>: the log of partial writes of a key (mm_ops.c), an empty log is no log
  *   OPSPUT <mvcc-key> <entries>: entries that a rewind put in the log of a key
  *   OPSVAL <mvcc-key> <value>: the value of a string key after a rewind, the log and the TTL of the key stay
- *   OPSTTL <mvcc-key> <ms>: the TTL of a string key after a rewind that applied INCREX again, -1 is no TTL
+ *   OPSTTL <mvcc-key> <ms>: the TTL of a key after a rewind that applied INCREX again or that gave the key the TTL of a
+ *   TTL write again, -1 is no TTL
  *   OPSGC <cutoff>: remove the entries of the logs that are older than the cutoff (to the replicas)
  *   RESET <mvcc-key> <ts>: the reset clock of an expired string key (to the replicas)
  *   GROUP <mvcc-key> <group> <ts> <tie-break>: the clock of XGROUP CREATE of a consumer group of a stream of the primary,
