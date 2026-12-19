@@ -16969,6 +16969,17 @@ static void mvccApplyKeyTTLRegister(struct serverCommand *cmd, robj **argv, int 
     getKeysFreeResult(&result);
 }
 
+/* The type of a written key for a write with clock ts: the type of the key (*o), -1 if the key is missing or expired at
+ * the time of the write (*o is NULL), else the type of the write that made it empty (its element entry). */
+static int mvccWrittenKeyType(int dbid, robj *keyobj, uint64_t ts, robj **o) {
+    serverDb *db = createDatabaseIfNeeded(dbid);
+    *o = lookupKeyReadWithFlags(db, keyobj, LOOKUP_NOEFFECTS);
+    long long when = *o ? getExpire(db, keyobj) : -1;
+    if (when != -1 && when <= (long long)(ts / 1000)) *o = NULL;
+    mvccKeyElems *e = *o ? NULL : mvccGetKeyElems(dbid, keyobj, 0);
+    return *o ? (*o)->type : (e ? e->type : -1);
+}
+
 /* Resolve the type conflicts of a replayed write: a written key that has another type than the write (with the
  * multi-master rules, for a RESTORE the type of its payload). LWW gives the type:
  * - the write is newer than the value of the key: remove the key (a DEL to the AOF), and apply the write to a new key;
@@ -16979,11 +16990,12 @@ static void mvccApplyKeyTTLRegister(struct serverCommand *cmd, robj **argv, int 
  *   time of the write: if it expires before a newer write of the key, the expire is an old delete (mvccExpireBeforeNewerWrite())
  * A key that a write made empty keeps the type of that write in its element entry, so an older write of another type is lost too.
  * A key that is expired at the time of the write is a missing key, as for the payload.
- * Return 1 if the write is lost because of a conflict, else 0. */
-static int mvccResolveTypeConflicts(struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break) {
+ * Return the number of written keys for which the write is lost because of a conflict, and in *written the number of
+ * written keys. */
+static int mvccResolveTypeConflicts(struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break, int *written) {
+    *written = 0;
     int type = cmd->proc != restoreCommand ? mvccCommandKeyType(cmd) : (argc > 3 && replicationMMRules() ? mvccDumpPayloadType(argv[3]) : -1);
     if (type < 0 || ts == 0 || dbid < 0) return 0;
-    serverDb *db = createDatabaseIfNeeded(dbid);
     getKeysResult result;
     initGetKeysResult(&result);
     int numkeys = getKeysFromCommandWithSpecs(cmd, argv, argc, GET_KEYSPEC_DEFAULT, &result);
@@ -16991,11 +17003,9 @@ static int mvccResolveTypeConflicts(struct serverCommand *cmd, robj **argv, int 
     for (int i = 0; i < numkeys; i++) {
         int pos = result.keys[i].pos;
         if (pos < 0 || pos >= argc || (result.keys[i].flags & CMD_KEY_RO)) continue;
-        robj *o = lookupKeyReadWithFlags(db, argv[pos], LOOKUP_NOEFFECTS);
-        long long when = o ? getExpire(db, argv[pos]) : -1;
-        if (when != -1 && when <= (long long)(ts / 1000)) o = NULL;
-        mvccKeyElems *e = o ? NULL : mvccGetKeyElems(dbid, argv[pos], 0);
-        int key_type = o ? o->type : (e ? e->type : -1);
+        (*written)++;
+        robj *o;
+        int key_type = mvccWrittenKeyType(dbid, argv[pos], ts, &o);
         if (key_type < 0 || key_type == type) continue;
         server.mvcc_type_conflicts++;
         if (mvccKeyIsFresh(dbid, argv[pos], ts, tie_break)) {
@@ -17012,7 +17022,7 @@ static int mvccResolveTypeConflicts(struct serverCommand *cmd, robj **argv, int 
             mvccApplyLostTypeConflict(dbid, argv[pos], ts, tie_break, ttl);
             server.cmd_time_snapshot = snapshot;
             if (ttl_part) mvccExpireBeforeNewerWrite(dbid, argv[pos]);
-            lost = 1;
+            lost++;
         }
     }
     getKeysFreeResult(&result);
@@ -17199,6 +17209,46 @@ void mmfoldCommand(client *c) {
     addReplyError(c, "MMFOLD is only a payload of an RREPLAY frame");
 }
 
+/* SMOVE of a peer with the multi-master rules (a node that sends it as is, not as the effect of spec 013): the origin
+ * moved the member, so it applies as SREM <src> <member> and SADD <dst> <member>, each with its own LWW and type
+ * conflict. A key that loses a type conflict thus does not stop the write of the other key. */
+static int mvccApplySmove(client *c, robj **argv, long long dbid, uint64_t ts, const char *tie_break) {
+    int r = RREPLAY_APPLY_STALE;
+    for (int i = 1; i <= 2; i++) {
+        robj **op = mvccArgv(3, i == 1 ? "SREM" : "SADD", argv[i]);
+        op[2] = argv[3];
+        incrRefCount(argv[3]);
+        int ri = rreplayApplyPayload(c, lookupCommand(op, 3), op, 3, dbid, ts, tie_break);
+        freeOwnedArgvVector(op, 3);
+        if (ri == RREPLAY_APPLY_ERR) return ri;
+        if (ri == RREPLAY_APPLY_RELAY) r = ri;
+    }
+    return r;
+}
+
+static int mvccIsListMove(struct serverCommand *cmd) {
+    return cmd->proc == lmoveCommand || cmd->proc == rpoplpushCommand;
+}
+
+/* LMOVE or RPOPLPUSH of a peer (a node without list IDs; a frame has no blocking command) where one key lost a type
+ * conflict, with the multi-master rules: the write of the other key.
+ * A source applies the pop as LPOP or RPOP.
+ * The frame does not have the moved element, so a destination gets the full value of this node (mvccRepairSequenceKey()),
+ * as a list that a write of a node without list IDs changed. */
+static int mvccApplyListMoveKept(client *c, struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break) {
+    robj *o;
+    int src_type = mvccWrittenKeyType(dbid, argv[1], ts, &o);
+    if (src_type >= 0 && src_type != OBJ_LIST) {
+        mvccRepairSequenceKey(dbid, argv[2]);
+        return RREPLAY_APPLY_RELAY;
+    }
+    int tail = cmd->proc == rpoplpushCommand || (argc > 3 && sdsEncodedObject(argv[3]) && !strcasecmp(objectGetVal(argv[3]), "RIGHT"));
+    robj **pop = mvccArgv(2, tail ? "RPOP" : "LPOP", argv[1]);
+    int r = rreplayApplyPayloadLWW(c, lookupCommand(pop, 2), pop, 2, dbid, ts, tie_break);
+    freeOwnedArgvVector(pop, 2);
+    return r == RREPLAY_APPLY_ERR ? r : RREPLAY_APPLY_RELAY;
+}
+
 /* Apply one payload command of an RREPLAY frame with the LWW checks.
  * Return RREPLAY_APPLY_ERR for a bad frame (the caller disconnects the link), RREPLAY_APPLY_STALE if no part of
  * the command is fresh, or RREPLAY_APPLY_RELAY if the caller relays the frame.
@@ -17209,6 +17259,8 @@ void mmfoldCommand(client *c) {
 static int rreplayApplyPayload(client *c, struct serverCommand *payload_cmd, robj **payload_argv, int payload_argc, long long dbid, uint64_t mvcc_ts, const char *replay_tie_break) {
     if (payload_cmd->proc == mmfoldCommand) return mmFoldApply(c, payload_argv, payload_argc, dbid);
     if (payload_cmd->proc == mmexpiredCommand) return mmExpiredApply(c, payload_argv, payload_argc, dbid);
+    if (payload_cmd->proc == smoveCommand && replicationMMRules() && !equalStringObjects(payload_argv[1], payload_argv[2]))
+        return mvccApplySmove(c, payload_argv, dbid, mvcc_ts, replay_tie_break);
     if (c && mmOwnerActive()) mmOwnerNotePeerWrite(payload_cmd, payload_argv, payload_argc);
     if (mmOpsIsOp(payload_cmd)) {
         if (dbid < 0) return RREPLAY_APPLY_ERR;
@@ -17282,7 +17334,11 @@ static int rreplayApplyPayloadLWW(client *c, struct serverCommand *payload_cmd, 
     if (streamIsGroupCommand(payload_argv, payload_argc)) return RREPLAY_APPLY_STALE;
     robj **exec_payload_argv = NULL;
     int exec_payload_argc = 0;
-    if (mvcc_ts > 0 && dbid >= 0 && mvccResolveTypeConflicts(payload_cmd, payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break)) {
+    int written = 0;
+    int lost = mvcc_ts > 0 && dbid >= 0 ? mvccResolveTypeConflicts(payload_cmd, payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break, &written) : 0;
+    int kept = lost && lost < written && replicationMMRules();
+    if (kept && mvccIsListMove(payload_cmd)) return mvccApplyListMoveKept(c, payload_cmd, payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break);
+    if (lost && !(kept && (payload_cmd->proc == msetCommand || payload_cmd->proc == msetexCommand))) {
         mvccApplyStaleStringTTL(c, payload_cmd, payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break);
         return RREPLAY_APPLY_RELAY;
     }
@@ -17305,7 +17361,7 @@ static int rreplayApplyPayloadLWW(client *c, struct serverCommand *payload_cmd, 
     } else if ((payload_cmd->proc == msetCommand || payload_cmd->proc == msetexCommand) && mvcc_ts > 0 && dbid >= 0) {
         int ttl_applied = mvccApplyStaleStringTTL(c, payload_cmd, payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break);
         exec_payload_argv = mvccBuildFreshMsetPayload(payload_cmd, payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break, &exec_payload_argc);
-        if (exec_payload_argv == NULL) return ttl_applied ? RREPLAY_APPLY_RELAY : RREPLAY_APPLY_STALE;
+        if (exec_payload_argv == NULL) return ttl_applied || lost ? RREPLAY_APPLY_RELAY : RREPLAY_APPLY_STALE;
     } else if (!mmListIsOp(payload_cmd) && !mvccCommandIsFresh(payload_cmd, payload_argv, payload_argc, dbid, mvcc_ts, replay_tie_break) &&
                !(list_saved = mvccOldWriteSave(payload_cmd, payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break)) &&
                !(repair = mvccSequenceWriteIsConcurrent(payload_cmd, payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break))) {

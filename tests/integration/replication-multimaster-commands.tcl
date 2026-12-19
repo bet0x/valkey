@@ -528,6 +528,46 @@ start_server {overrides {save {}}} {
         assert_equal {m y z} [lsort [$nodeB smembers d:sm2]]
         assert_equal {n} [$nodeB smembers d:sm1]
     }
+    # A list move of a node without list IDs (as is in the frame) where one key loses a type conflict: the source gets
+    # the pop, and the destination the full value of one node (the frame does not have the moved element).
+    foreach {name frame src dst popped} {
+        lmove {lmove d:lm1 d:lm2 left right} d:lm1 d:lm2 {b c}
+        lmove {lmove d:lm1 d:lm2 right left} d:lm1 d:lm2 {a b}
+        rpoplpush {rpoplpush d:lm1 d:lm2} d:lm1 d:lm2 {a b}
+    } {
+        mm_derived_check $nodeA $nodeB "$frame of a node without list IDs and a newer write of another type to the destination" {d:lm1 d:lm2} {} {
+            $nodeA rpush d:lm1 a b c
+        } [list $frame] {
+            $nodeA hset d:lm2 f v
+        }
+        test "MM write from other keys: $frame where the destination loses a type conflict pops the source" {
+            assert_equal [list $popped hash] [list [$nodeA lrange $src 0 -1] [$nodeA type $dst]]
+            assert_equal [list $popped hash] [list [$nodeB lrange $src 0 -1] [$nodeB type $dst]]
+        }
+    }
+    mm_derived_check $nodeA $nodeB {RPOPLPUSH of a node without list IDs and a newer write of another type to the source} {d:lm3 d:lm4} {} {
+        $nodeA rpush d:lm3 a b
+        $nodeA rpush d:lm4 z
+    } {{rpoplpush d:lm3 d:lm4}} {
+        $nodeA del d:lm3
+        $nodeA hset d:lm3 f v
+    }
+    test {MM write from other keys: RPOPLPUSH where the source loses a type conflict gives the destination of one node} {
+        assert_equal {hash z} [list [$nodeA type d:lm3] [$nodeA lrange d:lm4 0 -1]]
+        assert_equal {hash z} [list [$nodeB type d:lm3] [$nodeB lrange d:lm4 0 -1]]
+    }
+    set repairs [status $nodeA mvcc_sequence_repairs]
+    mm_derived_check $nodeA $nodeB {LMOVE of a node without list IDs and newer writes of another type to both keys} {d:lm5 d:lm6} {} {
+        $nodeA rpush d:lm5 a
+    } {{lmove d:lm5 d:lm6 left left}} {
+        $nodeA del d:lm5
+        $nodeA hset d:lm5 f v
+        $nodeA hset d:lm6 g w
+    }
+    test {MM write from other keys: LMOVE where both keys lose a type conflict changes nothing} {
+        assert_equal {hash hash} [list [$nodeA type d:lm5] [$nodeA type d:lm6]]
+        assert_equal $repairs [status $nodeA mvcc_sequence_repairs]
+    }
     mm_derived_check $nodeA $nodeB {COPY to another database} {d:cp} {d:cp} {
         $nodeA set d:cp v
     } {{set d:cp w}} {
@@ -1433,6 +1473,41 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         mmq_converge $X $Y q:lte:x {{50 XADD KEY 5-1 f a}} {{200 SET KEY v PXAT 2} {1500 XADD KEY 6-1 f c} {4000 XADD KEY 7-1 f b}}
         assert_equal [list {{7-1 {f b}}} -1] [list [$X xrange q:lte:x:0 - +] [$X pexpiretime q:lte:x:0]]
     }
+
+    # A write of more keys of its type (MSET, MSETNX, MSETEX) where one key loses a type conflict applies to the other
+    # keys, as in clock order. SMOVE of a node that sends it as is applies as SREM and SADD: the origin moved the member,
+    # also when the source of a peer does not have it.
+    test {MM lost type conflict: a write of more keys applies to the keys that do not lose, in each order} {
+        foreach {name base frames} [list \
+            mset {{50 SET KEY base}} {{200 MSET KEY v1 KEYb v2} {300 HSET KEY f a}} \
+            msetnx {{50 SET KEY base}} {{200 MSETNX KEY v1 KEYb v2} {300 HSET KEY f a}} \
+            msetex {{50 SET KEY base}} [list [list 200 MSETEX 2 KEY v1 KEYb v2 PXAT $far] {300 HSET KEY f a}] \
+            mset2 {{50 SET KEYb base}} {{200 MSET KEY v1 KEYb v2} {300 HSET KEYb f a} {250 SET KEY v3}} \
+            msetold {{50 SET KEY base} {60 SET KEYb base}} {{200 MSET KEY v1 KEYb v2} {300 HSET KEY f a} {400 SET KEYb v3}}] {
+            mmq_converge $X $Y q:mk:$name $base $frames
+        }
+        assert_equal {hash v2 -1} [list [$X type q:mk:mset:0] [$X get q:mk:mset:0b] [$X pexpiretime q:mk:mset:0b]]
+        assert_equal {hash v2} [list [$X type q:mk:msetnx:0] [$X get q:mk:msetnx:0b]]
+        assert_equal [list hash v2 $far] [list [$X type q:mk:msetex:0] [$X get q:mk:msetex:0b] [$X pexpiretime q:mk:msetex:0b]]
+        assert_equal {v3 hash} [list [$X get q:mk:mset2:0] [$X type q:mk:mset2:0b]]
+        assert_equal {hash v3} [list [$X type q:mk:msetold:0] [$X get q:mk:msetold:0b]]
+        mmq_converge $X $Y q:mk:smd {{50 SADD KEY m n}} {{200 SMOVE KEY KEYb m} {300 HSET KEYb f a}}
+        assert_equal {n hash} [list [$X smembers q:mk:smd:0] [$X type q:mk:smd:0b]]
+        mmq_converge $X $Y q:mk:sms {{50 SADD KEY m}} {{200 SMOVE KEY KEYb m} {300 HSET KEY f a}}
+        assert_equal {hash m} [list [$X type q:mk:sms:0] [$X smembers q:mk:sms:0b]]
+        mmq_converge $X $Y q:mk:smc {{50 SADD KEY m n}} {{200 SMOVE KEY KEYb m} {150 SREM KEY m}}
+        assert_equal {n m} [list [$X smembers q:mk:smc:0] [$X smembers q:mk:smc:0b]]
+        mmq_converge $X $Y q:mk:same {{50 SADD KEY m}} {{200 SMOVE KEY KEY m} {300 SADD KEY n}}
+        assert_equal {m n} [lsort [$X smembers q:mk:same:0]]
+        foreach {name frames stale} {
+            lost {{50 SET KEY base} {300 HSET KEY f a} {400 SET KEYb v3} {200 MSET KEY v1 KEYb v2}} 0
+            old {{50 SET KEY base} {300 SET KEY v4} {400 SET KEYb v3} {200 MSET KEY v1 KEYb v2}} 1
+        } {
+            set before [status $Y rreplay_stale_relayed]
+            mmq_feed 0 q:mk:cnt:$name $frames {0 1 2 3} [incr ::mmq_rid]
+            assert_equal $stale [expr {[status $Y rreplay_stale_relayed] - $before}]
+        }
+    }
 }
 }
 
@@ -1573,8 +1648,9 @@ start_server {overrides {save {}}} {
     # r), an XADD that is older than a newer XDEL of its entry (stream x), an old DEL of a stream with a newer entry
     # below the last ID (stream y), an old DEL of a stream with a newer XSETID (stream z), an old RESTORE of a set
     # over a hash with a newer field (key h), and an old SADD over a hash with a TTL and a newer field (key l: the lost
-    # type conflict keeps the TTL with the rules, and removes it without them). Return the state of these keys on N, R
-    # and R2 when the replicas have the frames.
+    # type conflict keeps the TTL with the rules, and removes it without them), an old MSET of keys m and n with a newer
+    # hash m (n stays with the rules), and an old SMOVE from set s to a newer hash sd (s loses the member with the rules).
+    # Return the state of these keys on N, R and R2 when the replicas have the frames.
     proc mmr_case {N R R2 sfx} {
         set p [valkey_client -2]
         $p select 9
@@ -1589,7 +1665,9 @@ start_server {overrides {save {}}} {
                         {1000 XADD y 10-1 f a} {3000 XADD y 5-1 f b} {2000 DEL y} \
                         {1000 XADD z 10-1 f a} {3000 XSETID z 20-0} {2000 DEL z} \
                         {1000 HSET h f a} {3000 HSET h g b} [list 2000 RESTORE h 0 $::mmr_sdump REPLACE] \
-                        {1000 HSET l f a} [list 1500 PEXPIREAT l $::mmr_far] {3000 HSET l g b} {2000 SADD l m}] {
+                        {1000 HSET l f a} [list 1500 PEXPIREAT l $::mmr_far] {3000 HSET l g b} {2000 SADD l m} \
+                        {1000 SET m base} {3000 HSET m f a} [list 2000 MSET m v1 mmr:n:$sfx v2] \
+                        {1000 SADD s x y} {3000 HSET sd f a} [list 2000 SMOVE s mmr:sd:$sfx x]] {
             catch {$p rreplay $origin 9 [incr rid] [expr {$ts + [lindex $f 0]}] [lindex $f 1] mmr:[lindex $f 2]:$sfx {*}[lrange $f 3 end]}
         }
         $p close
@@ -1605,20 +1683,20 @@ start_server {overrides {save {}}} {
                              [dict get [$n xinfo stream mmr:x:$sfx] last-generated-id] [dict get [$n xinfo stream mmr:y:$sfx] last-generated-id] \
                              [expr {[$n exists mmr:z:$sfx] ? [dict get [$n xinfo stream mmr:z:$sfx] last-generated-id] : {none}}] \
                              [$n type mmr:h:$sfx] [expr {[$n type mmr:h:$sfx] eq {hash} ? [lsort [$n hkeys mmr:h:$sfx]] : [$n smembers mmr:h:$sfx]}] \
-                             [$n hkeys mmr:l:$sfx] [$n pexpiretime mmr:l:$sfx]]
+                             [$n hkeys mmr:l:$sfx] [$n pexpiretime mmr:l:$sfx] [$n get mmr:n:$sfx] [lsort [$n smembers mmr:s:$sfx]]]
         }
         return $out
     }
 
     test {A plain replica of a multi-master node applies the frames with the multi-master rules} {
         assert_equal {1 1 1} [list [status $N mm_rules] [status $R mm_rules] [status $R2 mm_rules]]
-        set mm [list c -1 c $::mmr_far hello 9-1 5-1 20-0 hash g g $::mmr_far]
+        set mm [list c -1 c $::mmr_far hello 9-1 5-1 20-0 hash g g $::mmr_far v2 y]
         assert_equal [list $mm $mm $mm] [mmr_case $N $R $R2 a]
     }
 
     test {A plain replica follows the mode of its primary: multi-master off, then on again} {
-        set old [list c $::mmr_far c -1 base 1-1 10-1 none hash {f g} g -1]
-        set mm [list c -1 c $::mmr_far hello 9-1 5-1 20-0 hash g g $::mmr_far]
+        set old [list c $::mmr_far c -1 base 1-1 10-1 none hash {f g} g -1 {} {x y}]
+        set mm [list c -1 c $::mmr_far hello 9-1 5-1 20-0 hash g g $::mmr_far v2 y]
         $N config set multi-master no
         wait_for_condition 100 50 {
             [status $R mm_rules] == 0 && [status $R2 mm_rules] == 0
@@ -1636,8 +1714,8 @@ start_server {overrides {save {}}} {
     }
 
     test {An active replica without multi-master applies the frames of a multi-master primary as before, and a node that is not a replica has no rules of a primary} {
-        set old [list c $::mmr_far c -1 base 1-1 10-1 none hash {f g} g -1]
-        set mm [list c -1 c $::mmr_far hello 9-1 5-1 20-0 hash g g $::mmr_far]
+        set old [list c $::mmr_far c -1 base 1-1 10-1 none hash {f g} g -1 {} {x y}]
+        set mm [list c -1 c $::mmr_far hello 9-1 5-1 20-0 hash g g $::mmr_far v2 y]
         $R2 config set active-replica yes
         assert_equal 0 [status $R2 mm_rules]
         assert_equal [list $mm $mm $old] [mmr_case $N $R $R2 d]
