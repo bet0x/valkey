@@ -1113,6 +1113,52 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 }
 }
 
+# The primary B of A does a full sync with merge from C. The load of the RDB is short, then the merge of the logs of
+# partial writes of both sides takes about 5 s (multi-master-merge-step-delay). B does not apply the frames of A during
+# the full sync. The forward link of A to B holds the client writes of A near rreplay-pending-max-entries for all of the
+# full sync, not only for the load of the RDB: the writes wait, without MMQUEUEFULL, and run when B applies again.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    set A [srv -2 client]
+    set B [srv -1 client]
+    set C [srv 0 client]
+    foreach n [list $A $B $C] { $n select 9 }
+
+    test {MM flow: a forward link near rreplay-pending-max-entries holds the writes while its peer merges a full sync} {
+        foreach n [list $B $C] {
+            $n debug mm-gc-pause 1
+            $n set fm:s x
+            $n eval {for i = 1, tonumber(ARGV[1]) do redis.call('APPEND', KEYS[1], 'y') end} 1 fm:s 25000
+        }
+        $A replicaof add [srv -1 host] [srv -1 port]
+        wait_for_condition 300 100 {[mmf_info $A active_upstream_runtime_links] == 1 && [status $A master_link_status] eq {up}} else {
+            fail "the link did not connect"
+        }
+        $A set fm:ready 1
+        wait_for_condition 100 100 {[$B get fm:ready] eq {1}} else {fail "no replication"}
+        $A config set multi-master-flow-max-lag 0
+        $A config set rreplay-pending-max-entries 40
+        set guards [mmf_info $A mm_flow_guards]
+        $B config set multi-master-merge-step-delay 100000
+        $B replicaof add [srv 0 host] [srv 0 port]
+        wait_for_condition 500 10 {[mmf_info $B mm_merge_in_progress] == 1} else {fail "B does not merge"}
+        set wa [mmf_writes -2 200 {incr fm:w}]
+        set errors 0
+        for {set i 0} {$i < 200} {incr i} {
+            if {[catch {$wa read} e]} { incr errors }
+        }
+        $wa close
+        assert_equal 0 $errors
+        assert_morethan [mmf_info $A mm_flow_guards] $guards
+        $B config set multi-master-merge-step-delay 0
+        wait_for_condition 300 100 {[$B get fm:w] == 200} else {fail "B did not apply the writes"}
+        assert_equal 0 [mmf_info $A upstream_runtime_replay_pending_dropped]
+    }
+}
+}
+}
+
 start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no}} {
     test {MM link slices: the frames that peer links kept during a load apply in slices of the event loop, and the node answers while they apply} {
         r select 9

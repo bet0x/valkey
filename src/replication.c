@@ -12968,15 +12968,13 @@ int replicationMMLoadPostpones(client *c) {
     return 1;
 }
 
-static void mmFlowLoadNotice(int loading);
-
 /* At the end of a load: the links that kept frames in their query buffer during the load are processed again
  * (before the next sleep of the event loop, so after the steps that follow the load, such as the merge), and the
- * replica links that wait (replicationMMLoadPostpones()) continue. The peers get the end of the load notice. */
+ * replica links that wait (replicationMMLoadPostpones()) continue. The peers get the end of the load notice when the
+ * event loop runs again (replicationMMFlowCron()). */
 void replicationMMQueueHeldLinks(void) {
     if (!server.mm_held_links) return;
     server.mm_held_links = 0;
-    mmFlowLoadNotice(0);
     listIter li;
     listNode *ln;
     listRewind(server.clients, &li);
@@ -13006,8 +13004,10 @@ void replicationMMQueueHeldLinks(void) {
  * links do not wait. The hold of this node ends when no link is above half of its high marks; then it sends a release
  * (ttl 0), so the peers end the hold for this origin at once. A request without release ends MM_FLOW_TTL_MS after it
  * came. A link that gets no ACK in MM_FLOW_STALL_MS (a peer that stopped) does not hold the writes any more: its
- * limits apply as without flow control. A peer that loads its data tells its direct peers (mmFlowLoadNotice()): their
- * links to it do not hold the writes during the load. */
+ * limits apply as without flow control. A peer that loads its data or merges a full sync tells its direct peers each
+ * MM_FLOW_LOAD_SEND_MS (mmFlowLoadNotice()): their links to it do not hold the writes during the load, but the guard of
+ * a link near the limit that closes it does (mmFlowGuard()). A peer that sends no notice, no ACK and no frame for
+ * MM_FLOW_STALL_MS, or whose link is down, is stopped and holds nothing. */
 #define MM_FLOW_CHECK_MS 10
 #define MM_FLOW_TTL_MS 200
 #define MM_FLOW_SEND_MS 50
@@ -13455,10 +13455,12 @@ static void mmFlowSendOwn(long long ttl, long long load_ms) {
 
 static long long mm_flow_load_sent = 0;
 
-/* While this node loads its data and keeps the frames of its links in their query buffer (replicationMMHoldsInput()),
- * tell the direct peers each MM_FLOW_LOAD_SEND_MS that it loads (for MM_FLOW_LOAD_MS): their links to this node get no
- * ACK during the load, and they do not hold the writes of the mesh for them. At the end of the load (loading 0), tell
- * them that the load ended. Called by whileBlockedCron() during a load and by replicationMMQueueHeldLinks(). */
+/* While this node loads its data or merges a full sync, it does not apply the frames of its links: they wait in their
+ * query buffer (replicationMMHoldsInput()). Tell the direct peers each MM_FLOW_LOAD_SEND_MS that it loads (for
+ * MM_FLOW_LOAD_MS): their links to this node get no ACK, they do not hold the writes of the mesh for them, and the guard
+ * of a link near its limit (mmFlowGuard()) holds while the notices come. A full sync with merge is one load: the load
+ * of the RDB and the merge steps after it. So the end of the load (loading 0) is sent only when the event loop runs
+ * again (replicationMMFlowCron()), not at the end of each step. Called by whileBlockedCron() during the load. */
 static void mmFlowLoadNotice(int loading) {
     if (!loading) {
         if (mm_flow_load_sent && server.active_replica && server.multi_master) mmFlowSendOwn(0, 0);
@@ -13471,9 +13473,9 @@ static void mmFlowLoadNotice(int loading) {
     mmFlowSendOwn(0, MM_FLOW_LOAD_MS);
 }
 
-/* Called by whileBlockedCron(): the load notice of a multi-master node that keeps the frames of its links. */
+/* Called by whileBlockedCron(): the load notice of a multi-master node that loads its data or merges a full sync. */
 void replicationMMLoadCron(void) {
-    if (server.active_replica && server.multi_master && server.loading && server.mm_held_links) mmFlowLoadNotice(1);
+    if (server.active_replica && server.multi_master && (server.loading || server.mm_merging > 0)) mmFlowLoadNotice(1);
 }
 
 static long long mmFlowTimer(struct aeEventLoop *el, long long id, void *data);
@@ -13647,10 +13649,13 @@ static void mmFlowCheck(long long now, int refresh) {
 }
 
 /* Check the links of this node (at most every MM_FLOW_CHECK_MS), and start or end the hold of the client writes. Called
- * before each sleep of the event loop and by a timer while a hold lasts. A replica also sends its ACK here. */
+ * before each sleep of the event loop and by a timer while a hold lasts, never during a load or a merge (they process
+ * events with processEventsWhileBlocked()): so it also sends the end of a load notice (mmFlowLoadNotice()). A replica
+ * also sends its ACK here. */
 void replicationMMFlowCron(void) {
     static long long last_check = 0;
     long long now = mmFlowNow();
+    if (mm_flow_load_sent && !server.loading && server.mm_merging == 0) mmFlowLoadNotice(0);
     if (server.active_replica && server.multi_master) mmFlowReplicaAck(now);
     if (!server.active_replica || !server.multi_master || !server.mm_flow_control) {
         server.mm_flow_local = 0;
