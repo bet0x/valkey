@@ -17514,7 +17514,8 @@ static int mvccWrittenKeyType(int dbid, robj *keyobj, uint64_t ts, robj **o) {
  *   with the multi-master rules, else no TTL (an active replica without multi-master). The TTL part is applied at the
  *   time of the write: if it expires before a newer write of the key, the expire is an old delete (mvccExpireBeforeNewerWrite())
  * A key that a write made empty keeps the type of that write in its element entry, so an older write of another type is lost too.
- * A key that is expired at the time of the write is a missing key, as for the payload.
+ * A key that is expired at the time of the write is a missing key, as for the payload. The expire of a key or of hash
+ * fields that a newer TTL write gave a TTL before the write is held, as for the payload (mvccExpireHoldBegin()).
  * Return the number of written keys for which the write is lost because of a conflict, and in *written the number of
  * written keys. */
 static int mvccResolveTypeConflicts(struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break, int *written) {
@@ -17525,6 +17526,8 @@ static int mvccResolveTypeConflicts(struct serverCommand *cmd, robj **argv, int 
     initGetKeysResult(&result);
     int numkeys = getKeysFromCommandWithSpecs(cmd, argv, argc, GET_KEYSPEC_DEFAULT, &result);
     int lost = 0;
+    mvccExpireHold hold;
+    mvccExpireHoldBegin(&hold, cmd, argv, argc, dbid, ts, tie_break);
     for (int i = 0; i < numkeys; i++) {
         int pos = result.keys[i].pos;
         if (pos < 0 || pos >= argc || (result.keys[i].flags & CMD_KEY_RO)) continue;
@@ -17550,6 +17553,7 @@ static int mvccResolveTypeConflicts(struct serverCommand *cmd, robj **argv, int 
             lost++;
         }
     }
+    mvccExpireHoldEnd(&hold);
     getKeysFreeResult(&result);
     return lost;
 }

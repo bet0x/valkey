@@ -1421,6 +1421,30 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         assert_equal OK [r debug mm-ops-check]
     }
 
+    test {MM ops: a write of another type with a TTL that loses a type conflict to a key with a TTL before the clock of its TTL write removes the older elements in any order} {
+        lassign [mmo_ttl_clocks] t at m
+        set far [expr {[clock milliseconds] + 1000000}]
+        set w "$m PEXPIREAT KEY $at"
+        set lost "[expr {$t + 100}] SET KEY v PXAT $far"
+        set cases [list \
+            h [list "$t HSET KEY f 1" "[expr {$t + 200}] HSET KEY g 1"] [list $lost $w] [list hash {g 1} $at] \
+            z [list "$t ZADD KEY 1 f" "[expr {$t + 200}] ZADD KEY 1 g"] [list $lost $w] [list zset {g 1} $at] \
+            n [list "$t HSET KEY f 1" "[expr {$t + 200}] HSET KEY g 1"] [list "[expr {$t + 100}] SET KEY v" $w] [list hash {g 1} $at] \
+        ]
+        foreach {name base frames want} $cases {
+            mmo_converge $peer o:tc:$name $base $frames
+            assert_equal $want [mmo_value r o:tc:$name:1]
+        }
+        assert_equal [list [list h 1 $at] $far] [mmo_fconverge $peer o:tc:f [list "$t HSET KEY f 1 g 1" "[expr {$t + 200}] HSET KEY h 1"] [list $lost "$m HPEXPIREAT KEY $at FIELDS 1 h"]]
+        foreach {name get} {h mmo_value z mmo_value n mmo_value f mmo_fields} {
+            foreach i {0 1} {
+                wait_for_condition 50 100 {[$get $B o:tc:$name:$i] eq [$get r o:tc:$name:$i]} else {
+                    fail "o:tc:$name:$i differs: r=[$get r o:tc:$name:$i] B=[$get $B o:tc:$name:$i]"
+                }
+            }
+        }
+    }
+
     test {MM ops: a write that makes a key after a TTL write of the missing key with a TTL before the write gives no TTL and no expire} {
         lassign [mmo_ttl_clocks] t at m
         set split [status r mm_expire_split]
