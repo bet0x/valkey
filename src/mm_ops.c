@@ -45,6 +45,7 @@
 #define MMO_ENC_VERSION_HLLRUN 3
 #define MMO_BLOCK 511
 #define MMO_SMALL_STRING 4096
+#define MMO_BATCH_COST_MAX 65536
 
 uint64_t replicationMMNextLocalClock(void);
 int replicationMMOpIsFresh(int dbid, robj *keyobj, sds elem, uint64_t ts, const char *tie_break);
@@ -134,6 +135,9 @@ typedef struct mmoKey {
     uint64_t abs_sum;
     uint8_t bar_stale;
     hashtable *elems;
+    mmoEntry **pend;
+    size_t npend, cappend;
+    size_t pcost;
 } mmoKey;
 
 typedef struct mmoSavedKey {
@@ -179,6 +183,11 @@ static struct {
     uint64_t gc_requested;
     uint64_t gc_floor;
     uint64_t merge_floor;
+    int batch;
+    list *pending;
+    size_t batch_cost;
+    unsigned long long batches;
+    unsigned long long batched;
 } mmo;
 
 /* ---------------------------------------------------------------------------------------------------------------- */
@@ -387,6 +396,16 @@ static void mmoKeyEmpty(mmoKey *k, int free_entries) {
 }
 
 static void mmoKeyFree(mmoKey *k) {
+    if (k->npend) {
+        for (size_t i = 0; i < k->npend; i++) mmoEntryFree(k->pend[i]);
+        listNode *ln = listSearchKey(mmo.pending, k);
+        if (ln) listDelNode(mmo.pending, ln);
+        if (listLength(mmo.pending) == 0) {
+            server.mm_ops_pending = 0;
+            mmo.batch_cost = 0;
+        }
+    }
+    zfree(k->pend);
     mmoKeyEmpty(k, 1);
     decrRefCount(k->key);
     zfree(k);
@@ -489,7 +508,7 @@ static void mmoKeyDrop(int dbid, robj *key) {
 }
 
 static void mmoKeyDropIfEmpty(mmoKey *k) {
-    if (k->n == 0) mmoKeyDrop(k->dbid, k->key);
+    if (k->n == 0 && k->npend == 0) mmoKeyDrop(k->dbid, k->key);
 }
 
 static int mmoPlain(const mmoEntry *en) {
@@ -2466,7 +2485,8 @@ static void mmoAppendApply(mmoKey *k, mmoEntry *x, size_t pos) {
  * which sends only writes at the end of the log).
  * x is fresh (mmOpsApplyFrame()), so the newer entries of its target are fresh too. A rewind does not look for the old
  * entries of other targets in the tail: they stay until mmoUndoTail() or the GC removes them.
- * Return 0 if the log already has the write, 1 if it was added (MMOP goes out), 2 if it changed older entries (*em). */
+ * Return 0 if the log already has the write, 1 if it was added (MMOP goes out), 2 if it changed older entries (*em).
+ * With rewind 2 the write is not added if it needs the undo of newer entries: return -1. */
 static int mmoInsert(mmoKey *k, mmoEntry *x, int rewind, mmoEmit *em) {
     size_t pos = mmoUpper(k, x->ts, x->tb);
     if (pos > 0 && mmoEntryCmp(mmoAt(k, pos - 1), x) == 0) return 0;
@@ -2504,6 +2524,7 @@ static int mmoInsert(mmoKey *k, mmoEntry *x, int rewind, mmoEmit *em) {
         mmoInsertAt(k, k->n, x);
         return mmoSeqEnd(k, &s, em, x);
     }
+    if (rewind == 2) return -1;
     int key_level = !mmoTailIsLocal(k, pos, x->kind, x->ts, x->tb);
     sds elems[1] = {x->elem};
     size_t n;
@@ -2569,8 +2590,196 @@ static robj **mmoEntryArgv(robj *key, mmoEntry *en, int *argcp) {
     return argv;
 }
 
+/* Insert the fresh frame entry x in the log of k and send the result to the AOF. Return 0 if the log has it. With
+ * rewind 2, x is not added if it needs a rewind: return -1. */
+static int mmoApplyNow(mmoKey *k, mmoEntry *x, int rewind) {
+    mmoEmit em = {0};
+    server.rreplay_exec_depth++;
+    int r = mmoInsert(k, x, rewind, &em);
+    if (r == 0) {
+        mmoEntryFree(x);
+    } else if (r == 1) {
+        int margc;
+        robj **margv = mmoEntryArgv(k->key, x, &margc);
+        alsoPropagate(k->dbid, margv, margc, PROPAGATE_AOF | PROPAGATE_REPL, mmoSlot(margv[1]));
+        for (int i = 0; i < margc; i++) decrRefCount(margv[i]);
+        zfree(margv);
+    } else if (r == 2) {
+        mmoEmitChange(k, &em);
+    }
+    server.rreplay_exec_depth--;
+    zfree(em.puts);
+    return r;
+}
+
+/* Index of the first pending entry of k that is newer than x. */
+static size_t mmoPendUpper(mmoKey *k, const mmoEntry *x) {
+    size_t lo = 0, hi = k->npend;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (mmoEntryCmp(k->pend[mid], x) <= 0)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo;
+}
+
+/* Frames of string keys in one input batch (mmOpsBatchBegin()): a frame that is older than the newest entry of the log,
+ * or that comes after such a frame, waits in the pending entries of its key. At the end of the batch, or before any
+ * other command, mmoKeyFlush() applies them with one rewind. Without it, each late frame undid and applied again all
+ * newer entries: a link that sends many late frames (after a full sync or a stall) cost the square of its lag, and
+ * the event loop stopped for seconds. Return 1 if x waits, 0 if the log or the pending entries have it (x is freed),
+ * -1 if it applies now. */
+static int mmoQueue(mmoKey *k, mmoEntry *x) {
+    if (!mmo.batch || x->kind != MMO_STRING) return -1;
+    size_t pos = mmoUpper(k, x->ts, x->tb);
+    if (pos > 0 && mmoEntryCmp(mmoAt(k, pos - 1), x) == 0) {
+        mmoEntryFree(x);
+        return 0;
+    }
+    if (k->npend == 0 && pos == k->n) return -1;
+    size_t at = mmoPendUpper(k, x);
+    if (at > 0 && mmoEntryCmp(k->pend[at - 1], x) == 0) {
+        mmoEntryFree(x);
+        return 0;
+    }
+    if (k->npend == k->cappend) {
+        k->cappend = k->cappend ? k->cappend * 2 : 8;
+        k->pend = zrealloc(k->pend, sizeof(mmoEntry *) * k->cappend);
+    }
+    memmove(k->pend + at + 1, k->pend + at, sizeof(mmoEntry *) * (k->npend - at));
+    k->pend[at] = x;
+    if (k->n - pos > k->pcost) {
+        mmo.batch_cost += 2 * (k->n - pos - k->pcost);
+        k->pcost = k->n - pos;
+    }
+    mmo.batch_cost++;
+    if (k->npend++ == 0) {
+        if (mmo.pending == NULL) mmo.pending = listCreate();
+        listAddNodeTail(mmo.pending, k);
+        server.mm_ops_pending = 1;
+    }
+    return 1;
+}
+
+/* Apply the pending entries of k (mmoQueue()) in clock order. An entry that goes in without a rewind (it commutes, or
+ * it is the newest) applies as a frame, while the commutes undid fewer entries than one rewind from the oldest pending
+ * entry. From the first entry that needs a rewind, or after that many undone entries: undo the entries that are newer
+ * than it, then apply the rest of the pending entries and the undone entries in clock order, and send the change once
+ * (mmoEmitChange()). So the cost of a batch is at most about two rewinds. */
+static void mmoKeyFlush(mmoKey *k) {
+    mmoEntry **all = k->pend, **p = k->pend;
+    size_t n = k->npend;
+    k->pend = NULL;
+    k->npend = k->cappend = 0;
+    k->pcost = 0;
+    listNode *ln = listSearchKey(mmo.pending, k);
+    if (ln) listDelNode(mmo.pending, ln);
+    if (listLength(mmo.pending) == 0) {
+        server.mm_ops_pending = 0;
+        mmo.batch_cost = 0;
+    }
+    unsigned long long undone = mmo.undone;
+    while (n > 1 && mmo.undone - undone <= k->n - mmoUpper(k, p[0]->ts, p[0]->tb) && mmoApplyNow(k, p[0], 2) >= 0) {
+        p++;
+        n--;
+    }
+    if (n == 1) {
+        mmoApplyNow(k, p[0], 1);
+    } else if (n > 1) {
+        mmoEmit em = {0};
+        server.rreplay_exec_depth++;
+        size_t pos = mmoUpper(k, p[0]->ts, p[0]->tb);
+        em.key_level = !mmoTailIsLocal(k, pos, MMO_STRING, p[0]->ts, p[0]->tb) || !mmoTailIsLocal(k, pos, MMO_STRING, p[n - 1]->ts, p[n - 1]->tb);
+        size_t nt = 0, i = 0, j = 0;
+        mmoEntry **tail = mmoUndoTail(k, pos, em.key_level, MMO_STRING, NULL, 0, &nt);
+        mmoSeq seq;
+        mmoSeqBegin(k, &seq, p[0]);
+        while (i < nt || j < n) {
+            mmoEntry *en = (j == n || (i < nt && mmoEntryCmp(tail[i], p[j]) < 0)) ? tail[i++] : p[j++];
+            if (!mmoFresh(k, en)) {
+                mmoEntryFree(en);
+                continue;
+            }
+            mmoRun(k, en, &seq);
+            mmoInsertSorted(k, en);
+            mmoEmitPut(&em, en);
+        }
+        mmoSeqEnd(k, &seq, &em, NULL);
+        mmo.rewinds++;
+        mmo.batches++;
+        mmo.batched += n;
+        mmoEmitChange(k, &em);
+        server.rreplay_exec_depth--;
+        zfree(tail);
+        zfree(em.puts);
+    }
+    zfree(all);
+}
+
+/* Start an input batch of a client (processInputBuffer()). The frames of the batch can wait (mmoQueue()). */
+void mmOpsBatchBegin(void) {
+    mmo.batch++;
+}
+
+/* Return 1 if the pending frames of the batch cost about MMO_BATCH_COST_MAX entries to apply: the batch must end. The cost of a
+ * key is two times the entries that are newer than its oldest pending frame (the undo and the redo of one rewind), and
+ * each pending frame costs one. */
+int mmOpsBatchFull(void) {
+    return mmo.batch_cost >= MMO_BATCH_COST_MAX;
+}
+
+/* End an input batch: at the end of the outer batch the pending frames apply. */
+void mmOpsBatchEnd(void) {
+    if (--mmo.batch == 0 && server.mm_ops_pending) mmOpsFlushPending();
+}
+
+/* Apply all pending frames (mmoQueue()). Called at the end of a batch, and by call() before each command that is not
+ * RREPLAY, REPLCONF or PING and that is not the payload of a frame (mmOpsFlushPendingFor()), so no client command sees a
+ * key with pending frames. Out of a command, the writes run in an execution unit of their own, as in a frame. */
+void mmOpsFlushPending(void) {
+    if (mmo.pending == NULL || mmo.applying) return;
+    int unit = server.execution_nesting == 0;
+    if (unit) enterExecutionUnit(1, 0);
+    while (listLength(mmo.pending)) {
+        mmoKey *k = listNodeValue(listFirst(mmo.pending));
+        mmoKeyFlush(k);
+        mmoKeyDropIfEmpty(k);
+    }
+    server.mm_ops_pending = 0;
+    if (unit) {
+        exitExecutionUnit();
+        postExecutionUnitOperations();
+    }
+}
+
+/* Before the payload of an RREPLAY frame that is not MMOP: apply the pending frames of the keys that it uses, so it sees
+ * them in the log (an old full write undoes the newer entries). A payload without keys, or of no database, applies all
+ * pending frames. The other keys keep their pending frames to the end of the batch. */
+void mmOpsFlushPendingFor(struct serverCommand *cmd, robj **argv, int argc, int dbid) {
+    if (!server.mm_ops_pending || mmo.applying) return;
+    getKeysResult result;
+    initGetKeysResult(&result);
+    int numkeys = cmd && dbid >= 0 ? getKeysFromCommandWithSpecs(cmd, argv, argc, GET_KEYSPEC_DEFAULT, &result) : 0;
+    if (numkeys <= 0) {
+        getKeysFreeResult(&result);
+        mmOpsFlushPending();
+        return;
+    }
+    for (int i = 0; i < numkeys; i++) {
+        int pos = result.keys[i].pos;
+        mmoKey *k = pos >= 0 && pos < argc ? mmoKeyGet(dbid, argv[pos], 0) : NULL;
+        if (k == NULL || k->npend == 0) continue;
+        mmoKeyFlush(k);
+        mmoKeyDropIfEmpty(k);
+    }
+    getKeysFreeResult(&result);
+}
+
 /* Apply MMOP of an RREPLAY frame. A write that is not newer than the full write of its target is lost.
- * Return 1 if the write was applied, 0 if it was lost or the log has it, -1 if the frame is not valid. */
+ * Return 1 if the write was applied or waits to apply (mmoQueue()), 0 if it was lost or the log has it, -1 if the frame
+ * is not valid. */
 int mmOpsApplyFrame(int dbid, robj **argv, int argc) {
     mmoEntry *x = mmoParse(argv, argc);
     if (x == NULL) return -1;
@@ -2581,24 +2790,11 @@ int mmOpsApplyFrame(int dbid, robj **argv, int argc) {
         mmoKeyDropIfEmpty(k);
         return 0;
     }
-    mmoEmit em = {0};
-    server.rreplay_exec_depth++;
-    int r = mmoInsert(k, x, 1, &em);
-    if (r == 0) {
-        mmoEntryFree(x);
-    } else if (r == 1) {
-        int margc;
-        robj **margv = mmoEntryArgv(k->key, x, &margc);
-        alsoPropagate(dbid, margv, margc, PROPAGATE_AOF | PROPAGATE_REPL, mmoSlot(margv[1]));
-        for (int i = 0; i < margc; i++) decrRefCount(margv[i]);
-        zfree(margv);
-    } else {
-        mmoEmitChange(k, &em);
-    }
-    server.rreplay_exec_depth--;
-    zfree(em.puts);
+    int q = mmoQueue(k, x);
+    if (q < 0 && k->npend) mmoKeyFlush(k);
+    int r = q >= 0 ? q : mmoApplyNow(k, x, 1) != 0;
     mmoKeyDropIfEmpty(k);
-    return r ? 1 : 0;
+    return r;
 }
 
 static int mmoClientAllowed(client *c) {
@@ -3246,6 +3442,7 @@ static void mmoKeyFreeEntriesInMerge(mmoKey *k) {
 /* A full sync merge starts: undo the entries of all keys that are not older than the GC floor, so each value is its base
  * value, and keep these entries for mmOpsMergeEnd(). The merge uses this floor (mmo.merge_floor) to its end. */
 void mmOpsMergeBegin(void) {
+    mmOpsFlushPending();
     mmOpsMergeEnd(0);
     mmo.merge_floor = mmo.gc_floor;
     if (mmo.keys == NULL || dictSize(mmo.keys) == 0) return;
@@ -3594,6 +3791,7 @@ static void mmoGcDropVictims(mmoGcCtx *gc) {
 /* Remove the entries that are older than the cutoff of the tombstone GC: no frame that is older than the cutoff can
  * come any more. Return 1 at the end of a full scan that removed entries: the replicas then do the same. */
 int mmOpsGc(uint64_t cutoff, long long deadline) {
+    mmOpsFlushPending();
     if (cutoff > mmo.gc_floor) mmo.gc_floor = cutoff;
     if (mmo.keys == NULL || cutoff == 0 || dictSize(mmo.keys) == 0) return 0;
     unsigned long long removed = mmo.gc_removed;
@@ -3652,6 +3850,7 @@ static void mmoFoldListMake(void) {
  * of its log (replicationMMFold()): the log goes on all nodes, and a partial write that is not newer and comes later is
  * lost on all nodes. */
 void mmOpsFold(long long deadline) {
+    mmOpsFlushPending();
     long long max = server.mm_ops_max_entries;
     if (max <= 0 || mmo.keys == NULL || (mmo.fold_n == 0 && mmo.entries <= (unsigned long long)max)) {
         mmoFoldListFree();
@@ -3762,7 +3961,9 @@ char *mmOpsInfo(char *info) {
                         "mm_ops_folds:%llu\r\n"
                         "mm_ops_folded:%llu\r\n"
                         "mm_ops_gc_floor:%llu\r\n"
-                        "mm_ops_summed:%llu\r\n",
+                        "mm_ops_summed:%llu\r\n"
+                        "mm_ops_batches:%llu\r\n"
+                        "mm_ops_batched:%llu\r\n",
                         mmOpsKeyCount(), mmo.entries, mmo.rewinds, mmo.key_rewinds, mmo.undone, mmo.lost, mmo.gc_removed, mmo.commuted, mmo.folds,
-                        mmo.folded, (unsigned long long)mmo.gc_floor, mmo.summed);
+                        mmo.folded, (unsigned long long)mmo.gc_floor, mmo.summed, mmo.batches, mmo.batched);
 }

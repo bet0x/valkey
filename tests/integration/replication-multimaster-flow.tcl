@@ -1113,3 +1113,96 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 }
 }
 
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no}} {
+    test {MM link slices: the frames that peer links kept during a load apply in slices of the event loop, and the node answers while they apply} {
+        r select 9
+        r debug populate 2000 pop 10
+        r config set key-load-delay 1000
+        r config set loading-process-events-interval-bytes 1024
+        r config set multi-master-apply-delay 100
+        set links {}
+        for {set l 0} {$l < 16} {incr l} {
+            set p [valkey_deferring_client]
+            $p select 9
+            $p read
+            $p replconf capa rreplay-peer
+            $p read
+            lappend links $p
+        }
+        set slices [s mm_link_slices]
+        set rd [valkey_deferring_client]
+        $rd debug reload
+        wait_for_condition 100 10 {[s loading] == 1} else {fail "the node does not load"}
+        set t [expr {[clock microseconds] + 5000000}]
+        set l 0
+        foreach p $links {
+            set origin [string repeat [format %x [expr {$l % 16}]] 40]
+            for {set i 1} {$i <= 1250} {incr i} {$p rreplay $origin 9 $i [expr {$t + $i}] SET slice:k$l $i}
+            $p flush
+            incr l
+        }
+        set max 0
+        set done 0
+        set deadline [expr {[clock milliseconds] + 60000}]
+        while {!$done} {
+            if {[clock milliseconds] > $deadline} {fail "the frames of the peer links did not apply"}
+            set t0 [clock milliseconds]
+            catch {r ping}
+            set dt [expr {[clock milliseconds] - $t0}]
+            if {$dt > $max} {set max $dt}
+            set done 1
+            for {set l 0} {$l < 16} {incr l} {
+                if {[catch {r get slice:k$l} v] || $v ne {1250}} {set done 0; break}
+            }
+        }
+        assert_equal OK [$rd read]
+        $rd close
+        foreach p $links {
+            for {set i 0} {$i < 1250} {incr i} {$p read}
+            $p close
+        }
+        assert_morethan [s mm_link_slices] $slices
+        if {!$::valgrind} { assert_lessthan $max 200 }
+        r config set multi-master-apply-delay 0
+        r config set key-load-delay 0
+        r config set loading-process-events-interval-bytes 2097152
+    }
+
+    test {MM link slices: the rest of a sliced link applies without a wait for other events} {
+        r select 9
+        r debug populate 2000 rest 10
+        r config set key-load-delay 1000
+        r config set loading-process-events-interval-bytes 1024
+        r config set multi-master-apply-delay 100
+        set p [valkey_deferring_client]
+        $p select 9
+        $p read
+        $p replconf capa rreplay-peer
+        $p read
+        set slices [s mm_link_slices]
+        set rd [valkey_deferring_client]
+        $rd debug reload
+        wait_for_condition 100 10 {[s loading] == 1} else {fail "the node does not load"}
+        set origin [string repeat e 40]
+        set t [expr {[clock microseconds] + 5000000}]
+        for {set i 1} {$i <= 20000} {incr i} {$p rreplay $origin 9 $i [expr {$t + $i}] SET rest:k $i}
+        $p flush
+        assert_equal OK [$rd read]
+        set t0 [clock milliseconds]
+        set deadline [expr {$t0 + 60000}]
+        while {[r get rest:k] ne {20000}} {
+            if {[clock milliseconds] > $deadline} {fail "the frames of the link did not apply"}
+            after 500
+        }
+        set ms [expr {[clock milliseconds] - $t0}]
+        $rd close
+        for {set i 0} {$i < 20000} {incr i} {$p read}
+        $p close
+        assert_morethan [s mm_link_slices] [expr {$slices + 50}]
+        if {$::verbose} {puts "rest of the link: $ms ms"}
+        if {!$::valgrind} { assert_lessthan $ms 6000 }
+        r config set multi-master-apply-delay 0
+        r config set key-load-delay 0
+        r config set loading-process-events-interval-bytes 2097152
+    }
+}

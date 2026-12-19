@@ -12537,6 +12537,53 @@ int replicationMMHoldsInput(client *c) {
     return 1;
 }
 
+#define MM_LINK_SLICE_US 20000
+
+static list *mm_sliced_ids;
+static monotime mm_slice_used;
+
+/* Return 1 if the input of c is processed in time slices: c is a multi-master peer link or primary link. */
+int replicationMMLinkSlices(client *c) {
+    return server.active_replica && server.multi_master && mmClientHeldInLoad(c);
+}
+
+/* Return 1 if the link c stops to process its input for this event loop iteration: the links used MM_LINK_SLICE_US in
+ * this iteration (with the time of c since start), or the late frames of its input batch cost too much to apply at its end
+ * (mmOpsBatchFull()). The rest waits in its query buffer, and the next iteration goes on
+ * with it (replicationMMLinkSlicesStart()). So a node that catches up (after a load, or a stall) processes events, and
+ * its links take turns: the frames of each link come behind fewer newer entries of the other links. */
+int replicationMMLinkSliceEnds(client *c, monotime start) {
+    if (!mmOpsBatchFull() && mm_slice_used + (getMonotonicUs() - start) < MM_LINK_SLICE_US) return 0;
+    if (mm_sliced_ids == NULL) mm_sliced_ids = listCreate();
+    void *id = (void *)(uintptr_t)c->id;
+    if (listSearchKey(mm_sliced_ids, id) == NULL) listAddNodeTail(mm_sliced_ids, id);
+    server.mm_sliced_links = 1;
+    server.mm_link_slices++;
+    return 1;
+}
+
+/* The end of the input of a link that started at start (processInputBuffer()), with the frames that waited for the end
+ * of its batch: the time counts for the slice of this iteration. */
+void replicationMMLinkSliceDone(monotime start) {
+    mm_slice_used += getMonotonicUs() - start;
+}
+
+/* Start the slice of a new event loop iteration (blockedBeforeSleep(), before the unblocked clients are processed): the
+ * links that stopped at the end of the last slice go on with their input. While a link has a rest, the event loop does
+ * not sleep (beforeSleep()): else each slice waited for the next event. */
+void replicationMMLinkSlicesStart(void) {
+    mm_slice_used = 0;
+    if (!server.mm_sliced_links) return;
+    server.mm_sliced_links = 0;
+    while (mm_sliced_ids && listLength(mm_sliced_ids)) {
+        listNode *ln = listFirst(mm_sliced_ids);
+        client *c = lookupClientByID((uint64_t)(uintptr_t)listNodeValue(ln));
+        listDelNode(mm_sliced_ids, ln);
+        if (c && !c->flag.blocked && ((c->querybuf && sdslen(c->querybuf) > c->qb_pos) || c->cmd_queue.off < c->cmd_queue.len))
+            queueClientForReprocessing(c);
+    }
+}
+
 /* Return 1 if the RREPLAY or MVCCSTATE of the replica link c waits for the end of the load (blockPostponeClient()):
  * the frames of a replica that sends its writes up on its replication connection. The other commands of a replica
  * link (REPLCONF ACK) continue during the load. */
@@ -17967,8 +18014,10 @@ static int mvccApplyListMoveKept(client *c, struct serverCommand *cmd, robj **ar
  * The payload executes on a fake client (a reply on a replication link disconnects it), at the time of the frame
  * (mvcc-ts), and is propagated only to the AOF: the caller relays the RREPLAY frame itself.
  * A trim of a node without stream elements removes entries by count or ID on each node, so the nodes can keep
- * different entries: after it, this node sends the full value of the stream (mvccRepairSequenceKey()). */
+ * different entries: after it, this node sends the full value of the stream (mvccRepairSequenceKey()).
+ * A payload that is not MMOP first applies the frames of its keys that wait for the end of the input batch. */
 static int rreplayApplyPayload(client *c, struct serverCommand *payload_cmd, robj **payload_argv, int payload_argc, long long dbid, uint64_t mvcc_ts, const char *replay_tie_break) {
+    if (server.mm_ops_pending && !mmOpsIsOp(payload_cmd)) mmOpsFlushPendingFor(payload_cmd, payload_argv, payload_argc, (int)dbid);
     if (payload_cmd->proc == mmfoldCommand) return mmFoldApply(c, payload_argv, payload_argc, dbid);
     if (payload_cmd->proc == mmexpiredCommand) return mmExpiredApply(c, payload_argv, payload_argc, dbid);
     if (payload_cmd->proc == smoveCommand && replicationMMRules() && !equalStringObjects(payload_argv[1], payload_argv[2]))

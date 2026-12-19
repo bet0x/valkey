@@ -1173,7 +1173,8 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         set start [clock milliseconds]
         mmo_apply_fast o:tl $late
         set ms [expr {[clock milliseconds] - $start}]
-        assert_equal [expr {$rw + 40}] [status r mm_ops_rewinds]
+        assert_morethan [status r mm_ops_rewinds] $rw
+        assert_lessthan [status r mm_ops_rewinds] [expr {$rw + 41}]
         if {!$::valgrind} { assert_lessthan $ms 600 }
         assert_equal [r get o:tlr] [r get o:tl]
         assert_equal OK [r debug mm-digest-check]
@@ -3333,6 +3334,172 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         $rd close
         wait_for_digest_match [list $A $B]
         assert_equal 1 [$B get o:save:339]
+    }
+}
+}
+
+# Frames as one pipeline that the server reads in a few input batches (mmo_apply_bulk), with a plain replica.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no appendonly yes aof-use-rdb-preamble no}} {
+    set R [srv -1 client]
+    set M [srv 0 client]
+    $R select 9
+    $M select 9
+    $M debug mm-gc-pause 1
+    $R debug mm-gc-pause 1
+    $R replicaof [srv 0 host] [srv 0 port]
+    wait_for_condition 100 100 {[status $R master_link_status] eq {up}} else {fail "the replica did not connect"}
+
+    test {MM ops: the late frames of one input batch apply with one rewind of their key} {
+        set t [expr {[clock microseconds] + 5000000}]
+        set frames [list "$t SET KEY 0"]
+        for {set i 1} {$i <= 3000} {incr i} {lappend frames "[expr {$t + 2 * $i}] OP INCRBYFLOAT 1.5"}
+        mmo_apply_bulk o:batch $frames
+        set rw [s mm_ops_rewinds]
+        set undone [s mm_ops_undone]
+        set batched [s mm_ops_batched]
+        set late {}
+        for {set i 1} {$i <= 600} {incr i} {lappend late "[expr {$t + 8 * $i + 1}] OP INCRBYFLOAT 0.25"}
+        mmo_apply_bulk o:batch $late
+        assert_equal 4650 [$M get o:batch]
+        assert_lessthan [expr {[s mm_ops_rewinds] - $rw}] 60
+        assert_lessthan [expr {[s mm_ops_undone] - $undone}] [expr {3000 * 60}]
+        assert_morethan [expr {[s mm_ops_batched] - $batched}] 540
+        assert_equal OK [$M debug mm-ops-check]
+        wait_for_condition 100 100 {[$R get o:batch] eq {4650}} else {fail "the replica did not apply the frames"}
+    }
+
+    test {MM ops: the frames of other keys, PING and REPLCONF in an input batch do not apply the late frames of a key one at a time} {
+        set t [expr {[clock microseconds] + 5000000}]
+        set frames [list "$t SET KEY 0"]
+        for {set i 1} {$i <= 3000} {incr i} {lappend frames "[expr {$t + 2 * $i}] OP INCRBYFLOAT 1.5"}
+        mmo_apply_bulk o:mixed $frames
+        set rw [s mm_ops_rewinds]
+        set batched [s mm_ops_batched]
+        set c [valkey_deferring_client]
+        $c select 9
+        $c read
+        $c replconf capa rreplay-peer
+        $c read
+        for {set i 1} {$i <= 300} {incr i} {
+            set fr [mmo_frame o:mixed "[expr {$t + 8 * $i + 1}] OP INCRBYFLOAT 0.25"]
+            $c rreplay [lindex $fr 0] 9 [incr ::mmo_rid] [lindex $fr 1] {*}[lrange $fr 2 end]
+            set fr [mmo_frame o:other "[expr {$t + 100000 + $i}] SET KEY $i"]
+            $c rreplay [lindex $fr 0] 9 [incr ::mmo_rid] [lindex $fr 1] {*}[lrange $fr 2 end]
+            $c ping
+            $c replconf listening-port 0
+        }
+        $c get o:mixed
+        for {set i 0} {$i < 1200} {incr i} {$c read}
+        assert_equal 4575 [$c read]
+        $c close
+        assert_equal 4575 [$M get o:mixed]
+        assert_equal 300 [$M get o:other]
+        assert_lessthan [expr {[s mm_ops_rewinds] - $rw}] 30
+        assert_morethan [expr {[s mm_ops_batched] - $batched}] 270
+        assert_equal OK [$M debug mm-ops-check]
+        wait_for_condition 100 100 {[$R get o:mixed] eq {4575}} else {fail "the replica did not apply the frames"}
+    }
+
+    test {MM ops: late range writes of one input batch that commute with a long overlap take one rewind} {
+        set t [expr {[clock microseconds] + 5000000}]
+        set frames [list "$t SET KEY [string repeat a 32]"]
+        for {set i 1} {$i <= 3000} {incr i} {lappend frames "[expr {$t + 10 * $i}] OP SETRANGE 0 [format %08d $i]"}
+        set late {}
+        for {set i 1} {$i <= 200} {incr i} {lappend late "[expr {$t + 10 * $i + 5}] OP SETRANGE 2 [format z%03d $i]"}
+        mmo_apply_bulk o:ov-seq [lsort -integer -index 0 [concat $frames $late]]
+        mmo_apply_bulk o:ov $frames
+        set undone [s mm_ops_undone]
+        mmo_apply_bulk o:ov $late
+        assert_equal [$M get o:ov-seq] [$M get o:ov]
+        assert_lessthan [expr {[s mm_ops_undone] - $undone}] 40000
+        assert_equal OK [$M debug mm-ops-check]
+        wait_for_condition 100 100 {[$R get o:ov] eq [$M get o:ov-seq]} else {fail "the replica differs"}
+    }
+
+    test {MM ops: an input batch of a peer link ends when its late frames cost more than a few rewinds} {
+        set t [expr {[clock microseconds] + 5000000}]
+        set n 20000
+        set late {}
+        for {set k 0} {$k < 4} {incr k} {
+            set frames [list "$t SET KEY [string repeat a 32]"]
+            for {set i 1} {$i <= $n} {incr i} {lappend frames "[expr {$t + 10 * $i}] OP APPEND x"}
+            mmo_apply_bulk o:bc$k $frames
+            foreach f [list "[expr {$t + 15}] OP SETRANGE 1 z$k" "[expr {$t + 25}] OP APPEND y$k"] {lappend late [mmo_frame o:bc$k $f]}
+        }
+        set slices [s mm_link_slices]
+        set c [valkey_deferring_client 0]
+        $c select 9
+        $c read
+        $c replconf capa rreplay-peer
+        $c read
+        foreach fr $late {$c rreplay [lindex $fr 0] 9 [incr ::mmo_rid] [lindex $fr 1] {*}[lrange $fr 2 end]}
+        $c flush
+        foreach fr $late {$c read}
+        $c close
+        assert_morethan_equal [expr {[s mm_link_slices] - $slices}] 1
+        for {set k 0} {$k < 4} {incr k} {
+            set want [string replace [string repeat a 32] 1 [string length z$k] z$k]
+            append want xxy$k [string repeat x [expr {$n - 2}]]
+            assert_equal $want [$M get o:bc$k]
+        }
+        assert_equal OK [$M debug mm-ops-check]
+    }
+
+    test {MM ops: a full write in an input batch after late frames of its key gives the value of the clock order} {
+        set t [expr {[clock microseconds] + 5000000}]
+        set frames [list "$t SET KEY [string repeat a 32]"]
+        for {set i 1} {$i <= 100} {incr i} {lappend frames "[expr {$t + 10 * $i}] OP APPEND [format %03d $i]"}
+        set late {}
+        for {set i 1} {$i <= 50} {incr i} {lappend late "[expr {$t + 10 * $i + 5}] OP SETRANGE [expr {$i % 30}] z"}
+        lappend late "[expr {$t + 503}] SET KEY full" "[expr {$t + 1003}] OP APPEND +"
+        set all [lsort -integer -index 0 [concat $frames $late]]
+        mmo_apply_bulk o:fw-seq $all
+        mmo_apply_bulk o:fw $frames
+        mmo_apply_bulk o:fw $late
+        assert_equal [$M get o:fw-seq] [$M get o:fw]
+        assert_equal OK [$M debug mm-ops-check]
+        wait_for_condition 100 100 {[$R get o:fw] eq [$M get o:fw-seq]} else {fail "the replica differs"}
+    }
+
+    test {MM ops: string frames in a pipeline out of clock order give the value and the log of the clock order, also on a replica and after an AOF load} {
+        set t [expr {[clock microseconds] + 5000000}]
+        set frames [list "$t SET KEY [string repeat a 64]"]
+        for {set i 1} {$i <= 400} {incr i} {
+            set ts [expr {$t + $i * 10}]
+            switch [expr {$i % 4}] {
+                0 {lappend frames "$ts OP APPEND [format %03d $i]"}
+                1 {lappend frames "$ts OP SETRANGE [expr {($i * 7) % 80}] z$i"}
+                2 {lappend frames "$ts OP SETBIT [expr {($i * 13) % 700}] [expr {$i % 2}]"}
+                3 {lappend frames "$ts OP BITFIELD INCRBY u8 [expr {($i * 11) % 600}] $i"}
+            }
+        }
+        mmo_apply_bulk o:seq $frames
+        set want [$M get o:seq]
+        set base [lindex $frames 0]
+        set rest [lrange $frames 1 end]
+        set shuffled {}
+        for {set c 0} {$c < 10} {incr c} {
+            for {set i [expr {40 * (9 - $c)}]} {$i < 40 * (10 - $c)} {incr i} {lappend shuffled [lindex $rest $i]}
+        }
+        set batched [s mm_ops_batched]
+        mmo_apply_bulk o:mix [concat [list $base] $shuffled]
+        assert_morethan [s mm_ops_batched] $batched
+        assert_equal $want [$M get o:mix]
+        assert_equal [$M debug mm-ops-check] OK
+        assert_equal OK [$M debug mm-digest-check]
+        wait_for_condition 100 100 {[$R get o:mix] eq $want} else {fail "the replica differs"}
+        set entries [s mm_ops_entries]
+        $M debug loadaof
+        $M select 9
+        assert_equal $want [$M get o:mix]
+        assert_equal $entries [s mm_ops_entries]
+        set late {}
+        for {set i 0} {$i < 50} {incr i} {lappend late "[expr {$t + 5 + $i * 20}] OP APPEND -"}
+        mmo_apply_bulk o:seq $late
+        mmo_apply_bulk o:mix $late
+        assert_equal [$M get o:seq] [$M get o:mix]
+        assert_equal OK [$M debug mm-ops-check]
     }
 }
 }

@@ -4872,12 +4872,16 @@ static void prefetchCommandQueueKeys(client *c) {
 }
 
 int processInputBuffer(client *c) {
+    int mm_batch = server.mm_ops_tracking;
+    if (mm_batch) mmOpsBatchBegin();
+    monotime mm_slice = replicationMMLinkSlices(c) ? getMonotonicUs() : 0;
     /* Parse the query buffer and/or execute already parsed commands. */
     while ((c->querybuf && c->qb_pos < sdslen(c->querybuf)) ||
            c->cmd_queue.off < c->cmd_queue.len) {
         if (!canParseCommand(c)) {
             break;
         }
+        if (mm_slice && replicationMMLinkSliceEnds(c, mm_slice)) break;
 
         c->read_flags = isReplicatedClient(c) ? READ_FLAGS_REPLICATED : 0;
         c->read_flags |= authRequired(c) ? READ_FLAGS_AUTH_REQUIRED : 0;
@@ -4923,10 +4927,14 @@ int processInputBuffer(client *c) {
             /* If the client is no longer valid, we avoid exiting this
              * loop and trimming the client buffer later. So we return
              * ASAP in that case. */
+            if (mm_batch) mmOpsBatchEnd();
+            if (mm_slice) replicationMMLinkSliceDone(mm_slice);
             return C_ERR;
         }
     }
 
+    if (mm_batch) mmOpsBatchEnd();
+    if (mm_slice) replicationMMLinkSliceDone(mm_slice);
     return C_OK;
 }
 

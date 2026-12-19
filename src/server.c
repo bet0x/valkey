@@ -2045,6 +2045,7 @@ void beforeSleep(struct aeEventLoop *eventLoop) {
      * must be done before flushAppendOnlyFile, in case of appendfsync=always,
      * since the unblocked clients may write data. */
     blockedBeforeSleep();
+    if (server.mm_sliced_links) dont_sleep = 1;
 
     /* Record cron time in beforeSleep, which is the sum of active-expire, active-defrag and all other
      * tasks done by cron and beforeSleep, but excluding read, write and AOF, that are counted by other
@@ -4388,6 +4389,7 @@ int incrCommandStatsOnError(struct serverCommand *cmd, int flags) {
  */
 void call(client *c, int flags) {
     if (bgIteration_blockClientIfRequired(c)) return;
+    if (server.mm_ops_pending && !server.rreplay_exec_depth && c->cmd->proc != rreplayCommand && c->cmd->proc != replconfCommand && c->cmd->proc != pingCommand) mmOpsFlushPending();
 
     server.in_call++;
 
@@ -6950,14 +6952,16 @@ static sds genMultiMasterInfoString(sds info) {
                         "mm_flow_hold_origins:%d\r\n"
                         "mm_flow_loading_peers:%d\r\n"
                         "mm_flow_resumes:%llu\r\n"
-                        "mm_flow_guards:%llu\r\n",
+                        "mm_flow_guards:%llu\r\n"
+                        "mm_link_slices:%llu\r\n",
                         server.mm_flow_control, server.mm_flow_holding, server.mm_flow_local,
                         server.mm_flow_local ? server.mm_flow_reason : "", server.mm_flow_holds,
                         server.mm_flow_hold_ms + (server.mm_flow_holding ? (unsigned long long)(getMonotonicUs() / 1000 - server.mm_flow_hold_start) : 0),
                         server.mm_flow_postponed, server.mm_flow_received, server.mm_flow_stalls, server.mm_flow_max_lag,
                         server.mm_flow_link_lag_ms, server.mm_flow_local ? (server.mm_flow_reason_time ? "time" : "size") : "",
                         server.mm_flow_time_lags, server.mm_flow_size_lags, server.mm_flow_releases,
-                        server.mm_flow_hold_origins, server.mm_flow_loading_peers, server.mm_flow_resumes, server.mm_flow_guards);
+                        server.mm_flow_hold_origins, server.mm_flow_loading_peers, server.mm_flow_resumes, server.mm_flow_guards,
+                        server.mm_link_slices);
     info = replicationMMOriginProgressInfo(info);
     info = replicationMMMeshInfo(info);
     info = mmListInfo(info);
