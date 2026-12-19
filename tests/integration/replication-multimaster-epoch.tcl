@@ -66,6 +66,15 @@ proc mm_epoch_try_status {r field} {
     return $value
 }
 
+# Return the origin IDs that the epoch check of r found diverged (epoch=diverged on mm_origin_N).
+proc mm_epoch_diverged_origins {r} {
+    set ids {}
+    foreach line [split [$r info multimaster] "\r\n"] {
+        if {[regexp {^mm_origin_[0-9]+:id=([^,]+),.*,epoch=diverged,} $line -> id]} { lappend ids $id }
+    }
+    return $ids
+}
+
 proc mm_epoch_upstream_field {r port field} {
     foreach line [split [$r info multimaster] "\r\n"] {
         if {[regexp "^master_\[0-9\]+:host=\[^,\]*,port=$port,.*$field=(\[^,\]+)" $line -> value]} { return $value }
@@ -127,6 +136,11 @@ start_server [list overrides $mm_epoch_overrides] {
     test {MM epoch: a key with a TTL is out of the epoch digest, because each node expires it at its own time} {
         # Keys with a TTL that only C has, as on a node that did not expire the keys yet. DEBUG POPULATE goes to no peer,
         # and the PEXPIRE finds no key on A and B. The transaction gives the keys their TTL in one execution unit.
+        # The keys are a real difference of the data until C expires them. On A and B the PEXPIRE frames leave
+        # tombstones, and the GC removes them after about 2 s; C keeps the key clocks of its keys. So the check at the
+        # same progress (the MM digest has the keys with a TTL) can confirm a divergence after the confirm time, and
+        # mm_status depends on the time of the assertion. Only the epoch check must stay without a mismatch, and the
+        # verdict of the check at the same progress must end after C expired the keys.
         set sizes {}
         set mismatches {}
         foreach r $nodes {
@@ -151,12 +165,20 @@ start_server [list overrides $mm_epoch_overrides] {
         assert_equal [expr {[lindex $sizes 2] + 30}] [$nodeC dbsize]
         foreach r $nodes m $mismatches {
             assert_equal $m [status $r mm_epoch_mismatches]
-            assert_equal ok [status $r mm_status]
+            assert_equal {} [mm_epoch_diverged_origins $r]
         }
         wait_for_condition 200 100 {
             [$nodeC dbsize] == [lindex $sizes 2]
         } else {
             fail "C did not expire the keys"
+        }
+        wait_for_condition 100 100 {
+            [mm_epoch_all_status $nodes ok]
+        } else {
+            fail "the verdict of the check at the same progress did not end after the expire"
+        }
+        foreach r $nodes m $mismatches {
+            assert_equal $m [status $r mm_epoch_mismatches]
         }
     }
 
