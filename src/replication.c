@@ -16855,9 +16855,10 @@ static int mvccExpireBeforeNewerWrite(int dbid, robj *keyobj) {
     return 1;
 }
 
-/* After a write: apply mvccExpireBeforeNewerWrite() to each key of the write. */
+/* After a write: apply mvccExpireBeforeNewerWrite() to each key of the write, with the multi-master rules (also on a
+ * plain replica of a multi-master node, which applies the frames as its primary). */
 static void mvccExpireBeforeNewerWrites(struct serverCommand *cmd, robj **argv, int argc, int dbid) {
-    if (cmd == NULL || dbid < 0 || !server.multi_master) return;
+    if (cmd == NULL || dbid < 0 || !replicationMMRules()) return;
     getKeysResult result;
     initGetKeysResult(&result);
     int numkeys = getKeysFromCommandWithSpecs(cmd, argv, argc, GET_KEYSPEC_DEFAULT, &result);
