@@ -432,3 +432,52 @@ start_server {overrides {save {}}} {
     }
 }
 }
+
+# A plain replica of a multi-master node keeps the field TTL registers in its AOF (the base of a rewrite and the
+# records). The replica becomes a multi-master node after a restart from its AOF, and a late write that is older than
+# a register gives the field the TTL of the clock order.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} appendonly yes appendfsync always aof-use-rdb-preamble yes}} {
+    set N [srv -1 client]
+    set R [srv 0 client]
+    $N select 9
+    $R select 9
+    $R replicaof [srv -1 host] [srv -1 port]
+    wait_for_condition 100 100 {[mmr_aof_idle $R]} else {fail "the replica did not connect"}
+
+    test {MM AOF: a plain replica keeps the field TTL registers in its AOF} {
+        set p [valkey_client -1]
+        $p select 9
+        assert_equal OK [$p replconf capa rreplay-peer]
+        set origin [format %040d 237]
+        set t [expr {[clock microseconds] - 5000000}]
+        set far [expr {[clock milliseconds] + 1000000}]
+        set far2 [expr {$far + 1000}]
+        set rid 0
+        foreach k {fr:base fr:rec} {
+            $p rreplay $origin 9 [incr rid] $t HSETEX $k PXAT $far FIELDS 2 f 1 g 1
+            $p rreplay $origin 9 [incr rid] [expr {$t + 1000}] HPERSIST $k FIELDS 1 f
+            $N incr fr:sentinel
+            wait_for_condition 100 100 {[$R get fr:sentinel] eq [$N get fr:sentinel]} else {fail "the frames did not reach the replica"}
+            if {$k eq {fr:base}} {
+                $R bgrewriteaof
+                waitForBgrewriteaof $R
+            }
+        }
+        $p close
+        set R [mmr_aof_crash_restart $N]
+        $R replicaof no one
+        $R config set active-replica yes
+        $R config set multi-master yes
+        $N config set repl-diskless-sync-delay 0
+        set q [valkey_client 0]
+        $q select 9
+        assert_equal OK [$q replconf capa rreplay-peer]
+        foreach k {fr:base fr:rec} {
+            $q rreplay $origin 9 [incr rid] [expr {$t + 100}] HSETEX $k PXAT $far2 FIELDS 1 f 9
+            assert_equal [list 9 -1 $far] [list [$R hget $k f] [lindex [$R hpexpiretime $k FIELDS 1 f] 0] [lindex [$R hpexpiretime $k FIELDS 1 g] 0]]
+        }
+        $q close
+    }
+}
+}
