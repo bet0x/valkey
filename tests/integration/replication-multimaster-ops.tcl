@@ -3133,6 +3133,64 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 }
 }
 
+# Slow steps: multi-master-merge-step-delay 600000 is about 0.6 ms for each step of the merge (an entry of a log that
+# runs a command on a long string). A merge that checks the time only each 1024 steps stops the events of B for about
+# 600 ms each time.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    test {MM ops: a full sync merge of log entries that are slow to apply processes events often} {
+        set A [srv -1 client]
+        set B [srv 0 client]
+        foreach node [list $A $B] {
+            $node select 9
+            $node debug mm-gc-pause 1
+            $node set slow:s x
+        }
+        for {set r 0} {$r < 4} {incr r} {
+            foreach node [list $A $B] {
+                $node eval {for i = 1, tonumber(ARGV[1]) do redis.call('APPEND', KEYS[1], 'y') end} 1 slow:s 400
+            }
+        }
+        $B config set multi-master-merge-step-delay 600000
+        $B replicaof add [srv -1 host] [srv -1 port]
+        lassign [mm_merge_probe $B {expr {![catch {$B strlen slow:s} n] && $n == 1 + 3200}}] done seen max_ms
+        $B config set multi-master-merge-step-delay 0
+        assert_equal 1 $done
+        assert_equal 1 $seen
+        if {!$::valgrind} { assert_lessthan $max_ms 300 }
+        assert_equal OK [$B debug mm-digest-check]
+    }
+}
+}
+
+# The entries that are older than the GC floor go at the start of a merge, with the events of the merge between them.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    test {MM ops: a full sync merge frees the log entries that are older than the GC floor and processes events} {
+        set A [srv -1 client]
+        set B [srv 0 client]
+        foreach node [list $A $B] {
+            $node select 9
+            $node debug mm-gc-pause 1
+        }
+        $A set old:s x
+        $B set old:s x
+        $B eval {for i = 1, tonumber(ARGV[1]) do redis.call('APPEND', KEYS[1], 'y') end} 1 old:s 3000
+        $B debug mm-ops-gc [expr {[clock microseconds] + 1000000}] step
+        set n [status $B mm_ops_entries]
+        assert_morethan $n 1500
+        $B config set multi-master-merge-step-delay 600000
+        $B replicaof add [srv -1 host] [srv -1 port]
+        lassign [mm_merge_probe $B {expr {[status $B mm_ops_entries] < $n}}] done seen max_ms
+        $B config set multi-master-merge-step-delay 0
+        assert_equal 1 $done
+        assert_equal 1 $seen
+        if {!$::valgrind} { assert_lessthan $max_ms 300 }
+        assert_equal OK [$B debug mm-digest-check]
+    }
+}
+}
+
 # The undo of a write of a long string on the loaded value of the peer changes the value in place: a full sync merge of
 # 20000 APPEND to a string of 8 MB does not copy the string for each entry (20000 copies take more than 10 seconds).
 start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {

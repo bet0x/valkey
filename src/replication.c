@@ -5850,13 +5850,13 @@ void replicationMMMergeLoadEnds(void) {
     mmYieldRegionEnd();
 }
 
-/* Test only (multi-master-merge-step-delay): sleep for each 1024 steps of a merge, so a test sees a step that does not
- * process events (replicationMMMergeYield()). */
+/* Test only (multi-master-merge-step-delay): sleep that many microseconds for each 1024 steps of a merge, in pieces of
+ * at least 1 ms, so a test sees slow steps and a step that does not process events (replicationMMMergeYield()). */
 static void mmMergeStepDelay(unsigned long steps) {
-    static unsigned long acc = 0;
-    acc += steps;
-    if (acc < 1024) return;
-    usleep((useconds_t)server.mm_merge_step_delay * (acc / 1024));
+    static unsigned long long acc = 0;
+    acc += (unsigned long long)server.mm_merge_step_delay * steps;
+    if (acc < 1024 * 1000) return;
+    usleep((useconds_t)(acc / 1024));
     acc %= 1024;
 }
 
@@ -5879,12 +5879,16 @@ static void mmMergeYieldIfDue(void) {
     mm_merge_yield_last = getMonotonicUs();
 }
 
-/* Steps of a merge, for example list elements: check the time each 1024 steps (mmMergeYieldIfDue()). */
+#define MM_MERGE_YIELD_STEPS 64
+
+/* Steps of a merge, for example list elements: check the time each MM_MERGE_YIELD_STEPS steps (mmMergeYieldIfDue()).
+ * A step can be slow (an entry of a log that runs a command on a long string), so the count is small: 1024 such steps
+ * stopped the events for more than one second. */
 void replicationMMMergeYield(unsigned long steps) {
     if (server.mm_merge_step_delay) mmMergeStepDelay(steps);
     if (!mmMergeCanYield()) return;
     mm_merge_steps += steps;
-    if (mm_merge_steps < 1024) return;
+    if (mm_merge_steps < MM_MERGE_YIELD_STEPS) return;
     mm_merge_steps = 0;
     mmMergeYieldIfDue();
 }

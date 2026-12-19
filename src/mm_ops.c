@@ -3228,6 +3228,21 @@ static void mmoMergeKeep(const char *mk, size_t len, mmoEntry **e, size_t n) {
     zfree(old);
 }
 
+/* Free the entries of k at the start of a merge, with the events of the merge (replicationMMMergeYield()): the log of a
+ * hot key can have millions of entries. k is then empty for mmOpsClear(). */
+static void mmoKeyFreeEntriesInMerge(mmoKey *k) {
+    if (k->elems) hashtableRelease(k->elems);
+    k->elems = NULL;
+    for (size_t j = 0; j < k->nb; j++) {
+        size_t n = k->b[j]->n;
+        k->b[j]->n = 0;
+        for (size_t i = 0; i < n; i++) {
+            mmoEntryFree(k->b[j]->e[i]);
+            replicationMMMergeYield(1);
+        }
+    }
+}
+
 /* A full sync merge starts: undo the entries of all keys that are not older than the GC floor, so each value is its base
  * value, and keep these entries for mmOpsMergeEnd(). The merge uses this floor (mmo.merge_floor) to its end. */
 void mmOpsMergeBegin(void) {
@@ -3244,6 +3259,7 @@ void mmOpsMergeBegin(void) {
         for (size_t i = 0; i < n; i++) e[i]->flags |= MMO_LOCAL_KEPT;
         mmoMergeKeep(mk, sdslen(mk), e, n);
         zfree(e);
+        mmoKeyFreeEntriesInMerge(k);
     }
     dictReleaseIterator(di);
     mmOpsClear();
@@ -3491,6 +3507,7 @@ unsigned long mmOpsMergeEnd(uint64_t floor) {
             }
             if (en->ts < floor || !mmoFresh(k, en)) {
                 mmoEntryFree(en);
+                replicationMMMergeYield(1);
                 continue;
             }
             if (!(en->flags & MMO_LOCAL_KEPT)) changes++;
