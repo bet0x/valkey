@@ -38,6 +38,10 @@ Implemented behavior in this branch includes:
      about `mm-divergence-confirm-time` + 3 seconds after it starts (13 seconds with the default). The verdict ends 1 to
      3 seconds after the data of the two nodes is equal again. A difference only in keys with a TTL is found only when
      the mesh has no writes.
+   - A node is busy while it merges (a full sync with merge) and while a repair sync waits in its queue (the merges of
+     a restart repair and of a divergence repair, a sync for lost frames): `mm_convergence_busy:1`. It sends a busy
+     flag in `REPLCONF mm-epoch` (bit 0 of `<flags>`). No check confirms a divergence with a busy node, and the confirm time starts again after the busy time:
+     the merges of a restart of all nodes do not give a false divergence.
    - A load, a merge, `FLUSHDB` and `FLUSHALL` make the open epochs not valid: the node computes the terms of the epoch
      digest again in the next cron tick (one pass over the key clocks) and compares again after about 2 seconds.
    - Cluster mode has only the check at the same progress (for each slot). An upstream of an older version replies
@@ -279,11 +283,11 @@ Other fields (among others):
 - `mm_mesh_closed`, `mm_digest`, `mm_divergence_detected`
 - `mm_origin_<n>:id=...`: one line for each origin. `digest=` is the verdict of the convergence check with the origin
   (`unknown`, `match`, `differ`, `diverged`), `epoch=` the result of the epoch check, `epoch_last=` the last compared
-  epoch
+  epoch, `busy=` the busy flag of the origin
 - Epoch check: `mm_epoch_last` and `mm_epoch_digest` (the newest closed epoch of this node and its digest),
   `mm_epoch_closed`, `mm_epoch_invalid` (epochs that a load, a merge, a flush or a late frame made not valid),
   `mm_epoch_skipped`, `mm_epoch_tracked`, `mm_epoch_keys` (keys that the open epochs keep from before a write after
-  their boundary), `mm_epoch_windows`, `mm_epoch_walks`, `mm_epoch_rebuilds`,
+  their boundary), `mm_epoch_windows`, `mm_epoch_walks`, `mm_epoch_rebuilds`, `mm_convergence_busy`,
   `mm_epoch_compared` and `mm_epoch_mismatches` (epoch digests of peers compared with the digest of this node, and
   the compared digests that were different)
 - `rreplay_progress_dropped`, `rreplay_range_dropped`: copies of frames that this node dropped, by the progress of the

@@ -1,5 +1,6 @@
 # Epoch check of the convergence (REPLCONF mm-epoch): the nodes compare the MM digest of the data at a common cut of
-# the frames (each second of the MVCC clock), so they find a divergence also while all nodes write.
+# the frames (each second of the MVCC clock), so they find a divergence also while all nodes write. A node that loads,
+# merges or repairs is busy: the check does not confirm a divergence then (also the check at the same progress).
 
 # Writes of all nodes to shared keys. A hash, a set, a counter and a list key keep their old key clock after an element
 # write, so a write after the boundary of an epoch changes a key of the cut. Some keys get a short TTL.
@@ -99,6 +100,7 @@ start_server [list overrides $mm_epoch_overrides] {
         }
         foreach r $nodes {
             assert_equal 0 [status $r mm_epoch_mismatches]
+            assert_equal 0 [status $r mm_convergence_busy]
         }
     }
 
@@ -367,4 +369,127 @@ start_server [list overrides $mm_epoch_overrides] {
 }
 } else {
     puts "Skip the MM epoch tests with proxies: the loopback addresses 127.0.0.2 and higher are not available."
+}
+
+# A restart of all nodes with AOF: each node merges from each upstream (restart repair). A difference of the data that
+# the merges remove is not a divergence: the nodes are busy during the merges.
+set mm_epoch_aof {save {} appendonly yes appendfsync always aof-use-rdb-preamble yes active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}
+start_server [list tags {"repl external:skip"} overrides $mm_epoch_aof] {
+start_server [list overrides $mm_epoch_aof] {
+    set nodeA [srv -1 client]
+    set nodeA_host [srv -1 host]
+    set nodeA_port [srv -1 port]
+    set nodeB [srv 0 client]
+    set nodeB_host [srv 0 host]
+    set nodeB_port [srv 0 port]
+
+    test {MM epoch: a restart of all nodes with AOF gives no divergence during the restart repair} {
+        foreach r [list $nodeA $nodeB] { $r config set mm-divergence-confirm-time 3600 }
+        $nodeA replicaof add $nodeB_host $nodeB_port
+        $nodeB replicaof add $nodeA_host $nodeA_port
+        wait_for_condition 100 100 {
+            [status $nodeA master_link_status] eq {up} && [status $nodeB master_link_status] eq {up}
+        } else {
+            fail "the nodes did not connect"
+        }
+        for {set i 0} {$i < 200} {incr i} {
+            $nodeA set ep:aof:a:$i $i
+            $nodeB hset ep:aof:h f$i $i
+        }
+        wait_for_condition 100 100 {
+            [status $nodeA mm_applied_digest] eq [status $nodeB mm_applied_digest] && [$nodeA dbsize] == [$nodeB dbsize]
+        } else {
+            fail "the nodes did not get the writes"
+        }
+        # Keys that only A or only B has (DEBUG POPULATE goes to no peer): the merges of the restart repair copy them to
+        # the other node. The digests are different during the repair, at the same progress.
+        $nodeA debug populate 20000 ep:aof:onlya
+        $nodeB debug populate 20000 ep:aof:onlyb
+        foreach r [list $nodeA $nodeB] {
+            $r bgrewriteaof
+            waitForBgrewriteaof $r
+        }
+        foreach r [list $nodeA $nodeB] {
+            $r config set multi-master-merge-step-delay 200000
+            $r config rewrite
+        }
+        exec kill -9 [srv -1 pid]
+        exec kill -9 [srv 0 pid]
+        restart_server -1 true false
+        restart_server 0 true false
+        set nodeA [srv -1 client]
+        set nodeB [srv 0 client]
+        foreach r [list $nodeA $nodeB] { $r config set mm-divergence-confirm-time 1 }
+        # Each node sees the busy flag of the other while that node merges.
+        wait_for_condition 300 50 {
+            [string match "*,busy=1,*" [$nodeA info multimaster]] && [string match "*,busy=1,*" [$nodeB info multimaster]]
+        } else {
+            fail "a node did not see the busy flag of the other"
+        }
+        wait_for_condition 600 100 {
+            [status $nodeA mm_restart_repair] == 0 && [status $nodeB mm_restart_repair] == 0 &&
+            [status $nodeA mm_convergence_busy] == 0 && [status $nodeB mm_convergence_busy] == 0 &&
+            [$nodeA dbsize] == [$nodeB dbsize]
+        } else {
+            fail "the restart repair did not complete: A=[$nodeA dbsize] B=[$nodeB dbsize] [$nodeA info multimaster]"
+        }
+        wait_for_condition 100 100 {
+            [status $nodeA mm_digest] eq [status $nodeB mm_digest] && [status $nodeA mm_epoch_compared] > 2
+        } else {
+            fail "the digests are not the same after the repair"
+        }
+        after 3000
+        foreach r [list $nodeA $nodeB] {
+            assert_equal 0 [status $r mm_divergence_detected]
+            assert_equal ok [status $r mm_status]
+            assert_equal 0 [status $r mm_epoch_mismatches]
+            assert_equal OK [$r debug mm-digest-check]
+            $r config set multi-master-merge-step-delay 0
+        }
+    }
+}
+}
+
+# A node that merges the data of a new upstream is busy: its data changes out of the order of the frames, at the same
+# progress as the upstream.
+set mm_epoch_new {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}
+start_server [list tags {"repl external:skip"} overrides $mm_epoch_new] {
+start_server [list overrides $mm_epoch_new] {
+    set nodeA [srv -1 client]
+    set nodeA_host [srv -1 host]
+    set nodeA_port [srv -1 port]
+    set nodeB [srv 0 client]
+    set nodeB_host [srv 0 host]
+    set nodeB_port [srv 0 port]
+
+    test {MM epoch: a node that merges the data of a new upstream is busy, and the check does not confirm a divergence} {
+        $nodeA debug populate 20000 ep:new
+        foreach r [list $nodeA $nodeB] { $r config set mm-divergence-confirm-time 1 }
+        $nodeA replicaof add $nodeB_host $nodeB_port
+        wait_for_condition 100 100 {
+            [status $nodeA master_link_status] eq {up} && [status $nodeA mm_convergence_busy] == 0
+        } else {
+            fail "A did not connect to B"
+        }
+        $nodeB config set key-load-delay 200
+        $nodeB replicaof add $nodeA_host $nodeA_port
+        wait_for_condition 100 50 {
+            [mm_epoch_try_status $nodeB mm_convergence_busy] eq {1}
+        } else {
+            fail "B is not busy during the merge"
+        }
+        wait_for_condition 300 100 {
+            [mm_epoch_try_status $nodeB mm_convergence_busy] eq {0} && [$nodeB dbsize] == [$nodeA dbsize] &&
+            [status $nodeA mm_digest] eq [status $nodeB mm_digest]
+        } else {
+            fail "B did not merge the data of A"
+        }
+        $nodeB config set key-load-delay 0
+        after 3000
+        foreach r [list $nodeA $nodeB] {
+            assert_equal 0 [status $r mm_divergence_detected]
+            assert_equal ok [status $r mm_status]
+        }
+    }
+}
 }

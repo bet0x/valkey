@@ -2599,6 +2599,7 @@ typedef struct mmOriginProgress {
     uint64_t differ_applied;
     int repair_asked;
     int epoch_state;
+    int peer_busy;
     time_t epoch_seen;
     long long epoch_differ_first;
     long long epoch_last_cmp;
@@ -3071,6 +3072,7 @@ static int mmDigestAsksRepair(sds origin, const mmOriginProgress *p) {
 #define MM_DIGEST_FLAG_REPAIR 1
 #define MM_DIGEST_FLAG_GC_BUSY 2
 #define MM_DIGEST_VERDICT_TTL 3
+#define MM_EPOCH_FLAG_BUSY 1
 #define MM_EPOCH_RUN_GAP 10
 
 /* The check of state (the check at the same progress, or the epoch check for epoch) confirmed a divergence with the
@@ -3111,6 +3113,13 @@ static void mmDigestEqual(sds origin, mmOriginProgress *p, int *state) {
     }
 }
 
+/* Return 1 if this node or the origin of p syncs data out of the order of the frames: a load, a merge, a restart repair
+ * or a repair sync (replicationMMConvergenceBusy(), the busy flag of REPLCONF mm-epoch). The digests can then be
+ * different for a short time. */
+static int mmDigestPairBusy(const mmOriginProgress *p) {
+    return p->peer_busy || replicationMMConvergenceBusy();
+}
+
 /* Return 1 if the epoch check of the origin of p compared digests in the last seconds: it is the check under writes. */
 static int mmEpochChecked(const mmOriginProgress *p) {
     return p->epoch_seen && server.unixtime - p->epoch_seen <= MM_DIGEST_VERDICT_TTL && p->epoch_state != MM_DIGEST_UNKNOWN;
@@ -3118,9 +3127,9 @@ static int mmEpochChecked(const mmOriginProgress *p) {
 
 /* Compare the digest of an origin with the digest of this node, only at the same progress: both nodes processed the
  * same frames, so the digests must be equal. A difference is a divergence only if it stays mm-divergence-confirm-time
- * seconds at the same progress while the GC of this node and of the origin has no work (mvccGcBusy()): frames that
- * arrive out of order and expires make short differences, each node removes tombstones in its own order and at its
- * own speed, and a merge changes the data in steps.
+ * seconds at the same progress while the GC of this node and of the origin has no work (mvccGcBusy()) and the two
+ * nodes are not busy (mmDigestPairBusy()): frames that arrive out of order and expires make short differences, each
+ * node removes tombstones in its own order and at its own speed, and a merge changes the data in steps.
  * At different progress the result stays unknown. A confirmed divergence stays, but not if the epoch check of the
  * origin (mmEpochCompare()) compares digests under writes: it has the newer result.
  * Return 1 if this node asks the origin for a repair sync (mmDigestConfirm()). */
@@ -3144,7 +3153,7 @@ static int mmDigestCompare(sds origin, mmOriginProgress *p, uint64_t applied, ui
         p->differ_since = 0;
         return 0;
     }
-    if (p->differ_since == 0 || p->differ_applied != applied || p->peer_gc_busy || mvccGcBusy()) {
+    if (p->differ_since == 0 || p->differ_applied != applied || p->peer_gc_busy || mvccGcBusy() || mmDigestPairBusy(p)) {
         p->differ_since = server.unixtime;
         p->differ_applied = applied;
         if (p->digest_state != MM_DIGEST_DIVERGED) p->digest_state = MM_DIGEST_DIFFER;
@@ -3331,7 +3340,7 @@ static int mmEpochCompareAll(sds origin, mmOriginProgress *p) {
  * - epoch: the newest epoch that the origin closed (mmEpochLatest()), in decimal
  * - lsdb: the LSDB digest of the mesh at the close, in hexadecimal
  * - digest: the epoch digest, in hexadecimal
- * - flags: reserved, a node ignores them
+ * - flags: MM_EPOCH_FLAG_BUSY if the origin is busy (replicationMMConvergenceBusy()); other bits are ignored
  * "-:<flags>" if the origin has no epoch result. Return 1 if the origin must do a repair sync from this node, 0 if not,
  * -1 if the value is not valid. */
 static int mmEpochHeartbeat(client *c, sds value) {
@@ -3355,7 +3364,7 @@ static int mmEpochHeartbeat(client *c, sds value) {
 
     sds origin = c->repl_data->replica_uuid;
     mmOriginProgress *p = mmOriginProgressLookup(origin, 1);
-    (void)flags;
+    p->peer_busy = (flags & MM_EPOCH_FLAG_BUSY) != 0;
     p->epoch_seen = server.unixtime;
     if (j && j != p->epoch_peer_last) {
         if (j < p->epoch_peer_last) p->npeer_epochs = 0;
@@ -5013,7 +5022,7 @@ sds replicationMMClockSkewRefusal(void) {
 static int mmEpochHeartbeatValue(char *buf, size_t size) {
     long long j;
     uint64_t lsdb, digest;
-    int flags = 0;
+    int flags = replicationMMConvergenceBusy() ? MM_EPOCH_FLAG_BUSY : 0;
     if (!mmEpochLatest(&j, &lsdb, &digest)) return snprintf(buf, size, "-:%d", flags);
     return snprintf(buf, size, "%lld:%016llx:%016llx:%d", j, (unsigned long long)lsdb, (unsigned long long)digest, flags);
 }
@@ -5153,6 +5162,17 @@ typedef struct mmRepairRequest {
 } mmRepairRequest;
 
 static list *mm_repair_queue = NULL;
+
+/* Return 1 if this node changes its data out of the order of the frames now or soon: a merge (a full sync with merge),
+ * or a repair sync in its queue (the merges of a restart repair and of a divergence repair, and a sync for frames that
+ * this node lost). The convergence check does not confirm a divergence with a node that is busy or that sends the busy
+ * flag (REPLCONF mm-epoch). Step 2 of a restart repair needs no own flag: each upstream then has a merge from this node
+ * in its queue. An upstream that lost frames of this node has an older progress for this node, so the check at the
+ * same progress does not compare. */
+int replicationMMConvergenceBusy(void) {
+    if (!server.active_replica || !server.multi_master) return 0;
+    return server.mm_merging > 0 || (mm_repair_queue && listLength(mm_repair_queue));
+}
 
 static void mmRepairRequestFree(void *ptr) {
     mmRepairRequest *r = ptr;
@@ -5428,13 +5448,13 @@ sds replicationMMOriginProgressInfo(sds info) {
     while ((de = dictNext(di)) != NULL) {
         mmOriginProgress *p = dictGetVal(de);
         info = sdscatprintf(info,
-                            "mm_origin_%d:id=%s,direct=%d,heartbeat=%d,gap=%d,boot=%llu,replay_id=%llu,clock=%llu,cover=%llu,max_clock=%llu,peer_min=%llu,peer_members=%llx,peer_closed=%d,age=%lld,digest=%s,epoch=%s,epoch_last=%lld,gc_cutoff=%llu,gc_busy=%d,waiting=%llu\r\n",
+                            "mm_origin_%d:id=%s,direct=%d,heartbeat=%d,gap=%d,boot=%llu,replay_id=%llu,clock=%llu,cover=%llu,max_clock=%llu,peer_min=%llu,peer_members=%llx,peer_closed=%d,age=%lld,digest=%s,epoch=%s,epoch_last=%lld,busy=%d,gc_cutoff=%llu,gc_busy=%d,waiting=%llu\r\n",
                             n++, (char *)dictGetKey(de), p->direct, p->heartbeat, p->gap, p->boot, p->replay_id, (unsigned long long)p->clock,
                             (unsigned long long)p->cover, (unsigned long long)p->max_clock,
                             (unsigned long long)p->peer_min, (unsigned long long)p->peer_members, p->peer_closed,
                             (long long)(server.unixtime - p->updated),
                             mmDigestStateName(mmOriginDiverged(p) ? MM_DIGEST_DIVERGED : p->digest_state),
-                            mmDigestStateName(p->epoch_state), p->epoch_last_cmp,
+                            mmDigestStateName(p->epoch_state), p->epoch_last_cmp, p->peer_busy,
                             (unsigned long long)(p->peer_gc_known ? p->peer_gc_clock : 0), p->peer_gc_busy, p->peer_waiting);
     }
     dictReleaseIterator(di);

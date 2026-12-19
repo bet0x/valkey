@@ -655,7 +655,7 @@ char *mmEpochInfo(char *info) {
     return sdscatprintf(info,
                         "mm_epoch_last:%lld\r\nmm_epoch_digest:%016llx\r\nmm_epoch_closed:%llu\r\nmm_epoch_invalid:%llu\r\n"
                         "mm_epoch_skipped:%llu\r\nmm_epoch_tracked:%d\r\nmm_epoch_keys:%lu\r\nmm_epoch_windows:%d\r\n"
-                        "mm_epoch_walks:%llu\r\nmm_epoch_rebuilds:%llu\r\n",
+                        "mm_epoch_walks:%llu\r\nmm_epoch_rebuilds:%llu\r\nmm_convergence_busy:%d\r\n",
                         last, (unsigned long long)digest, mme.closed, mme.invalid, mme.skipped, mme.nep, keys, mme.win.n,
-                        mme.walks, mme.rebuilds);
+                        mme.walks, mme.rebuilds, replicationMMConvergenceBusy());
 }
