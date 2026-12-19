@@ -5474,6 +5474,7 @@ void bgsaveCommand(client *c) {
  * information.
  * A multi-master node always gets a save info, for its MVCC AUX fields. Then repl_stream_db is -1, so the replication offset is not used. */
 rdbSaveInfo *rdbPopulateSaveInfo(rdbSaveInfo *rsi) {
+    if (server.mm_ops_pending && server.execution_nesting == 0) mmOpsFlushPending();
     rdbSaveInfo rsi_init = RDB_SAVE_INFO_INIT;
     *rsi = rsi_init;
 

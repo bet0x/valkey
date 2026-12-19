@@ -3920,3 +3920,135 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         assert_equal OK [r debug mm-ops-check]
     }
 }
+
+# The value of a key o:sl* (SET of 32 bytes "a" at t, APPEND "x" at t + 10 * i for i in 1..n) with the late SETRANGE
+# writes in late ({offset-from-t off value}, in clock order).
+proc mmo_sl_want {n late} {
+    set s [string repeat a 32]
+    set done 0
+    foreach l $late {
+        lassign $l c off v
+        set before [expr {$c / 10}]
+        append s [string repeat x [expr {$before - $done}]]
+        set done $before
+        if {[string length $s] < $off} {append s [string repeat \x00 [expr {$off - [string length $s]}]]}
+        set s "[string range $s 0 [expr {$off - 1}]]$v[string range $s [expr {$off + [string length $v]}] end]"
+    }
+    append s [string repeat x [expr {$n - $done}]]
+    return $s
+}
+
+proc mmo_sl_send {c keys late} {
+    foreach k $keys {
+        lassign $late c0 off v
+        set fr [mmo_frame o:sl$k "[expr {$::mmo_sl_t + $c0}] OP SETRANGE $off $v$k"]
+        $c rreplay [lindex $fr 0] 9 [incr ::mmo_rid] [lindex $fr 1] {*}[lrange $fr 2 end]
+    }
+    $c flush
+}
+
+# The pending frames of one input batch apply one key at a time in the slices of more than one event loop iteration
+# (mm_ops_pending_keys), and client commands, a link drop and a plain replica see the result of the clock order.
+start_server {tags {"repl external:skip"} overrides {save {}}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no appendonly yes aof-use-rdb-preamble no}} {
+    set R [srv -1 client]
+    set M [srv 0 client]
+    $R select 9
+    $M select 9
+    $M debug mm-gc-pause 1
+    $R debug mm-gc-pause 1
+    $R replicaof [srv 0 host] [srv 0 port]
+    wait_for_condition 100 100 {[status $R master_link_status] eq {up}} else {fail "the replica did not connect"}
+    set ::mmo_sl_t [expr {[clock microseconds] + 5000000}]
+    set n 40000
+    set late {}
+    for {set k 0} {$k < 6} {incr k} {
+        set frames [list "$::mmo_sl_t SET KEY [string repeat a 32]"]
+        for {set i 1} {$i <= $n} {incr i} {lappend frames "[expr {$::mmo_sl_t + 10 * $i}] OP APPEND x"}
+        mmo_apply_bulk o:sl$k $frames
+        lappend late {}
+    }
+
+    test {MM ops: the late frames of one input batch on many keys with long logs apply over more than one event loop iteration} {
+        set rw [s mm_ops_rewinds]
+        set c [mmo_peer 0]
+        mmo_apply $c o:sl5 [list "[expr {$::mmo_sl_t + 15}] OP SETRANGE 100 z5"]
+        $c close
+        assert_equal 1 [expr {[s mm_ops_rewinds] - $rw}]
+        set one [s mm_link_iteration_max_us]
+        set c [valkey_deferring_client 0]
+        $c select 9
+        $c read
+        $c replconf capa rreplay-peer
+        $c read
+        mmo_sl_send $c {0 1 2 3 4} {15 100 z}
+        for {set k 0} {$k < 5} {incr k} {$c read}
+        $c close
+        wait_for_condition 100 50 {[s mm_ops_rewinds] - $rw == 6} else {fail "the late frames did not apply"}
+        assert_lessthan [s mm_link_iteration_max_us] [expr {$one * 2}]
+        for {set k 0} {$k < 6} {incr k} {
+            lset late $k [list [list 15 100 z$k]]
+            assert_equal [mmo_sl_want $n [lindex $late $k]] [$M get o:sl$k]
+        }
+        assert_equal OK [$M debug mm-ops-check]
+    }
+
+    test {MM ops: a client read, a client write and MULTI/EXEC on keys with pending late frames see the frames} {
+        set c [valkey_deferring_client 0]
+        $c select 9
+        $c read
+        $c replconf capa rreplay-peer
+        $c read
+        set cl [valkey_deferring_client 0]
+        $cl select 9
+        $cl read
+        mmo_sl_send $c {0 1 2 3 4 5} {25 110 y}
+        $cl get o:sl5
+        $cl info
+        $cl append o:sl5 !
+        $cl get o:sl5
+        $cl multi
+        $cl get o:sl4
+        $cl exec
+        $cl flush
+        for {set k 0} {$k < 6} {incr k} {
+            lset late $k [concat [lindex $late $k] [list [list 25 110 y$k]]]
+        }
+        set want5 [mmo_sl_want $n [lindex $late 5]]
+        assert_equal $want5 [$cl read]
+        set info [$cl read]
+        assert_morethan [getInfoProperty $info mm_ops_pending_keys] 0
+        assert_equal [expr {[string length $want5] + 1}] [$cl read]
+        assert_equal $want5! [$cl read]
+        assert_equal OK [$cl read]
+        assert_equal QUEUED [$cl read]
+        assert_equal [list [mmo_sl_want $n [lindex $late 4]]] [$cl read]
+        for {set k 0} {$k < 6} {incr k} {$c read}
+        $c close
+        $cl close
+        wait_for_condition 100 50 {[s mm_ops_pending_keys] == 0} else {fail "pending keys remain"}
+        for {set k 0} {$k < 5} {incr k} {assert_equal [mmo_sl_want $n [lindex $late $k]] [$M get o:sl$k]}
+        assert_equal $want5! [$M get o:sl5]
+        assert_equal OK [$M debug mm-ops-check]
+    }
+
+    test {MM ops: the pending late frames of a link that closes apply, also on a plain replica} {
+        set c [valkey_deferring_client 0]
+        $c select 9
+        $c read
+        $c replconf capa rreplay-peer
+        $c read
+        mmo_sl_send $c {0 1 2 3 4} {35 120 w}
+        $c close
+        for {set k 0} {$k < 5} {incr k} {
+            lset late $k [concat [lindex $late $k] [list [list 35 120 w$k]]]
+        }
+        wait_for_condition 100 50 {[s mm_ops_pending_keys] == 0} else {fail "pending keys remain after the link closed"}
+        for {set k 0} {$k < 5} {incr k} {assert_equal [mmo_sl_want $n [lindex $late $k]] [$M get o:sl$k]}
+        assert_equal OK [$M debug mm-ops-check]
+        for {set k 0} {$k < 6} {incr k} {
+            wait_for_condition 100 100 {[$R get o:sl$k] eq [$M get o:sl$k]} else {fail "the replica differs for o:sl$k"}
+        }
+    }
+}
+}

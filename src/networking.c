@@ -4929,13 +4929,13 @@ int processInputBuffer(client *c) {
             /* If the client is no longer valid, we avoid exiting this
              * loop and trimming the client buffer later. So we return
              * ASAP in that case. */
-            if (mm_batch) mmOpsBatchEnd();
+            if (mm_batch) mmOpsBatchEnd(mm_slice != 0);
             if (mm_slice) replicationMMLinkSliceDone(mm_slice);
             return C_ERR;
         }
     }
 
-    if (mm_batch) mmOpsBatchEnd();
+    if (mm_batch) mmOpsBatchEnd(mm_slice != 0);
     if (mm_slice) replicationMMLinkSliceDone(mm_slice);
     return C_OK;
 }
@@ -7193,6 +7193,7 @@ static void pauseClientsByClient(mstime_t endTime, int isPauseClientAll) {
  * The new paused_actions of a given 'purpose' will override the old ones and
  * end time will be updated if new end time is bigger than currently configured */
 void pauseActions(pause_purpose purpose, mstime_t end, uint32_t actions) {
+    if (server.mm_ops_pending && server.execution_nesting == 0 && (actions & PAUSE_ACTION_REPLICA)) mmOpsFlushPending();
     /* Manage pause type and end time per pause purpose. */
     server.client_pause_per_purpose[purpose].paused_actions = actions;
 

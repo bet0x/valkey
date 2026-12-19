@@ -196,6 +196,8 @@ static struct {
     list *pending;
     size_t batch_cost;
     size_t batch_frames;
+    unsigned long long queued;
+    unsigned long long batch_start_queued;
     unsigned long long batches;
     unsigned long long batched;
 } mmo;
@@ -2689,6 +2691,7 @@ static int mmoQueue(mmoKey *k, mmoEntry *x) {
     }
     mmo.batch_cost++;
     mmo.batch_frames++;
+    mmo.queued++;
     if (k->npend++ == 0) {
         if (mmo.pending == NULL) mmo.pending = listCreate();
         listAddNodeTail(mmo.pending, k);
@@ -2758,7 +2761,7 @@ static void mmoKeyFlush(mmoKey *k) {
 
 /* Start an input batch of a client (processInputBuffer()). The frames of the batch can wait (mmoQueue()). */
 void mmOpsBatchBegin(void) {
-    mmo.batch++;
+    if (mmo.batch++ == 0) mmo.batch_start_queued = mmo.queued;
 }
 
 /* Return 1 if the pending frames of the batch cost enough entries to apply: the batch must end. The cost of a key is two
@@ -2773,14 +2776,19 @@ int mmOpsBatchFull(void) {
     return mmo.batch_cost >= MMO_BATCH_COST_MAX && mmo.batch_cost <= MMO_BATCH_FRAME_COST * mmo.batch_frames;
 }
 
-/* End an input batch: at the end of the outer batch the pending frames apply. */
-void mmOpsBatchEnd(void) {
-    if (--mmo.batch == 0 && server.mm_ops_pending) mmOpsFlushPending();
+/* End an input batch: at the end of the outer batch the pending frames apply, if the batch queued frames. With carry
+ * (a multi-master link that processes its input in time slices) they stay pending: the link applies them in the rest of
+ * its slice and in the next event loop turns (mmOpsFlushPendingUntil()). The batch of a client that queued no frames
+ * applies none: the input of each client is a batch. */
+void mmOpsBatchEnd(int carry) {
+    if (--mmo.batch == 0 && server.mm_ops_pending && !carry && mmo.queued != mmo.batch_start_queued) mmOpsFlushPending();
 }
 
-/* Apply all pending frames (mmoQueue()). Called at the end of a batch, and by call() before each command that is not
- * RREPLAY, REPLCONF or PING and that is not the payload of a frame (mmOpsFlushPendingFor()), so no client command sees a
- * key with pending frames. Out of a command, the writes run in an execution unit of their own, as in a frame. */
+/* Apply all pending frames (mmoQueue()). Called at the end of a batch of a client that is not a sliced link, before a
+ * client command that can use any key (mmOpsFlushPendingClient()), before a payload without keys
+ * (mmOpsFlushPendingFor()), and before a fork, a save, a pause of the replication, a shutdown and a merge, so none of
+ * them sees a key with pending frames. Out of a command, the writes run in an execution unit of their own, as in a
+ * frame. */
 void mmOpsFlushPending(void) {
     if (mmo.pending == NULL || mmo.applying) return;
     int unit = server.execution_nesting == 0;
@@ -2797,11 +2805,31 @@ void mmOpsFlushPending(void) {
     }
 }
 
-/* Before the payload of an RREPLAY frame that is not MMOP: apply the pending frames of the keys that it uses, so it sees
- * them in the log (an old full write undoes the newer entries). A payload without keys, or of no database, applies all
- * pending frames. The other keys keep their pending frames to the end of the batch. */
-void mmOpsFlushPendingFor(struct serverCommand *cmd, robj **argv, int argc, int dbid) {
-    if (!server.mm_ops_pending || mmo.applying) return;
+/* Apply the pending frames one key at a time, in the order in which the keys got their first pending frame, at least
+ * min_keys keys and then while the monotonic time is before deadline_us. The pending frames of a batch so apply in the
+ * time slices of the links over more than one event loop turn: before, a batch up to MMO_BATCH_COST_HARD applied in one
+ * step and stopped the events for 0.5 s and more. A key always applies whole: its rewind does not stop, and its cost has
+ * the limit of the log of one key (multi-master-ops-key-max-entries). Nothing applies during a pause of the replication
+ * (pauseActions() applies all before it). Return 1 if keys with pending frames remain. */
+int mmOpsFlushPendingUntil(uint64_t deadline_us, int min_keys) {
+    if (mmo.pending == NULL || listLength(mmo.pending) == 0) return 0;
+    if (mmo.applying || isPausedActions(PAUSE_ACTION_REPLICA) || (min_keys <= 0 && getMonotonicUs() >= deadline_us)) return 1;
+    int unit = server.execution_nesting == 0;
+    if (unit) enterExecutionUnit(1, 0);
+    for (int done = 0; listLength(mmo.pending) && (done < min_keys || getMonotonicUs() < deadline_us); done++) {
+        mmoKey *k = listNodeValue(listFirst(mmo.pending));
+        mmoKeyFlush(k);
+        mmoKeyDropIfEmpty(k);
+    }
+    if (unit) {
+        exitExecutionUnit();
+        postExecutionUnitOperations();
+    }
+    return listLength(mmo.pending) > 0;
+}
+
+/* Apply the pending frames of the keys in argv (dbid), or all pending frames if cmd has no keys or dbid is -1. */
+static void mmoFlushKeysOf(struct serverCommand *cmd, robj **argv, int argc, int dbid) {
     getKeysResult result;
     initGetKeysResult(&result);
     int numkeys = cmd && dbid >= 0 ? getKeysFromCommandWithSpecs(cmd, argv, argc, GET_KEYSPEC_DEFAULT, &result) : 0;
@@ -2818,6 +2846,42 @@ void mmOpsFlushPendingFor(struct serverCommand *cmd, robj **argv, int argc, int 
         mmoKeyDropIfEmpty(k);
     }
     getKeysFreeResult(&result);
+}
+
+/* Before a client command (call()), with pending frames that wait for the next slices: a command with keys applies the
+ * pending frames of its keys, so it reads and writes each key as if the batch had applied in one step. A command that
+ * can use keys that are not in its arguments (MULTI/EXEC, scripts, functions, module commands, commands with movable
+ * keys, MOVE and COPY to another database), or a command without keys that reads or writes the data, or that can save
+ * it (admin commands: SAVE, BGSAVE, SYNC, DEBUG, SHUTDOWN), applies all pending frames. Other commands without keys
+ * (INFO, SELECT, MULTI, PUBLISH) apply none: INFO then shows the pending keys (mm_ops_pending_keys). */
+void mmOpsFlushPendingClient(client *c) {
+    struct serverCommand *cmd = c->cmd;
+    if (!server.mm_ops_pending || mmo.applying || isPausedActions(PAUSE_ACTION_REPLICA)) return;
+    if (cmd->module_cmd || (cmd->flags & (CMD_MOVABLE_KEYS | CMD_NO_MANDATORY_KEYS)) || cmd->proc == execCommand ||
+        cmd->proc == moveCommand || cmd->proc == copyCommand) {
+        mmOpsFlushPending();
+        return;
+    }
+    if (cmd->key_specs_num == 0) {
+        if ((cmd->flags & (CMD_WRITE | CMD_READONLY | CMD_ADMIN | CMD_KEYSPACE_GLOBAL)) || !(cmd->flags & CMD_LOADING))
+            mmOpsFlushPending();
+        return;
+    }
+    int unit = server.execution_nesting == 0;
+    if (unit) enterExecutionUnit(1, 0);
+    mmoFlushKeysOf(cmd, c->argv, c->argc, c->db->id);
+    if (unit) {
+        exitExecutionUnit();
+        postExecutionUnitOperations();
+    }
+}
+
+/* Before the payload of an RREPLAY frame that is not MMOP: apply the pending frames of the keys that it uses, so it sees
+ * them in the log (an old full write undoes the newer entries). A payload without keys, or of no database, applies all
+ * pending frames. The other keys keep their pending frames to the end of the batch. */
+void mmOpsFlushPendingFor(struct serverCommand *cmd, robj **argv, int argc, int dbid) {
+    if (!server.mm_ops_pending || mmo.applying) return;
+    mmoFlushKeysOf(cmd, argv, argc, dbid);
 }
 
 /* Apply MMOP of an RREPLAY frame. A write that is not newer than the full write of its target is lost.
@@ -3138,13 +3202,20 @@ void mmOpsRestoreNewer(void *saved) {
 
 /* A key changed by a write that is not a partial write of the log (a write of the full key, a delete, an expire, an
  * eviction): its log has no use any more. A replayed write that mmOpsSaveNewer() wraps keeps the log of its keys.
- * A new string object with the same content (PFCOUNT keeps its cache in an unshared copy) keeps the log. */
+ * A new string object with the same content (PFCOUNT keeps its cache in an unshared copy) keeps the log. A key with
+ * pending frames (an expire or an eviction between two slices of a batch) keeps them: they apply later on the new value
+ * with their clocks, as frames that came after the change. */
 void mmOpsKeyChanged(serverDb *db, robj *key, robj *old, robj *val) {
     if (mmo.applying || mmo.keys == NULL || dictSize(mmo.keys) == 0) return;
     if (mmo.wrap && (mmo.wrap->all_db || mmoWrapped(db->id, key))) return;
     if (old && val && old->type == OBJ_STRING && val->type == OBJ_STRING && mmoKeyGet(db->id, key, 0) &&
         compareStringObjects(old, val) == 0)
         return;
+    mmoKey *k = server.mm_ops_pending ? mmoKeyGet(db->id, key, 0) : NULL;
+    if (k && k->npend) {
+        mmoKeyEmpty(k, 1);
+        return;
+    }
     mmoKeyDrop(db->id, key);
 }
 
@@ -4075,8 +4146,9 @@ char *mmOpsInfo(char *info) {
                         "mm_ops_batches:%llu\r\n"
                         "mm_ops_batched:%llu\r\n"
                         "mm_ops_key_folds:%llu\r\n"
-                        "mm_ops_folds_below_floor:%llu\r\n",
+                        "mm_ops_folds_below_floor:%llu\r\n"
+                        "mm_ops_pending_keys:%lu\r\n",
                         mmOpsKeyCount(), mmo.entries, mmo.rewinds, mmo.key_rewinds, mmo.undone, mmo.lost, mmo.gc_removed, mmo.commuted, mmo.scanned, mmo.folds,
                         mmo.folded, (unsigned long long)mmo.gc_floor, mmo.summed, mmo.batches, mmo.batched, mmo.key_folds,
-                        mmo.folds_below_floor);
+                        mmo.folds_below_floor, mmo.pending ? listLength(mmo.pending) : 0UL);
 }

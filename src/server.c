@@ -4391,7 +4391,7 @@ int incrCommandStatsOnError(struct serverCommand *cmd, int flags) {
  */
 void call(client *c, int flags) {
     if (bgIteration_blockClientIfRequired(c)) return;
-    if (server.mm_ops_pending && !server.rreplay_exec_depth && c->cmd->proc != rreplayCommand && c->cmd->proc != replconfCommand && c->cmd->proc != pingCommand) mmOpsFlushPending();
+    if (server.mm_ops_pending && !server.rreplay_exec_depth && c->cmd->proc != rreplayCommand && c->cmd->proc != replconfCommand && c->cmd->proc != pingCommand) mmOpsFlushPendingClient(c);
 
     server.in_call++;
 
@@ -5431,6 +5431,7 @@ void closeListeningSockets(int unlink_unix_socket) {
  * On success, this function returns C_OK and then it's OK to call exit(0). */
 int prepareForShutdown(client *c, int flags) {
     if (isShutdownInitiated()) return C_ERR;
+    if (server.mm_ops_pending && server.execution_nesting == 0) mmOpsFlushPending();
 
     /* When SHUTDOWN is called while the server is loading a dataset in
      * memory we need to make sure no attempt is performed to save
@@ -8176,6 +8177,7 @@ void closeChildUnusedResourceAfterFork(void) {
 
 /* purpose is one of CHILD_TYPE_ types */
 int serverFork(int purpose) {
+    if (server.mm_ops_pending && server.execution_nesting == 0) mmOpsFlushPending();
     if (isMutuallyExclusiveChildType(purpose)) {
         if (hasActiveSaveOrChild()) {
             errno = EALREADY;

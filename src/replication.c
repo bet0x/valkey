@@ -7982,10 +7982,13 @@ static void mvccGcReset(void) {
  * A full scan of a large table so takes some seconds, not hours. During a pause (DEBUG MM-GC-PAUSE, a pause of the
  * replication in cluster mode) only the key clocks are scanned, and their tombstones are only counted: mvccGcBusy()
  * stays 1 while the pause keeps tombstones that a peer can remove. A replica removes the log entries of an OPSGC of
- * its primary here too (mmOpsGcCron()). */
+ * its primary here too (mmOpsGcCron()). No step runs while frames of an input batch wait for the next slices
+ * (mmOpsFlushPendingUntil()): the cutoff can be newer than their clocks, and a removed tombstone or log entry changes how
+ * they apply. */
 void replicationMVCCGcCron(void) {
     long long budget = (long long)MVCC_GC_CYCLE_TIME_PERC * 1000000 / server.hz / 100 / 3;
     if (budget < 1) budget = 1;
+    if (server.mm_ops_pending) return;
     mmOpsGcCron(ustime() + budget);
     if (!server.active_replica || !server.multi_master) return;
     if (!isPausedActions(PAUSE_ACTION_REPLICA)) mmOpsFold(ustime() + budget);
@@ -12902,6 +12905,11 @@ static list *mm_sliced_ids;
 static monotime mm_slice_used;
 static unsigned long mm_slice_links = 1;
 
+/* The end of the slice of this iteration for a link that started at start. */
+static monotime mmSliceDeadline(monotime start) {
+    return mm_slice_used < MM_LINK_SLICE_US ? start + (MM_LINK_SLICE_US - mm_slice_used) : start;
+}
+
 /* Return 1 if the input of c is processed in time slices: c is a multi-master peer link or primary link. */
 int replicationMMLinkSlices(client *c) {
     return server.active_replica && server.multi_master && mmClientHeldInLoad(c);
@@ -12915,11 +12923,14 @@ int replicationMMLinkSlices(client *c) {
  * take turns: the first link of an iteration does not take all the time, and the frames of each link come behind fewer
  * newer entries of the other links. A link has no share when the links before it used the slice of the iteration: the
  * batch of each link can apply rewinds for longer than the slice, and the batches of all links in one iteration stopped
- * the events for seconds. A link that stops before its first command (first) goes first in the next iteration. */
+ * the events for seconds. A link that stops before its first command (first) goes first in the next iteration.
+ * Before its first command, a link applies the pending frames of earlier batches (mmOpsFlushPendingUntil()) in the rest of
+ * the slice, and stops if keys with pending frames remain: no newer input of a link applies before them. */
 int replicationMMLinkSliceEnds(client *c, monotime start, int first) {
+    int held = first && server.mm_ops_pending && mmOpsFlushPendingUntil(mmSliceDeadline(start), 0);
     monotime used = getMonotonicUs() - start;
     int share = used < MM_LINK_SLICE_US / mm_slice_links && mm_slice_used < MM_LINK_SLICE_US;
-    if (!mmOpsBatchFull() && (mm_slice_used + used < MM_LINK_SLICE_US || share)) return 0;
+    if (!held && !mmOpsBatchFull() && (mm_slice_used + used < MM_LINK_SLICE_US || share)) return 0;
     if (mm_sliced_ids == NULL) mm_sliced_ids = listCreate();
     void *id = (void *)(uintptr_t)c->id;
     listNode *ln = listSearchKey(mm_sliced_ids, id);
@@ -12934,21 +12945,34 @@ int replicationMMLinkSliceEnds(client *c, monotime start, int first) {
     return 1;
 }
 
-/* The end of the input of a link that started at start (processInputBuffer()), with the frames that waited for the end
- * of its batch: the time counts for the slice of this iteration. */
+/* The end of the input of a link that started at start (processInputBuffer()): the pending frames of its batch apply
+ * in the rest of the slice, one key at a time (mmOpsFlushPendingUntil()), and the time counts for the slice of this
+ * iteration. The keys that remain apply in the next iterations (replicationMMLinkSlicesStart()). */
 void replicationMMLinkSliceDone(monotime start) {
+    if (server.mm_ops_pending && mmOpsFlushPendingUntil(mmSliceDeadline(start), 0)) server.mm_sliced_links = 1;
     mm_slice_used += getMonotonicUs() - start;
 }
 
 /* Start the slice of a new event loop iteration (blockedBeforeSleep(), before the unblocked clients are processed): the
- * links that stopped at the end of the last slice go on with their input. While a link has a rest, the event loop does
- * not sleep (beforeSleep()): else each slice waited for the next event. */
+ * pending frames of earlier batches apply first, at least one key and then to the end of the slice
+ * (mmOpsFlushPendingUntil()), also when their link is gone; then the links that stopped at the end of the last slice go
+ * on with their input. While a link has a rest or keys have pending frames, the event loop does not sleep
+ * (beforeSleep()): else each slice waited for the next event. */
 void replicationMMLinkSlicesStart(void) {
     if ((unsigned long long)mm_slice_used > server.mm_link_iteration_max_us) server.mm_link_iteration_max_us = (unsigned long long)mm_slice_used;
     mm_slice_used = 0;
     mm_slice_links = 1;
-    if (!server.mm_sliced_links) return;
-    server.mm_sliced_links = 0;
+    if (server.mm_ops_pending && !server.loading) {
+        monotime start = getMonotonicUs();
+        mmOpsFlushPendingUntil(start + MM_LINK_SLICE_US, 1);
+        mm_slice_used = getMonotonicUs() - start;
+    }
+    int pending = server.mm_ops_pending;
+    if (!server.mm_sliced_links) {
+        server.mm_sliced_links = pending;
+        return;
+    }
+    server.mm_sliced_links = pending;
     if (mm_sliced_ids && listLength(mm_sliced_ids) > 1) mm_slice_links = listLength(mm_sliced_ids);
     while (mm_sliced_ids && listLength(mm_sliced_ids)) {
         listNode *ln = listFirst(mm_sliced_ids);

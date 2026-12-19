@@ -573,7 +573,8 @@ static void mmeReset(void) {
 
 /* Each serverCron(): compute the terms again if they are not valid, track new epochs, and close the oldest tracked
  * epochs when this node has all frames of their cut (replicationMMEpochCanClose()). During a load or a merge no epoch is
- * valid (mmeRouting()). An epoch that stays open MME_OPEN_MAX seconds goes. */
+ * valid (mmeRouting()). An epoch that stays open MME_OPEN_MAX seconds goes. No epoch closes while frames of an input
+ * batch wait for the next slices (mmOpsFlushPendingUntil()): the cover has them, the data not yet. */
 void mmEpochCron(void) {
     if (!mmeActive()) {
         if (mme.ready || mme.nep || mme.nres) mmeReset();
@@ -584,7 +585,7 @@ void mmEpochCron(void) {
     mmEpochSettle();
     uint64_t now = mmeNow();
     mmeObserve(now);
-    while (mme.nep > 0) {
+    while (mme.nep > 0 && !server.mm_ops_pending) {
         mmeEpoch *e = &mme.ep[0];
         uint64_t lsdb = 0;
         int closable = replicationMMEpochCanClose(mmeBoundary(e), &lsdb);

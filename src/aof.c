@@ -4154,6 +4154,7 @@ int rewriteAppendOnlyFileBackground(void) {
     pid_t childpid;
 
     if (hasActiveSaveOrChild()) return C_ERR;
+    if (server.mm_ops_pending && server.execution_nesting == 0) mmOpsFlushPending();
 
     if (dirCreateIfMissing(server.aof_dirname) == -1) {
         serverLog(LL_WARNING, "Can't open or create append-only dir %s: %s", server.aof_dirname, strerror(errno));
