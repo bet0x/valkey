@@ -1556,8 +1556,10 @@ start_server {overrides {save {}}} {
     # Send the frames of one case to N, for keys with the suffix sfx: an old DEL of a string with a newer value and an
     # older TTL (key d), an old RESTORE with a newer TTL part (key t), a RESTORE without REPLACE of an existing key (key
     # r), an XADD that is older than a newer XDEL of its entry (stream x), an old DEL of a stream with a newer entry
-    # below the last ID (stream y), an old DEL of a stream with a newer XSETID (stream z), and an old RESTORE of a set
-    # over a hash with a newer field (key h). Return the state of these keys on N, R and R2 when the replicas have the frames.
+    # below the last ID (stream y), an old DEL of a stream with a newer XSETID (stream z), an old RESTORE of a set
+    # over a hash with a newer field (key h), and an old SADD over a hash with a TTL and a newer field (key l: the lost
+    # type conflict keeps the TTL with the rules, and removes it without them). Return the state of these keys on N, R
+    # and R2 when the replicas have the frames.
     proc mmr_case {N R R2 sfx} {
         set p [valkey_client -2]
         $p select 9
@@ -1571,7 +1573,8 @@ start_server {overrides {save {}}} {
                         {1000 XADD x 1-1 f a} {2000 XDEL x 9-1} {1500 XADD x 9-1 f b} \
                         {1000 XADD y 10-1 f a} {3000 XADD y 5-1 f b} {2000 DEL y} \
                         {1000 XADD z 10-1 f a} {3000 XSETID z 20-0} {2000 DEL z} \
-                        {1000 HSET h f a} {3000 HSET h g b} [list 2000 RESTORE h 0 $::mmr_sdump REPLACE]] {
+                        {1000 HSET h f a} {3000 HSET h g b} [list 2000 RESTORE h 0 $::mmr_sdump REPLACE] \
+                        {1000 HSET l f a} [list 1500 PEXPIREAT l $::mmr_far] {3000 HSET l g b} {2000 SADD l m}] {
             catch {$p rreplay $origin 9 [incr rid] [expr {$ts + [lindex $f 0]}] [lindex $f 1] mmr:[lindex $f 2]:$sfx {*}[lrange $f 3 end]}
         }
         $p close
@@ -1586,20 +1589,21 @@ start_server {overrides {save {}}} {
             lappend out [list [$n get mmr:d:$sfx] [$n pexpiretime mmr:d:$sfx] [$n get mmr:t:$sfx] [$n pexpiretime mmr:t:$sfx] [$n get mmr:r:$sfx] \
                              [dict get [$n xinfo stream mmr:x:$sfx] last-generated-id] [dict get [$n xinfo stream mmr:y:$sfx] last-generated-id] \
                              [expr {[$n exists mmr:z:$sfx] ? [dict get [$n xinfo stream mmr:z:$sfx] last-generated-id] : {none}}] \
-                             [$n type mmr:h:$sfx] [expr {[$n type mmr:h:$sfx] eq {hash} ? [lsort [$n hkeys mmr:h:$sfx]] : [$n smembers mmr:h:$sfx]}]]
+                             [$n type mmr:h:$sfx] [expr {[$n type mmr:h:$sfx] eq {hash} ? [lsort [$n hkeys mmr:h:$sfx]] : [$n smembers mmr:h:$sfx]}] \
+                             [$n hkeys mmr:l:$sfx] [$n pexpiretime mmr:l:$sfx]]
         }
         return $out
     }
 
     test {A plain replica of a multi-master node applies the frames with the multi-master rules} {
         assert_equal {1 1 1} [list [status $N mm_rules] [status $R mm_rules] [status $R2 mm_rules]]
-        set mm [list c -1 c $::mmr_far hello 9-1 5-1 20-0 hash g]
+        set mm [list c -1 c $::mmr_far hello 9-1 5-1 20-0 hash g g $::mmr_far]
         assert_equal [list $mm $mm $mm] [mmr_case $N $R $R2 a]
     }
 
     test {A plain replica follows the mode of its primary: multi-master off, then on again} {
-        set old [list c $::mmr_far c -1 base 1-1 10-1 none hash {f g}]
-        set mm [list c -1 c $::mmr_far hello 9-1 5-1 20-0 hash g]
+        set old [list c $::mmr_far c -1 base 1-1 10-1 none hash {f g} g -1]
+        set mm [list c -1 c $::mmr_far hello 9-1 5-1 20-0 hash g g $::mmr_far]
         $N config set multi-master no
         wait_for_condition 100 50 {
             [status $R mm_rules] == 0 && [status $R2 mm_rules] == 0
@@ -1617,8 +1621,8 @@ start_server {overrides {save {}}} {
     }
 
     test {An active replica without multi-master applies the frames of a multi-master primary as before, and a node that is not a replica has no rules of a primary} {
-        set old [list c $::mmr_far c -1 base 1-1 10-1 none hash {f g}]
-        set mm [list c -1 c $::mmr_far hello 9-1 5-1 20-0 hash g]
+        set old [list c $::mmr_far c -1 base 1-1 10-1 none hash {f g} g -1]
+        set mm [list c -1 c $::mmr_far hello 9-1 5-1 20-0 hash g g $::mmr_far]
         $R2 config set active-replica yes
         assert_equal 0 [status $R2 mm_rules]
         assert_equal [list $mm $mm $old] [mmr_case $N $R $R2 d]

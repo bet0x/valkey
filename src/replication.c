@@ -16973,7 +16973,8 @@ static void mvccApplyKeyTTLRegister(struct serverCommand *cmd, robj **argv, int 
  * - the write is newer than the value of the key: remove the key (a DEL to the AOF), and apply the write to a new key;
  *   the element entry keeps the TTL clock and the TTL (T-82), because a write that needs a type does not write the TTL
  * - the write is older: it is lost, but it is an old DEL with its clock for the key (mvccApplyOldKeyDelete()),
- *   so the order of the frames does not change the result
+ *   so the order of the frames does not change the result; the TTL part of the old DEL is the TTL part of the write
+ *   with the multi-master rules, else no TTL (an active replica without multi-master)
  * A key that a write made empty keeps the type of that write in its element entry, so an older write of another type is lost too.
  * A key that is expired at the time of the write is a missing key, as for the payload.
  * Return 1 if the write is lost because of a conflict, else 0. */
@@ -17002,7 +17003,8 @@ static int mvccResolveTypeConflicts(struct serverCommand *cmd, robj **argv, int 
             mvccClockSet(&te->reset, te->value.ts, te->value.tie_break);
             te->type = -1;
         } else {
-            mvccApplyLostTypeConflict(dbid, argv[pos], ts, tie_break, mvccWriteTTL(cmd, argv, argc, result.keys[i].flags, ts));
+            long long ttl = replicationMMRules() ? mvccWriteTTL(cmd, argv, argc, result.keys[i].flags, ts) : -1;
+            mvccApplyLostTypeConflict(dbid, argv[pos], ts, tie_break, ttl);
             lost = 1;
         }
     }
