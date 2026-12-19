@@ -32,7 +32,7 @@ Implemented behavior in this branch includes:
 8. Runtime observability and replay counters in `INFO multimaster`.
 
 Standalone mode, and multi-master between two or more clusters (section 10). Phase 1 of cluster mode only: see the
-limits in section 10.
+limits in section 10. Section 11 compares the topologies and gives their status.
 
 ## 2) Build is required
 
@@ -588,3 +588,66 @@ Rules and limits:
    them, so the state is `match` again without new writes. While a frame of an origin waits for a map of a peer cluster
    (`waiting=` on the `mm_origin_N` line of the origin, sent with `REPLCONF mm-waiting`), the links that have a newer
    frame of that origin stay `unknown`, not `diverged`.
+
+## 11) Topologies and combinations
+
+Three terms:
+- Cluster (Valkey cluster mode, without multi-master): the data is in 16384 slots. Each slot has one primary. A key has
+  one writable node, and the replicas of that primary are read-only. A cluster adds capacity, not write sites.
+- Multi-master (`active-replica yes` and `multi-master yes`): two or more nodes accept writes for the same keys. Each
+  write goes to the other nodes in `RREPLAY` frames, and LWW resolves the conflicts for each key and each element.
+  Replication is asynchronous, and the nodes converge. Each node has all the data (outside cluster mode).
+- Active-active: the name of the pattern where two or more sites accept writes at the same time. Multi-master gives
+  this pattern. `active-replica yes` with `multi-master no` is the older mode: a node that accepts writes and
+  replicates from its upstreams, without the multi-master rules of this guide (element clocks, tombstones, merge of a
+  full sync with LWW, convergence check). Do not use it for new setups.
+
+Examples:
+
+```
+Cluster without multi-master: one writable owner for each slot
+  [P1: slots 0-5460]   [P2: slots 5461-10922]   [P3: slots 10923-16383]
+        |                     |                       |
+     replica               replica                 replica      (read-only)
+
+Multi-master, standalone: a full mesh, all nodes accept writes
+        A <---> B
+         ^     ^
+          \   /
+           v v
+            C
+  On each node: REPLICAOF ADD to each other node (sections 5 and 6).
+
+Multi-master with plain read replicas
+        A <---> B <---> C <---> A
+        |
+     replica of A  (read-only, gets the data, the expire deletes and the function libraries of A)
+
+Multi-master between clusters (section 10), one cluster in each region
+  Region 1: cluster [P1 P2 P3]  <--->  Region 2: cluster [Q1 Q2]
+  P1 sends a write of key k to the primary Q that owns the slot of k.
+  The replicas in each cluster are plain replicas of their primary.
+```
+
+| Combination | Config | Status | Use |
+|---|---|---|---|
+| Plain Valkey | `active-replica no`, `multi-master no` | Same as upstream Valkey | One primary and its replicas |
+| Multi-master, standalone | `active-replica yes`, `multi-master yes`, `REPLICAOF ADD` to each peer | Most tested | Two or more sites or zones that write the same data |
+| Multi-master with plain read replicas | The row above, plus read-only replicas of a multi-master node | Supported (note 7 of section 9) | More reads on a multi-master node |
+| Multi-master between clusters | `cluster-enabled yes`, `active-replica yes`, `multi-master yes`, `multi-master-peers` | Phase 1 (section 10) | Two or more clusters with the same data, for example one for each region |
+| Clusters with different layouts | The row above | Supported (rule 2 of section 10) | Clusters with a different number of primaries or slot layout |
+| A standalone multi-master node with a cluster | Not available | Not implemented (T-119) | |
+| A chain of clusters (A with B, B with C, no A with C) | Not available | Not implemented (T-120): each cluster must list all other clusters | |
+| Cluster replicas that accept writes | Not available | Not implemented (T-121) | |
+| `active-replica yes`, `multi-master no` | Older active replica mode | Kept for compatibility, without the multi-master rules | Not for new setups |
+
+Rules for each multi-master topology:
+1. Each node has a different `multi-master-origin-id`, and the ID of a node does not change for the life of the node.
+   Set it in the config of each node (`openssl rand -hex 20` makes one). Without it a node uses the ID of its RDB file
+   or of its AOF base, or a new random ID if it has neither: then a restart gives a new ID.
+2. Keep the clocks of all nodes in sync (NTP). LWW uses the wall clock (`mm-max-clock-skew`, note 4 of section 9).
+3. `SWAPDB` is refused (note 5 of section 9).
+4. The consumer groups of a stream stay on the node and its plain replicas (note 11 of section 9).
+5. In cluster mode, move slots only with atomic slot migration, and connect each cluster to all other clusters
+   (rules 3 and 4 of section 10).
+
