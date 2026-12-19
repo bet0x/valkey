@@ -1418,6 +1418,21 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
             assert_equal {g b} [$X hgetall q:ort:p$name:0]
         }
     }
+
+    # The TTL part of a write that loses a type conflict can expire before a newer write of the key (PXAT 2 expires at
+    # the clock 2999). In clock order the key expired before that write: the expire is an old delete at its clock, so the
+    # element writes before it go, the newer ones stay, and the TTL goes.
+    test {MM lost type conflict: a TTL part that expires before a newer write is an old delete} {
+        set spay [mmq_payload $X re {{SADD KEY b}}]
+        foreach {name frames} [list \
+            set {{200 SET KEY v PXAT 2} {1500 HSET KEY h c} {4000 HSET KEY g b}} \
+            restore [list [list 200 RESTORE KEY 2 $spay REPLACE ABSTTL] {1500 HSET KEY h c} {4000 HSET KEY g b}]] {
+            mmq_converge $X $Y q:lte:$name {{50 HSET KEY f a}} $frames
+            assert_equal [list {g b} -1] [list [$X hgetall q:lte:$name:0] [$X pexpiretime q:lte:$name:0]]
+        }
+        mmq_converge $X $Y q:lte:x {{50 XADD KEY 5-1 f a}} {{200 SET KEY v PXAT 2} {1500 XADD KEY 6-1 f c} {4000 XADD KEY 7-1 f b}}
+        assert_equal [list {{7-1 {f b}}} -1] [list [$X xrange q:lte:x:0 - +] [$X pexpiretime q:lte:x:0]]
+    }
 }
 }
 
