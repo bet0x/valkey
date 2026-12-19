@@ -821,3 +821,74 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
     }
 }
 }
+
+# A merge with changes is not in the AOF until the AOF rewrite after it. Cluster A: R0 (AOF with replication offsets)
+# and its replica R1. Cluster B: R2 and its replica R3.
+mm_start_two_clusters 1 1 1 1 {tags {"repl external:skip cluster"}} {
+    test "MM cluster: a restart from the AOF before the rewrite of a merge does not let the replica continue" {
+        R 1 CONFIG SET cluster-replica-no-failover yes
+        R 1 READONLY
+        R 0 CONFIG SET appendonly yes
+        wait_for_condition 100 100 {
+            [s 0 aof_rewrite_in_progress] == 0 && [s 0 aof_rewrite_scheduled] == 0 && [s 0 aof_enabled] == 1
+        } else {
+            fail "the AOF of R0 is not on"
+        }
+        R 0 CONFIG SET aof-replication-offset yes
+        R 0 CONFIG SET appendfsync always
+        R 0 SET a:0 va0
+        R 0 CONFIG SET rdb-key-save-delay 1000000
+        for {set i 1} {$i <= 3} {incr i} {
+            R 0 BGREWRITEAOF
+            wait_for_condition 100 50 {
+                [s 0 aof_rewrite_in_progress] == 1
+            } else {
+                fail "no AOF rewrite"
+            }
+            exec kill -9 [get_child_pid 0]
+            wait_for_condition 100 50 {
+                [s 0 aof_rewrite_in_progress] == 0
+            } else {
+                fail "the AOF rewrite did not stop"
+            }
+        }
+        R 0 CONFIG SET rdb-key-save-delay 0
+        for {set i 0} {$i < 50} {incr i} {
+            R 2 SET "b:$i" "vb$i"
+        }
+        set merges [s 0 mm_cluster_merges]
+        mm_two_clusters_connect 1 1 1 1
+        wait_for_condition 200 50 {
+            [s 0 mm_cluster_merges] > $merges && [R 0 GET b:49] eq "vb49"
+        } else {
+            fail "no merge on R0"
+        }
+        wait_for_condition 200 50 {
+            [s -1 master_link_status] eq {up} && [R 1 GET b:49] eq "vb49"
+        } else {
+            fail "R1 does not have the merged keys"
+        }
+        assert_equal 0 [s 0 aof_rewrite_in_progress]
+        R 0 SET a:1 va1
+        wait_for_condition 100 50 {
+            [R 1 GET a:1] eq "va1" && [s 0 master_repl_offset] == [s -1 master_repl_offset]
+        } else {
+            fail "R1 did not get the write after the merge"
+        }
+        R 0 CONFIG REWRITE
+        exec kill -9 [srv -3 pid]
+        exec kill -9 [srv -2 pid]
+        exec kill -9 [srv 0 pid]
+        restart_server 0 true false
+        wait_for_condition 200 100 {
+            [s -1 master_link_status] eq {up}
+        } else {
+            fail "R1 did not sync with R0 after the restart"
+        }
+        assert_equal 0 [s 0 sync_partial_ok]
+        assert_equal [R 0 DBSIZE] [R 1 DBSIZE]
+        assert_equal {} [R 1 GET b:49]
+        restart_server -2 true false
+        restart_server -3 true false
+    }
+} 0

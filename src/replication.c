@@ -18515,6 +18515,8 @@ static int replicaIsNode(client *replica, const char *host, int port) {
  * - give this node a new replication ID, so a replica cannot continue the old history with PSYNC
  * - disconnect the replicas, so they do a full sync and get the merged data. The primary that sent the data
  *   is not disconnected: it has all the values that the merge took from it.
+ * - stop the replication offsets in the AOF until the next AOF rewrite: the AOF does not have the merged data, so a
+ *   restart from it must not let the replicas continue with PSYNC
  * A merge only takes newer values (LWW), so the syncs stop when all nodes have the same data. */
 static void replicationMMAfterMerge(void) {
     server.mm_merge_changes_last = mm_merge_changes;
@@ -18524,6 +18526,7 @@ static void replicationMMAfterMerge(void) {
     }
     changeReplicationId();
     clearReplicationId2();
+    aofMarkReplOffsetDiverged();
     if (!server.cluster_enabled) server.mm_own_replid = 1;
     server.mm_merge_replid_changes++;
     unsigned long disconnected = 0;
