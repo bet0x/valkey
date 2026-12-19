@@ -783,7 +783,7 @@ static void mmoInsertAt(mmoKey *k, size_t pos, mmoEntry *en) {
     mmo.entries++;
     mmoAccountAdd(k, en);
     mmoElemLink(k, en);
-    if (server.mm_ops_key_max_entries > 0 && k->n > (size_t)server.mm_ops_key_max_entries && !k->long_log) {
+    if (server.mm_ops_key_max_entries > 0 && k->n > (size_t)server.mm_ops_key_max_entries && !k->long_log && en->kind == MMO_STRING && k->elems == NULL) {
         if (mmo.long_logs == NULL) {
             mmo.long_logs = listCreate();
             listSetFreeMethod(mmo.long_logs, sdsfreeVoid);
@@ -3900,8 +3900,9 @@ static void mmoFoldOlder(mmoKey *k, size_t pos) {
     decrRefCount(key);
 }
 
-/* The logs of keys above multi-master-ops-key-max-entries: fold the older entries of each, so it keeps half of the limit.
- * A late write undoes and applies again the newer entries of its key, so the limit bounds the cost of one late write. */
+/* The logs of string keys above multi-master-ops-key-max-entries: fold the older entries of each, so it keeps half of the
+ * limit. A late write undoes and applies again the newer entries of its key, so the limit bounds the cost of one late
+ * write. The log of a collection is not folded: a late write of an element undoes only the entries of that element. */
 static void mmoFoldLongLogs(long long deadline) {
     long long max = server.mm_ops_key_max_entries;
     while (mmo.long_logs && listLength(mmo.long_logs)) {
