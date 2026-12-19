@@ -12612,9 +12612,11 @@ static long long mmFlowNow(void) {
 
 /* Update the state of a link: its size and size mark (0: no mark), its apply lag in ms (mark multi-master-flow-max-lag,
  * 0: no mark), and its count of units with ACK. A link goes above at a mark and comes back below half of each mark.
- * Return 1 if the link holds the writes, 2 if it stops to hold them now, else 0: the link got no ACK in
- * MM_FLOW_STALL_MS while it had units to send or without ACK. A link to a peer that loads its data (loading) does not
- * hold the writes: above a mark it goes to state 2 at once, as a link that does not catch up, but it is not a stall. */
+ * Return 1 if the link holds the writes, 2 if it stops to hold them now, 3 if it holds them again now, else 0.
+ * A link stops to hold when it got no ACK in MM_FLOW_STALL_MS while it had units to send or without ACK. A link to a
+ * peer that loads its data (loading) does not hold the writes: above a mark it goes to state 2 at once, as a link that
+ * does not catch up, but it is not a stall. A link in state 2 holds again when its peer sends an ACK after it and does
+ * not load: else the writes go on at full speed while the peer catches up, and the link grows to its limit. */
 static int mmFlowSourceLags(mmFlowSource *f, size_t size, size_t high, long long lag_ms, long long done, long long now, int loading) {
     long long tmark = server.mm_flow_max_lag;
     if (done != f->done || (size == 0 && lag_ms == 0)) {
@@ -12637,12 +12639,19 @@ static int mmFlowSourceLags(mmFlowSource *f, size_t size, size_t high, long long
     }
     if (f->state == 1 && loading) {
         f->state = 2;
+        f->ignored_at = now;
         return 0;
     }
     if (f->state == 1 && now - f->progress > MM_FLOW_STALL_MS) {
         f->state = 2;
+        f->ignored_at = now;
         server.mm_flow_stalls++;
         return 2;
+    }
+    if (f->state == 2 && !loading && f->progress > f->ignored_at) {
+        f->state = 1;
+        server.mm_flow_resumes++;
+        return 3;
     }
     return f->state == 1;
 }
@@ -12710,14 +12719,64 @@ static void mmFlowSourceIdle(mmFlowSource *f) {
     f->lag_ms = 0;
 }
 
-/* Note the result r of mmFlowSourceLags() for the link name. Return 1 if the link holds the writes. */
+/* Note the result r of mmFlowSourceLags() or mmFlowGuard() (4) for the link name. Return 1 if the link holds the
+ * writes. */
 static int mmFlowNote(int r, int lag, const char *kind, const char *name, size_t value, mmFlowSource *f) {
     if (r == 2) serverLog(LL_WARNING, "MM flow control: the link to %s %s does not catch up (size %zu, apply lag %lld ms). Client writes do not wait for it.", kind, name, value, f->lag_ms);
-    if (r == 1 && !lag) {
+    if (r == 3) serverLog(LL_NOTICE, "MM flow control: the link to %s %s catches up again (size %zu). Client writes wait for it.", kind, name, value);
+    if (r == 4) serverLog(LL_WARNING, "MM flow control: the link to %s %s is near the limit that closes it (size %zu). Client writes wait for it while the peer is alive.", kind, name, value);
+    if (r == 2 || r == 0) return 0;
+    if (!lag) {
         snprintf(server.mm_flow_reason, sizeof(server.mm_flow_reason), "%s %s", kind, name);
-        server.mm_flow_reason_time = f->by_time;
+        server.mm_flow_reason_time = r < 4 && f->by_time;
     }
-    return r == 1;
+    return 1;
+}
+
+static int mmFlowPeerLoads(const char *id, long long now);
+
+/* 1 if the peer with origin ID id is alive in the stall time: it sent a load notice, an ACK on the replication stream
+ * of this node (ack_time, 0: not a replica) or a frame or heartbeat on its forward link to this node. */
+static int mmFlowPeerAlive(sds id, long long now, time_t ack_time) {
+    if (id == NULL) return 0;
+    if (mmFlowPeerLoads(id, now)) return 1;
+    if (ack_time && server.unixtime - ack_time <= MM_FLOW_STALL_MS / 1000) return 1;
+    mmOriginProgress *p = mmOriginProgressLookup(id, 0);
+    return p && p->direct && server.unixtime - p->updated <= MM_FLOW_STALL_MS / 1000;
+}
+
+/* 1 if the replica r syncs (not online) and sent data in repl-timeout. Before the RDB arrives, a replica sends nothing
+ * after PSYNC, so the time of the stall check (mmFlowPeerAlive()) is too short for it. */
+static int mmFlowReplicaSyncs(client *r) {
+    if (r->repl_data->repl_state == REPLICA_STATE_ONLINE) return 0;
+    time_t last = r->last_interaction > r->repl_data->repl_ack_time ? r->last_interaction : r->repl_data->repl_ack_time;
+    return server.unixtime - last <= server.repl_timeout;
+}
+
+/* The guard of a link near the limit that closes it (limit, 0: none): from 3/4 of the limit to half of it, the link
+ * holds the writes while its peer is alive (mmFlowPeerAlive(), mmFlowReplicaSyncs()), also when the peer loads its data, does not send ACKs, or
+ * is a replica that syncs. Without it, the stream to a peer in a long full sync with merge grows to the limit, the link
+ * closes, and the peer needs a new full sync that takes longer: a loop of full syncs. A peer that stops (no sign of life)
+ * does not hold the writes. Return 4 if the guard starts now, 1 if it holds, else 0. */
+static int mmFlowGuard(mmFlowSource *f, size_t size, size_t limit, int alive) {
+    if (limit == 0 || size < limit / 2 || !alive) {
+        f->guard = 0;
+        return 0;
+    }
+    if (f->guard) return 1;
+    if (size < limit / 4 * 3) return 0;
+    f->guard = 1;
+    server.mm_flow_guards++;
+    return 4;
+}
+
+/* The limit that closes the link of a replica (client-output-buffer-limit: the soft limit if set, else the hard limit,
+ * each at least repl-backlog-size), in bytes, 0: none. */
+static size_t mmFlowReplicaLimit(void) {
+    clientBufferLimitsConfig *l = &server.client_obuf_limits[CLIENT_TYPE_REPLICA];
+    unsigned long long limit = l->soft_limit_bytes ? l->soft_limit_bytes : l->hard_limit_bytes;
+    if (limit && (long long)limit < server.repl_backlog_size) limit = (unsigned long long)server.repl_backlog_size;
+    return (size_t)limit;
 }
 
 /* Return 1 if the replica is a multi-master peer: its forward link to this node sent frames or a heartbeat. */
@@ -12821,11 +12880,10 @@ static long long mmFlowPeerLag(const char *id, long long lag) {
     return lag;
 }
 
-static int mmFlowPeerLoads(const char *id, long long now);
-
-/* Return 1 if a link of this node to a peer lags (mmFlowSourceLags()). With refresh, also find again which replicas
- * are peers and note the stream offset. First the apply lag of each link is set, then each link is checked with the
- * apply lag of its peer (mmFlowPeerLag()). A peer replica has an apply lag only if mmFlowReplicaTimed(). */
+/* Return 1 if a link of this node to a peer lags (mmFlowSourceLags()) or is near the limit that closes it
+ * (mmFlowGuard()). With refresh, also find again which replicas are peers and note the stream offset. First the apply
+ * lag of each link is set, then each link is checked with the apply lag of its peer (mmFlowPeerLag()). A peer replica
+ * has an apply lag only if mmFlowReplicaTimed(). The guard also checks a peer replica that is not online (a sync). */
 static int mmFlowLocalLag(long long now, int refresh) {
     int lag = 0;
     long long max_lag = 0;
@@ -12833,6 +12891,7 @@ static int mmFlowLocalLag(long long now, int refresh) {
     listIter li;
     listNode *ln;
     size_t rhigh = mmFlowReplicaHigh();
+    size_t rlimit = mmFlowReplicaLimit();
     size_t fhigh = server.rreplay_pending_max_entries > 0 ? (size_t)(server.rreplay_pending_max_entries / 2) : 0;
     if (refresh) mmFlowSampleOffset(now);
     listRewind(server.replicas, &li);
@@ -12840,6 +12899,14 @@ static int mmFlowLocalLag(long long now, int refresh) {
         client *r = listNodeValue(ln);
         if (r->repl_data == NULL) continue;
         if (refresh) r->repl_data->mm_flow.peer = mmFlowReplicaIsPeer(r);
+        if (r->repl_data->mm_flow.peer) {
+            size_t used = getClientOutputBufferMemoryUsage(r);
+            int alive = mmFlowPeerAlive(r->repl_data->replica_uuid, now, r->repl_data->repl_ack_time) || mmFlowReplicaSyncs(r);
+            int res = mmFlowGuard(&r->repl_data->mm_flow, used, rlimit, alive);
+            if (res) lag |= mmFlowNote(res, lag, "replica", replicationGetReplicaName(r), used, &r->repl_data->mm_flow);
+        } else {
+            r->repl_data->mm_flow.guard = 0;
+        }
         if (r->repl_data->repl_state != REPLICA_STATE_ONLINE || !r->repl_data->mm_flow.peer) {
             mmFlowSourceIdle(&r->repl_data->mm_flow);
             continue;
@@ -12855,6 +12922,7 @@ static int mmFlowLocalLag(long long now, int refresh) {
             valkeyUpstreamRuntime *rt = listNodeValue(ln);
             if (!upstreamRuntimeLinkIsUp(rt) || rt->replay_pending_frames == NULL) {
                 mmFlowSourceIdle(&rt->mm_flow);
+                rt->mm_flow.guard = 0;
                 continue;
             }
             listNode *first = listFirst(rt->replay_pending_frames);
@@ -12883,9 +12951,12 @@ static int mmFlowLocalLag(long long now, int refresh) {
             long long plag = mmFlowPeerLag(rt->peer_origin_id, rt->mm_flow.lag_ms);
             if (plag > max_lag) max_lag = plag;
             int res = mmFlowSourceLags(&rt->mm_flow, value, fhigh, plag, (long long)rt->replay_ack_frames, now, rt->mm_flow.load_until > now);
-            if (res) {
+            int alive = rt->mm_flow.load_until > now || mmFlowPeerAlive(rt->peer_origin_id, now, 0);
+            int guard = mmFlowGuard(&rt->mm_flow, value, server.rreplay_pending_max_entries > 0 ? (size_t)server.rreplay_pending_max_entries : 0, alive);
+            if (res || guard) {
                 snprintf(name, sizeof(name), "%s:%d", rt->host ? rt->host : "?", rt->port);
-                lag |= mmFlowNote(res, lag, "upstream", name, value, &rt->mm_flow);
+                if (res) lag |= mmFlowNote(res, lag, "upstream", name, value, &rt->mm_flow);
+                if (guard) lag |= mmFlowNote(guard, lag, "upstream", name, value, &rt->mm_flow);
             }
         }
     }

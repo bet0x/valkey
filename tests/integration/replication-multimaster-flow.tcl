@@ -985,3 +985,131 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
     mm_net_stop [list $proxy]
 }
 }
+
+# A link that did not catch up holds again when its peer applies again, and a link near the limit that closes it holds
+# the writes while its peer is alive: in a stall, in a load, and in a full sync with merge.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    set A [srv -1 client]
+    set B [srv 0 client]
+    set A_host [srv -1 host]
+    set A_port [srv -1 port]
+    set B_host [srv 0 host]
+    set B_port [srv 0 port]
+    foreach n [list $A $B] { $n select 9 }
+    $A replicaof add $B_host $B_port
+    wait_for_condition 300 100 {[mmf_info $A active_upstream_runtime_links] == 1 && [status $A master_link_status] eq {up}} else {
+        fail "the link did not connect"
+    }
+    $A set g:ready 1
+    wait_for_condition 100 100 {[$B get g:ready] eq {1}} else {fail "no replication"}
+
+    # B stops for 2.5 s: the forward link of A stops to hold after 2 s. Then B applies the 70 frames (1 KB each, so B
+    # reads them in several input batches) slowly: its ACKs come again, so the link holds the writes again until B
+    # catches up.
+    test {MM flow: a link that did not catch up holds the writes again when its peer applies again} {
+        $A config set multi-master-flow-max-lag 0
+        $A config set rreplay-pending-max-entries 100
+        $B config set multi-master-apply-delay 30000
+        set resumes [mmf_info $A mm_flow_resumes]
+        set stalls [mmf_info $A mm_flow_stalls]
+        set sleeper [mmf_sleep 0 2.5]
+        after 100
+        assert_equal OK [mmf_read_all [mmf_writes -1 70 [list set g:r:@ [string repeat r 1000]]] 70]
+        assert_morethan [mmf_info $A mm_flow_stalls] $stalls
+        wait_for_condition 100 20 {[mmf_info $A mm_flow_resumes] > $resumes && [mmf_info $A mm_flow_holding] == 1} else {
+            fail "the link does not hold again: [mmf_info $A mm_flow_resumes] [mmf_info $A mm_flow_holding]"
+        }
+        $sleeper read
+        $sleeper close
+        $B config set multi-master-apply-delay 0
+        wait_for_condition 200 50 {[mmf_info $A mm_flow_holding] == 0 && [$B exists g:r:69] == 1} else {fail "no catch up"}
+        assert_equal 0 [s 0 upstream_runtime_replay_pending_dropped]
+        assert_equal 0 [mmf_info $A upstream_runtime_replay_pending_dropped]
+        $A config set multi-master-flow-max-lag 500
+        $A config set rreplay-pending-max-entries 50000
+    }
+
+    # B loads its data for about 3 s. Without the guard the forward link of A does not hold for a peer that loads, the
+    # frames pass rreplay-pending-max-entries and A drops them (B then needs a full sync).
+    test {MM flow: a forward link near rreplay-pending-max-entries holds the writes while its peer loads its data} {
+        $B debug populate 3000 g:pre 10
+        $A config set rreplay-pending-max-entries 40
+        set guards [mmf_info $A mm_flow_guards]
+        $B config set key-load-delay 1000
+        $B config set loading-process-events-interval-bytes 1024
+        set rd [valkey_deferring_client 0]
+        $rd debug reload
+        wait_for_condition 100 10 {[s 0 loading] == 1} else {fail "B does not load"}
+        set wa [mmf_writes -1 100 {incr g:l}]
+        wait_for_condition 100 20 {[mmf_info $A mm_flow_guards] > $guards} else {fail "the link does not hold near its limit"}
+        assert_equal 1 [s 0 loading]
+        assert_equal OK [$rd read]
+        $rd close
+        assert_equal 100 [mmf_read_all $wa 100]
+        $B config set key-load-delay 0
+        $B config set loading-process-events-interval-bytes 2097152
+        wait_for_condition 200 50 {[$B get g:l] == 100} else {fail "B did not apply the writes"}
+        assert_equal 0 [mmf_info $A upstream_runtime_replay_pending_dropped]
+        assert_equal 0 [mmf_info $A upstream_runtime_replay_fullsync_requests]
+        $A config set rreplay-pending-max-entries 50000
+        verify_log_message -1 "*near the limit that closes it*" 0
+    }
+
+    # B does a full sync with merge from A that loads for about 3 s, while A writes 10 MB. The limit of the replica
+    # link on A is 4 MB: without the guard A closes the link of B, and B needs a new full sync.
+    test {MM flow: the stream to a peer replica in a full sync with merge holds the writes near the output buffer limit} {
+        $A replicaof remove $B_host $B_port
+        $B replicaof add $A_host $A_port
+        wait_for_condition 300 100 {[mmf_info $B active_upstream_runtime_links] == 1 && [status $B master_link_status] eq {up}} else {
+            fail "the link did not connect"
+        }
+        $A debug populate 3000 g:apre 10
+        $B incr g:f
+        wait_for_condition 100 100 {[$A get g:f] eq {1}} else {fail "no replication"}
+        $A config set repl-backlog-size 1mb
+        $A config set client-output-buffer-limit "replica 4mb 0 0"
+        $A config set multi-master-flow-max-lag 0
+        set guards [mmf_info $A mm_flow_guards]
+        set full [s -1 sync_full]
+        $B replicaof remove $A_host $A_port
+        $B config set key-load-delay 1000
+        $B config set loading-process-events-interval-bytes 1024
+        $B replicaof add $A_host $A_port
+        wait_for_condition 200 10 {[s 0 loading] == 1} else {fail "B does not load"}
+        set val [string repeat v 100000]
+        set wa [mmf_writes -1 100 [list set g:big:@ $val]]
+        wait_for_condition 100 50 {[mmf_info $A mm_flow_guards] > $guards} else {fail "the stream does not hold near the limit"}
+        assert_equal OK [mmf_read_all $wa 100]
+        $B config set key-load-delay 0
+        $B config set loading-process-events-interval-bytes 2097152
+        wait_for_condition 300 100 {[status $B master_link_status] eq {up} && [$B exists g:big:99] == 1} else {fail "B did not catch up"}
+        assert_equal 0 [count_log_message -1 "output buffer limits"]
+        assert_equal [expr {$full + 1}] [s -1 sync_full]
+    }
+
+    # Now the RDB of the full sync takes about 3 s to make on A (rdb-key-save-delay): B is not online yet, and its
+    # heartbeats show that it is alive.
+    test {MM flow: the stream to a peer replica that waits for the RDB of a full sync holds the writes near the output buffer limit} {
+        set guards [mmf_info $A mm_flow_guards]
+        set full [s -1 sync_full]
+        set closed [count_log_message -1 "output buffer limits"]
+        $B replicaof remove $A_host $A_port
+        $A config set rdb-key-save-delay 1000
+        $B replicaof add $A_host $A_port
+        wait_for_condition 200 10 {[s -1 rdb_bgsave_in_progress] == 1} else {fail "A does not make the RDB"}
+        set val [string repeat w 100000]
+        set wa [mmf_writes -1 100 [list set g:rdb:@ $val]]
+        wait_for_condition 100 50 {[mmf_info $A mm_flow_guards] > $guards} else {fail "the stream does not hold near the limit"}
+        assert_equal 1 [s -1 rdb_bgsave_in_progress]
+        assert_equal OK [mmf_read_all $wa 100]
+        $A config set rdb-key-save-delay 0
+        wait_for_condition 300 100 {[status $B master_link_status] eq {up} && [$B exists g:rdb:99] == 1} else {fail "B did not catch up"}
+        assert_equal $closed [count_log_message -1 "output buffer limits"]
+        assert_equal [expr {$full + 1}] [s -1 sync_full]
+        $A config set client-output-buffer-limit "replica 256mb 64mb 60"
+        $A config set multi-master-flow-max-lag 500
+    }
+}
+}
+

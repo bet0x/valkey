@@ -1385,6 +1385,8 @@ typedef struct mmFlowSource {
     long long busy_done;  /* Units with ACK in that time. */
     double rate;          /* Units that the peer applies in each ms, 0 if not known. */
     long long load_until; /* A forward link: time (ms) to which its upstream loads its data (a load notice), 0: no load. */
+    long long ignored_at; /* Time (ms) at which the link went to state 2. */
+    int guard;            /* 1 while the link is near the limit that closes it, and holds the writes (mmFlowGuard()). */
 } mmFlowSource;
 
 typedef struct ClientReplicationData {
@@ -2590,6 +2592,8 @@ struct valkeyServer {
     long long mm_flow_link_lag_ms;                               /* The highest apply lag (ms) of a link to a peer at the last check. */
     unsigned long long mm_flow_time_lags;                        /* Links that went above the apply lag mark. */
     unsigned long long mm_flow_size_lags;                        /* Links that went above the size mark (frames or bytes). */
+    unsigned long long mm_flow_resumes;                          /* Links that hold the writes again after they did not catch up. */
+    unsigned long long mm_flow_guards;                           /* Links that held the writes near the limit that closes them. */
     int mm_ops_tracking;                                         /* Keys have logs of partial writes (mm_ops.c). */
     char *mm_owned_keys;                                         /* multi-master-owned-keys: glob patterns of owned keys. */
     char *mm_key_owner;                                          /* multi-master-key-owner: "self" or "<host>:<port>". */
