@@ -333,3 +333,70 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 }
 }
 
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    set nodeA [srv -2 client]
+    set nodeB [srv -1 client]
+    set nodeC [srv 0 client]
+    set nodes [list $nodeA $nodeB $nodeC]
+    set addrs [list [srv -2 host] [srv -2 port] [srv -1 host] [srv -1 port] [srv 0 host] [srv 0 port]]
+    foreach {i j} {0 1 0 2 1 0 1 2 2 0 2 1} {
+        [lindex $nodes $i] replicaof add [lindex $addrs [expr {2 * $j}]] [lindex $addrs [expr {2 * $j + 1}]]
+    }
+
+    test {MM link state: a node that restarts without its data claims no cover before its first full sync} {
+        wait_for_condition 100 100 {
+            [mm_lsdb_stable_on $nodes 3] && [mm_cover_safe_on $nodes]
+        } else {
+            fail "the mesh is not stable"
+        }
+        for {set i 0} {$i < 3000} {incr i 100} {
+            set kv {}
+            for {set j $i} {$j < $i + 100} {incr j} {lappend kv unsynced:$j v$j}
+            $nodeA mset {*}$kv
+        }
+        wait_for_condition 100 100 {
+            [lmap n $nodes {$n dbsize}] eq {3000 3000 3000}
+        } else {
+            fail "the keys did not reach all nodes"
+        }
+        catch {exec kill -9 [srv 0 pid]}
+        restart_server 0 true false
+        set nodeC [srv 0 client]
+        set nodes [list $nodeA $nodeB $nodeC]
+        assert_equal 1 [status $nodeC mm_cover_unsynced]
+        assert_equal 0 [$nodeC dbsize]
+        $nodeA config set rdb-key-save-delay 3000
+        $nodeB config set rdb-key-save-delay 3000
+        set restart [clock microseconds]
+        $nodeC replicaof add [lindex $addrs 0] [lindex $addrs 1]
+        $nodeC replicaof add [lindex $addrs 2] [lindex $addrs 3]
+        set seen 0
+        for {set i 0} {$i < 60 && [status $nodeC mm_cover_unsynced] == 1} {incr i} {
+            $nodeB incr ls:unsynced
+            if {[status $nodeC mm_lsdb_members] == 3 && [$nodeC exists ls:unsynced]} {
+                incr seen
+                assert_equal 0 [status $nodeC mm_cover_min]
+                assert_equal 0 [status $nodeC mm_cover_safe_clock]
+                assert_morethan_equal $restart [status $nodeA mm_cover_safe_clock]
+                assert_morethan_equal $restart [status $nodeB mm_cover_safe_clock]
+            }
+            after 100
+        }
+        assert_morethan $seen 3
+        $nodeA config set rdb-key-save-delay 0
+        $nodeB config set rdb-key-save-delay 0
+        wait_for_condition 300 100 {
+            [status $nodeC mm_cover_unsynced] == 0 && [mm_lsdb_stable_on $nodes 3] && [status $nodeA mm_cover_safe_clock] > $restart &&
+            [status $nodeB mm_cover_safe_clock] > $restart && [status $nodeC mm_cover_safe_clock] > $restart
+        } else {
+            fail "the GC by cover did not go on after the full sync: [lmap n $nodes {list [status $n mm_cover_unsynced] [status $n mm_cover_safe_clock]}]"
+        }
+        assert_equal 3001 [$nodeC dbsize]
+        verify_log_message 0 "*the first full sync after a start without data is done*" 0
+        assert_equal 0 [status $nodeC mm_cover_unsynced]
+    }
+}
+}
+}

@@ -113,6 +113,7 @@ int RDBGeneratedByReplication = 0;
 static int mm_node_fd = -1;
 static char mm_node_origin[CONFIG_RUN_ID_SIZE + 1];
 static char mm_retired_origin[CONFIG_RUN_ID_SIZE + 1];
+static int mm_cover_unsynced = 0;
 
 /* Return 1 if the RDB has the multi-master state of another node: its origin ID is not the one of mm-node.local (a copy
  * of the RDB of another node). Not with multi-master-origin-id, the documented way to start from such a copy. */
@@ -2274,7 +2275,9 @@ void replicationInitOrigin(void) {
     if (server.active_replica && server.multi_master && server.mm_origin_id_config == NULL && mm_node_origin[0] != '\0' &&
         strcasecmp(mm_node_origin, server.mm_origin_id)) {
         memcpy(mm_retired_origin, mm_node_origin, sizeof(mm_retired_origin));
-        serverLog(LL_NOTICE, "The data of this node does not have its origin ID %s (%s): the peers retire it.", mm_retired_origin, MM_NODE_FILENAME);
+        mm_cover_unsynced = 1;
+        serverLog(LL_NOTICE, "The data of this node does not have its origin ID %s (%s): the peers retire it. The node claims no cover before its first full sync.",
+                  mm_retired_origin, MM_NODE_FILENAME);
     }
     replicationMMNodeSave();
     if (server.active_replica && server.multi_master) serverLog(LL_NOTICE, "Multi-master origin ID: %s", server.mm_origin_id);
@@ -4362,8 +4365,11 @@ static struct {
     sds last_stream_claim;
 } mm_cover;
 
+/* Return 1 if this node can claim covers. Not in a restart repair, and not after a start without its data before its first
+ * full sync (mm_cover_unsynced): the frames that come on the forward links then do not follow the data of their origin,
+ * and a cover would let the peers remove log entries and tombstones that this node never got. */
 static int mmCoverCanClaim(void) {
-    return server.active_replica && server.multi_master && !server.mm_restart_repair && !server.cluster_enabled;
+    return server.active_replica && server.multi_master && !server.mm_restart_repair && !mm_cover_unsynced && !server.cluster_enabled;
 }
 
 static uint64_t mmCoverOwn(void) {
@@ -4739,10 +4745,11 @@ void replicationMMCoverLoad(const rdbSaveInfo *rsi, int from_primary, int replac
 sds replicationMMCoverInfo(sds info) {
     return sdscatprintf(info,
                         "mm_cover_safe_clock:%llu\r\nmm_cover_min:%llu\r\nmm_cover_claims_accepted:%llu\r\nmm_cover_claims_ignored:%llu\r\n"
-                        "mm_cover_stream_claims:%llu\r\nmm_cover_forward_claims:%llu\r\nmm_cover_token:%s\r\nmm_cover_primary_token:%s\r\n",
+                        "mm_cover_stream_claims:%llu\r\nmm_cover_forward_claims:%llu\r\nmm_cover_token:%s\r\nmm_cover_primary_token:%s\r\n"
+                        "mm_cover_unsynced:%d\r\n",
                         (unsigned long long)mm_cover.safe, (unsigned long long)mmCoverOwnMin(), mm_cover.accepted, mm_cover.ignored,
                         mm_cover.stream_claims, mm_cover.forward_claims, mm_cover.token[0] ? mm_cover.token : "-",
-                        mm_cover.primary_token[0] ? mm_cover.primary_token : "-");
+                        mm_cover.primary_token[0] ? mm_cover.primary_token : "-", mm_cover_unsynced);
 }
 
 static int upstreamRuntimeHasUnsentFrames(valkeyUpstreamRuntime *runtime) {
@@ -19464,6 +19471,10 @@ void replicaAfterLoadPrimaryRDB(connection *conn, rdbSaveInfo *rsi, int disk_bas
     else
         replicationApplyRdbMVCCState(rsi);
     replicationMMCoverLoad(rsi, 1, 0);
+    if (mm_cover_unsynced && server.active_replica && server.multi_master) {
+        mm_cover_unsynced = 0;
+        serverLog(LL_NOTICE, "MM cover: the first full sync after a start without data is done: this node claims covers again.");
+    }
     replicationApplyRdbRReplaySeen(rsi);
 
     /* Final setup of the connected replica <- primary link */
