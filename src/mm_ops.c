@@ -48,6 +48,7 @@
 
 uint64_t replicationMMNextLocalClock(void);
 int replicationMMOpIsFresh(int dbid, robj *keyobj, sds elem, uint64_t ts, const char *tie_break);
+int replicationMMTtlWriteAfter(int dbid, robj *keyobj, uint64_t ts, const char *tie_break, uint64_t *wts, sds *wtb, long long *expire);
 int replicationMMWriteElems(struct serverCommand *cmd, robj **argv, int argc, sds **elems);
 robj **replicationMMFullKeyArgv(int dbid, robj *key, int *argcp);
 void replicationMMFold(int dbid, robj *key, uint64_t ts);
@@ -1338,16 +1339,67 @@ static int mmoExec(mmoKey *k, mmoEntry *en, robj **argv, int argc) {
     return changed;
 }
 
-/* Apply the write of an entry and keep its undo record. If expire is 1, a key with a TTL that is before the time of the
- * entry is expired first: the entry keeps the dump of the key, so that its undo can restore the key. */
-static void mmoRunTtl(mmoKey *k, mmoEntry *en, int expire) {
+/* The last TTL write of a key while the log runs entries of the key in clock order (mmoSeqBegin() to mmoSeqEnd()).
+ * pending: the runs so far are older than the TTL write. changed: a run older than the TTL write changed the TTL of the
+ * key (an expire removes it). held: a run did not take the expire decision of the TTL of the key, or the clock of the
+ * TTL write gave the key its TTL again, so a node without the clock of this TTL write gets the result (mmoSeqEnd()). */
+typedef struct mmoSeq {
+    int pending;
+    int changed;
+    int held;
+    uint64_t ts;
+    sds tb;
+    long long expire;
+} mmoSeq;
+
+static void mmoSeqBegin(mmoKey *k, mmoSeq *s, const mmoEntry *first) {
+    memset(s, 0, sizeof(*s));
+    s->pending = replicationMMTtlWriteAfter(k->dbid, k->key, first->ts, first->tb, &s->ts, &s->tb, &s->expire);
+}
+
+/* Same order as the TTL clock (mvccClockIsNewer() in replication.c). */
+static int mmoSeqAfter(const mmoSeq *s, const mmoEntry *en) {
+    if (en->ts != s->ts) return en->ts > s->ts;
+    return s->tb == NULL || strcmp(en->tb, s->tb) > 0;
+}
+
+/* The runs come to the clock of the TTL write: the key gets its TTL, as in clock order. A run before it can have expired
+ * the key or set the TTL (INCREX), and an undo can have restored an older TTL. The key does not expire here. */
+static void mmoSeqCross(mmoKey *k, mmoSeq *s) {
+    s->pending = 0;
+    if (s->expire == LLONG_MIN) return;
+    serverDb *db = createDatabaseIfNeeded(k->dbid);
+    if (dbFind(db, objectGetVal(k->key)) == NULL || getExpire(db, k->key) == s->expire) return;
+    mmo.applying++;
+    if (s->expire == -1)
+        removeExpire(db, k->key);
+    else
+        setExpire(NULL, db, k->key, s->expire);
+    mmo.applying--;
+    signalModifiedKey(NULL, db, k->key);
+    s->held = 1;
+}
+
+/* Apply the write of an entry and keep its undo record. With s, a key with a TTL that is before the time of the entry is
+ * expired first: the entry keeps the dump of the key, so that its undo can restore the key. A TTL that a write newer than
+ * the entry set (s->pending) was not there in clock order: the entry then keeps the expire decision of its last run (a
+ * new entry does not expire the key), until a run of the same sequence sets the TTL. */
+static void mmoRun(mmoKey *k, mmoEntry *en, mmoSeq *s) {
     mmoCtx ctx;
     serverDb *db = createDatabaseIfNeeded(k->dbid);
+    int was_expired = (en->flags & MMO_EXPIRED) != 0;
+    if (s && s->pending && mmoSeqAfter(s, en)) mmoSeqCross(k, s);
     mmoEntryClearUndo(en);
     mmoBegin(&ctx, en->ts);
     robj *o = dbFind(db, objectGetVal(k->key));
-    long long when = o && expire ? getExpire(db, k->key) : -1;
-    if (o && when != -1 && when < (long long)(en->ts / 1000)) {
+    long long when = o ? getExpire(db, k->key) : -2;
+    int expire = s && when >= 0 && when < (long long)(en->ts / 1000);
+    if (s && s->pending && !s->changed) {
+        int keep = when >= 0 && was_expired;
+        if (keep != expire) s->held = 1;
+        expire = keep;
+    }
+    if (expire) {
         rio payload;
         createDumpPayload(&payload, o, k->key, k->dbid);
         mmoUndoExt *x = mmoExt(en);
@@ -1371,11 +1423,8 @@ static void mmoRunTtl(mmoKey *k, mmoEntry *en, int expire) {
         sdsfree(en->bytes);
         en->bytes = NULL;
     }
+    if (s && s->pending && (dbFind(db, objectGetVal(k->key)) ? getExpire(db, k->key) : -2) != when) s->changed = 1;
     mmoEnd(&ctx);
-}
-
-static void mmoRun(mmoKey *k, mmoEntry *en) {
-    mmoRunTtl(k, en, 1);
 }
 
 /* Return 1 if a HyperLogLog write that is older than the end of the log gives the result of the clock order when it is
@@ -1574,6 +1623,19 @@ static void mmoEmitPut(mmoEmit *em, mmoEntry *en) {
     em->puts[em->nputs++] = en;
     if (en->flags & (MMO_FULL | MMO_EXPIRED | MMO_CREATED)) em->any_full = 1;
     if (en->cmd == MMO_CMD_INCREX) em->ttl = 1;
+}
+
+/* End the runs. Return 1, or 2 if a run of x (the write of a frame that goes out as MMOP) did not take the expire
+ * decision of the TTL of the key: then x goes out as a change (mmoEmitChange()), because a node that applies MMOP can
+ * have the TTL without the clock of its write (an AOF load: the clocks of the keys follow the commands of one write to
+ * the file). The TTL that the clock of the TTL write gives the key again is the TTL that this write sent before. */
+static int mmoSeqEnd(mmoKey *k, mmoSeq *s, mmoEmit *em, mmoEntry *x) {
+    if (s->pending) mmoSeqCross(k, s);
+    sdsfree(s->tb);
+    s->tb = NULL;
+    if (em == NULL || !s->held) return 1;
+    if (x) mmoEmitPut(em, x);
+    return 2;
 }
 
 static int mmoSlot(robj *key) {
@@ -1950,7 +2012,8 @@ static mmoEntry *mmoBarrierEntry(mmoKey *k, int which) {
 /* Return 1 if the entries from pos to the end of the log (the entries newer than ts and tb) can be undone and applied
  * again for one target only, without the other targets of the key: the key exists with the type of the target, no such
  * entry made the key, expired it or failed (the barrier MMO_KBAR is not newer than ts), and the TTL of the key is after
- * all of them. An old entry (mmoFresh()) does not count: it is removed. */
+ * all of them or comes from a TTL write that is newer than all of them (mmoRun() does not expire the key for it). An old
+ * entry (mmoFresh()) does not count: it is removed. */
 static int mmoTailIsLocal(mmoKey *k, size_t pos, int kind, uint64_t ts, const char *tb) {
     serverDb *db = createDatabaseIfNeeded(k->dbid);
     robj *o = dbFind(db, objectGetVal(k->key));
@@ -1963,10 +2026,17 @@ static int mmoTailIsLocal(mmoKey *k, size_t pos, int kind, uint64_t ts, const ch
         if (b == NULL || mmoFresh(k, b)) return 0;
         mmoFreeAt(k, mmoPosOf(k, b));
     }
-    uint64_t newest = ts;
-    if (pos < k->n && mmoAt(k, k->n - 1)->ts > newest) newest = mmoAt(k, k->n - 1)->ts;
+    const mmoEntry *last = pos < k->n ? mmoAt(k, k->n - 1) : NULL;
+    uint64_t newest = last ? last->ts : ts;
+    const char *newest_tb = last ? last->tb : tb;
     long long when = getExpire(db, k->key);
-    return when == -1 || when >= (long long)(newest / 1000);
+    if (when == -1 || when >= (long long)(newest / 1000)) return 1;
+    uint64_t wts;
+    sds wtb = NULL;
+    long long wexp;
+    int after = replicationMMTtlWriteAfter(k->dbid, k->key, newest, newest_tb, &wts, &wtb, &wexp);
+    sdsfree(wtb);
+    return after;
 }
 
 /* After the undo of entries of a run of HyperLogLog writes without a value: set the value before them, from the run in
@@ -2103,15 +2173,15 @@ static mmoEntry **mmoUndoTail(mmoKey *k, size_t pos, int key_level, int kind, sd
     return out;
 }
 
-/* Apply undone entries again, oldest first. An entry that is not newer than the full write of its target any more
- * is removed. */
-static void mmoRedo(mmoKey *k, mmoEntry **e, size_t n, mmoEmit *em) {
+/* Apply undone entries again, oldest first, in the runs of s. An entry that is not newer than the full write of its
+ * target any more is removed. */
+static void mmoRedo(mmoKey *k, mmoEntry **e, size_t n, mmoEmit *em, mmoSeq *s) {
     for (size_t i = 0; i < n; i++) {
         if (!mmoFresh(k, e[i])) {
             mmoEntryFree(e[i]);
             continue;
         }
-        mmoRun(k, e[i]);
+        mmoRun(k, e[i], s);
         mmoInsertSorted(k, e[i]);
         if (em) mmoEmitPut(em, e[i]);
     }
@@ -2226,7 +2296,7 @@ static void mmoRangeApply(mmoKey *k, mmoEntry *x, size_t pos, uint64_t lo, uint6
         mmoRemoveAt(k, mmoPosOf(k, o[i - 1]));
         mmoUndoRange(k, o[i - 1]);
     }
-    mmoRunTtl(k, x, 0);
+    mmoRun(k, x, NULL);
     mmoRangeFix(k, x, len_at);
     mmoInsertSorted(k, x);
     for (size_t i = 0; i < no; i++) {
@@ -2234,7 +2304,7 @@ static void mmoRangeApply(mmoKey *k, mmoEntry *x, size_t pos, uint64_t lo, uint6
             mmoEntryFree(o[i]);
             continue;
         }
-        mmoRunTtl(k, o[i], 0);
+        mmoRun(k, o[i], NULL);
         mmoRangeFix(k, o[i], prev[i] > end ? prev[i] : end);
         mmoInsertSorted(k, o[i]);
     }
@@ -2335,11 +2405,13 @@ static int mmoInsert(mmoKey *k, mmoEntry *x, int rewind, mmoEmit *em) {
         mmo.commuted++;
         return 1;
     }
+    mmoSeq s;
     if (pos < k->n && (rewind ? mmoCommutes(k, x) : x->additive)) {
-        mmoRun(k, x);
+        mmoSeqBegin(k, &s, x);
+        mmoRun(k, x, &s);
         mmoInsertAt(k, pos, x);
         mmo.commuted++;
-        return 1;
+        return mmoSeqEnd(k, &s, em, x);
     }
     uint64_t lo, span;
     if (pos < k->n && mmoRangeCommutes(k, x, pos, &lo, &span)) {
@@ -2354,19 +2426,22 @@ static int mmoInsert(mmoKey *k, mmoEntry *x, int rewind, mmoEmit *em) {
         while (k->n > pos) {
             mmoFreeAt(k, k->n - 1);
         }
-        mmoRun(k, x);
+        mmoSeqBegin(k, &s, x);
+        mmoRun(k, x, &s);
         mmoInsertAt(k, k->n, x);
-        return 1;
+        return mmoSeqEnd(k, &s, em, x);
     }
     int key_level = !mmoTailIsLocal(k, pos, x->kind, x->ts, x->tb);
     sds elems[1] = {x->elem};
     size_t n;
     mmoEntry **tail = mmoUndoTail(k, pos, key_level, x->kind, elems, 1, &n);
     em->key_level = key_level;
-    mmoRun(k, x);
+    mmoSeqBegin(k, &s, x);
+    mmoRun(k, x, &s);
     mmoInsertSorted(k, x);
     mmoEmitPut(em, x);
-    mmoRedo(k, tail, n, em);
+    mmoRedo(k, tail, n, em, &s);
+    mmoSeqEnd(k, &s, em, NULL);
     return 2;
 }
 
@@ -2726,7 +2801,10 @@ void mmOpsRestoreNewer(void *saved) {
             mmoEmit em = {0};
             em.key_level = sk->key_level;
             size_t n = sk->n;
-            mmoRedo(k, sk->e, sk->n, &em);
+            mmoSeq seq = {0};
+            if (n) mmoSeqBegin(k, &seq, sk->e[0]);
+            mmoRedo(k, sk->e, sk->n, &em, &seq);
+            if (n) mmoSeqEnd(k, &seq, &em, NULL);
             if (n) mmoEmitChange(k, &em);
             zfree(em.puts);
             mmoKeyDropIfEmpty(k);
@@ -3250,7 +3328,8 @@ int mmOpsMergePeerKey(int dbid, const char *name, size_t len, robj **valp, long 
 }
 
 /* The number of kept entries from e[i] (mmOpsMergeEnd()) that are counter writes of one target and apply as one sum:
- * the target exists with an integer value, no TTL of the key ends before their clocks, and no partial sum overflows.
+ * the target exists with an integer value, no TTL of the key ends before their clocks, no one expired the key in its last
+ * run, and no partial sum overflows.
  * Each one then gets the undo record that mmoRun() gives it (an existing value that changed by its delta). Return 0
  * if fewer than two entries qualify: they apply one by one. A run has at most MMO_MERGE_RUN_MAX entries, so the merge
  * processes events between two runs (replicationMMMergeYield()). */
@@ -3280,7 +3359,7 @@ static size_t mmoMergeCounterRun(mmoKey *k, mmoEntry **e, size_t i, size_t n, ui
         mmoEntry *x = e[j];
         long long nv, nacc;
         if (!x->additive || x->ts < floor || !mmoSameTarget(a, x->kind, x->elem) || !mmoFresh(k, x) ||
-            (when != -1 && when < (long long)(x->ts / 1000)) || __builtin_add_overflow(v, x->delta, &nv) ||
+            (when != -1 && when < (long long)(x->ts / 1000)) || (x->flags & MMO_EXPIRED) || __builtin_add_overflow(v, x->delta, &nv) ||
             __builtin_add_overflow(acc, x->delta, &nacc))
             break;
         v = nv;
@@ -3309,6 +3388,8 @@ unsigned long mmOpsMergeEnd(uint64_t floor) {
         mmoEntry **me = mmoKeyArray(m);
         size_t mn = m->n;
         mmoKeyEmpty(m, 0);
+        mmoSeq seq = {0};
+        if (mn) mmoSeqBegin(k, &seq, me[0]);
         for (size_t i = 0; i < mn; i++) {
             mmoEntry *en = me[i];
             long long sum;
@@ -3334,11 +3415,12 @@ unsigned long mmOpsMergeEnd(uint64_t floor) {
             }
             if (!(en->flags & MMO_LOCAL_KEPT)) changes++;
             en->flags &= ~MMO_LOCAL_KEPT;
-            mmoRun(k, en);
+            mmoRun(k, en, &seq);
             mmoInsertSorted(k, en);
             applied++;
             replicationMMMergeYield(1);
         }
+        if (mn) mmoSeqEnd(k, &seq, NULL, NULL);
         zfree(me);
         mmoKeyDropIfEmpty(k);
     }

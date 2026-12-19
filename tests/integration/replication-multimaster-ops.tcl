@@ -66,6 +66,27 @@ proc mmo_apply_fast {key frames} {
     $rd close
 }
 
+# Apply base, then each of the orders of frames to the key name:N, on a new peer link. Return the state of name:0. Fail if a key differs.
+proc mmo_converge_orders {name base orders} {
+    set peer [mmo_peer 0]
+    set i 0
+    foreach order $orders {
+        set key "$name:$i"
+        mmo_apply $peer $key $base
+        mmo_apply $peer $key $order
+        set got [mmo_state r $key]
+        if {$i == 0} {
+            set want $got
+        } elseif {$got ne $want} {
+            fail "$name: order $order gives $got, order 0 gives $want"
+        }
+        incr i
+    }
+    $peer close
+    assert_equal OK [r debug mm-digest-check]
+    return $want
+}
+
 # Apply base, then each order of frames to the key name:N. Return the state of name:0. Fail if a key differs.
 proc mmo_converge {peer name base frames} {
     set i 0
@@ -1127,6 +1148,183 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
     }
 }
 
+# Two nodes, each the upstream of the other, as in a mesh: a node with an upstream keeps a key with a TTL that is before
+# the clock of the TTL write of a peer (a node without an upstream deletes it). The frames go to node r, which relays them to B.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 appendonly yes aof-use-rdb-preamble no appendfsync always}} {
+    set B [srv -1 client]
+    r select 9
+    $B select 9
+    r replicaof add [srv -1 host] [srv -1 port]
+    $B replicaof add [srv 0 host] [srv 0 port]
+    wait_for_condition 100 100 {
+        [status r master_link_status] eq {up} && [status $B master_link_status] eq {up}
+    } else {
+        fail "the nodes did not connect"
+    }
+    r debug mm-gc-pause 1
+    $B debug mm-gc-pause 1
+    set peer [mmo_peer 0]
+
+    # The clocks of the partial writes are after the wall time, the TTL write is newer than all of them, and its TTL is before them.
+    proc mmo_ttl_clocks {} {
+        set t [expr {[clock microseconds] + 70000000}]
+        list $t [expr {[clock milliseconds] + 60000}] [expr {$t + 1000000}]
+    }
+
+    test {MM ops: a TTL write that is newer than the partial writes of counters, HyperLogLog writes and elements does not expire the key in any order} {
+        lassign [mmo_ttl_clocks] t at m
+        set ttl "$m PEXPIREAT KEY $at"
+        mmo_converge $peer o:tw:c [list "$t SET KEY 10"] [list "[expr {$t + 100}] OP INCRBY 5" "[expr {$t + 200}] OP DECRBY 2" "[expr {$t + 300}] OP INCR" $ttl]
+        assert_equal [list 14 $at] [list [r get o:tw:c:0] [r pexpiretime o:tw:c:0]]
+        mmo_converge $peer o:tw:f [list "$t SET KEY 1.5"] [list "[expr {$t + 100}] OP INCRBYFLOAT 1" "[expr {$t + 200}] OP INCRBYFLOAT 2" $ttl]
+        assert_equal [list 4.5 $at] [list [r get o:tw:f:0] [r pexpiretime o:tw:f:0]]
+        mmo_converge $peer o:tw:p [list "$t OP PFADD a"] [list "[expr {$t + 100}] OP PFADD b c" "[expr {$t + 200}] OP PFADD d" $ttl]
+        assert_equal $at [r pexpiretime o:tw:p:0]
+        mmo_converge $peer o:tw:h [list "$t HSET KEY f 1"] [list "[expr {$t + 100}] OP HINCRBY f 2" "[expr {$t + 200}] OP HINCRBYFLOAT g 1.5" "[expr {$t + 300}] OP HINCRBY f 4" $ttl]
+        assert_equal [list {f 7 g 1.5} $at] [list [lsort -stride 2 [r hgetall o:tw:h:0]] [r pexpiretime o:tw:h:0]]
+        mmo_converge $peer o:tw:z [list "$t ZADD KEY 1 a"] [list "[expr {$t + 100}] OP ZINCRBY 2 a" "[expr {$t + 200}] OP ZADD INCR 3 b" "[expr {$t + 300}] OP ZINCRBY 1 a" $ttl]
+        assert_equal [list {b 3 a 4} $at] [list [r zrange o:tw:z:0 0 -1 withscores] [r pexpiretime o:tw:z:0]]
+        assert_equal OK [r debug mm-ops-check]
+    }
+
+    test {MM ops: a TTL write that is newer than the partial writes of a string tail does not expire the key in any order} {
+        lassign [mmo_ttl_clocks] t at m
+        set ttl "$m PEXPIREAT KEY $at"
+        mmo_converge $peer o:tw:m [list "$t SET KEY abcdefgh"] [list "[expr {$t + 100}] OP SETRANGE 8 Z" "[expr {$t + 200}] OP APPEND QQ" "[expr {$t + 300}] OP SETBIT 3 1" $ttl]
+        assert_equal [list qbcdefghZQQ $at] [list [r get o:tw:m:0] [r pexpiretime o:tw:m:0]]
+        mmo_converge $peer o:tw:k [list "$t SET KEY 5"] [list "[expr {$t + 100}] OP APPEND x" "[expr {$t + 200}] OP INCR" "[expr {$t + 300}] OP APPEND y" $ttl]
+        assert_equal [list 5xy $at] [list [r get o:tw:k:0] [r pexpiretime o:tw:k:0]]
+        mmo_converge $peer o:tw:r [list "$t SET KEY abcdefgh"] [list "[expr {$t + 100}] OP SETRANGE 0 X" "[expr {$t + 200}] OP SETRANGE 4 Y" "[expr {$t + 300}] OP BITFIELD SET u8 #6 65" $ttl]
+        assert_equal [list XbcdYfAh $at] [list [r get o:tw:r:0] [r pexpiretime o:tw:r:0]]
+        mmo_converge $peer o:tw:a [list "$t SET KEY abc"] [list "[expr {$t + 100}] OP APPEND X" "[expr {$t + 200}] OP APPEND Y" "[expr {$t + 300}] OP APPEND Z" $ttl]
+        assert_equal [list abcXYZ $at] [list [r get o:tw:a:0] [r pexpiretime o:tw:a:0]]
+        assert_equal OK [r debug mm-ops-check]
+    }
+
+    test {MM ops: a TTL write that is newer than an INCREX with a TTL gives the key its TTL in any order, also for a newer partial write} {
+        lassign [mmo_ttl_clocks] t at m
+        set at2 [expr {$at + 200000}]
+        mmo_converge $peer o:tw:x [list "$t SET KEY 1"] [list "[expr {$t + 100}] OP INCREX BYINT 1 PXAT $at2" "[expr {$t + 200}] OP INCRBY 3" "$m PEXPIREAT KEY $at"]
+        assert_equal [list 5 $at] [list [r get o:tw:x:0] [r pexpiretime o:tw:x:0]]
+        mmo_converge $peer o:tw:xp [list "$t SET KEY 1"] [list "[expr {$t + 100}] OP INCREX BYINT 1 PXAT $at2" "[expr {$t + 200}] OP APPEND 0" "$m PERSIST KEY"]
+        assert_equal [list 20 -1] [list [r get o:tw:xp:0] [r pexpiretime o:tw:xp:0]]
+        set x "[expr {$t + 100}] OP INCREX BYINT 1 PXAT [expr {$t / 1000 + 50}]"
+        set y "[expr {$t + 100000}] OP INCRBY 5"
+        set w "$m PEXPIREAT KEY $at"
+        mmo_converge_orders o:tw:xc [list "$t SET KEY 1"] [list [list $x $y $w] [list $y $w $x] [list $w $y $x] [list $y $x $w]]
+        assert_equal [list 5 $at] [list [r get o:tw:xc:0] [r pexpiretime o:tw:xc:0]]
+        set x "[expr {$t + 100}] OP INCREX BYINT 1 PXAT [expr {$at + 200000}]"
+        set z "[expr {$m + 100}] OP INCRBY 7"
+        mmo_converge_orders o:tw:xz [list "$t SET KEY 1"] [list [list $x $w $z] [list $w $z $x] [list $z $w $x] [list $w $x $z] [list $z $x $w] [list $x $z $w]]
+        assert_equal [list 7 -1] [list [r get o:tw:xz:0] [r pexpiretime o:tw:xz:0]]
+        assert_equal OK [r debug mm-ops-check]
+    }
+
+    test {MM ops: a partial write with the time of a TTL write is before or after it by the tie-break in any order} {
+        lassign [mmo_ttl_clocks] t at m
+        set ob [format "7%039d" [incr ::mmo_ocount]]
+        set ow [format "7%039d" [incr ::mmo_ocount]]
+        set oa [format "7%039d" [incr ::mmo_ocount]]
+        set y "[expr {$t + 100}] OP INCRBY 5"
+        set w "$m @$ow PEXPIREAT KEY $at"
+        set orders {}
+        foreach z [list "$m @$oa OP INCRBY 7" "$m @$ob OP INCRBY 7"] {
+            lappend orders [list [list $y $w $z] [list $w $z $y] [list $z $w $y] [list $w $y $z] [list $z $y $w] [list $y $z $w]]
+        }
+        mmo_converge_orders o:tw:ta [list "$t SET KEY 1"] [lindex $orders 0]
+        assert_equal [list 7 -1] [list [r get o:tw:ta:0] [r pexpiretime o:tw:ta:0]]
+        mmo_converge_orders o:tw:tb [list "$t SET KEY 1"] [lindex $orders 1]
+        assert_equal [list 13 $at] [list [r get o:tw:tb:0] [r pexpiretime o:tw:tb:0]]
+        assert_equal OK [r debug mm-ops-check]
+    }
+
+    test {MM ops: an expire in the log before a newer TTL write stays when older partial writes come later, and the key gets the TTL of that write} {
+        lassign [mmo_ttl_clocks] t at m
+        set old [expr {$t / 1000 + 50}]
+        set a "[expr {$t + 100}] OP INCRBY 2"
+        set b "[expr {$t + 200}] OP APPEND 7"
+        set e "[expr {$t + 100000}] OP INCRBY 5"
+        set w "$m PEXPIREAT KEY $at"
+        mmo_converge_orders o:tw:e [list "$t SET KEY 1 PXAT $old"] [list [list $a $b $e $w] [list $e $w $a $b] [list $e $w $b $a] [list $b $e $w $a] [list $a $e $w $b]]
+        assert_equal [list 5 $at] [list [r get o:tw:e:0] [r pexpiretime o:tw:e:0]]
+        assert_equal OK [r debug mm-ops-check]
+    }
+
+    test {MM ops: a TTL write that is newer than the partial writes of a hash keeps the rewind of an element at element level} {
+        lassign [mmo_ttl_clocks] t at m
+        set kr [status r mm_ops_key_rewinds]
+        set rw [status r mm_ops_rewinds]
+        mmo_converge $peer o:tw:l [list "$t HSET KEY f 1 g 1" "$m PEXPIREAT KEY $at"] [list "[expr {$t + 100}] OP HINCRBYFLOAT f 1" "[expr {$t + 200}] OP HINCRBY g 2" "[expr {$t + 250}] OP HINCRBYFLOAT g 0.5" "[expr {$t + 300}] OP HINCRBYFLOAT f 2"]
+        assert_equal [list {f 4 g 3.5} $at] [list [lsort -stride 2 [r hgetall o:tw:l:0]] [r pexpiretime o:tw:l:0]]
+        assert_morethan [status r mm_ops_rewinds] $rw
+        assert_equal $kr [status r mm_ops_key_rewinds]
+    }
+
+    test {MM ops: an expire before a newer write keeps the fields and members that have only partial writes newer than the expire, and runs no log after a newer write of the key} {
+        lassign [mmo_ttl_clocks] t at m
+        set split [status r mm_expire_split]
+        mmo_apply $peer o:tw:sh [list "$t HSET KEY f 1" "[expr {$t + 100}] OP HINCRBY g 2" "[expr {$t + 200}] OP HINCRBYFLOAT f 0.5" "$m PEXPIREAT KEY $at"]
+        mmo_apply $peer o:tw:sz [list "$t ZADD KEY 1 a" "[expr {$t + 100}] OP ZINCRBY 2 b" "$m PEXPIREAT KEY $at"]
+        assert_equal [expr {$split + 2}] [status r mm_expire_split]
+        mmo_apply $peer o:tw:sd [list "$t DEL KEY" "[expr {$t + 10}] HSET KEY f 1" "[expr {$t + 100}] OP HINCRBY g 2"]
+        set undone [status r mm_ops_undone]
+        mmo_apply $peer o:tw:sd [list "$m PEXPIREAT KEY $at"]
+        assert_equal [list $undone [expr {$split + 3}]] [list [status r mm_ops_undone] [status r mm_expire_split]]
+        assert_equal [list {f 1 g 2} $at] [list [lsort -stride 2 [r hgetall o:tw:sd]] [r pexpiretime o:tw:sd]]
+        assert_equal [list {f 1.5 g 2} $at] [list [lsort -stride 2 [r hgetall o:tw:sh]] [r pexpiretime o:tw:sh]]
+        assert_equal [list {a 1 b 2} $at] [list [r zrange o:tw:sz 0 -1 withscores] [r pexpiretime o:tw:sz]]
+        wait_for_condition 50 100 {[mmo_state $B o:tw:sh] eq [mmo_state r o:tw:sh] && [mmo_state $B o:tw:sz] eq [mmo_state r o:tw:sz]} else {
+            fail "the nodes differ"
+        }
+        assert_equal OK [r debug mm-ops-check]
+    }
+
+    test {MM ops: the nodes of the mesh and an AOF load have the same keys after TTL writes that are newer than the partial writes, also in one write to the AOF} {
+        lassign [mmo_ttl_clocks] t at m
+        mmo_apply $peer o:tw:aof [list "$t SET KEY 10" "[expr {$t + 200}] OP INCRBY 1"]
+        mmo_apply $peer o:tw:aofx [list "$t SET KEY 1"]
+        mmo_apply $peer o:tw:aofy [list "$t SET KEY 1"]
+        set links {}
+        set at2 [expr {$at + 200000}]
+        set far [expr {$t / 1000 + 1000000}]
+        foreach {k f} [list o:tw:aof "$m PEXPIREAT KEY $at" o:tw:aof "[expr {$t + 100}] OP INCRBY 2" o:tw:aof "[expr {$t + 300}] OP INCRBYFLOAT 0.5" \
+                           o:tw:aofx "$m PEXPIREAT KEY $at" o:tw:aofx "[expr {$t + 100}] OP INCREX BYINT 1 PXAT $at2" \
+                           o:tw:aofy "$m PEXPIREAT KEY $far" o:tw:aofy "[expr {$m - 1000}] OP INCREX BYINT 1 PXAT $at2"] {
+            set rd [valkey_deferring_client]
+            $rd select 9
+            $rd read
+            $rd replconf capa rreplay-peer
+            $rd read
+            lappend links $rd [mmo_frame $k $f]
+        }
+        set sl [valkey_deferring_client]
+        $sl debug sleep 0.3
+        after 50
+        foreach {rd fr} $links {
+            $rd rreplay [lindex $fr 0] 9 [incr ::mmo_rid] [lindex $fr 1] {*}[lrange $fr 2 end]
+            $rd flush
+        }
+        assert_equal OK [$sl read]
+        foreach {rd fr} $links {
+            $rd read
+            $rd close
+        }
+        $sl close
+        assert_equal [list 13.5 $at] [list [r get o:tw:aof] [r pexpiretime o:tw:aof]]
+        assert_equal [list 2 $at] [list [r get o:tw:aofx] [r pexpiretime o:tw:aofx]]
+        assert_equal [list 2 $far] [list [r get o:tw:aofy] [r pexpiretime o:tw:aofy]]
+        wait_for_digest_match [list [srv 0 client] $B]
+        set digest [r debug digest]
+        set states [lmap k {o:tw:aof o:tw:aofx o:tw:aofy} {mmo_state r $k}]
+        r debug loadaof
+        r select 9
+        assert_equal $digest [r debug digest]
+        assert_equal $states [lmap k {o:tw:aof o:tw:aofx o:tw:aofy} {mmo_state r $k}]
+        assert_equal OK [r debug mm-digest-check]
+    }
+}}
+
 start_server {tags {"repl external:skip"} overrides {save {}}} {
 start_server {overrides {save {}}} {
 start_server {overrides {save {}}} {
@@ -1479,6 +1677,38 @@ start_server {overrides {save {}}} {
             }
         }
     }
+
+    test {MM ops: a late partial write after a local TTL write that is newer than the log keeps the value and the TTL on the nodes and the replica} {
+        set t [expr {[clock microseconds] + 70000000}]
+        set at [expr {[clock milliseconds] + 60000}]
+        set cases {
+            m:tl:c {{SET KEY 10} {OP INCRBY 2} {OP INCRBY 3}} {OP INCRBY 1} {get 16}
+            m:tl:f {{SET KEY 1.5} {OP INCRBYFLOAT 1}} {OP INCRBYFLOAT 2} {get 4.5}
+            m:tl:h {{HSET KEY f 1} {OP HINCRBY f 2} {OP HINCRBYFLOAT g 1}} {OP HINCRBY f 5} {hgetall {f 8 g 1}}
+            m:tl:s {{SET KEY abcdefgh} {OP APPEND QQ} {OP SETBIT 3 1}} {OP SETRANGE 8 Z} {get qbcdefghZQQ}
+            m:tl:k {{SET KEY abc} {OP INCR}} {OP APPEND 1} {get abc1}
+            m:tl:n {{SET KEY 10}} {OP INCRBY 1} {get 11}
+        }
+        set p [mmo_peer -1]
+        foreach {k base late want} $cases {
+            set i 0
+            foreach f $base {
+                set fr [mmo_frame $k [list [expr {$t + ($i ? 100 + $i * 100 : 0)}] {*}$f]]
+                $p rreplay [lindex $fr 0] 9 [incr ::mmo_rid] [lindex $fr 1] {*}[lrange $fr 2 end]
+                incr i
+            }
+            $A pexpireat $k $at
+            set fr [mmo_frame $k [list [expr {$t + 100}] {*}$late]]
+            $p rreplay [lindex $fr 0] 9 [incr ::mmo_rid] [lindex $fr 1] {*}[lrange $fr 2 end]
+            assert_equal [list [lindex $want 1] $at] [list [$A {*}[lindex $want 0] $k] [$A pexpiretime $k]]
+        }
+        $p close
+        foreach {k base late want} $cases {
+            wait_for_condition 50 100 {[mmo_same [list $A $B $R] $k]} else {
+                fail "$k differs: A=[mmo_state $A $k] B=[mmo_state $B $k] R=[mmo_state $R $k]"
+            }
+        }
+    }
 }
 }
 }
@@ -1631,6 +1861,63 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         assert_equal 0 [count_log_message -1 "peer log of partial writes of a key is not valid"]
         assert_equal 0 [count_log_message 0 "peer log of partial writes of a key is not valid"]
     }
+}
+}
+
+# A gets frames with C as its primary (a node with a primary sets a TTL that is before the clock of the write, and does
+# not delete the key; the link to C does not come up, C needs a password), B gets other frames, then a full sync with
+# merge between A and B.
+start_server {tags {"repl external:skip"} overrides {save {} requirepass c-only}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    test {MM ops: a full sync with merge runs the partial writes of both sides that are older than a TTL write with the TTL of the clock order} {
+        set A [srv -1 client]
+        set B [srv 0 client]
+        $A select 9
+        $B select 9
+        $A replicaof add [srv -2 host] [srv -2 port]
+        $A debug mm-gc-pause 1
+        $B debug mm-gc-pause 1
+        set pa [mmo_peer -1]
+        set pb [mmo_peer 0]
+        set t [expr {[clock microseconds] + 70000000}]
+        set at [expr {[clock milliseconds] + 60000}]
+        set far [expr {$t / 1000 + 1000000}]
+        set old [expr {$t / 1000 + 50}]
+        set m [expr {$t + 1000000}]
+        set o [format "7%039d" [incr ::mmo_ocount]]
+        set sides [list \
+            g:tw:c [list "$t @$o SET KEY 10"] [list "[expr {$t + 100}] OP INCRBY 1" "$m PEXPIREAT KEY $at"] [list "[expr {$t + 200}] OP INCRBY 2"] \
+            g:tw:h [list "$t @$o HSET KEY f 1"] [list "[expr {$t + 100}] OP HINCRBY f 1" "$m PEXPIREAT KEY $at"] [list "[expr {$t + 200}] OP HINCRBY f 2"] \
+            g:tw:e [list "$t @$o SET KEY 10 PXAT $old"] [list "[expr {$t + 100}] OP INCRBY 1" "[expr {$t + 100000}] OP INCRBY 5" "$m PEXPIREAT KEY $far"] [list "[expr {$t + 200}] OP INCRBY 2"] \
+            g:tw:x [list "$t @$o SET KEY 10"] [list "[expr {$t + 100}] OP INCRBY 1" "$m PEXPIREAT KEY $at"] [list "[expr {$m + 100}] OP INCRBY 2" "[expr {$m + 200}] OP INCRBY 3"] \
+        ]
+        foreach {k base fa fb} $sides {
+            mmo_apply $pa $k $base
+            mmo_apply $pb $k $base
+            mmo_apply $pa $k $fa
+            mmo_apply $pb $k $fb
+        }
+        $pa close
+        $pb close
+        foreach {k base fa fb} $sides {
+            assert_equal [list 1 1] [list [$A exists $k] [$B exists $k]]
+        }
+        $A replicaof remove [srv -2 host] [srv -2 port]
+        $A replicaof add [srv 0 host] [srv 0 port]
+        $B replicaof add [srv -1 host] [srv -1 port]
+        wait_for_condition 100 100 {[status $A connected_masters] == 1 && [status $B connected_masters] == 1} else {fail "no links"}
+        foreach k {g:tw:c g:tw:h g:tw:e g:tw:x} {
+            wait_for_condition 50 100 {[mmo_state $A $k] eq [mmo_state $B $k]} else {
+                fail "$k differs: A=[mmo_state $A $k] B=[mmo_state $B $k]"
+            }
+        }
+        assert_equal [list 13 $at] [list [$A get g:tw:c] [$A pexpiretime g:tw:c]]
+        assert_equal [list 4 $at] [list [$A hget g:tw:h f] [$A pexpiretime g:tw:h]]
+        assert_equal [list 5 $far] [list [$A get g:tw:e] [$A pexpiretime g:tw:e]]
+        assert_equal [list 5 -1] [list [$A get g:tw:x] [$A pexpiretime g:tw:x]]
+    }
+}
 }
 }
 

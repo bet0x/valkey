@@ -6702,6 +6702,18 @@ int replicationMMOpIsFresh(int dbid, robj *keyobj, sds elem, uint64_t ts, const 
     return mvccClockIsNewer(ts, tie_break, &e->reset);
 }
 
+/* Return 1 if the last TTL write of a key (the TTL clock, meta of its element entry) is not older than the partial write
+ * with clock (ts, tie_break), and give its clock (*wts, *wtb: a copy or NULL) and its TTL (*expire: -1 for no TTL,
+ * LLONG_MIN if not known). Without an element entry the TTL clock is the key clock, which a fresh partial write is newer than. */
+int replicationMMTtlWriteAfter(int dbid, robj *keyobj, uint64_t ts, const char *tie_break, uint64_t *wts, sds *wtb, long long *expire) {
+    mvccKeyElems *e = mvccGetKeyElems(dbid, keyobj, 0);
+    if (e == NULL || mvccClockIsNewer(ts, tie_break, &e->meta)) return 0;
+    *wts = e->meta.ts;
+    *wtb = e->meta.tie_break ? sdsnew(e->meta.tie_break) : NULL;
+    *expire = e->expire;
+    return 1;
+}
+
 static robj **mvccArgv(int argc, const char *name, robj *key) {
     robj **argv = zmalloc(sizeof(robj *) * argc);
     argv[0] = createStringObject(name, strlen(name));
@@ -10030,11 +10042,13 @@ static int mvccLoadedClockWins(const mvccClock *peer, const mvccClock *local) {
     return strcmp(peer->tie_break, local->tie_break) >= 0;
 }
 
-/* Get the value clock, the TTL clock and the TTL of a key in a merge.
+/* Get the value clock, the TTL clock and the TTL of a key in a merge, and the TTL of its last TTL write (*reg).
  * The local side (rsi NULL) uses the local element entry and key; the peer side uses the entry of the peer RDB if it is
  * valid for the peer key clock. Without an entry both clocks are the key clock. The clocks point to entry or rsi memory.
- * Return the entry that was used, or NULL. */
-static mvccKeyElems *mvccMergeKeySide(int dbid, robj *keyobj, const rdbSaveInfo *rsi, sds mvcc_key, long long loaded_expire, mvccClock *value, mvccClock *meta, long long *expire) {
+ * The local TTL is the TTL of the key, which the merge can have set back with the undo of the local partial writes
+ * (mmOpsMergeBegin()); *reg is then the TTL of the entry, that the newer runs of the merge give the key again
+ * (mmOpsMergeEnd()). Return the entry that was used, or NULL. */
+static mvccKeyElems *mvccMergeKeySide(int dbid, robj *keyobj, const rdbSaveInfo *rsi, sds mvcc_key, long long loaded_expire, mvccClock *value, mvccClock *meta, long long *expire, long long *reg) {
     mvccKeyElems *e;
     if (rsi) {
         value->ts = rdbInfoMVCCKeyClock(rsi, mvcc_key);
@@ -10050,10 +10064,12 @@ static mvccKeyElems *mvccMergeKeySide(int dbid, robj *keyobj, const rdbSaveInfo 
         *expire = dbFind(db, objectGetVal(keyobj)) ? getExpire(db, keyobj) : (e && e->expire != MVCC_EXPIRE_UNKNOWN ? e->expire : -1);
     }
     *meta = *value;
+    *reg = *expire;
     if (e == NULL) return NULL;
     *value = e->value;
     *meta = e->meta;
     if (rsi && e->expire != MVCC_EXPIRE_UNKNOWN) *expire = e->expire;
+    if (e->expire != MVCC_EXPIRE_UNKNOWN) *reg = e->expire;
     return e;
 }
 
@@ -10080,8 +10096,9 @@ static void mvccMergeKeepLocalValue(int dbid, robj *keyobj, int ttl_peer, const 
 
 /* The peer value wins in a merge. The local element entry goes; a copy of the peer entry (pe, or NULL) takes its place,
  * with the writes of the last-ID register of a stream that are newer than the reset clock (not the consumer group
- * clocks). The TTL clock and the TTL are the newer ones. Without a peer entry, the key gets an entry only if it needs
- * one: a TTL clock that is newer than the value clock, or a missing key with a known type (type, exists). */
+ * clocks). The TTL clock and the TTL of the TTL write (expire) are the newer ones. Without a peer entry, the key gets an
+ * entry only if it needs one: a TTL clock that is newer than the value clock, or a missing key with a known type (type,
+ * exists). */
 static void mvccMergeTakePeerValue(int dbid, robj *keyobj, const mvccKeyElems *pe, const mvccClock *value, const mvccClock *meta, long long expire, int type, int exists) {
     mvccDropKeyElems(dbid, keyobj);
     mvccSetKeyClockAndTieBreak(dbid, keyobj, value->ts, value->tie_break);
@@ -10129,9 +10146,9 @@ static int mvccMergeLoadedKey(serverDb *db, sds key, robj *val, long long *expir
     initStaticStringObject(keyobj, key);
     sds mvcc_key = mvccComposeKey(db->id, &keyobj);
     mvccClock pv, pm, lv, lm;
-    long long pexp, lexp;
-    mvccKeyElems *pe = mvccMergeKeySide(db->id, &keyobj, rsi, mvcc_key, *expire, &pv, &pm, &pexp);
-    mvccMergeKeySide(db->id, &keyobj, NULL, NULL, -1, &lv, &lm, &lexp);
+    long long pexp, lexp, preg, lreg;
+    mvccKeyElems *pe = mvccMergeKeySide(db->id, &keyobj, rsi, mvcc_key, *expire, &pv, &pm, &pexp, &preg);
+    mvccMergeKeySide(db->id, &keyobj, NULL, NULL, -1, &lv, &lm, &lexp, &lreg);
     sdsfree(mvcc_key);
     int value_peer = mvccLoadedClockWins(&pv, &lv);
     int ttl_peer = mvccLoadedClockWins(&pm, &lm);
@@ -10162,7 +10179,7 @@ static int mvccMergeLoadedKey(serverDb *db, sds key, robj *val, long long *expir
     mvccClock meta = ttl_peer ? pm : lm;
     char *mtb = meta.tie_break ? zstrdup(meta.tie_break) : NULL;
     meta.tie_break = mtb;
-    mvccMergeTakePeerValue(db->id, &keyobj, pe, &pv, &meta, final_expire, val->type, 1);
+    mvccMergeTakePeerValue(db->id, &keyobj, pe, &pv, &meta, ttl_peer ? preg : lreg, val->type, 1);
     zfree(mtb);
     mvccMergeTakePeerList(db->id, &keyobj, rsi);
     robj *signal_key = createStringObject(key, sdslen(key));
@@ -10179,9 +10196,9 @@ static int mvccMergeTombstone(int dbid, robj *keyobj, const rdbSaveInfo *rsi, sd
     UNUSED(ts);
     serverDb *db = createDatabaseIfNeeded(dbid);
     mvccClock pv, pm, lv, lm;
-    long long pexp, lexp;
-    mvccKeyElems *pe = mvccMergeKeySide(dbid, keyobj, rsi, mvcc_key, -1, &pv, &pm, &pexp);
-    mvccMergeKeySide(dbid, keyobj, NULL, NULL, -1, &lv, &lm, &lexp);
+    long long pexp, lexp, reg;
+    mvccKeyElems *pe = mvccMergeKeySide(dbid, keyobj, rsi, mvcc_key, -1, &pv, &pm, &pexp, &reg);
+    mvccMergeKeySide(dbid, keyobj, NULL, NULL, -1, &lv, &lm, &lexp, &reg);
     robj *local = dbFind(db, objectGetVal(keyobj));
     int value_peer = mvccLoadedClockWins(&pv, &lv) && !(local != NULL && pv.ts != 0 && mvccClockEqual(&pv, &lv));
     int ttl_peer = mvccLoadedClockWins(&pm, &lm);
@@ -16845,7 +16862,8 @@ static robj **mvccBuildStreamSetIdPayload(robj **argv, int argc, int dbid, uint6
 /* A key with a TTL and a write that is newer than the expire (mmExpireClock()): the key expired before that write. A node
  * that applies the write after the expire deletes the key first, so here the expire is a delete at the clock of the
  * expire: the elements and the value that are older than it go, the newer ones stay, and the TTL goes if the TTL write
- * is older (mvccApplyOldKeyDelete()). This occurs when a TTL write arrives after newer writes of other nodes, or when
+ * is older (mvccApplyOldKeyDelete()). The partial writes that are newer than the expire run again after it, as for an old
+ * DEL (mmOpsSaveNewer()): a field with only partial writes has no element clock. This occurs when a TTL write arrives after newer writes of other nodes, or when
  * the clock of a local write is after the TTL that the write did not see expired. The key is not expired by the time
  * of the command during this change. Return 1 if the key had such a write. */
 static int mvccExpireBeforeNewerWrite(int dbid, robj *keyobj) {
@@ -16866,7 +16884,10 @@ static int mvccExpireBeforeNewerWrite(int dbid, robj *keyobj) {
             e->expire = -1;
         }
     } else {
+        robj *del[2] = {shared.del, keyobj};
+        void *ops = mvccClockIsNewer(ts, "", &e->reset) ? mmOpsSaveNewer(lookupCommand(del, 2), del, 2, dbid, ts, "") : NULL;
         mvccApplyOldKeyDelete(dbid, keyobj, ts, "", -1);
+        mmOpsRestoreNewer(ops);
     }
     server.cmd_time_snapshot = snapshot;
     notifyKeyspaceEvent(NOTIFY_EXPIRED, "expired", keyobj, dbid);
