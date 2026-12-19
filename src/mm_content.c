@@ -1427,7 +1427,10 @@ static void mmcComputeBefore(mmcPlan *p) {
     }
 }
 
+/* Start the frame of the plan. The terms of the databases must exist: the first write after a start can be a write of
+ * elements to a key that does not exist (the frame end then needs the terms of its database). */
 static void mmcPushFrame(mmcPlan *p) {
+    mmcEnsureDbs();
     mmcComputeBefore(p);
     if (mmc.nframes == mmc.capframes) {
         mmc.capframes = mmc.capframes ? mmc.capframes * 2 : 4;

@@ -118,6 +118,16 @@ proc mmc_string_cmds {} {
 start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no}} {
     r select 9
 
+    test {MM content: the first write after a start can be an element write to a missing key} {
+        foreach cmd {{srem mmc:none m} {hdel mmc:none f} {zrem mmc:none m}} {
+            assert_equal 0 [r {*}$cmd]
+            restart_server 0 true false
+            r select 9
+        }
+        assert_equal PONG [r ping]
+        assert_equal OK [r debug mm-digest-check]
+    }
+
     test {MM content: each string write keeps the digest equal to a computation from the data} {
         set full [status r mm_content_full_writes]
         set recomputes [status r mm_content_recomputes]
