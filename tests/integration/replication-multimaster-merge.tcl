@@ -265,6 +265,57 @@ start_server {overrides {save {}}} {
 }
 }
 
+start_server {tags {"repl external:skip"} overrides {save {}}} {
+start_server {overrides {save {} appendonly yes appendfsync always aof-replication-offset yes}} {
+    set primary [srv -1 client]
+    set primary_host [srv -1 host]
+    set primary_port [srv -1 port]
+    set node [srv 0 client]
+
+    test {MM merge sync: after a restart from the AOF, the replication ID of the primary is not used with multi-master} {
+        $node replicaof $primary_host $primary_port
+        wait_for_condition 100 100 {
+            [status $node master_link_status] eq {up} && [status $node aof_rewrite_in_progress] == 0
+        } else {
+            fail "the node did not connect"
+        }
+        $primary set mm:aof:id v
+        wait_for_condition 100 100 {
+            [$node get mm:aof:id] eq {v} && [status $primary master_repl_offset] == [status $node master_repl_offset]
+        } else {
+            fail "the node did not get the write"
+        }
+        set primary_replid [status $primary master_replid]
+        exec kill -9 [srv 0 pid]
+        set fd [open [srv 0 config_file] a]
+        puts $fd "active-replica yes"
+        puts $fd "multi-master yes"
+        close $fd
+        restart_server 0 true false
+        set node [srv 0 client]
+        verify_log_message 0 "*Restored replication ID $primary_replid*" 0
+        verify_log_message 0 "*Multi-master: the replication ID in the RDB can be shared with other nodes*" 0
+        assert_equal 1 [status $node mm_own_replid]
+        assert {[status $node master_replid] ne $primary_replid}
+        assert {[status $node master_replid2] ne $primary_replid}
+        assert_equal v [$node get mm:aof:id]
+    }
+
+    test {MM merge sync: the own replication ID is kept after a restart from the AOF} {
+        $node bgrewriteaof
+        waitForBgrewriteaof $node
+        $node set mm:aof:own v
+        set replid [status $node master_replid]
+        exec kill -9 [srv 0 pid]
+        restart_server 0 true false
+        set node [srv 0 client]
+        verify_log_message 0 "*Restored replication ID $replid*" 0
+        assert_equal 1 [status $node mm_own_replid]
+        assert_equal $replid [status $node master_replid2]
+    }
+}
+}
+
 start_server {tags {"repl external:skip"} overrides {save {} forkless-infrastructure-enabled yes forkless-policy prefer-forkless}} {
     test {MM merge: with multi-master a save is fork-based, also with forkless-policy prefer-forkless} {
         r set mm:forkless:a 1
