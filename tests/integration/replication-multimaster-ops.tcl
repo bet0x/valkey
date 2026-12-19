@@ -3673,9 +3673,9 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         wait_for_condition 100 100 {[$R get o:ov] eq [$M get o:ov-seq]} else {fail "the replica differs"}
     }
 
-    test {MM ops: an input batch of a peer link ends when its late frames cost more than a few rewinds} {
+    test {MM ops: an input batch of a peer link ends when the rewinds of its late frames reach the hard cost} {
         set t [expr {[clock microseconds] + 5000000}]
-        set n 20000
+        set n 70000
         set late {}
         for {set k 0} {$k < 4} {incr k} {
             set frames [list "$t SET KEY [string repeat a 32]"]
@@ -3700,6 +3700,40 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
             assert_equal $want [$M get o:bc$k]
         }
         assert_equal OK [$M debug mm-ops-check]
+    }
+
+    test {MM ops: the late frames of keys with logs longer than the batch cost share one rewind of each key} {
+        set t [expr {[clock microseconds] + 5000000}]
+        set n 34000
+        set late {}
+        for {set k 0} {$k < 2} {incr k} {
+            set frames [list "$t SET KEY [string repeat a 32]"]
+            for {set i 1} {$i <= $n} {incr i} {lappend frames "[expr {$t + 10 * $i}] OP APPEND x"}
+            set mine {}
+            for {set i 30} {$i >= 1} {incr i -1} {lappend mine "[expr {$t + 10 * $i + 5}] OP SETRANGE 100 z$i"}
+            mmo_apply_bulk o:lt-seq$k [lsort -integer -index 0 [concat $frames $mine]]
+            mmo_apply_bulk o:lt$k $frames
+            lappend late $mine
+        }
+        set rw [s mm_ops_rewinds]
+        set c [valkey_deferring_client 0]
+        $c select 9
+        $c read
+        $c replconf capa rreplay-peer
+        $c read
+        for {set i 0} {$i < 30} {incr i} {
+            for {set k 0} {$k < 2} {incr k} {
+                set fr [mmo_frame o:lt$k [lindex $late $k $i]]
+                $c rreplay [lindex $fr 0] 9 [incr ::mmo_rid] [lindex $fr 1] {*}[lrange $fr 2 end]
+            }
+        }
+        $c flush
+        for {set i 0} {$i < 60} {incr i} {$c read}
+        $c close
+        assert_lessthan [expr {[s mm_ops_rewinds] - $rw}] 10
+        for {set k 0} {$k < 2} {incr k} {assert_equal [$M get o:lt-seq$k] [$M get o:lt$k]}
+        assert_equal OK [$M debug mm-ops-check]
+        wait_for_condition 100 100 {[$R get o:lt1] eq [$M get o:lt-seq1]} else {fail "the replica differs"}
     }
 
     test {MM ops: a full write in an input batch after late frames of its key gives the value of the clock order} {

@@ -46,6 +46,8 @@
 #define MMO_BLOCK 511
 #define MMO_SMALL_STRING 4096
 #define MMO_BATCH_COST_MAX 65536
+#define MMO_BATCH_COST_HARD (8 * MMO_BATCH_COST_MAX)
+#define MMO_BATCH_FRAME_COST 64
 
 uint64_t replicationMMNextLocalClock(void);
 int replicationMMOpIsFresh(int dbid, robj *keyobj, sds elem, uint64_t ts, const char *tie_break);
@@ -191,6 +193,7 @@ static struct {
     int batch;
     list *pending;
     size_t batch_cost;
+    size_t batch_frames;
     unsigned long long batches;
     unsigned long long batched;
 } mmo;
@@ -407,7 +410,7 @@ static void mmoKeyFree(mmoKey *k) {
         if (ln) listDelNode(mmo.pending, ln);
         if (listLength(mmo.pending) == 0) {
             server.mm_ops_pending = 0;
-            mmo.batch_cost = 0;
+            mmo.batch_cost = mmo.batch_frames = 0;
         }
     }
     zfree(k->pend);
@@ -2673,6 +2676,7 @@ static int mmoQueue(mmoKey *k, mmoEntry *x) {
         k->pcost = k->n - pos;
     }
     mmo.batch_cost++;
+    mmo.batch_frames++;
     if (k->npend++ == 0) {
         if (mmo.pending == NULL) mmo.pending = listCreate();
         listAddNodeTail(mmo.pending, k);
@@ -2696,7 +2700,7 @@ static void mmoKeyFlush(mmoKey *k) {
     if (ln) listDelNode(mmo.pending, ln);
     if (listLength(mmo.pending) == 0) {
         server.mm_ops_pending = 0;
-        mmo.batch_cost = 0;
+        mmo.batch_cost = mmo.batch_frames = 0;
     }
     unsigned long long undone = mmo.undone;
     while (n > 1 && mmo.undone - undone <= k->n - mmoUpper(k, p[0]->ts, p[0]->tb) && mmoApplyNow(k, p[0], 2) >= 0) {
@@ -2741,11 +2745,16 @@ void mmOpsBatchBegin(void) {
     mmo.batch++;
 }
 
-/* Return 1 if the pending frames of the batch cost about MMO_BATCH_COST_MAX entries to apply: the batch must end. The cost of a
- * key is two times the entries that are newer than its oldest pending frame (the undo and the redo of one rewind), and
- * each pending frame costs one. */
+/* Return 1 if the pending frames of the batch cost enough entries to apply: the batch must end. The cost of a key is two
+ * times the entries that are newer than its oldest pending frame (the undo and the redo of one rewind), and each pending
+ * frame costs one. The batch ends at MMO_BATCH_COST_MAX when its frames pay for their rewinds (at most
+ * MMO_BATCH_FRAME_COST for each frame), else at MMO_BATCH_COST_HARD. A rewind of a key with a long log costs more than
+ * MMO_BATCH_COST_MAX: if the batch ended at it, each late frame of such keys had a rewind of its own, and a link with
+ * many late frames (after a full sync of a peer) took hours to catch up while the flow control held the writes. The
+ * frames that come after it in the batch share the rewind. */
 int mmOpsBatchFull(void) {
-    return mmo.batch_cost >= MMO_BATCH_COST_MAX;
+    if (mmo.batch_cost >= MMO_BATCH_COST_HARD) return 1;
+    return mmo.batch_cost >= MMO_BATCH_COST_MAX && mmo.batch_cost <= MMO_BATCH_FRAME_COST * mmo.batch_frames;
 }
 
 /* End an input batch: at the end of the outer batch the pending frames apply. */
