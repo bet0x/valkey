@@ -1415,6 +1415,7 @@ typedef struct ClientReplicationData {
     sds replica_uuid;                    /* Optionally given by REPLCONF uuid */
     unsigned long long mm_moved_id;      /* REPLCONF mm-moved: the next frame with this replay id was moved from another node. */
     unsigned long long mm_boot;          /* REPLCONF mm-boot: the first replay id of the process of the origin of this link. */
+    list *mm_held_replies;               /* Peer link: the ACKs that wait for their frames to apply, in order. */
     int replica_version;                 /* Version on the form 0xMMmmpp. */
     short replica_capa;                  /* Replica capabilities: REPLICA_CAPA_* bitwise OR. */
     _Atomic(int) forkless_pending_close; /* Main thread asks the forkless save to hand this replica
@@ -3839,6 +3840,8 @@ int replicationMMLinkSlices(client *c);
 int replicationMMLinkSliceEnds(client *c, monotime start, int first);
 void replicationMMLinkSliceDone(monotime start);
 void replicationMMLinkSlicesStart(void);
+void replicationMMReleaseHeldReplies(void);
+void replicationMMStreamFrameDone(long long prev_offset);
 void replicationMMMergeYield(unsigned long steps);
 void replicationMMMergeYieldUnit(void);
 void replicationMMMergeLoadStarts(void);

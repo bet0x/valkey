@@ -1233,6 +1233,7 @@ int replicationMMWallclockOf(valkeyUpstreamRuntime *runtime, long long *offset, 
 }
 
 static void mmDigestUpstreamDiverged(valkeyUpstreamRuntime *runtime);
+static long long replicationMMAckOffset(long long reploff);
 
 static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
     if (runtime == NULL || runtime->replybuf == NULL) return C_OK;
@@ -13293,9 +13294,11 @@ static long long mmFlowOffsetTime(long long ack_off) {
 static void mmFlowReplicaAck(long long now) {
     static long long last_ms = 0, last_off = -1;
     client *p = server.primary;
-    if (p == NULL || p->flag.pre_psync || p->repl_data->reploff == last_off || now - last_ms < MM_FLOW_ACK_MS) return;
+    if (p == NULL || p->flag.pre_psync || now - last_ms < MM_FLOW_ACK_MS) return;
+    long long off = replicationMMAckOffset(p->repl_data->reploff);
+    if (off == last_off) return;
     last_ms = now;
-    last_off = p->repl_data->reploff;
+    last_off = off;
     replicationSendAck();
 }
 
@@ -17234,6 +17237,112 @@ int anyOtherReplicaWaitRdb(client *except_me) {
     return 0;
 }
 
+typedef struct rreplayHeldReply {
+    unsigned long long need;
+    long long replay_id;
+    int moved_slot;
+} rreplayHeldReply;
+
+static list *rreplay_held_clients = NULL;
+
+static void rreplayReplyNow(client *c, const rreplayHeldReply *h) {
+    if (h->moved_slot >= 0)
+        addReplyErrorFormat(c, "-MMMOVED %lld %d", h->replay_id, h->moved_slot);
+    else
+        addReplyLongLong(c, h->replay_id);
+}
+
+/* Reply to a frame on a peer link: its ACK (moved_slot -1) or -MMMOVED. The peer matches the replies with its replay
+ * queue in order. A frame that waits in the pending entries of a key (need, mmOpsAckNeedTake()) gets its reply when
+ * the key applied (replicationMMReleaseHeldReplies()), and the replies after it on the link wait too: else the peer
+ * removes the frame from its replay queue, and a crash before the frame applies loses it. */
+static void rreplayPeerReply(client *c, long long replay_id, int moved_slot, unsigned long long need) {
+    rreplayHeldReply h = {need, replay_id, moved_slot};
+    list *held = c->repl_data->mm_held_replies;
+    if ((held == NULL || listLength(held) == 0) && mmOpsAckReady(need)) {
+        rreplayReplyNow(c, &h);
+        return;
+    }
+    if (held == NULL) {
+        held = c->repl_data->mm_held_replies = listCreate();
+        listSetFreeMethod(held, zfree);
+    }
+    if (listLength(held) == 0) {
+        if (rreplay_held_clients == NULL) rreplay_held_clients = listCreate();
+        listAddNodeTail(rreplay_held_clients, c);
+    }
+    rreplayHeldReply *e = zmalloc(sizeof(*e));
+    *e = h;
+    listAddNodeTail(held, e);
+}
+
+/* Send the held replies of the peer links whose frames applied (rreplayPeerReply()). Called in beforeSleep() before
+ * the AOF write: with appendfsync always the reply goes after the frame is on the disk. */
+void replicationMMReleaseHeldReplies(void) {
+    if (rreplay_held_clients == NULL || listLength(rreplay_held_clients) == 0) return;
+    listIter li;
+    listNode *ln;
+    listRewind(rreplay_held_clients, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        client *c = listNodeValue(ln);
+        list *held = c->repl_data->mm_held_replies;
+        while (listLength(held)) {
+            listNode *hn = listFirst(held);
+            rreplayHeldReply *h = listNodeValue(hn);
+            if (!mmOpsAckReady(h->need)) break;
+            rreplayReplyNow(c, h);
+            listDelNode(held, hn);
+        }
+        if (listLength(held) == 0) listDelNode(rreplay_held_clients, ln);
+    }
+}
+
+typedef struct mmStreamHeld {
+    unsigned long long need;
+    long long off;
+} mmStreamHeld;
+
+static list *mm_stream_held = NULL;
+
+/* A command of the primary link is done (commandProcessed()), prev_offset is the offset before it. If it is a frame
+ * that waits in the pending entries of a key (mmOpsAckNeedTake()), the ACK offset of the stream (REPLCONF ACK, the
+ * apply lag of the flow control) stays before it until the key applied, as the ACK of a frame on a peer link
+ * (rreplayPeerReply()). The needs in the list only grow: a frame with a lower need applies with the frame before it. */
+void replicationMMStreamFrameDone(long long prev_offset) {
+    unsigned long long need = mmOpsAckNeedTake();
+    if (mmOpsAckReady(need)) return;
+    if (mm_stream_held == NULL) {
+        mm_stream_held = listCreate();
+        listSetFreeMethod(mm_stream_held, zfree);
+    }
+    listNode *tail = listLast(mm_stream_held);
+    if (tail && ((mmStreamHeld *)listNodeValue(tail))->need >= need) return;
+    mmStreamHeld *h = zmalloc(sizeof(*h));
+    h->need = need;
+    h->off = prev_offset;
+    listAddNodeTail(mm_stream_held, h);
+}
+
+/* The offset of the stream of the primary that this node applied: reploff, or the offset before the first frame that
+ * waits in the pending entries of a key (replicationMMStreamFrameDone()). */
+static long long replicationMMAckOffset(long long reploff) {
+    while (mm_stream_held && listLength(mm_stream_held)) {
+        listNode *ln = listFirst(mm_stream_held);
+        mmStreamHeld *h = listNodeValue(ln);
+        if (!mmOpsAckReady(h->need)) return h->off < reploff ? h->off : reploff;
+        listDelNode(mm_stream_held, ln);
+    }
+    return reploff;
+}
+
+static void rreplayHeldRepliesFree(client *c) {
+    if (c->repl_data->mm_held_replies == NULL) return;
+    listNode *ln = rreplay_held_clients ? listSearchKey(rreplay_held_clients, c) : NULL;
+    if (ln) listDelNode(rreplay_held_clients, ln);
+    listRelease(c->repl_data->mm_held_replies);
+    c->repl_data->mm_held_replies = NULL;
+}
+
 void initClientReplicationData(client *c) {
     if (c->repl_data) return;
     c->repl_data = (ClientReplicationData *)zcalloc(sizeof(ClientReplicationData));
@@ -17242,6 +17351,7 @@ void initClientReplicationData(client *c) {
 void freeClientReplicationData(client *c) {
     if (!c->repl_data) return;
     serverAssert(!clientHasPendingIO(c));
+    rreplayHeldRepliesFree(c);
     if (c->repl_data->repl_compression) {
         replicaCompressionState *compression = c->repl_data->repl_compression;
         streamCompressorFree(&compression->compressor);
@@ -18701,9 +18811,10 @@ static int rreplayClientIsOriginLink(client *c, sds origin) {
     return clientIsRReplayPeerLink(c) && c->repl_data->replica_uuid && !strcasecmp(c->repl_data->replica_uuid, origin);
 }
 
-/* Send the ACK of a frame on a peer link. A frame on the forward link of its origin also moves the progress of the origin. */
+/* Send the ACK of a frame on a peer link, when the frame applied (rreplayPeerReply()). A frame on the forward link of
+ * its origin also moves the progress of the origin. */
 static void rreplayAckPeer(client *c, sds origin, long long replay_id) {
-    addReplyLongLong(c, replay_id);
+    rreplayPeerReply(c, replay_id, -1, mmOpsAckNeedTake());
     if (!rreplayClientIsOriginLink(c, origin)) return;
     long long ts = 0;
     if (c->argc >= 6 && getLongLongFromObject(c->argv[4], &ts) != C_OK) ts = 0;
@@ -18754,6 +18865,7 @@ void rreplayCommand(client *c) {
     }
 
     preventCommandPropagation(c);
+    mmOpsAckNeedTake();
 
     if (c->argc < 5) {
         serverLog(LL_WARNING, "Invalid RREPLAY from primary: missing payload command");
@@ -18793,7 +18905,7 @@ void rreplayCommand(client *c) {
         int foreign = mmClusterForeignSlot(c->argv, c->argc);
         if (foreign >= 0) {
             server.mm_cluster_moved_rejected++;
-            addReplyErrorFormat(c, "-MMMOVED %llu %d", replay_id, foreign);
+            rreplayPeerReply(c, replay_id_ll, foreign, 0);
             return;
         }
     }
@@ -18814,6 +18926,7 @@ void rreplayCommand(client *c) {
     if (!moved && server.active_replica && server.multi_master && mmOriginProgressIsCopy(origin_uuid, replay_id)) {
         server.rreplay_progress_dropped++;
         if (from_primary_link) c->flag.skip_stream_proxy = 1;
+        mmOpsAckNeedPending();
         if (should_ack_peer_sender) rreplayAckPeer(c, origin_uuid, replay_id_ll);
         return;
     }
@@ -18821,6 +18934,7 @@ void rreplayCommand(client *c) {
     if (server.active_replica && server.multi_master && rreplaySeenCheckAdd(origin_uuid, replay_id) && !moved) {
         server.rreplay_range_dropped++;
         if (from_primary_link) c->flag.skip_stream_proxy = 1;
+        mmOpsAckNeedPending();
         if (should_ack_peer_sender) rreplayAckPeer(c, origin_uuid, replay_id_ll);
         return;
     }
@@ -18829,6 +18943,7 @@ void rreplayCommand(client *c) {
         if (from_primary_link) {
             c->flag.skip_stream_proxy = 1;
         }
+        mmOpsAckNeedPending();
         if (should_ack_peer_sender) rreplayAckPeer(c, origin_uuid, replay_id_ll);
         return;
     }
@@ -22883,7 +22998,7 @@ void replicationSendAck(void) {
         addReplyArrayLen(c, send_fack ? 5 : 3);
         addReplyBulkCString(c, "REPLCONF");
         addReplyBulkCString(c, "ACK");
-        addReplyBulkLongLong(c, c->repl_data->reploff);
+        addReplyBulkLongLong(c, replicationMMAckOffset(c->repl_data->reploff));
         if (send_fack) {
             addReplyBulkCString(c, "FACK");
             addReplyBulkLongLong(c, server.fsynced_reploff);

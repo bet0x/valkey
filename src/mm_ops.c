@@ -142,6 +142,7 @@ typedef struct mmoKey {
     mmoEntry **pend;
     size_t npend, cappend;
     size_t pcost;
+    unsigned long long pseq;
     int long_log;
 } mmoKey;
 
@@ -200,6 +201,8 @@ static struct {
     unsigned long long batch_start_queued;
     unsigned long long batches;
     unsigned long long batched;
+    unsigned long long pseq;
+    unsigned long long ack_need;
 } mmo;
 
 /* ---------------------------------------------------------------------------------------------------------------- */
@@ -2676,6 +2679,7 @@ static int mmoQueue(mmoKey *k, mmoEntry *x) {
     if (k->npend == 0 && pos == k->n) return -1;
     size_t at = mmoPendUpper(k, x);
     if (at > 0 && mmoEntryCmp(k->pend[at - 1], x) == 0) {
+        if (k->pseq > mmo.ack_need) mmo.ack_need = k->pseq;
         mmoEntryFree(x);
         return 0;
     }
@@ -2696,8 +2700,37 @@ static int mmoQueue(mmoKey *k, mmoEntry *x) {
         if (mmo.pending == NULL) mmo.pending = listCreate();
         listAddNodeTail(mmo.pending, k);
         server.mm_ops_pending = 1;
+        k->pseq = ++mmo.pseq;
     }
+    if (k->pseq > mmo.ack_need) mmo.ack_need = k->pseq;
     return 1;
+}
+
+/* The ACK of a frame on a peer link (rreplayCommand()) must not go before the frame applies: the peer then removes the
+ * frame from its replay queue, and a crash before the frame is in the data and the AOF of this node loses it. A frame
+ * that waits in the pending entries of a key (mmoQueue()) notes the sequence number of that key (the order in which
+ * the keys got their first pending frame). Return the highest number that the frames noted since the last call, and
+ * start again: 0 if no frame waits. */
+unsigned long long mmOpsAckNeedTake(void) {
+    unsigned long long need = mmo.ack_need;
+    mmo.ack_need = 0;
+    return need;
+}
+
+/* A copy of a frame (dropped because this node has it) can be a copy of a frame that waits: its ACK waits for all keys
+ * that have pending frames now. */
+void mmOpsAckNeedPending(void) {
+    if (mmo.pending && listLength(mmo.pending)) mmo.ack_need = mmo.pseq;
+}
+
+/* Return 1 if the frames that noted need (mmOpsAckNeedTake()) applied: no key with pending frames has a sequence
+ * number up to need. The keys apply in the order of their numbers (mmOpsFlushPendingUntil()), so the first pending key
+ * has the lowest number. A key that a client command applies before its turn keeps the ACKs until the keys before it
+ * apply. */
+int mmOpsAckReady(unsigned long long need) {
+    if (need == 0 || mmo.pending == NULL || listLength(mmo.pending) == 0) return 1;
+    mmoKey *k = listNodeValue(listFirst(mmo.pending));
+    return k->pseq > need;
 }
 
 /* Apply the pending entries of k (mmoQueue()) in clock order. An entry that goes in without a rewind (it commutes, or

@@ -481,3 +481,85 @@ start_server {overrides {save {} appendonly yes appendfsync always aof-use-rdb-p
     }
 }
 }
+
+# A late string frame on a peer link can wait for the slices of later event loop turns (mm_ops_pending_keys). Its ACK
+# must not go to the peer before the frame applies: the peer then removes the frame from its replay queue, and a crash
+# before the frame is in the AOF loses it. Here B is the only upstream of A (A sends its frames to B on its forward link,
+# B has no upstream, so no restart repair merges into B): the replay queue of A is the only copy.
+start_server {tags {"repl external:skip"} overrides {save {}}} {
+start_server {overrides {save {} appendonly yes appendfsync always}} {
+    set A [srv -1 client]
+    set B [srv 0 client]
+    foreach n [list $A $B] {
+        $n config set active-replica yes
+        $n config set multi-master yes
+        $n config set replica-read-only no
+        $n config set repl-diskless-sync-delay 0
+        $n debug mm-gc-pause 1
+    }
+    $A config set multi-master-no-forward yes
+
+    test {MM AOF: a crash before the late string frames of a peer apply does not lose them} {
+        $A replicaof add [srv 0 host] [srv 0 port]
+        wait_for_condition 100 100 {[status $A master_link_status] eq {up}} else {fail "A did not connect to B"}
+        set nk 8
+        set n 25000
+        for {set k 0} {$k < $nk} {incr k} {$A set lk:$k [string repeat a 32]}
+        wait_for_condition 100 50 {[$B exists lk:[expr {$nk - 1}]] == 1} else {fail "B did not get the keys of A"}
+        wait_for_condition 100 50 {[status $A mm_pending_frames] == 0} else {fail "A did not get the ACKs of B"}
+
+        # A writes the frames in one input batch and then sleeps, so it sends them later. In that time B appends newer
+        # entries to the same keys: the frames of A are late on B and need a rewind of each key.
+        set sleep 6
+        set ca [valkey_deferring_client -1]
+        set buf {}
+        for {set k 0} {$k < $nk} {incr k} {append buf [format_command setrange lk:$k 40 late$k]}
+        append buf [format_command debug sleep $sleep]
+        $ca write $buf
+        $ca flush
+        set start [clock milliseconds]
+        after 200
+        set cb [valkey_deferring_client 0]
+        set buf {}
+        for {set i 0} {$i < $n} {incr i} {
+            for {set k 0} {$k < $nk} {incr k} {append buf [format_command append lk:$k x]}
+        }
+        $cb write $buf
+        $cb flush
+        wait_for_condition 200 50 {[$B strlen lk:[expr {$nk - 1}]] == 32 + $n} else {fail "B did not apply its writes"}
+        $cb close
+        assert_lessthan [expr {[clock milliseconds] - $start}] [expr {$sleep * 1000 - 500}]
+
+        # Kill B while keys of the frames are pending, after A got the ACKs if they go before the frames apply.
+        set dir [file join [lindex [$B config get dir] 1] [lindex [$B config get appenddirname] 1]]
+        $B config rewrite
+        wait_for_condition 20000 1 {[status $B mm_ops_pending_keys] > 0} else {fail "the late frames did not wait on B: rw [status $B mm_ops_rewinds] b [status $B mm_ops_batched] e [status $B mm_ops_entries] A [status $A mm_pending_frames] it [status $B mm_link_iteration_max_us]"}
+        while {[status $A mm_pending_frames] > 0 && [status $B mm_ops_pending_keys] > 4} {}
+        exec kill -9 [srv 0 pid]
+        for {set k 0} {$k <= $nk} {incr k} {$ca read}
+        $ca close
+        set aof {}
+        foreach f [glob -directory $dir *] {
+            set fd [open $f rb]
+            append aof [read $fd]
+            close $fd
+        }
+        set missing 0
+        for {set k 0} {$k < $nk} {incr k} {
+            if {[string first late$k $aof] < 0} {incr missing}
+        }
+        assert_morethan $missing 0
+
+        restart_server 0 true false
+        set B [srv 0 client]
+        wait_for_condition 100 100 {[status $A master_link_status] eq {up}} else {fail "A did not connect to B again"}
+        set want [string cat [string repeat a 32] [string repeat \x00 8] late0 [string repeat x $n]]
+        assert_equal $want [$A get lk:0]
+        for {set k 0} {$k < $nk} {incr k} {
+            wait_for_condition 100 100 {[$B get lk:$k] eq [$A get lk:$k]} else {fail "B lost the late frame of lk:$k"}
+        }
+        wait_for_condition 100 50 {[status $A mm_pending_frames] == 0} else {fail "A did not get the ACKs of B"}
+        wait_for_digest_match [list $A $B]
+    }
+}
+}

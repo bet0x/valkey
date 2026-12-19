@@ -4529,6 +4529,7 @@ void commandProcessed(client *c) {
          * just processed (e.g. a command was backfilled into querybuf without
          * updating qb_applied). */
         serverAssert(c->repl_data->reploff > prev_offset);
+        if (c->flag.primary && server.mm_ops_pending) replicationMMStreamFrameDone(prev_offset);
     }
 
     /* If the client is replicated we need to compute the difference

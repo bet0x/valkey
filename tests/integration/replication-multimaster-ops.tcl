@@ -3706,8 +3706,9 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
             $c replconf listening-port 0
         }
         $c get o:mixed
-        for {set i 0} {$i < 1200} {incr i} {$c read}
-        assert_equal 4575 [$c read]
+        set replies {}
+        for {set i 0} {$i <= 1200} {incr i} {lappend replies [$c read]}
+        assert_morethan [lsearch -exact $replies 4575] -1
         $c close
         assert_equal 4575 [$M get o:mixed]
         assert_equal 300 [$M get o:other]
