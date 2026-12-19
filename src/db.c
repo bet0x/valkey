@@ -2314,6 +2314,7 @@ static keyStatus expireIfNeededWithDictIndex(serverDb *db, robj *key, robj *val,
     } else {
         if (!keyIsExpiredWithDictIndexImpl(db, key, dict_index)) return KEY_VALID;
     }
+    if (server.mm_expire_hold && replicationMMExpireHeld(db, key)) return KEY_VALID;
     expirationPolicy policy = getExpirationPolicyWithFlags(flags);
     if (policy == POLICY_IGNORE_EXPIRE) /* Ignore keys expiration. treat all keys as valid. */
         return KEY_VALID;

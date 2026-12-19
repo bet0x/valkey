@@ -2636,6 +2636,7 @@ struct valkeyServer {
     unsigned long long mm_expire_split;                          /* Expires of keys with a write newer than the expire: the newer writes stay. */
     long long mm_expire_same_when;                               /* The expire time of an MMEXPIRED that this node applies as its own expire (no frame), or -1. */
     list *mm_expire_pending;                                     /* Keys of local writes with a clock after the TTL of the key (replicationMMExpirePendingRun()). */
+    int mm_expire_hold;                                          /* > 0: a replayed write holds the lazy expire of some keys (replicationMMExpireHeld()). */
     unsigned long long rreplay_relay_tree_skipped;               /* Relays to an upstream that the link-state tree of the origin made unnecessary. */
     long long mvcc_rdb_clock_max_entries;                        /* Configurable cap for persisted MVCC key clocks in RDB AUX. */
     long long mvcc_tombstone_max_age;                            /* Seconds. MVCC clocks of deleted keys and elements older than this are removed. 0: never. */
@@ -3907,6 +3908,7 @@ void replicationMVCCKeyExpired(int dbid, robj *key, long long when);
 void replicationMMExpireSend(int dbid, robj *key, long long when);
 void replicationMVCCKeyExpireDeleted(int dbid, robj *key, long long when);
 void replicationMMExpirePendingRun(void);
+int replicationMMExpireHeld(serverDb *db, robj *key);
 /* The clock of the expire of a key with the absolute TTL when (ms): the last microsecond of the millisecond when. A key is
  * expired when the time is after when (timestampIsExpired()), so a write with a clock in the millisecond when was for the key. */
 static inline uint64_t mmExpireClock(long long when) {

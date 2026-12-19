@@ -17,6 +17,21 @@ proc mmo_state {r key} {
     list [$r type $key] [$r debug digest-value $key] [$r pexpiretime $key]
 }
 
+# The value of a key as one list: the type, the value in a fixed order, and the absolute TTL.
+proc mmo_value {n k} {
+    set t [$n type $k]
+    switch $t {
+        hash {set v [lsort -stride 2 [$n hgetall $k]]}
+        set {set v [lsort [$n smembers $k]]}
+        zset {set v [$n zrange $k 0 -1 withscores]}
+        list {set v [$n lrange $k 0 -1]}
+        stream {set v [lmap e [$n xrange $k - +] {lindex $e 0}]}
+        string {set v [$n get $k]}
+        default {set v {}}
+    }
+    list $t $v [$n pexpiretime $k]
+}
+
 proc mmo_peer {level} {
     set peer [valkey_client $level]
     $peer select 9
@@ -1262,18 +1277,21 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
     }
 
     test {MM ops: an expire before a newer write keeps the fields and members that have only partial writes newer than the expire, and runs no log after a newer write of the key} {
-        lassign [mmo_ttl_clocks] t at m
+        set t [expr {[clock microseconds] + 70000000}]
+        set x [expr {$t / 1000 + 50}]
+        set w "[expr {$t + 10}] PEXPIREAT KEY $x"
         set split [status r mm_expire_split]
-        mmo_apply $peer o:tw:sh [list "$t HSET KEY f 1" "[expr {$t + 100}] OP HINCRBY g 2" "[expr {$t + 200}] OP HINCRBYFLOAT f 0.5" "$m PEXPIREAT KEY $at"]
-        mmo_apply $peer o:tw:sz [list "$t ZADD KEY 1 a" "[expr {$t + 100}] OP ZINCRBY 2 b" "$m PEXPIREAT KEY $at"]
+        mmo_apply $peer o:tw:sh [list "$t HSET KEY f 1" "[expr {$t + 100000}] OP HINCRBY g 2" "[expr {$t + 200000}] OP HINCRBYFLOAT f 0.5" "[expr {$t + 300000}] HSET KEY h 1" $w]
+        mmo_apply $peer o:tw:sz [list "$t ZADD KEY 1 a" "[expr {$t + 100000}] OP ZINCRBY 2 b" "[expr {$t + 300000}] ZADD KEY 3 c" $w]
         assert_equal [expr {$split + 2}] [status r mm_expire_split]
+        lassign [mmo_ttl_clocks] t at m
         mmo_apply $peer o:tw:sd [list "$t DEL KEY" "[expr {$t + 10}] HSET KEY f 1" "[expr {$t + 100}] OP HINCRBY g 2"]
         set undone [status r mm_ops_undone]
         mmo_apply $peer o:tw:sd [list "$m PEXPIREAT KEY $at"]
-        assert_equal [list $undone [expr {$split + 3}]] [list [status r mm_ops_undone] [status r mm_expire_split]]
+        assert_equal [list $undone [expr {$split + 2}]] [list [status r mm_ops_undone] [status r mm_expire_split]]
         assert_equal [list {f 1 g 2} $at] [list [lsort -stride 2 [r hgetall o:tw:sd]] [r pexpiretime o:tw:sd]]
-        assert_equal [list {f 1.5 g 2} $at] [list [lsort -stride 2 [r hgetall o:tw:sh]] [r pexpiretime o:tw:sh]]
-        assert_equal [list {a 1 b 2} $at] [list [r zrange o:tw:sz 0 -1 withscores] [r pexpiretime o:tw:sz]]
+        assert_equal [list {f 0.5 g 2 h 1} -1] [list [lsort -stride 2 [r hgetall o:tw:sh]] [r pexpiretime o:tw:sh]]
+        assert_equal [list {b 2 c 3} -1] [list [r zrange o:tw:sz 0 -1 withscores] [r pexpiretime o:tw:sz]]
         wait_for_condition 50 100 {[mmo_state $B o:tw:sh] eq [mmo_state r o:tw:sh] && [mmo_state $B o:tw:sz] eq [mmo_state r o:tw:sz]} else {
             fail "the nodes differ"
         }
@@ -1322,6 +1340,87 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         assert_equal $digest [r debug digest]
         assert_equal $states [lmap k {o:tw:aof o:tw:aofx o:tw:aofy} {mmo_state r $k}]
         assert_equal OK [r debug mm-digest-check]
+    }
+
+    test {MM ops: a full or element write that is older than a TTL write with a TTL before its clock keeps the key and the TTL in any order} {
+        lassign [mmo_ttl_clocks] t at m
+        set w "$m PEXPIREAT KEY $at"
+        set y [expr {$t + 150}]
+        set split [status r mm_expire_split]
+        set cases [list \
+            h "$t HSET KEY f 1 g 1" "$y HSET KEY g 5" {hash {f 1 g 5}} \
+            hd "$t HSET KEY f 1 g 1" "$y HDEL KEY g" {hash {f 1}} \
+            z "$t ZADD KEY 1 a" "$y ZADD KEY 2 b" {zset {a 1 b 2}} \
+            s "$t SADD KEY a" "$y SADD KEY b" {set {a b}} \
+            k "$t SET KEY 1" "$y SET KEY 2 KEEPTTL" {string 2} \
+            v "$t SET KEY 1" "$y SET KEY 2" {string 2} \
+            l "$t RPUSH KEY a" "$y RPUSH KEY b" {list {a b}} \
+            x "$t XADD KEY 1-1 f a" "$y XADD KEY 2-1 f b" {stream {1-1 2-1}} \
+            c "$t SADD KEY a" "$y HSET KEY g 5" {hash {g 5}} \
+        ]
+        foreach {name base late want} $cases {
+            mmo_converge $peer o:te:$name [list $base] [list $late $w]
+            assert_equal [list {*}$want $at] [mmo_value r o:te:$name:1]
+        }
+        assert_equal $split [status r mm_expire_split]
+        foreach {name base late want} $cases {
+            foreach i {0 1} {
+                wait_for_condition 50 100 {[mmo_value $B o:te:$name:$i] eq [mmo_value r o:te:$name:$i]} else {
+                    fail "o:te:$name:$i differs: r=[mmo_value r o:te:$name:$i] B=[mmo_value $B o:te:$name:$i]"
+                }
+            }
+        }
+        assert_equal OK [r debug mm-ops-check]
+    }
+
+    test {MM ops: a write that makes a key after a TTL write of the missing key with a TTL before the write gives no TTL and no expire} {
+        lassign [mmo_ttl_clocks] t at m
+        set split [status r mm_expire_split]
+        set expired [status r expired_keys]
+        mmo_apply $peer o:tk:h [list "$m PEXPIREAT KEY $at" "[expr {$m + 100}] HSET KEY f 1"]
+        mmo_apply $peer o:tk:k [list "$m PEXPIREAT KEY $at" "[expr {$m + 100}] SET KEY a KEEPTTL"]
+        assert_equal [list hash {f 1} -1] [mmo_value r o:tk:h]
+        assert_equal [list string a -1] [mmo_value r o:tk:k]
+        assert_equal [list $split $expired] [list [status r mm_expire_split] [status r expired_keys]]
+    }
+
+    test {MM ops: an element write with the time of a TTL write with a TTL before it is before or after it by the tie-break in any order} {
+        lassign [mmo_ttl_clocks] t at m
+        set ob [format "7%039d" [incr ::mmo_ocount]]
+        set ow [format "7%039d" [incr ::mmo_ocount]]
+        set oa [format "7%039d" [incr ::mmo_ocount]]
+        set w "$m @$ow PEXPIREAT KEY $at"
+        set za "$m @$oa HSET KEY g 5"
+        set zb "$m @$ob HSET KEY g 5"
+        mmo_converge_orders o:tt:a [list "$t HSET KEY f 1"] [list [list $w $za] [list $za $w]]
+        assert_equal [list hash {g 5} -1] [mmo_value r o:tt:a:0]
+        mmo_converge_orders o:tt:b [list "$t HSET KEY f 1"] [list [list $zb $w] [list $w $zb]]
+        assert_equal [list hash {f 1 g 5} $at] [mmo_value r o:tt:b:0]
+    }
+
+    test {MM ops: a write that is newer than a TTL write with a TTL before the clock of the TTL write expires the key at that clock in any order} {
+        lassign [mmo_ttl_clocks] t at m
+        set w "$m PEXPIREAT KEY $at"
+        set y [expr {$t + 150}]
+        set z [expr {$m + 150}]
+        set cases [list \
+            h "$t HSET KEY f 1" [list "$z HSET KEY g 5" "$y HSET KEY e 1" $w] {hash {g 5}} \
+            z "$t ZADD KEY 1 a" [list "$z ZADD KEY 5 b" "$y ZADD KEY 2 c" $w] {zset {b 5}} \
+            s "$t SADD KEY a" [list "$z SADD KEY b" "$y SADD KEY c" $w] {set b} \
+            k "$t SET KEY 1" [list "$z SET KEY 2 KEEPTTL" "$y SET KEY 3 KEEPTTL" $w] {string 2} \
+            o "$t HSET KEY f 1" [list "[expr {$m + 100}] OP HINCRBY g 5" "$y HSET KEY e 1" $w] {hash {g 5}} \
+            p "$t HSET KEY f 1" [list "$z HSET KEY g 5" "$y OP HINCRBY e 1" $w] {hash {g 5}} \
+        ]
+        foreach {name base frames want} $cases {
+            mmo_converge $peer o:tn:$name [list $base] $frames
+            assert_equal [list {*}$want -1] [mmo_value r o:tn:$name:0]
+        }
+        foreach {name base frames want} $cases {
+            wait_for_condition 50 100 {[mmo_value $B o:tn:$name:0] eq [mmo_value r o:tn:$name:0]} else {
+                fail "o:tn:$name:0 differs: r=[mmo_value r o:tn:$name:0] B=[mmo_value $B o:tn:$name:0]"
+            }
+        }
+        assert_equal OK [r debug mm-ops-check]
     }
 }}
 
@@ -1674,6 +1773,62 @@ start_server {overrides {save {}}} {
         foreach k {m:xr m:xr2} {
             wait_for_condition 50 100 {[mmo_same [list $A $B $R] $k]} else {
                 fail "the TTL of $k differs: A=[$A pexpiretime $k] B=[$B pexpiretime $k] R=[$R pexpiretime $k]"
+            }
+        }
+    }
+
+    test {MM ops: writes before and after a TTL write with a TTL before its clock give the same keys on the nodes and the replica} {
+        set t [expr {[clock microseconds] + 70000000}]
+        set at [expr {[clock milliseconds] + 60000}]
+        set m [expr {$t + 1000000}]
+        set cases [list \
+            m:te:h [list "$t HSET KEY f 1" "$m PEXPIREAT KEY $at" "[expr {$t + 150}] HSET KEY g 5"] {hash {f 1 g 5}} $at \
+            m:te:k [list "$t SET KEY 1" "$m PEXPIREAT KEY $at" "[expr {$t + 150}] SET KEY 2"] {string 2} $at \
+            m:tn:h [list "$t HSET KEY f 1" "[expr {$m + 150}] HSET KEY g 5" "$m PEXPIREAT KEY $at" "[expr {$t + 150}] HSET KEY e 1"] {hash {g 5}} -1 \
+            m:tn:z [list "$t ZADD KEY 1 a" "$m PEXPIREAT KEY $at" "[expr {$m + 150}] ZADD KEY 2 b"] {zset {b 2}} -1 \
+        ]
+        set p [mmo_peer -1]
+        foreach {k frames want ttl} $cases {
+            foreach f $frames {
+                set fr [mmo_frame $k $f]
+                $p rreplay [lindex $fr 0] 9 [incr ::mmo_rid] [lindex $fr 1] {*}[lrange $fr 2 end]
+            }
+            assert_equal [list {*}$want $ttl] [mmo_value $A $k]
+        }
+        $p close
+        foreach {k frames want ttl} $cases {
+            wait_for_condition 50 100 {[mmo_same [list $A $B $R] $k]} else {
+                fail "$k differs: A=[mmo_value $A $k] B=[mmo_value $B $k] R=[mmo_value $R $k]"
+            }
+        }
+    }
+
+    test {MM ops: a local write after a local TTL write with a TTL before the clock of the node expires the key at the clock of the TTL write on the nodes and the replica} {
+        set t [expr {[clock microseconds] + 70000000}]
+        set at [expr {[clock milliseconds] + 60000}]
+        set cases {
+            m:lt:h {HSET KEY f 1} {hset KEY g 5} {hash {g 5}}
+            m:lt:k {SET KEY 1} {set KEY 2 keepttl} {string 2}
+            m:lt:v {SET KEY 1} {set KEY 2} {string 2}
+            m:lt:i {SET KEY 1} {incrby KEY 5} {string 5}
+            m:lt:z {ZADD KEY 1 a} {zadd KEY 2 b} {zset {b 2}}
+        }
+        set p [mmo_peer -1]
+        foreach {k base write want} $cases {
+            set fr [mmo_frame $k [list $t {*}$base]]
+            $p rreplay [lindex $fr 0] 9 [incr ::mmo_rid] [lindex $fr 1] {*}[lrange $fr 2 end]
+        }
+        $p close
+        $A rpush m:lt:l a
+        lappend cases m:lt:l {} {rpush KEY b} {list b}
+        foreach {k base write want} $cases {
+            $A pexpireat $k $at
+            $A {*}[string map [list KEY $k] $write]
+            assert_equal [list {*}$want -1] [mmo_value $A $k]
+        }
+        foreach {k base write want} $cases {
+            wait_for_condition 50 100 {[mmo_same [list $A $B $R] $k]} else {
+                fail "$k differs: A=[mmo_value $A $k] B=[mmo_value $B $k] R=[mmo_value $R $k]"
             }
         }
     }
