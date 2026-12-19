@@ -808,6 +808,38 @@ start_server {overrides {save {}}} {
 }
 }
 
+# The merge of a full sync is a part of the load: a key whose TTL ended, and that no command read (active expire is
+# off), does not expire in the merge. It expires after the merge, with the merged elements and the merged TTL.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    set A [srv -1 client]
+    set B [srv 0 client]
+
+    test {MM merge: a key whose TTL ended does not expire in the merge, and expires after it on each node} {
+        foreach n [list $A $B] { $n debug set-active-expire 0 }
+        $A hset mm:mtl f a h c
+        $B hset mm:mtl g b
+        $B pexpire mm:mtl 200
+        after 300
+        $B replicaof add [srv -1 host] [srv -1 port]
+        wait_for_condition 100 100 {
+            [status $B master_link_status] eq {up} && [status $B master_sync_in_progress] == 0
+        } else {
+            fail "B did not merge the data of A"
+        }
+        assert_equal 1 [$B dbsize]
+        assert_equal OK [$B debug mm-digest-check]
+        assert_equal 0 [$B exists mm:mtl]
+        wait_for_condition 100 100 {
+            [$A dbsize] == 0 && [$B dbsize] == 0
+        } else {
+            fail "a node keeps the expired key: A=[$A dbsize] B=[$B dbsize]"
+        }
+        wait_for_digest_match [list $A $B]
+    }
+}
+}
+
 # A disk-based full sync with merge does not flush the received RDB file to the disk: the file is merged and removed.
 # The fsync shim makes each fsync take 3 seconds.
 set mm_fsync_file [tmpfile fsync_delay]
