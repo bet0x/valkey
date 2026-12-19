@@ -1735,6 +1735,67 @@ start_server {overrides {save {}}} {
         }
         assert_equal 1 [status $R2 mm_rules]
     }
+
+    # The key clock part of mm_digest: a node without multi-master has no content terms.
+    proc mmr_clocks {r} {
+        set all 0x[status $r mm_digest]
+        set content 0x[status $r mm_content_digest]
+        format %016llx [expr {$all ^ $content}]
+    }
+
+    # Send the frames of a node without list IDs and stream elements that make a multi-master node send a full-value
+    # repair of a list or stream key, for keys with the suffix sfx: an old stream trim (key x), an old DEL of a list that
+    # such a frame changed (key l), an old list write that is concurrent with a newer one (key c), an old write of another
+    # type over such a list (key t), and an LMOVE whose source lost a type conflict (destination md). Return the number of
+    # repairs and the key clocks of N, R and R2, and if the keys are the same on the three nodes, when the replicas have
+    # the frames.
+    proc mmr_repair_case {N R R2 sfx} {
+        set p [valkey_client -2]
+        $p select 9
+        assert_equal OK [$p replconf capa rreplay-peer]
+        set origin [format %040d [incr ::mmr_origin]]
+        set ts [clock microseconds]
+        set rid 0
+        set before [list [status $N mvcc_sequence_repairs] [status $R mvcc_sequence_repairs] [status $R2 mvcc_sequence_repairs]]
+        foreach f [list {1000 XADD x 1-1 f a} {1100 XADD x 2-1 f b} {1200 XADD x 3-1 f c} {2000 XTRIM x MAXLEN 2} \
+                        {100 RPUSH l base} {300 LPUSH l x} {200 DEL l} \
+                        {100 RPUSH c base} {300 LPUSH c b} {200 LPUSH c a} \
+                        {100 RPUSH t base} {300 LPUSH t x} {200 HSET t f v} \
+                        {3000 HSET ms f v} {1000 RPUSH md a} [list 2000 LMOVE ms mmr:md:$sfx LEFT RIGHT]] {
+            $p rreplay $origin 9 [incr rid] [expr {$ts + [lindex $f 0]}] [lindex $f 1] mmr:[lindex $f 2]:$sfx {*}[lrange $f 3 end]
+        }
+        $p close
+        $N incr mmr:sentinel
+        wait_for_condition 100 100 {
+            [$R2 get mmr:sentinel] eq [$N get mmr:sentinel]
+        } else {
+            fail "the frames did not reach the replicas"
+        }
+        set repairs {}
+        foreach n [list $N $R $R2] b $before {lappend repairs [expr {[status $n mvcc_sequence_repairs] - $b}]}
+        set same 1
+        foreach k {x l c t ms md} {
+            set v [$N debug digest-value mmr:$k:$sfx]
+            if {[$R debug digest-value mmr:$k:$sfx] ne $v || [$R2 debug digest-value mmr:$k:$sfx] ne $v} {set same 0}
+        }
+        return [list $repairs [list [mmr_clocks $N] [mmr_clocks $R] [mmr_clocks $R2]] $same]
+    }
+
+    test {A replica of a multi-master node makes no full-value repair of a list or stream key: it gets the repair of its primary} {
+        lassign [mmr_repair_case $N $R $R2 e] repairs clocks same
+        assert_equal {5 0 0} $repairs
+        assert_equal 1 $same
+        assert_equal [lrepeat 3 [lindex $clocks 0]] $clocks
+    }
+
+    test {An active replica without multi-master makes the full-value repair as before} {
+        $R2 config set active-replica yes
+        lassign [mmr_repair_case $N $R $R2 f] repairs clocks same
+        $R2 config set active-replica no
+        assert_equal {5 0} [lrange $repairs 0 1]
+        assert_morethan [lindex $repairs 2] 0
+        assert_equal [lindex $clocks 0] [lindex $clocks 1]
+    }
 }
 }
 }

@@ -552,6 +552,31 @@ mm_start_two_clusters 3 1 3 1 {tags {"repl external:skip cluster"}} {
 
     $ca close
     $cb close
+
+    # A frame of a test origin holds the GC by progress: this test is the last one of the clusters.
+    test "MM cluster: a replica makes no full-value repair of a stream: it gets the repair of its primary" {
+        if {[lindex [R 0 ROLE] 0] eq "master"} {lassign {0 3} p r} else {lassign {3 0} p r}
+        assert_equal slave [lindex [R $r ROLE] 0]
+        lassign [mm_tag_on $p] tag slot
+        set x "{$tag}:oldtrim"
+        set repairs [list [s -$p mvcc_sequence_repairs] [s -$r mvcc_sequence_repairs]]
+        set peer [valkey_client -$p]
+        assert_equal OK [$peer replconf capa rreplay-peer]
+        set ts [clock microseconds]
+        set rid 0
+        foreach f {{1000 XADD 1-1 f a} {1100 XADD 2-1 f b} {1200 XADD 3-1 f c} {2000 XTRIM MAXLEN 2}} {
+            $peer rreplay 4444444444444444444444444444444444444444 0 [incr rid] [expr {$ts + [lindex $f 0]}] [lindex $f 1] $x {*}[lrange $f 2 end]
+        }
+        $peer close
+        R $r readonly
+        wait_for_condition 100 50 {
+            [R $p xlen $x] == 2 && [R $r xrange $x - +] eq [R $p xrange $x - +] &&
+            [s -$p mm_digest] eq [s -$r mm_digest]
+        } else {
+            fail "the replica differs from its primary: [R $r xrange $x - +] [s -$p mm_digest] [s -$r mm_digest]"
+        }
+        assert_equal [list [expr {[lindex $repairs 0] + 1}] [lindex $repairs 1]] [list [s -$p mvcc_sequence_repairs] [s -$r mvcc_sequence_repairs]]
+    }
 }
 
 # Different layouts: A0 0-5461, A1 5462-10922, A2 10923-16383; B0 0-8191, B1 8192-16383.

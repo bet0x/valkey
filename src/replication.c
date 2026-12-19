@@ -10260,8 +10260,10 @@ static int mvccSequenceKeyIsConcurrent(int dbid, robj *keyobj, uint64_t ts, cons
 /* Send the full value of a list or stream key to all nodes as a new local write (RESTORE REPLACE, or DEL if the key does
  * not exist). A list that a frame of a node without list IDs changed has no element order, and a stream that a trim of a
  * node without stream elements changed can keep other entries on other nodes. The new write has the newest clock, thus all
- * nodes get the value of this node. */
+ * nodes get the value of this node.
+ * A replica that follows its primary sends no repair: its primary sends the repair to its replicas before the frame. */
 static void mvccRepairSequenceKey(int dbid, robj *keyobj) {
+    if (replicationFollowsPrimaryFrames()) return;
     serverDb *db = createDatabaseIfNeeded(dbid);
     robj *o = dbFind(db, objectGetVal(keyobj));
     robj **argv;
@@ -18569,14 +18571,19 @@ void replicationMMOwnReplidAfterLoad(const rdbSaveInfo *rsi, int rsi_is_valid) {
               server.replid);
 }
 
+/* Return 1 if this node is a replica that follows the frames of its primary: a plain replica, or a cluster replica.
+ * It applies each frame as its primary did, and makes no writes of its own for a frame: it gets them from its primary. */
+int replicationFollowsPrimaryFrames(void) {
+    return server.primary_host != NULL && (!server.active_replica || server.cluster_enabled);
+}
+
 /* Return 1 if this node applies the frames with the multi-master rules: a multi-master node, and a replica (a plain
  * replica, or a cluster replica) of a primary that applies them. A replica gets the mode of its primary from the RDB of
  * the full sync (AUX mm-rules) and from MVCCSTATE RULES when the mode of the primary changes, so it applies each frame
  * as its primary did. An active replica without multi-master applies the frames as before multi-master. */
 int replicationMMRules(void) {
     if (server.active_replica && server.multi_master) return 1;
-    if (server.active_replica && !server.cluster_enabled) return 0;
-    return server.primary_host != NULL && server.mm_primary_rules;
+    return replicationFollowsPrimaryFrames() && server.mm_primary_rules;
 }
 
 /* The rules of this primary changed from rules (replicationMMRules()): send MVCCSTATE RULES with the new value to the
