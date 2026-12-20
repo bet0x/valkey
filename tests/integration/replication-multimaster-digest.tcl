@@ -365,6 +365,10 @@ start_server {overrides {save {}}} {
         assert_equal 0 [s 0 mm_divergence_detected]
     }
 
+    # The check at the same progress does not confirm a divergence while a GC has work: it waits for the end of the GC.
+    # The epoch check (mm_epoch.c) has no term for a key with a TTL or for a tombstone, so it does not wait for the GC
+    # and confirms a divergence of a key without a TTL some seconds after the write, also during the GC. The key of
+    # this divergence has a TTL: only the check at the same progress can find it, so the test sees its GC gate.
     test {MM GC: a divergence is found when the GC ends} {
         foreach n [list $nodeA $nodeB] {
             $n config set mvcc-tombstone-max-age 1
@@ -389,8 +393,9 @@ start_server {overrides {save {}}} {
         foreach p [list $peerA $peerB] {
             assert_equal OK [$p replconf capa rreplay-peer]
         }
-        $peerA rreplay $origin 9 1 $now SET mm:gcdiv x
-        $peerB rreplay $origin 9 1 [expr {$now + 1}] SET mm:gcdiv y
+        set at [expr {[clock milliseconds] + 3600000}]
+        $peerA rreplay $origin 9 1 $now SET mm:gcdiv x PXAT $at
+        $peerB rreplay $origin 9 1 [expr {$now + 1}] SET mm:gcdiv y PXAT $at
         $peerA close
         $peerB close
         foreach n [list $nodeA $nodeB] {$n config set multi-master-no-forward no}
@@ -406,6 +411,8 @@ start_server {overrides {save {}}} {
         }
         assert_equal 30002 [s -1 mvcc_key_clock_entries]
         assert_equal 0 [s -1 mvcc_gc_busy]
+        assert_equal match [mm_origin_field $nodeA $idB epoch]
+        assert_equal match [mm_origin_field $nodeB $idA epoch]
         assert_equal 1 [s -1 mm_divergence_detected]
         assert_equal 1 [s 0 mm_divergence_detected]
     }
