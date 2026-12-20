@@ -77,6 +77,10 @@ int mmOpsFoldBelowFloor(uint64_t ts);
 void mmOpsSetGcFloor(uint64_t floor);
 uint64_t mmOpsMergeLocalFloor(void);
 int mmOpsMergeHasKey(int dbid, const char *name, size_t len);
+void mmOpsRaiseGcMark(const char *mvcc_key, size_t len, uint64_t ts);
+uint64_t mmOpsGcMark(const char *mvcc_key, size_t len);
+unsigned long mmOpsGcMarkCount(void);
+int mmOpsGcMarksForEach(int (*fn)(const char *mvcc_key, size_t len, uint64_t ts, void *privdata), void *privdata);
 
 int mmOpsGc(uint64_t cutoff, long long deadline);
 void mmOpsFold(long long deadline);

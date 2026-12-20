@@ -1925,6 +1925,7 @@ typedef struct rdbSaveInfo {
     list *mm_list_aux;                             /* mm-list-N AUX values (sds): u32 length, key, list state (mm_list.c). */
     list *mm_ops_aux;                              /* mm-ops-N AUX values (sds): u32 length, key, log of partial writes (mm_ops.c). */
     uint64_t mm_ops_floor;                         /* mm-ops-floor AUX value: the GC floor of the logs of partial writes. */
+    list *mm_gcmarks_aux;                          /* mm-gcmarks-N AUX values (sds): the GC marks of the keys (mm_ops.c). */
     char mm_origin_id[CONFIG_RUN_ID_SIZE + 1];     /* mm-origin-id AUX value, or an empty string. */
     int mm_rules;                                  /* mm-rules AUX value: the node applied the frames with the multi-master rules. */
     unsigned long long rreplay_seq;                /* mm-replay-seq AUX value. */

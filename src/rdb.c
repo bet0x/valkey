@@ -1589,6 +1589,11 @@ void rdbFreeSaveInfo(rdbSaveInfo *rsi) {
         listRelease(rsi->mm_ops_aux);
         rsi->mm_ops_aux = NULL;
     }
+    if (rsi->mm_gcmarks_aux) {
+        listSetFreeMethod(rsi->mm_gcmarks_aux, sdsfreeVoid);
+        listRelease(rsi->mm_gcmarks_aux);
+        rsi->mm_gcmarks_aux = NULL;
+    }
 
     if (rsi->repl_runtime_entries) {
         for (int i = 0; i < rsi->repl_runtime_count; i++) {
@@ -4650,6 +4655,11 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
                 if (rsi) {
                     if (rsi->mm_list_aux == NULL) rsi->mm_list_aux = listCreate();
                     listAddNodeTail(rsi->mm_list_aux, sdsdup(objectGetVal(auxval)));
+                }
+            } else if (!strncasecmp(objectGetVal(auxkey), "mm-gcmarks-", 11)) {
+                if (rsi) {
+                    if (rsi->mm_gcmarks_aux == NULL) rsi->mm_gcmarks_aux = listCreate();
+                    listAddNodeTail(rsi->mm_gcmarks_aux, sdsdup(objectGetVal(auxval)));
                 }
             } else if (!strcasecmp(objectGetVal(auxkey), "mm-ops-floor")) {
                 if (rsi) rsi->mm_ops_floor = strtoull(objectGetVal(auxval), NULL, 10);

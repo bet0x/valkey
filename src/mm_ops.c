@@ -195,6 +195,8 @@ static struct {
     uint64_t gc_requested;
     uint64_t gc_floor;
     uint64_t merge_floor;
+    dict *marks;
+    unsigned long marks_cursor;
     int batch;
     list *pending;
     size_t batch_cost;
@@ -206,6 +208,10 @@ static struct {
     unsigned long long pseq;
     unsigned long long ack_need;
 } mmo;
+
+static void mmoMarkRaise(const char *mk, size_t len, uint64_t ts);
+static void mmoMarkGc(long long deadline, int dbid, const unsigned char *slots);
+static void mmoMarkDropVictims(list *victims);
 
 /* ---------------------------------------------------------------------------------------------------------------- */
 
@@ -3412,8 +3418,9 @@ static int mmoKeyInSlots(mmoKey *k, const unsigned char *slots) {
 
 /* A flush of a database (-1: all), or of the keys of slots: the logs of the keys that it removed go. */
 void mmOpsFlushed(int dbid, const unsigned char *slots) {
-    if (mmo.keys == NULL || dictSize(mmo.keys) == 0) return;
     if (mmo.wrap && mmo.wrap->all_db) return;
+    mmoMarkGc(0, dbid, slots);
+    if (mmo.keys == NULL || dictSize(mmo.keys) == 0) return;
     list *victims = listCreate();
     dictIterator *di = dictGetIterator(mmo.keys);
     dictEntry *de;
@@ -3436,6 +3443,18 @@ void mmOpsFlushed(int dbid, const unsigned char *slots) {
 }
 
 void mmOpsDropSlots(const unsigned char *slots) {
+    if (mmo.marks) {
+        list *victims = listCreate();
+        dictIterator *mi = dictGetIterator(mmo.marks);
+        dictEntry *me;
+        while ((me = dictNext(mi)) != NULL) {
+            sds mk = dictGetKey(me);
+            int slot = sdslen(mk) >= sizeof(uint64_t) ? (int)keyHashSlot(mk + sizeof(uint64_t), (int)(sdslen(mk) - sizeof(uint64_t))) : 0;
+            if ((slots[slot >> 3] >> (slot & 7)) & 1) listAddNodeTail(victims, sdsdup(mk));
+        }
+        dictReleaseIterator(mi);
+        mmoMarkDropVictims(victims);
+    }
     if (mmo.keys == NULL) return;
     list *victims = listCreate();
     dictIterator *di = dictGetIterator(mmo.keys);
@@ -3462,6 +3481,8 @@ static void mmoGcResumeFree(void) {
 
 void mmOpsClear(void) {
     if (mmo.keys) dictEmpty(mmo.keys, NULL);
+    if (mmo.marks) dictEmpty(mmo.marks, NULL);
+    mmo.marks_cursor = 0;
     if (mmo.long_logs) listEmpty(mmo.long_logs);
     mmo.gc_cursor = 0;
     mmo.gc_requested = 0;
@@ -4067,6 +4088,7 @@ unsigned long mmOpsMergeEnd(uint64_t floor) {
                 continue;
             }
             if (en->ts < floor || !mmoFresh(k, en)) {
+                if (en->ts < floor) mmoMarkRaise(dictGetKey(de), sdslen(dictGetKey(de)), en->ts);
                 mmoEntryFree(en);
                 replicationMMMergeYield(1);
                 continue;
@@ -4093,6 +4115,115 @@ unsigned long mmOpsMergeEnd(uint64_t floor) {
 
 #define MMO_GC_CHUNK 1024
 
+/* The GC mark of a key (spec 017): the clock of the newest entry that left its log without a write of the full key (the
+ * GC, or the floor of a merge), so the value holds a write that no log has. A merge of a key without a log on both
+ * sides uses it: if the mark of one side is newer than the GC floor of the other side, the other side can miss that
+ * write, and the side with the higher floor gives the value (mvccMergeFloorCmp() in replication.c). */
+static void mmoMarkRaise(const char *mk, size_t len, uint64_t ts) {
+    if (ts == 0) return;
+    if (mmo.marks == NULL) mmo.marks = dictCreate(&mmoTbDictType);
+    sds key = sdsnewlen(mk, len);
+    dictEntry *de = dictFind(mmo.marks, key);
+    if (de) {
+        sdsfree(key);
+        if (dictGetUnsignedIntegerVal(de) >= ts) return;
+    } else {
+        dictAdd(mmo.marks, key, NULL);
+        de = dictFind(mmo.marks, key);
+    }
+    dictSetUnsignedIntegerVal(de, ts);
+}
+
+void mmOpsRaiseGcMark(const char *mvcc_key, size_t len, uint64_t ts) {
+    mmoMarkRaise(mvcc_key, len, ts);
+}
+
+/* The GC mark of a key, 0 if it has none. */
+uint64_t mmOpsGcMark(const char *mvcc_key, size_t len) {
+    if (mmo.marks == NULL) return 0;
+    sds mk = sdsnewlen(mvcc_key, len);
+    dictEntry *de = dictFind(mmo.marks, mk);
+    sdsfree(mk);
+    return de ? dictGetUnsignedIntegerVal(de) : 0;
+}
+
+unsigned long mmOpsGcMarkCount(void) {
+    return mmo.marks ? dictSize(mmo.marks) : 0;
+}
+
+/* Call fn for each GC mark. */
+int mmOpsGcMarksForEach(int (*fn)(const char *mvcc_key, size_t len, uint64_t ts, void *privdata), void *privdata) {
+    if (mmo.marks == NULL) return C_OK;
+    int ret = C_OK;
+    dictIterator *di = dictGetSafeIterator(mmo.marks);
+    dictEntry *de;
+    while (ret == C_OK && (de = dictNext(di)) != NULL) {
+        sds mk = dictGetKey(de);
+        ret = fn(mk, sdslen(mk), dictGetUnsignedIntegerVal(de), privdata);
+    }
+    dictReleaseIterator(di);
+    return ret;
+}
+
+typedef struct mmoMarkScan {
+    uint64_t age;
+    int dbid;
+    const unsigned char *slots;
+    list *victims;
+} mmoMarkScan;
+
+/* A mark goes when its key does not exist (a merge then has no value of this side to keep), when it is older than
+ * mvcc-tombstone-max-age (a node that is away for longer can also bring back deleted keys), or with a flush of its
+ * database or slots. */
+static void mmoMarkScanOne(void *privdata, void *entry) {
+    mmoMarkScan *ms = privdata;
+    dictEntry *de = entry;
+    sds mk = dictGetKey(de);
+    int dbid = mmoComposedDb(mk, sdslen(mk));
+    int drop = dbid < 0 || dictGetUnsignedIntegerVal(de) < ms->age;
+    if (!drop && ms->dbid != -2 && ms->dbid != -1 && ms->dbid != dbid) return;
+    if (!drop && ms->slots) {
+        int slot = (int)keyHashSlot(mk + sizeof(uint64_t), (int)(sdslen(mk) - sizeof(uint64_t)));
+        if (!((ms->slots[slot >> 3] >> (slot & 7)) & 1)) return;
+    }
+    if (!drop) {
+        sds name = sdsnewlen(mk + sizeof(uint64_t), sdslen(mk) - sizeof(uint64_t));
+        drop = server.db[dbid] == NULL || dbFind(server.db[dbid], name) == NULL;
+        sdsfree(name);
+    }
+    if (drop) listAddNodeTail(ms->victims, sdsdup(mk));
+}
+
+static void mmoMarkDropVictims(list *victims) {
+    listIter li;
+    listNode *ln;
+    listRewind(victims, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        dictDelete(mmo.marks, listNodeValue(ln));
+        sdsfree(listNodeValue(ln));
+    }
+    listRelease(victims);
+}
+
+/* Remove the marks of keys that do not exist and the marks older than the age limit, until the deadline (0: a full
+ * scan). dbid -2 is each database; else only the keys of the database (-1: all) and of the slots (NULL: all) that do
+ * not exist (a flush). */
+static void mmoMarkGc(long long deadline, int dbid, const unsigned char *slots) {
+    if (mmo.marks == NULL || dictSize(mmo.marks) == 0) return;
+    long long now = ustime();
+    uint64_t age = 0;
+    if (dbid == -2 && server.mvcc_tombstone_max_age > 0 && server.mvcc_tombstone_max_age < now / 1000000)
+        age = (uint64_t)(now - server.mvcc_tombstone_max_age * 1000000);
+    mmoMarkScan ms = {age, dbid, slots, listCreate()};
+    unsigned long cursor = deadline ? mmo.marks_cursor : 0;
+    for (unsigned long i = 1;; i++) {
+        cursor = hashtableScan(mmo.marks, cursor, mmoMarkScanOne, &ms);
+        if (cursor == 0 || (deadline && (i & 15) == 0 && ustime() >= deadline)) break;
+    }
+    if (deadline) mmo.marks_cursor = cursor;
+    mmoMarkDropVictims(ms.victims);
+}
+
 typedef struct mmoGcCtx {
     uint64_t cutoff;
     list *victims;
@@ -4112,6 +4243,7 @@ static void mmoGcKey(mmoGcCtx *gc, sds mk, mmoKey *k) {
         }
         size_t drop = 0;
         while (drop < k->n && drop < MMO_GC_CHUNK && mmoAt(k, drop)->ts < gc->cutoff) drop++;
+        mmoMarkRaise(mk, sdslen(mk), mmoAt(k, drop - 1)->ts);
         mmoDropPrefix(k, drop);
         mmo.gc_removed += drop;
         removed += drop;
@@ -4153,11 +4285,15 @@ static void mmoGcDropVictims(mmoGcCtx *gc) {
 }
 
 /* Remove the entries that are older than the cutoff of the tombstone GC: no frame that is older than the cutoff can
- * come any more. Return 1 at the end of a full scan that removed entries: the replicas then do the same. */
+ * come any more, and the GC marks that have no use (mmoMarkGc()). Return 1 at the end of a full scan that removed
+ * entries: the replicas then do the same. */
 int mmOpsGc(uint64_t cutoff, long long deadline) {
     mmOpsFlushPending();
     if (cutoff > mmo.gc_floor) mmo.gc_floor = cutoff;
-    if (mmo.keys == NULL || cutoff == 0 || dictSize(mmo.keys) == 0) return 0;
+    if (mmo.keys == NULL || cutoff == 0 || dictSize(mmo.keys) == 0) {
+        if (ustime() < deadline) mmoMarkGc(deadline, -2, NULL);
+        return 0;
+    }
     unsigned long long removed = mmo.gc_removed;
     mmoGcCtx gc = {cutoff, listCreate(), deadline, 0};
     mmoGcResume(&gc);
@@ -4166,6 +4302,7 @@ int mmOpsGc(uint64_t cutoff, long long deadline) {
         if (mmo.gc_cursor == 0 || ((i & 15) == 0 && ustime() >= deadline)) break;
     }
     mmoGcDropVictims(&gc);
+    if (!gc.stop && ustime() < deadline) mmoMarkGc(deadline, -2, NULL);
     if (mmo.gc_removed != removed) mmo.gc_cycle_removed = 1;
     if (mmo.gc_cursor != 0 || mmo.gc_resume != NULL || !mmo.gc_cycle_removed) return 0;
     mmo.gc_cycle_removed = 0;
@@ -4309,9 +4446,10 @@ void mmOpsGcCron(long long deadline) {
     if (mmo.gc_cursor == 0 && mmo.gc_resume == NULL) mmo.gc_requested = 0;
 }
 
-/* The GC of all logs with this cutoff now (an AOF load, DEBUG MM-OPS-GC). */
+/* The GC of all logs with this cutoff and of the GC marks (mmoMarkGc()) now (an AOF load, DEBUG MM-OPS-GC). */
 void mmOpsGcAll(uint64_t cutoff) {
     if (cutoff > mmo.gc_floor) mmo.gc_floor = cutoff;
+    mmoMarkGc(0, -2, NULL);
     if (mmo.keys == NULL || cutoff == 0) return;
     mmoGcCtx gc = {cutoff, listCreate(), 0, 0};
     unsigned long cursor = 0;
@@ -4386,8 +4524,9 @@ char *mmOpsInfo(char *info) {
                         "mm_ops_batched:%llu\r\n"
                         "mm_ops_key_folds:%llu\r\n"
                         "mm_ops_folds_below_floor:%llu\r\n"
+                        "mm_ops_gc_marks:%lu\r\n"
                         "mm_ops_pending_keys:%lu\r\n",
                         mmOpsKeyCount(), mmo.entries, mmo.rewinds, mmo.key_rewinds, mmo.undone, mmo.lost, mmo.gc_removed, mmo.commuted, mmo.scanned, mmo.folds,
                         mmo.folded, (unsigned long long)mmo.gc_floor, mmo.summed, mmo.batches, mmo.batched, mmo.key_folds,
-                        mmo.folds_below_floor, mmo.pending ? listLength(mmo.pending) : 0UL);
+                        mmo.folds_below_floor, mmOpsGcMarkCount(), mmo.pending ? listLength(mmo.pending) : 0UL);
 }

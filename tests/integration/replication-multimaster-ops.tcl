@@ -3435,6 +3435,94 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 }
 }
 
+# H (level -1) gets the partial writes of one origin, L (level 0) gets only the full writes (the frames of the partial
+# writes are lost). The GC of H removes all entries, so no side has a log of the keys, and the value clocks are equal.
+# H keeps the GC marks in its RDB (dir 0) or in its AOF without an RDB preamble (dir 1). Then a full sync merge: L merges
+# the RDB of H (dir 0), or H merges the RDB of L (dir 1). The writes of H must stay, and the mark of a deleted key goes.
+proc mmo_gcmark_case {dir} {
+    set H [srv -1 client]
+    set L [srv 0 client]
+    $H select 9
+    $L select 9
+    $H debug mm-gc-pause 1
+    $L debug mm-gc-pause 1
+    set t [expr {[clock microseconds] + 1000000}]
+    set keys {}
+    set want {}
+    for {set j 1} {$j <= 4} {incr j} {
+        set n [expr {$j * 7}]
+        lappend keys gm:c$j "$t SET KEY 0" {INCRBY 1} $n [list string $n -1]
+        lappend keys gm:a$j "$t SET KEY x" {APPEND y} $n [list string "x[string repeat y $n]" -1]
+        lappend keys gm:r$j "$t SET KEY abcdefghij" "SETRANGE $j Z" $n [list string [string replace abcdefghij $j $j Z] -1]
+        lappend keys gm:h$j "$t HSET KEY f 0 g 0" {HINCRBY f 1} $n [list hash [list f $n g 0] -1]
+    }
+    set rid $::mmo_rid
+    foreach {node level} [list $H -1 $L 0] {
+        set p [mmo_peer $level]
+        set ::mmo_rid $rid
+        foreach {key base op n v} $keys {
+            mmo_apply $p $key [list $base]
+            for {set i 1} {$i <= $n} {incr i} {
+                if {$level == -1} {
+                    mmo_apply $p $key [list "[expr {$t + $i}] OP $op"]
+                } else {
+                    incr ::mmo_rid
+                }
+            }
+        }
+        $p close
+    }
+    assert_equal OK [$H debug mm-ops-gc [expr {$t + 1000}]]
+    assert_equal OK [$L debug mm-ops-gc [expr {$t - 1000}]]
+    assert_equal 0 [status $H mm_ops_keys]
+    assert_equal 0 [status $L mm_ops_keys]
+    assert_equal 16 [status $H mm_ops_gc_marks]
+    assert_equal 0 [status $L mm_ops_gc_marks]
+    if {$dir == 0} {
+        $H debug reload
+    } else {
+        $H config set aof-use-rdb-preamble no
+        $H config set appendonly yes
+        waitForBgrewriteaof $H
+        $H debug loadaof
+    }
+    $H select 9
+    assert_equal 16 [status $H mm_ops_gc_marks]
+    if {$dir == 0} {
+        set M $L
+        $L replicaof add [srv -1 host] [srv -1 port]
+    } else {
+        set M $H
+        $H replicaof add [srv 0 host] [srv 0 port]
+    }
+    wait_for_condition 100 100 {[status $M master_link_status] eq {up}} else {fail "no link"}
+    wait_for_condition 50 100 {[status $M mm_merge_in_progress] == 0} else {fail "the merge does not end"}
+    foreach {key base op n v} $keys {
+        assert_equal $v [mmo_value $M $key]
+    }
+    assert_equal OK [$M debug mm-digest-check]
+    assert_equal 16 [status $M mm_ops_gc_marks]
+    $M del gm:c1
+    assert_equal OK [$M debug mm-ops-gc [expr {$t + 1000}]]
+    assert_equal 15 [status $M mm_ops_gc_marks]
+}
+
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    test {MM ops: a full sync merge keeps the partial writes that the GC of the peer put in its values when no side has a log of the key} {
+        mmo_gcmark_case 0
+    }
+}
+}
+
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    test {MM ops: a full sync merge keeps the partial writes that the local GC put in the local values when no side has a log of the key} {
+        mmo_gcmark_case 1
+    }
+}
+}
+
 # A fold (MMFOLD) of a peer origin at ts+200 goes to A (GC floor 0: it applies) and to B (GC floor ts+350: it gives only
 # its clocks). A second fold is not on B yet. A then merges B: its fold clock is newer, but its floor is lower.
 start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
