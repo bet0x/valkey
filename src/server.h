@@ -3857,6 +3857,7 @@ int replicationWaitsForAofRewrite(void);
 void replicationFeedReplicas(int dictid, robj **argv, int argc);
 void replicationFeedReplicasMMLocal(int dictid, robj **argv, int argc);
 int replicationMMHandlePrimaryLocalCommand(client *c);
+void replicationMMNoteFrameReceived(client *c, unsigned long long replay_id);
 int replicationMMHoldsInput(client *c);
 int replicationMMLoadPostpones(client *c);
 void replicationMMLoadCron(void);

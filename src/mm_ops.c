@@ -3219,6 +3219,7 @@ void mmopCommand(client *c) {
         addReplyError(c, "MMOP is only for the AOF load, an atomic slot migration and the primary link of a multi-master node");
         return;
     }
+    replicationMMNoteFrameReceived(c, 0);
     for (int j = 1; j < c->argc; j++) {
         if (sdsEncodedObject(c->argv[j])) continue;
         robj *dec = getDecodedObject(c->argv[j]);

@@ -810,6 +810,7 @@ int replicationMMHandlePrimaryLocalCommand(client *c) {
         c->flag.skip_stream_proxy = 1;
         return 0;
     }
+    if (c->cmd->proc == mvccstateCommand) replicationMMNoteFrameReceived(c, 0);
     if (mmFuncIsWriteCommand(c->argv, c->argc) || c->cmd->proc == mvccstateCommand || streamIsGroupCommand(c->argv, c->argc) ||
         (!(c->cmd->flags & CMD_WRITE) && (c->cmd->flags & CMD_MAY_REPLICATE))) {
         c->flag.skip_stream_proxy = 1;
@@ -1098,13 +1099,6 @@ static void upstreamRuntimeTrackReplaySent(valkeyUpstreamRuntime *runtime, unsig
     runtime->replay_tx_frames++;
     if (replay_id > runtime->replay_last_sent_id) runtime->replay_last_sent_id = replay_id;
     runtime->reploff = (long long)runtime->replay_last_sent_id;
-}
-
-static void upstreamRuntimeTrackReplayReceived(valkeyUpstreamRuntime *runtime, unsigned long long replay_id) {
-    if (runtime == NULL) return;
-    runtime->replay_rx_frames++;
-    if (replay_id > runtime->replay_last_received_id) runtime->replay_last_received_id = replay_id;
-    runtime->reploff = (long long)runtime->replay_last_acked_id;
 }
 
 static void upstreamRuntimeTrackReplayAck(valkeyUpstreamRuntime *runtime, unsigned long long replay_id) {
@@ -3404,6 +3398,28 @@ static valkeyUpstreamRuntime *mmUpstreamRuntimeOfOrigin(sds origin) {
         if (runtime && runtime->host && runtime->peer_origin_id && !strcasecmp(runtime->peer_origin_id, origin)) return runtime;
     }
     return NULL;
+}
+
+/* The upstream entry of the link of c: the primary of the stream for the primary link, the upstream with the origin ID
+ * of the sender for a peer link. NULL for other clients. */
+static valkeyUpstreamRuntime *mmFrameLinkRuntime(client *c) {
+    if (server.upstream_runtime == NULL) return NULL;
+    if (c->flag.primary) return findCurrentPrimaryUpstreamRuntime();
+    if (!clientIsRReplayPeerLink(c)) return NULL;
+    valkeyUpstreamRuntime *runtime = findUpstreamRuntimeByLinkClient(c);
+    if (runtime == NULL && c->repl_data->replica_uuid) runtime = mmUpstreamRuntimeOfOrigin(c->repl_data->replica_uuid);
+    return runtime;
+}
+
+/* Count a frame that the primary link or a peer link sent (RREPLAY with a payload or MMREF, MMOP, LISTOP, MVCCSTATE) in
+ * replay_rx_frames of the upstream entry of that link. A command in the payload of an RREPLAY frame is not a frame of
+ * its own. replay_id is 0 for a frame without a replay ID. */
+void replicationMMNoteFrameReceived(client *c, unsigned long long replay_id) {
+    if (!server.active_replica || !server.multi_master || server.rreplay_exec_depth > 0) return;
+    valkeyUpstreamRuntime *runtime = mmFrameLinkRuntime(c);
+    if (runtime == NULL) return;
+    runtime->replay_rx_frames++;
+    if (replay_id > runtime->replay_last_received_id) runtime->replay_last_received_id = replay_id;
 }
 
 /* Return 1 if this node asks an origin for a repair sync after a divergence: mm-divergence-repair must be on.
@@ -9839,6 +9855,7 @@ void mvccstateCommand(client *c) {
         addReplyError(c, "MVCCSTATE is only for the AOF load, an atomic slot migration and the primary link of a multi-master node");
         return;
     }
+    replicationMMNoteFrameReceived(c, 0);
     int j = 1;
     while (j < c->argc) {
         const char *item = objectGetVal(c->argv[j]);
@@ -20462,7 +20479,6 @@ void rreplayCommand(client *c) {
     int from_primary_link = c->flag.primary;
     int from_replica_link = c->flag.replica;
     int from_peer_link = clientIsRReplayPeerLink(c);
-    valkeyUpstreamRuntime *peer_runtime = from_peer_link ? findUpstreamRuntimeByLinkClient(c) : NULL;
     int should_ack_peer_sender = from_peer_link;
     int forwarded = 0;
     if (!from_primary_link && !from_replica_link && !from_peer_link) {
@@ -20505,6 +20521,7 @@ void rreplayCommand(client *c) {
         return;
     }
     unsigned long long replay_id = replay_id_ll;
+    replicationMMNoteFrameReceived(c, replay_id);
     if (from_peer_link && rreplayIsRef(c)) {
         mm_rx_refs++;
         rreplayRefCommand(c, origin_uuid, replay_id_ll);
@@ -20528,7 +20545,6 @@ void rreplayCommand(client *c) {
             return;
         }
     }
-    if (peer_runtime) upstreamRuntimeTrackReplayReceived(peer_runtime, replay_id);
     if (server.active_replica && server.multi_master && strcasecmp(origin_uuid, server.mm_origin_id) &&
         !rreplayClientIsOriginLink(c, origin_uuid)) {
         mmOriginProgressRelayed(origin_uuid);

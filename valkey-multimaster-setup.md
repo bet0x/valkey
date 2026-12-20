@@ -281,7 +281,14 @@ Other fields (among others):
 - `upstream_runtime_replay_rx_frames`
 - `upstream_runtime_replay_ack_frames`
 - `upstream_runtime_replay_backlog`
-- `master_<n>:host=...,port=...,state=...`: one line for each upstream
+- `master_<n>:host=...,port=...,state=...`: one line for each upstream. The link of an upstream is the replication
+  stream when the upstream is the primary of the stream (`master_host`/`master_port` of `INFO replication`), and else
+  the peer link: the frames that the upstream sends on its forward link to this node. Fields:
+  - `replay_tx_frames`: frames that this node sent on its forward link to the upstream.
+  - `replay_rx_frames`: frames that this node received from the upstream and processed: on the stream link and on the
+    peer link, each `RREPLAY` frame (with a payload or a reference frame `MMREF`) and each `MMOP`, `LISTOP` and
+    `MVCCSTATE` frame. A command in the payload of an `RREPLAY` frame is not a frame of its own. The totals of all
+    links by kind are `mm_rx_stream_frames`, `mm_rx_peer_frames` and `mm_rx_ref_frames` (note 26).
 - `mvcc_clock`, `mvcc_clock_ahead_frames`
 - `mm_mesh_closed`, `mm_digest`, `mm_divergence_detected`
 - `mm_digest` on a replica: a plain replica with `mm_rules:1` (and a replica of such a replica) keeps the content

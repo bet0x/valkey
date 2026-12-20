@@ -1902,6 +1902,7 @@ void listopCommand(client *c) {
         addReplyError(c, "LISTOP is only for the AOF load, an atomic slot migration and the primary link of a multi-master node");
         return;
     }
+    replicationMMNoteFrameReceived(c, 0);
     uint64_t op_ts, base_ts;
     for (int j = 2; j < c->argc; j++) {
         if (!sdsEncodedObject(c->argv[j])) {
