@@ -1924,6 +1924,79 @@ mm_start_two_clusters 2 2 2 0 {tags {"repl external:skip cluster"}} {
         }
     }
 
+    # The source A0 removes the log entries of a counter and an APPEND string with its GC (floor above the writes). The
+    # target A1 has a lower floor, and the owner of the slot in cluster B (GC paused, floor 0) keeps its entries. After
+    # the migration the merges of A1 with that owner (first contact, and the restart repair of A1 from its AOF) must not
+    # apply these entries again.
+    test "MM cluster: an atomic slot migration carries the GC marks of the keys, and a merge of the target does not apply again the partial writes that the GC of the source put in the values" {
+        R 1 CONFIG SET appendonly yes
+        waitForBgrewriteaof [srv -1 client]
+        wait_for_condition 200 100 {
+            [mm_cluster_merges_done 0 2] && [mm_cluster_merges_done 4 2] && [s -5 mm_restart_repair] == 0
+        } else {
+            fail "the merges before the test did not complete"
+        }
+        lassign [mm_tag_on 0 $used] tag slot
+        lappend used $slot
+        set b [expr {[mm_slot_owner_port 4 $slot] == [srv -4 port] ? 4 : 5}]
+        set t0 [expr {[getInfoProperty [R 0 INFO replication multimaster] mvcc_clock] + 1}]
+        $ca set "{$tag}:c" 0
+        $ca set "{$tag}:a" x
+        for {set i 0} {$i < 10} {incr i} {
+            $ca incrby "{$tag}:c" 1
+            $ca append "{$tag}:a" y
+        }
+        set want "x[string repeat y 10]"
+        wait_for_condition 100 50 {
+            [R $b GET "{$tag}:c"] eq 10 && [R $b GET "{$tag}:a"] eq $want
+        } else {
+            fail "the owner of the slot in cluster B did not get the writes"
+        }
+        set marks0 [s 0 mm_ops_gc_marks]
+        assert_equal OK [R 0 DEBUG MM-OPS-GC [expr {[getInfoProperty [R 0 INFO replication multimaster] mvcc_clock] + 1}]]
+        assert {[s 0 mm_ops_gc_marks] >= $marks0 + 2}
+        assert_equal OK [R 1 DEBUG MM-OPS-GC $t0]
+        R 1 BGREWRITEAOF
+        waitForBgrewriteaof [srv -1 client]
+        assert_morethan $t0 [s -$b mm_ops_gc_floor]
+        assert_morethan [s -$b mm_ops_entries] 0
+        R 0 CLUSTER MIGRATESLOTS SLOTSRANGE $slot $slot NODE $id1
+        wait_for_condition 200 50 {
+            [R 1 CLUSTER COUNTKEYSINSLOT $slot] == 2 && [R 0 CLUSTER COUNTKEYSINSLOT $slot] == 0
+        } else {
+            fail "the slot did not move"
+        }
+        wait_for_condition 200 100 {
+            [mm_cluster_merges_done 0 2] && [mm_cluster_merges_done 4 2]
+        } else {
+            fail "the merges after the migration did not complete"
+        }
+        foreach i [list 1 $b] {
+            assert_equal 10 [R $i GET "{$tag}:c"]
+            assert_equal $want [R $i GET "{$tag}:a"]
+        }
+        set merges [s -$b mm_cluster_merges]
+        R 1 CONFIG REWRITE
+        exec kill -9 [srv -1 pid]
+        restart_server -1 true false
+        R 1 DEBUG MM-GC-PAUSE 1
+        wait_for_condition 200 100 {
+            [s -1 mm_cluster_merges] >= 1 && [s -$b mm_cluster_merges] > $merges && [s -1 mm_restart_repair] == 0 &&
+            [mm_cluster_merges_done 0 2] && [mm_cluster_merges_done 4 2]
+        } else {
+            fail "the restart repair of the target did not complete: [R 1 INFO replication multimaster]"
+        }
+        foreach i [list 1 $b] {
+            assert_equal 10 [R $i GET "{$tag}:c"]
+            assert_equal $want [R $i GET "{$tag}:a"]
+        }
+        wait_for_condition 100 100 {
+            [R 3 DEBUG DIGEST] eq [R 1 DEBUG DIGEST]
+        } else {
+            fail "the replica of the target does not have the same data"
+        }
+    }
+
     $ca close
     $cb close
 }

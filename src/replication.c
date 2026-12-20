@@ -2091,7 +2091,7 @@ static int mvccUnclockedElementPeerWins(robj *peer, robj *local, sds name);
 static int mvccMergeFloorCmp(int dbid, robj *keyobj);
 static void mvccBuildPeerMarks(const rdbSaveInfo *rsi);
 static void mvccLoadRdbGcMarks(const rdbSaveInfo *rsi);
-static uint64_t mvccMergeOpsFloor(void);
+static uint64_t mvccMergeOpsFloor(sds mk);
 static uint64_t mvcc_merge_peer_floor = 0;
 static dict *mvcc_peer_marks = NULL;
 static void mvccStreamIdsAdd(streamID **ids, size_t *count, size_t *cap, sds name);
@@ -9322,6 +9322,21 @@ static void mvccAofOpsState(const char *mvcc_key, size_t len, robj *put) {
     zfree(r.argv);
 }
 
+/* The GC mark of a key changed outside of the AOF (a slot import, the primary link): write the mark to the AOF. */
+static void mvccAofOpsMark(const char *mvcc_key, size_t len) {
+    if (!mvccAofTracking()) return;
+    uint64_t mark = mmOpsGcMark(mvcc_key, len);
+    if (mark == 0) return;
+    mvccStateRecord r = {0};
+    mvccStateRecordAddClock(&r);
+    mvccStateRecordAdd(&r, createStringObject("OPSMARK", 7));
+    mvccStateRecordAdd(&r, createStringObject(mvcc_key, len));
+    mvccStateRecordAdd(&r, createStringObjectFromLongLong((long long)mark));
+    r.keys++;
+    mvccStateRecordWrite(&r, 1);
+    zfree(r.argv);
+}
+
 /* The list state of a key changed outside of a LISTOP (full sync merge): write the full state to the AOF. */
 void replicationMMAofListState(const char *mvcc_key, size_t len) {
     if (!mvccAofTracking()) return;
@@ -9678,6 +9693,7 @@ void mvccstateCommand(client *c) {
             sds mk = objectGetVal(c->argv[j + 1]);
             if (sdslen(mk) < sizeof(uint64_t)) break;
             mmOpsRaiseGcMark(mk, sdslen(mk), (uint64_t)ts);
+            if (c->id != CLIENT_ID_AOF) mvccAofOpsMark(mk, sdslen(mk));
             j += 3;
         } else if (!strcasecmp(item, "OPSGC") && j + 1 < c->argc && getLongLongFromObject(c->argv[j + 1], &ts) == C_OK && ts > 0) {
             if (c->id == CLIENT_ID_AOF)
@@ -9737,9 +9753,13 @@ static int mvccOpsRioWrite(const char *mvcc_key, size_t len, void *privdata) {
     return C_OK;
 }
 
-/* Write the GC mark of a key as an OPSMARK item (mmOpsGcMarksForEach()). */
+/* Write the GC mark of a key as an OPSMARK item (mmOpsGcMarksForEach()). With slots: only the keys of these slots. */
 static int mvccGcMarkRioWrite(const char *mvcc_key, size_t len, uint64_t ts, void *privdata) {
     mvccListRio *lr = privdata;
+    if (lr->slots) {
+        int slot = len >= sizeof(uint64_t) ? (int)keyHashSlot(mvcc_key + sizeof(uint64_t), (int)(len - sizeof(uint64_t))) : 0;
+        if (!(lr->slots[slot / 8] & (1 << (slot % 8)))) return C_OK;
+    }
     if (lr->r->argc == 0) mvccStateRecordAddClock(lr->r);
     mvccStateRecordAdd(lr->r, createStringObject("OPSMARK", 7));
     mvccStateRecordAdd(lr->r, createStringObject(mvcc_key, len));
@@ -9824,8 +9844,9 @@ int replicationMMRewriteAof(rio *aof) {
 }
 
 /* The snapshot of an atomic slot migration (in the fork child), after the keys: the MVCC state of the slots of the
- * job. First a DROP, so the target replaces any old state of these slots, then the slot flush clocks, the KEY items
- * and the HLC. */
+ * job. First a DROP, so the target replaces any old state of these slots, then the slot flush clocks, the KEY items,
+ * the HLC, the logs of partial writes (OPS) and the GC marks (OPSMARK): the exported values hold the writes of the
+ * entries that the GC of this node removed, and the floor of the target can be lower (mmOpsKeyFloor()). */
 int replicationMMSlotSnapshot(rio *aof, list *slot_ranges) {
     if (!server.active_replica || !server.multi_master) return C_OK;
     unsigned char slots[CLUSTER_SLOTS / 8];
@@ -9869,6 +9890,7 @@ int replicationMMSlotSnapshot(rio *aof, list *slot_ranges) {
     mvccListRio lr = {aof, slots, &r};
     if (ret == C_OK) ret = mmListForEach(mvccListRioWrite, &lr);
     if (ret == C_OK) ret = mmOpsForEach(mvccOpsRioWrite, &lr);
+    if (ret == C_OK) ret = mmOpsGcMarksForEach(mvccGcMarkRioWrite, &lr);
     if (ret == C_OK && mvccStateRioWrite(aof, &r) == C_ERR) ret = C_ERR;
     mvccStateRecordReset(&r);
     zfree(r.argv);
@@ -10737,23 +10759,39 @@ static int mvccMergeMarkAbove(int dbid, robj *keyobj, uint64_t local_floor) {
     return above;
 }
 
-/* Compare the GC floors of the logs of partial writes of the two sides of the current merge for a key: 1 if the peer
- * floor is higher, -1 if the local floor is higher, 0 if they are equal, or if neither side has a log of the key and
- * neither side has a GC mark of the key newer than the floor of the other side (mvccMergeMarkAbove()). The side with
- * the higher floor got all writes that are older than its floor, so its values hold the partial writes that the other
- * side can miss (mmOpsMergeEnd()). A key without a log and such a mark (data from before multi-master was on) keeps
- * the rules of the merge without clocks. */
-static int mvccMergeFloorCmp(int dbid, robj *keyobj) {
-    sds name = objectGetVal(keyobj);
-    uint64_t local = mmOpsMergeLocalFloor();
-    if (!mmOpsMergeHasKey(dbid, name, sdslen(name)) && !mvccMergeMarkAbove(dbid, keyobj, local)) return 0;
-    return (mvcc_merge_peer_floor > local) - (mvcc_merge_peer_floor < local);
+/* The GC floors of a key (composed key mk) on the two sides of the current merge (mmOpsKeyFloor()): the GC floor of the
+ * side, or the clock after the GC mark of the key on that side if the mark is not older (a mark that a slot import
+ * brought from a source with a higher floor). */
+static void mvccMergeKeyFloors(sds mk, uint64_t *local, uint64_t *peer) {
+    *local = mmOpsKeyFloor(mk, sdslen(mk), mmOpsMergeLocalFloor());
+    *peer = mvcc_merge_peer_floor;
+    dictEntry *de = mvcc_peer_marks ? dictFind(mvcc_peer_marks, mk) : NULL;
+    uint64_t mark = de ? *(uint64_t *)dictGetVal(de) : 0;
+    if (mark && mark >= *peer) *peer = mark + 1;
 }
 
-/* The floor of the current merge: the higher GC floor of the two sides. */
-static uint64_t mvccMergeOpsFloor(void) {
-    uint64_t local = mmOpsMergeLocalFloor();
-    return mvcc_merge_peer_floor > local ? mvcc_merge_peer_floor : local;
+/* Compare the GC floors of the logs of partial writes of the two sides of the current merge for a key
+ * (mvccMergeKeyFloors()): 1 if the peer floor is higher, -1 if the local floor is higher, 0 if they are equal, or if
+ * neither side has a log of the key and neither side has a GC mark of the key newer than the floor of the other side
+ * (mvccMergeMarkAbove()). The side with the higher floor got all writes that are older than its floor, so its values
+ * hold the partial writes that the other side can miss (mmOpsMergeEnd()). A key without a log and such a mark (data
+ * from before multi-master was on) keeps the rules of the merge without clocks. */
+static int mvccMergeFloorCmp(int dbid, robj *keyobj) {
+    sds name = objectGetVal(keyobj);
+    if (!mmOpsMergeHasKey(dbid, name, sdslen(name)) && !mvccMergeMarkAbove(dbid, keyobj, mmOpsMergeLocalFloor())) return 0;
+    sds mk = mvccComposeKey(dbid, keyobj);
+    uint64_t local, peer;
+    mvccMergeKeyFloors(mk, &local, &peer);
+    sdsfree(mk);
+    return (peer > local) - (peer < local);
+}
+
+/* The floor of the current merge for a key (composed key mk): the higher GC floor of the key on the two sides
+ * (mvccMergeKeyFloors()). */
+static uint64_t mvccMergeOpsFloor(sds mk) {
+    uint64_t local, peer;
+    mvccMergeKeyFloors(mk, &local, &peer);
+    return peer > local ? peer : local;
 }
 
 static mvccKeyElems *mvccSyntheticKeyElems(uint64_t ts, const char *tie_break) {
@@ -11190,7 +11228,7 @@ static int mvccMergePeerOps(int dbid, sds key, robj **valp, long long *expire, c
     dictEntry *de = dictFind(mvcc_peer_ops, mk);
     if (de) {
         sds enc = dictGetVal(de);
-        if (mmOpsMergePeerKey(dbid, key, sdslen(key), valp, expire, enc, sdslen(enc), mvccMergeOpsFloor()) != C_OK)
+        if (mmOpsMergePeerKey(dbid, key, sdslen(key), valp, expire, enc, sdslen(enc), mvccMergeOpsFloor(mk)) != C_OK)
             serverLog(LL_WARNING, "MM merge: the peer log of partial writes of a key is not valid. The key merges without it.");
         dictDelete(mvcc_peer_ops, mk);
     }
@@ -11202,6 +11240,7 @@ static int mvccMergePeerOps(int dbid, sds key, robj **valp, long long *expire, c
  * both sides in clock order (mmOpsMergeEnd()). */
 static void mvccMergeOpsEnd(const rdbSaveInfo *rsi) {
     mvccBuildPeerOps(rsi);
+    mvccBuildPeerMarks(rsi);
     if (mvcc_peer_ops) {
         dictIterator *di = dictGetIterator(mvcc_peer_ops);
         dictEntry *de;
@@ -11217,7 +11256,7 @@ static void mvccMergeOpsEnd(const rdbSaveInfo *rsi) {
             if (dbid < 0 || (server.cluster_enabled && !mmClusterOwnsSlot(keyHashSlot(name, (int)len)))) continue;
             robj *v = NULL;
             long long expire = -1;
-            mmOpsMergePeerKey(dbid, name, len, &v, &expire, enc, sdslen(enc), mvccMergeOpsFloor());
+            mmOpsMergePeerKey(dbid, name, len, &v, &expire, enc, sdslen(enc), mvccMergeOpsFloor(mk));
             if (v) decrRefCount(v);
         }
         dictReleaseIterator(di);
@@ -11225,8 +11264,9 @@ static void mvccMergeOpsEnd(const rdbSaveInfo *rsi) {
         mvcc_peer_ops = NULL;
         mvccFreePeerDict(ops);
     }
-    mvccMergeNoteChanges(mmOpsMergeEnd(mvccMergeOpsFloor()));
     mvccMergeGcMarksEnd();
+    uint64_t local = mmOpsMergeLocalFloor();
+    mvccMergeNoteChanges(mmOpsMergeEnd(mvcc_merge_peer_floor > local ? mvcc_merge_peer_floor : local));
 }
 
 static mvccKeyElems *mvccFindPeerKeyElems(const rdbSaveInfo *rsi, sds mvcc_key) {
@@ -11516,9 +11556,12 @@ static void mvccStampFoldClock(int dbid, robj *key, uint64_t ts, const char *tie
 static int mvccMergeFoldSide(int dbid, robj *keyobj, const mvccClock *pv, const mvccClock *lv, int value_peer, mvccClock *fold) {
     int floor = mvccMergeFloorCmp(dbid, keyobj);
     const mvccClock *newer = value_peer ? pv : lv;
-    if (floor == 0 || (floor > 0) == value_peer || newer->ts == 0 || newer->ts >= mvccMergeOpsFloor() || newer->tie_break == NULL ||
-        newer->tie_break[0] != '~')
+    if (floor == 0 || (floor > 0) == value_peer || newer->ts == 0 || newer->tie_break == NULL || newer->tie_break[0] != '~')
         return value_peer;
+    sds mk = mvccComposeKey(dbid, keyobj);
+    uint64_t merge_floor = mvccMergeOpsFloor(mk);
+    sdsfree(mk);
+    if (newer->ts >= merge_floor) return value_peer;
     fold->ts = newer->ts;
     fold->tie_break = zstrdup(newer->tie_break);
     return floor > 0;
@@ -19312,7 +19355,7 @@ static int mmFoldApply(client *c, robj **argv, int argc, long long dbid) {
         serverLog(LL_WARNING, "Invalid RREPLAY from primary: MMFOLD is not valid");
         return RREPLAY_APPLY_ERR;
     }
-    if (c != NULL && mmOpsFoldBelowFloor((uint64_t)ts)) {
+    if (c != NULL && mmOpsFoldBelowFloor((int)dbid, argv[1], (uint64_t)ts)) {
         int exists = dbFind(createDatabaseIfNeeded((int)dbid), objectGetVal(argv[1])) != NULL;
         mvccStampFoldClock((int)dbid, argv[1], (uint64_t)ts, objectGetVal(argv[3]), argc == 4, exists);
         return RREPLAY_APPLY_STALE;

@@ -2194,10 +2194,22 @@ static void mmoEmitState(mmoKey *k, const char *item, mmoEntry **e, size_t n) {
     for (int i = 0; i < 4; i++) decrRefCount(rec[i]);
 }
 
+/* The full log of a key (MVCCSTATE OPS), and its GC mark (OPSMARK): the full key that goes before it holds the writes of
+ * the entries that the GC removed, and the receiver (a slot export, a replica) loses its own copies of these entries. */
 static void mmoEmitFullLog(mmoKey *k) {
     mmoEntry **e = mmoKeyArray(k);
     mmoEmitState(k, "OPS", e, k->n);
     zfree(e);
+    sds mk = mmoComposeKeyObj(k->dbid, k->key);
+    uint64_t mark = mmOpsGcMark(mk, sdslen(mk));
+    if (mark == 0) {
+        sdsfree(mk);
+        return;
+    }
+    robj *rec[4] = {createStringObject("MVCCSTATE", 9), createStringObject("OPSMARK", 7), createObject(OBJ_STRING, mk),
+                    createStringObjectFromLongLong((long long)mark)};
+    alsoPropagate(-1, rec, 4, PROPAGATE_AOF | PROPAGATE_REPL, mmoSlot(k->key));
+    for (int i = 0; i < 4; i++) decrRefCount(rec[i]);
 }
 
 /* The value of a string key after a rewind (MVCCSTATE OPSVAL): the target keeps its log and the TTL of the key. */
@@ -3756,12 +3768,25 @@ uint64_t mmOpsGcFloor(void) {
     return mmo.gc_floor;
 }
 
-/* Return 1 if a fold of a peer at the clock ts is older than the GC floor of this node. This node then has all writes up
- * to its floor in its values, and the GC removed its entries that are newer than ts: the fold cannot apply them again,
- * and its value has nothing that this node does not have. The fold of a key is at the clock of an older entry of its log
- * (multi-master-ops-key-max-entries), so it can be older than the floor of a peer with a higher GC cutoff. */
-int mmOpsFoldBelowFloor(uint64_t ts) {
-    if (ts >= mmo.gc_floor) return 0;
+/* The GC floor of one key (spec 017): floor, or the clock after the GC mark of the key if the mark is not older than
+ * floor. The mark of a key that a slot import brought is the mark of the source, whose floor can be higher than the
+ * floor of this node: the value of the key then holds the writes up to the mark, and no write of the key is between
+ * the mark and the floor of the source. Else the mark is older than floor (the GC removes only older entries). */
+uint64_t mmOpsKeyFloor(const char *mvcc_key, size_t len, uint64_t floor) {
+    uint64_t mark = mmOpsGcMark(mvcc_key, len);
+    return mark && mark >= floor ? mark + 1 : floor;
+}
+
+/* Return 1 if a fold of a peer at the clock ts is older than the GC floor of this node for the key (mmOpsKeyFloor()).
+ * This node then has all writes up to its floor in its values, and the GC removed its entries that are newer than ts:
+ * the fold cannot apply them again, and its value has nothing that this node does not have. The fold of a key is at the
+ * clock of an older entry of its log (multi-master-ops-key-max-entries), so it can be older than the floor of a peer
+ * with a higher GC cutoff. */
+int mmOpsFoldBelowFloor(int dbid, robj *key, uint64_t ts) {
+    sds mk = mmoComposeKeyObj(dbid, key);
+    uint64_t floor = mmOpsKeyFloor(mk, sdslen(mk), mmo.gc_floor);
+    sdsfree(mk);
+    if (ts >= floor) return 0;
     mmo.folds_below_floor++;
     return 1;
 }
@@ -3877,8 +3902,9 @@ static void mmoKeyFreeEntriesInMerge(mmoKey *k) {
     }
 }
 
-/* A full sync merge starts: undo the entries of all keys that are not older than the GC floor, so each value is its base
- * value, and keep these entries for mmOpsMergeEnd(). The merge uses this floor (mmo.merge_floor) to its end. */
+/* A full sync merge starts: undo the entries of all keys that are not older than the GC floor of the key (mmOpsKeyFloor()),
+ * so each value is its base value, and keep these entries for mmOpsMergeEnd(). The merge uses the GC floor of this node
+ * at its start (mmo.merge_floor) to its end. */
 void mmOpsMergeBegin(void) {
     mmOpsFlushPending();
     mmOpsMergeEnd(0);
@@ -3890,7 +3916,7 @@ void mmOpsMergeBegin(void) {
         mmoKey *k = dictGetVal(de);
         sds mk = dictGetKey(de);
         size_t n;
-        mmoEntry **e = mmoUndoTail(k, mmoFirstNotOlder(k, mmo.merge_floor), 1, 0, NULL, 0, &n);
+        mmoEntry **e = mmoUndoTail(k, mmoFirstNotOlder(k, mmOpsKeyFloor(mk, sdslen(mk), mmo.merge_floor)), 1, 0, NULL, 0, &n);
         for (size_t i = 0; i < n; i++) e[i]->flags |= MMO_LOCAL_KEPT;
         mmoMergeKeep(mk, sdslen(mk), e, n);
         zfree(e);
@@ -4154,8 +4180,9 @@ static size_t mmoMergeCounterRun(mmoKey *k, mmoEntry **e, size_t i, size_t n, ui
 }
 
 /* After the merge of the values, or after a merge that failed (floor 0): apply the kept entries of each key that are not
- * older than floor in clock order; the older entries are in the base values. Return the number of applied peer entries
- * that this node did not have. */
+ * older than floor, or than the floor of the key (mmOpsKeyFloor(): the marks of this node have the peer marks now), in
+ * clock order; the older entries are in the base values. Return the number of applied peer entries that this node did
+ * not have. */
 unsigned long mmOpsMergeEnd(uint64_t floor) {
     if (mmo.merge == NULL) return 0;
     dict *merge = mmo.merge;
@@ -4169,6 +4196,7 @@ unsigned long mmOpsMergeEnd(uint64_t floor) {
         mmoKey *k = mmoKeyGet(m->dbid, m->key, 1);
         mmoEntry **me = mmoKeyArray(m);
         size_t mn = m->n;
+        uint64_t kfloor = floor ? mmOpsKeyFloor(dictGetKey(de), sdslen(dictGetKey(de)), floor) : 0;
         mmoKeyEmpty(m, 0);
         mmoSeq seq = {0};
         if (mn) {
@@ -4178,7 +4206,7 @@ unsigned long mmOpsMergeEnd(uint64_t floor) {
         for (size_t i = 0; i < mn; i++) {
             mmoEntry *en = me[i];
             long long sum;
-            size_t run = mmoMergeCounterRun(k, me, i, mn, floor, &sum);
+            size_t run = mmoMergeCounterRun(k, me, i, mn, kfloor, &sum);
             if (run) {
                 mmoAddToCounter(k, en, sum, me[i + run - 1]->ts);
                 for (size_t r = i; r < i + run; r++) {
@@ -4194,8 +4222,8 @@ unsigned long mmOpsMergeEnd(uint64_t floor) {
                 i += run - 1;
                 continue;
             }
-            if (en->ts < floor || !mmoFresh(k, en)) {
-                if (en->ts < floor) mmoMarkRaise(dictGetKey(de), sdslen(dictGetKey(de)), en->ts);
+            if (en->ts < kfloor || !mmoFresh(k, en)) {
+                if (en->ts < kfloor) mmoMarkRaise(dictGetKey(de), sdslen(dictGetKey(de)), en->ts);
                 mmoEntryFree(en);
                 replicationMMMergeYield(1);
                 continue;
