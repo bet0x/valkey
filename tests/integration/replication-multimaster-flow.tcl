@@ -315,6 +315,40 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         assert_equal 0 [mmf_info $A mm_flow_stalled_peers]
     }
 
+    # A has rreplay-pending-max-entries 40. B writes at the start of a second (A gets the frame in the same second), then
+    # B stops (SIGSTOP), and A gets 200 writes: its links to B hold them at 20 frames. 2 s after the last sign of B the
+    # links stop to hold, the writes go on, and the forward link of A to B grows above 30 frames. The guard of that link
+    # holds the writes only while B is alive: B gives no sign after the stop, so the guard does not start and the writes
+    # end before 2 s plus a margin of 300 ms. With the signs in seconds (server.unixtime) the guard found B alive up to
+    # 3 s after the stop and held the writes for about 1 s more.
+    test {MM flow: the guard of a forward link near rreplay-pending-max-entries holds nothing 2 s after its peer stopped} {
+        mmf_calm [list $A $B $C]
+        $A config set rreplay-pending-max-entries 40
+        set guards [mmf_info $A mm_flow_guards]
+        set pid [srv -1 pid]
+        set n 0
+        while 1 {
+            while {[clock milliseconds] % 1000 > 5} { after 1 }
+            incr n
+            $B incr f:gb
+            while {[$A get f:gb] ne $n} { after 1 }
+            if {[clock milliseconds] % 1000 < 200} break
+        }
+        pause_process $pid
+        set t0 [clock milliseconds]
+        after 100
+        set wa [mmf_writes -2 200 {incr f:g}]
+        wait_for_condition 50 20 {[mmf_info $A mm_flow_holding] == 1} else {fail "A does not hold"}
+        assert_equal 200 [mmf_read_all $wa 200]
+        set took [expr {[clock milliseconds] - $t0}]
+        assert_lessthan $took 2300
+        assert_equal $guards [mmf_info $A mm_flow_guards]
+        resume_process $pid
+        $A config set rreplay-pending-max-entries 50000
+        wait_for_condition 300 100 {[$B get f:g] == 200 && [$C get f:g] == 200} else {fail "the nodes did not converge"}
+        mmf_calm [list $A $B $C]
+    }
+
     test {MM flow: an upstream that rejects mm-hold does not stop the link, and a new link sends it again} {
         set bport [srv -1 port]
         set connects [count_log_message -2 "Connected multi-master peer forwarding link"]

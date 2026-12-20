@@ -2734,6 +2734,7 @@ typedef struct mmOriginProgress {
     int direct;
     int heartbeat;
     time_t updated;
+    long long direct_ms;
     int digest_state;
     uint64_t peer_applied;
     uint64_t peer_digest;
@@ -2825,6 +2826,7 @@ static void mmOriginProgressDirect(client *c, unsigned long long replay_id, uint
     mmOriginProgress *p = mmOriginProgressOfLink(c);
     p->direct = 1;
     p->updated = server.unixtime;
+    p->direct_ms = (long long)(getMonotonicUs() / 1000);
     if (p->gap) return;
     if (replay_id > p->replay_id) {
         p->replay_id = replay_id;
@@ -3004,6 +3006,7 @@ static int mmOriginProgressHeartbeat(client *c, sds value) {
     p->peer_members = members;
     p->peer_closed = closed;
     p->updated = server.unixtime;
+    p->direct_ms = (long long)(getMonotonicUs() / 1000);
     mvccObserveRemoteClock(clock, origin);
     return C_OK;
 }
@@ -13977,14 +13980,22 @@ static int mmFlowNote(int r, int lag, const char *kind, const char *name, size_t
 
 static int mmFlowPeerLoads(const char *id, long long now);
 
-/* 1 if the peer with origin ID id is alive in the stall time: it sent a load notice, an ACK on the replication stream
- * of this node (ack_time, 0: not a replica) or a frame or heartbeat on its forward link to this node. */
-static int mmFlowPeerAlive(sds id, long long now, time_t ack_time) {
+static long long mmFlowPeerHeardAt(const char *id);
+
+/* 1 if the peer with origin ID id is alive: it loads its data (load notices), or it gave a sign in the last
+ * MM_FLOW_STALL_MS ms (monotonic time now). A sign is a sign of the stall by peer (mmFlowPeersCheck(): an ACK, a reply
+ * on a forward link, a request, a load notice), a sign on the link f of this node to it, or a frame or heartbeat on its
+ * forward link to this node. The times are in ms: a peer that stops holds nothing MM_FLOW_STALL_MS after its last
+ * sign, not up to 1 s more. */
+static int mmFlowPeerAlive(sds id, mmFlowSource *f, long long now) {
     if (id == NULL) return 0;
     if (mmFlowPeerLoads(id, now)) return 1;
-    if (ack_time && server.unixtime - ack_time <= MM_FLOW_STALL_MS / 1000) return 1;
-    mmOriginProgress *p = mmOriginProgressLookup(id, 0);
-    return p && p->direct && server.unixtime - p->updated <= MM_FLOW_STALL_MS / 1000;
+    long long heard = f->heard;
+    long long peer = mmFlowPeerHeardAt(id);
+    if (peer > heard) heard = peer;
+    mmOriginProgress *o = mmOriginProgressLookup(id, 0);
+    if (o && o->direct && o->direct_ms > heard) heard = o->direct_ms;
+    return heard > 0 && now - heard <= MM_FLOW_STALL_MS;
 }
 
 /* 1 if the replica r syncs (not online) and sent data in repl-timeout. Before the RDB arrives, a replica sends nothing
@@ -14164,6 +14175,12 @@ static void mmFlowPeerHeard(const char *id, long long now) {
     if (p && p->heard < now) p->heard = now;
 }
 
+/* The monotonic time (ms) of the last sign of the peer with origin ID id for the stall by peer, 0: not known. */
+static long long mmFlowPeerHeardAt(const char *id) {
+    mmFlowPeer *p = mmFlowPeerGet(id, 0, 0);
+    return p ? p->heard : 0;
+}
+
 /* 1 if the peer with origin ID id is stalled. */
 static int mmFlowPeerStalled(const char *id) {
     mmFlowPeer *p = mmFlowPeerGet(id, 0, 0);
@@ -14263,7 +14280,7 @@ static int mmFlowLocalLag(long long now, int refresh) {
         if (refresh) r->repl_data->mm_flow.peer = mmFlowReplicaIsPeer(r);
         if (r->repl_data->mm_flow.peer) {
             size_t used = getClientOutputBufferMemoryUsage(r);
-            int alive = mmFlowPeerAlive(r->repl_data->replica_uuid, now, r->repl_data->repl_ack_time) || mmFlowReplicaSyncs(r);
+            int alive = mmFlowPeerAlive(r->repl_data->replica_uuid, &r->repl_data->mm_flow, now) || mmFlowReplicaSyncs(r);
             int res = mmFlowGuard(&r->repl_data->mm_flow, used, rlimit, alive);
             if (res) lag |= mmFlowNote(res, lag, "replica", replicationGetReplicaName(r), used, &r->repl_data->mm_flow);
         } else {
@@ -14315,7 +14332,7 @@ static int mmFlowLocalLag(long long now, int refresh) {
             if (plag > max_lag) max_lag = plag;
             int res = mmFlowSourceLags(&rt->mm_flow, value, fhigh, plag, (long long)(rt->replay_ack_frames + rt->replay_applied_frames), now,
                                        rt->mm_flow.load_until > now, mmFlowPeerStalled(rt->peer_origin_id));
-            int alive = rt->mm_flow.load_until > now || mmFlowPeerAlive(rt->peer_origin_id, now, 0);
+            int alive = rt->mm_flow.load_until > now || mmFlowPeerAlive(rt->peer_origin_id, &rt->mm_flow, now);
             int guard = mmFlowGuard(&rt->mm_flow, value, server.rreplay_pending_max_entries > 0 ? (size_t)server.rreplay_pending_max_entries : 0, alive);
             if (res || guard) {
                 snprintf(name, sizeof(name), "%s:%d", rt->host ? rt->host : "?", rt->port);
