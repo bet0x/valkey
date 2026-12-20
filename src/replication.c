@@ -8064,24 +8064,27 @@ static void mvccGcReset(void) {
     mvcc_gc.clock_last_found = 0;
 }
 
-/* Fold the partial write logs above their limit (mmOpsFold()), not during a pause of the replication.
+/* Fold the partial write logs above their limit (mmOpsFold()).
  * Scan the MVCC tables with the cutoffs of replicationMVCCTombstoneCron(), on each call of serverCron(), in a time limit
  * of MVCC_GC_CYCLE_TIME_PERC percent of its period, one third for each table (key clocks, element clocks, list state).
- * A full scan of a large table so takes some seconds, not hours. During a pause (DEBUG MM-GC-PAUSE, a pause of the
- * replication in cluster mode) only the key clocks are scanned, and their tombstones are only counted: mvccGcBusy()
- * stays 1 while the pause keeps tombstones that a peer can remove. A replica removes the log entries of an OPSGC of
- * its primary here too (mmOpsGcCron()). No step runs while frames of an input batch wait for the next slices
- * (mmOpsFlushPendingUntil()): the cutoff can be newer than their clocks, and a removed tombstone or log entry changes how
- * they apply. */
+ * A full scan of a large table so takes some seconds, not hours. During DEBUG MM-GC-PAUSE and during a pause of the
+ * replication (CLIENT PAUSE WRITE or ALL, a shutdown that waits for the replicas, a failover), in each mode, only the
+ * key clocks are scanned, and their tombstones are only counted: mvccGcBusy() stays 1 while the pause keeps tombstones
+ * that a peer can remove. No fold, no removal and no GC item (LISTGC, OPSGC, KEY) then: the propagation of a paused
+ * node must not change (propagateNow()), and the dataset of a paused primary must not change. The GC continues at the
+ * end of the pause. A replica removes the log entries of an OPSGC of its primary here too (mmOpsGcCron()), not during
+ * a pause. No step runs while frames of an input batch wait for the next slices (mmOpsFlushPendingUntil()): the cutoff
+ * can be newer than their clocks, and a removed tombstone or log entry changes how they apply. */
 void replicationMVCCGcCron(void) {
     long long budget = (long long)MVCC_GC_CYCLE_TIME_PERC * 1000000 / server.hz / 100 / 3;
     if (budget < 1) budget = 1;
     if (server.mm_ops_pending) return;
-    mmOpsGcCron(ustime() + budget);
+    int paused = isPausedActions(PAUSE_ACTION_REPLICA) != 0;
+    if (!paused) mmOpsGcCron(ustime() + budget);
     if (!server.active_replica || !server.multi_master) return;
-    if (!isPausedActions(PAUSE_ACTION_REPLICA)) mmOpsFold(ustime() + budget);
+    if (!paused) mmOpsFold(ustime() + budget);
     if (!mvcc_gc.active) return;
-    int count_only = server.debug_mm_gc_pause || (server.cluster_enabled && isPausedActions(PAUSE_ACTION_REPLICA));
+    int count_only = server.debug_mm_gc_pause || paused;
     if (server.mvcc_key_clock) mvccGcKeyClockStep(count_only, ustime() + budget);
     if (count_only) return;
     if (server.mvcc_key_elems) {
@@ -8105,8 +8108,9 @@ void replicationMVCCGcCron(void) {
  * - now - mvcc-tombstone-max-age: a frame that arrives later than this age after its write can change data that a newer write deleted
  * In cluster mode the progress clock comes only from heartbeats (mmClusterHeartbeatClock()), and there is no cover.
  * Multi-master is not active on a replica in cluster mode, so a replica does not remove state itself: the primary sends
- * the new state of each changed key to its replicas (mvccGcFeedReplicas()), and does not remove state during a pause of
- * the replication (a manual failover): the replica must have the same state when it becomes the primary.
+ * the new state of each changed key to its replicas (mvccGcFeedReplicas()). In each mode no state is removed during a
+ * pause of the replication (CLIENT PAUSE, a shutdown that waits for the replicas, a failover): the replica must have the
+ * same state when it becomes the primary, and a paused node propagates nothing.
  * DEBUG MM-GC-PAUSE 1 stops the removal (tests that count the MVCC state); the progress clock still moves. */
 void replicationMVCCTombstoneCron(void) {
     if (!server.active_replica || !server.multi_master) {
@@ -8132,7 +8136,7 @@ void replicationMVCCTombstoneCron(void) {
     mvcc_gc.cutoff = cutoff;
     mvcc_gc.age_cutoff = age_cutoff;
     mvcc_gc.slot_cutoffs = mmClusterActive() ? mmClusterSlotGcCutoffs() : NULL;
-    if (server.debug_mm_gc_pause || (server.cluster_enabled && isPausedActions(PAUSE_ACTION_REPLICA))) return;
+    if (server.debug_mm_gc_pause || isPausedActions(PAUSE_ACTION_REPLICA)) return;
     mmFuncGc(cutoff);
     replicationMMSlotExportFeed();
 }
