@@ -57,6 +57,8 @@ void mmOpsBatchEnd(int carry);
 int mmOpsBatchFull(void);
 void mmOpsFlushPending(void);
 int mmOpsFlushPendingUntil(uint64_t deadline_us, int min_keys);
+int mmOpsPendingReady(void);
+void mmOpsFrameBegin(void);
 unsigned long long mmOpsAckNeedTake(void);
 void mmOpsAckNeedPending(void);
 int mmOpsAckReady(unsigned long long need);

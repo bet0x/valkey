@@ -4376,12 +4376,15 @@ proc mmo_sl_want {n late} {
     return $s
 }
 
+# Send the late frames of the keys in one write, so the server reads them in one input batch.
 proc mmo_sl_send {c keys late} {
+    set buf {}
     foreach k $keys {
         lassign $late c0 off v
         set fr [mmo_frame o:sl$k "[expr {$::mmo_sl_t + $c0}] OP SETRANGE $off $v$k"]
-        $c rreplay [lindex $fr 0] 9 [incr ::mmo_rid] [lindex $fr 1] {*}[lrange $fr 2 end]
+        append buf [formatCommand rreplay [lindex $fr 0] 9 [incr ::mmo_rid] [lindex $fr 1] {*}[lrange $fr 2 end]]
     }
+    $c write $buf
     $c flush
 }
 
@@ -4487,6 +4490,120 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         for {set k 0} {$k < 6} {incr k} {
             wait_for_condition 100 100 {[$R get o:sl$k] eq [$M get o:sl$k]} else {fail "the replica differs for o:sl$k"}
         }
+    }
+}
+}
+
+# Late frames of a key with a long log on a peer link: the base (SET of 32 bytes "a" at t, APPEND "x" at t + 10 * i
+# for i in 1..n) and late SETRANGE writes past the end of the value at their clock (they do not commute).
+proc mmo_hd_base {t n} {
+    set frames [list "$t SET KEY [string repeat a 32]"]
+    for {set i 1} {$i <= $n} {incr i} {lappend frames "[expr {$t + 10 * $i}] OP APPEND x"}
+    return $frames
+}
+
+proc mmo_hd_late {t from to} {
+    set late {}
+    for {set j $from} {$j <= $to} {incr j} {lappend late "[expr {$t + 10 * $j + 5}] OP SETRANGE [expr {32 + $j + 2}] q"}
+    return $late
+}
+
+proc mmo_hd_link {} {
+    set c [valkey_deferring_client 0]
+    $c select 9
+    $c read
+    $c replconf capa rreplay-peer
+    $c read
+    fconfigure [$c channel] -buffering full -buffersize 65536
+    return $c
+}
+
+proc mmo_hd_send {c key frames} {
+    set buf {}
+    foreach f $frames {
+        set fr [mmo_frame $key $f]
+        append buf [formatCommand rreplay [lindex $fr 0] 9 [incr ::mmo_rid] [lindex $fr 1] {*}[lrange $fr 2 end]]
+    }
+    $c write $buf
+    $c flush
+}
+
+# A catch-up brings the late frames of a key with a long log in many input batches: the key holds them until they pay
+# for one rewind, so the undone entries are linear in the late frames, and a client read sees them.
+start_server {tags {"repl external:skip"} overrides {save {}}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no appendonly yes aof-use-rdb-preamble no multi-master-ops-key-max-entries 0}} {
+    set R [srv -1 client]
+    set M [srv 0 client]
+    $R select 9
+    $M select 9
+    $M debug mm-gc-pause 1
+    $R debug mm-gc-pause 1
+    $R replicaof [srv 0 host] [srv 0 port]
+    wait_for_condition 100 100 {[status $R master_link_status] eq {up}} else {fail "the replica did not connect"}
+    set t [expr {[clock microseconds] + 5000000}]
+    set n 40000
+    mmo_apply_bulk o:hd0 [mmo_hd_base $t $n]
+    mmo_apply_bulk o:hd1 [mmo_hd_base $t $n]
+
+    test {MM ops: a client read of a key that holds late frames of a catch-up sees the frames} {
+        set c [mmo_hd_link]
+        set sent {}
+        set seen 0
+        for {set try 0} {$try < 5 && !$seen} {incr try} {
+            set late [mmo_hd_late $t [expr {$try * 20 + 1}] [expr {$try * 20 + 20}]]
+            lappend sent {*}$late
+            mmo_hd_send $c o:hd0 $late
+            wait_for_condition 200 1 {[s mm_ops_held_keys] >= 1 || [s mm_ops_pending_keys] == 0} else {fail "the late frames did not arrive"}
+            set cl [valkey_deferring_client 0]
+            $cl select 9
+            $cl read
+            $cl write [join [list [formatCommand info multimaster] [formatCommand get o:hd0] [formatCommand info multimaster]] {}]
+            $cl flush
+            set before [getInfoProperty [$cl read] mm_ops_held_keys]
+            set got [$cl read]
+            set after [getInfoProperty [$cl read] mm_ops_held_keys]
+            $cl close
+            if {$before >= 1} {
+                set seen 1
+                assert_equal 0 $after
+            }
+        }
+        assert_equal 1 $seen
+        foreach f $sent {$c read}
+        $c close
+        mmo_apply_bulk o:hd0-seq [lsort -integer -index 0 [concat [mmo_hd_base $t $n] $sent]]
+        assert_equal [$M get o:hd0-seq] $got
+        assert_equal [$M get o:hd0-seq] [$M get o:hd0]
+        assert_equal OK [$M debug mm-ops-check]
+        wait_for_condition 100 100 {[$R get o:hd0] eq [$M get o:hd0-seq]} else {fail "the replica differs"}
+    }
+
+    test {MM ops: the late frames of a key with a long log in many input batches undo entries linear in the frames} {
+        set rw [s mm_ops_rewinds]
+        set undone [s mm_ops_undone]
+        set holds [s mm_ops_holds]
+        set c [mmo_hd_link]
+        set late [mmo_hd_late $t 1 3000]
+        for {set i 0} {$i < 3000} {incr i 50} {
+            mmo_hd_send $c o:hd1 [lrange $late $i [expr {$i + 49}]]
+            after 2
+        }
+        foreach f $late {$c read}
+        $c close
+        wait_for_condition 100 50 {[s mm_ops_pending_keys] == 0} else {fail "pending keys remain"}
+        set rewinds [expr {[s mm_ops_rewinds] - $rw}]
+        set undone [expr {[s mm_ops_undone] - $undone}]
+        assert_lessthan_equal $undone [expr {32 * 3000 + 2 * $n}]
+        assert_lessthan_equal $rewinds 4
+        assert_morethan [expr {[s mm_ops_holds] - $holds}] 0
+        mmo_apply_bulk o:hd1-seq [lsort -integer -index 0 [concat [mmo_hd_base $t $n] $late]]
+        assert_equal [$M get o:hd1-seq] [$M get o:hd1]
+        assert_equal OK [$M debug mm-ops-check]
+        wait_for_condition 100 100 {[$R get o:hd1] eq [$M get o:hd1-seq]} else {fail "the replica differs"}
+        $M debug loadaof
+        $M select 9
+        assert_equal [$M get o:hd1-seq] [$M get o:hd1]
+        assert_equal [$M get o:hd0-seq] [$M get o:hd0]
     }
 }
 }

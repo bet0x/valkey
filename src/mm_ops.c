@@ -49,6 +49,9 @@
 #define MMO_BATCH_COST_HARD (8 * MMO_BATCH_COST_MAX)
 #define MMO_BATCH_FRAME_COST 64
 #define MMO_SCAN_COST 64
+#define MMO_HOLD_IDLE_US 20000
+#define MMO_HOLD_MAX_US 500000
+#define MMO_HOLD_FRAMES_MAX 65536
 
 uint64_t replicationMMNextLocalClock(void);
 int replicationMMOpIsFresh(int dbid, robj *keyobj, sds elem, uint64_t ts, const char *tie_break);
@@ -154,6 +157,8 @@ typedef struct mmoKey {
     mmoEntry **pend;
     size_t npend, cappend;
     size_t pcost;
+    size_t bcost, bframes;
+    uint64_t hold_start, hold_last;
     unsigned long long pseq;
     int long_log;
     int busy;             /* mmoKeyFlush() applies a write of the full key: the log stays in the dict also when it is empty. */
@@ -220,7 +225,12 @@ static struct {
     unsigned long long batched;
     unsigned long long pseq;
     unsigned long long ack_need;
-} mmo;
+    unsigned long held_keys;
+    unsigned long long holds;
+    unsigned long long hold_seen;
+    int hold_release;
+    long long hold_timer;
+} mmo = {.hold_timer = -1};
 
 static void mmoMarkRaise(const char *mk, size_t len, uint64_t ts);
 static void mmoMarkGc(long long deadline, int dbid, const unsigned char *slots);
@@ -440,15 +450,28 @@ static void mmoKeyEmpty(mmoKey *k, int free_entries) {
     k->elems = NULL;
 }
 
+/* Remove k from the keys with pending frames, before its pending entries go. The cost of the batch goes to zero when
+ * only keys on hold remain (mmoHoldKeep()): their frames do not count in it. */
+static void mmoPendUnlink(mmoKey *k) {
+    listNode *ln = mmo.pending ? listSearchKey(mmo.pending, k) : NULL;
+    if (ln) listDelNode(mmo.pending, ln);
+    if (k->hold_start) {
+        mmo.held_keys--;
+        k->hold_start = k->hold_last = 0;
+        if (mmo.held_keys == 0) {
+            mmo.hold_seen = 0;
+            mmo.hold_release = 0;
+        }
+    }
+    k->bcost = k->bframes = 0;
+    if (mmo.pending == NULL || listLength(mmo.pending) == 0) server.mm_ops_pending = 0;
+    if (mmo.pending == NULL || listLength(mmo.pending) <= mmo.held_keys) mmo.batch_cost = mmo.batch_frames = 0;
+}
+
 static void mmoKeyFree(mmoKey *k) {
     if (k->npend) {
+        mmoPendUnlink(k);
         for (size_t i = 0; i < k->npend; i++) mmoEntryFree(k->pend[i]);
-        listNode *ln = listSearchKey(mmo.pending, k);
-        if (ln) listDelNode(mmo.pending, ln);
-        if (listLength(mmo.pending) == 0) {
-            server.mm_ops_pending = 0;
-            mmo.batch_cost = mmo.batch_frames = 0;
-        }
     }
     zfree(k->pend);
     mmoKeyEmpty(k, 1);
@@ -2961,12 +2984,19 @@ static int mmoPendAdd(mmoKey *k, mmoEntry *x, size_t pos) {
     }
     memmove(k->pend + at + 1, k->pend + at, sizeof(mmoEntry *) * (k->npend - at));
     k->pend[at] = x;
+    size_t add = 1;
     if (k->n - pos > k->pcost) {
-        mmo.batch_cost += 2 * (k->n - pos - k->pcost);
+        add += 2 * (k->n - pos - k->pcost);
         k->pcost = k->n - pos;
     }
-    mmo.batch_cost++;
-    mmo.batch_frames++;
+    if (k->hold_start) {
+        k->hold_last = getMonotonicUs();
+    } else {
+        mmo.batch_cost += add;
+        mmo.batch_frames++;
+        k->bcost += add;
+        k->bframes++;
+    }
     mmo.queued++;
     if (k->npend++ == 0) {
         if (mmo.pending == NULL) mmo.pending = listCreate();
@@ -3091,15 +3121,10 @@ static void mmoKeyFlush(mmoKey *k) {
         if (all[i]->ts > pend_ts) pend_ts = all[i]->ts;
         full |= mmoIsFullWrite(all[i]);
     }
+    mmoPendUnlink(k);
     k->pend = NULL;
     k->npend = k->cappend = 0;
     k->pcost = 0;
-    listNode *ln = listSearchKey(mmo.pending, k);
-    if (ln) listDelNode(mmo.pending, ln);
-    if (listLength(mmo.pending) == 0) {
-        server.mm_ops_pending = 0;
-        mmo.batch_cost = mmo.batch_frames = 0;
-    }
     unsigned long long work = mmo.undone * MMO_SCAN_COST + mmo.scanned;
     while (n > 1 && !mmoIsFullWrite(p[0]) &&
            mmo.undone * MMO_SCAN_COST + mmo.scanned - work <= MMO_SCAN_COST * (k->n - mmoUpper(k, p[0]->ts, p[0]->tb)) &&
@@ -3209,27 +3234,96 @@ void mmOpsFlushPending(void) {
     }
 }
 
+/* The frames that a hold can delay (frames on the links while keys are on hold, with their ACKs) before all holds end:
+ * half of rreplay-pending-max-entries, so the replay queue of a peer with the same limit does not get full
+ * (MMQUEUEFULL), and at most MMO_HOLD_FRAMES_MAX. */
+static unsigned long long mmoHoldCap(void) {
+    unsigned long long cap = MMO_HOLD_FRAMES_MAX;
+    if (server.rreplay_pending_max_entries > 0 && (unsigned long long)server.rreplay_pending_max_entries / 2 < cap)
+        cap = (unsigned long long)server.rreplay_pending_max_entries / 2;
+    return cap ? cap : 1;
+}
+
+/* Wakes the event loop while keys are on hold, so the turns check the idle and the age limits of the holds. */
+static long long mmoHoldTimer(struct aeEventLoop *el, long long id, void *data) {
+    UNUSED(el);
+    UNUSED(id);
+    UNUSED(data);
+    if (mmo.held_keys == 0) {
+        mmo.hold_timer = -1;
+        return AE_NOMORE;
+    }
+    return MMO_HOLD_IDLE_US / 1000;
+}
+
+/* Return 1 if the pending frames of k stay on hold for a later slice. A catch-up (after a full sync, a stall or a
+ * link fault) brings the late frames of a key in many input batches, and each batch undid and applied again the same
+ * newer entries: the cost was the batches times the newer entries, so a key with a long log (a high or no
+ * multi-master-ops-key-max-entries) did not catch up. A key whose rewind costs more than MMO_BATCH_COST_MAX keeps its
+ * frames pending until they pay for the rewind (MMO_BATCH_FRAME_COST for each frame, as a batch), so the undone
+ * entries are linear in the late frames. The hold ends when no frame of the key came for MMO_HOLD_IDLE_US (the link
+ * caught up), after MMO_HOLD_MAX_US (the ACKs of the link wait for the key), and for all keys when the links brought
+ * mmoHoldCap() frames during the holds. The frames of a key on hold do not count in the cost of a batch. A client
+ * command, a fork, a merge and the other users of the data apply the key first, as other pending keys. */
+static int mmoHoldKeep(mmoKey *k, uint64_t now) {
+    size_t cost = 2 * k->pcost;
+    if (mmo.hold_release || cost <= MMO_BATCH_COST_MAX || k->npend * MMO_BATCH_FRAME_COST >= cost) return 0;
+    if (k->hold_start) return now < k->hold_start + MMO_HOLD_MAX_US && now < k->hold_last + MMO_HOLD_IDLE_US;
+    k->hold_start = k->hold_last = now ? now : 1;
+    mmo.held_keys++;
+    mmo.holds++;
+    mmo.batch_cost -= k->bcost < mmo.batch_cost ? k->bcost : mmo.batch_cost;
+    mmo.batch_frames -= k->bframes < mmo.batch_frames ? k->bframes : mmo.batch_frames;
+    k->bcost = k->bframes = 0;
+    if (mmo.hold_timer == -1) mmo.hold_timer = aeCreateTimeEvent(server.el, MMO_HOLD_IDLE_US / 1000, mmoHoldTimer, NULL, NULL);
+    return 1;
+}
+
+/* Return 1 if keys with pending frames that are not on hold remain. */
+int mmOpsPendingReady(void) {
+    if (mmo.pending == NULL) return 0;
+    return listLength(mmo.pending) > (mmo.hold_release ? 0 : mmo.held_keys);
+}
+
+/* The start of an RREPLAY frame on a link: no frame of it waits yet (mmOpsAckNeedTake()), and it counts for the
+ * frames that the holds delay (mmoHoldCap()). */
+void mmOpsFrameBegin(void) {
+    mmo.ack_need = 0;
+    if (mmo.held_keys && ++mmo.hold_seen >= mmoHoldCap()) mmo.hold_release = 1;
+}
+
 /* Apply the pending frames one key at a time, in the order in which the keys got their first pending frame, at least
  * min_keys keys and then while the monotonic time is before deadline_us. The pending frames of a batch so apply in the
  * time slices of the links over more than one event loop turn: before, a batch up to MMO_BATCH_COST_HARD applied in one
  * step and stopped the events for 0.5 s and more. A key always applies whole: its rewind does not stop, and its cost has
- * the limit of the log of one key (multi-master-ops-key-max-entries). Nothing applies during a pause of the replication
- * (pauseActions() applies all before it). Return 1 if keys with pending frames remain. */
+ * the limit of the log of one key (multi-master-ops-key-max-entries). A key on hold (mmoHoldKeep()) stays pending and
+ * does not count. Nothing applies during a pause of the replication (pauseActions() applies all before it). Return 1
+ * if keys with pending frames that are not on hold remain. */
 int mmOpsFlushPendingUntil(uint64_t deadline_us, int min_keys) {
     if (mmo.pending == NULL || listLength(mmo.pending) == 0) return 0;
-    if (mmo.applying || isPausedActions(PAUSE_ACTION_REPLICA) || (min_keys <= 0 && getMonotonicUs() >= deadline_us)) return 1;
+    if (mmo.applying || isPausedActions(PAUSE_ACTION_REPLICA) || (min_keys <= 0 && getMonotonicUs() >= deadline_us))
+        return mmOpsPendingReady();
     int unit = server.execution_nesting == 0;
     if (unit) enterExecutionUnit(1, 0);
-    for (int done = 0; listLength(mmo.pending) && (done < min_keys || getMonotonicUs() < deadline_us); done++) {
-        mmoKey *k = listNodeValue(listFirst(mmo.pending));
+    uint64_t now = getMonotonicUs();
+    int done = 0;
+    listNode *ln = listFirst(mmo.pending);
+    while (ln && (done < min_keys || getMonotonicUs() < deadline_us)) {
+        mmoKey *k = listNodeValue(ln);
+        if (mmoHoldKeep(k, now)) {
+            ln = listNextNode(ln);
+            continue;
+        }
         mmoKeyFlush(k);
         mmoKeyDropIfEmpty(k);
+        done++;
+        ln = listFirst(mmo.pending);
     }
     if (unit) {
         exitExecutionUnit();
         postExecutionUnitOperations();
     }
-    return listLength(mmo.pending) > 0;
+    return mmOpsPendingReady();
 }
 
 /* Apply the pending frames of the keys in argv (dbid), or all pending frames if cmd has no keys or dbid is -1. */
@@ -3628,6 +3722,7 @@ void mmOpsKeyChanged(serverDb *db, robj *key, robj *old, robj *val) {
     mmoKey *k = server.mm_ops_pending ? mmoKeyGet(db->id, key, 0) : NULL;
     if (k && k->npend) {
         mmoKeyEmpty(k, 1);
+        k->pcost = 0;
         return;
     }
     mmoKeyDrop(db->id, key);
@@ -4780,8 +4875,11 @@ char *mmOpsInfo(char *info) {
                         "mm_ops_key_folds:%llu\r\n"
                         "mm_ops_folds_below_floor:%llu\r\n"
                         "mm_ops_gc_marks:%lu\r\n"
-                        "mm_ops_pending_keys:%lu\r\n",
+                        "mm_ops_pending_keys:%lu\r\n"
+                        "mm_ops_held_keys:%lu\r\n"
+                        "mm_ops_holds:%llu\r\n",
                         mmOpsKeyCount(), mmo.entries, mmo.rewinds, mmo.key_rewinds, mmo.undone, mmo.lost, mmo.gc_removed, mmo.commuted, mmo.scanned, mmo.folds,
                         mmo.folded, (unsigned long long)mmo.gc_floor, mmo.summed, mmo.batches, mmo.batched, mmo.key_folds,
-                        mmo.folds_below_floor, mmOpsGcMarkCount(), mmo.pending ? listLength(mmo.pending) : 0UL);
+                        mmo.folds_below_floor, mmOpsGcMarkCount(), mmo.pending ? listLength(mmo.pending) : 0UL, mmo.held_keys,
+                        mmo.holds);
 }

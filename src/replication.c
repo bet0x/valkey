@@ -14100,7 +14100,8 @@ int replicationMMLinkSlices(client *c) {
  * batch of each link can apply rewinds for longer than the slice, and the batches of all links in one iteration stopped
  * the events for seconds. A link that stops before its first command (first) goes first in the next iteration.
  * Before its first command, a link applies the pending frames of earlier batches (mmOpsFlushPendingUntil()) in the rest of
- * the slice, and stops if keys with pending frames remain: no newer input of a link applies before them. */
+ * the slice, and stops if keys with pending frames remain: no newer input of a link applies before them. A key on hold
+ * (its late frames wait for more frames of a catch-up, mmOpsPendingReady()) does not stop the link. */
 int replicationMMLinkSliceEnds(client *c, monotime start, int first) {
     int held = first && server.mm_ops_pending && mmOpsFlushPendingUntil(mmSliceDeadline(start), 0);
     monotime used = getMonotonicUs() - start;
@@ -14131,8 +14132,8 @@ void replicationMMLinkSliceDone(monotime start) {
 /* Start the slice of a new event loop iteration (blockedBeforeSleep(), before the unblocked clients are processed): the
  * pending frames of earlier batches apply first, at least one key and then to the end of the slice
  * (mmOpsFlushPendingUntil()), also when their link is gone; then the links that stopped at the end of the last slice go
- * on with their input. While a link has a rest or keys have pending frames, the event loop does not sleep
- * (beforeSleep()): else each slice waited for the next event. */
+ * on with their input. While a link has a rest or keys have pending frames that are not on hold, the event loop does
+ * not sleep (beforeSleep()): else each slice waited for the next event. */
 void replicationMMLinkSlicesStart(void) {
     if ((unsigned long long)mm_slice_used > server.mm_link_iteration_max_us) server.mm_link_iteration_max_us = (unsigned long long)mm_slice_used;
     mm_slice_used = 0;
@@ -14142,7 +14143,7 @@ void replicationMMLinkSlicesStart(void) {
         mmOpsFlushPendingUntil(start + MM_LINK_SLICE_US, 1);
         mm_slice_used = getMonotonicUs() - start;
     }
-    int pending = server.mm_ops_pending;
+    int pending = server.mm_ops_pending && mmOpsPendingReady();
     if (!server.mm_sliced_links) {
         server.mm_sliced_links = pending;
         return;
@@ -20850,7 +20851,7 @@ void rreplayCommand(client *c) {
     }
 
     preventCommandPropagation(c);
-    mmOpsAckNeedTake();
+    mmOpsFrameBegin();
 
     if (c->argc < 5) {
         serverLog(LL_WARNING, "Invalid RREPLAY from primary: missing payload command");
