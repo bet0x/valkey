@@ -8464,8 +8464,8 @@ void replicationMVCCGcCron(void) {
  *   older clock can arrive, so this is always safe
  * - now - mvcc-tombstone-max-age: a frame that arrives later than this age after its write can change data that a newer write deleted
  * In cluster mode the progress clock comes only from heartbeats (mmClusterHeartbeatClock()), and there is no cover.
- * Multi-master is not active on a replica in cluster mode, so a replica does not remove state itself: the primary sends
- * the new state of each changed key to its replicas (mvccGcFeedReplicas()). In each mode no state is removed during a
+ * A plain replica (multi-master is not active on it, in each mode) does not remove state itself: the primary sends the
+ * new state of each changed key to its replicas (mvccGcFeedReplicas()). In each mode no state is removed during a
  * pause of the replication (CLIENT PAUSE, a shutdown that waits for the replicas, a failover): the replica must have the
  * same state when it becomes the primary, and a paused node propagates nothing.
  * DEBUG MM-GC-PAUSE 1 stops the removal (tests that count the MVCC state); the progress clock still moves. */
@@ -9171,17 +9171,19 @@ static void mvccStateRecordReset(mvccStateRecord *r) {
     r->keys = 0;
 }
 
-/* Cluster mode: mark a key whose MVCC state the tombstone GC changed, for the replicas of this node
- * (mvccGcFeedReplicas()). */
+/* Mark a key whose MVCC state the tombstone GC changed, for the plain replicas of this node (mvccGcFeedReplicas()),
+ * in each mode. A plain replica does not remove MVCC state itself. */
 static void mvccGcMarkForReplicas(sds mvcc_key) {
-    if (!server.cluster_enabled || (server.repl_backlog == NULL && listLength(server.replicas) == 0)) return;
+    if (server.repl_backlog == NULL && listLength(server.replicas) == 0) return;
     mvccMarkIn(&mvcc_gc_dirty, mvcc_key);
 }
 
-/* Cluster mode: send the MVCC state of each key that the tombstone GC changed to the replication stream of this node
- * only (PROPAGATE_MM_LOCAL), as KEY items (MVCC_STATE_KEYS_PER_RECORD keys in each record). A key without a clock and
- * without an element entry is a KEY item with ts 0 and an empty entry: the replica removes its state. The peer nodes
- * do not get the items: each primary removes old state itself. */
+/* Send the MVCC state of each key that the tombstone GC changed to the replication stream of this node only
+ * (PROPAGATE_MM_LOCAL), as KEY items (MVCC_STATE_KEYS_PER_RECORD keys in each record), in each mode. A key without a
+ * clock and without an element entry is a KEY item with ts 0 and an empty entry: the replica removes its state. A plain
+ * replica proxies the items to its own replicas. A peer node ignores the items and does not proxy them
+ * (replicationMMHandlePrimaryLocalCommand()): each multi-master node removes old state itself. Not during a pause of the
+ * replication (replicationMVCCGcCron()). */
 static void mvccGcFeedReplicas(void) {
     if (mvcc_gc_dirty == NULL || dictSize(mvcc_gc_dirty) == 0) return;
     enterExecutionUnit(1, 0);

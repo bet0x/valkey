@@ -797,3 +797,77 @@ start_server {overrides {save {} repl-diskless-sync-delay 0}} {
 }
 }
 }
+
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} repl-diskless-sync-delay 0}} {
+    test {MM GC: a plain replica and its replica get the GC of the key clocks and element entries of a standalone primary} {
+        set A [srv -3 client]
+        set B [srv -2 client]
+        set R [srv -1 client]
+        set R2 [srv 0 client]
+        $A replicaof add [srv -2 host] [srv -2 port]
+        $B replicaof add [srv -3 host] [srv -3 port]
+        $R replicaof [srv -3 host] [srv -3 port]
+        $R2 replicaof [srv -1 host] [srv -1 port]
+        wait_for_condition 100 100 {
+            [status $A master_link_status] eq {up} && [status $B master_link_status] eq {up} &&
+            [status $R master_link_status] eq {up} && [status $R2 master_link_status] eq {up}
+        } else {
+            fail "the links are not up"
+        }
+        foreach n [list $A $B] {
+            $n config set mvcc-tombstone-max-age 0
+            $n debug mm-gc-pause 1
+        }
+        set fullA [status $A sync_full]
+        set fullR [status $R sync_full]
+        for {set i 0} {$i < 20} {incr i} {
+            $A set mm:gcr:s$i v
+            $A del mm:gcr:s$i
+            $B set mm:gcr:b$i v
+            $B del mm:gcr:b$i
+            $A hset mm:gcr:h$i f1 a f2 b
+            $B hset mm:gcr:h$i f3 c
+            $A hdel mm:gcr:h$i f1
+            $A sadd mm:gcr:z$i m1 m2
+            $B srem mm:gcr:z$i m1
+            $A incr mm:gcr:c$i
+            $B rpush mm:gcr:l$i x
+        }
+        $B set mm:gcr:last 1
+        wait_for_condition 100 100 {
+            [$R2 exists mm:gcr:last] && [$A exists mm:gcr:last]
+        } else {
+            fail "the writes did not get to A and R2"
+        }
+        assert_morethan [status $R mvcc_key_elems_entries] 0
+        assert_morethan [status $R2 mvcc_key_elems_entries] 0
+        set clocks [status $A mvcc_key_clock_entries]
+        foreach n [list $A $B] {$n debug mm-gc-pause 0}
+        wait_for_condition 100 100 {
+            [status $A mvcc_key_elems_entries] == 0 && [status $A mvcc_gc_busy] == 0 &&
+            [status $A mvcc_key_clock_entries] == $clocks - 40
+        } else {
+            fail "the GC of A did not end: [status $A mvcc_key_clock_entries] [status $A mvcc_key_elems_entries]"
+        }
+        wait_for_condition 100 100 {
+            [status $R mvcc_key_clock_entries] == [status $A mvcc_key_clock_entries] &&
+            [status $R mvcc_key_elems_entries] == [status $A mvcc_key_elems_entries] &&
+            [status $R2 mvcc_key_clock_entries] == [status $A mvcc_key_clock_entries] &&
+            [status $R2 mvcc_key_elems_entries] == [status $A mvcc_key_elems_entries]
+        } else {
+            fail "the replicas keep MVCC state that A removed: A=[status $A mvcc_key_clock_entries]/[status $A mvcc_key_elems_entries] R=[status $R mvcc_key_clock_entries]/[status $R mvcc_key_elems_entries] R2=[status $R2 mvcc_key_clock_entries]/[status $R2 mvcc_key_elems_entries]"
+        }
+        assert_equal $fullA [status $A sync_full]
+        assert_equal $fullR [status $R sync_full]
+        assert_equal [$A debug digest] [$R2 debug digest]
+        assert_equal {up} [status $R master_link_status]
+        assert_equal {up} [status $R2 master_link_status]
+        foreach n [list $A $B] {$n config set mvcc-tombstone-max-age 86400}
+    }
+}
+}
+}
+}
