@@ -1816,6 +1816,7 @@ typedef struct rreplayPendingFrame {
     int moved;      /* Cluster mode: 1 if the frame was moved from the link of a node that does not own its slot (-MMMOVED). */
     uint64_t clock; /* Cluster mode: the clock in the frame header (the lowest clock of the frame), 0 if not known. */
     long long sent_us; /* Monotonic time (us) of the last send of the frame. */
+    int applied;       /* 1 if the peer applied the frame (+MMAPPLIED) and its ACK waits for the AOF of the peer. */
 } rreplayPendingFrame;
 
 /* Runtime state holder for configured upstreams. */
@@ -1846,6 +1847,10 @@ typedef struct valkeyUpstreamRuntime {
     int links_to_us;                             /* 1 if this upstream was seen with a forward link to this node (it has this node as upstream). */
     time_t links_to_us_seen;                     /* Last time this upstream was seen with a forward link to this node. */
     unsigned long long replay_dropped_inflight;  /* Sent frames dropped by the queue cap that still wait for an ACK. */
+    unsigned long long replay_dropped_unapplied; /* Of these, the frames without +MMAPPLIED (the last ones). */
+    unsigned long long replay_applied;           /* Queue entries at the head that the peer applied, without ACK. */
+    unsigned long long replay_applied_frames;    /* Frames that the peer reported applied (+MMAPPLIED). */
+    listNode *replay_applied_node;               /* The last of these entries, or NULL. */
     sds peer_origin_id;                          /* Origin ID of this upstream, from its reply to REPLCONF mm-clock. */
     sds mm_prev_origin_id;                       /* Cluster mode: the origin ID of the last connection, until the peer node sends its origin ID again. */
     int mm_clock_unsupported;                    /* 1 if this upstream replied with an error to REPLCONF mm-clock. Reset on each new link. */
@@ -2462,6 +2467,7 @@ struct valkeyServer {
                                            * value means fractions of microseconds (on average). */
     int forkless_policy;                  /* Fork vs forkless policy: FORKLESS_POLICY_REQUIRE_FORK or _PREFER_FORKLESS */
     int mm_node_fsync_delay;              /* Delay in microseconds of the flush of mm-node.local (tests). */
+    long long mm_aof_written_reploff;     /* Multi-master: the replication offset that is written to the AOF file. */
     int key_load_delay;                   /* Delay in microseconds between keys while
                                            * loading aof or rdb. (for testings). negative
                                            * value means fractions of microseconds (on average). */
@@ -3841,6 +3847,7 @@ int replicationMMLinkSliceEnds(client *c, monotime start, int first);
 void replicationMMLinkSliceDone(monotime start);
 void replicationMMLinkSlicesStart(void);
 void replicationMMReleaseHeldReplies(void);
+void replicationMMNoteFack(void);
 void replicationMMStreamFrameDone(long long prev_offset);
 void replicationMMMergeYield(unsigned long steps);
 void replicationMMMergeYieldUnit(void);

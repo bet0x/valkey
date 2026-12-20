@@ -573,6 +573,27 @@ valkey-cli -p 6379 CONFIG SET multi-master-no-forward no
       are local to each node, as the consumer groups. A plain replica gets the same last ID as its primary (note 23).
     - A node of an older version applies the conditions again and can keep another value: upgrade all nodes of a mesh
       together.
+25. ACK of a frame and WAITAOF. A node sends the ACK of a frame of a peer only when the frame is durable by its own
+    AOF policy; until the ACK, the peer keeps the frame in its replay queue and sends it again after a lost link or a
+    restart of the node:
+    - `appendonly yes`, `appendfsync always`: after the AOF write and fsync of the frame.
+    - `appendonly yes`, `appendfsync everysec`: after the background fsync of the frame (about 1 s, up to 2 s on a busy
+      disk). A crash of the host does not lose an ACKed frame.
+    - `appendonly yes`, `appendfsync no`: after the AOF write of the frame. The node does no fsync, so the frame is in
+      the page cache of the kernel: a `kill -9` of the node does not lose it, a crash of the host can (the same as the
+      client writes of the node with `no`).
+    - `appendonly no` (also while the first AOF rewrite of `CONFIG SET appendonly yes` runs): after the frame applied.
+      The node has no durability to wait for; a restart gets the data again with a full sync.
+    The node tells the peer as `+MMAPPLIED <count>` that frames applied while their ACKs wait for the AOF. The flow
+    control of the peer (note 21) counts the apply lag and the size of the link, and `MMQUEUEFULL`, only with the frames
+    that did not apply, so the wait for the fsync does not hold client writes. The replay queue keeps the frames until
+    the ACK: with `everysec`, `rreplay-pending-max-entries` must hold about 2 s of the writes of the peer on the link;
+    when the queue cap drops sent frames before their ACK, a lost link then needs a full sync with merge. A node of an
+    older version ignores `+MMAPPLIED` and counts the frames until the ACK.
+    `WAITAOF <numlocal> <numreplicas>` on a primary counts a multi-master replica when the writes of the primary up to
+    the offset of the call applied on the replica and are fsynced in its AOF (`appendfsync always` or `everysec`; with
+    `no` the replica never counts, as upstream). A frame that waits on the replica for older writes of its key does not
+    count yet.
 
 ## 10) Multi-master between clusters (cluster mode)
 

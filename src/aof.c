@@ -1851,6 +1851,14 @@ static int tryOffloadAofFlushToBio(void) {
     return C_OK;
 }
 
+/* Multi-master: return 1 if with appendfsync everysec the AOF has data that is not on the disk, a write since the last
+ * background fsync was started, or a background fsync that did not end. The fsynced offset must then not move to the
+ * replication offset: a peer gets the ACK of its frames and WAITAOF counts a write only when they are on the disk. */
+static int aofMMUnsynced(void) {
+    if (!server.active_replica || !server.multi_master || server.aof_fsync != AOF_FSYNC_EVERYSEC) return 0;
+    return server.aof_last_incr_fsync_offset != server.aof_last_incr_size || aofFsyncInProgress();
+}
+
 /* Write the append only file buffer on disk.
  *
  * Since we are required to write the AOF before replying to the client,
@@ -1922,9 +1930,10 @@ void flushAppendOnlyFile(int force) {
              * in which case primary_repl_offset will increase but fsynced_reploff_pending won't be updated
              * (because there's no reason, from the AOF POV, to call fsync) and then WAITAOF may wait on
              * the higher offset (which contains data that was only propagated to replicas, and not to AOF) */
-            if (!sync_in_progress && server.aof_fsync != AOF_FSYNC_NO)
+            if (!sync_in_progress && server.aof_fsync != AOF_FSYNC_NO && !aofMMUnsynced())
                 atomic_store_explicit(&server.fsynced_reploff_pending, server.primary_repl_offset,
                                       memory_order_relaxed);
+            if (server.active_replica && server.multi_master) server.mm_aof_written_reploff = server.primary_repl_offset;
             return;
         }
     }
@@ -2133,6 +2142,7 @@ void flushAppendOnlyFile(int force) {
     }
     server.aof_current_size += nwritten;
     server.aof_last_incr_size += nwritten;
+    if (server.active_replica && server.multi_master) server.mm_aof_written_reploff = server.primary_repl_offset;
 
     /* Re-use AOF buffer when it is small enough. The maximum comes from the
      * arena size of 4k minus some overhead (but is otherwise arbitrary). */

@@ -645,3 +645,147 @@ start_server {overrides {save {} appendonly yes appendfsync everysec aof-replica
     }
 }
 }
+
+# A node sends the ACK of a frame of a peer only when the frame is durable by its own AOF policy: with appendfsync
+# everysec after the background fsync of the frame. Here B is the only upstream of A (A sends its frames to B on its
+# forward link, B has no upstream, so no restart repair merges into B): the replay queue of A is the only other copy.
+# The test stops the fsync of B without timing (no-appendfsync-on-rewrite yes while a BGSAVE child runs): B applies and
+# writes the frames of A, but does not fsync them. The AOF of B is cut to its size before them (the disk state of a
+# crash of the host) and B restarts: A must still have the frames and send them again. The frames that applied go to A
+# as +MMAPPLIED, so the flow control of A sees no apply lag while the ACKs wait.
+start_server {tags {"repl external:skip"} overrides {save {}}} {
+start_server {overrides {save {} appendonly yes appendfsync everysec aof-use-rdb-preamble yes}} {
+    set A [srv -1 client]
+    set B [srv 0 client]
+    foreach n [list $A $B] {
+        $n config set active-replica yes
+        $n config set multi-master yes
+        $n config set replica-read-only no
+        $n config set repl-diskless-sync-delay 0
+    }
+    $B config rewrite
+
+    test {MM AOF: a node with appendfsync everysec sends the ACK of a frame of a peer only after its fsync} {
+        $A replicaof add [srv 0 host] [srv 0 port]
+        wait_for_condition 100 100 {[status $A master_link_status] eq {up}} else {fail "A did not connect to B"}
+        for {set i 0} {$i < 50} {incr i} {$A set pre:$i v$i}
+        wait_for_condition 100 50 {[$B exists pre:49] == 1} else {fail "B did not get the keys of A"}
+        wait_for_condition 100 50 {[status $A mm_pending_frames] == 0 && [status $B aof_buffer_length] == 0} else {
+            fail "B did not ACK and write the frames"
+        }
+
+        $B config set no-appendfsync-on-rewrite yes
+        $B config set rdb-key-save-delay 1000000
+        $B bgsave
+        wait_for_condition 100 10 {[status $B rdb_bgsave_in_progress] == 1} else {fail "the BGSAVE of B did not start"}
+        set child [get_child_pid 0]
+        set dir [file join [lindex [$B config get dir] 1] [lindex [$B config get appenddirname] 1]]
+        set incr [lindex [lsort [glob -directory $dir *.incr.aof]] end]
+        set cut [file size $incr]
+
+        set lags [status $A mm_flow_time_lags]
+        for {set i 0} {$i < 50} {incr i} {$A set pa:$i a$i}
+        wait_for_condition 100 50 {[$B exists pa:49] == 1 && [status $B aof_buffer_length] == 0} else {fail "B did not apply the frames"}
+        after 1500
+        assert_morethan_equal [status $A mm_pending_frames] 50
+        assert_equal $lags [status $A mm_flow_time_lags]
+        assert_morethan [file size $incr] $cut
+
+        exec kill -9 [srv 0 pid]
+        catch {exec kill -9 $child}
+        set fd [open $incr r+]
+        chan truncate $fd $cut
+        close $fd
+        set aof {}
+        foreach f [glob -directory $dir *] {
+            set fd [open $f rb]
+            append aof [read $fd]
+            close $fd
+        }
+        assert_equal -1 [string first pa: $aof]
+
+        restart_server 0 true false
+        set B [srv 0 client]
+        wait_for_condition 100 100 {[status $A master_link_status] eq {up}} else {fail "A did not connect to B again"}
+        for {set i 0} {$i < 50} {incr i} {
+            wait_for_condition 100 50 {[$B get pa:$i] eq "a$i"} else {fail "B lost the frame of pa:$i"}
+        }
+        wait_for_condition 100 50 {[status $A mm_pending_frames] == 0} else {fail "A did not get the ACKs of B"}
+        wait_for_digest_match [list $A $B]
+    }
+}
+}
+
+# The FACK offset of a multi-master replica (WAITAOF on its primary) is an offset of the stream of the primary: the
+# frames up to it applied and are fsynced in the AOF of the replica. The replica writes the frames with its own
+# replication offset, so its fsynced offset is not that offset, and a frame that waits in the pending entries of a key
+# is not applied. A writes late string frames in one input batch and then sleeps; in that time B appends many newer
+# entries to the same keys (its own offset grows far past the offset of A) and then sleeps past the time when A wakes.
+# WAITAOF on A must not count B before B woke and applied and fsynced the late frames.
+start_server {tags {"repl external:skip"} overrides {save {}}} {
+start_server {overrides {save {} appendonly yes appendfsync always}} {
+    set A [srv -1 client]
+    set B [srv 0 client]
+    foreach n [list $A $B] {
+        $n config set active-replica yes
+        $n config set multi-master yes
+        $n config set replica-read-only no
+        $n config set repl-diskless-sync-delay 0
+        $n config set multi-master-flow-control no
+        $n config set rreplay-pending-max-entries 0
+        $n debug mm-gc-pause 1
+    }
+
+    test {MM AOF: WAITAOF on a primary counts a multi-master replica only for the frames that it applied and fsynced} {
+        $B replicaof add [srv -1 host] [srv -1 port]
+        wait_for_condition 100 100 {[status $B master_link_status] eq {up}} else {fail "B did not connect to A"}
+        set nk 8
+        set n 25000
+        for {set k 0} {$k < $nk} {incr k} {$A set lk:$k [string repeat a 32]}
+        wait_for_condition 100 50 {[$B exists lk:[expr {$nk - 1}]] == 1} else {fail "B did not get the keys of A"}
+
+        set sleep 8
+        set ca [valkey_deferring_client -1]
+        set buf {}
+        for {set k 0} {$k < $nk} {incr k} {append buf [format_command setrange lk:$k 40 late$k]}
+        append buf [format_command debug sleep $sleep]
+        append buf [format_command waitaof 0 1 30000]
+        $ca write $buf
+        $ca flush
+        set start [clock milliseconds]
+        after 200
+        set cb [valkey_deferring_client 0]
+        set buf {}
+        for {set i 0} {$i < $n} {incr i} {
+            for {set k 0} {$k < $nk} {incr k} {append buf [format_command append lk:$k x]}
+        }
+        $cb write $buf
+        $cb flush
+        wait_for_condition 200 50 {[$B strlen lk:[expr {$nk - 1}]] == 32 + $n} else {fail "B did not apply its writes"}
+        $cb close
+        after 1100
+        set bsleep [expr {($start + $sleep * 1000 + 1500 - [clock milliseconds]) / 1000.0}]
+        assert_morethan $bsleep 1.5
+        set cs [valkey_deferring_client 0]
+        $cs debug sleep $bsleep
+        $cs flush
+        set bwake [expr {[clock milliseconds] + int($bsleep * 1000)}]
+
+        for {set k 0} {$k < $nk} {incr k} {$ca read}
+        assert_equal OK [$ca read]
+        set res [$ca read]
+        set done [clock milliseconds]
+        $ca close
+        $cs read
+        $cs close
+        assert_equal {0 1} $res
+        assert_morethan_equal $done [expr {$bwake - 100}]
+        wait_for_condition 100 100 {[status $B mm_ops_pending_keys] == 0} else {fail "pending keys remain on B"}
+        for {set k 0} {$k < $nk} {incr k} {
+            set want [string cat [string repeat a 32] [string repeat \x00 8] late$k [string repeat x $n]]
+            wait_for_condition 100 100 {[$A get lk:$k] eq $want} else {fail "A did not apply the writes of B on lk:$k"}
+            wait_for_condition 100 100 {[$B get lk:$k] eq $want} else {fail "B differs on lk:$k"}
+        }
+    }
+}
+}

@@ -344,6 +344,53 @@ static int upstreamRuntimeSupportsReplayQueue(const valkeyUpstreamRuntime *runti
     return runtime != NULL;
 }
 
+/* Forget which frames of the replay queue the peer applied (+MMAPPLIED): the link stopped, or the queue was emptied. */
+static void upstreamRuntimeAppliedReset(valkeyUpstreamRuntime *runtime) {
+    if (runtime->replay_pending_frames && runtime->replay_applied > 0) {
+        listIter li;
+        listNode *ln;
+        listRewind(runtime->replay_pending_frames, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            rreplayPendingFrame *entry = listNodeValue(ln);
+            if (entry) entry->applied = 0;
+        }
+    }
+    runtime->replay_applied = 0;
+    runtime->replay_applied_node = NULL;
+    runtime->replay_dropped_unapplied = 0;
+}
+
+/* The head entry ln of the replay queue leaves it (ACK, -MMMOVED, queue cap): keep the count of applied entries. */
+static void upstreamRuntimeHeadLeaves(valkeyUpstreamRuntime *runtime, listNode *ln) {
+    rreplayPendingFrame *entry = listNodeValue(ln);
+    if (entry && entry->applied) {
+        entry->applied = 0;
+        if (runtime->replay_applied > 0) runtime->replay_applied--;
+    }
+    if (runtime->replay_applied_node == ln) runtime->replay_applied_node = NULL;
+}
+
+/* An ACK or -MMMOVED of a sent frame that the queue cap dropped. */
+static void upstreamRuntimeDroppedReply(valkeyUpstreamRuntime *runtime) {
+    if (runtime->replay_dropped_unapplied == runtime->replay_dropped_inflight && runtime->replay_dropped_unapplied > 0)
+        runtime->replay_dropped_unapplied--;
+    runtime->replay_dropped_inflight--;
+}
+
+/* The entries of the replay queue that the peer did not apply yet: the size of the link for the flow control. */
+static size_t upstreamRuntimeUnapplied(valkeyUpstreamRuntime *runtime) {
+    if (runtime->replay_pending_frames == NULL) return 0;
+    size_t n = listLength(runtime->replay_pending_frames);
+    return n > runtime->replay_applied ? n - runtime->replay_applied : 0;
+}
+
+/* The first entry of the replay queue that the peer did not apply yet, or NULL. */
+static rreplayPendingFrame *upstreamRuntimeFirstUnapplied(valkeyUpstreamRuntime *runtime) {
+    if (runtime->replay_pending_frames == NULL) return NULL;
+    listNode *ln = runtime->replay_applied_node ? listNextNode(runtime->replay_applied_node) : listFirst(runtime->replay_pending_frames);
+    return ln ? listNodeValue(ln) : NULL;
+}
+
 static void upstreamRuntimeMarkPendingReplayFramesForResend(valkeyUpstreamRuntime *runtime) {
     if (runtime == NULL || runtime->replay_pending_frames == NULL) return;
 
@@ -354,24 +401,53 @@ static void upstreamRuntimeMarkPendingReplayFramesForResend(valkeyUpstreamRuntim
         rreplayPendingFrame *entry = listNodeValue(ln);
         if (entry) entry->sent_once = 0;
     }
+    upstreamRuntimeAppliedReset(runtime);
 }
 
 static void mmFlowRateAck(mmFlowSource *f, long long units, long long sent_us, long long now_us);
 
 /* A peer sends one ACK for each frame, in the order of the frames on the link.
- * The ACKs of sent frames that the queue cap dropped arrive first, so they do not remove a queue entry. */
+ * The ACKs of sent frames that the queue cap dropped arrive first, so they do not remove a queue entry. An ACK of a
+ * frame without +MMAPPLIED also tells that the frame applied (the apply rate of the flow control). */
 static void upstreamRuntimeConsumeAckedPendingReplay(valkeyUpstreamRuntime *runtime) {
     if (runtime == NULL || runtime->replay_pending_frames == NULL) return;
     if (runtime->replay_dropped_inflight > 0) {
-        runtime->replay_dropped_inflight--;
+        upstreamRuntimeDroppedReply(runtime);
         return;
     }
     listNode *ln = listFirst(runtime->replay_pending_frames);
     if (ln == NULL) return;
     rreplayPendingFrame *entry = listNodeValue(ln);
     if (entry == NULL || !entry->sent_once) return;
-    if (server.mm_flow_control && server.mm_flow_max_lag > 0) mmFlowRateAck(&runtime->mm_flow, 1, entry->sent_us, (long long)getMonotonicUs());
+    if (!entry->applied && server.mm_flow_control && server.mm_flow_max_lag > 0)
+        mmFlowRateAck(&runtime->mm_flow, 1, entry->sent_us, (long long)getMonotonicUs());
+    upstreamRuntimeHeadLeaves(runtime, ln);
     listDelNode(runtime->replay_pending_frames, ln);
+}
+
+/* "+MMAPPLIED <count>" on the forward link: the peer applied the next count frames without ACK, in the order of the
+ * link, and their ACKs wait for its AOF (appendfsync everysec or no). The frames stay in the replay queue until the
+ * ACK, but the flow control counts them as done: the apply lag and the size of the link, and MMQUEUEFULL, count only
+ * the frames that did not apply. */
+static void upstreamRuntimeApplied(valkeyUpstreamRuntime *runtime, const char *value, size_t len) {
+    long long count = 0;
+    if (!string2ll(value, len, &count) || count <= 0 || runtime->replay_pending_frames == NULL) return;
+    runtime->replay_applied_frames += (unsigned long long)count;
+    long long now = (long long)getMonotonicUs();
+    while (count > 0 && runtime->replay_dropped_unapplied > 0) {
+        runtime->replay_dropped_unapplied--;
+        count--;
+    }
+    while (count > 0) {
+        listNode *ln = runtime->replay_applied_node ? listNextNode(runtime->replay_applied_node) : listFirst(runtime->replay_pending_frames);
+        rreplayPendingFrame *entry = ln ? listNodeValue(ln) : NULL;
+        if (entry == NULL || !entry->sent_once) break;
+        entry->applied = 1;
+        runtime->replay_applied++;
+        runtime->replay_applied_node = ln;
+        if (server.mm_flow_control && server.mm_flow_max_lag > 0) mmFlowRateAck(&runtime->mm_flow, 1, entry->sent_us, now);
+        count--;
+    }
 }
 
 static void mmCoverForgetOrigin(sds origin);
@@ -453,6 +529,7 @@ static rreplayPendingFrame *upstreamRuntimeQueueReplayFrame(valkeyUpstreamRuntim
     entry->moved = 0;
     entry->clock = server.cluster_enabled ? mmFrameClock(frame) : 0;
     entry->sent_us = 0;
+    entry->applied = 0;
     listAddNodeTail(runtime->replay_pending_frames, entry);
 
     if (server.rreplay_pending_max_entries > 0) {
@@ -464,9 +541,12 @@ static rreplayPendingFrame *upstreamRuntimeQueueReplayFrame(valkeyUpstreamRuntim
             rreplayPendingFrame *head = listNodeValue(first);
             if (head != NULL && head->sent_once) {
                 runtime->replay_dropped_inflight++;
+                if (!head->applied) runtime->replay_dropped_unapplied++;
+                upstreamRuntimeHeadLeaves(runtime, first);
                 listDelNode(runtime->replay_pending_frames, first);
                 continue;
             }
+            upstreamRuntimeHeadLeaves(runtime, first);
             listDelNode(runtime->replay_pending_frames, first);
             runtime->replay_pending_dropped++;
             runtime->replay_fullsync_required = 1;
@@ -755,8 +835,7 @@ int replicationPrimaryReplayQueueIsFull(void) {
     if (server.rreplay_pending_max_entries <= 0) return 0;
     valkeyUpstreamRuntime *runtime = findCurrentPrimaryUpstreamRuntime();
     if (runtime == NULL || runtime->replay_pending_frames == NULL || runtime->replicates_from_us || runtime->links_to_us) return 0;
-    return (unsigned long long)listLength(runtime->replay_pending_frames) >=
-           (unsigned long long)server.rreplay_pending_max_entries;
+    return (unsigned long long)upstreamRuntimeUnapplied(runtime) >= (unsigned long long)server.rreplay_pending_max_entries;
 }
 
 static void queueUpstreamForwardCommand(client *c, int argc, const char **argv, const size_t *argv_lens);
@@ -957,6 +1036,10 @@ static valkeyUpstreamRuntime *ensureUpstreamRuntimeEntry(const char *host, int p
     runtime->replay_fullsync_requests = 0;
     runtime->replay_fullsync_required = 0;
     runtime->replay_dropped_inflight = 0;
+    runtime->replay_dropped_unapplied = 0;
+    runtime->replay_applied = 0;
+    runtime->replay_applied_frames = 0;
+    runtime->replay_applied_node = NULL;
     runtime->peer_origin_id = NULL;
     runtime->mm_prev_origin_id = NULL;
     runtime->mm_cover_runs = NULL;
@@ -1181,6 +1264,7 @@ static void upstreamRuntimeRequestPeerFullResync(valkeyUpstreamRuntime *runtime)
         runtime->replay_fullsync_required = 0;
         runtime->replay_dropped_inflight = 0;
         if (runtime->replay_pending_frames) listEmpty(runtime->replay_pending_frames);
+        upstreamRuntimeAppliedReset(runtime);
     }
     serverLog(LL_WARNING, "Asked upstream %s:%d to merge from this node (%s %s %d): it can miss frames of this node.",
               runtime->host ? runtime->host : "?", runtime->port, server.cluster_enabled ? "REPLCONF mm-repair" : "REPLICAOF",
@@ -1275,6 +1359,8 @@ static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
                     mmMeshReply(runtime, runtime->replybuf + 8, line_len - 8);
                 } else if (line_len > 8 && !strncmp(runtime->replybuf, "+MMHOLD ", 8)) {
                     mmFlowReplyHold(runtime, runtime->replybuf + 8, line_len - 8);
+                } else if (line_len > 11 && !strncmp(runtime->replybuf, "+MMAPPLIED ", 11)) {
+                    upstreamRuntimeApplied(runtime, runtime->replybuf + 11, line_len - 11);
                 } else if (line_len > 9 && !strncmp(runtime->replybuf, "+MMLINKS ", 9)) {
                     sds value = sdsnewlen(runtime->replybuf + 9, line_len - 9);
                     mmLinkStateReply(runtime, value);
@@ -1874,6 +1960,7 @@ void replicationApplyRdbUpstreamRuntimeState(const rdbSaveInfo *rsi) {
         listEmpty(runtime->replay_pending_frames);
         runtime->replay_fullsync_required = 0;
         runtime->replay_dropped_inflight = 0;
+        upstreamRuntimeAppliedReset(runtime);
     }
 
     for (int i = 0; i < rsi->repl_runtime_count; i++) {
@@ -13378,10 +13465,9 @@ static int mmFlowLocalLag(long long now, int refresh) {
                 rt->mm_flow.guard = 0;
                 continue;
             }
-            listNode *first = listFirst(rt->replay_pending_frames);
-            rreplayPendingFrame *e = first ? listNodeValue(first) : NULL;
+            rreplayPendingFrame *e = upstreamRuntimeFirstUnapplied(rt);
             long long head = e && e->sent_once ? e->sent_us / 1000 : 0;
-            rt->mm_flow.lag_ms = mmFlowApplyLag(&rt->mm_flow, (long long)listLength(rt->replay_pending_frames), head, now);
+            rt->mm_flow.lag_ms = mmFlowApplyLag(&rt->mm_flow, (long long)upstreamRuntimeUnapplied(rt), head, now);
         }
     }
     listRewind(server.replicas, &li);
@@ -13400,10 +13486,11 @@ static int mmFlowLocalLag(long long now, int refresh) {
         while ((ln = listNext(&li)) != NULL) {
             valkeyUpstreamRuntime *rt = listNodeValue(ln);
             if (!upstreamRuntimeLinkIsUp(rt) || rt->replay_pending_frames == NULL) continue;
-            size_t value = listLength(rt->replay_pending_frames);
+            size_t value = upstreamRuntimeUnapplied(rt);
             long long plag = mmFlowPeerLag(rt->peer_origin_id, rt->mm_flow.lag_ms);
             if (plag > max_lag) max_lag = plag;
-            int res = mmFlowSourceLags(&rt->mm_flow, value, fhigh, plag, (long long)rt->replay_ack_frames, now, rt->mm_flow.load_until > now);
+            int res = mmFlowSourceLags(&rt->mm_flow, value, fhigh, plag, (long long)(rt->replay_ack_frames + rt->replay_applied_frames), now,
+                                       rt->mm_flow.load_until > now);
             int alive = rt->mm_flow.load_until > now || mmFlowPeerAlive(rt->peer_origin_id, now, 0);
             int guard = mmFlowGuard(&rt->mm_flow, value, server.rreplay_pending_max_entries > 0 ? (size_t)server.rreplay_pending_max_entries : 0, alive);
             if (res || guard) {
@@ -15068,7 +15155,7 @@ static int mmClusterFrameMoved(valkeyUpstreamRuntime *runtime, const char *line,
         return C_ERR;
     mmPeerCluster *pc = runtime->mm_cluster;
     if (runtime->replay_dropped_inflight > 0) {
-        runtime->replay_dropped_inflight--;
+        upstreamRuntimeDroppedReply(runtime);
         mmClusterNoteLost(pc, 1);
         serverLog(LL_WARNING, "Node %s:%d does not own slot %lld of frame %lld, and the queue cap dropped the frame.",
                   runtime->host, runtime->port, slot, replay_id);
@@ -15077,6 +15164,7 @@ static int mmClusterFrameMoved(valkeyUpstreamRuntime *runtime, const char *line,
     listNode *ln = runtime->replay_pending_frames ? listFirst(runtime->replay_pending_frames) : NULL;
     rreplayPendingFrame *entry = ln ? listNodeValue(ln) : NULL;
     if (entry == NULL || !entry->sent_once || entry->replay_id != (unsigned long long)replay_id) return C_ERR;
+    upstreamRuntimeHeadLeaves(runtime, ln);
     listUnlinkNode(runtime->replay_pending_frames, ln);
     server.mm_cluster_moved_frames++;
     if (pc == NULL) {
@@ -17241,6 +17329,8 @@ typedef struct rreplayHeldReply {
     unsigned long long need;
     long long replay_id;
     int moved_slot;
+    int noticed;       /* 1 if +MMAPPLIED told the peer that the frame applied. */
+    long long aof_off; /* The replication offset of this node after the frame applied, -1 if not known yet. */
 } rreplayHeldReply;
 
 static list *rreplay_held_clients = NULL;
@@ -17252,14 +17342,31 @@ static void rreplayReplyNow(client *c, const rreplayHeldReply *h) {
         addReplyLongLong(c, h->replay_id);
 }
 
+/* Return 1 if the ACK of a frame on a peer link waits until the frame is durable in the AOF of this node by its
+ * appendfsync policy: everysec until the background fsync of its offset ended, no until it is written to the AOF file
+ * (no fsync point is known: a kill -9 does not lose it, a crash of the host can). With appendfsync always the ACK goes
+ * after the AOF write and fsync of the same beforeSleep(), and without AOF (also while the first AOF rewrite runs) after
+ * the frame applied: the node has no durability to wait for. */
+static int rreplayAckWaitsAof(void) {
+    return server.active_replica && server.multi_master && server.aof_state == AOF_ON && server.aof_fsync != AOF_FSYNC_ALWAYS;
+}
+
+/* Return 1 if the replication offset off of this node is durable in its AOF (rreplayAckWaitsAof()). */
+static int rreplayAofDurable(long long off) {
+    if (replicationMMMergeNotOnDisk()) return 0;
+    if (server.aof_fsync == AOF_FSYNC_NO) return server.mm_aof_written_reploff >= off;
+    return atomic_load_explicit(&server.fsynced_reploff_pending, memory_order_relaxed) >= off;
+}
+
 /* Reply to a frame on a peer link: its ACK (moved_slot -1) or -MMMOVED. The peer matches the replies with its replay
  * queue in order. A frame that waits in the pending entries of a key (need, mmOpsAckNeedTake()) gets its reply when
  * the key applied (replicationMMReleaseHeldReplies()), and the replies after it on the link wait too: else the peer
- * removes the frame from its replay queue, and a crash before the frame applies loses it. */
+ * removes the frame from its replay queue, and a crash before the frame applies loses it. With rreplayAckWaitsAof() all
+ * replies wait until the frame is durable in the AOF of this node. */
 static void rreplayPeerReply(client *c, long long replay_id, int moved_slot, unsigned long long need) {
-    rreplayHeldReply h = {need, replay_id, moved_slot};
+    rreplayHeldReply h = {need, replay_id, moved_slot, 0, -1};
     list *held = c->repl_data->mm_held_replies;
-    if ((held == NULL || listLength(held) == 0) && mmOpsAckReady(need)) {
+    if ((held == NULL || listLength(held) == 0) && mmOpsAckReady(need) && !rreplayAckWaitsAof()) {
         rreplayReplyNow(c, &h);
         return;
     }
@@ -17277,22 +17384,41 @@ static void rreplayPeerReply(client *c, long long replay_id, int moved_slot, uns
 }
 
 /* Send the held replies of the peer links whose frames applied (rreplayPeerReply()). Called in beforeSleep() before
- * the AOF write: with appendfsync always the reply goes after the frame is on the disk. */
+ * the AOF write (with appendfsync always the reply goes after the frame is on the disk) and after it. With
+ * rreplayAckWaitsAof() a frame that applied notes the replication offset of this node (its commands are in the AOF
+ * buffer at this point) and its reply waits until that offset is durable. The frames that applied and wait only for the
+ * AOF go to the peer as "+MMAPPLIED <count>" before their replies, in the order of the link: the flow control of the
+ * peer counts the apply lag up to them (an older node ignores the line). */
 void replicationMMReleaseHeldReplies(void) {
     if (rreplay_held_clients == NULL || listLength(rreplay_held_clients) == 0) return;
+    int waits = rreplayAckWaitsAof();
     listIter li;
     listNode *ln;
     listRewind(rreplay_held_clients, &li);
     while ((ln = listNext(&li)) != NULL) {
         client *c = listNodeValue(ln);
         list *held = c->repl_data->mm_held_replies;
-        while (listLength(held)) {
-            listNode *hn = listFirst(held);
+        long long applied = 0;
+        int blocked = 0;
+        listIter hi;
+        listNode *hn;
+        listRewind(held, &hi);
+        while ((hn = listNext(&hi)) != NULL) {
             rreplayHeldReply *h = listNodeValue(hn);
             if (!mmOpsAckReady(h->need)) break;
-            rreplayReplyNow(c, h);
-            listDelNode(held, hn);
+            if (waits && h->aof_off < 0) h->aof_off = server.primary_repl_offset;
+            if (!blocked && (!waits || h->moved_slot >= 0 || rreplayAofDurable(h->aof_off))) {
+                rreplayReplyNow(c, h);
+                listDelNode(held, hn);
+                continue;
+            }
+            blocked = 1;
+            if (!h->noticed) {
+                h->noticed = 1;
+                applied++;
+            }
         }
+        if (applied > 0) addReplyStatusFormat(c, "MMAPPLIED %lld", applied);
         if (listLength(held) == 0) listDelNode(rreplay_held_clients, ln);
     }
 }
@@ -17333,6 +17459,62 @@ static long long replicationMMAckOffset(long long reploff) {
         listDelNode(mm_stream_held, ln);
     }
     return reploff;
+}
+
+#define MM_FACK_PAIRS 256
+
+typedef struct mmFackPair {
+    long long stream; /* An offset of the stream of the primary that this node applied (replicationMMAckOffset()). */
+    long long own;    /* The replication offset of this node after it: the frames up to stream are in the AOF up to it. */
+} mmFackPair;
+
+static mmFackPair mm_fack_pairs[MM_FACK_PAIRS];
+static int mm_fack_first = 0, mm_fack_count = 0;
+static long long mm_fack_off = 0;
+static uint64_t mm_fack_client = 0;
+
+/* A multi-master node applies the stream of its primary and writes the frames with its own replication offset, so its
+ * fsynced offset is not an offset of that stream. Called in beforeSleep() before the AOF write: note the stream offset
+ * that applied (not past a frame that waits in the pending entries of a key) with the own offset at this point (the
+ * commands of the frames are in the AOF buffer). At most MM_FACK_PAIRS pairs: when full, the last pair moves on, so
+ * the FACK offset is lower for some time, never higher. */
+void replicationMMNoteFack(void) {
+    client *p = server.primary;
+    if (!server.active_replica || !server.multi_master || p == NULL || p->repl_data == NULL || server.fsynced_reploff == -1) return;
+    if (p->id != mm_fack_client) {
+        mm_fack_client = p->id;
+        mm_fack_first = mm_fack_count = 0;
+        mm_fack_off = 0;
+    }
+    long long stream = replicationMMAckOffset(p->repl_data->reploff);
+    if (mm_fack_count > 0) {
+        mmFackPair *last = &mm_fack_pairs[(mm_fack_first + mm_fack_count - 1) % MM_FACK_PAIRS];
+        if (stream <= last->stream) return;
+        if (mm_fack_count == MM_FACK_PAIRS) {
+            last->stream = stream;
+            last->own = server.primary_repl_offset;
+            return;
+        }
+    } else if (stream <= mm_fack_off) {
+        return;
+    }
+    mmFackPair *e = &mm_fack_pairs[(mm_fack_first + mm_fack_count) % MM_FACK_PAIRS];
+    e->stream = stream;
+    e->own = server.primary_repl_offset;
+    mm_fack_count++;
+}
+
+/* The FACK offset of REPLCONF ACK of a multi-master node (WAITAOF on its primary): the highest stream offset of the
+ * primary whose frames applied and are fsynced in the AOF of this node (replicationMMNoteFack()). */
+static long long replicationMMFackOffset(client *p) {
+    if (p->id != mm_fack_client) return 0;
+    if (replicationMMMergeNotOnDisk()) return mm_fack_off;
+    while (mm_fack_count > 0 && mm_fack_pairs[mm_fack_first].own <= server.fsynced_reploff) {
+        mm_fack_off = mm_fack_pairs[mm_fack_first].stream;
+        mm_fack_first = (mm_fack_first + 1) % MM_FACK_PAIRS;
+        mm_fack_count--;
+    }
+    return mm_fack_off;
 }
 
 static void rreplayHeldRepliesFree(client *c) {
@@ -23001,7 +23183,8 @@ void replicationSendAck(void) {
         addReplyBulkLongLong(c, replicationMMAckOffset(c->repl_data->reploff));
         if (send_fack) {
             addReplyBulkCString(c, "FACK");
-            addReplyBulkLongLong(c, server.fsynced_reploff);
+            addReplyBulkLongLong(c, server.active_replica && server.multi_master ? replicationMMFackOffset(c)
+                                                                                 : server.fsynced_reploff);
         }
         c->flag.primary_force_reply = 0;
 

@@ -2104,6 +2104,7 @@ void beforeSleep(struct aeEventLoop *eventLoop) {
      * must be done before handleClientsWithPendingWrites,
      * in case of appendfsync=always. */
     replicationMMReleaseHeldReplies();
+    replicationMMNoteFack();
     if (server.aof_state == AOF_ON || server.aof_state == AOF_WAIT_REWRITE) flushAppendOnlyFile(0);
 
     /* Record time consumption of AOF writing. */
@@ -2122,6 +2123,7 @@ void beforeSleep(struct aeEventLoop *eventLoop) {
          * wake them up ASAP. */
         if (listLength(server.clients_waiting_acks) && prev_fsynced_reploff != server.fsynced_reploff) dont_sleep = 1;
     }
+    replicationMMReleaseHeldReplies();
     notifyReplyBlockingProgress();
 
     /* Handle writes with pending output buffers. */
