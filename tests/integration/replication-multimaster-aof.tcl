@@ -716,6 +716,83 @@ start_server {overrides {save {} appendonly yes appendfsync everysec aof-use-rdb
 }
 }
 
+# The same with a closed mesh: A and B replicate from each other, so the forward link of A to B carries only reference
+# frames (MMREF) and the payload comes on the stream of A. B sends the ACK of a reference frame only after the fsync of
+# the frame from the stream, so A keeps the frames in its replay queue while the fsync of B waits, and a crash of B
+# with its AOF cut before them loses no frame.
+start_server {tags {"repl external:skip"} overrides {save {}}} {
+start_server {overrides {save {} appendonly yes appendfsync everysec aof-use-rdb-preamble yes}} {
+    set A [srv -1 client]
+    set B [srv 0 client]
+    foreach n [list $A $B] {
+        $n config set active-replica yes
+        $n config set multi-master yes
+        $n config set replica-read-only no
+        $n config set repl-diskless-sync-delay 0
+    }
+    $B config rewrite
+
+    test {MM AOF: in a closed mesh the ACK of a reference frame waits for the fsync of the frame from the stream} {
+        $A replicaof add [srv 0 host] [srv 0 port]
+        $B replicaof add [srv -1 host] [srv -1 port]
+        wait_for_condition 100 100 {
+            [status $A master_link_status] eq {up} && [status $B master_link_status] eq {up} &&
+            [getInfoProperty [$A info multimaster] mm_mesh_closed] == 1 && [getInfoProperty [$B info multimaster] mm_mesh_closed] == 1
+        } else {
+            fail "the mesh of A and B did not connect"
+        }
+        for {set i 0} {$i < 50} {incr i} {$A set pre:$i v$i}
+        wait_for_condition 100 50 {[$B exists pre:49] == 1} else {fail "B did not get the keys of A"}
+        wait_for_condition 100 50 {[status $A mm_pending_frames] == 0 && [status $B aof_buffer_length] == 0} else {
+            fail "B did not ACK and write the frames"
+        }
+
+        $B config set no-appendfsync-on-rewrite yes
+        $B config set rdb-key-save-delay 1000000
+        $B bgsave
+        wait_for_condition 100 10 {[status $B rdb_bgsave_in_progress] == 1} else {fail "the BGSAVE of B did not start"}
+        set child [get_child_pid 0]
+        set dir [file join [lindex [$B config get dir] 1] [lindex [$B config get appenddirname] 1]]
+        set incr [lindex [lsort [glob -directory $dir *.incr.aof]] end]
+        set cut [file size $incr]
+
+        set refs [getInfoProperty [$B info multimaster] mm_rx_ref_frames]
+        set peer [getInfoProperty [$B info multimaster] mm_rx_peer_frames]
+        set lags [status $A mm_flow_time_lags]
+        for {set i 0} {$i < 50} {incr i} {$A set pa:$i a$i}
+        wait_for_condition 100 50 {[$B exists pa:49] == 1 && [status $B aof_buffer_length] == 0} else {fail "B did not apply the frames"}
+        after 1500
+        assert_morethan_equal [expr {[getInfoProperty [$B info multimaster] mm_rx_ref_frames] - $refs}] 50
+        assert_equal $peer [getInfoProperty [$B info multimaster] mm_rx_peer_frames]
+        assert_morethan_equal [status $A mm_pending_frames] 50
+        assert_equal $lags [status $A mm_flow_time_lags]
+        assert_morethan [file size $incr] $cut
+
+        exec kill -9 [srv 0 pid]
+        catch {exec kill -9 $child}
+        set fd [open $incr r+]
+        chan truncate $fd $cut
+        close $fd
+        set aof {}
+        foreach f [glob -directory $dir *] {
+            set fd [open $f rb]
+            append aof [read $fd]
+            close $fd
+        }
+        assert_equal -1 [string first pa: $aof]
+
+        restart_server 0 true false
+        set B [srv 0 client]
+        wait_for_condition 100 100 {[status $A master_link_status] eq {up}} else {fail "A did not connect to B again"}
+        for {set i 0} {$i < 50} {incr i} {
+            wait_for_condition 100 50 {[$B get pa:$i] eq "a$i"} else {fail "B lost the frame of pa:$i"}
+        }
+        wait_for_condition 100 50 {[status $A mm_pending_frames] == 0} else {fail "A did not get the ACKs of B"}
+        wait_for_digest_match [list $A $B]
+    }
+}
+}
+
 # The FACK offset of a multi-master replica (WAITAOF on its primary) is an offset of the stream of the primary: the
 # frames up to it applied and are fsynced in the AOF of the replica. The replica writes the frames with its own
 # replication offset, so its fsynced offset is not that offset, and a frame that waits in the pending entries of a key

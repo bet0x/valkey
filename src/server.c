@@ -5208,7 +5208,7 @@ int processCommand(client *c) {
         return C_OK;
     }
 
-    if (replicationMMFlowHolds(is_may_replicate_command)) {
+    if (replicationMMFlowHolds(is_may_replicate_command) || replicationMMRefWaits(c)) {
         blockPostponeClient(c);
         return C_OK;
     }
@@ -6975,6 +6975,7 @@ static sds genMultiMasterInfoString(sds info) {
                         server.mm_flow_hold_origins, server.mm_flow_loading_peers, server.mm_flow_resumes, server.mm_flow_guards,
                         server.mm_flow_stalled_peers, replicationMMFlowStalledIds(), server.mm_flow_peer_stalls,
                         server.mm_link_slices, server.mm_link_iteration_max_us);
+    info = replicationMMRefInfo(info);
     info = replicationMMOriginProgressInfo(info);
     info = replicationMMMeshInfo(info);
     info = mmListInfo(info);

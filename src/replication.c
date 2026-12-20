@@ -881,6 +881,58 @@ static void upstreamRuntimeSendReplayFrameRawNow(valkeyUpstreamRuntime *runtime,
     if (replay_id > 0) upstreamRuntimeTrackReplaySent(runtime, replay_id);
 }
 
+static unsigned long long mm_ref_sent = 0;      /* Own frames sent as a reference frame (MMREF) on a forward link. */
+static unsigned long long mm_rx_stream = 0;     /* RREPLAY frames received on the primary link. */
+static unsigned long long mm_rx_peer = 0;       /* RREPLAY frames with a payload received on peer links. */
+static unsigned long long mm_rx_refs = 0;       /* Reference frames received on peer links. */
+static unsigned long long mm_ref_waits = 0;     /* Reference frames that waited for the stream of the primary. */
+static unsigned long long mm_ref_fallbacks = 0; /* Reference frames that the stream did not bring: the peer link closed. */
+
+/* Return 1 if r is an online replica of this node that takes reference frames (capa mm-ref) and applies the stream: it
+ * sent an ACK while online (after the load of the RDB of its sync), so a reference frame does not wait for its load. */
+static int replicaTakesRef(const client *r) {
+    return r && r->repl_data && r->repl_data->repl_state == REPLICA_STATE_ONLINE && !r->flag.close_asap &&
+           !r->repl_data->repl_start_cmd_stream_on_ack && r->repl_data->mm_flow.acked &&
+           (r->repl_data->replica_capa & REPLICA_CAPA_MM_REF);
+}
+
+/* Return 1 if the peer of runtime is an online replica of this node that takes reference frames (capa mm-ref), found by
+ * its address or its origin ID (the client ID is kept in mm_ref_replica): the replication stream of this node brings
+ * each own frame to it, so the forward link sends only a reference frame (RREPLAY <origin> <dbid> <replay-id>
+ * <mvcc-ts> MMREF) in place of the payload. The forward link keeps its queue, its order, its ACKs and its heartbeats: the
+ * peer sends the ACK of the reference frame after the frame from the stream applied, by the same rules as the ACK of a
+ * copy. */
+static int upstreamRuntimeTakesRef(valkeyUpstreamRuntime *runtime) {
+    if (server.cluster_enabled) return 0;
+    if (runtime->mm_ref_replica && replicaTakesRef(lookupClientByID(runtime->mm_ref_replica))) return 1;
+    runtime->mm_ref_replica = 0;
+    listIter li;
+    listNode *ln;
+    listRewind(server.replicas, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        client *r = listNodeValue(ln);
+        if (!replicaTakesRef(r)) continue;
+        int same = runtime->peer_origin_id && r->repl_data->replica_uuid && !strcasecmp(r->repl_data->replica_uuid, runtime->peer_origin_id);
+        if (same || replicaIsNode(r, runtime->host, runtime->port)) {
+            runtime->mm_ref_replica = r->id;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Send the reference frame ref of the queued own frame entry (upstreamRuntimeTakesRef()). The entry keeps the full frame:
+ * a send after a reconnect sends the full frame. */
+static void upstreamRuntimeSendRefNow(valkeyUpstreamRuntime *runtime, rreplayPendingFrame *entry, const sds ref) {
+    runtime->link_client->flag.primary_force_reply = 1;
+    addReplyProto(runtime->link_client, ref, sdslen(ref));
+    runtime->link_client->flag.primary_force_reply = 0;
+    entry->sent_once = 1;
+    entry->sent_us = (long long)getMonotonicUs();
+    upstreamRuntimeTrackReplaySent(runtime, entry->replay_id);
+    mm_ref_sent++;
+}
+
 static void upstreamRuntimeFlushPendingReplayQueue(valkeyUpstreamRuntime *runtime) {
     if (!upstreamRuntimeSupportsReplayQueue(runtime) || runtime->replay_pending_frames == NULL) return;
     if (runtime->link_client == NULL || runtime->link_client->conn == NULL ||
@@ -14694,9 +14746,12 @@ static void mmFlowCheck(long long now, int refresh) {
  * before each sleep of the event loop and by a timer while a hold lasts, never during a load or a merge (they process
  * events with processEventsWhileBlocked()): so it also sends the end of a load notice (mmFlowLoadNotice()). A replica
  * also sends its ACK here. */
+static void mmRefWake(void);
+
 void replicationMMFlowCron(void) {
     static long long last_check = 0;
     long long now = mmFlowNow();
+    mmRefWake();
     if (mm_flow_load_sent && !server.loading && server.mm_merging == 0) mmFlowLoadNotice(0);
     if (server.active_replica && server.multi_master) mmFlowReplicaAck(now);
     if (!server.active_replica || !server.multi_master || !server.mm_flow_control) {
@@ -14796,7 +14851,7 @@ static unsigned long long rreplayParseFrameReplayId(robj **argv, int argc) {
  * mode: there each node sends its own frames to each peer cluster, and does not relay (C4 of 008).
  * A relayed frame (relay_origin set) goes only to the upstreams on the link-state tree of its origin (mmLinkStateRelays()).
  * Without upstream runtimes (older state), send it only to the connected primary. Return the number of links that got it. */
-static int fanoutRReplayFrameToUpstreams(const sds frame, unsigned long long replay_id, client *exclude, int queue_if_disconnected, sds relay_origin) {
+static int fanoutRReplayFrameToUpstreams(const sds frame, unsigned long long replay_id, client *exclude, int queue_if_disconnected, sds relay_origin, const sds ref) {
     if (frame == NULL || server.cluster_enabled) return 0;
 
     int sent_count = 0;
@@ -14830,7 +14885,10 @@ static int fanoutRReplayFrameToUpstreams(const sds frame, unsigned long long rep
             if (runtime->link_client && runtime->link_client->conn &&
                 connGetState(runtime->link_client->conn) == CONN_STATE_CONNECTED) {
                 int sent = 0;
-                if (queued_entry) {
+                if (queued_entry && ref && !queued_entry->moved && upstreamRuntimeTakesRef(runtime)) {
+                    upstreamRuntimeSendRefNow(runtime, queued_entry, ref);
+                    sent = 1;
+                } else if (queued_entry) {
                     upstreamRuntimeSendReplayFrameNow(runtime, queued_entry);
                     sent = 1;
                 } else if (!queue_if_disconnected || !upstreamRuntimeSupportsReplayQueue(runtime)) {
@@ -14858,7 +14916,7 @@ static void forwardRawRReplayFrameToUpstreams(robj **argv, int argc, client *exc
 
     unsigned long long replay_id = rreplayParseFrameReplayId(argv, argc);
     sds origin = argc > 1 && sdsEncodedObject(argv[1]) ? objectGetVal(argv[1]) : NULL;
-    fanoutRReplayFrameToUpstreams(frame, replay_id, exclude, 1, origin);
+    fanoutRReplayFrameToUpstreams(frame, replay_id, exclude, 1, origin, NULL);
     sdsfree(frame);
 }
 
@@ -15005,7 +15063,7 @@ static void mmRelayPendingOfRemovedUpstream(valkeyUpstreamRuntime *runtime) {
         if (p == NULL) continue;
         p += 15;
         if ((size_t)(p - f->frame) + CONFIG_RUN_ID_SIZE > sdslen(f->frame) || !strncasecmp(p, server.mm_origin_id, CONFIG_RUN_ID_SIZE)) continue;
-        relayed += fanoutRReplayFrameToUpstreams(f->frame, f->replay_id, NULL, 1, NULL) > 0;
+        relayed += fanoutRReplayFrameToUpstreams(f->frame, f->replay_id, NULL, 1, NULL, NULL) > 0;
     }
     if (relayed) serverLog(LL_NOTICE, "Upstream %s:%d removed: %lu queued frames of other origins sent to the other upstreams.",
                            runtime->host ? runtime->host : "?", runtime->port, relayed);
@@ -17185,6 +17243,17 @@ sds replicationMMClusterInfo(sds info) {
     return info;
 }
 
+/* The reference frame of an own frame: RREPLAY <origin> <dbid> <replay-id> <mvcc-ts> MMREF (upstreamRuntimeTakesRef()).
+ * NULL if the frame has no clock field, or without multi-master. */
+static sds rreplayRefFrame(robj **frame_argv, int frame_argc) {
+    if (!server.active_replica || !server.multi_master || frame_argc < 6) return NULL;
+    robj *argv[6] = {frame_argv[0], frame_argv[1], frame_argv[2], frame_argv[3], frame_argv[4], NULL};
+    argv[5] = createStringObject("MMREF", 5);
+    sds ref = encodeRespCommandFromArgv(argv, 6);
+    decrRefCount(argv[5]);
+    return ref;
+}
+
 /* Put a frame into the local replication stream and send it to the upstreams (in cluster mode: to the owners of its
  * slots in each peer cluster). The call owns frame_argv.
  * The frame enters the local replication stream, so reconnecting peers can PSYNC missed writes. */
@@ -17195,8 +17264,11 @@ static void rreplaySendLocalFrame(robj **frame_argv, int frame_argc, unsigned lo
     if (frame && server.cluster_enabled) {
         mmClusterRouteLocalFrame(frame_argv, frame_argc, frame, replay_id);
         mmClusterSendWaiting(0);
-    } else if (frame)
-        fanoutRReplayFrameToUpstreams(frame, replay_id, NULL, 1, NULL);
+    } else if (frame) {
+        sds ref = rreplayRefFrame(frame_argv, frame_argc);
+        fanoutRReplayFrameToUpstreams(frame, replay_id, NULL, 1, NULL, ref);
+        sdsfree(ref);
+    }
     if (frame) sdsfree(frame);
     freeOwnedArgvVector(frame_argv, frame_argc);
 }
@@ -18887,6 +18959,8 @@ void replconfCommand(client *c) {
                 c->repl_data->replica_capa |= REPLICA_CAPA_MM_HOLD_ID;
             else if (!strcasecmp(objectGetVal(c->argv[j + 1]), REPLICA_CAPA_MM_HOLD_STALL_STR))
                 c->repl_data->replica_capa |= REPLICA_CAPA_MM_HOLD_STALL;
+            else if (!strcasecmp(objectGetVal(c->argv[j + 1]), REPLICA_CAPA_MM_REF_STR))
+                c->repl_data->replica_capa |= REPLICA_CAPA_MM_REF;
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "ack")) {
             /* REPLCONF ACK is used by replica to inform the primary the amount
              * of replication stream that it processed so far. It is an
@@ -20028,6 +20102,118 @@ static int rreplayStaleFrameStops(client *c, int from_primary_link, int should_a
     return 1;
 }
 
+/* Return 1 if c runs a reference frame: RREPLAY <origin> <dbid> <replay-id> <mvcc-ts> MMREF (upstreamRuntimeTakesRef()). */
+static int rreplayIsRef(const client *c) {
+    return c->argc == 6 && sdsEncodedObject(c->argv[5]) && !strcasecmp(objectGetVal(c->argv[5]), "MMREF");
+}
+
+/* Return 1 if this node processed the frame of the origin with this replay id (applied, or dropped as stale or as a
+ * copy), on any link: the progress of the forward link of the origin, the processed ranges, or the dedupe window (the
+ * only one while multi-master is off on this node). */
+static int rreplayRefProcessed(sds origin, unsigned long long replay_id) {
+    if (mmOriginProgressIsCopy(origin, replay_id)) return 1;
+    rreplaySeenRanges *r = rreplaySeenRangesOf(origin, 0);
+    if (r) {
+        size_t i = rreplaySeenUpper(r, replay_id);
+        if (i > 0 && replay_id <= r->r[i - 1].hi) return 1;
+    }
+    if (server.rreplay_seen == NULL) return 0;
+    sds key = sdscatprintf(sdsempty(), "%s:%llu", (char *)origin, replay_id);
+    int seen = dictFind(server.rreplay_seen, key) != NULL;
+    sdsfree(key);
+    return seen;
+}
+
+/* Return 1 if a reference frame of origin on c can wait for the stream of the primary of this node: this node has a
+ * primary, the primary is the origin (or its origin ID is not known yet), and the frame waited less than repl-timeout. */
+static int rreplayRefCanWait(client *c, sds origin, long long now_ms) {
+    if (server.primary_host == NULL) return 0;
+    valkeyUpstreamRuntime *p = findCurrentPrimaryUpstreamRuntime();
+    if (p && p->peer_origin_id && strcasecmp(p->peer_origin_id, origin)) return 0;
+    long long since = c->repl_data->mm_ref_wait_ms;
+    return since == 0 || now_ms - since <= (long long)server.repl_timeout * 1000;
+}
+
+static list *mm_ref_waiting = NULL; /* Client IDs of the peer links whose reference frame waits (replicationMMRefWaits()). */
+
+/* Return 1 if the reference frame of the peer link c must wait (processCommand() postpones c): the frame from the stream
+ * of the primary did not come yet. A frame that came, or that the stream can not bring (rreplayRefCanWait()), runs. */
+int replicationMMRefWaits(client *c) {
+    if (!clientIsRReplayPeerLink(c) || c->cmd == NULL || c->cmd->proc != rreplayCommand || !rreplayIsRef(c)) return 0;
+    long long id = 0;
+    if (getLongLongFromObject(c->argv[3], &id) != C_OK || id <= 0 || !sdsEncodedObject(c->argv[1])) return 0;
+    long long now = (long long)(getMonotonicUs() / 1000);
+    sds origin = objectGetVal(c->argv[1]);
+    if (rreplayRefProcessed(origin, (unsigned long long)id) || !rreplayRefCanWait(c, origin, now)) return 0;
+    if (c->repl_data->mm_ref_wait_ms == 0) {
+        c->repl_data->mm_ref_wait_ms = now;
+        mm_ref_waits++;
+    }
+    if (mm_ref_waiting == NULL) {
+        mm_ref_waiting = listCreate();
+        listSetFreeMethod(mm_ref_waiting, zfree);
+    }
+    uint64_t *idp = zmalloc(sizeof(*idp));
+    *idp = c->id;
+    listAddNodeTail(mm_ref_waiting, idp);
+    return 1;
+}
+
+/* Run again the reference frames that waited and can run now (replicationMMRefWaits()). Called in beforeSleep() before
+ * the blocked clients are served. */
+static void mmRefWake(void) {
+    if (mm_ref_waiting == NULL || listLength(mm_ref_waiting) == 0) return;
+    long long now = (long long)(getMonotonicUs() / 1000);
+    listIter li;
+    listNode *ln;
+    listRewind(mm_ref_waiting, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        client *c = lookupClientByID(*(uint64_t *)listNodeValue(ln));
+        if (c == NULL || !c->flag.blocked || c->bstate == NULL || c->bstate->btype != BLOCKED_POSTPONE || !rreplayIsRef(c)) {
+            listDelNode(mm_ref_waiting, ln);
+            continue;
+        }
+        long long id = 0;
+        sds origin = objectGetVal(c->argv[1]);
+        if (getLongLongFromObject(c->argv[3], &id) == C_OK && !rreplayRefProcessed(origin, (unsigned long long)id) &&
+            rreplayRefCanWait(c, origin, now))
+            continue;
+        listDelNode(mm_ref_waiting, ln);
+        unblockClient(c, 1);
+    }
+}
+
+/* A reference frame on the forward link of its origin (upstreamRuntimeTakesRef()). The frame came on the stream of the
+ * primary: the ACK goes as for a copy (it waits for the keys that wait now and for the AOF, rreplayPeerReply()), and it
+ * moves the progress of the origin. Else the stream can not bring it (rreplayRefCanWait()): the link closes, and the
+ * origin sends all frames without ACK again in full on the next link. */
+static void rreplayRefCommand(client *c, sds origin, long long replay_id) {
+    c->repl_data->mm_ref_wait_ms = 0;
+    if (rreplayRefProcessed(origin, (unsigned long long)replay_id)) {
+        mmOpsAckNeedPending();
+        rreplayAckPeer(c, origin, replay_id);
+        return;
+    }
+    mm_ref_fallbacks++;
+    serverLog(LL_NOTICE, "The stream of the primary did not bring the frame %lld of origin %s. The forward link of the origin closes; it sends the frame again in full.",
+              replay_id, origin);
+    freeClientAsync(c);
+}
+
+sds replicationMMRefInfo(sds info) {
+    if (!server.active_replica || !server.multi_master) return info;
+    return sdscatprintf(info,
+                        "mm_rx_stream_frames:%llu\r\n"
+                        "mm_rx_peer_frames:%llu\r\n"
+                        "mm_rx_ref_frames:%llu\r\n"
+                        "mm_ref_sent:%llu\r\n"
+                        "mm_ref_waits:%llu\r\n"
+                        "mm_ref_waiting:%lu\r\n"
+                        "mm_ref_fallbacks:%llu\r\n",
+                        mm_rx_stream, mm_rx_peer, mm_rx_refs, mm_ref_sent, mm_ref_waits,
+                        mm_ref_waiting ? listLength(mm_ref_waiting) : 0, mm_ref_fallbacks);
+}
+
 /* RREPLAY <origin-uuid> <dbid> <replay-id> [<mvcc-ts>] <command> [arg ...]
  * Internal active-active replay wrapper.
  *
@@ -20093,6 +20279,15 @@ void rreplayCommand(client *c) {
         return;
     }
     unsigned long long replay_id = replay_id_ll;
+    if (from_peer_link && rreplayIsRef(c)) {
+        mm_rx_refs++;
+        rreplayRefCommand(c, origin_uuid, replay_id_ll);
+        return;
+    }
+    if (from_primary_link)
+        mm_rx_stream++;
+    else if (from_peer_link)
+        mm_rx_peer++;
     int moved = from_peer_link && c->repl_data->mm_moved_id == replay_id;
     if (from_peer_link) c->repl_data->mm_moved_id = 0;
     if (server.cluster_enabled && from_peer_link) {
@@ -23042,8 +23237,8 @@ int syncWithPrimaryHandleSendHandshakeState(connection *conn) {
 
     // we can ignore primary's conditions when sending capa (is_primary_stream_verified=1)
     int send_skip_rdb_checksum_capa = replicationSupportSkipRDBChecksum(conn, useDisklessLoad(), 1);
-    char *argv[17] = {"REPLCONF", "capa", "eof", "capa", "psync2", NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
-    size_t lens[17] = {8, 4, 3, 4, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    char *argv[19] = {"REPLCONF", "capa", "eof", "capa", "psync2", NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
+    size_t lens[19] = {8, 4, 3, 4, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
     int argc = 5;
     if (send_skip_rdb_checksum_capa) {
         argv[argc] = "capa";
@@ -23077,6 +23272,12 @@ int syncWithPrimaryHandleSendHandshakeState(connection *conn) {
         argc++;
         argv[argc] = REPLICA_CAPA_MM_ACK_STR;
         lens[argc] = strlen(REPLICA_CAPA_MM_ACK_STR);
+        argc++;
+        argv[argc] = "capa";
+        lens[argc] = strlen("capa");
+        argc++;
+        argv[argc] = REPLICA_CAPA_MM_REF_STR;
+        lens[argc] = strlen(REPLICA_CAPA_MM_REF_STR);
         argc++;
     }
     compressionAlgo advertised_algo = replCompressionAlgorithm();

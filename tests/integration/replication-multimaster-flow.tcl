@@ -1402,3 +1402,113 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         r config set loading-process-events-interval-bytes 2097152
     }
 }
+
+# A field of INFO multimaster of node n as a number (0 if it is not there).
+proc mmf_count {n field} {
+    set v [mmf_info $n $field]
+    expr {$v eq {} ? 0 : $v}
+}
+
+# Wait until each node of the list is an online replica of its primary, has its forward links up and sees a closed mesh
+# (no relays), and the frames of a write on each node applied on all nodes without a frame in a replay queue.
+proc mmf_ref_ready {nodes key} {
+    wait_for_condition 300 100 {
+        [llength [lsearch -all -inline -not -exact [lmap n $nodes {expr {[status $n master_link_status] eq {up} && [mmf_info $n active_upstream_runtime_links] == [llength $nodes] - 1 && [mmf_info $n mm_mesh_closed] == 1}}] 1]] == 0
+    } else {
+        fail "the mesh did not connect"
+    }
+    foreach n $nodes { $n incr $key }
+    wait_for_condition 200 50 {
+        [llength [lsearch -all -inline -not -exact [lmap n $nodes {expr {[$n get $key] == [llength $nodes] && [status $n mm_pending_frames] == 0}}] 1]] == 0
+    } else {
+        fail "the writes of the nodes did not apply on all nodes"
+    }
+}
+
+# A node that is the primary of a peer sends each own write once to it: the payload on the replication stream and a
+# reference frame (MMREF) on the forward link, which keeps the replay queue, the ACK and the order of the link.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    set A [srv -1 client]
+    set B [srv 0 client]
+    foreach n [list $A $B] { $n select 9 }
+    mmf_mesh [list [list $A [srv -1 host] [srv -1 port]] [list $B [srv 0 host] [srv 0 port]]]
+    mmf_ref_ready [list $A $B] r:ready
+
+    test {MM ref: a closed mesh of 2 nodes sends each write once to the peer, the payload only on the stream} {
+        foreach {W R widx} [list $A $B -1 $B $A 0] {
+            set peer [mmf_count $R mm_rx_peer_frames]
+            set refs [mmf_count $R mm_rx_ref_frames]
+            set stream [mmf_count $R mm_rx_stream_frames]
+            set sent [mmf_count $W mm_ref_sent]
+            assert_equal 200 [mmf_read_all [mmf_writes $widx 200 [list incr r:once:$widx]] 200]
+            wait_for_condition 100 50 {[$R get r:once:$widx] == 200 && [status $W mm_pending_frames] == 0} else {
+                fail "the peer did not get and ACK the writes"
+            }
+            assert_equal 0 [expr {[mmf_count $R mm_rx_peer_frames] - $peer}]
+            assert_equal 200 [expr {[mmf_count $R mm_rx_ref_frames] - $refs}]
+            assert_equal 200 [expr {[mmf_count $W mm_ref_sent] - $sent}]
+            assert_morethan_equal [expr {[mmf_count $R mm_rx_stream_frames] - $stream}] 200
+        }
+        assert_equal 0 [mmf_count $A mm_ref_fallbacks]
+        assert_equal 0 [mmf_count $B mm_ref_fallbacks]
+    }
+
+    test {MM ref: no write is lost when the stream or the forward link of a peer drops under writes} {
+        set w [mmf_writes -1 4000 {incr r:drop}]
+        after 20
+        $B client kill type master
+        after 20
+        $B client kill type normal skipme yes
+        assert_equal 4000 [mmf_read_all $w 4000]
+        set w [mmf_writes -1 1000 {incr r:drop}]
+        after 5
+        $A client kill type replica
+        assert_equal 5000 [mmf_read_all $w 1000]
+        wait_for_condition 200 50 {[$B get r:drop] == 5000 && [status $A mm_pending_frames] == 0} else {
+            fail "B lost writes of A after the links dropped"
+        }
+        mmf_ref_ready [list $A $B] r:ready2
+        set peer [mmf_count $B mm_rx_peer_frames]
+        set refs [mmf_count $B mm_rx_ref_frames]
+        assert_equal 100 [mmf_read_all [mmf_writes -1 100 {incr r:after}] 100]
+        wait_for_condition 100 50 {[$B get r:after] == 100 && [status $A mm_pending_frames] == 0} else {
+            fail "B did not get the writes after the switch"
+        }
+        assert_equal 0 [expr {[mmf_count $B mm_rx_peer_frames] - $peer}]
+        assert_equal 100 [expr {[mmf_count $B mm_rx_ref_frames] - $refs}]
+        wait_for_digest_match [list $A $B]
+    }
+}
+}
+
+# In a mesh of 3 nodes, a node that is the primary of the two others sends its writes once to each of them.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    set A [srv -2 client]
+    set B [srv -1 client]
+    set C [srv 0 client]
+    set aport [srv -2 port]
+    foreach n [list $A $B $C] { $n select 9 }
+    mmf_mesh [list [list $A [srv -2 host] $aport] [list $B [srv -1 host] [srv -1 port]] [list $C [srv 0 host] [srv 0 port]]]
+    mmf_ref_ready [list $A $B $C] r:ready
+
+    test {MM ref: a mesh of 3 nodes sends each write of the primary of the two others once to each} {
+        assert_equal $aport [status $B master_port]
+        assert_equal $aport [status $C master_port]
+        set peer [lmap n [list $B $C] {mmf_count $n mm_rx_peer_frames}]
+        set refs [lmap n [list $B $C] {mmf_count $n mm_rx_ref_frames}]
+        assert_equal 300 [mmf_read_all [mmf_writes -2 300 {incr r:three}] 300]
+        wait_for_condition 100 50 {[$B get r:three] == 300 && [$C get r:three] == 300 && [status $A mm_pending_frames] == 0} else {
+            fail "B and C did not get and ACK the writes of A"
+        }
+        foreach n [list $B $C] p $peer r $refs {
+            assert_equal 0 [expr {[mmf_count $n mm_rx_peer_frames] - $p}]
+            assert_equal 300 [expr {[mmf_count $n mm_rx_ref_frames] - $r}]
+        }
+        wait_for_digest_match [list $A $B $C]
+    }
+}
+}
+}

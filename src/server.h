@@ -487,6 +487,7 @@ typedef enum {
 #define REPLICA_CAPA_MM_ACK (1 << 8)       /* A multi-master replica: it sends REPLCONF ACK each few ms while it applies the stream. */
 #define REPLICA_CAPA_MM_HOLD_ID (1 << 9)   /* A multi-master peer link: it reads the origin of +MMHOLD requests. */
 #define REPLICA_CAPA_MM_HOLD_STALL (1 << 10) /* A multi-master peer link: it reads the stalled peers of +MMHOLD requests. */
+#define REPLICA_CAPA_MM_REF (1 << 11)        /* A multi-master replica: it takes a reference frame (MMREF) on the forward link of its primary. */
 
 /* Replica capability strings */
 #define REPLICA_CAPA_SKIP_RDB_CHECKSUM_STR "skip-rdb-checksum" /* Supports skipping RDB checksum for sync requests. */
@@ -497,6 +498,7 @@ typedef enum {
 #define REPLICA_CAPA_MM_ACK_STR "mm-ack"
 #define REPLICA_CAPA_MM_HOLD_ID_STR "mm-hold-id"
 #define REPLICA_CAPA_MM_HOLD_STALL_STR "mm-hold-stall"
+#define REPLICA_CAPA_MM_REF_STR "mm-ref"
 
 /* Replica requirements */
 #define REPLICA_REQ_NONE 0
@@ -1420,6 +1422,7 @@ typedef struct ClientReplicationData {
     unsigned long long mm_moved_id;      /* REPLCONF mm-moved: the next frame with this replay id was moved from another node. */
     unsigned long long mm_boot;          /* REPLCONF mm-boot: the first replay id of the process of the origin of this link. */
     list *mm_held_replies;               /* Peer link: the ACKs that wait for their frames to apply, in order. */
+    long long mm_ref_wait_ms;            /* Peer link: monotonic time (ms) when its reference frame started to wait, 0 if none. */
     int replica_version;                 /* Version on the form 0xMMmmpp. */
     short replica_capa;                  /* Replica capabilities: REPLICA_CAPA_* bitwise OR. */
     _Atomic(int) forkless_pending_close; /* Main thread asks the forkless save to hand this replica
@@ -1893,6 +1896,7 @@ typedef struct valkeyUpstreamRuntime {
     int mm_unlinked;                             /* Cluster mode: 1 if the peer confirmed REPLCONF mm-unlink (or does not support it). */
     mmFlowSource mm_flow;                        /* Multi-master flow control: the frames of the queue without ACK. */
     int mm_hold_unsupported;                     /* The peer does not support REPLCONF mm-hold. */
+    uint64_t mm_ref_replica;                     /* Client ID of the replica of this node that is this upstream and takes reference frames, 0 if none known. */
 } valkeyUpstreamRuntime;
 
 /* This structure can be optionally passed to RDB save/load functions in
@@ -3963,6 +3967,8 @@ long long replicationMMFieldReclaimTime(long long now);
 unsigned long long mvccGcKeyClockScans(void);
 size_t rreplaySeenRangeCount(void);
 int replicationMMFlowHolds(int is_may_replicate_command);
+int replicationMMRefWaits(client *c);
+sds replicationMMRefInfo(sds info);
 void replicationMMFlowCron(void);
 const char *replicationMMFlowStalledIds(void);
 int replicationMVCCSaveAuxFields(rio *rdb);

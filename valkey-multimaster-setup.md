@@ -643,6 +643,23 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
     the offset of the call applied on the replica and are fsynced in its AOF (`appendfsync always` or `everysec`; with
     `no` the replica never counts, as upstream). A frame that waits on the replica for older writes of its key does not
     count yet.
+26. One copy of each write to a peer that replicates from the node. When a peer is an online replica of the node
+    (its primary is the node, and it sent an ACK after the load of its sync) and also an upstream of the node (a closed
+    mesh), the replication stream already brings
+    each own write of the node to it. The forward link to that peer then carries only a reference frame for each own
+    write (`RREPLAY <origin> <dbid> <replay-id> <clock> MMREF`, no payload); the queue, the order, the ACKs, the
+    heartbeats and the flow control of the link stay as before. The peer sends the ACK of a reference frame when the
+    frame from the stream applied and is durable by its AOF policy (note 25). If the stream did not bring it yet, the
+    peer waits for the stream on that link (at most `repl-timeout`); if the stream can not bring it (the peer has no
+    primary, or another primary), the peer closes the link, and the node sends all frames without ACK again in full
+    on the next link. While the peer is not an online replica of the node, the node sends its writes in full. Only
+    nodes of this version use it (`REPLCONF capa mm-ref`). `INFO multimaster`: `mm_rx_stream_frames` (frames received
+    on the primary link), `mm_rx_peer_frames` (frames with a payload received on forward links of peers),
+    `mm_rx_ref_frames` (reference frames received), `mm_ref_sent` (own writes sent as a reference frame),
+    `mm_ref_waits` and `mm_ref_waiting` (reference frames that waited for the stream, and that wait now),
+    `mm_ref_fallbacks` (links closed because the stream did not bring a frame). In a mesh of 3 or more nodes, a write of
+    a third node can still reach a node twice: on the forward link of its origin and in the stream of the primary of
+    the node, which carries each frame that the primary processes.
 
 ## 10) Multi-master between clusters (cluster mode)
 
