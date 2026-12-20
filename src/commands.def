@@ -9280,6 +9280,23 @@ struct COMMAND_ARG MULTIMASTER_FORGET_Args[] = {
 #define MULTIMASTER_HELP_Keyspecs NULL
 #endif
 
+/********** MULTIMASTER PEERS ********************/
+
+#ifndef SKIP_CMD_HISTORY_TABLE
+/* MULTIMASTER PEERS history */
+#define MULTIMASTER_PEERS_History NULL
+#endif
+
+#ifndef SKIP_CMD_TIPS_TABLE
+/* MULTIMASTER PEERS tips */
+#define MULTIMASTER_PEERS_Tips NULL
+#endif
+
+#ifndef SKIP_CMD_KEY_SPECS_TABLE
+/* MULTIMASTER PEERS key specs */
+#define MULTIMASTER_PEERS_Keyspecs NULL
+#endif
+
 /********** MULTIMASTER REMOVE ********************/
 
 #ifndef SKIP_CMD_HISTORY_TABLE
@@ -9308,6 +9325,7 @@ struct COMMAND_STRUCT MULTIMASTER_Subcommands[] = {
 {MAKE_CMD("add","Adds an upstream to a multi-master node. The same as REPLICAOF ADD.","O(1)","255.255.255",CMD_DOC_NONE,NULL,NULL,"server",COMMAND_GROUP_SERVER,MULTIMASTER_ADD_History,0,MULTIMASTER_ADD_Tips,0,multimasterCommand,4,CMD_NO_ASYNC_LOADING|CMD_ADMIN|CMD_NOSCRIPT|CMD_STALE,ACL_CATEGORY_ADMIN|ACL_CATEGORY_DANGEROUS|ACL_CATEGORY_SLOW,NULL,MULTIMASTER_ADD_Keyspecs,0,NULL,2),.args=MULTIMASTER_ADD_Args},
 {MAKE_CMD("forget","Removes an origin that is not a node of the multi-master mesh any more, on all nodes of the mesh.","O(N) where N is the number of origins and link-state records.","255.255.255",CMD_DOC_NONE,NULL,NULL,"server",COMMAND_GROUP_SERVER,MULTIMASTER_FORGET_History,0,MULTIMASTER_FORGET_Tips,0,multimasterCommand,3,CMD_NO_ASYNC_LOADING|CMD_ADMIN|CMD_NOSCRIPT|CMD_STALE,ACL_CATEGORY_ADMIN|ACL_CATEGORY_DANGEROUS|ACL_CATEGORY_SLOW,NULL,MULTIMASTER_FORGET_Keyspecs,0,NULL,1),.args=MULTIMASTER_FORGET_Args},
 {MAKE_CMD("help","Returns helpful text about the different subcommands.","O(1)","255.255.255",CMD_DOC_NONE,NULL,NULL,"server",COMMAND_GROUP_SERVER,MULTIMASTER_HELP_History,0,MULTIMASTER_HELP_Tips,0,multimasterCommand,2,CMD_LOADING|CMD_STALE,ACL_CATEGORY_SLOW,NULL,MULTIMASTER_HELP_Keyspecs,0,NULL,0)},
+{MAKE_CMD("peers","Returns the peer links and the origins of a multi-master node, with their state.","O(N+M) where N is the number of peer links and M is the number of origins.","255.255.255",CMD_DOC_NONE,NULL,NULL,"server",COMMAND_GROUP_SERVER,MULTIMASTER_PEERS_History,0,MULTIMASTER_PEERS_Tips,0,multimasterCommand,2,CMD_LOADING|CMD_STALE,ACL_CATEGORY_DANGEROUS|ACL_CATEGORY_SLOW,NULL,MULTIMASTER_PEERS_Keyspecs,0,NULL,0)},
 {MAKE_CMD("remove","Removes an upstream of a multi-master node. The same as REPLICAOF REMOVE.","O(1)","255.255.255",CMD_DOC_NONE,NULL,NULL,"server",COMMAND_GROUP_SERVER,MULTIMASTER_REMOVE_History,0,MULTIMASTER_REMOVE_Tips,0,multimasterCommand,4,CMD_NO_ASYNC_LOADING|CMD_ADMIN|CMD_NOSCRIPT|CMD_STALE,ACL_CATEGORY_ADMIN|ACL_CATEGORY_DANGEROUS|ACL_CATEGORY_SLOW,NULL,MULTIMASTER_REMOVE_Keyspecs,0,NULL,2),.args=MULTIMASTER_REMOVE_Args},
 {0}
 };

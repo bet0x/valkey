@@ -1,0 +1,60 @@
+{
+    "PEERS": {
+        "summary": "Returns the peer links and the origins of a multi-master node, with their state.",
+        "complexity": "O(N+M) where N is the number of peer links and M is the number of origins.",
+        "group": "server",
+        "since": "255.255.255",
+        "arity": 2,
+        "container": "MULTIMASTER",
+        "function": "multimasterCommand",
+        "command_flags": [
+            "LOADING",
+            "STALE"
+        ],
+        "acl_categories": [
+            "DANGEROUS",
+            "SLOW"
+        ],
+        "reply_schema": {
+            "type": "object",
+            "description": "The peer links and the origins of the node.",
+            "additionalProperties": false,
+            "properties": {
+                "links": {
+                    "type": "array",
+                    "description": "One map for each peer link, with the values of its master_<n> line of INFO multimaster.",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": {
+                            "oneOf": [
+                                {
+                                    "type": "string"
+                                },
+                                {
+                                    "type": "integer"
+                                }
+                            ]
+                        }
+                    }
+                },
+                "origins": {
+                    "type": "array",
+                    "description": "One map for each origin, with the values of its mm_origin_<n> line of INFO multimaster.",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": {
+                            "oneOf": [
+                                {
+                                    "type": "string"
+                                },
+                                {
+                                    "type": "integer"
+                                }
+                            ]
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

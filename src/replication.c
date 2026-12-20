@@ -24541,6 +24541,97 @@ static void mmOriginForgetCommand(client *c) {
     addReply(c, shared.ok);
 }
 
+/* Add a field with an integer value to a map reply. */
+static void mmReplyFieldLongLong(client *c, const char *name, long long value) {
+    addReplyBulkCString(c, name);
+    addReplyLongLong(c, value);
+}
+
+/* Add a field with a string value to a map reply. */
+static void mmReplyFieldStr(client *c, const char *name, const char *value) {
+    addReplyBulkCString(c, name);
+    addReplyBulkCString(c, value);
+}
+
+#define MM_PEERS_LINK_FIELDS 34
+#define MM_PEERS_ORIGIN_FIELDS 7
+
+/* MULTIMASTER PEERS: the peer links and the origins of this node, typed (integers as integers). The reply is a map with
+ * two fields: "links", one map for each peer link with the values of its master_<n> line of INFO (the same function,
+ * mmPeerLinkViewFill(), makes the two) and sync_in_progress; and "origins", one map for each origin of mm_origin_<n>
+ * with id, direct, clock, cover, age, digest and retiring. RESP2 gives each map as a flat array of field/value pairs.
+ * Refused with multi-master no, as MULTIMASTER FORGET. */
+static void mmPeersCommand(client *c) {
+    if (!server.active_replica || !server.multi_master) {
+        addReplyError(c, "MULTIMASTER PEERS requires multi-master yes");
+        return;
+    }
+    list *l = mmPeerLinkList();
+    addReplyMapLen(c, 2);
+    addReplyBulkCString(c, "links");
+    addReplyArrayLen(c, l ? listLength(l) : 0);
+    if (l) {
+        listIter li;
+        listNode *ln;
+        mmPeerLinkView v;
+        listRewind(l, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            mmPeerLinkViewFill(l, ln, &v);
+            addReplyMapLen(c, MM_PEERS_LINK_FIELDS);
+            mmReplyFieldStr(c, "host", v.host);
+            mmReplyFieldLongLong(c, "port", v.port);
+            mmReplyFieldStr(c, "state", v.state);
+            mmReplyFieldLongLong(c, "active", v.active);
+            mmReplyFieldStr(c, "origin", v.origin);
+            mmReplyFieldLongLong(c, "offset", v.offset);
+            mmReplyFieldStr(c, "offset_unit", v.offset_unit);
+            mmReplyFieldLongLong(c, "last_io_seconds_ago", v.last_io_seconds_ago);
+            mmReplyFieldLongLong(c, "down_seconds", v.down_seconds);
+            mmReplyFieldLongLong(c, "sync_in_progress", v.sync_in_progress);
+            mmReplyFieldLongLong(c, "replay_fullsync_required", v.replay_fullsync_required);
+            mmReplyFieldLongLong(c, "replay_fullsync_requests", (long long)v.replay_fullsync_requests);
+            mmReplyFieldLongLong(c, "repair_pending", v.repair_pending);
+            mmReplyFieldLongLong(c, "replay_last_sent", (long long)v.replay_last_sent);
+            mmReplyFieldLongLong(c, "replay_last_acked", (long long)v.replay_last_acked);
+            mmReplyFieldLongLong(c, "replay_backlog", (long long)v.replay_backlog);
+            mmReplyFieldLongLong(c, "replay_tx_frames", (long long)v.replay_tx_frames);
+            mmReplyFieldLongLong(c, "replay_rx_frames", (long long)v.replay_rx_frames);
+            mmReplyFieldLongLong(c, "replay_ack_frames", (long long)v.replay_ack_frames);
+            mmReplyFieldLongLong(c, "replay_pending_frames", (long long)v.replay_pending_frames);
+            mmReplyFieldLongLong(c, "replay_pending_dropped", (long long)v.replay_pending_dropped);
+            mmReplyFieldLongLong(c, "replay_lag_ms", v.replay_lag_ms);
+            mmReplyFieldLongLong(c, "replicates_from_us", v.replicates_from_us);
+            mmReplyFieldLongLong(c, "links_to_us", v.links_to_us);
+            mmReplyFieldLongLong(c, "clock_offset_us", v.clock_offset_us);
+            mmReplyFieldLongLong(c, "clock_rtt_us", v.clock_rtt_us);
+            mmReplyFieldLongLong(c, "mm_clock_sent", (long long)v.mm_clock_sent);
+            mmReplyFieldLongLong(c, "mm_clock_unsupported", v.mm_clock_unsupported);
+            mmReplyFieldLongLong(c, "mm_digest_unsupported", v.mm_digest_unsupported);
+            mmReplyFieldLongLong(c, "mm_links_unsupported", v.mm_links_unsupported);
+            mmReplyFieldLongLong(c, "mm_boot_unsupported", v.mm_boot_unsupported);
+            mmReplyFieldLongLong(c, "mm_cover_unsupported", v.mm_cover_unsupported);
+            mmReplyFieldLongLong(c, "mm_hold_unsupported", v.mm_hold_unsupported);
+            mmReplyFieldLongLong(c, "mm_epoch_unsupported", v.mm_epoch_unsupported);
+        }
+    }
+    addReplyBulkCString(c, "origins");
+    addReplyArrayLen(c, dictSize(server.mm_origin_progress));
+    dictIterator *di = dictGetIterator(server.mm_origin_progress);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        mmOriginProgress *p = dictGetVal(de);
+        addReplyMapLen(c, MM_PEERS_ORIGIN_FIELDS);
+        mmReplyFieldStr(c, "id", dictGetKey(de));
+        mmReplyFieldLongLong(c, "direct", p->direct);
+        mmReplyFieldLongLong(c, "clock", (long long)p->clock);
+        mmReplyFieldLongLong(c, "cover", (long long)p->cover);
+        mmReplyFieldLongLong(c, "age", (long long)(server.unixtime - p->updated));
+        mmReplyFieldStr(c, "digest", mmDigestStateName(mmOriginDiverged(p) ? MM_DIGEST_DIVERGED : p->digest_state));
+        mmReplyFieldLongLong(c, "retiring", mm_lsdb_retired && mmLinkOriginIsRetired(dictGetKey(de)));
+    }
+    dictReleaseIterator(di);
+}
+
 void multimasterCommand(client *c) {
     if (c->argc == 2 && !strcasecmp(objectGetVal(c->argv[1]), "help")) {
         const char *help[] = {
@@ -24551,8 +24642,15 @@ void multimasterCommand(client *c) {
             "FORGET <origin-id>",
             "    Remove an origin that is not a node of the mesh any more (an old origin ID) on all nodes. Refused for a live",
             "    origin and for the origin ID of this node.",
+            "PEERS",
+            "    Return the peer links (host, port, state, offset, replay counters, lag, sync state) and the origins",
+            "    (id, direct, clock, cover, age, digest, retiring) of this node, with the values of INFO multimaster.",
             NULL};
         addReplyHelp(c, help);
+        return;
+    }
+    if (c->argc == 2 && !strcasecmp(objectGetVal(c->argv[1]), "peers")) {
+        mmPeersCommand(c);
         return;
     }
     if (server.cluster_enabled) {

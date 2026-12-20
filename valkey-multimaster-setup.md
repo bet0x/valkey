@@ -404,6 +404,58 @@ for the primary of the stream (`master_host`/`master_port` of `INFO replication`
 for the other upstreams. The shape of the reply does not change, because clients parse it; use `offset_unit=` of
 `INFO multimaster` to know the unit.
 
+Peers and origins as a typed reply (for tools; no parse of the INFO text):
+
+```bash
+valkey-cli -3 -p 6379 MULTIMASTER PEERS
+```
+
+`MULTIMASTER PEERS` is a read command (flags `loading` and `stale` as `INFO`; ACL `@slow @dangerous`, not `@admin`).
+The reply is a map with two fields; integers are integers. RESP2 gives each map as a flat array of field/value pairs.
+- `links`: one map for each `master_<n>` line, in the same order, with the same values (INFO and the command use one
+  function): `host`, `port`, `state`, `active`, `origin`, `offset`, `offset_unit`, `last_io_seconds_ago`,
+  `down_seconds`, `sync_in_progress` (1 while the stream link loads a full sync; 0 on a peer link),
+  `replay_fullsync_required`, `replay_fullsync_requests`, `repair_pending`, `replay_last_sent`, `replay_last_acked`,
+  `replay_backlog`, `replay_tx_frames`, `replay_rx_frames`, `replay_ack_frames`, `replay_pending_frames`,
+  `replay_pending_dropped`, `replay_lag_ms`, `replicates_from_us`, `links_to_us`, `clock_offset_us`, `clock_rtt_us`,
+  `mm_clock_sent` and the `mm_*_unsupported` flags. The fields have the meaning of the `master_<n>` fields above.
+- `origins`: one map for each `mm_origin_<n>` line: `id`, `direct`, `clock`, `cover`, `age`, `digest`, `retiring`.
+
+With `multi-master no` the command gives the error `MULTIMASTER PEERS requires multi-master yes`, as
+`MULTIMASTER FORGET`. Example (node A of a mesh of 3, RESP3, shortened):
+
+```
+1# "links" =>
+   1)  1# "host" => "127.0.0.1"
+       2# "port" => (integer) 7832
+       3# "state" => "up"
+       4# "active" => (integer) 1
+       5# "origin" => "01186cffa8fbbe42fcdf685af99c33cb4cd405cb"
+       6# "offset" => (integer) 2310
+       7# "offset_unit" => "bytes"
+       8# "last_io_seconds_ago" => (integer) 1
+       9# "down_seconds" => (integer) 0
+      10# "sync_in_progress" => (integer) 0
+      ...
+   2)  1# "host" => "127.0.0.1"
+       2# "port" => (integer) 7833
+       3# "state" => "up"
+       4# "active" => (integer) 0
+       5# "origin" => "8f3ab610c4a1d2bb3021301ac333fe5864d131d2"
+       6# "offset" => (integer) 1797795697518182
+       7# "offset_unit" => "clock"
+      ...
+2# "origins" =>
+   1) 1# "id" => "01186cffa8fbbe42fcdf685af99c33cb4cd405cb"
+      2# "direct" => (integer) 1
+      3# "clock" => (integer) 1797795705545966
+      4# "cover" => (integer) 1797795705545966
+      5# "age" => (integer) 1
+      6# "digest" => "match"
+      7# "retiring" => (integer) 0
+   2) ...
+```
+
 Cross-write validation:
 
 ```bash

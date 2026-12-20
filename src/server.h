@@ -3930,6 +3930,46 @@ sds replicationMMClusterInfo(sds info);
 int replicationPrimaryReplayQueueIsFull(void);
 sds replicationMMClockSkewRefusal(void);
 int replicationMMWallclockOf(valkeyUpstreamRuntime *runtime, long long *offset, long long *rtt);
+
+/* The values of one peer link of a multi-master node: a master_<n> line of INFO and an entry of MULTIMASTER PEERS. */
+typedef struct mmPeerLinkView {
+    const char *host;
+    int port;
+    const char *state;       /* up, down or disconnected */
+    int active;              /* 1 for the link of the primary of the replication stream */
+    long long offset;        /* -1 if not known */
+    const char *offset_unit; /* bytes (the stream link) or clock (the replay ID of a peer link) */
+    int last_io_seconds_ago;
+    long long down_seconds;
+    int sync_in_progress; /* 1 while the stream link loads a full sync */
+    unsigned long long replay_last_sent;
+    unsigned long long replay_last_acked;
+    unsigned long long replay_backlog;
+    unsigned long long replay_tx_frames;
+    unsigned long long replay_rx_frames;
+    unsigned long long replay_ack_frames;
+    unsigned long long replay_pending_frames;
+    unsigned long long replay_pending_dropped;
+    unsigned long long replay_fullsync_requests;
+    int replay_fullsync_required;
+    int replicates_from_us;
+    int links_to_us;
+    const char *origin; /* origin ID of the peer, "-" if not known */
+    unsigned long long mm_clock_sent;
+    int mm_clock_unsupported;
+    int mm_digest_unsupported;
+    int mm_links_unsupported;
+    int mm_boot_unsupported;
+    int mm_cover_unsupported;
+    int mm_hold_unsupported;
+    int mm_epoch_unsupported;
+    int repair_pending;
+    long long clock_offset_us;
+    long long clock_rtt_us;
+    long long replay_lag_ms;
+} mmPeerLinkView;
+list *mmPeerLinkList(void);
+void mmPeerLinkViewFill(list *l, listNode *ln, mmPeerLinkView *v);
 int replicationMMCommandCannotReplicate(struct serverCommand *cmd);
 int replicationMMDerivedPropagate(int dbid, robj **argv, int argc, int target, int slot);
 robj **replicationMMFullKeyArgv(int dbid, robj *key, int *argcp);
