@@ -515,3 +515,146 @@ start_server {overrides {save {}}} {
     }
 }
 }
+
+# A plain replica R of a multi-master node N and a replica R2 of R: the replicas keep the content terms of their
+# primary, so mm_digest is the same on N, its peer P, R and R2. A replica of a primary without the multi-master rules
+# shows no mm_digest.
+proc mm_plain_digests_equal {nodes} {
+    set d [status [lindex $nodes 0] mm_digest]
+    set h [[lindex $nodes 0] debug digest]
+    if {$d eq {}} {return 0}
+    foreach n [lrange $nodes 1 end] {
+        if {[status $n mm_digest] ne $d || [$n debug digest] ne $h} {return 0}
+    }
+    return 1
+}
+
+proc mm_plain_digests {nodes} {
+    set out {}
+    foreach n $nodes {lappend out "[status $n mm_digest]/[$n debug digest]"}
+    return $out
+}
+
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} repl-diskless-sync-delay 0}} {
+    set N [srv -3 client]
+    set P [srv -2 client]
+    set R [srv -1 client]
+    set R2 [srv 0 client]
+    $N replicaof add [srv -2 host] [srv -2 port]
+    $P replicaof add [srv -3 host] [srv -3 port]
+    $R replicaof [srv -3 host] [srv -3 port]
+    $R2 replicaof [srv -1 host] [srv -1 port]
+    wait_for_condition 100 100 {
+        [status $N master_link_status] eq {up} && [status $P master_link_status] eq {up} &&
+        [status $R master_link_status] eq {up} && [status $R2 master_link_status] eq {up}
+    } else {
+        fail "the links are not up"
+    }
+
+    test {MM digest: a plain replica and its replica have the mm_digest of their multi-master primary} {
+        foreach n [list $N $P] {
+            $n config set mvcc-tombstone-max-age 0
+            $n debug mm-gc-pause 1
+        }
+        for {set i 0} {$i < 10} {incr i} {
+            $N set mm:pd:s$i v$i
+            $P hset mm:pd:h$i f1 a f2 b
+            $N sadd mm:pd:z$i m1 m2 m3
+            $P zadd mm:pd:o$i 1 a 2 b
+            $N xadd mm:pd:x$i 1-1 f v
+            $N rpush mm:pd:l$i a b
+        }
+        wait_for_condition 100 100 {[mm_plain_digests_equal [list $N $P $R $R2]]} else {
+            fail "full writes: [mm_plain_digests [list $N $P $R $R2]]"
+        }
+        for {set i 0} {$i < 10} {incr i} {
+            $N hset mm:pd:h$i f3 c
+            $P hdel mm:pd:h$i f1
+            $P srem mm:pd:z$i m1
+            $N zadd mm:pd:o$i 3 c
+            $P zincrby mm:pd:o$i 5 a
+            $P append mm:pd:s$i x
+            $N setrange mm:pd:s$i 0 w
+            $P xadd mm:pd:x$i 2-1 g w
+            $P rpush mm:pd:l$i c
+            $N incr mm:pd:c$i
+        }
+        $N set mm:pd:t1 v ex 1000
+        $P hset mm:pd:t2 f v
+        $N expire mm:pd:t2 1000
+        $P persist mm:pd:s0
+        $N expire mm:pd:h0 1000
+        $P persist mm:pd:h0
+        $N del mm:pd:s1 mm:pd:z1
+        $P unlink mm:pd:h2
+        $N set mm:pd:e v px 100
+        after 300
+        wait_for_condition 100 100 {[mm_plain_digests_equal [list $N $P $R $R2]]} else {
+            fail "partial writes: [mm_plain_digests [list $N $P $R $R2]]"
+        }
+        assert_morethan [status $R mvcc_key_elems_entries] 0
+        foreach n [list $N $P] {$n debug mm-gc-pause 0}
+        wait_for_condition 100 100 {
+            [status $N mvcc_key_elems_entries] == 0 && [status $N mvcc_gc_busy] == 0 &&
+            [status $R2 mvcc_key_elems_entries] == 0
+        } else {
+            fail "the GC did not end"
+        }
+        wait_for_condition 100 100 {[mm_plain_digests_equal [list $N $P $R $R2]]} else {
+            fail "after the GC: [mm_plain_digests [list $N $P $R $R2]]"
+        }
+        assert_equal OK [$R debug mm-digest-check]
+        assert_equal OK [$R2 debug mm-digest-check]
+        foreach n [list $N $P] {$n config set mvcc-tombstone-max-age 86400}
+    }
+
+    test {MM digest: a replica of a primary without the multi-master rules shows no mm_digest, a full sync from the multi-master primary gives the mm_digest again} {
+        $R replicaof no one
+        wait_for_condition 100 100 {[status $R2 mm_rules] == 0 && [status $R2 master_link_status] eq {up}} else {
+            fail "R2 did not get the rules of R"
+        }
+        assert_equal {} [status $R2 mm_digest]
+        set full [status $N sync_full]
+        $R replicaof [srv -3 host] [srv -3 port]
+        wait_for_condition 100 100 {
+            [status $R master_link_status] eq {up} && [status $R2 master_link_status] eq {up} && [status $R2 mm_rules] == 1
+        } else {
+            fail "the replicas did not connect again"
+        }
+        assert_morethan [status $N sync_full] $full
+        $P hset mm:pd:h5 f4 d
+        wait_for_condition 100 100 {[mm_plain_digests_equal [list $N $P $R $R2]]} else {
+            fail "after the full sync: [mm_plain_digests [list $N $P $R $R2]]"
+        }
+    }
+
+    test {MM digest: a plain replica has the mm_digest of its primary after a restart from its RDB and from its AOF} {
+        foreach mode {rdb aof} {
+            if {$mode eq {rdb}} {
+                $R save
+            } else {
+                $R config set appendonly yes
+                waitForBgrewriteaof $R
+            }
+            $R config rewrite
+            exec kill -9 [srv -1 pid]
+            restart_server -1 true false
+            set R [srv -1 client]
+            wait_for_condition 100 100 {[status $R master_link_status] eq {up} && [status $R2 master_link_status] eq {up}} else {
+                fail "$mode: the replicas did not connect again"
+            }
+            $N sadd mm:pd:z5 m9
+            $P zadd mm:pd:o5 9 z
+            wait_for_condition 100 100 {[mm_plain_digests_equal [list $N $P $R $R2]]} else {
+                fail "$mode restart: [mm_plain_digests [list $N $P $R $R2]]"
+            }
+            assert_equal OK [$R debug mm-digest-check]
+        }
+    }
+}
+}
+}
+}

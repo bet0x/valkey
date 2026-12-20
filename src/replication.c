@@ -2176,6 +2176,7 @@ static void mvccApplyRdbState(const rdbSaveInfo *rsi) {
 /* Replace the MVCC state and the processed replay ids with the state of the RDB. */
 void replicationApplyRdbMVCCState(const rdbSaveInfo *rsi) {
     server.mm_primary_rules = rsi ? rsi->mm_rules : 0;
+    replicationMMUpdateContentTracking();
     mmListClear();
     mmOpsClear();
     mvccApplyRdbState(rsi);
@@ -3408,6 +3409,14 @@ static int mmDigestHeartbeatCluster(client *c, sds value) {
 /* The MM digest of the node: the key clocks and the list terms, and the content terms (mm_content.c). */
 static uint64_t mmNodeDigest(void) {
     return server.mvcc_digest ^ mmContentDigest();
+}
+
+/* Return 1 if the mm_digest of this node can be compared with its primary and its peers: not on a replica without the
+ * content terms (a replica of a primary without the multi-master rules, or before the terms are computed). */
+static int replicationMMDigestComparable(void) {
+    if (!replicationFollowsPrimaryFrames()) return 1;
+    mmContentDigest();
+    return mmContentTermsValid();
 }
 
 /* REPLCONF mm-digest <applied>:<digest>:<flags> on the forward link of an origin, after mm-clock:
@@ -5614,9 +5623,10 @@ sds replicationMMOriginProgressInfo(sds info) {
                         (unsigned long long)mmOriginProgressMembers(), mmOriginProgressLocalClosed(), mmOriginProgressMeshIsClosed(),
                         mm_repair_queue ? listLength(mm_repair_queue) : 0, server.mm_restart_repair);
     int diverged = replicationMMDivergedOrigins();
+    if (replicationMMDigestComparable()) info = sdscatprintf(info, "mm_digest:%016llx\r\n", (unsigned long long)mmNodeDigest());
     info = sdscatprintf(info,
-                        "mm_digest:%016llx\r\nmm_applied_digest:%016llx\r\nmm_divergence_detected:%llu\r\nmm_divergence_repairs:%llu\r\nmm_diverged_origins:%d\r\nmm_merge_in_progress:%d\r\nmm_content_digest:%016llx\r\nmm_content_large_keys:%lu\r\nmm_content_full_writes:%llu\r\nmm_content_recomputes:%llu\r\n",
-                        (unsigned long long)mmNodeDigest(), (unsigned long long)mmAppliedDigest(), server.mm_divergence_detected,
+                        "mm_applied_digest:%016llx\r\nmm_divergence_detected:%llu\r\nmm_divergence_repairs:%llu\r\nmm_diverged_origins:%d\r\nmm_merge_in_progress:%d\r\nmm_content_digest:%016llx\r\nmm_content_large_keys:%lu\r\nmm_content_full_writes:%llu\r\nmm_content_recomputes:%llu\r\n",
+                        (unsigned long long)mmAppliedDigest(), server.mm_divergence_detected,
                         server.mm_divergence_repairs, diverged, server.mm_merging > 0, (unsigned long long)mmContentDigest(), mmContentLargeKeys(), mmContentFullWrites(), mmContentRecomputes());
     info = mmEpochInfo(info);
     info = sdscatprintf(info, "mm_epoch_compared:%llu\r\nmm_epoch_mismatches:%llu\r\n", mm_epoch_compared, mm_epoch_mismatches);
@@ -9647,6 +9657,7 @@ void mvccstateCommand(client *c) {
             j += 2;
         } else if (!strcasecmp(item, "RULES") && j + 1 < c->argc && getLongLongFromObject(c->argv[j + 1], &ts) == C_OK && (ts == 0 || ts == 1)) {
             server.mm_primary_rules = (int)ts;
+            replicationMMUpdateContentTracking();
             if (c->id != CLIENT_ID_AOF) mvccAofRules((int)ts);
             j += 2;
         } else if (!strcasecmp(item, "LISTGC") && j + 1 < c->argc && getLongLongFromObject(c->argv[j + 1], &ts) == C_OK && ts > 0) {
@@ -20835,6 +20846,16 @@ int replicationMMRules(void) {
     return replicationFollowsPrimaryFrames() && server.mm_primary_rules;
 }
 
+/* Content tracking (spec 014) is on for a node with active-replica and multi-master (also a cluster replica), and for a
+ * replica that applies the frames of its primary with the multi-master rules (a plain replica of a multi-master node,
+ * and a replica of such a replica). So the content terms and the mm_digest of a replica are the terms and the digest
+ * of its primary. Only the bookkeeping changes: the replica applies the same data. Call it after a change of the
+ * config, of the role or of the rules of the primary. */
+void replicationMMUpdateContentTracking(void) {
+    mmContentSetTracking((server.active_replica && server.multi_master_config) ||
+                         (replicationFollowsPrimaryFrames() && server.mm_primary_rules));
+}
+
 /* The rules of this primary changed from rules (replicationMMRules()): send MVCCSTATE RULES with the new value to the
  * replicas, before the next frame. With multi-master on, only to the replication stream of this node (PROPAGATE_MM_LOCAL:
  * the peers ignore MVCCSTATE). */
@@ -20859,7 +20880,7 @@ static void replicationMMFeedRules(int rules) {
  * is a primary. Call it after a change of the config or of the role. */
 void replicationMMUpdateActive(void) {
     int rules = replicationMMRules();
-    mmContentSetTracking(server.active_replica && server.multi_master_config);
+    replicationMMUpdateContentTracking();
     if (server.active_replica && server.multi_master_config)
         server.mm_list_tracking = 1;
     else if (server.mm_list_tracking && server.primary_host == NULL)
@@ -23521,6 +23542,7 @@ void replicationSetPrimary(char *ip, int port, int full_sync_required, bool disc
 /* Cancel replication, setting the instance as a primary itself. */
 void replicationUnsetPrimary(void) {
     if (server.primary_host == NULL) return; /* Nothing to do. */
+    int mm_rules = replicationMMRules();
 
     /* Fire the primary link modules event. */
     if (server.repl_state == REPL_STATE_CONNECTED)
@@ -23531,6 +23553,7 @@ void replicationUnsetPrimary(void) {
     sdsfree(server.primary_host);
     server.primary_host = NULL;
     replicationMMUpdateActive();
+    replicationMMFeedRules(mm_rules);
     refreshConfiguredUpstreamsFromPrimary();
     syncUpstreamRuntimeWithConfigured();
     if (server.primary && server.primary == server.current_client) {

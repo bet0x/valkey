@@ -675,8 +675,9 @@ static void mmcFree(void) {
     mmc.valid = 0;
 }
 
-/* Content tracking is on for a multi-master node (active-replica and multi-master). When it starts, the node computes
- * all terms. */
+/* Content tracking is on for a multi-master node (active-replica and multi-master), and for a replica that applies the
+ * frames with the multi-master rules (replicationMMUpdateContentTracking()). When it starts, the node computes all
+ * terms (after a load, when the load ends). */
 void mmContentSetTracking(int on) {
     if (on == server.mm_content_tracking) return;
     server.mm_content_tracking = on;

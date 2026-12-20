@@ -3896,6 +3896,7 @@ void replicationMMOwnReplidConfigChanged(void);
 void replicationMMUpdateActive(void);
 int replicationMMRules(void);
 int replicationFollowsPrimaryFrames(void);
+void replicationMMUpdateContentTracking(void);
 void replicationMMClusterPeersChanged(void);
 sds replicationMMClusterInfo(sds info);
 int replicationPrimaryReplayQueueIsFull(void);

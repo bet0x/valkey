@@ -281,6 +281,12 @@ Other fields (among others):
 - `master_<n>:host=...,port=...,state=...`: one line for each upstream
 - `mvcc_clock`, `mvcc_clock_ahead_frames`
 - `mm_mesh_closed`, `mm_digest`, `mm_divergence_detected`
+- `mm_digest` on a replica: a plain replica with `mm_rules:1` (and a replica of such a replica) keeps the content
+  terms of its primary, so its `mm_digest` is the `mm_digest` of its primary and of the peers of its primary when it
+  has the same data (the same frames and the same GC). Use it to compare a plain replica with its primary. A replica
+  with `mm_rules:0` (a replica of a primary without multi-master), and a replica while it computes its terms after a
+  load, shows no `mm_digest` line: its value cannot be compared. A replica that becomes a primary (`REPLICAOF NO ONE`)
+  sends `MVCCSTATE RULES` with its new rules to its own replicas
 - `mm_origin_<n>:id=...`: one line for each origin. `digest=` is the verdict of the convergence check with the origin
   (`unknown`, `match`, `differ`, `diverged`), `epoch=` the result of the epoch check, `epoch_last=` the last compared
   epoch, `busy=` the busy flag of the origin, `age=` the seconds since the last frame or heartbeat of the origin,
