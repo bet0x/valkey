@@ -2532,3 +2532,35 @@ mm_start_clusters {{1 1} {2 0} {1 1}} {tags {"repl external:skip cluster"}} {
         assert_equal 0 [s -2 mm_divergence_detected]
     }
 }
+
+mm_start_two_clusters 1 1 1 0 {tags {"repl external:skip cluster"}} {
+    test "MM cluster: a peer cluster of one node that does not know its own address gets a slot map and links" {
+        # The node of cluster B never got a CLUSTER MEET, so it does not know its own address.
+        assert_equal {} [lindex [R 2 CLUSTER SLOTS] 0 2 0]
+        set info [R 0 INFO multimaster]
+        assert_match "*state=ok,primaries=1,slots=16384,*" $info
+        set info [R 2 INFO multimaster]
+        assert_match "*state=ok,primaries=1,slots=16384,*" $info
+        R 1 READONLY
+        for {set i 0} {$i < 50} {incr i} {
+            R 0 SET "one:a$i" $i
+            R 2 SET "one:b$i" $i
+        }
+        wait_for_condition 100 100 {
+            [R 2 GET one:a49] eq {49} && [R 0 GET one:b49] eq {49} && [R 1 GET one:b49] eq {49}
+        } else {
+            fail "the writes did not reach the other cluster"
+        }
+        for {set i 0} {$i < 50} {incr i} {
+            assert_equal $i [R 2 GET "one:a$i"]
+            assert_equal $i [R 0 GET "one:b$i"]
+        }
+        wait_for_condition 100 100 {
+            [s 0 mm_status] eq "ok" && [s -2 mm_status] eq "ok"
+        } else {
+            fail "mm_status is not ok: [s 0 mm_status] [s -2 mm_status]"
+        }
+        assert_equal 0 [s 0 mm_divergence_detected]
+        assert_equal 0 [s -2 mm_divergence_detected]
+    }
+}

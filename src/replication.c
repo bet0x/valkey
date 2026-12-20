@@ -15467,6 +15467,10 @@ typedef struct mmPeerCluster {
     connection *conn;
     sds rbuf;
     int auth_sent;
+    int myid_sent;
+    sds conn_host;
+    int conn_port;
+    char answer_id[CLUSTER_NAMELEN + 1];
     int source;
     time_t map_time;
     time_t conn_time;
@@ -16625,6 +16629,7 @@ static void mmPeerClusterCloseConn(mmPeerCluster *pc) {
     }
     sdsclear(pc->rbuf);
     pc->auth_sent = 0;
+    pc->myid_sent = 0;
 }
 
 static void mmPeerClusterFreeNodes(mmPeerNode *nodes, int count) {
@@ -16639,6 +16644,7 @@ static void mmPeerClusterFree(mmPeerCluster *pc) {
     listRelease(pc->moved);
     sdsfree(pc->rbuf);
     sdsfree(pc->seed_host);
+    sdsfree(pc->conn_host);
     sdsfree(pc->error);
     zfree(pc);
 }
@@ -16742,8 +16748,56 @@ static int mmPeerClusterNodeOfId(mmPeerNode *nodes, int count, const char *id) {
 
 static void mmClusterSyncTargets(void);
 
+/* Read the extra fields of a node entry of a CLUSTER SLOTS reply (RESP2: the map is an array of name and value pairs)
+ * and keep the values of "ip" and "hostname". The other fields are skipped. */
+static int mmPeerClusterReadEndpoints(mmResp *r, long long fields, const char **ip, size_t *ip_len, const char **hostname, size_t *hostname_len) {
+    char type;
+    long long num;
+    const char *str;
+    size_t len;
+    for (long long k = 0; k < fields; k++) {
+        const char *before = r->p;
+        if (mmRespRead(r, &type, &num, &str, &len) != C_OK) return C_ERR;
+        if (type != '*' || num % 2) {
+            r->p = before;
+            if (mmRespSkip(r) != C_OK) return C_ERR;
+            continue;
+        }
+        long long items = num;
+        for (long long j = 0; j < items; j += 2) {
+            const char *name, *value;
+            size_t name_len, value_len;
+            if (mmRespRead(r, &type, &num, &name, &name_len) != C_OK) return C_ERR;
+            if (type != '$') return C_ERR;
+            before = r->p;
+            if (mmRespRead(r, &type, &num, &value, &value_len) != C_OK) return C_ERR;
+            if (type == '*') {
+                r->p = before;
+                if (mmRespSkip(r) != C_OK) return C_ERR;
+                continue;
+            }
+            if (type != '$' || value == NULL) continue;
+            if (name_len == 2 && !strncasecmp(name, "ip", 2)) {
+                *ip = value;
+                *ip_len = value_len;
+            } else if (name_len == 8 && !strncasecmp(name, "hostname", 8)) {
+                *hostname = value;
+                *hostname_len = value_len;
+            }
+        }
+    }
+    return C_OK;
+}
+
+static int mmPeerClusterEndpointKnown(const char *host, size_t len) {
+    return host != NULL && len > 0 && !(len == 1 && host[0] == '?');
+}
+
 /* Parse a CLUSTER SLOTS reply: [[<first> <last> [<endpoint> <port> <id> ...] <replica> ...] ...] and use it as the map
- * of the peer cluster. A map with a node of this cluster or of another peer cluster is refused. */
+ * of the peer cluster. A map with a node of this cluster or of another peer cluster is refused. A node without an
+ * endpoint (a node that never got a MEET does not know its own address) gets the "ip" or "hostname" of its extra
+ * fields; if it has none and it is the node that sent the reply (CLUSTER MYID, or its port when that reply is not
+ * known), it gets the address that the map was read from. Other nodes without an endpoint are not used. */
 static void mmPeerClusterApplyMap(mmPeerCluster *pc, const char *buf, size_t buflen) {
     mmResp r = {buf, buf + buflen};
     char type;
@@ -16753,7 +16807,7 @@ static void mmPeerClusterApplyMap(mmPeerCluster *pc, const char *buf, size_t buf
     int16_t *owner = zmalloc(sizeof(int16_t) * CLUSTER_SLOTS);
     for (int i = 0; i < CLUSTER_SLOTS; i++) owner[i] = -1;
     mmPeerNode *nodes = NULL;
-    int count = 0, slots = 0;
+    int count = 0, slots = 0, unknown = 0;
     const char *err = NULL;
     if (mmRespRead(&r, &type, &ranges, &str, &len) != C_OK || type != '*') err = "the reply is not a CLUSTER SLOTS reply";
     for (long long i = 0; err == NULL && i < ranges; i++) {
@@ -16771,12 +16825,29 @@ static void mmPeerClusterApplyMap(mmPeerCluster *pc, const char *buf, size_t buf
             err = "the reply is not a CLUSTER SLOTS reply";
             break;
         }
-        for (long long k = 3; err == NULL && k < fields; k++)
-            if (mmRespSkip(&r) != C_OK) err = "the reply is not a CLUSTER SLOTS reply";
+        const char *meta_ip = NULL, *meta_hostname = NULL;
+        size_t meta_ip_len = 0, meta_hostname_len = 0;
+        if (mmPeerClusterReadEndpoints(&r, fields - 3, &meta_ip, &meta_ip_len, &meta_hostname, &meta_hostname_len) != C_OK)
+            err = "the reply is not a CLUSTER SLOTS reply";
         for (long long k = 3; err == NULL && k < items; k++)
             if (mmRespSkip(&r) != C_OK) err = "the reply is not a CLUSTER SLOTS reply";
         if (err) break;
-        if (host_len == 0 || (host_len == 1 && host[0] == '?')) continue;
+        if (!mmPeerClusterEndpointKnown(host, host_len)) {
+            int answering = pc->answer_id[0] != '\0' ? !memcmp(pc->answer_id, id, CLUSTER_NAMELEN) : port == pc->conn_port;
+            if (mmPeerClusterEndpointKnown(meta_ip, meta_ip_len)) {
+                host = meta_ip;
+                host_len = meta_ip_len;
+            } else if (mmPeerClusterEndpointKnown(meta_hostname, meta_hostname_len)) {
+                host = meta_hostname;
+                host_len = meta_hostname_len;
+            } else if (answering && pc->conn_host != NULL) {
+                host = pc->conn_host;
+                host_len = sdslen(pc->conn_host);
+            } else {
+                unknown++;
+                continue;
+            }
+        }
         if (clusterLookupNode(id, CLUSTER_NAMELEN) != NULL) {
             err = "the node is a node of this cluster";
             break;
@@ -16839,6 +16910,11 @@ static void mmPeerClusterApplyMap(mmPeerCluster *pc, const char *buf, size_t buf
     if (changed)
         serverLog(LL_NOTICE, "Peer cluster %s:%d: slot map with %d primaries and %d of %d slots.", pc->seed_host, pc->seed_port,
                   count, slots, CLUSTER_SLOTS);
+    if (changed && unknown)
+        serverLog(LL_WARNING,
+                  "Peer cluster %s:%d: %d slot ranges have a primary without a known address. Their slots have no owner "
+                  "until the primary knows its address (CLUSTER MEET or cluster-announce-ip).",
+                  pc->seed_host, pc->seed_port, unknown);
     mmClusterSyncTargets();
 }
 
@@ -16862,6 +16938,21 @@ static void mmPeerClusterReadHandler(connection *conn) {
         if (len < 0) {
             mmPeerClusterFail(pc, "the reply is not valid");
             return;
+        }
+        if (pc->myid_sent && !pc->auth_sent) {
+            mmResp idr = {pc->rbuf, pc->rbuf + len};
+            char type;
+            long long num;
+            const char *id;
+            size_t id_len;
+            pc->myid_sent = 0;
+            pc->answer_id[0] = '\0';
+            if (mmRespRead(&idr, &type, &num, &id, &id_len) == C_OK && type == '$' && id_len == CLUSTER_NAMELEN) {
+                memcpy(pc->answer_id, id, CLUSTER_NAMELEN);
+                pc->answer_id[CLUSTER_NAMELEN] = '\0';
+            }
+            sdsrange(pc->rbuf, len, -1);
+            continue;
         }
         if (pc->rbuf[0] == '-') {
             sds line = sdscatfmt(sdsempty(), "%s", pc->auth_sent ? "AUTH: " : "");
@@ -16900,6 +16991,8 @@ static void mmPeerClusterConnected(connection *conn) {
         req = sdscat(req, "\r\n");
         pc->auth_sent = 1;
     }
+    req = sdscat(req, "*2\r\n$7\r\nCLUSTER\r\n$4\r\nMYID\r\n");
+    pc->myid_sent = 1;
     req = sdscat(req, "*2\r\n$7\r\nCLUSTER\r\n$5\r\nSLOTS\r\n");
     ssize_t written = connWrite(conn, req, sdslen(req));
     int ok = written == (ssize_t)sdslen(req);
@@ -16919,6 +17012,10 @@ static void mmPeerClusterStartRefresh(mmPeerCluster *pc) {
         port = pc->nodes[pc->source].port;
     }
     pc->last_attempt = server.unixtime;
+    sdsfree(pc->conn_host);
+    pc->conn_host = sdsnew(host);
+    pc->conn_port = port;
+    pc->answer_id[0] = '\0';
     connection *conn = connCreate(connTypeOfReplication());
     if (conn == NULL) return;
     pc->conn = conn;

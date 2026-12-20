@@ -826,6 +826,11 @@ Checks (`INFO multimaster` on a primary):
 - `mm_cluster_peer0:seed=...,state=ok,primaries=3,slots=16384,links=1,waiting_frames=0,waiting_min=0,map_age=...`:
   `links` is the number of primaries of the peer cluster that own a slot of this node. `waiting_frames` is the number of
   frames of this node that wait for a map of the peer cluster, and `waiting_min` the lowest replay id of them.
+- A primary of a peer cluster without a known address in `CLUSTER SLOTS` (a cluster of one node that never got a
+  `CLUSTER MEET` does not know its own address): the map uses its `ip` or `hostname` field (`cluster-announce-ip`,
+  `cluster-announce-hostname`), else, for the node that sent the map, the address that the map was read from. For
+  another primary without an address the log shows "slot ranges have a primary without a known address" and its slots
+  have no owner. Give each node an address (`CLUSTER MEET` or `cluster-announce-ip`) for this case.
 - `mm_cluster_moved_rejected`, `mm_cluster_moved_frames`: frames for a slot that moved in the peer cluster, sent again
   to the new owner.
 - `mm_cluster_merge`, `mm_cluster_merges`, `mm_cluster_merge_failures`, `mm_cluster_merges_served`: full syncs with merge
