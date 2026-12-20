@@ -693,8 +693,8 @@ void punsubscribeCommand(client *c) {
 /* This function wraps pubsubPublishMessage and also propagates the message to cluster.
  * Used by the commands PUBLISH/SPUBLISH and their respective module APIs.
  * Returns zero without publishing if the message exceeds the supported cluster
- * bus publish size. */
-int pubsubPublishMessageAndPropagateToCluster(robj *channel, robj *message, int sharded) {
+ * bus publish size. With to_peers a multi-master primary also sends the message to its peer clusters. */
+static int pubsubPublishAndPropagate(robj *channel, robj *message, int sharded, int to_peers) {
     if (server.cluster_enabled && !clusterPublishMessageLengthValid(channel, message)) return 0;
 
     /* Under reply blocking a message waits until the writes before it are
@@ -707,8 +707,18 @@ int pubsubPublishMessageAndPropagateToCluster(robj *channel, robj *message, int 
     if (server.cluster_enabled) {
         if (!replyBlockingDeferClusterPublish(channel, message, sharded, hold))
             clusterPropagatePublish(channel, message, sharded);
+        if (to_peers && server.active_replica && server.multi_master) replicationMMClusterPublish(channel, message, sharded);
     }
     return receivers;
+}
+
+int pubsubPublishMessageAndPropagateToCluster(robj *channel, robj *message, int sharded) {
+    return pubsubPublishAndPropagate(channel, message, sharded, 1);
+}
+
+/* Publish a message of a multi-master peer: to the subscribers of this node and of its cluster, not to the peers. */
+int pubsubPublishMessageFromPeers(robj *channel, robj *message, int sharded) {
+    return pubsubPublishAndPropagate(channel, message, sharded, 0);
 }
 
 /* PUBLISH <channel> <message> */

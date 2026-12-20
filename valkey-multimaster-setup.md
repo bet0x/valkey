@@ -362,8 +362,8 @@ Other fields (among others):
   node, and the other frames without a newer part go on as applied frames
 - `mvcc_gc_progress_clock`, `mvcc_gc_busy`, `mvcc_gc_key_clock_scans`: the GC cutoff by progress, 1 while the GC has
   tombstones to remove, and the number of full scans of the key clock table
-- `mm_publish_sent`, `mm_publish_received`, `mm_publish_copies`: the Pub/Sub messages of the clients of this node sent to
-  the mesh, the messages of other nodes published here, and the copies that this node dropped (note 16)
+- `mm_publish_sent`, `mm_publish_received`, `mm_publish_copies`: the Pub/Sub messages of the clients of this node (in
+  cluster mode also of its replicas) sent to the mesh or the peer clusters, the messages of other nodes published here, and the copies that this node dropped (note 16)
 - Flow control (note 21): `mm_flow_control` (the config), `mm_flow_holding` (1 while the client writes wait),
   `mm_flow_lag` (1 while a link of this node lags), `mm_flow_lag_link` (the last link that lagged: `upstream host:port`
   or `replica ip:port`), `mm_flow_holds` (number of holds), `mm_flow_hold_ms` (total time of the holds),
@@ -610,7 +610,12 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
    Pub/Sub message of a cluster node that is down). Each node publishes the messages of one node in the order of that
    node: a message that comes after a newer message of the same node (on a slower link, while the link state changes)
    is dropped. A message is not ordered with the writes of the transaction or script that published it. In cluster mode the
-   cluster bus sends a message to the nodes of its own cluster only. A node of an older version does not get the
+   cluster bus sends a message to the nodes of its own cluster, and the primary of the node that published it (the node
+   itself, or the primary of a replica) sends it as `MMPUBLISH` on one link to each peer cluster: PUBLISH to one node of
+   the peer cluster, SPUBLISH to the owner of the slot of the channel. That node publishes it on its own cluster bus and
+   does not send it on. Thus each node of each cluster gets the message once, also at most once (no queue, no ACK: a
+   message sent while the link to a peer cluster is down, or while the map of the peer cluster is old, is lost). A node
+   of an older version does not get the
    messages (logged once for each link). A command without the WRITE flag that changes a value (PFCOUNT updates the
    cached cardinality of a HyperLogLog) goes only to the plain replicas of the node, as upstream, not to the peers.
 17. Unique values from more than one node (see note 12): two opt-in ways.

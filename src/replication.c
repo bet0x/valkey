@@ -15486,22 +15486,30 @@ static void mmPublishSend(robj **argv, int argc, client *exclude, int relay, int
     sdsfree(frame);
 }
 
-/* A PUBLISH or SPUBLISH of a client of this node (argv: the command, the channel, the message). It goes to the mesh as
- * MMPUBLISH <origin> <boot> <seq> <channel> <message> [SHARDED]: each node of the mesh publishes it once to its
- * subscribers and its plain replicas. Not in cluster mode: there the cluster bus sends a message to all nodes. */
-static void mmPublishOriginate(robj **argv, int argc, int sharded) {
-    if (argc != 3 || server.cluster_enabled) return;
-    robj *m[7];
+/* Fill m (7 entries) with MMPUBLISH <origin> <boot> <seq> <channel> <message> [SHARDED], a new message of this node.
+ * Return the number of arguments. */
+static int mmPublishBuild(robj *channel, robj *message, int sharded, robj **m) {
     int n = 6;
     m[0] = createStringObject("MMPUBLISH", 9);
     m[1] = createStringObject(server.mm_origin_id, CONFIG_RUN_ID_SIZE);
     m[2] = createStringObjectFromLongLong((long long)server.rreplay_boot_seq);
     m[3] = createStringObjectFromLongLong((long long)++server.mm_publish_seq);
-    m[4] = argv[1];
-    m[5] = argv[2];
+    m[4] = channel;
+    m[5] = message;
     incrRefCount(m[4]);
     incrRefCount(m[5]);
     if (sharded) m[n++] = createStringObject("SHARDED", 7);
+    return n;
+}
+
+/* A PUBLISH or SPUBLISH of a client of this node (argv: the command, the channel, the message). It goes to the mesh as
+ * MMPUBLISH <origin> <boot> <seq> <channel> <message> [SHARDED]: each node of the mesh publishes it once to its
+ * subscribers and its plain replicas. Not in cluster mode: there the cluster bus sends a message to all nodes of the
+ * cluster, and replicationMMClusterPublish() sends it to the peer clusters. */
+static void mmPublishOriginate(robj **argv, int argc, int sharded) {
+    if (argc != 3 || server.cluster_enabled) return;
+    robj *m[7];
+    int n = mmPublishBuild(argv[1], argv[2], sharded, m);
     mmPublishSend(m, n, NULL, 0, 1, 1);
     server.mm_publish_sent++;
     for (int j = 0; j < n; j++) decrRefCount(m[j]);
@@ -15512,7 +15520,8 @@ static void mmPublishOriginate(robj **argv, int argc, int sharded) {
  * from the stream). A multi-master node publishes a message of another origin once (mmPublishSeen()), sends it to its
  * own replication stream (not as a proxy of the stream of its primary: a copy that came first on another link must
  * reach the plain replicas too), and to its upstreams if the mesh is not closed, as RREPLAY relays a frame.
- * There is no reply. */
+ * In cluster mode the message comes from a peer cluster: the node publishes it on its cluster bus (its replicas get it
+ * there) and does not send it to other nodes. There is no reply. */
 void mmpublishCommand(client *c) {
     int from_primary = c->flag.primary;
     if (!from_primary && !c->flag.replica && !clientIsRReplayPeerLink(c)) {
@@ -15539,10 +15548,10 @@ void mmpublishCommand(client *c) {
         if (from_primary) c->flag.skip_stream_proxy = 1;
         return;
     }
-    pubsubPublishMessageAndPropagateToCluster(c->argv[4], c->argv[5], sharded);
+    pubsubPublishMessageFromPeers(c->argv[4], c->argv[5], sharded);
     server.mm_publish_received++;
     if (from_primary) c->flag.skip_stream_proxy = 1;
-    if (server.multi_master_no_forward) return;
+    if (server.cluster_enabled || server.multi_master_no_forward) return;
     mmPublishSend(c->argv, c->argc, c, 1, 1, !mmOriginProgressMeshIsClosed());
 }
 
@@ -16699,6 +16708,53 @@ static void mmClusterRouteLocalFrame(robj **argv, int argc, sds frame, unsigned 
     listNode *ln;
     listRewind(server.mm_peer_clusters, &li);
     while ((ln = listNext(&li)) != NULL) mmClusterRouteFrame(listNodeValue(ln), argv, argc, frame, replay_id, 0);
+}
+
+/* The link to a node of a peer cluster for a Pub/Sub message: for SPUBLISH (slot >= 0) the link to the owner of the slot,
+ * else the first link of the peer cluster that is up. NULL if there is no such link. */
+static valkeyUpstreamRuntime *mmClusterPublishLink(mmPeerCluster *pc, int slot) {
+    if (slot >= 0) {
+        if (pc->owner == NULL || pc->owner[slot] < 0) return NULL;
+        valkeyUpstreamRuntime *runtime = pc->nodes[pc->owner[slot]].runtime;
+        if (runtime == NULL || runtime->mm_publish_unsupported || !upstreamRuntimeLinkIsUp(runtime)) return NULL;
+        return runtime;
+    }
+    listIter li;
+    listNode *ln;
+    listRewind(server.upstream_runtime, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        valkeyUpstreamRuntime *runtime = listNodeValue(ln);
+        if (runtime->mm_cluster != pc || runtime->mm_publish_unsupported || runtime->mm_unlink_sent || !upstreamRuntimeLinkIsUp(runtime))
+            continue;
+        return runtime;
+    }
+    return NULL;
+}
+
+/* A Pub/Sub message that this node, or a replica of this node, publishes on the cluster bus goes to each peer cluster as
+ * MMPUBLISH on one link: PUBLISH to one node of the peer cluster, SPUBLISH to the owner of the slot of the channel.
+ * The receiver publishes it on its own cluster bus and does not send it to other nodes. Thus each cluster has one sender
+ * and each node gets the message once. No queue and no ACK: a link that is down does not get the message (at most once). */
+void replicationMMClusterPublish(robj *channel, robj *message, int sharded) {
+    if (!mmClusterActive() || server.mm_peer_clusters == NULL || listLength(server.mm_peer_clusters) == 0) return;
+    int slot = sharded ? (int)keyHashSlot(objectGetVal(channel), (int)sdslen(objectGetVal(channel))) : -1;
+    robj *m[7];
+    int n = mmPublishBuild(channel, message, sharded, m);
+    sds frame = NULL;
+    listIter li;
+    listNode *ln;
+    listRewind(server.mm_peer_clusters, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        valkeyUpstreamRuntime *runtime = mmClusterPublishLink(listNodeValue(ln), slot);
+        if (runtime == NULL) continue;
+        if (frame == NULL) frame = encodeRespCommandFromArgv(m, n);
+        runtime->link_client->flag.primary_force_reply = 1;
+        addReplyProto(runtime->link_client, frame, sdslen(frame));
+        runtime->link_client->flag.primary_force_reply = 0;
+    }
+    if (frame) server.mm_publish_sent++;
+    sdsfree(frame);
+    for (int j = 0; j < n; j++) decrRefCount(m[j]);
 }
 
 /* Route the waiting frames of a peer cluster again with its current map. */

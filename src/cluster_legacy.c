@@ -4047,19 +4047,22 @@ static clusterNode *getNodeFromLinkAndMsg(clusterLink *link, clusterMsg *hdr) {
     return sender;
 }
 
-static void clusterProcessPublishPacket(clusterMsgDataPublish *publish_data, uint16_t type) {
+/* A multi-master primary also sends a message of one of its replicas to its peer clusters. */
+static void clusterProcessPublishPacket(clusterMsgDataPublish *publish_data, uint16_t type, clusterNode *sender) {
     robj *channel, *message;
     uint32_t channel_len, message_len;
+    int to_peers = server.active_replica && server.multi_master && sender && nodeIsReplica(sender) && sender->replicaof == myself;
 
     /* Don't bother creating useless objects if there are no
      * Pub/Sub subscribers. */
-    if ((type == CLUSTERMSG_TYPE_PUBLISH && serverPubsubSubscriptionCount() > 0) ||
+    if (to_peers || (type == CLUSTERMSG_TYPE_PUBLISH && serverPubsubSubscriptionCount() > 0) ||
         (type == CLUSTERMSG_TYPE_PUBLISHSHARD && serverPubsubShardSubscriptionCount() > 0)) {
         channel_len = ntohl(publish_data->channel_len);
         message_len = ntohl(publish_data->message_len);
         channel = createStringObject((char *)publish_data->bulk_data, channel_len);
         message = createStringObject((char *)publish_data->bulk_data + channel_len, message_len);
         pubsubPublishMessage(channel, message, type == CLUSTERMSG_TYPE_PUBLISHSHARD);
+        if (to_peers) replicationMMClusterPublish(channel, message, type == CLUSTERMSG_TYPE_PUBLISHSHARD);
         decrRefCount(channel);
         decrRefCount(message);
     }
@@ -4083,7 +4086,7 @@ static void clusterProcessLightPacket(clusterNode *sender, clusterLink *link, ui
     clusterMsgLight *hdr = (clusterMsgLight *)link->rcvbuf;
     serverLog(LL_DEBUG, "Processing light packet of type: %s", clusterGetMessageTypeString(type));
     if (type == CLUSTERMSG_TYPE_PUBLISH || type == CLUSTERMSG_TYPE_PUBLISHSHARD) {
-        clusterProcessPublishPacket(&hdr->data.publish.msg, type);
+        clusterProcessPublishPacket(&hdr->data.publish.msg, type, sender);
     } else if (type == CLUSTERMSG_TYPE_MODULE) {
         clusterProcessModulePacket(&hdr->data.module.msg, sender);
     } else {
@@ -4957,7 +4960,7 @@ int clusterProcessPacket(clusterLink *link) {
         }
     } else if (type == CLUSTERMSG_TYPE_PUBLISH || type == CLUSTERMSG_TYPE_PUBLISHSHARD) {
         if (!sender) return 1; /* We don't know that node. */
-        clusterProcessPublishPacket(&msg->data.publish.msg, type);
+        clusterProcessPublishPacket(&msg->data.publish.msg, type, sender);
     } else if (type == CLUSTERMSG_TYPE_FAILOVER_AUTH_REQUEST) {
         if (!sender) return 1; /* We don't know that node. */
         clusterSendFailoverAuthIfNeeded(sender, msg);
