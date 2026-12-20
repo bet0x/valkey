@@ -85,6 +85,23 @@ start_server {overrides {save {}}} {
         assert_equal 1 [mmi_link $nodeA $nodeB_port active]
         assert_equal 0 [mmi_link $nodeA $nodeC_port active]
     }
+
+    test {MM INFO: offset_unit gives the unit of the offset of each link (bytes on the stream link, clock on the peer links)} {
+        for {set i 0} {$i < 50} {incr i} {$nodeA set "off:$i" v}
+        set role [$nodeA role]
+        assert_equal bytes [mmi_link $nodeA $nodeB_port offset_unit]
+        assert_equal clock [mmi_link $nodeA $nodeC_port offset_unit]
+        # The offset of the stream link is the byte offset of the stream, also just after own frames went to the peer.
+        foreach entry $role {
+            if {[lindex $entry 2] == $nodeB_port} {assert_lessthan [lindex $entry 4] 1000000000000}
+        }
+        wait_for_condition 50 100 {
+            [mmi_link $nodeA $nodeB_port offset] == [status $nodeA slave_repl_offset]
+        } else {
+            fail "the offset of the stream link is not the byte offset: [mmi_link $nodeA $nodeB_port offset] [status $nodeA slave_repl_offset]"
+        }
+        assert_morethan [mmi_link $nodeA $nodeC_port offset] 1000000000000
+    }
 }
 }
 }

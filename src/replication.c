@@ -24692,7 +24692,7 @@ void roleCommand(client *c) {
                         default: state = "unknown"; break;
                         }
                     }
-                    if (runtime && runtime->reploff >= 0) {
+                    if (runtime && runtime->reploff >= 0 && !upstreamRuntimeIsCurrentPrimary(runtime)) {
                         upstream_offset = runtime->reploff;
                     } else if (server.primary) {
                         upstream_offset = server.primary->repl_data->reploff;

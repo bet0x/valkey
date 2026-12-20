@@ -286,6 +286,10 @@ Other fields (among others):
   the peer link: the frames that the upstream sends on its forward link to this node. Fields:
   - `active`: 1 on the line of the primary of the replication stream (also while that link is down: see `state`), 0
     on the other lines. Before this version it was 1 on each connected link; `state=up` gives that.
+  - `offset` and `offset_unit`: `offset_unit=bytes` on the line of the primary of the stream, where `offset` is the
+    byte offset of the replication stream (as `slave_repl_offset`); `offset_unit=clock` on the other lines, where
+    `offset` is a replay ID of this node (a clock in microseconds: the last frame that the upstream sent an ACK for, or
+    the last frame sent). `-1`: not known. Compare or graph only offsets with the same unit.
   - `replay_tx_frames`: frames that this node sent on its forward link to the upstream.
   - `replay_rx_frames`: frames that this node received from the upstream and processed: on the stream link and on the
     peer link, each `RREPLAY` frame (with a payload or a reference frame `MMREF`) and each `MMOP`, `LISTOP` and
@@ -376,6 +380,13 @@ valkey-cli -p 6379 ROLE
 valkey-cli -p 6380 ROLE
 valkey-cli -p 6383 ROLE
 ```
+
+`ROLE` of an active replica with more than one upstream is an array with one entry for each upstream:
+`active-replica <host> <port> <state> <offset>` (one upstream: one flat entry). The state and the offset are known only
+for a connected link (else `none` and `-1`). The offset has the units of `offset=` of the `master_<n>` lines: bytes
+for the primary of the stream (`master_host`/`master_port` of `INFO replication`), a replay ID (clock in microseconds)
+for the other upstreams. The shape of the reply does not change, because clients parse it; use `offset_unit=` of
+`INFO multimaster` to know the unit.
 
 Cross-write validation:
 
