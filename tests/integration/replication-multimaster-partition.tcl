@@ -165,6 +165,16 @@ start_server [list overrides $mm_part_overrides] {
         wait_for_digest_match [list $nodeA $nodeB]
     }
 
+    # A test that gives a node a clock 5 s after the wall time leaves both clocks ahead until the wall time comes to them.
+    # A TTL of 300 ms then ends before the clock of the write that gives it. Wait until the clocks are at the wall time.
+    proc mm_part_clocks_now {nodeA nodeB} {
+        wait_for_condition 100 100 {
+            [status $nodeA mvcc_clock_ahead_us] < 1000 && [status $nodeB mvcc_clock_ahead_us] < 1000
+        } else {
+            fail "the clocks stay ahead of the wall time"
+        }
+    }
+
     test {MM partition: an old DEL of a hash whose TTL ended during the partition expires the key first} {
         $nodeA hset mm:ptl:del f a
         wait_for_digest_match [list $nodeA $nodeB]
@@ -226,6 +236,7 @@ start_server [list overrides $mm_part_overrides] {
     # the TTL (a delete at its clock) removes the element. The old RESTORE comes to B after the TTL ended: B expires the
     # key and sends MMEXPIRED; A applies it as its own expire and sends no MMEXPIRED. So B must not add the element again.
     test {MM partition: an old full write whose TTL ended after a newer element write of the peer does not keep the element} {
+        mm_part_clocks_now $nodeA $nodeB
         set srcB [dict get [lindex $net 1] src]
         foreach {k fill add} {
             mm:ptl:rh {hset mm:ptl:src r 1} {hset mm:ptl:rh g 2}
@@ -277,6 +288,46 @@ start_server [list overrides $mm_part_overrides] {
         assert_equal -1 [$nodeB pttl $k]
         $nodeB del $k mm:ptl:ahead
         wait_for_digest_match [list $nodeA $nodeB]
+    }
+
+    # Only the data of A to B stops. A RESTORE of A gives the key a TTL of 300 ms, then a PEXPIRE (or PERSIST) of B
+    # replaces that TTL before it ends, and A gets it. In clock order the key keeps the value of the RESTORE with the TTL
+    # of B. The old RESTORE comes to B after the 300 ms: B runs it at its clock (the key gets the 300 ms TTL) and then
+    # gives the key the TTL of the newer TTL write. The 300 ms TTL must not expire the key before that.
+    test {MM partition: an old full write whose TTL ended after a newer TTL write of the peer keeps the key with the newer TTL} {
+        mm_part_clocks_now $nodeA $nodeB
+        set srcB [dict get [lindex $net 1] src]
+        foreach {k fill ttlw} {
+            mm:ptl:ts {set mm:ptl:src r} {pexpire mm:ptl:ts 100000}
+            mm:ptl:th {hset mm:ptl:src r 1} {pexpire mm:ptl:th 100000}
+            mm:ptl:tp {set mm:ptl:src r} {persist mm:ptl:tp}
+        } {
+            $nodeA {*}[lreplace $fill 1 2 $k old]
+            $nodeA pexpire $k 200000
+            $nodeA {*}$fill
+            set payload [$nodeA dump mm:ptl:src]
+            $nodeA del mm:ptl:src
+            wait_for_digest_match [list $nodeA $nodeB]
+            mm_net_control [lindex $net 0] "cut $srcB drop"
+            $nodeA restore $k [expr {[clock milliseconds] + 300}] $payload replace absttl
+            after 5
+            $nodeB {*}$ttlw
+            set want [expr {[lindex $ttlw 0] eq {persist} ? -1 : [$nodeB pexpiretime $k]}]
+            wait_for_condition 100 10 {
+                [$nodeA pexpiretime $k] == $want
+            } else {
+                fail "$k: A did not get the TTL write of B"
+            }
+            after 500
+            mm_net_heal $net
+            wait_for_digest_match [list $nodeA $nodeB]
+            foreach n [list $nodeA $nodeB] {
+                assert_equal $payload [$n dump $k]
+                assert_equal $want [$n pexpiretime $k]
+            }
+            $nodeB del $k
+            wait_for_digest_match [list $nodeA $nodeB]
+        }
     }
 
     mm_net_stop $net
