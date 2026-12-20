@@ -1,0 +1,31 @@
+{
+    "FORGET": {
+        "summary": "Removes an origin that is not a node of the multi-master mesh any more, on all nodes of the mesh.",
+        "complexity": "O(N) where N is the number of origins and link-state records.",
+        "group": "server",
+        "since": "255.255.255",
+        "arity": 3,
+        "container": "MULTIMASTER",
+        "function": "multimasterCommand",
+        "command_flags": [
+            "NO_ASYNC_LOADING",
+            "ADMIN",
+            "NOSCRIPT",
+            "STALE"
+        ],
+        "acl_categories": [
+            "ADMIN",
+            "DANGEROUS",
+            "SLOW"
+        ],
+        "arguments": [
+            {
+                "name": "origin-id",
+                "type": "string"
+            }
+        ],
+        "reply_schema": {
+            "const": "OK"
+        }
+    }
+}

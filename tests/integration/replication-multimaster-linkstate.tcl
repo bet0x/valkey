@@ -400,3 +400,199 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 }
 }
 }
+
+proc mm_origin_field {n id field} {
+    foreach line [split [$n info multimaster] "\r\n"] {
+        if {![regexp "^mm_origin_\[0-9\]+:(id=$id,.*)" $line -> fields]} continue
+        foreach kv [split $fields ,] {
+            lassign [split $kv =] k v
+            if {$k eq $field} {return $v}
+        }
+    }
+    return {}
+}
+
+proc mm_new_origin_id {} {
+    set id {}
+    for {set i 0} {$i < 40} {incr i} {append id [format %x [expr {int(rand() * 16)}]]}
+    return $id
+}
+
+proc mm_old_origin_gone {nodes old restart} {
+    foreach n $nodes {
+        if {[mm_origin_listed $n $old] || [status $n mm_cover_safe_clock] <= $restart} {return 0}
+    }
+    return 1
+}
+
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 mvcc-tombstone-max-age 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 mvcc-tombstone-max-age 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 mvcc-tombstone-max-age 0}} {
+    set nodeA [srv -2 client]
+    set nodeB [srv -1 client]
+    set nodeC [srv 0 client]
+    set nodes [list $nodeA $nodeB $nodeC]
+    set addrs [list [srv -2 host] [srv -2 port] [srv -1 host] [srv -1 port] [srv 0 host] [srv 0 port]]
+    foreach {i j} {0 1 0 2 1 0 1 2 2 0 2 1} {
+        [lindex $nodes $i] replicaof add [lindex $addrs [expr {2 * $j}]] [lindex $addrs [expr {2 * $j + 1}]]
+    }
+
+    test {MM retire: a node that restarts with its RDB and a new origin ID retires the old one, so the mesh is closed again} {
+        wait_for_condition 100 100 {
+            [mm_lsdb_stable_on $nodes 3] && [mm_cover_safe_on $nodes] && [status $nodeA mm_mesh_closed] == 1
+        } else {
+            fail "the mesh is not stable"
+        }
+        for {set i 0} {$i < 100} {incr i} {$nodeC set retire:rdb:$i v$i}
+        mm_wait_keys $nodes retire:rdb:* 100
+        set old [status $nodeC mm_origin_id]
+        set new [mm_new_origin_id]
+        set fp [open [srv 0 config_file] a]
+        puts $fp "multi-master-origin-id $new"
+        close $fp
+        set restart [clock microseconds]
+        restart_server 0 true false 1 save
+        set nodeC [srv 0 client]
+        set nodes [list $nodeA $nodeB $nodeC]
+        assert_equal $new [status $nodeC mm_origin_id]
+        assert_equal 100 [llength [$nodeC keys retire:rdb:*]]
+        verify_log_message 0 "*New origin ID with the data of the old origin ID $old*" 0
+        wait_for_condition 200 100 {
+            [mm_lsdb_stable_on $nodes 3] && [mm_old_origin_gone $nodes $old $restart] &&
+            [status $nodeA mm_mesh_closed] == 1 && [status $nodeB mm_mesh_closed] == 1 && [status $nodeC mm_mesh_closed] == 1
+        } else {
+            fail "the old origin ID was not retired: [lmap n $nodes {list [mm_origin_listed $n $old] [status $n mm_mesh_closed] [status $n mm_cover_safe_clock] [status $n mm_lsdb_retired]}]"
+        }
+        foreach n $nodes {assert_equal 1 [status $n mm_lsdb_retired]}
+        assert_equal 0 [status $nodeC mm_cover_unsynced]
+        set counts [lmap n $nodes {status $n mvcc_key_clock_entries}]
+        $nodeB set retire:rdb:gc v
+        $nodeB del retire:rdb:gc
+        wait_for_condition 100 100 {
+            [lmap n $nodes {status $n mvcc_key_clock_entries}] eq $counts
+        } else {
+            fail "the tombstone was not removed: $counts [lmap n $nodes {status $n mvcc_key_clock_entries}]"
+        }
+    }
+
+    test {MM retire: MULTIMASTER FORGET removes the old origin ID of a node that lost its dir, on all nodes} {
+        set old [status $nodeB mm_origin_id]
+        set dir [lindex [$nodeB config get dir] 1]
+        catch {exec kill -9 [srv -1 pid]}
+        foreach f {mm-node.local repl-masters.local mm-mesh.local} {file delete -force [file join $dir $f]}
+        restart_server -1 true false
+        set nodeB [srv -1 client]
+        set nodes [list $nodeA $nodeB $nodeC]
+        assert_not_equal $old [status $nodeB mm_origin_id]
+        $nodeB replicaof add [lindex $addrs 0] [lindex $addrs 1]
+        $nodeB replicaof add [lindex $addrs 4] [lindex $addrs 5]
+        set restart [clock microseconds]
+        wait_for_condition 200 100 {
+            [status $nodeB master_link_status] eq {up} && [llength [$nodeB keys retire:rdb:*]] == 100
+        } else {
+            fail "B did not join again: [lmap n $nodes {list [status $n mm_lsdb_stable] [status $n mm_lsdb_members]}] [llength [$nodeB keys retire:rdb:*]]"
+        }
+        after 1500
+        assert {[mm_origin_listed $nodeA $old] && [mm_origin_listed $nodeC $old]}
+        assert_equal 0 [status $nodeA mm_mesh_closed]
+        assert_error {*origin ID of this node*} {$nodeA multimaster forget [status $nodeA mm_origin_id]}
+        assert_error {*is live*} {$nodeA multimaster forget [status $nodeC mm_origin_id]}
+        assert_error {*is live*} {$nodeA multimaster forget [status $nodeB mm_origin_id]}
+        assert_error {*Invalid origin ID*} {$nodeA multimaster forget xyz}
+        assert_error {*Unknown origin*} {$nodeA multimaster forget 0123456789abcdef0123456789abcdef01234567}
+        wait_for_condition 200 100 {
+            ![catch {$nodeA multimaster forget $old}]
+        } else {
+            fail "MULTIMASTER FORGET of the old origin ID was refused: [catch {$nodeA multimaster forget $old} e] $e"
+        }
+        wait_for_condition 100 100 {
+            [mm_old_origin_gone $nodes $old $restart] && [status $nodeA mm_mesh_closed] == 1 &&
+            [status $nodeB mm_mesh_closed] == 1 && [status $nodeC mm_mesh_closed] == 1
+        } else {
+            fail "the old origin ID is still known: [lmap n $nodes {list [mm_origin_listed $n $old] [status $n mm_mesh_closed] [status $n mm_cover_safe_clock]}]"
+        }
+        verify_log_message -2 "*origin $old is forgotten*" 0
+    }
+}
+}
+}
+
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 mvcc-tombstone-max-age 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 mvcc-tombstone-max-age 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 mvcc-tombstone-max-age 0}} {
+    set nodeA [srv -2 client]
+    set nodeB [srv -1 client]
+    set nodeC [srv 0 client]
+    set nodes [list $nodeA $nodeB $nodeC]
+    set addrs [list [srv -2 host] [srv -2 port] [srv -1 host] [srv -1 port] [srv 0 host] [srv 0 port]]
+    foreach {i j} {0 1 1 0 1 2 2 1} {
+        [lindex $nodes $i] replicaof add [lindex $addrs [expr {2 * $j}]] [lindex $addrs [expr {2 * $j + 1}]]
+    }
+
+    test {MM retire: in a line A-B-C, B and C retire the old origin ID of A after a restart with its RDB and a new origin ID} {
+        wait_for_condition 100 100 {
+            [mm_lsdb_stable_on $nodes 3] && [mm_cover_safe_on $nodes]
+        } else {
+            fail "the line is not stable"
+        }
+        for {set i 0} {$i < 100} {incr i} {$nodeA set retire:line:$i v$i}
+        mm_wait_keys $nodes retire:line:* 100
+        set old [status $nodeA mm_origin_id]
+        set fp [open [srv -2 config_file] a]
+        puts $fp "multi-master-origin-id [mm_new_origin_id]"
+        close $fp
+        set restart [clock microseconds]
+        restart_server -2 true false 1 save
+        set nodeA [srv -2 client]
+        set nodes [list $nodeA $nodeB $nodeC]
+        wait_for_condition 200 100 {
+            [mm_lsdb_stable_on $nodes 3] && ![mm_origin_listed $nodeB $old] && ![mm_origin_listed $nodeC $old]
+        } else {
+            fail "the old origin ID of A was not retired (restart $restart): [lmap n $nodes {list [mm_origin_listed $n $old] [status $n mm_lsdb_stable] [status $n mm_lsdb_records] [status $n mm_lsdb_retired] [status $n mm_cover_unsynced] [status $n mm_cover_safe_clock] [status $n mm_cover_min]}]\n[$nodeC info multimaster]"
+        }
+        foreach n $nodes {assert_equal 1 [status $n mm_lsdb_retired]}
+    }
+}
+}
+}
+
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no mvcc-tombstone-max-age 0}} {
+    test {MM retire: a node that gets the old origin ID only by relay keeps it until its cover reaches the clock of the retired record} {
+        set old 1111111111111111111111111111111111111111
+        set relay 2222222222222222222222222222222222222222
+        set self [status r mm_origin_id]
+        set peer [valkey_client]
+        $peer select 9
+        $peer replconf capa rreplay-peer
+        $peer replconf uuid $relay
+        set ts [clock microseconds]
+        for {set i 1} {$i <= 5} {incr i} {
+            $peer rreplay $old 9 $i [expr {$ts + $i}] SET retire:relay:$i v$i
+        }
+        set last [expr {$ts + 5}]
+        assert {[mm_origin_listed r $old]}
+        assert_equal 0 [mm_origin_field r $old direct]
+        assert_match {MMLINKS *} [$peer replconf mm-links [format "0000000000000000:%s.1.0.%sf.0|%s.5.%llx.-.ffffffffffffffff" $relay $self $old $last]]
+        assert_equal 1 [status r mm_lsdb_retired]
+        after 2500
+        assert {[mm_origin_listed r $old]}
+        assert_equal 1 [mm_origin_field r $old retiring]
+        assert_equal OK [$peer replconf mm-cover "-|$old:0:[expr {$last - 1}]"]
+        after 2500
+        assert {[mm_origin_listed r $old]}
+        assert_equal OK [$peer replconf mm-cover "-|$old:0:$last"]
+        wait_for_condition 50 100 {
+            ![mm_origin_listed r $old]
+        } else {
+            fail "the old origin ID stays after the cover reached the clock of the retired record"
+        }
+        $peer rreplay $old 9 6 [expr {$ts + 6}] SET retire:relay:6 v6
+        assert_equal v6 [r get retire:relay:6]
+        wait_for_condition 50 100 {
+            ![mm_origin_listed r $old]
+        } else {
+            fail "a late frame of the retired origin made its progress again"
+        }
+        $peer close
+    }
+}

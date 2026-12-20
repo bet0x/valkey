@@ -1929,6 +1929,7 @@ typedef struct rdbSaveInfo {
     char mm_origin_id[CONFIG_RUN_ID_SIZE + 1];     /* mm-origin-id AUX value, or an empty string. */
     int mm_rules;                                  /* mm-rules AUX value: the node applied the frames with the multi-master rules. */
     unsigned long long rreplay_seq;                /* mm-replay-seq AUX value. */
+    uint64_t mm_frame_clock;                       /* mm-frame-clock AUX value: the highest clock of an own frame. */
     char mm_own_replid[CONFIG_RUN_ID_SIZE + 1];    /* mm-own-replid AUX value: the replication ID, if it was this node's own ID (MM). */
     char mm_shutdown_save[CONFIG_RUN_ID_SIZE + 1]; /* mm-shutdown-save AUX value: the origin ID, if the file is the last save before a shutdown (MM). */
     sds mm_applied_aux;                            /* mm-applied AUX value: "<origin>:<replay-id>,...". */
@@ -2569,6 +2570,7 @@ struct valkeyServer {
     unsigned long long mm_publish_copies;                        /* Copies and old Pub/Sub messages of other nodes, dropped. */
     unsigned long long rreplay_seq;                              /* Local replay sequence generator used for outbound RREPLAY. */
     unsigned long long rreplay_boot_seq;                         /* First replay id of this process. A frame of this origin with a lower id is from before the restart. */
+    uint64_t mm_frame_clock;                                     /* Highest clock of a frame of this node (AUX mm-frame-clock). */
     char mm_origin_id[CONFIG_RUN_ID_SIZE + 1];                   /* Origin ID in RREPLAY frames. It stays the same after a restart (RDB or config). */
     char *mm_origin_id_config;                                   /* multi-master-origin-id config, or NULL. */
     long long rreplay_pending_max_entries;                       /* Per-upstream pending replay frame queue cap. */

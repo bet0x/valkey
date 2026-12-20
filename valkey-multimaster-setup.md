@@ -283,7 +283,9 @@ Other fields (among others):
 - `mm_mesh_closed`, `mm_digest`, `mm_divergence_detected`
 - `mm_origin_<n>:id=...`: one line for each origin. `digest=` is the verdict of the convergence check with the origin
   (`unknown`, `match`, `differ`, `diverged`), `epoch=` the result of the epoch check, `epoch_last=` the last compared
-  epoch, `busy=` the busy flag of the origin
+  epoch, `busy=` the busy flag of the origin, `age=` the seconds since the last frame or heartbeat of the origin,
+  `retiring=1` a retired origin ID whose progress waits until this node has all its frames (see "Old origin IDs" in
+  section 8)
 - Epoch check: `mm_epoch_last` and `mm_epoch_digest` (the newest closed epoch of this node and its digest),
   `mm_epoch_closed`, `mm_epoch_invalid` (epochs that a load, a merge, a flush or a late frame made not valid),
   `mm_epoch_skipped`, `mm_epoch_tracked`, `mm_epoch_keys` (keys that the open epochs keep from before a write after
@@ -333,8 +335,8 @@ Other fields (among others):
   time of one rewind of a key at `multi-master-ops-key-max-entries` (100 to 250 ms at 100000 entries). No newer input
   of a link applies before them; a client command applies the pending frames of its keys first (a command that can use
   any key, such as MULTI/EXEC, a script, SCAN or DEBUG, applies all of them), and the GC and the epoch digest wait
-- `mm_lsdb_retired`: records of old origin IDs that the nodes retired after
-  a start without data; `mm_cover_unsynced`: 1 after a start without data until the first full sync is done (the node
+- `mm_lsdb_retired`: records of old origin IDs that the nodes retired (a start without data, a new
+  `multi-master-origin-id`, or `MULTIMASTER FORGET`); `mm_cover_unsynced`: 1 after a start without data until the first full sync is done (the node
   claims no cover in this time)
 - `mm_ops_batches`, `mm_ops_batched`: input batches with late string frames, and the late frames that waited for the
   end of their batch (one rewind for each key); `mm_ops_scanned`: newer entries that late range writes and APPEND
@@ -383,10 +385,43 @@ valkey-cli -p 6379 REPLICAOF REMOVE 127.0.0.1 6380
 valkey-cli -p 6379 REPLICAOF NO ONE
 valkey-cli -p 6379 MULTIMASTER ADD 127.0.0.1 6380
 valkey-cli -p 6379 MULTIMASTER REMOVE 127.0.0.1 6383
+valkey-cli -p 6379 MULTIMASTER FORGET <old-origin-id>
 valkey-cli -p 6379 INFO multimaster | grep mm_auto_mesh
 valkey-cli -p 6379 CONFIG SET multi-master-no-forward yes
 valkey-cli -p 6379 CONFIG SET multi-master-no-forward no
 ```
+
+### Old origin IDs
+
+A node that starts with a new origin ID leaves its old ID on its peers until the old ID is retired. While the old ID
+stays, `INFO multimaster` on the peers shows:
+
+- an `mm_origin_<n>` line with the old ID, `direct=1` or `0`, and an `age=` that grows (no frame and no heartbeat);
+- `mm_mesh_closed:0` and `mm_cover_safe_clock:0`: the GC by progress stops, and tombstones go only by
+  `mvcc-tombstone-max-age` (also the age after which the old ID goes by itself);
+- `mm_lsdb_stable:0` if the old record of the ID still names its links.
+
+The node retires its old ID by itself when it knows it (the file `mm-node.local` in its dir keeps the ID):
+
+- A restart with its RDB and a new `multi-master-origin-id`: the retired record carries the highest clock of the frames
+  of the old ID (AUX `mm-frame-clock` of the RDB). Each peer removes the old ID when its cover of it reaches that clock,
+  so the frames of the old ID that a relay (a line or a ring) still holds arrive first. Until then the line of the
+  old ID shows `retiring=1`. The clock is exact after a shutdown that saves; after a crash, frames of the old ID from
+  after the last save are not in it.
+- A start without its data (no RDB) and with `mm-node.local`: the peers remove the old ID at once.
+
+A node that starts without its dir (no `mm-node.local`) can not know its old ID. Then remove it with
+`MULTIMASTER FORGET <old-origin-id>` on one node: the retired record goes to all nodes with the link state, and each
+node removes the old ID at once. The command also ends the wait of `retiring=1` (for example if frames of the old ID
+were lost in a crash). It is refused:
+
+- for the origin ID of this node;
+- for a live origin: the link-state record of a node names it (a link to it is up), an upstream link of this node to it
+  is up, or it sent a frame or a heartbeat in the last 10 seconds;
+- for an origin that this node does not know (`Unknown origin`).
+
+If the old ID runs again (a copy of the dir), its next link-state record replaces the retired one. `MULTIMASTER` is not
+allowed in cluster mode: there each node removes the old ID at once (no relay).
 
 ## 9) Notes
 

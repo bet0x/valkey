@@ -113,6 +113,8 @@ int RDBGeneratedByReplication = 0;
 static int mm_node_fd = -1;
 static char mm_node_origin[CONFIG_RUN_ID_SIZE + 1];
 static char mm_retired_origin[CONFIG_RUN_ID_SIZE + 1];
+static uint64_t mm_retired_clock = 0;
+static char mm_rdb_origin[CONFIG_RUN_ID_SIZE + 1];
 static int mm_cover_unsynced = 0;
 
 /* Return 1 if the RDB has the multi-master state of another node: its origin ID is not the one of mm-node.local (a copy
@@ -2373,6 +2375,8 @@ void replicationMMNodeSave(void) {
  * else both nodes have one origin ID and each drops the frames of the other. */
 void replicationApplyRdbOrigin(const rdbSaveInfo *rsi) {
     if (rsi == NULL) return;
+    memcpy(mm_rdb_origin, rsi->mm_origin_id, sizeof(mm_rdb_origin));
+    if (rsi->mm_frame_clock > server.mm_frame_clock) server.mm_frame_clock = rsi->mm_frame_clock;
     if (server.mm_origin_id_config != NULL) {
         memcpy(server.mm_origin_id, server.mm_origin_id_config, sizeof(server.mm_origin_id));
     } else if (rsi->mm_origin_id[0] != '\0') {
@@ -2392,11 +2396,31 @@ void replicationApplyRdbOrigin(const rdbSaveInfo *rsi) {
     if (rsi->rreplay_seq > server.rreplay_seq) server.rreplay_seq = rsi->rreplay_seq;
 }
 
+/* The origin ID of mm-node.local (the ID of this node before this start) is not the origin ID of this process: a start
+ * without the data of this node (no RDB, no config), or a new multi-master-origin-id. The old ID never sends a frame
+ * again: mmLinkStateRetire() retires it in the link state of the mesh. If the loaded RDB has the old ID, the retired
+ * record carries the highest clock of its frames (AUX mm-frame-clock): a peer keeps the progress of the old ID until
+ * its cover of the old ID reaches that clock, so the frames of the old ID that a relay still holds arrive first
+ * (mmOriginProgressCron()). Without the data the clock is not known: the peers retire the old ID at once, and this node
+ * claims no cover before its first full sync. */
+static void mmOriginRetireOld(void) {
+    if (mm_node_origin[0] == '\0' || !strcasecmp(mm_node_origin, server.mm_origin_id)) return;
+    memcpy(mm_retired_origin, mm_node_origin, sizeof(mm_retired_origin));
+    if (mm_rdb_origin[0] != '\0' && !strcasecmp(mm_rdb_origin, mm_node_origin)) {
+        mm_retired_clock = server.mm_frame_clock;
+        serverLog(LL_NOTICE, "New origin ID with the data of the old origin ID %s (%s): the peers retire it when they have its frames up to clock %llu.",
+                  mm_retired_origin, MM_NODE_FILENAME, (unsigned long long)mm_retired_clock);
+        return;
+    }
+    mm_cover_unsynced = 1;
+    serverLog(LL_NOTICE, "The data of this node does not have its origin ID %s (%s): the peers retire it. The node claims no cover before its first full sync.",
+              mm_retired_origin, MM_NODE_FILENAME);
+}
+
 /* Set the origin ID and the first replay id of this process, after the data is loaded.
  * The config has priority over the RDB. The replay ids start at the current time in microseconds (or after the
  * last replay id of the RDB), so a new frame never has the replay id of a frame from before the restart.
- * A start without the data of this node (no RDB, no config) gives a new origin ID. The old ID of mm-node.local then
- * never sends a frame again: mmLinkStateRetire() retires it in the link state of the mesh. */
+ * A new origin ID retires the old ID of mm-node.local (mmOriginRetireOld()). */
 void replicationInitOrigin(void) {
     if (server.mm_origin_id_config != NULL) memcpy(server.mm_origin_id, server.mm_origin_id_config, sizeof(server.mm_origin_id));
     unsigned long long now = (unsigned long long)ustime();
@@ -2404,13 +2428,8 @@ void replicationInitOrigin(void) {
     server.rreplay_boot_seq = server.rreplay_seq + 1;
     mmCoverEnsureToken();
     mm_retired_origin[0] = '\0';
-    if (server.active_replica && server.multi_master && server.mm_origin_id_config == NULL && mm_node_origin[0] != '\0' &&
-        strcasecmp(mm_node_origin, server.mm_origin_id)) {
-        memcpy(mm_retired_origin, mm_node_origin, sizeof(mm_retired_origin));
-        mm_cover_unsynced = 1;
-        serverLog(LL_NOTICE, "The data of this node does not have its origin ID %s (%s): the peers retire it. The node claims no cover before its first full sync.",
-                  mm_retired_origin, MM_NODE_FILENAME);
-    }
+    mm_retired_clock = 0;
+    if (server.active_replica && server.multi_master) mmOriginRetireOld();
     replicationMMNodeSave();
     if (server.active_replica && server.multi_master) serverLog(LL_NOTICE, "Multi-master origin ID: %s", server.mm_origin_id);
     if (server.multi_master && !server.cluster_enabled) mmMeshLoad();
@@ -3521,6 +3540,7 @@ typedef struct mmLinkRecord {
     uint64_t cover;
     time_t updated;
     int nedges;
+    int progress_gone; /* Local: the progress of the retired origin was removed (mmOriginProgressCron()). */
     mmLinkEdge *edges;
 } mmLinkRecord;
 
@@ -3536,8 +3556,9 @@ static uint64_t mm_retired_version = 0;
 
 #define MM_LINK_RETIRED UINT64_MAX
 
-/* A retired record: an origin that never sends a frame again (mmLinkStateRetire()). It has no edges and the cover
- * MM_LINK_RETIRED, so an older node takes it as a record without edges. */
+/* A retired record: an origin that never sends a frame again (mmLinkStateRetire(), MULTIMASTER FORGET). It has no edges
+ * and the cover MM_LINK_RETIRED, so an older node takes it as a record without edges. Its seen field (not used for a
+ * record that is not a member) is the highest clock of the frames of the origin, or 0 if it is not known. */
 static int mmLinkRecordIsRetired(const mmLinkRecord *r) {
     return r->nedges == 0 && r->cover == MM_LINK_RETIRED;
 }
@@ -3729,6 +3750,7 @@ static void mmLinkStateRetire(void) {
     mmLinkRecord *r = zcalloc(sizeof(*r));
     r->edges = zcalloc(sizeof(mmLinkEdge));
     r->version = cur->version + 1;
+    r->seen = mm_retired_clock;
     r->cover = MM_LINK_RETIRED;
     r->updated = server.unixtime;
     mm_retired_version = r->version;
@@ -5257,8 +5279,18 @@ static void upstreamRuntimeSendClockHeartbeats(void) {
     sdsfree(links_short);
 }
 
+/* 1 if the progress of a retired origin that is not a member can go: the cover of this node for it reaches the clock of
+ * the retired record (all frames of the origin are here), the record has no clock, or the progress went before (a
+ * late frame made it again). */
+static int mmOriginRetiredCovered(const char *origin, const mmOriginProgress *p) {
+    if (!mm_lsdb_retired || !mmLinkOriginIsRetired(origin)) return 0;
+    mmLinkRecord *r = mmLinkRecordGet(origin);
+    return r->progress_gone || p->cover >= r->seen;
+}
+
 /* Remove the progress of an origin that sent nothing for mvcc-tombstone-max-age seconds (a removed node), and of a
- * retired origin that is not a member (mmLinkStateRetire()). */
+ * retired origin that is not a member (mmLinkStateRetire(), MULTIMASTER FORGET) when this node has its frames up to the
+ * clock of the retired record (mmOriginRetiredCovered()). */
 static void mmOriginProgressCron(void) {
     mmLinkStatePrune();
     dictIterator *di = dictGetSafeIterator(server.mm_origin_progress);
@@ -5266,8 +5298,11 @@ static void mmOriginProgressCron(void) {
     while ((de = dictNext(di)) != NULL) {
         mmOriginProgress *p = dictGetVal(de);
         int old = server.mvcc_tombstone_max_age > 0 && server.unixtime - p->updated > server.mvcc_tombstone_max_age;
-        int retired = mm_lsdb_retired && mmLinkOriginIsRetired(dictGetKey(de));
-        if (retired) serverLog(LL_NOTICE, "MM link state: origin %s is retired: its progress is removed.", (char *)dictGetKey(de));
+        int retired = mmOriginRetiredCovered(dictGetKey(de), p);
+        if (retired) {
+            mmLinkRecordGet(dictGetKey(de))->progress_gone = 1;
+            serverLog(LL_NOTICE, "MM link state: origin %s is retired: its progress is removed.", (char *)dictGetKey(de));
+        }
         if (old || retired) {
             mmCoverForget(p);
             dictDelete(server.mm_origin_progress, dictGetKey(de));
@@ -5573,14 +5608,15 @@ sds replicationMMOriginProgressInfo(sds info) {
     while ((de = dictNext(di)) != NULL) {
         mmOriginProgress *p = dictGetVal(de);
         info = sdscatprintf(info,
-                            "mm_origin_%d:id=%s,direct=%d,heartbeat=%d,gap=%d,boot=%llu,replay_id=%llu,clock=%llu,cover=%llu,max_clock=%llu,peer_min=%llu,peer_members=%llx,peer_closed=%d,age=%lld,digest=%s,epoch=%s,epoch_last=%lld,busy=%d,gc_cutoff=%llu,gc_busy=%d,waiting=%llu\r\n",
+                            "mm_origin_%d:id=%s,direct=%d,heartbeat=%d,gap=%d,boot=%llu,replay_id=%llu,clock=%llu,cover=%llu,max_clock=%llu,peer_min=%llu,peer_members=%llx,peer_closed=%d,age=%lld,digest=%s,epoch=%s,epoch_last=%lld,busy=%d,gc_cutoff=%llu,gc_busy=%d,waiting=%llu,retiring=%d\r\n",
                             n++, (char *)dictGetKey(de), p->direct, p->heartbeat, p->gap, p->boot, p->replay_id, (unsigned long long)p->clock,
                             (unsigned long long)p->cover, (unsigned long long)p->max_clock,
                             (unsigned long long)p->peer_min, (unsigned long long)p->peer_members, p->peer_closed,
                             (long long)(server.unixtime - p->updated),
                             mmDigestStateName(mmOriginDiverged(p) ? MM_DIGEST_DIVERGED : p->digest_state),
                             mmDigestStateName(p->epoch_state), p->epoch_last_cmp, p->peer_busy,
-                            (unsigned long long)(p->peer_gc_known ? p->peer_gc_clock : 0), p->peer_gc_busy, p->peer_waiting);
+                            (unsigned long long)(p->peer_gc_known ? p->peer_gc_clock : 0), p->peer_gc_busy, p->peer_waiting,
+                            mm_lsdb_retired && mmLinkOriginIsRetired(dictGetKey(de)));
     }
     dictReleaseIterator(di);
     return info;
@@ -16751,6 +16787,7 @@ void replicationFeedPrimaryWithRReplay(int dictid, robj **argv, int argc) {
                                  mvccIsFlushCommand(payload_cmd) ? MM_SLOT_NONE : mmCommandSlot(payload_argv, payload_argc, NULL));
     uint64_t mvcc_ts = server.mm_feed_ts ? server.mm_feed_ts : mvccNextLocalClock();
     server.mm_feed_ts = 0;
+    if (mvcc_ts > server.mm_frame_clock) server.mm_frame_clock = mvcc_ts;
     char replay_tie_break[CONFIG_RUN_ID_SIZE + 32];
     snprintf(replay_tie_break, sizeof(replay_tie_break), "%s:%llu", server.mm_origin_id, replay_id);
     mvccStampCommandKeys(payload_cmd, payload_argv, payload_argc, dictid, mvcc_ts, replay_tie_break);
@@ -23235,6 +23272,88 @@ static void mmUpstreamCommand(client *c, const char *name) {
     addReply(c, shared.ok);
 }
 
+#define MM_ORIGIN_FORGET_SILENT 10
+
+/* The reason why an origin is live (MULTIMASTER FORGET refuses it), or NULL: the own origin ID, an origin that the
+ * link-state record of another node names (a link of that node to it is up), the origin of an upstream link of this
+ * node that is up, or an origin that sent a frame or a heartbeat to this node in the last MM_ORIGIN_FORGET_SILENT
+ * seconds. The edges of the own record of the origin do not count: a node that stopped keeps its last record, with its
+ * old links, until it is retired. */
+static const char *mmOriginLiveReason(sds origin, const mmOriginProgress *p) {
+    if (!strcasecmp(origin, server.mm_origin_id)) return "it is the origin ID of this node";
+    if (mm_lsdb) {
+        int named = 0;
+        dictIterator *di = dictGetIterator(mm_lsdb);
+        dictEntry *de;
+        while (!named && (de = dictNext(di)) != NULL) {
+            mmLinkRecord *r = dictGetVal(de);
+            if (!strcasecmp(dictGetKey(de), origin)) continue;
+            for (int e = 0; e < r->nedges && !named; e++) named = !strncasecmp(r->edges[e].id, origin, CONFIG_RUN_ID_SIZE);
+        }
+        dictReleaseIterator(di);
+        if (named) return "a link of a node of the mesh to it is up";
+    }
+    if (server.upstream_runtime) {
+        listIter li;
+        listNode *ln;
+        listRewind(server.upstream_runtime, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            valkeyUpstreamRuntime *r = listNodeValue(ln);
+            if (r && r->peer_origin_id && !strcasecmp(r->peer_origin_id, origin) && upstreamRuntimeLinkIsUp(r))
+                return "an upstream link of this node to it is up";
+        }
+    }
+    if (p && server.unixtime - p->updated < MM_ORIGIN_FORGET_SILENT) return "it sent a frame or a heartbeat in the last 10 seconds";
+    return NULL;
+}
+
+/* MULTIMASTER FORGET <origin-id>: remove an origin that is not a node of the mesh any more, for example the old origin
+ * ID of a node that started without its dir (no mm-node.local, so the node can not retire its old ID). A retired record
+ * without a clock goes to all nodes with the link state (REPLCONF mm-links), and each node removes the progress of the
+ * origin at once (mmOriginProgressCron()). The version of the record is the current time in microseconds, as the
+ * records of a node, so it replaces each older record of the origin; if the origin runs again, its next record
+ * replaces the retired one. Refused for a live origin (mmOriginLiveReason()). */
+static void mmOriginForgetCommand(client *c) {
+    const char *arg = objectGetVal(c->argv[2]);
+    if (!server.active_replica || !server.multi_master) {
+        addReplyError(c, "MULTIMASTER FORGET requires multi-master yes");
+        return;
+    }
+    if (!mmLinkIdIsValid(arg, strlen(arg))) {
+        addReplyError(c, "Invalid origin ID: it must be 40 hexadecimal characters");
+        return;
+    }
+    if (mm_lsdb == NULL) mmLinkStateRefreshOwn();
+    sds origin = sdsnew(arg);
+    sdstolower(origin);
+    mmOriginProgress *p = mmOriginProgressLookup(origin, 0);
+    mmLinkRecord *cur = mmLinkRecordGet(origin);
+    const char *live = mmOriginLiveReason(origin, p);
+    if (live || (p == NULL && cur == NULL)) {
+        if (live)
+            addReplyErrorFormat(c, "Origin %s is live: %s", origin, live);
+        else
+            addReplyErrorFormat(c, "Unknown origin %s", origin);
+        sdsfree(origin);
+        return;
+    }
+    mmLinkRecord *r = zcalloc(sizeof(*r));
+    r->edges = zcalloc(sizeof(mmLinkEdge));
+    r->version = cur && cur->version + 1 > (uint64_t)ustime() ? cur->version + 1 : (uint64_t)ustime();
+    r->cover = MM_LINK_RETIRED;
+    r->updated = server.unixtime;
+    r->progress_gone = 1;
+    mmLinkRecordStore(origin, r);
+    mmLinkStateEvaluate();
+    if (p) {
+        mmCoverForget(p);
+        dictDelete(server.mm_origin_progress, origin);
+    }
+    serverLog(LL_NOTICE, "MM link state: origin %s is forgotten (MULTIMASTER FORGET): its progress is removed, and the retired record goes to all nodes.", origin);
+    sdsfree(origin);
+    addReply(c, shared.ok);
+}
+
 void multimasterCommand(client *c) {
     if (c->argc == 2 && !strcasecmp(objectGetVal(c->argv[1]), "help")) {
         const char *help[] = {
@@ -23242,6 +23361,9 @@ void multimasterCommand(client *c) {
             "    Add an upstream (the same as REPLICAOF ADD). With multi-master-auto-mesh yes, the node joins the mesh of the upstream.",
             "REMOVE <host> <port>",
             "    Remove an upstream (the same as REPLICAOF REMOVE). With multi-master-auto-mesh yes, all nodes of the mesh remove it.",
+            "FORGET <origin-id>",
+            "    Remove an origin that is not a node of the mesh any more (an old origin ID) on all nodes. Refused for a live",
+            "    origin and for the origin ID of this node.",
             NULL};
         addReplyHelp(c, help);
         return;
@@ -23252,6 +23374,10 @@ void multimasterCommand(client *c) {
     }
     if (server.failover_state != NO_FAILOVER) {
         addReplyError(c, "MULTIMASTER not allowed while failing over.");
+        return;
+    }
+    if (c->argc == 3 && !strcasecmp(objectGetVal(c->argv[1]), "forget")) {
+        mmOriginForgetCommand(c);
         return;
     }
     if (c->argc != 4) {

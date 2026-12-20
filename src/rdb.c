@@ -1830,6 +1830,7 @@ int rdbSaveInfoAuxFields(rio *rdb, int rdbflags, rdbSaveInfo *rsi) {
         if (server.active_replica && server.multi_master) {
             if (rdbSaveAuxFieldStrStr(rdb, "mm-origin-id", server.mm_origin_id) == -1) return -1;
             if (rdbSaveAuxFieldStrInt(rdb, "mm-replay-seq", (long long)server.rreplay_seq) == -1) return -1;
+            if (server.mm_frame_clock && rdbSaveAuxFieldStrInt(rdb, "mm-frame-clock", (long long)server.mm_frame_clock) == -1) return -1;
             sds applied = replicationMMAppliedAux();
             if (applied) {
                 int ret = rdbSaveAuxField(rdb, "mm-applied", 10, applied, sdslen(applied));
@@ -4539,6 +4540,8 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
                 }
             } else if (!strcasecmp(objectGetVal(auxkey), "mm-replay-seq")) {
                 if (rsi) rsi->rreplay_seq = strtoull(objectGetVal(auxval), NULL, 10);
+            } else if (!strcasecmp(objectGetVal(auxkey), "mm-frame-clock")) {
+                if (rsi) rsi->mm_frame_clock = strtoull(objectGetVal(auxval), NULL, 10);
             } else if (!strcasecmp(objectGetVal(auxkey), "mvcc-clock")) {
                 if (rsi) {
                     long long mvcc_clock_ll = strtoll(objectGetVal(auxval), NULL, 10);
