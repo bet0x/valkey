@@ -7893,9 +7893,13 @@ static robj **mvccBuildFreshElementPayload(struct serverCommand **cmdp, robj **a
     return out;
 }
 
-/* Look up a key as a local command of the replay path does (mvccExecLocal()): if the TTL of the key ended, the key expires now.
- * Use it before a function keeps the element entry of a key and runs local commands on the key. Else a local command can
- * expire the key, and the expire removes the entry (replicationMVCCKeyExpireDeleted()). */
+/* Look up a key as a local command of the replay path does (mvccExecLocal()): if the TTL of the key ended, the key expires now,
+ * with the expire hooks (a delete at the clock of the expire, MMEXPIRED), unless a replayed write holds the expire
+ * (mvccExpireHoldBegin()). This is the one view of a key for all lookups of the replay path. It does not depend on the
+ * link of the frame: a lookup with LOOKUP_NOEFFECTS sees a key whose TTL ended on a primary link (it is there) in
+ * another way than on a test peer link (it is missing). The expire is a write with its own clock, and the active expire
+ * can apply it at each time, so a decision of the replay path must see the key after it.
+ * Get the element entry of a key after this lookup: the expire removes the entry (replicationMVCCKeyExpireDeleted()). */
 static robj *mvccLookupReplayKey(serverDb *db, robj *keyobj) {
     server.rreplay_exec_depth++;
     robj *o = lookupKeyReadWithFlags(db, keyobj, LOOKUP_NONOTIFY | LOOKUP_NOSTATS | LOOKUP_NOTOUCH | LOOKUP_NOHOTKEYS);
@@ -8354,7 +8358,7 @@ static int mvccApplyOldKeyDelete(int dbid, robj *keyobj, uint64_t ts, const char
     int native = o && o->type == OBJ_LIST && mmListIsNative(dbid, keyobj);
     int list_changed = (o == NULL || o->type == OBJ_LIST) && !native && mmListApplyOldDelete(dbid, keyobj, ts, tie_break);
     if (list_changed) mvccMarkKey(dbid, keyobj);
-    o = lookupKeyReadWithFlags(db, keyobj, LOOKUP_NOEFFECTS);
+    o = mvccLookupReplayKey(db, keyobj);
     mvccKeyElems *e = mvccGetKeyElems(dbid, keyobj, 0);
     if (e != NULL && o != NULL && o->type == OBJ_STRING) return mvccApplyOldStringDelete(dbid, keyobj, e, ts, tie_break);
     if (e == NULL || !mvccClockIsNewer(ts, tie_break, &e->reset)) return list_changed;
@@ -8467,7 +8471,7 @@ static int mvccApplyOldKeyDelete(int dbid, robj *keyobj, uint64_t ts, const char
  * A string key with a newer value keeps its value: the TTL part of such a write (a RESTORE) is a TTL write
  * (mvccApplyStaleStringTTL()). Return 1 if the old DEL changed the key or its clocks, 0 if it changed nothing. */
 static int mvccApplyLostTypeConflict(int dbid, robj *keyobj, uint64_t ts, const char *tie_break, long long ttl) {
-    robj *o = lookupKeyReadWithFlags(createDatabaseIfNeeded(dbid), keyobj, LOOKUP_NOEFFECTS);
+    robj *o = mvccLookupReplayKey(createDatabaseIfNeeded(dbid), keyobj);
     if (o != NULL && o->type == OBJ_STRING) return 0;
     return mvccApplyOldKeyDelete(dbid, keyobj, ts, tie_break, ttl);
 }
@@ -12326,7 +12330,7 @@ static int mvccOldWriteType(struct serverCommand *cmd, robj **argv, int argc, in
     if (type != -1) return type;
     if (cmd->proc == restoreCommand) return argc > 3 ? mvccDumpPayloadType(argv[3]) : -1;
     if ((cmd->proc == renameCommand || cmd->proc == renamenxCommand || cmd->proc == copyCommand) && pos != 1) {
-        robj *src = lookupKeyReadWithFlags(createDatabaseIfNeeded(dbid), argv[1], LOOKUP_NOEFFECTS);
+        robj *src = mvccLookupReplayKey(createDatabaseIfNeeded(dbid), argv[1]);
         return src ? src->type : -1;
     }
     return -1;
@@ -12377,7 +12381,7 @@ static void mvccStreamOldWriteSave(mvccOldWriteKey *k, mvccKeyElems *e, robj *o,
  * Return 0 if the key is not such a key. */
 static int mvccCollectionOldWriteSave(mvccOldWriteKey *k, int write_type, int dbid, uint64_t ts, const char *tie_break) {
     serverDb *db = createDatabaseIfNeeded(dbid);
-    robj *o = lookupKeyReadWithFlags(db, k->key, LOOKUP_NOEFFECTS);
+    robj *o = mvccLookupReplayKey(db, k->key);
     mvccKeyElems *e = mvccGetKeyElems(dbid, k->key, 0);
     if (e == NULL) return 0;
     int type = o ? o->type : e->type;
@@ -12451,7 +12455,7 @@ static list *mvccOldWriteSave(struct serverCommand *cmd, robj **argv, int argc, 
         k->key = argv[pos];
         incrRefCount(k->key);
         k->type = -1;
-        robj *o = lookupKeyReadWithFlags(createDatabaseIfNeeded(dbid), argv[pos], LOOKUP_NOEFFECTS);
+        robj *o = mvccLookupReplayKey(createDatabaseIfNeeded(dbid), argv[pos]);
         mvccKeyElems *e = mvccGetKeyElems(dbid, argv[pos], 0);
         int key_type = o ? o->type : (e ? e->type : -1);
         if (key_type != OBJ_LIST || !mmListKeyIsConcurrent(dbid, argv[pos], ts, tie_break)) {
@@ -12498,16 +12502,16 @@ static void mvccStreamOldWriteRestore(mvccOldWriteKey *k, int dbid, uint64_t ts,
         mvccExecLocal(dbid, k->xadd, k->xadd_argc);
         k->xadd = NULL;
     }
+    robj *o = mvccLookupReplayKey(db, k->key);
     mvccKeyElems *e = mvccGetKeyElems(dbid, k->key, 1);
     mvccStreamLastPrune(e, ts, tie_break, 0);
     for (uint32_t i = 0; i < k->nlasts; i++) mvccStreamLastAdd(e, &k->lasts[i].id, k->lasts[i].clock.ts, k->lasts[i].clock.tie_break);
     mvccGroupClocksRelease(e);
-    robj *o = lookupKeyReadWithFlags(db, k->key, LOOKUP_NOEFFECTS);
     if (o == NULL || o->type != OBJ_STREAM) return;
     stream *s = objectGetVal(o);
     if (e->nlasts && streamCompareID(&e->lasts[0].id, &s->last_id) > 0) mvccStreamSetLastId(dbid, k->key, &e->lasts[0].id, &s->max_deleted_entry_id);
     if (k->groups_src == NULL) return;
-    o = lookupKeyReadWithFlags(db, k->key, LOOKUP_NOEFFECTS);
+    o = mvccLookupReplayKey(db, k->key);
     s = objectGetVal(o);
     stream *src = objectGetVal(k->groups_src);
     for (size_t i = 0; i < k->ngroups; i++) {
@@ -12539,8 +12543,8 @@ static void mvccCollectionOldWriteRestore(mvccOldWriteKey *k, int dbid, uint64_t
     serverDb *db = createDatabaseIfNeeded(dbid);
     if (mvccClockIsNewer(k->key_clock.ts, k->key_clock.tie_break, &(mvccClock){mvccGetKeyClock(dbid, k->key), mvccGetKeyTieBreak(dbid, k->key)}))
         mvccSetKeyClockAndTieBreak(dbid, k->key, k->key_clock.ts, k->key_clock.tie_break);
+    robj *o = mvccLookupReplayKey(db, k->key);
     mvccKeyElems *e = mvccGetKeyElems(dbid, k->key, 1);
-    robj *o = lookupKeyReadWithFlags(db, k->key, LOOKUP_NOEFFECTS);
     int type = o ? o->type : k->type;
     if (type != k->type) return;
     const char *add_name = type == OBJ_PATH_HASH ? "PHMSET" : (type == OBJ_HASH ? "HSET" : (type == OBJ_SET ? "SADD" : "ZADD"));
@@ -12611,8 +12615,8 @@ static void mvccCollectionOldWriteRestore(mvccOldWriteKey *k, int dbid, uint64_t
     if (rem) freeOwnedArgvVector(rem, rem_argc);
     if (type == OBJ_STREAM) mvccStreamOldWriteRestore(k, dbid, ts, tie_break);
 
+    o = mvccLookupReplayKey(db, k->key);
     e = mvccGetKeyElems(dbid, k->key, 1);
-    o = lookupKeyReadWithFlags(db, k->key, LOOKUP_NOEFFECTS);
     mvccClockSet(&e->reset, ts, tie_break);
     if (k->value_ts && mvccClockIsNewer(k->value_ts, k->value_tie_break, &e->value)) mvccClockSet(&e->value, k->value_ts, k->value_tie_break);
     if (k->ttl_write && !mvccClockIsNewer(k->meta.ts, k->meta.tie_break, &(mvccClock){ts, (char *)tie_break})) {

@@ -189,6 +189,38 @@ start_server [list overrides $mm_part_overrides] {
         mm_part_expired_both $nodeA $nodeB
     }
 
+    # B gets a clock 5 s after the wall time (a frame of a peer with that clock), so its PEXPIRE is a TTL write with a
+    # clock after its TTL: in clock order it deletes the key at its clock, and a replayed write holds that expire. The
+    # old RESTORE of A then comes on the real link after the TTL ended. The replay path sees the key expired, as the
+    # active expire would leave it; the view of a primary link (the key is there) kept the newer field of B.
+    test {MM partition: an old full write of a hash with a held expire whose TTL ended during the partition sees the key expired} {
+        set k mm:ptl:held
+        $nodeA hset $k f 1
+        $nodeA hset mm:ptl:src r 1
+        set payload [$nodeA dump mm:ptl:src]
+        $nodeA del mm:ptl:src
+        wait_for_digest_match [list $nodeA $nodeB]
+        mm_net_cut $net {0} {1} drop
+        $nodeA restore $k 0 $payload replace
+        after 5
+        set peer [valkey_client]
+        $peer select 9
+        assert_equal OK [$peer replconf capa rreplay-peer]
+        $peer rreplay [format %040d 262] 9 1 [expr {[clock microseconds] + 5000000}] SET mm:ptl:ahead 1
+        $peer close
+        $nodeB hset $k g 2
+        $nodeB pexpire $k 300
+        after 500
+        mm_net_heal $net
+        wait_for_condition 100 100 {
+            [$nodeA exists $k] == 0 && [$nodeB exists $k] == 0
+        } else {
+            fail "a node keeps the key: A=[$nodeA hgetall $k] B=[$nodeB hgetall $k]"
+        }
+        $nodeB del mm:ptl:ahead
+        wait_for_digest_match [list $nodeA $nodeB]
+    }
+
     mm_net_stop $net
 }
 }
