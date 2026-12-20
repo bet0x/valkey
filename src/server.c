@@ -4477,6 +4477,8 @@ void call(client *c, int flags) {
     mmOpsCall mm_ops_call;
     int mm_list = server.active_replica && server.multi_master && mmListBeforeCall(c, &mm_list_call);
     int mm_ops = server.active_replica && server.multi_master && mmOpsBeforeCall(c, &mm_ops_call);
+    if (server.active_replica && server.multi_master && !server.in_exec && !scriptIsRunning() && server.rreplay_exec_depth == 0)
+        replicationMMTtlWriteNote(c->cmd, c->argv, c->argc, c->db->id);
     int mm_content = server.mm_content_tracking && mmContentBeforeCall(c);
 
     c->cmd->proc(c);

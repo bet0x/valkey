@@ -925,6 +925,29 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         assert_equal OK [r debug mm-digest-check]
     }
 
+    test {MM ops: the key TTL before a TTL write stays after an AOF load and an AOF rewrite for a later partial write} {
+        set t [expr {[clock microseconds] + 70000000}]
+        set m [expr {$t + 1000000}]
+        set at [expr {$m / 1000 + 60000}]
+        set x "[expr {$t + 100}] OP INCREX BYINT 1 PXAT [expr {$t / 1000 + 50}]"
+        set y "[expr {$t + 100000}] OP INCRBY 5"
+        mmo_apply $peer o:aofth [list "$t SET KEY 1" "$m PEXPIREAT KEY $at" $x]
+        mmo_apply $peer o:aofth2 [list "$t SET KEY 1" "$m PEXPIREAT KEY $at" $x]
+        r debug loadaof
+        r select 9
+        mmo_apply $peer o:aofth [list $y]
+        assert_equal [list 5 $at] [list [r get o:aofth] [r pexpiretime o:aofth]]
+        r bgrewriteaof
+        waitForBgrewriteaof r
+        r debug loadaof
+        r select 9
+        mmo_apply $peer o:aofth2 [list $y]
+        assert_equal [list 5 $at] [list [r get o:aofth2] [r pexpiretime o:aofth2]]
+        r debug loadaof
+        r select 9
+        assert_equal [list 5 $at 5 $at] [list [r get o:aofth] [r pexpiretime o:aofth] [r get o:aofth2] [r pexpiretime o:aofth2]]
+    }
+
     test {MM ops: an AOF load gives the same string and log after range writes out of clock order} {
         set t [expr {[clock microseconds] + 5000000}]
         mmo_apply $peer o:aofr [list "$t SET KEY ab" "[expr {$t + 200}] OP SETRANGE 1 x" "[expr {$t + 300}] OP SETBIT 47 1" "[expr {$t + 250}] OP SETBIT 38 1" "[expr {$t + 260}] OP BITFIELD INCRBY u8 40 1"]
@@ -1326,13 +1349,51 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         set x "[expr {$t + 100}] OP INCREX BYINT 1 PXAT [expr {$t / 1000 + 50}]"
         set y "[expr {$t + 100000}] OP INCRBY 5"
         set w "$m PEXPIREAT KEY $at"
-        mmo_converge_orders o:tw:xc [list "$t SET KEY 1"] [list [list $x $y $w] [list $y $w $x] [list $w $y $x] [list $y $x $w]]
+        mmo_converge_orders o:tw:xc [list "$t SET KEY 1"] [list [list $x $y $w] [list $y $w $x] [list $w $y $x] [list $y $x $w] [list $x $w $y] [list $w $x $y]]
         assert_equal [list 5 $at] [list [r get o:tw:xc:0] [r pexpiretime o:tw:xc:0]]
         set x "[expr {$t + 100}] OP INCREX BYINT 1 PXAT [expr {$at + 200000}]"
         set z "[expr {$m + 100}] OP INCRBY 7"
         mmo_converge_orders o:tw:xz [list "$t SET KEY 1"] [list [list $x $w $z] [list $w $z $x] [list $z $w $x] [list $w $x $z] [list $z $x $w] [list $x $z $w]]
         assert_equal [list 7 -1] [list [r get o:tw:xz:0] [r pexpiretime o:tw:xz:0]]
         assert_equal OK [r debug mm-ops-check]
+    }
+
+    test {MM ops: a late partial write after the end of a TTL that a newer TTL write replaced expires the key in any order} {
+        lassign [mmo_ttl_clocks] t at m
+        set at [expr {$m / 1000 + 60000}]
+        set old [expr {$t / 1000 + 50}]
+        set x "[expr {$t + 100}] OP INCREX BYINT 1 PXAT $old"
+        set y "[expr {$t + 100000}] OP INCRBY 5"
+        set w "$m PEXPIREAT KEY $at"
+        mmo_converge $peer o:th:x [list "$t SET KEY 1"] [list $x $y $w]
+        assert_equal [list 5 $at] [list [r get o:th:x:0] [r pexpiretime o:th:x:0]]
+        set w1 "[expr {$t + 10}] PEXPIREAT KEY $old"
+        mmo_converge $peer o:th:w [list "$t SET KEY 1"] [list $w1 $y $w]
+        assert_equal [list 5 $at] [list [r get o:th:w:0] [r pexpiretime o:th:w:0]]
+        set z "[expr {$t + 200000}] OP INCRBY 7"
+        mmo_converge $peer o:th:z [list "$t SET KEY 1"] [list $x $y $z $w]
+        assert_equal [list 12 $at] [list [r get o:th:z:0] [r pexpiretime o:th:z:0]]
+        foreach {name n} {o:th:x 6 o:th:w 6 o:th:z 24} {
+            for {set i 0} {$i < $n} {incr i} {
+                wait_for_condition 100 50 {
+                    [$B get $name:$i] eq [r get $name:$i] && [$B pexpiretime $name:$i] eq [r pexpiretime $name:$i]
+                } else {
+                    fail "B differs on $name:$i: [$B get $name:$i] [$B pexpiretime $name:$i]"
+                }
+            }
+        }
+        assert_equal OK [r debug mm-ops-check]
+    }
+
+    test {MM ops: the key TTL before a TTL write stays after DEBUG RELOAD for a later partial write} {
+        lassign [mmo_ttl_clocks] t at m
+        set at [expr {$m / 1000 + 60000}]
+        set x "[expr {$t + 100}] OP INCREX BYINT 1 PXAT [expr {$t / 1000 + 50}]"
+        mmo_apply $peer o:th:r [list "$t SET KEY 1" "$m PEXPIREAT KEY $at" $x]
+        r debug reload
+        r select 9
+        mmo_apply $peer o:th:r [list "[expr {$t + 100000}] OP INCRBY 5"]
+        assert_equal [list 5 $at] [list [r get o:th:r] [r pexpiretime o:th:r]]
     }
 
     test {MM ops: a partial write with the time of a TTL write is before or after it by the tie-break in any order} {

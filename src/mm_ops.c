@@ -53,6 +53,10 @@
 uint64_t replicationMMNextLocalClock(void);
 int replicationMMOpIsFresh(int dbid, robj *keyobj, sds elem, uint64_t ts, const char *tie_break);
 int replicationMMTtlWriteAfter(int dbid, robj *keyobj, uint64_t ts, const char *tie_break, uint64_t *wts, sds *wtb, long long *expire);
+int replicationMMTtlWritesAfter(int dbid, robj *keyobj, uint64_t ts, const char *tie_break, mmTtlWrite **out);
+int replicationMMTtlWriteBefore(int dbid, robj *keyobj, uint64_t ts, const char *tie_break, uint64_t *wts, sds *wtb, long long *expire);
+void replicationMMTtlWritesFree(mmTtlWrite *w, int n);
+void replicationMMTtlWriteSetBefore(int dbid, robj *keyobj, uint64_t ts, const char *tie_break, long long before);
 int replicationMMWriteElems(struct serverCommand *cmd, robj **argv, int argc, sds **elems);
 int replicationMMElemsAfter(int dbid, robj *key, uint64_t ts, const char *tie_break, long long when, sds **names);
 int replicationMMPeerElemsAfter(int dbid, robj *key, uint64_t ts, const char *tie_break, sds **names);
@@ -146,6 +150,8 @@ typedef struct mmoKey {
     size_t pcost;
     unsigned long long pseq;
     int long_log;
+    uint64_t ttl_undo_ts; /* The oldest entry whose undo set the key TTL, in the last undo (mmoUndo(), mmoSeqBegin()). */
+    sds ttl_undo_tb;
 } mmoKey;
 
 typedef struct mmoSavedKey {
@@ -421,6 +427,8 @@ static void mmoKeyEmpty(mmoKey *k, int free_entries) {
     }
     k->abs_sum = 0;
     k->bar_stale = 0;
+    sdsfree(k->ttl_undo_tb);
+    k->ttl_undo_tb = NULL;
     if (k->elems) hashtableRelease(k->elems);
     k->elems = NULL;
 }
@@ -1403,27 +1411,80 @@ static int mmoExec(mmoKey *k, mmoEntry *en, robj **argv, int argc) {
     return changed;
 }
 
-/* The last TTL write of a key while the log runs entries of the key in clock order (mmoSeqBegin() to mmoSeqEnd()).
- * pending: the runs so far are older than the TTL write. changed: a run older than the TTL write changed the TTL of the
- * key (an expire removes it). held: a run did not take the expire decision of the TTL of the key, or the clock of the
- * TTL write gave the key its TTL again, so a node without the clock of this TTL write gets the result (mmoSeqEnd()).
- * ttl: the clock of the TTL write gave the key its TTL again, so the result also has the TTL (mmoSeqEnd()).
+/* The TTL writes of a key while the log runs entries of the key in clock order (mmoSeqBegin() to mmoSeqEnd()).
+ * w: the TTL writes that are not older than the first run, by clock up (replicationMMTtlWritesAfter()); iw: the next one
+ * that the runs did not pass. pending: iw < nw, the runs so far are older than a TTL write. changed: the current TTL of
+ * the key is the TTL of the clock order: a run changed it (an expire removes it), the runs passed a TTL write, or the
+ * runs started with the key TTL just before the first TTL write (mmoSeqBegin()). Else a run keeps the expire decision of
+ * its last run. held: a run did not take the expire decision of its last run or of the current TTL of the key, or the
+ * clock of a TTL write gave the key its TTL again, so a node without the clocks of these TTL writes gets the result
+ * (mmoSeqEnd()). ttl: the result also has the TTL (mmoSeqEnd()).
  * fr: the field TTL registers of hash fields that are newer than the runs so far (mmoSeqFields()). */
 typedef struct mmoSeq {
     int pending;
     int changed;
     int held;
     int ttl;
-    uint64_t ts;
-    sds tb;
-    long long expire;
+    mmTtlWrite *w;
+    int nw;
+    int iw;
     mmFieldTtlReg *fr;
     int nfr;
 } mmoSeq;
 
+/* Return 1 if the clock (ats, atb) is after the clock (bts, btb) (btb NULL: before all clocks with the time bts). */
+static int mmoClockAfter(uint64_t ats, const char *atb, uint64_t bts, const char *btb) {
+    if (ats != bts) return ats > bts;
+    return btb == NULL || (atb && strcmp(atb, btb) > 0);
+}
+
+/* Set the TTL of the key to when (-1: none), if the key exists. Return 1 if the TTL changed. */
+static int mmoSetTtl(mmoKey *k, long long when) {
+    serverDb *db = createDatabaseIfNeeded(k->dbid);
+    if (when == LLONG_MIN || dbFind(db, objectGetVal(k->key)) == NULL || getExpire(db, k->key) == when) return 0;
+    mmo.applying++;
+    if (when == -1)
+        removeExpire(db, k->key);
+    else
+        setExpire(NULL, db, k->key, when);
+    mmo.applying--;
+    signalModifiedKey(NULL, db, k->key);
+    return 1;
+}
+
+/* Return 1 if the TTL of the key at the clock of first in clock order is the TTL of the TTL write just before first
+ * (replicationMMTtlWriteBefore()): no entry of the log is between them. *ttl: that TTL. */
+static int mmoTtlAt(mmoKey *k, const mmoEntry *first, long long *ttl) {
+    uint64_t wts;
+    sds wtb = NULL;
+    if (!replicationMMTtlWriteBefore(k->dbid, k->key, first->ts, first->tb, &wts, &wtb, ttl)) return 0;
+    size_t pos = mmoUpper(k, first->ts, first->tb);
+    const mmoEntry *prev = pos ? mmoAt(k, pos - 1) : NULL;
+    if (prev && mmoEntryCmp(prev, first) == 0) prev = pos > 1 ? mmoAt(k, pos - 2) : NULL;
+    int ok = prev == NULL || !mmoClockAfter(prev->ts, prev->tb, wts, wtb);
+    sdsfree(wtb);
+    return ok;
+}
+
+/* Start the runs of a key from the entry first. If a TTL write is newer than first, the TTL of the key now is not the TTL
+ * at the clock of first in clock order. If an entry between first and w set the TTL in its undo (an entry that expired
+ * the key, INCREX), the oldest such undo gave the key the TTL just before that entry, which is the TTL at first. Else the
+ * TTL at first is the key TTL just before the first such TTL write w, if it is known, else the TTL of the TTL write just
+ * before first (mmoTtlAt()): the key gets it. Then the runs decide with the current TTL. Else the runs keep the expire
+ * decisions of their last run. */
 static void mmoSeqBegin(mmoKey *k, mmoSeq *s, const mmoEntry *first) {
     memset(s, 0, sizeof(*s));
-    s->pending = replicationMMTtlWriteAfter(k->dbid, k->key, first->ts, first->tb, &s->ts, &s->tb, &s->expire);
+    s->nw = replicationMMTtlWritesAfter(k->dbid, k->key, first->ts, first->tb, &s->w);
+    s->pending = s->nw > 0;
+    int undo = k->ttl_undo_tb && !mmoClockAfter(first->ts, first->tb, k->ttl_undo_ts, k->ttl_undo_tb) &&
+               !mmoClockAfter(k->ttl_undo_ts, k->ttl_undo_tb, s->w ? s->w[0].ts : 0, s->w ? s->w[0].tb : NULL);
+    sdsfree(k->ttl_undo_tb);
+    k->ttl_undo_tb = NULL;
+    if (!s->pending) return;
+    long long start = s->w[0].before;
+    if (!undo && !s->w[0].has_before && !mmoTtlAt(k, first, &start)) return;
+    s->changed = 1;
+    if (!undo && mmoSetTtl(k, start)) s->held = s->ttl = 1;
 }
 
 /* Return 1 if en is after the clock (ts, tb): the same order as the TTL clock (mvccClockIsNewer() in replication.c). */
@@ -1433,7 +1494,7 @@ static int mmoAfterClock(const mmoEntry *en, uint64_t ts, const char *tb) {
 }
 
 static int mmoSeqAfter(const mmoSeq *s, const mmoEntry *en) {
-    return mmoAfterClock(en, s->ts, s->tb);
+    return s->pending && mmoAfterClock(en, s->w[s->iw].ts, s->w[s->iw].tb);
 }
 
 /* The runs of the sequence also change the hash fields elems (all if nelems is -1) of the field TTL registers that are
@@ -1477,22 +1538,22 @@ static int mmoSeqFieldHeld(const mmoSeq *s, const mmoEntry *en) {
     return 0;
 }
 
-/* The runs come to the clock of the TTL write: the key gets its TTL, as in clock order. A run before it can have expired
- * the key or set the TTL (INCREX), and an undo can have restored an older TTL. The key does not expire here. */
+/* The runs come to the clock of the next TTL write: the key gets its TTL, as in clock order. A run before it can have
+ * expired the key or set the TTL (INCREX), and an undo can have restored an older TTL. The key does not expire here. If
+ * the current TTL is the TTL of the clock order, the TTL write keeps it as its key TTL just before it
+ * (replicationMMTtlWriteSetBefore()), for a later run that starts before it (mmoSeqBegin()). */
 static void mmoSeqCross(mmoKey *k, mmoSeq *s) {
-    s->pending = 0;
-    if (s->expire == LLONG_MIN) return;
+    mmTtlWrite *w = &s->w[s->iw++];
+    s->pending = s->iw < s->nw;
     serverDb *db = createDatabaseIfNeeded(k->dbid);
-    if (dbFind(db, objectGetVal(k->key)) == NULL || getExpire(db, k->key) == s->expire) return;
-    mmo.applying++;
-    if (s->expire == -1)
-        removeExpire(db, k->key);
-    else
-        setExpire(NULL, db, k->key, s->expire);
-    mmo.applying--;
-    signalModifiedKey(NULL, db, k->key);
-    s->held = 1;
-    s->ttl = 1;
+    if (s->changed)
+        replicationMMTtlWriteSetBefore(k->dbid, k->key, w->ts, w->tb, dbFind(db, objectGetVal(k->key)) ? getExpire(db, k->key) : -1);
+    if (w->expire == LLONG_MIN) {
+        s->changed = 0;
+        return;
+    }
+    s->changed = 1;
+    if (mmoSetTtl(k, w->expire)) s->held = s->ttl = 1;
 }
 
 /* The state of the elements of a key that full writes after a clock gave (mmoKeptSave()): an expire before them or the
@@ -1616,7 +1677,7 @@ static void mmoRun(mmoKey *k, mmoEntry *en, mmoSeq *s) {
     mmoCtx ctx;
     serverDb *db = createDatabaseIfNeeded(k->dbid);
     int was_expired = (en->flags & MMO_EXPIRED) != 0;
-    if (s && s->pending && mmoSeqAfter(s, en)) mmoSeqCross(k, s);
+    while (s && mmoSeqAfter(s, en)) mmoSeqCross(k, s);
     if (s && s->nfr) mmoSeqCrossFields(k, s, en);
     int field_held = mmoSeqFieldHeld(s, en);
     mmoEntryClearUndo(en);
@@ -1629,6 +1690,8 @@ static void mmoRun(mmoKey *k, mmoEntry *en, mmoSeq *s) {
         int keep = when >= 0 && was_expired;
         if (keep != expire) s->held = 1;
         expire = keep;
+    } else if (s && s->pending && expire != was_expired) {
+        s->held = 1;
     }
     if (expire) {
         rio payload;
@@ -1846,6 +1909,11 @@ static void mmoUndo(mmoKey *k, mmoEntry *en) {
             server.mm_field_expire_hold -= en->kind == MMO_HASH;
         }
     }
+    if ((en->flags & MMO_EXPIRED) || (en->cmd == MMO_CMD_INCREX && mmoUndoesValue(en))) {
+        sdsfree(k->ttl_undo_tb);
+        k->ttl_undo_ts = en->ts;
+        k->ttl_undo_tb = sdsdup(en->tb);
+    }
     if (en->flags & MMO_EXPIRED) {
         mmoKept kept;
         mmoKeptSave(k, &kept, en->ts, en->tb, -1);
@@ -1888,10 +1956,11 @@ static void mmoEmitPut(mmoEmit *em, mmoEntry *en) {
  * the file). If the clock of the TTL write gave the key its TTL again, the change also has the TTL (MVCCSTATE OPSTTL):
  * the AOF can have the key without that TTL, for example after an older delete that came after the TTL write. */
 static int mmoSeqEnd(mmoKey *k, mmoSeq *s, mmoEmit *em, mmoEntry *x) {
-    if (s->pending) mmoSeqCross(k, s);
+    while (s->pending) mmoSeqCross(k, s);
     if (s->nfr) mmoSeqCrossFields(k, s, NULL);
-    sdsfree(s->tb);
-    s->tb = NULL;
+    replicationMMTtlWritesFree(s->w, s->nw);
+    s->w = NULL;
+    s->nw = s->iw = 0;
     if (em == NULL || !s->held) return 1;
     if (x) mmoEmitPut(em, x);
     if (s->ttl) em->ttl = 1;
@@ -2287,6 +2356,33 @@ static mmoEntry *mmoBarrierEntry(mmoKey *k, int which) {
     return NULL;
 }
 
+/* Return 1 if a key TTL of the clock order after the clock (ts, tb) that a newer TTL write replaced ends before the
+ * entry with clock newest and before that TTL write: the key TTL just before the first TTL write that is newer than
+ * (ts, tb) (else the TTL of the TTL write before (ts, tb)), or the TTL of a TTL write before the next one
+ * (replicationMMTtlWritesAfter()). The runs from (ts, tb) can then
+ * expire the key at an entry where the current TTL of the key does not (mmoSeqBegin(), mmoSeqCross()). */
+static int mmoTtlHistoryEnds(mmoKey *k, uint64_t ts, const char *tb, uint64_t newest) {
+    mmTtlWrite *w;
+    int n = replicationMMTtlWritesAfter(k->dbid, k->key, ts, tb, &w);
+    long long start = -1;
+    if (n && w[0].has_before) {
+        start = w[0].before;
+    } else if (n) {
+        uint64_t wts;
+        sds wtb = NULL;
+        if (!replicationMMTtlWriteBefore(k->dbid, k->key, ts, tb, &wts, &wtb, &start)) start = -1;
+        sdsfree(wtb);
+    }
+    int hit = 0;
+    for (int i = -1; i + 1 < n && !hit; i++) {
+        long long ttl = i < 0 ? start : w[i].expire;
+        uint64_t end = w[i + 1].ts < newest ? w[i + 1].ts : newest;
+        hit = ttl >= 0 && ttl < (long long)(end / 1000);
+    }
+    replicationMMTtlWritesFree(w, n);
+    return hit;
+}
+
 /* Return 1 if the entries from pos to the end of the log (the entries newer than ts and tb) can be undone and applied
  * again for one target only, without the other targets of the key: the key exists with the type of the target, no such
  * entry made the key, expired it or failed (the barrier MMO_KBAR is not newer than ts), and the TTL of the key is after
@@ -2307,6 +2403,7 @@ static int mmoTailIsLocal(mmoKey *k, size_t pos, int kind, uint64_t ts, const ch
     const mmoEntry *last = pos < k->n ? mmoAt(k, k->n - 1) : NULL;
     uint64_t newest = last ? last->ts : ts;
     const char *newest_tb = last ? last->tb : tb;
+    if (mmoTtlHistoryEnds(k, ts, tb, newest)) return 0;
     long long when = getExpire(db, k->key);
     if (when == -1 || when >= (long long)(newest / 1000)) return 1;
     uint64_t wts;
@@ -2686,14 +2783,15 @@ static void mmoAppendApply(mmoKey *k, mmoEntry *x, size_t pos) {
 static int mmoInsert(mmoKey *k, mmoEntry *x, int rewind, mmoEmit *em) {
     size_t pos = mmoUpper(k, x->ts, x->tb);
     if (pos > 0 && mmoEntryCmp(mmoAt(k, pos - 1), x) == 0) return 0;
-    if (pos < k->n && mmoHllCommutes(k, x)) {
+    int ends = pos < k->n && mmoTtlHistoryEnds(k, x->ts, x->tb, mmoAt(k, k->n - 1)->ts);
+    if (pos < k->n && !ends && mmoHllCommutes(k, x)) {
         mmoRunHllAt(k, x, pos);
         mmoInsertAt(k, pos, x);
         mmo.commuted++;
         return 1;
     }
     mmoSeq s;
-    if (pos < k->n && (rewind ? mmoCommutes(k, x) : x->additive)) {
+    if (pos < k->n && (rewind ? !ends && mmoCommutes(k, x) : x->additive)) {
         mmoSeqBegin(k, &s, x);
         mmoSeqFieldsOf(k, &s, x, 0);
         mmoRun(k, x, &s);
@@ -2702,11 +2800,11 @@ static int mmoInsert(mmoKey *k, mmoEntry *x, int rewind, mmoEmit *em) {
         return mmoSeqEnd(k, &s, em, x);
     }
     uint64_t lo, span;
-    if (pos < k->n && mmoRangeCommutes(k, x, pos, &lo, &span)) {
+    if (pos < k->n && !ends && mmoRangeCommutes(k, x, pos, &lo, &span)) {
         mmoRangeApply(k, x, pos, lo, span);
         return 1;
     }
-    if (pos < k->n && mmoAppendCommutes(k, x, pos)) {
+    if (pos < k->n && !ends && mmoAppendCommutes(k, x, pos)) {
         mmoAppendApply(k, x, pos);
         return 1;
     }
@@ -3135,6 +3233,15 @@ static int mmoLocalContext(client *c) {
     client *cc = server.current_client;
     if (cc == NULL || cc->flag.primary || cc->flag.replica || cc->slot_migration_job) return 0;
     return 1;
+}
+
+/* Return 1 if the log of the key has an entry that is newer than the clock (ts, tb) (tb NULL: before all clocks with the
+ * time ts). */
+int mmOpsHasNewer(int dbid, robj *key, uint64_t ts, const char *tb) {
+    mmoKey *k = mmoKeyGet(dbid, key, 0);
+    if (k == NULL || k->n == 0) return 0;
+    const mmoEntry *last = mmoAt(k, k->n - 1);
+    return mmoClockAfter(last->ts, last->tb, ts, tb);
 }
 
 /* Start a local partial write: take its clock, expire the key if its TTL is before that clock (as every node does when

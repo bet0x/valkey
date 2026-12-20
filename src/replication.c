@@ -6462,9 +6462,30 @@ typedef struct mvccKeyElems {
     mvccStreamLast *lasts; /* Stream: the last-ID register (mvccStreamLastAdd()), by clock up and ID down. */
     uint32_t nlasts;
     dict *fttl; /* Hash: the field TTL registers (mvccFieldTtl) of the fields (NULL: none). */
+    struct mvccTtlPrev *prev; /* The TTL writes before the last TTL write, by clock up (mvccTtlRegisterSet()). */
+    uint32_t nprev;
+    int has_before;   /* before is known. */
+    long long before; /* The key TTL just before the last TTL write in clock order (-1: none). */
 } mvccKeyElems;
 
+/* A TTL write that a newer TTL write replaced: its clock, its TTL, and the key TTL just before it in clock order. */
+typedef struct mvccTtlPrev {
+    mvccClock clock;
+    long long expire;
+    long long before;
+    int has_before;
+} mvccTtlPrev;
+
 #define MVCC_EXPIRE_UNKNOWN LLONG_MIN
+
+/* The key TTL before the TTL write that runs now (replicationMMTtlWriteNote()). key NULL: no note. */
+static struct {
+    int dbid;
+    sds key;
+    long long ttl;
+} mvcc_ttl_note;
+
+static int mvccTtlNoteTake(int dbid, robj *keyobj, long long *ttl);
 
 static void mvccClockSet(mvccClock *c, uint64_t ts, const char *tie_break) {
     zfree(c->tie_break);
@@ -6533,6 +6554,8 @@ static void mvccKeyElemsDestructor(void *val) {
     mvccStreamLastPrune(e, 0, NULL, 0);
     zfree(e->lasts);
     if (e->fttl) dictRelease(e->fttl);
+    for (uint32_t i = 0; i < e->nprev; i++) zfree(e->prev[i].clock.tie_break);
+    zfree(e->prev);
     zfree(e);
 }
 
@@ -6604,6 +6627,95 @@ static void mvccFieldTtlCompact(mvccKeyElems *e) {
         dictRelease(e->fttl);
         e->fttl = NULL;
     }
+}
+
+static void mvccTtlPrevClear(mvccKeyElems *e) {
+    for (uint32_t i = 0; i < e->nprev; i++) zfree(e->prev[i].clock.tie_break);
+    zfree(e->prev);
+    e->prev = NULL;
+    e->nprev = 0;
+}
+
+/* Drop the TTL writes of e->prev that the next TTL write replaced at or before the clock (ts, tie_break): no partial
+ * write that is older than that clock can come (the reset clock, the GC cutoff). */
+static void mvccTtlPrevPrune(mvccKeyElems *e, uint64_t ts, const char *tie_break) {
+    mvccClock floor = {ts, (char *)tie_break};
+    uint32_t drop = 0;
+    while (drop < e->nprev) {
+        const mvccClock *next = drop + 1 < e->nprev ? &e->prev[drop + 1].clock : &e->meta;
+        if (mvccClockIsNewer(next->ts, next->tie_break, &floor)) break;
+        zfree(e->prev[drop].clock.tie_break);
+        drop++;
+    }
+    if (drop == 0) return;
+    e->nprev -= drop;
+    memmove(e->prev, e->prev + drop, sizeof(mvccTtlPrev) * e->nprev);
+    if (e->nprev == 0) mvccTtlPrevClear(e);
+}
+
+/* Set the TTL register of a key: the clock and the TTL of its last TTL write, and the key TTL just before it (has_before
+ * 0: not known). A newer TTL write keeps the register that it replaces in e->prev, so that a partial write that is older
+ * than it runs with the TTL of its own clock (replicationMMTtlWritesAfter()). A register with a TTL that is not known, or
+ * a clock that is not newer, drops e->prev. */
+static void mvccTtlRegisterSet(mvccKeyElems *e, uint64_t ts, const char *tie_break, long long expire, int has_before, long long before) {
+    if (e->meta.ts == 0 || e->expire == MVCC_EXPIRE_UNKNOWN || !mvccClockIsNewer(ts, tie_break, &e->meta) ||
+        (e->meta.ts == ts && (tie_break == NULL || e->meta.tie_break == NULL))) {
+        mvccTtlPrevClear(e);
+    } else {
+        e->prev = zrealloc(e->prev, sizeof(mvccTtlPrev) * (e->nprev + 1));
+        mvccTtlPrev *p = &e->prev[e->nprev++];
+        p->clock.ts = e->meta.ts;
+        p->clock.tie_break = e->meta.tie_break ? zstrdup(e->meta.tie_break) : NULL;
+        p->expire = e->expire;
+        p->before = e->before;
+        p->has_before = e->has_before;
+    }
+    mvccClockSet(&e->meta, ts, tie_break);
+    e->expire = expire;
+    e->has_before = has_before;
+    e->before = before;
+    if (expire == MVCC_EXPIRE_UNKNOWN) mvccTtlPrevClear(e);
+    mvccTtlPrevPrune(e, e->reset.ts, e->reset.tie_break);
+}
+
+/* A write that is older than a TTL write of e and came after it (a full write, an older TTL write) changes the key TTL
+ * just before the first TTL write that is newer than the clock (ts, tie_break): that TTL is not known any more. */
+static void mvccTtlHistoryForget(mvccKeyElems *e, uint64_t ts, const char *tie_break) {
+    mvccClock c = {ts, (char *)tie_break};
+    for (uint32_t i = 0; i < e->nprev; i++) {
+        if (!mvccClockIsNewer(e->prev[i].clock.ts, e->prev[i].clock.tie_break, &c)) continue;
+        e->prev[i].has_before = 0;
+        return;
+    }
+    if (e->meta.ts && mvccClockIsNewer(e->meta.ts, e->meta.tie_break, &c)) e->has_before = 0;
+}
+
+/* A TTL write that is older than the last TTL write of the key (a stale frame) does not change the key, but in clock
+ * order a partial write between it and the next TTL write ran with its TTL. With the multi-master rules e->prev keeps it,
+ * if it is newer than the reset clock. The key TTL just before it, and just before the next TTL write, are not known. The partial
+ * writes that are newer than it run again after it (mmOpsSaveNewer()), and the first of them gets its TTL
+ * (replicationMMTtlWriteBefore()). */
+static void mvccTtlHistoryAddOld(int dbid, robj *keyobj, uint64_t ts, const char *tie_break, long long expire) {
+    if (!replicationMMRules()) return;
+    mvccKeyElems *e = mvccGetKeyElems(dbid, keyobj, 0);
+    mvccClock c = {ts, (char *)tie_break};
+    if (e == NULL || e->meta.ts == 0 || e->expire == MVCC_EXPIRE_UNKNOWN || !mvccClockIsNewer(ts, tie_break, &e->reset) ||
+        !mvccClockIsNewer(e->meta.ts, e->meta.tie_break, &c) || mvccClockEqual(&e->meta, &c))
+        return;
+    uint32_t at = 0;
+    while (at < e->nprev && mvccClockIsNewer(ts, tie_break, &e->prev[at].clock)) at++;
+    if (at < e->nprev && mvccClockEqual(&e->prev[at].clock, &c)) return;
+    mvccTtlHistoryForget(e, ts, tie_break);
+    e->prev = zrealloc(e->prev, sizeof(mvccTtlPrev) * (e->nprev + 1));
+    memmove(e->prev + at + 1, e->prev + at, sizeof(mvccTtlPrev) * (e->nprev - at));
+    e->nprev++;
+    mvccTtlPrev *p = &e->prev[at];
+    p->clock.ts = ts;
+    p->clock.tie_break = tie_break ? zstrdup(tie_break) : NULL;
+    p->expire = expire;
+    p->before = -1;
+    p->has_before = 0;
+    mvccMarkKey(dbid, keyobj);
 }
 
 /* The TTL clock of a hash field: its field TTL register, else its element clock, else the reset clock. */
@@ -7257,8 +7369,9 @@ static void mvccStampElementWrite(struct serverCommand *cmd, robj **argv, int ar
         if (nph) zfree(ph);
         if (elem_write) mvccStreamLastAddWrite(e, cmd, argv, argc, first, stride, elem_off, ts, tie_break);
     } else {
-        mvccClockSet(&e->meta, ts, tie_break);
-        e->expire = mvccMetaCommandExpire(cmd, argv, argc);
+        long long before = -1;
+        int has_before = mvccTtlNoteTake(dbid, argv[1], &before) && !mmOpsHasNewer(dbid, argv[1], ts, tie_break);
+        mvccTtlRegisterSet(e, ts, tie_break, mvccMetaCommandExpire(cmd, argv, argc), has_before, before);
     }
     if (mvccClockIsNewer(ts, tie_break, &e->key)) {
         mvccSetKeyClockAndTieBreak(dbid, argv[1], ts, tie_break);
@@ -7330,7 +7443,10 @@ static robj **mvccBuildFreshElementPayload(struct serverCommand **cmdp, robj **a
     *out_argc = 0;
     mvccKeyElems *e = mvccGetKeyElems(dbid, argv[1], 0);
     if (mvccIsKeyMetaCommand(cmd)) {
-        if (!mvccKeyTTLIsFresh(dbid, argv[1], ts, tie_break)) return NULL;
+        if (!mvccKeyTTLIsFresh(dbid, argv[1], ts, tie_break)) {
+            mvccTtlHistoryAddOld(dbid, argv[1], ts, tie_break, mvccMetaCommandExpire(cmd, argv, argc));
+            return NULL;
+        }
         *out_argc = argc;
         return cloneArgvWithRef(argv, argc);
     }
@@ -7518,6 +7634,111 @@ int replicationMMTtlWriteAfter(int dbid, robj *keyobj, uint64_t ts, const char *
     *wtb = e->meta.tie_break ? sdsnew(e->meta.tie_break) : NULL;
     *expire = e->expire;
     return 1;
+}
+
+/* Return the TTL writes of a key that are not older than the partial write with clock (ts, tie_break), by clock up: the
+ * TTL writes before the last one (e->prev) and the last one (meta, expire). *out: free with replicationMMTtlWritesFree(). */
+int replicationMMTtlWritesAfter(int dbid, robj *keyobj, uint64_t ts, const char *tie_break, mmTtlWrite **out) {
+    *out = NULL;
+    mvccKeyElems *e = mvccGetKeyElems(dbid, keyobj, 0);
+    if (e == NULL || mvccClockIsNewer(ts, tie_break, &e->meta)) return 0;
+    uint32_t first = e->nprev;
+    while (first > 0 && !mvccClockIsNewer(ts, tie_break, &e->prev[first - 1].clock)) first--;
+    int n = (int)(e->nprev - first) + 1;
+    mmTtlWrite *w = zmalloc(sizeof(*w) * n);
+    for (int i = 0; i < n; i++) {
+        const mvccTtlPrev *p = first + i < e->nprev ? &e->prev[first + i] : NULL;
+        const mvccClock *c = p ? &p->clock : &e->meta;
+        w[i].ts = c->ts;
+        w[i].tb = c->tie_break ? sdsnew(c->tie_break) : NULL;
+        w[i].expire = p ? p->expire : e->expire;
+        w[i].before = p ? p->before : e->before;
+        w[i].has_before = p ? p->has_before : e->has_before;
+    }
+    *out = w;
+    return n;
+}
+
+/* Return 1 if the key has a TTL write that is older than the partial write with clock (ts, tie_break) and not older
+ * than the reset clock, with a known TTL: the last such TTL write (e->prev, or the last TTL write), its clock and its TTL. */
+int replicationMMTtlWriteBefore(int dbid, robj *keyobj, uint64_t ts, const char *tie_break, uint64_t *wts, sds *wtb, long long *expire) {
+    mvccKeyElems *e = mvccGetKeyElems(dbid, keyobj, 0);
+    if (e == NULL) return 0;
+    const mvccClock *c = NULL;
+    long long x = MVCC_EXPIRE_UNKNOWN;
+    if (e->meta.ts && mvccClockIsNewer(ts, tie_break, &e->meta)) {
+        c = &e->meta;
+        x = e->expire;
+    } else {
+        for (uint32_t i = e->nprev; i > 0 && c == NULL; i--) {
+            if (!mvccClockIsNewer(ts, tie_break, &e->prev[i - 1].clock)) continue;
+            c = &e->prev[i - 1].clock;
+            x = e->prev[i - 1].expire;
+        }
+    }
+    if (c == NULL || x == MVCC_EXPIRE_UNKNOWN || (mvccClockIsNewer(e->reset.ts, e->reset.tie_break, c) && !mvccClockEqual(&e->reset, c))) return 0;
+    *wts = c->ts;
+    *wtb = c->tie_break ? sdsnew(c->tie_break) : NULL;
+    *expire = x;
+    return 1;
+}
+
+void replicationMMTtlWritesFree(mmTtlWrite *w, int n) {
+    for (int i = 0; i < n; i++) sdsfree(w[i].tb);
+    zfree(w);
+}
+
+/* The runs of the log of a key passed the TTL write with clock (ts, tie_break) in clock order: before is the key TTL just
+ * before it (replicationMMTtlWritesAfter()). */
+void replicationMMTtlWriteSetBefore(int dbid, robj *keyobj, uint64_t ts, const char *tie_break, long long before) {
+    mvccKeyElems *e = mvccGetKeyElems(dbid, keyobj, 0);
+    if (e == NULL) return;
+    long long *bp = NULL;
+    int *hp = NULL;
+    if (e->meta.ts == ts && mvccTieBreakEqual(e->meta.tie_break, tie_break)) {
+        bp = &e->before;
+        hp = &e->has_before;
+    }
+    for (uint32_t i = 0; bp == NULL && i < e->nprev; i++) {
+        if (e->prev[i].clock.ts != ts || !mvccTieBreakEqual(e->prev[i].clock.tie_break, tie_break)) continue;
+        bp = &e->prev[i].before;
+        hp = &e->prev[i].has_before;
+    }
+    if (bp == NULL || (*hp && *bp == before)) return;
+    *bp = before;
+    *hp = 1;
+    mvccMarkKey(dbid, keyobj);
+}
+
+/* Note the TTL of a key before a TTL write of the key runs: a local command (call()) or a replayed write. The stamp of
+ * the write (mvccStampElementWrite()) keeps it as the key TTL just before the write (mvccTtlRegisterSet()), if the log of
+ * the key has no newer entry. Each command and each replayed write replaces the note, so a note of a write that changed
+ * nothing does not stay for a later write. */
+void replicationMMTtlWriteNote(struct serverCommand *cmd, robj **argv, int argc, int dbid) {
+    if (mvcc_ttl_note.key) {
+        sdsfree(mvcc_ttl_note.key);
+        mvcc_ttl_note.key = NULL;
+    }
+    if (cmd == NULL || argc < 2 || dbid < 0 || dbid >= server.dbnum || !replicationMMRules()) return;
+    if (cmd->proc != expireCommand && cmd->proc != pexpireCommand && cmd->proc != expireatCommand && cmd->proc != pexpireatCommand &&
+        cmd->proc != persistCommand && (cmd->proc != getexCommand || argc < 3))
+        return;
+    serverDb *db = createDatabaseIfNeeded(dbid);
+    if (dbFind(db, objectGetVal(argv[1])) == NULL) return;
+    mvcc_ttl_note.dbid = dbid;
+    mvcc_ttl_note.key = sdsdup(objectGetVal(argv[1]));
+    mvcc_ttl_note.ttl = getExpire(db, argv[1]);
+}
+
+/* Take the note of replicationMMTtlWriteNote() for the key. Return 0 if there is no note for it. */
+static int mvccTtlNoteTake(int dbid, robj *keyobj, long long *ttl) {
+    sds key = mvcc_ttl_note.key;
+    if (key == NULL) return 0;
+    mvcc_ttl_note.key = NULL;
+    int same = mvcc_ttl_note.dbid == dbid && sdslen(key) == sdslen(objectGetVal(keyobj)) && !memcmp(key, objectGetVal(keyobj), sdslen(key));
+    sdsfree(key);
+    if (same) *ttl = mvcc_ttl_note.ttl;
+    return same;
 }
 
 static robj **mvccArgv(int argc, const char *name, robj *key) {
@@ -7728,8 +7949,7 @@ static int mvccApplyOldStringDelete(int dbid, robj *keyobj, mvccKeyElems *e, uin
     serverDb *db = createDatabaseIfNeeded(dbid);
     mvccMarkKey(dbid, keyobj);
     if (getExpire(db, keyobj) != -1) mvccExecLocal(dbid, mvccArgv(2, "PERSIST", keyobj), 2);
-    mvccClockSet(&e->meta, ts, tie_break);
-    e->expire = -1;
+    mvccTtlRegisterSet(e, ts, tie_break, -1, 0, 0);
     return 1;
 }
 
@@ -7762,8 +7982,7 @@ static int mvccApplyOldKeyDelete(int dbid, robj *keyobj, uint64_t ts, const char
         if (mvccClockIsNewer(ts, tie_break, &e->value)) mvccClockSet(&e->value, ts, tie_break);
         if (ttl != MVCC_TTL_KEEP && mvccClockIsNewer(ts, tie_break, &e->meta)) {
             mvccSetKeyTTL(dbid, keyobj, ttl);
-            mvccClockSet(&e->meta, ts, tie_break);
-            e->expire = ttl;
+            mvccTtlRegisterSet(e, ts, tie_break, ttl, 0, 0);
         }
         return 1;
     }
@@ -7851,8 +8070,7 @@ static int mvccApplyOldKeyDelete(int dbid, robj *keyobj, uint64_t ts, const char
     mvccClockSet(&e->reset, ts, tie_break);
     if (mvccClockIsNewer(ts, tie_break, &e->value)) mvccClockSet(&e->value, ts, tie_break);
     if (ttl_write) {
-        mvccClockSet(&e->meta, ts, tie_break);
-        e->expire = ttl;
+        mvccTtlRegisterSet(e, ts, tie_break, ttl, 0, 0);
     }
     return 1;
 }
@@ -7958,8 +8176,7 @@ void replicationMVCCKeyExpired(int dbid, robj *keyobj, long long when) {
     mvccKeyElems *e = mvccGetKeyElems(dbid, keyobj, 1);
     if (ts > e->reset.ts) mvccClockSet(&e->reset, ts, NULL);
     if (mvccClockIsNewer(ts, NULL, &e->meta)) {
-        mvccClockSet(&e->meta, ts, NULL);
-        e->expire = -1;
+        mvccTtlRegisterSet(e, ts, NULL, -1, 0, 0);
     }
 }
 
@@ -8126,6 +8343,7 @@ static void mvccGcKeyElemsScan(void *privdata, void *entry) {
         dictReleaseIterator(di);
         mvccFieldTtlCompact(e);
     }
+    if (e->nprev) mvccTtlPrevPrune(e, gc->cutoff, NULL);
     if (e->nlasts && e->lasts[0].clock.ts < gc->cutoff && mvccStreamLastPrune(e, gc->cutoff, NULL, 1)) {
         mvccMarkComposed(mvcc_key);
         mvccGcMarkForReplicas(mvcc_key);
@@ -8299,6 +8517,22 @@ static int mvccDecodeClock(const char **p, const char *end, mvccClock *c) {
     return 1;
 }
 
+static void mvccEncodeTtlBefore(sds *blob, int known, long long before) {
+    uint8_t k = known ? 1 : 0;
+    uint64_t be = htonu64((uint64_t)(known ? before : -1));
+    *blob = sdscatlen(*blob, &k, 1);
+    *blob = sdscatlen(*blob, &be, sizeof(be));
+}
+
+static int mvccDecodeTtlBefore(const char **p, const char *end, int *known, long long *before) {
+    uint8_t k;
+    uint64_t be;
+    if (!mvccDecodeBytes(p, end, &k, 1) || !mvccDecodeBytes(p, end, &be, sizeof(be))) return 0;
+    *known = k != 0;
+    *before = (long long)ntohu64(be);
+    return 1;
+}
+
 /* Save the flush clocks ("mvcc-flush": "<db>:<ts>,..."; in cluster mode "mvcc-slot-flush": "<db>:<first-slot>-<last-slot>:<ts>,...")
  * and the element clocks of each key ("mvcc-elems-N") as RDB AUX fields.
  * mvcc-elems-N: [u32 keylen][mvcc key][key clock][reset clock][meta clock][u32 count] then count x ([u32 len][element][clock]),
@@ -8306,8 +8540,10 @@ static int mvccDecodeClock(const char **p, const char *end, mvccClock *c) {
  * then [u32 count] count x ([u32 len][consumer group][clock]) (the clocks of XGROUP CREATE of a stream on this node),
  * then, only for a stream with a last-ID register or a hash with field TTL registers, [u32 count] count x
  * ([u64 ms][u64 seq][clock]) (mvccStreamLastAdd()),
- * then, only for a hash with field TTL registers, [u32 count] count x ([u32 len][field][clock][i64 TTL])
- * (mvccFieldTtl, the TTL -1: none).
+ * then, only for a hash with field TTL registers or a key with a TTL history, [u32 count] count x
+ * ([u32 len][field][clock][i64 TTL]) (mvccFieldTtl, the TTL -1: none),
+ * then, only for a key with a TTL history, [u8 known][i64 TTL] (the key TTL before the last TTL write) and [u32 count]
+ * count x ([clock][i64 TTL][u8 known][i64 TTL before]) (the TTL writes before the last one, mvccTtlRegisterSet()).
  * An older version ignores these last fields. A value without them has no known type, the key clock as value clock,
  * the TTL of the key, no group clocks, no last-ID register and no field TTL registers.
  * A clock is [u64 ts][u16 tie-break length][tie-break]. All numbers are big endian. */
@@ -8348,7 +8584,8 @@ static sds mvccEncodeKeyElems(sds mvcc_key, mvccKeyElems *e) {
         }
         dictReleaseIterator(ei);
     }
-    if (e->nlasts == 0 && e->fttl == NULL) return blob;
+    int hist = e->nprev || e->has_before;
+    if (e->nlasts == 0 && e->fttl == NULL && !hist) return blob;
     len_be = htonl(e->nlasts);
     blob = sdscatlen(blob, &len_be, sizeof(len_be));
     for (uint32_t i = 0; i < e->nlasts; i++) {
@@ -8356,21 +8593,33 @@ static sds mvccEncodeKeyElems(sds mvcc_key, mvccKeyElems *e) {
         blob = sdscatlen(blob, id_be, sizeof(id_be));
         mvccEncodeClock(&blob, &e->lasts[i].clock);
     }
-    if (e->fttl == NULL) return blob;
-    len_be = htonl((uint32_t)dictSize(e->fttl));
+    if (e->fttl == NULL && !hist) return blob;
+    len_be = htonl(e->fttl ? (uint32_t)dictSize(e->fttl) : 0);
     blob = sdscatlen(blob, &len_be, sizeof(len_be));
-    ei = dictGetIterator(e->fttl);
-    while ((ee = dictNext(ei)) != NULL) {
-        sds name = dictGetKey(ee);
-        mvccFieldTtl *r = dictGetVal(ee);
-        len_be = htonl((uint32_t)sdslen(name));
-        blob = sdscatlen(blob, &len_be, sizeof(len_be));
-        blob = sdscatlen(blob, name, sdslen(name));
-        mvccEncodeClock(&blob, &r->clock);
-        uint64_t ttl_be = htonu64((uint64_t)r->expire);
-        blob = sdscatlen(blob, &ttl_be, sizeof(ttl_be));
+    if (e->fttl) {
+        ei = dictGetIterator(e->fttl);
+        while ((ee = dictNext(ei)) != NULL) {
+            sds name = dictGetKey(ee);
+            mvccFieldTtl *r = dictGetVal(ee);
+            len_be = htonl((uint32_t)sdslen(name));
+            blob = sdscatlen(blob, &len_be, sizeof(len_be));
+            blob = sdscatlen(blob, name, sdslen(name));
+            mvccEncodeClock(&blob, &r->clock);
+            uint64_t ttl_be = htonu64((uint64_t)r->expire);
+            blob = sdscatlen(blob, &ttl_be, sizeof(ttl_be));
+        }
+        dictReleaseIterator(ei);
     }
-    dictReleaseIterator(ei);
+    if (!hist) return blob;
+    mvccEncodeTtlBefore(&blob, e->has_before, e->before);
+    len_be = htonl(e->nprev);
+    blob = sdscatlen(blob, &len_be, sizeof(len_be));
+    for (uint32_t i = 0; i < e->nprev; i++) {
+        mvccEncodeClock(&blob, &e->prev[i].clock);
+        uint64_t ttl_be = htonu64((uint64_t)e->prev[i].expire);
+        blob = sdscatlen(blob, &ttl_be, sizeof(ttl_be));
+        mvccEncodeTtlBefore(&blob, e->prev[i].has_before, e->prev[i].before);
+    }
     return blob;
 }
 
@@ -8567,6 +8816,25 @@ static int mvccDecodeFieldTtls(const char **p, const char *end, mvccKeyElems *e)
     return 1;
 }
 
+/* Decode the TTL history of an mvcc-elems-N value (mvccEncodeKeyElems()). Return 0 if it is not valid. */
+static int mvccDecodeTtlHistory(const char **p, const char *end, mvccKeyElems *e) {
+    uint32_t n_be;
+    if (!mvccDecodeTtlBefore(p, end, &e->has_before, &e->before) || !mvccDecodeBytes(p, end, &n_be, sizeof(n_be))) return 0;
+    for (uint32_t i = 0, n = ntohl(n_be); i < n; i++) {
+        mvccTtlPrev t = {{0, NULL}, 0, 0, 0};
+        uint64_t ttl_be;
+        if (!mvccDecodeClock(p, end, &t.clock) || !mvccDecodeBytes(p, end, &ttl_be, sizeof(ttl_be)) ||
+            !mvccDecodeTtlBefore(p, end, &t.has_before, &t.before)) {
+            zfree(t.clock.tie_break);
+            return 0;
+        }
+        t.expire = (long long)ntohu64(ttl_be);
+        e->prev = zrealloc(e->prev, sizeof(mvccTtlPrev) * (e->nprev + 1));
+        e->prev[e->nprev++] = t;
+    }
+    return 1;
+}
+
 /* Decode one mvcc-elems-N AUX value. Return NULL if it is not valid. */
 static mvccKeyElems *mvccDecodeKeyElems(sds blob, sds *mvcc_key) {
     const char *p = blob, *end = blob + sdslen(blob);
@@ -8606,6 +8874,7 @@ static mvccKeyElems *mvccDecodeKeyElems(sds blob, sds *mvcc_key) {
         if (p < end) ok = mvccDecodeGroupClocks(&p, end, e);
         if (ok && p < end) ok = mvccDecodeStreamLasts(&p, end, e);
         if (ok && p < end) ok = mvccDecodeFieldTtls(&p, end, e);
+        if (ok && p < end) ok = mvccDecodeTtlHistory(&p, end, e);
     }
     if (!ok) {
         sdsfree(*mvcc_key);
@@ -10497,9 +10766,9 @@ static void mvccMergeKeyMeta(serverDb *db, int dbid, robj *keyobj, robj *peer, l
         }
     } else if (mvccClockIsNewer(pe->meta.ts, pe->meta.tie_break, &le->meta)) {
         if (mvccClockChanges(pe->meta.ts, pe->meta.tie_break, &le->meta)) mvccMergeNoteChange();
-        mvccClockSet(&le->meta, pe->meta.ts, pe->meta.tie_break);
         if (peer == NULL) peer_expire = pe->expire != MVCC_EXPIRE_UNKNOWN ? pe->expire : -1;
-        le->expire = peer_expire;
+        mvccTtlRegisterSet(le, pe->meta.ts, pe->meta.tie_break, peer_expire, 0, 0);
+        mvccTtlPrevClear(le);
         if (dbFind(db, objectGetVal(keyobj)) != NULL) {
             robj **ttl = mvccArgv(peer_expire == -1 ? 2 : 3, peer_expire == -1 ? "PERSIST" : "PEXPIREAT", keyobj);
             if (peer_expire != -1) ttl[2] = createStringObjectFromLongLong(peer_expire);
@@ -11145,8 +11414,8 @@ static void mvccMergeRaiseKeyClock(int dbid, robj *keyobj, mvccKeyElems *e, cons
 static void mvccMergeKeepLocalValue(int dbid, robj *keyobj, int ttl_peer, const mvccClock *meta, long long expire) {
     if (!ttl_peer || meta->ts == 0) return;
     mvccKeyElems *e = mvccGetKeyElems(dbid, keyobj, 1);
-    mvccClockSet(&e->meta, meta->ts, meta->tie_break);
-    e->expire = expire;
+    mvccTtlRegisterSet(e, meta->ts, meta->tie_break, expire, 0, 0);
+    mvccTtlPrevClear(e);
     mvccMergeRaiseKeyClock(dbid, keyobj, e, meta);
 }
 
@@ -11189,8 +11458,8 @@ static void mvccMergeTakePeerValue(int dbid, robj *keyobj, const mvccKeyElems *p
         mvccClockSet(&e->reset, value->ts, value->tie_break);
     }
     mvccClockSet(&e->value, value->ts, value->tie_break);
-    mvccClockSet(&e->meta, meta->ts, meta->tie_break);
-    e->expire = expire;
+    mvccTtlRegisterSet(e, meta->ts, meta->tie_break, expire, 0, 0);
+    mvccTtlPrevClear(e);
     e->type = type;
     if (meta_newer) mvccMergeRaiseKeyClock(dbid, keyobj, e, meta);
 }
@@ -11873,8 +12142,7 @@ static void mvccCollectionOldWriteRestore(mvccOldWriteKey *k, int dbid, uint64_t
     mvccClockSet(&e->reset, ts, tie_break);
     if (k->value_ts && mvccClockIsNewer(k->value_ts, k->value_tie_break, &e->value)) mvccClockSet(&e->value, k->value_ts, k->value_tie_break);
     if (k->ttl_write && !mvccClockIsNewer(k->meta.ts, k->meta.tie_break, &(mvccClock){ts, (char *)tie_break})) {
-        mvccClockSet(&e->meta, ts, tie_break);
-        e->expire = o ? getExpire(db, k->key) : -1;
+        mvccTtlRegisterSet(e, ts, tie_break, o ? getExpire(db, k->key) : -1, 0, 0);
     }
     e->type = type;
     mvccMarkKey(dbid, k->key);
@@ -12074,6 +12342,8 @@ static void mvccStampCommandKeys(struct serverCommand *cmd, robj **argv, int arg
         robj *o = dbFind(createDatabaseIfNeeded(dbid), objectGetVal(argv[pos]));
         mvccClockSet(&e->value, ts, tie_break);
         mvccClockSet(&e->reset, ts, tie_break);
+        mvccTtlHistoryForget(e, ts, tie_break);
+        mvccTtlPrevPrune(e, ts, tie_break);
         dictEmpty(e->elems, NULL);
         if (e->fttl) {
             dictRelease(e->fttl);
@@ -18529,8 +18799,7 @@ static int mvccExpireBeforeNewerWrite(int dbid, robj *keyobj) {
         replicationMVCCKeyExpired(dbid, keyobj, when);
         if (!mvccClockIsNewer(e->meta.ts, e->meta.tie_break, &(mvccClock){at.ts, (char *)tb})) {
             mvccExecLocal(dbid, mvccArgv(2, "PERSIST", keyobj), 2);
-            mvccClockSet(&e->meta, at.ts, tb);
-            e->expire = -1;
+            mvccTtlRegisterSet(e, at.ts, tb, -1, 0, 0);
         }
     } else {
         robj *del[2] = {shared.del, keyobj};
@@ -19258,6 +19527,7 @@ static int rreplayApplyPayloadLWW(client *c, struct serverCommand *payload_cmd, 
     if (mvcc_ts > 0) server.cmd_time_snapshot = (mstime_t)(mvcc_ts / 1000);
     mvccExpireHold hold;
     mvccExpireHoldBegin(&hold, payload_cmd, exec_payload_argv, exec_payload_argc, (int)dbid, mvcc_ts, replay_tie_break);
+    replicationMMTtlWriteNote(payload_cmd, exec_payload_argv, exec_payload_argc, (int)dbid);
     server.rreplay_exec_depth++;
     call(exec_client, mvccReplayCallFlags(exec_client));
     server.rreplay_exec_depth--;

@@ -23,6 +23,16 @@ typedef struct mmFieldTtlReg {
     char *tb;
 } mmFieldTtlReg;
 
+/* A TTL write of a key (replicationMMTtlWritesAfter()): its clock, its TTL (-1: none), and the key TTL just before it in
+ * clock order (has_before 0: not known). */
+typedef struct mmTtlWrite {
+    uint64_t ts;
+    char *tb;
+    long long expire;
+    long long before;
+    int has_before;
+} mmTtlWrite;
+
 /* A local partial write of a multi-master node, from mmOpsBeforeCall() to mmOpsCallRelease(). */
 typedef struct mmOpsCall {
     int active;
@@ -33,6 +43,8 @@ typedef struct mmOpsCall {
 } mmOpsCall;
 
 int mmOpsBeforeCall(struct client *c, mmOpsCall *mc);
+int mmOpsHasNewer(int dbid, struct serverObject *key, uint64_t ts, const char *tb);
+void replicationMMTtlWriteNote(struct serverCommand *cmd, struct serverObject **argv, int argc, int dbid);
 void mmOpsAfterCall(struct client *c, mmOpsCall *mc);
 void mmOpsPropagate(mmOpsCall *mc, int target, int slot);
 void mmOpsCallRelease(mmOpsCall *mc);
