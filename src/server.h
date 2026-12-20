@@ -1435,6 +1435,8 @@ typedef struct ClientReplicationData {
 
     replicaCompressionState *repl_compression; /* Primary-side compression state for this link, or NULL for plaintext. */
     mmFlowSource mm_flow;                      /* Multi-master flow control: the lag of this replica (a peer). */
+    long long mm_write_end;                    /* Multi-master: the stream offset at the end of the bytes that the
+                                                  last write to the socket tried to send. */
 } ClientReplicationData;
 
 typedef struct ClientModuleData {

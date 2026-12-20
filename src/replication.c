@@ -14061,15 +14061,22 @@ static size_t mmFlowReplicaHigh(void) {
     return (size_t)(limit / 2);
 }
 
-/* The size of the replication stream to the replica r for the high mark: the bytes that it did not get yet. The memory
- * of its output buffer (getClientOutputBufferMemoryUsage()) also counts the sent part and the free space of the blocks,
- * so a replica that got all the stream can stay above a small mark, and its ACKs keep the link from a stall. */
+/* The size of the replication stream to the replica r for the high mark: the bytes that it did not take. The memory of
+ * its output buffer (getClientOutputBufferMemoryUsage()) also counts the sent part and the free space of the blocks,
+ * so a replica that got all the stream can stay above a small mark, and its ACKs keep the link from a stall. The bytes
+ * that this node did not try to send yet do not count: when the last write to the socket sent all the bytes that it
+ * tried (noteReplicaWriteTry()), the size is 0, because the bytes after it go out with the next write of this event
+ * loop turn (a pipeline of client writes adds them before handleClientsWithPendingWrites()). When the last write did not
+ * send all of them (the socket is full), or a write is in an IO thread, all the unsent bytes count. */
 static size_t mmFlowReplicaUnsent(client *r) {
     if (r->repl_data->ref_repl_buf_node == NULL || listLength(server.repl_buffer_blocks) == 0) return 0;
     replBufBlock *last = listNodeValue(listLast(server.repl_buffer_blocks));
     replBufBlock *cur = listNodeValue(r->repl_data->ref_repl_buf_node);
-    long long unsent = last->repl_offset + (long long)last->used - cur->repl_offset - (long long)r->repl_data->ref_block_pos;
-    return unsent > 0 ? (size_t)unsent : 0;
+    long long sent = cur->repl_offset + (long long)r->repl_data->ref_block_pos;
+    long long unsent = last->repl_offset + (long long)last->used - sent;
+    if (unsent <= 0) return 0;
+    if (r->io_write_state == CLIENT_IDLE && r->repl_data->mm_write_end <= sent) return 0;
+    return (size_t)unsent;
 }
 
 /* Note the end offset of the replication stream with the time, if it moved. The interval is MM_FLOW_CHECK_MS, and
@@ -14721,7 +14728,8 @@ static long long mmFlowTimer(struct aeEventLoop *el, long long id, void *data) {
 /* Return 1 if the command of a client waits for the end of a hold (blockPostponeClient()): a command that can write, of a
  * client of this node or of a slot import (they make frames for the peers). The links between multi-master nodes send
  * no such command (RREPLAY, REPLCONF, REPLICAOF and the stream of the primary are not writes), so the frames of the
- * peers never wait. Each write checks the links first, so a pipeline of writes cannot pass the high mark by much.
+ * peers never wait. Each write checks the links first, so a pipeline of writes cannot pass the high mark by much while
+ * a peer does not take the bytes of the stream (mmFlowReplicaUnsent()).
  * processCommand() checks it before the full replay queue of the primary (MMQUEUEFULL): a write waits while that link
  * catches up, and gets the error only when the link does not catch up (no progress in MM_FLOW_STALL_MS). */
 int replicationMMFlowHolds(int is_may_replicate_command) {

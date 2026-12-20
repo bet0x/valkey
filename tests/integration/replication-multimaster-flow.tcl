@@ -952,7 +952,8 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 # A small repl-backlog-size (16 KB) gives a small size mark for the stream to a peer replica (8 KB). The size counts
 # only the bytes that the replica did not get: the memory of a block of the replication buffer (16 KB) is more than
 # the mark also when the replica got all the stream, and its ACKs keep the link from a stall, so both nodes held the
-# writes for ever.
+# writes for ever. The 10 writes of 1 KB go in one buffer, so they come in one read: the bytes that A did not try to
+# send yet (more than the mark before the writes of the event loop turn) are no size lag.
 start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 repl-backlog-size 16384}} {
 start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 repl-backlog-size 16384}} {
     set A [srv -1 client]
@@ -969,7 +970,14 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
     test {MM flow: the size of the stream to a peer replica is the bytes that it did not get} {
         set sl [expr {[mmf_info $A mm_flow_size_lags] + [mmf_info $B mm_flow_size_lags]}]
         set pad [string repeat x 1000]
-        set w [mmf_writes -1 10 [list set s:@ $pad]]
+        set w [valkey_deferring_client -1]
+        $w select 9
+        $w read
+        set buf {}
+        for {set i 0} {$i < 10} {incr i} { append buf "*3\r\n\$3\r\nset\r\n\$[string length s:$i]\r\ns:$i\r\n\$1000\r\n$pad\r\n" }
+        fconfigure [$w channel] -buffersize 65536
+        $w write $buf
+        $w flush
         wait_for_condition 100 50 {[$B get s:9] eq $pad} else {
             $w close
             fail "the writes wait: [mmf_info $A mm_flow_lag_link] [mmf_info $B mm_flow_lag_link]"

@@ -2798,6 +2798,15 @@ static void advanceReplicaReplBufferCursor(client *c, size_t consumed) {
     c->repl_data->ref_block_pos = remaining;
 }
 
+/* Note the end of the bytes that a write to the socket of the replica c tries to send now: len bytes after its cursor.
+ * With multi-master the flow control counts the unsent bytes of a peer replica only when the last write did not send
+ * all of them (mmFlowReplicaUnsent()): the bytes after the last write wait for the next write of this event loop turn. */
+static void noteReplicaWriteTry(client *c, size_t len) {
+    if (!server.active_replica || !server.multi_master) return;
+    replBufBlock *b = listNodeValue(c->repl_data->ref_repl_buf_node);
+    c->repl_data->mm_write_end = b->repl_offset + (long long)c->repl_data->ref_block_pos + (long long)len;
+}
+
 static void postWriteToReplica(client *c) {
     replicaCompressionState *compression = c->repl_data->repl_compression;
     if (c->write_flags & WRITE_FLAGS_COMPRESSION_ERROR) {
@@ -2954,6 +2963,7 @@ static void writeToReplicaCompressed(client *c) {
     }
 
     if (batch_uncompressed_bytes == 0) return;
+    noteReplicaWriteTry(c, batch_uncompressed_bytes);
 
     /* Drain codec-buffered bytes so the whole batch lands in out_buf. Codecs
      * that need bounded frames for integrity retain history across small write
@@ -3011,6 +3021,7 @@ static void writeToReplica(client *c) {
     /* Handle the single block case */
     if (first_node == last_node) {
         replBufBlock *b = listNodeValue(first_node);
+        noteReplicaWriteTry(c, last_pos - c->repl_data->ref_block_pos);
         c->nwritten = connWrite(c->conn, b->buf + c->repl_data->ref_block_pos, last_pos - c->repl_data->ref_block_pos);
         if (c->nwritten <= 0) {
             c->write_flags |= WRITE_FLAGS_WRITE_ERROR;
@@ -3044,6 +3055,7 @@ static void writeToReplica(client *c) {
     }
 
     if (total_bytes == 0) return;
+    noteReplicaWriteTry(c, (size_t)total_bytes);
 
     ssize_t totwritten = 0;
     while (iovcnt > 0) {
