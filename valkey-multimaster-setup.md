@@ -260,6 +260,12 @@ The section starts with a summary for a quick check (for example a health check 
   - `degraded`: a peer link is not up
   - `syncing`: a peer link needs a full sync or a repair of lost frames
   - `ok`
+
+  A hold of flow control (note 21) is not a state of `mm_status`: the status stays (for example `ok`) while the
+  client writes wait (no error). A hold slows the writes while a link catches up, and a link that does not catch up
+  stops to hold after 2 seconds (`mm_flow_stalls`); the states above give the faults. Use `mm_flow_holding:1` as the
+  signal of a hold now, and `mm_flow_holds` and `mm_flow_hold_ms` for the trend. A tool that shows a warning for a
+  hold reads `mm_flow_holding`.
 - `mm_ready`: 1 if the node answers reads and writes now (not `loading`, `merging`, `clock_skew` or `queue_full`). A node with a peer link down is ready: it keeps the writes for the peer.
 - `mm_synced`: 1 if the node is ready, all peer links are up, no divergence, and no sync or repair waits.
 - `mm_peers_configured`, `mm_peers_connected`, `mm_pending_frames` (frames without ACK in the queues of all
