@@ -651,7 +651,8 @@ void mmEpochSettle(void) {
  * argv. A pending change of a key of the write gets ts as its cause. Then for each tracked epoch with a boundary after
  * ts:
  * - ts in the last second before the boundary: the key is excluded from the epoch, if its key clock is still older than
- *   that second (the write did not change the key clock) or if the key is frozen (the write came after a newer write)
+ *   that second (the write did not change the key clock), or was older at the start of the execution unit (a newer
+ *   write of the unit must not freeze it), or if the key is frozen (the write came after a newer write)
  * - ts older: a frozen key makes the epoch not valid, the node cannot know the state of the key at the cut
  * A write older than the boundary of an epoch that has a flush after its boundary (flush_cut) makes the epoch not
  * valid: the sum of the flushed keys has the state from before the write.
@@ -682,6 +683,7 @@ void mmEpochWriteTouched(struct serverCommand *cmd, robj **argv, int argc, int d
         }
         if (!any) continue;
         long long w = mmeWin(mmeClockOf(mk));
+        if (pe && mmeWin(pe->clock) < w) w = mmeWin(pe->clock);
         for (int i = 0; i < mme.nep; i++) {
             mmeEpoch *e = &mme.ep[i];
             if (!e->valid || ts >= mmeBoundary(e)) continue;

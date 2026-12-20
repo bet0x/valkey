@@ -293,6 +293,42 @@ start_server [list overrides $mm_epoch_overrides] {
         assert_equal [lsort [$nodeA hgetall ep:late2:h]] [lsort [$nodeC hgetall ep:late2:h]]
     }
 
+    test {MM epoch: a write of the last second before a boundary and a newer write of a key that a node applies in one execution unit put the key out of the epoch on all nodes} {
+        $nodeA set ep:late3:s a
+        $nodeA sadd ep:late3:set m1 m2
+        after 2500
+        set mismatches {}
+        set compared {}
+        foreach r $nodes {
+            lappend mismatches [status $r mm_epoch_mismatches]
+            lappend compared [status $r mm_epoch_compared]
+        }
+        # A writes the keys 300 ms before a boundary T (the key clocks go to the last second before T) and again 100 ms
+        # after T. C gets all writes after T.
+        mm_epoch_wait_ms 650 700
+        mm_net_cut $net {2} {0 1} drop
+        $nodeA set ep:late3:s b
+        $nodeA srem ep:late3:set m1 m2
+        mm_epoch_wait_ms 100 150
+        $nodeA set ep:late3:s c
+        $nodeA sadd ep:late3:set m3
+        after 200
+        mm_net_heal $net
+        wait_for_condition 100 100 {
+            [status $nodeA mm_epoch_compared] > [lindex $compared 0] + 6 &&
+            [status $nodeB mm_epoch_compared] > [lindex $compared 1] + 6 &&
+            [status $nodeC mm_epoch_compared] > [lindex $compared 2] + 6
+        } else {
+            fail "the nodes do not compare epochs after the late writes"
+        }
+        foreach r $nodes m $mismatches {
+            assert_equal $m [status $r mm_epoch_mismatches]
+            assert_equal OK [$r debug mm-digest-check]
+        }
+        assert_equal c [$nodeC get ep:late3:s]
+        assert_equal m3 [$nodeC smembers ep:late3:set]
+    }
+
     test {MM epoch: a divergence under writes on all nodes is confirmed in a bounded time} {
         set start [clock milliseconds]
         $nodeB debug populate 50 ep:div
