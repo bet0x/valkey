@@ -829,6 +829,31 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         assert_equal OK [r debug mm-ops-check]
         $peer close
     }
+
+    test {MM ops: the active expire does not remove a hash field that a late frame can need before the GC passes its expire} {
+        set peer [mmo_peer 0]
+        set t [expr {[clock microseconds] - 10000000}]
+        set x [expr {($t + 3000000) / 1000}]
+        mmo_apply $peer o:fcron [list "$t HSET KEY g 1" "[expr {$t + 100}] HSETEX KEY PXAT $x FIELDS 1 f 1"]
+        mmo_apply $peer o:fcron2 [list "$t HSETEX KEY PXAT $x FIELDS 1 f 1"]
+        set n [s expired_fields]
+        for {set i 0} {$i < 10 && [s expired_fields] == $n} {incr i} { after 100 }
+        mmo_apply $peer o:fcron [list "[expr {$t + 5000000}] OP HINCRBY f 5" "[expr {$t + 2000000}] OP HINCRBY f 3" "[expr {$t + 1000000}] OP HINCRBY f 2" "[expr {$t + 6000000}] OP HINCRBY f 7"]
+        assert_equal {{f 12 -1 g 1 -1} -1} [mmo_fields r o:fcron]
+        mmo_apply $peer o:fcron2 [list "[expr {$t + 1000000}] OP HINCRBY f 2"]
+        assert_equal {{} -1} [mmo_fields r o:fcron2]
+        assert_equal 1 [r exists o:fcron2]
+        r config set mvcc-tombstone-max-age 1
+        r debug mm-gc-pause 0
+        wait_for_condition 50 100 {[r exists o:fcron2] == 0} else {
+            fail "the hash field expire is not done after the GC passed it"
+        }
+        r debug mm-gc-pause 1
+        r config set mvcc-tombstone-max-age 86400
+        assert_equal {{f 12 -1 g 1 -1} -1} [mmo_fields r o:fcron]
+        assert_equal OK [r debug mm-ops-check]
+        $peer close
+    }
 }
 
 start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no}} {

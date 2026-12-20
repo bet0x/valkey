@@ -7960,6 +7960,20 @@ static int mvccGcPassed(uint64_t ts) {
     return mvcc_gc.active && ts <= mvcc_gc.cutoff;
 }
 
+/* With the multi-master rules a hash field expire outside the runs of the op log (the active expire, the reclaim before
+ * an HDEL of the primary) removes only the fields whose expire clock (mmExpireClock()) the GC cutoff passed: until then
+ * a frame that is older than the expire can arrive, and its run needs the field with its old value and TTL (spec 017).
+ * The field stays hidden from reads after its TTL. Return the time up to which such an expire removes fields: now, an
+ * earlier time, or -1 (none: no cutoff, a GC pause, a pause of the replication, or frames of an input batch wait). */
+long long replicationMMFieldReclaimTime(long long now) {
+    if (!server.active_replica || !server.multi_master) return now;
+    if (!mvcc_gc.active || mvcc_gc.cutoff < 999 || server.debug_mm_gc_pause || server.mm_ops_pending ||
+        isPausedActions(PAUSE_ACTION_REPLICA))
+        return -1;
+    long long until = (long long)((mvcc_gc.cutoff - 999) / 1000);
+    return until < now ? until : now;
+}
+
 /* Return 1 if the key clock GC has work: the current or the last full scan found tombstones that it removes, or that
  * it cannot remove during a pause. The digest of the node then changes without new frames, and a peer that processed
  * the same frames can have a different digest for some time (mmDigestCompare()). */

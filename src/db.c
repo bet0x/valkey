@@ -2228,10 +2228,15 @@ int propagateFieldsDeletion(serverDb *db, robj *o, size_t n_fields, robj *fields
  *  - propagates HDEL commands for deleted fields if the key remains, or DEL if the key is fully deleted
  *
  * Batching avoids large stack allocations while allowing max_entries to be arbitrarily large.
+ * With the multi-master rules only the fields whose expire the GC cutoff passed go (replicationMMFieldReclaimTime()).
  * Returns the total number of expired fields removed. */
 size_t dbReclaimExpiredFields(robj *o, serverDb *db, mstime_t now, unsigned long max_entries, int didx) {
     size_t total_expired = 0;
     bool deleteKey = false;
+    if (server.active_replica && server.multi_master) {
+        now = replicationMMFieldReclaimTime(now);
+        if (now < 0) return 0;
+    }
 
     while (max_entries > 0) {
         /* Process in batches to avoid large stack allocations. */

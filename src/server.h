@@ -3947,6 +3947,7 @@ static inline uint64_t mmExpireClock(long long when) {
 void replicationMVCCTombstoneCron(void);
 void replicationMVCCGcCron(void);
 int mvccGcBusy(void);
+long long replicationMMFieldReclaimTime(long long now);
 unsigned long long mvccGcKeyClockScans(void);
 size_t rreplaySeenRangeCount(void);
 int replicationMMFlowHolds(int is_may_replicate_command);
