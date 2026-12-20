@@ -7052,13 +7052,10 @@ void replicationMMFieldTtlCross(int dbid, robj *key, sds name) {
 static int mvccKeyExpireAt(int dbid, robj *keyobj, long long when, mvccClock *at);
 static int mvccAfterExpire(uint64_t ts, const char *tie_break, const mvccClock *at, int late);
 
-/* The names of the elements of a key with an element clock after the clock (ts, tie_break), and with when >= 0 also after
- * the expire of the key at the TTL when (mvccKeyExpireAt()) if that expire is before the clock: the full writes of
- * elements that came after an expire are in the key that the expire made empty. Return their number (*names: free each
- * name and the array). */
-int replicationMMElemsAfter(int dbid, robj *key, uint64_t ts, const char *tie_break, long long when, sds **names) {
+/* The names of the elements of the element entry e of a key with an element clock after the clock (ts, tie_break), or
+ * after the expire of the key at the TTL when (see replicationMMElemsAfter()). */
+static int mvccElemsAfter(int dbid, robj *key, mvccKeyElems *e, uint64_t ts, const char *tie_break, long long when, sds **names) {
     *names = NULL;
-    mvccKeyElems *e = mvccGetKeyElems(dbid, key, 0);
     if (e == NULL || dictSize(e->elems) == 0) return 0;
     mvccClock at = {ts, (char *)tie_break}, ex = {0, NULL};
     int late = when >= 0 ? mvccKeyExpireAt(dbid, key, when, &ex) : 0;
@@ -7075,6 +7072,14 @@ int replicationMMElemsAfter(int dbid, robj *key, uint64_t ts, const char *tie_br
     dictReleaseIterator(di);
     zfree(ex.tie_break);
     return n;
+}
+
+/* The names of the elements of a key with an element clock after the clock (ts, tie_break), and with when >= 0 also after
+ * the expire of the key at the TTL when (mvccKeyExpireAt()) if that expire is before the clock: the full writes of
+ * elements that came after an expire are in the key that the expire made empty. Return their number (*names: free each
+ * name and the array). */
+int replicationMMElemsAfter(int dbid, robj *key, uint64_t ts, const char *tie_break, long long when, sds **names) {
+    return mvccElemsAfter(dbid, key, mvccGetKeyElems(dbid, key, 0), ts, tie_break, when, names);
 }
 
 /* A field TTL write stamps the field TTL register of each field, not the element clock: the TTL write does not make the
@@ -10697,6 +10702,7 @@ static void mvccBuildPeerOps(const rdbSaveInfo *rsi) {
  * peer (mmOpsMergePeerKey()). Return 0 if the key did not exist before the peer writes. */
 static int mvccMergePeerOps(int dbid, sds key, robj **valp, long long *expire, const rdbSaveInfo *rsi) {
     mvccBuildPeerOps(rsi);
+    mvccBuildPeerKeyElems(rsi);
     if (mvcc_peer_ops == NULL) return 1;
     robj keyobj;
     initStaticStringObject(keyobj, key);
@@ -10746,6 +10752,17 @@ static mvccKeyElems *mvccFindPeerKeyElems(const rdbSaveInfo *rsi, sds mvcc_key) 
     mvccBuildPeerKeyElems(rsi);
     dictEntry *de = mvcc_peer_elems ? dictFind(mvcc_peer_elems, mvcc_key) : NULL;
     return de ? dictGetVal(de) : NULL;
+}
+
+/* In a merge: the names of the elements of a key of the peer RDB with a peer element clock after the clock (ts,
+ * tie_break). Return their number (*names: free each name and the array). */
+int replicationMMPeerElemsAfter(int dbid, robj *key, uint64_t ts, const char *tie_break, sds **names) {
+    *names = NULL;
+    if (mvcc_peer_elems == NULL) return 0;
+    sds mk = mvccComposeKey(dbid, key);
+    dictEntry *de = dictFind(mvcc_peer_elems, mk);
+    sdsfree(mk);
+    return de ? mvccElemsAfter(dbid, key, dictGetVal(de), ts, tie_break, -1, names) : 0;
 }
 
 /* Merge a list key with the list of the peer (NULL if the peer has no key): mmListMerge(), then the clocks and the TTL. */

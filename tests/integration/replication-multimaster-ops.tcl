@@ -2531,6 +2531,50 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 }
 }
 
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    test {MM ops: a full sync with merge undoes a peer entry that expired the key and keeps the newer element writes of the peer} {
+        set A [srv -1 client]
+        set B [srv 0 client]
+        $A select 9
+        $B select 9
+        $A debug mm-gc-pause 1
+        $B debug mm-gc-pause 1
+        set t [expr {[clock microseconds] + 70000000}]
+        set o [format "7%039d" [incr ::mmo_ocount]]
+        set w "[expr {$t + 10}] @$o PEXPIREAT KEY [expr {$t / 1000 + 50}]"
+        set cases [list \
+            g7:h [list "$t @$o HSET KEY f 1" $w] [list "[expr {$t + 200000}] OP HINCRBYFLOAT f 0.5" "[expr {$t + 300000}] HSET KEY h 1"] \
+                [list "[expr {$t + 100000}] OP HINCRBY g 2"] {hash {f 0.5 g 2 h 1}} \
+            g7:hd [list "$t @$o HSET KEY f 1 h 9" $w] [list "[expr {$t + 200000}] OP HINCRBYFLOAT f 0.5" "[expr {$t + 300000}] HDEL KEY h"] \
+                [list "[expr {$t + 100000}] OP HINCRBY g 2"] {hash {f 0.5 g 2}} \
+            g7:z [list "$t @$o ZADD KEY 1 a" $w] [list "[expr {$t + 200000}] OP ZINCRBY 2 b" "[expr {$t + 300000}] ZADD KEY 1 c"] \
+                [list "[expr {$t + 100000}] OP ZINCRBY 5 a"] {zset {c 1 b 2 a 5}} \
+        ]
+        set pa [mmo_peer -1]
+        set pb [mmo_peer 0]
+        foreach {k base fb fa want} $cases {
+            set rid $::mmo_rid
+            mmo_apply $pa $k $base
+            set ::mmo_rid $rid
+            mmo_apply $pb $k $base
+            mmo_apply $pb $k $fb
+            mmo_apply $pa $k $fa
+        }
+        $pa close
+        $pb close
+        $A replicaof add [srv 0 host] [srv 0 port]
+        wait_for_condition 100 100 {[status $A master_link_status] eq {up}} else {fail "no link"}
+        wait_for_condition 50 100 {[status $A mm_merge_in_progress] == 0} else {fail "the merge does not end"}
+        foreach {k base fb fa want} $cases {
+            assert_equal [list {*}$want -1] [mmo_value $A $k]
+        }
+        assert_equal OK [$A debug mm-ops-check]
+        assert_equal 0 [count_log_message -1 "peer log of partial writes of a key is not valid"]
+    }
+}
+}
+
 source tests/support/aofmanifest.tcl
 
 proc mmo_bstr {s} {

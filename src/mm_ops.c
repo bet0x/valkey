@@ -55,6 +55,7 @@ int replicationMMOpIsFresh(int dbid, robj *keyobj, sds elem, uint64_t ts, const 
 int replicationMMTtlWriteAfter(int dbid, robj *keyobj, uint64_t ts, const char *tie_break, uint64_t *wts, sds *wtb, long long *expire);
 int replicationMMWriteElems(struct serverCommand *cmd, robj **argv, int argc, sds **elems);
 int replicationMMElemsAfter(int dbid, robj *key, uint64_t ts, const char *tie_break, long long when, sds **names);
+int replicationMMPeerElemsAfter(int dbid, robj *key, uint64_t ts, const char *tie_break, sds **names);
 int replicationMMFieldTtlRegs(int dbid, robj *key, uint64_t ts, const char *tie_break, sds *elems, int nelems, mmFieldTtlReg **out);
 void replicationMMFieldTtlCross(int dbid, robj *key, sds name);
 robj **replicationMMFullKeyArgv(int dbid, robj *key, int *argcp);
@@ -3738,6 +3739,52 @@ static robj *mmoOwnRawString(robj *v) {
     return raw;
 }
 
+/* The merge undo of a peer entry en that expired the key restores the dump old: the elements with a peer element clock
+ * after the entry (replicationMMPeerElemsAfter()) get their state in v, the value before the undo (a missing element is
+ * removed), as mmoKeptSave() and mmoKeptPut() do in the database. Return old, or NULL if it has no elements. */
+static robj *mmoKeptOnValue(robj *old, robj *v, mmoEntry *en, robj *key, int dbid) {
+    if ((old->type != OBJ_HASH && old->type != OBJ_ZSET && old->type != OBJ_SET) || (v && v->type != old->type)) return old;
+    sds *names;
+    int n = replicationMMPeerElemsAfter(dbid, key, en->ts, en->tb, &names);
+    server.mm_field_expire_hold++;
+    for (int i = 0; i < n; i++) {
+        sds name = names[i];
+        if (old->type == OBJ_HASH) {
+            unsigned char *vstr = NULL;
+            unsigned int vlen = 0;
+            long long vll = 0, ttl = EXPIRY_NONE;
+            if (v && hashTypeGetValue(v, name, &vstr, &vlen, &vll, &ttl) == C_OK) {
+                bool expired = false;
+                sds val = vstr ? sdsnewlen(vstr, vlen) : sdsfromlonglong(vll);
+                hashTypeSet(old, name, val, ttl, HASH_SET_COPY, &expired);
+                sdsfree(val);
+            } else {
+                hashTypeDelete(old, name);
+            }
+        } else if (old->type == OBJ_ZSET) {
+            double score;
+            int out = 0;
+            if (v && zsetScore(v, name, &score) == C_OK)
+                zsetAdd(old, score, name, ZADD_IN_NONE, &out, NULL);
+            else
+                zsetDel(old, name);
+        } else if (v && setTypeIsMember(v, name)) {
+            setTypeAdd(old, name);
+        } else {
+            setTypeRemove(old, name);
+        }
+        sdsfree(name);
+    }
+    server.mm_field_expire_hold--;
+    zfree(names);
+    unsigned long len = old->type == OBJ_HASH ? hashTypeLength(old) : (old->type == OBJ_ZSET ? zsetLength(old) : setTypeSize(old));
+    if (len == 0) {
+        decrRefCount(old);
+        return NULL;
+    }
+    return old;
+}
+
 /* Undo one peer entry on a loaded value that is not in the database. Return the new value (NULL: no key). */
 static robj *mmoUndoOnValue(robj *v, long long *expire, mmoEntry *en, robj *key, int dbid) {
     if (mmoUndoesValue(en) && v) {
@@ -3806,9 +3853,10 @@ static robj *mmoUndoOnValue(robj *v, long long *expire, mmoEntry *en, robj *key,
     if (en->flags & MMO_EXPIRED) {
         robj *old = mmoLoadDump(mmoDump(en), key, dbid);
         if (old) {
+            old = mmoKeptOnValue(old, v, en, key, dbid);
             if (v) decrRefCount(v);
             v = old;
-            *expire = mmoExpire(en);
+            *expire = old ? mmoExpire(en) : -1;
         }
     }
     return v;
