@@ -103,6 +103,28 @@ start_server {overrides {save {}}} {
         assert_morethan [mmi_link $nodeA $nodeC_port offset] 1000000000000
     }
 
+    test {MM INFO: a plain replica of a multi-master node keeps no frames for an ACK} {
+        start_server {overrides {save {}}} {
+            set replica [srv 0 client]
+            $replica replicaof $nodeA_host $nodeA_port
+            wait_for_condition 100 100 {
+                [status $replica master_link_status] eq {up}
+            } else {
+                fail "the plain replica did not connect"
+            }
+            assert_equal 1 [status $replica configured_upstreams]
+            for {set i 0} {$i < 100} {incr i} {$nodeA set "plain:$i" v}
+            for {set i 0} {$i < 100} {incr i} {$nodeB set "plainb:$i" v}
+            mmi_wait_keys [list $nodeA $nodeB $nodeC $replica] [$nodeA dbsize]
+            wait_for_ofs_sync $nodeA $replica
+            assert_equal disabled [status $replica mm_status]
+            assert_equal 0 [status $replica mm_pending_frames]
+            assert_equal 0 [mmi_link $replica $nodeA_port replay_pending_frames]
+            assert_equal 0 [status $replica upstream_runtime_replay_pending_frames]
+        }
+    }
+
+
     test {MM INFO: a down link counts last_io_seconds_ago from its last I/O and gives down_seconds} {
         assert_equal 0 [mmi_link $nodeA $nodeC_port down_seconds]
         assert_lessthan_equal [mmi_link $nodeA $nodeC_port last_io_seconds_ago] 2

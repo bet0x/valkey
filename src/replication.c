@@ -15032,6 +15032,9 @@ static unsigned long long rreplayParseFrameReplayId(robj **argv, int argc) {
 
 /* Send a frame to each upstream link except exclude, and queue it for ACK if queue_if_disconnected. Not in cluster
  * mode: there each node sends its own frames to each peer cluster, and does not relay (C4 of 008).
+ * Only a multi-master node queues: it alone has forward links that send the queue and get the ACKs. A plain replica
+ * of a multi-master node relays the frames of its primary link here, and its queue grew to rreplay-pending-max-entries
+ * with frames that no link sends.
  * A relayed frame (relay_origin set) goes only to the upstreams on the link-state tree of its origin (mmLinkStateRelays()).
  * Without upstream runtimes (older state), send it only to the connected primary. Return the number of links that got it. */
 static int fanoutRReplayFrameToUpstreams(const sds frame, unsigned long long replay_id, client *exclude, int queue_if_disconnected, sds relay_origin, const sds ref) {
@@ -15057,7 +15060,7 @@ static int fanoutRReplayFrameToUpstreams(const sds frame, unsigned long long rep
             }
 
             rreplayPendingFrame *queued_entry = NULL;
-            if (queue_if_disconnected && replay_id > 0) {
+            if (queue_if_disconnected && replay_id > 0 && server.active_replica && server.multi_master) {
                 queued_entry = upstreamRuntimeQueueReplayFrame(runtime, replay_id, frame);
             }
             int link_up = runtime->link_client && runtime->link_client->conn &&

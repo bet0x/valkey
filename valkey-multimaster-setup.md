@@ -262,7 +262,10 @@ The section starts with a summary for a quick check (for example a health check 
   - `ok`
 - `mm_ready`: 1 if the node answers reads and writes now (not `loading`, `merging`, `clock_skew` or `queue_full`). A node with a peer link down is ready: it keeps the writes for the peer.
 - `mm_synced`: 1 if the node is ready, all peer links are up, no divergence, and no sync or repair waits.
-- `mm_peers_configured`, `mm_peers_connected`, `mm_pending_frames` (frames without ACK), `mm_origin_id`.
+- `mm_peers_configured`, `mm_peers_connected`, `mm_pending_frames` (frames without ACK in the queues of all
+  upstreams), `mm_origin_id`. Only a multi-master node keeps frames until an ACK: on a plain replica of a multi-master
+  node (`mm_status:disabled`) and on an active replica without multi-master, `mm_pending_frames` and the
+  `replay_pending_frames` of each `master_<n>` line are always 0 (the fields stay, with the value 0).
 
 ```bash
 valkey-cli -p 6379 INFO multimaster | head -8
@@ -296,6 +299,8 @@ Other fields (among others):
   - `down_seconds`: `0` while the link is up, else the seconds since the link stopped; `-1` if the link was never up
     (for the stream line: since this node got its primary, as `master_link_down_since_seconds`).
   - `replay_tx_frames`: frames that this node sent on its forward link to the upstream.
+  - `replay_pending_frames`: frames in the queue of the upstream that wait for its ACK (0 on a node without
+    multi-master).
   - `replay_rx_frames`: frames that this node received from the upstream and processed: on the stream link and on the
     peer link, each `RREPLAY` frame (with a payload or a reference frame `MMREF`) and each `MMOP`, `LISTOP` and
     `MVCCSTATE` frame. A command in the payload of an `RREPLAY` frame is not a frame of its own. The totals of all
