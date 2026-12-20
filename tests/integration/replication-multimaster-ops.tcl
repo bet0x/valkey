@@ -3669,7 +3669,9 @@ start_server {overrides {save {}}} {
 }
 }
 
-start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no appendonly yes aof-use-rdb-preamble no appendfsync always}} {
+# mvcc-tombstone-max-age 0: a node without peers then has no GC cutoff, and the GC does not move the floor after the
+# restart. The floor after the load is then the saved floor and nothing else.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no appendonly yes aof-use-rdb-preamble no appendfsync always mvcc-tombstone-max-age 0}} {
     test {MM ops: the RDB and the AOF keep the GC floor} {
         assert_equal 0 [status r mm_ops_gc_floor]
         assert_equal OK [r debug mm-ops-gc 123456]
@@ -3732,7 +3734,8 @@ start_server {overrides {save {} repl-diskless-sync-delay 0}} {
 }
 }
 
-start_server {tags {"repl external:skip"} overrides {active-replica yes multi-master yes replica-read-only no}} {
+# mvcc-tombstone-max-age 0: as above, the GC does not move the floor after the restart.
+start_server {tags {"repl external:skip"} overrides {active-replica yes multi-master yes replica-read-only no mvcc-tombstone-max-age 0}} {
     test {MM ops: a restart from the RDB keeps the GC floor} {
         assert_equal OK [r debug mm-ops-gc 777]
         r save
