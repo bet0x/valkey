@@ -436,6 +436,96 @@ start_server {overrides {save {}}} {
 }
 }
 
+# Each node removes a tombstone when its own GC cutoff passes the clock of the tombstone, and the cutoffs of two nodes
+# move at other times. A frame of a test origin that sends no heartbeat stops the progress clock of both nodes: the GC
+# of A removes the tombstones at their age (mvcc-tombstone-max-age 1), and B (no age cutoff) keeps them. The two nodes
+# processed the same frames and their GCs have no work, but the digests are different: the check at the same progress
+# must wait until the GCs removed the same key clocks (REPLCONF mm-gc).
+start_server {tags {"repl external:skip"} overrides {save {}}} {
+start_server {overrides {save {}}} {
+    set nodeA [srv -1 client]
+    set nodeB [srv 0 client]
+    foreach n [list $nodeA $nodeB] {
+        $n config set active-replica yes
+        $n config set multi-master yes
+        $n config set replica-read-only no
+        $n config set repl-diskless-sync-delay 0
+        $n config set mm-divergence-confirm-time 1
+    }
+    set idA [status $nodeA mm_origin_id]
+    set idB [status $nodeB mm_origin_id]
+    $nodeA replicaof add [srv 0 host] [srv 0 port]
+    $nodeB replicaof add [srv -1 host] [srv -1 port]
+    wait_for_condition 100 100 {
+        [status $nodeA master_link_status] eq {up} && [status $nodeB master_link_status] eq {up} &&
+        [mm_digests_match $nodeA $nodeB $idA $idB]
+    } else {
+        fail "the 2-node mesh did not connect"
+    }
+
+    test {MM GC: no divergence at the same progress while one node keeps tombstones that the GC of the other removed} {
+        $nodeA config set mvcc-tombstone-max-age 1
+        $nodeB config set mvcc-tombstone-max-age 0
+        set origin 7777777777777777777777777777777777777777
+        foreach n [list $nodeA $nodeB] {$n config set multi-master-no-forward yes}
+        set now [clock microseconds]
+        foreach i {-1 0} {
+            set peer [valkey_client $i]
+            assert_equal OK [$peer replconf capa rreplay-peer]
+            $peer rreplay $origin 9 1 $now SET mm:gcskew:o 1
+            $peer close
+        }
+        foreach n [list $nodeA $nodeB] {$n config set multi-master-no-forward no}
+        set before [s 0 mvcc_key_clock_entries]
+        for {set i 0} {$i < 100} {incr i} {
+            $nodeA set mm:gcskew:$i $i
+            $nodeA del mm:gcskew:$i
+        }
+        wait_for_condition 100 100 {
+            [s 0 mvcc_key_clock_entries] == $before + 100 && [status $nodeA mm_applied_digest] eq [status $nodeB mm_applied_digest]
+        } else {
+            fail "the tombstones did not get to B"
+        }
+        wait_for_condition 50 100 {
+            [s -1 mvcc_key_clock_entries] <= $before
+        } else {
+            fail "the GC of A did not remove the tombstones"
+        }
+        after 4000
+        assert_equal [expr {$before + 100}] [s 0 mvcc_key_clock_entries]
+        assert_equal [status $nodeA mm_applied_digest] [status $nodeB mm_applied_digest]
+        assert {[status $nodeA mm_digest] ne [status $nodeB mm_digest]}
+        assert_equal 0 [s -1 mvcc_gc_busy]
+        assert_equal 0 [s 0 mvcc_gc_busy]
+        assert_equal 0 [mm_origin_field $nodeA $idB gc_settled]
+        assert_equal 0 [mm_origin_field $nodeB $idA gc_settled]
+        assert_equal 0 [s -1 mm_divergence_detected]
+        assert_equal 0 [s 0 mm_divergence_detected]
+        $nodeB config set mvcc-tombstone-max-age 1
+        wait_for_condition 50 100 {
+            [s 0 mvcc_key_clock_entries] == [s -1 mvcc_key_clock_entries] && [mm_digests_match $nodeA $nodeB $idA $idB] &&
+            [mm_origin_field $nodeA $idB gc_settled] == 1 && [mm_origin_field $nodeB $idA gc_settled] == 1
+        } else {
+            fail "the GC of B did not remove the tombstones: [s 0 mvcc_key_clock_entries] [s -1 mvcc_key_clock_entries]"
+        }
+        assert_equal 0 [s -1 mm_divergence_detected]
+        assert_equal 0 [s 0 mm_divergence_detected]
+    }
+
+    test {MM GC: REPLCONF mm-gc} {
+        set peer [valkey_client -1]
+        assert_error {*valid only on a multi-master peer link*} {$peer replconf mm-gc 1:0}
+        assert_equal OK [$peer replconf uuid 8888888888888888888888888888888888888888]
+        assert_equal OK [$peer replconf capa rreplay-peer]
+        assert_equal OK [$peer replconf mm-gc 5:0]
+        assert_error {*Invalid REPLCONF mm-gc value*} {$peer replconf mm-gc 5}
+        assert_error {*Invalid REPLCONF mm-gc value*} {$peer replconf mm-gc 5:x}
+        assert_error {*Invalid REPLCONF mm-gc value*} {$peer replconf mm-gc -5:0}
+        $peer close
+    }
+}
+}
+
 # A tree: node A forwards its frames to its upstream B and gets the frames of B only in the stream of B. Only B compares
 # the digests (A sends REPLCONF mm-digest to B), so A learns of a divergence from the reply of B.
 start_server {tags {"repl external:skip"} overrides {save {}}} {

@@ -96,6 +96,7 @@ static void mmSlotAppliedMerge(const rdbSaveInfo *rsi);
 static void mmClusterSendWaiting(int force);
 static int mmClusterLinkCheck(valkeyUpstreamRuntime *runtime, const unsigned char *own, uint64_t *progressp, uint64_t *digestp);
 static uint64_t *mmClusterSlotGcCutoffs(void);
+static void mvccGcDigestState(uint64_t *cutoff, uint64_t *removed);
 static void mmClusterUnlinkReceive(sds origin, unsigned long long claim);
 static int mmMergeSessionRunsFor(const char *host, int port);
 static sds mmSlotRangesEncode(const unsigned char *bits);
@@ -1240,6 +1241,7 @@ static valkeyUpstreamRuntime *ensureUpstreamRuntimeEntry(const char *host, int p
     runtime->mm_cover_runs = NULL;
     runtime->mm_clock_unsupported = 0;
     runtime->mm_digest_unsupported = 0;
+    runtime->mm_gc_unsupported = 0;
     runtime->mm_epoch_unsupported = 0;
     runtime->mm_links_unsupported = 0;
     runtime->mm_boot_unsupported = 0;
@@ -1616,6 +1618,11 @@ static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
                         serverLog(LL_NOTICE, "Upstream %s:%d does not support REPLCONF mm-epoch. The convergence check with it compares digests only at the same progress.",
                                   runtime->host ? runtime->host : "?", runtime->port);
                     runtime->mm_epoch_unsupported = 1;
+                } else if (strstr(line, "mm-gc")) {
+                    if (!runtime->mm_gc_unsupported)
+                        serverLog(LL_NOTICE, "Upstream %s:%d does not support REPLCONF mm-gc. The convergence check with it does not wait for the GC of the tombstones that one node removed.",
+                                  runtime->host ? runtime->host : "?", runtime->port);
+                    runtime->mm_gc_unsupported = 1;
                 } else if (strstr(line, "mm-digest")) {
                     if (!runtime->mm_digest_unsupported)
                         serverLog(LL_NOTICE, "Upstream %s:%d does not support REPLCONF mm-digest. The convergence check stops for this upstream.",
@@ -1728,6 +1735,7 @@ static void connectConfiguredUpstreamForwardLink(connection *conn) {
     runtime->down_since = 0;
     runtime->mm_clock_unsupported = 0;
     runtime->mm_digest_unsupported = 0;
+    runtime->mm_gc_unsupported = 0;
     runtime->mm_epoch_unsupported = 0;
     runtime->mm_links_unsupported = 0;
     runtime->mm_boot_unsupported = 0;
@@ -2932,6 +2940,9 @@ typedef struct mmOriginProgress {
     uint64_t peer_gc_clock;
     int peer_gc_known;
     int peer_gc_busy;
+    uint64_t peer_gc_cutoff;
+    uint64_t peer_gc_removed;
+    time_t peer_gc_seen;
     unsigned long long peer_waiting;
     time_t differ_since;
     uint64_t differ_applied;
@@ -3482,6 +3493,21 @@ static int mmDigestPairBusy(const mmOriginProgress *p) {
     return p->peer_busy || replicationMMConvergenceBusy();
 }
 
+/* Return 1 if the GC of this node and the GC of the origin of p removed the same key clocks of the digest, as far as the
+ * two nodes can tell (REPLCONF mm-gc): each node removes a tombstone when its own GC cutoff passes its clock, and the
+ * cutoffs of two nodes move at other times (the progress clock of each node lags by its links). A tombstone that one
+ * node removed and the other node keeps makes the digests different at the same progress, while the GC of the two
+ * nodes has no work (mvccGcBusy()). Not settled: the origin removed a key clock that is not older than the cutoff of
+ * this node (this node keeps it), or this node removed one that is not older than the cutoff of the origin. Settled
+ * (no change) if the origin did not send REPLCONF mm-gc in the last seconds (an older version), and in cluster mode
+ * (the owners of a slot remove the key clocks below a common cutoff, mmClusterSlotGcCutoffs()). */
+static int mmDigestGcSettled(const mmOriginProgress *p) {
+    if (server.cluster_enabled || p->peer_gc_seen == 0 || server.unixtime - p->peer_gc_seen > MM_DIGEST_VERDICT_TTL) return 1;
+    uint64_t cutoff, removed;
+    mvccGcDigestState(&cutoff, &removed);
+    return (p->peer_gc_removed == 0 || p->peer_gc_removed < cutoff) && (removed == 0 || removed < p->peer_gc_cutoff);
+}
+
 /* Return 1 if the epoch check of the origin of p compared digests in the last seconds: it is the check under writes. */
 static int mmEpochChecked(const mmOriginProgress *p) {
     return p->epoch_seen && server.unixtime - p->epoch_seen <= MM_DIGEST_VERDICT_TTL && p->epoch_state != MM_DIGEST_UNKNOWN;
@@ -3489,9 +3515,10 @@ static int mmEpochChecked(const mmOriginProgress *p) {
 
 /* Compare the digest of an origin with the digest of this node, only at the same progress: both nodes processed the
  * same frames, so the digests must be equal. A difference is a divergence only if it stays mm-divergence-confirm-time
- * seconds at the same progress while the GC of this node and of the origin has no work (mvccGcBusy()) and the two
- * nodes are not busy (mmDigestPairBusy()): frames that arrive out of order and expires make short differences, each
- * node removes tombstones in its own order and at its own speed, and a merge changes the data in steps.
+ * seconds at the same progress while the GC of this node and of the origin has no work (mvccGcBusy()), the two GCs
+ * removed the same key clocks (mmDigestGcSettled()) and the two nodes are not busy (mmDigestPairBusy()): frames that
+ * arrive out of order and expires make short differences, each node removes tombstones in its own order, at its own
+ * speed and at its own cutoff, and a merge changes the data in steps.
  * At different progress the result stays unknown. A confirmed divergence stays, but not if the epoch check of the
  * origin (mmEpochCompare()) compares digests under writes: it has the newer result.
  * Return 1 if this node asks the origin for a repair sync (mmDigestConfirm()). */
@@ -3515,7 +3542,8 @@ static int mmDigestCompare(sds origin, mmOriginProgress *p, uint64_t applied, ui
         p->differ_since = 0;
         return 0;
     }
-    if (p->differ_since == 0 || p->differ_applied != applied || p->peer_gc_busy || mvccGcBusy() || mmDigestPairBusy(p)) {
+    if (p->differ_since == 0 || p->differ_applied != applied || p->peer_gc_busy || mvccGcBusy() || mmDigestPairBusy(p) ||
+        !mmDigestGcSettled(p)) {
         p->differ_since = server.unixtime;
         p->differ_applied = applied;
         if (p->digest_state != MM_DIGEST_DIVERGED) p->digest_state = MM_DIGEST_DIFFER;
@@ -3660,6 +3688,24 @@ static int mmDigestHeartbeat(client *c, sds value) {
     p->peer_repair = (flags & MM_DIGEST_FLAG_REPAIR) != 0;
     p->peer_gc_busy = (flags & MM_DIGEST_FLAG_GC_BUSY) != 0;
     return mmDigestCompare(origin, p, mmAppliedDigest(), mmNodeDigest());
+}
+
+/* REPLCONF mm-gc <cutoff>:<removed> on the forward link of an origin, before mm-digest (not in cluster mode): the GC
+ * state of the origin (mvccGcDigestState()), in decimal. The check at the same progress uses it in mmDigestGcSettled().
+ * Return 0, or -1 if the value is not valid. */
+static int mmDigestGcHeartbeat(client *c, sds value) {
+    if (!isdigit((unsigned char)value[0])) return -1;
+    char *end;
+    errno = 0;
+    unsigned long long cutoff = strtoull(value, &end, 10);
+    if (*end != ':' || !isdigit((unsigned char)end[1])) return -1;
+    unsigned long long removed = strtoull(end + 1, &end, 10);
+    if (*end != '\0' || errno != 0) return -1;
+    mmOriginProgress *p = mmOriginProgressLookup(c->repl_data->replica_uuid, 1);
+    p->peer_gc_cutoff = cutoff;
+    p->peer_gc_removed = removed;
+    p->peer_gc_seen = server.unixtime;
+    return 0;
 }
 
 /* Compare the digest of epoch j of an origin with the digest of this node for the same epoch and the same mesh. Both
@@ -5428,6 +5474,8 @@ static void upstreamRuntimeSendClockHeartbeats(void) {
     int value_len = -1;
     char digest[64];
     int digest_len = -1;
+    char gc[48];
+    int gc_len = -1;
     char epoch[96];
     int epoch_len = -1;
     unsigned char own[CLUSTER_SLOTS / 8];
@@ -5495,6 +5543,16 @@ static void upstreamRuntimeSendClockHeartbeats(void) {
             size_t clens[] = {8, 9, (size_t)cvalue_len};
             queueUpstreamForwardCommand(runtime->link_client, 3, cargv, clens);
             continue;
+        }
+        if (!runtime->mm_gc_unsupported) {
+            if (gc_len < 0) {
+                uint64_t gc_cutoff, gc_removed;
+                mvccGcDigestState(&gc_cutoff, &gc_removed);
+                gc_len = snprintf(gc, sizeof(gc), "%llu:%llu", (unsigned long long)gc_cutoff, (unsigned long long)gc_removed);
+            }
+            const char *gargv[] = {"REPLCONF", "mm-gc", gc};
+            size_t glens[] = {8, 5, (size_t)gc_len};
+            queueUpstreamForwardCommand(runtime->link_client, 3, gargv, glens);
         }
         if (digest_len < 0) {
             digest_len = snprintf(digest, sizeof(digest), "%016llx:%016llx:%d", (unsigned long long)mmAppliedDigest(),
@@ -5852,7 +5910,7 @@ sds replicationMMOriginProgressInfo(sds info) {
     while ((de = dictNext(di)) != NULL) {
         mmOriginProgress *p = dictGetVal(de);
         info = sdscatprintf(info,
-                            "mm_origin_%d:id=%s,direct=%d,heartbeat=%d,gap=%d,boot=%llu,replay_id=%llu,clock=%llu,cover=%llu,max_clock=%llu,peer_min=%llu,peer_members=%llx,peer_closed=%d,age=%lld,digest=%s,epoch=%s,epoch_last=%lld,busy=%d,gc_cutoff=%llu,gc_busy=%d,waiting=%llu,retiring=%d\r\n",
+                            "mm_origin_%d:id=%s,direct=%d,heartbeat=%d,gap=%d,boot=%llu,replay_id=%llu,clock=%llu,cover=%llu,max_clock=%llu,peer_min=%llu,peer_members=%llx,peer_closed=%d,age=%lld,digest=%s,epoch=%s,epoch_last=%lld,busy=%d,gc_cutoff=%llu,gc_busy=%d,waiting=%llu,retiring=%d,gc_settled=%d\r\n",
                             n++, (char *)dictGetKey(de), p->direct, p->heartbeat, p->gap, p->boot, p->replay_id, (unsigned long long)p->clock,
                             (unsigned long long)p->cover, (unsigned long long)p->max_clock,
                             (unsigned long long)p->peer_min, (unsigned long long)p->peer_members, p->peer_closed,
@@ -5860,7 +5918,7 @@ sds replicationMMOriginProgressInfo(sds info) {
                             mmDigestStateName(mmOriginDiverged(p) ? MM_DIGEST_DIVERGED : p->digest_state),
                             mmDigestStateName(p->epoch_state), p->epoch_last_cmp, p->peer_busy,
                             (unsigned long long)(p->peer_gc_known ? p->peer_gc_clock : 0), p->peer_gc_busy, p->peer_waiting,
-                            mm_lsdb_retired && mmLinkOriginIsRetired(dictGetKey(de)));
+                            mm_lsdb_retired && mmLinkOriginIsRetired(dictGetKey(de)), mmDigestGcSettled(p));
     }
     dictReleaseIterator(di);
     return info;
@@ -8494,10 +8552,18 @@ typedef struct mvccGcScan {
 /* The state of the incremental GC. replicationMVCCTombstoneCron() sets the cutoffs each second.
  * replicationMVCCGcCron() scans the tables on each call of serverCron(), in the time limit.
  * clock_found: the tombstones that the current scan of the key clocks found (removed, or counted during a pause).
- * clock_last_found: the last full scan of the key clocks found tombstones. */
+ * clock_last_found: the last full scan of the key clocks found tombstones.
+ * removed: the highest clock of a key clock with a term in the digest that the GC removed (mvccGcDigestState()).
+ * scan_cutoff: the lowest cutoff of the steps of the current scan of the key clocks, scan_counted: a step of it only
+ * counted (a pause). done_cutoff: the highest scan_cutoff of a full scan that removed: the GC removed all key clocks below
+ * it (no frame older than a passed cutoff can arrive, so a lower cutoff later does not make it lower). */
 static struct {
     int active;
     uint64_t cutoff;
+    uint64_t removed;
+    uint64_t scan_cutoff;
+    int scan_counted;
+    uint64_t done_cutoff;
     uint64_t age_cutoff;
     const uint64_t *slot_cutoffs;
     unsigned long clock_cursor;
@@ -8531,6 +8597,15 @@ long long replicationMMFieldReclaimTime(long long now) {
  * the same frames can have a different digest for some time (mmDigestCompare()). */
 int mvccGcBusy(void) {
     return mvcc_gc.clock_found > 0 || mvcc_gc.clock_last_found;
+}
+
+/* The GC state that the check at the same progress compares with a peer (mmDigestGcSettled()): in cutoff the highest
+ * cutoff of a full scan of the key clocks that removed tombstones (0 if none), so the node has no key clock below it (a
+ * new cutoff counts after its scan), in removed the highest clock of a key clock with a term in the digest that the GC
+ * removed (0 if none). */
+static void mvccGcDigestState(uint64_t *cutoff, uint64_t *removed) {
+    *cutoff = mvcc_gc.done_cutoff;
+    *removed = mvcc_gc.removed;
 }
 
 /* The number of full scans of the key clock table by the GC. */
@@ -8637,6 +8712,9 @@ static unsigned long mvccGcScanStep(dict *d, unsigned long cursor, hashtableScan
         mvccGcMarkForReplicas(mvcc_key);
         if (d == server.mvcc_key_clock) {
             uint64_t h = mvccDigestEntry(mvcc_key);
+            dictEntry *cde = h ? dictFind(d, mvcc_key) : NULL;
+            uint64_t *clockp = cde ? dictGetVal(cde) : NULL;
+            if (clockp && *clockp > mvcc_gc.removed) mvcc_gc.removed = *clockp;
             mmEpochKeyClockChange(mvcc_key, sdslen(mvcc_key), h, 0);
             mvccDigestToggle(mvcc_key, h);
         }
@@ -8652,6 +8730,9 @@ static unsigned long mvccGcScanStep(dict *d, unsigned long cursor, hashtableScan
 /* One step of the scan of the key clocks, and the busy state of mvccGcBusy(). */
 static void mvccGcKeyClockStep(int count_only, long long deadline) {
     mvccGcScan scan = {mvcc_gc.cutoff, NULL, mvcc_gc.age_cutoff, mvcc_gc.slot_cutoffs, count_only, 0};
+    if (mvcc_gc.clock_cursor == 0 || mvcc_gc.cutoff < mvcc_gc.scan_cutoff) mvcc_gc.scan_cutoff = mvcc_gc.cutoff;
+    if (mvcc_gc.clock_cursor == 0) mvcc_gc.scan_counted = 0;
+    if (count_only) mvcc_gc.scan_counted = 1;
     mvcc_gc.clock_cursor = mvccGcScanStep(server.mvcc_key_clock, mvcc_gc.clock_cursor, mvccGcKeyClockScan, &scan, deadline,
                                           server.mvcc_key_tie_break, server.mvcc_key_elems);
     mvcc_gc.clock_found += scan.found;
@@ -8659,6 +8740,7 @@ static void mvccGcKeyClockStep(int count_only, long long deadline) {
     mvcc_gc.clock_last_found = mvcc_gc.clock_found > 0;
     mvcc_gc.clock_found = 0;
     mvcc_gc.clock_scans++;
+    if (!mvcc_gc.scan_counted && mvcc_gc.scan_cutoff > mvcc_gc.done_cutoff) mvcc_gc.done_cutoff = mvcc_gc.scan_cutoff;
 }
 
 /* Clear the GC state: multi-master is off, or no cutoff is known. */
@@ -19148,6 +19230,18 @@ void replconfCommand(client *c) {
                 addReplyStatus(c, "MMREPAIR");
             else
                 addReply(c, shared.ok);
+            return;
+        } else if (!strcasecmp(objectGetVal(c->argv[j]), "mm-gc")) {
+            if (!server.active_replica || !server.multi_master || !clientIsRReplayPeerLink(c) ||
+                c->repl_data->replica_uuid == NULL) {
+                addReplyError(c, "REPLCONF mm-gc is valid only on a multi-master peer link");
+                return;
+            }
+            if (mmDigestGcHeartbeat(c, objectGetVal(c->argv[j + 1])) < 0) {
+                addReplyError(c, "Invalid REPLCONF mm-gc value");
+                return;
+            }
+            addReply(c, shared.ok);
             return;
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "mm-digest")) {
             if (!server.active_replica || !server.multi_master || !clientIsRReplayPeerLink(c) ||

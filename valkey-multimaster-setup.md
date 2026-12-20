@@ -24,7 +24,7 @@ Implemented behavior in this branch includes:
    not in the content digest: each node expires it at its own time. The digest does not have the values of strings or
    of list elements. `DEBUG MM-DIGEST-CHECK` (with `enable-debug-command`) computes the digest again from the data and
    compares it with the kept digest (during a full sync merge it replies with the error "a merge is in progress"). Each node removes old tombstones in its own order, so a difference is a divergence
-   only when the GC of both nodes has no work (`mvcc_gc_busy:0`). The GC scans the clock tables on each `hz` tick in a
+   only when the GC of both nodes has no work (`mvcc_gc_busy:0`) and both GCs removed the same tombstones: each node removes a tombstone at its own GC cutoff, so the nodes send their cutoff and the clock of the newest removed tombstone (`REPLCONF mm-gc`, `gc_settled=` on `mm_origin_N`). The GC scans the clock tables on each `hz` tick in a
    time limit (5% of the tick), so a full scan of a large table takes seconds.
    The nodes compare two digests on each peer link (once a second):
    - The full digest (`mm_digest`) at the same progress: both nodes processed the same frames. While the nodes write,

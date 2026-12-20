@@ -1872,6 +1872,7 @@ typedef struct valkeyUpstreamRuntime {
     sds mm_prev_origin_id;                       /* Cluster mode: the origin ID of the last connection, until the peer node sends its origin ID again. */
     int mm_clock_unsupported;                    /* 1 if this upstream replied with an error to REPLCONF mm-clock. Reset on each new link. */
     int mm_digest_unsupported;                   /* 1 if this upstream replied with an error to REPLCONF mm-digest. Reset on each new link. */
+    int mm_gc_unsupported;                       /* 1 if this upstream replied with an error to REPLCONF mm-gc. Reset on each new link. */
     int mm_epoch_unsupported;                    /* 1 if this upstream replied with an error to REPLCONF mm-epoch. Reset on each new link. */
     time_t mm_peer_diverged;                     /* Time of the last +MMDIVERGED reply: the digest of this upstream and of this node differ. */
     int mm_links_unsupported;                    /* 1 if this upstream replied with an error to REPLCONF mm-links. Reset on each new link. */
