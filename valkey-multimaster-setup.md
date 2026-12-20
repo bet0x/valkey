@@ -47,7 +47,13 @@ Implemented behavior in this branch includes:
      next cron tick (one pass over the key clocks) and compares again after about 2 seconds. A `FLUSHDB` or `FLUSHALL`
      is a write of the cut with its clock: the open epochs stay valid, so the epoch check also works with frequent
      flushes (`mm_epoch_flushes`).
-   - Cluster mode has only the check at the same progress (for each slot). An upstream of an older version replies
+   - Cluster mode: each primary keeps the epoch digest for each slot. It closes an epoch when it has merged from each
+     peer origin and the clock of each origin is past the boundary. On each link to a peer node it sends the digest of
+     the common slots of the link (the slots of this node that the peer node owns in its cluster) and a hash of these
+     slots; the peer node compares the same epoch with the same slots, and `epoch=` on the `mm_origin_<n>` line is the
+     result of that link. A slot is not in an epoch while its owner in a peer cluster has no link, no merge or a gap,
+     and for 1 to 2 seconds after this node, or the owner of the slot in a peer cluster, changes (a slot migration or
+     a failover): a slot migration gives no false divergence. An upstream of an older version replies
      with an error to `REPLCONF mm-epoch` (`mm_epoch_unsupported=1` on its `master_<n>` line): the check with it is the
      check at the same progress only.
 7. A clock skew check: each node measures the clocks of its peers (`mm_clock_skew_us`).
@@ -843,7 +849,9 @@ Rules and limits:
    keeps the progress values of the check (AUX `mm-slot-applied`), and the merges after a restart or a failover bring
    them, so the state is `match` again without new writes. While a frame of an origin waits for a map of a peer cluster
    (`waiting=` on the `mm_origin_N` line of the origin, sent with `REPLCONF mm-waiting`), the links that have a newer
-   frame of that origin stay `unknown`, not `diverged`.
+   frame of that origin stay `unknown`, not `diverged`. Under writes the epoch check of each link (`epoch=` on the same
+   line, `REPLCONF mm-epoch`, item 6 of section 1) compares the epoch digest of the common slots, so a divergence is
+   confirmed and ends also while all clusters write.
 
 ## 11) Topologies and combinations
 

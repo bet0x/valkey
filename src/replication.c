@@ -95,6 +95,7 @@ static void mmSlotAppliedForget(const char *origin);
 static void mmSlotAppliedMerge(const rdbSaveInfo *rsi);
 static void mmClusterSendWaiting(int force);
 static int mmClusterLinkCheck(valkeyUpstreamRuntime *runtime, const unsigned char *own, uint64_t *progressp, uint64_t *digestp);
+static int mmClusterLinkSlots(valkeyUpstreamRuntime *runtime, const unsigned char *own, unsigned char *sbits);
 static uint64_t *mmClusterSlotGcCutoffs(void);
 static void mvccGcDigestState(uint64_t *cutoff, uint64_t *removed);
 static void mmClusterUnlinkReceive(sds origin, unsigned long long claim);
@@ -3513,6 +3514,23 @@ static int mmEpochChecked(const mmOriginProgress *p) {
     return p->epoch_seen && server.unixtime - p->epoch_seen <= MM_DIGEST_VERDICT_TTL && p->epoch_state != MM_DIGEST_UNKNOWN;
 }
 
+/* The check at the same progress cannot compare the digests (other progress, or in cluster mode values that are not
+ * known): the state is unknown. A confirmed divergence stays, but not if the epoch check of the origin compares digests
+ * under writes and they are equal: it has the newer result. */
+static void mmDigestNotCompared(sds origin, mmOriginProgress *p) {
+    p->differ_since = 0;
+    if (p->digest_state != MM_DIGEST_DIVERGED) {
+        p->digest_state = MM_DIGEST_UNKNOWN;
+    } else if (mmEpochChecked(p) && p->epoch_state == MM_DIGEST_MATCH) {
+        int was = mmOriginDiverged(p);
+        p->digest_state = MM_DIGEST_UNKNOWN;
+        if (was && !mmOriginDiverged(p)) {
+            serverLog(LL_NOTICE, "MM convergence check: origin %s has the same epoch digest as this node again.", origin);
+            p->repair_asked = 0;
+        }
+    }
+}
+
 /* Compare the digest of an origin with the digest of this node, only at the same progress: both nodes processed the
  * same frames, so the digests must be equal. A difference is a divergence only if it stays mm-divergence-confirm-time
  * seconds at the same progress while the GC of this node and of the origin has no work (mvccGcBusy()), the two GCs
@@ -3524,17 +3542,7 @@ static int mmEpochChecked(const mmOriginProgress *p) {
  * Return 1 if this node asks the origin for a repair sync (mmDigestConfirm()). */
 static int mmDigestCompare(sds origin, mmOriginProgress *p, uint64_t applied, uint64_t digest) {
     if (p->peer_applied != applied) {
-        p->differ_since = 0;
-        if (p->digest_state != MM_DIGEST_DIVERGED) {
-            p->digest_state = MM_DIGEST_UNKNOWN;
-        } else if (mmEpochChecked(p) && p->epoch_state == MM_DIGEST_MATCH) {
-            int was = mmOriginDiverged(p);
-            p->digest_state = MM_DIGEST_UNKNOWN;
-            if (was && !mmOriginDiverged(p)) {
-                serverLog(LL_NOTICE, "MM convergence check: origin %s has the same epoch digest as this node again.", origin);
-                p->repair_asked = 0;
-            }
-        }
+        mmDigestNotCompared(origin, p);
         return 0;
     }
     if (p->peer_digest == digest) {
@@ -3641,8 +3649,7 @@ static int mmDigestHeartbeatCluster(client *c, sds value) {
     unsigned char own[CLUSTER_SLOTS / 8];
     mmClusterOwnSlots(own);
     if (!known || runtime == NULL || !mmClusterLinkCheck(runtime, own, &progress, &digest)) {
-        p->differ_since = 0;
-        if (p->digest_state != MM_DIGEST_DIVERGED) p->digest_state = MM_DIGEST_UNKNOWN;
+        mmDigestNotCompared(origin, p);
         return 0;
     }
     p->peer_applied = peer_progress;
@@ -3733,15 +3740,26 @@ static int mmEpochCompare(sds origin, mmOriginProgress *p, long long j, uint64_t
 }
 
 /* Compare each kept epoch result of the origin of p that this node also has. A result that this node cannot have any
- * more (an epoch that it did not close) goes. Return 1 if this node asks the origin for a repair sync. */
+ * more (an epoch that it did not close) goes. In cluster mode the result of this node is the result for the common
+ * slots of the link (mmEpochSlotsResult()), and the hash of these slots is in place of the LSDB digest. Return 1 if this
+ * node asks the origin for a repair sync. */
 static int mmEpochCompareAll(sds origin, mmOriginProgress *p) {
     int repair = 0, n = 0;
     long long latest = 0, oldest = mmEpochOldestResult();
     uint64_t lsdb, digest;
     mmEpochLatest(&latest, &lsdb, &digest);
+    unsigned char link[CLUSTER_SLOTS / 8];
+    int has_link = 0;
+    if (server.cluster_enabled) {
+        unsigned char own[CLUSTER_SLOTS / 8];
+        valkeyUpstreamRuntime *runtime = mmUpstreamRuntimeOfOrigin(origin);
+        mmClusterOwnSlots(own);
+        has_link = runtime != NULL && mmClusterLinkSlots(runtime, own, link) > 0;
+    }
     for (int i = 0; i < p->npeer_epochs; i++) {
         long long j = p->peer_epochs[i].j;
-        if (mmEpochResult(j, &lsdb, &digest)) {
+        int have = server.cluster_enabled ? has_link && mmEpochSlotsResult(j, link, &lsdb, &digest) : mmEpochResult(j, &lsdb, &digest);
+        if (have) {
             if (lsdb == p->peer_epochs[i].lsdb && mmEpochCompare(origin, p, j, p->peer_epochs[i].digest, digest)) repair = 1;
             continue;
         }
@@ -5234,10 +5252,32 @@ static uint64_t mmCoverSafeClock(void) {
     return safe;
 }
 
+/* Cluster mode: return 1 if this node has all frames with a clock lower than boundary for its slots. Each frame for a
+ * slot of this node comes on the link of its origin to this node (no relay), and the clock of mm-clock of an origin is
+ * lower than each of its frames that waits on any link or for a map (008 C11). So: this node merged from each origin
+ * that it has progress for and has no gap (mmOriginProgressLocalClosed()), and the progress clock of each origin is at
+ * boundary or higher. lsdb is 0: the epoch check of a link compares the digest of its common slots. */
+static int mmEpochCanCloseCluster(uint64_t boundary, uint64_t *lsdb) {
+    if (dictSize(server.mm_origin_progress) == 0 || !mmOriginProgressLocalClosed()) return 0;
+    int ok = 1;
+    dictIterator *di = dictGetIterator(server.mm_origin_progress);
+    dictEntry *de;
+    while (ok && (de = dictNext(di)) != NULL) {
+        mmOriginProgress *p = dictGetVal(de);
+        if (!strcasecmp(dictGetKey(de), server.mm_origin_id)) continue;
+        if (!p->heartbeat || p->gap || p->clock < boundary) ok = 0;
+    }
+    dictReleaseIterator(di);
+    if (!ok || server.mm_merging > 0) return 0;
+    *lsdb = 0;
+    return 1;
+}
+
 /* Return 1 if this node has all frames of the mesh with a clock lower than boundary (the cut of an epoch,
  * mm_epoch.c), and in lsdb the LSDB digest of the mesh. The conditions of mmCoverSafeClock() for the members, and the
- * cover of this node for each member at boundary or higher. */
+ * cover of this node for each member at boundary or higher. In cluster mode see mmEpochCanCloseCluster(). */
 int replicationMMEpochCanClose(uint64_t boundary, uint64_t *lsdb) {
+    if (server.cluster_enabled) return mmEpochCanCloseCluster(boundary, lsdb);
     if (!mmCoverCanClaim() || mm_lsdb == NULL || !mm_lsdb_stable || mm_lsdb_member_ids == NULL || mm_lsdb_members < 2) return 0;
     if (dictSize(mm_lsdb) != (unsigned long)mm_lsdb_members) return 0;
     if (server.upstream_runtime) {
@@ -5463,6 +5503,20 @@ static int mmEpochHeartbeatValue(char *buf, size_t size) {
     return snprintf(buf, size, "%lld:%016llx:%016llx:%d", j, (unsigned long long)lsdb, (unsigned long long)digest, flags);
 }
 
+/* Cluster mode: the value of REPLCONF mm-epoch on the link of runtime, with the bitmap own of the slots of this node.
+ * The format is the format of mmEpochHeartbeatValue(), with the newest epoch, a hash of the common slots of the link
+ * in the result in place of the LSDB digest, and the XOR of their digests (mmEpochSlotsResult()). */
+static int mmEpochHeartbeatValueLink(valkeyUpstreamRuntime *runtime, const unsigned char *own, char *buf, size_t size) {
+    long long j;
+    uint64_t sethash, digest;
+    int flags = replicationMMConvergenceBusy() ? MM_EPOCH_FLAG_BUSY : 0;
+    unsigned char link[CLUSTER_SLOTS / 8];
+    if (!mmEpochLatest(&j, &sethash, &digest) || !mmClusterLinkSlots(runtime, own, link) ||
+        !mmEpochSlotsResult(j, link, &sethash, &digest))
+        return snprintf(buf, size, "-:%d", flags);
+    return snprintf(buf, size, "%lld:%016llx:%016llx:%d", j, (unsigned long long)sethash, (unsigned long long)digest, flags);
+}
+
 static void upstreamRuntimeSendClockHeartbeats(void) {
     if (!server.active_replica || !server.multi_master || server.upstream_runtime == NULL) {
         server.mm_clock_skew_refusing = 0;
@@ -5528,6 +5582,13 @@ static void upstreamRuntimeSendClockHeartbeats(void) {
             if (!own_known) {
                 mmClusterOwnSlots(own);
                 own_known = 1;
+            }
+            if (!runtime->mm_epoch_unsupported) {
+                char lepoch[96];
+                int lepoch_len = mmEpochHeartbeatValueLink(runtime, own, lepoch, sizeof(lepoch));
+                const char *eargv[] = {"REPLCONF", "mm-epoch", lepoch};
+                size_t elens[] = {8, 8, (size_t)lepoch_len};
+                queueUpstreamForwardCommand(runtime->link_client, 3, eargv, elens);
             }
             uint64_t progress, sdigest;
             char cvalue[96];
@@ -6260,7 +6321,7 @@ static void mvccApplyFlush(int dbid, uint64_t ts, int delete_keys, const unsigne
     int first = dbid < 0 ? 0 : dbid;
     int last = dbid < 0 ? server.dbnum - 1 : dbid;
     unsigned long deleted = 0;
-    mmEpochFlushApply(dbid, ts, delete_keys);
+    mmEpochFlushApply(dbid, ts, delete_keys, slots);
 
     for (int d = first; d <= last && d < server.dbnum; d++) {
         if (slots) {
@@ -16104,6 +16165,90 @@ static valkeyUpstreamRuntime *mmPeerClusterOwner(mmPeerCluster *pc, int slot) {
         if (node->runtime) node->runtime->mm_cluster = pc;
     }
     return node->runtime;
+}
+
+/* The common slots S of the link to a peer node, from the view of this node: the slots of the bitmap own that the peer
+ * node owns in its cluster, as a bitmap in sbits. Return the number of slots, 0 if the map is not known. */
+static int mmClusterLinkSlots(valkeyUpstreamRuntime *runtime, const unsigned char *own, unsigned char *sbits) {
+    memset(sbits, 0, CLUSTER_SLOTS / 8);
+    mmPeerCluster *pc = runtime->mm_cluster;
+    if (pc == NULL || pc->owner == NULL) return 0;
+    int idx = -1;
+    for (int i = 0; i < pc->nodes_count && idx < 0; i++)
+        if (pc->nodes[i].runtime == runtime) idx = i;
+    if (idx < 0) return 0;
+    int count = 0;
+    for (int slot = 0; slot < CLUSTER_SLOTS; slot++) {
+        if (!(own[slot / 8] & (1 << (slot % 8))) || pc->owner[slot] != idx) continue;
+        sbits[slot / 8] |= 1 << (slot % 8);
+        count++;
+    }
+    return count;
+}
+
+/* Cluster mode: the view of this node of the owners of each slot for the epoch digest (mm_epoch.c): for each slot a
+ * value that changes when this node gets or loses the slot, or when the owner of the slot in the map of a peer cluster
+ * changes (also from a known map to no map). */
+void replicationMMClusterSlotView(uint64_t *view) {
+    unsigned char own[CLUSTER_SLOTS / 8];
+    mmClusterOwnSlots(own);
+    for (int slot = 0; slot < CLUSTER_SLOTS; slot++) view[slot] = (own[slot / 8] >> (slot % 8)) & 1;
+    if (server.mm_peer_clusters == NULL) return;
+    uint64_t salt = 0;
+    listIter li;
+    listNode *ln;
+    listRewind(server.mm_peer_clusters, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        mmPeerCluster *pc = listNodeValue(ln);
+        salt++;
+        uint64_t *nh = zmalloc(sizeof(uint64_t) * (pc->nodes_count > 0 ? pc->nodes_count : 1));
+        for (int i = 0; i < pc->nodes_count; i++) {
+            char buf[CLUSTER_NAMELEN + 32];
+            int n = snprintf(buf, sizeof(buf), "%s:%llu", pc->nodes[i].id, (unsigned long long)salt);
+            nh[i] = siphash((const uint8_t *)buf, (size_t)n, mm_digest_seed);
+        }
+        for (int slot = 0; slot < CLUSTER_SLOTS; slot++) {
+            int o = pc->owner ? pc->owner[slot] : -2;
+            uint64_t h = o >= 0 && o < pc->nodes_count ? nh[o] : salt * 0x9e3779b97f4a7c15ULL + (uint64_t)(o + 2);
+            view[slot] = view[slot] * 0x100000001b3ULL ^ h;
+        }
+        zfree(nh);
+    }
+}
+
+/* Return 1 if this node has all frames of the peer node of runtime with a clock lower than boundary: the link has a
+ * known origin with heartbeats and no gap, the first contact merge is done, and the progress clock of the origin is at
+ * boundary or higher (008 C11). */
+static int mmEpochPeerComplete(valkeyUpstreamRuntime *runtime, uint64_t boundary) {
+    if (runtime == NULL || runtime->peer_origin_id == NULL || !isValidReplicationUUID(runtime->peer_origin_id)) return 0;
+    mmOriginProgress *p = mmOriginProgressLookup(runtime->peer_origin_id, 0);
+    return p != NULL && p->heartbeat && !p->gap && p->clock >= boundary && mmClusterSyncedHas(runtime->peer_origin_id);
+}
+
+/* Cluster mode: the slots of this node, as a bitmap in bits, with all frames with a clock lower than boundary (the cut
+ * of an epoch): in each peer cluster the owner of the slot in the map has all its frames here (mmEpochPeerComplete()).
+ * A slot without an owner in a peer cluster gets no frames from it. No slot is complete while the map of a peer
+ * cluster is not known. A node that gets a slot gets the frames of the owners of the slot only after its new links. */
+void replicationMMEpochSlots(uint64_t boundary, unsigned char *bits) {
+    mmClusterOwnSlots(bits);
+    if (server.mm_peer_clusters == NULL) return;
+    listIter li;
+    listNode *ln;
+    listRewind(server.mm_peer_clusters, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        mmPeerCluster *pc = listNodeValue(ln);
+        if (pc->owner == NULL) {
+            memset(bits, 0, CLUSTER_SLOTS / 8);
+            return;
+        }
+        unsigned char *ok = zmalloc(pc->nodes_count > 0 ? pc->nodes_count : 1);
+        for (int i = 0; i < pc->nodes_count; i++) ok[i] = (unsigned char)mmEpochPeerComplete(pc->nodes[i].runtime, boundary);
+        for (int slot = 0; slot < CLUSTER_SLOTS; slot++) {
+            int o = pc->owner[slot];
+            if (o >= 0 && (o >= pc->nodes_count || !ok[o])) bits[slot / 8] &= ~(1 << (slot % 8));
+        }
+        zfree(ok);
+    }
 }
 
 /* The values of the convergence check of a link to a peer node (008 C12), from the view of this node:

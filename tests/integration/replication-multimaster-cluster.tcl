@@ -2059,6 +2059,173 @@ mm_start_two_clusters 1 1 1 1 {tags {"repl external:skip cluster"}} {
     }
 }
 
+# Writes of both clusters (the cluster clients of clients) to keys of all slots: strings, hashes, sets, counters, lists,
+# sorted sets, deletes (EXPIRE 0) and keys with a short TTL. With tag, half of the writes go to keys of the slot of the
+# tag, and a SET takes the place of each INCR.
+proc mm_epoch_cluster_writes {clients n {tag {}}} {
+    for {set i 0} {$i < $n} {incr i} {
+        set c [lindex $clients [expr {int(rand() * [llength $clients])}]]
+        set k [expr {int(rand() * 2000)}]
+        set p ce
+        if {$tag ne {} && rand() < 0.5} { set p "{$tag}m" }
+        switch [expr {int(rand() * 8)}] {
+            0 {$c set $p:s:$k $i}
+            1 {$c hset $p:h:[expr {$k % 60}] f[expr {$k % 13}] $i}
+            2 {$c sadd $p:set:[expr {$k % 40}] m[expr {$k % 17}]}
+            3 {if {$tag eq {}} { $c incr $p:c:[expr {$k % 30}] } else { $c set $p:n:[expr {$k % 30}] $i }}
+            4 {$c rpush $p:l:[expr {$k % 20}] $i}
+            5 {$c expire $p:s:$k 0}
+            6 {$c set $p:t:$k $i px [expr {200 + int(rand() * 1500)}]}
+            7 {$c zadd $p:z:[expr {$k % 20}] $i m[expr {$k % 11}]}
+        }
+    }
+    return 1
+}
+
+proc mm_epoch_cluster_load {clients seconds {tag {}}} {
+    set end [expr {[clock milliseconds] + $seconds * 1000}]
+    while {[clock milliseconds] < $end} {
+        mm_epoch_cluster_writes $clients 20 $tag
+        after 10
+    }
+}
+
+# Return 1 if the epoch check of each link {idx peer-idx} has the state.
+proc mm_links_epoch {links state} {
+    foreach {i j} $links {
+        if {[mm_origin_field $i [mm_origin_id_of $j] epoch] ne $state} { return 0 }
+    }
+    return 1
+}
+
+# The epoch check state of each link {idx peer-idx}.
+proc mm_links_epoch_states {links} {
+    set out {}
+    foreach {i j} $links { lappend out "$i-$j:[mm_origin_field $i [mm_origin_id_of $j] epoch]" }
+    return $out
+}
+
+# Epoch check in cluster mode (REPLCONF mm-epoch for each link): each primary keeps the epoch digest for each slot, and
+# the two nodes of a link compare the digest of their common slots, also while both clusters write. Cluster A: R0 and
+# R1, cluster B: R2 and R3, same layout (links R0-R2 and R1-R3).
+mm_start_two_clusters 2 0 2 0 {tags {"repl external:skip cluster"}} {
+    set ca [valkey_cluster 127.0.0.1:[srv 0 port]]
+    set cb [valkey_cluster 127.0.0.1:[srv -2 port]]
+    set clients [list $ca $cb]
+    foreach i {0 1 2 3} {
+        R $i CONFIG SET mm-divergence-confirm-time 2
+        R $i CONFIG SET multi-master-peers-map-interval 1
+    }
+
+    test "MM cluster: under writes on all shards of both clusters the epochs of each link close and match" {
+        wait_for_condition 200 100 {
+            [mm_cluster_merges_done 0 2] && [mm_cluster_merges_done 2 2]
+        } else {
+            fail "the first contact merges did not complete"
+        }
+        set compared {}
+        foreach i {0 1 2 3} { lappend compared [s -$i mm_epoch_compared] }
+        mm_epoch_cluster_load $clients 8
+        wait_for_condition 100 100 {
+            [mm_epoch_cluster_writes $clients 10] && [mm_links_epoch {0 2 2 0 1 3 3 1} match]
+        } else {
+            fail "the epoch check of the links is not match: [mm_origin_field 0 [mm_origin_id_of 2] epoch] [mm_origin_field 1 [mm_origin_id_of 3] epoch]"
+        }
+        wait_for_condition 100 100 {
+            [mm_epoch_cluster_writes $clients 10] && [s 0 mm_epoch_compared] > [lindex $compared 0] + 5 &&
+            [s -1 mm_epoch_compared] > [lindex $compared 1] + 5 && [s -2 mm_epoch_compared] > [lindex $compared 2] + 5 &&
+            [s -3 mm_epoch_compared] > [lindex $compared 3] + 5
+        } else {
+            fail "the nodes do not compare epochs under writes"
+        }
+        foreach i {0 1 2 3} {
+            assert_equal 0 [s -$i mm_epoch_mismatches]
+            assert_equal 0 [s -$i mm_divergence_detected]
+            assert_equal 0 [s -$i mm_diverged_origins]
+            assert_equal OK [R $i DEBUG MM-DIGEST-CHECK]
+        }
+    }
+
+    test "MM cluster: a divergence in one slot is confirmed by the epoch check under writes, only on its link, and ends after the fix" {
+        lassign [mm_tag_on 0] tag slot
+        set start [clock milliseconds]
+        R 0 DEBUG POPULATE 40 "{$tag}div"
+        assert_equal 1 [R 0 EXISTS "{$tag}div:39"]
+        wait_for_condition 200 100 {
+            [mm_epoch_cluster_writes $clients 10] && [mm_links_epoch {0 2 2 0} diverged]
+        } else {
+            fail "the divergence was not confirmed under writes: [mm_origin_field 0 [mm_origin_id_of 2] epoch] [mm_origin_field 2 [mm_origin_id_of 0] epoch]"
+        }
+        assert_lessthan [expr {[clock milliseconds] - $start}] 15000
+        assert_equal diverged [s 0 mm_status]
+        assert_equal diverged [s -2 mm_status]
+        assert_morethan [s 0 mm_epoch_mismatches] 0
+        assert_morethan [s 0 mm_divergence_detected] 0
+        mm_epoch_cluster_load $clients 2
+        assert_equal 1 [mm_links_epoch {1 3 3 1} match]
+        assert_equal 0 [s -1 mm_diverged_origins]
+        assert_equal 0 [s -3 mm_diverged_origins]
+        assert_equal 0 [s -1 mm_epoch_mismatches]
+        assert_equal 0 [s -3 mm_epoch_mismatches]
+        # The fix: a DEL of each key on R0 goes to R2 too. Then only the epoch check can see the fix under writes.
+        set detected {}
+        foreach i {0 1 2 3} { lappend detected [s -$i mm_divergence_detected] }
+        for {set i 0} {$i < 40} {incr i} { R 0 DEL "{$tag}div:$i" }
+        set start [clock milliseconds]
+        wait_for_condition 200 100 {
+            [mm_epoch_cluster_writes $clients 10] && [s 0 mm_diverged_origins] == 0 && [s -2 mm_diverged_origins] == 0 &&
+            [mm_links_epoch {0 2 2 0} match]
+        } else {
+            fail "the divergence did not end under writes: [s 0 mm_diverged_origins] [s -2 mm_diverged_origins]"
+        }
+        assert_lessthan [expr {[clock milliseconds] - $start}] 10000
+        mm_epoch_cluster_load $clients 3
+        foreach i {0 1 2 3} d $detected {
+            assert_equal 0 [s -$i mm_diverged_origins]
+            assert_equal $d [s -$i mm_divergence_detected]
+        }
+    }
+
+    test "MM cluster: an atomic slot migration under writes of both clusters gives no false epoch mismatch, and the new link compares epochs" {
+        # The writes with a tag have no INCR: the first contact merges of the new link after a migration can lose
+        # increments of counters of other slots (a defect of the merge, not of the epoch check).
+        set id1 [R 1 CLUSTER MYID]
+        lassign [mm_tag_on 0] tag slot
+        mm_epoch_cluster_load $clients 2 $tag
+        set mismatches {}
+        set detected {}
+        foreach i {0 1 2 3} {
+            lappend mismatches [s -$i mm_epoch_mismatches]
+            lappend detected [s -$i mm_divergence_detected]
+        }
+        assert_morethan [R 0 CLUSTER COUNTKEYSINSLOT $slot] 0
+        R 0 CLUSTER MIGRATESLOTS SLOTSRANGE $slot $slot NODE $id1
+        wait_for_condition 200 50 {
+            [mm_epoch_cluster_writes $clients 10 $tag] && [R 0 CLUSTER COUNTKEYSINSLOT $slot] == 0 &&
+            [mm_slot_owner_port 1 $slot] == [srv -1 port]
+        } else {
+            fail "the slot did not move: [R 1 CLUSTER GETSLOTMIGRATIONS]"
+        }
+        set compared [s -1 mm_epoch_compared]
+        wait_for_condition 300 100 {
+            [mm_epoch_cluster_writes $clients 10 $tag] && [mm_links_epoch {1 2 2 1 0 2 2 0 1 3 3 1} match] &&
+            [s -1 mm_epoch_compared] > $compared + 3
+        } else {
+            fail "the links do not compare epochs after the migration: [mm_links_epoch_states {1 2 2 1 0 2 2 0 1 3 3 1}] compared [s -1 mm_epoch_compared] (was $compared)"
+        }
+        mm_epoch_cluster_load $clients 3 $tag
+        foreach i {0 1 2 3} m $mismatches d $detected {
+            assert_equal $m [s -$i mm_epoch_mismatches]
+            assert_equal $d [s -$i mm_divergence_detected]
+            assert_equal 0 [s -$i mm_diverged_origins]
+            assert_equal OK [R $i DEBUG MM-DIGEST-CHECK]
+        }
+    }
+
+    $ca close
+    $cb close
+}
+
 # Three clusters: A (R0, replica R1), B (R2 and R3) and C (R4, replica R5). C0 is a third origin for the link A0-B0.
 mm_start_clusters {{1 1} {2 0} {1 1}} {tags {"repl external:skip cluster"}} {
     foreach i {0 2 3 4} {

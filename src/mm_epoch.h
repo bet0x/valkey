@@ -24,7 +24,7 @@ void mmEpochExpireChanged(struct serverDb *db, struct serverObject *key, long lo
 void mmEpochSettle(void);
 void mmEpochInvalidate(void);
 void mmEpochEmptying(int dbnum);
-void mmEpochFlushApply(int dbid, uint64_t ts, int delete_keys);
+void mmEpochFlushApply(int dbid, uint64_t ts, int delete_keys, const unsigned char *slots);
 void mmEpochFlushSurvivor(int dbid, struct serverObject *key);
 void mmEpochFlushEnd(void);
 
@@ -41,6 +41,7 @@ int mmEpochNeedsRebuild(void);
 void mmEpochCron(void);
 int mmEpochLatest(long long *epoch, uint64_t *lsdb, uint64_t *digest);
 int mmEpochResult(long long epoch, uint64_t *lsdb, uint64_t *digest);
+int mmEpochSlotsResult(long long epoch, const unsigned char *link, uint64_t *sethash, uint64_t *digest);
 long long mmEpochOldestResult(void);
 int mmEpochCheck(char **err);
 char *mmEpochInfo(char *info);

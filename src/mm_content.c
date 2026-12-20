@@ -734,6 +734,13 @@ uint64_t mmContentKeyTerm(int dbid, sds name, robj *o) {
     return mmcContent(&mmc.dbs[dbid], name, o);
 }
 
+/* Cluster mode: the content digest of the slot in the database dbid of the keyspace, 0 if the terms are not valid. */
+uint64_t mmContentDbSlotDigest(int dbid, int slot) {
+    if (!mmContentTermsValid() || dbid < 0 || dbid >= mmc.ndbs || mmc.dbs == NULL || mmc.dbs[dbid].slots == NULL) return 0;
+    if (slot < 0 || slot >= CLUSTER_SLOTS) return 0;
+    return mmc.dbs[dbid].slots[slot];
+}
+
 uint64_t mmContentSlotDigest(int slot) {
     mmcEnsure();
     if (!server.mm_content_tracking || !mmc.valid || mmc.slot_total == NULL || slot < 0 || slot >= CLUSTER_SLOTS) return 0;

@@ -39,9 +39,17 @@
  *
  * Each change of the term of a key comes here with the key. The changes of one execution unit are kept for each key
  * (pending) up to mmEpochSettle(): then the content of each key is final, and a key that moved to another window moves
- * with its full term (a walk of the key, as for the content digest). */
+ * with its full term (a walk of the key, as for the content digest).
+ *
+ * The sums are kept for each part: a database, and in cluster mode a database and a slot. In cluster mode the result
+ * of an epoch has the digest of each slot of this node that has all frames of the cut from the owners of the slot in
+ * the peer clusters (replicationMMEpochSlots()). The epoch check of a link compares the XOR of the digests of its common
+ * slots (mmEpochSlotsResult()), without a slot whose owner changed in the view of this node (its own slots and the maps
+ * of the peer clusters) since one second before the boundary: the data of the cut of such a slot can be on another
+ * node, or frames of a new owner can be missing here. */
 
 #include "server.h"
+#include "cluster.h"
 #include "mm_epoch.h"
 
 #define MME_TRACK 4
@@ -49,18 +57,6 @@
 #define MME_PENDING_MAX 100000
 #define MME_KEYS_MAX 1000000
 #define MME_OPEN_MAX 30
-
-typedef struct mmeWindow {
-    long long w;
-    int db;
-    uint64_t x;
-} mmeWindow;
-
-typedef struct mmeWindows {
-    mmeWindow *win;
-    int n;
-    int cap;
-} mmeWindows;
 
 typedef struct mmePending {
     uint64_t clock;
@@ -80,8 +76,8 @@ typedef struct mmeEpoch {
     int valid;
     int flush_cut;
     int has_pend;
-    uint64_t flushed;
-    uint64_t pend;
+    uint64_t *flushed;
+    uint64_t *pend;
     dict *keys;
 } mmeEpoch;
 
@@ -89,6 +85,8 @@ typedef struct mmeResult {
     long long j;
     uint64_t lsdb;
     uint64_t digest;
+    unsigned char *slots;
+    uint64_t *sd;
 } mmeResult;
 
 static struct {
@@ -103,11 +101,13 @@ static struct {
     list *survivors;
     uint64_t *tot;
     uint64_t *chk_tot;
-    int ndbs;
-    mmeWindows win;
-    mmeWindows chk;
+    int nparts;
+    rax *win;
+    rax *chk;
     rax *ex;
     rax *chk_ex;
+    uint64_t *view;
+    uint64_t *since;
     long long line;
     dict *pending;
     uint64_t unit_ts;
@@ -126,10 +126,10 @@ static struct {
     unsigned long long flushes;
 } mme;
 
-static uint64_t mmeDigestPart(mmeEpoch *e, int dbnum);
+static void mmeDigestInto(mmeEpoch *e, int dbnum, const unsigned char *slots, uint64_t *out);
 
 static int mmeActive(void) {
-    return server.active_replica && server.multi_master && !server.cluster_enabled && server.mm_content_tracking;
+    return server.active_replica && server.multi_master && server.mm_content_tracking;
 }
 
 /* Return 1 if the changes of the terms go to the total and the windows. A load or a merge changes the data out of the
@@ -158,60 +158,63 @@ static uint64_t mmeBoundary(const mmeEpoch *e) {
 
 /* ---------------------------------------------------------------------------------------------------------------- */
 
-static uint64_t *mmeWindowSlot(mmeWindows *ws, long long w, int db, int create) {
-    for (int i = 0; i < ws->n; i++)
-        if (ws->win[i].w == w && ws->win[i].db == db) return &ws->win[i].x;
-    if (!create) return NULL;
-    if (ws->n == ws->cap) {
-        ws->cap = ws->cap ? ws->cap * 2 : 16;
-        ws->win = zrealloc(ws->win, sizeof(*ws->win) * ws->cap);
-    }
-    ws->win[ws->n] = (mmeWindow){w, db, 0};
-    return &ws->win[ws->n++].x;
+/* The number of slots of a database in the sums: CLUSTER_SLOTS in cluster mode, where the epoch digest is compared for
+ * the common slots of each link, else 1. */
+static int mmeSlots(void) {
+    return server.cluster_enabled ? CLUSTER_SLOTS : 1;
 }
 
-static uint64_t mmeWindowGet(mmeWindows *ws, long long w, int db) {
-    uint64_t *x = mmeWindowSlot(ws, w, db, 0);
-    return x ? *x : 0;
+/* The part of the sums of the key name in the database db: the database, and in cluster mode also the slot of the key. */
+static int mmePart(int db, const char *name, size_t len) {
+    if (!server.cluster_enabled) return db;
+    return db * CLUSTER_SLOTS + (int)keyHashSlot(name, (int)len);
 }
 
-static void mmeWindowToggle(int db, long long w, uint64_t h) {
-    if (h == 0 || w < mme.line) return;
-    *mmeWindowSlot(&mme.win, w, db, 1) ^= h;
-}
-
-/* The windows below the line have no key of a tracked epoch: their keys are only in the total. */
-static void mmeSetLine(long long line) {
-    if (line <= mme.line) return;
-    mme.line = line;
-    int n = 0;
-    for (int i = 0; i < mme.win.n; i++)
-        if (mme.win.win[i].w >= line && mme.win.win[i].x) mme.win.win[n++] = mme.win.win[i];
-    mme.win.n = n;
-}
-
-/* The totals of the databases (and of the check), allocated at the first use. */
-static void mmeEnsureTotals(void) {
-    if (mme.tot && mme.ndbs == server.dbnum) return;
-    zfree(mme.tot);
-    zfree(mme.chk_tot);
-    mme.ndbs = server.dbnum;
-    mme.tot = zcalloc(sizeof(uint64_t) * mme.ndbs);
-    mme.chk_tot = zcalloc(sizeof(uint64_t) * mme.ndbs);
-}
-
-/* The database of the composed key mk, or -1. */
-static int mmeDbOf(const char *mk, size_t len) {
+/* The part of the composed key mk, or -1. */
+static int mmePartOf(const char *mk, size_t len) {
     if (len < sizeof(uint64_t)) return -1;
     uint64_t dbid_be;
     memcpy(&dbid_be, mk, sizeof(dbid_be));
     uint64_t id = ntohu64(dbid_be);
-    return id < (uint64_t)server.dbnum ? (int)id : -1;
+    if (id >= (uint64_t)server.dbnum) return -1;
+    return mmePart((int)id, mk + sizeof(uint64_t), len - sizeof(uint64_t));
+}
+
+static int mmePartDb(int part) {
+    return part / mmeSlots();
+}
+
+static int mmePartSlot(int part) {
+    return part % mmeSlots();
+}
+
+/* Return 1 if part is in the database dbnum (-1: all) and in the bitmap slots (NULL: all slots). */
+static int mmePartIn(int part, int dbnum, const unsigned char *slots) {
+    if (part < 0 || (dbnum != -1 && mmePartDb(part) != dbnum)) return 0;
+    if (slots == NULL || !server.cluster_enabled) return 1;
+    int s = mmePartSlot(part);
+    return (slots[s / 8] & (1 << (s % 8))) != 0;
+}
+
+/* Return 1 if the composed key mk is in the database dbnum (-1: all) and in the bitmap slots (NULL: all slots). */
+static int mmeKeyIn(sds mk, int dbnum, const unsigned char *slots) {
+    return mmePartIn(mmePartOf(mk, sdslen(mk)), dbnum, slots);
+}
+
+/* The totals of the parts (and of the check), allocated at the first use. */
+static void mmeEnsureTotals(void) {
+    int nparts = server.dbnum * mmeSlots();
+    if (mme.tot && mme.nparts == nparts) return;
+    zfree(mme.tot);
+    zfree(mme.chk_tot);
+    mme.nparts = nparts;
+    mme.tot = zcalloc(sizeof(uint64_t) * mme.nparts);
+    mme.chk_tot = zcalloc(sizeof(uint64_t) * mme.nparts);
 }
 
 #define MME_NO_TTL LLONG_MIN
 #define MME_WHEN_LOOKUP (LLONG_MIN + 1)
-#define MME_EX_KEY 12
+#define MME_IDX_KEY 12
 
 /* The expire bucket of a key with the key clock clock and the absolute TTL when (ms, -1: none): the second of its expire
  * clock, but not before the second after its key clock. MME_NO_TTL for a key without a TTL. */
@@ -221,28 +224,36 @@ static long long mmeBucket(uint64_t clock, long long when) {
     return ew > cw ? ew : cw;
 }
 
-static void mmeExKey(unsigned char k[MME_EX_KEY], int db, long long b) {
-    uint32_t d = htonl((uint32_t)db);
-    uint64_t v = htonu64((uint64_t)b ^ (1ULL << 63));
-    memcpy(k, &d, sizeof(d));
-    memcpy(k + sizeof(d), &v, sizeof(v));
+/* An index of sums by part and second (the windows, the expire buckets): a rax with the part and the second as the key,
+ * in this order. */
+static void mmeIdxKey(unsigned char k[MME_IDX_KEY], int part, long long v) {
+    uint32_t p = htonl((uint32_t)part);
+    uint64_t x = htonu64((uint64_t)v ^ (1ULL << 63));
+    memcpy(k, &p, sizeof(p));
+    memcpy(k + sizeof(p), &x, sizeof(x));
 }
 
-static long long mmeExBucketOf(const unsigned char *k) {
-    uint64_t v;
-    memcpy(&v, k + sizeof(uint32_t), sizeof(v));
-    return (long long)(ntohu64(v) ^ (1ULL << 63));
+static int mmeIdxPartOf(const unsigned char *k) {
+    uint32_t p;
+    memcpy(&p, k, sizeof(p));
+    return (int)ntohl(p);
 }
 
-/* Change the sum of the expire bucket b of the database db in the index r by h. */
-static void mmeExToggle(rax **r, int db, long long b, uint64_t h) {
-    if (h == 0 || db < 0 || b == MME_NO_TTL) return;
+static long long mmeIdxValOf(const unsigned char *k) {
+    uint64_t x;
+    memcpy(&x, k + sizeof(uint32_t), sizeof(x));
+    return (long long)(ntohu64(x) ^ (1ULL << 63));
+}
+
+/* Change the sum of the second v of the part in the index r by h. */
+static void mmeIdxToggle(rax **r, int part, long long v, uint64_t h) {
+    if (h == 0 || part < 0 || v == MME_NO_TTL) return;
     if (*r == NULL) *r = raxNew();
-    unsigned char k[MME_EX_KEY];
-    mmeExKey(k, db, b);
-    void *v = NULL;
-    if (raxFind(*r, k, sizeof(k), &v)) {
-        uint64_t *x = v;
+    unsigned char k[MME_IDX_KEY];
+    mmeIdxKey(k, part, v);
+    void *old = NULL;
+    if (raxFind(*r, k, sizeof(k), &old)) {
+        uint64_t *x = old;
         *x ^= h;
         if (*x == 0) {
             raxRemove(*r, k, sizeof(k), NULL);
@@ -255,56 +266,67 @@ static void mmeExToggle(rax **r, int db, long long b, uint64_t h) {
     raxInsert(*r, k, sizeof(k), x, NULL);
 }
 
-/* The sum of the expire buckets up to maxb of the database dbnum (-1: all) in the index r. */
-static uint64_t mmeExSum(rax *r, int dbnum, long long maxb) {
-    if (r == NULL) return 0;
-    uint64_t x = 0;
-    for (int d = 0; d < server.dbnum; d++) {
-        if (dbnum != -1 && d != dbnum) continue;
-        unsigned char k[MME_EX_KEY];
-        mmeExKey(k, d, MME_NO_TTL);
-        raxIterator it;
-        raxStart(&it, r);
-        raxSeek(&it, ">=", k, sizeof(k));
-        while (raxNext(&it)) {
-            if (it.key_len != MME_EX_KEY || memcmp(it.key, k, sizeof(uint32_t)) != 0 || mmeExBucketOf(it.key) > maxb) break;
-            x ^= *(uint64_t *)it.data;
+/* Add the sums of the index r with a second in [lo, hi] of the parts in the database dbnum (-1: all) and in the bitmap
+ * slots (NULL: all) to out, one value for each slot (out[0] outside cluster mode). */
+static void mmeIdxSum(rax *r, int dbnum, const unsigned char *slots, long long lo, long long hi, uint64_t *out) {
+    if (r == NULL || lo > hi) return;
+    unsigned char k[MME_IDX_KEY];
+    mmeIdxKey(k, dbnum == -1 ? 0 : dbnum * mmeSlots(), lo);
+    raxIterator it;
+    raxStart(&it, r);
+    raxSeek(&it, ">=", k, sizeof(k));
+    while (raxNext(&it)) {
+        if (it.key_len != MME_IDX_KEY) break;
+        int part = mmeIdxPartOf(it.key);
+        long long v = mmeIdxValOf(it.key);
+        if (dbnum != -1 && mmePartDb(part) > dbnum) break;
+        if (v < lo) {
+            mmeIdxKey(k, part, lo);
+            raxSeek(&it, ">=", k, sizeof(k));
+        } else if (v > hi || !mmePartIn(part, dbnum, slots)) {
+            mmeIdxKey(k, part + 1, lo);
+            raxSeek(&it, ">=", k, sizeof(k));
+        } else {
+            out[mmePartSlot(part)] ^= *(uint64_t *)it.data;
         }
-        raxStop(&it);
     }
-    return x;
+    raxStop(&it);
 }
 
-/* Remove the expire buckets of the database dbnum (-1: all) from the index r. */
-static void mmeExDrop(rax **r, int dbnum) {
+/* Remove the sums of the index r with a second lower than below of the parts in the database dbnum (-1: all) and in the
+ * bitmap slots (NULL: all). */
+static void mmeIdxDrop(rax **r, int dbnum, const unsigned char *slots, long long below) {
     if (*r == NULL) return;
-    if (dbnum == -1) {
+    if (dbnum == -1 && slots == NULL && below == LLONG_MAX) {
         raxFreeWithCallback(*r, zfree);
         *r = NULL;
         return;
     }
-    unsigned char k[MME_EX_KEY];
-    mmeExKey(k, dbnum, MME_NO_TTL);
-    while (1) {
-        raxIterator it;
-        raxStart(&it, *r);
-        raxSeek(&it, ">=", k, sizeof(k));
-        int found = raxNext(&it) && it.key_len == MME_EX_KEY && memcmp(it.key, k, sizeof(uint32_t)) == 0;
-        unsigned char key[MME_EX_KEY];
-        void *data = NULL;
-        if (found) {
-            memcpy(key, it.key, sizeof(key));
-            data = it.data;
+    size_t n = 0, cap = 0;
+    unsigned char *keys = NULL;
+    raxIterator it;
+    raxStart(&it, *r);
+    raxSeek(&it, "^", NULL, 0);
+    while (raxNext(&it)) {
+        if (it.key_len != MME_IDX_KEY || mmeIdxValOf(it.key) >= below || !mmePartIn(mmeIdxPartOf(it.key), dbnum, slots))
+            continue;
+        if (n == cap) {
+            cap = cap ? cap * 2 : 64;
+            keys = zrealloc(keys, cap * MME_IDX_KEY);
         }
-        raxStop(&it);
-        if (!found) break;
-        raxRemove(*r, key, sizeof(key), NULL);
-        zfree(data);
+        memcpy(keys + n * MME_IDX_KEY, it.key, MME_IDX_KEY);
+        n++;
     }
+    raxStop(&it);
+    for (size_t i = 0; i < n; i++) {
+        void *old = NULL;
+        if (raxRemove(*r, keys + i * MME_IDX_KEY, MME_IDX_KEY, &old)) zfree(old);
+    }
+    zfree(keys);
 }
 
-/* Return 1 if the indexes a and b have the same buckets with the same sums. */
-static int mmeExEqual(rax *a, rax *b) {
+/* Return 1 if the indexes a and b have the same keys with the same sums. */
+static int mmeIdxEqual(rax *a, rax *b) {
     if ((a ? raxSize(a) : 0) != (b ? raxSize(b) : 0)) return 0;
     if (a == NULL) return 1;
     int equal = 1;
@@ -319,26 +341,41 @@ static int mmeExEqual(rax *a, rax *b) {
     return equal;
 }
 
-/* Change the term of a key of the database db with the key clock clock and the absolute TTL when by h: the total of db,
- * the window and the expire bucket. */
-static void mmeToggle(int db, uint64_t clock, long long when, uint64_t h) {
-    if (h == 0 || db < 0) return;
-    mmeEnsureTotals();
-    mme.tot[db] ^= h;
-    mmeWindowToggle(db, mmeWin(clock), h);
-    mmeExToggle(&mme.ex, db, mmeBucket(clock, when), h);
+static void mmeWindowToggle(int part, long long w, uint64_t h) {
+    if (w < mme.line) return;
+    mmeIdxToggle(&mme.win, part, w, h);
 }
 
-/* Remove the totals and the windows of the database dbnum (-1: all). */
-static void mmeDropDbs(int dbnum) {
+/* The windows below the line have no key of a tracked epoch: their keys are only in the total. */
+static void mmeSetLine(long long line) {
+    if (line <= mme.line) return;
+    mme.line = line;
+    mmeIdxDrop(&mme.win, -1, NULL, line);
+}
+
+/* Change the term of a key of the part with the key clock clock and the absolute TTL when by h: the total of the part,
+ * the window and the expire bucket. */
+static void mmeToggle(int part, uint64_t clock, long long when, uint64_t h) {
+    if (h == 0 || part < 0) return;
     mmeEnsureTotals();
-    for (int d = 0; d < mme.ndbs; d++)
-        if (dbnum == -1 || d == dbnum) mme.tot[d] = 0;
-    int n = 0;
-    for (int i = 0; i < mme.win.n; i++)
-        if (dbnum != -1 && mme.win.win[i].db != dbnum) mme.win.win[n++] = mme.win.win[i];
-    mme.win.n = n;
-    mmeExDrop(&mme.ex, dbnum);
+    mme.tot[part] ^= h;
+    mmeWindowToggle(part, mmeWin(clock), h);
+    mmeIdxToggle(&mme.ex, part, mmeBucket(clock, when), h);
+}
+
+/* Remove the totals, the windows and the expire buckets of the database dbnum (-1: all) in the bitmap slots (NULL:
+ * all). */
+static void mmeDropParts(int dbnum, const unsigned char *slots) {
+    mmeEnsureTotals();
+    for (int p = 0; p < mme.nparts; p++)
+        if (mmePartIn(p, dbnum, slots)) mme.tot[p] = 0;
+    mmeIdxDrop(&mme.win, dbnum, slots, LLONG_MAX);
+    mmeIdxDrop(&mme.ex, dbnum, slots, LLONG_MAX);
+}
+
+/* An array with one value for each slot (one outside cluster mode), all 0. */
+static uint64_t *mmeSlotArray(void) {
+    return zcalloc(sizeof(uint64_t) * mmeSlots());
 }
 
 static sds mmeCompose(int dbid, const char *name, size_t len) {
@@ -434,6 +471,8 @@ static void mmeEpochInvalid(mmeEpoch *e) {
 
 static void mmeDropEpoch(int i) {
     mmeEpochFree(&mme.ep[i]);
+    zfree(mme.ep[i].flushed);
+    zfree(mme.ep[i].pend);
     memmove(&mme.ep[i], &mme.ep[i + 1], sizeof(mme.ep[0]) * (mme.nep - i - 1));
     mme.nep--;
 }
@@ -537,7 +576,7 @@ static void mmeRoute(sds mk, uint64_t h, long long when) {
     }
     if (!pe->stamped && cause > pe->cause) pe->cause = cause;
     pe->delta ^= h;
-    mmeToggle(mmeDbOf(mk, sdslen(mk)), pe->clock, pe->when, h);
+    mmeToggle(mmePartOf(mk, sdslen(mk)), pe->clock, pe->when, h);
 }
 
 /* A content term of the key name in the database dbid changed by h (mm_content.c). */
@@ -615,14 +654,14 @@ static void mmeSettleKey(sds mk, mmePending *pe) {
     }
     if (!move && !moveb && !any) return;
     uint64_t t = mmeKeyTerm(mk);
-    int db = mmeDbOf(mk, sdslen(mk));
+    int part = mmePartOf(mk, sdslen(mk));
     if (move) {
-        mmeWindowToggle(db, wa, t);
-        mmeWindowToggle(db, wb, t);
+        mmeWindowToggle(part, wa, t);
+        mmeWindowToggle(part, wb, t);
     }
     if (moveb) {
-        mmeExToggle(&mme.ex, db, ba, t);
-        mmeExToggle(&mme.ex, db, bb, t);
+        mmeIdxToggle(&mme.ex, part, ba, t);
+        mmeIdxToggle(&mme.ex, part, bb, t);
     }
     for (int i = 0; i < mme.nep; i++) {
         if (!freeze[i] || !mme.ep[i].valid) continue;
@@ -730,7 +769,7 @@ static int mmePendingIn(int dbnum) {
     while (!found && (de = dictNext(di)) != NULL) {
         sds mk = dictGetKey(de);
         mmePending *pe = dictGetVal(de);
-        if (!pe->stamped && (dbnum == -1 || mmeDbOf(mk, sdslen(mk)) == dbnum)) found = 1;
+        if (!pe->stamped && mmeKeyIn(mk, dbnum, NULL)) found = 1;
     }
     dictReleaseIterator(di);
     return found;
@@ -743,15 +782,16 @@ static void mmeSettleDbs(int dbnum) {
     dictEntry *de;
     while ((de = dictNext(di)) != NULL) {
         sds mk = dictGetKey(de);
-        if (dbnum != -1 && mmeDbOf(mk, sdslen(mk)) != dbnum) continue;
+        if (!mmeKeyIn(mk, dbnum, NULL)) continue;
         mmeSettleKey(mk, dictGetVal(de));
         dictDelete(mme.pending, mk);
     }
     dictReleaseIterator(di);
 }
 
-/* Return 1 if e has a frozen key of the database dbnum (-1: all) that is not excluded. */
-static int mmeHasFrozen(mmeEpoch *e, int dbnum) {
+/* Return 1 if e has a frozen key of the database dbnum (-1: all) in the bitmap slots (NULL: all) that is not
+ * excluded. */
+static int mmeHasFrozen(mmeEpoch *e, int dbnum, const unsigned char *slots) {
     if (e->keys == NULL) return 0;
     int found = 0;
     dictIterator *di = dictGetIterator(e->keys);
@@ -759,7 +799,7 @@ static int mmeHasFrozen(mmeEpoch *e, int dbnum) {
     while (!found && (de = dictNext(di)) != NULL) {
         sds mk = dictGetKey(de);
         mmeKey *k = dictGetVal(de);
-        if (!k->excluded && (dbnum == -1 || mmeDbOf(mk, sdslen(mk)) == dbnum)) found = 1;
+        if (!k->excluded && mmeKeyIn(mk, dbnum, slots)) found = 1;
     }
     dictReleaseIterator(di);
     return found;
@@ -782,10 +822,12 @@ void mmEpochEmptying(int dbnum) {
     for (int i = 0; i < mme.nep; i++) {
         mmeEpoch *e = &mme.ep[i];
         if (!e->valid) continue;
-        e->pend = mmeDigestPart(e, dbnum);
+        zfree(e->pend);
+        e->pend = mmeSlotArray();
+        mmeDigestInto(e, dbnum, NULL, e->pend);
         e->has_pend = 1;
     }
-    mmeDropDbs(dbnum);
+    mmeDropParts(dbnum, NULL);
     mme.flush_wait = 1;
     mme.flush_db = dbnum;
 }
@@ -794,9 +836,10 @@ void mmEpochEmptying(int dbnum) {
  * this node (mmEpochEmptying()): an epoch with the boundary at or before ts keeps the sum of its cut from before the
  * flush, the others have the flush in their cut. With delete_keys 1 it is a flush of a peer: the keys that are not newer
  * than ts go one by one, and the changes of their terms do not come here; mmEpochFlushEnd() puts the terms of the keys
- * that stay (mmEpochFlushSurvivor()) back. An epoch with the boundary after ts that has a frozen key of the databases, or
- * a flush after its boundary, is not valid: the flush came after a newer write. */
-void mmEpochFlushApply(int dbid, uint64_t ts, int delete_keys) {
+ * that stay (mmEpochFlushSurvivor()) back. In cluster mode the flush of a peer is only for the bitmap slots (NULL:
+ * all). An epoch with the boundary after ts that has a frozen key of the flushed parts, or a flush after its boundary,
+ * is not valid: the flush came after a newer write. */
+void mmEpochFlushApply(int dbid, uint64_t ts, int delete_keys, const unsigned char *slots) {
     if (!mmeActive()) return;
     if (!mmeRouting() || mmContentInFrame()) {
         mmEpochInvalidate();
@@ -813,10 +856,12 @@ void mmEpochFlushApply(int dbid, uint64_t ts, int delete_keys) {
             mmeEpoch *e = &mme.ep[i];
             if (e->valid && mmeBoundary(e) <= ts) {
                 if (!e->has_pend) mmeEpochInvalid(e);
-                e->flushed ^= e->pend;
+                if (e->flushed == NULL) e->flushed = mmeSlotArray();
+                for (int s = 0; e->pend && s < mmeSlots(); s++) e->flushed[s] ^= e->pend[s];
                 e->flush_cut = 1;
             }
-            e->pend = 0;
+            zfree(e->pend);
+            e->pend = NULL;
             e->has_pend = 0;
         }
         mme.flushes++;
@@ -831,13 +876,14 @@ void mmEpochFlushApply(int dbid, uint64_t ts, int delete_keys) {
         mmeEpoch *e = &mme.ep[i];
         if (!e->valid) continue;
         if (mmeBoundary(e) <= ts) {
-            e->flushed ^= mmeDigestPart(e, dbid);
+            if (e->flushed == NULL) e->flushed = mmeSlotArray();
+            mmeDigestInto(e, dbid, slots, e->flushed);
             e->flush_cut = 1;
-        } else if (e->flush_cut || mmeHasFrozen(e, dbid)) {
+        } else if (e->flush_cut || mmeHasFrozen(e, dbid, slots)) {
             mmeEpochInvalid(e);
         }
     }
-    mmeDropDbs(dbid);
+    mmeDropParts(dbid, slots);
     if (mme.survivors == NULL) mme.survivors = listCreate();
     mme.flushing = 1;
     mme.paused++;
@@ -862,7 +908,7 @@ void mmEpochFlushEnd(void) {
     while ((ln = listNext(&li)) != NULL) {
         sds mk = listNodeValue(ln);
         uint64_t t = mmeKeyTerm(mk);
-        mmeToggle(mmeDbOf(mk, sdslen(mk)), mmeClockOf(mk), mmeExpireOf(mk), t);
+        mmeToggle(mmePartOf(mk, sdslen(mk)), mmeClockOf(mk), mmeExpireOf(mk), t);
         sdsfree(mk);
         listDelNode(mme.survivors, ln);
     }
@@ -878,18 +924,23 @@ void mmEpochRebuildBegin(int check) {
     mme.checking = check;
     mme.rebuilding = 1;
     mmeEnsureTotals();
-    memset(mme.chk_tot, 0, sizeof(uint64_t) * mme.ndbs);
+    memset(mme.chk_tot, 0, sizeof(uint64_t) * mme.nparts);
     if (check) {
-        mme.chk.n = 0;
-        mmeExDrop(&mme.chk_ex, -1);
+        mmeIdxDrop(&mme.chk, -1, NULL, LLONG_MAX);
+        mmeIdxDrop(&mme.chk_ex, -1, NULL, LLONG_MAX);
         return;
     }
-    mme.win.n = 0;
-    mmeExDrop(&mme.ex, -1);
+    mmeIdxDrop(&mme.win, -1, NULL, LLONG_MAX);
+    mmeIdxDrop(&mme.ex, -1, NULL, LLONG_MAX);
     mme.flush_wait = 0;
     if (mme.pending) dictEmpty(mme.pending, NULL);
     mmeInvalidateEpochs();
     mmeSetLine(mmeWin(mmeNow()) - 1);
+}
+
+/* Add t to the window w of the part in the windows of the rebuild. */
+static void mmeRebuildWindow(int part, long long w, uint64_t t) {
+    if (w >= mme.line) mmeIdxToggle(mme.checking ? &mme.chk : &mme.win, part, w, t);
 }
 
 /* A key clock entry with the hash h. The key goes to the window of mmeClockOf(). */
@@ -897,23 +948,22 @@ void mmEpochRebuildEntry(const char *mvcc_key, size_t len, uint64_t clock, uint6
     if (!mme.rebuilding) return;
     sds mk = mmeComposed(mvcc_key, len);
     if (!mmeClockCounts(mk)) return;
-    int db = mmeDbOf(mk, sdslen(mk));
-    mme.chk_tot[db] ^= h;
+    int part = mmePartOf(mk, sdslen(mk));
+    mme.chk_tot[part] ^= h;
     long long w = mmeWin(replicationMMKeyClockMadeOver(mk) ? 0 : clock);
     if (w < mme.line) return;
-    uint64_t t = mmeKeyTerm(mk);
-    if (t) *mmeWindowSlot(mme.checking ? &mme.chk : &mme.win, w, db, 1) ^= t;
+    mmeRebuildWindow(part, w, mmeKeyTerm(mk));
 }
 
 /* A list state with the term h. */
 void mmEpochRebuildList(const char *mvcc_key, size_t len, uint64_t h) {
     if (!mme.rebuilding || h == 0) return;
-    if (mmeClockCounts(mmeComposed(mvcc_key, len))) mme.chk_tot[mmeDbOf(mvcc_key, len)] ^= h;
+    if (mmeClockCounts(mmeComposed(mvcc_key, len))) mme.chk_tot[mmePartOf(mvcc_key, len)] ^= h;
 }
 
 /* The keys with a TTL: their full terms go to the totals, the windows and the expire index. */
 static void mmeRebuildTtl(void) {
-    for (int d = 0; d < server.dbnum && d < mme.ndbs; d++) {
+    for (int d = 0; d < server.dbnum && d < mme.nparts / mmeSlots(); d++) {
         serverDb *db = server.db[d];
         if (db == NULL || kvstoreSize(db->expires) == 0) continue;
         kvstoreIterator *it = kvstoreIteratorInit(db->expires, HASHTABLE_ITER_SAFE);
@@ -923,10 +973,10 @@ static void mmeRebuildTtl(void) {
             sds name = objectGetKey(o);
             sds mk = sdsdup(mmeCompose(d, name, sdslen(name)));
             uint64_t t = mmeKeyTerm(mk), clock = mmeClockOf(mk);
-            mme.chk_tot[d] ^= t;
-            long long w = mmeWin(clock);
-            if (t && w >= mme.line) *mmeWindowSlot(mme.checking ? &mme.chk : &mme.win, w, d, 1) ^= t;
-            mmeExToggle(mme.checking ? &mme.chk_ex : &mme.ex, d, mmeBucket(clock, objectGetExpire(o)), t);
+            int part = mmePart(d, name, sdslen(name));
+            mme.chk_tot[part] ^= t;
+            mmeRebuildWindow(part, mmeWin(clock), t);
+            mmeIdxToggle(mme.checking ? &mme.chk_ex : &mme.ex, part, mmeBucket(clock, objectGetExpire(o)), t);
             sdsfree(mk);
         }
         kvstoreIteratorRelease(it);
@@ -937,7 +987,9 @@ void mmEpochRebuildEnd(void) {
     if (!mme.rebuilding) return;
     mmeRebuildTtl();
     mme.rebuilding = 0;
-    for (int d = 0; d < mme.ndbs; d++) mme.chk_tot[d] ^= mmContentDbDigest(d);
+    int ns = mmeSlots();
+    for (int p = 0; p < mme.nparts; p++)
+        mme.chk_tot[p] ^= ns == 1 ? mmContentDbDigest(p) : mmContentDbSlotDigest(mmePartDb(p), mmePartSlot(p));
     if (mme.checking) {
         mme.checking = 0;
         return;
@@ -947,7 +999,7 @@ void mmEpochRebuildEnd(void) {
         mme.dirty = 1;
         return;
     }
-    memcpy(mme.tot, mme.chk_tot, sizeof(uint64_t) * mme.ndbs);
+    memcpy(mme.tot, mme.chk_tot, sizeof(uint64_t) * mme.nparts);
     mme.ready = 1;
     mme.dirty = 0;
     mme.rebuilds++;
@@ -961,64 +1013,130 @@ int mmEpochNeedsRebuild(void) {
 
 /* ---------------------------------------------------------------------------------------------------------------- */
 
-static void mmePushResult(long long j, uint64_t lsdb, uint64_t digest) {
+/* Cluster mode: note the time of each change of the owners of each slot in the view of this node
+ * (replicationMMClusterSlotView()): a slot migration, a failover, CLUSTER ADDSLOTS or DELSLOTS in the cluster of this
+ * node, a new map of a peer cluster. At the first call, after a reset, all slots change now. */
+static void mmeTrackSlots(uint64_t now) {
+    if (!server.cluster_enabled) return;
+    uint64_t *cur = zmalloc(sizeof(uint64_t) * CLUSTER_SLOTS);
+    replicationMMClusterSlotView(cur);
+    int first = mme.view == NULL;
+    if (first) {
+        mme.view = zcalloc(sizeof(uint64_t) * CLUSTER_SLOTS);
+        mme.since = zcalloc(sizeof(uint64_t) * CLUSTER_SLOTS);
+    }
+    for (int s = 0; s < CLUSTER_SLOTS; s++)
+        if (first || cur[s] != mme.view[s]) mme.since[s] = now;
+    zfree(mme.view);
+    mme.view = cur;
+}
+
+/* Cluster mode: return 1 if the owners of the slot did not change in the view of this node since one second before the
+ * boundary of the epoch j (mmeTrackSlots()). */
+static int mmeSlotStable(int slot, long long j) {
+    return mme.since != NULL && mme.since[slot] < (uint64_t)(j - 1) * MM_EPOCH_US;
+}
+
+/* Cluster mode: the slots of the result of the epoch j, as a bitmap: the slots of this node with all frames of the cut
+ * (replicationMMEpochSlots()) and stable owners (mmeSlotStable()). */
+static void mmeResultSlots(long long j, unsigned char *bits) {
+    replicationMMEpochSlots((uint64_t)j * MM_EPOCH_US, bits);
+    for (int s = 0; s < CLUSTER_SLOTS; s++)
+        if (!mmeSlotStable(s, j)) bits[s / 8] &= ~(1 << (s % 8));
+}
+
+static void mmeResultFree(mmeResult *r) {
+    zfree(r->slots);
+    zfree(r->sd);
+    r->slots = NULL;
+    r->sd = NULL;
+}
+
+/* Keep the result of the epoch j with the digest d of each slot (d[0] outside cluster mode). In cluster mode the result
+ * has the digests of the slots of mmeResultSlots() only, and its digest is their XOR. */
+static void mmePushResult(long long j, uint64_t lsdb, const uint64_t *d) {
     if (mme.nres == MME_RESULTS) {
+        mmeResultFree(&mme.res[0]);
         memmove(&mme.res[0], &mme.res[1], sizeof(mme.res[0]) * (MME_RESULTS - 1));
         mme.nres--;
     }
-    mme.res[mme.nres++] = (mmeResult){j, lsdb, digest};
+    mmeResult r = {j, lsdb, 0, NULL, NULL};
+    if (!server.cluster_enabled) {
+        r.digest = d[0];
+    } else {
+        r.slots = zmalloc(CLUSTER_SLOTS / 8);
+        mmeResultSlots(j, r.slots);
+        int n = 0;
+        for (int s = 0; s < CLUSTER_SLOTS; s++)
+            if (r.slots[s / 8] & (1 << (s % 8))) n++;
+        r.sd = zmalloc(sizeof(uint64_t) * (n ? n : 1));
+        n = 0;
+        for (int s = 0; s < CLUSTER_SLOTS; s++) {
+            if (!(r.slots[s / 8] & (1 << (s % 8)))) continue;
+            r.sd[n++] = d[s];
+            r.digest ^= d[s];
+        }
+    }
+    mme.res[mme.nres++] = r;
 }
 
-/* The sum of the database dbnum (-1: all) in the cut of e without the keys of the epoch: its total without the windows
- * from one second before the boundary, without the expire buckets before the boundary, and without the current part of
- * each key of the epoch in the cut. */
-static uint64_t mmeDigestPart(mmeEpoch *e, int dbnum) {
+/* Add the sums of the database dbnum (-1: all) in the bitmap slots (NULL: all) in the cut of e without the keys of the
+ * epoch to out, one value for each slot (out[0] outside cluster mode): the totals without the windows from one second
+ * before the boundary, without the expire buckets before the boundary, and without the current part of each key of the
+ * epoch in the cut. */
+static void mmeDigestInto(mmeEpoch *e, int dbnum, const unsigned char *slots, uint64_t *out) {
     mmeEnsureTotals();
-    uint64_t d = 0;
-    for (int i = 0; i < mme.ndbs; i++)
-        if (dbnum == -1 || i == dbnum) d ^= mme.tot[i];
-    for (int i = 0; i < mme.win.n; i++)
-        if (mme.win.win[i].w >= e->j - 1 && (dbnum == -1 || mme.win.win[i].db == dbnum)) d ^= mme.win.win[i].x;
-    d ^= mmeExSum(mme.ex, dbnum, e->j - 1);
-    if (e->keys == NULL) return d;
+    int ns = mmeSlots();
+    int from = dbnum == -1 ? 0 : dbnum * ns, to = dbnum == -1 ? mme.nparts : (dbnum + 1) * ns;
+    for (int p = from; p < to && p < mme.nparts; p++)
+        if (mme.tot[p] && mmePartIn(p, dbnum, slots)) out[mmePartSlot(p)] ^= mme.tot[p];
+    mmeIdxSum(mme.win, dbnum, slots, e->j - 1, LLONG_MAX, out);
+    mmeIdxSum(mme.ex, dbnum, slots, LLONG_MIN, e->j - 1, out);
+    if (e->keys == NULL) return;
     dictIterator *di = dictGetIterator(e->keys);
     dictEntry *de;
     while ((de = dictNext(di)) != NULL) {
         sds mk = dictGetKey(de);
-        if (dbnum != -1 && mmeDbOf(mk, sdslen(mk)) != dbnum) continue;
-        d ^= mmeContrib(mk, e->j);
+        int part = mmePartOf(mk, sdslen(mk));
+        if (!mmePartIn(part, dbnum, slots)) continue;
+        out[mmePartSlot(part)] ^= mmeContrib(mk, e->j);
     }
     dictReleaseIterator(di);
-    return d;
 }
 
-/* The epoch digest of e: the sum of all databases without the keys of the epoch, the frozen term of each frozen key,
- * and the old keys of the databases that a flush after the boundary removed. */
-static uint64_t mmeEpochDigest(mmeEpoch *e) {
-    uint64_t d = mmeDigestPart(e, -1) ^ e->flushed;
-    if (e->keys == NULL) return d;
+/* The epoch digest of e for each slot in out (out[0] outside cluster mode): the sum of all parts without the keys of the
+ * epoch, the frozen term of each frozen key, and the old keys of the parts that a flush after the boundary removed. */
+static void mmeEpochDigest(mmeEpoch *e, uint64_t *out) {
+    mmeDigestInto(e, -1, NULL, out);
+    for (int s = 0; e->flushed && s < mmeSlots(); s++) out[s] ^= e->flushed[s];
+    if (e->keys == NULL) return;
     dictIterator *di = dictGetIterator(e->keys);
     dictEntry *de;
     while ((de = dictNext(di)) != NULL) {
+        sds mk = dictGetKey(de);
         mmeKey *k = dictGetVal(de);
-        if (!k->excluded) d ^= k->before;
+        int part = mmePartOf(mk, sdslen(mk));
+        if (!k->excluded && part >= 0) out[mmePartSlot(part)] ^= k->before;
     }
     dictReleaseIterator(di);
-    return d;
 }
 
 static void mmeReset(void) {
-    for (int i = 0; i < mme.nep; i++) mmeEpochFree(&mme.ep[i]);
-    mme.nep = 0;
-    mme.win.n = 0;
-    mmeExDrop(&mme.ex, -1);
+    while (mme.nep > 0) mmeDropEpoch(mme.nep - 1);
+    mmeIdxDrop(&mme.win, -1, NULL, LLONG_MAX);
+    mmeIdxDrop(&mme.ex, -1, NULL, LLONG_MAX);
     mme.ready = 0;
     mme.dirty = 1;
     mme.next_j = 0;
     mme.line = 0;
+    for (int i = 0; i < mme.nres; i++) mmeResultFree(&mme.res[i]);
     mme.nres = 0;
     mme.flush_wait = 0;
     if (mme.pending) dictEmpty(mme.pending, NULL);
+    zfree(mme.view);
+    zfree(mme.since);
+    mme.view = NULL;
+    mme.since = NULL;
 }
 
 /* Each serverCron(): compute the terms again if they are not valid, track new epochs, and close the oldest tracked
@@ -1027,7 +1145,7 @@ static void mmeReset(void) {
  * batch wait for the next slices (mmOpsFlushPendingUntil()): the cover has them, the data not yet. */
 void mmEpochCron(void) {
     if (!mmeActive()) {
-        if (mme.ready || mme.nep || mme.nres) mmeReset();
+        if (mme.ready || mme.nep || mme.nres || mme.view) mmeReset();
         return;
     }
     if (mme.flush_wait) mmEpochInvalidate();
@@ -1036,13 +1154,17 @@ void mmEpochCron(void) {
     mmEpochSettle();
     uint64_t now = mmeNow();
     mmeObserve(now);
+    mmeTrackSlots(now);
     while (mme.nep > 0 && !server.mm_ops_pending) {
         mmeEpoch *e = &mme.ep[0];
         uint64_t lsdb = 0;
         int closable = replicationMMEpochCanClose(mmeBoundary(e), &lsdb);
         if (!closable && mmeWin(now) - e->j < MME_OPEN_MAX) break;
         if (closable && e->valid) {
-            mmePushResult(e->j, lsdb, mmeEpochDigest(e));
+            uint64_t *d = mmeSlotArray();
+            mmeEpochDigest(e, d);
+            mmePushResult(e->j, lsdb, d);
+            zfree(d);
             mme.closed++;
         } else {
             mmeEpochInvalid(e);
@@ -1073,29 +1195,58 @@ int mmEpochResult(long long epoch, uint64_t *lsdb, uint64_t *digest) {
     return 0;
 }
 
+uint64_t siphash(const uint8_t *in, const size_t inlen, const uint8_t *k);
+static const uint8_t mme_slots_seed[16] = {'v', 'a', 'l', 'k', 'e', 'y', '-', 'm', 'm', '-', 'e', 'p', 'o', 'c', 'h', 's'};
+
+/* Cluster mode: the result of an epoch for the common slots of a link (the bitmap link, 008 C12): in sethash a hash of
+ * the slots of link that are in the result and still stable (mmeSlotStable(): a new map of a peer cluster can show a
+ * change after the close), in digest the XOR of their digests. The two nodes of a link compare the digests only with
+ * the same sethash. Return 0 if this node has no result for the epoch, or no slot of link is in it. */
+int mmEpochSlotsResult(long long epoch, const unsigned char *link, uint64_t *sethash, uint64_t *digest) {
+    for (int i = mme.nres - 1; i >= 0; i--) {
+        mmeResult *r = &mme.res[i];
+        if (r->j != epoch) continue;
+        if (r->slots == NULL) return 0;
+        unsigned char bits[CLUSTER_SLOTS / 8];
+        memset(bits, 0, sizeof(bits));
+        uint64_t d = 0;
+        int rank = 0, count = 0;
+        for (int s = 0; s < CLUSTER_SLOTS; s++) {
+            if (!(r->slots[s / 8] & (1 << (s % 8)))) continue;
+            int idx = rank++;
+            if (!(link[s / 8] & (1 << (s % 8))) || !mmeSlotStable(s, epoch)) continue;
+            bits[s / 8] |= 1 << (s % 8);
+            d ^= r->sd[idx];
+            count++;
+        }
+        if (count == 0) return 0;
+        *sethash = siphash(bits, sizeof(bits), mme_slots_seed);
+        *digest = d;
+        return 1;
+    }
+    return 0;
+}
+
 /* The oldest epoch that this node can still have a result for: a result of a peer for an older epoch has no match here. */
 long long mmEpochOldestResult(void) {
     if (mme.nres == MME_RESULTS) return mme.res[0].j;
     return mme.nres ? mme.res[0].j : (long long)mmeWin(mmeNow()) - MME_OPEN_MAX;
 }
 
-/* DEBUG MM-DIGEST-CHECK: the total and the windows, computed again from the data, are the kept values. */
+/* DEBUG MM-DIGEST-CHECK: the totals and the windows, computed again from the data, are the kept values. */
 int mmEpochCheck(char **err) {
     *err = NULL;
     if (!mmeActive() || !mme.ready || mme.dirty) return 1;
     mmEpochSettle();
     replicationMMEpochRebuild(1);
     sds e = NULL;
-    for (int d = 0; e == NULL && d < mme.ndbs; d++)
-        if (mme.chk_tot[d] != mme.tot[d])
-            e = sdscatprintf(sdsempty(), "epoch total of db %d %016llx, computed %016llx", d, (unsigned long long)mme.tot[d], (unsigned long long)mme.chk_tot[d]);
-    for (int i = 0; e == NULL && i < mme.win.n; i++)
-        if (mmeWindowGet(&mme.chk, mme.win.win[i].w, mme.win.win[i].db) != mme.win.win[i].x)
-            e = sdscatprintf(sdsempty(), "epoch window %lld of db %d", mme.win.win[i].w, mme.win.win[i].db);
-    for (int i = 0; e == NULL && i < mme.chk.n; i++)
-        if (mmeWindowGet(&mme.win, mme.chk.win[i].w, mme.chk.win[i].db) != mme.chk.win[i].x)
-            e = sdscatprintf(sdsempty(), "epoch window %lld of db %d", mme.chk.win[i].w, mme.chk.win[i].db);
-    if (e == NULL && !mmeExEqual(mme.ex, mme.chk_ex)) e = sdsnew("epoch expire index");
+    for (int p = 0; e == NULL && p < mme.nparts; p++)
+        if (mme.chk_tot[p] != mme.tot[p])
+            e = sdscatprintf(sdsempty(), "epoch total of db %d slot %d %016llx, computed %016llx", mmePartDb(p),
+                             server.cluster_enabled ? mmePartSlot(p) : -1, (unsigned long long)mme.tot[p],
+                             (unsigned long long)mme.chk_tot[p]);
+    if (e == NULL && !mmeIdxEqual(mme.win, mme.chk)) e = sdsnew("epoch windows");
+    if (e == NULL && !mmeIdxEqual(mme.ex, mme.chk_ex)) e = sdsnew("epoch expire index");
     if (e == NULL) return 1;
     *err = zstrdup(e);
     sdsfree(e);
@@ -1112,6 +1263,7 @@ char *mmEpochInfo(char *info) {
                         "mm_epoch_last:%lld\r\nmm_epoch_digest:%016llx\r\nmm_epoch_closed:%llu\r\nmm_epoch_invalid:%llu\r\n"
                         "mm_epoch_skipped:%llu\r\nmm_epoch_tracked:%d\r\nmm_epoch_keys:%lu\r\nmm_epoch_windows:%d\r\n"
                         "mm_epoch_walks:%llu\r\nmm_epoch_rebuilds:%llu\r\nmm_epoch_flushes:%llu\r\nmm_convergence_busy:%d\r\n",
-                        last, (unsigned long long)digest, mme.closed, mme.invalid, mme.skipped, mme.nep, keys, mme.win.n,
-                        mme.walks, mme.rebuilds, mme.flushes, replicationMMConvergenceBusy());
+                        last, (unsigned long long)digest, mme.closed, mme.invalid, mme.skipped, mme.nep, keys,
+                        mme.win ? (int)raxSize(mme.win) : 0, mme.walks, mme.rebuilds, mme.flushes,
+                        replicationMMConvergenceBusy());
 }
