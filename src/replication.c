@@ -2044,6 +2044,7 @@ void replicationApplyRdbUpstreamRuntimeState(const rdbSaveInfo *rsi) {
 static void mvccLoadRdbElemsAndFlush(const rdbSaveInfo *rsi, int merge);
 static void mvccMergeNoteChange(void);
 static void mvccMergeNoteChanges(unsigned long n);
+static unsigned long long mvccMergeChanges(void);
 static int mvccGcPassed(uint64_t ts);
 static int mvccRaiseReset(int dbid, robj *keyobj, uint64_t ts);
 static void mvccExpireNoteLocalWrite(struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts);
@@ -4692,18 +4693,25 @@ static void mmCoverEnsureToken(void) {
         snprintf(mm_cover.token, sizeof(mm_cover.token), "%.*s-%lld", CONFIG_RUN_ID_SIZE, server.mm_origin_id, ustime());
 }
 
-/* Frames of origin with a clock up to clock went into the data of this node without the stream or the forward links. */
-static void mmCoverRaise(sds origin, mmOriginProgress *p, uint64_t clock) {
-    if (clock > p->stream_run_from) p->stream_run_from = clock;
+/* Frames of origin with a clock up to clock went into the data of this node without the forward links. Raise the runs
+ * of the origin on each forward link, but not on the link of skip (it sent these frames). */
+static void mmCoverRaiseForward(sds origin, uint64_t clock, valkeyUpstreamRuntime *skip) {
     if (server.upstream_runtime == NULL) return;
     listIter li;
     listNode *ln;
     listRewind(server.upstream_runtime, &li);
     while ((ln = listNext(&li)) != NULL) {
         valkeyUpstreamRuntime *runtime = listNodeValue(ln);
-        dictEntry *de = runtime && runtime->mm_cover_runs ? dictFind(runtime->mm_cover_runs, origin) : NULL;
+        if (runtime == NULL || runtime == skip) continue;
+        dictEntry *de = runtime->mm_cover_runs ? dictFind(runtime->mm_cover_runs, origin) : NULL;
         if (de && dictGetUnsignedIntegerVal(de) < clock) dictSetUnsignedIntegerVal(de, clock);
     }
+}
+
+/* Frames of origin with a clock up to clock went into the data of this node without the stream or the forward links. */
+static void mmCoverRaise(sds origin, mmOriginProgress *p, uint64_t clock) {
+    if (clock > p->stream_run_from) p->stream_run_from = clock;
+    mmCoverRaiseForward(origin, clock, NULL);
 }
 
 /* Frames of each origin up to its highest clock (or floor) went into the data of this node another way. */
@@ -5022,9 +5030,14 @@ static int mmCoverAuxEntry(sds e, unsigned long long v[4]) {
 }
 
 /* Take the covers of a loaded RDB (only with multi-master):
- * - from_primary: a full sync from the primary (a merge, so each origin keeps the higher cover). The frames of the RDB
- *   did not go into the stream and on the forward links of this node: their clocks raise the runs. The run of the
- *   primary at the sync (token and run_from of each origin) is kept for the stream claims of the primary.
+ * - from_primary: a full sync from the primary (a merge, so each origin keeps the higher cover). The run of the
+ *   primary at the sync (token and run_from of each origin) is kept for the stream claims of the primary. The frames
+ *   of the RDB did not go into the stream and on the forward links of this node, but the stream run does not change:
+ *   if the merge changed the data, replicationMMAfterMerge() disconnects each replica but the primary, and they sync
+ *   again with the merged data; the primary has these frames; if the merge changed nothing, the data has no new frame.
+ *   A replica that keeps its link must take the next stream claims, else its cover stops below the new run (a line,
+ *   where the claims of the primary are its only claims). The forward runs go up to the clocks of the RDB only if the
+ *   merge changed the data, and not on the link to the primary.
  * - else: the RDB of this node at startup (replace). The values of the RDB come back, and the stream run continues.
  * An RDB of a multi-master node without mm-cover (an older version) raises all runs to its clock. */
 void replicationMMCoverLoad(const rdbSaveInfo *rsi, int from_primary, int replace) {
@@ -5038,6 +5051,11 @@ void replicationMMCoverLoad(const rdbSaveInfo *rsi, int from_primary, int replac
     }
     dictReleaseIterator(di);
     if (from_primary) mm_cover.primary_token[0] = '\0';
+    valkeyUpstreamRuntime *source = NULL;
+    if (from_primary && server.primary_host) {
+        listNode *ln = findUpstreamRuntimeNode(server.primary_host, server.primary_port);
+        if (ln) source = listNodeValue(ln);
+    }
     int nparts = 0;
     sds *parts = rsi->mm_cover_aux ? sdssplitlen(rsi->mm_cover_aux, sdslen(rsi->mm_cover_aux), "|", 1, &nparts) : NULL;
     if (parts == NULL || nparts != 3) {
@@ -5067,7 +5085,7 @@ void replicationMMCoverLoad(const rdbSaveInfo *rsi, int from_primary, int replac
             if (v[1] > p->max_clock) p->max_clock = v[1];
             if (from_primary) {
                 p->primary_run_from = v[2];
-                mmCoverRaise(origin, p, v[1]);
+                if (mvccMergeChanges() > 0) mmCoverRaiseForward(origin, v[1], source);
             } else {
                 p->stream_run_from = v[2];
                 p->primary_run_from = v[3];
@@ -20597,6 +20615,11 @@ static void mvccMergeNoteChange(void) {
 
 static void mvccMergeNoteChanges(unsigned long n) {
     mm_merge_changes += n;
+}
+
+/* The count of changes of the last full sync with merge, also before replicationMMAfterMerge(). */
+static unsigned long long mvccMergeChanges(void) {
+    return mm_merge_changes;
 }
 
 /* Multi-master: a full sync merges the data of the primary into the local data, so the history of this node continues.

@@ -551,6 +551,19 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
             fail "the old origin ID of A was not retired (restart $restart): [lmap n $nodes {list [mm_origin_listed $n $old] [status $n mm_lsdb_stable] [status $n mm_lsdb_records] [status $n mm_lsdb_retired] [status $n mm_cover_unsynced] [status $n mm_cover_safe_clock] [status $n mm_cover_min]}]\n[$nodeC info multimaster]"
         }
         foreach n $nodes {assert_equal 1 [status $n mm_lsdb_retired]}
+        wait_for_condition 50 100 {
+            [mm_old_origin_gone $nodes $old $restart]
+        } else {
+            fail "the safe cover clock did not pass the restart $restart: [lmap n $nodes {list [mm_origin_listed $n $old] [status $n mm_cover_safe_clock] [status $n mm_cover_min]}]"
+        }
+        set counts [lmap n $nodes {status $n mvcc_key_clock_entries}]
+        $nodeC set retire:line:gc v
+        $nodeC del retire:line:gc
+        wait_for_condition 50 100 {
+            [lmap n $nodes {status $n mvcc_key_clock_entries}] eq $counts
+        } else {
+            fail "the tombstone was not removed: $counts [lmap n $nodes {status $n mvcc_key_clock_entries}]"
+        }
     }
 }
 }
@@ -596,3 +609,80 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         $peer close
     }
 }
+
+proc mm_cover_dump {nodes} {
+    lmap n $nodes {
+        set covers [lmap line [split [$n info multimaster] "\r\n"] {
+            if {![regexp {^mm_origin_[0-9]+:id=([0-9a-f]{6})[^,]*,.*,cover=([0-9]+),max_clock=([0-9]+),} $line -> id cover max]} continue
+            list $id $cover $max
+        }]
+        list [string range [status $n mm_origin_id] 0 5] [status $n mm_cover_min] [status $n mm_cover_safe_clock] \
+            [status $n mm_cover_claims_accepted] [status $n mm_cover_claims_ignored] $covers
+    }
+}
+
+# Three nodes with the links of pairs ({replica primary ...}, 0 is A). Writes on all nodes, then a last write of A, a
+# SHUTDOWN SAVE of A and a restart with its RDB and the same origin ID. A full sync with merge after the restart must
+# not stop the covers: the safe cover clock of each node passes the restart in 5 s after the links are up and the link
+# state is stable, and a tombstone written after the restart goes away by the GC by cover.
+proc mm_cover_restart_test {name pairs} {
+    set o {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 mvcc-tombstone-max-age 0}
+    start_server [list tags {"repl external:skip"} overrides $o] {
+    start_server [list overrides $o] {
+    start_server [list overrides $o] {
+        set nodeA [srv -2 client]
+        set nodeB [srv -1 client]
+        set nodeC [srv 0 client]
+        set nodes [list $nodeA $nodeB $nodeC]
+        set addrs [list [srv -2 host] [srv -2 port] [srv -1 host] [srv -1 port] [srv 0 host] [srv 0 port]]
+        foreach {i j} $pairs {
+            [lindex $nodes $i] replicaof add [lindex $addrs [expr {2 * $j}]] [lindex $addrs [expr {2 * $j + 1}]]
+        }
+
+        test "MM cover: in $name, after a restart of A with its RDB the safe cover clock passes the restart in 5 s" {
+            wait_for_condition 100 100 {
+                [mm_lsdb_stable_on $nodes 3] && [mm_cover_safe_on $nodes]
+            } else {
+                fail "the links are not stable"
+            }
+            for {set i 0} {$i < 50} {incr i} {
+                foreach n $nodes tag {a b c} {$n set cover:restart:$tag:$i v$i}
+            }
+            mm_wait_keys $nodes cover:restart:* 150
+            after 1500
+            $nodeA set cover:restart:last v
+            mm_wait_keys $nodes cover:restart:* 151
+            set id [status $nodeA mm_origin_id]
+            set restart [clock microseconds]
+            restart_server -2 true false 1 save
+            set nodeA [srv -2 client]
+            set nodes [list $nodeA $nodeB $nodeC]
+            assert_equal $id [status $nodeA mm_origin_id]
+            assert_equal 151 [llength [$nodeA keys cover:restart:*]]
+            wait_for_condition 200 100 {
+                [lsort -unique [lmap n $nodes {status $n master_link_status}]] eq {up} && [mm_lsdb_stable_on $nodes 3]
+            } else {
+                fail "the links did not come up again"
+            }
+            wait_for_condition 50 100 {
+                [status $nodeA mm_cover_safe_clock] > $restart && [status $nodeB mm_cover_safe_clock] > $restart &&
+                [status $nodeC mm_cover_safe_clock] > $restart
+            } else {
+                fail "the safe cover clock did not pass the restart $restart in 5 s: [mm_cover_dump $nodes]"
+            }
+            set counts [lmap n $nodes {status $n mvcc_key_clock_entries}]
+            $nodeC set cover:restart:gc v
+            $nodeC del cover:restart:gc
+            wait_for_condition 50 100 {
+                [lmap n $nodes {status $n mvcc_key_clock_entries}] eq $counts
+            } else {
+                fail "the tombstone was not removed: $counts [lmap n $nodes {status $n mvcc_key_clock_entries}] [mm_cover_dump $nodes]"
+            }
+            foreach n $nodes {assert_equal 0 [$n exists cover:restart:gc]}
+        }
+    }
+    }
+    }
+}
+
+mm_cover_restart_test {a line A-B-C} {0 1 1 0 1 2 2 1}
