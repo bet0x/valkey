@@ -563,3 +563,85 @@ start_server {overrides {save {} appendonly yes appendfsync always}} {
     }
 }
 }
+
+# With appendfsync everysec a node sends its ACKs before the fsync, and a write of the AOF can wait while a background
+# fsync runs (up to 2 seconds), so a kill -9 can lose frames that the peer already removed from its replay queue. The
+# test makes this AOF state without timing: it cuts the AOF of B at its size before the last frames, after the ACKs.
+# B continues the AOF with the replication offsets, so the restart restores its replication ID and offset and tries a
+# partial sync. The ID is the own ID of B, which A does not have, so A refuses it: B does a full sync with merge, and
+# the restart repair gets back the frames of A and the own writes of B that the AOF lost.
+start_server {tags {"repl external:skip"} overrides {save {}}} {
+start_server {overrides {save {} appendonly yes appendfsync everysec aof-replication-offset yes aof-use-rdb-preamble yes}} {
+    set A [srv -1 client]
+    set B [srv 0 client]
+    foreach n [list $A $B] {
+        $n config set active-replica yes
+        $n config set multi-master yes
+        $n config set replica-read-only no
+        $n config set repl-diskless-sync-delay 0
+    }
+
+    test {MM AOF: a node that restarts from an AOF without the frames that it ACKed gets them back (everysec)} {
+        $A replicaof add [srv 0 host] [srv 0 port]
+        $B replicaof add [srv -1 host] [srv -1 port]
+        foreach n [list $A $B] {
+            wait_for_condition 100 100 {[status $n master_link_status] eq {up}} else {fail "the mesh did not connect"}
+        }
+        for {set i 0} {$i < 50} {incr i} {$A set pre:$i v$i}
+        wait_for_condition 100 50 {[$B exists pre:49] == 1} else {fail "B did not get the keys of A"}
+        $B bgrewriteaof
+        waitForBgrewriteaof $B
+        wait_for_condition 100 50 {[status $A mm_pending_frames] == 0 && [status $B aof_buffer_length] == 0} else {
+            fail "B did not ACK and write the frames"
+        }
+        set dir [file join [lindex [$B config get dir] 1] [lindex [$B config get appenddirname] 1]]
+        set incr [lindex [lsort [glob -directory $dir *.incr.aof]] end]
+        set cut [file size $incr]
+
+        for {set i 0} {$i < 50} {incr i} {
+            $A set pa:$i a$i
+            $B set pb:$i b$i
+        }
+        wait_for_condition 100 50 {[$B exists pa:49] == 1 && [$A exists pb:49] == 1} else {fail "the nodes did not get the writes"}
+        wait_for_condition 100 50 {[status $A mm_pending_frames] == 0 && [status $B mm_pending_frames] == 0} else {
+            fail "the nodes did not get the ACKs"
+        }
+        assert_morethan [file size $incr] $cut
+
+        $B config rewrite
+        exec kill -9 [srv 0 pid]
+        assert_equal $incr [lindex [lsort [glob -directory $dir *.incr.aof]] end]
+        set fd [open $incr r+]
+        chan truncate $fd $cut
+        close $fd
+        set aof {}
+        foreach f [glob -directory $dir *] {
+            set fd [open $f rb]
+            append aof [read $fd]
+            close $fd
+        }
+        assert_equal -1 [string first pa: $aof]
+        assert_equal -1 [string first pb: $aof]
+
+        set partial_ok [status $A sync_partial_ok]
+        set full [status $A sync_full]
+        set from [count_log_lines 0]
+        set froma [count_log_lines -1]
+        restart_server 0 true false
+        set B [srv 0 client]
+        wait_for_log_messages 0 {"*Restored replication ID*from the append only file*"} $from 1 10
+        wait_for_log_messages 0 {"*Multi-master restart repair completed*"} $from 200 100
+        wait_for_log_messages 0 {"*Trying a partial resynchronization*"} $from 1 10
+        wait_for_log_messages 0 {"*Full resync from primary*"} $from 1 10
+        wait_for_log_messages -1 {"*Partial resynchronization not accepted: Replication ID mismatch*"} $froma 1 10
+        assert_equal $partial_ok [status $A sync_partial_ok]
+        assert_morethan [status $A sync_full] $full
+        for {set i 0} {$i < 50} {incr i} {
+            assert_equal a$i [$B get pa:$i]
+            assert_equal b$i [$B get pb:$i]
+            assert_equal b$i [$A get pb:$i]
+        }
+        wait_for_digest_match [list $A $B]
+    }
+}
+}
