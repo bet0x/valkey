@@ -468,11 +468,16 @@ static void upstreamRuntimeEndCoverRuns(valkeyUpstreamRuntime *runtime) {
 }
 
 /* Call when the forward link of a peer stops. All queued frames are sent again on the next link.
- * Sent frames that the queue cap dropped before their ACK can be lost, so the peer then needs a full sync. */
+ * Sent frames that the queue cap dropped before their ACK can be lost, so the peer then needs a full sync.
+ * The time of the last input of the link and the time of the stop stay for INFO (last_io_seconds_ago, down_seconds). */
 static void mmRefViaLinkLost(valkeyUpstreamRuntime *runtime);
 
 static void upstreamRuntimeHandleLinkLost(valkeyUpstreamRuntime *runtime) {
     if (runtime == NULL) return;
+    if (runtime->link_client) {
+        runtime->last_io_at = runtime->link_client->last_interaction;
+        runtime->down_since = server.unixtime;
+    }
     upstreamRuntimeMarkPendingReplayFramesForResend(runtime);
     mmRefViaLinkLost(runtime);
     if (runtime->replay_dropped_inflight > 0) {
@@ -1136,7 +1141,6 @@ static void disconnectUpstreamForwardingLink(valkeyUpstreamRuntime *runtime, int
     runtime->active_link = 0;
     runtime->repl_state = REPL_STATE_NONE;
     runtime->reploff = (long long)runtime->replay_last_acked_id;
-    runtime->last_io_sec = -1;
 }
 
 /* Free a link. Outside cluster mode the progress of the origin of the upstream goes too. In cluster mode it stays: the
@@ -1214,7 +1218,8 @@ static valkeyUpstreamRuntime *ensureUpstreamRuntimeEntry(const char *host, int p
     runtime->active_link = 0;
     runtime->repl_state = REPL_STATE_NONE;
     runtime->reploff = -1;
-    runtime->last_io_sec = -1;
+    runtime->last_io_at = 0;
+    runtime->down_since = 0;
     runtime->last_connect_attempt_sec = -1;
     runtime->replay_last_sent_id = 0;
     runtime->replay_last_acked_id = 0;
@@ -1296,19 +1301,14 @@ static void recomputeUpstreamRuntimeActiveState(void) {
         runtime->active_link = 0;
         runtime->repl_state = REPL_STATE_NONE;
         runtime->reploff = (long long)runtime->replay_last_acked_id;
-        runtime->last_io_sec = -1;
 
         if (upstreamRuntimeIsCurrentPrimary(runtime)) {
             runtime->active_link = (server.primary != NULL);
             runtime->repl_state = server.repl_state;
             if (server.primary) {
                 runtime->reploff = server.primary->repl_data->reploff;
-                runtime->last_io_sec = server.unixtime - server.primary->last_interaction;
             } else if (server.cached_primary) {
                 runtime->reploff = server.cached_primary->repl_data->reploff;
-                runtime->last_io_sec = server.repl_transfer_lastio > 0 ? server.unixtime - server.repl_transfer_lastio : -1;
-            } else if (server.repl_transfer_lastio > 0) {
-                runtime->last_io_sec = server.unixtime - server.repl_transfer_lastio;
             }
             continue;
         }
@@ -1318,7 +1318,6 @@ static void recomputeUpstreamRuntimeActiveState(void) {
                 runtime->active_link = 1;
                 runtime->repl_state = REPL_STATE_CONNECTED;
                 runtime->reploff = (long long)runtime->replay_last_acked_id;
-                runtime->last_io_sec = server.unixtime - runtime->link_client->last_interaction;
             } else {
                 disconnectUpstreamForwardingLink(runtime, 1);
             }
@@ -1328,8 +1327,6 @@ static void recomputeUpstreamRuntimeActiveState(void) {
         if (runtime->forward_conn) {
             runtime->repl_state = REPL_STATE_CONNECTING;
             runtime->reploff = (long long)runtime->replay_last_acked_id;
-            runtime->last_io_sec =
-                runtime->last_connect_attempt_sec >= 0 ? server.unixtime - runtime->last_connect_attempt_sec : -1;
         }
     }
 }
@@ -1725,7 +1722,7 @@ static void connectConfiguredUpstreamForwardLink(connection *conn) {
     runtime->active_link = 1;
     runtime->repl_state = REPL_STATE_CONNECTED;
     runtime->reploff = -1;
-    runtime->last_io_sec = 0;
+    runtime->down_since = 0;
     runtime->mm_clock_unsupported = 0;
     runtime->mm_digest_unsupported = 0;
     runtime->mm_epoch_unsupported = 0;
@@ -1866,7 +1863,6 @@ void replicationDetachUpstreamRuntimeClient(client *c) {
     runtime->active_link = 0;
     runtime->repl_state = REPL_STATE_NONE;
     runtime->reploff = (long long)runtime->replay_last_acked_id;
-    runtime->last_io_sec = -1;
 }
 
 static int addConfiguredUpstreamEndpoint(const char *host, int port) {

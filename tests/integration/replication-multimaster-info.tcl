@@ -102,6 +102,21 @@ start_server {overrides {save {}}} {
         }
         assert_morethan [mmi_link $nodeA $nodeC_port offset] 1000000000000
     }
+
+    test {MM INFO: a down link counts last_io_seconds_ago from its last I/O and gives down_seconds} {
+        assert_equal 0 [mmi_link $nodeA $nodeC_port down_seconds]
+        assert_lessthan_equal [mmi_link $nodeA $nodeC_port last_io_seconds_ago] 2
+        exec kill -9 [srv 0 pid]
+        wait_for_condition 100 100 {
+            [mmi_link $nodeA $nodeC_port state] ne {up}
+        } else {
+            fail "the link to the stopped node is still up"
+        }
+        after 3500
+        assert_morethan_equal [mmi_link $nodeA $nodeC_port last_io_seconds_ago] 3
+        assert_morethan_equal [mmi_link $nodeA $nodeC_port down_seconds] 3
+        assert_equal 0 [mmi_link $nodeA $nodeB_port down_seconds]
+    }
 }
 }
 }

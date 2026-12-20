@@ -1845,7 +1845,8 @@ typedef struct valkeyUpstreamRuntime {
     int active_link;                             /* 1 when this upstream is currently active at runtime. */
     int repl_state;                              /* Last known replication state for this upstream link. */
     long long reploff;                           /* Last known replication offset for this upstream link. */
-    long long last_io_sec;                       /* Last known I/O timestamp in unix seconds. */
+    time_t last_io_at;                           /* Unix time of the last input of the forward link when it stopped, or 0. */
+    time_t down_since;                           /* Unix time when the forward link stopped, 0 while it is up or before it was up. */
     long long last_connect_attempt_sec;          /* Last outbound connect attempt timestamp. */
     unsigned long long replay_last_sent_id;      /* Last replay-id sent to this peer. */
     unsigned long long replay_last_acked_id;     /* Last replay-id acked by this peer. */

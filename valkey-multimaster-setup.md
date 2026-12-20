@@ -290,6 +290,11 @@ Other fields (among others):
     byte offset of the replication stream (as `slave_repl_offset`); `offset_unit=clock` on the other lines, where
     `offset` is a replay ID of this node (a clock in microseconds: the last frame that the upstream sent an ACK for, or
     the last frame sent). `-1`: not known. Compare or graph only offsets with the same unit.
+  - `state`: `up`, `down` (the link connects or syncs) or `disconnected`.
+  - `last_io_seconds_ago`: seconds since the last input of the link, also while the link is not up (then it counts
+    from the last input before the stop); `-1` if the link had no input.
+  - `down_seconds`: `0` while the link is up, else the seconds since the link stopped; `-1` if the link was never up
+    (for the stream line: since this node got its primary, as `master_link_down_since_seconds`).
   - `replay_tx_frames`: frames that this node sent on its forward link to the upstream.
   - `replay_rx_frames`: frames that this node received from the upstream and processed: on the stream link and on the
     peer link, each `RREPLAY` frame (with a payload or a reference frame `MMREF`) and each `MMOP`, `LISTOP` and

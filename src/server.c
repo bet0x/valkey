@@ -7000,6 +7000,7 @@ static sds genMultiMasterInfoString(sds info) {
             const char *upstream_state = "disconnected";
             long long upstream_offset = -1;
             int upstream_last_io = -1;
+            long long upstream_down = -1;
             unsigned long long replay_last_sent_id = 0;
             unsigned long long replay_last_acked_id = 0;
             unsigned long long replay_tx_frames = 0;
@@ -7036,7 +7037,13 @@ static sds genMultiMasterInfoString(sds info) {
                     else if (runtime->repl_state != REPL_STATE_NONE)
                         upstream_state = "down";
                     if (runtime->reploff >= 0) upstream_offset = runtime->reploff;
-                    if (runtime->last_io_sec >= 0) upstream_last_io = (int)runtime->last_io_sec;
+                    if (runtime->repl_state == REPL_STATE_CONNECTED && runtime->link_client) {
+                        upstream_last_io = (int)(server.unixtime - runtime->link_client->last_interaction);
+                        upstream_down = 0;
+                    } else {
+                        if (runtime->last_io_at > 0) upstream_last_io = (int)(server.unixtime - runtime->last_io_at);
+                        if (runtime->down_since > 0) upstream_down = (long long)(server.unixtime - runtime->down_since);
+                    }
                     replay_last_sent_id = runtime->replay_last_sent_id;
                     replay_last_acked_id = runtime->replay_last_acked_id;
                     replay_tx_frames = runtime->replay_tx_frames;
@@ -7073,29 +7080,29 @@ static sds genMultiMasterInfoString(sds info) {
                                  server.primary_port == upstream->port;
                 }
             }
-            if (is_current && upstream_last_io < 0) {
-                upstream_state = (server.repl_state == REPL_STATE_CONNECTED) ? "up" : "down";
-                if (server.primary) {
-                    upstream_offset = server.primary->repl_data->reploff;
-                    upstream_last_io = (int)(server.unixtime - server.primary->last_interaction);
-                } else if (server.cached_primary) {
-                    upstream_offset = server.cached_primary->repl_data->reploff;
-                }
-                if (upstream_last_io < 0 && server.repl_transfer_lastio > 0) {
-                    upstream_last_io = (int)(server.unixtime - server.repl_transfer_lastio);
-                }
-            }
             const char *offset_unit = "clock";
             if (is_current) {
                 offset_unit = "bytes";
+                upstream_state = (server.repl_state == REPL_STATE_CONNECTED) ? "up" : "down";
                 upstream_offset = -1;
-                if (server.primary)
+                upstream_last_io = -1;
+                upstream_down = -1;
+                if (server.primary) {
                     upstream_offset = server.primary->repl_data->reploff;
-                else if (server.cached_primary)
-                    upstream_offset = server.cached_primary->repl_data->reploff;
+                    upstream_last_io = (int)(server.unixtime - server.primary->last_interaction);
+                } else {
+                    time_t last_io = server.cached_primary ? server.cached_primary->last_interaction : 0;
+                    if (server.cached_primary) upstream_offset = server.cached_primary->repl_data->reploff;
+                    if (server.repl_transfer_lastio > last_io) last_io = server.repl_transfer_lastio;
+                    if (last_io > 0) upstream_last_io = (int)(server.unixtime - last_io);
+                }
+                if (server.repl_state == REPL_STATE_CONNECTED)
+                    upstream_down = 0;
+                else if (server.repl_down_since > 0)
+                    upstream_down = (long long)(server.unixtime - server.repl_down_since);
             }
             info = sdscatprintf(info,
-                                "master_%lu:host=%s,port=%d,state=%s,active=%d,offset=%lld,last_io_seconds_ago=%d,replay_last_sent=%llu,replay_last_acked=%llu,replay_backlog=%llu,replay_tx_frames=%llu,replay_rx_frames=%llu,replay_ack_frames=%llu,replay_pending_frames=%llu,replay_pending_dropped=%llu,replay_fullsync_requests=%llu,replay_fullsync_required=%d,replicates_from_us=%d,links_to_us=%d,origin=%s,mm_clock_sent=%llu,mm_clock_unsupported=%d,mm_digest_unsupported=%d,mm_links_unsupported=%d,mm_boot_unsupported=%d,mm_cover_unsupported=%d,repair_pending=%d,clock_offset_us=%lld,clock_rtt_us=%lld,mm_hold_unsupported=%d,replay_lag_ms=%lld,mm_epoch_unsupported=%d,offset_unit=%s\r\n",
+                                "master_%lu:host=%s,port=%d,state=%s,active=%d,offset=%lld,last_io_seconds_ago=%d,replay_last_sent=%llu,replay_last_acked=%llu,replay_backlog=%llu,replay_tx_frames=%llu,replay_rx_frames=%llu,replay_ack_frames=%llu,replay_pending_frames=%llu,replay_pending_dropped=%llu,replay_fullsync_requests=%llu,replay_fullsync_required=%d,replicates_from_us=%d,links_to_us=%d,origin=%s,mm_clock_sent=%llu,mm_clock_unsupported=%d,mm_digest_unsupported=%d,mm_links_unsupported=%d,mm_boot_unsupported=%d,mm_cover_unsupported=%d,repair_pending=%d,clock_offset_us=%lld,clock_rtt_us=%lld,mm_hold_unsupported=%d,replay_lag_ms=%lld,mm_epoch_unsupported=%d,offset_unit=%s,down_seconds=%lld\r\n",
                                 upstream_id, host, port, upstream_state, is_current ? 1 : 0, upstream_offset,
                                 upstream_last_io,
                                 replay_last_sent_id, replay_last_acked_id, replay_backlog,
@@ -7103,7 +7110,7 @@ static sds genMultiMasterInfoString(sds info) {
                                 replay_pending_frames, replay_pending_dropped,
                                 replay_fullsync_requests, replay_fullsync_required, replicates_from_us, links_to_us,
                                 peer_origin, mm_clock_sent, mm_clock_unsupported, mm_digest_unsupported, mm_links_unsupported, mm_boot_unsupported, mm_cover_unsupported, repair_pending,
-                                clock_offset, clock_rtt, mm_hold_unsupported, replay_lag_ms, mm_epoch_unsupported, offset_unit);
+                                clock_offset, clock_rtt, mm_hold_unsupported, replay_lag_ms, mm_epoch_unsupported, offset_unit, upstream_down);
             upstream_id++;
         }
     }
