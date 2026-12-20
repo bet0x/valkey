@@ -7029,7 +7029,8 @@ static sds genMultiMasterInfoString(sds info) {
                 if (runtime && runtime->host) {
                     host = runtime->host;
                     port = runtime->port;
-                    is_current = runtime->active_link;
+                    is_current = server.primary_host && !strcasecmp(server.primary_host, runtime->host) &&
+                                 server.primary_port == runtime->port;
                     if (runtime->repl_state == REPL_STATE_CONNECTED)
                         upstream_state = "up";
                     else if (runtime->repl_state != REPL_STATE_NONE)

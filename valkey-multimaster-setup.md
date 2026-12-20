@@ -284,6 +284,8 @@ Other fields (among others):
 - `master_<n>:host=...,port=...,state=...`: one line for each upstream. The link of an upstream is the replication
   stream when the upstream is the primary of the stream (`master_host`/`master_port` of `INFO replication`), and else
   the peer link: the frames that the upstream sends on its forward link to this node. Fields:
+  - `active`: 1 on the line of the primary of the replication stream (also while that link is down: see `state`), 0
+    on the other lines. Before this version it was 1 on each connected link; `state=up` gives that.
   - `replay_tx_frames`: frames that this node sent on its forward link to the upstream.
   - `replay_rx_frames`: frames that this node received from the upstream and processed: on the stream link and on the
     peer link, each `RREPLAY` frame (with a payload or a reference frame `MMREF`) and each `MMOP`, `LISTOP` and

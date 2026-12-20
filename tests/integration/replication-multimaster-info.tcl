@@ -77,6 +77,14 @@ start_server {overrides {save {}}} {
             }
         }
     }
+
+    test {MM INFO: active=1 marks only the link of the primary of the replication stream} {
+        assert_equal $nodeB_port [status $nodeA master_port]
+        assert_equal up [mmi_link $nodeA $nodeB_port state]
+        assert_equal up [mmi_link $nodeA $nodeC_port state]
+        assert_equal 1 [mmi_link $nodeA $nodeB_port active]
+        assert_equal 0 [mmi_link $nodeA $nodeC_port active]
+    }
 }
 }
 }
