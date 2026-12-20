@@ -657,9 +657,20 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
     on the primary link), `mm_rx_peer_frames` (frames with a payload received on forward links of peers),
     `mm_rx_ref_frames` (reference frames received), `mm_ref_sent` (own writes sent as a reference frame),
     `mm_ref_waits` and `mm_ref_waiting` (reference frames that waited for the stream, and that wait now),
-    `mm_ref_fallbacks` (links closed because the stream did not bring a frame). In a mesh of 3 or more nodes, a write of
-    a third node can still reach a node twice: on the forward link of its origin and in the stream of the primary of
-    the node, which carries each frame that the primary processes.
+    `mm_ref_fallbacks` (links closed because the stream did not bring a frame).
+    A mesh of 3 or more nodes: the stream of the primary P of a peer carries each frame that P processes, also the writes
+    of a third node X. The peer tells X on the forward link of X (`+MMREFVIA <origin of P>`, after the stream of P
+    brought a frame of X), and X then sends its writes to the peer as reference frames that name P
+    (`RREPLAY <origin> <dbid> <replay-id> <clock> MMREF <origin of P>`) while its own link to P is up and P is not
+    stalled (note 21). The peer waits for the stream of P as above. If the link of X to P stops, or P is stalled, while
+    such frames have no ACK, X closes the link to the peer and sends them again in full. When the primaries of the
+    peers make a loop that does not hold X (for example A and B replicate from each other), one node of the loop (the
+    lowest origin ID) gets the payload from X, else no node of the loop would process the write; that node also gets the write back in the stream of its primary and drops it as a
+    copy. Each node also gets its own writes back in the stream of its primary (dropped). The stream is one buffer for
+    all replicas and carries each frame for the cover claims, so these copies stay. Only nodes of this version use it
+    (`REPLCONF capa mm-ref-via` on the forward link). `INFO multimaster`: `mm_ref_via_sent` (own writes sent as a
+    reference frame through a via node), `mm_ref_via_drops` (links closed because their via node stopped or is stalled),
+    `mm_rx_echo_frames` (own frames that came back on the stream of the primary).
 
 ## 10) Multi-master between clusters (cluster mode)
 

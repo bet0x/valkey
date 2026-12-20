@@ -1512,3 +1512,154 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 }
 }
 }
+
+# Write once on each node in rounds until a round sends want reference frames through via nodes (each node got
+# +MMREFVIA from each peer that can take them), then wait until no frame is in a replay queue.
+proc mmf_via_ready {nodes want key} {
+    set got -1
+    for {set round 1} {$round <= 50 && $got != $want} {incr round} {
+        set before 0
+        foreach n $nodes { incr before [mmf_count $n mm_ref_via_sent] }
+        foreach n $nodes { $n incr $key }
+        wait_for_condition 200 50 {
+            [llength [lsearch -all -inline -not -exact [lmap n $nodes {expr {[$n get $key] == $round * [llength $nodes] && [status $n mm_pending_frames] == 0 && [mmf_count $n mm_ref_waiting] == 0}}] 1]] == 0
+        } else {
+            fail "the writes of the warm up did not apply and get their ACK"
+        }
+        set got [expr {-$before}]
+        foreach n $nodes { incr got [mmf_count $n mm_ref_via_sent] }
+    }
+    assert_equal $want $got
+}
+
+# Write n times on node idx (writer W) and return the growth of the payload frames on the forward links of the other
+# nodes (a list in the order of others), after all nodes got the writes and W has no frame without ACK.
+proc mmf_via_burst {nodes others W idx n key} {
+    set peer [lmap o $others {mmf_count $o mm_rx_peer_frames}]
+    assert_equal $n [mmf_read_all [mmf_writes $idx $n [list incr $key]] $n]
+    wait_for_condition 200 50 {
+        [llength [lsearch -all -inline -not -exact [lmap o $nodes {expr {[$o get $key] == $n}}] 1]] == 0 && [status $W mm_pending_frames] == 0
+    } else {
+        fail "the nodes did not get and ACK the writes on $key"
+    }
+    lmap o $others p $peer {expr {[mmf_count $o mm_rx_peer_frames] - $p}}
+}
+
+# In a full mesh of 3 nodes (primaries A->B, B->A, C->A), the stream of the primary of a node brings the writes of a
+# third origin to it, so the origin sends a reference frame through that primary on its forward link. In the cycle of
+# primaries A-B one node must get the payload from the origin (else none of them processes the frame).
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    set A [srv -2 client]
+    set B [srv -1 client]
+    set C [srv 0 client]
+    set nodes [list $A $B $C]
+    foreach n $nodes { $n select 9 }
+    mmf_mesh [list [list $A [srv -2 host] [srv -2 port]] [list $B [srv -1 host] [srv -1 port]] [list $C [srv 0 host] [srv 0 port]]]
+    mmf_ref_ready $nodes r:ready
+
+    test {MM ref via: a mesh of 3 nodes sends each write of a third origin with its payload once to a node outside the cycle of primaries} {
+        assert_equal [srv -2 port] [status $C master_port]
+        mmf_via_ready $nodes 2 r:warm
+        set via [lmap n $nodes {mmf_count $n mm_ref_via_sent}]
+        lassign [mmf_via_burst $nodes [list $A $C] $B -1 300 r:fromb] pa pc
+        assert_equal 0 $pa
+        assert_equal 0 $pc
+        lassign [mmf_via_burst $nodes [list $A $B] $C 0 300 r:fromc] pa pb
+        assert_equal 300 [expr {$pa + $pb}]
+        assert_equal 300 [expr {[mmf_count $B mm_ref_via_sent] - [lindex $via 1]}]
+        assert_equal 300 [expr {[mmf_count $C mm_ref_via_sent] - [lindex $via 2]}]
+        foreach n $nodes {
+            assert_equal 0 [mmf_count $n mm_ref_fallbacks]
+            assert_equal 0 [mmf_count $n mm_ref_via_drops]
+        }
+        wait_for_digest_match $nodes
+    }
+
+    test {MM ref via: no write is lost when the stream of the via node or the forward links drop under writes} {
+        lassign [mmf_via_burst $nodes [list $A $B] $C 0 50 r:probe] pa pb
+        if {$pa > 0} { lassign [list $A $B] E T } else { lassign [list $B $A] E T }
+        $E config set multi-master-apply-delay 1000
+        set w [mmf_writes 0 2000 {incr r:viadrop}]
+        wait_for_condition 100 20 {[mmf_count $T mm_ref_waiting] > 0} else {
+            fail "no reference frame waited for the stream of the via node"
+        }
+        $E client kill type normal skipme yes
+        after 50
+        $T client kill type master
+        $E config set multi-master-apply-delay 0
+        assert_equal 2000 [mmf_read_all $w 2000]
+        set w [mmf_writes 0 2000 {incr r:viadrop}]
+        after 20
+        $A client kill type replica
+        after 20
+        $B client kill type normal skipme yes
+        assert_equal 4000 [mmf_read_all $w 2000]
+        wait_for_condition 300 50 {[$B get r:viadrop] == 4000} else {
+            fail "B lost writes of C after the links dropped"
+        }
+        set w [mmf_writes -1 2000 {incr r:viadrop}]
+        after 10
+        $A client kill type normal skipme yes
+        after 10
+        $C client kill type normal skipme yes
+        assert_equal 6000 [mmf_read_all $w 2000]
+        wait_for_condition 300 50 {
+            [$A get r:viadrop] == 6000 && [$B get r:viadrop] == 6000 && [$C get r:viadrop] == 6000 &&
+            [status $B mm_pending_frames] == 0 && [status $C mm_pending_frames] == 0
+        } else {
+            fail "a node lost writes after the links dropped"
+        }
+        assert_morethan [mmf_count $C mm_ref_via_drops] 0
+        mmf_ref_ready $nodes r:ready2
+        mmf_via_ready $nodes 2 r:warm2
+        lassign [mmf_via_burst $nodes [list $A $C] $B -1 100 r:fromb2] pa pc
+        assert_equal 0 $pc
+        wait_for_digest_match $nodes
+    }
+}
+}
+}
+
+# A full mesh of 4 nodes (primaries A->B, B->A, C->A, D->C): the writes of each origin reach C and D with the payload
+# once, on the stream of their primary; a chain of via nodes (D through C through A) also works.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    set A [srv -3 client]
+    set B [srv -2 client]
+    set C [srv -1 client]
+    set D [srv 0 client]
+    set nodes [list $A $B $C $D]
+    foreach n $nodes { $n select 9 }
+    set ep [list [list [srv -3 host] [srv -3 port]] [list [srv -2 host] [srv -2 port]] [list [srv -1 host] [srv -1 port]] [list [srv 0 host] [srv 0 port]]]
+    foreach n $nodes order {{1 2 3} {0 2 3} {0 1 3} {2 0 1}} {
+        foreach i $order { $n replicaof add {*}[lindex $ep $i] }
+    }
+    mmf_ref_ready $nodes r:ready
+
+    test {MM ref via: a mesh of 4 nodes sends each write with its payload once to each node outside the cycle of primaries} {
+        assert_equal [srv -1 port] [status $D master_port]
+        assert_equal [srv -3 port] [status $C master_port]
+        mmf_via_ready $nodes 6 r:warm
+        foreach W [list $A $B $C $D] idx {-3 -2 -1 0} {
+            set others [lsearch -all -inline -not -exact $nodes $W]
+            set grow [mmf_via_burst $nodes $others $W $idx 200 r:from$idx]
+            set sum 0
+            foreach o $others g $grow {
+                if {$o eq $C || $o eq $D} { assert_equal 0 $g }
+                incr sum $g
+            }
+            assert_equal [expr {$W eq $C || $W eq $D ? 200 : 0}] $sum
+        }
+        foreach n $nodes {
+            assert_equal 0 [mmf_count $n mm_ref_fallbacks]
+        }
+        wait_for_digest_match $nodes
+    }
+}
+}
+}
+}

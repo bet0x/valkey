@@ -488,6 +488,7 @@ typedef enum {
 #define REPLICA_CAPA_MM_HOLD_ID (1 << 9)   /* A multi-master peer link: it reads the origin of +MMHOLD requests. */
 #define REPLICA_CAPA_MM_HOLD_STALL (1 << 10) /* A multi-master peer link: it reads the stalled peers of +MMHOLD requests. */
 #define REPLICA_CAPA_MM_REF (1 << 11)        /* A multi-master replica: it takes a reference frame (MMREF) on the forward link of its primary. */
+#define REPLICA_CAPA_MM_REF_VIA (1 << 12)    /* A multi-master peer link: it reads +MMREFVIA and sends reference frames that name a via node. */
 
 /* Replica capability strings */
 #define REPLICA_CAPA_SKIP_RDB_CHECKSUM_STR "skip-rdb-checksum" /* Supports skipping RDB checksum for sync requests. */
@@ -499,6 +500,7 @@ typedef enum {
 #define REPLICA_CAPA_MM_HOLD_ID_STR "mm-hold-id"
 #define REPLICA_CAPA_MM_HOLD_STALL_STR "mm-hold-stall"
 #define REPLICA_CAPA_MM_REF_STR "mm-ref"
+#define REPLICA_CAPA_MM_REF_VIA_STR "mm-ref-via"
 
 /* Replica requirements */
 #define REPLICA_REQ_NONE 0
@@ -1423,6 +1425,8 @@ typedef struct ClientReplicationData {
     unsigned long long mm_boot;          /* REPLCONF mm-boot: the first replay id of the process of the origin of this link. */
     list *mm_held_replies;               /* Peer link: the ACKs that wait for their frames to apply, in order. */
     long long mm_ref_wait_ms;            /* Peer link: monotonic time (ms) when its reference frame started to wait, 0 if none. */
+    char mm_ref_via[CONFIG_RUN_ID_SIZE + 1]; /* Peer link: the origin ID of the primary sent with +MMREFVIA, empty if none. */
+    uint64_t mm_ref_via_primary;             /* Peer link: the client ID of the primary link when +MMREFVIA was sent. */
     int replica_version;                 /* Version on the form 0xMMmmpp. */
     short replica_capa;                  /* Replica capabilities: REPLICA_CAPA_* bitwise OR. */
     _Atomic(int) forkless_pending_close; /* Main thread asks the forkless save to hand this replica
@@ -1826,6 +1830,7 @@ typedef struct rreplayPendingFrame {
     uint64_t clock; /* Cluster mode: the clock in the frame header (the lowest clock of the frame), 0 if not known. */
     long long sent_us; /* Monotonic time (us) of the last send of the frame. */
     int applied;       /* 1 if the peer applied the frame (+MMAPPLIED) and its ACK waits for the AOF of the peer. */
+    int via_ref;       /* 1 if the frame was sent on the current connection as a reference frame through a via node. */
 } rreplayPendingFrame;
 
 /* Runtime state holder for configured upstreams. */
@@ -1897,6 +1902,9 @@ typedef struct valkeyUpstreamRuntime {
     mmFlowSource mm_flow;                        /* Multi-master flow control: the frames of the queue without ACK. */
     int mm_hold_unsupported;                     /* The peer does not support REPLCONF mm-hold. */
     uint64_t mm_ref_replica;                     /* Client ID of the replica of this node that is this upstream and takes reference frames, 0 if none known. */
+    char mm_ref_via[CONFIG_RUN_ID_SIZE + 1];     /* +MMREFVIA: the origin ID of the primary whose stream brings the frames of this node to the peer, empty if none. */
+    int mm_ref_mode;                             /* Send plan of the current own frame (mmRefPlan()): MM_REF_FULL, MM_REF_SELF or MM_REF_VIA. */
+    int mm_ref_drop;                             /* 1 if the link must close: the link of its via node stopped with reference frames without ACK. */
 } valkeyUpstreamRuntime;
 
 /* This structure can be optionally passed to RDB save/load functions in
