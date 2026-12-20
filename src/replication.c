@@ -18837,6 +18837,72 @@ static int mvccExpireBeforeNewerWrite(int dbid, robj *keyobj) {
     return 1;
 }
 
+/* The expire of a TTL that a newer TTL write replaced (e->prev of the element entry). If the TTL of a replaced TTL write
+ * ended before the next TTL write, then in clock order the key expired at that time (mvccKeyExpireAt() of that TTL
+ * write), also if the expire did not occur on this node: the newer TTL write came first, or the key was missing when it
+ * came. A write that is older than that expire then has no element in the key after it, and a write that is newer finds
+ * the key expired. Thus each such expire is a delete at its clock (mvccApplyOldKeyDelete()): the elements that are newer
+ * stay, the partial writes that are newer run again after it (mmOpsSaveNewer()), and the TTL of the key stays (the last
+ * TTL write is newer). An expire that the reset clock is not older than is applied already. A delete that is newer than
+ * the TTL write (the reset clock) removed that TTL. A string key keeps its value and its TTL: a full write replaces the
+ * value, and the runs of the log expire a partial write (mmoSeqBegin()). A list that a frame of a node without list IDs
+ * changed has no element clocks (it gets the full-value repair of an old delete): it does not change here. Return 1 if
+ * the key changed. */
+static int mvccExpireReplacedTtls(int dbid, robj *keyobj) {
+    if (!replicationMMRules()) return 0;
+    serverDb *db = createDatabaseIfNeeded(dbid);
+    int changed = 0;
+    for (uint32_t i = 0;; i++) {
+        mvccKeyElems *e = mvccGetKeyElems(dbid, keyobj, 0);
+        if (e == NULL || i >= e->nprev) break;
+        robj *o = dbFind(db, objectGetVal(keyobj));
+        if ((o ? o->type : e->type) == OBJ_STRING || (o && o->type == OBJ_LIST && mmListIsNative(dbid, keyobj))) break;
+        const mvccTtlPrev *p = &e->prev[i];
+        if (p->expire == -1 || p->expire == MVCC_EXPIRE_UNKNOWN ||
+            (mvccClockIsNewer(e->reset.ts, e->reset.tie_break, &p->clock) && !mvccClockEqual(&e->reset, &p->clock)))
+            continue;
+        long long when = p->expire;
+        mvccClock at = {mmExpireClock(when), ""};
+        int late = p->clock.ts > at.ts;
+        if (late) at = p->clock;
+        const mvccClock *next = i + 1 < e->nprev ? &e->prev[i + 1].clock : &e->meta;
+        if (!mvccAfterExpire(next->ts, next->tie_break, &at, late) || e->reset.ts > at.ts ||
+            (e->reset.ts == at.ts && (!late || !mvccClockIsNewer(at.ts, at.tie_break, &e->reset))))
+            continue;
+        sds tb = sdsnew(at.tie_break ? at.tie_break : "");
+        mstime_t snapshot = server.cmd_time_snapshot;
+        server.cmd_time_snapshot = when;
+        robj *del[2] = {shared.del, keyobj};
+        void *ops = mmOpsSaveNewer(lookupCommand(del, 2), del, 2, dbid, at.ts, tb);
+        int done = mvccApplyOldKeyDelete(dbid, keyobj, at.ts, tb, -1);
+        mmOpsRestoreNewer(ops);
+        server.cmd_time_snapshot = snapshot;
+        sdsfree(tb);
+        if (!done) continue;
+        changed = 1;
+        notifyKeyspaceEvent(NOTIFY_EXPIRED, "expired", keyobj, dbid);
+        server.stat_expiredkeys++;
+        server.mm_expire_split++;
+    }
+    return changed;
+}
+
+/* After a replayed write: apply mvccExpireReplacedTtls() to each written key. Return 1 if a key changed. */
+static int mvccExpireReplacedTtlsOfWrite(struct serverCommand *cmd, robj **argv, int argc, int dbid) {
+    if (cmd == NULL || dbid < 0 || !replicationMMRules()) return 0;
+    getKeysResult result;
+    initGetKeysResult(&result);
+    int numkeys = getKeysFromCommandWithSpecs(cmd, argv, argc, GET_KEYSPEC_DEFAULT, &result);
+    int changed = 0;
+    for (int i = 0; i < numkeys; i++) {
+        int pos = result.keys[i].pos;
+        if (pos < 0 || pos >= argc || (result.keys[i].flags & CMD_KEY_RO) || !sdsEncodedObject(argv[pos])) continue;
+        changed |= mvccExpireReplacedTtls(dbid, argv[pos]);
+    }
+    getKeysFreeResult(&result);
+    return changed;
+}
+
 /* After a write: apply mvccExpireBeforeNewerWrite() to each key of the write, with the multi-master rules (also on a
  * plain replica of a multi-master node, which applies the frames as its primary). */
 static void mvccExpireBeforeNewerWrites(struct serverCommand *cmd, robj **argv, int argc, int dbid) {
@@ -19403,6 +19469,9 @@ static int rreplayApplyPayload(client *c, struct serverCommand *payload_cmd, rob
         ops_saved = mmOpsSaveNewer(payload_cmd, payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break);
     int ret = rreplayApplyPayloadLWW(c, payload_cmd, payload_argv, payload_argc, dbid, mvcc_ts, replay_tie_break);
     mmOpsRestoreNewer(ops_saved);
+    if (ret != RREPLAY_APPLY_ERR && mvcc_ts > 0 && dbid >= 0 && !mvccIsFlushCommand(payload_cmd) &&
+        mvccExpireReplacedTtlsOfWrite(payload_cmd, payload_argv, payload_argc, (int)dbid))
+        ret = RREPLAY_APPLY_RELAY;
     if (ret == RREPLAY_APPLY_RELAY && mvcc_ts > 0) mvccFieldTtlCrossAfter(payload_cmd, payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break);
     if (old_trim && ret != RREPLAY_APPLY_ERR) {
         robj *o = dbFind(createDatabaseIfNeeded((int)dbid), objectGetVal(payload_argv[1]));

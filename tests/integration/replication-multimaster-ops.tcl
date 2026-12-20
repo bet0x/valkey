@@ -1385,6 +1385,31 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         assert_equal OK [r debug mm-ops-check]
     }
 
+    test {MM ops: a late full or element write after the end of a TTL that a newer TTL write replaced finds the key expired in any order} {
+        lassign [mmo_ttl_clocks] t at m
+        set at [expr {$m / 1000 + 60000}]
+        set old [expr {$t / 1000 + 50}]
+        set w0 "[expr {$t + 10}] PEXPIREAT KEY $old"
+        set w "$m PEXPIREAT KEY $at"
+        set y [expr {$t + 100000}]
+        foreach {name a b want} [list \
+            o:tr:h "$t HSET KEY f 1" "$y HSET KEY g 1" [list hash {g 1} $at] \
+            o:tr:s "$t SADD KEY f" "$y SADD KEY g" [list set g $at] \
+            o:tr:z "$t ZADD KEY 1 f" "$y ZADD KEY 2 g" [list zset {g 2} $at] \
+            o:tr:k "$t SET KEY f KEEPTTL" "$y SET KEY g KEEPTTL" [list string g $at]] {
+            mmo_converge $peer $name {} [list $a $w0 $w $b]
+            assert_equal $want [mmo_value r $name:0]
+            for {set i 0} {$i < 24} {incr i} {
+                wait_for_condition 100 50 {
+                    [mmo_value $B $name:$i] eq [mmo_value r $name:$i]
+                } else {
+                    fail "B differs on $name:$i: [mmo_value $B $name:$i], A: [mmo_value r $name:$i]"
+                }
+            }
+        }
+        assert_equal OK [r debug mm-ops-check]
+    }
+
     test {MM ops: the key TTL before a TTL write stays after DEBUG RELOAD for a later partial write} {
         lassign [mmo_ttl_clocks] t at m
         set at [expr {$m / 1000 + 60000}]
