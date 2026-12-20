@@ -673,6 +673,8 @@ static int mmOwnWrite(void) {
     return server.current_client == NULL || !server.current_client->flag.primary;
 }
 
+/* With the multi-master rules, while hash fields do not expire by time (server.mm_field_expire_hold, spec 017), a TTL
+ * in the past is set and does not delete: the op log and the field TTL registers give a field back its old TTL. */
 int checkAlreadyExpired(mstime_t when) {
     /* EXPIRE with negative TTL, or EXPIREAT with a timestamp into the past
      * should never be executed as a DEL when load the AOF or in the context
@@ -687,6 +689,7 @@ int checkAlreadyExpired(mstime_t when) {
      * If the server is receiving the key from a slot migration, we will accept
      * expired keys and wait for the source to propagate deletion. */
     if (server.current_client && server.current_client->slot_migration_job) return 0;
+    if (server.mm_field_expire_hold) return 0;
     return (when <= commandTimeSnapshot() && !server.loading && (!server.primary_host || mmOwnWrite()) && !server.import_mode);
 }
 

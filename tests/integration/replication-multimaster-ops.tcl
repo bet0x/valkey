@@ -61,6 +61,19 @@ proc mmo_fconverge {peer name base frames} {
     return $want
 }
 
+# The frames of a hash field TTL that ends between partial writes of the field, from the clock t: name, base, frames and
+# the fields that the clock order gives (mmo_fields). Field f expires at x, between the writes before and after it.
+proc mmo_fexp_cases {t} {
+    set x [expr {($t + 3000000) / 1000}]
+    set y [expr {($t + 9000000) / 1000}]
+    set s "[expr {$t + 100}] HSETEX KEY PXAT $x FIELDS 1 f 1"
+    list \
+        fe {} [list "$t HSET KEY f 1 g 1" $s "[expr {$t + 5000000}] OP HINCRBY f 5" "[expr {$t + 2000000}] OP HINCRBY f 2"] [list {f 5 -1 g 1 -1} -1] \
+        ff [list "$t HSET KEY g 1"] [list "[expr {$t + 100}] HSETEX KEY PXAT $x FIELDS 1 f 1.5" "[expr {$t + 5000000}] OP HINCRBYFLOAT f 0.5" "[expr {$t + 2000000}] OP HINCRBYFLOAT f 2"] [list {f 0.5 -1 g 1 -1} -1] \
+        fm [list "$t HSET KEY g 1"] [list $s "[expr {$t + 1000000}] OP HINCRBY f 2" "[expr {$t + 2000000}] OP HINCRBY f 3" "[expr {$t + 5000000}] OP HINCRBY f 5" "[expr {$t + 6000000}] OP HINCRBY f 7"] [list {f 12 -1 g 1 -1} -1] \
+        fs [list "$t HSET KEY g 1"] [list $s "[expr {$t + 5000000}] OP HINCRBY f 5" "[expr {$t + 6000000}] HSETEX KEY PXAT $y FIELDS 1 f 7" "[expr {$t + 2000000}] OP HINCRBY f 2"] [list [list f 7 $y g 1 -1] -1]
+}
+
 proc mmo_peer {level} {
     set peer [valkey_client $level]
     $peer select 9
@@ -802,6 +815,18 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         r append o:pastref c
         assert_equal [r get o:pastref] [r get o:past]
         assert_equal OK [r debug mm-digest-check]
+        $peer close
+    }
+
+    test {MM ops: a hash field TTL that ends between two partial writes of the field is in the log in any order, also on a node without links} {
+        set peer [mmo_peer 0]
+        foreach t [list [expr {[clock microseconds] - 10000000}] [expr {[clock microseconds] + 80000000}]] tag {p n} {
+            foreach {name base frames want} [mmo_fexp_cases $t] {
+                if {$tag eq {p} && $name eq {fs}} continue
+                assert_equal $want [mmo_fconverge $peer o:fl$tag:$name $base $frames]
+            }
+        }
+        assert_equal OK [r debug mm-ops-check]
         $peer close
     }
 }
@@ -1643,6 +1668,22 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         foreach {name base frames want} $cases {
             wait_for_condition 50 100 {[mmo_value $B o:kx:$name:0] eq [mmo_value r o:kx:$name:0]} else {
                 fail "o:kx:$name:0 differs: r=[mmo_value r o:kx:$name:0] B=[mmo_value $B o:kx:$name:0]"
+            }
+        }
+        assert_equal OK [r debug mm-ops-check]
+    }
+
+    test {MM ops: a hash field TTL that ends between two partial writes of the field is in the log in any order} {
+        set cases [mmo_fexp_cases [expr {[clock microseconds] + 80000000}]]
+        foreach {name base frames want} $cases {
+            assert_equal $want [mmo_fconverge $peer o:fx:$name $base $frames]
+        }
+        foreach {name base frames want} $cases {
+            set n [llength [mmo_perms $frames]]
+            for {set i 0} {$i < $n} {incr i} {
+                wait_for_condition 50 100 {[mmo_fields $B o:fx:$name:$i] eq $want} else {
+                    fail "o:fx:$name:$i on B: [mmo_fields $B o:fx:$name:$i], want $want"
+                }
             }
         }
         assert_equal OK [r debug mm-ops-check]

@@ -271,6 +271,13 @@ static long long mmoExpire(const mmoEntry *en) {
     return en->x ? en->x->expire : -1;
 }
 
+/* Return 1 if the entry is a write of a hash field whose field TTL was over at the clock of the entry: the run removed
+ * the field first (mmoFieldExpire()). The entry keeps the old value (bytes) and the field TTL (x->expire) as its undo
+ * record. An entry that expired the key keeps the key TTL in x->expire, so it is not such an entry. */
+static int mmoFieldExpired(const mmoEntry *en) {
+    return en->kind == MMO_HASH && !(en->flags & MMO_EXPIRED) && mmoExpire(en) >= 0;
+}
+
 static void mmoEntryClearUndo(mmoEntry *en) {
     sdsfree(en->bytes);
     en->bytes = NULL;
@@ -1570,6 +1577,31 @@ static void mmoKeptPut(mmoKey *k, mmoKept *kp) {
     zfree(kp->ttls);
 }
 
+/* Before the run of a hash field entry en: if the field has a TTL that is over at the clock of the entry, remove the
+ * field, as in clock order the field expired before the entry. Return the old value (NULL: the field did not expire)
+ * and its TTL in *expire. The run of an element that a newer field TTL register holds does not call this: in clock
+ * order the field did not have this TTL then. */
+static sds mmoFieldExpire(mmoKey *k, mmoEntry *en, long long *expire) {
+    serverDb *db = createDatabaseIfNeeded(k->dbid);
+    robj *o = dbFind(db, objectGetVal(k->key));
+    if (o == NULL || o->type != OBJ_HASH) return NULL;
+    unsigned char *vstr = NULL;
+    unsigned int vlen = 0;
+    long long vll = 0, expiry = EXPIRY_NONE;
+    server.mm_field_expire_hold++;
+    int found = hashTypeGetValue(o, en->elem, &vstr, &vlen, &vll, &expiry) == C_OK;
+    server.mm_field_expire_hold--;
+    if (!found || expiry == EXPIRY_NONE || expiry >= (long long)(en->ts / 1000)) return NULL;
+    sds old = vstr ? sdsnewlen(vstr, vlen) : sdsfromlonglong(vll);
+    *expire = expiry;
+    incrRefCount(k->key);
+    robj *argv[3] = {createStringObject("HDEL", 4), k->key, createStringObject(en->elem, sdslen(en->elem))};
+    server.mm_field_expire_hold++;
+    mmoCallArgs(k->dbid, argv, 3);
+    server.mm_field_expire_hold--;
+    return old;
+}
+
 /* Apply the write of an entry and keep its undo record. With s, a key with a TTL that is before the time of the entry is
  * expired first: the entry keeps the dump of the key, so that its undo can restore the key. A TTL that a write newer than
  * the entry set (s->pending) was not there in clock order: the entry then keeps the expire decision of its last run (a
@@ -1605,6 +1637,8 @@ static void mmoRun(mmoKey *k, mmoEntry *en, mmoSeq *s) {
         mmoKeptPut(k, &kept);
         signalModifiedKey(NULL, db, k->key);
     }
+    long long fexpire = -1;
+    sds fold = s && en->kind == MMO_HASH && !field_held && !expire ? mmoFieldExpire(k, en, &fexpire) : NULL;
     int argc;
     robj **argv = mmoEntryCmdArgv(k->key, en, &argc);
     if (en->kind == MMO_STRING)
@@ -1618,6 +1652,12 @@ static void mmoRun(mmoKey *k, mmoEntry *en, mmoSeq *s) {
     } else if (!mmoPlainHll(en)) {
         sdsfree(en->bytes);
         en->bytes = NULL;
+    }
+    if (fold) {
+        sdsfree(en->bytes);
+        en->bytes = fold;
+        en->flags = (en->flags & ~(MMO_EXISTED | MMO_DELTA)) | MMO_CHANGED;
+        mmoExt(en)->expire = fexpire;
     }
     if (s && s->pending && (dbFind(db, objectGetVal(k->key)) ? getExpire(db, k->key) : -2) != when) s->changed = 1;
     server.mm_field_expire_hold -= field_held;
@@ -1745,7 +1785,15 @@ static void mmoUndoRange(mmoKey *k, mmoEntry *en) {
 static void mmoUndoElement(int dbid, robj *key, mmoEntry *en) {
     robj *elem = createStringObject(en->elem, sdslen(en->elem));
     incrRefCount(key);
-    if (en->kind == MMO_HASH && (en->flags & MMO_DELTA)) {
+    if (mmoFieldExpired(en)) {
+        robj *argv[4] = {createStringObject("HSET", 4), key, elem, createStringObject(en->bytes, sdslen(en->bytes))};
+        incrRefCount(key);
+        incrRefCount(elem);
+        mmoCallArgs(dbid, argv, 4);
+        robj *targv[6] = {createStringObject("HPEXPIREAT", 10), key, createStringObjectFromLongLong(mmoExpire(en)),
+                          createStringObject("FIELDS", 6), createStringObjectFromLongLong(1), elem};
+        mmoCallArgs(dbid, targv, 6);
+    } else if (en->kind == MMO_HASH && (en->flags & MMO_DELTA)) {
         robj *argv[4] = {createStringObject("HINCRBY", 7), key, elem, createStringObjectFromLongLong(-en->delta)};
         mmoCallArgs(dbid, argv, 4);
     } else if (en->kind == MMO_HASH && (en->flags & MMO_EXISTED)) {
@@ -1773,7 +1821,7 @@ static void mmoUndoElement(int dbid, robj *key, mmoEntry *en) {
  * mmoUndoTail() sets the value before the oldest undone entry (mmoHllBefore()). */
 static int mmoUndoesValue(const mmoEntry *en) {
     if (en->flags & MMO_HLLRUN) return 0;
-    return (en->flags & MMO_CHANGED) || mmoPlainHll(en);
+    return (en->flags & MMO_CHANGED) || mmoPlainHll(en) || mmoFieldExpired(en);
 }
 
 /* Undo the write of an entry: the target gets back the value that it had before the write. A hash field keeps its TTL
@@ -2000,6 +2048,7 @@ static mmoEntry *mmoDecodeEntry(mmoReader *r) {
     if ((en->flags & MMO_EXPIRED) && mmoDump(en) == NULL) valid = 0;
     if ((en->flags & MMO_CHANGED) && (en->flags & MMO_EXISTED) && !(en->flags & (MMO_DELTA | MMO_HLLRUN)) && en->bytes == NULL) valid = 0;
     if ((en->flags & MMO_HLLRUN) && !mmoPlainHll(en)) valid = 0;
+    if (mmoFieldExpired(en) && (en->bytes == NULL || (en->flags & (MMO_EXISTED | MMO_DELTA)))) valid = 0;
     if ((en->flags & MMO_DELTA) && (!en->additive || !(en->flags & MMO_EXISTED))) valid = 0;
     if (en->kind == MMO_STRING && en->bytes && sdslen(en->bytes) && !(en->flags & MMO_FULL) &&
         (mmoOff(en) > mmoOldLen(en) || sdslen(en->bytes) > mmoOldLen(en) - mmoOff(en)))
@@ -2114,10 +2163,17 @@ static void mmoEmitElement(mmoKey *k, int kind, sds elem) {
         unsigned char *vstr = NULL;
         unsigned int vlen = 0;
         long long vll = 0, expiry = EXPIRY_NONE;
-        if (o && o->type == OBJ_HASH && hashTypeGetValue(o, elem, &vstr, &vlen, &vll, &expiry) == C_OK) {
-            robj *argv[7] = {createStringObject("HSETEX", 6), k->key, createStringObject("KEEPTTL", 7), createStringObject("FIELDS", 6),
-                             createStringObjectFromLongLong(1), e, vstr ? createStringObject((char *)vstr, vlen) : createStringObjectFromLongLong(vll)};
-            mmoPropagate(k->dbid, argv, 7);
+        server.mm_field_expire_hold++;
+        int found = o && o->type == OBJ_HASH && hashTypeGetValue(o, elem, &vstr, &vlen, &vll, &expiry) == C_OK;
+        server.mm_field_expire_hold--;
+        robj *v = found ? (vstr ? createStringObject((char *)vstr, vlen) : createStringObjectFromLongLong(vll)) : NULL;
+        if (found && expiry != EXPIRY_NONE) {
+            robj *argv[8] = {createStringObject("HSETEX", 6), k->key, createStringObject("PXAT", 4), createStringObjectFromLongLong(expiry),
+                             createStringObject("FIELDS", 6), createStringObjectFromLongLong(1), e, v};
+            mmoPropagate(k->dbid, argv, 8);
+        } else if (found) {
+            robj *argv[4] = {createStringObject("HSET", 4), k->key, e, v};
+            mmoPropagate(k->dbid, argv, 4);
         } else {
             robj *argv[3] = {createStringObject("HDEL", 4), k->key, e};
             mmoPropagate(k->dbid, argv, 3);
