@@ -56,6 +56,7 @@ int mmListIsNative(int dbid, struct serverObject *key);
 int mmListNativePropagate(int dbid, struct serverObject **argv, int argc, int target, int slot);
 
 int mmListIsOp(struct serverCommand *cmd);
+unsigned long long mmListChangeCount(void);
 int mmListKeyIsConcurrent(int dbid, struct serverObject *key, uint64_t ts, const char *tie_break);
 int mmListApplyOldDelete(int dbid, struct serverObject *key, uint64_t ts, const char *tie_break);
 void *mmListSaveNewer(int dbid, struct serverObject *key, uint64_t ts, const char *tie_break);

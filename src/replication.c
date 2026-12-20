@@ -2279,7 +2279,7 @@ static void mvccLoadRdbOpsStates(const rdbSaveInfo *rsi);
 static int mvccListAuxDecode(sds aux, const char **mk, size_t *mklen, const char **enc, size_t *enclen);
 static sds mvccFindPeerList(const rdbSaveInfo *rsi, sds mvcc_key);
 static int mvccApplyOldKeyDelete(int dbid, robj *keyobj, uint64_t ts, const char *tie_break, long long ttl);
-static void mvccApplyLostTypeConflict(int dbid, robj *keyobj, uint64_t ts, const char *tie_break, long long ttl);
+static int mvccApplyLostTypeConflict(int dbid, robj *keyobj, uint64_t ts, const char *tie_break, long long ttl);
 static long long mvccWriteTTL(struct serverCommand *cmd, robj **argv, int argc, uint64_t key_flags, uint64_t ts);
 #define MVCC_TTL_KEEP (LLONG_MIN + 1)
 static void mvccGetValueClock(int dbid, robj *keyobj, uint64_t *ts, char **tie_break);
@@ -8352,11 +8352,12 @@ static int mvccApplyOldKeyDelete(int dbid, robj *keyobj, uint64_t ts, const char
     serverDb *db = createDatabaseIfNeeded(dbid);
     robj *o = mvccLookupReplayKey(db, keyobj);
     int native = o && o->type == OBJ_LIST && mmListIsNative(dbid, keyobj);
-    if ((o == NULL || o->type == OBJ_LIST) && !native && mmListApplyOldDelete(dbid, keyobj, ts, tie_break)) mvccMarkKey(dbid, keyobj);
+    int list_changed = (o == NULL || o->type == OBJ_LIST) && !native && mmListApplyOldDelete(dbid, keyobj, ts, tie_break);
+    if (list_changed) mvccMarkKey(dbid, keyobj);
     o = lookupKeyReadWithFlags(db, keyobj, LOOKUP_NOEFFECTS);
     mvccKeyElems *e = mvccGetKeyElems(dbid, keyobj, 0);
     if (e != NULL && o != NULL && o->type == OBJ_STRING) return mvccApplyOldStringDelete(dbid, keyobj, e, ts, tie_break);
-    if (e == NULL || !mvccClockIsNewer(ts, tie_break, &e->reset)) return 0;
+    if (e == NULL || !mvccClockIsNewer(ts, tie_break, &e->reset)) return list_changed;
     mvccMarkKey(dbid, keyobj);
     if (native) {
         mvccRepairSequenceKey(dbid, keyobj);
@@ -8464,11 +8465,11 @@ static int mvccApplyOldKeyDelete(int dbid, robj *keyobj, uint64_t ts, const char
  * ttl of the write (mvccApplyOldKeyDelete()). A write that keeps the TTL (an element write, SET KEEPTTL) gives
  * MVCC_TTL_KEEP: in clock order the newer write of the type of the key got the TTL of the key.
  * A string key with a newer value keeps its value: the TTL part of such a write (a RESTORE) is a TTL write
- * (mvccApplyStaleStringTTL()). */
-static void mvccApplyLostTypeConflict(int dbid, robj *keyobj, uint64_t ts, const char *tie_break, long long ttl) {
+ * (mvccApplyStaleStringTTL()). Return 1 if the old DEL changed the key or its clocks, 0 if it changed nothing. */
+static int mvccApplyLostTypeConflict(int dbid, robj *keyobj, uint64_t ts, const char *tie_break, long long ttl) {
     robj *o = lookupKeyReadWithFlags(createDatabaseIfNeeded(dbid), keyobj, LOOKUP_NOEFFECTS);
-    if (o != NULL && o->type == OBJ_STRING) return;
-    mvccApplyOldKeyDelete(dbid, keyobj, ts, tie_break, ttl);
+    if (o != NULL && o->type == OBJ_STRING) return 0;
+    return mvccApplyOldKeyDelete(dbid, keyobj, ts, tie_break, ttl);
 }
 
 /* DEL and UNLINK with LWW for each key. A key that is newer than the delete stays, but its element writes that are older than the delete go.
@@ -12126,6 +12127,14 @@ static void mvccStampSequenceKey(int dbid, robj *keyobj, int type, uint64_t ts, 
     e->type = type;
     mvccSetKeyClockAndTieBreak(dbid, keyobj, ts, tie_break);
     mvccClockSet(&e->key, ts, tie_break);
+}
+
+/* Return 1 if the stamp of a LISTOP with clock (ts, tie_break) changes the clocks of its key (mvccStampSequenceKey()),
+ * or if the frame has no clock. */
+static int mvccListOpStampIsNewer(int dbid, robj *keyobj, uint64_t ts, const char *tie_break) {
+    if (ts == 0 || dbid < 0) return 1;
+    mvccKeyElems *e = mvccGetKeyElems(dbid, keyobj, 0);
+    return e == NULL || mvccClockIsNewer(ts, tie_break, &e->value) || mvccClockIsNewer(ts, tie_break, &e->key);
 }
 
 /* Return 1 if an old write with clock (ts, tie_break) is concurrent with the list writes of a key:
@@ -20173,9 +20182,11 @@ static int mvccWrittenKeyType(int dbid, robj *keyobj, uint64_t ts, robj **o) {
  * A key that is expired at the time of the write is a missing key, as for the payload. The expire of a key or of hash
  * fields that a newer TTL write gave a TTL before the write is held, as for the payload (mvccExpireHoldBegin()).
  * Return the number of written keys for which the write is lost because of a conflict, and in *written the number of
- * written keys. */
-static int mvccResolveTypeConflicts(struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break, int *written) {
+ * written keys. *changed is 1 if a conflict changed a key or its clocks: a newer write removed the key, or the old DEL
+ * of a lost write or its TTL part changed the key (a lost write that changes nothing is a stale frame). */
+static int mvccResolveTypeConflicts(struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break, int *written, int *changed) {
     *written = 0;
+    *changed = 0;
     int type = cmd->proc != restoreCommand ? mvccCommandKeyType(cmd) : (argc > 3 && replicationMMRules() ? mvccDumpPayloadType(argv[3]) : -1);
     if (type < 0 || ts == 0 || dbid < 0) return 0;
     getKeysResult result;
@@ -20195,6 +20206,7 @@ static int mvccResolveTypeConflicts(struct serverCommand *cmd, robj **argv, int 
         if (mvccKeyIsFresh(dbid, argv[pos], ts, tie_break)) {
             mvccKeyElems *te = mvccGetKeyElems(dbid, argv[pos], 1);
             if (o) mvccExecLocal(dbid, mvccArgv(2, "DEL", argv[pos]), 2);
+            *changed = 1;
             dictEmpty(te->elems, NULL);
             mvccClockSet(&te->reset, te->value.ts, te->value.tie_break);
             te->type = -1;
@@ -20203,9 +20215,9 @@ static int mvccResolveTypeConflicts(struct serverCommand *cmd, robj **argv, int 
             int ttl_part = ttl != -1 && ttl != MVCC_TTL_KEEP;
             mstime_t snapshot = server.cmd_time_snapshot;
             if (ttl_part) server.cmd_time_snapshot = (mstime_t)(ts / 1000);
-            mvccApplyLostTypeConflict(dbid, argv[pos], ts, tie_break, ttl);
+            if (mvccApplyLostTypeConflict(dbid, argv[pos], ts, tie_break, ttl)) *changed = 1;
             server.cmd_time_snapshot = snapshot;
-            if (ttl_part) mvccExpireBeforeNewerWrite(dbid, argv[pos]);
+            if (ttl_part && mvccExpireBeforeNewerWrite(dbid, argv[pos])) *changed = 1;
             lost++;
         }
     }
@@ -20235,6 +20247,7 @@ static int mvccIsOldStreamTrim(struct serverCommand *cmd, robj **argv, int argc)
 
 static int rreplayApplyPayloadLWW(client *c, struct serverCommand *payload_cmd, robj **payload_argv, int payload_argc, long long dbid, uint64_t mvcc_ts, const char *replay_tie_break);
 static int rreplayApplyPayload(client *c, struct serverCommand *payload_cmd, robj **payload_argv, int payload_argc, long long dbid, uint64_t mvcc_ts, const char *replay_tie_break);
+static int rreplayUnchangedResult(void);
 
 /* The TTL part of a RESTORE: -1 for no TTL (TTL 0), else the absolute TTL (ms). A relative TTL starts at the clock ts
  * of the write. IDLETIME and FREQ are local LRU and LFU data, not a part of the TTL. Return 0 if the TTL is not valid. */
@@ -20365,7 +20378,9 @@ void replicationMMFold(int dbid, robj *key, uint64_t ts) {
  * The expire sets the clock of the expire with the multi-master rules (replicationMMRules()), also on a plain replica
  * of a multi-master node: there deleteExpiredKeyAndPropagateWithDictIndex() does not set it (the replica is not a
  * multi-master node), and a later frame of a write that is older than the expire made the key again on the replica only.
- * On a multi-master node the clock is already set. */
+ * On a multi-master node the clock is already set.
+ * An expire that is a delete which changes nothing (the key and its clocks are newer, or the key is already gone with a
+ * clock that is not older) is a stale frame (rreplayUnchangedResult()). */
 static int mmExpiredApply(client *c, robj **argv, int argc, long long dbid) {
     long long when;
     if (argc != 3 || dbid < 0 || dbid >= server.dbnum || !sdsEncodedObject(argv[1]) || getLongLongFromObject(argv[2], &when) != C_OK || when < 0) {
@@ -20387,7 +20402,7 @@ static int mmExpiredApply(client *c, robj **argv, int argc, long long dbid) {
     robj **inner = mvccArgv(2, "DEL", argv[1]);
     int r = rreplayApplyPayload(c, lookupCommand(inner, 2), inner, 2, dbid, mmExpireClock(when), "");
     freeOwnedArgvVector(inner, 2);
-    return r == RREPLAY_APPLY_ERR ? r : RREPLAY_APPLY_RELAY;
+    return r == RREPLAY_APPLY_STALE ? rreplayUnchangedResult() : r;
 }
 
 /* MMEXPIRED is only a payload of an RREPLAY frame (mmExpiredApply()). */
@@ -20555,13 +20570,13 @@ static int rreplayApplyPayloadLWW(client *c, struct serverCommand *payload_cmd, 
     if (streamIsGroupCommand(payload_argv, payload_argc)) return RREPLAY_APPLY_STALE;
     robj **exec_payload_argv = NULL;
     int exec_payload_argc = 0;
-    int written = 0;
-    int lost = mvcc_ts > 0 && dbid >= 0 ? mvccResolveTypeConflicts(payload_cmd, payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break, &written) : 0;
+    int written = 0, conflict_changed = 0;
+    int lost = mvcc_ts > 0 && dbid >= 0 ? mvccResolveTypeConflicts(payload_cmd, payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break, &written, &conflict_changed) : 0;
     int kept = lost && lost < written && replicationMMRules();
     if (kept && mvccIsListMove(payload_cmd)) return mvccApplyListMoveKept(c, payload_cmd, payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break);
     if (lost && !(kept && (payload_cmd->proc == msetCommand || payload_cmd->proc == msetexCommand))) {
-        mvccApplyStaleStringTTL(c, payload_cmd, payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break);
-        return RREPLAY_APPLY_RELAY;
+        int ttl_applied = mvccApplyStaleStringTTL(c, payload_cmd, payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break);
+        return ttl_applied || conflict_changed ? RREPLAY_APPLY_RELAY : rreplayUnchangedResult();
     }
     if (mvcc_ts > 0 && dbid >= 0 && mvccIsKeyDeleteCommand(payload_cmd)) {
         int changed;
@@ -20582,7 +20597,7 @@ static int rreplayApplyPayloadLWW(client *c, struct serverCommand *payload_cmd, 
     } else if ((payload_cmd->proc == msetCommand || payload_cmd->proc == msetexCommand) && mvcc_ts > 0 && dbid >= 0) {
         int ttl_applied = mvccApplyStaleStringTTL(c, payload_cmd, payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break);
         exec_payload_argv = mvccBuildFreshMsetPayload(payload_cmd, payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break, &exec_payload_argc);
-        if (exec_payload_argv == NULL) return ttl_applied || lost ? RREPLAY_APPLY_RELAY : RREPLAY_APPLY_STALE;
+        if (exec_payload_argv == NULL) return ttl_applied || conflict_changed ? RREPLAY_APPLY_RELAY : (lost ? rreplayUnchangedResult() : RREPLAY_APPLY_STALE);
     } else if (!mmListIsOp(payload_cmd) && !mvccCommandIsFresh(payload_cmd, payload_argv, payload_argc, dbid, mvcc_ts, replay_tie_break) &&
                !(list_saved = mvccOldWriteSave(payload_cmd, payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break)) &&
                !(repair = mvccSequenceWriteIsConcurrent(payload_cmd, payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break))) {
@@ -20610,6 +20625,9 @@ static int rreplayApplyPayloadLWW(client *c, struct serverCommand *payload_cmd, 
         return RREPLAY_APPLY_RELAY;
     }
 
+    int list_op = mmListIsOp(payload_cmd);
+    int list_stamp = list_op && mvccListOpStampIsNewer((int)dbid, payload_argv[1], mvcc_ts, replay_tie_break);
+    unsigned long long list_changes = mmListChangeCount();
     client *exec_client = createClient(NULL);
     if (exec_client == NULL) {
         serverLog(LL_WARNING, "Invalid RREPLAY from primary: could not allocate execution client");
@@ -20663,6 +20681,7 @@ static int rreplayApplyPayloadLWW(client *c, struct serverCommand *payload_cmd, 
     }
     freeClient(exec_client);
     if (repair) mvccRepairSequenceKeys(payload_cmd, payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break, 1);
+    if (list_op && !list_stamp && mmListChangeCount() == list_changes) return rreplayUnchangedResult();
     return RREPLAY_APPLY_RELAY;
 }
 

@@ -351,9 +351,12 @@ Other fields (among others):
   key that is older than the value (and, for a string, than the last TTL write), an element write (`HSET`, `SADD`,
   `ZADD`, `XADD`, `XDEL`, `PEXPIREAT`, `PERSIST` and so on) without a newer element, or a `DEL` that removes nothing
   and records nothing (each key is newer). A `DEL` that removes older elements of a key, or records its clock for the
-  key, is applied. A `LISTOP` frame counts as applied (the list state applies its operations). Without multi-master
-  (`active-replica yes` only) the counter does not change: a stale write of the full key stops at the node, and an
-  element write or a `DEL` without a newer part goes on as an applied frame
+  key, is applied. Also stale: a `LISTOP` whose operations are all known or older than the reset of the list (and
+  whose clock is not newer than the key), an `MMEXPIRED` whose delete changes nothing (the key is newer, or it is
+  already gone with a delete that is not older), and a write that loses a type conflict when its old `DEL` and its TTL
+  part change nothing. The rule: a frame that changes nothing in the data or the clocks of the node is stale. Without
+  multi-master (`active-replica yes` only) the counter does not change: a stale write of the full key stops at the
+  node, and the other frames without a newer part go on as applied frames
 - `mvcc_gc_progress_clock`, `mvcc_gc_busy`, `mvcc_gc_key_clock_scans`: the GC cutoff by progress, 1 while the GC has
   tombstones to remove, and the number of full scans of the key clock table
 - `mm_publish_sent`, `mm_publish_received`, `mm_publish_copies`: the Pub/Sub messages of the clients of this node sent to

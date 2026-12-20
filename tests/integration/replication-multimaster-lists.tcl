@@ -1257,6 +1257,66 @@ start_server {overrides {save {}}} {
         $A del mml:run
     }
 
+    # A frame that changes nothing in the data or the clocks is a stale frame (rreplay_stale_relayed) and still goes on:
+    # a LISTOP whose operations are already known or older than the reset of the list, an MMEXPIRED whose delete is
+    # older than the key or than its delete, and a write that loses a type conflict with an old DEL that is not newer
+    # than the reset of the key. The frames go only to A; B gets them from A and counts the same stale frames.
+    test {MM stale frames: a LISTOP, an MMEXPIRED and a lost type conflict that change nothing are stale frames and go on} {
+        set o1 [string repeat 9 40]
+        set o2 [string repeat 1 40]
+        set ts0 [clock microseconds]
+        set when [expr {$ts0 / 1000}]
+        set t1 [expr {$ts0 + 1000}]
+        set t2 [expr {$ts0 + 2000}]
+        set t5 [expr {$ts0 + 500}]
+        set frames [list \
+            $o1 $t2 [list LISTOP mml:sx $t2 $o1 $ts0 $o1 INS 1 a] 0 \
+            $o2 $t2 [list LISTOP mml:sx $t2 $o1 $ts0 $o1 INS 1 a] 1 \
+            $o1 $t1 {DEL mml:sx} 0 \
+            $o1 $t5 [list LISTOP mml:sx $t5 $o1 $ts0 $o1 INS 1 b] 1 \
+            $o1 [expr {$ts0 + 3000}] {SET mml:se v} 0 \
+            $o1 $ts0 [list MMEXPIRED mml:se $when] 1 \
+            $o1 [expr {$ts0 + 4000}] {DEL mml:se} 0 \
+            $o2 $ts0 [list MMEXPIRED mml:se $when] 1 \
+            $o1 [expr {$ts0 + 3000}] {HSET mml:sh f v} 0 \
+            $o1 $t1 {SADD mml:sh m} 0 \
+            $o1 $t5 {SADD mml:sh m} 1 \
+            $o1 [expr {$ts0 + 3000}] {SET mml:ss v} 0 \
+            $o1 $t1 {HSET mml:ss f v} 1]
+        set peer [valkey_client -1]
+        $peer select 9
+        assert_equal OK [$peer replconf capa rreplay-peer]
+        set a0 [status $A rreplay_stale_relayed]
+        set b0 [status $B rreplay_stale_relayed]
+        set total 0
+        set rid 100
+        foreach {origin ts frame stale} $frames {
+            set before [status $A rreplay_stale_relayed]
+            $peer rreplay $origin 9 [incr rid] $ts {*}$frame
+            if {[status $A rreplay_stale_relayed] != $before + $stale} {fail "frame $frame: stale count [status $A rreplay_stale_relayed], before $before"}
+            incr total $stale
+            wait_for_condition 100 50 {
+                [status $B rreplay_stale_relayed] == $b0 + $total
+            } else {
+                fail "B did not get the frame $frame as A: stale [status $B rreplay_stale_relayed], expected [expr {$b0 + $total}]"
+            }
+        }
+        $peer close
+        assert_equal 6 [expr {[status $A rreplay_stale_relayed] - $a0}]
+        foreach n [list $A $B] {
+            assert_equal {a} [$n lrange mml:sx 0 -1]
+            assert_equal 0 [$n exists mml:se]
+            assert_equal {hash {f v}} [list [$n type mml:sh] [$n hgetall mml:sh]]
+            assert_equal {v} [$n get mml:ss]
+        }
+        wait_for_condition 100 50 {
+            [status $A mm_digest] eq [status $B mm_digest]
+        } else {
+            fail "the clocks differ after the stale frames"
+        }
+        $A del mml:sx mml:sh mml:ss
+    }
+
     test {MM lists: a list with other elements on two nodes at the same progress is a divergence} {
         $A rpush mml:src a b c d e f
         set payload [$A dump mml:src]

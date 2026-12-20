@@ -1879,6 +1879,12 @@ int mmListIsOp(struct serverCommand *cmd) {
     return cmd && cmd->proc == listopCommand;
 }
 
+/* The count of the changes of the list states and the list values that LISTOP made (elements, tombstones, pending sets,
+ * resets). A LISTOP that does not change it changed nothing. */
+unsigned long long mmListChangeCount(void) {
+    return mml.changes;
+}
+
 /* The arguments of one LISTOP operation. Return the number of arguments, or 0 if the operation is not valid. */
 static int mmlOpArgs(robj **argv, int argc, int j) {
     const char *op = objectGetVal(argv[j]);
