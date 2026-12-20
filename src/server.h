@@ -1387,6 +1387,7 @@ typedef struct mmFlowSource {
     long long busy_us;    /* Time (us) in the current rate window that the peer used for units of this link. */
     long long busy_done;  /* Units with ACK in that time. */
     double rate;          /* Units that the peer applies in each ms, 0 if not known. */
+    long long rate_us;    /* Time (us) of the last ACK that counted in a rate window (the last sample of the rate). */
     long long load_until; /* A forward link: time (ms) to which its upstream loads its data (a load notice), 0: no load. */
     long long ignored_at; /* Time (ms) at which the link went to state 2. */
     int guard;            /* 1 while the link is near the limit that closes it, and holds the writes (mmFlowGuard()). */

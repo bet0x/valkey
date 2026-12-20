@@ -13901,6 +13901,18 @@ static int mmFlowSourceLags(mmFlowSource *f, size_t size, size_t high, long long
     return f->state == 1;
 }
 
+/* Forget the rate of a link and its current window if the rate got no sample (an ACK that counted in a window) in
+ * MM_FLOW_RATE_KEEP_MS before from_us, the send time of the oldest unit of a new busy period: the peer can be faster
+ * now. An ACK that did not count (the first ACK of a busy period and its batch, for example of a single write) is no
+ * sample: it does not keep an old rate. */
+static void mmFlowRateForget(mmFlowSource *f, long long from_us) {
+    if ((f->rate > 0 || f->busy_done > 0) && from_us - f->rate_us > MM_FLOW_RATE_KEEP_MS * 1000LL) {
+        f->rate = 0;
+        f->busy_us = 0;
+        f->busy_done = 0;
+    }
+}
+
 /* Note the ACK of units (frames, or bytes of the stream) of a link: the first one was sent at sent_us (0: not known).
  * The rate counts only the time that the peer used for units of the link while it had some: the time from the later of
  * the previous ACK and the send time plus the round trip of the link (the lowest time from a send to its ACK). So a peer
@@ -13908,7 +13920,8 @@ static int mmFlowSourceLags(mmFlowSource *f, size_t size, size_t high, long long
  * does not give a low rate. The first ACK after the link had no units without ACK starts a busy period and is not
  * counted, with the ACKs that come in MM_FLOW_BATCH_US after it (the same batch): the time to that ACK can be the time
  * that the peer used for other links (the same writes on another link of a closed mesh). A rate window ends at an ACK
- * after at least MM_FLOW_RATE_MS of busy time; a long window changes the rate more than a short one. */
+ * after at least MM_FLOW_RATE_MS of busy time; a long window changes the rate more than a short one. The first ACK of a
+ * busy period also checks if the rate is old (mmFlowRateForget()), before an ACK of the new period counts in it. */
 static void mmFlowRateAck(mmFlowSource *f, long long units, long long sent_us, long long now_us) {
     if (units <= 0) return;
     if (sent_us > 0 && now_us >= sent_us) {
@@ -13918,7 +13931,10 @@ static void mmFlowRateAck(mmFlowSource *f, long long units, long long sent_us, l
             f->lat_at_us = now_us;
         }
     }
-    if (sent_us <= 0 || f->ack_us < sent_us) f->start_us = now_us;
+    if (sent_us <= 0 || f->ack_us < sent_us) {
+        mmFlowRateForget(f, sent_us > 0 ? sent_us : now_us);
+        f->start_us = now_us;
+    }
     if (now_us - f->start_us < MM_FLOW_BATCH_US) {
         f->ack_us = now_us;
         return;
@@ -13928,6 +13944,7 @@ static void mmFlowRateAck(mmFlowSource *f, long long units, long long sent_us, l
     if (now_us > from) f->busy_us += now_us - from;
     f->busy_done += units;
     f->ack_us = now_us;
+    f->rate_us = now_us;
     if (f->busy_us < MM_FLOW_RATE_MS * 1000LL) return;
     double ms = f->busy_us / 1000.0, r = f->busy_done / ms, w = ms / (ms + MM_FLOW_RATE_MS);
     f->rate = f->rate > 0 ? f->rate + w * (r - f->rate) : r;
@@ -13939,15 +13956,11 @@ static void mmFlowRateAck(mmFlowSource *f, long long units, long long sent_us, l
  * the peer needs for its pending units at its rate if that is more. The rate of the current window is used if it is
  * higher, so a peer that applies fast again does not wait for the end of the window. The time the peer needs is used
  * only when the oldest unit is older than 1/8 of the mark: a peer that applies fast again sends its first ACK before.
- * A link that had no units without ACK for MM_FLOW_RATE_KEEP_MS before its oldest unit was sent forgets its rate: the
- * peer can be faster now. */
+ * A rate without a sample for MM_FLOW_RATE_KEEP_MS before the oldest unit was sent is forgotten (mmFlowRateForget()),
+ * here for a peer that did not send an ACK of the new units yet. */
 static long long mmFlowApplyLag(mmFlowSource *f, long long pending, long long head_ms, long long now) {
     if (pending <= 0 || head_ms <= 0) return 0;
-    if (f->rate > 0 && head_ms - f->ack_us / 1000 > MM_FLOW_RATE_KEEP_MS) {
-        f->rate = 0;
-        f->busy_us = 0;
-        f->busy_done = 0;
-    }
+    mmFlowRateForget(f, head_ms * 1000);
     long long lag = now - head_ms;
     double rate = f->rate;
     if (f->busy_us >= 2000LL * MM_FLOW_CHECK_MS && f->busy_done * 1000.0 / f->busy_us > rate) rate = f->busy_done * 1000.0 / f->busy_us;

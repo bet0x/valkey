@@ -753,6 +753,40 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         $X config set multi-master-flow-max-lag 500
     }
 
+    # X forgets the rate of the forward link to Y when the rate got no new sample for more than 1 s before a burst. A
+    # single write 0.8 s before the burst is no sample (its ACK is the first ACK of a busy period): it does not keep the
+    # old rate. Y first applies slowly (20 ms for each frame, a frame each 10 ms), then sleeps 0.2 s when the burst
+    # comes, so X gets no ACK of the burst: at the old rate the 100 frames need about 2 s, but their age is only about
+    # 0.2 s (mark 0.5 s). The forward link is the only link of X to Y.
+    test {MM flow: a single write after an idle time does not keep the old rate of an upstream} {
+        set yport [srv 0 port]
+        $X config set multi-master-flow-max-lag 500
+        $Y config set multi-master-apply-delay 20000
+        for {set i 0} {$i < 30} {incr i} {
+            $X incr q:k
+            after 10
+        }
+        wait_for_condition 100 20 {[$Y get q:k] == 30 && [mmf_upstream_field $X $yport replay_pending_frames] == 0} else {
+            fail "no catch up"
+        }
+        $Y config set multi-master-apply-delay 0
+        set tl [mmf_info $X mm_flow_time_lags]
+        after 800
+        $X incr q:l
+        wait_for_condition 100 10 {[$Y get q:l] == 1 && [mmf_upstream_field $X $yport replay_pending_frames] == 0} else {
+            fail "no single write"
+        }
+        after 800
+        set sleeper [mmf_sleep 0 0.2]
+        after 20
+        assert_equal 100 [mmf_read_all [mmf_writes -1 100 {incr q:m}] 100]
+        wait_for_condition 50 10 {[mmf_info $X mm_flow_link_lag_ms] >= 100} else {fail "the burst does not wait for Y"}
+        $sleeper read
+        $sleeper close
+        wait_for_condition 100 20 {[$Y get q:m] == 100 && [mmf_info $X mm_flow_holding] == 0} else {fail "no catch up"}
+        assert_equal $tl [mmf_info $X mm_flow_time_lags]
+    }
+
     test {MM flow: a multi-master replica acknowledges the stream each few ms while it applies it} {
         set xport [srv -1 port]
         $Y config set multi-master-flow-max-lag 0
@@ -860,22 +894,41 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         wait_for_condition 100 50 {[$B get l:p] == 150 && [mmf_info $A mm_flow_holding] == 0} else {fail "no catch up"}
     }
 
-    # B first applies slowly (20 ms for each frame), then fast. After an idle time A forgets the old rate: a long burst
-    # of fast frames does not hold the writes.
+    # B first applies a burst slowly (1 ms for each frame), then fast. A has two links to B (the stream and the forward
+    # link), and the lower apply lag counts; each link can have an old rate, also from earlier tests. An old rate has no
+    # new sample for more than 1 s when the next burst comes, so A forgets it, also if a single write (its ACK is not a
+    # sample: the first ACK of a busy period) came 0.8 s before the burst. B sleeps 0.2 s when the burst
+    # comes, so A gets no ACK of the burst and no current rate while the oldest frame is older than 1/8 of the mark (the
+    # time that B needs at its old rate counts from there): only the age (about 0.2 s) counts, below the mark of 0.5 s.
+    # At the old rate the 1000 frames need about 2 s. Fixed times and no apply time near the mark: the result does not
+    # depend on the speed of the host or on the earlier tests.
     test {MM flow: a peer that applies fast again after an idle time is not judged by its old rate} {
         $A config set multi-master-flow-max-lag 500
-        $B config set multi-master-apply-delay 20000
-        for {set i 0} {$i < 15} {incr i} { $A incr l:g }
-        wait_for_condition 100 20 {[$B get l:g] == 15} else {fail "no catch up"}
-        $B config set multi-master-apply-delay 100
-        set tl [mmf_info $A mm_flow_time_lags]
-        for {set i 0} {$i < 3} {incr i} {
-            after 1100
-            assert_equal [expr {($i + 1) * 1500}] [mmf_read_all [mmf_writes -1 1500 {incr l:f}] 1500]
+        $B config set multi-master-apply-delay 1000
+        assert_equal 300 [mmf_read_all [mmf_writes -1 300 {incr l:g}] 300]
+        wait_for_condition 200 20 {
+            [$B get l:g] == 300 && [mmf_upstream_field $A $bport replay_pending_frames] == 0
+        } else {
+            fail "no catch up"
         }
-        assert_equal $tl [mmf_info $A mm_flow_time_lags]
         $B config set multi-master-apply-delay 0
-        wait_for_condition 100 50 {[$B get l:f] == 4500} else {fail "no catch up"}
+        set tl [mmf_info $A mm_flow_time_lags]
+        after 800
+        $A incr l:s
+        wait_for_condition 100 10 {
+            [$B get l:s] == 1 && [mmf_upstream_field $A $bport replay_pending_frames] == 0
+        } else {
+            fail "no single write"
+        }
+        after 800
+        set sleeper [mmf_sleep 0 0.2]
+        after 20
+        assert_equal 1000 [mmf_read_all [mmf_writes -1 1000 {incr l:f}] 1000]
+        wait_for_condition 50 10 {[mmf_info $A mm_flow_link_lag_ms] >= 100} else {fail "the burst does not wait for B"}
+        $sleeper read
+        $sleeper close
+        wait_for_condition 100 20 {[$B get l:f] == 1000 && [mmf_info $A mm_flow_holding] == 0} else {fail "no catch up"}
+        assert_equal $tl [mmf_info $A mm_flow_time_lags]
     }
 
     test {MM flow: with multi-master-flow-max-lag 0 the apply lag does not hold the writes} {
