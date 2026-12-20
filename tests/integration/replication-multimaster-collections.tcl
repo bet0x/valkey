@@ -22,11 +22,14 @@ proc mm_coll_state {r key} {
     return $state
 }
 
-start_server {tags {"repl external:skip"} overrides {save {}}} {
+# The frames of the tests below have clocks of some hundred us after 1970. A GC cutoff (mvcc-tombstone-max-age) is far
+# above them: a GC step between two frames of a key removes their element clocks, and the next frames then give another
+# result. The server starts with mvcc-tombstone-max-age 0 (no GC cutoff), and the GC stays paused after the
+# mvcc-tombstone-max-age test, because the GC keeps the old cutoff until the next replication cron (up to 1 s).
+start_server {tags {"repl external:skip"} overrides {save {} mvcc-tombstone-max-age 0}} {
     r config set active-replica yes
     r config set multi-master yes
     r config set replica-read-only no
-    r config set mvcc-tombstone-max-age 0
     set peer [valkey_client]
     $peer select 9
     assert_equal OK [$peer replconf capa rreplay-peer]
@@ -264,6 +267,7 @@ start_server {tags {"repl external:skip"} overrides {save {}}} {
             fail "the DEL tombstone was not removed"
         }
         r config set mvcc-tombstone-max-age 0
+        assert_equal OK [r debug mm-gc-pause 1]
         mm_apply $peer c:gce [list [list [expr {$now - 6000000}] HSET KEY f1 old]]
         assert_equal {f2 b} [r hgetall c:gce]
         mm_apply $peer c:gce [list [list [clock microseconds] HSET KEY f1 new]]
