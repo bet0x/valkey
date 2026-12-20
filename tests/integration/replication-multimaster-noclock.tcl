@@ -106,7 +106,7 @@ foreach persist {rdb aof} {
                     fail "The mesh did not come up"
                 }
                 wait_for_condition 100 100 {
-                    [$a debug digest] eq [$b debug digest]
+                    [dataset_digest $a] eq [dataset_digest $b]
                 } else {
                     fail "The nodes did not converge: A [mm_nc_state $a] B [mm_nc_state $b]"
                 }
@@ -148,7 +148,7 @@ foreach persist {rdb aof} {
             }
 
             test "MM no clock ($persist, $order): the merged data stays after a reload" {
-                set before [$a debug digest]
+                set before [dataset_digest $a]
                 foreach n [list $a $b] {
                     if {$persist eq "aof"} {
                         mm_nc_wait_aof $n
@@ -157,8 +157,8 @@ foreach persist {rdb aof} {
                         $n debug reload
                     }
                 }
-                assert_equal $before [$a debug digest]
-                assert_equal $before [$b debug digest]
+                assert_equal $before [dataset_digest $a]
+                assert_equal $before [dataset_digest $b]
             }
         }
         }
@@ -191,7 +191,7 @@ start_server {overrides {save {}}} {
         $a replicaof add [srv -1 host] [srv -1 port]
         wait_for_condition 100 100 {
             [status $a master_link_status] eq {up} && [status $b master_link_status] eq {up} &&
-            [$a debug digest] eq [$b debug digest]
+            [dataset_digest $a] eq [dataset_digest $b]
         } else {
             fail "A and B did not converge"
         }
@@ -200,7 +200,7 @@ start_server {overrides {save {}}} {
         $a replicaof add [srv 0 host] [srv 0 port]
         wait_for_condition 100 100 {
             [status $c master_link_status] eq {up} &&
-            [$a debug digest] eq [$c debug digest] && [$a debug digest] eq [$b debug digest]
+            [dataset_digest $a] eq [dataset_digest $c] && [dataset_digest $a] eq [dataset_digest $b]
         } else {
             fail "The three nodes did not converge: A [$a type k] C [$c type k]"
         }

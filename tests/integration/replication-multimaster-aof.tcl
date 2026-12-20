@@ -8,7 +8,7 @@ proc mm_aof_state {r} {
     set content 0x[string cat 0 [status $r mm_content_digest]]
     set clocks [format %016llx [expr {$all ^ $content}]]
     return [list $clocks [status $r mvcc_key_clock_entries] [status $r mvcc_key_tie_break_entries] \
-                [status $r mvcc_key_elems_entries] [$r dbsize] [$r debug digest]]
+                [status $r mvcc_key_elems_entries] [$r dbsize] [dataset_digest $r]]
 }
 
 proc mm_aof_writes {r tag} {

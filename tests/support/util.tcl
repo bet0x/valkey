@@ -1158,17 +1158,45 @@ proc mm_load_commands_probe {r write_script {timeout_ms 60000}} {
     list $first $last
 }
 
-# Wait until all the given clients have the same DEBUG DIGEST (the full dataset, all databases).
-# On a timeout, fail with the dbsize and digest of each client, and up to 10 keys of the selected database
-# with a different value or TTL than on the first client.
+# The DEBUG DIGEST of a client (the values of all databases) and the absolute TTLs of its keys and hash fields.
+# DEBUG DIGEST has only a mark for a key with a TTL, not the TTL, so two datasets with other TTLs have the same
+# digest. The list has {db key pexpiretime {field hpexpiretime ...}} for each key with a TTL or with a field TTL.
+# Only the databases with such keys (INFO keyspace) are read. The selected database of the client stays.
+proc dataset_digest {r} {
+    set out [list [$r debug digest]]
+    set cur {}
+    foreach line [split [$r info keyspace] "\n"] {
+        if {![regexp {^db(\d+):keys=\d+,expires=(\d+),avg_ttl=\d+,keys_with_volatile_items=(\d+)} $line -> db exp vol]} continue
+        if {$exp == 0 && $vol == 0} continue
+        if {$cur eq {}} {regexp {db=(\d+)} [$r client info] -> cur}
+        $r select $db
+        foreach k [lsort [$r keys *]] {
+            set ttl [$r pexpiretime $k]
+            set fields {}
+            if {$vol > 0 && [$r type $k] eq {hash}} {
+                foreach f [lsort [$r hkeys $k]] {
+                    set ft [lindex [$r hpexpiretime $k FIELDS 1 $f] 0]
+                    if {$ft != -1} {lappend fields $f $ft}
+                }
+            }
+            if {$ttl != -1 || [llength $fields] > 0} {lappend out [list $db $k $ttl $fields]}
+        }
+    }
+    if {$cur ne {}} {$r select $cur}
+    return $out
+}
+
+# Wait until all the given clients have the same dataset_digest (the values, the key TTLs and the hash field TTLs of
+# all databases). On a timeout, fail with the dbsize and digest of each client, and up to 10 keys of the selected
+# database with a different value or TTL than on the first client.
 proc wait_for_digest_match {clients {maxtries 100} {delay 100}} {
     if {[lsearch $::denytags "needs:debug"] >= 0 || $::ignoredigest} return
     set first [lindex $clients 0]
     for {set try 0} {$try < $maxtries} {incr try} {
-        set ref [$first debug digest]
+        set ref [dataset_digest $first]
         set same 1
         foreach c [lrange $clients 1 end] {
-            if {[$c debug digest] ne $ref} {
+            if {[dataset_digest $c] ne $ref} {
                 set same 0
                 break
             }

@@ -619,9 +619,9 @@ start_server {overrides {save {}}} {
         $A config set multi-master no
         assert_equal OK [$A xsetid mms:sidaof 6-0]
         $A config set multi-master yes
-        set digest [$A debug digest]
+        set digest [dataset_digest $A]
         $A debug loadaof
-        assert_equal $digest [$A debug digest]
+        assert_equal $digest [dataset_digest $A]
         assert_equal 1000 [$A xlen mms:aof]
         assert_equal 6-0 [dict get [$A xinfo stream mms:sidaof] last-generated-id]
         $A config set appendonly no

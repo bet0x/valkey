@@ -73,7 +73,7 @@ start_server {overrides {save {}}} {
     }
 
     test {MM full sync merge: a second full sync does not change the merged data} {
-        set digest [$nodeA debug digest]
+        set digest [dataset_digest $nodeA]
         $nodeA replicaof no one
         $nodeB debug change-repl-id
         $nodeA replicaof $nodeB_host $nodeB_port
@@ -82,7 +82,7 @@ start_server {overrides {save {}}} {
         } else {
             fail "nodeA did not sync from nodeB again"
         }
-        assert_equal $digest [$nodeA debug digest]
+        assert_equal $digest [dataset_digest $nodeA]
         $nodeA replicaof no one
     }
 
@@ -103,7 +103,7 @@ start_server {overrides {save {}}} {
                 fail "nodeA did not sync from nodeB ($count tombstones)"
             }
             assert_equal 0 [$nodeA dbsize]
-            assert_equal [$nodeB debug digest] [$nodeA debug digest]
+            assert_equal [dataset_digest $nodeB] [dataset_digest $nodeA]
         }
         $nodeA replicaof no one
     }
@@ -187,7 +187,7 @@ start_server {overrides {save {}}} {
             fail "the plain replica did not get the merged data"
         }
         assert_equal {va} [$plain get mm:merge:own:a]
-        assert_equal [$nodeA debug digest] [$plain debug digest]
+        assert_equal [dataset_digest $nodeA] [dataset_digest $plain]
         verify_log_message -2 "*MM merge: * changes. New replication ID*" 0
     }
 
@@ -434,7 +434,7 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         $B config set loading-process-events-interval-bytes 2097152
         $B config rewrite
         wait_for_condition 100 100 {
-            [status $B master_link_status] eq {up} && [$A debug digest] eq [$B debug digest]
+            [status $B master_link_status] eq {up} && [dataset_digest $A] eq [dataset_digest $B]
         } else {
             fail "the nodes differ after the restart"
         }

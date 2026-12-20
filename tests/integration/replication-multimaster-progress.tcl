@@ -862,7 +862,7 @@ start_server {overrides {save {} repl-diskless-sync-delay 0}} {
         }
         assert_equal $fullA [status $A sync_full]
         assert_equal $fullR [status $R sync_full]
-        assert_equal [$A debug digest] [$R2 debug digest]
+        assert_equal [dataset_digest $A] [dataset_digest $R2]
         assert_equal {up} [status $R master_link_status]
         assert_equal {up} [status $R2 master_link_status]
         foreach n [list $A $B] {$n config set mvcc-tombstone-max-age 86400}

@@ -210,7 +210,7 @@ start_server [list tags {"repl external:skip"} overrides $mmrb_overrides] {
                 $b rpush mmrb:l b$i
             }
             wait_for_condition 100 100 {
-                [$a debug digest] eq [$b debug digest] && [s mm_pending_frames] == 0
+                [dataset_digest $a] eq [dataset_digest $b] && [s mm_pending_frames] == 0
             } else {
                 fail "the nodes did not converge"
             }

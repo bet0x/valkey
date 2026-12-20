@@ -85,7 +85,7 @@ start_server {overrides {save {}}} {
         mm_wait_keys $nodes ls:c:* 50
         assert_morethan_equal [status $nodeB rreplay_relay_tree_skipped] [expr {$skipped + 100}]
         wait_for_condition 50 100 {
-            [$nodeA debug digest] eq [$nodeB debug digest] && [$nodeB debug digest] eq [$nodeC debug digest]
+            [dataset_digest $nodeA] eq [dataset_digest $nodeB] && [dataset_digest $nodeB] eq [dataset_digest $nodeC]
         } else {
             fail "the datasets are not the same"
         }

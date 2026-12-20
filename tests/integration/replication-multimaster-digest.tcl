@@ -14,6 +14,48 @@ proc mm_digests_match {a b ida idb} {
           [mm_digest_state $a $idb] eq {match} && [mm_digest_state $b $ida] eq {match}}
 }
 
+# DEBUG DIGEST has only a mark for a key with a TTL, so the tests compare the datasets with dataset_digest
+# (tests/support/util.tcl), which also has the key TTLs and the hash field TTLs of all databases.
+start_server {tags {"repl external:skip"} overrides {save {}}} {
+start_server {overrides {save {}}} {
+    test {MM digest: dataset_digest sees another key TTL or hash field TTL that DEBUG DIGEST does not see} {
+        set A [srv -1 client]
+        set B [srv 0 client]
+        set at [expr {[clock milliseconds] + 3600000}]
+        foreach n [list $A $B] {
+            $n select 9
+            $n set dd:k v PXAT $at
+            $n hset dd:h f1 a f2 b
+            $n hpexpireat dd:h $at FIELDS 1 f1
+            $n select 10
+            $n set dd:k2 v PXAT $at
+            $n select 9
+        }
+        assert_equal [dataset_digest $A] [dataset_digest $B]
+        assert_equal 9 [lindex [regexp -inline {db=(\d+)} [$A client info]] 1]
+        wait_for_digest_match [list $A $B] 1
+        $B pexpireat dd:k [expr {$at + 1000}]
+        assert_equal [$A debug digest] [$B debug digest]
+        assert_not_equal [dataset_digest $A] [dataset_digest $B]
+        $B pexpireat dd:k $at
+        $B hpexpireat dd:h [expr {$at + 1000}] FIELDS 1 f1
+        assert_equal [$A debug digest] [$B debug digest]
+        assert_not_equal [dataset_digest $A] [dataset_digest $B]
+        $B hpexpireat dd:h $at FIELDS 1 f1
+        $B select 10
+        $B pexpireat dd:k2 [expr {$at + 1000}]
+        $B select 9
+        assert_equal [$A debug digest] [$B debug digest]
+        assert_not_equal [dataset_digest $A] [dataset_digest $B]
+        assert_error {*the datasets did not converge*} {wait_for_digest_match [list $A $B] 2 10}
+        $B select 10
+        $B pexpireat dd:k2 $at
+        $B select 9
+        assert_equal [dataset_digest $A] [dataset_digest $B]
+    }
+}
+}
+
 start_server {tags {"repl external:skip"} overrides {save {}}} {
 start_server {overrides {save {}}} {
 start_server {overrides {save {}}} {
@@ -615,17 +657,17 @@ start_server {overrides {save {}}} {
 # shows no mm_digest.
 proc mm_plain_digests_equal {nodes} {
     set d [status [lindex $nodes 0] mm_digest]
-    set h [[lindex $nodes 0] debug digest]
+    set h [dataset_digest [lindex $nodes 0]]
     if {$d eq {}} {return 0}
     foreach n [lrange $nodes 1 end] {
-        if {[status $n mm_digest] ne $d || [$n debug digest] ne $h} {return 0}
+        if {[status $n mm_digest] ne $d || [dataset_digest $n] ne $h} {return 0}
     }
     return 1
 }
 
 proc mm_plain_digests {nodes} {
     set out {}
-    foreach n $nodes {lappend out "[status $n mm_digest]/[$n debug digest]"}
+    foreach n $nodes {lappend out "[status $n mm_digest]/[dataset_digest $n]"}
     return $out
 }
 

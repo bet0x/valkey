@@ -1557,11 +1557,11 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         assert_equal [list 2 $at] [list [r get o:tw:aofx] [r pexpiretime o:tw:aofx]]
         assert_equal [list 2 $far] [list [r get o:tw:aofy] [r pexpiretime o:tw:aofy]]
         wait_for_digest_match [list [srv 0 client] $B]
-        set digest [r debug digest]
+        set digest [dataset_digest r]
         set states [lmap k {o:tw:aof o:tw:aofx o:tw:aofy} {mmo_state r $k}]
         r debug loadaof
         r select 9
-        assert_equal $digest [r debug digest]
+        assert_equal $digest [dataset_digest r]
         assert_equal $states [lmap k {o:tw:aof o:tw:aofx o:tw:aofy} {mmo_state r $k}]
         assert_equal OK [r debug mm-digest-check]
     }

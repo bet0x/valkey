@@ -166,7 +166,7 @@ start_server {overrides {save {}}} {
         } else {
             fail "the plain replica did not get the evictions: A=[$nodeA dbsize] plain=[$plain dbsize]"
         }
-        assert_equal [$nodeA debug digest] [$plain debug digest]
+        assert_equal [dataset_digest $nodeA] [dataset_digest $plain]
         after 500
         assert_equal 301 [$nodeB dbsize]
         $nodeA config set maxmemory-policy noeviction
