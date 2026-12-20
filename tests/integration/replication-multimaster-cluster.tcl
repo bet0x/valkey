@@ -2326,6 +2326,86 @@ mm_start_two_clusters 2 0 2 0 {tags {"repl external:skip cluster"}} {
     }
 }
 
+# Cluster A: R0 and R1, cluster B: R2 and R3, same layout. A slot migration A0 -> A1 makes the new link A1-B0, and B0
+# merges from A1, whose GC floor is above the next writes of A0 (GC paused on A0 and B0). A1 does not own the other
+# slots of A0, so the merge must not raise the GC floor of B0 for them. B0 then loses frames of A0 (queue overflow while
+# B0 is down) and merges from A0 after its restart: the increments of A0 must stay on both nodes.
+mm_start_two_clusters 2 0 2 0 {tags {"repl external:skip cluster"}} {
+    foreach i {0 1 2 3} { R $i CONFIG SET multi-master-peers-map-interval 1 }
+
+    test "MM cluster: the first contact merge of a new link raises the GC floor only for the keys of the peer node, and a later merge keeps the partial writes of the other slots" {
+        set ca [valkey_cluster 127.0.0.1:[srv 0 port]]
+        wait_for_condition 200 100 {
+            [mm_cluster_merges_done 0 2] && [mm_cluster_merges_done 2 2]
+        } else {
+            fail "the first contact merges did not complete"
+        }
+        R 0 DEBUG MM-GC-PAUSE 1
+        R 2 DEBUG MM-GC-PAUSE 1
+        lassign [mm_tag_on 0] tag slot
+        lassign [mm_tag_on 0 [list $slot]] ktag kslot
+        assert_equal [srv -2 port] [mm_slot_owner_port 2 $kslot]
+        $ca set "{$tag}:x" 1
+        $ca incr "{$tag}:c"
+        $ca set "{$ktag}:c" 0
+        wait_for_condition 100 50 {
+            [R 2 GET "{$ktag}:c"] eq 0 && [R 2 GET "{$tag}:c"] eq 1
+        } else {
+            fail "the keys did not reach B0"
+        }
+        set floor [expr {[getInfoProperty [R 1 INFO replication multimaster] mvcc_clock] + 120000000}]
+        assert_equal OK [R 1 DEBUG MM-OPS-GC $floor]
+        set merges [s -2 mm_cluster_merges]
+        R 0 CLUSTER MIGRATESLOTS SLOTSRANGE $slot $slot NODE [R 1 CLUSTER MYID]
+        wait_for_condition 200 50 {
+            [R 0 CLUSTER COUNTKEYSINSLOT $slot] == 0 && [R 1 CLUSTER COUNTKEYSINSLOT $slot] == 2
+        } else {
+            fail "the slot did not move: [R 1 CLUSTER GETSLOTMIGRATIONS]"
+        }
+        wait_for_condition 200 100 {
+            [s -2 mm_cluster_merges] > $merges && [mm_cluster_merges_done 0 2] && [mm_cluster_merges_done 2 2]
+        } else {
+            fail "the first contact merge of B0 from A1 did not complete: [R 2 INFO replication multimaster]"
+        }
+        R 2 CONFIG REWRITE
+        R 2 SAVE
+        exec kill -9 [srv -2 pid]
+        wait_for_condition 100 100 {
+            [s 0 active_upstream_runtime_links] == 0
+        } else {
+            fail "the link of A0 to the stopped node is still up"
+        }
+        R 0 CONFIG SET rreplay-pending-max-entries 10
+        for {set i 0} {$i < 30} {incr i} {
+            R 0 INCR "{$ktag}:c"
+        }
+        assert_match "*replay_fullsync_required=1*" [R 0 INFO replication multimaster]
+        restart_server -2 true false
+        wait_for_condition 1000 50 {
+            [mm_cluster_consistent 2 2]
+        } else {
+            fail "cluster B is not ok after the restart"
+        }
+        wait_for_condition 300 100 {
+            [mm_cluster_merges_done 0 2] && [mm_cluster_merges_done 2 2] && [s 0 mm_restart_repair] == 0 &&
+            [s -2 mm_restart_repair] == 0 && [s -2 mm_cluster_merges] >= 1 &&
+            ![string match "*repair_pending=1*" [R 0 INFO replication multimaster]]
+        } else {
+            fail "B0 did not merge from A0 after its restart: [R 2 INFO replication multimaster]"
+        }
+        wait_for_condition 50 100 {
+            [R 0 GET "{$ktag}:c"] eq 30 && [R 2 GET "{$ktag}:c"] eq 30
+        } else {
+            fail "the increments of A0 are lost: A0 [R 0 GET "{$ktag}:c"] B0 [R 2 GET "{$ktag}:c"]"
+        }
+        assert_equal 1 [R 1 GET "{$tag}:c"]
+        assert_equal 1 [R 2 GET "{$tag}:c"]
+        assert_equal 1 [R 2 GET "{$tag}:x"]
+        R 0 CONFIG SET rreplay-pending-max-entries 0
+        $ca close
+    }
+}
+
 # Three clusters: A (R0, replica R1), B (R2 and R3) and C (R4, replica R5). C0 is a third origin for the link A0-B0.
 mm_start_clusters {{1 1} {2 0} {1 1}} {tags {"repl external:skip cluster"}} {
     foreach i {0 2 3 4} {
