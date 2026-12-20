@@ -3389,6 +3389,26 @@ proc mmo_apply_bulk {key frames} {
     $c close
 }
 
+# Send the frames {key frame} on a new peer link in one write, so the server reads them in one input batch.
+proc mmo_apply_one_batch {kfs} {
+    set c [valkey_deferring_client 0]
+    $c select 9
+    $c read
+    $c replconf capa rreplay-peer
+    $c read
+    set buf {}
+    foreach kf $kfs {
+        set fr [mmo_frame [lindex $kf 0] [lindex $kf 1]]
+        append buf [formatCommand rreplay [lindex $fr 0] 9 [incr ::mmo_rid] [lindex $fr 1] {*}[lrange $fr 2 end]]
+    }
+    assert_lessthan [string length $buf] 16000
+    fconfigure [$c channel] -buffering full -buffersize 65536
+    $c write $buf
+    $c flush
+    foreach kf $kfs {$c read}
+    $c close
+}
+
 proc mmo_counter_frames {t n} {
     set frames [list "$t SET KEY 0"]
     for {set i 1} {$i <= $n} {incr i} {lappend frames "[expr {$t + $i}] OP INCRBY 1"}
@@ -4189,6 +4209,65 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         assert_equal [$M get o:fw-seq] [$M get o:fw]
         assert_equal OK [$M debug mm-ops-check]
         wait_for_condition 100 100 {[$R get o:fw] eq [$M get o:fw-seq]} else {fail "the replica differs"}
+    }
+
+    test {MM ops: the late full writes and late partial writes of a key in one input batch apply with one rewind of the key} {
+        set t [expr {[clock microseconds] + 5000000}]
+        set far [expr {$t / 1000 + 3600000}]
+        set frames [list "$t SET KEY [string repeat a 16]"]
+        for {set i 1} {$i <= 200} {incr i} {lappend frames "[expr {$t + 10 * $i}] OP APPEND x"}
+        set late {}
+        for {set i 20} {$i >= 1} {incr i -1} {
+            lappend late "[expr {$t + 10 * $i + 3}] SET KEY v$i[expr {$i == 20 ? " PXAT $far" : ""}]"
+            lappend late "[expr {$t + 10 * $i + 5}] OP SETRANGE 0 z$i"
+        }
+        mmo_apply_bulk o:fb-seq [lsort -integer -index 0 [concat $frames $late]]
+        mmo_apply_bulk o:fb $frames
+        set rw [s mm_ops_rewinds]
+        mmo_apply_one_batch [lmap f $late {list o:fb $f}]
+        wait_for_condition 100 50 {[s mm_ops_pending_keys] == 0} else {fail "pending keys remain"}
+        assert_equal 1 [expr {[s mm_ops_rewinds] - $rw}]
+        assert_equal [list string z20[string repeat x 180] $far] [mmo_value $M o:fb-seq]
+        assert_equal [mmo_value $M o:fb-seq] [mmo_value $M o:fb]
+        assert_equal OK [$M debug mm-ops-check]
+        wait_for_condition 100 100 {[mmo_value $R o:fb] eq [mmo_value $M o:fb-seq]} else {fail "the replica differs"}
+        $M debug loadaof
+        $M select 9
+        assert_equal [mmo_value $M o:fb-seq] [mmo_value $M o:fb]
+    }
+
+    test {MM ops: the late full writes, TTL writes, deletes and partial writes of two keys in one input batch apply with one rewind of each key} {
+        set t [expr {[clock microseconds] + 5000000}]
+        set far [expr {$t / 1000 + 3600000}]
+        set kfs {}
+        foreach k {0 1} {
+            set frames [list "$t SET KEY [string repeat a 16]"]
+            for {set i 1} {$i <= 200} {incr i} {lappend frames "[expr {$t + 10 * $i}] OP APPEND x"}
+            set late {}
+            for {set i 10} {$i >= 1} {incr i -1} {
+                lappend late [expr {$k == 1 && $i == 5 ? "[expr {$t + 10 * $i + 3}] DEL KEY" : "[expr {$t + 10 * $i + 3}] SET KEY v$i"}]
+                lappend late "[expr {$t + 10 * $i + 5}] OP SETRANGE 0 z$i"
+            }
+            if {$k == 0} {lappend late "[expr {$t + 107}] PEXPIREAT KEY $far"}
+            mmo_apply_bulk o:fc$k-seq [lsort -integer -index 0 [concat $frames $late]]
+            mmo_apply_bulk o:fc$k $frames
+            set late$k $late
+        }
+        foreach a $late0 b $late1 {
+            if {$a ne {}} {lappend kfs [list o:fc0 $a]}
+            if {$b ne {}} {lappend kfs [list o:fc1 $b]}
+        }
+        set rw [s mm_ops_rewinds]
+        mmo_apply_one_batch $kfs
+        wait_for_condition 100 50 {[s mm_ops_pending_keys] == 0} else {fail "pending keys remain"}
+        assert_equal 2 [expr {[s mm_ops_rewinds] - $rw}]
+        assert_equal [list string z10[string repeat x 190] $far] [mmo_value $M o:fc0-seq]
+        assert_equal [list string z10[string repeat x 190] -1] [mmo_value $M o:fc1-seq]
+        foreach k {0 1} {assert_equal [mmo_value $M o:fc$k-seq] [mmo_value $M o:fc$k]}
+        assert_equal OK [$M debug mm-ops-check]
+        foreach k {0 1} {
+            wait_for_condition 100 100 {[mmo_value $R o:fc$k] eq [mmo_value $M o:fc$k-seq]} else {fail "the replica differs for o:fc$k"}
+        }
     }
 
     test {MM ops: string frames in a pipeline out of clock order give the value and the log of the clock order, also on a replica and after an AOF load} {

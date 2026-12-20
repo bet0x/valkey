@@ -20353,6 +20353,29 @@ static int rreplayApplyPayload(client *c, struct serverCommand *payload_cmd, rob
     return ret;
 }
 
+/* A payload of a single frame in an input batch with a clock: a write of one key with a log of string writes that has
+ * pending frames or newer entries waits in the pending entries of the key (mmOpsQueueWrite()), and applies at its clock
+ * in the one rewind of the key for the batch (replicationMMApplyPendingWrite()). Return 1 if it waits: the frame goes
+ * on as an applied frame, as a pending MMOP. The payloads with rules of their own (MMOP, MMFOLD, MMEXPIRED, SMOVE,
+ * functions, flushes, stream group commands) do not wait. */
+static int rreplayQueuePayload(client *c, struct serverCommand *cmd, robj **argv, int argc, long long dbid, uint64_t mvcc_ts, const char *tie_break) {
+    if (mvcc_ts == 0 || dbid < 0 || mmOpsIsOp(cmd) || cmd->proc == mmfoldCommand || cmd->proc == mmexpiredCommand ||
+        cmd->proc == smoveCommand || mmFuncIsPayload(cmd) || mvccIsFlushCommand(cmd) || streamIsGroupCommand(argv, argc))
+        return 0;
+    if (!mmOpsQueueWrite(cmd, argv, argc, (int)dbid, mvcc_ts, tie_break)) return 0;
+    if (c && mmOwnerActive()) mmOwnerNotePeerWrite(cmd, argv, argc);
+    return 1;
+}
+
+/* Apply a payload that waited in the pending entries of its key (mmOpsQueueWrite()), at its clock in the rewind of the
+ * key (mm_ops.c, mmoKeyFlush()), with the rules of a payload of a frame. Return 0 if the payload is not valid. */
+int replicationMMApplyPendingWrite(robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break) {
+    struct serverCommand *cmd = lookupCommand(argv, argc);
+    int r = cmd ? rreplayApplyPayload(NULL, cmd, argv, argc, dbid, ts, tie_break) : RREPLAY_APPLY_ERR;
+    if (r == RREPLAY_APPLY_ERR) serverLog(LL_WARNING, "A pending replayed write is not valid: %s", (char *)objectGetVal(argv[0]));
+    return r != RREPLAY_APPLY_ERR;
+}
+
 /* An XADD or MVCCXADD of a peer with entries that are all older than their element clocks (a newer XDEL, or a newer
  * XADD of the same ID, came first), but newer than the reset clock of the key. In clock order this write made the
  * stream and moved its last ID up to its ID, before the newer write. Thus, with the multi-master rules, add it to the
@@ -20945,7 +20968,9 @@ void rreplayCommand(client *c) {
 
     char replay_tie_break[CONFIG_RUN_ID_SIZE + 32];
     snprintf(replay_tie_break, sizeof(replay_tie_break), "%s:%llu", (char *)origin_uuid, replay_id);
-    int result = rreplayApplyPayload(c, payload_cmd, payload_argv, payload_argc, dbid, mvcc_ts, replay_tie_break);
+    int result = rreplayQueuePayload(c, payload_cmd, payload_argv, payload_argc, dbid, mvcc_ts, replay_tie_break)
+                     ? RREPLAY_APPLY_RELAY
+                     : rreplayApplyPayload(c, payload_cmd, payload_argv, payload_argc, dbid, mvcc_ts, replay_tie_break);
     if (server.mm_content_tracking) mmEpochWriteTouched(payload_cmd, payload_argv, payload_argc, dbid, mvcc_ts);
     if (result == RREPLAY_APPLY_ERR) {
         freeClientAsync(c);
