@@ -511,7 +511,8 @@ void mmEpochInvalidate(void) {
  * write that names the key (mmEpochWriteTouched(): an applied frame, or a local write when it is propagated), not the
  * time of the change: a write in a transaction has the clock of the transaction, and the list term of a frame changes
  * at the end of the execution unit. A change of a key that no write of the execution unit names gets the highest clock
- * of its writes, and without a write the current clock. */
+ * of its writes, and without a write the current clock. A change after the clock of a write of the key keeps that
+ * clock: a node that applies frames late (two writes of a key in one unit) must not see them after the boundary. */
 static void mmeRoute(sds mk, uint64_t h, long long when) {
     uint64_t cause = mmeNow();
     mmeObserve(cause);
@@ -534,7 +535,7 @@ static void mmeRoute(sds mk, uint64_t h, long long when) {
         pe->stamped = 0;
         dictAdd(mme.pending, sdsdup(mk), pe);
     }
-    if (cause > pe->cause) pe->cause = cause;
+    if (!pe->stamped && cause > pe->cause) pe->cause = cause;
     pe->delta ^= h;
     mmeToggle(mmeDbOf(mk, sdslen(mk)), pe->clock, pe->when, h);
 }
