@@ -34,6 +34,33 @@ proc mm_epoch_load {nodes seconds} {
     }
 }
 
+# Writes of all nodes for the given seconds, with a flush of db 9 at the start and then about each second (at a random
+# time of the second), on each node in turn. With all, each fourth flush is a FLUSHALL. Writes to db 11 keep keys that
+# only a FLUSHALL removes.
+proc mm_epoch_flush_load {nodes seconds all} {
+    global mm_epoch_flush_round
+    if {![info exists mm_epoch_flush_round]} { set mm_epoch_flush_round 0 }
+    set end [expr {[clock milliseconds] + $seconds * 1000}]
+    set next [clock milliseconds]
+    while {[clock milliseconds] < $end} {
+        if {[clock milliseconds] >= $next} {
+            set i $mm_epoch_flush_round
+            set r [lindex $nodes [expr {$i % [llength $nodes]}]]
+            if {$all && $i % 4 == 3} { $r flushall } else { $r flushdb }
+            incr mm_epoch_flush_round
+            set next [expr {$next + 700 + int(rand() * 600)}]
+        }
+        mm_epoch_writes $nodes 20
+        set r [lindex $nodes [expr {int(rand() * [llength $nodes])}]]
+        set k [expr {int(rand() * 200)}]
+        $r select 11
+        $r set ep:keep:$k $k
+        $r hset ep:keep:h:[expr {$k % 10}] f[expr {$k % 7}] $k
+        $r select 9
+        after 10
+    }
+}
+
 proc mm_epoch_all_status {nodes status} {
     foreach r $nodes {
         if {[status $r mm_status] ne $status} { return 0 }
@@ -382,6 +409,67 @@ start_server [list overrides $mm_epoch_overrides] {
             [mm_epoch_upstream_field $nodeA $bport mm_epoch_unsupported] == 0
         } else {
             fail "the new link did not reset mm_epoch_unsupported"
+        }
+    }
+
+    test {MM epoch: under writes and a flush each second on all nodes the epochs close, and a divergence is confirmed} {
+        # A flush is an event of the cut: the open epochs stay valid, and the node does not compute the terms again. The
+        # flushes of the second part go to db 9; the divergence is in db 10, which they do not remove. The test is the last
+        # one of the mesh: after a flush a peer does not merge keys without a key clock into db 9 (they are older than the
+        # flush). The mesh first compares epochs again after the new link of the test before.
+        set compared {}
+        foreach r $nodes { lappend compared [status $r mm_epoch_compared] }
+        wait_for_condition 200 100 {
+            [mm_epoch_writes $nodes 5] && [mm_epoch_all_status $nodes ok] &&
+            [status $nodeA mm_epoch_compared] > [lindex $compared 0] + 2 &&
+            [status $nodeB mm_epoch_compared] > [lindex $compared 1] + 2 &&
+            [status $nodeC mm_epoch_compared] > [lindex $compared 2] + 2
+        } else {
+            fail "the nodes do not compare epochs before the flush test"
+        }
+        set rebuilds {}
+        set compared {}
+        set flushes {}
+        set mismatches {}
+        foreach r $nodes {
+            lappend rebuilds [status $r mm_epoch_rebuilds]
+            lappend compared [status $r mm_epoch_compared]
+            lappend flushes [status $r mm_epoch_flushes]
+            lappend mismatches [status $r mm_epoch_mismatches]
+        }
+        mm_epoch_flush_load $nodes 8 1
+        mm_epoch_load $nodes 1
+        after 2000
+        foreach r $nodes b $rebuilds c $compared f $flushes m $mismatches {
+            assert_equal $b [status $r mm_epoch_rebuilds]
+            assert_morethan [status $r mm_epoch_flushes] [expr {$f + 6}]
+            assert_morethan [status $r mm_epoch_compared] [expr {$c + 10}]
+            assert_equal $m [status $r mm_epoch_mismatches]
+            assert_equal ok [status $r mm_status]
+            assert_equal OK [$r debug mm-digest-check]
+        }
+        $nodeB select 10
+        $nodeB debug populate 50 ep:fdiv
+        $nodeB select 9
+        set start [clock milliseconds]
+        while {[clock milliseconds] - $start < 20000} {
+            mm_epoch_flush_load $nodes 1 0
+            if {[llength [mm_epoch_diverged_origins $nodeB]] == 2 && [llength [mm_epoch_diverged_origins $nodeA]] == 1 &&
+                [llength [mm_epoch_diverged_origins $nodeC]] == 1} break
+        }
+        if {[llength [mm_epoch_diverged_origins $nodeB]] != 2} {
+            fail "the epoch check did not confirm the divergence under writes and flushes: A=[mm_epoch_diverged_origins $nodeA] B=[mm_epoch_diverged_origins $nodeB] C=[mm_epoch_diverged_origins $nodeC]"
+        }
+        assert_lessthan [expr {[clock milliseconds] - $start}] 15000
+        assert_equal diverged [status $nodeB mm_status]
+        assert_equal $b [status $nodeC mm_epoch_rebuilds]
+        $nodeB select 10
+        $nodeB flushdb
+        $nodeB select 9
+        wait_for_condition 200 100 {
+            [mm_epoch_writes $nodes 10] && [mm_epoch_all_status $nodes ok]
+        } else {
+            fail "the divergence did not end after the flush of db 10"
         }
     }
 

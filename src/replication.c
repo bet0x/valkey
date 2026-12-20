@@ -6176,7 +6176,7 @@ static void mvccApplyFlush(int dbid, uint64_t ts, int delete_keys, const unsigne
     int first = dbid < 0 ? 0 : dbid;
     int last = dbid < 0 ? server.dbnum - 1 : dbid;
     unsigned long deleted = 0;
-    mmEpochInvalidate();
+    mmEpochFlushApply(dbid, ts, delete_keys);
 
     for (int d = first; d <= last && d < server.dbnum; d++) {
         if (slots) {
@@ -6218,7 +6218,10 @@ static void mvccApplyFlush(int dbid, uint64_t ts, int delete_keys, const unsigne
         listRelease(victims);
         mvccFlushKeyElems(d, ts, survivors, slots);
         listRewind(survivors, &li);
-        while ((ln = listNext(&li)) != NULL) decrRefCount(listNodeValue(ln));
+        while ((ln = listNext(&li)) != NULL) {
+            mmEpochFlushSurvivor(d, listNodeValue(ln));
+            decrRefCount(listNodeValue(ln));
+        }
         listRelease(survivors);
     }
     if (!delete_keys) mvccFlushKeyElems(dbid, ts, NULL, slots);
@@ -6238,7 +6241,9 @@ static void mvccApplyFlush(int dbid, uint64_t ts, int delete_keys, const unsigne
                 int slot = mvccComposedKeySlot(mvcc_key);
                 if (!(slots[slot / 8] & (1 << (slot % 8)))) continue;
             }
-            mvccDigestToggle(mvcc_key, mvccDigestEntry(mvcc_key));
+            uint64_t h = mvccDigestEntry(mvcc_key);
+            mmEpochKeyClockChange(mvcc_key, sdslen(mvcc_key), h, 0);
+            mvccDigestToggle(mvcc_key, h);
             if (server.mvcc_key_tie_break) dictDelete(server.mvcc_key_tie_break, mvcc_key);
             dictDelete(server.mvcc_key_clock, mvcc_key);
         }
@@ -6246,6 +6251,7 @@ static void mvccApplyFlush(int dbid, uint64_t ts, int delete_keys, const unsigne
     }
     mmListFlushed(dbid, slots, ts);
     mmOpsFlushed(dbid, slots);
+    mmEpochFlushEnd();
     if (ts > server.mvcc_clock) server.mvcc_clock = ts;
     if (deleted) serverLog(LL_NOTICE, "MM flush: removed %lu keys that are not newer than the flush", deleted);
 }
@@ -8522,6 +8528,12 @@ static int mvccComposedKeyExists(sds mvcc_key) {
 static int mvccKeyClockMadeOver(sds mvcc_key) {
     dictEntry *de = server.mvcc_key_tie_break ? dictFind(server.mvcc_key_tie_break, mvcc_key) : NULL;
     return de && mvccTieBreakMadeOver(dictGetVal(de));
+}
+
+/* Return 1 if the key clock of the key mk has the mark of a tombstone that a partial write passed: each node keeps it
+ * for its own time (mm_epoch.c places the key as a key without a key clock). */
+int replicationMMKeyClockMadeOver(sds mk) {
+    return mvccKeyClockMadeOver(mk);
 }
 
 static void mvccGcKeyClockScan(void *privdata, void *entry) {

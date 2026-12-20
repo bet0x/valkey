@@ -14,13 +14,21 @@
  *   that second did not change its key clock): a frame of that second can come late, after a newer write of the key
  * - the key clock of a key with a TTL and of a deleted key: each node expires keys and removes tombstones at its own time
  * The term of a key is the XOR of its key clock hash, its list term and its content term (the parts of the MM digest).
+ * A key clock with the mark of a tombstone that a partial write passed (a counter made again after a flush) has no
+ * hash in the MM digest, and each node removes it at its own time: the key is in the window of a key without a key
+ * clock (the old part).
  *
- * The node keeps the sum of the terms of all keys (the total), and for each second of the clock after the line of the
- * oldest tracked epoch the sum of the keys with a key clock in that second (a window). The sum of the old keys of an
- * epoch is the total without the windows from one second before its boundary. A write at or after the boundary to a key
+ * The node keeps for each database the sum of the terms of its keys (the total), and for each second of the clock after
+ * the line of the oldest tracked epoch the sum of the keys with a key clock in that second (a window). The sum of the
+ * old keys of an epoch is the total without the windows from one second before its boundary. A write at or after the boundary to a key
  * with an old key clock changes the key after the cut: the epoch keeps the term of the key from before the write
  * (frozen). A write of the last second before the boundary that comes after that write excludes the key, as on a node
  * that got the writes in order. An older write that comes after it makes the epoch not valid.
+ *
+ * A flush (FLUSHDB, FLUSHALL) is an event of the cut with its clock F: it removes the totals and the windows of its
+ * databases in one step. An epoch with its boundary after F has the flush in its cut. An epoch with its boundary at or
+ * before F keeps the sum of the old keys of the flushed databases from before the flush (flushed): the state of its
+ * cut. A write older than the boundary that comes after such a flush makes the epoch not valid.
  *
  * Each change of the term of a key comes here with the key. The changes of one execution unit are kept for each key
  * (pending) up to mmEpochSettle(): then the content of each key is final, and a key that moved to another window moves
@@ -37,6 +45,7 @@
 
 typedef struct mmeWindow {
     long long w;
+    int db;
     uint64_t x;
 } mmeWindow;
 
@@ -61,6 +70,10 @@ typedef struct mmeKey {
 typedef struct mmeEpoch {
     long long j;
     int valid;
+    int flush_cut;
+    int has_pend;
+    uint64_t flushed;
+    uint64_t pend;
     dict *keys;
 } mmeEpoch;
 
@@ -76,11 +89,15 @@ static struct {
     int rebuilding;
     int paused;
     int checking;
-    uint64_t total;
-    uint64_t rebuild_x;
+    int flush_wait;
+    int flush_db;
+    int flushing;
+    list *survivors;
+    uint64_t *tot;
+    uint64_t *chk_tot;
+    int ndbs;
     mmeWindows win;
     mmeWindows chk;
-    uint64_t chk_total;
     long long line;
     dict *pending;
     uint64_t unit_ts;
@@ -96,7 +113,10 @@ static struct {
     unsigned long long skipped;
     unsigned long long rebuilds;
     unsigned long long walks;
+    unsigned long long flushes;
 } mme;
+
+static uint64_t mmeDigestPart(mmeEpoch *e, int dbnum);
 
 static int mmeActive(void) {
     return server.active_replica && server.multi_master && !server.cluster_enabled && server.mm_content_tracking;
@@ -128,26 +148,26 @@ static uint64_t mmeBoundary(const mmeEpoch *e) {
 
 /* ---------------------------------------------------------------------------------------------------------------- */
 
-static uint64_t *mmeWindowSlot(mmeWindows *ws, long long w, int create) {
+static uint64_t *mmeWindowSlot(mmeWindows *ws, long long w, int db, int create) {
     for (int i = 0; i < ws->n; i++)
-        if (ws->win[i].w == w) return &ws->win[i].x;
+        if (ws->win[i].w == w && ws->win[i].db == db) return &ws->win[i].x;
     if (!create) return NULL;
     if (ws->n == ws->cap) {
         ws->cap = ws->cap ? ws->cap * 2 : 16;
         ws->win = zrealloc(ws->win, sizeof(*ws->win) * ws->cap);
     }
-    ws->win[ws->n] = (mmeWindow){w, 0};
+    ws->win[ws->n] = (mmeWindow){w, db, 0};
     return &ws->win[ws->n++].x;
 }
 
-static uint64_t mmeWindowGet(mmeWindows *ws, long long w) {
-    uint64_t *x = mmeWindowSlot(ws, w, 0);
+static uint64_t mmeWindowGet(mmeWindows *ws, long long w, int db) {
+    uint64_t *x = mmeWindowSlot(ws, w, db, 0);
     return x ? *x : 0;
 }
 
-static void mmeWindowToggle(long long w, uint64_t h) {
+static void mmeWindowToggle(int db, long long w, uint64_t h) {
     if (h == 0 || w < mme.line) return;
-    *mmeWindowSlot(&mme.win, w, 1) ^= h;
+    *mmeWindowSlot(&mme.win, w, db, 1) ^= h;
 }
 
 /* The windows below the line have no key of a tracked epoch: their keys are only in the total. */
@@ -157,6 +177,44 @@ static void mmeSetLine(long long line) {
     int n = 0;
     for (int i = 0; i < mme.win.n; i++)
         if (mme.win.win[i].w >= line && mme.win.win[i].x) mme.win.win[n++] = mme.win.win[i];
+    mme.win.n = n;
+}
+
+/* The totals of the databases (and of the check), allocated at the first use. */
+static void mmeEnsureTotals(void) {
+    if (mme.tot && mme.ndbs == server.dbnum) return;
+    zfree(mme.tot);
+    zfree(mme.chk_tot);
+    mme.ndbs = server.dbnum;
+    mme.tot = zcalloc(sizeof(uint64_t) * mme.ndbs);
+    mme.chk_tot = zcalloc(sizeof(uint64_t) * mme.ndbs);
+}
+
+/* The database of the composed key mk, or -1. */
+static int mmeDbOf(const char *mk, size_t len) {
+    if (len < sizeof(uint64_t)) return -1;
+    uint64_t dbid_be;
+    memcpy(&dbid_be, mk, sizeof(dbid_be));
+    uint64_t id = ntohu64(dbid_be);
+    return id < (uint64_t)server.dbnum ? (int)id : -1;
+}
+
+/* Change the term of a key of the database db with the key clock clock by h: the total of db and the window. */
+static void mmeToggle(int db, uint64_t clock, uint64_t h) {
+    if (h == 0 || db < 0) return;
+    mmeEnsureTotals();
+    mme.tot[db] ^= h;
+    mmeWindowToggle(db, mmeWin(clock), h);
+}
+
+/* Remove the totals and the windows of the database dbnum (-1: all). */
+static void mmeDropDbs(int dbnum) {
+    mmeEnsureTotals();
+    for (int d = 0; d < mme.ndbs; d++)
+        if (dbnum == -1 || d == dbnum) mme.tot[d] = 0;
+    int n = 0;
+    for (int i = 0; i < mme.win.n; i++)
+        if (dbnum != -1 && mme.win.win[i].db != dbnum) mme.win.win[n++] = mme.win.win[i];
     mme.win.n = n;
 }
 
@@ -176,11 +234,14 @@ static sds mmeComposed(const char *mvcc_key, size_t len) {
     return mme.mk;
 }
 
+/* The key clock of mk that places the key in a window: 0 without a key clock, and 0 for a key clock with the mark of a
+ * tombstone that a partial write passed (each node keeps that tombstone for its own time, so it is not in the cut). */
 static uint64_t mmeClockOf(sds mk) {
     if (server.mvcc_key_clock == NULL) return 0;
     dictEntry *de = dictFind(server.mvcc_key_clock, mk);
     uint64_t *clockp = de ? dictGetVal(de) : NULL;
-    return clockp ? *clockp : 0;
+    if (clockp == NULL || replicationMMKeyClockMadeOver(mk)) return 0;
+    return *clockp;
 }
 
 /* The value of the key of mk, or NULL. The name of the key is then in mme.name. */
@@ -262,9 +323,9 @@ static void mmeObserve(uint64_t clock) {
             continue;
         }
         mmeEpoch *e = &mme.ep[mme.nep++];
+        *e = (mmeEpoch){0};
         e->j = mme.next_j;
         e->valid = mmeRouting();
-        e->keys = NULL;
     }
     mmeUpdateLine();
 }
@@ -293,6 +354,7 @@ static void mmeEpochKeyAdd(mmeEpoch *e, sds mk, int excluded, uint64_t before) {
  * more pending keys than MME_PENDING_MAX in one execution unit. The tracked epochs are not valid. */
 void mmEpochInvalidate(void) {
     mme.dirty = 1;
+    mme.flush_wait = 0;
     if (mme.pending) dictEmpty(mme.pending, NULL);
     mmeInvalidateEpochs();
 }
@@ -326,8 +388,7 @@ static void mmeRoute(sds mk, uint64_t h) {
     }
     if (cause > pe->cause) pe->cause = cause;
     pe->delta ^= h;
-    mme.total ^= h;
-    mmeWindowToggle(mmeWin(pe->clock), h);
+    mmeToggle(mmeDbOf(mk, sdslen(mk)), pe->clock, h);
 }
 
 /* A content term of the key name in the database dbid changed by h (mm_content.c). */
@@ -393,8 +454,9 @@ static void mmeSettleKey(sds mk, mmePending *pe) {
     if (!move && !any) return;
     uint64_t t = mmeKeyTerm(mk);
     if (move) {
-        mmeWindowToggle(wa, t);
-        mmeWindowToggle(wb, t);
+        int db = mmeDbOf(mk, sdslen(mk));
+        mmeWindowToggle(db, wa, t);
+        mmeWindowToggle(db, wb, t);
     }
     for (int i = 0; i < mme.nep; i++)
         if (freeze[i] && mme.ep[i].valid) mmeEpochKeyAdd(&mme.ep[i], mk, 0, t ^ pe->delta);
@@ -422,6 +484,8 @@ void mmEpochSettle(void) {
  * - ts in the last second before the boundary: the key is excluded from the epoch, if its key clock is still older than
  *   that second (the write did not change the key clock) or if the key is frozen (the write came after a newer write)
  * - ts older: a frozen key makes the epoch not valid, the node cannot know the state of the key at the cut
+ * A write older than the boundary of an epoch that has a flush after its boundary (flush_cut) makes the epoch not
+ * valid: the sum of the flushed keys has the state from before the write.
  * Call it for each frame, also if it did not change the data: all nodes exclude the same keys. */
 void mmEpochWriteTouched(struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts) {
     if (!mmeRouting() || cmd == NULL || dbid < 0) return;
@@ -452,6 +516,10 @@ void mmEpochWriteTouched(struct serverCommand *cmd, robj **argv, int argc, int d
         for (int i = 0; i < mme.nep; i++) {
             mmeEpoch *e = &mme.ep[i];
             if (!e->valid || ts >= mmeBoundary(e)) continue;
+            if (e->flush_cut) {
+                mmeEpochInvalid(e);
+                continue;
+            }
             mmeKey *ek = mmeEpochKey(e, mk);
             if (ts + MM_EPOCH_US >= mmeBoundary(e)) {
                 if (ek)
@@ -468,6 +536,155 @@ void mmEpochWriteTouched(struct serverCommand *cmd, robj **argv, int argc, int d
 
 /* ---------------------------------------------------------------------------------------------------------------- */
 
+/* Return 1 if a key of the database dbnum (-1: all) has a pending change without the clock of its write: a local write
+ * that is not propagated yet. */
+static int mmePendingIn(int dbnum) {
+    if (mme.pending == NULL || dictSize(mme.pending) == 0) return 0;
+    int found = 0;
+    dictIterator *di = dictGetIterator(mme.pending);
+    dictEntry *de;
+    while (!found && (de = dictNext(di)) != NULL) {
+        sds mk = dictGetKey(de);
+        mmePending *pe = dictGetVal(de);
+        if (!pe->stamped && (dbnum == -1 || mmeDbOf(mk, sdslen(mk)) == dbnum)) found = 1;
+    }
+    dictReleaseIterator(di);
+    return found;
+}
+
+/* Settle the pending keys of the database dbnum (-1: all) now. */
+static void mmeSettleDbs(int dbnum) {
+    if (mme.pending == NULL || dictSize(mme.pending) == 0) return;
+    dictIterator *di = dictGetSafeIterator(mme.pending);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        sds mk = dictGetKey(de);
+        if (dbnum != -1 && mmeDbOf(mk, sdslen(mk)) != dbnum) continue;
+        mmeSettleKey(mk, dictGetVal(de));
+        dictDelete(mme.pending, mk);
+    }
+    dictReleaseIterator(di);
+}
+
+/* Return 1 if e has a frozen key of the database dbnum (-1: all) that is not excluded. */
+static int mmeHasFrozen(mmeEpoch *e, int dbnum) {
+    if (e->keys == NULL) return 0;
+    int found = 0;
+    dictIterator *di = dictGetIterator(e->keys);
+    dictEntry *de;
+    while (!found && (de = dictNext(di)) != NULL) {
+        sds mk = dictGetKey(de);
+        mmeKey *k = dictGetVal(de);
+        if (!k->excluded && (dbnum == -1 || mmeDbOf(mk, sdslen(mk)) == dbnum)) found = 1;
+    }
+    dictReleaseIterator(di);
+    return found;
+}
+
+/* emptyData() removes all keys of the database dbnum (-1: all) now, before the hooks of db.c can see them. Call it
+ * before the keys go. For a FLUSHDB or FLUSHALL of this node, the clock of the flush is known only when the flush is
+ * propagated (mmEpochFlushApply()): each tracked epoch keeps the sum of the flushed databases in its cut (pend), and the
+ * totals and windows of the databases go now. Without the propagation in the same execution unit (an empty of the data
+ * that is not a flush of the mesh), the next mmEpochCron() makes the epochs not valid. The pending keys of the
+ * databases settle first. With a pending key without the clock of its write, the epochs are not valid. */
+void mmEpochEmptying(int dbnum) {
+    if (!mmeActive()) return;
+    if (!mmeRouting() || mme.flush_wait || mmContentInFrame() || mmePendingIn(dbnum)) {
+        mmEpochInvalidate();
+        return;
+    }
+    mmeObserve(mmeNow());
+    mmeSettleDbs(dbnum);
+    for (int i = 0; i < mme.nep; i++) {
+        mmeEpoch *e = &mme.ep[i];
+        if (!e->valid) continue;
+        e->pend = mmeDigestPart(e, dbnum);
+        e->has_pend = 1;
+    }
+    mmeDropDbs(dbnum);
+    mme.flush_wait = 1;
+    mme.flush_db = dbnum;
+}
+
+/* A flush of the database dbid (-1: all) with the clock ts (mvccApplyFlush()). With delete_keys 0 it follows a flush of
+ * this node (mmEpochEmptying()): an epoch with the boundary at or before ts keeps the sum of its cut from before the
+ * flush, the others have the flush in their cut. With delete_keys 1 it is a flush of a peer: the keys that are not newer
+ * than ts go one by one, and the changes of their terms do not come here; mmEpochFlushEnd() puts the terms of the keys
+ * that stay (mmEpochFlushSurvivor()) back. An epoch with the boundary after ts that has a frozen key of the databases, or
+ * a flush after its boundary, is not valid: the flush came after a newer write. */
+void mmEpochFlushApply(int dbid, uint64_t ts, int delete_keys) {
+    if (!mmeActive()) return;
+    if (!mmeRouting() || mmContentInFrame()) {
+        mmEpochInvalidate();
+        return;
+    }
+    mmeObserve(ts);
+    if (!delete_keys) {
+        if (!mme.flush_wait || mme.flush_db != dbid) {
+            mmEpochInvalidate();
+            return;
+        }
+        mme.flush_wait = 0;
+        for (int i = 0; i < mme.nep; i++) {
+            mmeEpoch *e = &mme.ep[i];
+            if (e->valid && mmeBoundary(e) <= ts) {
+                if (!e->has_pend) mmeEpochInvalid(e);
+                e->flushed ^= e->pend;
+                e->flush_cut = 1;
+            }
+            e->pend = 0;
+            e->has_pend = 0;
+        }
+        mme.flushes++;
+        return;
+    }
+    if (mme.flush_wait) {
+        mmEpochInvalidate();
+        return;
+    }
+    mmeSettleDbs(dbid);
+    for (int i = 0; i < mme.nep; i++) {
+        mmeEpoch *e = &mme.ep[i];
+        if (!e->valid) continue;
+        if (mmeBoundary(e) <= ts) {
+            e->flushed ^= mmeDigestPart(e, dbid);
+            e->flush_cut = 1;
+        } else if (e->flush_cut || mmeHasFrozen(e, dbid)) {
+            mmeEpochInvalid(e);
+        }
+    }
+    mmeDropDbs(dbid);
+    if (mme.survivors == NULL) mme.survivors = listCreate();
+    mme.flushing = 1;
+    mme.paused++;
+    mme.flushes++;
+}
+
+/* A key of the database dbid that a flush of a peer did not remove: it is newer than the flush. */
+void mmEpochFlushSurvivor(int dbid, robj *key) {
+    if (!mme.flushing || !sdsEncodedObject(key)) return;
+    sds name = objectGetVal(key);
+    listAddNodeTail(mme.survivors, sdsdup(mmeCompose(dbid, name, sdslen(name))));
+}
+
+/* The end of a flush of a peer: the terms of the keys that stay go back to the totals and the windows. */
+void mmEpochFlushEnd(void) {
+    if (!mme.flushing) return;
+    mme.flushing = 0;
+    mme.paused--;
+    listIter li;
+    listNode *ln;
+    listRewind(mme.survivors, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        sds mk = listNodeValue(ln);
+        mmeToggle(mmeDbOf(mk, sdslen(mk)), mmeClockOf(mk), mmeKeyTerm(mk));
+        sdsfree(mk);
+        listDelNode(mme.survivors, ln);
+    }
+}
+
+/* ---------------------------------------------------------------------------------------------------------------- */
+
 /* Compute the total and the windows again (replicationMMEpochRebuild()): mmEpochRebuildEntry() for each key clock entry,
  * mmEpochRebuildList() for each list state, then mmEpochRebuildEnd(). With check, the result goes to the check values
  * (mmEpochCheck()), and the kept values do not change. Only a key with a key clock from the last second before the
@@ -475,41 +692,43 @@ void mmEpochWriteTouched(struct serverCommand *cmd, robj **argv, int argc, int d
 void mmEpochRebuildBegin(int check) {
     mme.checking = check;
     mme.rebuilding = 1;
-    mme.rebuild_x = 0;
+    mmeEnsureTotals();
+    memset(mme.chk_tot, 0, sizeof(uint64_t) * mme.ndbs);
     if (check) {
         mme.chk.n = 0;
         return;
     }
     mme.win.n = 0;
+    mme.flush_wait = 0;
     if (mme.pending) dictEmpty(mme.pending, NULL);
     mmeInvalidateEpochs();
     mmeSetLine(mmeWin(mmeNow()) - 1);
 }
 
-/* A key clock entry with the hash h. */
+/* A key clock entry with the hash h. The key goes to the window of mmeClockOf(). */
 void mmEpochRebuildEntry(const char *mvcc_key, size_t len, uint64_t clock, uint64_t h) {
     if (!mme.rebuilding) return;
     sds mk = mmeComposed(mvcc_key, len);
     if (!mmeClockCounts(mk)) return;
-    mme.rebuild_x ^= h;
-    long long w = mmeWin(clock);
+    int db = mmeDbOf(mk, sdslen(mk));
+    mme.chk_tot[db] ^= h;
+    long long w = mmeWin(replicationMMKeyClockMadeOver(mk) ? 0 : clock);
     if (w < mme.line) return;
     uint64_t t = mmeKeyTerm(mk);
-    if (t) *mmeWindowSlot(mme.checking ? &mme.chk : &mme.win, w, 1) ^= t;
+    if (t) *mmeWindowSlot(mme.checking ? &mme.chk : &mme.win, w, db, 1) ^= t;
 }
 
 /* A list state with the term h. */
 void mmEpochRebuildList(const char *mvcc_key, size_t len, uint64_t h) {
     if (!mme.rebuilding || h == 0) return;
-    if (mmeClockCounts(mmeComposed(mvcc_key, len))) mme.rebuild_x ^= h;
+    if (mmeClockCounts(mmeComposed(mvcc_key, len))) mme.chk_tot[mmeDbOf(mvcc_key, len)] ^= h;
 }
 
 void mmEpochRebuildEnd(void) {
     if (!mme.rebuilding) return;
     mme.rebuilding = 0;
-    uint64_t total = mme.rebuild_x ^ mmContentDigest();
+    for (int d = 0; d < mme.ndbs; d++) mme.chk_tot[d] ^= mmContentDbDigest(d);
     if (mme.checking) {
-        mme.chk_total = total;
         mme.checking = 0;
         return;
     }
@@ -518,7 +737,7 @@ void mmEpochRebuildEnd(void) {
         mme.dirty = 1;
         return;
     }
-    mme.total = total;
+    memcpy(mme.tot, mme.chk_tot, sizeof(uint64_t) * mme.ndbs);
     mme.ready = 1;
     mme.dirty = 0;
     mme.rebuilds++;
@@ -540,19 +759,37 @@ static void mmePushResult(long long j, uint64_t lsdb, uint64_t digest) {
     mme.res[mme.nres++] = (mmeResult){j, lsdb, digest};
 }
 
-/* The epoch digest of e: the total without the windows from one second before the boundary, without the current term of
- * each key of the epoch that is still in the old part, with the frozen term of each frozen key. */
-static uint64_t mmeEpochDigest(mmeEpoch *e) {
-    uint64_t d = mme.total;
+/* The sum of the database dbnum (-1: all) in the cut of e without the keys of the epoch: its total without the windows
+ * from one second before the boundary and without the current term of each key of the epoch that is still in the old
+ * part. */
+static uint64_t mmeDigestPart(mmeEpoch *e, int dbnum) {
+    mmeEnsureTotals();
+    uint64_t d = 0;
+    for (int i = 0; i < mme.ndbs; i++)
+        if (dbnum == -1 || i == dbnum) d ^= mme.tot[i];
     for (int i = 0; i < mme.win.n; i++)
-        if (mme.win.win[i].w >= e->j - 1) d ^= mme.win.win[i].x;
+        if (mme.win.win[i].w >= e->j - 1 && (dbnum == -1 || mme.win.win[i].db == dbnum)) d ^= mme.win.win[i].x;
     if (e->keys == NULL) return d;
     dictIterator *di = dictGetIterator(e->keys);
     dictEntry *de;
     while ((de = dictNext(di)) != NULL) {
         sds mk = dictGetKey(de);
-        mmeKey *k = dictGetVal(de);
+        if (dbnum != -1 && mmeDbOf(mk, sdslen(mk)) != dbnum) continue;
         if (mmeWin(mmeClockOf(mk)) < e->j - 1) d ^= mmeKeyTerm(mk);
+    }
+    dictReleaseIterator(di);
+    return d;
+}
+
+/* The epoch digest of e: the sum of all databases without the keys of the epoch, the frozen term of each frozen key,
+ * and the old keys of the databases that a flush after the boundary removed. */
+static uint64_t mmeEpochDigest(mmeEpoch *e) {
+    uint64_t d = mmeDigestPart(e, -1) ^ e->flushed;
+    if (e->keys == NULL) return d;
+    dictIterator *di = dictGetIterator(e->keys);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        mmeKey *k = dictGetVal(de);
         if (!k->excluded) d ^= k->before;
     }
     dictReleaseIterator(di);
@@ -568,6 +805,7 @@ static void mmeReset(void) {
     mme.next_j = 0;
     mme.line = 0;
     mme.nres = 0;
+    mme.flush_wait = 0;
     if (mme.pending) dictEmpty(mme.pending, NULL);
 }
 
@@ -580,6 +818,7 @@ void mmEpochCron(void) {
         if (mme.ready || mme.nep || mme.nres) mmeReset();
         return;
     }
+    if (mme.flush_wait) mmEpochInvalidate();
     if (mmEpochNeedsRebuild()) replicationMMEpochRebuild(0);
     if (!mmeRouting()) mmeInvalidateEpochs();
     mmEpochSettle();
@@ -635,12 +874,15 @@ int mmEpochCheck(char **err) {
     mmEpochSettle();
     replicationMMEpochRebuild(1);
     sds e = NULL;
-    if (mme.chk_total != mme.total)
-        e = sdscatprintf(sdsempty(), "epoch total %016llx, computed %016llx", (unsigned long long)mme.total, (unsigned long long)mme.chk_total);
+    for (int d = 0; e == NULL && d < mme.ndbs; d++)
+        if (mme.chk_tot[d] != mme.tot[d])
+            e = sdscatprintf(sdsempty(), "epoch total of db %d %016llx, computed %016llx", d, (unsigned long long)mme.tot[d], (unsigned long long)mme.chk_tot[d]);
     for (int i = 0; e == NULL && i < mme.win.n; i++)
-        if (mmeWindowGet(&mme.chk, mme.win.win[i].w) != mme.win.win[i].x) e = sdscatprintf(sdsempty(), "epoch window %lld", mme.win.win[i].w);
+        if (mmeWindowGet(&mme.chk, mme.win.win[i].w, mme.win.win[i].db) != mme.win.win[i].x)
+            e = sdscatprintf(sdsempty(), "epoch window %lld of db %d", mme.win.win[i].w, mme.win.win[i].db);
     for (int i = 0; e == NULL && i < mme.chk.n; i++)
-        if (mmeWindowGet(&mme.win, mme.chk.win[i].w) != mme.chk.win[i].x) e = sdscatprintf(sdsempty(), "epoch window %lld", mme.chk.win[i].w);
+        if (mmeWindowGet(&mme.win, mme.chk.win[i].w, mme.chk.win[i].db) != mme.chk.win[i].x)
+            e = sdscatprintf(sdsempty(), "epoch window %lld of db %d", mme.chk.win[i].w, mme.chk.win[i].db);
     if (e == NULL) return 1;
     *err = zstrdup(e);
     sdsfree(e);
@@ -656,7 +898,7 @@ char *mmEpochInfo(char *info) {
     return sdscatprintf(info,
                         "mm_epoch_last:%lld\r\nmm_epoch_digest:%016llx\r\nmm_epoch_closed:%llu\r\nmm_epoch_invalid:%llu\r\n"
                         "mm_epoch_skipped:%llu\r\nmm_epoch_tracked:%d\r\nmm_epoch_keys:%lu\r\nmm_epoch_windows:%d\r\n"
-                        "mm_epoch_walks:%llu\r\nmm_epoch_rebuilds:%llu\r\nmm_convergence_busy:%d\r\n",
+                        "mm_epoch_walks:%llu\r\nmm_epoch_rebuilds:%llu\r\nmm_epoch_flushes:%llu\r\nmm_convergence_busy:%d\r\n",
                         last, (unsigned long long)digest, mme.closed, mme.invalid, mme.skipped, mme.nep, keys, mme.win.n,
-                        mme.walks, mme.rebuilds, replicationMMConvergenceBusy());
+                        mme.walks, mme.rebuilds, mme.flushes, replicationMMConvergenceBusy());
 }

@@ -32,6 +32,7 @@ void mmContentSetTracking(int on);
 void mmContentCron(void);
 
 uint64_t mmContentDigest(void);
+uint64_t mmContentDbDigest(int dbid);
 uint64_t mmContentSlotDigest(int slot);
 int mmContentTermsValid(void);
 int mmContentInFrame(void);

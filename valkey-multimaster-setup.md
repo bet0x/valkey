@@ -42,8 +42,10 @@ Implemented behavior in this branch includes:
      a restart repair and of a divergence repair, a sync for lost frames): `mm_convergence_busy:1`. It sends a busy
      flag in `REPLCONF mm-epoch` (bit 0 of `<flags>`). No check confirms a divergence with a busy node, and the confirm time starts again after the busy time:
      the merges of a restart of all nodes do not give a false divergence.
-   - A load, a merge, `FLUSHDB` and `FLUSHALL` make the open epochs not valid: the node computes the terms of the epoch
-     digest again in the next cron tick (one pass over the key clocks) and compares again after about 2 seconds.
+   - A load and a merge make the open epochs not valid: the node computes the terms of the epoch digest again in the
+     next cron tick (one pass over the key clocks) and compares again after about 2 seconds. A `FLUSHDB` or `FLUSHALL`
+     is a write of the cut with its clock: the open epochs stay valid, so the epoch check also works with frequent
+     flushes (`mm_epoch_flushes`).
    - Cluster mode has only the check at the same progress (for each slot). An upstream of an older version replies
      with an error to `REPLCONF mm-epoch` (`mm_epoch_unsupported=1` on its `master_<n>` line): the check with it is the
      check at the same progress only.
@@ -293,7 +295,8 @@ Other fields (among others):
   `retiring=1` a retired origin ID whose progress waits until this node has all its frames (see "Old origin IDs" in
   section 8)
 - Epoch check: `mm_epoch_last` and `mm_epoch_digest` (the newest closed epoch of this node and its digest),
-  `mm_epoch_closed`, `mm_epoch_invalid` (epochs that a load, a merge, a flush or a late frame made not valid),
+  `mm_epoch_closed`, `mm_epoch_invalid` (epochs that a load, a merge or a late frame made not valid),
+  `mm_epoch_flushes` (flushes that the open epochs took in without a new computation of the terms),
   `mm_epoch_skipped`, `mm_epoch_tracked`, `mm_epoch_keys` (keys that the open epochs keep from before a write after
   their boundary), `mm_epoch_windows`, `mm_epoch_walks`, `mm_epoch_rebuilds`, `mm_convergence_busy`,
   `mm_epoch_compared` and `mm_epoch_mismatches` (epoch digests of peers compared with the digest of this node, and

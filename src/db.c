@@ -731,6 +731,7 @@ long long emptyData(int dbnum, int flags, void(callback)(hashtable *)) {
     }
 
     /* Empty the database structure. */
+    if (server.mm_content_tracking) mmEpochEmptying(dbnum);
     removed = emptyDbStructure(server.db, dbnum, async, callback);
     if (server.mm_content_tracking) mmContentEmptied(dbnum);
 

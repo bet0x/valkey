@@ -596,7 +596,6 @@ void mmContentExpireChanged(serverDb *db, robj *key, robj *val, long long old_wh
 /* emptyData(): the terms of the database dbnum (-1: all) go. */
 void mmContentEmptied(int dbnum) {
     if (!server.mm_content_tracking || mmc.dbs == NULL) return;
-    mmEpochInvalidate();
     if (dbnum == -1) {
         mmcClear();
     } else if (dbnum < mmc.ndbs) {
@@ -697,6 +696,12 @@ void mmContentStartup(int on) {
 
 void mmContentCron(void) {
     mmcEnsure();
+}
+
+/* The content digest of the database dbid of the keyspace, 0 if the terms are not valid. */
+uint64_t mmContentDbDigest(int dbid) {
+    if (!mmContentTermsValid() || dbid < 0 || dbid >= mmc.ndbs || mmc.dbs == NULL) return 0;
+    return mmc.dbs[dbid].digest;
 }
 
 uint64_t mmContentDigest(void) {

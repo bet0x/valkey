@@ -23,6 +23,10 @@ void mmEpochKeyChanged(struct serverDb *db, struct serverObject *key, struct ser
 void mmEpochExpireChanged(struct serverDb *db, struct serverObject *key, long long old_when, long long new_when);
 void mmEpochSettle(void);
 void mmEpochInvalidate(void);
+void mmEpochEmptying(int dbnum);
+void mmEpochFlushApply(int dbid, uint64_t ts, int delete_keys);
+void mmEpochFlushSurvivor(int dbid, struct serverObject *key);
+void mmEpochFlushEnd(void);
 
 void mmEpochWriteTouched(struct serverCommand *cmd, struct serverObject **argv, int argc, int dbid, uint64_t ts);
 
