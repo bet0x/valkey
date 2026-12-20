@@ -3841,7 +3841,9 @@ static robj *mmoKeptOnValue(robj *old, robj *v, mmoEntry *en, robj *key, int dbi
     return old;
 }
 
-/* Undo one peer entry on a loaded value that is not in the database. Return the new value (NULL: no key). */
+/* Undo one peer entry on a loaded value that is not in the database. A hash field entry whose field TTL was over at
+ * its clock (mmoFieldExpired()) puts back the old value with its field TTL, as mmoUndoElement() does in the database.
+ * Return the new value (NULL: no key). */
 static robj *mmoUndoOnValue(robj *v, long long *expire, mmoEntry *en, robj *key, int dbid) {
     if (mmoUndoesValue(en) && v) {
         if (en->kind == MMO_STRING && (en->flags & MMO_CREATED)) {
@@ -3874,7 +3876,12 @@ static robj *mmoUndoOnValue(robj *v, long long *expire, mmoEntry *en, robj *key,
             if (en->cmd == MMO_CMD_INCREX) *expire = mmoExpire(en);
         } else if (en->kind == MMO_HASH && v->type == OBJ_HASH) {
             long long cur;
-            if (en->flags & MMO_DELTA) {
+            if (mmoFieldExpired(en)) {
+                bool expired = false;
+                server.mm_field_expire_hold++;
+                hashTypeSet(v, en->elem, en->bytes, mmoExpire(en), HASH_SET_COPY, &expired);
+                server.mm_field_expire_hold--;
+            } else if (en->flags & MMO_DELTA) {
                 if (mmoCounterValue(v, en, &cur)) {
                     bool expired = false;
                     sds nv = sdsfromlonglong(cur - en->delta);

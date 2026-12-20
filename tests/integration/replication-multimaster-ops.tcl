@@ -2616,6 +2616,55 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 }
 }
 
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    test {MM ops: a full sync with merge undoes a peer hash field entry whose field TTL was over at its clock and keeps the old value and TTL} {
+        set A [srv -1 client]
+        set B [srv 0 client]
+        $A select 9
+        $B select 9
+        $A debug mm-gc-pause 1
+        $B debug mm-gc-pause 1
+        set t [expr {[clock microseconds] + 80000000}]
+        set x [expr {($t + 3000000) / 1000}]
+        set cases [list \
+            g8:fe [list "$t HSET KEY f 1 g 1" "[expr {$t + 100}] HSETEX KEY PXAT $x FIELDS 1 f 1"] \
+                [list "[expr {$t + 5000000}] OP HINCRBY f 5"] [list "[expr {$t + 2000000}] OP HINCRBY f 2"] [list {f 5 -1 g 1 -1} -1] \
+            g8:ff [list "$t HSET KEY g 1" "[expr {$t + 100}] HSETEX KEY PXAT $x FIELDS 1 f 1.5"] \
+                [list "[expr {$t + 5000000}] OP HINCRBYFLOAT f 0.5"] [list "[expr {$t + 2000000}] OP HINCRBYFLOAT f 2"] [list {f 0.5 -1 g 1 -1} -1] \
+            g8:fm [list "$t HSET KEY g 1" "[expr {$t + 100}] HSETEX KEY PXAT $x FIELDS 1 f 1"] \
+                [list "[expr {$t + 5000000}] OP HINCRBY f 5" "[expr {$t + 6000000}] OP HINCRBY f 7"] \
+                [list "[expr {$t + 1000000}] OP HINCRBY f 2" "[expr {$t + 2000000}] OP HINCRBY f 3"] [list {f 12 -1 g 1 -1} -1] \
+        ]
+        set pa [mmo_peer -1]
+        set pb [mmo_peer 0]
+        foreach {k base fb fa want} $cases {
+            set rid $::mmo_rid
+            mmo_apply $pa $k $base
+            set ::mmo_rid $rid
+            mmo_apply $pb $k $base
+            mmo_apply $pb $k $fb
+            mmo_apply $pa $k $fa
+            mmo_apply $pb $k:r $base
+            mmo_apply $pb $k:r $fb
+            mmo_apply $pb $k:r $fa
+            assert_equal $want [mmo_fields $B $k:r]
+        }
+        $pa close
+        $pb close
+        $A replicaof add [srv 0 host] [srv 0 port]
+        wait_for_condition 100 100 {[status $A master_link_status] eq {up}} else {fail "no link"}
+        wait_for_condition 50 100 {[status $A mm_merge_in_progress] == 0} else {fail "the merge does not end"}
+        foreach {k base fb fa want} $cases {
+            assert_equal $want [mmo_fields $A $k]
+            assert_equal $want [mmo_fields $A $k:r]
+        }
+        assert_equal OK [$A debug mm-ops-check]
+        assert_equal 0 [count_log_message -1 "peer log of partial writes of a key is not valid"]
+    }
+}
+}
+
 source tests/support/aofmanifest.tcl
 
 proc mmo_bstr {s} {
