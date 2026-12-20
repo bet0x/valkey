@@ -99,6 +99,7 @@ static int mmClusterLinkSlots(valkeyUpstreamRuntime *runtime, const unsigned cha
 static uint64_t *mmClusterSlotGcCutoffs(void);
 static void mvccGcDigestState(uint64_t *cutoff, uint64_t *removed);
 static void mmClusterUnlinkReceive(sds origin, unsigned long long claim);
+static void mmClusterHealthPeers(int *configured, int *connected);
 static int mmMergeSessionRunsFor(const char *host, int port);
 static sds mmSlotRangesEncode(const unsigned char *bits);
 static int mmSlotRangesDecode(const char *s, size_t len, unsigned char *bits);
@@ -5902,6 +5903,7 @@ int replicationMMDivergedOrigins(void) {
  * - diverged: the digest of an origin differs (mm_diverged_origins)
  * - no_peers: no peer is configured
  * - degraded: a peer link is not up
+ * In cluster mode the peers of a primary are the owners of its slots in the peer clusters (mmClusterHealthPeers()).
  * - syncing: a peer link needs a full sync or a repair of lost frames
  * - ok
  * ready: the node answers reads and writes now (not loading, merging, clock_skew or queue_full).
@@ -5922,6 +5924,7 @@ void replicationMMHealth(mmHealth *h) {
         }
     }
     h->peers_configured = server.upstreams ? (int)listLength(server.upstreams) : 0;
+    if (mmClusterActive()) mmClusterHealthPeers(&h->peers_configured, &h->peers_connected);
     if (h->peers_configured == 0 && server.primary_host) {
         h->peers_configured = 1;
         h->peers_connected = server.repl_state == REPL_STATE_CONNECTED;
@@ -17019,6 +17022,35 @@ static int mmClusterUnlinkReady(valkeyUpstreamRuntime *runtime, int in_map) {
     runtime->mm_unlink_sent = server.unixtime;
     mm_cluster_unlinks_sent++;
     return 0;
+}
+
+/* The peers of this node for the health summary (replicationMMHealth()): each node that owns a slot of this node in the
+ * map of its peer cluster, connected if its link is up. A peer cluster without a map counts as one peer that is not
+ * connected. A link to a node that owns no slot of this node (it waits for mm-unlink or for its queue) does not count. */
+static void mmClusterHealthPeers(int *configured, int *connected) {
+    *configured = *connected = 0;
+    if (server.mm_peer_clusters == NULL) return;
+    unsigned char own[CLUSTER_SLOTS / 8];
+    mmClusterOwnSlots(own);
+    listIter li;
+    listNode *ln;
+    listRewind(server.mm_peer_clusters, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        mmPeerCluster *pc = listNodeValue(ln);
+        if (pc->owner == NULL) {
+            (*configured)++;
+            continue;
+        }
+        unsigned char *owns = zcalloc(pc->nodes_count ? pc->nodes_count : 1);
+        for (int slot = 0; slot < CLUSTER_SLOTS; slot++)
+            if (pc->owner[slot] >= 0 && pc->owner[slot] < pc->nodes_count && (own[slot / 8] & (1 << (slot % 8)))) owns[pc->owner[slot]] = 1;
+        for (int i = 0; i < pc->nodes_count; i++) {
+            if (!owns[i]) continue;
+            (*configured)++;
+            if (pc->nodes[i].runtime && upstreamRuntimeLinkIsUp(pc->nodes[i].runtime)) (*connected)++;
+        }
+        zfree(owns);
+    }
 }
 
 static void mmClusterSyncTargets(void) {

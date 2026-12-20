@@ -2243,7 +2243,7 @@ mm_start_two_clusters 2 0 2 0 {tags {"repl external:skip cluster"}} {
 }
 
 # A slot migration A0 -> A1 makes the new link A1-B0 and its first contact merges. Cluster A: R0 and R1, cluster B: R2
-# and R3, same layout. B0 has the log entries of a counter in a slot that does not move (GC paused, low floor), and A1
+# and R3, same layout before the migration. B0 has the log entries of a counter in a slot that does not move (GC paused, low floor), and A1
 # has a GC floor above these entries. A1 does not own the slot of the counter, so the merge of B0 from A1 must keep the
 # entries: the floor of A1 is not for the keys of that slot.
 mm_start_two_clusters 2 0 2 0 {tags {"repl external:skip cluster"}} {
@@ -2292,6 +2292,37 @@ mm_start_two_clusters 2 0 2 0 {tags {"repl external:skip cluster"}} {
         assert_equal 20 [R 0 GET "{$ktag}:c"]
         assert_equal 1 [R 2 GET "{$tag}:x"]
         $ca close
+    }
+
+    # After the migration A1 owns slots of B0 and B1, and B0 owns slots of A0 and A1.
+    test "MM cluster: mm_status is ok with the links to the owners of the slots of the node, and degraded while one is down" {
+        wait_for_condition 100 100 {
+            [s 0 mm_status] eq "ok" && [s -1 mm_status] eq "ok" && [s -2 mm_status] eq "ok" && [s -3 mm_status] eq "ok"
+        } else {
+            fail "mm_status is not ok: [s 0 mm_status] [s -1 mm_status] [s -2 mm_status] [s -3 mm_status]"
+        }
+        foreach i {0 1 2 3} n {1 2 2 1} {
+            assert_equal $n [s -$i mm_peers_configured]
+            assert_equal $n [s -$i mm_peers_connected]
+            assert_equal 1 [s -$i mm_synced]
+        }
+        R 3 CONFIG REWRITE
+        catch {R 3 SHUTDOWN NOSAVE}
+        wait_for_condition 100 100 {
+            [s -1 mm_status] eq "degraded"
+        } else {
+            fail "mm_status of A1 is not degraded with the link to B1 down: [s -1 mm_status]"
+        }
+        assert_equal 2 [s -1 mm_peers_configured]
+        assert_equal 1 [s -1 mm_peers_connected]
+        assert_equal 0 [s -1 mm_synced]
+        assert_equal ok [s 0 mm_status]
+        restart_server -3 true false
+        wait_for_condition 200 100 {
+            [s -1 mm_status] eq "ok" && [s -3 mm_status] eq "ok" && [s -1 mm_peers_connected] == 2
+        } else {
+            fail "mm_status is not ok after the restart of B1: [s -1 mm_status] [s -3 mm_status]"
+        }
     }
 }
 

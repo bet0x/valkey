@@ -277,7 +277,9 @@ The section starts with a summary for a quick check (for example a health check 
 - `mm_peers_configured`, `mm_peers_connected`, `mm_pending_frames` (frames without ACK in the queues of all
   upstreams), `mm_origin_id`. Only a multi-master node keeps frames until an ACK: on a plain replica of a multi-master
   node (`mm_status:disabled`) and on an active replica without multi-master, `mm_pending_frames` and the
-  `replay_pending_frames` of each `master_<n>` line are always 0 (the fields stay, with the value 0).
+  `replay_pending_frames` of each `master_<n>` line are always 0 (the fields stay, with the value 0). In cluster mode
+  the peers of a primary are the nodes that own its slots in the map of each peer cluster (the links of
+  `mm_cluster_peerN`); a peer cluster without a map counts as one peer that is not connected.
 
 ```bash
 valkey-cli -p 6379 INFO multimaster | head -8
