@@ -567,6 +567,8 @@ void debugCommand(client *c) {
             "    Multi-master cluster mode: when set to 1, the slot maps of the peer clusters are not refreshed.",
             "MM-WALLCLOCK-REPLY-DELAY <microseconds>",
             "    Multi-master: handle each wall clock reply of an upstream as if it arrived this much later (a reply that waits in a queue). 0: off.",
+            "MM-REPAIR-REPLY-DROP <count>",
+            "    Multi-master: the next <count> asks of this node for a repair sync are not sent to the origin (+MMREPAIR is lost). 0: off.",
             "MM-DIGEST-CHECK",
             "    Multi-master: compute the MM digest again from the MVCC state and the data, and compare it with the kept digest.",
             "FORCE-FREE-PRIMARY-ASYNC <0|1>",
@@ -765,6 +767,15 @@ void debugCommand(client *c) {
             return;
         }
         server.debug_mm_wallclock_reply_delay = delay;
+        addReply(c, shared.ok);
+    } else if (!strcasecmp(objectGetVal(c->argv[1]), "mm-repair-reply-drop") && c->argc == 3) {
+        long long count;
+        if (getLongLongFromObjectOrReply(c, c->argv[2], &count, NULL) != C_OK) return;
+        if (count < 0 || count > INT_MAX) {
+            addReplyError(c, "The count must be 0 or more");
+            return;
+        }
+        server.debug_mm_repair_reply_drop = (int)count;
         addReply(c, shared.ok);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "slotmigration") && c->argc == 4) {
         if (!strcasecmp(objectGetVal(c->argv[2]), "prevent-pause")) {

@@ -453,61 +453,96 @@ proc mmc_digest_state {r id} {
     return {}
 }
 
-start_server {tags {"repl external:skip"} overrides {save {}}} {
-start_server {overrides {save {}}} {
-    set A [srv -1 client]
-    set A_host [srv -1 host]
-    set A_port [srv -1 port]
-    set B [srv 0 client]
-    set B_host [srv 0 host]
-    set B_port [srv 0 port]
-    foreach n [list $A $B] {
-        $n config set active-replica yes
-        $n config set multi-master yes
-        $n config set replica-read-only no
-        $n config set repl-diskless-sync-delay 0
-        $n config set mm-divergence-confirm-time 2
-        $n select 9
-    }
-    $A replicaof add $B_host $B_port
-    $B replicaof add $A_host $A_port
-    wait_for_condition 100 100 {
-        [status $A master_link_status] eq {up} && [status $B master_link_status] eq {up}
-    } else {
-        fail "the mesh did not come up"
-    }
-    set idA [status $A mm_origin_id]
-    set idB [status $B mm_origin_id]
-    set ::mmc_rid 0
-
-    # Give frame a of origin to node A and frame b to node B with the same replay id, then the frames of rest to both nodes.
-    # In a frame, @TS is the clock of the frame and @O the origin (for MMOP).
-    proc mmc_inject {A B origin ts a b rest} {
-        foreach n [list $A $B] {$n config set multi-master-no-forward yes}
-        foreach {level frame} [list -1 $a 0 $b] {
-            set peer [valkey_client $level]
-            $peer select 9
-            assert_equal OK [$peer replconf capa rreplay-peer]
-            set rid $::mmc_rid
-            set t $ts
-            foreach f [list $frame {*}$rest] {
-                incr t
-                $peer rreplay $origin 9 [incr rid] $t {*}[string map [list @TS $t @O $origin] $f]
+# Run body on a new mesh of two nodes: A and B (clients) and idA and idB (origin IDs) are set in the scope of the caller.
+# Each repair test has its own mesh: a divergence that a test leaves does not change the next test.
+proc mmc_mesh {body} {
+    start_server {tags {"repl external:skip"} overrides {save {}}} {
+    start_server {overrides {save {}}} {
+        uplevel 1 {
+            set A [srv -1 client]
+            set B [srv 0 client]
+            foreach n [list $A $B] {
+                $n config set active-replica yes
+                $n config set multi-master yes
+                $n config set replica-read-only no
+                $n config set repl-diskless-sync-delay 0
+                $n config set mm-divergence-confirm-time 2
+                $n select 9
             }
-            $peer close
+            $A replicaof add [srv 0 host] [srv 0 port]
+            $B replicaof add [srv -1 host] [srv -1 port]
+            wait_for_condition 100 100 {
+                [status $A master_link_status] eq {up} && [status $B master_link_status] eq {up}
+            } else {
+                fail "the mesh did not come up"
+            }
+            set idA [status $A mm_origin_id]
+            set idB [status $B mm_origin_id]
+            set ::mmc_rid 0
         }
-        incr ::mmc_rid [expr {[llength $rest] + 1}]
-        foreach n [list $A $B] {$n config set multi-master-no-forward no}
+        uplevel 1 $body
     }
+    }
+}
 
-    proc mmc_wait_state {A B idA idB state} {
-        wait_for_condition 100 100 {
-            [mmc_digest_state $A $idB] eq $state && [mmc_digest_state $B $idA] eq $state
-        } else {
-            fail "digest state is not $state: A=[mmc_digest_state $A $idB] B=[mmc_digest_state $B $idA]"
+# Give frame a of origin to node A and frame b to node B with the same replay id, then the frames of rest to both nodes.
+# In a frame, @TS is the clock of the frame and @O the origin (for MMOP).
+proc mmc_inject {A B origin ts a b rest} {
+    foreach n [list $A $B] {$n config set multi-master-no-forward yes}
+    foreach {level frame} [list -1 $a 0 $b] {
+        set peer [valkey_client $level]
+        $peer select 9
+        assert_equal OK [$peer replconf capa rreplay-peer]
+        set rid $::mmc_rid
+        set t $ts
+        foreach f [list $frame {*}$rest] {
+            incr t
+            $peer rreplay $origin 9 [incr rid] $t {*}[string map [list @TS $t @O $origin] $f]
         }
+        $peer close
     }
+    incr ::mmc_rid [expr {[llength $rest] + 1}]
+    foreach n [list $A $B] {$n config set multi-master-no-forward no}
+}
 
+proc mmc_wait_state {A B idA idB state} {
+    wait_for_condition 100 100 {
+        [mmc_digest_state $A $idB] eq $state && [mmc_digest_state $B $idA] eq $state
+    } else {
+        fail "digest state is not $state: A=[mmc_digest_state $A $idB] B=[mmc_digest_state $B $idA]"
+    }
+}
+
+# Give the frames of fa to node A and the frames of fb to node B, with the same replay ids. A frame is {ts command}.
+proc mmc_inject_frames {A B origin fa fb} {
+    foreach n [list $A $B] {$n config set multi-master-no-forward yes}
+    foreach {level frames} [list -1 $fa 0 $fb] {
+        set peer [valkey_client $level]
+        $peer select 9
+        assert_equal OK [$peer replconf capa rreplay-peer]
+        set rid $::mmc_rid
+        foreach f $frames {
+            $peer rreplay $origin 9 [incr rid] {*}$f
+        }
+        $peer close
+    }
+    incr ::mmc_rid [llength $fa]
+    foreach n [list $A $B] {$n config set multi-master-no-forward no}
+}
+
+# The DUMP payload of the list a b c d.
+proc mmc_list_payload {r} {
+    $r rpush c:lsrc a b c d
+    set payload [$r dump c:lsrc]
+    $r del c:lsrc
+    return $payload
+}
+
+set origin 5555555555555555555555555555555555555555
+set base1 "[expr {(1 << 62) + (1 << 20)}]:b"
+set base999 "[expr {(1 << 62) + 999 * (1 << 20)}]:b"
+
+mmc_mesh {
     test {MM content: the nodes of a mesh have the same digest after element writes of each type} {
         foreach cmds [list [mmc_hash_cmds] [mmc_set_cmds] [mmc_zset_cmds] [mmc_stream_cmds] [mmc_path_cmds] [mmc_string_cmds]] {
             foreach cmd $cmds { catch {$A {*}$cmd} }
@@ -522,77 +557,6 @@ start_server {overrides {save {}}} {
         mmc_wait_state $A $B $idA $idB match
         assert_equal OK [$A debug mm-digest-check]
         assert_equal OK [$B debug mm-digest-check]
-    }
-
-    set origin 5555555555555555555555555555555555555555
-    foreach {type a b rest check} {
-        hash {HSET c:h f1 a f2 b} {HSET c:h f1 a} {{HSET c:h f3 c}} {hlen c:h}
-        set {SADD c:s a b} {SADD c:s a} {{SADD c:s c}} {scard c:s}
-        zset {ZADD c:z 1 a 2 b} {ZADD c:z 1 a} {{ZADD c:z 4 c}} {zscore c:z b}
-        stream {XADD c:x 1-1 f a} {XADD c:x 1-2 f a} {{XADD c:x 2-1 f c}} {xrange c:x - +}
-        pathhash {PHSET c:p /a FIELDS 2 f1 a f2 b} {PHSET c:p /a FIELDS 1 f1 a} {{PHSET c:p /b FIELDS 1 f3 c}} {phgetall c:p /a}
-        string {SET c:st a} {SET c:st b} {{SET c:o x}} {get c:st}
-        string-gone {SET c:d v} {DEL c:d} {{SET c:o y}} {exists c:d}
-        string-gone-on-a {DEL c:d2} {SET c:d2 v} {{SET c:o z}} {exists c:d2}
-        append {MMOP c:ap @TS @O APPEND xy} {MMOP c:ap @TS @O APPEND zz} {{MMOP c:ap @TS @O APPEND t}} {get c:ap}
-        counter {MMOP c:in @TS @O INCRBY 5} {MMOP c:in @TS @O INCRBY 7} {{MMOP c:in @TS @O INCRBY 1}} {get c:in}
-        hll {MMOP c:hl @TS @O PFADD a b} {MMOP c:hl @TS @O PFADD a} {{MMOP c:hl @TS @O PFADD c}} {pfcount c:hl}
-    } {
-        test "MM content: other elements with the same key clock are a divergence ($type)" {
-            set before [status $A mm_divergence_detected]
-            mmc_inject $A $B $origin [clock microseconds] $a $b $rest
-            assert_not_equal [$A {*}$check] [$B {*}$check]
-            mmc_wait_state $A $B $idA $idB diverged
-            assert_equal [status $A mm_applied_digest] [status $B mm_applied_digest]
-            assert_equal [expr {$before + 1}] [status $A mm_divergence_detected]
-        }
-
-        test "MM content: the repair makes the nodes converge ($type)" {
-            foreach n [list $A $B] {$n config set mm-divergence-repair yes}
-            wait_for_condition 200 100 {
-                [$A {*}$check] eq [$B {*}$check] && [status $A mm_digest] eq [status $B mm_digest] &&
-                [mmc_digest_state $A $idB] eq {match} && [mmc_digest_state $B $idA] eq {match}
-            } else {
-                fail "no convergence: A=[$A {*}$check] B=[$B {*}$check]"
-            }
-            if {[string match string-gone* $type]} {assert_equal {1 1} [list [$A {*}$check] [$B {*}$check]]}
-            foreach n [list $A $B] {
-                $n config set mm-divergence-repair no
-                assert_equal OK [$n debug mm-digest-check]
-            }
-            wait_for_condition 100 100 {
-                [status $A master_link_status] eq {up} && [status $B master_link_status] eq {up}
-            } else {
-                fail "the links did not come back"
-            }
-        }
-    }
-
-    test {MM content: a large string with other bytes and the same key clock is a divergence, and the repair makes the nodes converge} {
-        set before [status $A mm_divergence_detected]
-        set va [string repeat a 9000]
-        set vb [string replace $va 5000 5000 b]
-        mmc_inject $A $B $origin [clock microseconds] [list SET c:lg $va] [list SET c:lg $vb] {{SETRANGE c:lg 8000 tail}}
-        assert_equal [$A strlen c:lg] [$B strlen c:lg]
-        mmc_wait_state $A $B $idA $idB diverged
-        assert_equal [expr {$before + 1}] [status $A mm_divergence_detected]
-        foreach n [list $A $B] {$n config set mm-divergence-repair yes}
-        wait_for_condition 200 100 {
-            [$A get c:lg] eq [$B get c:lg] && [status $A mm_digest] eq [status $B mm_digest] &&
-            [mmc_digest_state $A $idB] eq {match} && [mmc_digest_state $B $idA] eq {match}
-        } else {
-            fail "no convergence of the large string"
-        }
-        foreach n [list $A $B] {
-            $n config set mm-divergence-repair no
-            assert_equal OK [$n debug mm-digest-check]
-        }
-        assert_equal tail [$A getrange c:lg 8000 8003]
-        wait_for_condition 100 100 {
-            [status $A master_link_status] eq {up} && [status $B master_link_status] eq {up}
-        } else {
-            fail "the links did not come back"
-        }
     }
 
     test {MM content: other elements in a key with a TTL or in a field with a TTL are not a divergence} {
@@ -662,130 +626,7 @@ start_server {overrides {save {}}} {
         assert_equal OK [$B debug mm-digest-check]
     }
 
-    # Give the frames of fa to node A and the frames of fb to node B, with the same replay ids. A frame is {ts command}.
-    proc mmc_inject_frames {A B origin fa fb} {
-        foreach n [list $A $B] {$n config set multi-master-no-forward yes}
-        foreach {level frames} [list -1 $fa 0 $fb] {
-            set peer [valkey_client $level]
-            $peer select 9
-            assert_equal OK [$peer replconf capa rreplay-peer]
-            set rid $::mmc_rid
-            foreach f $frames {
-                $peer rreplay $origin 9 [incr rid] {*}$f
-            }
-            $peer close
-        }
-        incr ::mmc_rid [llength $fa]
-        foreach n [list $A $B] {$n config set multi-master-no-forward no}
-    }
-
-    foreach side {A B} {
-        test "MM content: with equal value clocks the key stays in the repair, also after a newer TTL clock of the side without it (key on $side)" {
-            set t [clock microseconds]
-            set key c:tg:$side
-            set fk [list [list $t SET $key v] [list [expr {$t + 1}] SET c:o $side]]
-            set fg [list [list $t DEL $key] [list [expr {$t + 1}] PEXPIREAT $key [expr {[clock milliseconds] + 1000000}]]]
-            if {$side eq {A}} {mmc_inject_frames $A $B $origin $fk $fg} else {mmc_inject_frames $A $B $origin $fg $fk}
-            assert_equal 1 [[set $side] exists $key]
-            mmc_wait_state $A $B $idA $idB diverged
-            foreach n [list $A $B] {$n config set mm-divergence-repair yes}
-            wait_for_condition 200 100 {
-                [$A exists $key] == 1 && [$B exists $key] == 1 && [status $A mm_digest] eq [status $B mm_digest] &&
-                [mmc_digest_state $A $idB] eq {match} && [mmc_digest_state $B $idA] eq {match}
-            } else {
-                fail "no convergence: A=[$A exists $key] B=[$B exists $key]"
-            }
-            foreach n [list $A $B] {
-                $n config set mm-divergence-repair no
-                assert_equal OK [$n debug mm-digest-check]
-            }
-            wait_for_condition 100 100 {
-                [status $A master_link_status] eq {up} && [status $B master_link_status] eq {up}
-            } else {
-                fail "the links did not come back"
-            }
-        }
-    }
-
-    test {MM content: with equal clocks the TTL of a key goes with its value in the repair} {
-        set t [clock microseconds]
-        set far [expr {[clock milliseconds] + 1000000}]
-        set fa {}
-        set fb {}
-        foreach {key va vb} {c:et1 a b c:et2 b a} {
-            lappend fa [list $t SET $key $va PXAT [expr {$far + [scan $va %c]}]]
-            lappend fb [list $t SET $key $vb PXAT [expr {$far + [scan $vb %c]}]]
-            incr t
-        }
-        lappend fa [list $t SET c:dv a]
-        lappend fb [list $t SET c:dv b]
-        mmc_inject_frames $A $B $origin $fa $fb
-        mmc_wait_state $A $B $idA $idB diverged
-        foreach n [list $A $B] {$n config set mm-divergence-repair yes}
-        wait_for_condition 200 100 {
-            [$A get c:dv] eq [$B get c:dv] && [mmc_digest_state $A $idB] eq {match} && [mmc_digest_state $B $idA] eq {match}
-        } else {
-            fail "no convergence of c:dv"
-        }
-        foreach n [list $A $B] {$n config set mm-divergence-repair no}
-        foreach n [list $A $B] {
-            foreach key {c:et1 c:et2} {
-                assert_equal [expr {$far + [scan [$n get $key] %c]}] [$n pexpiretime $key]
-            }
-        }
-        wait_for_condition 100 100 {
-            [status $A master_link_status] eq {up} && [status $B master_link_status] eq {up}
-        } else {
-            fail "the links did not come back"
-        }
-    }
-
-    $A rpush c:lsrc a b c d
-    set ::mmc_lpayload [$A dump c:lsrc]
-    $A del c:lsrc
-    set base1 "[expr {(1 << 62) + (1 << 20)}]:b"
-    set base999 "[expr {(1 << 62) + 999 * (1 << 20)}]:b"
-    foreach {kind ins setid other} [list inserted {INS 777 n} "777:%T1%:$origin" {} "inserted, other values" {INS 777 n} "777:%T1%:$origin" Y \
-                                         base {} $base1 {} "base, other values" {} $base1 Y] {
-        test "MM content: a lost LSET of a list element is a divergence ($kind)" {
-            set key c:lv:[string map {{ } _ , {}} $kind]
-            set before [status $A mm_divergence_detected]
-            set ts0 [clock microseconds]
-            set ts1 [expr {$ts0 + 1000}]
-            set ts2 [expr {$ts0 + 2000}]
-            set id [string map [list %T1% $ts1] $setid]
-            set common [list [list $ts0 RESTORE $key 0 $::mmc_lpayload] [list $ts1 LISTOP $key $ts1 $origin $ts0 $origin {*}$ins SET $base1 b]]
-            set fa [linsert $common end [list $ts2 LISTOP $key $ts2 $origin $ts0 $origin SET $id X]]
-            set fb [linsert $common end [list $ts2 LISTOP $key $ts2 $origin $ts0 $origin SET [expr {$other eq {} ? $base999 : $id}] Y]]
-            mmc_inject_frames $A $B $origin $fa $fb
-            assert_not_equal [$A lrange $key 0 -1] [$B lrange $key 0 -1]
-            assert_equal OK [$A debug mm-digest-check]
-            assert_equal OK [$B debug mm-digest-check]
-            mmc_wait_state $A $B $idA $idB diverged
-            assert_equal [status $A mm_applied_digest] [status $B mm_applied_digest]
-            assert_equal [expr {$before + 1}] [status $A mm_divergence_detected]
-        }
-
-        test "MM content: the repair makes the lists converge ($kind)" {
-            foreach n [list $A $B] {$n config set mm-divergence-repair yes}
-            wait_for_condition 200 100 {
-                [$A lrange $key 0 -1] eq [$B lrange $key 0 -1] && [status $A mm_digest] eq [status $B mm_digest] &&
-                [mmc_digest_state $A $idB] eq {match} && [mmc_digest_state $B $idA] eq {match}
-            } else {
-                fail "no convergence: A=[$A lrange $key 0 -1] B=[$B lrange $key 0 -1]"
-            }
-            foreach n [list $A $B] {
-                $n config set mm-divergence-repair no
-                assert_equal OK [$n debug mm-digest-check]
-            }
-            wait_for_condition 100 100 {
-                [status $A master_link_status] eq {up} && [status $B master_link_status] eq {up}
-            } else {
-                fail "the links did not come back"
-            }
-        }
-    }
-
+    set ::mmc_lpayload [mmc_list_payload $A]
     test {MM content: the same list values after other LSET writes are not a divergence} {
         set before [status $A mm_divergence_detected]
         set ts0 [clock microseconds]
@@ -822,56 +663,268 @@ start_server {overrides {save {}}} {
         assert_equal OK [$B debug mm-digest-check]
         mmc_wait_state $A $B $idA $idB match
     }
+}
 
-    set max_age [lindex [$A config get mvcc-tombstone-max-age] 1]
-    foreach {kind ins setid values} [list "base ID" {} $base1 {X W Q R K} "inserted ID" {INS 777 n} "777:%T1%:$origin" {X}] {
-        test "MM content: the repair makes the lists converge after the GC of the set clocks ($kind)" {
-            set fa {}
-            set fb {}
-            set keys {}
-            foreach v $values {
-                set key c:lg:[llength $ins]:$v
-                lappend keys $key
+foreach {type a b rest check} {
+    hash {HSET c:h f1 a f2 b} {HSET c:h f1 a} {{HSET c:h f3 c}} {hlen c:h}
+    set {SADD c:s a b} {SADD c:s a} {{SADD c:s c}} {scard c:s}
+    zset {ZADD c:z 1 a 2 b} {ZADD c:z 1 a} {{ZADD c:z 4 c}} {zscore c:z b}
+    stream {XADD c:x 1-1 f a} {XADD c:x 1-2 f a} {{XADD c:x 2-1 f c}} {xrange c:x - +}
+    pathhash {PHSET c:p /a FIELDS 2 f1 a f2 b} {PHSET c:p /a FIELDS 1 f1 a} {{PHSET c:p /b FIELDS 1 f3 c}} {phgetall c:p /a}
+    string {SET c:st a} {SET c:st b} {{SET c:o x}} {get c:st}
+    string-gone {SET c:d v} {DEL c:d} {{SET c:o y}} {exists c:d}
+    string-gone-on-a {DEL c:d2} {SET c:d2 v} {{SET c:o z}} {exists c:d2}
+    append {MMOP c:ap @TS @O APPEND xy} {MMOP c:ap @TS @O APPEND zz} {{MMOP c:ap @TS @O APPEND t}} {get c:ap}
+    counter {MMOP c:in @TS @O INCRBY 5} {MMOP c:in @TS @O INCRBY 7} {{MMOP c:in @TS @O INCRBY 1}} {get c:in}
+    hll {MMOP c:hl @TS @O PFADD a b} {MMOP c:hl @TS @O PFADD a} {{MMOP c:hl @TS @O PFADD c}} {pfcount c:hl}
+} {
+    mmc_mesh {
+            test "MM content: other elements with the same key clock are a divergence ($type)" {
+                set before [status $A mm_divergence_detected]
+                mmc_inject $A $B $origin [clock microseconds] $a $b $rest
+                assert_not_equal [$A {*}$check] [$B {*}$check]
+                mmc_wait_state $A $B $idA $idB diverged
+                assert_equal [status $A mm_applied_digest] [status $B mm_applied_digest]
+                assert_equal [expr {$before + 1}] [status $A mm_divergence_detected]
+            }
+
+            test "MM content: the repair makes the nodes converge ($type)" {
+                foreach n [list $A $B] {$n config set mm-divergence-repair yes}
+                wait_for_condition 200 100 {
+                    [$A {*}$check] eq [$B {*}$check] && [status $A mm_digest] eq [status $B mm_digest] &&
+                    [mmc_digest_state $A $idB] eq {match} && [mmc_digest_state $B $idA] eq {match}
+                } else {
+                    fail "no convergence: A=[$A {*}$check] B=[$B {*}$check]"
+                }
+                if {[string match string-gone* $type]} {assert_equal {1 1} [list [$A {*}$check] [$B {*}$check]]}
+                foreach n [list $A $B] {
+                    $n config set mm-divergence-repair no
+                    assert_equal OK [$n debug mm-digest-check]
+                }
+                wait_for_condition 100 100 {
+                    [status $A master_link_status] eq {up} && [status $B master_link_status] eq {up}
+                } else {
+                    fail "the links did not come back"
+                }
+            }
+    }
+}
+
+mmc_mesh {
+    test {MM content: a large string with other bytes and the same key clock is a divergence, and the repair makes the nodes converge} {
+        set before [status $A mm_divergence_detected]
+        set va [string repeat a 9000]
+        set vb [string replace $va 5000 5000 b]
+        mmc_inject $A $B $origin [clock microseconds] [list SET c:lg $va] [list SET c:lg $vb] {{SETRANGE c:lg 8000 tail}}
+        assert_equal [$A strlen c:lg] [$B strlen c:lg]
+        mmc_wait_state $A $B $idA $idB diverged
+        assert_equal [expr {$before + 1}] [status $A mm_divergence_detected]
+        foreach n [list $A $B] {$n config set mm-divergence-repair yes}
+        wait_for_condition 200 100 {
+            [$A get c:lg] eq [$B get c:lg] && [status $A mm_digest] eq [status $B mm_digest] &&
+            [mmc_digest_state $A $idB] eq {match} && [mmc_digest_state $B $idA] eq {match}
+        } else {
+            fail "no convergence of the large string"
+        }
+        foreach n [list $A $B] {
+            $n config set mm-divergence-repair no
+            assert_equal OK [$n debug mm-digest-check]
+        }
+        assert_equal tail [$A getrange c:lg 8000 8003]
+        wait_for_condition 100 100 {
+            [status $A master_link_status] eq {up} && [status $B master_link_status] eq {up}
+        } else {
+            fail "the links did not come back"
+        }
+    }
+}
+
+foreach side {A B} {
+    mmc_mesh {
+            test "MM content: with equal value clocks the key stays in the repair, also after a newer TTL clock of the side without it (key on $side)" {
+                set t [clock microseconds]
+                set key c:tg:$side
+                set fk [list [list $t SET $key v] [list [expr {$t + 1}] SET c:o $side]]
+                set fg [list [list $t DEL $key] [list [expr {$t + 1}] PEXPIREAT $key [expr {[clock milliseconds] + 1000000}]]]
+                if {$side eq {A}} {mmc_inject_frames $A $B $origin $fk $fg} else {mmc_inject_frames $A $B $origin $fg $fk}
+                assert_equal 1 [[set $side] exists $key]
+                mmc_wait_state $A $B $idA $idB diverged
+                foreach n [list $A $B] {$n config set mm-divergence-repair yes}
+                wait_for_condition 200 100 {
+                    [$A exists $key] == 1 && [$B exists $key] == 1 && [status $A mm_digest] eq [status $B mm_digest] &&
+                    [mmc_digest_state $A $idB] eq {match} && [mmc_digest_state $B $idA] eq {match}
+                } else {
+                    fail "no convergence: A=[$A exists $key] B=[$B exists $key]"
+                }
+                foreach n [list $A $B] {
+                    $n config set mm-divergence-repair no
+                    assert_equal OK [$n debug mm-digest-check]
+                }
+                wait_for_condition 100 100 {
+                    [status $A master_link_status] eq {up} && [status $B master_link_status] eq {up}
+                } else {
+                    fail "the links did not come back"
+                }
+            }
+    }
+}
+
+mmc_mesh {
+    test {MM content: a repair whose ask to the origin is lost is asked again until the nodes converge} {
+        foreach n [list $A $B] {assert_equal OK [$n debug mm-repair-reply-drop 1]}
+        set t [clock microseconds]
+        set key c:lost
+        set fk [list [list $t SET $key v] [list [expr {$t + 1}] SET c:o A]]
+        set fg [list [list $t DEL $key] [list [expr {$t + 1}] PEXPIREAT $key [expr {[clock milliseconds] + 1000000}]]]
+        mmc_inject_frames $A $B $origin $fk $fg
+        mmc_wait_state $A $B $idA $idB diverged
+        set asks [expr {[status $A mm_divergence_repairs] + [status $B mm_divergence_repairs]}]
+        foreach n [list $A $B] {$n config set mm-divergence-repair yes}
+        wait_for_condition 300 100 {
+            [$A exists $key] == 1 && [$B exists $key] == 1 && [status $A mm_digest] eq [status $B mm_digest] &&
+            [mmc_digest_state $A $idB] eq {match} && [mmc_digest_state $B $idA] eq {match}
+        } else {
+            fail "no convergence after a lost ask: A=[$A exists $key] B=[$B exists $key]"
+        }
+        set dropped {DEBUG MM-REPAIR-REPLY-DROP: the ask}
+        assert_equal 1 [expr {[count_log_message -1 $dropped] + [count_log_message 0 $dropped]}]
+        assert_morethan_equal [expr {[status $A mm_divergence_repairs] + [status $B mm_divergence_repairs]}] [expr {$asks + 2}]
+        foreach n [list $A $B] {
+            $n config set mm-divergence-repair no
+            $n debug mm-repair-reply-drop 0
+            assert_equal OK [$n debug mm-digest-check]
+        }
+    }
+}
+
+mmc_mesh {
+    test {MM content: with equal clocks the TTL of a key goes with its value in the repair} {
+        set t [clock microseconds]
+        set far [expr {[clock milliseconds] + 1000000}]
+        set fa {}
+        set fb {}
+        foreach {key va vb} {c:et1 a b c:et2 b a} {
+            lappend fa [list $t SET $key $va PXAT [expr {$far + [scan $va %c]}]]
+            lappend fb [list $t SET $key $vb PXAT [expr {$far + [scan $vb %c]}]]
+            incr t
+        }
+        lappend fa [list $t SET c:dv a]
+        lappend fb [list $t SET c:dv b]
+        mmc_inject_frames $A $B $origin $fa $fb
+        mmc_wait_state $A $B $idA $idB diverged
+        foreach n [list $A $B] {$n config set mm-divergence-repair yes}
+        wait_for_condition 200 100 {
+            [$A get c:dv] eq [$B get c:dv] && [mmc_digest_state $A $idB] eq {match} && [mmc_digest_state $B $idA] eq {match}
+        } else {
+            fail "no convergence of c:dv"
+        }
+        foreach n [list $A $B] {$n config set mm-divergence-repair no}
+        foreach n [list $A $B] {
+            foreach key {c:et1 c:et2} {
+                assert_equal [expr {$far + [scan [$n get $key] %c]}] [$n pexpiretime $key]
+            }
+        }
+        wait_for_condition 100 100 {
+            [status $A master_link_status] eq {up} && [status $B master_link_status] eq {up}
+        } else {
+            fail "the links did not come back"
+        }
+    }
+}
+
+foreach {kind ins setid other} [list inserted {INS 777 n} "777:%T1%:$origin" {} "inserted, other values" {INS 777 n} "777:%T1%:$origin" Y \
+                                     base {} $base1 {} "base, other values" {} $base1 Y] {
+    mmc_mesh {
+        set ::mmc_lpayload [mmc_list_payload $A]
+            test "MM content: a lost LSET of a list element is a divergence ($kind)" {
+                set key c:lv:[string map {{ } _ , {}} $kind]
+                set before [status $A mm_divergence_detected]
                 set ts0 [clock microseconds]
                 set ts1 [expr {$ts0 + 1000}]
                 set ts2 [expr {$ts0 + 2000}]
                 set id [string map [list %T1% $ts1] $setid]
                 set common [list [list $ts0 RESTORE $key 0 $::mmc_lpayload] [list $ts1 LISTOP $key $ts1 $origin $ts0 $origin {*}$ins SET $base1 b]]
-                lappend fa {*}$common [list $ts2 LISTOP $key $ts2 $origin $ts0 $origin SET $id $v]
-                lappend fb {*}$common [list $ts2 LISTOP $key $ts2 $origin $ts0 $origin SET $base999 Y]
-                after 3
+                set fa [linsert $common end [list $ts2 LISTOP $key $ts2 $origin $ts0 $origin SET $id X]]
+                set fb [linsert $common end [list $ts2 LISTOP $key $ts2 $origin $ts0 $origin SET [expr {$other eq {} ? $base999 : $id}] Y]]
+                mmc_inject_frames $A $B $origin $fa $fb
+                assert_not_equal [$A lrange $key 0 -1] [$B lrange $key 0 -1]
+                assert_equal OK [$A debug mm-digest-check]
+                assert_equal OK [$B debug mm-digest-check]
+                mmc_wait_state $A $B $idA $idB diverged
+                assert_equal [status $A mm_applied_digest] [status $B mm_applied_digest]
+                assert_equal [expr {$before + 1}] [status $A mm_divergence_detected]
             }
-            mmc_inject_frames $A $B $origin $fa $fb
-            mmc_wait_state $A $B $idA $idB diverged
-            set gc [status $A mm_list_gc_removed]
-            foreach n [list $A $B] {$n config set mvcc-tombstone-max-age 1}
-            wait_for_condition 100 100 {
-                [status $A mm_list_gc_removed] >= $gc + [llength $values]
-            } else {
-                fail "the set clocks were not removed"
+
+            test "MM content: the repair makes the lists converge ($kind)" {
+                foreach n [list $A $B] {$n config set mm-divergence-repair yes}
+                wait_for_condition 200 100 {
+                    [$A lrange $key 0 -1] eq [$B lrange $key 0 -1] && [status $A mm_digest] eq [status $B mm_digest] &&
+                    [mmc_digest_state $A $idB] eq {match} && [mmc_digest_state $B $idA] eq {match}
+                } else {
+                    fail "no convergence: A=[$A lrange $key 0 -1] B=[$B lrange $key 0 -1]"
+                }
+                foreach n [list $A $B] {
+                    $n config set mm-divergence-repair no
+                    assert_equal OK [$n debug mm-digest-check]
+                }
+                wait_for_condition 100 100 {
+                    [status $A master_link_status] eq {up} && [status $B master_link_status] eq {up}
+                } else {
+                    fail "the links did not come back"
+                }
             }
-            foreach n [list $A $B] {$n config set mm-divergence-repair yes}
-            wait_for_condition 200 100 {
-                [status $A mm_digest] eq [status $B mm_digest] &&
-                [mmc_digest_state $A $idB] eq {match} && [mmc_digest_state $B $idA] eq {match}
-            } else {
-                fail "no convergence: A=[status $A mm_digest] B=[status $B mm_digest]"
-            }
-            foreach key $keys v $values {
-                assert_equal [$A lrange $key 0 -1] [$B lrange $key 0 -1]
-                if {$ins eq {}} { assert_equal [list a $v c d] [$B lrange $key 0 -1] }
-            }
-            foreach n [list $A $B] {
-                $n config set mm-divergence-repair no
-                $n config set mvcc-tombstone-max-age $max_age
-                assert_equal OK [$n debug mm-digest-check]
-            }
-            wait_for_condition 100 100 {
-                [status $A master_link_status] eq {up} && [status $B master_link_status] eq {up}
-            } else {
-                fail "the links did not come back"
-            }
-        }
     }
 }
+
+foreach {kind ins setid values} [list "base ID" {} $base1 {X W Q R K} "inserted ID" {INS 777 n} "777:%T1%:$origin" {X}] {
+    mmc_mesh {
+        set max_age [lindex [$A config get mvcc-tombstone-max-age] 1]
+            test "MM content: the repair makes the lists converge after the GC of the set clocks ($kind)" {
+                set fa {}
+                set fb {}
+                set keys {}
+                foreach v $values {
+                    set key c:lg:[llength $ins]:$v
+                    lappend keys $key
+                    set ts0 [clock microseconds]
+                    set ts1 [expr {$ts0 + 1000}]
+                    set ts2 [expr {$ts0 + 2000}]
+                    set id [string map [list %T1% $ts1] $setid]
+                    set common [list [list $ts0 RESTORE $key 0 $::mmc_lpayload] [list $ts1 LISTOP $key $ts1 $origin $ts0 $origin {*}$ins SET $base1 b]]
+                    lappend fa {*}$common [list $ts2 LISTOP $key $ts2 $origin $ts0 $origin SET $id $v]
+                    lappend fb {*}$common [list $ts2 LISTOP $key $ts2 $origin $ts0 $origin SET $base999 Y]
+                    after 3
+                }
+                mmc_inject_frames $A $B $origin $fa $fb
+                mmc_wait_state $A $B $idA $idB diverged
+                set gc [status $A mm_list_gc_removed]
+                foreach n [list $A $B] {$n config set mvcc-tombstone-max-age 1}
+                wait_for_condition 100 100 {
+                    [status $A mm_list_gc_removed] >= $gc + [llength $values]
+                } else {
+                    fail "the set clocks were not removed"
+                }
+                foreach n [list $A $B] {$n config set mm-divergence-repair yes}
+                wait_for_condition 200 100 {
+                    [status $A mm_digest] eq [status $B mm_digest] &&
+                    [mmc_digest_state $A $idB] eq {match} && [mmc_digest_state $B $idA] eq {match}
+                } else {
+                    fail "no convergence: A=[status $A mm_digest] B=[status $B mm_digest]"
+                }
+                foreach key $keys v $values {
+                    assert_equal [$A lrange $key 0 -1] [$B lrange $key 0 -1]
+                    if {$ins eq {}} { assert_equal [list a $v c d] [$B lrange $key 0 -1] }
+                }
+                foreach n [list $A $B] {
+                    $n config set mm-divergence-repair no
+                    $n config set mvcc-tombstone-max-age $max_age
+                    assert_equal OK [$n debug mm-digest-check]
+                }
+                wait_for_condition 100 100 {
+                    [status $A master_link_status] eq {up} && [status $B master_link_status] eq {up}
+                } else {
+                    fail "the links did not come back"
+                }
+            }
+    }
 }

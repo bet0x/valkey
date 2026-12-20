@@ -23,7 +23,10 @@ Implemented behavior in this branch includes:
    sorted sets, streams and path hashes (`mm-divergence-confirm-time`, `mm-divergence-repair`). A key or a hash field with a TTL is
    not in the content digest: each node expires it at its own time. The digest does not have the values of strings or
    of list elements. `DEBUG MM-DIGEST-CHECK` (with `enable-debug-command`) computes the digest again from the data and
-   compares it with the kept digest (during a full sync merge it replies with the error "a merge is in progress"). Each node removes old tombstones in its own order, so a difference is a divergence
+   compares it with the kept digest (during a full sync merge it replies with the error "a merge is in progress"). With
+   `mm-divergence-repair yes` a divergence starts a full sync with merge in the two directions; if the digests are still
+   different when that repair ends (a lost ask or a stopped sync), the node asks again after `mm-divergence-confirm-time`
+   seconds, two times longer after each new round (at most 64 times), and `mm_divergence_repairs` counts each ask. Each node removes old tombstones in its own order, so a difference is a divergence
    only when the GC of both nodes has no work (`mvcc_gc_busy:0`) and both GCs removed the same tombstones: each node removes a tombstone at its own GC cutoff, so the nodes send their cutoff and the clock of the newest removed tombstone (`REPLCONF mm-gc`, `gc_settled=` on `mm_origin_N`). The GC scans the clock tables on each `hz` tick in a
    time limit (5% of the tick), so a full scan of a large table takes seconds.
    The nodes compare two digests on each peer link (once a second):

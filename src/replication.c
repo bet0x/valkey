@@ -2949,6 +2949,8 @@ typedef struct mmOriginProgress {
     time_t differ_since;
     uint64_t differ_applied;
     int repair_asked;
+    time_t repair_round_busy;
+    int repair_retries;
     int epoch_state;
     int peer_busy;
     time_t epoch_seen;
@@ -3449,12 +3451,39 @@ static int mmDigestAsksRepair(sds origin, const mmOriginProgress *p) {
 #define MM_DIGEST_VERDICT_TTL 3
 #define MM_EPOCH_FLAG_BUSY 1
 #define MM_EPOCH_RUN_GAP 10
+#define MM_REPAIR_RETRY_SHIFT_MAX 6
+
+static int mmDigestPairBusy(const mmOriginProgress *p);
+
+/* Return 1 if the repair round that this node asked the origin of p for ended and the divergence stays: the ask to the
+ * origin (+MMREPAIR, one reply on one link) can be lost, and a sync can stop or be removed from the queue. The round
+ * ends when this node and the origin are not busy (mmDigestPairBusy(): no merge and no repair sync in a queue). The
+ * difference must then stay for mm-divergence-confirm-time seconds, two times longer after each new round (at most
+ * MM_REPAIR_RETRY_SHIFT_MAX doublings), so a divergence that a repair cannot end does not start full syncs all the time.
+ * A match ends the rounds (mmDigestEqual()). */
+static int mmRepairRoundFailed(const mmOriginProgress *p) {
+    if (mmDigestPairBusy(p)) return 0;
+    int shift = p->repair_retries < MM_REPAIR_RETRY_SHIFT_MAX ? p->repair_retries : MM_REPAIR_RETRY_SHIFT_MAX;
+    return server.unixtime - p->repair_round_busy >= ((time_t)server.mm_divergence_confirm_time << shift);
+}
+
+/* Mark the repair rounds of origins that are busy now: the wait of mmRepairRoundFailed() starts again. */
+static void mmRepairRoundsCron(void) {
+    if (!server.active_replica || !server.multi_master) return;
+    dictIterator *di = dictGetIterator(server.mm_origin_progress);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        mmOriginProgress *p = dictGetVal(de);
+        if (p->repair_asked && mmDigestPairBusy(p)) p->repair_round_busy = server.unixtime;
+    }
+    dictReleaseIterator(di);
+}
 
 /* The check of state (the check at the same progress, or the epoch check for epoch) confirmed a divergence with the
  * origin. The counter and the log are for the first check that confirms it. The repair is a full sync with merge in the two
  * directions: this node queues a sync from the origin (if the origin is an upstream of this node), and the origin queues
  * a sync from this node. Each side can have the newer value of a key. Return 1 if this node asks the origin for a
- * repair sync (one time for each divergence). */
+ * repair sync: one time for each divergence, and again if a round ends and the divergence stays (mmRepairRoundFailed()). */
 static int mmDigestConfirm(sds origin, mmOriginProgress *p, int *state, long long epoch, long long seconds, uint64_t peer_digest, uint64_t digest) {
     if (*state != MM_DIGEST_DIVERGED) {
         int was = mmOriginDiverged(p);
@@ -3469,8 +3498,17 @@ static int mmDigestConfirm(sds origin, mmOriginProgress *p, int *state, long lon
                       origin, seconds, at, (unsigned long long)peer_digest, (unsigned long long)digest);
         }
     }
-    if (p->repair_asked || !mmDigestAsksRepair(origin, p)) return 0;
+    if (!mmDigestAsksRepair(origin, p)) return 0;
+    if (p->repair_asked) {
+        if (!mmRepairRoundFailed(p)) return 0;
+        p->repair_retries++;
+        serverLog(LL_WARNING, "MM convergence check: the repair with origin %s ended, but the divergence stays. Repair again (round %d).",
+                  origin, p->repair_retries + 1);
+    }
     p->repair_asked = 1;
+    p->repair_round_busy = server.unixtime;
+    p->differ_since = 0;
+    p->epoch_differ_first = 0;
     server.mm_divergence_repairs++;
     serverLog(LL_WARNING, "MM convergence check: origin %s and this node must do a full sync with merge from each other (repair of a divergence).", origin);
     valkeyUpstreamRuntime *runtime = mmUpstreamRuntimeOfOrigin(origin);
@@ -3485,6 +3523,7 @@ static void mmDigestEqual(sds origin, mmOriginProgress *p, int *state) {
     if (was && !mmOriginDiverged(p)) {
         serverLog(LL_NOTICE, "MM convergence check: origin %s has the same digest as this node again.", origin);
         p->repair_asked = 0;
+        p->repair_retries = 0;
     }
 }
 
@@ -3528,6 +3567,7 @@ static void mmDigestNotCompared(sds origin, mmOriginProgress *p) {
         if (was && !mmOriginDiverged(p)) {
             serverLog(LL_NOTICE, "MM convergence check: origin %s has the same epoch digest as this node again.", origin);
             p->repair_asked = 0;
+            p->repair_retries = 0;
         }
     }
 }
@@ -5817,6 +5857,15 @@ static void mmRepairRequestAdd(const char *host, int port, sds origin, int full)
 }
 
 static void mmClusterRepairCron(void);
+
+/* The result of a heartbeat check: 1 if the reply asks the origin for a repair sync (+MMREPAIR). DEBUG
+ * MM-REPAIR-REPLY-DROP makes such an ask lost: the reply is then the reply without a repair. */
+static int mmRepairReplyKept(int repair) {
+    if (repair != 1 || server.debug_mm_repair_reply_drop <= 0) return repair;
+    server.debug_mm_repair_reply_drop--;
+    serverLog(LL_WARNING, "DEBUG MM-REPAIR-REPLY-DROP: the ask for a repair sync is not sent to the origin.");
+    return 0;
+}
 
 static void mmDivergenceRepairRequest(valkeyUpstreamRuntime *runtime) {
     if (!server.active_replica || !server.multi_master || runtime->host == NULL || runtime->peer_origin_id == NULL) return;
@@ -19514,7 +19563,7 @@ void replconfCommand(client *c) {
                 addReplyError(c, "REPLCONF mm-epoch is valid only on a multi-master peer link");
                 return;
             }
-            int repair = mmEpochHeartbeat(c, objectGetVal(c->argv[j + 1]));
+            int repair = mmRepairReplyKept(mmEpochHeartbeat(c, objectGetVal(c->argv[j + 1])));
             if (repair < 0) {
                 addReplyError(c, "Invalid REPLCONF mm-epoch value");
                 return;
@@ -19542,7 +19591,7 @@ void replconfCommand(client *c) {
                 addReplyError(c, "REPLCONF mm-digest is valid only on a multi-master peer link");
                 return;
             }
-            int repair = mmDigestHeartbeat(c, objectGetVal(c->argv[j + 1]));
+            int repair = mmRepairReplyKept(mmDigestHeartbeat(c, objectGetVal(c->argv[j + 1])));
             if (repair < 0) {
                 addReplyError(c, "Invalid REPLCONF mm-digest value");
                 return;
@@ -25899,6 +25948,7 @@ void replicationCron(void) {
     upstreamRuntimeUpdateReplicatesFromUs();
     mmOriginProgressCron();
     mmContentCron();
+    mmRepairRoundsCron();
     mmRepairCron();
     upstreamRuntimeSendClockHeartbeats();
     mmMeshCron();

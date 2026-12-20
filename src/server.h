@@ -2881,6 +2881,8 @@ struct valkeyServer {
     uint32_t debug_mm_map_pause : 1;
     /* Multi-master debug config: a wall clock reply of an upstream is handled as if it arrived this many us later. */
     long long debug_mm_wallclock_reply_delay;
+    /* Multi-master debug config: this many asks for a repair sync (+MMREPAIR replies) are lost, as on a link that closes. */
+    int debug_mm_repair_reply_drop;
     /* Debug config to override the failover delay (in ms). */
     int debug_cluster_failover_delay;
     /* Debug config to force the next failover election to run in a specific
