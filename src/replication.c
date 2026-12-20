@@ -7049,6 +7049,34 @@ void replicationMMFieldTtlCross(int dbid, robj *key, sds name) {
     if (r) mvccFieldTtlCross(dbid, key, name, r);
 }
 
+static int mvccKeyExpireAt(int dbid, robj *keyobj, long long when, mvccClock *at);
+static int mvccAfterExpire(uint64_t ts, const char *tie_break, const mvccClock *at, int late);
+
+/* The names of the elements of a key with an element clock after the clock (ts, tie_break), and with when >= 0 also after
+ * the expire of the key at the TTL when (mvccKeyExpireAt()) if that expire is before the clock: the full writes of
+ * elements that came after an expire are in the key that the expire made empty. Return their number (*names: free each
+ * name and the array). */
+int replicationMMElemsAfter(int dbid, robj *key, uint64_t ts, const char *tie_break, long long when, sds **names) {
+    *names = NULL;
+    mvccKeyElems *e = mvccGetKeyElems(dbid, key, 0);
+    if (e == NULL || dictSize(e->elems) == 0) return 0;
+    mvccClock at = {ts, (char *)tie_break}, ex = {0, NULL};
+    int late = when >= 0 ? mvccKeyExpireAt(dbid, key, when, &ex) : 0;
+    int by_expire = when >= 0 && mvccAfterExpire(ts, tie_break, &ex, late);
+    int n = 0;
+    dictIterator *di = dictGetIterator(e->elems);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        mvccClock *c = dictGetVal(de);
+        if (by_expire ? !mvccAfterExpire(c->ts, c->tie_break, &ex, late) : !mvccClockIsNewer(c->ts, c->tie_break, &at)) continue;
+        *names = zrealloc(*names, sizeof(sds) * (n + 1));
+        (*names)[n++] = sdsdup(dictGetKey(de));
+    }
+    dictReleaseIterator(di);
+    zfree(ex.tie_break);
+    return n;
+}
+
 /* A field TTL write stamps the field TTL register of each field, not the element clock: the TTL write does not make the
  * older partial writes of the field old, and they keep the TTL in clock order (mvccFieldTtlCross()). */
 static void mvccStampFieldTtlWrite(mvccKeyElems *e, struct serverCommand *cmd, robj **argv, int argc, int first, uint64_t ts, const char *tie_break) {

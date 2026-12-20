@@ -1625,6 +1625,28 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         }
         assert_equal OK [r debug mm-ops-check]
     }
+
+    test {MM ops: a key-level rewind across an entry that expired the key keeps the newer element writes in any order} {
+        set t [expr {[clock microseconds] + 70000000}]
+        set w "[expr {$t + 10}] PEXPIREAT KEY [expr {$t / 1000 + 50}]"
+        set cases [list \
+            sh [list "$t HSET KEY f 1"] [list $w "[expr {$t + 100000}] OP HINCRBY g 2" "[expr {$t + 200000}] OP HINCRBYFLOAT f 0.5" "[expr {$t + 300000}] HSET KEY h 1"] {hash {f 0.5 g 2 h 1}} \
+            hl [list "$t HSET KEY f 1"] [list $w "[expr {$t + 100000}] OP HINCRBY g 2" "[expr {$t + 200000}] HSET KEY h 1" "[expr {$t + 60000}] OP HINCRBY g 5"] {hash {g 7 h 1}} \
+            hd [list "$t HSET KEY f 1 h 9"] [list $w "[expr {$t + 100000}] OP HINCRBY g 2" "[expr {$t + 150000}] HSET KEY h 1" "[expr {$t + 200000}] HDEL KEY h" "[expr {$t + 60000}] OP HINCRBY g 5"] {hash {g 7}} \
+            zl [list "$t ZADD KEY 1 a"] [list $w "[expr {$t + 100000}] OP ZINCRBY 2 b" "[expr {$t + 200000}] ZADD KEY 1 c" "[expr {$t + 60000}] OP ZINCRBY 5 b"] {zset {c 1 b 7}} \
+            ex [list "$t HSET KEY f 1"] [list $w "[expr {$t + 40000}] HSET KEY e 1" "[expr {$t + 100000}] OP HINCRBY g 2" "[expr {$t + 200000}] HSET KEY h 1" "[expr {$t + 60000}] OP HINCRBY g 5"] {hash {g 7 h 1}} \
+        ]
+        foreach {name base frames want} $cases {
+            mmo_converge $peer o:kx:$name $base $frames
+            assert_equal [list {*}$want -1] [mmo_value r o:kx:$name:0]
+        }
+        foreach {name base frames want} $cases {
+            wait_for_condition 50 100 {[mmo_value $B o:kx:$name:0] eq [mmo_value r o:kx:$name:0]} else {
+                fail "o:kx:$name:0 differs: r=[mmo_value r o:kx:$name:0] B=[mmo_value $B o:kx:$name:0]"
+            }
+        }
+        assert_equal OK [r debug mm-ops-check]
+    }
 }}
 
 start_server {tags {"repl external:skip"} overrides {save {}}} {

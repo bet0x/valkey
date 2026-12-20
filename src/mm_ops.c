@@ -54,6 +54,7 @@ uint64_t replicationMMNextLocalClock(void);
 int replicationMMOpIsFresh(int dbid, robj *keyobj, sds elem, uint64_t ts, const char *tie_break);
 int replicationMMTtlWriteAfter(int dbid, robj *keyobj, uint64_t ts, const char *tie_break, uint64_t *wts, sds *wtb, long long *expire);
 int replicationMMWriteElems(struct serverCommand *cmd, robj **argv, int argc, sds **elems);
+int replicationMMElemsAfter(int dbid, robj *key, uint64_t ts, const char *tie_break, long long when, sds **names);
 int replicationMMFieldTtlRegs(int dbid, robj *key, uint64_t ts, const char *tie_break, sds *elems, int nelems, mmFieldTtlReg **out);
 void replicationMMFieldTtlCross(int dbid, robj *key, sds name);
 robj **replicationMMFullKeyArgv(int dbid, robj *key, int *argcp);
@@ -1480,6 +1481,94 @@ static void mmoSeqCross(mmoKey *k, mmoSeq *s) {
     s->ttl = 1;
 }
 
+/* The state of the elements of a key that full writes after a clock gave (mmoKeptSave()): an expire before them or the
+ * undo of such an expire does not change them. val NULL: the element is missing. ttl: the field TTL of a hash field. */
+typedef struct mmoKept {
+    int type;
+    int n;
+    sds *names;
+    robj **vals;
+    long long *ttls;
+} mmoKept;
+
+/* Save the elements of k with an element clock after the clock (ts, tb), or after the expire at the TTL when if that is
+ * before the clock (replicationMMElemsAfter()). */
+static void mmoKeptSave(mmoKey *k, mmoKept *kp, uint64_t ts, const char *tb, long long when) {
+    serverDb *db = createDatabaseIfNeeded(k->dbid);
+    robj *o = dbFind(db, objectGetVal(k->key));
+    memset(kp, 0, sizeof(*kp));
+    kp->type = o ? o->type : -1;
+    if (o && o->type != OBJ_HASH && o->type != OBJ_ZSET && o->type != OBJ_SET) return;
+    kp->n = replicationMMElemsAfter(k->dbid, k->key, ts, tb, when, &kp->names);
+    if (kp->n == 0) return;
+    kp->vals = zcalloc(sizeof(robj *) * kp->n);
+    kp->ttls = zmalloc(sizeof(long long) * kp->n);
+    server.mm_field_expire_hold++;
+    for (int i = 0; i < kp->n; i++) {
+        sds name = kp->names[i];
+        kp->ttls[i] = EXPIRY_NONE;
+        if (o == NULL) continue;
+        if (o->type == OBJ_HASH) {
+            unsigned char *vstr = NULL;
+            unsigned int vlen = 0;
+            long long vll = 0;
+            if (hashTypeGetValue(o, name, &vstr, &vlen, &vll, &kp->ttls[i]) == C_OK)
+                kp->vals[i] = createObject(OBJ_STRING, vstr ? sdsnewlen(vstr, vlen) : sdsfromlonglong(vll));
+        } else if (o->type == OBJ_ZSET) {
+            double score;
+            if (zsetScore(o, name, &score) == C_OK) kp->vals[i] = createStringObjectFromLongDouble(score, 0);
+        } else if (setTypeIsMember(o, name)) {
+            kp->vals[i] = createStringObject(name, sdslen(name));
+        }
+    }
+    server.mm_field_expire_hold--;
+}
+
+/* Give the saved elements their saved state again (a missing element is removed), and free kp. An element of a key with
+ * another type is not changed. */
+static void mmoKeptPut(mmoKey *k, mmoKept *kp) {
+    serverDb *db = createDatabaseIfNeeded(k->dbid);
+    server.mm_field_expire_hold++;
+    for (int i = 0; i < kp->n; i++) {
+        robj *o = dbFind(db, objectGetVal(k->key));
+        robj *v = kp->vals[i];
+        sds name = kp->names[i];
+        int type = o ? o->type : kp->type;
+        if ((o && v && o->type != kp->type) || (o == NULL && v == NULL) || (type != OBJ_HASH && type != OBJ_ZSET && type != OBJ_SET)) {
+            if (v) decrRefCount(v);
+            continue;
+        }
+        robj *elem = createStringObject(name, sdslen(name));
+        incrRefCount(k->key);
+        if (v == NULL) {
+            robj *argv[3] = {createStringObject(type == OBJ_HASH ? "HDEL" : (type == OBJ_ZSET ? "ZREM" : "SREM"), 4), k->key, elem};
+            mmoCallArgs(k->dbid, argv, 3);
+        } else if (type == OBJ_HASH) {
+            robj *argv[4] = {createStringObject("HSET", 4), k->key, elem, v};
+            if (kp->ttls[i] != EXPIRY_NONE) incrRefCount(elem);
+            mmoCallArgs(k->dbid, argv, 4);
+            if (kp->ttls[i] != EXPIRY_NONE) {
+                incrRefCount(k->key);
+                robj *targv[6] = {createStringObject("HPEXPIREAT", 10), k->key, createStringObjectFromLongLong(kp->ttls[i]),
+                                  createStringObject("FIELDS", 6), createStringObjectFromLongLong(1), elem};
+                mmoCallArgs(k->dbid, targv, 6);
+            }
+        } else if (type == OBJ_ZSET) {
+            robj *argv[4] = {createStringObject("ZADD", 4), k->key, v, elem};
+            mmoCallArgs(k->dbid, argv, 4);
+        } else {
+            decrRefCount(v);
+            robj *argv[3] = {createStringObject("SADD", 4), k->key, elem};
+            mmoCallArgs(k->dbid, argv, 3);
+        }
+    }
+    server.mm_field_expire_hold--;
+    for (int i = 0; i < kp->n; i++) sdsfree(kp->names[i]);
+    zfree(kp->names);
+    zfree(kp->vals);
+    zfree(kp->ttls);
+}
+
 /* Apply the write of an entry and keep its undo record. With s, a key with a TTL that is before the time of the entry is
  * expired first: the entry keeps the dump of the key, so that its undo can restore the key. A TTL that a write newer than
  * the entry set (s->pending) was not there in clock order: the entry then keeps the expire decision of its last run (a
@@ -1509,7 +1598,10 @@ static void mmoRun(mmoKey *k, mmoEntry *en, mmoSeq *s) {
         x->dump = payload.io.buffer.ptr;
         x->expire = when;
         en->flags |= MMO_EXPIRED;
+        mmoKept kept;
+        mmoKeptSave(k, &kept, en->ts, en->tb, when);
         dbDelete(db, k->key);
+        mmoKeptPut(k, &kept);
         signalModifiedKey(NULL, db, k->key);
     }
     int argc;
@@ -1700,11 +1792,14 @@ static void mmoUndo(mmoKey *k, mmoEntry *en) {
         }
     }
     if (en->flags & MMO_EXPIRED) {
+        mmoKept kept;
+        mmoKeptSave(k, &kept, en->ts, en->tb, -1);
         incrRefCount(k->key);
         robj *argv[5] = {createStringObject("RESTORE", 7), k->key, createStringObjectFromLongLong(0), createObject(OBJ_STRING, sdsdup(mmoDump(en))),
                          createStringObject("REPLACE", 7)};
         mmoCallArgs(k->dbid, argv, 5);
         if (dbFind(db, objectGetVal(k->key))) setExpire(NULL, db, k->key, mmoExpire(en));
+        mmoKeptPut(k, &kept);
     }
     mmoEnd(&ctx);
     mmo.undone++;
