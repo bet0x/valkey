@@ -221,6 +221,64 @@ start_server [list overrides $mm_part_overrides] {
         wait_for_digest_match [list $nodeA $nodeB]
     }
 
+    # Only the data of A to B stops (the frames of A go to B on the link through the proxy of A). A RESTORE of A gives
+    # the key a TTL of 300 ms, then B adds an element, and A gets it before the TTL ends. In clock order the expire of
+    # the TTL (a delete at its clock) removes the element. The old RESTORE comes to B after the TTL ended: B expires the
+    # key and sends MMEXPIRED; A applies it as its own expire and sends no MMEXPIRED. So B must not add the element again.
+    test {MM partition: an old full write whose TTL ended after a newer element write of the peer does not keep the element} {
+        set srcB [dict get [lindex $net 1] src]
+        foreach {k fill add} {
+            mm:ptl:rh {hset mm:ptl:src r 1} {hset mm:ptl:rh g 2}
+            mm:ptl:rz {zadd mm:ptl:src 1 r} {zadd mm:ptl:rz 2 g}
+            mm:ptl:rs {sadd mm:ptl:src r} {sadd mm:ptl:rs g}
+            mm:ptl:rl {rpush mm:ptl:src r} {rpush mm:ptl:rl g}
+            mm:ptl:rx {xadd mm:ptl:src 1-1 r 1} {xadd mm:ptl:rx 2-1 g 2}
+        } {
+            $nodeA {*}$fill
+            set payload [$nodeA dump mm:ptl:src]
+            $nodeA del mm:ptl:src
+            wait_for_digest_match [list $nodeA $nodeB]
+            mm_net_control [lindex $net 0] "cut $srcB drop"
+            $nodeA restore $k [expr {[clock milliseconds] + 300}] $payload replace absttl
+            after 5
+            $nodeB {*}$add
+            after 500
+            mm_net_heal $net
+            wait_for_condition 100 100 {
+                [$nodeA exists $k] == 0 && [$nodeB exists $k] == 0
+            } else {
+                fail "$k: a node keeps the key: A=[$nodeA type $k] B=[$nodeB type $k]"
+            }
+            wait_for_digest_match [list $nodeA $nodeB]
+        }
+
+        # B gets a clock 5 s after the wall time, so its element write is newer than the expire: it stays on both nodes.
+        set k mm:ptl:rn
+        $nodeA hset mm:ptl:src r 1
+        set payload [$nodeA dump mm:ptl:src]
+        $nodeA del mm:ptl:src
+        wait_for_digest_match [list $nodeA $nodeB]
+        mm_net_control [lindex $net 0] "cut $srcB drop"
+        $nodeA restore $k [expr {[clock milliseconds] + 300}] $payload replace absttl
+        after 5
+        set peer [valkey_client]
+        $peer select 9
+        assert_equal OK [$peer replconf capa rreplay-peer]
+        $peer rreplay [format %040d 306] 9 1 [expr {[clock microseconds] + 5000000}] SET mm:ptl:ahead 1
+        $peer close
+        $nodeB hset $k g 2
+        after 500
+        mm_net_heal $net
+        wait_for_condition 100 100 {
+            [$nodeA hgetall $k] eq {g 2} && [$nodeB hgetall $k] eq {g 2}
+        } else {
+            fail "the newer element is lost: A=[$nodeA hgetall $k] B=[$nodeB hgetall $k]"
+        }
+        assert_equal -1 [$nodeB pttl $k]
+        $nodeB del $k mm:ptl:ahead
+        wait_for_digest_match [list $nodeA $nodeB]
+    }
+
     mm_net_stop $net
 }
 }
