@@ -1940,6 +1940,7 @@ void whileBlockedCron(void) {
 }
 
 static void sendGetackToReplicas(void) {
+    if (replicationMMSendGetack()) return;
     robj *argv[3];
     argv[0] = shared.replconf;
     argv[1] = shared.getack;
@@ -2124,6 +2125,7 @@ void beforeSleep(struct aeEventLoop *eventLoop) {
         if (listLength(server.clients_waiting_acks) && prev_fsynced_reploff != server.fsynced_reploff) dont_sleep = 1;
     }
     replicationMMReleaseHeldReplies();
+    replicationMMGetackCheck();
     notifyReplyBlockingProgress();
 
     /* Handle writes with pending output buffers. */

@@ -489,6 +489,7 @@ typedef enum {
 #define REPLICA_CAPA_MM_HOLD_STALL (1 << 10) /* A multi-master peer link: it reads the stalled peers of +MMHOLD requests. */
 #define REPLICA_CAPA_MM_REF (1 << 11)        /* A multi-master replica: it takes a reference frame (MMREF) on the forward link of its primary. */
 #define REPLICA_CAPA_MM_REF_VIA (1 << 12)    /* A multi-master peer link: it reads +MMREFVIA and sends reference frames that name a via node. */
+#define REPLICA_CAPA_MM_GETACK (1 << 13)     /* A multi-master peer link: it reads +MMGETACK and sends REPLCONF ACK to its primary. */
 
 /* Replica capability strings */
 #define REPLICA_CAPA_SKIP_RDB_CHECKSUM_STR "skip-rdb-checksum" /* Supports skipping RDB checksum for sync requests. */
@@ -501,6 +502,7 @@ typedef enum {
 #define REPLICA_CAPA_MM_HOLD_STALL_STR "mm-hold-stall"
 #define REPLICA_CAPA_MM_REF_STR "mm-ref"
 #define REPLICA_CAPA_MM_REF_VIA_STR "mm-ref-via"
+#define REPLICA_CAPA_MM_GETACK_STR "mm-getack"
 
 /* Replica requirements */
 #define REPLICA_REQ_NONE 0
@@ -3873,6 +3875,8 @@ void replicationMMLinkSliceDone(monotime start);
 void replicationMMLinkSlicesStart(void);
 void replicationMMReleaseHeldReplies(void);
 void replicationMMNoteFack(void);
+void replicationMMGetackCheck(void);
+int replicationMMSendGetack(void);
 void replicationMMStreamFrameDone(long long prev_offset);
 void replicationMMMergeYield(unsigned long steps);
 void replicationMMMergeYieldUnit(void);

@@ -711,6 +711,16 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
     (`REPLCONF capa mm-ref-via` on the forward link). `INFO multimaster`: `mm_ref_via_sent` (own writes sent as a
     reference frame through a via node), `mm_ref_via_drops` (links closed because their via node stopped or is stalled),
     `mm_rx_echo_frames` (own frames that came back on the stream of the primary).
+27. `WAIT` and `WAITAOF` on a node with a primary. A multi-master node accepts `WAIT` and `WAITAOF` also when it has a
+    primary (a plain replica still gives the error of upstream). The node does not put `REPLCONF GETACK` in its
+    replication stream: in a cycle of primaries (A and B replicate from each other) it goes round without end. When a
+    client blocks, the node sends `+MMGETACK <offset>` on the forward links of its peers (the line is not in the
+    stream, no node relays it). A multi-master replica of the node sends `REPLCONF ACK` when it applied the stream up to
+    that offset, and with the AOF on one more ACK when its FACK offset (note 25) gets there. So `WAIT` returns when the
+    write applied on the replicas, `WAITAOF` when it is fsynced there (with `appendfsync always` some ms; with
+    `everysec` at the next fsync). A plain replica of the node and a node of an older version have no forward link that
+    reads the line (`REPLCONF capa mm-getack`); they count at their ACK of each second. A node without a primary puts
+    `REPLCONF GETACK` in its stream as upstream.
 
 ## 10) Multi-master between clusters (cluster mode)
 

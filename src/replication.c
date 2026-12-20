@@ -1359,9 +1359,9 @@ static void queueUpstreamForwardHandshake(client *c) {
     }
 
     {
-        const char *capa_argv[] = {"REPLCONF", "capa", REPLICA_CAPA_RREPLAY_PEER_STR, "capa", REPLICA_CAPA_MM_HOLD_ID_STR, "capa", REPLICA_CAPA_MM_HOLD_STALL_STR, "capa", REPLICA_CAPA_MM_REF_VIA_STR};
-        size_t capa_lens[] = {8, 4, strlen(REPLICA_CAPA_RREPLAY_PEER_STR), 4, strlen(REPLICA_CAPA_MM_HOLD_ID_STR), 4, strlen(REPLICA_CAPA_MM_HOLD_STALL_STR), 4, strlen(REPLICA_CAPA_MM_REF_VIA_STR)};
-        queueUpstreamForwardCommand(c, 9, capa_argv, capa_lens);
+        const char *capa_argv[] = {"REPLCONF", "capa", REPLICA_CAPA_RREPLAY_PEER_STR, "capa", REPLICA_CAPA_MM_HOLD_ID_STR, "capa", REPLICA_CAPA_MM_HOLD_STALL_STR, "capa", REPLICA_CAPA_MM_REF_VIA_STR, "capa", REPLICA_CAPA_MM_GETACK_STR};
+        size_t capa_lens[] = {8, 4, strlen(REPLICA_CAPA_RREPLAY_PEER_STR), 4, strlen(REPLICA_CAPA_MM_HOLD_ID_STR), 4, strlen(REPLICA_CAPA_MM_HOLD_STALL_STR), 4, strlen(REPLICA_CAPA_MM_REF_VIA_STR), 4, strlen(REPLICA_CAPA_MM_GETACK_STR)};
+        queueUpstreamForwardCommand(c, 11, capa_argv, capa_lens);
     }
     {
         const char *uuid_argv[] = {"REPLCONF", "uuid", server.mm_origin_id};
@@ -1505,6 +1505,7 @@ int replicationMMWallclockOf(valkeyUpstreamRuntime *runtime, long long *offset, 
 
 static void mmDigestUpstreamDiverged(valkeyUpstreamRuntime *runtime);
 static long long replicationMMAckOffset(long long reploff);
+static void mmGetackRequest(valkeyUpstreamRuntime *runtime, const char *buf, size_t len);
 
 static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
     if (runtime == NULL || runtime->replybuf == NULL) return C_OK;
@@ -1549,6 +1550,8 @@ static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
                     mmFlowReplyHold(runtime, runtime->replybuf + 8, line_len - 8);
                 } else if (line_len > 11 && !strncmp(runtime->replybuf, "+MMAPPLIED ", 11)) {
                     upstreamRuntimeApplied(runtime, runtime->replybuf + 11, line_len - 11);
+                } else if (line_len > 10 && !strncmp(runtime->replybuf, "+MMGETACK ", 10)) {
+                    mmGetackRequest(runtime, runtime->replybuf + 10, line_len - 10);
                 } else if (line_len == 10 + CONFIG_RUN_ID_SIZE && !strncmp(runtime->replybuf, "+MMREFVIA ", 10)) {
                     memcpy(runtime->mm_ref_via, runtime->replybuf + 10, CONFIG_RUN_ID_SIZE);
                     runtime->mm_ref_via[CONFIG_RUN_ID_SIZE] = '\0';
@@ -18713,6 +18716,66 @@ static long long replicationMMFackOffset(client *p) {
     return mm_fack_off;
 }
 
+static long long mm_getack_off = -1;
+static uint64_t mm_getack_client = 0;
+static int mm_getack_acked = 0;
+
+/* "+MMGETACK <offset>" on the forward link to the primary of this node: the primary has a client in WAIT or WAITAOF
+ * and wants an ACK when this node applied its stream up to offset. The request does not go in the replication stream
+ * (a node with a primary does not feed REPLCONF GETACK: in a cycle of primaries it goes round without end). A request
+ * on the forward link to another upstream has no effect. */
+static void mmGetackRequest(valkeyUpstreamRuntime *runtime, const char *buf, size_t len) {
+    client *p = server.primary;
+    long long off;
+    if (!string2ll(buf, len, &off) || off < 0 || p == NULL || p->repl_data == NULL ||
+        !upstreamRuntimeIsCurrentPrimary(runtime))
+        return;
+    if (p->id != mm_getack_client) {
+        mm_getack_client = p->id;
+        mm_getack_off = -1;
+    }
+    if (off > mm_getack_off) {
+        mm_getack_off = off;
+        mm_getack_acked = 0;
+    }
+}
+
+/* Send the ACK that the primary asked for with +MMGETACK: one ACK when the applied offset (replicationMMAckOffset())
+ * reaches the requested offset, and with the AOF on one more ACK when the FACK offset reaches it (WAITAOF). Called in
+ * beforeSleep() after the AOF write and the update of the fsynced offset. */
+void replicationMMGetackCheck(void) {
+    client *p = server.primary;
+    if (mm_getack_off < 0) return;
+    if (!server.active_replica || !server.multi_master || p == NULL || p->repl_data == NULL ||
+        p->id != mm_getack_client) {
+        mm_getack_off = -1;
+        return;
+    }
+    if (p->flag.pre_psync || replicationMMAckOffset(p->repl_data->reploff) < mm_getack_off) return;
+    int fack_done = server.fsynced_reploff == -1 || replicationMMFackOffset(p) >= mm_getack_off;
+    if (!mm_getack_acked || fack_done) replicationSendAck();
+    mm_getack_acked = 1;
+    if (fack_done) mm_getack_off = -1;
+}
+
+/* A multi-master node with a primary does not feed REPLCONF GETACK in its replication stream: it asks each peer link
+ * that reads +MMGETACK (a node that sends its frames to this node, also each multi-master replica of this node) for an
+ * ACK of the current offset. Only the replicas of this node answer. The other replicas send their ACK each second.
+ * Returns 0 if the node feeds REPLCONF GETACK in its stream as usual. */
+int replicationMMSendGetack(void) {
+    if (!server.active_replica || !server.multi_master || server.primary_host == NULL) return 0;
+    listIter li;
+    listNode *ln;
+    listRewind(server.clients, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        client *c = listNodeValue(ln);
+        if (!clientIsRReplayPeerLink(c) || c->flag.close_asap || !(c->repl_data->replica_capa & REPLICA_CAPA_MM_GETACK))
+            continue;
+        addReplyStatusFormat(c, "MMGETACK %lld", server.primary_repl_offset);
+    }
+    return 1;
+}
+
 static void rreplayHeldRepliesFree(client *c) {
     if (c->repl_data->mm_held_replies == NULL) return;
     listNode *ln = rreplay_held_clients ? listSearchKey(rreplay_held_clients, c) : NULL;
@@ -19153,6 +19216,8 @@ void replconfCommand(client *c) {
                 c->repl_data->replica_capa |= REPLICA_CAPA_MM_REF;
             else if (!strcasecmp(objectGetVal(c->argv[j + 1]), REPLICA_CAPA_MM_REF_VIA_STR))
                 c->repl_data->replica_capa |= REPLICA_CAPA_MM_REF_VIA;
+            else if (!strcasecmp(objectGetVal(c->argv[j + 1]), REPLICA_CAPA_MM_GETACK_STR))
+                c->repl_data->replica_capa |= REPLICA_CAPA_MM_GETACK;
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "ack")) {
             /* REPLCONF ACK is used by replica to inform the primary the amount
              * of replication stream that it processed so far. It is an
@@ -25062,7 +25127,7 @@ void waitCommand(client *c) {
     long numreplicas, ackreplicas;
     long long offset = getClientWriteOffset(c);
 
-    if (server.primary_host) {
+    if (server.primary_host && !(server.active_replica && server.multi_master)) {
         addReplyError(
             c, "WAIT cannot be used with replica instances. Please also note that if a replica is configured to be "
                "writable (which is not the default) writes to replicas are just local and are not propagated.");
@@ -25103,7 +25168,7 @@ void waitaofCommand(client *c) {
     if (getRangeLongFromObjectOrReply(c, c->argv[2], 0, INT_MAX, &numreplicas, NULL) != C_OK) return;
     if (getTimeoutFromObjectOrReply(c, c->argv[3], &timeout, UNIT_MILLISECONDS) != C_OK) return;
 
-    if (server.primary_host) {
+    if (server.primary_host && !(server.active_replica && server.multi_master)) {
         addReplyError(c, "WAITAOF cannot be used with replica instances. Please also note that writes to replicas are "
                          "just local and are not propagated.");
         return;

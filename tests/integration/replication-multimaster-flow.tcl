@@ -1663,3 +1663,82 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 }
 }
 }
+
+# WAIT and WAITAOF on a multi-master node with a primary: A and B replicate from each other, R is a plain replica of A.
+# A does not feed REPLCONF GETACK in its stream (in the cycle of primaries it goes round without end). A asks the peer
+# links for an ACK (+MMGETACK), and B sends its ACK (and its FACK after the fsync) at once, not at the ACK of each
+# second. R has no forward link and sends its ACK each second.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 repl-ping-replica-period 60 appendonly yes appendfsync always}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 repl-ping-replica-period 60 appendonly yes appendfsync always}} {
+start_server {overrides {save {} repl-ping-replica-period 60}} {
+    set A [srv -2 client]
+    set B [srv -1 client]
+    set R [srv 0 client]
+    foreach n [list $A $B $R] { $n select 9 }
+    $A replicaof add [srv -1 host] [srv -1 port]
+    $B replicaof add [srv -2 host] [srv -2 port]
+    wait_for_condition 300 100 {
+        [mmf_info $A active_upstream_runtime_links] == 1 && [mmf_info $B active_upstream_runtime_links] == 1
+    } else {
+        fail "the links did not connect"
+    }
+    $R replicaof [srv -2 host] [srv -2 port]
+    wait_for_condition 100 100 {[status $R master_link_status] eq {up}} else {fail "R did not connect"}
+    $A set w:ready 1
+    wait_for_condition 100 100 {[$B get w:ready] eq {1} && [$R get w:ready] eq {1}} else {fail "no replication"}
+    wait_for_condition 100 100 {[mmf_replica_ack $A [srv -1 port]] > 0 && [mmf_replica_ack $A [srv 0 port]] > 0} else {
+        fail "no ACK from the replicas of A"
+    }
+
+    test {MM WAIT: WAIT on a node with a primary gets the ACK of its multi-master replica at once} {
+        assert_equal [srv -1 port] [status $A master_port]
+        for {set i 0} {$i < 5} {incr i} {
+            $A set w:wait:$i v
+            set t0 [clock milliseconds]
+            set n [$A wait 1 5000]
+            set ms [expr {[clock milliseconds] - $t0}]
+            assert_morethan_equal $n 1
+            assert_lessthan $ms 200
+        }
+    }
+
+    test {MM WAIT: WAITAOF on a node with a primary gets the FACK of its multi-master replica at once} {
+        for {set i 0} {$i < 5} {incr i} {
+            $A set w:waitaof:$i v
+            set t0 [clock milliseconds]
+            set r [$A waitaof 1 1 5000]
+            set ms [expr {[clock milliseconds] - $t0}]
+            assert_equal 1 [lindex $r 0]
+            assert_morethan_equal [lindex $r 1] 1
+            assert_lessthan $ms 200
+        }
+    }
+
+    test {MM WAIT: the ACK requests of WAIT do not go in the replication stream} {
+        # While no client writes, only the cover claim of each second (about 220 bytes) goes in the streams. Compare the
+        # growth of the streams during 40 WAIT with the growth in the same time without WAIT: a GETACK in the stream for
+        # each WAIT adds 40 x 37 bytes (and goes round without end between A and B).
+        set offA [status $A master_repl_offset]
+        set offB [status $B master_repl_offset]
+        set t0 [clock milliseconds]
+        for {set i 0} {$i < 40} {incr i} {
+            assert_lessthan_equal [$A wait 3 10] 2
+        }
+        set ms [expr {[clock milliseconds] - $t0}]
+        set waitA [expr {[status $A master_repl_offset] - $offA}]
+        set waitB [expr {[status $B master_repl_offset] - $offB}]
+        set offA [status $A master_repl_offset]
+        set offB [status $B master_repl_offset]
+        after $ms
+        set idleA [expr {[status $A master_repl_offset] - $offA}]
+        set idleB [expr {[status $B master_repl_offset] - $offB}]
+        assert_lessthan [expr {$waitA - $idleA}] 740
+        assert_lessthan [expr {$waitB - $idleB}] 740
+    }
+
+    test {MM WAIT: WAIT on a plain replica is still an error} {
+        assert_error {*WAIT cannot be used with replica instances*} {$R wait 1 100}
+    }
+}
+}
+}
