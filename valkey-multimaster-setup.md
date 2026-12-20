@@ -687,6 +687,12 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
     active replica without multi-master applies the frames as before. An active replica without multi-master applies the
     frames as before also when it is a replica of a multi-master node. A replica of an older version answers an error
     to `MVCCSTATE RULES` and applies the frames as before: upgrade the replicas with their primary.
+    The RDB and the AOF base of a replica have all key clocks: `mvcc-rdb-clock-max-entries` applies only to a
+    multi-master node. A replica has no restart repair and can continue with a partial sync after a restart from its
+    RDB or AOF, so each key needs its clock there: else a stale frame that the primary relays applies on the replica.
+    Cost: for each key clock the file has the key name and about 25 bytes (with a tie-break string, the key name and
+    about 70 bytes more), and the save uses 16 bytes of memory (as a full sync). The replica keeps these clocks in
+    memory also without this rule.
 
 24. Conditional writes. A write with a condition goes to the peers only if it changed the data on its node, and each
     peer applies it as the plain write, because the origin applied it: `SETNX` as `SET`, `MSETNX` as `MSET`, `SET` and

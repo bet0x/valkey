@@ -1486,6 +1486,18 @@ static int mvccPersistEntrySortDesc(const void *a, const void *b) {
     return 0;
 }
 
+/* The number of key clocks (the newest) that a save keeps. A save for replication keeps all clocks. A save on disk of
+ * an active multi-master node keeps mvcc-rdb-clock-max-entries clocks: after a restart its first sync is a
+ * full sync with merge, which gives the keys their clocks again. Each other node keeps all clocks: a replica has no
+ * such repair and can continue with a partial sync after a restart from its RDB or AOF, and on a key without a clock
+ * a stale frame of its primary applies. */
+static unsigned long mvccPersistClockCap(int rdbflags, unsigned long count) {
+    if ((rdbflags & RDBFLAGS_REPLICATION) || !(server.active_replica && server.multi_master)) return count;
+    if (server.mvcc_rdb_clock_max_entries <= 0) return 0;
+    unsigned long long configured_cap = (unsigned long long)server.mvcc_rdb_clock_max_entries;
+    return configured_cap > ULONG_MAX ? ULONG_MAX : (unsigned long)configured_cap;
+}
+
 static int rdbSaveInfoEnsureMastersCapacity(rdbSaveInfo *rsi, int count) {
     if (rsi == NULL || count < 0 || count > RDB_REPL_MASTERS_MAX) return C_ERR;
     if (count <= rsi->repl_masters_count) return C_OK;
@@ -1750,14 +1762,7 @@ int rdbSaveInfoAuxFields(rio *rdb, int rdbflags, rdbSaveInfo *rsi) {
         if (rdbSaveAuxFieldStrInt(rdb, "mvcc-keys-count", mvcc_count) == -1) return -1;
         server.mvcc_rdb_clock_entries_dropped_last_save = 0;
         if (mvcc_count) {
-            unsigned long cap = 0;
-            if (rdbflags & RDBFLAGS_REPLICATION) {
-                cap = mvcc_count;
-            } else if (server.mvcc_rdb_clock_max_entries > 0) {
-                unsigned long long configured_cap = (unsigned long long)server.mvcc_rdb_clock_max_entries;
-                cap = configured_cap > ULONG_MAX ? ULONG_MAX : (unsigned long)configured_cap;
-            }
-
+            unsigned long cap = mvccPersistClockCap(rdbflags, mvcc_count);
             unsigned long heap_cap = min(cap, mvcc_count);
             mvccPersistEntry *heap = heap_cap ? zmalloc(sizeof(*heap) * heap_cap) : NULL;
             unsigned long heap_size = 0;

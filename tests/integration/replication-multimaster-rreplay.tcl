@@ -305,6 +305,8 @@ start_server {tags {"repl external:skip"}} {
         }
 
         test {RDB MVCC cap persists newest key clocks first} {
+            $node0 config set active-replica yes
+            $node0 config set multi-master yes
             $node1 replicaof $node0_host $node0_port
             wait_for_condition 100 100 {
                 [s 0 master_link_status] eq {up}

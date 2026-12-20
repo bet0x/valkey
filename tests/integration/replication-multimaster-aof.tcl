@@ -433,6 +433,77 @@ start_server {overrides {save {}}} {
 }
 }
 
+# A plain replica has no restart repair, and after a restart from its RDB or its AOF it continues with a partial sync.
+# So its save keeps all key clocks, also with a low mvcc-rdb-clock-max-entries: a stale frame that its primary relays
+# after the restart must not apply on the replica (here the key with the oldest clock, which a cap drops first).
+proc mmr_cap_case {N kind save} {
+    set p [valkey_client -1]
+    $p select 9
+    assert_equal OK [$p replconf capa rreplay-peer]
+    set origin [format %040d [expr {245000 + [string length $kind]}]]
+    set ts [clock microseconds]
+    set rid 0
+    $p rreplay $origin 9 [incr rid] [expr {$ts + 5000}] SET $kind:old new
+    for {set i 0} {$i < 20} {incr i} {
+        $p rreplay $origin 9 [incr rid] [expr {$ts + 10000 + $i}] SET $kind:k$i v
+    }
+    $N incr $kind:sentinel
+    set R [srv 0 client]
+    wait_for_condition 100 100 {[$R get $kind:sentinel] eq [$N get $kind:sentinel]} else {fail "the frames did not reach the replica"}
+    eval $save
+    set dropped [status $R mvcc_rdb_clock_entries_dropped_last_save]
+    set partial [status $N sync_partial_ok]
+    set full [status $N sync_full]
+    $R config rewrite
+    exec kill -9 [srv 0 pid]
+    restart_server 0 true false
+    set R [srv 0 client]
+    $R select 9
+    wait_for_condition 100 100 {[status $R master_link_status] eq {up}} else {fail "the replica did not connect again"}
+    assert_equal [list [expr {$partial + 1}] $full] [list [status $N sync_partial_ok] [status $N sync_full]]
+    set stale [status $N rreplay_stale_relayed]
+    $p rreplay $origin 9 [incr rid] [expr {$ts + 1000}] SET $kind:old stale
+    $p close
+    $N incr $kind:sentinel
+    wait_for_condition 100 100 {[$R get $kind:sentinel] eq [$N get $kind:sentinel]} else {fail "the frame did not reach the replica"}
+    assert_equal [expr {$stale + 1}] [status $N rreplay_stale_relayed]
+    assert_equal {new new} [list [$N get $kind:old] [$R get $kind:old]]
+    assert_equal 0 $dropped
+    assert_equal [lrange [mm_aof_state $N] 0 2] [lrange [mm_aof_state $R] 0 2]
+    wait_for_condition 100 100 {[status $R mm_digest] ne {}} else {fail "the replica has no mm_digest"}
+    assert_equal [status $N mm_digest] [status $R mm_digest]
+}
+
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} mvcc-rdb-clock-max-entries 10}} {
+    set N [srv -1 client]
+    set R [srv 0 client]
+    $N select 9
+    $R select 9
+    $R replicaof [srv -1 host] [srv -1 port]
+    wait_for_condition 100 100 {[status $R master_link_status] eq {up}} else {fail "the replica did not connect"}
+
+    test {MM RDB: a plain replica keeps all key clocks in its RDB and a relayed stale frame stays stale after a partial sync} {
+        mmr_cap_case $N rdb {$R save}
+    }
+}
+}
+
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} appendonly yes appendfsync always aof-use-rdb-preamble yes aof-replication-offset yes mvcc-rdb-clock-max-entries 10}} {
+    set N [srv -1 client]
+    set R [srv 0 client]
+    $N select 9
+    $R select 9
+    $R replicaof [srv -1 host] [srv -1 port]
+    wait_for_condition 100 100 {[mmr_aof_idle $R]} else {fail "the replica did not connect"}
+
+    test {MM AOF: a plain replica keeps all key clocks in its AOF base and a relayed stale frame stays stale after a partial sync} {
+        mmr_cap_case $N aof {$R bgrewriteaof; waitForBgrewriteaof $R}
+    }
+}
+}
+
 # A plain replica of a multi-master node keeps the field TTL registers in its AOF (the base of a rewrite and the
 # records). The replica becomes a multi-master node after a restart from its AOF, and a late write that is older than
 # a register gives the field the TTL of the clock order.
