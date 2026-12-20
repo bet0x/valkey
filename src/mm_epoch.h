@@ -19,7 +19,7 @@ struct serverCommand;
 void mmEpochToggleKey(int dbid, const char *name, size_t len, uint64_t h);
 void mmEpochToggleComposed(const char *mvcc_key, size_t len, uint64_t h);
 void mmEpochKeyClockChange(const char *mvcc_key, size_t len, uint64_t old_h, uint64_t new_h);
-void mmEpochKeyChanged(struct serverDb *db, struct serverObject *key, struct serverObject *old, struct serverObject *val);
+void mmEpochKeyChanged(struct serverDb *db, struct serverObject *key, struct serverObject *old, struct serverObject *val, int expired);
 void mmEpochExpireChanged(struct serverDb *db, struct serverObject *key, long long old_when, long long new_when);
 void mmEpochSettle(void);
 void mmEpochInvalidate(void);

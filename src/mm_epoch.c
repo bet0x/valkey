@@ -12,18 +12,25 @@
  * digest is the XOR of the term of each key in the state of the cut, without:
  * - a key that got a write with a clock in the last second before T (its key clock is in that second, or a write of
  *   that second did not change its key clock): a frame of that second can come late, after a newer write of the key
- * - the key clock of a key with a TTL and of a deleted key: each node expires keys and removes tombstones at its own time
- * The term of a key is the XOR of its key clock hash, its list term and its content term (the parts of the MM digest).
+ * - a deleted key: each node removes tombstones at its own time
+ * - a key with a TTL whose expire clock (mmExpireClock()) is lower than T: the expire is a delete with that clock on
+ *   all nodes, but each node does it at its own time
+ * The term of a key is the XOR of its key clock hash, its list term, its content term (the parts of the MM digest) and,
+ * for a key with a TTL, a hash of its absolute TTL.
  * A key clock with the mark of a tombstone that a partial write passed (a counter made again after a flush) has no
  * hash in the MM digest, and each node removes it at its own time: the key is in the window of a key without a key
  * clock (the old part).
  *
  * The node keeps for each database the sum of the terms of its keys (the total), and for each second of the clock after
  * the line of the oldest tracked epoch the sum of the keys with a key clock in that second (a window). The sum of the
- * old keys of an epoch is the total without the windows from one second before its boundary. A write at or after the boundary to a key
- * with an old key clock changes the key after the cut: the epoch keeps the term of the key from before the write
- * (frozen). A write of the last second before the boundary that comes after that write excludes the key, as on a node
- * that got the writes in order. An older write that comes after it makes the epoch not valid.
+ * old keys of an epoch is the total without the windows from one second before its boundary. A key with a TTL is also
+ * in the sum of its expire bucket: the second of its expire clock, but not before the second after its key clock (the
+ * expire index). An epoch removes the buckets before its boundary: a key with an old key clock and an expire clock
+ * lower than T is in the old part and in such a bucket, and a key with a newer key clock is only in its window.
+ * A write at or after the boundary to a key with an old key clock changes the key after the cut: the epoch keeps the
+ * part of the key in its cut from before the write (frozen). A write of the last second before the boundary that comes
+ * after that write excludes the key, as on a node that got the writes in order. An older write that comes after it
+ * makes the epoch not valid. The expire of a key changes it at its expire clock, not at the time of this node.
  *
  * A flush (FLUSHDB, FLUSHALL) is an event of the cut with its clock F: it removes the totals and the windows of its
  * databases in one step. An epoch with its boundary after F has the flush in its cut. An epoch with its boundary at or
@@ -57,6 +64,7 @@ typedef struct mmeWindows {
 
 typedef struct mmePending {
     uint64_t clock;
+    long long when;
     uint64_t delta;
     uint64_t cause;
     int stamped;
@@ -98,6 +106,8 @@ static struct {
     int ndbs;
     mmeWindows win;
     mmeWindows chk;
+    rax *ex;
+    rax *chk_ex;
     long long line;
     dict *pending;
     uint64_t unit_ts;
@@ -199,12 +209,124 @@ static int mmeDbOf(const char *mk, size_t len) {
     return id < (uint64_t)server.dbnum ? (int)id : -1;
 }
 
-/* Change the term of a key of the database db with the key clock clock by h: the total of db and the window. */
-static void mmeToggle(int db, uint64_t clock, uint64_t h) {
+#define MME_NO_TTL LLONG_MIN
+#define MME_WHEN_LOOKUP (LLONG_MIN + 1)
+#define MME_EX_KEY 12
+
+/* The expire bucket of a key with the key clock clock and the absolute TTL when (ms, -1: none): the second of its expire
+ * clock, but not before the second after its key clock. MME_NO_TTL for a key without a TTL. */
+static long long mmeBucket(uint64_t clock, long long when) {
+    if (when < 0) return MME_NO_TTL;
+    long long ew = mmeWin(mmExpireClock(when)), cw = mmeWin(clock) + 1;
+    return ew > cw ? ew : cw;
+}
+
+static void mmeExKey(unsigned char k[MME_EX_KEY], int db, long long b) {
+    uint32_t d = htonl((uint32_t)db);
+    uint64_t v = htonu64((uint64_t)b ^ (1ULL << 63));
+    memcpy(k, &d, sizeof(d));
+    memcpy(k + sizeof(d), &v, sizeof(v));
+}
+
+static long long mmeExBucketOf(const unsigned char *k) {
+    uint64_t v;
+    memcpy(&v, k + sizeof(uint32_t), sizeof(v));
+    return (long long)(ntohu64(v) ^ (1ULL << 63));
+}
+
+/* Change the sum of the expire bucket b of the database db in the index r by h. */
+static void mmeExToggle(rax **r, int db, long long b, uint64_t h) {
+    if (h == 0 || db < 0 || b == MME_NO_TTL) return;
+    if (*r == NULL) *r = raxNew();
+    unsigned char k[MME_EX_KEY];
+    mmeExKey(k, db, b);
+    void *v = NULL;
+    if (raxFind(*r, k, sizeof(k), &v)) {
+        uint64_t *x = v;
+        *x ^= h;
+        if (*x == 0) {
+            raxRemove(*r, k, sizeof(k), NULL);
+            zfree(x);
+        }
+        return;
+    }
+    uint64_t *x = zmalloc(sizeof(*x));
+    *x = h;
+    raxInsert(*r, k, sizeof(k), x, NULL);
+}
+
+/* The sum of the expire buckets up to maxb of the database dbnum (-1: all) in the index r. */
+static uint64_t mmeExSum(rax *r, int dbnum, long long maxb) {
+    if (r == NULL) return 0;
+    uint64_t x = 0;
+    for (int d = 0; d < server.dbnum; d++) {
+        if (dbnum != -1 && d != dbnum) continue;
+        unsigned char k[MME_EX_KEY];
+        mmeExKey(k, d, MME_NO_TTL);
+        raxIterator it;
+        raxStart(&it, r);
+        raxSeek(&it, ">=", k, sizeof(k));
+        while (raxNext(&it)) {
+            if (it.key_len != MME_EX_KEY || memcmp(it.key, k, sizeof(uint32_t)) != 0 || mmeExBucketOf(it.key) > maxb) break;
+            x ^= *(uint64_t *)it.data;
+        }
+        raxStop(&it);
+    }
+    return x;
+}
+
+/* Remove the expire buckets of the database dbnum (-1: all) from the index r. */
+static void mmeExDrop(rax **r, int dbnum) {
+    if (*r == NULL) return;
+    if (dbnum == -1) {
+        raxFreeWithCallback(*r, zfree);
+        *r = NULL;
+        return;
+    }
+    unsigned char k[MME_EX_KEY];
+    mmeExKey(k, dbnum, MME_NO_TTL);
+    while (1) {
+        raxIterator it;
+        raxStart(&it, *r);
+        raxSeek(&it, ">=", k, sizeof(k));
+        int found = raxNext(&it) && it.key_len == MME_EX_KEY && memcmp(it.key, k, sizeof(uint32_t)) == 0;
+        unsigned char key[MME_EX_KEY];
+        void *data = NULL;
+        if (found) {
+            memcpy(key, it.key, sizeof(key));
+            data = it.data;
+        }
+        raxStop(&it);
+        if (!found) break;
+        raxRemove(*r, key, sizeof(key), NULL);
+        zfree(data);
+    }
+}
+
+/* Return 1 if the indexes a and b have the same buckets with the same sums. */
+static int mmeExEqual(rax *a, rax *b) {
+    if ((a ? raxSize(a) : 0) != (b ? raxSize(b) : 0)) return 0;
+    if (a == NULL) return 1;
+    int equal = 1;
+    raxIterator it;
+    raxStart(&it, a);
+    raxSeek(&it, "^", NULL, 0);
+    while (equal && raxNext(&it)) {
+        void *v = NULL;
+        if (!raxFind(b, it.key, it.key_len, &v) || *(uint64_t *)v != *(uint64_t *)it.data) equal = 0;
+    }
+    raxStop(&it);
+    return equal;
+}
+
+/* Change the term of a key of the database db with the key clock clock and the absolute TTL when by h: the total of db,
+ * the window and the expire bucket. */
+static void mmeToggle(int db, uint64_t clock, long long when, uint64_t h) {
     if (h == 0 || db < 0) return;
     mmeEnsureTotals();
     mme.tot[db] ^= h;
     mmeWindowToggle(db, mmeWin(clock), h);
+    mmeExToggle(&mme.ex, db, mmeBucket(clock, when), h);
 }
 
 /* Remove the totals and the windows of the database dbnum (-1: all). */
@@ -216,6 +338,7 @@ static void mmeDropDbs(int dbnum) {
     for (int i = 0; i < mme.win.n; i++)
         if (dbnum != -1 && mme.win.win[i].db != dbnum) mme.win.win[n++] = mme.win.win[i];
     mme.win.n = n;
+    mmeExDrop(&mme.ex, dbnum);
 }
 
 static sds mmeCompose(int dbid, const char *name, size_t len) {
@@ -258,19 +381,42 @@ static robj *mmeLookup(sds mk, int *dbid) {
     return dbFind(server.db[id], mme.name);
 }
 
-/* Return 1 if the key clock of the key is in its term: the key exists and has no TTL. */
+/* Return 1 if the key of mk exists and has no TTL: a rebuild walks the keys with a TTL apart (mmeRebuildTtl()). */
 static int mmeClockCounts(sds mk) {
     robj *o = mmeLookup(mk, NULL);
     return o != NULL && objectGetExpire(o) == -1;
 }
 
-/* The term of a key now: the hash of its key clock, its list term and its content term, if it exists without a TTL. */
+/* Return 1 if the key of mk exists: only an existing key has a term. */
+static int mmeExists(sds mk) {
+    return mmeLookup(mk, NULL) != NULL;
+}
+
+/* The absolute TTL of the key of mk, -1 if it has none or does not exist. */
+static long long mmeExpireOf(sds mk) {
+    robj *o = mmeLookup(mk, NULL);
+    return o ? objectGetExpire(o) : -1;
+}
+
+/* The term of a key now: the hash of its key clock, its list term, its content term and the hash of its TTL, 0 if it
+ * does not exist. */
 static uint64_t mmeKeyTerm(sds mk) {
     mme.walks++;
     int dbid = 0;
     robj *o = mmeLookup(mk, &dbid);
-    if (o == NULL || objectGetExpire(o) != -1) return 0;
-    return replicationMMKeyClockTerm(mk) ^ mmListKeyTerm(mk) ^ mmContentKeyTerm(dbid, mme.name, o);
+    if (o == NULL) return 0;
+    long long when = objectGetExpire(o);
+    return replicationMMKeyClockTerm(mk) ^ mmListKeyTerm(mk) ^ mmContentKeyTerm(dbid, mme.name, o) ^ replicationMMTtlTerm(mk, when);
+}
+
+/* The part of the key mk in the cut of the epoch j now: its term if its key clock is older than the last second before
+ * the boundary and it has no TTL or its expire bucket is at or after the boundary. */
+static uint64_t mmeContrib(sds mk, long long j) {
+    uint64_t clock = mmeClockOf(mk);
+    if (mmeWin(clock) >= j - 1) return 0;
+    long long when = mmeExpireOf(mk);
+    if (when != -1 && mmeBucket(clock, when) <= j - 1) return 0;
+    return mmeKeyTerm(mk);
 }
 
 /* ---------------------------------------------------------------------------------------------------------------- */
@@ -359,13 +505,14 @@ void mmEpochInvalidate(void) {
     mmeInvalidateEpochs();
 }
 
-/* Change the term of the key mk by h. The change goes to the window of the key clock that the key had at its first
- * change of this execution unit, as all its changes up to mmEpochSettle(). The cause of the change is the clock of the
+/* Change the term of the key mk by h. The change goes to the window of the key clock and to the expire bucket that the
+ * key had at its first change of this execution unit (when: its TTL then, MME_WHEN_LOOKUP: its TTL now), as all its
+ * changes up to mmEpochSettle(). The cause of the change is the clock of the
  * write that names the key (mmEpochWriteTouched(): an applied frame, or a local write when it is propagated), not the
  * time of the change: a write in a transaction has the clock of the transaction, and the list term of a frame changes
  * at the end of the execution unit. A change of a key that no write of the execution unit names gets the highest clock
  * of its writes, and without a write the current clock. */
-static void mmeRoute(sds mk, uint64_t h) {
+static void mmeRoute(sds mk, uint64_t h, long long when) {
     uint64_t cause = mmeNow();
     mmeObserve(cause);
     if (mme.pending == NULL) mme.pending = dictCreate(&sdsKeyHeapPointerValueDictType);
@@ -381,6 +528,7 @@ static void mmeRoute(sds mk, uint64_t h) {
         }
         pe = zmalloc(sizeof(*pe));
         pe->clock = mmeClockOf(mk);
+        pe->when = when == MME_WHEN_LOOKUP ? mmeExpireOf(mk) : when;
         pe->delta = 0;
         pe->cause = cause;
         pe->stamped = 0;
@@ -388,20 +536,20 @@ static void mmeRoute(sds mk, uint64_t h) {
     }
     if (cause > pe->cause) pe->cause = cause;
     pe->delta ^= h;
-    mmeToggle(mmeDbOf(mk, sdslen(mk)), pe->clock, h);
+    mmeToggle(mmeDbOf(mk, sdslen(mk)), pe->clock, pe->when, h);
 }
 
 /* A content term of the key name in the database dbid changed by h (mm_content.c). */
 void mmEpochToggleKey(int dbid, const char *name, size_t len, uint64_t h) {
     if (h == 0 || !mmeRouting()) return;
-    mmeRoute(mmeCompose(dbid, name, len), h);
+    mmeRoute(mmeCompose(dbid, name, len), h, MME_WHEN_LOOKUP);
 }
 
-/* A list term changed by h (mm_list.c). It counts only for a key that exists without a TTL. */
+/* A list term changed by h (mm_list.c). It counts only for a key that exists. */
 void mmEpochToggleComposed(const char *mvcc_key, size_t len, uint64_t h) {
     if (h == 0 || !mmeRouting()) return;
     sds mk = mmeComposed(mvcc_key, len);
-    if (mmeClockCounts(mk)) mmeRoute(mk, h);
+    if (mmeExists(mk)) mmeRoute(mk, h, MME_WHEN_LOOKUP);
 }
 
 /* Stop (on 1) or start again (on 0) the changes, while a digest is computed again with the same result
@@ -411,39 +559,52 @@ void mmEpochPause(int on) {
 }
 
 /* The key clock entry of a key changes from the hash old_h to new_h (0: no entry). Call it before the table changes, so
- * the key keeps its old window up to mmEpochSettle(). The key clock of a key that does not count has no term. */
+ * the key keeps its old window up to mmEpochSettle(). The key clock of a key that does not exist has no term. */
 void mmEpochKeyClockChange(const char *mvcc_key, size_t len, uint64_t old_h, uint64_t new_h) {
     if (!mmeRouting()) return;
     sds mk = mmeComposed(mvcc_key, len);
-    if (mmeClockCounts(mk)) mmeRoute(mk, old_h ^ new_h);
+    if (mmeExists(mk)) mmeRoute(mk, old_h ^ new_h, MME_WHEN_LOOKUP);
 }
 
-/* A key was added (old NULL), replaced, or removed (val NULL) in db.c: its key clock and list terms count only while it
- * exists without a TTL. A replace keeps the TTL of the key, so it changes nothing here. Call it after the key is in the
- * table and before the list hook for an add, after the list hook for a remove. */
-void mmEpochKeyChanged(serverDb *db, robj *key, robj *old, robj *val) {
+/* A key was added (old NULL), replaced, or removed (val NULL) in db.c: its key clock, list and TTL terms count only
+ * while it exists. A replace keeps the TTL of the key, so it changes nothing here. Call it after the key is in the table
+ * and before the list hook for an add, after the list hook for a remove. The expire of a key (expired) is a change at
+ * the expire clock of its TTL on all nodes, not at the time of this node. */
+void mmEpochKeyChanged(serverDb *db, robj *key, robj *old, robj *val, int expired) {
     if ((old != NULL) == (val != NULL) || !mmeRouting() || db == NULL || db->id < 0 || server.db[db->id] != db) return;
-    if (objectGetExpire(val ? val : old) != -1) return;
+    long long when = objectGetExpire(val ? val : old);
     sds name = objectGetVal(key);
     sds mk = mmeCompose(db->id, name, sdslen(name));
-    mmeRoute(mk, replicationMMKeyClockTerm(mk) ^ mmListKeyTerm(mk));
+    mmeRoute(mk, replicationMMKeyClockTerm(mk) ^ mmListKeyTerm(mk) ^ replicationMMTtlTerm(mk, when), MME_WHEN_LOOKUP);
+    if (!expired || val != NULL || when < 0 || mme.pending == NULL) return;
+    dictEntry *de = dictFind(mme.pending, mk);
+    mmePending *pe = de ? dictGetVal(de) : NULL;
+    uint64_t at = mmExpireClock(when);
+    if (pe && (!pe->stamped || at > pe->cause)) {
+        pe->cause = at;
+        pe->stamped = 1;
+    }
 }
 
-/* The TTL of a key changed: a key that gets a TTL loses its key clock and list terms, a key that loses its TTL gets
- * them. Call it after the change and before the list hook. */
+/* The TTL of a key changed: the hash of its TTL in its term and its expire bucket change. Call it after the change and
+ * before the list hook. */
 void mmEpochExpireChanged(serverDb *db, robj *key, long long old_when, long long new_when) {
-    if ((old_when == -1) == (new_when == -1) || !mmeRouting() || db == NULL || db->id < 0 || server.db[db->id] != db) return;
+    if (old_when == new_when || !mmeRouting() || db == NULL || db->id < 0 || server.db[db->id] != db) return;
     sds name = objectGetVal(key);
     sds mk = mmeCompose(db->id, name, sdslen(name));
-    mmeRoute(mk, replicationMMKeyClockTerm(mk) ^ mmListKeyTerm(mk));
+    mmeRoute(mk, replicationMMTtlTerm(mk, old_when) ^ replicationMMTtlTerm(mk, new_when), old_when);
 }
 
-/* End the changes of one key: a key in another window moves with its full term. A key of the old part of an epoch that
- * a write at or after the boundary changed keeps its term from before this execution unit in the epoch. */
+/* End the changes of one key: a key in another window or another expire bucket moves with its full term. A key of the
+ * old part of an epoch that a write at or after the boundary changed keeps in the epoch its part of the cut from before
+ * this execution unit: 0 if its expire bucket then was before the boundary. */
 static void mmeSettleKey(sds mk, mmePending *pe) {
     if (!pe->stamped && mme.unit_ts) pe->cause = mme.unit_ts;
-    long long wa = mmeWin(pe->clock), wb = mmeWin(mmeClockOf(mk));
+    uint64_t clock = mmeClockOf(mk);
+    long long wa = mmeWin(pe->clock), wb = mmeWin(clock);
+    long long ba = mmeBucket(pe->clock, pe->when), bb = mmeBucket(clock, mmeExpireOf(mk));
     int move = wa != wb && (wa >= mme.line || wb >= mme.line);
+    int moveb = ba != bb;
     int freeze[MME_TRACK] = {0}, any = 0;
     for (int i = 0; i < mme.nep; i++) {
         mmeEpoch *e = &mme.ep[i];
@@ -451,15 +612,22 @@ static void mmeSettleKey(sds mk, mmePending *pe) {
         freeze[i] = 1;
         any = 1;
     }
-    if (!move && !any) return;
+    if (!move && !moveb && !any) return;
     uint64_t t = mmeKeyTerm(mk);
+    int db = mmeDbOf(mk, sdslen(mk));
     if (move) {
-        int db = mmeDbOf(mk, sdslen(mk));
         mmeWindowToggle(db, wa, t);
         mmeWindowToggle(db, wb, t);
     }
-    for (int i = 0; i < mme.nep; i++)
-        if (freeze[i] && mme.ep[i].valid) mmeEpochKeyAdd(&mme.ep[i], mk, 0, t ^ pe->delta);
+    if (moveb) {
+        mmeExToggle(&mme.ex, db, ba, t);
+        mmeExToggle(&mme.ex, db, bb, t);
+    }
+    for (int i = 0; i < mme.nep; i++) {
+        if (!freeze[i] || !mme.ep[i].valid) continue;
+        uint64_t before = ba != MME_NO_TTL && ba <= mme.ep[i].j - 1 ? 0 : t ^ pe->delta;
+        mmeEpochKeyAdd(&mme.ep[i], mk, 0, before);
+    }
 }
 
 /* The end of an execution unit (a command, an AOF command, an event loop iteration): settle each pending key. Not while
@@ -677,7 +845,8 @@ void mmEpochFlushEnd(void) {
     listRewind(mme.survivors, &li);
     while ((ln = listNext(&li)) != NULL) {
         sds mk = listNodeValue(ln);
-        mmeToggle(mmeDbOf(mk, sdslen(mk)), mmeClockOf(mk), mmeKeyTerm(mk));
+        uint64_t t = mmeKeyTerm(mk);
+        mmeToggle(mmeDbOf(mk, sdslen(mk)), mmeClockOf(mk), mmeExpireOf(mk), t);
         sdsfree(mk);
         listDelNode(mme.survivors, ln);
     }
@@ -696,9 +865,11 @@ void mmEpochRebuildBegin(int check) {
     memset(mme.chk_tot, 0, sizeof(uint64_t) * mme.ndbs);
     if (check) {
         mme.chk.n = 0;
+        mmeExDrop(&mme.chk_ex, -1);
         return;
     }
     mme.win.n = 0;
+    mmeExDrop(&mme.ex, -1);
     mme.flush_wait = 0;
     if (mme.pending) dictEmpty(mme.pending, NULL);
     mmeInvalidateEpochs();
@@ -724,8 +895,31 @@ void mmEpochRebuildList(const char *mvcc_key, size_t len, uint64_t h) {
     if (mmeClockCounts(mmeComposed(mvcc_key, len))) mme.chk_tot[mmeDbOf(mvcc_key, len)] ^= h;
 }
 
+/* The keys with a TTL: their full terms go to the totals, the windows and the expire index. */
+static void mmeRebuildTtl(void) {
+    for (int d = 0; d < server.dbnum && d < mme.ndbs; d++) {
+        serverDb *db = server.db[d];
+        if (db == NULL || kvstoreSize(db->expires) == 0) continue;
+        kvstoreIterator *it = kvstoreIteratorInit(db->expires, HASHTABLE_ITER_SAFE);
+        void *next;
+        while (kvstoreIteratorNext(it, &next)) {
+            robj *o = next;
+            sds name = objectGetKey(o);
+            sds mk = sdsdup(mmeCompose(d, name, sdslen(name)));
+            uint64_t t = mmeKeyTerm(mk), clock = mmeClockOf(mk);
+            mme.chk_tot[d] ^= t;
+            long long w = mmeWin(clock);
+            if (t && w >= mme.line) *mmeWindowSlot(mme.checking ? &mme.chk : &mme.win, w, d, 1) ^= t;
+            mmeExToggle(mme.checking ? &mme.chk_ex : &mme.ex, d, mmeBucket(clock, objectGetExpire(o)), t);
+            sdsfree(mk);
+        }
+        kvstoreIteratorRelease(it);
+    }
+}
+
 void mmEpochRebuildEnd(void) {
     if (!mme.rebuilding) return;
+    mmeRebuildTtl();
     mme.rebuilding = 0;
     for (int d = 0; d < mme.ndbs; d++) mme.chk_tot[d] ^= mmContentDbDigest(d);
     if (mme.checking) {
@@ -760,8 +954,8 @@ static void mmePushResult(long long j, uint64_t lsdb, uint64_t digest) {
 }
 
 /* The sum of the database dbnum (-1: all) in the cut of e without the keys of the epoch: its total without the windows
- * from one second before the boundary and without the current term of each key of the epoch that is still in the old
- * part. */
+ * from one second before the boundary, without the expire buckets before the boundary, and without the current part of
+ * each key of the epoch in the cut. */
 static uint64_t mmeDigestPart(mmeEpoch *e, int dbnum) {
     mmeEnsureTotals();
     uint64_t d = 0;
@@ -769,13 +963,14 @@ static uint64_t mmeDigestPart(mmeEpoch *e, int dbnum) {
         if (dbnum == -1 || i == dbnum) d ^= mme.tot[i];
     for (int i = 0; i < mme.win.n; i++)
         if (mme.win.win[i].w >= e->j - 1 && (dbnum == -1 || mme.win.win[i].db == dbnum)) d ^= mme.win.win[i].x;
+    d ^= mmeExSum(mme.ex, dbnum, e->j - 1);
     if (e->keys == NULL) return d;
     dictIterator *di = dictGetIterator(e->keys);
     dictEntry *de;
     while ((de = dictNext(di)) != NULL) {
         sds mk = dictGetKey(de);
         if (dbnum != -1 && mmeDbOf(mk, sdslen(mk)) != dbnum) continue;
-        if (mmeWin(mmeClockOf(mk)) < e->j - 1) d ^= mmeKeyTerm(mk);
+        d ^= mmeContrib(mk, e->j);
     }
     dictReleaseIterator(di);
     return d;
@@ -800,6 +995,7 @@ static void mmeReset(void) {
     for (int i = 0; i < mme.nep; i++) mmeEpochFree(&mme.ep[i]);
     mme.nep = 0;
     mme.win.n = 0;
+    mmeExDrop(&mme.ex, -1);
     mme.ready = 0;
     mme.dirty = 1;
     mme.next_j = 0;
@@ -883,6 +1079,7 @@ int mmEpochCheck(char **err) {
     for (int i = 0; e == NULL && i < mme.chk.n; i++)
         if (mmeWindowGet(&mme.win, mme.chk.win[i].w, mme.chk.win[i].db) != mme.chk.win[i].x)
             e = sdscatprintf(sdsempty(), "epoch window %lld of db %d", mme.chk.win[i].w, mme.chk.win[i].db);
+    if (e == NULL && !mmeExEqual(mme.ex, mme.chk_ex)) e = sdsnew("epoch expire index");
     if (e == NULL) return 1;
     *err = zstrdup(e);
     sdsfree(e);

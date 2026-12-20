@@ -32,12 +32,13 @@ Implemented behavior in this branch includes:
    - The epoch digest (`REPLCONF mm-epoch`), also while all nodes write. Each second of the MVCC clock is the boundary of
      an epoch. A node closes an epoch when it has all frames of the mesh with an older clock (its cover of each member of
      a stable mesh), and computes the digest of its data at that cut. The epoch digest has no key with a write in the
-     last second before the boundary (a frame of that second can come late), no key with a TTL and no tombstone. Two
+     last second before the boundary (a frame of that second can come late) and no tombstone. A key with a TTL is in it
+     with its value and its absolute TTL up to its expire clock (an expire is a delete with that clock on all nodes), so
+     the time of the expire on each node does not change the digest; a hash field with a TTL is not in it. Two
      nodes compare the digests of the same epoch and the same mesh (LSDB digest): equal data gives equal digests at
      once. A divergence is confirmed when the compared epochs stay different for `mm-divergence-confirm-time` seconds:
      about `mm-divergence-confirm-time` + 3 seconds after it starts (13 seconds with the default). The verdict ends 1 to
-     3 seconds after the data of the two nodes is equal again. A difference only in keys with a TTL is found only when
-     the mesh has no writes.
+     3 seconds after the data of the two nodes is equal again.
    - A node is busy while it merges (a full sync with merge) and while a repair sync waits in its queue (the merges of
      a restart repair and of a divergence repair, a sync for lost frames): `mm_convergence_busy:1`. It sends a busy
      flag in `REPLCONF mm-epoch` (bit 0 of `<flags>`). No check confirms a divergence with a busy node, and the confirm time starts again after the busy time:

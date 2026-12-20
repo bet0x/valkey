@@ -160,55 +160,6 @@ start_server [list overrides $mm_epoch_overrides] {
         }
     }
 
-    test {MM epoch: a key with a TTL is out of the epoch digest, because each node expires it at its own time} {
-        # Keys with a TTL that only C has, as on a node that did not expire the keys yet. DEBUG POPULATE goes to no peer,
-        # and the PEXPIRE finds no key on A and B. The transaction gives the keys their TTL in one execution unit.
-        # The keys are a real difference of the data until C expires them. On A and B the PEXPIRE frames leave
-        # tombstones, and the GC removes them after about 2 s; C keeps the key clocks of its keys. So the check at the
-        # same progress (the MM digest has the keys with a TTL) can confirm a divergence after the confirm time, and
-        # mm_status depends on the time of the assertion. Only the epoch check must stay without a mismatch, and the
-        # verdict of the check at the same progress must end after C expired the keys.
-        set sizes {}
-        set mismatches {}
-        foreach r $nodes {
-            lappend sizes [$r dbsize]
-            lappend mismatches [status $r mm_epoch_mismatches]
-        }
-        $nodeC multi
-        $nodeC debug populate 30 ep:ttlc
-        for {set i 0} {$i < 30} {incr i} { $nodeC pexpire ep:ttlc:$i 12000 }
-        $nodeC exec
-        set compared {}
-        foreach r $nodes { lappend compared [status $r mm_epoch_compared] }
-        wait_for_condition 100 100 {
-            [status $nodeA mm_epoch_compared] > [lindex $compared 0] + 6 &&
-            [status $nodeB mm_epoch_compared] > [lindex $compared 1] + 6 &&
-            [status $nodeC mm_epoch_compared] > [lindex $compared 2] + 6
-        } else {
-            fail "the nodes do not compare epochs"
-        }
-        assert_equal [lindex $sizes 0] [$nodeA dbsize]
-        assert_equal [lindex $sizes 1] [$nodeB dbsize]
-        assert_equal [expr {[lindex $sizes 2] + 30}] [$nodeC dbsize]
-        foreach r $nodes m $mismatches {
-            assert_equal $m [status $r mm_epoch_mismatches]
-            assert_equal {} [mm_epoch_diverged_origins $r]
-        }
-        wait_for_condition 200 100 {
-            [$nodeC dbsize] == [lindex $sizes 2]
-        } else {
-            fail "C did not expire the keys"
-        }
-        wait_for_condition 100 100 {
-            [mm_epoch_all_status $nodes ok]
-        } else {
-            fail "the verdict of the check at the same progress did not end after the expire"
-        }
-        foreach r $nodes m $mismatches {
-            assert_equal $m [status $r mm_epoch_mismatches]
-        }
-    }
-
     test {MM epoch: the writes of a transaction that runs over the boundary of an epoch have the clock of the transaction on all nodes} {
         $nodeA hset ep:slow f0 v
         set compared [status $nodeB mm_epoch_compared]
@@ -347,6 +298,48 @@ start_server [list overrides $mm_epoch_overrides] {
         foreach r $nodes d $detected {
             assert_equal ok [status $r mm_status]
             assert_equal $d [status $r mm_divergence_detected]
+        }
+    }
+
+    test {MM epoch: keys with a TTL are in the epoch digest: equal keys match, a difference only in them is confirmed under writes} {
+        # A key with a TTL is in the epoch digest with its value and its absolute TTL, up to its expire clock. The same
+        # keys with a TTL on all nodes (replicated writes) give equal epoch digests under writes.
+        set at [expr {[clock milliseconds] + 120000}]
+        set mismatches {}
+        set compared {}
+        foreach r $nodes {
+            lappend mismatches [status $r mm_epoch_mismatches]
+            lappend compared [status $r mm_epoch_compared]
+        }
+        for {set i 0} {$i < 30} {incr i} { [lindex $nodes [expr {$i % 3}]] set ep:ttleq:$i v$i pxat $at }
+        mm_epoch_load $nodes 5
+        after 2000
+        foreach r $nodes m $mismatches c $compared {
+            assert_equal $m [status $r mm_epoch_mismatches]
+            assert_morethan [status $r mm_epoch_compared] [expr {$c + 6}]
+            assert_equal ok [status $r mm_status]
+            assert_equal OK [$r debug mm-digest-check]
+        }
+        # Keys with a TTL that only C has: DEBUG POPULATE goes to no peer, and the PEXPIREAT finds no key on A and B.
+        # The epoch check confirms the difference while all nodes write.
+        $nodeC multi
+        $nodeC debug populate 30 ep:ttlc
+        for {set i 0} {$i < 30} {incr i} { $nodeC pexpireat ep:ttlc:$i $at }
+        $nodeC exec
+        set start [clock milliseconds]
+        wait_for_condition 200 100 {
+            [mm_epoch_writes $nodes 10] && [llength [mm_epoch_diverged_origins $nodeC]] == 2 &&
+            [llength [mm_epoch_diverged_origins $nodeA]] == 1 && [llength [mm_epoch_diverged_origins $nodeB]] == 1
+        } else {
+            fail "the epoch check did not confirm the difference of the keys with a TTL: A=[mm_epoch_diverged_origins $nodeA] C=[mm_epoch_diverged_origins $nodeC]"
+        }
+        assert_lessthan [expr {[clock milliseconds] - $start}] 12000
+        assert_equal OK [$nodeC debug mm-digest-check]
+        for {set i 0} {$i < 30} {incr i} { $nodeC del ep:ttlc:$i }
+        wait_for_condition 200 100 {
+            [mm_epoch_writes $nodes 10] && [mm_epoch_all_status $nodes ok]
+        } else {
+            fail "the divergence did not end after the keys went"
         }
     }
 

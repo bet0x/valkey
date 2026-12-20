@@ -233,7 +233,7 @@ static void dbAddInternal(serverDb *db, robj *key, robj **valref, int update_if_
     dbTrackKeyWithVolatileItems(db, val);
     initObjectLRUOrLFU(val);
     kvstoreHashtableAdd(db->keys, dict_index, val);
-    if (server.mm_content_tracking) mmEpochKeyChanged(db, key, NULL, val);
+    if (server.mm_content_tracking) mmEpochKeyChanged(db, key, NULL, val, 0);
     if (server.mm_list_tracking) mmListKeyChanged(db, key, NULL, val, 0);
     if (server.mm_content_tracking) mmContentKeyChanged(db, key, NULL, val);
     if (server.mm_ops_tracking) mmOpsKeyChanged(db, key, NULL, val);
@@ -527,7 +527,7 @@ int dbGenericDeleteWithDictIndex(serverDb *db, robj *key, int async, int flags, 
         /* Because of dbUnshareStringValue, the val in de may change. */
         val = *ref;
         if (server.mm_list_tracking) mmListKeyChanged(db, key, val, NULL, flags);
-        if (server.mm_content_tracking) mmEpochKeyChanged(db, key, val, NULL);
+        if (server.mm_content_tracking) mmEpochKeyChanged(db, key, val, NULL, (flags & DB_FLAG_KEY_EXPIRED) != 0);
         if (server.mm_content_tracking) mmContentKeyChanged(db, key, val, NULL);
         if (server.mm_ops_tracking) mmOpsKeyChanged(db, key, val, NULL);
 

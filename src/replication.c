@@ -5962,6 +5962,17 @@ uint64_t replicationMMKeyClockTerm(sds mk) {
     return mvccDigestEntry(mk);
 }
 
+/* The hash of the absolute TTL when (ms) of the key mk for the epoch digest (mm_epoch.c), 0 without a TTL. A TTL write
+ * has a clock and the absolute TTL goes in its frame, so all nodes have the same TTL. */
+uint64_t replicationMMTtlTerm(sds mk, long long when) {
+    if (when < 0) return 0;
+    uint64_t parts[3];
+    parts[0] = htonu64(mvccDigestKeyHash(mk));
+    parts[1] = htonu64((uint64_t)when);
+    parts[2] = htonu64(0x74746cULL);
+    return siphash((const uint8_t *)parts, sizeof(parts), mm_digest_seed);
+}
+
 /* Compute the digest of all key clocks and list content terms again, after the load of an RDB. Each change of a key clock or tie-break
  * changes the digest in O(1) (mvccSetKeyClockAndTieBreak(), flush and GC). The loop reads the clock from the entry:
  * a lookup in the table that the loop iterates can do a rehash step, which an unsafe iterator does not allow.

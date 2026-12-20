@@ -369,7 +369,7 @@ start_server {overrides {save {}}} {
     # The epoch check (mm_epoch.c) has no term for a key with a TTL or for a tombstone, so it does not wait for the GC
     # and confirms a divergence of a key without a TTL some seconds after the write, also during the GC. The key of
     # this divergence has a TTL: only the check at the same progress can find it, so the test sees its GC gate.
-    test {MM GC: a divergence is found when the GC ends} {
+    test {MM GC: the epoch check finds a divergence of a key with a TTL while the GC is paused} {
         foreach n [list $nodeA $nodeB] {
             $n config set mvcc-tombstone-max-age 1
             $n debug mm-gc-pause 1
@@ -399,20 +399,24 @@ start_server {overrides {save {}}} {
         $peerA close
         $peerB close
         foreach n [list $nodeA $nodeB] {$n config set multi-master-no-forward no}
-        after 3000
-        assert_equal 0 [s -1 mm_divergence_detected]
-        assert_equal 0 [s 0 mm_divergence_detected]
+        # The key has a TTL: the epoch digest has it with its value and its absolute TTL. The epoch check has no term
+        # for a tombstone, so it does not wait for the GC: it confirms the divergence while the GC is paused.
+        wait_for_condition 100 100 {
+            [mm_origin_field $nodeA $idB epoch] eq {diverged} && [mm_origin_field $nodeB $idA epoch] eq {diverged}
+        } else {
+            fail "the epoch check did not confirm the divergence: A=[mm_origin_field $nodeA $idB epoch] B=[mm_origin_field $nodeB $idA epoch]"
+        }
+        assert_equal 1 [s -1 mvcc_gc_busy]
+        assert_equal 1 [s 0 mvcc_gc_busy]
         $nodeA debug mm-gc-pause 0
         $nodeB debug mm-gc-pause 0
         wait_for_condition 100 100 {
-            [mm_digest_state $nodeA $idB] eq {diverged} && [mm_digest_state $nodeB $idA] eq {diverged}
+            [s -1 mvcc_gc_busy] == 0 && [s 0 mvcc_gc_busy] == 0 && [s -1 mvcc_key_clock_entries] == 30002
         } else {
-            fail "no divergence after the GC: A=[mm_digest_state $nodeA $idB] B=[mm_digest_state $nodeB $idA]"
+            fail "the GC did not end: [s -1 mvcc_gc_busy] [s 0 mvcc_gc_busy] [s -1 mvcc_key_clock_entries]"
         }
-        assert_equal 30002 [s -1 mvcc_key_clock_entries]
-        assert_equal 0 [s -1 mvcc_gc_busy]
-        assert_equal match [mm_origin_field $nodeA $idB epoch]
-        assert_equal match [mm_origin_field $nodeB $idA epoch]
+        assert_equal diverged [mm_digest_state $nodeA $idB]
+        assert_equal diverged [mm_digest_state $nodeB $idA]
         assert_equal 1 [s -1 mm_divergence_detected]
         assert_equal 1 [s 0 mm_divergence_detected]
     }

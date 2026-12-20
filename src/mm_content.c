@@ -412,10 +412,7 @@ static void mmcEnsureDbs(void) {
 static void mmcToggle(mmcDb *d, const char *name, size_t len, uint64_t h) {
     if (h == 0 || d == NULL) return;
     d->digest ^= h;
-    if (d->main) {
-        mmc.total ^= h;
-        mmEpochToggleKey(d->dbid, name, len, h);
-    }
+    if (d->main) mmc.total ^= h;
     if (!server.cluster_enabled) return;
     int slot = (int)keyHashSlot(name, (int)len);
     if (d->slots == NULL) d->slots = zcalloc(sizeof(uint64_t) * CLUSTER_SLOTS);
@@ -423,6 +420,11 @@ static void mmcToggle(mmcDb *d, const char *name, size_t len, uint64_t h) {
     if (!d->main) return;
     if (mmc.slot_total == NULL) mmc.slot_total = zcalloc(sizeof(uint64_t) * CLUSTER_SLOTS);
     mmc.slot_total[slot] ^= h;
+}
+
+/* Change the content term of a key by h in the epoch digest (mm_epoch.c). It has the content of a key with a TTL too. */
+static void mmcEpoch(mmcDb *d, const char *name, size_t len, uint64_t h) {
+    if (h && d && d->main) mmEpochToggleKey(d->dbid, name, len, h);
 }
 
 static dictEntry *mmcLargeFind(mmcDb *d, sds name) {
@@ -575,15 +577,21 @@ void mmContentKeyChanged(serverDb *db, robj *key, robj *old, robj *val) {
         if (val == NULL || (k->mode == MMC_RANGE && old != NULL && old != val)) k->reset = 1;
         return;
     }
-    if (mmcHasTerm(old) && objectGetExpire(val ? val : old) == -1) mmcToggle(d, name, sdslen(name), mmcContent(d, name, old));
+    if (mmcHasTerm(old)) {
+        uint64_t oc = mmcContent(d, name, old);
+        if (objectGetExpire(val ? val : old) == -1) mmcToggle(d, name, sdslen(name), oc);
+        mmcEpoch(d, name, sdslen(name), oc);
+    }
     if (old) mmcLargeDel(d, name);
     if (!mmcHasTerm(val)) return;
     uint64_t lv, c = mmcWalk(db->id, name, sdslen(name), val, &lv);
     mmcLargeUpdate(d, name, val, lv);
     if (objectGetExpire(val) == -1) mmcToggle(d, name, sdslen(name), c);
+    mmcEpoch(d, name, sdslen(name), c);
 }
 
-/* The TTL of a key changed: a key that gets a TTL loses its term, a key that loses its TTL gets it. */
+/* The TTL of a key changed: a key that gets a TTL loses its term, a key that loses its TTL gets it. The epoch digest
+ * keeps the content term of a key with a TTL: no change there. */
 void mmContentExpireChanged(serverDb *db, robj *key, robj *val, long long old_when, long long new_when) {
     if (!mmcHasTerm(val) || (old_when == -1) == (new_when == -1)) return;
     mmcDb *d = mmcStateOf(db);
@@ -719,9 +727,10 @@ int mmContentInFrame(void) {
     return mmc.nframes > 0;
 }
 
-/* The content term of the key name with the value o in the database dbid of the keyspace: 0 for a key with a TTL. */
+/* The content term of the key name with the value o in the database dbid of the keyspace, also for a key with a TTL
+ * (the epoch digest has it; the MM digest does not). */
 uint64_t mmContentKeyTerm(int dbid, sds name, robj *o) {
-    if (!mmContentTermsValid() || dbid < 0 || dbid >= mmc.ndbs || o == NULL || objectGetExpire(o) != -1) return 0;
+    if (!mmContentTermsValid() || dbid < 0 || dbid >= mmc.ndbs || o == NULL) return 0;
     return mmcContent(&mmc.dbs[dbid], name, o);
 }
 
@@ -1552,7 +1561,8 @@ static uint64_t mmcRangeAfter(mmcKey *k, robj *o) {
 }
 
 /* End the change of one key of a frame: the table entry and the digest. A write of elements does not change the TTL of
- * the key, so a key with a TTL before or after it has term 0. */
+ * the key, so a key with a TTL before or after it has term 0 in the MM digest. The epoch digest gets the change also
+ * for a key with a TTL. */
 static void mmcFinishKey(client *c, serverDb *sdb, mmcKey *k) {
     robj *o = dbFind(sdb, k->name);
     int ttl_after = o && objectGetExpire(o) != -1;
@@ -1570,6 +1580,7 @@ static void mmcFinishKey(client *c, serverDb *sdb, mmcKey *k) {
         if (k->mode == MMC_RANGE) cb = k->str_before ? mmcStrTerm(k->dbid, k->name, len, k->before, k->oldlen) : 0;
         mmcLargeUpdate(db, k->name, o, lv);
         mmcToggle(db, k->name, len, (k->ttl_before ? 0 : cb) ^ (ttl_after ? 0 : after));
+        mmcEpoch(db, k->name, len, cb ^ after);
         return;
     }
     uint64_t d;
@@ -1595,6 +1606,7 @@ static void mmcFinishKey(client *c, serverDb *sdb, mmcKey *k) {
         mmcLargeDel(db, k->name);
     }
     if (!k->ttl_before && !ttl_after) mmcToggle(db, k->name, len, d);
+    mmcEpoch(db, k->name, len, d);
 }
 
 static void mmcEndFrame(client *c, serverDb *db) {

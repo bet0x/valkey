@@ -3897,6 +3897,7 @@ int replicationMMDigestCheck(char **err);
 void replicationMMDigestToggle(sds mvcc_key, uint64_t h);
 uint64_t replicationMMKeyClockTerm(sds mk);
 int replicationMMKeyClockMadeOver(sds mk);
+uint64_t replicationMMTtlTerm(sds mk, long long when);
 int replicationMMConvergenceBusy(void);
 int replicationMMEpochCanClose(uint64_t boundary, uint64_t *lsdb);
 void replicationMMEpochRebuild(int check);
