@@ -2061,7 +2061,7 @@ mm_start_two_clusters 1 1 1 1 {tags {"repl external:skip cluster"}} {
 
 # Writes of both clusters (the cluster clients of clients) to keys of all slots: strings, hashes, sets, counters, lists,
 # sorted sets, deletes (EXPIRE 0) and keys with a short TTL. With tag, half of the writes go to keys of the slot of the
-# tag, and a SET takes the place of each INCR.
+# tag.
 proc mm_epoch_cluster_writes {clients n {tag {}}} {
     for {set i 0} {$i < $n} {incr i} {
         set c [lindex $clients [expr {int(rand() * [llength $clients])}]]
@@ -2072,7 +2072,7 @@ proc mm_epoch_cluster_writes {clients n {tag {}}} {
             0 {$c set $p:s:$k $i}
             1 {$c hset $p:h:[expr {$k % 60}] f[expr {$k % 13}] $i}
             2 {$c sadd $p:set:[expr {$k % 40}] m[expr {$k % 17}]}
-            3 {if {$tag eq {}} { $c incr $p:c:[expr {$k % 30}] } else { $c set $p:n:[expr {$k % 30}] $i }}
+            3 {$c incr $p:c:[expr {$k % 30}]}
             4 {$c rpush $p:l:[expr {$k % 20}] $i}
             5 {$c expire $p:s:$k 0}
             6 {$c set $p:t:$k $i px [expr {200 + int(rand() * 1500)}]}
@@ -2088,6 +2088,19 @@ proc mm_epoch_cluster_load {clients seconds {tag {}}} {
         mm_epoch_cluster_writes $clients 20 $tag
         after 10
     }
+}
+
+# The counters <prefix>:c:0 .. 29 of the load (mm_epoch_cluster_writes) that are different in the two clusters.
+proc mm_cluster_counters_differ {ca cb prefixes} {
+    set out {}
+    foreach p $prefixes {
+        for {set n 0} {$n < 30} {incr n} {
+            set a [$ca get $p:c:$n]
+            set b [$cb get $p:c:$n]
+            if {$a ne $b} { lappend out "$p:c:$n $a/$b" }
+        }
+    }
+    return $out
 }
 
 # Return 1 if the epoch check of each link {idx peer-idx} has the state.
@@ -2187,8 +2200,6 @@ mm_start_two_clusters 2 0 2 0 {tags {"repl external:skip cluster"}} {
     }
 
     test "MM cluster: an atomic slot migration under writes of both clusters gives no false epoch mismatch, and the new link compares epochs" {
-        # The writes with a tag have no INCR: the first contact merges of the new link after a migration can lose
-        # increments of counters of other slots (a defect of the merge, not of the epoch check).
         set id1 [R 1 CLUSTER MYID]
         lassign [mm_tag_on 0] tag slot
         mm_epoch_cluster_load $clients 2 $tag
@@ -2220,10 +2231,68 @@ mm_start_two_clusters 2 0 2 0 {tags {"repl external:skip cluster"}} {
             assert_equal 0 [s -$i mm_diverged_origins]
             assert_equal OK [R $i DEBUG MM-DIGEST-CHECK]
         }
+        wait_for_condition 50 100 {
+            [mm_cluster_counters_differ $ca $cb [list ce "{$tag}m"]] eq {}
+        } else {
+            fail "counters differ between the clusters: [mm_cluster_counters_differ $ca $cb [list ce "{$tag}m"]]"
+        }
     }
 
     $ca close
     $cb close
+}
+
+# A slot migration A0 -> A1 makes the new link A1-B0 and its first contact merges. Cluster A: R0 and R1, cluster B: R2
+# and R3, same layout. B0 has the log entries of a counter in a slot that does not move (GC paused, low floor), and A1
+# has a GC floor above these entries. A1 does not own the slot of the counter, so the merge of B0 from A1 must keep the
+# entries: the floor of A1 is not for the keys of that slot.
+mm_start_two_clusters 2 0 2 0 {tags {"repl external:skip cluster"}} {
+    foreach i {0 1 2 3} { R $i CONFIG SET multi-master-peers-map-interval 1 }
+
+    test "MM cluster: the first contact merge of a new link keeps the partial writes of the keys of slots that the peer node does not own" {
+        set ca [valkey_cluster 127.0.0.1:[srv 0 port]]
+        wait_for_condition 200 100 {
+            [mm_cluster_merges_done 0 2] && [mm_cluster_merges_done 2 2]
+        } else {
+            fail "the first contact merges did not complete"
+        }
+        R 2 DEBUG MM-GC-PAUSE 1
+        lassign [mm_tag_on 0] tag slot
+        lassign [mm_tag_on 0 [list $slot]] ktag kslot
+        assert_equal [srv -2 port] [mm_slot_owner_port 2 $kslot]
+        $ca set "{$tag}:x" 1
+        $ca set "{$ktag}:c" 0
+        set t0 [expr {[getInfoProperty [R 2 INFO replication multimaster] mvcc_clock] + 1}]
+        for {set i 0} {$i < 10} {incr i} {
+            R 2 INCR "{$ktag}:c"
+            R 0 INCR "{$ktag}:c"
+        }
+        wait_for_condition 100 50 {
+            [R 0 GET "{$ktag}:c"] eq 20 && [R 2 GET "{$ktag}:c"] eq 20
+        } else {
+            fail "the counter did not reach 20 on both owners: [R 0 GET "{$ktag}:c"] [R 2 GET "{$ktag}:c"]"
+        }
+        assert_equal OK [R 1 DEBUG MM-OPS-GC [expr {[getInfoProperty [R 2 INFO replication multimaster] mvcc_clock] + 1}]]
+        assert_morethan [s -1 mm_ops_gc_floor] $t0
+        assert_morethan $t0 [s -2 mm_ops_gc_floor]
+        assert_morethan [s -2 mm_ops_entries] 0
+        set merges [s -2 mm_cluster_merges]
+        R 0 CLUSTER MIGRATESLOTS SLOTSRANGE $slot $slot NODE [R 1 CLUSTER MYID]
+        wait_for_condition 200 50 {
+            [R 0 CLUSTER COUNTKEYSINSLOT $slot] == 0 && [R 1 CLUSTER COUNTKEYSINSLOT $slot] == 1
+        } else {
+            fail "the slot did not move: [R 1 CLUSTER GETSLOTMIGRATIONS]"
+        }
+        wait_for_condition 200 100 {
+            [s -2 mm_cluster_merges] > $merges && [mm_cluster_merges_done 0 2] && [mm_cluster_merges_done 2 2]
+        } else {
+            fail "the first contact merge of B0 from A1 did not complete: [R 2 INFO replication multimaster]"
+        }
+        assert_equal 20 [R 2 GET "{$ktag}:c"]
+        assert_equal 20 [R 0 GET "{$ktag}:c"]
+        assert_equal 1 [R 2 GET "{$tag}:x"]
+        $ca close
+    }
 }
 
 # Three clusters: A (R0, replica R1), B (R2 and R3) and C (R4, replica R5). C0 is a third origin for the link A0-B0.

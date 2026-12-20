@@ -6573,6 +6573,7 @@ static void mvccMergeTypeConflictsAfterLoad(void) {
 int replicationMVCCMergeLoadedKey(serverDb *db, sds key, robj **valp, long long *expire, rdbSaveInfo *rsi) {
     mvcc_merge_peer_floor = rsi ? rsi->mm_ops_floor : 0;
     if (server.cluster_enabled && !mmClusterOwnsSlot(keyHashSlot(key, (int)sdslen(key)))) return 0;
+    mmOpsMergeNotePeerKey(db->id, key, sdslen(key));
     if (!mvccMergePeerOps(db->id, key, valp, expire, rsi)) return 0;
     if (mvccMergeLoadedCollection(db, key, *valp, *expire, rsi)) return 0;
     return mvccMergeLoadedKey(db, key, *valp, expire, rsi);
@@ -6609,6 +6610,7 @@ static void mvccMergeRdbState(const rdbSaveInfo *rsi) {
         uint64_t dbid = ntohu64(dbid_be);
         if (dbid >= (uint64_t)server.dbnum) continue;
         if (server.cluster_enabled && !mmClusterOwnsSlot(mvccComposedKeySlot(mvcc_key))) continue;
+        mmOpsMergeNotePeerKey((int)dbid, mvcc_key + sizeof(uint64_t), sdslen(mvcc_key) - sizeof(uint64_t));
 
         robj *keyobj = createStringObject(mvcc_key + sizeof(uint64_t), sdslen(mvcc_key) - sizeof(uint64_t));
         if (*clockp > mvccGetKeyClock((int)dbid, keyobj)) {
@@ -11585,6 +11587,9 @@ static void mvccMergeGcMarksEnd(void) {
         sds mk = dictGetKey(de);
         if (sdslen(mk) < sizeof(uint64_t)) continue;
         if (server.cluster_enabled && !mmClusterOwnsSlot(keyHashSlot(mk + sizeof(uint64_t), (int)(sdslen(mk) - sizeof(uint64_t))))) continue;
+        uint64_t dbid_be;
+        memcpy(&dbid_be, mk, sizeof(dbid_be));
+        mmOpsMergeNotePeerKey((int)ntohu64(dbid_be), mk + sizeof(uint64_t), sdslen(mk) - sizeof(uint64_t));
         mmOpsRaiseGcMark(mk, sdslen(mk), *(uint64_t *)dictGetVal(de));
     }
     dictReleaseIterator(di);

@@ -149,6 +149,7 @@ typedef struct mmoKey {
     sds bar_tb[6];
     uint64_t abs_sum;
     uint8_t bar_stale;
+    uint8_t merge_peer;
     hashtable *elems;
     mmoEntry **pend;
     size_t npend, cappend;
@@ -3930,15 +3931,20 @@ static int mmoEntryPtrCmp(const void *a, const void *b) {
     return mmoEntryCmp(*(mmoEntry *const *)a, *(mmoEntry *const *)b);
 }
 
+static void mmoMergeNotePeer(sds mk) {
+    dictEntry *de = mmo.merge ? dictFind(mmo.merge, mk) : NULL;
+    if (de) ((mmoKey *)dictGetVal(de))->merge_peer = 1;
+}
+
 /* A full sync merge (spec 005) merges the base values of the keys, and then applies the union of the partial writes
  * of both sides in clock order (spec 017). The GC floor of a side (mmo.gc_floor) is the highest GC cutoff of the side:
  * the side got all writes that are older, so its values hold each such write that is not in its logs.
  * - mmOpsMergeBegin(): undo the local entries that are not older than the local floor; keep them for the end
  * - mmOpsMergePeerKey(): undo the peer entries that are not older than the merge floor (the higher floor of the two
  *   sides) on the loaded value; keep them for the end
- * - mmOpsMergeEnd(): apply the kept entries that are not older than the merge floor and newer than the full write of
- *   their target after the merge. The base value of the side with the higher floor wins over an equal clock, so it
- *   holds the older entries (mvccMergeFloorCmp() in replication.c).
+ * - mmOpsMergeEnd(): apply the kept entries that are not older than the merge floor (the local floor for a key that the
+ *   peer RDB does not have) and newer than the full write of their target after the merge. The base value of the side
+ *   with the higher floor wins over an equal clock, so it holds the older entries (mvccMergeFloorCmp() in replication.c).
  * Two entries with the same clock and other writes are a divergence: the entry with the higher write stays (mmoWriteCmp()). */
 static void mmoMergeKeep(const char *mk, size_t len, mmoEntry **e, size_t n) {
     if (mmo.merge == NULL) mmo.merge = dictCreate(&mmoKeyDictType);
@@ -4233,9 +4239,19 @@ int mmOpsMergePeerKey(int dbid, const char *name, size_t len, robj **valp, long 
     decrRefCount(key);
     sds mk = mmoComposeKey(dbid, name, len);
     mmoMergeKeep(mk, sdslen(mk), e + first, n - first);
+    mmoMergeNotePeer(mk);
     sdsfree(mk);
     zfree(e);
     return C_OK;
+}
+
+/* In a merge: the peer RDB has a value, a key clock, a log or a GC mark of the key. Only then the peer floor applies to
+ * the kept entries of the key (mmOpsMergeEnd()). */
+void mmOpsMergeNotePeerKey(int dbid, const char *name, size_t len) {
+    if (mmo.merge == NULL || dictSize(mmo.merge) == 0) return;
+    sds mk = mmoComposeKey(dbid, name, len);
+    mmoMergeNotePeer(mk);
+    sdsfree(mk);
 }
 
 /* The number of kept entries from e[i] (mmOpsMergeEnd()) that are counter writes of one target and apply as one sum:
@@ -4284,8 +4300,9 @@ static size_t mmoMergeCounterRun(mmoKey *k, mmoEntry **e, size_t i, size_t n, ui
 
 /* After the merge of the values, or after a merge that failed (floor 0): apply the kept entries of each key that are not
  * older than floor, or than the floor of the key (mmOpsKeyFloor(): the marks of this node have the peer marks now), in
- * clock order; the older entries are in the base values. Return the number of applied peer entries that this node did
- * not have. */
+ * clock order; the older entries are in the base values. A key that the peer RDB does not have (mmOpsMergeNotePeerKey(),
+ * for example a key of a slot that the peer node does not own) keeps its local value, so its entries apply from the
+ * local floor. Return the number of applied peer entries that this node did not have. */
 unsigned long mmOpsMergeEnd(uint64_t floor) {
     if (mmo.merge == NULL) return 0;
     dict *merge = mmo.merge;
@@ -4299,7 +4316,7 @@ unsigned long mmOpsMergeEnd(uint64_t floor) {
         mmoKey *k = mmoKeyGet(m->dbid, m->key, 1);
         mmoEntry **me = mmoKeyArray(m);
         size_t mn = m->n;
-        uint64_t kfloor = floor ? mmOpsKeyFloor(dictGetKey(de), sdslen(dictGetKey(de)), floor) : 0;
+        uint64_t kfloor = floor ? mmOpsKeyFloor(dictGetKey(de), sdslen(dictGetKey(de)), m->merge_peer ? floor : mmo.merge_floor) : 0;
         mmoKeyEmpty(m, 0);
         mmoSeq seq = {0};
         if (mn) {
