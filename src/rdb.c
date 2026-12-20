@@ -1487,13 +1487,13 @@ static int mvccPersistEntrySortDesc(const void *a, const void *b) {
 }
 
 /* The number of key clocks (the newest) that a save keeps. A save for replication keeps all clocks. A save on disk of
- * an active multi-master node keeps mvcc-rdb-clock-max-entries clocks: after a restart its first sync is a
- * full sync with merge, which gives the keys their clocks again. Each other node keeps all clocks: a replica has no
- * such repair and can continue with a partial sync after a restart from its RDB or AOF, and on a key without a clock
- * a stale frame of its primary applies. */
+ * an active multi-master node keeps mvcc-rdb-clock-max-entries clocks (0 means no limit): after a restart its
+ * first sync is a full sync with merge, which gives the keys their clocks again. Each other node keeps all clocks: a
+ * replica has no such repair and can continue with a partial sync after a restart from its RDB or AOF, and on a key
+ * without a clock a stale frame of its primary applies. */
 static unsigned long mvccPersistClockCap(int rdbflags, unsigned long count) {
     if ((rdbflags & RDBFLAGS_REPLICATION) || !(server.active_replica && server.multi_master)) return count;
-    if (server.mvcc_rdb_clock_max_entries <= 0) return 0;
+    if (server.mvcc_rdb_clock_max_entries <= 0) return count;
     unsigned long long configured_cap = (unsigned long long)server.mvcc_rdb_clock_max_entries;
     return configured_cap > ULONG_MAX ? ULONG_MAX : (unsigned long)configured_cap;
 }

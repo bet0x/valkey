@@ -368,5 +368,23 @@ start_server {tags {"repl external:skip"}} {
                 assert_equal "final-$i" [$node0 get "mm:mvcc-cap:$i"]
             }
         }
+
+        test {RDB MVCC cap 0 persists all key clocks} {
+            $node0 config set active-replica yes
+            $node0 config set multi-master yes
+            $node0 config set mvcc-rdb-clock-max-entries 0
+            $node0 debug mm-gc-pause 1
+            for {set i 1} {$i <= 50} {incr i} {
+                $node0 set "mm:mvcc-cap0:$i" "v-$i"
+            }
+            set clocks [s -1 mvcc_key_clock_entries]
+            assert {$clocks >= 50}
+
+            $node0 debug reload
+            assert_equal 0 [s -1 mvcc_rdb_clock_max_entries]
+            assert_equal 0 [s -1 mvcc_rdb_clock_entries_dropped_last_save]
+            assert_equal $clocks [s -1 mvcc_key_clock_entries]
+            $node0 debug mm-gc-pause 0
+        }
     }
 }
