@@ -29,6 +29,7 @@ void mmEpochFlushSurvivor(int dbid, struct serverObject *key);
 void mmEpochFlushEnd(void);
 
 void mmEpochWriteTouched(struct serverCommand *cmd, struct serverObject **argv, int argc, int dbid, uint64_t ts);
+void mmEpochWriteApplied(int dbid, const char *name, size_t len, uint64_t ts);
 
 void mmEpochRebuildBegin(int check);
 void mmEpochRebuildEntry(const char *mvcc_key, size_t len, uint64_t clock, uint64_t h);

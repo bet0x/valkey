@@ -705,6 +705,19 @@ void mmEpochWriteTouched(struct serverCommand *cmd, robj **argv, int argc, int d
     getKeysFreeResult(&result);
 }
 
+/* A write with the clock ts of the key name in the database dbid applied after mmEpochWriteTouched() saw its frame: a
+ * frame that waited in the pending entries of the key (mm_ops.c). The changes of the key get ts as their cause, not the
+ * time of the apply or the clocks of other frames of the execution unit. */
+void mmEpochWriteApplied(int dbid, const char *name, size_t len, uint64_t ts) {
+    if (!mmeRouting() || dbid < 0 || ts == 0 || mme.pending == NULL) return;
+    dictEntry *de = dictFind(mme.pending, mmeCompose(dbid, name, len));
+    mmePending *pe = de ? dictGetVal(de) : NULL;
+    if (pe && (!pe->stamped || ts > pe->cause)) {
+        pe->cause = ts;
+        pe->stamped = 1;
+    }
+}
+
 /* ---------------------------------------------------------------------------------------------------------------- */
 
 /* Return 1 if a key of the database dbnum (-1: all) has a pending change without the clock of its write: a local write

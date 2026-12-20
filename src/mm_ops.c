@@ -3008,10 +3008,14 @@ int mmOpsAckReady(unsigned long long need) {
  * microseconds, a step of a scan a few nanoseconds). Before, many late writes of one batch on a long log passed the log
  * once each, and the event loop stopped. From the first entry that needs a rewind, or after that work: undo the entries
  * that are newer than it, then apply the rest of the pending entries and the undone entries in clock order, and send the
- * change once (mmoEmitChange()). So the cost of a batch is at most about two rewinds. */
+ * change once (mmoEmitChange()). So the cost of a batch is at most about two rewinds. The epoch digest gets the highest
+ * clock of the pending entries as the cause of the change (mmEpochWriteApplied()). */
 static void mmoKeyFlush(mmoKey *k) {
     mmoEntry **all = k->pend, **p = k->pend;
     size_t n = k->npend;
+    uint64_t pend_ts = 0;
+    for (size_t i = 0; i < n; i++)
+        if (all[i]->ts > pend_ts) pend_ts = all[i]->ts;
     k->pend = NULL;
     k->npend = k->cappend = 0;
     k->pcost = 0;
@@ -3058,6 +3062,8 @@ static void mmoKeyFlush(mmoKey *k) {
         zfree(em.puts);
     }
     zfree(all);
+    if (server.mm_content_tracking && pend_ts && sdsEncodedObject(k->key))
+        mmEpochWriteApplied(k->dbid, objectGetVal(k->key), sdslen(objectGetVal(k->key)), pend_ts);
 }
 
 /* Start an input batch of a client (processInputBuffer()). The frames of the batch can wait (mmoQueue()). */

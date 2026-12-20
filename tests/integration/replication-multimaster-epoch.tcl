@@ -329,6 +329,44 @@ start_server [list overrides $mm_epoch_overrides] {
         assert_equal m3 [$nodeC smembers ep:late3:set]
     }
 
+    test {MM epoch: a late counter write that waits in the pending entries of its key is in the cut on all nodes} {
+        $nodeA incr ep:late4:c
+        after 2500
+        set mismatches {}
+        set compared {}
+        foreach r $nodes {
+            lappend mismatches [status $r mm_epoch_mismatches]
+            lappend compared [status $r mm_epoch_compared]
+        }
+        # A and B write the counter in the second S. C gets the write of B after the boundary T = S+2, then the older write
+        # of A with a newer write of A: the write of the counter waits in the pending entries of the key and applies after
+        # the frames.
+        mm_epoch_wait_ms 550 600
+        mm_net_cut $net {2} {0 1} drop
+        set second [expr {[clock milliseconds] / 1000}]
+        $nodeA incr ep:late4:c
+        after 50
+        $nodeB incr ep:late4:c
+        while {[clock milliseconds] < ($second + 2) * 1000 + 100} { after 10 }
+        $nodeA set ep:late4:s new
+        mm_net_control [lindex $net 2] "heal [dict get [lindex $net 1] src]"
+        mm_net_control [lindex $net 1] "heal [dict get [lindex $net 2] src]"
+        after 300
+        mm_net_heal $net
+        wait_for_condition 100 100 {
+            [status $nodeA mm_epoch_compared] > [lindex $compared 0] + 6 &&
+            [status $nodeB mm_epoch_compared] > [lindex $compared 1] + 6 &&
+            [status $nodeC mm_epoch_compared] > [lindex $compared 2] + 6
+        } else {
+            fail "the nodes do not compare epochs after the late writes"
+        }
+        foreach r $nodes m $mismatches {
+            assert_equal $m [status $r mm_epoch_mismatches]
+            assert_equal OK [$r debug mm-digest-check]
+        }
+        assert_equal 3 [$nodeC get ep:late4:c]
+    }
+
     test {MM epoch: a divergence under writes on all nodes is confirmed in a bounded time} {
         set start [clock milliseconds]
         $nodeB debug populate 50 ep:div
