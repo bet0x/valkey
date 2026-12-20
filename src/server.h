@@ -486,6 +486,7 @@ typedef enum {
 #define REPLICA_CAPA_RREPLAY_PEER (1 << 7) /* Internal peer link for multi-master RREPLAY forwarding. */
 #define REPLICA_CAPA_MM_ACK (1 << 8)       /* A multi-master replica: it sends REPLCONF ACK each few ms while it applies the stream. */
 #define REPLICA_CAPA_MM_HOLD_ID (1 << 9)   /* A multi-master peer link: it reads the origin of +MMHOLD requests. */
+#define REPLICA_CAPA_MM_HOLD_STALL (1 << 10) /* A multi-master peer link: it reads the stalled peers of +MMHOLD requests. */
 
 /* Replica capability strings */
 #define REPLICA_CAPA_SKIP_RDB_CHECKSUM_STR "skip-rdb-checksum" /* Supports skipping RDB checksum for sync requests. */
@@ -495,6 +496,7 @@ typedef enum {
 #define REPLICA_CAPA_RREPLAY_PEER_STR "rreplay-peer"
 #define REPLICA_CAPA_MM_ACK_STR "mm-ack"
 #define REPLICA_CAPA_MM_HOLD_ID_STR "mm-hold-id"
+#define REPLICA_CAPA_MM_HOLD_STALL_STR "mm-hold-stall"
 
 /* Replica requirements */
 #define REPLICA_REQ_NONE 0
@@ -1388,6 +1390,7 @@ typedef struct mmFlowSource {
     long long load_until; /* A forward link: time (ms) to which its upstream loads its data (a load notice), 0: no load. */
     long long ignored_at; /* Time (ms) at which the link went to state 2. */
     int guard;            /* 1 while the link is near the limit that closes it, and holds the writes (mmFlowGuard()). */
+    long long heard;      /* Time (ms) of the last sign of the peer on this link: an ACK or a reply line. */
 } mmFlowSource;
 
 typedef struct ClientReplicationData {
@@ -2606,6 +2609,8 @@ struct valkeyServer {
     unsigned long long mm_flow_time_lags;                        /* Links that went above the apply lag mark. */
     unsigned long long mm_flow_size_lags;                        /* Links that went above the size mark (frames or bytes). */
     unsigned long long mm_flow_resumes;                          /* Links that hold the writes again after they did not catch up. */
+    int mm_flow_stalled_peers;                                   /* Peers that are stalled now: no hold for their links. */
+    unsigned long long mm_flow_peer_stalls;                      /* Peers that became stalled. */
     unsigned long long mm_flow_guards;                           /* Links that held the writes near the limit that closes them. */
     int mm_sliced_links;                                         /* A multi-master link stopped its input for this event loop iteration. */
     unsigned long long mm_link_slices;                           /* Times that a multi-master link stopped its input at the end of its time slice or batch budget. */
@@ -3956,6 +3961,7 @@ unsigned long long mvccGcKeyClockScans(void);
 size_t rreplaySeenRangeCount(void);
 int replicationMMFlowHolds(int is_may_replicate_command);
 void replicationMMFlowCron(void);
+const char *replicationMMFlowStalledIds(void);
 int replicationMVCCSaveAuxFields(rio *rdb);
 void replicationMVCCSetKeyClock(int dbid, robj *key, uint64_t ts);
 int replicationMVCCMergeLoadedKey(serverDb *db, sds key, robj **valp, long long *expire, rdbSaveInfo *rsi);

@@ -1174,9 +1174,9 @@ static void queueUpstreamForwardHandshake(client *c) {
     }
 
     {
-        const char *capa_argv[] = {"REPLCONF", "capa", REPLICA_CAPA_RREPLAY_PEER_STR, "capa", REPLICA_CAPA_MM_HOLD_ID_STR};
-        size_t capa_lens[] = {8, 4, strlen(REPLICA_CAPA_RREPLAY_PEER_STR), 4, strlen(REPLICA_CAPA_MM_HOLD_ID_STR)};
-        queueUpstreamForwardCommand(c, 5, capa_argv, capa_lens);
+        const char *capa_argv[] = {"REPLCONF", "capa", REPLICA_CAPA_RREPLAY_PEER_STR, "capa", REPLICA_CAPA_MM_HOLD_ID_STR, "capa", REPLICA_CAPA_MM_HOLD_STALL_STR};
+        size_t capa_lens[] = {8, 4, strlen(REPLICA_CAPA_RREPLAY_PEER_STR), 4, strlen(REPLICA_CAPA_MM_HOLD_ID_STR), 4, strlen(REPLICA_CAPA_MM_HOLD_STALL_STR)};
+        queueUpstreamForwardCommand(c, 7, capa_argv, capa_lens);
     }
     {
         const char *uuid_argv[] = {"REPLCONF", "uuid", server.mm_origin_id};
@@ -1323,6 +1323,7 @@ static long long replicationMMAckOffset(long long reploff);
 
 static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
     if (runtime == NULL || runtime->replybuf == NULL) return C_OK;
+    if (runtime->replybuf[0] != '\0') runtime->mm_flow.heard = (long long)(getMonotonicUs() / 1000);
 
     while (1) {
         char *eol = strstr(runtime->replybuf, "\r\n");
@@ -13812,7 +13813,9 @@ void replicationMMQueueHeldLinks(void) {
  * links do not wait. The hold of this node ends when no link is above half of its high marks; then it sends a release
  * (ttl 0), so the peers end the hold for this origin at once. A request without release ends MM_FLOW_TTL_MS after it
  * came. A link that gets no ACK in MM_FLOW_STALL_MS (a peer that stopped) does not hold the writes any more: its
- * limits apply as without flow control. A peer that loads its data or merges a full sync tells its direct peers each
+ * limits apply as without flow control. A peer that gives no sign on any link of this node in MM_FLOW_STALL_MS is
+ * stalled (mmFlowPeersCheck()): all links to it stop to hold at once, and the requests of this node tell the peers
+ * that it is stalled, so their links to it do not wait MM_FLOW_STALL_MS again. A peer that loads its data or merges a full sync tells its direct peers each
  * MM_FLOW_LOAD_SEND_MS (mmFlowLoadNotice()): their links to it do not hold the writes during the load, but the guard of
  * a link near the limit that closes it does (mmFlowGuard()). A peer that sends no notice, no ACK and no frame for
  * MM_FLOW_STALL_MS, or whose link is down, is stopped and holds nothing. */
@@ -13829,6 +13832,10 @@ void replicationMMQueueHeldLinks(void) {
 #define MM_FLOW_OFFSETS 256
 #define MM_FLOW_LOAD_MS 2000
 #define MM_FLOW_LOAD_SEND_MS 500
+#define MM_FLOW_PEERS 64
+#define MM_FLOW_HINT_MAX 8
+#define MM_FLOW_HINT_SEND_MS 500
+#define MM_FLOW_HINT_MS 1000
 
 static long long mm_flow_timer_id = -1;
 
@@ -13847,11 +13854,12 @@ static long long mmFlowNow(void) {
 /* Update the state of a link: its size and size mark (0: no mark), its apply lag in ms (mark multi-master-flow-max-lag,
  * 0: no mark), and its count of units with ACK. A link goes above at a mark and comes back below half of each mark.
  * Return 1 if the link holds the writes, 2 if it stops to hold them now, 3 if it holds them again now, else 0.
- * A link stops to hold when it got no ACK in MM_FLOW_STALL_MS while it had units to send or without ACK. A link to a
+ * A link stops to hold when it got no ACK in MM_FLOW_STALL_MS while it had units to send or without ACK, or at once
+ * when its peer is stalled (stalled, mmFlowPeersCheck()). A link to a
  * peer that loads its data (loading) does not hold the writes: above a mark it goes to state 2 at once, as a link that
  * does not catch up, but it is not a stall. A link in state 2 holds again when its peer sends an ACK after it and does
  * not load: else the writes go on at full speed while the peer catches up, and the link grows to its limit. */
-static int mmFlowSourceLags(mmFlowSource *f, size_t size, size_t high, long long lag_ms, long long done, long long now, int loading) {
+static int mmFlowSourceLags(mmFlowSource *f, size_t size, size_t high, long long lag_ms, long long done, long long now, int loading, int stalled) {
     long long tmark = server.mm_flow_max_lag;
     if (done != f->done || (size == 0 && lag_ms == 0)) {
         f->done = done;
@@ -13876,13 +13884,13 @@ static int mmFlowSourceLags(mmFlowSource *f, size_t size, size_t high, long long
         f->ignored_at = now;
         return 0;
     }
-    if (f->state == 1 && now - f->progress > MM_FLOW_STALL_MS) {
+    if (f->state == 1 && (stalled || now - f->progress > MM_FLOW_STALL_MS)) {
         f->state = 2;
         f->ignored_at = now;
         server.mm_flow_stalls++;
         return 2;
     }
-    if (f->state == 2 && !loading && f->progress > f->ignored_at) {
+    if (f->state == 2 && !loading && !stalled && f->progress > f->ignored_at) {
         f->state = 1;
         server.mm_flow_resumes++;
         return 3;
@@ -14116,6 +14124,124 @@ static long long mmFlowPeerLag(const char *id, long long lag) {
     return lag;
 }
 
+/* The state of a peer for the stall by peer (mmFlowPeersCheck()). */
+typedef struct mmFlowPeer {
+    char id[CONFIG_RUN_ID_SIZE + 1];
+    long long heard;      /* Monotonic time (ms) of the last sign of the peer: a link note (mmFlowSource.heard), a request. */
+    long long hint_until; /* Monotonic time (ms) to which a stall hint of another node about this peer counts. */
+    int linked;           /* 1 if a link of this node to the peer is up (set in each check). */
+    int evidence;         /* 1 if the peer must give signs now (set in each check). */
+    int stalled;          /* 1 while the peer is stalled. */
+} mmFlowPeer;
+
+static mmFlowPeer mm_flow_peers[MM_FLOW_PEERS];
+static char mm_flow_stalled_ids[MM_FLOW_HINT_MAX * (CONFIG_RUN_ID_SIZE + 1) + 1];
+static int mm_flow_stall_new = 0;
+
+/* The slot of the peer with origin ID id, NULL if none. With create, a new slot (a free one, else the one with the oldest
+ * sign) that has a sign now. */
+static mmFlowPeer *mmFlowPeerGet(const char *id, int create, long long now) {
+    mmFlowPeer *free_slot = NULL, *old = NULL;
+    if (id == NULL) return NULL;
+    for (int i = 0; i < MM_FLOW_PEERS; i++) {
+        mmFlowPeer *p = &mm_flow_peers[i];
+        if (p->id[0] && !strcasecmp(p->id, id)) return p;
+        if (free_slot == NULL && p->id[0] == '\0') free_slot = p;
+        if (!p->linked && (old == NULL || p->heard < old->heard)) old = p;
+    }
+    if (!create) return NULL;
+    mmFlowPeer *p = free_slot ? free_slot : old;
+    if (p == NULL) return NULL;
+    memset(p, 0, sizeof(*p));
+    snprintf(p->id, sizeof(p->id), "%s", id);
+    p->heard = now;
+    return p;
+}
+
+/* Note a sign of the peer with origin ID id (a request or a load notice that it sent). */
+static void mmFlowPeerHeard(const char *id, long long now) {
+    mmFlowPeer *p = mmFlowPeerGet(id, 1, now);
+    if (p && p->heard < now) p->heard = now;
+}
+
+/* 1 if the peer with origin ID id is stalled. */
+static int mmFlowPeerStalled(const char *id) {
+    mmFlowPeer *p = mmFlowPeerGet(id, 0, 0);
+    return p && p->stalled;
+}
+
+/* Note the link f of the peer with origin ID id for the stall check: its last sign, and if it shows that the peer must
+ * give signs now (must: a peer replica that sends ACKs each few ms, or a link that lags without ACK in
+ * MM_FLOW_STALL_MS). */
+static void mmFlowPeerLink(const char *id, mmFlowSource *f, int must, long long now) {
+    mmFlowPeer *p = mmFlowPeerGet(id, 1, now);
+    if (p == NULL) return;
+    p->linked = 1;
+    if (f->heard > p->heard) p->heard = f->heard;
+    if (must || (f->state == 1 && now - f->progress > MM_FLOW_STALL_MS)) p->evidence = 1;
+}
+
+/* Find the stalled peers. A peer is stalled when it gave no sign on any link of this node (an ACK, +MMAPPLIED, a reply
+ * on a forward link, a request or a load notice) in MM_FLOW_STALL_MS, does not load its data, and must give signs: one
+ * of its links shows it (mmFlowPeerLink()), or another node tells that the peer is stalled (a hint, mmFlowReceive()). A
+ * peer that gives a sign again is not stalled. A peer without a link that is up is not stalled. The links of a stalled
+ * peer do not hold the writes (mmFlowSourceLags()). */
+static void mmFlowPeersCheck(long long now) {
+    listIter li;
+    listNode *ln;
+    for (int i = 0; i < MM_FLOW_PEERS; i++) {
+        mm_flow_peers[i].linked = 0;
+        mm_flow_peers[i].evidence = mm_flow_peers[i].hint_until > now;
+    }
+    listRewind(server.replicas, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        client *r = listNodeValue(ln);
+        if (r->repl_data == NULL || r->repl_data->repl_state != REPLICA_STATE_ONLINE || !r->repl_data->mm_flow.peer) continue;
+        int must = (r->repl_data->replica_capa & REPLICA_CAPA_MM_ACK) && r->repl_data->mm_flow.acked;
+        mmFlowPeerLink(r->repl_data->replica_uuid, &r->repl_data->mm_flow, must, now);
+    }
+    if (server.upstream_runtime) {
+        listRewind(server.upstream_runtime, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            valkeyUpstreamRuntime *rt = listNodeValue(ln);
+            if (!upstreamRuntimeLinkIsUp(rt) || rt->replay_pending_frames == NULL) continue;
+            mmFlowPeerLink(rt->peer_origin_id, &rt->mm_flow, 0, now);
+        }
+    }
+    int count = 0;
+    size_t len = 0;
+    mm_flow_stalled_ids[0] = '\0';
+    for (int i = 0; i < MM_FLOW_PEERS; i++) {
+        mmFlowPeer *p = &mm_flow_peers[i];
+        if (p->id[0] == '\0') continue;
+        int stalled = p->linked && p->evidence && now - p->heard > MM_FLOW_STALL_MS && !mmFlowPeerLoads(p->id, now);
+        if (stalled && !p->stalled) {
+            serverLog(LL_WARNING, "MM flow control: peer %s gave no sign in %lld ms. It is stalled: client writes do not wait for its links.", p->id, now - p->heard);
+            server.mm_flow_peer_stalls++;
+            mm_flow_stall_new = 1;
+        } else if (!stalled && p->stalled && p->linked) {
+            serverLog(LL_NOTICE, "MM flow control: peer %s gives signs again. It is not stalled.", p->id);
+        }
+        p->stalled = stalled;
+        if (!stalled) continue;
+        count++;
+        if (count <= MM_FLOW_HINT_MAX) len += (size_t)snprintf(mm_flow_stalled_ids + len, sizeof(mm_flow_stalled_ids) - len, "%s%s", len ? "," : "", p->id);
+    }
+    server.mm_flow_stalled_peers = count;
+}
+
+/* Remove all peer states (flow control off). */
+static void mmFlowPeersClear(void) {
+    memset(mm_flow_peers, 0, sizeof(mm_flow_peers));
+    mm_flow_stalled_ids[0] = '\0';
+    server.mm_flow_stalled_peers = 0;
+}
+
+/* The origin IDs of the stalled peers (at most MM_FLOW_HINT_MAX), separated by commas, for INFO. */
+const char *replicationMMFlowStalledIds(void) {
+    return server.mm_flow_stalled_peers ? mm_flow_stalled_ids : "";
+}
+
 /* Return 1 if a link of this node to a peer lags (mmFlowSourceLags()) or is near the limit that closes it
  * (mmFlowGuard()). With refresh, also find again which replicas are peers and note the stream offset. First the apply
  * lag of each link is set, then each link is checked with the apply lag of its peer (mmFlowPeerLag()). A peer replica
@@ -14166,6 +14292,7 @@ static int mmFlowLocalLag(long long now, int refresh) {
             rt->mm_flow.lag_ms = mmFlowApplyLag(&rt->mm_flow, (long long)upstreamRuntimeUnapplied(rt), head, now);
         }
     }
+    mmFlowPeersCheck(now);
     listRewind(server.replicas, &li);
     while ((ln = listNext(&li)) != NULL) {
         client *r = listNodeValue(ln);
@@ -14174,7 +14301,8 @@ static int mmFlowLocalLag(long long now, int refresh) {
         long long plag = mmFlowPeerLag(r->repl_data->replica_uuid, f->lag_ms);
         if (plag > max_lag) max_lag = plag;
         size_t value = mmFlowReplicaUnsent(r);
-        int res = mmFlowSourceLags(f, value, rhigh, plag, r->repl_data->repl_ack_off, now, mmFlowPeerLoads(r->repl_data->replica_uuid, now));
+        int res = mmFlowSourceLags(f, value, rhigh, plag, r->repl_data->repl_ack_off, now, mmFlowPeerLoads(r->repl_data->replica_uuid, now),
+                                   mmFlowPeerStalled(r->repl_data->replica_uuid));
         if (res) lag |= mmFlowNote(res, lag, "replica", replicationGetReplicaName(r), value, f);
     }
     if (server.upstream_runtime) {
@@ -14186,7 +14314,7 @@ static int mmFlowLocalLag(long long now, int refresh) {
             long long plag = mmFlowPeerLag(rt->peer_origin_id, rt->mm_flow.lag_ms);
             if (plag > max_lag) max_lag = plag;
             int res = mmFlowSourceLags(&rt->mm_flow, value, fhigh, plag, (long long)(rt->replay_ack_frames + rt->replay_applied_frames), now,
-                                       rt->mm_flow.load_until > now);
+                                       rt->mm_flow.load_until > now, mmFlowPeerStalled(rt->peer_origin_id));
             int alive = rt->mm_flow.load_until > now || mmFlowPeerAlive(rt->peer_origin_id, now, 0);
             int guard = mmFlowGuard(&rt->mm_flow, value, server.rreplay_pending_max_entries > 0 ? (size_t)server.rreplay_pending_max_entries : 0, alive);
             if (res || guard) {
@@ -14221,8 +14349,10 @@ static long long mm_flow_seq = 0;
  * Not to the peer except (origin ID of the peer that sent the request, or NULL). A NULL origin sends the request
  * without origin (a request of an older node that goes on). A load notice of the origin (load_ms >= 0, with a
  * release) adds the pair mm-hold-load, or a third field on +MMHOLD: the origin loads its data for load_ms (0: the load
- * ended). */
-static void mmFlowSend(long long ttl, int hops, const char *except, const char *origin, long long seq, long long load_ms) {
+ * ended). A hint of stalled peers (stalled: origin IDs separated by commas, NULL: none) adds the pair mm-hold-stalled,
+ * or the field "stalled=<IDs>" on +MMHOLD only for a peer that sent capa mm-hold-stall (an older node ignores the pair,
+ * but not the field). */
+static void mmFlowSend(long long ttl, int hops, const char *except, const char *origin, long long seq, long long load_ms, const char *stalled) {
     char v[64], id[CONFIG_RUN_ID_SIZE + 32], load[32];
     int vlen = snprintf(v, sizeof(v), "%lld:%d", ttl, hops);
     int idlen = origin ? snprintf(id, sizeof(id), "%s:%lld", origin, seq) : 0;
@@ -14235,9 +14365,22 @@ static void mmFlowSend(long long ttl, int hops, const char *except, const char *
             valkeyUpstreamRuntime *rt = listNodeValue(ln);
             if (!upstreamRuntimeLinkIsUp(rt) || rt->mm_hold_unsupported) continue;
             if (except && rt->peer_origin_id && !strcasecmp(rt->peer_origin_id, except)) continue;
-            const char *argv[] = {"REPLCONF", "mm-hold", v, "mm-hold-id", id, "mm-hold-load", load};
-            size_t lens[] = {8, 7, (size_t)vlen, 10, (size_t)idlen, 12, (size_t)loadlen};
-            queueUpstreamForwardCommand(rt->link_client, loadlen ? 7 : (origin ? 5 : 3), argv, lens);
+            const char *argv[9] = {"REPLCONF", "mm-hold", v, "mm-hold-id", id};
+            size_t lens[9] = {8, 7, (size_t)vlen, 10, (size_t)idlen};
+            int argc = origin ? 5 : 3;
+            if (loadlen) {
+                argv[argc] = "mm-hold-load";
+                lens[argc++] = 12;
+                argv[argc] = load;
+                lens[argc++] = (size_t)loadlen;
+            }
+            if (origin && stalled) {
+                argv[argc] = "mm-hold-stalled";
+                lens[argc++] = 15;
+                argv[argc] = stalled;
+                lens[argc++] = strlen(stalled);
+            }
+            queueUpstreamForwardCommand(rt->link_client, argc, argv, lens);
         }
     }
     listRewind(server.clients, &li);
@@ -14245,7 +14388,9 @@ static void mmFlowSend(long long ttl, int hops, const char *except, const char *
         client *c = listNodeValue(ln);
         if (!clientIsRReplayPeerLink(c) || c->flag.close_asap) continue;
         if (except && c->repl_data->replica_uuid && !strcasecmp(c->repl_data->replica_uuid, except)) continue;
-        if (origin && (c->repl_data->replica_capa & REPLICA_CAPA_MM_HOLD_ID) && loadlen)
+        if (origin && stalled && (c->repl_data->replica_capa & REPLICA_CAPA_MM_HOLD_STALL))
+            addReplyStatusFormat(c, "MMHOLD %s %s%s%s stalled=%s", v, id, loadlen ? " " : "", loadlen ? load : "", stalled);
+        else if (origin && (c->repl_data->replica_capa & REPLICA_CAPA_MM_HOLD_ID) && loadlen)
             addReplyStatusFormat(c, "MMHOLD %s %s %s", v, id, load);
         else if (origin && (c->repl_data->replica_capa & REPLICA_CAPA_MM_HOLD_ID))
             addReplyStatusFormat(c, "MMHOLD %s %s", v, id);
@@ -14254,13 +14399,20 @@ static void mmFlowSend(long long ttl, int hops, const char *except, const char *
     }
 }
 
+static long long mm_flow_hint_sent = 0;
+
 /* Send a request of this node: a new sequence number for each request. The first number is the wall clock in us, so
  * the numbers of a node that restarts are higher than the numbers before. A load notice (load_ms >= 0) goes only to
- * the direct peers (one hop). */
+ * the direct peers (one hop). A hold request or a release has the hint of the stalled peers of this node. */
 static void mmFlowSendOwn(long long ttl, long long load_ms) {
     long long seq = ustime();
+    const char *stalled = load_ms < 0 && server.mm_flow_stalled_peers ? mm_flow_stalled_ids : NULL;
     mm_flow_seq = seq > mm_flow_seq ? seq : mm_flow_seq + 1;
-    mmFlowSend(ttl, load_ms >= 0 ? 1 : MM_FLOW_HOPS, NULL, server.mm_origin_id, mm_flow_seq, load_ms);
+    mmFlowSend(ttl, load_ms >= 0 ? 1 : MM_FLOW_HOPS, NULL, server.mm_origin_id, mm_flow_seq, load_ms, stalled);
+    if (stalled) {
+        mm_flow_hint_sent = mmFlowNow();
+        mm_flow_stall_new = 0;
+    }
 }
 
 static long long mm_flow_load_sent = 0;
@@ -14360,17 +14512,41 @@ static int mmFlowPeerLoads(const char *id, long long now) {
     return 0;
 }
 
+/* A hint of another node: the peers in list (origin IDs separated by commas) are stalled for it. Each valid ID that is
+ * not this node or the peer that sent the hint (from) counts for MM_FLOW_HINT_MS (mmFlowPeersCheck()). */
+static void mmFlowHint(const char *list, const char *from, long long now) {
+    const char *p = list;
+    for (int n = 0; *p && n < MM_FLOW_HINT_MAX; n++) {
+        const char *end = strchr(p, ',');
+        size_t len = end ? (size_t)(end - p) : strlen(p);
+        if (len == CONFIG_RUN_ID_SIZE) {
+            char id[CONFIG_RUN_ID_SIZE + 1];
+            memcpy(id, p, len);
+            id[len] = '\0';
+            if (strcasecmp(id, server.mm_origin_id) && (from == NULL || strcasecmp(id, from))) {
+                mmFlowPeer *peer = mmFlowPeerGet(id, 1, now);
+                if (peer) peer->hint_until = now + MM_FLOW_HINT_MS;
+            }
+        }
+        if (end == NULL) break;
+        p = end + 1;
+    }
+}
+
 /* A peer (origin ID from) sends a hold request of the origin node for ttl ms, or a release (ttl 0): the origin has no
  * lag now. This node holds while one origin asks to hold. A request goes on to the other peers with one hop less,
  * once: a request with a sequence number that is not higher than the last one of the origin is a copy (on another
  * path) or older, and this node ignores it. A request of this node that comes back is also ignored. A request without
  * origin (from an older node) is a request of the peer that sent it: it goes on only if it extends the hold by more
  * than half of the send interval. An older node ignores a release. A load notice (load_ms >= 0, with a release) of the
- * origin sets the time to which it loads its data (0: the load ended). */
-static void mmFlowReceive(long long ttl, long long hops, const char *from, const char *origin, long long seq, long long load_ms) {
+ * origin sets the time to which it loads its data (0: the load ended). A request is a sign of the peer that sent it.
+ * A hint of stalled peers (stalled, mmFlowSend()) of the origin counts MM_FLOW_HINT_MS for each of its peers (the
+ * origin sends it each MM_FLOW_HINT_SEND_MS), and goes on with the request. */
+static void mmFlowReceive(long long ttl, long long hops, const char *from, const char *origin, long long seq, long long load_ms, const char *stalled) {
     if (!server.active_replica || !server.multi_master || !server.mm_flow_control) return;
     server.mm_flow_received++;
     long long now = mmFlowNow();
+    if (from) mmFlowPeerHeard(from, now);
     if (hops > MM_FLOW_HOPS) hops = MM_FLOW_HOPS;
     if (ttl > MM_FLOW_TTL_MS) ttl = MM_FLOW_TTL_MS;
     if (origin && !strcasecmp(origin, server.mm_origin_id)) return;
@@ -14386,6 +14562,7 @@ static void mmFlowReceive(long long ttl, long long hops, const char *from, const
             serverLog(LL_NOTICE, "MM flow control: peer %s loads its data. Client writes do not wait for its links.", origin);
         h->load_until = mmFlowLoadUntil(load_ms, now);
     }
+    if (origin && stalled) mmFlowHint(stalled, from, now);
     if (ttl <= 0) {
         if (h->until > now) server.mm_flow_releases++;
         h->until = 0;
@@ -14396,9 +14573,9 @@ static void mmFlowReceive(long long ttl, long long hops, const char *from, const
     mmFlowUpdateHolding(now);
     if (hops <= 1) return;
     if (origin)
-        mmFlowSend(ttl, (int)hops - 1, from, origin, seq, -1);
+        mmFlowSend(ttl, (int)hops - 1, from, origin, seq, -1, stalled);
     else if (ttl > 0 && now + ttl > last + MM_FLOW_SEND_MS / 2)
-        mmFlowSend(ttl, (int)hops - 1, from, NULL, 0, -1);
+        mmFlowSend(ttl, (int)hops - 1, from, NULL, 0, -1, NULL);
 }
 
 /* The value of REPLCONF mm-hold or +MMHOLD: "<ttl ms>:<hops>". */
@@ -14418,43 +14595,61 @@ static int mmFlowParseId(const char *p, size_t len, char *origin, long long *seq
 }
 
 /* A +MMHOLD line from the upstream of a forward link: "<ttl>:<hops>" and, from a node that knows the origin of
- * requests, " <origin ID>:<seq>", and for a load notice " <load ms>". A load notice is never relayed, so it is the
+ * requests, " <origin ID>:<seq>", and for a load notice " <load ms>", and for a hint " stalled=<IDs>" (mmFlowSend()).
+ * A load notice is never relayed, so it is the
  * notice of the upstream: it is kept on the link (the link can get it before it knows the origin ID of the upstream,
  * which comes in the reply to REPLCONF mm-clock). The links of peer replicas use the notice by origin
  * (mmFlowPeerLoads()). */
 static void mmFlowReplyHold(valkeyUpstreamRuntime *runtime, const char *p, size_t len) {
     long long ttl, hops, seq = 0, load_ms = -1;
     char origin[CONFIG_RUN_ID_SIZE + 1];
+    char stalled[MM_FLOW_HINT_MAX * (CONFIG_RUN_ID_SIZE + 1) + 1];
+    int has_stalled = 0;
     const char *sp = memchr(p, ' ', len);
     size_t vlen = sp ? (size_t)(sp - p) : len;
     if (mmFlowParse(p, vlen, &ttl, &hops) != C_OK) return;
     if (sp) {
         const char *idp = sp + 1;
-        size_t idlen = len - vlen - 1;
-        const char *sp2 = memchr(idp, ' ', idlen);
-        if (sp2) {
-            if (!string2ll(sp2 + 1, idlen - (sp2 + 1 - idp), &load_ms) || load_ms < 0) return;
-            idlen = sp2 - idp;
-        }
+        const char *end = p + len;
+        const char *sp2 = memchr(idp, ' ', end - idp);
+        size_t idlen = sp2 ? (size_t)(sp2 - idp) : (size_t)(end - idp);
         if (mmFlowParseId(idp, idlen, origin, &seq) != C_OK) return;
+        while (sp2) {
+            const char *f = sp2 + 1;
+            sp2 = memchr(f, ' ', end - f);
+            size_t flen = sp2 ? (size_t)(sp2 - f) : (size_t)(end - f);
+            if (flen > 8 && !strncmp(f, "stalled=", 8)) {
+                if (flen - 8 >= sizeof(stalled)) return;
+                memcpy(stalled, f + 8, flen - 8);
+                stalled[flen - 8] = '\0';
+                has_stalled = 1;
+            } else if (!string2ll(f, flen, &load_ms) || load_ms < 0) {
+                return;
+            }
+        }
     }
     if (load_ms >= 0) runtime->mm_flow.load_until = mmFlowLoadUntil(load_ms, mmFlowNow());
-    mmFlowReceive(ttl, hops, runtime->peer_origin_id, sp ? origin : NULL, seq, load_ms);
+    mmFlowReceive(ttl, hops, runtime->peer_origin_id, sp ? origin : NULL, seq, load_ms, has_stalled ? stalled : NULL);
 }
 
 static long long mm_flow_last_send = 0;
 
 /* Check the links of this node now, and ask the peers to hold while a link lags (at most every MM_FLOW_SEND_MS). When
- * no link lags any more, release the peers (a request with ttl 0), so they do not wait for the end of the ttl. */
+ * no link lags any more, release the peers (a request with ttl 0), so they do not wait for the end of the ttl. While a
+ * peer is stalled, a request or a release with the hint goes at once for a new stalled peer and then each
+ * MM_FLOW_HINT_SEND_MS (mmFlowSendOwn()). */
 static void mmFlowCheck(long long now, int refresh) {
     int was = server.mm_flow_local;
     server.mm_flow_local = mmFlowLocalLag(now, refresh);
-    if (server.mm_flow_local && now - mm_flow_last_send >= MM_FLOW_SEND_MS) {
+    int hint = server.mm_flow_stalled_peers > 0 && (mm_flow_stall_new || now - mm_flow_hint_sent >= MM_FLOW_HINT_SEND_MS);
+    if (server.mm_flow_local && (now - mm_flow_last_send >= MM_FLOW_SEND_MS || hint)) {
         mmFlowSendOwn(MM_FLOW_TTL_MS, -1);
         mm_flow_last_send = now;
     } else if (was && !server.mm_flow_local) {
         mmFlowSendOwn(0, -1);
         mm_flow_last_send = 0;
+    } else if (hint && !server.mm_flow_local) {
+        mmFlowSendOwn(0, -1);
     }
 }
 
@@ -14471,6 +14666,7 @@ void replicationMMFlowCron(void) {
         server.mm_flow_local = 0;
         server.mm_flow_link_lag_ms = 0;
         mmFlowHoldersClear();
+        if (server.mm_flow_stalled_peers || mm_flow_peers[0].id[0]) mmFlowPeersClear();
         mmFlowUpdateHolding(now);
         return;
     }
@@ -18416,6 +18612,7 @@ void replconfCommand(client *c) {
             char origin[CONFIG_RUN_ID_SIZE + 1];
             long long seq = 0;
             long long load_ms = -1;
+            const char *stalled = NULL;
             int has_id = j + 3 < c->argc && !strcasecmp(objectGetVal(c->argv[j + 2]), "mm-hold-id");
             if (has_id) {
                 sds id = objectGetVal(c->argv[j + 3]);
@@ -18423,13 +18620,18 @@ void replconfCommand(client *c) {
                     addReplyError(c, "Invalid REPLCONF mm-hold-id value");
                     return;
                 }
-                if (j + 5 < c->argc && !strcasecmp(objectGetVal(c->argv[j + 4]), "mm-hold-load") &&
-                    (getLongLongFromObject(c->argv[j + 5], &load_ms) != C_OK || load_ms < 0)) {
-                    addReplyError(c, "Invalid REPLCONF mm-hold-load value");
-                    return;
+                for (int k = j + 4; k + 1 < c->argc; k += 2) {
+                    if (!strcasecmp(objectGetVal(c->argv[k]), "mm-hold-load")) {
+                        if (getLongLongFromObject(c->argv[k + 1], &load_ms) != C_OK || load_ms < 0) {
+                            addReplyError(c, "Invalid REPLCONF mm-hold-load value");
+                            return;
+                        }
+                    } else if (!strcasecmp(objectGetVal(c->argv[k]), "mm-hold-stalled")) {
+                        stalled = objectGetVal(c->argv[k + 1]);
+                    }
                 }
             }
-            mmFlowReceive(ttl, hops, c->repl_data->replica_uuid, has_id ? origin : NULL, seq, load_ms);
+            mmFlowReceive(ttl, hops, c->repl_data->replica_uuid, has_id ? origin : NULL, seq, load_ms, stalled);
             return;
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "mm-wallclock")) {
             long long t0;
@@ -18645,6 +18847,8 @@ void replconfCommand(client *c) {
                 c->repl_data->replica_capa |= REPLICA_CAPA_MM_ACK;
             else if (!strcasecmp(objectGetVal(c->argv[j + 1]), REPLICA_CAPA_MM_HOLD_ID_STR))
                 c->repl_data->replica_capa |= REPLICA_CAPA_MM_HOLD_ID;
+            else if (!strcasecmp(objectGetVal(c->argv[j + 1]), REPLICA_CAPA_MM_HOLD_STALL_STR))
+                c->repl_data->replica_capa |= REPLICA_CAPA_MM_HOLD_STALL;
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "ack")) {
             /* REPLCONF ACK is used by replica to inform the primary the amount
              * of replication stream that it processed so far. It is an
@@ -18658,6 +18862,7 @@ void replconfCommand(client *c) {
                     mmFlowRateAck(&c->repl_data->mm_flow, offset - c->repl_data->repl_ack_off, mmFlowOffsetTime(c->repl_data->repl_ack_off) * 1000, (long long)getMonotonicUs());
                 c->repl_data->mm_flow.acked = 1;
             }
+            if (server.active_replica && server.multi_master) c->repl_data->mm_flow.heard = (long long)(getMonotonicUs() / 1000);
             if (offset > c->repl_data->repl_ack_off) c->repl_data->repl_ack_off = offset;
             if (c->argc > j + 3 && !strcasecmp(objectGetVal(c->argv[j + 2]), "fack")) {
                 if ((getLongLongFromObject(c->argv[j + 3], &offset) != C_OK)) return;

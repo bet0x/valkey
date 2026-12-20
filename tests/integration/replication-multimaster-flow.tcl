@@ -260,6 +260,61 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         wait_for_condition 300 100 {[$B get f:l] == 210 && [$C get f:l] == 210} else {fail "the nodes did not converge"}
     }
 
+    # B stops (SIGSTOP) while the mesh has no writes. After 2 s B gave no sign on any link: A finds it stalled (B is a
+    # peer replica of A that sends ACKs each few ms), and C gets the hint from A (C has only its forward link to B). Then
+    # A and C write: their links to B get units only now, and without the stall by peer each link holds the mesh for 2 s
+    # more. With it, no link holds. After SIGCONT B catches up, is not stalled, and its links hold the writes again.
+    test {MM flow: a stopped peer holds the client writes of the mesh only once} {
+        mmf_calm [list $A $B $C]
+        set pid [srv -1 pid]
+        set id_b [getInfoProperty [$B info multimaster] mm_origin_id]
+        set ps_a [mmf_info $A mm_flow_peer_stalls]
+        set ps_c [mmf_info $C mm_flow_peer_stalls]
+        pause_process $pid
+        after 2500
+        set t0 [clock milliseconds]
+        set waited 0
+        set n 0
+        while {[clock milliseconds] - $t0 < 3000} {
+            foreach node [list $A $C] {
+                set t [clock milliseconds]
+                $node incr f:p
+                set d [expr {[clock milliseconds] - $t}]
+                if {$d > 20} { incr waited $d }
+                incr n
+            }
+            after 2
+        }
+        assert_lessthan $waited 300
+        assert_equal 1 [mmf_info $A mm_flow_stalled_peers]
+        assert_equal 1 [mmf_info $C mm_flow_stalled_peers]
+        assert_equal $id_b [mmf_info $A mm_flow_stalled_ids]
+        assert_equal $id_b [mmf_info $C mm_flow_stalled_ids]
+        assert_equal [expr {$ps_a + 1}] [mmf_info $A mm_flow_peer_stalls]
+        assert_equal [expr {$ps_c + 1}] [mmf_info $C mm_flow_peer_stalls]
+        resume_process $pid
+        wait_for_condition 300 100 {[$B get f:p] == $n && [$C get f:p] == $n && [$A get f:p] == $n} else {
+            fail "the nodes did not converge"
+        }
+        wait_for_condition 100 50 {[mmf_info $A mm_flow_stalled_peers] == 0 && [mmf_info $C mm_flow_stalled_peers] == 0} else {
+            fail "B is still stalled"
+        }
+        assert_equal {} [mmf_info $A mm_flow_stalled_ids]
+        mmf_calm [list $A $B $C]
+        $A config set rreplay-pending-max-entries 40
+        set sleeper [mmf_sleep -1 1.5]
+        after 100
+        set wa [mmf_writes -2 200 {incr f:q}]
+        wait_for_condition 50 20 {[mmf_info $A mm_flow_holding] == 1} else {fail "A does not hold after B came back"}
+        wait_for_condition 50 20 {[mmf_info $C mm_flow_holding] == 1} else {fail "C does not hold after B came back"}
+        assert_equal 200 [mmf_read_all $wa 200]
+        $sleeper read
+        $sleeper close
+        $A config set rreplay-pending-max-entries 50000
+        wait_for_condition 100 50 {[$B get f:q] == 200 && [$C get f:q] == 200} else {fail "no catch up"}
+        assert_equal 0 [mmf_info $A mm_flow_stalled_peers]
+    }
+
     test {MM flow: an upstream that rejects mm-hold does not stop the link, and a new link sends it again} {
         set bport [srv -1 port]
         set connects [count_log_message -2 "Connected multi-master peer forwarding link"]

@@ -329,8 +329,10 @@ Other fields (among others):
   `mm_flow_loading_peers` (peers that load their data now: no hold for their links), `mm_flow_resumes` (links that
   hold the writes again after they did not catch up, because their peer applies again), `mm_flow_guards` (links that
   held the writes near the limit that closes them: `client-output-buffer-limit replica` or
-  `rreplay-pending-max-entries`). The `master_<n>` line of an upstream has `replay_lag_ms` (the apply lag of its
-  forward link)
+  `rreplay-pending-max-entries`), `mm_flow_stalled_peers` (peers that are stalled now: no sign on any link of this
+  node for 2 seconds; no hold for their links), `mm_flow_stalled_ids` (their origin IDs, at most 8, separated by
+  commas), `mm_flow_peer_stalls` (peers that became stalled). The `master_<n>` line of an upstream has
+  `replay_lag_ms` (the apply lag of its forward link)
 - `mm_link_slices`: times that a peer link or a primary link stopped its input at the end of its time slice (20 ms for
   each turn of the event loop for all links) or of its batch budget; the rest applies in the next turn; a link has
   no share of the slice when the links before it in the same turn used it (their rewinds can take longer than the
@@ -547,7 +549,13 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
     catches up after the load without a hold. Only a link near the limit that closes it (3/4 of
     `rreplay-pending-max-entries` or of the replica output buffer limit) holds the writes while the notices come, so the
     clients wait and get no `MMQUEUEFULL`. Without a notice for 2 seconds the load of that peer ends for its peers, and a
-    peer that sends nothing (stopped) does not hold the writes.
+    peer that sends nothing (stopped) does not hold the writes. A peer that gives no sign on any link of a node for
+    2 seconds (no ACK, no `+MMAPPLIED`, no reply, no request, no load notice) is stalled for that node
+    (`mm_flow_stalled_peers`): all links to it stop to hold at once, also a link that gets writes only later. The node
+    tells its peers each 500 ms in its requests (the pair `mm-hold-stalled <IDs>`, or the field `stalled=<IDs>` on
+    `+MMHOLD` for a peer with the capability `mm-hold-stall`), so their links to that peer do not hold for 2 more
+    seconds. A stalled peer that gives a sign again is not stalled. So a stopped peer holds the client writes of the
+    mesh once, for at most about 2 seconds.
 22. Expires. Each node expires keys itself at the absolute TTL of the key. An expire is a delete of the key at the time
     of the TTL: the writes from before the TTL go, the writes after it stay (all types). A node that expires a key
     sends the expire to its peers (`MMEXPIRED <key> <ms>` in an RREPLAY frame), so a peer that has a later TTL (from a

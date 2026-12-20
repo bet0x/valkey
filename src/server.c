@@ -6961,6 +6961,9 @@ static sds genMultiMasterInfoString(sds info) {
                         "mm_flow_loading_peers:%d\r\n"
                         "mm_flow_resumes:%llu\r\n"
                         "mm_flow_guards:%llu\r\n"
+                        "mm_flow_stalled_peers:%d\r\n"
+                        "mm_flow_stalled_ids:%s\r\n"
+                        "mm_flow_peer_stalls:%llu\r\n"
                         "mm_link_slices:%llu\r\n"
                         "mm_link_iteration_max_us:%llu\r\n",
                         server.mm_flow_control, server.mm_flow_holding, server.mm_flow_local,
@@ -6970,6 +6973,7 @@ static sds genMultiMasterInfoString(sds info) {
                         server.mm_flow_link_lag_ms, server.mm_flow_local ? (server.mm_flow_reason_time ? "time" : "size") : "",
                         server.mm_flow_time_lags, server.mm_flow_size_lags, server.mm_flow_releases,
                         server.mm_flow_hold_origins, server.mm_flow_loading_peers, server.mm_flow_resumes, server.mm_flow_guards,
+                        server.mm_flow_stalled_peers, replicationMMFlowStalledIds(), server.mm_flow_peer_stalls,
                         server.mm_link_slices, server.mm_link_iteration_max_us);
     info = replicationMMOriginProgressInfo(info);
     info = replicationMMMeshInfo(info);
