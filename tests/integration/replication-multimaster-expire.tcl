@@ -29,7 +29,7 @@ proc mme_feed {r frames} {
     foreach f $frames {
         incr ::mme_rid
         lassign $f - origin db - ts
-        $peer rreplay $origin $db $::mme_rid $ts {*}[lrange $f 5 end]
+        mm_peer_rreplay $peer $origin $db $::mme_rid $ts {*}[lrange $f 5 end]
     }
     $peer close
 }
@@ -379,7 +379,7 @@ start_server [list overrides $mme_mm_overrides] {
         set peer [valkey_client $level]
         $peer select 9
         assert_equal OK [$peer replconf capa rreplay-peer]
-        $peer rreplay $origin 9 $rid $ts {*}$args
+        mm_peer_rreplay $peer $origin 9 $rid $ts {*}$args
         $peer close
     }
 
@@ -594,7 +594,7 @@ start_server [list tags {"repl external:skip"} overrides [list appendonly yes ap
         set peer [valkey_client]
         $peer select 9
         assert_equal OK [$peer replconf capa rreplay-peer]
-        $peer rreplay 5555555555555555555555555555555555555555 9 1 [expr {$::mme_fresh_when * 1000 + 999 + 1000}] SET mme:fresh w
+        mm_peer_rreplay $peer 5555555555555555555555555555555555555555 9 1 [expr {$::mme_fresh_when * 1000 + 999 + 1000}] SET mme:fresh w
         $peer close
         assert_equal 0 [r exists mme:fresh]
         assert_equal OK [r debug mm-digest-check]
@@ -629,7 +629,7 @@ start_server {overrides {save {}}} {
         set p [valkey_client -2]
         $p select 9
         assert_equal OK [$p replconf capa rreplay-peer]
-        $p rreplay 4444444444444444444444444444444444444444 9 [incr ::mmer_rid] $ts {*}$args
+        mm_peer_rreplay $p 4444444444444444444444444444444444444444 9 [incr ::mmer_rid] $ts {*}$args
         $p close
     }
 

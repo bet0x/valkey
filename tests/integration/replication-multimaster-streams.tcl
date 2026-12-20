@@ -39,7 +39,7 @@ proc mms_feed {r frames keymap} {
     foreach f $frames {
         incr ::mms_rid
         lassign $f - origin db - ts
-        $peer rreplay $origin $db $::mms_rid $ts {*}[string map $keymap [lrange $f 5 end]]
+        mm_peer_rreplay $peer $origin $db $::mms_rid $ts {*}[string map $keymap [lrange $f 5 end]]
     }
     $peer close
 }
@@ -776,7 +776,7 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         $peer select 9
         assert_equal OK [$peer replconf capa rreplay-peer]
         foreach f $frames {
-            $peer rreplay [format %040d [incr ::mms_rid]] 9 1 {*}$f
+            mm_peer_rreplay $peer [format %040d [incr ::mms_rid]] 9 1 {*}$f
         }
         $peer close
     }

@@ -497,7 +497,7 @@ proc mmc_inject {A B origin ts a b rest} {
         set t $ts
         foreach f [list $frame {*}$rest] {
             incr t
-            $peer rreplay $origin 9 [incr rid] $t {*}[string map [list @TS $t @O $origin] $f]
+            mm_peer_rreplay $peer $origin 9 [incr rid] $t {*}[string map [list @TS $t @O $origin] $f]
         }
         $peer close
     }
@@ -522,7 +522,7 @@ proc mmc_inject_frames {A B origin fa fb} {
         assert_equal OK [$peer replconf capa rreplay-peer]
         set rid $::mmc_rid
         foreach f $frames {
-            $peer rreplay $origin 9 [incr rid] {*}$f
+            mm_peer_rreplay $peer $origin 9 [incr rid] {*}$f
         }
         $peer close
     }

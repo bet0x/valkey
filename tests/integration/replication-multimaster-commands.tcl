@@ -340,7 +340,7 @@ start_server {overrides {save {}}} {
         foreach f $frames {
             lassign $f node origin ts
             incr ::mm_seq_rid
-            [lindex $peers $node] rreplay $origin 9 $::mm_seq_rid $ts {*}[lrange $f 3 end]
+            mm_peer_rreplay [lindex $peers $node] $origin 9 $::mm_seq_rid $ts {*}[lrange $f 3 end]
         }
         foreach p $peers {$p close}
         foreach n [list $::nodeA_seq $::nodeB_seq] {$n config set multi-master-no-forward no}
@@ -465,7 +465,7 @@ start_server {overrides {save {}}} {
         $p select 9
         assert_equal OK [$p replconf capa rreplay-peer]
         foreach f $frames {
-            $p rreplay $::mm_seq_o0 9 $rid $ts {*}$f
+            mm_peer_rreplay $p $::mm_seq_o0 9 $rid $ts {*}$f
             incr rid
         }
         $p close
@@ -1022,7 +1022,7 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         assert_equal OK [$peer replconf capa rreplay-peer]
         foreach j $seq {
             set f [lindex $frames $j]
-            $peer rreplay [format %040d [expr {$j + 1}]] 9 $rid [lindex $f 0] {*}[string map [list KEY $key] [lrange $f 1 end]]
+            mm_peer_rreplay $peer [format %040d [expr {$j + 1}]] 9 $rid [lindex $f 0] {*}[string map [list KEY $key] [lrange $f 1 end]]
         }
         $peer close
     }
@@ -1388,7 +1388,7 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
                 set p [valkey_client $level]
                 $p select 9
                 assert_equal OK [$p replconf capa rreplay-peer]
-                $p rreplay [format %040d 91] 9 $rid $ts {*}[string map [list KEY $key] $c]
+                mm_peer_rreplay $p [format %040d 91] 9 $rid $ts {*}[string map [list KEY $key] $c]
                 $p close
             }
         }
@@ -1691,7 +1691,7 @@ start_server {overrides {save {}}} {
                         {1000 SET m base} {3000 HSET m f a} [list 2000 MSET m v1 mmr:n:$sfx v2] \
                         {1000 SADD s x y} {3000 HSET sd f a} [list 2000 SMOVE s mmr:sd:$sfx x] \
                         {-1000000 HSET p f a} {1000000 HSET p g b} [list 0 PEXPIREAT p [expr {$ts / 1000 + 100}]]] {
-            catch {$p rreplay $origin 9 [incr rid] [expr {$ts + [lindex $f 0]}] [lindex $f 1] mmr:[lindex $f 2]:$sfx {*}[lrange $f 3 end]}
+            catch {mm_peer_rreplay $p $origin 9 [incr rid] [expr {$ts + [lindex $f 0]}] [lindex $f 1] mmr:[lindex $f 2]:$sfx {*}[lrange $f 3 end]}
         }
         $p close
         $N incr mmr:sentinel
@@ -1783,7 +1783,7 @@ start_server {overrides {save {}}} {
                         {100 RPUSH c base} {300 LPUSH c b} {200 LPUSH c a} \
                         {100 RPUSH t base} {300 LPUSH t x} {200 HSET t f v} \
                         {3000 HSET ms f v} {1000 RPUSH md a} [list 2000 LMOVE ms mmr:md:$sfx LEFT RIGHT]] {
-            $p rreplay $origin 9 [incr rid] [expr {$ts + [lindex $f 0]}] [lindex $f 1] mmr:[lindex $f 2]:$sfx {*}[lrange $f 3 end]
+            mm_peer_rreplay $p $origin 9 [incr rid] [expr {$ts + [lindex $f 0]}] [lindex $f 1] mmr:[lindex $f 2]:$sfx {*}[lrange $f 3 end]
         }
         $p close
         $N incr mmr:sentinel

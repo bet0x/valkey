@@ -38,7 +38,7 @@ proc mml_feed {r frames keymap} {
     foreach f $frames {
         incr ::mml_rid
         lassign $f - origin db - ts
-        $peer rreplay $origin $db $::mml_rid $ts {*}[string map $keymap [lrange $f 5 end]]
+        mm_peer_rreplay $peer $origin $db $::mml_rid $ts {*}[string map $keymap [lrange $f 5 end]]
     }
     $peer close
 }

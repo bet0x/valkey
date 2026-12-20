@@ -37,7 +37,7 @@ proc mm_fn_frames {nodes frames} {
     foreach f $frames {
         lassign $f node origin ts
         if {![dict exists $::mm_fn_rids $origin:$ts]} { dict set ::mm_fn_rids $origin:$ts [incr ::mm_fn_rid] }
-        [lindex $peers $node] rreplay $origin 0 [dict get $::mm_fn_rids $origin:$ts] $ts {*}[lrange $f 3 end]
+        mm_peer_rreplay [lindex $peers $node] $origin 0 [dict get $::mm_fn_rids $origin:$ts] $ts {*}[lrange $f 3 end]
     }
     foreach p $peers { $p close }
     foreach n $nodes { $n config set multi-master-no-forward no }

@@ -2,6 +2,7 @@
 # - a network of TCP proxies for partition tests (all links between the nodes go through the proxies)
 # - a clock skew shim (LD_PRELOAD) for servers with a wall clock that is ahead or behind
 # - two clusters with multi-master between them (multi-master-peers)
+# - a test peer link (REPLCONF capa rreplay-peer) that sends RREPLAY frames and reads their ACKs
 
 # A server socket callback that only closes the link.
 proc mm_net_close_link {chan addr port} {
@@ -400,4 +401,31 @@ proc mm_key_in_slot {prefix slot} {
         if {[::valkey_cluster::hash "$prefix$i"] == $slot} { return "$prefix$i" }
     }
     error "no key for slot $slot"
+}
+
+# Read the ACK of one RREPLAY frame on a test peer link (REPLCONF capa rreplay-peer) and fail if it is not rid, the
+# replay id of the frame. reply is the first reply that the client read after the frame. With AOF and appendfsync
+# everysec or no, the ACK of a frame waits until the frame is durable, and the node sends "+MMAPPLIED <count>" before
+# the ACK. A real peer reads these lines, so this proc reads them too and waits for the ACK. If a test peer reads such
+# a line as the ACK, the replies of the link come one or more behind, and the test can continue before the node
+# applied its frame. Return rid.
+proc mm_peer_ack {peer rid reply} {
+    while {[string match {MMAPPLIED *} $reply]} {
+        set reply [$peer read]
+    }
+    assert_equal $rid $reply
+    return $reply
+}
+
+# Read the ACKs of the frames with the replay ids rids, in this order, on a deferring test peer link (mm_peer_ack).
+proc mm_peer_acks {peer rids} {
+    foreach rid $rids {
+        mm_peer_ack $peer $rid [$peer read]
+    }
+}
+
+# Send one RREPLAY frame (replay id rid, args: the clock and the payload) on a test peer link that is not deferring,
+# and wait for its ACK (mm_peer_ack). Return rid.
+proc mm_peer_rreplay {peer origin db rid args} {
+    mm_peer_ack $peer $rid [$peer rreplay $origin $db $rid {*}$args]
 }

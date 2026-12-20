@@ -100,7 +100,7 @@ proc mmo_frame {key f} {
 proc mmo_apply {peer key frames} {
     foreach f $frames {
         set fr [mmo_frame $key $f]
-        $peer rreplay [lindex $fr 0] 9 [incr ::mmo_rid] [lindex $fr 1] {*}[lrange $fr 2 end]
+        mm_peer_rreplay $peer [lindex $fr 0] 9 [incr ::mmo_rid] [lindex $fr 1] {*}[lrange $fr 2 end]
     }
 }
 
@@ -111,15 +111,17 @@ proc mmo_apply_fast {key frames} {
     $rd read
     $rd replconf capa rreplay-peer
     $rd read
-    set n 0
+    set rids {}
     foreach f $frames {
         set fr [mmo_frame $key $f]
-        $rd rreplay [lindex $fr 0] 9 [incr ::mmo_rid] [lindex $fr 1] {*}[lrange $fr 2 end]
-        if {[incr n] % 1000 == 0} {
-            for {set i 0} {$i < 1000} {incr i} { $rd read }
+        lappend rids [incr ::mmo_rid]
+        $rd rreplay [lindex $fr 0] 9 $::mmo_rid [lindex $fr 1] {*}[lrange $fr 2 end]
+        if {[llength $rids] == 1000} {
+            mm_peer_acks $rd $rids
+            set rids {}
         }
     }
-    for {set i 0} {$i < $n % 1000} {incr i} { $rd read }
+    mm_peer_acks $rd $rids
     $rd close
 }
 
@@ -1848,7 +1850,7 @@ start_server {overrides {save {}}} {
             set r $rid
             foreach f $frames {
                 set fr [mmo_frame $key [list $ts @$origin {*}$f]]
-                $p rreplay [lindex $fr 0] 9 [incr r] [lindex $fr 1] {*}[lrange $fr 2 end]
+                mm_peer_rreplay $p [lindex $fr 0] 9 [incr r] [lindex $fr 1] {*}[lrange $fr 2 end]
             }
             $p close
             $node config set multi-master-no-forward no
@@ -2138,7 +2140,7 @@ start_server {overrides {save {}}} {
             set r $rid
             foreach kf $frames {
                 set fr [mmo_frame [lindex $kf 0] [lindex $kf 1]]
-                $p rreplay [lindex $fr 0] 9 [incr r] [lindex $fr 1] {*}[lrange $fr 2 end]
+                mm_peer_rreplay $p [lindex $fr 0] 9 [incr r] [lindex $fr 1] {*}[lrange $fr 2 end]
             }
             $p close
             $node config set multi-master-no-forward no
@@ -2963,7 +2965,7 @@ proc mmo_fold {peer key ts tb value {ttl 0}} {
         set args [list $ttl [r dump o:fold:tmp]]
         r del o:fold:tmp
     }
-    $peer rreplay $::mmo_origin 9 [incr ::mmo_rid] [expr {[clock microseconds] + 60000000}] MMFOLD $key $ts $tb {*}$args
+    mm_peer_rreplay $peer $::mmo_origin 9 [incr ::mmo_rid] [expr {[clock microseconds] + 60000000}] MMFOLD $key $ts $tb {*}$args
 }
 
 start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no appendonly yes appendfsync always}} {
@@ -3381,11 +3383,13 @@ proc mmo_apply_bulk {key frames} {
     $c read
     $c replconf capa rreplay-peer
     $c read
+    set rids {}
     foreach f $frames {
         set fr [mmo_frame $key $f]
-        $c rreplay [lindex $fr 0] 9 [incr ::mmo_rid] [lindex $fr 1] {*}[lrange $fr 2 end]
+        lappend rids [incr ::mmo_rid]
+        $c rreplay [lindex $fr 0] 9 $::mmo_rid [lindex $fr 1] {*}[lrange $fr 2 end]
     }
-    foreach f $frames {$c read}
+    mm_peer_acks $c $rids
     $c close
 }
 
@@ -3397,15 +3401,17 @@ proc mmo_apply_one_batch {kfs} {
     $c replconf capa rreplay-peer
     $c read
     set buf {}
+    set rids {}
     foreach kf $kfs {
         set fr [mmo_frame [lindex $kf 0] [lindex $kf 1]]
-        append buf [formatCommand rreplay [lindex $fr 0] 9 [incr ::mmo_rid] [lindex $fr 1] {*}[lrange $fr 2 end]]
+        lappend rids [incr ::mmo_rid]
+        append buf [formatCommand rreplay [lindex $fr 0] 9 $::mmo_rid [lindex $fr 1] {*}[lrange $fr 2 end]]
     }
     assert_lessthan [string length $buf] 16000
     fconfigure [$c channel] -buffering full -buffersize 65536
     $c write $buf
     $c flush
-    foreach kf $kfs {$c read}
+    mm_peer_acks $c $rids
     $c close
 }
 
@@ -4376,16 +4382,19 @@ proc mmo_sl_want {n late} {
     return $s
 }
 
-# Send the late frames of the keys in one write, so the server reads them in one input batch.
+# Send the late frames of the keys in one write, so the server reads them in one input batch. Return their replay ids.
 proc mmo_sl_send {c keys late} {
     set buf {}
+    set rids {}
     foreach k $keys {
         lassign $late c0 off v
         set fr [mmo_frame o:sl$k "[expr {$::mmo_sl_t + $c0}] OP SETRANGE $off $v$k"]
-        append buf [formatCommand rreplay [lindex $fr 0] 9 [incr ::mmo_rid] [lindex $fr 1] {*}[lrange $fr 2 end]]
+        lappend rids [incr ::mmo_rid]
+        append buf [formatCommand rreplay [lindex $fr 0] 9 $::mmo_rid [lindex $fr 1] {*}[lrange $fr 2 end]]
     }
     $c write $buf
     $c flush
+    return $rids
 }
 
 # The pending frames of one input batch apply one key at a time in the slices of more than one event loop iteration
@@ -4422,8 +4431,7 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         $c read
         $c replconf capa rreplay-peer
         $c read
-        mmo_sl_send $c {0 1 2 3 4} {15 100 z}
-        for {set k 0} {$k < 5} {incr k} {$c read}
+        mm_peer_acks $c [mmo_sl_send $c {0 1 2 3 4} {15 100 z}]
         $c close
         wait_for_condition 100 50 {[s mm_ops_rewinds] - $rw == 6} else {fail "the late frames did not apply"}
         assert_lessthan [s mm_link_iteration_max_us] [expr {$one * 2}]
@@ -4443,7 +4451,7 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         set cl [valkey_deferring_client 0]
         $cl select 9
         $cl read
-        mmo_sl_send $c {0 1 2 3 4 5} {25 110 y}
+        set rids [mmo_sl_send $c {0 1 2 3 4 5} {25 110 y}]
         $cl get o:sl5
         $cl info
         $cl append o:sl5 !
@@ -4464,7 +4472,7 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         assert_equal OK [$cl read]
         assert_equal QUEUED [$cl read]
         assert_equal [list [mmo_sl_want $n [lindex $late 4]]] [$cl read]
-        for {set k 0} {$k < 6} {incr k} {$c read}
+        mm_peer_acks $c $rids
         $c close
         $cl close
         wait_for_condition 100 50 {[s mm_ops_pending_keys] == 0} else {fail "pending keys remain"}
@@ -4518,14 +4526,18 @@ proc mmo_hd_link {} {
     return $c
 }
 
+# Send the frames of the key on the link c in one write. Return their replay ids.
 proc mmo_hd_send {c key frames} {
     set buf {}
+    set rids {}
     foreach f $frames {
         set fr [mmo_frame $key $f]
-        append buf [formatCommand rreplay [lindex $fr 0] 9 [incr ::mmo_rid] [lindex $fr 1] {*}[lrange $fr 2 end]]
+        lappend rids [incr ::mmo_rid]
+        append buf [formatCommand rreplay [lindex $fr 0] 9 $::mmo_rid [lindex $fr 1] {*}[lrange $fr 2 end]]
     }
     $c write $buf
     $c flush
+    return $rids
 }
 
 # A catch-up brings the late frames of a key with a long log in many input batches: the key holds them until they pay
@@ -4547,12 +4559,13 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 
     test {MM ops: a client read of a key that holds late frames of a catch-up sees the frames} {
         set c [mmo_hd_link]
+        set rids {}
         set sent {}
         set seen 0
         for {set try 0} {$try < 5 && !$seen} {incr try} {
             set late [mmo_hd_late $t [expr {$try * 20 + 1}] [expr {$try * 20 + 20}]]
             lappend sent {*}$late
-            mmo_hd_send $c o:hd0 $late
+            lappend rids {*}[mmo_hd_send $c o:hd0 $late]
             wait_for_condition 200 1 {[s mm_ops_held_keys] >= 1 || [s mm_ops_pending_keys] == 0} else {fail "the late frames did not arrive"}
             set cl [valkey_deferring_client 0]
             $cl select 9
@@ -4569,7 +4582,7 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
             }
         }
         assert_equal 1 $seen
-        foreach f $sent {$c read}
+        mm_peer_acks $c $rids
         $c close
         mmo_apply_bulk o:hd0-seq [lsort -integer -index 0 [concat [mmo_hd_base $t $n] $sent]]
         assert_equal [$M get o:hd0-seq] $got
@@ -4584,11 +4597,12 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         set holds [s mm_ops_holds]
         set c [mmo_hd_link]
         set late [mmo_hd_late $t 1 3000]
+        set rids {}
         for {set i 0} {$i < 3000} {incr i 50} {
-            mmo_hd_send $c o:hd1 [lrange $late $i [expr {$i + 49}]]
+            lappend rids {*}[mmo_hd_send $c o:hd1 [lrange $late $i [expr {$i + 49}]]]
             after 2
         }
-        foreach f $late {$c read}
+        mm_peer_acks $c $rids
         $c close
         wait_for_condition 100 50 {[s mm_ops_pending_keys] == 0} else {fail "pending keys remain"}
         set rewinds [expr {[s mm_ops_rewinds] - $rw}]

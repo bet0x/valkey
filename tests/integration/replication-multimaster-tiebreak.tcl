@@ -15,9 +15,9 @@ proc mm_tb_peer {} {
 
 proc mm_tb_frame {p origin id ts key value} {
     if {$ts eq {}} {
-        $p rreplay $origin 9 $id set $key $value
+        mm_peer_rreplay $p $origin 9 $id set $key $value
     } else {
-        $p rreplay $origin 9 $id $ts set $key $value
+        mm_peer_rreplay $p $origin 9 $id $ts set $key $value
     }
 }
 

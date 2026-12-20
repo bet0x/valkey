@@ -27,7 +27,7 @@ proc mmph_apply {peer key frames} {
     foreach f $frames {
         incr ::mmph_rid
         set cmd [string map [list KEY $key] [lrange $f 1 end]]
-        $peer rreplay $::mmph_origin 9 $::mmph_rid [lindex $f 0] {*}$cmd
+        mm_peer_rreplay $peer $::mmph_origin 9 $::mmph_rid [lindex $f 0] {*}$cmd
     }
 }
 
@@ -203,7 +203,7 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
             $node config set multi-master-no-forward yes
             set p [mmph_peer $level]
             set r $rid
-            foreach f $frames { $p rreplay $::mmph_origin 9 [incr r] $ts {*}$f }
+            foreach f $frames { mm_peer_rreplay $p $::mmph_origin 9 [incr r] $ts {*}$f }
             $p close
             $node config set multi-master-no-forward no
         }

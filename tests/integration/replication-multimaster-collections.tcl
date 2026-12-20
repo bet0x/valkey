@@ -37,18 +37,12 @@ start_server {tags {"repl external:skip"} overrides {save {} mvcc-tombstone-max-
     set ::mm_rid 0
     set far [expr {[clock milliseconds] + 3600000}]
 
-    # Apply the frames on the peer link and wait for the ACK of each frame (its replay id). With AOF and appendfsync
-    # everysec the ACK waits for the fsync, and the node sends "+MMAPPLIED <count>" before it: the peer reads these lines
-    # and waits for the ACK. Else the replies of the link come one behind, and a read of the key can come before the frame.
+    # Apply the frames on the peer link and wait for the ACK of each frame (mm_peer_rreplay).
     proc mm_apply {peer key frames} {
         foreach f $frames {
             incr ::mm_rid
             set cmd [string map [list KEY $key] [lrange $f 1 end]]
-            set reply [$peer rreplay $::mm_origin 9 $::mm_rid [lindex $f 0] {*}$cmd]
-            while {[string match {MMAPPLIED *} $reply]} {
-                set reply [$peer read]
-            }
-            assert_equal $::mm_rid $reply
+            mm_peer_rreplay $peer $::mm_origin 9 $::mm_rid [lindex $f 0] {*}$cmd
         }
     }
 

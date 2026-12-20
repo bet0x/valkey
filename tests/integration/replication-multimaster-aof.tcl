@@ -443,9 +443,9 @@ proc mmr_cap_case {N kind save} {
     set origin [format %040d [expr {245000 + [string length $kind]}]]
     set ts [clock microseconds]
     set rid 0
-    $p rreplay $origin 9 [incr rid] [expr {$ts + 5000}] SET $kind:old new
+    mm_peer_rreplay $p $origin 9 [incr rid] [expr {$ts + 5000}] SET $kind:old new
     for {set i 0} {$i < 20} {incr i} {
-        $p rreplay $origin 9 [incr rid] [expr {$ts + 10000 + $i}] SET $kind:k$i v
+        mm_peer_rreplay $p $origin 9 [incr rid] [expr {$ts + 10000 + $i}] SET $kind:k$i v
     }
     $N incr $kind:sentinel
     set R [srv 0 client]
@@ -462,7 +462,7 @@ proc mmr_cap_case {N kind save} {
     wait_for_condition 100 100 {[status $R master_link_status] eq {up}} else {fail "the replica did not connect again"}
     assert_equal [list [expr {$partial + 1}] $full] [list [status $N sync_partial_ok] [status $N sync_full]]
     set stale [status $N rreplay_stale_relayed]
-    $p rreplay $origin 9 [incr rid] [expr {$ts + 1000}] SET $kind:old stale
+    mm_peer_rreplay $p $origin 9 [incr rid] [expr {$ts + 1000}] SET $kind:old stale
     $p close
     $N incr $kind:sentinel
     wait_for_condition 100 100 {[$R get $kind:sentinel] eq [$N get $kind:sentinel]} else {fail "the frame did not reach the replica"}

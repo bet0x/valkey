@@ -25,11 +25,13 @@ proc mmrs_frames {level origin key rid ts n {link 0} {step 1}} {
         $c replconf mm-boot $rid
         $c read
     }
+    set rids {}
     for {set i 0} {$i < $n} {incr i} {
         set t [expr {$ts + $i}]
-        $c rreplay $origin 9 [expr {$rid + $i * $step}] $t MMOP $key $t $origin INCRBY 1
+        lappend rids [expr {$rid + $i * $step}]
+        $c rreplay $origin 9 [lindex $rids end] $t MMOP $key $t $origin INCRBY 1
     }
-    for {set i 0} {$i < $n} {incr i} {$c read}
+    mm_peer_acks $c $rids
     $c close
 }
 

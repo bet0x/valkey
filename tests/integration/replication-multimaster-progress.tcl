@@ -637,7 +637,7 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
 
     proc mmp_send {c origin ids key ts} {
         foreach i $ids {$c rreplay $origin 9 $i [expr {$ts + $i}] RPUSH $key:$i $i}
-        foreach i $ids {assert_equal $i [$c read]}
+        mm_peer_acks $c $ids
     }
 
     proc mmp_lens {key ids} {
