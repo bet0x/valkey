@@ -11309,10 +11309,26 @@ typedef struct mvccOldWriteKey {
     mvccClock meta;
     mvccOldElem *elems;
     size_t nelems;
+    robj **xadd; /* Stream: MVCCXADD of the newer entries (mvccStreamAddArgv()), NULL if none. */
+    int xadd_argc;
+    mvccStreamLast *lasts; /* Stream: the writes of the last-ID register that are newer than the write. */
+    uint32_t nlasts;
+    robj *groups_src;    /* Stream: a copy of the stream that holds the consumer groups to keep, NULL if none. */
+    mvccOldElem *groups; /* Stream: the names and the clocks of XGROUP CREATE of the groups to keep. */
+    size_t ngroups;
 } mvccOldWriteKey;
 
 static void mvccOldWriteKeyFree(mvccOldWriteKey *k) {
     if (k->saved) mmListRestoreNewer(k->saved);
+    if (k->xadd) freeOwnedArgvVector(k->xadd, k->xadd_argc);
+    for (uint32_t i = 0; i < k->nlasts; i++) zfree(k->lasts[i].clock.tie_break);
+    zfree(k->lasts);
+    if (k->groups_src) decrRefCount(k->groups_src);
+    for (size_t i = 0; i < k->ngroups; i++) {
+        sdsfree(k->groups[i].name);
+        zfree(k->groups[i].clock.tie_break);
+    }
+    zfree(k->groups);
     for (size_t i = 0; i < k->nelems; i++) {
         sdsfree(k->elems[i].name);
         zfree(k->elems[i].clock.tie_break);
@@ -11379,16 +11395,57 @@ static int mvccOldWriteType(struct serverCommand *cmd, robj **argv, int argc, in
     return -1;
 }
 
-/* A hash, set or sorted set key with element writes that are concurrent with an old write of the full key (clock ts):
- * the write is newer than the reset clock of the key, and it gives the key the same type. Keep the element writes that
- * are newer than the write (value, field TTL, or a remove), the key clock and the TTL. Return 0 if the key is not such a key. */
+/* The stream part of mvccCollectionOldWriteSave() for stream o (NULL if the key does not exist) with element entry e and
+ * an old write with clock w: keep the newer entries as MVCCXADD (the elems of k tell which entries are newer and which
+ * are removed), the writes of the last-ID register that are newer than w, and the consumer groups that this node made
+ * after w (in a copy of the stream: the write replaces the value with its groups). */
+static void mvccStreamOldWriteSave(mvccOldWriteKey *k, mvccKeyElems *e, robj *o, const mvccClock *w) {
+    for (uint32_t i = 0; i < e->nlasts; i++) {
+        if (!mvccClockIsNewer(e->lasts[i].clock.ts, e->lasts[i].clock.tie_break, (mvccClock *)w)) continue;
+        k->lasts = zrealloc(k->lasts, sizeof(*k->lasts) * (k->nlasts + 1));
+        k->lasts[k->nlasts].id = e->lasts[i].id;
+        k->lasts[k->nlasts].clock = (mvccClock){0, NULL};
+        mvccClockSet(&k->lasts[k->nlasts].clock, e->lasts[i].clock.ts, e->lasts[i].clock.tie_break);
+        k->nlasts++;
+    }
+    if (o == NULL) return;
+    streamID *ids = NULL;
+    size_t count = 0, cap = 0;
+    for (size_t i = 0; i < k->nelems; i++)
+        if (k->elems[i].present) mvccStreamIdsAdd(&ids, &count, &cap, k->elems[i].name);
+    if (count) k->xadd = mvccStreamAddArgv(k->key, o, ids, count, &k->xadd_argc);
+    zfree(ids);
+    stream *s = objectGetVal(o);
+    if (s->cgroups == NULL || e->groups == NULL) return;
+    dictIterator *di = dictGetIterator(e->groups);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        sds name = dictGetKey(de);
+        mvccClock *c = dictGetVal(de);
+        if (!mvccClockIsNewer(c->ts, c->tie_break, (mvccClock *)w) || streamLookupCG(s, name) == NULL) continue;
+        k->groups = zrealloc(k->groups, sizeof(*k->groups) * (k->ngroups + 1));
+        mvccOldElem *g = &k->groups[k->ngroups++];
+        memset(g, 0, sizeof(*g));
+        g->name = sdsdup(name);
+        mvccClockSet(&g->clock, c->ts, c->tie_break);
+    }
+    dictReleaseIterator(di);
+    if (k->ngroups) k->groups_src = streamDup(o);
+}
+
+/* A hash, set, sorted set or (with the multi-master rules) stream key with element writes that are concurrent with an
+ * old write of the full key (clock ts): the write is newer than the reset clock of the key, and it gives the key the
+ * same type. Keep the element writes that are newer than the write (value, field TTL, or a remove), the key clock and
+ * the TTL, and for a stream also the last-ID register and the newer consumer groups (mvccStreamOldWriteSave()).
+ * Return 0 if the key is not such a key. */
 static int mvccCollectionOldWriteSave(mvccOldWriteKey *k, int write_type, int dbid, uint64_t ts, const char *tie_break) {
     serverDb *db = createDatabaseIfNeeded(dbid);
     robj *o = lookupKeyReadWithFlags(db, k->key, LOOKUP_NOEFFECTS);
     mvccKeyElems *e = mvccGetKeyElems(dbid, k->key, 0);
     if (e == NULL) return 0;
     int type = o ? o->type : e->type;
-    if ((type != OBJ_HASH && type != OBJ_SET && type != OBJ_ZSET && type != OBJ_PATH_HASH) || write_type != type) return 0;
+    int stream = type == OBJ_STREAM && replicationMMRules();
+    if ((type != OBJ_HASH && type != OBJ_SET && type != OBJ_ZSET && type != OBJ_PATH_HASH && !stream) || write_type != type) return 0;
     if (!mvccClockIsNewer(ts, tie_break, &e->reset)) return 0;
     k->type = type;
     k->value_ts = e->value.ts;
@@ -11421,6 +11478,9 @@ static int mvccCollectionOldWriteSave(mvccOldWriteKey *k, int write_type, int db
             el->present = 1;
         } else if (type == OBJ_SET) {
             el->present = setTypeIsMember(o, name);
+        } else if (type == OBJ_STREAM) {
+            el->value = mvccStreamEntryValue(o, name);
+            el->present = el->value != NULL;
         } else {
             double score;
             if (zsetScore(o, name, &score) == C_ERR) continue;
@@ -11429,6 +11489,7 @@ static int mvccCollectionOldWriteSave(mvccOldWriteKey *k, int write_type, int db
         }
     }
     dictReleaseIterator(di);
+    if (type == OBJ_STREAM) mvccStreamOldWriteSave(k, e, o, &w);
     return 1;
 }
 
@@ -11489,6 +11550,51 @@ static list *mvccOldWriteSave(struct serverCommand *cmd, robj **argv, int argc, 
     return saved;
 }
 
+/* The stream part of mvccCollectionOldWriteRestore(), after the XDEL of the newer removes: add the newer entries again,
+ * keep the newer writes of the last-ID register, and give the stream the last ID of the clock order: the last ID of the
+ * write, or the highest ID of the newer writes of the register if that is higher. The consumer groups that this node made
+ * after the write replace the groups of the same name of the write; the groups of the write stay, the older groups of
+ * this node go. If groups stay, the key goes to the AOF again as RESTORE of its value (the groups have no command). */
+static void mvccStreamOldWriteRestore(mvccOldWriteKey *k, int dbid, uint64_t ts, const char *tie_break) {
+    serverDb *db = createDatabaseIfNeeded(dbid);
+    if (k->xadd) {
+        mvccExecLocal(dbid, k->xadd, k->xadd_argc);
+        k->xadd = NULL;
+    }
+    mvccKeyElems *e = mvccGetKeyElems(dbid, k->key, 1);
+    mvccStreamLastPrune(e, ts, tie_break, 0);
+    for (uint32_t i = 0; i < k->nlasts; i++) mvccStreamLastAdd(e, &k->lasts[i].id, k->lasts[i].clock.ts, k->lasts[i].clock.tie_break);
+    mvccGroupClocksRelease(e);
+    robj *o = lookupKeyReadWithFlags(db, k->key, LOOKUP_NOEFFECTS);
+    if (o == NULL || o->type != OBJ_STREAM) return;
+    stream *s = objectGetVal(o);
+    if (e->nlasts && streamCompareID(&e->lasts[0].id, &s->last_id) > 0) mvccStreamSetLastId(dbid, k->key, &e->lasts[0].id, &s->max_deleted_entry_id);
+    if (k->groups_src == NULL) return;
+    o = lookupKeyReadWithFlags(db, k->key, LOOKUP_NOEFFECTS);
+    s = objectGetVal(o);
+    stream *src = objectGetVal(k->groups_src);
+    for (size_t i = 0; i < k->ngroups; i++) {
+        sds name = k->groups[i].name;
+        void *cg = NULL, *old = NULL;
+        if (!raxRemove(src->cgroups, (unsigned char *)name, sdslen(name), &cg)) continue;
+        if (s->cgroups == NULL) s->cgroups = raxNew();
+        if (raxRemove(s->cgroups, (unsigned char *)name, sdslen(name), &old)) raxInsert(src->cgroups, (unsigned char *)name, sdslen(name), old, NULL);
+        raxInsert(s->cgroups, (unsigned char *)name, sdslen(name), cg, NULL);
+        mvccGroupClockSet(e, name, k->groups[i].clock.ts, k->groups[i].clock.tie_break);
+    }
+    decrRefCount(k->groups_src);
+    k->groups_src = NULL;
+    rio payload;
+    createDumpPayload(&payload, o, k->key, dbid);
+    long long expire = getExpire(db, k->key);
+    robj **argv = mvccArgv(expire == -1 ? 5 : 6, "RESTORE", k->key);
+    argv[2] = createStringObjectFromLongLong(expire == -1 ? 0 : expire);
+    argv[3] = createObject(OBJ_STRING, payload.io.buffer.ptr);
+    argv[4] = createStringObject("REPLACE", 7);
+    if (expire != -1) argv[5] = createStringObject("ABSTTL", 6);
+    mvccExecLocal(dbid, argv, expire == -1 ? 5 : 6);
+}
+
 /* After an old write (clock ts) of a hash, set or sorted set key and its stamp: the key clock, the newer element writes
  * with their clocks and the value clock come back. The reset clock is the clock of the write.
  * A newer TTL write keeps its TTL (mvccApplyKeyTTLRegister()). If the write sets the TTL and is newer than the last TTL write, the TTL clock is the clock of the write. */
@@ -11501,7 +11607,7 @@ static void mvccCollectionOldWriteRestore(mvccOldWriteKey *k, int dbid, uint64_t
     int type = o ? o->type : k->type;
     if (type != k->type) return;
     const char *add_name = type == OBJ_PATH_HASH ? "PHMSET" : (type == OBJ_HASH ? "HSET" : (type == OBJ_SET ? "SADD" : "ZADD"));
-    const char *rem_name = type == OBJ_HASH ? "HDEL" : (type == OBJ_SET ? "SREM" : "ZREM");
+    const char *rem_name = type == OBJ_STREAM ? "XDEL" : (type == OBJ_HASH ? "HDEL" : (type == OBJ_SET ? "SREM" : "ZREM"));
     robj **add = mvccArgv(2 + k->nelems * 5, add_name, k->key);
     robj **rem = mvccArgv(2 + k->nelems, rem_name, k->key);
     sds *ph_rem = type == OBJ_PATH_HASH ? zmalloc(sizeof(sds) * (k->nelems ? k->nelems : 1)) : NULL;
@@ -11519,7 +11625,9 @@ static void mvccCollectionOldWriteRestore(mvccOldWriteKey *k, int dbid, uint64_t
         } else {
             dictAdd(e->elems, sdsdup(el->name), c);
         }
-        if (el->present && type == OBJ_PATH_HASH) {
+        if (type == OBJ_STREAM) {
+            if (!el->present && o && strcmp(el->name, "0-0")) rem[rem_argc++] = createStringObject(el->name, sdslen(el->name));
+        } else if (el->present && type == OBJ_PATH_HASH) {
             incrRefCount(el->value);
             add_argc = mvccPathHashArgvAdd(add, add_argc, el->name, el->value);
         } else if (el->present) {
@@ -11564,6 +11672,7 @@ static void mvccCollectionOldWriteRestore(mvccOldWriteKey *k, int dbid, uint64_t
     listRelease(field_ttls);
     if (add) freeOwnedArgvVector(add, add_argc);
     if (rem) freeOwnedArgvVector(rem, rem_argc);
+    if (type == OBJ_STREAM) mvccStreamOldWriteRestore(k, dbid, ts, tie_break);
 
     e = mvccGetKeyElems(dbid, k->key, 1);
     o = lookupKeyReadWithFlags(db, k->key, LOOKUP_NOEFFECTS);

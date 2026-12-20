@@ -1459,6 +1459,27 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         }
     }
 
+    # An old RESTORE of a stream into a stream key (also the RESTORE ... REPLACE ABSTTL of a RENAME or COPY of another
+    # node) keeps the newer entries, removes, the element 0-0 and the last-ID register of the key, as in clock order.
+    test {MM old RESTORE of a stream keeps the newer stream writes in each order} {
+        set pay [mmq_payload $X rsx {{XADD KEY 7-1 f r} {XADD KEY 8-1 f s}}]
+        set base {{100 XADD KEY 1-1 f a}}
+        foreach {name frames want last} [list \
+            srest [list [list 200 RESTORE KEY 0 $pay REPLACE] {300 XADD KEY 9-1 f b}] {7-1 8-1 9-1} 9-1 \
+            xdel [list [list 200 RESTORE KEY 0 $pay REPLACE] {300 XDEL KEY 8-1} {250 XADD KEY 9-1 f b}] {7-1 9-1} 9-1 \
+            low [list [list 200 RESTORE KEY 0 $pay REPLACE] {300 XADD KEY 3-1 f b}] {3-1 7-1 8-1} 8-1 \
+            setid [list [list 200 RESTORE KEY 0 $pay REPLACE] {300 MULTI 2 9 300 4 MVCCXADD KEY 0-0 0 9 300 3 XSETID KEY 50-0}] {7-1 8-1} 50-0 \
+            zero [list [list 200 RESTORE KEY 0 $pay REPLACE] {300 MVCCXADD KEY 0-0 0} {250 DEL KEY}] {} 0-0 \
+            rename [list [list 200 MULTI 2 9 200 6 RESTORE KEY 0 $pay REPLACE ABSTTL 9 200 2 DEL KEY:src] {300 XADD KEY 9-1 f b}] {7-1 8-1 9-1} 9-1 \
+            copy [list [list 200 RESTORE KEY $far2 $pay REPLACE ABSTTL] {300 XADD KEY 9-1 f b}] {7-1 8-1 9-1} 9-1] {
+            mmq_converge $X $Y q:osr:$name $base $frames
+            set ids {}
+            foreach e [$X xrange q:osr:$name:0 - +] {lappend ids [lindex $e 0]}
+            assert_equal [list $want $last] [list $ids [dict get [$X xinfo stream q:osr:$name:0] last-generated-id]]
+        }
+        assert_equal $far2 [$X pexpiretime q:osr:copy:0]
+    }
+
     # The TTL part of a write that loses a type conflict can expire before a newer write of the key (PXAT 2 expires at
     # the clock 2999). In clock order the key expired before that write: the expire is an old delete at its clock, so the
     # element writes before it go, the newer ones stay, and the TTL goes.

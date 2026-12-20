@@ -245,6 +245,44 @@ start_server {overrides {save {}}} {
         assert_equal [$A debug digest-value $k] [$B debug digest-value $k]
     }
 
+    # A RENAME or COPY of a stream on A goes out as RESTORE of the key. On B it is older than a newer XADD: B keeps the
+    # entry, and the consumer groups that B made after it. The groups of the RESTORE stay, the older groups of B go.
+    test {MM streams: an old RENAME or COPY of a stream keeps the newer entries and the newer consumer groups} {
+        foreach {name script} {rename {$A rename %K%:src %K%} copy {$A copy %K%:src %K% replace}} {
+            set e [mms_converge old$name {$A xadd %K% 1-1 f a; $A xadd %K%:src 7-1 f r} $script {$B xadd %K% 9-1 f b}]
+            assert_equal {7-1 9-1} [mms_ids $e]
+        }
+        foreach reload {none aof} {
+            set k mms:grp:restore:$reload
+            mms_feed $addrB [mms_frames $A -2 [list $A xadd $k 1-1 f a]] {}
+            $B xgroup create $k gold 0
+            $A xadd $k:src 7-1 f r
+            $A xgroup create $k:src gsrc 0
+            $A xgroup create $k:src gnew 0
+            after 2
+            set fa [mms_frames $A -2 [list $A rename $k:src $k]]
+            after 2
+            $B xgroup create $k gnew $
+            $B xadd $k 9-1 f b
+            $B xreadgroup group gnew c1 streams $k >
+            if {$reload eq {aof}} {
+                $B config set appendonly yes
+                waitForBgrewriteaof $B
+            }
+            mms_feed $addrB $fa {}
+            if {$reload eq {aof}} {
+                $B debug loadaof
+                $B config set appendonly no
+            }
+            assert_equal {7-1 9-1} [mms_ids [$B xrange $k - +]]
+            assert_equal 9-1 [dict get [$B xinfo stream $k] last-generated-id]
+            assert_equal {gnew gsrc} [mms_groups $B $k]
+            assert_equal 1 [lindex [$B xpending $k gnew] 0]
+            assert_equal {gnew gsrc} [mms_groups $A $k]
+            assert_equal 0 [lindex [$A xpending $k gnew] 0]
+        }
+    }
+
     test {MM streams: the node keeps the clock of each consumer group only while the group exists} {
         set before [status $B mm_stream_group_clocks]
         $B xadd mms:grp:count 1-1 f a
