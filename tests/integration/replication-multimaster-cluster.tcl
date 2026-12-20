@@ -2002,6 +2002,7 @@ mm_start_two_clusters 2 2 2 0 {tags {"repl external:skip cluster"}} {
 }
 
 # Two clusters of a primary and a replica each (A: R0 and R1, B: R2 and R3): the convergence check after a restart and after a merge, without new writes.
+# A restart after a shutdown save does no merge: the progress values of the check come from the own RDB.
 mm_start_two_clusters 1 1 1 1 {tags {"repl external:skip cluster"}} {
     test "MM cluster: the convergence check of a link is match again after a restart, without new writes" {
         for {set i 0} {$i < 100} {incr i} {
@@ -2012,6 +2013,11 @@ mm_start_two_clusters 1 1 1 1 {tags {"repl external:skip cluster"}} {
             [mm_links_digest {0 2 2 0} match]
         } else {
             fail "the convergence check is not match before the restart"
+        }
+        wait_for_condition 200 100 {
+            [mm_cluster_merges_done 0 1] && [mm_cluster_merges_done 2 1]
+        } else {
+            fail "the first contact merges did not complete before the restart"
         }
         R 0 CONFIG REWRITE
         R 2 CONFIG REWRITE
@@ -2028,6 +2034,7 @@ mm_start_two_clusters 1 1 1 1 {tags {"repl external:skip cluster"}} {
         } else {
             fail "the convergence check is not match after the restart: [mm_origin_field 0 [mm_origin_id_of 2] digest] [mm_origin_field 2 [mm_origin_id_of 0] digest]"
         }
+        assert_equal 0 [s 0 mm_cluster_merges]
     }
 
     test "MM cluster: the convergence check of a link is match after the merges of a restart without the RDB, without new writes" {

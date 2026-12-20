@@ -15039,11 +15039,14 @@ sds replicationMMClusterSyncedAux(void) {
 }
 
 /* Keep the synced origins of the RDB loaded at startup. mmClusterStartupRepair() uses them only if the RDB is the last
- * save before a shutdown. */
+ * save before a shutdown. Also load the progress values of the convergence check of the RDB (mm-slot-applied) for the
+ * slots of this node: they describe the loaded data. After the last save before a shutdown no merge runs at startup,
+ * so without them the check of each link stays unknown until each owner of the common slots writes into them again. */
 void replicationMMClusterApplyRdb(const rdbSaveInfo *rsi) {
     sdsfree(mm_cluster_synced_loaded);
     mm_cluster_synced_loaded = NULL;
     if (server.cluster_enabled && rsi && rsi->mm_cluster_synced_aux) mm_cluster_synced_loaded = sdsdup(rsi->mm_cluster_synced_aux);
+    mmSlotAppliedMerge(rsi);
 }
 
 /* At startup, after the data is loaded. If the data is the last save before a shutdown, the synced origins of the RDB
@@ -15264,9 +15267,9 @@ sds replicationMMSlotAppliedAux(void) {
     return aux;
 }
 
-/* Merge the mm-slot-applied AUX value of a peer RDB: each slot of this node keeps the higher value, because the merged
- * data has the writes of the frames of the peer in these slots. Other slots stay. Each restart in cluster mode merges
- * from the peer nodes, so this also gives the values back after a restart. */
+/* Merge the mm-slot-applied AUX value of an RDB: each slot of this node keeps the higher value, because the merged or
+ * loaded data has the writes of these frames in these slots. Other slots stay. Used for the RDB of a peer in a merge,
+ * and for the own RDB at startup (replicationMMClusterApplyRdb()). */
 static void mmSlotAppliedMerge(const rdbSaveInfo *rsi) {
     if (!mmClusterActive() || rsi == NULL || rsi->mm_slot_applied_aux == NULL) return;
     unsigned char own[CLUSTER_SLOTS / 8];
