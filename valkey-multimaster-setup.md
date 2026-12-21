@@ -885,21 +885,31 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
       block the client that applies it.
     - A full sync with merge (a node that missed more than its backlog or its frame queue, a restart repair, a first
       contact) sets `VALKEYMODULE_CTX_FLAGS_MERGE_LOADING`. The module then picks for each index name the newer of its
-      own definition or drop and those of the peer, and builds each index again from the merged keys (a backfill, as
-      after `FT.CREATE`). Until the backfill ends (`FT.INFO`: `backfill_in_progress 0`), a search on that node can miss keys.
-      Each merge builds all indexes again: on large indexes (vectors) this takes time and CPU.
+      own definition or drop and those of the peer. The load reads only the definitions of the peer (not the index
+      content). Each key that the merge changes fires one keyspace notification at the end of the merge
+      (`VALKEYMODULE_CTX_FLAGS_MERGING`; `restore` for a key that the merge added or replaced or whose elements it
+      changed, `del` for a key that it removed, `expire` or `persist` for a TTL change; to modules, and to clients if
+      `notify-keyspace-events` has `g`; no notification for a key that did not change). So a local index whose own
+      definition wins stays with its content and gets only the changed keys: no backfill, a search finds all keys
+      during and after the merge. The module builds an index again from the merged keys (a backfill, as after
+      `FT.CREATE`; a search on that node can miss keys until it ends, `FT.INFO`: `backfill_in_progress 0`) only for a
+      new or changed definition (the definition of the peer wins), a local index that was still in backfill, a database
+      with a newer flush from the peer, a failed merge load, and a server without the notifications. `INFO search`:
+      `search_mm_merge_indexes_kept` and `search_mm_merge_indexes_rebuilt` (counts of index schemas of merge loads).
+      Cost: the notifications make a merge of 200000 changed keys about 10% slower if a module listens (1.66 s in
+      place of 1.51 s, without the work of the module), no change without a listener.
     - A `FLUSHALL` or `FLUSHDB` of a peer removes only the keys that are not newer than the flush (a newer key of
       another node stays). Each key that it removes fires a `del` keyspace notification, as a `DEL` (to modules, and
       to clients if `notify-keyspace-events` has `g`), so the module removes it from the index. If the flush removes
       all keys of a database, the node also fires the FLUSHDB start and end events of modules for that database, as
-      the local command does. The flush in a full sync with merge fires neither: the merge builds the indexes again.
+      the local command does. The flush in a full sync with merge fires no FLUSHDB events; each key that it removes
+      gets its `del` at the end of the merge (above).
     - A `FLUSHALL` or `FLUSHDB` drops each index definition of its database that is older than the flush, on each
       node (also on a node that keeps a newer key), and each node keeps the flush with its clock (in the RDB), so a
       merge, the AOF or an older `FT.CREATE` of a peer does not bring the definition back. An `FT.CREATE` newer than
       the flush (on another node during a partition) stays on all nodes. The module gets the flush and its clock from
       the server event `ValkeyModuleEvent_MultiMasterFlush` (not in cluster mode, not with the coordinator).
-    - Limits: each merge builds all indexes again (an incremental update after a merge is open, T-317). A `SET` over
-      an indexed hash (also without multi-master) leaves the old entry in the index (T-312).
+    - Limits: a `SET` over an indexed hash (also without multi-master) leaves the old entry in the index (T-312).
 29. A drop of the primary link continues with a partial sync, also in a cycle of primaries (A and B replicate from each
     other, a mesh). After a drop of a link that was up, a node with more than one upstream connects to the same primary
     again: that primary has the replication ID and the backlog of the stream, so a `PSYNC` continues it. Only an error

@@ -8,6 +8,8 @@
 # merge and after a heal with the frames of the partition.
 # A FLUSHALL drops each index definition older than its clock on all nodes (also on a node that keeps a newer key), a
 # merge does not bring it back, and an FT.CREATE newer than the FLUSHALL stays on all nodes.
+# A merge with few changed keys keeps the local index whose definition wins (no backfill): the server notifies each key
+# that the merge changes. A changed definition is built again.
 
 proc mm_search_truth {r} {
     set tags {}
@@ -480,6 +482,79 @@ start_server [list overrides $mm_search_overrides] {
     }
 
     mm_net_stop $net
+}
+}
+
+# The counters of valkey-search for the indexes of a merge load: kept (stay with their content) and rebuilt (built
+# again from the keys).
+proc mm_search_stat {r field} {
+    return [getInfoProperty [$r info search] search_$field]
+}
+
+# With a server that notifies each key that a merge changes, a full sync with merge keeps a local index whose definition
+# wins and updates only the changed keys; a changed definition is built again.
+start_server [list tags {"repl modules external:skip"} overrides $mm_search_overrides] {
+start_server [list overrides $mm_search_overrides] {
+    set nodeA [srv -1 client]
+    set nodeB [srv 0 client]
+    set nodeA_host [srv -1 host]
+    set nodeA_port [srv -1 port]
+
+    test {MM search: after a merge with few changed keys the index stays (no rebuild) and is equal to the keys} {
+        $nodeB replicaof $nodeA_host $nodeA_port
+        $nodeA ft.create idx ON HASH PREFIX 1 doc: SCHEMA t TAG n NUMERIC
+        for {set k 0} {$k < 200} {incr k} { $nodeA hset doc:$k t t[expr {$k % 10}] n [expr {$k % 30}] }
+        wait_for_condition 100 100 {
+            [status $nodeB master_link_status] eq {up} && [$nodeB dbsize] == 200 && [$nodeB ft._list] eq {idx}
+        } else {
+            fail "nodeB did not sync from nodeA"
+        }
+        mm_search_assert_index [list $nodeB] idx
+        $nodeB replicaof no one
+        $nodeA hset doc:1 t t9
+        $nodeA hset doc:2 n 29
+        $nodeA del doc:3
+        $nodeA hdel doc:4 t
+        $nodeA hset doc:new:1 t t5 n 5
+        $nodeB hset doc:bonly t t4 n 4
+        $nodeB hset doc:5 t t8
+        set kept [mm_search_stat $nodeB mm_merge_indexes_kept]
+        set rebuilt [mm_search_stat $nodeB mm_merge_indexes_rebuilt]
+        $nodeA debug change-repl-id
+        $nodeB replicaof $nodeA_host $nodeA_port
+        wait_for_condition 100 100 {
+            [status $nodeB master_link_status] eq {up} && [$nodeB exists doc:new:1] == 1
+        } else {
+            fail "nodeB did not merge from nodeA"
+        }
+        assert_equal [expr {$kept + 1}] [mm_search_stat $nodeB mm_merge_indexes_kept]
+        assert_equal $rebuilt [mm_search_stat $nodeB mm_merge_indexes_rebuilt]
+        assert_equal 0 [mm_search_info $nodeB idx backfill_in_progress]
+        assert_equal 0 [$nodeB exists doc:3]
+        assert_equal t8 [$nodeB hget doc:5 t]
+        mm_search_assert_index [list $nodeB] idx
+    }
+
+    test {MM search: after a merge with a changed definition the index is built again and is equal to the keys} {
+        $nodeB replicaof no one
+        $nodeA ft.dropindex idx
+        $nodeA ft.create idx ON HASH PREFIX 1 doc: SCHEMA t TAG n NUMERIC x NUMERIC
+        $nodeA hset doc:6 t t0
+        set kept [mm_search_stat $nodeB mm_merge_indexes_kept]
+        set rebuilt [mm_search_stat $nodeB mm_merge_indexes_rebuilt]
+        $nodeA debug change-repl-id
+        $nodeB replicaof $nodeA_host $nodeA_port
+        wait_for_condition 100 100 {
+            [status $nodeB master_link_status] eq {up} && [$nodeB hget doc:6 t] eq {t0}
+        } else {
+            fail "nodeB did not merge from nodeA"
+        }
+        assert_equal {n NUMERIC t TAG x NUMERIC} [lsort -stride 2 [mm_search_schema $nodeB idx]]
+        assert_equal $kept [mm_search_stat $nodeB mm_merge_indexes_kept]
+        assert_equal [expr {$rebuilt + 1}] [mm_search_stat $nodeB mm_merge_indexes_rebuilt]
+        mm_search_assert_index [list $nodeB] idx
+        $nodeB replicaof no one
+    }
 }
 }
 }
