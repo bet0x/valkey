@@ -1,3 +1,11 @@
+# Return the field of the master_N line of the upstream host:port in INFO multimaster of node r.
+proc mm_topo_upstream_field {r host port field} {
+    foreach line [split [$r info multimaster] "\r\n"] {
+        if {[string match "master_*:host=$host,port=$port,*" $line] && [regexp "$field=(\[^,\r\n\]+)" $line -> value]} {return $value}
+    }
+    return {}
+}
+
 start_server {tags {"repl external:skip"}} {
 start_server {overrides {save {}}} {
 start_server {overrides {save {}}} {
@@ -243,6 +251,9 @@ start_server {overrides {save {}}} {
         wait_for_digest_match [list $nodeA $nodeB $nodeC]
     }
 
+    # C does not have A as upstream (a one-way link A -> C). After the overflow of the forward link of A to C, A asks C
+    # to merge from A in a separate session (REPLCONF mm-first-contact). C gets all the writes of A and keeps no
+    # primary, and A keeps its primary and its upstreams.
     test {3-node peer full sync after pending queue overflow} {
         foreach n [list $nodeA $nodeB $nodeC] {
             $n replicaof no one
@@ -287,6 +298,8 @@ start_server {overrides {save {}}} {
             fail "nodeA did not drop pending replay frames under queue cap"
         }
 
+        set a_loglines [count_log_lines -2]
+        set a_first_contact [s -2 mm_first_contact_requests]
         restart_server 0 true false
         set nodeC [srv 0 client]
         set nodeC_host [srv 0 host]
@@ -302,19 +315,29 @@ start_server {overrides {save {}}} {
         }
 
         wait_for_condition 400 100 {
-            [s 0 master_host] eq $nodeA_host &&
-            [s 0 master_link_status] eq {up}
+            [s 0 mm_first_contact_merges] == 1 &&
+            [mm_topo_upstream_field $nodeA $nodeC_host $nodeC_port replay_fullsync_required] == 0 &&
+            [mm_topo_upstream_field $nodeA $nodeC_host $nodeC_port repair_pending] == 0
         } else {
-            fail "nodeC did not switch to nodeA after full sync request"
+            fail "nodeC did not merge from nodeA after the full sync request: [$nodeA info multimaster]"
         }
 
         wait_for_condition 400 100 {
-            [$nodeC get mm:overflow:1] eq {v1} &&
-            [$nodeC get mm:overflow:40] eq {v40}
+            [$nodeC dbsize] == 40
         } else {
             fail "nodeC did not recover full dataset after overflow-triggered full sync"
         }
+        for {set i 1} {$i <= 40} {incr i} {
+            assert_equal "v$i" [$nodeC get "mm:overflow:$i"]
+        }
         wait_for_digest_match [list $nodeA $nodeB $nodeC]
+        verify_log_message -2 "*Asked upstream $nodeC_host:$nodeC_port to merge from this node (REPLCONF mm-first-contact*it can miss frames of this node (a one-way link*" $a_loglines
+        assert_equal $a_first_contact [s -2 mm_first_contact_requests]
+        assert_equal {master} [s 0 role]
+        assert_equal 0 [s 0 configured_upstreams]
+        assert_equal $nodeB_host [s -2 master_host]
+        assert_equal $nodeB_port [s -2 master_port]
+        assert_equal 2 [s -2 configured_upstreams]
     }
 
     foreach mesh_size {2 3} {

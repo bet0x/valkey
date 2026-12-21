@@ -65,7 +65,12 @@ start_server {overrides {save {}}} {
         }
     }
 
+    # After a drop of a link that was up the node connects to the same primary again at once, and on localhost the
+    # PSYNC can end before the next client command. A CLIENT PAUSE of p1 holds the handshake (PING), so the writes
+    # really go while the primary link reconnects.
     test {MM link down: writes while the primary link reconnects get to both upstreams} {
+        set psync_ok [status $p1 sync_partial_ok]
+        $p1 client pause 2000 all
         $writer client kill type master
         for {set i 1} {$i <= 10} {incr i} {
             $writer set "mm:ld:short:$i" "v$i"
@@ -76,6 +81,9 @@ start_server {overrides {save {}}} {
         } else {
             fail "primary link did not come back"
         }
+        assert_equal $p1_host [s -2 master_host]
+        assert_equal $p1_port [s -2 master_port]
+        assert_equal [expr {$psync_ok + 1}] [status $p1 sync_partial_ok]
         wait_for_condition 100 50 {
             [$p1 get mm:ld:short:10] eq {v10} && [$p2 get mm:ld:short:10] eq {v10}
         } else {
