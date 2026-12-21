@@ -1742,3 +1742,279 @@ start_server {overrides {save {} repl-ping-replica-period 60}} {
 }
 }
 }
+
+# Read n bytes from the replica socket s (not blocking), or fail after 5 seconds.
+proc mmf_read_exact {s n} {
+    set buf {}
+    set end [expr {[clock milliseconds] + 5000}]
+    while {[string length $buf] < $n} {
+        append buf [read $s [expr {$n - [string length $buf]}]]
+        if {[string length $buf] < $n} {
+            if {[clock milliseconds] > $end} { fail "the stream did not bring $n bytes" }
+            after 5
+        }
+    }
+    return $buf
+}
+
+proc mmf_read_line {s} {
+    set line {}
+    while {[string range $line end-1 end] ne "\r\n"} { append line [mmf_read_exact $s 1] }
+    return $line
+}
+
+# Read the stream of the replica socket s until it covers units bytes of the stream offset of the primary. A marker
+# REPLCONF mm-skip <n> covers n bytes. Return the commands, each as {bytes argv}.
+proc mmf_read_stream {s units} {
+    set cmds {}
+    while {$units > 0} {
+        set line [mmf_read_line $s]
+        set bytes [string length $line]
+        set argv {}
+        for {set i 0} {$i < [string range $line 1 end-2]} {incr i} {
+            set l [mmf_read_line $s]
+            set len [string range $l 1 end-2]
+            set d [mmf_read_exact $s [expr {$len + 2}]]
+            incr bytes [expr {[string length $l] + $len + 2}]
+            lappend argv [string range $d 0 end-2]
+        }
+        lappend cmds [list $bytes $argv]
+        if {[string equal -nocase [lindex $argv 0] REPLCONF] && [lindex $argv 1] eq {mm-skip}} {
+            incr units -[lindex $argv 2]
+        } else {
+            incr units -$bytes
+        }
+    }
+    assert_equal 0 $units
+    return $cmds
+}
+
+# A replica socket of node idx with origin ID id that takes the stream without its own frames from boot on
+# (REPLCONF mm-echo-skip; without boot, a replica of an older version). It reads the RDB of a full sync and sends one
+# ACK. Return the socket and the offset of the stream after the RDB.
+proc mmf_skip_replica {idx id boot} {
+    set s [socket [srv $idx host] [srv $idx port]]
+    fconfigure $s -translation binary
+    if {$boot eq {}} {
+        puts -nonewline $s "REPLCONF uuid $id\r\n"
+    } else {
+        puts -nonewline $s "REPLCONF uuid $id mm-echo-skip $boot\r\n"
+    }
+    flush $s
+    assert_equal {+OK} [string trim [gets $s]]
+    puts -nonewline $s "PSYNC ? -1\r\n"
+    flush $s
+    while 1 {
+        set line [string trim [gets $s]]
+        if {[string range $line 0 0] eq {+}} break
+    }
+    assert_match {+FULLRESYNC *} $line
+    set start [lindex $line 2]
+    while 1 {
+        set count [gets $s]
+        if {[string range $count 0 0] ne {}} break
+    }
+    assert_equal {$} [string range $count 0 0]
+    set count [string range $count 1 end]
+    while {$count} {
+        set buf [read $s $count]
+        set count [expr {$count - [string length $buf]}]
+    }
+    mmf_old_replica_ack $idx $s
+    fconfigure $s -blocking 0
+    wait_for_condition 100 50 {[regexp "uuid=$id\[^\r\n\]*state=online|state=online\[^\r\n\]*uuid=$id" [[srv $idx client] info replication]]} else {
+        fail "the replica is not online"
+    }
+    list $s $start
+}
+
+# The RREPLAY frames of the stream commands cmds, each as {origin replay-id}, and the sum of the marker lengths.
+proc mmf_stream_frames {cmds} {
+    set frames {}
+    set skipped 0
+    foreach c $cmds {
+        set argv [lindex $c 1]
+        if {[string equal -nocase [lindex $argv 0] RREPLAY]} { lappend frames [list [lindex $argv 1] [lindex $argv 3]] }
+        if {[string equal -nocase [lindex $argv 0] REPLCONF] && [lindex $argv 1] eq {mm-skip}} { incr skipped [lindex $argv 2] }
+    }
+    list $frames $skipped
+}
+
+# The stream of a node leaves out the own frames of a replica (REPLCONF mm-echo-skip) from its boot on, and puts a
+# marker REPLCONF mm-skip <n> in their place, so the replica counts the offset of the stream as before.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    set S [srv 0 client]
+    $S select 9
+
+    test {MM echo skip: the stream leaves out the own frames of a replica from its boot on, with a marker of their length} {
+        set id [string repeat 5d 20]
+        set old [string repeat 4d 20]
+        set link [mmf_peer_link 0 $id]
+        set oldlink [mmf_peer_link 0 $old]
+        lassign [mmf_skip_replica 0 $id 1000] s off0
+        lassign [mmf_skip_replica 0 $old {}] s2 off2
+        set t [clock microseconds]
+        foreach {rid key} {999 e:before 1000 e:a 1001 e:b} {
+            $link rreplay $id 9 $rid [incr t] SET $key v
+            assert_equal $rid [$link read]
+        }
+        $S set e:own v
+        $oldlink rreplay $old 9 5 [incr t] SET e:old v
+        assert_equal 5 [$oldlink read]
+        $link rreplay $id 9 1002 [incr t] SET e:c v
+        assert_equal 1002 [$link read]
+        assert_equal v [$S get e:c]
+        set end [status $S master_repl_offset]
+        lassign [mmf_stream_frames [mmf_read_stream $s [expr {$end - $off0}]]] frames skipped
+        set own [status $S mm_origin_id]
+        assert_equal [list [list $id 999] [list $own] [list $old 5]] [lmap f $frames {expr {[lindex $f 0] eq $own ? [list $own] : $f}}]
+        set cmds2 [mmf_read_stream $s2 [expr {$end - $off2}]]
+        lassign [mmf_stream_frames $cmds2] frames2 skipped2
+        assert_equal 0 $skipped2
+        assert_equal 6 [llength $frames2]
+        set bytes 0
+        foreach c $cmds2 {
+            set argv [lindex $c 1]
+            if {[string equal -nocase [lindex $argv 0] RREPLAY] && [lindex $argv 1] eq $id && [lindex $argv 3] >= 1000} { incr bytes [lindex $c 0] }
+        }
+        assert_equal $bytes $skipped
+        assert_equal $skipped [status $S mm_echo_skip_bytes]
+        assert_equal 3 [status $S mm_echo_skip_frames]
+        close $s
+        close $s2
+        $link close
+        $oldlink close
+    }
+}
+
+# In a full mesh of 3 nodes the stream of the primary of a node does not bring back the own writes of the node. The
+# offsets of the streams stay the offsets of the primaries, also after a PSYNC, and the cover claims and the checks of
+# the convergence stay true.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 mm-divergence-confirm-time 2}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 mm-divergence-confirm-time 2}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 mm-divergence-confirm-time 2}} {
+    set A [srv -2 client]
+    set B [srv -1 client]
+    set C [srv 0 client]
+    set nodes [list $A $B $C]
+    set ports [list [srv -2 port] [srv -1 port] [srv 0 port]]
+    foreach n $nodes { $n select 9 }
+    mmf_mesh [list [list $A [srv -2 host] [srv -2 port]] [list $B [srv -1 host] [srv -1 port]] [list $C [srv 0 host] [srv 0 port]]]
+    mmf_ref_ready $nodes e:ready
+
+    # Wait until each node applied the stream of its primary to its end, and return 1 if the offset of each node for
+    # the stream of its primary is the offset of the primary.
+    proc mmf_skip_offsets {nodes ports} {
+        wait_for_condition 100 50 {
+            [llength [lsearch -all -inline -not -exact [lmap n $nodes {
+                set p [lindex $nodes [lsearch $ports [status $n master_port]]]
+                expr {[status $n slave_repl_offset] == [status $p master_repl_offset]}
+            }] 1]] == 0
+        } else {
+            fail "a node does not have the offset of the stream of its primary: [lmap n $nodes {list [status $n slave_repl_offset] [status $n master_repl_offset]}]"
+        }
+    }
+
+    test {MM echo skip: in a mesh of 3 nodes no node gets its own writes back on the stream of its primary} {
+        set echo [lmap n $nodes {mmf_count $n mm_rx_echo_frames}]
+        set rx [lmap n $nodes {mmf_count $n mm_rx_skip_bytes}]
+        set ws [lmap idx {-2 -1 0} {mmf_writes $idx 500 [list incr e:mesh]}]
+        foreach w $ws { mmf_read_all $w 500 }
+        wait_for_condition 200 50 {
+            [llength [lsearch -all -inline -not -exact [lmap n $nodes {expr {[$n get e:mesh] == 1500 && [status $n mm_pending_frames] == 0}}] 1]] == 0
+        } else {
+            fail "the writes did not apply on all nodes"
+        }
+        foreach n $nodes e $echo r $rx {
+            assert_equal 0 [expr {[mmf_count $n mm_rx_echo_frames] - $e}]
+            assert_morethan [expr {[mmf_count $n mm_rx_skip_bytes] - $r}] 0
+        }
+        mmf_skip_offsets $nodes $ports
+        wait_for_digest_match $nodes
+    }
+
+    test {MM echo skip: the cover claims and the checks of the convergence give a match under writes} {
+        set ignored [lmap n $nodes {mmf_count $n mm_cover_claims_ignored}]
+        set accepted [lmap n $nodes {mmf_count $n mm_cover_claims_accepted}]
+        set compared [lmap n $nodes {mmf_count $n mm_epoch_compared}]
+        set safe [lmap n $nodes {mmf_count $n mm_cover_safe_clock}]
+        set rx [lmap n $nodes {mmf_count $n mm_rx_skip_bytes}]
+        set end [expr {[clock milliseconds] + 4000}]
+        set i 0
+        while {[clock milliseconds] < $end} {
+            foreach n $nodes {
+                $n incr e:c:[expr {$i % 7}]
+                $n hset e:h:[expr {$i % 5}] f[expr {$i % 11}] $i
+                $n rpush e:l:[expr {$i % 3}] $i
+            }
+            incr i
+            if {$i % 20 == 0} { after 5 }
+        }
+        wait_for_condition 100 100 {
+            [llength [lsearch -all -inline -not -exact [lmap n $nodes c $compared {expr {[mmf_count $n mm_epoch_compared] > $c + 2}}] 1]] == 0
+        } else {
+            fail "the nodes did not compare epochs"
+        }
+        foreach n $nodes ig $ignored ac $accepted s $safe r $rx {
+            assert_morethan [mmf_count $n mm_rx_skip_bytes] $r
+            assert_equal $ig [mmf_count $n mm_cover_claims_ignored]
+            assert_morethan [mmf_count $n mm_cover_claims_accepted] $ac
+            assert_morethan [mmf_count $n mm_cover_safe_clock] $s
+            assert_equal 0 [mmf_count $n mm_epoch_mismatches]
+            assert_equal ok [status $n mm_status]
+        }
+        mmf_skip_offsets $nodes $ports
+        wait_for_digest_match $nodes
+    }
+}
+}
+}
+
+# B replicates from A (and sends its writes to A on its forward link), so the stream of A brings the writes of B back to
+# B. A does not replicate from B, so the replication ID of A stays and B continues with a PSYNC after a drop.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    set A [srv -1 client]
+    set B [srv 0 client]
+    foreach n [list $A $B] { $n select 9 }
+    $B replicaof add [srv -1 host] [srv -1 port]
+    wait_for_condition 100 100 {[status $B master_link_status] eq {up} && [mmf_info $B active_upstream_runtime_links] == 1} else {
+        fail "B did not connect"
+    }
+    $B set e:ready 1
+    wait_for_condition 100 50 {[$A get e:ready] eq {1}} else { fail "A did not get the write of B" }
+
+    test {MM echo skip: a PSYNC after a drop of the primary link continues at the offset of the primary, without a lost or a doubled frame} {
+        set full [status $A sync_full]
+        set partial [status $A sync_partial_ok]
+        set echo [mmf_count $B mm_rx_echo_frames]
+        set rx [mmf_count $B mm_rx_skip_bytes]
+        set ws [lmap idx {-1 0} {mmf_writes $idx 3000 [list incr e:drop]}]
+        for {set i 0} {$i < 3} {incr i} {
+            after 30
+            $B client kill type master
+            wait_for_condition 100 20 {[status $B master_link_status] eq {up}} else { fail "B did not reconnect" }
+        }
+        set sleeper [mmf_sleep 0 1]
+        set big [string repeat x 2000]
+        set wbig [mmf_writes -1 3000 [list set e:big:@ $big]]
+        foreach w $ws { mmf_read_all $w 3000 }
+        mmf_read_all $wbig 3000
+        $sleeper read
+        $sleeper close
+        assert_equal 12000 [mmf_read_all [mmf_writes 0 6000 {incr e:drop}] 6000]
+        wait_for_condition 200 50 {
+            [$A get e:drop] == 12000 && [$B get e:drop] == 12000 && [$A dbsize] == [$B dbsize] &&
+            [status $A mm_pending_frames] == 0 && [status $B mm_pending_frames] == 0 &&
+            [status $B slave_repl_offset] == [status $A master_repl_offset]
+        } else {
+            fail "B lost writes or has another offset: [$A get e:drop] [$B get e:drop] offsets [status $B slave_repl_offset] [status $A master_repl_offset]"
+        }
+        assert_equal $full [status $A sync_full]
+        assert_equal [expr {$partial + 3}] [status $A sync_partial_ok]
+        assert_equal $echo [mmf_count $B mm_rx_echo_frames]
+        assert_morethan [mmf_count $B mm_rx_skip_bytes] $rx
+        wait_for_digest_match [list $A $B]
+    }
+}
+}

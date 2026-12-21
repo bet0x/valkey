@@ -13654,6 +13654,7 @@ void createReplicationBacklog(void) {
      * byte we have is the next byte that will be generated for the
      * replication stream. */
     server.repl_backlog->offset = server.primary_repl_offset + 1;
+    replicationMMSkipReset();
 }
 
 /* This function is called when the user modifies the replication backlog
@@ -13685,6 +13686,7 @@ void freeReplicationBacklog(void) {
     resetReplicationBuffer();
     zfree(server.repl_backlog);
     server.repl_backlog = NULL;
+    replicationMMSkipReset();
 }
 
 /* To make search offset from replication buffer blocks quickly
@@ -19471,6 +19473,7 @@ void freeClientReplicationData(client *c) {
     if (!c->repl_data) return;
     serverAssert(!clientHasPendingIO(c));
     rreplayHeldRepliesFree(c);
+    replicationMMSkipFree(c);
     if (c->repl_data->repl_compression) {
         replicaCompressionState *compression = c->repl_data->repl_compression;
         streamCompressorFree(&compression->compressor);
@@ -19868,6 +19871,31 @@ void replconfCommand(client *c) {
             if (c->repl_data->replica_uuid) sdsfree(c->repl_data->replica_uuid);
             c->repl_data->replica_uuid = sdsdup(uuid);
             if (!strcasecmp(uuid, server.mm_origin_id)) replicationOriginIdConflict(c);
+        } else if (!strcasecmp(objectGetVal(c->argv[j]), "mm-echo-skip")) {
+            long long boot = 0;
+            if (!server.active_replica || !server.multi_master) {
+                addReplyError(c, "REPLCONF mm-echo-skip is valid only on a multi-master node");
+                return;
+            }
+            if (getLongLongFromObject(c->argv[j + 1], &boot) != C_OK || boot <= 0 || c->repl_data->replica_uuid == NULL) {
+                addReplyError(c, "Invalid REPLCONF mm-echo-skip value");
+                return;
+            }
+            c->repl_data->mm_skip_boot = (unsigned long long)boot;
+        } else if (!strcasecmp(objectGetVal(c->argv[j]), "mm-skip")) {
+            long long n = 0;
+            if (!c->flag.primary) {
+                addReplyError(c, "REPLCONF mm-skip is valid only on the primary link");
+                return;
+            }
+            if (getLongLongFromObject(c->argv[j + 1], &n) != C_OK || n <= 0 || server.in_exec) {
+                serverLog(LL_WARNING, "Invalid REPLCONF mm-skip from the primary. The primary link closes.");
+                freeClientAsync(c);
+                return;
+            }
+            c->repl_data->mm_skip_rx = n;
+            c->flag.skip_stream_proxy = 1;
+            return;
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "capa")) {
             /* Ignore capabilities not understood by this primary. */
             if (!strcasecmp(objectGetVal(c->argv[j + 1]), "eof"))
@@ -21263,6 +21291,336 @@ sds replicationMMRefInfo(sds info) {
                         mm_ref_via_drops);
 }
 
+typedef struct mmSkipEntry {
+    long long start; /* The stream offset of the first byte of the frame. */
+    unsigned long long replay_id;
+    uint32_t len;
+    uint32_t origin; /* Index in mm_skip_origins. */
+} mmSkipEntry;
+
+static mmSkipEntry *mm_skip_ring = NULL; /* The frames of the stream of origins of replicas with mm_skip_boot. */
+static size_t mm_skip_cap = 0, mm_skip_head = 0, mm_skip_count = 0;
+static sds *mm_skip_origins = NULL;
+static uint32_t mm_skip_norigins = 0;
+static unsigned long long mm_skip_frames = 0;     /* Own frames of a replica left out of its stream. */
+static unsigned long long mm_skip_bytes = 0;      /* Their bytes. */
+static unsigned long long mm_skip_markers = 0;    /* REPLCONF mm-skip markers sent in their place. */
+static unsigned long long mm_rx_skip_markers = 0; /* REPLCONF mm-skip markers that came on the primary link. */
+static unsigned long long mm_rx_skip_bytes = 0;   /* The stream bytes that they left out. */
+
+static mmSkipEntry *mmSkipAt(size_t i) {
+    return &mm_skip_ring[(mm_skip_head + i) % mm_skip_cap];
+}
+
+/* The backlog was created or freed: its offsets can start again, so the frame index goes. */
+void replicationMMSkipReset(void) {
+    mm_skip_head = 0;
+    mm_skip_count = 0;
+}
+
+/* Remove the frames that are not in the backlog. A replica that still sends older bytes gets them in full. */
+static void mmSkipTrim(void) {
+    while (mm_skip_count && (server.repl_backlog == NULL || mmSkipAt(0)->start < server.repl_backlog->offset)) {
+        mm_skip_head = (mm_skip_head + 1) % mm_skip_cap;
+        mm_skip_count--;
+    }
+    if (mm_skip_count == 0) mm_skip_head = 0;
+}
+
+static int mmSkipOriginIndex(const char *origin) {
+    for (uint32_t i = 0; i < mm_skip_norigins; i++)
+        if (!strcasecmp(mm_skip_origins[i], origin)) return (int)i;
+    mm_skip_origins = zrealloc(mm_skip_origins, sizeof(sds) * (mm_skip_norigins + 1));
+    mm_skip_origins[mm_skip_norigins] = sdsnew(origin);
+    return (int)mm_skip_norigins++;
+}
+
+/* Return 1 if a replica of this node with origin takes the stream without its own frames (REPLCONF mm-echo-skip). */
+static int mmSkipReplicaOfOrigin(const char *origin) {
+    listIter li;
+    listNode *ln;
+    listRewind(server.replicas, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        client *r = listNodeValue(ln);
+        if (r->repl_data->mm_skip_boot && r->repl_data->replica_uuid && !strcasecmp(r->repl_data->replica_uuid, origin))
+            return 1;
+    }
+    return 0;
+}
+
+/* A frame of origin went into the stream from the offset before + 1 to server.primary_repl_offset. Note it if a replica
+ * with this origin takes the stream without its own frames. */
+static void mmSkipRecord(const char *origin, unsigned long long replay_id, long long before) {
+    if (!server.active_replica || !server.multi_master || server.repl_backlog == NULL) return;
+    long long len = server.primary_repl_offset - before;
+    if (len <= 0 || len > UINT32_MAX || !strcasecmp(origin, server.mm_origin_id) || !mmSkipReplicaOfOrigin(origin)) return;
+    mmSkipTrim();
+    if (mm_skip_count) {
+        mmSkipEntry *last = mmSkipAt(mm_skip_count - 1);
+        if (last->start + (long long)last->len > before + 1) replicationMMSkipReset();
+    }
+    if (mm_skip_count == mm_skip_cap) {
+        size_t cap = mm_skip_cap ? mm_skip_cap * 2 : 1024;
+        mmSkipEntry *ring = zmalloc(sizeof(*ring) * cap);
+        for (size_t i = 0; i < mm_skip_count; i++) ring[i] = *mmSkipAt(i);
+        zfree(mm_skip_ring);
+        mm_skip_ring = ring;
+        mm_skip_cap = cap;
+        mm_skip_head = 0;
+    }
+    mmSkipEntry *e = &mm_skip_ring[(mm_skip_head + mm_skip_count) % mm_skip_cap];
+    e->start = before + 1;
+    e->len = (uint32_t)len;
+    e->replay_id = replay_id;
+    e->origin = (uint32_t)mmSkipOriginIndex(origin);
+    mm_skip_count++;
+}
+
+/* Primary link c: the RREPLAY frame that commandProcessed() proxies next into the stream of this node. */
+static void mmSkipNoteFrame(client *c, const char *origin, unsigned long long replay_id) {
+    if (server.in_exec || !server.active_replica || !server.multi_master) return;
+    memcpy(c->repl_data->mm_skip_note, origin, CONFIG_RUN_ID_SIZE);
+    c->repl_data->mm_skip_note[CONFIG_RUN_ID_SIZE] = '\0';
+    c->repl_data->mm_skip_note_id = replay_id;
+    c->repl_data->mm_skip_note_prev = c->repl_data->reploff;
+}
+
+/* commandProcessed() of the primary link c: the command from prev_offset went into the stream from fed_from + 1 (-1:
+ * not proxied). Note it if it is the frame of mmSkipNoteFrame(). */
+void replicationMMSkipNoteFed(client *c, long long prev_offset, long long fed_from) {
+    if (fed_from >= 0 && c->repl_data->mm_skip_note_prev == prev_offset)
+        mmSkipRecord(c->repl_data->mm_skip_note, c->repl_data->mm_skip_note_id, fed_from);
+    c->repl_data->mm_skip_note[0] = '\0';
+}
+
+void replicationMMSkipFree(client *c) {
+    zfree(c->repl_data->mm_skip_plan);
+    c->repl_data->mm_skip_plan = NULL;
+    sdsfree(c->repl_data->mm_skip_out);
+    c->repl_data->mm_skip_out = NULL;
+    c->repl_data->mm_skip_pending = 0;
+}
+
+/* The index of the first frame that starts at off or after it. */
+static size_t mmSkipFind(long long off) {
+    size_t lo = 0, hi = mm_skip_count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (mmSkipAt(mid)->start < off)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo;
+}
+
+typedef struct mmSkipWalk {
+    listNode *node;
+    long long node_off; /* The stream offset of the first byte of node. */
+} mmSkipWalk;
+
+/* Add the stream bytes from off to end (not included) to the plan p. Return 0 if p is full first: then p ends at the
+ * byte that it got to. */
+static int mmSkipPlanBytes(mmSkipPlan *p, int iovmax, mmSkipWalk *w, long long off, long long end) {
+    while (off < end) {
+        replBufBlock *b = listNodeValue(w->node);
+        if (off >= w->node_off + (long long)b->used) {
+            w->node = listNextNode(w->node);
+            if (w->node == NULL) return 0;
+            w->node_off = ((replBufBlock *)listNodeValue(w->node))->repl_offset;
+            continue;
+        }
+        if (p->iovcnt == iovmax) return 0;
+        long long stop = w->node_off + (long long)b->used;
+        if (stop > end) stop = end;
+        size_t len = (size_t)(stop - off);
+        p->iov[p->iovcnt].iov_base = b->buf + (off - w->node_off);
+        p->iov[p->iovcnt].iov_len = len;
+        p->adv[p->iovcnt] = (long long)len;
+        p->marker[p->iovcnt] = 0;
+        p->iovcnt++;
+        p->total += len;
+        p->end = stop;
+        off = stop;
+    }
+    return 1;
+}
+
+/* Plan the next write to the replica c, up to last_node/last_pos (NULL: no stream bytes may go now). The plan leaves
+ * out each run of own frames of the replica from its boot on (REPLCONF mm-echo-skip), and puts a marker
+ * "REPLCONF mm-skip <n>" in its place, so the replica counts the offset of this stream as before. A run that is not
+ * longer than its marker goes in full. Return 0 if the plan has no marker: the normal write sends the bytes. */
+int replicationMMSkipPlan(client *c, listNode *last_node, size_t last_pos) {
+    ClientReplicationData *rd = c->repl_data;
+    if (rd->mm_skip_plan) rd->mm_skip_plan->iovcnt = 0;
+    if (rd->ref_repl_buf_node == NULL) return 0;
+    int active = server.active_replica && server.multi_master && rd->repl_compression == NULL && rd->replica_uuid;
+    if (!rd->mm_skip_pending && (!active || mm_skip_count == 0)) return 0;
+    if (rd->mm_skip_plan == NULL) rd->mm_skip_plan = zmalloc(sizeof(mmSkipPlan));
+    if (rd->mm_skip_out == NULL) rd->mm_skip_out = sdsempty();
+    if (rd->mm_skip_pending)
+        sdsrange(rd->mm_skip_out, 0, (ssize_t)rd->mm_skip_pending - 1);
+    else
+        sdsclear(rd->mm_skip_out);
+    mmSkipPlan *p = rd->mm_skip_plan;
+    int iovmax = MM_SKIP_PLAN_IOV;
+    if (c->conn && c->conn->iovcnt < iovmax) iovmax = c->conn->iovcnt;
+    replBufBlock *cur = listNodeValue(rd->ref_repl_buf_node);
+    long long pos = cur->repl_offset + (long long)rd->ref_block_pos;
+    size_t marker_at[MM_SKIP_PLAN_IOV];
+    p->iovcnt = 0;
+    p->total = 0;
+    p->end = pos;
+    if (rd->mm_skip_pending) {
+        marker_at[0] = 0;
+        p->iov[0].iov_len = rd->mm_skip_pending;
+        p->adv[0] = 0;
+        p->frames[0] = 0;
+        p->marker[0] = 1;
+        p->iovcnt = 1;
+        p->total = rd->mm_skip_pending;
+    }
+    long long limit = pos;
+    if (last_node) {
+        replBufBlock *lb = listNodeValue(last_node);
+        limit = lb->repl_offset + (long long)last_pos;
+        if (limit < pos) limit = pos;
+    }
+    mmSkipWalk w = {rd->ref_repl_buf_node, cur->repl_offset};
+    int markers = 0, full = 0;
+    int origin = -1;
+    if (active) {
+        mmSkipTrim();
+        for (uint32_t i = 0; i < mm_skip_norigins && origin < 0; i++)
+            if (!strcasecmp(mm_skip_origins[i], rd->replica_uuid)) origin = (int)i;
+    }
+    size_t i = origin >= 0 ? mmSkipFind(pos) : mm_skip_count;
+    while (i < mm_skip_count) {
+        mmSkipEntry *e = mmSkipAt(i);
+        if (e->start >= limit) break;
+        if ((int)e->origin != origin || e->replay_id < rd->mm_skip_boot) {
+            i++;
+            continue;
+        }
+        if (e->start + (long long)e->len > limit) {
+            limit = e->start;
+            break;
+        }
+        long long from = e->start, to = e->start + e->len;
+        size_t j = i + 1;
+        while (j < mm_skip_count) {
+            mmSkipEntry *n = mmSkipAt(j);
+            if (n->start != to || (int)n->origin != origin || n->replay_id < rd->mm_skip_boot || n->start + (long long)n->len > limit) break;
+            to += n->len;
+            j++;
+        }
+        char marker[96];
+        char num[32];
+        int numlen = ll2string(num, sizeof(num), to - from);
+        int marker_len = snprintf(marker, sizeof(marker), "*3\r\n$8\r\nREPLCONF\r\n$7\r\nmm-skip\r\n$%d\r\n%s\r\n", numlen, num);
+        if (marker_len >= to - from) {
+            i = j;
+            continue;
+        }
+        if (p->iovcnt >= iovmax - 1 || !mmSkipPlanBytes(p, iovmax - 1, &w, pos, from)) {
+            full = 1;
+            break;
+        }
+        marker_at[p->iovcnt] = sdslen(rd->mm_skip_out);
+        rd->mm_skip_out = sdscatlen(rd->mm_skip_out, marker, marker_len);
+        p->iov[p->iovcnt].iov_len = (size_t)marker_len;
+        p->adv[p->iovcnt] = to - from;
+        p->frames[p->iovcnt] = (uint32_t)(j - i);
+        p->marker[p->iovcnt] = 1;
+        p->total += (size_t)marker_len;
+        p->iovcnt++;
+        p->end = to;
+        pos = to;
+        markers++;
+        i = j;
+    }
+    if (!markers && !rd->mm_skip_pending) {
+        p->iovcnt = 0;
+        return 0;
+    }
+    if (!full) mmSkipPlanBytes(p, iovmax, &w, pos, limit);
+    for (int k = 0; k < p->iovcnt; k++)
+        if (p->marker[k]) p->iov[k].iov_base = rd->mm_skip_out + marker_at[k];
+    return 1;
+}
+
+/* The write of the plan of the replica c sent written bytes (0 or less: none). Return the stream bytes that the cursor
+ * of c goes past: the sent stream bytes, and n for each marker that started. The unsent rest of a marker stays in
+ * mm_skip_pending and goes before the next stream byte. */
+long long replicationMMSkipPlanWritten(client *c, ssize_t written) {
+    ClientReplicationData *rd = c->repl_data;
+    mmSkipPlan *p = rd->mm_skip_plan;
+    size_t left = written > 0 ? (size_t)written : 0;
+    long long adv = 0;
+    if (left == 0) {
+        p->iovcnt = 0;
+        return 0;
+    }
+    size_t keep_from = 0, keep_len = 0;
+    for (int k = 0; k < p->iovcnt && left > 0; k++) {
+        size_t len = p->iov[k].iov_len;
+        if (!p->marker[k]) {
+            size_t sent = left < len ? left : len;
+            adv += (long long)sent;
+            left -= sent;
+            continue;
+        }
+        adv += p->adv[k];
+        if (p->adv[k]) {
+            mm_skip_frames += p->frames[k];
+            mm_skip_bytes += (unsigned long long)p->adv[k];
+            mm_skip_markers++;
+        }
+        if (left < len) {
+            keep_from = (size_t)((char *)p->iov[k].iov_base - rd->mm_skip_out) + left;
+            keep_len = len - left;
+            left = 0;
+        } else {
+            left -= len;
+        }
+    }
+    if (keep_len) {
+        sdsrange(rd->mm_skip_out, (ssize_t)keep_from, (ssize_t)(keep_from + keep_len - 1));
+    } else {
+        sdsclear(rd->mm_skip_out);
+    }
+    rd->mm_skip_pending = keep_len;
+    p->iovcnt = 0;
+    return adv;
+}
+
+/* REPLCONF mm-skip <n> came on the primary link c from prev_offset: the primary left out n bytes of own frames of this
+ * node in its stream. The offset of the link goes to prev_offset + n, as with the frames. The marker is not proxied.
+ * Return the bytes of the marker in the query buffer. */
+long long replicationMMSkipReceived(client *c, long long prev_offset) {
+    long long n = c->repl_data->mm_skip_rx;
+    long long marker = c->repl_data->reploff - prev_offset;
+    c->repl_data->mm_skip_rx = 0;
+    c->repl_data->read_reploff += n - marker;
+    c->repl_data->reploff = prev_offset + n;
+    mm_rx_skip_markers++;
+    mm_rx_skip_bytes += (unsigned long long)n;
+    return marker;
+}
+
+sds replicationMMSkipInfo(sds info) {
+    if (!server.active_replica || !server.multi_master) return info;
+    return sdscatprintf(info,
+                        "mm_echo_skip_frames:%llu\r\n"
+                        "mm_echo_skip_bytes:%llu\r\n"
+                        "mm_echo_skip_markers:%llu\r\n"
+                        "mm_echo_skip_index:%zu\r\n"
+                        "mm_rx_skip_markers:%llu\r\n"
+                        "mm_rx_skip_bytes:%llu\r\n",
+                        mm_skip_frames, mm_skip_bytes, mm_skip_markers, mm_skip_count, mm_rx_skip_markers,
+                        mm_rx_skip_bytes);
+}
+
 /* RREPLAY <origin-uuid> <dbid> <replay-id> [<mvcc-ts>] <command> [arg ...]
  * Internal active-active replay wrapper.
  *
@@ -21466,6 +21824,7 @@ void rreplayCommand(client *c) {
 
 relay:
     if (from_primary_link && !server.multi_master_no_forward) {
+        mmSkipNoteFrame(c, origin_uuid, replay_id);
         if (mmOriginProgressMeshIsClosed()) {
             server.rreplay_relay_skipped++;
         } else {
@@ -21474,7 +21833,9 @@ relay:
         }
     }
     if (!server.multi_master_no_forward && (from_replica_link || from_peer_link)) {
+        long long fed_from = server.primary_repl_offset;
         replicationFeedReplicas(-1, c->argv, c->argc);
+        mmSkipRecord(origin_uuid, replay_id, fed_from);
         if (mmOriginProgressMeshIsClosed()) {
             server.rreplay_relay_skipped++;
         } else {
@@ -24365,7 +24726,13 @@ int syncWithPrimaryHandleSendHandshakeState(connection *conn) {
     err = sendCommand(conn, "REPLCONF", "version", VALKEY_VERSION, NULL);
     if (err) goto err;
 
-    err = sendCommand(conn, "REPLCONF", "uuid", server.mm_origin_id, NULL);
+    if (server.active_replica && server.multi_master) {
+        char boot[32];
+        snprintf(boot, sizeof(boot), "%llu", server.rreplay_boot_seq);
+        err = sendCommand(conn, "REPLCONF", "uuid", server.mm_origin_id, "mm-echo-skip", boot, NULL);
+    } else {
+        err = sendCommand(conn, "REPLCONF", "uuid", server.mm_origin_id, NULL);
+    }
     if (err) goto err;
 
     /* Inform the primary of our (replica) node name. */
@@ -24459,14 +24826,15 @@ int syncWithPrimaryHandleReceiveVersionReplyState(connection *conn) {
     return C_OK;
 }
 
-/* Read the reply to REPLCONF uuid. An error is not critical: an older primary does not know this option. */
+/* Read the reply to REPLCONF uuid (with mm-echo-skip on a multi-master node). An error is not critical: an older primary
+ * does not know the option, and sends the full stream. */
 int syncWithPrimaryHandleReceiveUUIDReplyState(connection *conn) {
     sds err = receiveSynchronousResponse(conn);
     if (err == NULL) return C_ERR;
     if (err[0] == '-') {
         serverLog(LL_NOTICE,
                   "(Non critical) Primary does not understand "
-                  "REPLCONF uuid: %s",
+                  "REPLCONF uuid or mm-echo-skip: %s",
                   err);
     }
     sdsfree(err);

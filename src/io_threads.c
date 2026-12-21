@@ -775,6 +775,7 @@ int trySendWriteToIOThreads(client *c) {
          * blocking the IO thread must stop at the last durable byte too. No
          * limit means nothing to send; let the main thread handle it. */
         if (!getReplicationSendLimit(&c->io_last_reply_block, &c->io_last_bufpos)) return C_ERR;
+        if (c->repl_data->mm_skip_boot) replicationMMSkipPlan(c, c->io_last_reply_block, c->io_last_bufpos);
     } else {
         /* Save the last block of the reply list to io_last_reply_block and the used
          * position to io_last_bufpos. The I/O thread will write only up to

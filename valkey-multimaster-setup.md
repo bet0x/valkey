@@ -808,11 +808,23 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
     such frames have no ACK, X closes the link to the peer and sends them again in full. When the primaries of the
     peers make a loop that does not hold X (for example A and B replicate from each other), one node of the loop (the
     lowest origin ID) gets the payload from X, else no node of the loop would process the write; that node also gets the write back in the stream of its primary and drops it as a
-    copy. Each node also gets its own writes back in the stream of its primary (dropped). The stream is one buffer for
-    all replicas and carries each frame for the cover claims, so these copies stay. Only nodes of this version use it
+    copy (this copy stays). Only nodes of this version use it
     (`REPLCONF capa mm-ref-via` on the forward link). `INFO multimaster`: `mm_ref_via_sent` (own writes sent as a
     reference frame through a via node), `mm_ref_via_drops` (links closed because their via node stopped or is stalled),
     `mm_rx_echo_frames` (own frames that came back on the stream of the primary).
+    No own writes back on the stream. The stream of the primary of a node does not send the own writes of the node back
+    to it (before, the node got them and dropped them: in a mesh of 3 nodes with writes on all nodes, one third of the
+    bytes of each stream). The node tells its primary its origin and the first replay id of its process
+    (`REPLCONF uuid <origin> mm-echo-skip <id>`). The backlog stays one buffer for all replicas, with each frame (the
+    cover claims, a PSYNC and a plain replica need them): only the write to that replica leaves out each run of own
+    frames of the replica from that id on, and sends `REPLCONF mm-skip <n>` in its place (n: the bytes that it left out).
+    The replica moves its offset of the stream by n, so its offset stays the offset of the primary (PSYNC, `REPLCONF ACK`,
+    WAIT and the flow control do not change), and the marker does not go into its own stream. Own frames from before a
+    restart of the replica go in full: the replica applies them, as before. A run not longer than its marker, a replica
+    with stream compression and a primary of an older version (it does not know `mm-echo-skip`: the node logs a note at
+    the sync) keep the full stream. `INFO multimaster` on the primary: `mm_echo_skip_frames`, `mm_echo_skip_bytes`,
+    `mm_echo_skip_markers` (frames, bytes and markers left out for replicas), `mm_echo_skip_index` (frames of the
+    backlog in the index of the filter); on the replica: `mm_rx_skip_markers`, `mm_rx_skip_bytes`.
 27. `WAIT` and `WAITAOF` on a node with a primary. A multi-master node accepts `WAIT` and `WAITAOF` also when it has a
     primary (a plain replica still gives the error of upstream). The node does not put `REPLCONF GETACK` in its
     replication stream: in a cycle of primaries (A and B replicate from each other) it goes round without end. When a

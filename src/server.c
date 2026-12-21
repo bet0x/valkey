@@ -7135,6 +7135,7 @@ static sds genMultiMasterInfoString(sds info) {
                         server.mm_flow_stalled_peers, replicationMMFlowStalledIds(), server.mm_flow_peer_stalls,
                         server.mm_link_slices, server.mm_link_iteration_max_us);
     info = replicationMMRefInfo(info);
+    info = replicationMMSkipInfo(info);
     info = replicationMMOriginProgressInfo(info);
     info = replicationMMMeshInfo(info);
     info = mmListInfo(info);

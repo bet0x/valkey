@@ -1446,7 +1446,32 @@ typedef struct ClientReplicationData {
     mmFlowSource mm_flow;                      /* Multi-master flow control: the lag of this replica (a peer). */
     long long mm_write_end;                    /* Multi-master: the stream offset at the end of the bytes that the
                                                   last write to the socket tried to send. */
+    unsigned long long mm_skip_boot;           /* Replica: REPLCONF mm-echo-skip, the first replay id of its process. The
+                                                  stream leaves out its own frames from this id on. 0: full stream. */
+    struct mmSkipPlan *mm_skip_plan;           /* Replica with mm_skip_boot: the next write, stream bytes and markers. */
+    sds mm_skip_out;                           /* Replica with mm_skip_boot: the marker bytes of the plan. */
+    size_t mm_skip_pending;                    /* Replica with mm_skip_boot: unsent bytes of the last marker, at the
+                                                  start of mm_skip_out. They go before the next stream byte. */
+    long long mm_skip_rx;                      /* Primary link: the length of the stream that REPLCONF mm-skip left out. */
+    long long mm_skip_note_prev;               /* Primary link: reploff before the RREPLAY frame of mm_skip_note. */
+    unsigned long long mm_skip_note_id;        /* Primary link: the replay id of mm_skip_note. */
+    char mm_skip_note[CONFIG_RUN_ID_SIZE + 1]; /* Primary link: the origin of the frame that the stream proxy feeds next,
+                                                  empty if none. */
 } ClientReplicationData;
+
+#define MM_SKIP_PLAN_IOV 256
+
+/* Multi-master: one write to a replica that takes REPLCONF mm-echo-skip. Each entry is stream bytes, or a marker
+ * (REPLCONF mm-skip <n>) in place of n bytes of own frames of the replica. */
+typedef struct mmSkipPlan {
+    int iovcnt;
+    size_t total;  /* Bytes of all entries. */
+    long long end; /* The stream offset after the plan. */
+    struct iovec iov[MM_SKIP_PLAN_IOV];
+    long long adv[MM_SKIP_PLAN_IOV];        /* The cursor advance when the entry was written: its length, or n. */
+    uint32_t frames[MM_SKIP_PLAN_IOV];      /* The frames that a marker leaves out. */
+    unsigned char marker[MM_SKIP_PLAN_IOV]; /* 1 for a marker. */
+} mmSkipPlan;
 
 typedef struct ClientModuleData {
     void *module_blocked_client;               /* Pointer to the ValkeyModuleBlockedClient associated with this
@@ -4036,6 +4061,13 @@ size_t rreplaySeenRangeCount(void);
 int replicationMMFlowHolds(int is_may_replicate_command);
 int replicationMMRefWaits(client *c);
 sds replicationMMRefInfo(sds info);
+void replicationMMSkipReset(void);
+int replicationMMSkipPlan(client *c, listNode *last_node, size_t last_pos);
+long long replicationMMSkipPlanWritten(client *c, ssize_t written);
+sds replicationMMSkipInfo(sds info);
+long long replicationMMSkipReceived(client *c, long long prev_offset);
+void replicationMMSkipNoteFed(client *c, long long prev_offset, long long fed_from);
+void replicationMMSkipFree(client *c);
 void replicationMMFlowCron(void);
 const char *replicationMMFlowStalledIds(void);
 int replicationMVCCSaveAuxFields(rio *rdb);

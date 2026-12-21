@@ -1933,6 +1933,7 @@ int clientHasPendingReplies(client *c) {
         }
 
         if (c->repl_data->ref_repl_buf_node == NULL) return 0;
+        if (c->repl_data->mm_skip_pending) return 1;
 
         /* If the last replication buffer block content is totally sent,
          * we have nothing to send. */
@@ -2808,6 +2809,13 @@ static void noteReplicaWriteTry(client *c, size_t len) {
 }
 
 static void postWriteToReplica(client *c) {
+    if (c->repl_data->mm_skip_plan && c->repl_data->mm_skip_plan->iovcnt) {
+        if (c->nwritten > 0) server.stat_net_repl_output_bytes += c->nwritten;
+        long long adv = replicationMMSkipPlanWritten(c, c->nwritten);
+        if (adv > 0) advanceReplicaReplBufferCursor(c, (size_t)adv);
+        incrementalTrimReplicationBacklog(REPL_BACKLOG_TRIM_BLOCKS_PER_CALL);
+        return;
+    }
     replicaCompressionState *compression = c->repl_data->repl_compression;
     if (c->write_flags & WRITE_FLAGS_COMPRESSION_ERROR) {
         serverAssert(compression != NULL);
@@ -3001,8 +3009,52 @@ static void writeToReplicaCompressed(client *c) {
     compression->out_buf_pos = c->nwritten;
 }
 
+/* Write the plan of the replica c (replicationMMSkipPlan()): stream bytes, and markers in place of its own frames. */
+static void writeToReplicaPlan(client *c) {
+    mmSkipPlan *p = c->repl_data->mm_skip_plan;
+    struct iovec iov_arr[MM_SKIP_PLAN_IOV];
+    struct iovec *iov = iov_arr;
+    int iovcnt = p->iovcnt;
+    memcpy(iov_arr, p->iov, sizeof(struct iovec) * iovcnt);
+    c->repl_data->mm_write_end = p->end;
+
+    ssize_t totwritten = 0;
+    while (iovcnt > 0) {
+        int nwritten = connWritev(c->conn, iov, iovcnt);
+        if (nwritten <= 0) {
+            c->write_flags |= WRITE_FLAGS_WRITE_ERROR;
+            c->nwritten = (totwritten > 0) ? totwritten : nwritten;
+            return;
+        }
+        totwritten += nwritten;
+        if ((size_t)totwritten == p->total) break;
+        while (nwritten > 0) {
+            if ((size_t)nwritten < iov[0].iov_len) {
+                iov[0].iov_base = (char *)iov[0].iov_base + nwritten;
+                iov[0].iov_len -= nwritten;
+                break;
+            }
+            nwritten -= iov[0].iov_len;
+            iov++;
+            iovcnt--;
+        }
+    }
+    c->nwritten = totwritten;
+}
+
 static void writeToReplica(client *c) {
     serverAssert(c->bufpos == 0 && listLength(c->reply) == 0);
+
+    if (c->repl_data->mm_skip_boot && inMainThread()) {
+        listNode *skip_node = NULL;
+        size_t skip_pos = 0;
+        if (!getReplicaWriteRange(c, &skip_node, &skip_pos)) skip_node = NULL;
+        replicationMMSkipPlan(c, skip_node, skip_pos);
+    }
+    if (c->repl_data->mm_skip_plan && c->repl_data->mm_skip_plan->iovcnt) {
+        writeToReplicaPlan(c);
+        return;
+    }
 
     /* Compressed replicas use the framed write path; the decision lives here so
      * callers do not branch on the per-replica compression state. */
@@ -4507,7 +4559,8 @@ static int parseMultibulk(client *c,
  * 2. In the case of primary clients, the replication offset is updated.
  * 3. Propagate commands we got from our primary to replicas down the line.
  *    With MM on, do not propagate a PING from the primary, or a command that set skip_stream_proxy.
- *    Read both before resetClient(), because resetClient() clears them. */
+ *    Read both before resetClient(), because resetClient() clears them.
+ *    A REPLCONF mm-skip marker of the primary moves the offset by the stream bytes that it stands for. */
 void commandProcessed(client *c) {
     /* If client is blocked(including paused), just return avoid reset and replicate.
      *
@@ -4530,11 +4583,14 @@ void commandProcessed(client *c) {
     if (!c->repl_data) return;
 
     long long prev_offset = c->repl_data->reploff;
+    long long skip_marker = 0;
+    long long fed_from = -1;
     if (isReplicatedClient(c) && !c->flag.multi) {
         /* Advance reploff by exactly this command's bytes. Use qb_applied
          * (current command's right boundary) instead of qb_pos, which may
          * have run ahead due to multi-command parsing. */
         c->repl_data->reploff = c->repl_data->read_reploff - sdslen(c->querybuf) + c->qb_applied;
+        if (c->repl_data->mm_skip_rx) skip_marker = replicationMMSkipReceived(c, prev_offset);
         /* Every applied non-MULTI command should consume >0 bytes from the
          * replication stream, so reploff must strictly advance. A no-op
          * advance means qb_applied was not maintained for the command we
@@ -4552,7 +4608,9 @@ void commandProcessed(client *c) {
      * sub-replicas and to the replication backlog. */
     if (isReplicatedClient(c)) {
         long long applied = c->repl_data->reploff - prev_offset;
-        if (applied) {
+        if (skip_marker) {
+            c->repl_data->repl_applied += skip_marker;
+        } else if (applied) {
             char *stream = c->querybuf + c->repl_data->repl_applied;
             if (c->slot_migration_job) {
                 /* What was applied ends with a command (or EXEC), so the db
@@ -4560,11 +4618,13 @@ void commandProcessed(client *c) {
                 replicationFeedStreamFromSlotImport(c->repl_data->repl_applied_dbid, c->db->id, stream, applied);
                 c->repl_data->repl_applied_dbid = c->db->id;
             } else if (!skip_stream_propagation) {
+                fed_from = server.primary_repl_offset;
                 replicationFeedStreamFromPrimaryStream(stream, applied);
             }
             c->repl_data->repl_applied += applied;
         }
     }
+    if (c->repl_data->mm_skip_note[0]) replicationMMSkipNoteFed(c, prev_offset, fed_from);
     /* The imported writes are now covered by primary_repl_offset: stamp what
      * postExecutionUnitOperations() deferred for the import. Not gated on the
      * current config: a pending stamp is settled even if the feature was
