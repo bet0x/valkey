@@ -2443,7 +2443,8 @@ static int mvccTieBreakEqual(const char *a, const char *b);
 static void replicationMMBeforeMerge(void);
 static void replicationMMAfterMerge(void);
 static void replicationMMReplicaFollows(client *replica);
-static int replicationMMKeptReplicaMatch(client *c, const char *replid);
+static int replicationMMKeptReplicaMatch(client *c, const char *replid, long long psync_offset);
+static void replicationMMKeptReplicaRestart(client *c, sds value);
 static int mvccIsSequenceObject(robj *o);
 static void mvccRepairSequenceKey(int dbid, robj *keyobj);
 static void mvccMergePendingCollections(const rdbSaveInfo *rsi);
@@ -11032,6 +11033,23 @@ void replicationMMAofBaseLoaded(const rdbSaveInfo *rsi) {
     replicationApplyRdbRReplaySeen(rsi);
 }
 
+/* A save before a shutdown of this node: its token (mm-shutdown-token) and the position in the stream of the primary
+ * that it has (mm-primary-stream; offset -1: none). mm_shutdown_last is the last such save (the RDB of the shutdown),
+ * mm_shutdown_aof the mark of a clean shutdown in the AOF. */
+typedef struct mmShutdownSave {
+    char token[CONFIG_RUN_ID_SIZE + 1];
+    char replid[CONFIG_RUN_ID_SIZE + 1];
+    long long reploff;
+} mmShutdownSave;
+
+static mmShutdownSave mm_shutdown_last = {.reploff = -1};
+static mmShutdownSave mm_shutdown_aof = {.reploff = -1};
+
+/* The token of the restart save of this process (mm-shutdown-token of the save that it started from), sent once to
+ * its primary in REPLCONF mm-restart-token, so a primary that kept this node as a replica can accept the PSYNC of
+ * the new process (replicationMMKeptReplicaMatch()). Empty if none. */
+static char mm_restart_token[CONFIG_RUN_ID_SIZE + 1];
+
 static sds mm_aof_mark = NULL;
 static int mm_aof_mark_last = 0;
 static int mm_aof_mark_used = 0;
@@ -11091,6 +11109,8 @@ static void mmAofMarkEnd(void) {
  * restart repair. */
 void replicationMMAofShutdownMark(void) {
     mm_aof_mark_written = 0;
+    mm_shutdown_aof.token[0] = '\0';
+    mm_shutdown_aof.reploff = -1;
     if (!server.active_replica || !server.multi_master || server.aof_state != AOF_ON) return;
     if (sdslen(server.aof_buf) || sdslen(server.aof_retry_buf) || server.aof_last_write_status != C_OK) return;
     if (server.aof_repl_offsets_suspended) {
@@ -11109,6 +11129,7 @@ void replicationMMAofShutdownMark(void) {
     flushAppendOnlyFile(1);
     if (sdslen(server.aof_buf) || server.aof_last_write_status != C_OK) return;
     mm_aof_mark_written = 1;
+    mm_shutdown_aof = mm_shutdown_last;
     serverLog(LL_NOTICE, "Multi-master: the AOF ends with the mark of a clean shutdown (replication ID %s, offset %lld).",
               server.replid, server.primary_repl_offset);
 }
@@ -11163,6 +11184,7 @@ void replicationMMAofShutdownLoad(rdbSaveInfo *rsi, int aof_ret) {
     memcpy(rsi->mm_origin_id, m.mm_origin_id, sizeof(rsi->mm_origin_id));
     memcpy(rsi->mm_own_replid, m.mm_own_replid, sizeof(rsi->mm_own_replid));
     memcpy(rsi->mm_shutdown_save, m.mm_shutdown_save, sizeof(rsi->mm_shutdown_save));
+    memcpy(rsi->mm_shutdown_token, m.mm_shutdown_token, sizeof(rsi->mm_shutdown_token));
     rsi->mm_primary_set = m.mm_primary_set;
     memcpy(rsi->mm_primary_replid, m.mm_primary_replid, sizeof(rsi->mm_primary_replid));
     rsi->mm_primary_reploff = m.mm_primary_reploff;
@@ -19561,7 +19583,7 @@ int primaryTryPartialResynchronization(client *c, long long psync_offset) {
      *
      * Note that there are two potentially valid replication IDs: the ID1
      * and the ID2. The ID2 however is only valid up to a specific offset. */
-    int mm_kept = strcasecmp(primary_replid, server.replid) && replicationMMKeptReplicaMatch(c, primary_replid);
+    int mm_kept = strcasecmp(primary_replid, server.replid) ? replicationMMKeptReplicaMatch(c, primary_replid, psync_offset) : 0;
     if (!mm_kept && strcasecmp(primary_replid, server.replid) &&
         (strcasecmp(primary_replid, server.replid2) || psync_offset > server.second_replid_offset)) {
         /* Replid "?" is used by replicas that want to force a full resync. */
@@ -19653,10 +19675,12 @@ int primaryTryPartialResynchronization(client *c, long long psync_offset) {
     }
     if (mm_kept) {
         server.mm_kept_replica_psyncs++;
+        if (mm_kept == 2) server.mm_kept_replica_restart_psyncs++;
         serverLog(LL_NOTICE,
-                  "Partial resynchronization of replica %s with the replication ID %s, which it followed when the "
+                  "Partial resynchronization of replica %s%s with the replication ID %s, which it followed when the "
                   "multi-master merge changed the ID of this node. It continues with the ID %s.",
-                  replicationGetReplicaName(c), primary_replid, server.replid);
+                  replicationGetReplicaName(c), mm_kept == 2 ? " after its clean restart" : "", primary_replid,
+                  server.replid);
     }
     replicationMMReplicaFollows(c);
 
@@ -20541,6 +20565,14 @@ void freeClientReplicationData(client *c) {
  * The stream leaves out the frames that the replica has. The reply is
  * "+MMBOOT <origin> <boot>" of this node, so the replica knows the process of
  * its primary that sends the stream on this link.
+ *
+ * - mm-restart-token <token> (multi-master, after mm-echo-skip)
+ * The first sync of a process that started from the last save before a clean
+ * shutdown: the token of that save (replicationMMKeptReplicaMatch()).
+ *
+ * - mm-restart "<token> <offset>" (multi-master, from an online replica)
+ * The replica stops with a clean shutdown after that save, at that offset of
+ * the stream (replicationMMKeptReplicaRestart()). No reply.
  * */
 void replconfCommand(client *c) {
     int j;
@@ -20861,6 +20893,29 @@ void replconfCommand(client *c) {
             }
             c->repl_data->mm_skip_boot = (unsigned long long)boot;
             echo_skip = 1;
+        } else if (!strcasecmp(objectGetVal(c->argv[j]), "mm-restart-token")) {
+            sds token = objectGetVal(c->argv[j + 1]);
+            if (!server.active_replica || !server.multi_master) {
+                addReplyError(c, "REPLCONF mm-restart-token is valid only on a multi-master node");
+                return;
+            }
+            if (!isValidReplicationUUID(token) || c->repl_data->mm_skip_boot == 0) {
+                addReplyError(c, "Invalid REPLCONF mm-restart-token value");
+                return;
+            }
+            memcpy(c->repl_data->mm_restart_token, token, CONFIG_RUN_ID_SIZE);
+            c->repl_data->mm_restart_token[CONFIG_RUN_ID_SIZE] = '\0';
+        } else if (!strcasecmp(objectGetVal(c->argv[j]), "mm-restart")) {
+            if (!server.active_replica || !server.multi_master) {
+                addReplyError(c, "REPLCONF mm-restart is valid only on a multi-master node");
+                return;
+            }
+            if (!c->flag.replica) {
+                addReplyError(c, "REPLCONF mm-restart is valid only from a replica");
+                return;
+            }
+            replicationMMKeptReplicaRestart(c, objectGetVal(c->argv[j + 1]));
+            return;
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "mm-skip")) {
             long long n = 0;
             if (!c->flag.primary) {
@@ -23687,12 +23742,16 @@ static int replicaIsNode(client *replica, const char *host, int port) {
 
 /* Multi-master: a replica that a full sync with merge with changes did not disconnect (the primary of this node). It
  * continues the stream of this node with the replication ID that it followed, so it can continue it with a PSYNC with
- * that ID after a drop of its link. The ID of the origin and the boot of its process identify it: a restarted replica
- * has a new boot, and its first sync is a full sync with merge. */
+ * that ID after a drop of its link. The ID of the origin and the boot of its process identify it. A new process of the
+ * replica (a restart) matches only after a clean restart that the old process announced (replicationMMKeptReplicaRestart()):
+ * restart_token is the token of its last save before the shutdown, and restart_offset its offset in the stream of this
+ * node in that save. Else the first sync of a restarted replica is a full sync with merge. */
 typedef struct mmKeptReplica {
     char uuid[CONFIG_RUN_ID_SIZE + 1];
     unsigned long long boot;
     char replid[CONFIG_RUN_ID_SIZE + 1];
+    char restart_token[CONFIG_RUN_ID_SIZE + 1];
+    long long restart_offset;
 } mmKeptReplica;
 
 #define MM_KEPT_REPLICAS_MAX 4
@@ -23702,6 +23761,11 @@ static int mm_kept_replicas_count = 0;
 /* Forget the kept replicas: the replication ID of this node changed for another cause than a merge. */
 void replicationMMKeptReplicasClear(void) {
     mm_kept_replicas_count = 0;
+}
+
+/* The number of kept replicas (INFO multimaster mm_kept_replicas). */
+int replicationMMKeptReplicasCount(void) {
+    return mm_kept_replicas_count;
 }
 
 /* Remove the kept replica entry of the origin uuid, if there is one. */
@@ -23729,21 +23793,82 @@ static void replicationMMKeepReplica(client *replica) {
     replicationMMKeptReplicaRemove(rd->replica_uuid);
     if (mm_kept_replicas_count == MM_KEPT_REPLICAS_MAX) return;
     mmKeptReplica *k = &mm_kept_replicas[mm_kept_replicas_count++];
+    memset(k, 0, sizeof(*k));
     snprintf(k->uuid, sizeof(k->uuid), "%s", rd->replica_uuid);
     k->boot = rd->mm_skip_boot;
     memcpy(k->replid, rd->mm_follow_replid, sizeof(k->replid));
+    k->restart_offset = -1;
 }
 
-/* Return 1 if the PSYNC of replica c with replid is of a kept replica: the same origin, the same process, and the ID
- * that it followed when the merge changed the ID. The offset checks of the backlog stay the same. */
-static int replicationMMKeptReplicaMatch(client *c, const char *replid) {
+/* Return the kept entry of the origin and the process of replica c, or NULL. */
+static mmKeptReplica *replicationMMKeptReplicaOf(client *c) {
+    ClientReplicationData *rd = c->repl_data;
+    if (!server.active_replica || !server.multi_master || rd == NULL || rd->replica_uuid == NULL || rd->mm_skip_boot == 0)
+        return NULL;
+    for (int i = 0; i < mm_kept_replicas_count && i < MM_KEPT_REPLICAS_MAX; i++) {
+        mmKeptReplica *k = &mm_kept_replicas[i];
+        if (!strcasecmp(k->uuid, rd->replica_uuid) && k->boot == rd->mm_skip_boot) return k;
+    }
+    return NULL;
+}
+
+/* REPLCONF mm-restart "<token> <offset>" from a replica, sent at its clean shutdown after its last save (the RDB of the
+ * shutdown, or the mark of a clean shutdown in its AOF): token is the token of that save (mm-shutdown-token) and offset
+ * the offset of the replica in the stream of this node in that save (mm-primary-stream). If the replica has a kept
+ * entry, the entry notes them: the next process of the replica can continue the stream with the kept ID, if it sends
+ * the same token (REPLCONF mm-restart-token) and asks for the next byte after that offset. An offset after the end of
+ * the stream of this node is not noted. No reply: the replica stops. */
+static void replicationMMKeptReplicaRestart(client *c, sds value) {
+    mmKeptReplica *k = replicationMMKeptReplicaOf(c);
+    if (k == NULL) return;
+    size_t len = sdslen(value);
+    long long offset = -1;
+    char *end = NULL;
+    int valid = len > CONFIG_RUN_ID_SIZE + 1 && value[CONFIG_RUN_ID_SIZE] == ' ';
+    for (int i = 0; valid && i < CONFIG_RUN_ID_SIZE; i++) valid = isxdigit((unsigned char)value[i]) != 0;
+    if (valid) {
+        errno = 0;
+        offset = strtoll(value + CONFIG_RUN_ID_SIZE + 1, &end, 10);
+        valid = errno == 0 && end == value + len && offset >= 0 && offset <= server.primary_repl_offset;
+    }
+    if (!valid) {
+        serverLog(LL_WARNING, "Multi-master: the restart notice of the kept replica %s is not valid or its offset is after the end of the stream (%lld). Its next process does a full sync with merge.",
+                  replicationGetReplicaName(c), server.primary_repl_offset);
+        k->restart_token[0] = '\0';
+        k->restart_offset = -1;
+        return;
+    }
+    memcpy(k->restart_token, value, CONFIG_RUN_ID_SIZE);
+    k->restart_token[CONFIG_RUN_ID_SIZE] = '\0';
+    k->restart_offset = offset;
+    serverLog(LL_NOTICE, "Multi-master: the kept replica %s stops with a clean shutdown at offset %lld of the replication ID %s. Its next process can continue with a partial resynchronization.",
+              replicationGetReplicaName(c), offset, k->replid);
+}
+
+/* Return 1 if the PSYNC of replica c with replid at psync_offset is of a kept replica: the same origin, the ID that it
+ * followed when the merge changed the ID, and the same process. Return 2 for a new process of that origin after a
+ * clean restart: the kept entry has the restart notice of the old process (replicationMMKeptReplicaRestart()), the new
+ * process sent the same token of the save, and psync_offset is the next byte after the offset of that save. A crash
+ * sends no notice, and a second start from the same save is not a clean start on the replica (it does not send the
+ * token), and the entry goes away at the first PSYNC or full sync of the replica. The offset checks of the backlog
+ * stay the same. */
+static int replicationMMKeptReplicaMatch(client *c, const char *replid, long long psync_offset) {
     ClientReplicationData *rd = c->repl_data;
     if (!server.active_replica || !server.multi_master || rd == NULL || rd->replica_uuid == NULL || rd->mm_skip_boot == 0)
         return 0;
     for (int i = 0; i < mm_kept_replicas_count && i < MM_KEPT_REPLICAS_MAX; i++) {
         mmKeptReplica *k = &mm_kept_replicas[i];
-        if (!strcasecmp(k->uuid, rd->replica_uuid) && k->boot == rd->mm_skip_boot && !strcasecmp(k->replid, replid))
-            return 1;
+        if (strcasecmp(k->uuid, rd->replica_uuid) || strcasecmp(k->replid, replid)) continue;
+        if (k->boot == rd->mm_skip_boot) return 1;
+        if (k->restart_token[0] == '\0' || rd->mm_restart_token[0] == '\0' ||
+            strcasecmp(k->restart_token, rd->mm_restart_token))
+            return 0;
+        if (psync_offset != k->restart_offset + 1) {
+            serverLog(LL_WARNING, "Multi-master: the restarted kept replica %s asked for offset %lld, but its clean shutdown was at offset %lld. It does a full sync with merge.",
+                      replicationGetReplicaName(c), psync_offset, k->restart_offset);
+            return 0;
+        }
+        return 2;
     }
     return 0;
 }
@@ -23835,6 +23960,28 @@ void replicationMMOwnReplidAfterLoad(const rdbSaveInfo *rsi, int rsi_is_valid) {
     if (server.mm_loaded_shutdown_save) mmCachePrimaryFromStream(rsi);
 }
 
+/* The primary client (connected, or cached after a drop of its link) whose replication ID and offset are the position
+ * of this node in the stream of its primary, or NULL (see replicationMMPrimaryStreamAux()). */
+static client *mmPrimaryStreamClient(void) {
+    if (!server.active_replica || !server.multi_master || server.cluster_enabled || server.primary_host == NULL) return NULL;
+    client *p = server.primary ? server.primary : server.cached_primary;
+    if (p == NULL || p->repl_data == NULL || p->flag.pre_psync || p->repl_data->reploff < 0) return NULL;
+    if (strlen(p->repl_data->replid) != CONFIG_RUN_ID_SIZE) return NULL;
+    return p;
+}
+
+/* A save before a shutdown (the RDB of a SHUTDOWN, or the mark of a clean shutdown in the AOF): make the random token
+ * of the save in token (CONFIG_RUN_ID_SIZE + 1 bytes), and note it with the position of the save in the stream of the
+ * primary for the restart notice to the primary (replicationMMShutdownNotice()). */
+void replicationMMShutdownToken(char *token) {
+    getRandomHexChars(token, CONFIG_RUN_ID_SIZE);
+    token[CONFIG_RUN_ID_SIZE] = '\0';
+    memcpy(mm_shutdown_last.token, token, sizeof(mm_shutdown_last.token));
+    client *p = mmPrimaryStreamClient();
+    mm_shutdown_last.reploff = p ? p->repl_data->reploff : -1;
+    if (p) memcpy(mm_shutdown_last.replid, p->repl_data->replid, sizeof(mm_shutdown_last.replid));
+}
+
 /* The mm-primary-stream AUX value of the last save before a shutdown: the position of this node in the replication
  * stream of its primary (the ID of that stream, the offset of the last command of it that this node processed, and
  * the DB of the stream) and the address of the primary. From the connected primary, or from the cached primary after
@@ -23842,10 +23989,8 @@ void replicationMMOwnReplidAfterLoad(const rdbSaveInfo *rsi, int rsi_is_valid) {
  * buffer, a MULTI without EXEC, a command that waits) are not in the offset and not in the data. NULL if the node has no
  * such stream: no primary, a full sync that did not start the stream, or cluster mode. */
 sds replicationMMPrimaryStreamAux(void) {
-    if (!server.active_replica || !server.multi_master || server.cluster_enabled || server.primary_host == NULL) return NULL;
-    client *p = server.primary ? server.primary : server.cached_primary;
-    if (p == NULL || p->repl_data == NULL || p->flag.pre_psync || p->repl_data->reploff < 0) return NULL;
-    if (strlen(p->repl_data->replid) != CONFIG_RUN_ID_SIZE) return NULL;
+    client *p = mmPrimaryStreamClient();
+    if (p == NULL) return NULL;
     return sdscatprintf(sdsempty(), "%s %lld %d %d %s", p->repl_data->replid, p->repl_data->reploff, p->db ? p->db->id : 0,
                         server.primary_port, server.primary_host);
 }
@@ -23880,6 +24025,7 @@ static void mmCachePrimaryFromStream(const rdbSaveInfo *rsi) {
     unlinkClient(server.primary);
     server.cached_primary = server.primary;
     server.primary = NULL;
+    memcpy(mm_restart_token, rsi->mm_shutdown_token, sizeof(mm_restart_token));
     serverLog(LL_NOTICE, "Multi-master: after a clean shutdown this node continues the replication stream of its primary %s:%d "
                          "(replication ID %s, offset %lld) with a partial resynchronization.",
               rsi->mm_primary_host, rsi->mm_primary_port, rsi->mm_primary_replid, rsi->mm_primary_reploff);
@@ -25910,15 +26056,41 @@ static int mmPrimaryRestartKeep(void) {
     return 0;
 }
 
-/* The link to the primary is up (a PSYNC or a full sync): its restart notice is used. */
+/* The link to the primary is up (a PSYNC or a full sync): its restart notice is used, and the token of the restart
+ * save of this process is sent (REPLCONF mm-restart-token) only in this first sync. */
 void replicationMMPrimaryLinkUp(void) {
     mm_primary_loading_reply = 0;
+    mm_restart_token[0] = '\0';
     if (!server.active_replica || !server.multi_master) return;
     valkeyUpstreamRuntime *rt = findCurrentPrimaryUpstreamRuntime();
     if (rt == NULL || rt->mm_restart_until == 0) return;
     if (rt->mm_restart_waited) serverLog(LL_NOTICE, "The primary %s:%d is back after its restart.", rt->host, rt->port);
     rt->mm_restart_until = 0;
     rt->mm_restart_waited = 0;
+}
+
+/* SHUTDOWN, after the restart save: send REPLCONF mm-restart "<token> <offset>" to the primary, with the token of the
+ * save and the offset of this node in the stream of the primary in that save, and write it at once. Only if the save
+ * has that position and the primary link is up with the same ID and offset (no command of the stream ran after the
+ * save). A primary that kept this node as a replica after a merge (replicationMMKeptReplicaRestart()) then accepts the
+ * PSYNC of the next process with the old ID; an older primary replies with an error that this node does not read. */
+static void mmShutdownRestartToPrimary(const mmShutdownSave *save) {
+    client *p = server.primary;
+    if (save->token[0] == '\0' || save->reploff < 0 || p == NULL || p->repl_data == NULL ||
+        server.repl_state != REPL_STATE_CONNECTED || p->flag.close_asap || p->repl_data->reploff != save->reploff ||
+        strcasecmp(p->repl_data->replid, save->replid))
+        return;
+    waitForClientIO(p);
+    p->flag.primary_force_reply = 1;
+    addReplyArrayLen(p, 3);
+    addReplyBulkCString(p, "REPLCONF");
+    addReplyBulkCString(p, "mm-restart");
+    addReplyBulkSds(p, sdscatfmt(sdsempty(), "%s %I", save->token, save->reploff));
+    p->flag.primary_force_reply = 0;
+    p->net_output_bytes_curr_cmd = 0;
+    writeToClient(p);
+    serverLog(LL_NOTICE, "Multi-master: sent the restart notice to the primary %s:%d (offset %lld of the replication ID %s).",
+              server.primary_host, server.primary_port, save->reploff, save->replid);
 }
 
 /* SHUTDOWN, after the saves and before the replica links are written and closed (finishShutdown()). If the restart can
@@ -25929,6 +26101,7 @@ void replicationMMShutdownNotice(int rdb_saved) {
     if (!server.active_replica || !server.multi_master || server.cluster_enabled) return;
     int resumable = server.aof_state != AOF_OFF ? mm_aof_mark_written : rdb_saved;
     if (!resumable) return;
+    mmShutdownRestartToPrimary(server.aof_state != AOF_OFF ? &mm_shutdown_aof : &mm_shutdown_last);
     int sent = 0;
     listIter li;
     listNode *ln;
@@ -26067,7 +26240,11 @@ int syncWithPrimaryHandleSendHandshakeState(connection *conn) {
     if (server.active_replica && server.multi_master) {
         char boot[32];
         snprintf(boot, sizeof(boot), "%llu", server.rreplay_boot_seq);
-        err = sendCommand(conn, "REPLCONF", "uuid", server.mm_origin_id, "mm-echo-skip", boot, NULL);
+        if (mm_restart_token[0])
+            err = sendCommand(conn, "REPLCONF", "uuid", server.mm_origin_id, "mm-echo-skip", boot, "mm-restart-token",
+                              mm_restart_token, NULL);
+        else
+            err = sendCommand(conn, "REPLCONF", "uuid", server.mm_origin_id, "mm-echo-skip", boot, NULL);
     } else {
         err = sendCommand(conn, "REPLCONF", "uuid", server.mm_origin_id, NULL);
     }

@@ -7120,6 +7120,8 @@ static sds genMultiMasterInfoString(sds info) {
             "mm_merge_served_commands:%llu\r\n", server.mm_merge_served_cmds,
             "mm_merge_held_commands:%llu\r\n", server.mm_merge_held_cmds,
             "mm_kept_replica_psyncs:%llu\r\n", server.mm_kept_replica_psyncs,
+            "mm_kept_replica_restart_psyncs:%llu\r\n", server.mm_kept_replica_restart_psyncs,
+            "mm_kept_replicas:%d\r\n", replicationMMKeptReplicasCount(),
             "mm_primary_restart_notices:%llu\r\n", server.mm_primary_restart_notices,
             "mm_primary_restart_waits:%llu\r\n", server.mm_primary_restart_waits,
             "mm_primary_restart_timeouts:%llu\r\n", server.mm_primary_restart_timeouts,

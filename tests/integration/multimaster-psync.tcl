@@ -517,3 +517,125 @@ start_server [list overrides $mm_rs_conf] {
 }
 }
 }
+
+# A mesh of 3 nodes with a kept replica. A and B have keys before the links. A replicates from B, then B replicates from
+# A: the full sync of B from A is a merge with changes, so B gets a new replication ID and keeps A, its primary and also
+# its replica, with the old ID (a kept replica). C replicates from B and A, and A and B also from C.
+proc mm_kept_mesh {A B C h ap bp cp} {
+    $A set kept:pre:a 1
+    $B set kept:pre:b 1
+    $A replicaof add $h $bp
+    wait_for_condition 100 100 {
+        [status $A master_link_status] eq {up}
+    } else {
+        fail "A did not connect to B"
+    }
+    $B replicaof add $h $ap
+    wait_for_condition 100 100 {
+        [status $B master_link_status] eq {up}
+    } else {
+        fail "B did not connect to A"
+    }
+    $C replicaof add $h $bp
+    $C replicaof add $h $ap
+    $A replicaof add $h $cp
+    $B replicaof add $h $cp
+    mm_rs_ready [list $A $B $C] kept:ready
+    assert_equal [list $bp $ap $bp] [list [status $A master_port] [status $B master_port] [status $C master_port]]
+    assert_morethan [mm_rs_info $B mm_merge_replid_changes] 0
+    assert_equal 1 [mm_rs_info $B mm_kept_replicas]
+}
+
+# Writes on all nodes of the kept mesh, then wait until each replica has all of the stream of its primary.
+proc mm_kept_writes {A B C prefix} {
+    for {set i 0} {$i < 100} {incr i} {
+        $A set $prefix:a:$i $i
+        $B hset $prefix:h:$i f $i
+        $C incr $prefix:c
+    }
+    wait_for_condition 100 100 {
+        [status $A slave_repl_offset] == [status $B master_repl_offset] &&
+        [status $B slave_repl_offset] == [status $A master_repl_offset] &&
+        [status $C slave_repl_offset] == [status $B master_repl_offset] &&
+        [status $A mm_pending_frames] == 0 && [status $B mm_pending_frames] == 0 && [status $C mm_pending_frames] == 0
+    } else {
+        fail "the replicas did not get all of the stream"
+    }
+}
+
+foreach mm_kept_case {clean crash} {
+start_server [list tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}] {
+start_server [list overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}] {
+start_server [list overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}] {
+    set A [srv -2 client]
+    set B [srv -1 client]
+    set C [srv 0 client]
+    set ap [srv -2 port]
+    set bp [srv -1 port]
+    set cp [srv 0 port]
+    set h [srv 0 host]
+    foreach n [list $A $B $C] { $n select 9 }
+    mm_kept_mesh $A $B $C $h $ap $bp $cp
+
+    if {$mm_kept_case eq {clean}} {
+        test {MM restart: a kept replica continues the stream of its primary with the kept ID after a clean restart, and no node does a full sync} {
+            mm_kept_writes $A $B $C pre
+            set full [list [status $B sync_full] [status $C sync_full]]
+            set partial [status $B sync_partial_ok]
+            set kept [mm_rs_info $B mm_kept_replica_psyncs]
+            set restarts [mm_rs_info $B mm_kept_replica_restart_psyncs]
+            set notes [count_log_message -1 "Its next process can continue with a partial resynchronization"]
+            restart_server -2 true false 1 save
+            set A [srv -2 client]
+            $A select 9
+            for {set i 0} {$i < 50} {incr i} {
+                $A incr up:a
+                $B incr up:b
+                $C incr up:c
+            }
+            mm_rs_ready [list $A $B $C] kept:after
+            assert_equal [expr {$notes + 1}] [count_log_message -1 "Its next process can continue with a partial resynchronization"]
+            assert_equal [list $bp $ap $bp] [list [status $A master_port] [status $B master_port] [status $C master_port]]
+            assert_equal [list 0 {*}$full] [list [status $A sync_full] [status $B sync_full] [status $C sync_full]]
+            assert_equal [expr {$partial + 1}] [status $B sync_partial_ok]
+            assert_equal [expr {$kept + 1}] [mm_rs_info $B mm_kept_replica_psyncs]
+            assert_equal [expr {$restarts + 1}] [mm_rs_info $B mm_kept_replica_restart_psyncs]
+            assert_equal 0 [mm_rs_info $B mm_kept_replicas]
+            assert_equal 0 [status $A mm_restart_repair]
+            foreach n [list $A $B $C] {
+                assert_equal {99 99 100 50 50 50} [list [$n get pre:a:99] [$n hget pre:h:99 f] [$n get pre:c] [$n get up:a] [$n get up:b] [$n get up:c]]
+            }
+            wait_for_digest_match [list $A $B $C]
+        }
+    } else {
+        test {MM restart: a kept replica that crashed does a full sync with merge from its primary} {
+            mm_kept_writes $A $B $C pre
+            $A save
+            mm_kept_writes $A $B $C post
+            set full [status $B sync_full]
+            set kept [mm_rs_info $B mm_kept_replica_psyncs]
+            set restarts [mm_rs_info $B mm_kept_replica_restart_psyncs]
+            set repairs [count_log_message -2 "queued frames can be lost"]
+            exec kill -9 [srv -2 pid]
+            restart_server -2 true false
+            set A [srv -2 client]
+            $A select 9
+            wait_for_condition 100 100 {
+                [status $A mm_restart_repair] == 0 && [status $A master_link_status] eq {up}
+            } else {
+                fail "the restart repair did not complete"
+            }
+            mm_rs_ready [list $A $B $C] kept:after
+            assert_equal [expr {$repairs + 1}] [count_log_message -2 "queued frames can be lost"]
+            assert_equal 1 [expr {[status $B sync_full] > $full}]
+            assert_equal [list $kept $restarts] [list [mm_rs_info $B mm_kept_replica_psyncs] [mm_rs_info $B mm_kept_replica_restart_psyncs]]
+            foreach n [list $A $B $C] {
+                assert_equal {99 99 99 99 100} [list [$n get pre:a:99] [$n hget pre:h:99 f] [$n get post:a:99] [$n hget post:h:99 f] [$n get post:c]]
+            }
+            wait_for_digest_match [list $A $B $C]
+        }
+    }
+}
+}
+}
+}

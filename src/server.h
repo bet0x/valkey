@@ -1465,6 +1465,8 @@ typedef struct ClientReplicationData {
                                                        that accepted this link (+MMBOOT), 0 if not known. */
     char mm_follow_replid[CONFIG_RUN_ID_SIZE + 1];  /* Replica: the replication ID of this node in the last +FULLRESYNC
                                                        or +CONTINUE to it, empty if none. */
+    char mm_restart_token[CONFIG_RUN_ID_SIZE + 1];  /* Replica: REPLCONF mm-restart-token, the token of the last save
+                                                       before a shutdown that the replica started from, empty if none. */
 } ClientReplicationData;
 
 #define MM_SKIP_PLAN_IOV 256
@@ -2727,6 +2729,8 @@ struct valkeyServer {
     unsigned long long mm_merge_held_cmds;                       /* Client commands that waited for the end of a merge (a key of the merge, or a command that can use any key). */
     unsigned long long mm_kept_replica_psyncs;                   /* PSYNCs accepted with the ID that a replica followed when a merge changed the
                                                                     ID of this node (the primary of this node, not disconnected by the merge). */
+    unsigned long long mm_kept_replica_restart_psyncs;           /* Of mm_kept_replica_psyncs: PSYNCs of a new process of a kept replica after its
+                                                                    clean restart (REPLCONF mm-restart and mm-restart-token). */
     unsigned long long mm_primary_restart_notices;               /* Restart notices (+MMRESTART) received from upstreams. */
     unsigned long long mm_primary_restart_waits;                 /* Restarts of the primary for which this node kept the primary and waited. */
     unsigned long long mm_primary_restart_timeouts;              /* Waits that ended without the primary: the next upstream became the primary. */
@@ -4141,6 +4145,8 @@ int replicationSetupReplicaForFullResync(client *replica, long long offset);
 void changeReplicationId(void);
 void clearReplicationId2(void);
 void replicationMMKeptReplicasClear(void);
+int replicationMMKeptReplicasCount(void);
+void replicationMMShutdownToken(char *token);
 void createReplicationBacklog(void);
 void freeReplicationBacklog(void);
 void replicationCachePrimaryUsingMyself(void);

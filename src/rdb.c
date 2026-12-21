@@ -1783,8 +1783,7 @@ static int rdbSaveMMNodeAuxFields(rio *rdb, int rdbflags) {
         }
         if ((rdbflags & RDBFLAGS_SHUTDOWN) && server.mm_restart_repair == 0) {
             char token[CONFIG_RUN_ID_SIZE + 1];
-            getRandomHexChars(token, CONFIG_RUN_ID_SIZE);
-            token[CONFIG_RUN_ID_SIZE] = '\0';
+            replicationMMShutdownToken(token);
             if (rdbSaveAuxFieldStrStr(rdb, "mm-shutdown-save", server.mm_origin_id) == -1) return -1;
             if (rdbSaveAuxFieldStrStr(rdb, "mm-shutdown-token", token) == -1) return -1;
             sds stream = replicationMMPrimaryStreamAux();

@@ -942,8 +942,10 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
     `repl-timeout`) makes the next upstream the primary (a full sync with merge, each node has its own replication ID).
     A full sync with merge that changes the data gives the node a new replication ID and closes its replicas, but not
     its own primary when that primary is also its replica: that replica follows the old ID. After a drop of its link it
-    continues with a `PSYNC` with the old ID (only the same origin and the same process of it: a restarted node does a
-    full sync with merge). `INFO multimaster`: `mm_kept_replica_psyncs` (such `PSYNC`s that the node accepted).
+    continues with a `PSYNC` with the old ID (only the same origin and the same process of it, or its next process
+    after a clean restart, see below; else a restarted node does a full sync with merge). `INFO multimaster`:
+    `mm_kept_replica_psyncs` (such `PSYNC`s that the node accepted), `mm_kept_replica_restart_psyncs` (of them, the
+    `PSYNC`s of a new process after a clean restart), `mm_kept_replicas` (kept replicas now).
     A peer that kept running continues with a `PSYNC` to a node that restarted from the RDB of its `SHUTDOWN` (with
     `save` points, or `SHUTDOWN SAVE`) if it has the stream of that node up to the offset of the RDB: the restored
     replication ID becomes the second ID of the node (`master_replid2`, up to `second_repl_offset`). The restarted
@@ -965,8 +967,12 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
       its backlog (`repl-backlog-size`) no longer has the offset of the node: the primary refuses the `PSYNC`;
     - a peer that has more of the old stream of the node than the loaded data (an older RDB), and the replicas of the
       node after a merge with changes (a new replication ID);
-    - the node was a kept replica of its primary (the merge of the primary changed its ID while the node was linked):
-      the kept entry is only for the same process.
+    - the node was a kept replica of its primary (the merge of the primary changed its ID while the node was linked),
+      and the primary did not get its restart notice (the primary link was down at the shutdown, or an older primary).
+      At a clean `SHUTDOWN` the node sends to its primary the token of its restart save and its offset in the stream
+      (log line "sent the restart notice to the primary"); the primary notes them with the kept entry, and accepts the
+      `PSYNC` of the next process only with the same token and at exactly that offset, one time. A crash or a second
+      start from the same save sends no token.
 30. A clean restart of a primary keeps its replicas on it. A node that stops with a clean `SHUTDOWN` (also SIGTERM,
     `docker stop`) and saved the state for a restart (the RDB of the shutdown, or with `appendonly yes` the mark of a
     clean shutdown in the AOF, note 8) sends `+MMRESTART` on each forward link of a peer to it (capa `mm-restart`; an
