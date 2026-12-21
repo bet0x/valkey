@@ -839,24 +839,28 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
     the valkey-search copy of this fork); the upstream module loses index entries after a merge (below). Load it on
     each node (`loadmodule /usr/lib/valkey/libsearch.so`).
     - `FT.CREATE` and `FT.DROPINDEX` go to the peers as frames: a write command of a module without keys applies on
-      each node in the order of its origin. A concurrent `FT.CREATE` of the same name on two nodes gets an "already
-      exists" error on the peer and the link continues.
+      each node in the order of its origin. The module puts the multi-master write clock and the origin ID of the node
+      (`ValkeyModule_MultiMasterWriteClock()`) in the definition, and sends `FT._MMINDEX CREATE|DROP <clock> <origin>
+      <arguments>` to the peers, the replicas and the AOF. Of the definitions and drops of one index name, the higher
+      clock wins (the higher origin ID wins a tie), on each node the same, also after a partition: a newer `FT.CREATE`
+      on another node replaces the definition (the index is built again), an older one is ignored; an `FT.DROPINDEX`
+      newer than the definition drops it and is kept (also in the RDB) so that an older `FT.CREATE` does not come back.
+      `FT._MMINDEX` is refused from a normal client.
     - Each node indexes the writes of its peers from the keyspace notifications of the replayed writes. Modules see a
       write of a peer as a replicated write (`VALKEYMODULE_CTX_FLAGS_REPLICATED`), as a write of a primary, and cannot
       block the client that applies it.
     - A full sync with merge (a node that missed more than its backlog or its frame queue, a restart repair, a first
-      contact) sets `VALKEYMODULE_CTX_FLAGS_MERGE_LOADING`. The module then keeps its own index definitions, adds the
-      definitions that only the peer has, and builds each index again from the merged keys (a backfill, as after
-      `FT.CREATE`). Until the backfill ends (`FT.INFO`: `backfill_in_progress 0`), a search on that node can miss keys.
+      contact) sets `VALKEYMODULE_CTX_FLAGS_MERGE_LOADING`. The module then picks for each index name the newer of its
+      own definition or drop and those of the peer, and builds each index again from the merged keys (a backfill, as
+      after `FT.CREATE`). Until the backfill ends (`FT.INFO`: `backfill_in_progress 0`), a search on that node can miss keys.
       Each merge builds all indexes again: on large indexes (vectors) this takes time and CPU.
     - A `FLUSHALL` or `FLUSHDB` of a peer removes only the keys that are not newer than the flush (a newer key of
       another node stays). Each key that it removes fires a `del` keyspace notification, as a `DEL` (to modules, and
       to clients if `notify-keyspace-events` has `g`), so the module removes it from the index. If the flush removes
       all keys of a database, the node also fires the FLUSHDB start and end events of modules for that database, as
       the local command does. The flush in a full sync with merge fires neither: the merge builds the indexes again.
-    - Limits: two different definitions with the same index name made on two sides of a partition stay different
-      (each node keeps its own). A `SET` over an indexed hash (also without multi-master) leaves the old entry in the
-      index (T-312).
+    - Limits: each merge builds all indexes again (an incremental update after a merge is open, T-317). A `SET` over
+      an indexed hash (also without multi-master) leaves the old entry in the index (T-312).
 
 ## 10) Multi-master between clusters (cluster mode)
 

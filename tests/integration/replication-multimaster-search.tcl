@@ -3,6 +3,9 @@
 # The index of each node must be equal to a scan of the keys of the node after: FT.CREATE on one node, writes on each
 # node, partial writes, HDEL, DEL, an expire, a type change, a full sync with merge (a node is cut, both sides write)
 # and a restart from RDB. A FLUSHALL of a peer removes the keys from the index of the node.
+# Two FT.CREATE of one name on the two sides of a partition: the newer one wins on all nodes. An FT.DROPINDEX newer than
+# an FT.CREATE on the other side drops the index on all nodes; an older one is ignored. Both after a full sync with
+# merge and after a heal with the frames of the partition.
 
 proc mm_search_truth {r} {
     set tags {}
@@ -62,6 +65,75 @@ proc mm_search_assert_index {nodes idx} {
         }
         incr i
     }
+}
+
+# The schema of an index: <identifier> <type> of each attribute.
+proc mm_search_schema {r idx} {
+    set out {}
+    foreach attr [mm_search_info $r $idx attributes] {
+        lappend out [dict get $attr identifier] [dict get $attr type]
+    }
+    return $out
+}
+
+# Wait until the links of the nodes are up and their full sync count stays the same for one second (a merge with changes
+# gives the node a new replication ID, and its peers then sync again). Return the full sync count.
+proc mm_search_settle {nodes} {
+    set last -1
+    set same 0
+    for {set i 0} {$i < 100} {incr i} {
+        set up 1
+        set cur 0
+        foreach r $nodes {
+            if {[status $r master_link_status] ne {up}} { set up 0 }
+            incr cur [status $r sync_full]
+        }
+        if {$up && $cur == $last} {
+            if {[incr same] == 5} { return $cur }
+        } else {
+            set same 0
+        }
+        set last $cur
+        after 200
+    }
+    fail "the links of the nodes do not settle"
+}
+
+# On the two sides of a partition: idx gets schema A on nodeA and later schema B on nodeB; idxd and idxe (on both nodes
+# before) get an FT.DROPINDEX and a new FT.CREATE on nodeA, and an FT.DROPINDEX on nodeB, newer (idxd) or older (idxe).
+proc mm_search_partition_writes {nodeA nodeB suffix} {
+    $nodeA ft.create idx$suffix ON HASH PREFIX 1 doc: SCHEMA t TAG
+    after 2
+    $nodeB ft.create idx$suffix ON HASH PREFIX 1 doc: SCHEMA t TAG n NUMERIC
+    $nodeB ft.dropindex idxe$suffix
+    after 2
+    $nodeA ft.dropindex idxd$suffix
+    $nodeA ft.create idxd$suffix ON HASH PREFIX 1 doc: SCHEMA t TAG n NUMERIC
+    $nodeA ft.dropindex idxe$suffix
+    $nodeA ft.create idxe$suffix ON HASH PREFIX 1 doc: SCHEMA t TAG n NUMERIC
+    after 2
+    $nodeB ft.dropindex idxd$suffix
+    for {set k 0} {$k < 20} {incr k} {
+        $nodeA hset doc:$suffix:a:$k t t[expr {$k % 10}] n $k
+        $nodeB hset doc:$suffix:b:$k t t[expr {($k + 3) % 10}] n [expr {$k + 5}]
+    }
+}
+
+# After the heal: idx has schema B and idxe the schema of the last FT.CREATE on all nodes, idxd is dropped, and each index
+# is equal to a scan of the keys.
+proc mm_search_assert_partition {nodes suffix} {
+    foreach r $nodes {
+        wait_for_condition 100 100 {
+            [lsearch -exact [$r ft._list] idxd$suffix] < 0
+        } else {
+            fail "idxd$suffix is still there: [$r ft._list]"
+        }
+        assert_equal [list idx$suffix idxe$suffix] [lsort [$r ft._list]]
+        assert_equal {n NUMERIC t TAG} [mm_search_schema $r idx$suffix]
+        assert_equal {n NUMERIC t TAG} [mm_search_schema $r idxe$suffix]
+    }
+    mm_search_assert_index $nodes idx$suffix
+    mm_search_assert_index $nodes idxe$suffix
 }
 
 if {![info exists ::env(VALKEY_SEARCH_MODULE)] || ![file exists $::env(VALKEY_SEARCH_MODULE)]} {
@@ -188,6 +260,77 @@ start_server [list overrides $mm_search_overrides] {
 
     mm_net_stop $net
 }
+}
+}
+
+start_server [list tags {"repl modules external:skip"} overrides $mm_search_overrides] {
+start_server [list overrides $mm_search_overrides] {
+    set nodes [list [srv -1 client] [srv 0 client]]
+    lassign $nodes nodeA nodeB
+    set net [mm_net_setup {-1 0}]
+    $nodeA replicaof add {*}[mm_net_addr $net 1]
+    $nodeB replicaof add {*}[mm_net_addr $net 0]
+    wait_for_condition 100 100 {
+        [status $nodeA master_link_status] eq {up} && [status $nodeB master_link_status] eq {up}
+    } else {
+        fail "the nodes did not connect"
+    }
+
+    test {MM search: after a heal with the frames of the partition the newer FT.CREATE and FT.DROPINDEX of a name win on all nodes} {
+        foreach name {idxd2 idxe2} { $nodeA ft.create $name ON HASH PREFIX 1 doc: SCHEMA t TAG }
+        wait_for_condition 100 50 {
+            [lsort [$nodeB ft._list]] eq {idxd2 idxe2}
+        } else {
+            fail "FT.CREATE did not reach nodeB"
+        }
+        set full_before [mm_search_settle $nodes]
+        mm_net_cut $net {0} {1} reject
+        wait_for_condition 100 100 {
+            [mm_net_links $net 0 1] == 0 && [mm_net_links $net 1 0] == 0
+        } else {
+            fail "the links are still open"
+        }
+        mm_search_partition_writes $nodeA $nodeB 2
+        mm_net_heal $net
+        wait_for_digest_match $nodes 300 100
+        assert_equal $full_before [mm_search_settle $nodes]
+        mm_search_assert_partition $nodes 2
+        foreach name [$nodeA ft._list] { $nodeA ft.dropindex $name }
+        wait_for_condition 100 50 {
+            [$nodeB ft._list] eq {}
+        } else {
+            fail "FT.DROPINDEX did not reach nodeB"
+        }
+    }
+
+    test {MM search: after a full sync with merge the newer FT.CREATE and FT.DROPINDEX of a name win on all nodes} {
+        foreach name {idxd1 idxe1} { $nodeA ft.create $name ON HASH PREFIX 1 doc: SCHEMA t TAG }
+        wait_for_condition 100 50 {
+            [lsort [$nodeB ft._list]] eq {idxd1 idxe1}
+        } else {
+            fail "FT.CREATE did not reach nodeB"
+        }
+        $nodeA config set rreplay-pending-max-entries 10
+        $nodeB config set rreplay-pending-max-entries 10
+        mm_net_cut $net {0} {1} reject
+        wait_for_condition 100 100 {
+            [mm_net_links $net 0 1] == 0 && [mm_net_links $net 1 0] == 0
+        } else {
+            fail "the links are still open"
+        }
+        mm_search_partition_writes $nodeA $nodeB 1
+        for {set k 0} {$k < 300} {incr k} { $nodeA set fill:a:$k [string repeat x 200] }
+        for {set k 0} {$k < 300} {incr k} { $nodeB set fill:b:$k [string repeat x 200] }
+        set full_before [expr {[status $nodeA sync_full] + [status $nodeB sync_full]}]
+        mm_net_heal $net
+        wait_for_digest_match $nodes 300 100
+        assert_morethan [expr {[status $nodeA sync_full] + [status $nodeB sync_full]}] $full_before
+        $nodeA config set rreplay-pending-max-entries 50000
+        $nodeB config set rreplay-pending-max-entries 50000
+        mm_search_assert_partition $nodes 1
+    }
+
+    mm_net_stop $net
 }
 }
 
