@@ -874,3 +874,107 @@ start_server {overrides {save {} repl-diskless-sync-delay 0}} {
 }
 }
 }
+
+# A change of the primary for a repair of lost frames cancels a running disk-based full sync. The bio thread that
+# receives the RDB to disk is blocked in a socket read (primary P is stopped), and the main thread must not wait for it.
+# P is the primary of A and R; the writes of A get to R only on the forward link of A to R.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes multi-master-no-forward yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes multi-master-no-forward yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes multi-master-no-forward yes replica-read-only no repl-diskless-sync-delay 0 repl-diskless-load disabled}} {
+    set nodeP [srv -2 client]
+    set nodeP_host [srv -2 host]
+    set nodeP_port [srv -2 port]
+    set nodeP_pid [srv -2 pid]
+    set nodeA [srv -1 client]
+    set nodeA_host [srv -1 host]
+    set nodeA_port [srv -1 port]
+    set nodeR [srv 0 client]
+    set nodeR_host [srv 0 host]
+    set nodeR_port [srv 0 port]
+
+    test {MM repair: a change of the primary for lost frames does not wait for the bio thread of a running full sync} {
+        for {set i 1} {$i <= 60} {incr i} {
+            $nodeP set "mm:big:$i" [string repeat x 20000]
+        }
+        $nodeR replicaof add $nodeP_host $nodeP_port
+        wait_for_condition 100 100 {
+            [status $nodeR master_link_status] eq {up} && [status $nodeR master_port] == $nodeP_port
+        } else {
+            fail "R did not connect to P"
+        }
+        $nodeR replicaof add $nodeA_host $nodeA_port
+        $nodeA replicaof add $nodeP_host $nodeP_port
+        wait_for_condition 100 100 {
+            [status $nodeA master_link_status] eq {up} && [status $nodeA master_port] == $nodeP_port
+        } else {
+            fail "A did not connect to P"
+        }
+        $nodeA replicaof add $nodeR_host $nodeR_port
+        wait_for_condition 100 100 {
+            [mm_upstream_line_field $nodeA $nodeR_host $nodeR_port state] eq {up}
+        } else {
+            fail "the forward link of A to R is not up"
+        }
+        $nodeA set mm:lost:before v
+        wait_for_condition 100 50 {
+            [$nodeR get mm:lost:before] eq {v}
+        } else {
+            fail "the write of A did not get to R"
+        }
+
+        $nodeA config set rreplay-pending-max-entries 5
+        $nodeR config set requirepass mmtestpass
+        $nodeR client kill type normal skipme yes
+        wait_for_condition 50 100 {
+            [mm_upstream_line_field $nodeA $nodeR_host $nodeR_port state] ne {up}
+        } else {
+            fail "the forward link of A to R did not stop"
+        }
+        for {set i 1} {$i <= 20} {incr i} {
+            $nodeA set "mm:lost:$i" "v$i"
+        }
+        wait_for_condition 50 100 {
+            [mm_upstream_line_field $nodeA $nodeR_host $nodeR_port replay_fullsync_required] == 1
+        } else {
+            fail "A did not see the overflow: [mm_upstream_line $nodeA $nodeR_host $nodeR_port]"
+        }
+
+        $nodeP config set rdb-key-save-delay 200000
+        $nodeP debug change-repl-id
+        set loglines [count_log_lines 0]
+        $nodeR client kill type master
+        wait_for_log_messages 0 {"*Replica bio thread*receiving streamed RDB*to disk*"} $loglines 100 100
+        pause_process $nodeP_pid
+        $nodeR config set requirepass ""
+
+        set max_ms 0
+        set deadline [expr {[clock milliseconds] + 20000}]
+        while {[clock milliseconds] < $deadline} {
+            set t0 [clock milliseconds]
+            $nodeR ping
+            set port [status $nodeR master_port]
+            set dt [expr {[clock milliseconds] - $t0}]
+            if {$dt > $max_ms} {set max_ms $dt}
+            if {$port == $nodeA_port} break
+            after 10
+        }
+        resume_process $nodeP_pid
+        $nodeP config set rdb-key-save-delay 0
+        assert_equal $nodeA_port [status $nodeR master_port]
+        verify_log_message 0 "*Changing the primary to peer*repair of lost frames*" $loglines
+        assert_lessthan $max_ms 500
+        verify_log_message 0 "*stopped the read of the running full sync in the bio thread*" $loglines
+
+        wait_for_condition 200 100 {
+            [$nodeR get mm:lost:1] eq {v1} && [$nodeR get mm:lost:20] eq {v20} &&
+            [status $nodeR mm_repair_queue] == 0 && [status $nodeR master_link_status] eq {up}
+        } else {
+            fail "R did not get the lost frames: [status $nodeR mm_repair_queue]"
+        }
+        assert_equal 0 [dict get [mm_progress $nodeR [mm_origin_id $nodeA]] gap]
+        assert_equal [string repeat x 20000] [$nodeR get mm:big:60]
+        wait_for_digest_match [list $nodeA $nodeR]
+    }
+}
+}
+}

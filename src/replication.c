@@ -25343,6 +25343,13 @@ static int replicaRDBDiskWrite(void *ctx, const uint8_t *data, size_t len) {
  * The payload is either size-prefixed ($<len>) or EOF-marked ($EOF:<mark>). It is
  * persisted through a transcoder so the file lands in the replica's own
  * rdbcompression codec regardless of the wire codec. */
+/* The socket of the full sync transfer that the bio thread reads, or -1. The main thread sets it before it gives the
+ * connection to the bio thread. The first thread that changes it to -1 can use it: the bio thread when it stops to read
+ * (before it gives the connection back), or the main thread when it cancels the transfer in multi-master mode (it then
+ * shuts down the socket, so a blocked read of the bio thread stops at once). The main thread closes the connection only
+ * after the bio thread gives it back, so the socket that the main thread shuts down is always the transfer socket. */
+static _Atomic int replica_bio_save_fd = -1;
+
 void replicaReceiveRDBFromPrimaryToDisk(connection *conn, int is_dual_channel, compressionAlgo target_algo) {
     int usemark;
     char lastbytes[RDB_EOF_MARK_SIZE];
@@ -25477,6 +25484,7 @@ void replicaReceiveRDBFromPrimaryToDisk(connection *conn, int is_dual_channel, c
     }
 
 done:
+    atomic_store_explicit(&replica_bio_save_fd, -1, memory_order_release);
     rdbTranscoderFree(&transcoder);
     /* Restore the socket to the original state to continue
      * with normal replication. */
@@ -25624,6 +25632,7 @@ void receiveRDBinBioThread(bool is_dual_channel) {
         server.repl_transfer_s = NULL;
     }
     connSetReadHandler(conn, NULL);
+    atomic_store_explicit(&replica_bio_save_fd, conn->fd, memory_order_release);
     /* Resolve the on-disk target codec now, on the main thread, so a runtime
      * CONFIG SET rdbcompression cannot retarget an already-started transfer. */
     bioCreateSaveRDBToDiskJob(conn, is_dual_channel, rdbStreamCompressionAlgorithm());
@@ -27373,6 +27382,17 @@ void cleanupTransferResources(void) {
     server.repl_transfer_fd = -1;
 }
 
+/* Multi-master: stop a blocked socket read of the bio thread that receives a full sync to disk, so the main thread does
+ * not wait in cancelReplicationHandshake() until the primary sends data or repl_syncio_timeout ends. A change of the
+ * primary (a repair of lost frames, a divergence repair, a rotation of the upstreams) cancels a running transfer often.
+ * The transfer is cancelled in all cases, so the shutdown of its socket changes only the time of the stop. */
+static void replicaBioSaveWake(void) {
+    int fd = atomic_exchange_explicit(&replica_bio_save_fd, -1, memory_order_acq_rel);
+    if (fd == -1) return;
+    shutdown(fd, SHUT_RDWR);
+    serverLog(LL_NOTICE, "Multi-master: stopped the read of the running full sync in the bio thread to cancel the transfer.");
+}
+
 /* This function can be called when a non blocking connection is currently
  * in progress to undo it.
  * Never call this function directly, use cancelReplicationHandshake() instead.
@@ -27408,6 +27428,7 @@ int cancelReplicationHandshake(int reconnect) {
          * and exit. If it is blocked in a socket read this stalls the
          * main thread for up to repl_syncio_timeout. */
         server.replica_bio_abort_save = 1;
+        if (server.active_replica && server.multi_master) replicaBioSaveWake();
         bioDrainWorker(BIO_RDB_SAVE);
         server.replica_bio_abort_save = 0;
     }
