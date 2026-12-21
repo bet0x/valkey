@@ -2078,6 +2078,9 @@ VALKEYMODULE_API int (*ValkeyModule_ScanKeyRawBorrowed)(ValkeyModuleKey *key,
                                                         ValkeyModuleScanKeyRawBorrowedCB fn,
                                                         void *privdata) VALKEYMODULE_ATTR;
 VALKEYMODULE_API int (*ValkeyModule_GetContextFlagsAll)(void) VALKEYMODULE_ATTR;
+VALKEYMODULE_API int (*ValkeyModule_MultiMasterWriteClock)(ValkeyModuleCtx *ctx,
+                                                           uint64_t *clock,
+                                                           ValkeyModuleString **origin_id) VALKEYMODULE_ATTR;
 VALKEYMODULE_API int (*ValkeyModule_GetModuleOptionsAll)(void) VALKEYMODULE_ATTR;
 VALKEYMODULE_API int (*ValkeyModule_GetKeyspaceNotificationFlagsAll)(void) VALKEYMODULE_ATTR;
 VALKEYMODULE_API int (*ValkeyModule_IsSubEventSupported)(ValkeyModuleEvent event, uint64_t subevent) VALKEYMODULE_ATTR;
@@ -2632,6 +2635,7 @@ static int ValkeyModule_Init(ValkeyModuleCtx *ctx, const char *name, int ver, in
     VALKEYMODULE_GET_API(ScanKey);
     VALKEYMODULE_GET_API(ScanKeyRawBorrowed);
     VALKEYMODULE_GET_API(GetContextFlagsAll);
+    VALKEYMODULE_GET_API(MultiMasterWriteClock);
     VALKEYMODULE_GET_API(GetModuleOptionsAll);
     VALKEYMODULE_GET_API(GetKeyspaceNotificationFlagsAll);
     VALKEYMODULE_GET_API(IsSubEventSupported);

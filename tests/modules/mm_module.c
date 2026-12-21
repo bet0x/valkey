@@ -6,7 +6,8 @@
  * mmmod.loads         one entry for each loading event: <subevent>:<1 if VALKEYMODULE_CTX_FLAGS_MERGE_LOADING else 0>
  * mmmod.events        one entry for each "del" keyspace notification (del:<db>:<key>) and each FLUSHDB server event
  *                     (flushdb_start:<db> and flushdb_end:<db>), in order
- * mmmod.reset         clear the counters, the loading events and the del and flush events */
+ * mmmod.reset         clear the counters, the loading events and the del and flush events
+ * mmmod.clock         [<clock> <origin id>] of ValkeyModule_MultiMasterWriteClock(), or an error */
 
 #include "valkeymodule.h"
 
@@ -39,6 +40,21 @@ static int MMGet_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int ar
     if (argc != 1) return ValkeyModule_WrongArity(ctx);
     if (mm_value == NULL) return ValkeyModule_ReplyWithNull(ctx);
     return ValkeyModule_ReplyWithString(ctx, mm_value);
+}
+
+/* Reply with a new multi-master write clock and the origin ID of the node. */
+static int MMClock_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    VALKEYMODULE_NOT_USED(argv);
+    if (argc != 1) return ValkeyModule_WrongArity(ctx);
+    uint64_t clock = 0;
+    ValkeyModuleString *origin = NULL;
+    if (ValkeyModule_MultiMasterWriteClock == NULL || ValkeyModule_MultiMasterWriteClock(ctx, &clock, &origin) != VALKEYMODULE_OK)
+        return ValkeyModule_ReplyWithError(ctx, "ERR no multi-master write clock");
+    ValkeyModule_ReplyWithArray(ctx, 2);
+    ValkeyModule_ReplyWithLongLong(ctx, (long long)clock);
+    ValkeyModule_ReplyWithString(ctx, origin);
+    ValkeyModule_FreeString(ctx, origin);
+    return VALKEYMODULE_OK;
 }
 
 /* Reply with the count of keyspace notifications and the count of those with the REPLICATED context flag. */
@@ -145,7 +161,8 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
         ValkeyModule_CreateCommand(ctx, "mmmod.notified", MMNotified_Command, "readonly", 0, 0, 0) == VALKEYMODULE_ERR ||
         ValkeyModule_CreateCommand(ctx, "mmmod.loads", MMLoads_Command, "readonly", 0, 0, 0) == VALKEYMODULE_ERR ||
         ValkeyModule_CreateCommand(ctx, "mmmod.events", MMEvents_Command, "readonly", 0, 0, 0) == VALKEYMODULE_ERR ||
-        ValkeyModule_CreateCommand(ctx, "mmmod.reset", MMReset_Command, "readonly", 0, 0, 0) == VALKEYMODULE_ERR)
+        ValkeyModule_CreateCommand(ctx, "mmmod.reset", MMReset_Command, "readonly", 0, 0, 0) == VALKEYMODULE_ERR ||
+        ValkeyModule_CreateCommand(ctx, "mmmod.clock", MMClock_Command, "readonly", 0, 0, 0) == VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;
     if (ValkeyModule_SubscribeToKeyspaceEvents(ctx, VALKEYMODULE_NOTIFY_ALL, MMKeyspace_Notification) != VALKEYMODULE_OK)
         return VALKEYMODULE_ERR;

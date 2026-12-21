@@ -5,6 +5,8 @@
 # - the load of a full sync with merge has VALKEYMODULE_CTX_FLAGS_MERGE_LOADING, a load of the own RDB does not
 # - a flush of a peer fires a "del" for each key that it removes, and the FLUSHDB events only for a database that it
 #   makes empty
+# - ValkeyModule_MultiMasterWriteClock() gives a module the write clock and the origin ID of the node, for the state of
+#   the module that it orders with last-write-wins (for example the index definitions of valkey-search)
 
 set mm_mod_module [file normalize tests/modules/mm_module.so]
 set mm_mod_block_module [file normalize tests/modules/block_keyspace_notification.so]
@@ -154,5 +156,31 @@ start_server [list tags {"repl modules external:skip"} overrides $mm_mod_overrid
         assert_equal {__keyevent@9__:del mm:fl:marker} [lindex $got end]
         $sub close
         $peer close
+    }
+}
+
+# The write clock of a module write: a new clock of the HLC of the node (higher than each clock that the node made or got
+# from a peer) and the origin ID of the node. Not on a node without multi-master.
+start_server [list tags {"repl modules external:skip"} overrides $mm_mod_overrides] {
+    test {MM modules: the multi-master write clock of a module is a new HLC clock of the node with its origin ID} {
+        lassign [r mmmod.clock] c1 o1
+        lassign [r mmmod.clock] c2 o2
+        assert_morethan $c2 $c1
+        assert_equal [getInfoProperty [r info multimaster] mm_origin_id] $o1
+        assert_equal $o1 $o2
+        set peer [valkey_client]
+        assert_equal OK [$peer replconf capa rreplay-peer]
+        set ahead [expr {[clock microseconds] + 30000000}]
+        mm_peer_rreplay $peer 4444444444444444444444444444444444444444 9 1 $ahead SET mm:clock:k v
+        assert_equal v [r get mm:clock:k]
+        lassign [r mmmod.clock] c3 o3
+        assert_morethan $c3 $ahead
+        $peer close
+    }
+}
+
+start_server [list tags {"repl modules external:skip"} overrides [list loadmodule $mm_mod_module]] {
+    test {MM modules: a node without multi-master has no multi-master write clock} {
+        assert_error {*no multi-master write clock*} {r mmmod.clock}
     }
 }

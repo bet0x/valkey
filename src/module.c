@@ -4317,6 +4317,28 @@ int VM_GetContextFlags(ValkeyModuleCtx *ctx) {
     return flags;
 }
 
+/* Get a new clock of the multi-master write clock of this node, and the origin ID of this node.
+ *
+ * The write clock is the clock of the RREPLAY frames: a hybrid logical clock, higher than each clock that the node
+ * made or got from a peer before. A module that keeps state that is not in keys (for example an index definition)
+ * can put this clock and the origin ID in the state of a write that starts on this node, and order the copies of
+ * the nodes with the rule of the keys: the higher clock wins, the higher origin ID wins a tie.
+ *
+ * On success, `*clock` is the clock and `*origin_id` is a new string with the origin ID (free it with
+ * ValkeyModule_FreeString(), or use automatic memory), and VALKEYMODULE_OK is returned.
+ *
+ * Returns VALKEYMODULE_ERR if the node is not a multi-master node (`active-replica` and `multi-master`), or if the
+ * write does not start on this node: a write of a peer, of the primary or of the AOF, or a load. Such a write
+ * must carry the clock of its origin. */
+int VM_MultiMasterWriteClock(ValkeyModuleCtx *ctx, uint64_t *clock, ValkeyModuleString **origin_id) {
+    if (!server.active_replica || !server.multi_master || server.mm_origin_id[0] == '\0') return VALKEYMODULE_ERR;
+    if (server.rreplay_exec_depth > 0 || server.loading || server.async_loading) return VALKEYMODULE_ERR;
+    if (ctx && ctx->client && mustObeyClient(ctx->client)) return VALKEYMODULE_ERR;
+    *clock = replicationMMNextLocalClock();
+    *origin_id = VM_CreateString(ctx, server.mm_origin_id, strlen(server.mm_origin_id));
+    return VALKEYMODULE_OK;
+}
+
 /* Returns true if a client sent the CLIENT PAUSE command to the server or
  * if the Cluster does a manual failover, pausing the clients.
  * This is needed when we have a primary with replicas, and want to write,
@@ -16213,6 +16235,7 @@ void moduleRegisterCoreAPI(void) {
     REGISTER_API(AuthenticateClientWithACLUser);
     REGISTER_API(AuthenticateClientWithUser);
     REGISTER_API(GetContextFlagsAll);
+    REGISTER_API(MultiMasterWriteClock);
     REGISTER_API(GetModuleOptionsAll);
     REGISTER_API(GetKeyspaceNotificationFlagsAll);
     REGISTER_API(IsSubEventSupported);
