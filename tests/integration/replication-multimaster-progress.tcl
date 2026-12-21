@@ -361,7 +361,7 @@ start_server {overrides {save {}}} {
         }
     }
 
-    test {MM repair: lost frames get to the peer with a sync, also after a restart of the sender} {
+    test {MM repair: lost frames get to the peer with a merge session, also after a restart of the sender} {
         $nodeA config set rreplay-pending-max-entries 5
         $nodeA config set bind 0.0.0.0
         $nodeA config rewrite
@@ -392,7 +392,8 @@ start_server {overrides {save {}}} {
             fail "the repair state was not kept after the restart: [mm_upstream_line $nodeA $nodeC_host $nodeC_port]"
         }
         after 2500
-        assert_equal 1 [mm_upstream_line_field $nodeA $nodeC_host $nodeC_port repair_pending]
+        assert_equal 1 [expr {[mm_upstream_line_field $nodeA $nodeC_host $nodeC_port replay_fullsync_required] ||
+                              [mm_upstream_line_field $nodeA $nodeC_host $nodeC_port repair_pending]}]
         assert_equal {} [$nodeC get mm:repair:20]
 
         set idA [mm_origin_id $nodeA]
@@ -425,10 +426,11 @@ start_server {overrides {save {}}} {
         }
         assert_equal 0 [dict get [mm_progress $nodeC $idA] gap]
         assert_equal {v} [$nodeC get mm:repair:during]
-        verify_log_message 0 "*lost frames for this node. A sync from it is queued*" 0
-        verify_log_message 0 "*Sync from peer*completed*" 0
-        assert_equal $nodeA_port [status $nodeC master_port]
-        assert_equal $nodeA_host [status $nodeC master_host]
+        verify_log_message 0 "*has this node as upstream on a one-way link. A merge of its data*is queued*" 0
+        verify_log_message 0 "*MM merge from peer*completed: its lost frames are repaired*" 0
+        assert_equal $nodeB_port [status $nodeC master_port]
+        assert_equal $nodeB_host [status $nodeC master_host]
+        assert_equal 1 [status $nodeC configured_upstreams]
         assert_equal 0 [string match {*host=0.0.0.0*} [$nodeC info multimaster]]
         wait_for_digest_match [list $nodeA $nodeB $nodeC]
     }
@@ -542,6 +544,7 @@ start_server {overrides {save {}}} {
     }
 
     test {MM restart: the own origin of a node that loaded its RDB is not a peer origin, so the node is closed} {
+        $nodeC replicaof add $nodeA_host $nodeA_port
         assert_equal [dict create] [mm_progress $nodeA [mm_origin_id $nodeA]]
         wait_for_condition 100 100 {
             [status $nodeA mm_origin_closed] == 1

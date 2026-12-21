@@ -1168,3 +1168,145 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
     }
 }
 }
+
+proc mm_ow_upstream_field {r host port field} {
+    foreach line [split [$r info multimaster] "\r\n"] {
+        if {[string match "master_*:host=$host,port=$port,*" $line] && [regexp "$field=(\[^,\r\n\]+)" $line -> value]} {return $value}
+    }
+    return {}
+}
+
+proc mm_ow_repair_state {nodes} {
+    lmap n $nodes {list [$n dbsize] [status $n mm_digest] [status $n mm_status] [status $n master_port] [status $n configured_upstreams] [status $n mm_first_contact_merges] [status $n mm_restart_repair]}
+}
+
+# A and C link both ways, B and C link both ways, B has A as upstream and A does not have B (a one-way link). No node
+# relays frames, so the writes of B get to A only on the forward link of B to A.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes multi-master-no-forward yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes multi-master-no-forward yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} appendonly yes appendfsync always active-replica yes multi-master yes multi-master-no-forward yes replica-read-only no repl-diskless-sync-delay 0}} {
+    set nodeA [srv -2 client]
+    set nodeC [srv -1 client]
+    set nodeB [srv 0 client]
+    set nodes [list $nodeA $nodeB $nodeC]
+    set a_host [srv -2 host]
+    set a_port [srv -2 port]
+    set c_host [srv -1 host]
+    set c_port [srv -1 port]
+    set b_host [srv 0 host]
+    set b_port [srv 0 port]
+
+    test {MM merge: setup of a one-way link B -> A next to the two-way links A - C and B - C} {
+        $nodeA replicaof add $c_host $c_port
+        $nodeC replicaof add $a_host $a_port
+        $nodeB replicaof add $c_host $c_port
+        $nodeC replicaof add $b_host $b_port
+        wait_for_condition 100 100 {
+            [status $nodeA master_link_status] eq {up} && [status $nodeB master_link_status] eq {up} &&
+            [status $nodeC master_link_status] eq {up} && [status $nodeA master_port] == $c_port &&
+            [status $nodeB master_port] == $c_port
+        } else {
+            fail "the two-way links did not connect: [mm_ow_repair_state $nodes]"
+        }
+        $nodeB replicaof add $a_host $a_port
+        wait_for_condition 100 100 {
+            [mm_ow_upstream_field $nodeB $a_host $a_port state] eq {up}
+        } else {
+            fail "the forward link of B to A did not connect"
+        }
+        $nodeB set ow:lost:before v
+        wait_for_condition 100 100 {
+            [$nodeA get ow:lost:before] eq {v} && [$nodeC get ow:lost:before] eq {v}
+        } else {
+            fail "the write of B did not get to A and C"
+        }
+        assert_equal 1 [status $nodeA configured_upstreams]
+        assert_equal 0 [status $nodeA mm_first_contact_merges]
+    }
+
+    test {MM merge: lost frames of a one-way link get to the upstream with a merge session, and the upstream keeps its primary and upstreams} {
+        $nodeB config set rreplay-pending-max-entries 5
+        $nodeA config set requirepass owpass
+        $nodeA client kill type normal skipme yes
+        wait_for_condition 50 100 {
+            [mm_ow_upstream_field $nodeB $a_host $a_port state] ne {up}
+        } else {
+            fail "the forward link of B to A did not stop"
+        }
+        for {set k 0} {$k < 20} {incr k} {$nodeB set ow:lost:$k v$k}
+        wait_for_condition 50 100 {
+            [mm_ow_upstream_field $nodeB $a_host $a_port replay_fullsync_required] == 1
+        } else {
+            fail "B did not see the overflow: [$nodeB info multimaster]"
+        }
+        assert_equal {} [$nodeA get ow:lost:19]
+        $nodeA config set requirepass ""
+        wait_for_condition 300 100 {
+            [$nodeA get ow:lost:0] eq {v0} && [$nodeA get ow:lost:19] eq {v19} &&
+            [mm_ow_upstream_field $nodeB $a_host $a_port repair_pending] == 0 &&
+            [mm_ow_upstream_field $nodeB $a_host $a_port replay_fullsync_required] == 0
+        } else {
+            fail "A did not get the lost frames of B: [mm_ow_upstream_field $nodeB $a_host $a_port repair_pending] [mm_ow_repair_state $nodes]"
+        }
+        wait_for_condition 100 100 {
+            [lsort -unique [lmap n $nodes {$n dbsize}]] eq {21} &&
+            [llength [lsort -unique [lmap n $nodes {status $n mm_digest}]]] == 1 &&
+            [lsort -unique [lmap n $nodes {status $n mm_status}]] eq {ok}
+        } else {
+            fail "the nodes did not converge: [mm_ow_repair_state $nodes]"
+        }
+        assert_equal $c_host [status $nodeA master_host]
+        assert_equal $c_port [status $nodeA master_port]
+        assert_equal 1 [status $nodeA configured_upstreams]
+        assert_equal 1 [status $nodeA mm_first_contact_merges]
+        assert_equal 0 [status $nodeA mm_repair_queue]
+        assert_equal 0 [status $nodeB mm_first_contact_requests]
+        verify_log_message 0 "*Asked upstream*REPLCONF mm-first-contact*it can miss frames of this node (a one-way link*" 0
+        $nodeB config set rreplay-pending-max-entries 50000
+    }
+
+    test {MM merge: after a restart of the sender with AOF the one-way upstream gets the lost frames with a merge session} {
+        $nodeB config rewrite
+        $nodeA config set requirepass owpass
+        $nodeA client kill type normal skipme yes
+        wait_for_condition 50 100 {
+            [mm_ow_upstream_field $nodeB $a_host $a_port state] ne {up}
+        } else {
+            fail "the forward link of B to A did not stop"
+        }
+        for {set k 0} {$k < 5} {incr k} {$nodeB set ow:crash:$k v$k}
+        wait_for_condition 100 100 {
+            [$nodeC get ow:crash:4] eq {v4}
+        } else {
+            fail "C did not get the writes of B"
+        }
+        assert_morethan [mm_ow_upstream_field $nodeB $a_host $a_port replay_pending_frames] 0
+        exec kill -9 [srv 0 pid]
+        restart_server 0 true false
+        set nodeB [srv 0 client]
+        set nodes [list $nodeA $nodeB $nodeC]
+        assert_equal v4 [$nodeB get ow:crash:4]
+        assert {[status $nodeB mm_restart_repair] > 0}
+        $nodeA config set requirepass ""
+        wait_for_condition 400 100 {
+            [$nodeA get ow:crash:4] eq {v4} && [status $nodeB mm_restart_repair] == 0
+        } else {
+            fail "the restart repair did not complete: [mm_ow_repair_state $nodes]"
+        }
+        wait_for_condition 100 100 {
+            [lsort -unique [lmap n $nodes {$n dbsize}]] eq {26} &&
+            [llength [lsort -unique [lmap n $nodes {status $n mm_digest}]]] == 1 &&
+            [lsort -unique [lmap n $nodes {status $n mm_status}]] eq {ok}
+        } else {
+            fail "the nodes did not converge: [mm_ow_repair_state $nodes]"
+        }
+        assert_equal $c_host [status $nodeA master_host]
+        assert_equal $c_port [status $nodeA master_port]
+        assert_equal 1 [status $nodeA configured_upstreams]
+        assert_equal 2 [status $nodeA mm_first_contact_merges]
+        assert_equal 2 [status $nodeB configured_upstreams]
+        verify_log_message 0 "*restart repair completed: all upstreams merged from this node*" 0
+    }
+}
+}
+}

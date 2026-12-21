@@ -254,6 +254,19 @@ upstream, so it gets the data of A with its full sync with merge (when A is its 
 stream. Limit: a merge session of A does not reach the peers of A that are not replicas of A; they get the older writes
 of B only through their own merges with A.
 
+The repair of lost frames on a one-way link uses the same merge session. When the queue of the forward link of B to A
+drops frames (`rreplay-pending-max-entries`, `replay_fullsync_required=1` on the `master_<n>` line), and in step 2 of a
+restart repair of B (`mm_restart_repair`), B asks A with `REPLCONF mm-first-contact` in place of `REPLICAOF <B>`, so A
+does not add B as upstream and does not make B its primary. The log of B shows "it can miss frames of this node (a
+one-way link: the upstream does not have this node as upstream)"; the log of A shows "A merge of its data (its writes
+from before the link or lost frames) is queued" and "MM merge from peer ... completed: its lost frames are repaired".
+B waits until its forward link to A is up for 5 seconds (a link that waits for this repair asks the origin ID of A
+with `REPLCONF mm-origin` in its handshake), so a forward link of A to B can still come: a two-way link keeps the
+`REPLICAOF` request. Only a merge session that started after the request confirms it (`+MMMERGED`); `repair_pending`
+of B for A then goes back to 0. B counts these requests in `replay_fullsync_requests` (not in
+`mm_first_contact_requests`); A counts the merges in `mm_first_contact_merges`. An upstream of an older version that
+replies an error to `REPLCONF mm-first-contact` gets `REPLICAOF <B>` as before.
+
 Automatic mesh: with `multi-master-auto-mesh yes` on all masters, one ADD of each new node to one node of the mesh is sufficient. The nodes exchange a table of the members and each node connects to each other node:
 
 ```bash
