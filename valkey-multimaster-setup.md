@@ -981,6 +981,34 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
     the first sync of a node counts too), `mm_switch_continues` (switches of this node without a full sync),
     `mm_switch_points` (positions now), `mm_forgotten_origins` (origins without progress whose frames are in the data;
     kept in the RDB, AUX `mm-forgotten`).
+    Data cover: for each origin, the highest clock up to which this node has all writes of that origin (a lower bound
+    of the data; the cover above is not one). Frames do not raise it, because frames can come out of the order of
+    their clocks. The origin tells each forward link the first clock that the link can lack (`REPLCONF mm-data-from
+    <clock>`: its clock at the start of the link, or the highest clock of an own frame that the link lost, by the queue
+    cap, a repair request or a reload). After that, a clock heartbeat and `REPLCONF mm-data-clock <clock>` (at most
+    every 10 ms, when the frames before that clock are sent) raise the data cover. A full sync from a primary and a
+    full sync with merge take the data covers of the RDB (AUX `mm-data-cover`); the stream of the primary sends them
+    too (an entry `+D=<data epoch>` in the cover claims), and the replica takes them only while it has the data epoch
+    of that primary (from its RDB or from `+MMSWITCH`). A new process of an origin (boot went back) sets its data cover
+    to 0. A start that can have lost own frames (no clean shutdown save) has no own data cover until the restart repair
+    merged from the upstreams. `MM-SWITCH` sends the data covers (progress starts with `+D,`). Older peers do not send
+    `mm-data-from`, so their data cover stays at what merges give. `INFO multimaster`: `data_cover` in each
+    `mm_origin_<n>` line, `mm_data_cover_own`, `mm_data_cover_stream` (1: the stream of the primary raises it),
+    `mm_data_cover_unanchored` (direct links without `mm-data-from`), `mm_data_cover_floor_unknown`, `mm_data_epoch`,
+    `mm_data_epoch_primary`, `mm_data_cover_link_raises`, `mm_data_cover_merge_raises`, `mm_data_cover_stream_raises`.
+    `DEBUG MM-STREAM-DROP <count>` drops the next frames of the stream of the primary, and `DEBUG MM-MERGE-COVER-OFF 1`
+    sends no data covers with `PSYNC` (tests only).
+    Filtered merge RDB: a node that can claim its cover also sends its data covers with each `PSYNC` (`... MM-COVER
+    <origin>:<data cover>,...`; not in a restart repair, while unsynced, in cluster mode, during a failover, with a
+    diverged origin or with a divergence repair in its queue). If the full sync with merge goes to this node alone, on
+    a socket, and the data cover of the node for each origin is at or above the GC clock of the peer (or the last clock
+    of that origin), the peer leaves out each key whose clocks (key, elements, op log) are all at or below that data
+    cover (log line "leaves out the keys whose writes the replica has"). Keys without a clock, list keys and all MVCC
+    AUX state of the kept keys stay in the RDB. Else the RDB has all keys (log line "has all keys" with the reason). A
+    first contact and a divergence repair send no cover, so all keys. An older peer ignores `MM-COVER` and sends all
+    keys; an older replica sends no `MM-COVER` and gets all keys. `INFO multimaster`: `mm_merge_filter_rdbs` /
+    `mm_merge_filter_refused` (filtered and refused RDBs of this node as peer), `mm_merge_filtered` (filtered RDBs that
+    this node loaded), `mm_merge_filtered_keys` / `mm_merge_filtered_skipped` (keys in them and keys left out).
     A full sync with merge that changes the data gives the node a new replication ID and closes its replicas, but not
     its own primary when that primary is also its replica: that replica follows the old ID. After a drop of its link it
     continues with a `PSYNC` with the old ID (only the same origin and the same process of it, or its next process

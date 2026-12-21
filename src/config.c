@@ -2712,6 +2712,7 @@ static int updateMultiMaster(const char **err) {
 static int updateMultiMasterNoForward(const char **err) {
     UNUSED(err);
     replicationMMSwitchReset();
+    replicationMMDataEpochNew();
     return 1;
 }
 

@@ -188,6 +188,10 @@ start_server {overrides {save {}}} {
     }
 
     test {MM digest: the repair with a full sync with merge makes the nodes converge} {
+        set covers_before 0
+        foreach n [list $nodeA $nodeB] {
+            incr covers_before [expr {[status $n mm_merge_filter_rdbs] + [status $n mm_merge_filter_refused] + [status $n mm_merge_filtered]}]
+        }
         foreach n [list $nodeA $nodeB] {$n config set mm-divergence-repair yes}
         wait_for_condition 200 100 {
             [$nodeA get mm:div] eq {y} && [$nodeB get mm:div] eq {y} && [mm_digests_match $nodeA $nodeB $idA $idB]
@@ -195,6 +199,11 @@ start_server {overrides {save {}}} {
             fail "the repair did not make the nodes converge: A=[$nodeA get mm:div] B=[$nodeB get mm:div]"
         }
         assert_equal 1 [expr {[status $nodeA mm_divergence_repairs] + [status $nodeB mm_divergence_repairs]}]
+        set covers_after 0
+        foreach n [list $nodeA $nodeB] {
+            incr covers_after [expr {[status $n mm_merge_filter_rdbs] + [status $n mm_merge_filter_refused] + [status $n mm_merge_filtered]}]
+        }
+        assert_equal $covers_before $covers_after
         assert_equal 0 [status $nodeA mm_diverged_origins]
         assert_equal 0 [status $nodeB mm_diverged_origins]
         assert_equal 1 [status $nodeA mm_divergence_detected]

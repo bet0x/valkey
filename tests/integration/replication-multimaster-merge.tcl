@@ -732,6 +732,7 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         }
         assert_equal [$A debug digest-value mmbig] [$B debug digest-value mmbig]
         $B replicaof no one
+        $B debug mm-merge-cover-off 1
         $A debug change-repl-id
         $B replicaof add $A_host $A_port
         lassign [mm_merge_probe_loop $B {expr {[$B strlen mmbig] == 96 * 1048576}}] done seen max_ms refused
@@ -758,6 +759,7 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         assert_equal OK [$A debug mm-ops-gc [clock microseconds]]
         assert_equal 0 [status $A mm_ops_entries]
         $B replicaof no one
+        $B debug mm-merge-cover-off 1
         $A debug change-repl-id
         $B replicaof add $A_host $A_port
         lassign [mm_merge_probe_loop $B {expr {[$B strlen mmbig2] == 96 * 1048576 + 1}}] done seen max_ms refused
@@ -888,6 +890,7 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
             fail "the first sync did not end"
         }
         $B replicaof no one
+        $B debug mm-merge-cover-off 1
         $A debug change-repl-id
         $B config set watchdog-period 1000
         set watchdogs [count_log_message 0 "WATCHDOG TIMER EXPIRED"]
@@ -1353,6 +1356,7 @@ start_server {overrides {save {}}} {
         assert_equal 1 [status $A mvcc_key_elems_entries]
         set changes [status $B mm_merge_replid_changes]
         $B replicaof no one
+        $B debug mm-merge-cover-off 1
         $A debug change-repl-id
         $B replicaof add $A_host $A_port
         wait_for_condition 100 100 {
@@ -1688,6 +1692,7 @@ start_server {overrides {save {} repl-diskless-sync-delay 0}} {
         set R_sync_full [status $R sync_full]
         $A config set rdb-key-save-delay 1000
         $B config set loading-process-events-interval-bytes 1024
+        $B debug mm-merge-cover-off 1
         set from [count_log_lines -1]
         $B replicaof add $A_host $A_port
         wait_for_condition 500 10 {
@@ -1711,6 +1716,7 @@ start_server {overrides {save {} repl-diskless-sync-delay 0}} {
         assert_equal [$B debug digest] [$R debug digest]
         assert_equal 0 [status $B mm_merge_changes_last]
         $A config set requirepass ""
+        $B debug mm-merge-cover-off 0
     }
 }
 }

@@ -3983,6 +3983,17 @@ void mmOpsDropState(const char *mvcc_key, size_t len) {
 
 /* Call fn for the composed key of each log. fn can look up a log (mmOpsEncodeState()): a lookup moves entries while
  * the table rehashes, so the iterator is safe (it stops the rehash). */
+/* Return 1 if fn returns 1 for the clock of an entry of the log of the key. */
+int mmOpsKeyAnyEntry(const char *mvcc_key, size_t len, int (*fn)(uint64_t ts, const char *tb)) {
+    mmoKey *k = mmoFindComposed(mvcc_key, len);
+    if (k == NULL) return 0;
+    for (size_t i = 0; i < k->n; i++) {
+        mmoEntry *e = mmoAt(k, i);
+        if (fn(e->ts, e->tb)) return 1;
+    }
+    return 0;
+}
+
 int mmOpsForEach(int (*fn)(const char *mvcc_key, size_t len, void *privdata), void *privdata) {
     if (mmo.keys == NULL) return C_OK;
     int ret = C_OK;

@@ -7146,6 +7146,11 @@ static sds genMultiMasterInfoString(sds info) {
             "mm_switch_refused:%llu\r\n", server.mm_switch_refused,
             "mm_switch_continues:%llu\r\n", server.mm_switch_continues,
             "mm_switch_dropped:%llu\r\n", server.mm_switch_dropped,
+            "mm_merge_filter_rdbs:%llu\r\n", server.mm_merge_filter_rdbs,
+            "mm_merge_filter_refused:%llu\r\n", server.mm_merge_filter_refused,
+            "mm_merge_filtered:%llu\r\n", server.mm_merge_filtered,
+            "mm_merge_filtered_keys:%llu\r\n", server.mm_merge_filtered_keys,
+            "mm_merge_filtered_skipped:%llu\r\n", server.mm_merge_filtered_skipped,
             "mm_switch_points:%d\r\n", replicationMMSwitchPoints(),
             "mm_forgotten_origins:%lu\r\n", replicationMMForgottenCount(),
             "mm_primary_restart_notices:%llu\r\n", server.mm_primary_restart_notices,
@@ -7200,6 +7205,7 @@ static sds genMultiMasterInfoString(sds info) {
     info = mmOwnerInfo(info);
     info = replicationMMLinkStateInfo(info);
     info = replicationMMCoverInfo(info);
+    info = replicationMMDataCoverInfo(info);
     info = replicationMMClusterInfo(info);
 
     list *info_upstreams = mmPeerLinkList();

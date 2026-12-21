@@ -1592,6 +1592,8 @@ void rdbFreeSaveInfo(rdbSaveInfo *rsi) {
     rsi->mm_seen_aux = NULL;
     sdsfree(rsi->mm_cover_aux);
     rsi->mm_cover_aux = NULL;
+    sdsfree(rsi->mm_data_cover_aux);
+    rsi->mm_data_cover_aux = NULL;
     sdsfree(rsi->mm_forgotten_aux);
     rsi->mm_forgotten_aux = NULL;
     if (rsi->mvcc_elems_aux) {
@@ -1761,6 +1763,7 @@ static int rdbSaveMMNodeAuxFields(rio *rdb, int rdbflags) {
     if (server.active_replica && server.multi_master) {
         if (rdbSaveAuxFieldStrStr(rdb, "mm-origin-id", server.mm_origin_id) == -1) return -1;
         if (rdbSaveAuxFieldStrInt(rdb, "mm-replay-seq", (long long)server.rreplay_seq) == -1) return -1;
+        if (replicationMMGcHigh() && rdbSaveAuxFieldStrInt(rdb, "mm-gc-high", (long long)replicationMMGcHigh()) == -1) return -1;
         if (server.mm_frame_clock && rdbSaveAuxFieldStrInt(rdb, "mm-frame-clock", (long long)server.mm_frame_clock) == -1) return -1;
         sds applied = replicationMMAppliedAux();
         if (applied) {
@@ -1778,6 +1781,10 @@ static int rdbSaveMMNodeAuxFields(rio *rdb, int rdbflags) {
         int cover_ret = rdbSaveAuxField(rdb, "mm-cover", 8, cover, sdslen(cover));
         sdsfree(cover);
         if (cover_ret == -1) return -1;
+        sds dcover = replicationMMDataCoverAux();
+        int dcover_ret = rdbSaveAuxField(rdb, "mm-data-cover", 13, dcover, sdslen(dcover));
+        sdsfree(dcover);
+        if (dcover_ret == -1) return -1;
         sds forgotten = replicationMMForgottenAux();
         if (forgotten) {
             int ret = rdbSaveAuxField(rdb, "mm-forgotten", 12, forgotten, sdslen(forgotten));
@@ -1884,6 +1891,7 @@ int rdbSaveInfoAuxFields(rio *rdb, int rdbflags, rdbSaveInfo *rsi) {
                 sds mvcc_key = dictGetKey(de);
                 uint64_t *clockp = dictGetVal(de);
                 if (mvcc_key == NULL || clockp == NULL || *clockp == 0) continue;
+                if (!replicationMMRdbFilterKeep(mvcc_key)) continue;
                 valid_entries++;
 
                 mvccPersistEntry candidate = {
@@ -2077,6 +2085,7 @@ ssize_t rdbSaveDb(rio *rdb, int dbid, int rdbflags, int rdbver, long *key_counte
         long long expire;
         size_t rdb_bytes_before_key = rdb->processed_bytes;
 
+        if (!replicationMMRdbFilterKeepKey(dbid, keystr)) continue;
         initStaticStringObject(key, keystr);
         expire = objectGetExpire(o);
         if ((res = rdbSaveKeyValuePair(rdb, &key, o, expire, dbid, rdbver)) < 0) goto werr;
@@ -2129,6 +2138,7 @@ static int rdbSaveRioInternal(int req, int rdbver, rio *rdb, int *error, int rdb
         forEachCreatedDb(db) {
             if (rdbSaveDb(rdb, db->id, rdbflags, rdbver, &key_counter) == -1) goto werr;
         }
+        if (replicationMMRdbFilterSaveAux(rdb) == -1) goto werr;
     }
 
     if (rdbWriteFooter(rdb, req) == C_ERR) goto werr;
@@ -4276,6 +4286,11 @@ static int rdbLoadAuxFieldInfo(rdbSaveInfo *rsi, robj *auxkey, robj *auxval) {
             sdsfree(rsi->mm_cover_aux);
             rsi->mm_cover_aux = sdsdup(objectGetVal(auxval));
         }
+    } else if (!strcasecmp(objectGetVal(auxkey), "mm-data-cover")) {
+        if (rsi) {
+            sdsfree(rsi->mm_data_cover_aux);
+            rsi->mm_data_cover_aux = sdsdup(objectGetVal(auxval));
+        }
     } else if (!strcasecmp(objectGetVal(auxkey), "mm-forgotten")) {
         if (rsi) {
             sdsfree(rsi->mm_forgotten_aux);
@@ -4283,6 +4298,10 @@ static int rdbLoadAuxFieldInfo(rdbSaveInfo *rsi, robj *auxkey, robj *auxval) {
         }
     } else if (!strcasecmp(objectGetVal(auxkey), "mm-replay-seq")) {
         if (rsi) rsi->rreplay_seq = strtoull(objectGetVal(auxval), NULL, 10);
+    } else if (!strcasecmp(objectGetVal(auxkey), "mm-gc-high")) {
+        replicationMMGcHighLoad(strtoull(objectGetVal(auxval), NULL, 10));
+    } else if (!strcasecmp(objectGetVal(auxkey), "mm-filtered")) {
+        replicationMMMergeFilteredNote(objectGetVal(auxval));
     } else if (!strcasecmp(objectGetVal(auxkey), "mm-frame-clock")) {
         if (rsi) rsi->mm_frame_clock = strtoull(objectGetVal(auxval), NULL, 10);
     } else if (!strcasecmp(objectGetVal(auxkey), "mvcc-clock")) {

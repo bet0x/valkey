@@ -511,6 +511,7 @@ typedef enum {
 #define REPLICA_REQ_RDB_EXCLUDE_DATA (1 << 0)      /* Exclude data from RDB */
 #define REPLICA_REQ_RDB_EXCLUDE_FUNCTIONS (1 << 1) /* Exclude functions from RDB */
 #define REPLICA_REQ_RDB_CHANNEL (1 << 2)           /* Use dual-channel-replication */
+#define REPLICA_REQ_MM_FILTER (1 << 3)             /* Multi-master: an RDB without the keys that the replica has (PSYNC MM-COVER) */
 /* Mask of all bits in the replica requirements bitfield that represent non-standard (filtered) RDB requirements */
 #define REPLICA_REQ_RDB_MASK (REPLICA_REQ_RDB_EXCLUDE_DATA | REPLICA_REQ_RDB_EXCLUDE_FUNCTIONS)
 
@@ -1425,9 +1426,12 @@ typedef struct ClientReplicationData {
     int replica_listening_port;              /* As configured with: REPLCONF listening-port */
     char *replica_addr;                      /* Optionally given by REPLCONF ip-address */
     sds replica_uuid;                        /* Optionally given by REPLCONF uuid */
+    sds mm_merge_cover;                      /* PSYNC MM-COVER: the cover of each origin of the replica, for a filtered RDB. */
     unsigned long long mm_moved_id;          /* REPLCONF mm-moved: the next frame with this replay id was moved from another node. */
     unsigned long long mm_boot;              /* REPLCONF mm-boot: the first replay id of the process of the origin of this link. */
     unsigned long long mm_from;              /* REPLCONF mm-from: the first replay id of the origin of this link from which the link carries all its frames. */
+    uint64_t mm_data_from;                   /* REPLCONF mm-data-from: each frame of the origin of this link with a higher clock is on this link or applied. */
+    int mm_data_from_set;                    /* 1 after REPLCONF mm-data-from on this link. */
     list *mm_held_replies;                   /* Peer link: the ACKs that wait for their frames to apply, in order. */
     long long mm_ref_wait_ms;                /* Peer link: monotonic time (ms) when its reference frame started to wait, 0 if none. */
     char mm_ref_via[CONFIG_RUN_ID_SIZE + 1]; /* Peer link: the origin ID of the primary sent with +MMREFVIA, empty if none. */
@@ -1922,6 +1926,11 @@ typedef struct valkeyUpstreamRuntime {
     int mm_from_unsupported;                     /* 1 if this upstream replied with an error to REPLCONF mm-from. Reset on each new link. */
     unsigned long long own_from;                 /* The first own replay id from which each own frame goes on this link with an ACK (a queue drop raises it). */
     unsigned long long own_from_sent;            /* The last value of REPLCONF mm-from on the current link, 0 if none. */
+    uint64_t own_data_from;                      /* Highest clock of an own frame that is not in the queue of this link and goes on it no more (ACK, drop, before the entry). */
+    int own_data_from_announce;                  /* 1 if REPLCONF mm-data-from must go before the next frame (a new link, own frames lost). */
+    int mm_data_from_unsupported;                /* 1 if this upstream replied with an error to REPLCONF mm-data-from or mm-data-clock. Reset on each new link. */
+    uint64_t own_data_told;                      /* The last REPLCONF mm-data-clock on the current link. */
+    long long own_data_told_ms;                  /* Time of the last REPLCONF mm-data-clock. */
     int mm_waiting_unsupported;                  /* 1 if this upstream replied with an error to REPLCONF mm-waiting. Reset on each new link. */
     unsigned long long mm_waiting_sent;          /* Cluster mode: the last value of REPLCONF mm-waiting on this link, ULLONG_MAX if none. */
     int mm_cover_unsupported;                    /* 1 if this upstream replied with an error to REPLCONF mm-cover. Reset on each new link. */
@@ -2016,6 +2025,7 @@ typedef struct rdbSaveInfo {
     sds mm_applied_aux;                            /* mm-applied AUX value: "<origin>:<replay-id>,...". */
     sds mm_seen_aux;                               /* mm-seen AUX value: "<origin>:<first>-<last>,...", the processed replay ids. */
     sds mm_cover_aux;                              /* mm-cover AUX value: "<token>|<primary-token>|<origin>:<cover>:<max-clock>,...". */
+    sds mm_data_cover_aux;                         /* mm-data-cover AUX value: "<flags>|<origin>:<data cover>,..." (replicationMMDataCoverAux()). */
     sds mm_forgotten_aux;                          /* mm-forgotten AUX value: "<origin>:<cover>:<max-clock>,...". */
 } rdbSaveInfo;
 
@@ -2750,6 +2760,11 @@ struct valkeyServer {
     unsigned long long mm_switch_refused;                        /* PSYNCs with MM-SWITCH that needed a full sync with merge. */
     unsigned long long mm_switch_continues;                      /* Primary switches of this node continued without a full sync. */
     unsigned long long mm_switch_dropped;                        /* Frames of the stream after a primary switch that the cover showed as copies. */
+    unsigned long long mm_merge_filter_rdbs;                     /* RDBs for a full sync with merge without the keys that the replica has (PSYNC MM-COVER). */
+    unsigned long long mm_merge_filter_refused;                  /* PSYNC MM-COVER requests that got an RDB with all keys. */
+    unsigned long long mm_merge_filtered;                        /* Full syncs with merge of this node from a filtered peer RDB. */
+    unsigned long long mm_merge_filtered_keys;                   /* Keys in the filtered peer RDBs. */
+    unsigned long long mm_merge_filtered_skipped;                /* Keys that the peers left out of their filtered RDBs. */
     unsigned long long mm_primary_restart_notices;               /* Restart notices (+MMRESTART) received from upstreams. */
     unsigned long long mm_primary_restart_waits;                 /* Restarts of the primary for which this node kept the primary and waited. */
     unsigned long long mm_primary_restart_timeouts;              /* Waits that ended without the primary: the next upstream became the primary. */
@@ -2970,6 +2985,9 @@ struct valkeyServer {
     long long debug_mm_wallclock_reply_delay;
     /* Multi-master debug config: this many asks for a repair sync (+MMREPAIR replies) are lost, as on a link that closes. */
     int debug_mm_repair_reply_drop;
+    int debug_mm_merge_cover_off; /* Multi-master debug config: send no MM-COVER with PSYNC (an RDB with all keys). */
+    /* Multi-master debug config: this many frames of the stream of the primary are dropped without a process. */
+    int debug_mm_stream_drop;
     /* Debug config to override the failover delay (in ms). */
     int debug_cluster_failover_delay;
     /* Debug config to force the next failover election to run in a specific
@@ -4014,6 +4032,7 @@ void replicationMMEpochSlots(uint64_t boundary, unsigned char *bits);
 void replicationMMEpochRebuild(int check);
 sds replicationMMLinkStateInfo(sds info);
 sds replicationMMCoverInfo(sds info);
+sds replicationMMDataCoverInfo(sds info);
 sds replicationMMCoverAux(void);
 sds replicationMMClusterSyncedAux(void);
 sds replicationMMMeshLeftAux(void);
@@ -4178,7 +4197,21 @@ void replicationMMSwitchCron(void);
 int replicationMMSwitchPoints(void);
 void replicationMMSwitchMergedRdb(const rdbSaveInfo *rsi);
 sds replicationMMSwitchProgress(void);
+sds replicationMMMergeCover(void);
+void replicationMMNoteMergeCover(client *c);
+int replicationMMRdbFilterBegin(int req, int rdbver, compressionAlgo compr);
+void replicationMMRdbFilterEnd(void);
+int replicationMMRdbFilterActive(void);
+int replicationMMRdbFilterKeep(sds mvcc_key);
+int replicationMMRdbFilterKeepKey(int dbid, sds key);
+int replicationMMRdbFilterSaveAux(rio *rdb);
+void replicationMMMergeFilteredNote(sds value);
+uint64_t replicationMMGcHigh(void);
+void replicationMMGcHighLoad(uint64_t high);
 sds replicationMMForgottenAux(void);
+sds replicationMMDataCoverAux(void);
+void replicationMMDataCoverStreamUntrusted(void);
+void replicationMMDataEpochNew(void);
 unsigned long replicationMMForgottenCount(void);
 void replicationMMShutdownToken(char *token);
 void createReplicationBacklog(void);

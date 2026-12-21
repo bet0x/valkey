@@ -254,3 +254,124 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 }
 }
 }
+
+proc mm_hole_origin_field {r id field} {
+    if {[regexp "mm_origin_\[0-9\]+:id=$id,\[^\r\n\]*,$field=(\[0-9\]+)" [$r info multimaster] -> v]} {return $v}
+    return 0
+}
+
+# The stream of the primary does not bring the frames of a hole of the forward link of the primary (DEBUG MM-STREAM-DROP):
+# the full sync with merge from the primary closes the hole. Its RDB leaves out only the keys whose writes the node has
+# by its data cover: a forward link that starts after lost writes does not move the data cover past them, and an element
+# of another origin that the node lacks keeps its key in the RDB, also when the key clock is a clock that the node has.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    set A [srv -2 client]
+    set A_host [srv -2 host]
+    set A_port [srv -2 port]
+    set B [srv -1 client]
+    set B_host [srv -1 host]
+    set B_port [srv -1 port]
+    set C [srv 0 client]
+    set C_host [srv 0 host]
+    set C_port [srv 0 port]
+
+    test {MM upstreams: a hole that the stream of the primary does not fill closes with a filtered full sync with merge} {
+        $C replicaof $A_host $A_port
+        $A replicaof add $B_host $B_port
+        $A replicaof add $C_host $C_port
+        wait_for_condition 200 100 {
+            [s 0 master_link_status] eq {up} && [s -2 master_port] == $B_port &&
+            [s -2 master_link_status] eq {up} && [s -2 active_upstream_runtime_links] == 2
+        } else {
+            fail "the links of A and C are not up"
+        }
+        for {set i 0} {$i < 100} {incr i} {
+            $A sadd mm:hole:s m$i
+            $A incr mm:hole:c
+            $A set mm:hole:k:$i v$i
+        }
+        $A hset mm:hole:h fa a
+        $B set mm:hole:b b
+        wait_for_condition 100 100 {
+            [$C scard mm:hole:s] == 100 && [$C get mm:hole:c] == 100 && [$C hget mm:hole:h fa] eq {a} && [$C get mm:hole:b] eq {b}
+        } else {
+            fail "C did not get the first writes of A and B"
+        }
+        set idA [status $A mm_origin_id]
+        set idB [status $B mm_origin_id]
+        wait_for_condition 100 100 {
+            [mm_hole_origin_field $C $idA data_cover] >= [mm_hole_origin_field $C $idA max_clock] &&
+            [mm_hole_origin_field $C $idB data_cover] >= [mm_hole_origin_field $C $idB max_clock] &&
+            [mm_hole_origin_field $C $idB max_clock] > 0
+        } else {
+            fail "the data covers of A and B on C did not get to their writes: [$C info multimaster]"
+        }
+
+        $C config set primaryauth wrong
+        $C client kill type master
+        wait_for_condition 100 100 {
+            [s 0 master_link_status] eq {down}
+        } else {
+            fail "the primary link of C did not stop"
+        }
+
+        # Writes while A has no forward link to C: only the stream of A has them, and C drops them there.
+        $A replicaof remove $C_host $C_port
+        for {set i 100} {$i < 200} {incr i} {
+            $A sadd mm:hole:s m$i
+            $A incr mm:hole:c
+        }
+        $B hset mm:hole:h fb b
+        wait_for_condition 100 100 {
+            [$A hget mm:hole:h fb] eq {b}
+        } else {
+            fail "the write of B did not get to A"
+        }
+        $A replicaof add $C_host $C_port
+        for {set i 200} {$i < 300} {incr i} {
+            $A sadd mm:hole:s m$i
+            $A incr mm:hole:c
+        }
+        wait_for_condition 100 100 {
+            [$C sismember mm:hole:s m299] == 1
+        } else {
+            fail "the new forward link of A did not bring the last writes"
+        }
+        $C hset mm:hole:h fc c
+
+        set merges [getInfoProperty [$C info multimaster] mm_link_hole_merges]
+        set filtered [getInfoProperty [$C info multimaster] mm_merge_filtered]
+        set kept [getInfoProperty [$C info multimaster] mm_merge_filtered_keys]
+        set skipped [getInfoProperty [$C info multimaster] mm_merge_filtered_skipped]
+        $C debug mm-stream-drop 100000
+        $C config set primaryauth ""
+        wait_for_condition 300 100 {
+            [getInfoProperty [$C info multimaster] mm_link_hole_merges] > $merges &&
+            [s 0 master_link_status] eq {up} && [$C scard mm:hole:s] == 300 && [$C get mm:hole:c] == 300
+        } else {
+            fail "the merge did not close the hole: merges [getInfoProperty [$C info multimaster] mm_link_hole_merges], [$C scard mm:hole:s] set members, counter [$C get mm:hole:c]"
+        }
+        $C debug mm-stream-drop 0
+        assert_equal {b} [$C hget mm:hole:h fb]
+        assert_equal [expr {$filtered + 1}] [getInfoProperty [$C info multimaster] mm_merge_filtered]
+        assert_range [expr {[getInfoProperty [$C info multimaster] mm_merge_filtered_keys] - $kept}] 3 10
+        assert_morethan_equal [expr {[getInfoProperty [$C info multimaster] mm_merge_filtered_skipped] - $skipped}] 100
+        wait_for_condition 100 100 {
+            [$A debug digest] eq [$C debug digest] && [$A hget mm:hole:h fc] eq {c}
+        } else {
+            fail "A and C have different data"
+        }
+        wait_for_condition 50 100 {
+            [getInfoProperty [$C info multimaster] mm_link_holes_filled] == [getInfoProperty [$C info multimaster] mm_link_holes]
+        } else {
+            fail "the hole of the link of A stays open on C"
+        }
+        $A replicaof remove $C_host $C_port
+        $A replicaof remove $B_host $B_port
+        $C replicaof no one
+    }
+}
+}
+}

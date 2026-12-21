@@ -941,6 +941,7 @@ start_server {overrides {save {} active-replica yes multi-master yes multi-maste
 
         $nodeP config set rdb-key-save-delay 200000
         $nodeP debug change-repl-id
+        $nodeR debug mm-merge-cover-off 1
         set loglines [count_log_lines 0]
         $nodeR client kill type master
         wait_for_log_messages 0 {"*Replica bio thread*receiving streamed RDB*to disk*"} $loglines 100 100
@@ -1117,5 +1118,235 @@ start_server {overrides {active-replica yes multi-master yes replica-read-only n
         mm_gcp_wait_gc $N $clocks 30
         mm_gcp_check_back $N $R $rpid $partial $full
     }
+}
+}
+
+# A full sync with merge for lost frames sends only the keys that the receiver can lack (PSYNC MM-COVER): the keys with
+# a clock above the data cover of the receiver for the origin of the clock. P is the primary of A and R; the writes of A get
+# to R only on the forward link of A to R. The hash mm:fh gets a newer write of R after the lost write of A, so its key
+# clock is a clock that R has, and only the element clock of the lost field shows that R lacks a write.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes multi-master-no-forward yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes multi-master-no-forward yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes multi-master-no-forward yes replica-read-only no repl-diskless-sync-delay 0}} {
+    set nodeP [srv -2 client]
+    set nodeP_host [srv -2 host]
+    set nodeP_port [srv -2 port]
+    set nodeA [srv -1 client]
+    set nodeA_host [srv -1 host]
+    set nodeA_port [srv -1 port]
+    set nodeR [srv 0 client]
+    set nodeR_host [srv 0 host]
+    set nodeR_port [srv 0 port]
+
+    test {MM repair: the full sync with merge for lost frames sends only the keys that the node can lack, and the data ends equal} {
+        $nodeR replicaof add $nodeP_host $nodeP_port
+        $nodeA replicaof add $nodeP_host $nodeP_port
+        wait_for_condition 100 100 {
+            [status $nodeR master_link_status] eq {up} && [status $nodeA master_link_status] eq {up} &&
+            [status $nodeR master_port] == $nodeP_port && [status $nodeA master_port] == $nodeP_port
+        } else {
+            fail "A and R did not connect to P"
+        }
+        $nodeR replicaof add $nodeA_host $nodeA_port
+        $nodeA replicaof add $nodeR_host $nodeR_port
+        wait_for_condition 100 100 {
+            [mm_upstream_line_field $nodeA $nodeR_host $nodeR_port state] eq {up}
+        } else {
+            fail "the forward link of A to R is not up"
+        }
+        for {set i 1} {$i <= 2000} {incr i} {
+            $nodeA set "mm:fk:$i" "v$i"
+        }
+        $nodeA hset mm:fh f1 a1
+        wait_for_condition 100 100 {
+            [$nodeR dbsize] == 2001 && [$nodeR hget mm:fh f1] eq {a1}
+        } else {
+            fail "the writes of A did not get to R: [$nodeR dbsize]"
+        }
+        # A clock heartbeat of A after its writes moves the data cover of A on R past them.
+        set idA [mm_origin_id $nodeA]
+        wait_for_condition 100 100 {
+            [dict get [mm_progress $nodeR $idA] data_cover] >= [dict get [mm_progress $nodeR $idA] max_clock]
+        } else {
+            fail "the data cover of A on R did not get to its writes: [mm_progress $nodeR $idA]"
+        }
+
+        $nodeA config set rreplay-pending-max-entries 5
+        $nodeR config set requirepass mmtestpass
+        $nodeR client kill type normal skipme yes
+        wait_for_condition 50 100 {
+            [mm_upstream_line_field $nodeA $nodeR_host $nodeR_port state] ne {up}
+        } else {
+            fail "the forward link of A to R did not stop"
+        }
+        for {set i 1} {$i <= 20} {incr i} {
+            $nodeA set "mm:fl:$i" "v$i"
+        }
+        $nodeA hset mm:fh f2 a2
+        wait_for_condition 50 100 {
+            [mm_upstream_line_field $nodeA $nodeR_host $nodeR_port replay_fullsync_required] == 1
+        } else {
+            fail "A did not see the overflow: [mm_upstream_line $nodeA $nodeR_host $nodeR_port]"
+        }
+        $nodeR hset mm:fh f3 r3
+        wait_for_condition 100 100 {
+            [$nodeA hget mm:fh f3] eq {r3}
+        } else {
+            fail "the write of R did not get to A"
+        }
+        assert_equal {} [$nodeR hget mm:fh f2]
+
+        set sent_before [status $nodeA mm_merge_filter_rdbs]
+        set merges_before [status $nodeR mm_merge_filtered]
+        set kept_before [status $nodeR mm_merge_filtered_keys]
+        set skipped_before [status $nodeR mm_merge_filtered_skipped]
+        $nodeR config set requirepass ""
+        wait_for_condition 200 100 {
+            [$nodeR get mm:fl:20] eq {v20} && [status $nodeR mm_repair_queue] == 0 &&
+            [status $nodeR master_link_status] eq {up}
+        } else {
+            fail "R did not get the lost frames: [status $nodeR mm_repair_queue]"
+        }
+        assert_equal [expr {$sent_before + 1}] [status $nodeA mm_merge_filter_rdbs]
+        assert_equal [expr {$merges_before + 1}] [status $nodeR mm_merge_filtered]
+        set kept [expr {[status $nodeR mm_merge_filtered_keys] - $kept_before}]
+        set skipped [expr {[status $nodeR mm_merge_filtered_skipped] - $skipped_before}]
+        assert_range $kept 21 30
+        assert_morethan_equal $skipped 2000
+        assert_equal [$nodeA dbsize] [expr {$kept + $skipped}]
+        assert_equal {a2} [$nodeR hget mm:fh f2]
+        assert_equal [lsort [$nodeA hgetall mm:fh]] [lsort [$nodeR hgetall mm:fh]]
+        assert_equal [$nodeA dbsize] [$nodeR dbsize]
+        wait_for_digest_match [list $nodeA $nodeR]
+        assert_equal 0 [dict get [mm_progress $nodeR [mm_origin_id $nodeA]] gap]
+    }
+}
+}
+}
+
+# A first contact merge (each node has only its own writes) still sends all keys: the cover of the receiver has no
+# frame of the sender.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    set nodeA [srv -1 client]
+    set nodeB [srv 0 client]
+
+    test {MM merge: a first contact merge sends all keys of the peer} {
+        for {set i 1} {$i <= 100} {incr i} {
+            $nodeA set "mm:fc:a:$i" "a$i"
+            $nodeB set "mm:fc:b:$i" "b$i"
+        }
+        $nodeA replicaof add [srv 0 host] [srv 0 port]
+        $nodeB replicaof add [srv -1 host] [srv -1 port]
+        wait_for_condition 200 100 {
+            [$nodeA dbsize] == 200 && [$nodeB dbsize] == 200 &&
+            [status $nodeA master_link_status] eq {up} && [status $nodeB master_link_status] eq {up}
+        } else {
+            fail "the nodes did not get the keys of each other: [$nodeA dbsize] [$nodeB dbsize]"
+        }
+        foreach n [list $nodeA $nodeB] {
+            assert_equal 0 [status $n mm_merge_filtered_skipped]
+            assert_equal 0 [status $n mm_merge_filter_rdbs]
+        }
+        wait_for_digest_match [list $nodeA $nodeB]
+    }
+}
+}
+
+# A crash of an origin loses the frames in its queue for R, and R lacks them. The restart repair of the origin merges its
+# data into R with a full sync from it: the RDB is filtered by the data cover of R, and the frames of the new process of
+# the origin that get to R first do not move that data cover past the writes that the old process did not send.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    set nodeA [srv -2 client]
+    set nodeA_host [srv -2 host]
+    set nodeA_port [srv -2 port]
+    set nodeB [srv -1 client]
+    set nodeB_host [srv -1 host]
+    set nodeB_port [srv -1 port]
+    set nodeR [srv 0 client]
+    set nodeR_host [srv 0 host]
+    set nodeR_port [srv 0 port]
+
+    test {MM restart repair: the filtered merge from a crashed origin has its writes that the old process did not send} {
+        $nodeA replicaof add $nodeB_host $nodeB_port
+        $nodeA replicaof add $nodeR_host $nodeR_port
+        $nodeB replicaof add $nodeA_host $nodeA_port
+        $nodeR replicaof add $nodeA_host $nodeA_port
+        wait_for_condition 100 100 {
+            [status $nodeA master_link_status] eq {up} && [status $nodeB master_link_status] eq {up} &&
+            [status $nodeR master_link_status] eq {up} && [status $nodeR master_port] == $nodeA_port &&
+            [mm_upstream_line_field $nodeA $nodeR_host $nodeR_port state] eq {up}
+        } else {
+            fail "the links did not connect"
+        }
+        for {set i 1} {$i <= 50} {incr i} {
+            $nodeA set "mm:dc:$i" "v$i"
+        }
+        $nodeB set mm:dc:b b
+        set idA [mm_origin_id $nodeA]
+        set idB [mm_origin_id $nodeB]
+        wait_for_condition 100 100 {
+            [$nodeR get mm:dc:50] eq {v50} && [$nodeB get mm:dc:50] eq {v50} && [$nodeR get mm:dc:b] eq {b} &&
+            [dict get [mm_progress $nodeR $idA] data_cover] >= [dict get [mm_progress $nodeR $idA] max_clock] &&
+            [dict get [mm_progress $nodeR $idB] data_cover] >= [dict get [mm_progress $nodeR $idB] max_clock]
+        } else {
+            fail "the data covers of A and B on R did not get to their writes: [mm_progress $nodeR $idA] [mm_progress $nodeR $idB]"
+        }
+        $nodeA config rewrite
+        $nodeA save
+
+        $nodeR config set primaryauth wrong
+        $nodeR client kill type master
+        $nodeR config set requirepass mmtestpass
+        $nodeR client kill type normal skipme yes
+        wait_for_condition 50 100 {
+            [mm_upstream_line_field $nodeA $nodeR_host $nodeR_port state] ne {up} && [status $nodeR master_link_status] ne {up}
+        } else {
+            fail "the links of A and R did not stop"
+        }
+        for {set i 1} {$i <= 5} {incr i} {
+            $nodeA set "mm:dc:crash:$i" "v$i"
+        }
+        wait_for_condition 100 50 {
+            [$nodeB get mm:dc:crash:5] eq {v5}
+        } else {
+            fail "B did not get the writes of A"
+        }
+
+        set filtered [status $nodeR mm_merge_filtered]
+        set kept [status $nodeR mm_merge_filtered_keys]
+        set skipped [status $nodeR mm_merge_filtered_skipped]
+        exec kill -9 [srv -2 pid]
+        restart_server -2 true false
+        set nodeA [srv -2 client]
+        assert_equal {} [$nodeA get mm:dc:crash:5]
+        assert {[status $nodeA mm_restart_repair] > 0}
+        for {set i 1} {$i <= 5} {incr i} {
+            $nodeA set "mm:dc:new:$i" "v$i"
+        }
+        $nodeR config set requirepass ""
+        wait_for_condition 100 100 {
+            [$nodeR get mm:dc:new:5] eq {v5}
+        } else {
+            fail "the forward link of the new process of A did not bring its writes to R"
+        }
+        $nodeR config set primaryauth ""
+        wait_for_condition 300 100 {
+            [$nodeA get mm:dc:crash:5] eq {v5} && [$nodeR get mm:dc:crash:5] eq {v5} && [status $nodeA mm_restart_repair] == 0
+        } else {
+            fail "the restart repair did not complete: A=[$nodeA get mm:dc:crash:5] R=[$nodeR get mm:dc:crash:5] state=[status $nodeA mm_restart_repair]"
+        }
+        for {set i 1} {$i <= 5} {incr i} {
+            assert_equal "v$i" [$nodeR get "mm:dc:crash:$i"]
+        }
+        assert_morethan [status $nodeR mm_merge_filtered] $filtered
+        assert_morethan_equal [expr {[status $nodeR mm_merge_filtered_keys] - $kept}] 5
+        assert_morethan_equal [expr {[status $nodeR mm_merge_filtered_skipped] - $skipped}] 51
+        assert_equal {v5} [$nodeR get mm:dc:new:5]
+        wait_for_digest_match [list $nodeA $nodeB $nodeR]
+    }
+}
 }
 }
