@@ -59,8 +59,10 @@ Implemented behavior in this branch includes:
      a restart repair and of a divergence repair, a sync for lost frames): `mm_convergence_busy:1`. It sends a busy
      flag in `REPLCONF mm-epoch` (bit 0 of `<flags>`). No check confirms a divergence with a busy node, and the confirm time starts again after the busy time:
      the merges of a restart of all nodes do not give a false divergence.
-   - A load and a merge make the open epochs not valid: the node computes the terms of the epoch digest again in the
-     next cron tick (one pass over the key clocks) and compares again after about 2 seconds. A `FLUSHDB` or `FLUSHALL`
+   - A load and a merge make the open epochs not valid: the node computes the terms of the epoch digest again with a
+     walk over the keys in slices of at most 1 ms, one slice in each turn of the event loop (1M keys: about 170 slices,
+     no stop of the event loop), and compares again after the walk. Writes during the walk are correct; a
+     flush, a load or a merge starts the walk again. A `FLUSHDB` or `FLUSHALL`
      is a write of the cut with its clock: the open epochs stay valid, so the epoch check also works with frequent
      flushes (`mm_epoch_flushes`).
    - Cluster mode: each primary keeps the epoch digest for each slot. It closes an epoch when it has merged from each
@@ -424,7 +426,10 @@ Other fields (among others):
   `mm_epoch_closed`, `mm_epoch_invalid` (epochs that a load, a merge or a late frame made not valid),
   `mm_epoch_flushes` (flushes that the open epochs took in without a new computation of the terms),
   `mm_epoch_skipped`, `mm_epoch_tracked`, `mm_epoch_keys` (keys that the open epochs keep from before a write after
-  their boundary), `mm_epoch_windows`, `mm_epoch_walks`, `mm_epoch_rebuilds`, `mm_convergence_busy`,
+  their boundary), `mm_epoch_windows`, `mm_epoch_walks`, `mm_epoch_rebuilds`, `mm_epoch_rebuilding` (1 while the
+  walk that computes the terms again runs), `mm_epoch_rebuild_slices` and `mm_epoch_rebuild_restarts` (slices of
+  that walk, and walks that a flush, a load or a merge started again; latency event `mm-epoch-rebuild` with
+  `latency-monitor-threshold`), `mm_convergence_busy`,
   `mm_epoch_compared` and `mm_epoch_mismatches` (epoch digests of peers compared with the digest of this node, and
   the compared digests that were different)
 - `rreplay_progress_dropped`, `rreplay_range_dropped`: copies of frames that this node dropped, by the progress of the
@@ -836,9 +841,13 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
     200000). The RDB of a `SHUTDOWN` and the RDB base of an AOF rewrite of a multi-master node have all key clocks too:
     after a clean restart it continues with a partial sync to its primary (note 29). A replica has no restart repair and
     can continue with a partial sync after a restart from its RDB or AOF, so each key needs its clock there: else a
-    stale frame that the primary relays applies on the replica. Cost: for each key clock the file has the key name and
-    about 25 bytes (with a tie-break string, the key name and about 70 bytes more), and the save uses 16 bytes of memory
-    (as a full sync). The replica keeps these clocks in memory also without this rule.
+    stale frame that the primary relays applies on the replica. Cost: the key clocks go in AUX fields `mvcc-kc-<n>` of
+    about 64 KB, each compressed as one value (with `rdbcompression yes`): about 15 bytes for each key clock with its
+    tie-break (the older format with two AUX fields for each key clock: about 130 bytes), and the save
+    uses 16 bytes of memory for each key clock (as a full sync). The replica keeps these clocks in memory also without
+    this rule. A load reads both formats. A multi-master replica sends `REPLCONF capa mm-kc`; the RDB of a full sync to
+    a replica without it (an older node or a plain replica) has the older format, so a rolling upgrade keeps the key
+    clocks. An RDB file of this version on disk needs this version or newer to load its key clocks.
 
 24. Conditional writes. A write with a condition goes to the peers only if it changed the data on its node, and each
     peer applies it as the plain write, because the origin applied it: `SETNX` as `SET`, `MSETNX` as `MSET`, `SET` and
