@@ -1,8 +1,11 @@
-# Modules on multi-master nodes (tests/modules/mm_module.c):
+# Modules on multi-master nodes (tests/modules/mm_module.c, tests/modules/block_keyspace_notification.c):
 # - a write command of a module without keys (module state, for example FT.CREATE of valkey-search) goes to the peers
+# - a write of a peer is a replicated write for a module (VALKEYMODULE_CTX_FLAGS_REPLICATED), and a module cannot block
+#   the client that applies it
 # - the load of a full sync with merge has VALKEYMODULE_CTX_FLAGS_MERGE_LOADING, a load of the own RDB does not
 
 set mm_mod_module [file normalize tests/modules/mm_module.so]
+set mm_mod_block_module [file normalize tests/modules/block_keyspace_notification.so]
 set mm_mod_overrides [list save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 \
                           loadmodule $mm_mod_module]
 
@@ -47,6 +50,61 @@ start_server [list overrides $mm_mod_overrides] {
             [$nodeA mmmod.get] eq {fromB}
         } else {
             fail "the keyless module write of nodeB did not reach nodeA: [$nodeA mmmod.get]"
+        }
+    }
+
+    test {MM modules: a write of a peer is a replicated write in a keyspace notification of a module} {
+        $nodeB mmmod.reset
+        $nodeA set mm:mod:peer v
+        wait_for_condition 100 50 {
+            [$nodeB get mm:mod:peer] eq {v}
+        } else {
+            fail "the write of nodeA did not reach nodeB"
+        }
+        lassign [$nodeB mmmod.notified] notified replicated
+        assert_morethan $notified 0
+        assert_equal $notified $replicated
+        $nodeB set mm:mod:local v
+        lassign [$nodeB mmmod.notified] notified2 replicated2
+        assert_equal [expr {$notified + 1}] $notified2
+        assert_equal $replicated $replicated2
+    }
+}
+}
+
+start_server [list tags {"repl modules external:skip"} overrides $mm_mod_overrides] {
+start_server [list overrides [concat $mm_mod_overrides [list loadmodule $mm_mod_block_module]]] {
+    set nodeA [srv -1 client]
+    set nodeB [srv 0 client]
+    set host [srv 0 host]
+
+    test {MM modules: a module that blocks the client in a keyspace notification does not block a write of a peer} {
+        $nodeA replicaof add $host [srv 0 port]
+        $nodeB replicaof add $host [srv -1 port]
+        wait_for_condition 100 100 {
+            [status $nodeA master_link_status] eq {up} && [status $nodeB master_link_status] eq {up}
+        } else {
+            fail "the nodes did not connect"
+        }
+        $nodeB b_keyspace.clear
+        $nodeA hset mm:mod:h f v
+        wait_for_condition 100 50 {
+            [$nodeB hget mm:mod:h f] eq {v}
+        } else {
+            fail "the write of nodeA did not reach nodeB"
+        }
+        wait_for_condition 50 100 {
+            [$nodeB b_keyspace.events] eq {{event hset key mm:mod:h}}
+        } else {
+            fail "nodeB did not log the event: [$nodeB b_keyspace.events]"
+        }
+        assert_equal 0 [s blocked_clients]
+        verify_log_message 0 "*Failed to block for event hset on mm:mod:h*" 0
+        $nodeA set mm:mod:after v
+        wait_for_condition 100 50 {
+            [$nodeB get mm:mod:after] eq {v}
+        } else {
+            fail "nodeB does not apply the frames of nodeA after the event"
         }
     }
 }

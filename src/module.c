@@ -4164,7 +4164,8 @@ int VM_GetSelectedDb(ValkeyModuleCtx *ctx) {
  *  * VALKEYMODULE_CTX_FLAGS_MULTI: The command is running inside a transaction
  *
  *  * VALKEYMODULE_CTX_FLAGS_REPLICATED: The command was sent over the replication
- *    link by the PRIMARY
+ *    link by the PRIMARY. With multi-master (or active-replica), also a write of
+ *    a peer that the server applies.
  *
  *  * VALKEYMODULE_CTX_FLAGS_PRIMARY: The instance is a primary
  *
@@ -4240,7 +4241,7 @@ int VM_GetContextFlags(ValkeyModuleCtx *ctx) {
         if (ctx->client) {
             if (ctx->client->flag.deny_blocking) flags |= VALKEYMODULE_CTX_FLAGS_DENY_BLOCKING;
             /* Module command received from PRIMARY or slot import, is replicated. */
-            if (isReplicatedClient(ctx->client)) flags |= VALKEYMODULE_CTX_FLAGS_REPLICATED;
+            if (isReplicatedClient(ctx->client) || server.rreplay_exec_depth > 0) flags |= VALKEYMODULE_CTX_FLAGS_REPLICATED;
             if (ctx->client->resp == 3) {
                 flags |= VALKEYMODULE_CTX_FLAGS_RESP3;
             }
@@ -8670,6 +8671,9 @@ void unblockClientFromModule(client *c) {
  *
  * For details on return values and error codes, see the comment block for
  * VM_BlockClient.
+ *
+ * A write of a peer that the server applies (multi-master or active-replica) cannot block, as a command of the
+ * primary: the call fails with ENOTSUP.
  */
 ValkeyModuleBlockedClient *moduleBlockClient(ValkeyModuleCtx *ctx,
                                              ValkeyModuleCmdFunc reply_callback,
@@ -8684,8 +8688,9 @@ ValkeyModuleBlockedClient *moduleBlockClient(ValkeyModuleCtx *ctx,
     client *c = ctx->client;
     int is_keyspace_notification = ctx->flags & (VALKEYMODULE_CTX_KEYSPACE_NOTIFICATION);
     int type = getClientType(c);
-    bool can_block = type == CLIENT_TYPE_NORMAL ||
-                     (type == CLIENT_TYPE_PUBSUB && c->resp != 2 && !is_keyspace_notification);
+    bool can_block = (type == CLIENT_TYPE_NORMAL ||
+                      (type == CLIENT_TYPE_PUBSUB && c->resp != 2 && !is_keyspace_notification)) &&
+                     server.rreplay_exec_depth == 0;
     if (c->flag.blocked || !can_block) {
         errno = ENOTSUP;
         return NULL;
