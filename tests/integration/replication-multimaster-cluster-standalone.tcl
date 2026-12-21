@@ -506,3 +506,188 @@ mm_start_cluster_standalone 3 1 {tags {"repl external:skip cluster"}} {
 
     $cc close
 }
+
+# Return 1 if the node R i has the progress of origin.
+proc mm_sc_has_progress {i origin} {
+    string match "*mm_origin_*:id=$origin,*" [R $i INFO multimaster]
+}
+
+# SET and DEL of a key on the node R i, and wait until the GC by progress removed its tombstone on the nodes R nodes
+# (mvcc-tombstone-max-age 0: no GC by age).
+proc mm_sc_wait_tombstone_gc {i key nodes} {
+    foreach n $nodes { set before($n) [s -$n mvcc_key_clock_entries] }
+    R $i SET $key v
+    R $i DEL $key
+    wait_for_condition 100 100 {
+        [s -[lindex $nodes end] mvcc_key_clock_entries] > $before([lindex $nodes end])
+    } else {
+        fail "the DEL did not reach R [lindex $nodes end]"
+    }
+    foreach n $nodes {
+        wait_for_condition 200 100 {
+            [s -$n mvcc_key_clock_entries] <= $before($n)
+        } else {
+            fail "R $n did not remove the tombstone by progress: [R $n INFO multimaster]"
+        }
+    }
+}
+
+# R 0 and R 1: the primaries of the cluster. R 2: the standalone node. R 3: a plain replica of the standalone node with
+# the same multi-master-peers (a Sentinel setup). Sentinel does a failover with REPLICAOF NO ONE on the replica and
+# REPLICAOF <new primary> on the old primary; the tests do the same commands.
+set mm_sc_old_singledb $::singledb
+set ::singledb 1
+start_server {tags {"repl external:skip cluster"} overrides {active-replica yes multi-master yes repl-diskless-sync-delay 0 multi-master-peers 127.0.0.1:1}} {
+    mm_start_cluster_standalone 2 0 {tags {"repl external:skip cluster"}} {
+        set cc [valkey_cluster 127.0.0.1:[srv 0 port]]
+        set sa 2
+        set rp 3
+        set saport [srv -$sa port]
+        set rpport [srv -$rp port]
+        foreach i {0 1 2} {
+            R $i CONFIG SET multi-master-peers-map-interval 1
+            R $i CONFIG SET mvcc-tombstone-max-age 0
+        }
+        R $rp CONFIG SET multi-master-peers-map-interval 1
+        R $rp CONFIG SET mvcc-tombstone-max-age 0
+        R $rp REPLICAOF 127.0.0.1 $saport
+        R $rp CONFIG SET multi-master-peers "127.0.0.1:[srv 0 port]"
+        wait_for_condition 100 100 {
+            [s -$rp master_link_status] eq "up" && [s -$rp multi_master] == 0
+        } else {
+            fail "the replica of the standalone node did not sync"
+        }
+
+        test "MM standalone-cluster: the cluster follows a failover of the standalone node without a config change" {
+            for {set i 0} {$i < 30} {incr i} {
+                R $sa SET "pre:$i" "s$i"
+                $cc set "prc:$i" "c$i"
+            }
+            mm_sc_wait_converged 2 $sa
+            set old_origin [s -$sa mm_origin_id]
+            set new_origin [s -$rp mm_origin_id]
+            R $rp REPLICAOF NO ONE
+            R $sa REPLICAOF 127.0.0.1 $rpport
+            wait_for_condition 100 100 {
+                [s -$rp multi_master] == 1 && [s -$sa multi_master] == 0 && [s -$sa master_link_status] eq "up"
+            } else {
+                fail "the failover of the standalone node did not complete"
+            }
+            foreach i {0 1} {
+                wait_for_condition 200 100 {
+                    [string match "*mm_cluster_peer0:seed=127.0.0.1:$saport,state=ok,*" [R $i INFO multimaster]] &&
+                    [string match "*master_*:host=127.0.0.1,port=$rpport,state=up*" [R $i INFO multimaster]]
+                } else {
+                    fail "R $i did not follow the failover: [R $i INFO multimaster]"
+                }
+                assert_equal "127.0.0.1:$saport" [lindex [R $i CONFIG GET multi-master-peers] 1]
+            }
+            for {set i 0} {$i < 30} {incr i} {
+                R $rp SET "post:$i" "r$i"
+                $cc set "poc:$i" "c$i"
+            }
+            wait_for_condition 200 100 {
+                [mm_cluster_has_keys $cc post: r 30] && [R $rp GET poc:29] eq "c29" && [R $rp GET poc:0] eq "c0"
+            } else {
+                fail "the writes after the failover did not converge"
+            }
+            wait_for_condition 200 100 {
+                [s -$rp mm_restart_repair] == 0 && [s -$rp mm_cluster_merge] eq "none" && [s -$rp mm_repair_queue] == 0 &&
+                [s 0 mm_cluster_merge] eq "none" && [s -1 mm_cluster_merge] eq "none"
+            } else {
+                fail "the repair of the new primary did not complete: [R $rp INFO multimaster]"
+            }
+            mm_sc_wait_converged 2 $rp
+            assert_equal [R $rp DBSIZE] [R $sa DBSIZE]
+            assert_equal [R $sa GET poc:29] "c29"
+            foreach i {0 1} {
+                wait_for_condition 200 100 {
+                    ![mm_sc_has_progress $i $old_origin]
+                } else {
+                    fail "R $i keeps the progress of the old primary: [R $i INFO multimaster]"
+                }
+            }
+            mm_sc_wait_tombstone_gc 0 [mm_key_in_slot gc1: 100] {0 3}
+            assert_equal $new_origin [R $rp MULTIMASTER MYID]
+            catch {R $sa MULTIMASTER MYID} err
+            assert_match "MMREPLICA $old_origin *" $err
+            assert_match "*mm_cluster_peer0:*node=127.0.0.1:$rpport,replicas=1*" [R 0 INFO multimaster]
+        }
+
+        test "MM standalone-cluster: writes of the crashed standalone node that its replica did not get come back from the cluster" {
+            foreach i {0 1} {
+                for {set j 0} {$j < 100} {incr j} {
+                    if {[string match "*mm_cluster_peer0:*node=127.0.0.1:$rpport,replicas=1*" [R $i INFO multimaster]]} break
+                    after 100
+                }
+            }
+            set crashed_origin [s -$rp mm_origin_id]
+            R $rp SAVE
+            pause_process [srv -$sa pid]
+            R $rp CLIENT KILL TYPE replica
+            for {set i 0} {$i < 20} {incr i} {
+                R $rp SET "lost:$i" "l$i"
+            }
+            wait_for_condition 100 100 {
+                [mm_cluster_has_keys $cc lost: l 20]
+            } else {
+                fail "the writes did not reach the cluster"
+            }
+            exec kill -9 [srv -$rp pid]
+            resume_process [srv -$sa pid]
+            assert_equal {} [R $sa GET lost:0]
+            R $sa REPLICAOF NO ONE
+            foreach i {0 1} {
+                wait_for_condition 200 100 {
+                    [string match "*mm_cluster_peer0:*state=ok,*node=127.0.0.1:$saport,*" [R $i INFO multimaster]]
+                } else {
+                    fail "R $i did not follow the failover: [R $i INFO multimaster]"
+                }
+            }
+            wait_for_condition 200 100 {
+                [R $sa GET lost:0] eq "l0" && [R $sa GET lost:19] eq "l19"
+            } else {
+                fail "the writes that the replica did not get are lost: [R $sa INFO multimaster]"
+            }
+            for {set i 0} {$i < 20} {incr i} {
+                R $sa SET "after:$i" "a$i"
+                $cc set "afc:$i" "c$i"
+            }
+            wait_for_condition 200 100 {
+                [mm_cluster_has_keys $cc after: a 20] && [R $sa GET afc:19] eq "c19"
+            } else {
+                fail "the writes after the second failover did not converge"
+            }
+            wait_for_condition 200 100 {
+                [s -$sa mm_restart_repair] == 0 && [s -$sa mm_cluster_merge] eq "none" && [s -$sa mm_repair_queue] == 0
+            } else {
+                fail "the repair of the new primary did not complete: [R $sa INFO multimaster]"
+            }
+            mm_sc_wait_converged 2 $sa
+
+            set fd [open [srv -$rp config_file] a]
+            puts $fd "replicaof 127.0.0.1 $saport"
+            close $fd
+            restart_server -$rp true false
+            wait_for_condition 100 100 {
+                [s -$rp master_link_status] eq "up" && [s -$rp multi_master] == 0
+            } else {
+                fail "the old primary is not a replica of the new primary"
+            }
+            assert_equal $crashed_origin [s -$rp mm_origin_id]
+            foreach i {0 1} {
+                wait_for_condition 200 100 {
+                    ![mm_sc_has_progress $i $crashed_origin]
+                } else {
+                    fail "R $i keeps the progress of the crashed primary: [R $i INFO multimaster]"
+                }
+            }
+            assert_equal 0 [s -$rp multi_master]
+            mm_sc_wait_tombstone_gc 1 [mm_key_in_slot gc2: 16000] {1 2}
+            mm_sc_wait_tombstone_gc 2 gc3 {0 1 2}
+        }
+
+        $cc close
+    }
+}
+set ::singledb $mm_sc_old_singledb

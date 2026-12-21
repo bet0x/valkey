@@ -17174,7 +17174,9 @@ typedef struct mmPeerNode {
 
 /* A peer cluster (multi-master-peers, 008): its slot map from CLUSTER SLOTS, and the frames of this node that wait for
  * a new map (after -MMMOVED, or for a slot without a known owner). A standalone seed (no cluster support) is a peer
- * cluster of one node that owns all slots, with its origin ID from MULTIMASTER MYID as node ID (C13). */
+ * cluster of one node that owns all slots, with its origin ID from MULTIMASTER MYID as node ID (C13). For a standalone
+ * node the map read also gets ROLE: the replicas of the node (alts) are the next sources of a read when the node fails,
+ * and a replica that answers names its primary (follow), so the map follows a failover of the standalone node. */
 typedef struct mmPeerCluster {
     sds seed_host;
     int seed_port;
@@ -17187,6 +17189,16 @@ typedef struct mmPeerCluster {
     int myid_sent;
     int standalone;
     int mmid_sent;
+    sds mmid_reply;
+    int standalone_map;
+    int alts_count;
+    mmPeerNode *alts;
+    sds follow_host;
+    int follow_port;
+    int probe;
+    int probe_next;
+    int probe_turn;
+    time_t probe_time;
     sds conn_host;
     int conn_port;
     char answer_id[CLUSTER_NAMELEN + 1];
@@ -17388,6 +17400,33 @@ static void mmClusterPeerOrigin(valkeyUpstreamRuntime *runtime, sds origin) {
     mmOriginProgress *p = mmOriginProgressLookup(origin, 1);
     p->direct = 1;
     p->updated = server.unixtime;
+}
+
+/* Return 1 if origin is the origin of the peer node of a link of this node (also the origin before a change of it). */
+static int mmClusterIsPeerOrigin(const char *origin) {
+    if (server.upstream_runtime == NULL) return 0;
+    listIter li;
+    listNode *ln;
+    listRewind(server.upstream_runtime, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        valkeyUpstreamRuntime *runtime = listNodeValue(ln);
+        if ((runtime->peer_origin_id && !strcasecmp(runtime->peer_origin_id, origin)) ||
+            (runtime->mm_prev_origin_id && !strcasecmp(runtime->mm_prev_origin_id, origin)))
+            return 1;
+    }
+    return 0;
+}
+
+/* Remove the progress, the synced mark and the progress values of the convergence check of an origin whose frames can
+ * no longer arrive. */
+static void mmClusterDropOrigin(sds origin, mmOriginProgress *p, const char *why) {
+    sds id = sdsdup(origin);
+    serverLog(LL_NOTICE, "Origin %s: %s. Its progress is removed.", id, why);
+    mmCoverForget(id, p);
+    dictDelete(server.mm_origin_progress, id);
+    mmClusterSyncedRemove(id);
+    mmSlotAppliedForget(id);
+    sdsfree(id);
 }
 
 /* The mm-cluster-synced AUX value, or NULL if the set is empty. */
@@ -18399,8 +18438,22 @@ static int mmClusterFrameMoved(valkeyUpstreamRuntime *runtime, const char *line,
     return C_OK;
 }
 
-/* Cluster mode: the first slot of a frame on a peer link that this node does not own, or -1 (C5 of 008). */
+/* Cluster mode: the first slot of a frame on a peer link that this node does not own, or -1 (C5 of 008).
+ * A standalone node with multi-master-peers that is a replica (multi-master not active) owns no slot: each frame gets
+ * its first slot, 0 for a frame without keys. The sender then reads the map again and follows the failover (C13). */
 static int mmClusterForeignSlot(robj **argv, int argc) {
+    if (!server.cluster_enabled && !server.multi_master) {
+        mmFrameOp *ops;
+        int n = mmFrameOps(argv, argc, &ops);
+        int slot = 0;
+        for (int i = 0; i < n; i++) {
+            if (ops[i].slot < 0) continue;
+            slot = ops[i].slot;
+            break;
+        }
+        zfree(ops);
+        return slot;
+    }
     mmFrameOp *ops;
     int n = mmFrameOps(argv, argc, &ops);
     int foreign = -1;
@@ -18424,6 +18477,9 @@ static void mmPeerClusterCloseConn(mmPeerCluster *pc) {
     pc->myid_sent = 0;
     pc->standalone = 0;
     pc->mmid_sent = 0;
+    sdsfree(pc->mmid_reply);
+    pc->mmid_reply = NULL;
+    pc->probe = -1;
 }
 
 static void mmPeerClusterFreeNodes(mmPeerNode *nodes, int count) {
@@ -18434,6 +18490,8 @@ static void mmPeerClusterFreeNodes(mmPeerNode *nodes, int count) {
 static void mmPeerClusterFree(mmPeerCluster *pc) {
     mmPeerClusterCloseConn(pc);
     mmPeerClusterFreeNodes(pc->nodes, pc->nodes_count);
+    mmPeerClusterFreeNodes(pc->alts, pc->alts_count);
+    sdsfree(pc->follow_host);
     zfree(pc->owner);
     listRelease(pc->moved);
     sdsfree(pc->rbuf);
@@ -18443,16 +18501,37 @@ static void mmPeerClusterFree(mmPeerCluster *pc) {
     zfree(pc);
 }
 
+/* The address of the next map read: the seed (source -1), a node of the last map, or a replica of the standalone node
+ * of the last map (alts). */
+static void mmPeerClusterSourceAddr(mmPeerCluster *pc, const char **host, int *port) {
+    *host = pc->seed_host;
+    *port = pc->seed_port;
+    if (pc->source >= 0 && pc->source < pc->nodes_count) {
+        *host = pc->nodes[pc->source].host;
+        *port = pc->nodes[pc->source].port;
+    } else if (pc->source >= pc->nodes_count && pc->source < pc->nodes_count + pc->alts_count) {
+        *host = pc->alts[pc->source - pc->nodes_count].host;
+        *port = pc->alts[pc->source - pc->nodes_count].port;
+    }
+}
+
+/* A map read failed: the next read uses the next source. A failed probe of a replica (mmPeerClusterStartProbe()) changes
+ * nothing. */
 static void mmPeerClusterFail(mmPeerCluster *pc, const char *err) {
+    if (pc->probe >= 0) {
+        serverLog(LL_VERBOSE, "Peer cluster %s:%d: probe of %s:%d: %s", pc->seed_host, pc->seed_port,
+                  pc->conn_host ? pc->conn_host : "?", pc->conn_port, err);
+        mmPeerClusterCloseConn(pc);
+        return;
+    }
     if (pc->error == NULL || strcmp(pc->error, err)) {
-        const char *host = pc->source >= 0 && pc->source < pc->nodes_count ? pc->nodes[pc->source].host : pc->seed_host;
-        int port = pc->source >= 0 && pc->source < pc->nodes_count ? pc->nodes[pc->source].port : pc->seed_port;
-        serverLog(LL_WARNING, "Peer cluster %s:%d: cannot read the slot map from %s:%d: %s", pc->seed_host, pc->seed_port, host, port, err);
+        serverLog(LL_WARNING, "Peer cluster %s:%d: cannot read the slot map from %s:%d: %s", pc->seed_host, pc->seed_port,
+                  pc->conn_host ? pc->conn_host : pc->seed_host, pc->conn_host ? pc->conn_port : pc->seed_port, err);
     }
     sdsfree(pc->error);
     pc->error = sdsnew(err);
     mmPeerClusterCloseConn(pc);
-    pc->source = pc->source + 1 >= pc->nodes_count ? -1 : pc->source + 1;
+    pc->source = pc->source + 1 >= pc->nodes_count + pc->alts_count ? -1 : pc->source + 1;
 }
 
 /* Length of the first complete RESP2 value in buf. 0 if the value is not complete, -1 if it is not valid. */
@@ -18592,7 +18671,9 @@ static int mmPeerClusterEndpointKnown(const char *host, size_t len) {
  * endpoint (a node that never got a MEET does not know its own address) gets the "ip" or "hostname" of its extra
  * fields; if it has none and it is the node that sent the reply (CLUSTER MYID, or its port when that reply is not
  * known), it gets the address that the map was read from. Other nodes without an endpoint are not used. */
-static void mmPeerClusterApplyMap(mmPeerCluster *pc, const char *buf, size_t buflen) {
+static void mmPeerClusterStandaloneReplaced(mmPeerCluster *pc, mmPeerNode *old, mmPeerNode *now);
+
+static void mmPeerClusterApplyMap(mmPeerCluster *pc, const char *buf, size_t buflen, int standalone) {
     mmResp r = {buf, buf + buflen};
     char type;
     long long num, ranges;
@@ -18689,6 +18770,9 @@ static void mmPeerClusterApplyMap(mmPeerCluster *pc, const char *buf, size_t buf
         if (old >= 0 && !strcmp(pc->nodes[old].host, nodes[i].host) && pc->nodes[old].port == nodes[i].port)
             nodes[i].runtime = pc->nodes[old].runtime;
     }
+    if (standalone && pc->standalone_map && pc->nodes_count == 1 && count == 1 &&
+        (strcmp(pc->nodes[0].host, nodes[0].host) || pc->nodes[0].port != nodes[0].port))
+        mmPeerClusterStandaloneReplaced(pc, &pc->nodes[0], &nodes[0]);
     mmPeerClusterFreeNodes(pc->nodes, pc->nodes_count);
     zfree(pc->owner);
     pc->nodes = nodes;
@@ -18696,7 +18780,16 @@ static void mmPeerClusterApplyMap(mmPeerCluster *pc, const char *buf, size_t buf
     pc->owner = owner;
     pc->map_time = server.unixtime;
     pc->refresh = 0;
-    if (pc->source >= count) pc->source = -1;
+    pc->standalone_map = standalone;
+    if (!standalone) {
+        mmPeerClusterFreeNodes(pc->alts, pc->alts_count);
+        pc->alts = NULL;
+        pc->alts_count = 0;
+    }
+    if (standalone)
+        pc->source = 0;
+    else if (pc->source >= count)
+        pc->source = -1;
     if (pc->error) serverLog(LL_NOTICE, "Peer cluster %s:%d: slot map read again.", pc->seed_host, pc->seed_port);
     sdsfree(pc->error);
     pc->error = NULL;
@@ -18712,32 +18805,124 @@ static void mmPeerClusterApplyMap(mmPeerCluster *pc, const char *buf, size_t buf
     mmClusterSyncTargets();
 }
 
-/* The reply of a standalone seed to MULTIMASTER MYID: its map is one node, at the address of the read, that owns all
- * slots, with the origin ID as node ID. An error (an older version, or the node is not a standalone multi-master
- * primary with multi-master-peers) fails the read. */
-static void mmPeerClusterStandaloneReply(mmPeerCluster *pc, const char *buf, long long len) {
-    mmResp r = {buf, buf + len};
+#define MM_CLUSTER_MAX_ALTS 16
+
+/* A node of a standalone peer cluster answered MULTIMASTER MYID with -MMREPLICA <origin>: it is a replica, so
+ * multi-master is not active on it. It has no links and no queued frames, and it sends no frame until it is a primary
+ * again, then with new clocks. Remove the progress of its origin if no link of the origin is connected to this node and
+ * the origin is not the peer of a link of this node: the GC by progress then does not wait for it. */
+static void mmClusterInactiveOrigin(const char *id, size_t len) {
+    if (len < CONFIG_RUN_ID_SIZE || !mmClusterActive() || server.mm_origin_progress == NULL) return;
+    sds origin = sdsnewlen(id, CONFIG_RUN_ID_SIZE);
+    mmOriginProgress *p = mmOriginProgressLookup(origin, 0);
+    if (p && strcasecmp(origin, server.mm_origin_id) && !mmClusterIsPeerOrigin(origin) && mmPeerLinkOf(origin) == NULL)
+        mmClusterDropOrigin(origin, p, "its node is a replica now (MULTIMASTER MYID)");
+    sdsfree(origin);
+}
+
+/* Read a ROLE reply. A primary: *primary is 1 and the online replicas go to alts (at most MM_CLUSTER_MAX_ALTS, not the
+ * address of the read). A replica: its primary goes to host and port. Return C_ERR for another reply (an error). */
+static int mmPeerClusterReadRole(mmPeerCluster *pc, sds role, int *primary, sds *host, int *port, mmPeerNode **alts, int *alts_count) {
+    mmResp r = {role, role + sdslen(role)};
+    char type;
+    long long num, items, port_ll;
+    const char *str, *name;
+    size_t len, name_len;
+    *primary = 0;
+    *host = NULL;
+    *alts = NULL;
+    *alts_count = 0;
+    if (mmRespRead(&r, &type, &items, &str, &len) != C_OK || type != '*' || items < 3 ||
+        mmRespRead(&r, &type, &num, &name, &name_len) != C_OK || type != '$')
+        return C_ERR;
+    if (name_len == 5 && !strncmp(name, "slave", 5)) {
+        if (mmRespRead(&r, &type, &num, &str, &len) != C_OK || type != '$' || str == NULL || len == 0 ||
+            mmRespRead(&r, &type, &port_ll, &name, &name_len) != C_OK || type != ':' || port_ll <= 0 || port_ll > 65535)
+            return C_ERR;
+        *host = sdsnewlen(str, len);
+        *port = (int)port_ll;
+        return C_OK;
+    }
+    if (name_len != 6 || strncmp(name, "master", 6) || mmRespRead(&r, &type, &num, &str, &len) != C_OK || type != ':' ||
+        mmRespRead(&r, &type, &items, &str, &len) != C_OK || type != '*')
+        return C_ERR;
+    *primary = 1;
+    for (long long i = 0; i < items; i++) {
+        long long fields;
+        const char *h, *ps;
+        size_t hl, pl;
+        if (mmRespRead(&r, &type, &fields, &str, &len) != C_OK || type != '*' || fields < 2 ||
+            mmRespRead(&r, &type, &num, &h, &hl) != C_OK || type != '$' || mmRespRead(&r, &type, &num, &ps, &pl) != C_OK)
+            break;
+        int ok = type == '$' && h != NULL && hl > 0 && ps != NULL && string2ll(ps, pl, &port_ll) && port_ll > 0 && port_ll <= 65535;
+        for (long long k = 2; k < fields; k++)
+            if (mmRespSkip(&r) != C_OK) ok = 0;
+        if (!ok) break;
+        if (*alts_count >= MM_CLUSTER_MAX_ALTS || (port_ll == pc->conn_port && hl == sdslen(pc->conn_host) && !strncmp(h, pc->conn_host, hl)))
+            continue;
+        *alts = zrealloc(*alts, sizeof(mmPeerNode) * (*alts_count + 1));
+        mmPeerNode *a = &(*alts)[(*alts_count)++];
+        memset(a, 0, sizeof(*a));
+        a->host = sdsnewlen(h, hl);
+        a->port = (int)port_ll;
+    }
+    return C_OK;
+}
+
+/* The replies of a standalone seed to MULTIMASTER MYID and ROLE (C13):
+ * - an origin ID from a primary: the map is one node, at the address of the read, that owns all slots, with the origin
+ *   ID as node ID; the replicas of ROLE are the next sources of a read if this node fails (a failover)
+ * - a replica: the read fails, and the next read goes to the primary that it names (a failover moved the primary); with
+ *   -MMREPLICA <origin> its origin has no frames in flight (mmClusterInactiveOrigin())
+ * - else (an older version, or the node is not a standalone multi-master primary with multi-master-peers) the read fails.
+ * A probe of a replica (mmPeerClusterStartProbe()) only checks -MMREPLICA, and changes nothing else. */
+static void mmPeerClusterStandaloneReply(mmPeerCluster *pc, sds role) {
+    mmResp r = {pc->mmid_reply, pc->mmid_reply + sdslen(pc->mmid_reply)};
     char type = 0;
     long long num;
     const char *id = NULL;
     size_t id_len = 0;
     int ok = mmRespRead(&r, &type, &num, &id, &id_len) == C_OK;
+    if (ok && type == '-' && id_len >= 10 + CONFIG_RUN_ID_SIZE && !strncmp(id, "MMREPLICA ", 10)) mmClusterInactiveOrigin(id + 10, id_len - 10);
+    if (pc->probe >= 0) {
+        mmPeerClusterCloseConn(pc);
+        return;
+    }
+    int primary = 0, alts_count = 0, port = 0;
+    sds host = NULL;
+    mmPeerNode *alts = NULL;
+    int role_ok = mmPeerClusterReadRole(pc, role, &primary, &host, &port, &alts, &alts_count) == C_OK;
     sds line = NULL;
-    if (ok && type == '-')
+    if (host) {
+        line = sdscatfmt(sdsempty(), "the node is a replica of %s:%i", host, port);
+        sdsfree(pc->follow_host);
+        pc->follow_host = host;
+        pc->follow_port = port;
+        pc->refresh = 1;
+    } else if (ok && type == '-') {
         line = sdscatlen(sdsnew("MULTIMASTER MYID: "), id, id_len);
-    else if (!ok || type != '$' || id_len != CLUSTER_NAMELEN)
+    } else if (!ok || type != '$' || id_len != CLUSTER_NAMELEN) {
         line = sdsnew("the standalone node gave no origin ID");
+    }
     if (line) {
+        mmPeerClusterFreeNodes(alts, alts_count);
         mmPeerClusterFail(pc, line);
         sdsfree(line);
         return;
+    }
+    if (role_ok && primary) {
+        mmPeerClusterFreeNodes(pc->alts, pc->alts_count);
+        pc->alts = alts;
+        pc->alts_count = alts_count;
+    } else {
+        mmPeerClusterFreeNodes(alts, alts_count);
     }
     sds map = sdscatfmt(sdsempty(), "*1\r\n*3\r\n:0\r\n:%i\r\n*3\r\n$%u\r\n%s\r\n:%i\r\n$%u\r\n", CLUSTER_SLOTS - 1,
                         (unsigned int)sdslen(pc->conn_host), pc->conn_host, pc->conn_port, (unsigned int)id_len);
     map = sdscatlen(map, id, id_len);
     map = sdscatlen(map, "\r\n", 2);
     mmPeerClusterCloseConn(pc);
-    mmPeerClusterApplyMap(pc, map, sdslen(map));
+    mmPeerClusterApplyMap(pc, map, sdslen(map), 1);
     sdsfree(map);
 }
 
@@ -18779,13 +18964,21 @@ static void mmPeerClusterReadHandler(connection *conn) {
             sdsrange(pc->rbuf, len, -1);
             continue;
         }
-        if (pc->mmid_sent) {
-            mmPeerClusterStandaloneReply(pc, pc->rbuf, len);
+        if (pc->mmid_sent == 1) {
+            pc->mmid_reply = sdsnewlen(pc->rbuf, len);
+            pc->mmid_sent = 2;
+            sdsrange(pc->rbuf, len, -1);
+            continue;
+        }
+        if (pc->mmid_sent == 2) {
+            sds role = sdsnewlen(pc->rbuf, len);
+            mmPeerClusterStandaloneReply(pc, role);
+            sdsfree(role);
             return;
         }
         if (pc->rbuf[0] == '-' && pc->standalone && !pc->auth_sent) {
             sdsrange(pc->rbuf, len, -1);
-            static const char req[] = "*2\r\n$11\r\nMULTIMASTER\r\n$4\r\nMYID\r\n";
+            static const char req[] = "*2\r\n$11\r\nMULTIMASTER\r\n$4\r\nMYID\r\n*1\r\n$4\r\nROLE\r\n";
             if (connWrite(conn, req, sizeof(req) - 1) != (ssize_t)(sizeof(req) - 1)) {
                 mmPeerClusterFail(pc, "cannot send MULTIMASTER MYID");
                 return;
@@ -18805,9 +18998,13 @@ static void mmPeerClusterReadHandler(connection *conn) {
             sdsrange(pc->rbuf, len, -1);
             continue;
         }
+        if (pc->probe >= 0) {
+            mmPeerClusterCloseConn(pc);
+            return;
+        }
         sds reply = sdsnewlen(pc->rbuf, len);
         mmPeerClusterCloseConn(pc);
-        mmPeerClusterApplyMap(pc, reply, sdslen(reply));
+        mmPeerClusterApplyMap(pc, reply, sdslen(reply), 0);
         sdsfree(reply);
         return;
     }
@@ -18843,13 +19040,7 @@ static void mmPeerClusterConnected(connection *conn) {
     connSetReadHandler(conn, mmPeerClusterReadHandler);
 }
 
-static void mmPeerClusterStartRefresh(mmPeerCluster *pc) {
-    const char *host = pc->seed_host;
-    int port = pc->seed_port;
-    if (pc->source >= 0 && pc->source < pc->nodes_count) {
-        host = pc->nodes[pc->source].host;
-        port = pc->nodes[pc->source].port;
-    }
+static void mmPeerClusterConnect(mmPeerCluster *pc, const char *host, int port) {
     pc->last_attempt = server.unixtime;
     sdsfree(pc->conn_host);
     pc->conn_host = sdsnew(host);
@@ -18864,6 +19055,73 @@ static void mmPeerClusterStartRefresh(mmPeerCluster *pc) {
     connSetPrivateData(conn, pc);
     if (connConnect(conn, host, port, server.bind_source_addr, server.repl_mptcp, mmPeerClusterConnected) == C_ERR)
         mmPeerClusterFail(pc, connGetLastError(conn));
+}
+
+/* Read the map. A replica of the standalone node of the map named its primary (follow): read it first. */
+static void mmPeerClusterStartRefresh(mmPeerCluster *pc) {
+    const char *host;
+    int port;
+    mmPeerClusterSourceAddr(pc, &host, &port);
+    sds follow = pc->follow_host;
+    pc->follow_host = NULL;
+    if (follow) {
+        host = follow;
+        port = pc->follow_port;
+    }
+    mmPeerClusterConnect(pc, host, port);
+    sdsfree(follow);
+}
+
+/* Probe a replica of the standalone node of the map (round robin), only for -MMREPLICA <origin> (mmClusterInactiveOrigin()):
+ * an old primary that is a replica now. */
+static void mmPeerClusterStartProbe(mmPeerCluster *pc) {
+    int idx = pc->probe_next++ % pc->alts_count;
+    pc->probe_time = server.unixtime;
+    pc->probe = idx;
+    mmPeerClusterConnect(pc, pc->alts[idx].host, pc->alts[idx].port);
+}
+
+/* Return 1 if this node has the progress of an origin that is not the peer of a link of this node. */
+static int mmClusterHasUnlinkedOrigins(void) {
+    if (server.mm_origin_progress == NULL) return 0;
+    int found = 0;
+    dictIterator *di = dictGetIterator(server.mm_origin_progress);
+    dictEntry *de;
+    while (!found && (de = dictNext(di)) != NULL)
+        found = strcasecmp(dictGetKey(de), server.mm_origin_id) && !mmClusterIsPeerOrigin(dictGetKey(de));
+    dictReleaseIterator(di);
+    return found;
+}
+
+/* The standalone node of a peer cluster is now another node: a failover (the map read followed the replicas of the old
+ * node, or the primary that the old node names). The frames that wait on the link to the old node go to the new node as
+ * moved frames (a frame that the old node applied applies again with LWW), and the link to the old node goes. The new
+ * node merges from this node (pc->repair): the old node can have applied frames of this node that the new node did not
+ * get, and its data is replaced when it is a replica. The progress of the old origin stays until the old node answers
+ * as a replica (mmClusterInactiveOrigin()), else until mvcc-tombstone-max-age. */
+static void mmPeerClusterStandaloneReplaced(mmPeerCluster *pc, mmPeerNode *old, mmPeerNode *now) {
+    listNode *rln = old->runtime ? listSearchKey(server.upstream_runtime, old->runtime) : findUpstreamRuntimeNode(old->host, old->port);
+    valkeyUpstreamRuntime *runtime = rln ? listNodeValue(rln) : NULL;
+    unsigned long frames = 0;
+    if (runtime && runtime->replay_pending_frames) {
+        listIter li;
+        listNode *ln;
+        listRewind(runtime->replay_pending_frames, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            rreplayPendingFrame *entry = listNodeValue(ln);
+            mmPeerClusterParkFrame(pc, sdsdup(entry->frame), entry->replay_id);
+            frames++;
+        }
+    }
+    serverLog(LL_WARNING,
+              "Peer cluster %s:%d: the standalone node %s:%d (origin %s) is replaced by %s:%d (origin %s), a failover. "
+              "%lu queued frames go to the new node, and the new node merges from this node.",
+              pc->seed_host, pc->seed_port, old->host, old->port, old->id, now->host, now->port, now->id, frames);
+    if (rln) {
+        listDelNode(server.upstream_runtime, rln);
+        freeUpstreamRuntimeEntry(runtime);
+    }
+    pc->repair = 1;
 }
 
 /* Remove the links to the nodes of a peer cluster, and their queues. */
@@ -18911,6 +19169,7 @@ static void mmClusterSyncPeerList(void) {
             pc->seed_port = port;
             pc->rbuf = sdsempty();
             pc->source = -1;
+            pc->probe = -1;
             pc->refresh = 1;
             pc->moved = listCreate();
             pc->moved->free = freeRReplayPendingFrame;
@@ -19686,6 +19945,7 @@ static void mmClusterCron(void) {
     listIter li;
     listNode *ln;
     if (!mmClusterActive() && mm_merge) mmMergeSessionFail("multi-master is not active on this node now");
+    int unlinked = -1;
     listRewind(server.mm_peer_clusters, &li);
     while ((ln = listNext(&li)) != NULL) {
         mmPeerCluster *pc = listNodeValue(ln);
@@ -19697,7 +19957,22 @@ static void mmClusterCron(void) {
         }
         if (pc->conn && server.unixtime - pc->conn_time > MM_CLUSTER_MAP_TIMEOUT) mmPeerClusterFail(pc, "timeout");
         if (pc->conn || server.unixtime - pc->last_attempt < 1 || server.debug_mm_map_pause) continue;
-        if (pc->owner == NULL || pc->refresh || server.unixtime - pc->map_time >= server.mm_cluster_map_interval) mmPeerClusterStartRefresh(pc);
+        if (pc->owner == NULL || pc->refresh) {
+            mmPeerClusterStartRefresh(pc);
+            continue;
+        }
+        int due = server.unixtime - pc->map_time >= server.mm_cluster_map_interval ||
+                  (pc->standalone_map && pc->nodes_count == 1 && pc->nodes[0].runtime && !upstreamRuntimeLinkIsUp(pc->nodes[0].runtime));
+        int probe = pc->standalone_map && pc->alts_count > 0 && server.unixtime - pc->probe_time >= server.mm_cluster_map_interval &&
+                    (!due || pc->probe_turn);
+        if (probe && unlinked < 0) unlinked = mmClusterHasUnlinkedOrigins();
+        if (probe && unlinked) {
+            pc->probe_turn = 0;
+            mmPeerClusterStartProbe(pc);
+        } else if (due) {
+            pc->probe_turn = 1;
+            mmPeerClusterStartRefresh(pc);
+        }
     }
     if (!mmClusterActive()) {
         if (listLength(server.upstream_runtime)) clearUpstreamRuntimeEntries();
@@ -19777,10 +20052,13 @@ sds replicationMMClusterInfo(sds info) {
         listNode *rn;
         listRewind(server.upstream_runtime, &ri);
         while ((rn = listNext(&ri)) != NULL) links += ((valkeyUpstreamRuntime *)listNodeValue(rn))->mm_cluster == pc;
-        info = sdscatprintf(info, "mm_cluster_peer%lu:seed=%s:%d,state=%s,primaries=%d,slots=%d,links=%lu,waiting_frames=%lu,waiting_min=%llu,map_age=%lld\r\n",
+        info = sdscatprintf(info, "mm_cluster_peer%lu:seed=%s:%d,state=%s,primaries=%d,slots=%d,links=%lu,waiting_frames=%lu,waiting_min=%llu,map_age=%lld",
                             id++, pc->seed_host, pc->seed_port, pc->owner == NULL ? "unknown" : (pc->error ? "stale" : "ok"),
                             pc->nodes_count, slots, links, listLength(pc->moved), mmClusterWaitingMin(pc),
                             pc->owner ? (long long)(server.unixtime - pc->map_time) : -1LL);
+        if (pc->standalone_map && pc->nodes_count == 1)
+            info = sdscatprintf(info, ",node=%s:%d,replicas=%d", pc->nodes[0].host, pc->nodes[0].port, pc->alts_count);
+        info = sdscat(info, "\r\n");
     }
     return info;
 }
@@ -28725,7 +29003,8 @@ void multimasterCommand(client *c) {
             "    (id, direct, clock, cover, age, digest, retiring) of this node, with the values of INFO multimaster.",
             "MYID",
             "    Return the origin ID of a standalone multi-master primary with multi-master-peers. A node of a peer",
-            "    cluster reads it as the slot map of this node: one node that owns all slots.",
+            "    cluster reads it as the slot map of this node: one node that owns all slots. A replica of such a node",
+            "    replies -MMREPLICA <origin-id>.",
             NULL};
         addReplyHelp(c, help);
         return;
@@ -28735,6 +29014,11 @@ void multimasterCommand(client *c) {
         return;
     }
     if (c->argc == 2 && !strcasecmp(objectGetVal(c->argv[1]), "myid")) {
+        if (mmStandalonePeers() && server.active_replica && !server.multi_master && server.primary_host) {
+            addReplyErrorFormat(c, "-MMREPLICA %s this node is a replica of %s:%d, multi-master is not active on it",
+                                server.mm_origin_id, server.primary_host, server.primary_port);
+            return;
+        }
         if (!mmStandalonePeers() || !server.active_replica || !server.multi_master) {
             addReplyError(c, "MULTIMASTER MYID is valid only on a standalone multi-master primary with multi-master-peers");
             return;

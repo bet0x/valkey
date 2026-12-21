@@ -1196,8 +1196,22 @@ Rules and limits:
    mesh of standalone nodes with a cluster, each standalone node lists the other standalone nodes and one node of each
    cluster in `multi-master-peers`, and each cluster lists each standalone node.
 6. A replica of the standalone node (`REPLICAOF <host> <port>`) is a plain replica, so Sentinel can manage the
-   failover. After a failover, change `multi-master-peers` on the cluster nodes to the new address, or use a stable
-   address (a virtual IP or a DNS name).
+   failover. Give the replica the same `multi-master-peers` as its primary. The cluster nodes follow a failover with no
+   config change: each map read of the standalone node also reads `ROLE`, so a cluster node knows the replicas
+   (`mm_cluster_peer0:...,node=<host>:<port>,replicas=<n>`). When the node does not answer, the next read goes to a
+   replica; a replica answers `MULTIMASTER MYID` with `-MMREPLICA <origin-id>` and names its primary, and the read goes
+   there. A replica refuses the frames of the cluster with `-MMMOVED`, so an old primary that is now a replica is never
+   used as a peer. At the switch the frames that wait for the old node go to the new primary, and the new primary
+   merges from each cluster primary (also the promotion repair: a merge from each primary, and each primary merges from
+   it). The progress of the old origin goes when the old node answers as a replica (a cluster node probes the
+   replicas of the new primary), else after `mvcc-tombstone-max-age`.
+   Limits: a write of the old primary that reached neither its replica nor the cluster before a crash is lost, as in a
+   plain Valkey failover (a write that reached the cluster comes back with the merges). If the old primary comes back
+   as a primary (before Sentinel makes it a replica), the cluster stays with the new primary, but the old primary can
+   send its writes of that time to the cluster; the new primary does not get them until a merge (the convergence check
+   shows `diverged`). A cluster node that restarts reads the configured address first, and follows from there; if that
+   node is down and not a replica, set `multi-master-peers` to an address of the new primary, or use a stable address
+   (a virtual IP or a DNS name).
 7. Migration to the cluster: link the standalone node and the cluster, wait for `mm_status:ok` and `digest=match` on
    the links, move the clients to the cluster, then set `multi-master-peers ""` on the cluster nodes and on the
    standalone node.
