@@ -133,6 +133,8 @@ rreplay-pending-max-entries 50000
 multi-master-flow-control yes
 # Hold the client writes also while a peer did not apply a write for this time in ms (0: no time limit, see note 21).
 multi-master-flow-max-lag 500
+# Time in ms that a node keeps its primary after the restart notice of a clean SHUTDOWN of it (0: no wait, see note 30).
+multi-master-primary-restart-wait 5000
 # Age in seconds after which the clock of a deleted key is removed. Set it higher than the longest link outage.
 # A node without peers removes old clocks only by this age.
 mvcc-tombstone-max-age 86400
@@ -947,6 +949,23 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
     RDB only, `SHUTDOWN NOSAVE` (a restart repair, `mm_restart_repair`: each upstream merges from the node), when the
     peer has more of the old stream than the loaded data (an older RDB), and for the replicas of the node after a merge
     with changes (a new replication ID).
+30. A clean restart of a primary keeps its replicas on it. A node that stops with a clean `SHUTDOWN` (also SIGTERM,
+    `docker stop`) and saved the state for a restart (the RDB of the shutdown, or with `appendonly yes` the mark of a
+    clean shutdown in the AOF, note 8) sends `+MMRESTART` on each forward link of a peer to it (capa `mm-restart`; an
+    older node does not ask for it and ignores it), just before it exits. A node whose primary sent the notice keeps that
+    primary for `multi-master-primary-restart-wait` ms (default 5000): a refused connection or a handshake error does
+    not make the next upstream the primary, and the node tries the primary again each second. A `-LOADING` reply (the
+    primary loads its data) starts the time again. When the primary is back, its replicas continue with a `PSYNC`
+    (no full sync, no merge). When the time ends without the primary, the next upstream becomes the primary, as before
+    (a full sync with merge). A primary that stops without a notice (crash, `kill -9`, network error) is replaced at
+    once: after such a restart the node repairs from its peers with a new replication ID, so a `PSYNC` to it is not
+    possible and a wait only delays the full sync. The restarted node itself still does a full sync with merge from its
+    own primary (note 29). While the replica waits, its client writes and the writes of the other nodes go on (the
+    links to the stopped node are down and hold nothing). While a `SHUTDOWN` waits for the replicas
+    (`shutdown-timeout`), the node pauses the writes and the frames of its links; it sends load notices to its direct
+    peers (as during a load), so their links to it do not hold the writes of the mesh. `INFO multimaster`:
+    `mm_primary_restart_notices` (notices received), `mm_primary_restart_waits` (restarts of the primary for which the
+    node waited), `mm_primary_restart_timeouts` (waits that ended without the primary). Not in cluster mode.
 
 ## 10) Multi-master between clusters (cluster mode)
 

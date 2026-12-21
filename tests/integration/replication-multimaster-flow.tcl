@@ -2191,3 +2191,56 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 }
 }
 }
+
+# B waits in SHUTDOWN for its replica C, which sleeps: B pauses the writes and does not apply the frames of its links.
+# B tells its direct peers that it does not read its links (load notices) and asks for no hold, so the links of A to B
+# do not hold the writes of A, as for a peer that loads its data.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    set A [srv -2 client]
+    set B [srv -1 client]
+    set C [srv 0 client]
+    foreach n [list $A $B $C] { $n select 9 }
+    $A replicaof add [srv -1 host] [srv -1 port]
+    $B replicaof add [srv -2 host] [srv -2 port]
+    $C replicaof add [srv -1 host] [srv -1 port]
+    wait_for_condition 300 100 {
+        [status $A master_link_status] eq {up} && [status $B master_link_status] eq {up} && [status $C master_link_status] eq {up} &&
+        [mmf_info $A active_upstream_runtime_links] == 1 && [mmf_info $B active_upstream_runtime_links] == 1 && [mmf_info $C active_upstream_runtime_links] == 1
+    } else {
+        fail "the links did not connect"
+    }
+    $A incr s:ready
+    $C incr s:ready
+    wait_for_condition 200 50 {[$B get s:ready] == 2 && [$C get s:ready] == 2 && [$A get s:ready] == 2} else { fail "the writes did not apply" }
+
+    test {MM flow: a peer that waits in SHUTDOWN for a replica does not hold the writes of its peers} {
+        set holds [mmf_count $A mm_flow_holds]
+        set pid [srv -1 pid]
+        set sleeper [mmf_sleep 0 3]
+        $B set s:last 1
+        set sd [valkey_deferring_client -1]
+        $sd shutdown
+        wait_for_log_messages -1 {"*Waiting for replicas before shutting down*"} 0 100 20
+        set max 0
+        set t0 [clock milliseconds]
+        while {[clock milliseconds] - $t0 < 2500} {
+            set t [clock milliseconds]
+            $A incr s:w
+            set d [expr {[clock milliseconds] - $t}]
+            if {$d > $max} { set max $d }
+            after 5
+        }
+        assert_equal 1 [is_alive $pid]
+        assert_lessthan $max 300
+        assert_equal $holds [mmf_count $A mm_flow_holds]
+        $sleeper read
+        $sleeper close
+        wait_for_condition 100 100 {![is_alive $pid]} else { fail "B did not stop" }
+        catch {$sd close}
+        restart_server -1 true false
+    }
+}
+}
+}

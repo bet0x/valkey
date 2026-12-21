@@ -5543,6 +5543,7 @@ int finishShutdown(void) {
     bool force = (server.shutdown_flags & SHUTDOWN_FORCE) != 0;
     bool safe = (server.shutdown_flags & SHUTDOWN_SAFE) != 0;
     bool failover = (server.shutdown_flags & SHUTDOWN_FAILOVER) != 0;
+    int rdb_saved = 0;
 
     /* Log a warning for each replica that is lagging. */
     listIter replicas_iter;
@@ -5663,6 +5664,8 @@ int finishShutdown(void) {
                     serverCommunicateSystemd("STATUS=Error trying to save the DB, can't exit.\n");
                 goto error;
             }
+        } else {
+            rdb_saved = 1;
         }
     }
 
@@ -5695,6 +5698,8 @@ int finishShutdown(void) {
             server.aof_last_incr_fsync_offset = server.aof_last_incr_size;
         flushAppendOnlyFile(1);
     }
+
+    replicationMMShutdownNotice(rdb_saved);
 
     /* Best effort flush of replica output buffers, so that we hopefully
      * send them pending writes. */
@@ -7115,6 +7120,9 @@ static sds genMultiMasterInfoString(sds info) {
             "mm_merge_served_commands:%llu\r\n", server.mm_merge_served_cmds,
             "mm_merge_held_commands:%llu\r\n", server.mm_merge_held_cmds,
             "mm_kept_replica_psyncs:%llu\r\n", server.mm_kept_replica_psyncs,
+            "mm_primary_restart_notices:%llu\r\n", server.mm_primary_restart_notices,
+            "mm_primary_restart_waits:%llu\r\n", server.mm_primary_restart_waits,
+            "mm_primary_restart_timeouts:%llu\r\n", server.mm_primary_restart_timeouts,
             "mvcc_rdb_clock_max_entries:%lld\r\n", server.mvcc_rdb_clock_max_entries,
             "mvcc_rdb_clock_entries_dropped_last_save:%llu\r\n", server.mvcc_rdb_clock_entries_dropped_last_save,
             "rreplay_dedupe_entries:%lu\r\n", server.rreplay_seen ? dictSize(server.rreplay_seen) : 0,

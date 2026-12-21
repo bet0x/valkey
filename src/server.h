@@ -490,6 +490,7 @@ typedef enum {
 #define REPLICA_CAPA_MM_REF (1 << 11)        /* A multi-master replica: it takes a reference frame (MMREF) on the forward link of its primary. */
 #define REPLICA_CAPA_MM_REF_VIA (1 << 12)    /* A multi-master peer link: it reads +MMREFVIA and sends reference frames that name a via node. */
 #define REPLICA_CAPA_MM_GETACK (1 << 13)     /* A multi-master peer link: it reads +MMGETACK and sends REPLCONF ACK to its primary. */
+#define REPLICA_CAPA_MM_RESTART (1 << 14)    /* A multi-master peer link: it reads +MMRESTART, the restart notice of a clean shutdown. */
 
 /* Replica capability strings */
 #define REPLICA_CAPA_SKIP_RDB_CHECKSUM_STR "skip-rdb-checksum" /* Supports skipping RDB checksum for sync requests. */
@@ -503,6 +504,7 @@ typedef enum {
 #define REPLICA_CAPA_MM_REF_STR "mm-ref"
 #define REPLICA_CAPA_MM_REF_VIA_STR "mm-ref-via"
 #define REPLICA_CAPA_MM_GETACK_STR "mm-getack"
+#define REPLICA_CAPA_MM_RESTART_STR "mm-restart"
 
 /* Replica requirements */
 #define REPLICA_REQ_NONE 0
@@ -1916,6 +1918,8 @@ typedef struct valkeyUpstreamRuntime {
     int mm_cover_unsupported;                    /* 1 if this upstream replied with an error to REPLCONF mm-cover. Reset on each new link. */
     int mm_wallclock_unsupported;                /* 1 if this upstream replied with an error to REPLCONF mm-wallclock. Reset on each new link. */
     int mm_publish_unsupported;                  /* 1 if this upstream replied with an error to MMPUBLISH. Reset on each new link. */
+    long long mm_restart_until;                  /* Monotonic time (ms) to which this upstream stays the primary after its restart notice (+MMRESTART), 0: none. */
+    int mm_restart_waited;                       /* 1 if a failed connection to this upstream as the primary waited for its restart. */
     long long mm_wall_offset[MM_WALL_SAMPLES];   /* Wall clock of this upstream minus the wall clock of this node, in us, of each sample. */
     long long mm_wall_rtt[MM_WALL_SAMPLES];      /* Round trip time of each sample, in us. */
     time_t mm_wall_time[MM_WALL_SAMPLES];        /* Time of each sample, 0 if the slot is empty. */
@@ -2650,6 +2654,7 @@ struct valkeyServer {
     int mm_merge_serving;                                        /* A client command runs during a merge: 1 reads and writes, 2 reads only (replicationMMMergeAdmit()). */
     int mm_flow_control;                                         /* multi-master-flow-control: hold client writes while a link to a peer lags. */
     int mm_merge_step_delay;                                     /* Microseconds of sleep for each 1024 steps of a full sync merge (hidden, test only). */
+    int mm_primary_restart_wait;                                 /* multi-master-primary-restart-wait: ms that a node keeps its primary after its restart notice, 0: none. */
     int mm_flow_max_lag;                                         /* multi-master-flow-max-lag: apply lag (ms) of a link to a peer that holds client writes, 0: none. */
     int mm_apply_delay;                                          /* Microseconds of sleep before each RREPLAY frame (hidden, test only). */
     long long mm_flow_hold_until;                                /* Monotonic time (ms) to which this node holds the writes of its clients. */
@@ -2715,6 +2720,9 @@ struct valkeyServer {
     unsigned long long mm_merge_held_cmds;                       /* Client commands that waited for the end of a merge (a key of the merge, or a command that can use any key). */
     unsigned long long mm_kept_replica_psyncs;                   /* PSYNCs accepted with the ID that a replica followed when a merge changed the
                                                                     ID of this node (the primary of this node, not disconnected by the merge). */
+    unsigned long long mm_primary_restart_notices;               /* Restart notices (+MMRESTART) received from upstreams. */
+    unsigned long long mm_primary_restart_waits;                 /* Restarts of the primary for which this node kept the primary and waited. */
+    unsigned long long mm_primary_restart_timeouts;              /* Waits that ended without the primary: the next upstream became the primary. */
     int mm_loaded_shutdown_save;                                 /* 1 if the RDB loaded at startup was the last save before a shutdown of this node. */
     int mm_restart_repair;                                       /* Repair after a restart that can have lost queued frames: 0 none, 1 merge from each upstream, 2 the upstreams merge from this node. */
     uint64_t mvcc_gc_progress_clock;                             /* Last clock up to which each node of the mesh applied all frames. 0 if not known. */
@@ -3986,6 +3994,8 @@ void replicationMMAofLoadStart(void);
 void replicationMMAofCommandLoaded(client *c);
 void replicationMMAofShutdownMark(void);
 void replicationMMAofShutdownCancel(void);
+void replicationMMShutdownNotice(int rdb_saved);
+void replicationMMPrimaryLinkUp(void);
 void replicationMMAofShutdownLoad(rdbSaveInfo *rsi, int aof_ret);
 void replicationMMAofMarkConsume(void);
 void replicationMMCoverLoad(const rdbSaveInfo *rsi, int from_primary, int replace);

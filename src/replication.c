@@ -1401,9 +1401,9 @@ static void queueUpstreamForwardHandshake(client *c, int ask_origin) {
     }
 
     {
-        const char *capa_argv[] = {"REPLCONF", "capa", REPLICA_CAPA_RREPLAY_PEER_STR, "capa", REPLICA_CAPA_MM_HOLD_ID_STR, "capa", REPLICA_CAPA_MM_HOLD_STALL_STR, "capa", REPLICA_CAPA_MM_REF_VIA_STR, "capa", REPLICA_CAPA_MM_GETACK_STR};
-        size_t capa_lens[] = {8, 4, strlen(REPLICA_CAPA_RREPLAY_PEER_STR), 4, strlen(REPLICA_CAPA_MM_HOLD_ID_STR), 4, strlen(REPLICA_CAPA_MM_HOLD_STALL_STR), 4, strlen(REPLICA_CAPA_MM_REF_VIA_STR), 4, strlen(REPLICA_CAPA_MM_GETACK_STR)};
-        queueUpstreamForwardCommand(c, 11, capa_argv, capa_lens);
+        const char *capa_argv[] = {"REPLCONF", "capa", REPLICA_CAPA_RREPLAY_PEER_STR, "capa", REPLICA_CAPA_MM_HOLD_ID_STR, "capa", REPLICA_CAPA_MM_HOLD_STALL_STR, "capa", REPLICA_CAPA_MM_REF_VIA_STR, "capa", REPLICA_CAPA_MM_GETACK_STR, "capa", REPLICA_CAPA_MM_RESTART_STR};
+        size_t capa_lens[] = {8, 4, strlen(REPLICA_CAPA_RREPLAY_PEER_STR), 4, strlen(REPLICA_CAPA_MM_HOLD_ID_STR), 4, strlen(REPLICA_CAPA_MM_HOLD_STALL_STR), 4, strlen(REPLICA_CAPA_MM_REF_VIA_STR), 4, strlen(REPLICA_CAPA_MM_GETACK_STR), 4, strlen(REPLICA_CAPA_MM_RESTART_STR)};
+        queueUpstreamForwardCommand(c, 13, capa_argv, capa_lens);
     }
     {
         const char *uuid_argv[] = {"REPLCONF", "uuid", server.mm_origin_id};
@@ -1654,6 +1654,7 @@ int replicationMMWallclockOf(valkeyUpstreamRuntime *runtime, long long *offset, 
 static void mmDigestUpstreamDiverged(valkeyUpstreamRuntime *runtime);
 static long long replicationMMAckOffset(long long reploff);
 static void mmGetackRequest(valkeyUpstreamRuntime *runtime, const char *buf, size_t len);
+static void mmPrimaryRestartNotice(valkeyUpstreamRuntime *runtime);
 
 static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
     if (runtime == NULL || runtime->replybuf == NULL) return C_OK;
@@ -1707,6 +1708,8 @@ static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
                 } else if (line_len == 10 + CONFIG_RUN_ID_SIZE && !strncmp(runtime->replybuf, "+MMREFVIA ", 10)) {
                     memcpy(runtime->mm_ref_via, runtime->replybuf + 10, CONFIG_RUN_ID_SIZE);
                     runtime->mm_ref_via[CONFIG_RUN_ID_SIZE] = '\0';
+                } else if (line_len == 10 && !strncmp(runtime->replybuf, "+MMRESTART", 10)) {
+                    mmPrimaryRestartNotice(runtime);
                 } else if (line_len > 9 && !strncmp(runtime->replybuf, "+MMLINKS ", 9)) {
                     sds value = sdsnewlen(runtime->replybuf + 9, line_len - 9);
                     mmLinkStateReply(runtime, value);
@@ -15234,7 +15237,8 @@ void replicationMMQueueHeldLinks(void) {
  * stalled (mmFlowPeersCheck()): all links to it stop to hold at once, and the requests of this node tell the peers
  * that it is stalled, so their links to it do not wait MM_FLOW_STALL_MS again. A peer that loads its data or merges a full sync tells its direct peers each
  * MM_FLOW_LOAD_SEND_MS (mmFlowLoadNotice()): their links to it do not hold the writes during the load, but the guard of
- * a link near the limit that closes it does (mmFlowGuard()). A peer that sends no notice, no ACK and no frame for
+ * a link near the limit that closes it does (mmFlowGuard()). A node that waits in SHUTDOWN for its replicas also sends
+ * load notices (replicationMMFlowCron()). A peer that sends no notice, no ACK and no frame for
  * MM_FLOW_STALL_MS, or whose link is down, is stopped and holds nothing. */
 #define MM_FLOW_CHECK_MS 10
 #define MM_FLOW_TTL_MS 200
@@ -16107,8 +16111,10 @@ static void mmFlowCheck(long long now, int refresh) {
 
 /* Check the links of this node (at most every MM_FLOW_CHECK_MS), and start or end the hold of the client writes. Called
  * before each sleep of the event loop and by a timer while a hold lasts, never during a load or a merge (they process
- * events with processEventsWhileBlocked()): so it also sends the end of a load notice (mmFlowLoadNotice()). A replica
- * also sends its ACK here. */
+ * events with processEventsWhileBlocked()): so it also sends the end of a load notice (mmFlowLoadNotice()). While a
+ * SHUTDOWN waits for the replicas (server.shutdown_mstime), the writes and the frames of the links of this node wait:
+ * the node sends load notices (with a release) and no hold requests, so the links of its peers to it do not hold the
+ * writes of the mesh; a cancelled shutdown sends the end of the load. A replica also sends its ACK here. */
 static void mmRefWake(void);
 
 void replicationMMFlowCron(void) {
@@ -16116,7 +16122,10 @@ void replicationMMFlowCron(void) {
     long long now = mmFlowNow();
     mmRefWake();
     mmRefViaDrop();
-    if (mm_flow_load_sent && !server.loading && server.mm_merging == 0) mmFlowLoadNotice(0);
+    if (server.shutdown_mstime && server.active_replica && server.multi_master)
+        mmFlowLoadNotice(1);
+    else if (mm_flow_load_sent && !server.loading && server.mm_merging == 0)
+        mmFlowLoadNotice(0);
     if (server.active_replica && server.multi_master) mmFlowReplicaAck(now);
     if (!server.active_replica || !server.multi_master || !server.mm_flow_control) {
         server.mm_flow_local = 0;
@@ -16126,7 +16135,7 @@ void replicationMMFlowCron(void) {
         mmFlowUpdateHolding(now);
         return;
     }
-    if (now - last_check >= MM_FLOW_CHECK_MS) {
+    if (now - last_check >= MM_FLOW_CHECK_MS && !server.shutdown_mstime) {
         last_check = now;
         mmFlowCheck(now, 1);
     }
@@ -20884,6 +20893,8 @@ void replconfCommand(client *c) {
                 c->repl_data->replica_capa |= REPLICA_CAPA_MM_REF_VIA;
             else if (!strcasecmp(objectGetVal(c->argv[j + 1]), REPLICA_CAPA_MM_GETACK_STR))
                 c->repl_data->replica_capa |= REPLICA_CAPA_MM_GETACK;
+            else if (!strcasecmp(objectGetVal(c->argv[j + 1]), REPLICA_CAPA_MM_RESTART_STR))
+                c->repl_data->replica_capa |= REPLICA_CAPA_MM_RESTART;
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "ack")) {
             /* REPLCONF ACK is used by replica to inform the primary the amount
              * of replication stream that it processed so far. It is an
@@ -24115,6 +24126,7 @@ void replicaAfterLoadPrimaryRDB(connection *conn, rdbSaveInfo *rsi, int disk_bas
         replicationCreatePrimaryClient(server.repl_transfer_s, rsi->repl_stream_db);
         server.repl_state = REPL_STATE_CONNECTED;
         server.repl_down_since = 0;
+        replicationMMPrimaryLinkUp();
         /* The ACK allows the primary to start the command stream, so install
          * the reader first even though this path does not currently yield. */
         replResetStreamReader();
@@ -25723,6 +25735,98 @@ int syncWithPrimaryHandleConnectingState(connection *conn) {
     return C_OK;
 }
 
+/* ---- Restart of the primary after a clean shutdown ----
+ * A multi-master node that stops with a clean SHUTDOWN (also SIGTERM), and saved the state that a restart needs to
+ * continue its replication history (the RDB of the shutdown, or the mark of a clean shutdown in the AOF), sends
+ * +MMRESTART on each forward link of a peer to it (capa mm-restart; an older node does not send the capa, and ignores
+ * an unknown status line). A node whose primary sent the notice keeps that primary for
+ * multi-master-primary-restart-wait ms: a failed connection or handshake to it does not make the next upstream the
+ * primary, and replicationCron() tries it again each second. A -LOADING reply to PING (the primary loads its data)
+ * starts the wait again. When the primary is back, the node continues with a PSYNC. When the wait ends without the
+ * primary, the next upstream becomes the primary, as without a notice. A crash sends no notice: the restart then does
+ * the restart repair with a new replication ID, so a PSYNC is not possible and the node switches at once. */
+
+/* Set by the handshake when the primary replied -LOADING to PING. */
+static int mm_primary_loading_reply = 0;
+
+/* +MMRESTART on the forward link to an upstream: the upstream stops with a clean shutdown and restarts with its
+ * replication ID. If it is (or becomes) the primary, a failed link to it waits up to multi-master-primary-restart-wait
+ * ms before the switch. */
+static void mmPrimaryRestartNotice(valkeyUpstreamRuntime *runtime) {
+    if (!server.active_replica || !server.multi_master || server.cluster_enabled) return;
+    server.mm_primary_restart_notices++;
+    if (server.mm_primary_restart_wait <= 0) return;
+    mm_primary_loading_reply = 0;
+    runtime->mm_restart_until = mmFlowNow() + server.mm_primary_restart_wait;
+    runtime->mm_restart_waited = 0;
+    serverLog(LL_NOTICE, "Multi-master upstream %s:%d stops for a restart. If it is the primary, this node waits up to %d ms for it before the next upstream becomes the primary.",
+              runtime->host ? runtime->host : "?", runtime->port, server.mm_primary_restart_wait);
+}
+
+/* Return 1 if the node keeps its primary after an error of the link or of the handshake to it: the primary sent a
+ * restart notice (+MMRESTART) and the wait did not end. A -LOADING reply of the primary starts the wait again. When
+ * the wait ends, the notice is removed and 0 is returned: the next upstream becomes the primary. */
+static int mmPrimaryRestartKeep(void) {
+    int loading = mm_primary_loading_reply;
+    mm_primary_loading_reply = 0;
+    if (!server.active_replica || !server.multi_master || server.cluster_enabled) return 0;
+    valkeyUpstreamRuntime *rt = findCurrentPrimaryUpstreamRuntime();
+    if (rt == NULL || rt->mm_restart_until == 0) return 0;
+    long long now = mmFlowNow();
+    if (loading && server.mm_primary_restart_wait > 0) rt->mm_restart_until = now + server.mm_primary_restart_wait;
+    if (now < rt->mm_restart_until) {
+        if (!rt->mm_restart_waited) {
+            rt->mm_restart_waited = 1;
+            server.mm_primary_restart_waits++;
+            serverLog(LL_NOTICE, "The primary %s:%d restarts: this node keeps it as the primary and connects to it again (up to %lld ms).",
+                      rt->host, rt->port, rt->mm_restart_until - now);
+        }
+        return 1;
+    }
+    rt->mm_restart_until = 0;
+    if (rt->mm_restart_waited) {
+        server.mm_primary_restart_timeouts++;
+        serverLog(LL_WARNING, "The primary %s:%d did not come back in multi-master-primary-restart-wait (%d ms) after its restart notice. The next upstream becomes the primary.",
+                  rt->host, rt->port, server.mm_primary_restart_wait);
+    }
+    rt->mm_restart_waited = 0;
+    return 0;
+}
+
+/* The link to the primary is up (a PSYNC or a full sync): its restart notice is used. */
+void replicationMMPrimaryLinkUp(void) {
+    mm_primary_loading_reply = 0;
+    if (!server.active_replica || !server.multi_master) return;
+    valkeyUpstreamRuntime *rt = findCurrentPrimaryUpstreamRuntime();
+    if (rt == NULL || rt->mm_restart_until == 0) return;
+    if (rt->mm_restart_waited) serverLog(LL_NOTICE, "The primary %s:%d is back after its restart.", rt->host, rt->port);
+    rt->mm_restart_until = 0;
+    rt->mm_restart_waited = 0;
+}
+
+/* SHUTDOWN, after the saves and before the replica links are written and closed (finishShutdown()). If the restart can
+ * continue the replication history of this node (with the AOF on: the mark of a clean shutdown is in the AOF; else
+ * rdb_saved: the RDB of the shutdown was saved), send +MMRESTART on each forward link of a peer to this node that sent
+ * capa mm-restart, and write it at once. Not in cluster mode. */
+void replicationMMShutdownNotice(int rdb_saved) {
+    if (!server.active_replica || !server.multi_master || server.cluster_enabled) return;
+    int resumable = server.aof_state != AOF_OFF ? mm_aof_mark_written : rdb_saved;
+    if (!resumable) return;
+    int sent = 0;
+    listIter li;
+    listNode *ln;
+    listRewind(server.clients, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        client *c = listNodeValue(ln);
+        if (!clientIsRReplayPeerLink(c) || c->flag.close_asap || !(c->repl_data->replica_capa & REPLICA_CAPA_MM_RESTART)) continue;
+        waitForClientIO(c);
+        addReplyStatus(c, "MMRESTART");
+        writeToClient(c);
+        sent++;
+    }
+    if (sent) serverLog(LL_NOTICE, "Multi-master: sent the restart notice to %d peers.", sent);
+}
+
 int syncWithPrimaryHandleReceivePingReplyState(connection *conn) {
     sds err = receiveSynchronousResponse(conn);
 
@@ -25737,6 +25841,7 @@ int syncWithPrimaryHandleReceivePingReplyState(connection *conn) {
     if (err[0] != '+' && strncmp(err, "-NOAUTH", 7) != 0 && strncmp(err, "-NOPERM", 7) != 0 &&
         strncmp(err, "-ERR operation not permitted", 28) != 0) {
         serverLog(LL_WARNING, "Error reply to PING from primary: '%s'", err);
+        if (server.multi_master && !strncmp(err, "-LOADING", 8)) mm_primary_loading_reply = 1;
         sdsfree(err);
         return C_ERR;
     } else {
@@ -26003,7 +26108,8 @@ int syncWithPrimaryHandleSendPsyncState(connection *conn) {
 
 /* Close the handshake with the primary after an error. A multi-master node with more than one upstream makes the next
  * upstream its primary for the next try: the primary can be down. After a drop of a link that was up, the node first
- * tries the same primary again (replicationHandlePrimaryDisconnection()), so it can continue with a PSYNC. */
+ * tries the same primary again (replicationHandlePrimaryDisconnection()), so it can continue with a PSYNC. A primary
+ * that sent a restart notice stays the primary until multi-master-primary-restart-wait ends (mmPrimaryRestartKeep()). */
 void syncWithPrimaryHandleError(connection **conn) {
     connClose(*conn);
     *conn = NULL;
@@ -26014,7 +26120,7 @@ void syncWithPrimaryHandleError(connection **conn) {
     }
     replicationAbortSyncTransfer();
     server.repl_state = REPL_STATE_CONNECT;
-    if (server.primary_host && server.multi_master && listLength(server.upstreams) > 1) {
+    if (server.primary_host && server.multi_master && listLength(server.upstreams) > 1 && !mmPrimaryRestartKeep()) {
         selectConfiguredUpstreamAsPrimary(1);
     }
 }
@@ -26460,7 +26566,7 @@ int cancelReplicationHandshake(int reconnect) {
 
     if (!reconnect) return 1;
 
-    if (server.multi_master && listLength(server.upstreams) > 1) {
+    if (server.multi_master && listLength(server.upstreams) > 1 && !mmPrimaryRestartKeep()) {
         selectConfiguredUpstreamAsPrimary(1);
     }
 
@@ -26646,7 +26752,8 @@ static int mm_primary_timed_out = 0;
  * A multi-master node with more than one upstream reconnects to the same primary: it has the replication ID and the
  * backlog of the stream, so the node can continue with a PSYNC. If that primary is down, the handshake error makes the
  * next upstream the primary (syncWithPrimaryHandleError()). After a timeout of the primary link (a stalled primary)
- * the node makes the next upstream its primary at once. */
+ * the node makes the next upstream its primary at once, but not while the primary restarts after its restart notice
+ * (mmPrimaryRestartKeep()). */
 void replicationHandlePrimaryDisconnection(void) {
     int timed_out = mm_primary_timed_out;
     mm_primary_timed_out = 0;
@@ -26693,7 +26800,7 @@ void replicationHandlePrimaryDisconnection(void) {
     /* Try to re-connect immediately rather than wait for replicationCron
      * waiting 1 second may risk backlog being recycled. */
     if (server.repl_state == REPL_STATE_CONNECT && server.primary_host) {
-        if (timed_out && server.multi_master && listLength(server.upstreams) > 1) {
+        if (timed_out && server.multi_master && listLength(server.upstreams) > 1 && !mmPrimaryRestartKeep()) {
             selectConfiguredUpstreamAsPrimary(1);
         }
         serverLog(LL_NOTICE, "Reconnecting to PRIMARY %s:%d", server.primary_host, server.primary_port);
@@ -27327,6 +27434,7 @@ void establishPrimaryConnection(void) {
     server.primary->last_interaction = server.unixtime;
     server.repl_state = REPL_STATE_CONNECTED;
     server.repl_down_since = 0;
+    replicationMMPrimaryLinkUp();
 
     /* Fire the primary link modules event. */
     moduleFireServerEvent(VALKEYMODULE_EVENT_PRIMARY_LINK_CHANGE, VALKEYMODULE_SUBEVENT_PRIMARY_LINK_UP, NULL);
