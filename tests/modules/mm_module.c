@@ -2,12 +2,15 @@
  *
  * mmmod.set <value>   a write command without keys: it keeps the value in the module and replicates verbatim
  * mmmod.get           the value of the last mmmod.set, or a null reply
- * mmmod.notified      [<keyspace notifications> <notifications with VALKEYMODULE_CTX_FLAGS_REPLICATED>]
+ * mmmod.notified      [<keyspace notifications> <notifications with VALKEYMODULE_CTX_FLAGS_REPLICATED>
+ *                     <notifications with VALKEYMODULE_CTX_FLAGS_MERGING>]
+ * mmmod.keyevents     one entry for each keyspace notification: <event>:<db>:<key>:<1 if VALKEYMODULE_CTX_FLAGS_MERGING else 0>
+ * mmmod.flagsall      1 if ValkeyModule_GetContextFlagsAll() has VALKEYMODULE_CTX_FLAGS_MERGING, else 0
  * mmmod.loads         one entry for each loading event: <subevent>:<1 if VALKEYMODULE_CTX_FLAGS_MERGE_LOADING else 0>
  * mmmod.events        one entry for each "del" keyspace notification (del:<db>:<key>), each FLUSHDB server event
  *                     (flushdb_start:<db> and flushdb_end:<db>) and each MULTIMASTER_FLUSH server event
  *                     (mmflush_start:<db>:<local>:<clock> and mmflush_end:<db>:<local>:<clock>), in order
- * mmmod.reset         clear the counters, the loading events and the del and flush events
+ * mmmod.reset         clear the counters, the loading events, the keyspace notifications and the del and flush events
  * mmmod.clock         [<clock> <origin id>] of ValkeyModule_MultiMasterWriteClock(), or an error */
 
 #include "valkeymodule.h"
@@ -16,10 +19,14 @@
 
 #define MM_LOADS_MAX 64
 #define MM_EVENTS_MAX 256
+#define MM_KEYEVENTS_MAX 1024
 
 static ValkeyModuleString *mm_value = NULL;
 static long long mm_notified = 0;
 static long long mm_notified_replicated = 0;
+static long long mm_notified_merging = 0;
+static ValkeyModuleString *mm_keyevents[MM_KEYEVENTS_MAX];
+static int mm_keyevents_count = 0;
 static const char *mm_loads[MM_LOADS_MAX];
 static int mm_loads_merge[MM_LOADS_MAX];
 static int mm_loads_count = 0;
@@ -62,9 +69,26 @@ static int MMClock_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int 
 static int MMNotified_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
     VALKEYMODULE_NOT_USED(argv);
     if (argc != 1) return ValkeyModule_WrongArity(ctx);
-    ValkeyModule_ReplyWithArray(ctx, 2);
+    ValkeyModule_ReplyWithArray(ctx, 3);
     ValkeyModule_ReplyWithLongLong(ctx, mm_notified);
-    return ValkeyModule_ReplyWithLongLong(ctx, mm_notified_replicated);
+    ValkeyModule_ReplyWithLongLong(ctx, mm_notified_replicated);
+    return ValkeyModule_ReplyWithLongLong(ctx, mm_notified_merging);
+}
+
+/* Reply with the keyspace notifications, each as <event>:<db>:<key>:<merge flag>. */
+static int MMKeyEvents_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    VALKEYMODULE_NOT_USED(argv);
+    if (argc != 1) return ValkeyModule_WrongArity(ctx);
+    ValkeyModule_ReplyWithArray(ctx, mm_keyevents_count);
+    for (int i = 0; i < mm_keyevents_count; i++) ValkeyModule_ReplyWithString(ctx, mm_keyevents[i]);
+    return VALKEYMODULE_OK;
+}
+
+/* Reply with 1 if the server has the MERGING context flag (it sends the keyspace notifications of a merge). */
+static int MMFlagsAll_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    VALKEYMODULE_NOT_USED(argv);
+    if (argc != 1) return ValkeyModule_WrongArity(ctx);
+    return ValkeyModule_ReplyWithLongLong(ctx, (ValkeyModule_GetContextFlagsAll() & VALKEYMODULE_CTX_FLAGS_MERGING) != 0);
 }
 
 /* Reply with the loading events, each as <subevent>:<merge flag>. */
@@ -104,24 +128,39 @@ static void MMEventsClear(void) {
     mm_events_count = 0;
 }
 
+/* Clear the keyspace notifications. */
+static void MMKeyEventsClear(void) {
+    for (int i = 0; i < mm_keyevents_count; i++) ValkeyModule_FreeString(NULL, mm_keyevents[i]);
+    mm_keyevents_count = 0;
+}
+
 /* Clear the counters, the loading events and the del and flush events. */
 static int MMReset_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
     VALKEYMODULE_NOT_USED(argv);
     if (argc != 1) return ValkeyModule_WrongArity(ctx);
     mm_notified = 0;
     mm_notified_replicated = 0;
+    mm_notified_merging = 0;
     mm_loads_count = 0;
     MMEventsClear();
+    MMKeyEventsClear();
     return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
 }
 
-/* Count each keyspace notification, and the notifications of a replicated write. Record each "del" notification. */
+/* Count each keyspace notification, the notifications of a replicated write and of a merge. Record each notification
+ * (no more than MM_KEYEVENTS_MAX), and each "del" notification in the del and flush events. */
 static int MMKeyspace_Notification(ValkeyModuleCtx *ctx, int type, const char *event, ValkeyModuleString *key) {
     VALKEYMODULE_NOT_USED(type);
-    if (!strcmp(event, "del"))
-        MMEventAdd(ValkeyModule_CreateStringPrintf(NULL, "del:%d:%s", ValkeyModule_GetSelectedDb(ctx), ValkeyModule_StringPtrLen(key, NULL)));
+    int db = ValkeyModule_GetSelectedDb(ctx);
+    int flags = ValkeyModule_GetContextFlags(ctx);
+    int merging = (flags & VALKEYMODULE_CTX_FLAGS_MERGING) != 0;
+    if (!strcmp(event, "del")) MMEventAdd(ValkeyModule_CreateStringPrintf(NULL, "del:%d:%s", db, ValkeyModule_StringPtrLen(key, NULL)));
+    if (mm_keyevents_count < MM_KEYEVENTS_MAX)
+        mm_keyevents[mm_keyevents_count++] =
+            ValkeyModule_CreateStringPrintf(NULL, "%s:%d:%s:%d", event, db, ValkeyModule_StringPtrLen(key, NULL), merging);
     mm_notified++;
-    if (ValkeyModule_GetContextFlags(ctx) & VALKEYMODULE_CTX_FLAGS_REPLICATED) mm_notified_replicated++;
+    if (flags & VALKEYMODULE_CTX_FLAGS_REPLICATED) mm_notified_replicated++;
+    if (merging) mm_notified_merging++;
     return VALKEYMODULE_OK;
 }
 
@@ -172,7 +211,9 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
         ValkeyModule_CreateCommand(ctx, "mmmod.loads", MMLoads_Command, "readonly", 0, 0, 0) == VALKEYMODULE_ERR ||
         ValkeyModule_CreateCommand(ctx, "mmmod.events", MMEvents_Command, "readonly", 0, 0, 0) == VALKEYMODULE_ERR ||
         ValkeyModule_CreateCommand(ctx, "mmmod.reset", MMReset_Command, "readonly", 0, 0, 0) == VALKEYMODULE_ERR ||
-        ValkeyModule_CreateCommand(ctx, "mmmod.clock", MMClock_Command, "readonly", 0, 0, 0) == VALKEYMODULE_ERR)
+        ValkeyModule_CreateCommand(ctx, "mmmod.clock", MMClock_Command, "readonly", 0, 0, 0) == VALKEYMODULE_ERR ||
+        ValkeyModule_CreateCommand(ctx, "mmmod.keyevents", MMKeyEvents_Command, "readonly", 0, 0, 0) == VALKEYMODULE_ERR ||
+        ValkeyModule_CreateCommand(ctx, "mmmod.flagsall", MMFlagsAll_Command, "readonly", 0, 0, 0) == VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;
     if (ValkeyModule_SubscribeToKeyspaceEvents(ctx, VALKEYMODULE_NOTIFY_ALL, MMKeyspace_Notification) != VALKEYMODULE_OK)
         return VALKEYMODULE_ERR;
@@ -188,5 +229,6 @@ int ValkeyModule_OnUnload(ValkeyModuleCtx *ctx) {
     if (mm_value) ValkeyModule_FreeString(NULL, mm_value);
     mm_value = NULL;
     MMEventsClear();
+    MMKeyEventsClear();
     return VALKEYMODULE_OK;
 }

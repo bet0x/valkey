@@ -231,11 +231,13 @@ typedef struct ValkeyModuleStreamID {
 #define VALKEYMODULE_CTX_FLAGS_SLOT_EXPORT_CLIENT (1 << 26)
 /* The server loads data that it merges into the local data (multi-master full sync with merge). */
 #define VALKEYMODULE_CTX_FLAGS_MERGE_LOADING (1 << 27)
+/* A multi-master merge changes keys now. Each key that it changes fires a keyspace notification before its end. */
+#define VALKEYMODULE_CTX_FLAGS_MERGING (1 << 28)
 
 /* Next context flag, must be updated when adding new flags above!
 This flag should not be used directly by the module.
  * Use ValkeyModule_GetContextFlagsAll instead. */
-#define _VALKEYMODULE_CTX_FLAGS_NEXT (1 << 28)
+#define _VALKEYMODULE_CTX_FLAGS_NEXT (1 << 29)
 
 /* Keyspace changes notification classes. Every class is associated with a
  * character for configuration purposes.

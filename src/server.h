@@ -3931,6 +3931,7 @@ void replicationMMStreamFrameDone(long long prev_offset);
 void replicationMMMergeYield(unsigned long steps);
 void replicationMMMergeYieldUnit(void);
 void replicationMMMergeLoadStarts(void);
+void replicationMMMergeKeyChanged(serverDb *db, robj *keyobj);
 void replicationMMMergeLoadEnds(void);
 void replicationFeedPrimaryWithRReplay(int dictid, robj **argv, int argc);
 void replicationRReplayBatchBegin(void);

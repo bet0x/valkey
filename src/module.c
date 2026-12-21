@@ -4196,10 +4196,23 @@ int VM_GetSelectedDb(ValkeyModuleCtx *ctx) {
  *    into the local data (multi-master full sync with merge), from the start
  *    of the load to the end event of the load (VALKEYMODULE_SUBEVENT_LOADING_ENDED
  *    or VALKEYMODULE_SUBEVENT_LOADING_FAILED). The keys that the loaded data does
- *    not have stay, and the merge can change keys after the end event, without
- *    keyspace notifications. A module that keeps state for the keys must not
+ *    not have stay, and the merge can change keys after the end event. A module
+ *    that keeps state for the keys must not
  *    take the state of the loaded data in place of its own state, and must
- *    build its state again from the keys after the load.
+ *    build its state again from the keys after the load, unless the server has
+ *    VALKEYMODULE_CTX_FLAGS_MERGING.
+ *
+ *  * VALKEYMODULE_CTX_FLAGS_MERGING: A multi-master merge changes keys now: from
+ *    the start of a merge load to the end of the merge steps after the end event
+ *    of the load. Each key that the merge changes fires one keyspace notification
+ *    (class generic) before the end of the merge, after the end event of the load:
+ *    "restore" for a key that the merge added or replaced or whose elements it
+ *    changed, "del" for a key that it removed, "expire" or "persist" for a key of
+ *    which only the TTL changed. An element merge also fires the notifications of
+ *    its commands. A key that the merge does not change fires none. A server that
+ *    has this flag in ValkeyModule_GetContextFlagsAll() sends these notifications,
+ *    so a module can keep its state for the keys over a merge and update only
+ *    the changed keys.
  *
  *  * VALKEYMODULE_CTX_FLAGS_REPLICA_IS_STALE: No active link with the primary.
  *
@@ -4270,6 +4283,7 @@ int VM_GetContextFlags(ValkeyModuleCtx *ctx) {
     else if (server.loading)
         flags |= VALKEYMODULE_CTX_FLAGS_LOADING;
     if (server.mm_merge_loading) flags |= VALKEYMODULE_CTX_FLAGS_MERGE_LOADING;
+    if (server.mm_merge_loading || server.mm_merging > 0) flags |= VALKEYMODULE_CTX_FLAGS_MERGING;
 
     /* Maxmemory and eviction policy */
     if (server.maxmemory > 0 && (!server.primary_host || !server.repl_replica_ignore_maxmemory)) {

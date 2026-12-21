@@ -812,8 +812,10 @@ long long dbTotalServerKeyCount(void) {
  *----------------------------------------------------------------------------*/
 
 /* Note that the 'c' argument may be NULL if the key was modified out of
- * a context of a client. */
+ * a context of a client.
+ * In a multi-master merge the key also gets a keyspace notification at the end of the merge (replicationMMMergeKeyChanged()). */
 void signalModifiedKey(client *c, serverDb *db, robj *key) {
+    if (server.mm_merging > 0) replicationMMMergeKeyChanged(db, key);
     touchWatchedKey(db, key);
     bgIteration_keyModified(db->id, objectGetVal(key));
     /* Under reply blocking the tracking invalidation is held until the write

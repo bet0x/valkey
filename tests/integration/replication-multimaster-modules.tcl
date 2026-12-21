@@ -9,6 +9,8 @@
 #   that a module can apply the flush to state that is not in keys (for example the index definitions of valkey-search)
 # - ValkeyModule_MultiMasterWriteClock() gives a module the write clock and the origin ID of the node, for the state of
 #   the module that it orders with last-write-wins (for example the index definitions of valkey-search)
+# - each key that a full sync with merge changes fires one keyspace notification with VALKEYMODULE_CTX_FLAGS_MERGING,
+#   and a key that it does not change fires none
 
 set mm_mod_module [file normalize tests/modules/mm_module.so]
 set mm_mod_block_module [file normalize tests/modules/block_keyspace_notification.so]
@@ -225,4 +227,66 @@ start_server [list tags {"repl modules external:skip"} overrides [list loadmodul
         r flushall
         assert_equal {flushdb_start:-1 flushdb_end:-1} [r mmmod.events]
     }
+}
+
+# Each key that a full sync with merge changes fires one keyspace notification with the MERGING context flag, after the
+# end event of the load: "restore" for a key that the peer added or replaced or whose elements changed, "del" for a key
+# that a tombstone of the peer removed, "expire" for a key of which only the TTL changed. An element merge also fires the
+# events of its commands. A key that the merge does not change fires none. So a module can keep its state
+# for the keys over a merge (valkey-search keeps its indexes and updates only these keys).
+start_server [list tags {"repl modules external:skip"} overrides $mm_mod_overrides] {
+start_server [list overrides $mm_mod_overrides] {
+    set nodeA [srv -1 client]
+    set nodeB [srv 0 client]
+    set nodeA_host [srv -1 host]
+    set nodeA_port [srv -1 port]
+
+    test {MM modules: a full sync with merge fires one keyspace notification with the MERGING flag for each key it changes} {
+        assert_equal 1 [$nodeB mmmod.flagsall]
+        $nodeB replicaof $nodeA_host $nodeA_port
+        $nodeA set mm:mrg:same s
+        $nodeA hset mm:mrg:hsame f v
+        $nodeA set mm:mrg:repl old
+        $nodeA set mm:mrg:del d
+        $nodeA set mm:mrg:ttl t
+        $nodeA hset mm:mrg:h f1 v1
+        $nodeA sadd mm:mrg:s m0 m1
+        wait_for_condition 100 100 {
+            [status $nodeB master_link_status] eq {up} && [$nodeB sismember mm:mrg:s m1] == 1
+        } else {
+            fail "nodeB did not sync from nodeA"
+        }
+        $nodeB replicaof no one
+        $nodeA set mm:mrg:repl new
+        $nodeA del mm:mrg:del
+        $nodeA set mm:mrg:new n
+        $nodeA expire mm:mrg:ttl 1000
+        $nodeA hset mm:mrg:h f2 v2
+        $nodeA srem mm:mrg:s m1
+        $nodeA sadd mm:mrg:s m2
+        $nodeB set mm:mrg:bonly b
+        $nodeB mmmod.reset
+
+        $nodeA debug change-repl-id
+        $nodeB replicaof $nodeA_host $nodeA_port
+        wait_for_condition 100 100 {
+            [status $nodeB master_link_status] eq {up} && [$nodeB get mm:mrg:new] eq {n}
+        } else {
+            fail "nodeB did not merge from nodeA"
+        }
+        assert_equal new [$nodeB get mm:mrg:repl]
+        assert_equal 0 [$nodeB exists mm:mrg:del]
+        assert_equal {f1 v1 f2 v2} [lsort -stride 2 [$nodeB hgetall mm:mrg:h]]
+        assert_equal {m0 m2} [lsort [$nodeB smembers mm:mrg:s]]
+        assert_equal b [$nodeB get mm:mrg:bonly]
+        assert_range [$nodeB ttl mm:mrg:ttl] 900 1000
+        assert_equal {repl_start:1 ended:1} [$nodeB mmmod.loads]
+
+        set events [lsearch -all -inline -glob [$nodeB mmmod.keyevents] *:mm:mrg:*]
+        assert_equal [list del:9:mm:mrg:del:1 expire:9:mm:mrg:ttl:1 hset:9:mm:mrg:h:1 restore:9:mm:mrg:h:1 \
+                          restore:9:mm:mrg:new:1 restore:9:mm:mrg:repl:1 restore:9:mm:mrg:s:1 sadd:9:mm:mrg:s:1 \
+                          srem:9:mm:mrg:s:1] [lsort $events]
+        $nodeB replicaof no one
+    }
+}
 }

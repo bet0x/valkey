@@ -6807,6 +6807,97 @@ static int mvccLoadedKeyChanges(serverDb *db, robj *keyobj, robj *local, uint64_
     return !mvccValueEqual(local, val, keyobj, db->id);
 }
 
+#define MVCC_MERGE_KEY_VALUE 1
+#define MVCC_MERGE_KEY_TTL 2
+
+static dictType mvccMergeChangedDictType = {
+    .entryGetKey = dictEntryGetKey,
+    .hashFunction = dictSdsHash,
+    .keyCompare = dictSdsKeyCompare,
+    .entryDestructor = dictEntryDestructorSdsKey,
+};
+
+static dict *mvcc_merge_changed = NULL;
+static int mvcc_merge_notifying = 0;
+
+/* Return 1 if a module or a client can get the keyspace notifications of a merge. */
+static int mvccMergeHasListeners(void) {
+    return moduleNotifyKeyspaceSubscribersCnt() > 0 || (server.notify_keyspace_events & (NOTIFY_KEYSPACE | NOTIFY_KEYEVENT));
+}
+
+/* Keep a key that the current merge changed (kind: MVCC_MERGE_KEY_VALUE or MVCC_MERGE_KEY_TTL), for one keyspace
+ * notification at the end of the merge (mvccMergeNotifyChangedKeys()). Nothing is kept if nobody can get it. */
+static void mvccMergeMarkKey(int dbid, robj *keyobj, uint64_t kind) {
+    if (mvcc_merge_notifying || !mvccMergeHasListeners()) return;
+    if (mvcc_merge_changed == NULL) mvcc_merge_changed = dictCreate(&mvccMergeChangedDictType);
+    sds mk = mvccComposeKey(dbid, keyobj);
+    dictEntry *existing = NULL;
+    dictEntry *de = dictAddRaw(mvcc_merge_changed, mk, &existing);
+    if (de == NULL) {
+        sdsfree(mk);
+        de = existing;
+    }
+    dictSetUnsignedIntegerVal(de, dictGetUnsignedIntegerVal(de) | kind);
+}
+
+static int mvccMergeKeyMarked(int dbid, robj *keyobj) {
+    if (mvcc_merge_changed == NULL) return 0;
+    sds mk = mvccComposeKey(dbid, keyobj);
+    int marked = dictFind(mvcc_merge_changed, mk) != NULL;
+    sdsfree(mk);
+    return marked;
+}
+
+static void mvccMergeUnmarkKey(int dbid, robj *keyobj) {
+    if (mvcc_merge_changed == NULL) return;
+    sds mk = mvccComposeKey(dbid, keyobj);
+    dictDelete(mvcc_merge_changed, mk);
+    sdsfree(mk);
+}
+
+/* signalModifiedKey() in a merge (server.mm_merging > 0): the merge changed the value of the key. */
+void replicationMMMergeKeyChanged(serverDb *db, robj *keyobj) {
+    mvccMergeMarkKey(db->id, keyobj, MVCC_MERGE_KEY_VALUE);
+}
+
+/* At the end of a merge: one keyspace notification for each key that the merge changed, as for the local write of the
+ * final state: "restore" for a key that the merge added or replaced or whose elements it changed, "del" for a key that
+ * it removed, "expire" or "persist" for a key of which only the TTL changed. A key that the merge did not change gets
+ * none. The notifications fire with server.mm_merging set (VALKEYMODULE_CTX_FLAGS_MERGING), after the end event of the
+ * load, so a module that keeps state for the keys can update only these keys. A change of a merge command (an element
+ * merge) also fires the notification of its command. */
+static void mvccMergeNotifyChangedKeys(void) {
+    if (mvcc_merge_changed == NULL || mvcc_merge_notifying) return;
+    dict *changed = mvcc_merge_changed;
+    mvcc_merge_changed = NULL;
+    mvcc_merge_notifying = 1;
+    server.mm_merging++;
+    dictIterator *di = dictGetSafeIterator(changed);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        sds mk = dictGetKey(de);
+        uint64_t dbid_be;
+        memcpy(&dbid_be, mk, sizeof(dbid_be));
+        int dbid = (int)ntohu64(dbid_be);
+        serverDb *db = createDatabaseIfNeeded(dbid);
+        robj *keyobj = createStringObject(mk + sizeof(uint64_t), sdslen(mk) - sizeof(uint64_t));
+        char *event;
+        if (dbFind(db, objectGetVal(keyobj)) == NULL)
+            event = "del";
+        else if (dictGetUnsignedIntegerVal(de) & MVCC_MERGE_KEY_VALUE)
+            event = "restore";
+        else
+            event = getExpire(db, keyobj) == -1 ? "persist" : "expire";
+        notifyKeyspaceEvent(NOTIFY_GENERIC, event, keyobj, dbid);
+        decrRefCount(keyobj);
+        replicationMMMergeYield(1);
+    }
+    dictReleaseIterator(di);
+    dictRelease(changed);
+    server.mm_merging--;
+    mvcc_merge_notifying = 0;
+}
+
 typedef struct mvccMergeTypeConflict {
     int dbid;
     robj *key;
@@ -7019,6 +7110,7 @@ void replicationMergeRdbMVCCState(rdbSaveInfo *rsi) {
     mmSeenLoad(rsi);
     mmSlotAppliedMerge(rsi);
     mvccDigestRecompute();
+    mvccMergeNotifyChangedKeys();
     mvcc_aof_paused--;
     server.mm_merging--;
     server.mm_merge_last_ms = (long long)((getMonotonicUs() - start) / 1000);
@@ -12004,10 +12096,12 @@ static void mvccMergeOne(int dbid, robj *keyobj, robj *peer, long long peer_expi
     sdsfree(mvcc_key);
 }
 
-/* Discard the work that a merge load keeps for after the load (collections and type conflicts), for example of a load that failed. */
+/* Discard the work that a merge load keeps for after the load (collections and type conflicts), for example of a load that failed.
+ * The keys that the merge changed before get their keyspace notifications. */
 static void mvccMergeDiscardPending(void) {
     listIter li;
     listNode *ln;
+    mvccMergeNotifyChangedKeys();
     if (mvcc_merge_pending) {
         listRewind(mvcc_merge_pending, &li);
         while ((ln = listNext(&li)) != NULL) {
@@ -12288,6 +12382,7 @@ static int mvccMergeLoadedKey(serverDb *db, sds key, robj *val, long long *expir
             else
                 setExpire(NULL, db, &keyobj, final_expire);
             mvccMergeNoteChange();
+            mvccMergeMarkKey(db->id, &keyobj, MVCC_MERGE_KEY_TTL);
         }
         mvccMergeKeepLocalValue(db->id, &keyobj, ttl_peer, &pm, final_expire);
         if (fold.ts) mvccStampFoldClock(db->id, &keyobj, fold.ts, fold.tie_break, 0, 1);
@@ -12295,7 +12390,9 @@ static int mvccMergeLoadedKey(serverDb *db, sds key, robj *val, long long *expir
         return 0;
     }
     if (local != NULL && local->type != val->type) mvccMergeNoteTypeConflict(db->id, &keyobj, lv.ts, lv.tie_break);
-    if (mvccLoadedKeyChanges(db, &keyobj, local, pv.ts, pv.tie_break, val, final_expire)) mvccMergeNoteChange();
+    int changes = mvccLoadedKeyChanges(db, &keyobj, local, pv.ts, pv.tie_break, val, final_expire);
+    int marked = mvccMergeKeyMarked(db->id, &keyobj);
+    if (changes) mvccMergeNoteChange();
     if (local != NULL) dbSyncDelete(db, &keyobj);
     *expire = final_expire;
     mvccClock meta = ttl_peer ? pm : lm;
@@ -12308,6 +12405,7 @@ static int mvccMergeLoadedKey(serverDb *db, sds key, robj *val, long long *expir
     zfree(fold.tie_break);
     robj *signal_key = createStringObject(key, sdslen(key));
     signalModifiedKey(NULL, db, signal_key);
+    if (!changes && !marked) mvccMergeUnmarkKey(db->id, signal_key);
     decrRefCount(signal_key);
     return 1;
 }
@@ -12335,6 +12433,7 @@ static int mvccMergeTombstone(int dbid, robj *keyobj, const rdbSaveInfo *rsi, sd
                 removeExpire(db, keyobj);
             else
                 setExpire(NULL, db, keyobj, final_expire);
+            mvccMergeMarkKey(dbid, keyobj, MVCC_MERGE_KEY_TTL);
         }
         mvccMergeKeepLocalValue(dbid, keyobj, ttl_peer, &pm, final_expire);
         if (fold.ts) mvccStampFoldClock(dbid, keyobj, fold.ts, fold.tie_break, 1, 1);
@@ -23304,9 +23403,11 @@ static void replicationMMAofAfterMerge(void) {
     }
 }
 
-/* A full sync with merge of the primary failed, and the partly merged data stays. With reply blocking its keys are
- * stamped, and if it changed the data, the replies wait for an AOF rewrite that puts it on disk, as after a merge. */
+/* A full sync with merge of the primary failed, and the partly merged data stays. The keys that it changed get their
+ * keyspace notifications. With reply blocking its keys are stamped, and if it changed the data, the replies wait for an
+ * AOF rewrite that puts it on disk, as after a merge. */
 static void replicationMMMergeFailed(void) {
+    mvccMergeNotifyChangedKeys();
     if (!isPrimaryReplyBlockingEnabled()) return;
     if (server.execution_nesting == 0) postExecutionUnitOperations();
     if (mm_merge_changes > 0 && server.aof_state == AOF_ON) {
