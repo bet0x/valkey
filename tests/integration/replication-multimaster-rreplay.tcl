@@ -388,3 +388,94 @@ start_server {tags {"repl external:skip"}} {
         }
     }
 }
+
+# The key clocks of an RDB: AUX fields with a batch of key clocks each, compressed as one value. The older format had
+# two AUX fields for each key clock (mvcc-key-<n>, mvcc-tb-<n>), with an LZF try of each short string, and made the
+# RDB child of a full sync with all data about two times slower.
+proc mm_rdb_count {data pattern} {
+    return [regexp -all -- $pattern $data]
+}
+
+# The RDB of a disk-based SYNC of a fake replica, with REPLCONF capa <capa> first if capa is not empty.
+proc mm_rdb_sync_payload {host port capa} {
+    set s [socket $host $port]
+    fconfigure $s -translation binary -blocking 1
+    if {$capa ne {}} {
+        puts -nonewline $s "REPLCONF capa $capa\r\n"
+        flush $s
+        assert_match {+OK*} [gets $s]
+    }
+    puts -nonewline $s "SYNC\r\n"
+    flush $s
+    while {[set line [string trim [gets $s]]] eq {}} {}
+    assert_match {$*} $line
+    set data [read $s [string range $line 1 end]]
+    close $s
+    return $data
+}
+
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no}} {
+    test {MM RDB: the key clocks go in batches, not in one AUX field each} {
+        r select 0
+        r debug mm-gc-pause 1
+        set rd [valkey_deferring_client]
+        $rd select 0
+        $rd read
+        for {set i 0} {$i < 3000} {incr i} {
+            $rd set "kc:$i" "v$i"
+        }
+        for {set i 0} {$i < 3000} {incr i} {
+            $rd read
+        }
+        $rd close
+        r select 3
+        r set kc:db3 x
+        r select 0
+        r expire kc:5 100000
+        set clocks [s mvcc_key_clock_entries]
+        assert {$clocks >= 3001}
+        set digest [s mm_digest]
+        r save
+        set fd [open [file join [lindex [r config get dir] 1] [lindex [r config get dbfilename] 1]] rb]
+        set data [read $fd]
+        close $fd
+        assert_equal 0 [mm_rdb_count $data {mvcc-key-[0-9]}]
+        assert_equal 0 [mm_rdb_count $data {mvcc-tb-[0-9]}]
+        set batches [mm_rdb_count $data {mvcc-kc-[0-9]}]
+        assert {$batches >= 1 && $batches <= 10}
+        assert {[string length $data] < 3000 * 60}
+        r debug reload
+        assert_equal $clocks [s mvcc_key_clock_entries]
+        assert_equal $digest [s mm_digest]
+        assert_equal OK [r debug mm-digest-check]
+        r debug mm-gc-pause 0
+    }
+
+    test {MM RDB: a full sync to a replica without REPLCONF capa mm-kc has the older key clock fields} {
+        r config set repl-diskless-sync no
+        foreach capa {{} mm-kc} {
+            set data [mm_rdb_sync_payload [srv 0 host] [srv 0 port] $capa]
+            set old [mm_rdb_count $data {mvcc-key-[0-9]}]
+            set batches [mm_rdb_count $data {mvcc-kc-[0-9]}]
+            if {$capa eq {}} {
+                assert {$old >= 3001}
+                assert_equal 0 $batches
+            } else {
+                assert_equal 0 $old
+                assert {$batches >= 1}
+            }
+        }
+    }
+}
+
+set server_path [tmpdir "server.mm-keyclocks-v1"]
+exec cp tests/assets/mm-keyclocks-v1.rdb $server_path
+start_server [list tags {"repl external:skip"} overrides [list dir $server_path dbfilename mm-keyclocks-v1.rdb save {} active-replica yes multi-master yes replica-read-only no]] {
+    test {MM RDB: an RDB with the older key clock fields (one AUX field each) loads all key clocks and tie-breaks} {
+        assert_equal 202 [s mvcc_key_clock_entries]
+        assert_equal 79ed85c4e94f0db2 [s mm_digest]
+        assert_equal OK [r debug mm-digest-check]
+        r select 0
+        assert_equal 201 [r dbsize]
+    }
+}

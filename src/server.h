@@ -491,6 +491,7 @@ typedef enum {
 #define REPLICA_CAPA_MM_REF_VIA (1 << 12)    /* A multi-master peer link: it reads +MMREFVIA and sends reference frames that name a via node. */
 #define REPLICA_CAPA_MM_GETACK (1 << 13)     /* A multi-master peer link: it reads +MMGETACK and sends REPLCONF ACK to its primary. */
 #define REPLICA_CAPA_MM_RESTART (1 << 14)    /* A multi-master peer link: it reads +MMRESTART, the restart notice of a clean shutdown. */
+#define REPLICA_CAPA_MM_KC (1 << 15)         /* A multi-master replica: it loads the key clocks of an RDB in batches (mvcc-kc-<n>). */
 
 /* Replica capability strings */
 #define REPLICA_CAPA_SKIP_RDB_CHECKSUM_STR "skip-rdb-checksum" /* Supports skipping RDB checksum for sync requests. */
@@ -505,6 +506,7 @@ typedef enum {
 #define REPLICA_CAPA_MM_REF_VIA_STR "mm-ref-via"
 #define REPLICA_CAPA_MM_GETACK_STR "mm-getack"
 #define REPLICA_CAPA_MM_RESTART_STR "mm-restart"
+#define REPLICA_CAPA_MM_KC_STR "mm-kc"
 
 /* Replica requirements */
 #define REPLICA_REQ_NONE 0
@@ -2043,6 +2045,7 @@ typedef struct rdbSaveInfo {
     sds mm_data_merged_aux;                        /* mm-data-merged AUX value: "<run floor>|<origin>:<clock>,..." (replicationMMDataMergedAux()). */
     sds mm_link_data_aux;                          /* mm-link-data AUX value: the data state of each upstream link (replicationMMLinkDataAux()). */
     sds mm_forgotten_aux;                          /* mm-forgotten AUX value: "<origin>:<cover>:<max-clock>,...". */
+    int mvcc_kc_compat;                            /* Save: the key clocks as one mvcc-key-<n> and mvcc-tb-<n> field each. */
 } rdbSaveInfo;
 
 #define MVCC_CLOCK_AHEAD_WARN_US 1000000

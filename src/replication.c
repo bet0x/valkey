@@ -10159,10 +10159,14 @@ static unsigned long long mvcc_elems_lazy_frees = 0;
 
 /* Return the element clocks of a key. The entry is valid only while the key clock is the clock that the last element write left.
  * Any other change of the key clock (a write of the full key, a flush, a full sync merge) makes the entry stale, so remove it.
- * With create, make a new entry. Its reset and meta clocks are the current key clock. */
+ * With create, make a new entry. Its reset and meta clocks are the current key clock. Without create, a key without an
+ * entry costs one lookup without allocation. */
 static mvccKeyElems *mvccGetKeyElems(int dbid, robj *keyobj, int create) {
     if (dbid < 0 || keyobj == NULL) return NULL;
-    if (create) mvccMarkKey(dbid, keyobj);
+    if (create)
+        mvccMarkKey(dbid, keyobj);
+    else if (server.mvcc_key_elems == NULL || dictFind(server.mvcc_key_elems, mvccLookupKey(dbid, keyobj)) == NULL)
+        return NULL;
     uint64_t key_ts = mvccGetKeyClock(dbid, keyobj);
     char *key_tb = mvccGetKeyTieBreak(dbid, keyobj);
     sds key = mvccComposeKey(dbid, keyobj);
@@ -23322,6 +23326,8 @@ int startBgsaveForReplication(int mincapa, int req, int rdbver) {
         fail_msg = "Replication information not available, can't generate the RDB file right now. Try later.";
         goto error;
     }
+    int kc_compat = !(mincapa & REPLICA_CAPA_MM_KC) && server.mvcc_key_clock && dictSize(server.mvcc_key_clock);
+    rsi.mvcc_kc_compat = kc_compat;
 
     int chosen_save_type = resolveBgsaveType();
 
@@ -23341,6 +23347,8 @@ int startBgsaveForReplication(int mincapa, int req, int rdbver) {
         } else if (sync_compression_algo != ALGO_NONE) {
             server.stat_forkless_fallbacks_compression++;
             reason = "cohort needs stream compression";
+        } else if (kc_compat) {
+            reason = "cohort needs the older format of the key clocks";
         }
         if (reason != NULL) {
             serverLog(LL_NOTICE, "Falling back to fork-based save for SYNC: %s", reason);
@@ -24593,6 +24601,8 @@ void replconfCommand(client *c) {
                 c->repl_data->replica_capa |= REPLICA_CAPA_MM_REF_VIA;
             else if (!strcasecmp(objectGetVal(c->argv[j + 1]), REPLICA_CAPA_MM_GETACK_STR))
                 c->repl_data->replica_capa |= REPLICA_CAPA_MM_GETACK;
+            else if (!strcasecmp(objectGetVal(c->argv[j + 1]), REPLICA_CAPA_MM_KC_STR))
+                c->repl_data->replica_capa |= REPLICA_CAPA_MM_KC;
             else if (!strcasecmp(objectGetVal(c->argv[j + 1]), REPLICA_CAPA_MM_RESTART_STR))
                 c->repl_data->replica_capa |= REPLICA_CAPA_MM_RESTART;
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "ack")) {
@@ -30854,6 +30864,12 @@ int syncWithPrimaryHandleSendHandshakeState(connection *conn) {
         argc++;
         argv[argc] = REPLICA_CAPA_MM_REF_STR;
         lens[argc] = strlen(REPLICA_CAPA_MM_REF_STR);
+        argc++;
+        argv[argc] = "capa";
+        lens[argc] = strlen("capa");
+        argc++;
+        argv[argc] = REPLICA_CAPA_MM_KC_STR;
+        lens[argc] = strlen(REPLICA_CAPA_MM_KC_STR);
         argc++;
     }
     compressionAlgo advertised_algo = replCompressionAlgorithm();

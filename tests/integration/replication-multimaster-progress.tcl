@@ -877,7 +877,8 @@ start_server {overrides {save {} repl-diskless-sync-delay 0}} {
 
 # A change of the primary for a repair of lost frames cancels a running disk-based full sync. The bio thread that
 # receives the RDB to disk is blocked in a socket read (primary P is stopped), and the main thread must not wait for it.
-# P is the primary of A and R; the writes of A get to R only on the forward link of A to R.
+# P is the primary of A and R; the writes of A get to R only on the forward link of A to R. P saves the slow RDB without
+# compression, so its first value fills the 16 KB write buffer of the RDB child and the bio thread of R starts at once.
 start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes multi-master-no-forward yes replica-read-only no repl-diskless-sync-delay 0}} {
 start_server {overrides {save {} active-replica yes multi-master yes multi-master-no-forward yes replica-read-only no repl-diskless-sync-delay 0}} {
 start_server {overrides {save {} active-replica yes multi-master yes multi-master-no-forward yes replica-read-only no repl-diskless-sync-delay 0 repl-diskless-load disabled}} {
@@ -940,6 +941,7 @@ start_server {overrides {save {} active-replica yes multi-master yes multi-maste
         }
 
         $nodeP config set rdb-key-save-delay 200000
+        $nodeP config set rdbcompression no
         $nodeP debug change-repl-id
         $nodeR debug mm-merge-cover-off 1
         set loglines [count_log_lines 0]
@@ -961,6 +963,7 @@ start_server {overrides {save {} active-replica yes multi-master yes multi-maste
         }
         resume_process $nodeP_pid
         $nodeP config set rdb-key-save-delay 0
+        $nodeP config set rdbcompression yes
         assert_equal $nodeA_port [status $nodeR master_port]
         verify_log_message 0 "*Changing the primary to peer*repair of lost frames*" $loglines
         assert_lessthan $max_ms 500

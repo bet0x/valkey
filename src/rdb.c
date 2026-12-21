@@ -1658,6 +1658,117 @@ static int rdbSaveInfoEnsureMVCCClockMap(rdbSaveInfo *rsi) {
     return rsi->mvcc_key_clock != NULL ? C_OK : C_ERR;
 }
 
+/* Key clocks in an RDB: AUX fields "mvcc-kc-<n>", each with a batch of key clocks. A tie-break is "<origin>:<id>",
+ * different for each write, so one LZF compression of the batch removes the parts that repeat (origin, DB number),
+ * where an LZF try of each short key clock found nothing and cost more than the write. Each entry of a batch is
+ *   <u64 clock> <u32 length of the composed key> <u32 tie-break: 0 for none, else its length + 1> <key> <tie-break>
+ * with the numbers big endian. A load also reads the older fields of one key clock each (mvcc-key-<n>, mvcc-tb-<n>),
+ * and the RDB of a full sync has them if a replica of the sync did not send REPLCONF capa mm-kc (an older node). */
+#define MVCC_KC_BATCH_BYTES (64 * 1024)
+
+typedef struct mvccKcBatch {
+    sds body;
+    unsigned long id;
+} mvccKcBatch;
+
+/* Write the open batch of key clocks as the next AUX field, and start a new batch. */
+static int mvccKcBatchFlush(rio *rdb, mvccKcBatch *b) {
+    if (sdslen(b->body) == 0) return 0;
+    char name[64];
+    int namelen = snprintf(name, sizeof(name), "mvcc-kc-%lu", b->id++);
+    ssize_t rc = rdbSaveAuxField(rdb, name, namelen, b->body, sdslen(b->body));
+    sdsclear(b->body);
+    return rc == -1 ? -1 : 0;
+}
+
+/* Add a key clock (composed key, clock, tie-break or NULL) to the open batch. A full batch goes to the RDB. */
+static int mvccKcBatchAdd(rio *rdb, mvccKcBatch *b, sds key, uint64_t ts, const char *tie_break) {
+    size_t tblen = tie_break ? strlen(tie_break) : 0;
+    uint64_t ts_be = htonu64(ts);
+    uint32_t keylen_be = htonl((uint32_t)sdslen(key));
+    uint32_t tb_be = htonl(tie_break ? (uint32_t)tblen + 1 : 0);
+    b->body = sdscatlen(b->body, &ts_be, sizeof(ts_be));
+    b->body = sdscatlen(b->body, &keylen_be, sizeof(keylen_be));
+    b->body = sdscatlen(b->body, &tb_be, sizeof(tb_be));
+    b->body = sdscatlen(b->body, key, sdslen(key));
+    if (tblen) b->body = sdscatlen(b->body, tie_break, tblen);
+    if (sdslen(b->body) >= MVCC_KC_BATCH_BYTES) return mvccKcBatchFlush(rdb, b);
+    return 0;
+}
+
+/* Save one key clock in the older format, for a replica that does not read batches (no REPLCONF capa mm-kc): the AUX
+ * field mvcc-key-<id> (clock, composed key), and mvcc-tb-<id> (key length, composed key, tie-break) if the key clock has
+ * a tie-break. */
+static int mvccSaveKeyClockCompat(rio *rdb, unsigned long id, sds key, uint64_t ts, const char *tie_break) {
+    uint64_t ts_be = htonu64(ts);
+    sds auxkey = sdscatprintf(sdsempty(), "mvcc-key-%lu", id);
+    sds auxval = sdsnewlen(&ts_be, sizeof(ts_be));
+    auxval = sdscatlen(auxval, key, sdslen(key));
+    ssize_t rc = rdbSaveAuxField(rdb, auxkey, sdslen(auxkey), auxval, sdslen(auxval));
+    sdsfree(auxkey);
+    sdsfree(auxval);
+    if (rc == -1 || tie_break == NULL) return rc == -1 ? -1 : 0;
+    uint32_t keylen_be = htonl((uint32_t)sdslen(key));
+    auxkey = sdscatprintf(sdsempty(), "mvcc-tb-%lu", id);
+    auxval = sdsnewlen(&keylen_be, sizeof(keylen_be));
+    auxval = sdscatlen(auxval, key, sdslen(key));
+    auxval = sdscat(auxval, tie_break);
+    rc = rdbSaveAuxField(rdb, auxkey, sdslen(auxkey), auxval, sdslen(auxval));
+    sdsfree(auxkey);
+    sdsfree(auxval);
+    return rc == -1 ? -1 : 0;
+}
+
+/* Add a key clock of an RDB to the key clocks of the load. Of two clocks of one key the newer one stays. */
+static void rdbSaveInfoAddMVCCKeyClock(rdbSaveInfo *rsi, const char *key, size_t len, uint64_t ts) {
+    if (ts > rsi->mvcc_clock) rsi->mvcc_clock = ts;
+    sds mvcc_key = sdsnewlen(key, len);
+    uint64_t *clockp = zmalloc(sizeof(*clockp));
+    *clockp = ts;
+    if (dictAdd(rsi->mvcc_key_clock, mvcc_key, clockp) != DICT_OK) {
+        dictEntry *de = dictFind(rsi->mvcc_key_clock, mvcc_key);
+        if (de) {
+            uint64_t *existing = dictGetVal(de);
+            if (existing && ts > *existing) *existing = ts;
+        }
+        sdsfree(mvcc_key);
+        zfree(clockp);
+    }
+}
+
+/* Set the tie-break of a key clock of an RDB in the key clocks of the load. */
+static void rdbSaveInfoSetMVCCKeyTieBreak(rdbSaveInfo *rsi, const char *key, size_t len, const char *tb, size_t tblen) {
+    if (rsi->mvcc_key_tie_break == NULL) rsi->mvcc_key_tie_break = dictCreate(&sdsKeyHeapPointerValueDictType);
+    sds mvcc_key = sdsnewlen(key, len);
+    char *tie_break = zmalloc(tblen + 1);
+    memcpy(tie_break, tb, tblen);
+    tie_break[tblen] = '\0';
+    if (dictReplace(rsi->mvcc_key_tie_break, mvcc_key, tie_break) == 0) sdsfree(mvcc_key);
+}
+
+/* Load an AUX field "mvcc-kc-<n>" (a batch of key clocks, see mvccKcBatchAdd()). Return C_ERR if it is not valid. */
+static int rdbLoadMVCCKeyClockBatch(rdbSaveInfo *rsi, sds raw) {
+    if (rdbSaveInfoEnsureMVCCClockMap(rsi) != C_OK) return C_ERR;
+    const char *p = raw, *end = raw + sdslen(raw);
+    while (p < end) {
+        uint64_t ts_be;
+        uint32_t keylen_be, tb_be;
+        if ((size_t)(end - p) < sizeof(ts_be) + sizeof(keylen_be) + sizeof(tb_be)) return C_ERR;
+        memcpy(&ts_be, p, sizeof(ts_be));
+        memcpy(&keylen_be, p + sizeof(ts_be), sizeof(keylen_be));
+        memcpy(&tb_be, p + sizeof(ts_be) + sizeof(keylen_be), sizeof(tb_be));
+        p += sizeof(ts_be) + sizeof(keylen_be) + sizeof(tb_be);
+        size_t keylen = ntohl(keylen_be);
+        uint32_t tb = ntohl(tb_be);
+        size_t tblen = tb ? tb - 1 : 0;
+        if ((size_t)(end - p) < keylen || (size_t)(end - p) - keylen < tblen) return C_ERR;
+        rdbSaveInfoAddMVCCKeyClock(rsi, p, keylen, ntohu64(ts_be));
+        if (tb) rdbSaveInfoSetMVCCKeyTieBreak(rsi, p, keylen, p + keylen, tblen);
+        p += keylen + tblen;
+    }
+    return C_OK;
+}
+
 /* Save the configured upstreams of a multi-master node, the state of their links and the frames of the links that
  * wait for an ACK (repl-masters, repl-runtime and repl-runtime-pending AUX fields). */
 static int rdbSaveMMUpstreamAuxFields(rio *rdb) {
@@ -1924,28 +2035,21 @@ int rdbSaveInfoAuxFields(rio *rdb, int rdbflags, rdbSaveInfo *rsi) {
                 qsort(heap, heap_size, sizeof(*heap), mvccPersistEntrySortDesc);
             }
 
-            for (unsigned long mvcc_id = 0; mvcc_id < heap_size; mvcc_id++) {
-                uint64_t ts_be = htonu64(heap[mvcc_id].ts);
-                sds auxkey = sdscatprintf(sdsempty(), "mvcc-key-%lu", mvcc_id);
-                sds auxval = sdsnewlen(&ts_be, sizeof(ts_be));
-                auxval = sdscatlen(auxval, heap[mvcc_id].key, sdslen(heap[mvcc_id].key));
-                int rc = rdbSaveAuxField(rdb, auxkey, sdslen(auxkey), auxval, sdslen(auxval));
-                sdsfree(auxkey);
-                sdsfree(auxval);
-                if (rc == -1) return -1;
-
-                dictEntry *tbe = server.mvcc_key_tie_break ? dictFind(server.mvcc_key_tie_break, heap[mvcc_id].key) : NULL;
-                char *tie_break = tbe ? dictGetVal(tbe) : NULL;
-                if (tie_break == NULL) continue;
-                uint32_t keylen_be = htonl((uint32_t)sdslen(heap[mvcc_id].key));
-                auxkey = sdscatprintf(sdsempty(), "mvcc-tb-%lu", mvcc_id);
-                auxval = sdsnewlen(&keylen_be, sizeof(keylen_be));
-                auxval = sdscatlen(auxval, heap[mvcc_id].key, sdslen(heap[mvcc_id].key));
-                auxval = sdscat(auxval, tie_break);
-                rc = rdbSaveAuxField(rdb, auxkey, sdslen(auxkey), auxval, sdslen(auxval));
-                sdsfree(auxkey);
-                sdsfree(auxval);
-                if (rc == -1) return -1;
+            mvccKcBatch batch = {.body = sdsempty(), .id = 0};
+            int rc = 0;
+            for (unsigned long i = 0; i < heap_size && rc != -1; i++) {
+                dictEntry *tbe = server.mvcc_key_tie_break ? dictFind(server.mvcc_key_tie_break, heap[i].key) : NULL;
+                const char *tie_break = tbe ? dictGetVal(tbe) : NULL;
+                if (rsi->mvcc_kc_compat)
+                    rc = mvccSaveKeyClockCompat(rdb, i, heap[i].key, heap[i].ts, tie_break);
+                else
+                    rc = mvccKcBatchAdd(rdb, &batch, heap[i].key, heap[i].ts, tie_break);
+            }
+            if (rc != -1) rc = mvccKcBatchFlush(rdb, &batch);
+            sdsfree(batch.body);
+            if (rc == -1) {
+                zfree(heap);
+                return -1;
             }
 
             if (valid_entries > heap_size) {
@@ -4360,6 +4464,12 @@ static int rdbLoadAuxFieldInfo(rdbSaveInfo *rsi, robj *auxkey, robj *auxval) {
             }
         }
     } else if (!strcasecmp(objectGetVal(auxkey), "mvcc-keys-count")) {
+        long long count = strtoll(objectGetVal(auxval), NULL, 10);
+        if (rsi && count > 0 && rdbSaveInfoEnsureMVCCClockMap(rsi) == C_OK) {
+            if (rsi->mvcc_key_tie_break == NULL) rsi->mvcc_key_tie_break = dictCreate(&sdsKeyHeapPointerValueDictType);
+            hashtableTryExpand(rsi->mvcc_key_clock, (size_t)count);
+            hashtableTryExpand(rsi->mvcc_key_tie_break, (size_t)count);
+        }
     } else if (!strcasecmp(objectGetVal(auxkey), "rreplay-seen-count")) {
         if (rsi) {
             long long count = strtoll(objectGetVal(auxval), NULL, 10);
@@ -4467,46 +4577,26 @@ static int rdbLoadAuxFieldInfo(rdbSaveInfo *rsi, robj *auxkey, robj *auxval) {
             if (rsi->mm_ops_aux == NULL) rsi->mm_ops_aux = listCreate();
             listAddNodeTail(rsi->mm_ops_aux, sdsdup(objectGetVal(auxval)));
         }
+    } else if (!strncasecmp(objectGetVal(auxkey), "mvcc-kc-", 8)) {
+        if (rsi && rdbLoadMVCCKeyClockBatch(rsi, objectGetVal(auxval)) != C_OK) return -1;
     } else if (!strncasecmp(objectGetVal(auxkey), "mvcc-tb-", 8)) {
         sds raw = objectGetVal(auxval);
         uint32_t keylen_be = 0;
         if (rsi && sdslen(raw) > sizeof(keylen_be)) {
             memcpy(&keylen_be, raw, sizeof(keylen_be));
             size_t keylen = ntohl(keylen_be);
-            if (keylen <= sdslen(raw) - sizeof(keylen_be)) {
-                if (rsi->mvcc_key_tie_break == NULL)
-                    rsi->mvcc_key_tie_break = dictCreate(&sdsKeyHeapPointerValueDictType);
-                sds mvcc_key = sdsnewlen(raw + sizeof(keylen_be), keylen);
-                size_t tblen = sdslen(raw) - sizeof(keylen_be) - keylen;
-                char *tie_break = zmalloc(tblen + 1);
-                memcpy(tie_break, raw + sizeof(keylen_be) + keylen, tblen);
-                tie_break[tblen] = '\0';
-                if (dictReplace(rsi->mvcc_key_tie_break, mvcc_key, tie_break) == 0) sdsfree(mvcc_key);
-            }
+            if (keylen <= sdslen(raw) - sizeof(keylen_be))
+                rdbSaveInfoSetMVCCKeyTieBreak(rsi, raw + sizeof(keylen_be), keylen, raw + sizeof(keylen_be) + keylen,
+                                              sdslen(raw) - sizeof(keylen_be) - keylen);
         }
     } else if (!strncasecmp(objectGetVal(auxkey), "mvcc-key-", 9)) {
         if (rsi) {
             sds raw = objectGetVal(auxval);
             if (sdslen(raw) < sizeof(uint64_t)) return -1;
             if (rdbSaveInfoEnsureMVCCClockMap(rsi) != C_OK) return -1;
-
             uint64_t ts_be = 0;
             memcpy(&ts_be, raw, sizeof(ts_be));
-            uint64_t ts = ntohu64(ts_be);
-            if (ts > rsi->mvcc_clock) rsi->mvcc_clock = ts;
-
-            sds mvcc_key = sdsnewlen(raw + sizeof(uint64_t), sdslen(raw) - sizeof(uint64_t));
-            uint64_t *clockp = zmalloc(sizeof(*clockp));
-            *clockp = ts;
-            if (dictAdd(rsi->mvcc_key_clock, mvcc_key, clockp) != DICT_OK) {
-                dictEntry *de = dictFind(rsi->mvcc_key_clock, mvcc_key);
-                if (de) {
-                    uint64_t *existing = dictGetVal(de);
-                    if (existing && ts > *existing) *existing = ts;
-                }
-                sdsfree(mvcc_key);
-                zfree(clockp);
-            }
+            rdbSaveInfoAddMVCCKeyClock(rsi, raw + sizeof(uint64_t), sdslen(raw) - sizeof(uint64_t), ntohu64(ts_be));
         }
     } else {
         return 0;
