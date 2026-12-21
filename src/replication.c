@@ -5886,8 +5886,8 @@ typedef struct mmRepairRequest {
     sds origin; /* NULL for a merge that this node needs after a restart (mm_restart_repair). */
     time_t since;
     time_t last_switch;
-    int full;  /* 1 if a full sync is necessary also when the peer is already the primary (repair of a divergence). */
-    int again; /* Cluster mode: a new request came while a merge session from the peer ran, so one more merge is necessary. */
+    int full;         /* 1 if a full sync is necessary also when the peer is already the primary (repair of a divergence). */
+    int again;        /* Cluster mode: a new request came while a merge session from the peer ran, so one more merge is necessary. */
     int session;      /* Standalone: a merge session (REPLCONF mm-first-contact of a one-way link), not a primary switch. */
     time_t link_seen; /* Standalone merge session: last time a forward link of the origin was connected to this node. */
 } mmRepairRequest;
@@ -7210,13 +7210,13 @@ typedef struct mvccKeyElems {
     mvccClock reset;
     mvccClock meta;
     dict *elems;
-    int type;         /* Type of the last write that needs a type (OBJ_HASH and so on), also when the key is now empty. -1: not known. */
-    mvccClock value;  /* Last write of the value: an element, list or stream write, a write of the full key, or a DEL. */
-    long long expire; /* Key TTL (unix ms, -1: none) that the last TTL write (meta clock) gave, also when the key is now missing. */
-    dict *groups;     /* Stream: the clock of XGROUP CREATE of each consumer group of this node (NULL: none). Not from peers. */
+    int type;              /* Type of the last write that needs a type (OBJ_HASH and so on), also when the key is now empty. -1: not known. */
+    mvccClock value;       /* Last write of the value: an element, list or stream write, a write of the full key, or a DEL. */
+    long long expire;      /* Key TTL (unix ms, -1: none) that the last TTL write (meta clock) gave, also when the key is now missing. */
+    dict *groups;          /* Stream: the clock of XGROUP CREATE of each consumer group of this node (NULL: none). Not from peers. */
     mvccStreamLast *lasts; /* Stream: the last-ID register (mvccStreamLastAdd()), by clock up and ID down. */
     uint32_t nlasts;
-    dict *fttl; /* Hash: the field TTL registers (mvccFieldTtl) of the fields (NULL: none). */
+    dict *fttl;               /* Hash: the field TTL registers (mvccFieldTtl) of the fields (NULL: none). */
     struct mvccTtlPrev *prev; /* The TTL writes before the last TTL write, by clock up (mvccTtlRegisterSet()). */
     uint32_t nprev;
     int has_before;   /* before is known. */
@@ -21725,9 +21725,9 @@ static unsigned long long mm_skip_frames = 0;      /* Own frames of a replica le
 static unsigned long long mm_skip_bytes = 0;       /* Their bytes. */
 static unsigned long long mm_loop_skip_frames = 0; /* Frames left out of the stream of a replica that put them into its stream. */
 static unsigned long long mm_loop_skip_bytes = 0;  /* Their bytes. */
-static unsigned long long mm_skip_markers = 0;    /* REPLCONF mm-skip markers sent in their place. */
-static unsigned long long mm_rx_skip_markers = 0; /* REPLCONF mm-skip markers that came on the primary link. */
-static unsigned long long mm_rx_skip_bytes = 0;   /* The stream bytes that they left out. */
+static unsigned long long mm_skip_markers = 0;     /* REPLCONF mm-skip markers sent in their place. */
+static unsigned long long mm_rx_skip_markers = 0;  /* REPLCONF mm-skip markers that came on the primary link. */
+static unsigned long long mm_rx_skip_bytes = 0;    /* The stream bytes that they left out. */
 
 static mmSkipEntry *mmSkipAt(size_t i) {
     return &mm_skip_ring[(mm_skip_head + i) % mm_skip_cap];

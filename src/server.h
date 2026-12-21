@@ -483,9 +483,9 @@ typedef enum {
 #define REPLICA_CAPA_ZSTD (1 << 5)              /* Accepts Zstd streaming-compressed replication payloads. */
 #define REPLICA_CAPA_INBAND_REPL (1 << 6)       /* Supports RDB_OPCODE_UPDATE for inline replication. */
 #define REPLICA_CAPA_COMPRESSION_MASK (REPLICA_CAPA_LZ4 | REPLICA_CAPA_ZSTD)
-#define REPLICA_CAPA_RREPLAY_PEER (1 << 7) /* Internal peer link for multi-master RREPLAY forwarding. */
-#define REPLICA_CAPA_MM_ACK (1 << 8)       /* A multi-master replica: it sends REPLCONF ACK each few ms while it applies the stream. */
-#define REPLICA_CAPA_MM_HOLD_ID (1 << 9)   /* A multi-master peer link: it reads the origin of +MMHOLD requests. */
+#define REPLICA_CAPA_RREPLAY_PEER (1 << 7)   /* Internal peer link for multi-master RREPLAY forwarding. */
+#define REPLICA_CAPA_MM_ACK (1 << 8)         /* A multi-master replica: it sends REPLCONF ACK each few ms while it applies the stream. */
+#define REPLICA_CAPA_MM_HOLD_ID (1 << 9)     /* A multi-master peer link: it reads the origin of +MMHOLD requests. */
 #define REPLICA_CAPA_MM_HOLD_STALL (1 << 10) /* A multi-master peer link: it reads the stalled peers of +MMHOLD requests. */
 #define REPLICA_CAPA_MM_REF (1 << 11)        /* A multi-master replica: it takes a reference frame (MMREF) on the forward link of its primary. */
 #define REPLICA_CAPA_MM_REF_VIA (1 << 12)    /* A multi-master peer link: it reads +MMREFVIA and sends reference frames that name a via node. */
@@ -1401,68 +1401,68 @@ typedef struct mmFlowSource {
 } mmFlowSource;
 
 typedef struct ClientReplicationData {
-    int repl_state;                      /* Replication state if this is a replica. */
-    int repl_start_cmd_stream_on_ack;    /* Install replica write handler on first ACK. */
-    int repldbfd;                        /* Replication DB file descriptor. */
-    off_t repldboff;                     /* Replication DB file offset. */
-    off_t repldbsize;                    /* Replication DB file size. */
-    sds replpreamble;                    /* Replication DB preamble. */
-    long long read_reploff;              /* Read replication offset if this is a primary. */
-    long long reploff;                   /* Applied replication offset if this is a primary. */
-    long long repl_applied;              /* Applied replication data count in querybuf, if this is a replica. */
-    int repl_applied_dbid;               /* DB selected at repl_applied in the stream, if this is a slot import. */
-    long long repl_ack_off;              /* Replication ack offset, if this is a replica. */
-    long long repl_aof_off;              /* Replication AOF fsync ack offset, if this is a replica. */
-    long long repl_ack_time;             /* Replication ack time, if this is a replica. */
-    long long repl_last_partial_write;   /* The last time the server did a partial write from the RDB child pipe to this
-                                            replica  */
-    long long psync_initial_offset;      /* FULLRESYNC reply offset other replicas
-                                            copying this replica output buffer
-                                            should use. */
-    char replid[CONFIG_RUN_ID_SIZE + 1]; /* primary replication ID (if primary). */
-    int replica_listening_port;          /* As configured with: REPLCONF listening-port */
-    char *replica_addr;                  /* Optionally given by REPLCONF ip-address */
-    sds replica_uuid;                    /* Optionally given by REPLCONF uuid */
-    unsigned long long mm_moved_id;      /* REPLCONF mm-moved: the next frame with this replay id was moved from another node. */
-    unsigned long long mm_boot;          /* REPLCONF mm-boot: the first replay id of the process of the origin of this link. */
-    list *mm_held_replies;               /* Peer link: the ACKs that wait for their frames to apply, in order. */
-    long long mm_ref_wait_ms;            /* Peer link: monotonic time (ms) when its reference frame started to wait, 0 if none. */
+    int repl_state;                          /* Replication state if this is a replica. */
+    int repl_start_cmd_stream_on_ack;        /* Install replica write handler on first ACK. */
+    int repldbfd;                            /* Replication DB file descriptor. */
+    off_t repldboff;                         /* Replication DB file offset. */
+    off_t repldbsize;                        /* Replication DB file size. */
+    sds replpreamble;                        /* Replication DB preamble. */
+    long long read_reploff;                  /* Read replication offset if this is a primary. */
+    long long reploff;                       /* Applied replication offset if this is a primary. */
+    long long repl_applied;                  /* Applied replication data count in querybuf, if this is a replica. */
+    int repl_applied_dbid;                   /* DB selected at repl_applied in the stream, if this is a slot import. */
+    long long repl_ack_off;                  /* Replication ack offset, if this is a replica. */
+    long long repl_aof_off;                  /* Replication AOF fsync ack offset, if this is a replica. */
+    long long repl_ack_time;                 /* Replication ack time, if this is a replica. */
+    long long repl_last_partial_write;       /* The last time the server did a partial write from the RDB child pipe to this
+                                                replica  */
+    long long psync_initial_offset;          /* FULLRESYNC reply offset other replicas
+                                                copying this replica output buffer
+                                                should use. */
+    char replid[CONFIG_RUN_ID_SIZE + 1];     /* primary replication ID (if primary). */
+    int replica_listening_port;              /* As configured with: REPLCONF listening-port */
+    char *replica_addr;                      /* Optionally given by REPLCONF ip-address */
+    sds replica_uuid;                        /* Optionally given by REPLCONF uuid */
+    unsigned long long mm_moved_id;          /* REPLCONF mm-moved: the next frame with this replay id was moved from another node. */
+    unsigned long long mm_boot;              /* REPLCONF mm-boot: the first replay id of the process of the origin of this link. */
+    list *mm_held_replies;                   /* Peer link: the ACKs that wait for their frames to apply, in order. */
+    long long mm_ref_wait_ms;                /* Peer link: monotonic time (ms) when its reference frame started to wait, 0 if none. */
     char mm_ref_via[CONFIG_RUN_ID_SIZE + 1]; /* Peer link: the origin ID of the primary sent with +MMREFVIA, empty if none. */
     uint64_t mm_ref_via_primary;             /* Peer link: the client ID of the primary link when +MMREFVIA was sent. */
-    int replica_version;                 /* Version on the form 0xMMmmpp. */
-    short replica_capa;                  /* Replica capabilities: REPLICA_CAPA_* bitwise OR. */
-    _Atomic(int) forkless_pending_close; /* Main thread asks the forkless save to hand this replica
-                                          * back for closing. Atomic (relaxed) since both threads access it without a lock. */
-    short replica_req;                   /* Replica requirements: REPLICA_REQ_* */
-    uint64_t associated_rdb_client_id;   /* The client id of this replica's rdb connection */
-    time_t rdb_client_disconnect_time;   /* Time of the first freeClient call on this client. Used for delaying free. */
-    listNode *ref_repl_buf_node;         /* Referenced node of replication buffer blocks,
-                                           see the definition of replBufBlock. */
-    size_t ref_block_pos;                /* Access position of referenced buffer block,
-                                           i.e. the next offset to send. */
-    sds replica_nodeid;                  /* Node id in cluster mode. */
+    int replica_version;                     /* Version on the form 0xMMmmpp. */
+    short replica_capa;                      /* Replica capabilities: REPLICA_CAPA_* bitwise OR. */
+    _Atomic(int) forkless_pending_close;     /* Main thread asks the forkless save to hand this replica
+                                              * back for closing. Atomic (relaxed) since both threads access it without a lock. */
+    short replica_req;                       /* Replica requirements: REPLICA_REQ_* */
+    uint64_t associated_rdb_client_id;       /* The client id of this replica's rdb connection */
+    time_t rdb_client_disconnect_time;       /* Time of the first freeClient call on this client. Used for delaying free. */
+    listNode *ref_repl_buf_node;             /* Referenced node of replication buffer blocks,
+                                               see the definition of replBufBlock. */
+    size_t ref_block_pos;                    /* Access position of referenced buffer block,
+                                               i.e. the next offset to send. */
+    sds replica_nodeid;                      /* Node id in cluster mode. */
 
-    replicaCompressionState *repl_compression; /* Primary-side compression state for this link, or NULL for plaintext. */
-    mmFlowSource mm_flow;                      /* Multi-master flow control: the lag of this replica (a peer). */
-    long long mm_write_end;                    /* Multi-master: the stream offset at the end of the bytes that the
-                                                  last write to the socket tried to send. */
-    unsigned long long mm_skip_boot;           /* Replica: REPLCONF mm-echo-skip, the first replay id of its process. The
-                                                  stream leaves out its own frames from this id on. 0: full stream. */
-    struct mmSkipPlan *mm_skip_plan;           /* Replica with mm_skip_boot: the next write, stream bytes and markers. */
-    sds mm_skip_out;                           /* Replica with mm_skip_boot: the marker bytes of the plan. */
-    size_t mm_skip_pending;                    /* Replica with mm_skip_boot: unsent bytes of the last marker, at the
-                                                  start of mm_skip_out. They go before the next stream byte. */
-    long long mm_skip_rx;                      /* Primary link: the length of the stream that REPLCONF mm-skip left out. */
-    long long mm_skip_note_prev;               /* Primary link: reploff before the RREPLAY frame of mm_skip_note. */
-    unsigned long long mm_skip_note_id;        /* Primary link: the replay id of mm_skip_note. */
-    char mm_skip_note[CONFIG_RUN_ID_SIZE + 1]; /* Primary link: the origin of the frame that the stream proxy feeds next,
-                                                  empty if none. */
+    replicaCompressionState *repl_compression;      /* Primary-side compression state for this link, or NULL for plaintext. */
+    mmFlowSource mm_flow;                           /* Multi-master flow control: the lag of this replica (a peer). */
+    long long mm_write_end;                         /* Multi-master: the stream offset at the end of the bytes that the
+                                                       last write to the socket tried to send. */
+    unsigned long long mm_skip_boot;                /* Replica: REPLCONF mm-echo-skip, the first replay id of its process. The
+                                                       stream leaves out its own frames from this id on. 0: full stream. */
+    struct mmSkipPlan *mm_skip_plan;                /* Replica with mm_skip_boot: the next write, stream bytes and markers. */
+    sds mm_skip_out;                                /* Replica with mm_skip_boot: the marker bytes of the plan. */
+    size_t mm_skip_pending;                         /* Replica with mm_skip_boot: unsent bytes of the last marker, at the
+                                                       start of mm_skip_out. They go before the next stream byte. */
+    long long mm_skip_rx;                           /* Primary link: the length of the stream that REPLCONF mm-skip left out. */
+    long long mm_skip_note_prev;                    /* Primary link: reploff before the RREPLAY frame of mm_skip_note. */
+    unsigned long long mm_skip_note_id;             /* Primary link: the replay id of mm_skip_note. */
+    char mm_skip_note[CONFIG_RUN_ID_SIZE + 1];      /* Primary link: the origin of the frame that the stream proxy feeds next,
+                                                       empty if none. */
     char mm_primary_origin[CONFIG_RUN_ID_SIZE + 1]; /* Primary link: the origin ID of the primary (+MMBOOT reply of the
                                                        handshake), empty if not known. */
     unsigned long long mm_primary_boot;             /* Primary link: the first replay id of the process of the primary
                                                        that accepted this link (+MMBOOT), 0 if not known. */
-    char mm_follow_replid[CONFIG_RUN_ID_SIZE + 1]; /* Replica: the replication ID of this node in the last +FULLRESYNC
-                                                      or +CONTINUE to it, empty if none. */
+    char mm_follow_replid[CONFIG_RUN_ID_SIZE + 1];  /* Replica: the replication ID of this node in the last +FULLRESYNC
+                                                       or +CONTINUE to it, empty if none. */
 } ClientReplicationData;
 
 #define MM_SKIP_PLAN_IOV 256
@@ -1861,9 +1861,9 @@ struct mmPeerCluster;
 typedef struct rreplayPendingFrame {
     unsigned long long replay_id;
     sds frame;
-    int sent_once;  /* 1 if the frame was sent on the current connection and is awaiting ACK. */
-    int moved;      /* Cluster mode: 1 if the frame was moved from the link of a node that does not own its slot (-MMMOVED). */
-    uint64_t clock; /* Cluster mode: the clock in the frame header (the lowest clock of the frame), 0 if not known. */
+    int sent_once;     /* 1 if the frame was sent on the current connection and is awaiting ACK. */
+    int moved;         /* Cluster mode: 1 if the frame was moved from the link of a node that does not own its slot (-MMMOVED). */
+    uint64_t clock;    /* Cluster mode: the clock in the frame header (the lowest clock of the frame), 0 if not known. */
     long long sent_us; /* Monotonic time (us) of the last send of the frame. */
     int applied;       /* 1 if the peer applied the frame (+MMAPPLIED) and its ACK waits for the AOF of the peer. */
     int via_ref;       /* 1 if the frame was sent on the current connection as a reference frame through a via node. */
@@ -5061,7 +5061,7 @@ void mmnextidCommand(client *c);
 #define MM_OWNER_UNKNOWN 4
 int mmOwnerActive(void);
 int mmOwnerClassify(struct serverCommand *cmd, robj **argv, int argc);
-const char *mmOwnerRejectReason(client *c, int class, int nested);
+const char *mmOwnerRejectReason(client *c, int cmd_class, int nested);
 void mmOwnerForward(client *c);
 void mmOwnerTimedOut(client *c);
 void mmOwnerNotePeerWrite(struct serverCommand *cmd, robj **argv, int argc);

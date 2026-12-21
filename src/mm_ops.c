@@ -4834,7 +4834,7 @@ static int mmoCheckKey(mmoKey *k, char **err) {
             mmoEntry *t = next, *en = MMO_LINK(t)->next;
             size_t last = 0;
             for (int first = 1; *err == NULL; first = 0) {
-                size_t pos;
+                size_t pos = 0;
                 if (en->kind == MMO_STRING || en->elem == NULL || sdscmp(en->elem, t->elem) || MMO_LINK(MMO_LINK(en)->next)->prev != en)
                     *err = zstrdup("an element list has a wrong entry");
                 else if (!mmoFindPos(k, en, &pos))
