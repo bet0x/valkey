@@ -6,6 +6,8 @@
 # Two FT.CREATE of one name on the two sides of a partition: the newer one wins on all nodes. An FT.DROPINDEX newer than
 # an FT.CREATE on the other side drops the index on all nodes; an older one is ignored. Both after a full sync with
 # merge and after a heal with the frames of the partition.
+# A FLUSHALL drops each index definition older than its clock on all nodes (also on a node that keeps a newer key), a
+# merge does not bring it back, and an FT.CREATE newer than the FLUSHALL stays on all nodes.
 
 proc mm_search_truth {r} {
     set tags {}
@@ -376,6 +378,108 @@ start_server [list overrides $mm_search_overrides] {
             }
         }
     }
+}
+}
+
+start_server [list tags {"repl modules external:skip"} overrides $mm_search_overrides] {
+start_server [list overrides $mm_search_overrides] {
+    set nodes [list [srv -1 client] [srv 0 client]]
+    lassign $nodes nodeA nodeB
+    set net [mm_net_setup {-1 0}]
+    $nodeA replicaof add {*}[mm_net_addr $net 1]
+    $nodeB replicaof add {*}[mm_net_addr $net 0]
+    wait_for_condition 100 100 {
+        [status $nodeA master_link_status] eq {up} && [status $nodeB master_link_status] eq {up}
+    } else {
+        fail "the nodes did not connect"
+    }
+
+    test {MM search: a FLUSHALL drops the older index definitions on all nodes, also on a node with a newer key, and a merge does not bring them back} {
+        $nodeA ft.create idxf ON HASH PREFIX 1 doc: SCHEMA t TAG n NUMERIC
+        for {set k 0} {$k < 10} {incr k} {
+            $nodeA hset doc:fa:$k t t[expr {$k % 10}] n $k
+            $nodeB hset doc:fb:$k t t[expr {$k % 10}] n $k
+        }
+        wait_for_condition 100 50 {
+            [$nodeB ft._list] eq {idxf}
+        } else {
+            fail "FT.CREATE did not reach nodeB"
+        }
+        wait_for_digest_match $nodes
+        mm_search_settle $nodes
+        mm_net_cut $net {0} {1} reject
+        wait_for_condition 100 100 {
+            [mm_net_links $net 0 1] == 0 && [mm_net_links $net 1 0] == 0
+        } else {
+            fail "the links are still open"
+        }
+        $nodeA flushall
+        after 2
+        $nodeB hset doc:new:1 t t1 n 1
+        mm_net_heal $net
+        wait_for_digest_match $nodes 300 100
+        foreach r $nodes {
+            assert_equal {doc:new:1} [$r keys doc:*]
+            wait_for_condition 50 100 {
+                [$r ft._list] eq {}
+            } else {
+                fail "after the heal: nodeA has {[$nodeA ft._list]}, nodeB has {[$nodeB ft._list]}"
+            }
+        }
+        $nodeA config set rreplay-pending-max-entries 10
+        $nodeB config set rreplay-pending-max-entries 10
+        mm_search_settle $nodes
+        mm_net_cut $net {0} {1} reject
+        wait_for_condition 100 100 {
+            [mm_net_links $net 0 1] == 0 && [mm_net_links $net 1 0] == 0
+        } else {
+            fail "the links are still open"
+        }
+        for {set k 0} {$k < 300} {incr k} { $nodeA set fill:a:$k [string repeat x 200] }
+        for {set k 0} {$k < 300} {incr k} { $nodeB set fill:b:$k [string repeat x 200] }
+        set full_before [expr {[status $nodeA sync_full] + [status $nodeB sync_full]}]
+        mm_net_heal $net
+        wait_for_digest_match $nodes 300 100
+        assert_morethan [expr {[status $nodeA sync_full] + [status $nodeB sync_full]}] $full_before
+        $nodeA config set rreplay-pending-max-entries 50000
+        $nodeB config set rreplay-pending-max-entries 50000
+        mm_search_settle $nodes
+        foreach r $nodes {
+            if {[$r ft._list] ne {}} {
+                fail "after the merge: nodeA has {[$nodeA ft._list]}, nodeB has {[$nodeB ft._list]}"
+            }
+        }
+    }
+
+    test {MM search: an FT.CREATE newer than a FLUSHALL of a peer stays on all nodes after the heal} {
+        mm_search_settle $nodes
+        mm_net_cut $net {0} {1} reject
+        wait_for_condition 100 100 {
+            [mm_net_links $net 0 1] == 0 && [mm_net_links $net 1 0] == 0
+        } else {
+            fail "the links are still open"
+        }
+        $nodeA flushall
+        after 2
+        $nodeB ft.create idxn ON HASH PREFIX 1 doc: SCHEMA t TAG n NUMERIC
+        mm_net_heal $net
+        wait_for_digest_match $nodes 300 100
+        assert_equal 0 [$nodeB dbsize]
+        foreach r $nodes {
+            wait_for_condition 50 100 {
+                [$r ft._list] eq {idxn}
+            } else {
+                fail "after the heal: nodeA has {[$nodeA ft._list]}, nodeB has {[$nodeB ft._list]}"
+            }
+        }
+        for {set k 0} {$k < 10} {incr k} {
+            $nodeA hset doc:na:$k t t[expr {$k % 10}] n $k
+            $nodeB hset doc:nb:$k t t[expr {($k + 1) % 10}] n [expr {$k + 10}]
+        }
+        mm_search_assert_index $nodes idxn
+    }
+
+    mm_net_stop $net
 }
 }
 }
