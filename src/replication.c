@@ -6576,12 +6576,24 @@ static unsigned long mvccFlushDeleteKeys(serverDb *db, list *victims) {
     return deleted;
 }
 
+/* Fire a MULTIMASTER_FLUSH event of modules inside an execution unit: the flush of this node runs while its command
+ * propagates, and the end of the module context must not propagate the pending commands again. */
+static void mvccFireMultiMasterFlushEvent(uint64_t subevent, ValkeyModuleMultiMasterFlushInfoV1 *mfi) {
+    enterExecutionUnit(0, 0);
+    moduleFireServerEvent(VALKEYMODULE_EVENT_MULTIMASTER_FLUSH, subevent, mfi);
+    exitExecutionUnit();
+}
+
 /* Apply a FLUSHDB (one dbid) or FLUSHALL (dbid -1) with clock ts, with LWW.
  * With delete_keys, remove only the keys that are not newer than ts. A key that the local node wrote later stays.
  * Key clocks that are not newer than ts are not necessary after the flush, so remove them.
  * A newer hash, set or sorted set loses its element writes that are older than ts.
  * In cluster mode the flush is only for the slots of the bitmap slots (NULL: all slots), and each slot keeps its own
- * flush clock: a flush of one node does not change the keys of the slots of other nodes (C8 of 008). */
+ * flush clock: a flush of one node does not change the keys of the slots of other nodes (C8 of 008).
+ * Outside cluster mode a multi-master node fires the MULTIMASTER_FLUSH start and end events of modules around the flush,
+ * with its database and clock, for the flush of a peer and for a flush that started on this node (delete_keys 0: the
+ * command already removed the keys and fired the FLUSHDB events), so that a module can apply the flush with its clock to
+ * state that is not in keys. The flush of a merge fires no event (the module builds its state after the merge load). */
 static void mvccApplyFlush(int dbid, uint64_t ts, int delete_keys, const unsigned char *slots) {
     if (ts == 0 || server.mvcc_db_flush_clock == NULL) return;
     unsigned char all[CLUSTER_SLOTS / 8];
@@ -6594,6 +6606,9 @@ static void mvccApplyFlush(int dbid, uint64_t ts, int delete_keys, const unsigne
     int first = dbid < 0 ? 0 : dbid;
     int last = dbid < 0 ? server.dbnum - 1 : dbid;
     unsigned long deleted = 0;
+    int notify = server.active_replica && server.multi_master && !server.mm_merging && !server.cluster_enabled;
+    ValkeyModuleMultiMasterFlushInfoV1 mfi = {VALKEYMODULE_MULTIMASTERFLUSHINFO_VERSION, dbid, !delete_keys, ts};
+    if (notify) mvccFireMultiMasterFlushEvent(VALKEYMODULE_SUBEVENT_MULTIMASTER_FLUSH_START, &mfi);
     mmEpochFlushApply(dbid, ts, delete_keys, slots);
 
     for (int d = first; d <= last && d < server.dbnum; d++) {
@@ -6663,6 +6678,7 @@ static void mvccApplyFlush(int dbid, uint64_t ts, int delete_keys, const unsigne
     mmOpsFlushed(dbid, slots);
     mmEpochFlushEnd();
     if (ts > server.mvcc_clock) server.mvcc_clock = ts;
+    if (notify) mvccFireMultiMasterFlushEvent(VALKEYMODULE_SUBEVENT_MULTIMASTER_FLUSH_END, &mfi);
     if (deleted) serverLog(LL_NOTICE, "MM flush: removed %lu keys that are not newer than the flush", deleted);
 }
 

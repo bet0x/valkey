@@ -552,7 +552,8 @@ typedef void (*ValkeyModuleEventLoopOneShotFunc)(void *user_data);
 #define VALKEYMODULE_EVENT_COMMAND_RESULT_FAILURE 21
 #define VALKEYMODULE_EVENT_COMMAND_RESULT_REJECTED 22
 #define VALKEYMODULE_EVENT_COMMAND_RESULT_ACL_REJECTED 23
-#define _VALKEYMODULE_EVENT_NEXT 24 /* Next event flag, should be updated if a new event added. */
+#define VALKEYMODULE_EVENT_MULTIMASTER_FLUSH 24
+#define _VALKEYMODULE_EVENT_NEXT 25 /* Next event flag, should be updated if a new event added. */
 
 typedef struct ValkeyModuleEvent {
     uint64_t id;      /* VALKEYMODULE_EVENT_... defines. */
@@ -615,7 +616,8 @@ static const ValkeyModuleEvent ValkeyModuleEvent_ReplicationRoleChanged = {VALKE
                                ValkeyModuleEvent_CommandResultSuccess = {VALKEYMODULE_EVENT_COMMAND_RESULT_SUCCESS, 1},
                                ValkeyModuleEvent_CommandResultFailure = {VALKEYMODULE_EVENT_COMMAND_RESULT_FAILURE, 1},
                                ValkeyModuleEvent_CommandResultRejected = {VALKEYMODULE_EVENT_COMMAND_RESULT_REJECTED, 1},
-                               ValkeyModuleEvent_CommandResultACLRejected = {VALKEYMODULE_EVENT_COMMAND_RESULT_ACL_REJECTED, 1};
+                               ValkeyModuleEvent_CommandResultACLRejected = {VALKEYMODULE_EVENT_COMMAND_RESULT_ACL_REJECTED, 1},
+                               ValkeyModuleEvent_MultiMasterFlush = {VALKEYMODULE_EVENT_MULTIMASTER_FLUSH, 1};
 
 /* Those are values that are used for the 'subevent' callback argument. */
 #define VALKEYMODULE_SUBEVENT_PERSISTENCE_RDB_START 0
@@ -694,6 +696,10 @@ static const ValkeyModuleEvent ValkeyModuleEvent_ReplicationRoleChanged = {VALKE
 #define VALKEYMODULE_SUBEVENT_ATOMIC_SLOT_MIGRATION_IMPORT_COMPLETED 4
 #define VALKEYMODULE_SUBEVENT_ATOMIC_SLOT_MIGRATION_EXPORT_COMPLETED 5
 #define _VALKEYMODULE_SUBEVENT_ATOMIC_SLOT_MIGRATION_NEXT 6
+
+#define VALKEYMODULE_SUBEVENT_MULTIMASTER_FLUSH_START 0
+#define VALKEYMODULE_SUBEVENT_MULTIMASTER_FLUSH_END 1
+#define _VALKEYMODULE_SUBEVENT_MULTIMASTER_FLUSH_NEXT 2
 
 /* ValkeyModuleEvent_CommandResultRejected has no subevents (subevent is always 0).
  * The rejection_context field in ValkeyModuleCommandResultInfo carries the full
@@ -782,6 +788,18 @@ typedef struct ValkeyModuleFlushInfo {
 } ValkeyModuleFlushInfoV1;
 
 #define ValkeyModuleFlushInfo ValkeyModuleFlushInfoV1
+
+#define VALKEYMODULE_MULTIMASTERFLUSHINFO_VERSION 1
+typedef struct ValkeyModuleMultiMasterFlushInfo {
+    uint64_t version; /* Not used since this structure is never passed
+                         from the module to the core right now. Here
+                         for future compatibility. */
+    int32_t dbnum;    /* Flushed database number, -1 for ALL. */
+    int32_t local;    /* 1 if the flush started on this node, else 0. */
+    uint64_t clock;   /* Multi-master write clock of the flush. */
+} ValkeyModuleMultiMasterFlushInfoV1;
+
+#define ValkeyModuleMultiMasterFlushInfo ValkeyModuleMultiMasterFlushInfoV1
 
 #define VALKEYMODULE_MODULE_CHANGE_VERSION 1
 typedef struct ValkeyModuleModuleChange {

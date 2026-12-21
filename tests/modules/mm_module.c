@@ -4,8 +4,9 @@
  * mmmod.get           the value of the last mmmod.set, or a null reply
  * mmmod.notified      [<keyspace notifications> <notifications with VALKEYMODULE_CTX_FLAGS_REPLICATED>]
  * mmmod.loads         one entry for each loading event: <subevent>:<1 if VALKEYMODULE_CTX_FLAGS_MERGE_LOADING else 0>
- * mmmod.events        one entry for each "del" keyspace notification (del:<db>:<key>) and each FLUSHDB server event
- *                     (flushdb_start:<db> and flushdb_end:<db>), in order
+ * mmmod.events        one entry for each "del" keyspace notification (del:<db>:<key>), each FLUSHDB server event
+ *                     (flushdb_start:<db> and flushdb_end:<db>) and each MULTIMASTER_FLUSH server event
+ *                     (mmflush_start:<db>:<local>:<clock> and mmflush_end:<db>:<local>:<clock>), in order
  * mmmod.reset         clear the counters, the loading events and the del and flush events
  * mmmod.clock         [<clock> <origin id>] of ValkeyModule_MultiMasterWriteClock(), or an error */
 
@@ -152,6 +153,15 @@ static void MMFlush_Callback(ValkeyModuleCtx *ctx, ValkeyModuleEvent e, uint64_t
     MMEventAdd(ValkeyModule_CreateStringPrintf(NULL, "%s:%d", name, (int)fi->dbnum));
 }
 
+/* Record each MULTIMASTER_FLUSH server event with its database (-1: all), local flag and clock. */
+static void MMMultiMasterFlush_Callback(ValkeyModuleCtx *ctx, ValkeyModuleEvent e, uint64_t sub, void *data) {
+    VALKEYMODULE_NOT_USED(ctx);
+    VALKEYMODULE_NOT_USED(e);
+    ValkeyModuleMultiMasterFlushInfo *fi = data;
+    const char *name = sub == VALKEYMODULE_SUBEVENT_MULTIMASTER_FLUSH_START ? "mmflush_start" : "mmflush_end";
+    MMEventAdd(ValkeyModule_CreateStringPrintf(NULL, "%s:%d:%d:%llu", name, (int)fi->dbnum, (int)fi->local, (unsigned long long)fi->clock));
+}
+
 int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
     VALKEYMODULE_NOT_USED(argv);
     VALKEYMODULE_NOT_USED(argc);
@@ -167,7 +177,8 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
     if (ValkeyModule_SubscribeToKeyspaceEvents(ctx, VALKEYMODULE_NOTIFY_ALL, MMKeyspace_Notification) != VALKEYMODULE_OK)
         return VALKEYMODULE_ERR;
     if (ValkeyModule_SubscribeToServerEvent(ctx, ValkeyModuleEvent_Loading, MMLoading_Callback) != VALKEYMODULE_OK ||
-        ValkeyModule_SubscribeToServerEvent(ctx, ValkeyModuleEvent_FlushDB, MMFlush_Callback) != VALKEYMODULE_OK)
+        ValkeyModule_SubscribeToServerEvent(ctx, ValkeyModuleEvent_FlushDB, MMFlush_Callback) != VALKEYMODULE_OK ||
+        ValkeyModule_SubscribeToServerEvent(ctx, ValkeyModuleEvent_MultiMasterFlush, MMMultiMasterFlush_Callback) != VALKEYMODULE_OK)
         return VALKEYMODULE_ERR;
     return VALKEYMODULE_OK;
 }

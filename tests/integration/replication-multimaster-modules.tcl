@@ -5,6 +5,8 @@
 # - the load of a full sync with merge has VALKEYMODULE_CTX_FLAGS_MERGE_LOADING, a load of the own RDB does not
 # - a flush of a peer fires a "del" for each key that it removes, and the FLUSHDB events only for a database that it
 #   makes empty
+# - a flush with a clock (of a peer or of this node) fires the MULTIMASTER_FLUSH events with its database and clock, so
+#   that a module can apply the flush to state that is not in keys (for example the index definitions of valkey-search)
 # - ValkeyModule_MultiMasterWriteClock() gives a module the write clock and the origin ID of the node, for the state of
 #   the module that it orders with last-write-wins (for example the index definitions of valkey-search)
 
@@ -140,7 +142,7 @@ start_server [list tags {"repl modules external:skip"} overrides $mm_mod_overrid
         r select 10
         assert_equal 0 [r dbsize]
         r select 9
-        set events [r mmmod.events]
+        set events [lsearch -all -inline -not -glob [r mmmod.events] mmflush*]
         assert_equal {del:9:mm:fl:old1 del:9:mm:fl:old2} [lsort [lrange $events 0 1]]
         assert_equal {flushdb_start:10 del:10:mm:fl:old3 flushdb_end:10} [lrange $events 2 end]
 
@@ -155,6 +157,39 @@ start_server [list tags {"repl modules external:skip"} overrides $mm_mod_overrid
                           {__keyevent@9__:del mm:fl:old1} {__keyevent@9__:del mm:fl:old2}] [lsort $got]
         assert_equal {__keyevent@9__:del mm:fl:marker} [lindex $got end]
         $sub close
+        $peer close
+    }
+}
+
+# Each flush with a clock fires the MULTIMASTER_FLUSH start and end events with its database and clock: a flush of a
+# peer (start before its deletes and FLUSHDB events), and a flush of this node (after its FLUSHDB events, with a new
+# clock of the node). Not on a node without multi-master.
+start_server [list tags {"repl modules external:skip"} overrides $mm_mod_overrides] {
+    test {MM modules: a flush with a clock fires the MULTIMASTER_FLUSH events with its database and clock} {
+        set peer [valkey_client]
+        assert_equal OK [$peer replconf capa rreplay-peer]
+        set origin 5555555555555555555555555555555555555555
+        set now [clock microseconds]
+        set t1 [expr {$now - 3000000}]
+        set t2 [expr {$now - 2000000}]
+        mm_peer_rreplay $peer $origin 9 1 [expr {$now - 4000000}] SET mm:mf:a v
+        r select 9
+        r mmmod.reset
+        mm_peer_rreplay $peer $origin 9 2 $t1 FLUSHDB
+        assert_equal [list mmflush_start:9:0:$t1 flushdb_start:9 del:9:mm:mf:a flushdb_end:9 mmflush_end:9:0:$t1] [r mmmod.events]
+        r mmmod.reset
+        mm_peer_rreplay $peer $origin 9 3 $t2 FLUSHALL
+        assert_equal [list mmflush_start:-1:0:$t2 mmflush_end:-1:0:$t2] [r mmmod.events]
+        r set mm:mf:b v
+        r mmmod.reset
+        r flushall
+        set events [r mmmod.events]
+        assert_equal {flushdb_start:-1 flushdb_end:-1} [lrange $events 0 1]
+        assert_equal 4 [llength $events]
+        lassign [split [lindex $events 2] :] name db local c
+        assert_equal {mmflush_start -1 1} [list $name $db $local]
+        assert_morethan $c $t2
+        assert_equal mmflush_end:-1:1:$c [lindex $events 3]
         $peer close
     }
 }
@@ -182,5 +217,12 @@ start_server [list tags {"repl modules external:skip"} overrides $mm_mod_overrid
 start_server [list tags {"repl modules external:skip"} overrides [list loadmodule $mm_mod_module]] {
     test {MM modules: a node without multi-master has no multi-master write clock} {
         assert_error {*no multi-master write clock*} {r mmmod.clock}
+    }
+
+    test {MM modules: a FLUSHALL on a node without multi-master fires no MULTIMASTER_FLUSH event} {
+        r set mm:mf:c v
+        r mmmod.reset
+        r flushall
+        assert_equal {flushdb_start:-1 flushdb_end:-1} [r mmmod.events]
     }
 }

@@ -885,6 +885,11 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
       to clients if `notify-keyspace-events` has `g`), so the module removes it from the index. If the flush removes
       all keys of a database, the node also fires the FLUSHDB start and end events of modules for that database, as
       the local command does. The flush in a full sync with merge fires neither: the merge builds the indexes again.
+    - A `FLUSHALL` or `FLUSHDB` drops each index definition of its database that is older than the flush, on each
+      node (also on a node that keeps a newer key), and each node keeps the flush with its clock (in the RDB), so a
+      merge, the AOF or an older `FT.CREATE` of a peer does not bring the definition back. An `FT.CREATE` newer than
+      the flush (on another node during a partition) stays on all nodes. The module gets the flush and its clock from
+      the server event `ValkeyModuleEvent_MultiMasterFlush` (not in cluster mode, not with the coordinator).
     - Limits: each merge builds all indexes again (an incremental update after a merge is open, T-317). A `SET` over
       an indexed hash (also without multi-master) leaves the old entry in the index (T-312).
 29. A drop of the primary link continues with a partial sync, also in a cycle of primaries (A and B replicate from each

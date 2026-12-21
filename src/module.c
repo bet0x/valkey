@@ -12938,6 +12938,7 @@ static uint64_t moduleEventVersions[] = {
     VALKEYMODULE_COMMANDRESULTINFO_VERSION,        /* VALKEYMODULE_EVENT_COMMAND_RESULT_FAILURE */
     VALKEYMODULE_COMMANDRESULTINFO_VERSION,        /* VALKEYMODULE_EVENT_COMMAND_RESULT_REJECTED */
     VALKEYMODULE_COMMANDRESULTINFO_VERSION,        /* VALKEYMODULE_EVENT_COMMAND_RESULT_ACL_REJECTED */
+    VALKEYMODULE_MULTIMASTERFLUSHINFO_VERSION,     /* VALKEYMODULE_EVENT_MULTIMASTER_FLUSH */
 };
 
 /* Register to be notified, via a callback, when the specified server event
@@ -13352,6 +13353,30 @@ static uint64_t moduleEventVersions[] = {
  *         the denied key or channel name from argv
  *       - All other ACL subevents: NULL
  *
+ * * ValkeyModuleEvent_MultiMasterFlush
+ *
+ *     Multi-master nodes only (`active-replica` and `multi-master`, not in
+ *     cluster mode). Called around each FLUSHALL or FLUSHDB that the node
+ *     applies with its multi-master write clock: a flush of a peer, and a flush
+ *     that started on this node (after its FLUSHDB events). A flush with a clock
+ *     removes only the keys that are not newer than the clock; newer keys of
+ *     other nodes stay. A module that keeps state that is not in keys (for
+ *     example an index definition with the clock of its write) can apply the
+ *     same rule to that state. The flush in a full sync with merge fires no
+ *     event. The following sub events are available:
+ *
+ *     * `VALKEYMODULE_SUBEVENT_MULTIMASTER_FLUSH_START`: before the keys of a
+ *       flush of a peer are removed (and before its FLUSHDB events, if it
+ *       removes all keys of a database)
+ *     * `VALKEYMODULE_SUBEVENT_MULTIMASTER_FLUSH_END`: after the flush
+ *
+ *     The data pointer can be casted to a ValkeyModuleMultiMasterFlushInfo
+ *     structure with the following fields:
+ *
+ *         int32_t dbnum;  // Flushed database number, -1 for ALL
+ *         int32_t local;  // 1 if the flush started on this node, else 0
+ *         uint64_t clock; // Multi-master write clock of the flush
+ *
  * The function returns VALKEYMODULE_OK if the module was successfully subscribed
  * for the specified event. If the API is called from a wrong context or unsupported event
  * is given then VALKEYMODULE_ERR is returned. */
@@ -13438,6 +13463,7 @@ int VM_IsSubEventSupported(ValkeyModuleEvent event, int64_t subevent) {
         return subevent == 0;
     case VALKEYMODULE_EVENT_COMMAND_RESULT_ACL_REJECTED:
         return subevent < 5; /* ValkeyModuleACLLogEntryReason has 5 values (0-4) */
+    case VALKEYMODULE_EVENT_MULTIMASTER_FLUSH: return subevent < _VALKEYMODULE_SUBEVENT_MULTIMASTER_FLUSH_NEXT;
     default: break;
     }
     return 0;
@@ -13527,6 +13553,10 @@ void moduleFireServerEvent(uint64_t eid, int subid, void *data) {
                 moduledata = data;
             } else if (eid == VALKEYMODULE_EVENT_ATOMIC_SLOT_MIGRATION) {
                 moduledata = data;
+            } else if (eid == VALKEYMODULE_EVENT_MULTIMASTER_FLUSH) {
+                moduledata = data;
+                ValkeyModuleMultiMasterFlushInfoV1 *mfi = data;
+                if (mfi->dbnum != -1) selectDb(ctx.client, mfi->dbnum);
             } else if (eid == VALKEYMODULE_EVENT_COMMAND_RESULT_SUCCESS ||
                        eid == VALKEYMODULE_EVENT_COMMAND_RESULT_FAILURE ||
                        eid == VALKEYMODULE_EVENT_COMMAND_RESULT_REJECTED ||
