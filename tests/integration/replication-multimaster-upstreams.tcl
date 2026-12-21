@@ -109,3 +109,63 @@ start_server {overrides {save {}}} {
 }
 }
 }
+
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no}} {
+    set A [srv -2 client]
+    set B [srv -1 client]
+    set B_host [srv -1 host]
+    set B_port [srv -1 port]
+    set C [srv 0 client]
+    set C_host [srv 0 host]
+    set C_port [srv 0 port]
+
+    test {MM: clients blocked on keys stay blocked when the node gets a primary and changes its primary peer} {
+        $A del mm:bz mm:src mm:dst mm:stream
+        $A xadd mm:stream 1-0 f v0
+        set bz [valkey_deferring_client -2]
+        set bl [valkey_deferring_client -2]
+        set xr [valkey_deferring_client -2]
+        $bz bzpopmin mm:bz 0
+        $bl blmove mm:src mm:dst LEFT RIGHT 0
+        $xr xread block 0 streams mm:stream \$
+        wait_for_blocked_clients_count 3 100 10 -2
+
+        $A replicaof add $B_host $B_port
+        $A replicaof add $C_host $C_port
+        wait_for_condition 200 100 {
+            [s -2 master_host] eq $B_host && [s -2 master_port] == $B_port &&
+            [s -2 master_link_status] eq {up} && [s -2 active_upstream_runtime_links] == 2
+        } else {
+            fail "A did not connect to B and C"
+        }
+        assert_equal 3 [s -2 blocked_clients]
+
+        $A replicaof remove $B_host $B_port
+        wait_for_condition 200 100 {
+            [s -2 master_host] eq $C_host && [s -2 master_port] == $C_port && [s -2 master_link_status] eq {up}
+        } else {
+            fail "A did not switch its primary to C"
+        }
+        assert_equal 3 [s -2 blocked_clients]
+
+        $C zadd mm:bz 1 peer
+        assert_equal {mm:bz peer 1} [$bz read]
+        $A rpush mm:src local
+        assert_equal local [$bl read]
+        $A xadd mm:stream 2-0 f v2
+        assert_equal {{mm:stream {{2-0 {f v2}}}}} [$xr read]
+        assert_equal 0 [s -2 blocked_clients]
+        wait_for_condition 100 100 {
+            [$C lrange mm:dst 0 -1] eq {local} && [$C zcard mm:bz] == 0
+        } else {
+            fail "the served writes of A did not reach C"
+        }
+        $bz close
+        $bl close
+        $xr close
+    }
+}
+}
+}

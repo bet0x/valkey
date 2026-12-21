@@ -1005,6 +1005,12 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
     peers (as during a load), so their links to it do not hold the writes of the mesh. `INFO multimaster`:
     `mm_primary_restart_notices` (notices received), `mm_primary_restart_waits` (restarts of the primary for which the
     node waited), `mm_primary_restart_timeouts` (waits that ended without the primary). Not in cluster mode.
+31. Blocked clients at a change of the primary. A multi-master node with `replica-read-only no` stays writable when it
+    gets a primary or changes its primary peer (`REPLICAOF`, `MULTIMASTER ADD` or `REMOVE`, repair of lost frames,
+    divergence repair, rotation of the upstreams, `FAILOVER`). Its clients blocked on keys (`BLPOP`, `BLMOVE`,
+    `BZPOPMIN`, `XREAD BLOCK`, module blocks) and in `WAIT` or `WAITAOF` stay blocked and get their reply as on a
+    primary: no `-UNBLOCKED` error and no disconnect. A node with `replica-read-only yes`, a plain replica and a
+    cluster node that becomes a replica (multi-master is not active on it) unblock them as upstream.
 
 ## 10) Multi-master between clusters (cluster mode)
 

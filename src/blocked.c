@@ -363,10 +363,18 @@ void replyToClientsBlockedOnShutdown(void) {
  * - If the client is read-only, and blocked by a read command we can handle, we do not unblock it.
  * - Send a -MOVED to the client in cluster-enabled mode.
  * - Send a -REDIRECT when the client has redirect capability in standalone mode.
- * - Otherwise, send a -UNBLOCKED error to the client while disconnecting it at the same time. */
+ * - Otherwise, send a -UNBLOCKED error to the client while disconnecting it at the same time.
+ *
+ * An active multi-master node with replica-read-only no stays writable when it
+ * gets a primary or changes its primary peer (REPLICAOF, MULTIMASTER ADD/REMOVE,
+ * repair of lost frames, FAILOVER): its blocked clients stay blocked and are
+ * served by a later write. A cluster node that becomes a replica is not active
+ * (replicationMMUpdateActive() runs first), so it continues here. */
 void disconnectOrRedirectAllBlockedClients(void) {
     listNode *ln;
     listIter li;
+
+    if (server.active_replica && server.multi_master && !server.repl_replica_ro) return;
 
     listRewind(server.clients, &li);
     while ((ln = listNext(&li))) {
