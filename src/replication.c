@@ -23602,7 +23602,23 @@ static void replicationMMAfterMerge(void) {
  * the RDB is from this node (mmRdbIsForeign()).
  * Also note if the RDB is the last save before a shutdown (mm-shutdown-save): then its replay queues are complete.
  * An RDB from a node that took the ID of its primary (MM off, or an older version) can have the ID of another node,
- * with a different history: use a new ID, and do not PSYNC with it. */
+ * with a different history: use a new ID, and do not PSYNC with it.
+ * The own ID of a node with an upstream becomes its secondary ID up to the loaded offset, as on a primary
+ * (restoreReplicationInfo()), with a backlog that starts after that offset: a peer that has all of the stream up to the
+ * offset (a peer that kept running) continues with a PSYNC. A peer with more of the old stream than the loaded data
+ * has (a crash, an older save, an AOF that lost its last writes) does a full sync: the new writes of this node get
+ * offsets of the old stream again, so the new ID keeps the two histories apart. */
+static void mmOwnReplidKeepForReplicas(void) {
+    if (iAmPrimary()) return;
+    memcpy(server.replid2, server.replid, sizeof(server.replid));
+    server.second_replid_offset = server.primary_repl_offset + 1;
+    changeReplicationId();
+    if (!server.repl_backlog) createReplicationBacklog();
+    server.repl_no_replicas_since = time(NULL);
+    serverLog(LL_NOTICE, "Multi-master: the peers that have the replication stream of this node up to offset %lld can continue it with a partial resynchronization (new replication ID %s).",
+              server.primary_repl_offset, server.replid);
+}
+
 void replicationMMOwnReplidAfterLoad(const rdbSaveInfo *rsi, int rsi_is_valid) {
     int foreign = mmRdbIsForeign(rsi);
     server.mm_loaded_shutdown_save = rsi != NULL && !foreign && rsi->mm_shutdown_save[0] != '\0' && !strcmp(rsi->mm_shutdown_save, rsi->mm_origin_id);
@@ -23611,7 +23627,11 @@ void replicationMMOwnReplidAfterLoad(const rdbSaveInfo *rsi, int rsi_is_valid) {
         return;
     }
     server.mm_own_replid = 1;
-    if (!rsi_is_valid || rsi == NULL || (!foreign && !strcmp(rsi->mm_own_replid, rsi->repl_id))) return;
+    if (!rsi_is_valid || rsi == NULL) return;
+    if (!foreign && !strcmp(rsi->mm_own_replid, rsi->repl_id)) {
+        mmOwnReplidKeepForReplicas();
+        return;
+    }
     if (iAmPrimary()) {
         clearReplicationId2();
     } else {

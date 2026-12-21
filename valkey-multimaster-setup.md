@@ -931,6 +931,14 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
     its own primary when that primary is also its replica: that replica follows the old ID. After a drop of its link it
     continues with a `PSYNC` with the old ID (only the same origin and the same process of it: a restarted node does a
     full sync with merge). `INFO multimaster`: `mm_kept_replica_psyncs` (such `PSYNC`s that the node accepted).
+    A peer that kept running continues with a `PSYNC` to a node that restarted from the RDB of its `SHUTDOWN` (with
+    `save` points, or `SHUTDOWN SAVE`) if it has the stream of that node up to the offset of the RDB: the restored
+    replication ID becomes the second ID of the node (`master_replid2`, up to `second_repl_offset`). The restarted
+    node itself does a full sync with merge from each upstream. A full sync of the peers stays after a restart from
+    the AOF (the AOF does not keep the frame queues, so the node does a restart repair, `mm_restart_repair`: each
+    upstream merges from it), after a crash or `SHUTDOWN NOSAVE` (also a restart repair), when the peer has more of
+    the old stream than the loaded data (an older RDB), and for the replicas of the node after a merge with changes
+    (a new replication ID).
 
 ## 10) Multi-master between clusters (cluster mode)
 
