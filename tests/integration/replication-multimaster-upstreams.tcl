@@ -169,3 +169,88 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 }
 }
 }
+
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no}} {
+    set A [srv -2 client]
+    set A_host [srv -2 host]
+    set A_port [srv -2 port]
+    set B_host [srv -1 host]
+    set B_port [srv -1 port]
+    set C [srv 0 client]
+    set C_host [srv 0 host]
+    set C_port [srv 0 port]
+
+    test {MM upstreams: a REMOVE and ADD of an upstream loses no frame of this node that its stream brings later} {
+        $C replicaof $A_host $A_port
+        $A replicaof add $B_host $B_port
+        $A replicaof add $C_host $C_port
+        wait_for_condition 200 100 {
+            [s 0 master_link_status] eq {up} && [s -2 master_port] == $B_port &&
+            [s -2 master_link_status] eq {up} && [s -2 active_upstream_runtime_links] == 2
+        } else {
+            fail "the links of A and C are not up"
+        }
+        for {set i 0} {$i < 100} {incr i} {
+            $A sadd mm:hole:s m$i
+            $A incr mm:hole:c
+        }
+        wait_for_condition 100 100 {
+            [$C scard mm:hole:s] == 100 && [$C get mm:hole:c] == 100
+        } else {
+            fail "C did not get the first writes of A"
+        }
+
+        # The stream of A to C stops: C can not authenticate to A.
+        $C config set primaryauth wrong
+        $C client kill type master
+        wait_for_condition 100 100 {
+            [s 0 master_link_status] eq {down}
+        } else {
+            fail "the primary link of C did not stop"
+        }
+
+        # Writes of A while A has no forward link to C: only the stream of A has them.
+        $A replicaof remove $C_host $C_port
+        for {set i 100} {$i < 200} {incr i} {
+            $A sadd mm:hole:s m$i
+            $A incr mm:hole:c
+        }
+        # The new forward link carries the writes of A from now on, before the stream of A brings the writes above.
+        $A replicaof add $C_host $C_port
+        for {set i 200} {$i < 300} {incr i} {
+            $A sadd mm:hole:s m$i
+            $A incr mm:hole:c
+        }
+        wait_for_condition 100 100 {
+            [$C sismember mm:hole:s m299] == 1
+        } else {
+            fail "the new forward link of A did not bring the last writes"
+        }
+
+        $C config set primaryauth ""
+        wait_for_condition 200 100 {
+            [s 0 master_link_status] eq {up} && [$C scard mm:hole:s] == 300 && [$C get mm:hole:c] == 300
+        } else {
+            fail "C lost writes of A: [$C scard mm:hole:s] set members, counter [$C get mm:hole:c]"
+        }
+        wait_for_condition 100 100 {
+            [$A debug digest] eq [$C debug digest]
+        } else {
+            fail "A and C have different data"
+        }
+        # C found the hole of the new link of A, and the stream of A filled it.
+        assert_morethan_equal [getInfoProperty [$C info multimaster] mm_link_holes] 1
+        wait_for_condition 50 100 {
+            [getInfoProperty [$C info multimaster] mm_link_holes_filled] == [getInfoProperty [$C info multimaster] mm_link_holes]
+        } else {
+            fail "the hole of the link of A stays open on C"
+        }
+        $A replicaof remove $C_host $C_port
+        $A replicaof remove $B_host $B_port
+        $C replicaof no one
+    }
+}
+}
+}

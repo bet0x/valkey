@@ -1427,6 +1427,7 @@ typedef struct ClientReplicationData {
     sds replica_uuid;                        /* Optionally given by REPLCONF uuid */
     unsigned long long mm_moved_id;          /* REPLCONF mm-moved: the next frame with this replay id was moved from another node. */
     unsigned long long mm_boot;              /* REPLCONF mm-boot: the first replay id of the process of the origin of this link. */
+    unsigned long long mm_from;              /* REPLCONF mm-from: the first replay id of the origin of this link from which the link carries all its frames. */
     list *mm_held_replies;                   /* Peer link: the ACKs that wait for their frames to apply, in order. */
     long long mm_ref_wait_ms;                /* Peer link: monotonic time (ms) when its reference frame started to wait, 0 if none. */
     char mm_ref_via[CONFIG_RUN_ID_SIZE + 1]; /* Peer link: the origin ID of the primary sent with +MMREFVIA, empty if none. */
@@ -1918,6 +1919,9 @@ typedef struct valkeyUpstreamRuntime {
     time_t mm_peer_diverged;                     /* Time of the last +MMDIVERGED reply: the digest of this upstream and of this node differ. */
     int mm_links_unsupported;                    /* 1 if this upstream replied with an error to REPLCONF mm-links. Reset on each new link. */
     int mm_boot_unsupported;                     /* 1 if this upstream replied with an error to REPLCONF mm-boot. Reset on each new link. */
+    int mm_from_unsupported;                     /* 1 if this upstream replied with an error to REPLCONF mm-from. Reset on each new link. */
+    unsigned long long own_from;                 /* The first own replay id from which each own frame goes on this link with an ACK (a queue drop raises it). */
+    unsigned long long own_from_sent;            /* The last value of REPLCONF mm-from on the current link, 0 if none. */
     int mm_waiting_unsupported;                  /* 1 if this upstream replied with an error to REPLCONF mm-waiting. Reset on each new link. */
     unsigned long long mm_waiting_sent;          /* Cluster mode: the last value of REPLCONF mm-waiting on this link, ULLONG_MAX if none. */
     int mm_cover_unsupported;                    /* 1 if this upstream replied with an error to REPLCONF mm-cover. Reset on each new link. */

@@ -538,6 +538,13 @@ static uint64_t mmFrameClock(const sds frame) {
     return 0;
 }
 
+/* Own frames of this node left the queue of runtime without an ACK (the queue cap, a repair request that empties the
+ * queue, a load of the RDB). The link carries the own frames only from the next one on: upstreamRuntimeAnnounceFrom()
+ * tells the upstream before the next frame. */
+static void upstreamRuntimeOwnFramesLost(valkeyUpstreamRuntime *runtime) {
+    runtime->own_from = server.rreplay_seq + 1;
+}
+
 static rreplayPendingFrame *upstreamRuntimeQueueReplayFrame(valkeyUpstreamRuntime *runtime, unsigned long long replay_id, const sds frame) {
     if (!upstreamRuntimeSupportsReplayQueue(runtime) || replay_id == 0 || frame == NULL) return NULL;
     if (runtime->replay_fullsync_required) {
@@ -569,6 +576,7 @@ static rreplayPendingFrame *upstreamRuntimeQueueReplayFrame(valkeyUpstreamRuntim
             listNode *first = listFirst(runtime->replay_pending_frames);
             if (first == NULL) break;
             rreplayPendingFrame *head = listNodeValue(first);
+            upstreamRuntimeOwnFramesLost(runtime);
             if (head != NULL && head->sent_once) {
                 runtime->replay_dropped_inflight++;
                 if (!head->applied) runtime->replay_dropped_unapplied++;
@@ -875,6 +883,24 @@ int replicationPrimaryReplayQueueIsFull(void) {
 
 static void queueUpstreamForwardCommand(client *c, int argc, const char **argv, const size_t *argv_lens);
 
+/* Tell the upstream the first own replay id from which this link carries each own frame (REPLCONF mm-from), on each new
+ * link and before the next frame after own frames left the queue without an ACK. The upstream does not move the
+ * progress of this node over own frames below it that it did not process (mmOriginProgressFrom()). Not in cluster mode,
+ * and not to an upstream that replied with an error (an older version). */
+static void upstreamRuntimeAnnounceFrom(valkeyUpstreamRuntime *runtime) {
+    if (!server.active_replica || !server.multi_master || server.cluster_enabled || runtime->link_client == NULL ||
+        runtime->mm_from_unsupported)
+        return;
+    unsigned long long from = runtime->own_from > server.rreplay_boot_seq ? runtime->own_from : server.rreplay_boot_seq;
+    if (from == 0 || from == runtime->own_from_sent) return;
+    char buf[32];
+    int len = ll2string(buf, sizeof(buf), (long long)from);
+    const char *argv[] = {"REPLCONF", "mm-from", buf};
+    size_t lens[] = {8, 7, (size_t)len};
+    queueUpstreamForwardCommand(runtime->link_client, 3, argv, lens);
+    runtime->own_from_sent = from;
+}
+
 /* With reply blocking, a frame that this node sends on a forward link, and the output after it, waits until the writes
  * of this node up to now are durable, as its replication stream does (getReplicationSendLimit()). In an execution unit
  * the offset is set when the unit ends (replyBlockingStampExecutionUnit()). */
@@ -899,6 +925,7 @@ static void upstreamRuntimeSendReplayFrameNow(valkeyUpstreamRuntime *runtime, rr
     }
     preExecutionOffsetPosition pos = {0};
     mmForwardLinkHoldBegin(runtime->link_client, &pos);
+    upstreamRuntimeAnnounceFrom(runtime);
     if (entry->moved) {
         char id[32];
         int id_len = ll2string(id, sizeof(id), (long long)replay_id);
@@ -976,6 +1003,7 @@ static int upstreamRuntimeTakesRef(valkeyUpstreamRuntime *runtime) {
 static void upstreamRuntimeSendRefNow(valkeyUpstreamRuntime *runtime, rreplayPendingFrame *entry, const sds ref) {
     preExecutionOffsetPosition pos = {0};
     mmForwardLinkHoldBegin(runtime->link_client, &pos);
+    upstreamRuntimeAnnounceFrom(runtime);
     runtime->link_client->flag.primary_force_reply = 1;
     addReplyProto(runtime->link_client, ref, sdslen(ref));
     runtime->link_client->flag.primary_force_reply = 0;
@@ -1187,14 +1215,18 @@ static void disconnectUpstreamForwardingLink(valkeyUpstreamRuntime *runtime, int
     runtime->reploff = (long long)runtime->replay_last_acked_id;
 }
 
-/* Free a link. Outside cluster mode the progress of the origin of the upstream goes too. In cluster mode it stays: the
+static int mmOriginProgressKeepUnlinked(sds origin);
+
+/* Free a link. Outside cluster mode the progress of the origin of the upstream goes too, except while a forward link of
+ * that origin is connected to this node: the origin still sends its frames, so the progress stays until its last link
+ * stops (mmOriginPeerLinkClosed()). In cluster mode it stays: the
  * link of the other direction (the frames of the origin to this node) is not this link, and the origin can still have
  * frames in flight to this node. It goes with REPLCONF mm-unlink or after mvcc-tombstone-max-age (mmOriginProgressCron()). */
 static void freeUpstreamRuntimeEntry(valkeyUpstreamRuntime *runtime) {
     if (runtime == NULL) return;
     mmClusterForgetRuntime(runtime);
     disconnectUpstreamForwardingLink(runtime, 1);
-    if (runtime->peer_origin_id) {
+    if (runtime->peer_origin_id && !mmOriginProgressKeepUnlinked(runtime->peer_origin_id)) {
         mmCoverForgetOrigin(runtime->peer_origin_id);
         if (!server.cluster_enabled) dictDelete(server.mm_origin_progress, runtime->peer_origin_id);
     }
@@ -1256,6 +1288,7 @@ static valkeyUpstreamRuntime *ensureUpstreamRuntimeEntry(const char *host, int p
     valkeyUpstreamRuntime *runtime = zcalloc(sizeof(*runtime));
     runtime->host = sdsnew(host);
     runtime->port = port;
+    runtime->own_from = server.rreplay_seq + 1;
     runtime->link_client = NULL;
     runtime->forward_conn = NULL;
     runtime->replybuf = NULL;
@@ -1288,6 +1321,8 @@ static valkeyUpstreamRuntime *ensureUpstreamRuntimeEntry(const char *host, int p
     runtime->mm_epoch_unsupported = 0;
     runtime->mm_links_unsupported = 0;
     runtime->mm_boot_unsupported = 0;
+    runtime->mm_from_unsupported = 0;
+    runtime->own_from_sent = 0;
     runtime->mm_waiting_unsupported = 0;
     runtime->mm_waiting_sent = ULLONG_MAX;
     runtime->mm_cover_unsupported = 0;
@@ -1465,6 +1500,7 @@ static int upstreamForwardAdvertisedPort(void) {
 }
 
 #define MM_FIRST_CONTACT_ONE_WAY_WAIT 5
+#define MM_HOLE_STREAM_WAIT_MS 1000 /* Time that the connected stream of the primary has to bring the frames of a hole. */
 
 /* Standalone: return how the repair request goes to the upstream:
  * - 0: REPLICAOF <this node>. The upstream also has this node as upstream (links_to_us), or it does not support
@@ -1553,6 +1589,7 @@ static void upstreamRuntimeRequestPeerFullResync(valkeyUpstreamRuntime *runtime)
         runtime->replay_fullsync_required = 0;
         runtime->replay_dropped_inflight = 0;
         if (runtime->replay_pending_frames) listEmpty(runtime->replay_pending_frames);
+        upstreamRuntimeOwnFramesLost(runtime);
         upstreamRuntimeAppliedReset(runtime);
     }
     serverLog(first_contact ? LL_NOTICE : LL_WARNING, "Asked upstream %s:%d to merge from this node (%s %s %d): %s%s.",
@@ -1767,6 +1804,11 @@ static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
                                   runtime->host ? runtime->host : "?", runtime->port);
                     runtime->mm_cover_unsupported = 1;
                     upstreamRuntimeEndCoverRuns(runtime);
+                } else if (strstr(line, "mm-from")) {
+                    if (!runtime->mm_from_unsupported)
+                        serverLog(LL_NOTICE, "Upstream %s:%d does not support REPLCONF mm-from. It can move the progress of this node over own frames that a new link does not carry.",
+                                  runtime->host ? runtime->host : "?", runtime->port);
+                    runtime->mm_from_unsupported = 1;
                 } else if (strstr(line, "mm-boot")) {
                     if (!runtime->mm_boot_unsupported)
                         serverLog(LL_NOTICE, "Upstream %s:%d does not support REPLCONF mm-boot. It uses only the dedupe window to find copies of frames of this node.",
@@ -1914,6 +1956,8 @@ static void connectConfiguredUpstreamForwardLink(connection *conn) {
     runtime->mm_epoch_unsupported = 0;
     runtime->mm_links_unsupported = 0;
     runtime->mm_boot_unsupported = 0;
+    runtime->mm_from_unsupported = 0;
+    runtime->own_from_sent = 0;
     runtime->mm_waiting_unsupported = 0;
     runtime->mm_waiting_sent = ULLONG_MAX;
     runtime->mm_cover_unsupported = 0;
@@ -1938,6 +1982,7 @@ static void connectConfiguredUpstreamForwardLink(connection *conn) {
 
     connSetReadHandler(conn, discardUpstreamForwardReplies);
     queueUpstreamForwardHandshake(link_client, runtime->replay_fullsync_required);
+    upstreamRuntimeAnnounceFrom(runtime);
     upstreamRuntimeRequestPeerFullResync(runtime);
     mmClusterSendMerged(runtime);
     upstreamRuntimeFlushPendingReplayQueue(runtime);
@@ -2335,6 +2380,7 @@ void replicationApplyRdbUpstreamRuntimeState(const rdbSaveInfo *rsi) {
         valkeyUpstreamRuntime *runtime = listNodeValue(qln);
         if (runtime == NULL || runtime->replay_pending_frames == NULL) continue;
         listEmpty(runtime->replay_pending_frames);
+        upstreamRuntimeOwnFramesLost(runtime);
         runtime->replay_fullsync_required = 0;
         runtime->replay_dropped_inflight = 0;
         upstreamRuntimeAppliedReset(runtime);
@@ -3163,6 +3209,10 @@ typedef struct mmOriginProgress {
     uint64_t max_clock_prev;
     uint64_t stream_run_from;
     uint64_t primary_run_from;
+    int hole; /* 1 if frames hole_lo..hole_hi of the origin are not processed and its link does not carry them. */
+    unsigned long long hole_lo;
+    unsigned long long hole_hi;
+    int unlinked; /* 1 if REPLICAOF REMOVE kept the entry because a forward link of the origin was connected. */
 } mmOriginProgress;
 
 #define MM_DIGEST_UNKNOWN 0
@@ -3187,6 +3237,11 @@ static int mmOriginDiverged(const mmOriginProgress *p) {
 
 static uint64_t mmCoverFloor(void);
 static void mmCoverForget(const char *origin, mmOriginProgress *p);
+static void mmOriginHoleDrop(sds origin, mmOriginProgress *p);
+
+static unsigned long long mm_from_holes = 0;        /* Holes: a forward link carries the frames of its origin only from a replay id above frames that this node did not process. */
+static unsigned long long mm_from_holes_filled = 0; /* Holes whose frames this node then processed from other links or a merge. */
+static unsigned long long mm_from_hole_merges = 0;  /* Holes that the stream of the primary did not fill: a full sync with merge from it. */
 
 static mmOriginProgress *mmOriginProgressLookup(sds origin, int create) {
     dictEntry *de = dictFind(server.mm_origin_progress, origin);
@@ -3208,9 +3263,14 @@ static mmOriginProgress *mmOriginProgressLookup(sds origin, int create) {
 /* The progress of the origin of the forward link c. A progress that was removed while the link stayed up (REPLICAOF
  * REMOVE of the upstream of the origin) gets the boot of the link again (REPLCONF mm-boot is sent only once on each
  * link): without it, mmOriginProgressIsCopy() does not find the copies of the frames of the origin. */
+static void mmOriginProgressCheckFrom(client *c, mmOriginProgress *p);
+
 static mmOriginProgress *mmOriginProgressOfLink(client *c) {
-    mmOriginProgress *p = mmOriginProgressLookup(c->repl_data->replica_uuid, 1);
+    mmOriginProgress *p = mmOriginProgressLookup(c->repl_data->replica_uuid, 0);
+    int created = p == NULL;
+    if (created) p = mmOriginProgressLookup(c->repl_data->replica_uuid, 1);
     if (p->boot == 0) p->boot = c->repl_data->mm_boot;
+    if (created) mmOriginProgressCheckFrom(c, p);
     return p;
 }
 
@@ -3254,15 +3314,120 @@ static int mmOriginProgressBoot(client *c, const char *value) {
     if (value[0] == '\0' || value[0] == '-' || *end != '\0' || errno != 0 || boot == 0) return C_ERR;
     sds origin = c->repl_data->replica_uuid;
     mmOriginProgress *p = mmOriginProgressLookup(origin, 1);
-    if (boot <= p->replay_id) {
-        serverLog(LL_WARNING, "Origin %s started with replay id %llu, not higher than its progress %llu on this node. The progress goes back to it.",
-                  origin, boot, p->replay_id);
-        p->replay_id = boot - 1;
-        rreplayDedupForgetOrigin(origin, boot);
+    if (p->boot != boot) {
+        if (boot <= p->replay_id) {
+            serverLog(LL_WARNING, "Origin %s started with replay id %llu, not higher than its progress %llu on this node. The progress goes back to it.",
+                      origin, boot, p->replay_id);
+            p->replay_id = boot - 1;
+            rreplayDedupForgetOrigin(origin, boot);
+        }
+        mmOriginHoleDrop(origin, p);
     }
     p->boot = boot;
     c->repl_data->mm_boot = boot;
     return C_OK;
+}
+
+/* Return 1 if this node processed each frame of the origin from lo to hi: the progress, or one processed range. */
+static int rreplaySeenCovers(sds origin, const mmOriginProgress *p, unsigned long long lo, unsigned long long hi) {
+    if (lo <= p->replay_id) lo = p->replay_id + 1;
+    if (lo > hi) return 1;
+    rreplaySeenRanges *r = rreplaySeenRangesOf(origin, 0);
+    if (r == NULL) return 0;
+    size_t i = rreplaySeenUpper(r, lo);
+    return i > 0 && r->r[i - 1].hi >= hi;
+}
+
+/* Return 1 if the origin has a hole (mmOriginProgressCheckFrom()) with frames that this node did not process yet. A
+ * hole whose frames all came on other links (the stream of the primary, a relay) or with a merge closes here. */
+static int mmOriginHoleOpen(sds origin, mmOriginProgress *p) {
+    if (!p->hole) return 0;
+    if (!rreplaySeenCovers(origin, p, p->hole_lo, p->hole_hi)) return 1;
+    serverLog(LL_NOTICE, "Origin %s: this node processed its frames %llu to %llu, which its forward link did not carry. Its progress moves again.",
+              origin, p->hole_lo, p->hole_hi);
+    p->hole = 0;
+    mm_from_holes_filled++;
+    return 0;
+}
+
+/* Check the hole of the forward link c of an origin with the progress p (REPLCONF mm-from: the link carries each frame
+ * of the origin from that replay id on). The frames of the process of the origin from the progress (or the boot) up to
+ * that replay id that this node did not process can come only on other links (the stream of the primary, a relay) or
+ * with a merge: they are a hole. While the hole is open the progress of the origin does not move (a gap): a frame of
+ * the hole that comes later is not dropped as a copy, and the GC by progress does not pass it. mmOriginHoleCron()
+ * closes it when its frames came, or queues a sync; a sync from a primary is a full sync with merge if the stream did
+ * not bring the frames (mmRepairCron()). Not in cluster mode. */
+static void mmOriginProgressCheckFrom(client *c, mmOriginProgress *p) {
+    unsigned long long from = c->repl_data->mm_from, boot = c->repl_data->mm_boot;
+    if (from == 0 || boot == 0 || server.cluster_enabled || p->boot != boot) return;
+    sds origin = c->repl_data->replica_uuid;
+    unsigned long long lo = p->replay_id + 1 > boot ? p->replay_id + 1 : boot;
+    if (from <= lo || rreplaySeenCovers(origin, p, lo, from - 1)) return;
+    if (!p->hole || lo < p->hole_lo) p->hole_lo = lo;
+    if (!p->hole || from - 1 > p->hole_hi) p->hole_hi = from - 1;
+    p->hole = 1;
+    p->gap = 1;
+    p->updated = server.unixtime;
+    mm_from_holes++;
+    serverLog(LL_WARNING, "Origin %s: its forward link carries its frames from replay id %llu, and this node did not process its frames %llu to %llu. Its progress stays until these frames come or a merge from it completes.",
+              origin, from, p->hole_lo, p->hole_hi);
+}
+
+/* REPLCONF mm-from <replay-id> on the forward link c of an origin (upstreamRuntimeAnnounceFrom() of the origin). */
+static int mmOriginProgressFrom(client *c, const char *value) {
+    char *end;
+    errno = 0;
+    unsigned long long from = strtoull(value, &end, 10);
+    if (value[0] == '\0' || value[0] == '-' || *end != '\0' || errno != 0 || from == 0) return C_ERR;
+    c->repl_data->mm_from = from;
+    mmOriginProgressCheckFrom(c, mmOriginProgressOfLink(c));
+    return C_OK;
+}
+
+static client *mmPeerLinkOf(const char *origin);
+
+/* REPLICAOF REMOVE of the upstream of origin: return 1 if the progress of the origin stays (standalone, a forward link of
+ * the origin is connected to this node), and mark it. */
+static int mmOriginProgressKeepUnlinked(sds origin) {
+    if (server.cluster_enabled || !server.active_replica || !server.multi_master) return 0;
+    mmOriginProgress *p = mmOriginProgressLookup(origin, 0);
+    if (p == NULL || mmPeerLinkOf(origin) == NULL) return 0;
+    p->unlinked = 1;
+    return 1;
+}
+
+/* The forward link c of an origin stops. If REPLICAOF REMOVE kept the progress of the origin (mmOriginProgressKeepUnlinked())
+ * and the origin has no other forward link to this node and is not the origin of an upstream now, remove the progress,
+ * as REPLICAOF REMOVE does. */
+static void replicationMMPeerLinkClosed(client *c) {
+    if (!clientIsRReplayPeerLink(c) || c->repl_data->replica_uuid == NULL || server.mm_origin_progress == NULL ||
+        server.cluster_enabled)
+        return;
+    sds origin = c->repl_data->replica_uuid;
+    mmOriginProgress *p = mmOriginProgressLookup(origin, 0);
+    if (p == NULL || !p->unlinked) return;
+    listIter li;
+    listNode *ln;
+    listRewind(server.clients, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        client *o = listNodeValue(ln);
+        if (o != c && clientIsRReplayPeerLink(o) && !o->flag.close_asap && o->repl_data->replica_uuid &&
+            !strcasecmp(o->repl_data->replica_uuid, origin))
+            return;
+    }
+    if (server.upstream_runtime) {
+        listRewind(server.upstream_runtime, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            valkeyUpstreamRuntime *rt = listNodeValue(ln);
+            if (rt->peer_origin_id && !strcasecmp(rt->peer_origin_id, origin)) {
+                p->unlinked = 0;
+                return;
+            }
+        }
+    }
+    serverLog(LL_NOTICE, "Origin %s: its last forward link to this node stopped, and it is not an upstream now. Its progress is removed.", origin);
+    mmCoverForget(origin, p);
+    dictDelete(server.mm_origin_progress, origin);
 }
 
 static void mmOriginProgressRelayed(sds origin) {
@@ -6013,6 +6178,7 @@ typedef struct mmRepairRequest {
     int again;        /* Cluster mode: a new request came while a merge session from the peer ran, so one more merge is necessary. */
     int session;      /* Standalone: a merge session (REPLCONF mm-first-contact of a one-way link), not a primary switch. */
     time_t link_seen; /* Standalone merge session: last time a forward link of the origin was connected to this node. */
+    long long hole_wait_ms; /* The peer is the primary and the origin has a hole: start of the wait for its stream (mmRepairCron()). */
 } mmRepairRequest;
 
 static list *mm_repair_queue = NULL;
@@ -6186,6 +6352,71 @@ static void mmDivergenceRepairRequest(valkeyUpstreamRuntime *runtime) {
     mmRepairRequestAdd(runtime->host, runtime->port, runtime->peer_origin_id, 1);
 }
 
+/* Return 1 if a repair sync or a merge from the origin is queued. */
+static int mmRepairQueueHasOrigin(const char *origin) {
+    if (mm_repair_queue == NULL || origin == NULL) return 0;
+    listIter li;
+    listNode *ln;
+    listRewind(mm_repair_queue, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        mmRepairRequest *r = listNodeValue(ln);
+        if (r->origin && !strcasecmp(r->origin, origin)) return 1;
+    }
+    return 0;
+}
+
+/* A repair of the origin ends. The gap of its progress ends too, except while a hole of the origin is open
+ * (mmOriginHoleOpen()). A merge from the origin (merged) has all its frames up to the snapshot, so it closes the hole. */
+static void mmOriginGapEnd(sds origin, mmOriginProgress *p, int merged) {
+    if (merged) p->hole = 0;
+    if (mmOriginHoleOpen(origin, p)) return;
+    p->gap = 0;
+}
+
+/* The hole of the origin no longer applies (a new process of the origin, or its forward link stopped: the next link
+ * tells its replay id again). The gap stays only for a queued repair. */
+static void mmOriginHoleDrop(sds origin, mmOriginProgress *p) {
+    if (!p->hole) return;
+    p->hole = 0;
+    p->gap = mmRepairQueueHasOrigin(origin);
+}
+
+static client *mmPeerLinkOf(const char *origin);
+
+/* Check the open holes (mmOriginProgressCheckFrom()). A hole whose frames came closes, and the progress moves again. A
+ * hole of an origin without a forward link is dropped: its next link tells its replay id again. Else, if no sync from the
+ * origin is queued and the origin is an upstream of this node, queue one (a merge, or the stream if the origin is the
+ * primary). For a one-way link the origin asks for the merge (REPLCONF mm-first-contact). */
+static void mmOriginHoleCron(void) {
+    if (server.mm_origin_progress == NULL || server.cluster_enabled) return;
+    dictIterator *di = dictGetSafeIterator(server.mm_origin_progress);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        mmOriginProgress *p = dictGetVal(de);
+        sds origin = dictGetKey(de);
+        if (!p->hole) continue;
+        if (!mmOriginHoleOpen(origin, p)) {
+            p->gap = mmRepairQueueHasOrigin(origin);
+            continue;
+        }
+        if (mmPeerLinkOf(origin) == NULL) {
+            mmOriginHoleDrop(origin, p);
+            continue;
+        }
+        if (mmRepairQueueHasOrigin(origin) || server.upstream_runtime == NULL) continue;
+        listIter li;
+        listNode *ln;
+        listRewind(server.upstream_runtime, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            valkeyUpstreamRuntime *rt = listNodeValue(ln);
+            if (rt->host == NULL || rt->peer_origin_id == NULL || strcasecmp(rt->peer_origin_id, origin)) continue;
+            mmRepairRequestAdd(rt->host, rt->port, origin, 0);
+            break;
+        }
+    }
+    dictReleaseIterator(di);
+}
+
 /* Do the queued repair syncs one at a time:
  * - make the peer the primary with a full sync (a merge), or wait while the sync runs
  * - when the link to it is up, the lost frames are in the local data: remove the gap.
@@ -6205,21 +6436,37 @@ static void mmRepairCron(void) {
         return;
     }
     mmRestartRepairCron();
+    mmOriginHoleCron();
     if (mmFirstContactMergeCron()) return;
     if (mm_repair_queue == NULL || listLength(mm_repair_queue) == 0) return;
     listNode *ln = listFirst(mm_repair_queue);
     mmRepairRequest *r = listNodeValue(ln);
     if (findConfiguredUpstreamNode(r->host, r->port) == NULL) {
         mmOriginProgress *p = r->origin ? mmOriginProgressLookup(r->origin, 0) : NULL;
-        if (p) p->gap = 0;
+        if (p) mmOriginGapEnd(r->origin, p, 0);
         serverLog(LL_NOTICE, "Repair sync from %s:%d removed: it is not an upstream now.", r->host, r->port);
         listDelNode(mm_repair_queue, ln);
         return;
     }
     int is_primary = server.primary_host && server.primary_port == r->port && !strcasecmp(server.primary_host, r->host);
-    if (is_primary && server.repl_state == REPL_STATE_CONNECTED && (!r->full || r->last_switch != 0)) {
+    mmOriginProgress *hp = r->origin ? mmOriginProgressLookup(r->origin, 0) : NULL;
+    int hole = hp && r->last_switch == 0 && mmOriginHoleOpen(r->origin, hp);
+    if (is_primary && hole && !r->full) {
+        if (server.repl_state != REPL_STATE_CONNECTED) {
+            r->hole_wait_ms = 0;
+            return;
+        }
+        long long now = mstime();
+        if (r->hole_wait_ms == 0) r->hole_wait_ms = now;
+        if (now - r->hole_wait_ms < MM_HOLE_STREAM_WAIT_MS) return;
+        mm_from_hole_merges++;
+        serverLog(LL_WARNING, "The stream of the primary %s:%d did not bring the frames %llu to %llu of origin %s that its forward link does not carry. A full sync with merge from it follows.",
+                  r->host, r->port, hp->hole_lo, hp->hole_hi, r->origin);
+    }
+    int need_sync = r->full || hole;
+    if (is_primary && server.repl_state == REPL_STATE_CONNECTED && (!need_sync || r->last_switch != 0)) {
         mmOriginProgress *p = r->origin ? mmOriginProgressLookup(r->origin, 0) : NULL;
-        if (p) p->gap = 0;
+        if (p) mmOriginGapEnd(r->origin, p, r->last_switch != 0);
         serverLog(LL_NOTICE, "Sync from peer %s:%d (origin %s) completed: its lost frames are repaired.", r->host, r->port,
                   r->origin ? r->origin : "-");
         listDelNode(mm_repair_queue, ln);
@@ -6230,7 +6477,7 @@ static void mmRepairCron(void) {
         listRotateHeadToTail(mm_repair_queue);
         return;
     }
-    if (is_primary && (!r->full || r->last_switch != 0)) return;
+    if (is_primary && (!need_sync || r->last_switch != 0)) return;
     if (r->last_switch != 0 && server.unixtime - r->last_switch < 5) return;
     r->last_switch = server.unixtime;
     serverLog(LL_WARNING, "Changing the primary to peer %s:%d for a full sync with merge (repair of lost frames).", r->host, r->port);
@@ -6325,10 +6572,10 @@ void replicationMMHealth(mmHealth *h) {
 }
 
 sds replicationMMOriginProgressInfo(sds info) {
-    info = sdscatprintf(info, "mm_origin_members:%llx\r\nmm_origin_closed:%d\r\nmm_mesh_closed:%d\r\nmm_repair_queue:%lu\r\nmm_restart_repair:%d\r\nmm_first_contact_requests:%llu\r\nmm_first_contact_merges:%llu\r\n",
+    info = sdscatprintf(info, "mm_origin_members:%llx\r\nmm_origin_closed:%d\r\nmm_mesh_closed:%d\r\nmm_repair_queue:%lu\r\nmm_restart_repair:%d\r\nmm_first_contact_requests:%llu\r\nmm_first_contact_merges:%llu\r\nmm_link_holes:%llu\r\nmm_link_holes_filled:%llu\r\nmm_link_hole_merges:%llu\r\n",
                         (unsigned long long)mmOriginProgressMembers(), mmOriginProgressLocalClosed(), mmOriginProgressMeshIsClosed(),
                         mm_repair_queue ? listLength(mm_repair_queue) : 0, server.mm_restart_repair, server.mm_first_contact_requests,
-                        server.mm_first_contact_merges);
+                        server.mm_first_contact_merges, mm_from_holes, mm_from_holes_filled, mm_from_hole_merges);
     int diverged = replicationMMDivergedOrigins();
     if (replicationMMDigestComparable()) info = sdscatprintf(info, "mm_digest:%016llx\r\n", (unsigned long long)mmNodeDigest());
     info = sdscatprintf(info,
@@ -18767,7 +19014,7 @@ static void mmMergeSessionDone(const char *host, int port) {
             return;
         }
         mmOriginProgress *p = r->origin ? mmOriginProgressLookup(r->origin, 0) : NULL;
-        if (p) p->gap = 0;
+        if (p) mmOriginGapEnd(r->origin, p, 1);
         serverLog(LL_NOTICE, "MM merge from peer %s:%d (origin %s) completed: its lost frames are repaired.", host, port,
                   r->origin ? r->origin : "-");
         listDelNode(mm_repair_queue, ln);
@@ -19248,7 +19495,7 @@ static int mmFirstContactMergeCron(void) {
     if (r->origin && mmPeerLinkOf(r->origin)) r->link_seen = server.unixtime;
     if (server.unixtime - r->link_seen > 60) {
         mmOriginProgress *p = r->origin ? mmOriginProgressLookup(r->origin, 0) : NULL;
-        if (p) p->gap = 0;
+        if (p) mmOriginGapEnd(r->origin, p, 0);
         serverLog(LL_NOTICE, "Merge from %s:%d removed: its origin has no forward link to this node for 60 seconds.", r->host, r->port);
         listDelNode(mm_repair_queue, ln);
         return 1;
@@ -20761,6 +21008,7 @@ void freeClientReplicationData(client *c) {
     serverAssert(!clientHasPendingIO(c));
     rreplayHeldRepliesFree(c);
     replicationMMSkipFree(c);
+    replicationMMPeerLinkClosed(c);
     if (c->repl_data->repl_compression) {
         replicaCompressionState *compression = c->repl_data->repl_compression;
         streamCompressorFree(&compression->compressor);
@@ -21016,6 +21264,18 @@ void replconfCommand(client *c) {
             }
             if (mmOriginProgressBoot(c, objectGetVal(c->argv[j + 1])) != C_OK) {
                 addReplyError(c, "Invalid REPLCONF mm-boot value");
+                return;
+            }
+            addReply(c, shared.ok);
+            return;
+        } else if (!strcasecmp(objectGetVal(c->argv[j]), "mm-from")) {
+            if (!server.active_replica || !server.multi_master || !clientIsRReplayPeerLink(c) ||
+                c->repl_data->replica_uuid == NULL || c->repl_data->mm_boot == 0) {
+                addReplyError(c, "REPLCONF mm-from is valid only on a multi-master peer link after REPLCONF mm-boot");
+                return;
+            }
+            if (mmOriginProgressFrom(c, objectGetVal(c->argv[j + 1])) != C_OK) {
+                addReplyError(c, "Invalid REPLCONF mm-from value");
                 return;
             }
             addReply(c, shared.ok);

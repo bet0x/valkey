@@ -287,6 +287,21 @@ of B for A then goes back to 0. B counts these requests in `replay_fullsync_requ
 `mm_first_contact_requests`); A counts the merges in `mm_first_contact_merges`. An upstream of an older version that
 replies an error to `REPLCONF mm-first-contact` gets `REPLICAOF <B>` as before.
 
+A new forward link does not always carry all own frames of its origin: after REPLICAOF REMOVE and ADD of an upstream
+the new link carries the writes of the node only from the ADD on, and a queue overflow drops frames. The node tells the
+upstream on each new link, and before the next frame after a drop, the first own replay id that the link carries
+(`REPLCONF mm-from`). If the upstream did not process the frames of the node between its progress and that replay id,
+it has a hole: its log shows "its forward link carries its frames from replay id ..., and this node did not process its
+frames ... to ...". The progress of the node on the upstream then does not move until the frames of the hole come on
+other links (the stream of the primary, a relay; log "this node processed its frames ... which its forward link did not
+carry") or a merge from the node completes, so a frame of the hole that comes later is not dropped as a copy. If the
+node is the primary of the upstream and its stream did not bring the frames 1 second after the stream is up, the
+upstream does a full sync with merge from it (log "The stream of the primary ... did not bring the frames"). INFO
+multimaster counts the holes in `mm_link_holes`, the holes that other links filled in `mm_link_holes_filled`, and the
+full syncs for a hole in `mm_link_hole_merges`. A REPLICAOF REMOVE keeps the progress of the origin of the removed
+upstream while that origin still has a forward link to this node. An upstream of an older version replies an error to
+`REPLCONF mm-from`, and the node does not send it again on that link.
+
 Automatic mesh: with `multi-master-auto-mesh yes` on all masters, one ADD of each new node to one node of the mesh is sufficient. The nodes exchange a table of the members and each node connects to each other node:
 
 ```bash
