@@ -750,7 +750,7 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
    - Join again: `MULTIMASTER ADD` on the removed node, or of the removed node on a node of the mesh. A new node at the address of a removed node joins in the same way.
    - A node that gets a new address (a new IP after a restart, `replica-announce-ip`, a new port) sends it on its links, and the other nodes move their upstream to the new address.
    - All nodes must reach the address of each node: the `replica-announce-ip` of the node, else the local address of its links. Set the same value of `multi-master-auto-mesh` on all masters. A node with `no` ignores the table.
-19. Each node must have its own `dir`. A multi-master node keeps its origin ID in `mm-node.local` in its `dir` (first line; the second line `gen <n>` counts its processes) and locks this file. The node writes its state files (`mm-node.local`, `repl-masters.local`, `mm-mesh.local`) with an fsync in a background thread, so a slow disk does not stop the event loop; the writes occur in order, each one in the `dir` of the time of the change, and a shutdown waits for them. A second multi-master node with the same `dir` does not start ("The dir of this node is used by another multi-master node"), and `CONFIG SET dir` or `CONFIG SET multi-master yes` with such a `dir` gives an error. A `dump.rdb` with another origin ID than `mm-node.local` (a copy of the RDB of another node) gives its data, but the node keeps its origin ID, does not take the upstreams, the replay queues and the replication ID of the RDB, repairs from its own upstreams as after a crash (merges), and logs "The RDB has the multi-master state of another node". With `multi-master-origin-id` set, the node takes the RDB as its own.
+19. Each node must have its own `dir`. A multi-master node keeps its origin ID in `mm-node.local` in its `dir` (first line; the second line `gen <n>` counts its processes) and locks this file. The node writes its state files (`mm-node.local`, `repl-masters.local`, `mm-mesh.local`) with an fsync in a background thread, so a slow disk does not stop the event loop; only the write of `mm-node.local` at the start waits for the disk (before the node takes connections), so the gen of the process is on the disk before a link; the writes occur in order, each one in the `dir` of the time of the change, and a shutdown waits for them. A second multi-master node with the same `dir` does not start ("The dir of this node is used by another multi-master node"), and `CONFIG SET dir` or `CONFIG SET multi-master yes` with such a `dir` gives an error. A `dump.rdb` with another origin ID than `mm-node.local` (a copy of the RDB of another node) gives its data, but the node keeps its origin ID, does not take the upstreams, the replay queues and the replication ID of the RDB, repairs from its own upstreams as after a crash (merges), and logs "The RDB has the multi-master state of another node". With `multi-master-origin-id` set, the node takes the RDB as its own.
 20. Treat this guide as an experimental validation setup.
 21. Flow control (`multi-master-flow-control yes`, the default). A node holds the writes of its clients while one of its
     links to a peer lags: the frames without ACK of an upstream are half of `rreplay-pending-max-entries` or more, or
@@ -1036,7 +1036,9 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
     origin sends `mm-data-from` again for that process, at least at its frame clock.
     Process tags: each process of an origin has a tag (gen, boot, floor). The gen counts the processes of the origin
     ID (second line `gen <n>` of `mm-node.local`, also in the RDB); the boot is its first replay id; the floor is its
-    clock at the start (each write of the process has a higher clock). The origin sends its tag on its forward links
+    clock at the start (each write of the process has a higher clock). At the start the node writes the gen to the
+    disk before it opens a link or takes a write (a new `mm-node.local` from a temporary file, fsync, rename, fsync of
+    the dir): a crash of the system can not make the next process take the same gen. The origin sends its tag on its forward links
     (`REPLCONF mm-data-tag`), and each node sends the tags that it knows on its forward links (`REPLCONF
     mm-data-tags`), in the stream claims, in the RDB (AUX `mm-data-cover`) and with `PSYNC` (`MM-DATA-TAGS`). A node
     that learns of a new process of an origin lowers its data cover of that origin to the floor of the process (the
@@ -1056,7 +1058,7 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
     `mm_data_cover_relay_ignored` (entries not taken: another process, no sync, a data cover below the base, or a start
     that can have lost own frames), `mm_data_cover_aof_records` (`MVCCSTATE DCOVER` records written),
     `mm_data_cover_aof_loaded` (records loaded), `mm_data_cover_fresh_asks` (`+MMDATAFRESH` replies), `mm_data_gen` and
-    `mm_data_floor` (the tag of this process), `mm_data_tag_clamps` (data covers lowered by a new process of an
+    `mm_data_floor` (the tag of this process), `mm_data_gen_synced` (the last gen that is on the disk), `mm_data_tag_clamps` (data covers lowered by a new process of an
     origin), `mm_data_tag_caps` (covers of a replica lowered by its tags for a filtered RDB or `MM-SWITCH`), and
     `data_gen` and `data_boot` (the tag of the origin) in each `mm_origin_<n>` line.
     `DEBUG MM-STREAM-DROP <count>` drops the next frames of the stream of the primary, and `DEBUG MM-MERGE-COVER-OFF 1`

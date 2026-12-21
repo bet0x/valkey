@@ -141,6 +141,7 @@ int RDBGeneratedByReplication = 0;
 static int mm_node_fd = -1;
 static char mm_node_origin[CONFIG_RUN_ID_SIZE + 1];
 static uint64_t mm_node_gen; /* The gen line of mm-node.local (replicationMMNodeSave()), 0: none. */
+static _Atomic unsigned long long mm_node_gen_synced; /* The last gen that is on the disk (INFO mm_data_gen_synced). */
 static char mm_retired_origin[CONFIG_RUN_ID_SIZE + 1];
 static uint64_t mm_retired_clock = 0;
 static char mm_rdb_origin[CONFIG_RUN_ID_SIZE + 1];
@@ -3186,22 +3187,37 @@ static int isValidReplicationUUID(sds uuid) {
 
 /* Lock mm-node.local in the dir while the node runs with multi-master, and read the origin ID that it holds.
  * Two nodes must not use one dir: they write the RDB, the AOF and the multi-master files of each other.
+ * The start-up write replaces the file (replicationMMNodeSaveAtStart()) with a file that the node locked before, so a
+ * lock is valid only if the path still names the locked file: else the lock is taken again on the new file.
  * Return C_ERR if another process has the lock. */
 int replicationMMNodeLock(void) {
     if (mm_node_fd != -1) return C_OK;
 #if !defined(__sun)
-    int fd = open(MM_NODE_FILENAME, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
-    if (fd == -1) {
-        serverLog(LL_WARNING, "Can't open %s in order to acquire a lock: %s", MM_NODE_FILENAME, strerror(errno));
-        return C_ERR;
-    }
-    if (flock(fd, LOCK_EX | LOCK_NB) == -1) {
-        if (errno == EWOULDBLOCK)
-            serverLog(LL_WARNING, "The dir of this node is used by another multi-master node (%s is locked). Each node must have its own dir.", MM_NODE_FILENAME);
-        else
-            serverLog(LL_WARNING, "Impossible to lock %s: %s", MM_NODE_FILENAME, strerror(errno));
+    int fd = -1;
+    for (int tries = 0; fd == -1; tries++) {
+        fd = open(MM_NODE_FILENAME, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+        if (fd == -1) {
+            serverLog(LL_WARNING, "Can't open %s in order to acquire a lock: %s", MM_NODE_FILENAME, strerror(errno));
+            return C_ERR;
+        }
+        if (flock(fd, LOCK_EX | LOCK_NB) == -1) {
+            if (errno == EWOULDBLOCK)
+                serverLog(LL_WARNING, "The dir of this node is used by another multi-master node (%s is locked). Each node must have its own dir.", MM_NODE_FILENAME);
+            else
+                serverLog(LL_WARNING, "Impossible to lock %s: %s", MM_NODE_FILENAME, strerror(errno));
+            close(fd);
+            return C_ERR;
+        }
+        struct stat locked, path;
+        if (fstat(fd, &locked) == 0 && stat(MM_NODE_FILENAME, &path) == 0 && locked.st_dev == path.st_dev &&
+            locked.st_ino == path.st_ino)
+            break;
         close(fd);
-        return C_ERR;
+        fd = -1;
+        if (tries >= 10) {
+            serverLog(LL_WARNING, "Impossible to lock %s: another process replaces it.", MM_NODE_FILENAME);
+            return C_ERR;
+        }
     }
     char buf[128];
     ssize_t n = pread(fd, buf, sizeof(buf) - 1, 0);
@@ -3268,38 +3284,104 @@ static int replicationMMNodeFsync(int fd) {
 
 /* Flush mm-node.local to the disk in a background thread, then close args[0], a second descriptor of the file. It is
  * not a copy of the locked descriptor: a copy keeps the lock until it is closed, so the node could not use the dir
- * again at once. An fsync can take seconds on a busy disk, and the node writes the file at start-up and in commands
- * (CONFIG SET dir, a new origin ID). */
+ * again at once. args[1] is the gen in the written content: it is on the disk after the flush. */
 static void replicationMMNodeSyncJob(void *args[]) {
     int fd = (int)(intptr_t)args[0];
-    if (replicationMMNodeFsync(fd) == -1) serverLog(LL_WARNING, "Unable to flush %s to the disk: %s", MM_NODE_FILENAME, strerror(errno));
+    if (replicationMMNodeFsync(fd) == -1)
+        serverLog(LL_WARNING, "Unable to flush %s to the disk: %s", MM_NODE_FILENAME, strerror(errno));
+    else
+        atomic_store_explicit(&mm_node_gen_synced, (unsigned long long)(uintptr_t)args[1], memory_order_relaxed);
     close(fd);
 }
 
-/* Write the origin ID of this node to mm-node.local when it changed, and the count of its processes (a second line
- * "gen <n>", the gen of the process tag, spec 007 D15 rule 13) when it is known and changed. An older version reads
- * only the first line. The flush to the disk occurs in a background thread (replicationMMNodeSyncJob()); if the file
- * can not be opened again, it occurs here. */
+/* The content of mm-node.local: the origin ID of this node, and the count of its processes (a second line "gen <n>",
+ * the gen of the process tag, spec 007 D15 rule 13) when it is known. An older version reads only the first line.
+ * Return the length. */
+static size_t replicationMMNodeContent(char *buf, size_t size) {
+    memcpy(buf, server.mm_origin_id, CONFIG_RUN_ID_SIZE);
+    buf[CONFIG_RUN_ID_SIZE] = '\n';
+    size_t len = CONFIG_RUN_ID_SIZE + 1;
+    if (mm_dcover.own_gen) len += snprintf(buf + len, size - len, "gen %llu\n", (unsigned long long)mm_dcover.own_gen);
+    return len;
+}
+
+/* Write the origin ID and the gen to mm-node.local when one of them changed. The flush to the disk occurs in a
+ * background thread (replicationMMNodeSyncJob()): an fsync can take seconds on a busy disk, and the node writes the
+ * file in commands (CONFIG SET dir, CONFIG SET multi-master yes, a new origin ID). If the file can not be opened again,
+ * the flush occurs here. The start-up write is replicationMMNodeSaveAtStart(). */
 void replicationMMNodeSave(void) {
     if (mm_node_fd == -1 || server.mm_origin_id[0] == '\0' ||
         (!strcmp(mm_node_origin, server.mm_origin_id) && mm_node_gen == mm_dcover.own_gen))
         return;
     char buf[CONFIG_RUN_ID_SIZE + 64];
-    memcpy(buf, server.mm_origin_id, CONFIG_RUN_ID_SIZE);
-    buf[CONFIG_RUN_ID_SIZE] = '\n';
-    size_t len = CONFIG_RUN_ID_SIZE + 1;
-    if (mm_dcover.own_gen) len += snprintf(buf + len, sizeof(buf) - len, "gen %llu\n", (unsigned long long)mm_dcover.own_gen);
+    size_t len = replicationMMNodeContent(buf, sizeof(buf));
     if (ftruncate(mm_node_fd, 0) == -1 || pwrite(mm_node_fd, buf, len, 0) != (ssize_t)len) {
         serverLog(LL_WARNING, "Unable to write the origin ID to %s: %s", MM_NODE_FILENAME, strerror(errno));
         return;
     }
     int fd = open(MM_NODE_FILENAME, O_RDONLY | O_CLOEXEC);
     if (fd != -1) {
-        bioCreateLazyFreeJob(replicationMMNodeSyncJob, 1, (void *)(intptr_t)fd);
+        bioCreateLazyFreeJob(replicationMMNodeSyncJob, 2, (void *)(intptr_t)fd, (void *)(uintptr_t)mm_dcover.own_gen);
     } else if (replicationMMNodeFsync(mm_node_fd) == -1) {
         serverLog(LL_WARNING, "Unable to write the origin ID to %s: %s", MM_NODE_FILENAME, strerror(errno));
         return;
+    } else {
+        atomic_store_explicit(&mm_node_gen_synced, (unsigned long long)mm_dcover.own_gen, memory_order_relaxed);
     }
+    memcpy(mm_node_origin, server.mm_origin_id, sizeof(mm_node_origin));
+    mm_node_gen = mm_dcover.own_gen;
+}
+
+/* Write content to a new mm-node.local: a temporary file that the node locks first, fsync, rename, fsync of the dir.
+ * The locked descriptor of the old file is then closed: another process that locks the old file finds that the path
+ * names another file and locks again (replicationMMNodeLock()). Return C_ERR, with the old file kept, if a step before
+ * the rename failed. */
+static int replicationMMNodeReplace(const char *buf, size_t len) {
+    const char *tmp = MM_NODE_FILENAME ".tmp";
+    int fd = open(tmp, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd == -1) {
+        serverLog(LL_WARNING, "Unable to open '%s' for writing: %s", tmp, strerror(errno));
+        return C_ERR;
+    }
+    int err = 0;
+    errno = 0;
+    if (flock(fd, LOCK_EX | LOCK_NB) == -1 || pwrite(fd, buf, len, 0) != (ssize_t)len || replicationMMNodeFsync(fd) == -1)
+        err = errno ? errno : EIO;
+    if (err == 0 && rename(tmp, MM_NODE_FILENAME) == -1) err = errno;
+    if (err) {
+        serverLog(LL_WARNING, "Unable to write '%s': %s", tmp, strerror(err));
+        close(fd);
+        unlink(tmp);
+        return C_ERR;
+    }
+    close(mm_node_fd);
+    mm_node_fd = fd;
+    int dirfd = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dirfd == -1 || fsync(dirfd) == -1)
+        serverLog(LL_WARNING, "Unable to flush the dir of %s to the disk: %s", MM_NODE_FILENAME, strerror(errno));
+    if (dirfd != -1) close(dirfd);
+    return C_OK;
+}
+
+/* Write mm-node.local at start-up and wait until it is on the disk, before the node opens a link or takes a write. The
+ * gen of this process must be on the disk first: else a crash of the system can lose it, the next process takes the
+ * same gen, and a peer that did not see this process counts its writes below the floor of the next process as present
+ * (spec 007 D15 rule 13). The file is replaced atomically (replicationMMNodeReplace()): a crash in the write leaves the
+ * old file. If the replace fails, the file is written in place with an fsync. This is one wait at start-up; the later
+ * writes flush in the background (replicationMMNodeSave()). */
+static void replicationMMNodeSaveAtStart(void) {
+    if (mm_node_fd == -1 || server.mm_origin_id[0] == '\0' ||
+        (!strcmp(mm_node_origin, server.mm_origin_id) && mm_node_gen == mm_dcover.own_gen))
+        return;
+    char buf[CONFIG_RUN_ID_SIZE + 64];
+    size_t len = replicationMMNodeContent(buf, sizeof(buf));
+    if (replicationMMNodeReplace(buf, len) == C_ERR &&
+        (ftruncate(mm_node_fd, 0) == -1 || pwrite(mm_node_fd, buf, len, 0) != (ssize_t)len ||
+         replicationMMNodeFsync(mm_node_fd) == -1)) {
+        serverLog(LL_WARNING, "Unable to write the origin ID to %s: %s", MM_NODE_FILENAME, strerror(errno));
+        return;
+    }
+    atomic_store_explicit(&mm_node_gen_synced, (unsigned long long)mm_dcover.own_gen, memory_order_relaxed);
     memcpy(mm_node_origin, server.mm_origin_id, sizeof(mm_node_origin));
     mm_node_gen = mm_dcover.own_gen;
 }
@@ -3373,7 +3455,7 @@ void replicationInitOrigin(void) {
     mmDataTagStartup();
     if (server.active_replica && server.multi_master) mmOriginRetireOld();
     if (server.active_replica && server.multi_master) mmDataEpoch();
-    replicationMMNodeSave();
+    replicationMMNodeSaveAtStart();
     if (server.active_replica && server.multi_master) serverLog(LL_NOTICE, "Multi-master origin ID: %s", server.mm_origin_id);
     if (server.multi_master && !mmClusterProto()) mmMeshLoad();
 }
@@ -7577,11 +7659,12 @@ sds replicationMMDataCoverInfo(sds info) {
                         "mm_data_cover_link_raises:%llu\r\nmm_data_cover_merge_raises:%llu\r\nmm_data_cover_stream_raises:%llu\r\n"
                         "mm_data_cover_relay_raises:%llu\r\nmm_data_cover_relay_claims:%llu\r\nmm_data_cover_relay_ignored:%llu\r\n"
                         "mm_data_cover_aof_records:%llu\r\nmm_data_cover_aof_loaded:%llu\r\nmm_data_cover_fresh_asks:%llu\r\n"
-                        "mm_data_gen:%llu\r\nmm_data_floor:%llu\r\nmm_data_tag_clamps:%llu\r\nmm_data_tag_caps:%llu\r\n",
+                        "mm_data_gen:%llu\r\nmm_data_gen_synced:%llu\r\nmm_data_floor:%llu\r\nmm_data_tag_clamps:%llu\r\nmm_data_tag_caps:%llu\r\n",
                         (unsigned long long)mmDataCoverOwn(), mm_dcover.primary_epoch[0] != '\0', mmDataCoverUnanchored(),
                         mm_dcover.floor_unknown, mmDataEpoch(), mm_dcover.primary_epoch[0] ? mm_dcover.primary_epoch : "-", mm_dcover.link_raises, mm_dcover.merge_raises, mm_dcover.stream_raises,
                         mm_dcover.relay_raises, mm_dcover.relay_claims, mm_dcover.relay_ignored, mm_dcover.aof_records, mm_dcover.aof_loaded,
-                        mm_dcover.fresh_asks, (unsigned long long)mm_dcover.own_gen, (unsigned long long)mm_dcover.own_floor,
+                        mm_dcover.fresh_asks, (unsigned long long)mm_dcover.own_gen,
+                        atomic_load_explicit(&mm_node_gen_synced, memory_order_relaxed), (unsigned long long)mm_dcover.own_floor,
                         mm_dcover.clamps, mm_dcover.tag_caps);
 }
 

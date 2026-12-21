@@ -802,12 +802,30 @@ proc mm_log_ms {line} {
     return [expr {(([scan $h %d] * 60 + [scan $m %d]) * 60 + [scan $sec %d]) * 1000 + [scan $ms %d]}]
 }
 
-start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes enable-protected-configs yes mm-node-fsync-delay 3000000}} {
-    test {MM node flushes mm-node.local to the disk in the background, at start-up and after CONFIG SET dir} {
+# The start-up write of mm-node.local waits for the disk (the gen of the process must be on the disk before a link or a
+# write), the writes of commands flush in the background. With a flush delay of 3 s the node gets ready only after the
+# flush, and the first reply shows the gen of the process as flushed; CONFIG SET dir still returns at once. The node has
+# no data and a configured origin ID, so the gen of the next process comes only from mm-node.local.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes enable-protected-configs yes mm-node-fsync-delay 3000000 multi-master-origin-id 7a6e0d3c5b4a39281706f5e4d3c2b1a098877665}} {
+    test {MM node: the gen of the process is on the disk before the node takes a link, also after a crash restart} {
+        set gen [status r mm_data_gen]
+        assert_morethan $gen 0
+        assert_equal $gen [status r mm_data_gen_synced]
+        set dir [lindex [r config get dir] 1]
+        assert_equal "gen $gen" [lindex [split [exec cat $dir/mm-node.local] "\n"] 1]
+        assert_equal 0 [file exists $dir/mm-node.local.tmp]
+        r set mm:gen:k v
+        exec kill -9 [srv 0 pid]
+        restart_server 0 true false
+        assert_equal [expr {$gen + 1}] [status r mm_data_gen]
+        assert_equal [expr {$gen + 1}] [status r mm_data_gen_synced]
         set log [srv 0 stdout]
-        set init [mm_log_ms [exec grep "Server initialized" $log]]
-        set ready [mm_log_ms [lindex [split [exec grep "Ready to accept connections" $log] "\n"] 0]]
-        assert_range [expr {$ready - $init}] 0 1500
+        set init [mm_log_ms [lindex [split [exec grep "Server initialized" $log] "\n"] end]]
+        set ready [mm_log_ms [lindex [split [exec grep "Ready to accept connections" $log] "\n"] end]]
+        assert_morethan_equal [expr {$ready - $init}] 2900
+    }
+
+    test {MM node flushes mm-node.local to the disk in the background after CONFIG SET dir} {
         set dir [lindex [r config get dir] 1]
         assert_equal [status r mm_origin_id] [lindex [split [exec cat $dir/mm-node.local] "\n"] 0]
         set new $dir/moved
