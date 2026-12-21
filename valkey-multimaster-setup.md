@@ -230,6 +230,17 @@ valkey-cli -p 6383 REPLICAOF ADD 127.0.0.1 6380
 
 `MULTIMASTER ADD <host> <port>` and `MULTIMASTER REMOVE <host> <port>` are the same as `REPLICAOF ADD` and `REPLICAOF REMOVE`.
 
+A new upstream gets the data that this node has from before the link. The forward link carries only the writes from
+now on, so when the node has data (keys, key clocks or functions), the ADD (also an upstream that the automatic mesh
+or the repair request of a peer adds) asks the new upstream to do a full sync with merge from this node, as soon as the
+upstream also has this node as upstream (its forward link to this node is connected). The log shows "it is a new
+upstream and does not have the writes of this node from before the link", INFO multimaster counts it in
+`mm_first_contact_requests`, and `repair_pending=1` stays on the `master_<n>` line until the upstream is an online
+replica of this node. A node without a primary also does a full sync with merge from its first upstream, so after a
+REPLICAOF REMOVE and ADD again on both sides (a split and a join) each side gets the writes of the other side. Empty
+nodes (a new mesh) send no request. A one-way link (B has A as upstream, A does not have B) gets no request: the merge
+would make B an upstream of A.
+
 Automatic mesh: with `multi-master-auto-mesh yes` on all masters, one ADD of each new node to one node of the mesh is sufficient. The nodes exchange a table of the members and each node connects to each other node:
 
 ```bash

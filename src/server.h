@@ -1897,6 +1897,7 @@ typedef struct valkeyUpstreamRuntime {
     unsigned long long mm_clock_sent;            /* Total REPLCONF mm-clock heartbeats sent to this upstream. */
     int repair_pending;                          /* 1 after a sync request for lost frames, until this upstream is an online replica of this node. */
     time_t repair_requested_at;                  /* Time of the first sync request for lost frames. */
+    int first_contact;                           /* 1 while the repair request is for the writes of this node from before the link (a new upstream). */
     long long repair_sent_ms;                    /* Cluster mode: time of the last REPLCONF mm-repair to the peer. */
     sds merged_token;                            /* Cluster mode: token of a merge from the peer that completed, to confirm with REPLCONF mm-merged. */
     list *replay_pending_frames;                 /* Pending outbound replay frames awaiting ACK on peer-forward links. */
@@ -2666,6 +2667,7 @@ struct valkeyServer {
     unsigned long long mm_clock_skew_refused_writes;             /* Local writes refused because of mm-max-clock-skew. */
     unsigned long long mm_divergence_detected;                   /* Confirmed divergences with a peer. */
     unsigned long long mm_divergence_repairs;                    /* Repair syncs that this node asked for after a divergence. */
+    unsigned long long mm_first_contact_requests;                /* Merge requests to new upstreams for the writes from before the link. */
     int mm_own_replid;                                           /* 1 if server.replid is the own ID of this node (MM): no other node has this history. */
     unsigned long long mm_merge_changes_last;                    /* Changes that the last full sync with merge made to the local data. */
     long long mm_merge_last_ms;                                  /* Time of the merge step of the last full sync with merge. */

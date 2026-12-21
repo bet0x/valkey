@@ -975,3 +975,77 @@ mm_start_two_clusters 1 1 1 1 {tags {"repl external:skip cluster"}} {
         restart_server -3 true false
     }
 } 0
+
+proc mm_first_contact_state {nodes} {
+    lmap n $nodes {list [$n dbsize] [status $n mm_digest] [status $n mm_status] [status $n mm_repair_queue]}
+}
+
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 mm-divergence-confirm-time 2}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 mm-divergence-confirm-time 2}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 mm-divergence-confirm-time 2}} {
+    set nodeA [srv -2 client]
+    set nodeB [srv -1 client]
+    set nodeC [srv 0 client]
+    set nodes [list $nodeA $nodeB $nodeC]
+    set addrs [list [srv -2 host] [srv -2 port] [srv -1 host] [srv -1 port] [srv 0 host] [srv 0 port]]
+    foreach {i j} {0 1 0 2 1 0 1 2 2 0 2 1} {
+        [lindex $nodes $i] replicaof add [lindex $addrs [expr {2 * $j}]] [lindex $addrs [expr {2 * $j + 1}]]
+    }
+
+    test {MM merge: a new upstream of a node that has a primary gets the writes of that node from before the link} {
+        wait_for_condition 100 100 {
+            [lsort -unique [lmap n $nodes {status $n master_link_status}]] eq {up}
+        } else {
+            fail "the mesh did not come up"
+        }
+        foreach k {1 2 3} {$nodeA set fc:base:$k v$k}
+        wait_for_condition 100 100 {
+            [lsort -unique [lmap n $nodes {$n dbsize}]] eq {3}
+        } else {
+            fail "the base keys did not get to all nodes"
+        }
+        $nodeC replicaof remove [lindex $addrs 0] [lindex $addrs 1]
+        $nodeC replicaof remove [lindex $addrs 2] [lindex $addrs 3]
+        $nodeA replicaof remove [lindex $addrs 4] [lindex $addrs 5]
+        $nodeB replicaof remove [lindex $addrs 4] [lindex $addrs 5]
+        for {set k 0} {$k < 40} {incr k} {
+            $nodeA set fc:a:$k a$k
+            $nodeC set fc:c:$k c$k
+        }
+        $nodeA del fc:base:1
+        $nodeC set fc:base:2 c
+        wait_for_condition 100 100 {
+            [$nodeB dbsize] == 42 && [$nodeB get fc:a:39] eq {a39}
+        } else {
+            fail "B did not get the writes of A"
+        }
+        assert_equal 43 [$nodeC dbsize]
+        assert_equal {} [$nodeA get fc:c:0]
+        $nodeA replicaof add [lindex $addrs 4] [lindex $addrs 5]
+        $nodeB replicaof add [lindex $addrs 4] [lindex $addrs 5]
+        $nodeC replicaof add [lindex $addrs 0] [lindex $addrs 1]
+        $nodeC replicaof add [lindex $addrs 2] [lindex $addrs 3]
+        wait_for_condition 300 100 {
+            [lsort -unique [lmap n $nodes {$n dbsize}]] eq {82} &&
+            [llength [lsort -unique [lmap n $nodes {status $n mm_digest}]]] == 1 &&
+            [lsort -unique [lmap n $nodes {status $n mm_status}]] eq {ok} &&
+            [lsort -unique [lmap n $nodes {status $n mm_repair_queue}]] eq {0}
+        } else {
+            fail "the nodes did not converge after the new upstreams: [mm_first_contact_state $nodes]"
+        }
+        foreach n $nodes {
+            for {set k 0} {$k < 40} {incr k} {
+                assert_equal a$k [$n get fc:a:$k]
+                assert_equal c$k [$n get fc:c:$k]
+            }
+            assert_equal 0 [$n exists fc:base:1]
+            assert_equal c [$n get fc:base:2]
+            assert_equal v3 [$n get fc:base:3]
+        }
+        assert_morethan [status $nodeC mm_first_contact_requests] 0
+        after 3000
+        foreach n $nodes {assert_equal ok [status $n mm_status]}
+    }
+}
+}
+}

@@ -157,6 +157,8 @@ static int upstreamRuntimeIsCurrentPrimary(const valkeyUpstreamRuntime *runtime)
 }
 
 static int addConfiguredUpstreamEndpoint(const char *host, int port);
+static void mmUpstreamFirstContact(const char *host, int port);
+static void mmUpstreamFirstContactAsk(valkeyUpstreamRuntime *runtime);
 static int isValidReplicationUUID(sds uuid);
 static void clearConfiguredUpstreams(void);
 static void upstreamRuntimeTrackReplaySent(valkeyUpstreamRuntime *runtime, unsigned long long replay_id);
@@ -780,10 +782,12 @@ static void upstreamRuntimeUpdateReplicatesFromUs(void) {
         } else if (runtime->links_to_us && upstreamRuntimeLinkIsUp(runtime) && server.unixtime - runtime->links_to_us_seen > 60) {
             runtime->links_to_us = 0;
         }
+        mmUpstreamFirstContactAsk(runtime);
         if (seen && runtime->repair_pending && server.unixtime > runtime->repair_requested_at) {
             runtime->repair_pending = 0;
-            serverLog(LL_NOTICE, "Upstream %s:%d is an online replica of this node: the lost frames are repaired.",
-                      runtime->host, runtime->port);
+            serverLog(LL_NOTICE, "Upstream %s:%d is an online replica of this node: %s.", runtime->host, runtime->port,
+                      runtime->first_contact ? "it has the writes of this node from before the link" : "the lost frames are repaired");
+            runtime->first_contact = 0;
         }
         if (seen) {
             runtime->replicates_from_us = 1;
@@ -1468,7 +1472,12 @@ static void upstreamRuntimeRequestPeerFullResync(valkeyUpstreamRuntime *runtime)
         queueUpstreamForwardCommand(runtime->link_client, 3, argv, argv_lens);
     }
 
-    runtime->replay_fullsync_requests++;
+    int first_contact = runtime->first_contact && !runtime->replay_fullsync_required;
+    runtime->first_contact = first_contact;
+    if (first_contact)
+        server.mm_first_contact_requests++;
+    else
+        runtime->replay_fullsync_requests++;
     if (!runtime->repair_pending) runtime->repair_requested_at = server.unixtime;
     runtime->repair_pending = 1;
     if (runtime->replay_fullsync_required) {
@@ -1477,9 +1486,36 @@ static void upstreamRuntimeRequestPeerFullResync(valkeyUpstreamRuntime *runtime)
         if (runtime->replay_pending_frames) listEmpty(runtime->replay_pending_frames);
         upstreamRuntimeAppliedReset(runtime);
     }
-    serverLog(LL_WARNING, "Asked upstream %s:%d to merge from this node (%s %s %d): it can miss frames of this node.",
+    serverLog(first_contact ? LL_NOTICE : LL_WARNING, "Asked upstream %s:%d to merge from this node (%s %s %d): %s.",
               runtime->host ? runtime->host : "?", runtime->port, server.cluster_enabled ? "REPLCONF mm-repair" : "REPLICAOF",
-              host, port);
+              host, port, first_contact ? "it is a new upstream and does not have the writes of this node from before the link" : "it can miss frames of this node");
+}
+
+/* A new upstream (REPLICAOF ADD, MULTIMASTER ADD, REPLICAOF <host> <port> with multi-master, also the repair request of a
+ * peer, an upstream of the mesh). The forward link to it carries only the writes of this node from now on. If this node
+ * has data (keys, key clocks or functions), mark the entry: mmUpstreamFirstContactAsk() asks the upstream to merge from
+ * this node. In cluster mode each link does its own first contact merge. */
+static void mmUpstreamFirstContact(const char *host, int port) {
+    if (!server.active_replica || !server.multi_master || server.cluster_enabled) return;
+    if (dbTotalServerKeyCount() == 0 && (server.mvcc_key_clock == NULL || dictSize(server.mvcc_key_clock) == 0) &&
+        functionsLibNum() == 0)
+        return;
+    listNode *ln = findUpstreamRuntimeNode(host, port);
+    if (ln == NULL) return;
+    valkeyUpstreamRuntime *runtime = listNodeValue(ln);
+    runtime->first_contact = 1;
+    mmUpstreamFirstContactAsk(runtime);
+}
+
+/* Ask a new upstream to merge from this node (the repair request of lost frames, sent again on each new link until the
+ * upstream is an online replica of this node), when the upstream also has this node as upstream (links_to_us): only
+ * then the merge does not add a link that the operator did not configure. The upstream marks a gap for the origin of
+ * this node, so no GC by progress removes a tombstone that the merge needs. */
+static void mmUpstreamFirstContactAsk(valkeyUpstreamRuntime *runtime) {
+    if (!runtime->first_contact || runtime->repair_pending || !runtime->links_to_us) return;
+    runtime->repair_requested_at = server.unixtime;
+    runtime->repair_pending = 1;
+    upstreamRuntimeRequestPeerFullResync(runtime);
 }
 
 static void mmDivergenceRepairRequest(valkeyUpstreamRuntime *runtime);
@@ -4607,7 +4643,9 @@ static void mmMeshReply(valkeyUpstreamRuntime *runtime, const char *p, size_t le
 }
 
 static int mmAddUpstream(char *host, int port) {
+    int added = findConfiguredUpstreamNode(host, port) == NULL;
     if (addConfiguredUpstreamEndpoint(host, port) != C_OK) return C_ERR;
+    if (added) mmUpstreamFirstContact(host, port);
     if (server.primary_host == NULL) replicationSetPrimary(host, port, 0, true);
     return C_OK;
 }
@@ -6026,9 +6064,9 @@ void replicationMMHealth(mmHealth *h) {
 }
 
 sds replicationMMOriginProgressInfo(sds info) {
-    info = sdscatprintf(info, "mm_origin_members:%llx\r\nmm_origin_closed:%d\r\nmm_mesh_closed:%d\r\nmm_repair_queue:%lu\r\nmm_restart_repair:%d\r\n",
+    info = sdscatprintf(info, "mm_origin_members:%llx\r\nmm_origin_closed:%d\r\nmm_mesh_closed:%d\r\nmm_repair_queue:%lu\r\nmm_restart_repair:%d\r\nmm_first_contact_requests:%llu\r\n",
                         (unsigned long long)mmOriginProgressMembers(), mmOriginProgressLocalClosed(), mmOriginProgressMeshIsClosed(),
-                        mm_repair_queue ? listLength(mm_repair_queue) : 0, server.mm_restart_repair);
+                        mm_repair_queue ? listLength(mm_repair_queue) : 0, server.mm_restart_repair, server.mm_first_contact_requests);
     int diverged = replicationMMDivergedOrigins();
     if (replicationMMDigestComparable()) info = sdscatprintf(info, "mm_digest:%016llx\r\n", (unsigned long long)mmNodeDigest());
     info = sdscatprintf(info,
@@ -25168,10 +25206,12 @@ static void mmUpstreamCommand(client *c, const char *name) {
     }
     if (getRangeLongFromObjectOrReply(c, c->argv[3], 0, 65535, &port, "Invalid master port") != C_OK) return;
     if (add) {
+        int added = findConfiguredUpstreamNode(host, port) == NULL;
         if (addConfiguredUpstreamEndpoint(host, port) != C_OK) {
             addReplyError(c, "Failed to add upstream endpoint");
             return;
         }
+        if (added) mmUpstreamFirstContact(host, port);
         if (server.primary_host == NULL) replicationSetPrimary(host, port, 0, true);
         mmMeshCommandAdd(host, port);
     } else {
@@ -25449,16 +25489,19 @@ void replicaofCommand(client *c) {
             int repair = server.active_replica && clientIsRReplayPeerLink(c) && c->repl_data->replica_uuid;
             if (repair && addressIsWildcard(repair_host) && connAddrPeerName(c->conn, peer_ip, sizeof(peer_ip), NULL) != -1)
                 repair_host = peer_ip;
+            int added = findConfiguredUpstreamNode(repair ? repair_host : objectGetVal(c->argv[1]), port) == NULL;
             if (addConfiguredUpstreamEndpoint(repair ? repair_host : objectGetVal(c->argv[1]), port) != C_OK) {
                 addReplyError(c, "Failed to add upstream endpoint");
                 return;
             }
             if (repair) {
+                if (added) mmUpstreamFirstContact(repair_host, port);
                 mmRepairRequestAdd(repair_host, port, c->repl_data->replica_uuid, 0);
                 addReply(c, shared.ok);
                 return;
             }
 
+            if (added) mmUpstreamFirstContact(objectGetVal(c->argv[1]), port);
             mmMeshCommandAdd(objectGetVal(c->argv[1]), port);
             if (server.primary_host == NULL) {
                 replicationSetPrimary(objectGetVal(c->argv[1]), port, 0, true);
