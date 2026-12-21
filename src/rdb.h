@@ -290,6 +290,8 @@ int rdbSaveRio(compressionAlgo compression_algo, int req, int rdbver, rio *rdb, 
 ssize_t rdbSaveFunctions(rio *rdb);
 int rdbSaveInfoAuxFields(rio *rdb, int rdbflags, rdbSaveInfo *rsi);
 int rdbSaveInfoReplAuxFields(rio *rdb, rdbSaveInfo *rsi);
+sds rdbMMShutdownStateEncode(rdbSaveInfo *rsi);
+int rdbMMShutdownStateDecode(sds state, rdbSaveInfo *rsi);
 ssize_t rdbSaveAuxFieldStrStr(rio *rdb, char *key, char *val);
 ssize_t rdbSaveAuxFieldStrInt(rio *rdb, char *key, long long val);
 rdbSaveInfo *rdbPopulateSaveInfo(rdbSaveInfo *rsi);

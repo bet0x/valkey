@@ -1644,6 +1644,172 @@ static int rdbSaveInfoEnsureMVCCClockMap(rdbSaveInfo *rsi) {
     return rsi->mvcc_key_clock != NULL ? C_OK : C_ERR;
 }
 
+/* Save the configured upstreams of a multi-master node, the state of their links and the frames of the links that
+ * wait for an ACK (repl-masters, repl-runtime and repl-runtime-pending AUX fields). */
+static int rdbSaveMMUpstreamAuxFields(rio *rdb) {
+    unsigned long upstream_count = server.upstreams ? listLength(server.upstreams) : 0;
+    if (rdbSaveAuxFieldStrInt(rdb, "repl-masters-count", upstream_count) == -1) return -1;
+    if (upstream_count) {
+        listIter li;
+        listNode *ln;
+        unsigned long upstream_id = 0;
+
+        listRewind(server.upstreams, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            valkeyUpstream *upstream = listNodeValue(ln);
+            if (upstream == NULL || upstream->host == NULL) continue;
+
+            sds auxkey = sdscatprintf(sdsempty(), "repl-master-%lu", upstream_id);
+            sds auxval = sdscatprintf(sdsempty(), "%s|%d", upstream->host, upstream->port);
+            int rc = rdbSaveAuxField(rdb, auxkey, sdslen(auxkey), auxval, sdslen(auxval));
+            sdsfree(auxkey);
+            sdsfree(auxval);
+            if (rc == -1) return -1;
+            upstream_id++;
+        }
+    }
+
+    unsigned long runtime_count = server.upstream_runtime ? listLength(server.upstream_runtime) : 0;
+    if (rdbSaveAuxFieldStrInt(rdb, "repl-runtime-count", runtime_count) == -1) return -1;
+    unsigned long runtime_pending_count = 0;
+    int runtime_pending_truncated = 0;
+    if (runtime_count) {
+        listIter li;
+        listNode *ln;
+        unsigned long runtime_id = 0;
+
+        listRewind(server.upstream_runtime, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            if (runtime_id >= RDB_REPL_RUNTIME_MAX) break;
+            valkeyUpstreamRuntime *runtime = listNodeValue(ln);
+            if (runtime == NULL || runtime->host == NULL) continue;
+
+            sds auxkey = sdscatprintf(sdsempty(), "repl-runtime-%lu", runtime_id);
+            int repair_flags = (runtime->replay_fullsync_required ? 1 : 0) | (runtime->repair_pending ? 2 : 0);
+            sds auxval = sdscatprintf(sdsempty(), "%s|%d|%llu|%llu|%llu|%llu|%llu|%d",
+                                      runtime->host, runtime->port,
+                                      runtime->replay_last_sent_id, runtime->replay_last_acked_id,
+                                      runtime->replay_tx_frames, runtime->replay_rx_frames, runtime->replay_ack_frames,
+                                      repair_flags);
+            int rc = rdbSaveAuxField(rdb, auxkey, sdslen(auxkey), auxval, sdslen(auxval));
+            sdsfree(auxkey);
+            sdsfree(auxval);
+            if (rc == -1) return -1;
+
+            if (runtime->replay_pending_frames) {
+                listIter pli;
+                listNode *pln;
+                listRewind(runtime->replay_pending_frames, &pli);
+                while ((pln = listNext(&pli)) != NULL) {
+                    if (runtime_pending_count >= RDB_REPL_RUNTIME_PENDING_MAX) {
+                        runtime_pending_truncated = 1;
+                        break;
+                    }
+                    rreplayPendingFrame *pending = listNodeValue(pln);
+                    if (pending == NULL || pending->replay_id == 0 || pending->frame == NULL) continue;
+
+                    sds pending_key = sdscatprintf(sdsempty(), "repl-runtime-pending-%lu", runtime_pending_count);
+                    uint64_t runtime_idx_be = htonu64((uint64_t)runtime_id);
+                    uint64_t replay_id_be = htonu64((uint64_t)pending->replay_id);
+                    sds pending_val = sdsnewlen(&runtime_idx_be, sizeof(runtime_idx_be));
+                    pending_val = sdscatlen(pending_val, &replay_id_be, sizeof(replay_id_be));
+                    pending_val = sdscatlen(pending_val, pending->frame, sdslen(pending->frame));
+                    rc = rdbSaveAuxField(rdb, pending_key, sdslen(pending_key), pending_val, sdslen(pending_val));
+                    sdsfree(pending_key);
+                    sdsfree(pending_val);
+                    if (rc == -1) return -1;
+                    runtime_pending_count++;
+                }
+            }
+            runtime_id++;
+        }
+
+        if (runtime_count > RDB_REPL_RUNTIME_MAX) {
+            serverLog(LL_WARNING,
+                      "Truncated MM runtime persistence to %d entries (had %lu)",
+                      RDB_REPL_RUNTIME_MAX, runtime_count);
+        }
+    }
+    if (rdbSaveAuxFieldStrInt(rdb, "repl-runtime-pending-count", runtime_pending_count) == -1) return -1;
+    if (runtime_pending_truncated) {
+        serverLog(LL_WARNING,
+                  "Truncated MM runtime pending replay persistence to %d entries",
+                  RDB_REPL_RUNTIME_PENDING_MAX);
+    }
+    return 1;
+}
+
+/* Save the state of a multi-master node that is not data or MVCC state: the progress of the convergence check, the
+ * origin ID, the replay ids, the processed frames, the own replication ID, the mark of the last save before a shutdown
+ * (with RDBFLAGS_SHUTDOWN) and the dedupe keys of the frames. */
+static int rdbSaveMMNodeAuxFields(rio *rdb, int rdbflags) {
+    sds slot_applied = replicationMMSlotAppliedAux();
+    if (slot_applied) {
+        int ret = rdbSaveAuxField(rdb, "mm-slot-applied", 15, slot_applied, sdslen(slot_applied));
+        sdsfree(slot_applied);
+        if (ret == -1) return -1;
+    }
+    if (server.active_replica && server.multi_master) {
+        if (rdbSaveAuxFieldStrStr(rdb, "mm-origin-id", server.mm_origin_id) == -1) return -1;
+        if (rdbSaveAuxFieldStrInt(rdb, "mm-replay-seq", (long long)server.rreplay_seq) == -1) return -1;
+        if (server.mm_frame_clock && rdbSaveAuxFieldStrInt(rdb, "mm-frame-clock", (long long)server.mm_frame_clock) == -1) return -1;
+        sds applied = replicationMMAppliedAux();
+        if (applied) {
+            int ret = rdbSaveAuxField(rdb, "mm-applied", 10, applied, sdslen(applied));
+            sdsfree(applied);
+            if (ret == -1) return -1;
+        }
+        sds seen = replicationMMSeenAux();
+        if (seen) {
+            int ret = rdbSaveAuxField(rdb, "mm-seen", 7, seen, sdslen(seen));
+            sdsfree(seen);
+            if (ret == -1) return -1;
+        }
+        sds cover = replicationMMCoverAux();
+        int cover_ret = rdbSaveAuxField(rdb, "mm-cover", 8, cover, sdslen(cover));
+        sdsfree(cover);
+        if (cover_ret == -1) return -1;
+        if (server.mm_own_replid && rdbSaveAuxFieldStrStr(rdb, "mm-own-replid", server.replid) == -1) return -1;
+        sds synced = replicationMMClusterSyncedAux();
+        if (synced) {
+            int ret = rdbSaveAuxField(rdb, "mm-cluster-synced", 17, synced, sdslen(synced));
+            sdsfree(synced);
+            if (ret == -1) return -1;
+        }
+        if ((rdbflags & RDBFLAGS_SHUTDOWN) && server.mm_restart_repair == 0 &&
+            rdbSaveAuxFieldStrStr(rdb, "mm-shutdown-save", server.mm_origin_id) == -1) return -1;
+    }
+
+    unsigned long replay_seen_count = server.rreplay_seen_order ? listLength(server.rreplay_seen_order) : 0;
+    if (rdbSaveAuxFieldStrInt(rdb, "rreplay-seen-count", replay_seen_count) == -1) return -1;
+    if (replay_seen_count) {
+        listIter li;
+        listNode *ln;
+        unsigned long replay_seen_id = 0;
+
+        listRewind(server.rreplay_seen_order, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            if (replay_seen_id >= RDB_RREPLAY_SEEN_MAX_ENTRIES) break;
+
+            sds dedup_key = listNodeValue(ln);
+            if (dedup_key == NULL || sdslen(dedup_key) == 0) continue;
+
+            sds auxkey = sdscatprintf(sdsempty(), "rreplay-seen-%lu", replay_seen_id);
+            int rc = rdbSaveAuxField(rdb, auxkey, sdslen(auxkey), dedup_key, sdslen(dedup_key));
+            sdsfree(auxkey);
+            if (rc == -1) return -1;
+            replay_seen_id++;
+        }
+
+        if (replay_seen_count > RDB_RREPLAY_SEEN_MAX_ENTRIES) {
+            serverLog(LL_WARNING,
+                      "Truncated RREPLAY dedupe persistence to %d entries (had %lu)",
+                      RDB_RREPLAY_SEEN_MAX_ENTRIES, replay_seen_count);
+        }
+    }
+    return 1;
+}
+
 /* Save the replication AUX fields (stream db, replication ID and offset). */
 int rdbSaveInfoReplAuxFields(rio *rdb, rdbSaveInfo *rsi) {
     serverAssert(rsi != NULL);
@@ -1668,96 +1834,7 @@ int rdbSaveInfoAuxFields(rio *rdb, int rdbflags, rdbSaveInfo *rsi) {
     if (rsi) {
         if (rdbSaveInfoReplAuxFields(rdb, rsi) == -1) return -1;
         if (rdbSaveAuxFieldStrInt(rdb, "mvcc-clock", server.mvcc_clock) == -1) return -1;
-        unsigned long upstream_count = server.upstreams ? listLength(server.upstreams) : 0;
-        if (rdbSaveAuxFieldStrInt(rdb, "repl-masters-count", upstream_count) == -1) return -1;
-        if (upstream_count) {
-            listIter li;
-            listNode *ln;
-            unsigned long upstream_id = 0;
-
-            listRewind(server.upstreams, &li);
-            while ((ln = listNext(&li)) != NULL) {
-                valkeyUpstream *upstream = listNodeValue(ln);
-                if (upstream == NULL || upstream->host == NULL) continue;
-
-                sds auxkey = sdscatprintf(sdsempty(), "repl-master-%lu", upstream_id);
-                sds auxval = sdscatprintf(sdsempty(), "%s|%d", upstream->host, upstream->port);
-                int rc = rdbSaveAuxField(rdb, auxkey, sdslen(auxkey), auxval, sdslen(auxval));
-                sdsfree(auxkey);
-                sdsfree(auxval);
-                if (rc == -1) return -1;
-                upstream_id++;
-            }
-        }
-
-        unsigned long runtime_count = server.upstream_runtime ? listLength(server.upstream_runtime) : 0;
-        if (rdbSaveAuxFieldStrInt(rdb, "repl-runtime-count", runtime_count) == -1) return -1;
-        unsigned long runtime_pending_count = 0;
-        int runtime_pending_truncated = 0;
-        if (runtime_count) {
-            listIter li;
-            listNode *ln;
-            unsigned long runtime_id = 0;
-
-            listRewind(server.upstream_runtime, &li);
-            while ((ln = listNext(&li)) != NULL) {
-                if (runtime_id >= RDB_REPL_RUNTIME_MAX) break;
-                valkeyUpstreamRuntime *runtime = listNodeValue(ln);
-                if (runtime == NULL || runtime->host == NULL) continue;
-
-                sds auxkey = sdscatprintf(sdsempty(), "repl-runtime-%lu", runtime_id);
-                int repair_flags = (runtime->replay_fullsync_required ? 1 : 0) | (runtime->repair_pending ? 2 : 0);
-                sds auxval = sdscatprintf(sdsempty(), "%s|%d|%llu|%llu|%llu|%llu|%llu|%d",
-                                          runtime->host, runtime->port,
-                                          runtime->replay_last_sent_id, runtime->replay_last_acked_id,
-                                          runtime->replay_tx_frames, runtime->replay_rx_frames, runtime->replay_ack_frames,
-                                          repair_flags);
-                int rc = rdbSaveAuxField(rdb, auxkey, sdslen(auxkey), auxval, sdslen(auxval));
-                sdsfree(auxkey);
-                sdsfree(auxval);
-                if (rc == -1) return -1;
-
-                if (runtime->replay_pending_frames) {
-                    listIter pli;
-                    listNode *pln;
-                    listRewind(runtime->replay_pending_frames, &pli);
-                    while ((pln = listNext(&pli)) != NULL) {
-                        if (runtime_pending_count >= RDB_REPL_RUNTIME_PENDING_MAX) {
-                            runtime_pending_truncated = 1;
-                            break;
-                        }
-                        rreplayPendingFrame *pending = listNodeValue(pln);
-                        if (pending == NULL || pending->replay_id == 0 || pending->frame == NULL) continue;
-
-                        sds pending_key = sdscatprintf(sdsempty(), "repl-runtime-pending-%lu", runtime_pending_count);
-                        uint64_t runtime_idx_be = htonu64((uint64_t)runtime_id);
-                        uint64_t replay_id_be = htonu64((uint64_t)pending->replay_id);
-                        sds pending_val = sdsnewlen(&runtime_idx_be, sizeof(runtime_idx_be));
-                        pending_val = sdscatlen(pending_val, &replay_id_be, sizeof(replay_id_be));
-                        pending_val = sdscatlen(pending_val, pending->frame, sdslen(pending->frame));
-                        rc = rdbSaveAuxField(rdb, pending_key, sdslen(pending_key), pending_val, sdslen(pending_val));
-                        sdsfree(pending_key);
-                        sdsfree(pending_val);
-                        if (rc == -1) return -1;
-                        runtime_pending_count++;
-                    }
-                }
-                runtime_id++;
-            }
-
-            if (runtime_count > RDB_REPL_RUNTIME_MAX) {
-                serverLog(LL_WARNING,
-                          "Truncated MM runtime persistence to %d entries (had %lu)",
-                          RDB_REPL_RUNTIME_MAX, runtime_count);
-            }
-        }
-        if (rdbSaveAuxFieldStrInt(rdb, "repl-runtime-pending-count", runtime_pending_count) == -1) return -1;
-        if (runtime_pending_truncated) {
-            serverLog(LL_WARNING,
-                      "Truncated MM runtime pending replay persistence to %d entries",
-                      RDB_REPL_RUNTIME_PENDING_MAX);
-        }
-
+        if (rdbSaveMMUpstreamAuxFields(rdb) == -1) return -1;
         unsigned long mvcc_count = server.mvcc_key_clock ? dictSize(server.mvcc_key_clock) : 0;
         if (rdbSaveAuxFieldStrInt(rdb, "mvcc-keys-count", mvcc_count) == -1) return -1;
         server.mvcc_rdb_clock_entries_dropped_last_save = 0;
@@ -1825,71 +1902,8 @@ int rdbSaveInfoAuxFields(rio *rdb, int rdbflags, rdbSaveInfo *rsi) {
 
         if (replicationMVCCSaveAuxFields(rdb) == -1) return -1;
         if (replicationMMFuncSaveAux(rdb) == -1) return -1;
-        sds slot_applied = replicationMMSlotAppliedAux();
-        if (slot_applied) {
-            int ret = rdbSaveAuxField(rdb, "mm-slot-applied", 15, slot_applied, sdslen(slot_applied));
-            sdsfree(slot_applied);
-            if (ret == -1) return -1;
-        }
         if (replicationMMRules() && rdbSaveAuxFieldStrInt(rdb, "mm-rules", 1) == -1) return -1;
-        if (server.active_replica && server.multi_master) {
-            if (rdbSaveAuxFieldStrStr(rdb, "mm-origin-id", server.mm_origin_id) == -1) return -1;
-            if (rdbSaveAuxFieldStrInt(rdb, "mm-replay-seq", (long long)server.rreplay_seq) == -1) return -1;
-            if (server.mm_frame_clock && rdbSaveAuxFieldStrInt(rdb, "mm-frame-clock", (long long)server.mm_frame_clock) == -1) return -1;
-            sds applied = replicationMMAppliedAux();
-            if (applied) {
-                int ret = rdbSaveAuxField(rdb, "mm-applied", 10, applied, sdslen(applied));
-                sdsfree(applied);
-                if (ret == -1) return -1;
-            }
-            sds seen = replicationMMSeenAux();
-            if (seen) {
-                int ret = rdbSaveAuxField(rdb, "mm-seen", 7, seen, sdslen(seen));
-                sdsfree(seen);
-                if (ret == -1) return -1;
-            }
-            sds cover = replicationMMCoverAux();
-            int cover_ret = rdbSaveAuxField(rdb, "mm-cover", 8, cover, sdslen(cover));
-            sdsfree(cover);
-            if (cover_ret == -1) return -1;
-            if (server.mm_own_replid && rdbSaveAuxFieldStrStr(rdb, "mm-own-replid", server.replid) == -1) return -1;
-            sds synced = replicationMMClusterSyncedAux();
-            if (synced) {
-                int ret = rdbSaveAuxField(rdb, "mm-cluster-synced", 17, synced, sdslen(synced));
-                sdsfree(synced);
-                if (ret == -1) return -1;
-            }
-            if ((rdbflags & RDBFLAGS_SHUTDOWN) && server.mm_restart_repair == 0 &&
-                rdbSaveAuxFieldStrStr(rdb, "mm-shutdown-save", server.mm_origin_id) == -1) return -1;
-        }
-
-        unsigned long replay_seen_count = server.rreplay_seen_order ? listLength(server.rreplay_seen_order) : 0;
-        if (rdbSaveAuxFieldStrInt(rdb, "rreplay-seen-count", replay_seen_count) == -1) return -1;
-        if (replay_seen_count) {
-            listIter li;
-            listNode *ln;
-            unsigned long replay_seen_id = 0;
-
-            listRewind(server.rreplay_seen_order, &li);
-            while ((ln = listNext(&li)) != NULL) {
-                if (replay_seen_id >= RDB_RREPLAY_SEEN_MAX_ENTRIES) break;
-
-                sds dedup_key = listNodeValue(ln);
-                if (dedup_key == NULL || sdslen(dedup_key) == 0) continue;
-
-                sds auxkey = sdscatprintf(sdsempty(), "rreplay-seen-%lu", replay_seen_id);
-                int rc = rdbSaveAuxField(rdb, auxkey, sdslen(auxkey), dedup_key, sdslen(dedup_key));
-                sdsfree(auxkey);
-                if (rc == -1) return -1;
-                replay_seen_id++;
-            }
-
-            if (replay_seen_count > RDB_RREPLAY_SEEN_MAX_ENTRIES) {
-                serverLog(LL_WARNING,
-                          "Truncated RREPLAY dedupe persistence to %d entries (had %lu)",
-                          RDB_RREPLAY_SEEN_MAX_ENTRIES, replay_seen_count);
-            }
-        }
+        if (rdbSaveMMNodeAuxFields(rdb, rdbflags) == -1) return -1;
     }
     if (rdbSaveAuxFieldStrInt(rdb, "aof-base", aof_base) == -1) return -1;
 
@@ -4156,6 +4170,256 @@ void rdbFreeStreamReader(rio *rdb, streamReader *reader) {
     streamReaderFree(reader);
 }
 
+/* Fill rsi from one AUX field that holds replication or multi-master state. Return 1 if the field is one of them,
+ * 0 if not, -1 if its value is not valid. */
+static int rdbLoadAuxFieldInfo(rdbSaveInfo *rsi, robj *auxkey, robj *auxval) {
+    if (!strcasecmp(objectGetVal(auxkey), "repl-stream-db")) {
+        if (rsi) rsi->repl_stream_db = atoi(objectGetVal(auxval));
+    } else if (!strcasecmp(objectGetVal(auxkey), "repl-id")) {
+        if (rsi && sdslen(objectGetVal(auxval)) == CONFIG_RUN_ID_SIZE) {
+            memcpy(rsi->repl_id, objectGetVal(auxval), CONFIG_RUN_ID_SIZE + 1);
+            rsi->repl_id_is_set = 1;
+        }
+    } else if (!strcasecmp(objectGetVal(auxkey), "repl-offset")) {
+        if (rsi) rsi->repl_offset = strtoll(objectGetVal(auxval), NULL, 10);
+    } else if (!strcasecmp(objectGetVal(auxkey), "mm-origin-id")) {
+        if (rsi && sdslen(objectGetVal(auxval)) == CONFIG_RUN_ID_SIZE)
+            memcpy(rsi->mm_origin_id, objectGetVal(auxval), CONFIG_RUN_ID_SIZE + 1);
+    } else if (!strcasecmp(objectGetVal(auxkey), "mm-rules")) {
+        if (rsi) rsi->mm_rules = atoi(objectGetVal(auxval)) == 1;
+    } else if (!strcasecmp(objectGetVal(auxkey), "mm-shutdown-save")) {
+        if (rsi && sdslen(objectGetVal(auxval)) == CONFIG_RUN_ID_SIZE)
+            memcpy(rsi->mm_shutdown_save, objectGetVal(auxval), CONFIG_RUN_ID_SIZE + 1);
+    } else if (!strcasecmp(objectGetVal(auxkey), "mm-own-replid")) {
+        if (rsi && sdslen(objectGetVal(auxval)) == CONFIG_RUN_ID_SIZE)
+            memcpy(rsi->mm_own_replid, objectGetVal(auxval), CONFIG_RUN_ID_SIZE + 1);
+    } else if (!strcasecmp(objectGetVal(auxkey), "mm-applied")) {
+        if (rsi) {
+            sdsfree(rsi->mm_applied_aux);
+            rsi->mm_applied_aux = sdsdup(objectGetVal(auxval));
+        }
+    } else if (!strcasecmp(objectGetVal(auxkey), "mm-seen")) {
+        if (rsi) {
+            sdsfree(rsi->mm_seen_aux);
+            rsi->mm_seen_aux = sdsdup(objectGetVal(auxval));
+        }
+    } else if (!strcasecmp(objectGetVal(auxkey), "mm-cover")) {
+        if (rsi) {
+            sdsfree(rsi->mm_cover_aux);
+            rsi->mm_cover_aux = sdsdup(objectGetVal(auxval));
+        }
+    } else if (!strcasecmp(objectGetVal(auxkey), "mm-replay-seq")) {
+        if (rsi) rsi->rreplay_seq = strtoull(objectGetVal(auxval), NULL, 10);
+    } else if (!strcasecmp(objectGetVal(auxkey), "mm-frame-clock")) {
+        if (rsi) rsi->mm_frame_clock = strtoull(objectGetVal(auxval), NULL, 10);
+    } else if (!strcasecmp(objectGetVal(auxkey), "mvcc-clock")) {
+        if (rsi) {
+            long long mvcc_clock_ll = strtoll(objectGetVal(auxval), NULL, 10);
+            if (mvcc_clock_ll > 0) rsi->mvcc_clock = (uint64_t)mvcc_clock_ll;
+        }
+    } else if (!strcasecmp(objectGetVal(auxkey), "repl-masters-count")) {
+        if (rsi) {
+            long long count = strtoll(objectGetVal(auxval), NULL, 10);
+            if (count >= 0 && count <= RDB_REPL_MASTERS_MAX) {
+                rdbSaveInfoEnsureMastersCapacity(rsi, (int)count);
+            }
+        }
+    } else if (!strcasecmp(objectGetVal(auxkey), "repl-runtime-count")) {
+        if (rsi) {
+            long long count = strtoll(objectGetVal(auxval), NULL, 10);
+            if (count >= 0 && count <= RDB_REPL_RUNTIME_MAX) {
+                rdbSaveInfoEnsureRuntimeCapacity(rsi, (int)count);
+            }
+        }
+    } else if (!strcasecmp(objectGetVal(auxkey), "repl-runtime-pending-count")) {
+        if (rsi) {
+            long long count = strtoll(objectGetVal(auxval), NULL, 10);
+            if (count >= 0 && count <= RDB_REPL_RUNTIME_PENDING_MAX) {
+                rdbSaveInfoEnsureRuntimePendingCapacity(rsi, (int)count);
+            }
+        }
+    } else if (!strcasecmp(objectGetVal(auxkey), "mvcc-keys-count")) {
+    } else if (!strcasecmp(objectGetVal(auxkey), "rreplay-seen-count")) {
+        if (rsi) {
+            long long count = strtoll(objectGetVal(auxval), NULL, 10);
+            if (count >= 0 && count <= RDB_RREPLAY_SEEN_MAX_ENTRIES) {
+                rdbSaveInfoEnsureRReplaySeenCapacity(rsi, (int)count);
+            }
+        }
+    } else if (!strncasecmp(objectGetVal(auxkey), "repl-master-", 12)) {
+        if (rsi) {
+            char *suffix = (char *)objectGetVal(auxkey) + 12;
+            char *endptr = NULL;
+            long index = strtol(suffix, &endptr, 10);
+            if (suffix[0] != '\0' && endptr && *endptr == '\0' &&
+                index >= 0 && index < RDB_REPL_MASTERS_MAX &&
+                rdbSaveInfoEnsureMastersCapacity(rsi, (int)index + 1) == C_OK) {
+                if (rsi->repl_masters[index]) sdsfree(rsi->repl_masters[index]);
+                rsi->repl_masters[index] = sdsdup(objectGetVal(auxval));
+            }
+        }
+    } else if (!strncasecmp(objectGetVal(auxkey), "repl-runtime-pending-", 21)) {
+        if (rsi) {
+            char *suffix = (char *)objectGetVal(auxkey) + 21;
+            char *endptr = NULL;
+            long index = strtol(suffix, &endptr, 10);
+            if (suffix[0] != '\0' && endptr && *endptr == '\0' &&
+                index >= 0 && index < RDB_REPL_RUNTIME_PENDING_MAX &&
+                rdbSaveInfoEnsureRuntimePendingCapacity(rsi, (int)index + 1) == C_OK) {
+                if (rsi->repl_runtime_pending_entries[index]) sdsfree(rsi->repl_runtime_pending_entries[index]);
+                rsi->repl_runtime_pending_entries[index] = sdsdup(objectGetVal(auxval));
+            }
+        }
+    } else if (!strncasecmp(objectGetVal(auxkey), "repl-runtime-", 13)) {
+        if (rsi) {
+            char *suffix = (char *)objectGetVal(auxkey) + 13;
+            char *endptr = NULL;
+            long index = strtol(suffix, &endptr, 10);
+            if (suffix[0] != '\0' && endptr && *endptr == '\0' &&
+                index >= 0 && index < RDB_REPL_RUNTIME_MAX &&
+                rdbSaveInfoEnsureRuntimeCapacity(rsi, (int)index + 1) == C_OK) {
+                if (rsi->repl_runtime_entries[index]) sdsfree(rsi->repl_runtime_entries[index]);
+                rsi->repl_runtime_entries[index] = sdsdup(objectGetVal(auxval));
+            }
+        }
+    } else if (!strncasecmp(objectGetVal(auxkey), "rreplay-seen-", 13)) {
+        if (rsi) {
+            char *suffix = (char *)objectGetVal(auxkey) + 13;
+            char *endptr = NULL;
+            long index = strtol(suffix, &endptr, 10);
+            if (suffix[0] != '\0' && endptr && *endptr == '\0' &&
+                index >= 0 && index < RDB_RREPLAY_SEEN_MAX_ENTRIES &&
+                rdbSaveInfoEnsureRReplaySeenCapacity(rsi, (int)index + 1) == C_OK) {
+                if (rsi->rreplay_seen_entries[index]) sdsfree(rsi->rreplay_seen_entries[index]);
+                rsi->rreplay_seen_entries[index] = sdsdup(objectGetVal(auxval));
+            }
+        }
+    } else if (!strcasecmp(objectGetVal(auxkey), "mvcc-flush")) {
+        if (rsi) {
+            sdsfree(rsi->mvcc_flush_aux);
+            rsi->mvcc_flush_aux = sdsdup(objectGetVal(auxval));
+        }
+    } else if (!strcasecmp(objectGetVal(auxkey), "mm-funcs")) {
+        if (rsi) {
+            sdsfree(rsi->mm_funcs_aux);
+            rsi->mm_funcs_aux = sdsdup(objectGetVal(auxval));
+        }
+    } else if (!strcasecmp(objectGetVal(auxkey), "mvcc-slot-flush")) {
+        if (rsi) {
+            sdsfree(rsi->mvcc_slot_flush_aux);
+            rsi->mvcc_slot_flush_aux = sdsdup(objectGetVal(auxval));
+        }
+    } else if (!strcasecmp(objectGetVal(auxkey), "mm-slot-applied")) {
+        if (rsi) {
+            sdsfree(rsi->mm_slot_applied_aux);
+            rsi->mm_slot_applied_aux = sdsdup(objectGetVal(auxval));
+        }
+    } else if (!strcasecmp(objectGetVal(auxkey), "mm-cluster-synced")) {
+        if (rsi) {
+            sdsfree(rsi->mm_cluster_synced_aux);
+            rsi->mm_cluster_synced_aux = sdsdup(objectGetVal(auxval));
+        }
+    } else if (!strncasecmp(objectGetVal(auxkey), "mvcc-elems-", 11)) {
+        if (rsi) {
+            if (rsi->mvcc_elems_aux == NULL) rsi->mvcc_elems_aux = listCreate();
+            listAddNodeTail(rsi->mvcc_elems_aux, sdsdup(objectGetVal(auxval)));
+        }
+    } else if (!strncasecmp(objectGetVal(auxkey), "mm-list-", 8)) {
+        if (rsi) {
+            if (rsi->mm_list_aux == NULL) rsi->mm_list_aux = listCreate();
+            listAddNodeTail(rsi->mm_list_aux, sdsdup(objectGetVal(auxval)));
+        }
+    } else if (!strncasecmp(objectGetVal(auxkey), "mm-gcmarks-", 11)) {
+        if (rsi) {
+            if (rsi->mm_gcmarks_aux == NULL) rsi->mm_gcmarks_aux = listCreate();
+            listAddNodeTail(rsi->mm_gcmarks_aux, sdsdup(objectGetVal(auxval)));
+        }
+    } else if (!strcasecmp(objectGetVal(auxkey), "mm-ops-floor")) {
+        if (rsi) rsi->mm_ops_floor = strtoull(objectGetVal(auxval), NULL, 10);
+    } else if (!strncasecmp(objectGetVal(auxkey), "mm-ops-", 7)) {
+        if (rsi) {
+            if (rsi->mm_ops_aux == NULL) rsi->mm_ops_aux = listCreate();
+            listAddNodeTail(rsi->mm_ops_aux, sdsdup(objectGetVal(auxval)));
+        }
+    } else if (!strncasecmp(objectGetVal(auxkey), "mvcc-tb-", 8)) {
+        sds raw = objectGetVal(auxval);
+        uint32_t keylen_be = 0;
+        if (rsi && sdslen(raw) > sizeof(keylen_be)) {
+            memcpy(&keylen_be, raw, sizeof(keylen_be));
+            size_t keylen = ntohl(keylen_be);
+            if (keylen <= sdslen(raw) - sizeof(keylen_be)) {
+                if (rsi->mvcc_key_tie_break == NULL)
+                    rsi->mvcc_key_tie_break = dictCreate(&sdsKeyHeapPointerValueDictType);
+                sds mvcc_key = sdsnewlen(raw + sizeof(keylen_be), keylen);
+                size_t tblen = sdslen(raw) - sizeof(keylen_be) - keylen;
+                char *tie_break = zmalloc(tblen + 1);
+                memcpy(tie_break, raw + sizeof(keylen_be) + keylen, tblen);
+                tie_break[tblen] = '\0';
+                if (dictReplace(rsi->mvcc_key_tie_break, mvcc_key, tie_break) == 0) sdsfree(mvcc_key);
+            }
+        }
+    } else if (!strncasecmp(objectGetVal(auxkey), "mvcc-key-", 9)) {
+        if (rsi) {
+            sds raw = objectGetVal(auxval);
+            if (sdslen(raw) < sizeof(uint64_t)) return -1;
+            if (rdbSaveInfoEnsureMVCCClockMap(rsi) != C_OK) return -1;
+
+            uint64_t ts_be = 0;
+            memcpy(&ts_be, raw, sizeof(ts_be));
+            uint64_t ts = ntohu64(ts_be);
+            if (ts > rsi->mvcc_clock) rsi->mvcc_clock = ts;
+
+            sds mvcc_key = sdsnewlen(raw + sizeof(uint64_t), sdslen(raw) - sizeof(uint64_t));
+            uint64_t *clockp = zmalloc(sizeof(*clockp));
+            *clockp = ts;
+            if (dictAdd(rsi->mvcc_key_clock, mvcc_key, clockp) != DICT_OK) {
+                dictEntry *de = dictFind(rsi->mvcc_key_clock, mvcc_key);
+                if (de) {
+                    uint64_t *existing = dictGetVal(de);
+                    if (existing && ts > *existing) *existing = ts;
+                }
+                sdsfree(mvcc_key);
+                zfree(clockp);
+            }
+        }
+    } else {
+        return 0;
+    }
+    return 1;
+}
+
+/* The state of a multi-master node that an AOF does not keep, for the mark of a clean shutdown at the end of the AOF
+ * (replicationMMAofShutdownMark()): the replication ID, offset and stream DB, the upstream links with the frames that
+ * wait for an ACK, and the node state of rdbSaveMMNodeAuxFields() with the mark of the last save before a shutdown.
+ * The value is a list of AUX fields in the RDB format, with an EOF opcode at the end. NULL on error. */
+sds rdbMMShutdownStateEncode(rdbSaveInfo *rsi) {
+    rio r;
+    rioInitWithBuffer(&r, sdsempty());
+    if (rdbSaveInfoReplAuxFields(&r, rsi) == -1 || rdbSaveMMUpstreamAuxFields(&r) == -1 ||
+        rdbSaveMMNodeAuxFields(&r, RDBFLAGS_SHUTDOWN) == -1 || rdbSaveType(&r, RDB_OPCODE_EOF) == -1) {
+        sdsfree(r.io.buffer.ptr);
+        return NULL;
+    }
+    return r.io.buffer.ptr;
+}
+
+/* Fill rsi from a value of rdbMMShutdownStateEncode(). Return C_ERR if the value is not valid. */
+int rdbMMShutdownStateDecode(sds state, rdbSaveInfo *rsi) {
+    rio r;
+    rioInitWithBuffer(&r, state);
+    while (1) {
+        int type = rdbLoadType(&r);
+        if (type == RDB_OPCODE_EOF) return r.io.buffer.pos == sdslen(state) ? C_OK : C_ERR;
+        if (type != RDB_OPCODE_AUX) return C_ERR;
+        robj *auxkey = rdbLoadStringObject(&r);
+        robj *auxval = auxkey ? rdbLoadStringObject(&r) : NULL;
+        int ret = auxval ? rdbLoadAuxFieldInfo(rsi, auxkey, auxval) : -1;
+        if (auxkey) decrRefCount(auxkey);
+        if (auxval) decrRefCount(auxval);
+        if (ret == -1) return C_ERR;
+    }
+}
+
 /* Load a plain or VCS-wrapped RDB from 'rdb'. For file-backed input, the stream
  * must be positioned at the RDB start. The initial probe is rewound for plain
  * files so they use the native rio path; non-rewindable plain input continues
@@ -4501,6 +4765,7 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
              *
              * An AUX field is composed of two strings: key and value. */
             robj *auxkey, *auxval;
+            int aux_info;
             if ((auxkey = rdbLoadStringObject(rdb)) == NULL) goto eoferr;
             if ((auxval = rdbLoadStringObject(rdb)) == NULL) {
                 decrRefCount(auxkey);
@@ -4512,222 +4777,11 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
                  * information fields and are logged at startup with a log
                  * level of NOTICE. */
                 serverLog(LL_NOTICE, "RDB '%s': %s", (char *)objectGetVal(auxkey), (char *)objectGetVal(auxval));
-            } else if (!strcasecmp(objectGetVal(auxkey), "repl-stream-db")) {
-                if (rsi) rsi->repl_stream_db = atoi(objectGetVal(auxval));
-            } else if (!strcasecmp(objectGetVal(auxkey), "repl-id")) {
-                if (rsi && sdslen(objectGetVal(auxval)) == CONFIG_RUN_ID_SIZE) {
-                    memcpy(rsi->repl_id, objectGetVal(auxval), CONFIG_RUN_ID_SIZE + 1);
-                    rsi->repl_id_is_set = 1;
-                }
-            } else if (!strcasecmp(objectGetVal(auxkey), "repl-offset")) {
-                if (rsi) rsi->repl_offset = strtoll(objectGetVal(auxval), NULL, 10);
-            } else if (!strcasecmp(objectGetVal(auxkey), "mm-origin-id")) {
-                if (rsi && sdslen(objectGetVal(auxval)) == CONFIG_RUN_ID_SIZE)
-                    memcpy(rsi->mm_origin_id, objectGetVal(auxval), CONFIG_RUN_ID_SIZE + 1);
-            } else if (!strcasecmp(objectGetVal(auxkey), "mm-rules")) {
-                if (rsi) rsi->mm_rules = atoi(objectGetVal(auxval)) == 1;
-            } else if (!strcasecmp(objectGetVal(auxkey), "mm-shutdown-save")) {
-                if (rsi && sdslen(objectGetVal(auxval)) == CONFIG_RUN_ID_SIZE)
-                    memcpy(rsi->mm_shutdown_save, objectGetVal(auxval), CONFIG_RUN_ID_SIZE + 1);
-            } else if (!strcasecmp(objectGetVal(auxkey), "mm-own-replid")) {
-                if (rsi && sdslen(objectGetVal(auxval)) == CONFIG_RUN_ID_SIZE)
-                    memcpy(rsi->mm_own_replid, objectGetVal(auxval), CONFIG_RUN_ID_SIZE + 1);
-            } else if (!strcasecmp(objectGetVal(auxkey), "mm-applied")) {
-                if (rsi) {
-                    sdsfree(rsi->mm_applied_aux);
-                    rsi->mm_applied_aux = sdsdup(objectGetVal(auxval));
-                }
-            } else if (!strcasecmp(objectGetVal(auxkey), "mm-seen")) {
-                if (rsi) {
-                    sdsfree(rsi->mm_seen_aux);
-                    rsi->mm_seen_aux = sdsdup(objectGetVal(auxval));
-                }
-            } else if (!strcasecmp(objectGetVal(auxkey), "mm-cover")) {
-                if (rsi) {
-                    sdsfree(rsi->mm_cover_aux);
-                    rsi->mm_cover_aux = sdsdup(objectGetVal(auxval));
-                }
-            } else if (!strcasecmp(objectGetVal(auxkey), "mm-replay-seq")) {
-                if (rsi) rsi->rreplay_seq = strtoull(objectGetVal(auxval), NULL, 10);
-            } else if (!strcasecmp(objectGetVal(auxkey), "mm-frame-clock")) {
-                if (rsi) rsi->mm_frame_clock = strtoull(objectGetVal(auxval), NULL, 10);
-            } else if (!strcasecmp(objectGetVal(auxkey), "mvcc-clock")) {
-                if (rsi) {
-                    long long mvcc_clock_ll = strtoll(objectGetVal(auxval), NULL, 10);
-                    if (mvcc_clock_ll > 0) rsi->mvcc_clock = (uint64_t)mvcc_clock_ll;
-                }
-            } else if (!strcasecmp(objectGetVal(auxkey), "repl-masters-count")) {
-                if (rsi) {
-                    long long count = strtoll(objectGetVal(auxval), NULL, 10);
-                    if (count >= 0 && count <= RDB_REPL_MASTERS_MAX) {
-                        rdbSaveInfoEnsureMastersCapacity(rsi, (int)count);
-                    }
-                }
-            } else if (!strcasecmp(objectGetVal(auxkey), "repl-runtime-count")) {
-                if (rsi) {
-                    long long count = strtoll(objectGetVal(auxval), NULL, 10);
-                    if (count >= 0 && count <= RDB_REPL_RUNTIME_MAX) {
-                        rdbSaveInfoEnsureRuntimeCapacity(rsi, (int)count);
-                    }
-                }
-            } else if (!strcasecmp(objectGetVal(auxkey), "repl-runtime-pending-count")) {
-                if (rsi) {
-                    long long count = strtoll(objectGetVal(auxval), NULL, 10);
-                    if (count >= 0 && count <= RDB_REPL_RUNTIME_PENDING_MAX) {
-                        rdbSaveInfoEnsureRuntimePendingCapacity(rsi, (int)count);
-                    }
-                }
-            } else if (!strcasecmp(objectGetVal(auxkey), "mvcc-keys-count")) {
-            } else if (!strcasecmp(objectGetVal(auxkey), "rreplay-seen-count")) {
-                if (rsi) {
-                    long long count = strtoll(objectGetVal(auxval), NULL, 10);
-                    if (count >= 0 && count <= RDB_RREPLAY_SEEN_MAX_ENTRIES) {
-                        rdbSaveInfoEnsureRReplaySeenCapacity(rsi, (int)count);
-                    }
-                }
-            } else if (!strncasecmp(objectGetVal(auxkey), "repl-master-", 12)) {
-                if (rsi) {
-                    char *suffix = (char *)objectGetVal(auxkey) + 12;
-                    char *endptr = NULL;
-                    long index = strtol(suffix, &endptr, 10);
-                    if (suffix[0] != '\0' && endptr && *endptr == '\0' &&
-                        index >= 0 && index < RDB_REPL_MASTERS_MAX &&
-                        rdbSaveInfoEnsureMastersCapacity(rsi, (int)index + 1) == C_OK) {
-                        if (rsi->repl_masters[index]) sdsfree(rsi->repl_masters[index]);
-                        rsi->repl_masters[index] = sdsdup(objectGetVal(auxval));
-                    }
-                }
-            } else if (!strncasecmp(objectGetVal(auxkey), "repl-runtime-pending-", 21)) {
-                if (rsi) {
-                    char *suffix = (char *)objectGetVal(auxkey) + 21;
-                    char *endptr = NULL;
-                    long index = strtol(suffix, &endptr, 10);
-                    if (suffix[0] != '\0' && endptr && *endptr == '\0' &&
-                        index >= 0 && index < RDB_REPL_RUNTIME_PENDING_MAX &&
-                        rdbSaveInfoEnsureRuntimePendingCapacity(rsi, (int)index + 1) == C_OK) {
-                        if (rsi->repl_runtime_pending_entries[index]) sdsfree(rsi->repl_runtime_pending_entries[index]);
-                        rsi->repl_runtime_pending_entries[index] = sdsdup(objectGetVal(auxval));
-                    }
-                }
-            } else if (!strncasecmp(objectGetVal(auxkey), "repl-runtime-", 13)) {
-                if (rsi) {
-                    char *suffix = (char *)objectGetVal(auxkey) + 13;
-                    char *endptr = NULL;
-                    long index = strtol(suffix, &endptr, 10);
-                    if (suffix[0] != '\0' && endptr && *endptr == '\0' &&
-                        index >= 0 && index < RDB_REPL_RUNTIME_MAX &&
-                        rdbSaveInfoEnsureRuntimeCapacity(rsi, (int)index + 1) == C_OK) {
-                        if (rsi->repl_runtime_entries[index]) sdsfree(rsi->repl_runtime_entries[index]);
-                        rsi->repl_runtime_entries[index] = sdsdup(objectGetVal(auxval));
-                    }
-                }
-            } else if (!strncasecmp(objectGetVal(auxkey), "rreplay-seen-", 13)) {
-                if (rsi) {
-                    char *suffix = (char *)objectGetVal(auxkey) + 13;
-                    char *endptr = NULL;
-                    long index = strtol(suffix, &endptr, 10);
-                    if (suffix[0] != '\0' && endptr && *endptr == '\0' &&
-                        index >= 0 && index < RDB_RREPLAY_SEEN_MAX_ENTRIES &&
-                        rdbSaveInfoEnsureRReplaySeenCapacity(rsi, (int)index + 1) == C_OK) {
-                        if (rsi->rreplay_seen_entries[index]) sdsfree(rsi->rreplay_seen_entries[index]);
-                        rsi->rreplay_seen_entries[index] = sdsdup(objectGetVal(auxval));
-                    }
-                }
-            } else if (!strcasecmp(objectGetVal(auxkey), "mvcc-flush")) {
-                if (rsi) {
-                    sdsfree(rsi->mvcc_flush_aux);
-                    rsi->mvcc_flush_aux = sdsdup(objectGetVal(auxval));
-                }
-            } else if (!strcasecmp(objectGetVal(auxkey), "mm-funcs")) {
-                if (rsi) {
-                    sdsfree(rsi->mm_funcs_aux);
-                    rsi->mm_funcs_aux = sdsdup(objectGetVal(auxval));
-                }
-            } else if (!strcasecmp(objectGetVal(auxkey), "mvcc-slot-flush")) {
-                if (rsi) {
-                    sdsfree(rsi->mvcc_slot_flush_aux);
-                    rsi->mvcc_slot_flush_aux = sdsdup(objectGetVal(auxval));
-                }
-            } else if (!strcasecmp(objectGetVal(auxkey), "mm-slot-applied")) {
-                if (rsi) {
-                    sdsfree(rsi->mm_slot_applied_aux);
-                    rsi->mm_slot_applied_aux = sdsdup(objectGetVal(auxval));
-                }
-            } else if (!strcasecmp(objectGetVal(auxkey), "mm-cluster-synced")) {
-                if (rsi) {
-                    sdsfree(rsi->mm_cluster_synced_aux);
-                    rsi->mm_cluster_synced_aux = sdsdup(objectGetVal(auxval));
-                }
-            } else if (!strncasecmp(objectGetVal(auxkey), "mvcc-elems-", 11)) {
-                if (rsi) {
-                    if (rsi->mvcc_elems_aux == NULL) rsi->mvcc_elems_aux = listCreate();
-                    listAddNodeTail(rsi->mvcc_elems_aux, sdsdup(objectGetVal(auxval)));
-                }
-            } else if (!strncasecmp(objectGetVal(auxkey), "mm-list-", 8)) {
-                if (rsi) {
-                    if (rsi->mm_list_aux == NULL) rsi->mm_list_aux = listCreate();
-                    listAddNodeTail(rsi->mm_list_aux, sdsdup(objectGetVal(auxval)));
-                }
-            } else if (!strncasecmp(objectGetVal(auxkey), "mm-gcmarks-", 11)) {
-                if (rsi) {
-                    if (rsi->mm_gcmarks_aux == NULL) rsi->mm_gcmarks_aux = listCreate();
-                    listAddNodeTail(rsi->mm_gcmarks_aux, sdsdup(objectGetVal(auxval)));
-                }
-            } else if (!strcasecmp(objectGetVal(auxkey), "mm-ops-floor")) {
-                if (rsi) rsi->mm_ops_floor = strtoull(objectGetVal(auxval), NULL, 10);
-            } else if (!strncasecmp(objectGetVal(auxkey), "mm-ops-", 7)) {
-                if (rsi) {
-                    if (rsi->mm_ops_aux == NULL) rsi->mm_ops_aux = listCreate();
-                    listAddNodeTail(rsi->mm_ops_aux, sdsdup(objectGetVal(auxval)));
-                }
-            } else if (!strncasecmp(objectGetVal(auxkey), "mvcc-tb-", 8)) {
-                sds raw = objectGetVal(auxval);
-                uint32_t keylen_be = 0;
-                if (rsi && sdslen(raw) > sizeof(keylen_be)) {
-                    memcpy(&keylen_be, raw, sizeof(keylen_be));
-                    size_t keylen = ntohl(keylen_be);
-                    if (keylen <= sdslen(raw) - sizeof(keylen_be)) {
-                        if (rsi->mvcc_key_tie_break == NULL)
-                            rsi->mvcc_key_tie_break = dictCreate(&sdsKeyHeapPointerValueDictType);
-                        sds mvcc_key = sdsnewlen(raw + sizeof(keylen_be), keylen);
-                        size_t tblen = sdslen(raw) - sizeof(keylen_be) - keylen;
-                        char *tie_break = zmalloc(tblen + 1);
-                        memcpy(tie_break, raw + sizeof(keylen_be) + keylen, tblen);
-                        tie_break[tblen] = '\0';
-                        if (dictReplace(rsi->mvcc_key_tie_break, mvcc_key, tie_break) == 0) sdsfree(mvcc_key);
-                    }
-                }
-            } else if (!strncasecmp(objectGetVal(auxkey), "mvcc-key-", 9)) {
-                if (rsi) {
-                    sds raw = objectGetVal(auxval);
-                    if (sdslen(raw) < sizeof(uint64_t)) {
-                        decrRefCount(auxkey);
-                        decrRefCount(auxval);
-                        goto eoferr;
-                    }
-                    if (rdbSaveInfoEnsureMVCCClockMap(rsi) != C_OK) {
-                        decrRefCount(auxkey);
-                        decrRefCount(auxval);
-                        goto eoferr;
-                    }
-
-                    uint64_t ts_be = 0;
-                    memcpy(&ts_be, raw, sizeof(ts_be));
-                    uint64_t ts = ntohu64(ts_be);
-                    if (ts > rsi->mvcc_clock) rsi->mvcc_clock = ts;
-
-                    sds mvcc_key = sdsnewlen(raw + sizeof(uint64_t), sdslen(raw) - sizeof(uint64_t));
-                    uint64_t *clockp = zmalloc(sizeof(*clockp));
-                    *clockp = ts;
-                    if (dictAdd(rsi->mvcc_key_clock, mvcc_key, clockp) != DICT_OK) {
-                        dictEntry *de = dictFind(rsi->mvcc_key_clock, mvcc_key);
-                        if (de) {
-                            uint64_t *existing = dictGetVal(de);
-                            if (existing && ts > *existing) *existing = ts;
-                        }
-                        sdsfree(mvcc_key);
-                        zfree(clockp);
-                    }
+            } else if ((aux_info = rdbLoadAuxFieldInfo(rsi, auxkey, auxval)) != 0) {
+                if (aux_info == -1) {
+                    decrRefCount(auxkey);
+                    decrRefCount(auxval);
+                    goto eoferr;
                 }
             } else if (!strcasecmp(objectGetVal(auxkey), "lua")) {
                 /* Won't load the script back in memory anymore. */

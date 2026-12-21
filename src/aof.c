@@ -1549,9 +1549,11 @@ static void aofSelectDb(int dbid) {
 
 /* Called when a write is propagated to replicas without the AOF (e.g. via Lua
  * server.set_repl(REPL_REPLICA) or module flag A). Suspends recording
- * replication offsets until an AOF rewrite produces a base that includes it. */
+ * replication offsets until an AOF rewrite produces a base that includes it.
+ * A multi-master node has its own replication stream also with a primary, and
+ * a merge with changes is a write that is not in the AOF. */
 void aofMarkReplOffsetDiverged(void) {
-    if (server.aof_state == AOF_OFF || server.primary_host != NULL ||
+    if (server.aof_state == AOF_OFF || (server.primary_host != NULL && !(server.active_replica && server.multi_master)) ||
         !server.replication_allowed || server.loading)
         return;
     if (!server.aof_repl_offsets_suspended && server.aof_repl_offsets) {
@@ -3117,6 +3119,7 @@ int loadSingleAppendOnlyFile(char *filename, aof_file_type type, int integrity, 
             if (server.aof_load_truncated) valid_up_to = cmd_end;
         }
         if (repl) aofReplTrackCommand(repl, aofReadOffset(&rctx), fakeClient);
+        if (server.active_replica && server.multi_master) replicationMMAofCommandLoaded(fakeClient);
         if (server.key_load_delay) debugDelay(server.key_load_delay);
     }
 

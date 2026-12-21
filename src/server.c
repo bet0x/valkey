@@ -5626,6 +5626,7 @@ int finishShutdown(void) {
         /* Append only file: flush buffers and fsync() the AOF at exit */
         serverLog(LL_NOTICE, "Calling fsync() on the AOF file.");
         flushAppendOnlyFile(1);
+        replicationMMAofShutdownMark();
         aofRecordReplicationOffset();
         if (valkey_fsync(server.aof_fd) == -1) {
             serverLog(LL_WARNING, "Fail to fsync the AOF file: %s.", strerror(errno));
@@ -5716,6 +5717,7 @@ int finishShutdown(void) {
 
 error:
     serverLog(LL_WARNING, "Errors trying to shut down the server. Check the logs for more information.");
+    replicationMMAofShutdownCancel();
     cancelShutdown();
     return C_ERR;
 }
@@ -8475,8 +8477,9 @@ static int restoreReplicationInfo(rdbSaveInfo *rsi) {
 
 /* Function called at startup to load RDB or AOF file in memory.
  * After an RDB load, the multi-master state in its aux fields is restored (upstreams, runtimes, clocks, dedupe, origin).
- * After an AOF load, the MVCC state comes from the AOF (replicationMMAofBaseLoaded() and MVCCSTATE records), and the
- * upstreams from their state file. */
+ * After an AOF load, the MVCC state comes from the AOF (replicationMMAofBaseLoaded() and MVCCSTATE records), the
+ * upstreams from their state file, and the other multi-master state from the mark of a clean shutdown at the end of
+ * the AOF, if it has one (replicationMMAofShutdownLoad()). */
 void loadDataFromDisk(void) {
     ustime_t start = ustime();
     replicationMMOwnReplidAfterLoad(NULL, 0);
@@ -8486,7 +8489,10 @@ void loadDataFromDisk(void) {
         if (ret == AOF_FAILED || ret == AOF_OPEN_ERR) exit(1);
         if (ret != AOF_NOT_EXIST)
             serverLog(LL_NOTICE, "DB loaded from append only file: %.3f seconds", (float)(ustime() - start) / 1000000);
-        if (server.active_replica && server.multi_master) replicationApplyRdbConfiguredUpstreams(NULL);
+        if (server.active_replica && server.multi_master) {
+            replicationApplyRdbConfiguredUpstreams(NULL);
+            replicationMMAofShutdownLoad(&rsi, ret);
+        }
 
         /* Restore the replication ID / offset recorded in the AOF. */
         int rsi_is_valid = restoreReplicationInfo(&rsi);
@@ -9004,6 +9010,7 @@ __attribute__((weak)) int main(int argc, char **argv) {
         replicationInitOrigin();
         replicationMMStartupRepair();
         aofOpenIfNeededOnServerStart();
+        replicationMMAofMarkConsume();
         aofDelHistoryFiles();
         if (server.cluster_enabled) {
             serverAssert(verifyClusterConfigWithData() == C_OK);

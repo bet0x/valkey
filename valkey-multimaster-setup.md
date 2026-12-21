@@ -615,8 +615,16 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
 7. Plain read replicas of an MM node get its data, its expire deletes and its function libraries.
 8. AOF (`appendonly yes`) keeps the MVCC state: the rewrite base has it, and the AOF gets `MVCCSTATE` records with the
    clocks of the keys that changed. After a restart from the AOF the node keeps its clocks, its origin ID and its
-   upstreams, and it does a restart repair (`mm_restart_repair`) with its upstreams. An older Valkey version cannot load
-   such an AOF.
+   upstreams. Each `SHUTDOWN` (also `SHUTDOWN NOSAVE` and SIGTERM: the AOF is written in each shutdown) ends the AOF
+   with the mark of a clean shutdown (`MVCCSTATE SHUTDOWN`): the frame queues of the links, the progress state and the
+   own replication ID with its offset, as in the RDB of a `SHUTDOWN`. A restart from an AOF that ends with this mark
+   does no restart repair, and a peer that kept running continues with a `PSYNC` (also with the default
+   `aof-replication-offset no`: the mark has the offset). Before the node serves, it writes and fsyncs a record after
+   the mark, so a crash later does not use the mark again. The node does a restart repair (`mm_restart_repair`) with its
+   upstreams after a crash (`kill -9`, power loss), after a load that truncated the AOF (`aof-load-truncated`), with
+   the AOF of another node (the origin ID of the mark is not the ID of `mm-node.local`), and after a `SHUTDOWN` while the
+   AOF does not have the data of a merge with changes yet (before the AOF rewrite of that merge ends). An AOF rewrite
+   makes a new base without the mark. An older Valkey version cannot load such an AOF.
 9. During a pause of the client writes (`CLIENT PAUSE WRITE`, a manual failover, a shutdown that waits for the
    replicas), a node does not change its data: the frames of its peers wait on their links and apply after the pause.
    A merge in cluster mode also waits. No write is lost, and the replication offset of the paused node does not change,
@@ -934,11 +942,11 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
     A peer that kept running continues with a `PSYNC` to a node that restarted from the RDB of its `SHUTDOWN` (with
     `save` points, or `SHUTDOWN SAVE`) if it has the stream of that node up to the offset of the RDB: the restored
     replication ID becomes the second ID of the node (`master_replid2`, up to `second_repl_offset`). The restarted
-    node itself does a full sync with merge from each upstream. A full sync of the peers stays after a restart from
-    the AOF (the AOF does not keep the frame queues, so the node does a restart repair, `mm_restart_repair`: each
-    upstream merges from it), after a crash or `SHUTDOWN NOSAVE` (also a restart repair), when the peer has more of
-    the old stream than the loaded data (an older RDB), and for the replicas of the node after a merge with changes
-    (a new replication ID).
+    node itself does a full sync with merge from each upstream. The same is true after a restart from an AOF that ends
+    with the mark of a clean shutdown (note 8). A full sync of the peers stays after a crash or, with an
+    RDB only, `SHUTDOWN NOSAVE` (a restart repair, `mm_restart_repair`: each upstream merges from the node), when the
+    peer has more of the old stream than the loaded data (an older RDB), and for the replicas of the node after a merge
+    with changes (a new replication ID).
 
 ## 10) Multi-master between clusters (cluster mode)
 
@@ -984,7 +992,8 @@ Checks (`INFO multimaster` on a primary):
   The session is an rdb-only replica on the peer (as for `valkey-cli --rdb`).
 - `mm_cluster_synced_origins`: the peer origins that this primary merged from. A link to another origin (two clusters
   with data, a new primary in the peer cluster) gets a merge at once.
-- `mm_restart_repair`: not 0 after a restart without the last save before a shutdown (a crash, an AOF load), or after a
+- `mm_restart_repair`: not 0 after a restart without the last save before a shutdown (a crash, an AOF without the mark
+  of a clean shutdown), or after a
   promotion of this node. The peer nodes then merge from this node, so they get the frames that the old process or the
   old primary did not send.
 

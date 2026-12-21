@@ -2481,6 +2481,7 @@ static void mvccSlotStateCron(void);
 static int mvccKeyClockAdd(sds mvcc_key, uint64_t *clockp);
 static void mvccStampCommandKeys(struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break);
 static int mvcc_aof_paused;
+static void mmAofMarkSeen(sds state);
 
 /* Replace the MVCC state with the state of the RDB: key clocks, tie-breaks, flush clocks and element clocks. */
 static void mvccApplyRdbState(const rdbSaveInfo *rsi) {
@@ -5965,7 +5966,8 @@ static int mmRepairQueueHasLocal(void) {
 }
 
 /* Multi-master: at startup, the replay queues of the last process are complete only if the RDB is its last save before
- * a shutdown. After a crash, SHUTDOWN NOSAVE, an AOF load or a lost RDB, frames that waited for an ACK are lost:
+ * a shutdown, or the AOF ends with the mark of a clean shutdown (replicationMMAofShutdownLoad()). After a crash,
+ * SHUTDOWN NOSAVE, an AOF without that mark or a lost RDB, frames that waited for an ACK are lost:
  * a peer can have a write that another peer and this node do not have. Repair it with merges, one at a time:
  * - step 1: this node merges from each upstream
  * - step 2: each upstream merges from this node (repair request of T-23), so all nodes get the union
@@ -10130,8 +10132,8 @@ static dictType mvccNameSetDictType = {
  *   its full state, so a later record replaces an earlier one
  * - a flush is a record at the point of the flush, after the records of the keys marked before it, because a flush
  *   compares the key clocks at that point
- * A merge does not mark keys: a merge with changes rewrites the AOF, and a restart after an AOF load repairs from the
- * peers.
+ * A merge does not mark keys: a merge with changes rewrites the AOF. Until that rewrite ends, a SHUTDOWN writes no mark
+ * of a clean shutdown (replicationMMAofShutdownMark()), so a restart from the AOF repairs from the peers.
  * Format: MVCCSTATE <item> [<item> ...], with the items
  *   KEY <mvcc-key> <ts> <tie-break> <element entry>: ts 0 is no key clock, an empty entry is no element entry
  *   FLUSH <dbid> <ts> <delete-keys> <slot ranges>: dbid -1 is all databases, empty slot ranges are all slots
@@ -10148,7 +10150,9 @@ static dictType mvccNameSetDictType = {
  *   GROUP <mvcc-key> <group> <ts> <tie-break>: the clock of XGROUP CREATE of a consumer group of a stream of the primary,
  *     ts 0 removes it (to the replicas: mvccStreamGroupChanged())
  *   RULES <0|1>: the primary applies the frames with the multi-master rules, or not (to the replicas:
- *     replicationMMRules()) */
+ *     replicationMMRules())
+ *   SHUTDOWN <state>: the mark of a clean shutdown, the last record of the AOF (only in the AOF load,
+ *     replicationMMAofShutdownMark()) */
 
 #define MVCC_STATE_KEYS_PER_RECORD 512
 
@@ -10722,6 +10726,9 @@ void mvccstateCommand(client *c) {
             if (c->id != CLIENT_ID_AOF) mvccAofFlush((int)dbid, (uint64_t)ts, delete_keys ? 1 : 0, sdslen(ranges) ? slots : NULL, 1);
             mvccApplyFlush((int)dbid, (uint64_t)ts, delete_keys ? 1 : 0, sdslen(ranges) ? slots : NULL);
             j += 5;
+        } else if (!strcasecmp(item, "SHUTDOWN") && j + 1 < c->argc && c->id == CLIENT_ID_AOF && sdsEncodedObject(c->argv[j + 1])) {
+            mmAofMarkSeen(objectGetVal(c->argv[j + 1]));
+            j += 2;
         } else if (!strcasecmp(item, "FUNCS") && j + 1 < c->argc && sdsEncodedObject(c->argv[j + 1])) {
             if (mmFuncApplySnapshot(objectGetVal(c->argv[j + 1])) != C_OK) break;
             if (c->id != CLIENT_ID_AOF) mmFuncAofWrite(1);
@@ -11008,11 +11015,159 @@ void replicationMMAofBaseLoaded(const rdbSaveInfo *rsi) {
     replicationApplyRdbRReplaySeen(rsi);
 }
 
+static sds mm_aof_mark = NULL;
+static int mm_aof_mark_last = 0;
+static int mm_aof_mark_used = 0;
+static int mm_aof_mark_written = 0;
+
 /* An AOF load starts: the MVCC state comes only from the AOF. */
 void replicationMMAofLoadStart(void) {
+    sdsfree(mm_aof_mark);
+    mm_aof_mark = NULL;
+    mm_aof_mark_last = 0;
     if (!server.active_replica || !server.multi_master) return;
     replicationApplyRdbMVCCState(NULL);
     if (mvcc_aof_dirty) dictEmpty(mvcc_aof_dirty, NULL);
+}
+
+/* ---- Mark of a clean shutdown in the AOF ----
+ * An RDB of a SHUTDOWN has the replay queues, the progress state and the own replication ID of the node (AUX fields),
+ * so a restart from it needs no restart repair, and a peer that kept running continues with a PSYNC. An AOF keeps only
+ * commands and MVCC state. So a SHUTDOWN with the AOF on writes this state as the last record of the AOF:
+ *   MVCCSTATE SHUTDOWN <state>, the state of rdbMMShutdownStateEncode()
+ * At startup the AOF load keeps the state of the last such record (mmAofMarkSeen()). The state is used only if no
+ * command but SELECT follows the record (replicationMMAofCommandLoaded()) and the load did not truncate the AOF
+ * (replicationMMAofShutdownLoad()). Then the node takes the state as from the RDB of a shutdown. Before the node
+ * serves, it writes and fsyncs a record after the mark (replicationMMAofMarkConsume()), so a crash after this start
+ * does not use the mark again. An AOF rewrite makes a new base and a new INCR file without the mark. */
+
+/* The MVCCSTATE SHUTDOWN record of the AOF load. */
+static void mmAofMarkSeen(sds state) {
+    if (!server.active_replica || !server.multi_master) return;
+    sdsfree(mm_aof_mark);
+    mm_aof_mark = sdsdup(state);
+    mm_aof_mark_last = 2;
+}
+
+/* A command of the AOF load ran (or was queued in a MULTI). A command after the mark, other than SELECT, is a change
+ * after the shutdown: the mark is not the end of the AOF. */
+void replicationMMAofCommandLoaded(client *c) {
+    if (mm_aof_mark_last == 2) {
+        mm_aof_mark_last = 1;
+    } else if (mm_aof_mark_last == 1 && !(c->lastcmd && c->lastcmd->proc == selectCommand)) {
+        mm_aof_mark_last = 0;
+    }
+}
+
+/* Write MVCCSTATE CLOCK to the AOF buffer: a record after the mark, so the mark is no longer the end of the AOF. */
+static void mmAofMarkEnd(void) {
+    robj *argv[3] = {createStringObject("MVCCSTATE", 9), createStringObject("CLOCK", 5),
+                     createStringObjectFromLongLong((long long)server.mvcc_clock)};
+    feedAppendOnlyFile(-1, argv, 3);
+    for (int i = 0; i < 3; i++) decrRefCount(argv[i]);
+}
+
+/* SHUTDOWN with the AOF on, after the AOF buffer is written and before the record of the replication offset
+ * (finishShutdown()): write the mark of a clean shutdown as the last record of the AOF. No mark if the AOF does not
+ * have the data of the replication stream (aof_repl_offsets_suspended: a merge with changes, or a write that went to
+ * the replicas only, before the next AOF rewrite) or if the AOF has a write error: the next start then does the
+ * restart repair. */
+void replicationMMAofShutdownMark(void) {
+    mm_aof_mark_written = 0;
+    if (!server.active_replica || !server.multi_master || server.aof_state != AOF_ON) return;
+    if (sdslen(server.aof_buf) || sdslen(server.aof_retry_buf) || server.aof_last_write_status != C_OK) return;
+    if (server.aof_repl_offsets_suspended) {
+        serverLog(LL_NOTICE, "Multi-master: the AOF does not have all of the data of the replication stream before the next AOF rewrite "
+                             "(a merge with changes). No mark of a clean shutdown in the AOF: the next start repairs from the peers.");
+        return;
+    }
+    rdbSaveInfo rsi;
+    if (rdbPopulateSaveInfo(&rsi) == NULL) return;
+    replicationMMAofFeed();
+    sds state = rdbMMShutdownStateEncode(&rsi);
+    if (state == NULL) return;
+    robj *argv[3] = {createStringObject("MVCCSTATE", 9), createStringObject("SHUTDOWN", 8), createObject(OBJ_STRING, state)};
+    feedAppendOnlyFile(-1, argv, 3);
+    for (int i = 0; i < 3; i++) decrRefCount(argv[i]);
+    flushAppendOnlyFile(1);
+    if (sdslen(server.aof_buf) || server.aof_last_write_status != C_OK) return;
+    mm_aof_mark_written = 1;
+    serverLog(LL_NOTICE, "Multi-master: the AOF ends with the mark of a clean shutdown (replication ID %s, offset %lld).",
+              server.replid, server.primary_repl_offset);
+}
+
+/* The shutdown stopped after the mark was written: the node continues, so the mark must not be the end of the AOF. */
+void replicationMMAofShutdownCancel(void) {
+    if (!mm_aof_mark_written) return;
+    mm_aof_mark_written = 0;
+    if (server.aof_state == AOF_ON) mmAofMarkEnd();
+}
+
+/* At startup, after the AOF load (aof_ret: the result of loadAppendOnlyFiles()). If the AOF ends with the mark of a
+ * clean shutdown of this node, take its state as from the RDB of a shutdown: the origin ID, the upstream links with
+ * their queued frames, the processed frames, the progress state and the dedupe keys. rsi gets the replication ID,
+ * offset and stream DB, the origin ID, the own replication ID and the shutdown mark, so restoreReplicationInfo() and
+ * replicationMMOwnReplidAfterLoad() continue as after an RDB load. The mark of another node (mmRdbIsForeign()) and the
+ * mark of a truncated AOF are not used. */
+void replicationMMAofShutdownLoad(rdbSaveInfo *rsi, int aof_ret) {
+    sds state = mm_aof_mark;
+    int last = mm_aof_mark_last == 1;
+    mm_aof_mark = NULL;
+    mm_aof_mark_last = 0;
+    if (state == NULL) return;
+    if (!last || !server.active_replica || !server.multi_master) {
+        sdsfree(state);
+        return;
+    }
+    if (aof_ret != AOF_OK) {
+        serverLog(LL_WARNING, "Multi-master: the AOF was truncated after the mark of a clean shutdown. The mark is not used.");
+        sdsfree(state);
+        return;
+    }
+    rdbSaveInfo m = RDB_SAVE_INFO_INIT;
+    if (rdbMMShutdownStateDecode(state, &m) != C_OK || m.mm_origin_id[0] == '\0' || mmRdbIsForeign(&m)) {
+        serverLog(LL_WARNING, "Multi-master: the mark of a clean shutdown at the end of the AOF is not valid or is from another node (origin ID %s). The mark is not used.",
+                  m.mm_origin_id[0] ? m.mm_origin_id : "none");
+        rdbFreeSaveInfo(&m);
+        sdsfree(state);
+        return;
+    }
+    if (server.rreplay_boot_seq == 0) replicationApplyRdbOrigin(&m);
+    replicationApplyRdbUpstreamRuntimeState(&m);
+    mmAppliedLoad(&m, 1);
+    mmSeenLoad(&m);
+    replicationMMCoverLoad(&m, 0, 1);
+    replicationApplyRdbRReplaySeen(&m);
+    replicationMMClusterApplyRdb(&m);
+    rsi->repl_id_is_set = m.repl_id_is_set;
+    memcpy(rsi->repl_id, m.repl_id, sizeof(rsi->repl_id));
+    rsi->repl_offset = m.repl_offset;
+    rsi->repl_stream_db = m.repl_stream_db;
+    memcpy(rsi->mm_origin_id, m.mm_origin_id, sizeof(rsi->mm_origin_id));
+    memcpy(rsi->mm_own_replid, m.mm_own_replid, sizeof(rsi->mm_own_replid));
+    memcpy(rsi->mm_shutdown_save, m.mm_shutdown_save, sizeof(rsi->mm_shutdown_save));
+    mm_aof_mark_used = 1;
+    serverLog(LL_NOTICE, "Multi-master: the AOF ends with the mark of a clean shutdown (replication ID %s, offset %lld): "
+                         "the replay queues and the progress state of the node are restored.",
+              m.repl_id_is_set ? m.repl_id : "none", m.repl_offset);
+    rdbFreeSaveInfo(&m);
+    sdsfree(state);
+}
+
+/* At startup, after the AOF is open for writes and before the node serves: if the data came from the mark of a clean
+ * shutdown, write a record after the mark and fsync it, so a crash after this start does not use the mark again. */
+void replicationMMAofMarkConsume(void) {
+    if (!mm_aof_mark_used) return;
+    mm_aof_mark_used = 0;
+    if (server.aof_state != AOF_ON) return;
+    mmAofMarkEnd();
+    flushAppendOnlyFile(1);
+    if (sdslen(server.aof_buf) || server.aof_last_write_status != C_OK || valkey_fsync(server.aof_fd) == -1) {
+        serverLog(LL_WARNING, "Multi-master: cannot write the end of the mark of a clean shutdown to the AOF: %s. Exiting.",
+                  strerror(errno));
+        exit(1);
+    }
+    server.aof_last_incr_fsync_offset = server.aof_last_incr_size;
 }
 
 /* ---- Function libraries in multi-master (T-117, val-specs 011) ----
@@ -23815,11 +23970,13 @@ static void replicationMMAofAfterMerge(void) {
 }
 
 /* A full sync with merge of the primary failed, and the partly merged data stays. The keys that it changed get their
- * keyspace notifications. With reply blocking its keys are stamped, and if it changed the data, the replies wait for an
- * AOF rewrite that puts it on disk, as after a merge. */
+ * keyspace notifications. If it changed the data, the AOF does not have the merged data before the next rewrite: stop
+ * the replication offsets and the mark of a clean shutdown in the AOF until then (aofMarkReplOffsetDiverged()). With
+ * reply blocking its keys are stamped, and the replies wait for an AOF rewrite that puts it on disk, as after a merge. */
 static void replicationMMMergeFailed(void) {
     mmMergeServeRelease();
     mvccMergeNotifyChangedKeys();
+    if (mm_merge_changes > 0) aofMarkReplOffsetDiverged();
     if (!isPrimaryReplyBlockingEnabled()) return;
     if (server.execution_nesting == 0) postExecutionUnitOperations();
     if (mm_merge_changes > 0 && server.aof_state == AOF_ON) {
