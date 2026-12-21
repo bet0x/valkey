@@ -95,6 +95,8 @@ void mmOpsSetGcFloor(uint64_t floor);
 uint64_t mmOpsMergeLocalFloor(void);
 int mmOpsMergeHasKey(int dbid, const char *name, size_t len);
 void mmOpsMergeForEachKey(void (*fn)(const char *mk, size_t len));
+int mmOpsMergeJoinKey(int dbid, const char *name, size_t len);
+void mmOpsMergeJoinAll(void (*fn)(const char *mk, size_t len));
 void mmOpsRaiseGcMark(const char *mvcc_key, size_t len, uint64_t ts);
 uint64_t mmOpsGcMark(const char *mvcc_key, size_t len);
 unsigned long mmOpsGcMarkCount(void);

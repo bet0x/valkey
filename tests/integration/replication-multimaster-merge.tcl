@@ -1481,3 +1481,129 @@ start_server {overrides {save {}}} {
     }
 }
 }
+
+start_server {tags {"repl external:skip"} overrides {save {}}} {
+start_server {overrides {save {}}} {
+    set A [srv -1 client]
+    set A_host [srv -1 host]
+    set A_port [srv -1 port]
+    set B [srv 0 client]
+    set B_host [srv 0 host]
+    set B_port [srv 0 port]
+    foreach n [list $A $B] {
+        $n config set active-replica yes
+        $n config set multi-master yes
+        $n config set replica-read-only no
+        $n config set repl-diskless-sync-delay 0
+    }
+
+    test {MM merge: a partial write of a client during a full sync with merge stays on a key that the peer RDB replaces or deletes} {
+        set n 400
+        # Old values of B. The peer A then replaces (p), deletes (t) or keeps older values (l) of these keys.
+        set c [valkey_deferring_client]
+        for {set i 0} {$i < $n} {incr i} {
+            $c set mmj:p:$i b
+            $c set mmj:t:$i b
+            $c set mmj:r:$i bbbbbb
+            $c set mmj:n:$i 5
+            $c hset mmj:h:$i f 1 g b
+            $c zadd mmj:z:$i 1 m
+            $c rpush mmj:q:$i b
+            $c set mmj:f:$i fill
+        }
+        for {set i 0} {$i < $n * 8} {incr i} { $c read }
+        $c close
+        after 5
+        set c [valkey_deferring_client -1]
+        for {set i 0} {$i < $n} {incr i} {
+            $c set mmj:p:$i A
+            $c set mmj:t:$i A
+            $c del mmj:t:$i
+            $c set mmj:r:$i AAAAAA
+            $c set mmj:n:$i 100
+            $c hset mmj:h:$i g A
+            $c del mmj:h:$i
+            $c hset mmj:h:$i f 10
+            $c zadd mmj:z:$i 5 x
+            $c del mmj:z:$i
+            $c zadd mmj:z:$i 10 m
+            $c rpush mmj:q:$i A
+            $c del mmj:q:$i
+            $c set mmj:l:$i a
+            $c set mmj:f:$i fill2
+        }
+        for {set i 0} {$i < $n * 15} {incr i} { $c read }
+        $c close
+        after 5
+        for {set i 0} {$i < $n} {incr i} { $B set mmj:l:$i B }
+
+        $A replicaof add $B_host $B_port
+        wait_for_condition 100 100 {
+            [status $A master_link_status] eq {up} && [getInfoProperty [$A info multimaster] mm_merge_in_progress] == 0
+        } else {
+            fail "A did not connect to B"
+        }
+        wait_for_condition 100 100 {
+            [$A get mmj:l:0] eq {B}
+        } else {
+            fail "A did not get the data of B"
+        }
+        $B config set key-load-delay 1000
+        $B config set loading-process-events-interval-bytes 1024
+        $B replicaof add $A_host $A_port
+        wait_for_condition 500 10 {
+            [getInfoProperty [$B info multimaster] mm_merge_in_progress] == 1
+        } else {
+            fail "B did not start the merge"
+        }
+        set clients {}
+        foreach type {s c} { dict set clients $type [valkey_deferring_client] }
+        set s [dict get $clients s]
+        set cc [dict get $clients c]
+        for {set i 0} {$i < $n} {incr i} {
+            $s append mmj:p:$i +c
+            $s append mmj:t:$i +c
+            $s setrange mmj:r:$i 2 cc
+            $s incrby mmj:n:$i 1
+            $s append mmj:l:$i +c
+            $cc hincrby mmj:h:$i f 1
+            $cc zincrby mmj:z:$i 1 m
+            $cc rpush mmj:q:$i c
+        }
+        set errors {}
+        foreach type {s c} {
+            set c [dict get $clients $type]
+            for {set j 0} {$j < $n * ($type eq {s} ? 5 : 3)} {incr j} {
+                if {[catch {$c read} e]} { lappend errors $e }
+            }
+            $c close
+        }
+        assert_equal {} $errors
+        wait_for_condition 600 100 {
+            [status $B master_link_status] eq {up} && [getInfoProperty [$B info multimaster] mm_merge_in_progress] == 0
+        } else {
+            fail "the merge did not end"
+        }
+        $B config set key-load-delay 0
+        $B config set loading-process-events-interval-bytes 2097152
+        assert_morethan [status $B mm_merge_served_commands] 0
+        wait_for_condition 100 100 {
+            [$A debug digest] eq [$B debug digest] && [status $A mm_digest] eq [status $B mm_digest]
+        } else {
+            fail "the nodes differ after the merge"
+        }
+        foreach r [list $A $B] {
+            for {set i 0} {$i < $n} {incr i} {
+                assert_equal A+c [$r get mmj:p:$i]
+                assert_equal +c [$r get mmj:t:$i]
+                assert_equal AAccAA [$r get mmj:r:$i]
+                assert_equal 101 [$r get mmj:n:$i]
+                assert_equal B+c [$r get mmj:l:$i]
+                assert_equal {f 11} [$r hgetall mmj:h:$i]
+                assert_equal 11 [$r zscore mmj:z:$i m]
+                assert_equal {c} [$r lrange mmj:q:$i 0 -1]
+            }
+        }
+    }
+}
+}

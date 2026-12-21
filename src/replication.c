@@ -7202,7 +7202,8 @@ static int mvccMergeLoadedKeySteps(serverDb *db, sds key, robj **valp, long long
  * Return 1 if the caller must add the loaded key (the local key is removed first) with the TTL in *expire, or 0 if it must discard it.
  * A hash, set or sorted set that the local node also has (or has element clocks for) is kept for an element merge after the load.
  * The clients do not use the key while the steps of its merge process events, and do not write it to the end of the
- * merge if the merge keeps work for it (mmMergeKeyHold()). */
+ * merge if the merge keeps work for it (mmMergeKeyHold()). A log of partial writes that a client made during the merge
+ * joins the merge before the steps (mmOpsMergeJoinKey()): the key is then on hold as each key with kept entries. */
 int replicationMVCCMergeLoadedKey(serverDb *db, sds key, robj **valp, long long *expire, rdbSaveInfo *rsi) {
     mmMergeKeysStart(rsi);
     mvcc_merge_peer_floor = rsi ? rsi->mm_ops_floor : 0;
@@ -7211,6 +7212,7 @@ int replicationMVCCMergeLoadedKey(serverDb *db, sds key, robj **valp, long long 
     unsigned long pending = mvcc_merge_pending ? listLength(mvcc_merge_pending) : 0;
     mm_merge_cur_db = db->id;
     mm_merge_cur_key = key;
+    mmOpsMergeJoinKey(db->id, key, sdslen(key));
     int add = mvccMergeLoadedKeySteps(db, key, valp, expire, rsi);
     mm_merge_cur_key = NULL;
     mm_merge_cur_db = -1;
@@ -7393,7 +7395,9 @@ static void mvccFreeRdbClocks(rdbSaveInfo *rsi) {
 }
 
 /* Merge the MVCC state and the processed replay ids of a peer RDB into the local state. The merge does not mark keys
- * for the AOF: a merge with changes rewrites the AOF. The time of the merge goes to mm_merge_last_ms. */
+ * for the AOF: a merge with changes rewrites the AOF. The time of the merge goes to mm_merge_last_ms. First the logs of
+ * partial writes that clients made during the load join the merge (mmOpsMergeJoinAll()), and their keys are on hold:
+ * the tombstones, element merges and type conflicts of the steps then do not lose these writes. */
 void replicationMergeRdbMVCCState(rdbSaveInfo *rsi) {
     monotime start = getMonotonicUs();
     mm_merge_phase = MM_MERGE_PHASE_AFTER;
@@ -7402,6 +7406,7 @@ void replicationMergeRdbMVCCState(rdbSaveInfo *rsi) {
     server.mm_merging++;
     mmYieldRegionStart();
     mvcc_aof_paused++;
+    mmOpsMergeJoinAll(mmMergeHoldAddOps);
     mmFuncMergeRdb(rsi);
     mvccMergeRdbState(rsi);
     mvccMergeOpsEnd(rsi);
@@ -12899,64 +12904,66 @@ static int mvccMergeFoldSide(int dbid, robj *keyobj, const mvccClock *pv, const 
  * If both sides have the key and the value clocks are equal (no clock, or a divergence), the side with the higher GC
  * floor gives the value if a side has a log of partial writes of the key (mvccMergeFloorCmp()), else mvccUnclockedPeerWins(), so that all
  * nodes keep the same value, and the TTL goes with the value if the TTL clocks are equal too.
- * Return 1 if the caller adds the loaded key with the TTL in *expire, 0 if it discards it. */
+ * Return 1 if the caller adds the loaded key with the TTL in *expire, 0 if it discards it. The key object is on the heap:
+ * the delete of the local key can give it to code that takes a reference (a client blocked on the key). */
 static int mvccMergeLoadedKey(serverDb *db, sds key, robj *val, long long *expire, const rdbSaveInfo *rsi) {
-    robj keyobj;
-    initStaticStringObject(keyobj, key);
-    sds mvcc_key = mvccComposeKey(db->id, &keyobj);
+    robj *keyobj = createStringObject(key, sdslen(key));
+    sds mvcc_key = mvccComposeKey(db->id, keyobj);
     mvccClock pv, pm, lv, lm;
     long long pexp, lexp, preg, lreg;
-    mvccKeyElems *pe = mvccMergeKeySide(db->id, &keyobj, rsi, mvcc_key, *expire, &pv, &pm, &pexp, &preg);
-    mvccMergeKeySide(db->id, &keyobj, NULL, NULL, -1, &lv, &lm, &lexp, &lreg);
+    mvccKeyElems *pe = mvccMergeKeySide(db->id, keyobj, rsi, mvcc_key, *expire, &pv, &pm, &pexp, &preg);
+    mvccMergeKeySide(db->id, keyobj, NULL, NULL, -1, &lv, &lm, &lexp, &lreg);
     sdsfree(mvcc_key);
     int value_peer = mvccLoadedClockWins(&pv, &lv);
     int ttl_peer = mvccLoadedClockWins(&pm, &lm);
     robj *local = dbFind(db, key);
     mvccClock fold = {0, NULL};
     if (local != NULL && ((pv.ts == 0 && lv.ts == 0) || mvccClockEqual(&pv, &lv))) {
-        int floor = mvccMergeFloorCmp(db->id, &keyobj);
-        value_peer = floor ? floor > 0 : mvccUnclockedPeerWins(db, &keyobj, val, pexp, local, lexp);
+        int floor = mvccMergeFloorCmp(db->id, keyobj);
+        value_peer = floor ? floor > 0 : mvccUnclockedPeerWins(db, keyobj, val, pexp, local, lexp);
         if ((pm.ts == 0 && lm.ts == 0) || mvccClockEqual(&pm, &lm)) ttl_peer = value_peer;
     } else {
-        value_peer = mvccMergeFoldSide(db->id, &keyobj, &pv, &lv, value_peer, &fold);
+        value_peer = mvccMergeFoldSide(db->id, keyobj, &pv, &lv, value_peer, &fold);
     }
     long long final_expire = ttl_peer ? pexp : lexp;
 
     if (!value_peer) {
-        if (local != NULL && local->type != val->type) mvccMergeNoteTypeConflict(db->id, &keyobj, pv.ts, pv.tie_break);
-        if (local != NULL && getExpire(db, &keyobj) != final_expire) {
+        if (local != NULL && local->type != val->type) mvccMergeNoteTypeConflict(db->id, keyobj, pv.ts, pv.tie_break);
+        if (local != NULL && getExpire(db, keyobj) != final_expire) {
             if (final_expire == -1)
-                removeExpire(db, &keyobj);
+                removeExpire(db, keyobj);
             else
-                setExpire(NULL, db, &keyobj, final_expire);
+                setExpire(NULL, db, keyobj, final_expire);
             mvccMergeNoteChange();
-            mvccMergeMarkKey(db->id, &keyobj, MVCC_MERGE_KEY_TTL);
+            mvccMergeMarkKey(db->id, keyobj, MVCC_MERGE_KEY_TTL);
         }
-        mvccMergeKeepLocalValue(db->id, &keyobj, ttl_peer, &pm, final_expire);
-        if (fold.ts) mvccStampFoldClock(db->id, &keyobj, fold.ts, fold.tie_break, 0, 1);
+        mvccMergeKeepLocalValue(db->id, keyobj, ttl_peer, &pm, final_expire);
+        if (fold.ts) mvccStampFoldClock(db->id, keyobj, fold.ts, fold.tie_break, 0, 1);
         zfree(fold.tie_break);
+        decrRefCount(keyobj);
         return 0;
     }
-    if (local != NULL && local->type != val->type) mvccMergeNoteTypeConflict(db->id, &keyobj, lv.ts, lv.tie_break);
-    int changes = mvccLoadedKeyChanges(db, &keyobj, local, val, final_expire);
-    int marked = mvccMergeKeyMarked(db->id, &keyobj);
+    if (local != NULL && local->type != val->type) mvccMergeNoteTypeConflict(db->id, keyobj, lv.ts, lv.tie_break);
+    int changes = mvccLoadedKeyChanges(db, keyobj, local, val, final_expire);
+    int marked = mvccMergeKeyMarked(db->id, keyobj);
     if (changes) mvccMergeNoteChange();
-    sds clock_before = changes ? NULL : mvccKeyClockSnapshot(db->id, &keyobj);
-    if (local != NULL) dbSyncDelete(db, &keyobj);
+    sds clock_before = changes ? NULL : mvccKeyClockSnapshot(db->id, keyobj);
+    if (local != NULL) dbSyncDelete(db, keyobj);
     *expire = final_expire;
     mvccClock meta = ttl_peer ? pm : lm;
     char *mtb = meta.tie_break ? zstrdup(meta.tie_break) : NULL;
     meta.tie_break = mtb;
-    mvccMergeTakePeerValue(db->id, &keyobj, pe, &pv, &meta, ttl_peer ? preg : lreg, val->type, 1);
+    mvccMergeTakePeerValue(db->id, keyobj, pe, &pv, &meta, ttl_peer ? preg : lreg, val->type, 1);
     zfree(mtb);
-    mvccMergeTakePeerList(db->id, &keyobj, rsi);
-    if (fold.ts) mvccStampFoldClock(db->id, &keyobj, fold.ts, fold.tie_break, local == NULL, 1);
+    mvccMergeTakePeerList(db->id, keyobj, rsi);
+    if (fold.ts) mvccStampFoldClock(db->id, keyobj, fold.ts, fold.tie_break, local == NULL, 1);
     zfree(fold.tie_break);
-    if (clock_before) changes = mvccMergeNoteKeyClockChange(db->id, &keyobj, clock_before, 1, 1);
+    if (clock_before) changes = mvccMergeNoteKeyClockChange(db->id, keyobj, clock_before, 1, 1);
     robj *signal_key = createStringObject(key, sdslen(key));
     signalModifiedKey(NULL, db, signal_key);
     if (!changes && !marked) mvccMergeUnmarkKey(db->id, signal_key);
     decrRefCount(signal_key);
+    decrRefCount(keyobj);
     return 1;
 }
 

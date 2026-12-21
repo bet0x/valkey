@@ -531,11 +531,13 @@ static sds mmoComposeKey(int dbid, const char *name, size_t len) {
     return mk;
 }
 
+/* The composed key of a key object of any kind (a stack object, a shared object, an integer encoding). It does not take
+ * a reference of key: the callers include merge steps with a key object on the stack. */
 static sds mmoComposeKeyObj(int dbid, robj *key) {
-    robj *dec = getDecodedObject(key);
-    sds mk = mmoComposeKey(dbid, objectGetVal(dec), sdslen(objectGetVal(dec)));
-    decrRefCount(dec);
-    return mk;
+    if (sdsEncodedObject(key)) return mmoComposeKey(dbid, objectGetVal(key), sdslen(objectGetVal(key)));
+    char buf[LONG_STR_SIZE];
+    int len = ll2string(buf, sizeof(buf), (long long)(long)objectGetVal(key));
+    return mmoComposeKey(dbid, buf, (size_t)len);
 }
 
 static int mmoComposedDb(const char *mk, size_t len) {
@@ -4115,6 +4117,18 @@ static void mmoKeyFreeEntriesInMerge(mmoKey *k) {
     }
 }
 
+/* Undo the entries of the log k (composed key mk) that are not older than the GC floor of the key at the start of the
+ * merge (mmOpsKeyFloor()), so the value is its base value, and keep them for mmOpsMergeEnd(). The older entries are in
+ * the value. The log is then empty. */
+static void mmoMergeTake(mmoKey *k, sds mk) {
+    size_t n;
+    mmoEntry **e = mmoUndoTail(k, mmoFirstNotOlder(k, mmOpsKeyFloor(mk, sdslen(mk), mmo.merge_floor)), 1, 0, NULL, 0, &n);
+    for (size_t i = 0; i < n; i++) e[i]->flags |= MMO_LOCAL_KEPT;
+    mmoMergeKeep(mk, sdslen(mk), e, n);
+    zfree(e);
+    mmoKeyFreeEntriesInMerge(k);
+}
+
 /* A full sync merge starts: undo the entries of all keys that are not older than the GC floor of the key (mmOpsKeyFloor()),
  * so each value is its base value, and keep these entries for mmOpsMergeEnd(). The merge uses the GC floor of this node
  * at its start (mmo.merge_floor) to its end. */
@@ -4125,18 +4139,41 @@ void mmOpsMergeBegin(void) {
     if (mmo.keys == NULL || dictSize(mmo.keys) == 0) return;
     dictIterator *di = dictGetSafeIterator(mmo.keys);
     dictEntry *de;
-    while ((de = dictNext(di)) != NULL) {
-        mmoKey *k = dictGetVal(de);
-        sds mk = dictGetKey(de);
-        size_t n;
-        mmoEntry **e = mmoUndoTail(k, mmoFirstNotOlder(k, mmOpsKeyFloor(mk, sdslen(mk), mmo.merge_floor)), 1, 0, NULL, 0, &n);
-        for (size_t i = 0; i < n; i++) e[i]->flags |= MMO_LOCAL_KEPT;
-        mmoMergeKeep(mk, sdslen(mk), e, n);
-        zfree(e);
-        mmoKeyFreeEntriesInMerge(k);
-    }
+    while ((de = dictNext(di)) != NULL) mmoMergeTake(dictGetVal(de), dictGetKey(de));
     dictReleaseIterator(di);
     mmOpsClear();
+}
+
+/* In a merge (after mmOpsMergeBegin()) the clients of the node can write (replicationMMMergeAdmit()), and a partial
+ * write makes a log again. Before the merge decides the value of such a key (a key of the peer RDB, mmOpsMergeJoinKey(),
+ * and each key at the start of the steps after the load, mmOpsMergeJoinAll()), the log joins the merge as the logs of
+ * mmOpsMergeBegin() do: its entries are undone on the value and kept, and mmOpsMergeEnd() applies them again on the
+ * merged value. So a value of the peer that wins, a delete of the peer, an element merge or a type conflict does not
+ * lose a partial write of a client, and the write keeps its clock (LWW). Return 1 if the key had a log. */
+int mmOpsMergeJoinKey(int dbid, const char *name, size_t len) {
+    if (mmo.keys == NULL || dictSize(mmo.keys) == 0) return 0;
+    sds mk = mmoComposeKey(dbid, name, len);
+    dictEntry *de = dictFind(mmo.keys, mk);
+    if (de) {
+        mmoMergeTake(dictGetVal(de), mk);
+        dictDelete(mmo.keys, mk);
+    }
+    sdsfree(mk);
+    return de != NULL;
+}
+
+/* mmOpsMergeJoinKey() for each log. fn gets the composed key of each log before its entries are undone. */
+void mmOpsMergeJoinAll(void (*fn)(const char *mk, size_t len)) {
+    if (mmo.keys == NULL || dictSize(mmo.keys) == 0) return;
+    dictIterator *di = dictGetSafeIterator(mmo.keys);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        sds mk = dictGetKey(de);
+        if (fn) fn(mk, sdslen(mk));
+        mmoMergeTake(dictGetVal(de), mk);
+    }
+    dictReleaseIterator(di);
+    dictEmpty(mmo.keys, NULL);
 }
 
 static robj *mmoLoadDump(sds dump, robj *key, int dbid) {
