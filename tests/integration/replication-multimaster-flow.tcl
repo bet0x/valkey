@@ -1622,6 +1622,53 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 }
 }
 
+# A frame that a node sends with its payload while its via node is stalled is not a reference frame through the via
+# node. JE_MALLOC_CONF makes jemalloc fill each new allocation of the servers with junk bytes, so a field of a queued
+# frame that the queue does not set is not 0. When the link of the via node then stops, the forward links that have
+# only frames with their payload without ACK stay up.
+set ::env(JE_MALLOC_CONF) junk:alloc
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    unset ::env(JE_MALLOC_CONF)
+    set A [srv -2 client]
+    set B [srv -1 client]
+    set C [srv 0 client]
+    set nodes [list $A $B $C]
+    foreach n $nodes { $n select 9 }
+    mmf_mesh [list [list $A [srv -2 host] [srv -2 port]] [list $B [srv -1 host] [srv -1 port]] [list $C [srv 0 host] [srv 0 port]]]
+    mmf_ref_ready $nodes j:ready
+    mmf_via_ready $nodes 2 j:warm
+
+    test {MM ref via: a stop of the link of the via node does not close a forward link that sent the frames with their payload} {
+        assert_equal [srv -2 port] [status $B master_port]
+        $C config set multi-master-flow-max-lag 60000
+        set drops [mmf_count $C mm_ref_via_drops]
+        set peer [mmf_count $B mm_rx_peer_frames]
+        set stalls [mmf_info $C mm_flow_peer_stalls]
+        set pid [srv -2 pid]
+        pause_process $pid
+        wait_for_condition 100 50 {[mmf_info $C mm_flow_peer_stalls] > $stalls} else {
+            fail "C did not find A stalled"
+        }
+        $B config set multi-master-apply-delay 10000
+        assert_equal 100 [mmf_read_all [mmf_writes 0 100 {incr j:full}] 100]
+        resume_process $pid
+        $A client kill type normal skipme yes
+        $B config set multi-master-apply-delay 0
+        wait_for_condition 300 50 {
+            [$A get j:full] == 100 && [$B get j:full] == 100 && [status $C mm_pending_frames] == 0
+        } else {
+            fail "the writes of C did not apply on A and B"
+        }
+        assert_equal $drops [mmf_count $C mm_ref_via_drops]
+        assert_equal 100 [expr {[mmf_count $B mm_rx_peer_frames] - $peer}]
+        wait_for_digest_match $nodes
+    }
+}
+}
+}
+
 # A full mesh of 4 nodes (primaries A->B, B->A, C->A, D->C): the writes of each origin reach C and D with the payload
 # once, on the stream of their primary; a chain of via nodes (D through C through A) also works.
 start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {

@@ -258,6 +258,14 @@ static int upstreamEndpointIsSelf(const char *host, int port) {
 
 static int mm_upstreams_state_io_in_progress = 0;
 
+/* A new queue entry for frame (the entry owns it). All other fields are 0: the entry was not sent, moved or applied. */
+static rreplayPendingFrame *rreplayPendingFrameCreate(sds frame, unsigned long long replay_id) {
+    rreplayPendingFrame *entry = zcalloc(sizeof(*entry));
+    entry->replay_id = replay_id;
+    entry->frame = frame;
+    return entry;
+}
+
 static void freeRReplayPendingFrame(void *ptr) {
     rreplayPendingFrame *entry = ptr;
     if (entry == NULL) return;
@@ -738,14 +746,8 @@ static rreplayPendingFrame *upstreamRuntimeQueueReplayFrame(valkeyUpstreamRuntim
     }
     if (runtime->replay_pending_frames == NULL) return NULL;
 
-    rreplayPendingFrame *entry = zmalloc(sizeof(*entry));
-    entry->replay_id = replay_id;
-    entry->frame = sdsdup(frame);
-    entry->sent_once = 0;
-    entry->moved = 0;
+    rreplayPendingFrame *entry = rreplayPendingFrameCreate(sdsdup(frame), replay_id);
     entry->clock = mmClusterProto() ? mmFrameClock(frame) : 0;
-    entry->sent_us = 0;
-    entry->applied = 0;
     listAddNodeTail(runtime->replay_pending_frames, entry);
 
     if (server.rreplay_pending_max_entries > 0) {
@@ -20291,13 +20293,9 @@ static void mmClusterSendWaiting(int force) {
 }
 
 static void mmPeerClusterParkFrame(mmPeerCluster *pc, sds frame, unsigned long long replay_id) {
-    rreplayPendingFrame *entry = zmalloc(sizeof(*entry));
-    entry->replay_id = replay_id;
-    entry->frame = frame;
-    entry->sent_once = 0;
+    rreplayPendingFrame *entry = rreplayPendingFrameCreate(frame, replay_id);
     entry->moved = 1;
     entry->clock = mmFrameClock(frame);
-    entry->sent_us = 0;
     listAddNodeTail(pc->moved, entry);
     pc->refresh = 1;
     mm_cluster_waiting_dirty = 1;
@@ -20511,7 +20509,7 @@ static int mmClusterFrameMoved(valkeyUpstreamRuntime *runtime, const char *line,
         zfree(ln);
         return C_OK;
     }
-    entry->sent_once = 0;
+    entry->sent_once = entry->via_ref = 0;
     entry->moved = 1;
     listLinkNodeTail(pc->moved, ln);
     pc->refresh = 1;
