@@ -81,13 +81,6 @@ proc mm_cluster_merges_done {first n} {
     return 1
 }
 
-start_server {tags {"repl external:skip"}} {
-    test "MM cluster: multi-master-peers needs cluster mode" {
-        catch {r CONFIG SET multi-master-peers 127.0.0.1:7000} err
-        assert_match "*requires cluster-enabled yes*" $err
-    }
-}
-
 # Same layout: A0-B0, A1-B1 and A2-B2 own the same slots. R 3 replicates R 0, R 7 replicates R 4.
 mm_start_two_clusters 3 1 3 1 {tags {"repl external:skip cluster"}} {
     set ca [valkey_cluster 127.0.0.1:[srv 0 port]]

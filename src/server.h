@@ -2641,6 +2641,7 @@ struct valkeyServer {
     unsigned long long mm_cluster_moved_rejected;                /* Cluster mode: frames rejected with -MMMOVED, because this node does not own their slot. */
     unsigned long long mm_cluster_moved_frames;                  /* Cluster mode: frames of this node sent again to another node after -MMMOVED. */
     unsigned long long mm_cluster_map_refreshes;                 /* Cluster mode: slot maps read from the peer clusters. */
+    unsigned long long mm_merge_skipped_db_keys;                 /* Keys of a merge RDB in a database that this node does not have. */
     uint64_t **mvcc_slot_flush_clock;                            /* Cluster mode: for each DB, NULL or the flush clock of each slot. */
     int multi_master_no_forward;                                 /* If enabled, do not forward received replay frames. */
     int mm_auto_mesh;                                            /* multi-master-auto-mesh: join and leave a full mesh automatically. */
@@ -4038,6 +4039,8 @@ int replicationMMRules(void);
 int replicationFollowsPrimaryFrames(void);
 void replicationMMUpdateContentTracking(void);
 void replicationMMClusterPeersChanged(void);
+int replicationMMClusterProto(void);
+int replicationMMHasUpstreams(void);
 sds replicationMMClusterInfo(sds info);
 int replicationPrimaryReplayQueueIsFull(void);
 sds replicationMMClockSkewRefusal(void);
@@ -4085,6 +4088,7 @@ typedef struct mmPeerLinkView {
 list *mmPeerLinkList(void);
 void mmPeerLinkViewFill(list *l, listNode *ln, mmPeerLinkView *v);
 int replicationMMCommandCannotReplicate(struct serverCommand *cmd);
+int replicationMMDbNotShared(int dbid);
 int replicationMMDerivedPropagate(int dbid, robj **argv, int argc, int target, int slot);
 robj **replicationMMFullKeyArgv(int dbid, robj *key, int *argcp);
 int replicationMMFuncDeleteInactive(sds name);

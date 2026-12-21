@@ -413,7 +413,7 @@ static void mmcToggle(mmcDb *d, const char *name, size_t len, uint64_t h) {
     if (h == 0 || d == NULL) return;
     d->digest ^= h;
     if (d->main) mmc.total ^= h;
-    if (!server.cluster_enabled) return;
+    if (!replicationMMClusterProto()) return;
     int slot = (int)keyHashSlot(name, (int)len);
     if (d->slots == NULL) d->slots = zcalloc(sizeof(uint64_t) * CLUSTER_SLOTS);
     d->slots[slot] ^= h;
@@ -616,6 +616,12 @@ static void mmcInvalidate(void) {
     mmEpochInvalidate();
     mmc.valid = 0;
     if (mmc.dbs) mmcClear();
+}
+
+/* The terms of each slot are kept only with the protocol of peer clusters: a change of the protocol on a standalone node
+ * computes all terms again. */
+void mmContentInvalidate(void) {
+    mmcInvalidate();
 }
 
 static void mmcDbsFree(mmcDb *dbs) {

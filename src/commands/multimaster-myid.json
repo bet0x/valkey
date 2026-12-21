@@ -1,0 +1,22 @@
+{
+    "MYID": {
+        "summary": "Returns the origin ID of a standalone multi-master primary with multi-master-peers.",
+        "complexity": "O(1)",
+        "group": "server",
+        "since": "255.255.255",
+        "arity": 2,
+        "container": "MULTIMASTER",
+        "function": "multimasterCommand",
+        "command_flags": [
+            "LOADING",
+            "STALE"
+        ],
+        "acl_categories": [
+            "SLOW"
+        ],
+        "reply_schema": {
+            "type": "string",
+            "description": "The origin ID of the node."
+        }
+    }
+}

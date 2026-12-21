@@ -5239,6 +5239,11 @@ int processCommand(client *c) {
         rejectCommandFormat(c, 1, "-MMNOREPL %s does not replicate between multi-master nodes", c->cmd->fullname);
         return C_OK;
     }
+    if (is_write_command && !obey_client && !c->flag.replica && replicationMMDbNotShared(c->db->id)) {
+        rejectCommandFormat(c, 1, "-MMNOREPL database %d is not shared with the peer clusters (cluster-databases %d)", c->db->id,
+                            server.config_databases_cluster);
+        return C_OK;
+    }
 
     /* Don't accept write commands if this is a read only replica. But
      * accept write commands if this is our primary. */

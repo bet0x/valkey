@@ -82,10 +82,32 @@ static int mmClusterOwnSlots(unsigned char *bits);
 static int mmClusterOwnsSlot(int slot);
 static int mvccReplayCallFlags(client *c);
 static int mmClusterActive(void);
+
+/* A standalone multi-master node with multi-master-peers (008 C13). With multi-master no the config has no effect. */
+static int mmStandalonePeers(void) {
+    return !server.cluster_enabled && server.mm_cluster_peers != NULL && server.multi_master_config;
+}
+
+/* Multi-master uses the protocol of peer clusters (008): in cluster mode, and on a standalone node with
+ * multi-master-peers, which is a peer cluster of one node that owns all slots (008 C13). */
+static int mmClusterProto(void) {
+    return server.cluster_enabled || mmStandalonePeers();
+}
+
+int replicationMMClusterProto(void) {
+    return mmClusterProto();
+}
+
+/* Return 1 if this node has a primary or configured upstreams. */
+int replicationMMHasUpstreams(void) {
+    return server.primary_host != NULL || (server.upstreams != NULL && listLength(server.upstreams) > 0);
+}
+
 static void mmClusterMergeSessionStarted(sds origin, const char *token);
 static void mmClusterMergeConfirmed(sds origin, const char *token);
 static void mmClusterSendMerged(valkeyUpstreamRuntime *runtime);
 static void mmClusterStartupRepair(void);
+static void mmClusterNoteStarted(void);
 static uint64_t mmClusterHeartbeatClock(void);
 static int mmClusterSyncedHas(const char *origin);
 static void mmClusterPeerOrigin(valkeyUpstreamRuntime *runtime, sds origin);
@@ -564,7 +586,7 @@ static rreplayPendingFrame *upstreamRuntimeQueueReplayFrame(valkeyUpstreamRuntim
     entry->frame = sdsdup(frame);
     entry->sent_once = 0;
     entry->moved = 0;
-    entry->clock = server.cluster_enabled ? mmFrameClock(frame) : 0;
+    entry->clock = mmClusterProto() ? mmFrameClock(frame) : 0;
     entry->sent_us = 0;
     entry->applied = 0;
     listAddNodeTail(runtime->replay_pending_frames, entry);
@@ -653,13 +675,50 @@ static int mmCopyTargetDb(robj **argv, int argc) {
     return -1;
 }
 
+/* Standalone node with multi-master-peers (008 C13): return 1 if the written keys of a write are in two or more slots.
+ * *group is 1 if the write is a list of key groups (DEL k1 k2, MSET k1 v1 k2 v2): the first key is the first argument,
+ * each key starts a group of the same number of arguments, and nothing follows the last group. Such a write goes to the
+ * peers as one command of the same name for each slot. */
+static int mmWriteSpansSlots(struct serverCommand *cmd, robj **argv, int argc, int *group) {
+    *group = 0;
+    if (cmd == NULL || !(cmd->flags & CMD_WRITE) || !mmStandalonePeers()) return 0;
+    getKeysResult result;
+    initGetKeysResult(&result);
+    int numkeys = getKeysFromCommandWithSpecs(cmd, argv, argc, GET_KEYSPEC_DEFAULT, &result);
+    int first = -1, spans = 0, ro = 0;
+    for (int i = 0; i < numkeys; i++) {
+        int pos = result.keys[i].pos;
+        if (pos <= 0 || pos >= argc) continue;
+        if (result.keys[i].flags & CMD_KEY_RO) {
+            ro = 1;
+            continue;
+        }
+        int slot = mmKeySlot(argv[pos]);
+        if (first < 0)
+            first = slot;
+        else if (slot != first)
+            spans = 1;
+    }
+    if (spans && !ro && numkeys > 1 && result.keys[0].pos == 1) {
+        int step = result.keys[1].pos - result.keys[0].pos;
+        int ok = step >= 1 && result.keys[numkeys - 1].pos + step == argc;
+        for (int i = 1; ok && i < numkeys; i++) ok = result.keys[i].pos - result.keys[i - 1].pos == step;
+        *group = ok;
+    }
+    getKeysFreeResult(&result);
+    return spans;
+}
+
 /* Return 1 if a local write computes a written key from another key: a written key and a key that the write reads
  * (CMD_KEY_ACCESS) have different names, or a written key that the write replaces (CMD_KEY_OW, for example SORT k STORE k
  * or SUNIONSTORE k k) is also a key that it reads, or MOVE, or COPY with DB. A peer that applies such a write computes
  * the value from its own keys, so the effect must go out. A list write (mm_list.c) and a consumer group command are not
- * such writes. */
+ * such writes. On a standalone node with multi-master-peers, a write with written keys in two or more slots that is not
+ * a list of key groups is also such a write (mmWriteSpansSlots()): the nodes of a peer cluster own one slot each. */
 static int mmDerivedWrite(struct serverCommand *cmd, robj **argv, int argc) {
     if (cmd == NULL || !(cmd->flags & CMD_WRITE) || streamIsGroupCommand(argv, argc)) return 0;
+    int group;
+    if (mmWriteSpansSlots(cmd, argv, argc, &group) && !group) return 1;
     if (cmd->proc == moveCommand) return argc == 3;
     if (cmd->proc == copyCommand && mmCopyTargetDb(argv, argc) >= 0) return 1;
     if ((cmd->acl_categories & ACL_CATEGORY_LIST) &&
@@ -743,6 +802,12 @@ int replicationMMDerivedPropagate(int dbid, robj **argv, int argc, int target, i
     server.mm_op_ts = 0;
     propagating--;
     return 1;
+}
+
+/* Standalone node with multi-master-peers (008 C13): return 1 if the database dbid is not shared with the peer
+ * clusters. The databases 0 .. cluster-databases - 1 are shared: a cluster has only these databases. */
+int replicationMMDbNotShared(int dbid) {
+    return server.active_replica && server.multi_master && mmStandalonePeers() && dbid >= server.config_databases_cluster;
 }
 
 /* Return 1 if a client write must be rejected, because it cannot replicate to the peers (MM only).
@@ -888,7 +953,7 @@ static void queueUpstreamForwardCommand(client *c, int argc, const char **argv, 
  * progress of this node over own frames below it that it did not process (mmOriginProgressFrom()). Not in cluster mode,
  * and not to an upstream that replied with an error (an older version). */
 static void upstreamRuntimeAnnounceFrom(valkeyUpstreamRuntime *runtime) {
-    if (!server.active_replica || !server.multi_master || server.cluster_enabled || runtime->link_client == NULL ||
+    if (!server.active_replica || !server.multi_master || mmClusterProto() || runtime->link_client == NULL ||
         runtime->mm_from_unsupported)
         return;
     unsigned long long from = runtime->own_from > server.rreplay_boot_seq ? runtime->own_from : server.rreplay_boot_seq;
@@ -980,7 +1045,7 @@ static int replicaTakesRef(const client *r) {
  * peer sends the ACK of the reference frame after the frame from the stream applied, by the same rules as the ACK of a
  * copy. */
 static int upstreamRuntimeTakesRef(valkeyUpstreamRuntime *runtime) {
-    if (server.cluster_enabled) return 0;
+    if (mmClusterProto()) return 0;
     if (runtime->mm_ref_replica && replicaTakesRef(lookupClientByID(runtime->mm_ref_replica))) return 1;
     runtime->mm_ref_replica = 0;
     listIter li;
@@ -1228,7 +1293,7 @@ static void freeUpstreamRuntimeEntry(valkeyUpstreamRuntime *runtime) {
     disconnectUpstreamForwardingLink(runtime, 1);
     if (runtime->peer_origin_id && !mmOriginProgressKeepUnlinked(runtime->peer_origin_id)) {
         mmCoverForgetOrigin(runtime->peer_origin_id);
-        if (!server.cluster_enabled) dictDelete(server.mm_origin_progress, runtime->peer_origin_id);
+        if (!mmClusterProto()) dictDelete(server.mm_origin_progress, runtime->peer_origin_id);
     }
     sdsfree(runtime->peer_origin_id);
     sdsfree(runtime->mm_prev_origin_id);
@@ -1460,7 +1525,7 @@ static void queueUpstreamForwardHandshake(client *c, int ask_origin) {
         size_t boot_lens[] = {8, 7, strlen(boot)};
         queueUpstreamForwardCommand(c, 3, boot_argv, boot_lens);
     }
-    if (server.cluster_enabled || ask_origin) {
+    if (mmClusterProto() || ask_origin) {
         const char *origin_argv[] = {"REPLCONF", "mm-origin", "?"};
         size_t origin_lens[] = {8, 9, 1};
         queueUpstreamForwardCommand(c, 3, origin_argv, origin_lens);
@@ -1548,7 +1613,7 @@ static void upstreamRuntimeRequestPeerFullResync(valkeyUpstreamRuntime *runtime)
     ll2string(portbuf, sizeof(portbuf), port);
 
     int session = 0;
-    if (!server.cluster_enabled) {
+    if (!mmClusterProto()) {
         if (runtime->replay_fullsync_required && runtime->repair_session) runtime->repair_sent_ms = mstime();
         session = upstreamRuntimeRepairBySession(runtime);
         if (session < 0) {
@@ -1558,7 +1623,7 @@ static void upstreamRuntimeRequestPeerFullResync(valkeyUpstreamRuntime *runtime)
     }
     runtime->repair_unsent = 0;
 
-    if (server.cluster_enabled) {
+    if (mmClusterProto()) {
         sds addr = sdscatfmt(sdsempty(), "%s:%i", host, port);
         const char *argv[] = {"REPLCONF", "mm-repair", addr};
         size_t argv_lens[] = {8, 9, sdslen(addr)};
@@ -1594,7 +1659,7 @@ static void upstreamRuntimeRequestPeerFullResync(valkeyUpstreamRuntime *runtime)
     }
     serverLog(first_contact ? LL_NOTICE : LL_WARNING, "Asked upstream %s:%d to merge from this node (%s %s %d): %s%s.",
               runtime->host ? runtime->host : "?", runtime->port,
-              server.cluster_enabled ? "REPLCONF mm-repair" : (session ? "REPLCONF mm-first-contact" : "REPLICAOF"),
+              mmClusterProto() ? "REPLCONF mm-repair" : (session ? "REPLCONF mm-first-contact" : "REPLICAOF"),
               host, port,
               first_contact ? "it is a new upstream and does not have the writes of this node from before the link"
                             : "it can miss frames of this node",
@@ -1606,7 +1671,7 @@ static void upstreamRuntimeRequestPeerFullResync(valkeyUpstreamRuntime *runtime)
  * has data (keys, key clocks or functions), mark the entry: mmUpstreamFirstContactAsk() asks the upstream to merge from
  * this node. In cluster mode each link does its own first contact merge. */
 static void mmUpstreamFirstContact(const char *host, int port) {
-    if (!server.active_replica || !server.multi_master || server.cluster_enabled) return;
+    if (!server.active_replica || !server.multi_master || mmClusterProto()) return;
     if (dbTotalServerKeyCount() == 0 && (server.mvcc_key_clock == NULL || dictSize(server.mvcc_key_clock) == 0) &&
         functionsLibNum() == 0)
         return;
@@ -1627,7 +1692,7 @@ static void mmUpstreamFirstContact(const char *host, int port) {
  *   after the first request (+MMMERGED <token>).
  * The upstream marks a gap for the origin of this node, so no GC by progress removes a tombstone that the merge needs. */
 static void mmUpstreamFirstContactAsk(valkeyUpstreamRuntime *runtime) {
-    if (!runtime->first_contact || runtime->repair_pending || server.cluster_enabled) return;
+    if (!runtime->first_contact || runtime->repair_pending || mmClusterProto()) return;
     if (upstreamRuntimeRepairBySession(runtime) < 0) return;
     runtime->repair_requested_at = server.unixtime;
     runtime->repair_pending = 1;
@@ -2048,7 +2113,7 @@ static void maintainUpstreamRuntimeLinks(void) {
  * of this node in the peer clusters (mmClusterSyncTargets()), so only keep them connected. */
 static void syncUpstreamRuntimeWithConfigured(void) {
     if (server.upstream_runtime == NULL) return;
-    if (server.cluster_enabled) {
+    if (mmClusterProto()) {
         maintainUpstreamRuntimeLinks();
         recomputeUpstreamRuntimeActiveState();
         return;
@@ -2305,7 +2370,7 @@ static int decodeRdbUpstreamRuntime(sds encoded, sds *host, int *port, unsigned 
  * - an RDB loaded by a full sync does not change the local upstreams (they are relative to the peer)
  * - if the primary is not valid (none, this node, or not in the list), select one of the upstreams */
 void replicationApplyRdbConfiguredUpstreams(const rdbSaveInfo *rsi) {
-    if (server.upstreams == NULL || server.cluster_enabled) return;
+    if (server.upstreams == NULL || mmClusterProto()) return;
 
     if (loadConfiguredUpstreamsState() > 0) {
         int primary_invalid = server.primary_host == NULL ||
@@ -2371,7 +2436,7 @@ void replicationApplyRdbConfiguredUpstreams(const rdbSaveInfo *rsi) {
 void replicationApplyRdbUpstreamRuntimeState(const rdbSaveInfo *rsi) {
     if (rsi == NULL || rsi->repl_runtime_count <= 0 || rsi->repl_runtime_entries == NULL || mmRdbIsForeign(rsi)) return;
     if (server.upstream_runtime == NULL) return;
-    int cluster_links = server.cluster_enabled && server.active_replica && server.multi_master;
+    int cluster_links = mmClusterProto() && server.active_replica && server.multi_master;
 
     listIter qli;
     listNode *qln;
@@ -2873,7 +2938,7 @@ void replicationInitOrigin(void) {
     if (server.active_replica && server.multi_master) mmOriginRetireOld();
     replicationMMNodeSave();
     if (server.active_replica && server.multi_master) serverLog(LL_NOTICE, "Multi-master origin ID: %s", server.mm_origin_id);
-    if (server.multi_master && !server.cluster_enabled) mmMeshLoad();
+    if (server.multi_master && !mmClusterProto()) mmMeshLoad();
 }
 
 /* A replica announced the origin ID of this node: two nodes have one ID (for example, a copy of an RDB file).
@@ -3289,7 +3354,7 @@ static void mmOriginProgressDirect(client *c, unsigned long long replay_id, uint
         p->replay_id = replay_id;
         rreplaySeenPrune(origin, p->replay_id);
     }
-    if (server.cluster_enabled) return;
+    if (mmClusterProto()) return;
     if (clock > p->clock) p->clock = clock;
     if (p->clock > p->cover) p->cover = p->clock;
 }
@@ -3359,7 +3424,7 @@ static int mmOriginHoleOpen(sds origin, mmOriginProgress *p) {
  * not bring the frames (mmRepairCron()). Not in cluster mode. */
 static void mmOriginProgressCheckFrom(client *c, mmOriginProgress *p) {
     unsigned long long from = c->repl_data->mm_from, boot = c->repl_data->mm_boot;
-    if (from == 0 || boot == 0 || server.cluster_enabled || p->boot != boot) return;
+    if (from == 0 || boot == 0 || mmClusterProto() || p->boot != boot) return;
     sds origin = c->repl_data->replica_uuid;
     unsigned long long lo = p->replay_id + 1 > boot ? p->replay_id + 1 : boot;
     if (from <= lo || rreplaySeenCovers(origin, p, lo, from - 1)) return;
@@ -3389,7 +3454,7 @@ static client *mmPeerLinkOf(const char *origin);
 /* REPLICAOF REMOVE of the upstream of origin: return 1 if the progress of the origin stays (standalone, a forward link of
  * the origin is connected to this node), and mark it. */
 static int mmOriginProgressKeepUnlinked(sds origin) {
-    if (server.cluster_enabled || !server.active_replica || !server.multi_master) return 0;
+    if (mmClusterProto() || !server.active_replica || !server.multi_master) return 0;
     mmOriginProgress *p = mmOriginProgressLookup(origin, 0);
     if (p == NULL || mmPeerLinkOf(origin) == NULL) return 0;
     p->unlinked = 1;
@@ -3401,7 +3466,7 @@ static int mmOriginProgressKeepUnlinked(sds origin) {
  * as REPLICAOF REMOVE does. */
 static void replicationMMPeerLinkClosed(client *c) {
     if (!clientIsRReplayPeerLink(c) || c->repl_data->replica_uuid == NULL || server.mm_origin_progress == NULL ||
-        server.cluster_enabled)
+        mmClusterProto())
         return;
     sds origin = c->repl_data->replica_uuid;
     mmOriginProgress *p = mmOriginProgressLookup(origin, 0);
@@ -3496,7 +3561,7 @@ static int mmOriginProgressLocalClosed(void) {
     while ((de = dictNext(di)) != NULL) {
         mmOriginProgress *p = dictGetVal(de);
         if (!p->direct || p->gap) closed = 0;
-        if (server.cluster_enabled && !mmClusterSyncedHas(dictGetKey(de))) closed = 0;
+        if (mmClusterProto() && !mmClusterSyncedHas(dictGetKey(de))) closed = 0;
     }
     dictReleaseIterator(di);
     return closed;
@@ -3516,7 +3581,7 @@ static int mmOriginProgressMeshIsClosed(void) {
     dictEntry *de;
     while ((de = dictNext(di)) != NULL) {
         mmOriginProgress *p = dictGetVal(de);
-        if (!p->heartbeat || !p->peer_closed || (!server.cluster_enabled && p->peer_members != members)) {
+        if (!p->heartbeat || !p->peer_closed || (!mmClusterProto() && p->peer_members != members)) {
             closed = 0;
             break;
         }
@@ -3691,7 +3756,7 @@ sds replicationMMSeenAux(void) {
 /* Add the mm-seen AUX value of an RDB to the processed ranges (replicationMMSeenAux()). Not in cluster mode: there an
  * RDB has only some slots, and a moved frame is not a copy. */
 static void mmSeenLoad(const rdbSaveInfo *rsi) {
-    if (!server.active_replica || !server.multi_master || server.cluster_enabled) return;
+    if (!server.active_replica || !server.multi_master || mmClusterProto()) return;
     if (rsi == NULL || rsi->mm_seen_aux == NULL) return;
     dict *loaded = dictCreate(&rreplaySeenRangesDictType);
     int count = 0;
@@ -3900,7 +3965,7 @@ static int mmDigestPairBusy(const mmOriginProgress *p) {
  * (no change) if the origin did not send REPLCONF mm-gc in the last seconds (an older version), and in cluster mode
  * (the owners of a slot remove the key clocks below a common cutoff, mmClusterSlotGcCutoffs()). */
 static int mmDigestGcSettled(const mmOriginProgress *p) {
-    if (server.cluster_enabled || p->peer_gc_seen == 0 || server.unixtime - p->peer_gc_seen > MM_DIGEST_VERDICT_TTL) return 1;
+    if (mmClusterProto() || p->peer_gc_seen == 0 || server.unixtime - p->peer_gc_seen > MM_DIGEST_VERDICT_TTL) return 1;
     uint64_t cutoff, removed;
     mvccGcDigestState(&cutoff, &removed);
     return (p->peer_gc_removed == 0 || p->peer_gc_removed < cutoff) && (removed == 0 || removed < p->peer_gc_cutoff);
@@ -4075,7 +4140,7 @@ static int replicationMMDigestComparable(void) {
  * In cluster mode the format is the format of mmDigestHeartbeatCluster().
  * Return 1 if the origin must do a repair sync from this node, 0 if not, -1 if the value is not valid. */
 static int mmDigestHeartbeat(client *c, sds value) {
-    if (server.cluster_enabled) return mmDigestHeartbeatCluster(c, value);
+    if (mmClusterProto()) return mmDigestHeartbeatCluster(c, value);
     if (!isxdigit((unsigned char)value[0])) return -1;
     char *end;
     errno = 0;
@@ -4148,7 +4213,7 @@ static int mmEpochCompareAll(sds origin, mmOriginProgress *p) {
     mmEpochLatest(&latest, &lsdb, &digest);
     unsigned char link[CLUSTER_SLOTS / 8];
     int has_link = 0;
-    if (server.cluster_enabled) {
+    if (mmClusterProto()) {
         unsigned char own[CLUSTER_SLOTS / 8];
         valkeyUpstreamRuntime *runtime = mmUpstreamRuntimeOfOrigin(origin);
         mmClusterOwnSlots(own);
@@ -4156,7 +4221,7 @@ static int mmEpochCompareAll(sds origin, mmOriginProgress *p) {
     }
     for (int i = 0; i < p->npeer_epochs; i++) {
         long long j = p->peer_epochs[i].j;
-        int have = server.cluster_enabled ? has_link && mmEpochSlotsResult(j, link, &lsdb, &digest) : mmEpochResult(j, &lsdb, &digest);
+        int have = mmClusterProto() ? has_link && mmEpochSlotsResult(j, link, &lsdb, &digest) : mmEpochResult(j, &lsdb, &digest);
         if (have) {
             if (lsdb == p->peer_epochs[i].lsdb && mmEpochCompare(origin, p, j, p->peer_epochs[i].digest, digest)) repair = 1;
             continue;
@@ -4699,7 +4764,7 @@ static dictType mmMeshDictType = {
 };
 
 static int mmMeshEnabled(void) {
-    return server.active_replica && server.multi_master && server.mm_auto_mesh && !server.cluster_enabled;
+    return server.active_replica && server.multi_master && server.mm_auto_mesh && !mmClusterProto();
 }
 
 static mmMeshEntry *mmMeshGet(const char *origin) {
@@ -5366,7 +5431,7 @@ static struct {
  * full sync (mm_cover_unsynced): the frames that come on the forward links then do not follow the data of their origin,
  * and a cover would let the peers remove log entries and tombstones that this node never got. */
 static int mmCoverCanClaim(void) {
-    return server.active_replica && server.multi_master && !server.mm_restart_repair && !mm_cover_unsynced && !server.cluster_enabled;
+    return server.active_replica && server.multi_master && !server.mm_restart_repair && !mm_cover_unsynced && !mmClusterProto();
 }
 
 static uint64_t mmCoverOwn(void) {
@@ -5446,7 +5511,7 @@ static mmForgotten *mmForgottenGet(const char *origin, int create) {
 }
 
 static void mmForgottenNote(const char *origin, uint64_t cover, uint64_t max_clock) {
-    if (!server.active_replica || !server.multi_master || server.cluster_enabled || strlen(origin) != CONFIG_RUN_ID_SIZE ||
+    if (!server.active_replica || !server.multi_master || mmClusterProto() || strlen(origin) != CONFIG_RUN_ID_SIZE ||
         !strcasecmp(origin, server.mm_origin_id))
         return;
     mmForgotten *f = mmForgottenGet(origin, 1);
@@ -5486,7 +5551,7 @@ sds replicationMMForgottenAux(void) {
  * else (a merge) each entry keeps the higher values: the merged data has the frames of both. Without with_cover (a merge
  * that is maybe not complete) only the clocks count. */
 static void mmForgottenLoad(const rdbSaveInfo *rsi, int replace, int with_cover) {
-    if (!server.active_replica || !server.multi_master || server.cluster_enabled) return;
+    if (!server.active_replica || !server.multi_master || mmClusterProto()) return;
     if (replace && mm_forgotten) dictEmpty(mm_forgotten, NULL);
     if (rsi->mm_forgotten_aux == NULL) return;
     int count = 0;
@@ -5770,7 +5835,7 @@ static int mmEpochCanCloseCluster(uint64_t boundary, uint64_t *lsdb) {
  * mm_epoch.c), and in lsdb the LSDB digest of the mesh. The conditions of mmCoverSafeClock() for the members, and the
  * cover of this node for each member at boundary or higher. In cluster mode see mmEpochCanCloseCluster(). */
 int replicationMMEpochCanClose(uint64_t boundary, uint64_t *lsdb) {
-    if (server.cluster_enabled) return mmEpochCanCloseCluster(boundary, lsdb);
+    if (mmClusterProto()) return mmEpochCanCloseCluster(boundary, lsdb);
     if (!mmCoverCanClaim() || mm_lsdb == NULL || !mm_lsdb_stable || mm_lsdb_member_ids == NULL || mm_lsdb_members < 2) return 0;
     if (dictSize(mm_lsdb) != (unsigned long)mm_lsdb_members) return 0;
     if (server.upstream_runtime) {
@@ -6018,7 +6083,7 @@ static void upstreamRuntimeSendClockHeartbeats(void) {
         return;
     }
     mmClockSkewCron();
-    if (server.cluster_enabled) mmClusterSendWaiting(1);
+    if (mmClusterProto()) mmClusterSendWaiting(1);
     char value[96];
     int value_len = -1;
     char digest[64];
@@ -6042,7 +6107,7 @@ static void upstreamRuntimeSendClockHeartbeats(void) {
         if (runtime->replay_fullsync_required || runtime->replay_dropped_inflight > 0 || runtime->mm_unlink_sent) continue;
         if (upstreamRuntimeHasUnsentFrames(runtime)) continue;
         if (value_len < 0) {
-            uint64_t hb_clock = server.cluster_enabled ? mmClusterHeartbeatClock() : mvccNextLocalClock();
+            uint64_t hb_clock = mmClusterProto() ? mmClusterHeartbeatClock() : mvccNextLocalClock();
             value_len = snprintf(value, sizeof(value), "%llu:%llu:%llx:%d", (unsigned long long)hb_clock,
                                  (unsigned long long)mmOriginProgressLocalMin(), (unsigned long long)mmOriginProgressMembers(),
                                  mmOriginProgressLocalClosed());
@@ -6067,13 +6132,13 @@ static void upstreamRuntimeSendClockHeartbeats(void) {
             sdsfree(claim);
         }
         if (runtime->mm_digest_unsupported) continue;
-        if (!runtime->mm_epoch_unsupported && !server.cluster_enabled) {
+        if (!runtime->mm_epoch_unsupported && !mmClusterProto()) {
             if (epoch_len < 0) epoch_len = mmEpochHeartbeatValue(epoch, sizeof(epoch));
             const char *eargv[] = {"REPLCONF", "mm-epoch", epoch};
             size_t elens[] = {8, 8, (size_t)epoch_len};
             queueUpstreamForwardCommand(runtime->link_client, 3, eargv, elens);
         }
-        if (server.cluster_enabled) {
+        if (mmClusterProto()) {
             if (!own_known) {
                 mmClusterOwnSlots(own);
                 own_known = 1;
@@ -6117,7 +6182,7 @@ static void upstreamRuntimeSendClockHeartbeats(void) {
         const char *dargv[] = {"REPLCONF", "mm-digest", digest};
         size_t dlens[] = {8, 9, (size_t)digest_len};
         queueUpstreamForwardCommand(runtime->link_client, 3, dargv, dlens);
-        if (runtime->mm_links_unsupported || server.cluster_enabled) continue;
+        if (runtime->mm_links_unsupported || mmClusterProto()) continue;
         int full = runtime->mm_links_sent_changes != mm_lsdb_changes || !runtime->mm_links_peer_known ||
                    runtime->mm_links_peer_digest != mm_lsdb_digest;
         if (full && links_full == NULL) {
@@ -6256,10 +6321,11 @@ static int mmRepairQueueHasLocal(void) {
  * - step 2: each upstream merges from this node (repair request of T-23), so all nodes get the union
  * Until the end, this node reports that it is not closed: no GC by progress and no relay skip in the mesh. */
 void replicationMMStartupRepair(void) {
-    if (server.cluster_enabled) {
+    if (mmClusterProto()) {
         mmClusterStartupRepair();
         return;
     }
+    mmClusterNoteStarted();
     if (!server.active_replica || !server.multi_master || server.upstreams == NULL || listLength(server.upstreams) == 0) return;
     if (server.mm_loaded_shutdown_save) return;
     listIter li;
@@ -6388,7 +6454,7 @@ static client *mmPeerLinkOf(const char *origin);
  * origin is queued and the origin is an upstream of this node, queue one (a merge, or the stream if the origin is the
  * primary). For a one-way link the origin asks for the merge (REPLCONF mm-first-contact). */
 static void mmOriginHoleCron(void) {
-    if (server.mm_origin_progress == NULL || server.cluster_enabled) return;
+    if (server.mm_origin_progress == NULL || mmClusterProto()) return;
     dictIterator *di = dictGetSafeIterator(server.mm_origin_progress);
     dictEntry *de;
     while ((de = dictNext(di)) != NULL) {
@@ -6431,7 +6497,7 @@ static void mmRepairCron(void) {
         mmMergeSessionFail("multi-master is not active on this node now");
         return;
     }
-    if (server.cluster_enabled) {
+    if (mmClusterProto()) {
         mmClusterRepairCron();
         return;
     }
@@ -6691,15 +6757,16 @@ static uint64_t mvccDigestEntry(sds mvcc_key) {
     return mvccDigestOf(mvccDigestKeyHash(mvcc_key), *clockp, tie_break);
 }
 
-/* Cluster mode: the clock digest of each slot (008 C12), allocated at the first change. */
+/* The clock digest of each slot (008 C12) when multi-master uses the protocol of peer clusters, allocated at the first
+ * change. */
 static uint64_t *mm_slot_digest = NULL;
 
-/* Add or remove (XOR) the hash h of one key clock entry: in the digest of the node, and in cluster mode in the digest
- * of the slot of the key. */
+/* Add or remove (XOR) the hash h of one key clock entry: in the digest of the node, and with the protocol of peer
+ * clusters in the digest of the slot of the key. */
 static void mvccDigestToggle(sds mvcc_key, uint64_t h) {
     if (h == 0) return;
     server.mvcc_digest ^= h;
-    if (!server.cluster_enabled) return;
+    if (!mmClusterProto()) return;
     if (mm_slot_digest == NULL) mm_slot_digest = zcalloc(sizeof(uint64_t) * CLUSTER_SLOTS);
     mm_slot_digest[mvccComposedKeySlot(mvcc_key)] ^= h;
 }
@@ -6844,16 +6911,14 @@ static void mvccResetSlotFlushClocks(void) {
     server.mvcc_slot_flush_clock = NULL;
 }
 
-/* The clock of a key is never older than the last flush of its DB (in cluster mode: of its slot in its DB). */
+/* The clock of a key is never older than the last flush of its slot in its DB, and outside cluster mode also of its DB. */
 static uint64_t mvccGetKeyClock(int dbid, robj *keyobj) {
     uint64_t ts = mvccGetOwnKeyClock(dbid, keyobj);
-    if (server.cluster_enabled) {
-        if (server.mvcc_slot_flush_clock && dbid >= 0 && dbid < server.dbnum && server.mvcc_slot_flush_clock[dbid]) {
-            uint64_t flush = server.mvcc_slot_flush_clock[dbid][mmKeySlot(keyobj)];
-            if (flush > ts) ts = flush;
-        }
-        return ts;
+    if (server.mvcc_slot_flush_clock && dbid >= 0 && dbid < server.dbnum && server.mvcc_slot_flush_clock[dbid]) {
+        uint64_t flush = server.mvcc_slot_flush_clock[dbid][mmKeySlot(keyobj)];
+        if (flush > ts) ts = flush;
     }
+    if (server.cluster_enabled) return ts;
     if (server.mvcc_db_flush_clock && dbid >= 0 && dbid < server.dbnum && server.mvcc_db_flush_clock[dbid] > ts)
         ts = server.mvcc_db_flush_clock[dbid];
     return ts;
@@ -6958,13 +7023,25 @@ static void mvccFireMultiMasterFlushEvent(uint64_t subevent, ValkeyModuleMultiMa
     exitExecutionUnit();
 }
 
+static int mmSlotsHas(const unsigned char *slots, int slot) {
+    return (slots[slot / 8] & (1 << (slot % 8))) != 0;
+}
+
+static int mmSlotsAll(const unsigned char *slots) {
+    for (int i = 0; i < CLUSTER_SLOTS / 8; i++)
+        if (slots[i] != 0xff) return 0;
+    return 1;
+}
+
 /* Apply a FLUSHDB (one dbid) or FLUSHALL (dbid -1) with clock ts, with LWW.
  * With delete_keys, remove only the keys that are not newer than ts. A key that the local node wrote later stays.
  * Key clocks that are not newer than ts are not necessary after the flush, so remove them.
  * A newer hash, set or sorted set loses its element writes that are older than ts.
  * In cluster mode the flush is only for the slots of the bitmap slots (NULL: all slots), and each slot keeps its own
- * flush clock: a flush of one node does not change the keys of the slots of other nodes (C8 of 008).
- * Outside cluster mode a multi-master node fires the MULTIMASTER_FLUSH start and end events of modules around the flush,
+ * flush clock: a flush of one node does not change the keys of the slots of other nodes (C8 of 008). Outside cluster
+ * mode a bitmap that does not have all slots (the flush of a node of a peer cluster, 008 C13) is the same, with a scan of
+ * all keys; with all slots the database keeps one flush clock.
+ * Outside cluster mode, for a flush of all slots, a multi-master node fires the MULTIMASTER_FLUSH start and end events of modules around the flush,
  * with its database and clock, for the flush of a peer and for a flush that started on this node (delete_keys 0: the
  * command already removed the keys and fired the FLUSHDB events), so that a module can apply the flush with its clock to
  * state that is not in keys. The flush of a merge fires no event (the module builds its state after the merge load). */
@@ -6972,7 +7049,7 @@ static void mvccApplyFlush(int dbid, uint64_t ts, int delete_keys, const unsigne
     if (ts == 0 || server.mvcc_db_flush_clock == NULL) return;
     unsigned char all[CLUSTER_SLOTS / 8];
     if (!server.cluster_enabled) {
-        slots = NULL;
+        if (slots && mmSlotsAll(slots)) slots = NULL;
     } else if (slots == NULL) {
         memset(all, 0xff, sizeof(all));
         slots = all;
@@ -6980,7 +7057,7 @@ static void mvccApplyFlush(int dbid, uint64_t ts, int delete_keys, const unsigne
     int first = dbid < 0 ? 0 : dbid;
     int last = dbid < 0 ? server.dbnum - 1 : dbid;
     unsigned long deleted = 0;
-    int notify = server.active_replica && server.multi_master && !server.mm_merging && !server.cluster_enabled;
+    int notify = server.active_replica && server.multi_master && !server.mm_merging && !server.cluster_enabled && slots == NULL;
     ValkeyModuleMultiMasterFlushInfoV1 mfi = {VALKEYMODULE_MULTIMASTERFLUSHINFO_VERSION, dbid, !delete_keys, ts};
     if (notify) mvccFireMultiMasterFlushEvent(VALKEYMODULE_SUBEVENT_MULTIMASTER_FLUSH_START, &mfi);
     mmEpochFlushApply(dbid, ts, delete_keys, slots);
@@ -6998,7 +7075,7 @@ static void mvccApplyFlush(int dbid, uint64_t ts, int delete_keys, const unsigne
         list *victims = listCreate();
         list *survivors = listCreate();
         void *next;
-        if (slots) {
+        if (slots && server.cluster_enabled) {
             for (int slot = 0; slot < CLUSTER_SLOTS; slot++) {
                 if (!(slots[slot / 8] & (1 << (slot % 8))) || kvstoreHashtableSize(db->keys, slot) == 0) continue;
                 kvstoreHashtableIterator *it = kvstoreGetHashtableIterator(db->keys, slot, HASHTABLE_ITER_SAFE);
@@ -7007,7 +7084,11 @@ static void mvccApplyFlush(int dbid, uint64_t ts, int delete_keys, const unsigne
             }
         } else {
             kvstoreIterator *kvs_it = kvstoreIteratorInit(db->keys, HASHTABLE_ITER_SAFE);
-            while (kvstoreIteratorNext(kvs_it, &next)) mvccFlushSortKey(d, objectGetKey((robj *)next), ts, victims, survivors);
+            while (kvstoreIteratorNext(kvs_it, &next)) {
+                sds key = objectGetKey((robj *)next);
+                if (slots && !mmSlotsHas(slots, (int)keyHashSlot(key, (int)sdslen(key)))) continue;
+                mvccFlushSortKey(d, key, ts, victims, survivors);
+            }
             kvstoreIteratorRelease(kvs_it);
         }
 
@@ -9968,7 +10049,7 @@ void replicationMVCCTombstoneCron(void) {
         cutoff = (uint64_t)(now - server.mvcc_tombstone_max_age * 1000000);
     uint64_t age_cutoff = cutoff;
     server.mvcc_gc_progress_clock = mmOriginProgressSafeClock();
-    mm_cover.safe = server.cluster_enabled ? 0 : mmCoverSafeClock();
+    mm_cover.safe = mmClusterProto() ? 0 : mmCoverSafeClock();
     if (mm_cover.safe > server.mvcc_gc_progress_clock) server.mvcc_gc_progress_clock = mm_cover.safe;
     if (server.mvcc_gc_progress_clock > cutoff) cutoff = server.mvcc_gc_progress_clock;
     if (cutoff == 0) {
@@ -16816,7 +16897,7 @@ static unsigned long long rreplayParseFrameReplayId(robj **argv, int argc) {
  * A relayed frame (relay_origin set) goes only to the upstreams on the link-state tree of its origin (mmLinkStateRelays()).
  * Without upstream runtimes (older state), send it only to the connected primary. Return the number of links that got it. */
 static int fanoutRReplayFrameToUpstreams(const sds frame, unsigned long long replay_id, client *exclude, int queue_if_disconnected, sds relay_origin, const sds ref) {
-    if (frame == NULL || server.cluster_enabled) return 0;
+    if (frame == NULL || mmClusterProto()) return 0;
 
     int sent_count = 0;
     if (server.upstream_runtime && listLength(server.upstream_runtime) > 0) {
@@ -16939,7 +17020,7 @@ static int mmPublishSeen(const char *origin, unsigned long long boot, unsigned l
  * of a cluster node that is down. An upstream of an older version (mm_publish_unsupported) does not get it. */
 static void mmPublishSend(robj **argv, int argc, client *exclude, int relay, int to_stream, int to_upstreams) {
     if (to_stream) replicationFeedReplicasMMLocal(-1, argv, argc);
-    if (!to_upstreams || server.cluster_enabled || server.upstream_runtime == NULL) return;
+    if (!to_upstreams || mmClusterProto() || server.upstream_runtime == NULL) return;
     sds frame = NULL;
     listIter li;
     listNode *ln;
@@ -16976,12 +17057,14 @@ static int mmPublishBuild(robj *channel, robj *message, int sharded, robj **m) {
 /* A PUBLISH or SPUBLISH of a client of this node (argv: the command, the channel, the message). It goes to the mesh as
  * MMPUBLISH <origin> <boot> <seq> <channel> <message> [SHARDED]: each node of the mesh publishes it once to its
  * subscribers and its plain replicas. Not in cluster mode: there the cluster bus sends a message to all nodes of the
- * cluster, and replicationMMClusterPublish() sends it to the peer clusters. */
+ * cluster, and replicationMMClusterPublish() sends it to the peer clusters. A standalone node with multi-master-peers
+ * sends it to its plain replicas and to the peer clusters (008 C13). */
 static void mmPublishOriginate(robj **argv, int argc, int sharded) {
     if (argc != 3 || server.cluster_enabled) return;
     robj *m[7];
     int n = mmPublishBuild(argv[1], argv[2], sharded, m);
-    mmPublishSend(m, n, NULL, 0, 1, 1);
+    mmPublishSend(m, n, NULL, 0, 1, !mmStandalonePeers());
+    if (mmStandalonePeers()) replicationMMClusterPublish(argv[1], argv[2], sharded);
     server.mm_publish_sent++;
     for (int j = 0; j < n; j++) decrRefCount(m[j]);
 }
@@ -16992,7 +17075,8 @@ static void mmPublishOriginate(robj **argv, int argc, int sharded) {
  * own replication stream (not as a proxy of the stream of its primary: a copy that came first on another link must
  * reach the plain replicas too), and to its upstreams if the mesh is not closed, as RREPLAY relays a frame.
  * In cluster mode the message comes from a peer cluster: the node publishes it on its cluster bus (its replicas get it
- * there) and does not send it to other nodes. There is no reply. */
+ * there) and does not send it to other nodes. A standalone node with multi-master-peers sends it only to its replication
+ * stream (its plain replicas). There is no reply. */
 void mmpublishCommand(client *c) {
     int from_primary = c->flag.primary;
     if (!from_primary && !c->flag.replica && !clientIsRReplayPeerLink(c)) {
@@ -17023,7 +17107,7 @@ void mmpublishCommand(client *c) {
     server.mm_publish_received++;
     if (from_primary) c->flag.skip_stream_proxy = 1;
     if (server.cluster_enabled || server.multi_master_no_forward) return;
-    mmPublishSend(c->argv, c->argc, c, 1, 1, !mmOriginProgressMeshIsClosed());
+    mmPublishSend(c->argv, c->argc, c, 1, 1, !mmStandalonePeers() && !mmOriginProgressMeshIsClosed());
 }
 
 /* An upstream was removed: send the frames of other origins in its queue to all other upstreams. On the link-state tree
@@ -17089,7 +17173,8 @@ typedef struct mmPeerNode {
 } mmPeerNode;
 
 /* A peer cluster (multi-master-peers, 008): its slot map from CLUSTER SLOTS, and the frames of this node that wait for
- * a new map (after -MMMOVED, or for a slot without a known owner). */
+ * a new map (after -MMMOVED, or for a slot without a known owner). A standalone seed (no cluster support) is a peer
+ * cluster of one node that owns all slots, with its origin ID from MULTIMASTER MYID as node ID (C13). */
 typedef struct mmPeerCluster {
     sds seed_host;
     int seed_port;
@@ -17100,6 +17185,8 @@ typedef struct mmPeerCluster {
     sds rbuf;
     int auth_sent;
     int myid_sent;
+    int standalone;
+    int mmid_sent;
     sds conn_host;
     int conn_port;
     char answer_id[CLUSTER_NAMELEN + 1];
@@ -17120,9 +17207,10 @@ typedef struct mmPeerCluster {
 
 static int mm_cluster_peers_dirty = 1;
 static unsigned long long mm_cluster_moved_lost = 0;
+static unsigned long long mm_cluster_unshared_db_frames = 0;
 
 static int mmClusterActive(void) {
-    return server.cluster_enabled && server.active_replica && server.multi_master;
+    return mmClusterProto() && server.active_replica && server.multi_master;
 }
 
 /* Frames of this node for a peer cluster were lost (pc NULL: for an unknown peer cluster). When the peer cluster has a
@@ -17242,6 +17330,11 @@ static dict *mm_cluster_synced = NULL;
 static sds mm_cluster_synced_loaded = NULL;
 static int mm_cluster_started = 0;
 
+/* The startup is done. A later promotion of a replica to a primary starts the repair of the protocol of peer clusters. */
+static void mmClusterNoteStarted(void) {
+    mm_cluster_started = 1;
+}
+
 static int mmClusterSyncedHas(const char *origin) {
     if (mm_cluster_synced == NULL) return 0;
     sds key = sdsnew(origin);
@@ -17277,7 +17370,7 @@ static void mmClusterSyncedClear(void) {
  *   first contact merge (mmOriginProgressLocalClosed()), also for a frame that comes before the first heartbeat. */
 static void mmClusterPeerOrigin(valkeyUpstreamRuntime *runtime, sds origin) {
     sds prev = runtime->peer_origin_id ? runtime->peer_origin_id : runtime->mm_prev_origin_id;
-    if (server.cluster_enabled && server.active_replica && server.multi_master && prev && strcasecmp(prev, origin)) {
+    if (mmClusterProto() && server.active_replica && server.multi_master && prev && strcasecmp(prev, origin)) {
         mmOriginProgress *old = mmOriginProgressLookup(prev, 0);
         if (old) {
             mmCoverForget(prev, old);
@@ -17290,7 +17383,7 @@ static void mmClusterPeerOrigin(valkeyUpstreamRuntime *runtime, sds origin) {
     }
     sdsfree(runtime->mm_prev_origin_id);
     runtime->mm_prev_origin_id = NULL;
-    if (!server.cluster_enabled || !server.active_replica || !server.multi_master) return;
+    if (!mmClusterProto() || !server.active_replica || !server.multi_master) return;
     if (!strcasecmp(origin, server.mm_origin_id)) return;
     mmOriginProgress *p = mmOriginProgressLookup(origin, 1);
     p->direct = 1;
@@ -17299,7 +17392,7 @@ static void mmClusterPeerOrigin(valkeyUpstreamRuntime *runtime, sds origin) {
 
 /* The mm-cluster-synced AUX value, or NULL if the set is empty. */
 sds replicationMMClusterSyncedAux(void) {
-    if (!server.cluster_enabled || mm_cluster_synced == NULL || dictSize(mm_cluster_synced) == 0) return NULL;
+    if (!mmClusterProto() || mm_cluster_synced == NULL || dictSize(mm_cluster_synced) == 0) return NULL;
     sds aux = sdsempty();
     dictIterator di;
     dictInitIterator(&di, mm_cluster_synced);
@@ -17318,7 +17411,7 @@ sds replicationMMClusterSyncedAux(void) {
 void replicationMMClusterApplyRdb(const rdbSaveInfo *rsi) {
     sdsfree(mm_cluster_synced_loaded);
     mm_cluster_synced_loaded = NULL;
-    if (server.cluster_enabled && rsi && rsi->mm_cluster_synced_aux) mm_cluster_synced_loaded = sdsdup(rsi->mm_cluster_synced_aux);
+    if (mmClusterProto() && rsi && rsi->mm_cluster_synced_aux) mm_cluster_synced_loaded = sdsdup(rsi->mm_cluster_synced_aux);
     mmSlotAppliedMerge(rsi);
 }
 
@@ -17441,7 +17534,9 @@ int replicationMMRefuseSetSlot(client *c) {
     return 1;
 }
 
+/* Return 1 if this node owns the slot. A standalone node owns all slots. */
 static int mmClusterOwnsSlot(int slot) {
+    if (!server.cluster_enabled) return 1;
     clusterNode *me = getMyClusterNode();
     return me != NULL && getNodeBySlot(slot) == me;
 }
@@ -18115,8 +18210,15 @@ static void mmClusterRouteFrame(mmPeerCluster *pc, robj **argv, int argc, sds wh
     valkeyUpstreamRuntime **owner = zcalloc(sizeof(*owner) * n);
     valkeyUpstreamRuntime **targets = zmalloc(sizeof(*targets) * (n + 1));
     int *sel = zmalloc(sizeof(int) * n);
-    int ntargets = 0, has_flush = 0, unknown = 0;
+    int *skip = zcalloc(sizeof(int) * n);
+    int ntargets = 0, has_flush = 0, unknown = 0, unshared = 0;
     for (int i = 0; i < n; i++) {
+        long long dbid = 0;
+        if (getLongLongFromObject(argv[ops[i].head >= 0 ? ops[i].head : 2], &dbid) == C_OK && replicationMMDbNotShared((int)dbid)) {
+            skip[i] = 1;
+            unshared = 1;
+            continue;
+        }
         if (ops[i].slot == MM_SLOT_NONE) {
             has_flush = 1;
             continue;
@@ -18151,7 +18253,7 @@ static void mmClusterRouteFrame(mmPeerCluster *pc, robj **argv, int argc, sds wh
     for (int t = 0; t < ntargets; t++) {
         int all = 1;
         for (int i = 0; i < n; i++) {
-            sel[i] = ops[i].slot == MM_SLOT_NONE || owner[i] == targets[t];
+            sel[i] = !skip[i] && (ops[i].slot == MM_SLOT_NONE || owner[i] == targets[t]);
             all &= sel[i];
         }
         sds frame = all && whole ? whole : mmFrameEncodeOps(argv, ops, n, sel);
@@ -18161,12 +18263,23 @@ static void mmClusterRouteFrame(mmPeerCluster *pc, robj **argv, int argc, sds wh
     if (unknown) {
         int any = 0;
         for (int i = 0; i < n; i++) {
-            sel[i] = ops[i].slot == MM_SLOT_NONE || owner[i] == NULL;
+            sel[i] = !skip[i] && (ops[i].slot == MM_SLOT_NONE || owner[i] == NULL);
             any |= sel[i];
         }
         sds frame = any ? mmFrameEncodeOps(argv, ops, n, sel) : NULL;
         if (frame) mmPeerClusterParkFrame(pc, frame, replay_id);
     }
+    if (unshared) {
+        static time_t logged = 0;
+        mm_cluster_unshared_db_frames++;
+        if (server.unixtime - logged >= 60) {
+            logged = server.unixtime;
+            serverLog(LL_WARNING, "Peer cluster %s:%d: writes in a database that is not shared with the peer clusters "
+                                  "(cluster-databases %d) are not sent.",
+                      pc->seed_host, pc->seed_port, server.config_databases_cluster);
+        }
+    }
+    zfree(skip);
     zfree(sel);
     zfree(targets);
     zfree(owner);
@@ -18309,6 +18422,8 @@ static void mmPeerClusterCloseConn(mmPeerCluster *pc) {
     sdsclear(pc->rbuf);
     pc->auth_sent = 0;
     pc->myid_sent = 0;
+    pc->standalone = 0;
+    pc->mmid_sent = 0;
 }
 
 static void mmPeerClusterFreeNodes(mmPeerNode *nodes, int count) {
@@ -18527,8 +18642,8 @@ static void mmPeerClusterApplyMap(mmPeerCluster *pc, const char *buf, size_t buf
                 continue;
             }
         }
-        if (clusterLookupNode(id, CLUSTER_NAMELEN) != NULL) {
-            err = "the node is a node of this cluster";
+        if (server.cluster_enabled ? clusterLookupNode(id, CLUSTER_NAMELEN) != NULL : !strncasecmp(id, server.mm_origin_id, CLUSTER_NAMELEN)) {
+            err = server.cluster_enabled ? "the node is a node of this cluster" : "the node is this node";
             break;
         }
         int idx = mmPeerClusterNodeOfId(nodes, count, id);
@@ -18597,6 +18712,35 @@ static void mmPeerClusterApplyMap(mmPeerCluster *pc, const char *buf, size_t buf
     mmClusterSyncTargets();
 }
 
+/* The reply of a standalone seed to MULTIMASTER MYID: its map is one node, at the address of the read, that owns all
+ * slots, with the origin ID as node ID. An error (an older version, or the node is not a standalone multi-master
+ * primary with multi-master-peers) fails the read. */
+static void mmPeerClusterStandaloneReply(mmPeerCluster *pc, const char *buf, long long len) {
+    mmResp r = {buf, buf + len};
+    char type = 0;
+    long long num;
+    const char *id = NULL;
+    size_t id_len = 0;
+    int ok = mmRespRead(&r, &type, &num, &id, &id_len) == C_OK;
+    sds line = NULL;
+    if (ok && type == '-')
+        line = sdscatlen(sdsnew("MULTIMASTER MYID: "), id, id_len);
+    else if (!ok || type != '$' || id_len != CLUSTER_NAMELEN)
+        line = sdsnew("the standalone node gave no origin ID");
+    if (line) {
+        mmPeerClusterFail(pc, line);
+        sdsfree(line);
+        return;
+    }
+    sds map = sdscatfmt(sdsempty(), "*1\r\n*3\r\n:0\r\n:%i\r\n*3\r\n$%u\r\n%s\r\n:%i\r\n$%u\r\n", CLUSTER_SLOTS - 1,
+                        (unsigned int)sdslen(pc->conn_host), pc->conn_host, pc->conn_port, (unsigned int)id_len);
+    map = sdscatlen(map, id, id_len);
+    map = sdscatlen(map, "\r\n", 2);
+    mmPeerClusterCloseConn(pc);
+    mmPeerClusterApplyMap(pc, map, sdslen(map));
+    sdsfree(map);
+}
+
 static void mmPeerClusterReadHandler(connection *conn) {
     mmPeerCluster *pc = connGetPrivateData(conn);
     char buf[PROTO_IOBUF_LEN];
@@ -18629,8 +18773,24 @@ static void mmPeerClusterReadHandler(connection *conn) {
             if (mmRespRead(&idr, &type, &num, &id, &id_len) == C_OK && type == '$' && id_len == CLUSTER_NAMELEN) {
                 memcpy(pc->answer_id, id, CLUSTER_NAMELEN);
                 pc->answer_id[CLUSTER_NAMELEN] = '\0';
+            } else if (type == '-' && memmem(id, id_len, "cluster support disabled", 24) != NULL) {
+                pc->standalone = 1;
             }
             sdsrange(pc->rbuf, len, -1);
+            continue;
+        }
+        if (pc->mmid_sent) {
+            mmPeerClusterStandaloneReply(pc, pc->rbuf, len);
+            return;
+        }
+        if (pc->rbuf[0] == '-' && pc->standalone && !pc->auth_sent) {
+            sdsrange(pc->rbuf, len, -1);
+            static const char req[] = "*2\r\n$11\r\nMULTIMASTER\r\n$4\r\nMYID\r\n";
+            if (connWrite(conn, req, sizeof(req) - 1) != (ssize_t)(sizeof(req) - 1)) {
+                mmPeerClusterFail(pc, "cannot send MULTIMASTER MYID");
+                return;
+            }
+            pc->mmid_sent = 1;
             continue;
         }
         if (pc->rbuf[0] == '-') {
@@ -19246,7 +19406,7 @@ void replicationMMAofRewriteEnded(int ok) {
 static void mmMergeSessionLoad(void) {
     mmMergeSession *s = mm_merge;
     if (isInsideYieldingLongCommand() || isPausedActions(PAUSE_ACTION_REPLICA)) return;
-    if (!server.cluster_enabled && server.primary_host) {
+    if (!mmClusterProto() && server.primary_host) {
         if (server.repl_state == REPL_STATE_TRANSFER || server.repl_rdb_channel_state != REPL_DUAL_CHANNEL_STATE_NONE) return;
         if (server.repl_state == REPL_STATE_CONNECTING || replicaIsInHandshakeState()) cancelReplicationHandshake(0);
     }
@@ -19256,7 +19416,7 @@ static void mmMergeSessionLoad(void) {
     int retval = rdbLoad(s->tmpfile, &rsi, RDBFLAGS_REPLICATION | RDBFLAGS_MM_MERGE);
     if (retval == RDB_OK) {
         replicationMergeRdbMVCCState(&rsi);
-        if (server.cluster_enabled && rsi.mm_origin_id[0] != '\0') mmClusterSyncedAdd(rsi.mm_origin_id);
+        if (mmClusterProto() && rsi.mm_origin_id[0] != '\0') mmClusterSyncedAdd(rsi.mm_origin_id);
         replicationMMSwitchMergedRdb(&rsi);
     } else {
         serverLog(LL_WARNING, "MM merge from peer %s:%d: the RDB cannot be loaded. The partly merged data stays.", s->host, s->port);
@@ -19283,7 +19443,7 @@ static void mmMergeSessionLoad(void) {
         runtime->merged_token = sdsdup(s->token);
         if (upstreamRuntimeLinkIsUp(runtime)) mmClusterSendMerged(runtime);
     }
-    if (!server.cluster_enabled) mmFirstContactMergeDone(host, port, s->token);
+    if (!mmClusterProto()) mmFirstContactMergeDone(host, port, s->token);
     mmMergeSessionFree();
     mm_cluster_merges++;
     mmMergeSessionDone(host, port);
@@ -19514,13 +19674,13 @@ static int mmFirstContactMergeCron(void) {
 /* Return 1 if the current merge keeps the GC floor of this node (mmOpsMergeEnd()): a merge session, in cluster mode or
  * for a one-way link without cluster mode. */
 int replicationMMMergeKeepsNodeFloor(void) {
-    return server.cluster_enabled || (mm_merge != NULL && mm_merge->state == MM_MERGE_LOADING);
+    return mmClusterProto() || (mm_merge != NULL && mm_merge->state == MM_MERGE_LOADING);
 }
 
 /* Each second: the peer clusters of multi-master-peers, their slot maps, and the links to the owners of the slots of
  * this node. If multi-master is not active (a replica), there are no links. */
 static void mmClusterCron(void) {
-    if (!server.cluster_enabled) return;
+    if (!mmClusterProto()) return;
     replicationMMUpdateActive();
     if (mm_cluster_peers_dirty) mmClusterSyncPeerList();
     listIter li;
@@ -19554,13 +19714,29 @@ static void mmClusterCron(void) {
     }
 }
 
+/* multi-master-peers changed. On a standalone node the protocol of peer clusters starts or stops (008 C13): the digests
+ * of each slot are computed again, multi-master is active only on a primary, and the links of the peer clusters go
+ * when the config is empty. */
 void replicationMMClusterPeersChanged(void) {
+    static int was_proto = -1;
     mm_cluster_peers_dirty = 1;
-    if (server.cluster_enabled && server.mm_peer_clusters) mmClusterSyncPeerList();
+    if (server.mm_peer_clusters) mmClusterSyncPeerList();
+    if (server.cluster_enabled) return;
+    int proto = mmClusterProto();
+    if (was_proto == proto) return;
+    if (was_proto != -1 || proto) {
+        mvccDigestRecompute();
+        mmContentInvalidate();
+        mmEpochInvalidate();
+        replicationMMUpdateActive();
+        serverLog(LL_NOTICE, "Multi-master: the protocol of peer clusters is %s on this standalone node (multi-master-peers).",
+                  proto ? "on" : "off");
+    }
+    was_proto = proto;
 }
 
 sds replicationMMClusterInfo(sds info) {
-    if (!server.cluster_enabled) return info;
+    if (!mmClusterProto()) return info;
     info = sdscatprintf(info,
                         "mm_cluster_peer_clusters:%lu\r\n"
                         "mm_cluster_map_refreshes:%llu\r\n"
@@ -19574,11 +19750,14 @@ sds replicationMMClusterInfo(sds info) {
                         "mm_cluster_claim_clock:%llu\r\n"
                         "mm_cluster_claim_frozen:%d\r\n"
                         "mm_cluster_unlinks_sent:%llu\r\n"
-                        "mm_cluster_unlinks_received:%llu\r\n",
+                        "mm_cluster_unlinks_received:%llu\r\n"
+                        "mm_cluster_unshared_db_frames:%llu\r\n"
+                        "mm_cluster_merge_skipped_db_keys:%llu\r\n",
                         server.mm_peer_clusters ? listLength(server.mm_peer_clusters) : 0, server.mm_cluster_map_refreshes,
                         server.mm_cluster_moved_rejected, server.mm_cluster_moved_frames, mm_cluster_moved_lost, mm_cluster_merges,
                         mm_cluster_merge_failures, mm_cluster_merges_served, mm_cluster_synced ? dictSize(mm_cluster_synced) : 0,
-                        (unsigned long long)mm_cluster_claim, mmClusterClaimHold(NULL), mm_cluster_unlinks_sent, mm_cluster_unlinks_received);
+                        (unsigned long long)mm_cluster_claim, mmClusterClaimHold(NULL), mm_cluster_unlinks_sent, mm_cluster_unlinks_received,
+                        mm_cluster_unshared_db_frames, server.mm_merge_skipped_db_keys);
     if (mm_merge)
         info = sdscatprintf(info, "mm_cluster_merge:peer=%s:%d,state=%s,bytes=%lld\r\n", mm_merge->host, mm_merge->port,
                             mmMergeStateName(mm_merge->state), mm_merge->done);
@@ -19624,7 +19803,7 @@ static void rreplaySendLocalFrame(robj **frame_argv, int frame_argc, unsigned lo
     replicationFeedReplicas(-1, frame_argv, frame_argc);
 
     sds frame = encodeRespCommandFromArgv(frame_argv, frame_argc);
-    if (frame && server.cluster_enabled) {
+    if (frame && mmClusterProto()) {
         mmClusterRouteLocalFrame(frame_argv, frame_argc, frame, replay_id);
         mmClusterSendWaiting(0);
     } else if (frame) {
@@ -19722,6 +19901,61 @@ static void mmFuncFeedRestore(int dictid, robj **argv, int argc) {
     listRelease(codes);
 }
 
+/* Standalone node with multi-master-peers (008 C13): a write whose written keys are in two or more slots goes as one
+ * command for each slot, in one batch frame with one clock, so each node of a peer cluster gets the keys of its slots:
+ * a list of key groups (DEL, UNLINK, MSET) as the same command with the groups of the slot, another write (a last
+ * resort: mmDerivedWrite() sends such writes as their effect) as a write of the full key for each written key.
+ * Return 1 if the write was sent here. */
+static int mmFeedSplitBySlot(int dictid, struct serverCommand *cmd, robj **argv, int argc) {
+    int group;
+    if (!mmWriteSpansSlots(cmd, argv, argc, &group)) return 0;
+    getKeysResult result;
+    initGetKeysResult(&result);
+    int numkeys = getKeysFromCommandWithSpecs(cmd, argv, argc, GET_KEYSPEC_DEFAULT, &result);
+    uint64_t ts = server.mm_feed_ts ? server.mm_feed_ts : mvccNextLocalClock();
+    int own_batch = !rreplay_batch.active;
+    if (own_batch) replicationRReplayBatchBegin();
+    int *done = zcalloc(sizeof(int) * (numkeys > 0 ? numkeys : 1));
+    robj **sub = zmalloc(sizeof(robj *) * (argc + 1));
+    for (int i = 0; i < numkeys; i++) {
+        int pos = result.keys[i].pos;
+        if (done[i] || pos <= 0 || pos >= argc || (result.keys[i].flags & CMD_KEY_RO)) continue;
+        int slot = mmKeySlot(argv[pos]);
+        if (group) {
+            int step = numkeys > 1 ? result.keys[1].pos - result.keys[0].pos : argc - 1;
+            int subc = 0;
+            sub[subc++] = argv[0];
+            for (int k = i; k < numkeys; k++) {
+                if (done[k] || mmKeySlot(argv[result.keys[k].pos]) != slot) continue;
+                done[k] = 1;
+                for (int a = 0; a < step; a++) sub[subc++] = argv[result.keys[k].pos + a];
+            }
+            server.mm_feed_ts = ts;
+            replicationFeedPrimaryWithRReplay(dictid, sub, subc);
+        } else {
+            int seen = 0;
+            for (int k = 0; k < i && !seen; k++)
+                seen = !(result.keys[k].flags & CMD_KEY_RO) && equalStringObjects(argv[result.keys[k].pos], argv[pos]);
+            done[i] = 1;
+            if (seen) continue;
+            int fullc;
+            robj **full = replicationMMFullKeyArgv(dictid, argv[pos], &fullc);
+            server.mm_feed_ts = ts;
+            replicationFeedPrimaryWithRReplay(dictid, full, fullc);
+            freeOwnedArgvVector(full, fullc);
+        }
+    }
+    server.mm_feed_ts = 0;
+    if (!group)
+        serverLog(LL_VERBOSE, "Multi-master: a write of %s with keys in two or more slots goes to the peers as a write of each full key.",
+                  cmd->fullname);
+    zfree(sub);
+    zfree(done);
+    getKeysFreeResult(&result);
+    if (own_batch) replicationRReplayBatchEnd();
+    return 1;
+}
+
 void replicationFeedPrimaryWithRReplay(int dictid, robj **argv, int argc) {
     if (dictid < 0 || argv == NULL || argc <= 0) return;
 
@@ -19781,8 +20015,13 @@ void replicationFeedPrimaryWithRReplay(int dictid, robj **argv, int argc) {
         return;
     }
 
+    if (mmFeedSplitBySlot(dictid, payload_cmd, payload_argv, payload_argc)) {
+        if (payload_owned) freeOwnedArgvVector(payload_argv, payload_argc);
+        return;
+    }
+
     unsigned char own_slots[CLUSTER_SLOTS / 8];
-    if (server.cluster_enabled && mvccIsFlushCommand(payload_cmd)) {
+    if (mmClusterProto() && mvccIsFlushCommand(payload_cmd)) {
         mmClusterOwnSlots(own_slots);
         robj **flush_argv = zmalloc(sizeof(robj *) * 3);
         flush_argv[0] = payload_argv[0];
@@ -21180,7 +21419,7 @@ void replconfCommand(client *c) {
             return;
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "mm-waiting")) {
             long long waiting;
-            if (!server.cluster_enabled || !server.active_replica || !server.multi_master || !clientIsRReplayPeerLink(c) ||
+            if (!mmClusterProto() || !server.active_replica || !server.multi_master || !clientIsRReplayPeerLink(c) ||
                 c->repl_data->replica_uuid == NULL) {
                 addReplyError(c, "REPLCONF mm-waiting is valid only on a multi-master peer link in cluster mode");
                 return;
@@ -21321,7 +21560,7 @@ void replconfCommand(client *c) {
             return;
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "mm-moved")) {
             long long moved_id = 0;
-            if (!server.cluster_enabled || !clientIsRReplayPeerLink(c) || getLongLongFromObject(c->argv[j + 1], &moved_id) != C_OK ||
+            if (!mmClusterProto() || !clientIsRReplayPeerLink(c) || getLongLongFromObject(c->argv[j + 1], &moved_id) != C_OK ||
                 moved_id <= 0) {
                 addReplyError(c, "REPLCONF mm-moved is valid only on a multi-master peer link in cluster mode");
                 return;
@@ -21352,7 +21591,7 @@ void replconfCommand(client *c) {
             sds addr = objectGetVal(c->argv[j + 1]);
             char *colon = strrchr(addr, ':');
             long long port = 0;
-            if (!server.active_replica || !server.multi_master || server.cluster_enabled || !clientIsRReplayPeerLink(c) ||
+            if (!server.active_replica || !server.multi_master || mmClusterProto() || !clientIsRReplayPeerLink(c) ||
                 c->repl_data->replica_uuid == NULL || colon == NULL || colon == addr ||
                 !string2ll(colon + 1, strlen(colon + 1), &port) || port <= 0 || port > 65535) {
                 addReplyError(c, "REPLCONF mm-first-contact <host>:<port> is valid only on a multi-master peer link without cluster mode");
@@ -21385,7 +21624,7 @@ void replconfCommand(client *c) {
             sdsfree(origin);
             c->flag.repl_rdbonly = 1;
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "mm-origin")) {
-            if ((server.cluster_enabled ? !mmClusterActive() : (!server.active_replica || !server.multi_master)) ||
+            if ((mmClusterProto() ? !mmClusterActive() : (!server.active_replica || !server.multi_master)) ||
                 !clientIsRReplayPeerLink(c)) {
                 addReplyError(c, "REPLCONF mm-origin is valid only on a multi-master peer link");
                 return;
@@ -22586,7 +22825,7 @@ static int rreplayApplyPayloadLWW(client *c, struct serverCommand *payload_cmd, 
 
     if (mvccIsFlushCommand(payload_cmd)) {
         unsigned char slots[CLUSTER_SLOTS / 8];
-        int scoped = server.cluster_enabled && payload_argc == 3 && sdsEncodedObject(payload_argv[1]) &&
+        int scoped = mmClusterProto() && payload_argc == 3 && sdsEncodedObject(payload_argv[1]) &&
                      !strcasecmp(objectGetVal(payload_argv[1]), "MMSLOTS") && sdsEncodedObject(payload_argv[2]) &&
                      mmSlotRangesDecode(objectGetVal(payload_argv[2]), sdslen(objectGetVal(payload_argv[2])), slots) == C_OK;
         int flush_db = payload_cmd->proc == flushallCommand ? -1 : (int)dbid;
@@ -22877,7 +23116,7 @@ static void mmRefStreamNote(client *c, sds origin) {
  * carried a frame of the origin), tell the origin "+MMREFVIA <origin of P>": it can send its frames as reference frames
  * through P (mmRefPlan()). The line goes again after a change of the primary link. */
 static void mmRefViaAnnounce(client *c, sds origin) {
-    if (server.primary == NULL || server.repl_state != REPL_STATE_CONNECTED || server.cluster_enabled) return;
+    if (server.primary == NULL || server.repl_state != REPL_STATE_CONNECTED || mmClusterProto()) return;
     if (c->repl_data->mm_ref_via[0] && c->repl_data->mm_ref_via_primary == server.primary->id) return;
     if (!rreplayClientIsOriginLink(c, origin)) return;
     if (mm_ref_stream_origins == NULL || mm_ref_stream_primary != server.primary->id ||
@@ -23375,7 +23614,7 @@ void rreplayCommand(client *c) {
     }
     int moved = from_peer_link && c->repl_data->mm_moved_id == replay_id;
     if (from_peer_link) c->repl_data->mm_moved_id = 0;
-    if (server.cluster_enabled && from_peer_link) {
+    if (mmClusterProto() && from_peer_link) {
         int foreign = mmClusterForeignSlot(c->argv, c->argc);
         if (foreign >= 0) {
             server.mm_cluster_moved_rejected++;
@@ -24561,7 +24800,7 @@ static void mmSwitchPointFill(mmSwitchPoint *pt) {
 /* Return NULL if this node can give a replica its stream without a full sync after a primary switch now, else the
  * reason. */
 static const char *mmSwitchBlocked(void) {
-    if (!server.active_replica || !server.multi_master || server.cluster_enabled) return "multi-master is off or in cluster mode";
+    if (!server.active_replica || !server.multi_master || mmClusterProto()) return "multi-master is off or in cluster mode";
     if (server.repl_backlog == NULL) return "no backlog";
     if (server.multi_master_no_forward) return "multi-master-no-forward is on: the stream does not have the frames of the peers";
     if (server.mm_restart_repair) return "this node is in its restart repair";
@@ -24619,7 +24858,7 @@ void replicationMMSwitchCron(void) {
  * of mm-applied. Then a primary switch to this node needs a replica that has these frames. */
 void replicationMMSwitchMergedRdb(const rdbSaveInfo *rsi) {
     replicationMMSwitchReset();
-    if (rsi == NULL || !server.active_replica || !server.multi_master || server.cluster_enabled) return;
+    if (rsi == NULL || !server.active_replica || !server.multi_master || mmClusterProto()) return;
     mmForgottenLoad(rsi, 0, 0);
     if (rsi->mm_origin_id[0] != '\0') mmForgottenNote(rsi->mm_origin_id, 0, rsi->mvcc_clock);
     int nparts = 0;
@@ -24702,7 +24941,7 @@ static uint64_t mmSwitchCoverOf(sds *entries, int count, const char *origin) {
  * log the reason and return 0 (a full sync with merge). */
 static int replicationMMSwitchFind(client *c, long long *offset, int *db) {
     if (c->argc < 5 || strcasecmp(objectGetVal(c->argv[3]), "mm-switch")) return 0;
-    if (!server.active_replica || !server.multi_master || server.cluster_enabled) return 0;
+    if (!server.active_replica || !server.multi_master || mmClusterProto()) return 0;
     if (((char *)objectGetVal(c->argv[1]))[0] == '?') return 0;
     const char *why = mmSwitchBlocked();
     int count = 0;
@@ -24828,7 +25067,7 @@ static void replicationMMAfterMerge(void) {
     changeReplicationId();
     clearReplicationId2();
     aofMarkReplOffsetDiverged();
-    if (!server.cluster_enabled) server.mm_own_replid = 1;
+    if (!mmClusterProto()) server.mm_own_replid = 1;
     server.mm_merge_replid_changes++;
     unsigned long disconnected = 0;
     listIter li;
@@ -24874,7 +25113,7 @@ static void mmOwnReplidKeepForReplicas(void) {
 void replicationMMOwnReplidAfterLoad(const rdbSaveInfo *rsi, int rsi_is_valid) {
     int foreign = mmRdbIsForeign(rsi);
     server.mm_loaded_shutdown_save = rsi != NULL && !foreign && rsi->mm_shutdown_save[0] != '\0' && !strcmp(rsi->mm_shutdown_save, rsi->mm_origin_id);
-    if (!server.active_replica || !server.multi_master || server.cluster_enabled) {
+    if (!server.active_replica || !server.multi_master || mmClusterProto()) {
         server.mm_own_replid = 0;
         mvccGcPlainReplicaAfterLoad(rsi_is_valid);
         return;
@@ -24902,7 +25141,7 @@ void replicationMMOwnReplidAfterLoad(const rdbSaveInfo *rsi, int rsi_is_valid) {
 /* The primary client (connected, or cached after a drop of its link) whose replication ID and offset are the position
  * of this node in the stream of its primary, or NULL (see replicationMMPrimaryStreamAux()). */
 static client *mmPrimaryStreamClient(void) {
-    if (!server.active_replica || !server.multi_master || server.cluster_enabled || server.primary_host == NULL) return NULL;
+    if (!server.active_replica || !server.multi_master || mmClusterProto() || server.primary_host == NULL) return NULL;
     client *p = server.primary ? server.primary : server.cached_primary;
     if (p == NULL || p->repl_data == NULL || p->flag.pre_psync || p->repl_data->reploff < 0) return NULL;
     if (strlen(p->repl_data->replid) != CONFIG_RUN_ID_SIZE) return NULL;
@@ -25014,7 +25253,7 @@ void replicationMMRdbShutdownSaveUse(rdbSaveInfo *rsi) {
 /* Return 1 if this node is a replica that follows the frames of its primary: a plain replica, or a cluster replica.
  * It applies each frame as its primary did, and makes no writes of its own for a frame: it gets them from its primary. */
 int replicationFollowsPrimaryFrames(void) {
-    return server.primary_host != NULL && (!server.active_replica || server.cluster_enabled);
+    return server.primary_host != NULL && (!server.active_replica || mmClusterProto());
 }
 
 /* Return 1 if this node applies the frames with the multi-master rules: a multi-master node, and a replica (a plain
@@ -25055,9 +25294,9 @@ static void replicationMMFeedRules(int rules) {
     for (int i = 0; i < 3; i++) decrRefCount(argv[i]);
 }
 
-/* Set server.multi_master, multi-master is active: the multi-master config, and in cluster mode only on a primary.
- * A cluster replica is a plain replica of its primary (its full sync replaces the data). It becomes active when it
- * is a primary. Call it after a change of the config or of the role. */
+/* Set server.multi_master, multi-master is active: the multi-master config, and in cluster mode (also on a standalone
+ * node with multi-master-peers) only on a primary. Such a replica is a plain replica of its primary (its full sync
+ * replaces the data). It becomes active when it is a primary. Call it after a change of the config or of the role. */
 void replicationMMUpdateActive(void) {
     int rules = replicationMMRules();
     replicationMMUpdateContentTracking();
@@ -25067,16 +25306,19 @@ void replicationMMUpdateActive(void) {
         mmListClearAndFeedReplicas();
     if (!server.multi_master_config && server.primary_host == NULL) mmOpsClear();
     clusterNode *me = server.cluster_enabled && server.cluster ? getMyClusterNode() : NULL;
-    int active = server.multi_master_config &&
-                 (!server.cluster_enabled || (me != NULL && server.primary_host == NULL && clusterNodeIsPrimary(me)));
+    int active = server.multi_master_config;
+    if (server.cluster_enabled)
+        active = active && me != NULL && server.primary_host == NULL && clusterNodeIsPrimary(me);
+    else if (mmStandalonePeers())
+        active = active && server.primary_host == NULL;
     if (active == server.multi_master) return;
     server.multi_master = active;
     replyBlockingMMActiveChanged();
     replicationMMFeedRules(rules);
-    if (server.cluster_enabled)
-        serverLog(LL_NOTICE, "Multi-master is %s on this node: it is a cluster %s.", active ? "active" : "not active",
-                  active ? "primary" : "replica");
-    if (server.cluster_enabled && active && mm_cluster_started) {
+    if (mmClusterProto())
+        serverLog(LL_NOTICE, "Multi-master is %s on this node: it is a %s %s.", active ? "active" : "not active",
+                  server.cluster_enabled ? "cluster" : "standalone", active ? "primary" : "replica");
+    if (mmClusterProto() && active && mm_cluster_started) {
         mmClusterSyncedClear();
         server.mm_restart_repair = 1;
         serverLog(LL_WARNING, "Multi-master: this node is a new primary. The old primary can have frames that the peer nodes did not get. "
@@ -25089,7 +25331,7 @@ void replicationMMUpdateActive(void) {
  * The replicas that follow the old ID do a full sync at the next connection.
  * Not in cluster mode: only the replicas of the shard use PSYNC with this node, and a failover keeps their history. */
 void replicationMMOwnReplidConfigChanged(void) {
-    if (!server.multi_master || !server.active_replica || server.cluster_enabled) {
+    if (!server.multi_master || !server.active_replica || mmClusterProto()) {
         server.mm_own_replid = 0;
         return;
     }
@@ -26989,7 +27231,7 @@ static int mm_primary_loading_reply = 0;
  * replication ID. If it is (or becomes) the primary, a failed link to it waits up to multi-master-primary-restart-wait
  * ms before the switch. */
 static void mmPrimaryRestartNotice(valkeyUpstreamRuntime *runtime) {
-    if (!server.active_replica || !server.multi_master || server.cluster_enabled) return;
+    if (!server.active_replica || !server.multi_master || mmClusterProto()) return;
     server.mm_primary_restart_notices++;
     if (server.mm_primary_restart_wait <= 0) return;
     mm_primary_loading_reply = 0;
@@ -27005,7 +27247,7 @@ static void mmPrimaryRestartNotice(valkeyUpstreamRuntime *runtime) {
 static int mmPrimaryRestartKeep(void) {
     int loading = mm_primary_loading_reply;
     mm_primary_loading_reply = 0;
-    if (!server.active_replica || !server.multi_master || server.cluster_enabled) return 0;
+    if (!server.active_replica || !server.multi_master || mmClusterProto()) return 0;
     valkeyUpstreamRuntime *rt = findCurrentPrimaryUpstreamRuntime();
     if (rt == NULL || rt->mm_restart_until == 0) return 0;
     long long now = mmFlowNow();
@@ -27118,7 +27360,7 @@ static void mmPeerSeenNote(const char *origin, const char *addr, time_t when) {
 /* Return 1 if this node counts its reachable peers (mm_reachable_peers): a multi-master node that takes local writes
  * (not a replica of a cluster). The count runs also with multi-master-min-peers 0, for INFO and the admin tools. */
 static int mmReachabilityApplies(void) {
-    return server.active_replica && server.multi_master && !(server.cluster_enabled && server.primary_host);
+    return server.active_replica && server.multi_master && !(mmClusterProto() && server.primary_host);
 }
 
 /* Return 1 if the write refusal of multi-master-min-peers applies to this node. */
@@ -27169,7 +27411,7 @@ void replicationMMIsolationUpdate(void) {
         }
         if (c->repl_data->replica_uuid) mmPeerSeenNote(c->repl_data->replica_uuid, NULL, c->repl_data->mm_input_at);
     }
-    if (!server.cluster_enabled) {
+    if (!mmClusterProto()) {
         listRewind(server.replicas, &li);
         while ((ln = listNext(&li)) != NULL) {
             client *r = listNodeValue(ln);
@@ -27245,7 +27487,7 @@ static void mmShutdownRestartToPrimary(const mmShutdownSave *save) {
  * rdb_saved: the RDB of the shutdown was saved), send +MMRESTART on each forward link of a peer to this node that sent
  * capa mm-restart, and write it at once. Not in cluster mode. */
 void replicationMMShutdownNotice(int rdb_saved) {
-    if (!server.active_replica || !server.multi_master || server.cluster_enabled) return;
+    if (!server.active_replica || !server.multi_master || mmClusterProto()) return;
     int resumable = server.aof_state != AOF_OFF ? mm_aof_mark_written : rdb_saved;
     if (!resumable) return;
     mmShutdownRestartToPrimary(server.aof_state != AOF_OFF ? &mm_shutdown_aof : &mm_shutdown_last);
@@ -28481,6 +28723,9 @@ void multimasterCommand(client *c) {
             "PEERS",
             "    Return the peer links (host, port, state, offset, replay counters, lag, sync state) and the origins",
             "    (id, direct, clock, cover, age, digest, retiring) of this node, with the values of INFO multimaster.",
+            "MYID",
+            "    Return the origin ID of a standalone multi-master primary with multi-master-peers. A node of a peer",
+            "    cluster reads it as the slot map of this node: one node that owns all slots.",
             NULL};
         addReplyHelp(c, help);
         return;
@@ -28489,8 +28734,20 @@ void multimasterCommand(client *c) {
         mmPeersCommand(c);
         return;
     }
+    if (c->argc == 2 && !strcasecmp(objectGetVal(c->argv[1]), "myid")) {
+        if (!mmStandalonePeers() || !server.active_replica || !server.multi_master) {
+            addReplyError(c, "MULTIMASTER MYID is valid only on a standalone multi-master primary with multi-master-peers");
+            return;
+        }
+        addReplyBulkCBuffer(c, server.mm_origin_id, CONFIG_RUN_ID_SIZE);
+        return;
+    }
     if (server.cluster_enabled) {
         addReplyError(c, "MULTIMASTER not allowed in cluster mode.");
+        return;
+    }
+    if (mmStandalonePeers()) {
+        addReplyError(c, "MULTIMASTER not allowed with multi-master-peers.");
         return;
     }
     if (server.failover_state != NO_FAILOVER) {
@@ -28522,6 +28779,10 @@ void replicaofCommand(client *c) {
     }
 
     if (c->argc == 4 && (!strcasecmp(objectGetVal(c->argv[1]), "add") || !strcasecmp(objectGetVal(c->argv[1]), "remove"))) {
+        if (mmStandalonePeers()) {
+            addReplyError(c, "REPLICAOF ADD and REMOVE are not allowed with multi-master-peers.");
+            return;
+        }
         mmUpstreamCommand(c, "REPLICAOF");
         return;
     } else if (c->argc != 3) {
@@ -28553,7 +28814,7 @@ void replicaofCommand(client *c) {
 
         if (getRangeLongFromObjectOrReply(c, c->argv[2], 0, 65535, &port, "Invalid master port") != C_OK) return;
 
-        if (server.multi_master) {
+        if (server.multi_master && !mmStandalonePeers()) {
             const char *repair_host = objectGetVal(c->argv[1]);
             char peer_ip[NET_IP_STR_LEN];
             int repair = server.active_replica && clientIsRReplayPeerLink(c) && c->repl_data->replica_uuid;
@@ -28703,7 +28964,7 @@ void roleCommand(client *c) {
                 }
 
                 addReplyArrayLen(c, 5);
-                addReplyBulkCString(c, server.active_replica && !server.cluster_enabled ? "active-replica" : "slave");
+                addReplyBulkCString(c, server.active_replica && !mmClusterProto() ? "active-replica" : "slave");
                 addReplyBulkCString(c, host);
                 addReplyLongLong(c, port);
                 addReplyBulkCString(c, state);

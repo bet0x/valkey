@@ -1154,6 +1154,54 @@ Rules and limits:
    line, `REPLCONF mm-epoch`, item 6 of section 1) compares the epoch digest of the common slots, so a divergence is
    confirmed and ends also while all clusters write.
 
+### 10.1) A standalone node and a cluster
+
+A standalone node can be a peer of one or more clusters, for example to move from a standalone node to a cluster with
+no downtime, or for a standalone region in a mesh with a clustered region. The standalone node is a peer cluster of
+one node that owns all 16384 slots. Design: `val-specs/specs/008-cluster-mode.md` C13.
+
+```bash
+# The standalone node (active-replica yes, multi-master yes): one node of each cluster.
+valkey-cli -h 10.0.2.10 -p 6379 CONFIG SET multi-master-peers "10.0.0.10:7000"
+# All nodes of the cluster: the standalone node.
+valkey-cli --cluster call 10.0.0.10:7000 CONFIG SET multi-master-peers "10.0.2.10:6379"
+```
+
+`cluster-databases` cannot change at run time: put it in the config file of the standalone node, with the value of
+the cluster (default 1).
+
+Checks:
+
+- On each cluster primary: `mm_cluster_peer0:seed=10.0.2.10:6379,state=ok,primaries=1,slots=16384,links=1,...`.
+- On the standalone node: `mm_cluster_peer0:...,primaries=3,slots=16384,links=3,...` (one link to each primary),
+  `MULTIMASTER MYID` gives its origin ID (the node ID in the map of the cluster).
+- `mm_cluster_unshared_db_frames` on the standalone node: frames with writes in a database that the cluster does not
+  have (not sent). `mm_cluster_merge_skipped_db_keys`: keys of a merge RDB in a database that this node does not have.
+
+Rules and limits:
+
+1. A multi-key write of the standalone node with keys in slots of two or more cluster primaries goes to each owner:
+   DEL, UNLINK, MSET and MSETNX as one command for each slot; other commands (MSETEX, RENAME, SUNIONSTORE, ...) as the
+   full value of each written key. MULTI and scripts go as one batch, and each owner gets the commands of its slots.
+   Each owner applies its part atomically; there is no atomicity across owners (a client of the cluster can see one
+   part before the other).
+2. A FLUSHALL of the standalone node empties all primaries. A FLUSHALL of a primary removes only the keys of its slots
+   on the standalone node.
+3. Only the databases `0 .. cluster-databases - 1` are shared. A client write in a higher database on the standalone
+   node gets `-MMNOREPL`.
+4. Functions: a library loaded on the standalone node goes to all primaries; a library loaded on one primary goes to
+   the standalone node but not to the other primaries (as in a plain cluster). Load a library on each primary.
+5. The standalone node cannot have upstreams: `REPLICAOF ADD|REMOVE` and `MULTIMASTER ADD|REMOVE|FORGET` are refused,
+   and `multi-master-peers` is refused on a node with upstreams (remove them first with `REPLICAOF NO ONE`). For a
+   mesh of standalone nodes with a cluster, each standalone node lists the other standalone nodes and one node of each
+   cluster in `multi-master-peers`, and each cluster lists each standalone node.
+6. A replica of the standalone node (`REPLICAOF <host> <port>`) is a plain replica, so Sentinel can manage the
+   failover. After a failover, change `multi-master-peers` on the cluster nodes to the new address, or use a stable
+   address (a virtual IP or a DNS name).
+7. Migration to the cluster: link the standalone node and the cluster, wait for `mm_status:ok` and `digest=match` on
+   the links, move the clients to the cluster, then set `multi-master-peers ""` on the cluster nodes and on the
+   standalone node.
+
 ## 11) Topologies and combinations
 
 Three terms:
@@ -1200,6 +1248,7 @@ Multi-master between clusters (section 10), one cluster in each region
 | Multi-master, standalone | `active-replica yes`, `multi-master yes`, `REPLICAOF ADD` to each peer | Most tested | Two or more sites or zones that write the same data |
 | Multi-master with plain read replicas | The row above, plus read-only replicas of a multi-master node | Supported (note 7 of section 9) | More reads on a multi-master node |
 | Multi-master between clusters | `cluster-enabled yes`, `active-replica yes`, `multi-master yes`, `multi-master-peers` | Phase 1 (section 10) | Two or more clusters with the same data, for example one for each region |
+| A standalone node and a cluster | the cluster as above; on the standalone node `active-replica yes`, `multi-master yes`, `multi-master-peers`, `cluster-databases` | Section 10.1 | Migration from a standalone node to a cluster, or a standalone region in a mesh with clusters |
 | Clusters with different layouts | The row above | Supported (rule 2 of section 10) | Clusters with a different number of primaries or slot layout |
 | A standalone multi-master node with a cluster | Not available | Not implemented (T-119) | |
 | A chain of clusters (A with B, B with C, no A with C) | Not available | Not implemented (T-120): each cluster must list all other clusters | |

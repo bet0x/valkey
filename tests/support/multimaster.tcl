@@ -387,6 +387,54 @@ proc mm_clusters_ready {layouts firsts} {
     return 1
 }
 
+# Start a standalone multi-master node and a cluster with multi-master between them (008 C13): the cluster on the
+# servers 0 .. primaries+replicas-1 (R index, primaries first, replica k replicates primary k mod primaries), the
+# standalone node on the server primaries+replicas. Each cluster node has multi-master-peers with the standalone node,
+# the standalone node with R 0. The code runs when each primary has a link to the standalone node, and the standalone
+# node has a link to each primary. options must not have overrides.
+proc mm_start_cluster_standalone {primaries replicas options code} {
+    set n [expr {$primaries + $replicas}]
+    set overrides [list cluster-enabled yes cluster-ping-interval 100 cluster-node-timeout 3000 \
+                       active-replica yes multi-master yes repl-diskless-sync-delay 0]
+    set standalone [concat [list overrides [list active-replica yes multi-master yes repl-diskless-sync-delay 0]] $options]
+    set options [concat [list overrides $overrides] $options]
+    set setup [list mm_cluster_standalone_setup $primaries $replicas]
+    set old_singledb $::singledb
+    set ::singledb 1
+    start_server $standalone [list start_multiple_servers $n $options [list test_fixture "a multi-master cluster and a standalone node" $setup {} $code]]
+    set ::singledb $old_singledb
+}
+
+proc mm_cluster_standalone_setup {primaries replicas} {
+    set n [expr {$primaries + $replicas}]
+    mm_cluster_setup_one 0 $primaries $replicas
+    for {set i 0} {$i < $n} {incr i} {
+        R $i CONFIG SET multi-master-peers "127.0.0.1:[srv -$n port]"
+    }
+    R $n CONFIG SET multi-master-peers "127.0.0.1:[srv 0 port]"
+    wait_for_condition 200 50 {
+        [mm_cluster_peers_ready 0 $primaries] && [mm_cluster_peers_ready $n 1] && [s -$n active_upstream_runtime_links] == $primaries
+    } else {
+        fail "the primaries and the standalone node do not have links to each other"
+    }
+    wait_for_condition 200 50 {
+        [mm_cluster_standalone_merged $primaries $n]
+    } else {
+        fail "the first contact merges between the cluster and the standalone node did not complete"
+    }
+}
+
+# Return 1 if the first contact merges between the primaries R 0 .. primaries-1 and the standalone node R sa completed.
+proc mm_cluster_standalone_merged {primaries sa} {
+    if {[s -$sa mm_cluster_synced_origins] < $primaries} { return 0 }
+    for {set i 0} {$i <= $sa} {incr i} {
+        if {$i >= $primaries && $i != $sa} continue
+        if {$i != $sa && [s -$i mm_cluster_synced_origins] < 1} { return 0 }
+        if {[s -$i mm_cluster_merge] ne "none" || [s -$i mm_repair_queue] != 0 || [s -$i mm_restart_repair] != 0} { return 0 }
+    }
+    return 1
+}
+
 # Return 1 if the cluster client gets value<i> for each key <prefix><i>, i < count.
 proc mm_cluster_has_keys {cluster prefix value count} {
     for {set i 0} {$i < $count} {incr i} {

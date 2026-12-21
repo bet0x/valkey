@@ -4656,6 +4656,7 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
     int type, rdbver;
     uint64_t db_size = 0, expires_size = 0;
     int should_expand_db = 0;
+    int mm_skip_db = 0;
     char buf[1024];
     int error;
     long long empty_keys_skipped = 0;
@@ -4791,6 +4792,14 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
         } else if (type == RDB_OPCODE_SELECTDB) {
             /* SELECTDB: Select the specified database. */
             if ((dbid = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto eoferr;
+            mm_skip_db = 0;
+            if (dbid >= (unsigned)server.dbnum && (rdbflags & RDBFLAGS_MM_MERGE)) {
+                serverLog(LL_WARNING, "Multi-master merge: the peer RDB has database %llu, and this node has %d databases. "
+                                      "The keys of this database are not merged.",
+                          (unsigned long long)dbid, server.dbnum);
+                mm_skip_db = 1;
+                continue;
+            }
             if (dbid >= (unsigned)server.dbnum) {
                 serverLog(LL_WARNING,
                           "FATAL: Data file was created with a %s server configured to handle "
@@ -4814,7 +4823,7 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
             if ((slot_id = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto eoferr;
             if ((slot_size = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto eoferr;
             if ((expires_slot_size = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto eoferr;
-            if (server.cluster_enabled && slot_id < CLUSTER_SLOTS) {
+            if (server.cluster_enabled && !mm_skip_db && slot_id < CLUSTER_SLOTS) {
                 if (slot_size) kvstoreHashtableExpand(db->keys, slot_id, slot_size);
                 if (expires_slot_size) kvstoreHashtableExpand(db->expires, slot_id, expires_slot_size);
                 should_expand_db = 0;
@@ -5004,7 +5013,7 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
 
         /* If there is no slot info, it means that it's either not cluster mode or we are trying to load legacy RDB
          * file. In this case we want to estimate number of keys per slot and resize accordingly. */
-        if (should_expand_db) {
+        if (should_expand_db && !mm_skip_db) {
             dbExpand(db, db_size, 0);
             dbExpandExpires(db, expires_size, 0);
             should_expand_db = 0;
@@ -5048,6 +5057,10 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
                 sdsfree(key);
                 goto eoferr;
             }
+        } else if (mm_skip_db) {
+            server.mm_merge_skipped_db_keys++;
+            sdsfree(key);
+            decrRefCount(val);
         } else if (expiretime < -1 || (iAmPrimary() && !(rdbflags & RDBFLAGS_AOF_PREAMBLE) && expiretime != -1 &&
                                        expiretime < now && !(server.active_replica && server.multi_master_config))) {
             /* A negative expire is dropped on every node, not just a primary,

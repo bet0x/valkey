@@ -680,11 +680,7 @@ void loadServerConfigFromString(sds config) {
         err = "multi-master-no-forward requires multi-master yes";
         goto loaderr;
     }
-    if (server.mm_cluster_peers && !server.cluster_enabled) {
-        err = "multi-master-peers requires cluster-enabled yes";
-        goto loaderr;
-    }
-    server.multi_master = server.multi_master_config && !server.cluster_enabled;
+    server.multi_master = server.multi_master_config && !server.cluster_enabled && !(server.mm_cluster_peers && server.primary_host);
     server.mm_list_tracking = server.active_replica && server.multi_master_config;
     mmContentStartup(server.active_replica && server.multi_master_config);
     if (server.forkless_policy != FORKLESS_POLICY_REQUIRE_FORK && !server.forkless_infrastructure_enabled) {
@@ -2708,6 +2704,7 @@ static int updateMultiMaster(const char **err) {
     else
         replicationMMNodeUnlock();
     replicationMMUpdateActive();
+    replicationMMClusterPeersChanged();
     replicationMMSwitchReset();
     return 1;
 }
@@ -2724,11 +2721,14 @@ static int updateMultiMasterPeers(const char **err) {
     return 1;
 }
 
-/* multi-master-peers: "<host>:<port> ...", one node of each peer cluster. An IPv6 address is "[<address>]:<port>". */
+/* multi-master-peers: "<host>:<port> ...", one node of each peer cluster. An IPv6 address is "[<address>]:<port>".
+ * A standalone multi-master node with the config is a peer cluster of one node (008 C13): it has no upstreams, so a
+ * multi-master node with upstreams must remove them before it sets the config. */
 static int isValidMultiMasterPeers(char *val, const char **err) {
     if (val == NULL || val[0] == '\0') return 1;
-    if (!reading_config_file && !server.cluster_enabled) {
-        *err = "multi-master-peers requires cluster-enabled yes";
+    if (!reading_config_file && !server.cluster_enabled && server.mm_cluster_peers == NULL && server.multi_master_config &&
+        replicationMMHasUpstreams()) {
+        *err = "multi-master-peers is not allowed on a node with upstreams: remove them first (REPLICAOF NO ONE)";
         return 0;
     }
     int count = 0;

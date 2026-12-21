@@ -124,6 +124,7 @@ static struct {
     unsigned long long rebuilds;
     unsigned long long walks;
     unsigned long long flushes;
+    int sliced;
 } mme;
 
 static void mmeDigestInto(mmeEpoch *e, int dbnum, const unsigned char *slots, uint64_t *out);
@@ -158,15 +159,17 @@ static uint64_t mmeBoundary(const mmeEpoch *e) {
 
 /* ---------------------------------------------------------------------------------------------------------------- */
 
-/* The number of slots of a database in the sums: CLUSTER_SLOTS in cluster mode, where the epoch digest is compared for
- * the common slots of each link, else 1. */
+/* The number of slots of a database in the sums: CLUSTER_SLOTS with the protocol of peer clusters (cluster mode, or a
+ * standalone node with multi-master-peers), where the epoch digest is compared for the common slots of each link, else 1.
+ * mmEpochCron() resets the sums when the protocol changes. */
 static int mmeSlots(void) {
-    return server.cluster_enabled ? CLUSTER_SLOTS : 1;
+    return mme.sliced ? CLUSTER_SLOTS : 1;
 }
 
-/* The part of the sums of the key name in the database db: the database, and in cluster mode also the slot of the key. */
+/* The part of the sums of the key name in the database db: the database, and with the protocol of peer clusters also the
+ * slot of the key. */
 static int mmePart(int db, const char *name, size_t len) {
-    if (!server.cluster_enabled) return db;
+    if (!mme.sliced) return db;
     return db * CLUSTER_SLOTS + (int)keyHashSlot(name, (int)len);
 }
 
@@ -191,7 +194,7 @@ static int mmePartSlot(int part) {
 /* Return 1 if part is in the database dbnum (-1: all) and in the bitmap slots (NULL: all slots). */
 static int mmePartIn(int part, int dbnum, const unsigned char *slots) {
     if (part < 0 || (dbnum != -1 && mmePartDb(part) != dbnum)) return 0;
-    if (slots == NULL || !server.cluster_enabled) return 1;
+    if (slots == NULL || !mme.sliced) return 1;
     int s = mmePartSlot(part);
     return (slots[s / 8] & (1 << (s % 8))) != 0;
 }
@@ -1017,7 +1020,7 @@ int mmEpochNeedsRebuild(void) {
  * (replicationMMClusterSlotView()): a slot migration, a failover, CLUSTER ADDSLOTS or DELSLOTS in the cluster of this
  * node, a new map of a peer cluster. At the first call, after a reset, all slots change now. */
 static void mmeTrackSlots(uint64_t now) {
-    if (!server.cluster_enabled) return;
+    if (!mme.sliced) return;
     uint64_t *cur = zmalloc(sizeof(uint64_t) * CLUSTER_SLOTS);
     replicationMMClusterSlotView(cur);
     int first = mme.view == NULL;
@@ -1061,7 +1064,7 @@ static void mmePushResult(long long j, uint64_t lsdb, const uint64_t *d) {
         mme.nres--;
     }
     mmeResult r = {j, lsdb, 0, NULL, NULL};
-    if (!server.cluster_enabled) {
+    if (!mme.sliced) {
         r.digest = d[0];
     } else {
         r.slots = zmalloc(CLUSTER_SLOTS / 8);
@@ -1147,6 +1150,10 @@ void mmEpochCron(void) {
     if (!mmeActive()) {
         if (mme.ready || mme.nep || mme.nres || mme.view) mmeReset();
         return;
+    }
+    if (mme.sliced != replicationMMClusterProto()) {
+        mmeReset();
+        mme.sliced = replicationMMClusterProto();
     }
     if (mme.flush_wait) mmEpochInvalidate();
     if (mmEpochNeedsRebuild()) replicationMMEpochRebuild(0);
@@ -1243,7 +1250,7 @@ int mmEpochCheck(char **err) {
     for (int p = 0; e == NULL && p < mme.nparts; p++)
         if (mme.chk_tot[p] != mme.tot[p])
             e = sdscatprintf(sdsempty(), "epoch total of db %d slot %d %016llx, computed %016llx", mmePartDb(p),
-                             server.cluster_enabled ? mmePartSlot(p) : -1, (unsigned long long)mme.tot[p],
+                             mme.sliced ? mmePartSlot(p) : -1, (unsigned long long)mme.tot[p],
                              (unsigned long long)mme.chk_tot[p]);
     if (e == NULL && !mmeIdxEqual(mme.win, mme.chk)) e = sdsnew("epoch windows");
     if (e == NULL && !mmeIdxEqual(mme.ex, mme.chk_ex)) e = sdsnew("epoch expire index");
