@@ -1853,6 +1853,7 @@ static void discardUpstreamForwardReplies(connection *conn) {
         if (nread > 0) {
             c->last_interaction = server.unixtime;
             if (runtime) {
+                runtime->input_at = server.unixtime;
                 if (runtime->replybuf == NULL) runtime->replybuf = sdsempty();
                 runtime->replybuf = sdscatlen(runtime->replybuf, buf, nread);
                 if (sdslen(runtime->replybuf) > (1024 * 1024)) {
@@ -6264,13 +6265,14 @@ int replicationMMDivergedOrigins(void) {
  * - merging: a full sync with merge runs
  * - clock_skew: local writes are refused (mm-max-clock-skew)
  * - queue_full: local writes are refused (MMQUEUEFULL)
+ * - isolated: local writes are refused (MMISOLATED, multi-master-min-peers)
  * - diverged: the digest of an origin differs (mm_diverged_origins)
  * - no_peers: no peer is configured
  * - degraded: a peer link is not up
  * In cluster mode the peers of a primary are the owners of its slots in the peer clusters (mmClusterHealthPeers()).
  * - syncing: a peer link needs a full sync or a repair of lost frames
  * - ok
- * ready: the node answers reads and writes now (not loading, merging, clock_skew or queue_full).
+ * ready: the node answers reads and writes now (not loading, clock_skew, queue_full or isolated).
  * synced: ready, all peer links are up, no divergence and no sync or repair waits. */
 void replicationMMHealth(mmHealth *h) {
     memset(h, 0, sizeof(*h));
@@ -6306,6 +6308,8 @@ void replicationMMHealth(mmHealth *h) {
         h->status = "clock_skew";
     else if (queue_full)
         h->status = "queue_full";
+    else if (server.mm_isolated)
+        h->status = "isolated";
     else if (diverged)
         h->status = "diverged";
     else if (h->peers_configured == 0)
@@ -6316,7 +6320,7 @@ void replicationMMHealth(mmHealth *h) {
         h->status = "syncing";
     else
         h->status = "ok";
-    h->ready = (server.mm_merging > 0 || !server.loading) && !server.mm_clock_skew_refusing && !queue_full;
+    h->ready = (server.mm_merging > 0 || !server.loading) && !server.mm_clock_skew_refusing && !queue_full && !server.mm_isolated;
     h->synced = h->ready && server.mm_merging == 0 && h->peers_configured > 0 && h->peers_connected >= h->peers_configured && !diverged && !repair;
 }
 
@@ -26768,6 +26772,173 @@ void replicationMMPrimaryLinkUp(void) {
     rt->mm_restart_waited = 0;
 }
 
+/* ---- Write pause of an isolated node (multi-master-min-peers) ----
+ * With multi-master-min-peers n > 0, a multi-master node refuses the local writes of its clients (-MMISOLATED, as
+ * -NOREPLICAS of min-replicas-to-write) while fewer than n peers are reachable. A peer is an origin (a node ID): the
+ * links to and from the same node count one time. A peer is reachable while it sent input on a link to this node in
+ * the last multi-master-min-peers-max-lag seconds:
+ * - the forward link of this node to the upstream (a reply of the peer), and the replication stream of the primary;
+ * - the forward link of the peer to this node (a peer that has this node as upstream, also on a one-way link);
+ * - standalone: a multi-master replica of this node (its REPLCONF ACK; a replica in a sync counts while it syncs).
+ *   Plain replicas and, in cluster mode, the replicas of the cluster are not peers.
+ * The time is also the grace time: a link drop and a reconnect within it refuse no write. The primary in a restart wait
+ * after its restart notice (multi-master-primary-restart-wait) counts as reachable during the wait. In cluster mode the
+ * peers of a primary are the owners of its slots in the peer clusters (as mm_peers_configured), and a cluster replica
+ * is never isolated. Frames of peers (RREPLAY), the replication stream, expires and evictions are never refused. The
+ * state is checked one time each second (replicationCron()) and at each change of the two configs. */
+typedef struct mmPeerSeen {
+    sds origin;  /* Origin ID of the peer, NULL while only the address of the upstream is known. */
+    sds addr;    /* host:port of the upstream entry of the peer, NULL if none. */
+    time_t last; /* Unix time of the last input of the peer on a link. */
+} mmPeerSeen;
+
+#define MM_PEER_SEEN_KEEP 3600
+
+static list *mm_peers_seen = NULL;
+
+static void mmPeerSeenFree(mmPeerSeen *e) {
+    sdsfree(e->origin);
+    sdsfree(e->addr);
+    zfree(e);
+}
+
+/* Record input of a peer at the time when. origin is the origin ID of the peer, or NULL if it is not known yet (a new
+ * forward link before the reply to REPLCONF mm-clock); addr is the address of its upstream entry, or NULL. An entry
+ * with only the address moves into the entry of the origin when the origin is known, so a peer counts one time. */
+static void mmPeerSeenNote(const char *origin, const char *addr, time_t when) {
+    if (when <= 0 || (origin == NULL && addr == NULL)) return;
+    if (origin && !strcasecmp(origin, server.mm_origin_id)) return;
+    if (mm_peers_seen == NULL) mm_peers_seen = listCreate();
+    mmPeerSeen *found = NULL;
+    listIter li;
+    listNode *ln;
+    listRewind(mm_peers_seen, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        mmPeerSeen *e = listNodeValue(ln);
+        if (origin && e->origin && !strcasecmp(e->origin, origin)) found = e;
+        if (origin == NULL && e->addr && !strcmp(e->addr, addr)) found = e;
+    }
+    if (origin && addr) {
+        listRewind(mm_peers_seen, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            mmPeerSeen *e = listNodeValue(ln);
+            if (e == found || e->addr == NULL || strcmp(e->addr, addr)) continue;
+            if (e->origin == NULL) {
+                if (e->last > when) when = e->last;
+                mmPeerSeenFree(e);
+                listDelNode(mm_peers_seen, ln);
+            } else {
+                sdsfree(e->addr);
+                e->addr = NULL;
+            }
+        }
+    }
+    if (found == NULL) {
+        found = zcalloc(sizeof(*found));
+        listAddNodeTail(mm_peers_seen, found);
+    }
+    if (origin && found->origin == NULL) found->origin = sdsnew(origin);
+    if (addr && (found->addr == NULL || strcmp(found->addr, addr))) {
+        sdsfree(found->addr);
+        found->addr = sdsnew(addr);
+    }
+    if (when > found->last) found->last = when;
+}
+
+/* Return 1 if the reachability check of multi-master-min-peers applies to this node: a multi-master node that takes
+ * local writes (not a replica of a cluster). */
+static int mmIsolationApplies(void) {
+    return server.active_replica && server.multi_master && server.mm_min_peers > 0 &&
+           !(server.cluster_enabled && server.primary_host);
+}
+
+/* Update the reachable peers (mm_reachable_peers) and the isolated state (mm_isolated), and log each change. */
+void replicationMMIsolationUpdate(void) {
+    if (!mmIsolationApplies()) {
+        if (server.mm_isolated)
+            serverLog(LL_WARNING, "Local writes are accepted again: the multi-master-min-peers check is off on this node.");
+        server.mm_isolated = 0;
+        server.mm_reachable_peers = 0;
+        return;
+    }
+    time_t now = server.unixtime;
+    long long now_ms = mmFlowNow();
+    listIter li;
+    listNode *ln;
+    if (server.upstream_runtime) {
+        listRewind(server.upstream_runtime, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            valkeyUpstreamRuntime *rt = listNodeValue(ln);
+            if (rt == NULL || rt->host == NULL) continue;
+            time_t when = upstreamRuntimeLinkIsUp(rt) ? rt->input_at : 0;
+            if (upstreamRuntimeIsCurrentPrimary(rt)) {
+                if (server.repl_state == REPL_STATE_CONNECTED && server.primary && server.primary->last_interaction > when)
+                    when = server.primary->last_interaction;
+                else if (server.repl_state == REPL_STATE_TRANSFER && server.repl_transfer_lastio > when)
+                    when = server.repl_transfer_lastio;
+            }
+            if (rt->mm_restart_until > now_ms) when = now;
+            const char *origin = rt->peer_origin_id ? rt->peer_origin_id : rt->mm_prev_origin_id;
+            char addr[NET_HOST_PORT_STR_LEN];
+            formatAddr(addr, sizeof(addr), rt->host, rt->port);
+            mmPeerSeenNote(origin, addr, when);
+        }
+    }
+    listRewind(server.clients, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        client *c = listNodeValue(ln);
+        if (!clientIsRReplayPeerLink(c) || c->flag.close_asap) continue;
+        if (c->net_input_bytes != c->repl_data->mm_input_seen) {
+            c->repl_data->mm_input_seen = c->net_input_bytes;
+            c->repl_data->mm_input_at = now;
+        }
+        if (c->repl_data->replica_uuid) mmPeerSeenNote(c->repl_data->replica_uuid, NULL, c->repl_data->mm_input_at);
+    }
+    if (!server.cluster_enabled) {
+        listRewind(server.replicas, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            client *r = listNodeValue(ln);
+            if (r->repl_data == NULL || !(r->repl_data->replica_capa & REPLICA_CAPA_MM_ACK) || r->repl_data->replica_uuid == NULL ||
+                r->flag.close_asap)
+                continue;
+            time_t when = r->repl_data->repl_state == REPLICA_STATE_ONLINE ? (time_t)r->repl_data->repl_ack_time : now;
+            mmPeerSeenNote(r->repl_data->replica_uuid, NULL, when);
+        }
+    }
+    int reachable = 0;
+    if (mm_peers_seen) {
+        listRewind(mm_peers_seen, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            mmPeerSeen *e = listNodeValue(ln);
+            if (now - e->last <= server.mm_min_peers_max_lag) {
+                reachable++;
+            } else if (now - e->last > MM_PEER_SEEN_KEEP) {
+                mmPeerSeenFree(e);
+                listDelNode(mm_peers_seen, ln);
+            }
+        }
+    }
+    server.mm_reachable_peers = reachable;
+    int isolated = reachable < server.mm_min_peers;
+    if (isolated && !server.mm_isolated) {
+        serverLog(LL_WARNING, "This node reaches %d peers in the last %d seconds, less than multi-master-min-peers %d. Local writes are refused (-MMISOLATED) until more peers are reachable.",
+                  reachable, server.mm_min_peers_max_lag, server.mm_min_peers);
+    } else if (!isolated && server.mm_isolated) {
+        serverLog(LL_WARNING, "This node reaches %d peers (multi-master-min-peers %d). Local writes are accepted again.",
+                  reachable, server.mm_min_peers);
+    }
+    server.mm_isolated = isolated;
+}
+
+/* The error of a local write that multi-master-min-peers refuses, or NULL if the node accepts local writes. */
+sds replicationMMIsolatedRefusal(void) {
+    if (!server.mm_isolated || !mmIsolationApplies()) return NULL;
+    server.mm_isolated_rejected++;
+    return sdscatprintf(sdsempty(),
+                        "-MMISOLATED This node reaches %d peers, less than multi-master-min-peers %d. Writes are refused until more peers are reachable.",
+                        server.mm_reachable_peers, server.mm_min_peers);
+}
+
 /* SHUTDOWN, after the restart save: send REPLCONF mm-restart "<token> <offset>" to the primary, with the token of the
  * save and the offset of this node in the stream of the primary in that save, and write it at once. Only if the save
  * has that position and the primary link is up with the same ID and offset (no command of the stream ran after the
@@ -29059,6 +29230,7 @@ void replicationCron(void) {
     /* Refresh the number of replicas with lag <= min-replicas-max-lag. */
     refreshGoodReplicasCount();
     syncUpstreamRuntimeWithConfigured();
+    replicationMMIsolationUpdate();
     replication_cron_loops++; /* Incremented with frequency 1 HZ. */
 }
 

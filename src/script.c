@@ -199,6 +199,12 @@ int scriptPrepareForRun(scriptRunCtx *run_ctx,
                 addReplyErrorObject(caller, shared.noreplicaserr);
                 return C_ERR;
             }
+
+            sds mm_isolated_err = obey_client ? NULL : replicationMMIsolatedRefusal();
+            if (mm_isolated_err) {
+                addReplyErrorSds(caller, mm_isolated_err);
+                return C_ERR;
+            }
         }
 
         /* Check OOM state. the no-writes flag imply allow-oom. we tested it

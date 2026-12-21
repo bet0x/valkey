@@ -5213,6 +5213,12 @@ int processCommand(client *c) {
         return C_OK;
     }
 
+    sds mm_isolated_err;
+    if (is_write_command && !obey_client && !c->flag.replica && (mm_isolated_err = replicationMMIsolatedRefusal()) != NULL) {
+        rejectCommandSds(c, mm_isolated_err, 1);
+        return C_OK;
+    }
+
     if (replicationMMFlowHolds(is_may_replicate_command) || replicationMMRefWaits(c)) {
         blockPostponeClient(c);
         return C_OK;
@@ -7097,6 +7103,10 @@ static sds genMultiMasterInfoString(sds info) {
             "mm_clock_skew_peers:%d\r\n", server.mm_clock_skew_peers,
             "mm_clock_skew_refusing:%d\r\n", server.mm_clock_skew_refusing,
             "mm_clock_skew_refused_writes:%llu\r\n", server.mm_clock_skew_refused_writes,
+            "mm_min_peers:%d\r\n", server.mm_min_peers,
+            "mm_reachable_peers:%d\r\n", server.mm_reachable_peers,
+            "mm_isolated:%d\r\n", server.mm_isolated,
+            "mm_isolated_rejected:%llu\r\n", server.mm_isolated_rejected,
             "mm_aof_reply_blocking:%s\r\n", !isReplyBlockingEnabled() ? "off" : (replyBlockingHoldsRole() ? "on" : "sync"),
             "mm_aof_offloaded_flushes:%lld\r\n", server.stat_aof_offloaded_flushes,
             "mm_functions_inactive:%lu\r\n", mm_func_inactive,

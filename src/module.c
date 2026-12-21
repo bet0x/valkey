@@ -7120,6 +7120,17 @@ static void moduleCallCommandHelper(ValkeyModuleCtx *ctx, client *c, robj **argv
                 goto cleanup;
             }
 
+            sds mm_isolated_err = obey_client ? NULL : replicationMMIsolatedRefusal();
+            if (mm_isolated_err) {
+                errno = ESPIPE;
+                if (error_as_call_replies) {
+                    reply_error_msg = sdscatlen(mm_isolated_err, "\r\n", 2);
+                } else {
+                    sdsfree(mm_isolated_err);
+                }
+                goto cleanup;
+            }
+
             if (deny_write_type != DISK_ERROR_TYPE_NONE && !obey_client) {
                 errno = ESPIPE;
                 if (error_as_call_replies) {

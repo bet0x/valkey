@@ -1430,6 +1430,8 @@ typedef struct ClientReplicationData {
     list *mm_held_replies;                   /* Peer link: the ACKs that wait for their frames to apply, in order. */
     long long mm_ref_wait_ms;                /* Peer link: monotonic time (ms) when its reference frame started to wait, 0 if none. */
     char mm_ref_via[CONFIG_RUN_ID_SIZE + 1]; /* Peer link: the origin ID of the primary sent with +MMREFVIA, empty if none. */
+    unsigned long long mm_input_seen;        /* Peer link: net_input_bytes at the last reachability check of its peer. */
+    time_t mm_input_at;                      /* Peer link: Unix time when that check saw new input, 0 if never. */
     uint64_t mm_ref_via_primary;             /* Peer link: the client ID of the primary link when +MMREFVIA was sent. */
     int replica_version;                     /* Version on the form 0xMMmmpp. */
     short replica_capa;                      /* Replica capabilities: REPLICA_CAPA_* bitwise OR. */
@@ -1887,6 +1889,7 @@ typedef struct valkeyUpstreamRuntime {
     long long reploff;                           /* Last known replication offset for this upstream link. */
     time_t last_io_at;                           /* Unix time of the last input of the forward link when it stopped, or 0. */
     time_t down_since;                           /* Unix time when the forward link stopped, 0 while it is up or before it was up. */
+    time_t input_at;                             /* Unix time of the last input (a reply of the peer) on the forward link, 0 if none. */
     long long last_connect_attempt_sec;          /* Last outbound connect attempt timestamp. */
     unsigned long long replay_last_sent_id;      /* Last replay-id sent to this peer. */
     unsigned long long replay_last_acked_id;     /* Last replay-id acked by this peer. */
@@ -2718,6 +2721,11 @@ struct valkeyServer {
     int mm_clock_skew_peers;                                     /* Peers with a wall clock sample in mm_clock_skew_us. */
     int mm_clock_skew_refusing;                                  /* 1 while local writes are refused because of mm-max-clock-skew. */
     unsigned long long mm_clock_skew_refused_writes;             /* Local writes refused because of mm-max-clock-skew. */
+    int mm_min_peers;                                            /* Peers that a multi-master node must reach to accept local writes. 0: off. */
+    int mm_min_peers_max_lag;                                    /* Seconds since the last input of a peer link for which the peer still counts as reachable. */
+    int mm_reachable_peers;                                      /* Peers (origins) with input on a link in the last mm_min_peers_max_lag seconds. */
+    int mm_isolated;                                             /* 1 while local writes are refused because of multi-master-min-peers. */
+    unsigned long long mm_isolated_rejected;                     /* Local writes refused because of multi-master-min-peers. */
     unsigned long long mm_divergence_detected;                   /* Confirmed divergences with a peer. */
     unsigned long long mm_divergence_repairs;                    /* Repair syncs that this node asked for after a divergence. */
     unsigned long long mm_first_contact_requests;                /* Merge requests to new upstreams for the writes from before the link. */
@@ -4029,6 +4037,8 @@ void replicationMMClusterPeersChanged(void);
 sds replicationMMClusterInfo(sds info);
 int replicationPrimaryReplayQueueIsFull(void);
 sds replicationMMClockSkewRefusal(void);
+sds replicationMMIsolatedRefusal(void);
+void replicationMMIsolationUpdate(void);
 int replicationMMWallclockOf(valkeyUpstreamRuntime *runtime, long long *offset, long long *rtt);
 
 /* The values of one peer link of a multi-master node: a master_<n> line of INFO and an entry of MULTIMASTER PEERS. */

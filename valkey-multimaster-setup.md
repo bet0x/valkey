@@ -74,7 +74,9 @@ Implemented behavior in this branch includes:
 7. A clock skew check: each node measures the clocks of its peers (`mm_clock_skew_us`).
    With `mm-max-clock-skew`, a node whose clock is far from the median clock refuses its own writes (`-MMCLOCKSKEW`).
    LWW needs NTP on all nodes.
-8. Runtime observability and replay counters in `INFO multimaster`.
+8. An optional write pause of an isolated node: with `multi-master-min-peers`, a node that reaches fewer peers refuses
+   its own writes (`-MMISOLATED`, note 32 of section 9). Off by default (availability first).
+9. Runtime observability and replay counters in `INFO multimaster`.
 
 Standalone mode, and multi-master between two or more clusters (section 10). Phase 1 of cluster mode only: see the
 limits in section 10. Section 11 compares the topologies and gives their status.
@@ -135,6 +137,10 @@ multi-master-flow-control yes
 multi-master-flow-max-lag 500
 # Time in ms that a node keeps its primary after the restart notice of a clean SHUTDOWN of it (0: no wait, see note 30).
 multi-master-primary-restart-wait 5000
+# Refuse the client writes (-MMISOLATED) while fewer peers than this sent input on a link in the last
+# multi-master-min-peers-max-lag seconds (0: off, see note 32).
+multi-master-min-peers 0
+multi-master-min-peers-max-lag 10
 # Age in seconds after which the clock of a deleted key is removed. Set it higher than the longest link outage.
 # A node without peers removes old clocks only by this age.
 mvcc-tombstone-max-age 86400
@@ -313,6 +319,7 @@ The section starts with a summary for a quick check (for example a health check 
   - `merging`: a full sync with merge runs (clients get LOADING)
   - `clock_skew`: local writes are refused (`mm-max-clock-skew`)
   - `queue_full`: local writes are refused (`MMQUEUEFULL`)
+  - `isolated`: local writes are refused (`MMISOLATED`): fewer peers than `multi-master-min-peers` are reachable (note 32)
   - `diverged`: the digest of an origin differs. A node that does not get the digest of its upstream (a leaf of a tree: the
     upstream sends its frames only in its stream) learns the divergence from the upstream: the upstream replies
     `+MMDIVERGED` to `REPLCONF mm-digest` while it sees the divergence (`mm_diverged_origins`, `mm_divergence_detected`)
@@ -326,7 +333,7 @@ The section starts with a summary for a quick check (for example a health check 
   stops to hold after 2 seconds (`mm_flow_stalls`); the states above give the faults. Use `mm_flow_holding:1` as the
   signal of a hold now, and `mm_flow_holds` and `mm_flow_hold_ms` for the trend. A tool that shows a warning for a
   hold reads `mm_flow_holding`.
-- `mm_ready`: 1 if the node answers reads and writes now (not `loading`, `clock_skew` or `queue_full`). A node with a peer link down is ready: it keeps the writes for the peer. A node in a full sync with merge (`merging`) is ready: it serves its clients during the merge (point 5).
+- `mm_ready`: 1 if the node answers reads and writes now (not `loading`, `clock_skew`, `queue_full` or `isolated`). A node with a peer link down is ready: it keeps the writes for the peer. A node in a full sync with merge (`merging`) is ready: it serves its clients during the merge (point 5).
 - `mm_synced`: 1 if the node is ready, all peer links are up, no divergence, and no sync or repair waits.
 - `mm_peers_configured`, `mm_peers_connected`, `mm_pending_frames` (frames without ACK in the queues of all
   upstreams), `mm_origin_id`. Only a multi-master node keeps frames until an ACK: on a plain replica of a multi-master
@@ -1015,6 +1022,43 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
     `BZPOPMIN`, `XREAD BLOCK`, module blocks) and in `WAIT` or `WAITAOF` stay blocked and get their reply as on a
     primary: no `-UNBLOCKED` error and no disconnect. A node with `replica-read-only yes`, a plain replica and a
     cluster node that becomes a replica (multi-master is not active on it) unblock them as upstream.
+32. Write pause of an isolated node (`multi-master-min-peers`, `multi-master-min-peers-max-lag`). By default a node
+    accepts the writes of its clients also while all its peer links are down: the frame queues and the full sync with
+    merge give the writes to the peers later, and LWW resolves the conflicts (availability first). With
+    `multi-master-min-peers <n>` (n > 0) a node refuses the writes of its clients with
+    `-MMISOLATED This node reaches <r> peers, less than multi-master-min-peers <n>. ...` while fewer than n peers are
+    reachable, as `min-replicas-to-write` refuses with `-NOREPLICAS`. Use it to limit how far the data of a node in a
+    partition moves from the data of the other nodes; the cost is that the writes on that node stop.
+    - A peer is a node, identified by its origin ID: the links to and from the same node count one time. A peer is
+      reachable while it sent input on a link with this node in the last `multi-master-min-peers-max-lag` seconds
+      (default 10): a reply on the forward link of this node to it, the replication stream of the primary, its forward
+      link to this node (also a one-way link: a node that has this node as upstream counts), or an ACK of it as a
+      multi-master replica of this node (a replica in a sync counts while it syncs). Plain replicas are not peers. A
+      link that is connected but sends nothing (a stopped process, a network that drops the packets) stops to count
+      after the max lag, without the wait for `repl-timeout`.
+    - The max lag is also the grace time: a link drop and a reconnect, or a stop of a peer, shorter than it refuse no
+      write. The primary in its restart wait (note 30) counts as reachable during the wait. A node that starts refuses
+      the writes until its links are up (as `min-replicas-to-write` after a restart). The check runs one time each
+      second and at each `CONFIG SET` of the two configs, so a refusal starts 1 second after the max lag at most, and
+      the writes are accepted again at most 1 second after a link is back. Keep the max lag above 2 seconds: the peers
+      send input on each link one time each second. With `multi-master-min-peers` higher than the number of peers the
+      node never accepts writes.
+    - Refused: client writes (`is_write_command`), `EXEC` with writes (`EXECABORT`; a write queued in `MULTI` gets the
+      error at once), scripts and functions with writes (a script with the `no-writes` flag runs; a script without
+      flags gets the error at its first write), module calls in script mode. A command that a merge holds (point 5)
+      is checked when it runs. A write that ran before the refusal is not changed, and its reply (also a reply that
+      waits for disk, note 15) is sent as before.
+    - Never refused: reads, admin commands (`CONFIG`, `INFO`, `REPLICAOF`, `MULTIMASTER`), the frames of the peers
+      (`RREPLAY`: a node that reaches one peer of two with `multi-master-min-peers 2` applies the writes of that peer),
+      the replication stream, the AOF load, expires and evictions.
+    - Cluster mode: each primary checks its own links. Its peers are the owners of its slots in the peer clusters
+      (as `mm_peers_configured`); the replicas of its cluster are not peers, and a replica is never isolated. With two
+      clusters of the same layout each primary has one peer: `multi-master-min-peers 1` refuses the writes of a shard
+      that does not reach the owner of its slots in the other cluster.
+    - `INFO multimaster`: `mm_status:isolated`, `mm_ready:0`, `mm_min_peers`, `mm_reachable_peers` (0 while the check
+      is off), `mm_isolated` (1 while the node refuses), `mm_isolated_rejected` (refused writes). The log has a warning
+      when the refusal starts and when it ends. `multi-master no`, and `multi-master-min-peers 0` (the default), are
+      not changed.
 
 ## 10) Multi-master between clusters (cluster mode)
 
