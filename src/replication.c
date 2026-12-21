@@ -19220,8 +19220,8 @@ static void mmPeerClusterFree(mmPeerCluster *pc) {
     zfree(pc);
 }
 
-/* The address of the next map read: the seed (source -1), a node of the last map, or a replica of the standalone node
- * of the last map (alts). */
+/* The address of the next map read: the seed (source -1), a node of the last map, or a replica of the last map (alts:
+ * the replicas of the standalone node, or the replicas of the CLUSTER SLOTS reply). */
 static void mmPeerClusterSourceAddr(mmPeerCluster *pc, const char **host, int *port) {
     *host = pc->seed_host;
     *port = pc->seed_port;
@@ -19385,11 +19385,63 @@ static int mmPeerClusterEndpointKnown(const char *host, size_t len) {
     return host != NULL && len > 0 && !(len == 1 && host[0] == '?');
 }
 
+#define MM_CLUSTER_MAX_ALTS 16
+
+/* Read a replica entry of a CLUSTER SLOTS reply: [<endpoint> <port> <id> <extra fields>]. A replica with a known
+ * address (the endpoint, else the "ip" or "hostname" of its extra fields) goes to alts once, at most
+ * MM_CLUSTER_MAX_ALTS. The replicas are the next sources of a map read after the seed and the primaries. */
+static int mmPeerClusterReadReplica(mmResp *r, mmPeerNode **alts, int *alts_count) {
+    char type;
+    long long fields, num, port = 0;
+    const char *str, *host = NULL, *id = NULL;
+    size_t len, host_len = 0, id_len = 0;
+    if (mmRespRead(r, &type, &fields, &str, &len) != C_OK) return C_ERR;
+    if (type != '*' || fields < 3) {
+        for (long long k = 0; type == '*' && k < fields; k++)
+            if (mmRespSkip(r) != C_OK) return C_ERR;
+        return C_OK;
+    }
+    if (mmRespRead(r, &type, &num, &host, &host_len) != C_OK || type != '$' || mmRespRead(r, &type, &port, &str, &len) != C_OK ||
+        type != ':' || mmRespRead(r, &type, &num, &id, &id_len) != C_OK || type != '$')
+        return C_ERR;
+    const char *meta_ip = NULL, *meta_hostname = NULL;
+    size_t meta_ip_len = 0, meta_hostname_len = 0;
+    if (mmPeerClusterReadEndpoints(r, fields - 3, &meta_ip, &meta_ip_len, &meta_hostname, &meta_hostname_len) != C_OK) return C_ERR;
+    if (!mmPeerClusterEndpointKnown(host, host_len)) {
+        host = mmPeerClusterEndpointKnown(meta_ip, meta_ip_len) ? meta_ip : meta_hostname;
+        host_len = mmPeerClusterEndpointKnown(meta_ip, meta_ip_len) ? meta_ip_len : meta_hostname_len;
+    }
+    if (!mmPeerClusterEndpointKnown(host, host_len) || port <= 0 || port > 65535 || id_len != CLUSTER_NAMELEN ||
+        *alts_count >= MM_CLUSTER_MAX_ALTS)
+        return C_OK;
+    for (int i = 0; i < *alts_count; i++)
+        if ((*alts)[i].port == port && sdslen((*alts)[i].host) == host_len && !memcmp((*alts)[i].host, host, host_len)) return C_OK;
+    *alts = zrealloc(*alts, sizeof(mmPeerNode) * (*alts_count + 1));
+    mmPeerNode *a = &(*alts)[(*alts_count)++];
+    a->host = sdsnewlen(host, host_len);
+    a->port = (int)port;
+    memcpy(a->id, id, CLUSTER_NAMELEN);
+    a->id[CLUSTER_NAMELEN] = '\0';
+    a->runtime = NULL;
+    return C_OK;
+}
+
+/* The index of the source at host:port in the nodes and alts of the map (mmPeerClusterSourceAddr()), or -1. */
+static int mmPeerClusterSourceOfAddr(mmPeerCluster *pc, const char *host, int port) {
+    for (int i = 0; host && i < pc->nodes_count + pc->alts_count; i++) {
+        mmPeerNode *n = i < pc->nodes_count ? &pc->nodes[i] : &pc->alts[i - pc->nodes_count];
+        if (n->port == port && !strcmp(n->host, host)) return i;
+    }
+    return -1;
+}
+
 /* Parse a CLUSTER SLOTS reply: [[<first> <last> [<endpoint> <port> <id> ...] <replica> ...] ...] and use it as the map
  * of the peer cluster. A map with a node of this cluster or of another peer cluster is refused. A node without an
  * endpoint (a node that never got a MEET does not know its own address) gets the "ip" or "hostname" of its extra
  * fields; if it has none and it is the node that sent the reply (CLUSTER MYID, or its port when that reply is not
- * known), it gets the address that the map was read from. Other nodes without an endpoint are not used.
+ * known), it gets the address that the map was read from. Other nodes without an endpoint are not used. The replicas
+ * of a cluster map are the next sources of a map read (alts), so the map can be read after a failover of a primary
+ * that is also the seed; a source that answered stays the source of the next read.
  * Return C_ERR if the map is refused. */
 static void mmPeerClusterStandaloneReplaced(mmPeerCluster *pc, mmPeerNode *old, mmPeerNode *now);
 
@@ -19401,8 +19453,8 @@ static int mmPeerClusterApplyMap(mmPeerCluster *pc, const char *buf, size_t bufl
     size_t len;
     int16_t *owner = zmalloc(sizeof(int16_t) * CLUSTER_SLOTS);
     for (int i = 0; i < CLUSTER_SLOTS; i++) owner[i] = -1;
-    mmPeerNode *nodes = NULL;
-    int count = 0, slots = 0, unknown = 0;
+    mmPeerNode *nodes = NULL, *alts = NULL;
+    int count = 0, alts_count = 0, slots = 0, unknown = 0;
     const char *err = NULL;
     if (mmRespRead(&r, &type, &ranges, &str, &len) != C_OK || type != '*') err = "the reply is not a CLUSTER SLOTS reply";
     for (long long i = 0; err == NULL && i < ranges; i++) {
@@ -19425,7 +19477,7 @@ static int mmPeerClusterApplyMap(mmPeerCluster *pc, const char *buf, size_t bufl
         if (mmPeerClusterReadEndpoints(&r, fields - 3, &meta_ip, &meta_ip_len, &meta_hostname, &meta_hostname_len) != C_OK)
             err = "the reply is not a CLUSTER SLOTS reply";
         for (long long k = 3; err == NULL && k < items; k++)
-            if (mmRespSkip(&r) != C_OK) err = "the reply is not a CLUSTER SLOTS reply";
+            if (mmPeerClusterReadReplica(&r, &alts, &alts_count) != C_OK) err = "the reply is not a CLUSTER SLOTS reply";
         if (err) break;
         if (!mmPeerClusterEndpointKnown(host, host_len)) {
             int answering = pc->answer_id[0] != '\0' ? !memcmp(pc->answer_id, id, CLUSTER_NAMELEN) : port == pc->conn_port;
@@ -19477,6 +19529,7 @@ static int mmPeerClusterApplyMap(mmPeerCluster *pc, const char *buf, size_t bufl
     if (err) {
         zfree(owner);
         mmPeerClusterFreeNodes(nodes, count);
+        mmPeerClusterFreeNodes(alts, alts_count);
         mmPeerClusterFail(pc, err);
         return C_ERR;
     }
@@ -19503,13 +19556,16 @@ static int mmPeerClusterApplyMap(mmPeerCluster *pc, const char *buf, size_t bufl
     pc->standalone_map = standalone;
     if (!standalone) {
         mmPeerClusterFreeNodes(pc->alts, pc->alts_count);
-        pc->alts = NULL;
-        pc->alts_count = 0;
+        pc->alts = alts;
+        pc->alts_count = alts_count;
+        alts = NULL;
+        alts_count = 0;
     }
+    mmPeerClusterFreeNodes(alts, alts_count);
     if (standalone)
         pc->source = 0;
     else if (pc->source >= count)
-        pc->source = -1;
+        pc->source = mmPeerClusterSourceOfAddr(pc, pc->conn_host, pc->conn_port);
     if (pc->error) serverLog(LL_NOTICE, "Peer cluster %s:%d: slot map read again.", pc->seed_host, pc->seed_port);
     sdsfree(pc->error);
     pc->error = NULL;
@@ -19526,7 +19582,6 @@ static int mmPeerClusterApplyMap(mmPeerCluster *pc, const char *buf, size_t bufl
     return C_OK;
 }
 
-#define MM_CLUSTER_MAX_ALTS 16
 
 /* The state of node id in the text of a CLUSTER NODES reply: "absent" if the node is not in the cluster, "failed" or
  * "a replica" for such a node, NULL for another node (an active primary can still send frames). */
@@ -20935,6 +20990,8 @@ sds replicationMMClusterInfo(sds info) {
                             pc->owner ? (long long)(server.unixtime - pc->map_time) : -1LL);
         if (pc->standalone_map && pc->nodes_count == 1)
             info = sdscatprintf(info, ",node=%s:%d,replicas=%d", pc->nodes[0].host, pc->nodes[0].port, pc->alts_count);
+        else if (pc->owner)
+            info = sdscatprintf(info, ",replicas=%d", pc->alts_count);
         info = sdscat(info, "\r\n");
     }
     return info;

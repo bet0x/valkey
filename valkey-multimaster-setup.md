@@ -1151,9 +1151,13 @@ Checks (`INFO multimaster` on a primary):
 
 - `multi_master:1` on each primary, `multi_master:0` and `mm_status:disabled` on each replica. A replica is a plain replica of its primary.
   After a failover, the new primary starts its links to the other cluster.
-- `mm_cluster_peer0:seed=...,state=ok,primaries=3,slots=16384,links=1,waiting_frames=0,waiting_min=0,map_age=...`:
+- `mm_cluster_peer0:seed=...,state=ok,primaries=3,slots=16384,links=1,waiting_frames=0,waiting_min=0,map_age=...,replicas=...`:
   `links` is the number of primaries of the peer cluster that own a slot of this node. `waiting_frames` is the number of
   frames of this node that wait for a map of the peer cluster, and `waiting_min` the lowest replay id of them.
+  `replicas` is the number of replicas with a known address in the last `CLUSTER SLOTS` (at most 16). The sources of a
+  map read are the seed, then the primaries of the last map, then these replicas: when a source fails, the next read
+  (one each second at most) uses the next source, and a source that answers stays the source of the next read. So a
+  peer cluster stays readable after a failover of a primary that is also the seed, also with one primary.
 - A primary of a peer cluster without a known address in `CLUSTER SLOTS` (a cluster of one node that never got a
   `CLUSTER MEET` does not know its own address): the map uses its `ip` or `hostname` field (`cluster-announce-ip`,
   `cluster-announce-hostname`), else, for the node that sent the map, the address that the map was read from. For
@@ -1204,9 +1208,8 @@ Rules and limits:
    comes back as a primary for a short time (before the cluster makes it a replica) never brings back a removed key;
    as a replica it gets its data from the new primary. An old primary without slots that is still an active primary
    (all its slots moved with a migration) keeps its progress: it sends its frames and then `REPLCONF mm-unlink`.
-   Limit: the sources of a map read are the seed and the primaries of the last map, not the replicas. For a peer
-   cluster with one primary, use the address of a replica as the seed, else the map cannot be read after a failover
-   of that primary.
+   The replicas of the last map are also sources of a map read (`replicas=` on `mm_cluster_peerN`), so a peer cluster
+   with one primary that is also the seed is read again from the promoted replica.
 6. The convergence check works on each peer link, also with different layouts: the two nodes compare the clock digest
    of their common slots when they processed the same frames with writes into these slots (`digest=` on the
    `mm_origin_N` line of the peer node). A tombstone in a common slot stays until each owner of the slot in all clusters

@@ -2620,3 +2620,50 @@ mm_start_two_clusters 1 0 3 1 {tags {"repl external:skip cluster"}} {
         assert_equal {} [R 4 GET "{$tag}:del"]
     }
 }
+
+# Cluster A: A0 (R 0). Cluster B: B0 owns all slots (R 1, the seed of A0), R 2 replicates B0.
+mm_start_two_clusters 1 0 1 1 {tags {"repl external:skip cluster"}} {
+    test "MM cluster: a map read uses the replicas of the peer cluster after a failover of a primary that is the seed" {
+        R 0 CONFIG SET multi-master-peers-map-interval 3600
+        R 2 READONLY
+        wait_for_condition 100 100 {
+            [mm_cluster_peers_ready 0 1] && [s 0 active_upstream_runtime_links] == 1 && [s -2 master_link_status] eq {up}
+        } else {
+            fail "A0 does not have its link to B0"
+        }
+        after 1500
+        set before [R 0 INFO replication multimaster]
+        exec kill -9 [srv -1 pid]
+        R 2 CLUSTER FAILOVER TAKEOVER
+        wait_for_condition 200 100 {
+            [lindex [R 2 ROLE] 0] eq "master" && [s -2 multi_master] == 1
+        } else {
+            fail "the replica of B0 did not become the primary"
+        }
+        wait_for_condition 200 100 {
+            [string match "*mm_cluster_peer0:*state=ok,primaries=1,slots=16384,links=1,*" [R 0 INFO replication multimaster]] &&
+            [s 0 active_upstream_runtime_links] == 1
+        } else {
+            fail "A0 did not read the map from the replica address: [R 0 INFO replication multimaster]"
+        }
+        for {set i 0} {$i < 20} {incr i} {
+            R 0 SET "after:$i" "a$i"
+        }
+        R 2 SET "b:new" "from-b"
+        wait_for_condition 100 100 {
+            [R 2 GET "after:19"] eq "a19" && [R 0 GET "b:new"] eq "from-b"
+        } else {
+            fail "the writes of A0 did not reach the new primary of B"
+        }
+        for {set i 0} {$i < 20} {incr i} {
+            assert_equal "a$i" [R 2 GET "after:$i"]
+        }
+        wait_for_condition 100 100 {
+            [R 0 DEBUG DIGEST] eq [R 2 DEBUG DIGEST]
+        } else {
+            fail "the digests of A0 and the new primary of B differ"
+        }
+        assert_match "*mm_cluster_peer0:*,replicas=1*" $before
+        assert_match "*mm_cluster_peer0:*,replicas=0*" [R 0 INFO replication multimaster]
+    }
+}
