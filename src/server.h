@@ -4121,6 +4121,7 @@ void replicationMVCCGcCron(void);
 int mvccGcBusy(void);
 long long replicationMMFieldReclaimTime(long long now);
 unsigned long long mvccGcKeyClockScans(void);
+void mvccGcFeedStats(unsigned long long *fed_keys, unsigned long long *psync_refused);
 size_t rreplaySeenRangeCount(void);
 int replicationMMFlowHolds(int is_may_replicate_command);
 int replicationMMRefWaits(client *c);

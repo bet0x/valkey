@@ -413,6 +413,10 @@ Other fields (among others):
   node, and the other frames without a newer part go on as applied frames
 - `mvcc_gc_progress_clock`, `mvcc_gc_busy`, `mvcc_gc_key_clock_scans`: the GC cutoff by progress, 1 while the GC has
   tombstones to remove, and the number of full scans of the key clock table
+- `mvcc_gc_fed_keys`, `mvcc_gc_psync_refused`: the `MVCCSTATE KEY` items that the GC sent to the replication stream
+  for plain replicas, and the partial syncs of plain replicas that the node refused because the stream does not have
+  a GC change (a full sync then). The GC items go to the stream only when a plain replica is attached or can still
+  continue with a partial sync from the backlog: the peers of a mesh ignore them
 - `mm_publish_sent`, `mm_publish_received`, `mm_publish_copies`: the Pub/Sub messages of the clients of this node (in
   cluster mode also of its replicas) sent to the mesh or the peer clusters, the messages of other nodes published here, and the copies that this node dropped (note 16)
 - Flow control (note 21): `mm_flow_control` (the config), `mm_flow_holding` (1 while the client writes wait),

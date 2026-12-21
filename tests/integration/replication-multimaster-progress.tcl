@@ -978,3 +978,144 @@ start_server {overrides {save {} active-replica yes multi-master yes multi-maste
 }
 }
 }
+
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    test {MM GC: a standalone mesh without plain replicas sends no GC items on its peer links} {
+        set A [srv -1 client]
+        set B [srv 0 client]
+        $A replicaof add [srv 0 host] [srv 0 port]
+        $B replicaof add [srv -1 host] [srv -1 port]
+        wait_for_condition 100 100 {
+            [status $A master_link_status] eq {up} && [status $B master_link_status] eq {up}
+        } else {
+            fail "the links are not up"
+        }
+        foreach n [list $A $B] {
+            $n config set mvcc-tombstone-max-age 0
+            $n debug mm-gc-pause 1
+        }
+        set keys 400
+        for {set i 0} {$i < $keys} {incr i} {
+            $A set mm:gcp:$i v
+            $A del mm:gcp:$i
+        }
+        $A set mm:gcp:last 1
+        wait_for_condition 100 100 {[$B exists mm:gcp:last]} else {fail "the writes did not get to B"}
+        set clocksA [status $A mvcc_key_clock_entries]
+        set clocksB [status $B mvcc_key_clock_entries]
+        assert_morethan_equal $clocksA $keys
+        assert_morethan_equal $clocksB $keys
+        set offA [status $A master_repl_offset]
+        set offB [status $B master_repl_offset]
+        foreach n [list $A $B] {$n debug mm-gc-pause 0}
+        wait_for_condition 100 100 {
+            [status $A mvcc_key_clock_entries] <= $clocksA - $keys && [status $B mvcc_key_clock_entries] <= $clocksB - $keys
+        } else {
+            fail "the GC did not remove the tombstones: A=[status $A mvcc_key_clock_entries] B=[status $B mvcc_key_clock_entries]"
+        }
+        # A GC item is about 50 bytes for each key: the streams get only the heartbeats of the links.
+        assert_lessthan [expr {[status $A master_repl_offset] - $offA}] [expr {$keys * 10}]
+        assert_lessthan [expr {[status $B master_repl_offset] - $offB}] [expr {$keys * 10}]
+        assert_equal {0 0} [list [status $A mvcc_gc_fed_keys] [status $B mvcc_gc_fed_keys]]
+        foreach n [list $A $B] {$n config set mvcc-tombstone-max-age 86400}
+    }
+}
+}
+
+# Write keys tombstones and elements (hash fields) on n with the GC paused, and wait until the replica r has them.
+proc mm_gcp_writes {n r prefix count} {
+    for {set i 0} {$i < $count} {incr i} {
+        $n set $prefix:s$i v
+        $n del $prefix:s$i
+        $n hset $prefix:h$i f1 a f2 b
+        $n hdel $prefix:h$i f1
+    }
+    $n set $prefix:last 1
+    wait_for_condition 100 100 {[$r exists $prefix:last]} else {fail "the writes did not get to the replica"}
+    wait_for_condition 100 100 {
+        [status $r mvcc_key_clock_entries] == [status $n mvcc_key_clock_entries] &&
+        [status $r mvcc_key_elems_entries] == [status $n mvcc_key_elems_entries]
+    } else {
+        fail "the replica does not have the MVCC state of its primary"
+    }
+}
+
+# Wait until the GC of n removed the old tombstones and element entries.
+proc mm_gcp_wait_gc {n clocks count} {
+    wait_for_condition 100 100 {
+        [status $n mvcc_key_clock_entries] <= $clocks - $count && [status $n mvcc_key_elems_entries] == 0
+    } else {
+        fail "the GC did not end: [status $n mvcc_key_clock_entries] [status $n mvcc_key_elems_entries]"
+    }
+}
+
+# The plain replica r comes back (SIGCONT) and continues with a partial sync: it must then have the MVCC state of n.
+proc mm_gcp_check_back {n r rpid partial full} {
+    exec kill -CONT $rpid
+    wait_for_condition 100 100 {[status $r master_link_status] eq {up}} else {fail "the replica did not connect again"}
+    $n incr mm:gcp:sentinel
+    wait_for_condition 100 100 {[$r get mm:gcp:sentinel] eq [$n get mm:gcp:sentinel]} else {fail "the stream did not get to the replica"}
+    assert_equal [list [expr {$partial + 1}] $full 0] [list [status $n sync_partial_ok] [status $n sync_full] [status $n mvcc_gc_psync_refused]]
+    wait_for_condition 50 100 {
+        [status $r mvcc_key_clock_entries] == [status $n mvcc_key_clock_entries] &&
+        [status $r mvcc_key_elems_entries] == [status $n mvcc_key_elems_entries]
+    } else {
+        fail "the replica keeps MVCC state that its primary removed: n=[status $n mvcc_key_clock_entries]/[status $n mvcc_key_elems_entries] r=[status $r mvcc_key_clock_entries]/[status $r mvcc_key_elems_entries]"
+    }
+    assert_equal [$n debug digest] [$r debug digest]
+}
+
+start_server {tags {"repl external:skip"} overrides {save {} repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    test {MM GC: a plain replica that comes back with a partial sync gets the GC that its primary did while it was away} {
+        set R [srv -1 client]
+        set rpid [srv -1 pid]
+        set N [srv 0 client]
+        $R replicaof [srv 0 host] [srv 0 port]
+        wait_for_condition 100 100 {[status $R master_link_status] eq {up}} else {fail "the replica did not connect"}
+        $N config set mvcc-tombstone-max-age 0
+        $N debug mm-gc-pause 1
+        mm_gcp_writes $N $R mm:gcb 30
+        set clocks [status $N mvcc_key_clock_entries]
+        set fed [status $N mvcc_gc_fed_keys]
+        set partial [status $N sync_partial_ok]
+        set full [status $N sync_full]
+        regexp {laddr=([^ ]+)} [$R client list type master] -> raddr
+        exec kill -STOP $rpid
+        $N client kill addr $raddr
+        wait_for_condition 100 100 {[status $N connected_slaves] == 0} else {fail "the replica link did not go away"}
+        $N config set mvcc-tombstone-max-age 1
+        $N debug mm-gc-pause 0
+        mm_gcp_wait_gc $N $clocks 30
+        assert_morethan [status $N mvcc_gc_fed_keys] $fed
+        mm_gcp_check_back $N $R $rpid $partial $full
+        $N config set mvcc-tombstone-max-age 86400
+    }
+}
+}
+
+start_server {tags {"repl external:skip"} overrides {save {} repl-diskless-sync-delay 0}} {
+start_server {overrides {active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 mvcc-tombstone-max-age 0}} {
+    test {MM GC: a plain replica that continues with a partial sync after a restart of its primary gets the GC of the restarted primary} {
+        set R [srv -1 client]
+        set rpid [srv -1 pid]
+        set N [srv 0 client]
+        $R replicaof [srv 0 host] [srv 0 port]
+        wait_for_condition 100 100 {[status $R master_link_status] eq {up}} else {fail "the replica did not connect"}
+        $N debug mm-gc-pause 1
+        mm_gcp_writes $N $R mm:gcr 30
+        set clocks [status $N mvcc_key_clock_entries]
+        catch {$N shutdown save}
+        wait_for_condition 100 100 {[status $R master_link_status] eq {down}} else {fail "the primary did not stop"}
+        exec kill -STOP $rpid
+        restart_server 0 true false
+        set N [srv 0 client]
+        set partial [status $N sync_partial_ok]
+        set full [status $N sync_full]
+        $N config set mvcc-tombstone-max-age 1
+        mm_gcp_wait_gc $N $clocks 30
+        mm_gcp_check_back $N $R $rpid $partial $full
+    }
+}
+}

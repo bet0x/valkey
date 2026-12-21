@@ -2495,6 +2495,7 @@ static int mvccComposedKeySlot(sds mvcc_key);
 static void mvccDigestToggle(sds mvcc_key, uint64_t h);
 static void mvccGcMarkForReplicas(sds mvcc_key);
 static void mvccGcFeedReplicas(void);
+static void mvccGcFeedUpdate(void);
 static void mvccSlotStateCron(void);
 static int mvccKeyClockAdd(sds mvcc_key, uint64_t *clockp);
 static void mvccStampCommandKeys(struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break);
@@ -9657,7 +9658,8 @@ static void mvccGcReset(void) {
  * node must not change (propagateNow()), and the dataset of a paused primary must not change. The GC continues at the
  * end of the pause. A replica removes the log entries of an OPSGC of its primary here too (mmOpsGcCron()), not during
  * a pause. No step runs while frames of an input batch wait for the next slices (mmOpsFlushPendingUntil()): the cutoff
- * can be newer than their clocks, and a removed tombstone or log entry changes how they apply. */
+ * can be newer than their clocks, and a removed tombstone or log entry changes how they apply. The GC items go to the
+ * stream only when a plain replica can use them (mvccGcFeedUpdate()). */
 void replicationMVCCGcCron(void) {
     long long budget = (long long)MVCC_GC_CYCLE_TIME_PERC * 1000000 / server.hz / 100 / 3;
     if (budget < 1) budget = 1;
@@ -9665,6 +9667,7 @@ void replicationMVCCGcCron(void) {
     int paused = isPausedActions(PAUSE_ACTION_REPLICA) != 0;
     if (!paused) mmOpsGcCron(ustime() + budget);
     if (!server.active_replica || !server.multi_master) return;
+    mvccGcFeedUpdate();
     if (!paused) mmOpsFold(ustime() + budget);
     if (!mvcc_gc.active) return;
     int count_only = server.debug_mm_gc_pause || paused;
@@ -10293,6 +10296,11 @@ typedef struct mvccStateRecord {
 static dict *mvcc_aof_dirty = NULL;
 static dict *mvcc_export_dirty = NULL;
 static dict *mvcc_gc_dirty = NULL;
+static int mvcc_gc_feed = 0;                         /* The GC step sends its items to the stream (mvccGcFeedUpdate()). */
+static long long mvcc_gc_plain_offset = -1;          /* The stream offset when a plain replica was last attached. */
+static long long mvcc_gc_unfed_offset = -1;          /* The stream offset of the last GC change without a GC item. */
+static unsigned long long mvcc_gc_fed_keys = 0;      /* KEY items of the GC feed. */
+static unsigned long long mvcc_gc_psync_refused = 0; /* Partial syncs of plain replicas refused for a GC change. */
 static int mvcc_aof_paused = 0;
 
 /* The MVCC state goes into the AOF on a node with the multi-master rules: a multi-master node, and a replica of one. A
@@ -10399,10 +10407,82 @@ static void mvccStateRecordReset(mvccStateRecord *r) {
     r->keys = 0;
 }
 
+/* Return 1 if the replica c is a plain replica for the GC feed: it is not a multi-master node. A multi-master node
+ * (REPLCONF capa mm-ack) ignores the GC items of its primary (replicationMMHandlePrimaryLocalCommand()) and removes old
+ * state itself. */
+static int mvccGcPlainReplica(client *c) {
+    return c->repl_data && !(c->repl_data->replica_capa & REPLICA_CAPA_MM_ACK);
+}
+
+/* Set mvcc_gc_feed for the GC step of this cron call: the GC items go to the replication stream only when a plain
+ * replica is attached, or when a plain replica can still continue with a partial sync from the backlog: the backlog has
+ * the stream after the offset where the last plain replica went away (mvcc_gc_plain_offset). The peers of a mesh are
+ * replicas of this node, and they do not need the items. */
+static void mvccGcFeedUpdate(void) {
+    listIter li;
+    listNode *ln;
+    listRewind(server.replicas, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        if (!mvccGcPlainReplica(listNodeValue(ln))) continue;
+        mvcc_gc_plain_offset = server.primary_repl_offset;
+        mvcc_gc_feed = 1;
+        return;
+    }
+    mvcc_gc_feed = server.repl_backlog != NULL && mvcc_gc_plain_offset >= 0 &&
+                   mvcc_gc_plain_offset + 1 >= server.repl_backlog->offset;
+}
+
+/* The GC changed MVCC state and the stream does not get the GC item (mvcc_gc_feed is 0): a plain replica with the
+ * stream up to this offset does not have the change, and it cannot continue with a partial sync
+ * (replicationMMGcPsyncMissed()). */
+static void mvccGcNoteUnfed(void) {
+    mvcc_gc_unfed_offset = server.primary_repl_offset;
+}
+
+/* The plain replica c goes away: it can continue with a partial sync while the backlog has the stream after the
+ * current offset, so the GC items go to the stream until then (mvccGcFeedUpdate()). */
+static void mvccGcPlainReplicaGone(client *c) {
+    if (server.active_replica && server.multi_master && mvccGcPlainReplica(c))
+        mvcc_gc_plain_offset = server.primary_repl_offset;
+}
+
+/* After the load of the data at startup: a plain replica with the stream up to the loaded offset can continue with a
+ * partial sync (the second replication ID is valid up to there), so the GC items go to the stream until the backlog
+ * no longer has that position. */
+static void mvccGcPlainReplicaAfterLoad(int rsi_is_valid) {
+    if (rsi_is_valid && server.second_replid_offset > 0) mvcc_gc_plain_offset = server.second_replid_offset - 1;
+}
+
+/* Return 1 if the plain replica c, which asks for the stream from psync_offset, does not have a change of the GC that
+ * the stream does not have (mvccGcNoteUnfed()): it needs a full sync. A multi-master peer removes old state itself. */
+static int replicationMMGcPsyncMissed(client *c, long long psync_offset) {
+    if (!server.active_replica || !server.multi_master || mvcc_gc_unfed_offset < 0 ||
+        psync_offset > mvcc_gc_unfed_offset + 1 || !mvccGcPlainReplica(c))
+        return 0;
+    mvcc_gc_psync_refused++;
+    serverLog(LL_NOTICE,
+              "Partial resynchronization of replica %s not accepted: the GC of the MVCC state changed the state at "
+              "offset %lld while no plain replica could continue, and the stream does not have that change (replica "
+              "request was offset %lld).",
+              replicationGetReplicaName(c), mvcc_gc_unfed_offset, psync_offset);
+    return 1;
+}
+
+/* The number of KEY items that the GC sent to the replication stream, and the number of partial syncs of plain replicas
+ * that it refused (replicationMMGcPsyncMissed()). */
+void mvccGcFeedStats(unsigned long long *fed_keys, unsigned long long *psync_refused) {
+    *fed_keys = mvcc_gc_fed_keys;
+    *psync_refused = mvcc_gc_psync_refused;
+}
+
 /* Mark a key whose MVCC state the tombstone GC changed, for the plain replicas of this node (mvccGcFeedReplicas()),
- * in each mode. A plain replica does not remove MVCC state itself. */
+ * in each mode. A plain replica does not remove MVCC state itself. Only when the stream gets the GC items
+ * (mvccGcFeedUpdate()). */
 static void mvccGcMarkForReplicas(sds mvcc_key) {
-    if (server.repl_backlog == NULL && listLength(server.replicas) == 0) return;
+    if (!mvcc_gc_feed) {
+        mvccGcNoteUnfed();
+        return;
+    }
     mvccMarkIn(&mvcc_gc_dirty, mvcc_key);
 }
 
@@ -10424,6 +10504,7 @@ static void mvccGcFeedReplicas(void) {
         uint64_t *clockp = ce ? dictGetVal(ce) : NULL;
         if (r.argc == 0) mvccStateRecordAddClock(&r);
         mvccStateRecordAddKey(&r, mvcc_key, clockp ? *clockp : 0);
+        mvcc_gc_fed_keys++;
         if (r.keys == MVCC_STATE_KEYS_PER_RECORD) {
             alsoPropagate(-1, r.argv, r.argc, PROPAGATE_MM_LOCAL, -1);
             mvccStateRecordReset(&r);
@@ -10459,7 +10540,10 @@ static void mmListClearAndFeedReplicas(void) {
 }
 
 static void mvccListGcFeedReplicas(uint64_t cutoff, const char *item) {
-    if (server.repl_backlog == NULL && listLength(server.replicas) == 0) return;
+    if (!mvcc_gc_feed) {
+        mvccGcNoteUnfed();
+        return;
+    }
     enterExecutionUnit(1, 0);
     mvccStateRecord r = {0};
     mvccStateRecordAdd(&r, createStringObject(item, strlen(item)));
@@ -19825,6 +19909,7 @@ int primaryTryPartialResynchronization(client *c, long long psync_offset) {
             goto need_full_resync;
         }
     }
+    if (replicationMMGcPsyncMissed(c, psync_offset)) goto need_full_resync;
 
     /* There are two scenarios that lead to this point. One is that we are able
      * to perform a partial resync with the replica. The second is that the replica
@@ -20672,6 +20757,7 @@ void freeClientReplicationData(client *c) {
         listNode *ln = listSearchKey(l, c);
         serverAssert(ln != NULL);
         listDelNode(l, ln);
+        if (!c->flag.monitor) mvccGcPlainReplicaGone(c);
         /* We need to remember the time when we started to have zero
          * attached replicas, as after some time we'll free the replication
          * backlog. */
@@ -24488,6 +24574,7 @@ void replicationMMOwnReplidAfterLoad(const rdbSaveInfo *rsi, int rsi_is_valid) {
     server.mm_loaded_shutdown_save = rsi != NULL && !foreign && rsi->mm_shutdown_save[0] != '\0' && !strcmp(rsi->mm_shutdown_save, rsi->mm_origin_id);
     if (!server.active_replica || !server.multi_master || server.cluster_enabled) {
         server.mm_own_replid = 0;
+        mvccGcPlainReplicaAfterLoad(rsi_is_valid);
         return;
     }
     server.mm_own_replid = 1;
@@ -24507,6 +24594,7 @@ void replicationMMOwnReplidAfterLoad(const rdbSaveInfo *rsi, int rsi_is_valid) {
         }
     }
     if (server.mm_loaded_shutdown_save) mmCachePrimaryFromStream(rsi);
+    mvccGcPlainReplicaAfterLoad(rsi_is_valid);
 }
 
 /* The primary client (connected, or cached after a drop of its link) whose replication ID and offset are the position

@@ -7058,6 +7058,8 @@ static sds genMultiMasterInfoString(sds info) {
     unsigned long mm_func_inactive = 0, mm_func_deletes = 0;
     unsigned long long mm_func_digest = 0;
     replicationMMFuncInfo(&mm_func_inactive, &mm_func_deletes, &mm_func_digest);
+    unsigned long long mvcc_gc_fed_keys, mvcc_gc_psync_refused;
+    mvccGcFeedStats(&mvcc_gc_fed_keys, &mvcc_gc_psync_refused);
     info = sdscatprintf(
         info,
         FMTARGS(
@@ -7103,6 +7105,8 @@ static sds genMultiMasterInfoString(sds info) {
             "mvcc_gc_progress_clock:%llu\r\n", (unsigned long long)server.mvcc_gc_progress_clock,
             "mvcc_gc_busy:%d\r\n", mvccGcBusy(),
             "mvcc_gc_key_clock_scans:%llu\r\n", mvccGcKeyClockScans(),
+            "mvcc_gc_fed_keys:%llu\r\n", mvcc_gc_fed_keys,
+            "mvcc_gc_psync_refused:%llu\r\n", mvcc_gc_psync_refused,
             "rreplay_relay_skipped:%llu\r\n", server.rreplay_relay_skipped,
             "rreplay_relay_tree_skipped:%llu\r\n", server.rreplay_relay_tree_skipped,
             "rreplay_progress_dropped:%llu\r\n", server.rreplay_progress_dropped,
