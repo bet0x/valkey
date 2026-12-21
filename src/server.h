@@ -2647,6 +2647,7 @@ struct valkeyServer {
     int mm_held_links;                                           /* A multi-master link kept frames during a load (canParseCommand(), replicationMMLoadPostpones()). */
     int mm_merging;                                              /* Depth of replicationMergeRdbMVCCState(): a merge of a peer RDB is in progress. */
     int mm_merge_loading;                                        /* 1 from the start of a load that merges into the local data to the end event of the load. */
+    int mm_merge_serving;                                        /* A client command runs during a merge: 1 reads and writes, 2 reads only (replicationMMMergeAdmit()). */
     int mm_flow_control;                                         /* multi-master-flow-control: hold client writes while a link to a peer lags. */
     int mm_merge_step_delay;                                     /* Microseconds of sleep for each 1024 steps of a full sync merge (hidden, test only). */
     int mm_flow_max_lag;                                         /* multi-master-flow-max-lag: apply lag (ms) of a link to a peer that holds client writes, 0: none. */
@@ -2710,6 +2711,8 @@ struct valkeyServer {
     unsigned long long mm_merge_changes_last;                    /* Changes that the last full sync with merge made to the local data. */
     long long mm_merge_last_ms;                                  /* Time of the merge step of the last full sync with merge. */
     unsigned long long mm_merge_replid_changes;                  /* Merges with changes: each one gave this node a new replication ID. */
+    unsigned long long mm_merge_served_cmds;                     /* Client commands that ran during a full sync with merge. */
+    unsigned long long mm_merge_held_cmds;                       /* Client commands that waited for the end of a merge (a key of the merge, or a command that can use any key). */
     unsigned long long mm_kept_replica_psyncs;                   /* PSYNCs accepted with the ID that a replica followed when a merge changed the
                                                                     ID of this node (the primary of this node, not disconnected by the merge). */
     int mm_loaded_shutdown_save;                                 /* 1 if the RDB loaded at startup was the last save before a shutdown of this node. */
@@ -3932,7 +3935,17 @@ void replicationMMMergeYield(unsigned long steps);
 void replicationMMMergeYieldUnit(void);
 void replicationMMMergeLoadStarts(void);
 void replicationMMMergeKeyChanged(serverDb *db, robj *keyobj);
-void replicationMMMergeLoadEnds(void);
+void replicationMMMergeLoadEnds(int success);
+#define MM_MERGE_ADMIT_NONE 0
+#define MM_MERGE_ADMIT_SERVE 1
+#define MM_MERGE_ADMIT_HOLD 2
+#define MM_MERGE_ADMIT_OOM 3
+int replicationMMMergeAdmit(client *c, int is_write_command, int is_denyoom_command);
+void replicationMMMergeServeBegin(void);
+void replicationMMMergeServeEnd(void);
+int replicationMMMergeActive(void);
+int replicationMMMergeKeepsExpired(serverDb *db, robj *key);
+void replicationMMMergeServeCron(void);
 void replicationFeedPrimaryWithRReplay(int dictid, robj **argv, int argc);
 void replicationRReplayBatchBegin(void);
 void replicationRReplayBatchEnd(void);

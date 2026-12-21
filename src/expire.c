@@ -996,9 +996,12 @@ bool timestampIsExpired(mstime_t when) {
  * For some cases expiration is not allowed, but we would still like to ignore the key
  * so to treat it as "expired" without actively deleting it.
  * A multi-master node expires keys itself, as a primary. Each node has the same absolute TTL, so the deletes stay local.
- * A multi-master node does not expire keys during the merge of a peer RDB: the merge is a part of the load. */
+ * A multi-master node does not expire keys during the merge of a peer RDB: the merge is a part of the load. A client
+ * command that runs during the merge (server.mm_merge_serving) expires keys as usual if it can write (1), else it does
+ * not see expired keys and does not delete them (2). */
 expirationPolicy getExpirationPolicyWithFlags(int flags) {
-    if (server.loading || server.mm_merging) return POLICY_IGNORE_EXPIRE;
+    if (server.loading || (server.mm_merging && !server.mm_merge_serving)) return POLICY_IGNORE_EXPIRE;
+    if (server.mm_merging && server.mm_merge_serving != 1) return POLICY_KEEP_EXPIRED;
 
     /* If we are running in the context of a replica, instead of
      * evicting the expired key from the database, we return ASAP:

@@ -4283,7 +4283,7 @@ int VM_GetContextFlags(ValkeyModuleCtx *ctx) {
     else if (server.loading)
         flags |= VALKEYMODULE_CTX_FLAGS_LOADING;
     if (server.mm_merge_loading) flags |= VALKEYMODULE_CTX_FLAGS_MERGE_LOADING;
-    if (server.mm_merge_loading || server.mm_merging > 0) flags |= VALKEYMODULE_CTX_FLAGS_MERGING;
+    if ((server.mm_merge_loading || server.mm_merging > 0) && !server.mm_merge_serving) flags |= VALKEYMODULE_CTX_FLAGS_MERGING;
 
     /* Maxmemory and eviction policy */
     if (server.maxmemory > 0 && (!server.primary_host || !server.repl_replica_ignore_maxmemory)) {

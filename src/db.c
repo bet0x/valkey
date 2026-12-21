@@ -813,9 +813,10 @@ long long dbTotalServerKeyCount(void) {
 
 /* Note that the 'c' argument may be NULL if the key was modified out of
  * a context of a client.
- * In a multi-master merge the key also gets a keyspace notification at the end of the merge (replicationMMMergeKeyChanged()). */
+ * In a multi-master merge the key also gets a keyspace notification at the end of the merge (replicationMMMergeKeyChanged()),
+ * but not for the write of a client command that runs during the merge. */
 void signalModifiedKey(client *c, serverDb *db, robj *key) {
-    if (server.mm_merging > 0) replicationMMMergeKeyChanged(db, key);
+    if (server.mm_merging > 0 && !server.mm_merge_serving) replicationMMMergeKeyChanged(db, key);
     touchWatchedKey(db, key);
     bgIteration_keyModified(db->id, objectGetVal(key));
     /* Under reply blocking the tracking invalidation is held until the write
@@ -2327,6 +2328,7 @@ static keyStatus expireIfNeededWithDictIndex(serverDb *db, robj *key, robj *val,
         if (!keyIsExpiredWithDictIndexImpl(db, key, dict_index)) return KEY_VALID;
     }
     if (server.mm_expire_hold && replicationMMExpireHeld(db, key)) return KEY_VALID;
+    if (server.mm_merge_serving && replicationMMMergeKeepsExpired(db, key)) return KEY_EXPIRED;
     expirationPolicy policy = getExpirationPolicyWithFlags(flags);
     if (policy == POLICY_IGNORE_EXPIRE) /* Ignore keys expiration. treat all keys as valid. */
         return KEY_VALID;

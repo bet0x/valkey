@@ -4008,6 +4008,15 @@ int mmOpsMergeHasKey(int dbid, const char *name, size_t len) {
     return found;
 }
 
+/* Call fn for the composed key of each key that has kept entries in the current merge (mmOpsMergeBegin()). */
+void mmOpsMergeForEachKey(void (*fn)(const char *mk, size_t len)) {
+    if (mmo.merge == NULL) return;
+    dictIterator *di = dictGetIterator(mmo.merge);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) fn(dictGetKey(de), sdslen(dictGetKey(de)));
+    dictReleaseIterator(di);
+}
+
 static size_t mmoFirstNotOlder(mmoKey *k, uint64_t ts) {
     size_t lo = 0, hi = k->n;
     while (lo < hi) {

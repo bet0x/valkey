@@ -6198,8 +6198,8 @@ void replicationMMHealth(mmHealth *h) {
         h->status = "syncing";
     else
         h->status = "ok";
-    h->ready = !server.loading && server.mm_merging == 0 && !server.mm_clock_skew_refusing && !queue_full;
-    h->synced = h->ready && h->peers_configured > 0 && h->peers_connected >= h->peers_configured && !diverged && !repair;
+    h->ready = (server.mm_merging > 0 || !server.loading) && !server.mm_clock_skew_refusing && !queue_full;
+    h->synced = h->ready && server.mm_merging == 0 && h->peers_configured > 0 && h->peers_connected >= h->peers_configured && !diverged && !repair;
 }
 
 sds replicationMMOriginProgressInfo(sds info) {
@@ -6941,16 +6941,279 @@ static void mvccMergeTypeConflictsAfterLoad(void) {
     mvcc_merge_type_conflicts = NULL;
 }
 
-/* Merge one key of a peer RDB into the local data with LWW.
- * Return 1 if the caller must add the loaded key (the local key is removed first) with the TTL in *expire, or 0 if it must discard it.
- * A hash, set or sorted set that the local node also has (or has element clocks for) is kept for an element merge after the load. */
-int replicationMVCCMergeLoadedKey(serverDb *db, sds key, robj **valp, long long *expire, rdbSaveInfo *rsi) {
-    mvcc_merge_peer_floor = rsi ? rsi->mm_ops_floor : 0;
-    if (server.cluster_enabled && !mmClusterOwnsSlot(keyHashSlot(key, (int)sdslen(key)))) return 0;
+/* A merge of a peer RDB serves the clients of this node between its steps (replicationMMMergeAdmit()). Phases:
+ * - PREP: replicationMMBeforeMerge() undoes the logs of partial writes;
+ * - AUX: the load of the AUX fields of the peer RDB (key clocks, element clocks, logs);
+ * - KEYS: the load of the keys;
+ * - AFTER: the steps after the load (replicationMergeRdbMVCCState()). */
+#define MM_MERGE_PHASE_NONE 0
+#define MM_MERGE_PHASE_PREP 1
+#define MM_MERGE_PHASE_AUX 2
+#define MM_MERGE_PHASE_KEYS 3
+#define MM_MERGE_PHASE_AFTER 4
+
+#define MM_MERGE_HOLD_WRITES 1
+#define MM_MERGE_HOLD_ALL 2
+
+static int mm_merge_phase = MM_MERGE_PHASE_NONE;
+static dict *mm_merge_hold = NULL;
+static const rdbSaveInfo *mm_merge_rsi = NULL;
+static int mm_merge_cur_db = -1;
+static sds mm_merge_cur_key = NULL;
+static int mm_merge_held = 0;
+static int mm_merge_rerun = 0;
+static int mm_merge_saved_loading;
+static int mm_merge_saved_merge_loading;
+static dict *mvcc_peer_ops;
+static list *mvcc_merge_pending;
+static void mvccBuildPeerOps(const rdbSaveInfo *rsi);
+static int mmClientHeldInLoad(const client *c);
+
+static dictType mmMergeHoldDictType = {
+    .entryGetKey = dictEntryGetKey,
+    .hashFunction = dictSdsHash,
+    .keyCompare = dictSdsKeyCompare,
+    .entryDestructor = dictEntryDestructorSdsKey,
+};
+
+/* Keep the composed key mk on hold to the end of the merge, at level (MM_MERGE_HOLD_*) or higher. */
+static void mmMergeHoldAdd(const char *mk, size_t len, int level) {
+    if (mm_merge_hold == NULL) mm_merge_hold = dictCreate(&mmMergeHoldDictType);
+    sds k = sdsnewlen(mk, len);
+    dictEntry *existing = NULL;
+    dictEntry *de = dictAddRaw(mm_merge_hold, k, &existing);
+    if (de == NULL) {
+        sdsfree(k);
+        de = existing;
+        if (dictGetUnsignedIntegerVal(de) >= (uint64_t)level) return;
+    }
+    dictSetUnsignedIntegerVal(de, (uint64_t)level);
+}
+
+static void mmMergeHoldAddOps(const char *mk, size_t len) {
+    mmMergeHoldAdd(mk, len, MM_MERGE_HOLD_ALL);
+}
+
+/* The end of a merge, or of a merge that failed: the clients that waited for it run again. */
+static void mmMergeServeRelease(void) {
+    mm_merge_phase = MM_MERGE_PHASE_NONE;
+    mm_merge_rerun = 0;
+    mm_merge_rsi = NULL;
+    mm_merge_cur_key = NULL;
+    mm_merge_cur_db = -1;
+    if (mm_merge_hold) {
+        dictRelease(mm_merge_hold);
+        mm_merge_hold = NULL;
+    }
+    if (mm_merge_held) {
+        mm_merge_held = 0;
+        unblockPostponedClients();
+    }
+}
+
+/* The hold of a key during a merge:
+ * - MM_MERGE_HOLD_ALL: the value of the key is not its old value and not its merged value now: the key that a merge
+ *   step changes now, a key with a log of partial writes (undone at the start of the merge, applied again at the end);
+ * - MM_MERGE_HOLD_WRITES: the merge still has work for the key after the load, and a write before that work can be
+ *   lost or undone by it: a key of a pending element merge or type conflict, a key with a peer log of partial writes,
+ *   a local hash, set, sorted set, list or stream (or a key that is not local yet) that the peer RDB has a clock for
+ *   (its element merge, the tombstone of the peer, its element clocks and list state); after the load (AFTER) each
+ *   key that is not a string;
+ * - 0: the merge has decided the key, or the key is not in the peer RDB. */
+static int mmMergeKeyHold(int dbid, robj *keyobj) {
+    sds name = objectGetVal(keyobj);
+    if (mm_merge_cur_key && dbid == mm_merge_cur_db && sdslen(name) == sdslen(mm_merge_cur_key) &&
+        !memcmp(name, mm_merge_cur_key, sdslen(name)))
+        return MM_MERGE_HOLD_ALL;
+    sds mk = mvccComposeKey(dbid, keyobj);
+    int level = 0;
+    dictEntry *de = mm_merge_hold ? dictFind(mm_merge_hold, mk) : NULL;
+    if (de) level = (int)dictGetUnsignedIntegerVal(de);
+    if (level == 0 && mvcc_peer_ops && dictFind(mvcc_peer_ops, mk)) level = MM_MERGE_HOLD_WRITES;
+    if (level == 0 && dbid >= 0 && dbid < server.dbnum && server.db[dbid]) {
+        robj *o = dbFind(server.db[dbid], name);
+        int peer_clock = mm_merge_rsi && mm_merge_rsi->mvcc_key_clock && dictFind(mm_merge_rsi->mvcc_key_clock, mk);
+        if ((o == NULL || o->type != OBJ_STRING) && peer_clock) level = MM_MERGE_HOLD_WRITES;
+        if (o && o->type != OBJ_STRING && mm_merge_phase == MM_MERGE_PHASE_AFTER) level = MM_MERGE_HOLD_WRITES;
+    }
+    sdsfree(mk);
+    return level;
+}
+
+static int mmMergeIsScript(struct serverCommand *cmd) {
+    return cmd->proc == evalCommand || cmd->proc == evalRoCommand || cmd->proc == evalShaCommand ||
+           cmd->proc == evalShaRoCommand || cmd->proc == fcallCommand || cmd->proc == fcallroCommand;
+}
+
+/* The admission of one command during a merge (replicationMMMergeAdmit()). A command that can use keys that are not
+ * in its arguments (a script, a function, a module command, SORT with BY or GET, MOVE, COPY), and a write without keys
+ * (FLUSHALL, FLUSHDB, SWAPDB, FUNCTION LOAD) wait for the end of the merge. Admin commands and the commands that
+ * upstream refuses during an async load get LOADING as before. */
+static int mmMergeAdmitCommand(struct serverCommand *cmd, robj **argv, int argc, int dbid) {
+    uint64_t flags = cmd->flags;
+    if (flags & CMD_LOADING) return MM_MERGE_ADMIT_SERVE;
+    if (flags & (CMD_ADMIN | CMD_NO_ASYNC_LOADING)) return MM_MERGE_ADMIT_NONE;
+    if (cmd->module_cmd || mmMergeIsScript(cmd) || cmd->proc == moveCommand || cmd->proc == copyCommand ||
+        cmd->proc == sortCommand || cmd->proc == sortroCommand)
+        return MM_MERGE_ADMIT_HOLD;
+    int write = (flags & (CMD_WRITE | CMD_MAY_REPLICATE)) != 0;
+    if (write && mm_merge_phase != MM_MERGE_PHASE_KEYS) return MM_MERGE_ADMIT_HOLD;
+    getKeysResult result;
+    initGetKeysResult(&result);
+    int numkeys = getKeysFromCommandWithSpecs(cmd, argv, argc, GET_KEYSPEC_DEFAULT, &result);
+    int admit = MM_MERGE_ADMIT_SERVE;
+    if (numkeys <= 0) {
+        if (write) admit = MM_MERGE_ADMIT_HOLD;
+    } else if (mm_merge_phase == MM_MERGE_PHASE_PREP) {
+        admit = MM_MERGE_ADMIT_HOLD;
+    } else {
+        for (int i = 0; i < numkeys && admit == MM_MERGE_ADMIT_SERVE; i++) {
+            int pos = result.keys[i].pos;
+            if (pos < 0 || pos >= argc) continue;
+            int hold = mmMergeKeyHold(dbid, argv[pos]);
+            if (hold == MM_MERGE_HOLD_ALL || (hold && (write || mm_merge_phase == MM_MERGE_PHASE_AFTER)))
+                admit = MM_MERGE_ADMIT_HOLD;
+        }
+    }
+    getKeysFreeResult(&result);
+    return admit;
+}
+
+/* A client command that gets LOADING during a full sync with merge (no CMD_LOADING flag) can run between the steps
+ * of the merge. LWW makes this safe: a write of a client gets a clock newer than the peer RDB (the merge takes the HLC
+ * of the peer before the first key), so it wins over the peer value, and a read sees the old or the merged value of
+ * each key. The command waits for the end of the merge (MM_MERGE_ADMIT_HOLD, blockPostponeClient()) if the merge has
+ * work for one of its keys that the command can change or see in the middle (mmMergeKeyHold()), if it can use keys that
+ * are not in its arguments, and for each write outside the load of the keys. A write that the merge serves gets OOM
+ * above maxmemory: a merge does not evict keys. Links of peers, primaries and replicas keep the old rules. */
+int replicationMMMergeAdmit(client *c, int is_write_command, int is_denyoom_command) {
+    if (mm_merge_phase == MM_MERGE_PHASE_NONE || !server.active_replica || !server.multi_master || c->cmd == NULL)
+        return MM_MERGE_ADMIT_NONE;
+    if (c->flag.replica || c->flag.primary || mustObeyClient(c) || mmClientHeldInLoad(c) ||
+        replicationMMCommandPausesWithWrites(c))
+        return MM_MERGE_ADMIT_NONE;
+    int admit;
+    if (c->cmd->proc == execCommand && c->mstate) {
+        admit = MM_MERGE_ADMIT_SERVE;
+        for (int j = 0; j < c->mstate->count; j++) {
+            multiCmd *mc = &c->mstate->commands[j];
+            int a = mc->cmd->proc == selectCommand ? MM_MERGE_ADMIT_HOLD : mmMergeAdmitCommand(mc->cmd, mc->argv, mc->argc, c->db->id);
+            if (a == MM_MERGE_ADMIT_NONE) return MM_MERGE_ADMIT_NONE;
+            if (a == MM_MERGE_ADMIT_HOLD) admit = MM_MERGE_ADMIT_HOLD;
+        }
+    } else {
+        admit = mmMergeAdmitCommand(c->cmd, c->argv, c->argc, c->db->id);
+    }
+    if (admit == MM_MERGE_ADMIT_HOLD) {
+        server.mm_merge_held_cmds++;
+        mm_merge_held = 1;
+    } else if (admit == MM_MERGE_ADMIT_SERVE && is_write_command && is_denyoom_command && server.maxmemory &&
+               getMaxmemoryState(NULL, NULL, NULL, NULL) == C_ERR) {
+        admit = MM_MERGE_ADMIT_OOM;
+    }
+    return admit;
+}
+
+/* A command that replicationMMMergeAdmit() serves runs as out of a load: no LOADING, its writes go to the AOF, the
+ * replicas and the peers with a clock, it expires keys, it gets keyspace notifications as a client write (not as a
+ * change of the merge), and modules do not see the merge flags. */
+void replicationMMMergeServeBegin(void) {
+    serverAssert(!server.mm_merge_serving);
+    mm_merge_saved_loading = server.loading;
+    mm_merge_saved_merge_loading = server.mm_merge_loading;
+    server.loading = 0;
+    server.mm_merge_loading = 0;
+    server.mm_merge_serving = mm_merge_phase == MM_MERGE_PHASE_KEYS ? 1 : 2;
+    server.mm_merge_served_cmds++;
+}
+
+void replicationMMMergeServeEnd(void) {
+    server.loading = mm_merge_saved_loading;
+    server.mm_merge_loading = mm_merge_saved_merge_loading;
+    server.mm_merge_serving = 0;
+}
+
+/* Return 1 while a full sync with merge runs. The clients blocked on keys continue after it. */
+int replicationMMMergeActive(void) {
+    return server.active_replica && server.multi_master && server.mm_merging > 0;
+}
+
+/* A command that runs during a merge does not delete an expired key that the merge holds (mmMergeKeyHold()), and
+ * after the load (reads only) no expired key: the key is not seen. */
+int replicationMMMergeKeepsExpired(serverDb *db, robj *key) {
+    if (server.mm_merge_serving != 1) return 1;
+    return sdsEncodedObject(key) && mmMergeKeyHold(db->id, key) != 0;
+}
+
+/* Called before each sleep of the event loop: a merge that ended without its last step (a load that failed before
+ * startLoading()) does not keep its clients on hold. */
+void replicationMMMergeServeCron(void) {
+    if (mm_merge_phase != MM_MERGE_PHASE_NONE && !server.loading && server.mm_merging == 0) mmMergeServeRelease();
+}
+
+/* The first key of the peer RDB: the AUX fields are loaded. The node takes the HLC of the peer, so each client write
+ * from now on is newer than each key of the peer RDB, and builds the table of the peer logs of partial writes. The
+ * commands that waited in the steps before (each write) run again at the next events (mmMergeYieldIfDue()). */
+static void mmMergeKeysStart(rdbSaveInfo *rsi) {
+    if (mm_merge_phase != MM_MERGE_PHASE_AUX || rsi == NULL) return;
+    mm_merge_phase = MM_MERGE_PHASE_KEYS;
+    mm_merge_rsi = rsi;
+    if (rsi->mvcc_clock > server.mvcc_clock) server.mvcc_clock = rsi->mvcc_clock;
+    mvccBuildPeerOps(rsi);
+    if (mm_merge_held) {
+        mm_merge_held = 0;
+        mm_merge_rerun = 1;
+        unblockPostponedClients();
+    }
+}
+
+/* After the load: the peer logs of keys that the peer RDB does not have apply in the merge steps (mvccMergeOpsEnd()),
+ * so their keys are on hold to the end of the merge. */
+static void mmMergeHoldPeerOps(void) {
+    if (mvcc_peer_ops == NULL) return;
+    dictIterator *di = dictGetIterator(mvcc_peer_ops);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) mmMergeHoldAdd(dictGetKey(de), sdslen(dictGetKey(de)), MM_MERGE_HOLD_ALL);
+    dictReleaseIterator(di);
+}
+
+static int mvccMergeLoadedKeySteps(serverDb *db, sds key, robj **valp, long long *expire, rdbSaveInfo *rsi) {
     mmOpsMergeNotePeerKey(db->id, key, sdslen(key));
     if (!mvccMergePeerOps(db->id, key, valp, expire, rsi)) return 0;
     if (mvccMergeLoadedCollection(db, key, *valp, *expire, rsi)) return 0;
     return mvccMergeLoadedKey(db, key, *valp, expire, rsi);
+}
+
+/* Merge one key of a peer RDB into the local data with LWW.
+ * Return 1 if the caller must add the loaded key (the local key is removed first) with the TTL in *expire, or 0 if it must discard it.
+ * A hash, set or sorted set that the local node also has (or has element clocks for) is kept for an element merge after the load.
+ * The clients do not use the key while the steps of its merge process events, and do not write it to the end of the
+ * merge if the merge keeps work for it (mmMergeKeyHold()). */
+int replicationMVCCMergeLoadedKey(serverDb *db, sds key, robj **valp, long long *expire, rdbSaveInfo *rsi) {
+    mmMergeKeysStart(rsi);
+    mvcc_merge_peer_floor = rsi ? rsi->mm_ops_floor : 0;
+    if (server.cluster_enabled && !mmClusterOwnsSlot(keyHashSlot(key, (int)sdslen(key)))) return 0;
+    unsigned long conflicts = mvcc_merge_type_conflicts ? listLength(mvcc_merge_type_conflicts) : 0;
+    unsigned long pending = mvcc_merge_pending ? listLength(mvcc_merge_pending) : 0;
+    mm_merge_cur_db = db->id;
+    mm_merge_cur_key = key;
+    int add = mvccMergeLoadedKeySteps(db, key, valp, expire, rsi);
+    mm_merge_cur_key = NULL;
+    mm_merge_cur_db = -1;
+    robj keyobj;
+    initStaticStringObject(keyobj, key);
+    int hold = 0;
+    if (mmOpsMergeHasKey(db->id, key, sdslen(key)))
+        hold = MM_MERGE_HOLD_ALL;
+    else if ((mvcc_merge_type_conflicts ? listLength(mvcc_merge_type_conflicts) : 0) != conflicts ||
+             (mvcc_merge_pending ? listLength(mvcc_merge_pending) : 0) != pending)
+        hold = MM_MERGE_HOLD_WRITES;
+    if (hold) {
+        sds mk = mvccComposeKey(db->id, &keyobj);
+        mmMergeHoldAdd(mk, sdslen(mk), hold);
+        sdsfree(mk);
+    }
+    return add;
 }
 
 /* Apply the MVCC state of a peer RDB after a merge load. Never move a clock backward.
@@ -7030,14 +7293,19 @@ static int mm_merge_load;
 void replicationMMMergeLoadStarts(void) {
     if (mm_merge_load) return;
     mm_merge_load = 1;
+    mm_merge_phase = MM_MERGE_PHASE_AUX;
     server.mm_merging++;
     mmYieldRegionStart();
 }
 
-/* The load that replicationMMMergeLoadStarts() marked ends (stopLoading()). */
-void replicationMMMergeLoadEnds(void) {
+/* The load that replicationMMMergeLoadStarts() marked ends (stopLoading()). After a failed load no merge step follows. */
+void replicationMMMergeLoadEnds(int success) {
     if (!mm_merge_load) return;
     mm_merge_load = 0;
+    if (success)
+        mm_merge_phase = MM_MERGE_PHASE_AFTER;
+    else
+        mmMergeServeRelease();
     server.mm_merging--;
     mmYieldRegionEnd();
 }
@@ -7058,15 +7326,25 @@ static int mmMergeCanYield(void) {
     return mm_yield_depth > 0 && !ProcessingEventsWhileBlocked && !server.in_fork_child && !server.execution_nesting;
 }
 
-/* Process the events of the clients as during a load, if loading-process-events-interval-ms passed since the last
- * time. Clients get LOADING, INFO answers, the frames of peer links wait (replicationMMHoldsInput()). server.loading
- * is set only for the events. */
+#define MM_MERGE_EVENTS_MS 10
+
+/* Process the events of the clients as during a load, each MM_MERGE_EVENTS_MS (or loading-process-events-interval-ms
+ * if it is shorter): the clients get their replies during the merge (replicationMMMergeAdmit()), the frames of peer
+ * links wait (replicationMMHoldsInput()). server.loading is set only for the events. */
 static void mmMergeYieldIfDue(void) {
     monotime now = getMonotonicUs();
-    if (now - mm_merge_yield_last < (monotime)server.loading_process_events_interval_ms * 1000) return;
+    long long interval_ms = server.loading_process_events_interval_ms;
+    if (interval_ms > MM_MERGE_EVENTS_MS) interval_ms = MM_MERGE_EVENTS_MS;
+    if (now - mm_merge_yield_last < (monotime)interval_ms * 1000) return;
     int loading = server.loading;
     server.loading = 1;
     processEventsWhileBlocked();
+    if (mm_merge_rerun) {
+        mm_merge_rerun = 0;
+        ProcessingEventsWhileBlocked++;
+        processUnblockedClients();
+        ProcessingEventsWhileBlocked--;
+    }
     server.loading = loading;
     mm_merge_yield_last = getMonotonicUs();
 }
@@ -7104,6 +7382,9 @@ static void mvccFreeRdbClocks(rdbSaveInfo *rsi) {
  * for the AOF: a merge with changes rewrites the AOF. The time of the merge goes to mm_merge_last_ms. */
 void replicationMergeRdbMVCCState(rdbSaveInfo *rsi) {
     monotime start = getMonotonicUs();
+    mm_merge_phase = MM_MERGE_PHASE_AFTER;
+    mm_merge_rsi = rsi;
+    mmMergeHoldPeerOps();
     server.mm_merging++;
     mmYieldRegionStart();
     mvcc_aof_paused++;
@@ -7119,6 +7400,7 @@ void replicationMergeRdbMVCCState(rdbSaveInfo *rsi) {
     server.mm_merging--;
     server.mm_merge_last_ms = (long long)((getMonotonicUs() - start) / 1000);
     mmYieldRegionEnd();
+    mmMergeServeRelease();
     if (rsi) mvccFreeRdbClocks(rsi);
 }
 
@@ -23192,6 +23474,8 @@ static void replicationMMBeforeMerge(void) {
         serverAssert(server.primary == NULL);
         replicationDiscardCachedPrimary();
     }
+    mmMergeServeRelease();
+    mm_merge_phase = MM_MERGE_PHASE_PREP;
     mvccMergeDiscardPending();
     mmFuncMergeDiscard();
     mm_merge_changes = 0;
@@ -23199,6 +23483,7 @@ static void replicationMMBeforeMerge(void) {
     server.mm_merging++;
     mmYieldRegionStart();
     mmOpsMergeBegin();
+    mmOpsMergeForEachKey(mmMergeHoldAddOps);
     mmYieldRegionEnd();
     server.mm_merging--;
 }
@@ -23513,6 +23798,7 @@ static void replicationMMAofAfterMerge(void) {
  * keyspace notifications. With reply blocking its keys are stamped, and if it changed the data, the replies wait for an
  * AOF rewrite that puts it on disk, as after a merge. */
 static void replicationMMMergeFailed(void) {
+    mmMergeServeRelease();
     mvccMergeNotifyChangedKeys();
     if (!isPrimaryReplyBlockingEnabled()) return;
     if (server.execution_nesting == 0) postExecutionUnitOperations();

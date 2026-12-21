@@ -4012,7 +4012,7 @@ void stopLoading(int success) {
     server.async_loading = 0;
     blockingOperationEnds();
     rdbFileBeingLoaded = NULL;
-    replicationMMMergeLoadEnds();
+    replicationMMMergeLoadEnds(success);
     replicationMMQueueHeldLinks();
 
     /* Fire the loading modules end event. */

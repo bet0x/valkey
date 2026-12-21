@@ -2019,6 +2019,7 @@ void beforeSleep(struct aeEventLoop *eventLoop) {
     }
 
     replicationMMFlowCron();
+    replicationMMMergeServeCron();
 
     /* We should handle pending reads clients ASAP after event loop. */
     int io_responses = processIOThreadsResponses();
@@ -5273,7 +5274,19 @@ int processCommand(client *c) {
 
     /* Loading DB? Return an error if the command has not the
      * CMD_LOADING flag. */
-    if (server.loading && !server.async_loading && is_denyloading_command) {
+    int mm_merge_serve = 0;
+    if (server.loading && !server.async_loading && is_denyloading_command && server.active_replica && server.multi_master) {
+        int admit = replicationMMMergeAdmit(c, is_may_replicate_command, is_denyoom_command);
+        if (admit == MM_MERGE_ADMIT_HOLD) {
+            blockPostponeClient(c);
+            return C_OK;
+        } else if (admit == MM_MERGE_ADMIT_OOM) {
+            rejectCommand(c, shared.oomerr, 1);
+            return C_OK;
+        }
+        mm_merge_serve = admit == MM_MERGE_ADMIT_SERVE;
+    }
+    if (server.loading && !server.async_loading && is_denyloading_command && !mm_merge_serve) {
         rejectCommand(c, shared.loadingerr, 1);
         return C_OK;
     }
@@ -5359,9 +5372,12 @@ int processCommand(client *c) {
         int reply_blocking = server.bio_aof_offload_enabled;
         if (reply_blocking) beginCommandReplyBlocking(c);
         int flags = CMD_CALL_FULL;
+        if (mm_merge_serve) replicationMMMergeServeBegin();
         call(c, flags);
+        if (mm_merge_serve) replicationMMMergeServeEnd();
         if (reply_blocking) finalizeCommandReplyBlocking(c);
-        if (listLength(server.ready_keys) && !isInsideYieldingLongCommand()) handleClientsBlockedOnKeys();
+        if (listLength(server.ready_keys) && !isInsideYieldingLongCommand() && !replicationMMMergeActive())
+            handleClientsBlockedOnKeys();
     }
     return C_OK;
 }
@@ -7094,6 +7110,8 @@ static sds genMultiMasterInfoString(sds info) {
             "mm_merge_changes_last:%llu\r\n", server.mm_merge_changes_last,
             "mm_merge_last_ms:%lld\r\n", server.mm_merge_last_ms,
             "mm_merge_replid_changes:%llu\r\n", server.mm_merge_replid_changes,
+            "mm_merge_served_commands:%llu\r\n", server.mm_merge_served_cmds,
+            "mm_merge_held_commands:%llu\r\n", server.mm_merge_held_cmds,
             "mm_kept_replica_psyncs:%llu\r\n", server.mm_kept_replica_psyncs,
             "mvcc_rdb_clock_max_entries:%lld\r\n", server.mvcc_rdb_clock_max_entries,
             "mvcc_rdb_clock_entries_dropped_last_save:%llu\r\n", server.mvcc_rdb_clock_entries_dropped_last_save,

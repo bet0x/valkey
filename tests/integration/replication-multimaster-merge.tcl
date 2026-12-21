@@ -1374,3 +1374,110 @@ start_server {overrides {save {}}} {
     }
 }
 }
+
+start_server {tags {"repl external:skip"} overrides {save {}}} {
+start_server {overrides {save {}}} {
+    set A [srv -1 client]
+    set A_host [srv -1 host]
+    set A_port [srv -1 port]
+    set B [srv 0 client]
+    set B_host [srv 0 host]
+    set B_port [srv 0 port]
+    foreach n [list $A $B] {
+        $n config set active-replica yes
+        $n config set multi-master yes
+        $n config set replica-read-only no
+        $n config set repl-diskless-sync-delay 0
+    }
+
+    proc mm_serve_fill {level tag n} {
+        set c [valkey_deferring_client $level]
+        for {set i 0} {$i < $n} {incr i} {
+            $c set mms:s:$i $tag
+            $c hset mms:h:$i f $tag $tag $tag
+            $c zadd mms:z:$i 1 $tag
+            $c rpush mms:l:$i $tag
+            $c incr mms:c:$i
+        }
+        for {set i 0} {$i < $n * 5} {incr i} { $c read }
+        $c close
+    }
+
+    test {MM merge: a node serves its clients during a full sync with merge (no LOADING), and LWW keeps each client write} {
+        set n 3000
+        mm_serve_fill 0 b $n
+        after 5
+        mm_serve_fill -1 a $n
+        assert_equal [expr {5 * $n}] [$B dbsize]
+
+        $A replicaof add $B_host $B_port
+        wait_for_condition 100 100 {
+            [status $A master_link_status] eq {up}
+        } else {
+            fail "A did not connect to B"
+        }
+        $B config set key-load-delay 300
+        $B config set loading-process-events-interval-bytes 1024
+        set served [status $B mm_merge_served_commands]
+        $B replicaof add $A_host $A_port
+        wait_for_condition 500 10 {
+            [getInfoProperty [$B info multimaster] mm_merge_in_progress] == 1
+        } else {
+            fail "B did not start the merge"
+        }
+        set info [$B info multimaster]
+        assert_equal merging [getInfoProperty $info mm_status]
+        assert_equal 1 [getInfoProperty $info mm_ready]
+        set keys {}
+        for {set i 0} {$i < $n} {incr i 50} { lappend keys $i }
+        set clients {}
+        foreach type {s h z l c r} { dict set clients $type [valkey_deferring_client] }
+        foreach k $keys {
+            [dict get $clients s] set mms:s:$k c$k
+            [dict get $clients h] hset mms:h:$k cf c$k
+            [dict get $clients z] zadd mms:z:$k 3 c$k
+            [dict get $clients l] rpush mms:l:$k c$k
+            [dict get $clients c] incrby mms:c:$k 10
+            [dict get $clients r] get mms:s:$k
+            [dict get $clients r] hget mms:h:$k f
+        }
+        set errors {}
+        set in_merge 0
+        foreach type {r s h z l c} {
+            set c [dict get $clients $type]
+            set replies [expr {$type eq {r} ? 2 * [llength $keys] : [llength $keys]}]
+            for {set j 0} {$j < $replies} {incr j} {
+                if {[catch {$c read} e]} { lappend errors $e }
+            }
+            if {$type eq {r}} { set in_merge [getInfoProperty [$B info multimaster] mm_merge_in_progress] }
+            $c close
+        }
+        assert_equal {} $errors
+        assert_equal 1 $in_merge
+        assert_morethan [status $B mm_merge_served_commands] [expr {$served + [llength $keys]}]
+        wait_for_condition 600 100 {
+            [status $B master_link_status] eq {up} && [getInfoProperty [$B info multimaster] mm_merge_in_progress] == 0
+        } else {
+            fail "the merge did not end"
+        }
+        $B config set key-load-delay 0
+        $B config set loading-process-events-interval-bytes 2097152
+        wait_for_condition 100 100 {
+            [$A debug digest] eq [$B debug digest] && [status $A mm_digest] eq [status $B mm_digest]
+        } else {
+            fail "the nodes differ after the merge"
+        }
+        foreach r [list $A $B] {
+            foreach k $keys {
+                assert_equal c$k [$r get mms:s:$k]
+                assert_equal c$k [$r hget mms:h:$k cf]
+                assert_equal a [$r hget mms:h:$k f]
+                assert_equal 3 [$r zscore mms:z:$k c$k]
+                assert_equal c$k [$r lindex mms:l:$k -1]
+                assert_equal 12 [$r get mms:c:$k]
+            }
+            assert_equal a [$r get mms:s:1]
+        }
+    }
+}
+}
