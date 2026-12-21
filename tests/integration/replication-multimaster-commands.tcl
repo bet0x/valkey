@@ -809,14 +809,14 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         set ready [mm_log_ms [lindex [split [exec grep "Ready to accept connections" $log] "\n"] 0]]
         assert_range [expr {$ready - $init}] 0 1500
         set dir [lindex [r config get dir] 1]
-        assert_equal [status r mm_origin_id] [string trim [exec cat $dir/mm-node.local]]
+        assert_equal [status r mm_origin_id] [lindex [split [exec cat $dir/mm-node.local] "\n"] 0]
         set new $dir/moved
         file mkdir $new
         set t0 [clock milliseconds]
         assert_equal OK [r config set dir $new]
         assert_equal PONG [r ping]
         assert_range [expr {[clock milliseconds] - $t0}] 0 1500
-        assert_equal [status r mm_origin_id] [string trim [exec cat $new/mm-node.local]]
+        assert_equal [status r mm_origin_id] [lindex [split [exec cat $new/mm-node.local] "\n"] 0]
         r config set mm-node-fsync-delay 0
         r config set dir $dir
     }
@@ -876,13 +876,13 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         set dir1 [lindex [R 1 config get dir] 1]
 
         test {MM node keeps its origin ID in mm-node.local, also after a new origin ID} {
-            assert_equal [status r mm_origin_id] [string trim [exec cat $dir0/mm-node.local]]
+            assert_equal [status r mm_origin_id] [lindex [split [exec cat $dir0/mm-node.local] "\n"] 0]
             set id [status r mm_origin_id]
             set c [valkey_client]
             catch {$c replconf uuid $id}
             $c close
             assert_not_equal $id [status r mm_origin_id]
-            assert_equal [status r mm_origin_id] [string trim [exec cat $dir0/mm-node.local]]
+            assert_equal [status r mm_origin_id] [lindex [split [exec cat $dir0/mm-node.local] "\n"] 0]
         }
 
         test {MM node does not start in the dir of another multi-master node} {
@@ -899,11 +899,11 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
             assert_error "*used by another multi-master node*" {R 0 config set dir $dir1}
             assert_equal $dir0 [lindex [R 0 config get dir] 1]
             assert_equal 0 [count_log_message 0 "Failed restoring"]
-            assert_equal [status r mm_origin_id] [string trim [exec cat $dir0/mm-node.local]]
+            assert_equal [status r mm_origin_id] [lindex [split [exec cat $dir0/mm-node.local] "\n"] 0]
             set new $dir0/moved
             file mkdir $new
             assert_equal OK [R 0 config set dir $new]
-            assert_equal [status r mm_origin_id] [string trim [exec cat $new/mm-node.local]]
+            assert_equal [status r mm_origin_id] [lindex [split [exec cat $new/mm-node.local] "\n"] 0]
             assert_equal OK [R 1 config set dir $dir0]
             assert_equal OK [R 1 config set dir $dir1]
             assert_equal OK [R 0 config set dir $dir0]

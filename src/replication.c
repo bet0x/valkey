@@ -140,6 +140,7 @@ int RDBGeneratedByReplication = 0;
 
 static int mm_node_fd = -1;
 static char mm_node_origin[CONFIG_RUN_ID_SIZE + 1];
+static uint64_t mm_node_gen; /* The gen line of mm-node.local (replicationMMNodeSave()), 0: none. */
 static char mm_retired_origin[CONFIG_RUN_ID_SIZE + 1];
 static uint64_t mm_retired_clock = 0;
 static char mm_rdb_origin[CONFIG_RUN_ID_SIZE + 1];
@@ -149,8 +150,11 @@ static int mm_cover_unsynced = 0;
 #define MM_DATA_CLOCK_MS 10         /* Shortest time between two REPLCONF mm-data-clock on a link. */
 #define MM_DATA_CLOCK_UNSENT_MAX 64 /* More own frames that wait to go on a link: no REPLCONF mm-data-clock. */
 
-/* Data cover (spec 007 D15). lost_start: the data is not from the last save before a shutdown, so the last process
- * can have applied and ACKed frames of other origins that the data lacks: a forward link moves the data cover only with
+/* Data cover (spec 007 D15). tags: the process tag of each other origin (mmDataTagTake()); own_gen and own_floor: the
+ * tag of the process of this node (node_gen from mm-node.local, rdb_own_gen from the loaded RDB); tags_changed: the
+ * peers do not have the tags yet (mmDataTagsFlush()). lost_start: a start as for floor_unknown (an earlier process of
+ * this origin ID can exist, and the data is not from its last save before a shutdown), so the last process can have
+ * applied and ACKed frames of other origins that the data lacks: a forward link moves the data cover only with
  * a data-from clock that its origin made for this process (REPLCONF mm-data-from ... mm-data-fresh, mmDataCoverFrom()).
  * floor_unknown: a start that can have lost own frames (data of this origin ID without the
  * mark of a clean shutdown, or no data while mm-node.local has this origin ID); until the restart repair merged from
@@ -182,6 +186,14 @@ static struct {
     unsigned long long aof_loaded;
     int lost_start;
     unsigned long long fresh_asks;
+    dict *tags;
+    uint64_t own_gen;
+    uint64_t own_floor;
+    uint64_t node_gen;
+    uint64_t rdb_own_gen;
+    int tags_changed;
+    unsigned long long clamps;
+    unsigned long long tag_caps;
 } mm_dcover;
 
 /* Return 1 if the RDB has the multi-master state of another node: its origin ID is not the one of mm-node.local (a copy
@@ -628,6 +640,16 @@ static void mmDataRelayBoot(valkeyUpstreamRuntime *runtime, const char *buf, siz
 static long long mmFlowNow(void);
 static int mmLinkIdIsValid(const char *id, size_t len);
 static void mmCoverEnsureToken(void);
+
+void dictEntryDestructorSdsKeyHeapValue(void *entry);
+
+/* Process tags by origin ID (mmDataTag), with the case of the ID ignored. */
+static dictType mmDataTagDictType = {
+    .entryGetKey = dictEntryGetKey,
+    .hashFunction = dictSdsCaseHash,
+    .keyCompare = dictSdsKeyCaseCompare,
+    .entryDestructor = dictEntryDestructorSdsKeyHeapValue,
+};
 
 static dictType mmCoverRunDictType = {
     .entryGetKey = dictEntryGetKey,
@@ -1103,6 +1125,28 @@ static void upstreamRuntimeAnnounceDataFrom(valkeyUpstreamRuntime *runtime) {
     runtime->own_data_from_announce = 0;
 }
 
+static sds mmDataTagsCat(sds s);
+
+/* Tell the upstream the process tag of each origin that this node knows, the own tag included (REPLCONF mm-data-tags
+ * <origin>:<gen>:<boot>:<floor>,...), on each new link and after a tag changed, before the next frame, heartbeat or
+ * claim: the upstream takes them (mmDataTagTake()) before the frames of a new process of an origin, and the data
+ * claims of this node on the link count with them (mmDataRelayReceive()). Not to an upstream of an older version. */
+static void upstreamRuntimeAnnounceDataTags(valkeyUpstreamRuntime *runtime) {
+    if (!runtime->mm_data_tags_announce || runtime->mm_data_tags_unsupported || !server.active_replica || !server.multi_master ||
+        mmClusterProto() || runtime->link_client == NULL)
+        return;
+    sds list = mmDataTagsCat(sdsempty());
+    runtime->mm_data_tags_announce = 0;
+    if (sdslen(list) == 0) {
+        sdsfree(list);
+        return;
+    }
+    const char *argv[] = {"REPLCONF", "mm-data-tags", list + 1};
+    size_t lens[] = {8, 12, sdslen(list) - 1};
+    queueUpstreamForwardCommand(runtime->link_client, 3, argv, lens);
+    sdsfree(list);
+}
+
 /* +MMDATAFRESH <boot> on the link of runtime: the upstream runs a process (boot) that did not start from its last save
  * before a shutdown, so it can lack own frames that it ACKed before. The data-from clock of the link goes to the frame
  * clock: each own frame with a higher clock is on the link. The next REPLCONF mm-data-from names that process
@@ -1167,6 +1211,7 @@ static void upstreamRuntimeSendDataClocks(long long now) {
  * progress of this node over own frames below it that it did not process (mmOriginProgressFrom()). Not in cluster mode,
  * and not to an upstream that replied with an error (an older version). */
 static void upstreamRuntimeAnnounceFrom(valkeyUpstreamRuntime *runtime) {
+    upstreamRuntimeAnnounceDataTags(runtime);
     upstreamRuntimeAnnounceDataFrom(runtime);
     if (!server.active_replica || !server.multi_master || mmClusterProto() || runtime->link_client == NULL ||
         runtime->mm_from_unsupported)
@@ -1232,6 +1277,7 @@ static void upstreamRuntimeSendReplayFrameRawNow(valkeyUpstreamRuntime *runtime,
 
     preExecutionOffsetPosition pos = {0};
     mmForwardLinkHoldBegin(runtime->link_client, &pos);
+    upstreamRuntimeAnnounceDataTags(runtime);
     runtime->link_client->flag.primary_force_reply = 1;
     addReplyProto(runtime->link_client, frame, sdslen(frame));
     runtime->link_client->flag.primary_force_reply = 0;
@@ -1611,6 +1657,8 @@ static valkeyUpstreamRuntime *ensureUpstreamRuntimeEntry(const char *host, int p
     runtime->own_from_sent = 0;
     runtime->mm_data_from_unsupported = 0;
     runtime->own_data_from_announce = 1;
+    runtime->mm_data_tags_unsupported = 0;
+    runtime->mm_data_tags_announce = 1;
     runtime->own_data_told = 0;
     runtime->mm_waiting_unsupported = 0;
     runtime->mm_waiting_sent = ULLONG_MAX;
@@ -1748,6 +1796,13 @@ static void queueUpstreamForwardHandshake(client *c, int ask_origin) {
         const char *boot_argv[] = {"REPLCONF", "mm-boot", boot};
         size_t boot_lens[] = {8, 7, strlen(boot)};
         queueUpstreamForwardCommand(c, 3, boot_argv, boot_lens);
+    }
+    if (!mmClusterProto() && server.active_replica && server.multi_master) {
+        char tag[64];
+        snprintf(tag, sizeof(tag), "%llu:%llu", (unsigned long long)mm_dcover.own_gen, (unsigned long long)mm_dcover.own_floor);
+        const char *tag_argv[] = {"REPLCONF", "mm-data-tag", tag};
+        size_t tag_lens[] = {8, 11, strlen(tag)};
+        queueUpstreamForwardCommand(c, 3, tag_argv, tag_lens);
     }
     if (mmClusterProto() || ask_origin) {
         const char *origin_argv[] = {"REPLCONF", "mm-origin", "?"};
@@ -2103,6 +2158,11 @@ static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
                                   runtime->host ? runtime->host : "?", runtime->port);
                     runtime->mm_cover_unsupported = 1;
                     upstreamRuntimeEndCoverRuns(runtime);
+                } else if (strstr(line, "mm-data-tag")) {
+                    if (!runtime->mm_data_tags_unsupported)
+                        serverLog(LL_NOTICE, "Upstream %s:%d does not support REPLCONF mm-data-tags. It does not know when an origin runs a new process with lower clocks.",
+                                  runtime->host ? runtime->host : "?", runtime->port);
+                    runtime->mm_data_tags_unsupported = 1;
                 } else if (strstr(line, "mm-data-")) {
                     if (!runtime->mm_data_from_unsupported)
                         serverLog(LL_NOTICE, "Upstream %s:%d does not support REPLCONF mm-data-from. Its data cover of this node moves only with merges and with the stream of its primary.",
@@ -2265,6 +2325,8 @@ static void connectConfiguredUpstreamForwardLink(connection *conn) {
     runtime->own_from_sent = 0;
     runtime->mm_data_from_unsupported = 0;
     runtime->own_data_from_announce = 1;
+    runtime->mm_data_tags_unsupported = 0;
+    runtime->mm_data_tags_announce = 1;
     runtime->own_data_told = 0;
     runtime->mm_waiting_unsupported = 0;
     runtime->mm_waiting_sent = ULLONG_MAX;
@@ -3139,13 +3201,19 @@ int replicationMMNodeLock(void) {
         close(fd);
         return C_ERR;
     }
-    char buf[CONFIG_RUN_ID_SIZE + 1];
-    ssize_t n = pread(fd, buf, CONFIG_RUN_ID_SIZE, 0);
+    char buf[128];
+    ssize_t n = pread(fd, buf, sizeof(buf) - 1, 0);
     mm_node_origin[0] = '\0';
-    if (n == CONFIG_RUN_ID_SIZE) {
-        buf[CONFIG_RUN_ID_SIZE] = '\0';
-        sds id = sdsnew(buf);
-        if (isValidReplicationUUID(id)) memcpy(mm_node_origin, buf, sizeof(mm_node_origin));
+    mm_node_gen = 0;
+    if (n >= CONFIG_RUN_ID_SIZE) {
+        buf[n] = '\0';
+        sds id = sdsnewlen(buf, CONFIG_RUN_ID_SIZE);
+        if (isValidReplicationUUID(id)) {
+            memcpy(mm_node_origin, buf, CONFIG_RUN_ID_SIZE);
+            mm_node_origin[CONFIG_RUN_ID_SIZE] = '\0';
+            unsigned long long gen;
+            if (sscanf(buf + CONFIG_RUN_ID_SIZE, "\ngen %llu\n", &gen) == 1) mm_node_gen = gen;
+        }
         sdsfree(id);
     }
     mm_node_fd = fd;
@@ -3158,6 +3226,7 @@ void replicationMMNodeUnlock(void) {
     close(mm_node_fd);
     mm_node_fd = -1;
     mm_node_origin[0] = '\0';
+    mm_node_gen = 0;
 }
 
 /* The dir changed (CONFIG SET dir): lock mm-node.local of the new dir, and keep its origin ID up to date. The same
@@ -3171,10 +3240,12 @@ int replicationMMNodeMove(void) {
     int old_fd = mm_node_fd;
     char old_origin[sizeof(mm_node_origin)];
     memcpy(old_origin, mm_node_origin, sizeof(old_origin));
+    uint64_t old_gen = mm_node_gen;
     mm_node_fd = -1;
     if (replicationMMNodeLock() == C_ERR) {
         mm_node_fd = old_fd;
         memcpy(mm_node_origin, old_origin, sizeof(mm_node_origin));
+        mm_node_gen = old_gen;
         return C_ERR;
     }
     close(old_fd);
@@ -3203,14 +3274,20 @@ static void replicationMMNodeSyncJob(void *args[]) {
     close(fd);
 }
 
-/* Write the origin ID of this node to mm-node.local when it changed. The flush to the disk occurs in a background
- * thread (replicationMMNodeSyncJob()); if the file can not be opened again, it occurs here. */
+/* Write the origin ID of this node to mm-node.local when it changed, and the count of its processes (a second line
+ * "gen <n>", the gen of the process tag, spec 007 D15 rule 13) when it is known and changed. An older version reads
+ * only the first line. The flush to the disk occurs in a background thread (replicationMMNodeSyncJob()); if the file
+ * can not be opened again, it occurs here. */
 void replicationMMNodeSave(void) {
-    if (mm_node_fd == -1 || server.mm_origin_id[0] == '\0' || !strcmp(mm_node_origin, server.mm_origin_id)) return;
-    char buf[CONFIG_RUN_ID_SIZE + 1];
+    if (mm_node_fd == -1 || server.mm_origin_id[0] == '\0' ||
+        (!strcmp(mm_node_origin, server.mm_origin_id) && mm_node_gen == mm_dcover.own_gen))
+        return;
+    char buf[CONFIG_RUN_ID_SIZE + 64];
     memcpy(buf, server.mm_origin_id, CONFIG_RUN_ID_SIZE);
     buf[CONFIG_RUN_ID_SIZE] = '\n';
-    if (ftruncate(mm_node_fd, 0) == -1 || pwrite(mm_node_fd, buf, sizeof(buf), 0) != (ssize_t)sizeof(buf)) {
+    size_t len = CONFIG_RUN_ID_SIZE + 1;
+    if (mm_dcover.own_gen) len += snprintf(buf + len, sizeof(buf) - len, "gen %llu\n", (unsigned long long)mm_dcover.own_gen);
+    if (ftruncate(mm_node_fd, 0) == -1 || pwrite(mm_node_fd, buf, len, 0) != (ssize_t)len) {
         serverLog(LL_WARNING, "Unable to write the origin ID to %s: %s", MM_NODE_FILENAME, strerror(errno));
         return;
     }
@@ -3222,6 +3299,7 @@ void replicationMMNodeSave(void) {
         return;
     }
     memcpy(mm_node_origin, server.mm_origin_id, sizeof(mm_node_origin));
+    mm_node_gen = mm_dcover.own_gen;
 }
 
 /* Use the origin ID of the multi-master-origin-id config, else the origin ID of the RDB loaded at startup. Call it before
@@ -3274,6 +3352,7 @@ static void mmOriginRetireOld(void) {
 }
 
 static void mmDataFromStartup(void);
+static void mmDataTagStartup(void);
 static const char *mmDataEpoch(void);
 
 /* Set the origin ID and the first replay id of this process, after the data is loaded.
@@ -3289,6 +3368,7 @@ void replicationInitOrigin(void) {
     mm_retired_origin[0] = '\0';
     mm_retired_clock = 0;
     mmDataFromStartup();
+    mmDataTagStartup();
     if (server.active_replica && server.multi_master) mmOriginRetireOld();
     if (server.active_replica && server.multi_master) mmDataEpoch();
     replicationMMNodeSave();
@@ -3700,6 +3780,20 @@ static mmOriginProgress *mmOriginProgressOfLink(client *c) {
     return p;
 }
 
+/* Process tag of an origin (spec 007 D15 rule 13): gen counts the processes of the origin (the origin keeps it in
+ * mm-node.local and in its RDB and adds 1 at each start), boot is the first replay id of the process, floor its clock
+ * at the start: each write of that process has a higher clock. A data cover holds for the processes of the origin up to
+ * the tag that this node has for it (mm_dcover.tags). A new process can have clocks below the data cover (its clock went
+ * back, or the old process ran ahead of the wall clock and its last data is lost), so a newer tag lowers the data cover
+ * to its floor (the next gen) or to 0 (a gap of gens), and a data cover of a peer counts only with the same tag. */
+typedef struct mmDataTag {
+    uint64_t gen;
+    unsigned long long boot;
+    uint64_t floor;
+} mmDataTag;
+static const mmDataTag *mmDataTagOf(const char *origin);
+static void mmDataTagLinkEnsure(client *c);
+
 /* The forward link c of an origin told that each write of the origin up to clock is in the data of this node or was
  * lost on the link: a clock heartbeat (the origin sends it only when each of its frames is on the link, and its clock
  * is newer than each frame that it made before) or REPLCONF mm-data-clock (upstreamRuntimeSendDataClocks()). If the
@@ -3709,11 +3803,15 @@ static mmOriginProgress *mmOriginProgressOfLink(client *c) {
  * (mm_dcover.floor_unknown): after a crash this node can lack frames that the origin saw acknowledged. After the
  * repair the same holds for an origin that is not an upstream (the repair does not merge from it): the data-from clock
  * counts only if the origin made it for this process (mm_dcover.lost_start, mmDataCoverFrom()). */
+
 static void mmDataCoverRaise(client *c, mmOriginProgress *p, uint64_t clock) {
     if (mmClusterProto() || mm_dcover.floor_unknown || !c->repl_data->mm_data_from_set || p->dcover < c->repl_data->mm_data_from ||
         clock <= p->dcover)
         return;
     if (mm_dcover.lost_start && !c->repl_data->mm_data_from_fresh) return;
+    mmDataTagLinkEnsure(c);
+    const mmDataTag *tag = mmDataTagOf(c->repl_data->replica_uuid);
+    if (tag && tag->boot != c->repl_data->mm_boot) return;
     p->dcover = clock;
     mm_dcover.link_raises++;
 }
@@ -3724,6 +3822,7 @@ static void mmDataCoverRaise(client *c, mmOriginProgress *p, uint64_t clock) {
  * (-MMMOVED). Only the heartbeat moves it (mmClusterHeartbeatClock() at the origin). */
 static void mmOriginProgressDirect(client *c, unsigned long long replay_id, uint64_t clock) {
     sds origin = c->repl_data->replica_uuid;
+    mmDataTagLinkEnsure(c);
     mmOriginProgress *p = mmOriginProgressOfLink(c);
     p->direct = 1;
     p->updated = server.unixtime;
@@ -3754,6 +3853,289 @@ static void mmDataCoverDrop(sds origin, mmOriginProgress *p) {
     if (p->dcover) serverLog(LL_NOTICE, "Origin %s restarted without its last data: its data cover %llu on this node goes to 0.", origin, (unsigned long long)p->dcover);
     p->dcover = 0;
     mmForgottenDataCoverDrop(origin);
+}
+
+
+static void mmForgottenDataCoverClamp(const char *origin, uint64_t clock);
+static void mmCoverSendStreamClaim(void);
+
+/* The tag of origin on this node, the own tag for the own origin. NULL if none. */
+static const mmDataTag *mmDataTagOf(const char *origin) {
+    static mmDataTag own;
+    if (origin == NULL || strlen(origin) < CONFIG_RUN_ID_SIZE) return NULL;
+    if (!strncasecmp(origin, server.mm_origin_id, CONFIG_RUN_ID_SIZE)) {
+        own.gen = mm_dcover.own_gen;
+        own.boot = server.rreplay_boot_seq;
+        own.floor = mm_dcover.own_floor;
+        return own.boot ? &own : NULL;
+    }
+    if (mm_dcover.tags == NULL) return NULL;
+    sds key = sdsnewlen(origin, CONFIG_RUN_ID_SIZE);
+    dictEntry *de = dictFind(mm_dcover.tags, key);
+    sdsfree(key);
+    return de ? dictGetVal(de) : NULL;
+}
+
+/* Return 1 if tag a is of a later process than tag b. */
+static int mmDataTagNewer(const mmDataTag *a, const mmDataTag *b) {
+    return a->gen > b->gen || (a->gen == b->gen && a->boot > b->boot);
+}
+
+/* Parse "<origin>:<gen>:<boot>:<floor>" into origin (CONFIG_RUN_ID_SIZE + 1 bytes) and t. Return 0 if not valid. */
+static int mmDataTagParse(const char *e, char *origin, mmDataTag *t) {
+    if (strlen(e) < CONFIG_RUN_ID_SIZE + 6 || e[CONFIG_RUN_ID_SIZE] != ':' || !mmLinkIdIsValid(e, CONFIG_RUN_ID_SIZE)) return 0;
+    const char *p = e + CONFIG_RUN_ID_SIZE + 1;
+    unsigned long long v[3];
+    for (int k = 0; k < 3; k++) {
+        char *end;
+        errno = 0;
+        if (!isdigit((unsigned char)*p)) return 0;
+        v[k] = strtoull(p, &end, 10);
+        if (errno != 0 || *end != (k == 2 ? '\0' : ':')) return 0;
+        p = end + 1;
+    }
+    if (v[1] == 0) return 0;
+    memcpy(origin, e, CONFIG_RUN_ID_SIZE);
+    origin[CONFIG_RUN_ID_SIZE] = '\0';
+    t->gen = v[0];
+    t->boot = v[1];
+    t->floor = v[2];
+    return 1;
+}
+
+/* Append ",<origin>:<gen>:<boot>:<floor>" for each tag of this node, the own tag included. */
+static sds mmDataTagsCat(sds s) {
+    const mmDataTag *own = mmDataTagOf(server.mm_origin_id);
+    if (own)
+        s = sdscatprintf(s, ",%.*s:%llu:%llu:%llu", CONFIG_RUN_ID_SIZE, server.mm_origin_id, (unsigned long long)own->gen,
+                         own->boot, (unsigned long long)own->floor);
+    if (mm_dcover.tags == NULL) return s;
+    dictIterator *di = dictGetIterator(mm_dcover.tags);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        mmDataTag *t = dictGetVal(de);
+        s = sdscatprintf(s, ",%s:%llu:%llu:%llu", (char *)dictGetKey(de), (unsigned long long)t->gen, t->boot, (unsigned long long)t->floor);
+    }
+    dictReleaseIterator(di);
+    return s;
+}
+
+/* Lower the data cover of origin (progress and forgotten entry) to clock: a process of the origin can have writes above
+ * it that this node lacks. */
+static void mmDataCoverClamp(const char *origin, uint64_t clock) {
+    sds key = sdsnewlen(origin, CONFIG_RUN_ID_SIZE);
+    mmOriginProgress *p = server.mm_origin_progress ? mmOriginProgressLookup(key, 0) : NULL;
+    if (p && p->dcover > clock) {
+        serverLog(LL_NOTICE, "Origin %s runs a new process whose clocks start at %llu: its data cover %llu on this node goes to %llu.",
+                  key, (unsigned long long)clock, (unsigned long long)p->dcover, (unsigned long long)clock);
+        p->dcover = clock;
+        mm_dcover.clamps++;
+    }
+    mmForgottenDataCoverClamp(key, clock);
+    sdsfree(key);
+}
+
+/* Take the tag t of origin (from its forward link if direct, else from a peer). A newer tag than the tag of this node
+ * becomes the tag of the origin: the data cover goes to the floor of t if t is the next process, else to 0. On the
+ * forward link of the origin a tag that is not newer is the live process that lost its gen (a start without
+ * mm-node.local and without the RDB): it becomes the next gen with floor 0 (other processes can be between, so the
+ * peers that take it also go to 0), and the data cover goes to 0. A tag of this node with a higher gen for the own
+ * process raises the own gen. Return 1 if the data covers that come with t count now (the tag of this node is the tag
+ * of the same process). */
+static int mmDataTagTake(const char *origin, const mmDataTag *t, int direct) {
+    if (mmClusterProto() || t->boot == 0 || origin == NULL || strlen(origin) != CONFIG_RUN_ID_SIZE) return 0;
+    if (!strcasecmp(origin, server.mm_origin_id)) {
+        if (t->boot != server.rreplay_boot_seq) return 0;
+        if (t->gen > mm_dcover.own_gen) {
+            serverLog(LL_NOTICE, "The peers count this process of the node as process %llu (this node had %llu): it keeps that count.",
+                      (unsigned long long)t->gen, (unsigned long long)mm_dcover.own_gen);
+            mm_dcover.own_gen = t->gen;
+            mm_dcover.tags_changed = 1;
+            replicationMMNodeSave();
+        }
+        return 1;
+    }
+    if (mm_dcover.tags == NULL) mm_dcover.tags = dictCreate(&mmDataTagDictType);
+    sds key = sdsnew(origin);
+    dictEntry *de = dictFind(mm_dcover.tags, key);
+    mmDataTag *cur = de ? dictGetVal(de) : NULL;
+    int ok = 1;
+    if (cur == NULL) {
+        mmDataCoverClamp(origin, 0);
+        cur = zmalloc(sizeof(*cur));
+        *cur = *t;
+        dictAdd(mm_dcover.tags, sdsdup(key), cur);
+        mm_dcover.tags_changed = 1;
+    } else if (cur->boot == t->boot) {
+        if (t->gen > cur->gen) {
+            cur->gen = t->gen;
+            mm_dcover.tags_changed = 1;
+        }
+    } else if (mmDataTagNewer(t, cur)) {
+        mmDataCoverClamp(origin, t->gen == cur->gen + 1 ? t->floor : 0);
+        *cur = *t;
+        mm_dcover.tags_changed = 1;
+    } else if (direct) {
+        mmDataCoverClamp(origin, 0);
+        cur->gen = cur->gen + 1;
+        cur->boot = t->boot;
+        cur->floor = 0;
+        mm_dcover.tags_changed = 1;
+    } else {
+        ok = 0;
+    }
+    sdsfree(key);
+    return ok;
+}
+
+/* Return 1 if a data cover of origin that a peer made with its tag peer (NULL: none) counts on this node. */
+static int mmDataTagMatch(const char *origin, const mmDataTag *peer) {
+    const mmDataTag *mine = mmDataTagOf(origin);
+    if (mine == NULL) return peer == NULL;
+    return peer != NULL && peer->boot == mine->boot;
+}
+
+/* The part of the data cover cover of origin that a peer with the tag peer (NULL: none) has for the data of this node
+ * (the filtered RDB, a primary switch): all of it with the same or a later tag; with an earlier tag only up to the
+ * floor of the tag of this node if that is the next process, else nothing. */
+static uint64_t mmDataTagCap(const char *origin, uint64_t cover, const mmDataTag *peer) {
+    const mmDataTag *mine = mmDataTagOf(origin);
+    if (mine == NULL) return cover;
+    if (peer == NULL) return 0;
+    if (peer->boot == mine->boot || mmDataTagNewer(peer, mine)) return cover;
+    if (peer->gen + 1 == mine->gen) return cover < mine->floor ? cover : mine->floor;
+    return 0;
+}
+
+/* Find the tag of origin in the tags of a peer, entries[from..count) ("<origin>:<gen>:<boot>:<floor>"). */
+static int mmDataTagFind(sds *entries, int from, int count, const char *origin, mmDataTag *t) {
+    char o[CONFIG_RUN_ID_SIZE + 1];
+    for (int i = from; i < count; i++) {
+        if (strncasecmp(entries[i], origin, CONFIG_RUN_ID_SIZE)) continue;
+        if (mmDataTagParse(entries[i], o, t)) return 1;
+    }
+    return 0;
+}
+
+/* The index of the entry "+T" in entries (the tags follow it), count if none. */
+static int mmDataTagsIndex(sds *entries, int count) {
+    for (int i = 0; i < count; i++)
+        if (!strcmp(entries[i], "+T")) return i;
+    return count;
+}
+
+/* Take the tags entries[from..count) of a peer (mmDataTagTake()). */
+static void mmDataTagsTake(sds *entries, int from, int count) {
+    char origin[CONFIG_RUN_ID_SIZE + 1];
+    mmDataTag t;
+    for (int i = from; i < count; i++)
+        if (mmDataTagParse(entries[i], origin, &t)) mmDataTagTake(origin, &t, 0);
+}
+
+static void upstreamRuntimeAnnounceDataTags(valkeyUpstreamRuntime *runtime);
+
+/* The process tags of an RDB of a peer (the entries after "+T" in its mm-data-cover AUX value). With origin NULL take
+ * them (mmDataTagTake()) and return 1. Else return 1 if a data cover of origin in that RDB counts on this node
+ * (mmDataTagMatch()). */
+static int mmRdbDataTags(const rdbSaveInfo *rsi, const char *origin) {
+    sds value = rsi ? rsi->mm_data_cover_aux : NULL;
+    const char *bar = value ? strrchr(value, '|') : NULL;
+    sds *entries = NULL;
+    int count = 0;
+    if (bar) entries = sdssplitlen(bar + 1, strlen(bar + 1), ",", 1, &count);
+    int tpos = entries ? mmDataTagsIndex(entries, count) : 0;
+    int ret = 1;
+    if (origin == NULL) {
+        if (entries && tpos < count) mmDataTagsTake(entries, tpos + 1, count);
+    } else {
+        mmDataTag t;
+        int has = entries && mmDataTagFind(entries, tpos + 1, count, origin, &t);
+        ret = mmDataTagMatch(origin, has ? &t : NULL);
+    }
+    if (entries) sdsfreesplitres(entries, count);
+    return ret;
+}
+
+/* The tags changed: tell them on each forward link and in the stream of this node before the next frame
+ * (REPLCONF mm-data-tags, the stream claim), so that each node that gets the frames of a new process of an origin
+ * knows the process before it can send them in a filtered RDB. */
+static void mmDataTagsFlush(void) {
+    if (!mm_dcover.tags_changed) return;
+    mm_dcover.tags_changed = 0;
+    if (server.upstream_runtime) {
+        listIter li;
+        listNode *ln;
+        listRewind(server.upstream_runtime, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            valkeyUpstreamRuntime *runtime = listNodeValue(ln);
+            runtime->mm_data_tags_announce = 1;
+            upstreamRuntimeAnnounceDataTags(runtime);
+        }
+    }
+    mmCoverSendStreamClaim();
+}
+
+/* The forward link c of an origin sends frames or clocks of the process that REPLCONF mm-boot told, but no REPLCONF
+ * mm-data-tag (an older version): take the tag of that process with gen 0 and floor 0, once per link, so that a
+ * process with another boot lowers the data cover of the origin (mmDataTagTake()). */
+static void mmDataTagLinkEnsure(client *c) {
+    if (c->repl_data->mm_data_tag_seen || c->repl_data->mm_boot == 0 || c->repl_data->replica_uuid == NULL ||
+        !server.active_replica || !server.multi_master || mmClusterProto())
+        return;
+    c->repl_data->mm_data_tag_seen = 1;
+    mmDataTag t = {0, c->repl_data->mm_boot, 0};
+    mmDataTagTake(c->repl_data->replica_uuid, &t, 1);
+    mmDataTagsFlush();
+}
+
+/* REPLCONF mm-data-tag <gen>:<floor> on the forward link c of an origin, after REPLCONF mm-boot: the tag of the process
+ * of the origin (mmDataTagTake() with the authority of the live process). */
+static int mmDataTagLink(client *c, const char *value) {
+    char *end;
+    errno = 0;
+    mmDataTag t;
+    if (!isdigit((unsigned char)value[0])) return C_ERR;
+    t.gen = strtoull(value, &end, 10);
+    if (*end != ':' || !isdigit((unsigned char)end[1])) return C_ERR;
+    t.floor = strtoull(end + 1, &end, 10);
+    if (*end != '\0' || errno != 0) return C_ERR;
+    t.boot = c->repl_data->mm_boot;
+    c->repl_data->mm_data_tag_seen = 1;
+    mmDataTagTake(c->repl_data->replica_uuid, &t, 1);
+    mmDataTagsFlush();
+    return C_OK;
+}
+
+/* REPLCONF mm-data-tags <origin>:<gen>:<boot>:<floor>,... on the forward link c (upstreamRuntimeAnnounceDataTags() of
+ * the sender): take each tag, and keep them as the tags of the data claims of the sender on this link. */
+static int mmDataTagsReceive(client *c, sds value) {
+    int count = 0;
+    sds *entries = sdssplitlen(value, sdslen(value), ",", 1, &count);
+    if (entries == NULL) return C_ERR;
+    if (c->repl_data->mm_data_tags == NULL)
+        c->repl_data->mm_data_tags = dictCreate(&mmDataTagDictType);
+    else
+        dictEmpty(c->repl_data->mm_data_tags, NULL);
+    char origin[CONFIG_RUN_ID_SIZE + 1];
+    mmDataTag t;
+    int ret = C_OK;
+    for (int i = 0; i < count; i++) {
+        if (!mmDataTagParse(entries[i], origin, &t)) {
+            ret = C_ERR;
+            break;
+        }
+        mmDataTagTake(origin, &t, 0);
+        mmDataTag *copy = zmalloc(sizeof(*copy));
+        *copy = t;
+        sds key = sdsnew(origin);
+        if (dictAdd(c->repl_data->mm_data_tags, key, copy) != DICT_OK) {
+            sdsfree(key);
+            zfree(copy);
+        }
+    }
+    sdsfreesplitres(entries, count);
+    mmDataTagsFlush();
+    return ret;
 }
 
 /* The origin of a forward link sent the first replay id of its process. If it is not higher than the progress, the
@@ -4044,6 +4426,7 @@ static int mmOriginProgressHeartbeat(client *c, sds value) {
 
     sds origin = c->repl_data->replica_uuid;
     mmOriginProgress *p = mmOriginProgressOfLink(c);
+    mmDataTagLinkEnsure(c);
     mmDataCoverRaise(c, p, clock);
     p->direct = 1;
     p->heartbeat = 1;
@@ -5937,6 +6320,12 @@ static void mmForgottenDataCoverDrop(const char *origin) {
     if (f) f->cover = 0;
 }
 
+/* The forgotten entry of origin keeps a data cover of at most clock (mmDataCoverClamp()). */
+static void mmForgottenDataCoverClamp(const char *origin, uint64_t clock) {
+    mmForgotten *f = mm_forgotten && origin && strlen(origin) == CONFIG_RUN_ID_SIZE ? mmForgottenGet(origin, 0) : NULL;
+    if (f && f->cover > clock) f->cover = clock;
+}
+
 /* The data cover of a forgotten origin (the data cover of its progress entry when it went), 0 if none. */
 static uint64_t mmForgottenDataCover(const char *origin) {
     if (mm_forgotten == NULL || origin == NULL || strlen(origin) != CONFIG_RUN_ID_SIZE) return 0;
@@ -5995,6 +6384,7 @@ static void mmForgottenLoad(const rdbSaveInfo *rsi, int replace, int with_cover)
     if (!server.active_replica || !server.multi_master || mmClusterProto()) return;
     if (replace && mm_forgotten) dictEmpty(mm_forgotten, NULL);
     if (rsi->mm_forgotten_aux == NULL) return;
+    if (!replace && with_cover) mmRdbDataTags(rsi, NULL);
     int count = 0;
     sds *parts = sdssplitlen(rsi->mm_forgotten_aux, sdslen(rsi->mm_forgotten_aux), ",", 1, &count);
     for (int i = 0; parts && i < count; i++) {
@@ -6007,6 +6397,7 @@ static void mmForgottenLoad(const rdbSaveInfo *rsi, int replace, int with_cover)
         unsigned long long max_clock = strtoull(end + 1, &end, 10);
         if (*end != '\0' || errno != 0) continue;
         e[CONFIG_RUN_ID_SIZE] = '\0';
+        if (!replace && cover && !mmRdbDataTags(rsi, e)) cover = 0;
         mmForgottenNote(e, with_cover && rsi->mm_data_cover_aux ? cover : 0, max_clock);
     }
     if (parts) sdsfreesplitres(parts, count);
@@ -6326,6 +6717,7 @@ static void upstreamRuntimeSendRelayData(valkeyUpstreamRuntime *runtime, int for
         sdsfree(claim);
         return;
     }
+    upstreamRuntimeAnnounceDataTags(runtime);
     const char *argv[] = {"REPLCONF", "mm-relay-data", claim};
     size_t lens[] = {8, 13, sdslen(claim)};
     queueUpstreamForwardCommand(runtime->link_client, 3, argv, lens);
@@ -6432,8 +6824,9 @@ static int mmDataRelayReceive(client *c, sds value) {
             continue;
         }
         sds origin = sdsnewlen(e, CONFIG_RUN_ID_SIZE);
+        dictEntry *te = c->repl_data->mm_data_tags ? dictFind(c->repl_data->mm_data_tags, origin) : NULL;
         if (strcasecmp(origin, server.mm_origin_id) && strcasecmp(origin, c->repl_data->replica_uuid)) {
-            if (!mm_dcover.floor_unknown && mmDataCoverOf(origin) >= base) {
+            if (!mm_dcover.floor_unknown && mmDataTagMatch(origin, te ? dictGetVal(te) : NULL) && mmDataCoverOf(origin) >= base) {
                 mmOriginProgress *p = mmOriginProgressLookup(origin, 1);
                 if (clock > p->dcover) {
                     p->dcover = clock;
@@ -6509,7 +6902,8 @@ static sds mmCoverStreamClaim(void) {
                 dentries = sdscatprintf(dentries, ",%s:%llu", origin, (unsigned long long)p->dcover);
         }
         dictReleaseIterator(di);
-        entries = sdscatprintf(entries, "%s+D=%s%s", sdslen(entries) ? "," : "", mmDataEpoch(), dentries);
+        entries = sdscatprintf(entries, "%s+D=%s%s,+T", sdslen(entries) ? "," : "", mmDataEpoch(), dentries);
+        entries = mmDataTagsCat(entries);
         sdsfree(dentries);
     }
     if (sdslen(entries) == 0) {
@@ -6526,14 +6920,22 @@ static sds mmCoverStreamClaim(void) {
  * all frames that this node put into the stream before it. Not during a pause of the replication (a failover, a
  * shutdown that waits for the replicas): the replication offset must not change. */
 static void mmCoverSendStreamClaim(void) {
-    if (!mmCoverCanClaim() || (server.multi_master_no_forward && mmClusterProto()) || listLength(server.replicas) == 0) return;
+    int can = mmCoverCanClaim();
+    if ((!can && mmClusterProto()) || (server.multi_master_no_forward && mmClusterProto()) || listLength(server.replicas) == 0) return;
     if (isPausedActions(PAUSE_ACTION_REPLICA)) return;
     mmCoverEnsureToken();
-    if (mm_cover.stream_broken) {
+    if (can && mm_cover.stream_broken) {
         mmCoverRaiseAll(0);
         mm_cover.stream_broken = 0;
     }
-    sds claim = mmCoverStreamClaim();
+    sds claim = NULL;
+    if (can) {
+        claim = mmCoverStreamClaim();
+    } else {
+        sds tags = mmDataTagsCat(sdsempty());
+        if (sdslen(tags)) claim = sdscatprintf(sdsempty(), "%s|+T%s", mm_cover.token, tags);
+        sdsfree(tags);
+    }
     if (claim == NULL) return;
     if (mm_cover.last_stream_claim && !strcmp(claim, mm_cover.last_stream_claim)) {
         sdsfree(claim);
@@ -6564,7 +6966,9 @@ static int mmCoverClaimReceive(sds value, int from_stream) {
     if (!strcmp(entries, "-")) return C_OK;
     int count = 0, ret = C_OK, data = 0, data_trusted = 0, data_raised = 0;
     sds *parts = sdssplitlen(entries, strlen(entries), ",", 1, &count);
-    for (int i = 0; parts && i < count; i++) {
+    int tpos = parts ? mmDataTagsIndex(parts, count) : 0;
+    if (parts && from_stream && !mmClusterProto() && tpos < count) mmDataTagsTake(parts, tpos + 1, count);
+    for (int i = 0; parts && i < tpos; i++) {
         sds e = parts[i];
         if (!data && !strncmp(e, "+D=", 3)) {
             data = 1;
@@ -6586,6 +6990,12 @@ static int mmCoverClaimReceive(sds value, int from_stream) {
             if (!data_trusted || mmClusterProto() || mm_dcover.floor_unknown || !strncasecmp(e, server.mm_origin_id, CONFIG_RUN_ID_SIZE))
                 continue;
             sds origin = sdsnewlen(e, CONFIG_RUN_ID_SIZE);
+            mmDataTag st;
+            int has_tag = mmDataTagFind(parts, tpos + 1, count, origin, &st);
+            if (!mmDataTagMatch(origin, has_tag ? &st : NULL)) {
+                sdsfree(origin);
+                continue;
+            }
             mmOriginProgress *p = mmOriginProgressLookup(origin, 1);
             if (dcover > p->dcover) {
                 p->dcover = dcover;
@@ -6628,6 +7038,7 @@ static int mmCoverClaimReceive(sds value, int from_stream) {
     }
     if (parts) sdsfreesplitres(parts, count);
     if (data_raised) mm_dcover.stream_raises++;
+    mmDataTagsFlush();
     return ret;
 }
 
@@ -6937,6 +7348,7 @@ sds replicationMMDataCoverAux(void) {
         out = sdscatprintf(out, ",%s:%llu", origin, (unsigned long long)p->dcover);
     }
     dictReleaseIterator(di);
+    if (!mmClusterProto()) out = mmDataTagsCat(sdscat(out, ",+T"));
     return out;
 }
 
@@ -7016,7 +7428,30 @@ static void mmDataCoverLoad(const rdbSaveInfo *rsi, int replace, int from_primar
     int count = 0;
     sds *entries = sdssplitlen(parts[2], sdslen(parts[2]), ",", 1, &count);
     int raised = 0;
-    for (int i = 0; entries && i < count; i++) {
+    int tpos = entries ? mmDataTagsIndex(entries, count) : 0;
+    if (entries && replace) {
+        if (mm_dcover.tags) dictEmpty(mm_dcover.tags, NULL);
+        char o[CONFIG_RUN_ID_SIZE + 1];
+        mmDataTag t;
+        for (int i = tpos + 1; i < count; i++) {
+            if (!mmDataTagParse(entries[i], o, &t)) continue;
+            if (!strcasecmp(o, server.mm_origin_id)) {
+                mm_dcover.rdb_own_gen = t.gen;
+                continue;
+            }
+            if (mm_dcover.tags == NULL) mm_dcover.tags = dictCreate(&mmDataTagDictType);
+            mmDataTag *copy = zmalloc(sizeof(*copy));
+            *copy = t;
+            sds key = sdsnew(o);
+            if (dictAdd(mm_dcover.tags, key, copy) != DICT_OK) {
+                sdsfree(key);
+                zfree(copy);
+            }
+        }
+    } else if (entries && tpos < count) {
+        mmDataTagsTake(entries, tpos + 1, count);
+    }
+    for (int i = 0; entries && i < tpos; i++) {
         sds e = entries[i];
         if (sdslen(e) < CONFIG_RUN_ID_SIZE + 2 || e[CONFIG_RUN_ID_SIZE] != ':' || !mmLinkIdIsValid(e, CONFIG_RUN_ID_SIZE)) continue;
         char *end;
@@ -7024,6 +7459,12 @@ static void mmDataCoverLoad(const rdbSaveInfo *rsi, int replace, int from_primar
         unsigned long long clock = strtoull(e + CONFIG_RUN_ID_SIZE + 1, &end, 10);
         if (*end != '\0' || errno != 0 || clock == 0) continue;
         sds origin = sdsnewlen(e, CONFIG_RUN_ID_SIZE);
+        mmDataTag st;
+        int has_tag = mmDataTagFind(entries, tpos + 1, count, origin, &st);
+        if (!replace && strcasecmp(origin, server.mm_origin_id) && !mmDataTagMatch(origin, has_tag ? &st : NULL)) {
+            sdsfree(origin);
+            continue;
+        }
         if (strcasecmp(origin, server.mm_origin_id)) {
             mmOriginProgress *p = mmOriginProgressLookup(origin, 1);
             if (replace || clock > p->dcover) {
@@ -7067,18 +7508,35 @@ static void mmDataFromFloorResolve(void) {
  * empty dir: the peers can have frames of this ID from an earlier process).
  * A start that is not from the last save before a shutdown can have lost frames that the last process relayed: the data
  * runs start above each clock of the data (mm_dcover.run_floor). It can also lack frames of other origins that the
- * last process ACKed: the forward links move the data covers only with a fresh data-from clock (mm_dcover.lost_start). */
+ * last process ACKed: the forward links move the data covers only with a fresh data-from clock (mm_dcover.lost_start).
+ * A first start of a new origin ID (no data, no mm-node.local, no configured ID) has no earlier process. */
 static void mmDataFromStartup(void) {
     if (!server.mm_loaded_shutdown_save && server.mvcc_clock > mm_dcover.run_floor) mm_dcover.run_floor = server.mvcc_clock;
-    mm_dcover.lost_start = server.active_replica && server.multi_master && !mmClusterProto() && !server.mm_loaded_shutdown_save;
     int same = (mm_rdb_origin[0] != '\0' && !strcasecmp(mm_rdb_origin, server.mm_origin_id)) ||
                (mm_node_origin[0] != '\0' && !strcasecmp(mm_node_origin, server.mm_origin_id));
     int empty = server.mm_origin_id_config != NULL && mm_rdb_origin[0] == '\0' && mm_node_origin[0] == '\0';
     mm_dcover.floor_unknown = server.active_replica && server.multi_master && !mmClusterProto() &&
                               !server.mm_loaded_shutdown_save && (same || empty);
+    mm_dcover.lost_start = mm_dcover.floor_unknown;
     mm_dcover.floor = 0;
     if (mm_dcover.floor_unknown)
         serverLog(LL_NOTICE, "MM data cover: the data is not from the last save before a shutdown, so own frames of the last process can be lost. The forward links tell no data-from clock until the repair.");
+}
+
+/* The tag of the process of this node (spec 007 D15 rule 13): its gen is one above the last gen of this origin ID in
+ * mm-node.local and in the loaded data, its floor is the clock now (the mvcc clock goes up to it, so each write of this
+ * process has a higher clock). Not in cluster mode. */
+static void mmDataTagStartup(void) {
+    mm_dcover.own_gen = 0;
+    mm_dcover.own_floor = 0;
+    if (!server.active_replica || !server.multi_master || mmClusterProto()) return;
+    uint64_t gen = mm_dcover.rdb_own_gen;
+    if (mm_node_origin[0] != '\0' && !strcasecmp(mm_node_origin, server.mm_origin_id) && mm_node_gen > gen) gen = mm_node_gen;
+    mm_dcover.own_gen = gen + 1;
+    uint64_t now = (uint64_t)ustime();
+    if (now > server.mvcc_clock) server.mvcc_clock = now;
+    mm_dcover.own_floor = server.mvcc_clock;
+    mm_dcover.tags_changed = 1;
 }
 
 /* DEBUG MM-STREAM-DROP: the stream of the primary does not bring all frames now, so its data covers do not apply until
@@ -7112,11 +7570,13 @@ sds replicationMMDataCoverInfo(sds info) {
                         "mm_data_epoch:%s\r\nmm_data_epoch_primary:%s\r\n"
                         "mm_data_cover_link_raises:%llu\r\nmm_data_cover_merge_raises:%llu\r\nmm_data_cover_stream_raises:%llu\r\n"
                         "mm_data_cover_relay_raises:%llu\r\nmm_data_cover_relay_claims:%llu\r\nmm_data_cover_relay_ignored:%llu\r\n"
-                        "mm_data_cover_aof_records:%llu\r\nmm_data_cover_aof_loaded:%llu\r\nmm_data_cover_fresh_asks:%llu\r\n",
+                        "mm_data_cover_aof_records:%llu\r\nmm_data_cover_aof_loaded:%llu\r\nmm_data_cover_fresh_asks:%llu\r\n"
+                        "mm_data_gen:%llu\r\nmm_data_floor:%llu\r\nmm_data_tag_clamps:%llu\r\nmm_data_tag_caps:%llu\r\n",
                         (unsigned long long)mmDataCoverOwn(), mm_dcover.primary_epoch[0] != '\0', mmDataCoverUnanchored(),
                         mm_dcover.floor_unknown, mmDataEpoch(), mm_dcover.primary_epoch[0] ? mm_dcover.primary_epoch : "-", mm_dcover.link_raises, mm_dcover.merge_raises, mm_dcover.stream_raises,
                         mm_dcover.relay_raises, mm_dcover.relay_claims, mm_dcover.relay_ignored, mm_dcover.aof_records, mm_dcover.aof_loaded,
-                        mm_dcover.fresh_asks);
+                        mm_dcover.fresh_asks, (unsigned long long)mm_dcover.own_gen, (unsigned long long)mm_dcover.own_floor,
+                        mm_dcover.clamps, mm_dcover.tag_caps);
 }
 
 static int upstreamRuntimeHasUnsentFrames(valkeyUpstreamRuntime *runtime) {
@@ -7822,8 +8282,9 @@ sds replicationMMOriginProgressInfo(sds info) {
     dictEntry *de;
     while ((de = dictNext(di)) != NULL) {
         mmOriginProgress *p = dictGetVal(de);
+        const mmDataTag *tag = mmClusterProto() ? NULL : mmDataTagOf(dictGetKey(de));
         info = sdscatprintf(info,
-                            "mm_origin_%d:id=%s,direct=%d,heartbeat=%d,gap=%d,boot=%llu,replay_id=%llu,clock=%llu,cover=%llu,max_clock=%llu,peer_min=%llu,peer_members=%llx,peer_closed=%d,age=%lld,digest=%s,epoch=%s,epoch_last=%lld,busy=%d,gc_cutoff=%llu,gc_busy=%d,waiting=%llu,retiring=%d,gc_settled=%d,data_cover=%llu\r\n",
+                            "mm_origin_%d:id=%s,direct=%d,heartbeat=%d,gap=%d,boot=%llu,replay_id=%llu,clock=%llu,cover=%llu,max_clock=%llu,peer_min=%llu,peer_members=%llx,peer_closed=%d,age=%lld,digest=%s,epoch=%s,epoch_last=%lld,busy=%d,gc_cutoff=%llu,gc_busy=%d,waiting=%llu,retiring=%d,gc_settled=%d,data_cover=%llu,data_gen=%llu,data_boot=%llu\r\n",
                             n++, (char *)dictGetKey(de), p->direct, p->heartbeat, p->gap, p->boot, p->replay_id, (unsigned long long)p->clock,
                             (unsigned long long)p->cover, (unsigned long long)p->max_clock,
                             (unsigned long long)p->peer_min, (unsigned long long)p->peer_members, p->peer_closed,
@@ -7832,7 +8293,7 @@ sds replicationMMOriginProgressInfo(sds info) {
                             mmDigestStateName(p->epoch_state), p->epoch_last_cmp, p->peer_busy,
                             (unsigned long long)(p->peer_gc_known ? p->peer_gc_clock : 0), p->peer_gc_busy, p->peer_waiting,
                             mm_lsdb_retired && mmLinkOriginIsRetired(dictGetKey(de)), mmDigestGcSettled(p),
-                            (unsigned long long)p->dcover);
+                            (unsigned long long)p->dcover, (unsigned long long)(tag ? tag->gen : 0), tag ? tag->boot : 0ULL);
     }
     dictReleaseIterator(di);
     return info;
@@ -18227,6 +18688,7 @@ void replicationMMFlowCron(void) {
     long long now = mmFlowNow();
     mmRefWake();
     mmRefViaDrop();
+    mmDataTagsFlush();
     upstreamRuntimeSendDataClocks(now);
     upstreamRuntimeSendRelayDataAll(now);
     if (server.shutdown_mstime && server.active_replica && server.multi_master)
@@ -23426,6 +23888,7 @@ void freeClientReplicationData(client *c) {
     sdsfree(c->repl_data->replica_addr);
     sdsfree(c->repl_data->replica_uuid);
     sdsfree(c->repl_data->mm_merge_cover);
+    if (c->repl_data->mm_data_tags) dictRelease(c->repl_data->mm_data_tags);
     sdsfree(c->repl_data->replica_nodeid);
     zfree(c->repl_data);
     c->repl_data = NULL;
@@ -23674,6 +24137,30 @@ void replconfCommand(client *c) {
                 return;
             }
             addReplyStatusFormat(c, "MMRELAYDATA %llu", server.rreplay_boot_seq);
+            return;
+        } else if (!strcasecmp(objectGetVal(c->argv[j]), "mm-data-tag")) {
+            if (!server.active_replica || !server.multi_master || mmClusterProto() || !clientIsRReplayPeerLink(c) ||
+                c->repl_data->replica_uuid == NULL || c->repl_data->mm_boot == 0) {
+                addReplyError(c, "REPLCONF mm-data-tag is valid only on a multi-master peer link in standalone mode after REPLCONF mm-boot");
+                return;
+            }
+            if (mmDataTagLink(c, objectGetVal(c->argv[j + 1])) != C_OK) {
+                addReplyError(c, "Invalid REPLCONF mm-data-tag value");
+                return;
+            }
+            addReply(c, shared.ok);
+            return;
+        } else if (!strcasecmp(objectGetVal(c->argv[j]), "mm-data-tags")) {
+            if (!server.active_replica || !server.multi_master || mmClusterProto() || !clientIsRReplayPeerLink(c) ||
+                c->repl_data->replica_uuid == NULL) {
+                addReplyError(c, "REPLCONF mm-data-tags is valid only on a multi-master peer link in standalone mode");
+                return;
+            }
+            if (mmDataTagsReceive(c, objectGetVal(c->argv[j + 1])) != C_OK) {
+                addReplyError(c, "Invalid REPLCONF mm-data-tags value");
+                return;
+            }
+            addReply(c, shared.ok);
             return;
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "mm-data-from")) {
             if (!server.active_replica || !server.multi_master || mmClusterProto() || !clientIsRReplayPeerLink(c) ||
@@ -27113,6 +27600,61 @@ static sds mmDataCoverProgress(void) {
     return v;
 }
 
+/* The process tags of this node (mmDataTagsCat()) that it sends with PSYNC ... MM-DATA-TAGS <tags>, after MM-SWITCH
+ * or MM-COVER: the primary counts the data covers of this node only for the processes of the origins that this node
+ * knows (mmPsyncDataTagCap()). An older primary ignores the argument. NULL if there is no tag. */
+sds replicationMMDataTagsArg(void) {
+    if (!server.active_replica || !server.multi_master || mmClusterProto()) return NULL;
+    sds list = mmDataTagsCat(sdsempty());
+    if (sdslen(list) == 0) {
+        sdsfree(list);
+        return NULL;
+    }
+    sdsrange(list, 1, -1);
+    return list;
+}
+
+/* Note the MM-DATA-TAGS argument of the PSYNC of replica c in c->repl_data->mm_data_tags, while c->argv is the PSYNC
+ * (the RDB of a cohort forks later). An entry that is not valid is left out: the data cover of its origin then counts
+ * as 0 when this node has a tag for it. */
+static void mmPsyncDataTags(client *c) {
+    if (c->repl_data->mm_data_tags)
+        dictEmpty(c->repl_data->mm_data_tags, NULL);
+    else
+        c->repl_data->mm_data_tags = dictCreate(&mmDataTagDictType);
+    for (int j = 3; j + 1 < c->argc; j++) {
+        if (strcasecmp(objectGetVal(c->argv[j]), "mm-data-tags")) continue;
+        sds value = objectGetVal(c->argv[j + 1]);
+        int count = 0;
+        sds *entries = sdssplitlen(value, sdslen(value), ",", 1, &count);
+        char origin[CONFIG_RUN_ID_SIZE + 1];
+        mmDataTag t;
+        for (int i = 0; entries && i < count; i++) {
+            if (!mmDataTagParse(entries[i], origin, &t)) continue;
+            mmDataTag *copy = zmalloc(sizeof(*copy));
+            *copy = t;
+            sds key = sdsnew(origin);
+            if (dictAdd(c->repl_data->mm_data_tags, key, copy) != DICT_OK) {
+                sdsfree(key);
+                zfree(copy);
+            }
+        }
+        if (entries) sdsfreesplitres(entries, count);
+        return;
+    }
+}
+
+/* The part of the data cover cover of origin (its first CONFIG_RUN_ID_SIZE chars) that replica c has for the data of
+ * this node, with the tags of its PSYNC (mmDataTagCap()). */
+static uint64_t mmPsyncDataTagCap(client *c, const char *origin, uint64_t cover) {
+    sds o = sdsnewlen(origin, CONFIG_RUN_ID_SIZE);
+    dictEntry *de = c->repl_data->mm_data_tags ? dictFind(c->repl_data->mm_data_tags, o) : NULL;
+    uint64_t capped = mmDataTagCap(o, cover, de ? dictGetVal(de) : NULL);
+    sdsfree(o);
+    if (capped < cover) mm_dcover.tag_caps++;
+    return capped;
+}
+
 /* The progress that this node sends with PSYNC (PSYNC <replid> <offset> MM-SWITCH <progress>), so that a new primary
  * can continue its stream without a full sync: "+D," and the data covers (mmDataCoverProgress()). "+D" tells that the
  * values are data covers: an older version sends the covers of D8 (not a bound of the data), and an older primary
@@ -27164,6 +27706,7 @@ void replicationMMNoteMergeCover(client *c) {
         sdsfree(c->repl_data->mm_merge_cover);
         c->repl_data->mm_merge_cover = sdsdup(objectGetVal(c->argv[j + 1]));
         c->repl_data->replica_req |= REPLICA_REQ_MM_FILTER;
+        mmPsyncDataTags(c);
         return;
     }
 }
@@ -27312,7 +27855,8 @@ static int mmRdbFilterCoverOk(const char *origin, uint64_t max_clock, uint64_t g
  * first: set the filter covers to it. Else each filter cover becomes the lower of it and the cover of this replica for
  * the same origin (0 if this replica has none): the RDB leaves out only the keys whose writes each replica of the
  * cohort has. Return 0 if the cover is not valid. */
-static int mmRdbFilterTakeCover(sds cover, int first) {
+static int mmRdbFilterTakeCover(client *replica, int first) {
+    sds cover = replica->repl_data->mm_merge_cover;
     int count = 0, ok = 1;
     sds *entries = sdssplitlen(cover, sdslen(cover), ",", 1, &count);
     mmRdbFilterCover *covers = zcalloc(sizeof(mmRdbFilterCover) * (count ? count : 1));
@@ -27329,7 +27873,7 @@ static int mmRdbFilterTakeCover(sds cover, int first) {
             break;
         }
         memcpy(covers[n].origin, entries[i], CONFIG_RUN_ID_SIZE);
-        covers[n++].cover = v;
+        covers[n++].cover = mmPsyncDataTagCap(replica, entries[i], v);
     }
     if (entries) sdsfreesplitres(entries, count);
     if (!ok) {
@@ -27381,7 +27925,7 @@ int replicationMMRdbFilterBegin(int req, int rdbver, compressionAlgo compr) {
         if (why) continue;
         if (replica->repl_data->mm_merge_cover == NULL) {
             why = "a replica of the RDB sent no cover";
-        } else if (!mmRdbFilterTakeCover(replica->repl_data->mm_merge_cover, n == 1)) {
+        } else if (!mmRdbFilterTakeCover(replica, n == 1)) {
             why = "the cover of the replica is not valid";
         }
     }
@@ -27458,6 +28002,7 @@ static uint64_t mmSwitchCoverOf(sds *entries, int count, const char *origin) {
 static int replicationMMSwitchFind(client *c, long long *offset, int *db) {
     if (c->argc < 5 || strcasecmp(objectGetVal(c->argv[3]), "mm-switch")) return 0;
     if (!server.active_replica || !server.multi_master || mmClusterProto()) return 0;
+    mmPsyncDataTags(c);
     if (((char *)objectGetVal(c->argv[1]))[0] == '?') return 0;
     const char *why = mmSwitchBlocked();
     int count = 0;
@@ -27485,7 +28030,7 @@ static int replicationMMSwitchFind(client *c, long long *offset, int *db) {
             if (pt->off > end) continue;
             int ok = 1;
             for (int i = 0; i < pt->count && ok; i++) {
-                uint64_t cover = mmSwitchCoverOf(entries, count, pt->origin[i]);
+                uint64_t cover = mmPsyncDataTagCap(c, pt->origin[i], mmSwitchCoverOf(entries, count, pt->origin[i]));
                 if (cover >= pt->clock[i]) continue;
                 ok = 0;
                 missing = pt->origin[i];
@@ -29434,19 +29979,24 @@ int replicaSendPsyncCommand(connection *conn) {
     /* Issue the PSYNC command, if this is a primary with a failover in
      * progress then send the failover argument to the replica to cause it
      * to become a primary */
+    sds mm_tags = (mm_switch || mm_cover) ? replicationMMDataTagsArg() : NULL;
     if (server.failover_state == FAILOVER_IN_PROGRESS) {
         reply = sendCommand(conn, "PSYNC", psync_replid, psync_offset, "FAILOVER", NULL);
     } else if (mm_switch && mm_cover) {
-        reply = sendCommand(conn, "PSYNC", psync_replid, psync_offset, "MM-SWITCH", mm_switch, "MM-COVER", mm_cover, NULL);
+        reply = sendCommand(conn, "PSYNC", psync_replid, psync_offset, "MM-SWITCH", mm_switch, "MM-COVER", mm_cover,
+                            mm_tags ? "MM-DATA-TAGS" : NULL, mm_tags, NULL);
     } else if (mm_switch) {
-        reply = sendCommand(conn, "PSYNC", psync_replid, psync_offset, "MM-SWITCH", mm_switch, NULL);
+        reply = sendCommand(conn, "PSYNC", psync_replid, psync_offset, "MM-SWITCH", mm_switch, mm_tags ? "MM-DATA-TAGS" : NULL,
+                            mm_tags, NULL);
     } else if (mm_cover) {
-        reply = sendCommand(conn, "PSYNC", psync_replid, psync_offset, "MM-COVER", mm_cover, NULL);
+        reply = sendCommand(conn, "PSYNC", psync_replid, psync_offset, "MM-COVER", mm_cover, mm_tags ? "MM-DATA-TAGS" : NULL,
+                            mm_tags, NULL);
     } else {
         reply = sendCommand(conn, "PSYNC", psync_replid, psync_offset, NULL);
     }
     sdsfree(mm_switch);
     sdsfree(mm_cover);
+    sdsfree(mm_tags);
 
     if (reply != NULL) {
         serverLog(LL_WARNING, "Unable to send PSYNC to primary: %s", reply);

@@ -1726,3 +1726,142 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 }
 }
 }
+
+# An origin X restarts with clocks that went back (a lower first replay id: rule 7 drops the data cover of X on its
+# direct peer P). The replica N of P had the data cover of X at a high clock. N misses a write of the new process of X
+# with a clock below that data cover, then gets a filtered full sync from P: the write must be in it. The process tags
+# lower the data cover of X on each node that learns of the new process, the replica included.
+proc mm_tag_link {level origin boot} {
+    set c [valkey_deferring_client $level]
+    foreach cmd [list {select 9} {replconf capa rreplay-peer} [list replconf uuid $origin] [list replconf mm-boot $boot]] {
+        $c {*}$cmd
+        assert_equal OK [$c read]
+    }
+    return $c
+}
+
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync yes repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync yes repl-diskless-sync-delay 0}} {
+    set P [srv -1 client]
+    set N [srv 0 client]
+    $P select 9
+    $N select 9
+    set X 6666666666666666666666666666666666666666
+
+    test {MM data cover: after an origin restarts with clocks that went back, a replica that misses a write of the new process gets it in a filtered full sync} {
+        $N replicaof add [srv -1 host] [srv -1 port]
+        wait_for_condition 100 100 {[status $N master_link_status] eq {up}} else {fail "N has no link to P"}
+        wait_for_condition 100 100 {[status $N mm_merge_in_progress] == 0} else {fail "the merge of N does not end"}
+        set T [expr {[clock microseconds] - 60000000}]
+        set x [mm_tag_link -1 $X 1000000]
+        for {set i 0} {$i < 5} {incr i} {
+            $x rreplay $X 9 [expr {1000000 + $i}] [expr {$T + $i}] SET mm:tag:old$i v
+        }
+        for {set i 0} {$i < 5} {incr i} {$x read}
+        $x replconf mm-data-from 0
+        set reply [$x read]
+        if {[regexp {^MMDATAFRESH (\d+)} $reply -> pboot]} {
+            $x replconf mm-data-from 0 mm-data-fresh $pboot
+            assert_equal OK [$x read]
+        }
+        $x replconf mm-data-clock [expr {$T + 200}]
+        assert_equal OK [$x read]
+        wait_for_condition 100 100 {
+            [dict get [mm_progress $P $X] data_cover] == $T + 200
+        } else {
+            fail "the data cover of X on P is [dict get [mm_progress $P $X] data_cover]"
+        }
+        wait_for_condition 100 100 {
+            [dict exists [mm_progress $N $X] data_cover] && [dict get [mm_progress $N $X] data_cover] == $T + 200
+        } else {
+            fail "the data cover of X on N did not get to [expr {$T + 200}]"
+        }
+        $x close
+
+        assert_equal OK [$N debug mm-stream-drop 1]
+        set x [mm_tag_link -1 $X 500]
+        $x rreplay $X 9 500 [expr {$T + 50}] SET mm:tag:new v
+        $x read
+        assert_equal v [$P get mm:tag:new]
+        wait_for_log_messages 0 {"*MM-STREAM-DROP: the last frame to drop*"} 0 50 100
+        assert_equal {} [$N get mm:tag:new]
+        $x close
+
+        $P debug change-repl-id
+        $N client kill type master
+        wait_for_condition 100 100 {[status $N master_link_status] eq {up}} else {fail "N has no link to P again"}
+        wait_for_condition 100 100 {[status $N mm_merge_in_progress] == 0} else {fail "the merge of N does not end"}
+        wait_for_condition 50 100 {[$N get mm:tag:new] eq {v}} else {
+            fail "N does not have the write of the new process of X (its clock [expr {$T + 50}] is below the data cover [dict get [mm_progress $N $X] data_cover] of X on N)"
+        }
+        for {set i 0} {$i < 5} {incr i} {assert_equal v [$N get mm:tag:old$i]}
+        assert {[dict get [mm_progress $N $X] data_cover] < $T + 50}
+    }
+}
+}
+
+# A new mesh as in the demo and the container images: three nodes start empty with configured origin IDs and AOF, and
+# the mesh comes later with REPLICAOF ADD. The nodes must get ready and take writes without operator action, also when
+# one node joins long after the others and when a node has an upstream that it can not reach.
+proc mm_fresh_ready {r} {
+    wait_for_condition 100 100 {[status $r mm_ready] == 1} else {fail "the node is not ready: [status $r mm_status]"}
+}
+
+start_server {tags {"repl external:skip"} overrides {save {} appendonly yes appendfsync everysec active-replica yes multi-master yes replica-read-only no multi-master-origin-id aaaa000000000000000000000000000000000001}} {
+start_server {overrides {save {} appendonly yes appendfsync everysec active-replica yes multi-master yes replica-read-only no multi-master-origin-id aaaa000000000000000000000000000000000002}} {
+start_server {overrides {save {} appendonly yes appendfsync everysec active-replica yes multi-master yes replica-read-only no multi-master-origin-id aaaa000000000000000000000000000000000003}} {
+    set A [srv -2 client]
+    set B [srv -1 client]
+    set C [srv 0 client]
+    set nodes [list $A $B $C]
+    set addr [list [list [srv -2 host] [srv -2 port]] [list [srv -1 host] [srv -1 port]] [list [srv 0 host] [srv 0 port]]]
+
+    test {MM fresh mesh: nodes that start empty with configured origin IDs get ready and take writes, also with a late node and an upstream that is down} {
+        foreach r $nodes {mm_fresh_ready $r}
+        foreach r $nodes {assert_equal OK [$r set mm:fresh:alone:[status $r mm_origin_id] v]}
+        assert_equal OK [$C replicaof add 127.0.0.1 [find_available_port 26911 100]]
+        $A replicaof add {*}[lindex $addr 1]
+        $B replicaof add {*}[lindex $addr 0]
+        wait_for_condition 100 100 {
+            [status $A master_link_status] eq {up} && [status $B master_link_status] eq {up}
+        } else {
+            fail "A and B have no links"
+        }
+        foreach r [list $A $B $C] {mm_fresh_ready $r}
+        assert_equal OK [$A set mm:fresh:ab:a v]
+        assert_equal OK [$B set mm:fresh:ab:b v]
+        assert_equal OK [$C set mm:fresh:c v]
+        wait_for_condition 100 100 {[$B get mm:fresh:ab:a] eq {v} && [$A get mm:fresh:ab:b] eq {v}} else {
+            fail "the writes of A and B do not replicate"
+        }
+        after 3000
+        foreach {r i} [list $C 0 $C 1 $A 2 $B 2] {$r replicaof add {*}[lindex $addr $i]}
+        wait_for_condition 100 100 {
+            [llength [regexp -all -inline {state=up} [$C info multimaster]]] >= 2
+        } else {
+            fail "C has no links to A and B: [$C info multimaster]"
+        }
+        foreach r $nodes {mm_fresh_ready $r}
+        set i 0
+        foreach r $nodes {
+            assert_equal OK [$r set mm:fresh:mesh:$i v]
+            incr i
+        }
+        foreach r $nodes {
+            foreach k {mm:fresh:ab:a mm:fresh:ab:b mm:fresh:c mm:fresh:mesh:0 mm:fresh:mesh:1 mm:fresh:mesh:2} {
+                wait_for_condition 100 100 {[$r get $k] eq {v}} else {fail "$k is not on [status $r mm_origin_id]"}
+            }
+            foreach id {1 2 3} {
+                wait_for_condition 100 100 {[$r get mm:fresh:alone:aaaa00000000000000000000000000000000000$id] eq {v}} else {
+                    fail "the write of node $id before the mesh is not on [status $r mm_origin_id]"
+                }
+            }
+        }
+        foreach r $nodes {
+            assert_equal 1 [status $r mm_ready]
+            assert_equal 0 [status $r mm_restart_repair]
+        }
+    }
+}
+}
+}
