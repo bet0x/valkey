@@ -91,6 +91,8 @@ unsigned long mmOpsMergeEnd(uint64_t floor);
 void mmOpsMergeNotePeerKey(int dbid, const char *name, size_t len);
 uint64_t mmOpsGcFloor(void);
 int mmOpsFoldBelowFloor(int dbid, robj *key, uint64_t ts);
+void mmOpsFoldPayload(robj *payload);
+void mmOpsLazyFreeStep(void);
 uint64_t mmOpsKeyFloor(const char *mvcc_key, size_t len, uint64_t floor);
 void mmOpsSetGcFloor(uint64_t floor);
 uint64_t mmOpsMergeLocalFloor(void);

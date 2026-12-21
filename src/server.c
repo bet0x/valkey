@@ -1714,9 +1714,9 @@ long long serverCron(struct aeEventLoop *eventLoop, long long id, void *clientDa
 
     /* Handle background operations on databases. */
     databasesCron();
-    replicationMVCCGcCron();
-    replicationMMSwitchCron();
-    if (server.mm_content_tracking) mmEpochCron();
+    mmLatencyRun("mm-gc-cron", replicationMVCCGcCron());
+    mmLatencyRun("mm-switch-cron", replicationMMSwitchCron());
+    if (server.mm_content_tracking) mmLatencyRun("mm-epoch-cron", mmEpochCron());
 
     /* Start a scheduled AOF rewrite if this was requested by the user while
      * a BGSAVE was in progress. We don't start the rewrite if there is an
@@ -1800,9 +1800,9 @@ long long serverCron(struct aeEventLoop *eventLoop, long long id, void *clientDa
      * If the server is trying to failover then run the replication cron faster so
      * progress on the handshake happens more quickly. */
     if (server.failover_state != NO_FAILOVER) {
-        run_with_period(100) replicationCron();
+        run_with_period(100) mmLatencyRun("mm-replication-cron", replicationCron());
     } else {
-        run_with_period(1000) replicationCron();
+        run_with_period(1000) mmLatencyRun("mm-replication-cron", replicationCron());
     }
 
     run_with_period(100) throttleRepl_adjustThrottling();
@@ -2019,8 +2019,8 @@ void beforeSleep(struct aeEventLoop *eventLoop) {
         return;
     }
 
-    replicationMMFlowCron();
-    replicationMMMergeServeCron();
+    mmLatencyRun("mm-flow-cron", replicationMMFlowCron(); replicationMMMergeServeCron());
+    mmOpsLazyFreeStep();
 
     /* We should handle pending reads clients ASAP after event loop. */
     int io_responses = processIOThreadsResponses();
@@ -2166,6 +2166,7 @@ void beforeSleep(struct aeEventLoop *eventLoop) {
         monotime el_duration = current_time - server.el_start;
         durationAddSample(EL_DURATION_TYPE_EL, el_duration);
         latencyTraceIfNeeded(server, eventloop, el_duration);
+        if (server.active_replica && server.multi_master) latencyAddSampleIfNeeded("mm-eventloop", (ustime_t)el_duration);
 
         /* Accumulate time only for active cycles */
         if (server.el_iteration_active) {
@@ -3977,6 +3978,15 @@ static int shouldPropagate(int target) {
     return 0;
 }
 
+/* Return 1 if a write that a multi-master node makes while it applies frames (server.rreplay_exec_depth > 0) has a
+ * receiver: alsoPropagate() then sends it only to the AOF, a slot export and a background iteration (the frames go to
+ * the replicas and the peers on the replication stream). The log of partial writes (mm_ops.c) builds the records of a
+ * rewind only then: a record of the full log of a key costs time in the length of the log. */
+int mmReplayPropagateWanted(void) {
+    if (server.rreplay_exec_depth == 0 || bgIteration_iterationActive()) return 1;
+    return shouldPropagate(PROPAGATE_AOF | PROPAGATE_SLOT_EXPORT);
+}
+
 /* Propagate the specified command (in the context of the specified database id)
  * to AOF and replicas.
  *
@@ -4399,7 +4409,8 @@ int incrCommandStatsOnError(struct serverCommand *cmd, int flags) {
  */
 void call(client *c, int flags) {
     if (bgIteration_blockClientIfRequired(c)) return;
-    if (server.mm_ops_pending && !server.rreplay_exec_depth && c->cmd->proc != rreplayCommand && c->cmd->proc != replconfCommand && c->cmd->proc != pingCommand) mmOpsFlushPendingClient(c);
+    if (server.mm_ops_pending && !server.rreplay_exec_depth && c->cmd->proc != rreplayCommand && c->cmd->proc != replconfCommand && c->cmd->proc != pingCommand)
+        mmLatencyRun("mm-pending-client", mmOpsFlushPendingClient(c));
 
     server.in_call++;
 

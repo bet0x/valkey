@@ -3108,6 +3108,130 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         r del o:kf o:kf-seq
     }
 
+    test {MM ops: the fold of a string log without a TTL keeps the newer entries without a rewind} {
+        set t [expr {[clock microseconds] - 5000000}]
+        set frames [list "$t SET KEY base"]
+        for {set i 1} {$i <= 30} {incr i} {
+            lappend frames "[expr {$t + 10 * $i}] OP APPEND [expr {$i % 10}]"
+        }
+        lappend frames "[expr {$t + 305}] OP SETRANGE 2 zz"
+        mmo_apply $peer o:kd-seq $frames
+        mmo_apply $peer o:kd [lrange $frames 0 end-1]
+        set direct [status r mm_ops_key_folds_direct]
+        set folds [status r mm_ops_key_folds]
+        set base [status r mm_ops_entries]
+        set rw [status r mm_ops_rewinds]
+        set undone [status r mm_ops_undone]
+        r config set multi-master-ops-key-max-entries 20
+        mmo_apply $peer o:kd [list [lindex $frames end]]
+        wait_for_condition 50 100 {
+            [status r mm_ops_key_folds] == $folds + 1
+        } else {
+            fail "no fold"
+        }
+        r config set multi-master-ops-key-max-entries 100000
+        assert_equal [expr {$direct + 1}] [status r mm_ops_key_folds_direct]
+        assert_equal $rw [status r mm_ops_rewinds]
+        assert_equal $undone [status r mm_ops_undone]
+        assert_equal [expr {$base + 1 - 21}] [status r mm_ops_entries]
+        assert_equal [r get o:kd-seq] [r get o:kd]
+        mmo_apply $peer o:kd [list "[expr {$t + 295}] OP APPEND _"]
+        mmo_apply $peer o:kd-seq [list "[expr {$t + 295}] OP APPEND _"]
+        assert_equal [r get o:kd-seq] [r get o:kd]
+        r debug loadaof
+        r select 9
+        assert_equal [r get o:kd-seq] [r get o:kd]
+        assert_equal OK [r debug mm-digest-check]
+        assert_equal OK [r debug mm-ops-check]
+        r del o:kd o:kd-seq
+    }
+
+    test {MM ops: the fold of a peer with the value of its clock keeps the newer entries of the log without a rewind} {
+        set t [expr {[clock microseconds] - 5000000}]
+        set frames [list "$t SET KEY base"]
+        set at base
+        for {set i 1} {$i <= 30} {incr i} {
+            lappend frames "[expr {$t + 10 * $i}] OP APPEND [expr {$i % 10}]"
+            if {$i <= 20} {append at [expr {$i % 10}]}
+        }
+        foreach k {o:pd o:pd-seq o:pe} {mmo_apply $peer $k $frames}
+        set direct [status r mm_ops_peer_folds_direct]
+        set base [status r mm_ops_entries]
+        set undone [status r mm_ops_undone]
+        mmo_fold $peer o:pd [expr {$t + 200}] "~$::mmo_origin2" $at
+        assert_equal [expr {$direct + 1}] [status r mm_ops_peer_folds_direct]
+        assert_equal $undone [status r mm_ops_undone]
+        assert_equal [expr {$base - 20}] [status r mm_ops_entries]
+        assert_equal [r get o:pd-seq] [r get o:pd]
+        mmo_fold $peer o:pe [expr {$t + 200}] "~$::mmo_origin2" other
+        assert_equal [expr {$direct + 1}] [status r mm_ops_peer_folds_direct]
+        assert_equal other1234567890 [r get o:pe]
+        mmo_apply $peer o:pd [list "[expr {$t + 255}] OP APPEND _"]
+        mmo_apply $peer o:pd-seq [list "[expr {$t + 255}] OP APPEND _"]
+        assert_equal [r get o:pd-seq] [r get o:pd]
+        r debug loadaof
+        r select 9
+        assert_equal [r get o:pd-seq] [r get o:pd]
+        assert_equal other1234567890 [r get o:pe]
+        assert_equal OK [r debug mm-digest-check]
+        assert_equal OK [r debug mm-ops-check]
+        r del o:pd o:pd-seq o:pe
+    }
+
+    test {MM ops: the entries that a fold removes are freed in later event loop iterations} {
+        set t [expr {[clock microseconds] - 5000000}]
+        set frames [list "$t SET KEY base"]
+        for {set i 1} {$i <= 60000} {incr i} {
+            lappend frames "[expr {$t + 10 * $i}] OP APPEND x"
+        }
+        mmo_apply_fast o:lf $frames
+        set folds [status r mm_ops_key_folds]
+        r config set multi-master-ops-key-max-entries 1000
+        mmo_apply $peer o:lf [list "[expr {$t + 10 * 60001}] OP APPEND y"]
+        set seen 0
+        set done 0
+        for {set i 0} {$i < 5000 && !$done} {incr i} {
+            set info [r info multimaster]
+            if {[getInfoProperty $info mm_ops_lazy_free_entries] > 0} {set seen 1}
+            set done [expr {[getInfoProperty $info mm_ops_key_folds] > $folds && [getInfoProperty $info mm_ops_lazy_free_entries] == 0}]
+        }
+        r config set multi-master-ops-key-max-entries 100000
+        assert_equal 1 $done
+        assert_equal 1 $seen
+        assert_equal "base[string repeat x 60000]y" [r get o:lf]
+        assert_equal OK [r debug mm-ops-check]
+        r del o:lf
+    }
+
+    test {MM ops: a rewind sends the log state of its key only when the AOF or another receiver wants it} {
+        set t [expr {[clock microseconds] - 5000000}]
+        mmo_apply $peer o:em [list "$t SET KEY base" "[expr {$t + 10}] OP APPEND a" "[expr {$t + 20}] OP APPEND b"]
+        set skipped [status r mm_ops_emits_skipped]
+        mmo_apply $peer o:em [list "[expr {$t + 15}] OP APPEND x"]
+        assert_equal $skipped [status r mm_ops_emits_skipped]
+        r config set appendonly no
+        mmo_apply $peer o:em [list "[expr {$t + 5}] OP APPEND y"]
+        assert_morethan [status r mm_ops_emits_skipped] $skipped
+        assert_equal baseyaxb [r get o:em]
+        r config set appendonly yes
+        waitForBgrewriteaof r
+        r debug loadaof
+        r select 9
+        assert_equal baseyaxb [r get o:em]
+        assert_equal OK [r debug mm-digest-check]
+        assert_equal OK [r debug mm-ops-check]
+        r del o:em
+    }
+
+    test {MM ops: a multi-master node records the event loop iterations above latency-monitor-threshold as mm-eventloop} {
+        r config set latency-monitor-threshold 5
+        r latency reset
+        r debug sleep 0.02
+        assert_match {*mm-eventloop*} [r latency latest]
+        r config set latency-monitor-threshold 0
+        r latency reset
+    }
+
     test {MM ops: the fold stops at 90% of multi-master-ops-max-entries, not during a pause, and an owned key is not a conflict} {
         set t [expr {[clock microseconds] - 5000000}]
         set base [status r mm_ops_entries]
@@ -4505,6 +4629,34 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         for {set k 0} {$k < 6} {incr k} {
             wait_for_condition 100 100 {[$R get o:sl$k] eq [$M get o:sl$k]} else {fail "the replica differs for o:sl$k"}
         }
+    }
+
+    test {MM ops: a script applies the pending late frames of its declared keys and of the keys it reads, not of other keys} {
+        set c [valkey_deferring_client 0]
+        $c select 9
+        $c read
+        $c replconf capa rreplay-peer
+        $c read
+        set cl [valkey_deferring_client 0]
+        $cl select 9
+        $cl read
+        set rids [mmo_sl_send $c {0 1 2 3 4} {45 130 v}]
+        $cl eval {return redis.call('get', KEYS[1])} 1 o:sl4
+        $cl info multimaster
+        $cl eval {return redis.call('get', 'o:sl3')} 0
+        $cl flush
+        for {set k 0} {$k < 5} {incr k} {
+            lset late $k [concat [lindex $late $k] [list [list 45 130 v$k]]]
+        }
+        assert_equal [mmo_sl_want $n [lindex $late 4]] [$cl read]
+        assert_morethan [getInfoProperty [$cl read] mm_ops_pending_keys] 0
+        assert_equal [mmo_sl_want $n [lindex $late 3]] [$cl read]
+        mm_peer_acks $c $rids
+        $c close
+        $cl close
+        wait_for_condition 100 50 {[s mm_ops_pending_keys] == 0} else {fail "pending keys remain"}
+        for {set k 0} {$k < 5} {incr k} {assert_equal [mmo_sl_want $n [lindex $late $k]] [$M get o:sl$k]}
+        assert_equal OK [$M debug mm-ops-check]
     }
 }
 }

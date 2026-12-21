@@ -8259,6 +8259,7 @@ static void mmYieldRegionStart(void) {
 /* End a step that mmYieldRegionStart() started. The peer links that kept frames during the step continue. */
 static void mmYieldRegionEnd(void) {
     if (--mm_yield_depth == 0) {
+        latencyAddSampleIfNeeded("mm-merge-gap", (ustime_t)(getMonotonicUs() - mm_merge_yield_last));
         blockingOperationEnds();
         replicationMMQueueHeldLinks();
     }
@@ -8314,6 +8315,7 @@ static void mmMergeYieldIfDue(void) {
     long long interval_ms = server.loading_process_events_interval_ms;
     if (interval_ms > MM_MERGE_EVENTS_MS) interval_ms = MM_MERGE_EVENTS_MS;
     if (now - mm_merge_yield_last < (monotime)interval_ms * 1000) return;
+    latencyAddSampleIfNeeded("mm-merge-gap", (ustime_t)(now - mm_merge_yield_last));
     int loading = server.loading;
     server.loading = 1;
     processEventsWhileBlocked();
@@ -10520,23 +10522,26 @@ void replicationMVCCGcCron(void) {
     if (budget < 1) budget = 1;
     if (server.mm_ops_pending) return;
     int paused = isPausedActions(PAUSE_ACTION_REPLICA) != 0;
-    if (!paused) mmOpsGcCron(ustime() + budget);
+    if (!paused) mmLatencyRun("mm-gc-replica-ops", mmOpsGcCron(ustime() + budget));
     if (!server.active_replica || !server.multi_master) return;
-    mvccGcFeedUpdate();
-    if (!paused) mmOpsFold(ustime() + budget);
+    mmLatencyRun("mm-gc-feed", mvccGcFeedUpdate());
+    if (!paused) mmLatencyRun("mm-gc-fold", mmOpsFold(ustime() + budget));
     if (!mvcc_gc.active) return;
     int count_only = server.debug_mm_gc_pause || paused;
-    if (server.mvcc_key_clock) mvccGcKeyClockStep(count_only, ustime() + budget);
+    if (server.mvcc_key_clock) mmLatencyRun("mm-gc-key-clocks", mvccGcKeyClockStep(count_only, ustime() + budget));
     if (count_only) return;
     if (server.mvcc_key_elems) {
         mvccGcScan scan = {mvcc_gc.cutoff, NULL, 0, NULL, 0, 0};
-        mvcc_gc.elems_cursor = mvccGcScanStep(server.mvcc_key_elems, mvcc_gc.elems_cursor, mvccGcKeyElemsScan, &scan,
-                                              ustime() + budget, NULL, NULL);
+        mmLatencyRun("mm-gc-elems", mvcc_gc.elems_cursor = mvccGcScanStep(server.mvcc_key_elems, mvcc_gc.elems_cursor,
+                                                                          mvccGcKeyElemsScan, &scan, ustime() + budget,
+                                                                          NULL, NULL));
     }
-    if (mmListGc(mvcc_gc.cutoff, ustime() + budget)) mvccListGcFeedReplicas(mvcc_gc.cutoff, "LISTGC");
-    if (mmOpsGc(mvcc_gc.cutoff, ustime() + budget)) mvccListGcFeedReplicas(mvcc_gc.cutoff, "OPSGC");
-    mvccGcFeedReplicas();
-    replicationMMSlotExportFeed();
+    int list_gc = 0, ops_gc = 0;
+    mmLatencyRun("mm-gc-lists", list_gc = mmListGc(mvcc_gc.cutoff, ustime() + budget));
+    if (list_gc) mvccListGcFeedReplicas(mvcc_gc.cutoff, "LISTGC");
+    mmLatencyRun("mm-gc-ops", ops_gc = mmOpsGc(mvcc_gc.cutoff, ustime() + budget));
+    if (ops_gc) mvccListGcFeedReplicas(mvcc_gc.cutoff, "OPSGC");
+    mmLatencyRun("mm-gc-feed", mvccGcFeedReplicas(); replicationMMSlotExportFeed());
 }
 
 /* Set the cutoffs of the MVCC GC each second (replicationMVCCGcCron() removes the old state):
@@ -16364,12 +16369,14 @@ void replicationMMLinkSliceDone(monotime start) {
  * not sleep (beforeSleep()): else each slice waited for the next event. */
 void replicationMMLinkSlicesStart(void) {
     if ((unsigned long long)mm_slice_used > server.mm_link_iteration_max_us) server.mm_link_iteration_max_us = (unsigned long long)mm_slice_used;
+    latencyAddSampleIfNeeded("mm-link-input", (ustime_t)mm_slice_used);
     mm_slice_used = 0;
     mm_slice_links = 1;
     if (server.mm_ops_pending && !server.loading) {
         monotime start = getMonotonicUs();
         mmOpsFlushPendingUntil(start + MM_LINK_SLICE_US, 1);
         mm_slice_used = getMonotonicUs() - start;
+        latencyAddSampleIfNeeded("mm-pending-slice", (ustime_t)mm_slice_used);
     }
     int pending = server.mm_ops_pending && mmOpsPendingReady();
     if (!server.mm_sliced_links) {
@@ -23555,16 +23562,16 @@ static int mmFoldApply(client *c, robj **argv, int argc, long long dbid) {
         inner[4] = createStringObject("REPLACE", 7);
         if (ttl) inner[5] = createStringObject("ABSTTL", 6);
     }
+    if (c != NULL && argc == 6 && ttl == 0) mmOpsFoldPayload(argv[5]);
     int r = rreplayApplyPayload(c, lookupCommand(inner, n), inner, n, dbid, (uint64_t)ts, objectGetVal(argv[3]));
+    mmOpsFoldPayload(NULL);
     freeOwnedArgvVector(inner, n);
     return r;
 }
 
-/* Fold the log of partial writes of a key (mm_ops.c, multi-master-ops-max-entries): a write of the full key at the clock
- * (ts, "~<origin>"), ts the clock of the newest entry of the log. It is applied here and goes to all nodes as MMFOLD. */
-void replicationMMFold(int dbid, robj *key, uint64_t ts) {
-    serverDb *db = createDatabaseIfNeeded(dbid);
-    robj *o = dbFind(db, objectGetVal(key));
+/* The fold of replicationMMFold() with the value o (NULL: no key) and its TTL expire (-1: none), which need not be the
+ * value of the key in the data (mm_ops.c computes the value at the clock of the fold on a copy). */
+void replicationMMFoldValue(int dbid, robj *key, uint64_t ts, robj *o, long long expire) {
     int argc = o ? 6 : 4;
     robj **argv = mvccArgv(argc, "MMFOLD", key);
     argv[2] = createObject(OBJ_STRING, sdsfromlonglong((long long)ts));
@@ -23572,13 +23579,20 @@ void replicationMMFold(int dbid, robj *key, uint64_t ts) {
     if (o) {
         rio payload;
         createDumpPayload(&payload, o, key, dbid);
-        long long expire = getExpire(db, key);
         argv[4] = createObject(OBJ_STRING, sdsfromlonglong(expire == -1 ? 0 : expire));
         argv[5] = createObject(OBJ_STRING, payload.io.buffer.ptr);
     }
     mmFoldApply(NULL, argv, argc, dbid);
     replicationFeedPrimaryWithRReplay(dbid, argv, argc);
     freeOwnedArgvVector(argv, argc);
+}
+
+/* Fold the log of partial writes of a key (mm_ops.c, multi-master-ops-max-entries): a write of the full key at the clock
+ * (ts, "~<origin>"), ts the clock of the newest entry of the log. It is applied here and goes to all nodes as MMFOLD. */
+void replicationMMFold(int dbid, robj *key, uint64_t ts) {
+    serverDb *db = createDatabaseIfNeeded(dbid);
+    robj *o = dbFind(db, objectGetVal(key));
+    replicationMMFoldValue(dbid, key, ts, o, o ? getExpire(db, key) : -1);
 }
 
 /* MMEXPIRED <key> <when>: a peer expired the key at its absolute TTL when (ms). If the key has a TTL here that is not later
@@ -30889,7 +30903,7 @@ void replicationCron(void) {
     replicationMVCCTombstoneCron();
     upstreamRuntimeUpdateReplicatesFromUs();
     mmOriginProgressCron();
-    mmContentCron();
+    mmLatencyRun("mm-content-cron", mmContentCron());
     mmRepairRoundsCron();
     mmRepairCron();
     upstreamRuntimeSendClockHeartbeats();

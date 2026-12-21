@@ -3859,6 +3859,8 @@ void freeClientMultiState(client *c);
 void queueMultiCommand(client *c, uint64_t cmd_flags);
 size_t multiStateMemOverhead(client *c);
 void touchWatchedKey(serverDb *db, robj *key);
+void forEachWatchedKey(client *c, void (*fn)(serverDb *db, robj *key));
+int mmReplayPropagateWanted(void);
 int isWatchedKeyExpired(client *c);
 void touchAllWatchedKeysInDb(serverDb *emptied, serverDb *replaced_with);
 void discardTransaction(client *c);
@@ -3983,6 +3985,21 @@ int replicationMMLinkSlices(client *c);
 int replicationMMLinkSliceEnds(client *c, monotime start, int first);
 void replicationMMLinkSliceDone(monotime start);
 void replicationMMLinkSlicesStart(void);
+
+/* Run the statements of the arguments after name and add their time to the latency monitor as the event name
+ * (LATENCY LATEST) if it is at least latency-monitor-threshold, on a multi-master node only. The multi-master steps that can stop the event loop
+ * have their own events (mm-*), so a slow probe shows the step. */
+#define mmLatencyRun(name, ...)                                                                 \
+    do {                                                                                        \
+        if (server.latency_monitor_threshold && server.active_replica && server.multi_master) { \
+            ustime_t mm_lat_start_ = ustime();                                                  \
+            __VA_ARGS__;                                                                        \
+            ustime_t mm_lat_used_ = ustime() - mm_lat_start_;                                   \
+            latencyAddSampleIfNeeded(name, mm_lat_used_);                                       \
+        } else {                                                                                \
+            __VA_ARGS__;                                                                        \
+        }                                                                                       \
+    } while (0)
 void replicationMMReleaseHeldReplies(void);
 void replicationMMNoteFack(void);
 void replicationMMGetackCheck(void);

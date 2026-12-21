@@ -67,6 +67,7 @@ int replicationMMFieldTtlRegs(int dbid, robj *key, uint64_t ts, const char *tie_
 void replicationMMFieldTtlCross(int dbid, robj *key, sds name);
 robj **replicationMMFullKeyArgv(int dbid, robj *key, int *argcp);
 void replicationMMFold(int dbid, robj *key, uint64_t ts);
+void replicationMMFoldValue(int dbid, robj *key, uint64_t ts, robj *o, long long expire);
 int replicationMMApplyPendingWrite(robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break);
 void replicationMMOpsMakesKey(int dbid, robj *key, uint64_t ts, const char *tie_break);
 int hllMergeObject(serverDb *db, robj *key, robj *hll);
@@ -176,6 +177,7 @@ typedef struct mmoSavedKey {
     mmoEntry **e;
     size_t n;
     int retype;
+    robj *now;
 } mmoSavedKey;
 
 typedef struct mmoSaved {
@@ -207,7 +209,13 @@ static struct {
     size_t fold_n, fold_pos;
     list *long_logs;
     unsigned long long key_folds;
+    unsigned long long key_folds_direct;
+    unsigned long long peer_folds_direct;
+    robj *fold_payload;
     unsigned long long folds_below_floor;
+    unsigned long long emits_skipped;
+    mmoEntry **free_q;
+    size_t free_n, free_cap;
     unsigned long gc_cursor;
     int gc_cycle_removed;
     list *gc_resume;
@@ -326,6 +334,33 @@ static void mmoEntryFree(mmoEntry *en) {
     sdsfree(en->elem);
     sdsfree(en->args);
     zfree(en);
+}
+
+/* Free an entry that is not in a log any more in a later event loop iteration (mmOpsLazyFreeStep()). The GC and a fold
+ * remove the prefix of a log in one step, and the free of tens of thousands of entries with their undo records stopped
+ * the event loop for tens of milliseconds. */
+static void mmoEntryFreeLater(mmoEntry *en) {
+    if (mmo.free_n == mmo.free_cap) {
+        mmo.free_cap = mmo.free_cap ? mmo.free_cap * 2 : 1024;
+        mmo.free_q = zrealloc(mmo.free_q, sizeof(mmoEntry *) * mmo.free_cap);
+    }
+    mmo.free_q[mmo.free_n++] = en;
+}
+
+/* Free the entries of mmoEntryFreeLater() for at most one millisecond, newest first. Called before each sleep of the
+ * event loop: the free keeps up with the removals and each step is short. */
+void mmOpsLazyFreeStep(void) {
+    if (mmo.free_n == 0) return;
+    long long deadline = ustime() + 1000;
+    for (size_t i = 1; mmo.free_n; i++) {
+        mmoEntryFree(mmo.free_q[--mmo.free_n]);
+        if ((i & 255) == 0 && ustime() >= deadline) break;
+    }
+    if (mmo.free_n == 0 && mmo.free_cap > 1024) {
+        zfree(mmo.free_q);
+        mmo.free_q = NULL;
+        mmo.free_cap = 0;
+    }
 }
 
 /* A new empty entry of the kind: an entry of an element has the links of its element list. */
@@ -968,7 +1003,7 @@ static void mmoDropPrefix(mmoKey *k, size_t cnt) {
         for (size_t i = 0; i < take; i++) {
             mmoAccountRemove(k, b->e[i]);
             mmoElemUnlink(k, b->e[i]);
-            mmoEntryFree(b->e[i]);
+            mmoEntryFreeLater(b->e[i]);
         }
         memmove(b->e, b->e + take, sizeof(mmoEntry *) * (b->n - take));
         b->n -= take;
@@ -1010,11 +1045,31 @@ static size_t mmoPosOf(mmoKey *k, const mmoEntry *en) {
 /* A full write of the key or of a target makes the entries of its target that are older than it old (mmoFresh()).
  * Such entries are at the start of the log (a write of the key) or at the start of the list of an element (a write of
  * the element), so these removals stop at the first entry that is not old: the cost is the number of removed entries.
+ * The freshness of a string entry depends only on its clock (the clocks of the key), so in a run of string entries at
+ * the start of the log a binary search finds the end of the old entries, and the entries go to mmoEntryFreeLater().
  * An old entry that is not at such a start stays until a rewind, a full sync or the GC removes it: no undo and no
  * run again uses it (mmoUndoTail(), mmoRedo()), as the old entries of a local full write of an element. */
 static void mmoDropOldPrefix(mmoKey *k) {
     size_t cnt = 0;
-    while (cnt < k->n && !mmoFresh(k, mmoAt(k, cnt))) cnt++;
+    while (cnt < k->n) {
+        size_t end = cnt;
+        while (end < k->n && mmoAt(k, end)->kind == MMO_STRING) end++;
+        if (end == cnt) {
+            if (mmoFresh(k, mmoAt(k, cnt))) break;
+            cnt++;
+            continue;
+        }
+        size_t lo = cnt, hi = end;
+        while (lo < hi) {
+            size_t mid = lo + (hi - lo) / 2;
+            if (mmoFresh(k, mmoAt(k, mid)))
+                hi = mid;
+            else
+                lo = mid + 1;
+        }
+        cnt = lo;
+        if (cnt < end) break;
+    }
     if (cnt) mmoDropPrefix(k, cnt);
 }
 
@@ -2368,8 +2423,12 @@ static void mmoEmitRanges(mmoKey *k, mmoEmit *em) {
  *   (mmoSeqEnd())
  * Then the put entries (MVCCSTATE OPSPUT). The cost does not depend on the length of the log. */
 static void mmoEmitChange(mmoKey *k, mmoEmit *em) {
+    if (em->key_level) mmo.key_rewinds++;
+    if (!mmReplayPropagateWanted()) {
+        mmo.emits_skipped++;
+        return;
+    }
     if (em->key_level) {
-        mmo.key_rewinds++;
         mmoEmitFullKey(k);
         mmoEmitFullLog(k);
         return;
@@ -2949,6 +3008,8 @@ static int mmoApplyNow(mmoKey *k, mmoEntry *x, int rewind) {
     int r = mmoInsert(k, x, rewind, &em);
     if (r == 0) {
         mmoEntryFree(x);
+    } else if (r == 1 && !mmReplayPropagateWanted()) {
+        mmo.emits_skipped++;
     } else if (r == 1) {
         int margc;
         robj **margv = mmoEntryArgv(k->key, x, &margc);
@@ -3333,17 +3394,18 @@ int mmOpsFlushPendingUntil(uint64_t deadline_us, int min_keys) {
     return mmOpsPendingReady();
 }
 
-/* Apply the pending frames of the keys in argv (dbid), or all pending frames if cmd has no keys or dbid is -1. */
-static void mmoFlushKeysOf(struct serverCommand *cmd, robj **argv, int argc, int dbid) {
+/* Apply the pending frames of the keys in argv (dbid). If cmd has no keys or dbid is -1, apply all pending frames when
+ * all_if_none is set, else none. */
+static void mmoFlushKeysOf(struct serverCommand *cmd, robj **argv, int argc, int dbid, int all_if_none) {
     getKeysResult result;
     initGetKeysResult(&result);
     int numkeys = cmd && dbid >= 0 ? getKeysFromCommandWithSpecs(cmd, argv, argc, GET_KEYSPEC_DEFAULT, &result) : 0;
     if (numkeys <= 0) {
         getKeysFreeResult(&result);
-        mmOpsFlushPending();
+        if (all_if_none) mmOpsFlushPending();
         return;
     }
-    for (int i = 0; i < numkeys; i++) {
+    for (int i = 0; i < numkeys && server.mm_ops_pending; i++) {
         int pos = result.keys[i].pos;
         mmoKey *k = pos >= 0 && pos < argc ? mmoKeyGet(dbid, argv[pos], 0) : NULL;
         if (k == NULL || k->npend == 0) continue;
@@ -3353,17 +3415,20 @@ static void mmoFlushKeysOf(struct serverCommand *cmd, robj **argv, int argc, int
     getKeysFreeResult(&result);
 }
 
-/* Before a client command (call()), with pending frames that wait for the next slices: a command with keys applies the
- * pending frames of its keys, so it reads and writes each key as if the batch had applied in one step. A command that
- * can use keys that are not in its arguments (MULTI/EXEC, scripts, functions, module commands, commands with movable
- * keys, MOVE and COPY to another database), or a command without keys that reads or writes the data, or that can save
- * it (admin commands: SAVE, BGSAVE, SYNC, DEBUG, SHUTDOWN), applies all pending frames. Other commands without keys
- * (INFO, SELECT, MULTI, PUBLISH) apply none: INFO then shows the pending keys (mm_ops_pending_keys). */
-void mmOpsFlushPendingClient(client *c) {
-    struct serverCommand *cmd = c->cmd;
-    if (!server.mm_ops_pending || mmo.applying || isPausedActions(PAUSE_ACTION_REPLICA)) return;
-    if (cmd->module_cmd || (cmd->flags & (CMD_MOVABLE_KEYS | CMD_NO_MANDATORY_KEYS)) || cmd->proc == execCommand ||
-        cmd->proc == moveCommand || cmd->proc == copyCommand) {
+/* Return 1 if cmd is a script or a function call (EVAL, EVALSHA, FCALL and their read-only forms). */
+static int mmoScriptCommand(struct serverCommand *cmd) {
+    return cmd->proc == evalCommand || cmd->proc == evalShaCommand || cmd->proc == evalRoCommand ||
+           cmd->proc == evalShaRoCommand || cmd->proc == fcallCommand || cmd->proc == fcallroCommand;
+}
+
+/* Apply the pending frames that the command cmd with argv in the database dbid can see (mmOpsFlushPendingClient()). */
+static void mmoFlushForCommand(struct serverCommand *cmd, robj **argv, int argc, int dbid) {
+    if (mmoScriptCommand(cmd)) {
+        mmoFlushKeysOf(cmd, argv, argc, dbid, 0);
+        return;
+    }
+    if (cmd->module_cmd || (cmd->flags & (CMD_MOVABLE_KEYS | CMD_NO_MANDATORY_KEYS)) || cmd->proc == moveCommand ||
+        cmd->proc == copyCommand) {
         mmOpsFlushPending();
         return;
     }
@@ -3372,9 +3437,52 @@ void mmOpsFlushPendingClient(client *c) {
             mmOpsFlushPending();
         return;
     }
+    mmoFlushKeysOf(cmd, argv, argc, dbid, 1);
+}
+
+/* EXEC: apply the pending frames of the watched keys of c (a pending frame of a watched key then fails the EXEC, as
+ * before the slices) and of the keys of each queued command. */
+static void mmoFlushWatchedKey(serverDb *db, robj *key) {
+    mmoKey *k = server.mm_ops_pending ? mmoKeyGet(db->id, key, 0) : NULL;
+    if (k == NULL || k->npend == 0) return;
+    mmoKeyFlush(k);
+    mmoKeyDropIfEmpty(k);
+}
+
+static void mmoFlushForExec(client *c) {
+    if (c->mstate == NULL) return;
+    forEachWatchedKey(c, mmoFlushWatchedKey);
+    int dbid = c->db->id;
+    for (int j = 0; j < c->mstate->count && server.mm_ops_pending; j++) {
+        multiCmd *mc = &c->mstate->commands[j];
+        if (mc->cmd->proc == selectCommand) {
+            long long id;
+            if (mc->argc > 1 && getLongLongFromObject(mc->argv[1], &id) == C_OK && id >= 0 && id < server.dbnum) dbid = (int)id;
+            continue;
+        }
+        mmoFlushForCommand(mc->cmd, mc->argv, mc->argc, dbid);
+    }
+}
+
+/* Before a client command (call()), with pending frames that wait for the next slices: a command with keys applies the
+ * pending frames of its keys, so it reads and writes each key as if the batch had applied in one step. A script or a
+ * function call applies the pending frames of its declared keys, and each command that it runs applies the pending
+ * frames of its own keys (this function runs again in call()): before, a script applied all pending frames, and on a
+ * node that catches up each FCALL stopped the event loop for many rewinds. EXEC applies the pending frames of the
+ * watched keys and of the keys of its queued commands. A command that can use keys that are not in its arguments
+ * (module commands, commands with movable keys, MOVE and COPY to another database), or a command without keys that
+ * reads or writes the data, or that can save it (admin commands: SAVE, BGSAVE, SYNC, DEBUG, SHUTDOWN), applies all
+ * pending frames. Other commands without keys (INFO, SELECT, MULTI, PUBLISH) apply none: INFO then shows the pending
+ * keys (mm_ops_pending_keys). */
+void mmOpsFlushPendingClient(client *c) {
+    struct serverCommand *cmd = c->cmd;
+    if (!server.mm_ops_pending || mmo.applying || isPausedActions(PAUSE_ACTION_REPLICA)) return;
     int unit = server.execution_nesting == 0;
     if (unit) enterExecutionUnit(1, 0);
-    mmoFlushKeysOf(cmd, c->argv, c->argc, c->db->id);
+    if (cmd->proc == execCommand)
+        mmoFlushForExec(c);
+    else
+        mmoFlushForCommand(cmd, c->argv, c->argc, c->db->id);
     if (unit) {
         exitExecutionUnit();
         postExecutionUnitOperations();
@@ -3386,7 +3494,7 @@ void mmOpsFlushPendingClient(client *c) {
  * pending frames. The other keys keep their pending frames to the end of the batch. */
 void mmOpsFlushPendingFor(struct serverCommand *cmd, robj **argv, int argc, int dbid) {
     if (!server.mm_ops_pending || mmo.applying) return;
-    mmoFlushKeysOf(cmd, argv, argc, dbid);
+    mmoFlushKeysOf(cmd, argv, argc, dbid, 1);
 }
 
 /* Apply MMOP of an RREPLAY frame. A write that is not newer than the full write of its target is lost.
@@ -3591,6 +3699,9 @@ static void mmoFreeElems(sds *elems, int n) {
     zfree(elems);
 }
 
+static int mmoFoldKeeps(mmoKey *k, size_t pos, robj *payload, mmoEntry ***e, size_t *n, robj **now);
+static int mmoFoldKept(mmoKey *k, mmoSavedKey *sk);
+
 static void mmoSaveKey(mmoSaved *s, mmoKey *k, struct serverCommand *cmd, robj **argv, int argc) {
     size_t pos = mmoUpper(k, s->ts, s->tb);
     mmoSavedKey sk = {0};
@@ -3598,6 +3709,11 @@ static void mmoSaveKey(mmoSaved *s, mmoKey *k, struct serverCommand *cmd, robj *
     sk.key_level = 1;
     if (cmd) sk.nelems = mmoWriteElems(cmd, argv, argc, &sk.elems, &sk.elem_kind);
     if (pos < k->n && sk.nelems && mmoTailIsLocal(k, pos, sk.elem_kind, s->ts, s->tb)) sk.key_level = 0;
+    if (pos < k->n && mmo.fold_payload && sk.nelems == 0 && mmoFoldKeeps(k, pos, mmo.fold_payload, &sk.e, &sk.n, &sk.now)) {
+        s->keys = zrealloc(s->keys, sizeof(mmoSavedKey) * (s->nkeys + 1));
+        s->keys[s->nkeys++] = sk;
+        return;
+    }
     sk.e = pos < k->n ? mmoUndoTail(k, pos, sk.key_level, sk.elem_kind, sk.elems, sk.nelems, &sk.n) : NULL;
     s->keys = zrealloc(s->keys, sizeof(mmoSavedKey) * (s->nkeys + 1));
     s->keys[s->nkeys++] = sk;
@@ -3721,6 +3837,9 @@ void mmOpsRestoreNewer(void *saved) {
         } else {
             mmoDropOldPrefix(k);
             for (int m = 0; m < sk->nelems; m++) mmoDropOldElem(k, sk->elems[m]);
+            if (sk->now && !sk->retype && mmoFoldKept(k, sk)) goto next;
+            if (sk->now) decrRefCount(sk->now);
+            sk->now = NULL;
             if (sk->retype) mmoRetypeTake(k, sk);
             mmoEmit em = {0};
             em.key_level = sk->key_level || sk->retype;
@@ -3737,6 +3856,7 @@ void mmOpsRestoreNewer(void *saved) {
             zfree(em.puts);
             mmoKeyDropIfEmpty(k);
         }
+    next:
         sdsfree(sk->mk);
         mmoFreeElems(sk->elems, sk->nelems);
     }
@@ -4796,13 +4916,182 @@ static void mmoFoldListMake(void) {
     zfree(c);
 }
 
+/* Return 1 if the fold of k keeps its entries from pos to the end (the newer entries) without a rewind
+ * (mmoFoldDirect()): the key is a string without a TTL, no TTL write or TTL undo of the key is newer than these
+ * entries, each of them is a string write that is not a full write, did not make or expire the key, is not INCREX and
+ * is not in a run of HyperLogLog writes, and the oldest of them is fresh (the freshness of a string write depends only on
+ * its clock, so the newer ones are fresh too). Then the runs of these entries on the value at the clock of the fold
+ * give the current value and the same undo records again. */
+static int mmoFoldDirectOk(mmoKey *k, size_t pos) {
+    if (pos >= k->n || k->ttl_undo_tb) return 0;
+    serverDb *db = createDatabaseIfNeeded(k->dbid);
+    robj *o = dbFind(db, objectGetVal(k->key));
+    if (o == NULL || o->type != OBJ_STRING || getExpire(db, k->key) != -1) return 0;
+    for (size_t i = pos; i < k->n; i++) {
+        mmoEntry *en = mmoAt(k, i);
+        if (en->kind != MMO_STRING || (en->flags & (MMO_CREATED | MMO_EXPIRED | MMO_HLLRUN)) || mmoIsHll(en) ||
+            en->cmd == MMO_CMD_INCREX || mmoIsFullWrite(en))
+            return 0;
+    }
+    if (!mmoFresh(k, mmoAt(k, pos))) return 0;
+    mmTtlWrite *w = NULL;
+    int nw = replicationMMTtlWritesAfter(k->dbid, k->key, mmoAt(k, pos)->ts, mmoAt(k, pos)->tb, &w);
+    replicationMMTtlWritesFree(w, nw);
+    return nw == 0;
+}
+
+/* The fold of k at the clock ts for mmoFoldDirectOk(): the value at ts comes from the undo records of the newer entries
+ * on a copy of the value (mmoUndoOnValue()), the fold writes it (replicationMMFoldValue()), and then the key gets its
+ * current value again and the log gets the newer entries back with their undo records, without a run of each entry.
+ * Before, the fold undid and ran again half of multi-master-ops-key-max-entries entries in the data, and with the send
+ * of the result it stopped the event loop for 150 ms and more. The changes of the fold are one execution unit, so the
+ * content and epoch digests see only the change of the clocks of the key. */
+static void mmoFoldDirect(mmoKey *k, size_t pos, uint64_t ts) {
+    int dbid = k->dbid;
+    serverDb *db = createDatabaseIfNeeded(dbid);
+    robj *key = k->key;
+    incrRefCount(key);
+    robj *dec = getDecodedObject(dbFind(db, objectGetVal(key)));
+    robj *now = createRawStringObject(objectGetVal(dec), sdslen(objectGetVal(dec)));
+    robj *at = createRawStringObject(objectGetVal(dec), sdslen(objectGetVal(dec)));
+    decrRefCount(dec);
+    long long expire = -1;
+    size_t n = k->n - pos;
+    mmoEntry **e = zmalloc(sizeof(mmoEntry *) * n);
+    for (size_t i = n; i > 0; i--) {
+        e[i - 1] = mmoAt(k, pos + i - 1);
+        at = mmoUndoOnValue(at, &expire, e[i - 1], key, dbid);
+        mmoRemoveAt(k, pos + i - 1);
+    }
+    int unit = server.execution_nesting == 0;
+    if (unit) enterExecutionUnit(1, 0);
+    replicationMMFoldValue(dbid, key, ts, at, -1);
+    if (at) decrRefCount(at);
+    server.rreplay_exec_depth++;
+    mmoKey *nk = mmoKeyGet(dbid, key, 1);
+    mmoCtx ctx;
+    mmoBegin(&ctx, e[n - 1]->ts);
+    if (dbFind(db, objectGetVal(key)))
+        setKey(NULL, db, key, &now, SETKEY_KEEPTTL | SETKEY_ALREADY_EXIST | SETKEY_NO_SIGNAL);
+    else
+        dbAdd(db, key, &now);
+    mmoEnd(&ctx);
+    mmoEmit em = {0};
+    em.key_level = 1;
+    for (size_t i = 0; i < n; i++) {
+        mmoInsertSorted(nk, e[i]);
+        mmoEmitPut(&em, e[i]);
+    }
+    zfree(e);
+    mmoEmitChange(nk, &em);
+    zfree(em.puts);
+    mmoKeyDropIfEmpty(nk);
+    server.rreplay_exec_depth--;
+    if (unit) {
+        exitExecutionUnit();
+        postExecutionUnitOperations();
+    }
+    mmo.key_folds_direct++;
+    decrRefCount(key);
+}
+
+/* The value of a DUMP payload of a string (NULL: not a valid string payload). */
+static robj *mmoLoadStringPayload(robj *payload) {
+    uint16_t rdbver = 0;
+    if (!sdsEncodedObject(payload) ||
+        verifyDumpPayload(objectGetVal(payload), sdslen(objectGetVal(payload)), &rdbver) == C_ERR)
+        return NULL;
+    rio r;
+    rioInitWithBuffer(&r, objectGetVal(payload));
+    if (rdbLoadObjectType(&r) != RDB_TYPE_STRING) return NULL;
+    robj *o = rdbLoadObject(RDB_TYPE_STRING, &r, NULL, -1, NULL, RDBFLAGS_NONE, 0);
+    if (o == NULL) return NULL;
+    robj *d = getDecodedObject(o);
+    decrRefCount(o);
+    return d;
+}
+
+/* Before the fold of a peer (MMFOLD with the DUMP payload of a string without a TTL) on a key with newer entries from
+ * pos (mmOpsSaveNewer()): if the fold keeps them without a rewind (mmoFoldDirectOk()) and their undo records on a copy
+ * of the value give the value of the fold, remove them from the log without an undo. *e and *n get them, *now a copy of
+ * the current value. Return 1 if so. The value of the key after the fold and the runs of the entries is then the
+ * current value (mmoFoldKept()). Else return 0 and change nothing: the entries go back with an undo and a run of
+ * each. */
+static int mmoFoldKeeps(mmoKey *k, size_t pos, robj *payload, mmoEntry ***e, size_t *n, robj **now) {
+    if (!mmoFoldDirectOk(k, pos)) return 0;
+    robj *fold = mmoLoadStringPayload(payload);
+    if (fold == NULL) return 0;
+    robj *dec = getDecodedObject(dbFind(createDatabaseIfNeeded(k->dbid), objectGetVal(k->key)));
+    robj *at = createRawStringObject(objectGetVal(dec), sdslen(objectGetVal(dec)));
+    long long expire = -1;
+    for (size_t i = k->n; i > pos && at; i--) at = mmoUndoOnValue(at, &expire, mmoAt(k, i - 1), k->key, k->dbid);
+    int same = at && sdslen(objectGetVal(at)) == sdslen(objectGetVal(fold)) &&
+               memcmp(objectGetVal(at), objectGetVal(fold), sdslen(objectGetVal(fold))) == 0;
+    if (at) decrRefCount(at);
+    decrRefCount(fold);
+    if (!same) {
+        decrRefCount(dec);
+        return 0;
+    }
+    *now = createRawStringObject(objectGetVal(dec), sdslen(objectGetVal(dec)));
+    decrRefCount(dec);
+    *n = k->n - pos;
+    *e = zmalloc(sizeof(mmoEntry *) * *n);
+    for (size_t i = *n; i > 0; i--) {
+        (*e)[i - 1] = mmoAt(k, pos + i - 1);
+        mmoRemoveAt(k, pos + i - 1);
+    }
+    return 1;
+}
+
+/* After the fold of a peer that mmoFoldKeeps() accepted: the key gets the value it had before the fold, and the log
+ * gets the newer entries back with their undo records, without a run of each entry. Return 1 if so, 0 if the key is not
+ * a string any more (then the entries run again on the value of the fold). */
+static int mmoFoldKept(mmoKey *k, mmoSavedKey *sk) {
+    serverDb *db = createDatabaseIfNeeded(k->dbid);
+    robj *o = dbFind(db, objectGetVal(k->key));
+    if (o && (o->type != OBJ_STRING || getExpire(db, k->key) != -1)) return 0;
+    mmoCtx ctx;
+    mmoBegin(&ctx, sk->e[sk->n - 1]->ts);
+    robj *now = sk->now;
+    sk->now = NULL;
+    if (o)
+        setKey(NULL, db, k->key, &now, SETKEY_KEEPTTL | SETKEY_ALREADY_EXIST | SETKEY_NO_SIGNAL);
+    else
+        dbAdd(db, k->key, &now);
+    mmoEnd(&ctx);
+    mmoEmit em = {0};
+    em.key_level = 1;
+    for (size_t i = 0; i < sk->n; i++) {
+        mmoInsertSorted(k, sk->e[i]);
+        mmoEmitPut(&em, sk->e[i]);
+    }
+    zfree(sk->e);
+    mmoEmitChange(k, &em);
+    zfree(em.puts);
+    mmoKeyDropIfEmpty(k);
+    mmo.peer_folds_direct++;
+    return 1;
+}
+
+/* Run a fold of a peer (mmFoldApply() in replication.c) with its DUMP payload: a payload of a string without a TTL can
+ * keep the newer entries of the key without a rewind (mmoFoldKeeps()). payload NULL ends it. */
+void mmOpsFoldPayload(robj *payload) {
+    mmo.fold_payload = payload;
+}
+
 /* Fold the entries of k that are not newer than the entry at pos - 1 (pos > 0): undo the newer entries, so the value is
  * the value at the clock of the fold, fold it (replicationMMFold()), apply the newer entries again and send the result to
- * the AOF and the replicas (the fold goes there as a write of the full key). A partial write that is not newer than the
- * fold and comes later is lost on all nodes. */
+ * the AOF and the replicas (the fold goes there as a write of the full key). The newer entries of a plain string stay
+ * without a rewind (mmoFoldDirect()). A partial write that is not newer than the fold and comes later is lost on all
+ * nodes. */
 static void mmoFoldOlder(mmoKey *k, size_t pos) {
     uint64_t ts = mmoAt(k, pos - 1)->ts;
     pos = mmoFirstNotOlder(k, ts + 1);
+    if (mmoFoldDirectOk(k, pos)) {
+        mmoFoldDirect(k, pos, ts);
+        return;
+    }
     int dbid = k->dbid;
     robj *key = k->key;
     incrRefCount(key);
@@ -4977,9 +5266,14 @@ char *mmOpsInfo(char *info) {
                         "mm_ops_gc_marks:%lu\r\n"
                         "mm_ops_pending_keys:%lu\r\n"
                         "mm_ops_held_keys:%lu\r\n"
-                        "mm_ops_holds:%llu\r\n",
+                        "mm_ops_holds:%llu\r\n"
+                        "mm_ops_key_folds_direct:%llu\r\n"
+                        "mm_ops_peer_folds_direct:%llu\r\n"
+                        "mm_ops_emits_skipped:%llu\r\n"
+                        "mm_ops_lazy_free_entries:%llu\r\n",
                         mmOpsKeyCount(), mmo.entries, mmo.rewinds, mmo.key_rewinds, mmo.undone, mmo.lost, mmo.gc_removed, mmo.commuted, mmo.scanned, mmo.folds,
                         mmo.folded, (unsigned long long)mmo.gc_floor, mmo.summed, mmo.batches, mmo.batched, mmo.key_folds,
                         mmo.folds_below_floor, mmOpsGcMarkCount(), mmo.pending ? listLength(mmo.pending) : 0UL, mmo.held_keys,
-                        mmo.holds);
+                        mmo.holds, mmo.key_folds_direct, mmo.peer_folds_direct, mmo.emits_skipped,
+                        (unsigned long long)mmo.free_n);
 }

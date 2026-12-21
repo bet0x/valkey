@@ -465,8 +465,9 @@ Other fields (among others):
 - `mm_ops_pending_keys`: keys with late string frames of an input batch that wait for the next turns of the event loop.
   The keys of a batch apply one at a time in the 20 ms slices; one key always applies whole, so a turn can take the
   time of one rewind of a key at `multi-master-ops-key-max-entries` (100 to 250 ms at 100000 entries). No newer input
-  of a link applies before them; a client command applies the pending frames of its keys first (a command that can use
-  any key, such as MULTI/EXEC, a script, SCAN or DEBUG, applies all of them), and the GC and the epoch digest wait
+  of a link applies before them; a client command applies the pending frames of its keys first (EXEC: the keys of its
+  queued commands and its watched keys; a script: its declared keys, and each command of the script the keys of that
+  command; a command that can use any key, such as SCAN, KEYS or DEBUG, applies all of them), and the GC and the epoch digest wait
 - `mm_ops_held_keys`, `mm_ops_holds`: pending keys on hold now, and holds since the start. In a catch-up the late
   frames of a key with a long log (a rewind of more than 32768 newer entries) come in many input batches; the key
   keeps them pending until they pay for one rewind (64 newer entries for each frame), so the catch-up cost is linear
@@ -486,6 +487,24 @@ Other fields (among others):
   old `DEL` (note 24); the GC removes them
 - `mm_ops_summed`: entries of the logs of partial writes that a full sync with merge applied or removed as one counter
   write for a run of counter writes of the same target
+- `mm_ops_key_folds_direct`, `mm_ops_peer_folds_direct`: folds of this node and folds of a peer that kept the newer
+  entries of a string log without a rewind (a string without a TTL whose newer entries are plain partial writes: the
+  value at the clock of the fold comes from their undo records on a copy). Other folds undo the newer half of the log
+  and apply it again (100 ms and more at 100000 entries)
+- `mm_ops_emits_skipped`: rewinds that did not build the record of their key and its log, because nothing receives it
+  (the AOF is off, and no slot export or background iteration runs). The replicas and the peers get the frames, not
+  this record
+- `mm_ops_lazy_free_entries`: entries that the GC or a fold removed from the logs and that wait to be freed; the node
+  frees them before each sleep of the event loop, at most 1 ms in each turn
+
+With `latency-monitor-threshold` above 0, a multi-master node also records the time of its own steps in
+`LATENCY LATEST` and `LATENCY HISTORY`, so a slow client reply shows the step that stopped the event loop:
+`mm-eventloop` (one turn of the event loop), `mm-link-input` (the input of the peer and primary links in one turn),
+`mm-pending-slice` (the pending keys at the start of a turn), `mm-pending-client` (the pending frames that a client
+command applies first), `mm-gc-cron` (the GC step, with its parts `mm-gc-replica-ops`, `mm-gc-feed`, `mm-gc-fold`,
+`mm-gc-key-clocks`, `mm-gc-elems`, `mm-gc-lists`, `mm-gc-ops`), `mm-switch-cron`, `mm-epoch-cron`,
+`mm-replication-cron`, `mm-content-cron`, `mm-flow-cron` (the other periodic steps), and `mm-merge-gap` (the time between two turns of the event loop in a full sync with
+merge). Without multi-master these events do not occur.
 
 Role output:
 

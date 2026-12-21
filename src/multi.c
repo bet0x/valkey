@@ -593,6 +593,18 @@ int isWatchedKeyExpired(client *c) {
     return 0;
 }
 
+/* Call fn for each key that the client c watches (multi-master: EXEC applies their pending frames first). */
+void forEachWatchedKey(client *c, void (*fn)(serverDb *db, robj *key)) {
+    listIter li;
+    listNode *ln;
+    if (!c->mstate) return;
+    listRewind(&c->mstate->watched_keys, &li);
+    while ((ln = listNext(&li))) {
+        watchedKey *wk = listNodeValue(ln);
+        fn(wk->db, wk->key);
+    }
+}
+
 /* "Touch" a key, so that if this key is being WATCHed by some client the
  * next EXEC will fail. */
 void touchWatchedKey(serverDb *db, robj *key) {
