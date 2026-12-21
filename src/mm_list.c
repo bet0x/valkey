@@ -2931,9 +2931,10 @@ static int mmlWalkValues(mmListState *st, robj *o, int check) {
     return ok;
 }
 
-/* Set the state of a key from its binary form (RDB AUX field, MVCCSTATE LIST, slot migration). The list of the key is
- * already loaded: it gives the value hashes of the inserted IDs. */
-int mmListLoadState(const char *mvcc_key, size_t keylen, const char *buf, size_t len) {
+/* Set the state of a key from its binary form (RDB AUX field, MVCCSTATE LIST, slot migration, merge). The list value
+ * gives the value hashes of the inserted IDs: list, if not NULL (a merge takes the state before the load adds the value
+ * to the database), else the list of the key in the database. */
+int mmListLoadState(const char *mvcc_key, size_t keylen, const char *buf, size_t len, robj *list) {
     mmListState *st = mmlDecode(buf, len);
     if (st == NULL) return C_ERR;
     if (mml.states == NULL) mml.states = dictCreate(&mmlStateDictType);
@@ -2948,8 +2949,8 @@ int mmListLoadState(const char *mvcc_key, size_t keylen, const char *buf, size_t
         dictAdd(mml.states, sdsdup(mk), st);
     }
     st->mk = sdsdup(mk);
-    robj *o = mmlStateList(st);
-    if (o && listTypeLength(o) == st->len) {
+    robj *o = list ? list : mmlStateList(st);
+    if (o && o->type == OBJ_LIST && listTypeLength(o) == st->len) {
         mmlWalkValues(st, o, 0);
         mmlDigestRecalc(st);
     }
@@ -3660,7 +3661,7 @@ int mmListMerge(int dbid, robj *key, robj *peer_val, const char *peer_state, siz
             replicationMMExecLocal(dbid, argv, 2);
         }
         sds enc = mmlEncode(ps);
-        mmListLoadState(mk, sdslen(mk), enc, sdslen(enc));
+        mmListLoadState(mk, sdslen(mk), enc, sdslen(enc), NULL);
         replicationMMAofListState(mk, sdslen(mk));
         sdsfree(enc);
         mmListState *ns = mmlFindState(mk);

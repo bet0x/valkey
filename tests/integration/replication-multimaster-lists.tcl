@@ -804,6 +804,46 @@ start_server {overrides {save {}}} {
         $A del mml:od mml:ld
     }
 
+    # mml:tv: B writes a string, then A (without the string) pushes a list. In the merge of B the newer list of A wins
+    # the type conflict as a full key, and B takes the list state of A before the load adds the list value.
+    test {MM lists: a list of the peer that wins a full sync with merge over a key of another type keeps the value hashes of its elements} {
+        $A del mml:tv
+        wait_for_condition 50 50 {
+            [$B exists mml:tv] == 0
+        } else {
+            fail "the delete did not replicate"
+        }
+        $A replicaof no one
+        $B replicaof no one
+        $B set mml:tv s
+        after 2
+        $A rpush mml:tv x y z
+        $A debug change-repl-id
+        $B replicaof add $A_host $A_port
+        wait_for_condition 100 100 {
+            [status $B master_link_status] eq {up} && [status $B mm_merge_in_progress] == 0
+        } else {
+            fail "B did not sync from A"
+        }
+        assert_equal {x y z} [$B lrange mml:tv 0 -1]
+        assert_equal OK [$B debug mm-digest-check]
+        $B debug change-repl-id
+        $A replicaof add $B_host $B_port
+        wait_for_condition 100 100 {
+            [status $A master_link_status] eq {up} && [mml_same [list $A $B] mml:tv]
+        } else {
+            fail "the merge differs: A=[$A lrange mml:tv 0 -1] B=[$B lrange mml:tv 0 -1]"
+        }
+        assert_equal OK [$A debug mm-digest-check]
+        assert_equal OK [$B debug mm-digest-check]
+        wait_for_condition 100 100 {
+            [status $A mm_digest] eq [status $B mm_digest]
+        } else {
+            fail "the digests differ: A=[status $A mm_digest] B=[status $B mm_digest]"
+        }
+        $A del mml:tv
+    }
+
     test {MM lists: a merge of lists from before multi-master (no list IDs) converges, and list writes after it converge} {
         $A replicaof no one
         $B replicaof no one

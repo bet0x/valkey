@@ -2462,7 +2462,7 @@ static int mvccMergePeerOps(int dbid, sds key, robj **valp, long long *expire, c
 static void mvccMergeOpsEnd(const rdbSaveInfo *rsi);
 static int mvccMergeLoadedCollection(serverDb *db, sds key, robj *val, long long expire, const rdbSaveInfo *rsi);
 static void mvccListGcFeedReplicas(uint64_t cutoff, const char *item);
-static void mvccMergeTakePeerList(int dbid, robj *keyobj, const rdbSaveInfo *rsi);
+static void mvccMergeTakePeerList(int dbid, robj *keyobj, robj *val, const rdbSaveInfo *rsi);
 static void mvccLoadRdbListStates(const rdbSaveInfo *rsi);
 static void mvccLoadRdbOpsStates(const rdbSaveInfo *rsi);
 static int mvccListAuxDecode(sds aux, const char **mk, size_t *mklen, const char **enc, size_t *enclen);
@@ -2594,7 +2594,7 @@ static void mvccLoadRdbListStates(const rdbSaveInfo *rsi) {
         const char *mk, *enc;
         size_t mklen, enclen;
         if (listNodeValue(ln) == NULL) continue;
-        if (mvccListAuxDecode(listNodeValue(ln), &mk, &mklen, &enc, &enclen) != C_OK || mmListLoadState(mk, mklen, enc, enclen) != C_OK) bad++;
+        if (mvccListAuxDecode(listNodeValue(ln), &mk, &mklen, &enc, &enclen) != C_OK || mmListLoadState(mk, mklen, enc, enclen, NULL) != C_OK) bad++;
     }
     if (bad) serverLog(LL_WARNING, "MM list: %lu list states of the RDB are not valid. These lists get base IDs at their next write.", bad);
 }
@@ -10958,7 +10958,7 @@ void mvccstateCommand(client *c) {
             sds mk = objectGetVal(c->argv[j + 1]), enc = objectGetVal(c->argv[j + 2]);
             if (sdslen(enc) == 0)
                 mmListDropState(mk, sdslen(mk));
-            else if (mmListLoadState(mk, sdslen(mk), enc, sdslen(enc)) != C_OK)
+            else if (mmListLoadState(mk, sdslen(mk), enc, sdslen(enc), NULL) != C_OK)
                 break;
             if (c->id != CLIENT_ID_AOF) replicationMMAofListState(mk, sdslen(mk));
             j += 3;
@@ -12658,11 +12658,12 @@ static sds mvccFindPeerList(const rdbSaveInfo *rsi, sds mvcc_key) {
 }
 
 /* The peer value of a key won the merge as a full key: the key gets the list state of the peer, or none (a later list
- * write makes it with the key clock as base clock). */
-static void mvccMergeTakePeerList(int dbid, robj *keyobj, const rdbSaveInfo *rsi) {
+ * write makes it with the key clock as base clock). val is the peer value that the load adds after this call, or NULL
+ * if the peer has no such key: the list state takes the value hashes of its elements from it. */
+static void mvccMergeTakePeerList(int dbid, robj *keyobj, robj *val, const rdbSaveInfo *rsi) {
     sds mvcc_key = mvccComposeKey(dbid, keyobj);
     sds peer_state = mvccFindPeerList(rsi, mvcc_key);
-    if (peer_state == NULL || mmListLoadState(mvcc_key, sdslen(mvcc_key), peer_state, sdslen(peer_state)) != C_OK)
+    if (peer_state == NULL || mmListLoadState(mvcc_key, sdslen(mvcc_key), peer_state, sdslen(peer_state), val) != C_OK)
         mmListDropState(mvcc_key, sdslen(mvcc_key));
     replicationMMAofListState(mvcc_key, sdslen(mvcc_key));
     sdsfree(mvcc_key);
@@ -13188,7 +13189,7 @@ static int mvccMergeLoadedKey(serverDb *db, sds key, robj *val, long long *expir
     meta.tie_break = mtb;
     mvccMergeTakePeerValue(db->id, keyobj, pe, &pv, &meta, ttl_peer ? preg : lreg, val->type, 1);
     zfree(mtb);
-    mvccMergeTakePeerList(db->id, keyobj, rsi);
+    mvccMergeTakePeerList(db->id, keyobj, val, rsi);
     if (fold.ts) mvccStampFoldClock(db->id, keyobj, fold.ts, fold.tie_break, local == NULL, 1);
     zfree(fold.tie_break);
     if (clock_before) changes = mvccMergeNoteKeyClockChange(db->id, keyobj, clock_before, 1, 1);
@@ -13241,7 +13242,7 @@ static int mvccMergeTombstone(int dbid, robj *keyobj, const rdbSaveInfo *rsi, sd
     meta.tie_break = mtb;
     mvccMergeTakePeerValue(dbid, keyobj, pe, &pv, &meta, final_expire, -1, 0);
     zfree(mtb);
-    mvccMergeTakePeerList(dbid, keyobj, rsi);
+    mvccMergeTakePeerList(dbid, keyobj, NULL, rsi);
     return local != NULL;
 }
 

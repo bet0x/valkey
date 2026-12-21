@@ -64,7 +64,7 @@ void mmListRestoreNewer(void *saved);
 
 int mmListHasState(const char *mvcc_key, size_t len);
 char *mmListEncodeState(const char *mvcc_key, size_t len);
-int mmListLoadState(const char *mvcc_key, size_t keylen, const char *buf, size_t len);
+int mmListLoadState(const char *mvcc_key, size_t keylen, const char *buf, size_t len, struct serverObject *list);
 int mmListApplyBase(const char *mvcc_key, size_t keylen, uint64_t ts, const char *origin);
 int mmListMerge(int dbid, struct serverObject *key, struct serverObject *peer_val, const char *peer_state, size_t peer_len, uint64_t peer_ts, const char *peer_tie_break);
 void mmListDropState(const char *mvcc_key, size_t len);
