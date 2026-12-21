@@ -555,6 +555,51 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 }
 }
 
+# A delete of a string key that only the peer (B) got, and a newer TTL write or a newer value write that keeps the TTL
+# on the local side (A). The local key clock is newer than the tombstone of B, but the value or the TTL of A is older
+# than the delete. The replay of the delete removes the older part (a key with an older value goes, an older TTL
+# goes), and the merge must give the same result. The key r:v has the delete on A and the newer TTL write on B.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no mvcc-tombstone-max-age 0 repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no mvcc-tombstone-max-age 0 repl-diskless-sync-delay 0}} {
+    test {MM full sync merge applies a delete of the peer that is older than a newer TTL write of a local string} {
+        set nodeA [srv -1 client]
+        set nodeB [srv 0 client]
+        set peerA [valkey_client -1]
+        set peerB [valkey_client]
+        set far [expr {[clock milliseconds] + 3600000}]
+        foreach p [list $peerA $peerB] {
+            $p select 9
+            assert_equal OK [$p replconf capa rreplay-peer]
+            mm_apply $p s:v {{100 SET KEY v}}
+            mm_apply $p s:t [list {100 SET KEY v} [list 150 PEXPIREAT KEY $far]]
+            mm_apply $p r:v {{100 SET KEY v}}
+        }
+        mm_apply $peerB s:v {{200 DEL KEY}}
+        mm_apply $peerA s:v [list [list 300 PEXPIREAT KEY $far]]
+        mm_apply $peerB s:t {{200 DEL KEY}}
+        mm_apply $peerA s:t {{300 SET KEY w KEEPTTL}}
+        mm_apply $peerA r:v {{200 DEL KEY}}
+        mm_apply $peerB r:v [list [list 300 PEXPIREAT KEY $far]]
+        $nodeA select 9
+        assert_equal v [$nodeA get s:v]
+        assert_equal $far [$nodeA pexpiretime s:t]
+        $nodeA replicaof [srv 0 host] [srv 0 port]
+        wait_for_condition 100 100 {
+            [status $nodeA master_link_status] eq {up} && [status $nodeA mm_merge_in_progress] == 0
+        } else {
+            fail "nodeA did not sync from nodeB"
+        }
+        assert_equal 0 [$nodeA exists s:v]
+        assert_equal w [$nodeA get s:t]
+        assert_equal -1 [$nodeA pexpiretime s:t]
+        assert_equal 0 [$nodeA exists r:v]
+        assert_equal OK [$nodeA debug mm-digest-check]
+        $peerA close
+        $peerB close
+    }
+}
+}
+
 start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no mvcc-tombstone-max-age 0 repl-diskless-sync-delay 0}} {
 start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no mvcc-tombstone-max-age 0 repl-diskless-sync-delay 0}} {
     test {MM full sync merge resolves type conflicts as the replay does} {

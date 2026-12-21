@@ -2452,6 +2452,7 @@ static void mvccRepairSequenceKey(int dbid, robj *keyobj);
 static void mvccMergePendingCollections(const rdbSaveInfo *rsi);
 static int mvccMergeCollectionAtTombstone(int dbid, robj *keyobj, const rdbSaveInfo *rsi, sds mvcc_key, uint64_t ts);
 static int mvccMergeOldPeerTombstone(int dbid, robj *keyobj, const rdbSaveInfo *rsi, sds mvcc_key, uint64_t ts);
+static int mvccMergeOldPeerValueTombstone(int dbid, robj *keyobj, const rdbSaveInfo *rsi, sds mvcc_key);
 static int mvccMergeLocalTombstoneNewer(int dbid, robj *keyobj, const rdbSaveInfo *rsi);
 static void mvccMergeNoteLoadedKey(int dbid, sds key, robj *val);
 static void mvccMergeFreeLoadedKeys(void);
@@ -7380,6 +7381,11 @@ static void mvccMergeRdbState(const rdbSaveInfo *rsi) {
         } else if (mvccMergeOldPeerTombstone((int)dbid, keyobj, rsi, mvcc_key, *clockp)) {
             mvccMergeCollectionAtTombstone((int)dbid, keyobj, rsi, mvcc_key, *clockp);
             old_deletes++;
+        } else if (mvccMergeOldPeerValueTombstone((int)dbid, keyobj, rsi, mvcc_key)) {
+            sds before = mvccKeyClockSnapshot((int)dbid, keyobj);
+            deleted += mvccMergeTombstone((int)dbid, keyobj, rsi, mvcc_key, *clockp);
+            int exists = dbFind(createDatabaseIfNeeded((int)dbid), objectGetVal(keyobj)) != NULL;
+            mvccMergeNoteKeyClockChange((int)dbid, keyobj, before, exists, mvccGcRemoves(*clockp));
         }
         decrRefCount(keyobj);
     }
@@ -13327,6 +13333,24 @@ static int mvccMergeOldPeerTombstone(int dbid, robj *keyobj, const rdbSaveInfo *
     mvccKeyElems *pe = mvccFindPeerKeyElems(rsi, mvcc_key);
     if (pe && pe->key.ts == ts && mvccTieBreakEqual(pe->key.tie_break, tb)) return 1;
     return mvccClockIsNewer(ts, tb, &le->reset);
+}
+
+/* A peer key clock that is not newer than the local key clock, of a key that is not a collection or a list here, with
+ * an element entry: a newer TTL write (or a newer value write that keeps the TTL) of this node gives the key clock, and
+ * the value clock or the TTL clock can be older. Return 1 if the peer value clock or the peer TTL clock is newer than
+ * the local one. A peer value that the load compared (mvccMergeLoadedKey()) left no newer peer clock, so the peer has
+ * no such key: the tombstone of a delete that this node did not get. The merge with the tombstone
+ * (mvccMergeTombstone()) then removes the older value or the older TTL, as the replay of the delete does
+ * (mvccKeyIsFresh(), mvccApplyOldStringDelete()). */
+static int mvccMergeOldPeerValueTombstone(int dbid, robj *keyobj, const rdbSaveInfo *rsi, sds mvcc_key) {
+    robj *local = dbFind(createDatabaseIfNeeded(dbid), objectGetVal(keyobj));
+    if (local == NULL || local->type == OBJ_LIST || mvccIsCollection(local) || mvccGetKeyElems(dbid, keyobj, 0) == NULL) return 0;
+    mvccClock pv, pm, lv, lm;
+    long long pexp, lexp, reg;
+    mvccMergeKeySide(dbid, keyobj, rsi, mvcc_key, -1, &pv, &pm, &pexp, &reg);
+    mvccMergeKeySide(dbid, keyobj, NULL, NULL, -1, &lv, &lm, &lexp, &reg);
+    if (pv.ts != 0 && mvccLoadedClockWins(&pv, &lv) && !mvccClockEqual(&pv, &lv)) return 1;
+    return pm.ts != 0 && mvccLoadedClockWins(&pm, &lm) && !mvccClockEqual(&pm, &lm);
 }
 
 /* Return 1 if cmd changes the elements of a list (LPUSH, LPOP, LMOVE and so on). Stream entries are elements with clocks. */
