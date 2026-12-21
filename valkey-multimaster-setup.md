@@ -1135,7 +1135,8 @@ active-replica yes
 multi-master yes
 # One node of each other cluster. The node reads the slot map of that cluster with CLUSTER SLOTS.
 multi-master-peers "10.0.1.10:7000"
-# Seconds between two reads of the slot map of a peer cluster. A -MMMOVED reply also starts a read.
+# Seconds between two reads of the slot map of a peer cluster. A -MMMOVED reply also starts a read, and a link to a
+# node of the map that is down starts a read at once (then one each second while it is down).
 multi-master-peers-map-interval 10
 ```
 
@@ -1160,6 +1161,9 @@ Checks (`INFO multimaster` on a primary):
   have no owner. Give each node an address (`CLUSTER MEET` or `cluster-announce-ip`) for this case.
 - `mm_cluster_moved_rejected`, `mm_cluster_moved_frames`: frames for a slot that moved in the peer cluster, sent again
   to the new owner.
+- `mm_cluster_map_reads`: reads of a slot map that started (`mm_cluster_map_refreshes`: maps read with success). A link
+  to a node of a map that is down starts a read at once, and one each second while it is down, so a failover in a peer
+  cluster does not wait for `multi-master-peers-map-interval`.
 - `mm_cluster_merge`, `mm_cluster_merges`, `mm_cluster_merge_failures`, `mm_cluster_merges_served`: full syncs with merge
   between clusters. A node merges an RDB of a peer node when the peer lost frames for it (queue overflow, frames without
   a known owner), and at the first contact with a peer origin. The merge takes only the keys of the slots of the node.

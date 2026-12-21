@@ -2562,3 +2562,23 @@ mm_start_two_clusters 1 1 1 0 {tags {"repl external:skip cluster"}} {
         assert_equal 0 [s -2 mm_divergence_detected]
     }
 }
+
+# Cluster A: A0 owns all slots. Cluster B: B0 0-5461 (R 1), B1 (R 2), B2 (R 3), R 4 replicates B0. A0 has B0 as seed.
+mm_start_two_clusters 1 0 3 1 {tags {"repl external:skip cluster"}} {
+    test "MM cluster: a link error starts a read of the slot map of the peer cluster at once" {
+        R 0 CONFIG SET multi-master-peers-map-interval 3600
+        wait_for_condition 100 100 {
+            [mm_cluster_peers_ready 0 1] && [s 0 upstream_runtime_entries] == 3 && [s 0 active_upstream_runtime_links] == 3
+        } else {
+            fail "A0 does not have its three links"
+        }
+        after 1500
+        set reads [s 0 mm_cluster_map_reads]
+        exec kill -9 [srv -1 pid]
+        wait_for_condition 25 100 {
+            [s 0 mm_cluster_map_reads] > $reads
+        } else {
+            fail "the link error did not start a map read: [s 0 mm_cluster_map_reads] reads, $reads before"
+        }
+    }
+}

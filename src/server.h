@@ -2652,6 +2652,7 @@ struct valkeyServer {
     unsigned long long mm_cluster_moved_rejected;                /* Cluster mode: frames rejected with -MMMOVED, because this node does not own their slot. */
     unsigned long long mm_cluster_moved_frames;                  /* Cluster mode: frames of this node sent again to another node after -MMMOVED. */
     unsigned long long mm_cluster_map_refreshes;                 /* Cluster mode: slot maps read from the peer clusters. */
+    unsigned long long mm_cluster_map_reads;                     /* Cluster mode: reads of a slot map of a peer cluster that started. */
     unsigned long long mm_merge_skipped_db_keys;                 /* Keys of a merge RDB in a database that this node does not have. */
     uint64_t **mvcc_slot_flush_clock;                            /* Cluster mode: for each DB, NULL or the flush clock of each slot. */
     int multi_master_no_forward;                                 /* If enabled, do not forward received replay frames. */

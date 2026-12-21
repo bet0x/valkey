@@ -19749,6 +19749,7 @@ static void mmPeerClusterConnect(mmPeerCluster *pc, const char *host, int port) 
 
 /* Read the map. A replica of the standalone node of the map named its primary (follow): read it first. */
 static void mmPeerClusterStartRefresh(mmPeerCluster *pc) {
+    server.mm_cluster_map_reads++;
     const char *host;
     int port;
     mmPeerClusterSourceAddr(pc, &host, &port);
@@ -20627,6 +20628,17 @@ int replicationMMMergeKeepsNodeFloor(void) {
     return mmClusterProto() || (mm_merge != NULL && mm_merge->state == MM_MERGE_LOADING);
 }
 
+/* Return 1 if the link to a node of the map of a peer cluster is down (a link error, or no connection yet): the node
+ * can have failed, so the map is read again at once, and each second while the link is down (C3). A link that waits
+ * for mm-unlink does not count. */
+static int mmPeerClusterLinkDown(mmPeerCluster *pc) {
+    for (int i = 0; i < pc->nodes_count; i++) {
+        valkeyUpstreamRuntime *runtime = pc->nodes[i].runtime;
+        if (runtime && !runtime->mm_unlink_sent && !upstreamRuntimeLinkIsUp(runtime)) return 1;
+    }
+    return 0;
+}
+
 /* Each second: the peer clusters of multi-master-peers, their slot maps, and the links to the owners of the slots of
  * this node. If multi-master is not active (a replica), there are no links. */
 static void mmClusterCron(void) {
@@ -20652,8 +20664,7 @@ static void mmClusterCron(void) {
             mmPeerClusterStartRefresh(pc);
             continue;
         }
-        int due = server.unixtime - pc->map_time >= server.mm_cluster_map_interval ||
-                  (pc->standalone_map && pc->nodes_count == 1 && pc->nodes[0].runtime && !upstreamRuntimeLinkIsUp(pc->nodes[0].runtime));
+        int due = server.unixtime - pc->map_time >= server.mm_cluster_map_interval || mmPeerClusterLinkDown(pc);
         int probe = pc->standalone_map && pc->alts_count > 0 && server.unixtime - pc->probe_time >= server.mm_cluster_map_interval &&
                     (!due || pc->probe_turn);
         if (probe && unlinked < 0) unlinked = mmClusterHasUnlinkedOrigins();
@@ -20709,6 +20720,7 @@ sds replicationMMClusterInfo(sds info) {
     info = sdscatprintf(info,
                         "mm_cluster_peer_clusters:%lu\r\n"
                         "mm_cluster_map_refreshes:%llu\r\n"
+                        "mm_cluster_map_reads:%llu\r\n"
                         "mm_cluster_moved_rejected:%llu\r\n"
                         "mm_cluster_moved_frames:%llu\r\n"
                         "mm_cluster_moved_lost:%llu\r\n"
@@ -20725,7 +20737,7 @@ sds replicationMMClusterInfo(sds info) {
                         "mm_mesh_left_origins:%lu\r\n"
                         "mm_mesh_left_dropped:%llu\r\n"
                         "mm_mesh_left_refused:%llu\r\n",
-                        server.mm_peer_clusters ? listLength(server.mm_peer_clusters) : 0, server.mm_cluster_map_refreshes,
+                        server.mm_peer_clusters ? listLength(server.mm_peer_clusters) : 0, server.mm_cluster_map_refreshes, server.mm_cluster_map_reads,
                         server.mm_cluster_moved_rejected, server.mm_cluster_moved_frames, mm_cluster_moved_lost, mm_cluster_merges,
                         mm_cluster_merge_failures, mm_cluster_merges_served, mm_cluster_synced ? dictSize(mm_cluster_synced) : 0,
                         (unsigned long long)mm_cluster_claim, mmClusterClaimHold(NULL), mm_cluster_unlinks_sent, mm_cluster_unlinks_received,
