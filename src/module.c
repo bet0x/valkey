@@ -4191,6 +4191,15 @@ int VM_GetSelectedDb(ValkeyModuleCtx *ctx) {
  *
  *  * VALKEYMODULE_CTX_FLAGS_LOADING: Server is loading RDB/AOF
  *
+ *  * VALKEYMODULE_CTX_FLAGS_MERGE_LOADING: The server loads data that it merges
+ *    into the local data (multi-master full sync with merge), from the start
+ *    of the load to the end event of the load (VALKEYMODULE_SUBEVENT_LOADING_ENDED
+ *    or VALKEYMODULE_SUBEVENT_LOADING_FAILED). The keys that the loaded data does
+ *    not have stay, and the merge can change keys after the end event, without
+ *    keyspace notifications. A module that keeps state for the keys must not
+ *    take the state of the loaded data in place of its own state, and must
+ *    build its state again from the keys after the load.
+ *
  *  * VALKEYMODULE_CTX_FLAGS_REPLICA_IS_STALE: No active link with the primary.
  *
  *  * VALKEYMODULE_CTX_FLAGS_REPLICA_IS_CONNECTING: The replica is trying to
@@ -4259,6 +4268,7 @@ int VM_GetContextFlags(ValkeyModuleCtx *ctx) {
         flags |= VALKEYMODULE_CTX_FLAGS_ASYNC_LOADING;
     else if (server.loading)
         flags |= VALKEYMODULE_CTX_FLAGS_LOADING;
+    if (server.mm_merge_loading) flags |= VALKEYMODULE_CTX_FLAGS_MERGE_LOADING;
 
     /* Maxmemory and eviction policy */
     if (server.maxmemory > 0 && (!server.primary_host || !server.repl_replica_ignore_maxmemory)) {

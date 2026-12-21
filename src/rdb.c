@@ -3948,7 +3948,9 @@ emptykey:
  *
  * Multi-master: a full sync with merge (RDBFLAGS_MM_MERGE) fails the slot migrations before the loading flag is set.
  * A merge does not replace the data, so a failed import must remove the keys that it received, and
- * finishSlotMigrationJob() does not remove them during a load. */
+ * finishSlotMigrationJob() does not remove them during a load.
+ * A replication load of a multi-master node (each one merges) sets server.mm_merge_loading, which modules see as
+ * VALKEYMODULE_CTX_FLAGS_MERGE_LOADING until stopLoading() fired the end event. */
 void startLoading(size_t size, int rdbflags, int async) {
     if (rdbflags & RDBFLAGS_MM_MERGE) clusterFailSlotMigrationsBeforeMerge();
 
@@ -3963,6 +3965,7 @@ void startLoading(size_t size, int rdbflags, int async) {
     server.rdb_last_load_keys_loaded = 0;
     blockingOperationStarts();
     if (rdbflags & RDBFLAGS_MM_MERGE) replicationMMMergeLoadStarts();
+    server.mm_merge_loading = (rdbflags & RDBFLAGS_REPLICATION) && server.active_replica && server.multi_master;
 
     /* Cleanup slot migrations (we need a clean state for the incoming load) */
     if (!(rdbflags & RDBFLAGS_MM_MERGE)) clusterCleanSlotImportsBeforeLoad();
@@ -4003,7 +4006,7 @@ void updateLoadingFileName(char *filename) {
     rdbFileBeingLoaded = filename;
 }
 
-/* Loading finished */
+/* Loading finished. server.mm_merge_loading stays set for the end event of the modules. */
 void stopLoading(int success) {
     server.loading = 0;
     server.async_loading = 0;
@@ -4015,6 +4018,7 @@ void stopLoading(int success) {
     /* Fire the loading modules end event. */
     moduleFireServerEvent(VALKEYMODULE_EVENT_LOADING,
                           success ? VALKEYMODULE_SUBEVENT_LOADING_ENDED : VALKEYMODULE_SUBEVENT_LOADING_FAILED, NULL);
+    server.mm_merge_loading = 0;
 }
 
 void startSaving(int rdbflags) {

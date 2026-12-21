@@ -2608,6 +2608,7 @@ struct valkeyServer {
     uint64_t mm_feed_ts;                                         /* Clock of the command that propagateNow() sends, or 0. */
     int mm_held_links;                                           /* A multi-master link kept frames during a load (canParseCommand(), replicationMMLoadPostpones()). */
     int mm_merging;                                              /* Depth of replicationMergeRdbMVCCState(): a merge of a peer RDB is in progress. */
+    int mm_merge_loading;                                        /* 1 from the start of a load that merges into the local data to the end event of the load. */
     int mm_flow_control;                                         /* multi-master-flow-control: hold client writes while a link to a peer lags. */
     int mm_merge_step_delay;                                     /* Microseconds of sleep for each 1024 steps of a full sync merge (hidden, test only). */
     int mm_flow_max_lag;                                         /* multi-master-flow-max-lag: apply lag (ms) of a link to a peer that holds client writes, 0: none. */
