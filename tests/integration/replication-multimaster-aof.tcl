@@ -640,7 +640,8 @@ start_server {overrides {save {} appendonly yes appendfsync always}} {
 # test makes this AOF state without timing: it cuts the AOF of B at its size before the last frames, after the ACKs.
 # B continues the AOF with the replication offsets, so the restart restores its replication ID and offset and tries a
 # partial sync. The ID is the own ID of B, which A does not have, so A refuses it: B does a full sync with merge, and
-# the restart repair gets back the frames of A and the own writes of B that the AOF lost.
+# the restart repair gets back the frames of A and the own writes of B that the AOF lost. B sends the data cover of its
+# AOF with the PSYNC: a filtered RDB of A has the lost writes (A sends all keys if the cover is below its GC limit).
 start_server {tags {"repl external:skip"} overrides {save {}}} {
 start_server {overrides {save {} appendonly yes appendfsync everysec aof-replication-offset yes aof-use-rdb-preamble yes}} {
     set A [srv -1 client]
@@ -696,6 +697,7 @@ start_server {overrides {save {} appendonly yes appendfsync everysec aof-replica
 
         set partial_ok [status $A sync_partial_ok]
         set full [status $A sync_full]
+        set covers [expr {[status $A mm_merge_filter_rdbs] + [status $A mm_merge_filter_refused]}]
         set from [count_log_lines 0]
         set froma [count_log_lines -1]
         restart_server 0 true false
@@ -707,6 +709,10 @@ start_server {overrides {save {} appendonly yes appendfsync everysec aof-replica
         wait_for_log_messages -1 {"*Partial resynchronization not accepted: Replication ID mismatch*"} $froma 1 10
         assert_equal $partial_ok [status $A sync_partial_ok]
         assert_morethan [status $A sync_full] $full
+        assert_morethan [expr {[status $A mm_merge_filter_rdbs] + [status $A mm_merge_filter_refused]}] $covers
+        if {[status $B mm_merge_filtered] > 0} {
+            assert_morethan_equal [status $B mm_merge_filtered_keys] 100
+        }
         for {set i 0} {$i < 50} {incr i} {
             assert_equal a$i [$B get pa:$i]
             assert_equal b$i [$B get pb:$i]
@@ -990,5 +996,123 @@ start_server {overrides {save {} appendonly yes appendfsync always active-replic
         assert_equal $digest [$B debug digest]
         $A config set requirepass ""
     }
+}
+}
+
+# Wait until each node of nodes has its primary link and all its forward links up, and a write on each node is on all
+# nodes.
+proc mm_aof_mesh_ready {nodes key} {
+    wait_for_condition 300 100 {
+        [llength [lsearch -all -inline -not -exact [lmap n $nodes {expr {[status $n master_link_status] eq {up} && [status $n active_upstream_runtime_links] == [llength $nodes] - 1}}] 1]] == 0
+    } else {
+        fail "the mesh did not connect"
+    }
+    foreach n $nodes { $n incr $key }
+    wait_for_condition 200 50 {
+        [llength [lsearch -all -inline -not -exact [lmap n $nodes {expr {[$n get $key] == [llength $nodes] && [status $n mm_pending_frames] == 0}}] 1]] == 0
+    } else {
+        fail "the writes of the nodes did not apply on all nodes"
+    }
+}
+
+# Wait until the restart repair of node n is complete and the mesh is ready.
+proc mm_aof_repair_done {n nodes key} {
+    wait_for_condition 300 100 {
+        [status $n mm_restart_repair] == 0 && [status $n mm_repair_queue] == 0 && [status $n master_link_status] eq {up}
+    } else {
+        fail "the restart repair did not complete: [$n info multimaster]"
+    }
+    mm_aof_mesh_ready $nodes $key
+}
+
+# A mesh of 3 nodes. C has an AOF and crashes. Its restart repair merges from A and B (step 1), then A and B merge from
+# C (step 2). The data cover of C after the AOF load is the cover of its last data cover record (MVCCSTATE DCOVER), so
+# the RDBs of step 1 have only the keys that C does not have. In step 2 the RDB of C goes to A and B in one BGSAVE
+# (repl-diskless-sync-delay): it leaves out the keys that both of them have (the lowest cover of each origin).
+# In the second test the status of C is not ok in each sample while its restart repair runs, also between the merges
+# of step 1 (the primary link is up, and the next merge waits in the repair queue).
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} appendonly yes appendfsync always active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    set A [srv -2 client]
+    set B [srv -1 client]
+    set C [srv 0 client]
+    set h [srv 0 host]
+    set ap [srv -2 port]
+    set bp [srv -1 port]
+    set cp [srv 0 port]
+
+    test {MM AOF: the restart repair after a crash merges filtered RDBs, also one RDB of the node for two upstreams} {
+        $A replicaof add $h $bp
+        $B replicaof add $h $ap
+        $C replicaof add $h $ap
+        $C replicaof add $h $bp
+        $A replicaof add $h $cp
+        $B replicaof add $h $cp
+        mm_aof_mesh_ready [list $A $B $C] rr:ready1
+        $C bgrewriteaof
+        waitForBgrewriteaof $C
+        foreach n [list $A $B $C] tag {a b c} {
+            $n eval {for i=0,99 do server.call('set','rr:'..ARGV[1]..':'..i,'v'..i) end} 0 $tag
+        }
+        mm_aof_mesh_ready [list $A $B $C] rr:ready2
+        set records [status $C mm_data_cover_aof_records]
+        mm_aof_mesh_ready [list $A $B $C] rr:ready3
+        wait_for_condition 100 100 {[status $C mm_data_cover_aof_records] > $records} else {
+            fail "C wrote no data cover record to its AOF"
+        }
+        set af [status $A mm_merge_filtered]
+        set bf [status $B mm_merge_filtered]
+        $C config set repl-diskless-sync-delay 2
+        $C config rewrite
+        exec kill -9 [srv 0 pid]
+        restart_server 0 true false
+        set C [srv 0 client]
+        verify_log_message 0 "*queued frames can be lost. Repair: a merge from each upstream*" 0
+        assert_morethan [status $C mm_data_cover_aof_loaded] 0
+        mm_aof_repair_done $C [list $A $B $C] rr:ready4
+        assert_equal 2 [status $C mm_merge_filtered]
+        assert_lessthan [status $C mm_merge_filtered_keys] 20
+        assert_morethan_equal [status $C mm_merge_filtered_skipped] 600
+        assert_equal {1 1} [list [status $C mm_merge_filter_rdbs] [status $C mm_merge_filter_shared]]
+        assert_equal 0 [status $C mm_merge_filter_refused]
+        assert_equal [list [expr {$af + 1}] [expr {$bf + 1}]] [list [status $A mm_merge_filtered] [status $B mm_merge_filtered]]
+        foreach n [list $A $B $C] {
+            assert_equal {v99 v99 v99} [list [$n get rr:a:99] [$n get rr:b:99] [$n get rr:c:99]]
+        }
+        wait_for_digest_match [list $A $B $C]
+    }
+
+    test {MM AOF: the status of a node is not ok while its restart repair runs} {
+        $A eval {for i=0,99 do server.call('set','rs:a:'..i,'v'..i) end} 0
+        mm_aof_mesh_ready [list $A $B $C] rs:ready1
+        $C config set repl-diskless-sync-delay 0
+        $C config rewrite
+        exec kill -9 [srv 0 pid]
+        restart_server 0 true false
+        set C [srv 0 client]
+        set samples 0
+        set repair_ok {}
+        set statuses {}
+        while 1 {
+            set info [$C info multimaster]
+            set repair [getInfoProperty $info mm_restart_repair]
+            set st [getInfoProperty $info mm_status]
+            if {$repair == 0 && [getInfoProperty $info mm_repair_queue] == 0 && $st eq {ok}} break
+            incr samples
+            if {$repair != 0 && [lsearch -exact $statuses $st] < 0} { lappend statuses $st }
+            if {$repair != 0 && $st eq {ok}} { lappend repair_ok $repair }
+            if {$samples > 3000} { fail "the restart repair did not complete: [$C info multimaster]" }
+            after 10
+        }
+        assert_equal {} $repair_ok
+        assert_morethan [llength [lsearch -all -exact $statuses syncing]] 0
+        mm_aof_repair_done $C [list $A $B $C] rs:ready2
+        foreach n [list $A $B $C] {
+            assert_equal v99 [$n get rs:a:99]
+        }
+        wait_for_digest_match [list $A $B $C]
+    }
+}
 }
 }

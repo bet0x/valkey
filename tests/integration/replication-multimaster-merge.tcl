@@ -1721,3 +1721,59 @@ start_server {overrides {save {} repl-diskless-sync-delay 0}} {
 }
 }
 }
+
+# A and B are a mesh, and A has C as upstream. C does a full sync with merge from A (C sends no cover, so the RDB has
+# all keys) and the RDB child of A is slow (rdb-key-save-delay). C is a new upstream of A, so C asks A to merge from C
+# (REPLICAOF C on the link): A does a full sync with merge from C while its RDB child sends the full sync of C. The RDB
+# of C for A is filtered by the cover of A and is small, so the merge keeps the RDB child of A: the full sync of C
+# continues and is not done again.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 repl-diskless-load disabled}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 repl-diskless-load disabled}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 repl-diskless-load disabled}} {
+    set A [srv -2 client]
+    set B [srv -1 client]
+    set C [srv 0 client]
+    set h [srv 0 host]
+    set ap [srv -2 port]
+    set bp [srv -1 port]
+    set cp [srv 0 port]
+
+    test {MM merge: a full sync with merge of a small RDB keeps the RDB child of a full sync to the same peer} {
+        $A replicaof add $h $bp
+        $B replicaof add $h $ap
+        foreach n [list $A $B] {
+            wait_for_condition 100 100 {[status $n master_link_status] eq {up}} else {fail "the mesh did not connect"}
+        }
+        $A eval {for i=0,999 do server.call('set','kc:'..i,'v'..i) end} 0
+        wait_for_condition 100 50 {[$B get kc:999] eq {v999} && [status $B mm_pending_frames] == 0} else {
+            fail "B did not get the keys of A"
+        }
+        $A replicaof add $h $cp
+        wait_for_condition 100 100 {[status $A active_upstream_runtime_links] == 2 && [$C get kc:999] eq {v999}} else {
+            fail "C did not merge the keys of A"
+        }
+        wait_for_condition 100 100 {[status $A rdb_bgsave_in_progress] == 0 && [status $C rdb_bgsave_in_progress] == 0} else {
+            fail "an RDB child did not end"
+        }
+        $C debug mm-merge-cover-off 1
+        $A config set rdb-key-save-delay 10000
+        set full [status $A sync_full]
+        set kept [status $A mm_merge_kept_rdb_children]
+        $C replicaof add $h $ap
+        wait_for_condition 300 50 {[status $A master_port] == $cp && [status $A master_link_status] eq {up} && [status $A mm_merge_in_progress] == 0} else {
+            fail "A did not merge from C"
+        }
+        assert_equal [expr {$kept + 1}] [status $A mm_merge_kept_rdb_children]
+        assert_equal 1 [status $A rdb_bgsave_in_progress]
+        $A config set rdb-key-save-delay 0
+        wait_for_condition 300 100 {[status $A rdb_bgsave_in_progress] == 0 && [status $C master_link_status] eq {up} && [status $C mm_merge_in_progress] == 0} else {
+            fail "C did not complete its full sync"
+        }
+        assert_equal [expr {$full + 1}] [status $A sync_full]
+        $C debug mm-merge-cover-off 0
+        foreach n [list $A $B $C] { assert_equal v999 [$n get kc:999] }
+        wait_for_digest_match [list $A $B $C]
+    }
+}
+}
+}

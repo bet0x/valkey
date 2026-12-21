@@ -1721,8 +1721,10 @@ long long serverCron(struct aeEventLoop *eventLoop, long long id, void *clientDa
     /* Start a scheduled AOF rewrite if this was requested by the user while
      * a BGSAVE was in progress. We don't start the rewrite if there is an
      * active child process (to avoid multiple concurrent fork children) or if
-     * a forkless save is in progress (to avoid potential copy-on-write). */
-    if (!hasActiveSaveOrChild() && server.aof_rewrite_scheduled && !aofRewriteLimited()) {
+     * a forkless save is in progress (to avoid potential copy-on-write).
+     * A multi-master restart repair defers it (replicationMMRestartRepairDefersChildren()). */
+    if (!hasActiveSaveOrChild() && server.aof_rewrite_scheduled && !aofRewriteLimited() &&
+        !replicationMMRestartRepairDefersChildren()) {
         rewriteAppendOnlyFileBackground();
     }
 
@@ -1735,8 +1737,9 @@ long long serverCron(struct aeEventLoop *eventLoop, long long id, void *clientDa
 
     /* Forked script debugging sessions are not the active child, and an idle
      * one can live indefinitely, so they must not postpone the save points and
-     * the automatic AOF rewrite. */
-    if (!had_child && !hasActiveSaveOrChild()) {
+     * the automatic AOF rewrite. A multi-master restart repair defers them
+     * (replicationMMRestartRepairDefersChildren()). */
+    if (!had_child && !hasActiveSaveOrChild() && !replicationMMRestartRepairDefersChildren()) {
         /* If there is not a background saving/rewrite in progress check if
          * we have to save/rewrite now. */
         for (j = 0; j < server.saveparamslen; j++) {
@@ -7159,6 +7162,8 @@ static sds genMultiMasterInfoString(sds info) {
             "mm_switch_dropped:%llu\r\n", server.mm_switch_dropped,
             "mm_merge_filter_rdbs:%llu\r\n", server.mm_merge_filter_rdbs,
             "mm_merge_filter_refused:%llu\r\n", server.mm_merge_filter_refused,
+            "mm_merge_filter_shared:%llu\r\n", server.mm_merge_filter_shared,
+            "mm_merge_kept_rdb_children:%llu\r\n", server.mm_merge_kept_rdb_children,
             "mm_merge_filtered:%llu\r\n", server.mm_merge_filtered,
             "mm_merge_filtered_keys:%llu\r\n", server.mm_merge_filtered_keys,
             "mm_merge_filtered_skipped:%llu\r\n", server.mm_merge_filtered_skipped,

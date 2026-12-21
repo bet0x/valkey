@@ -340,7 +340,8 @@ The section starts with a summary for a quick check (for example a health check 
     `+MMDIVERGED` to `REPLCONF mm-digest` while it sees the divergence (`mm_diverged_origins`, `mm_divergence_detected`)
   - `no_peers`: no peer is configured
   - `degraded`: a peer link is not up
-  - `syncing`: a peer link needs a full sync or a repair of lost frames
+  - `syncing`: a peer link needs a full sync or a repair of lost frames, a restart repair runs (`mm_restart_repair`),
+    or a repair sync waits in the repair queue (`mm_repair_queue`)
   - `ok`
 
   A hold of flow control (note 21) is not a state of `mm_status`: the status stays (for example `ok`) while the
@@ -1010,7 +1011,11 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
     too (an entry `+D=<data epoch>` in the cover claims), and the replica takes them only while it has the data epoch
     of that primary (from its RDB or from `+MMSWITCH`). A new process of an origin (boot went back) sets its data cover
     to 0. A start that can have lost own frames (no clean shutdown save, or no data and no `mm-node.local` with the
-    origin ID of `multi-master-origin-id`) has no own data cover until the restart repair merged from the upstreams.
+    origin ID of `multi-master-origin-id`) keeps the data covers of the loaded save (own origin included; none without
+    data) until the restart repair merged from the upstreams: links, stream claims and relay claims do not raise them
+    in that time, because the old process can have acknowledged frames that the save does not have. With the AOF on,
+    the node writes its data covers to the AOF each second when they change (`MVCCSTATE DCOVER`, and after each start
+    of an AOF rewrite), so the AOF load takes the last record (each write that it counts is in the AOF before it).
     After a clean shutdown each link keeps its `mm-data-from` clock (AUX `mm-link-data`), so the frames of the saved
     queue raise the data cover of the upstream again. With `multi-master-no-forward` the stream of the primary sends
     only the data cover of the primary itself. `MM-SWITCH` sends the data covers (progress starts with `+D,`). Older
@@ -1025,20 +1030,32 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
     `mm_data_cover_unanchored` (direct links without `mm-data-from`), `mm_data_cover_floor_unknown`, `mm_data_epoch`,
     `mm_data_epoch_primary`, `mm_data_cover_link_raises`, `mm_data_cover_merge_raises`, `mm_data_cover_stream_raises`,
     `mm_data_cover_relay_raises` (relay claims that raised a data cover), `mm_data_cover_relay_claims` (claims sent),
-    `mm_data_cover_relay_ignored` (entries not taken: another process, no sync, or a data cover below the base).
+    `mm_data_cover_relay_ignored` (entries not taken: another process, no sync, a data cover below the base, or a start
+    that can have lost own frames), `mm_data_cover_aof_records` (`MVCCSTATE DCOVER` records written),
+    `mm_data_cover_aof_loaded` (records loaded).
     `DEBUG MM-STREAM-DROP <count>` drops the next frames of the stream of the primary, and `DEBUG MM-MERGE-COVER-OFF 1`
     sends no data covers with `PSYNC` (tests only).
     Filtered merge RDB: a node that can claim its cover also sends its data covers with each `PSYNC` (`... MM-COVER
-    <origin>:<data cover>,...`; not in a restart repair, while unsynced, in cluster mode, during a failover, with a
-    diverged origin or with a divergence repair in its queue). If the full sync with merge goes to this node alone, on
-    a socket, and the data cover of the node for each origin is at or above the GC clock of the peer (or the last clock
-    of that origin), the peer leaves out each key whose clocks (key, elements, op log) are all at or below that data
-    cover (log line "leaves out the keys whose writes the replica has"). Keys without a clock, list keys and all MVCC
+    <origin>:<data cover>,...`; also in a restart repair, with the data covers of the loaded save; not after a start
+    without data before its first full sync, in cluster mode, during a failover, with a diverged origin or with a
+    divergence repair in its queue). If the RDB goes on a socket, each replica of the RDB sent its data covers, and the
+    lowest data cover of these replicas for each origin is at or above the GC clock of the peer (or the last clock of
+    that origin), the peer leaves out each key whose clocks (key, elements, op log) are all at or below that data cover
+    (log line "leaves out the keys whose writes the replica has", or "... of N replicas" for one RDB to more than one
+    replica, for example the two upstreams of a node in step 2 of its restart repair). Keys without a clock, list keys and all MVCC
     AUX state of the kept keys stay in the RDB. Else the RDB has all keys (log line "has all keys" with the reason). A
     first contact and a divergence repair send no cover, so all keys. An older peer ignores `MM-COVER` and sends all
     keys; an older replica sends no `MM-COVER` and gets all keys. `INFO multimaster`: `mm_merge_filter_rdbs` /
-    `mm_merge_filter_refused` (filtered and refused RDBs of this node as peer), `mm_merge_filtered` (filtered RDBs that
-    this node loaded), `mm_merge_filtered_keys` / `mm_merge_filtered_skipped` (keys in them and keys left out).
+    `mm_merge_filter_refused` (filtered and refused RDBs of this node as peer), `mm_merge_filter_shared` (of the filtered
+    RDBs, those for more than one replica), `mm_merge_filtered` (filtered RDBs that this node loaded),
+    `mm_merge_filtered_keys` / `mm_merge_filtered_skipped` (keys in them and keys left out).
+    A full sync with merge does not stop an RDB child of the node if the received RDB is at most 1/16 of the used
+    memory (a disk load): the merge does not replace the data, so only the copy-on-write stays. Often that child sends
+    a full sync to the same peer (a new node asks its upstream to merge from it while it gets its first full sync from
+    that upstream), and a stop made the peer start that sync again. `INFO multimaster`: `mm_merge_kept_rdb_children`.
+    While a restart repair runs (at most 120 s from its start), the node starts no `save` point BGSAVE and no automatic
+    or scheduled AOF rewrite: each merge of the repair stops such a child and the syncs that the upstreams ask for in
+    step 2 waited for it. They start when the repair ends.
     A full sync with merge that changes the data gives the node a new replication ID and closes its replicas, but not
     its own primary when that primary is also its replica: that replica follows the old ID. After a drop of its link it
     continues with a `PSYNC` with the old ID (only the same origin and the same process of it, or its next process

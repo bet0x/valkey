@@ -152,8 +152,11 @@ static int mm_cover_unsynced = 0;
 /* Data cover (spec 007 D15). floor_unknown: a start that can have lost own frames (data of this origin ID without the
  * mark of a clean shutdown, or no data while mm-node.local has this origin ID); until the restart repair merged from
  * each upstream (or the first full sync with merge from a primary, without a restart repair) the own frames of the
- * last process are not known, so the forward links send no REPLCONF mm-data-from and the own data cover is 0. floor:
- * then the clock at that point, a floor of each mm-data-from.
+ * last process are not known, so the forward links send no REPLCONF mm-data-from, the own data cover is own_loaded,
+ * and the frames that the last process applied and acknowledged can be lost too, so no link or stream claim raises a
+ * data cover (only a merge does). floor: then the clock at that point, a floor of each mm-data-from.
+ * own_loaded: the own data cover of the save that this node loaded at startup (AUX mm-data-cover of the RDB or of the
+ * AOF base, or the last MVCCSTATE DCOVER record of the AOF): each own write up to it is in the loaded data.
  * epoch: the data epoch of this node, in its stream claims. It changes when the data of this node can get writes that
  * its stream does not carry, without a new replication ID (multi-master-no-forward). primary_epoch: the data epoch of
  * the primary whose data this node has at each point of the stream (a full sync from it, or a primary switch without a
@@ -161,6 +164,7 @@ static int mm_cover_unsynced = 0;
 static struct {
     int floor_unknown;
     uint64_t floor;
+    uint64_t own_loaded;
     char epoch[MM_DCOVER_EPOCH_LEN];
     char primary_epoch[MM_DCOVER_EPOCH_LEN];
     unsigned long long stream_raises;
@@ -171,6 +175,8 @@ static struct {
     unsigned long long relay_claims;
     unsigned long long relay_ignored;
     dict *relay_synced;
+    unsigned long long aof_records;
+    unsigned long long aof_loaded;
 } mm_dcover;
 
 /* Return 1 if the RDB has the multi-master state of another node: its origin ID is not the one of mm-node.local (a copy
@@ -2933,6 +2939,8 @@ static int mvccKeyClockAdd(sds mvcc_key, uint64_t *clockp);
 static void mvccStampCommandKeys(struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break);
 static int mvcc_aof_paused;
 static void mmAofMarkSeen(sds state);
+static void mmAofDataCoverLoad(sds value);
+static void mmAofDataCoverRecordAgain(void);
 static void mmCachePrimaryFromStream(const rdbSaveInfo *rsi);
 
 /* Replace the MVCC state with the state of the RDB: key clocks, tie-breaks, flush clocks and element clocks. */
@@ -3674,9 +3682,12 @@ static mmOriginProgress *mmOriginProgressOfLink(client *c) {
  * is newer than each frame that it made before) or REPLCONF mm-data-clock (upstreamRuntimeSendDataClocks()). If the
  * link told its data-from clock (REPLCONF mm-data-from) and the data cover of the origin is at that clock, no write was
  * lost: the data cover moves to clock (spec 007 D15). A frame does not move it: frames can come in another order than
- * their clocks. Not in cluster mode. */
+ * their clocks. Not in cluster mode, and not while the frames of the last process of this node are not known
+ * (mm_dcover.floor_unknown): after a crash this node can lack frames that the origin saw acknowledged. */
 static void mmDataCoverRaise(client *c, mmOriginProgress *p, uint64_t clock) {
-    if (mmClusterProto() || !c->repl_data->mm_data_from_set || p->dcover < c->repl_data->mm_data_from || clock <= p->dcover) return;
+    if (mmClusterProto() || mm_dcover.floor_unknown || !c->repl_data->mm_data_from_set || p->dcover < c->repl_data->mm_data_from ||
+        clock <= p->dcover)
+        return;
     p->dcover = clock;
     mm_dcover.link_raises++;
 }
@@ -6342,7 +6353,8 @@ static void mmDataRelaySynced(const rdbSaveInfo *rsi) {
  * relay made them for this process of this node (boot), and an entry that needs the full sync only if this node merged
  * that sync from the relay. Then each write of the origin in (base, data cover] came on this link before the claim, or
  * was in the data of the relay at the sync: if the data cover of this node is at the base, it moves to the data cover of
- * the claim. Return C_ERR if the value is not valid. */
+ * the claim. Not while the frames of the last process of this node are not known (mm_dcover.floor_unknown), as the
+ * other raises. Return C_ERR if the value is not valid. */
 static int mmDataRelayReceive(client *c, sds value) {
     int nparts = 0;
     sds *parts = sdssplitlen(value, sdslen(value), "|", 1, &nparts);
@@ -6386,7 +6398,7 @@ static int mmDataRelayReceive(client *c, sds value) {
         }
         sds origin = sdsnewlen(e, CONFIG_RUN_ID_SIZE);
         if (strcasecmp(origin, server.mm_origin_id) && strcasecmp(origin, c->repl_data->replica_uuid)) {
-            if (mmDataCoverOf(origin) >= base) {
+            if (!mm_dcover.floor_unknown && mmDataCoverOf(origin) >= base) {
                 mmOriginProgress *p = mmOriginProgressLookup(origin, 1);
                 if (clock > p->dcover) {
                     p->dcover = clock;
@@ -6536,7 +6548,8 @@ static int mmCoverClaimReceive(sds value, int from_stream) {
                 ret = C_ERR;
                 break;
             }
-            if (!data_trusted || mmClusterProto() || !strncasecmp(e, server.mm_origin_id, CONFIG_RUN_ID_SIZE)) continue;
+            if (!data_trusted || mmClusterProto() || mm_dcover.floor_unknown || !strncasecmp(e, server.mm_origin_id, CONFIG_RUN_ID_SIZE))
+                continue;
             sds origin = sdsnewlen(e, CONFIG_RUN_ID_SIZE);
             mmOriginProgress *p = mmOriginProgressLookup(origin, 1);
             if (dcover > p->dcover) {
@@ -6820,15 +6833,19 @@ sds replicationMMCoverInfo(sds info) {
 /* Data cover (spec 007 D15): for each origin, the clock up to which each write of the origin is in the data of this node,
  * a lower bound of the data (the cover of D8 is a bound of the frames for the GC: a frame on the forward link raises it
  * also past writes that the link does not carry). It moves only:
- * - own origin: mvcc_clock (mmDataCoverOwn()), 0 while the own frames of the last process are not known
+ * - own origin: mvcc_clock (mmDataCoverOwn()); while the own frames of the last process are not known, the own data
+ *   cover of the loaded save (mm_dcover.own_loaded)
  * - a forward link of the origin: REPLCONF mm-data-from, then its clock heartbeats and REPLCONF mm-data-clock
- *   (mmDataCoverRaise())
+ *   (mmDataCoverRaise()), not while the frames of the last process are not known (mm_dcover.floor_unknown)
  * - a completed full sync with merge or merge session: the data covers of the RDB (AUX mm-data-cover)
  * - the stream of the primary: the data covers of its stream claims, if the data of this node has the data of the
- *   primary at each point of its stream (mmDataEpochTrusted())
+ *   primary at each point of its stream (mmDataEpochTrusted()), not while mm_dcover.floor_unknown
+ * - the claims of a relay (mmDataRelayReceive()), not while mm_dcover.floor_unknown
+ * - the load of the own save at startup: the RDB, the AOF base and the MVCCSTATE DCOVER records of the AOF
  * The primary switch without a full sync and the filtered merge RDB use it. Not in cluster mode. */
 static uint64_t mmDataCoverOwn(void) {
-    if (!server.active_replica || !server.multi_master || mmClusterProto() || mm_dcover.floor_unknown) return 0;
+    if (!server.active_replica || !server.multi_master || mmClusterProto()) return 0;
+    if (mm_dcover.floor_unknown) return mm_dcover.own_loaded;
     return server.mvcc_clock;
 }
 
@@ -6933,8 +6950,9 @@ static void mmDataMergedLoad(const rdbSaveInfo *rsi) {
     if (entries) sdsfreesplitres(entries, count);
 }
 
-/* Take the data covers of a loaded RDB. replace: the RDB of this node at startup (the values and the data epochs come
- * back). Else a completed merge of a peer RDB (a full sync with merge, a merge session): the data has each write of the
+/* Take the data covers of a loaded RDB. replace: the RDB of this node at startup, its AOF base or an MVCCSTATE DCOVER
+ * record of its AOF (the values and the data epochs come back; the entry of this node becomes mm_dcover.own_loaded).
+ * Else a completed merge of a peer RDB (a full sync with merge, a merge session): the data has each write of the
  * RDB (also a filtered RDB: it leaves out only the keys whose writes this node has), so each origin keeps the higher
  * data cover. The entry of this node is not taken: its own data cover is its clock. from_primary: a full sync from the
  * primary, whose data epoch this node has now. */
@@ -6947,6 +6965,7 @@ static void mmDataCoverLoad(const rdbSaveInfo *rsi, int replace, int from_primar
         dictReleaseIterator(di);
         mmDataEpochPrimary(NULL);
         mmDataMergedLoad(rsi);
+        mm_dcover.own_loaded = 0;
     }
     if (from_primary) mmDataEpochPrimary(NULL);
     sds value = rsi->mm_data_cover_aux;
@@ -6976,6 +6995,8 @@ static void mmDataCoverLoad(const rdbSaveInfo *rsi, int replace, int from_primar
                 if (!replace) raised++;
                 p->dcover = clock;
             }
+        } else if (replace) {
+            mm_dcover.own_loaded = clock;
         }
         sdsfree(origin);
     }
@@ -7051,10 +7072,11 @@ sds replicationMMDataCoverInfo(sds info) {
                         "mm_data_cover_own:%llu\r\nmm_data_cover_stream:%d\r\nmm_data_cover_unanchored:%lu\r\nmm_data_cover_floor_unknown:%d\r\n"
                         "mm_data_epoch:%s\r\nmm_data_epoch_primary:%s\r\n"
                         "mm_data_cover_link_raises:%llu\r\nmm_data_cover_merge_raises:%llu\r\nmm_data_cover_stream_raises:%llu\r\n"
-                        "mm_data_cover_relay_raises:%llu\r\nmm_data_cover_relay_claims:%llu\r\nmm_data_cover_relay_ignored:%llu\r\n",
+                        "mm_data_cover_relay_raises:%llu\r\nmm_data_cover_relay_claims:%llu\r\nmm_data_cover_relay_ignored:%llu\r\n"
+                        "mm_data_cover_aof_records:%llu\r\nmm_data_cover_aof_loaded:%llu\r\n",
                         (unsigned long long)mmDataCoverOwn(), mm_dcover.primary_epoch[0] != '\0', mmDataCoverUnanchored(),
                         mm_dcover.floor_unknown, mmDataEpoch(), mm_dcover.primary_epoch[0] ? mm_dcover.primary_epoch : "-", mm_dcover.link_raises, mm_dcover.merge_raises, mm_dcover.stream_raises,
-                        mm_dcover.relay_raises, mm_dcover.relay_claims, mm_dcover.relay_ignored);
+                        mm_dcover.relay_raises, mm_dcover.relay_claims, mm_dcover.relay_ignored, mm_dcover.aof_records, mm_dcover.aof_loaded);
 }
 
 static int upstreamRuntimeHasUnsentFrames(valkeyUpstreamRuntime *runtime) {
@@ -7328,6 +7350,19 @@ typedef struct mmRepairRequest {
 } mmRepairRequest;
 
 static list *mm_repair_queue = NULL;
+static time_t mm_restart_repair_since = 0;
+
+#define MM_RESTART_REPAIR_DEFER_MAX 120 /* Seconds of a restart repair without save points and automatic AOF rewrites. */
+
+/* Return 1 while a restart repair runs, for at most MM_RESTART_REPAIR_DEFER_MAX seconds from its start: then no save
+ * point BGSAVE and no automatic or scheduled AOF rewrite starts (serverCron()). Each merge of the repair stops such a
+ * child (copy-on-write, replicaBeforeLoadPrimaryRDB()) and it starts again later, and the syncs that the upstreams ask
+ * for in step 2 wait for it, so these children delay the repair. They start when the repair ends, or after the limit
+ * (a repair that waits for an upstream that is down). */
+int replicationMMRestartRepairDefersChildren(void) {
+    return server.active_replica && server.multi_master && server.mm_restart_repair != 0 &&
+           server.unixtime - mm_restart_repair_since < MM_RESTART_REPAIR_DEFER_MAX;
+}
 
 /* Return 1 if this node changes its data out of the order of the frames now or soon: a merge (a full sync with merge),
  * or a repair sync in its queue (the merges of a restart repair and of a divergence repair, and a sync for frames that
@@ -7426,6 +7461,7 @@ void replicationMMStartupRepair(void) {
     }
     if (!mmRepairQueueHasLocal()) return;
     server.mm_restart_repair = 1;
+    mm_restart_repair_since = time(NULL);
     serverLog(LL_WARNING, "Multi-master: the data was not loaded from the last save before a shutdown, so queued frames can be lost. "
                           "Repair: a merge from each upstream, then each upstream merges from this node.");
 }
@@ -7672,7 +7708,8 @@ int replicationMMDivergedOrigins(void) {
  * - no_peers: no peer is configured
  * - degraded: a peer link is not up
  * In cluster mode the peers of a primary are the owners of its slots in the peer clusters (mmClusterHealthPeers()).
- * - syncing: a peer link needs a full sync or a repair of lost frames
+ * - syncing: a peer link needs a full sync or a repair of lost frames, a restart repair runs (mm_restart_repair), or a
+ *   repair sync or merge session waits in the repair queue
  * - ok
  * ready: the node answers reads and writes now (not loading, clock_skew, queue_full or isolated).
  * synced: ready, all peer links are up, no divergence and no sync or repair waits. */
@@ -7697,7 +7734,8 @@ void replicationMMHealth(mmHealth *h) {
         h->peers_configured = 1;
         h->peers_connected = server.repl_state == REPL_STATE_CONNECTED;
     }
-    if (server.repl_state == REPL_STATE_TRANSFER) repair = 1;
+    if (server.repl_state == REPL_STATE_TRANSFER || server.mm_restart_repair || (mm_repair_queue && listLength(mm_repair_queue)))
+        repair = 1;
     int diverged = replicationMMDivergedOrigins() > 0;
     int queue_full = replicationPrimaryReplayQueueIsFull();
     if (!server.active_replica)
@@ -12390,6 +12428,9 @@ void mvccstateCommand(client *c) {
         } else if (!strcasecmp(item, "SHUTDOWN") && j + 1 < c->argc && c->id == CLIENT_ID_AOF && sdsEncodedObject(c->argv[j + 1])) {
             mmAofMarkSeen(objectGetVal(c->argv[j + 1]));
             j += 2;
+        } else if (!strcasecmp(item, "DCOVER") && j + 1 < c->argc && c->id == CLIENT_ID_AOF && sdsEncodedObject(c->argv[j + 1])) {
+            mmAofDataCoverLoad(objectGetVal(c->argv[j + 1]));
+            j += 2;
         } else if (!strcasecmp(item, "FUNCS") && j + 1 < c->argc && sdsEncodedObject(c->argv[j + 1])) {
             if (mmFuncApplySnapshot(objectGetVal(c->argv[j + 1])) != C_OK) break;
             if (c->id != CLIENT_ID_AOF) mmFuncAofWrite(1);
@@ -12743,6 +12784,57 @@ static void mmAofMarkEnd(void) {
                      createStringObjectFromLongLong((long long)server.mvcc_clock)};
     feedAppendOnlyFile(-1, argv, 3);
     for (int i = 0; i < 3; i++) decrRefCount(argv[i]);
+}
+
+static sds mm_aof_dcover_last = NULL;
+
+/* The next data cover record of the AOF is written also if the data covers did not change (a new INCR file). */
+static void mmAofDataCoverRecordAgain(void) {
+    sdsfree(mm_aof_dcover_last);
+    mm_aof_dcover_last = NULL;
+}
+
+/* Each second with the AOF on: write the data covers of this node (spec 007 D15) to the AOF as
+ * MVCCSTATE DCOVER <value of the AUX field mm-data-cover>, if they changed since the last record. Each write that the
+ * data covers count went into the AOF before the record, so the last record of an AOF that a crash cut is a lower
+ * bound of the loaded data, as the AUX field of the AOF base: the restart repair then merges only the keys with writes
+ * after it (replicationMMMergeCover()). No record while the AOF does not have all of the data (aof_repl_offsets_suspended:
+ * a merge with changes, until the next AOF rewrite), after a write error, during a load or a merge, in cluster mode. */
+static void mmAofDataCoverRecord(void) {
+    if (!server.active_replica || !server.multi_master || mmClusterProto() || server.aof_state != AOF_ON ||
+        server.aof_repl_offsets_suspended || server.aof_last_write_status != C_OK || server.loading ||
+        server.mm_merging > 0)
+        return;
+    sds value = replicationMMDataCoverAux();
+    if (mm_aof_dcover_last && !sdscmp(value, mm_aof_dcover_last)) {
+        sdsfree(value);
+        return;
+    }
+    sdsfree(mm_aof_dcover_last);
+    mm_aof_dcover_last = sdsdup(value);
+    robj *argv[3] = {createStringObject("MVCCSTATE", 9), createStringObject("DCOVER", 6), createObject(OBJ_STRING, value)};
+    feedAppendOnlyFile(-1, argv, 3);
+    for (int i = 0; i < 3; i++) decrRefCount(argv[i]);
+    mm_dcover.aof_records++;
+}
+
+/* MVCCSTATE DCOVER of the AOF load: the data covers of the record replace those of the AOF base and of the records
+ * before it (mmDataCoverLoad() with replace). Only a record of this origin ID: the first entry of the value is the
+ * origin that wrote it, and an AOF of another origin ID (a start without the RDB base of the AOF) keeps the values of
+ * its base. */
+static void mmAofDataCoverLoad(sds value) {
+    if (!server.active_replica || !server.multi_master || mmClusterProto()) return;
+    char *bar = strchr(value, '|');
+    char *entries = bar ? strchr(bar + 1, '|') : NULL;
+    if (entries == NULL || strlen(entries + 1) <= CONFIG_RUN_ID_SIZE ||
+        strncasecmp(entries + 1, server.mm_origin_id, CONFIG_RUN_ID_SIZE) || entries[1 + CONFIG_RUN_ID_SIZE] != ':')
+        return;
+    rdbSaveInfo m = RDB_SAVE_INFO_INIT;
+    m.mm_data_cover_aux = sdsdup(value);
+    m.mm_data_merged_aux = replicationMMDataMergedAux();
+    mmDataCoverLoad(&m, 1, 0);
+    rdbFreeSaveInfo(&m);
+    mm_dcover.aof_loaded++;
 }
 
 /* SHUTDOWN with the AOF on, after the AOF buffer is written and before the record of the replication offset
@@ -18767,6 +18859,7 @@ static void mmClusterStartupRepair(void) {
         if (parts) sdsfreesplitres(parts, count);
     } else if (server.multi_master_config && server.active_replica) {
         server.mm_restart_repair = 1;
+        mm_restart_repair_since = time(NULL);
         serverLog(LL_WARNING, "Multi-master: the data was not loaded from the last save before a shutdown, so queued frames can be lost. "
                               "Repair: a merge from each peer node, and each peer node merges from this node.");
     }
@@ -21137,8 +21230,11 @@ int replicationMMMergeNotOnDisk(void) {
     return mm_merge_aof_wait != 0 && server.aof_state == AOF_ON;
 }
 
+/* An AOF rewrite started, with a new INCR file. The next data cover record goes to that file also if the data covers
+ * did not change (mmAofDataCoverRecord()): a base without the RDB preamble has no AUX field mm-data-cover. */
 void replicationMMAofRewriteStarted(void) {
     if (mm_merge_aof_wait == 1) mm_merge_aof_wait = 2;
+    mmAofDataCoverRecordAgain();
 }
 
 void replicationMMAofRewriteEnded(int ok) {
@@ -26796,12 +26892,14 @@ sds replicationMMSwitchProgress(void) {
 
 /* The data covers that this node sends with PSYNC (MM-COVER <progress>, mmDataCoverProgress()) for a full sync with
  * merge, so that the primary can send an RDB without the keys whose writes this node has (replicationMMRdbFilterBegin()).
- * NULL (an RDB with all keys) if the covers are not true now (mmCoverCanClaim(): a restart repair, a start without the
- * data), in cluster mode, during a failover, or while this node has a divergence with an origin or a repair of a
- * divergence in its queue: the cause of a divergence is outside the frames, so no cover can show it. */
+ * Also in a restart repair: the data covers are then those of the loaded save, raised only by the merges of the repair
+ * (mm_dcover.floor_unknown), so the merges from the upstreams send only the keys with writes after the save.
+ * NULL (an RDB with all keys) after a start without the data before its first full sync (mm_cover_unsynced), in
+ * cluster mode, during a failover, or while this node has a divergence with an origin or a repair of a divergence in
+ * its queue: the cause of a divergence is outside the frames, so no cover can show it. */
 sds replicationMMMergeCover(void) {
-    if (!mmCoverCanClaim() || server.failover_state != NO_FAILOVER || replicationMMDivergedOrigins() ||
-        server.debug_mm_merge_cover_off)
+    if (!server.active_replica || !server.multi_master || mm_cover_unsynced || mmClusterProto() ||
+        server.failover_state != NO_FAILOVER || replicationMMDivergedOrigins() || server.debug_mm_merge_cover_off)
         return NULL;
     if (mm_repair_queue) {
         listIter li;
@@ -26968,13 +27066,67 @@ static int mmRdbFilterCoverOk(const char *origin, uint64_t max_clock, uint64_t g
     return 0;
 }
 
+/* The cover of a replica (PSYNC MM-COVER "<origin>:<clock>,...") for the filter of an RDB to a cohort of replicas.
+ * first: set the filter covers to it. Else each filter cover becomes the lower of it and the cover of this replica for
+ * the same origin (0 if this replica has none): the RDB leaves out only the keys whose writes each replica of the
+ * cohort has. Return 0 if the cover is not valid. */
+static int mmRdbFilterTakeCover(sds cover, int first) {
+    int count = 0, ok = 1;
+    sds *entries = sdssplitlen(cover, sdslen(cover), ",", 1, &count);
+    mmRdbFilterCover *covers = zcalloc(sizeof(mmRdbFilterCover) * (count ? count : 1));
+    int n = 0;
+    for (int i = 0; entries && i < count; i++) {
+        char *end = NULL;
+        if (sdslen(entries[i]) <= CONFIG_RUN_ID_SIZE + 1 || entries[i][CONFIG_RUN_ID_SIZE] != ':') {
+            ok = 0;
+            break;
+        }
+        unsigned long long v = strtoull(entries[i] + CONFIG_RUN_ID_SIZE + 1, &end, 10);
+        if (end == NULL || *end != '\0') {
+            ok = 0;
+            break;
+        }
+        memcpy(covers[n].origin, entries[i], CONFIG_RUN_ID_SIZE);
+        covers[n++].cover = v;
+    }
+    if (entries) sdsfreesplitres(entries, count);
+    if (!ok) {
+        zfree(covers);
+        return 0;
+    }
+    if (first) {
+        zfree(mm_rdb_filter.covers);
+        mm_rdb_filter.covers = covers;
+        mm_rdb_filter.n = n;
+        return 1;
+    }
+    for (int i = 0; i < mm_rdb_filter.n; i++) {
+        uint64_t other = 0;
+        for (int j = 0; j < n; j++) {
+            if (!strncasecmp(covers[j].origin, mm_rdb_filter.covers[i].origin, CONFIG_RUN_ID_SIZE)) {
+                other = covers[j].cover;
+                break;
+            }
+        }
+        if (other < mm_rdb_filter.covers[i].cover) mm_rdb_filter.covers[i].cover = other;
+    }
+    zfree(covers);
+    return 1;
+}
+
 /* Before the fork of an RDB for a cohort with REPLICA_REQ_MM_FILTER (startBgsaveForReplication()): set the filter if
- * the cohort is one replica, its cover is valid, and its cover of each origin of the data of this node is at least the
- * GC limit (mmRdbFilterCoverOk()). Return 1 if the RDB is filtered; the caller calls replicationMMRdbFilterEnd() after
- * the fork. Else the RDB has all keys (a full sync with merge as before). */
+ * the cover of each replica of the cohort is valid, and the lowest cover of the replicas for each origin of the data of
+ * this node is at least the GC limit (mmRdbFilterCoverOk()). The filter uses the lowest cover of the replicas for each
+ * origin (mmRdbFilterTakeCover()): replicas that ask for a sync while a child runs, or in the repl-diskless-sync-delay,
+ * share one RDB. Return 1 if the RDB is filtered; the caller calls replicationMMRdbFilterEnd() after the fork. Else the
+ * RDB has all keys (a full sync with merge as before). */
 int replicationMMRdbFilterBegin(int req, int rdbver, compressionAlgo compr) {
     client *target = NULL;
     int n = 0;
+    const char *why = NULL;
+    const char *why_origin = NULL;
+    uint64_t why_clocks[2] = {0, 0};
+    if (!server.active_replica || !server.multi_master || mmClusterProto()) why = "multi-master is not active";
     listIter li;
     listNode *ln;
     listRewind(server.replicas, &li);
@@ -26982,39 +27134,16 @@ int replicationMMRdbFilterBegin(int req, int rdbver, compressionAlgo compr) {
         client *replica = listNodeValue(ln);
         if (replica->repl_data->repl_state != REPLICA_STATE_WAIT_BGSAVE_END || !isReplicaInCohort(replica, req, rdbver, compr))
             continue;
-        target = replica;
+        if (target == NULL) target = replica;
         n++;
-    }
-    const char *why = NULL;
-    const char *why_origin = NULL;
-    uint64_t why_clocks[2] = {0, 0};
-    if (!server.active_replica || !server.multi_master || mmClusterProto()) {
-        why = "multi-master is not active";
-    } else if (n != 1 || target->repl_data->mm_merge_cover == NULL) {
-        why = "the RDB goes to more than one replica";
-    }
-    int count = 0;
-    sds *entries = NULL;
-    if (why == NULL) {
-        sds cover = target->repl_data->mm_merge_cover;
-        entries = sdssplitlen(cover, sdslen(cover), ",", 1, &count);
-        mm_rdb_filter.covers = zcalloc(sizeof(mmRdbFilterCover) * (count ? count : 1));
-        for (int i = 0; entries && i < count && why == NULL; i++) {
-            char *end = NULL;
-            if (sdslen(entries[i]) <= CONFIG_RUN_ID_SIZE + 1 || entries[i][CONFIG_RUN_ID_SIZE] != ':') {
-                why = "the cover of the replica is not valid";
-                break;
-            }
-            unsigned long long v = strtoull(entries[i] + CONFIG_RUN_ID_SIZE + 1, &end, 10);
-            if (end == NULL || *end != '\0') {
-                why = "the cover of the replica is not valid";
-                break;
-            }
-            memcpy(mm_rdb_filter.covers[mm_rdb_filter.n].origin, entries[i], CONFIG_RUN_ID_SIZE);
-            mm_rdb_filter.covers[mm_rdb_filter.n++].cover = v;
+        if (why) continue;
+        if (replica->repl_data->mm_merge_cover == NULL) {
+            why = "a replica of the RDB sent no cover";
+        } else if (!mmRdbFilterTakeCover(replica->repl_data->mm_merge_cover, n == 1)) {
+            why = "the cover of the replica is not valid";
         }
     }
-    if (entries) sdsfreesplitres(entries, count);
+    if (why == NULL && n == 0) why = "no replica waits for the RDB";
     if (why == NULL) {
         uint64_t gc = mm_gc_high;
         if (mvcc_gc.done_cutoff > gc) gc = mvcc_gc.done_cutoff;
@@ -27041,19 +27170,24 @@ int replicationMMRdbFilterBegin(int req, int rdbver, compressionAlgo compr) {
         if (target && target->repl_data->mm_merge_cover) {
             server.mm_merge_filter_refused++;
             if (why_origin)
-                serverLog(LL_NOTICE, "Multi-master: the RDB for the merge of replica %s has all keys: %s (origin %.40s: cover %llu, need %llu).",
-                          replicationGetReplicaName(target), why, why_origin, (unsigned long long)why_clocks[0],
+                serverLog(LL_NOTICE, "Multi-master: the RDB for the merge of replica %s (%d replicas) has all keys: %s (origin %.40s: cover %llu, need %llu).",
+                          replicationGetReplicaName(target), n, why, why_origin, (unsigned long long)why_clocks[0],
                           (unsigned long long)why_clocks[1]);
             else
-                serverLog(LL_NOTICE, "Multi-master: the RDB for the merge of replica %s has all keys: %s.",
-                          replicationGetReplicaName(target), why);
+                serverLog(LL_NOTICE, "Multi-master: the RDB for the merge of replica %s (%d replicas) has all keys: %s.",
+                          replicationGetReplicaName(target), n, why);
         }
         return 0;
     }
     mm_rdb_filter.kept = mm_rdb_filter.skipped = 0;
     server.mm_merge_filter_rdbs++;
-    serverLog(LL_NOTICE, "Multi-master: the RDB for the merge of replica %s leaves out the keys whose writes the replica has (its cover: %s).",
-              replicationGetReplicaName(target), target->repl_data->mm_merge_cover);
+    if (n > 1) server.mm_merge_filter_shared++;
+    if (n == 1)
+        serverLog(LL_NOTICE, "Multi-master: the RDB for the merge of replica %s leaves out the keys whose writes the replica has (its cover: %s).",
+                  replicationGetReplicaName(target), target->repl_data->mm_merge_cover);
+    else
+        serverLog(LL_NOTICE, "Multi-master: the RDB for the merge of %d replicas (first %s) leaves out the keys whose writes each of them has (the lowest cover of each origin).",
+                  n, replicationGetReplicaName(target));
     return 1;
 }
 
@@ -27464,6 +27598,7 @@ void replicationMMUpdateActive(void) {
     if (mmClusterProto() && active && mm_cluster_started) {
         mmClusterSyncedClear();
         server.mm_restart_repair = 1;
+        mm_restart_repair_since = time(NULL);
         serverLog(LL_WARNING, "Multi-master: this node is a new primary. The old primary can have frames that the peer nodes did not get. "
                               "Repair: a merge from each peer node, and each peer node merges from this node.");
     }
@@ -27590,6 +27725,19 @@ static void replicationMMMergeFailed(void) {
     }
 }
 
+#define MM_MERGE_KEEP_CHILD_RATIO 16 /* A merge keeps an RDB child if its RDB file is at most 1/16 of the used memory. */
+
+/* Multi-master: return 1 if a full sync with merge keeps the RDB child of this node. The merge does not empty the data
+ * and does not put the received file in place of dbfilename, so the child cannot overwrite the synced data; only the
+ * copy-on-write remains. A merge changes at most the keys of the received file, so a file of at most 1/16 of the used
+ * memory keeps the child. That child is often the full sync of the same peer: a restarted node without data asks its
+ * upstreams to merge its first writes while it gets its first full sync from one of them, and a stop of the child made
+ * that peer start its full sync again. A diskless load (the size is not known) stops the child as before. */
+static int replicationMMMergeKeepsRdbChild(int use_diskless_load) {
+    if (!server.active_replica || !server.multi_master || use_diskless_load || server.repl_transfer_read < 0) return 0;
+    return (size_t)server.repl_transfer_read <= zmalloc_used_memory() / MM_MERGE_KEEP_CHILD_RATIO;
+}
+
 void replicaBeforeLoadPrimaryRDB(connection *conn, int use_diskless_load) {
     /* We need to stop any AOF rewriting child before flushing and parsing
      * the RDB; otherwise, we'll create a copy-on-write disaster. */
@@ -27600,7 +27748,11 @@ void replicaBeforeLoadPrimaryRDB(connection *conn, int use_diskless_load) {
     /* Also try to stop save RDB child before flushing and parsing the RDB:
      * 1. Ensure background save doesn't overwrite synced data after being loaded.
      * 2. Avoid copy-on-write disaster. */
-    if (server.child_type == CHILD_TYPE_RDB) {
+    if (server.child_type == CHILD_TYPE_RDB && replicationMMMergeKeepsRdbChild(use_diskless_load)) {
+        server.mm_merge_kept_rdb_children++;
+        serverLog(LL_NOTICE, "Multi-master: the merge keeps the RDB child %ld: the received RDB (%lld bytes) is small.",
+                  (long)server.child_pid, (long long)server.repl_transfer_read);
+    } else if (server.child_type == CHILD_TYPE_RDB) {
         if (!use_diskless_load) {
             serverLog(LL_NOTICE,
                       "Replica is about to load the RDB file received from the "
@@ -31709,14 +31861,14 @@ void handleBioThreadFinishedRDBDownload(void) {
      * gotten here in the first place */
     debugServerAssert(conn);
 
+    server.repl_transfer_size = bio_repl_transfer_size;
+    server.repl_transfer_read = bio_repl_transfer_read;
     replicaBeforeLoadPrimaryRDB(conn, 0);
     if (replicaLoadPrimaryRDBFromDisk(&rsi) == C_ERR || replicaCheckFullSyncOffsetFromRdb(&rsi) == C_ERR) {
         serverLog(LL_WARNING, "Failed to load RDB");
         cancelReplicationHandshake(1);
         return;
     }
-    server.repl_transfer_size = bio_repl_transfer_size;
-    server.repl_transfer_read = bio_repl_transfer_read;
     replicaAfterLoadPrimaryRDB(conn, &rsi, 1);
 }
 
@@ -31749,6 +31901,7 @@ void replicationCron(void) {
     if (server.active_replica && server.multi_master && !mmClusterProto()) mmDataEpoch();
     mmMeshCron();
     mmCoverSendStreamClaim();
+    mmAofDataCoverRecord();
 
     /* Non blocking connection timeout? */
     if (server.primary_host && (server.repl_state == REPL_STATE_CONNECTING || replicaIsInHandshakeState()) &&
