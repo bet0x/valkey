@@ -1055,8 +1055,8 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
       (as `mm_peers_configured`); the replicas of its cluster are not peers, and a replica is never isolated. With two
       clusters of the same layout each primary has one peer: `multi-master-min-peers 1` refuses the writes of a shard
       that does not reach the owner of its slots in the other cluster.
-    - `INFO multimaster`: `mm_status:isolated`, `mm_ready:0`, `mm_min_peers`, `mm_reachable_peers` (0 while the check
-      is off), `mm_isolated` (1 while the node refuses), `mm_isolated_rejected` (refused writes). The log has a warning
+    - `INFO multimaster`: `mm_status:isolated`, `mm_ready:0`, `mm_min_peers`, `mm_reachable_peers` (peers with input
+      in the last max lag seconds, counted also with `multi-master-min-peers 0`), `mm_isolated` (1 while the node refuses), `mm_isolated_rejected` (refused writes). The log has a warning
       when the refusal starts and when it ends. `multi-master no`, and `multi-master-min-peers 0` (the default), are
       not changed.
 

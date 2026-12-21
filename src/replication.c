@@ -26845,16 +26845,21 @@ static void mmPeerSeenNote(const char *origin, const char *addr, time_t when) {
     if (when > found->last) found->last = when;
 }
 
-/* Return 1 if the reachability check of multi-master-min-peers applies to this node: a multi-master node that takes
- * local writes (not a replica of a cluster). */
-static int mmIsolationApplies(void) {
-    return server.active_replica && server.multi_master && server.mm_min_peers > 0 &&
-           !(server.cluster_enabled && server.primary_host);
+/* Return 1 if this node counts its reachable peers (mm_reachable_peers): a multi-master node that takes local writes
+ * (not a replica of a cluster). The count runs also with multi-master-min-peers 0, for INFO and the admin tools. */
+static int mmReachabilityApplies(void) {
+    return server.active_replica && server.multi_master && !(server.cluster_enabled && server.primary_host);
 }
 
-/* Update the reachable peers (mm_reachable_peers) and the isolated state (mm_isolated), and log each change. */
+/* Return 1 if the write refusal of multi-master-min-peers applies to this node. */
+static int mmIsolationApplies(void) {
+    return server.mm_min_peers > 0 && mmReachabilityApplies();
+}
+
+/* Update the reachable peers (mm_reachable_peers) and the isolated state (mm_isolated), and log each change. The
+ * count is kept on each multi-master node; the isolated state is set only while multi-master-min-peers is above 0. */
 void replicationMMIsolationUpdate(void) {
-    if (!mmIsolationApplies()) {
+    if (!mmReachabilityApplies()) {
         if (server.mm_isolated)
             serverLog(LL_WARNING, "Local writes are accepted again: the multi-master-min-peers check is off on this node.");
         server.mm_isolated = 0;
@@ -26919,8 +26924,10 @@ void replicationMMIsolationUpdate(void) {
         }
     }
     server.mm_reachable_peers = reachable;
-    int isolated = reachable < server.mm_min_peers;
-    if (isolated && !server.mm_isolated) {
+    int isolated = mmIsolationApplies() && reachable < server.mm_min_peers;
+    if (!mmIsolationApplies() && server.mm_isolated) {
+        serverLog(LL_WARNING, "Local writes are accepted again: the multi-master-min-peers check is off on this node.");
+    } else if (isolated && !server.mm_isolated) {
         serverLog(LL_WARNING, "This node reaches %d peers in the last %d seconds, less than multi-master-min-peers %d. Local writes are refused (-MMISOLATED) until more peers are reachable.",
                   reachable, server.mm_min_peers_max_lag, server.mm_min_peers);
     } else if (!isolated && server.mm_isolated) {

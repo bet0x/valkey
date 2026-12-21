@@ -40,6 +40,36 @@ start_server [list overrides $mm_iso_overrides] {
         assert_equal 10 [lindex [$nodeA config get multi-master-min-peers-max-lag] 1]
     }
 
+    test {MM isolation: with multi-master-min-peers 0 (default) mm_reachable_peers counts the peers and drops when a peer stops} {
+        wait_for_condition 50 100 {
+            [status $nodeA mm_reachable_peers] == 2 &&
+            [status $nodeB mm_reachable_peers] == 2 &&
+            [status $nodeC mm_reachable_peers] == 2
+        } else {
+            fail "reachable peers with min-peers 0: [status $nodeA mm_reachable_peers] [status $nodeB mm_reachable_peers] [status $nodeC mm_reachable_peers]"
+        }
+        $nodeA config set multi-master-min-peers-max-lag 2
+        mm_iso_stop [list $pidC]
+        set failed [catch {
+            wait_for_condition 80 100 {
+                [status $nodeA mm_reachable_peers] == 1
+            } else {
+                fail "A still counts the stopped peer: [status $nodeA mm_reachable_peers]"
+            }
+            assert_equal 0 [status $nodeA mm_isolated]
+            assert_equal OK [$nodeA set mm:iso:count v]
+        } err]
+        mm_iso_cont [list $pidC]
+        $nodeA config set multi-master-min-peers-max-lag 10
+        if {$failed} { error $err }
+        mm_iso_wait_mesh $nodes
+        wait_for_condition 50 100 {
+            [status $nodeA mm_reachable_peers] == 2
+        } else {
+            fail "A does not count C again: [status $nodeA mm_reachable_peers]"
+        }
+    }
+
     test {MM isolation: with multi-master-min-peers 0 (default) a node without input from its peers accepts writes} {
         mm_iso_stop [list $pidB $pidC]
         set failed [catch {
@@ -181,7 +211,8 @@ start_server [list overrides $mm_iso_overrides] {
         assert_equal $rejected [status $nodeA mm_isolated_rejected]
         mm_iso_wait_mesh $nodes
         $nodeA config set multi-master-min-peers 0
-        assert_equal 0 [status $nodeA mm_reachable_peers]
+        assert_equal 0 [status $nodeA mm_isolated]
+        assert_equal 2 [status $nodeA mm_reachable_peers]
     }
 }
 }
