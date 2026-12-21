@@ -438,12 +438,17 @@ mm_start_two_clusters 3 1 3 1 {tags {"repl external:skip cluster"}} {
     }
 
     test "MM cluster: REPLCONF mm-repair and mm-merge are refused out of their place" {
-        catch {R 3 REPLCONF mm-repair 127.0.0.1:7000} err
+        if {[lindex [R 0 ROLE] 0] eq "master"} { lassign {0 3} primary replica } else { lassign {3 0} primary replica }
+        assert_equal 1 [s -$primary multi_master]
+        assert_equal 0 [s -$replica multi_master]
+        catch {R $primary REPLCONF mm-repair 127.0.0.1:7000} err
         assert_match "*valid only on a multi-master peer link*" $err
-        catch {R 0 REPLCONF mm-merge [string repeat a 40]} err
-        assert_match "*valid only on a multi-master primary*" $err
-        catch {R 3 REPLCONF mm-merge abc} err
-        assert_match "*valid only on a multi-master primary*" $err
+        catch {R $replica REPLCONF mm-merge "[string repeat a 40]:token"} err
+        assert_match "*mm-merge is valid only on a multi-master node*" $err
+        catch {R $primary REPLCONF mm-merge abc} err
+        assert_match "*mm-merge needs the value <origin-id>:<token>*" $err
+        catch {R $primary REPLCONF mm-merge [string repeat a 40]} err
+        assert_match "*mm-merge needs the value <origin-id>:<token>*" $err
     }
 
     test "MM cluster: a peer node that lost frames (queue overflow) merges an RDB of this node, and its replica gets the data" {

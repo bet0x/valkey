@@ -21099,11 +21099,15 @@ void replconfCommand(client *c) {
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "mm-owner-proxy")) {
             c->flag.mm_owner_proxy = 1;
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "mm-merge")) {
+            if (!server.active_replica || !server.multi_master) {
+                addReplyError(c, "REPLCONF mm-merge is valid only on a multi-master node");
+                return;
+            }
             sds value = objectGetVal(c->argv[j + 1]);
             sds origin = sdslen(value) > CONFIG_RUN_ID_SIZE + 1 && value[CONFIG_RUN_ID_SIZE] == ':' ? sdsnewlen(value, CONFIG_RUN_ID_SIZE) : NULL;
-            if (!server.active_replica || !server.multi_master || origin == NULL || !isValidReplicationUUID(origin)) {
+            if (origin == NULL || !isValidReplicationUUID(origin)) {
                 sdsfree(origin);
-                addReplyError(c, "REPLCONF mm-merge <origin-id>:<token> is valid only on a multi-master node");
+                addReplyError(c, "REPLCONF mm-merge needs the value <origin-id>:<token>, with an origin ID of 40 hex characters");
                 return;
             }
             mmClusterMergeSessionStarted(origin, value + CONFIG_RUN_ID_SIZE + 1);
