@@ -1607,3 +1607,111 @@ start_server {overrides {save {}}} {
     }
 }
 }
+
+# A full sync with merge that fails after it changed the data keeps the partly merged keys. These keys are not in the
+# replication stream, so the node takes a new replication ID and its plain replica does a full sync that has them, as
+# after a merge with changes. A retry of the sync that finds no more change must not be the only cause of the full sync.
+# A failed merge that did not change the data keeps the replica: it continues the stream with no full sync.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 repl-diskless-load swapdb}} {
+start_server {overrides {save {} repl-diskless-sync-delay 0}} {
+    set A [srv -2 client]
+    set A_host [srv -2 host]
+    set A_port [srv -2 port]
+    set B [srv -1 client]
+    set B_host [srv -1 host]
+    set B_port [srv -1 port]
+    set R [srv 0 client]
+
+    proc mm_failed_merge_cut {A B from} {
+        $A config set requirepass mmtestpass
+        $A client kill type replica
+        $A config set rdb-key-save-delay 0
+        wait_for_log_messages -1 {"*keeping the partly merged data (multi-master)*"} $from 500 10
+        $B config set loading-process-events-interval-bytes 2097152
+    }
+
+    test {MM merge: a failed full sync with merge that changed the data gives the plain replica of the node a full sync with the merged keys} {
+        set n 3000
+        $A eval {for i=0,tonumber(ARGV[1])-1 do server.call('set','mfr:a:'..i,'v') end} 0 $n
+        for {set i 0} {$i < 50} {incr i} { $B set mfr:b:$i v }
+        $R replicaof $B_host $B_port
+        wait_for_condition 100 100 {
+            [status $R master_link_status] eq {up} && [$R dbsize] == 50
+        } else {
+            fail "R did not sync from B"
+        }
+        set full [status $B sync_full]
+        set replid [status $B master_replid]
+        $A config set rdb-key-save-delay 1000
+        $B config set loading-process-events-interval-bytes 1024
+        set from [count_log_lines -1]
+        $B replicaof add $A_host $A_port
+        wait_for_condition 500 10 {
+            [status $B loading] == 1 && [$B dbsize] > 300
+        } else {
+            fail "B did not merge keys of A"
+        }
+        mm_failed_merge_cut $A $B $from
+        set size [$B dbsize]
+        assert_morethan $size 300
+        assert_lessthan $size [expr {$n + 50}]
+        wait_for_condition 100 100 {
+            [status $B sync_full] > $full && [status $R master_link_status] eq {up} && [$R dbsize] == $size
+        } else {
+            fail "R did not get the partly merged keys of B with a full sync"
+        }
+        assert_equal [expr {$size - 50}] [status $B mm_merge_changes_last]
+        assert {[status $B master_replid] ne $replid}
+        assert_equal [$B debug digest] [$R debug digest]
+        assert_equal [status $B master_replid] [status $R master_replid]
+    }
+
+    test {MM merge: a failed full sync with merge that did not change the data keeps the plain replica of the node} {
+        $A config set requirepass ""
+        wait_for_condition 200 100 {
+            [status $B master_link_status] eq {up} && [$B dbsize] == [expr {$n + 50}] && [$R dbsize] == [expr {$n + 50}]
+        } else {
+            fail "B did not merge all keys of A"
+        }
+        assert_equal [$B debug digest] [$R debug digest]
+        $B replicaof remove $A_host $A_port
+        wait_for_condition 100 100 {
+            [status $B master_link_status] eq {} && [status $R master_link_status] eq {up} &&
+            [status $B master_repl_offset] == [status $R master_repl_offset]
+        } else {
+            fail "R did not follow B after the remove of A"
+        }
+        set full [status $B sync_full]
+        set partial [status $B sync_partial_ok]
+        set replid [status $B master_replid]
+        set R_sync_full [status $R sync_full]
+        $A config set rdb-key-save-delay 1000
+        $B config set loading-process-events-interval-bytes 1024
+        set from [count_log_lines -1]
+        $B replicaof add $A_host $A_port
+        wait_for_condition 500 10 {
+            [status $B loading] == 1
+        } else {
+            fail "B did not start the merge"
+        }
+        after 500
+        assert_equal 1 [status $B loading]
+        mm_failed_merge_cut $A $B $from
+        assert_equal $replid [status $B master_replid]
+        $B set mfr:after v
+        wait_for_condition 100 100 {
+            [$R get mfr:after] eq {v}
+        } else {
+            fail "R did not continue the stream of B"
+        }
+        assert_equal $full [status $B sync_full]
+        assert_equal $partial [status $B sync_partial_ok]
+        assert_equal $R_sync_full [status $R sync_full]
+        assert_equal [$B debug digest] [$R debug digest]
+        assert_equal 0 [status $B mm_merge_changes_last]
+        $A config set requirepass ""
+    }
+}
+}
+}

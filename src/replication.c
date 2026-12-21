@@ -24793,15 +24793,20 @@ static void replicationMMAofAfterMerge(void) {
 }
 
 /* A full sync with merge of the primary failed, and the partly merged data stays. The keys that it changed get their
- * keyspace notifications. If it changed the data, the AOF does not have the merged data (the merge does not write it to
- * the AOF): stop the replication offsets and the mark of a clean shutdown in the AOF (aofMarkReplOffsetDiverged()) and
- * schedule an AOF rewrite that puts the merged data on disk, as after a merge, with and without reply blocking. When
- * the rewrite ends, the offsets and the mark apply again. With reply blocking its keys are stamped, and the replies wait
- * for that rewrite. */
+ * keyspace notifications. If it changed the data, the node does the same steps as after a merge with changes
+ * (replicationMMAfterMerge()): the merged keys are not in the replication stream, so the node takes a new replication
+ * ID and disconnects its replicas (but the primary that sent the data), and they do a full sync that has the merged
+ * keys. A retry of the sync can find no more change (for example a failure after the last key), so it must not be the
+ * only cause of these steps. Also the AOF does not have the merged data (the merge does not write it to the AOF): the
+ * replication offsets and the mark of a clean shutdown in the AOF stop (aofMarkReplOffsetDiverged()) and an AOF
+ * rewrite that puts the merged data on disk is scheduled, as after a merge, with and without reply blocking. When the
+ * rewrite ends, the offsets and the mark apply again. With reply blocking its keys are stamped, and the replies wait
+ * for that rewrite. If it did not change the data, the replicas continue. */
 static void replicationMMMergeFailed(void) {
     mmMergeServeRelease();
     mvccMergeNotifyChangedKeys();
-    if (mm_merge_changes > 0) aofMarkReplOffsetDiverged();
+    replicationMMAfterMerge();
+    if (mm_merge_changes > 0) server.dirty += mm_merge_changes;
     if (isPrimaryReplyBlockingEnabled() && server.execution_nesting == 0) postExecutionUnitOperations();
     if (mm_merge_changes > 0 && server.aof_state == AOF_ON) {
         server.aof_rewrite_scheduled = 1;
