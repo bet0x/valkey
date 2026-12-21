@@ -1801,7 +1801,11 @@ proc mmf_skip_replica {idx id boot} {
         puts -nonewline $s "REPLCONF uuid $id mm-echo-skip $boot\r\n"
     }
     flush $s
-    assert_equal {+OK} [string trim [gets $s]]
+    if {$boot eq {}} {
+        assert_equal {+OK} [string trim [gets $s]]
+    } else {
+        assert_match "+MMBOOT [status [srv $idx client] mm_origin_id] *" [string trim [gets $s]]
+    }
     puts -nonewline $s "PSYNC ? -1\r\n"
     flush $s
     while 1 {
@@ -2072,6 +2076,117 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         assert_equal [expr {$partial + 3}] [mmf_stat_sum $nodes sync_partial_ok]
         assert_equal $primary [status $B master_port]
         wait_for_digest_match $nodes
+    }
+}
+}
+}
+
+# The node of A and B that gets the payload of the writes of C (the loop entry of C in the cycle of primaries A-B), its
+# primary, and their server indexes.
+proc mmf_loop_entry {nodes A B C key} {
+    lassign [mmf_via_burst $nodes [list $A $B] $C 0 50 $key] pa pb
+    if {$pa > 0} { list $A $B -2 -1 } else { list $B $A -1 -2 }
+}
+
+# In a full mesh of 3 nodes (primaries A->B, B->A, C->A) the loop entry E of C gets the writes of C as payload, and
+# puts them into its stream. Its primary S feeds them into the stream of S, which E reads. S leaves them out of its
+# stream to E with a marker, because the same process of E processed them. A new process of E gets them again.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    set A [srv -2 client]
+    set B [srv -1 client]
+    set C [srv 0 client]
+    set nodes [list $A $B $C]
+    set ports [list [srv -2 port] [srv -1 port] [srv 0 port]]
+    foreach n $nodes { $n select 9 }
+    mmf_mesh [list [list $A [srv -2 host] [srv -2 port]] [list $B [srv -1 host] [srv -1 port]] [list $C [srv 0 host] [srv 0 port]]]
+    mmf_ref_ready $nodes l:ready
+    mmf_via_ready $nodes 2 l:warm
+
+    test {MM loop skip: in a mesh of 3 nodes the loop entry does not get the writes of the third origin again on the stream of its primary} {
+        lassign [mmf_loop_entry $nodes $A $B $C l:probe1] E S eidx sidx
+        assert_equal [srv $sidx port] [status $E master_port]
+        assert_equal [srv $eidx port] [status $S master_port]
+        set copies [lmap n $nodes {mmf_count $n rreplay_progress_dropped}]
+        set loop [mmf_count $S mm_loop_skip_frames]
+        set rx [mmf_count $E mm_rx_stream_frames]
+        set ws [lmap idx {-2 -1 0} {mmf_writes $idx 500 [list incr l:mesh]}]
+        foreach w $ws { mmf_read_all $w 500 }
+        wait_for_condition 200 50 {
+            [llength [lsearch -all -inline -not -exact [lmap n $nodes {expr {[$n get l:mesh] == 1500 && [status $n mm_pending_frames] == 0 && [mmf_count $n mm_ref_waiting] == 0}}] 1]] == 0
+        } else {
+            fail "the writes did not apply on all nodes"
+        }
+        foreach n $nodes c $copies {
+            assert_equal $c [mmf_count $n rreplay_progress_dropped]
+            assert_equal 0 [mmf_count $n mm_ref_fallbacks]
+            assert_equal 0 [mmf_count $n mm_ref_via_drops]
+        }
+        assert_equal 500 [expr {[mmf_count $S mm_loop_skip_frames] - $loop}]
+        assert_equal 500 [expr {[mmf_count $E mm_rx_stream_frames] - $rx}]
+        mmf_skip_offsets $nodes $ports
+        wait_for_digest_match $nodes
+    }
+
+    test {MM loop skip: drops of the primary links of the loop entry and its primary continue with a PSYNC, without a lost or a doubled write} {
+        lassign [mmf_loop_entry $nodes $A $B $C l:probe2] E S eidx sidx
+        set full [mmf_stat_sum $nodes sync_full]
+        set partial [mmf_stat_sum $nodes sync_partial_ok]
+        set loop [mmf_count $S mm_loop_skip_frames]
+        set fallbacks [lmap n $nodes {mmf_count $n mm_ref_fallbacks}]
+        set ws [lmap idx {-2 -1 0} {mmf_writes $idx 3000 [list incr l:drop]}]
+        mmf_kill_primary_link $E 2
+        mmf_kill_primary_link $S 2
+        foreach w $ws { mmf_read_all $w 3000 }
+        wait_for_condition 200 50 {
+            [llength [lsearch -all -inline -not -exact [lmap n $nodes {expr {[$n get l:drop] == 9000 && [status $n mm_pending_frames] == 0 && [mmf_count $n mm_ref_waiting] == 0}}] 1]] == 0 &&
+            [$A dbsize] == [$B dbsize] && [$B dbsize] == [$C dbsize]
+        } else {
+            fail "a node lost writes: [$A get l:drop] [$B get l:drop] [$C get l:drop]"
+        }
+        assert_equal $full [mmf_stat_sum $nodes sync_full]
+        assert_equal [expr {$partial + 4}] [mmf_stat_sum $nodes sync_partial_ok]
+        assert_equal [srv $sidx port] [status $E master_port]
+        assert_morethan [mmf_count $S mm_loop_skip_frames] $loop
+        foreach n $nodes f $fallbacks { assert_equal $f [mmf_count $n mm_ref_fallbacks] }
+        mmf_skip_offsets $nodes $ports
+        wait_for_digest_match $nodes
+    }
+
+    test {MM loop skip: a restart of the loop entry from an older RDB gets the writes of the third origin again} {
+        lassign [mmf_loop_entry $nodes $A $B $C l:probe3] E S eidx sidx
+        $E save
+        set loop [mmf_count $S mm_loop_skip_frames]
+        set w [mmf_writes 0 1000 {set l:rdb:@ v}]
+        assert_equal OK [mmf_read_all $w 1000]
+        assert_equal 1000 [mmf_read_all [mmf_writes 0 1000 {incr l:rdb}] 1000]
+        wait_for_condition 200 50 {
+            [llength [lsearch -all -inline -not -exact [lmap n $nodes {expr {[$n get l:rdb] == 1000 && [status $n mm_pending_frames] == 0}}] 1]] == 0
+        } else {
+            fail "the writes of C did not apply on all nodes"
+        }
+        assert_equal 2000 [expr {[mmf_count $S mm_loop_skip_frames] - $loop}]
+        $E config rewrite
+        catch {exec kill -9 [srv $eidx pid]}
+        restart_server $eidx true false
+        set E [srv $eidx client]
+        $E select 9
+        set nodes [lmap n $nodes {expr {$n eq [lindex $nodes [expr {$eidx + 2}]] ? $E : $n}}]
+        set A [lindex $nodes 0]
+        set B [lindex $nodes 1]
+        wait_for_condition 300 100 {
+            [status $E master_link_status] eq {up} && [mmf_info $E active_upstream_runtime_links] == 2
+        } else {
+            fail "the loop entry did not connect after the restart"
+        }
+        wait_for_condition 300 100 {
+            [$E get l:rdb] == 1000 && [$E dbsize] == [$C dbsize] && [$E dbsize] == [$S dbsize]
+        } else {
+            fail "the loop entry did not get the writes of C again: [$E get l:rdb] [$E dbsize] [$C dbsize]"
+        }
+        wait_for_digest_match $nodes
+        assert_equal 0 [mmf_count $S mm_ref_waiting]
     }
 }
 }

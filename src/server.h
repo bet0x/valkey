@@ -1457,6 +1457,10 @@ typedef struct ClientReplicationData {
     unsigned long long mm_skip_note_id;        /* Primary link: the replay id of mm_skip_note. */
     char mm_skip_note[CONFIG_RUN_ID_SIZE + 1]; /* Primary link: the origin of the frame that the stream proxy feeds next,
                                                   empty if none. */
+    char mm_primary_origin[CONFIG_RUN_ID_SIZE + 1]; /* Primary link: the origin ID of the primary (+MMBOOT reply of the
+                                                       handshake), empty if not known. */
+    unsigned long long mm_primary_boot;             /* Primary link: the first replay id of the process of the primary
+                                                       that accepted this link (+MMBOOT), 0 if not known. */
     char mm_follow_replid[CONFIG_RUN_ID_SIZE + 1]; /* Replica: the replication ID of this node in the last +FULLRESYNC
                                                       or +CONTINUE to it, empty if none. */
 } ClientReplicationData;
@@ -1464,7 +1468,8 @@ typedef struct ClientReplicationData {
 #define MM_SKIP_PLAN_IOV 256
 
 /* Multi-master: one write to a replica that takes REPLCONF mm-echo-skip. Each entry is stream bytes, or a marker
- * (REPLCONF mm-skip <n>) in place of n bytes of own frames of the replica. */
+ * (REPLCONF mm-skip <n>) in place of n bytes of frames that the replica has: its own frames, and the frames that it
+ * put into its stream (the replica is the primary of this node). */
 typedef struct mmSkipPlan {
     int iovcnt;
     size_t total;  /* Bytes of all entries. */
@@ -1472,6 +1477,8 @@ typedef struct mmSkipPlan {
     struct iovec iov[MM_SKIP_PLAN_IOV];
     long long adv[MM_SKIP_PLAN_IOV];        /* The cursor advance when the entry was written: its length, or n. */
     uint32_t frames[MM_SKIP_PLAN_IOV];      /* The frames that a marker leaves out. */
+    uint32_t loop_frames[MM_SKIP_PLAN_IOV]; /* Of them, the frames of other origins that the replica sent in its stream. */
+    long long loop_bytes[MM_SKIP_PLAN_IOV]; /* Their bytes. */
     unsigned char marker[MM_SKIP_PLAN_IOV]; /* 1 for a marker. */
 } mmSkipPlan;
 

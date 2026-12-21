@@ -851,6 +851,14 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
     the sync) keep the full stream. `INFO multimaster` on the primary: `mm_echo_skip_frames`, `mm_echo_skip_bytes`,
     `mm_echo_skip_markers` (frames, bytes and markers left out for replicas), `mm_echo_skip_index` (frames of the
     backlog in the index of the filter); on the replica: `mm_rx_skip_markers`, `mm_rx_skip_bytes`.
+    No frames of the replica back on the stream. When two nodes replicate from each other (a cycle of primaries), the
+    stream of each node also leaves out, for the other node, the frames that came from the stream of that node: the
+    other node processed them first (in a mesh of 3 nodes the node of the cycle that gets the writes of the third node
+    got each of them again, half of its stream frames). The primary answers `mm-echo-skip` with
+    `+MMBOOT <origin> <first replay id of its process>`, so the replica knows which process of its primary sent each
+    frame; only frames of the same process as the replica connection are left out, so a restarted node (also from an
+    older RDB) gets them in full. `INFO multimaster`: `mm_loop_skip_frames`, `mm_loop_skip_bytes` (`mm_echo_skip_*`
+    counts only the own frames of the replica).
 27. `WAIT` and `WAITAOF` on a node with a primary. A multi-master node accepts `WAIT` and `WAITAOF` also when it has a
     primary (a plain replica still gives the error of upstream). The node does not put `REPLCONF GETACK` in its
     replication stream: in a cycle of primaries (A and B replicate from each other) it goes round without end. When a
