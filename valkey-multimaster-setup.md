@@ -812,6 +812,24 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
     `everysec` at the next fsync). A plain replica of the node and a node of an older version have no forward link that
     reads the line (`REPLCONF capa mm-getack`); they count at their ACK of each second. A node without a primary puts
     `REPLCONF GETACK` in its stream as upstream.
+28. valkey-search (`libsearch.so`) with multi-master. Use the valkey-search build with merge support (branch `mm` of
+    the valkey-search copy of this fork); the upstream module loses index entries after a merge (below). Load it on
+    each node (`loadmodule /usr/lib/valkey/libsearch.so`).
+    - `FT.CREATE` and `FT.DROPINDEX` go to the peers as frames: a write command of a module without keys applies on
+      each node in the order of its origin. A concurrent `FT.CREATE` of the same name on two nodes gets an "already
+      exists" error on the peer and the link continues.
+    - Each node indexes the writes of its peers from the keyspace notifications of the replayed writes. Modules see a
+      write of a peer as a replicated write (`VALKEYMODULE_CTX_FLAGS_REPLICATED`), as a write of a primary, and cannot
+      block the client that applies it.
+    - A full sync with merge (a node that missed more than its backlog or its frame queue, a restart repair, a first
+      contact) sets `VALKEYMODULE_CTX_FLAGS_MERGE_LOADING`. The module then keeps its own index definitions, adds the
+      definitions that only the peer has, and builds each index again from the merged keys (a backfill, as after
+      `FT.CREATE`). Until the backfill ends (`FT.INFO`: `backfill_in_progress 0`), a search on that node can miss keys.
+      Each merge builds all indexes again: on large indexes (vectors) this takes time and CPU.
+    - Limits: two different definitions with the same index name made on two sides of a partition stay different
+      (each node keeps its own). `FLUSHALL` on one node drops the indexes there, but the peers keep their indexes with
+      the old entries (T-311). A `SET` over an indexed hash (also without multi-master) leaves the old entry in the index
+      (T-312).
 
 ## 10) Multi-master between clusters (cluster mode)
 
