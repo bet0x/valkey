@@ -504,6 +504,13 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         assert_equal 52 [r get o:type:0]
     }
 
+    test {MM ops: a partial write of another type applies after a newer write of its type wins the type conflict, in all orders} {
+        mmo_converge $peer o:rt {{100 SET KEY s}} {{200 OP HINCRBYFLOAT g 2.5} {400 OP HINCRBY i 3} {300 HSET KEY f x}}
+        assert_equal {f x g 2.5 i 3} [lsort -stride 2 [r hgetall o:rt:0]]
+        mmo_converge $peer o:rtz {{100 SET KEY s}} {{200 OP ZINCRBY 2 m} {300 ZADD KEY 1 n}}
+        assert_equal {n 1 m 2} [r zrange o:rtz:0 0 -1 withscores]
+    }
+
     test {MM ops: a delete is a full write} {
         mmo_converge $peer o:del {{100 SET KEY 5}} {{200 OP INCR} {300 DEL KEY} {400 OP INCRBY 7} {350 OP APPEND 3}}
         assert_equal 10 [r get o:del:0]

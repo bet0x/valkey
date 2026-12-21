@@ -794,3 +794,70 @@ start_server {overrides {save {} repl-diskless-sync-delay 0}} {
 }
 }
 }
+
+# Elements of a hash and a sorted set that differ on two nodes with the same clocks: the frames of one write of an
+# origin (the same replay id and clock) gave each node other elements, and then the GC removed the element clocks of
+# both keys (mvcc-tombstone-max-age 1, the write is older). Each node then has the reset clock of the same key clock,
+# so the clocks are no help. The merges of the repair must still give both nodes the same elements.
+start_server {tags {"repl external:skip"} overrides {save {}}} {
+start_server {overrides {save {}}} {
+    set nodeA [srv -1 client]
+    set nodeB [srv 0 client]
+    foreach n [list $nodeA $nodeB] {
+        $n config set active-replica yes
+        $n config set multi-master yes
+        $n config set replica-read-only no
+        $n config set repl-diskless-sync-delay 0
+        $n config set mvcc-tombstone-max-age 1
+        $n config set mm-divergence-confirm-time 1
+        $n select 9
+    }
+    set idA [status $nodeA mm_origin_id]
+    set idB [status $nodeB mm_origin_id]
+    $nodeA replicaof add [srv 0 host] [srv 0 port]
+    $nodeB replicaof add [srv -1 host] [srv -1 port]
+    wait_for_condition 100 100 {
+        [status $nodeA master_link_status] eq {up} && [status $nodeB master_link_status] eq {up}
+    } else {
+        fail "the 2-node mesh did not connect"
+    }
+
+    test {MM digest: the repair makes the nodes converge when the GC removed the element clocks of elements that differ} {
+        set origin 5555555555555555555555555555555555555555
+        set ts [expr {[clock microseconds] - 5000000}]
+        foreach n [list $nodeA $nodeB] {$n config set multi-master-no-forward yes}
+        set peerA [valkey_client -1]
+        set peerB [valkey_client 0]
+        foreach p [list $peerA $peerB] {
+            $p select 9
+            assert_equal OK [$p replconf capa rreplay-peer]
+        }
+        $peerA rreplay $origin 9 1 $ts HSET mm:gc:h f a g b
+        $peerB rreplay $origin 9 1 $ts HSET mm:gc:h f a
+        $peerA rreplay $origin 9 2 [expr {$ts + 1}] ZADD mm:gc:z 1 m 5 n
+        $peerB rreplay $origin 9 2 [expr {$ts + 1}] ZADD mm:gc:z 2 m 5 n
+        $peerA close
+        $peerB close
+        foreach n [list $nodeA $nodeB] {$n config set multi-master-no-forward no}
+        wait_for_condition 100 100 {
+            [status $nodeA mvcc_key_elems_entries] == 0 && [status $nodeB mvcc_key_elems_entries] == 0
+        } else {
+            fail "the GC did not remove the element clocks: A=[status $nodeA mvcc_key_elems_entries] B=[status $nodeB mvcc_key_elems_entries]"
+        }
+        assert_equal {f a} [lsort -stride 2 [$nodeB hgetall mm:gc:h]]
+        assert_equal {m 1 n 5} [$nodeA zrange mm:gc:z 0 -1 withscores]
+        foreach n [list $nodeA $nodeB] {$n config set mm-divergence-repair yes}
+        wait_for_condition 300 100 {
+            [lsort -stride 2 [$nodeA hgetall mm:gc:h]] eq {f a g b} && [lsort -stride 2 [$nodeB hgetall mm:gc:h]] eq {f a g b} &&
+            [$nodeA zrange mm:gc:z 0 -1 withscores] eq {m 2 n 5} && [$nodeB zrange mm:gc:z 0 -1 withscores] eq {m 2 n 5} &&
+            [mm_digests_match $nodeA $nodeB $idA $idB]
+        } else {
+            fail "the repair did not make the nodes converge: A=[$nodeA hgetall mm:gc:h] [$nodeA zrange mm:gc:z 0 -1 withscores] B=[$nodeB hgetall mm:gc:h] [$nodeB zrange mm:gc:z 0 -1 withscores]"
+        }
+        assert_morethan [expr {[status $nodeA mm_divergence_repairs] + [status $nodeB mm_divergence_repairs]}] 0
+        assert_equal OK [$nodeA debug mm-digest-check]
+        assert_equal OK [$nodeB debug mm-digest-check]
+        foreach n [list $nodeA $nodeB] {$n config set mm-divergence-repair no}
+    }
+}
+}

@@ -12444,6 +12444,10 @@ static void mvccMergeFieldTtls(int dbid, robj *keyobj, mvccKeyElems *pe, mvccKey
  * For each element, the side with the newer element clock (or reset clock, if the element has no clock) wins.
  * If both sides have the element with an equal clock, the side with the higher GC floor wins if a side has a log of the key (mvccMergeFloorCmp()).
  * Else, if neither side has a clock for an element, mvccUnclockedElementPeerWins() gives the winner, and the element gets no clock.
+ * The same rule gives the winner for an equal clock on both sides when neither side has a log of the key: the data of
+ * the sides is then different for the same clock (a write that one side lost, whose element clocks the GC removed, so
+ * that each side has the reset clock of the key clock). Both sides get the same winner in any direction, so the merges
+ * of a divergence repair make them converge.
  * The newer meta clock gives the key TTL; if neither side has a meta clock, the TTL with the higher rank wins.
  * The changes go through local commands, so the AOF gets them. */
 static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long peer_expire, mvccKeyElems *pe, uint64_t peer_ts, const char *peer_tb) {
@@ -12499,8 +12503,10 @@ static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long pe
         int peer_wins;
         if (floor && mvccClockEqual(pc, lc) && mvccHasElement(peer, name) && mvccHasElement(local, name))
             peer_wins = floor > 0;
+        else if (unclocked || (!floor && mvccClockEqual(pc, lc)))
+            peer_wins = mvccUnclockedElementPeerWins(peer, local, name);
         else
-            peer_wins = unclocked ? mvccUnclockedElementPeerWins(peer, local, name) : mvccClockIsNewer(pc->ts, pc->tie_break, lc);
+            peer_wins = mvccClockIsNewer(pc->ts, pc->tie_break, lc);
         if (!peer_wins) continue;
         if (unclocked || !mvccElementEqual(peer, local, name))
             mvccMergeNoteChange();
@@ -21875,7 +21881,9 @@ static int mvccWrittenKeyType(int dbid, robj *keyobj, uint64_t ts, robj **o) {
 /* Resolve the type conflicts of a replayed write: a written key that has another type than the write (with the
  * multi-master rules, for a RESTORE the type of its payload). LWW gives the type:
  * - the write is newer than the value of the key: remove the key (a DEL to the AOF), and apply the write to a new key;
- *   the element entry keeps the TTL clock and the TTL (T-82), because a write that needs a type does not write the TTL
+ *   the element entry keeps the TTL clock and the TTL (T-82), because a write that needs a type does not write the TTL.
+ *   The partial writes of the log of the key that are newer than the old value ran on it (a partial write of another
+ *   type changes nothing): they apply again on the new key after the write (mmOpsTypeReplaced())
  * - the write is older: it is lost, but it is an old DEL with its clock for the key (mvccApplyOldKeyDelete()),
  *   so the order of the frames does not change the result; the TTL part of the old DEL is the TTL part of the write
  *   with the multi-master rules, else no TTL (an active replica without multi-master). The TTL part is applied at the
@@ -21912,6 +21920,7 @@ static int mvccResolveTypeConflicts(struct serverCommand *cmd, robj **argv, int 
             dictEmpty(te->elems, NULL);
             mvccClockSet(&te->reset, te->value.ts, te->value.tie_break);
             te->type = -1;
+            mmOpsTypeReplaced(dbid, argv[pos]);
         } else {
             long long ttl = replicationMMRules() ? mvccWriteTTL(cmd, argv, argc, result.keys[i].flags, ts) : -1;
             int ttl_part = ttl != -1 && ttl != MVCC_TTL_KEEP;

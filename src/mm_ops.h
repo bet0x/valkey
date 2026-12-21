@@ -67,6 +67,7 @@ void mmOpsFlushPendingFor(struct serverCommand *cmd, struct serverObject **argv,
 void *mmOpsSaveNewer(struct serverCommand *cmd, struct serverObject **argv, int argc, int dbid, uint64_t ts, const char *tie_break);
 void *mmOpsSaveNewerDb(int dbid, uint64_t ts, const char *tie_break);
 void mmOpsRestoreNewer(void *saved);
+void mmOpsTypeReplaced(int dbid, struct serverObject *key);
 
 void mmOpsKeyChanged(struct serverDb *db, struct serverObject *key, struct serverObject *old, struct serverObject *val);
 void mmOpsFlushed(int dbid, const unsigned char *slots);

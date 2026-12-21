@@ -175,6 +175,7 @@ typedef struct mmoSavedKey {
     int elem_kind;
     mmoEntry **e;
     size_t n;
+    int retype;
 } mmoSavedKey;
 
 typedef struct mmoSaved {
@@ -500,6 +501,10 @@ static int mmoClockCmp(uint64_t ats, const char *atb, uint64_t bts, const char *
 
 static int mmoEntryCmp(const mmoEntry *a, const mmoEntry *b) {
     return mmoClockCmp(a->ts, a->tb, b->ts, b->tb);
+}
+
+static int mmoEntryPtrCmp(const void *a, const void *b) {
+    return mmoEntryCmp(*(mmoEntry *const *)a, *(mmoEntry *const *)b);
 }
 
 static int mmoSdsCmp(const sds a, const sds b) {
@@ -3666,8 +3671,39 @@ static int mmoWrapped(int dbid, robj *key) {
     return found;
 }
 
+/* A replayed write that mmOpsSaveNewer() wraps won a type conflict on key: the old value of another type went, and the
+ * new key has the reset clock of the old value (mvccResolveTypeConflicts() in replication.c). The entries of the log
+ * that are newer than that reset clock ran on the old value, so an entry of the type of the new key changed nothing
+ * there. Mark the key: mmOpsRestoreNewer() applies all entries of its log again on the new key, as mmOpsMergeEnd() does
+ * after a merge. */
+void mmOpsTypeReplaced(int dbid, robj *key) {
+    if (mmo.wrap == NULL || mmo.wrap->all_db) return;
+    sds mk = mmoComposeKeyObj(dbid, key);
+    for (int i = 0; i < mmo.wrap->nkeys; i++)
+        if (sdscmp(mmo.wrap->keys[i].mk, mk) == 0) mmo.wrap->keys[i].retype = 1;
+    sdsfree(mk);
+}
+
+/* Move the entries that stay in the log of k (older than the write, mmOpsTypeReplaced()) to the undone entries of sk,
+ * in clock order. They ran on the old value, which is gone, so they need no undo. */
+static void mmoRetypeTake(mmoKey *k, mmoSavedKey *sk) {
+    size_t m = k->n;
+    if (m == 0) return;
+    mmoEntry **all = zmalloc(sizeof(mmoEntry *) * (m + sk->n));
+    for (size_t i = m; i > 0; i--) {
+        all[i - 1] = mmoAt(k, i - 1);
+        mmoRemoveAt(k, i - 1);
+    }
+    if (sk->n) memcpy(all + m, sk->e, sizeof(mmoEntry *) * sk->n);
+    zfree(sk->e);
+    sk->e = all;
+    sk->n += m;
+    qsort(all, sk->n, sizeof(*all), mmoEntryPtrCmp);
+}
+
 /* After the write: remove the entries that the write made old (mmoDropOldPrefix(), mmoDropOldElem()), apply the undone
- * entries again, and send the result to the AOF and the import stream of a slot migration. */
+ * entries again (after a type conflict that the write won, all entries of the log: mmOpsTypeReplaced()), and send the
+ * result to the AOF and the import stream of a slot migration. */
 void mmOpsRestoreNewer(void *saved) {
     mmoSaved *s = saved;
     if (s == NULL) return;
@@ -3685,13 +3721,15 @@ void mmOpsRestoreNewer(void *saved) {
         } else {
             mmoDropOldPrefix(k);
             for (int m = 0; m < sk->nelems; m++) mmoDropOldElem(k, sk->elems[m]);
+            if (sk->retype) mmoRetypeTake(k, sk);
             mmoEmit em = {0};
-            em.key_level = sk->key_level;
+            em.key_level = sk->key_level || sk->retype;
             size_t n = sk->n;
             mmoSeq seq = {0};
             if (n) {
                 mmoSeqBegin(k, &seq, sk->e[0]);
-                mmoSeqFields(k, &seq, s->ts, s->tb, sk->elems, sk->key_level ? -1 : sk->nelems);
+                mmoSeqFields(k, &seq, sk->retype ? sk->e[0]->ts : s->ts, sk->retype ? sk->e[0]->tb : s->tb, sk->elems,
+                             em.key_level ? -1 : sk->nelems);
             }
             mmoRedo(k, sk->e, sk->n, &em, &seq);
             if (n) mmoSeqEnd(k, &seq, &em, NULL);
@@ -4032,10 +4070,6 @@ static size_t mmoFirstNotOlder(mmoKey *k, uint64_t ts) {
 }
 
 #define MMO_MERGE_RUN_MAX 1024
-
-static int mmoEntryPtrCmp(const void *a, const void *b) {
-    return mmoEntryCmp(*(mmoEntry *const *)a, *(mmoEntry *const *)b);
-}
 
 static void mmoMergeNotePeer(sds mk) {
     dictEntry *de = mmo.merge ? dictFind(mmo.merge, mk) : NULL;
