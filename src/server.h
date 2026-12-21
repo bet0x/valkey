@@ -2762,6 +2762,7 @@ struct valkeyServer {
     unsigned long long mm_merge_replid_changes;                  /* Merges with changes: each one gave this node a new replication ID. */
     unsigned long long mm_merge_served_cmds;                     /* Client commands that ran during a full sync with merge. */
     unsigned long long mm_merge_held_cmds;                       /* Client commands that waited for the end of a merge (a key of the merge, or a command that can use any key). */
+    unsigned long long mm_merge_hold_lazy_frees;                 /* Tables of the keys on hold of a merge freed in the lazy free thread. */
     unsigned long long mm_kept_replica_psyncs;                   /* PSYNCs accepted with the ID that a replica followed when a merge changed the
                                                                     ID of this node (the primary of this node, not disconnected by the merge). */
     unsigned long long mm_kept_replica_restart_psyncs;           /* Of mm_kept_replica_psyncs: PSYNCs of a new process of a kept replica after its
@@ -4190,6 +4191,10 @@ void replicationMVCCGcCron(void);
 int mvccGcBusy(void);
 long long replicationMMFieldReclaimTime(long long now);
 unsigned long long mvccGcKeyClockScans(void);
+unsigned long long mvccGcElemsKeyResumes(void);
+unsigned long long mvccKeyElemsLazyFrees(void);
+unsigned long long mvccGcElemsRemoved(void);
+unsigned long mvccGcElemsBigKeys(void);
 void mvccGcFeedStats(unsigned long long *fed_keys, unsigned long long *psync_refused);
 size_t rreplaySeenRangeCount(void);
 int replicationMMFlowHolds(int is_may_replicate_command);
@@ -4886,7 +4891,7 @@ void lazyfreeResetStats(void);
 void freeObjAsync(robj *key, robj *obj, int dbid);
 void freeReplicationBacklogRefMemAsync(list *blocks, rax *index);
 void freePendingReplDataBufAsync(list *pending_repl_data_blocks);
-void freeDictAsync(dict *d);
+int freeDictAsync(dict *d);
 void dbUntrackKeyWithVolatileItems(serverDb *db, robj *o);
 void dbTrackKeyWithVolatileItems(serverDb *db, robj *o);
 void dbUpdateObjectWithVolatileItemsTracking(serverDb *db, robj *o);

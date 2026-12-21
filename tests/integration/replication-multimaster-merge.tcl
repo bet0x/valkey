@@ -191,6 +191,29 @@ start_server {overrides {save {}}} {
         verify_log_message -2 "*MM merge: * changes. New replication ID*" 0
     }
 
+    test {MM merge: the table of the keys on hold of a large merge is freed in the lazy free thread} {
+        catch {$nodeA replicaof remove $nodeB_host $nodeB_port}
+        mm_merge_setup [list $nodeA $nodeB]
+        for {set i 1} {$i <= 300} {incr i} {
+            $nodeA hset "mm:merge:hold:$i" a 1
+            $nodeB hset "mm:merge:hold:$i" b 2
+        }
+        set lazy [s -2 lazyfreed_objects]
+        set frees [status $nodeA mm_merge_hold_lazy_frees]
+        $nodeA replicaof add $nodeB_host $nodeB_port
+        wait_for_condition 100 100 {
+            [status $nodeA master_link_status] eq {up} && [$nodeA hget mm:merge:hold:300 b] eq {2}
+        } else {
+            fail "A did not merge the data of B"
+        }
+        wait_for_condition 100 50 {
+            [status $nodeA mm_merge_hold_lazy_frees] == $frees + 1 && [s -2 lazyfreed_objects] >= $lazy + 300
+        } else {
+            fail "the table of the keys on hold was not freed in the lazy free thread"
+        }
+        assert_equal {a b} [lsort [$nodeA hkeys mm:merge:hold:1]]
+    }
+
     test {MM merge sync: two nodes that add each other at the same time do not sync without end} {
         $plain replicaof no one
         mm_merge_setup [list $nodeA $nodeB]

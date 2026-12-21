@@ -8572,7 +8572,8 @@ static void mmMergeHoldAddOps(const char *mk, size_t len) {
     mmMergeHoldAdd(mk, len, MM_MERGE_HOLD_ALL);
 }
 
-/* The end of a merge, or of a merge that failed: the clients that waited for it run again. */
+/* The end of a merge, or of a merge that failed: the clients that waited for it run again. The table of the keys on
+ * hold can have an entry for each key of the data set, so a large table is freed in the lazy free thread. */
 static void mmMergeServeRelease(void) {
     mm_merge_phase = MM_MERGE_PHASE_NONE;
     mm_merge_rerun = 0;
@@ -8580,7 +8581,7 @@ static void mmMergeServeRelease(void) {
     mm_merge_cur_key = NULL;
     mm_merge_cur_db = -1;
     if (mm_merge_hold) {
-        dictRelease(mm_merge_hold);
+        if (freeDictAsync(mm_merge_hold)) server.mm_merge_hold_lazy_frees++;
         mm_merge_hold = NULL;
     }
     if (mm_merge_held) {
@@ -9508,6 +9509,9 @@ static int mvccTieBreakEqual(const char *a, const char *b) {
     return strcmp(a, b) == 0;
 }
 
+static void mvccKeyElemsDelete(sds mk);
+static unsigned long long mvcc_elems_lazy_frees = 0;
+
 /* Return the element clocks of a key. The entry is valid only while the key clock is the clock that the last element write left.
  * Any other change of the key clock (a write of the full key, a flush, a full sync merge) makes the entry stale, so remove it.
  * With create, make a new entry. Its reset and meta clocks are the current key clock. */
@@ -9525,7 +9529,7 @@ static mvccKeyElems *mvccGetKeyElems(int dbid, robj *keyobj, int create) {
             return e;
         }
         mvccMarkComposed(key);
-        dictDelete(server.mvcc_key_elems, key);
+        mvccKeyElemsDelete(key);
     }
     if (!create) {
         sdsfree(key);
@@ -10869,7 +10873,12 @@ typedef struct mvccGcScan {
     const uint64_t *slot_cutoffs;
     int count_only;
     unsigned long long found;
+    int big;
 } mvccGcScan;
+
+/* The element clocks and field TTL registers of one key above this number are scanned by the GC in steps with a cursor
+ * (mvccGcElemsBigStep()), and a removed element entry above it frees them in the lazy free thread (mvccKeyElemsDelete()). */
+#define MVCC_GC_ELEMS_KEY_STEP 1024
 
 /* The time limit of the GC scans on each call of replicationMVCCGcCron(), in percent of the period of serverCron(). */
 #define MVCC_GC_CYCLE_TIME_PERC 5
@@ -10896,7 +10905,21 @@ static struct {
     unsigned long long clock_found;
     int clock_last_found;
     unsigned long long clock_scans;
+    list *elems_big;
+    unsigned long long elems_key_resumes;
+    unsigned long long elems_removed;
 } mvcc_gc;
+
+/* A key of the element GC with more than MVCC_GC_ELEMS_KEY_STEP element clocks and field TTL registers: its scan goes in
+ * steps. e: its element entry when the scan started (a new element entry of the key starts the scan again). phase 0:
+ * the element clocks, 1: the field TTL registers. resumed: a step of it ran. */
+typedef struct mvccGcBigKey {
+    sds mk;
+    mvccKeyElems *e;
+    int phase;
+    int resumed;
+    unsigned long cursor;
+} mvccGcBigKey;
 
 /* The highest GC cutoff that this node used (replicationMVCCTombstoneCron()), or that a node used whose RDB this node
  * loaded or merged (mm-gc-high). Kept in the RDB. */
@@ -11029,6 +11052,15 @@ static void mvccGcKeyElemsScan(void *privdata, void *entry) {
         listAddNodeTail(gc->victims, sdsdup(mvcc_key));
         return;
     }
+    if (dictSize(e->elems) + (e->fttl ? dictSize(e->fttl) : 0) > MVCC_GC_ELEMS_KEY_STEP) {
+        mvccGcBigKey *bk = zcalloc(sizeof(*bk));
+        bk->mk = sdsdup(mvcc_key);
+        bk->e = e;
+        if (mvcc_gc.elems_big == NULL) mvcc_gc.elems_big = listCreate();
+        listAddNodeTail(mvcc_gc.elems_big, bk);
+        gc->big++;
+        return;
+    }
     dictIterator *di = dictGetSafeIterator(e->elems);
     dictEntry *ede;
     while ((ede = dictNext(di)) != NULL) {
@@ -11038,6 +11070,7 @@ static void mvccGcKeyElemsScan(void *privdata, void *entry) {
         mvccGcMarkForReplicas(mvcc_key);
         if (c->ts > e->reset.ts) mvccClockSet(&e->reset, c->ts, c->tie_break);
         dictDelete(e->elems, dictGetKey(ede));
+        mvcc_gc.elems_removed++;
     }
     dictReleaseIterator(di);
     if (e->fttl) {
@@ -11049,6 +11082,7 @@ static void mvccGcKeyElemsScan(void *privdata, void *entry) {
             mvccGcMarkForReplicas(mvcc_key);
             if (r->clock.ts > e->reset.ts) mvccClockSet(&e->reset, r->clock.ts, r->clock.tie_break);
             dictDelete(e->fttl, dictGetKey(ede));
+            mvcc_gc.elems_removed++;
         }
         dictReleaseIterator(di);
         mvccFieldTtlCompact(e);
@@ -11060,6 +11094,24 @@ static void mvccGcKeyElemsScan(void *privdata, void *entry) {
     }
 }
 
+/* Remove the element entry of the key mk: the GC, or an entry that a change of the key clock made stale
+ * (mvccGetKeyElems()). The tables of a key with more than MVCC_GC_ELEMS_KEY_STEP element clocks and field TTL registers
+ * go to the lazy free thread (their entries hold only memory): the free of the whole table of a large key stopped the
+ * event loop for the size of the key. */
+static void mvccKeyElemsDelete(sds mk) {
+    dictEntry *de = server.mvcc_key_elems ? dictFind(server.mvcc_key_elems, mk) : NULL;
+    if (de == NULL) return;
+    mvccKeyElems *e = dictGetVal(de);
+    if (dictSize(e->elems) + (e->fttl ? dictSize(e->fttl) : 0) > MVCC_GC_ELEMS_KEY_STEP) {
+        freeDictAsync(e->elems);
+        e->elems = dictCreate(&mvccElemClockDictType);
+        if (e->fttl) freeDictAsync(e->fttl);
+        e->fttl = NULL;
+        mvcc_elems_lazy_frees++;
+    }
+    dictDelete(server.mvcc_key_elems, mk);
+}
+
 /* Scan the table d from cursor until the end of the table or the deadline (ustime()), then remove the victims (not if
  * gc->count_only). Return the next cursor, 0 at the end of a full scan. */
 static unsigned long mvccGcScanStep(dict *d, unsigned long cursor, hashtableScanFunction fn, mvccGcScan *scan, long long deadline, dict *also1, dict *also2) {
@@ -11068,7 +11120,7 @@ static unsigned long mvccGcScanStep(dict *d, unsigned long cursor, hashtableScan
     gc.found = 0;
     for (unsigned long i = 1;; i++) {
         cursor = hashtableScan(d, cursor, fn, &gc);
-        if (cursor == 0 || ((i & 15) == 0 && ustime() >= deadline)) break;
+        if (cursor == 0 || gc.big || ((i & 15) == 0 && ustime() >= deadline)) break;
     }
     scan->found = gc.found;
     listIter li;
@@ -11086,13 +11138,155 @@ static unsigned long mvccGcScanStep(dict *d, unsigned long cursor, hashtableScan
             mmEpochKeyClockChange(mvcc_key, sdslen(mvcc_key), h, 0);
             mvccDigestToggle(mvcc_key, h);
         }
-        dictDelete(d, mvcc_key);
+        if (d == server.mvcc_key_elems)
+            mvccKeyElemsDelete(mvcc_key);
+        else
+            dictDelete(d, mvcc_key);
         if (also1) dictDelete(also1, mvcc_key);
-        if (also2) dictDelete(also2, mvcc_key);
+        if (also2 && also2 == server.mvcc_key_elems)
+            mvccKeyElemsDelete(mvcc_key);
+        else if (also2)
+            dictDelete(also2, mvcc_key);
         sdsfree(mvcc_key);
     }
     listRelease(gc.victims);
     return cursor;
+}
+
+/* One step of the scan of a key with many element clocks (mvccGcElemsBigStep()): remove the element clock or field TTL
+ * register de if it is older than the cutoff. The reset clock gets the newest removed clock. */
+typedef struct mvccGcBigCtx {
+    mvccKeyElems *e;
+    dict *d;
+    uint64_t cutoff;
+    unsigned long removed;
+} mvccGcBigCtx;
+
+static void mvccGcBigScan(void *privdata, void *entry) {
+    mvccGcBigCtx *ctx = privdata;
+    dictEntry *de = entry;
+    const mvccClock *c = ctx->d == ctx->e->elems ? (mvccClock *)dictGetVal(de) : &((mvccFieldTtl *)dictGetVal(de))->clock;
+    if (c->ts >= ctx->cutoff) return;
+    if (c->ts > ctx->e->reset.ts) mvccClockSet(&ctx->e->reset, c->ts, c->tie_break);
+    dictDelete(ctx->d, dictGetKey(de));
+    ctx->removed++;
+}
+
+static void mvccGcBigKeyFree(mvccGcBigKey *bk) {
+    sdsfree(bk->mk);
+    zfree(bk);
+}
+
+/* Scan the keys of the element GC with many element clocks (mvccGcKeyElemsScan() puts them in mvcc_gc.elems_big), in
+ * steps with a cursor in their tables, to the deadline: the element clocks, then the field TTL registers, then the TTL
+ * writes and the stream registers, as mvccGcKeyElemsScan() does for a small key. Before, the scan of a key with 200000
+ * element clocks after a merge stopped the event loop for 165 ms. A key that has another element entry now starts again
+ * (a removed key is gone); a key whose key clock the cutoff passed is removed (mvccKeyElemsDelete()). Return 1 if no such
+ * key waits. */
+static int mvccGcElemsBigStep(long long deadline) {
+    while (mvcc_gc.elems_big && listLength(mvcc_gc.elems_big)) {
+        listNode *ln = listFirst(mvcc_gc.elems_big);
+        mvccGcBigKey *bk = listNodeValue(ln);
+        dictEntry *de = server.mvcc_key_elems ? dictFind(server.mvcc_key_elems, bk->mk) : NULL;
+        mvccKeyElems *e = de ? dictGetVal(de) : NULL;
+        if (e != bk->e) {
+            if (e) {
+                bk->e = e;
+                bk->phase = 0;
+                bk->cursor = 0;
+                continue;
+            }
+            mvccGcBigKeyFree(bk);
+            listDelNode(mvcc_gc.elems_big, ln);
+            continue;
+        }
+        if (e->key.ts < mvcc_gc.cutoff) {
+            mvccMarkComposed(bk->mk);
+            mvccGcMarkForReplicas(bk->mk);
+            mvccKeyElemsDelete(bk->mk);
+            mvccGcBigKeyFree(bk);
+            listDelNode(mvcc_gc.elems_big, ln);
+            continue;
+        }
+        if (bk->resumed) mvcc_gc.elems_key_resumes++;
+        bk->resumed = 1;
+        mvccGcBigCtx ctx = {e, NULL, mvcc_gc.cutoff, 0};
+        int timeout = 0;
+        while (bk->phase < 2 && !timeout) {
+            ctx.d = bk->phase == 0 ? e->elems : e->fttl;
+            if (ctx.d == NULL) {
+                bk->phase++;
+                bk->cursor = 0;
+                continue;
+            }
+            for (unsigned long i = 1;; i++) {
+                bk->cursor = hashtableScan(ctx.d, bk->cursor, mvccGcBigScan, &ctx);
+                if (bk->cursor == 0) {
+                    bk->phase++;
+                    break;
+                }
+                if ((i & 63) == 0 && ustime() >= deadline) {
+                    timeout = 1;
+                    break;
+                }
+            }
+        }
+        mvcc_gc.elems_removed += ctx.removed;
+        if (ctx.removed) {
+            mvccMarkComposed(bk->mk);
+            mvccGcMarkForReplicas(bk->mk);
+        }
+        if (timeout) return 0;
+        mvccFieldTtlCompact(e);
+        if (e->nprev) mvccTtlPrevPrune(e, mvcc_gc.cutoff, NULL);
+        if (e->nlasts && e->lasts[0].clock.ts < mvcc_gc.cutoff && mvccStreamLastPrune(e, mvcc_gc.cutoff, NULL, 1)) {
+            mvccMarkComposed(bk->mk);
+            mvccGcMarkForReplicas(bk->mk);
+        }
+        mvccGcBigKeyFree(bk);
+        listDelNode(mvcc_gc.elems_big, ln);
+        if (ustime() >= deadline) break;
+    }
+    return mvcc_gc.elems_big == NULL || listLength(mvcc_gc.elems_big) == 0;
+}
+
+/* Drop the keys of the element GC that wait for a scan in steps (multi-master off, no cutoff). */
+static void mvccGcElemsBigClear(void) {
+    if (mvcc_gc.elems_big == NULL) return;
+    while (listLength(mvcc_gc.elems_big)) {
+        listNode *ln = listFirst(mvcc_gc.elems_big);
+        mvccGcBigKeyFree(listNodeValue(ln));
+        listDelNode(mvcc_gc.elems_big, ln);
+    }
+}
+
+/* One step of the element GC: the keys with many element clocks first (mvccGcElemsBigStep()), then the scan of the table
+ * of element entries goes on. The scan stops after a bucket with such a key, so they are done before the next bucket. */
+static void mvccGcElemsStep(long long deadline) {
+    if (!mvccGcElemsBigStep(deadline) || ustime() >= deadline) return;
+    mvccGcScan scan = {mvcc_gc.cutoff, NULL, 0, NULL, 0, 0, 0};
+    mvcc_gc.elems_cursor = mvccGcScanStep(server.mvcc_key_elems, mvcc_gc.elems_cursor, mvccGcKeyElemsScan, &scan, deadline, NULL, NULL);
+    if (scan.big) mvccGcElemsBigStep(deadline);
+}
+
+/* The number of steps of the element GC that went on with the scan of a key with many element clocks. */
+unsigned long long mvccGcElemsKeyResumes(void) {
+    return mvcc_gc.elems_key_resumes;
+}
+
+/* The number of element entries that were removed with their tables freed in the lazy free thread. */
+unsigned long long mvccKeyElemsLazyFrees(void) {
+    return mvcc_elems_lazy_frees;
+}
+
+/* The number of element clocks and field TTL registers that the GC removed. */
+unsigned long long mvccGcElemsRemoved(void) {
+    return mvcc_gc.elems_removed;
+}
+
+/* The number of keys whose element clocks the GC scans in steps now (mvccGcElemsBigStep()). */
+unsigned long mvccGcElemsBigKeys(void) {
+    return mvcc_gc.elems_big ? listLength(mvcc_gc.elems_big) : 0;
 }
 
 /* One step of the scan of the key clocks, and the busy state of mvccGcBusy(). */
@@ -11116,6 +11310,7 @@ static void mvccGcReset(void) {
     mvcc_gc.active = 0;
     mvcc_gc.clock_cursor = 0;
     mvcc_gc.elems_cursor = 0;
+    mvccGcElemsBigClear();
     mvcc_gc.clock_found = 0;
     mvcc_gc.clock_last_found = 0;
 }
@@ -11145,12 +11340,7 @@ void replicationMVCCGcCron(void) {
     int count_only = server.debug_mm_gc_pause || paused;
     if (server.mvcc_key_clock) mmLatencyRun("mm-gc-key-clocks", mvccGcKeyClockStep(count_only, ustime() + budget));
     if (count_only) return;
-    if (server.mvcc_key_elems) {
-        mvccGcScan scan = {mvcc_gc.cutoff, NULL, 0, NULL, 0, 0};
-        mmLatencyRun("mm-gc-elems", mvcc_gc.elems_cursor = mvccGcScanStep(server.mvcc_key_elems, mvcc_gc.elems_cursor,
-                                                                          mvccGcKeyElemsScan, &scan, ustime() + budget,
-                                                                          NULL, NULL));
-    }
+    if (server.mvcc_key_elems) mmLatencyRun("mm-gc-elems", mvccGcElemsStep(ustime() + budget));
     int list_gc = 0, ops_gc = 0;
     mmLatencyRun("mm-gc-lists", list_gc = mmListGc(mvcc_gc.cutoff, ustime() + budget));
     if (list_gc) mvccListGcFeedReplicas(mvcc_gc.cutoff, "LISTGC");

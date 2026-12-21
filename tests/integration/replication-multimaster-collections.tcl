@@ -275,6 +275,38 @@ start_server {tags {"repl external:skip"} overrides {save {} mvcc-tombstone-max-
         assert_equal new [r hget c:gce f1]
     }
 
+    test {MM collections: the GC of a key with 200000 element clocks runs in steps, and a removed element entry frees its tables in the lazy free thread} {
+        set now [clock microseconds]
+        set old [expr {$now - 20000000}]
+        foreach key {c:gcbig c:gcvic} {
+            for {set b 0} {$b < 2} {incr b} {
+                set f [list $old HSET KEY]
+                for {set i [expr {$b * 100000}]} {$i < [expr {($b + 1) * 100000}]} {incr i} {lappend f f$i v}
+                mm_apply $peer $key [list $f]
+            }
+        }
+        mm_apply $peer c:gcbig [list [list [clock microseconds] HSET KEY new v]]
+        set resumes [s mvcc_gc_elems_key_resumes]
+        set removed [s mvcc_gc_elems_removed]
+        set frees [s mvcc_key_elems_lazy_frees]
+        assert_equal OK [r debug mm-gc-pause 0]
+        r config set mvcc-tombstone-max-age 10
+        wait_for_condition 200 50 {
+            [s mvcc_gc_elems_removed] >= $removed + 200000 && [s mvcc_gc_elems_big_keys] == 0
+        } else {
+            fail "the GC did not remove the element clocks of the large key"
+        }
+        r config set mvcc-tombstone-max-age 0
+        assert_equal OK [r debug mm-gc-pause 1]
+        assert_morethan [s mvcc_gc_elems_key_resumes] [expr {$resumes + 1}]
+        assert_equal [expr {$frees + 1}] [s mvcc_key_elems_lazy_frees]
+        assert_equal 200001 [r hlen c:gcbig]
+        assert_equal 200000 [r hlen c:gcvic]
+        mm_apply $peer c:gcbig [list [list [expr {$old - 1000000}] HSET KEY f5 late]]
+        assert_equal v [r hget c:gcbig f5]
+        r del c:gcbig c:gcvic
+    }
+
     test {MM type conflict: the newest write gives the type of the key} {
         set before [s mvcc_type_conflicts]
         assert_equal {hash} [lindex [mm_converge $peer t:sh {} {{100 SET KEY x} {200 HSET KEY f v}}] 0]

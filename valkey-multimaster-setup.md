@@ -29,7 +29,8 @@ Implemented behavior in this branch includes:
    write that is served goes to the AOF, the replicas and the peers at once; above `maxmemory` it gets OOM (a merge
    does not evict keys). Clients blocked on a key (`BLPOP`) continue after the merge. `INFO multimaster`:
    `mm_status:merging`, `mm_ready:1`, `mm_merge_served_commands` (client commands that ran during merges) and
-   `mm_merge_held_commands` (commands that waited for the end of a merge). A disk-based merge does not flush the
+   `mm_merge_held_commands` (commands that waited for the end of a merge). At the end of a merge, a table of more than
+   64 keys on hold is freed in the lazy free thread (`mm_merge_hold_lazy_frees`). A disk-based merge does not flush the
    received RDB file to the disk: the node removes the file after the merge.
 6. A convergence check: the nodes compare digests of their LWW clocks and of the content of lists, hashes, sets,
    sorted sets, streams and path hashes (`mm-divergence-confirm-time`, `mm-divergence-repair`). A key or a hash field with a TTL is
@@ -436,6 +437,11 @@ Other fields (among others):
   node, and the other frames without a newer part go on as applied frames
 - `mvcc_gc_progress_clock`, `mvcc_gc_busy`, `mvcc_gc_key_clock_scans`: the GC cutoff by progress, 1 while the GC has
   tombstones to remove, and the number of full scans of the key clock table
+- `mvcc_gc_elems_key_resumes`, `mvcc_gc_elems_removed`, `mvcc_gc_elems_big_keys`, `mvcc_key_elems_lazy_frees`: the GC
+  of element clocks scans a key with more than 1024 element clocks and field TTL registers in steps (a cursor in its
+  tables, the time limit of the GC in each step): the steps that continued the scan of such a key, the element clocks
+  and field TTL registers that the GC removed, the keys that wait for such a scan now, and the removed element entries
+  whose tables (more than 1024 entries) went to the lazy free thread
 - `mvcc_gc_fed_keys`, `mvcc_gc_psync_refused`: the `MVCCSTATE KEY` items that the GC sent to the replication stream
   for plain replicas, and the partial syncs of plain replicas that the node refused because the stream does not have
   a GC change (a full sync then). The GC items go to the stream only when a plain replica is attached or can still

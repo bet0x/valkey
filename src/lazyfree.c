@@ -308,15 +308,17 @@ void freeReplicaKeysWithExpireAsync(dict *replica_keys_with_expire) {
     }
 }
 
-/* Free a dict in the lazy free thread if it is large. Its dict type must free its entries without shared objects. */
-void freeDictAsync(dict *d) {
-    if (d == NULL) return;
+/* Free a dict in the lazy free thread if it is large. Its dict type must free its entries without shared objects.
+ * Return 1 if the lazy free thread frees it, 0 if it was freed now. */
+int freeDictAsync(dict *d) {
+    if (d == NULL) return 0;
     if (dictSize(d) > LAZYFREE_THRESHOLD) {
         atomic_fetch_add_explicit(&lazyfree_objects, dictSize(d), memory_order_relaxed);
         bioCreateLazyFreeJob(lazyFreeDict, 1, d);
-    } else {
-        dictRelease(d);
+        return 1;
     }
+    dictRelease(d);
+    return 0;
 }
 
 /* Free pending replication data buffer, if the buffer contains enough data, free it in async way. */
