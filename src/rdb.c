@@ -1594,6 +1594,10 @@ void rdbFreeSaveInfo(rdbSaveInfo *rsi) {
     rsi->mm_cover_aux = NULL;
     sdsfree(rsi->mm_data_cover_aux);
     rsi->mm_data_cover_aux = NULL;
+    sdsfree(rsi->mm_data_merged_aux);
+    rsi->mm_data_merged_aux = NULL;
+    sdsfree(rsi->mm_link_data_aux);
+    rsi->mm_link_data_aux = NULL;
     sdsfree(rsi->mm_forgotten_aux);
     rsi->mm_forgotten_aux = NULL;
     if (rsi->mvcc_elems_aux) {
@@ -1683,6 +1687,7 @@ static int rdbSaveMMUpstreamAuxFields(rio *rdb) {
     if (rdbSaveAuxFieldStrInt(rdb, "repl-runtime-count", runtime_count) == -1) return -1;
     unsigned long runtime_pending_count = 0;
     int runtime_pending_truncated = 0;
+    int runtime_complete = 0;
     if (runtime_count) {
         listIter li;
         listNode *ln;
@@ -1712,6 +1717,7 @@ static int rdbSaveMMUpstreamAuxFields(rio *rdb) {
                 listRewind(runtime->replay_pending_frames, &pli);
                 while ((pln = listNext(&pli)) != NULL) {
                     if (runtime_pending_count >= RDB_REPL_RUNTIME_PENDING_MAX) {
+                        if (!runtime_pending_truncated) runtime_complete = (int)runtime_id;
                         runtime_pending_truncated = 1;
                         break;
                     }
@@ -1733,6 +1739,7 @@ static int rdbSaveMMUpstreamAuxFields(rio *rdb) {
             }
             runtime_id++;
         }
+        if (!runtime_pending_truncated) runtime_complete = (int)runtime_id;
 
         if (runtime_count > RDB_REPL_RUNTIME_MAX) {
             serverLog(LL_WARNING,
@@ -1741,6 +1748,12 @@ static int rdbSaveMMUpstreamAuxFields(rio *rdb) {
         }
     }
     if (rdbSaveAuxFieldStrInt(rdb, "repl-runtime-pending-count", runtime_pending_count) == -1) return -1;
+    sds link_data = replicationMMLinkDataAux(runtime_complete);
+    if (link_data) {
+        int ret = rdbSaveAuxField(rdb, "mm-link-data", 12, link_data, sdslen(link_data));
+        sdsfree(link_data);
+        if (ret == -1) return -1;
+    }
     if (runtime_pending_truncated) {
         serverLog(LL_WARNING,
                   "Truncated MM runtime pending replay persistence to %d entries",
@@ -1785,6 +1798,12 @@ static int rdbSaveMMNodeAuxFields(rio *rdb, int rdbflags) {
         int dcover_ret = rdbSaveAuxField(rdb, "mm-data-cover", 13, dcover, sdslen(dcover));
         sdsfree(dcover);
         if (dcover_ret == -1) return -1;
+        sds dmerged = replicationMMDataMergedAux();
+        if (dmerged) {
+            int ret = rdbSaveAuxField(rdb, "mm-data-merged", 14, dmerged, sdslen(dmerged));
+            sdsfree(dmerged);
+            if (ret == -1) return -1;
+        }
         sds forgotten = replicationMMForgottenAux();
         if (forgotten) {
             int ret = rdbSaveAuxField(rdb, "mm-forgotten", 12, forgotten, sdslen(forgotten));
@@ -4290,6 +4309,16 @@ static int rdbLoadAuxFieldInfo(rdbSaveInfo *rsi, robj *auxkey, robj *auxval) {
         if (rsi) {
             sdsfree(rsi->mm_data_cover_aux);
             rsi->mm_data_cover_aux = sdsdup(objectGetVal(auxval));
+        }
+    } else if (!strcasecmp(objectGetVal(auxkey), "mm-data-merged")) {
+        if (rsi) {
+            sdsfree(rsi->mm_data_merged_aux);
+            rsi->mm_data_merged_aux = sdsdup(objectGetVal(auxval));
+        }
+    } else if (!strcasecmp(objectGetVal(auxkey), "mm-link-data")) {
+        if (rsi) {
+            sdsfree(rsi->mm_link_data_aux);
+            rsi->mm_link_data_aux = sdsdup(objectGetVal(auxval));
         }
     } else if (!strcasecmp(objectGetVal(auxkey), "mm-forgotten")) {
         if (rsi) {

@@ -1943,6 +1943,12 @@ typedef struct valkeyUpstreamRuntime {
     time_t mm_wall_time[MM_WALL_SAMPLES];        /* Time of each sample, 0 if the slot is empty. */
     int mm_wall_next;                            /* Slot of the next sample. */
     dict *mm_cover_runs;                         /* Relay runs on this link: origin -> the highest clock of a frame of the origin before the run. */
+    dict *mm_data_runs;                          /* Data runs on this link: origin -> the highest clock of a write of the origin that the upstream maybe lacks (bit 63: the run needs the full sync mm_relay_sync). */
+    unsigned long long mm_relay_boot;            /* First replay id of the process of this upstream (+MMRELAYDATA): the data runs hold for that process only. 0: not known. */
+    sds mm_relay_sync;                           /* "<replid>:<offset>" of the full sync of this upstream from this node that started the data runs, or NULL. */
+    sds mm_relay_sent;                           /* The last REPLCONF mm-relay-data value on the current link, or NULL. */
+    long long mm_relay_sent_ms;                  /* Time of the last REPLCONF mm-relay-data. */
+    int mm_relay_data_unsupported;               /* 1 if this upstream replied with an error to REPLCONF mm-relay-data. Reset on each new link. */
     unsigned long long mm_links_sent_changes;    /* LSDB change count of the last records sent on this link. */
     uint64_t mm_links_peer_digest;               /* LSDB digest of the last +MMLINKS reply. */
     int mm_links_peer_known;                     /* 1 if mm_links_peer_digest is set on this link. */
@@ -2027,6 +2033,8 @@ typedef struct rdbSaveInfo {
     sds mm_seen_aux;                               /* mm-seen AUX value: "<origin>:<first>-<last>,...", the processed replay ids. */
     sds mm_cover_aux;                              /* mm-cover AUX value: "<token>|<primary-token>|<origin>:<cover>:<max-clock>,...". */
     sds mm_data_cover_aux;                         /* mm-data-cover AUX value: "<flags>|<origin>:<data cover>,..." (replicationMMDataCoverAux()). */
+    sds mm_data_merged_aux;                        /* mm-data-merged AUX value: "<run floor>|<origin>:<clock>,..." (replicationMMDataMergedAux()). */
+    sds mm_link_data_aux;                          /* mm-link-data AUX value: the data state of each upstream link (replicationMMLinkDataAux()). */
     sds mm_forgotten_aux;                          /* mm-forgotten AUX value: "<origin>:<cover>:<max-clock>,...". */
 } rdbSaveInfo;
 
@@ -4219,6 +4227,7 @@ sds replicationMMSwitchProgress(void);
 sds replicationMMMergeCover(void);
 void replicationMMNoteMergeCover(client *c);
 int replicationMMRdbFilterBegin(int req, int rdbver, compressionAlgo compr);
+void replicationMMDataRunsForked(int req, int rdbver, compressionAlgo compr);
 void replicationMMRdbFilterEnd(void);
 int replicationMMRdbFilterActive(void);
 int replicationMMRdbFilterKeep(sds mvcc_key);
@@ -4229,6 +4238,8 @@ uint64_t replicationMMGcHigh(void);
 void replicationMMGcHighLoad(uint64_t high);
 sds replicationMMForgottenAux(void);
 sds replicationMMDataCoverAux(void);
+sds replicationMMDataMergedAux(void);
+sds replicationMMLinkDataAux(int complete_runtimes);
 void replicationMMDataCoverStreamUntrusted(void);
 void replicationMMDataEpochNew(void);
 unsigned long replicationMMForgottenCount(void);

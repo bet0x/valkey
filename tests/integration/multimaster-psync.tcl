@@ -735,7 +735,8 @@ start_server [list overrides $mm_sw_conf] {
 }
 
 # The backlog of the new primary does not have all frames that the node needs: A writes 40 MB while C is stopped, and A
-# is killed before C continues, so C never gets the last writes of A from A, and B has them only before its backlog.
+# is killed before C continues, so C never gets the last writes of A from A, and B has them only before its backlog
+# (and in its relays to C).
 start_server [list tags {"repl external:skip"} overrides [concat $mm_sw_conf {multi-master-flow-control no}]] {
 start_server [list overrides [concat $mm_sw_conf {multi-master-flow-control no repl-backlog-size 1mb}]] {
 start_server [list overrides [concat $mm_sw_conf {multi-master-flow-control no}]] {
@@ -770,9 +771,17 @@ start_server [list overrides [concat $mm_sw_conf {multi-master-flow-control no}]
         } else {
             fail "C did not switch to B"
         }
-        assert_equal [expr {$full + 1}] [status $B sync_full]
-        assert_equal [expr {$refused + 1}] [mm_rs_info $B mm_switch_refused]
-        assert_equal $psyncs [mm_rs_info $B mm_switch_psyncs]
+        # B relays the writes of A to C too (the link state is not stable while C is stopped). If C got them and the
+        # claim of B (REPLCONF mm-relay-data) moved the data cover of A on C before the switch, C needs no frame from
+        # the backlog of B and continues. Else it does a full sync with merge.
+        if {[status $B sync_full] == $full} {
+            assert_equal $refused [mm_rs_info $B mm_switch_refused]
+            assert_morethan [status $C mm_data_cover_relay_raises] 0
+        } else {
+            assert_equal [expr {$full + 1}] [status $B sync_full]
+            assert_equal [expr {$refused + 1}] [mm_rs_info $B mm_switch_refused]
+            assert_equal $psyncs [mm_rs_info $B mm_switch_psyncs]
+        }
         $B set big:post:b 1
         $C set big:post:c 1
         wait_for_condition 100 100 {

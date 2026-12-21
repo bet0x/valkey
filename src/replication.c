@@ -166,6 +166,11 @@ static struct {
     unsigned long long stream_raises;
     unsigned long long merge_raises;
     unsigned long long link_raises;
+    uint64_t run_floor;
+    unsigned long long relay_raises;
+    unsigned long long relay_claims;
+    unsigned long long relay_ignored;
+    dict *relay_synced;
 } mm_dcover;
 
 /* Return 1 if the RDB has the multi-master state of another node: its origin ID is not the one of mm-node.local (a copy
@@ -596,6 +601,21 @@ static void upstreamRuntimeApplied(valkeyUpstreamRuntime *runtime, const char *v
 }
 
 static void mmCoverForgetOrigin(sds origin);
+
+/* A new forward link to the upstream of runtime. If the process of the upstream is not known (+MMRELAYDATA), the data
+ * runs end: frames on an earlier link can have gone to an earlier process. */
+static void upstreamRuntimeRelayLinkUp(valkeyUpstreamRuntime *runtime) {
+    runtime->mm_relay_data_unsupported = 0;
+    sdsfree(runtime->mm_relay_sent);
+    runtime->mm_relay_sent = NULL;
+    if (runtime->mm_relay_boot == 0 && runtime->mm_data_runs) dictEmpty(runtime->mm_data_runs, NULL);
+}
+
+static void mmDataRunNote(valkeyUpstreamRuntime *runtime, sds origin, int carried);
+static void mmDataRunsEnd(const char *origin);
+static void mmDataRelayBoot(valkeyUpstreamRuntime *runtime, const char *buf, size_t len);
+static long long mmFlowNow(void);
+static int mmLinkIdIsValid(const char *id, size_t len);
 static void mmCoverEnsureToken(void);
 
 static dictType mmCoverRunDictType = {
@@ -605,9 +625,10 @@ static dictType mmCoverRunDictType = {
     .entryDestructor = dictEntryDestructorSdsKey,
 };
 
-/* Frames for this upstream were lost: no relay run on its link stays valid (007 D8). */
+/* Frames for this upstream were lost: no relay run on its link stays valid (007 D8, D16). */
 static void upstreamRuntimeEndCoverRuns(valkeyUpstreamRuntime *runtime) {
     if (runtime->mm_cover_runs) dictEmpty(runtime->mm_cover_runs, NULL);
+    if (runtime->mm_data_runs) dictEmpty(runtime->mm_data_runs, NULL);
 }
 
 /* Call when the forward link of a peer stops. All queued frames are sent again on the next link.
@@ -1471,6 +1492,9 @@ static void freeUpstreamRuntimeEntry(valkeyUpstreamRuntime *runtime) {
         runtime->replay_pending_frames = NULL;
     }
     if (runtime->mm_cover_runs) dictRelease(runtime->mm_cover_runs);
+    if (runtime->mm_data_runs) dictRelease(runtime->mm_data_runs);
+    sdsfree(runtime->mm_relay_sync);
+    sdsfree(runtime->mm_relay_sent);
     sdsfree(runtime->merged_token);
     sdsfree(runtime->host);
     zfree(runtime);
@@ -1992,6 +2016,8 @@ static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
                 } else if (line_len == 10 + CONFIG_RUN_ID_SIZE && !strncmp(runtime->replybuf, "+MMREFVIA ", 10)) {
                     memcpy(runtime->mm_ref_via, runtime->replybuf + 10, CONFIG_RUN_ID_SIZE);
                     runtime->mm_ref_via[CONFIG_RUN_ID_SIZE] = '\0';
+                } else if (line_len > 13 && !strncmp(runtime->replybuf, "+MMRELAYDATA ", 13)) {
+                    mmDataRelayBoot(runtime, runtime->replybuf + 13, line_len - 13);
                 } else if (line_len == 10 && !strncmp(runtime->replybuf, "+MMRESTART", 10)) {
                     mmPrimaryRestartNotice(runtime);
                 } else if (line_len > 9 && !strncmp(runtime->replybuf, "+MMLINKS ", 9)) {
@@ -2012,6 +2038,11 @@ static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
                                   runtime->host ? runtime->host : "?", runtime->port, line);
                         should_disconnect = 1;
                     }
+                } else if (strstr(line, "mm-relay-data")) {
+                    if (!runtime->mm_relay_data_unsupported)
+                        serverLog(LL_NOTICE, "Upstream %s:%d does not support REPLCONF mm-relay-data. Its data cover of the origins that this node relays moves only with merges.",
+                                  runtime->host ? runtime->host : "?", runtime->port);
+                    runtime->mm_relay_data_unsupported = 1;
                 } else if (strstr(line, "mm-origin")) {
                     serverLog(LL_NOTICE, "Upstream %s:%d did not give its origin ID (REPLCONF mm-origin): %s",
                               runtime->host ? runtime->host : "?", runtime->port, line);
@@ -2192,6 +2223,7 @@ static void connectConfiguredUpstreamForwardLink(connection *conn) {
     runtime->link_client = link_client;
     runtime->active_link = 1;
     runtime->repl_state = REPL_STATE_CONNECTED;
+    upstreamRuntimeRelayLinkUp(runtime);
     runtime->reploff = -1;
     runtime->down_since = 0;
     runtime->mm_clock_unsupported = 0;
@@ -2612,6 +2644,90 @@ void replicationApplyRdbConfiguredUpstreams(const rdbSaveInfo *rsi) {
     persistConfiguredUpstreamsState();
 }
 
+/* The mm-link-data AUX value, one line for each upstream link in the order of the repl-runtime fields: "<port> <host>
+ * <own data-from> <relay boot> <relay sync or -> <origin>:<data run>,...". The first complete_runtimes links have all
+ * their queued frames in the RDB; for the others the own frames up to the frame clock are lost and the data runs end. */
+sds replicationMMLinkDataAux(int complete_runtimes) {
+    if (!server.active_replica || !server.multi_master || mmClusterProto() || server.upstream_runtime == NULL) return NULL;
+    sds out = sdsempty();
+    int index = 0;
+    listIter li;
+    listNode *ln;
+    listRewind(server.upstream_runtime, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        valkeyUpstreamRuntime *runtime = listNodeValue(ln);
+        if (runtime == NULL || runtime->host == NULL) continue;
+        int complete = index++ < complete_runtimes;
+        uint64_t from = runtime->own_data_from > mm_dcover.floor ? runtime->own_data_from : mm_dcover.floor;
+        if ((!complete || mm_dcover.floor_unknown) && server.mm_frame_clock > from) from = server.mm_frame_clock;
+        out = sdscatprintf(out, "%s%d %s %llu %llu %s ", sdslen(out) ? "\n" : "", runtime->port, runtime->host,
+                           (unsigned long long)from, runtime->mm_relay_boot,
+                           complete && runtime->mm_relay_sync ? runtime->mm_relay_sync : "-");
+        if (!complete || runtime->mm_data_runs == NULL) continue;
+        size_t head = sdslen(out);
+        dictIterator *di = dictGetIterator(runtime->mm_data_runs);
+        dictEntry *de;
+        while ((de = dictNext(di)) != NULL)
+            out = sdscatprintf(out, "%s%s:%llu", sdslen(out) > head ? "," : "", (char *)dictGetKey(de),
+                               (unsigned long long)dictGetUnsignedIntegerVal(de));
+        dictReleaseIterator(di);
+    }
+    return out;
+}
+
+/* Return 1 if rsi is the last save of this node before a clean shutdown (also the mark at the end of the AOF), not used
+ * before (replicationMMRdbShutdownSaveUse()). */
+static int mmRdbIsCleanShutdown(const rdbSaveInfo *rsi) {
+    return rsi != NULL && !mmRdbIsForeign(rsi) && rsi->mm_shutdown_save[0] != '\0' && !strcmp(rsi->mm_shutdown_save, rsi->mm_origin_id);
+}
+
+/* After a clean shutdown the queues of the upstream links in the RDB are complete: each own frame that is not in the queue
+ * of a link was applied by its upstream (ACK) or lost before (own_data_from), and each frame of a data run that is not in
+ * the queue went on the link. The links keep their data-from clocks and data runs (mm-link-data): the upstream does not
+ * wait for a merge to raise its data covers again (spec 007 D15, D16). */
+static void mmLinkDataLoad(const rdbSaveInfo *rsi) {
+    if (!mmRdbIsCleanShutdown(rsi) || rsi->mm_link_data_aux == NULL || mmClusterProto() || !server.active_replica ||
+        !server.multi_master_config)
+        return;
+    int nlines = 0;
+    sds *lines = sdssplitlen(rsi->mm_link_data_aux, sdslen(rsi->mm_link_data_aux), "\n", 1, &nlines);
+    for (int i = 0; lines && i < nlines; i++) {
+        int argc = 0;
+        sds *argv = sdssplitlen(lines[i], sdslen(lines[i]), " ", 1, &argc);
+        char *end;
+        long port = argc >= 6 ? strtol(argv[0], &end, 10) : 0;
+        listNode *ln = argc >= 6 && *end == '\0' ? findUpstreamRuntimeNode(argv[1], (int)port) : NULL;
+        valkeyUpstreamRuntime *runtime = ln ? listNodeValue(ln) : NULL;
+        if (runtime) {
+            runtime->own_data_from = strtoull(argv[2], NULL, 10);
+            runtime->own_data_from_announce = 1;
+            runtime->mm_relay_boot = strtoull(argv[3], NULL, 10);
+            sdsfree(runtime->mm_relay_sync);
+            runtime->mm_relay_sync = strcmp(argv[4], "-") ? sdsdup(argv[4]) : NULL;
+            if (runtime->mm_data_runs) dictEmpty(runtime->mm_data_runs, NULL);
+            int count = 0;
+            sds *entries = sdslen(argv[5]) ? sdssplitlen(argv[5], sdslen(argv[5]), ",", 1, &count) : NULL;
+            for (int k = 0; entries && k < count; k++) {
+                sds e = entries[k];
+                if (sdslen(e) < CONFIG_RUN_ID_SIZE + 2 || e[CONFIG_RUN_ID_SIZE] != ':' || !mmLinkIdIsValid(e, CONFIG_RUN_ID_SIZE)) continue;
+                errno = 0;
+                unsigned long long v = strtoull(e + CONFIG_RUN_ID_SIZE + 1, &end, 10);
+                if (*end != '\0' || errno != 0) continue;
+                if (runtime->mm_data_runs == NULL) runtime->mm_data_runs = dictCreate(&mmCoverRunDictType);
+                sds origin = sdsnewlen(e, CONFIG_RUN_ID_SIZE);
+                dictEntry *de = dictAddRaw(runtime->mm_data_runs, origin, NULL);
+                if (de)
+                    dictSetUnsignedIntegerVal(de, v);
+                else
+                    sdsfree(origin);
+            }
+            if (entries) sdsfreesplitres(entries, count);
+        }
+        sdsfreesplitres(argv, argc);
+    }
+    if (lines) sdsfreesplitres(lines, nlines);
+}
+
 /* Load the upstream links and their queued frames of the RDB. In cluster mode the links to the nodes of the peer clusters
  * are made again here: the maps of the peer clusters are read later. A queued frame is then sent as a moved frame,
  * because the order of the frames on its next link is not known. Not from the RDB of another node (mmRdbIsForeign()). */
@@ -2644,6 +2760,7 @@ void replicationApplyRdbUpstreamRuntimeState(const rdbSaveInfo *rsi) {
     while ((qln = listNext(&qli)) != NULL) {
         valkeyUpstreamRuntime *runtime = listNodeValue(qln);
         if (runtime == NULL || runtime->replay_pending_frames == NULL) continue;
+        if (listLength(runtime->replay_pending_frames) && runtime->mm_data_runs) dictEmpty(runtime->mm_data_runs, NULL);
         upstreamRuntimeOwnQueueLost(runtime);
         listEmpty(runtime->replay_pending_frames);
         upstreamRuntimeOwnFramesLost(runtime);
@@ -2651,6 +2768,7 @@ void replicationApplyRdbUpstreamRuntimeState(const rdbSaveInfo *rsi) {
         runtime->replay_dropped_inflight = 0;
         upstreamRuntimeAppliedReset(runtime);
     }
+    mmLinkDataLoad(rsi);
 
     for (int i = 0; i < rsi->repl_runtime_count; i++) {
         sds host = NULL;
@@ -3485,6 +3603,7 @@ typedef struct mmOriginProgress {
     unsigned long long hole_hi;
     int unlinked;    /* 1 if REPLICAOF REMOVE kept the entry because a forward link of the origin was connected. */
     uint64_t dcover; /* Data cover: each write of the origin with a clock up to it is in the data (mmDataCover*()). */
+    uint64_t dmerged; /* Highest clock of a write of the origin that came into the data with a merge (mmDataRunsMerged()). */
 } mmOriginProgress;
 
 #define MM_DIGEST_UNKNOWN 0
@@ -5779,6 +5898,13 @@ static uint64_t mmForgottenDataCover(const char *origin) {
     return f ? f->cover : 0;
 }
 
+/* The highest clock of a write of a forgotten origin in the data (its max_clock), 0 if none. */
+static uint64_t mmForgottenMaxClock(const char *origin) {
+    if (mm_forgotten == NULL || origin == NULL || strlen(origin) != CONFIG_RUN_ID_SIZE) return 0;
+    mmForgotten *f = mmForgottenGet(origin, 0);
+    return f ? f->max_clock : 0;
+}
+
 static void mmForgottenNote(const char *origin, uint64_t cover, uint64_t max_clock) {
     if (!server.active_replica || !server.multi_master || mmClusterProto() || strlen(origin) != CONFIG_RUN_ID_SIZE ||
         !strcasecmp(origin, server.mm_origin_id))
@@ -5846,7 +5972,8 @@ static void mmForgottenLoad(const rdbSaveInfo *rsi, int replace, int with_cover)
 static void mmCoverForget(const char *origin, mmOriginProgress *p) {
     uint64_t clock = p->max_clock > p->stream_run_from ? p->max_clock : p->stream_run_from;
     if (clock > mm_cover.floor) mm_cover.floor = clock;
-    mmForgottenNote(origin, p->dcover, p->max_clock);
+    mmForgottenNote(origin, p->dcover, p->max_clock > p->dmerged ? p->max_clock : p->dmerged);
+    mmDataRunsEnd(origin);
 }
 
 static void mmCoverForgetOrigin(sds origin) {
@@ -5891,6 +6018,390 @@ static void mmCoverRelayDone(sds origin, int forwarded) {
         valkeyUpstreamRuntime *runtime = listNodeValue(ln);
         if (runtime && runtime->mm_cover_runs) dictDelete(runtime->mm_cover_runs, origin);
     }
+    mmDataRunsEnd(origin);
+}
+
+#define MM_DATA_RUN_SYNC (1ULL << 63) /* A data run that starts at a full sync of the upstream from this node. */
+#define MM_DATA_RELAY_MS 100          /* Shortest time between two REPLCONF mm-relay-data on a link, out of the heartbeat. */
+
+static uint64_t mmDataCoverOf(const char *origin);
+static int mmCoverAuxEntry(sds e, unsigned long long v[4]);
+static int upstreamRuntimeHasUnsentFrames(valkeyUpstreamRuntime *runtime);
+
+/* Data runs (spec 007 D16). A data run of origin X on the forward link of runtime: from its start, this node sends on the
+ * link each frame of X that it processes, in order. Its base is the highest clock of a write of X that came into the data
+ * of this node before the run or without a frame: the frames before the run (max_clock), merges (dmerged), removed
+ * progress entries and the floors. The upstream then has each write of X in the data of this node with a clock above the
+ * base. With the data cover c of this node, it has each write of X in (base, c] when it reads a claim that this node
+ * sends after all frames of the link (REPLCONF mm-relay-data). */
+static uint64_t mmDataRunBase(sds origin, mmOriginProgress *p) {
+    uint64_t v[] = {p->max_clock_prev, p->dmerged, mm_cover.floor, mm_dcover.run_floor, mmForgottenMaxClock(origin)};
+    uint64_t base = 0;
+    for (size_t i = 0; i < sizeof(v) / sizeof(v[0]); i++)
+        if (v[i] > base) base = v[i];
+    return base & ~MM_DATA_RUN_SYNC;
+}
+
+/* The frame of origin that this node processed last goes on the link of runtime (carried), or not. A frame that does not
+ * go on the link ends the data run of the origin; the first frame that goes starts it (mmDataRunBase()). */
+static void mmDataRunNote(valkeyUpstreamRuntime *runtime, sds origin, int carried) {
+    if (!server.active_replica || !server.multi_master || mmClusterProto() || !strcasecmp(origin, server.mm_origin_id)) return;
+    if (!carried) {
+        if (runtime->mm_data_runs) dictDelete(runtime->mm_data_runs, origin);
+        return;
+    }
+    if (runtime->mm_data_runs == NULL) runtime->mm_data_runs = dictCreate(&mmCoverRunDictType);
+    if (dictFind(runtime->mm_data_runs, origin) != NULL) return;
+    mmOriginProgress *p = mmOriginProgressLookup(origin, 1);
+    dictEntry *de = dictAddRaw(runtime->mm_data_runs, sdsdup(origin), NULL);
+    if (de) dictSetUnsignedIntegerVal(de, mmDataRunBase(origin, p));
+}
+
+/* Return 1 if the frame that this node processes now came on the forward link c of the upstream of runtime, from the
+ * process of the upstream that the data runs of runtime hold for: the upstream applied the frame before it relayed it,
+ * so the frame counts for the data runs as a frame on the link. */
+static int mmDataRunFromUpstream(valkeyUpstreamRuntime *runtime, client *c) {
+    return c && c->repl_data && c->repl_data->replica_uuid && runtime->peer_origin_id && runtime->mm_relay_boot != 0 &&
+           c->repl_data->mm_boot == runtime->mm_relay_boot && !strcasecmp(c->repl_data->replica_uuid, runtime->peer_origin_id);
+}
+
+/* End the data runs of origin on each link (a frame that no link got, a removed progress entry). */
+static void mmDataRunsEnd(const char *origin) {
+    if (server.upstream_runtime == NULL || origin == NULL) return;
+    sds key = sdsnew(origin);
+    listIter li;
+    listNode *ln;
+    listRewind(server.upstream_runtime, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        valkeyUpstreamRuntime *runtime = listNodeValue(ln);
+        if (runtime && runtime->mm_data_runs) dictDelete(runtime->mm_data_runs, key);
+    }
+    sdsfree(key);
+}
+
+/* Writes of origin (NULL: of each origin) up to clock came into the data of this node without its frames on the links:
+ * raise the base of the data runs on each link but skip (the link of the node that sent them: it has them). */
+static void mmDataRunsRaise(const char *origin, uint64_t clock, valkeyUpstreamRuntime *skip) {
+    if (server.upstream_runtime == NULL) return;
+    sds key = origin ? sdsnew(origin) : NULL;
+    listIter li;
+    listNode *ln;
+    listRewind(server.upstream_runtime, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        valkeyUpstreamRuntime *runtime = listNodeValue(ln);
+        if (runtime == NULL || runtime == skip || runtime->mm_data_runs == NULL) continue;
+        if (key) {
+            dictEntry *de = dictFind(runtime->mm_data_runs, key);
+            uint64_t v = de ? dictGetUnsignedIntegerVal(de) : 0;
+            if (de && (v & ~MM_DATA_RUN_SYNC) < clock) dictSetUnsignedIntegerVal(de, (v & MM_DATA_RUN_SYNC) | clock);
+            continue;
+        }
+        dictIterator *di = dictGetIterator(runtime->mm_data_runs);
+        dictEntry *de;
+        while ((de = dictNext(di)) != NULL) {
+            uint64_t v = dictGetUnsignedIntegerVal(de);
+            if ((v & ~MM_DATA_RUN_SYNC) < clock) dictSetUnsignedIntegerVal(de, (v & MM_DATA_RUN_SYNC) | clock);
+        }
+        dictReleaseIterator(di);
+    }
+    sdsfree(key);
+}
+
+/* A merge brought writes of origin with clocks up to clock (and the data cover of the origin now): note them
+ * (dmerged) and raise the data runs of the origin on the links but skip. */
+static void mmDataRunsMergedOrigin(const char *origin, uint64_t clock, valkeyUpstreamRuntime *skip) {
+    if (strlen(origin) != CONFIG_RUN_ID_SIZE || !mmLinkIdIsValid(origin, CONFIG_RUN_ID_SIZE) || !strcasecmp(origin, server.mm_origin_id)) return;
+    sds key = sdsnew(origin);
+    mmOriginProgress *p = mmOriginProgressLookup(key, 1);
+    if (p->dcover > clock) clock = p->dcover;
+    if (clock > p->dmerged) p->dmerged = clock;
+    mmDataRunsRaise(key, clock, skip);
+    sdsfree(key);
+}
+
+/* A completed merge of the RDB rsi (a full sync from the primary, a merge session) from the node of the link skip: its
+ * writes did not go on the links of this node, and the merge can raise data covers. For each origin of the RDB, the
+ * highest clock of its writes: the max_clock of the mm-cover and mm-forgotten entries, the data cover of the
+ * mm-data-cover entry, the merged clock of the mm-data-merged entry, and the frame clock of the sender for its own
+ * writes. The run floor of the sender, or the clock of an RDB without mm-cover or mm-data-merged (an older version),
+ * raises all runs. */
+static void mmDataRunsMerged(const rdbSaveInfo *rsi, valkeyUpstreamRuntime *skip) {
+    if (rsi == NULL || !server.active_replica || !server.multi_master || mmClusterProto()) return;
+    char origin[CONFIG_RUN_ID_SIZE + 1];
+    if (rsi->mm_origin_id[0] != '\0') mmDataRunsMergedOrigin(rsi->mm_origin_id, rsi->mm_frame_clock, skip);
+    int nparts = 0, cover = 0;
+    sds *parts = rsi->mm_cover_aux ? sdssplitlen(rsi->mm_cover_aux, sdslen(rsi->mm_cover_aux), "|", 1, &nparts) : NULL;
+    if (parts && nparts == 3) {
+        int count = 0;
+        sds *entries = sdssplitlen(parts[2], sdslen(parts[2]), ",", 1, &count);
+        for (int i = 0; entries && i < count; i++) {
+            unsigned long long v[4];
+            if (!mmCoverAuxEntry(entries[i], v)) continue;
+            cover = 1;
+            memcpy(origin, entries[i], CONFIG_RUN_ID_SIZE);
+            origin[CONFIG_RUN_ID_SIZE] = '\0';
+            if (strcasecmp(origin, rsi->mm_origin_id)) mmDataRunsMergedOrigin(origin, v[1], skip);
+        }
+        if (entries) sdsfreesplitres(entries, count);
+    }
+    if (parts) sdsfreesplitres(parts, nparts);
+    uint64_t floor = 0;
+    if ((!cover || rsi->mm_data_merged_aux == NULL) && rsi->mm_origin_id[0] != '\0') floor = rsi->mvcc_clock;
+    if (rsi->mm_data_merged_aux) {
+        unsigned long long sender_floor = strtoull(rsi->mm_data_merged_aux, NULL, 10);
+        if (sender_floor > floor) floor = sender_floor;
+    }
+    if (floor) {
+        if (floor > mm_dcover.run_floor) mm_dcover.run_floor = floor;
+        mmDataRunsRaise(NULL, floor, skip);
+    }
+    const sds lists[] = {rsi->mm_forgotten_aux, rsi->mm_data_cover_aux, rsi->mm_data_merged_aux};
+    for (int l = 0; l < 3; l++) {
+        if (lists[l] == NULL) continue;
+        sds value = lists[l];
+        const char *from = value;
+        if (l > 0) {
+            const char *bar = strrchr(value, '|');
+            if (bar == NULL) continue;
+            from = bar + 1;
+        }
+        int count = 0;
+        sds *entries = sdssplitlen(from, strlen(from), ",", 1, &count);
+        for (int i = 0; entries && i < count; i++) {
+            sds e = entries[i];
+            if (sdslen(e) < CONFIG_RUN_ID_SIZE + 2 || e[CONFIG_RUN_ID_SIZE] != ':') continue;
+            const char *num = e + CONFIG_RUN_ID_SIZE + 1;
+            if (l == 0) {
+                num = strchr(num, ':');
+                if (num == NULL) continue;
+                num++;
+            }
+            char *end;
+            errno = 0;
+            unsigned long long clock = strtoull(num, &end, 10);
+            if (*end != '\0' || errno != 0) continue;
+            memcpy(origin, e, CONFIG_RUN_ID_SIZE);
+            origin[CONFIG_RUN_ID_SIZE] = '\0';
+            mmDataRunsMergedOrigin(origin, clock, skip);
+        }
+        if (entries) sdsfreesplitres(entries, count);
+    }
+}
+
+/* A merge failed and its partly merged writes stay: their clocks are not known, but they are not above the clock of this
+ * node now. Raise the run floor and all data runs to it. */
+static void mmDataRunsMergeFailed(void) {
+    if (!server.active_replica || !server.multi_master || mmClusterProto()) return;
+    if (server.mvcc_clock > mm_dcover.run_floor) mm_dcover.run_floor = server.mvcc_clock;
+    mmDataRunsRaise(NULL, server.mvcc_clock, NULL);
+}
+
+/* Before the fork of an RDB for full syncs (startBgsaveForReplication()): a replica of the cohort that is the upstream of
+ * a forward link of this node gets the data of this node at the fork, and each frame that this node processes after the
+ * fork goes on that link (or ends its data run). So each origin without a data run on that link gets one at the fork,
+ * with the data cover of the origin as the base (the RDB has these writes), for that process of the replica (its
+ * mm-echo-skip boot). These runs need the full sync: the upstream takes their claims only after it merged this RDB (its
+ * replication ID and offset, mm_relay_sync). The runs of the link stay if the process of the replica is the same (a
+ * merge does not remove data). Not for a save without a fork (it is not a snapshot of one point). */
+void replicationMMDataRunsForked(int req, int rdbver, compressionAlgo compr) {
+    if (!server.active_replica || !server.multi_master || mmClusterProto() || server.upstream_runtime == NULL) return;
+    listIter li;
+    listNode *ln;
+    listRewind(server.replicas, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        client *replica = listNodeValue(ln);
+        ClientReplicationData *rd = replica->repl_data;
+        if (rd == NULL || rd->repl_state != REPLICA_STATE_WAIT_BGSAVE_END || !isReplicaInCohort(replica, req, rdbver, compr) ||
+            rd->replica_uuid == NULL || rd->mm_skip_boot == 0)
+            continue;
+        listIter ri;
+        listNode *rn;
+        listRewind(server.upstream_runtime, &ri);
+        while ((rn = listNext(&ri)) != NULL) {
+            valkeyUpstreamRuntime *runtime = listNodeValue(rn);
+            if (runtime == NULL || runtime->peer_origin_id == NULL || strcasecmp(runtime->peer_origin_id, rd->replica_uuid)) continue;
+            if (runtime->mm_data_runs == NULL) runtime->mm_data_runs = dictCreate(&mmCoverRunDictType);
+            if (runtime->mm_relay_boot != rd->mm_skip_boot) dictEmpty(runtime->mm_data_runs, NULL);
+            dictIterator *di = dictGetIterator(server.mm_origin_progress);
+            dictEntry *de;
+            while ((de = dictNext(di)) != NULL) {
+                sds origin = dictGetKey(de);
+                if (sdslen(origin) != CONFIG_RUN_ID_SIZE || !strcasecmp(origin, server.mm_origin_id) ||
+                    !strcasecmp(origin, rd->replica_uuid) || dictFind(runtime->mm_data_runs, origin) != NULL)
+                    continue;
+                dictEntry *re = dictAddRaw(runtime->mm_data_runs, sdsdup(origin), NULL);
+                if (re) dictSetUnsignedIntegerVal(re, (((mmOriginProgress *)dictGetVal(de))->dcover & ~MM_DATA_RUN_SYNC) | MM_DATA_RUN_SYNC);
+            }
+            dictReleaseIterator(di);
+            runtime->mm_relay_boot = rd->mm_skip_boot;
+            sdsfree(runtime->mm_relay_sync);
+            runtime->mm_relay_sync = sdscatprintf(sdsempty(), "%s:%lld", server.replid, server.primary_repl_offset);
+            sdsfree(runtime->mm_relay_sent);
+            runtime->mm_relay_sent = NULL;
+        }
+    }
+}
+
+/* The claim of the data runs of the link of runtime: "<boot>|<sync>|<origin>:<base>:<data cover>:<needs sync>,...". boot:
+ * the process of the upstream that the runs hold for (0: not known, no entries); sync: mm_relay_sync or "-". An entry
+ * says: the upstream has each write of the origin with a clock in (base, data cover] (mmDataRelayReceive()). */
+static sds mmDataRelayClaim(valkeyUpstreamRuntime *runtime) {
+    sds v = sdscatprintf(sdsempty(), "%llu|%s|", runtime->mm_relay_boot, runtime->mm_relay_sync ? runtime->mm_relay_sync : "-");
+    if (runtime->mm_relay_boot == 0 || runtime->mm_data_runs == NULL) return v;
+    size_t head = sdslen(v);
+    dictIterator *di = dictGetIterator(runtime->mm_data_runs);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        sds origin = dictGetKey(de);
+        uint64_t raw = dictGetUnsignedIntegerVal(de), base = raw & ~MM_DATA_RUN_SYNC;
+        int sync = (raw & MM_DATA_RUN_SYNC) != 0;
+        mmOriginProgress *p = mmOriginProgressLookup(origin, 0);
+        if (p == NULL || p->dcover <= base || sdslen(origin) != CONFIG_RUN_ID_SIZE || (sync && runtime->mm_relay_sync == NULL)) continue;
+        v = sdscatprintf(v, "%s%s:%llu:%llu:%d", sdslen(v) > head ? "," : "", origin, (unsigned long long)base,
+                         (unsigned long long)p->dcover, sync);
+    }
+    dictReleaseIterator(di);
+    return v;
+}
+
+/* Send the claim of the data runs on the link of runtime (REPLCONF mm-relay-data), only when all frames for the link
+ * were sent: the upstream processes them before the claim. With force (the clock heartbeat) also an unchanged claim,
+ * and the claim without entries while the process of the upstream is not known (its reply +MMRELAYDATA tells it). Else
+ * only a changed claim, at most each MM_DATA_RELAY_MS. Not to an upstream of an older version. */
+static void upstreamRuntimeSendRelayData(valkeyUpstreamRuntime *runtime, int force, long long now) {
+    if (!server.active_replica || !server.multi_master || mmClusterProto() || runtime == NULL || runtime->mm_relay_data_unsupported ||
+        !upstreamRuntimeLinkIsUp(runtime) || runtime->replay_fullsync_required || runtime->replay_dropped_inflight > 0 ||
+        runtime->mm_unlink_sent || upstreamRuntimeHasUnsentFrames(runtime))
+        return;
+    if (!force && (runtime->mm_relay_boot == 0 || now - runtime->mm_relay_sent_ms < MM_DATA_RELAY_MS)) return;
+    sds claim = mmDataRelayClaim(runtime);
+    int empty = claim[sdslen(claim) - 1] == '|';
+    if ((empty && runtime->mm_relay_boot != 0) || (!force && runtime->mm_relay_sent && !strcmp(claim, runtime->mm_relay_sent))) {
+        sdsfree(claim);
+        return;
+    }
+    const char *argv[] = {"REPLCONF", "mm-relay-data", claim};
+    size_t lens[] = {8, 13, sdslen(claim)};
+    queueUpstreamForwardCommand(runtime->link_client, 3, argv, lens);
+    sdsfree(runtime->mm_relay_sent);
+    runtime->mm_relay_sent = claim;
+    runtime->mm_relay_sent_ms = now;
+    if (!empty) mm_dcover.relay_claims++;
+}
+
+/* Send the changed claims of the data runs of each link (upstreamRuntimeSendRelayData()), before each sleep of the event
+ * loop: no command runs, so each frame that this node processed went to the queues of the links. */
+static void upstreamRuntimeSendRelayDataAll(long long now) {
+    if (!server.active_replica || !server.multi_master || mmClusterProto() || server.upstream_runtime == NULL ||
+        server.execution_nesting != 0)
+        return;
+    listIter li;
+    listNode *ln;
+    listRewind(server.upstream_runtime, &li);
+    while ((ln = listNext(&li)) != NULL) upstreamRuntimeSendRelayData(listNodeValue(ln), 0, now);
+}
+
+/* +MMRELAYDATA <boot> on the link of runtime: the first replay id of the process of the upstream. A new process (a
+ * restart: it can have lost frames that it applied) ends the data runs of the link. If the process was not known, the
+ * runs started on this link (upstreamRuntimeRelayLinkUp()): they hold for this process. */
+static void mmDataRelayBoot(valkeyUpstreamRuntime *runtime, const char *buf, size_t len) {
+    unsigned long long boot = 0;
+    if (!string2ull(buf, len, &boot) || boot == 0 || boot == runtime->mm_relay_boot) return;
+    int known = runtime->mm_relay_boot != 0;
+    runtime->mm_relay_boot = boot;
+    if (!known) return;
+    serverLog(LL_NOTICE, "Upstream %s:%d runs a new process: the data runs of its link start again.",
+              runtime->host ? runtime->host : "?", runtime->port);
+    if (runtime->mm_data_runs) dictEmpty(runtime->mm_data_runs, NULL);
+    sdsfree(runtime->mm_relay_sync);
+    runtime->mm_relay_sync = NULL;
+    sdsfree(runtime->mm_relay_sent);
+    runtime->mm_relay_sent = NULL;
+}
+
+/* A full sync with merge from the node with the origin of the RDB rsi completed (from the primary, or a merge session):
+ * note its replication ID and offset, so the claims of data runs of that node that start at this sync count
+ * (mmDataRelayReceive()). */
+static void mmDataRelaySynced(const rdbSaveInfo *rsi) {
+    if (rsi == NULL || rsi->mm_origin_id[0] == '\0' || !rsi->repl_id_is_set || mmClusterProto()) return;
+    if (mm_dcover.relay_synced == NULL) mm_dcover.relay_synced = dictCreate(&sdsHashDictType);
+    char buf[CONFIG_RUN_ID_SIZE + 32];
+    snprintf(buf, sizeof(buf), "%s:%lld", rsi->repl_id, rsi->repl_offset);
+    sds key = sdsnew(rsi->mm_origin_id);
+    dictEntry *de = dictFind(mm_dcover.relay_synced, key);
+    if (de) {
+        zfree(dictGetVal(de));
+        dictSetVal(mm_dcover.relay_synced, de, zstrdup(buf));
+        sdsfree(key);
+    } else {
+        dictAdd(mm_dcover.relay_synced, key, zstrdup(buf));
+    }
+}
+
+/* REPLCONF mm-relay-data <claim> on the forward link c of a relay (mmDataRelayClaim()). The entries count only if the
+ * relay made them for this process of this node (boot), and an entry that needs the full sync only if this node merged
+ * that sync from the relay. Then each write of the origin in (base, data cover] came on this link before the claim, or
+ * was in the data of the relay at the sync: if the data cover of this node is at the base, it moves to the data cover of
+ * the claim. Return C_ERR if the value is not valid. */
+static int mmDataRelayReceive(client *c, sds value) {
+    int nparts = 0;
+    sds *parts = sdssplitlen(value, sdslen(value), "|", 1, &nparts);
+    if (parts == NULL || nparts != 3) {
+        if (parts) sdsfreesplitres(parts, nparts);
+        return C_ERR;
+    }
+    char *end;
+    errno = 0;
+    unsigned long long boot = strtoull(parts[0], &end, 10);
+    if (*end != '\0' || errno != 0 || sdslen(parts[0]) == 0) {
+        sdsfreesplitres(parts, nparts);
+        return C_ERR;
+    }
+    int synced = 0;
+    if (strcmp(parts[1], "-") && mm_dcover.relay_synced) {
+        dictEntry *de = dictFind(mm_dcover.relay_synced, c->repl_data->replica_uuid);
+        synced = de && !strcmp(dictGetVal(de), parts[1]);
+    }
+    int count = 0, ret = C_OK, raised = 0;
+    sds *entries = sdslen(parts[2]) ? sdssplitlen(parts[2], sdslen(parts[2]), ",", 1, &count) : NULL;
+    for (int i = 0; entries && i < count; i++) {
+        sds e = entries[i];
+        unsigned long long base = 0, clock = 0, sync = 0;
+        if (sdslen(e) < CONFIG_RUN_ID_SIZE + 6 || e[CONFIG_RUN_ID_SIZE] != ':' || !mmLinkIdIsValid(e, CONFIG_RUN_ID_SIZE)) {
+            ret = C_ERR;
+            break;
+        }
+        const char *ptr = e + CONFIG_RUN_ID_SIZE + 1;
+        unsigned long long *out[] = {&base, &clock, &sync};
+        for (int k = 0; k < 3 && ret == C_OK; k++) {
+            errno = 0;
+            *out[k] = strtoull(ptr, &end, 10);
+            if (end == ptr || errno != 0 || *end != (k == 2 ? '\0' : ':')) ret = C_ERR;
+            ptr = end + 1;
+        }
+        if (ret != C_OK) break;
+        if (boot != server.rreplay_boot_seq || (sync && !synced)) {
+            mm_dcover.relay_ignored++;
+            continue;
+        }
+        sds origin = sdsnewlen(e, CONFIG_RUN_ID_SIZE);
+        if (strcasecmp(origin, server.mm_origin_id) && strcasecmp(origin, c->repl_data->replica_uuid)) {
+            if (mmDataCoverOf(origin) >= base) {
+                mmOriginProgress *p = mmOriginProgressLookup(origin, 1);
+                if (clock > p->dcover) {
+                    p->dcover = clock;
+                    raised = 1;
+                }
+            } else {
+                mm_dcover.relay_ignored++;
+            }
+        }
+        sdsfree(origin);
+    }
+    if (entries) sdsfreesplitres(entries, count);
+    sdsfreesplitres(parts, nparts);
+    if (raised) mm_dcover.relay_raises++;
+    return ret;
 }
 
 static sds mmCoverClaimAdd(sds entries, const char *origin, uint64_t from, uint64_t cover) {
@@ -5925,13 +6436,15 @@ static void mmDataEpochPrimary(const char *epoch);
 
 /* The claim for the replication stream of this node: "<token>|<origin>:<run-from>:<cover>,...", this node included.
  * Then the data covers (spec 007 D15): an entry "+D=<data epoch>" and "<origin>:<data cover>,...", this node included.
- * An older replica stops at "+D=" (not a valid entry; an error of a stream claim is ignored). Only the data epoch with
- * multi-master-no-forward: the stream does not carry the frames of the peers. NULL if there is nothing to claim. */
+ * An older replica stops at "+D=" (not a valid entry; an error of a stream claim is ignored). With
+ * multi-master-no-forward only the data epoch and the data cover of this node: the stream does not carry the frames of
+ * the peers. NULL if there is nothing to claim. */
 static sds mmCoverStreamClaim(void) {
-    sds entries = mmCoverClaimAdd(sdsempty(), server.mm_origin_id, mm_cover.own_run_from, mmCoverOwn());
+    int no_forward = server.multi_master_no_forward;
+    sds entries = no_forward ? sdsempty() : mmCoverClaimAdd(sdsempty(), server.mm_origin_id, mm_cover.own_run_from, mmCoverOwn());
     dictIterator *di = dictGetIterator(server.mm_origin_progress);
     dictEntry *de;
-    while ((de = dictNext(di)) != NULL) {
+    while (!no_forward && (de = dictNext(di)) != NULL) {
         mmOriginProgress *p = dictGetVal(de);
         if (strcasecmp(dictGetKey(de), server.mm_origin_id)) entries = mmCoverClaimAdd(entries, dictGetKey(de), p->stream_run_from, p->cover);
     }
@@ -5939,7 +6452,7 @@ static sds mmCoverStreamClaim(void) {
     if (!mmClusterProto()) {
         sds dentries = sdsempty();
         uint64_t own = mmDataCoverOwn();
-        if (own && !server.multi_master_no_forward)
+        if (own)
             dentries = sdscatprintf(dentries, ",%.*s:%llu", CONFIG_RUN_ID_SIZE, server.mm_origin_id, (unsigned long long)own);
         di = dictGetIterator(server.mm_origin_progress);
         while (!server.multi_master_no_forward && (de = dictNext(di)) != NULL) {
@@ -5966,7 +6479,7 @@ static sds mmCoverStreamClaim(void) {
  * all frames that this node put into the stream before it. Not during a pause of the replication (a failover, a
  * shutdown that waits for the replicas): the replication offset must not change. */
 static void mmCoverSendStreamClaim(void) {
-    if (!mmCoverCanClaim() || server.multi_master_no_forward || listLength(server.replicas) == 0) return;
+    if (!mmCoverCanClaim() || (server.multi_master_no_forward && mmClusterProto()) || listLength(server.replicas) == 0) return;
     if (isPausedActions(PAUSE_ACTION_REPLICA)) return;
     mmCoverEnsureToken();
     if (mm_cover.stream_broken) {
@@ -6260,6 +6773,7 @@ void replicationMMCoverLoad(const rdbSaveInfo *rsi, int from_primary, int replac
             if (from_primary) replicationMMSwitchMergedRdb(rsi);
         }
         if (parts) sdsfreesplitres(parts, nparts);
+        if (from_primary) mmDataRunsMerged(rsi, source);
         return;
     }
     sds token = from_primary ? parts[0] : parts[1];
@@ -6290,6 +6804,7 @@ void replicationMMCoverLoad(const rdbSaveInfo *rsi, int from_primary, int replac
     }
     if (entries) sdsfreesplitres(entries, count);
     sdsfreesplitres(parts, nparts);
+    if (from_primary) mmDataRunsMerged(rsi, source);
 }
 
 sds replicationMMCoverInfo(sds info) {
@@ -6373,6 +6888,51 @@ sds replicationMMDataCoverAux(void) {
     return out;
 }
 
+/* The mm-data-merged AUX value: "<run floor>|<origin>:<dmerged>,..." (mmDataRunsMerged()). NULL if not a standalone
+ * multi-master node. */
+sds replicationMMDataMergedAux(void) {
+    if (!server.active_replica || !server.multi_master || mmClusterProto() || server.mm_origin_progress == NULL) return NULL;
+    sds out = sdscatprintf(sdsempty(), "%llu|", (unsigned long long)mm_dcover.run_floor);
+    size_t head = sdslen(out);
+    dictIterator *di = dictGetIterator(server.mm_origin_progress);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        mmOriginProgress *p = dictGetVal(de);
+        sds origin = dictGetKey(de);
+        if (p->dmerged == 0 || !strcasecmp(origin, server.mm_origin_id) || sdslen(origin) != CONFIG_RUN_ID_SIZE) continue;
+        out = sdscatprintf(out, "%s%s:%llu", sdslen(out) > head ? "," : "", origin, (unsigned long long)p->dmerged);
+    }
+    dictReleaseIterator(di);
+    return out;
+}
+
+/* Take the merged clocks (mm-data-merged) of the RDB of this node at startup. */
+static void mmDataMergedLoad(const rdbSaveInfo *rsi) {
+    mm_dcover.run_floor = 0;
+    dictIterator *di = dictGetIterator(server.mm_origin_progress);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) ((mmOriginProgress *)dictGetVal(de))->dmerged = 0;
+    dictReleaseIterator(di);
+    sds value = rsi->mm_data_merged_aux;
+    const char *bar = value ? strchr(value, '|') : NULL;
+    if (bar == NULL) return;
+    mm_dcover.run_floor = strtoull(value, NULL, 10);
+    int count = 0;
+    sds *entries = sdssplitlen(bar + 1, strlen(bar + 1), ",", 1, &count);
+    for (int i = 0; entries && i < count; i++) {
+        sds e = entries[i];
+        if (sdslen(e) < CONFIG_RUN_ID_SIZE + 2 || e[CONFIG_RUN_ID_SIZE] != ':' || !mmLinkIdIsValid(e, CONFIG_RUN_ID_SIZE)) continue;
+        char *end;
+        errno = 0;
+        unsigned long long clock = strtoull(e + CONFIG_RUN_ID_SIZE + 1, &end, 10);
+        if (*end != '\0' || errno != 0) continue;
+        sds origin = sdsnewlen(e, CONFIG_RUN_ID_SIZE);
+        if (strcasecmp(origin, server.mm_origin_id)) mmOriginProgressLookup(origin, 1)->dmerged = clock;
+        sdsfree(origin);
+    }
+    if (entries) sdsfreesplitres(entries, count);
+}
+
 /* Take the data covers of a loaded RDB. replace: the RDB of this node at startup (the values and the data epochs come
  * back). Else a completed merge of a peer RDB (a full sync with merge, a merge session): the data has each write of the
  * RDB (also a filtered RDB: it leaves out only the keys whose writes this node has), so each origin keeps the higher
@@ -6386,6 +6946,7 @@ static void mmDataCoverLoad(const rdbSaveInfo *rsi, int replace, int from_primar
         while ((de = dictNext(di)) != NULL) ((mmOriginProgress *)dictGetVal(de))->dcover = 0;
         dictReleaseIterator(di);
         mmDataEpochPrimary(NULL);
+        mmDataMergedLoad(rsi);
     }
     if (from_primary) mmDataEpochPrimary(NULL);
     sds value = rsi->mm_data_cover_aux;
@@ -6444,14 +7005,19 @@ static void mmDataFromFloorResolve(void) {
               (unsigned long long)mm_dcover.floor);
 }
 
-/* At startup, before mm-node.local gets the origin ID of this process: a start that can have lost own frames (the data
- * of this origin ID without the mark of a clean shutdown, or no data while mm-node.local has this origin ID) waits for
- * mmDataFromFloorResolve(). */
+/* At startup, before mm-node.local gets the origin ID of this process: a start that can have lost own frames waits for
+ * mmDataFromFloorResolve(). That is the data of this origin ID without the mark of a clean shutdown, no data while
+ * mm-node.local has this origin ID, or no data and no mm-node.local with the origin ID of multi-master-origin-id (an
+ * empty dir: the peers can have frames of this ID from an earlier process).
+ * A start that is not from the last save before a shutdown can have lost frames that the last process relayed: the data
+ * runs start above each clock of the data (mm_dcover.run_floor). */
 static void mmDataFromStartup(void) {
+    if (!server.mm_loaded_shutdown_save && server.mvcc_clock > mm_dcover.run_floor) mm_dcover.run_floor = server.mvcc_clock;
     int same = (mm_rdb_origin[0] != '\0' && !strcasecmp(mm_rdb_origin, server.mm_origin_id)) ||
                (mm_node_origin[0] != '\0' && !strcasecmp(mm_node_origin, server.mm_origin_id));
+    int empty = server.mm_origin_id_config != NULL && mm_rdb_origin[0] == '\0' && mm_node_origin[0] == '\0';
     mm_dcover.floor_unknown = server.active_replica && server.multi_master && !mmClusterProto() &&
-                              !server.mm_loaded_shutdown_save && same;
+                              !server.mm_loaded_shutdown_save && (same || empty);
     mm_dcover.floor = 0;
     if (mm_dcover.floor_unknown)
         serverLog(LL_NOTICE, "MM data cover: the data is not from the last save before a shutdown, so own frames of the last process can be lost. The forward links tell no data-from clock until the repair.");
@@ -6484,9 +7050,11 @@ sds replicationMMDataCoverInfo(sds info) {
     return sdscatprintf(info,
                         "mm_data_cover_own:%llu\r\nmm_data_cover_stream:%d\r\nmm_data_cover_unanchored:%lu\r\nmm_data_cover_floor_unknown:%d\r\n"
                         "mm_data_epoch:%s\r\nmm_data_epoch_primary:%s\r\n"
-                        "mm_data_cover_link_raises:%llu\r\nmm_data_cover_merge_raises:%llu\r\nmm_data_cover_stream_raises:%llu\r\n",
+                        "mm_data_cover_link_raises:%llu\r\nmm_data_cover_merge_raises:%llu\r\nmm_data_cover_stream_raises:%llu\r\n"
+                        "mm_data_cover_relay_raises:%llu\r\nmm_data_cover_relay_claims:%llu\r\nmm_data_cover_relay_ignored:%llu\r\n",
                         (unsigned long long)mmDataCoverOwn(), mm_dcover.primary_epoch[0] != '\0', mmDataCoverUnanchored(),
-                        mm_dcover.floor_unknown, mmDataEpoch(), mm_dcover.primary_epoch[0] ? mm_dcover.primary_epoch : "-", mm_dcover.link_raises, mm_dcover.merge_raises, mm_dcover.stream_raises);
+                        mm_dcover.floor_unknown, mmDataEpoch(), mm_dcover.primary_epoch[0] ? mm_dcover.primary_epoch : "-", mm_dcover.link_raises, mm_dcover.merge_raises, mm_dcover.stream_raises,
+                        mm_dcover.relay_raises, mm_dcover.relay_claims, mm_dcover.relay_ignored);
 }
 
 static int upstreamRuntimeHasUnsentFrames(valkeyUpstreamRuntime *runtime) {
@@ -6643,6 +7211,7 @@ static void upstreamRuntimeSendClockHeartbeats(void) {
             mm_cover.forward_claims++;
             sdsfree(claim);
         }
+        if (!mmClusterProto()) upstreamRuntimeSendRelayData(runtime, 1, mmFlowNow());
         if (runtime->mm_digest_unsupported) continue;
         if (!runtime->mm_epoch_unsupported && !mmClusterProto()) {
             if (epoch_len < 0) epoch_len = mmEpochHeartbeatValue(epoch, sizeof(epoch));
@@ -6831,14 +7400,21 @@ static int mmRepairQueueHasLocal(void) {
  * a peer can have a write that another peer and this node do not have. Repair it with merges, one at a time:
  * - step 1: this node merges from each upstream
  * - step 2: each upstream merges from this node (repair request of T-23), so all nodes get the union
- * Until the end, this node reports that it is not closed: no GC by progress and no relay skip in the mesh. */
+ * Until the end, this node reports that it is not closed: no GC by progress and no relay skip in the mesh.
+ * A start without data that can have lost own frames (mmDataFromStartup()) takes its upstreams from repl-masters.local
+ * or from the primary of the config first: without an RDB they are not loaded yet. */
 void replicationMMStartupRepair(void) {
     if (mmClusterProto()) {
         mmClusterStartupRepair();
         return;
     }
     mmClusterNoteStarted();
-    if (!server.active_replica || !server.multi_master || server.upstreams == NULL || listLength(server.upstreams) == 0) return;
+    if (!server.active_replica || !server.multi_master || server.upstreams == NULL) return;
+    if (listLength(server.upstreams) == 0 && mm_dcover.floor_unknown) {
+        replicationApplyRdbConfiguredUpstreams(NULL);
+        if (listLength(server.upstreams) == 0) refreshConfiguredUpstreamsFromPrimary();
+    }
+    if (listLength(server.upstreams) == 0) return;
     if (server.mm_loaded_shutdown_save) return;
     listIter li;
     listNode *ln;
@@ -17330,6 +17906,7 @@ void replicationMMFlowCron(void) {
     mmRefWake();
     mmRefViaDrop();
     upstreamRuntimeSendDataClocks(now);
+    upstreamRuntimeSendRelayDataAll(now);
     if (server.shutdown_mstime && server.active_replica && server.multi_master)
         mmFlowLoadNotice(1);
     else if (mm_flow_load_sent && !server.loading && server.mm_merging == 0)
@@ -17449,12 +18026,14 @@ static int fanoutRReplayFrameToUpstreams(const sds frame, unsigned long long rep
             if (runtime == NULL) continue;
             if ((exclude != NULL && runtime->link_client == exclude) || runtime->replay_fullsync_required) {
                 if (relay_origin) mmCoverForwardNote(runtime, relay_origin, 0);
+                if (relay_origin) mmDataRunNote(runtime, relay_origin, 0);
                 if (relay_origin == NULL && runtime->replay_fullsync_required) upstreamRuntimeOwnDataLost(runtime, mmFrameOwnClock(frame));
                 continue;
             }
             if (relay_origin && !mmLinkStateRelays(relay_origin, runtime->peer_origin_id)) {
                 server.rreplay_relay_tree_skipped++;
                 mmCoverForwardNote(runtime, relay_origin, 0);
+                mmDataRunNote(runtime, relay_origin, mmDataRunFromUpstream(runtime, exclude));
                 continue;
             }
 
@@ -17464,9 +18043,11 @@ static int fanoutRReplayFrameToUpstreams(const sds frame, unsigned long long rep
             }
             int link_up = runtime->link_client && runtime->link_client->conn &&
                           connGetState(runtime->link_client->conn) == CONN_STATE_CONNECTED;
-            if (relay_origin)
-                mmCoverForwardNote(runtime, relay_origin,
-                                   queued_entry != NULL || (link_up && (!queue_if_disconnected || !upstreamRuntimeSupportsReplayQueue(runtime))));
+            if (relay_origin) {
+                int carried = queued_entry != NULL || (link_up && (!queue_if_disconnected || !upstreamRuntimeSupportsReplayQueue(runtime)));
+                mmCoverForwardNote(runtime, relay_origin, carried);
+                mmDataRunNote(runtime, relay_origin, carried);
+            }
 
             if (runtime->link_client && runtime->link_client->conn &&
                 connGetState(runtime->link_client->conn) == CONN_STATE_CONNECTED) {
@@ -20591,9 +21172,13 @@ static void mmMergeSessionLoad(void) {
         if (mmClusterProto() && rsi.mm_origin_id[0] != '\0') mmClusterSyncedAdd(rsi.mm_origin_id);
         replicationMMSwitchMergedRdb(&rsi);
         replicationMMDataCoverMerged(&rsi);
+        listNode *rln = findUpstreamRuntimeNode(s->host, s->port);
+        mmDataRunsMerged(&rsi, rln ? listNodeValue(rln) : NULL);
+        if (!mmClusterProto()) mmDataRelaySynced(&rsi);
     } else {
         serverLog(LL_WARNING, "MM merge from peer %s:%d: the RDB cannot be loaded. The partly merged data stays.", s->host, s->port);
         mvccMergeDiscardPending();
+        mmDataRunsMergeFailed();
         replicationMMSwitchMergedRdb(&rsi);
     }
     replicationMMAfterMerge();
@@ -21873,6 +22458,7 @@ int startBgsaveForReplication(int mincapa, int req, int rdbver) {
             }
         }
     } else if (socket_target) {
+        replicationMMDataRunsForked(req, rdbver, sync_compression_algo);
         int filtered = (req & REPLICA_REQ_MM_FILTER) && replicationMMRdbFilterBegin(req, rdbver, sync_compression_algo);
         int ret = rdbSaveToReplicasSockets(req, rdbver, sync_compression_algo, rsiptr);
         if (filtered) replicationMMRdbFilterEnd();
@@ -21885,6 +22471,7 @@ int startBgsaveForReplication(int mincapa, int req, int rdbver) {
          * sync is only chosen when the wire codec equals the on-disk one, so
          * dump.rdb is written in, and sent verbatim as, that format. */
         server.rdb_child_sync_algo = sync_compression_algo;
+        replicationMMDataRunsForked(req, rdbver, sync_compression_algo);
         /* Keep the page cache since it'll get used soon */
         if (rdbSaveBackground(req, server.rdb_filename, rsiptr, RDBFLAGS_REPLICATION | RDBFLAGS_KEEP_CACHE) == C_ERR) {
             fail_msg = "Can't start the child process for a disk-based full sync";
@@ -22749,6 +23336,18 @@ void replconfCommand(client *c) {
                 return;
             }
             addReply(c, shared.ok);
+            return;
+        } else if (!strcasecmp(objectGetVal(c->argv[j]), "mm-relay-data")) {
+            if (!server.active_replica || !server.multi_master || mmClusterProto() || !clientIsRReplayPeerLink(c) ||
+                c->repl_data->replica_uuid == NULL) {
+                addReplyError(c, "REPLCONF mm-relay-data is valid only on a multi-master peer link in standalone mode");
+                return;
+            }
+            if (mmDataRelayReceive(c, objectGetVal(c->argv[j + 1])) != C_OK) {
+                addReplyError(c, "Invalid REPLCONF mm-relay-data value");
+                return;
+            }
+            addReplyStatusFormat(c, "MMRELAYDATA %llu", server.rreplay_boot_seq);
             return;
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "mm-data-from")) {
             if (!server.active_replica || !server.multi_master || mmClusterProto() || !clientIsRReplayPeerLink(c) ||
@@ -26980,6 +27579,7 @@ static void replicationMMAofAfterMerge(void) {
  * for that rewrite. If it did not change the data, the replicas continue. */
 static void replicationMMMergeFailed(void) {
     mmMergeServeRelease();
+    mmDataRunsMergeFailed();
     mvccMergeNotifyChangedKeys();
     replicationMMAfterMerge();
     if (mm_merge_changes > 0) server.dirty += mm_merge_changes;
@@ -27097,7 +27697,10 @@ void replicaAfterLoadPrimaryRDB(connection *conn, rdbSaveInfo *rsi, int disk_bas
     else
         replicationApplyRdbMVCCState(rsi);
     replicationMMCoverLoad(rsi, 1, 0);
-    if (server.active_replica && server.multi_master && !mmClusterProto()) mmDataFromFloorResolve();
+    if (server.active_replica && server.multi_master && !mmClusterProto()) {
+        mmDataFromFloorResolve();
+        mmDataRelaySynced(rsi);
+    }
     if (mm_cover_unsynced && server.active_replica && server.multi_master) {
         mm_cover_unsynced = 0;
         serverLog(LL_NOTICE, "MM cover: the first full sync after a start without data is done: this node claims covers again.");

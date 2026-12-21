@@ -1009,12 +1009,23 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
     full sync with merge take the data covers of the RDB (AUX `mm-data-cover`); the stream of the primary sends them
     too (an entry `+D=<data epoch>` in the cover claims), and the replica takes them only while it has the data epoch
     of that primary (from its RDB or from `+MMSWITCH`). A new process of an origin (boot went back) sets its data cover
-    to 0. A start that can have lost own frames (no clean shutdown save) has no own data cover until the restart repair
-    merged from the upstreams. `MM-SWITCH` sends the data covers (progress starts with `+D,`). Older peers do not send
-    `mm-data-from`, so their data cover stays at what merges give. `INFO multimaster`: `data_cover` in each
-    `mm_origin_<n>` line, `mm_data_cover_own`, `mm_data_cover_stream` (1: the stream of the primary raises it),
+    to 0. A start that can have lost own frames (no clean shutdown save, or no data and no `mm-node.local` with the
+    origin ID of `multi-master-origin-id`) has no own data cover until the restart repair merged from the upstreams.
+    After a clean shutdown each link keeps its `mm-data-from` clock (AUX `mm-link-data`), so the frames of the saved
+    queue raise the data cover of the upstream again. With `multi-master-no-forward` the stream of the primary sends
+    only the data cover of the primary itself. `MM-SWITCH` sends the data covers (progress starts with `+D,`). Older
+    peers do not send `mm-data-from`, so their data cover stays at what merges give.
+    Relays (chains): a relay sends on each forward link `REPLCONF mm-relay-data` with, for each relayed origin, a base
+    and its own data cover of that origin. The base is the highest clock of a write of that origin that came into the
+    data of the relay before the frames of the origin went on the link without a gap, or that came with a merge (AUX
+    `mm-data-merged`). The upstream moves its data cover to the data cover of the relay if its own data cover is at the
+    base. The claim holds for one process of the upstream (reply `+MMRELAYDATA <boot>`). A full sync of the upstream
+    from the relay starts the runs again. An older upstream replies with an error and gets no claims.
+    `INFO multimaster`: `data_cover` in each `mm_origin_<n>` line, `mm_data_cover_own`, `mm_data_cover_stream` (1: the stream of the primary raises it),
     `mm_data_cover_unanchored` (direct links without `mm-data-from`), `mm_data_cover_floor_unknown`, `mm_data_epoch`,
-    `mm_data_epoch_primary`, `mm_data_cover_link_raises`, `mm_data_cover_merge_raises`, `mm_data_cover_stream_raises`.
+    `mm_data_epoch_primary`, `mm_data_cover_link_raises`, `mm_data_cover_merge_raises`, `mm_data_cover_stream_raises`,
+    `mm_data_cover_relay_raises` (relay claims that raised a data cover), `mm_data_cover_relay_claims` (claims sent),
+    `mm_data_cover_relay_ignored` (entries not taken: another process, no sync, or a data cover below the base).
     `DEBUG MM-STREAM-DROP <count>` drops the next frames of the stream of the primary, and `DEBUG MM-MERGE-COVER-OFF 1`
     sends no data covers with `PSYNC` (tests only).
     Filtered merge RDB: a node that can claim its cover also sends its data covers with each `PSYNC` (`... MM-COVER
