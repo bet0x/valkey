@@ -596,13 +596,20 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
 13. A write that computes a key from other keys (RENAME, COPY, MOVE, SUNIONSTORE and the other STORE commands, SORT STORE, BITOP) goes to the peers as its result: a RESTORE of each written key (or a DEL), so all nodes get the same value, also if a source key has a concurrent write on another node. SMOVE goes as SREM and SADD of the member. A RENAME or a STORE of a large key sends the full value of the key.
 14. The clock skew check (`mm_clock_skew_us`, `mm-max-clock-skew`) uses only the part of the skew that the samples prove: each sample is moved to 0 by half of its round trip time. A link with a queue or a busy node does not give a false skew.
 15. Reply blocking (`bio-aof-offload-enabled yes` with `appendonly yes` and `appendfsync always`) holds the replies of
-   a primary until their AOF records are on disk. INFO multimaster `mm_aof_reply_blocking` shows the mode of a node:
-   - `on`: a node without an upstream, or a primary in a cluster. The ACK of a frame of a peer also waits for the
-     fsync, so the peer keeps the frame in its queue until then. After a merge (cluster mode) the node holds all
-     replies until the AOF rewrite of the merge ends: the merged keys are on disk only then.
-   - `sync`: a standalone node with an upstream. It writes and fsyncs the AOF before its replies, without the BIO
-     offload. Durability is the same.
+   a node until their AOF records are on disk, and a BIO thread writes and fsyncs the AOF. INFO multimaster
+   `mm_aof_reply_blocking` shows the mode of a node, and `mm_aof_offloaded_flushes` counts the AOF writes of the BIO
+   thread:
+   - `on`: each multi-master node, also a standalone node with an upstream (each node of a mesh), and a primary in a
+     cluster. A read of a key with a write that is not on disk waits too. The ACK of a frame of a peer waits for the
+     fsync, so the peer keeps the frame in its queue until then. The frames of the node on its forward links and its
+     replication stream wait until its writes are on disk. The held replies and the writes that are not on disk stay
+     tracked when the node adds an upstream, at a PSYNC and at a full sync with merge (the node keeps its data). After a
+     merge the node holds all replies until the AOF rewrite of the merge ends: the merged keys are on disk only then.
+   - `sync`: a replica of a cluster, a plain replica, and a node with an upstream and `multi-master no`. It writes and
+     fsyncs the AOF before its replies, without the BIO offload. Durability is the same.
    - `off`: reply blocking is not configured.
+   The offload gives more throughput when the fsync of each node does not wait for other fsyncs on the same disk: on one
+   disk a pair of nodes with `appendfsync always` can be slower with it than without it.
 16. Pub/Sub: a message that a client publishes on a node (PUBLISH, SPUBLISH, also in a transaction or a script) goes
    to the subscribers of each node of the mesh and of their plain replicas, once on each node. It goes as `MMPUBLISH`
    on the links, with the origin ID, the process of the origin and a sequence number; a node drops a copy that came on

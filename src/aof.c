@@ -1848,6 +1848,8 @@ static int tryOffloadAofFlushToBio(void) {
     bioCreateAofFsyncNotifyJob(server.aof_fd, buf, server.primary_repl_offset);
     server.aof_buf = sdsempty();
     server.aof_flush_postponed_start = 0;
+    server.stat_aof_offloaded_flushes++;
+    if (server.active_replica && server.multi_master) server.mm_aof_flush_reploff = server.primary_repl_offset;
     return C_OK;
 }
 
@@ -1933,7 +1935,10 @@ void flushAppendOnlyFile(int force) {
             if (!sync_in_progress && server.aof_fsync != AOF_FSYNC_NO && !aofMMUnsynced())
                 atomic_store_explicit(&server.fsynced_reploff_pending, server.primary_repl_offset,
                                       memory_order_relaxed);
-            if (server.active_replica && server.multi_master) server.mm_aof_written_reploff = server.primary_repl_offset;
+            if (server.active_replica && server.multi_master) {
+                server.mm_aof_written_reploff = server.primary_repl_offset;
+                server.mm_aof_flush_reploff = server.primary_repl_offset;
+            }
             return;
         }
     }
@@ -1969,7 +1974,7 @@ void flushAppendOnlyFile(int force) {
                /* Replicas write synchronously: offloading is not supported on replicas, which have no
                 * dirty key tracking. A pending offloaded write is always
                 * completed above before the synchronous path runs, so a role change loses nothing. */
-               iAmPrimary() &&
+               replyBlockingHoldsRole() &&
                /* aof-integrity-check is not supported with the offloaded write, which writes no
                 * integrity header or checksum, so it is skipped while that is active. */
                !server.aof_integrity_active &&
@@ -2142,7 +2147,10 @@ void flushAppendOnlyFile(int force) {
     }
     server.aof_current_size += nwritten;
     server.aof_last_incr_size += nwritten;
-    if (server.active_replica && server.multi_master) server.mm_aof_written_reploff = server.primary_repl_offset;
+    if (server.active_replica && server.multi_master) {
+        server.mm_aof_written_reploff = server.primary_repl_offset;
+        server.mm_aof_flush_reploff = server.primary_repl_offset;
+    }
 
     /* Re-use AOF buffer when it is small enough. The maximum comes from the
      * arena size of 4k minus some overhead (but is otherwise arbitrary). */

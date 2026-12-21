@@ -8,6 +8,22 @@ proc mmrb_waiting {r n} {
     }
 }
 
+proc mmrb_held {r} {
+    wait_for_condition 50 100 {
+        [getInfoProperty [$r info debug] reply_blocking_clients_waiting_ack] >= 1
+    } else {
+        fail "no client is held"
+    }
+}
+
+proc mmrb_reader {level key} {
+    set rd [valkey_deferring_client $level]
+    $rd select 9
+    assert_equal OK [$rd read]
+    $rd get $key
+    return $rd
+}
+
 proc mmrb_no_reply {rd} {
     set fd [$rd channel]
     fconfigure $fd -blocking 0
@@ -18,7 +34,7 @@ proc mmrb_no_reply {rd} {
 
 proc mmrb_aof_has {r text} {
     set dir [lindex [$r config get dir] 1]
-    foreach f [glob -nocomplain [file join $dir appendonlydir *.incr.aof]] {
+    foreach f [glob -nocomplain [file join $dir appendonlydir *.incr.aof] [file join $dir appendonlydir *.base.*]] {
         set fh [open $f r]
         fconfigure $fh -translation binary
         set data [read $fh]
@@ -139,7 +155,7 @@ start_server [list tags {"repl external:skip"} overrides $mmrb_overrides] {
         set a_host [srv -1 host]
         set a_port [srv -1 port]
 
-        test "MM reply blocking: a held write gets its reply when the node adds an upstream, after the fsync" {
+        test "MM reply blocking: a held write stays held when the node adds an upstream, and gets its reply after the fsync" {
             assert_equal on [s mm_aof_reply_blocking]
             $b select 9
             set wr [valkey_deferring_client 0]
@@ -150,10 +166,18 @@ start_server [list tags {"repl external:skip"} overrides $mmrb_overrides] {
             mmrb_waiting $b 1
             mmrb_no_reply $wr
             $b replicaof add $a_host $a_port
+            wait_for_condition 100 100 {
+                [s master_link_status] eq {up}
+            } else {
+                fail "the link did not come up"
+            }
+            assert_equal on [s mm_aof_reply_blocking]
+            mmrb_no_reply $wr
+            $b debug reply-blocking-resume aof
+            $b ping
             assert_equal OK [$wr read]
             assert_equal 1 [mmrb_aof_has $b mmrb:held]
             assert_equal h [$b get mmrb:held]
-            $b debug reply-blocking-resume aof
             $wr close
             assert_equal 0 [getInfoProperty [$b info debug] reply_blocking_clients_disconnected_before_unblocking]
         }
@@ -164,7 +188,6 @@ start_server [list tags {"repl external:skip"} overrides $mmrb_overrides] {
             } else {
                 fail "the link did not come up"
             }
-            assert_equal sync [s mm_aof_reply_blocking]
             $b select 9
             $b set mmrb:b0 x
             wait_for_condition 100 100 {
@@ -189,11 +212,96 @@ start_server [list tags {"repl external:skip"} overrides $mmrb_overrides] {
             assert_equal y [$a get mmrb:b1]
         }
 
-        test "MM reply blocking: a node with an upstream writes the AOF before its replies (sync)" {
+        test "MM reply blocking: a node with an upstream holds a write and the reads of its key until the offloaded AOF write is on disk" {
+            assert_equal on [s mm_aof_reply_blocking]
+            set flushes [s mm_aof_offloaded_flushes]
+            set wr [valkey_deferring_client 0]
+            $wr select 9
+            assert_equal OK [$wr read]
+            $b set mmrb:up:other o
             $b debug reply-blocking-pause aof
-            $b set mmrb:sync z
-            assert_equal 1 [mmrb_aof_has $b mmrb:sync]
+            $wr set mmrb:up:k1 v1
+            mmrb_held $b
+            mmrb_no_reply $wr
+            set rd [mmrb_reader 0 mmrb:up:k1]
+            after 100
+            mmrb_no_reply $rd
+            assert_equal o [$b get mmrb:up:other]
+            assert_morethan [s mm_aof_offloaded_flushes] $flushes
+            assert_equal "" [$a get mmrb:up:k1]
             $b debug reply-blocking-resume aof
+            $b ping
+            assert_equal OK [$wr read]
+            assert_equal v1 [$rd read]
+            assert_equal 1 [mmrb_aof_has $b mmrb:up:k1]
+            wait_for_condition 100 100 {
+                [$a get mmrb:up:k1] eq {v1}
+            } else {
+                fail "the frame did not reach the upstream after the fsync"
+            }
+            $wr close
+            $rd close
+        }
+
+        test "MM reply blocking: a key that is not on disk stays held over a PSYNC with the upstream" {
+            set wr [valkey_deferring_client 0]
+            $wr select 9
+            assert_equal OK [$wr read]
+            set partial [s -1 sync_partial_ok]
+            $b debug reply-blocking-pause aof
+            $wr set mmrb:ps:k p
+            mmrb_held $b
+            $b client kill type master
+            wait_for_condition 100 100 {
+                [s master_link_status] eq {up} && [s -1 sync_partial_ok] > $partial
+            } else {
+                fail "no PSYNC with the upstream"
+            }
+            set rd [mmrb_reader 0 mmrb:ps:k]
+            after 100
+            mmrb_no_reply $wr
+            mmrb_no_reply $rd
+            $b debug reply-blocking-resume aof
+            $b ping
+            assert_equal OK [$wr read]
+            assert_equal p [$rd read]
+            $wr close
+            $rd close
+        }
+
+        test "MM reply blocking: a held write and its key stay held over a full sync with merge" {
+            set wr [valkey_deferring_client 0]
+            $wr select 9
+            assert_equal OK [$wr read]
+            set full [s -1 sync_full]
+            $b debug reply-blocking-pause aof
+            $wr set mmrb:fs:k f
+            mmrb_held $b
+            $a debug change-repl-id
+            $b client kill type master
+            $a set mmrb:fs:a a
+            wait_for_condition 100 100 {
+                [s master_link_status] eq {up} && [s -1 sync_full] > $full
+            } else {
+                fail "no full sync with the upstream"
+            }
+            set rd [mmrb_reader 0 mmrb:fs:k]
+            after 100
+            mmrb_no_reply $wr
+            mmrb_no_reply $rd
+            assert_equal on [s mm_aof_reply_blocking]
+            $b debug reply-blocking-resume aof
+            $b ping
+            assert_equal OK [$wr read]
+            assert_equal f [$rd read]
+            wait_for_condition 100 100 {
+                [s aof_rewrite_in_progress] == 0 && [s aof_rewrite_scheduled] == 0 && [$b get mmrb:fs:a] eq {a}
+            } else {
+                fail "the merge is not on disk"
+            }
+            assert_equal 0 [getInfoProperty [$b info debug] reply_blocking_clients_disconnected_before_unblocking]
+            $wr close
+            $rd close
         }
 
         test "MM reply blocking: writes on both nodes converge" {
@@ -215,6 +323,25 @@ start_server [list tags {"repl external:skip"} overrides $mmrb_overrides] {
                 fail "the nodes did not converge"
             }
             assert_equal 400 [$a llen mmrb:l]
+        }
+
+        test "MM reply blocking: a node with an upstream that turns multi-master off writes the AOF and sends its held replies" {
+            set wr [valkey_deferring_client 0]
+            $wr select 9
+            assert_equal OK [$wr read]
+            $b debug reply-blocking-pause aof
+            $wr set mmrb:off:k o
+            mmrb_held $b
+            mmrb_no_reply $wr
+            $b config set multi-master no
+            assert_equal sync [s mm_aof_reply_blocking]
+            assert_equal OK [$wr read]
+            assert_equal 1 [mmrb_aof_has $b mmrb:off:k]
+            assert_equal 0 [getInfoProperty [$b info debug] reply_blocking_clients_waiting_ack]
+            $b debug reply-blocking-resume aof
+            $b config set multi-master yes
+            assert_equal on [s mm_aof_reply_blocking]
+            $wr close
         }
     }
 }

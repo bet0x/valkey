@@ -141,8 +141,15 @@ int isReplyBlockingEnabled(void) {
     return server.bio_aof_offload_enabled && isAofReplyBlockingEnabled();
 }
 
+/* True on a node that holds its replies: a primary, and a multi-master node that has an upstream. A multi-master node
+ * takes client writes and keeps its data and its own replication offset when it syncs with an upstream (the sync is a
+ * merge), so it tracks its writes as a primary does. */
+bool replyBlockingHoldsRole(void) {
+    return iAmPrimary() || (server.active_replica && server.multi_master);
+}
+
 int isPrimaryReplyBlockingEnabled(void) {
-    return isReplyBlockingEnabled() && iAmPrimary();
+    return isReplyBlockingEnabled() && replyBlockingHoldsRole();
 }
 
 /*================================= Client management ======================== */
@@ -250,9 +257,9 @@ static bool isClientDoingTransaction(client *c) {
 }
 
 static bool clientEligibleForResponseTracking(client *c) {
-    serverAssert(iAmPrimary());
+    serverAssert(replyBlockingHoldsRole());
 
-    if (c->cmd == NULL) return false;
+    if (c->cmd == NULL || c->flag.primary) return false;
 
     /* A fake client (a module's VM_Call temp client, a script client) has no
      * connection to hold a reply on, and may be pooled and reused while it
@@ -472,8 +479,11 @@ static inline int isCommandReplicatedToMonitors(void) {
 }
 
 /* Give the keys, databases, held replies and deferred tasks of the execution
- * unit that just ended their final offset, once it has propagated. */
+ * unit that just ended their final offset, once it has propagated. A
+ * multi-master node first moves the offset past AOF data that has none
+ * (replicationMMAofOffsetMove()). */
 void replyBlockingStampExecutionUnit(void) {
+    replicationMMAofOffsetMove();
     stampPendingUncommittedData(server.primary_repl_offset);
     replyBlockingStampPlaceholderResponses(server.primary_repl_offset);
     /* A function write in a nested unit (VM_Call from a module timer or
@@ -1265,12 +1275,15 @@ static void dropUndurableTailOnDemotion(void) {
 /* Clear the primary-only reply-blocking state when this node becomes a
  * replica. was_primary is true when it was a primary just before.
  *
- * A multi-master node keeps its data when it gets an upstream (the sync is a
- * merge), so its writes are not lost: write and fsync the AOF, then release the
- * held replies. All its writes are then on disk, so nothing is tracked as not
- * durable: the replica links (its peers) stay and reads are served. */
+ * A standalone multi-master node holds its replies also with an upstream
+ * (replyBlockingHoldsRole()): it keeps its data, its replication offset and its
+ * held replies, so nothing changes. A multi-master node in cluster mode that
+ * becomes a replica keeps its data until the sync: write and fsync the AOF, then
+ * release the held replies. All its writes are then on disk, so nothing is
+ * tracked as not durable: the replica links (its peers) stay and reads are served. */
 void replyBlockingClearPrimaryState(bool was_primary) {
     if (!isReplyBlockingEnabled()) return;
+    if (server.active_replica && server.multi_master && !server.cluster_enabled) return;
     if (was_primary && server.active_replica && server.multi_master) {
         replyBlockingResetPrimaryState(false);
         replyBlockingClearDatasetState();
@@ -1290,6 +1303,26 @@ void replyBlockingClearPrimaryState(bool was_primary) {
     server.reply_blocking.previous_acked_offset = -1;
 }
 
+/* The multi-master mode of a standalone node with an upstream changed, and so
+ * replyBlockingHoldsRole(). A node that stops holding its replies is a plain
+ * replica: write and fsync the AOF, then release the held output, run the
+ * deferred tasks and let the replicas get the stream past the durable offset.
+ * A node that starts to hold them writes its next AOF flush synchronously: the
+ * replies queued before carry no boundary. */
+void replyBlockingMMActiveChanged(void) {
+    if (!isReplyBlockingEnabled() || server.cluster_enabled || server.primary_host == NULL) return;
+    if (server.active_replica && server.multi_master) {
+        aofSyncNextFlush();
+        server.reply_blocking.pre_command_replication_offset = server.primary_repl_offset;
+    } else {
+        replyBlockingResetPrimaryState(false);
+        server.reply_blocking.has_placeholder_responses = false;
+        replyBlockingClearDatasetState();
+        wakeReplicasForDurableProgress();
+    }
+    server.reply_blocking.previous_acked_offset = -1;
+}
+
 /* True on a node that is not a primary but still tracks writes it made as a
  * primary that are not durable (it was demoted before they were fsynced).
  * Replicas hold no replies, so such a node would serve values that a crash, or
@@ -1299,7 +1332,7 @@ void replyBlockingClearPrimaryState(bool was_primary) {
  * coarse: any not-yet-durable key refuses every read, since the window ends
  * with the resync. */
 bool replyBlockingDeniesStaleReads(void) {
-    return demoted_with_undurable_writes && !iAmPrimary();
+    return demoted_with_undurable_writes && !replyBlockingHoldsRole();
 }
 
 sds genReplyBlockingInfoString(sds info) {
@@ -1341,7 +1374,7 @@ void replyBlockingReset(void) {
          * are sent, so all of it is on disk first. */
         aofSyncNextFlush();
         /* A replica holds no replies and never drains this state. */
-        if (iAmPrimary()) {
+        if (replyBlockingHoldsRole()) {
             holdReadsUntilInitialRewriteDone();
             uncommittedKeysMarkAllDbsDirtyInCurrentUnit();
         }
@@ -1366,7 +1399,7 @@ void replyBlockingReset(void) {
         for (int i = 0; i < POST_COMMIT_TASK_TYPE_MAX && !holds_anything; i++) {
             if (listLength(server.reply_blocking.tasks_waiting_ack[i]) > 0) holds_anything = true;
         }
-        if (iAmPrimary()) {
+        if (replyBlockingHoldsRole()) {
             if (server.bio_aof_offload_enabled || holds_anything) replyBlockingResetPrimaryState(false);
             /* Everything held was released, placeholders included. */
             server.reply_blocking.has_placeholder_responses = false;
@@ -1376,6 +1409,6 @@ void replyBlockingReset(void) {
         }
         /* A demoted node keeps refusing reads of its undurable writes until the
          * resync, whatever the config says. */
-        if (!demoted_with_undurable_writes || iAmPrimary()) replyBlockingClearDatasetState();
+        if (!demoted_with_undurable_writes || replyBlockingHoldsRole()) replyBlockingClearDatasetState();
     }
 }

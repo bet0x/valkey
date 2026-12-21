@@ -218,6 +218,8 @@ void replyBlockingHoldCurrentCommandAt(struct client *c, long long offset);
 
 /* Utils */
 int isPrimaryReplyBlockingEnabled(void);
+bool replyBlockingHoldsRole(void);
+void replyBlockingMMActiveChanged(void);
 int isReplyBlockingEnabled(void);
 int isAofReplyBlockingEnabled(void);
 long long getDurablyCommittedOffset(void);

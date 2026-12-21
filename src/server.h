@@ -2451,6 +2451,7 @@ struct valkeyServer {
     mstime_t aof_bio_flush_start;              /* When the in-flight offloaded AOF write was submitted. */
     int aof_bio_flush_timed_out;               /* The in-flight offloaded write passed the timeout. */
     long long stat_aof_offload_flush_timeouts; /* Offloaded writes that passed the timeout. */
+    long long stat_aof_offloaded_flushes;      /* AOF flushes that the BIO thread wrote and fsynced. */
     reply_blocking_t reply_blocking;           /* Reply-blocking state container. */
 
     /* RDB persistence */
@@ -2492,6 +2493,7 @@ struct valkeyServer {
     int forkless_policy;                  /* Fork vs forkless policy: FORKLESS_POLICY_REQUIRE_FORK or _PREFER_FORKLESS */
     int mm_node_fsync_delay;              /* Delay in microseconds of the flush of mm-node.local (tests). */
     long long mm_aof_written_reploff;     /* Multi-master: the replication offset that is written to the AOF file. */
+    long long mm_aof_flush_reploff;       /* Multi-master: the replication offset of the last AOF flush (also offloaded). */
     int key_load_delay;                   /* Delay in microseconds between keys while
                                            * loading aof or rdb. (for testings). negative
                                            * value means fractions of microseconds (on average). */
@@ -3869,6 +3871,7 @@ int replicationMMLoadPostpones(client *c);
 void replicationMMLoadCron(void);
 int replicationMMAckWaitsForDisk(const client *c);
 int replicationMMMergeNotOnDisk(void);
+void replicationMMAofOffsetMove(void);
 void replicationMMAofRewriteStarted(void);
 void replicationMMAofRewriteEnded(int ok);
 void replicationMMQueueHeldLinks(void);

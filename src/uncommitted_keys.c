@@ -119,7 +119,7 @@ static bool addUncommittedKey(const sds key, const long long offset, hashtable *
  * (offset <= previous_acked_offset). Does NOT purge — cleanup is handled
  * by drainCommittedKeys(). */
 long long getUncommittedKeyOffset(const sds key, serverDb *db, long long previous_acked_offset) {
-    serverAssert(iAmPrimary());
+    serverAssert(replyBlockingHoldsRole());
     uncommittedKeyEntry *entry = NULL;
     if (!hashtableFind(db->uncommitted_keys, key, (void **)&entry)) {
         return -1;

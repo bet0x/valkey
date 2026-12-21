@@ -854,6 +854,17 @@ int replicationPrimaryReplayQueueIsFull(void) {
 
 static void queueUpstreamForwardCommand(client *c, int argc, const char **argv, const size_t *argv_lens);
 
+/* With reply blocking, a frame that this node sends on a forward link, and the output after it, waits until the writes
+ * of this node up to now are durable, as its replication stream does (getReplicationSendLimit()). In an execution unit
+ * the offset is set when the unit ends (replyBlockingStampExecutionUnit()). */
+static void mmForwardLinkHoldBegin(client *c, preExecutionOffsetPosition *pos) {
+    replyBlockingBeforePush(c, pos);
+}
+
+static void mmForwardLinkHoldEnd(client *c, preExecutionOffsetPosition *pos) {
+    replyBlockingHoldPush(c, pos, replyBlockingPublishHoldOffset());
+}
+
 /* Send a queued frame. A frame that was moved from another node (-MMMOVED) goes after REPLCONF mm-moved <replay-id>:
  * the node then does not drop it as a copy because of its replay id. */
 static void upstreamRuntimeSendReplayFrameNow(valkeyUpstreamRuntime *runtime, rreplayPendingFrame *entry) {
@@ -865,6 +876,8 @@ static void upstreamRuntimeSendReplayFrameNow(valkeyUpstreamRuntime *runtime, rr
         connGetState(runtime->link_client->conn) != CONN_STATE_CONNECTED) {
         return;
     }
+    preExecutionOffsetPosition pos = {0};
+    mmForwardLinkHoldBegin(runtime->link_client, &pos);
     if (entry->moved) {
         char id[32];
         int id_len = ll2string(id, sizeof(id), (long long)replay_id);
@@ -875,6 +888,7 @@ static void upstreamRuntimeSendReplayFrameNow(valkeyUpstreamRuntime *runtime, rr
     runtime->link_client->flag.primary_force_reply = 1;
     addReplyProto(runtime->link_client, frame, sdslen(frame));
     runtime->link_client->flag.primary_force_reply = 0;
+    mmForwardLinkHoldEnd(runtime->link_client, &pos);
     entry->sent_once = 1;
     entry->sent_us = (long long)getMonotonicUs();
     if (replay_id > 0) upstreamRuntimeTrackReplaySent(runtime, replay_id);
@@ -887,9 +901,12 @@ static void upstreamRuntimeSendReplayFrameRawNow(valkeyUpstreamRuntime *runtime,
         return;
     }
 
+    preExecutionOffsetPosition pos = {0};
+    mmForwardLinkHoldBegin(runtime->link_client, &pos);
     runtime->link_client->flag.primary_force_reply = 1;
     addReplyProto(runtime->link_client, frame, sdslen(frame));
     runtime->link_client->flag.primary_force_reply = 0;
+    mmForwardLinkHoldEnd(runtime->link_client, &pos);
     if (replay_id > 0) upstreamRuntimeTrackReplaySent(runtime, replay_id);
 }
 
@@ -936,9 +953,12 @@ static int upstreamRuntimeTakesRef(valkeyUpstreamRuntime *runtime) {
 /* Send the reference frame ref of the queued own frame entry (upstreamRuntimeTakesRef()). The entry keeps the full frame:
  * a send after a reconnect sends the full frame. */
 static void upstreamRuntimeSendRefNow(valkeyUpstreamRuntime *runtime, rreplayPendingFrame *entry, const sds ref) {
+    preExecutionOffsetPosition pos = {0};
+    mmForwardLinkHoldBegin(runtime->link_client, &pos);
     runtime->link_client->flag.primary_force_reply = 1;
     addReplyProto(runtime->link_client, ref, sdslen(ref));
     runtime->link_client->flag.primary_force_reply = 0;
+    mmForwardLinkHoldEnd(runtime->link_client, &pos);
     entry->sent_once = 1;
     entry->sent_us = (long long)getMonotonicUs();
     upstreamRuntimeTrackReplaySent(runtime, entry->replay_id);
@@ -19152,8 +19172,25 @@ static void rreplayPeerReply(client *c, long long replay_id, int moved_slot, uns
     listAddNodeTail(held, e);
 }
 
+/* With reply blocking the AOF data of a write is durable when the replication offset after it is durable. A frame that
+ * applies after it came (a late frame), or a command of the primary link that goes to the replicas after it applied,
+ * adds AOF data in an execution unit that does not move the replication offset past the last AOF flush. A PING in the
+ * replication stream of this node moves the offset, so the keys, the replies and the ACKs of the unit wait for the next
+ * AOF flush. Called when an execution unit ends (replyBlockingStampExecutionUnit()). */
+void replicationMMAofOffsetMove(void) {
+    if (!server.active_replica || !server.multi_master || !isPrimaryReplyBlockingEnabled() || sdslen(server.aof_buf) == 0)
+        return;
+    long long flushed = atomic_load_explicit(&server.fsynced_reploff_pending, memory_order_relaxed);
+    if (server.mm_aof_flush_reploff > flushed) flushed = server.mm_aof_flush_reploff;
+    if (server.primary_repl_offset > flushed) return;
+    robj *argv[1] = {shared.ping};
+    replicationFeedReplicas(-1, argv, 1);
+}
+
 /* Send the held replies of the peer links whose frames applied (rreplayPeerReply()). Called in beforeSleep() before
- * the AOF write (with appendfsync always the reply goes after the frame is on the disk) and after it. With
+ * the AOF write (with appendfsync always the reply goes after the frame is on the disk) and after it. With reply blocking
+ * the AOF write is offloaded: the replies wait in the output of the link until the writes of this node up to now are
+ * durable (the frame applied in an earlier execution unit, replicationMMAofOffsetMove()). With
  * rreplayAckWaitsAof() a frame that applied notes the replication offset of this node (its commands are in the AOF
  * buffer at this point) and its reply waits until that offset is durable. The frames that applied and wait only for the
  * AOF go to the peer as "+MMAPPLIED <count>" before their replies, in the order of the link: the flow control of the
@@ -19169,6 +19206,8 @@ void replicationMMReleaseHeldReplies(void) {
         list *held = c->repl_data->mm_held_replies;
         long long applied = 0;
         int blocked = 0;
+        preExecutionOffsetPosition pos = {0};
+        replyBlockingBeforePush(c, &pos);
         listIter hi;
         listNode *hn;
         listRewind(held, &hi);
@@ -19188,6 +19227,7 @@ void replicationMMReleaseHeldReplies(void) {
             }
         }
         if (applied > 0) addReplyStatusFormat(c, "MMAPPLIED %lld", applied);
+        replyBlockingHoldPush(c, &pos, server.primary_repl_offset);
         if (listLength(held) == 0) listDelNode(rreplay_held_clients, ln);
     }
 }
@@ -22278,6 +22318,7 @@ void replicationMMUpdateActive(void) {
                  (!server.cluster_enabled || (me != NULL && server.primary_host == NULL && clusterNodeIsPrimary(me)));
     if (active == server.multi_master) return;
     server.multi_master = active;
+    replyBlockingMMActiveChanged();
     replicationMMFeedRules(rules);
     if (server.cluster_enabled)
         serverLog(LL_NOTICE, "Multi-master is %s on this node: it is a cluster %s.", active ? "active" : "not active",
@@ -22378,8 +22419,25 @@ static void replicationMMAofBeforeMerge(void) {
     server.aof_rewrite_scheduled = 1;
 }
 
+/* With reply blocking the keys of the merge are stamped as one execution unit, and the replies wait for the AOF rewrite
+ * that puts the merged keys on disk (replicationMMMergeAofHold()), as for the merge of a cluster (mmMergeSessionLoad()). */
 static void replicationMMAofAfterMerge(void) {
-    if (server.mm_merge_changes_last > 0) server.aof_rewrite_scheduled = 1;
+    if (isPrimaryReplyBlockingEnabled() && server.execution_nesting == 0) postExecutionUnitOperations();
+    if (server.mm_merge_changes_last > 0) {
+        server.aof_rewrite_scheduled = 1;
+        replicationMMMergeAofHold();
+    }
+}
+
+/* A full sync with merge of the primary failed, and the partly merged data stays. With reply blocking its keys are
+ * stamped, and if it changed the data, the replies wait for an AOF rewrite that puts it on disk, as after a merge. */
+static void replicationMMMergeFailed(void) {
+    if (!isPrimaryReplyBlockingEnabled()) return;
+    if (server.execution_nesting == 0) postExecutionUnitOperations();
+    if (mm_merge_changes > 0 && server.aof_state == AOF_ON) {
+        server.aof_rewrite_scheduled = 1;
+        replicationMMMergeAofHold();
+    }
 }
 
 void replicaBeforeLoadPrimaryRDB(connection *conn, int use_diskless_load) {
@@ -22630,6 +22688,7 @@ int replicaLoadPrimaryRDBFromSocket(connection *conn, char *buf, char *eofmark, 
                 serverLog(LL_NOTICE, "PRIMARY <-> REPLICA sync: RDB version or signature incompatible, old data preserved");
             } else if (mm_merge) {
                 serverLog(LL_NOTICE, "PRIMARY <-> REPLICA sync: keeping the partly merged data (multi-master)");
+                replicationMMMergeFailed();
             } else {
                 /* Remove the half-loaded data in case the load failed for other reasons. */
                 serverLog(LL_NOTICE, "PRIMARY <-> REPLICA sync: Discarding the half-loaded data");
@@ -22687,6 +22746,7 @@ static int replicaMergePrimaryRDBFromDisk(rdbSaveInfo *rsi) {
     if (retval != RDB_OK) {
         serverLog(LL_WARNING, "Failed trying to merge the PRIMARY synchronization DB from disk, check server logs. "
                               "Keeping the partly merged data.");
+        replicationMMMergeFailed();
         rdbFreeSaveInfo(rsi);
         return C_ERR;
     }
@@ -25695,7 +25755,9 @@ void establishPrimaryConnection(void) {
  *
  * This function is called when successfully setting up a partial resynchronization
  * so the stream of data that we'll receive will start from where this
- * primary left. */
+ * primary left.
+ * A multi-master node keeps its own history and offset, and holds its replies (replyBlockingHoldsRole()): its writes that
+ * are not durable yet stay tracked. */
 void replicationResurrectCachedPrimary(connection *conn) {
     server.primary = server.cached_primary;
     server.cached_primary = NULL;
@@ -25703,7 +25765,7 @@ void replicationResurrectCachedPrimary(connection *conn) {
 
     /* The PSYNC succeeded, so the writes this node tracked as not yet durable
      * are part of the new primary's history. */
-    replyBlockingClearDatasetState();
+    if (!(server.active_replica && server.multi_master)) replyBlockingClearDatasetState();
 
     establishPrimaryConnection();
     /* Re-add to the list of clients. */
