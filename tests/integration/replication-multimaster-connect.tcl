@@ -36,42 +36,57 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         assert_equal 3 [s -3 configured_upstreams]
     }
 
-    test {Per-peer PSYNC reconnect failover stress in concurrent mode} {
-        set observed_ports {}
+    test {Primary link kills: the replica continues the same primary with a PSYNC, no full sync, no lost write} {
+        set ups [list $p1 $p2 $p3]
+        set primary_port [s -3 master_port]
+        assert_equal $p1_port $primary_port
+        set full_before 0
+        foreach u $ups { incr full_before [status $u sync_full] }
         for {set i 0} {$i < 18} {incr i} {
+            set partial_before [status $p1 sync_partial_ok]
             catch {$replica client kill type master}
+            $p1 set "mmc:stress:$i" "v$i"
             wait_for_condition 150 100 {
+                [status $p1 sync_partial_ok] > $partial_before &&
                 [s -3 master_link_status] eq {up}
             } else {
-                fail "replica did not reconnect during failover stress loop #$i"
+                fail "replica did not continue with a PSYNC during stress loop #$i"
             }
-
-            set active_port [s -3 master_port]
-            lappend observed_ports $active_port
-
-            set writer ""
-            if {$active_port == $p1_port} {
-                set writer $p1
-            } elseif {$active_port == $p2_port} {
-                set writer $p2
-            } elseif {$active_port == $p3_port} {
-                set writer $p3
-            } else {
-                fail "unexpected active upstream port $active_port"
-            }
-
-            set k "mmc:stress:$i"
-            set v "v$i"
-            $writer set $k $v
+            assert_equal $primary_port [s -3 master_port]
             wait_for_condition 100 100 {
-                [$replica get $k] eq $v
+                [$replica get "mmc:stress:$i"] eq "v$i"
             } else {
-                fail "replica did not apply stress key $k from upstream port $active_port"
+                fail "replica did not apply key mmc:stress:$i written while its link was down"
             }
         }
+        set full_after 0
+        foreach u $ups { incr full_after [status $u sync_full] }
+        assert_equal $full_before $full_after
+    }
 
-        set uniq_ports [lsort -unique $observed_ports]
-        assert {[llength $uniq_ports] >= 2}
+    test {Next upstream becomes the primary when the primary stops} {
+        set p1_pid [srv -2 pid]
+        catch {$p1 shutdown nosave}
+        wait_for_condition 100 100 {
+            ![is_alive $p1_pid]
+        } else {
+            fail "upstream #1 did not stop"
+        }
+        wait_for_condition 150 100 {
+            [s -3 master_port] == $p2_port &&
+            [s -3 master_link_status] eq {up}
+        } else {
+            fail "replica did not make upstream #2 its primary after upstream #1 stopped"
+        }
+        $p2 set mmc:afterstop v2
+        wait_for_condition 100 100 {
+            [$replica get mmc:afterstop] eq {v2}
+        } else {
+            fail "replica did not receive data from upstream #2 after upstream #1 stopped"
+        }
+        for {set i 0} {$i < 18} {incr i} {
+            assert_equal "v$i" [$replica get "mmc:stress:$i"]
+        }
     }
 
     test {Switch to second upstream and replicate} {
