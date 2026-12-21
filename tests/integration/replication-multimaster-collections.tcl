@@ -492,6 +492,69 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 }
 }
 
+# A delete of a collection that only one side got, and newer element writes and partial writes of the other side on
+# the old elements. The keys d:* have the delete on the peer (B) and the newer writes on the local side (A): the
+# key clock of A is newer than the tombstone of B. The keys l:* have the delete on A (no element clocks after it) and
+# the newer writes on B. The clock order gives only the writes that are newer than the delete, in each case.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no mvcc-tombstone-max-age 0 repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no mvcc-tombstone-max-age 0 repl-diskless-sync-delay 0}} {
+    test {MM full sync merge applies a delete of one side that is older than the newer element writes of the other side} {
+        set nodeA [srv -1 client]
+        set nodeB [srv 0 client]
+        set peerA [valkey_client -1]
+        set peerB [valkey_client]
+        set o $::mm_origin
+        set base {
+            h {{100 HSET KEY f0 v0 f1 v1}}
+            s {{100 SADD KEY a b}}
+            z {{100 ZADD KEY 1 a 2 b}}
+            x {{100 XADD KEY 1-1 f v}}
+            i {{100 HSET KEY f0 v0}}
+        }
+        set newer [dict create \
+            h {{300 HSET KEY f2 v2}} \
+            s {{300 SADD KEY c}} \
+            z {{300 ZADD KEY 3 c}} \
+            x {{300 XADD KEY 3-1 f w}} \
+            i [list [list 150 MMOP KEY 150 $o HINCRBY i0 1] [list 300 MMOP KEY 300 $o HINCRBY i1 5]]]
+        foreach p [list $peerA $peerB] {
+            $p select 9
+            assert_equal OK [$p replconf capa rreplay-peer]
+        }
+        foreach {t frames} $base {
+            foreach p [list $peerA $peerB] {
+                mm_apply $p d:$t $frames
+                mm_apply $p l:$t $frames
+            }
+            mm_apply $peerB d:$t {{200 DEL KEY}}
+            mm_apply $peerA d:$t [dict get $newer $t]
+            mm_apply $peerA l:$t {{200 DEL KEY}}
+            mm_apply $peerB l:$t [dict get $newer $t]
+        }
+        $nodeA select 9
+        $nodeB select 9
+        assert_equal {f0 v0 f1 v1 f2 v2} [lsort -stride 2 [$nodeA hgetall d:h]]
+        assert_equal 0 [$nodeA exists l:h]
+        $nodeA replicaof [srv 0 host] [srv 0 port]
+        wait_for_condition 100 100 {
+            [status $nodeA master_link_status] eq {up} && [status $nodeA mm_merge_in_progress] == 0
+        } else {
+            fail "nodeA did not sync from nodeB"
+        }
+        foreach k {d l} {
+            assert_equal {f2 v2} [$nodeA hgetall $k:h]
+            assert_equal {c} [$nodeA smembers $k:s]
+            assert_equal {c 3} [$nodeA zrange $k:z 0 -1 withscores]
+            assert_equal {{3-1 {f w}}} [$nodeA xrange $k:x - +]
+            assert_equal {i1 5} [$nodeA hgetall $k:i]
+        }
+        assert_equal OK [$nodeA debug mm-digest-check]
+        $peerA close
+        $peerB close
+    }
+}
+}
+
 start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no mvcc-tombstone-max-age 0 repl-diskless-sync-delay 0}} {
 start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no mvcc-tombstone-max-age 0 repl-diskless-sync-delay 0}} {
     test {MM full sync merge resolves type conflicts as the replay does} {

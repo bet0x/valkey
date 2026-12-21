@@ -764,6 +764,46 @@ start_server {overrides {save {}}} {
         assert_equal 0 [status $B mm_list_resyncs]
     }
 
+    # mml:od: B deletes the list, then A (without the delete) pushes to its old list, so the key clock of A is newer than
+    # the tombstone of B. mml:ld: A deletes the list, then B pushes to its old list. The clock order gives {c} for both.
+    test {MM lists: a full sync with merge applies a delete of one side that is older than the newer list writes of the other side} {
+        $A del mml:od mml:ld
+        $A rpush mml:od a b
+        $A rpush mml:ld a b
+        wait_for_condition 50 50 {
+            [mml_same [list $A $B] {mml:od mml:ld}] && [$B llen mml:od] == 2 && [$B llen mml:ld] == 2
+        } else {
+            fail "the base lists did not replicate"
+        }
+        $A replicaof no one
+        $B replicaof no one
+        $B del mml:od
+        $A del mml:ld
+        after 2
+        $A rpush mml:od c
+        $B rpush mml:ld c
+        $B debug change-repl-id
+        $A replicaof add $B_host $B_port
+        wait_for_condition 100 100 {
+            [status $A master_link_status] eq {up} && [status $A mm_merge_in_progress] == 0
+        } else {
+            fail "A did not sync from B"
+        }
+        assert_equal {c} [$A lrange mml:od 0 -1]
+        assert_equal {c} [$A lrange mml:ld 0 -1]
+        $A debug change-repl-id
+        $B replicaof add $A_host $A_port
+        wait_for_condition 100 100 {
+            [status $B master_link_status] eq {up} && [mml_same [list $A $B] {mml:od mml:ld}]
+        } else {
+            fail "the merge differs: A=[$A lrange mml:od 0 -1] [$A lrange mml:ld 0 -1] B=[$B lrange mml:od 0 -1] [$B lrange mml:ld 0 -1]"
+        }
+        assert_equal {c} [$B lrange mml:od 0 -1]
+        assert_equal 0 [status $A mm_list_resyncs]
+        assert_equal 0 [status $B mm_list_resyncs]
+        $A del mml:od mml:ld
+    }
+
     test {MM lists: a merge of lists from before multi-master (no list IDs) converges, and list writes after it converge} {
         $A replicaof no one
         $B replicaof no one
