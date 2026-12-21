@@ -2444,6 +2444,8 @@ static void replicationMMBeforeMerge(void);
 static void replicationMMAfterMerge(void);
 static void replicationMMReplicaFollows(client *replica);
 static int replicationMMKeptReplicaMatch(client *c, const char *replid, long long psync_offset);
+static int replicationMMSwitchFind(client *c, long long *offset, int *db);
+static int mmSwitchFrameIsCopy(client *c, sds origin);
 static void replicationMMKeptReplicaRestart(client *c, sds value);
 static int mvccIsSequenceObject(robj *o);
 static void mvccRepairSequenceKey(int dbid, robj *keyobj);
@@ -3181,7 +3183,7 @@ static int mmOriginDiverged(const mmOriginProgress *p) {
 }
 
 static uint64_t mmCoverFloor(void);
-static void mmCoverForget(mmOriginProgress *p);
+static void mmCoverForget(const char *origin, mmOriginProgress *p);
 
 static mmOriginProgress *mmOriginProgressLookup(sds origin, int create) {
     dictEntry *de = dictFind(server.mm_origin_progress, origin);
@@ -5245,16 +5247,109 @@ static void mmCoverRaiseAll(uint64_t floor) {
     dictReleaseIterator(di);
 }
 
+/* Frames of an origin that are in the data of this node and that the progress table does not show: the origin of a
+ * removed progress entry (mmCoverForget()), the origins of a merge that failed after some keys of the peer RDB loaded
+ * (replicationMMSwitchMergedRdb()), and an origin of mm-applied without progress (an RDB of an older version).
+ * cover is the cover of the origin at that time, max_clock the highest clock of such a frame. The primary switch without
+ * a full sync (replicationMMSwitchFind()) checks them as the progress entries, until max_clock is older than
+ * mvcc-tombstone-max-age (the age limit of the GC). Kept in the RDB (mm-forgotten). */
+typedef struct mmForgotten {
+    uint64_t cover;
+    uint64_t max_clock;
+} mmForgotten;
+
+static dict *mm_forgotten = NULL;
+
+static mmForgotten *mmForgottenGet(const char *origin, int create) {
+    if (mm_forgotten == NULL) {
+        if (!create) return NULL;
+        mm_forgotten = dictCreate(&sdsKeyHeapPointerValueDictType);
+    }
+    sds key = sdsnewlen(origin, CONFIG_RUN_ID_SIZE);
+    dictEntry *de = dictFind(mm_forgotten, key);
+    mmForgotten *f = de ? dictGetVal(de) : NULL;
+    if (f == NULL && create) {
+        f = zcalloc(sizeof(*f));
+        dictAdd(mm_forgotten, key, f);
+        return f;
+    }
+    sdsfree(key);
+    return f;
+}
+
+static void mmForgottenNote(const char *origin, uint64_t cover, uint64_t max_clock) {
+    if (!server.active_replica || !server.multi_master || server.cluster_enabled || strlen(origin) != CONFIG_RUN_ID_SIZE ||
+        !strcasecmp(origin, server.mm_origin_id))
+        return;
+    mmForgotten *f = mmForgottenGet(origin, 1);
+    if (cover > f->cover) f->cover = cover;
+    if (max_clock > f->max_clock) f->max_clock = max_clock;
+}
+
+/* Return 1 if the frames of a forgotten entry are older than mvcc-tombstone-max-age: the GC of each node treats a frame
+ * that late as lost (spec 007 D3), so they no longer stop a primary switch without a full sync. */
+static int mmForgottenAged(const mmForgotten *f) {
+    if (server.mvcc_tombstone_max_age <= 0) return 0;
+    uint64_t now = (uint64_t)ustime();
+    uint64_t age = (uint64_t)server.mvcc_tombstone_max_age * 1000000ULL;
+    return now > age && f->max_clock < now - age;
+}
+
+unsigned long replicationMMForgottenCount(void) {
+    return mm_forgotten ? dictSize(mm_forgotten) : 0;
+}
+
+/* The mm-forgotten AUX value: "<origin>:<cover>:<max-clock>,...". NULL if there is no entry. */
+sds replicationMMForgottenAux(void) {
+    if (mm_forgotten == NULL || dictSize(mm_forgotten) == 0) return NULL;
+    sds aux = sdsempty();
+    dictIterator *di = dictGetIterator(mm_forgotten);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        mmForgotten *f = dictGetVal(de);
+        aux = sdscatprintf(aux, "%s%s:%llu:%llu", sdslen(aux) ? "," : "", (char *)dictGetKey(de), (unsigned long long)f->cover,
+                           (unsigned long long)f->max_clock);
+    }
+    dictReleaseIterator(di);
+    return aux;
+}
+
+/* Load the mm-forgotten AUX value. With replace (the RDB of this node at startup) the loaded entries replace the entries;
+ * else (a merge) each entry keeps the higher values: the merged data has the frames of both. Without with_cover (a merge
+ * that is maybe not complete) only the clocks count. */
+static void mmForgottenLoad(const rdbSaveInfo *rsi, int replace, int with_cover) {
+    if (!server.active_replica || !server.multi_master || server.cluster_enabled) return;
+    if (replace && mm_forgotten) dictEmpty(mm_forgotten, NULL);
+    if (rsi->mm_forgotten_aux == NULL) return;
+    int count = 0;
+    sds *parts = sdssplitlen(rsi->mm_forgotten_aux, sdslen(rsi->mm_forgotten_aux), ",", 1, &count);
+    for (int i = 0; parts && i < count; i++) {
+        sds e = parts[i];
+        if (sdslen(e) < CONFIG_RUN_ID_SIZE + 4 || e[CONFIG_RUN_ID_SIZE] != ':' || !mmLinkIdIsValid(e, CONFIG_RUN_ID_SIZE)) continue;
+        char *end;
+        errno = 0;
+        unsigned long long cover = strtoull(e + CONFIG_RUN_ID_SIZE + 1, &end, 10);
+        if (*end != ':' || !isdigit((unsigned char)end[1])) continue;
+        unsigned long long max_clock = strtoull(end + 1, &end, 10);
+        if (*end != '\0' || errno != 0) continue;
+        e[CONFIG_RUN_ID_SIZE] = '\0';
+        mmForgottenNote(e, with_cover ? cover : 0, max_clock);
+    }
+    if (parts) sdsfreesplitres(parts, count);
+}
+
 /* An entry of the progress goes away (a removed node, or no frame for the max age). A new entry of the origin starts
- * at its clocks, because its frames are maybe in the data. */
-static void mmCoverForget(mmOriginProgress *p) {
+ * at its clocks, because its frames are maybe in the data. The frames stay in the data, so the origin is noted as
+ * forgotten for the primary switch without a full sync (mmForgottenNote()). */
+static void mmCoverForget(const char *origin, mmOriginProgress *p) {
     uint64_t clock = p->max_clock > p->stream_run_from ? p->max_clock : p->stream_run_from;
     if (clock > mm_cover.floor) mm_cover.floor = clock;
+    mmForgottenNote(origin, p->cover, p->max_clock);
 }
 
 static void mmCoverForgetOrigin(sds origin) {
     mmOriginProgress *p = mmOriginProgressLookup(origin, 0);
-    if (p) mmCoverForget(p);
+    if (p) mmCoverForget(origin, p);
 }
 
 /* This node processed a frame of origin with clock ts (applied or stale, not a copy). */
@@ -5583,6 +5678,7 @@ static int mmCoverAuxEntry(sds e, unsigned long long v[4]) {
  * An RDB of a multi-master node without mm-cover (an older version) raises all runs to its clock. */
 void replicationMMCoverLoad(const rdbSaveInfo *rsi, int from_primary, int replace) {
     if (rsi == NULL || server.mm_origin_progress == NULL || !server.active_replica || !server.multi_master) return;
+    mmForgottenLoad(rsi, replace, 1);
     dictIterator *di = dictGetIterator(server.mm_origin_progress);
     dictEntry *de;
     while ((de = dictNext(di)) != NULL) {
@@ -5604,6 +5700,7 @@ void replicationMMCoverLoad(const rdbSaveInfo *rsi, int from_primary, int replac
             uint64_t floor = rsi->mvcc_clock > server.mvcc_clock ? rsi->mvcc_clock : server.mvcc_clock;
             if (floor > mm_cover.floor) mm_cover.floor = floor;
             mmCoverRaiseAll(floor);
+            if (from_primary) replicationMMSwitchMergedRdb(rsi);
         }
         if (parts) sdsfreesplitres(parts, nparts);
         return;
@@ -5896,7 +5993,7 @@ static void mmOriginProgressCron(void) {
             serverLog(LL_NOTICE, "MM link state: origin %s is retired: its progress is removed.", (char *)dictGetKey(de));
         }
         if (old || retired) {
-            mmCoverForget(p);
+            mmCoverForget(dictGetKey(de), p);
             dictDelete(server.mm_origin_progress, dictGetKey(de));
         }
     }
@@ -14565,6 +14662,7 @@ void createReplicationBacklog(void) {
      * replication stream. */
     server.repl_backlog->offset = server.primary_repl_offset + 1;
     replicationMMSkipReset();
+    replicationMMSwitchReset();
 }
 
 /* This function is called when the user modifies the replication backlog
@@ -14597,6 +14695,7 @@ void freeReplicationBacklog(void) {
     zfree(server.repl_backlog);
     server.repl_backlog = NULL;
     replicationMMSkipReset();
+    replicationMMSwitchReset();
 }
 
 /* To make search offset from replication buffer blocks quickly
@@ -16758,7 +16857,7 @@ static void mmClusterUnlinkReceive(sds origin, unsigned long long claim) {
     mmOriginProgress *p = mmOriginProgressLookup(origin, 0);
     if (p == NULL) return;
     serverLog(LL_NOTICE, "Origin %s removed its link to this node (clock %llu): its progress is removed.", origin, claim);
-    mmCoverForget(p);
+    mmCoverForget(origin, p);
     dictDelete(server.mm_origin_progress, origin);
 }
 
@@ -16815,7 +16914,7 @@ static void mmClusterPeerOrigin(valkeyUpstreamRuntime *runtime, sds origin) {
     if (server.cluster_enabled && server.active_replica && server.multi_master && prev && strcasecmp(prev, origin)) {
         mmOriginProgress *old = mmOriginProgressLookup(prev, 0);
         if (old) {
-            mmCoverForget(old);
+            mmCoverForget(prev, old);
             dictDelete(server.mm_origin_progress, prev);
         }
         mmClusterSyncedRemove(prev);
@@ -18792,9 +18891,11 @@ static void mmMergeSessionLoad(void) {
     if (retval == RDB_OK) {
         replicationMergeRdbMVCCState(&rsi);
         if (server.cluster_enabled && rsi.mm_origin_id[0] != '\0') mmClusterSyncedAdd(rsi.mm_origin_id);
+        replicationMMSwitchMergedRdb(&rsi);
     } else {
         serverLog(LL_WARNING, "MM merge from peer %s:%d: the RDB cannot be loaded. The partly merged data stays.", s->host, s->port);
         mvccMergeDiscardPending();
+        replicationMMSwitchMergedRdb(&rsi);
     }
     replicationMMAfterMerge();
     if (server.execution_nesting == 0) postExecutionUnitOperations();
@@ -19663,8 +19764,10 @@ int primaryTryPartialResynchronization(client *c, long long psync_offset) {
      * Note that there are two potentially valid replication IDs: the ID1
      * and the ID2. The ID2 however is only valid up to a specific offset. */
     int mm_kept = strcasecmp(primary_replid, server.replid) ? replicationMMKeptReplicaMatch(c, primary_replid, psync_offset) : 0;
+    int mm_switch_db = -1;
     if (!mm_kept && strcasecmp(primary_replid, server.replid) &&
-        (strcasecmp(primary_replid, server.replid2) || psync_offset > server.second_replid_offset)) {
+        (strcasecmp(primary_replid, server.replid2) || psync_offset > server.second_replid_offset) &&
+        !replicationMMSwitchFind(c, &psync_offset, &mm_switch_db)) {
         /* Replid "?" is used by replicas that want to force a full resync. */
         if (primary_replid[0] != '?') {
             if (strcasecmp(primary_replid, server.replid) && strcasecmp(primary_replid, server.replid2)) {
@@ -19687,8 +19790,10 @@ int primaryTryPartialResynchronization(client *c, long long psync_offset) {
     }
 
     /* We still have the data our replica is asking for? */
-    if (!server.repl_backlog || psync_offset < server.repl_backlog->offset ||
-        psync_offset > (server.repl_backlog->offset + server.repl_backlog->histlen)) {
+    if (mm_switch_db < 0 &&
+        (!server.repl_backlog || psync_offset < server.repl_backlog->offset ||
+         psync_offset > (server.repl_backlog->offset + server.repl_backlog->histlen)) &&
+        !replicationMMSwitchFind(c, &psync_offset, &mm_switch_db)) {
         if (!server.repl_backlog) {
             serverLog(LL_NOTICE,
                       "Unable to partial resync with replica %s for lack of backlog (Replica request was: %s:%lld).",
@@ -19743,7 +19848,9 @@ int primaryTryPartialResynchronization(client *c, long long psync_offset) {
     /* We can't use the connection buffers since they are used to accumulate
      * new commands at this stage. But we are sure the socket send buffer is
      * empty so this write will never fail actually. */
-    if (c->repl_data->replica_capa & REPLICA_CAPA_PSYNC2) {
+    if (mm_switch_db >= 0) {
+        buflen = snprintf(buf, sizeof(buf), "+MMSWITCH %s %lld %d\r\n", server.replid, psync_offset, mm_switch_db);
+    } else if (c->repl_data->replica_capa & REPLICA_CAPA_PSYNC2) {
         buflen = snprintf(buf, sizeof(buf), "+CONTINUE %s\r\n", server.replid);
     } else {
         buflen = snprintf(buf, sizeof(buf), "+CONTINUE\r\n");
@@ -19760,6 +19867,11 @@ int primaryTryPartialResynchronization(client *c, long long psync_offset) {
                   "multi-master merge changed the ID of this node. It continues with the ID %s.",
                   replicationGetReplicaName(c), mm_kept == 2 ? " after its clean restart" : "", primary_replid,
                   server.replid);
+    }
+    if (mm_switch_db >= 0) {
+        server.mm_switch_psyncs++;
+        serverLog(LL_NOTICE, "Multi-master: partial resynchronization of replica %s after its primary switch: it has the frames of each origin that are in the data of this node before offset %lld, so it continues the stream %s from there without a full sync.",
+                  replicationGetReplicaName(c), psync_offset, server.replid);
     }
     replicationMMReplicaFollows(c);
 
@@ -22904,6 +23016,13 @@ void rreplayCommand(client *c) {
         return;
     }
 
+    if (from_primary_link && server.active_replica && server.multi_master && mmSwitchFrameIsCopy(c, origin_uuid)) {
+        server.mm_switch_dropped++;
+        c->flag.skip_stream_proxy = 1;
+        mmOpsAckNeedPending();
+        return;
+    }
+
     if (server.active_replica && server.multi_master && rreplaySeenCheckAdd(origin_uuid, replay_id) && !moved) {
         server.rreplay_range_dropped++;
         if (from_primary_link) c->flag.skip_stream_proxy = 1;
@@ -23797,6 +23916,7 @@ static void replicationMMBeforeMerge(void) {
         replicationDiscardCachedPrimary();
     }
     mmMergeServeRelease();
+    replicationMMSwitchReset();
     mm_merge_phase = MM_MERGE_PHASE_PREP;
     mvccMergeDiscardPending();
     mmFuncMergeDiscard();
@@ -23950,6 +24070,356 @@ static int replicationMMKeptReplicaMatch(client *c, const char *replid, long lon
         return 2;
     }
     return 0;
+}
+
+/* A position in the backlog where a replica that makes this node its new primary can start the stream without a full
+ * sync (replicationMMSwitchFind()): off is the offset of the next byte at that time, db the DB of the stream there, and
+ * for each origin the highest clock of a frame of the origin in the data of this node before off (own frames:
+ * mm_frame_clock; forgotten origins: mmForgotten). Each frame that this node processes after off is in the backlog after
+ * off (spec 007 D8 rule 3), so a replica that has all frames of each origin up to that clock (its cover) gets all the
+ * other frames of the data of this node from the backlog. */
+typedef struct mmSwitchPoint {
+    long long off;
+    int db;
+    int count;
+    char (*origin)[CONFIG_RUN_ID_SIZE + 1];
+    uint64_t *clock;
+} mmSwitchPoint;
+
+#define MM_SWITCH_POINTS_MAX 256
+#define MM_SWITCH_POINT_MS 100
+static mmSwitchPoint mm_switch_points[MM_SWITCH_POINTS_MAX];
+static int mm_switch_npoints = 0;
+static long long mm_switch_last_ms = 0;
+
+static void mmSwitchPointFree(mmSwitchPoint *pt) {
+    zfree(pt->origin);
+    zfree(pt->clock);
+    memset(pt, 0, sizeof(*pt));
+}
+
+/* Forget the positions: the data of this node changed without the stream (a merge), or the stream does not have the
+ * frames (no-forward, a new or freed backlog). */
+void replicationMMSwitchReset(void) {
+    for (int i = 0; i < mm_switch_npoints; i++) mmSwitchPointFree(&mm_switch_points[i]);
+    mm_switch_npoints = 0;
+}
+
+int replicationMMSwitchPoints(void) {
+    return mm_switch_npoints;
+}
+
+static void mmSwitchPointAdd(mmSwitchPoint *pt, int *cap, const char *origin, uint64_t clock) {
+    if (clock == 0) return;
+    for (int i = 0; i < pt->count; i++) {
+        if (strcasecmp(pt->origin[i], origin)) continue;
+        if (clock > pt->clock[i]) pt->clock[i] = clock;
+        return;
+    }
+    if (pt->count == *cap) {
+        *cap = *cap ? *cap * 2 : 8;
+        pt->origin = zrealloc(pt->origin, sizeof(*pt->origin) * (*cap));
+        pt->clock = zrealloc(pt->clock, sizeof(*pt->clock) * (*cap));
+    }
+    snprintf(pt->origin[pt->count], CONFIG_RUN_ID_SIZE + 1, "%s", origin);
+    pt->clock[pt->count++] = clock;
+}
+
+/* Fill pt with the clocks of the data of this node now. An origin of mm-applied that has no progress entry and is not
+ * forgotten (an RDB of an older version) becomes forgotten with the current clock: each of its frames is older.
+ * A forgotten entry goes when it is aged, or when the progress entry of its origin has the same or higher clocks. */
+static void mmSwitchPointFill(mmSwitchPoint *pt) {
+    int cap = 0;
+    zfree(pt->origin);
+    zfree(pt->clock);
+    pt->origin = NULL;
+    pt->clock = NULL;
+    pt->count = 0;
+    mmSwitchPointAdd(pt, &cap, server.mm_origin_id, server.mm_frame_clock);
+    dictIterator *di = dictGetIterator(server.mm_origin_progress);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        sds origin = dictGetKey(de);
+        if (strcasecmp(origin, server.mm_origin_id)) mmSwitchPointAdd(pt, &cap, origin, ((mmOriginProgress *)dictGetVal(de))->max_clock);
+    }
+    dictReleaseIterator(di);
+    if (server.mm_applied) {
+        di = dictGetIterator(server.mm_applied);
+        while ((de = dictNext(di)) != NULL) {
+            sds origin = dictGetKey(de);
+            if (sdslen(origin) != CONFIG_RUN_ID_SIZE || !strcasecmp(origin, server.mm_origin_id) ||
+                dictFind(server.mm_origin_progress, origin) != NULL || mmForgottenGet(origin, 0) != NULL)
+                continue;
+            mmForgottenNote(origin, 0, server.mvcc_clock);
+        }
+        dictReleaseIterator(di);
+    }
+    if (mm_forgotten) {
+        di = dictGetSafeIterator(mm_forgotten);
+        while ((de = dictNext(di)) != NULL) {
+            mmForgotten *f = dictGetVal(de);
+            dictEntry *pe = dictFind(server.mm_origin_progress, dictGetKey(de));
+            mmOriginProgress *p = pe ? dictGetVal(pe) : NULL;
+            if (mmForgottenAged(f) || (p && p->max_clock >= f->max_clock && p->cover >= f->cover)) {
+                dictDelete(mm_forgotten, dictGetKey(de));
+                continue;
+            }
+            mmSwitchPointAdd(pt, &cap, dictGetKey(de), f->max_clock);
+        }
+        dictReleaseIterator(di);
+    }
+}
+
+/* Return NULL if this node can give a replica its stream without a full sync after a primary switch now, else the
+ * reason. */
+static const char *mmSwitchBlocked(void) {
+    if (!server.active_replica || !server.multi_master || server.cluster_enabled) return "multi-master is off or in cluster mode";
+    if (server.repl_backlog == NULL) return "no backlog";
+    if (server.multi_master_no_forward) return "multi-master-no-forward is on: the stream does not have the frames of the peers";
+    if (server.mm_restart_repair) return "this node is in its restart repair";
+    if (server.loading || server.mm_merging > 0 || mm_merge != NULL) return "this node merges";
+    return NULL;
+}
+
+/* serverCron(): note a position of the stream each MM_SWITCH_POINT_MS when the stream moved; at the same offset, update
+ * the clocks of the last position. Positions before the backlog go. When the list is full, every second older position
+ * goes, so the positions span the whole backlog. */
+void replicationMMSwitchCron(void) {
+    if (mmSwitchBlocked() != NULL) {
+        if (mm_switch_npoints && !server.loading && server.mm_merging == 0 && mm_merge == NULL) replicationMMSwitchReset();
+        return;
+    }
+    long long now = mstime();
+    if (now - mm_switch_last_ms < MM_SWITCH_POINT_MS) return;
+    mm_switch_last_ms = now;
+    int drop = 0;
+    while (drop < mm_switch_npoints && mm_switch_points[drop].off < server.repl_backlog->offset) mmSwitchPointFree(&mm_switch_points[drop++]);
+    if (drop) {
+        memmove(mm_switch_points, mm_switch_points + drop, sizeof(mmSwitchPoint) * (mm_switch_npoints - drop));
+        mm_switch_npoints -= drop;
+        memset(mm_switch_points + mm_switch_npoints, 0, sizeof(mmSwitchPoint) * drop);
+    }
+    long long off = server.primary_repl_offset + 1;
+    if (mm_switch_npoints && mm_switch_points[mm_switch_npoints - 1].off > off) replicationMMSwitchReset();
+    mmSwitchPoint *pt;
+    if (mm_switch_npoints && mm_switch_points[mm_switch_npoints - 1].off == off) {
+        pt = &mm_switch_points[mm_switch_npoints - 1];
+    } else {
+        if (mm_switch_npoints == MM_SWITCH_POINTS_MAX) {
+            int kept = 1;
+            for (int i = 1; i < mm_switch_npoints; i++) {
+                if (i % 2 == 1 && i != mm_switch_npoints - 1) {
+                    mmSwitchPointFree(&mm_switch_points[i]);
+                    continue;
+                }
+                mm_switch_points[kept++] = mm_switch_points[i];
+            }
+            memset(mm_switch_points + kept, 0, sizeof(mmSwitchPoint) * (mm_switch_npoints - kept));
+            mm_switch_npoints = kept;
+        }
+        pt = &mm_switch_points[mm_switch_npoints++];
+        pt->off = off;
+    }
+    pt->db = server.replicas_eldb >= 0 ? server.replicas_eldb : 0;
+    mmSwitchPointFill(pt);
+}
+
+/* The data has keys of a peer RDB that did not come in the stream with their frames: a merge that failed after some keys
+ * loaded (the partly merged data stays, spec 005), a merge session, or a merge of an RDB without mm-cover (an older
+ * version). Note each origin of the RDB as forgotten with the highest clock of its frames there: the mm-cover entries
+ * and mm-forgotten of the RDB, the clock of the RDB for the origin of the RDB, and without mm-cover also for each origin
+ * of mm-applied. Then a primary switch to this node needs a replica that has these frames. */
+void replicationMMSwitchMergedRdb(const rdbSaveInfo *rsi) {
+    replicationMMSwitchReset();
+    if (rsi == NULL || !server.active_replica || !server.multi_master || server.cluster_enabled) return;
+    mmForgottenLoad(rsi, 0, 0);
+    if (rsi->mm_origin_id[0] != '\0') mmForgottenNote(rsi->mm_origin_id, 0, rsi->mvcc_clock);
+    int nparts = 0;
+    sds *parts = rsi->mm_cover_aux ? sdssplitlen(rsi->mm_cover_aux, sdslen(rsi->mm_cover_aux), "|", 1, &nparts) : NULL;
+    int cover = parts && nparts == 3;
+    if (cover) {
+        int count = 0;
+        sds *entries = sdssplitlen(parts[2], sdslen(parts[2]), ",", 1, &count);
+        for (int i = 0; entries && i < count; i++) {
+            unsigned long long v[4];
+            if (!mmCoverAuxEntry(entries[i], v)) continue;
+            entries[i][CONFIG_RUN_ID_SIZE] = '\0';
+            mmForgottenNote(entries[i], 0, v[1]);
+        }
+        if (entries) sdsfreesplitres(entries, count);
+    }
+    if (parts) sdsfreesplitres(parts, nparts);
+    if (!cover && rsi->mm_applied_aux) {
+        int count = 0;
+        sds *entries = sdssplitlen(rsi->mm_applied_aux, sdslen(rsi->mm_applied_aux), ",", 1, &count);
+        for (int i = 0; entries && i < count; i++) {
+            if (sdslen(entries[i]) <= CONFIG_RUN_ID_SIZE || entries[i][CONFIG_RUN_ID_SIZE] != ':') continue;
+            entries[i][CONFIG_RUN_ID_SIZE] = '\0';
+            mmForgottenNote(entries[i], 0, rsi->mvcc_clock);
+        }
+        if (entries) sdsfreesplitres(entries, count);
+    }
+}
+
+/* The progress that this node sends with PSYNC (PSYNC <replid> <offset> MM-SWITCH <progress>), so that a new primary
+ * can continue its stream without a full sync: "<origin>:<cover>,..." for this node (all its own frames) and each origin
+ * with a cover (spec 007 D8: all frames of the origin up to that clock are in the data). NULL if:
+ * - the covers are not true now (mmCoverCanClaim(): a restart repair, a start without the data)
+ * - there is no cached primary (a sync that must be a full sync: a repair, the first sync)
+ * - the cached primary has an ID of this node: this node had no primary (REPLICAOF NO ONE, a start without the position
+ *   in the stream of its primary), so it is not a primary switch. */
+sds replicationMMSwitchProgress(void) {
+    if (!mmCoverCanClaim() || server.cached_primary == NULL || server.failover_state != NO_FAILOVER) return NULL;
+    const char *cached = server.cached_primary->repl_data->replid;
+    if (!strcasecmp(cached, server.replid) || !strcasecmp(cached, server.replid2)) return NULL;
+    sds v = sdscatprintf(sdsempty(), "%s:%llu", server.mm_origin_id, (unsigned long long)mmCoverOwn());
+    dictIterator *di = dictGetIterator(server.mm_origin_progress);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        sds origin = dictGetKey(de);
+        if (sdslen(origin) != CONFIG_RUN_ID_SIZE || !strcasecmp(origin, server.mm_origin_id)) continue;
+        uint64_t cover = ((mmOriginProgress *)dictGetVal(de))->cover;
+        mmForgotten *f = mmForgottenGet(origin, 0);
+        if (f && f->cover > cover) cover = f->cover;
+        if (cover) v = sdscatprintf(v, ",%s:%llu", origin, (unsigned long long)cover);
+    }
+    dictReleaseIterator(di);
+    if (mm_forgotten) {
+        di = dictGetIterator(mm_forgotten);
+        while ((de = dictNext(di)) != NULL) {
+            mmForgotten *f = dictGetVal(de);
+            if (f->cover && dictFind(server.mm_origin_progress, dictGetKey(de)) == NULL)
+                v = sdscatprintf(v, ",%s:%llu", (char *)dictGetKey(de), (unsigned long long)f->cover);
+        }
+        dictReleaseIterator(di);
+    }
+    return v;
+}
+
+/* Return the cover of origin in the progress of a replica (replicationMMSwitchProgress()), 0 if it has none. */
+static uint64_t mmSwitchCoverOf(sds *entries, int count, const char *origin) {
+    for (int i = 0; i < count; i++) {
+        if (sdslen(entries[i]) > CONFIG_RUN_ID_SIZE + 1 && entries[i][CONFIG_RUN_ID_SIZE] == ':' &&
+            !strncasecmp(entries[i], origin, CONFIG_RUN_ID_SIZE))
+            return strtoull(entries[i] + CONFIG_RUN_ID_SIZE + 1, NULL, 10);
+    }
+    return 0;
+}
+
+/* PSYNC of replica c that this node cannot continue (another replication ID, or an offset that the backlog does not
+ * have), with MM-SWITCH <progress>: the replica made this node its new primary. Find the last position of the stream
+ * (mmSwitchPoint) for which the replica has all frames of each origin that are in the data of this node before it.
+ * Then the replica gets the stream from there: the frames after it that it has already are copies, which it drops (the
+ * progress of each origin, the processed ranges), and it gets all the others. Set offset and db, and return 1. Else
+ * log the reason and return 0 (a full sync with merge). */
+static int replicationMMSwitchFind(client *c, long long *offset, int *db) {
+    if (c->argc < 5 || strcasecmp(objectGetVal(c->argv[3]), "mm-switch")) return 0;
+    if (!server.active_replica || !server.multi_master || server.cluster_enabled) return 0;
+    if (((char *)objectGetVal(c->argv[1]))[0] == '?') return 0;
+    const char *why = mmSwitchBlocked();
+    int count = 0;
+    sds *entries = NULL;
+    mmSwitchPoint *found = NULL;
+    const char *missing = NULL;
+    uint64_t need = 0, have = 0;
+    if (why == NULL) {
+        while (mm_switch_npoints && mm_switch_points[0].off < server.repl_backlog->offset) {
+            mmSwitchPointFree(&mm_switch_points[0]);
+            memmove(mm_switch_points, mm_switch_points + 1, sizeof(mmSwitchPoint) * (mm_switch_npoints - 1));
+            memset(&mm_switch_points[--mm_switch_npoints], 0, sizeof(mmSwitchPoint));
+        }
+        if (mm_switch_npoints == 0) why = "no position of the stream is known yet";
+    }
+    if (why == NULL) {
+        sds value = objectGetVal(c->argv[4]);
+        entries = sdssplitlen(value, sdslen(value), ",", 1, &count);
+        long long end = server.repl_backlog->offset + server.repl_backlog->histlen;
+        for (int k = 0; k < mm_switch_npoints && found == NULL; k++) {
+            mmSwitchPoint *pt = &mm_switch_points[server.debug_mm_switch_oldest ? k : mm_switch_npoints - 1 - k];
+            if (pt->off > end) continue;
+            int ok = 1;
+            for (int i = 0; i < pt->count && ok; i++) {
+                uint64_t cover = mmSwitchCoverOf(entries, count, pt->origin[i]);
+                if (cover >= pt->clock[i]) continue;
+                ok = 0;
+                missing = pt->origin[i];
+                need = pt->clock[i];
+                have = cover;
+            }
+            if (ok) found = pt;
+        }
+        if (found == NULL) why = "the backlog does not have the frames of an origin that the replica does not have";
+    }
+    if (found == NULL) {
+        server.mm_switch_refused++;
+        if (missing)
+            serverLog(LL_NOTICE, "Multi-master: PSYNC of replica %s with its progress (MM-SWITCH): no partial resynchronization, %s (origin %s: the replica has its frames up to clock %llu, the backlog only after %llu). It does a full sync with merge.",
+                      replicationGetReplicaName(c), why, missing, (unsigned long long)have, (unsigned long long)need);
+        else
+            serverLog(LL_NOTICE, "Multi-master: PSYNC of replica %s with its progress (MM-SWITCH): no partial resynchronization, %s. It does a full sync with merge.",
+                      replicationGetReplicaName(c), why);
+        if (entries) sdsfreesplitres(entries, count);
+        return 0;
+    }
+    *offset = found->off;
+    *db = found->db;
+    sdsfreesplitres(entries, count);
+    return 1;
+}
+
+static uint64_t mm_switch_client = 0;
+
+/* A frame of origin in the stream of a primary that this node switched to without a full sync is a copy if its clock is
+ * not higher than the cover of the origin: the frames of the origin up to the cover are in the data (spec 007 D8). The
+ * stream starts at a position before the cover of the replica, so it has such copies, also of frames that are older
+ * than the GC floor of this node. */
+static int mmSwitchFrameIsCopy(client *c, sds origin) {
+    if (mm_switch_client == 0 || c->id != mm_switch_client || c->argc < 6) return 0;
+    long long ts = 0;
+    if (getLongLongFromObject(c->argv[4], &ts) != C_OK || ts <= 0) return 0;
+    mmOriginProgress *p = mmOriginProgressLookup(origin, 0);
+    mmForgotten *f = mmForgottenGet(origin, 0);
+    uint64_t cover = p ? p->cover : 0;
+    if (f && f->cover > cover) cover = f->cover;
+    return (uint64_t)ts <= cover;
+}
+
+/* +MMSWITCH <replid> <offset> <db>: the new primary continues its stream for this node from offset, in DB db, without a
+ * full sync (replicationMMSwitchFind()). The cached primary of the old primary becomes the position in that stream. This
+ * node keeps its own replication ID, backlog and replicas: its data changes only by the frames of the stream. The stream
+ * claims of the new primary need the snapshot of its run for the token rule (spec 007 D8 rule 4), so they count only by
+ * the cover; the offsets of the old stream (frames that wait for a key, the FACK pairs) go. */
+static int replicationMMSwitchContinue(const char *reply) {
+    char replid[CONFIG_RUN_ID_SIZE + 1];
+    long long off = 0;
+    int db = 0;
+    const char *p = reply + 10;
+    if (server.cached_primary == NULL || strlen(p) < CONFIG_RUN_ID_SIZE + 4 || p[CONFIG_RUN_ID_SIZE] != ' ') return C_ERR;
+    memcpy(replid, p, CONFIG_RUN_ID_SIZE);
+    replid[CONFIG_RUN_ID_SIZE] = '\0';
+    char *end;
+    errno = 0;
+    off = strtoll(p + CONFIG_RUN_ID_SIZE + 1, &end, 10);
+    if (errno != 0 || *end != ' ' || off <= 0) return C_ERR;
+    db = (int)strtol(end + 1, &end, 10);
+    if (db < 0 || db >= server.dbnum) return C_ERR;
+    client *cp = server.cached_primary;
+    memcpy(cp->repl_data->replid, replid, sizeof(replid));
+    cp->repl_data->reploff = off - 1;
+    cp->repl_data->read_reploff = off - 1;
+    selectDb(cp, db);
+    mm_cover.primary_token[0] = '\0';
+    dictIterator *di = dictGetIterator(server.mm_origin_progress);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) ((mmOriginProgress *)dictGetVal(de))->primary_run_from = 0;
+    dictReleaseIterator(di);
+    if (mm_stream_held) listEmpty(mm_stream_held);
+    mm_fack_client = 0;
+    mm_switch_client = cp->id;
+    server.mm_switch_continues++;
+    serverLog(LL_NOTICE, "Multi-master: the new primary continues its replication stream %s from offset %lld for this node without a full sync (primary switch).",
+              replid, off);
+    return C_OK;
 }
 
 /* Multi-master: after a full sync with merge. The replicas of this node do not have the changes of the merge,
@@ -24588,6 +25058,7 @@ int replicaLoadPrimaryRDBFromSocket(connection *conn, char *buf, char *eofmark, 
             } else if (mm_merge) {
                 serverLog(LL_NOTICE, "PRIMARY <-> REPLICA sync: keeping the partly merged data (multi-master)");
                 replicationMMMergeFailed();
+                replicationMMSwitchMergedRdb(rsi);
             } else {
                 /* Remove the half-loaded data in case the load failed for other reasons. */
                 serverLog(LL_NOTICE, "PRIMARY <-> REPLICA sync: Discarding the half-loaded data");
@@ -24646,6 +25117,7 @@ static int replicaMergePrimaryRDBFromDisk(rdbSaveInfo *rsi) {
         serverLog(LL_WARNING, "Failed trying to merge the PRIMARY synchronization DB from disk, check server logs. "
                               "Keeping the partly merged data.");
         replicationMMMergeFailed();
+        replicationMMSwitchMergedRdb(rsi);
         rdbFreeSaveInfo(rsi);
         return C_ERR;
     }
@@ -25739,6 +26211,7 @@ int replicaSendPsyncCommand(connection *conn) {
     char *psync_replid;
     char psync_offset[32];
     sds reply;
+    sds mm_switch = NULL;
 
     /* Initially set primary_initial_offset to -1 to mark the current
      * primary replid and offset as not valid. Later if we'll be able to do
@@ -25759,6 +26232,7 @@ int replicaSendPsyncCommand(connection *conn) {
         psync_replid = server.cached_primary->repl_data->replid;
         snprintf(psync_offset, sizeof(psync_offset), "%lld", server.cached_primary->repl_data->reploff + 1);
         serverLog(LL_NOTICE, "Trying a partial resynchronization (request %s:%s).", psync_replid, psync_offset);
+        mm_switch = replicationMMSwitchProgress();
     } else {
         serverLog(LL_NOTICE, "Partial resynchronization not possible (no cached primary)");
         psync_replid = "?";
@@ -25770,9 +26244,12 @@ int replicaSendPsyncCommand(connection *conn) {
      * to become a primary */
     if (server.failover_state == FAILOVER_IN_PROGRESS) {
         reply = sendCommand(conn, "PSYNC", psync_replid, psync_offset, "FAILOVER", NULL);
+    } else if (mm_switch) {
+        reply = sendCommand(conn, "PSYNC", psync_replid, psync_offset, "MM-SWITCH", mm_switch, NULL);
     } else {
         reply = sendCommand(conn, "PSYNC", psync_replid, psync_offset, NULL);
     }
+    sdsfree(mm_switch);
 
     if (reply != NULL) {
         serverLog(LL_WARNING, "Unable to send PSYNC to primary: %s", reply);
@@ -25851,6 +26328,18 @@ int replicaProcessPsyncReply(connection *conn) {
         }
         sdsfree(reply);
         return PSYNC_FULLRESYNC;
+    }
+
+    if (!strncmp(reply, "+MMSWITCH ", 10)) {
+        if (replicationMMSwitchContinue(reply) != C_OK) {
+            serverLog(LL_WARNING, "Primary replied with a +MMSWITCH that is not valid, will try later: %s", reply);
+            sdsfree(reply);
+            return PSYNC_TRY_LATER;
+        }
+        sdsfree(reply);
+        replicationResurrectCachedPrimary(conn);
+        if (server.repl_backlog == NULL) createReplicationBacklog();
+        return PSYNC_CONTINUE;
     }
 
     if (!strncmp(reply, "+CONTINUE", 9)) {
@@ -27289,7 +27778,7 @@ static void mmOriginForgetCommand(client *c) {
     mmLinkRecordStore(origin, r);
     mmLinkStateEvaluate();
     if (p) {
-        mmCoverForget(p);
+        mmCoverForget(origin, p);
         dictDelete(server.mm_origin_progress, origin);
     }
     serverLog(LL_NOTICE, "MM link state: origin %s is forgotten (MULTIMASTER FORGET): its progress is removed, and the retired record goes to all nodes.", origin);

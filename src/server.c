@@ -1715,6 +1715,7 @@ long long serverCron(struct aeEventLoop *eventLoop, long long id, void *clientDa
     /* Handle background operations on databases. */
     databasesCron();
     replicationMVCCGcCron();
+    replicationMMSwitchCron();
     if (server.mm_content_tracking) mmEpochCron();
 
     /* Start a scheduled AOF rewrite if this was requested by the user while
@@ -7122,6 +7123,12 @@ static sds genMultiMasterInfoString(sds info) {
             "mm_kept_replica_psyncs:%llu\r\n", server.mm_kept_replica_psyncs,
             "mm_kept_replica_restart_psyncs:%llu\r\n", server.mm_kept_replica_restart_psyncs,
             "mm_kept_replicas:%d\r\n", replicationMMKeptReplicasCount(),
+            "mm_switch_psyncs:%llu\r\n", server.mm_switch_psyncs,
+            "mm_switch_refused:%llu\r\n", server.mm_switch_refused,
+            "mm_switch_continues:%llu\r\n", server.mm_switch_continues,
+            "mm_switch_dropped:%llu\r\n", server.mm_switch_dropped,
+            "mm_switch_points:%d\r\n", replicationMMSwitchPoints(),
+            "mm_forgotten_origins:%lu\r\n", replicationMMForgottenCount(),
             "mm_primary_restart_notices:%llu\r\n", server.mm_primary_restart_notices,
             "mm_primary_restart_waits:%llu\r\n", server.mm_primary_restart_waits,
             "mm_primary_restart_timeouts:%llu\r\n", server.mm_primary_restart_timeouts,

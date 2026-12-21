@@ -1590,6 +1590,8 @@ void rdbFreeSaveInfo(rdbSaveInfo *rsi) {
     rsi->mm_seen_aux = NULL;
     sdsfree(rsi->mm_cover_aux);
     rsi->mm_cover_aux = NULL;
+    sdsfree(rsi->mm_forgotten_aux);
+    rsi->mm_forgotten_aux = NULL;
     if (rsi->mvcc_elems_aux) {
         listSetFreeMethod(rsi->mvcc_elems_aux, sdsfreeVoid);
         listRelease(rsi->mvcc_elems_aux);
@@ -1774,6 +1776,12 @@ static int rdbSaveMMNodeAuxFields(rio *rdb, int rdbflags) {
         int cover_ret = rdbSaveAuxField(rdb, "mm-cover", 8, cover, sdslen(cover));
         sdsfree(cover);
         if (cover_ret == -1) return -1;
+        sds forgotten = replicationMMForgottenAux();
+        if (forgotten) {
+            int ret = rdbSaveAuxField(rdb, "mm-forgotten", 12, forgotten, sdslen(forgotten));
+            sdsfree(forgotten);
+            if (ret == -1) return -1;
+        }
         if (server.mm_own_replid && rdbSaveAuxFieldStrStr(rdb, "mm-own-replid", server.replid) == -1) return -1;
         sds synced = replicationMMClusterSyncedAux();
         if (synced) {
@@ -4259,6 +4267,11 @@ static int rdbLoadAuxFieldInfo(rdbSaveInfo *rsi, robj *auxkey, robj *auxval) {
         if (rsi) {
             sdsfree(rsi->mm_cover_aux);
             rsi->mm_cover_aux = sdsdup(objectGetVal(auxval));
+        }
+    } else if (!strcasecmp(objectGetVal(auxkey), "mm-forgotten")) {
+        if (rsi) {
+            sdsfree(rsi->mm_forgotten_aux);
+            rsi->mm_forgotten_aux = sdsdup(objectGetVal(auxval));
         }
     } else if (!strcasecmp(objectGetVal(auxkey), "mm-replay-seq")) {
         if (rsi) rsi->rreplay_seq = strtoull(objectGetVal(auxval), NULL, 10);

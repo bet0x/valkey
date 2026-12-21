@@ -558,6 +558,8 @@ void debugCommand(client *c) {
             "    When set to 1, slot migrations will be prevented from performing the slot-level failover on the target node.",
             "MM-GC-PAUSE <0|1>",
             "    Multi-master: when set to 1, the old MVCC state (tombstones) is not removed. The progress clocks still move.",
+            "MM-SWITCH-OLDEST <0|1>",
+            "    Multi-master: when set to 1, a replica that switches its primary to this node without a full sync gets the stream from the oldest possible position.",
             "MM-OPS-GC <clock> [STEP]",
             "    Multi-master: remove the entries of the logs of partial writes that are older than the clock, as the GC does.",
             "    STEP: do one step of the GC with no time left: it removes one chunk of entries. Reply 1 at the end of a full scan that removed entries.",
@@ -722,6 +724,9 @@ void debugCommand(client *c) {
         addReply(c, shared.ok);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "mm-gc-pause") && c->argc == 3) {
         server.debug_mm_gc_pause = (atoi(objectGetVal(c->argv[2])) != 0);
+        addReply(c, shared.ok);
+    } else if (!strcasecmp(objectGetVal(c->argv[1]), "mm-switch-oldest") && c->argc == 3) {
+        server.debug_mm_switch_oldest = (atoi(objectGetVal(c->argv[2])) != 0);
         addReply(c, shared.ok);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "mm-ops-gc") && (c->argc == 3 || c->argc == 4)) {
         long long cutoff;

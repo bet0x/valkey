@@ -939,7 +939,22 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
     other, a mesh). After a drop of a link that was up, a node with more than one upstream connects to the same primary
     again: that primary has the replication ID and the backlog of the stream, so a `PSYNC` continues it. Only an error
     of that connection (the primary is down, a handshake error or timeout) or a timeout of the link (a stalled primary,
-    `repl-timeout`) makes the next upstream the primary (a full sync with merge, each node has its own replication ID).
+    `repl-timeout`) makes the next upstream the primary (a primary switch, see below; each node has its own
+    replication ID).
+    Primary switch: the node sends its progress with the `PSYNC` (`PSYNC <ID> <offset> MM-SWITCH <origin>:<cover>,...`:
+    for each origin, the clock up to which it has all frames of the origin). The new primary notes positions of its
+    stream each 100 ms; if its backlog has a position before which the node has each frame of the data of the new
+    primary, it continues its stream for the node from there (`+MMSWITCH`, log line "partial resynchronization of
+    replica ... after its primary switch"): no RDB and no merge. The node drops the frames that it has already
+    (`mm_switch_dropped`, and the progress and range counters). Else (the backlog does not go back far enough, the new
+    primary merges or runs its restart repair, `multi-master-no-forward yes`, a repair sync, a restart repair of the
+    node, a node that had no primary (`REPLICAOF NO ONE`, then `REPLICAOF`), cluster mode, an older version on one side) the new primary does a full sync with merge, as before (log line
+    "PSYNC of replica ... with its progress (MM-SWITCH): no partial resynchronization" with the reason). Set
+    `repl-backlog-size` for the writes of the longest expected outage. `INFO multimaster`: `mm_switch_psyncs` (such
+    `PSYNC`s that the node accepted as primary), `mm_switch_refused` (such `PSYNC`s that needed a full sync with merge;
+    the first sync of a node counts too), `mm_switch_continues` (switches of this node without a full sync),
+    `mm_switch_points` (positions now), `mm_forgotten_origins` (origins without progress whose frames are in the data;
+    kept in the RDB, AUX `mm-forgotten`).
     A full sync with merge that changes the data gives the node a new replication ID and closes its replicas, but not
     its own primary when that primary is also its replica: that replica follows the old ID. After a drop of its link it
     continues with a `PSYNC` with the old ID (only the same origin and the same process of it, or its next process
@@ -981,9 +996,9 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
     not make the next upstream the primary, and the node tries the primary again each second. A `-LOADING` reply (the
     primary loads its data) starts the time again. When the primary is back, its replicas continue with a `PSYNC`
     (no full sync, no merge). When the time ends without the primary, the next upstream becomes the primary, as before
-    (a full sync with merge). A primary that stops without a notice (crash, `kill -9`, network error) is replaced at
+    (a primary switch, note 29). A primary that stops without a notice (crash, `kill -9`, network error) is replaced at
     once: after such a restart the node repairs from its peers with a new replication ID, so a `PSYNC` to it is not
-    possible and a wait only delays the full sync. The restarted node itself continues the stream of its own primary
+    possible and a wait only delays the switch. The restarted node itself continues the stream of its own primary
     with a `PSYNC` (note 29). While the replica waits, its client writes and the writes of the other nodes go on (the
     links to the stopped node are down and hold nothing). While a `SHUTDOWN` waits for the replicas
     (`shutdown-timeout`), the node pauses the writes and the frames of its links; it sends load notices to its direct

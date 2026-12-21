@@ -639,3 +639,206 @@ start_server [list overrides {save {} active-replica yes multi-master yes replic
 }
 }
 }
+
+# A mesh of 3 nodes for the primary switch: the primary of A is B, the primary of B and C is A. When A stops, B switches
+# to C and C switches to B (the next upstream of each).
+proc mm_sw_mesh {A B C h ap bp cp} {
+    $A replicaof add $h $bp
+    $A replicaof add $h $cp
+    $B replicaof add $h $ap
+    $B replicaof add $h $cp
+    $C replicaof add $h $ap
+    $C replicaof add $h $bp
+    mm_rs_ready [list $A $B $C] sw:ready
+    assert_equal [list $bp $ap $ap] [list [status $A master_port] [status $B master_port] [status $C master_port]]
+}
+
+# Wait until a new write of each node is on all nodes.
+proc mm_sw_settled {nodes} {
+    set key sw:mark:[incr ::mm_sw_marks]
+    foreach n $nodes { $n incr $key }
+    wait_for_condition 200 50 {
+        [llength [lsearch -all -inline -not -exact [lmap n $nodes {expr {[$n get $key] == [llength $nodes]}}] 1]] == 0
+    } else {
+        fail "the writes of the nodes did not apply on all nodes"
+    }
+}
+set ::mm_sw_marks 0
+
+# The frames that n dropped as copies of frames that it processed.
+proc mm_sw_dropped {n} {
+    set info [$n info all]
+    expr {[getInfoProperty $info rreplay_progress_dropped] + [getInfoProperty $info rreplay_range_dropped] + [getInfoProperty $info mm_switch_dropped]}
+}
+
+# Kill A and wait until B and C use each other as primary, with writes on B and C during the switch. Return the
+# number of write rounds.
+proc mm_sw_kill_and_write {apid B C bp cp prefix} {
+    exec kill -9 $apid
+    set rounds 0
+    while {$rounds < 20000} {
+        $B incr $prefix:b
+        $C incr $prefix:c
+        $B set $prefix:b:$rounds $rounds
+        $C hset $prefix:h:$rounds f $rounds
+        incr rounds
+        if {$rounds >= 200 && [status $C master_port] == $bp && [status $C master_link_status] eq {up} &&
+            [status $B master_port] == $cp && [status $B master_link_status] eq {up}} break
+    }
+    assert_equal $bp [status $C master_port]
+    assert_equal $cp [status $B master_port]
+    return $rounds
+}
+
+set mm_sw_conf {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}
+start_server [list tags {"repl external:skip"} overrides $mm_sw_conf] {
+start_server [list overrides $mm_sw_conf] {
+start_server [list overrides $mm_sw_conf] {
+    set A [srv -2 client]
+    set B [srv -1 client]
+    set C [srv 0 client]
+    set ap [srv -2 port]
+    set bp [srv -1 port]
+    set cp [srv 0 port]
+    set h [srv 0 host]
+    mm_sw_mesh $A $B $C $h $ap $bp $cp
+
+    test {MM switch: after its primary is killed a node continues the stream of its new primary without a full sync, while all nodes write} {
+        for {set i 0} {$i < 300} {incr i} {
+            $A incr sw:a
+            $B incr sw:b
+            $C incr sw:c
+            $A set sw:a:$i $i
+            $B hset sw:h:$i f $i
+        }
+        mm_sw_settled [list $A $B $C]
+        set full [list [status $B sync_full] [status $C sync_full]]
+        set psyncs [list [mm_rs_info $B mm_switch_psyncs] [mm_rs_info $C mm_switch_psyncs]]
+        set conts [list [mm_rs_info $B mm_switch_continues] [mm_rs_info $C mm_switch_continues]]
+        set rounds [mm_sw_kill_and_write [srv -2 pid] $B $C $bp $cp up]
+        for {set i 0} {$i < 100} {incr i} {
+            $B incr after:b
+            $C incr after:c
+        }
+        mm_sw_settled [list $B $C]
+        assert_equal $full [list [status $B sync_full] [status $C sync_full]]
+        assert_equal [list [expr {[lindex $psyncs 0] + 1}] [expr {[lindex $psyncs 1] + 1}]] [list [mm_rs_info $B mm_switch_psyncs] [mm_rs_info $C mm_switch_psyncs]]
+        assert_equal [list [expr {[lindex $conts 0] + 1}] [expr {[lindex $conts 1] + 1}]] [list [mm_rs_info $B mm_switch_continues] [mm_rs_info $C mm_switch_continues]]
+        foreach n [list $B $C] {
+            assert_equal [list 300 300 300 $rounds $rounds 100 100] [list [$n get sw:a] [$n get sw:b] [$n get sw:c] [$n get up:b] [$n get up:c] [$n get after:b] [$n get after:c]]
+            assert_equal [list 299 299 [expr {$rounds - 1}] [expr {$rounds - 1}]] [list [$n get sw:a:299] [$n hget sw:h:299 f] [$n get up:b:[expr {$rounds - 1}]] [$n hget up:h:[expr {$rounds - 1}] f]]
+        }
+        wait_for_digest_match [list $B $C]
+    }
+}
+}
+}
+
+# The backlog of the new primary does not have all frames that the node needs: A writes 40 MB while C is stopped, and A
+# is killed before C continues, so C never gets the last writes of A from A, and B has them only before its backlog.
+start_server [list tags {"repl external:skip"} overrides [concat $mm_sw_conf {multi-master-flow-control no}]] {
+start_server [list overrides [concat $mm_sw_conf {multi-master-flow-control no repl-backlog-size 1mb}]] {
+start_server [list overrides [concat $mm_sw_conf {multi-master-flow-control no}]] {
+    set A [srv -2 client]
+    set B [srv -1 client]
+    set C [srv 0 client]
+    set ap [srv -2 port]
+    set bp [srv -1 port]
+    set cp [srv 0 port]
+    set h [srv 0 host]
+    mm_sw_mesh $A $B $C $h $ap $bp $cp
+
+    test {MM switch: a node does a full sync with merge from its new primary when the backlog of the new primary does not have the frames that it needs} {
+        $A set big:pre 1
+        mm_sw_settled [list $A $B $C]
+        set full [status $B sync_full]
+        set refused [mm_rs_info $B mm_switch_refused]
+        set psyncs [mm_rs_info $B mm_switch_psyncs]
+        exec kill -STOP [srv 0 pid]
+        set val [string repeat x 102400]
+        for {set i 0} {$i < 400} {incr i} { $A set big:$i $val }
+        wait_for_condition 200 50 {
+            [$B strlen big:399] == 102400
+        } else {
+            exec kill -CONT [srv 0 pid]
+            fail "B did not get the writes of A"
+        }
+        exec kill -9 [srv -2 pid]
+        exec kill -CONT [srv 0 pid]
+        wait_for_condition 200 100 {
+            [status $C master_port] == $bp && [status $C master_link_status] eq {up}
+        } else {
+            fail "C did not switch to B"
+        }
+        assert_equal [expr {$full + 1}] [status $B sync_full]
+        assert_equal [expr {$refused + 1}] [mm_rs_info $B mm_switch_refused]
+        assert_equal $psyncs [mm_rs_info $B mm_switch_psyncs]
+        $B set big:post:b 1
+        $C set big:post:c 1
+        wait_for_condition 100 100 {
+            [$B get big:post:c] eq {1} && [$C get big:post:b] eq {1}
+        } else {
+            fail "B and C did not converge"
+        }
+        foreach n [list $B $C] { assert_equal [list 1 102400 102400] [list [$n get big:pre] [$n strlen big:0] [$n strlen big:399]] }
+        wait_for_digest_match [list $B $C]
+    }
+}
+}
+}
+
+# The stream from the switch position has frames that are older than the GC floor of the node (its logs of partial
+# writes folded them): the node has them all, so it drops them, and no counter gets a write twice.
+start_server [list tags {"repl external:skip"} overrides $mm_sw_conf] {
+start_server [list overrides $mm_sw_conf] {
+start_server [list overrides $mm_sw_conf] {
+    set A [srv -2 client]
+    set B [srv -1 client]
+    set C [srv 0 client]
+    set ap [srv -2 port]
+    set bp [srv -1 port]
+    set cp [srv 0 port]
+    set h [srv 0 host]
+    mm_sw_mesh $A $B $C $h $ap $bp $cp
+
+    test {MM switch: the stream from the switch position brings frames older than the GC floor of the node, and the node drops them} {
+        set off0 [status $B master_repl_offset]
+        for {set i 0} {$i < 300} {incr i} {
+            $A incrby gc:a 2
+            $B incrby gc:b 3
+            $C incrby gc:c 5
+            $A append gc:s a
+            $B append gc:s b
+        }
+        mm_sw_settled [list $A $B $C]
+        set clock [mm_rs_info $C mvcc_clock]
+        wait_for_condition 200 100 {
+            [mm_rs_info $C mvcc_gc_progress_clock] > $clock
+        } else {
+            fail "the GC by progress of C did not pass the writes"
+        }
+        $C debug mm-ops-gc [mm_rs_info $C mvcc_gc_progress_clock]
+        assert_morethan [mm_rs_info $C mm_ops_gc_floor] $clock
+        $B debug mm-switch-oldest 1
+        set full [list [status $B sync_full] [status $C sync_full]]
+        set psyncs [mm_rs_info $B mm_switch_psyncs]
+        set dropped [mm_sw_dropped $C]
+        set lines [count_log_message 0 "without a full sync (primary switch)"]
+        set rounds [mm_sw_kill_and_write [srv -2 pid] $B $C $bp $cp up]
+        mm_sw_settled [list $B $C]
+        $B debug mm-switch-oldest 0
+        assert_equal $full [list [status $B sync_full] [status $C sync_full]]
+        assert_equal [expr {$psyncs + 1}] [mm_rs_info $B mm_switch_psyncs]
+        assert_equal [expr {$lines + 1}] [count_log_message 0 "without a full sync (primary switch)"]
+        set line [lindex [split [exec grep "without a full sync (primary switch)" [srv 0 stdout]] "\n"] end]
+        regexp {from offset ([0-9]+)} $line -> from
+        assert_lessthan_equal $from [expr {$off0 + 1}]
+        assert_morethan [mm_sw_dropped $C] [expr {$dropped + 1000}]
+        foreach n [list $B $C] {
+            assert_equal [list 600 900 1500 600 $rounds $rounds] [list [$n get gc:a] [$n get gc:b] [$n get gc:c] [$n strlen gc:s] [$n get up:b] [$n get up:c]]
+        }
+        wait_for_digest_match [list $B $C]
+    }
+}
+}
+}

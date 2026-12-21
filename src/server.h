@@ -2008,6 +2008,7 @@ typedef struct rdbSaveInfo {
     sds mm_applied_aux;                            /* mm-applied AUX value: "<origin>:<replay-id>,...". */
     sds mm_seen_aux;                               /* mm-seen AUX value: "<origin>:<first>-<last>,...", the processed replay ids. */
     sds mm_cover_aux;                              /* mm-cover AUX value: "<token>|<primary-token>|<origin>:<cover>:<max-clock>,...". */
+    sds mm_forgotten_aux;                          /* mm-forgotten AUX value: "<origin>:<cover>:<max-clock>,...". */
 } rdbSaveInfo;
 
 #define MVCC_CLOCK_AHEAD_WARN_US 1000000
@@ -2731,6 +2732,10 @@ struct valkeyServer {
                                                                     ID of this node (the primary of this node, not disconnected by the merge). */
     unsigned long long mm_kept_replica_restart_psyncs;           /* Of mm_kept_replica_psyncs: PSYNCs of a new process of a kept replica after its
                                                                     clean restart (REPLCONF mm-restart and mm-restart-token). */
+    unsigned long long mm_switch_psyncs;                         /* PSYNCs of a replica after its primary switch, continued without a full sync (+MMSWITCH). */
+    unsigned long long mm_switch_refused;                        /* PSYNCs with MM-SWITCH that needed a full sync with merge. */
+    unsigned long long mm_switch_continues;                      /* Primary switches of this node continued without a full sync. */
+    unsigned long long mm_switch_dropped;                        /* Frames of the stream after a primary switch that the cover showed as copies. */
     unsigned long long mm_primary_restart_notices;               /* Restart notices (+MMRESTART) received from upstreams. */
     unsigned long long mm_primary_restart_waits;                 /* Restarts of the primary for which this node kept the primary and waited. */
     unsigned long long mm_primary_restart_timeouts;              /* Waits that ended without the primary: the next upstream became the primary. */
@@ -2944,6 +2949,7 @@ struct valkeyServer {
     uint32_t debug_slot_migration_prevent_failover : 1;
     /* Multi-master debug config: when set, the old MVCC state is not removed (tombstone GC). */
     uint32_t debug_mm_gc_pause : 1;
+    uint32_t debug_mm_switch_oldest : 1; /* A primary switch without a full sync starts at the oldest position of the stream. */
     /* Multi-master debug config: when set, the slot maps of the peer clusters are not refreshed. */
     uint32_t debug_mm_map_pause : 1;
     /* Multi-master debug config: a wall clock reply of an upstream is handled as if it arrived this many us later. */
@@ -4146,6 +4152,13 @@ void changeReplicationId(void);
 void clearReplicationId2(void);
 void replicationMMKeptReplicasClear(void);
 int replicationMMKeptReplicasCount(void);
+void replicationMMSwitchReset(void);
+void replicationMMSwitchCron(void);
+int replicationMMSwitchPoints(void);
+void replicationMMSwitchMergedRdb(const rdbSaveInfo *rsi);
+sds replicationMMSwitchProgress(void);
+sds replicationMMForgottenAux(void);
+unsigned long replicationMMForgottenCount(void);
 void replicationMMShutdownToken(char *token);
 void createReplicationBacklog(void);
 void freeReplicationBacklog(void);

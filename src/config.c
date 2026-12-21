@@ -2708,6 +2708,13 @@ static int updateMultiMaster(const char **err) {
     else
         replicationMMNodeUnlock();
     replicationMMUpdateActive();
+    replicationMMSwitchReset();
+    return 1;
+}
+
+static int updateMultiMasterNoForward(const char **err) {
+    UNUSED(err);
+    replicationMMSwitchReset();
     return 1;
 }
 
@@ -3691,7 +3698,7 @@ standardConfig static_configs[] = {
     createIntConfig("multi-master-owner-timeout", NULL, MODIFIABLE_CONFIG, 0, INT_MAX, server.mm_owner_timeout, 5000, INTEGER_CONFIG, NULL, NULL),
     createIntConfig("multi-master-peers-map-interval", NULL, MODIFIABLE_CONFIG, 1, 3600, server.mm_cluster_map_interval, 10, INTEGER_CONFIG, NULL, NULL),
     createBoolConfig("mm-divergence-repair", NULL, MODIFIABLE_CONFIG, server.mm_divergence_repair, 0, NULL, NULL),
-    createBoolConfig("multi-master-no-forward", NULL, MODIFIABLE_CONFIG, server.multi_master_no_forward, 0, isValidMultiMasterNoForwardConfig, NULL),
+    createBoolConfig("multi-master-no-forward", NULL, MODIFIABLE_CONFIG, server.multi_master_no_forward, 0, isValidMultiMasterNoForwardConfig, updateMultiMasterNoForward),
     createBoolConfig("multi-master-flow-control", NULL, MODIFIABLE_CONFIG, server.mm_flow_control, 1, NULL, NULL),
     createIntConfig("multi-master-merge-step-delay", NULL, MODIFIABLE_CONFIG | HIDDEN_CONFIG, 0, INT_MAX, server.mm_merge_step_delay, 0, INTEGER_CONFIG, NULL, NULL),
     createIntConfig("multi-master-primary-restart-wait", NULL, MODIFIABLE_CONFIG, 0, 3600000, server.mm_primary_restart_wait, 5000, INTEGER_CONFIG, NULL, NULL),
