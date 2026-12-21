@@ -1,4 +1,5 @@
 # Modules on multi-master nodes (tests/modules/mm_module.c):
+# - a write command of a module without keys (module state, for example FT.CREATE of valkey-search) goes to the peers
 # - the load of a full sync with merge has VALKEYMODULE_CTX_FLAGS_MERGE_LOADING, a load of the own RDB does not
 
 set mm_mod_module [file normalize tests/modules/mm_module.so]
@@ -25,6 +26,28 @@ start_server [list overrides $mm_mod_overrides] {
         $nodeB mmmod.reset
         $nodeB debug reload
         assert_equal {rdb_start:0 ended:0} [$nodeB mmmod.loads]
+    }
+
+    test {MM modules: a write command of a module without keys goes to the peers} {
+        $nodeB replicaof add $host $nodeA_port
+        $nodeA replicaof add $host [srv 0 port]
+        wait_for_condition 100 100 {
+            [status $nodeA master_link_status] eq {up} && [status $nodeB master_link_status] eq {up}
+        } else {
+            fail "the nodes did not connect"
+        }
+        assert_equal OK [$nodeA mmmod.set fromA]
+        wait_for_condition 100 50 {
+            [$nodeB mmmod.get] eq {fromA}
+        } else {
+            fail "the keyless module write of nodeA did not reach nodeB: [$nodeB mmmod.get]"
+        }
+        assert_equal OK [$nodeB mmmod.set fromB]
+        wait_for_condition 100 50 {
+            [$nodeA mmmod.get] eq {fromB}
+        } else {
+            fail "the keyless module write of nodeB did not reach nodeA: [$nodeA mmmod.get]"
+        }
     }
 }
 }

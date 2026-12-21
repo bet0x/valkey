@@ -13224,6 +13224,15 @@ static robj **rreplayBuildCanonicalRmwPayload(int dbid, struct serverCommand *cm
     return NULL;
 }
 
+/* Return 1 if the command is a write command of a module that has no keys: no key specs and no getkeys callback (for
+ * example FT.CREATE and FT.DROPINDEX of valkey-search). It changes module state, not a key. */
+static int rreplayIsKeylessModuleWrite(struct serverCommand *cmd) {
+    return cmd->module_cmd != NULL && cmd->key_specs_num == 0 && !(cmd->flags & CMD_MODULE_GETKEYS);
+}
+
+/* Return 1 if a write command can go to the peers in an RREPLAY frame, else set *reason and return 0. A write command
+ * must have keys, except a flush, a function payload, and a keyless write command of a module: that command goes as is
+ * and applies in the order of its origin, without a key clock. */
 static int rreplayCommandIsSupported(struct serverCommand *cmd, robj **argv, int argc, const char **reason) {
     if (reason) *reason = "invalid";
     if (cmd == NULL || argv == NULL || argc <= 0) return 0;
@@ -13273,6 +13282,7 @@ static int rreplayCommandIsSupported(struct serverCommand *cmd, robj **argv, int
     int numkeys = getKeysFromCommandWithSpecs(cmd, argv, argc, GET_KEYSPEC_DEFAULT, &result);
     if (numkeys <= 0) {
         getKeysFreeResult(&result);
+        if (rreplayIsKeylessModuleWrite(cmd)) return 1;
         if (reason) *reason = "command has no key metadata";
         return 0;
     }
