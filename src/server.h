@@ -1432,6 +1432,7 @@ typedef struct ClientReplicationData {
     unsigned long long mm_from;              /* REPLCONF mm-from: the first replay id of the origin of this link from which the link carries all its frames. */
     uint64_t mm_data_from;                   /* REPLCONF mm-data-from: each frame of the origin of this link with a higher clock is on this link or applied. */
     int mm_data_from_set;                    /* 1 after REPLCONF mm-data-from on this link. */
+    int mm_data_from_fresh;                  /* 1 if the data-from clock of this link counts the frames that this process applied (mm-data-fresh). */
     list *mm_held_replies;                   /* Peer link: the ACKs that wait for their frames to apply, in order. */
     long long mm_ref_wait_ms;                /* Peer link: monotonic time (ms) when its reference frame started to wait, 0 if none. */
     char mm_ref_via[CONFIG_RUN_ID_SIZE + 1]; /* Peer link: the origin ID of the primary sent with +MMREFVIA, empty if none. */
@@ -1929,6 +1930,7 @@ typedef struct valkeyUpstreamRuntime {
     uint64_t own_data_from;                      /* Highest clock of an own frame that is not in the queue of this link and goes on it no more (ACK, drop, before the entry). */
     int own_data_from_announce;                  /* 1 if REPLCONF mm-data-from must go before the next frame (a new link, own frames lost). */
     int mm_data_from_unsupported;                /* 1 if this upstream replied with an error to REPLCONF mm-data-from or mm-data-clock. Reset on each new link. */
+    unsigned long long mm_data_fresh_boot;       /* The process of the upstream that asked for a data-from clock without its lost ACKs (+MMDATAFRESH), 0: none. */
     uint64_t own_data_told;                      /* The last REPLCONF mm-data-clock on the current link. */
     long long own_data_told_ms;                  /* Time of the last REPLCONF mm-data-clock. */
     int mm_waiting_unsupported;                  /* 1 if this upstream replied with an error to REPLCONF mm-waiting. Reset on each new link. */

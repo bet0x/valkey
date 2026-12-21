@@ -149,7 +149,10 @@ static int mm_cover_unsynced = 0;
 #define MM_DATA_CLOCK_MS 10         /* Shortest time between two REPLCONF mm-data-clock on a link. */
 #define MM_DATA_CLOCK_UNSENT_MAX 64 /* More own frames that wait to go on a link: no REPLCONF mm-data-clock. */
 
-/* Data cover (spec 007 D15). floor_unknown: a start that can have lost own frames (data of this origin ID without the
+/* Data cover (spec 007 D15). lost_start: the data is not from the last save before a shutdown, so the last process
+ * can have applied and ACKed frames of other origins that the data lacks: a forward link moves the data cover only with
+ * a data-from clock that its origin made for this process (REPLCONF mm-data-from ... mm-data-fresh, mmDataCoverFrom()).
+ * floor_unknown: a start that can have lost own frames (data of this origin ID without the
  * mark of a clean shutdown, or no data while mm-node.local has this origin ID); until the restart repair merged from
  * each upstream (or the first full sync with merge from a primary, without a restart repair) the own frames of the
  * last process are not known, so the forward links send no REPLCONF mm-data-from, the own data cover is own_loaded,
@@ -177,6 +180,8 @@ static struct {
     dict *relay_synced;
     unsigned long long aof_records;
     unsigned long long aof_loaded;
+    int lost_start;
+    unsigned long long fresh_asks;
 } mm_dcover;
 
 /* Return 1 if the RDB has the multi-master state of another node: its origin ID is not the one of mm-node.local (a copy
@@ -1089,12 +1094,28 @@ static void upstreamRuntimeAnnounceDataFrom(valkeyUpstreamRuntime *runtime) {
         runtime->link_client == NULL || runtime->mm_data_from_unsupported || mm_dcover.floor_unknown)
         return;
     uint64_t from = runtime->own_data_from > mm_dcover.floor ? runtime->own_data_from : mm_dcover.floor;
-    char buf[32];
+    char buf[32], boot[32];
     int len = ll2string(buf, sizeof(buf), (long long)from);
-    const char *argv[] = {"REPLCONF", "mm-data-from", buf};
-    size_t lens[] = {8, 12, (size_t)len};
-    queueUpstreamForwardCommand(runtime->link_client, 3, argv, lens);
+    int boot_len = ll2string(boot, sizeof(boot), (long long)runtime->mm_data_fresh_boot);
+    const char *argv[] = {"REPLCONF", "mm-data-from", buf, "mm-data-fresh", boot};
+    size_t lens[] = {8, 12, (size_t)len, 13, (size_t)boot_len};
+    queueUpstreamForwardCommand(runtime->link_client, runtime->mm_data_fresh_boot ? 5 : 3, argv, lens);
     runtime->own_data_from_announce = 0;
+}
+
+/* +MMDATAFRESH <boot> on the link of runtime: the upstream runs a process (boot) that did not start from its last save
+ * before a shutdown, so it can lack own frames that it ACKed before. The data-from clock of the link goes to the frame
+ * clock: each own frame with a higher clock is on the link. The next REPLCONF mm-data-from names that process
+ * (mm-data-fresh), and the upstream moves its data cover of this node again from a data cover at that clock. */
+static void upstreamRuntimeDataFresh(valkeyUpstreamRuntime *runtime, const char *buf, size_t len) {
+    unsigned long long boot = 0;
+    if (!string2ull(buf, len, &boot) || boot == 0 || mmClusterProto() || !server.active_replica || !server.multi_master) return;
+    if (boot != runtime->mm_data_fresh_boot) {
+        runtime->mm_data_fresh_boot = boot;
+        if (server.mm_frame_clock > runtime->own_data_from) runtime->own_data_from = server.mm_frame_clock;
+    }
+    runtime->own_data_from_announce = 1;
+    upstreamRuntimeAnnounceDataFrom(runtime);
 }
 
 /* Tell the upstream of each link the data clock of the link (REPLCONF mm-data-clock <clock>): each own frame with a clock
@@ -2024,6 +2045,8 @@ static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
                     runtime->mm_ref_via[CONFIG_RUN_ID_SIZE] = '\0';
                 } else if (line_len > 13 && !strncmp(runtime->replybuf, "+MMRELAYDATA ", 13)) {
                     mmDataRelayBoot(runtime, runtime->replybuf + 13, line_len - 13);
+                } else if (line_len > 13 && !strncmp(runtime->replybuf, "+MMDATAFRESH ", 13)) {
+                    upstreamRuntimeDataFresh(runtime, runtime->replybuf + 13, line_len - 13);
                 } else if (line_len == 10 && !strncmp(runtime->replybuf, "+MMRESTART", 10)) {
                     mmPrimaryRestartNotice(runtime);
                 } else if (line_len > 9 && !strncmp(runtime->replybuf, "+MMLINKS ", 9)) {
@@ -3683,11 +3706,14 @@ static mmOriginProgress *mmOriginProgressOfLink(client *c) {
  * link told its data-from clock (REPLCONF mm-data-from) and the data cover of the origin is at that clock, no write was
  * lost: the data cover moves to clock (spec 007 D15). A frame does not move it: frames can come in another order than
  * their clocks. Not in cluster mode, and not while the frames of the last process of this node are not known
- * (mm_dcover.floor_unknown): after a crash this node can lack frames that the origin saw acknowledged. */
+ * (mm_dcover.floor_unknown): after a crash this node can lack frames that the origin saw acknowledged. After the
+ * repair the same holds for an origin that is not an upstream (the repair does not merge from it): the data-from clock
+ * counts only if the origin made it for this process (mm_dcover.lost_start, mmDataCoverFrom()). */
 static void mmDataCoverRaise(client *c, mmOriginProgress *p, uint64_t clock) {
     if (mmClusterProto() || mm_dcover.floor_unknown || !c->repl_data->mm_data_from_set || p->dcover < c->repl_data->mm_data_from ||
         clock <= p->dcover)
         return;
+    if (mm_dcover.lost_start && !c->repl_data->mm_data_from_fresh) return;
     p->dcover = clock;
     mm_dcover.link_raises++;
 }
@@ -3821,15 +3847,24 @@ static int mmDataCoverClock(client *c, const char *value) {
     return C_OK;
 }
 
-/* REPLCONF mm-data-from <clock> on the forward link c of an origin (upstreamRuntimeAnnounceDataFrom() of the origin):
- * each frame of the origin with a higher clock was applied by this node or comes on this link (mmDataCoverRaise()). */
-static int mmDataCoverFrom(client *c, const char *value) {
+/* REPLCONF mm-data-from <clock> [mm-data-fresh <boot>] on the forward link c of an origin
+ * (upstreamRuntimeAnnounceDataFrom() of the origin): each frame of the origin with a higher clock was applied by this
+ * node or comes on this link (mmDataCoverRaise()). "Applied" counts the ACKs of each process of this node. After a start
+ * that is not from the last save before a shutdown (mm_dcover.lost_start) the data can lack frames that the last process
+ * ACKed, so the clock counts only if the origin made it for this process (fresh: the first replay id of this process);
+ * else *ask is set and the reply +MMDATAFRESH <boot> asks the origin for such a clock (upstreamRuntimeDataFresh()). */
+static int mmDataCoverFrom(client *c, const char *value, const char *fresh, int *ask) {
     char *end;
     errno = 0;
     unsigned long long from = strtoull(value, &end, 10);
     if (value[0] == '\0' || value[0] == '-' || *end != '\0' || errno != 0) return C_ERR;
+    unsigned long long boot = 0;
+    if (fresh && (!string2ull(fresh, strlen(fresh), &boot) || boot == 0)) return C_ERR;
     c->repl_data->mm_data_from = from;
     c->repl_data->mm_data_from_set = 1;
+    c->repl_data->mm_data_from_fresh = !mm_dcover.lost_start || boot == server.rreplay_boot_seq;
+    *ask = !c->repl_data->mm_data_from_fresh;
+    if (*ask) mm_dcover.fresh_asks++;
     return C_OK;
 }
 
@@ -7031,9 +7066,11 @@ static void mmDataFromFloorResolve(void) {
  * mm-node.local has this origin ID, or no data and no mm-node.local with the origin ID of multi-master-origin-id (an
  * empty dir: the peers can have frames of this ID from an earlier process).
  * A start that is not from the last save before a shutdown can have lost frames that the last process relayed: the data
- * runs start above each clock of the data (mm_dcover.run_floor). */
+ * runs start above each clock of the data (mm_dcover.run_floor). It can also lack frames of other origins that the
+ * last process ACKed: the forward links move the data covers only with a fresh data-from clock (mm_dcover.lost_start). */
 static void mmDataFromStartup(void) {
     if (!server.mm_loaded_shutdown_save && server.mvcc_clock > mm_dcover.run_floor) mm_dcover.run_floor = server.mvcc_clock;
+    mm_dcover.lost_start = server.active_replica && server.multi_master && !mmClusterProto() && !server.mm_loaded_shutdown_save;
     int same = (mm_rdb_origin[0] != '\0' && !strcasecmp(mm_rdb_origin, server.mm_origin_id)) ||
                (mm_node_origin[0] != '\0' && !strcasecmp(mm_node_origin, server.mm_origin_id));
     int empty = server.mm_origin_id_config != NULL && mm_rdb_origin[0] == '\0' && mm_node_origin[0] == '\0';
@@ -7061,7 +7098,9 @@ static unsigned long mmDataCoverUnanchored(void) {
         client *c = listNodeValue(ln);
         if (!clientIsRReplayPeerLink(c) || c->flag.close_asap || c->repl_data == NULL || c->repl_data->replica_uuid == NULL) continue;
         mmOriginProgress *p = mmOriginProgressLookup(c->repl_data->replica_uuid, 0);
-        if (!c->repl_data->mm_data_from_set || p == NULL || p->dcover < c->repl_data->mm_data_from) n++;
+        if (!c->repl_data->mm_data_from_set || p == NULL || p->dcover < c->repl_data->mm_data_from ||
+            (mm_dcover.lost_start && !c->repl_data->mm_data_from_fresh))
+            n++;
     }
     return n;
 }
@@ -7073,10 +7112,11 @@ sds replicationMMDataCoverInfo(sds info) {
                         "mm_data_epoch:%s\r\nmm_data_epoch_primary:%s\r\n"
                         "mm_data_cover_link_raises:%llu\r\nmm_data_cover_merge_raises:%llu\r\nmm_data_cover_stream_raises:%llu\r\n"
                         "mm_data_cover_relay_raises:%llu\r\nmm_data_cover_relay_claims:%llu\r\nmm_data_cover_relay_ignored:%llu\r\n"
-                        "mm_data_cover_aof_records:%llu\r\nmm_data_cover_aof_loaded:%llu\r\n",
+                        "mm_data_cover_aof_records:%llu\r\nmm_data_cover_aof_loaded:%llu\r\nmm_data_cover_fresh_asks:%llu\r\n",
                         (unsigned long long)mmDataCoverOwn(), mm_dcover.primary_epoch[0] != '\0', mmDataCoverUnanchored(),
                         mm_dcover.floor_unknown, mmDataEpoch(), mm_dcover.primary_epoch[0] ? mm_dcover.primary_epoch : "-", mm_dcover.link_raises, mm_dcover.merge_raises, mm_dcover.stream_raises,
-                        mm_dcover.relay_raises, mm_dcover.relay_claims, mm_dcover.relay_ignored, mm_dcover.aof_records, mm_dcover.aof_loaded);
+                        mm_dcover.relay_raises, mm_dcover.relay_claims, mm_dcover.relay_ignored, mm_dcover.aof_records, mm_dcover.aof_loaded,
+                        mm_dcover.fresh_asks);
 }
 
 static int upstreamRuntimeHasUnsentFrames(valkeyUpstreamRuntime *runtime) {
@@ -23641,11 +23681,23 @@ void replconfCommand(client *c) {
                 addReplyError(c, "REPLCONF mm-data-from is valid only on a multi-master peer link in standalone mode");
                 return;
             }
-            if (mmDataCoverFrom(c, objectGetVal(c->argv[j + 1])) != C_OK) {
+            const char *fresh = NULL;
+            if (j + 3 < c->argc) {
+                if (strcasecmp(objectGetVal(c->argv[j + 2]), "mm-data-fresh")) {
+                    addReplyError(c, "REPLCONF mm-data-from takes only mm-data-fresh after it");
+                    return;
+                }
+                fresh = objectGetVal(c->argv[j + 3]);
+            }
+            int ask = 0;
+            if (mmDataCoverFrom(c, objectGetVal(c->argv[j + 1]), fresh, &ask) != C_OK) {
                 addReplyError(c, "Invalid REPLCONF mm-data-from value");
                 return;
             }
-            addReply(c, shared.ok);
+            if (ask)
+                addReplyStatusFormat(c, "MMDATAFRESH %llu", server.rreplay_boot_seq);
+            else
+                addReply(c, shared.ok);
             return;
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "mm-links")) {
             if (!server.active_replica || !server.multi_master || !clientIsRReplayPeerLink(c) ||

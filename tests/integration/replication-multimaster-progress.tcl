@@ -1643,3 +1643,86 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
     }
 }
 }
+
+# X has R as its only upstream (a one-way link), R has the upstream Y. A crash of R after its last save loses the writes
+# of X that R applied and ACKed after the save, before R relayed them to Y: the forward link of X does not send them
+# again, and the restart repair of R (a merge from Y) does not bring them. After the repair the data cover of X on R
+# stays at what R has: the forward link of X moves it only with a data-from clock that X made for the new process of R.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    set nodeX [srv -2 client]
+    set nodeY [srv -1 client]
+    set nodeY_host [srv -1 host]
+    set nodeY_port [srv -1 port]
+    set nodeR [srv 0 client]
+    set nodeR_host [srv 0 host]
+    set nodeR_port [srv 0 port]
+
+    test {MM data cover: after a crash restart from an older RDB and the restart repair, the link of a one-way origin does not raise its data cover past the writes that R lacks} {
+        $nodeR replicaof add $nodeY_host $nodeY_port
+        $nodeX replicaof add $nodeR_host $nodeR_port
+        wait_for_condition 100 100 {
+            [status $nodeR master_link_status] eq {up} && [status $nodeX master_link_status] eq {up} &&
+            [mm_upstream_line_field $nodeX $nodeR_host $nodeR_port state] eq {up} &&
+            [mm_upstream_line_field $nodeR $nodeY_host $nodeY_port state] eq {up}
+        } else {
+            fail "the links did not connect"
+        }
+        for {set i 1} {$i <= 20} {incr i} {
+            $nodeX set "mm:cr:$i" "v$i"
+        }
+        set idX [mm_origin_id $nodeX]
+        wait_for_condition 100 100 {
+            [$nodeR get mm:cr:20] eq {v20} && [$nodeY get mm:cr:20] eq {v20} &&
+            [dict get [mm_progress $nodeR $idX] data_cover] >= [dict get [mm_progress $nodeR $idX] max_clock]
+        } else {
+            fail "the data cover of X on R did not get to its writes: [mm_progress $nodeR $idX]"
+        }
+        $nodeR config rewrite
+        $nodeY config set requirepass mmtestpass
+        $nodeY client kill type replica
+        $nodeY client kill type normal skipme yes
+        wait_for_condition 50 100 {
+            [status $nodeR master_link_status] ne {up} && [mm_upstream_line_field $nodeR $nodeY_host $nodeY_port state] ne {up}
+        } else {
+            fail "the links of R to Y did not stop"
+        }
+        $nodeR save
+        set before [status $nodeX mm_data_cover_own]
+        for {set i 1} {$i <= 5} {incr i} {
+            $nodeX set "mm:cr:lost:$i" "v$i"
+        }
+        wait_for_condition 100 100 {
+            [$nodeR get mm:cr:lost:5] eq {v5} && [dict get [mm_progress $nodeR $idX] data_cover] > $before
+        } else {
+            fail "R did not get the writes of X: [mm_progress $nodeR $idX] $before"
+        }
+        exec kill -9 [srv 0 pid]
+        restart_server 0 true false
+        set nodeR [srv 0 client]
+        assert_equal {} [$nodeR get mm:cr:lost:1]
+        assert {[status $nodeR mm_restart_repair] > 0}
+        $nodeY config set requirepass ""
+        wait_for_condition 300 100 {
+            [status $nodeR mm_restart_repair] == 0 && [mm_upstream_line_field $nodeX $nodeR_host $nodeR_port state] eq {up}
+        } else {
+            fail "the restart repair of R did not complete: [status $nodeR mm_restart_repair]"
+        }
+        $nodeX set mm:cr:after v
+        wait_for_condition 100 100 {
+            [$nodeR get mm:cr:after] eq {v}
+        } else {
+            fail "the forward link of X did not bring its new write to R"
+        }
+        after 2500
+        assert_equal {} [$nodeR get mm:cr:lost:1]
+        set dc [dict get [mm_progress $nodeR $idX] data_cover]
+        if {$dc > $before} {
+            fail "the data cover $dc of X on R is above the writes of X that R lacks (their clocks are above $before)"
+        }
+        assert_morethan [status $nodeR mm_data_cover_fresh_asks] 0
+    }
+}
+}
+}
