@@ -1648,6 +1648,8 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 # of X that R applied and ACKed after the save, before R relayed them to Y: the forward link of X does not send them
 # again, and the restart repair of R (a merge from Y) does not bring them. After the repair the data cover of X on R
 # stays at what R has: the forward link of X moves it only with a data-from clock that X made for the new process of R.
+# The merge session that X asks for the new process of R can not connect while X has a password that R does not know;
+# when the password goes, R gets the writes.
 start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
 start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
 start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
@@ -1698,6 +1700,7 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         } else {
             fail "R did not get the writes of X: [mm_progress $nodeR $idX] $before"
         }
+        $nodeX config set requirepass mmtestpass
         exec kill -9 [srv 0 pid]
         restart_server 0 true false
         set nodeR [srv 0 client]
@@ -1722,6 +1725,89 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
             fail "the data cover $dc of X on R is above the writes of X that R lacks (their clocks are above $before)"
         }
         assert_morethan [status $nodeR mm_data_cover_fresh_asks] 0
+        $nodeX config set requirepass ""
+        wait_for_condition 300 100 {
+            [$nodeR get mm:cr:lost:5] eq {v5}
+        } else {
+            fail "the merge session from X did not bring the lost writes to R"
+        }
+        wait_for_digest_match [list $nodeX $nodeR]
+    }
+}
+}
+}
+
+# The same crash of R as above, without a later write and with mm-divergence-repair off: X asks the new process of R
+# for a merge session at once (REPLCONF mm-first-contact, when R replies +MMDATAFRESH), so R gets the lost writes of X
+# within seconds and not with a later merge.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    set nodeX [srv -2 client]
+    set nodeY [srv -1 client]
+    set nodeY_host [srv -1 host]
+    set nodeY_port [srv -1 port]
+    set nodeR [srv 0 client]
+    set nodeR_host [srv 0 host]
+    set nodeR_port [srv 0 port]
+
+    test {MM restart repair: after a crash restart of R, a one-way origin merges its writes that R ACKed after its last save into R at once} {
+        $nodeR replicaof add $nodeY_host $nodeY_port
+        $nodeX replicaof add $nodeR_host $nodeR_port
+        wait_for_condition 100 100 {
+            [status $nodeR master_link_status] eq {up} && [status $nodeX master_link_status] eq {up} &&
+            [mm_upstream_line_field $nodeX $nodeR_host $nodeR_port state] eq {up} &&
+            [mm_upstream_line_field $nodeR $nodeY_host $nodeY_port state] eq {up}
+        } else {
+            fail "the links did not connect"
+        }
+        for {set i 1} {$i <= 20} {incr i} {
+            $nodeX set "mm:ow:$i" "v$i"
+        }
+        wait_for_condition 100 100 {
+            [$nodeR get mm:ow:20] eq {v20} && [$nodeY get mm:ow:20] eq {v20}
+        } else {
+            fail "R and Y did not get the writes of X"
+        }
+        $nodeR config rewrite
+        $nodeY config set requirepass mmtestpass
+        $nodeY client kill type replica
+        $nodeY client kill type normal skipme yes
+        wait_for_condition 50 100 {
+            [status $nodeR master_link_status] ne {up} && [mm_upstream_line_field $nodeR $nodeY_host $nodeY_port state] ne {up}
+        } else {
+            fail "the links of R to Y did not stop"
+        }
+        $nodeR save
+        for {set i 1} {$i <= 5} {incr i} {
+            $nodeX set "mm:ow:lost:$i" "v$i"
+        }
+        wait_for_condition 100 100 {
+            [$nodeR get mm:ow:lost:5] eq {v5} &&
+            [mm_upstream_line_field $nodeX $nodeR_host $nodeR_port replay_pending_frames] == 0
+        } else {
+            fail "R did not ACK the writes of X"
+        }
+        assert_equal 0 [status $nodeX mm_restart_merge_requests]
+        exec kill -9 [srv 0 pid]
+        restart_server 0 true false
+        set nodeR [srv 0 client]
+        assert_equal {} [$nodeR get mm:ow:lost:1]
+        assert_equal no [lindex [$nodeR config get mm-divergence-repair] 1]
+        $nodeY config set requirepass ""
+        wait_for_condition 200 100 {
+            [$nodeR get mm:ow:lost:5] eq {v5} && [$nodeR get mm:ow:lost:1] eq {v1}
+        } else {
+            fail "R did not get the writes of X that its old process ACKed: [status $nodeX mm_restart_merge_requests] [status $nodeR mm_first_contact_merges]"
+        }
+        wait_for_digest_match [list $nodeX $nodeR]
+        assert_equal 1 [status $nodeX mm_restart_merge_requests]
+        assert_morethan [status $nodeR mm_first_contact_merges] 0
+        wait_for_condition 100 100 {
+            [mm_upstream_line_field $nodeX $nodeR_host $nodeR_port repair_pending] == 0
+        } else {
+            fail "X did not get the confirmation of the merge"
+        }
     }
 }
 }

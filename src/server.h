@@ -1966,6 +1966,7 @@ typedef struct valkeyUpstreamRuntime {
     int repair_pending;                          /* 1 after a sync request for lost frames, until this upstream is an online replica of this node. */
     time_t repair_requested_at;                  /* Time of the first sync request for lost frames. */
     int first_contact;                           /* 1 while the repair request is for the writes of this node from before the link (a new upstream). */
+    int restart_merge;                           /* 1 while the repair request is only for the own frames that a new process of this upstream lost (+MMDATAFRESH). */
     int repair_session;                          /* 1 while the repair request asks for a merge session (REPLCONF mm-first-contact): the upstream does not have this node as upstream. */
     int repair_unsent;                           /* 1 while a repair request waits until the link type is known (one-way or two-way). */
     int mm_session_unsupported;                  /* 1 if this upstream replied with an error to REPLCONF mm-first-contact. Reset on each new link. */
@@ -2762,6 +2763,7 @@ struct valkeyServer {
     unsigned long long mm_divergence_repairs;                    /* Repair syncs that this node asked for after a divergence. */
     unsigned long long mm_first_contact_requests;                /* Merge requests to new upstreams for the writes from before the link. */
     unsigned long long mm_first_contact_merges;                  /* Merge sessions from peers that have this node as upstream on a one-way link (REPLCONF mm-first-contact: older writes or lost frames). */
+    unsigned long long mm_restart_merge_requests;                /* Merge requests to one-way upstreams whose new process lost own frames that it acknowledged (+MMDATAFRESH). */
     int mm_own_replid;                                           /* 1 if server.replid is the own ID of this node (MM): no other node has this history. */
     unsigned long long mm_merge_changes_last;                    /* Changes that the last full sync with merge made to the local data. */
     long long mm_merge_last_ms;                                  /* Time of the merge step of the last full sync with merge. */

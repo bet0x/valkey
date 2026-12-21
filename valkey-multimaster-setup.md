@@ -288,6 +288,16 @@ of B for A then goes back to 0. B counts these requests in `replay_fullsync_requ
 `mm_first_contact_requests`); A counts the merges in `mm_first_contact_merges`. An upstream of an older version that
 replies an error to `REPLCONF mm-first-contact` gets `REPLICAOF <B>` as before.
 
+A crash restart of A (a start that is not from the save of a clean shutdown) uses the same merge session for B. The
+old process of A can have applied and acknowledged frames of B after its last save; B does not keep acknowledged
+frames, and the restart repair of A merges only from the upstreams of A. The first `REPLCONF mm-data-from` of B to the
+new process of A gets the reply `+MMDATAFRESH <boot>` (see the data cover); B then asks A for a merge session with
+`REPLCONF mm-first-contact` (after the same 5 seconds), so A gets these writes at once. A filters the RDB of B with
+its data covers, so the RDB has only the keys with writes after the save of A. The log of B shows "runs a new process
+that can lack writes of this node that it acknowledged before"; B counts these requests in
+`mm_restart_merge_requests`. If A links to B (a two-way link), the restart repair of A merges from B, and B does not
+ask.
+
 A new forward link does not always carry all own frames of its origin: after REPLICAOF REMOVE and ADD of an upstream
 the new link carries the writes of the node only from the ADD on, and a queue overflow drops frames. The node tells the
 upstream on each new link, and before the next frame after a drop, the first own replay id that the link carries
@@ -1033,7 +1043,9 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
     After a start that is not from the save of a clean shutdown, a node takes `mm-data-from` only with `mm-data-fresh
     <boot>` (its first replay id): the old process can have acknowledged frames that the data does not have, and the
     restart repair does not merge from an origin that is not an upstream. It replies `+MMDATAFRESH <boot>`, and the
-    origin sends `mm-data-from` again for that process, at least at its frame clock.
+    origin sends `mm-data-from` again for that process, at least at its frame clock. An origin that the node does not
+    link to also asks the node for a merge session (`REPLCONF mm-first-contact`), so the node gets the frames that its
+    old process acknowledged at once (`mm_restart_merge_requests` on the origin).
     Process tags: each process of an origin has a tag (gen, boot, floor). The gen counts the processes of the origin
     ID (second line `gen <n>` of `mm-node.local`, also in the RDB); the boot is its first replay id; the floor is its
     clock at the start (each write of the process has a higher clock). At the start the node writes the gen to the

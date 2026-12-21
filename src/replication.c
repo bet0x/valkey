@@ -1034,6 +1034,7 @@ static void upstreamRuntimeUpdateReplicatesFromUs(void) {
         if (runtime->repair_unsent) upstreamRuntimeRequestPeerFullResync(runtime);
         if (seen && runtime->repair_pending && server.unixtime > runtime->repair_requested_at) {
             runtime->repair_pending = 0;
+            runtime->restart_merge = 0;
             serverLog(LL_NOTICE, "Upstream %s:%d is an online replica of this node: %s.", runtime->host, runtime->port,
                       runtime->first_contact ? "it has the writes of this node from before the link" : "the lost frames are repaired");
             runtime->first_contact = 0;
@@ -1150,16 +1151,37 @@ static void upstreamRuntimeAnnounceDataTags(valkeyUpstreamRuntime *runtime) {
     sdsfree(list);
 }
 
+static void upstreamRuntimeRequestPeerFullResync(valkeyUpstreamRuntime *runtime);
+
+/* A new process of the upstream of runtime can lack own frames that its last process ACKed (+MMDATAFRESH): they are not
+ * in the queue of the link any more, and a resend of them is not possible. If the upstream has this node as upstream
+ * (links_to_us), its restart repair merges from this node. Else (a one-way link) ask it for a merge session from this
+ * node (REPLCONF mm-first-contact, upstreamRuntimeRepairBySession()), filtered by its data covers, so it gets the
+ * lost frames at once and not with a later merge. A repair request that is already pending is enough: the upstream
+ * serves its session from the new process. If the type of link becomes known as two-way before the request goes out,
+ * the request is dropped (upstreamRuntimeRequestPeerFullResync()). */
+static void upstreamRuntimeRestartMerge(valkeyUpstreamRuntime *runtime) {
+    if (runtime->host == NULL || runtime->links_to_us || runtime->mm_session_unsupported || runtime->repair_pending) return;
+    runtime->restart_merge = 1;
+    runtime->repair_pending = 1;
+    runtime->repair_requested_at = server.unixtime;
+    serverLog(LL_NOTICE, "Upstream %s:%d runs a new process that can lack writes of this node that it acknowledged before: a merge from this node is asked.",
+              runtime->host, runtime->port);
+    upstreamRuntimeRequestPeerFullResync(runtime);
+}
+
 /* +MMDATAFRESH <boot> on the link of runtime: the upstream runs a process (boot) that did not start from its last save
  * before a shutdown, so it can lack own frames that it ACKed before. The data-from clock of the link goes to the frame
  * clock: each own frame with a higher clock is on the link. The next REPLCONF mm-data-from names that process
- * (mm-data-fresh), and the upstream moves its data cover of this node again from a data cover at that clock. */
+ * (mm-data-fresh), and the upstream moves its data cover of this node again from a data cover at that clock. The first
+ * reply of a process also asks for a merge of the lost frames (upstreamRuntimeRestartMerge()). */
 static void upstreamRuntimeDataFresh(valkeyUpstreamRuntime *runtime, const char *buf, size_t len) {
     unsigned long long boot = 0;
     if (!string2ull(buf, len, &boot) || boot == 0 || mmClusterProto() || !server.active_replica || !server.multi_master) return;
     if (boot != runtime->mm_data_fresh_boot) {
         runtime->mm_data_fresh_boot = boot;
         if (server.mm_frame_clock > runtime->own_data_from) runtime->own_data_from = server.mm_frame_clock;
+        upstreamRuntimeRestartMerge(runtime);
     }
     runtime->own_data_from_announce = 1;
     upstreamRuntimeAnnounceDataFrom(runtime);
@@ -1679,6 +1701,7 @@ static valkeyUpstreamRuntime *ensureUpstreamRuntimeEntry(const char *host, int p
     runtime->mm_mesh_sent_changes = 0;
     runtime->mm_clock_sent = 0;
     runtime->repair_pending = 0;
+    runtime->restart_merge = 0;
     runtime->repair_requested_at = 0;
     runtime->replay_pending_frames = listCreate();
     if (runtime->replay_pending_frames) {
@@ -1902,6 +1925,13 @@ static void upstreamRuntimeRequestPeerFullResync(valkeyUpstreamRuntime *runtime)
             runtime->repair_unsent = 1;
             return;
         }
+        if (session == 0 && runtime->restart_merge && !runtime->replay_fullsync_required && !runtime->first_contact) {
+            runtime->repair_unsent = 0;
+            runtime->repair_pending = 0;
+            runtime->restart_merge = 0;
+            serverLog(LL_NOTICE, "Upstream %s:%d has this node as upstream: its restart repair merges from this node.", runtime->host, runtime->port);
+            return;
+        }
     }
     runtime->repair_unsent = 0;
 
@@ -1926,8 +1956,12 @@ static void upstreamRuntimeRequestPeerFullResync(valkeyUpstreamRuntime *runtime)
 
     int first_contact = runtime->first_contact && !runtime->replay_fullsync_required;
     runtime->first_contact = first_contact;
+    if (runtime->replay_fullsync_required || first_contact) runtime->restart_merge = 0;
+    int restart_merge = runtime->restart_merge;
     if (first_contact)
         server.mm_first_contact_requests++;
+    else if (restart_merge)
+        server.mm_restart_merge_requests++;
     else
         runtime->replay_fullsync_requests++;
     if (!runtime->repair_pending) runtime->repair_requested_at = server.unixtime;
@@ -1944,8 +1978,9 @@ static void upstreamRuntimeRequestPeerFullResync(valkeyUpstreamRuntime *runtime)
               runtime->host ? runtime->host : "?", runtime->port,
               mmClusterProto() ? "REPLCONF mm-repair" : (session ? "REPLCONF mm-first-contact" : "REPLICAOF"),
               host, port,
-              first_contact ? "it is a new upstream and does not have the writes of this node from before the link"
-                            : "it can miss frames of this node",
+              first_contact   ? "it is a new upstream and does not have the writes of this node from before the link"
+              : restart_merge ? "its new process can lack frames of this node that it acknowledged"
+                              : "it can miss frames of this node",
               session ? " (a one-way link: the upstream does not have this node as upstream)" : "");
 }
 
@@ -1995,6 +2030,7 @@ static void mmUpstreamFirstContactMerged(valkeyUpstreamRuntime *runtime, const c
     serverLog(LL_NOTICE, "Upstream %s:%d merged an RDB of this node: %s.", runtime->host, runtime->port,
               runtime->first_contact ? "it has the writes of this node from before the link" : "the lost frames are repaired");
     runtime->repair_pending = 0;
+    runtime->restart_merge = 0;
     runtime->first_contact = 0;
     runtime->repair_session = 0;
 }
@@ -2143,6 +2179,7 @@ static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
                         runtime->first_contact = 0;
                         runtime->repair_session = 0;
                         runtime->repair_pending = 0;
+                        runtime->restart_merge = 0;
                     } else if (runtime->repair_pending) {
                         serverLog(LL_WARNING, "Upstream %s:%d does not support REPLCONF mm-first-contact: it gets the lost frames of this node with REPLICAOF, which adds this node as its upstream.",
                                   runtime->host ? runtime->host : "?", runtime->port);
@@ -8066,6 +8103,7 @@ static void mmRestartRepairRequestPeers(void) {
         valkeyUpstreamRuntime *runtime = listNodeValue(ln);
         if (runtime->host == NULL) continue;
         runtime->repair_pending = 1;
+        runtime->restart_merge = 0;
         runtime->repair_requested_at = server.unixtime;
         upstreamRuntimeRequestPeerFullResync(runtime);
     }
@@ -8354,10 +8392,11 @@ void replicationMMHealth(mmHealth *h) {
 }
 
 sds replicationMMOriginProgressInfo(sds info) {
-    info = sdscatprintf(info, "mm_origin_members:%llx\r\nmm_origin_closed:%d\r\nmm_mesh_closed:%d\r\nmm_repair_queue:%lu\r\nmm_restart_repair:%d\r\nmm_first_contact_requests:%llu\r\nmm_first_contact_merges:%llu\r\nmm_link_holes:%llu\r\nmm_link_holes_filled:%llu\r\nmm_link_hole_merges:%llu\r\n",
+    info = sdscatprintf(info, "mm_origin_members:%llx\r\nmm_origin_closed:%d\r\nmm_mesh_closed:%d\r\nmm_repair_queue:%lu\r\nmm_restart_repair:%d\r\nmm_first_contact_requests:%llu\r\nmm_first_contact_merges:%llu\r\nmm_restart_merge_requests:%llu\r\nmm_link_holes:%llu\r\nmm_link_holes_filled:%llu\r\nmm_link_hole_merges:%llu\r\n",
                         (unsigned long long)mmOriginProgressMembers(), mmOriginProgressLocalClosed(), mmOriginProgressMeshIsClosed(),
                         mm_repair_queue ? listLength(mm_repair_queue) : 0, server.mm_restart_repair, server.mm_first_contact_requests,
-                        server.mm_first_contact_merges, mm_from_holes, mm_from_holes_filled, mm_from_hole_merges);
+                        server.mm_first_contact_merges, server.mm_restart_merge_requests, mm_from_holes, mm_from_holes_filled,
+                        mm_from_hole_merges);
     int diverged = replicationMMDivergedOrigins();
     if (replicationMMDigestComparable()) info = sdscatprintf(info, "mm_digest:%016llx\r\n", (unsigned long long)mmNodeDigest());
     info = sdscatprintf(info,
@@ -22170,6 +22209,7 @@ static void mmClusterMergeConfirmed(sds origin, const char *token) {
             m->ms < runtime->repair_sent_ms)
             continue;
         runtime->repair_pending = 0;
+        runtime->restart_merge = 0;
         serverLog(LL_NOTICE, "Peer %s:%d merged an RDB of this node: the lost frames are repaired.", runtime->host, runtime->port);
     }
     dictDelete(mm_merge_served, origin);
