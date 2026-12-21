@@ -1049,3 +1049,122 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 }
 }
 }
+
+proc mm_one_way_state {nodes} {
+    lmap n $nodes {list [$n dbsize] [status $n mm_digest] [status $n mm_status] [status $n mm_first_contact_merges] [status $n mm_first_contact_requests]}
+}
+
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 mm-divergence-confirm-time 2}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 mm-divergence-confirm-time 2}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 mm-divergence-confirm-time 2}} {
+    set nodeA [srv -2 client]
+    set nodeC [srv -1 client]
+    set nodeB [srv 0 client]
+    set nodes [list $nodeA $nodeB $nodeC]
+    set a_host [srv -2 host]
+    set a_port [srv -2 port]
+    set c_host [srv -1 host]
+    set c_port [srv -1 port]
+
+    test {MM merge: a one-way upstream gets the writes of the sender from before the link and keeps its primary and upstreams} {
+        $nodeA replicaof add $c_host $c_port
+        $nodeC replicaof add $a_host $a_port
+        wait_for_condition 100 100 {
+            [status $nodeA master_link_status] eq {up} && [status $nodeC master_link_status] eq {up}
+        } else {
+            fail "A and C did not link"
+        }
+        for {set k 0} {$k < 20} {incr k} {
+            $nodeA set ow:a:$k a$k
+            $nodeC set ow:c:$k c$k
+        }
+        $nodeA set ow:shared a
+        wait_for_condition 100 100 {
+            [$nodeA dbsize] == 41 && [$nodeC dbsize] == 41
+        } else {
+            fail "A and C did not get the writes of each other"
+        }
+        for {set k 0} {$k < 30} {incr k} {$nodeB set ow:b:$k b$k}
+        $nodeB set ow:shared b
+        assert_equal 0 [status $nodeB configured_upstreams]
+        $nodeB replicaof add $a_host $a_port
+        wait_for_condition 300 100 {
+            [lsort -unique [lmap n $nodes {$n dbsize}]] eq {71} &&
+            [llength [lsort -unique [lmap n $nodes {status $n mm_digest}]]] == 1 &&
+            [lsort -unique [lmap n $nodes {status $n mm_status}]] eq {ok}
+        } else {
+            fail "the one-way upstream did not get the older writes: [mm_one_way_state $nodes]"
+        }
+        foreach n $nodes {
+            for {set k 0} {$k < 30} {incr k} {assert_equal b$k [$n get ow:b:$k]}
+            for {set k 0} {$k < 20} {incr k} {
+                assert_equal a$k [$n get ow:a:$k]
+                assert_equal c$k [$n get ow:c:$k]
+            }
+            assert_equal b [$n get ow:shared]
+        }
+        assert_equal $c_host [status $nodeA master_host]
+        assert_equal $c_port [status $nodeA master_port]
+        assert_equal 1 [status $nodeA configured_upstreams]
+        assert_equal 1 [status $nodeC configured_upstreams]
+        assert_equal 1 [status $nodeB configured_upstreams]
+        assert_equal 1 [status $nodeA mm_first_contact_merges]
+        assert_equal 0 [status $nodeA mm_first_contact_requests]
+        assert_equal 1 [status $nodeB mm_first_contact_requests]
+        wait_for_condition 100 100 {
+            [string first "repair_pending=0" [status $nodeB master_0]] >= 0
+        } else {
+            fail "B did not get the confirmation of the merge: [status $nodeB master_0]"
+        }
+        $nodeB set ow:new n
+        wait_for_condition 100 100 {
+            [$nodeA get ow:new] eq {n} && [$nodeC get ow:new] eq {n}
+        } else {
+            fail "a new write of B did not get to A and C"
+        }
+    }
+
+    test {MM merge: a one-way upstream does not merge again when the forward link of the sender connects again} {
+        $nodeA client kill type normal skipme yes
+        wait_for_condition 100 100 {
+            [status $nodeA mm_first_contact_merges] == 1 && [$nodeB set ow:again x] eq {OK} && [$nodeA get ow:again] eq {x}
+        } else {
+            fail "the forward link of B did not connect again"
+        }
+        after 7000
+        assert_equal 1 [status $nodeA mm_first_contact_merges]
+        assert_equal 1 [status $nodeB mm_first_contact_requests]
+        assert_equal 0 [status $nodeA mm_repair_queue]
+        assert_equal $c_host [status $nodeA master_host]
+        assert_equal 1 [status $nodeA configured_upstreams]
+    }
+}
+}
+}
+
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    set nodeA [srv -1 client]
+    set nodeB [srv 0 client]
+
+    test {MM merge: an empty node that adds a one-way upstream asks for no merge} {
+        for {set k 0} {$k < 10} {incr k} {$nodeA set ow:e:$k v$k}
+        $nodeB replicaof add [srv -1 host] [srv -1 port]
+        wait_for_condition 100 100 {
+            [status $nodeB master_link_status] eq {up} && [$nodeB dbsize] == 10
+        } else {
+            fail "B did not get the data of A"
+        }
+        after 7000
+        assert_equal 0 [status $nodeB mm_first_contact_requests]
+        assert_equal 0 [status $nodeA mm_first_contact_merges]
+        assert_equal 0 [status $nodeA configured_upstreams]
+        $nodeB set ow:e:new n
+        wait_for_condition 100 100 {
+            [$nodeA get ow:e:new] eq {n}
+        } else {
+            fail "a new write of B did not get to A"
+        }
+    }
+}
+}

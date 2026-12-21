@@ -1923,7 +1923,8 @@ typedef struct valkeyUpstreamRuntime {
     int repair_pending;                          /* 1 after a sync request for lost frames, until this upstream is an online replica of this node. */
     time_t repair_requested_at;                  /* Time of the first sync request for lost frames. */
     int first_contact;                           /* 1 while the repair request is for the writes of this node from before the link (a new upstream). */
-    long long repair_sent_ms;                    /* Cluster mode: time of the last REPLCONF mm-repair to the peer. */
+    int first_contact_merge;                     /* 1 while that request asks for a merge session (REPLCONF mm-first-contact): the upstream does not have this node as upstream. */
+    long long repair_sent_ms;                    /* Cluster mode: time of the last REPLCONF mm-repair to the peer. Standalone: time of the first REPLCONF mm-first-contact. */
     sds merged_token;                            /* Cluster mode: token of a merge from the peer that completed, to confirm with REPLCONF mm-merged. */
     list *replay_pending_frames;                 /* Pending outbound replay frames awaiting ACK on peer-forward links. */
     struct mmPeerCluster *mm_cluster;            /* Cluster mode: the peer cluster of this node. NULL if not known yet. */
@@ -2693,6 +2694,7 @@ struct valkeyServer {
     unsigned long long mm_divergence_detected;                   /* Confirmed divergences with a peer. */
     unsigned long long mm_divergence_repairs;                    /* Repair syncs that this node asked for after a divergence. */
     unsigned long long mm_first_contact_requests;                /* Merge requests to new upstreams for the writes from before the link. */
+    unsigned long long mm_first_contact_merges;                  /* Merge sessions from peers that have this node as upstream on a one-way link (REPLCONF mm-first-contact). */
     int mm_own_replid;                                           /* 1 if server.replid is the own ID of this node (MM): no other node has this history. */
     unsigned long long mm_merge_changes_last;                    /* Changes that the last full sync with merge made to the local data. */
     long long mm_merge_last_ms;                                  /* Time of the merge step of the last full sync with merge. */
@@ -3899,6 +3901,7 @@ int replicationMMLoadPostpones(client *c);
 void replicationMMLoadCron(void);
 int replicationMMAckWaitsForDisk(const client *c);
 int replicationMMMergeNotOnDisk(void);
+int replicationMMMergeKeepsNodeFloor(void);
 void replicationMMAofOffsetMove(void);
 void replicationMMAofRewriteStarted(void);
 void replicationMMAofRewriteEnded(int ok);

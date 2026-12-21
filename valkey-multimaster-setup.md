@@ -238,8 +238,21 @@ upstream and does not have the writes of this node from before the link", INFO m
 `mm_first_contact_requests`, and `repair_pending=1` stays on the `master_<n>` line until the upstream is an online
 replica of this node. A node without a primary also does a full sync with merge from its first upstream, so after a
 REPLICAOF REMOVE and ADD again on both sides (a split and a join) each side gets the writes of the other side. Empty
-nodes (a new mesh) send no request. A one-way link (B has A as upstream, A does not have B) gets no request: the merge
-would make B an upstream of A.
+nodes (a new mesh) send no request.
+
+A one-way link (B has A as upstream, A does not have B) gets a merge session in place of the request: when the forward
+link of B to A is up for 5 seconds and A still has no forward link to B, B sends `REPLCONF mm-first-contact <host>:<port>`
+(the log of B shows "a one-way link"). A connects to B on a separate connection, gets an RDB of B (as `valkey-cli --rdb`)
+and merges it with the merge rules (LWW, the log of partial writes, tombstones). A keeps its primary and its upstream
+list, and its GC floor: only the keys of the RDB of B get the floor of B (a GC mark). If the merge changes the data of
+A, the replicas of A (its primary too, when the primary is also a replica of A) do a full sync with merge, so they get
+the writes of B as well. A confirms the merge with `+MMMERGED <token>` on the forward link of B (or as the reply to the
+next request, if the link was down), and `repair_pending` of B for A goes back to 0. A new link of B to A after that
+does not merge again. INFO multimaster of A counts the merges in `mm_first_contact_merges`; B counts its requests in
+`mm_first_contact_requests`. End state of a one-way link B -> A: A has the union of both data sets. B has A as
+upstream, so it gets the data of A with its full sync with merge (when A is its primary) and the writes of A from the
+stream. Limit: a merge session of A does not reach the peers of A that are not replicas of A; they get the older writes
+of B only through their own merges with A.
 
 Automatic mesh: with `multi-master-auto-mesh yes` on all masters, one ADD of each new node to one node of the mesh is sufficient. The nodes exchange a table of the members and each node connects to each other node:
 

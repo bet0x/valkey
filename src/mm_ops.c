@@ -4397,9 +4397,11 @@ static size_t mmoMergeCounterRun(mmoKey *k, mmoEntry **e, size_t i, size_t n, ui
  * older than floor, or than the floor of the key (mmOpsKeyFloor(): the marks of this node have the peer marks now), in
  * clock order; the older entries are in the base values. A key that the peer RDB does not have (mmOpsMergeNotePeerKey(),
  * for example a key of a slot that the peer node does not own) keeps its local value, so its entries apply from the
- * local floor. The node then got all writes that are older than floor only for the data of the peer RDB: without
- * cluster mode that is all data, and the GC floor of the node becomes floor. In cluster mode the peer node owns only
- * some slots of this node, so the GC floor of the node does not change, and each kept key that the peer RDB has gets
+ * local floor. The node then got all writes that are older than floor only for the data of the peer RDB: after a full
+ * sync without cluster mode that is all data, and the GC floor of the node becomes floor. In a merge session
+ * (replicationMMMergeKeepsNodeFloor(): cluster mode, where the peer node owns only some slots of this node, or a one-way
+ * link without cluster mode, where the peer does not have the writes of the other origins of this node) the GC floor of
+ * the node does not change, and each kept key that the peer RDB has gets
  * floor as the GC floor of the key (a GC mark at the clock before floor, mmOpsKeyFloor()). A key without a log on both
  * sides needs no floor: its value holds no partial write that is not in a GC mark. Return the number of applied peer
  * entries that this node did not have. */
@@ -4407,6 +4409,7 @@ unsigned long mmOpsMergeEnd(uint64_t floor) {
     if (mmo.merge == NULL) return 0;
     dict *merge = mmo.merge;
     mmo.merge = NULL;
+    int keep_floor = replicationMMMergeKeepsNodeFloor();
     unsigned long applied = 0, changes = 0;
     dictIterator *di = dictGetIterator(merge);
     dictEntry *de;
@@ -4417,7 +4420,7 @@ unsigned long mmOpsMergeEnd(uint64_t floor) {
         mmoEntry **me = mmoKeyArray(m);
         size_t mn = m->n;
         uint64_t kfloor = floor ? mmOpsKeyFloor(dictGetKey(de), sdslen(dictGetKey(de)), m->merge_peer ? floor : mmo.merge_floor) : 0;
-        if (server.cluster_enabled && m->merge_peer && floor > mmo.merge_floor) mmoMarkRaise(dictGetKey(de), sdslen(dictGetKey(de)), floor - 1);
+        if (keep_floor && m->merge_peer && floor > mmo.merge_floor) mmoMarkRaise(dictGetKey(de), sdslen(dictGetKey(de)), floor - 1);
         mmoKeyEmpty(m, 0);
         mmoSeq seq = {0};
         if (mn) {
@@ -4463,7 +4466,7 @@ unsigned long mmOpsMergeEnd(uint64_t floor) {
     dictReleaseIterator(di);
     dictRelease(merge);
     if (applied) serverLog(LL_NOTICE, "MM merge: applied %lu partial writes of both sides in clock order", applied);
-    if (!server.cluster_enabled && floor > mmo.gc_floor) mmo.gc_floor = floor;
+    if (!keep_floor && floor > mmo.gc_floor) mmo.gc_floor = floor;
     return changes;
 }
 
