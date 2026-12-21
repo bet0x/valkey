@@ -1194,6 +1194,19 @@ Rules and limits:
    directions a tombstone stays. When a link goes (the nodes have no common slot after a slot migration), the origin
    sends `REPLCONF mm-unlink`, so the other node no longer waits for its progress (`mm_cluster_unlinks_sent`,
    `mm_cluster_unlinks_received`).
+7. A failover in a peer cluster where the old primary does not come back: when the map shows that the slots of the old
+   primary moved (it owns no slot of this node and its link is down), the frames that wait on the link to it go to the
+   new owner of their slots ("queued frames go to the new owners" in the log), and the link goes. The next map read also
+   reads `CLUSTER NODES`: if the old primary failed (flag `fail`), is a replica, or is not in the cluster, its origin is
+   marked (`mm_mesh_left_origins`), and it loses its progress when no frame of it can arrive, with the rules of item 8
+   of section 10.1 (`mm_mesh_left_dropped`). The GC by progress then continues without waiting for
+   `mvcc-tombstone-max-age`. Its later frames are refused (`-MMLEFT`, `mm_mesh_left_refused`), so an old primary that
+   comes back as a primary for a short time (before the cluster makes it a replica) never brings back a removed key;
+   as a replica it gets its data from the new primary. An old primary without slots that is still an active primary
+   (all its slots moved with a migration) keeps its progress: it sends its frames and then `REPLCONF mm-unlink`.
+   Limit: the sources of a map read are the seed and the primaries of the last map, not the replicas. For a peer
+   cluster with one primary, use the address of a replica as the seed, else the map cannot be read after a failover
+   of that primary.
 6. The convergence check works on each peer link, also with different layouts: the two nodes compare the clock digest
    of their common slots when they processed the same frames with writes into these slots (`digest=` on the
    `mm_origin_N` line of the peer node). A tombstone in a common slot stays until each owner of the slot in all clusters

@@ -1963,6 +1963,7 @@ typedef struct valkeyUpstreamRuntime {
     struct mmPeerCluster *mm_cluster;            /* Cluster mode: the peer cluster of this node. NULL if not known yet. */
     time_t mm_unlink_sent;                       /* Cluster mode: time of REPLCONF mm-unlink before the removal of the link, 0 if not sent. */
     int mm_unlinked;                             /* Cluster mode: 1 if the peer confirmed REPLCONF mm-unlink (or does not support it). */
+    sds mm_node_id;                              /* Cluster mode: the node ID of the peer node in the slot map of its peer cluster, NULL if not known. */
     mmFlowSource mm_flow;                        /* Multi-master flow control: the frames of the queue without ACK. */
     int mm_hold_unsupported;                     /* The peer does not support REPLCONF mm-hold. */
     uint64_t mm_ref_replica;                     /* Client ID of the replica of this node that is this upstream and takes reference frames, 0 if none known. */

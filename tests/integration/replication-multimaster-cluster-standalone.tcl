@@ -755,7 +755,7 @@ start_server {overrides {active-replica yes multi-master yes replica-read-only n
         assert_equal 1 [status $A mm_mesh_left_dropped]
         assert_equal 0 [status $A mm_mesh_left_origins]
         assert_equal 1 [status $A mm_origin_closed]
-        verify_log_message 0 "*Origin $idc: it is a node of the mesh before multi-master-peers*" 0
+        verify_log_message 0 "*Origin $idc: it left the peers of this node*" 0
 
         $C REPLICAOF ADD 127.0.0.1 $pa
         $C SET late v

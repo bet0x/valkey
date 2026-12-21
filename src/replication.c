@@ -1465,6 +1465,7 @@ static void freeUpstreamRuntimeEntry(valkeyUpstreamRuntime *runtime) {
     }
     sdsfree(runtime->peer_origin_id);
     sdsfree(runtime->mm_prev_origin_id);
+    sdsfree(runtime->mm_node_id);
     if (runtime->replay_pending_frames) {
         listRelease(runtime->replay_pending_frames);
         runtime->replay_pending_frames = NULL;
@@ -17711,6 +17712,12 @@ typedef struct mmPeerNode {
     valkeyUpstreamRuntime *runtime;
 } mmPeerNode;
 
+/* A node that left the slot map of its peer cluster while this node had the progress of its origin (gone). */
+typedef struct mmGoneNode {
+    sds origin;
+    char id[CLUSTER_NAMELEN + 1];
+} mmGoneNode;
+
 /* A peer cluster (multi-master-peers, 008): its slot map from CLUSTER SLOTS, and the frames of this node that wait for
  * a new map (after -MMMOVED, or for a slot without a known owner). A standalone seed (no cluster support) is a peer
  * cluster of one node that owns all slots, with its origin ID from MULTIMASTER MYID as node ID (C13). For a standalone
@@ -17748,8 +17755,17 @@ typedef struct mmPeerCluster {
     int refresh;
     int repair;
     list *moved;
+    list *gone;
+    int nodes_sent;
+    sds nodes_reply;
     sds error;
 } mmPeerCluster;
+
+static void mmGoneNodeFree(void *ptr) {
+    mmGoneNode *g = ptr;
+    sdsfree(g->origin);
+    zfree(g);
+}
 
 #define MM_CLUSTER_MAP_TIMEOUT 5
 #define MM_CLUSTER_MAP_MAX_REPLY (16 * 1024 * 1024)
@@ -17969,10 +17985,11 @@ static void mmClusterDropOrigin(sds origin, mmOriginProgress *p, const char *why
     sdsfree(id);
 }
 
-/* Origins of a standalone mesh (REPLICAOF ADD) before multi-master-peers on this standalone node (C13): origin -> 0
- * while its progress stays, or the time when its progress went. The progress of such an origin that is not a peer of
- * the new topology goes when no frame of it can arrive (mmMeshLeftCron()); then its frames are refused until it is the
- * peer of a link of this node, or until mvcc-tombstone-max-age. */
+/* Origins that left the peers of this node (C13): the origins of a standalone mesh (REPLICAOF ADD) before
+ * multi-master-peers on this standalone node, and the origin of a node of a peer cluster that has no slots and failed or
+ * is a replica (mmPeerClusterCheckGone()). origin -> 0 while its progress stays, or the time when its progress went.
+ * The progress of such an origin goes when no frame of it can arrive (mmMeshLeftCron()); then its frames are refused
+ * until it is the peer of a link of this node, or until mvcc-tombstone-max-age. */
 static dict *mm_mesh_left = NULL;
 static time_t mm_mesh_sender_seen = 0;
 static unsigned long long mm_mesh_left_dropped = 0;
@@ -17990,6 +18007,14 @@ static void mmMeshLeftSet(const char *origin, time_t dropped) {
     time_t *v = zmalloc(sizeof(*v));
     *v = dropped;
     dictAdd(mm_mesh_left, key, v);
+}
+
+/* Mark an origin that left. A removed origin (its progress went) stays removed. */
+static void mmMeshLeftMark(const char *origin) {
+    sds key = sdsnew(origin);
+    int known = mm_mesh_left != NULL && dictFind(mm_mesh_left, key) != NULL;
+    sdsfree(key);
+    if (!known) mmMeshLeftSet(origin, 0);
 }
 
 static void mmMeshLeftRemove(const char *origin) {
@@ -18024,14 +18049,14 @@ static void mmMeshLeftMarkAll(void) {
     dictReleaseIterator(di);
 }
 
-/* Each second on an active standalone node with multi-master-peers. Without relay a frame of an origin comes only on a
+/* Each second on an active node with the protocol of peer clusters. Without relay a frame of an origin comes only on a
  * forward link of the origin, or on a forward link of a node that is not a peer here (a node that still has this node
- * as an upstream, which can also relay). The progress of an origin of the old mesh goes when it is not the peer of a
- * link, no forward link of it is connected, no forward link of a node that is not a peer was connected for repl-timeout
- * seconds, and no frame or heartbeat of it came for repl-timeout seconds. A node of the old mesh that comes back with old
- * frames gets them refused (replicationMMMeshLeftRefused()), so a frame older than a removed tombstone never applies. */
+ * as an upstream, which can also relay). The progress of a marked origin goes when it is not the peer of a link, no
+ * forward link of it is connected, no forward link of a node that is not a peer was connected for repl-timeout seconds,
+ * and no frame or heartbeat of it came for repl-timeout seconds. A marked node that comes back with old frames gets them
+ * refused (mmMeshLeftRefused()), so a frame older than a removed tombstone never applies. */
 static void mmMeshLeftCron(void) {
-    if (server.cluster_enabled || mm_mesh_left == NULL || dictSize(mm_mesh_left) == 0) return;
+    if (mm_mesh_left == NULL || dictSize(mm_mesh_left) == 0) return;
     listIter li;
     listNode *ln;
     listRewind(server.clients, &li);
@@ -18055,7 +18080,7 @@ static void mmMeshLeftCron(void) {
         if (p == NULL || mmPeerLinkOf(origin) || server.unixtime - mm_mesh_sender_seen <= server.repl_timeout ||
             server.unixtime - p->updated <= server.repl_timeout)
             continue;
-        mmClusterDropOrigin(origin, p, "it is a node of the mesh before multi-master-peers, and no frame of it can arrive now");
+        mmClusterDropOrigin(origin, p, "it left the peers of this node, and no frame of it can arrive now");
         *(time_t *)dictGetVal(de) = server.unixtime;
         mm_mesh_left_dropped++;
     }
@@ -18064,7 +18089,7 @@ static void mmMeshLeftCron(void) {
 
 /* Return 1 if a frame of origin must be refused: the progress of the origin went with mmMeshLeftCron(). */
 static int mmMeshLeftRefused(const char *origin) {
-    if (server.cluster_enabled || mm_mesh_left == NULL || !mmStandalonePeers()) return 0;
+    if (mm_mesh_left == NULL || !mmClusterProto()) return 0;
     sds key = sdsnew(origin);
     dictEntry *de = dictFind(mm_mesh_left, key);
     sdsfree(key);
@@ -18073,8 +18098,9 @@ static int mmMeshLeftRefused(const char *origin) {
     mm_mesh_left_refused++;
     if (server.unixtime - logged >= 10) {
         logged = server.unixtime;
-        serverLog(LL_WARNING, "A frame of origin %s is refused: it is a node of the mesh before multi-master-peers, and its progress "
-                              "went. Remove the upstreams of that node (REPLICAOF NO ONE), or add it to multi-master-peers.",
+        serverLog(LL_WARNING, "A frame of origin %s is refused: it left the peers of this node, and its progress went. A node of the mesh "
+                              "before multi-master-peers: remove its upstreams (REPLICAOF NO ONE), or add it to multi-master-peers. "
+                              "An old primary of a peer cluster: it gets its data from the new primary when it is a replica.",
                   origin);
     }
     return 1;
@@ -18083,7 +18109,6 @@ static int mmMeshLeftRefused(const char *origin) {
 /* The mm-mesh-left AUX value: "*" on a standalone multi-master node without multi-master-peers (each origin of its
  * progress is an origin of a mesh), else the marked and the removed origins, NULL if none. */
 sds replicationMMMeshLeftAux(void) {
-    if (server.cluster_enabled) return NULL;
     if (!mmClusterProto()) return sdsnew("*");
     if (mm_mesh_left == NULL || dictSize(mm_mesh_left) == 0) return NULL;
     sds aux = sdsempty();
@@ -18095,10 +18120,10 @@ sds replicationMMMeshLeftAux(void) {
     return aux;
 }
 
-/* Load the mm-mesh-left AUX value of the RDB of this node at startup, on a standalone node with multi-master-peers: "*"
- * (a restart from the RDB of a mesh with multi-master-peers in the config) marks each origin of the loaded progress. */
+/* Load the mm-mesh-left AUX value of the RDB of this node at startup, with the protocol of peer clusters: "*" (a restart
+ * from the RDB of a mesh with multi-master-peers in the config) marks each origin of the loaded progress. */
 static void mmMeshLeftLoad(const rdbSaveInfo *rsi) {
-    if (server.cluster_enabled || !mmClusterProto() || rsi == NULL || rsi->mm_mesh_left_aux == NULL) return;
+    if (!mmClusterProto() || rsi == NULL || rsi->mm_mesh_left_aux == NULL) return;
     mmMeshLeftClear();
     if (!strcmp(rsi->mm_mesh_left_aux, "*")) {
         mmMeshLeftMarkAll();
@@ -19169,6 +19194,9 @@ static void mmPeerClusterCloseConn(mmPeerCluster *pc) {
     pc->mmid_sent = 0;
     sdsfree(pc->mmid_reply);
     pc->mmid_reply = NULL;
+    pc->nodes_sent = 0;
+    sdsfree(pc->nodes_reply);
+    pc->nodes_reply = NULL;
     pc->probe = -1;
 }
 
@@ -19184,6 +19212,7 @@ static void mmPeerClusterFree(mmPeerCluster *pc) {
     sdsfree(pc->follow_host);
     zfree(pc->owner);
     listRelease(pc->moved);
+    listRelease(pc->gone);
     sdsfree(pc->rbuf);
     sdsfree(pc->seed_host);
     sdsfree(pc->conn_host);
@@ -19360,10 +19389,11 @@ static int mmPeerClusterEndpointKnown(const char *host, size_t len) {
  * of the peer cluster. A map with a node of this cluster or of another peer cluster is refused. A node without an
  * endpoint (a node that never got a MEET does not know its own address) gets the "ip" or "hostname" of its extra
  * fields; if it has none and it is the node that sent the reply (CLUSTER MYID, or its port when that reply is not
- * known), it gets the address that the map was read from. Other nodes without an endpoint are not used. */
+ * known), it gets the address that the map was read from. Other nodes without an endpoint are not used.
+ * Return C_ERR if the map is refused. */
 static void mmPeerClusterStandaloneReplaced(mmPeerCluster *pc, mmPeerNode *old, mmPeerNode *now);
 
-static void mmPeerClusterApplyMap(mmPeerCluster *pc, const char *buf, size_t buflen, int standalone) {
+static int mmPeerClusterApplyMap(mmPeerCluster *pc, const char *buf, size_t buflen, int standalone) {
     mmResp r = {buf, buf + buflen};
     char type;
     long long num, ranges;
@@ -19448,7 +19478,7 @@ static void mmPeerClusterApplyMap(mmPeerCluster *pc, const char *buf, size_t buf
         zfree(owner);
         mmPeerClusterFreeNodes(nodes, count);
         mmPeerClusterFail(pc, err);
-        return;
+        return C_ERR;
     }
     int changed = pc->owner == NULL || count != pc->nodes_count;
     for (int slot = 0; !changed && slot < CLUSTER_SLOTS; slot++) {
@@ -19493,9 +19523,72 @@ static void mmPeerClusterApplyMap(mmPeerCluster *pc, const char *buf, size_t buf
                   "until the primary knows its address (CLUSTER MEET or cluster-announce-ip).",
                   pc->seed_host, pc->seed_port, unknown);
     mmClusterSyncTargets();
+    return C_OK;
 }
 
 #define MM_CLUSTER_MAX_ALTS 16
+
+/* The state of node id in the text of a CLUSTER NODES reply: "absent" if the node is not in the cluster, "failed" or
+ * "a replica" for such a node, NULL for another node (an active primary can still send frames). */
+static const char *mmClusterNodesGoneState(const char *text, size_t len, const char *id) {
+    const char *p = text, *end = text + len;
+    while (p < end) {
+        const char *eol = memchr(p, '\n', end - p);
+        if (eol == NULL) eol = end;
+        if (eol - p > CLUSTER_NAMELEN && !memcmp(p, id, CLUSTER_NAMELEN) && p[CLUSTER_NAMELEN] == ' ') {
+            const char *f = memchr(p + CLUSTER_NAMELEN + 1, ' ', eol - p - CLUSTER_NAMELEN - 1);
+            if (f == NULL) return NULL;
+            f++;
+            const char *fend = memchr(f, ' ', eol - f);
+            if (fend == NULL) fend = eol;
+            while (f < fend) {
+                const char *c = memchr(f, ',', fend - f);
+                if (c == NULL) c = fend;
+                if (c - f == 4 && !memcmp(f, "fail", 4)) return "failed";
+                if (c - f == 5 && !memcmp(f, "slave", 5)) return "a replica";
+                f = c + 1;
+            }
+            return NULL;
+        }
+        p = eol + 1;
+    }
+    return "absent";
+}
+
+/* The gone origins of a peer cluster (mmPeerClusterGoneAdd()) after a map read with CLUSTER NODES:
+ * - an entry goes when this node has no progress of the origin, the origin is the peer of a link, or its node is in
+ *   the map again
+ * - if the node failed, is a replica, or is not in the cluster, it cannot send frames as an active primary: the origin
+ *   is marked (mmMeshLeftMark()), and its progress goes when no frame of it can arrive (mmMeshLeftCron())
+ * - else (an active primary without slots, which still sends its queued frames and then mm-unlink) the entry stays */
+static void mmPeerClusterCheckGone(mmPeerCluster *pc, sds nodes) {
+    mmResp r = {nodes, nodes + sdslen(nodes)};
+    char type;
+    long long num;
+    const char *text;
+    size_t len;
+    if (mmRespRead(&r, &type, &num, &text, &len) != C_OK || type != '$' || text == NULL) return;
+    int known = 0;
+    for (int i = 0; !known && i < pc->nodes_count; i++) known = memmem(text, len, pc->nodes[i].id, CLUSTER_NAMELEN) != NULL;
+    if (!known) return;
+    listIter li;
+    listNode *ln;
+    listRewind(pc->gone, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        mmGoneNode *g = listNodeValue(ln);
+        if (mmOriginProgressLookup(g->origin, 0) == NULL || mmClusterIsPeerOrigin(g->origin) ||
+            mmPeerClusterNodeOfId(pc->nodes, pc->nodes_count, g->id) >= 0) {
+            listDelNode(pc->gone, ln);
+            continue;
+        }
+        const char *state = mmClusterNodesGoneState(text, len, g->id);
+        if (state == NULL) continue;
+        serverLog(LL_NOTICE, "Peer cluster %s:%d: node %s (origin %s) has no slots and is %s. Its progress goes when no frame of it can arrive.",
+                  pc->seed_host, pc->seed_port, g->id, g->origin, !strcmp(state, "absent") ? "not in the cluster" : state);
+        mmMeshLeftMark(g->origin);
+        listDelNode(pc->gone, ln);
+    }
+}
 
 /* A node of a standalone peer cluster answered MULTIMASTER MYID with -MMREPLICA <origin>: it is a replica, so
  * multi-master is not active on it. It has no links and no queued frames, and it sends no frame until it is a primary
@@ -19654,6 +19747,13 @@ static void mmPeerClusterReadHandler(connection *conn) {
             sdsrange(pc->rbuf, len, -1);
             continue;
         }
+        if (pc->nodes_sent && !pc->auth_sent && !pc->myid_sent) {
+            pc->nodes_sent = 0;
+            sdsfree(pc->nodes_reply);
+            pc->nodes_reply = pc->rbuf[0] == '$' ? sdsnewlen(pc->rbuf, len) : NULL;
+            sdsrange(pc->rbuf, len, -1);
+            continue;
+        }
         if (pc->mmid_sent == 1) {
             pc->mmid_reply = sdsnewlen(pc->rbuf, len);
             pc->mmid_sent = 2;
@@ -19693,8 +19793,11 @@ static void mmPeerClusterReadHandler(connection *conn) {
             return;
         }
         sds reply = sdsnewlen(pc->rbuf, len);
+        sds nodes = pc->nodes_reply;
+        pc->nodes_reply = NULL;
         mmPeerClusterCloseConn(pc);
-        mmPeerClusterApplyMap(pc, reply, sdslen(reply), 0);
+        if (mmPeerClusterApplyMap(pc, reply, sdslen(reply), 0) == C_OK && nodes) mmPeerClusterCheckGone(pc, nodes);
+        sdsfree(nodes);
         sdsfree(reply);
         return;
     }
@@ -19719,6 +19822,10 @@ static void mmPeerClusterConnected(connection *conn) {
     }
     req = sdscat(req, "*2\r\n$7\r\nCLUSTER\r\n$4\r\nMYID\r\n");
     pc->myid_sent = 1;
+    if (pc->probe < 0 && !pc->standalone_map && listLength(pc->gone) > 0) {
+        req = sdscat(req, "*2\r\n$7\r\nCLUSTER\r\n$5\r\nNODES\r\n");
+        pc->nodes_sent = 1;
+    }
     req = sdscat(req, "*2\r\n$7\r\nCLUSTER\r\n$5\r\nSLOTS\r\n");
     ssize_t written = connWrite(conn, req, sdslen(req));
     int ok = written == (ssize_t)sdslen(req);
@@ -19815,6 +19922,54 @@ static void mmPeerClusterStandaloneReplaced(mmPeerCluster *pc, mmPeerNode *old, 
     pc->repair = 1;
 }
 
+/* The link to a node of a peer cluster is down, and the node owns no slot of this node now: a failover or a slot
+ * migration in the peer cluster moved its slots. The queued frames of the link wait for the map of the peer cluster
+ * (pc->moved), so they go to the new owner of their slots as moved frames (a frame that the old node applied applies
+ * again with LWW). Frames of the link that the queue cap dropped go to the new owners with a merge (pc->repair). */
+static void mmPeerClusterTakeQueue(mmPeerCluster *pc, valkeyUpstreamRuntime *runtime) {
+    unsigned long frames = 0;
+    if (runtime->replay_pending_frames) {
+        listIter li;
+        listNode *ln;
+        listRewind(runtime->replay_pending_frames, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            rreplayPendingFrame *entry = listNodeValue(ln);
+            mmPeerClusterParkFrame(pc, sdsdup(entry->frame), entry->replay_id);
+            frames++;
+        }
+        upstreamRuntimeAppliedReset(runtime);
+        listEmpty(runtime->replay_pending_frames);
+    }
+    if (runtime->replay_fullsync_required) {
+        runtime->replay_fullsync_required = 0;
+        mmClusterNoteLost(pc, 0);
+    }
+    serverLog(LL_NOTICE, "Link %s:%d is down, and the node owns no slot of this node now: its %lu queued frames go to the new owners of their slots.",
+              runtime->host, runtime->port, frames);
+}
+
+/* The link to a node of a peer cluster goes, and the node is not in the slot map of its peer cluster (a failover, or a
+ * slot migration of all its slots). If this node has the progress of the origin of the link, the origin is gone: the
+ * next map read also reads CLUSTER NODES. If that node failed, is a replica, or is not in the cluster, it cannot send
+ * frames as an active primary, and its origin is marked (mmPeerClusterCheckGone()). */
+static void mmPeerClusterGoneAdd(mmPeerCluster *pc, valkeyUpstreamRuntime *runtime) {
+    sds origin = runtime->peer_origin_id ? runtime->peer_origin_id : runtime->mm_prev_origin_id;
+    if (pc->standalone_map || runtime->mm_node_id == NULL || sdslen(runtime->mm_node_id) != CLUSTER_NAMELEN || origin == NULL ||
+        !strcasecmp(origin, server.mm_origin_id) || mmOriginProgressLookup(origin, 0) == NULL)
+        return;
+    listIter li;
+    listNode *ln;
+    listRewind(pc->gone, &li);
+    while ((ln = listNext(&li)) != NULL)
+        if (!strcasecmp(((mmGoneNode *)listNodeValue(ln))->origin, origin)) return;
+    mmGoneNode *g = zmalloc(sizeof(*g));
+    g->origin = sdsdup(origin);
+    memcpy(g->id, runtime->mm_node_id, CLUSTER_NAMELEN);
+    g->id[CLUSTER_NAMELEN] = '\0';
+    listAddNodeTail(pc->gone, g);
+    pc->refresh = 1;
+}
+
 /* Remove the links to the nodes of a peer cluster, and their queues. */
 static void mmPeerClusterRemoveRuntimes(mmPeerCluster *pc) {
     listNode *ln = listFirst(server.upstream_runtime);
@@ -19864,6 +20019,8 @@ static void mmClusterSyncPeerList(void) {
             pc->refresh = 1;
             pc->moved = listCreate();
             pc->moved->free = freeRReplayPendingFrame;
+            pc->gone = listCreate();
+            pc->gone->free = mmGoneNodeFree;
             serverLog(LL_NOTICE, "Peer cluster %s:%d added.", pc->seed_host, pc->seed_port);
         }
         listAddNodeTail(server.mm_peer_clusters, pc);
@@ -19960,7 +20117,12 @@ static void mmClusterSyncTargets(void) {
                 listNode *rln = findUpstreamRuntimeNode(node->host, node->port);
                 if (rln) node->runtime = listNodeValue(rln);
             }
-            if (node->runtime) node->runtime->mm_cluster = pc;
+            if (node->runtime == NULL) continue;
+            node->runtime->mm_cluster = pc;
+            if (node->runtime->mm_node_id == NULL || strcmp(node->runtime->mm_node_id, node->id)) {
+                sdsfree(node->runtime->mm_node_id);
+                node->runtime->mm_node_id = sdsnew(node->id);
+            }
         }
         for (int slot = 0; slot < CLUSTER_SLOTS; slot++)
             if (own[slot / 8] & (1 << (slot % 8))) mmPeerClusterOwner(pc, slot);
@@ -19997,12 +20159,17 @@ static void mmClusterSyncTargets(void) {
             }
             queued = 0;
         }
+        if (!owner && pc && (queued || runtime->replay_fullsync_required) && !upstreamRuntimeLinkIsUp(runtime)) {
+            mmPeerClusterTakeQueue(pc, runtime);
+            queued = 0;
+        }
         if (owner || queued) {
             runtime->mm_unlink_sent = 0;
             runtime->mm_unlinked = 0;
         } else {
             runtime->repair_pending = 0;
             if (mmClusterUnlinkReady(runtime, idx >= 0)) {
+                if (pc && idx < 0) mmPeerClusterGoneAdd(pc, runtime);
                 serverLog(LL_NOTICE, "Link %s:%d removed: the node owns no slot of this node.", runtime->host, runtime->port);
                 listDelNode(server.upstream_runtime, ln);
                 freeUpstreamRuntimeEntry(runtime);
@@ -24648,7 +24815,7 @@ void rreplayCommand(client *c) {
             return;
         }
         if (mmMeshLeftRefused(origin_uuid)) {
-            addReplyErrorFormat(c, "-MMLEFT %s the origin left the mesh before multi-master-peers", origin_uuid);
+            addReplyErrorFormat(c, "-MMLEFT %s the origin left the peers of this node", origin_uuid);
             return;
         }
     }

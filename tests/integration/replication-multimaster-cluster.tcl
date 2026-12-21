@@ -2567,6 +2567,7 @@ mm_start_two_clusters 1 1 1 0 {tags {"repl external:skip cluster"}} {
 mm_start_two_clusters 1 0 3 1 {tags {"repl external:skip cluster"}} {
     test "MM cluster: a link error starts a read of the slot map of the peer cluster at once" {
         R 0 CONFIG SET multi-master-peers-map-interval 3600
+        R 0 CONFIG SET repl-timeout 5
         wait_for_condition 100 100 {
             [mm_cluster_peers_ready 0 1] && [s 0 upstream_runtime_entries] == 3 && [s 0 active_upstream_runtime_links] == 3
         } else {
@@ -2574,11 +2575,48 @@ mm_start_two_clusters 1 0 3 1 {tags {"repl external:skip cluster"}} {
         }
         after 1500
         set reads [s 0 mm_cluster_map_reads]
+        set ::mm_gone_origin [mm_origin_id_of 1]
         exec kill -9 [srv -1 pid]
         wait_for_condition 25 100 {
             [s 0 mm_cluster_map_reads] > $reads
         } else {
             fail "the link error did not start a map read: [s 0 mm_cluster_map_reads] reads, $reads before"
         }
+    }
+
+    test "MM cluster: the frames for an old primary that does not come back go to the new owner, and its origin no longer holds the GC" {
+        set old $::mm_gone_origin
+        set tag [mm_key_in_slot gone: 100]
+        for {set i 0} {$i < 20} {incr i} {
+            R 0 SET "{$tag}:$i" "g$i"
+        }
+        R 0 SET "{$tag}:del" x
+        R 0 DEL "{$tag}:del"
+        wait_for_condition 200 100 {
+            [lindex [R 4 ROLE] 0] eq "master" && [s -4 multi_master] == 1
+        } else {
+            fail "the replica of B0 did not become the primary"
+        }
+        wait_for_condition 200 100 {
+            [s 0 upstream_runtime_entries] == 3 && [s 0 active_upstream_runtime_links] == 3 && [R 4 GET "{$tag}:19"] eq "g19"
+        } else {
+            fail "A0 still has a link to the old primary: [R 0 INFO replication multimaster]"
+        }
+        for {set i 0} {$i < 20} {incr i} {
+            assert_equal "g$i" [R 4 GET "{$tag}:$i"]
+        }
+        verify_log_message 0 "*is down, and the node owns no slot of this node now: its * queued frames go to the new owners*" 0
+        wait_for_condition 300 100 {
+            [s 0 mm_mesh_left_dropped] == 1 && [lsearch [mm_origin_ids 0] $old] < 0
+        } else {
+            fail "the progress of the old primary stays on A0: [R 0 INFO replication multimaster]"
+        }
+        wait_for_condition 300 100 {
+            [mm_cluster_no_tombstones 0 1] && [mm_cluster_no_tombstones 2 3]
+        } else {
+            fail "the GC by progress does not remove the tombstone: [R 0 INFO replication multimaster]"
+        }
+        assert_equal {} [R 0 GET "{$tag}:del"]
+        assert_equal {} [R 4 GET "{$tag}:del"]
     }
 }
