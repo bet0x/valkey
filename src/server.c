@@ -7094,6 +7094,7 @@ static sds genMultiMasterInfoString(sds info) {
             "mm_merge_changes_last:%llu\r\n", server.mm_merge_changes_last,
             "mm_merge_last_ms:%lld\r\n", server.mm_merge_last_ms,
             "mm_merge_replid_changes:%llu\r\n", server.mm_merge_replid_changes,
+            "mm_kept_replica_psyncs:%llu\r\n", server.mm_kept_replica_psyncs,
             "mvcc_rdb_clock_max_entries:%lld\r\n", server.mvcc_rdb_clock_max_entries,
             "mvcc_rdb_clock_entries_dropped_last_save:%llu\r\n", server.mvcc_rdb_clock_entries_dropped_last_save,
             "rreplay_dedupe_entries:%lu\r\n", server.rreplay_seen ? dictSize(server.rreplay_seen) : 0,

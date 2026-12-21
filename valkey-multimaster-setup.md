@@ -874,6 +874,15 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
       the local command does. The flush in a full sync with merge fires neither: the merge builds the indexes again.
     - Limits: each merge builds all indexes again (an incremental update after a merge is open, T-317). A `SET` over
       an indexed hash (also without multi-master) leaves the old entry in the index (T-312).
+29. A drop of the primary link continues with a partial sync, also in a cycle of primaries (A and B replicate from each
+    other, a mesh). After a drop of a link that was up, a node with more than one upstream connects to the same primary
+    again: that primary has the replication ID and the backlog of the stream, so a `PSYNC` continues it. Only an error
+    of that connection (the primary is down, a handshake error or timeout) or a timeout of the link (a stalled primary,
+    `repl-timeout`) makes the next upstream the primary (a full sync with merge, each node has its own replication ID).
+    A full sync with merge that changes the data gives the node a new replication ID and closes its replicas, but not
+    its own primary when that primary is also its replica: that replica follows the old ID. After a drop of its link it
+    continues with a `PSYNC` with the old ID (only the same origin and the same process of it: a restarted node does a
+    full sync with merge). `INFO multimaster`: `mm_kept_replica_psyncs` (such `PSYNC`s that the node accepted).
 
 ## 10) Multi-master between clusters (cluster mode)
 

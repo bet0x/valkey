@@ -1457,6 +1457,8 @@ typedef struct ClientReplicationData {
     unsigned long long mm_skip_note_id;        /* Primary link: the replay id of mm_skip_note. */
     char mm_skip_note[CONFIG_RUN_ID_SIZE + 1]; /* Primary link: the origin of the frame that the stream proxy feeds next,
                                                   empty if none. */
+    char mm_follow_replid[CONFIG_RUN_ID_SIZE + 1]; /* Replica: the replication ID of this node in the last +FULLRESYNC
+                                                      or +CONTINUE to it, empty if none. */
 } ClientReplicationData;
 
 #define MM_SKIP_PLAN_IOV 256
@@ -2699,6 +2701,8 @@ struct valkeyServer {
     unsigned long long mm_merge_changes_last;                    /* Changes that the last full sync with merge made to the local data. */
     long long mm_merge_last_ms;                                  /* Time of the merge step of the last full sync with merge. */
     unsigned long long mm_merge_replid_changes;                  /* Merges with changes: each one gave this node a new replication ID. */
+    unsigned long long mm_kept_replica_psyncs;                   /* PSYNCs accepted with the ID that a replica followed when a merge changed the
+                                                                    ID of this node (the primary of this node, not disconnected by the merge). */
     int mm_loaded_shutdown_save;                                 /* 1 if the RDB loaded at startup was the last save before a shutdown of this node. */
     int mm_restart_repair;                                       /* Repair after a restart that can have lost queued frames: 0 none, 1 merge from each upstream, 2 the upstreams merge from this node. */
     uint64_t mvcc_gc_progress_clock;                             /* Last clock up to which each node of the mesh applied all frames. 0 if not known. */
@@ -4089,6 +4093,7 @@ long long getPsyncInitialOffset(void);
 int replicationSetupReplicaForFullResync(client *replica, long long offset);
 void changeReplicationId(void);
 void clearReplicationId2(void);
+void replicationMMKeptReplicasClear(void);
 void createReplicationBacklog(void);
 void freeReplicationBacklog(void);
 void replicationCachePrimaryUsingMyself(void);

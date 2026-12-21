@@ -1970,51 +1970,109 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 }
 }
 
-# B replicates from A (and sends its writes to A on its forward link), so the stream of A brings the writes of B back to
-# B. A does not replicate from B, so the replication ID of A stays and B continues with a PSYNC after a drop.
+# Kill the primary link of node n k times while the nodes of ws write: each drop continues with a PSYNC.
+proc mmf_kill_primary_link {n k} {
+    for {set i 0} {$i < $k} {incr i} {
+        after 30
+        $n client kill type master
+        wait_for_condition 100 20 {[status $n master_link_status] eq {up}} else { fail "the node did not reconnect" }
+    }
+}
+
+# The sum of a field of INFO stats over the nodes.
+proc mmf_stat_sum {nodes field} {
+    set sum 0
+    foreach n $nodes { incr sum [status $n $field] }
+    return $sum
+}
+
+# A and B replicate from each other (a cycle of primaries), and the stream of each node brings the writes of the other
+# node back to it. Both nodes have keys before the links, so the merge of B gives B a new replication ID while A, the
+# primary of B, is a replica of B: A stays connected and follows the old ID of B. A drop of the primary link of A
+# continues with a PSYNC at the offset of B with that ID, and each later drop with the new ID.
 start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
 start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
     set A [srv -1 client]
     set B [srv 0 client]
     foreach n [list $A $B] { $n select 9 }
+    $A set e:pre:a 1
+    $B set e:pre:b 1
+    $A replicaof add [srv 0 host] [srv 0 port]
+    wait_for_condition 100 100 {[status $A master_link_status] eq {up}} else { fail "A did not connect" }
+    set changes [mmf_count $B mm_merge_replid_changes]
     $B replicaof add [srv -1 host] [srv -1 port]
-    wait_for_condition 100 100 {[status $B master_link_status] eq {up} && [mmf_info $B active_upstream_runtime_links] == 1} else {
-        fail "B did not connect"
-    }
-    $B set e:ready 1
-    wait_for_condition 100 50 {[$A get e:ready] eq {1}} else { fail "A did not get the write of B" }
+    mmf_ref_ready [list $A $B] e:ready
 
-    test {MM echo skip: a PSYNC after a drop of the primary link continues at the offset of the primary, without a lost or a doubled frame} {
-        set full [status $A sync_full]
-        set partial [status $A sync_partial_ok]
-        set echo [mmf_count $B mm_rx_echo_frames]
-        set rx [mmf_count $B mm_rx_skip_bytes]
+    test {MM echo skip: a PSYNC after a drop of the primary link in a cycle of 2 primaries continues at the offset of the primary, without a lost or a doubled frame} {
+        assert_equal [srv 0 port] [status $A master_port]
+        assert_equal [srv -1 port] [status $B master_port]
+        assert_morethan [mmf_count $B mm_merge_replid_changes] $changes
+        set full [mmf_stat_sum [list $A $B] sync_full]
+        set partial [status $B sync_partial_ok]
+        set kept [mmf_count $B mm_kept_replica_psyncs]
+        set echo [mmf_count $A mm_rx_echo_frames]
+        set rx [mmf_count $A mm_rx_skip_bytes]
         set ws [lmap idx {-1 0} {mmf_writes $idx 3000 [list incr e:drop]}]
-        for {set i 0} {$i < 3} {incr i} {
-            after 30
-            $B client kill type master
-            wait_for_condition 100 20 {[status $B master_link_status] eq {up}} else { fail "B did not reconnect" }
-        }
-        set sleeper [mmf_sleep 0 1]
+        mmf_kill_primary_link $A 3
+        set sleeper [mmf_sleep -1 1]
         set big [string repeat x 2000]
-        set wbig [mmf_writes -1 3000 [list set e:big:@ $big]]
+        set wbig [mmf_writes 0 3000 [list set e:big:@ $big]]
         foreach w $ws { mmf_read_all $w 3000 }
         mmf_read_all $wbig 3000
         $sleeper read
         $sleeper close
-        assert_equal 12000 [mmf_read_all [mmf_writes 0 6000 {incr e:drop}] 6000]
+        assert_equal 12000 [mmf_read_all [mmf_writes -1 6000 {incr e:drop}] 6000]
         wait_for_condition 200 50 {
             [$A get e:drop] == 12000 && [$B get e:drop] == 12000 && [$A dbsize] == [$B dbsize] &&
             [status $A mm_pending_frames] == 0 && [status $B mm_pending_frames] == 0 &&
+            [status $A slave_repl_offset] == [status $B master_repl_offset] &&
             [status $B slave_repl_offset] == [status $A master_repl_offset]
         } else {
-            fail "B lost writes or has another offset: [$A get e:drop] [$B get e:drop] offsets [status $B slave_repl_offset] [status $A master_repl_offset]"
+            fail "A lost writes or has another offset: [$A get e:drop] [$B get e:drop] offsets [status $A slave_repl_offset] [status $B master_repl_offset]"
         }
-        assert_equal $full [status $A sync_full]
-        assert_equal [expr {$partial + 3}] [status $A sync_partial_ok]
-        assert_equal $echo [mmf_count $B mm_rx_echo_frames]
-        assert_morethan [mmf_count $B mm_rx_skip_bytes] $rx
+        assert_equal $full [mmf_stat_sum [list $A $B] sync_full]
+        assert_equal [expr {$partial + 3}] [status $B sync_partial_ok]
+        assert_equal [expr {$kept + 1}] [mmf_count $B mm_kept_replica_psyncs]
+        assert_equal [srv 0 port] [status $A master_port]
+        assert_equal $echo [mmf_count $A mm_rx_echo_frames]
+        assert_morethan [mmf_count $A mm_rx_skip_bytes] $rx
         wait_for_digest_match [list $A $B]
     }
+}
+}
+
+# A full mesh of 3 nodes (each node replicates from both others): a drop of the primary link of a node under writes on
+# all nodes continues with a PSYNC to the same primary, without a lost or a doubled write.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    set A [srv -2 client]
+    set B [srv -1 client]
+    set C [srv 0 client]
+    set nodes [list $A $B $C]
+    foreach n $nodes { $n select 9 }
+    mmf_mesh [list [list $A [srv -2 host] [srv -2 port]] [list $B [srv -1 host] [srv -1 port]] [list $C [srv 0 host] [srv 0 port]]]
+    mmf_ref_ready $nodes e:ready
+
+    test {MM mesh: a drop of the primary link in a mesh of 3 nodes continues with a PSYNC to the same primary, without a lost or a doubled write} {
+        set full [mmf_stat_sum $nodes sync_full]
+        set partial [mmf_stat_sum $nodes sync_partial_ok]
+        set primary [status $B master_port]
+        set ws [lmap idx {-2 -1 0} {mmf_writes $idx 3000 [list incr e:drop]}]
+        mmf_kill_primary_link $B 3
+        foreach w $ws { mmf_read_all $w 3000 }
+        wait_for_condition 200 50 {
+            [$A get e:drop] == 9000 && [$B get e:drop] == 9000 && [$C get e:drop] == 9000 &&
+            [$A dbsize] == [$B dbsize] && [$B dbsize] == [$C dbsize] &&
+            [status $A mm_pending_frames] == 0 && [status $B mm_pending_frames] == 0 && [status $C mm_pending_frames] == 0
+        } else {
+            fail "a node lost writes: [$A get e:drop] [$B get e:drop] [$C get e:drop]"
+        }
+        assert_equal $full [mmf_stat_sum $nodes sync_full]
+        assert_equal [expr {$partial + 3}] [mmf_stat_sum $nodes sync_partial_ok]
+        assert_equal $primary [status $B master_port]
+        wait_for_digest_match $nodes
+    }
+}
 }
 }

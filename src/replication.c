@@ -2377,6 +2377,8 @@ static void mvccResetSlotFlushClocks(void);
 static int mvccTieBreakEqual(const char *a, const char *b);
 static void replicationMMBeforeMerge(void);
 static void replicationMMAfterMerge(void);
+static void replicationMMReplicaFollows(client *replica);
+static int replicationMMKeptReplicaMatch(client *c, const char *replid);
 static int mvccIsSequenceObject(robj *o);
 static void mvccRepairSequenceKey(int dbid, robj *keyobj);
 static void mvccMergePendingCollections(const rdbSaveInfo *rsi);
@@ -18806,6 +18808,7 @@ int replicationSetupReplicaForFullResync(client *replica, long long offset) {
             return C_ERR;
         }
     }
+    replicationMMReplicaFollows(replica);
     return C_OK;
 }
 
@@ -18827,7 +18830,8 @@ int primaryTryPartialResynchronization(client *c, long long psync_offset) {
      *
      * Note that there are two potentially valid replication IDs: the ID1
      * and the ID2. The ID2 however is only valid up to a specific offset. */
-    if (strcasecmp(primary_replid, server.replid) &&
+    int mm_kept = strcasecmp(primary_replid, server.replid) && replicationMMKeptReplicaMatch(c, primary_replid);
+    if (!mm_kept && strcasecmp(primary_replid, server.replid) &&
         (strcasecmp(primary_replid, server.replid2) || psync_offset > server.second_replid_offset)) {
         /* Replid "?" is used by replicas that want to force a full resync. */
         if (primary_replid[0] != '?') {
@@ -18916,6 +18920,14 @@ int primaryTryPartialResynchronization(client *c, long long psync_offset) {
         freeClientAsync(c);
         return C_OK;
     }
+    if (mm_kept) {
+        server.mm_kept_replica_psyncs++;
+        serverLog(LL_NOTICE,
+                  "Partial resynchronization of replica %s with the replication ID %s, which it followed when the "
+                  "multi-master merge changed the ID of this node. It continues with the ID %s.",
+                  replicationGetReplicaName(c), primary_replid, server.replid);
+    }
+    replicationMMReplicaFollows(c);
 
     /* Initialize compression after +CONTINUE (plaintext) and before
      * addReplyReplicationBacklog so backlog data goes through the compressed
@@ -22616,6 +22628,7 @@ void updateReplicasWaitingBgsave(int bgsaveerr, int type) {
 void changeReplicationId(void) {
     getRandomHexChars(server.replid, CONFIG_RUN_ID_SIZE);
     server.replid[CONFIG_RUN_ID_SIZE] = '\0';
+    replicationMMKeptReplicasClear();
 }
 
 /* Clear (invalidate) the secondary replication ID. This happens, for
@@ -22859,6 +22872,69 @@ static int replicaIsNode(client *replica, const char *host, int port) {
     return addr != NULL && !strcasecmp(addr, host);
 }
 
+/* Multi-master: a replica that a full sync with merge with changes did not disconnect (the primary of this node). It
+ * continues the stream of this node with the replication ID that it followed, so it can continue it with a PSYNC with
+ * that ID after a drop of its link. The ID of the origin and the boot of its process identify it: a restarted replica
+ * has a new boot, and its first sync is a full sync with merge. */
+typedef struct mmKeptReplica {
+    char uuid[CONFIG_RUN_ID_SIZE + 1];
+    unsigned long long boot;
+    char replid[CONFIG_RUN_ID_SIZE + 1];
+} mmKeptReplica;
+
+#define MM_KEPT_REPLICAS_MAX 4
+static mmKeptReplica mm_kept_replicas[MM_KEPT_REPLICAS_MAX];
+static int mm_kept_replicas_count = 0;
+
+/* Forget the kept replicas: the replication ID of this node changed for another cause than a merge. */
+void replicationMMKeptReplicasClear(void) {
+    mm_kept_replicas_count = 0;
+}
+
+/* Remove the kept replica entry of the origin uuid, if there is one. */
+static void replicationMMKeptReplicaRemove(const char *uuid) {
+    for (int i = 0; i < mm_kept_replicas_count; i++) {
+        if (strcasecmp(mm_kept_replicas[i].uuid, uuid)) continue;
+        mm_kept_replicas[i] = mm_kept_replicas[--mm_kept_replicas_count];
+        return;
+    }
+}
+
+/* The replica follows the current replication ID of this node (+FULLRESYNC or +CONTINUE): it has no kept entry now. */
+static void replicationMMReplicaFollows(client *replica) {
+    memcpy(replica->repl_data->mm_follow_replid, server.replid, sizeof(server.replid));
+    if (replica->repl_data->replica_uuid != NULL) replicationMMKeptReplicaRemove(replica->repl_data->replica_uuid);
+}
+
+/* After a new replication ID from a merge: note the replica that stays connected with the ID that it follows. Only a
+ * multi-master replica that sent its origin and boot (REPLCONF uuid ... mm-echo-skip). */
+static void replicationMMKeepReplica(client *replica) {
+    ClientReplicationData *rd = replica->repl_data;
+    if (rd->replica_uuid == NULL || rd->mm_skip_boot == 0 || rd->mm_follow_replid[0] == '\0' ||
+        !strcmp(rd->mm_follow_replid, server.replid))
+        return;
+    replicationMMKeptReplicaRemove(rd->replica_uuid);
+    if (mm_kept_replicas_count == MM_KEPT_REPLICAS_MAX) return;
+    mmKeptReplica *k = &mm_kept_replicas[mm_kept_replicas_count++];
+    snprintf(k->uuid, sizeof(k->uuid), "%s", rd->replica_uuid);
+    k->boot = rd->mm_skip_boot;
+    memcpy(k->replid, rd->mm_follow_replid, sizeof(k->replid));
+}
+
+/* Return 1 if the PSYNC of replica c with replid is of a kept replica: the same origin, the same process, and the ID
+ * that it followed when the merge changed the ID. The offset checks of the backlog stay the same. */
+static int replicationMMKeptReplicaMatch(client *c, const char *replid) {
+    ClientReplicationData *rd = c->repl_data;
+    if (!server.active_replica || !server.multi_master || rd == NULL || rd->replica_uuid == NULL || rd->mm_skip_boot == 0)
+        return 0;
+    for (int i = 0; i < mm_kept_replicas_count && i < MM_KEPT_REPLICAS_MAX; i++) {
+        mmKeptReplica *k = &mm_kept_replicas[i];
+        if (!strcasecmp(k->uuid, rd->replica_uuid) && k->boot == rd->mm_skip_boot && !strcasecmp(k->replid, replid))
+            return 1;
+    }
+    return 0;
+}
+
 /* Multi-master: after a full sync with merge. The replicas of this node do not have the changes of the merge,
  * because the merge does not go into the replication stream. If the merge changed something:
  * - give this node a new replication ID, so a replica cannot continue the old history with PSYNC
@@ -22885,7 +22961,10 @@ static void replicationMMAfterMerge(void) {
     listRewind(server.replicas, &li);
     while ((ln = listNext(&li)) != NULL) {
         client *replica = listNodeValue(ln);
-        if (mm_merge == NULL && replicaIsNode(replica, server.primary_host, server.primary_port)) continue;
+        if (mm_merge == NULL && replicaIsNode(replica, server.primary_host, server.primary_port)) {
+            replicationMMKeepReplica(replica);
+            continue;
+        }
         replica->flag.protected_rdb_channel = 0;
         freeClient(replica);
         disconnected++;
@@ -25106,6 +25185,9 @@ int syncWithPrimaryHandleSendPsyncState(connection *conn) {
     return C_OK;
 }
 
+/* Close the handshake with the primary after an error. A multi-master node with more than one upstream makes the next
+ * upstream its primary for the next try: the primary can be down. After a drop of a link that was up, the node first
+ * tries the same primary again (replicationHandlePrimaryDisconnection()), so it can continue with a PSYNC. */
 void syncWithPrimaryHandleError(connection **conn) {
     connClose(*conn);
     *conn = NULL;
@@ -25116,6 +25198,9 @@ void syncWithPrimaryHandleError(connection **conn) {
     }
     replicationAbortSyncTransfer();
     server.repl_state = REPL_STATE_CONNECT;
+    if (server.primary_host && server.multi_master && listLength(server.upstreams) > 1) {
+        selectConfiguredUpstreamAsPrimary(1);
+    }
 }
 
 /*
@@ -25737,9 +25822,18 @@ void replicationUnsetPrimary(void) {
     clusterCleanSlotImportsOnPromotion();
 }
 
+/* Set by replicationCron() before it closes a primary link with no data within repl-timeout. */
+static int mm_primary_timed_out = 0;
+
 /* This function is called when the replica lose the connection with the
- * primary into an unexpected way. */
+ * primary into an unexpected way.
+ * A multi-master node with more than one upstream reconnects to the same primary: it has the replication ID and the
+ * backlog of the stream, so the node can continue with a PSYNC. If that primary is down, the handshake error makes the
+ * next upstream the primary (syncWithPrimaryHandleError()). After a timeout of the primary link (a stalled primary)
+ * the node makes the next upstream its primary at once. */
 void replicationHandlePrimaryDisconnection(void) {
+    int timed_out = mm_primary_timed_out;
+    mm_primary_timed_out = 0;
     /* Fire the primary link modules event. */
     if (server.repl_state == REPL_STATE_CONNECTED)
         moduleFireServerEvent(VALKEYMODULE_EVENT_PRIMARY_LINK_CHANGE, VALKEYMODULE_SUBEVENT_PRIMARY_LINK_DOWN, NULL);
@@ -25783,7 +25877,7 @@ void replicationHandlePrimaryDisconnection(void) {
     /* Try to re-connect immediately rather than wait for replicationCron
      * waiting 1 second may risk backlog being recycled. */
     if (server.repl_state == REPL_STATE_CONNECT && server.primary_host) {
-        if (server.multi_master && listLength(server.upstreams) > 1) {
+        if (timed_out && server.multi_master && listLength(server.upstreams) > 1) {
             selectConfiguredUpstreamAsPrimary(1);
         }
         serverLog(LL_NOTICE, "Reconnecting to PRIMARY %s:%d", server.primary_host, server.primary_port);
@@ -26873,6 +26967,7 @@ void replicationCron(void) {
     if (server.primary_host && server.repl_state == REPL_STATE_CONNECTED &&
         (time(NULL) - server.primary->last_interaction) > server.repl_timeout) {
         serverLog(LL_WARNING, "PRIMARY timeout: no data nor PING received...");
+        mm_primary_timed_out = 1;
         freeClient(server.primary);
     }
 
