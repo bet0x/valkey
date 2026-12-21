@@ -1582,6 +1582,8 @@ void rdbFreeSaveInfo(rdbSaveInfo *rsi) {
     rsi->mvcc_slot_flush_aux = NULL;
     sdsfree(rsi->mm_cluster_synced_aux);
     rsi->mm_cluster_synced_aux = NULL;
+    sdsfree(rsi->mm_mesh_left_aux);
+    rsi->mm_mesh_left_aux = NULL;
     sdsfree(rsi->mm_slot_applied_aux);
     rsi->mm_slot_applied_aux = NULL;
     sdsfree(rsi->mm_applied_aux);
@@ -1787,6 +1789,12 @@ static int rdbSaveMMNodeAuxFields(rio *rdb, int rdbflags) {
         if (synced) {
             int ret = rdbSaveAuxField(rdb, "mm-cluster-synced", 17, synced, sdslen(synced));
             sdsfree(synced);
+            if (ret == -1) return -1;
+        }
+        sds left = replicationMMMeshLeftAux();
+        if (left) {
+            int ret = rdbSaveAuxField(rdb, "mm-mesh-left", 12, left, sdslen(left));
+            sdsfree(left);
             if (ret == -1) return -1;
         }
         if ((rdbflags & RDBFLAGS_SHUTDOWN) && server.mm_restart_repair == 0) {
@@ -4383,6 +4391,11 @@ static int rdbLoadAuxFieldInfo(rdbSaveInfo *rsi, robj *auxkey, robj *auxval) {
         if (rsi) {
             sdsfree(rsi->mm_cluster_synced_aux);
             rsi->mm_cluster_synced_aux = sdsdup(objectGetVal(auxval));
+        }
+    } else if (!strcasecmp(objectGetVal(auxkey), "mm-mesh-left")) {
+        if (rsi) {
+            sdsfree(rsi->mm_mesh_left_aux);
+            rsi->mm_mesh_left_aux = sdsdup(objectGetVal(auxval));
         }
     } else if (!strncasecmp(objectGetVal(auxkey), "mvcc-elems-", 11)) {
         if (rsi) {

@@ -122,6 +122,8 @@ static uint64_t *mmClusterSlotGcCutoffs(void);
 static void mvccGcDigestState(uint64_t *cutoff, uint64_t *removed);
 static void mmClusterUnlinkReceive(sds origin, unsigned long long claim);
 static void mmClusterHealthPeers(int *configured, int *connected);
+static int mmMeshLeftRefused(const char *origin);
+static void mmMeshLeftRemove(const char *origin);
 static int mmMergeSessionRunsFor(const char *host, int port);
 static sds mmSlotRangesEncode(const unsigned char *bits);
 static int mmSlotRangesDecode(const char *s, size_t len, unsigned char *bits);
@@ -17397,6 +17399,7 @@ static void mmClusterPeerOrigin(valkeyUpstreamRuntime *runtime, sds origin) {
     runtime->mm_prev_origin_id = NULL;
     if (!mmClusterProto() || !server.active_replica || !server.multi_master) return;
     if (!strcasecmp(origin, server.mm_origin_id)) return;
+    mmMeshLeftRemove(origin);
     mmOriginProgress *p = mmOriginProgressLookup(origin, 1);
     p->direct = 1;
     p->updated = server.unixtime;
@@ -17429,6 +17432,155 @@ static void mmClusterDropOrigin(sds origin, mmOriginProgress *p, const char *why
     sdsfree(id);
 }
 
+/* Origins of a standalone mesh (REPLICAOF ADD) before multi-master-peers on this standalone node (C13): origin -> 0
+ * while its progress stays, or the time when its progress went. The progress of such an origin that is not a peer of
+ * the new topology goes when no frame of it can arrive (mmMeshLeftCron()); then its frames are refused until it is the
+ * peer of a link of this node, or until mvcc-tombstone-max-age. */
+static dict *mm_mesh_left = NULL;
+static time_t mm_mesh_sender_seen = 0;
+static unsigned long long mm_mesh_left_dropped = 0;
+static unsigned long long mm_mesh_left_refused = 0;
+
+static void mmMeshLeftSet(const char *origin, time_t dropped) {
+    if (mm_mesh_left == NULL) mm_mesh_left = dictCreate(&sdsKeyHeapPointerValueDictType);
+    sds key = sdsnew(origin);
+    dictEntry *de = dictFind(mm_mesh_left, key);
+    if (de) {
+        *(time_t *)dictGetVal(de) = dropped;
+        sdsfree(key);
+        return;
+    }
+    time_t *v = zmalloc(sizeof(*v));
+    *v = dropped;
+    dictAdd(mm_mesh_left, key, v);
+}
+
+static void mmMeshLeftRemove(const char *origin) {
+    if (mm_mesh_left == NULL) return;
+    sds key = sdsnew(origin);
+    dictDelete(mm_mesh_left, key);
+    sdsfree(key);
+}
+
+/* The origins of the old mesh whose progress stays. */
+static unsigned long mmMeshLeftMarked(void) {
+    if (mm_mesh_left == NULL) return 0;
+    unsigned long count = 0;
+    dictIterator *di = dictGetIterator(mm_mesh_left);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) count += *(time_t *)dictGetVal(de) == 0;
+    dictReleaseIterator(di);
+    return count;
+}
+
+static void mmMeshLeftClear(void) {
+    if (mm_mesh_left) dictEmpty(mm_mesh_left, NULL);
+}
+
+/* The protocol of peer clusters starts on a standalone node: each origin of the progress is an origin of the mesh. */
+static void mmMeshLeftMarkAll(void) {
+    if (server.mm_origin_progress == NULL) return;
+    dictIterator *di = dictGetIterator(server.mm_origin_progress);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL)
+        if (strcasecmp(dictGetKey(de), server.mm_origin_id)) mmMeshLeftSet(dictGetKey(de), 0);
+    dictReleaseIterator(di);
+}
+
+/* Each second on an active standalone node with multi-master-peers. Without relay a frame of an origin comes only on a
+ * forward link of the origin, or on a forward link of a node that is not a peer here (a node that still has this node
+ * as an upstream, which can also relay). The progress of an origin of the old mesh goes when it is not the peer of a
+ * link, no forward link of it is connected, no forward link of a node that is not a peer was connected for repl-timeout
+ * seconds, and no frame or heartbeat of it came for repl-timeout seconds. A node of the old mesh that comes back with old
+ * frames gets them refused (replicationMMMeshLeftRefused()), so a frame older than a removed tombstone never applies. */
+static void mmMeshLeftCron(void) {
+    if (server.cluster_enabled || mm_mesh_left == NULL || dictSize(mm_mesh_left) == 0) return;
+    listIter li;
+    listNode *ln;
+    listRewind(server.clients, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        client *c = listNodeValue(ln);
+        if (clientIsRReplayPeerLink(c) && !c->flag.close_asap && c->repl_data->replica_uuid &&
+            !mmClusterIsPeerOrigin(c->repl_data->replica_uuid))
+            mm_mesh_sender_seen = server.unixtime;
+    }
+    dictIterator *di = dictGetSafeIterator(mm_mesh_left);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        sds origin = dictGetKey(de);
+        time_t dropped = *(time_t *)dictGetVal(de);
+        mmOriginProgress *p = mmOriginProgressLookup(origin, 0);
+        if (mmClusterIsPeerOrigin(origin) || (p == NULL && dropped == 0) ||
+            (p == NULL && server.mvcc_tombstone_max_age > 0 && server.unixtime - dropped > server.mvcc_tombstone_max_age)) {
+            dictDelete(mm_mesh_left, origin);
+            continue;
+        }
+        if (p == NULL || mmPeerLinkOf(origin) || server.unixtime - mm_mesh_sender_seen <= server.repl_timeout ||
+            server.unixtime - p->updated <= server.repl_timeout)
+            continue;
+        mmClusterDropOrigin(origin, p, "it is a node of the mesh before multi-master-peers, and no frame of it can arrive now");
+        *(time_t *)dictGetVal(de) = server.unixtime;
+        mm_mesh_left_dropped++;
+    }
+    dictReleaseIterator(di);
+}
+
+/* Return 1 if a frame of origin must be refused: the progress of the origin went with mmMeshLeftCron(). */
+static int mmMeshLeftRefused(const char *origin) {
+    if (server.cluster_enabled || mm_mesh_left == NULL || !mmStandalonePeers()) return 0;
+    sds key = sdsnew(origin);
+    dictEntry *de = dictFind(mm_mesh_left, key);
+    sdsfree(key);
+    if (de == NULL || *(time_t *)dictGetVal(de) == 0) return 0;
+    static time_t logged = 0;
+    mm_mesh_left_refused++;
+    if (server.unixtime - logged >= 10) {
+        logged = server.unixtime;
+        serverLog(LL_WARNING, "A frame of origin %s is refused: it is a node of the mesh before multi-master-peers, and its progress "
+                              "went. Remove the upstreams of that node (REPLICAOF NO ONE), or add it to multi-master-peers.",
+                  origin);
+    }
+    return 1;
+}
+
+/* The mm-mesh-left AUX value: "*" on a standalone multi-master node without multi-master-peers (each origin of its
+ * progress is an origin of a mesh), else the marked and the removed origins, NULL if none. */
+sds replicationMMMeshLeftAux(void) {
+    if (server.cluster_enabled) return NULL;
+    if (!mmClusterProto()) return sdsnew("*");
+    if (mm_mesh_left == NULL || dictSize(mm_mesh_left) == 0) return NULL;
+    sds aux = sdsempty();
+    dictIterator *di = dictGetIterator(mm_mesh_left);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL)
+        aux = sdscatprintf(aux, "%s%s:%lld", sdslen(aux) ? "," : "", (char *)dictGetKey(de), (long long)*(time_t *)dictGetVal(de));
+    dictReleaseIterator(di);
+    return aux;
+}
+
+/* Load the mm-mesh-left AUX value of the RDB of this node at startup, on a standalone node with multi-master-peers: "*"
+ * (a restart from the RDB of a mesh with multi-master-peers in the config) marks each origin of the loaded progress. */
+static void mmMeshLeftLoad(const rdbSaveInfo *rsi) {
+    if (server.cluster_enabled || !mmClusterProto() || rsi == NULL || rsi->mm_mesh_left_aux == NULL) return;
+    mmMeshLeftClear();
+    if (!strcmp(rsi->mm_mesh_left_aux, "*")) {
+        mmMeshLeftMarkAll();
+        return;
+    }
+    int count = 0;
+    sds *parts = sdssplitlen(rsi->mm_mesh_left_aux, sdslen(rsi->mm_mesh_left_aux), ",", 1, &count);
+    for (int i = 0; parts && i < count; i++) {
+        sds e = parts[i];
+        long long t;
+        if (sdslen(e) < CONFIG_RUN_ID_SIZE + 2 || e[CONFIG_RUN_ID_SIZE] != ':' || !mmLinkIdIsValid(e, CONFIG_RUN_ID_SIZE) ||
+            !string2ll(e + CONFIG_RUN_ID_SIZE + 1, sdslen(e) - CONFIG_RUN_ID_SIZE - 1, &t) || t < 0)
+            continue;
+        e[CONFIG_RUN_ID_SIZE] = '\0';
+        mmMeshLeftSet(e, (time_t)t);
+    }
+    if (parts) sdsfreesplitres(parts, count);
+}
+
 /* The mm-cluster-synced AUX value, or NULL if the set is empty. */
 sds replicationMMClusterSyncedAux(void) {
     if (!mmClusterProto() || mm_cluster_synced == NULL || dictSize(mm_cluster_synced) == 0) return NULL;
@@ -17452,6 +17604,7 @@ void replicationMMClusterApplyRdb(const rdbSaveInfo *rsi) {
     mm_cluster_synced_loaded = NULL;
     if (mmClusterProto() && rsi && rsi->mm_cluster_synced_aux) mm_cluster_synced_loaded = sdsdup(rsi->mm_cluster_synced_aux);
     mmSlotAppliedMerge(rsi);
+    mmMeshLeftLoad(rsi);
 }
 
 /* At startup, after the data is loaded. If the data is the last save before a shutdown, the synced origins of the RDB
@@ -19982,6 +20135,7 @@ static void mmClusterCron(void) {
     mmClusterSyncTargets();
     mmClusterFirstContact();
     mmClusterRepairStep();
+    mmMeshLeftCron();
     listRewind(server.upstream_runtime, &li);
     while ((ln = listNext(&li)) != NULL) {
         valkeyUpstreamRuntime *runtime = listNodeValue(ln);
@@ -20000,6 +20154,8 @@ void replicationMMClusterPeersChanged(void) {
     int proto = mmClusterProto();
     if (was_proto == proto) return;
     if (was_proto != -1 || proto) {
+        if (proto) mmMeshLeftMarkAll();
+        if (!proto) mmMeshLeftClear();
         mvccDigestRecompute();
         mmContentInvalidate();
         mmEpochInvalidate();
@@ -20027,12 +20183,16 @@ sds replicationMMClusterInfo(sds info) {
                         "mm_cluster_unlinks_sent:%llu\r\n"
                         "mm_cluster_unlinks_received:%llu\r\n"
                         "mm_cluster_unshared_db_frames:%llu\r\n"
-                        "mm_cluster_merge_skipped_db_keys:%llu\r\n",
+                        "mm_cluster_merge_skipped_db_keys:%llu\r\n"
+                        "mm_mesh_left_origins:%lu\r\n"
+                        "mm_mesh_left_dropped:%llu\r\n"
+                        "mm_mesh_left_refused:%llu\r\n",
                         server.mm_peer_clusters ? listLength(server.mm_peer_clusters) : 0, server.mm_cluster_map_refreshes,
                         server.mm_cluster_moved_rejected, server.mm_cluster_moved_frames, mm_cluster_moved_lost, mm_cluster_merges,
                         mm_cluster_merge_failures, mm_cluster_merges_served, mm_cluster_synced ? dictSize(mm_cluster_synced) : 0,
                         (unsigned long long)mm_cluster_claim, mmClusterClaimHold(NULL), mm_cluster_unlinks_sent, mm_cluster_unlinks_received,
-                        mm_cluster_unshared_db_frames, server.mm_merge_skipped_db_keys);
+                        mm_cluster_unshared_db_frames, server.mm_merge_skipped_db_keys, mmMeshLeftMarked(), mm_mesh_left_dropped,
+                        mm_mesh_left_refused);
     if (mm_merge)
         info = sdscatprintf(info, "mm_cluster_merge:peer=%s:%d,state=%s,bytes=%lld\r\n", mm_merge->host, mm_merge->port,
                             mmMergeStateName(mm_merge->state), mm_merge->done);
@@ -23897,6 +24057,10 @@ void rreplayCommand(client *c) {
         if (foreign >= 0) {
             server.mm_cluster_moved_rejected++;
             rreplayPeerReply(c, replay_id_ll, foreign, 0);
+            return;
+        }
+        if (mmMeshLeftRefused(origin_uuid)) {
+            addReplyErrorFormat(c, "-MMLEFT %s the origin left the mesh before multi-master-peers", origin_uuid);
             return;
         }
     }

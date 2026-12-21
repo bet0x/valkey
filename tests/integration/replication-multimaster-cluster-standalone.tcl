@@ -691,3 +691,79 @@ start_server {tags {"repl external:skip cluster"} overrides {active-replica yes 
     }
 }
 set ::singledb $mm_sc_old_singledb
+
+# A mesh of three standalone nodes (REPLICAOF ADD) that changes to multi-master-peers: A and B are peers, C leaves.
+start_server {tags {"repl external:skip"} overrides {active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    set A [srv 0 client]
+    set B [srv -1 client]
+    set C [srv -2 client]
+    set pa [srv 0 port]
+    set pb [srv -1 port]
+    set pc [srv -2 port]
+
+    test "MM standalone-cluster: after a mesh changes to multi-master-peers, the GC by progress does not wait for a node that left" {
+        foreach n [list $A $B $C] { $n SELECT 0 }
+        $A REPLICAOF ADD 127.0.0.1 $pb
+        $A REPLICAOF ADD 127.0.0.1 $pc
+        $B REPLICAOF ADD 127.0.0.1 $pa
+        $B REPLICAOF ADD 127.0.0.1 $pc
+        $C REPLICAOF ADD 127.0.0.1 $pa
+        $C REPLICAOF ADD 127.0.0.1 $pb
+        for {set i 0} {$i < 10} {incr i} {
+            $A SET a:$i v
+            $B SET b:$i v
+            $C SET c:$i v
+        }
+        wait_for_condition 100 100 {
+            [$A GET c:9] eq "v" && [$B GET a:9] eq "v" && [$C GET b:9] eq "v" && [status $A mvcc_gc_progress_clock] > 0
+        } else {
+            fail "the mesh did not converge"
+        }
+        set idc [status $C mm_origin_id]
+        foreach n [list $A $B] {
+            $n REPLICAOF NO ONE
+            $n CONFIG SET repl-timeout 3
+            $n CONFIG SET mvcc-tombstone-max-age 0
+        }
+        $A CONFIG SET multi-master-peers 127.0.0.1:$pb
+        $B CONFIG SET multi-master-peers 127.0.0.1:$pa
+        assert_match "*id=$idc,*" [$A INFO multimaster]
+        $C REPLICAOF NO ONE
+        wait_for_condition 200 100 {
+            [status $A mm_cluster_synced_origins] == 1 && [status $B mm_cluster_synced_origins] == 1 &&
+            [status $A mm_cluster_merge] eq "none" && [status $B mm_cluster_merge] eq "none"
+        } else {
+            fail "A and B did not link with multi-master-peers"
+        }
+        set beforeA [status $A mvcc_key_clock_entries]
+        set before [status $B mvcc_key_clock_entries]
+        $A SET gone v
+        $A DEL gone
+        wait_for_condition 100 100 {
+            [status $B mvcc_key_clock_entries] > $before
+        } else {
+            fail "the DEL did not reach B"
+        }
+        wait_for_condition 200 100 {
+            [status $A mvcc_key_clock_entries] <= $beforeA && [status $B mvcc_key_clock_entries] <= $before &&
+            ![string match "*id=$idc,*" [$A INFO multimaster]] && ![string match "*id=$idc,*" [$B INFO multimaster]]
+        } else {
+            fail "the GC by progress waits for the node that left: [$A INFO multimaster]"
+        }
+        assert_equal 1 [status $A mm_mesh_left_dropped]
+        assert_equal 0 [status $A mm_mesh_left_origins]
+        assert_equal 1 [status $A mm_origin_closed]
+        verify_log_message 0 "*Origin $idc: it is a node of the mesh before multi-master-peers*" 0
+
+        $C REPLICAOF ADD 127.0.0.1 $pa
+        $C SET late v
+        wait_for_condition 100 100 {
+            [status $A mm_mesh_left_refused] > 0
+        } else {
+            fail "A did not refuse the frames of the node that left"
+        }
+        $C REPLICAOF NO ONE
+    }
+}}}

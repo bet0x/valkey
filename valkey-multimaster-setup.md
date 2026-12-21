@@ -1215,6 +1215,16 @@ Rules and limits:
 7. Migration to the cluster: link the standalone node and the cluster, wait for `mm_status:ok` and `digest=match` on
    the links, move the clients to the cluster, then set `multi-master-peers ""` on the cluster nodes and on the
    standalone node.
+8. A mesh of standalone nodes (`REPLICAOF ADD`) that changes to `multi-master-peers`: run `REPLICAOF NO ONE` and set
+   `multi-master-peers` on each node. A node that leaves the mesh needs only `REPLICAOF NO ONE`. The origins of the
+   old mesh are marked at the switch (`mm_mesh_left_origins`, also over a restart: AUX `mm-mesh-left`). An origin that
+   is not a peer of the new topology loses its progress when no frame of it can arrive: no forward link of it is
+   connected, no forward link of a node that is not a peer was connected for `repl-timeout` seconds, and no frame or
+   heartbeat of it came for `repl-timeout` seconds (`mm_mesh_left_dropped`, a log line). Then the GC by progress
+   continues without waiting for `mvcc-tombstone-max-age`. Its later frames are refused (`-MMLEFT`,
+   `mm_mesh_left_refused`, a warning in the log) until it is a peer of this node, so an old frame never brings back a
+   removed key. Finish the switch on all nodes: a node that keeps a node of the new topology as an upstream gets its
+   frames refused.
 
 ## 11) Topologies and combinations
 
