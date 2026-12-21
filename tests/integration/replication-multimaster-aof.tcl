@@ -937,3 +937,58 @@ start_server {overrides {save {} appendonly yes appendfsync always}} {
     }
 }
 }
+
+# A full sync with merge that fails after some keys changed the data keeps the partly merged keys. The merge does not
+# write them to the AOF, so the node schedules an AOF rewrite also without reply blocking. When the rewrite ends, a
+# clean SHUTDOWN writes the mark of a clean shutdown again, and the restart from the AOF has the data and runs no
+# restart repair.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} appendonly yes appendfsync always active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 repl-diskless-load swapdb}} {
+    set A [srv -1 client]
+    set A_host [srv -1 host]
+    set A_port [srv -1 port]
+    set B [srv 0 client]
+
+    test {MM AOF: a failed full sync with merge that changed the data rewrites the AOF without reply blocking, and a clean restart runs no restart repair} {
+        assert_equal off [status $B mm_aof_reply_blocking]
+        set n 3000
+        $A eval {for i=0,tonumber(ARGV[1])-1 do server.call('set','mf:a:'..i,'v') end} 0 $n
+        for {set i 0} {$i < 50} {incr i} { $B set mf:b:$i v }
+        set rewrites [status $B aof_rewrites]
+        $A config set rdb-key-save-delay 1000
+        $B config set loading-process-events-interval-bytes 1024
+        $B replicaof add $A_host $A_port
+        wait_for_condition 500 10 {
+            [status $B loading] == 1 && [$B dbsize] > 300
+        } else {
+            fail "B did not merge keys of A"
+        }
+        $A config set requirepass mmtestpass
+        $A client kill type replica
+        $A config set rdb-key-save-delay 0
+        wait_for_log_messages 0 {"*keeping the partly merged data (multi-master)*"} 0 500 10
+        $B config set loading-process-events-interval-bytes 2097152
+        set size [$B dbsize]
+        assert_morethan $size 300
+        assert_lessthan $size [expr {$n + 50}]
+        wait_for_condition 100 100 {
+            [status $B aof_rewrites] > $rewrites && [status $B aof_rewrite_in_progress] == 0 &&
+            [status $B aof_rewrite_scheduled] == 0
+        } else {
+            fail "B did not rewrite the AOF after the failed merge"
+        }
+        set digest [$B debug digest]
+        $B config rewrite
+        set repairs [count_log_message 0 "queued frames can be lost"]
+        set marks [count_log_message 0 "the replay queues and the progress state of the node are restored"]
+        restart_server 0 true false
+        set B [srv 0 client]
+        assert_equal 0 [status $B mm_restart_repair]
+        assert_equal $repairs [count_log_message 0 "queued frames can be lost"]
+        assert_equal [expr {$marks + 1}] [count_log_message 0 "the replay queues and the progress state of the node are restored"]
+        assert_equal $size [$B dbsize]
+        assert_equal $digest [$B debug digest]
+        $A config set requirepass ""
+    }
+}
+}

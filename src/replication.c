@@ -24793,15 +24793,16 @@ static void replicationMMAofAfterMerge(void) {
 }
 
 /* A full sync with merge of the primary failed, and the partly merged data stays. The keys that it changed get their
- * keyspace notifications. If it changed the data, the AOF does not have the merged data before the next rewrite: stop
- * the replication offsets and the mark of a clean shutdown in the AOF until then (aofMarkReplOffsetDiverged()). With
- * reply blocking its keys are stamped, and the replies wait for an AOF rewrite that puts it on disk, as after a merge. */
+ * keyspace notifications. If it changed the data, the AOF does not have the merged data (the merge does not write it to
+ * the AOF): stop the replication offsets and the mark of a clean shutdown in the AOF (aofMarkReplOffsetDiverged()) and
+ * schedule an AOF rewrite that puts the merged data on disk, as after a merge, with and without reply blocking. When
+ * the rewrite ends, the offsets and the mark apply again. With reply blocking its keys are stamped, and the replies wait
+ * for that rewrite. */
 static void replicationMMMergeFailed(void) {
     mmMergeServeRelease();
     mvccMergeNotifyChangedKeys();
     if (mm_merge_changes > 0) aofMarkReplOffsetDiverged();
-    if (!isPrimaryReplyBlockingEnabled()) return;
-    if (server.execution_nesting == 0) postExecutionUnitOperations();
+    if (isPrimaryReplyBlockingEnabled() && server.execution_nesting == 0) postExecutionUnitOperations();
     if (mm_merge_changes > 0 && server.aof_state == AOF_ON) {
         server.aof_rewrite_scheduled = 1;
         replicationMMMergeAofHold();
