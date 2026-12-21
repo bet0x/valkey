@@ -3490,6 +3490,16 @@ static uint64_t mmlEntryHash(listTypeEntry *e) {
     return siphash((const uint8_t *)buf, len, mml_digest_seed);
 }
 
+/* A hash of the elements of the list o in their order, so that a merge can see if it changed the list. */
+uint64_t mmListValueHash(robj *o) {
+    uint64_t h = mmlMix((uint64_t)listTypeLength(o) + 1);
+    listTypeIterator *li = listTypeInitIterator(o, 0, LIST_TAIL);
+    listTypeEntry entry;
+    while (listTypeNext(li, &entry)) h = mmlMix(h ^ mmlEntryHash(&entry)) + 0x9e3779b97f4a7c15ULL;
+    listTypeReleaseIterator(li);
+    return h;
+}
+
 static uint64_t mmlBaseValGet(const mmListState *st, uint64_t i) {
     if (st->bvals == NULL || dictSize(st->bvals) == 0) return 0;
     sds k = mmlBaseValKey(i);

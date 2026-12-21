@@ -1310,3 +1310,67 @@ start_server {overrides {save {} appendonly yes appendfsync always active-replic
 }
 }
 }
+
+# B removed by its GC the tombstone of a deleted key and the element state of an old set; A still has them (its GC
+# waits). A full sync with merge of B from A takes that state again, but the GC of B removes it again: the merge has no
+# change, so the replicas of B continue. Else, in a cycle of primaries, each such merge gives the next node a full
+# sync that takes the same state again, without end.
+start_server {tags {"repl external:skip"} overrides {save {}}} {
+start_server {overrides {save {}}} {
+    set A [srv -1 client]
+    set A_host [srv -1 host]
+    set A_port [srv -1 port]
+    set B [srv 0 client]
+
+    test {MM merge: state that the GC of the node removed is not a change of the merge} {
+        mm_merge_setup [list $A $B]
+        $A config set mvcc-tombstone-max-age 0
+        $B config set mvcc-tombstone-max-age 0
+        $B replicaof add $A_host $A_port
+        wait_for_condition 100 100 {
+            [status $B master_link_status] eq {up}
+        } else {
+            fail "B did not sync from A"
+        }
+        $A debug mm-gc-pause 1
+        $A set gc:tomb v
+        $A del gc:tomb
+        $A sadd gc:set m1 m2 m3
+        wait_for_condition 100 50 {
+            [$B scard gc:set] == 3 && [status $B mvcc_key_clock_entries] == 2 && [status $B mvcc_key_elems_entries] == 1
+        } else {
+            fail "B did not get the writes of A"
+        }
+        assert_equal OK [$A debug mm-ops-gc [clock microseconds]]
+        after 1100
+        $B config set mvcc-tombstone-max-age 1
+        wait_for_condition 100 50 {
+            [status $B mvcc_key_clock_entries] == 1 && [status $B mvcc_key_elems_entries] == 0
+        } else {
+            fail "the GC of B did not remove the tombstone and the element state"
+        }
+        assert_equal 2 [status $A mvcc_key_clock_entries]
+        assert_equal 1 [status $A mvcc_key_elems_entries]
+        set changes [status $B mm_merge_replid_changes]
+        $B replicaof no one
+        $A debug change-repl-id
+        $B replicaof add $A_host $A_port
+        wait_for_condition 100 100 {
+            [status $B master_link_status] eq {up} && [status $B mm_merge_in_progress] == 0
+        } else {
+            fail "B did not sync from A again"
+        }
+        $A debug mm-gc-pause 0
+        assert_equal 0 [status $B mm_merge_changes_last]
+        assert_equal $changes [status $B mm_merge_replid_changes]
+        assert_equal {m1 m2 m3} [lsort [$B smembers gc:set]]
+        assert_equal 0 [$B exists gc:tomb]
+        verify_log_message 0 "*MM merge: no change to the local data*" 0
+        wait_for_condition 100 50 {
+            [status $B mvcc_key_clock_entries] == 1 && [status $B mvcc_key_elems_entries] == 0
+        } else {
+            fail "the GC of B did not remove the state of A again"
+        }
+    }
+}
+}

@@ -2407,6 +2407,11 @@ void replicationApplyRdbUpstreamRuntimeState(const rdbSaveInfo *rsi) {
 static void mvccLoadRdbElemsAndFlush(const rdbSaveInfo *rsi, int merge);
 static void mvccMergeNoteChange(void);
 static void mvccMergeNoteChanges(unsigned long n);
+static void mvccMergeNoteStateChange(int removable);
+static int mvccGcRemoves(uint64_t ts);
+static int mvccGcRemovesKeyClock(int dbid, robj *keyobj, int exists);
+static sds mvccKeyClockSnapshot(int dbid, robj *keyobj);
+static int mvccMergeNoteKeyClockChange(int dbid, robj *keyobj, sds before, int exists, int same_removable);
 static unsigned long long mvccMergeChanges(void);
 static int mvccGcPassed(uint64_t ts);
 static int mvccRaiseReset(int dbid, robj *keyobj, uint64_t ts);
@@ -6796,13 +6801,10 @@ static int mvccValueEqual(robj *a, robj *b, robj *keyobj, int dbid) {
     return equal;
 }
 
-/* Return 1 if a loaded key that wins the LWW check changes the local data: it is a new key, it has a newer clock,
- * or (with the same clock) a different value or TTL. A key of the same write is not a change. */
-static int mvccLoadedKeyChanges(serverDb *db, robj *keyobj, robj *local, uint64_t ts, const char *tie_break, robj *val, long long expire) {
+/* Return 1 if a loaded key that wins the LWW check changes the local data: it is a new key, or it has a different
+ * value or TTL. A change of the key clock only is checked after the merge step (mvccMergeNoteKeyClockChange()). */
+static int mvccLoadedKeyChanges(serverDb *db, robj *keyobj, robj *local, robj *val, long long expire) {
     if (local == NULL) return 1;
-    uint64_t local_ts = mvccGetKeyClock(db->id, keyobj);
-    if (ts != local_ts) return 1;
-    if (ts != 0 && !mvccTieBreakEqual(tie_break, mvccGetKeyTieBreak(db->id, keyobj))) return 1;
     if (getExpire(db, keyobj) != expire) return 1;
     return !mvccValueEqual(local, val, keyobj, db->id);
 }
@@ -6986,9 +6988,11 @@ static void mvccMergeRdbState(const rdbSaveInfo *rsi) {
 
         robj *keyobj = createStringObject(mvcc_key + sizeof(uint64_t), sdslen(mvcc_key) - sizeof(uint64_t));
         if (*clockp > mvccGetKeyClock((int)dbid, keyobj)) {
-            mvccMergeNoteChange();
+            sds before = mvccKeyClockSnapshot((int)dbid, keyobj);
             if (!mvccMergeCollectionAtTombstone((int)dbid, keyobj, rsi, mvcc_key, *clockp))
                 deleted += mvccMergeTombstone((int)dbid, keyobj, rsi, mvcc_key, *clockp);
+            int exists = dbFind(createDatabaseIfNeeded((int)dbid), objectGetVal(keyobj)) != NULL;
+            mvccMergeNoteKeyClockChange((int)dbid, keyobj, before, exists, mvccGcRemoves(*clockp));
         }
         decrRefCount(keyobj);
     }
@@ -9019,6 +9023,13 @@ static int mvccGcPassed(uint64_t ts) {
     return mvcc_gc.active && ts <= mvcc_gc.cutoff;
 }
 
+/* Return 1 if the GC of this node removes MVCC state with clock ts: a tombstone, an element clock, a register of the
+ * element state of a key, a list set or tombstone, a delete of a function library (the scans use ts < cutoff). Only in
+ * standalone mode: in cluster mode each slot has its own cutoff. */
+static int mvccGcRemoves(uint64_t ts) {
+    return mvcc_gc.active && mvcc_gc.slot_cutoffs == NULL && ts < mvcc_gc.cutoff;
+}
+
 /* With the multi-master rules a hash field expire outside the runs of the op log (the active expire, the reclaim before
  * an HDEL of the primary) removes only the fields whose expire clock (mmExpireClock()) the GC cutoff passed: until then
  * a frame that is older than the expire can arrive, and its run needs the field with its old value and TTL (spec 017).
@@ -9070,6 +9081,38 @@ static int mvccComposedKeyExists(sds mvcc_key) {
 static int mvccKeyClockMadeOver(sds mvcc_key) {
     dictEntry *de = server.mvcc_key_tie_break ? dictFind(server.mvcc_key_tie_break, mvcc_key) : NULL;
     return de && mvccTieBreakMadeOver(dictGetVal(de));
+}
+
+/* Return 1 if the GC of this node removes the key clock of a key (mvccGcKeyClockScan()): a key clock older than the
+ * cutoff of a key that does not exist (exists 0), or of a key whose clock is a tombstone that a partial write passed.
+ * Also 1 if the key has no clock. */
+static int mvccGcRemovesKeyClock(int dbid, robj *keyobj, int exists) {
+    uint64_t ts = mvccGetKeyClock(dbid, keyobj);
+    if (ts == 0 || !mvccGcRemoves(ts)) return ts == 0;
+    if (!exists) return 1;
+    sds mk = mvccComposeKey(dbid, keyobj);
+    int made_over = mvccKeyClockMadeOver(mk);
+    sdsfree(mk);
+    return made_over;
+}
+
+/* The key clock of a key (clock and tie-break) as a string, to see if a merge step changes it. */
+static sds mvccKeyClockSnapshot(int dbid, robj *keyobj) {
+    const char *tb = mvccGetKeyTieBreak(dbid, keyobj);
+    return sdscatprintf(sdsempty(), "%llu%c%s", (unsigned long long)mvccGetKeyClock(dbid, keyobj), tb ? ':' : '-', tb ? tb : "");
+}
+
+/* A merge step of a key that did not change its data, with the key clock before the step in before (freed here):
+ * if the key clock changed, note a change unless the GC removes the new key clock (exists: the key exists after the
+ * step). Else note a change unless same_removable: the step changed only the element state of the key, older than the
+ * GC cutoff, or nothing. Return 1 if the key clock changed. */
+static int mvccMergeNoteKeyClockChange(int dbid, robj *keyobj, sds before, int exists, int same_removable) {
+    sds after = mvccKeyClockSnapshot(dbid, keyobj);
+    int changed = sdscmp(before, after) != 0;
+    sdsfree(after);
+    sdsfree(before);
+    mvccMergeNoteStateChange(changed ? mvccGcRemovesKeyClock(dbid, keyobj, exists) : same_removable);
+    return changed;
 }
 
 /* Return 1 if the key clock of the key mk has the mark of a tombstone that a partial write passed: each node keeps it
@@ -9763,7 +9806,7 @@ static void mvccLoadRdbElemsAndFlush(const rdbSaveInfo *rsi, int merge) {
             mvccKeyElemsDestructor(e);
             continue;
         }
-        if (merge) mvccMergeNoteChange();
+        if (merge) mvccMergeNoteStateChange(mvccGcRemoves(e->key.ts));
         if (e->expire == MVCC_EXPIRE_UNKNOWN) {
             uint64_t dbid = ntohu64(dbid_be);
             robj *keyobj = createStringObject(mvcc_key + sizeof(dbid_be), sdslen(mvcc_key) - sizeof(dbid_be));
@@ -11209,7 +11252,9 @@ static void mmFuncMergeDiscard(void) {
 }
 
 /* Merge the libraries of the RDB of a peer with LWW: its flush clock, its active libraries (function section, with the
- * clocks of its mm-funcs AUX field, else clock 0), its inactive libraries and its deletes. */
+ * clocks of its mm-funcs AUX field, else clock 0), its inactive libraries and its deletes. A delete of a library that
+ * this node does not know, older than the GC cutoff, is not a change of the merge: the GC of this node removed it
+ * (mmFuncGc()) and removes it again. */
 static void mmFuncMergeRdb(const rdbSaveInfo *rsi) {
     uint64_t flush = 0;
     int n = 0;
@@ -11218,12 +11263,22 @@ static void mmFuncMergeRdb(const rdbSaveInfo *rsi) {
         items = mmFuncDecode(rsi->mm_funcs_aux, sdslen(rsi->mm_funcs_aux), &flush, &n);
         if (items == NULL) serverLog(LL_WARNING, "MM functions: the mm-funcs AUX field of the peer is not valid. Its libraries have clock 0.");
     }
-    int changed = 0, rebuild = 0;
+    int changed = 0, rebuild = 0, counted = 0;
     if (flush) changed |= mmFuncApplyFlush(flush, &rebuild);
+    counted = changed;
+    for (int i = 0; i < n; i++) {
+        if (!items[i].deleted) continue;
+        uint64_t cts;
+        const char *ctie, *ccode;
+        int cdeleted;
+        int known = mmFuncCurrent(items[i].name, &cts, &ctie, &ccode, &cdeleted);
+        if (!mmFuncApplyDelete(items[i].name, items[i].ts, items[i].tie, &rebuild)) continue;
+        changed = 1;
+        if (known || !mvccGcRemoves(items[i].ts)) counted = 1;
+    }
     for (int i = 0; i < n; i++)
-        if (items[i].deleted) changed |= mmFuncApplyDelete(items[i].name, items[i].ts, items[i].tie, &rebuild);
-    for (int i = 0; i < n; i++)
-        if (!items[i].deleted && items[i].code) changed |= mmFuncApplyLoad(items[i].code, items[i].ts, items[i].tie, &rebuild);
+        if (!items[i].deleted && items[i].code && mmFuncApplyLoad(items[i].code, items[i].ts, items[i].tie, &rebuild))
+            changed = counted = 1;
     listIter li;
     listNode *ln;
     if (mm_func_merge_codes) listRewind(mm_func_merge_codes, &li);
@@ -11238,16 +11293,14 @@ static void mmFuncMergeRdb(const rdbSaveInfo *rsi) {
             ts = items[i].ts;
             tie = items[i].tie;
         }
-        changed |= mmFuncApplyLoad(code, ts, tie, &rebuild);
+        if (mmFuncApplyLoad(code, ts, tie, &rebuild)) changed = counted = 1;
         sdsfree(name);
     }
     if (items) mmFuncItemsFree(items, n);
     mmFuncMergeDiscard();
     if (rebuild) mmFuncRebuild();
-    if (changed) {
-        server.dirty++;
-        mvccMergeNoteChange();
-    }
+    if (changed) server.dirty++;
+    if (counted) mvccMergeNoteChange();
 }
 
 /* Remove the deletes of libraries that are older than the cutoff of the tombstone GC. */
@@ -11519,6 +11572,20 @@ static int mvccHasElement(robj *o, sds name) {
     return 1;
 }
 
+/* Return 1 if the element name is the same in a and b (NULL: no key): on neither side, or on both sides with the same
+ * value and the same field TTL. */
+static int mvccElementEqual(robj *a, robj *b, sds name) {
+    robj *va, *vb;
+    long long ea, eb;
+    int ha = mvccReadElement(a, name, &va, &ea);
+    int hb = mvccReadElement(b, name, &vb, &eb);
+    int equal = ha == hb;
+    if (equal && ha) equal = ea == eb && (va == NULL ? vb == NULL : vb != NULL && equalStringObjects(va, vb));
+    if (va) decrRefCount(va);
+    if (vb) decrRefCount(vb);
+    return equal;
+}
+
 /* Return 1 if the GC mark of a key on one side of the current merge (mmOpsGcMark(), the peer marks of the mm-gcmarks AUX)
  * is newer than the GC floor of the other side: the value of that side holds a partial write that no log has and
  * that the other side can miss. */
@@ -11584,7 +11651,7 @@ static mvccKeyElems *mvccSyntheticKeyElems(uint64_t ts, const char *tie_break) {
  * local and local_expire are the local key before the merge. */
 static void mvccMergeKeyMeta(serverDb *db, int dbid, robj *keyobj, robj *peer, long long peer_expire, robj *local, long long local_expire, mvccKeyElems *pe, mvccKeyElems *le, uint64_t peer_ts, const char *peer_tb) {
     if (mvccClockIsNewer(pe->reset.ts, pe->reset.tie_break, &le->reset)) {
-        if (mvccClockChanges(pe->reset.ts, pe->reset.tie_break, &le->reset)) mvccMergeNoteChange();
+        if (mvccClockChanges(pe->reset.ts, pe->reset.tie_break, &le->reset)) mvccMergeNoteStateChange(mvccGcRemoves(pe->reset.ts));
         mvccClockSet(&le->reset, pe->reset.ts, pe->reset.tie_break);
     }
     if (mvccClockIsNewer(pe->value.ts, pe->value.tie_break, &le->value)) mvccClockSet(&le->value, pe->value.ts, pe->value.tie_break);
@@ -11597,20 +11664,30 @@ static void mvccMergeKeyMeta(serverDb *db, int dbid, robj *keyobj, robj *peer, l
             mvccExecLocal(dbid, ttl, peer_expire == -1 ? 2 : 3);
         }
     } else if (mvccClockIsNewer(pe->meta.ts, pe->meta.tie_break, &le->meta)) {
-        if (mvccClockChanges(pe->meta.ts, pe->meta.tie_break, &le->meta)) mvccMergeNoteChange();
         if (peer == NULL) peer_expire = pe->expire != MVCC_EXPIRE_UNKNOWN ? pe->expire : -1;
+        int exists = dbFind(db, objectGetVal(keyobj)) != NULL;
+        if (exists && getExpire(db, keyobj) != peer_expire)
+            mvccMergeNoteChange();
+        else if (mvccClockChanges(pe->meta.ts, pe->meta.tie_break, &le->meta))
+            mvccMergeNoteStateChange(mvccGcRemoves(pe->meta.ts));
         mvccTtlRegisterSet(le, pe->meta.ts, pe->meta.tie_break, peer_expire, 0, 0);
         mvccTtlPrevClear(le);
-        if (dbFind(db, objectGetVal(keyobj)) != NULL) {
+        if (exists) {
             robj **ttl = mvccArgv(peer_expire == -1 ? 2 : 3, peer_expire == -1 ? "PERSIST" : "PEXPIREAT", keyobj);
             if (peer_expire != -1) ttl[2] = createStringObjectFromLongLong(peer_expire);
             mvccExecLocal(dbid, ttl, peer_expire == -1 ? 2 : 3);
         }
     }
     if (mvccClockIsNewer(peer_ts, peer_tb, &le->key)) {
-        if (mvccClockChanges(peer_ts, peer_tb, &le->key)) mvccMergeNoteChange();
+        int changes = mvccClockChanges(peer_ts, peer_tb, &le->key);
+        sds before = mvccKeyClockSnapshot(dbid, keyobj);
         mvccAcceptKeyClock(dbid, keyobj, peer_ts, peer_tb);
         mvccClockSet(&le->key, peer_ts, peer_tb);
+        int exists = dbFind(db, objectGetVal(keyobj)) != NULL;
+        if (changes)
+            mvccMergeNoteKeyClockChange(dbid, keyobj, before, exists, mvccGcRemoves(peer_ts));
+        else
+            sdsfree(before);
     }
 }
 
@@ -11740,7 +11817,10 @@ static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long pe
         else
             peer_wins = unclocked ? mvccUnclockedElementPeerWins(peer, local, name) : mvccClockIsNewer(pc->ts, pc->tie_break, lc);
         if (!peer_wins) continue;
-        if (unclocked || mvccClockChanges(pc->ts, pc->tie_break, lc)) mvccMergeNoteChange();
+        if (unclocked || !mvccElementEqual(peer, local, name))
+            mvccMergeNoteChange();
+        else if (mvccClockChanges(pc->ts, pc->tie_break, lc))
+            mvccMergeNoteStateChange(mvccGcRemoves(pc->ts));
 
         robj *value;
         long long expiry;
@@ -12063,7 +12143,9 @@ int replicationMMPeerElemsAfter(int dbid, robj *key, uint64_t ts, const char *ti
     return de ? mvccElemsAfter(dbid, key, dictGetVal(de), ts, tie_break, -1, names) : 0;
 }
 
-/* Merge a list key with the list of the peer (NULL if the peer has no key): mmListMerge(), then the clocks and the TTL. */
+/* Merge a list key with the list of the peer (NULL if the peer has no key): mmListMerge(), then the clocks and the TTL.
+ * If the peer key clock is older than the GC cutoff, and the merge changes only the list state of the key, not the
+ * list and not its term in the digest, the change is state that the GC removes (mvccMergeNoteStateChange()). */
 static void mvccMergeList(int dbid, robj *keyobj, robj *peer, long long peer_expire, const rdbSaveInfo *rsi) {
     mvccMarkKey(dbid, keyobj);
     serverDb *db = createDatabaseIfNeeded(dbid);
@@ -12074,7 +12156,18 @@ static void mvccMergeList(int dbid, robj *keyobj, robj *peer, long long peer_exp
     mvccKeyElems *pe = mvccFindPeerKeyElems(rsi, mvcc_key);
     robj *local = dbFind(db, objectGetVal(keyobj));
     long long local_expire = local ? getExpire(db, keyobj) : -1;
-    if (mmListMerge(dbid, keyobj, peer, peer_state, peer_state ? sdslen(peer_state) : 0, peer_ts, peer_tb)) mvccMergeNoteChange();
+    int old = mvccGcRemoves(peer_ts);
+    uint64_t hash = old && local ? mmListValueHash(local) : 0;
+    uint64_t term = old ? mmListKeyTerm(mvcc_key) : 0;
+    if (mmListMerge(dbid, keyobj, peer, peer_state, peer_state ? sdslen(peer_state) : 0, peer_ts, peer_tb)) {
+        robj *merged = dbFind(db, objectGetVal(keyobj));
+        int same = old && (merged != NULL) == (local != NULL) && mmListKeyTerm(mvcc_key) == term &&
+                   (merged == NULL || (merged->type == OBJ_LIST && mmListValueHash(merged) == hash));
+        if (same)
+            mvccMergeNoteStateChange(1);
+        else
+            mvccMergeNoteChange();
+    }
     mvccKeyElems *synthetic = NULL;
     if (pe == NULL || pe->key.ts != peer_ts || !mvccTieBreakEqual(pe->key.tie_break, peer_tb)) pe = synthetic = mvccSyntheticKeyElems(peer_ts, peer_tb);
     mvccKeyElems *le = mvccGetKeyElems(dbid, keyobj, 1);
@@ -12390,9 +12483,10 @@ static int mvccMergeLoadedKey(serverDb *db, sds key, robj *val, long long *expir
         return 0;
     }
     if (local != NULL && local->type != val->type) mvccMergeNoteTypeConflict(db->id, &keyobj, lv.ts, lv.tie_break);
-    int changes = mvccLoadedKeyChanges(db, &keyobj, local, pv.ts, pv.tie_break, val, final_expire);
+    int changes = mvccLoadedKeyChanges(db, &keyobj, local, val, final_expire);
     int marked = mvccMergeKeyMarked(db->id, &keyobj);
     if (changes) mvccMergeNoteChange();
+    sds clock_before = changes ? NULL : mvccKeyClockSnapshot(db->id, &keyobj);
     if (local != NULL) dbSyncDelete(db, &keyobj);
     *expire = final_expire;
     mvccClock meta = ttl_peer ? pm : lm;
@@ -12403,6 +12497,7 @@ static int mvccMergeLoadedKey(serverDb *db, sds key, robj *val, long long *expir
     mvccMergeTakePeerList(db->id, &keyobj, rsi);
     if (fold.ts) mvccStampFoldClock(db->id, &keyobj, fold.ts, fold.tie_break, local == NULL, 1);
     zfree(fold.tie_break);
+    if (clock_before) changes = mvccMergeNoteKeyClockChange(db->id, &keyobj, clock_before, 1, 1);
     robj *signal_key = createStringObject(key, sdslen(key));
     signalModifiedKey(NULL, db, signal_key);
     if (!changes && !marked) mvccMergeUnmarkKey(db->id, signal_key);
@@ -12433,6 +12528,7 @@ static int mvccMergeTombstone(int dbid, robj *keyobj, const rdbSaveInfo *rsi, sd
                 removeExpire(db, keyobj);
             else
                 setExpire(NULL, db, keyobj, final_expire);
+            mvccMergeNoteChange();
             mvccMergeMarkKey(dbid, keyobj, MVCC_MERGE_KEY_TTL);
         }
         mvccMergeKeepLocalValue(dbid, keyobj, ttl_peer, &pm, final_expire);
@@ -12443,6 +12539,7 @@ static int mvccMergeTombstone(int dbid, robj *keyobj, const rdbSaveInfo *rsi, sd
     if (local != NULL) {
         dbDelete(db, keyobj);
         signalModifiedKey(NULL, db, keyobj);
+        mvccMergeNoteChange();
     }
     mvccClock meta = ttl_peer ? pm : lm;
     char *mtb = meta.tie_break ? zstrdup(meta.tie_break) : NULL;
@@ -23071,6 +23168,15 @@ static void mvccMergeNoteChange(void) {
 
 static void mvccMergeNoteChanges(unsigned long n) {
     mm_merge_changes += n;
+}
+
+/* A full sync with merge changed only MVCC state, not the data. If the GC of this node removes that state again
+ * (removable: mvccGcRemoves(), mvccGcRemovesKeyClock()), it is not a change: the peer still had state that this node
+ * already removed, and no frame that is older than the GC cutoff can arrive. Else it is a change. In a cycle of
+ * primaries each such merge would otherwise give a new replication ID and a full sync of the next node, which takes the
+ * same state from this node again, without end. */
+static void mvccMergeNoteStateChange(int removable) {
+    if (!removable) mm_merge_changes++;
 }
 
 /* The count of changes of the last full sync with merge, also before replicationMMAfterMerge(). */
