@@ -6547,13 +6547,17 @@ static void mmDataRunsRaise(const char *origin, uint64_t clock, valkeyUpstreamRu
 }
 
 /* A merge brought writes of origin with clocks up to clock (and the data cover of the origin now): note them
- * (dmerged) and raise the data runs of the origin on the links but skip. */
-static void mmDataRunsMergedOrigin(const char *origin, uint64_t clock, valkeyUpstreamRuntime *skip) {
+ * (dmerged) and raise the data runs of the origin on the links but skip. A forgotten origin of the sender
+ * (forgotten: an entry of its mm-forgotten) without progress on this node gets no progress: mmForgottenLoad() noted it
+ * as forgotten here, and the base of its data runs reads that entry (mmDataRunBase()). A new progress entry is not
+ * direct, so this node is not closed until it goes, and a retired origin never sends a frame that raises its cover. */
+static void mmDataRunsMergedOrigin(const char *origin, uint64_t clock, valkeyUpstreamRuntime *skip, int forgotten) {
     if (strlen(origin) != CONFIG_RUN_ID_SIZE || !mmLinkIdIsValid(origin, CONFIG_RUN_ID_SIZE) || !strcasecmp(origin, server.mm_origin_id)) return;
     sds key = sdsnew(origin);
-    mmOriginProgress *p = mmOriginProgressLookup(key, 1);
-    if (p->dcover > clock) clock = p->dcover;
-    if (clock > p->dmerged) p->dmerged = clock;
+    mmOriginProgress *p = mmOriginProgressLookup(key, !forgotten);
+    uint64_t dcover = p ? p->dcover : mmForgottenDataCover(key);
+    if (dcover > clock) clock = dcover;
+    if (p && clock > p->dmerged) p->dmerged = clock;
     mmDataRunsRaise(key, clock, skip);
     sdsfree(key);
 }
@@ -6567,7 +6571,7 @@ static void mmDataRunsMergedOrigin(const char *origin, uint64_t clock, valkeyUps
 static void mmDataRunsMerged(const rdbSaveInfo *rsi, valkeyUpstreamRuntime *skip) {
     if (rsi == NULL || !server.active_replica || !server.multi_master || mmClusterProto()) return;
     char origin[CONFIG_RUN_ID_SIZE + 1];
-    if (rsi->mm_origin_id[0] != '\0') mmDataRunsMergedOrigin(rsi->mm_origin_id, rsi->mm_frame_clock, skip);
+    if (rsi->mm_origin_id[0] != '\0') mmDataRunsMergedOrigin(rsi->mm_origin_id, rsi->mm_frame_clock, skip, 0);
     int nparts = 0, cover = 0;
     sds *parts = rsi->mm_cover_aux ? sdssplitlen(rsi->mm_cover_aux, sdslen(rsi->mm_cover_aux), "|", 1, &nparts) : NULL;
     if (parts && nparts == 3) {
@@ -6579,7 +6583,7 @@ static void mmDataRunsMerged(const rdbSaveInfo *rsi, valkeyUpstreamRuntime *skip
             cover = 1;
             memcpy(origin, entries[i], CONFIG_RUN_ID_SIZE);
             origin[CONFIG_RUN_ID_SIZE] = '\0';
-            if (strcasecmp(origin, rsi->mm_origin_id)) mmDataRunsMergedOrigin(origin, v[1], skip);
+            if (strcasecmp(origin, rsi->mm_origin_id)) mmDataRunsMergedOrigin(origin, v[1], skip, 0);
         }
         if (entries) sdsfreesplitres(entries, count);
     }
@@ -6621,7 +6625,7 @@ static void mmDataRunsMerged(const rdbSaveInfo *rsi, valkeyUpstreamRuntime *skip
             if (*end != '\0' || errno != 0) continue;
             memcpy(origin, e, CONFIG_RUN_ID_SIZE);
             origin[CONFIG_RUN_ID_SIZE] = '\0';
-            mmDataRunsMergedOrigin(origin, clock, skip);
+            mmDataRunsMergedOrigin(origin, clock, skip, l == 0);
         }
         if (entries) sdsfreesplitres(entries, count);
     }

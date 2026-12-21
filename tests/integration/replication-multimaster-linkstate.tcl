@@ -509,7 +509,7 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
             [mm_old_origin_gone $nodes $old $restart] && [status $nodeA mm_mesh_closed] == 1 &&
             [status $nodeB mm_mesh_closed] == 1 && [status $nodeC mm_mesh_closed] == 1
         } else {
-            fail "the old origin ID is still known: [lmap n $nodes {list [mm_origin_listed $n $old] [status $n mm_mesh_closed] [status $n mm_cover_safe_clock]}]"
+            fail "the old origin ID is still known: [lmap n $nodes {list [mm_origin_listed $n $old] [status $n mm_mesh_closed] [status $n mm_cover_safe_clock]}]\n[join [lmap n $nodes {regexp -all -inline -line {^(?:mm_origin_[0-9]+:|mm_origin_closed|mm_restart_repair|master_link_status|mm_repair_queue|mm_lsdb_).*$} [$n info multimaster]}] \n]"
         }
         verify_log_message -2 "*origin $old is forgotten*" 0
     }
