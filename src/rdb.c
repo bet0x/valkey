@@ -51,6 +51,7 @@
 #include "compression_stream.h"
 #include "forkless.h"
 
+#include <ctype.h>
 #include <math.h>
 #include <fcntl.h>
 #include <stdatomic.h>
@@ -1487,12 +1488,15 @@ static int mvccPersistEntrySortDesc(const void *a, const void *b) {
 }
 
 /* The number of key clocks (the newest) that a save keeps. A save for replication keeps all clocks. A save on disk of
- * an active multi-master node keeps mvcc-rdb-clock-max-entries clocks (0 means no limit): after a restart its
- * first sync is a full sync with merge, which gives the keys their clocks again. Each other node keeps all clocks: a
- * replica has no such repair and can continue with a partial sync after a restart from its RDB or AOF, and on a key
- * without a clock a stale frame of its primary applies. */
+ * an active multi-master node keeps mvcc-rdb-clock-max-entries clocks (0 means no limit) only if a restart from it
+ * repairs with a full sync with merge, which gives the keys their clocks again: a snapshot (BGSAVE, SAVE, save points)
+ * is used only after a crash or SHUTDOWN NOSAVE. The RDB of a shutdown and the RDB base of an AOF rewrite keep all
+ * clocks: after a clean restart the node continues the stream of its primary with a PSYNC, and on a key without a
+ * clock a stale frame applies. Each other node keeps all clocks: a replica has no such repair and can continue with a
+ * partial sync after a restart from its RDB or AOF. */
 static unsigned long mvccPersistClockCap(int rdbflags, unsigned long count) {
-    if ((rdbflags & RDBFLAGS_REPLICATION) || !(server.active_replica && server.multi_master)) return count;
+    if ((rdbflags & (RDBFLAGS_REPLICATION | RDBFLAGS_SHUTDOWN | RDBFLAGS_AOF_PREAMBLE)) || !(server.active_replica && server.multi_master))
+        return count;
     if (server.mvcc_rdb_clock_max_entries <= 0) return count;
     unsigned long long configured_cap = (unsigned long long)server.mvcc_rdb_clock_max_entries;
     return configured_cap > ULONG_MAX ? ULONG_MAX : (unsigned long)configured_cap;
@@ -1741,7 +1745,8 @@ static int rdbSaveMMUpstreamAuxFields(rio *rdb) {
 
 /* Save the state of a multi-master node that is not data or MVCC state: the progress of the convergence check, the
  * origin ID, the replay ids, the processed frames, the own replication ID, the mark of the last save before a shutdown
- * (with RDBFLAGS_SHUTDOWN) and the dedupe keys of the frames. */
+ * (with RDBFLAGS_SHUTDOWN: with a random token of the save, and the position of the node in the stream of its primary,
+ * so a restart continues that stream with a PSYNC) and the dedupe keys of the frames. */
 static int rdbSaveMMNodeAuxFields(rio *rdb, int rdbflags) {
     sds slot_applied = replicationMMSlotAppliedAux();
     if (slot_applied) {
@@ -1776,8 +1781,19 @@ static int rdbSaveMMNodeAuxFields(rio *rdb, int rdbflags) {
             sdsfree(synced);
             if (ret == -1) return -1;
         }
-        if ((rdbflags & RDBFLAGS_SHUTDOWN) && server.mm_restart_repair == 0 &&
-            rdbSaveAuxFieldStrStr(rdb, "mm-shutdown-save", server.mm_origin_id) == -1) return -1;
+        if ((rdbflags & RDBFLAGS_SHUTDOWN) && server.mm_restart_repair == 0) {
+            char token[CONFIG_RUN_ID_SIZE + 1];
+            getRandomHexChars(token, CONFIG_RUN_ID_SIZE);
+            token[CONFIG_RUN_ID_SIZE] = '\0';
+            if (rdbSaveAuxFieldStrStr(rdb, "mm-shutdown-save", server.mm_origin_id) == -1) return -1;
+            if (rdbSaveAuxFieldStrStr(rdb, "mm-shutdown-token", token) == -1) return -1;
+            sds stream = replicationMMPrimaryStreamAux();
+            if (stream) {
+                int ret = rdbSaveAuxField(rdb, "mm-primary-stream", 17, stream, sdslen(stream));
+                sdsfree(stream);
+                if (ret == -1) return -1;
+            }
+        }
     }
 
     unsigned long replay_seen_count = server.rreplay_seen_order ? listLength(server.rreplay_seen_order) : 0;
@@ -4170,6 +4186,38 @@ void rdbFreeStreamReader(rio *rdb, streamReader *reader) {
     streamReaderFree(reader);
 }
 
+/* Parse the mm-primary-stream AUX value "<replid> <offset> <db> <port> <host>" into rsi. A value that is not valid
+ * leaves mm_primary_set 0: the node then does a full sync with merge from its primary, as before. */
+static void rdbLoadMMPrimaryStream(rdbSaveInfo *rsi, sds v) {
+    rsi->mm_primary_set = 0;
+    size_t len = sdslen(v);
+    if (len < CONFIG_RUN_ID_SIZE + 8 || v[CONFIG_RUN_ID_SIZE] != ' ') return;
+    for (int i = 0; i < CONFIG_RUN_ID_SIZE; i++)
+        if (!isxdigit((unsigned char)v[i])) return;
+    long long offset, db, port;
+    char *p = v + CONFIG_RUN_ID_SIZE + 1, *end;
+    errno = 0;
+    offset = strtoll(p, &end, 10);
+    if (errno || end == p || *end != ' ' || offset < 0) return;
+    p = end + 1;
+    db = strtoll(p, &end, 10);
+    if (errno || end == p || *end != ' ' || db < 0 || db > INT_MAX) return;
+    p = end + 1;
+    port = strtoll(p, &end, 10);
+    if (errno || end == p || *end != ' ' || port <= 0 || port > 65535) return;
+    p = end + 1;
+    size_t host_len = len - (size_t)(p - v);
+    if (host_len == 0 || host_len >= sizeof(rsi->mm_primary_host) || memchr(p, '\0', host_len)) return;
+    memcpy(rsi->mm_primary_replid, v, CONFIG_RUN_ID_SIZE);
+    rsi->mm_primary_replid[CONFIG_RUN_ID_SIZE] = '\0';
+    rsi->mm_primary_reploff = offset;
+    rsi->mm_primary_db = (int)db;
+    rsi->mm_primary_port = (int)port;
+    memcpy(rsi->mm_primary_host, p, host_len);
+    rsi->mm_primary_host[host_len] = '\0';
+    rsi->mm_primary_set = 1;
+}
+
 /* Fill rsi from one AUX field that holds replication or multi-master state. Return 1 if the field is one of them,
  * 0 if not, -1 if its value is not valid. */
 static int rdbLoadAuxFieldInfo(rdbSaveInfo *rsi, robj *auxkey, robj *auxval) {
@@ -4190,6 +4238,11 @@ static int rdbLoadAuxFieldInfo(rdbSaveInfo *rsi, robj *auxkey, robj *auxval) {
     } else if (!strcasecmp(objectGetVal(auxkey), "mm-shutdown-save")) {
         if (rsi && sdslen(objectGetVal(auxval)) == CONFIG_RUN_ID_SIZE)
             memcpy(rsi->mm_shutdown_save, objectGetVal(auxval), CONFIG_RUN_ID_SIZE + 1);
+    } else if (!strcasecmp(objectGetVal(auxkey), "mm-shutdown-token")) {
+        if (rsi && sdslen(objectGetVal(auxval)) == CONFIG_RUN_ID_SIZE)
+            memcpy(rsi->mm_shutdown_token, objectGetVal(auxval), CONFIG_RUN_ID_SIZE + 1);
+    } else if (!strcasecmp(objectGetVal(auxkey), "mm-primary-stream")) {
+        if (rsi) rdbLoadMMPrimaryStream(rsi, objectGetVal(auxval));
     } else if (!strcasecmp(objectGetVal(auxkey), "mm-own-replid")) {
         if (rsi && sdslen(objectGetVal(auxval)) == CONFIG_RUN_ID_SIZE)
             memcpy(rsi->mm_own_replid, objectGetVal(auxval), CONFIG_RUN_ID_SIZE + 1);

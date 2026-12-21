@@ -8532,6 +8532,7 @@ void loadDataFromDisk(void) {
         if (rdb_load_ret == RDB_OK) {
             serverLog(LL_NOTICE, "DB loaded from disk: %.3f seconds", (float)(ustime() - start) / 1000000);
 
+            replicationMMRdbShutdownSaveUse(&rsi);
             replicationApplyRdbConfiguredUpstreams(&rsi);
             replicationApplyRdbUpstreamRuntimeState(&rsi);
             replicationApplyRdbOrigin(&rsi);

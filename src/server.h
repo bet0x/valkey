@@ -1996,6 +1996,13 @@ typedef struct rdbSaveInfo {
     uint64_t mm_frame_clock;                       /* mm-frame-clock AUX value: the highest clock of an own frame. */
     char mm_own_replid[CONFIG_RUN_ID_SIZE + 1];    /* mm-own-replid AUX value: the replication ID, if it was this node's own ID (MM). */
     char mm_shutdown_save[CONFIG_RUN_ID_SIZE + 1]; /* mm-shutdown-save AUX value: the origin ID, if the file is the last save before a shutdown (MM). */
+    char mm_shutdown_token[CONFIG_RUN_ID_SIZE + 1]; /* mm-shutdown-token AUX value: a random ID of that save, used once at startup (MM). */
+    int mm_primary_set;                             /* 1 if the mm-primary-stream AUX value is valid (MM). */
+    char mm_primary_replid[CONFIG_RUN_ID_SIZE + 1]; /* mm-primary-stream: the replication ID of the stream of the primary. */
+    long long mm_primary_reploff;                   /* mm-primary-stream: the offset of this node in that stream. */
+    int mm_primary_db;                              /* mm-primary-stream: the DB of that stream. */
+    int mm_primary_port;                            /* mm-primary-stream: the port of the primary. */
+    char mm_primary_host[NET_HOST_STR_LEN];         /* mm-primary-stream: the host of the primary. */
     sds mm_applied_aux;                            /* mm-applied AUX value: "<origin>:<replay-id>,...". */
     sds mm_seen_aux;                               /* mm-seen AUX value: "<origin>:<first>-<last>,...", the processed replay ids. */
     sds mm_cover_aux;                              /* mm-cover AUX value: "<token>|<primary-token>|<origin>:<cover>:<max-clock>,...". */
@@ -4000,6 +4007,8 @@ void replicationMMAofShutdownLoad(rdbSaveInfo *rsi, int aof_ret);
 void replicationMMAofMarkConsume(void);
 void replicationMMCoverLoad(const rdbSaveInfo *rsi, int from_primary, int replace);
 void replicationMMOwnReplidAfterLoad(const rdbSaveInfo *rsi, int rsi_is_valid);
+sds replicationMMPrimaryStreamAux(void);
+void replicationMMRdbShutdownSaveUse(rdbSaveInfo *rsi);
 void replicationMMStartupRepair(void);
 void replicationMMOwnReplidConfigChanged(void);
 void replicationMMUpdateActive(void);

@@ -619,9 +619,10 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
    clocks of the keys that changed. After a restart from the AOF the node keeps its clocks, its origin ID and its
    upstreams. Each `SHUTDOWN` (also `SHUTDOWN NOSAVE` and SIGTERM: the AOF is written in each shutdown) ends the AOF
    with the mark of a clean shutdown (`MVCCSTATE SHUTDOWN`): the frame queues of the links, the progress state and the
-   own replication ID with its offset, as in the RDB of a `SHUTDOWN`. A restart from an AOF that ends with this mark
-   does no restart repair, and a peer that kept running continues with a `PSYNC` (also with the default
-   `aof-replication-offset no`: the mark has the offset). Before the node serves, it writes and fsyncs a record after
+   own replication ID with its offset and the position of the node in the stream of its primary, as in the RDB of a
+   `SHUTDOWN`. A restart from an AOF that ends with this mark does no restart repair, a peer that kept running continues
+   with a `PSYNC`, and the node continues the stream of its primary with a `PSYNC` (also with the default
+   `aof-replication-offset no`: the mark has the offsets). The RDB base of an AOF rewrite has all key clocks for this. Before the node serves, it writes and fsyncs a record after
    the mark, so a crash later does not use the mark again. The node does a restart repair (`mm_restart_repair`) with its
    upstreams after a crash (`kill -9`, power loss), after a load that truncated the AOF (`aof-load-truncated`), with
    the AOF of another node (the origin ID of the mark is not the ID of `mm-node.local`), and after a `SHUTDOWN` while the
@@ -764,8 +765,10 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
     active replica without multi-master applies the frames as before. An active replica without multi-master applies the
     frames as before also when it is a replica of a multi-master node. A replica of an older version answers an error
     to `MVCCSTATE RULES` and applies the frames as before: upgrade the replicas with their primary.
-    The RDB and the AOF base of a replica have all key clocks: `mvcc-rdb-clock-max-entries` applies only to a
-    multi-master node (0: no limit, the file has all key clocks; default 200000). A replica has no restart repair and
+    The RDB and the AOF base of a replica have all key clocks: `mvcc-rdb-clock-max-entries` applies only to an RDB
+    snapshot (BGSAVE, SAVE, save points) of a multi-master node (0: no limit, the file has all key clocks; default
+    200000). The RDB of a `SHUTDOWN` and the RDB base of an AOF rewrite of a multi-master node have all key clocks too:
+    after a clean restart it continues with a partial sync to its primary (note 29). A replica has no restart repair and
     can continue with a partial sync after a restart from its RDB or AOF, so each key needs its clock there: else a
     stale frame that the primary relays applies on the replica. Cost: for each key clock the file has the key name and
     about 25 bytes (with a tie-break string, the key name and about 70 bytes more), and the save uses 16 bytes of memory
@@ -944,11 +947,26 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
     A peer that kept running continues with a `PSYNC` to a node that restarted from the RDB of its `SHUTDOWN` (with
     `save` points, or `SHUTDOWN SAVE`) if it has the stream of that node up to the offset of the RDB: the restored
     replication ID becomes the second ID of the node (`master_replid2`, up to `second_repl_offset`). The restarted
-    node itself does a full sync with merge from each upstream. The same is true after a restart from an AOF that ends
-    with the mark of a clean shutdown (note 8). A full sync of the peers stays after a crash or, with an
-    RDB only, `SHUTDOWN NOSAVE` (a restart repair, `mm_restart_repair`: each upstream merges from the node), when the
-    peer has more of the old stream than the loaded data (an older RDB), and for the replicas of the node after a merge
-    with changes (a new replication ID).
+    node itself continues the stream of its own primary with a `PSYNC` too: the RDB of the shutdown has the position of
+    the node in that stream (the replication ID of the primary, the offset and the DB, AUX field `mm-primary-stream`),
+    and the node makes its cached primary from it (log line "continues the replication stream of its primary"). The
+    primary of the shutdown becomes the primary again if it is still an upstream. So a clean restart gives no full sync
+    on any node. The same is true after a restart from an AOF that ends with the mark of a clean shutdown (note 8).
+    The RDB of a shutdown is used once: the node records its token (`mm-shutdown-token`) in `mm-shutdown.local` before
+    it serves, so a crash after that start (the RDB is loaded again) does the restart repair. A full sync with merge
+    stays (each case is needed, the merge brings back what the node can miss):
+    - a crash, `kill -9` or, with an RDB only, `SHUTDOWN NOSAVE`, a truncated AOF or an AOF without the mark, or the
+      second start from the same RDB of a shutdown: frames that the old process applied (also ACKed frames of its peers)
+      can be lost, so the restart repair runs (`mm_restart_repair`: a full sync with merge from each upstream, then each
+      upstream merges from the node);
+    - an RDB or AOF of an older version (no `mm-primary-stream`), or a primary of the shutdown that is not an upstream
+      now: the node has no position in the stream of its primary;
+    - the primary changed its replication ID while the node was down (a merge with changes, a crash of the primary), or
+      its backlog (`repl-backlog-size`) no longer has the offset of the node: the primary refuses the `PSYNC`;
+    - a peer that has more of the old stream of the node than the loaded data (an older RDB), and the replicas of the
+      node after a merge with changes (a new replication ID);
+    - the node was a kept replica of its primary (the merge of the primary changed its ID while the node was linked):
+      the kept entry is only for the same process.
 30. A clean restart of a primary keeps its replicas on it. A node that stops with a clean `SHUTDOWN` (also SIGTERM,
     `docker stop`) and saved the state for a restart (the RDB of the shutdown, or with `appendonly yes` the mark of a
     clean shutdown in the AOF, note 8) sends `+MMRESTART` on each forward link of a peer to it (capa `mm-restart`; an
@@ -959,8 +977,8 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
     (no full sync, no merge). When the time ends without the primary, the next upstream becomes the primary, as before
     (a full sync with merge). A primary that stops without a notice (crash, `kill -9`, network error) is replaced at
     once: after such a restart the node repairs from its peers with a new replication ID, so a `PSYNC` to it is not
-    possible and a wait only delays the full sync. The restarted node itself still does a full sync with merge from its
-    own primary (note 29). While the replica waits, its client writes and the writes of the other nodes go on (the
+    possible and a wait only delays the full sync. The restarted node itself continues the stream of its own primary
+    with a `PSYNC` (note 29). While the replica waits, its client writes and the writes of the other nodes go on (the
     links to the stopped node are down and hold nothing). While a `SHUTDOWN` waits for the replicas
     (`shutdown-timeout`), the node pauses the writes and the frames of its links; it sends load notices to its direct
     peers (as during a load), so their links to it do not hold the writes of the mesh. `INFO multimaster`:

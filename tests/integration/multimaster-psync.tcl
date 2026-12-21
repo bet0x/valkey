@@ -209,6 +209,124 @@ foreach preamble {yes no} {
     }
 }
 
+# B (primary A, mvcc-rdb-clock-max-entries 10) gets 21 key clocks of a test peer of A in the stream of A, restarts
+# cleanly (kind rdb: SHUTDOWN SAVE; kind aof: an AOF rewrite with an RDB base, then SIGTERM) and continues the stream of
+# A with a PSYNC. The save keeps all key clocks, so a stale frame for the key with the oldest clock, that A relays in its
+# stream, stays stale on B.
+proc mm_psync_cap_case {kind} {
+    set A [srv -1 client]
+    set B [srv 0 client]
+    set p [valkey_client -1]
+    $p select 9
+    assert_equal OK [$p replconf capa rreplay-peer]
+    set origin [format %040d [expr {328000 + [string length $kind]}]]
+    set ts [clock microseconds]
+    set rid 0
+    mm_peer_rreplay $p $origin 9 [incr rid] [expr {$ts + 5000}] SET $kind:old new
+    for {set i 0} {$i < 20} {incr i} {
+        mm_peer_rreplay $p $origin 9 [incr rid] [expr {$ts + 10000 + $i}] SET $kind:k$i v
+    }
+    $A incr $kind:sentinel
+    wait_for_condition 100 100 {
+        [$B get $kind:sentinel] eq [$A get $kind:sentinel] && [status $B slave_repl_offset] == [status $A master_repl_offset]
+    } else {
+        fail "the frames did not reach B"
+    }
+    set partial [status $A sync_partial_ok]
+    set full [status $A sync_full]
+    if {$kind eq {aof}} {
+        $B bgrewriteaof
+        waitForBgrewriteaof $B
+        restart_server 0 true false
+    } else {
+        restart_server 0 true false 1 save
+    }
+    set B [srv 0 client]
+    $B select 9
+    wait_for_condition 100 100 {
+        [status $B master_link_status] eq {up} && [status $A master_link_status] eq {up}
+    } else {
+        fail "the links did not come up after the restart"
+    }
+    assert_equal [list [expr {$partial + 1}] $full] [list [status $A sync_partial_ok] [status $A sync_full]]
+    assert_equal 0 [status $B sync_full]
+    set stale [status $A rreplay_stale_relayed]
+    mm_peer_rreplay $p $origin 9 [incr rid] [expr {$ts + 1000}] SET $kind:old stale
+    $p close
+    $A incr $kind:sentinel
+    wait_for_condition 100 100 {
+        [$B get $kind:sentinel] eq [$A get $kind:sentinel]
+    } else {
+        fail "the frame did not reach B"
+    }
+    assert_equal [expr {$stale + 1}] [status $A rreplay_stale_relayed]
+    assert_equal {new new} [list [$A get $kind:old] [$B get $kind:old]]
+    wait_for_digest_match [list $A $B]
+}
+
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 mvcc-rdb-clock-max-entries 10}} {
+    set A [srv -1 client]
+    set B [srv 0 client]
+    set h [srv 0 host]
+    $A select 9
+    $B select 9
+    $B replicaof add $h [srv -1 port]
+    $A replicaof add $h [srv 0 port]
+    mm_aof_links_up $A $B
+
+    test {MM restart: after a SHUTDOWN SAVE a node continues the stream of its primary with a PSYNC, and its RDB keeps all key clocks} {
+        mm_psync_cap_case rdb
+    }
+
+    test {MM restart: a crash after a start from the RDB of a clean shutdown runs the restart repair with a full sync with merge} {
+        set B [srv 0 client]
+        $B select 9
+        set repairs [count_log_message 0 "queued frames can be lost"]
+        set used [count_log_message 0 "an earlier start of this node already used it"]
+        $B set crash:b v
+        wait_for_condition 100 100 {
+            [$A get crash:b] eq {v}
+        } else {
+            fail "the write of B did not reach A"
+        }
+        set partial [status $A sync_partial_ok]
+        set full [status $A sync_full]
+        exec kill -9 [srv 0 pid]
+        restart_server 0 true false
+        set B [srv 0 client]
+        $B select 9
+        wait_for_condition 100 100 {
+            [status $B mm_restart_repair] == 0 && [status $B master_link_status] eq {up}
+        } else {
+            fail "the restart repair did not complete"
+        }
+        assert_equal [list $partial 1] [list [status $A sync_partial_ok] [expr {[status $A sync_full] > $full}]]
+        assert_equal [expr {$repairs + 1}] [count_log_message 0 "queued frames can be lost"]
+        assert_equal [expr {$used + 1}] [count_log_message 0 "an earlier start of this node already used it"]
+        assert_equal {v} [$B get crash:b]
+        wait_for_digest_match [list $A $B]
+    }
+}
+}
+
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} appendonly yes aof-use-rdb-preamble yes active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 mvcc-rdb-clock-max-entries 10}} {
+    set A [srv -1 client]
+    set B [srv 0 client]
+    set h [srv 0 host]
+    $A select 9
+    $B select 9
+    $B replicaof add $h [srv -1 port]
+    $A replicaof add $h [srv 0 port]
+    mm_aof_links_up $A $B
+
+    test {MM restart: after a clean SHUTDOWN with the AOF a node continues the stream of its primary with a PSYNC, and the RDB base of its AOF keeps all key clocks} {
+        mm_psync_cap_case aof
+    }
+}
+}
+
 proc mm_rs_info {n field} {
     set v [getInfoProperty [$n info multimaster] $field]
     expr {$v eq {} ? 0 : $v}
@@ -244,9 +362,8 @@ proc mm_rs_write_ms {n key count} {
 }
 
 # A mesh of 3 nodes with the AOF on, as a demo setup: each node has a primary and forward links to both other nodes.
-# The primary of A and C is B, the primary of B is A. The restarted node B itself still asks its primary A for a PSYNC
-# with its own replication ID, which A refuses: one full sync of B from A (no change of the data, so no replica of B
-# closes).
+# The primary of A and C is B, the primary of B is A. After a clean restart a node continues the stream of its own
+# primary with a PSYNC too (the mark of a clean shutdown has its position in that stream), so no node does a full sync.
 set mm_rs_conf {save {} appendonly yes active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}
 start_server [list tags {"repl external:skip"} overrides $mm_rs_conf] {
 start_server [list overrides $mm_rs_conf] {
@@ -285,6 +402,7 @@ start_server [list overrides $mm_rs_conf] {
         }
         set full_a [status $A sync_full]
         set full_c [status $C sync_full]
+        set partial_a [status $A sync_partial_ok]
         set waits [mm_rs_info $C mm_primary_restart_waits]
         restart_server -1 true false
         set B [srv -1 client]
@@ -296,12 +414,64 @@ start_server [list overrides $mm_rs_conf] {
         assert_equal 0 [status $B sync_full]
         assert_equal 2 [status $B sync_partial_ok]
         assert_equal $full_c [status $C sync_full]
-        assert_equal [expr {$full_a + 1}] [status $A sync_full]
+        assert_equal $full_a [status $A sync_full]
+        assert_equal [expr {$partial_a + 1}] [status $A sync_partial_ok]
         assert_equal [expr {$waits + 1}] [mm_rs_info $C mm_primary_restart_waits]
         assert_equal 0 [mm_rs_info $C mm_primary_restart_timeouts]
         $A set after:a 1
         $B set after:b 1
         $C set after:c 1
+        wait_for_digest_match $nodes
+    }
+
+    test {MM restart: a node continues the stream of its primary with a PSYNC after a clean restart, the writes of all nodes during the restart stay, and no node does a full sync} {
+        assert_equal $bp [status $C master_port]
+        for {set i 0} {$i < 100} {incr i} {
+            $A set pre:a:$i $i
+            $B set pre:b:$i $i
+            $C set pre:c:$i $i
+        }
+        wait_for_condition 100 100 {
+            [status $C slave_repl_offset] == [status $B master_repl_offset] && [status $C mm_pending_frames] == 0
+        } else {
+            fail "C did not get all of the stream of B"
+        }
+        set full_a [status $A sync_full]
+        set full_b [status $B sync_full]
+        set partial_b [status $B sync_partial_ok]
+        set repairs [count_log_message 0 "queued frames can be lost"]
+        set streams [count_log_message 0 "continues the replication stream of its primary"]
+        set pid [srv 0 pid]
+        exec kill -TERM $pid
+        wait_for_condition 100 50 {
+            ![is_alive $pid]
+        } else {
+            fail "C did not stop"
+        }
+        for {set i 0} {$i < 200} {incr i} {
+            $A incr down:a
+            $B incr down:b
+            $A set down:a:$i $i
+            $B hset down:h:$i f $i
+        }
+        restart_server 0 true false
+        set C [srv 0 client]
+        set nodes [list $A $B $C]
+        for {set i 0} {$i < 100} {incr i} {
+            $C incr up:c
+            $A incr up:a
+        }
+        mm_rs_ready $nodes rs:restart
+        assert_equal $bp [status $C master_port]
+        assert_equal [list $full_a $full_b 0] [list [status $A sync_full] [status $B sync_full] [status $C sync_full]]
+        assert_equal [expr {$partial_b + 1}] [status $B sync_partial_ok]
+        assert_equal 0 [status $C mm_restart_repair]
+        assert_equal $repairs [count_log_message 0 "queued frames can be lost"]
+        assert_equal [expr {$streams + 1}] [count_log_message 0 "continues the replication stream of its primary"]
+        foreach n $nodes {
+            assert_equal {200 200 100 100} [list [$n get down:a] [$n get down:b] [$n get up:c] [$n get up:a]]
+            assert_equal {199 199 99 99 99} [list [$n get down:a:199] [$n hget down:h:199 f] [$n get pre:a:99] [$n get pre:b:99] [$n get pre:c:99]]
+        }
         wait_for_digest_match $nodes
     }
 

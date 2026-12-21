@@ -112,6 +112,7 @@ int RDBGeneratedByReplication = 0;
 #define MM_UPSTREAMS_STATE_FILENAME "repl-masters.local"
 #define MM_MESH_STATE_FILENAME "mm-mesh.local"
 #define MM_NODE_FILENAME "mm-node.local"
+#define MM_SHUTDOWN_USED_FILENAME "mm-shutdown.local"
 
 static int mm_node_fd = -1;
 static char mm_node_origin[CONFIG_RUN_ID_SIZE + 1];
@@ -192,18 +193,21 @@ static void freeRReplayPendingFrame(void *ptr) {
 static _Atomic long mm_state_jobs = 0;
 
 /* Write content to the state file name in the dir dirfd: a temporary file, fsync, rename, then fsync of the dir.
- * A NULL content removes the file. */
-static void mmStateFileWrite(int dirfd, const char *name, sds content) {
+ * A NULL content removes the file. Return C_ERR if a step failed (it is logged). */
+static int mmStateFileWrite(int dirfd, const char *name, sds content) {
     if (content == NULL) {
-        if (unlinkat(dirfd, name, 0) == -1 && errno != ENOENT) serverLog(LL_WARNING, "Unable to remove '%s': %s", name, strerror(errno));
-        return;
+        if (unlinkat(dirfd, name, 0) == -1 && errno != ENOENT) {
+            serverLog(LL_WARNING, "Unable to remove '%s': %s", name, strerror(errno));
+            return C_ERR;
+        }
+        return C_OK;
     }
     char tmp[128];
     snprintf(tmp, sizeof(tmp), "%s.tmp", name);
     int fd = openat(dirfd, tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd == -1) {
         serverLog(LL_WARNING, "Unable to open '%s' for writing: %s", tmp, strerror(errno));
-        return;
+        return C_ERR;
     }
     size_t off = 0, len = sdslen(content);
     int err = 0;
@@ -223,14 +227,18 @@ static void mmStateFileWrite(int dirfd, const char *name, sds content) {
     if (err) {
         serverLog(LL_WARNING, "Unable to write '%s': %s", tmp, strerror(err));
         unlinkat(dirfd, tmp, 0);
-        return;
+        return C_ERR;
     }
     if (renameat(dirfd, tmp, dirfd, name) == -1) {
         serverLog(LL_WARNING, "Unable to rename '%s' to '%s': %s", tmp, name, strerror(errno));
         unlinkat(dirfd, tmp, 0);
-        return;
+        return C_ERR;
     }
-    if (fsync(dirfd) == -1) serverLog(LL_WARNING, "Unable to flush the dir of '%s': %s", name, strerror(errno));
+    if (fsync(dirfd) == -1) {
+        serverLog(LL_WARNING, "Unable to flush the dir of '%s': %s", name, strerror(errno));
+        return C_ERR;
+    }
+    return C_OK;
 }
 
 /* Background part of mmWriteStateFile(): args are the dir descriptor, the file name and the content (or NULL). */
@@ -2485,6 +2493,7 @@ static int mvccKeyClockAdd(sds mvcc_key, uint64_t *clockp);
 static void mvccStampCommandKeys(struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break);
 static int mvcc_aof_paused;
 static void mmAofMarkSeen(sds state);
+static void mmCachePrimaryFromStream(const rdbSaveInfo *rsi);
 
 /* Replace the MVCC state with the state of the RDB: key clocks, tie-breaks, flush clocks and element clocks. */
 static void mvccApplyRdbState(const rdbSaveInfo *rsi) {
@@ -11109,8 +11118,8 @@ void replicationMMAofShutdownCancel(void) {
 /* At startup, after the AOF load (aof_ret: the result of loadAppendOnlyFiles()). If the AOF ends with the mark of a
  * clean shutdown of this node, take its state as from the RDB of a shutdown: the origin ID, the upstream links with
  * their queued frames, the processed frames, the progress state and the dedupe keys. rsi gets the replication ID,
- * offset and stream DB, the origin ID, the own replication ID and the shutdown mark, so restoreReplicationInfo() and
- * replicationMMOwnReplidAfterLoad() continue as after an RDB load. The mark of another node (mmRdbIsForeign()) and the
+ * offset and stream DB, the origin ID, the own replication ID, the shutdown mark and the position in the stream of the
+ * primary, so restoreReplicationInfo() and replicationMMOwnReplidAfterLoad() continue as after an RDB load. The mark of another node (mmRdbIsForeign()) and the
  * mark of a truncated AOF are not used. */
 void replicationMMAofShutdownLoad(rdbSaveInfo *rsi, int aof_ret) {
     sds state = mm_aof_mark;
@@ -11149,6 +11158,12 @@ void replicationMMAofShutdownLoad(rdbSaveInfo *rsi, int aof_ret) {
     memcpy(rsi->mm_origin_id, m.mm_origin_id, sizeof(rsi->mm_origin_id));
     memcpy(rsi->mm_own_replid, m.mm_own_replid, sizeof(rsi->mm_own_replid));
     memcpy(rsi->mm_shutdown_save, m.mm_shutdown_save, sizeof(rsi->mm_shutdown_save));
+    rsi->mm_primary_set = m.mm_primary_set;
+    memcpy(rsi->mm_primary_replid, m.mm_primary_replid, sizeof(rsi->mm_primary_replid));
+    rsi->mm_primary_reploff = m.mm_primary_reploff;
+    rsi->mm_primary_db = m.mm_primary_db;
+    rsi->mm_primary_port = m.mm_primary_port;
+    memcpy(rsi->mm_primary_host, m.mm_primary_host, sizeof(rsi->mm_primary_host));
     mm_aof_mark_used = 1;
     serverLog(LL_NOTICE, "Multi-master: the AOF ends with the mark of a clean shutdown (replication ID %s, offset %lld): "
                          "the replay queues and the progress state of the node are restored.",
@@ -23773,7 +23788,9 @@ static void replicationMMAfterMerge(void) {
  * (restoreReplicationInfo()), with a backlog that starts after that offset: a peer that has all of the stream up to the
  * offset (a peer that kept running) continues with a PSYNC. A peer with more of the old stream than the loaded data
  * has (a crash, an older save, an AOF that lost its last writes) does a full sync: the new writes of this node get
- * offsets of the old stream again, so the new ID keeps the two histories apart. */
+ * offsets of the old stream again, so the new ID keeps the two histories apart.
+ * After the last save before a shutdown the cached primary is the position of this node in the stream of its primary
+ * (mmCachePrimaryFromStream()), not its own ID: no other node accepts a PSYNC with the own ID of this node. */
 static void mmOwnReplidKeepForReplicas(void) {
     if (iAmPrimary()) return;
     memcpy(server.replid2, server.replid, sizeof(server.replid));
@@ -23793,20 +23810,113 @@ void replicationMMOwnReplidAfterLoad(const rdbSaveInfo *rsi, int rsi_is_valid) {
         return;
     }
     server.mm_own_replid = 1;
-    if (!rsi_is_valid || rsi == NULL) return;
-    if (!foreign && !strcmp(rsi->mm_own_replid, rsi->repl_id)) {
-        mmOwnReplidKeepForReplicas();
+    if (rsi_is_valid && rsi != NULL) {
+        if (!foreign && !strcmp(rsi->mm_own_replid, rsi->repl_id)) {
+            mmOwnReplidKeepForReplicas();
+        } else {
+            if (iAmPrimary()) {
+                clearReplicationId2();
+            } else {
+                changeReplicationId();
+                clearReplicationId2();
+                replicationDiscardCachedPrimary();
+            }
+            serverLog(LL_NOTICE, "Multi-master: the replication ID in the RDB can be shared with other nodes. New replication ID %s.",
+                      server.replid);
+        }
+    }
+    if (server.mm_loaded_shutdown_save) mmCachePrimaryFromStream(rsi);
+}
+
+/* The mm-primary-stream AUX value of the last save before a shutdown: the position of this node in the replication
+ * stream of its primary (the ID of that stream, the offset of the last command of it that this node processed, and
+ * the DB of the stream) and the address of the primary. From the connected primary, or from the cached primary after
+ * a drop of its link (its offset is still the offset of the data). Commands that are not processed yet (in the query
+ * buffer, a MULTI without EXEC, a command that waits) are not in the offset and not in the data. NULL if the node has no
+ * such stream: no primary, a full sync that did not start the stream, or cluster mode. */
+sds replicationMMPrimaryStreamAux(void) {
+    if (!server.active_replica || !server.multi_master || server.cluster_enabled || server.primary_host == NULL) return NULL;
+    client *p = server.primary ? server.primary : server.cached_primary;
+    if (p == NULL || p->repl_data == NULL || p->flag.pre_psync || p->repl_data->reploff < 0) return NULL;
+    if (strlen(p->repl_data->replid) != CONFIG_RUN_ID_SIZE) return NULL;
+    return sdscatprintf(sdsempty(), "%s %lld %d %d %s", p->repl_data->replid, p->repl_data->reploff, p->db ? p->db->id : 0,
+                        server.primary_port, server.primary_host);
+}
+
+/* At startup, after the last save before a shutdown of this node (mm-shutdown-save, from an RDB or from the mark of the
+ * AOF): make the cached primary from the position of this node in the stream of its primary (mm-primary-stream), so
+ * the first sync with the primary is a PSYNC that continues that stream, as after a drop of the link. The data, the
+ * replay queues, the processed frames and all key clocks of the save are those of the process at the shutdown. The
+ * primary checks its ID and its backlog: after a change of its ID (a merge with changes, a crash) or without the
+ * offset in its backlog, it replies with a full sync with merge, as before. The primary of the shutdown becomes the
+ * primary again if it is still a configured upstream; else the node keeps the cached primary of its own ID (a full sync
+ * with merge). */
+static void mmCachePrimaryFromStream(const rdbSaveInfo *rsi) {
+    if (rsi == NULL || !rsi->mm_primary_set || iAmPrimary()) return;
+    if (rsi->mm_primary_db < 0 || rsi->mm_primary_db >= server.dbnum) return;
+    if (findConfiguredUpstreamNode(rsi->mm_primary_host, rsi->mm_primary_port) == NULL ||
+        upstreamEndpointIsSelf(rsi->mm_primary_host, rsi->mm_primary_port)) {
+        serverLog(LL_NOTICE, "Multi-master: the primary of the last shutdown (%s:%d) is not an upstream now, so this node does a full sync with merge.",
+                  rsi->mm_primary_host, rsi->mm_primary_port);
         return;
     }
-    if (iAmPrimary()) {
-        clearReplicationId2();
-    } else {
-        changeReplicationId();
-        clearReplicationId2();
-        replicationDiscardCachedPrimary();
+    if (strcasecmp(server.primary_host, rsi->mm_primary_host) || server.primary_port != rsi->mm_primary_port) {
+        sdsfree(server.primary_host);
+        server.primary_host = sdsnew(rsi->mm_primary_host);
+        server.primary_port = rsi->mm_primary_port;
+        syncUpstreamRuntimeWithConfigured();
     }
-    serverLog(LL_NOTICE, "Multi-master: the replication ID in the RDB can be shared with other nodes. New replication ID %s.",
-              server.replid);
+    replicationDiscardCachedPrimary();
+    server.primary_initial_offset = rsi->mm_primary_reploff;
+    replicationCreatePrimaryClient(NULL, rsi->mm_primary_db);
+    memcpy(server.primary->repl_data->replid, rsi->mm_primary_replid, sizeof(rsi->mm_primary_replid));
+    unlinkClient(server.primary);
+    server.cached_primary = server.primary;
+    server.primary = NULL;
+    serverLog(LL_NOTICE, "Multi-master: after a clean shutdown this node continues the replication stream of its primary %s:%d "
+                         "(replication ID %s, offset %lld) with a partial resynchronization.",
+              rsi->mm_primary_host, rsi->mm_primary_port, rsi->mm_primary_replid, rsi->mm_primary_reploff);
+}
+
+/* At startup, after the load of an RDB that is the last save before a shutdown of this node: the save is used only
+ * once. A crash after this start must not load it again as a clean save: the next process can have more data and
+ * frames (also ACKed frames of its peers), so a start from the save needs the restart repair, and a PSYNC from the old
+ * position in the stream of the primary would not bring them back. The node records the token of the save
+ * (mm-shutdown-token) in mm-shutdown.local, written and flushed before the node serves (it exits if that fails); a save
+ * with the token of that file is not a clean save. An RDB with the mark and without a token (an older version) stays a
+ * clean save, without the position in the stream of the primary. The AOF has its own record after its mark
+ * (replicationMMAofMarkConsume()). */
+void replicationMMRdbShutdownSaveUse(rdbSaveInfo *rsi) {
+    if (!server.active_replica || !server.multi_master || rsi->mm_shutdown_save[0] == '\0' ||
+        strcmp(rsi->mm_shutdown_save, rsi->mm_origin_id) || mmRdbIsForeign(rsi))
+        return;
+    if (rsi->mm_shutdown_token[0] == '\0') {
+        rsi->mm_primary_set = 0;
+        return;
+    }
+    char used[CONFIG_RUN_ID_SIZE + 2] = {0};
+    FILE *fp = fopen(MM_SHUTDOWN_USED_FILENAME, "r");
+    if (fp) {
+        if (fgets(used, sizeof(used), fp) == NULL) used[0] = '\0';
+        fclose(fp);
+    }
+    if (!strncasecmp(used, rsi->mm_shutdown_token, CONFIG_RUN_ID_SIZE)) {
+        serverLog(LL_WARNING, "Multi-master: the RDB is the last save before a shutdown, but an earlier start of this node already used it "
+                              "(that process stopped without a new save). It is not used as a clean save.");
+        rsi->mm_shutdown_save[0] = '\0';
+        rsi->mm_primary_set = 0;
+        return;
+    }
+    int dirfd = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    sds content = sdscatfmt(sdsempty(), "%s\n", rsi->mm_shutdown_token);
+    int ret = dirfd == -1 ? C_ERR : mmStateFileWrite(dirfd, MM_SHUTDOWN_USED_FILENAME, content);
+    if (dirfd != -1) close(dirfd);
+    sdsfree(content);
+    if (ret != C_OK) {
+        serverLog(LL_WARNING, "Multi-master: cannot record the use of the last save before a shutdown in '%s'. Exiting.",
+                  MM_SHUTDOWN_USED_FILENAME);
+        exit(1);
+    }
 }
 
 /* Return 1 if this node is a replica that follows the frames of its primary: a plain replica, or a cluster replica.
