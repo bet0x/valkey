@@ -3708,6 +3708,7 @@ standardConfig static_configs[] = {
     createBoolConfig("multi-master-no-forward", NULL, MODIFIABLE_CONFIG, server.multi_master_no_forward, 0, isValidMultiMasterNoForwardConfig, updateMultiMasterNoForward),
     createBoolConfig("multi-master-flow-control", NULL, MODIFIABLE_CONFIG, server.mm_flow_control, 1, NULL, NULL),
     createIntConfig("multi-master-merge-step-delay", NULL, MODIFIABLE_CONFIG | HIDDEN_CONFIG, 0, INT_MAX, server.mm_merge_step_delay, 0, INTEGER_CONFIG, NULL, NULL),
+    createIntConfig("multi-master-epoch-rebuild-step-delay", NULL, MODIFIABLE_CONFIG | HIDDEN_CONFIG, 0, 1000000, server.mm_epoch_rebuild_step_delay, 0, INTEGER_CONFIG, NULL, NULL),
     createIntConfig("multi-master-primary-restart-wait", NULL, MODIFIABLE_CONFIG, 0, 3600000, server.mm_primary_restart_wait, 5000, INTEGER_CONFIG, NULL, NULL),
     createIntConfig("multi-master-min-peers", NULL, MODIFIABLE_CONFIG, 0, INT_MAX, server.mm_min_peers, 0, INTEGER_CONFIG, NULL, updateMMIsolation),
     createIntConfig("multi-master-min-peers-max-lag", NULL, MODIFIABLE_CONFIG, 1, INT_MAX, server.mm_min_peers_max_lag, 10, INTEGER_CONFIG, NULL, updateMMIsolation),

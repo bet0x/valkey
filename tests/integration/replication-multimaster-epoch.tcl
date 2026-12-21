@@ -708,3 +708,96 @@ start_server [list overrides $mm_epoch_new] {
     }
 }
 }
+
+# The walk of the keyspace that computes the epoch terms again after a load, a merge or a flush runs in slices of about
+# 1 ms (one in each turn of the event loop): a large keyspace does not stop the event loop. The changes of the keys
+# during the walk keep the terms equal to the terms of the data (DEBUG MM-DIGEST-CHECK computes them in another way).
+set mm_epoch_walk {save {} active-replica yes multi-master yes replica-read-only no}
+start_server [list tags {"repl external:skip"} overrides $mm_epoch_walk] {
+    set r [srv 0 client]
+
+    proc mm_epoch_walk_wait {r rebuilds} {
+        wait_for_condition 600 50 {
+            [status $r mm_epoch_rebuilding] == 0 && [status $r mm_epoch_rebuilds] > $rebuilds
+        } else {
+            fail "the walk of the epoch terms did not end: [$r info multimaster]"
+        }
+    }
+
+    test {MM epoch: the walk that computes the epoch terms again runs in slices, not in one stop of the event loop} {
+        $r config set latency-monitor-threshold 1
+        $r latency reset
+        set rebuilds [status $r mm_epoch_rebuilds]
+        set slices [status $r mm_epoch_rebuild_slices]
+        # One command with more than 100000 changed keys makes the terms not valid.
+        $r debug populate 1000000 ep:walk 20
+        mm_epoch_walk_wait $r $rebuilds
+        assert_morethan [status $r mm_epoch_rebuild_slices] [expr {$slices + 10}]
+        set max 0
+        foreach ev [$r latency latest] {
+            if {[lindex $ev 0] eq {mm-epoch-rebuild}} { set max [lindex $ev 3] }
+        }
+        assert_morethan $max 0
+        if {!$::valgrind} { assert_lessthan $max 100 }
+        assert_equal OK [$r debug mm-digest-check]
+        $r config set latency-monitor-threshold 0
+        $r flushall
+    }
+
+    test {MM epoch: writes, expires, deletes and flushes during the walk keep the epoch terms equal to the terms of the data} {
+        $r select 0
+        $r debug populate 3000 ep:w 10
+        for {set i 0} {$i < 200} {incr i} {
+            $r hset ep:wh:$i f $i g [expr {$i * 2}]
+            $r rpush ep:wl:$i a b c
+            $r set ep:wt:$i $i px 100000
+        }
+        $r select 9
+        $r debug populate 500 ep:w9 10
+        $r select 0
+        # Each key of the walk sleeps 1 ms: the walk of about 4100 keys takes about four seconds, in slices of one key.
+        $r config set multi-master-epoch-rebuild-step-delay 1000
+        foreach round {writes flushdb flushall} {
+            set rebuilds [status $r mm_epoch_rebuilds]
+            $r debug reload
+            wait_for_condition 100 10 {
+                [status $r mm_epoch_rebuilding] == 1
+            } else {
+                fail "the walk did not start after the load"
+            }
+            set seen 0
+            for {set n 0} {$n < 400} {incr n} {
+                set k [expr {int(rand() * 3000)}]
+                set h [expr {int(rand() * 200)}]
+                switch [expr {$n % 10}] {
+                    0 {$r set ep:w:$k x$n}
+                    1 {$r del ep:w:$k}
+                    2 {$r hset ep:wh:$h f $n}
+                    3 {$r rpush ep:wl:$h $n}
+                    4 {$r lpop ep:wl:$h}
+                    5 {$r set ep:wt:$h $n px [expr {5 + int(rand() * 50)}]}
+                    6 {$r persist ep:wt:$h}
+                    7 {$r incr ep:wc:$h}
+                    8 {$r expire ep:w:$k 100}
+                    9 {$r set ep:wn:$n $n}
+                }
+                if {[status $r mm_epoch_rebuilding] == 1} { incr seen }
+                if {$n == 100 && $round ne {writes}} {
+                    assert_equal 1 [status $r mm_epoch_rebuilding]
+                    if {$round eq {flushdb}} {
+                        $r select 9
+                        $r flushdb
+                        $r select 0
+                    } else {
+                        $r flushall
+                        $r debug populate 2000 ep:w 10
+                    }
+                }
+            }
+            assert_morethan $seen 100
+            mm_epoch_walk_wait $r $rebuilds
+            assert_equal OK [$r debug mm-digest-check]
+        }
+        $r config set multi-master-epoch-rebuild-step-delay 0
+    }
+}

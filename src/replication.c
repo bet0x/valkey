@@ -8539,6 +8539,21 @@ uint64_t replicationMMKeyClockTerm(sds mk) {
     return mvccDigestEntry(mk);
 }
 
+/* The hash of the key clock entry of the key mk (replicationMMKeyClockTerm()), with one lookup of each table. In clock
+ * the key clock that places the key in a window of the epoch digest: 0 without a key clock, and 0 for a tombstone that
+ * a partial write passed (replicationMMKeyClockMadeOver()). */
+uint64_t replicationMMKeyClockTermOf(sds mk, uint64_t *clock) {
+    *clock = 0;
+    if (server.mvcc_key_clock == NULL) return 0;
+    dictEntry *de = dictFind(server.mvcc_key_clock, mk);
+    uint64_t *clockp = de ? dictGetVal(de) : NULL;
+    de = server.mvcc_key_tie_break ? dictFind(server.mvcc_key_tie_break, mk) : NULL;
+    const char *tie_break = de ? dictGetVal(de) : NULL;
+    if (clockp == NULL || *clockp == 0) return 0;
+    if (!mvccTieBreakMadeOver(tie_break)) *clock = *clockp;
+    return mvccDigestOf(mvccDigestKeyHash(mk), *clockp, tie_break);
+}
+
 /* The hash of the absolute TTL when (ms) of the key mk for the epoch digest (mm_epoch.c), 0 without a TTL. A TTL write
  * has a clock and the absolute TTL goes in its frame, so all nodes have the same TTL. */
 uint64_t replicationMMTtlTerm(sds mk, long long when) {
@@ -8612,10 +8627,11 @@ static void mmEpochRebuildListTerm(const char *mk, size_t len, uint64_t term) {
     mmEpochRebuildList(mk, len, term);
 }
 
-/* Compute the terms of the epoch digest again (mm_epoch.c) from the key clocks, the list terms and the content terms.
- * With check, only to compare them with the kept terms (DEBUG MM-DIGEST-CHECK). */
-void replicationMMEpochRebuild(int check) {
-    mmEpochRebuildBegin(check);
+/* Compute the terms of the epoch digest again (mm_epoch.c) from the key clocks, the list terms and the content terms,
+ * to compare them with the kept terms (DEBUG MM-DIGEST-CHECK). The kept terms come from a walk of the keyspace
+ * (mmEpochCron()), so this second way finds an error of either one. */
+void replicationMMEpochRebuild(void) {
+    mmEpochRebuildBegin();
     if (server.mvcc_key_clock) {
         dictIterator *di = dictGetSafeIterator(server.mvcc_key_clock);
         dictEntry *de;

@@ -2700,6 +2700,7 @@ struct valkeyServer {
     int mm_merge_serving;                                        /* A client command runs during a merge: 1 reads and writes, 2 reads only (replicationMMMergeAdmit()). */
     int mm_flow_control;                                         /* multi-master-flow-control: hold client writes while a link to a peer lags. */
     int mm_merge_step_delay;                                     /* Microseconds of sleep for each 1024 steps of a full sync merge (hidden, test only). */
+    int mm_epoch_rebuild_step_delay;                             /* Microseconds of sleep for each key of the walk that computes the epoch terms again (hidden, test only). */
     int mm_primary_restart_wait;                                 /* multi-master-primary-restart-wait: ms that a node keeps its primary after its restart notice, 0: none. */
     int mm_flow_max_lag;                                         /* multi-master-flow-max-lag: apply lag (ms) of a link to a peer that holds client writes, 0: none. */
     int mm_apply_delay;                                          /* Microseconds of sleep before each RREPLAY frame (hidden, test only). */
@@ -4062,13 +4063,14 @@ int replicationMMRestartRepairDefersChildren(void);
 int replicationMMDigestCheck(char **err);
 void replicationMMDigestToggle(sds mvcc_key, uint64_t h);
 uint64_t replicationMMKeyClockTerm(sds mk);
+uint64_t replicationMMKeyClockTermOf(sds mk, uint64_t *clock);
 int replicationMMKeyClockMadeOver(sds mk);
 uint64_t replicationMMTtlTerm(sds mk, long long when);
 int replicationMMConvergenceBusy(void);
 int replicationMMEpochCanClose(uint64_t boundary, uint64_t *lsdb);
 void replicationMMClusterSlotView(uint64_t *view);
 void replicationMMEpochSlots(uint64_t boundary, unsigned char *bits);
-void replicationMMEpochRebuild(int check);
+void replicationMMEpochRebuild(void);
 sds replicationMMLinkStateInfo(sds info);
 sds replicationMMCoverInfo(sds info);
 sds replicationMMDataCoverInfo(sds info);

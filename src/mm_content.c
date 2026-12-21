@@ -412,7 +412,10 @@ static void mmcEnsureDbs(void) {
 static void mmcToggle(mmcDb *d, const char *name, size_t len, uint64_t h) {
     if (h == 0 || d == NULL) return;
     d->digest ^= h;
-    if (d->main) mmc.total ^= h;
+    if (d->main) {
+        mmc.total ^= h;
+        mmEpochContentToggle(d->dbid, name, len, h);
+    }
     if (!replicationMMClusterProto()) return;
     int slot = (int)keyHashSlot(name, (int)len);
     if (d->slots == NULL) d->slots = zcalloc(sizeof(uint64_t) * CLUSTER_SLOTS);

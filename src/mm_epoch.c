@@ -94,7 +94,14 @@ static struct {
     int dirty;
     int rebuilding;
     int paused;
-    int checking;
+    int slicing;
+    int restart;
+    int timer;
+    int scan_db;
+    int scan_didx;
+    size_t scan_cursor;
+    int scan_held;
+    kvstore *scan_kvs;
     int flush_wait;
     int flush_db;
     int flushing;
@@ -124,19 +131,26 @@ static struct {
     unsigned long long rebuilds;
     unsigned long long walks;
     unsigned long long flushes;
+    unsigned long long slices;
+    unsigned long long restarts;
     int sliced;
 } mme;
 
 static void mmeDigestInto(mmeEpoch *e, int dbnum, const unsigned char *slots, uint64_t *out);
+static int mmeScanPassed(sds mk);
+static void mmeSliceStop(void);
+static void mmeSliceStart(void);
 
 static int mmeActive(void) {
     return server.active_replica && server.multi_master && server.mm_content_tracking;
 }
 
-/* Return 1 if the changes of the terms go to the total and the windows. A load or a merge changes the data out of the
- * order of the frames: the terms are computed again after it. */
+/* Return 1 if the changes of the terms go to the total and the windows: while the terms are valid, and during the walk
+ * of the keyspace that computes them again (mmeRoute() then takes only the keys that the walk passed). A load or a merge
+ * changes the data out of the order of the frames: the terms are computed again after it. */
 static int mmeRouting(void) {
-    if (!mme.ready || mme.dirty || mme.rebuilding || mme.paused || !mmeActive()) return 0;
+    if (mme.rebuilding || mme.paused || !mmeActive()) return 0;
+    if (!mme.slicing && (!mme.ready || mme.dirty)) return 0;
     if (server.loading || server.async_loading || server.mm_merging > 0) {
         mmEpochInvalidate();
         return 0;
@@ -513,7 +527,7 @@ static void mmeObserve(uint64_t clock) {
         mmeEpoch *e = &mme.ep[mme.nep++];
         *e = (mmeEpoch){0};
         e->j = mme.next_j;
-        e->valid = mmeRouting();
+        e->valid = mmeRouting() && !mme.slicing;
     }
     mmeUpdateLine();
 }
@@ -541,6 +555,7 @@ static void mmeEpochKeyAdd(mmeEpoch *e, sds mk, int excluded, uint64_t before) {
 /* The terms are computed again before the next epoch (replicationMMEpochRebuild()): after a load, a merge, a flush, or
  * more pending keys than MME_PENDING_MAX in one execution unit. The tracked epochs are not valid. */
 void mmEpochInvalidate(void) {
+    if (mme.slicing) mmeSliceStop();
     mme.dirty = 1;
     mme.flush_wait = 0;
     if (mme.pending) dictEmpty(mme.pending, NULL);
@@ -556,6 +571,7 @@ void mmEpochInvalidate(void) {
  * of its writes, and without a write the current clock. A change after the clock of a write of the key keeps that
  * clock: a node that applies frames late (two writes of a key in one unit) must not see them after the boundary. */
 static void mmeRoute(sds mk, uint64_t h, long long when) {
+    if (mme.slicing && !mmeScanPassed(mk)) return;
     uint64_t cause = mmeNow();
     mmeObserve(cause);
     if (mme.pending == NULL) mme.pending = dictCreate(&sdsKeyHeapPointerValueDictType);
@@ -815,6 +831,7 @@ static int mmeHasFrozen(mmeEpoch *e, int dbnum, const unsigned char *slots) {
  * that is not a flush of the mesh), the next mmEpochCron() makes the epochs not valid. The pending keys of the
  * databases settle first. With a pending key without the clock of its write, the epochs are not valid. */
 void mmEpochEmptying(int dbnum) {
+    if (mme.slicing) mmEpochInvalidate();
     if (!mmeActive()) return;
     if (!mmeRouting() || mme.flush_wait || mmContentInFrame() || mmePendingIn(dbnum)) {
         mmEpochInvalidate();
@@ -843,6 +860,7 @@ void mmEpochEmptying(int dbnum) {
  * all). An epoch with the boundary after ts that has a frozen key of the flushed parts, or a flush after its boundary,
  * is not valid: the flush came after a newer write. */
 void mmEpochFlushApply(int dbid, uint64_t ts, int delete_keys, const unsigned char *slots) {
+    if (mme.slicing) mmEpochInvalidate();
     if (!mmeActive()) return;
     if (!mmeRouting() || mmContentInFrame()) {
         mmEpochInvalidate();
@@ -919,31 +937,21 @@ void mmEpochFlushEnd(void) {
 
 /* ---------------------------------------------------------------------------------------------------------------- */
 
-/* Compute the total and the windows again (replicationMMEpochRebuild()): mmEpochRebuildEntry() for each key clock entry,
- * mmEpochRebuildList() for each list state, then mmEpochRebuildEnd(). With check, the result goes to the check values
- * (mmEpochCheck()), and the kept values do not change. Only a key with a key clock from the last second before the
- * line on gets a walk: the next epoch starts after it. */
-void mmEpochRebuildBegin(int check) {
-    mme.checking = check;
+/* DEBUG MM-DIGEST-CHECK computes the total and the windows again into the check values (replicationMMEpochRebuild()),
+ * from the key clocks and the list states: mmEpochRebuildEntry() for each key clock entry, mmEpochRebuildList() for each
+ * list state, then mmEpochRebuildEnd(). The kept values do not change. Only a key with a key clock from the last second
+ * before the line on gets a walk. */
+void mmEpochRebuildBegin(void) {
     mme.rebuilding = 1;
     mmeEnsureTotals();
     memset(mme.chk_tot, 0, sizeof(uint64_t) * mme.nparts);
-    if (check) {
-        mmeIdxDrop(&mme.chk, -1, NULL, LLONG_MAX);
-        mmeIdxDrop(&mme.chk_ex, -1, NULL, LLONG_MAX);
-        return;
-    }
-    mmeIdxDrop(&mme.win, -1, NULL, LLONG_MAX);
-    mmeIdxDrop(&mme.ex, -1, NULL, LLONG_MAX);
-    mme.flush_wait = 0;
-    if (mme.pending) dictEmpty(mme.pending, NULL);
-    mmeInvalidateEpochs();
-    mmeSetLine(mmeWin(mmeNow()) - 1);
+    mmeIdxDrop(&mme.chk, -1, NULL, LLONG_MAX);
+    mmeIdxDrop(&mme.chk_ex, -1, NULL, LLONG_MAX);
 }
 
-/* Add t to the window w of the part in the windows of the rebuild. */
+/* Add t to the window w of the part in the windows of the check. */
 static void mmeRebuildWindow(int part, long long w, uint64_t t) {
-    if (w >= mme.line) mmeIdxToggle(mme.checking ? &mme.chk : &mme.win, part, w, t);
+    if (w >= mme.line) mmeIdxToggle(&mme.chk, part, w, t);
 }
 
 /* A key clock entry with the hash h. The key goes to the window of mmeClockOf(). */
@@ -964,7 +972,7 @@ void mmEpochRebuildList(const char *mvcc_key, size_t len, uint64_t h) {
     if (mmeClockCounts(mmeComposed(mvcc_key, len))) mme.chk_tot[mmePartOf(mvcc_key, len)] ^= h;
 }
 
-/* The keys with a TTL: their full terms go to the totals, the windows and the expire index. */
+/* The keys with a TTL: their full terms go to the totals, the windows and the expire index of the check. */
 static void mmeRebuildTtl(void) {
     for (int d = 0; d < server.dbnum && d < mme.nparts / mmeSlots(); d++) {
         serverDb *db = server.db[d];
@@ -979,7 +987,7 @@ static void mmeRebuildTtl(void) {
             int part = mmePart(d, name, sdslen(name));
             mme.chk_tot[part] ^= t;
             mmeRebuildWindow(part, mmeWin(clock), t);
-            mmeIdxToggle(mme.checking ? &mme.chk_ex : &mme.ex, part, mmeBucket(clock, objectGetExpire(o)), t);
+            mmeIdxToggle(&mme.chk_ex, part, mmeBucket(clock, objectGetExpire(o)), t);
             sdsfree(mk);
         }
         kvstoreIteratorRelease(it);
@@ -993,25 +1001,233 @@ void mmEpochRebuildEnd(void) {
     int ns = mmeSlots();
     for (int p = 0; p < mme.nparts; p++)
         mme.chk_tot[p] ^= ns == 1 ? mmContentDbDigest(p) : mmContentDbSlotDigest(mmePartDb(p), mmePartSlot(p));
-    if (mme.checking) {
-        mme.checking = 0;
+}
+
+/* ---------------------------------------------------------------------------------------------------------------- */
+
+#define MME_SLICE_US 1000
+
+/* The terms are computed again by a walk of the keyspace in slices of at most MME_SLICE_US (one in mmEpochCron(), then
+ * one in each turn of the event loop, mmeSliceTimer()), so the event loop does not stop for the whole keyspace. The walk
+ * is a scan of each hashtable of each database in turn (scan_db, scan_didx, scan_cursor): a key gets its term (without
+ * the content term for a key without a TTL, which comes from the content digest at the end) in the total, its window
+ * and its expire bucket at the step of its position. A change of a key that the walk passed goes to the sums as when the
+ * terms are valid (mmeRoute(), mmEpochContentToggle()), and a change of a key that the walk did not pass goes nowhere:
+ * the walk sees it later. A scan visits each key one time and mmeScanPassed() is exact while the hashtable does not
+ * shrink (hashtablePauseAutoShrink()), and in cluster mode while it is not freed when it gets empty
+ * (hashtablePauseRehashing()). The hashtable is the one at the index scan_didx of the kvstore scan_kvs: the active
+ * defrag can move it. The epochs are not valid during the walk; a load, a merge, a flush or another change
+ * without the hooks stops it (mmEpochInvalidate()), and the next mmEpochCron() starts it again. A walk that lost its
+ * place (another hashtable at its position) begins again (restart). */
+static void mmeScanHold(hashtable *ht) {
+    if (server.cluster_enabled)
+        hashtablePauseRehashing(ht);
+    else
+        hashtablePauseAutoShrink(ht);
+}
+
+/* The hashtable of the scan, NULL if the database of the scan has another keyspace now. */
+static hashtable *mmeScanTable(void) {
+    serverDb *db = mme.scan_db >= 0 && mme.scan_db < server.dbnum ? server.db[mme.scan_db] : NULL;
+    if (db == NULL || mme.scan_kvs == NULL || db->keys != mme.scan_kvs) return NULL;
+    return kvstoreGetHashtable(db->keys, mme.scan_didx);
+}
+
+/* Release the hashtable of the scan, if the database of the scan still has it. */
+static void mmeScanRelease(void) {
+    if (!mme.scan_held) return;
+    mme.scan_held = 0;
+    hashtable *ht = mmeScanTable();
+    if (ht == NULL) return;
+    if (server.cluster_enabled)
+        hashtableResumeRehashing(ht);
+    else
+        hashtableResumeAutoShrink(ht);
+}
+
+/* Move the scan to the first hashtable with keys after the hashtable didx of the database db (didx -1: from the first
+ * hashtable of db). At the end of the keyspace scan_db is server.dbnum. */
+static void mmeScanSeek(int db, int didx) {
+    for (; db < server.dbnum; db++, didx = -1) {
+        serverDb *d = server.db[db];
+        if (d == NULL || kvstoreSize(d->keys) == 0) continue;
+        int i = didx < 0 ? kvstoreGetFirstNonEmptyHashtableIndex(d->keys) : kvstoreGetNextNonEmptyHashtableIndex(d->keys, didx);
+        if (i == KVSTORE_INDEX_NOT_FOUND) continue;
+        hashtable *ht = kvstoreGetHashtable(d->keys, i);
+        if (ht == NULL) continue;
+        mme.scan_db = db;
+        mme.scan_didx = i;
+        mme.scan_cursor = 0;
+        mme.scan_kvs = d->keys;
+        mme.scan_held = 1;
+        mmeScanHold(ht);
         return;
     }
+    mme.scan_db = server.dbnum;
+    mme.scan_didx = 0;
+    mme.scan_cursor = 0;
+    mme.scan_kvs = NULL;
+}
+
+/* Return 1 if the walk passed the key name of the database dbid: its term is in the sums. A key at a position of the
+ * current hashtable that the walk cannot tell (another or an empty hashtable there) makes the walk begin again. */
+static int mmeScanPassedName(int dbid, const char *name, size_t len) {
+    if (!mme.slicing) return 1;
+    if (dbid != mme.scan_db) return dbid < mme.scan_db;
+    int didx = server.cluster_enabled ? (int)keyHashSlot(name, (int)len) : 0;
+    if (didx != mme.scan_didx) return didx < mme.scan_didx;
+    hashtable *ht = mme.scan_held ? mmeScanTable() : NULL;
+    if (ht == NULL || hashtableSize(ht) == 0) {
+        mme.restart = 1;
+        return 0;
+    }
+    if (mme.scan_cursor == 0) return 0;
+    if (mme.name == NULL) mme.name = sdsempty();
+    mme.name = sdscpylen(mme.name, name, len);
+    return hashtableScanHasPassedKey(ht, mme.name, mme.scan_cursor);
+}
+
+static int mmeScanPassed(sds mk) {
+    if (!mme.slicing) return 1;
+    if (sdslen(mk) < sizeof(uint64_t)) return 0;
+    uint64_t dbid_be;
+    memcpy(&dbid_be, mk, sizeof(dbid_be));
+    uint64_t id = ntohu64(dbid_be);
+    if (id >= (uint64_t)server.dbnum) return 0;
+    return mmeScanPassedName((int)id, mk + sizeof(uint64_t), sdslen(mk) - sizeof(uint64_t));
+}
+
+/* The step of the walk for one key: the key clock and list terms of a key without a TTL go to the total (its content
+ * term is in the content digest), the full term of a key with a TTL goes to the total and its expire bucket, and the
+ * full term of a key with a key clock from the last second before the line on goes to its window. */
+static void mmeScanKey(void *privdata, void *entry) {
+    UNUSED(privdata);
+    robj *o = entry;
+    int d = mme.scan_db;
+    sds name = objectGetKey(o);
+    int part = mmePart(d, name, sdslen(name));
+    sds mk = mmeCompose(d, name, sdslen(name));
+    long long when = objectGetExpire(o);
+    uint64_t clock;
+    uint64_t kc = replicationMMKeyClockTermOf(mk, &clock);
+    long long w = mmeWin(clock);
+    if (when == -1) {
+        mme.tot[part] ^= kc ^ mmListKeyTerm(mk);
+        if (w >= mme.line) mmeWindowToggle(part, w, mmeKeyTerm(mk));
+    } else {
+        uint64_t t = mmeKeyTerm(mk);
+        mme.tot[part] ^= t;
+        mmeWindowToggle(part, w, t);
+        mmeIdxToggle(&mme.ex, part, mmeBucket(clock, when), t);
+    }
+    if (server.mm_epoch_rebuild_step_delay) usleep((useconds_t)server.mm_epoch_rebuild_step_delay);
+}
+
+/* Begin the walk (again): the sums of the keys go, the tracked epochs are not valid, and the line moves to the last
+ * second before now: the next epoch starts after the walk. */
+static void mmeSliceBegin(void) {
+    mmeScanRelease();
+    mme.slicing = 1;
+    mme.restart = 0;
+    mme.ready = 0;
+    mme.dirty = 0;
+    mmeEnsureTotals();
+    memset(mme.tot, 0, sizeof(uint64_t) * mme.nparts);
+    mmeIdxDrop(&mme.win, -1, NULL, LLONG_MAX);
+    mmeIdxDrop(&mme.ex, -1, NULL, LLONG_MAX);
+    mme.flush_wait = 0;
+    if (mme.pending) dictEmpty(mme.pending, NULL);
+    mmeInvalidateEpochs();
+    mmeSetLine(mmeWin(mmeNow()) - 1);
+    mmeScanSeek(0, -1);
+}
+
+/* Stop the walk. The terms are valid only after mmeSliceDone(). */
+static void mmeSliceStop(void) {
+    mmeScanRelease();
+    mme.slicing = 0;
+    mme.restart = 0;
+}
+
+/* The end of the walk: the content digest of each part goes to its total. */
+static void mmeSliceDone(void) {
+    mmeSliceStop();
     if (!mmeActive() || !mmContentTermsValid()) {
         mme.ready = 0;
         mme.dirty = 1;
         return;
     }
-    memcpy(mme.tot, mme.chk_tot, sizeof(uint64_t) * mme.nparts);
+    int ns = mmeSlots();
+    for (int p = 0; p < mme.nparts; p++)
+        mme.tot[p] ^= ns == 1 ? mmContentDbDigest(p) : mmContentDbSlotDigest(mmePartDb(p), mmePartSlot(p));
     mme.ready = 1;
     mme.dirty = 0;
     mme.rebuilds++;
 }
 
+/* One slice of the walk: steps of one bucket up to MME_SLICE_US. Not while a key has pending changes or a content frame
+ * is open: the walk would see a key in the middle of its changes. */
+static void mmeSlice(void) {
+    if (!mme.slicing || (mme.pending && dictSize(mme.pending)) || mmContentInFrame() || mme.paused) return;
+    monotime start = getMonotonicUs();
+    mme.slices++;
+    while (mme.slicing) {
+        if (mme.restart) {
+            mme.restarts++;
+            mmeSliceBegin();
+        }
+        if (mme.scan_db >= server.dbnum) {
+            mmeSliceDone();
+            break;
+        }
+        hashtable *ht = mmeScanTable();
+        if (ht == NULL) {
+            mme.restart = 1;
+            continue;
+        }
+        mme.scan_cursor = hashtableScan(ht, mme.scan_cursor, mmeScanKey, NULL);
+        if (mme.scan_cursor == 0) {
+            int db = mme.scan_db, didx = mme.scan_didx;
+            mmeScanRelease();
+            mmeScanSeek(db, didx);
+        }
+        if (getMonotonicUs() - start >= MME_SLICE_US) break;
+    }
+    latencyAddSampleIfNeeded("mm-epoch-rebuild", (ustime_t)(getMonotonicUs() - start));
+}
+
+static long long mmeSliceTimer(struct aeEventLoop *el, long long id, void *data) {
+    UNUSED(el);
+    UNUSED(id);
+    UNUSED(data);
+    if (mme.slicing && mmeActive()) mmeSlice();
+    if (mme.slicing && mmeActive()) return 0;
+    mme.timer = 0;
+    return AE_NOMORE;
+}
+
+/* Start the walk with its first slice. A walk that does not end in it continues in each turn of the event loop. */
+static void mmeSliceStart(void) {
+    mmeSliceBegin();
+    mmeSlice();
+    if (!mme.slicing || mme.timer) return;
+    if (aeCreateTimeEvent(server.el, 0, mmeSliceTimer, NULL, NULL) != AE_ERR) mme.timer = 1;
+}
+
+/* A content term of the key name in the database dbid changed by h in the content digest (a key without a TTL,
+ * mm_content.c). During the walk the content digest gives the content terms of the keys without a TTL at the end
+ * (mmeSliceDone()), so the total of a key that the walk passed gets h: the walk counted the key without it. */
+void mmEpochContentToggle(int dbid, const char *name, size_t len, uint64_t h) {
+    if (!mme.slicing || h == 0 || dbid < 0 || dbid >= server.dbnum || !mmeRouting()) return;
+    if (!mmeScanPassedName(dbid, name, len)) return;
+    mmeEnsureTotals();
+    mme.tot[mmePart(dbid, name, len)] ^= h;
+}
+
 /* Return 1 if the terms are not valid and the node can compute them now. */
 int mmEpochNeedsRebuild(void) {
     return mmeActive() && (!mme.ready || mme.dirty) && !server.loading && !server.async_loading && server.mm_merging == 0 &&
-           mmContentTermsValid() && !mmContentInFrame() && !mme.rebuilding && !mme.paused;
+           mmContentTermsValid() && !mmContentInFrame() && !mme.rebuilding && !mme.paused && !mme.slicing;
 }
 
 /* ---------------------------------------------------------------------------------------------------------------- */
@@ -1125,6 +1341,7 @@ static void mmeEpochDigest(mmeEpoch *e, uint64_t *out) {
 }
 
 static void mmeReset(void) {
+    if (mme.slicing) mmeSliceStop();
     while (mme.nep > 0) mmeDropEpoch(mme.nep - 1);
     mmeIdxDrop(&mme.win, -1, NULL, LLONG_MAX);
     mmeIdxDrop(&mme.ex, -1, NULL, LLONG_MAX);
@@ -1148,7 +1365,7 @@ static void mmeReset(void) {
  * batch wait for the next slices (mmOpsFlushPendingUntil()): the cover has them, the data not yet. */
 void mmEpochCron(void) {
     if (!mmeActive()) {
-        if (mme.ready || mme.nep || mme.nres || mme.view) mmeReset();
+        if (mme.ready || mme.nep || mme.nres || mme.view || mme.slicing) mmeReset();
         return;
     }
     if (mme.sliced != replicationMMClusterProto()) {
@@ -1156,7 +1373,7 @@ void mmEpochCron(void) {
         mme.sliced = replicationMMClusterProto();
     }
     if (mme.flush_wait) mmEpochInvalidate();
-    if (mmEpochNeedsRebuild()) replicationMMEpochRebuild(0);
+    if (mmEpochNeedsRebuild()) mmeSliceStart();
     if (!mmeRouting()) mmeInvalidateEpochs();
     mmEpochSettle();
     uint64_t now = mmeNow();
@@ -1245,7 +1462,7 @@ int mmEpochCheck(char **err) {
     *err = NULL;
     if (!mmeActive() || !mme.ready || mme.dirty) return 1;
     mmEpochSettle();
-    replicationMMEpochRebuild(1);
+    replicationMMEpochRebuild();
     sds e = NULL;
     for (int p = 0; e == NULL && p < mme.nparts; p++)
         if (mme.chk_tot[p] != mme.tot[p])
@@ -1269,8 +1486,10 @@ char *mmEpochInfo(char *info) {
     return sdscatprintf(info,
                         "mm_epoch_last:%lld\r\nmm_epoch_digest:%016llx\r\nmm_epoch_closed:%llu\r\nmm_epoch_invalid:%llu\r\n"
                         "mm_epoch_skipped:%llu\r\nmm_epoch_tracked:%d\r\nmm_epoch_keys:%lu\r\nmm_epoch_windows:%d\r\n"
-                        "mm_epoch_walks:%llu\r\nmm_epoch_rebuilds:%llu\r\nmm_epoch_flushes:%llu\r\nmm_convergence_busy:%d\r\n",
+                        "mm_epoch_walks:%llu\r\nmm_epoch_rebuilds:%llu\r\nmm_epoch_rebuilding:%d\r\n"
+                        "mm_epoch_rebuild_slices:%llu\r\nmm_epoch_rebuild_restarts:%llu\r\nmm_epoch_flushes:%llu\r\n"
+                        "mm_convergence_busy:%d\r\n",
                         last, (unsigned long long)digest, mme.closed, mme.invalid, mme.skipped, mme.nep, keys,
-                        mme.win ? (int)raxSize(mme.win) : 0, mme.walks, mme.rebuilds, mme.flushes,
-                        replicationMMConvergenceBusy());
+                        mme.win ? (int)raxSize(mme.win) : 0, mme.walks, mme.rebuilds, mme.slicing, mme.slices,
+                        mme.restarts, mme.flushes, replicationMMConvergenceBusy());
 }

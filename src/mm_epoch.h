@@ -31,11 +31,12 @@ void mmEpochFlushEnd(void);
 void mmEpochWriteTouched(struct serverCommand *cmd, struct serverObject **argv, int argc, int dbid, uint64_t ts);
 void mmEpochWriteApplied(int dbid, const char *name, size_t len, uint64_t ts);
 
-void mmEpochRebuildBegin(int check);
+void mmEpochRebuildBegin(void);
 void mmEpochRebuildEntry(const char *mvcc_key, size_t len, uint64_t clock, uint64_t h);
 void mmEpochRebuildList(const char *mvcc_key, size_t len, uint64_t h);
 void mmEpochRebuildEnd(void);
 void mmEpochPause(int on);
+void mmEpochContentToggle(int dbid, const char *name, size_t len, uint64_t h);
 int mmEpochNeedsRebuild(void);
 
 void mmEpochCron(void);
