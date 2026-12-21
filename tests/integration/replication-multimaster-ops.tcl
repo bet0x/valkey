@@ -900,6 +900,28 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
     }
 }
 
+# The commands of AOF data (RESP arrays), each as a list of its arguments.
+proc mmo_aof_cmds {data} {
+    set out {}
+    set i 0
+    set n [string length $data]
+    while {$i < $n} {
+        set e [string first "\r\n" $data $i]
+        set argc [string range $data [expr {$i + 1}] [expr {$e - 1}]]
+        set i [expr {$e + 2}]
+        set cmd {}
+        for {set a 0} {$a < $argc} {incr a} {
+            set e [string first "\r\n" $data $i]
+            set len [string range $data [expr {$i + 1}] [expr {$e - 1}]]
+            set i [expr {$e + 2}]
+            lappend cmd [string range $data $i [expr {$i + $len - 1}]]
+            set i [expr {$i + $len + 2}]
+        }
+        lappend out $cmd
+    }
+    return $out
+}
+
 proc mmo_aof_data {r} {
     set dir [file join [lindex [$r config get dir] 1] [lindex [$r config get appenddirname] 1]]
     set data {}
@@ -1042,6 +1064,54 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         mmo_apply $peer o:flt [list "[expr {$t + 15}] OP INCRBYFLOAT 0.25"]
         assert_equal 1050.25 [r get o:flt]
         assert_equal OK [r debug mm-digest-check]
+    }
+
+    test {MM ops: a rewind of plain string writes runs on the value without a call of each entry, with the same value, log and AOF} {
+        set t [expr {[clock microseconds] + 5000000}]
+        set frames [list "$t SET KEY base"]
+        for {set i 1} {$i <= 60} {incr i} {
+            switch [expr {$i % 4}] {
+                0 {lappend frames "[expr {$t + 100 * $i}] OP APPEND ab"}
+                1 {lappend frames "[expr {$t + 100 * $i}] OP SETRANGE [expr {2 * $i}] Z"}
+                2 {lappend frames "[expr {$t + 100 * $i}] OP SETBIT [expr {8 * (200 + $i) + 3}] 1"}
+                3 {lappend frames "[expr {$t + 100 * $i}] OP SETBIT [expr {8 * (400 + $i) + 5}] 1"}
+            }
+        }
+        lappend frames "[expr {$t + 3050}] OP SETRANGE 9 {}"
+        set late [list "[expr {$t + 150}] OP SETRANGE 300 qq" "[expr {$t + 2050}] OP SETBIT 4000 1" "[expr {$t + 5}] OP APPEND !!" "[expr {$t + 4550}] OP SETRANGE 5000 end"]
+        set seq [lsort -command {apply {{a b} {expr {[lindex $a 0] < [lindex $b 0] ? -1 : 1}}}} [concat $frames $late]]
+        mmo_apply $peer o:drs $seq
+        set out {}
+        foreach {key direct} {o:dr1 1 o:dr0 0} {
+            mmo_apply $peer $key $frames
+            set rw [status r mm_ops_rewinds]
+            set dr [status r mm_ops_rewinds_direct]
+            set from [string length [mmo_aof_data r]]
+            assert_equal OK [r debug mm-ops-rewind-direct $direct]
+            mmo_apply $peer $key $late
+            assert_equal OK [r debug mm-ops-rewind-direct 1]
+            assert_equal [expr {$rw + 4}] [status r mm_ops_rewinds]
+            assert_equal [expr {$dr + 4 * $direct}] [status r mm_ops_rewinds_direct]
+            set cmds {}
+            foreach c [mmo_aof_cmds [string range [mmo_aof_data r] $from end]] {
+                if {[string match -nocase rreplay [lindex $c 0]]} continue
+                lappend cmds [string map [list $key o:drX] $c]
+            }
+            lappend out $cmds
+            assert_equal [r get o:drs] [r get $key]
+        }
+        assert_morethan [llength [lindex $out 0]] 0
+        assert_equal [lindex $out 1] [lindex $out 0]
+        set want [r get o:drs]
+        r debug loadaof
+        r select 9
+        assert_equal [list $want $want] [list [r get o:dr1] [r get o:dr0]]
+        foreach key {o:dr1 o:dr0 o:drs} {mmo_apply $peer $key [list "[expr {$t + 2550}] OP SETRANGE 600 x"]}
+        assert_equal [r get o:drs] [r get o:dr1]
+        assert_equal [r get o:drs] [r get o:dr0]
+        assert_equal OK [r debug mm-digest-check]
+        assert_equal OK [r debug mm-ops-check]
+        r del o:dr1 o:dr0 o:drs
     }
 
     test {MM ops: a rewind that applies INCREX again sends the TTL of the key to the AOF} {
@@ -4450,12 +4520,13 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 }
 
 # The links of one event loop iteration (mm_link_iteration_max_us): a link has no share of the slice when the links before
-# it used the slice.
+# it used the slice. The test turns the direct rewind off, so the rewind of each key takes longer than one slice.
 start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no}} {
     r select 9
     r debug mm-gc-pause 1
 
     test {MM ops: the rewinds of two peer links with input in one event loop iteration run in two iterations} {
+        assert_equal OK [r debug mm-ops-rewind-direct 0]
         set t [expr {[clock microseconds] + 5000000}]
         set n 60000
         for {set k 0} {$k < 3} {incr k} {
@@ -4493,6 +4564,7 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         assert_lessthan [s mm_link_iteration_max_us] [expr {$one * 3 / 2}]
         for {set k 0} {$k < 3} {incr k} {assert_equal [string range [r get o:st2] 0 120] [string range [r get o:st$k] 0 120]}
         assert_equal OK [r debug mm-ops-check]
+        assert_equal OK [r debug mm-ops-rewind-direct 1]
     }
 }
 
@@ -4529,7 +4601,8 @@ proc mmo_sl_send {c keys late} {
 }
 
 # The pending frames of one input batch apply one key at a time in the slices of more than one event loop iteration
-# (mm_ops_pending_keys), and client commands, a link drop and a plain replica see the result of the clock order.
+# (mm_ops_pending_keys), and client commands, a link drop and a plain replica see the result of the clock order. The
+# first test turns the direct rewind off, so the rewind of each key takes longer than one slice (one key in each turn).
 start_server {tags {"repl external:skip"} overrides {save {}}} {
 start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no appendonly yes aof-use-rdb-preamble no}} {
     set R [srv -1 client]
@@ -4551,6 +4624,7 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
     }
 
     test {MM ops: the late frames of one input batch on many keys with long logs apply over more than one event loop iteration} {
+        assert_equal OK [$M debug mm-ops-rewind-direct 0]
         set rw [s mm_ops_rewinds]
         set c [mmo_peer 0]
         mmo_apply $c o:sl5 [list "[expr {$::mmo_sl_t + 15}] OP SETRANGE 100 z5"]
@@ -4571,6 +4645,7 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
             assert_equal [mmo_sl_want $n [lindex $late $k]] [$M get o:sl$k]
         }
         assert_equal OK [$M debug mm-ops-check]
+        assert_equal OK [$M debug mm-ops-rewind-direct 1]
     }
 
     test {MM ops: a client read, a client write and MULTI/EXEC on keys with pending late frames see the frames} {

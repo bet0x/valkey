@@ -492,6 +492,10 @@ Other fields (among others):
   entries of a string log without a rewind (a string without a TTL whose newer entries are plain partial writes: the
   value at the clock of the fold comes from their undo records on a copy). Other folds undo the newer half of the log
   and apply it again (100 ms and more at 100000 entries)
+- `mm_ops_rewinds_direct`: rewinds of a string without a TTL whose newer entries are plain `APPEND`, `SETRANGE` and
+  `SETBIT` writes: the node undoes and runs them again on the value, without a command call for each entry (about
+  0.04 us for each newer entry, before about 1.6 us). The value, the log and the AOF and replica records are the same
+  as with the command calls (`DEBUG MM-OPS-REWIND-DIRECT 0` turns the direct path off, for tests)
 - `mm_ops_emits_skipped`: rewinds that did not build the record of their key and its log, because nothing receives it
   (the AOF is off, and no slot export or background iteration runs). The replicas and the peers get the frames, not
   this record

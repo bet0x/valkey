@@ -214,6 +214,8 @@ static struct {
     robj *fold_payload;
     unsigned long long folds_below_floor;
     unsigned long long emits_skipped;
+    unsigned long long rewinds_direct;
+    int rewind_direct;
     mmoEntry **free_q;
     size_t free_n, free_cap;
     unsigned long gc_cursor;
@@ -239,7 +241,7 @@ static struct {
     unsigned long long hold_seen;
     int hold_release;
     long long hold_timer;
-} mmo = {.hold_timer = -1};
+} mmo = {.hold_timer = -1, .rewind_direct = 1};
 
 static void mmoMarkRaise(const char *mk, size_t len, uint64_t ts);
 static void mmoMarkGc(long long deadline, int dbid, const unsigned char *slots);
@@ -1872,6 +1874,24 @@ static robj *mmoStringValue(sds bytes) {
     return createStringObject(bytes, sdslen(bytes));
 }
 
+/* Undo the range record of a string write on the bytes s: the old length, the old bytes of the start of the range,
+ * and zeros for the rest of the range before the old length (mmoRangeApply() can make the old length longer). Return s
+ * (it can move). */
+static sds mmoUndoBytes(sds s, const mmoEntry *en) {
+    uint64_t old_len = mmoOldLen(en);
+    if (sdslen(s) > old_len) {
+        sdssetlen(s, old_len);
+        s[old_len] = '\0';
+    } else if (sdslen(s) < old_len) {
+        s = sdsgrowzero(s, old_len);
+    }
+    if (en->bytes && sdslen(en->bytes)) memcpy(s + mmoOff(en), en->bytes, sdslen(en->bytes));
+    uint64_t done = mmoOff(en) + (en->bytes ? sdslen(en->bytes) : 0), end = mmoOff(en) + mmoSpan(en);
+    if (end > old_len) end = old_len;
+    if (end > done) memset(s + done, 0, end - done);
+    return s;
+}
+
 /* Undo a string write. The record of a range keeps the old length and the old bytes of the start of the range: the
  * rest of the range before the old length was zeros (mmoRangeApply() can make the old length longer).
  * If the length does not change, the content digest reads only the range of the entry, else the bytes up to the end:
@@ -1914,16 +1934,7 @@ static void mmoUndoString(serverDb *db, robj *key, mmoEntry *en) {
     if (hi < lo) hi = lo;
     int frame = mmContentRangeBegin(db, key, (size_t)lo, hi == UINT64_MAX ? SIZE_MAX : (size_t)hi);
     o = dbUnshareStringValue(db, key, o);
-    sds s = objectGetVal(o);
-    if (sdslen(s) > old_len)
-        sdssubstr(s, 0, old_len);
-    else if (sdslen(s) < old_len)
-        s = sdsgrowzero(s, old_len);
-    if (sdslen(en->bytes)) memcpy(s + mmoOff(en), en->bytes, sdslen(en->bytes));
-    uint64_t done = mmoOff(en) + sdslen(en->bytes), end = mmoOff(en) + mmoSpan(en);
-    if (end > old_len) end = old_len;
-    if (end > done) memset(s + done, 0, end - done);
-    objectSetVal(o, s);
+    objectSetVal(o, mmoUndoBytes(objectGetVal(o), en));
     if (frame) mmContentRangeEnd(db);
 }
 
@@ -2108,7 +2119,84 @@ static void mmoPutOptStr(sds *s, sds p) {
     mmoPutStr(s, p, sdslen(p));
 }
 
+static char *mmoW32(char *p, uint32_t v) {
+    uint32_t be = htonl(v);
+    memcpy(p, &be, sizeof(be));
+    return p + sizeof(be);
+}
+
+static char *mmoW64(char *p, uint64_t v) {
+    uint64_t be = htonu64(v);
+    memcpy(p, &be, sizeof(be));
+    return p + sizeof(be);
+}
+
+static char *mmoWStr(char *p, const char *v, size_t len) {
+    p = mmoW32(p, (uint32_t)len);
+    memcpy(p, v, len);
+    return p + len;
+}
+
+static char *mmoWOptStr(char *p, sds v) {
+    return v ? mmoWStr(p, v, sdslen(v)) : mmoW32(p, UINT32_MAX);
+}
+
+/* mmoEncodeEntry() for an entry with packed arguments, with the same bytes: the size first, then one copy of each field
+ * into the buffer, with no argv. The OPSPUT of a rewind of a long log encodes each entry of it, and the argv of each
+ * entry with its allocations was most of the cost. kname: the name of the key. */
+static void mmoEncodePacked(sds *s, sds kname, const mmoEntry *en) {
+    const char *name = mmo_cmd_names[en->cmd];
+    size_t nlen = strlen(name), klen = sdslen(kname), size = 0;
+    uint32_t argc = 2;
+    const char *a = en->args, *end = en->args + sdslen(en->args);
+    while (a < end) {
+        uint64_t l = (unsigned char)*a++;
+        if (l == 255) {
+            memcpy(&l, a, sizeof(l));
+            a += sizeof(l);
+        }
+        size += 4 + l;
+        a += l;
+        argc++;
+    }
+    size += 8 + 4 + sdslen(en->tb) + 1 + 4 + (en->elem ? sdslen(en->elem) : 0) + 4 + 4 + nlen + 4 + klen + 1 + 24 + 4 +
+            (en->bytes ? sdslen(en->bytes) : 0) + 4 + (mmoDump(en) ? sdslen(mmoDump(en)) : 0) + 8;
+    *s = sdsMakeRoomFor(*s, size);
+    char *p = *s + sdslen(*s), *start = p;
+    p = mmoW64(p, en->ts);
+    p = mmoWStr(p, en->tb, sdslen(en->tb));
+    *p++ = (char)en->kind;
+    p = mmoWOptStr(p, en->elem);
+    p = mmoW32(p, argc);
+    p = mmoWStr(p, name, nlen);
+    p = mmoWStr(p, kname, klen);
+    for (a = en->args; a < end;) {
+        uint64_t l = (unsigned char)*a++;
+        if (l == 255) {
+            memcpy(&l, a, sizeof(l));
+            a += sizeof(l);
+        }
+        p = mmoWStr(p, a, l);
+        a += l;
+    }
+    *p++ = (char)en->flags;
+    p = mmoW64(p, mmoOldLen(en));
+    p = mmoW64(p, mmoOff(en));
+    p = mmoW64(p, mmoSpan(en));
+    p = mmoWOptStr(p, en->bytes);
+    p = mmoWOptStr(p, mmoDump(en));
+    p = mmoW64(p, (uint64_t)mmoExpire(en));
+    serverAssert((size_t)(p - start) == size);
+    sdsIncrLen(*s, (ssize_t)size);
+}
+
 static void mmoEncodeEntry(sds *s, robj *key, const mmoEntry *en) {
+    if (en->args && en->cmd < MMO_CMD_COUNT) {
+        robj *k = getDecodedObject(key);
+        mmoEncodePacked(s, objectGetVal(k), en);
+        decrRefCount(k);
+        return;
+    }
     mmoPutU64(s, en->ts);
     mmoPutStr(s, en->tb, sdslen(en->tb));
     mmoPutU8(s, en->kind);
@@ -2886,6 +2974,232 @@ static void mmoAppendApply(mmoKey *k, mmoEntry *x, size_t pos) {
     mmo.commuted++;
 }
 
+/* A plain string write for mmoRewindDirect(): APPEND, SETRANGE or SETBIT with its arguments in the packed arguments of
+ * its entry (no copy). off: the offset of SETRANGE, the bit offset of SETBIT. bit: the bit value of SETBIT, -1 if it is
+ * not valid (the command fails). */
+typedef struct mmoPlainOp {
+    mmoEntry *en;
+    uint64_t off;
+    const char *val;
+    size_t vlen;
+    int bit;
+} mmoPlainOp;
+
+/* Read the packed arguments of an entry (mmoPackArgs()) into p and len, at most max. Return their number. */
+static int mmoArgsView(sds args, const char **p, size_t *len, int max) {
+    const char *s = args, *end = args + sdslen(args);
+    int n = 0;
+    while (s < end) {
+        uint64_t l = (unsigned char)*s++;
+        if (l == 255) {
+            memcpy(&l, s, sizeof(l));
+            s += sizeof(l);
+        }
+        if (n < max) {
+            p[n] = s;
+            len[n] = l;
+        }
+        n++;
+        s += l;
+    }
+    return n;
+}
+
+/* Fill op for the entry en if mmoRewindDirect() can run it: an APPEND, or a SETRANGE or SETBIT whose range
+ * mmoStringRange() accepts (a valid offset, the end not above proto-max-bulk-len). Then each run of it on an existing
+ * string has the range record of mmoCaptureString(), never a full record. Return 0 if not. */
+static int mmoPlainOpOf(mmoEntry *en, mmoPlainOp *op) {
+    const char *p[2];
+    size_t len[2];
+    long long v;
+    long on;
+    if (en->kind != MMO_STRING || en->args == NULL) return 0;
+    if (en->cmd != MMO_CMD_APPEND && en->cmd != MMO_CMD_SETRANGE && en->cmd != MMO_CMD_SETBIT) return 0;
+    int n = mmoArgsView(en->args, p, len, 2);
+    op->en = en;
+    op->bit = -1;
+    if (en->cmd == MMO_CMD_APPEND) {
+        if (n != 1) return 0;
+        op->off = 0;
+        op->val = p[0];
+        op->vlen = len[0];
+        return 1;
+    }
+    if (n != 2 || !string2ll(p[0], len[0], &v) || v < 0) return 0;
+    op->off = (uint64_t)v;
+    op->val = p[1];
+    op->vlen = len[1];
+    uint64_t end = en->cmd == MMO_CMD_SETRANGE ? op->off + op->vlen : (op->off >> 3) + 1;
+    if (end > (uint64_t)server.proto_max_bulk_len) return 0;
+    if (en->cmd == MMO_CMD_SETBIT && string2l(p[1], len[1], &on) && (on & ~1) == 0) op->bit = (int)on;
+    return 1;
+}
+
+/* Run the plain string write of op on the bytes *sp of an existing string, as mmoRun() with mmoCaptureString() and the
+ * command do: the entry gets the range record of the bytes before the write, and MMO_CHANGED if the command changes
+ * the data set (else no bytes). The checks of the command are the same: an APPEND above proto-max-bulk-len fails, a
+ * SETRANGE with no bytes and a SETBIT with a bit value that is not valid change nothing, a SETBIT changes the data set if
+ * it makes the string longer or changes the bit. Return 1 if it changed the data set. */
+static int mmoPlainRun(mmoPlainOp *op, sds *sp) {
+    mmoEntry *en = op->en;
+    sds s = *sp;
+    uint64_t len = sdslen(s), lo, span;
+    if (en->cmd == MMO_CMD_APPEND) {
+        lo = len;
+        span = op->vlen;
+    } else if (en->cmd == MMO_CMD_SETRANGE) {
+        lo = op->off;
+        span = op->vlen;
+    } else {
+        lo = op->off >> 3;
+        span = 1;
+    }
+    mmoUndoExt *x = mmoExt(en);
+    x->old_len = len;
+    x->off = lo;
+    x->span = span;
+    x->expire = -1;
+    uint64_t hi = en->cmd == MMO_CMD_APPEND ? lo : lo + span;
+    uint64_t a = lo < len ? lo : len, b = hi < len ? hi : len;
+    en->bytes = en->bytes ? sdscpylen(en->bytes, s + a, b > a ? b - a : 0) : sdsnewlen(s + a, b > a ? b - a : 0);
+    en->flags = MMO_EXISTED;
+    int changed = 0;
+    if (en->cmd == MMO_CMD_APPEND) {
+        uint64_t total = len + op->vlen;
+        if (total <= (uint64_t)server.proto_max_bulk_len && total >= len) {
+            s = sdscatlen(s, op->val, op->vlen);
+            changed = 1;
+        }
+    } else if (en->cmd == MMO_CMD_SETRANGE) {
+        if (op->vlen) {
+            s = sdsgrowzero(s, op->off + op->vlen);
+            memcpy(s + op->off, op->val, op->vlen);
+            changed = 1;
+        }
+    } else if (op->bit >= 0) {
+        uint64_t byte = op->off >> 3;
+        int shift = 7 - (int)(op->off & 7);
+        s = sdsgrowzero(s, byte + 1);
+        int was = (((uint8_t *)s)[byte] >> shift) & 1;
+        if (sdslen(s) != len || was != op->bit) {
+            ((uint8_t *)s)[byte] = (uint8_t)((((uint8_t *)s)[byte] & ~(1 << shift)) | (op->bit << shift));
+            changed = 1;
+        }
+    }
+    if (changed) {
+        en->flags |= MMO_CHANGED;
+    } else {
+        sdsfree(en->bytes);
+        en->bytes = NULL;
+    }
+    *sp = s;
+    return changed;
+}
+
+/* Return the plain writes of x and of the entries of k from pos to the end (*n: their number, x first) if
+ * mmoRewindDirect() can rewind them: the key is a string without a TTL, x and each of these entries is a plain string
+ * write (mmoPlainOpOf()), each entry changed or kept an existing string with a range record and no other flag, the
+ * oldest entry is fresh (the freshness of a string write depends only on its clock, so the newer ones are fresh too),
+ * and no TTL write and no field TTL register of the key is newer than x (the runs then do not cross a TTL write and do
+ * not expire the key). Else NULL. */
+static mmoPlainOp *mmoRewindDirectOps(mmoKey *k, mmoEntry *x, size_t pos, size_t *n) {
+    if (!mmo.rewind_direct || pos >= k->n) return NULL;
+    serverDb *db = createDatabaseIfNeeded(k->dbid);
+    robj *o = dbFind(db, objectGetVal(k->key));
+    if (o == NULL || o->type != OBJ_STRING || getExpire(db, k->key) != -1) return NULL;
+    size_t cnt = k->n - pos + 1;
+    mmoPlainOp *ops = zmalloc(sizeof(*ops) * cnt);
+    int ok = mmoPlainOpOf(x, &ops[0]);
+    size_t i = 1, j, off;
+    mmoLocate(k, pos, &j, &off);
+    for (; ok && j < k->nb; j++, off = 0) {
+        for (size_t e = off; ok && e < k->b[j]->n; e++) {
+            mmoEntry *en = k->b[j]->e[e];
+            ok = en->x && (en->flags & ~MMO_CHANGED) == MMO_EXISTED && mmoPlainOpOf(en, &ops[i++]);
+        }
+    }
+    if (ok) ok = mmoFresh(k, ops[1].en);
+    if (ok) {
+        mmTtlWrite *w = NULL;
+        mmFieldTtlReg *fr = NULL;
+        int nw = replicationMMTtlWritesAfter(k->dbid, k->key, x->ts, x->tb, &w);
+        replicationMMTtlWritesFree(w, nw);
+        int nfr = replicationMMFieldTtlRegs(k->dbid, k->key, x->ts, x->tb, NULL, -1, &fr);
+        for (int r = 0; r < nfr; r++) {
+            sdsfree(fr[r].name);
+            sdsfree(fr[r].tb);
+        }
+        zfree(fr);
+        ok = nw == 0 && nfr == 0;
+    }
+    if (!ok) {
+        zfree(ops);
+        return NULL;
+    }
+    *n = cnt;
+    return ops;
+}
+
+/* The rewind of mmoInsert() for the plain writes of mmoRewindDirectOps(): the same value, log, undo records and result
+ * (em) as mmoUndoTail(), mmoRun() of x and mmoRedo(), in one pass on the bytes of the value. The newer entries stay in
+ * the log: their undo records go back on the bytes, newest first, x runs, then they run again with new undo records,
+ * oldest first. No fake client and no call() for each entry: before, a rewind of 50000 entries stopped the event loop
+ * for 75 ms. The content digest gets one frame of the changed bytes. The keyspace events of the writes go after the
+ * runs, so a module that gets them sees a whole value. */
+static void mmoRewindDirect(mmoKey *k, mmoEntry *x, size_t pos, mmoPlainOp *ops, size_t n, int key_level, mmoEmit *em) {
+    serverDb *db = createDatabaseIfNeeded(k->dbid);
+    mmoSeq seq;
+    mmoSeqBegin(k, &seq, x);
+    mmoSeqFieldsOf(k, &seq, x, key_level);
+    uint64_t lo = x->cmd == MMO_CMD_APPEND ? UINT64_MAX : (x->cmd == MMO_CMD_SETBIT ? ops[0].off >> 3 : ops[0].off);
+    for (size_t i = 1; i < n; i++) {
+        mmoEntry *en = ops[i].en;
+        uint64_t a = mmoOff(en) < mmoOldLen(en) ? mmoOff(en) : mmoOldLen(en);
+        if (a < lo) lo = a;
+    }
+    mmoCtx ctx;
+    mmoBegin(&ctx, x->ts);
+    int frame = mmContentRangeBegin(db, k->key, (size_t)lo, SIZE_MAX);
+    robj *o = dbUnshareStringValue(db, k->key, dbFind(db, objectGetVal(k->key)));
+    sds s = objectGetVal(o);
+    for (size_t i = n; i > 1; i--) {
+        mmoEntry *en = ops[i - 1].en;
+        if (en->flags & MMO_CHANGED) s = mmoUndoBytes(s, en);
+        mmoAccountRemove(k, en);
+    }
+    mmo.undone += n - 1;
+    int *changed = zmalloc(sizeof(int) * n);
+    for (size_t i = 0; i < n; i++) {
+        changed[i] = mmoPlainRun(&ops[i], &s);
+        if (i) mmoAccountAdd(k, ops[i].en);
+    }
+    objectSetVal(o, s);
+    if (frame) mmContentRangeEnd(db);
+    signalModifiedKey(NULL, db, k->key);
+    for (size_t i = 0; i < n; i++) {
+        if (!changed[i]) continue;
+        int cmd = ops[i].en->cmd;
+        notifyKeyspaceEvent(NOTIFY_STRING, cmd == MMO_CMD_APPEND ? "append" : (cmd == MMO_CMD_SETRANGE ? "setrange" : "setbit"),
+                            k->key, k->dbid);
+        server.dirty++;
+    }
+    zfree(changed);
+    mmoEnd(&ctx);
+    mmoInsertAt(k, pos, x);
+    em->key_level = key_level;
+    for (size_t i = 0; i < n; i++) mmoEmitPut(em, ops[i].en);
+    mmoSeqEnd(k, &seq, em, NULL);
+    mmo.rewinds++;
+    mmo.rewinds_direct++;
+    replicationMMMergeYield(n - 1);
+}
+
+/* DEBUG MM-OPS-REWIND-DIRECT: on 0 each rewind undoes and runs again each entry with the command (the path before
+ * mmoRewindDirect()), for the tests that compare both. */
+void mmOpsSetRewindDirect(int on) {
+    mmo.rewind_direct = on;
+}
+
 /* Add a partial write to the log of its key and apply it, at the position of its clock.
  * A HyperLogLog write is applied to the current value when mmoHllCommutes() accepts it.
  * With rewind, the newer entries are undone and applied again after it (a frame), or a counter write is added to the
@@ -2936,8 +3250,14 @@ static int mmoInsert(mmoKey *k, mmoEntry *x, int rewind, mmoEmit *em) {
     }
     if (rewind == 2) return -1;
     int key_level = !mmoTailIsLocal(k, pos, x->kind, x->ts, x->tb);
-    sds elems[1] = {x->elem};
     size_t n;
+    mmoPlainOp *ops = mmoRewindDirectOps(k, x, pos, &n);
+    if (ops) {
+        mmoRewindDirect(k, x, pos, ops, n, key_level, em);
+        zfree(ops);
+        return 2;
+    }
+    sds elems[1] = {x->elem};
     mmoEntry **tail = mmoUndoTail(k, pos, key_level, x->kind, elems, 1, &n);
     em->key_level = key_level;
     mmoSeqBegin(k, &s, x);
@@ -4430,17 +4750,7 @@ static robj *mmoUndoOnValue(robj *v, long long *expire, mmoEntry *en, robj *key,
                 v = mmoStringValue(en->bytes);
             } else {
                 v = mmoOwnRawString(v);
-                sds s = objectGetVal(v);
-                uint64_t old_len = mmoOldLen(en);
-                if (sdslen(s) > old_len)
-                    sdssubstr(s, 0, old_len);
-                else if (sdslen(s) < old_len)
-                    s = sdsgrowzero(s, old_len);
-                if (sdslen(en->bytes)) memcpy(s + mmoOff(en), en->bytes, sdslen(en->bytes));
-                uint64_t done = mmoOff(en) + sdslen(en->bytes), end = mmoOff(en) + mmoSpan(en);
-                if (end > old_len) end = old_len;
-                if (end > done) memset(s + done, 0, end - done);
-                objectSetVal(v, s);
+                objectSetVal(v, mmoUndoBytes(objectGetVal(v), en));
             }
             if (en->cmd == MMO_CMD_INCREX) *expire = mmoExpire(en);
         } else if (en->kind == MMO_HASH && v->type == OBJ_HASH) {
@@ -5270,10 +5580,11 @@ char *mmOpsInfo(char *info) {
                         "mm_ops_key_folds_direct:%llu\r\n"
                         "mm_ops_peer_folds_direct:%llu\r\n"
                         "mm_ops_emits_skipped:%llu\r\n"
-                        "mm_ops_lazy_free_entries:%llu\r\n",
+                        "mm_ops_lazy_free_entries:%llu\r\n"
+                        "mm_ops_rewinds_direct:%llu\r\n",
                         mmOpsKeyCount(), mmo.entries, mmo.rewinds, mmo.key_rewinds, mmo.undone, mmo.lost, mmo.gc_removed, mmo.commuted, mmo.scanned, mmo.folds,
                         mmo.folded, (unsigned long long)mmo.gc_floor, mmo.summed, mmo.batches, mmo.batched, mmo.key_folds,
                         mmo.folds_below_floor, mmOpsGcMarkCount(), mmo.pending ? listLength(mmo.pending) : 0UL, mmo.held_keys,
                         mmo.holds, mmo.key_folds_direct, mmo.peer_folds_direct, mmo.emits_skipped,
-                        (unsigned long long)mmo.free_n);
+                        (unsigned long long)mmo.free_n, mmo.rewinds_direct);
 }

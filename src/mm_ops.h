@@ -112,6 +112,7 @@ void mmOpsGcAll(uint64_t cutoff);
 void mmOpsGcRequest(uint64_t cutoff);
 void mmOpsGcCron(long long deadline);
 char *mmOpsInfo(char *info);
+void mmOpsSetRewindDirect(int on);
 int mmOpsCheck(char **err);
 
 #endif

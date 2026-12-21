@@ -556,7 +556,8 @@ start_server {overrides {save {} appendonly yes appendfsync always aof-use-rdb-p
 # A late string frame on a peer link can wait for the slices of later event loop turns (mm_ops_pending_keys). Its ACK
 # must not go to the peer before the frame applies: the peer then removes the frame from its replay queue, and a crash
 # before the frame is in the AOF loses it. Here B is the only upstream of A (A sends its frames to B on its forward link,
-# B has no upstream, so no restart repair merges into B): the replay queue of A is the only copy.
+# B has no upstream, so no restart repair merges into B): the replay queue of A is the only copy. B turns the direct
+# rewind off, so the rewind of each key takes longer than one slice and the keys stay pending for some turns.
 start_server {tags {"repl external:skip"} overrides {save {}}} {
 start_server {overrides {save {} appendonly yes appendfsync always}} {
     set A [srv -1 client]
@@ -569,6 +570,7 @@ start_server {overrides {save {} appendonly yes appendfsync always}} {
         $n debug mm-gc-pause 1
     }
     $A config set multi-master-no-forward yes
+    $B debug mm-ops-rewind-direct 0
 
     test {MM AOF: a crash before the late string frames of a peer apply does not lose them} {
         $A replicaof add [srv 0 host] [srv 0 port]

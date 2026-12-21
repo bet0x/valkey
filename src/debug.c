@@ -565,6 +565,8 @@ void debugCommand(client *c) {
             "    STEP: do one step of the GC with no time left: it removes one chunk of entries. Reply 1 at the end of a full scan that removed entries.",
             "MM-OPS-CHECK",
             "    Multi-master: check the element lists of the logs of partial writes.",
+            "MM-OPS-REWIND-DIRECT <0|1>",
+            "    Multi-master: when set to 0, a rewind of plain string writes (APPEND, SETRANGE, SETBIT) undoes and runs each entry again with its command, as before the direct rewind. Default 1.",
             "MM-MAP-PAUSE <0|1>",
             "    Multi-master cluster mode: when set to 1, the slot maps of the peer clusters are not refreshed.",
             "MM-WALLCLOCK-REPLY-DELAY <microseconds>",
@@ -749,6 +751,9 @@ void debugCommand(client *c) {
             return;
         }
         mmOpsGcAll((uint64_t)cutoff);
+        addReply(c, shared.ok);
+    } else if (!strcasecmp(objectGetVal(c->argv[1]), "mm-ops-rewind-direct") && c->argc == 3) {
+        mmOpsSetRewindDirect(atoi(objectGetVal(c->argv[2])) != 0);
         addReply(c, shared.ok);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "mm-ops-check") && c->argc == 2) {
         char *err = NULL;
