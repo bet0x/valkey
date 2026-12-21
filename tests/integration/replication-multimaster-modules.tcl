@@ -3,6 +3,8 @@
 # - a write of a peer is a replicated write for a module (VALKEYMODULE_CTX_FLAGS_REPLICATED), and a module cannot block
 #   the client that applies it
 # - the load of a full sync with merge has VALKEYMODULE_CTX_FLAGS_MERGE_LOADING, a load of the own RDB does not
+# - a flush of a peer fires a "del" for each key that it removes, and the FLUSHDB events only for a database that it
+#   makes empty
 
 set mm_mod_module [file normalize tests/modules/mm_module.so]
 set mm_mod_block_module [file normalize tests/modules/block_keyspace_notification.so]
@@ -108,4 +110,49 @@ start_server [list overrides [concat $mm_mod_overrides [list loadmodule $mm_mod_
         }
     }
 }
+}
+
+# A flush of a peer removes only the keys that are not newer than its clock. Each removed key fires a "del" (modules and
+# keyspace subscribers); the FLUSHDB start and end events fire only for a database that the flush makes empty.
+start_server [list tags {"repl modules external:skip"} overrides $mm_mod_overrides] {
+    test {MM modules: a FLUSHALL of a peer fires a del for each key it removes and the FLUSHDB events for a database it makes empty} {
+        set peer [valkey_client]
+        assert_equal OK [$peer replconf capa rreplay-peer]
+        set origin 3333333333333333333333333333333333333333
+        set now [clock microseconds]
+        set old [expr {$now - 2000000}]
+        mm_peer_rreplay $peer $origin 9 1 $old SET mm:fl:old1 v
+        mm_peer_rreplay $peer $origin 9 2 $old SET mm:fl:old2 v
+        mm_peer_rreplay $peer $origin 10 3 $old SET mm:fl:old3 v
+        r select 9
+        r set mm:fl:new v
+        r config set notify-keyspace-events Eg
+        set sub [valkey_deferring_client]
+        $sub psubscribe __keyevent@*__:del
+        $sub read
+        r mmmod.reset
+
+        mm_peer_rreplay $peer $origin 9 4 [expr {$now - 1000000}] FLUSHALL
+        assert_equal v [r get mm:fl:new]
+        assert_equal 1 [r dbsize]
+        r select 10
+        assert_equal 0 [r dbsize]
+        r select 9
+        set events [r mmmod.events]
+        assert_equal {del:9:mm:fl:old1 del:9:mm:fl:old2} [lsort [lrange $events 0 1]]
+        assert_equal {flushdb_start:10 del:10:mm:fl:old3 flushdb_end:10} [lrange $events 2 end]
+
+        r set mm:fl:marker v
+        r del mm:fl:marker
+        set got {}
+        for {set i 0} {$i < 4} {incr i} {
+            lassign [$sub read] kind pattern channel key
+            lappend got "$channel $key"
+        }
+        assert_equal [list {__keyevent@10__:del mm:fl:old3} {__keyevent@9__:del mm:fl:marker} \
+                          {__keyevent@9__:del mm:fl:old1} {__keyevent@9__:del mm:fl:old2}] [lsort $got]
+        assert_equal {__keyevent@9__:del mm:fl:marker} [lindex $got end]
+        $sub close
+        $peer close
+    }
 }

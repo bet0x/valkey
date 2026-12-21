@@ -826,10 +826,14 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
       definitions that only the peer has, and builds each index again from the merged keys (a backfill, as after
       `FT.CREATE`). Until the backfill ends (`FT.INFO`: `backfill_in_progress 0`), a search on that node can miss keys.
       Each merge builds all indexes again: on large indexes (vectors) this takes time and CPU.
+    - A `FLUSHALL` or `FLUSHDB` of a peer removes only the keys that are not newer than the flush (a newer key of
+      another node stays). Each key that it removes fires a `del` keyspace notification, as a `DEL` (to modules, and
+      to clients if `notify-keyspace-events` has `g`), so the module removes it from the index. If the flush removes
+      all keys of a database, the node also fires the FLUSHDB start and end events of modules for that database, as
+      the local command does. The flush in a full sync with merge fires neither: the merge builds the indexes again.
     - Limits: two different definitions with the same index name made on two sides of a partition stay different
-      (each node keeps its own). `FLUSHALL` on one node drops the indexes there, but the peers keep their indexes with
-      the old entries (T-311). A `SET` over an indexed hash (also without multi-master) leaves the old entry in the index
-      (T-312).
+      (each node keeps its own). A `SET` over an indexed hash (also without multi-master) leaves the old entry in the
+      index (T-312).
 
 ## 10) Multi-master between clusters (cluster mode)
 

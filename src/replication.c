@@ -6375,6 +6375,34 @@ static void mvccFlushSortKey(int dbid, sds key, uint64_t ts, list *victims, list
     listAddNodeTail(mvccGetOwnKeyClock(dbid, keyobj) <= ts ? victims : survivors, keyobj);
 }
 
+/* Remove the keys of victims from db (the keys that a flush with a clock removes) and return the count of removed keys.
+ * With multi-master each removed key fires the same events as a DEL: signalModifiedKey(), the "del" keyspace
+ * notification (to subscribers and to modules) and, from dbDelete(), the key-removed event of modules. A flush of a peer
+ * keeps the newer keys, so the FLUSHDB start and end events of modules fire only if the victims are all the keys of db:
+ * then a module can reset its state of the database in one step. The flush of a merge fires no event, as the other
+ * changes of a merge: a module builds its state again after the merge load (VALKEYMODULE_CTX_FLAGS_MERGE_LOADING). */
+static unsigned long mvccFlushDeleteKeys(serverDb *db, list *victims) {
+    int notify = server.active_replica && server.multi_master && !server.mm_merging;
+    int whole = notify && listLength(victims) > 0 && (unsigned long long)listLength(victims) == kvstoreSize(db->keys);
+    ValkeyModuleFlushInfoV1 fi = {VALKEYMODULE_FLUSHINFO_VERSION, 1, db->id};
+    unsigned long deleted = 0;
+    if (whole) moduleFireServerEvent(VALKEYMODULE_EVENT_FLUSHDB, VALKEYMODULE_SUBEVENT_FLUSHDB_START, &fi);
+    listIter li;
+    listNode *ln;
+    listRewind(victims, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        robj *keyobj = listNodeValue(ln);
+        if (dbDelete(db, keyobj)) {
+            signalModifiedKey(NULL, db, keyobj);
+            if (notify) notifyKeyspaceEvent(NOTIFY_GENERIC, "del", keyobj, db->id);
+            deleted++;
+        }
+        decrRefCount(keyobj);
+    }
+    if (whole) moduleFireServerEvent(VALKEYMODULE_EVENT_FLUSHDB, VALKEYMODULE_SUBEVENT_FLUSHDB_END, &fi);
+    return deleted;
+}
+
 /* Apply a FLUSHDB (one dbid) or FLUSHALL (dbid -1) with clock ts, with LWW.
  * With delete_keys, remove only the keys that are not newer than ts. A key that the local node wrote later stays.
  * Key clocks that are not newer than ts are not necessary after the flush, so remove them.
@@ -6421,19 +6449,11 @@ static void mvccApplyFlush(int dbid, uint64_t ts, int delete_keys, const unsigne
             kvstoreIteratorRelease(kvs_it);
         }
 
-        listIter li;
-        listNode *ln;
-        listRewind(victims, &li);
-        while ((ln = listNext(&li)) != NULL) {
-            robj *keyobj = listNodeValue(ln);
-            if (dbDelete(db, keyobj)) {
-                signalModifiedKey(NULL, db, keyobj);
-                deleted++;
-            }
-            decrRefCount(keyobj);
-        }
+        deleted += mvccFlushDeleteKeys(db, victims);
         listRelease(victims);
         mvccFlushKeyElems(d, ts, survivors, slots);
+        listIter li;
+        listNode *ln;
         listRewind(survivors, &li);
         while ((ln = listNext(&li)) != NULL) {
             mmEpochFlushSurvivor(d, listNodeValue(ln));

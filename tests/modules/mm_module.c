@@ -4,13 +4,16 @@
  * mmmod.get           the value of the last mmmod.set, or a null reply
  * mmmod.notified      [<keyspace notifications> <notifications with VALKEYMODULE_CTX_FLAGS_REPLICATED>]
  * mmmod.loads         one entry for each loading event: <subevent>:<1 if VALKEYMODULE_CTX_FLAGS_MERGE_LOADING else 0>
- * mmmod.reset         clear the counters and the loading events */
+ * mmmod.events        one entry for each "del" keyspace notification (del:<db>:<key>) and each FLUSHDB server event
+ *                     (flushdb_start:<db> and flushdb_end:<db>), in order
+ * mmmod.reset         clear the counters, the loading events and the del and flush events */
 
 #include "valkeymodule.h"
 
 #include <string.h>
 
 #define MM_LOADS_MAX 64
+#define MM_EVENTS_MAX 256
 
 static ValkeyModuleString *mm_value = NULL;
 static long long mm_notified = 0;
@@ -18,6 +21,8 @@ static long long mm_notified_replicated = 0;
 static const char *mm_loads[MM_LOADS_MAX];
 static int mm_loads_merge[MM_LOADS_MAX];
 static int mm_loads_count = 0;
+static ValkeyModuleString *mm_events[MM_EVENTS_MAX];
+static int mm_events_count = 0;
 
 /* Keep the value in the module (no key) and replicate the command. */
 static int MMSet_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
@@ -58,21 +63,46 @@ static int MMLoads_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int 
     return VALKEYMODULE_OK;
 }
 
-/* Clear the counters and the loading events. */
+/* Reply with the del and flush events. */
+static int MMEvents_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    VALKEYMODULE_NOT_USED(argv);
+    if (argc != 1) return ValkeyModule_WrongArity(ctx);
+    ValkeyModule_ReplyWithArray(ctx, mm_events_count);
+    for (int i = 0; i < mm_events_count; i++) ValkeyModule_ReplyWithString(ctx, mm_events[i]);
+    return VALKEYMODULE_OK;
+}
+
+/* Add an event to the del and flush events (no more than MM_EVENTS_MAX). */
+static void MMEventAdd(ValkeyModuleString *event) {
+    if (mm_events_count == MM_EVENTS_MAX) {
+        ValkeyModule_FreeString(NULL, event);
+        return;
+    }
+    mm_events[mm_events_count++] = event;
+}
+
+/* Clear the del and flush events. */
+static void MMEventsClear(void) {
+    for (int i = 0; i < mm_events_count; i++) ValkeyModule_FreeString(NULL, mm_events[i]);
+    mm_events_count = 0;
+}
+
+/* Clear the counters, the loading events and the del and flush events. */
 static int MMReset_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
     VALKEYMODULE_NOT_USED(argv);
     if (argc != 1) return ValkeyModule_WrongArity(ctx);
     mm_notified = 0;
     mm_notified_replicated = 0;
     mm_loads_count = 0;
+    MMEventsClear();
     return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
 }
 
-/* Count each keyspace notification, and the notifications of a replicated write. */
+/* Count each keyspace notification, and the notifications of a replicated write. Record each "del" notification. */
 static int MMKeyspace_Notification(ValkeyModuleCtx *ctx, int type, const char *event, ValkeyModuleString *key) {
     VALKEYMODULE_NOT_USED(type);
-    VALKEYMODULE_NOT_USED(event);
-    VALKEYMODULE_NOT_USED(key);
+    if (!strcmp(event, "del"))
+        MMEventAdd(ValkeyModule_CreateStringPrintf(NULL, "del:%d:%s", ValkeyModule_GetSelectedDb(ctx), ValkeyModule_StringPtrLen(key, NULL)));
     mm_notified++;
     if (ValkeyModule_GetContextFlags(ctx) & VALKEYMODULE_CTX_FLAGS_REPLICATED) mm_notified_replicated++;
     return VALKEYMODULE_OK;
@@ -97,6 +127,15 @@ static void MMLoading_Callback(ValkeyModuleCtx *ctx, ValkeyModuleEvent e, uint64
     mm_loads_count++;
 }
 
+/* Record each FLUSHDB server event with its database (-1: all). */
+static void MMFlush_Callback(ValkeyModuleCtx *ctx, ValkeyModuleEvent e, uint64_t sub, void *data) {
+    VALKEYMODULE_NOT_USED(ctx);
+    VALKEYMODULE_NOT_USED(e);
+    ValkeyModuleFlushInfo *fi = data;
+    const char *name = sub == VALKEYMODULE_SUBEVENT_FLUSHDB_START ? "flushdb_start" : "flushdb_end";
+    MMEventAdd(ValkeyModule_CreateStringPrintf(NULL, "%s:%d", name, (int)fi->dbnum));
+}
+
 int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
     VALKEYMODULE_NOT_USED(argv);
     VALKEYMODULE_NOT_USED(argc);
@@ -105,11 +144,13 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
         ValkeyModule_CreateCommand(ctx, "mmmod.get", MMGet_Command, "readonly", 0, 0, 0) == VALKEYMODULE_ERR ||
         ValkeyModule_CreateCommand(ctx, "mmmod.notified", MMNotified_Command, "readonly", 0, 0, 0) == VALKEYMODULE_ERR ||
         ValkeyModule_CreateCommand(ctx, "mmmod.loads", MMLoads_Command, "readonly", 0, 0, 0) == VALKEYMODULE_ERR ||
+        ValkeyModule_CreateCommand(ctx, "mmmod.events", MMEvents_Command, "readonly", 0, 0, 0) == VALKEYMODULE_ERR ||
         ValkeyModule_CreateCommand(ctx, "mmmod.reset", MMReset_Command, "readonly", 0, 0, 0) == VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;
     if (ValkeyModule_SubscribeToKeyspaceEvents(ctx, VALKEYMODULE_NOTIFY_ALL, MMKeyspace_Notification) != VALKEYMODULE_OK)
         return VALKEYMODULE_ERR;
-    if (ValkeyModule_SubscribeToServerEvent(ctx, ValkeyModuleEvent_Loading, MMLoading_Callback) != VALKEYMODULE_OK)
+    if (ValkeyModule_SubscribeToServerEvent(ctx, ValkeyModuleEvent_Loading, MMLoading_Callback) != VALKEYMODULE_OK ||
+        ValkeyModule_SubscribeToServerEvent(ctx, ValkeyModuleEvent_FlushDB, MMFlush_Callback) != VALKEYMODULE_OK)
         return VALKEYMODULE_ERR;
     return VALKEYMODULE_OK;
 }
@@ -118,5 +159,6 @@ int ValkeyModule_OnUnload(ValkeyModuleCtx *ctx) {
     VALKEYMODULE_NOT_USED(ctx);
     if (mm_value) ValkeyModule_FreeString(NULL, mm_value);
     mm_value = NULL;
+    MMEventsClear();
     return VALKEYMODULE_OK;
 }

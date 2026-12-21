@@ -2,7 +2,7 @@
 # valkey-search build with the multi-master merge support), else it is skipped.
 # The index of each node must be equal to a scan of the keys of the node after: FT.CREATE on one node, writes on each
 # node, partial writes, HDEL, DEL, an expire, a type change, a full sync with merge (a node is cut, both sides write)
-# and a restart from RDB.
+# and a restart from RDB. A FLUSHALL of a peer removes the keys from the index of the node.
 
 proc mm_search_truth {r} {
     set tags {}
@@ -216,6 +216,22 @@ start_server [list overrides $mm_search_overrides] {
         assert_equal {idx idxb} [lsort [$nodeB ft._list]]
         mm_search_assert_index [list $nodeA $nodeB] idx
         mm_search_assert_index [list $nodeA $nodeB] idxb
+    }
+
+    test {MM search: after a FLUSHALL of a peer the index of the node has no key} {
+        assert_equal 20 [lindex [$nodeB ft.search idx "@n:\[0 100\]" NOCONTENT LIMIT 0 100] 0]
+        $nodeA flushall
+        wait_for_condition 100 50 {
+            [$nodeB dbsize] == 0
+        } else {
+            fail "the FLUSHALL of nodeA did not reach nodeB"
+        }
+        assert_equal [lsort [$nodeA ft._list]] [lsort [$nodeB ft._list]]
+        foreach r [list $nodeA $nodeB] {
+            foreach idx [$r ft._list] {
+                assert_equal {0} [$r ft.search $idx "@n:\[0 100\]" NOCONTENT]
+            }
+        }
     }
 }
 }
