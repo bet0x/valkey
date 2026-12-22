@@ -1270,6 +1270,32 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
       when the refusal starts and when it ends. `multi-master no`, and `multi-master-min-peers 0` (the default), are
       not changed.
 
+33. Links over a WAN (long round trip, loss, low bandwidth). Measured in a docker lab with `tc netem` (one-way delay
+    50-100 ms, jitter, 0.5% loss, 20 mbit; 3 nodes and a plain replica; 1500 mixed writes/s; T-339,
+    `val-scripts/t339/REPORT.md`). Recommended settings:
+    - Loss limits the throughput more than delay or bandwidth: one TCP link with 0.5% loss and a round trip of
+      125-175 ms carried about 200-600 kB/s. A node needs about 1.5 kB of WAN bytes for each client write in a 3-node
+      mesh (all links and the stream to a plain replica). When the links carry less, flow control (note 21) holds the
+      writers: 664 of 1500 writes/s with the default settings, the p99 latency stayed at 2 ms, few writes waited up
+      to 2 s.
+    - Keep `multi-master-flow-control yes`. Without it, a load above the link rate closes the links at the output
+      buffer limit and full syncs with merge follow, also after the load stops.
+    - Set `multi-master-flow-max-lag` to about 10 times the round trip, for example 2000 on a lossy link: 500 is
+      below the TCP retransmission time and holds the writers often. With 2000: +40% writes in the lab, the
+      convergence after the load took 4.5 s instead of 0.3 s.
+    - Set `repl-backlog-size` for the longest outage: writes/s x about 1.5 kB x seconds (10mb held a cut of 25 s at
+      1500 writes/s with a partial sync; 1mb did not hold 40 s, and the full sync with merge then took 60 s on the
+      WAN, 30 s without netem).
+    - Keep `repl-timeout` at least 3 times `repl-ping-replica-period` (for example 5 and 30, or the defaults 10 and
+      60). An idle primary link gets one PING each `repl-ping-replica-period`: with 10 and 10 the primary links on the
+      WAN closed each 12-40 s after the load stopped.
+    - Use client timeouts above the longest hold. After the heal of a cut of 25 s, the catch-up of the links held
+      the writes of all nodes; one write waited 13.5 s (T-412).
+    - `multi-master-no-forward yes` saves about 20% of the WAN bytes in a full mesh, but a plain replica of such a
+      node gets only the own writes of the node (T-409): use it only on nodes without plain replicas.
+    - Delay with jitter alone did not slow the mesh, and a restart with a save (SIGTERM) continued with a partial sync
+      2 s after the start, as without netem.
+
 ## 10) Multi-master between clusters (cluster mode)
 
 Each cluster accepts writes for all its slots. Each primary sends its writes, in each other cluster, to the primary
