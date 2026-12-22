@@ -183,25 +183,35 @@ start_server {overrides {save {}}} {
         assert_equal 1 [$A incr id:down]
     }
 
+    # The owner is stopped (SIGSTOP) until both writes got their error, so no fixed wait decides the order. The owner
+    # has no flow control in this test: after the stop it would hold the writes (the peers did not ACK for the time of
+    # the stop), and a held write of a link that closed does not run (the error says that the write can have run).
     test {MM owner: no reply in multi-master-owner-timeout gives an error, and a later write works} {
-        $A config set multi-master-owner-timeout 300
-        set s [valkey_deferring_client -2]
-        $s debug sleep 1
-        $s flush
-        after 50
+        $A config set multi-master-owner-timeout 2000
+        $O config set multi-master-flow-control no
+        set pid [srv -2 pid]
+        pause_process $pid
         set w [valkey_deferring_client -1]
         $w incr id:t2
         $w flush
-        after 100
-        catch {$A incr id:t} e
+        wait_for_condition 100 10 {[status $A mm_owner_pending] == 1} else {fail "the first write does not wait for the owner"}
+        set q [valkey_deferring_client -1]
+        $q incr id:t
+        $q flush
+        wait_for_condition 100 10 {[status $A mm_owner_pending] == 2} else {fail "the second write does not wait for the owner"}
         catch {$w read} e2
+        catch {$q read} e
         $w close
+        $q close
         assert_match {MMOWNERTIMEOUT*} $e2
         assert_match {MMOWNERDOWN*closed*} $e
-        $s read
-        $s close
+        assert_equal 0 [status $A mm_owner_pending]
+        resume_process $pid
+        wait_for_condition 50 100 {[$O get id:t2] == 1 && [$O get id:t] == 1} else {
+            fail "the writes that went to the owner before the timeout did not run on the owner"
+        }
+        $O config set multi-master-flow-control yes
         $A config set multi-master-owner-timeout 5000
-        wait_for_condition 50 100 {[$O get id:t] == 1} else {fail "the write of the timed out command did not run on the owner"}
         assert_equal 2 [$A incr id:t]
         assert_equal 0 [status $A mm_owner_pending]
     }
