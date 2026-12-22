@@ -2739,6 +2739,7 @@ struct valkeyServer {
     char *mm_key_owner;                                          /* multi-master-key-owner: "self" or "<host>:<port>". */
     int mm_owner_timeout;                                        /* multi-master-owner-timeout in milliseconds. */
     int mm_list_tracking;                                        /* The list writes of keys have IDs (mm_list.c): multi-master, or a replica of it. */
+    int mm_unit_work;                                            /* A multi-master step waits for the end of the execution unit (mmEpochSettle(), mmListUnitEnd()). */
     int mm_content_tracking;                                     /* The content of hashes, sets, sorted sets and streams is in the MM digest (mm_content.c). */
     uint64_t *mvcc_db_flush_clock;                               /* For each DB: clock of the last FLUSHDB/FLUSHALL. A key is never older than this clock. Not in cluster mode. */
     dict *mvcc_key_elems;                                        /* Element clocks of hashes, sets and sorted sets, and the reset clock of lists and streams. */

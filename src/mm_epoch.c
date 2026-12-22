@@ -137,6 +137,7 @@ static struct {
     unsigned long long slices;
     unsigned long long restarts;
     unsigned long long close_keys;
+    unsigned long long cron_settled;
     int sliced;
 } mme;
 
@@ -632,6 +633,7 @@ static void mmeRoute(sds mk, uint64_t h, long long when) {
         pe->cause = cause;
         pe->stamped = 0;
         dictAdd(mme.pending, sdsdup(mk), pe);
+        server.mm_unit_work = 1;
     }
     if (!pe->stamped && cause > pe->cause) pe->cause = cause;
     pe->delta ^= h;
@@ -731,9 +733,14 @@ static void mmeSettleKey(sds mk, mmePending *pe) {
 }
 
 /* The end of an execution unit (a command, an AOF command, an event loop iteration): settle each pending key. Not while
- * a content frame is open: the content of its keys is not final. */
+ * a content frame is open: the content of its keys is not final. A pending key sets server.mm_unit_work, so the end of
+ * each command calls this (afterCommand()), also of a peer frame that propagates nothing: before, the keys of all frames
+ * of a link input waited for the next serverCron() and settled in one step (20000 keys, 40-150 ms). */
 void mmEpochSettle(void) {
-    if (mmContentInFrame()) return;
+    if (mmContentInFrame()) {
+        if (mme.pending && dictSize(mme.pending)) server.mm_unit_work = 1;
+        return;
+    }
     if (mme.pending && dictSize(mme.pending)) {
         if (mmeRouting()) {
             dictIterator *di = dictGetIterator(mme.pending);
@@ -1399,7 +1406,8 @@ static void mmeReset(void) {
 /* Each serverCron(): compute the terms again if they are not valid, track new epochs, and close the oldest tracked
  * epochs when this node has all frames of their cut (replicationMMEpochCanClose()). During a load or a merge no epoch is
  * valid (mmeRouting()). An epoch that stays open MME_OPEN_MAX seconds goes. No epoch closes while frames of an input
- * batch wait for the next slices (mmOpsFlushPendingUntil()): the cover has them, the data not yet. */
+ * batch wait for the next slices (mmOpsFlushPendingUntil()): the cover has them, the data not yet. The keys that settle
+ * here (mm_epoch_cron_settled_keys) are of changes out of a command: the end of each command settles its keys. */
 void mmEpochCron(void) {
     if (!mmeActive()) {
         if (mme.ready || mme.nep || mme.nres || mme.view || mme.slicing) mmeReset();
@@ -1412,6 +1420,7 @@ void mmEpochCron(void) {
     if (mme.flush_wait) mmEpochInvalidate();
     if (mmEpochNeedsRebuild()) mmeSliceStart();
     if (!mmeRouting()) mmeInvalidateEpochs();
+    if (mme.pending && !mmContentInFrame()) mme.cron_settled += dictSize(mme.pending);
     mmEpochSettle();
     uint64_t now = mmeNow();
     mmeObserve(now);
@@ -1525,8 +1534,8 @@ char *mmEpochInfo(char *info) {
                         "mm_epoch_skipped:%llu\r\nmm_epoch_tracked:%d\r\nmm_epoch_keys:%lu\r\nmm_epoch_windows:%d\r\n"
                         "mm_epoch_walks:%llu\r\nmm_epoch_rebuilds:%llu\r\nmm_epoch_rebuilding:%d\r\n"
                         "mm_epoch_rebuild_slices:%llu\r\nmm_epoch_rebuild_restarts:%llu\r\nmm_epoch_flushes:%llu\r\n"
-                        "mm_epoch_close_keys:%llu\r\nmm_convergence_busy:%d\r\n",
+                        "mm_epoch_close_keys:%llu\r\nmm_epoch_cron_settled_keys:%llu\r\nmm_convergence_busy:%d\r\n",
                         last, (unsigned long long)digest, mme.closed, mme.invalid, mme.skipped, mme.nep, keys,
                         mme.win ? (int)raxSize(mme.win) : 0, mme.walks, mme.rebuilds, mme.slicing, mme.slices,
-                        mme.restarts, mme.flushes, mme.close_keys, replicationMMConvergenceBusy());
+                        mme.restarts, mme.flushes, mme.close_keys, mme.cron_settled, replicationMMConvergenceBusy());
 }

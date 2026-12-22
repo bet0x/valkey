@@ -449,6 +449,9 @@ Other fields (among others):
   `latency-monitor-threshold`), `mm_convergence_busy`,
   `mm_epoch_close_keys` (keys of the open epochs with an old key clock that the close of an epoch looked up: a new
   key or a key with a newer key clock has no part in the cut, and the close does not visit it),
+  `mm_epoch_cron_settled_keys` (keys whose epoch changes waited for `serverCron` and settled there: the end of each
+  command, also of a peer frame, settles its own keys, so it stays near 0; before, the keys of all peer frames of a
+  link input settled in one step of `mm-epoch-cron`, about 20000 keys and 40-150 ms under a heavy write load),
   `mm_epoch_compared` and `mm_epoch_mismatches` (epoch digests of peers compared with the digest of this node, and
   the compared digests that were different)
 - `rreplay_progress_dropped`, `rreplay_range_dropped`: copies of frames that this node dropped, by the progress of the

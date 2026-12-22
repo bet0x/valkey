@@ -4308,6 +4308,7 @@ static inline int hasPostExecutionUnitPendingWork(void) {
  * after the entire chain finished. */
 void postExecutionUnitOperations(void) {
     if (server.execution_nesting) return;
+    server.mm_unit_work = 0;
     if (server.mm_list_tracking) mmListUnitEnd();
 
     /* Combined pending-work gate: in the overwhelming majority of calls
@@ -4790,7 +4791,7 @@ void afterCommand(client *c) {
      * is enabled. */
     if (server.execution_nesting == 0 &&
         unlikely(hasPostExecutionUnitPendingWork() || trackingHasPendingKeyInvalidations() ||
-                 listLength(server.pending_push_messages))) {
+                 listLength(server.pending_push_messages) || server.mm_unit_work)) {
         /* Should be done before trackingHandlePendingKeyInvalidations so that we
          * reply to client before invalidating cache (makes more sense) */
         postExecutionUnitOperations();

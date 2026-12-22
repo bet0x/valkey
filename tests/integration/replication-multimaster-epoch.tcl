@@ -848,5 +848,30 @@ start_server [list overrides $mm_epoch_new] {
             assert_equal OK [$r debug mm-digest-check]
         }
     }
+
+    # A peer frame that propagates nothing ends its execution unit with its own pending epoch changes too. Before, its
+    # keys waited for the next serverCron() and settled there in one step (about 20000 keys in a heavy write load).
+    test {MM epoch: the epoch changes of the frames of a peer settle at the end of each frame, not in serverCron} {
+        set cronA [status $nodeA mm_epoch_cron_settled_keys]
+        set cronB [status $nodeB mm_epoch_cron_settled_keys]
+        for {set i 0} {$i < 100} {incr i} {
+            set kv {}
+            for {set j 0} {$j < 50} {incr j} { lappend kv ep:unit:$i:$j $j }
+            $nodeA mset {*}$kv
+            $nodeA hset ep:unit:h:$i f $i
+            $nodeA rpush ep:unit:l:[expr {$i % 10}] $i
+        }
+        wait_for_condition 100 100 {
+            [$nodeA debug digest] eq [$nodeB debug digest]
+        } else {
+            fail "B did not get the writes of A"
+        }
+        assert_lessthan [expr {[status $nodeB mm_epoch_cron_settled_keys] - $cronB}] 10
+        assert_lessthan [expr {[status $nodeA mm_epoch_cron_settled_keys] - $cronA}] 10
+        foreach r [list $nodeA $nodeB] {
+            assert_equal 0 [status $r mm_epoch_mismatches]
+            assert_equal OK [$r debug mm-digest-check]
+        }
+    }
 }
 }

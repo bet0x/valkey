@@ -1090,6 +1090,7 @@ static mmListState *mmlStateGet(int dbid, robj *keyobj, int create, sds *mkp) {
 static void mmlPendingAdd(sds mk) {
     if (mml.pending == NULL) mml.pending = dictCreate(&mmlSdsSetType);
     if (dictFind(mml.pending, mk) == NULL) dictAdd(mml.pending, sdsdup(mk), NULL);
+    server.mm_unit_work = 1;
 }
 
 static void mmlResolve(sds mk, mmListState *st, mmlClock base) {
