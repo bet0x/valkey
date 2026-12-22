@@ -6,6 +6,18 @@ proc mm_topo_upstream_field {r host port field} {
     return {}
 }
 
+# 1 if the node has no repair to do: its primary link is up, the link state is stable, no sync is queued or asked, and
+# no origin has a gap in its progress (an open hole of lost frames queues a sync later).
+proc mm_topo_settled {r} {
+    set info [$r info multimaster]
+    if {[status $r master_link_status] ne {up}} {return 0}
+    if {![regexp {mm_lsdb_stable:1\r} $info]} {return 0}
+    if {![regexp {mm_repair_queue:0\r} $info]} {return 0}
+    if {[regexp {(?n)^mm_origin_[0-9]+:.*,gap=1,} $info]} {return 0}
+    if {[regexp {(?n)^master_[0-9]+:.*repair_pending=1} $info]} {return 0}
+    return 1
+}
+
 start_server {tags {"repl external:skip"}} {
 start_server {overrides {save {}}} {
 start_server {overrides {save {}}} {
@@ -385,6 +397,14 @@ start_server {overrides {save {}}} {
             }
 
             wait_for_digest_match [lrange $nodes 0 [expr {$mesh_size - 1}]]
+            # The nodes keep the progress of the origins of the tests before; the FLUSHALL of a node without links
+            # leaves a hole of its frames on the others, which repair it with a full sync with merge. Measure after it.
+            set mesh [lrange $nodes 0 [expr {$mesh_size - 1}]]
+            wait_for_condition 100 100 {
+                [lsearch -exact [lmap n $mesh {mm_topo_settled $n}] 0] < 0
+            } else {
+                fail "the mesh did not settle: [lmap n $mesh {$n info multimaster}]"
+            }
             after 1000
             set before {}
             for {set i 0} {$i < $mesh_size} {incr i} {

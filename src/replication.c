@@ -32922,11 +32922,15 @@ static int mmPrimaryRestartKeep(void) {
 }
 
 /* The link to the primary is up (a PSYNC or a full sync): its restart notice is used, and the token of the restart
- * save of this process is sent (REPLCONF mm-restart-token) only in this first sync. */
+ * save of this process is sent (REPLCONF mm-restart-token) only in this first sync. The link state of the upstream
+ * entries (active_link, repl_state of the primary entry) is set again here: the full sync can end outside
+ * replicationCron() (a bio-thread RDB loads in serverCron(), a diskless load in the read handler), and INFO, ROLE and
+ * the health summary must not show the primary link as down until the next replicationCron(). */
 void replicationMMPrimaryLinkUp(void) {
     mm_primary_loading_reply = 0;
     mm_restart_token[0] = '\0';
     if (!server.active_replica || !server.multi_master) return;
+    recomputeUpstreamRuntimeActiveState();
     valkeyUpstreamRuntime *rt = findCurrentPrimaryUpstreamRuntime();
     if (rt == NULL || rt->mm_restart_until == 0) return;
     if (rt->mm_restart_waited) serverLog(LL_NOTICE, "The primary %s:%d is back after its restart.", rt->host, rt->port);
