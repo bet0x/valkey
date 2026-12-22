@@ -528,6 +528,16 @@ Other fields (among others):
   `SETBIT` writes: the node undoes and runs them again on the value, without a command call for each entry (about
   0.04 us for each newer entry, before about 1.6 us). The value, the log and the AOF and replica records are the same
   as with the command calls (`DEBUG MM-OPS-REWIND-DIRECT 0` turns the direct path off, for tests)
+- `mm_ops_rewind_records`, `mm_ops_rewind_replays`, `mm_ops_rewind_replay_errors`: with the AOF on, a direct rewind
+  writes one record of a fixed size to the AOF (`MVCCSTATE OPSREWIND`: the late write, the number of newer entries and
+  a check of the result), not the new undo record of each newer entry (about 140 bytes for each entry before, 14 MB at
+  100000 entries). The AOF load has the same log and value, so it does the same rewind (a replay) and gets the same
+  value and log. A replay error is a log in the AOF that is not the log of the node: the load drops the log of that key
+  and logs a warning. The record goes only to the AOF: the replicas and the peers get the frame and do the rewind. A
+  node writes the records of each entry as before while a slot export of the key or a background iteration runs, and
+  while the AOF does not have all of the data (after a merge with changes, until the next AOF rewrite). A version
+  before this record stops the AOF load at it: before a downgrade, run `BGREWRITEAOF` and wait for its end (the new
+  base has the full logs). `DEBUG MM-OPS-DIGEST <key>` gives a hash of the log of a key, for tests
 - `mm_ops_emits_skipped`: rewinds that did not build the record of their key and its log, because nothing receives it
   (the AOF is off, and no slot export or background iteration runs). The replicas and the peers get the frames, not
   this record
