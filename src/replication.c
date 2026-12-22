@@ -818,6 +818,37 @@ static void upstreamRuntimeOwnFramesLost(valkeyUpstreamRuntime *runtime) {
 }
 
 static void upstreamRuntimeRelayHoldUpdate(valkeyUpstreamRuntime *runtime);
+static void upstreamRuntimeRelayHoldEnd(valkeyUpstreamRuntime *runtime);
+static int upstreamRuntimeLinkIsUp(valkeyUpstreamRuntime *runtime);
+static int mmFrameIsOtherOrigin(const sds frame);
+
+/* The queue of the forward link of runtime, which is down, lost a frame (the queue cap dropped a frame that it did not
+ * send, or the link stopped with dropped frames without ACK): its peer needs a repair from this node
+ * (replay_fullsync_required, the request goes on the next link), and the repair brings each frame of the queue. The
+ * queue stops at once (spec 007 D10 rule 25): its frames go now (they are never sent, and they used memory up to
+ * rreplay-pending-max-entries until the link came back), its relay hold ends, and it takes no new frames until the
+ * request. relay_lost notes frames of other origins in it: if the upstream goes before its repair, the other upstreams
+ * get a merge push (mmRelayPendingOfRemovedUpstream()). */
+static void upstreamRuntimeQueueStop(valkeyUpstreamRuntime *runtime) {
+    unsigned long frames = 0;
+    if (runtime->replay_pending_frames) {
+        listIter li;
+        listNode *ln;
+        listRewind(runtime->replay_pending_frames, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            rreplayPendingFrame *entry = listNodeValue(ln);
+            if (!runtime->relay_lost && entry && entry->frame && mmFrameIsOtherOrigin(entry->frame)) runtime->relay_lost = 1;
+        }
+        frames = listLength(runtime->replay_pending_frames);
+        upstreamRuntimeOwnQueueLost(runtime);
+        upstreamRuntimeAppliedReset(runtime);
+        listEmpty(runtime->replay_pending_frames);
+        upstreamRuntimeOwnFramesLost(runtime);
+    }
+    upstreamRuntimeRelayHoldEnd(runtime);
+    serverLog(LL_WARNING, "The queue of upstream %s:%d (link down) lost frames: its other %lu frames go too, and the upstream merges from this node when its link is up.",
+              runtime->host ? runtime->host : "?", runtime->port, frames);
+}
 
 /* Queue frame for an ACK on the forward link of runtime. The entry gets *take (the same bytes as frame) and sets it to
  * NULL if take is not NULL and *take is set, else a copy of frame: the first queue of an own frame takes the encoded
@@ -863,6 +894,7 @@ static rreplayPendingFrame *upstreamRuntimeQueueReplayFrame(valkeyUpstreamRuntim
                 listDelNode(runtime->replay_pending_frames, first);
                 continue;
             }
+            if (head != NULL && head->frame && mmFrameIsOtherOrigin(head->frame)) runtime->relay_lost = 1;
             upstreamRuntimeHeadLeaves(runtime, first, 1);
             listDelNode(runtime->replay_pending_frames, first);
             runtime->replay_pending_dropped++;
@@ -877,6 +909,7 @@ static rreplayPendingFrame *upstreamRuntimeQueueReplayFrame(valkeyUpstreamRuntim
                       "Dropped %lu pending replay frames for upstream %s:%d due to rreplay-pending-max-entries=%lld. "
                       "Peer full sync request is now required.",
                       dropped, runtime->host ? runtime->host : "?", runtime->port, server.rreplay_pending_max_entries);
+            if (!upstreamRuntimeLinkIsUp(runtime)) upstreamRuntimeQueueStop(runtime);
             return NULL;
         }
     }
@@ -1133,6 +1166,7 @@ static void upstreamRuntimeUpdateReplicatesFromUs(void) {
         if (runtime->repair_unsent) upstreamRuntimeRequestPeerFullResync(runtime);
         if (seen && runtime->repair_pending && server.unixtime > runtime->repair_requested_at) {
             runtime->repair_pending = 0;
+            runtime->relay_lost = 0;
             runtime->restart_merge = 0;
             serverLog(LL_NOTICE, "Upstream %s:%d is an online replica of this node: %s.", runtime->host, runtime->port,
                       runtime->first_contact ? "it has the writes of this node from before the link" : "the lost frames are repaired");
@@ -1773,6 +1807,7 @@ static valkeyUpstreamRuntime *ensureUpstreamRuntimeEntry(const char *host, int p
     runtime->replay_pending_dropped = 0;
     runtime->replay_fullsync_requests = 0;
     runtime->replay_fullsync_required = 0;
+    runtime->relay_lost = 0;
     runtime->replay_dropped_inflight = 0;
     runtime->replay_dropped_unapplied = 0;
     runtime->replay_applied = 0;
@@ -1825,6 +1860,8 @@ static valkeyUpstreamRuntime *ensureUpstreamRuntimeEntry(const char *host, int p
 }
 
 static void mmRelayPendingOfRemovedUpstream(valkeyUpstreamRuntime *runtime);
+static int mmMergePushIsReplica(valkeyUpstreamRuntime *runtime);
+static void mmMergePushAsk(valkeyUpstreamRuntime *runtime);
 
 static void removeUpstreamRuntimeEntry(const char *host, int port) {
     listNode *ln = findUpstreamRuntimeNode(host, port);
@@ -2158,6 +2195,7 @@ static void mmUpstreamFirstContactMerged(valkeyUpstreamRuntime *runtime, const c
     runtime->first_contact = 0;
     runtime->repair_session = 0;
     runtime->merge_push = 0;
+    runtime->relay_lost = 0;
 }
 
 static void mmDivergenceRepairRequest(valkeyUpstreamRuntime *runtime);
@@ -3053,6 +3091,7 @@ void replicationApplyRdbUpstreamRuntimeState(const rdbSaveInfo *rsi) {
         listEmpty(runtime->replay_pending_frames);
         upstreamRuntimeOwnFramesLost(runtime);
         runtime->replay_fullsync_required = 0;
+        runtime->relay_lost = 0;
         runtime->replay_dropped_inflight = 0;
         upstreamRuntimeAppliedReset(runtime);
     }
@@ -19527,9 +19566,10 @@ int replicationMMRelayHoldsInput(client *c) {
     return 0;
 }
 
-/* Check the relay hold of each queue (upstreamRuntimeRelayHoldUpdate()), move the frames of removed upstreams that wait
- * for room (upstreamRuntimeRelayWaitMove()), and let the links that waited go on at the end of a hold. Called before each
- * sleep of the event loop (replicationMMFlowCron()). */
+/* Stop the queue of each link that is down and lost frames (upstreamRuntimeQueueStop()), check the relay hold of each
+ * queue (upstreamRuntimeRelayHoldUpdate()), move the frames of removed upstreams that wait for room
+ * (upstreamRuntimeRelayWaitMove()), and let the links that waited go on at the end of a hold. Called before each sleep
+ * of the event loop (replicationMMFlowCron()). */
 static void mmRelayHoldCron(void) {
     if (server.upstream_runtime) {
         listIter li;
@@ -19537,6 +19577,9 @@ static void mmRelayHoldCron(void) {
         listRewind(server.upstream_runtime, &li);
         while ((ln = listNext(&li)) != NULL) {
             valkeyUpstreamRuntime *runtime = listNodeValue(ln);
+            if (runtime->replay_fullsync_required && runtime->replay_pending_frames && listLength(runtime->replay_pending_frames) &&
+                server.active_replica && server.multi_master && !upstreamRuntimeLinkIsUp(runtime))
+                upstreamRuntimeQueueStop(runtime);
             upstreamRuntimeRelayWaitMove(runtime);
             upstreamRuntimeRelayHoldUpdate(runtime);
         }
@@ -20634,6 +20677,7 @@ static void upstreamRuntimeRelayWaitAdd(valkeyUpstreamRuntime *runtime, const sd
                   server.rreplay_pending_max_entries);
         runtime->replay_pending_dropped += listLength(runtime->relay_wait) + 1;
         runtime->replay_fullsync_required = 1;
+        runtime->relay_lost = 1;
         upstreamRuntimeEndCoverRuns(runtime);
         listRelease(runtime->relay_wait);
         runtime->relay_wait = NULL;
@@ -20649,6 +20693,7 @@ static void upstreamRuntimeRelayWaitAdd(valkeyUpstreamRuntime *runtime, const sd
 static void upstreamRuntimeRelayWaitMove(valkeyUpstreamRuntime *runtime) {
     if (runtime->relay_wait == NULL) return;
     if (runtime->replay_fullsync_required || !server.active_replica || !server.multi_master) {
+        if (runtime->replay_fullsync_required && listLength(runtime->relay_wait)) runtime->relay_lost = 1;
         listRelease(runtime->relay_wait);
         runtime->relay_wait = NULL;
         return;
@@ -20666,6 +20711,7 @@ static void upstreamRuntimeRelayWaitMove(valkeyUpstreamRuntime *runtime) {
         if (runtime->replay_fullsync_required) break;
     }
     if (runtime->relay_wait && (runtime->replay_fullsync_required || listLength(runtime->relay_wait) == 0)) {
+        if (runtime->replay_fullsync_required && listLength(runtime->relay_wait)) runtime->relay_lost = 1;
         listRelease(runtime->relay_wait);
         runtime->relay_wait = NULL;
     }
@@ -20696,11 +20742,20 @@ static const char *mmFrameOriginOf(const sds frame) {
     return p + 14;
 }
 
+/* Return 1 if the encoded RREPLAY frame has the origin of another node (mmFrameOriginOf()). */
+static int mmFrameIsOtherOrigin(const sds frame) {
+    const char *p = mmFrameOriginOf(frame);
+    return p != NULL && strncasecmp(p, server.mm_origin_id, CONFIG_RUN_ID_SIZE) != 0;
+}
+
 /* An upstream was removed: send the frames of other origins in its queue (and in its wait list) to all other upstreams.
  * On the link-state tree this node was maybe the only path of these frames to other nodes. A copy is dropped by the
  * receiver. The frames go through the wait list of each upstream (upstreamRuntimeRelayWaitAdd()): they are up to
  * rreplay-pending-max-entries frames at one time, which the flow control cannot hold, and a queue that passes its limit
- * drops frames and needs a full sync of its peer. An upstream that waits for a full sync from this node does not get them. */
+ * drops frames and needs a full sync of its peer. An upstream that waits for a full sync from this node does not get them.
+ * If the queue lost frames of other origins before the repair of its upstream (relay_lost), these frames are not known
+ * any more: each other upstream that is not a replica of this node (a replica gets them in the stream) gets a merge
+ * push (mmMergePushAsk(): a merge session with its data covers, so the RDB has only the keys whose writes it can lack). */
 static void mmRelayPendingOfRemovedUpstream(valkeyUpstreamRuntime *runtime) {
     if (!server.active_replica || !server.multi_master || mmClusterProto() || server.upstream_runtime == NULL) return;
     unsigned long relayed = 0;
@@ -20729,6 +20784,17 @@ static void mmRelayPendingOfRemovedUpstream(valkeyUpstreamRuntime *runtime) {
     while ((un = listNext(&ui)) != NULL) upstreamRuntimeRelayWaitMove(listNodeValue(un));
     if (relayed) serverLog(LL_NOTICE, "Upstream %s:%d removed: %lu queued frames of other origins go to the other upstreams (%llu wait for room in their queues).",
                            runtime->host ? runtime->host : "?", runtime->port, relayed, replicationMMRelayWaiting());
+    if (!runtime->relay_lost || (!runtime->replay_fullsync_required && !runtime->repair_pending)) return;
+    unsigned long pushes = 0;
+    listRewind(server.upstream_runtime, &ui);
+    while ((un = listNext(&ui)) != NULL) {
+        valkeyUpstreamRuntime *rt = listNodeValue(un);
+        if (rt == runtime || rt->host == NULL || rt->replay_fullsync_required || mmMergePushIsReplica(rt)) continue;
+        mmMergePushAsk(rt);
+        pushes++;
+    }
+    serverLog(LL_WARNING, "Upstream %s:%d removed before its repair: its queue lost frames of other origins, so %lu other upstreams merge from this node.",
+              runtime->host ? runtime->host : "?", runtime->port, pushes);
 }
 
 static struct {
@@ -25513,6 +25579,7 @@ static void mmPeerClusterTakeQueue(mmPeerCluster *pc, valkeyUpstreamRuntime *run
     }
     if (runtime->replay_fullsync_required) {
         runtime->replay_fullsync_required = 0;
+        runtime->relay_lost = 0;
         mmClusterNoteLost(pc, 0);
     }
     serverLog(LL_NOTICE, "Link %s:%d is down, and the node owns no slot of this node now: its %lu queued frames go to the new owners of their slots.",

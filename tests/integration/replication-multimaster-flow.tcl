@@ -1001,6 +1001,101 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 }
 }
 
+# A forward link that stays down longer than the relay hold (MM_FLOW_RECONNECT_MS, here Y is stopped): the hold ends,
+# and the queue drops frames that it did not send. Its peer then needs a merge from this node, which brings each frame
+# of the queue. Before, the queue kept rreplay-pending-max-entries frames that it never sent until the link came back.
+# Now it stops at once: its frames go, its hold ends, it takes no new frames, and the peer gets all writes by the merge
+# when its link is up.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    set S [srv -2 client]
+    set X [srv -1 client]
+    set Y [srv 0 client]
+    set yport [srv 0 port]
+    foreach n [list $S $X $Y] { $n select 9 }
+    $X replicaof add [srv 0 host] $yport
+    wait_for_condition 300 100 {[mmf_info $X active_upstream_runtime_links] == 1} else {fail "the link of X did not connect"}
+    $S replicaof add [srv -1 host] [srv -1 port]
+    wait_for_condition 300 100 {[mmf_info $S active_upstream_runtime_links] == 1} else {fail "the link of S did not connect"}
+    $S set l:ready 1
+    wait_for_condition 100 100 {[$Y get l:ready] eq {1}} else {fail "X does not relay the writes of S to Y"}
+
+    test {MM flow: the queue of a forward link that is down longer than the relay hold stops at its first drop, and the peer gets all writes by a merge} {
+        $X config set rreplay-pending-max-entries 40
+        catch {$Y shutdown nosave}
+        wait_for_condition 100 50 {[mmf_info $X active_upstream_runtime_links] == 0} else {fail "the links of X to Y did not stop"}
+        set ws [mmf_writes -2 60 {set l:r:@ v}]
+        wait_for_condition 100 20 {[mmf_info $X mm_flow_relay_holding] == 1} else {fail "the queue of X to Y does not hold"}
+        wait_for_condition 100 100 {[mmf_upstream_field $X $yport replay_pending_dropped] > 0} else {
+            fail "the queue of X to Y did not drop frames after the hold: [mmf_upstream_field $X $yport replay_pending_frames]"
+        }
+        assert_equal 1 [mmf_upstream_field $X $yport replay_fullsync_required]
+        assert_equal 0 [mmf_upstream_field $X $yport replay_pending_frames]
+        assert_equal 0 [mmf_info $X mm_flow_relay_holding]
+        assert_equal OK [mmf_read_all $ws 60]
+        assert_equal 0 [mmf_upstream_field $X $yport replay_pending_frames]
+        restart_server 0 true false
+        set Y [srv 0 client]
+        $Y select 9
+        wait_for_condition 200 100 {[$Y get l:r:59] eq {v} && [$Y get l:r:0] eq {v}} else {
+            fail "Y did not get the writes of S by a merge: [$X info multimaster]"
+        }
+        for {set i 0} {$i < 60} {incr i} { assert_equal v [$Y get l:r:$i] }
+        assert_equal 0 [mmf_upstream_field $X $yport replay_fullsync_required]
+        assert_morethan [mmf_upstream_field $X $yport replay_fullsync_requests] 0
+        $X config set rreplay-pending-max-entries 50000
+    }
+}
+}
+}
+
+# An upstream whose queue lost frames of other origins goes (REPLICAOF REMOVE) before its repair: this node was maybe
+# the only path of these frames to its other upstreams. Here the frames of an origin come to X on a link with the
+# origin ID of Z (the frames do not go back to Z), so only the queue of X to Y (Y is stopped) gets them. It drops them
+# after the relay hold, and X removes Y. Before, Z got only the frames that the queue still had; now Z merges from X.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    set X [srv -2 client]
+    set Y [srv -1 client]
+    set Z [srv 0 client]
+    set yport [srv -1 port]
+    set zport [srv 0 port]
+    foreach n [list $X $Y $Z] { $n select 9 }
+    $X replicaof add [srv -1 host] $yport
+    $X replicaof add [srv 0 host] $zport
+    wait_for_condition 300 100 {[mmf_info $X active_upstream_runtime_links] == 2} else {fail "the links of X did not connect"}
+    $X set m:ready 1
+    wait_for_condition 100 100 {[$Y get m:ready] eq {1} && [$Z get m:ready] eq {1}} else {fail "no replication"}
+
+    test {MM flow: an upstream that goes before its repair with lost frames of other origins makes the other upstreams merge from this node} {
+        $X config set rreplay-pending-max-entries 40
+        catch {$Y shutdown nosave}
+        wait_for_condition 100 50 {[mmf_info $X active_upstream_runtime_links] == 1} else {fail "the links of X to Y did not stop"}
+        set link [mmf_peer_link -2 [mmf_info $Z mm_origin_id]]
+        set ts [clock microseconds]
+        for {set i 1} {$i <= 60} {incr i} { $link RREPLAY 7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e 9 $i [expr {$ts + $i}] SET m:r:$i v }
+        for {set i 1} {$i <= 60} {incr i} {
+            set r [$link read]
+            while {[string match "MMHOLD *" $r]} { set r [$link read] }
+            assert_equal $i $r
+        }
+        $link close
+        assert_morethan [mmf_upstream_field $X $yport replay_pending_dropped] 0
+        assert_equal {} [$Z get m:r:1]
+        $X replicaof remove [srv -1 host] $yport
+        wait_for_condition 200 100 {[$Z get m:r:1] eq {v} && [$Z get m:r:60] eq {v}} else {
+            fail "Z did not get the frames that the queue of Y lost: [$X info multimaster]"
+        }
+        for {set i 1} {$i <= 60} {incr i} { assert_equal v [$Z get m:r:$i] }
+        restart_server -1 true false
+        $X config set rreplay-pending-max-entries 50000
+    }
+}
+}
+}
+
 # The apply lag of a link (multi-master-flow-max-lag): a few frames that a peer applies slowly hold the writes, long
 # before their count is near the size mark. multi-master-apply-delay makes each frame slow to apply on B.
 start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {

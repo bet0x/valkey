@@ -2003,6 +2003,7 @@ typedef struct valkeyUpstreamRuntime {
     unsigned long long relay_done;               /* ACKs and applied frames of the queue at its last ACK. */
     long long relay_ack_ms;                      /* Monotonic ms of the last ACK or +MMAPPLIED of the queue, 0: none. */
     long long relay_progress_ms;                 /* Monotonic ms of the last time the queue was below half of rreplay-pending-max-entries. */
+    int relay_lost;                              /* 1 if the queue lost frames of other origins that it did not send, before the repair of its peer. */
     int mm_hold_unsupported;                     /* The peer does not support REPLCONF mm-hold. */
     uint64_t mm_ref_replica;                     /* Client ID of the replica of this node that is this upstream and takes reference frames, 0 if none known. */
     char mm_ref_via[CONFIG_RUN_ID_SIZE + 1];     /* +MMREFVIA: the origin ID of the primary whose stream brings the frames of this node to the peer, empty if none. */
