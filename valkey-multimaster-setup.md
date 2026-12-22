@@ -736,6 +736,15 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
    the AOF of another node (the origin ID of the mark is not the ID of `mm-node.local`), and after a `SHUTDOWN` while the
    AOF does not have the data of a merge with changes yet (before the AOF rewrite of that merge ends). An AOF rewrite
    makes a new base without the mark. An older Valkey version cannot load such an AOF.
+   AOF write latency with `appendfsync everysec` (the same on a plain Valkey node; multi-master adds no cost here):
+   after each background fsync, Valkey drops the page cache of the AOF file (`posix_fadvise(DONTNEED)`). When no write
+   came during the fsync, the last block of the file is then not in the cache, and the next AOF write reads this block
+   from the disk before it appends. The event loop stops for one disk read: `LATENCY HISTORY aof-write-alone` (and
+   `aof-write`, `mm-eventloop`). Measured on an ext4 file system on LVM on a consumer NVMe disk: 5-6 ms for a write of
+   300 bytes after an idle second; with a steady write load seldom (the last block is dirty again before the fsync
+   ends). When other processes load the same disk, one AOF write can stop the event loop for 50 ms to 1 s, also
+   without this read. Put the `dir` of the node on a disk with a low read latency that other processes do not load,
+   and monitor `aof-write-alone`.
 9. During a pause of the client writes (`CLIENT PAUSE WRITE`, a manual failover, a shutdown that waits for the
    replicas), a node does not change its data: the frames of its peers wait on their links and apply after the pause.
    A merge in cluster mode also waits. No write is lost, and the replication offset of the paused node does not change,
