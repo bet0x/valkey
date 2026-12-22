@@ -368,6 +368,109 @@ mm_start_cluster_chain {{1 0} {1 0} {1 0}} {{0 1} {1 2} {0 2}} {tags {"repl exte
     }
 }
 
+# Run the command on the node of the list that owns the slot of key (the other nodes reply -MOVED).
+proc mm_relay_on_owner {nodes args} {
+    set key [lindex $args 1]
+    foreach n $nodes {
+        if {![catch {R $n {*}$args} r]} { return $r }
+    }
+    error "no node of $nodes owns $key"
+}
+
+# Writes on the ends (pairs {node-list prefix}: the nodes of one end) reach each node of nodes, the deletes of the ends
+# too, the GC by progress then removes all tombstones, and the convergence check of each link of links
+# ({idx peer-idx ...}) is match. cb is a cluster client of a cluster of the chain.
+proc mm_relay_chain_check {cb ends nodes links} {
+    foreach {end prefix} $ends {
+        for {set k 0} {$k < 100} {incr k} { mm_relay_on_owner $end SET "$prefix:$k" "v$k" }
+    }
+    wait_for_condition 200 100 {
+        [mm_relay_chain_has $cb $ends $nodes 100]
+    } else {
+        fail "the writes of the ends did not reach each node: [R [lindex $nodes end] INFO replication multimaster]"
+    }
+    foreach {end prefix} $ends {
+        for {set k 0} {$k < 20} {incr k} { mm_relay_on_owner $end DEL "$prefix:$k" }
+    }
+    wait_for_condition 200 100 {
+        [mm_relay_chain_has $cb $ends $nodes 80] && [mm_relay_no_tombstones $nodes]
+    } else {
+        fail "the deletes did not reach each node, or the tombstones are still there: [R [lindex $nodes end] INFO replication multimaster]"
+    }
+    wait_for_condition 100 100 {
+        [mm_relay_links_digest $links match]
+    } else {
+        fail "the convergence check of a link of the chain is not match"
+    }
+}
+
+# Return 1 if the keys of each end (count keys from the last one down) are on the node that owns their slot.
+proc mm_relay_chain_has {cb ends nodes count} {
+    foreach {i prefix} $ends {
+        for {set k [expr {100 - $count}]} {$k < 100} {incr k} {
+            if {[$cb get "$prefix:$k"] ne "v$k"} { return 0 }
+            foreach n $nodes {
+                if {[catch {R $n GET "$prefix:$k"} v]} continue
+                if {$v ne "v$k"} { return 0 }
+            }
+        }
+        for {set k 0} {$k < 100 - $count} {incr k} {
+            if {[$cb exists "$prefix:$k"]} { return 0 }
+            foreach n $nodes {
+                if {![catch {R $n EXISTS "$prefix:$k"} e] && $e} { return 0 }
+            }
+        }
+    }
+    return 1
+}
+
+# A standalone node S (R3, 008 C13) in the middle of a chain: cluster A (R0 and R1) - S - cluster C (R2).
+mm_start_cluster_chain {{2 0} {1 0} {1 0 standalone}} {{0 2} {1 2}} {tags {"repl external:skip cluster"}} {
+    foreach i {0 1 2 3} {
+        R $i CONFIG SET multi-master-peers-map-interval 1
+    }
+    set cb [valkey_cluster 127.0.0.1:[srv 0 port]]
+
+    test "MM cluster relay: a standalone node in the middle of a chain relays between two clusters" {
+        mm_relay_chain_check $cb {{0 1} a 2 c} {0 1 2 3} {0 3 3 0 1 3 3 1 2 3 3 2}
+        assert_equal 0 [R 3 EXISTS a:0]
+        assert_equal "v99" [R 3 GET c:99]
+        assert_equal "v99" [R 2 GET a:99]
+        assert_morethan [s -3 mm_cluster_relayed_frames] 0
+        foreach i {0 1 2} { assert_equal 0 [s -$i mm_cluster_relayed_frames] }
+        assert_equal 2 [s -2 mm_cluster_relayed_origins]
+        foreach i {0 1} { assert_equal 1 [s -$i mm_cluster_relayed_origins] }
+        set a0 [mm_relay_origin_id 0]
+        assert_equal 0 [mm_relay_origin_field 2 $a0 direct]
+        assert_equal 1 [mm_relay_origin_field 2 $a0 relay_synced]
+    }
+
+    $cb close
+}
+
+# A standalone node S (R3) at an end of a chain: cluster A (R0) - cluster B (R1 and R2) - S.
+mm_start_cluster_chain {{1 0} {2 0} {1 0 standalone}} {{0 1} {1 2}} {tags {"repl external:skip cluster"}} {
+    foreach i {0 1 2 3} {
+        R $i CONFIG SET multi-master-peers-map-interval 1
+    }
+    set cb [valkey_cluster 127.0.0.1:[srv -1 port]]
+
+    test "MM cluster relay: a standalone node at an end of a chain gets the writes of the far cluster" {
+        mm_relay_chain_check $cb {0 a 3 s} {0 1 2 3} {0 1 1 0 0 2 2 0 1 3 3 1 2 3 3 2}
+        assert_equal "v99" [R 3 GET a:99]
+        assert_equal "v99" [R 0 GET s:99]
+        assert_morethan [mm_relay_sum {1 2} mm_cluster_relayed_frames] 0
+        foreach i {0 3} { assert_equal 0 [s -$i mm_cluster_relayed_frames] }
+        foreach i {0 3} { assert_equal 1 [s -$i mm_cluster_relayed_origins] }
+        set a [mm_relay_origin_id 0]
+        set sa [mm_relay_origin_id 3]
+        assert_equal 1 [mm_relay_origin_field 3 $a relay_synced]
+        assert_equal 1 [mm_relay_origin_field 0 $sa relay_synced]
+    }
+
+    $cb close
+}
+
 # Return the number of tombstones on node idx (key clocks of keys that are not in the data).
 proc mm_relay_tombstones {idx} {
     return [expr {[getInfoProperty [R $idx INFO multimaster] mvcc_key_clock_entries] - [R $idx DBSIZE]}]

@@ -396,16 +396,28 @@ proc mm_clusters_setup {layouts} {
 # Start clusters with multi-master only between the pairs of clusters in links (008 C14), for example a chain
 # {{0 1} {1 2}}: cluster 1 relays between cluster 0 and cluster 2. layouts is as in mm_start_clusters. The code runs
 # when the primaries of each linked cluster have links to the other clusters. options must not have overrides.
+# The last layout can be {1 0 standalone}: a standalone node (no cluster mode) that is a peer cluster of one node
+# (008 C13), on the last R index.
 proc mm_start_cluster_chain {layouts links options code} {
     set n 0
     foreach layout $layouts { incr n [expr {[lindex $layout 0] + [lindex $layout 1]}] }
     set overrides [list cluster-enabled yes cluster-ping-interval 100 cluster-node-timeout 3000 \
                        active-replica yes multi-master yes repl-diskless-sync-delay 0]
+    set standalone [concat [list overrides [list active-replica yes multi-master yes repl-diskless-sync-delay 0]] $options]
     set options [concat [list overrides $overrides] $options]
     set old_singledb $::singledb
     set ::singledb 1
-    start_multiple_servers $n $options [list test_fixture "multi-master clusters in a chain" [list mm_cluster_chain_setup $layouts $links] {} $code]
+    set fixture [list test_fixture "multi-master clusters in a chain" [list mm_cluster_chain_setup $layouts $links] {} $code]
+    if {[mm_layout_standalone [lindex $layouts end]]} {
+        start_server $standalone [list start_multiple_servers [expr {$n - 1}] $options $fixture]
+    } else {
+        start_multiple_servers $n $options $fixture
+    }
     set ::singledb $old_singledb
+}
+
+proc mm_layout_standalone {layout} {
+    return [expr {[lindex $layout 2] eq "standalone"}]
 }
 
 # The R index of the first node of each cluster of layouts.
@@ -421,7 +433,7 @@ proc mm_cluster_firsts {layouts} {
 
 proc mm_cluster_chain_setup {layouts links} {
     foreach layout $layouts first [mm_cluster_firsts $layouts] {
-        mm_cluster_setup_one $first [lindex $layout 0] [lindex $layout 1]
+        if {![mm_layout_standalone $layout]} { mm_cluster_setup_one $first [lindex $layout 0] [lindex $layout 1] }
     }
     mm_cluster_chain_connect $layouts $links
 }
