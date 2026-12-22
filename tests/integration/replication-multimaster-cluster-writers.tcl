@@ -44,6 +44,14 @@ proc mm_wr_origin_ids {idx} {
     return $ids
 }
 
+# The port of the owner of slot in the CLUSTER SLOTS reply of node idx (R index), or {} if no node owns it.
+proc mm_wr_slot_owner {idx slot} {
+    foreach r [R $idx CLUSTER SLOTS] {
+        if {$slot >= [lindex $r 0] && $slot <= [lindex $r 1]} { return [lindex $r 2 1] }
+    }
+    return ""
+}
+
 # A client of node idx (R index) in the writer mode (READWRITE).
 proc mm_wr_client {idx} {
     set c [valkey_client -$idx]
@@ -174,6 +182,33 @@ tags {"multimaster external:skip cluster"} {
             $plain close
             $w close
         }
+
+        test "MM writer replica: a write that reaches the old owner of a migrated slot goes to the new owner" {
+            R 3 READONLY
+            set w [mm_wr_client 2]
+            set slot 200
+            set k [mm_key_in_slot "mig" $slot]
+            set moved [getInfoProperty [R 2 INFO multimaster] mm_cluster_writer_moved]
+            R 0 CLIENT PAUSE 60000 WRITE
+            assert_equal OK [$w SET $k late]
+            assert_morethan [getInfoProperty [R 2 INFO multimaster] mm_cluster_writer_queued] 0
+            R 0 CLUSTER MIGRATESLOTS SLOTSRANGE $slot $slot NODE [R 1 CLUSTER MYID]
+            wait_for_condition 200 50 {
+                [mm_wr_slot_owner 2 $slot] eq [srv -1 port] && [mm_wr_slot_owner 0 $slot] eq [srv -1 port]
+            } else {
+                fail "the slot did not move: [R 0 CLUSTER GETSLOTMIGRATIONS]"
+            }
+            R 0 CLIENT UNPAUSE
+            wait_for_condition 200 50 {
+                [R 1 GET $k] eq "late" && [R 3 GET $k] eq "late" && [R 4 GET $k] eq "late"
+            } else {
+                fail "the write did not reach the new owner of its slot: [R 2 INFO multimaster]"
+            }
+            assert_morethan [getInfoProperty [R 2 INFO multimaster] mm_cluster_writer_moved] $moved
+            assert_error {*MOVED*} {$w SET $k again}
+            wait_for_condition 100 50 { [mm_wr_same_digest {1 3}] } else { fail "the shard of the new owner does not converge" }
+            $w close
+        }
     }
 
     # Cluster A: R0 primary, R1 and R2 replicas. Cluster B: R3 primary.
@@ -199,6 +234,26 @@ tags {"multimaster external:skip cluster"} {
             assert_equal {} [R 3 GET ld:1]
             assert_equal c [R 3 GET ld:2]
             $w close
+        }
+
+        test "MM writer replica: the primary does not hold its client writes for a writer replica that lags" {
+            wait_for_condition 100 50 { [mm_wr_ready 1] } else { fail "the writer replica is not ready" }
+            set holds [s 0 mm_flow_holds]
+            set pid [srv -1 pid]
+            pause_process $pid
+            set value [string repeat x 20000]
+            set start [clock milliseconds]
+            set n 0
+            while {[clock milliseconds] - $start < 2500} {
+                R 0 SET "fl:[expr {$n % 300}]" "$n$value"
+                incr n
+            }
+            set flow [s 0 mm_flow_holds]
+            set link [s 0 mm_flow_lag_link]
+            resume_process $pid
+            assert_equal $holds $flow
+            assert_no_match "*:[srv -1 port]*" $link
+            mm_wr_wait_digest {0 1 2 3} "writes while the writer replica was stopped"
         }
 
         test "MM writer replica: failover with writer replicas" {
