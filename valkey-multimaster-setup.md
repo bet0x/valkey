@@ -280,8 +280,9 @@ link of B to A is up for 5 seconds and A still has no forward link to B, B sends
 and merges it with the merge rules (LWW, the log of partial writes, tombstones). A keeps its primary and its upstream
 list, and its GC floor: only the keys of the RDB of B get the floor of B (a GC mark). If the merge changes the data of
 A, the replicas of A (its primary too, when the primary is also a replica of A) do a full sync with merge, so they get
-the writes of B as well. A confirms the merge with `+MMMERGED <token>` on the forward link of B (or as the reply to the
-next request, if the link was down), and `repair_pending` of B for A goes back to 0. A new link of B to A after that
+the writes of B as well. A confirms the merge with `+MMMERGED <token>` on the newest forward link of B (or as the
+reply to the next request, if the link was down), and `repair_pending` of B for A goes back to 0. An older link of B
+can be half-open after a crash of B or a partition, so A does not use it. A new link of B to A after that
 does not merge again. INFO multimaster of A counts the merges in `mm_first_contact_merges`; B counts its requests in
 `mm_first_contact_requests`. End state of a one-way link B -> A: A has the union of both data sets. B has A as
 upstream, so it gets the data of A with its full sync with merge (when A is its primary) and the writes of A from the
