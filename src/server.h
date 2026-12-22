@@ -5494,6 +5494,7 @@ void mixObjectValueDigest(serverDb *db, robj *keyobj, unsigned char *digest, rob
 void xorDigest(unsigned char *digest, const void *ptr, size_t len);
 sds catSubCommandFullname(const char *parent_name, const char *sub_name);
 void commandAddSubcommand(struct serverCommand *parent, struct serverCommand *subcommand);
+void debugSleepFull(long long usec);
 void debugDelay(int usec);
 void killThreads(void);
 void makeThreadKillable(void);

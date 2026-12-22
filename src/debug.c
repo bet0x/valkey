@@ -1069,11 +1069,7 @@ void debugCommand(client *c) {
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "sleep") && c->argc == 3) {
         double dtime = valkey_strtod_sds(objectGetVal(c->argv[2]), NULL);
         long long utime = dtime * 1000000;
-        struct timespec tv;
-
-        tv.tv_sec = utime / 1000000;
-        tv.tv_nsec = (utime % 1000000) * 1000;
-        nanosleep(&tv, NULL);
+        debugSleepFull(utime);
         addReply(c, shared.ok);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "set-active-expire") && c->argc == 3) {
         server.active_expire_enabled = atoi(objectGetVal(c->argv[2]));
@@ -2846,13 +2842,25 @@ void debugPauseProcess(void) {
     serverLog(LL_NOTICE, "Process has been continued.");
 }
 
+/* Sleep for the given number of microseconds. A signal (for example the
+ * SIGALRM of the software watchdog) can stop nanosleep before the end. Then
+ * sleep again for the remaining time, so the full time always goes by. */
+void debugSleepFull(long long usec) {
+    struct timespec req, rem;
+
+    if (usec <= 0) return;
+    req.tv_sec = usec / 1000000;
+    req.tv_nsec = (usec % 1000000) * 1000;
+    while (nanosleep(&req, &rem) == -1 && errno == EINTR) req = rem;
+}
+
 /* Positive input is sleep time in microseconds. Negative input is fractions
  * of microseconds, i.e. -10 means 100 nanoseconds. */
 void debugDelay(int usec) {
     /* Since even the shortest sleep results in context switch and system call,
      * the way we achieve short sleeps is by statistically sleeping less often. */
     if (usec < 0) usec = (rand() % -usec) == 0 ? 1 : 0;
-    if (usec) usleep(usec);
+    if (usec) debugSleepFull(usec);
 }
 
 #ifdef HAVE_BACKTRACE

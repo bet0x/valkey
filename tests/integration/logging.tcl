@@ -64,6 +64,21 @@ if {$backtrace_supported} {
     }
 }
 
+# The SIGALRM of the software watchdog must not end DEBUG SLEEP early:
+# the sleep continues for the remaining time after the signal.
+start_server {} {
+    test "DEBUG SLEEP sleeps the full time while the watchdog fires" {
+        r config set watchdog-period 200
+        set start [clock milliseconds]
+        r debug sleep 1.5
+        set elapsed [expr {[clock milliseconds] - $start}]
+        r config set watchdog-period 0
+        assert_morethan_equal $elapsed 1500
+        wait_for_log_messages 0 {"*WATCHDOG TIMER EXPIRED*"} 0 100 100
+        assert_equal "PONG" [r ping]
+    }
+}
+
 if {$backtrace_supported} {
     set check_cb check_log_backtrace_for_debug
 } else {
