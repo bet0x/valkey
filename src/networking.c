@@ -4796,6 +4796,7 @@ int canParseCommand(client *c) {
     /* Don't process the frames of a multi-master peer link or primary link while this node loads its data: a frame
      * could write a key that the load adds later. The input waits in the query buffer (replicationMMQueueHeldLinks()). */
     if (server.loading && replicationMMHoldsInput(c)) return 0;
+    if (server.mm_flow_relay_holding && replicationMMRelayHoldsInput(c)) return 0;
 
     /* CLIENT_CLOSE_AFTER_REPLY closes the connection once the reply is
      * written to the client. Make sure to not let the reply grow after

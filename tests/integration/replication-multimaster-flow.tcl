@@ -652,8 +652,9 @@ start_server {overrides {save {}}} {
 }
 
 # A leaf node (X replicates from Y, Y does not replicate from X): the replay queue of its primary Y can be full while X
-# holds its client writes, for example with frames of other origins that X relays to Y. A client write then waits for
-# the end of the hold. It does not get MMQUEUEFULL (the error is only for a link that does not catch up).
+# holds its client writes. A client write then waits for the end of the hold. It does not get MMQUEUEFULL (the error is
+# only for a link that does not catch up). Frames of other origins that X relays wait near the limit of the queue (they
+# cannot fill it while Y makes progress), so here a lower rreplay-pending-max-entries makes the queue full.
 start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
 start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
     set X [srv -1 client]
@@ -677,9 +678,10 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
             assert_equal OK [$link read]
         }
         set ts [clock microseconds]
-        for {set i 1} {$i <= 60} {incr i} { $link rreplay 7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b 9 $i [expr {$ts + $i}] SET q:r:$i v }
-        for {set i 1} {$i <= 60} {incr i} { assert_equal $i [$link read] }
+        for {set i 1} {$i <= 25} {incr i} { $link rreplay 7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b 9 $i [expr {$ts + $i}] SET q:r:$i v }
+        for {set i 1} {$i <= 25} {incr i} { assert_equal $i [$link read] }
         $link close
+        $X config set rreplay-pending-max-entries 20
         wait_for_condition 50 20 {[mmf_info $X mm_flow_holding] == 1 && [mmf_info $X mm_status] eq {queue_full}} else {
             fail "X does not hold with a full queue: [mmf_info $X mm_flow_holding] [mmf_info $X mm_status]"
         }
@@ -690,7 +692,7 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         $sleeper read
         $sleeper close
         $X config set rreplay-pending-max-entries 50000
-        wait_for_condition 100 50 {[$Y get q:c] == 1 && [$Y get q:r:60] eq {v}} else {fail "the writes did not reach Y"}
+        wait_for_condition 100 50 {[$Y get q:c] == 1 && [$Y get q:r:25] eq {v}} else {fail "the writes did not reach Y"}
     }
 
     test {MM flow: a peer replica that applies the stream slowly holds the writes of its primary by its apply lag} {
@@ -848,7 +850,9 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 # A leaf node X whose queue to its primary Y dropped frames that it did not send (rreplay-pending-max-entries, here
 # frames of another origin that X relays while its links to Y are down) needs a full sync of Y from X: X sends no more
 # frames on that queue and empties it when it asks Y to merge. Its client writes do not get MMQUEUEFULL: no ACK can
-# empty the queue, and the merge of Y brings the writes.
+# empty the queue, and the merge of Y brings the writes. The link of X to Y does not connect again (Y refuses AUTH), so
+# the relay hold of X stops the link of the frames only MM_FLOW_RECONNECT_MS, and the link gets the MMHOLD requests of
+# the guard of X in that time.
 start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
 start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
     set X [srv -1 client]
@@ -872,7 +876,11 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         }
         set ts [clock microseconds]
         for {set i 1} {$i <= 20} {incr i} { $link rreplay 7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c 9 $i [expr {$ts + $i}] SET d:r:$i v }
-        for {set i 1} {$i <= 20} {incr i} { assert_equal $i [$link read] }
+        for {set i 1} {$i <= 20} {incr i} {
+            set r [$link read]
+            while {[string match "MMHOLD *" $r]} { set r [$link read] }
+            assert_equal $i $r
+        }
         $link close
         assert_morethan [mmf_info $X upstream_runtime_replay_pending_dropped] 0
         assert_equal OK [$X set d:after ok]
@@ -883,6 +891,113 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         }
         $X config set rreplay-pending-max-entries 50000
     }
+}
+}
+
+# The flow control holds the client writes, not the frames of other origins that a node relays. Here S sends 60 writes
+# in one pipeline to X, and X relays them to Y while its forward link to Y is down (it connects again): the queue of X
+# to Y passed rreplay-pending-max-entries (40), dropped frames that it did not send, and Y needed a full sync from X.
+# Now X stops the input of the link of S at 3/4 of the limit while the queue can drain (the link connects again in
+# MM_FLOW_RECONNECT_MS), and goes on when the ACKs of Y bring the queue below half of the limit.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    set S [srv -2 client]
+    set X [srv -1 client]
+    set Y [srv 0 client]
+    set yport [srv 0 port]
+    foreach n [list $S $X $Y] { $n select 9 }
+    $X replicaof add [srv 0 host] $yport
+    wait_for_condition 300 100 {[mmf_info $X active_upstream_runtime_links] == 1} else {fail "the link of X did not connect"}
+    $S replicaof add [srv -1 host] [srv -1 port]
+    wait_for_condition 300 100 {[mmf_info $S active_upstream_runtime_links] == 1} else {fail "the link of S did not connect"}
+    $S set e:ready 1
+    wait_for_condition 100 100 {[$Y get e:ready] eq {1}} else {fail "X does not relay the writes of S to Y"}
+
+    test {MM flow: relayed frames wait near rreplay-pending-max-entries of a forward link that connects again, without a drop or a full sync} {
+        $X config set rreplay-pending-max-entries 40
+        set full [s -1 sync_full]
+        $Y config set requirepass mmflowpass
+        $X client kill type master
+        $Y client kill type normal skipme yes
+        wait_for_condition 100 50 {[mmf_info $X active_upstream_runtime_links] == 0} else {fail "the links of X to Y did not stop"}
+        set ws [mmf_writes -2 60 {set e:r:@ v}]
+        wait_for_condition 100 20 {[mmf_upstream_field $X $yport replay_pending_frames] >= 30} else {
+            fail "X did not queue the frames of S: [mmf_upstream_field $X $yport replay_pending_frames]"
+        }
+        after 200
+        assert_equal 0 [mmf_upstream_field $X $yport replay_pending_dropped]
+        assert_equal 1 [mmf_info $X mm_flow_relay_holding]
+        $Y config set requirepass ""
+        assert_equal OK [mmf_read_all $ws 60]
+        wait_for_condition 200 50 {[$Y get e:r:59] eq {v} && [mmf_info $X mm_flow_relay_holding] == 0} else {
+            fail "Y did not get the writes of S: [$X info multimaster]"
+        }
+        for {set i 0} {$i < 60} {incr i} { assert_equal v [$Y get e:r:$i] }
+        assert_equal 0 [mmf_upstream_field $X $yport replay_pending_dropped]
+        assert_equal 0 [mmf_upstream_field $X $yport replay_fullsync_requests]
+        assert_equal 0 [mmf_info $X upstream_runtime_replay_pending_dropped]
+        assert_equal $full [s -1 sync_full]
+        assert_morethan [mmf_info $X mm_flow_relay_holds] 0
+        $X config set rreplay-pending-max-entries 50000
+    }
+}
+}
+}
+
+# REPLICAOF REMOVE of an upstream sends the frames of other origins in its queue to the other upstreams at one time:
+# the flow control cannot hold them. Here the queues of X to Y and to Z have 25 frames of another origin each (the links
+# are down), and X removes Z: its 25 frames went into the queue to Y (limit 40), which dropped frames that it did not
+# send and needed a full sync of Y. Now they wait for room in that queue and go in while the queue is below 3/4 of its
+# limit, as the ACKs of Y empty it.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    set X [srv -2 client]
+    set Y [srv -1 client]
+    set Z [srv 0 client]
+    set yport [srv -1 port]
+    foreach n [list $X $Y $Z] { $n select 9 }
+    $X replicaof add [srv -1 host] $yport
+    $X replicaof add [srv 0 host] [srv 0 port]
+    wait_for_condition 300 100 {[mmf_info $X active_upstream_runtime_links] == 2} else {fail "the links of X did not connect"}
+    $X set h:ready 1
+    wait_for_condition 100 100 {[$Y get h:ready] eq {1} && [$Z get h:ready] eq {1}} else {fail "no replication"}
+
+    test {MM flow: the queue of a removed upstream waits for room in the queues of the other upstreams, without a drop or a full sync} {
+        $X config set rreplay-pending-max-entries 40
+        set full [s -2 sync_full]
+        foreach n [list $Y $Z] { $n config set requirepass mmflowpass }
+        $X client kill type master
+        foreach n [list $Y $Z] { $n client kill type normal skipme yes }
+        wait_for_condition 100 50 {[mmf_info $X active_upstream_runtime_links] == 0} else {fail "the links of X did not stop"}
+        set link [valkey_deferring_client -2]
+        foreach cmd [list {select 9} {replconf capa rreplay-peer}] {
+            $link {*}$cmd
+            assert_equal OK [$link read]
+        }
+        set ts [clock microseconds]
+        for {set i 1} {$i <= 25} {incr i} { $link RREPLAY 7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d 9 $i [expr {$ts + $i}] SET h:r:$i v }
+        for {set i 1} {$i <= 25} {incr i} { assert_equal $i [$link read] }
+        $link close
+        assert_equal 25 [mmf_upstream_field $X $yport replay_pending_frames]
+        assert_equal 25 [mmf_upstream_field $X [srv 0 port] replay_pending_frames]
+        $X replicaof remove [srv 0 host] [srv 0 port]
+        assert_equal 0 [mmf_upstream_field $X $yport replay_pending_dropped]
+        assert_equal 30 [mmf_upstream_field $X $yport replay_pending_frames]
+        assert_equal 20 [mmf_info $X mm_relay_waiting]
+        $Y config set requirepass ""
+        wait_for_condition 200 50 {[mmf_info $X mm_relay_waiting] == 0 && [mmf_upstream_field $X $yport replay_pending_frames] == 0} else {
+            fail "the frames of Z did not reach Y: [$X info multimaster]"
+        }
+        assert_equal v [$Y get h:r:25]
+        assert_equal 0 [mmf_upstream_field $X $yport replay_pending_dropped]
+        assert_equal 0 [mmf_upstream_field $X $yport replay_fullsync_requests]
+        assert_equal $full [s -2 sync_full]
+        $Z config set requirepass ""
+        $X config set rreplay-pending-max-entries 50000
+    }
+}
 }
 }
 

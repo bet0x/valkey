@@ -1996,6 +1996,11 @@ typedef struct valkeyUpstreamRuntime {
     uint64_t mm_carry_min;                       /* Writer link: the lowest clock of a frame of this node that the node did not deliver to each peer cluster, 0 if none. */
     sds mm_node_id;                              /* Cluster mode: the node ID of the peer node in the slot map of its peer cluster, NULL if not known. */
     mmFlowSource mm_flow;                        /* Multi-master flow control: the frames of the queue without ACK. */
+    list *relay_wait;                            /* Frames of other origins of a removed upstream that wait for room in the queue. */
+    int relay_hold;                              /* 1 while the queue is near rreplay-pending-max-entries and the links that relay frames wait. */
+    unsigned long long relay_done;               /* ACKs and applied frames of the queue at its last ACK. */
+    long long relay_ack_ms;                      /* Monotonic ms of the last ACK or +MMAPPLIED of the queue, 0: none. */
+    long long relay_progress_ms;                 /* Monotonic ms of the last time the queue was below half of rreplay-pending-max-entries. */
     int mm_hold_unsupported;                     /* The peer does not support REPLCONF mm-hold. */
     uint64_t mm_ref_replica;                     /* Client ID of the replica of this node that is this upstream and takes reference frames, 0 if none known. */
     char mm_ref_via[CONFIG_RUN_ID_SIZE + 1];     /* +MMREFVIA: the origin ID of the primary whose stream brings the frames of this node to the peer, empty if none. */
@@ -2749,6 +2754,11 @@ struct valkeyServer {
     int mm_flow_stalled_peers;                                   /* Peers that are stalled now: no hold for their links. */
     unsigned long long mm_flow_peer_stalls;                      /* Peers that became stalled. */
     unsigned long long mm_flow_guards;                           /* Links that held the writes near the limit that closes them. */
+    unsigned long long mm_flow_relay_holds;                      /* Times that a queue near rreplay-pending-max-entries stopped the links that relay frames. */
+    int mm_flow_relay_holding;                                   /* Queues that stop the links that relay frames now. */
+    int mm_flow_relay_held;                                      /* 1 if a link stopped its input for a queue near its limit (it continues at the end of the hold). */
+    unsigned long long mm_relay_source_skipped;                  /* Relayed frames that did not go back to the upstream that sent them. */
+    unsigned long long mm_relay_waited;                          /* Frames of removed upstreams that waited for room in the queue of another upstream. */
     int mm_sliced_links;                                         /* A multi-master link stopped its input for this event loop iteration. */
     unsigned long long mm_link_slices;                           /* Times that a multi-master link stopped its input at the end of its time slice or batch budget. */
     unsigned long long mm_link_iteration_max_us;                 /* The longest time of the multi-master links in one event loop iteration. */
@@ -4037,6 +4047,8 @@ void replicationMMAofRewriteStarted(void);
 void replicationMMAofRewriteEnded(int ok);
 void replicationMMQueueHeldLinks(void);
 int replicationMMLinkSlices(client *c);
+int replicationMMRelayHoldsInput(client *c);
+unsigned long long replicationMMRelayWaiting(void);
 int replicationMMLinkSliceEnds(client *c, monotime start, int first);
 void replicationMMLinkSliceDone(monotime start);
 void replicationMMLinkSlicesStart(void);
