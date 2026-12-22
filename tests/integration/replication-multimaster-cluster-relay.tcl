@@ -302,6 +302,72 @@ mm_start_cluster_chain $layouts {{1 2}} {tags {"repl external:skip cluster"}} {
     $cb close
 }
 
+# A full mesh of clusters A (R0), B (R1) and C (R2) becomes a chain A - B - C. C holds the frames of A (CLIENT PAUSE
+# WRITE) when A and C remove each other from multi-master-peers: these frames of A go with the links of A to C. B now
+# relays A to C, and C must get the lost writes from B (a merge push) with no divergence.
+mm_start_cluster_chain {{1 0} {1 0} {1 0}} {{0 1} {1 2} {0 2}} {tags {"repl external:skip cluster"}} {
+    foreach i {0 1 2} {
+        R $i CONFIG SET multi-master-peers-map-interval 1
+        R $i CONFIG SET mm-divergence-confirm-time 1
+    }
+
+    test "MM cluster relay: when a full mesh becomes a chain, the writes that waited for the removed cluster reach it with no divergence" {
+        wait_for_condition 100 100 {
+            [s -1 mm_cluster_relay_records] >= 3 && [s 0 mm_cluster_relay_records] >= 3 && [s -2 mm_cluster_relay_records] >= 3
+        } else {
+            fail "the relay records are not known"
+        }
+        for {set i 0} {$i < 20} {incr i} { R 0 SET "base:$i" "b$i" }
+        wait_for_condition 100 100 {
+            [R 2 GET base:19] eq "b19" && [R 1 GET base:19] eq "b19"
+        } else {
+            fail "the writes of A did not reach B and C"
+        }
+        foreach i {0 1 2} { set detected($i) [s -$i mm_divergence_detected] }
+        set pushes [s -1 mm_cluster_relay_pushes]
+        R 2 CLIENT PAUSE 60000 WRITE
+        for {set i 0} {$i < 50} {incr i} { R 0 SET "lost:$i" "l$i" }
+        wait_for_condition 100 100 {
+            [R 1 GET lost:49] eq "l49"
+        } else {
+            fail "the writes of A did not reach B"
+        }
+        # Only A and C change their peers: B keeps both.
+        R 0 CONFIG SET multi-master-peers "127.0.0.1:[srv -1 port]"
+        R 2 CONFIG SET multi-master-peers "127.0.0.1:[srv -1 port]"
+        R 2 CLIENT UNPAUSE
+        wait_for_condition 100 100 {
+            [s -1 mm_cluster_relay_pushes] >= $pushes + 2
+        } else {
+            fail "B did not push its data to A and C: [R 1 INFO multimaster]"
+        }
+        for {set i 0} {$i < 20} {incr i} { R 0 SET "after:$i" "a$i" }
+        wait_for_condition 200 100 {
+            [R 2 GET after:19] eq "a19" && [R 2 GET lost:0] eq "l0" && [R 2 GET lost:49] eq "l49" &&
+            [R 0 DEBUG DIGEST] eq [R 2 DEBUG DIGEST] && [mm_relay_links_digest {1 2 2 1} match]
+        } else {
+            fail "C did not get the writes of A that waited for it: [R 2 INFO replication multimaster]"
+        }
+        for {set i 0} {$i < 50} {incr i} { assert_equal "l$i" [R 2 GET "lost:$i"] }
+        assert_morethan [s -1 mm_cluster_relayed_frames] 0
+        foreach i {0 1 2} { assert_equal $detected($i) [s -$i mm_divergence_detected] }
+        # A is a relayed origin on C now, and the GC by progress of C runs.
+        set a [mm_relay_origin_id 0]
+        wait_for_condition 100 100 {
+            [mm_relay_origin_field 2 $a direct] == 0 && [mm_relay_origin_field 2 $a relay_synced] == 1 &&
+            [s -2 mm_origin_closed] == 1
+        } else {
+            fail "A is not a relayed origin on C: [R 2 INFO replication multimaster]"
+        }
+        R 2 DEL lost:0
+        wait_for_condition 100 100 {
+            [R 0 EXISTS lost:0] == 0 && [mm_relay_no_tombstones {0 1 2}]
+        } else {
+            fail "the tombstone of the delete is still there: [R 2 INFO replication multimaster]"
+        }
+    }
+}
+
 # Return the number of tombstones on node idx (key clocks of keys that are not in the data).
 proc mm_relay_tombstones {idx} {
     return [expr {[getInfoProperty [R $idx INFO multimaster] mvcc_key_clock_entries] - [R $idx DBSIZE]}]

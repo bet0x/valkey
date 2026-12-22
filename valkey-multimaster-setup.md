@@ -1468,6 +1468,11 @@ How it works:
   merge from it (merge push, `mm_cluster_relay_pushes`).
 - A failover, a restart or a crash of a middle primary uses the repairs of section 10 (the new primary or the restarted
   node merges with its peer nodes, and the merge push sends the data on).
+- A full mesh can become a chain at run time: remove the direct peer from `multi-master-peers` on both clusters. The
+  writes that waited for the removed cluster go with the links, so when the relay record of an origin shows that its
+  cluster stopped sending to a cluster, each middle node asks the nodes of that cluster to merge from it (merge push).
+  The convergence check of these links stays `unknown` until the merge completes (no `diverged`). An origin of the
+  removed cluster becomes a relayed origin (`direct=0`); with no relay its progress goes after `repl-timeout` seconds.
 - `multi-master-no-forward yes` on a node stops its relay.
 
 INFO fields (section `multimaster`): `mm_cluster_relay_records`, `mm_cluster_relayed_frames`,
@@ -1477,8 +1482,6 @@ INFO fields (section `multimaster`): `mm_cluster_relay_records`, `mm_cluster_rel
 Limits:
 
 - A write goes through each middle cluster, so the delay from A to C is the sum of the delays of the links.
-- When a full mesh becomes a chain (a cluster removes a peer cluster from `multi-master-peers`), the writes that waited
-  for the removed cluster are lost there; the convergence check shows `diverged` (`mm-divergence-repair`).
 - A ring of clusters that is not a full mesh sends some writes two times; the receiver drops the copy.
 - All nodes must run a version with the relay. An older node does not relay.
 

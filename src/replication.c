@@ -129,6 +129,7 @@ static sds mmRelayGcValue(valkeyUpstreamRuntime *runtime, const unsigned char *o
 static int mmRelayClaimsReceive(client *c, sds value);
 static int mmRelayGcReceive(client *c, sds value);
 static void mmRelayFrameSeen(const char *sender, const char *origin);
+static void mmClusterMergePushLink(valkeyUpstreamRuntime *runtime, const char *origin, const char *why);
 static void mmClusterMergePush(const char *origin, const char *host, int port);
 static void mmRelayCron(void);
 static void mmRelayDecisionsReset(void);
@@ -5010,10 +5011,22 @@ static void mmDigestEqual(sds origin, mmOriginProgress *p, int *state) {
 }
 
 /* Return 1 if this node or the origin of p syncs data out of the order of the frames: a load, a merge, a restart repair
- * or a repair sync (replicationMMConvergenceBusy(), the busy flag of REPLCONF mm-epoch). The digests can then be
- * different for a short time. */
+ * or a repair sync (replicationMMConvergenceBusy(), the busy flag of REPLCONF mm-epoch), or this node asked the origin
+ * to merge from it and the merge did not complete (a merge push in cluster mode). The digests can then be different
+ * for a short time. */
 static int mmDigestPairBusy(const mmOriginProgress *p) {
-    return p->peer_busy || replicationMMConvergenceBusy();
+    if (p->peer_busy || replicationMMConvergenceBusy()) return 1;
+    if (!mmClusterProto() || server.upstream_runtime == NULL) return 0;
+    listIter li;
+    listNode *ln;
+    listRewind(server.upstream_runtime, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        valkeyUpstreamRuntime *runtime = listNodeValue(ln);
+        if (runtime->merge_push && runtime->repair_pending && runtime->peer_origin_id &&
+            mmOriginProgressLookup(runtime->peer_origin_id, 0) == p)
+            return 1;
+    }
+    return 0;
 }
 
 /* Return 1 if the GC of this node and the GC of the origin of p removed the same key clocks of the digest, as far as the
@@ -21322,14 +21335,19 @@ static sds mmRelayOwnPeers(void) {
     return peers;
 }
 
-/* Return 1 if the record names a node of the map of the peer cluster: the cluster of the origin sends to it directly. */
-static int mmRelayRecordFeeds(const mmRelayRecord *r, const mmPeerCluster *pc) {
-    const char *p = r->peers, *end = r->peers + sdslen(r->peers);
+/* Return 1 if the peer IDs of a relay record (sds peers) name a node of the map of the peer cluster. */
+static int mmRelayPeersFeed(const sds peers, const mmPeerCluster *pc) {
+    const char *p = peers, *end = peers + sdslen(peers);
     while (p + CLUSTER_NAMELEN <= end) {
         if (mmPeerClusterHasId(pc, p)) return 1;
         p += CLUSTER_NAMELEN + 1;
     }
     return 0;
+}
+
+/* Return 1 if the record names a node of the map of the peer cluster: the cluster of the origin sends to it directly. */
+static int mmRelayRecordFeeds(const mmRelayRecord *r, const mmPeerCluster *pc) {
+    return mmRelayPeersFeed(r->peers, pc);
 }
 
 /* The peer cluster of an origin: the last cluster whose map had the node of its relay record, else the cluster of a link
@@ -21453,6 +21471,35 @@ static int mmClusterRelaysOrigin(const char *origin, const mmPeerCluster *pc) {
     return relays;
 }
 
+/* A newer relay record of origin (peers) replaces old with the same node. For each peer cluster pc that the old record
+ * names and the new record does not (the cluster of the origin removed pc from multi-master-peers: a full mesh became
+ * a chain), this node relays the origin to pc from now on (008 C14 rule 3). The frames of the origin that this node
+ * processed before were not relayed, and the frames that the origin had for pc went with its links to pc: so each
+ * node of pc merges from this node (a merge push, mmClusterMergePushLink()). Only if this node has the progress of the
+ * origin (it has its writes). */
+static void mmRelayFeedsEnded(const char *origin, const mmRelayRecord *old, const sds peers) {
+    if (!mmClusterActive() || server.multi_master_no_forward || server.mm_peer_clusters == NULL ||
+        mmOriginProgressOf(origin) == NULL)
+        return;
+    mmPeerCluster *own = mmClusterOfOrigin(origin);
+    listIter li;
+    listNode *ln;
+    listRewind(server.mm_peer_clusters, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        mmPeerCluster *pc = listNodeValue(ln);
+        if (pc == own || pc->owner == NULL || !mmRelayPeersFeed(old->peers, pc) || mmRelayPeersFeed(peers, pc)) continue;
+        listIter ri;
+        listNode *rn;
+        listRewind(server.upstream_runtime, &ri);
+        while ((rn = listNext(&ri)) != NULL) {
+            valkeyUpstreamRuntime *runtime = listNodeValue(rn);
+            if (runtime->mm_cluster != pc || runtime->mm_unlink_sent || runtime->host == NULL) continue;
+            if (runtime->peer_origin_id && !strcasecmp(runtime->peer_origin_id, origin)) continue;
+            mmClusterMergePushLink(runtime, origin, "its cluster stopped sending to the cluster of the peer node");
+        }
+    }
+}
+
 /* Store a relay record if it is newer than the record of the origin. A newer record with the node ID of another origin
  * replaces that record (the node runs with a new origin ID): the progress of the old origin goes if it comes only by
  * relay (a direct link removes it with mmClusterPeerOrigin()). A record older than the record of another origin of
@@ -21488,6 +21535,7 @@ static int mmRelayRecordStore(const char *origin, uint64_t version, const char *
         sdsfree(peers);
         return 0;
     }
+    if (r && !strncasecmp(r->node, node, CLUSTER_NAMELEN)) mmRelayFeedsEnded(origin, r, peers);
     if (r == NULL) {
         r = zcalloc(sizeof(*r));
         dictAdd(mm_relay_records, sdsnewlen(origin, CONFIG_RUN_ID_SIZE), r);
@@ -22183,6 +22231,19 @@ static void mmRelayPushWaitFree(void *ptr) {
 
 /* Ask each node of each peer cluster to which this node relays origin to merge from this node (008 C14 rule 8), but not
  * the node host:port that sent the merged RDB. */
+/* Ask the peer node of runtime to merge from this node (a merge push): it gets the writes of origin only from this
+ * node, and why tells the reason. */
+static void mmClusterMergePushLink(valkeyUpstreamRuntime *runtime, const char *origin, const char *why) {
+    if (!runtime->repair_pending) runtime->repair_requested_at = server.unixtime;
+    runtime->repair_pending = 1;
+    runtime->merge_push = 1;
+    mm_relay_pushes++;
+    server.mm_merge_push_requests++;
+    serverLog(LL_NOTICE, "Multi-master merge push: peer node %s:%d gets the writes of origin %s only from this node (%s), so it merges from this node.",
+              runtime->host, runtime->port, origin, why);
+    if (upstreamRuntimeLinkIsUp(runtime)) upstreamRuntimeRequestPeerFullResync(runtime);
+}
+
 static void mmClusterMergePushNow(const char *origin, const char *host, int port) {
     listIter li;
     listNode *ln;
@@ -22193,14 +22254,7 @@ static void mmClusterMergePushNow(const char *origin, const char *host, int port
         if (host && runtime->port == port && !strcasecmp(runtime->host, host)) continue;
         if (runtime->peer_origin_id && !strcasecmp(runtime->peer_origin_id, origin)) continue;
         if (!mmClusterRelaysOrigin(origin, runtime->mm_cluster)) continue;
-        if (!runtime->repair_pending) runtime->repair_requested_at = server.unixtime;
-        runtime->repair_pending = 1;
-        runtime->merge_push = 1;
-        mm_relay_pushes++;
-        server.mm_merge_push_requests++;
-        serverLog(LL_NOTICE, "Multi-master merge push: peer node %s:%d gets the writes of origin %s only from this node, so it merges from this node.",
-                  runtime->host, runtime->port, origin);
-        if (upstreamRuntimeLinkIsUp(runtime)) upstreamRuntimeRequestPeerFullResync(runtime);
+        mmClusterMergePushLink(runtime, origin, "a merge brought them");
     }
 }
 
@@ -23653,13 +23707,21 @@ static void mmPeerClusterGoneAdd(mmPeerCluster *pc, valkeyUpstreamRuntime *runti
     pc->refresh = 1;
 }
 
-/* Remove the links to the nodes of a peer cluster, and their queues. */
+/* Remove the links to the nodes of a peer cluster that left multi-master-peers, and their queues. The origin of each
+ * link has no direct link now: if a peer cluster relays it (008 C14, a full mesh that became a chain), the relay claims
+ * give its progress; else its progress goes after repl-timeout seconds without a frame or a claim (mmRelayRecompute()),
+ * so it does not hold the GC by progress. */
 static void mmPeerClusterRemoveRuntimes(mmPeerCluster *pc) {
     listNode *ln = listFirst(server.upstream_runtime);
     while (ln != NULL) {
         listNode *next = listNextNode(ln);
         valkeyUpstreamRuntime *runtime = listNodeValue(ln);
         if (runtime->mm_cluster == pc) {
+            mmOriginProgress *p = runtime->peer_origin_id ? mmOriginProgressLookup(runtime->peer_origin_id, 0) : NULL;
+            if (p && mmClusterProto()) {
+                p->direct = 0;
+                p->updated = server.unixtime;
+            }
             listDelNode(server.upstream_runtime, ln);
             freeUpstreamRuntimeEntry(runtime);
         }
