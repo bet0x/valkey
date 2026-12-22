@@ -1118,3 +1118,33 @@ start_server {overrides {save {} appendonly yes appendfsync always active-replic
 }
 }
 }
+
+# Two nodes, B with an AOF. In an idle mesh the heartbeats raise the data covers each second, but B writes no new data
+# cover record (MVCCSTATE DCOVER) while no write goes into its AOF: the last record stays a lower bound of its data.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} appendonly yes appendfsync always active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    set A [srv -1 client]
+    set B [srv 0 client]
+    set h [srv 0 host]
+
+    test {MM AOF: an idle node does not write a data cover record each second, a write still gives one} {
+        $A replicaof add $h [srv 0 port]
+        $B replicaof add $h [srv -1 port]
+        mm_aof_mesh_ready [list $A $B] ri:ready1
+        after 1500
+        set records [status $B mm_data_cover_aof_records]
+        set size [status $B aof_current_size]
+        set own [status $B mm_data_cover_own]
+        after 3500
+        assert_morethan [status $B mm_data_cover_own] $own
+        assert_equal [list $records $size] [list [status $B mm_data_cover_aof_records] [status $B aof_current_size]]
+        $A set ri:write 1
+        wait_for_condition 100 50 {[$B get ri:write] eq {1}} else {
+            fail "the write of A did not get to B"
+        }
+        wait_for_condition 100 100 {[status $B mm_data_cover_aof_records] > $records} else {
+            fail "B wrote no data cover record after a write"
+        }
+    }
+}
+}

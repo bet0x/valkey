@@ -6366,7 +6366,15 @@ static struct {
     unsigned long long forward_claims;
     uint64_t safe;
     sds last_stream_claim;
+    unsigned long long stream_claim_feeds;
+    long long stream_claim_syncs;
+    long long stream_claim_ms;
 } mm_cover;
+
+#define MM_COVER_STREAM_IDLE_MS 10000 /* Longest time between two stream claims that only raise cover clocks. */
+
+/* The number of feeds to the replication stream of this node, PING not included (replicationFeedReplicas()). */
+static unsigned long long mm_stream_feeds = 0;
 
 /* Return 1 if this node can claim covers. Not in a restart repair, and not after a start without its data before its first
  * full sync (mm_cover_unsynced): the frames that come on the forward links then do not follow the data of their origin,
@@ -7058,9 +7066,79 @@ static sds mmCoverStreamClaim(void) {
     return claim;
 }
 
+/* Return 1 if the claim value next differs from the claim value prev only in clocks that went up: the same entries (split
+ * at ',' and '|') in the same order, each entry before the tags (+T) with a ':' has the same text up to its last ':' and
+ * a clock after it that is not lower, and each other entry is the same. Such a claim (REPLCONF mm-cover, AUX
+ * mm-data-cover) has no new run, origin, epoch or tag, and no clock that went down: the clocks of prev are a lower
+ * bound of those of next, so prev stays true. */
+static int mmCoverClaimOnlyRaised(const char *prev, const char *next) {
+    int tags = 0;
+    for (;;) {
+        size_t plen = strcspn(prev, ",|"), nlen = strcspn(next, ",|"), head = 0;
+        if (plen == 2 && !strncmp(prev, "+T", 2)) tags = 1;
+        for (size_t i = plen; !tags && i > 0; i--) {
+            if (prev[i - 1] == ':') {
+                head = i;
+                break;
+            }
+        }
+        if (head == 0) {
+            if (plen != nlen || memcmp(prev, next, plen)) return 0;
+        } else {
+            unsigned long long pv, nv;
+            if (nlen <= head || memcmp(prev, next, head) || !string2ull(prev + head, plen - head, &pv) ||
+                !string2ull(next + head, nlen - head, &nv) || nv < pv)
+                return 0;
+        }
+        if (prev[plen] != next[nlen]) return 0;
+        if (prev[plen] == '\0') return 1;
+        prev += plen + 1;
+        next += nlen + 1;
+    }
+}
+
+/* Return 1 if an online replica of this node can need the stream claims to raise its covers while no frame comes: the
+ * replica is in the link state, and a member of the link state (this node included) has no forward link to it, so
+ * only the stream claims of this node bring the clocks of that member to it (in a line A-B-C, the claims of B about A
+ * for C, 007 D8 rule 3). A node that is not a member is down: no heartbeat raises its clocks. Also 1 while the link
+ * state is not stable. A replica that is not in the link state is not a multi-master node (it does not take claims),
+ * or gets the next claim after the next feed or keepalive. */
+static int mmCoverStreamRelayNeeded(void) {
+    if (mm_lsdb == NULL || !mm_lsdb_stable || mm_lsdb_member_ids == NULL) return 1;
+    listIter li;
+    listNode *ln;
+    listRewind(server.replicas, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        client *replica = listNodeValue(ln);
+        if (replica->repl_data == NULL || replica->repl_data->replica_uuid == NULL ||
+            replica->repl_data->repl_state != REPLICA_STATE_ONLINE)
+            continue;
+        const char *rid = replica->repl_data->replica_uuid;
+        if (mmLinkRecordGet(rid) == NULL) continue;
+        for (const char *id = mm_lsdb_member_ids; strlen(id) >= CONFIG_RUN_ID_SIZE + 1; id += CONFIG_RUN_ID_SIZE + 1) {
+            if (!strncasecmp(id, rid, CONFIG_RUN_ID_SIZE)) continue;
+            char origin[CONFIG_RUN_ID_SIZE + 1];
+            memcpy(origin, id, CONFIG_RUN_ID_SIZE);
+            origin[CONFIG_RUN_ID_SIZE] = '\0';
+            mmLinkRecord *r = mmLinkRecordGet(origin);
+            int linked = 0;
+            for (int e = 0; r != NULL && e < r->nedges && !linked; e++) {
+                if (!strcasecmp(r->edges[e].id, rid)) linked = 1;
+            }
+            if (!linked) return 1;
+        }
+    }
+    return 0;
+}
+
 /* Put the stream claim into the replication stream (REPLCONF mm-cover), if it changed. The replicas process it after
- * all frames that this node put into the stream before it. Not during a pause of the replication (a failover, a
- * shutdown that waits for the replicas): the replication offset must not change. */
+ * all frames that this node put into the stream before it. A claim that only raises cover clocks
+ * (mmCoverClaimOnlyRaised()) goes only after other feeds to the stream since the last claim (frames, own writes), after
+ * a new full or partial sync of a replica, while a replica needs the claims for an origin without a forward link to it
+ * (mmCoverStreamRelayNeeded()), or at most each MM_COVER_STREAM_IDLE_MS: in an idle mesh only the heartbeats of the
+ * origins raise the clocks, each replica gets them on the forward links, and the last claim stays true for it. A new
+ * run, origin, epoch or tag goes at once. Not during a pause of the replication (a failover, a shutdown that waits for
+ * the replicas): the replication offset must not change. */
 static void mmCoverSendStreamClaim(void) {
     int can = mmCoverCanClaim();
     if ((!can && mmClusterProto()) || (server.multi_master_no_forward && mmClusterProto()) || listLength(server.replicas) == 0) return;
@@ -7083,6 +7161,13 @@ static void mmCoverSendStreamClaim(void) {
         sdsfree(claim);
         return;
     }
+    long long now = mstime(), syncs = server.stat_sync_full + server.stat_sync_partial_ok;
+    if (mm_cover.last_stream_claim && mm_stream_feeds == mm_cover.stream_claim_feeds && syncs == mm_cover.stream_claim_syncs &&
+        now - mm_cover.stream_claim_ms < MM_COVER_STREAM_IDLE_MS && mmCoverClaimOnlyRaised(mm_cover.last_stream_claim, claim) &&
+        !mmCoverStreamRelayNeeded()) {
+        sdsfree(claim);
+        return;
+    }
     robj *argv[3];
     argv[0] = createStringObject("REPLCONF", 8);
     argv[1] = createStringObject("mm-cover", 8);
@@ -7092,6 +7177,9 @@ static void mmCoverSendStreamClaim(void) {
     sdsfree(mm_cover.last_stream_claim);
     mm_cover.last_stream_claim = claim;
     mm_cover.stream_claims++;
+    mm_cover.stream_claim_feeds = mm_stream_feeds;
+    mm_cover.stream_claim_syncs = syncs;
+    mm_cover.stream_claim_ms = now;
 }
 
 /* REPLCONF mm-cover "<token>|<origin>:<run-from>:<cover>,...", a claim of the sender of the link (from_stream: the
@@ -13845,6 +13933,7 @@ static void mmAofMarkEnd(void) {
 }
 
 static sds mm_aof_dcover_last = NULL;
+static long long mm_aof_dcover_pos = -1;
 
 /* The next data cover record of the AOF is written also if the data covers did not change (a new INCR file). */
 static void mmAofDataCoverRecordAgain(void) {
@@ -13856,8 +13945,11 @@ static void mmAofDataCoverRecordAgain(void) {
  * MVCCSTATE DCOVER <value of the AUX field mm-data-cover>, if they changed since the last record. Each write that the
  * data covers count went into the AOF before the record, so the last record of an AOF that a crash cut is a lower
  * bound of the loaded data, as the AUX field of the AOF base: the restart repair then merges only the keys with writes
- * after it (replicationMMMergeCover()). No record while the AOF does not have all of the data (aof_repl_offsets_suspended:
- * a merge with changes, until the next AOF rewrite), after a write error, during a load or a merge, in cluster mode. */
+ * after it (replicationMMMergeCover()). A value that only raises clocks (mmCoverClaimOnlyRaised()) is not written while
+ * the AOF got nothing after the last record: no write came in that the higher clocks count, so the last record stays a
+ * lower bound and the restart repair merges the same keys; thus an idle node does not grow its AOF. No record while the
+ * AOF does not have all of the data (aof_repl_offsets_suspended: a merge with changes, until the next AOF rewrite),
+ * after a write error, during a load or a merge, in cluster mode. */
 static void mmAofDataCoverRecord(void) {
     if (!server.active_replica || !server.multi_master || mmClusterProto() || server.aof_state != AOF_ON ||
         server.aof_repl_offsets_suspended || server.aof_last_write_status != C_OK || server.loading ||
@@ -13868,11 +13960,17 @@ static void mmAofDataCoverRecord(void) {
         sdsfree(value);
         return;
     }
+    long long pos = (long long)server.aof_current_size + (long long)sdslen(server.aof_buf);
+    if (mm_aof_dcover_last && pos == mm_aof_dcover_pos && mmCoverClaimOnlyRaised(mm_aof_dcover_last, value)) {
+        sdsfree(value);
+        return;
+    }
     sdsfree(mm_aof_dcover_last);
     mm_aof_dcover_last = sdsdup(value);
     robj *argv[3] = {createStringObject("MVCCSTATE", 9), createStringObject("DCOVER", 6), createObject(OBJ_STRING, value)};
     feedAppendOnlyFile(-1, argv, 3);
     for (int i = 0; i < 3; i++) decrRefCount(argv[i]);
+    mm_aof_dcover_pos = (long long)server.aof_current_size + (long long)sdslen(server.aof_buf);
     mm_dcover.aof_records++;
 }
 
@@ -18016,6 +18114,7 @@ void replicationFeedReplicas(int dictid, robj **argv, int argc) {
     if (server.primary_host != NULL && !mm_allowed) {
         return;
     }
+    if (server.active_replica && server.multi_master && !is_ping) mm_stream_feeds++;
 
     /* If there aren't replicas, and there is no backlog buffer to populate,
      * we can return ASAP. */

@@ -1074,6 +1074,10 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
     in that time, because the old process can have acknowledged frames that the save does not have. With the AOF on,
     the node writes its data covers to the AOF each second when they change (`MVCCSTATE DCOVER`, and after each start
     of an AOF rewrite), so the AOF load takes the last record (each write that it counts is in the AOF before it).
+    A change that only raises clocks is written only after other writes went into the AOF, so an idle node does not
+    grow its AOF. In the same way the stream claim (`REPLCONF mm-cover`) of an idle node in a full mesh goes at most
+    each 10 seconds (and after each new sync of a replica); with writes, or when a replica has no direct link from an
+    origin (a line A-B-C), it goes each second, and a new run, origin or tag at once.
     After a clean shutdown each link keeps its `mm-data-from` clock (AUX `mm-link-data`), so the frames of the saved
     queue raise the data cover of the upstream again. With `multi-master-no-forward` the stream of the primary sends
     only the data cover of the primary itself. `MM-SWITCH` sends the data covers (progress starts with `+D,`). Older
