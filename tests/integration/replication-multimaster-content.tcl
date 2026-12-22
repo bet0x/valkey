@@ -150,6 +150,23 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         assert_equal 0 [status r mm_content_large_keys]
     }
 
+    # The polynomial of a string takes four chunks in each step of Horner's rule. The terms must stay the same as with one
+    # chunk in each step (a node of the version before is in the same mesh during an upgrade): the value is from that
+    # version. The lengths cover the chunks before the first step of four, the bytes after the end and the large keys.
+    test {MM content: the string terms of the polynomial in steps of four chunks are the terms of the version before} {
+        r flushall
+        foreach n {0 1 6 7 8 27 28 29 35 100 1024 4097 9000} {
+            set v {}
+            for {set i 0} {$i < $n} {incr i} { append v [format %c [expr {33 + ($i * 7 + $n) % 90}]] }
+            r set pin:$n $v
+        }
+        r set pin:hll "HYLL\x01[string repeat x 40]"
+        r pfadd pin:pf a b c
+        assert_equal 5e14778c3145246e [status r mm_content_digest]
+        assert_equal OK [r debug mm-digest-check]
+        r flushall
+    }
+
     test {MM content: string writes in transactions and scripts, a reload and an AOF load} {
         r flushall
         r multi

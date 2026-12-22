@@ -226,6 +226,51 @@ static uint64_t mmcStrChunk(const char *s, size_t base, size_t n, size_t len, in
     return w;
 }
 
+#ifdef __SIZEOF_INT128__
+/* A value below 2^61 + 2^7 that is x mod 2^61-1, for each 128-bit x. */
+static uint64_t mmcModFold128(__uint128_t x) {
+    __uint128_t y = (x & MMC_MOD) + (x >> 61);
+    return (uint64_t)(y & MMC_MOD) + (uint64_t)(y >> 61);
+}
+
+/* x mod 2^61-1 for each 128-bit x. */
+static uint64_t mmcModReduce128(__uint128_t x) {
+    return mmcModReduce(mmcModFold128(x));
+}
+
+/* The polynomial of a string: the sum of chunk j x MMC_BASE^j, mod 2^61-1. A change of some bytes changes only the
+ * terms of their chunks, so a write in place changes it in O(changed bytes) (mmcStrPolyDelta()). Horner's rule on four
+ * chunks in each step: five products of 62 bits fit in 128 bits, so a step has one partial reduction (the value stays
+ * below 2^62) and the products do not wait for each other. The result is the same as with one chunk in each step. */
+static uint64_t mmcStrPolyBytes(const char *s, size_t len) {
+    int hll = mmcStrIsHll(s, len);
+    uint64_t p = 0, j = (len + 6) / 7;
+    while (j % 4) {
+        j--;
+        p = mmcModReduce128((__uint128_t)p * MMC_BASE + mmcStrChunk(s, 0, len, len, hll, j));
+    }
+    if (j == 0) return p;
+    uint64_t b2 = mmcModReduce128((__uint128_t)MMC_BASE * MMC_BASE);
+    uint64_t b3 = mmcModReduce128((__uint128_t)b2 * MMC_BASE);
+    uint64_t b4 = mmcModReduce128((__uint128_t)b3 * MMC_BASE);
+    while (j) {
+        j -= 4;
+        uint64_t c[4];
+        if ((j + 3) * 7 + 8 <= len && !(hll && j * 7 < 16)) {
+            for (int i = 0; i < 4; i++) {
+                memcpy(&c[i], s + (j + i) * 7, sizeof(c[i]));
+                memrev64ifbe(&c[i]);
+                c[i] &= 0x00ffffffffffffffULL;
+            }
+        } else {
+            for (int i = 0; i < 4; i++) c[i] = mmcStrChunk(s, 0, len, len, hll, j + i);
+        }
+        __uint128_t x = (__uint128_t)p * b4 + (__uint128_t)c[3] * b3 + (__uint128_t)c[2] * b2 + (__uint128_t)c[1] * MMC_BASE + c[0];
+        p = mmcModFold128(x);
+    }
+    return mmcModReduce(p);
+}
+#else
 /* The polynomial of a string: the sum of chunk j x MMC_BASE^j, mod 2^61-1. A change of some bytes changes only the
  * terms of their chunks, so a write in place changes it in O(changed bytes) (mmcStrPolyDelta()). */
 static uint64_t mmcStrPolyBytes(const char *s, size_t len) {
@@ -234,6 +279,7 @@ static uint64_t mmcStrPolyBytes(const char *s, size_t len) {
     for (uint64_t j = (len + 6) / 7; j-- > 0;) p = mmcModReduce(mmcModMul(p, MMC_BASE) + mmcStrChunk(s, 0, len, len, hll, j));
     return p;
 }
+#endif
 
 static uint64_t mmcStrPoly(robj *o) {
     char buf[LONG_STR_SIZE];
