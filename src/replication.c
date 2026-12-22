@@ -20307,6 +20307,8 @@ static void mmFlowCheck(long long now, int refresh) {
  * writes of the mesh; a cancelled shutdown sends the end of the load. A replica also sends its ACK here. */
 static void mmRefWake(void);
 
+static int mmWriterFlowLag(long long now);
+
 void replicationMMFlowCron(void) {
     static long long last_check = 0;
     long long now = mmFlowNow();
@@ -20322,7 +20324,7 @@ void replicationMMFlowCron(void) {
     if (server.active_replica && server.multi_master) mmFlowReplicaAck(now);
     mmRelayHoldCron();
     if (!server.active_replica || !server.multi_master || !server.mm_flow_control) {
-        server.mm_flow_local = 0;
+        server.mm_flow_local = mmWriterFlowLag(now);
         server.mm_flow_link_lag_ms = 0;
         mmFlowHoldersClear();
         if (server.mm_flow_stalled_peers || mm_flow_peers[0].id[0]) mmFlowPeersClear();
@@ -20354,6 +20356,49 @@ static long long mmFlowTimer(struct aeEventLoop *el, long long id, void *data) {
  * a peer does not take the bytes of the stream (mmFlowReplicaUnsent()).
  * processCommand() checks it before the full replay queue of the primary (MMQUEUEFULL): a write waits while that link
  * catches up, and gets the error only when the link does not catch up (no progress in MM_FLOW_STALL_MS). */
+/* The lag of the forward link of a writer replica to its primary (spec 008 C15, spec 007 D10 rule 26). Multi-master is
+ * not active on a writer replica, so the flow control of the peers does not check this link: before, a burst of writer
+ * clients filled the queue to rreplay-pending-max-entries and got -MMQUEUEFULL at once. The link lags as a forward link
+ * of a peer (rule 1: from half of rreplay-pending-max-entries frames that the primary did not apply, or an apply lag of
+ * multi-master-flow-max-lag ms, to half of each mark), stops to hold when the primary gives no ACK in MM_FLOW_STALL_MS
+ * (rule 12, then -MMQUEUEFULL at the limit) and holds again at the next ACK (rule 16). Return 1 if the link holds the
+ * writes of the writer clients. A link that is down holds nothing: the replica is not ready, and its writer clients get
+ * MOVED. */
+static int mmWriterFlowLag(long long now) {
+    if (!server.mm_flow_control || server.rreplay_pending_max_entries <= 0 || !replicationMMClusterWriter()) return 0;
+    valkeyUpstreamRuntime *rt = findCurrentPrimaryUpstreamRuntime();
+    if (rt == NULL || !rt->mm_writer) return 0;
+    if (!upstreamRuntimeLinkIsUp(rt) || rt->replay_pending_frames == NULL || rt->replay_fullsync_required) {
+        mmFlowSourceIdle(&rt->mm_flow);
+        return 0;
+    }
+    size_t value = upstreamRuntimeUnapplied(rt);
+    rreplayPendingFrame *e = upstreamRuntimeFirstUnapplied(rt);
+    long long head = e && e->sent_once ? e->sent_us / 1000 : 0;
+    rt->mm_flow.lag_ms = mmFlowApplyLag(&rt->mm_flow, (long long)value, head, now);
+    int res = mmFlowSourceLags(&rt->mm_flow, value, (size_t)(server.rreplay_pending_max_entries / 2), rt->mm_flow.lag_ms,
+                               (long long)(rt->replay_ack_frames + rt->replay_applied_frames), now, 0, 0);
+    if (res == 0) return 0;
+    char name[NET_HOST_PORT_STR_LEN];
+    snprintf(name, sizeof(name), "%s:%d", rt->host ? rt->host : "?", rt->port);
+    return mmFlowNote(res, 0, "primary (writer link)", name, value, &rt->mm_flow);
+}
+
+/* Return 1 if a write of a writer client of this writer replica waits for the end of a hold (blockPostponeClient()):
+ * the forward link to the primary lags (mmWriterFlowLag()). processCommand() checks it before the full queue
+ * (replicationMMClusterWriterQueueFull()). The cron of the flow control ends the hold (replicationMMFlowCron()). */
+int replicationMMClusterWriterHolds(void) {
+    if (!server.mm_flow_control || !replicationMMClusterWriter()) return 0;
+    if (!server.mm_flow_holding) {
+        long long now = mmFlowNow();
+        server.mm_flow_local = mmWriterFlowLag(now);
+        mmFlowUpdateHolding(now);
+        if (!server.mm_flow_holding) return 0;
+    }
+    server.mm_flow_postponed++;
+    return 1;
+}
+
 int replicationMMFlowHolds(int is_may_replicate_command) {
     if (!is_may_replicate_command || !server.active_replica || !server.multi_master || !server.mm_flow_control) return 0;
     if (!server.mm_flow_holding) {
@@ -23537,13 +23582,16 @@ int replicationMMClusterWriterKeyless(client *c) {
     return (read_flags & READ_FLAGS_NO_KEYS) != 0;
 }
 
-/* Return 1 if the queue of the forward link of this writer replica to its primary has rreplay-pending-max-entries frames:
- * the writes of writer clients get -MMQUEUEFULL. */
+/* Return 1 if the queue of the forward link of this writer replica to its primary has rreplay-pending-max-entries frames
+ * that the primary did not apply: the writes of writer clients get -MMQUEUEFULL. A frame with +MMAPPLIED (its ACK
+ * waits only for the AOF of the primary) is done, as for the queue of the primary of a leaf node (spec 007 D10). The
+ * flow control holds the writes before this point while the queue lags and makes progress
+ * (replicationMMClusterWriterHolds()). */
 int replicationMMClusterWriterQueueFull(void) {
     valkeyUpstreamRuntime *runtime = findCurrentPrimaryUpstreamRuntime();
     if (server.rreplay_pending_max_entries <= 0 || runtime == NULL || !runtime->mm_writer || runtime->replay_pending_frames == NULL)
         return 0;
-    return (long long)listLength(runtime->replay_pending_frames) >= server.rreplay_pending_max_entries;
+    return (unsigned long long)upstreamRuntimeUnapplied(runtime) >= (unsigned long long)server.rreplay_pending_max_entries;
 }
 
 /* Return 1 if a writer replica does a full sync after a restart (no PSYNC with the replication ID of its data): its

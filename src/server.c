@@ -5253,6 +5253,10 @@ int processCommand(client *c) {
     }
 
     int mm_writer_write = is_write_command && !obey_client && replicationMMClusterWriterAllows(c);
+    if (mm_writer_write && replicationMMClusterWriterHolds()) {
+        blockPostponeClient(c);
+        return C_OK;
+    }
     if (mm_writer_write && replicationMMClusterWriterQueueFull()) {
         rejectCommand(c, shared.mmqueuefullerr, 1);
         return C_OK;

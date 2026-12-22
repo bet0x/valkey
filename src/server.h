@@ -4164,6 +4164,7 @@ int replicationMMClusterWriterClient(client *c);
 int replicationMMClusterWriterCall(client *c);
 int replicationMMClusterWriterAllows(client *c);
 int replicationMMClusterWriterQueueFull(void);
+int replicationMMClusterWriterHolds(void);
 int replicationMMClusterWriterKeyless(client *c);
 sds replicationMMClusterWriterSkewRefusal(void);
 int replicationMMClusterWriterRestartSync(void);

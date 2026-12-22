@@ -574,6 +574,61 @@ tags {"multimaster external:skip cluster"} {
         }
     }
 
+    # Cluster A: R0 primary, R1 replica. Cluster B: R2 primary. The queue of the forward link of the writer replica R1
+    # to its primary R0 has rreplay-pending-max-entries 20. Before, the writes of writer clients got -MMQUEUEFULL at 20
+    # frames without ACK, also when the primary applied them, and a writer replica had no flow control.
+    mm_start_two_clusters 1 1 1 0 {} {
+        test "MM writer replica: the full queue counts only the frames that the primary did not apply" {
+            R 1 READONLY
+            mm_wr_on {1}
+            R 0 CONFIG SET appendonly yes
+            R 0 CONFIG SET appendfsync everysec
+            wait_for_condition 100 50 { [s 0 aof_rewrite_in_progress] == 0 && [s 0 aof_enabled] == 1 } else { fail "the AOF of the primary is not on" }
+            R 1 CONFIG SET rreplay-pending-max-entries 20
+            # The primary applies the frames of R1 but does not fsync them while a BGSAVE child runs, so their ACKs wait
+            # (+MMAPPLIED only).
+            R 0 CONFIG SET no-appendfsync-on-rewrite yes
+            R 0 CONFIG SET rdb-key-save-delay 1000000
+            R 0 BGSAVE
+            wait_for_condition 100 10 { [s 0 rdb_bgsave_in_progress] == 1 } else { fail "the BGSAVE of the primary did not start" }
+            set w [mm_wr_client 1]
+            for {set i 0} {$i < 30} {incr i} {
+                assert_equal OK [$w SET "qa:$i" "v$i"]
+                wait_for_condition 100 10 { [R 0 GET "qa:$i"] eq "v$i" } else { fail "the primary did not apply qa:$i" }
+            }
+            assert_morethan_equal [getInfoProperty [R 1 INFO multimaster] upstream_runtime_replay_pending_frames] 20
+            catch {exec kill -9 [get_child_pid 0]}
+            R 0 CONFIG SET rdb-key-save-delay 0
+            wait_for_condition 100 50 { [s 0 rdb_bgsave_in_progress] == 0 } else { fail "the BGSAVE of the primary did not stop" }
+            wait_for_condition 100 50 {
+                [getInfoProperty [R 1 INFO multimaster] upstream_runtime_replay_pending_frames] == 0
+            } else {
+                fail "the primary did not ACK the frames of the writer replica"
+            }
+            mm_wr_wait_digest {0 1 2} "writes of the writer replica"
+            R 0 CONFIG SET appendonly no
+            $w close
+        }
+
+        test "MM writer replica: the writes of writer clients wait while the frames to the primary lag" {
+            R 1 READONLY
+            mm_wr_on {1}
+            R 1 CONFIG SET rreplay-pending-max-entries 20
+            set holds [s -1 mm_flow_holds]
+            set w [valkey_deferring_client -1]
+            $w READWRITE
+            assert_equal OK [$w read]
+            R 0 CLIENT PAUSE 1500 WRITE
+            for {set i 0} {$i < 40} {incr i} { $w SET "qb:$i" "v$i" }
+            for {set i 0} {$i < 40} {incr i} { assert_equal OK [$w read] }
+            $w close
+            assert_morethan [s -1 mm_flow_holds] $holds
+            mm_wr_wait_digest {0 1 2} "writes of the writer replica after the hold"
+            assert_equal v39 [R 2 GET qb:39]
+            R 1 CONFIG SET rreplay-pending-max-entries 50000
+        }
+    }
+
     if {[mm_skew_shim] ne ""} {
         set ::mm_wr_skew [tmpfile wr_skew]
         # Cluster 0: R0 primary, R1 replica. Cluster 1: R2.

@@ -1557,6 +1557,11 @@ How it works:
   (`mm_cluster_writer_ready:1`). Else it answers as a plain replica (`MOVED`, `-READONLY`): a client then writes on
   the primary. A primary that is down and not yet marked failed, or that the replica cannot reach, stops the writes on
   the replica until it is back or failed.
+- Flow control (`multi-master-flow-control`): while the primary did not apply half of `rreplay-pending-max-entries`
+  writes of the replica, or applies them later than `multi-master-flow-max-lag` ms, the writes of the writer clients
+  wait (`mm_flow_holding`, `mm_flow_postponed` on the replica). A write gets `MMQUEUEFULL` only when
+  `rreplay-pending-max-entries` writes are not applied and the primary sends no acknowledgement for 2 seconds. A write
+  that the primary applied and whose acknowledgement waits only for its AOF fsync does not count.
 - A slot migration: a write of a frame whose slot moved gets `-MMMOVED` from the old owner, and the replica sends it
   to the new owner (`mm_cluster_writer_moved`). The primary then puts its own copy of the keys of the frame (or a
   delete) into its replication stream, so the replica does not keep keys of a slot that its shard does not own. A
