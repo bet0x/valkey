@@ -1271,13 +1271,17 @@ void clusterCleanSlotImportsBeforeLoad(void) {
     clusterCleanupSlotMigrationLog(0);
 }
 
-/* Multi-master: fail all slot migrations before a full sync with merge. The merge changes the data of the slots of
- * this node, and the snapshot of an export does not have the changes. The merge does not replace the data, so the log
- * of the slot migrations stays. */
+/* Multi-master: before a full sync with merge.
+ * A primary keeps its imports: the merge changes only the slots that the node owns, and the node gets the slots of an
+ * import only at its handoff, which waits for the end of the merge (the input of the import client waits during the
+ * merge, replicationMMHoldsInput()). A replica fails its imports, as before a load.
+ * The exports fail: the merge does not send its changes to the export stream. A merge session waits for the end of
+ * the exports before it starts (mmMergeSessionLoad()), so only a merge that did not wait fails them here.
+ * The merge does not replace the data, so the log of the slot migrations stays. */
 void clusterFailSlotMigrationsBeforeMerge(void) {
     if (!server.cluster_enabled || !server.cluster) return;
-    cleanupSlotImportsWithReason("A multi-master merge changed the data");
-    if (clusterIsAnySlotExporting()) clusterFailAllSlotExportsWithMessage("A multi-master merge changed the data");
+    if (!clusterNodeIsPrimary(server.cluster->myself)) cleanupSlotImportsWithReason("A multi-master merge changed the data");
+    if (clusterIsAnySlotExporting()) clusterFailAllSlotExportsWithMessage("A multi-master merge started during the slot export");
 }
 
 /* Cleanup all active imports after reloading from disk, if I am a primary. */
@@ -2641,7 +2645,9 @@ void clusterHandleSlotMigrationClientOOM(slotMigrationJob *job) {
 
 /* Move the given job to the provided terminal state. Any associated connections
  * or clients will be closed, and this function will trigger cleanup if this is
- * an import operation. */
+ * an import operation.
+ * Multi-master: an import that fails during a full sync with merge removes its keys after the merge, because a merge
+ * does not replace the data. */
 void finishSlotMigrationJob(slotMigrationJob *job,
                             slotMigrationJobState state,
                             char *message) {
@@ -2659,7 +2665,7 @@ void finishSlotMigrationJob(slotMigrationJob *job,
     bool cleanup_needed = job->type == SLOT_MIGRATION_IMPORT &&
                           nodeIsPrimary(server.cluster->myself) &&
                           job->state != SLOT_IMPORT_FINISHED_CLEANING_UP &&
-                          !server.loading &&
+                          (!server.loading || replicationMMMergeLoading()) &&
                           state != SLOT_MIGRATION_JOB_SUCCESS;
     if (cleanup_needed) {
         /* Defer cleanup until beforeSleep. */

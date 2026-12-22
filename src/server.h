@@ -3074,6 +3074,7 @@ struct valkeyServer {
     int debug_mm_merged_lose;
     int debug_mm_merge_cover_off; /* Multi-master debug config: send no MM-COVER with PSYNC (an RDB with all keys). */
     int debug_mm_merge_per_key;   /* Multi-master debug config: a merge into a node with few keys merges each key (no bulk load). */
+    int debug_mm_merge_load_delay; /* Multi-master debug config: ms that the load of a merge waits at its start, with events. */
     /* Multi-master debug config: this many frames of the stream of the primary are dropped without a process. */
     int debug_mm_stream_drop;
     /* Debug config to override the failover delay (in ms). */
@@ -4108,6 +4109,7 @@ int replicationMMMergeAdmit(client *c, int is_write_command, int is_denyoom_comm
 void replicationMMMergeServeBegin(void);
 void replicationMMMergeServeEnd(void);
 int replicationMMMergeActive(void);
+int replicationMMMergeLoading(void);
 int replicationMMMergeKeepsExpired(serverDb *db, robj *key);
 void replicationMMMergeServeCron(void);
 void replicationFeedPrimaryWithRReplay(int dictid, robj **argv, int argc);

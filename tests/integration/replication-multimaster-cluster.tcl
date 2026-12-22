@@ -1846,7 +1846,7 @@ mm_start_two_clusters 2 2 2 0 {tags {"repl external:skip cluster"}} {
         assert_match "*flushed*" [mm_migration_field 0 $slot message]
     }
 
-    test "MM cluster: a full sync with merge on the source during an atomic slot migration fails the migration" {
+    test "MM cluster: a full sync with merge on the source waits for the end of an atomic slot migration, and the slot moves" {
         lassign [mm_tag_on 1 $used] tag slot
         lappend used $slot
         mm_fill_slot $ca 1 $tag
@@ -1856,7 +1856,6 @@ mm_start_two_clusters 2 2 2 0 {tags {"repl external:skip cluster"}} {
             fail "the clusters did not converge before the migration"
         }
         set merges [s -1 mm_cluster_merges]
-        set merges0 [s 0 mm_cluster_merges]
         R 1 DEBUG SLOTMIGRATION PREVENT-PAUSE 1
         R 1 CLUSTER MIGRATESLOTS SLOTSRANGE $slot $slot NODE $id0
         mm_wait_migration_state 1 $slot waiting-to-pause
@@ -1865,11 +1864,52 @@ mm_start_two_clusters 2 2 2 0 {tags {"repl external:skip cluster"}} {
         restart_server -5 true false
         R 5 DEBUG MM-GC-PAUSE 1
         wait_for_condition 200 100 {
+            [string match "*state=wait-export*" [s -1 mm_cluster_merge]]
+        } else {
+            fail "the merge of the source does not wait for the export: [s -1 mm_cluster_merge]"
+        }
+        after 1500
+        assert_equal $merges [s -1 mm_cluster_merges]
+        assert_equal waiting-to-pause [mm_migration_state 1 $slot]
+        R 1 DEBUG SLOTMIGRATION PREVENT-PAUSE 0
+        mm_wait_migration_state 1 $slot success
+        wait_for_condition 200 100 {
+            [s -1 mm_cluster_merges] > $merges && [s -1 mm_cluster_merge] eq "none" && [s -5 mm_restart_repair] == 0 &&
+            [R 0 CLUSTER COUNTKEYSINSLOT $slot] == 21 && [R 1 CLUSTER COUNTKEYSINSLOT $slot] == 0 && [mm_clusters_converged]
+        } else {
+            fail "the clusters did not converge after the migration and the merge"
+        }
+        assert_equal success [mm_migration_state 0 $slot]
+    }
+
+    test "MM cluster: a full sync with merge on the source waits for an atomic slot migration at most repl-timeout, then fails it" {
+        lassign [mm_tag_on 1 $used] tag slot
+        lappend used $slot
+        mm_fill_slot $ca 1 $tag
+        wait_for_condition 100 100 {
+            [mm_clusters_converged] && [s -1 mm_cluster_merge] eq "none" && [s -5 mm_restart_repair] == 0
+        } else {
+            fail "the clusters did not converge before the migration"
+        }
+        set merges [s -1 mm_cluster_merges]
+        set timeout [lindex [R 1 CONFIG GET repl-timeout] 1]
+        R 1 CONFIG SET repl-timeout 5
+        R 1 DEBUG SLOTMIGRATION PREVENT-PAUSE 1
+        R 1 CLUSTER MIGRATESLOTS SLOTSRANGE $slot $slot NODE $id0
+        mm_wait_migration_state 1 $slot waiting-to-pause
+        R 5 CONFIG REWRITE
+        exec kill -9 [srv -5 pid]
+        restart_server -5 true false
+        R 5 DEBUG MM-GC-PAUSE 1
+        wait_for_condition 300 100 {
             [s -1 mm_cluster_merges] > $merges
         } else {
             fail "the source did not merge from the restarted peer node"
         }
-        mm_wait_migration_state 1 $slot failed
+        R 1 CONFIG SET repl-timeout $timeout
+        assert_equal failed [mm_migration_state 1 $slot]
+        set reason "A multi-master merge waited longer than repl-timeout for the slot export"
+        assert_equal $reason [mm_migration_field 1 $slot message]
         R 1 DEBUG SLOTMIGRATION PREVENT-PAUSE 0
         wait_for_condition 200 100 {
             [R 1 CLUSTER COUNTKEYSINSLOT $slot] == 21 && [R 0 CLUSTER COUNTKEYSINSLOT $slot] == 0 &&
@@ -1877,9 +1917,6 @@ mm_start_two_clusters 2 2 2 0 {tags {"repl external:skip cluster"}} {
         } else {
             fail "the clusters did not converge after the failed migration"
         }
-        assert_equal failed [mm_migration_state 1 $slot]
-        assert_equal "A multi-master merge changed the data" [mm_migration_field 1 $slot message]
-        assert_equal $merges0 [s 0 mm_cluster_merges]
         set merges [s -1 mm_cluster_merges]
         exec kill -9 [srv -5 pid]
         restart_server -5 true false
@@ -1890,10 +1927,10 @@ mm_start_two_clusters 2 2 2 0 {tags {"repl external:skip cluster"}} {
             fail "the source did not merge again from the restarted peer node"
         }
         assert_equal failed [mm_migration_state 1 $slot]
-        assert_equal "A multi-master merge changed the data" [mm_migration_field 1 $slot message]
+        assert_equal $reason [mm_migration_field 1 $slot message]
     }
 
-    test "MM cluster: a full sync with merge on the target during an atomic slot migration fails the import, and the target removes the keys of the slot" {
+    test "MM cluster: a full sync with merge on the target during an atomic slot migration keeps the import, and the writes of the source during the merge reach the target" {
         lassign [mm_tag_on 0 $used] tag slot
         lappend used $slot
         mm_fill_slot $ca 0 $tag
@@ -1903,34 +1940,41 @@ mm_start_two_clusters 2 2 2 0 {tags {"repl external:skip cluster"}} {
             fail "the clusters did not converge before the migration"
         }
         set merges [s -1 mm_cluster_merges]
-        set merges0 [s 0 mm_cluster_merges]
         R 0 DEBUG SLOTMIGRATION PREVENT-PAUSE 1
         R 0 CLUSTER MIGRATESLOTS SLOTSRANGE $slot $slot NODE $id1
         mm_wait_migration_state 0 $slot waiting-to-pause
         mm_wait_migration_state 1 $slot waiting-for-paused
         assert_equal 21 [R 1 CLUSTER COUNTKEYSINSLOT $slot]
+        R 1 DEBUG MM-MERGE-LOAD-DELAY 3000
         set r5_old [mm_origin_id_of 5]
         R 5 CONFIG REWRITE
         exec kill -9 [srv -5 pid]
         restart_server -5 true false
         R 5 DEBUG MM-GC-PAUSE 1
+        wait_for_condition 200 50 {
+            [s -1 loading] eq 1
+        } else {
+            fail "the target does not merge from the restarted peer node"
+        }
+        for {set i 0} {$i < 10} {incr i} { R 0 SET "{$tag}:m$i" "v$i" }
         wait_for_condition 200 100 {
             [s -1 mm_cluster_merges] > $merges
         } else {
-            fail "the target did not merge from the restarted peer node"
+            fail "the merge of the target did not end"
         }
-        mm_wait_migration_state 1 $slot failed
-        assert_equal "A multi-master merge changed the data" [mm_migration_field 1 $slot message]
+        R 1 DEBUG MM-MERGE-LOAD-DELAY 0
+        assert_equal waiting-for-paused [mm_migration_state 1 $slot]
         R 0 DEBUG SLOTMIGRATION PREVENT-PAUSE 0
-        mm_wait_migration_state 0 $slot failed
+        mm_wait_migration_state 0 $slot success
+        mm_wait_migration_state 1 $slot success
         wait_for_condition 200 100 {
-            [R 0 CLUSTER COUNTKEYSINSLOT $slot] == 21 && [R 1 CLUSTER COUNTKEYSINSLOT $slot] == 0 &&
-            [R 3 CLUSTER COUNTKEYSINSLOT $slot] == 0 && [s -5 mm_restart_repair] == 0 &&
+            [R 1 CLUSTER COUNTKEYSINSLOT $slot] == 31 && [R 3 CLUSTER COUNTKEYSINSLOT $slot] == 31 &&
+            [R 0 CLUSTER COUNTKEYSINSLOT $slot] == 0 && [s -5 mm_restart_repair] == 0 &&
             [s -1 mm_cluster_merge] eq "none" && [mm_clusters_converged]
         } else {
-            fail "the target did not remove the keys of the failed import: [R 1 CLUSTER COUNTKEYSINSLOT $slot] keys"
+            fail "the clusters did not converge after the migration: [R 1 CLUSTER COUNTKEYSINSLOT $slot] keys on the target"
         }
-        assert_equal $merges0 [s 0 mm_cluster_merges]
+        assert_equal v9 [R 1 GET "{$tag}:m9"]
         set r5_new [mm_origin_id_of 5]
         assert_not_equal $r5_old $r5_new
         assert {$r5_old ni [mm_origin_ids 1]}
@@ -1943,6 +1987,50 @@ mm_start_two_clusters 2 2 2 0 {tags {"repl external:skip cluster"}} {
         } else {
             fail "the replica of the target does not have the same data"
         }
+    }
+
+    test "MM cluster: an import that fails during a merge of the target removes the keys of the slot after the merge" {
+        lassign [mm_tag_on 0 $used] tag slot
+        lappend used $slot
+        mm_fill_slot $ca 0 $tag
+        wait_for_condition 100 100 {
+            [mm_clusters_converged] && [s -5 mm_restart_repair] == 0 && [s -1 mm_cluster_merge] eq "none"
+        } else {
+            fail "the clusters did not converge before the migration"
+        }
+        set merges [s -1 mm_cluster_merges]
+        R 0 DEBUG SLOTMIGRATION PREVENT-PAUSE 1
+        R 0 CLUSTER MIGRATESLOTS SLOTSRANGE $slot $slot NODE $id1
+        mm_wait_migration_state 0 $slot waiting-to-pause
+        mm_wait_migration_state 1 $slot waiting-for-paused
+        assert_equal 21 [R 1 CLUSTER COUNTKEYSINSLOT $slot]
+        R 1 DEBUG MM-MERGE-LOAD-DELAY 3000
+        R 5 CONFIG REWRITE
+        exec kill -9 [srv -5 pid]
+        restart_server -5 true false
+        R 5 DEBUG MM-GC-PAUSE 1
+        wait_for_condition 200 50 {
+            [s -1 loading] eq 1
+        } else {
+            fail "the target does not merge from the restarted peer node"
+        }
+        R 0 CLUSTER CANCELSLOTMIGRATIONS
+        R 0 DEBUG SLOTMIGRATION PREVENT-PAUSE 0
+        wait_for_condition 200 100 {
+            [s -1 mm_cluster_merges] > $merges
+        } else {
+            fail "the merge of the target did not end"
+        }
+        R 1 DEBUG MM-MERGE-LOAD-DELAY 0
+        mm_wait_migration_state 1 $slot failed
+        wait_for_condition 200 100 {
+            [R 0 CLUSTER COUNTKEYSINSLOT $slot] == 21 && [R 1 CLUSTER COUNTKEYSINSLOT $slot] == 0 &&
+            [R 3 CLUSTER COUNTKEYSINSLOT $slot] == 0 && [s -5 mm_restart_repair] == 0 &&
+            [s -1 mm_cluster_merge] eq "none" && [mm_clusters_converged]
+        } else {
+            fail "the target did not remove the keys of the failed import: [R 1 CLUSTER COUNTKEYSINSLOT $slot] keys"
+        }
+        assert_equal [srv 0 port] [mm_slot_owner_port 0 $slot]
     }
 
     # The source A0 removes the log entries of a counter and an APPEND string with its GC (floor above the writes). The

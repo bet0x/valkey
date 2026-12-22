@@ -585,6 +585,8 @@ void debugCommand(client *c) {
             "    Multi-master: 1: send no data covers with PSYNC, so a full sync with merge from a peer has all keys.",
             "MM-MERGE-PER-KEY <0|1>",
             "    Multi-master: 1: a full sync with merge into a node with few keys merges each key, and does not take the key clocks of the peer as a whole.",
+            "MM-MERGE-LOAD-DELAY <ms>",
+            "    Multi-master: the load of a full sync with merge waits <ms> milliseconds at its start and processes events. 0: off.",
             "MM-DIGEST-CHECK",
             "    Multi-master: compute the MM digest again from the MVCC state and the data, and compare it with the kept digest.",
             "FORCE-FREE-PRIMARY-ASYNC <0|1>",
@@ -817,6 +819,15 @@ void debugCommand(client *c) {
         addReply(c, shared.ok);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "mm-merge-per-key") && c->argc == 3) {
         server.debug_mm_merge_per_key = atoi(objectGetVal(c->argv[2])) != 0;
+        addReply(c, shared.ok);
+    } else if (!strcasecmp(objectGetVal(c->argv[1]), "mm-merge-load-delay") && c->argc == 3) {
+        long long ms;
+        if (getLongLongFromObjectOrReply(c, c->argv[2], &ms, NULL) != C_OK) return;
+        if (ms < 0 || ms > 600000) {
+            addReplyError(c, "the delay must be 0 to 600000 ms");
+            return;
+        }
+        server.debug_mm_merge_load_delay = (int)ms;
         addReply(c, shared.ok);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "mm-stream-drop") && c->argc == 3) {
         long long count;

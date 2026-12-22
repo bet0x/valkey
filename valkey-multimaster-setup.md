@@ -1400,8 +1400,10 @@ Rules and limits:
    `valkey-cli --cluster reshard|rebalance --cluster-use-atomic-slot-migration`. The MVCC state of the slot (clocks,
    tombstones, element clocks, flush clocks) moves with the keys, and the writes that the peer clusters send to the
    source during the migration go to the target. Legacy migration (`CLUSTER SETSLOT <slot> MIGRATING|IMPORTING`, the
-   default of `valkey-cli --cluster reshard` and `--cluster fix`) is refused. A flush or a full sync with merge on a node
-   during a migration fails the migration: start it again. The user of the migration on the target (`AUTH` of
+   default of `valkey-cli --cluster reshard` and `--cluster fix`) is refused. A flush during a migration fails the
+   migration: start it again. A full sync with merge from a peer node waits on the source while the node exports slots
+   (`mm_cluster_merge:...,state=wait-export`), at most `repl-timeout` seconds; then the exports fail (start them again)
+   and the merge runs. On the target a merge keeps the import. The user of the migration on the target (`AUTH` of
    `CLUSTER MIGRATESLOTS`, or the default user) needs the `MVCCSTATE` command (category `@dangerous`).
 4. The clusters can be a full mesh (each cluster lists all other clusters) or a chain (A - B - C: A and C do not list
    each other). In a chain the middle cluster relays the writes of each end to the other end, with no config. See

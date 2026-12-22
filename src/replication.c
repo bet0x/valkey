@@ -10360,6 +10360,11 @@ int replicationMMMergeActive(void) {
     return server.active_replica && server.multi_master && server.mm_merging > 0;
 }
 
+/* Return 1 from the start to the end of a full sync with merge (its load and its steps after the load). */
+int replicationMMMergeLoading(void) {
+    return server.active_replica && server.multi_master && mm_merge_phase != MM_MERGE_PHASE_NONE;
+}
+
 /* A command that runs during a merge does not delete an expired key that the merge holds (mmMergeKeyHold()), and
  * after the load (reads only) no expired key: the key is not seen. */
 int replicationMMMergeKeepsExpired(serverDb *db, robj *key) {
@@ -10668,6 +10673,17 @@ static void mmYieldRegionEnd(void) {
 }
 
 static int mm_merge_load;
+void replicationMMMergeYieldUnit(void);
+
+/* Test only (DEBUG MM-MERGE-LOAD-DELAY): the load of a full sync with merge waits that many milliseconds at its start
+ * and processes events, as a long merge does. */
+static void mmMergeLoadDelay(void) {
+    monotime end = getMonotonicUs() + (monotime)server.debug_mm_merge_load_delay * 1000;
+    while (getMonotonicUs() < end) {
+        usleep(1000);
+        replicationMMMergeYieldUnit();
+    }
+}
 
 /* The load of the RDB of a full sync with merge starts (startLoading() with RDBFLAGS_MM_MERGE): the decode of the
  * multi-master state of the RDB during the load processes events as the merge does. */
@@ -10683,6 +10699,7 @@ void replicationMMMergeLoadStarts(void) {
     mm_merge_keys_count = 0;
     server.mm_merging++;
     mmYieldRegionStart();
+    if (server.debug_mm_merge_load_delay > 0) mmMergeLoadDelay();
 }
 
 /* The load that replicationMMMergeLoadStarts() marked ends (stopLoading()). After a failed load no merge step follows,
@@ -19326,9 +19343,12 @@ int replicationMMAckWaitsForDisk(const client *c) {
 
 /* Return 1 if the input of c waits while this node loads its data: a peer link of a multi-master node, and the primary
  * link of a node that applies the frames with the multi-master rules (a multi-master node, a plain or cluster replica
- * of one). RREPLAY and MVCCSTATE run during a load, so a frame could make a key that the load adds later. */
+ * of one). RREPLAY and MVCCSTATE run during a load, so a frame could make a key that the load adds later.
+ * Also the client of a slot import of a multi-master node, which keeps its imports in a merge (spec 008 C9): its
+ * commands would get LOADING and be lost, and its handoff would give the node the slots in the middle of the merge. */
 static int mmClientHeldInLoad(const client *c) {
     if (clientIsRReplayPeerLink(c)) return server.active_replica && server.multi_master;
+    if (c->slot_migration_job && isImportSlotMigrationJob(c->slot_migration_job)) return server.active_replica && server.multi_master;
     return c->flag.primary && replicationMMRules();
 }
 
@@ -26485,6 +26505,7 @@ typedef struct mmMergeSession {
     char eofmark[RDB_EOF_MARK_SIZE];
     char lastbytes[RDB_EOF_MARK_SIZE];
     time_t lastio;
+    time_t export_wait; /* Cluster mode: when the load started to wait for the slot exports of this node, 0 if it does not wait. */
 } mmMergeSession;
 
 static mmMergeSession *mm_merge = NULL;
@@ -26833,15 +26854,33 @@ static void mmMergeSessionReleaseTransfer(mmTransferHold *h) {
     h->n = 0;
 }
 
+/* Cluster mode: return 1 if the load of the merge session s waits because this node exports slots (spec 008 C9). The
+ * merge changes the keys of the slots of this node without the export stream, so an export would fail. The wait ends
+ * with the exports, or after repl-timeout seconds: then the exports fail and the merge starts. */
+static int mmMergeSessionWaitsForExports(mmMergeSession *s) {
+    if (!server.cluster_enabled || !clusterIsAnySlotExporting()) return 0;
+    if (s->export_wait == 0) {
+        s->export_wait = server.unixtime;
+        serverLog(LL_NOTICE, "MM merge from peer %s:%d: waits for the end of the slot exports of this node.", s->host, s->port);
+    }
+    if (server.unixtime - s->export_wait < server.repl_timeout) return 1;
+    serverLog(LL_WARNING, "MM merge from peer %s:%d: the slot exports of this node did not end in %d seconds. They fail, and the merge starts.",
+              s->host, s->port, server.repl_timeout);
+    clusterFailAllSlotExportsWithMessage("A multi-master merge waited longer than repl-timeout for the slot export");
+    return 0;
+}
+
 /* Merge the received RDB into the local data (the code of the full sync with merge). If the merge changed the data,
  * the replicas of this node do a full sync, and the AOF is rewritten. The keys that the merge changed are stamped
  * as one execution unit (postExecutionUnitOperations()), as for the other writers of the cron. Not during a pause of the replication (a manual
- * failover): the merge waits, so the replicas stay connected and the failover can complete. The load does not wait for
+ * failover): the merge waits, so the replicas stay connected and the failover can complete. It also waits while this
+ * node exports slots (mmMergeSessionWaitsForExports()). The load does not wait for
  * the primary link: a handshake to the primary stops (it does blocking reads in its handlers, the cron connects again),
  * and a running transfer from the primary waits for the end of the load (mmMergeSessionHoldTransfer()). */
 static void mmMergeSessionLoad(void) {
     mmMergeSession *s = mm_merge;
     if (isInsideYieldingLongCommand() || isPausedActions(PAUSE_ACTION_REPLICA)) return;
+    if (mmMergeSessionWaitsForExports(s)) return;
     if (!mmClusterProto() && server.primary_host && (server.repl_state == REPL_STATE_CONNECTING || replicaIsInHandshakeState()))
         cancelReplicationHandshake(0);
     mmTransferHold hold;
@@ -27264,7 +27303,7 @@ sds replicationMMClusterInfo(sds info) {
     info = replicationMMClusterWriterInfo(info);
     if (mm_merge)
         info = sdscatprintf(info, "mm_cluster_merge:peer=%s:%d,state=%s,bytes=%lld\r\n", mm_merge->host, mm_merge->port,
-                            mmMergeStateName(mm_merge->state), mm_merge->done);
+                            mm_merge->export_wait ? "wait-export" : mmMergeStateName(mm_merge->state), mm_merge->done);
     else
         info = sdscatprintf(info, "mm_cluster_merge:none\r\n");
     if (server.mm_peer_clusters == NULL) return info;
