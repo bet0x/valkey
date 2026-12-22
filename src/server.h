@@ -1391,6 +1391,8 @@ typedef struct mmFlowSource {
     int peer;             /* A replica: 1 if it is a multi-master peer (set each MM_FLOW_CHECK_MS). */
     long long lag_ms;     /* The apply lag of the link at the last check, in ms. */
     int acked;            /* A replica: 1 after its first REPLCONF ACK while online (its apply lag counts after it). */
+    int linked;           /* A replica: 1 if a forward link of its origin to this node connected (it is a peer). */
+    int link_checked;     /* A replica: 1 after the first check for a forward link of its origin (or a mark). */
     long long ack_us;     /* Time (us) of the last ACK. */
     long long start_us;   /* Time (us) of the first ACK after the link had no units without ACK. */
     long long lat_min_us; /* The lowest time (us) from the send of a unit to its ACK: the round trip of the link. */

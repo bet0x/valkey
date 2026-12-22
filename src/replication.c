@@ -19303,11 +19303,42 @@ static size_t mmFlowReplicaLimit(void) {
     return (size_t)limit;
 }
 
-/* Return 1 if the replica is a multi-master peer: its forward link to this node sent frames or a heartbeat. */
+/* Return 1 if the replica is a multi-master peer: a forward link of its origin to this node is connected (linked), or
+ * its forward link sent frames or a heartbeat (the origin has a direct link). The first check of a replica looks for a
+ * forward link that connected before the replica (mmPeerLinkOf()); a forward link that connects after it marks the
+ * replica (replicationMMFlowPeerLinkUp()). The first heartbeat of a forward link goes in replicationCron(), up to 1 s
+ * after the link is up and later on a peer that is busy: without the forward link, the stream to the peer does not
+ * hold the writes until then, and the peer does not count as a replica that must send ACKs (mmFlowPeersCheck()). */
 static int mmFlowReplicaIsPeer(client *r) {
-    if (r->repl_data->replica_uuid == NULL) return 0;
-    mmOriginProgress *p = mmOriginProgressLookup(r->repl_data->replica_uuid, 0);
+    ClientReplicationData *rd = r->repl_data;
+    if (rd->replica_uuid == NULL) return 0;
+    if (!rd->mm_flow.link_checked) {
+        rd->mm_flow.link_checked = 1;
+        if (mmPeerLinkOf(rd->replica_uuid)) rd->mm_flow.linked = 1;
+    }
+    if (rd->mm_flow.linked) return 1;
+    mmOriginProgress *p = mmOriginProgressLookup(rd->replica_uuid, 0);
     return p && p->direct;
+}
+
+/* Set linked (mmFlowReplicaIsPeer()) on each replica of this node whose origin ID is origin. */
+static void mmFlowReplicasLinked(const char *origin, int linked) {
+    listIter li;
+    listNode *ln;
+    listRewind(server.replicas, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        client *r = listNodeValue(ln);
+        if (r->repl_data == NULL || r->repl_data->replica_uuid == NULL || strcasecmp(r->repl_data->replica_uuid, origin)) continue;
+        r->repl_data->mm_flow.link_checked = 1;
+        r->repl_data->mm_flow.linked = linked;
+    }
+}
+
+/* The client c is a forward link of a peer now (REPLCONF capa rreplay-peer and REPLCONF uuid, in any order): the
+ * replicas of this node with the origin ID of the link are multi-master peers for the flow control. */
+static void replicationMMFlowPeerLinkUp(client *c) {
+    if (!server.active_replica || !server.multi_master || !clientIsRReplayPeerLink(c) || c->repl_data->replica_uuid == NULL) return;
+    mmFlowReplicasLinked(c->repl_data->replica_uuid, 1);
 }
 
 /* The high mark of the replication stream to a peer replica, in bytes (0: no limit). */
@@ -23938,6 +23969,7 @@ static void mmPeerClusterRemoveRuntimes(mmPeerCluster *pc) {
             if (p && mmClusterProto()) {
                 p->direct = 0;
                 p->updated = server.unixtime;
+                mmFlowReplicasLinked(runtime->peer_origin_id, 0);
             }
             listDelNode(server.upstream_runtime, ln);
             freeUpstreamRuntimeEntry(runtime);
@@ -27042,7 +27074,10 @@ void replconfCommand(client *c) {
             }
             if (c->repl_data->replica_uuid) sdsfree(c->repl_data->replica_uuid);
             c->repl_data->replica_uuid = sdsdup(uuid);
-            if (!strcasecmp(uuid, server.mm_origin_id)) replicationOriginIdConflict(c);
+            if (!strcasecmp(uuid, server.mm_origin_id))
+                replicationOriginIdConflict(c);
+            else
+                replicationMMFlowPeerLinkUp(c);
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "mm-echo-skip")) {
             long long boot = 0;
             if (!server.active_replica || !server.multi_master) {
@@ -27118,8 +27153,10 @@ void replconfCommand(client *c) {
                 c->repl_data->replica_capa |= REPLICA_CAPA_ZSTD;
             else if (!strcasecmp(objectGetVal(c->argv[j + 1]), REPLICA_CAPA_INBAND_REPL_STR))
                 c->repl_data->replica_capa |= REPLICA_CAPA_INBAND_REPL;
-            else if (!strcasecmp(objectGetVal(c->argv[j + 1]), REPLICA_CAPA_RREPLAY_PEER_STR))
+            else if (!strcasecmp(objectGetVal(c->argv[j + 1]), REPLICA_CAPA_RREPLAY_PEER_STR)) {
                 c->repl_data->replica_capa |= REPLICA_CAPA_RREPLAY_PEER;
+                replicationMMFlowPeerLinkUp(c);
+            }
             else if (!strcasecmp(objectGetVal(c->argv[j + 1]), REPLICA_CAPA_MM_ACK_STR))
                 c->repl_data->replica_capa |= REPLICA_CAPA_MM_ACK;
             else if (!strcasecmp(objectGetVal(c->argv[j + 1]), REPLICA_CAPA_MM_HOLD_ID_STR))

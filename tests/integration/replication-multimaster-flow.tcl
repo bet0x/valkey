@@ -542,6 +542,32 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         $link close
         wait_for_condition 100 50 {[mmf_info $A mm_flow_holding] == 0} else {fail "A still holds"}
     }
+
+    # The forward link of the peer sends no frame and no heartbeat (as in the first second of a link, or on a peer that
+    # is busy before its first replicationCron()): A has no direct progress of its origin. The replica is a peer because
+    # its forward link is connected: it does not read the stream, so A holds its writes by the apply lag of the stream.
+    test {MM flow: a peer replica holds the writes before the first heartbeat of its forward link} {
+        set id [string repeat 5e 20]
+        set link [mmf_peer_link -2 $id]
+        set s [mmf_old_replica -2 $id {mm-ack}]
+        wait_for_condition 100 50 {[regexp "state=online\[^\r\n\]*uuid=$id|uuid=$id\[^\r\n\]*state=online" [$A info replication]]} else {
+            fail "the replica is not online"
+        }
+        mmf_old_replica_ack -2 $s
+        assert_no_match "*id=$id,direct=1*" [$A info multimaster]
+        set tl [mmf_info $A mm_flow_time_lags]
+        set w [mmf_writes -2 20 {incr f:hb:c}]
+        wait_for_condition 100 20 {[mmf_info $A mm_flow_holding] == 1} else {
+            fail "the stream to the replica does not hold the writes"
+        }
+        assert_match "replica *" [mmf_info $A mm_flow_lag_link]
+        assert_morethan [mmf_info $A mm_flow_time_lags] $tl
+        assert_no_match "*id=$id,direct=1*" [$A info multimaster]
+        assert_equal 20 [mmf_read_all $w 20]
+        close $s
+        $link close
+        wait_for_condition 100 50 {[mmf_info $A mm_flow_holding] == 0} else {fail "A still holds"}
+    }
 }
 }
 }
