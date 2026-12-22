@@ -1381,7 +1381,10 @@ Rules and limits:
    frames that waits on any link or for a map (`mm_cluster_claim_clock`), and before the first contact merge in both
    directions a tombstone stays. When a link goes (the nodes have no common slot after a slot migration), the origin
    sends `REPLCONF mm-unlink`, so the other node no longer waits for its progress (`mm_cluster_unlinks_sent`,
-   `mm_cluster_unlinks_received`).
+   `mm_cluster_unlinks_received`). The reply also tells if the other node has a link to this node: when the maps of
+   the two clusters changed at different times, a node can link to a node that never links back. Such a node sends no
+   heartbeat, so this node removes its progress with its own link when the other node has no frame in flight
+   (`mm_cluster_unlink_peer_drops`).
 7. A failover in a peer cluster where the old primary does not come back: when the map shows that the slots of the old
    primary moved (it owns no slot of this node and its link is down), the frames that wait on the link to it go to the
    new owner of their slots ("queued frames go to the new owners" in the log), and the link goes. The next map read also

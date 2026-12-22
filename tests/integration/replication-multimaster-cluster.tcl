@@ -2710,3 +2710,45 @@ mm_start_two_clusters 1 0 1 1 {tags {"repl external:skip cluster"}} {
         assert_match "*mm_cluster_peer0:*,replicas=0*" [R 0 INFO replication multimaster]
     }
 }
+
+# Cluster A: R0 and R1. Cluster B: R2 and R3. A slot of R0 and R2 moves to R1 in A; R1 sees R2 as its owner in B and
+# links to R2. R2 reads the map of A only each hour: its slot moves to R3 before it sees R1 as an owner, so R2 never
+# links to R1. R1 then removes its link to R2 and must also remove the progress of R2 (008 C11, mm-unlink-peer).
+mm_start_two_clusters 2 0 2 0 {tags {"repl external:skip cluster"}} {
+    test "MM cluster: the progress of a peer node that never linked to this node goes with the link of this node" {
+        set slot 600
+        foreach i {0 1 3} { R $i CONFIG SET multi-master-peers-map-interval 1 }
+        R 2 CONFIG SET multi-master-peers-map-interval 3600
+        wait_for_condition 200 100 {
+            [mm_cluster_merges_done 0 4] && [s 0 mvcc_gc_progress_clock] > 0 && [s -1 mvcc_gc_progress_clock] > 0 &&
+            [s -2 mvcc_gc_progress_clock] > 0 && [s -3 mvcc_gc_progress_clock] > 0
+        } else {
+            fail "no GC by progress on the four primaries"
+        }
+        set r2 [mm_origin_id_of 2]
+        R 0 CLUSTER MIGRATESLOTS SLOTSRANGE $slot $slot NODE [R 1 CLUSTER MYID]
+        wait_for_condition 200 50 {
+            [mm_slot_owner_port 0 $slot] eq [srv -1 port] && [mm_slot_owner_port 1 $slot] eq [srv -1 port]
+        } else {
+            fail "the slot did not move in A: [R 0 CLUSTER GETSLOTMIGRATIONS]"
+        }
+        wait_for_condition 200 50 {
+            [lsearch [mm_origin_ids 1] $r2] >= 0 && [mm_cluster_merges_done 0 4]
+        } else {
+            fail "R1 did not link to R2: [R 1 INFO multimaster]"
+        }
+        R 2 CLUSTER MIGRATESLOTS SLOTSRANGE $slot $slot NODE [R 3 CLUSTER MYID]
+        wait_for_condition 200 50 {
+            [mm_slot_owner_port 2 $slot] eq [srv -3 port] && [mm_slot_owner_port 3 $slot] eq [srv -3 port]
+        } else {
+            fail "the slot did not move in B: [R 2 CLUSTER GETSLOTMIGRATIONS]"
+        }
+        set clock [s -2 mvcc_clock]
+        wait_for_condition 200 100 {
+            [lsearch [mm_origin_ids 1] $r2] < 0 && [s -1 mvcc_gc_progress_clock] > $clock && [s -3 mvcc_gc_progress_clock] > $clock
+        } else {
+            fail "R1 keeps the progress of R2, or the GC by progress of R1 and R3 stops: [R 1 INFO multimaster]"
+        }
+        assert_equal 1 [s -1 mm_cluster_unlink_peer_drops]
+    }
+}

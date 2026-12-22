@@ -1997,6 +1997,9 @@ typedef struct valkeyUpstreamRuntime {
     struct mmPeerCluster *mm_cluster;            /* Cluster mode: the peer cluster of this node. NULL if not known yet. */
     time_t mm_unlink_sent;                       /* Cluster mode: time of REPLCONF mm-unlink before the removal of the link, 0 if not sent. */
     int mm_unlinked;                             /* Cluster mode: 1 if the peer confirmed REPLCONF mm-unlink (or does not support it). */
+    int mm_unlink_peer_unsupported;              /* Cluster mode: 1 if the peer replied with an error to REPLCONF mm-unlink-peer: it gets mm-unlink. */
+    int mm_unlink_again;                         /* Cluster mode: the peer replied +MMUNLINKED wait: send mm-unlink-peer again. */
+    int mm_unlink_unlinked_peer;                 /* Cluster mode: the peer replied +MMUNLINKED none: its origin has no link to this node. */
     int mm_writer;                               /* A forward link of a writer replica to a node of its own cluster. */
     int mm_writer_accepted;                      /* The node answered +MMWRITER to REPLCONF mm-writer. */
     int mm_carry_known;                          /* Writer link: the node sends +MMCARRY (the frames of this node that it carries to the peer clusters). */

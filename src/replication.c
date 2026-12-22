@@ -2426,6 +2426,18 @@ static long long replicationMMAckOffset(long long reploff);
 static void mmGetackRequest(valkeyUpstreamRuntime *runtime, const char *buf, size_t len);
 static void mmPrimaryRestartNotice(valkeyUpstreamRuntime *runtime);
 
+/* +MMUNLINKED <state>, the reply to REPLCONF mm-unlink-peer (mmClusterUnlinkPeerState()): with "wait" the link sends
+ * mm-unlink-peer again after one second, so its progress of the peer origin goes when the frames of the peer are
+ * delivered. */
+static void mmClusterUnlinkPeerReply(valkeyUpstreamRuntime *runtime, const char *state, size_t len) {
+    if (len == 4 && !memcmp(state, "wait", 4)) {
+        runtime->mm_unlink_again = 1;
+        return;
+    }
+    runtime->mm_unlinked = 1;
+    runtime->mm_unlink_unlinked_peer = len == 4 && !memcmp(state, "none", 4);
+}
+
 static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
     if (runtime == NULL || runtime->replybuf == NULL) return C_OK;
     if (runtime->replybuf[0] != '\0') runtime->mm_flow.heard = (long long)(getMonotonicUs() / 1000);
@@ -2461,6 +2473,8 @@ static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
                     mmWriterCarryReply(runtime, runtime->replybuf + 9, line_len - 9);
                 } else if (line_len == 11 && !strncmp(runtime->replybuf, "+MMUNLINKED", 11)) {
                     runtime->mm_unlinked = 1;
+                } else if (line_len > 12 && !strncmp(runtime->replybuf, "+MMUNLINKED ", 12)) {
+                    mmClusterUnlinkPeerReply(runtime, runtime->replybuf + 12, line_len - 12);
                 } else if (line_len == 9 && !strncmp(runtime->replybuf, "+MMREPAIR", 9)) {
                     mmDivergenceRepairRequest(runtime);
                 } else if (line_len == 11 && !strncmp(runtime->replybuf, "+MMDIVERGED", 11)) {
@@ -2552,6 +2566,9 @@ static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
                 } else if (strstr(line, "mm-repair")) {
                     serverLog(LL_WARNING, "Upstream %s:%d does not support REPLCONF mm-repair: it cannot merge the frames of this node that it lost.",
                               runtime->host ? runtime->host : "?", runtime->port);
+                } else if (strstr(line, "mm-unlink-peer")) {
+                    runtime->mm_unlink_peer_unsupported = 1;
+                    runtime->mm_unlink_sent = 0;
                 } else if (strstr(line, "mm-unlink")) {
                     serverLog(LL_NOTICE, "Upstream %s:%d does not support REPLCONF mm-unlink. It keeps the progress of this node until mvcc-tombstone-max-age.",
                               runtime->host ? runtime->host : "?", runtime->port);
@@ -21172,6 +21189,7 @@ static void mmClusterNoteLost(mmPeerCluster *pc, unsigned long count) {
 static uint64_t mm_cluster_claim = 0;
 static unsigned long long mm_cluster_unlinks_sent = 0;
 static unsigned long long mm_cluster_unlinks_received = 0;
+static unsigned long long mm_cluster_unlink_peer_drops = 0;
 
 /* Lower the claim to the clock of a frame of this node that did not arrive yet. A clock of 0 (not known) holds the claim.
  * Relayed frames have their own claims (mmRelayClaimValue()). */
@@ -21272,6 +21290,40 @@ static void mmClusterUnlinkReceive(sds origin, unsigned long long claim) {
     serverLog(LL_NOTICE, "Origin %s removed its link to this node (clock %llu): its progress is removed.", origin, claim);
     mmCoverForget(origin, p);
     dictDelete(server.mm_origin_progress, origin);
+}
+
+/* The state of this node for the reply to REPLCONF mm-unlink-peer from origin:
+ * - "linked": a link of this node goes to the node of origin, so this node sends its heartbeats and its own mm-unlink
+ * - "wait": a link of this node has no origin ID yet, or a frame of this node is in flight (it can still go to that node)
+ * - "none": no frame of this node can go to that node now, so that node can remove the progress of this node */
+static const char *mmClusterUnlinkPeerState(const char *origin) {
+    int unknown = 0;
+    listIter li;
+    listNode *ln;
+    listRewind(server.upstream_runtime, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        valkeyUpstreamRuntime *runtime = listNodeValue(ln);
+        if (runtime->mm_writer) continue;
+        if (runtime->peer_origin_id == NULL && runtime->mm_prev_origin_id == NULL) unknown = 1;
+        if ((runtime->peer_origin_id && !strcasecmp(runtime->peer_origin_id, origin)) ||
+            (runtime->mm_prev_origin_id && !strcasecmp(runtime->mm_prev_origin_id, origin)))
+            return "linked";
+    }
+    return unknown || !mmClusterNoFramesInFlight() ? "wait" : "none";
+}
+
+/* The link runtime to a peer node goes after +MMUNLINKED none: the node had no link to this node and no frame of it was
+ * in flight, so no heartbeat and no mm-unlink of it comes. Remove the progress of its origin (made by +MMORIGIN of the
+ * link), as for a received mm-unlink. A later link of the origin makes it again with its first frame or heartbeat. */
+static void mmClusterUnlinkPeerDone(valkeyUpstreamRuntime *runtime) {
+    if (!runtime->mm_unlink_unlinked_peer || runtime->peer_origin_id == NULL) return;
+    mmOriginProgress *p = mmOriginProgressLookup(runtime->peer_origin_id, 0);
+    if (p == NULL) return;
+    mm_cluster_unlink_peer_drops++;
+    serverLog(LL_NOTICE, "Origin %s has no link to this node and no frame in flight: its progress is removed with the link %s:%d.",
+              runtime->peer_origin_id, runtime->host, runtime->port);
+    mmCoverForget(runtime->peer_origin_id, p);
+    dictDelete(server.mm_origin_progress, runtime->peer_origin_id);
 }
 
 /* ---- Synced origins and repair after a restart or a promotion (008 C7) ---- */
@@ -26057,14 +26109,18 @@ static int mmClusterUnlinkReady(valkeyUpstreamRuntime *runtime, int in_map) {
     if (runtime->mm_unlinked) return 1;
     if (!upstreamRuntimeLinkIsUp(runtime)) {
         runtime->mm_unlink_sent = 0;
+        runtime->mm_unlink_again = 0;
         return !in_map;
     }
-    if (runtime->mm_unlink_sent) return server.unixtime - runtime->mm_unlink_sent > server.repl_timeout;
+    if (runtime->mm_unlink_sent && !(runtime->mm_unlink_again && server.unixtime > runtime->mm_unlink_sent))
+        return server.unixtime - runtime->mm_unlink_sent > server.repl_timeout;
     if (!mmClusterNoFramesInFlight()) return 0;
+    runtime->mm_unlink_again = 0;
     char clock[32];
     int clock_len = ll2string(clock, sizeof(clock), (long long)mmClusterHeartbeatClock());
-    const char *argv[] = {"REPLCONF", "mm-unlink", clock};
-    size_t lens[] = {8, 9, (size_t)clock_len};
+    const char *cmd = runtime->mm_unlink_peer_unsupported ? "mm-unlink" : "mm-unlink-peer";
+    const char *argv[] = {"REPLCONF", cmd, clock};
+    size_t lens[] = {8, strlen(cmd), (size_t)clock_len};
     queueUpstreamForwardCommand(runtime->link_client, 3, argv, lens);
     runtime->mm_unlink_sent = server.unixtime;
     mm_cluster_unlinks_sent++;
@@ -26173,11 +26229,14 @@ static void mmClusterSyncTargets(void) {
         if (owner || queued) {
             runtime->mm_unlink_sent = 0;
             runtime->mm_unlinked = 0;
+            runtime->mm_unlink_again = 0;
+            runtime->mm_unlink_unlinked_peer = 0;
         } else {
             runtime->repair_pending = 0;
             if (mmClusterUnlinkReady(runtime, idx >= 0)) {
                 if (pc && idx < 0) mmPeerClusterGoneAdd(pc, runtime);
                 serverLog(LL_NOTICE, "Link %s:%d removed: the node owns no slot of this node.", runtime->host, runtime->port);
+                mmClusterUnlinkPeerDone(runtime);
                 listDelNode(server.upstream_runtime, ln);
                 freeUpstreamRuntimeEntry(runtime);
             }
@@ -26997,6 +27056,7 @@ sds replicationMMClusterInfo(sds info) {
                         "mm_cluster_claim_frozen:%d\r\n"
                         "mm_cluster_unlinks_sent:%llu\r\n"
                         "mm_cluster_unlinks_received:%llu\r\n"
+                        "mm_cluster_unlink_peer_drops:%llu\r\n"
                         "mm_cluster_unshared_db_frames:%llu\r\n"
                         "mm_cluster_merge_skipped_db_keys:%llu\r\n"
                         "mm_mesh_left_origins:%lu\r\n"
@@ -27006,7 +27066,7 @@ sds replicationMMClusterInfo(sds info) {
                         server.mm_cluster_moved_rejected, server.mm_cluster_moved_frames, mm_cluster_moved_lost, mm_cluster_merges,
                         mm_cluster_merge_failures, mm_cluster_merges_served, mm_cluster_synced ? dictSize(mm_cluster_synced) : 0,
                         (unsigned long long)mm_cluster_claim, mmClusterClaimHold(NULL), mm_cluster_unlinks_sent, mm_cluster_unlinks_received,
-                        mm_cluster_unshared_db_frames, server.mm_merge_skipped_db_keys, mmMeshLeftMarked(), mm_mesh_left_dropped,
+                        mm_cluster_unlink_peer_drops, mm_cluster_unshared_db_frames, server.mm_merge_skipped_db_keys, mmMeshLeftMarked(), mm_mesh_left_dropped,
                         mm_mesh_left_refused);
     info = mmRelayInfo(info);
     info = replicationMMClusterWriterInfo(info);
@@ -28975,6 +29035,17 @@ void replconfCommand(client *c) {
             }
             mmClusterUnlinkReceive(c->repl_data->replica_uuid, claim);
             addReplyStatus(c, "MMUNLINKED");
+            return;
+        } else if (!strcasecmp(objectGetVal(c->argv[j]), "mm-unlink-peer")) {
+            unsigned long long claim = 0;
+            sds v = objectGetVal(c->argv[j + 1]);
+            if (!mmClusterActive() || !clientIsRReplayPeerLink(c) || c->repl_data->replica_uuid == NULL ||
+                !string2ull(v, sdslen(v), &claim)) {
+                addReplyError(c, "REPLCONF mm-unlink-peer is valid only on a multi-master peer link in cluster mode");
+                return;
+            }
+            mmClusterUnlinkReceive(c->repl_data->replica_uuid, claim);
+            addReplyStatusFormat(c, "MMUNLINKED %s", mmClusterUnlinkPeerState(c->repl_data->replica_uuid));
             return;
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "mm-moved")) {
             long long moved_id = 0;
