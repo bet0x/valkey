@@ -1888,6 +1888,7 @@ typedef struct rreplayPendingFrame {
     int applied;       /* 1 if the peer applied the frame (+MMAPPLIED) and its ACK waits for the AOF of the peer. */
     int via_ref;       /* 1 if the frame was sent on the current connection as a reference frame through a via node. */
     int primary_moved; /* Writer replica: 1 if its primary answered -MMMOVED (it reset the keys of the frame on its replicas). */
+    int foreign;       /* A primary that was a writer replica: 1 if the keys of the frame went from it (another shard owns its slot). */
 } rreplayPendingFrame;
 
 /* Runtime state holder for configured upstreams. */

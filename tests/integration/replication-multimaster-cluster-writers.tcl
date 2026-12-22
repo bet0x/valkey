@@ -259,6 +259,51 @@ tags {"multimaster external:skip cluster"} {
         }
     }
 
+    # Cluster A: R0 and R1 primaries, R2 and R4 replicas of R0, R3 replica of R1. Cluster B: R5 primary.
+    mm_start_two_clusters 2 3 1 0 {} {
+        test "MM writer replica: a promoted writer replica sends a frame of a migrated slot to the owner of the slot" {
+            foreach i {2 3 4} { R $i READONLY }
+            mm_wr_on {2}
+            set w [mm_wr_client 2]
+            set slot 400
+            set k [mm_key_in_slot "prm" $slot]
+            R 0 CLIENT PAUSE 60000 WRITE
+            assert_equal OK [$w SET $k late]
+            assert_equal 2 [$w INCRBY "{$k}n" 2]
+            assert_morethan [getInfoProperty [R 2 INFO multimaster] mm_cluster_writer_queued] 0
+            R 0 CLUSTER MIGRATESLOTS SLOTSRANGE $slot $slot NODE [R 1 CLUSTER MYID]
+            wait_for_condition 200 50 {
+                [mm_wr_slot_owner 2 $slot] eq [srv -1 port] && [mm_wr_slot_owner 4 $slot] eq [srv -1 port]
+            } else {
+                fail "the slot did not move: [R 0 CLUSTER GETSLOTMIGRATIONS]"
+            }
+            $w close
+            R 2 CLUSTER FAILOVER TAKEOVER
+            wait_for_condition 200 50 {
+                [lindex [R 2 ROLE] 0] eq "master" && [lindex [R 4 ROLE] 2] == [srv -2 port] && [s -4 master_link_status] eq "up"
+            } else {
+                fail "R2 did not become the primary of R4: [R 4 ROLE]"
+            }
+            R 0 CLIENT UNPAUSE
+            wait_for_condition 200 50 {
+                [R 1 GET $k] eq "late" && [R 3 GET $k] eq "late" && [R 1 GET "{$k}n"] eq "2" &&
+                [R 5 GET $k] eq "late" && [R 5 GET "{$k}n"] eq "2"
+            } else {
+                fail "the frames of the promoted writer replica did not reach the owner of their slot: R1 [R 1 GET $k], R5 [R 5 GET $k]"
+            }
+            wait_for_condition 200 50 {
+                [lindex [R 0 ROLE] 0] eq "slave" && [s 0 master_link_status] eq "up"
+            } else {
+                fail "R0 did not become a replica of R2: [R 0 ROLE]"
+            }
+            mm_wr_wait_digest {1 3} "the shard of the owner"
+            mm_wr_wait_digest {2 4 0} "the shard of the promoted writer replica"
+            foreach i {2 4 0} { assert_equal 0 [R $i CLUSTER COUNTKEYSINSLOT $slot] }
+            assert_equal 2 [R 3 GET "{$k}n"]
+            assert_equal 2 [R 5 GET "{$k}n"]
+        }
+    }
+
     # Cluster A: R0 primary, R1 replica. Cluster B: R2 primary.
     mm_start_two_clusters 1 1 1 0 {} {
         test "MM writer replica: a restart of a writer replica with AOF keeps its confirmed writes and applies each one time" {

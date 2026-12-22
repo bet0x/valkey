@@ -1528,8 +1528,11 @@ How it works:
   delete) into its replication stream, so the replica does not keep keys of a slot that its shard does not own. A
   replica sends each write to its current primary first, also after a failover.
 - A failover: the promoted replica keeps its origin ID; its writes that wait for an acknowledgement go into its own
-  stream and to the peer clusters. The other writer replicas send their waiting writes to the new primary. Set the
-  config on the old primary (now a replica) if it must accept writes.
+  stream and to the peer clusters. A waiting write of a slot that moved to another shard goes to the owner of that
+  slot (it applies the write and sends it to the peer clusters), and the promoted replica deletes its own copy of the
+  keys (`mm_cluster_writer_queued` on the new primary shows such writes until the owner acknowledges them). The other
+  writer replicas send their waiting writes to the new primary. Set the config on the old primary (now a replica) if
+  it must accept writes.
 - The primary relays the writes of its writer replicas to the peer clusters, and floods relay records for their
   origins, so the GC by progress of the peer clusters waits for them (section 10.2).
 - A restart of a writer replica does a full sync. A shutdown (`SHUTDOWN`, SIGTERM) waits up to `shutdown-timeout`
