@@ -1308,6 +1308,31 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
       gets all frames and stays a copy of the node.
     - Delay with jitter alone did not slow the mesh, and a restart with a save (SIGTERM) continued with a partial sync
       2 s after the start, as without netem.
+34. Security: passwords and ACL users on the links between nodes. With `requirepass` (or a default user with a
+    password, or ACL users), set `primaryauth` (and `primaryuser` for an ACL user) on each node to a user that each
+    peer accepts. Each link that a node opens to a peer (primary link, forward link, writer link, link to a node of a
+    peer cluster, merge session, map read of a peer cluster, owner link) sends `AUTH [primaryuser] primaryauth` first.
+    - The local client of the outgoing forward link (and of the writer link and of the link to a node of a peer
+      cluster) is an internal client, as the primary link of a replica: no user (`user=(superuser)` in `CLIENT LIST`,
+      `cmd=NULL`), authenticated, and the output buffer limits of the `normal` class. So `requirepass` on a node does
+      not limit its own outgoing links: the limit of 1 KB of output for a client that never authenticated does not
+      apply to it, and `CLIENT KILL USER` does not match it. Before this fix (T-429), a burst of frames of more than
+      1 KB closed the forward links of a node with `requirepass` again and again.
+    - The peer runs the commands of a link as `primaryuser` (or the default user), with its ACL rules. The minimal
+      ACL user for the links of a standalone mesh (tested: a 3-node mesh with `requirepass`, a full sync with merge,
+      writes, Pub/Sub, an empty `ACL LOG` on each node):
+      ```
+      ACL SETUSER mmrepl on >secret -@all +psync +sync +replconf +ping +rreplay +mmpublish +replicaof
+      CONFIG SET primaryuser mmrepl
+      CONFIG SET primaryauth secret
+      ```
+      `+sync` is for the merge session, `+replicaof` for the repair request of a peer (REPLICAOF <this node> on the
+      forward link, `mm_first_contact_requests`). In cluster mode add `+cluster|myid +cluster|nodes +cluster|slots
+      +multimaster|myid +role` (map read of a peer cluster). With owned keys add `+hello +select`, the commands that
+      the clients run on the owned keys and the key patterns of the owned keys (`~id:*`), because the owner runs them
+      as this user. A command that the user cannot run gets `-NOPERM`: the link logs "Error reply on multi-master peer
+      link" and connects again, and `ACL LOG` of the peer shows the command.
+    - The `val-lab` configurations have no `requirepass`. Test a setup with passwords before production.
 
 ## 10) Multi-master between clusters (cluster mode)
 

@@ -2712,6 +2712,10 @@ static void discardUpstreamForwardReplies(connection *conn) {
     }
 }
 
+/* Connect handler of the outgoing link to an upstream (peer forward link, writer link, link to a node of a peer
+ * cluster). The local client of the link sends frames to the upstream and is internal: as server.primary, it has no
+ * user (no ACL restriction) and it is authenticated, so the output buffer limit of a client that never authenticated
+ * (REPLY_BUFFER_SIZE_UNAUTHENTICATED_CLIENT) does not close it when the default user has a password. */
 static void connectConfiguredUpstreamForwardLink(connection *conn) {
     valkeyUpstreamRuntime *runtime = connGetPrivateData(conn);
     if (runtime == NULL || runtime->forward_conn != conn) {
@@ -2737,6 +2741,7 @@ static void connectConfiguredUpstreamForwardLink(connection *conn) {
         runtime->repl_state = REPL_STATE_NONE;
         return;
     }
+    clientSetUser(link_client, NULL, 1);
 
     runtime->link_client = link_client;
     runtime->active_link = 1;
