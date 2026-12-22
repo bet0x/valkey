@@ -1015,6 +1015,11 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
     frame; only frames of the same process as the replica connection are left out, so a restarted node (also from an
     older RDB) gets them in full. `INFO multimaster`: `mm_loop_skip_frames`, `mm_loop_skip_bytes` (`mm_echo_skip_*`
     counts only the own frames of the replica).
+    The cost of a write. The node encodes each own frame one time: the replication stream, the forward link (also its
+    reference frame) and its replay queue use the same bytes. Each key has one entry for its key clock and its
+    tie-break (the keys of one frame share one copy of the tie-break). `INFO multimaster`: `mm_own_frame_encodes` (own
+    frames encoded), `mm_key_state_lookups` (lookups of the key clock table and of the pending epoch changes; a local
+    write of a new key does about 8). With `multi-master no` nothing of this runs.
 27. `WAIT` and `WAITAOF` on a node with a primary. A multi-master node accepts `WAIT` and `WAITAOF` also when it has a
     primary (a plain replica still gives the error of upstream). The node does not put `REPLCONF GETACK` in its
     replication stream: in a cycle of primaries (A and B replicate from each other) it goes round without end. When a

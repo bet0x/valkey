@@ -58,13 +58,17 @@
 #define MME_KEYS_MAX 1000000
 #define MME_OPEN_MAX 30
 
+/* The pending changes of one key in an execution unit: one allocation with the entry of mme.pending (de: the key is
+ * the composed key in name, the value points to the entry). */
 typedef struct mmePending {
+    dictEntry de;
     uint64_t clock;
     long long when;
     uint64_t delta;
     uint64_t cause;
     int stamped;
     int added;
+    char name[];
 } mmePending;
 
 typedef struct mmeKey {
@@ -237,6 +241,7 @@ static void mmeEnsureTotals(void) {
 
 #define MME_NO_TTL LLONG_MIN
 #define MME_WHEN_LOOKUP (LLONG_MIN + 1)
+#define MME_CLOCK_LOOKUP MM_EPOCH_CLOCK_LOOKUP
 #define MME_IDX_KEY 12
 
 /* The expire bucket of a key with the key clock clock and the absolute TTL when (ms, -1: none): the second of its expire
@@ -596,13 +601,63 @@ static void mmeEpochKeyChangedOld(mmeEpoch *e, sds mk) {
 
 /* ---------------------------------------------------------------------------------------------------------------- */
 
+static void mmePendingFree(void *entry) {
+    zfree(entry);
+}
+
+static dictType mmePendingDictType = {
+    .entryGetKey = dictEntryGetKey,
+    .hashFunction = dictSdsHash,
+    .keyCompare = dictSdsKeyCompare,
+    .entryDestructor = mmePendingFree,
+};
+
+/* Remove all pending entries. */
+static void mmePendingClear(void) {
+    if (mme.pending) dictEmpty(mme.pending, NULL);
+}
+
+/* The pending entry of the composed key mk, or NULL. */
+static mmePending *mmePendingFind(sds mk) {
+    if (mme.pending == NULL || dictSize(mme.pending) == 0) return NULL;
+    server.mm_key_state_lookups++;
+    void *found = NULL;
+    return hashtableFind(mme.pending, mk, &found) ? found : NULL;
+}
+
+/* The pending entry of the composed key mk: the one that exists, else a new entry (one probe of the table; created is
+ * then 1 and the caller sets the fields). NULL if there is no entry and create is 0, or the table is full: then the
+ * terms are computed again (mmEpochInvalidate()). */
+static mmePending *mmePendingGet(sds mk, int create, int *created) {
+    *created = 0;
+    if (mme.pending == NULL) mme.pending = dictCreate(&mmePendingDictType);
+    if (!create || dictSize(mme.pending) >= MME_PENDING_MAX) {
+        mmePending *pe = mmePendingFind(mk);
+        if (pe == NULL && create) mmEpochInvalidate();
+        return pe;
+    }
+    server.mm_key_state_lookups++;
+    hashtablePosition pos;
+    void *existing = NULL;
+    if (!hashtableFindPositionForInsert(mme.pending, mk, &pos, &existing)) return existing;
+    size_t len = sdslen(mk);
+    char type = sdsReqType(len);
+    size_t keysize = sdsReqSize(len, type);
+    mmePending *pe = zmalloc(sizeof(*pe) + keysize);
+    pe->de.key = sdswrite(pe->name, keysize, type, mk, len);
+    pe->de.v.val = pe;
+    hashtableInsertAtPosition(mme.pending, pe, &pos);
+    *created = 1;
+    return pe;
+}
+
 /* The terms are computed again before the next epoch (replicationMMEpochRebuild()): after a load, a merge, a flush, or
  * more pending keys than MME_PENDING_MAX in one execution unit. The tracked epochs are not valid. */
 void mmEpochInvalidate(void) {
     if (mme.slicing) mmeSliceStop();
     mme.dirty = 1;
     mme.flush_wait = 0;
-    if (mme.pending) dictEmpty(mme.pending, NULL);
+    mmePendingClear();
     mmeInvalidateEpochs();
 }
 
@@ -615,30 +670,22 @@ void mmEpochInvalidate(void) {
  * of its writes, and without a write the current clock. A change after the clock of a write of the key keeps that
  * clock: a node that applies frames late (two writes of a key in one unit) must not see them after the boundary.
  * added: the key had no term before this change (a new key), so its term at the end of the unit is the sum of its
- * changes (mmeSettleKey()). It counts only for the change that makes the entry. */
-static void mmeRoute(sds mk, uint64_t h, long long when, int added) {
+ * changes (mmeSettleKey()). It counts only for the change that makes the entry. clock: the key clock of the key for its
+ * window (mmeClockOf()) if the caller has it, else MME_CLOCK_LOOKUP. */
+static void mmeRoute(sds mk, uint64_t h, long long when, uint64_t clock, int added) {
     if (mme.slicing && !mmeScanPassed(mk)) return;
     uint64_t cause = mmeNow();
     mmeObserve(cause);
-    if (mme.pending == NULL) mme.pending = dictCreate(&sdsKeyHeapPointerValueDictType);
-    dictEntry *de = dictFind(mme.pending, mk);
-    mmePending *pe;
-    if (de) {
-        pe = dictGetVal(de);
-    } else {
-        if (h == 0) return;
-        if (dictSize(mme.pending) >= MME_PENDING_MAX) {
-            mmEpochInvalidate();
-            return;
-        }
-        pe = zmalloc(sizeof(*pe));
-        pe->clock = mmeClockOf(mk);
+    int created;
+    mmePending *pe = mmePendingGet(mk, h != 0, &created);
+    if (pe == NULL) return;
+    if (created) {
+        pe->clock = clock == MME_CLOCK_LOOKUP ? mmeClockOf(mk) : clock;
         pe->when = when == MME_WHEN_LOOKUP ? mmeExpireOf(mk) : when;
         pe->delta = 0;
         pe->cause = cause;
         pe->stamped = 0;
         pe->added = added;
-        dictAdd(mme.pending, sdsdup(mk), pe);
         server.mm_unit_work = 1;
     }
     if (!pe->stamped && cause > pe->cause) pe->cause = cause;
@@ -650,14 +697,14 @@ static void mmeRoute(sds mk, uint64_t h, long long when, int added) {
  * change added to the keyspace. */
 void mmEpochToggleKey(int dbid, const char *name, size_t len, uint64_t h, int added) {
     if (h == 0 || !mmeRouting()) return;
-    mmeRoute(mmeCompose(dbid, name, len), h, MME_WHEN_LOOKUP, added);
+    mmeRoute(mmeCompose(dbid, name, len), h, MME_WHEN_LOOKUP, MME_CLOCK_LOOKUP, added);
 }
 
 /* A list term changed by h (mm_list.c). It counts only for a key that exists. */
 void mmEpochToggleComposed(const char *mvcc_key, size_t len, uint64_t h) {
     if (h == 0 || !mmeRouting()) return;
     sds mk = mmeComposed(mvcc_key, len);
-    if (mmeExists(mk)) mmeRoute(mk, h, MME_WHEN_LOOKUP, 0);
+    if (mmeExists(mk)) mmeRoute(mk, h, MME_WHEN_LOOKUP, MME_CLOCK_LOOKUP, 0);
 }
 
 /* Stop (on 1) or start again (on 0) the changes, while a digest is computed again with the same result
@@ -671,22 +718,24 @@ void mmEpochPause(int on) {
 void mmEpochKeyClockChange(const char *mvcc_key, size_t len, uint64_t old_h, uint64_t new_h) {
     if (!mmeRouting()) return;
     sds mk = mmeComposed(mvcc_key, len);
-    if (mmeExists(mk)) mmeRoute(mk, old_h ^ new_h, MME_WHEN_LOOKUP, 0);
+    if (mmeExists(mk)) mmeRoute(mk, old_h ^ new_h, MME_WHEN_LOOKUP, MME_CLOCK_LOOKUP, 0);
 }
 
 /* A key was added (old NULL), replaced, or removed (val NULL) in db.c: its key clock, list and TTL terms count only
  * while it exists. A replace keeps the TTL of the key, so it changes nothing here. Call it after the key is in the table
  * and before the list hook for an add, after the list hook for a remove. The expire of a key (expired) is a change at
- * the expire clock of its TTL on all nodes, not at the time of this node. */
+ * the expire clock of its TTL on all nodes, not at the time of this node. The key is in the table here, so its TTL is
+ * the TTL of the object, and one lookup gives the hash of its key clock and its key clock for the window. */
 void mmEpochKeyChanged(serverDb *db, robj *key, robj *old, robj *val, int expired) {
     if ((old != NULL) == (val != NULL) || !mmeRouting() || db == NULL || db->id < 0 || server.db[db->id] != db) return;
     long long when = objectGetExpire(val ? val : old);
     sds name = objectGetVal(key);
     sds mk = mmeCompose(db->id, name, sdslen(name));
-    mmeRoute(mk, replicationMMKeyClockTerm(mk) ^ mmListKeyTerm(mk) ^ replicationMMTtlTerm(mk, when), MME_WHEN_LOOKUP, old == NULL);
-    if (!expired || val != NULL || when < 0 || mme.pending == NULL) return;
-    dictEntry *de = dictFind(mme.pending, mk);
-    mmePending *pe = de ? dictGetVal(de) : NULL;
+    uint64_t clock = 0;
+    uint64_t kc = replicationMMKeyClockTermOf(mk, &clock);
+    mmeRoute(mk, kc ^ mmListKeyTerm(mk) ^ replicationMMTtlTerm(mk, when), when, clock, old == NULL);
+    if (!expired || val != NULL || when < 0) return;
+    mmePending *pe = mmePendingFind(mk);
     uint64_t at = mmExpireClock(when);
     if (pe && (!pe->stamped || at > pe->cause)) {
         pe->cause = at;
@@ -700,7 +749,7 @@ void mmEpochExpireChanged(serverDb *db, robj *key, long long old_when, long long
     if (old_when == new_when || !mmeRouting() || db == NULL || db->id < 0 || server.db[db->id] != db) return;
     sds name = objectGetVal(key);
     sds mk = mmeCompose(db->id, name, sdslen(name));
-    mmeRoute(mk, replicationMMTtlTerm(mk, old_when) ^ replicationMMTtlTerm(mk, new_when), old_when, 0);
+    mmeRoute(mk, replicationMMTtlTerm(mk, old_when) ^ replicationMMTtlTerm(mk, new_when), old_when, MME_CLOCK_LOOKUP, 0);
 }
 
 /* End the changes of one key: a key in another window or another expire bucket moves with its full term. A key of the
@@ -763,7 +812,7 @@ void mmEpochSettle(void) {
             while ((de = dictNext(di)) != NULL) mmeSettleKey(dictGetKey(de), dictGetVal(de));
             dictReleaseIterator(di);
         }
-        dictEmpty(mme.pending, NULL);
+        mmePendingClear();
     }
     mme.unit_ts = 0;
 }
@@ -780,6 +829,18 @@ void mmEpochSettle(void) {
  * Call it for each frame, also if it did not change the data: all nodes exclude the same keys. */
 void mmEpochWriteTouched(struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts) {
     if (!mmeRouting() || cmd == NULL || dbid < 0) return;
+    getKeysResult result;
+    initGetKeysResult(&result);
+    int numkeys = getKeysFromCommandWithSpecs(cmd, argv, argc, GET_KEYSPEC_DEFAULT, &result);
+    mmEpochWriteTouchedKeys(argv, argc, result.keys, numkeys, NULL, dbid, ts);
+    getKeysFreeResult(&result);
+}
+
+/* mmEpochWriteTouched() with the keys of the write (getKeysFromCommandWithSpecs()) and, if clocks is not NULL, the key
+ * clock of each key for its window (as mmeClockOf() gives it now, MM_EPOCH_CLOCK_LOOKUP: not known): the stamp of a
+ * local write gives them (mvccStampCommandKeys()), so the keys and their key clocks are not found again. */
+void mmEpochWriteTouchedKeys(robj **argv, int argc, const keyReference *keys, int numkeys, const uint64_t *clocks, int dbid, uint64_t ts) {
+    if (!mmeRouting() || dbid < 0) return;
     if (ts == 0) ts = mmeNow();
     mmeObserve(ts);
     if (ts > mme.unit_ts) mme.unit_ts = ts;
@@ -788,22 +849,18 @@ void mmEpochWriteTouched(struct serverCommand *cmd, robj **argv, int argc, int d
     for (int i = 0; i < mme.nep; i++)
         if (mme.ep[i].valid && ts < mmeBoundary(&mme.ep[i])) any = 1;
     if (!any && !pending) return;
-    getKeysResult result;
-    initGetKeysResult(&result);
-    int numkeys = getKeysFromCommandWithSpecs(cmd, argv, argc, GET_KEYSPEC_DEFAULT, &result);
     for (int k = 0; k < numkeys; k++) {
-        int pos = result.keys[k].pos;
-        if (pos < 0 || pos >= argc || (result.keys[k].flags & CMD_KEY_RO) || !sdsEncodedObject(argv[pos])) continue;
+        int pos = keys[k].pos;
+        if (pos < 0 || pos >= argc || (keys[k].flags & CMD_KEY_RO) || !sdsEncodedObject(argv[pos])) continue;
         sds name = objectGetVal(argv[pos]);
         sds mk = mmeCompose(dbid, name, sdslen(name));
-        dictEntry *pde = pending ? dictFind(mme.pending, mk) : NULL;
-        mmePending *pe = pde ? dictGetVal(pde) : NULL;
+        mmePending *pe = pending ? mmePendingFind(mk) : NULL;
         if (pe && (!pe->stamped || ts > pe->cause)) {
             pe->cause = ts;
             pe->stamped = 1;
         }
         if (!any) continue;
-        uint64_t clock = mmeClockOf(mk);
+        uint64_t clock = clocks && clocks[k] != MME_CLOCK_LOOKUP ? clocks[k] : mmeClockOf(mk);
         long long w = mmeWin(clock);
         if (pe && mmeWin(pe->clock) < w) w = mmeWin(pe->clock);
         for (int i = 0; i < mme.nep; i++) {
@@ -825,16 +882,14 @@ void mmEpochWriteTouched(struct serverCommand *cmd, robj **argv, int argc, int d
             }
         }
     }
-    getKeysFreeResult(&result);
 }
 
 /* A write with the clock ts of the key name in the database dbid applied after mmEpochWriteTouched() saw its frame: a
  * frame that waited in the pending entries of the key (mm_ops.c). The changes of the key get ts as their cause, not the
  * time of the apply or the clocks of other frames of the execution unit. */
 void mmEpochWriteApplied(int dbid, const char *name, size_t len, uint64_t ts) {
-    if (!mmeRouting() || dbid < 0 || ts == 0 || mme.pending == NULL) return;
-    dictEntry *de = dictFind(mme.pending, mmeCompose(dbid, name, len));
-    mmePending *pe = de ? dictGetVal(de) : NULL;
+    if (!mmeRouting() || dbid < 0 || ts == 0) return;
+    mmePending *pe = mmePendingFind(mmeCompose(dbid, name, len));
     if (pe && (!pe->stamped || ts > pe->cause)) {
         pe->cause = ts;
         pe->stamped = 1;
@@ -1201,7 +1256,7 @@ static void mmeSliceBegin(void) {
     mmeIdxDrop(&mme.win, -1, NULL, LLONG_MAX);
     mmeIdxDrop(&mme.ex, -1, NULL, LLONG_MAX);
     mme.flush_wait = 0;
-    if (mme.pending) dictEmpty(mme.pending, NULL);
+    mmePendingClear();
     mmeInvalidateEpochs();
     mmeSetLine(mmeWin(mmeNow()) - 1);
     mmeScanSeek(0, -1);
@@ -1411,7 +1466,7 @@ static void mmeReset(void) {
     for (int i = 0; i < mme.nres; i++) mmeResultFree(&mme.res[i]);
     mme.nres = 0;
     mme.flush_wait = 0;
-    if (mme.pending) dictEmpty(mme.pending, NULL);
+    mmePendingClear();
     zfree(mme.view);
     zfree(mme.since);
     mme.view = NULL;

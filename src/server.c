@@ -7108,6 +7108,7 @@ static sds genMultiMasterInfoString(sds info) {
             "mvcc_key_clock_entries:%lu\r\n", replicationMMKeyClockCount(server.mvcc_key_clock),
             "mvcc_key_tie_break_entries:%lu\r\n", replicationMMKeyTieBreakCount(server.mvcc_key_clock),
             "mvcc_key_elems_entries:%lu\r\n", server.mvcc_key_elems ? dictSize(server.mvcc_key_elems) : 0,
+            "mm_key_state_lookups:%llu\r\n", server.mm_key_state_lookups,
             "mvcc_slot_flush_clocks:%lu\r\n", replicationMVCCSlotFlushClockCount(),
             "mvcc_sequence_repairs:%llu\r\n", server.mvcc_sequence_repairs,
             "mvcc_type_conflicts:%llu\r\n", server.mvcc_type_conflicts,

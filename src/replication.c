@@ -3188,7 +3188,16 @@ static inline char *mvccKcTie(dict *d, const sds mk) {
     return e ? e->tie_break : NULL;
 }
 
-static void mvccStampCommandKeys(struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break);
+/* The keys of a stamped write and the key clock of each key for its window in the epoch digest after the stamp
+ * (MM_EPOCH_CLOCK_LOOKUP: not known), for mmEpochWriteTouchedKeys(). numkeys -1: the stamp did not take the keys. */
+typedef struct mvccStampKeys {
+    getKeysResult result;
+    int numkeys;
+    uint64_t clocks[MAX_KEYS_BUFFER];
+    uint64_t *heap_clocks;
+} mvccStampKeys;
+
+static void mvccStampCommandKeys(struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break, mvccStampKeys *out);
 static int mvcc_aof_paused;
 static void mmAofMarkSeen(sds state);
 static void mmAofDataCoverLoad(sds value);
@@ -9177,6 +9186,7 @@ const char *replicationMMKeyClockEntryTieBreak(dictEntry *de) {
 
 static mvccKeyClockEntry *mvccKcFind(dict *d, const sds mk) {
     void *found = NULL;
+    if (d == server.mvcc_key_clock) server.mm_key_state_lookups++;
     return hashtableFind(d, mk, &found) ? found : NULL;
 }
 
@@ -9192,6 +9202,7 @@ static mvccKeyClockEntry *mvccKcGet(dict *d, const char *mk, size_t len) {
     hashtablePosition pos;
     void *existing = NULL;
     mvccKeyClockEntry *e;
+    if (d == server.mvcc_key_clock) server.mm_key_state_lookups++;
     if (!hashtableFindPositionForInsert(d, lookup, &pos, &existing)) {
         e = existing;
     } else {
@@ -9246,6 +9257,7 @@ static int mvccKcDelete(dict *d, const sds mk) {
 /* Take the entry of the composed key mk out of d without a free (mvccKcInsert() puts it into a table again), or NULL. */
 static mvccKeyClockEntry *mvccKcPop(dict *d, const sds mk) {
     void *popped = NULL;
+    if (d == server.mvcc_key_clock) server.mm_key_state_lookups++;
     if (!hashtablePop(d, mk, &popped)) return NULL;
     mvccKeyClockEntry *e = popped;
     mvccKeyClockCounts *c = mvccKcCounts(d);
@@ -9462,15 +9474,16 @@ uint64_t replicationMVCCGetKeyClock(int dbid, robj *key) {
 
 /* Set the clock of a key (not if ts is 0) and its tie-break (NULL removes it), and update the digest. The key has one
  * entry for its clock and its tie-break (one lookup), the entry keeps the hash of the key, and the tie-break is shared
- * with its hash (mvccTieShare()): the digest changes by the hash of the old and of the new entry. */
-static void mvccSetKeyClockAndTieBreak(int dbid, robj *keyobj, uint64_t ts, const char *tie_break) {
+ * with its hash (mvccTieShare()): the digest changes by the hash of the old and of the new entry. Return the key clock
+ * of the key for its window in the epoch digest after the change (replicationMMKeyClockWindowClock()). */
+static uint64_t mvccSetKeyClockAndTieBreak(int dbid, robj *keyobj, uint64_t ts, const char *tie_break) {
     dict *d = server.mvcc_key_clock;
-    if (keyobj == NULL || dbid < 0 || d == NULL) return;
+    if (keyobj == NULL || dbid < 0 || d == NULL) return 0;
     mvccMarkKey(dbid, keyobj);
 
     sds key = mvccLookupKey(dbid, keyobj);
     mvccKeyClockEntry *e = ts || tie_break ? mvccKcGet(d, key, sdslen(key)) : mvccKcFind(d, key);
-    if (e == NULL) return;
+    if (e == NULL) return 0;
     char *tie = tie_break ? mvccTieShare(tie_break) : NULL;
     uint64_t old_h = mvccKcTerm(e);
     uint64_t new_h = mvccKcTermOf(e->key_hash, ts ? ts : (e->has_clock ? e->clock : 0), tie);
@@ -9478,8 +9491,10 @@ static void mvccSetKeyClockAndTieBreak(int dbid, robj *keyobj, uint64_t ts, cons
     mvccDigestToggle(key, old_h);
     if (ts) mvccKcSetClock(d, e, ts);
     mvccKcTakeTie(d, e, tie);
+    uint64_t window = e->has_clock && !mvccKcMadeOver(e) ? e->clock : 0;
     if (!e->has_clock && e->tie_break == NULL) mvccKcDelete(d, key);
     mvccDigestToggle(key, new_h);
+    return window;
 }
 
 void replicationMVCCSetKeyClock(int dbid, robj *key, uint64_t ts) {
@@ -12220,7 +12235,7 @@ void replicationMVCCKeyExpireDeleted(int dbid, robj *keyobj, long long when) {
     uint64_t ts = mmExpireClock(when);
     if (!mvccKeyIsFresh(dbid, keyobj, ts, "")) return;
     robj *argv[2] = {shared.del, keyobj};
-    mvccStampCommandKeys(lookupCommand(argv, 2), argv, 2, dbid, ts, "");
+    mvccStampCommandKeys(lookupCommand(argv, 2), argv, 2, dbid, ts, "", NULL);
 }
 
 /* Send an expire of this node (the key reached its absolute TTL when, in ms) to the peers as an MMEXPIRED frame, so that
@@ -16280,7 +16295,7 @@ static void mvccStampFoldClock(int dbid, robj *key, uint64_t ts, const char *tie
     robj **argv = mvccArgv(argc, del ? "DEL" : "RESTORE", name);
     decrRefCount(name);
     if (!del) argv[2] = createStringObject("0", 1);
-    mvccStampCommandKeys(lookupCommand(argv, argc), argv, argc, dbid, ts, tie_break);
+    mvccStampCommandKeys(lookupCommand(argv, argc), argv, argc, dbid, ts, tie_break, NULL);
     freeOwnedArgvVector(argv, argc);
     if (del && exists) mvccMarkKeyClockMadeOver(dbid, key);
     if (ts > server.mvcc_clock) server.mvcc_clock = ts;
@@ -17562,7 +17577,12 @@ static void mvccStreamLastAddSetId(int dbid, robj **argv, int argc, uint64_t ts,
  * A list write, and a stream write that is not an element write (XSETID), change only the key and value clocks.
  * MVCCRESTORE gives the key the clock of its mvcc-ts argument, not the clock of the frame: the restored value keeps its
  * own clock, so a write that is newer than it and older than the frame still wins. */
-static void mvccStampCommandKeys(struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break) {
+static void mvccStampCommandKeys(struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break, mvccStampKeys *out) {
+    if (out) {
+        initGetKeysResult(&out->result);
+        out->numkeys = -1;
+        out->heap_clocks = NULL;
+    }
     if (ts == 0 || dbid < 0 || cmd == NULL || mmOpsIsOp(cmd) || cmd->proc == mmfoldCommand || cmd->proc == mmexpiredCommand) return;
     long long restore_ts = 0;
     if (cmd->proc == mvccrestoreCommand && argc > 4 && getLongLongFromObject(argv[4], &restore_ts) == C_OK && restore_ts > 0)
@@ -17572,27 +17592,36 @@ static void mvccStampCommandKeys(struct serverCommand *cmd, robj **argv, int arg
         return;
     }
 
-    getKeysResult result;
-    initGetKeysResult(&result);
-    int numkeys = getKeysFromCommandWithSpecs(cmd, argv, argc, GET_KEYSPEC_DEFAULT, &result);
+    getKeysResult local;
+    getKeysResult *rp = out ? &out->result : &local;
+    if (out == NULL) initGetKeysResult(&local);
+    int numkeys = getKeysFromCommandWithSpecs(cmd, argv, argc, GET_KEYSPEC_DEFAULT, rp);
+    keyReference *keys = rp->keys;
+    uint64_t *clocks = NULL;
+    if (out) {
+        out->numkeys = numkeys > 0 ? numkeys : 0;
+        clocks = numkeys <= MAX_KEYS_BUFFER ? out->clocks : (out->heap_clocks = zmalloc(sizeof(uint64_t) * numkeys));
+        for (int i = 0; i < numkeys; i++) clocks[i] = MM_EPOCH_CLOCK_LOOKUP;
+    }
     if (numkeys <= 0) {
-        getKeysFreeResult(&result);
+        if (out == NULL) getKeysFreeResult(&local);
         return;
     }
 
     int sequence = mvccIsSequenceWrite(cmd) || cmd->group == COMMAND_GROUP_STREAM;
     for (int i = 0; i < numkeys; i++) {
-        int pos = result.keys[i].pos;
-        if (pos < 0 || pos >= argc || (result.keys[i].flags & CMD_KEY_RO)) continue;
+        int pos = keys[i].pos;
+        if (pos < 0 || pos >= argc || (keys[i].flags & CMD_KEY_RO)) continue;
         if (sequence) {
             mvccStampSequenceKey(dbid, argv[pos], mvccCommandKeyType(cmd), ts, tie_break);
             if (cmd->proc == xsetidCommand) mvccStreamLastAddSetId(dbid, argv, argc, ts, tie_break);
             continue;
         }
         mvccKeyElems *e = mvccGetKeyElems(dbid, argv[pos], 0);
-        if (mvccWriteSetsKeyTTL(cmd, argv, argc, result.keys[i].flags) && (e == NULL || mvccClockIsNewer(ts, tie_break, &e->meta))) {
-            mvccSetKeyClockAndTieBreak(dbid, argv[pos], ts, tie_break);
-            mvccDropKeyElems(dbid, argv[pos]);
+        if (mvccWriteSetsKeyTTL(cmd, argv, argc, keys[i].flags) && (e == NULL || mvccClockIsNewer(ts, tie_break, &e->meta))) {
+            uint64_t window = mvccSetKeyClockAndTieBreak(dbid, argv[pos], ts, tie_break);
+            if (clocks) clocks[i] = window;
+            if (e) mvccDropKeyElems(dbid, argv[pos]);
             continue;
         }
         if (e == NULL) e = mvccGetKeyElems(dbid, argv[pos], 1);
@@ -17608,12 +17637,20 @@ static void mvccStampCommandKeys(struct serverCommand *cmd, robj **argv, int arg
         }
         e->type = o ? o->type : -1;
         if (mvccClockIsNewer(ts, tie_break, &e->key)) {
-            mvccSetKeyClockAndTieBreak(dbid, argv[pos], ts, tie_break);
+            uint64_t window = mvccSetKeyClockAndTieBreak(dbid, argv[pos], ts, tie_break);
+            if (clocks) clocks[i] = window;
             mvccClockSet(&e->key, ts, tie_break);
         }
     }
 
-    getKeysFreeResult(&result);
+    if (out == NULL) getKeysFreeResult(&local);
+}
+
+/* Free the keys of a stamp (mvccStampCommandKeys()). */
+static void mvccStampKeysFree(mvccStampKeys *sk) {
+    getKeysFreeResult(&sk->result);
+    zfree(sk->heap_clocks);
+    sk->heap_clocks = NULL;
 }
 
 /* Return 1 if a SET in a replay frame has a relative TTL (EX or PX). Only absolute TTLs are accepted in replay traffic. */
@@ -25231,8 +25268,16 @@ void replicationFeedPrimaryWithRReplay(int dictid, robj **argv, int argc) {
     if (mvcc_ts > server.mm_frame_clock) server.mm_frame_clock = mvcc_ts;
     char replay_tie_break[CONFIG_RUN_ID_SIZE + 32];
     snprintf(replay_tie_break, sizeof(replay_tie_break), "%s:%llu", server.mm_origin_id, replay_id);
-    mvccStampCommandKeys(payload_cmd, payload_argv, payload_argc, dictid, mvcc_ts, replay_tie_break);
-    if (server.mm_content_tracking) mmEpochWriteTouched(payload_cmd, payload_argv, payload_argc, dictid, mvcc_ts);
+    mvccStampKeys stamped;
+    mvccStampCommandKeys(payload_cmd, payload_argv, payload_argc, dictid, mvcc_ts, replay_tie_break, &stamped);
+    if (server.mm_content_tracking) {
+        if (stamped.numkeys >= 0)
+            mmEpochWriteTouchedKeys(payload_argv, payload_argc, stamped.result.keys, stamped.numkeys,
+                                    stamped.heap_clocks ? stamped.heap_clocks : stamped.clocks, dictid, mvcc_ts);
+        else
+            mmEpochWriteTouched(payload_cmd, payload_argv, payload_argc, dictid, mvcc_ts);
+    }
+    mvccStampKeysFree(&stamped);
     mvccExpireNoteLocalWrite(payload_cmd, payload_argv, payload_argc, dictid, mvcc_ts);
     if (mmFuncIsPayload(payload_cmd)) mmFuncStampLocal(payload_cmd, payload_argv, payload_argc, mvcc_ts, replay_tie_break);
     if (mvccIsFlushCommand(payload_cmd)) {
@@ -28112,7 +28157,7 @@ static int rreplayApplyPayloadLWW(client *c, struct serverCommand *payload_cmd, 
         int stamp = 0;
         exec_payload_argv = mvccBuildStreamSetIdPayload(payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break, &stamp, &exec_payload_argc);
         if (exec_payload_argv == NULL && stamp) {
-            mvccStampCommandKeys(payload_cmd, payload_argv, payload_argc, dbid, mvcc_ts, replay_tie_break);
+            mvccStampCommandKeys(payload_cmd, payload_argv, payload_argc, dbid, mvcc_ts, replay_tie_break, NULL);
             return RREPLAY_APPLY_RELAY;
         }
         if (exec_payload_argv == NULL) return RREPLAY_APPLY_STALE;
@@ -28191,7 +28236,7 @@ static int rreplayApplyPayloadLWW(client *c, struct serverCommand *payload_cmd, 
     mvccExpireHoldEnd(&hold);
     server.cmd_time_snapshot = time_snapshot;
     if (!mmListIsOp(payload_cmd)) mvccListNativeWrites(payload_cmd, exec_payload_argv, exec_payload_argc, (int)dbid);
-    mvccStampCommandKeys(payload_cmd, exec_payload_argv, exec_payload_argc, dbid, mvcc_ts, replay_tie_break);
+    mvccStampCommandKeys(payload_cmd, exec_payload_argv, exec_payload_argc, dbid, mvcc_ts, replay_tie_break, NULL);
     mmListResolvePending(mvcc_ts, replay_tie_break);
     mvccApplyKeyTTLRegister(payload_cmd, exec_payload_argv, exec_payload_argc, (int)dbid, mvcc_ts, replay_tie_break);
     mvccOldWriteRestore(list_saved, (int)dbid, mvcc_ts, replay_tie_break);

@@ -15,6 +15,7 @@ struct serverObject;
 struct serverCommand;
 
 #define MM_EPOCH_US 1000000ULL
+#define MM_EPOCH_CLOCK_LOOKUP UINT64_MAX
 
 void mmEpochToggleKey(int dbid, const char *name, size_t len, uint64_t h, int added);
 void mmEpochToggleComposed(const char *mvcc_key, size_t len, uint64_t h);
@@ -29,6 +30,7 @@ void mmEpochFlushSurvivor(int dbid, struct serverObject *key);
 void mmEpochFlushEnd(void);
 
 void mmEpochWriteTouched(struct serverCommand *cmd, struct serverObject **argv, int argc, int dbid, uint64_t ts);
+void mmEpochWriteTouchedKeys(struct serverObject **argv, int argc, const keyReference *keys, int numkeys, const uint64_t *clocks, int dbid, uint64_t ts);
 void mmEpochWriteApplied(int dbid, const char *name, size_t len, uint64_t ts);
 
 void mmEpochRebuildBegin(void);

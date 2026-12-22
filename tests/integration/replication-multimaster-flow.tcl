@@ -1468,6 +1468,23 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         assert_equal [mmf_info $A mm_digest] [mmf_info $B mm_digest]
     }
 
+    test {MM write path: a local write looks up the key state of each new key at most 10 times} {
+        set cmd {mset}
+        for {set k 0} {$k < 10} {incr k} { lappend cmd r:look:@:$k v@ }
+        set before [mmf_count $A mm_key_state_lookups]
+        assert_equal OK [mmf_read_all [mmf_writes -1 100 $cmd] 100]
+        set per_key [expr {double([mmf_count $A mm_key_state_lookups] - $before) / 1000}]
+        assert {$per_key > 0 && $per_key <= 10}
+        wait_for_condition 100 50 {[$B get r:look:99:9] eq {v99} && [status $A mm_pending_frames] == 0} else {
+            fail "the peer did not get and ACK the writes"
+        }
+        assert_equal [$A dbsize] [$B dbsize]
+        assert_equal OK [$A debug mm-digest-check]
+        assert_equal [mmf_info $A mm_digest] [mmf_info $B mm_digest]
+        assert_equal [mmf_info $A mvcc_key_clock_entries] [mmf_info $B mvcc_key_clock_entries]
+        assert_equal [mmf_info $A mvcc_key_tie_break_entries] [mmf_info $B mvcc_key_tie_break_entries]
+    }
+
     test {MM ref: no write is lost when the stream or the forward link of a peer drops under writes} {
         set w [mmf_writes -1 4000 {incr r:drop}]
         after 20
