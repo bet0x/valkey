@@ -1,0 +1,268 @@
+# Writer replicas in a cluster (multi-master-cluster-replica-writes). See val-specs/specs/008-cluster-mode.md C15.
+
+# Return 1 if node idx (R index) is a ready writer replica.
+proc mm_wr_ready {idx} {
+    return [expr {[getInfoProperty [R $idx INFO replication multimaster] mm_cluster_writer_ready] eq 1}]
+}
+
+# Return 1 if the nodes of idxs (R index) have the same DEBUG DIGEST.
+proc mm_wr_same_digest {idxs} {
+    set d [R [lindex $idxs 0] DEBUG DIGEST]
+    foreach i $idxs {
+        if {[R $i DEBUG DIGEST] ne $d} { return 0 }
+    }
+    return 1
+}
+
+# Wait until the nodes of idxs have the same data.
+proc mm_wr_wait_digest {idxs what} {
+    wait_for_condition 200 50 {
+        [mm_wr_same_digest $idxs]
+    } else {
+        set ds {}
+        foreach i $idxs { lappend ds "R$i=[R $i DEBUG DIGEST]/[R $i DBSIZE]" }
+        fail "$what: the nodes do not converge ($ds)"
+    }
+}
+
+# Turn the writer replica mode on for the nodes of idxs and wait until they are ready.
+proc mm_wr_on {idxs} {
+    foreach i $idxs { R $i CONFIG SET multi-master-cluster-replica-writes yes }
+    foreach i $idxs {
+        wait_for_condition 200 50 {
+            [mm_wr_ready $i]
+        } else {
+            fail "R $i is not a ready writer replica: [R $i INFO replication multimaster]"
+        }
+    }
+}
+
+# The origin IDs in the progress table of node idx (INFO multimaster mm_origin_N).
+proc mm_wr_origin_ids {idx} {
+    set ids {}
+    foreach {- id} [regexp -all -inline {mm_origin_[0-9]+:id=([0-9a-f]+)} [R $idx INFO replication multimaster]] { lappend ids $id }
+    return $ids
+}
+
+# A client of node idx (R index) in the writer mode (READWRITE).
+proc mm_wr_client {idx} {
+    set c [valkey_client -$idx]
+    assert_equal OK [$c READWRITE]
+    return $c
+}
+
+tags {"multimaster external:skip cluster"} {
+    # Cluster A: R0 primary, R1 and R2 replicas. Cluster B: R3 primary, R4 replica.
+    mm_start_two_clusters 1 2 1 1 {} {
+        test "MM writer replica: writes on a replica converge on its primary, the shard and the peer cluster" {
+            foreach i {1 2 4} { R $i READONLY }
+            mm_wr_on {1}
+            set w [mm_wr_client 1]
+            for {set i 0} {$i < 100} {incr i} {
+                assert_equal OK [$w SET "wr:$i" "v$i"]
+            }
+            assert_equal 3 [$w HSET wrh a 1 b 2 c 3]
+            assert_equal 5 [$w INCRBY wrc 5]
+            assert_equal 3 [$w RPUSH wrl x y z]
+            assert_equal v7 [$w GET wr:7]
+            mm_wr_wait_digest {0 1 2 3 4} "writes on the writer replica"
+            assert_equal v99 [R 3 GET wr:99]
+            assert_equal 5 [R 4 GET wrc]
+            assert_equal {x y z} [R 0 LRANGE wrl 0 -1]
+            assert_equal 1 [s -0 mm_cluster_writer_links]
+            $w close
+        }
+
+        test "MM writer replica: LWW between the writes of the primary and of the replica" {
+            set w [mm_wr_client 1]
+            R 0 SET lww p1
+            wait_for_condition 100 50 { [R 3 GET lww] eq "p1" && [R 1 GET lww] eq "p1" } else { fail "p1 did not arrive" }
+            assert_equal OK [$w SET lww r1]
+            wait_for_condition 100 50 { [R 0 GET lww] eq "r1" && [R 3 GET lww] eq "r1" && [R 2 GET lww] eq "r1" } else { fail "r1 did not win" }
+            R 0 SET lww p2
+            wait_for_condition 100 50 { [R 1 GET lww] eq "p2" && [R 4 GET lww] eq "p2" } else { fail "p2 did not win" }
+            set dp [valkey_deferring_client 0]
+            set dr [valkey_deferring_client -1]
+            $dr READWRITE
+            $dr read
+            for {set round 0} {$round < 5} {incr round} {
+                for {set i 0} {$i < 300} {incr i} {
+                    $dp SET "c:$i" "p$round"
+                    $dr SET "c:$i" "r$round"
+                    $dp INCR "n:$i"
+                    $dr INCR "n:$i"
+                }
+                for {set i 0} {$i < 300} {incr i} {
+                    assert_equal OK [$dp read]
+                    assert_equal OK [$dr read]
+                    $dp read
+                    $dr read
+                }
+            }
+            mm_wr_wait_digest {0 1 2 3 4} "concurrent writes of the primary and of the replica"
+            for {set i 0} {$i < 300} {incr i} {
+                assert_equal 10 [R 3 GET "n:$i"]
+                assert_match {[pr]4} [R 0 GET "c:$i"]
+            }
+            $dp close
+            $dr close
+            $w close
+        }
+
+        test "MM writer replica: a full sync of the replica keeps its writes" {
+            set w [mm_wr_client 1]
+            set fulls [s -0 sync_full]
+            for {set i 0} {$i < 200} {incr i} { $w SET "fs:$i" "v$i" }
+            R 0 DEBUG CHANGE-REPL-ID
+            R 0 CLIENT KILL TYPE replica
+            for {set i 200} {$i < 400} {incr i} {
+                catch {$w SET "fs:$i" "v$i"}
+            }
+            wait_for_condition 200 50 { [mm_wr_ready 1] && [s -2 master_link_status] eq "up" } else { fail "the replicas did not sync again" }
+            assert_morethan [s -0 sync_full] $fulls
+            mm_wr_wait_digest {0 1 2 3 4} "a full sync with writes of the writer replica"
+            assert_equal v199 [R 3 GET fs:199]
+            $w close
+        }
+
+        test "MM writer replica: config off gives the behavior of a plain replica" {
+            R 1 CONFIG SET multi-master-cluster-replica-writes no
+            set w [valkey_client -1]
+            assert_equal OK [$w READWRITE]
+            assert_error {*MOVED*} {$w SET off:1 v}
+            assert_error {*READONLY*} {$w FLUSHALL}
+            assert_equal OK [$w READONLY]
+            assert_equal v0 [$w GET wr:0]
+            assert_error {*MOVED*} {$w SET off:1 v}
+            assert_equal 0 [getInfoProperty [R 1 INFO replication multimaster] mm_cluster_writer]
+            assert_equal 0 [s -1 multi_master]
+            wait_for_condition 100 100 {
+                [s -0 mm_cluster_writer_links] == 0 && [s -1 upstream_runtime_entries] == 0
+            } else {
+                fail "the writer link did not go: [s -0 mm_cluster_writer_links] links on the primary"
+            }
+            assert_equal {} [lsearch -inline [mm_wr_origin_ids 0] [getInfoProperty [R 1 INFO multimaster] mm_origin_id]]
+            $w close
+        }
+    }
+
+    # Cluster A: R0 and R1 primaries, R2 replica of R0, R3 replica of R1. Cluster B: R4 primary.
+    mm_start_two_clusters 2 2 1 0 {} {
+        test "MM writer replica: the replica serves only the slots of its primary" {
+            mm_wr_on {2}
+            set w [mm_wr_client 2]
+            set own [mm_key_in_slot "own" 100]
+            set other [mm_key_in_slot "other" 16000]
+            assert_equal OK [$w SET $own v]
+            assert_error {*MOVED 16000*} {$w SET $other v}
+            assert_error {*MOVED 16000*} {$w GET $other}
+            assert_error {*READONLY*} {$w FLUSHALL}
+            assert_error {*READONLY*} {$w FUNCTION FLUSH}
+            $w MULTI
+            $w SET $own v2
+            assert_error {*READONLY*} {$w FLUSHDB}
+            assert_error {*EXECABORT*} {$w EXEC}
+            assert_equal v [$w GET $own]
+            assert_equal 1 [$w EVAL {return redis.call('INCR', KEYS[1])} 1 "{$own}c"]
+            set plain [valkey_client -2]
+            assert_error {*MOVED*} {$plain SET $own v}
+            assert_error {*MOVED*} {$plain GET $own}
+            assert_equal OK [$plain READONLY]
+            assert_equal v [$plain GET $own]
+            wait_for_condition 100 50 { [R 4 GET $own] eq "v" && [R 4 GET "{$own}c"] eq "1" } else { fail "the writes did not reach the peer cluster" }
+            assert_equal {} [R 1 GET $other]
+            $plain close
+            $w close
+        }
+    }
+
+    # Cluster A: R0 primary, R1 and R2 replicas. Cluster B: R3 primary.
+    mm_start_two_clusters 1 2 1 0 {} {
+        test "MM writer replica: the link to the primary is down" {
+            foreach i {1 2} { R $i READONLY }
+            mm_wr_on {1}
+            set w [mm_wr_client 1]
+            assert_equal OK [$w SET ld:0 a]
+            R 1 CONFIG SET cluster-replica-no-failover yes
+            R 2 CONFIG SET cluster-replica-no-failover yes
+            R 1 CONFIG SET repl-timeout 2
+            set pid [srv 0 pid]
+            pause_process $pid
+            wait_for_condition 100 100 { [s -1 master_link_status] eq "down" } else { fail "the link to the primary did not go down" }
+            assert_equal 0 [getInfoProperty [R 1 INFO replication multimaster] mm_cluster_writer_ready]
+            assert_error {*MOVED*} {$w SET ld:1 b}
+            assert_error {*READONLY*} {$w FLUSHALL}
+            resume_process $pid
+            wait_for_condition 200 50 { [mm_wr_ready 1] } else { fail "the writer replica is not ready after the link came back" }
+            assert_equal OK [$w SET ld:2 c]
+            mm_wr_wait_digest {0 1 2 3} "writes after the link came back"
+            assert_equal {} [R 3 GET ld:1]
+            assert_equal c [R 3 GET ld:2]
+            $w close
+        }
+
+        test "MM writer replica: failover with writer replicas" {
+            mm_wr_on {1 2}
+            set w1 [mm_wr_client 1]
+            set w2 [mm_wr_client 2]
+            for {set i 0} {$i < 50} {incr i} {
+                $w1 SET "fo1:$i" "a$i"
+                $w2 SET "fo2:$i" "b$i"
+            }
+            set id1 [getInfoProperty [R 1 INFO multimaster] mm_origin_id]
+            R 1 CLUSTER FAILOVER
+            set n 0
+            set acked {}
+            while {[lindex [R 1 ROLE] 0] ne "master" || $n < 200} {
+                if {![catch {$w2 SET "fo3:$n" "c$n"} r] && $r eq "OK"} { lappend acked $n }
+                incr n
+                if {$n > 100000} { fail "the failover did not complete" }
+            }
+            wait_for_condition 100 100 {
+                [lindex [R 0 ROLE] 0] eq "slave" && [s -1 multi_master] == 1 && [s -0 multi_master] == 0
+            } else {
+                fail "the failover did not change the roles"
+            }
+            assert_equal $id1 [getInfoProperty [R 1 INFO multimaster] mm_origin_id]
+            R 0 CONFIG SET multi-master-cluster-replica-writes yes
+            wait_for_condition 200 50 { [mm_wr_ready 0] && [mm_wr_ready 2] && [mm_cluster_peers_ready 1 1] } else { fail "the writer replicas are not ready after the failover" }
+            set w0 [mm_wr_client 0]
+            for {set i 0} {$i < 50} {incr i} {
+                $w0 SET "fo4:$i" "d$i"
+                $w2 SET "fo5:$i" "e$i"
+                R 1 SET "fo6:$i" "f$i"
+            }
+            mm_wr_wait_digest {0 1 2 3} "writes after the failover"
+            assert_equal b49 [R 3 GET fo2:49]
+            assert_equal d49 [R 3 GET fo4:49]
+            assert_equal e49 [R 3 GET fo5:49]
+            foreach i $acked {
+                assert_equal "c$i" [R 3 GET "fo3:$i"]
+            }
+            $w0 close
+            $w1 close
+            $w2 close
+        }
+    }
+
+    # A chain of clusters 0 - 1 - 2: cluster 0 is R0 (primary) and R1 (replica), cluster 1 is R2, cluster 2 is R3.
+    mm_start_cluster_chain {{1 1} {1 0} {1 0}} {{0 1} {1 2}} {} {
+        test "MM writer replica: the writes of a writer replica reach the far end of a chain" {
+            R 1 READONLY
+            mm_wr_on {1}
+            set w [mm_wr_client 1]
+            for {set i 0} {$i < 100} {incr i} { $w SET "ch:$i" "v$i" }
+            for {set i 0} {$i < 100} {incr i} { R 3 SET "ce:$i" "w$i" }
+            mm_wr_wait_digest {0 1 2 3} "the writes of the writer replica in a chain"
+            assert_equal v99 [R 3 GET ch:99]
+            assert_equal w99 [R 1 GET ce:99]
+            set origin [getInfoProperty [R 1 INFO multimaster] mm_origin_id]
+            wait_for_condition 100 100 {
+                [lsearch [mm_wr_origin_ids 3] $origin] >= 0
+            } else {
+                fail "the far end has no progress of the writer origin"
+            }
+            $w close
+        }
+    }
+}

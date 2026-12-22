@@ -163,7 +163,7 @@ int scriptPrepareForRun(scriptRunCtx *run_ctx,
              * 1. we are not a readonly replica
              * 2. no disk error detected
              * 3. command is not `fcall_ro`/`eval[sha]_ro` */
-            if (server.primary_host && server.repl_replica_ro && !obey_client) {
+            if (server.primary_host && server.repl_replica_ro && !obey_client && !server.mm_writer_exec) {
                 addReplyError(caller, "-READONLY Can not run script with write flag on readonly replica");
                 return C_ERR;
             }

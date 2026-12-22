@@ -4415,6 +4415,11 @@ void call(client *c, int flags) {
     if (server.mm_ops_pending && !server.rreplay_exec_depth && c->cmd->proc != rreplayCommand && c->cmd->proc != replconfCommand && c->cmd->proc != pingCommand)
         mmLatencyRun("mm-pending-client", mmOpsFlushPendingClient(c));
 
+    int mm_writer_exec = replicationMMClusterWriterCall(c);
+    if (mm_writer_exec) {
+        server.multi_master = 1;
+        server.mm_writer_exec = 1;
+    }
     server.in_call++;
 
     long long dirty;
@@ -4721,6 +4726,10 @@ void call(client *c, int flags) {
 
     server.executing_client = prev_client;
     server.in_call--;
+    if (mm_writer_exec) {
+        server.multi_master = 0;
+        server.mm_writer_exec = 0;
+    }
 }
 
 /* Used when a command that is ready for execution needs to be rejected, due to
@@ -5243,6 +5252,12 @@ int processCommand(client *c) {
         return C_OK;
     }
 
+    int mm_writer_write = is_write_command && !obey_client && replicationMMClusterWriterAllows(c);
+    if (mm_writer_write && replicationMMClusterWriterQueueFull()) {
+        rejectCommand(c, shared.mmqueuefullerr, 1);
+        return C_OK;
+    }
+
     sds mm_skew_err;
     if (is_write_command && !obey_client && !c->flag.replica && (mm_skew_err = replicationMMClockSkewRefusal()) != NULL) {
         rejectCommandSds(c, mm_skew_err, 1);
@@ -5261,7 +5276,7 @@ int processCommand(client *c) {
 
     /* Don't accept write commands if this is a read only replica. But
      * accept write commands if this is our primary. */
-    if (server.primary_host && server.repl_replica_ro && !obey_client && is_write_command) {
+    if (server.primary_host && server.repl_replica_ro && !obey_client && is_write_command && !mm_writer_write) {
         rejectCommand(c, shared.roreplicaerr, 1);
         return C_OK;
     }
@@ -8518,6 +8533,11 @@ static int restoreReplicationInfo(rdbSaveInfo *rsi) {
         rsi->repl_stream_db < 0 || rsi->repl_stream_db >= server.dbnum)
         return 0;
 
+    if (!iAmPrimary() && replicationMMClusterWriterRestartSync()) {
+        serverLog(LL_NOTICE, "Writer replica (multi-master-cluster-replica-writes): no partial resync after a restart, "
+                             "this replica does a full sync with its primary.");
+        return 0;
+    }
     if (!iAmPrimary()) {
         memcpy(server.replid, rsi->repl_id, sizeof(server.replid));
         server.primary_repl_offset = rsi->repl_offset;

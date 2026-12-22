@@ -2423,6 +2423,7 @@ void clearClientConnectionState(client *c) {
     /* Selectively clear state flags not covered above */
     c->flag.asking = 0;
     c->flag.readonly = 0;
+    c->flag.mm_writer = 0;
     c->flag.reply_off = 0;
     c->flag.reply_skip_next = 0;
     c->flag.no_touch = 0;

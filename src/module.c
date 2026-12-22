@@ -7069,6 +7069,12 @@ static void moduleCallCommandHelper(ValkeyModuleCtx *ctx, client *c, robj **argv
         }
     }
 
+    if (server.mm_writer_exec && (c->cmd->flags & CMD_WRITE) && replicationMMClusterWriterKeyless(c)) {
+        errno = ESPIPE;
+        if (error_as_call_replies) reply_error_msg = sdsdup(objectGetVal(shared.roreplicaerr));
+        goto cleanup;
+    }
+
     if (mmOwnerActive() && !mustObeyClient(ctx->client)) {
         const char *owner_err = mmOwnerRejectReason(c, mmOwnerClassify(c->cmd, c->argv, c->argc), 1);
         if (owner_err) {
@@ -7139,7 +7145,7 @@ static void moduleCallCommandHelper(ValkeyModuleCtx *ctx, client *c, robj **argv
                 goto cleanup;
             }
 
-            if (server.primary_host && server.repl_replica_ro && !obey_client) {
+            if (server.primary_host && server.repl_replica_ro && !obey_client && !server.mm_writer_exec) {
                 errno = ESPIPE;
                 if (error_as_call_replies) {
                     reply_error_msg = sdsdup(objectGetVal(shared.roreplicaerr));

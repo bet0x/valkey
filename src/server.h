@@ -1342,6 +1342,7 @@ typedef struct ClientFlags {
     uint64_t forkless_managed : 1;         /* Client is owned by forkless save. Written only on the
                                             * main thread. The save thread only reads it */
     uint64_t mm_owner_proxy : 1;           /* A link that forwards writes of owned keys (REPLCONF mm-owner-proxy). */
+    uint64_t mm_writer : 1;                /* READWRITE on a cluster replica with multi-master-cluster-replica-writes. */
 } ClientFlags;
 /* Ensure ClientFlags never silently grows beyond two uint64_t words.
  * If this fires, move a flag to a separate field or widen the limit. */
@@ -1432,6 +1433,7 @@ typedef struct ClientReplicationData {
     sds replica_uuid;                        /* Optionally given by REPLCONF uuid */
     sds mm_merge_cover;                      /* PSYNC MM-COVER: the cover of each origin of the replica, for a filtered RDB. */
     unsigned long long mm_moved_id;          /* REPLCONF mm-moved: the next frame with this replay id was moved from another node. */
+    int mm_writer;                           /* REPLCONF mm-writer: 1 for a writer replica of this cluster, 2 for a writer replica of this node. */
     unsigned long long mm_boot;              /* REPLCONF mm-boot: the first replay id of the process of the origin of this link. */
     unsigned long long mm_from;              /* REPLCONF mm-from: the first replay id of the origin of this link from which the link carries all its frames. */
     uint64_t mm_data_from;                   /* REPLCONF mm-data-from: each frame of the origin of this link with a higher clock is on this link or applied. */
@@ -1984,6 +1986,8 @@ typedef struct valkeyUpstreamRuntime {
     struct mmPeerCluster *mm_cluster;            /* Cluster mode: the peer cluster of this node. NULL if not known yet. */
     time_t mm_unlink_sent;                       /* Cluster mode: time of REPLCONF mm-unlink before the removal of the link, 0 if not sent. */
     int mm_unlinked;                             /* Cluster mode: 1 if the peer confirmed REPLCONF mm-unlink (or does not support it). */
+    int mm_writer;                               /* A forward link of a writer replica to a node of its own cluster. */
+    int mm_writer_accepted;                      /* The node answered +MMWRITER to REPLCONF mm-writer. */
     sds mm_node_id;                              /* Cluster mode: the node ID of the peer node in the slot map of its peer cluster, NULL if not known. */
     mmFlowSource mm_flow;                        /* Multi-master flow control: the frames of the queue without ACK. */
     int mm_hold_unsupported;                     /* The peer does not support REPLCONF mm-hold. */
@@ -2673,6 +2677,8 @@ struct valkeyServer {
     /* Replication (replica) */
     int active_replica;                                          /* If enabled, this node may accept writes while being a replica. */
     int multi_master_config;                                     /* The multi-master config. */
+    int mm_cluster_replica_writes;                               /* multi-master-cluster-replica-writes: a cluster replica accepts writes of writer clients. */
+    int mm_writer_exec;                                          /* A write of a writer client runs on a writer replica (multi-master is on for it). */
     int multi_master;                                            /* Multi-master is active: multi_master_config, and in cluster mode only on a primary. */
     int mm_primary_rules;                                        /* A replica: its primary applies the frames with the multi-master rules (replicationMMRules()). */
     char *mm_cluster_peers;                                      /* multi-master-peers config: "<host>:<port> ...", one node of each peer cluster. */
@@ -4128,6 +4134,15 @@ int replicationMMClusterProto(void);
 int replicationMMHasUpstreams(void);
 sds replicationMMClusterInfo(sds info);
 int replicationPrimaryReplayQueueIsFull(void);
+int replicationMMClusterWriter(void);
+int replicationMMClusterWriterReady(void);
+int replicationMMClusterWriterClient(client *c);
+int replicationMMClusterWriterCall(client *c);
+int replicationMMClusterWriterAllows(client *c);
+int replicationMMClusterWriterQueueFull(void);
+int replicationMMClusterWriterKeyless(client *c);
+int replicationMMClusterWriterRestartSync(void);
+sds replicationMMClusterWriterInfo(sds info);
 sds replicationMMClockSkewRefusal(void);
 sds replicationMMIsolatedRefusal(void);
 void replicationMMIsolationUpdate(void);

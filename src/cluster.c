@@ -1164,7 +1164,8 @@ clusterNode *getNodeByQuery(client *c, int *error_code) {
      * can safely serve the request; otherwise, we return a TRYAGAIN
      * error). To do so we set the importing/migrating state and
      * increment a counter for every missing key. */
-    if (clusterNodeIsPrimary(myself) || c->flag.readonly) {
+    int mm_writer = (c->flag.mm_writer || server.mm_writer_exec) && clusterNodeIsReplica(myself) && replicationMMClusterWriterReady();
+    if (clusterNodeIsPrimary(myself) || c->flag.readonly || mm_writer) {
         if (n == clusterNodeGetPrimary(myself) && getMigratingSlotDest(c->slot) != NULL) {
             migrating_slot = 1;
         } else if (getImportingSlotSource(c->slot) != NULL) {
@@ -1368,6 +1369,8 @@ after_checking_each_key:
         return myself;
     }
 
+    if (mm_writer && clusterNodeGetPrimary(myself) == n) return myself;
+
     /* Base case: just return the right node. However, if this node is not
      * myself, set error_code to MOVED since we need to issue a redirection. */
     if (n != myself && error_code) *error_code = CLUSTER_REDIR_MOVED;
@@ -1454,6 +1457,10 @@ int clusterRedirectBlockedClientIfNeeded(client *c) {
              * replica can handle, allow it. */
             if (c->flag.readonly && !(c->lastcmd->flags & CMD_WRITE) && clusterNodeIsReplica(myself) &&
                 clusterNodeGetPrimary(myself) == node) {
+                node = myself;
+            }
+            if (c->flag.mm_writer && clusterNodeIsReplica(myself) && clusterNodeGetPrimary(myself) == node &&
+                replicationMMClusterWriterReady()) {
                 node = myself;
             }
 
@@ -1675,15 +1682,19 @@ void askingCommand(client *c) {
 
 /* The READONLY command is used by clients to enter the read-only mode.
  * In this mode replica will not redirect clients as long as clients access
- * with read-only commands to keys that are served by the replica's primary. */
+ * with read-only commands to keys that are served by the replica's primary.
+ * It also ends the writer mode of READWRITE (multi-master-cluster-replica-writes). */
 void readonlyCommand(client *c) {
     c->flag.readonly = 1;
+    c->flag.mm_writer = 0;
     addReply(c, shared.ok);
 }
 
-/* The READWRITE command just clears the READONLY command state. */
+/* The READWRITE command clears the READONLY command state. With multi-master-cluster-replica-writes it also makes the
+ * client a writer client: a writer replica serves its reads and writes of the slots of its primary. */
 void readwriteCommand(client *c) {
     c->flag.readonly = 0;
+    c->flag.mm_writer = server.mm_cluster_replica_writes ? 1 : 0;
     addReply(c, shared.ok);
 }
 

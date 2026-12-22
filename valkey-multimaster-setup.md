@@ -1490,6 +1490,50 @@ Limits:
 - A ring of clusters that is not a full mesh sends some writes two times; the receiver drops the copy.
 - All nodes must run a version with the relay. An older node does not relay.
 
+### 10.3) Replicas that accept writes (writer replicas)
+
+By default only the primary of a shard accepts writes. With `multi-master-cluster-replica-writes yes` on a replica,
+the replica also accepts writes for the slots of its primary, from clients that send `READWRITE`:
+
+```bash
+valkey-cli -h 10.0.0.11 -p 7000 CONFIG SET multi-master-cluster-replica-writes yes
+valkey-cli -h 10.0.0.11 -p 7000 INFO multimaster | grep mm_cluster_writer_ready   # 1: the replica accepts writes
+valkey-cli -c -h 10.0.0.11 -p 7000
+10.0.0.11:7000> READWRITE
+10.0.0.11:7000> SET user:1 v
+```
+
+How it works:
+
+- The replica stays a plain replica of its primary: it applies the full stream of the primary, and a full sync
+  replaces its data. Its own writes get its own origin ID and an HLC clock, and go to its primary with `RREPLAY` on a
+  forward link (`REPLCONF mm-writer`, the reply is `+MMWRITER`). The primary applies them by LWW, sends them to its
+  replicas in its stream, and to the owners of their slots in each peer cluster. So a conflict between the primary and
+  the replica, or between the replica and a peer cluster, is solved by LWW, as between primaries.
+- The replica sends the reply to the client when the write ran on the replica, before the primary got it (as a
+  primary does with its peers).
+- A key of a slot that the primary of the replica does not own gets `MOVED`. A write without keys (`FLUSHALL`,
+  `FUNCTION LOAD`, a script or a `MULTI` with such a command) gets `-READONLY`. Reads are served on the replica.
+- A client that does not send `READWRITE`, or that sends `READONLY` or `RESET`, gets the replies of a plain replica
+  (`MOVED` for writes, reads only after `READONLY`).
+- The replica accepts writes only while its link to the primary is up, its forward link was accepted, and it did not
+  lose frames (`mm_cluster_writer_ready:1`). Else it answers as a plain replica (`MOVED`, `-READONLY`): a client then
+  writes on the primary.
+- A slot migration: a write of a frame whose slot moved gets `-MMMOVED` from the old owner, and the replica sends it
+  to the new owner (`mm_cluster_writer_moved`).
+- A failover: the promoted replica keeps its origin ID; its writes that wait for an acknowledgement go into its own
+  stream and to the peer clusters. The other writer replicas send their waiting writes to the new primary. Set the
+  config on the old primary (now a replica) if it must accept writes.
+- The primary relays the writes of its writer replicas to the peer clusters, and floods relay records for their
+  origins, so the GC by progress of the peer clusters waits for them (section 10.2).
+- A restart of a writer replica does a full sync. Writes that the primary did not acknowledge before a crash of the
+  replica are lost, as on a primary.
+
+INFO fields (section `multimaster`): `mm_cluster_writer`, `mm_cluster_writer_ready`, `mm_cluster_writer_frames`,
+`mm_cluster_writer_queued`, `mm_cluster_writer_parked`, `mm_cluster_writer_moved`, `mm_cluster_writer_echo_wait`,
+`mm_cluster_writer_echo_dropped`, `mm_cluster_writer_links` (on a primary: the accepted links of writer replicas),
+`mm_cluster_writer_links_accepted`.
+
 ## 11) Topologies and combinations
 
 Three terms:

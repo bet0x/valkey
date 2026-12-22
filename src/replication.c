@@ -82,6 +82,20 @@ static int mmClusterOwnSlots(unsigned char *bits);
 static int mmClusterOwnsSlot(int slot);
 static int mvccReplayCallFlags(client *c);
 static int mmClusterActive(void);
+static void mmWriterEchoWait(valkeyUpstreamRuntime *runtime, listNode *ln);
+static void mmWriterEchoSeen(unsigned long long replay_id);
+static void mmWriterSendFrame(robj **argv, int argc, unsigned long long replay_id);
+static int mmWriterFrameMoved(valkeyUpstreamRuntime *runtime, const char *line, size_t len);
+static void mmWriterLinkUp(valkeyUpstreamRuntime *runtime);
+static void mmWriterAccepted(valkeyUpstreamRuntime *runtime);
+static void mmWriterPromoted(void);
+static void mmWriterCron(void);
+static void mmWriterOriginsCron(void);
+static int mmWriterReceive(client *c, sds id);
+static int mmWriterLinkOfOrigin(client *c, sds origin);
+static void mmWriterRelayFrame(client *c, unsigned long long replay_id, int moved);
+static int mmWriterOriginIs(const char *origin);
+static void mmWriterOriginForget(sds origin);
 
 /* A standalone multi-master node with multi-master-peers (008 C13). With multi-master no the config has no effect. */
 static int mmStandalonePeers(void) {
@@ -651,6 +665,10 @@ static void upstreamRuntimeConsumeAckedPendingReplay(valkeyUpstreamRuntime *runt
     if (!entry->applied && server.mm_flow_control && server.mm_flow_max_lag > 0)
         mmFlowRateAck(&runtime->mm_flow, 1, entry->sent_us, (long long)getMonotonicUs());
     upstreamRuntimeHeadLeaves(runtime, ln, 0);
+    if (runtime->mm_writer && upstreamRuntimeIsCurrentPrimary(runtime)) {
+        mmWriterEchoWait(runtime, ln);
+        return;
+    }
     listDelNode(runtime->replay_pending_frames, ln);
 }
 
@@ -1790,9 +1808,11 @@ static void clearUpstreamRuntimeEntries(void) {
     listNode *ln;
     listRewind(server.upstream_runtime, &li);
     while ((ln = listNext(&li)) != NULL) {
-        freeUpstreamRuntimeEntry(listNodeValue(ln));
+        valkeyUpstreamRuntime *runtime = listNodeValue(ln);
+        if (runtime->mm_writer) continue;
+        freeUpstreamRuntimeEntry(runtime);
+        listDelNode(server.upstream_runtime, ln);
     }
-    listEmpty(server.upstream_runtime);
 }
 
 static void recomputeUpstreamRuntimeActiveState(void) {
@@ -2182,6 +2202,8 @@ static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
                     } else {
                         sdsfree(id);
                     }
+                } else if (line_len == 9 && !strncmp(runtime->replybuf, "+MMWRITER", 9)) {
+                    mmWriterAccepted(runtime);
                 } else if (line_len == 11 && !strncmp(runtime->replybuf, "+MMUNLINKED", 11)) {
                     runtime->mm_unlinked = 1;
                 } else if (line_len == 9 && !strncmp(runtime->replybuf, "+MMREPAIR", 9)) {
@@ -2224,11 +2246,15 @@ static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
                                   runtime->host ? runtime->host : "?", runtime->port);
                     runtime->mm_publish_unsupported = 1;
                 } else if (line_len > 9 && !strncmp(line, "-MMMOVED ", 9)) {
-                    if (mmClusterFrameMoved(runtime, line, line_len) != C_OK) {
+                    if ((runtime->mm_writer ? mmWriterFrameMoved(runtime, line, line_len) : mmClusterFrameMoved(runtime, line, line_len)) != C_OK) {
                         serverLog(LL_WARNING, "Reply on multi-master peer link %s:%d does not match the queue: %s",
                                   runtime->host ? runtime->host : "?", runtime->port, line);
                         should_disconnect = 1;
                     }
+                } else if (strstr(line, "mm-writer")) {
+                    serverLog(LL_WARNING, "Node %s:%d refused the writer replica link of this node: %s",
+                              runtime->host ? runtime->host : "?", runtime->port, line);
+                    should_disconnect = 1;
                 } else if (strstr(line, "mm-relay-data")) {
                     if (!runtime->mm_relay_data_unsupported)
                         serverLog(LL_NOTICE, "Upstream %s:%d does not support REPLCONF mm-relay-data. Its data cover of the origins that this node relays moves only with merges.",
@@ -2474,6 +2500,11 @@ static void connectConfiguredUpstreamForwardLink(connection *conn) {
 
     connSetReadHandler(conn, discardUpstreamForwardReplies);
     queueUpstreamForwardHandshake(link_client, runtime->replay_fullsync_required);
+    if (runtime->mm_writer) {
+        mmWriterLinkUp(runtime);
+        serverLog(LL_NOTICE, "Connected writer replica forward link to %s:%d", runtime->host, runtime->port);
+        return;
+    }
     upstreamRuntimeAnnounceFrom(runtime);
     upstreamRuntimeRequestPeerFullResync(runtime);
     mmClusterSendMerged(runtime);
@@ -2521,6 +2552,7 @@ static void maintainUpstreamRuntimeLinks(void) {
         valkeyUpstreamRuntime *runtime = listNodeValue(ln);
         if (runtime == NULL || runtime->host == NULL) continue;
 
+        if (runtime->mm_writer) continue;
         if (!server.multi_master) {
             disconnectUpstreamForwardingLink(runtime, 1);
             continue;
@@ -18823,6 +18855,7 @@ void replicationFeedReplicas(int dictid, robj **argv, int argc) {
      * propagate *identical* replication stream. In this way this replica can
      * advertise the same replication ID as the primary (since it shares the
      * primary replication history and has the same backlog and offsets). */
+    if (server.mm_writer_exec) return;
     int is_rreplay = (argc > 0 && argv != NULL && argv[0] != NULL && !strcasecmp(objectGetVal(argv[0]), "RREPLAY"));
     int is_ping = (argc == 1 && argv != NULL && argv[0] != NULL && !strcasecmp(objectGetVal(argv[0]), "PING"));
     int mm_allowed = (server.active_replica && server.multi_master && (is_rreplay || is_ping || mm_feed_local));
@@ -20449,7 +20482,7 @@ static unsigned long long mm_cluster_moved_lost = 0;
 static unsigned long long mm_cluster_unshared_db_frames = 0;
 
 static int mmClusterActive(void) {
-    return mmClusterProto() && server.active_replica && server.multi_master;
+    return mmClusterProto() && server.active_replica && server.multi_master && !server.mm_writer_exec;
 }
 
 /* Frames of this node for a peer cluster were lost (pc NULL: for an unknown peer cluster). When the peer cluster has a
@@ -20560,6 +20593,7 @@ static int mmClusterNoFramesInFlight(void) {
  * origin no longer limits the GC by progress on this node. Remove it. */
 static void mmClusterUnlinkReceive(sds origin, unsigned long long claim) {
     mm_cluster_unlinks_received++;
+    mmWriterOriginForget(origin);
     mmOriginProgress *p = mmOriginProgressLookup(origin, 0);
     if (p == NULL) return;
     serverLog(LL_NOTICE, "Origin %s removed its link to this node (clock %llu): its progress is removed.", origin, claim);
@@ -21697,6 +21731,7 @@ static mmPeerCluster *mmClusterOfOriginCached(const char *origin) {
 static int mmClusterRelaysOrigin(const char *origin, const mmPeerCluster *pc) {
     if (!mmClusterActive() || server.multi_master_no_forward || pc == NULL || origin == NULL) return 0;
     if (!strncasecmp(origin, server.mm_origin_id, CONFIG_RUN_ID_SIZE)) return 0;
+    if (mmWriterOriginIs(origin)) return 1;
     int idx = 0;
     listIter li;
     listNode *ln;
@@ -22977,6 +23012,685 @@ static void mmClusterRouteLocalFrame(robj **argv, int argc, sds frame, unsigned 
     while ((ln = listNext(&li)) != NULL) mmClusterRouteFrame(listNodeValue(ln), argv, argc, frame, replay_id, 0);
 }
 
+/* ---- Writer replicas (008 C15) ---- */
+
+typedef struct mmWriterParked {
+    rreplayPendingFrame *entry;
+    char refused_by[CLUSTER_NAMELEN + 1];
+    time_t since;
+} mmWriterParked;
+
+#define MM_WRITER_REFUSED_RETRY 5
+
+typedef struct mmWriterOrigin {
+    char node[CLUSTER_NAMELEN + 1];
+    int own;
+    time_t record_time;
+} mmWriterOrigin;
+
+static list *mm_writer_parked = NULL;
+static list *mm_writer_echo = NULL;
+static char mm_writer_primary[CLUSTER_NAMELEN + 1];
+static uint64_t mm_writer_claim = 0;
+static unsigned long long mm_writer_frames = 0;
+static unsigned long long mm_writer_moved = 0;
+static unsigned long long mm_writer_echo_dropped = 0;
+static unsigned long long mm_writer_links_accepted = 0;
+static dict *mm_writer_origins = NULL;
+
+/* Return 1 if this node is a writer replica (008 C15): a cluster replica with multi-master-cluster-replica-writes,
+ * active-replica and multi-master. Multi-master is not active on it: only the writes of its writer clients use it. */
+int replicationMMClusterWriter(void) {
+    if (!server.cluster_enabled || !server.mm_cluster_replica_writes || !server.active_replica || !server.multi_master_config ||
+        server.primary_host == NULL || server.cluster == NULL)
+        return 0;
+    clusterNode *me = getMyClusterNode();
+    return me != NULL && clusterNodeIsReplica(me) && clusterNodeGetPrimary(me) != NULL;
+}
+
+/* Return 1 if this writer replica accepts the writes of its writer clients: its replication link is up, and its forward
+ * link to its primary is up and was accepted (+MMWRITER). */
+int replicationMMClusterWriterReady(void) {
+    if (!replicationMMClusterWriter() || server.repl_state != REPL_STATE_CONNECTED) return 0;
+    valkeyUpstreamRuntime *runtime = findCurrentPrimaryUpstreamRuntime();
+    return runtime != NULL && runtime->mm_writer && runtime->mm_writer_accepted && upstreamRuntimeLinkIsUp(runtime) &&
+           !runtime->replay_fullsync_required;
+}
+
+/* Return 1 if the commands of c run as writes of a writer client: READWRITE on a ready writer replica. */
+int replicationMMClusterWriterClient(client *c) {
+    return c != NULL && c->flag.mm_writer && replicationMMClusterWriterReady();
+}
+
+/* Return 1 if the command of c runs as a multi-master write of a writer client (008 C15): a write, a command that can
+ * replicate (a script, a function) or EXEC with such commands, at the top level, of a writer client on a ready writer
+ * replica. call() turns multi-master on for it (server.mm_writer_exec). */
+int replicationMMClusterWriterCall(client *c) {
+    if (server.multi_master || server.execution_nesting != 0 || !c->flag.mm_writer || c->cmd == NULL) return 0;
+    uint64_t flags = c->cmd->flags;
+    if (c->cmd->proc == execCommand && c->mstate) flags |= c->mstate->cmd_flags;
+    if (!(flags & (CMD_WRITE | CMD_MAY_REPLICATE))) return 0;
+    return replicationMMClusterWriterReady();
+}
+
+/* Return 1 if c can run its write on this writer replica (processCommand()): a writer client of a ready writer replica,
+ * and each write has a key (each queued write of EXEC). A write without keys goes to the primary: -READONLY. */
+int replicationMMClusterWriterAllows(client *c) {
+    if (!replicationMMClusterWriterClient(c)) return 0;
+    if (c->cmd->proc == execCommand && c->mstate) {
+        for (int i = 0; i < c->mstate->count; i++) {
+            multiCmd *mc = &c->mstate->commands[i];
+            if ((mc->cmd->flags & CMD_WRITE) && mc->slot == -1) return 0;
+        }
+        return 1;
+    }
+    return c->slot != -1;
+}
+
+/* Return 1 if the command of c has no key: a write without keys of a script or a module on a writer replica gets
+ * -READONLY, as from a client. */
+int replicationMMClusterWriterKeyless(client *c) {
+    int read_flags = 0;
+    clusterSlotByCommand(c->cmd, c->argv, c->argc, &read_flags);
+    return (read_flags & READ_FLAGS_NO_KEYS) != 0;
+}
+
+/* Return 1 if the queue of the forward link of this writer replica to its primary has rreplay-pending-max-entries frames:
+ * the writes of writer clients get -MMQUEUEFULL. */
+int replicationMMClusterWriterQueueFull(void) {
+    valkeyUpstreamRuntime *runtime = findCurrentPrimaryUpstreamRuntime();
+    if (server.rreplay_pending_max_entries <= 0 || runtime == NULL || !runtime->mm_writer || runtime->replay_pending_frames == NULL)
+        return 0;
+    return (long long)listLength(runtime->replay_pending_frames) >= server.rreplay_pending_max_entries;
+}
+
+/* Return 1 if a writer replica does a full sync after a restart (no PSYNC with the replication ID of its data): its
+ * data can have own writes that the primary did not get, and these must not stay on the replica only. */
+int replicationMMClusterWriterRestartSync(void) {
+    return server.cluster_enabled && server.mm_cluster_replica_writes && server.active_replica && server.multi_master_config;
+}
+
+/* The forward link of this writer replica to the node n of its cluster, made if needed. NULL if the address of n is not known. */
+static valkeyUpstreamRuntime *mmWriterRuntimeOf(clusterNode *n) {
+    const char *host = clusterNodeIp(n, NULL);
+    int port = getNodeDefaultReplicationPort(n);
+    if (host == NULL || host[0] == '\0' || port <= 0) return NULL;
+    valkeyUpstreamRuntime *runtime = ensureUpstreamRuntimeEntry(host, port);
+    if (runtime == NULL) return NULL;
+    if (!runtime->mm_writer) {
+        runtime->mm_writer = 1;
+        runtime->mm_writer_accepted = 0;
+        if (upstreamRuntimeLinkIsUp(runtime)) disconnectUpstreamForwardingLink(runtime, 1);
+        runtime->down_since = server.unixtime;
+    }
+    if (runtime->mm_node_id == NULL || strncasecmp(runtime->mm_node_id, clusterNodeGetName(n), CLUSTER_NAMELEN)) {
+        sdsfree(runtime->mm_node_id);
+        runtime->mm_node_id = sdsnewlen(clusterNodeGetName(n), CLUSTER_NAMELEN);
+    }
+    if (runtime->link_client == NULL) ensureUpstreamForwardLink(runtime);
+    return runtime;
+}
+
+/* The slot of a frame: the slot of its first command with a key, MM_SLOT_NONE if it has no key. */
+static int mmWriterFrameSlot(sds frame) {
+    int argc = 0;
+    robj **argv = mmFrameDecode(frame, &argc);
+    if (argv == NULL) return MM_SLOT_NONE;
+    mmFrameOp *ops;
+    int n = mmFrameOps(argv, argc, &ops);
+    int slot = MM_SLOT_NONE;
+    for (int i = 0; i < n && slot == MM_SLOT_NONE; i++) slot = ops[i].slot;
+    zfree(ops);
+    mmFrameFreeArgv(argv, argc);
+    return slot;
+}
+
+static void mmWriterParkedFree(void *ptr) {
+    mmWriterParked *p = ptr;
+    freeRReplayPendingFrame(p->entry);
+    zfree(p);
+}
+
+/* Send a frame of this writer replica to the owner of its slot in the cluster state, normally its primary. The frame
+ * waits (mm_writer_parked) while the owner is not known, is this node, or is the node refused_by that answered -MMMOVED.
+ * The call owns entry. */
+static void mmWriterRoute(rreplayPendingFrame *entry, const char *refused_by) {
+    int slot = mmWriterFrameSlot(entry->frame);
+    clusterNode *me = getMyClusterNode();
+    clusterNode *owner = slot != MM_SLOT_NONE ? getNodeBySlot(slot) : (me ? clusterNodeGetPrimary(me) : NULL);
+    valkeyUpstreamRuntime *runtime = NULL;
+    if (owner && !clusterNodeIsMyself(owner) && (refused_by == NULL || strncasecmp(clusterNodeGetName(owner), refused_by, CLUSTER_NAMELEN)))
+        runtime = mmWriterRuntimeOf(owner);
+    entry->sent_once = entry->via_ref = entry->applied = 0;
+    if (runtime == NULL) {
+        if (mm_writer_parked == NULL) {
+            mm_writer_parked = listCreate();
+            mm_writer_parked->free = mmWriterParkedFree;
+        }
+        mmWriterParked *p = zmalloc(sizeof(*p));
+        p->entry = entry;
+        entry->moved = 1;
+        p->refused_by[0] = '\0';
+        p->since = server.unixtime;
+        if (refused_by) valkey_strlcpy(p->refused_by, refused_by, sizeof(p->refused_by));
+        listAddNodeTail(mm_writer_parked, p);
+        return;
+    }
+    listAddNodeTail(runtime->replay_pending_frames, entry);
+    if (runtime->mm_writer_accepted && upstreamRuntimeLinkIsUp(runtime)) upstreamRuntimeSendReplayFrameNow(runtime, entry);
+}
+
+/* A frame of a write of a writer client (rreplaySendLocalFrame()): it goes only to the owner of its slot, not into the
+ * replication stream of this node. */
+static void mmWriterSendFrame(robj **argv, int argc, unsigned long long replay_id) {
+    sds frame = encodeRespCommandFromArgv(argv, argc);
+    if (frame == NULL) return;
+    rreplayPendingFrame *entry = rreplayPendingFrameCreate(frame, replay_id);
+    entry->clock = mmFrameClock(frame);
+    mm_writer_frames++;
+    mmWriterRoute(entry, NULL);
+}
+
+/* -MMMOVED <replay-id> <slot> on a forward link of a writer replica: the node does not own the slot now. The frame goes
+ * to the owner of the slot in the cluster state, or waits until the cluster state shows another owner. Return C_ERR for
+ * a reply that does not match the queue. */
+static int mmWriterFrameMoved(valkeyUpstreamRuntime *runtime, const char *line, size_t len) {
+    const char *p = line + 9, *end = line + len;
+    const char *space = memchr(p, ' ', end - p);
+    long long replay_id = 0;
+    if (space == NULL || !string2ll(p, space - p, &replay_id) || replay_id <= 0) return C_ERR;
+    listNode *ln = runtime->replay_pending_frames ? listFirst(runtime->replay_pending_frames) : NULL;
+    rreplayPendingFrame *entry = ln ? listNodeValue(ln) : NULL;
+    if (entry == NULL || !entry->sent_once || entry->replay_id != (unsigned long long)replay_id) return C_ERR;
+    upstreamRuntimeHeadLeaves(runtime, ln, 0);
+    listUnlinkNode(runtime->replay_pending_frames, ln);
+    zfree(ln);
+    mm_writer_moved++;
+    server.mm_cluster_moved_frames++;
+    entry->moved = 1;
+    mmWriterRoute(entry, runtime->mm_node_id);
+    return C_OK;
+}
+
+/* The primary sent its ACK for the head frame ln of the link to the primary: the frame waits for its echo in the stream
+ * of the primary (mm_writer_echo), so it can go to a new primary after a failover. */
+static void mmWriterEchoWait(valkeyUpstreamRuntime *runtime, listNode *ln) {
+    rreplayPendingFrame *entry = listNodeValue(ln);
+    listUnlinkNode(runtime->replay_pending_frames, ln);
+    zfree(ln);
+    entry->sent_once = entry->via_ref = entry->applied = 0;
+    if (mm_writer_echo == NULL) {
+        mm_writer_echo = listCreate();
+        mm_writer_echo->free = freeRReplayPendingFrame;
+    }
+    listAddNodeTail(mm_writer_echo, entry);
+    long long cap = server.rreplay_pending_max_entries > 0 ? server.rreplay_pending_max_entries : 100000;
+    while ((long long)listLength(mm_writer_echo) > cap) {
+        listDelNode(mm_writer_echo, listFirst(mm_writer_echo));
+        mm_writer_echo_dropped++;
+    }
+}
+
+/* A frame of this node with replay_id came back in the stream of the primary. The frames that got their ACK before it
+ * do not wait for their echo now. */
+static void mmWriterEchoSeen(unsigned long long replay_id) {
+    if (mm_writer_echo == NULL) return;
+    listIter li;
+    listNode *ln;
+    listRewind(mm_writer_echo, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        rreplayPendingFrame *entry = listNodeValue(ln);
+        if (entry->replay_id <= replay_id) listDelNode(mm_writer_echo, ln);
+    }
+}
+
+/* Take each frame of this writer replica that waits for an ACK, an owner or its echo, in the order of the replay ids. */
+static list *mmWriterTakeFrames(void) {
+    list *all = listCreate();
+    listIter li;
+    listNode *ln;
+    if (mm_writer_echo) {
+        while ((ln = listFirst(mm_writer_echo)) != NULL) {
+            listAddNodeTail(all, listNodeValue(ln));
+            listUnlinkNode(mm_writer_echo, ln);
+            zfree(ln);
+        }
+    }
+    listRewind(server.upstream_runtime, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        valkeyUpstreamRuntime *runtime = listNodeValue(ln);
+        if (!runtime->mm_writer || runtime->replay_pending_frames == NULL) continue;
+        listNode *fn;
+        while ((fn = listFirst(runtime->replay_pending_frames)) != NULL) {
+            upstreamRuntimeHeadLeaves(runtime, fn, 0);
+            listAddNodeTail(all, listNodeValue(fn));
+            listUnlinkNode(runtime->replay_pending_frames, fn);
+            zfree(fn);
+        }
+        upstreamRuntimeAppliedReset(runtime);
+        runtime->replay_dropped_inflight = runtime->replay_dropped_unapplied = 0;
+    }
+    if (mm_writer_parked) {
+        while ((ln = listFirst(mm_writer_parked)) != NULL) {
+            mmWriterParked *p = listNodeValue(ln);
+            listAddNodeTail(all, p->entry);
+            zfree(p);
+            listUnlinkNode(mm_writer_parked, ln);
+            zfree(ln);
+        }
+    }
+    size_t n = listLength(all);
+    if (n > 1) {
+        rreplayPendingFrame **v = zmalloc(sizeof(*v) * n);
+        size_t i = 0;
+        while ((ln = listFirst(all)) != NULL) {
+            v[i++] = listNodeValue(ln);
+            listDelNode(all, ln);
+        }
+        for (size_t a = 1; a < n; a++) {
+            rreplayPendingFrame *x = v[a];
+            size_t b = a;
+            while (b > 0 && v[b - 1]->replay_id > x->replay_id) {
+                v[b] = v[b - 1];
+                b--;
+            }
+            v[b] = x;
+        }
+        for (i = 0; i < n; i++) listAddNodeTail(all, v[i]);
+        zfree(v);
+    }
+    return all;
+}
+
+/* The primary of this writer replica changed: the frames that wait for an ACK or for their echo go to the new owner of
+ * their slots as moved frames. LWW and the op log make a second apply of a frame a no-op. */
+static void mmWriterPrimaryChanged(void) {
+    list *all = mmWriterTakeFrames();
+    if (listLength(all)) serverLog(LL_NOTICE, "Writer replica: the primary changed. %lu frames of this node go to the new owner of their slots.", listLength(all));
+    listNode *ln;
+    while ((ln = listFirst(all)) != NULL) {
+        rreplayPendingFrame *entry = listNodeValue(ln);
+        listDelNode(all, ln);
+        entry->moved = 1;
+        mmWriterRoute(entry, NULL);
+    }
+    listRelease(all);
+}
+
+/* This writer replica is a primary now (multi-master is active): its frames that wait for an ACK, an owner or their echo
+ * go into its replication stream (the replicas of the shard get them) and to the peer clusters. Its forward links to
+ * the nodes of its cluster go. */
+static void mmWriterPromoted(void) {
+    list *all = mmWriterTakeFrames();
+    if (listLength(all))
+        serverLog(LL_NOTICE, "Writer replica promoted: %lu frames of this node go into its replication stream and to the peer clusters.",
+                  listLength(all));
+    listNode *ln;
+    while ((ln = listFirst(all)) != NULL) {
+        rreplayPendingFrame *entry = listNodeValue(ln);
+        listDelNode(all, ln);
+        int argc = 0;
+        robj **argv = mmFrameDecode(entry->frame, &argc);
+        if (argv) {
+            replicationFeedReplicas(-1, argv, argc);
+            if (server.mm_peer_clusters) {
+                listIter pi;
+                listNode *pn;
+                listRewind(server.mm_peer_clusters, &pi);
+                while ((pn = listNext(&pi)) != NULL) mmClusterRouteFrame(listNodeValue(pn), argv, argc, entry->frame, entry->replay_id, 1);
+            }
+            mmFrameFreeArgv(argv, argc);
+        }
+        freeRReplayPendingFrame(entry);
+    }
+    listRelease(all);
+    if (server.upstream_runtime) {
+        listNode *next;
+        for (ln = listFirst(server.upstream_runtime); ln != NULL; ln = next) {
+            next = listNextNode(ln);
+            valkeyUpstreamRuntime *runtime = listNodeValue(ln);
+            if (!runtime->mm_writer) continue;
+            listDelNode(server.upstream_runtime, ln);
+            freeUpstreamRuntimeEntry(runtime);
+        }
+    }
+    mm_writer_primary[0] = '\0';
+}
+
+/* The claim of the heartbeat of a writer replica: below the clock of each own frame that waits for an ACK or for an
+ * owner. It never goes back. */
+static uint64_t mmWriterHeartbeatClock(void) {
+    uint64_t min = UINT64_MAX;
+    int hold = 0;
+    listIter li;
+    listNode *ln;
+    listRewind(server.upstream_runtime, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        valkeyUpstreamRuntime *runtime = listNodeValue(ln);
+        if (runtime->mm_writer) mmClusterClaimFrames(runtime->replay_pending_frames, &min, &hold);
+    }
+    if (mm_writer_parked) {
+        listRewind(mm_writer_parked, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            rreplayPendingFrame *entry = ((mmWriterParked *)listNodeValue(ln))->entry;
+            if (entry->clock == 0)
+                hold = 1;
+            else if (entry->clock < min)
+                min = entry->clock;
+        }
+    }
+    if (hold) return mm_writer_claim;
+    uint64_t claim = min == UINT64_MAX ? mvccNextLocalClock() : min - 1;
+    if (claim > mm_writer_claim) mm_writer_claim = claim;
+    return mm_writer_claim;
+}
+
+/* Send REPLCONF mm-clock <claim>:<claim>:0:1 on each accepted forward link of this writer replica that has no unsent
+ * frame. The data of the replica comes from the stream of its primary, so its minimum is its claim, and it is closed. */
+static void mmWriterHeartbeats(void) {
+    char value[64];
+    int value_len = -1;
+    listIter li;
+    listNode *ln;
+    listRewind(server.upstream_runtime, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        valkeyUpstreamRuntime *runtime = listNodeValue(ln);
+        if (!runtime->mm_writer || !runtime->mm_writer_accepted || runtime->mm_clock_unsupported || runtime->mm_unlink_sent ||
+            !upstreamRuntimeLinkIsUp(runtime) || upstreamRuntimeHasUnsentFrames(runtime))
+            continue;
+        if (value_len < 0) {
+            unsigned long long claim = (unsigned long long)mmWriterHeartbeatClock();
+            value_len = snprintf(value, sizeof(value), "%llu:%llu:0:1", claim, claim);
+        }
+        const char *argv[] = {"REPLCONF", "mm-clock", value};
+        size_t lens[] = {8, 8, (size_t)value_len};
+        queueUpstreamForwardCommand(runtime->link_client, 3, argv, lens);
+        runtime->mm_clock_sent++;
+    }
+}
+
+/* Return 1 if a frame of this writer replica waits on a forward link or for an owner. */
+static int mmWriterFramesInFlight(void) {
+    if (mm_writer_parked && listLength(mm_writer_parked)) return 1;
+    listIter li;
+    listNode *ln;
+    listRewind(server.upstream_runtime, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        valkeyUpstreamRuntime *runtime = listNodeValue(ln);
+        if (runtime->mm_writer && runtime->replay_pending_frames && listLength(runtime->replay_pending_frames)) return 1;
+    }
+    return 0;
+}
+
+/* Each second on a writer replica, and on a node that was one:
+ * - a promotion sends the waiting frames into the new stream (mmWriterPromoted())
+ * - a new primary gets the frames that wait for an ACK or an echo (mmWriterPrimaryChanged())
+ * - the waiting frames go to the owner of their slot when the cluster state shows a new owner
+ * - a forward link that no frame needs (not the link to the primary of a writer replica) goes after mm-unlink
+ * - the heartbeats of the claim */
+static void mmWriterCron(void) {
+    if (server.upstream_runtime == NULL) return;
+    int has_runtime = 0;
+    listIter li;
+    listNode *ln;
+    listRewind(server.upstream_runtime, &li);
+    while ((ln = listNext(&li)) != NULL) has_runtime |= ((valkeyUpstreamRuntime *)listNodeValue(ln))->mm_writer;
+    if (server.active_replica && server.multi_master && server.primary_host == NULL) {
+        if (has_runtime || (mm_writer_echo && listLength(mm_writer_echo)) || (mm_writer_parked && listLength(mm_writer_parked)))
+            mmWriterPromoted();
+        return;
+    }
+    int writer = replicationMMClusterWriter();
+    if (writer) {
+        clusterNode *primary = clusterNodeGetPrimary(getMyClusterNode());
+        const char *name = clusterNodeGetName(primary);
+        if (strncasecmp(mm_writer_primary, name, CLUSTER_NAMELEN)) {
+            if (mm_writer_primary[0]) mmWriterPrimaryChanged();
+            valkey_strlcpy(mm_writer_primary, name, sizeof(mm_writer_primary));
+        }
+        valkeyUpstreamRuntime *pr = mmWriterRuntimeOf(primary);
+        if (pr) pr->mm_unlink_sent = 0;
+    } else if (mm_writer_echo) {
+        listEmpty(mm_writer_echo);
+    }
+    if (mm_writer_parked && listLength(mm_writer_parked)) {
+        list *parked = mm_writer_parked;
+        mm_writer_parked = NULL;
+        while ((ln = listFirst(parked)) != NULL) {
+            mmWriterParked *p = listNodeValue(ln);
+            rreplayPendingFrame *entry = p->entry;
+            char refused_by[CLUSTER_NAMELEN + 1];
+            valkey_strlcpy(refused_by, p->refused_by, sizeof(refused_by));
+            if (server.unixtime - p->since >= MM_WRITER_REFUSED_RETRY) refused_by[0] = '\0';
+            zfree(p);
+            listUnlinkNode(parked, ln);
+            zfree(ln);
+            mmWriterRoute(entry, refused_by[0] ? refused_by : NULL);
+        }
+        listRelease(parked);
+    }
+    int in_flight = mmWriterFramesInFlight();
+    listNode *next;
+    for (ln = listFirst(server.upstream_runtime); ln != NULL; ln = next) {
+        next = listNextNode(ln);
+        valkeyUpstreamRuntime *runtime = listNodeValue(ln);
+        if (!runtime->mm_writer) continue;
+        int keep = writer && upstreamRuntimeIsCurrentPrimary(runtime);
+        if (!keep && writer && listLength(runtime->replay_pending_frames) && !upstreamRuntimeLinkIsUp(runtime) && runtime->down_since &&
+            server.unixtime - runtime->down_since > server.repl_timeout) {
+            listNode *fn;
+            while ((fn = listFirst(runtime->replay_pending_frames)) != NULL) {
+                rreplayPendingFrame *entry = listNodeValue(fn);
+                upstreamRuntimeHeadLeaves(runtime, fn, 0);
+                listUnlinkNode(runtime->replay_pending_frames, fn);
+                zfree(fn);
+                entry->moved = 1;
+                mmWriterRoute(entry, runtime->mm_node_id);
+            }
+        }
+        if (!keep && listLength(runtime->replay_pending_frames) == 0 && (!writer || !in_flight)) {
+            int gone = runtime->mm_unlinked || !upstreamRuntimeLinkIsUp(runtime) ||
+                       (runtime->mm_unlink_sent && server.unixtime - runtime->mm_unlink_sent > server.repl_timeout);
+            if (!gone && !runtime->mm_unlink_sent && runtime->mm_writer_accepted) {
+                char clock[32];
+                int clock_len = ll2string(clock, sizeof(clock), (long long)mmWriterHeartbeatClock());
+                const char *argv[] = {"REPLCONF", "mm-unlink", clock};
+                size_t lens[] = {8, 9, (size_t)clock_len};
+                queueUpstreamForwardCommand(runtime->link_client, 3, argv, lens);
+                runtime->mm_unlink_sent = server.unixtime;
+            } else if (gone || !runtime->mm_writer_accepted) {
+                listDelNode(server.upstream_runtime, ln);
+                freeUpstreamRuntimeEntry(runtime);
+                continue;
+            }
+        }
+        if (runtime->link_client == NULL) ensureUpstreamForwardLink(runtime);
+    }
+    mmWriterHeartbeats();
+}
+
+/* Queue REPLCONF mm-writer <node-id> on a new forward link of a writer replica (after the handshake). */
+static void mmWriterLinkUp(valkeyUpstreamRuntime *runtime) {
+    runtime->mm_writer_accepted = 0;
+    runtime->mm_unlink_sent = 0;
+    runtime->mm_unlinked = 0;
+    clusterNode *me = server.cluster_enabled && server.cluster ? getMyClusterNode() : NULL;
+    if (me == NULL) return;
+    const char *argv[] = {"REPLCONF", "mm-writer", clusterNodeGetName(me)};
+    size_t lens[] = {8, 9, CLUSTER_NAMELEN};
+    queueUpstreamForwardCommand(runtime->link_client, 3, argv, lens);
+}
+
+/* +MMWRITER on a forward link of a writer replica: the node accepted the link. Send the queued frames. */
+static void mmWriterAccepted(valkeyUpstreamRuntime *runtime) {
+    if (!runtime->mm_writer_accepted)
+        serverLog(LL_NOTICE, "Writer replica: node %s:%d accepted the forward link of this node.", runtime->host, runtime->port);
+    runtime->mm_writer_accepted = 1;
+    upstreamRuntimeFlushPendingReplayQueue(runtime);
+}
+
+/* The writer origins of this primary: origin -> its node and if it is a replica of this node (REPLCONF mm-writer). */
+static mmWriterOrigin *mmWriterOriginOf(const char *origin) {
+    if (mm_writer_origins == NULL || origin == NULL) return NULL;
+    sds key = sdsnewlen(origin, strlen(origin) > CONFIG_RUN_ID_SIZE ? CONFIG_RUN_ID_SIZE : strlen(origin));
+    dictEntry *de = dictFind(mm_writer_origins, key);
+    sdsfree(key);
+    return de ? dictGetVal(de) : NULL;
+}
+
+/* Return 1 if origin is a writer origin of this primary. */
+static int mmWriterOriginIs(const char *origin) {
+    return mmWriterOriginOf(origin) != NULL;
+}
+
+/* The writer origin sent mm-unlink: it is no longer a writer origin of this node. */
+static void mmWriterOriginForget(sds origin) {
+    if (mm_writer_origins == NULL || dictDelete(mm_writer_origins, origin) != DICT_OK) return;
+    mmRelayDecisionsReset();
+}
+
+/* Return 1 if c is the forward link of a writer replica that sends frames of its own origin. */
+static int mmWriterLinkOfOrigin(client *c, sds origin) {
+    return c->repl_data && c->repl_data->mm_writer && c->repl_data->replica_uuid && !strcasecmp(c->repl_data->replica_uuid, origin);
+}
+
+/* REPLCONF mm-writer <node-id> on a peer link: a writer replica of this cluster (008 C15). The origin of a replica of
+ * this node is synced: its data comes from the stream of this node. Return C_ERR if the link is not valid. */
+static int mmWriterReceive(client *c, sds id) {
+    clusterNode *n = mmClusterActive() && server.cluster_enabled && sdslen(id) == CLUSTER_NAMELEN ? clusterLookupNode(id, CLUSTER_NAMELEN) : NULL;
+    if (n == NULL || !clusterNodeIsReplica(n) || !clientIsRReplayPeerLink(c) || c->repl_data->replica_uuid == NULL ||
+        sdslen(c->repl_data->replica_uuid) != CONFIG_RUN_ID_SIZE)
+        return C_ERR;
+    int own = clusterNodeGetPrimary(n) == getMyClusterNode();
+    c->repl_data->mm_writer = own ? 2 : 1;
+    if (mm_writer_origins == NULL) mm_writer_origins = dictCreate(&sdsKeyHeapPointerValueDictType);
+    mmWriterOrigin *w = mmWriterOriginOf(c->repl_data->replica_uuid);
+    if (w == NULL) {
+        w = zcalloc(sizeof(*w));
+        dictAdd(mm_writer_origins, sdsdup(c->repl_data->replica_uuid), w);
+    }
+    if (strncasecmp(w->node, id, CLUSTER_NAMELEN) || w->own != own) w->record_time = 0;
+    valkey_strlcpy(w->node, id, sizeof(w->node));
+    w->own = own;
+    if (own) mmClusterSyncedAdd(c->repl_data->replica_uuid);
+    mmRelayDecisionsReset();
+    mm_writer_links_accepted++;
+    return C_OK;
+}
+
+/* Return 1 if a writer link of origin is connected to this node. */
+static int mmWriterOriginLinked(const char *origin) {
+    listIter li;
+    listNode *ln;
+    listRewind(server.clients, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        client *c = listNodeValue(ln);
+        if (c->repl_data && c->repl_data->mm_writer && c->repl_data->replica_uuid && !strcasecmp(c->repl_data->replica_uuid, origin)) return 1;
+    }
+    return 0;
+}
+
+/* The number of connected writer links. */
+static long long mmWriterLinks(void) {
+    long long n = 0;
+    listIter li;
+    listNode *ln;
+    listRewind(server.clients, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        client *c = listNodeValue(ln);
+        if (c->repl_data && c->repl_data->mm_writer) n++;
+    }
+    return n;
+}
+
+/* Each second on a primary: a writer origin whose node is not a replica of this node now (or not a node of this cluster)
+ * and has no writer link goes, with its progress. For the other writer origins of this node, the relay record (node ID
+ * of the replica, the peer IDs of this node) goes to the peer clusters with the own record (008 C14). */
+static void mmWriterOriginsCron(void) {
+    if (mm_writer_origins == NULL || dictSize(mm_writer_origins) == 0) return;
+    if (!mmClusterActive()) {
+        dictEmpty(mm_writer_origins, NULL);
+        mmRelayDecisionsReset();
+        return;
+    }
+    clusterNode *me = getMyClusterNode();
+    sds peers = NULL;
+    dictIterator *di = dictGetSafeIterator(mm_writer_origins);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        sds origin = dictGetKey(de);
+        mmWriterOrigin *w = dictGetVal(de);
+        clusterNode *n = clusterLookupNode(w->node, CLUSTER_NAMELEN);
+        int own = n != NULL && clusterNodeIsReplica(n) && clusterNodeGetPrimary(n) == me;
+        if (!own && !mmWriterOriginLinked(origin)) {
+            mmOriginProgress *p = mmOriginProgressLookup(origin, 0);
+            if (p) mmClusterDropOrigin(origin, p, "its writer replica is no longer a replica of this node");
+            dictDelete(mm_writer_origins, origin);
+            mmRelayDecisionsReset();
+            continue;
+        }
+        if (!own || !w->own) continue;
+        if (peers == NULL) peers = mmRelayOwnPeers();
+        mmRelayRecord *r = mmRelayRecordOf(origin);
+        if (r && !strcmp(r->peers, peers) && !strncasecmp(r->node, w->node, CLUSTER_NAMELEN) &&
+            server.unixtime - w->record_time < MM_RELAY_RECORD_REFRESH) {
+            r->seen = server.unixtime;
+            continue;
+        }
+        uint64_t version = (uint64_t)ustime();
+        if (r && version <= r->version) version = r->version + 1;
+        w->record_time = server.unixtime;
+        mmRelayRecordStore(origin, version, w->node, sdsdup(peers));
+    }
+    dictReleaseIterator(di);
+    sdsfree(peers);
+}
+
+/* Route a frame of a writer link (its own origin) to each peer cluster, as a frame of this node (C4): its origin is a
+ * node of this cluster, so the relay rule does not apply. moved marks a frame that another node refused. */
+static void mmWriterRelayFrame(client *c, unsigned long long replay_id, int moved) {
+    if (!mmClusterActive() || server.multi_master_no_forward || server.mm_peer_clusters == NULL) return;
+    sds whole = NULL;
+    listIter li;
+    listNode *ln;
+    listRewind(server.mm_peer_clusters, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        if (whole == NULL) whole = encodeRespCommandFromArgv(c->argv, c->argc);
+        mmClusterRouteFrame(listNodeValue(ln), c->argv, c->argc, whole, replay_id, moved);
+    }
+    sdsfree(whole);
+}
+
+/* INFO replication fields of writer replicas (008 C15). */
+sds replicationMMClusterWriterInfo(sds info) {
+    if (!server.cluster_enabled) return info;
+    unsigned long long queued = 0;
+    if (server.upstream_runtime) {
+        listIter li;
+        listNode *ln;
+        listRewind(server.upstream_runtime, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            valkeyUpstreamRuntime *runtime = listNodeValue(ln);
+            if (runtime->mm_writer && runtime->replay_pending_frames) queued += listLength(runtime->replay_pending_frames);
+        }
+    }
+    return sdscatprintf(info,
+                        "mm_cluster_writer:%d\r\n"
+                        "mm_cluster_writer_ready:%d\r\n"
+                        "mm_cluster_writer_frames:%llu\r\n"
+                        "mm_cluster_writer_queued:%llu\r\n"
+                        "mm_cluster_writer_parked:%lu\r\n"
+                        "mm_cluster_writer_moved:%llu\r\n"
+                        "mm_cluster_writer_echo_wait:%lu\r\n"
+                        "mm_cluster_writer_echo_dropped:%llu\r\n"
+                        "mm_cluster_writer_links:%lld\r\n"
+                        "mm_cluster_writer_links_accepted:%llu\r\n",
+                        replicationMMClusterWriter(), replicationMMClusterWriterReady(), mm_writer_frames, queued,
+                        mm_writer_parked ? listLength(mm_writer_parked) : 0, mm_writer_moved,
+                        mm_writer_echo ? listLength(mm_writer_echo) : 0, mm_writer_echo_dropped, mmWriterLinks(),
+                        mm_writer_links_accepted);
+}
+
 /* The link to a node of a peer cluster for a Pub/Sub message: for SPUBLISH (slot >= 0) the link to the owner of the slot,
  * else the first link of the peer cluster that is up. NULL if there is no such link. */
 static valkeyUpstreamRuntime *mmClusterPublishLink(mmPeerCluster *pc, int slot) {
@@ -24128,6 +24842,10 @@ static void mmClusterSyncTargets(void) {
     while (ln != NULL) {
         listNode *next = listNextNode(ln);
         valkeyUpstreamRuntime *runtime = listNodeValue(ln);
+        if (runtime->mm_writer) {
+            ln = next;
+            continue;
+        }
         mmPeerCluster *pc = runtime->mm_cluster;
         int owner = 0, idx = -1;
         if (pc && pc->owner) {
@@ -24978,6 +25696,7 @@ sds replicationMMClusterInfo(sds info) {
                         mm_cluster_unshared_db_frames, server.mm_merge_skipped_db_keys, mmMeshLeftMarked(), mm_mesh_left_dropped,
                         mm_mesh_left_refused);
     info = mmRelayInfo(info);
+    info = replicationMMClusterWriterInfo(info);
     if (mm_merge)
         info = sdscatprintf(info, "mm_cluster_merge:peer=%s:%d,state=%s,bytes=%lld\r\n", mm_merge->host, mm_merge->port,
                             mmMergeStateName(mm_merge->state), mm_merge->done);
@@ -25055,6 +25774,11 @@ static void replicationFeedReplicasEncodedFrame(const sds frame) {
  * The frame enters the local replication stream, so reconnecting peers can PSYNC missed writes. The frame is encoded
  * one time for all outputs: the stream, the forward links and their queues (the first queue takes it). */
 static void rreplaySendLocalFrame(robj **frame_argv, int frame_argc, unsigned long long replay_id) {
+    if (server.mm_writer_exec) {
+        mmWriterSendFrame(frame_argv, frame_argc, replay_id);
+        freeOwnedArgvVector(frame_argv, frame_argc);
+        return;
+    }
     sds frame = encodeRespCommandFromArgv(frame_argv, frame_argc);
     mm_own_frame_encodes++;
     replicationFeedReplicasEncodedFrame(frame);
@@ -26917,6 +27641,13 @@ void replconfCommand(client *c) {
             }
             addReplyStatusLength(c, reply, sdslen(reply));
             sdsfree(reply);
+            return;
+        } else if (!strcasecmp(objectGetVal(c->argv[j]), "mm-writer")) {
+            if (mmWriterReceive(c, objectGetVal(c->argv[j + 1])) != C_OK) {
+                addReplyError(c, "REPLCONF mm-writer is valid only on a multi-master peer link of a replica of this cluster to an active primary");
+                return;
+            }
+            addReplyStatus(c, "MMWRITER");
             return;
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "mm-unlink")) {
             unsigned long long claim = 0;
@@ -29028,7 +29759,10 @@ void rreplayCommand(client *c) {
         mmOriginProgressRelayed(origin_uuid);
     }
 
-    if (!strcasecmp(origin_uuid, server.mm_origin_id) && replay_id >= server.rreplay_boot_seq) {
+    int own_echo = from_primary_link && !server.multi_master && replicationMMClusterWriter() &&
+                   !strcasecmp(origin_uuid, server.mm_origin_id);
+    if (own_echo) mmWriterEchoSeen(replay_id);
+    if (!own_echo && !strcasecmp(origin_uuid, server.mm_origin_id) && replay_id >= server.rreplay_boot_seq) {
         if (from_primary_link) {
             c->flag.skip_stream_proxy = 1;
         }
@@ -29163,8 +29897,12 @@ relay:
         }
     }
     if (from_peer_link && mmClusterProto() && server.active_replica && server.multi_master && c->repl_data->replica_uuid) {
-        if (!rreplayClientIsOriginLink(c, origin_uuid)) mmRelayFrameSeen(c->repl_data->replica_uuid, origin_uuid);
-        mmClusterRelayFrame(c, origin_uuid, replay_id);
+        if (mmWriterLinkOfOrigin(c, origin_uuid)) {
+            mmWriterRelayFrame(c, replay_id, moved);
+        } else {
+            if (!rreplayClientIsOriginLink(c, origin_uuid)) mmRelayFrameSeen(c->repl_data->replica_uuid, origin_uuid);
+            mmClusterRelayFrame(c, origin_uuid, replay_id);
+        }
     }
     if (!server.multi_master_no_forward && (from_replica_link || from_peer_link)) {
         long long fed_from = server.primary_repl_offset;
@@ -31213,6 +31951,7 @@ void replicationMMUpdateActive(void) {
         active = active && server.primary_host == NULL;
     if (active == server.multi_master) return;
     server.multi_master = active;
+    if (active && server.active_replica && server.primary_host == NULL) mmWriterPromoted();
     replyBlockingMMActiveChanged();
     replicationMMFeedRules(rules);
     if (mmClusterProto())
@@ -35536,6 +36275,8 @@ void replicationCron(void) {
     updateFailoverStatus();
     mmClusterCron();
     syncUpstreamRuntimeWithConfigured();
+    mmWriterCron();
+    mmWriterOriginsCron();
     replicationMVCCTombstoneCron();
     upstreamRuntimeUpdateReplicatesFromUs();
     mmOriginProgressCron();

@@ -3703,6 +3703,7 @@ standardConfig static_configs[] = {
     createStringConfig("multi-master-owned-keys", NULL, MODIFIABLE_CONFIG, EMPTY_STRING_IS_NULL, server.mm_owned_keys, NULL, NULL, updateMultiMasterOwner),
     createStringConfig("multi-master-key-owner", NULL, MODIFIABLE_CONFIG, EMPTY_STRING_IS_NULL, server.mm_key_owner, NULL, isValidMultiMasterKeyOwner, updateMultiMasterOwner),
     createIntConfig("multi-master-owner-timeout", NULL, MODIFIABLE_CONFIG, 0, INT_MAX, server.mm_owner_timeout, 5000, INTEGER_CONFIG, NULL, NULL),
+    createBoolConfig("multi-master-cluster-replica-writes", NULL, MODIFIABLE_CONFIG, server.mm_cluster_replica_writes, 0, NULL, NULL),
     createIntConfig("multi-master-peers-map-interval", NULL, MODIFIABLE_CONFIG, 1, 3600, server.mm_cluster_map_interval, 10, INTEGER_CONFIG, NULL, NULL),
     createBoolConfig("mm-divergence-repair", NULL, MODIFIABLE_CONFIG, server.mm_divergence_repair, 0, NULL, NULL),
     createBoolConfig("multi-master-no-forward", NULL, MODIFIABLE_CONFIG, server.multi_master_no_forward, 0, isValidMultiMasterNoForwardConfig, updateMultiMasterNoForward),
