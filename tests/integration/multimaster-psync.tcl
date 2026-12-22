@@ -851,3 +851,26 @@ start_server [list overrides $mm_sw_conf] {
 }
 }
 }
+
+# A full sync with merge forgets the positions of the stream for a primary switch. The node notes a new position when
+# the link to its primary comes up, not at the next serverCron() (hz 1: up to one second later), so the writes after the
+# sync do not go before its first position.
+start_server [list tags {"repl external:skip"} overrides $mm_sw_conf] {
+start_server [list overrides [concat $mm_sw_conf {hz 1}]] {
+    set P [srv -1 client]
+    set R [srv 0 client]
+
+    test {MM switch: a node notes a position of its stream for a primary switch when its full sync with merge ends} {
+        $P set sw:pos 1
+        $R set sw:pos:r 1
+        $R replicaof add [srv -1 host] [srv -1 port]
+        wait_for_condition 5000 1 {
+            [status $R master_link_status] eq {up}
+        } else {
+            fail "R did not sync with P"
+        }
+        assert_morethan [mm_rs_info $R mm_switch_points] 0
+        assert_equal 1 [$R get sw:pos]
+    }
+}
+}

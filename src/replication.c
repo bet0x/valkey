@@ -29850,10 +29850,12 @@ static void mmSwitchPointFree(mmSwitchPoint *pt) {
 }
 
 /* Forget the positions: the data of this node changed without the stream (a merge), or the stream does not have the
- * frames (no-forward, a new or freed backlog). */
+ * frames (no-forward, a new or freed backlog). The next replicationMMSwitchCron() notes a position at once, not
+ * MM_SWITCH_POINT_MS after the last one. */
 void replicationMMSwitchReset(void) {
     for (int i = 0; i < mm_switch_npoints; i++) mmSwitchPointFree(&mm_switch_points[i]);
     mm_switch_npoints = 0;
+    mm_switch_last_ms = 0;
 }
 
 int replicationMMSwitchPoints(void) {
@@ -31127,7 +31129,8 @@ static int replicaCheckFullSyncOffsetFromRdb(rdbSaveInfo *rsi) {
  * the data matches the RDB received from the primary.
  * With multi-master the RDB was merged with the local data: replicationMMAfterMerge() sets the replication ID (the node
  * keeps its own history), and the received RDB file is not the AOF base (replicationMMAofAfterMerge() keeps the AOF if
- * it can). */
+ * it can). The merge forgot the positions of the stream for a primary switch, so a new position is noted at once
+ * (replicationMMSwitchCron()), before the writes that come before the next serverCron(). */
 static void replicaSetupAfterRdbLoad(int disk_based_sync) {
     int mm = server.active_replica && server.multi_master;
     if (mm) {
@@ -31166,6 +31169,7 @@ static void replicaSetupAfterRdbLoad(int disk_based_sync) {
             restartAOFAfterSYNC();
         }
     }
+    if (mm) replicationMMSwitchCron();
 }
 
 /* Finish a full sync after the RDB of the primary is loaded.
