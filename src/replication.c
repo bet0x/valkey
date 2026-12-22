@@ -242,6 +242,8 @@ static int mmMergeServedConfirm(const char *token, long long since_ms);
 static int mmFirstContactMergeCron(void);
 static void mmFirstContactMergeDone(const char *host, int port, const char *token);
 static void mmMergeSessionFail(const char *err);
+static int mmMergeSessionCover(client *c, sds cover, sds tags);
+static char mm_merge_sender[CONFIG_RUN_ID_SIZE + 1]; /* The origin ID of the node whose RDB the merge loads, "" if not known. */
 int replicaIsInHandshakeState(void);
 static int isValidReplicationUUID(sds uuid);
 static void clearConfiguredUpstreams(void);
@@ -1039,6 +1041,7 @@ static void upstreamRuntimeUpdateReplicatesFromUs(void) {
                       runtime->first_contact ? "it has the writes of this node from before the link" : "the lost frames are repaired");
             runtime->first_contact = 0;
             runtime->repair_session = 0;
+            runtime->merge_push = 0;
         }
         if (seen) {
             runtime->replicates_from_us = 1;
@@ -1703,6 +1706,7 @@ static valkeyUpstreamRuntime *ensureUpstreamRuntimeEntry(const char *host, int p
     runtime->repair_pending = 0;
     runtime->restart_merge = 0;
     runtime->repair_requested_at = 0;
+    runtime->merge_push = 0;
     runtime->replay_pending_frames = listCreate();
     if (runtime->replay_pending_frames) {
         runtime->replay_pending_frames->free = freeRReplayPendingFrame;
@@ -1958,11 +1962,13 @@ static void upstreamRuntimeRequestPeerFullResync(valkeyUpstreamRuntime *runtime)
     runtime->first_contact = first_contact;
     if (runtime->replay_fullsync_required || first_contact) runtime->restart_merge = 0;
     int restart_merge = runtime->restart_merge;
+    int push = runtime->merge_push && !first_contact && !restart_merge && !runtime->replay_fullsync_required;
+    if (!push) runtime->merge_push = 0;
     if (first_contact)
         server.mm_first_contact_requests++;
     else if (restart_merge)
         server.mm_restart_merge_requests++;
-    else
+    else if (!push)
         runtime->replay_fullsync_requests++;
     if (!runtime->repair_pending) runtime->repair_requested_at = server.unixtime;
     runtime->repair_pending = 1;
@@ -1980,6 +1986,7 @@ static void upstreamRuntimeRequestPeerFullResync(valkeyUpstreamRuntime *runtime)
               host, port,
               first_contact   ? "it is a new upstream and does not have the writes of this node from before the link"
               : restart_merge ? "its new process can lack frames of this node that it acknowledged"
+              : push          ? "it can lack the writes that a merge brought to this node (merge push)"
                               : "it can miss frames of this node",
               session ? " (a one-way link: the upstream does not have this node as upstream)" : "");
 }
@@ -2028,11 +2035,14 @@ static void mmUpstreamFirstContactMerged(valkeyUpstreamRuntime *runtime, const c
         return;
     }
     serverLog(LL_NOTICE, "Upstream %s:%d merged an RDB of this node: %s.", runtime->host, runtime->port,
-              runtime->first_contact ? "it has the writes of this node from before the link" : "the lost frames are repaired");
+              runtime->first_contact ? "it has the writes of this node from before the link"
+              : runtime->merge_push  ? "it has the writes that the merges of this node brought"
+                                     : "the lost frames are repaired");
     runtime->repair_pending = 0;
     runtime->restart_merge = 0;
     runtime->first_contact = 0;
     runtime->repair_session = 0;
+    runtime->merge_push = 0;
 }
 
 static void mmDivergenceRepairRequest(valkeyUpstreamRuntime *runtime);
@@ -2173,7 +2183,13 @@ static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
                     serverLog(LL_WARNING, "Upstream %s:%d does not support REPLCONF mm-merged.", runtime->host ? runtime->host : "?", runtime->port);
                 } else if (strstr(line, "mm-first-contact")) {
                     runtime->mm_session_unsupported = 1;
-                    if (runtime->first_contact) {
+                    if (runtime->merge_push) {
+                        serverLog(LL_WARNING, "Upstream %s:%d does not support REPLCONF mm-first-contact: it gets the writes that the merges of this node brought only with its next merge.",
+                                  runtime->host ? runtime->host : "?", runtime->port);
+                        runtime->merge_push = 0;
+                        runtime->repair_session = 0;
+                        runtime->repair_pending = 0;
+                    } else if (runtime->first_contact) {
                         serverLog(LL_WARNING, "Upstream %s:%d does not support REPLCONF mm-first-contact: it gets only the writes of this node from the forward link, not the older writes.",
                                   runtime->host ? runtime->host : "?", runtime->port);
                         runtime->first_contact = 0;
@@ -8392,11 +8408,11 @@ void replicationMMHealth(mmHealth *h) {
 }
 
 sds replicationMMOriginProgressInfo(sds info) {
-    info = sdscatprintf(info, "mm_origin_members:%llx\r\nmm_origin_closed:%d\r\nmm_mesh_closed:%d\r\nmm_repair_queue:%lu\r\nmm_restart_repair:%d\r\nmm_first_contact_requests:%llu\r\nmm_first_contact_merges:%llu\r\nmm_restart_merge_requests:%llu\r\nmm_link_holes:%llu\r\nmm_link_holes_filled:%llu\r\nmm_link_hole_merges:%llu\r\n",
+    info = sdscatprintf(info, "mm_origin_members:%llx\r\nmm_origin_closed:%d\r\nmm_mesh_closed:%d\r\nmm_repair_queue:%lu\r\nmm_restart_repair:%d\r\nmm_first_contact_requests:%llu\r\nmm_first_contact_merges:%llu\r\nmm_restart_merge_requests:%llu\r\nmm_merge_push_requests:%llu\r\nmm_link_holes:%llu\r\nmm_link_holes_filled:%llu\r\nmm_link_hole_merges:%llu\r\n",
                         (unsigned long long)mmOriginProgressMembers(), mmOriginProgressLocalClosed(), mmOriginProgressMeshIsClosed(),
                         mm_repair_queue ? listLength(mm_repair_queue) : 0, server.mm_restart_repair, server.mm_first_contact_requests,
-                        server.mm_first_contact_merges, server.mm_restart_merge_requests, mm_from_holes, mm_from_holes_filled,
-                        mm_from_hole_merges);
+                        server.mm_first_contact_merges, server.mm_restart_merge_requests, server.mm_merge_push_requests, mm_from_holes,
+                        mm_from_holes_filled, mm_from_hole_merges);
     int diverged = replicationMMDivergedOrigins();
     if (replicationMMDigestComparable()) info = sdscatprintf(info, "mm_digest:%016llx\r\n", (unsigned long long)mmNodeDigest());
     info = sdscatprintf(info,
@@ -9627,6 +9643,8 @@ void replicationMergeRdbMVCCState(rdbSaveInfo *rsi) {
     monotime start = getMonotonicUs();
     mm_merge_phase = MM_MERGE_PHASE_AFTER;
     mm_merge_rsi = rsi;
+    memcpy(mm_merge_sender, rsi->mm_origin_id, sizeof(mm_merge_sender));
+    mm_merge_sender[CONFIG_RUN_ID_SIZE] = '\0';
     mmMergeHoldPeerOps();
     server.mm_merging++;
     mmYieldRegionStart();
@@ -21782,6 +21800,7 @@ typedef struct mmMergeSession {
     connection *conn;
     mmMergeState state;
     int replies;
+    int cover_sent; /* Standalone: REPLCONF mm-merge-cover went last before SYNC; an error reply to it is not a failure. */
     sds rbuf;
     char *tmpfile;
     int fd;
@@ -21895,6 +21914,13 @@ static int mmMergeSessionPayload(const char *buf, size_t len) {
  * Return C_ERR if the session failed. */
 static int mmMergeSessionLine(const char *line, size_t len) {
     mmMergeSession *s = mm_merge;
+    if (len > 0 && line[0] == '-' && s->cover_sent && s->replies == 1) {
+        serverLog(LL_NOTICE, "MM merge from peer %s:%d: the peer does not filter the RDB by the data covers of this node: %.*s",
+                  s->host, s->port, (int)(len - 1), line + 1);
+        s->cover_sent = 0;
+        line = "+OK";
+        len = 3;
+    }
     if (len > 0 && line[0] == '-') {
         sds err = sdsnewlen(line + 1, len - 1);
         mmMergeSessionFail(err);
@@ -22003,6 +22029,16 @@ static void mmMergeSessionConnected(connection *conn) {
     const char *replconf[] = {"REPLCONF", "capa", "eof", "mm-merge", value};
     req = mmRespAppendCommand(req, 5, replconf);
     sdsfree(value);
+    sds cover = mmClusterProto() ? NULL : replicationMMMergeCover();
+    if (cover) {
+        sds tags = replicationMMDataTagsArg();
+        const char *argv[] = {"REPLCONF", "mm-merge-cover", cover, "mm-data-tags", tags};
+        req = mmRespAppendCommand(req, tags ? 5 : 3, argv);
+        sdsfree(tags);
+        sdsfree(cover);
+        s->replies++;
+        s->cover_sent = 1;
+    }
     ssize_t written = connWrite(s->conn, req, sdslen(req));
     int ok = written == (ssize_t)sdslen(req);
     sdsfree(req);
@@ -24439,6 +24475,14 @@ void replconfCommand(client *c) {
             mmClusterMergeSessionStarted(origin, value + CONFIG_RUN_ID_SIZE + 1);
             sdsfree(origin);
             c->flag.repl_rdbonly = 1;
+        } else if (!strcasecmp(objectGetVal(c->argv[j]), "mm-merge-cover")) {
+            sds tags = NULL;
+            if (j + 3 < c->argc && !strcasecmp(objectGetVal(c->argv[j + 2]), "mm-data-tags")) tags = objectGetVal(c->argv[j + 3]);
+            if (mmMergeSessionCover(c, objectGetVal(c->argv[j + 1]), tags) != C_OK) {
+                addReplyError(c, "REPLCONF mm-merge-cover is valid only on a multi-master node without cluster mode, after REPLCONF capa eof");
+                return;
+            }
+            if (tags) j += 2;
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "mm-origin")) {
             if ((mmClusterProto() ? !mmClusterActive() : (!server.active_replica || !server.multi_master)) ||
                 !clientIsRReplayPeerLink(c)) {
@@ -27386,6 +27430,7 @@ static void replicationMMBeforeMerge(void) {
     mvccMergeDiscardPending();
     mmFuncMergeDiscard();
     mm_merge_changes = 0;
+    mm_merge_sender[0] = '\0';
     mvcc_merge_peer_floor = 0;
     server.mm_merging++;
     mmYieldRegionStart();
@@ -27765,34 +27810,54 @@ sds replicationMMDataTagsArg(void) {
     return list;
 }
 
-/* Note the MM-DATA-TAGS argument of the PSYNC of replica c in c->repl_data->mm_data_tags, while c->argv is the PSYNC
- * (the RDB of a cohort forks later). An entry that is not valid is left out: the data cover of its origin then counts
- * as 0 when this node has a tag for it. */
-static void mmPsyncDataTags(client *c) {
+/* Set the process tags of replica c (c->repl_data->mm_data_tags) to the list value, or to no tag if value is NULL. An
+ * entry that is not valid is left out: the data cover of its origin then counts as 0 when this node has a tag for it. */
+static void mmReplicaDataTagsSet(client *c, sds value) {
     if (c->repl_data->mm_data_tags)
         dictEmpty(c->repl_data->mm_data_tags, NULL);
     else
         c->repl_data->mm_data_tags = dictCreate(&mmDataTagDictType);
+    if (value == NULL) return;
+    int count = 0;
+    sds *entries = sdssplitlen(value, sdslen(value), ",", 1, &count);
+    char origin[CONFIG_RUN_ID_SIZE + 1];
+    mmDataTag t;
+    for (int i = 0; entries && i < count; i++) {
+        if (!mmDataTagParse(entries[i], origin, &t)) continue;
+        mmDataTag *copy = zmalloc(sizeof(*copy));
+        *copy = t;
+        sds key = sdsnew(origin);
+        if (dictAdd(c->repl_data->mm_data_tags, key, copy) != DICT_OK) {
+            sdsfree(key);
+            zfree(copy);
+        }
+    }
+    if (entries) sdsfreesplitres(entries, count);
+}
+
+/* Note the MM-DATA-TAGS argument of the PSYNC of replica c in c->repl_data->mm_data_tags, while c->argv is the PSYNC
+ * (the RDB of a cohort forks later). */
+static void mmPsyncDataTags(client *c) {
     for (int j = 3; j + 1 < c->argc; j++) {
         if (strcasecmp(objectGetVal(c->argv[j]), "mm-data-tags")) continue;
-        sds value = objectGetVal(c->argv[j + 1]);
-        int count = 0;
-        sds *entries = sdssplitlen(value, sdslen(value), ",", 1, &count);
-        char origin[CONFIG_RUN_ID_SIZE + 1];
-        mmDataTag t;
-        for (int i = 0; entries && i < count; i++) {
-            if (!mmDataTagParse(entries[i], origin, &t)) continue;
-            mmDataTag *copy = zmalloc(sizeof(*copy));
-            *copy = t;
-            sds key = sdsnew(origin);
-            if (dictAdd(c->repl_data->mm_data_tags, key, copy) != DICT_OK) {
-                sdsfree(key);
-                zfree(copy);
-            }
-        }
-        if (entries) sdsfreesplitres(entries, count);
+        mmReplicaDataTagsSet(c, objectGetVal(c->argv[j + 1]));
         return;
     }
+    mmReplicaDataTagsSet(c, NULL);
+}
+
+/* REPLCONF mm-merge-cover <progress> [mm-data-tags <tags>] of a merge session of a peer (before its SYNC): the data
+ * covers and the process tags of the peer, as PSYNC ... MM-COVER <progress> MM-DATA-TAGS <tags> of a full sync with
+ * merge. The RDB of the session then leaves out the keys whose writes the peer has (replicationMMRdbFilterBegin()).
+ * Only with the EOF capa: a filtered RDB goes only to a socket. */
+static int mmMergeSessionCover(client *c, sds cover, sds tags) {
+    if (!server.active_replica || !server.multi_master || mmClusterProto() || !(c->repl_data->replica_capa & REPLICA_CAPA_EOF))
+        return C_ERR;
+    sdsfree(c->repl_data->mm_merge_cover);
+    c->repl_data->mm_merge_cover = sdsdup(cover);
+    c->repl_data->replica_req |= REPLICA_REQ_MM_FILTER;
+    mmReplicaDataTagsSet(c, tags);
+    return C_OK;
 }
 
 /* The part of the data cover cover of origin (its first CONFIG_RUN_ID_SIZE chars) that replica c has for the data of
@@ -28264,6 +28329,85 @@ static int replicationMMSwitchContinue(const char *reply) {
     return C_OK;
 }
 
+/* Return 1 if the upstream of runtime is a replica of this node (in any state): it does a full sync after a merge with
+ * changes (replicationMMAfterMerge()). */
+static int mmMergePushIsReplica(valkeyUpstreamRuntime *runtime) {
+    listIter li;
+    listNode *ln;
+    listRewind(server.replicas, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        client *replica = listNodeValue(ln);
+        if (replica->repl_data && !replica->flag.repl_rdbonly && replicaIsNode(replica, runtime->host, runtime->port)) return 1;
+    }
+    return 0;
+}
+
+/* Return 1 if this node relays frames of an origin (not of this node, not of the upstream itself) to the upstream of
+ * runtime (mmLinkStateRelays(): the link-state tree of the origin, or a flood while the link state is not stable or the
+ * origin ID of the upstream is not known). Then the upstream can get writes of that origin only from this node. */
+static int mmMergePushRelays(valkeyUpstreamRuntime *runtime) {
+    if (runtime->peer_origin_id == NULL || server.mm_origin_progress == NULL) return 1;
+    int relays = 0;
+    dictIterator *di = dictGetIterator(server.mm_origin_progress);
+    dictEntry *de;
+    while (!relays && (de = dictNext(di)) != NULL) {
+        sds origin = dictGetKey(de);
+        if (sdslen(origin) != CONFIG_RUN_ID_SIZE || !strcasecmp(origin, server.mm_origin_id) ||
+            !strcasecmp(origin, runtime->peer_origin_id))
+            continue;
+        relays = mmLinkStateRelays(origin, runtime->peer_origin_id);
+    }
+    dictReleaseIterator(di);
+    return relays;
+}
+
+/* Ask the upstream of runtime to merge from this node (a merge push): a merge session (REPLCONF mm-first-contact) for a
+ * one-way and for a two-way link, so the upstream keeps its primary and its upstreams, and the session sends its data
+ * covers (REPLCONF mm-merge-cover), so the RDB has only the keys whose writes it can lack. One request for each upstream
+ * at a time: while a session request waits, only a session that this node serves from now on confirms it
+ * (mmUpstreamFirstContactMerged()); a request with REPLICAOF that waits ends with a full sync of the upstream, which
+ * has the merged writes. An upstream without merge sessions (an older version) gets them with its next merge. */
+static void mmMergePushAsk(valkeyUpstreamRuntime *runtime) {
+    if (runtime->mm_session_unsupported) return;
+    if (runtime->repair_pending) {
+        if (runtime->repair_session) runtime->repair_sent_ms = mstime();
+        return;
+    }
+    runtime->repair_session = 1;
+    runtime->repair_sent_ms = mstime();
+    runtime->repair_pending = 1;
+    runtime->repair_requested_at = server.unixtime;
+    runtime->merge_push = 1;
+    server.mm_merge_push_requests++;
+    upstreamRuntimeRequestPeerFullResync(runtime);
+}
+
+/* Multi-master (spec 005 "Merge push"): a merge with changes brought writes that are not frames, so they do not go on
+ * the forward links of this node. Each upstream to which this node relays frames of other origins can lack them: ask it
+ * to merge from this node (mmMergePushAsk()). Not the node that sent the merged RDB (it has the values that the merge
+ * took), not a replica of this node (it does a full sync), not during a restart repair (its step 2 asks each upstream),
+ * not in cluster mode or with multi-master-no-forward (this node relays no frames). The merge of the upstream is a merge
+ * like this one: if it changes its data, it asks its own upstreams in turn, and a merge without a change asks nobody,
+ * so the pushes stop when the data is the same. */
+static void mmMergePushPeers(void) {
+    if (!server.active_replica || !server.multi_master || mmClusterProto() || server.multi_master_no_forward ||
+        server.mm_restart_repair != 0 || server.upstream_runtime == NULL)
+        return;
+    const char *shost = mm_merge ? mm_merge->host : server.primary_host;
+    int sport = mm_merge ? mm_merge->port : server.primary_port;
+    listIter li;
+    listNode *ln;
+    listRewind(server.upstream_runtime, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        valkeyUpstreamRuntime *runtime = listNodeValue(ln);
+        if (runtime->host == NULL) continue;
+        if (shost && runtime->port == sport && !strcasecmp(runtime->host, shost)) continue;
+        if (mm_merge_sender[0] && runtime->peer_origin_id && !strcasecmp(runtime->peer_origin_id, mm_merge_sender)) continue;
+        if (mmMergePushIsReplica(runtime) || !mmMergePushRelays(runtime)) continue;
+        mmMergePushAsk(runtime);
+    }
+}
+
 /* Multi-master: after a full sync with merge. The replicas of this node do not have the changes of the merge,
  * because the merge does not go into the replication stream. If the merge changed something:
  * - give this node a new replication ID, so a replica cannot continue the old history with PSYNC
@@ -28272,6 +28416,7 @@ static int replicationMMSwitchContinue(const char *reply) {
  *   primary is disconnected too: it does not have the data of the peer of the session.
  * - stop the replication offsets in the AOF until the next AOF rewrite: the AOF does not have the merged data, so a
  *   restart from it must not let the replicas continue with PSYNC
+ * - ask the upstreams that can get the merged writes only from this node to merge from it (mmMergePushPeers())
  * A merge only takes newer values (LWW), so the syncs stop when all nodes have the same data. */
 static void replicationMMAfterMerge(void) {
     server.mm_merge_changes_last = mm_merge_changes;
@@ -28279,6 +28424,7 @@ static void replicationMMAfterMerge(void) {
         serverLog(LL_NOTICE, "MM merge: no change to the local data. The replicas of this node continue.");
         return;
     }
+    mmMergePushPeers();
     changeReplicationId();
     clearReplicationId2();
     aofMarkReplOffsetDiverged();

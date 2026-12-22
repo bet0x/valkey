@@ -274,8 +274,19 @@ next request, if the link was down), and `repair_pending` of B for A goes back t
 does not merge again. INFO multimaster of A counts the merges in `mm_first_contact_merges`; B counts its requests in
 `mm_first_contact_requests`. End state of a one-way link B -> A: A has the union of both data sets. B has A as
 upstream, so it gets the data of A with its full sync with merge (when A is its primary) and the writes of A from the
-stream. Limit: a merge session of A does not reach the peers of A that are not replicas of A; they get the older writes
-of B only through their own merges with A.
+stream. If the merge changes the data of A, A also asks the peers that get writes only through A to merge from A
+(merge push, below).
+
+Merge push: the writes that a merge brings into a node (a full sync with merge, a merge session) are not frames, so they
+do not go on its forward links. After a merge with changes the node asks each upstream to which it relays frames of
+other origins (in a chain, or while the link state is not stable) to merge from it with the same merge session
+(`REPLCONF mm-first-contact`, also on a two-way link, so the upstream keeps its primary). Not the node that sent the
+merged data, not a replica of the node (it does a full sync), not during a restart repair (step 2 asks each upstream),
+not in cluster mode or with `multi-master-no-forward`. The session sends the data covers of the upstream, so the RDB has
+only the keys that it can lack. The log shows "it can lack the writes that a merge brought to this node (merge push)",
+INFO multimaster counts the requests in `mm_merge_push_requests`, and `repair_pending=1` stays on the `master_<n>` line
+until the upstream confirms a session that started after the last merge with changes. The upstream does the same after
+its merge, and a merge without a change asks nobody, so the pushes stop when the data is the same.
 
 The repair of lost frames on a one-way link uses the same merge session. When the queue of the forward link of B to A
 drops frames (`rreplay-pending-max-entries`, `replay_fullsync_required=1` on the `master_<n>` line), and in step 2 of a
@@ -1093,7 +1104,9 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
     (log line "leaves out the keys whose writes the replica has", or "... of N replicas" for one RDB to more than one
     replica, for example the two upstreams of a node in step 2 of its restart repair). Keys without a clock, list keys and all MVCC
     AUX state of the kept keys stay in the RDB. Else the RDB has all keys (log line "has all keys" with the reason). A
-    first contact and a divergence repair send no cover, so all keys. An older peer ignores `MM-COVER` and sends all
+    divergence repair sends no cover, so all keys. A merge session (first contact or repair of a one-way link, merge
+    push) sends the data covers of the node with `REPLCONF mm-merge-cover <origin>:<data cover>,... mm-data-tags <tags>`
+    before its `SYNC`, so its RDB is filtered the same way; an older peer replies an error and sends all keys. An older peer ignores `MM-COVER` and sends all
     keys; an older replica sends no `MM-COVER` and gets all keys. `INFO multimaster`: `mm_merge_filter_rdbs` /
     `mm_merge_filter_refused` (filtered and refused RDBs of this node as peer), `mm_merge_filter_shared` (of the filtered
     RDBs, those for more than one replica), `mm_merge_filtered` (filtered RDBs that this node loaded),

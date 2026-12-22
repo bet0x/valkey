@@ -1463,6 +1463,197 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 }
 }
 
+# The merge counters of each node: merges with changes, merge sessions, full syncs served, filtered merges.
+proc mm_push_counters {nodes} {
+    set v {}
+    foreach n $nodes {
+        lappend v [list [status $n mm_merge_replid_changes] [status $n mm_first_contact_merges] [status $n sync_full] [status $n mm_merge_filtered]]
+    }
+    return $v
+}
+
+# Wait until the merge counters of the nodes stay the same for 5 seconds. Return the sum of the merges with changes.
+proc mm_push_wait_stable {nodes} {
+    set last [mm_push_counters $nodes]
+    set since [clock milliseconds]
+    set deadline [expr {$since + 60000}]
+    while {[clock milliseconds] - $since < 5000} {
+        if {[clock milliseconds] > $deadline} {fail "the merges did not stop: $last"}
+        after 250
+        set now [mm_push_counters $nodes]
+        if {$now ne $last} {
+            set last $now
+            set since [clock milliseconds]
+        }
+    }
+    set sum 0
+    foreach c $last {incr sum [lindex $c 0]}
+    return $sum
+}
+
+# In a chain A->B->C, P (the primary of C) gets the writes of A only from C. A repair merge of C (B lost frames for C)
+# brings writes that are not frames on the links of C: C asks P to merge from it, and P gets them without a later write.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    set nodeP [srv -3 client]
+    set nodeP_host [srv -3 host]
+    set nodeP_port [srv -3 port]
+    set nodeA [srv -2 client]
+    set nodeB [srv -1 client]
+    set nodeB_host [srv -1 host]
+    set nodeB_port [srv -1 port]
+    set nodeC [srv 0 client]
+    set nodeC_host [srv 0 host]
+    set nodeC_port [srv 0 port]
+
+    test {MM merge push: in a chain the upstream of a node gets the writes that a repair merged into the node} {
+        $nodeC replicaof add $nodeP_host $nodeP_port
+        $nodeA replicaof add $nodeB_host $nodeB_port
+        $nodeB replicaof add $nodeC_host $nodeC_port
+        wait_for_condition 100 100 {
+            [status $nodeC master_link_status] eq {up} && [status $nodeC master_port] == $nodeP_port
+        } else {
+            fail "C did not connect to P"
+        }
+        $nodeC replicaof add $nodeB_host $nodeB_port
+        wait_for_condition 100 100 {
+            [status $nodeA master_link_status] eq {up} && [status $nodeB master_link_status] eq {up} &&
+            [mm_upstream_line_field $nodeB $nodeC_host $nodeC_port state] eq {up} &&
+            [mm_upstream_line_field $nodeC $nodeB_host $nodeB_port state] eq {up} &&
+            [mm_upstream_line_field $nodeC $nodeP_host $nodeP_port state] eq {up}
+        } else {
+            fail "the chain did not connect"
+        }
+        $nodeB set mm:mp:b b
+        for {set i 1} {$i <= 500} {incr i} {
+            $nodeA set "mm:mp:$i" "v$i"
+        }
+        $nodeA hset mm:mph f1 a1
+        wait_for_condition 100 100 {
+            [$nodeP dbsize] == 502 && [$nodeC dbsize] == 502
+        } else {
+            fail "P did not get the writes of A: [$nodeP dbsize]"
+        }
+
+        $nodeB config set rreplay-pending-max-entries 5
+        $nodeC config set requirepass mmtestpass
+        $nodeC client kill type normal skipme yes
+        $nodeC client kill type replica
+        wait_for_condition 50 100 {
+            [mm_upstream_line_field $nodeB $nodeC_host $nodeC_port state] ne {up}
+        } else {
+            fail "the forward link of B to C did not stop"
+        }
+        for {set i 1} {$i <= 20} {incr i} {
+            $nodeA set "mm:ml:$i" "v$i"
+        }
+        $nodeA hset mm:mph f2 a2
+        wait_for_condition 50 100 {
+            [mm_upstream_line_field $nodeB $nodeC_host $nodeC_port replay_fullsync_required] == 1
+        } else {
+            fail "B did not see the overflow: [mm_upstream_line $nodeB $nodeC_host $nodeC_port]"
+        }
+        set pushes [status $nodeC mm_merge_push_requests]
+        set filtered [status $nodeP mm_merge_filtered]
+        set kept [status $nodeP mm_merge_filtered_keys]
+        $nodeC config set requirepass ""
+        wait_for_condition 200 100 {
+            [$nodeC hget mm:mph f2] eq {a2} && [$nodeC get mm:ml:20] eq {v20} && [status $nodeC mm_repair_queue] == 0
+        } else {
+            fail "C did not get the lost frames: [status $nodeC mm_repair_queue]"
+        }
+        wait_for_condition 100 100 {
+            [$nodeP hget mm:mph f2] eq {a2} && [$nodeP get mm:ml:20] eq {v20}
+        } else {
+            fail "P did not get the writes that C merged: [$nodeP get mm:ml:20] [$nodeP hget mm:mph f2]"
+        }
+        assert_morethan [status $nodeC mm_merge_push_requests] $pushes
+        assert_morethan [status $nodeP mm_merge_filtered] $filtered
+        assert_range [expr {[status $nodeP mm_merge_filtered_keys] - $kept}] 21 30
+        wait_for_digest_match [list $nodeP $nodeA $nodeB $nodeC]
+        mm_push_wait_stable [list $nodeP $nodeA $nodeB $nodeC]
+        wait_for_digest_match [list $nodeP $nodeA $nodeB $nodeC]
+    }
+}
+}
+}
+}
+
+# A cycle a -> b -> c -> a (each node has the next as upstream). C is cut off, and B lost the frames of A that it relays
+# to C, so C merges from B: the merges that follow (the full syncs of the replicas, the merges that C asks of its
+# upstreams) stop when the data is the same.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    set nodeA [srv -2 client]
+    set nodeA_host [srv -2 host]
+    set nodeA_port [srv -2 port]
+    set nodeB [srv -1 client]
+    set nodeB_host [srv -1 host]
+    set nodeB_port [srv -1 port]
+    set nodeC [srv 0 client]
+    set nodeC_host [srv 0 host]
+    set nodeC_port [srv 0 port]
+
+    test {MM merge push: a repair merge in a cycle of three nodes ends with a bounded number of merges} {
+        $nodeA replicaof add $nodeB_host $nodeB_port
+        $nodeB replicaof add $nodeC_host $nodeC_port
+        $nodeC replicaof add $nodeA_host $nodeA_port
+        wait_for_condition 100 100 {
+            [status $nodeA master_link_status] eq {up} && [status $nodeB master_link_status] eq {up} &&
+            [status $nodeC master_link_status] eq {up} &&
+            [mm_upstream_line_field $nodeB $nodeC_host $nodeC_port state] eq {up}
+        } else {
+            fail "the cycle did not connect"
+        }
+        for {set i 1} {$i <= 200} {incr i} {
+            $nodeA set "mm:cy:a:$i" "v$i"
+            $nodeB set "mm:cy:b:$i" "v$i"
+            $nodeC set "mm:cy:c:$i" "v$i"
+        }
+        wait_for_digest_match [list $nodeA $nodeB $nodeC]
+        set before [mm_push_wait_stable [list $nodeA $nodeB $nodeC]]
+
+        $nodeB config set rreplay-pending-max-entries 5
+        $nodeC config set primaryauth wrong
+        $nodeC client kill type master
+        $nodeC config set requirepass mmtestpass
+        $nodeC client kill type normal skipme yes
+        $nodeC client kill type replica
+        wait_for_condition 50 100 {
+            [mm_upstream_line_field $nodeB $nodeC_host $nodeC_port state] ne {up} && [status $nodeC master_link_status] ne {up}
+        } else {
+            fail "the links of C did not stop"
+        }
+        for {set i 1} {$i <= 20} {incr i} {
+            $nodeA set "mm:cy:lost:$i" "v$i"
+        }
+        wait_for_condition 50 100 {
+            [mm_upstream_line_field $nodeB $nodeC_host $nodeC_port replay_fullsync_required] == 1
+        } else {
+            fail "B did not see the overflow: [mm_upstream_line $nodeB $nodeC_host $nodeC_port]"
+        }
+        set sessions [status $nodeC mm_first_contact_merges]
+        $nodeC config set requirepass ""
+        $nodeC config set primaryauth ""
+        wait_for_condition 200 100 {
+            [$nodeC get mm:cy:lost:20] eq {v20} && [status $nodeC mm_first_contact_merges] > $sessions &&
+            [status $nodeC mm_repair_queue] == 0 && [mm_upstream_line_field $nodeB $nodeC_host $nodeC_port repair_pending] == 0 &&
+            [mm_upstream_line_field $nodeB $nodeC_host $nodeC_port replay_fullsync_required] == 0
+        } else {
+            fail "C did not merge the lost frames from B: [status $nodeC mm_repair_queue] [mm_upstream_line $nodeB $nodeC_host $nodeC_port]"
+        }
+        wait_for_digest_match [list $nodeA $nodeB $nodeC]
+        set after [mm_push_wait_stable [list $nodeA $nodeB $nodeC]]
+        assert_range [expr {$after - $before}] 0 6
+        wait_for_digest_match [list $nodeA $nodeB $nodeC]
+    }
+}
+}
+}
+
 # With multi-master-no-forward the stream of the primary has its own writes: its stream claim has its data cover.
 start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes multi-master-no-forward yes replica-read-only no repl-diskless-sync-delay 0}} {
 start_server {overrides {save {} active-replica yes multi-master yes multi-master-no-forward yes replica-read-only no repl-diskless-sync-delay 0}} {
