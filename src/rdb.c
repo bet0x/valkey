@@ -1411,6 +1411,7 @@ ssize_t rdbSaveAuxFieldStrInt(rio *rdb, char *key, long long val) {
 typedef struct mvccPersistEntry {
     sds key;
     uint64_t ts;
+    const char *tie_break;
 } mvccPersistEntry;
 
 static int mvccPersistKeyCompare(sds a, sds b) {
@@ -1570,10 +1571,6 @@ void rdbFreeSaveInfo(rdbSaveInfo *rsi) {
         dictRelease(rsi->mvcc_key_clock);
         rsi->mvcc_key_clock = NULL;
     }
-    if (rsi->mvcc_key_tie_break) {
-        dictRelease(rsi->mvcc_key_tie_break);
-        rsi->mvcc_key_tie_break = NULL;
-    }
     if (rsi->mvcc_kc_folds) {
         listRelease(rsi->mvcc_kc_folds);
         rsi->mvcc_kc_folds = NULL;
@@ -1658,12 +1655,13 @@ void rdbFreeSaveInfo(rdbSaveInfo *rsi) {
     rsi->mm_ops_floor = 0;
 }
 
-/* The key clocks of a load have the table type of the key clocks of the node outside cluster mode (the free of an entry
- * is the same there), so a merge into a node with few local keys can take the table as a whole (mmMergeBulkStart()). */
+/* The key clocks and tie-breaks of a load (one table, replicationMMKeyClockTableCreate()) have the table type of the key
+ * clocks of the node outside cluster mode (the free of an entry is the same there), so a merge into a node with few
+ * local keys can take the table as a whole (mmMergeBulkStart()). */
 static int rdbSaveInfoEnsureMVCCClockMap(rdbSaveInfo *rsi) {
     if (rsi == NULL) return C_ERR;
     if (rsi->mvcc_key_clock != NULL) return C_OK;
-    rsi->mvcc_key_clock = dictCreate(server.cluster_enabled ? &sdsKeyHeapPointerValueDictType : &mvccKeyClockDictType);
+    rsi->mvcc_key_clock = replicationMMKeyClockTableCreate(1);
     return rsi->mvcc_key_clock != NULL ? C_OK : C_ERR;
 }
 
@@ -1732,31 +1730,13 @@ static int mvccSaveKeyClockCompat(rio *rdb, unsigned long id, sds key, uint64_t 
  * the key had no clock in the load before. */
 static int rdbSaveInfoAddMVCCKeyClock(rdbSaveInfo *rsi, const char *key, size_t len, uint64_t ts) {
     if (ts > rsi->mvcc_clock) rsi->mvcc_clock = ts;
-    sds mvcc_key = sdsnewlen(key, len);
-    uint64_t *clockp = zmalloc(sizeof(*clockp));
-    *clockp = ts;
-    if (dictAdd(rsi->mvcc_key_clock, mvcc_key, clockp) != DICT_OK) {
-        dictEntry *de = dictFind(rsi->mvcc_key_clock, mvcc_key);
-        if (de) {
-            uint64_t *existing = dictGetVal(de);
-            if (existing && ts > *existing) *existing = ts;
-        }
-        sdsfree(mvcc_key);
-        zfree(clockp);
-        return 0;
-    }
-    return 1;
+    return replicationMMKeyClockLoadAdd(rsi->mvcc_key_clock, key, len, ts);
 }
 
 /* Set the tie-break of a key clock of an RDB in the key clocks of the load. Return the tie-break in the table. */
 static const char *rdbSaveInfoSetMVCCKeyTieBreak(rdbSaveInfo *rsi, const char *key, size_t len, const char *tb, size_t tblen) {
-    if (rsi->mvcc_key_tie_break == NULL) rsi->mvcc_key_tie_break = dictCreate(&sdsKeyHeapPointerValueDictType);
-    sds mvcc_key = sdsnewlen(key, len);
-    char *tie_break = zmalloc(tblen + 1);
-    memcpy(tie_break, tb, tblen);
-    tie_break[tblen] = '\0';
-    if (dictReplace(rsi->mvcc_key_tie_break, mvcc_key, tie_break) == 0) sdsfree(mvcc_key);
-    return tie_break;
+    if (rdbSaveInfoEnsureMVCCClockMap(rsi) != C_OK) return NULL;
+    return replicationMMKeyClockLoadTieBreak(rsi->mvcc_key_clock, key, len, tb, tblen);
 }
 
 /* Load an AUX field "mvcc-kc-<n>" (a batch of key clocks, see mvccKcBatchAdd()). Return C_ERR if it is not valid.
@@ -2041,7 +2021,7 @@ int rdbSaveInfoAuxFields(rio *rdb, int rdbflags, rdbSaveInfo *rsi) {
         if (rdbSaveAuxFieldStrInt(rdb, "mvcc-clock", server.mvcc_clock) == -1) return -1;
         if (rdbSaveMMUpstreamAuxFields(rdb) == -1) return -1;
         if (replicationMVCCSaveOpsAuxFields(rdb) == -1) return -1;
-        unsigned long mvcc_count = server.mvcc_key_clock ? dictSize(server.mvcc_key_clock) : 0;
+        unsigned long mvcc_count = replicationMMKeyClockCount(server.mvcc_key_clock);
         if (rdbSaveAuxFieldStrInt(rdb, "mvcc-keys-count", mvcc_count) == -1) return -1;
         server.mvcc_rdb_clock_entries_dropped_last_save = 0;
         if (mvcc_count) {
@@ -2065,6 +2045,7 @@ int rdbSaveInfoAuxFields(rio *rdb, int rdbflags, rdbSaveInfo *rsi) {
                 mvccPersistEntry candidate = {
                     .key = mvcc_key,
                     .ts = *clockp,
+                    .tie_break = replicationMMKeyClockEntryTieBreak(de),
                 };
                 mvccPersistHeapPushOrReplace(heap, &heap_size, heap_cap, candidate);
             }
@@ -2076,8 +2057,7 @@ int rdbSaveInfoAuxFields(rio *rdb, int rdbflags, rdbSaveInfo *rsi) {
             mvccKcBatch batch = {.body = sdsempty(), .id = 0};
             int rc = 0;
             for (unsigned long i = 0; i < heap_size && rc != -1; i++) {
-                dictEntry *tbe = server.mvcc_key_tie_break ? dictFind(server.mvcc_key_tie_break, heap[i].key) : NULL;
-                const char *tie_break = tbe ? dictGetVal(tbe) : NULL;
+                const char *tie_break = heap[i].tie_break;
                 if (rsi->mvcc_kc_compat)
                     rc = mvccSaveKeyClockCompat(rdb, i, heap[i].key, heap[i].ts, tie_break);
                 else
@@ -4509,11 +4489,7 @@ static int rdbLoadAuxFieldInfo(rdbSaveInfo *rsi, robj *auxkey, robj *auxval) {
     } else if (!strcasecmp(objectGetVal(auxkey), "mvcc-keys-count")) {
         long long count = strtoll(objectGetVal(auxval), NULL, 10);
         replicationMMMergeKeysCount(count);
-        if (rsi && count > 0 && rdbSaveInfoEnsureMVCCClockMap(rsi) == C_OK) {
-            if (rsi->mvcc_key_tie_break == NULL) rsi->mvcc_key_tie_break = dictCreate(&sdsKeyHeapPointerValueDictType);
-            hashtableTryExpand(rsi->mvcc_key_clock, (size_t)count);
-            hashtableTryExpand(rsi->mvcc_key_tie_break, (size_t)count);
-        }
+        if (rsi && count > 0 && rdbSaveInfoEnsureMVCCClockMap(rsi) == C_OK) hashtableTryExpand(rsi->mvcc_key_clock, (size_t)count);
     } else if (!strcasecmp(objectGetVal(auxkey), "rreplay-seen-count")) {
         if (rsi) {
             long long count = strtoll(objectGetVal(auxval), NULL, 10);

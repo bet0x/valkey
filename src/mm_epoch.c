@@ -421,10 +421,7 @@ static sds mmeComposed(const char *mvcc_key, size_t len) {
  * tombstone that a partial write passed (each node keeps that tombstone for its own time, so it is not in the cut). */
 static uint64_t mmeClockOf(sds mk) {
     if (server.mvcc_key_clock == NULL) return 0;
-    dictEntry *de = dictFind(server.mvcc_key_clock, mk);
-    uint64_t *clockp = de ? dictGetVal(de) : NULL;
-    if (clockp == NULL || replicationMMKeyClockMadeOver(mk)) return 0;
-    return *clockp;
+    return replicationMMKeyClockWindowClock(mk);
 }
 
 /* The value of the key of mk, or NULL. The name of the key is then in mme.name. */

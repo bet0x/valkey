@@ -2016,8 +2016,7 @@ typedef struct rdbSaveInfo {
     int rreplay_seen_count;                        /* Number of persisted dedupe keys from RREPLAY. */
     sds *rreplay_seen_entries;                     /* Dedupe keys encoded as "<origin-uuid>:<replay-id>". */
     uint64_t mvcc_clock;                           /* Global MVCC logical clock persisted in RDB AUX. */
-    dict *mvcc_key_clock;                          /* Encoded key clock map loaded from RDB AUX. */
-    dict *mvcc_key_tie_break;                      /* Encoded key tie-break map loaded from RDB AUX. */
+    dict *mvcc_key_clock;                          /* Key clocks and tie-breaks loaded from RDB AUX (one entry for each key). */
     sds mvcc_flush_aux;                            /* mvcc-flush AUX value: "<db>:<ts>,...". */
     sds mm_funcs_aux;                              /* mm-funcs AUX value: the clocks of the function libraries (T-117). */
     sds mvcc_slot_flush_aux;                       /* mvcc-slot-flush AUX value: "<db>:<first-slot>-<last-slot>:<ts>,...". */
@@ -2700,8 +2699,7 @@ struct valkeyServer {
     long long rreplay_pending_max_entries;                       /* Per-upstream pending replay frame queue cap. */
     long long mm_ops_max_entries;                                /* Limit of the entries of the partial write logs (0: no limit). */
     long long mm_ops_key_max_entries;                            /* Limit of the entries of the partial write log of one key (0: no limit). */
-    dict *mvcc_key_clock;                                        /* Key-level LWW clock map. Key: binary(dbid)+key-bytes, Value: uint64_t*. */
-    dict *mvcc_key_tie_break;                                    /* Deterministic tie-break map. Key: binary(dbid)+key-bytes, Value: zstrdup("<uuid>:<id>"). */
+    dict *mvcc_key_clock;                                        /* Key-level LWW clock and tie-break ("<uuid>:<id>") of each key, one entry for each key (replication.c). Key: binary(dbid)+key-bytes, Value: uint64_t* (the clock). */
     uint64_t mvcc_clock;                                         /* Monotonic local logical clock used by replay frames. */
     int rreplay_exec_depth;                                      /* > 0 while the payload of an RREPLAY frame executes. */
     uint64_t mm_op_ts;                                           /* Clock that the next alsoPropagate() of a local write uses, or 0. */
@@ -4085,6 +4083,7 @@ void replicationMMDigestToggle(sds mvcc_key, uint64_t h);
 uint64_t replicationMMKeyClockTerm(sds mk);
 uint64_t replicationMMKeyClockTermOf(sds mk, uint64_t *clock);
 int replicationMMKeyClockMadeOver(sds mk);
+uint64_t replicationMMKeyClockWindowClock(sds mk);
 uint64_t replicationMMTtlTerm(sds mk, long long when);
 int replicationMMConvergenceBusy(void);
 int replicationMMEpochCanClose(uint64_t boundary, uint64_t *lsdb);
@@ -5327,6 +5326,12 @@ int replicationMMCommandPausesWithWrites(client *c);
 void replicationMMBusyEnded(void);
 unsigned long replicationMVCCSlotFlushClockCount(void);
 extern dictType mvccKeyClockDictType;
+dict *replicationMMKeyClockTableCreate(int load);
+unsigned long replicationMMKeyClockCount(dict *d);
+unsigned long replicationMMKeyTieBreakCount(dict *d);
+const char *replicationMMKeyClockEntryTieBreak(dictEntry *de);
+int replicationMMKeyClockLoadAdd(dict *d, const char *mk, size_t len, uint64_t ts);
+const char *replicationMMKeyClockLoadTieBreak(dict *d, const char *mk, size_t len, const char *tb, size_t tblen);
 void migrateCommand(client *c);
 void askingCommand(client *c);
 void readonlyCommand(client *c);

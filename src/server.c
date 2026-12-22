@@ -2596,7 +2596,6 @@ void initServerConfig(void) {
     server.rreplay_seq = 0;
     server.rreplay_pending_max_entries = CONFIG_DEFAULT_RREPLAY_PENDING_MAX_ENTRIES;
     server.mvcc_key_clock = NULL;
-    server.mvcc_key_tie_break = NULL;
     server.mvcc_clock = 0;
     server.mvcc_rdb_clock_max_entries = CONFIG_DEFAULT_MVCC_RDB_CLOCK_MAX_ENTRIES;
     server.mvcc_rdb_clock_entries_dropped_last_save = 0;
@@ -3236,8 +3235,7 @@ void initServer(void) {
     server.upstream_runtime = listCreate();
     server.rreplay_seen = dictCreate(&sdsHashDictType);
     server.rreplay_seen_order = listCreate();
-    server.mvcc_key_clock = dictCreate(&mvccKeyClockDictType);
-    server.mvcc_key_tie_break = dictCreate(&sdsKeyHeapPointerValueDictType);
+    server.mvcc_key_clock = replicationMMKeyClockTableCreate(0);
     server.mm_origin_progress = dictCreate(&sdsKeyHeapPointerValueDictType);
     server.mm_publish_seen = dictCreate(&sdsKeyHeapPointerValueDictType);
     server.mm_applied = dictCreate(&sdsKeyHeapPointerValueDictType);
@@ -7107,8 +7105,8 @@ static sds genMultiMasterInfoString(sds info) {
             "upstream_runtime_replay_pending_dropped:%llu\r\n", upstream_runtime_replay_pending_dropped,
             "upstream_runtime_replay_fullsync_requests:%llu\r\n", upstream_runtime_replay_fullsync_requests,
             "mvcc_clock:%llu\r\n", (unsigned long long)server.mvcc_clock,
-            "mvcc_key_clock_entries:%lu\r\n", server.mvcc_key_clock ? dictSize(server.mvcc_key_clock) : 0,
-            "mvcc_key_tie_break_entries:%lu\r\n", server.mvcc_key_tie_break ? dictSize(server.mvcc_key_tie_break) : 0,
+            "mvcc_key_clock_entries:%lu\r\n", replicationMMKeyClockCount(server.mvcc_key_clock),
+            "mvcc_key_tie_break_entries:%lu\r\n", replicationMMKeyTieBreakCount(server.mvcc_key_clock),
             "mvcc_key_elems_entries:%lu\r\n", server.mvcc_key_elems ? dictSize(server.mvcc_key_elems) : 0,
             "mvcc_slot_flush_clocks:%lu\r\n", replicationMVCCSlotFlushClockCount(),
             "mvcc_sequence_repairs:%llu\r\n", server.mvcc_sequence_repairs,
