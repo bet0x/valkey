@@ -358,6 +358,41 @@ tags {"multimaster external:skip cluster"} {
         }
     }
 
+    # Cluster A: R0 and R1 primaries, R2 writer replica of R0. Cluster B: R3 and R4 primaries with the slots of R0 and
+    # R1: the links are R0-R3 and R1-R4 only. A frame of R2 waits on R0. R1 can carry it to R4 later (a slot migration
+    # in both clusters), so R1 and R4 must hold their GC by progress below its clock, also without a link to R0
+    # (008 C15 point 11).
+    mm_start_two_clusters 2 1 2 0 {} {
+        test "MM writer replica: a peer node without a link to the primary of a writer replica holds its GC below a waiting frame of the replica" {
+            mm_wr_on {2}
+            set w [mm_wr_client 2]
+            set k [mm_key_in_slot "hold" 600]
+            assert_equal OK [$w SET $k v0]
+            wait_for_condition 200 50 { [R 3 GET $k] eq "v0" } else { fail "the first write did not reach the peer cluster" }
+            wait_for_condition 200 100 {
+                [s -4 mvcc_gc_progress_clock] > 0 && [s -1 mvcc_gc_progress_clock] > 0
+            } else {
+                fail "no GC by progress on R1 and R4"
+            }
+            R 0 CLIENT PAUSE 60000 WRITE
+            assert_equal OK [$w SET $k late]
+            set clock [s -2 mvcc_clock]
+            assert_morethan [getInfoProperty [R 2 INFO multimaster] mm_cluster_writer_queued] 0
+            after 5000
+            set gc4 [s -4 mvcc_gc_progress_clock]
+            set gc1 [s -1 mvcc_gc_progress_clock]
+            R 0 CLIENT UNPAUSE
+            assert_morethan $clock $gc4
+            assert_morethan $clock $gc1
+            wait_for_condition 200 100 {
+                [s -4 mvcc_gc_progress_clock] > $clock && [s -1 mvcc_gc_progress_clock] > $clock
+            } else {
+                fail "the GC by progress of R1 and R4 does not pass the frame after its delivery"
+            }
+            $w close
+        }
+    }
+
     # Cluster A: R0 and R1 primaries, R2 writer replica of R0. Cluster B: R3 primary. R0 sends relay claims for the
     # origin of R2 to R3. R1 has no writer replica and relays nothing, so R3 removes the tombstones of the slots of R1
     # by progress (008 C14 rule 9).

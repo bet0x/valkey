@@ -1552,9 +1552,11 @@ How it works:
   `FUNCTION LOAD`, a script or a `MULTI` with such a command) gets `-READONLY`. Reads are served on the replica.
 - A client that does not send `READWRITE`, or that sends `READONLY` or `RESET`, gets the replies of a plain replica
   (`MOVED` for writes, reads only after `READONLY`).
-- The replica accepts writes only while its link to the primary is up, its forward link was accepted, and it did not
-  lose frames (`mm_cluster_writer_ready:1`). Else it answers as a plain replica (`MOVED`, `-READONLY`): a client then
-  writes on the primary.
+- The replica accepts writes only while its link to the primary is up, its forward links to each primary of its
+  cluster (not only its own primary, see below) are up and were accepted, and it did not lose frames
+  (`mm_cluster_writer_ready:1`). Else it answers as a plain replica (`MOVED`, `-READONLY`): a client then writes on
+  the primary. A primary that is down and not yet marked failed, or that the replica cannot reach, stops the writes on
+  the replica until it is back or failed.
 - A slot migration: a write of a frame whose slot moved gets `-MMMOVED` from the old owner, and the replica sends it
   to the new owner (`mm_cluster_writer_moved`). The primary then puts its own copy of the keys of the frame (or a
   delete) into its replication stream, so the replica does not keep keys of a slot that its shard does not own. A
@@ -1571,6 +1573,11 @@ How it works:
   promoted replica) tells the replica which of its writes are not yet at each peer cluster, and the replica keeps its
   progress claims below them (`mm_cluster_writer_carried` is 1 while such a write is on its way). So a peer cluster
   does not remove a tombstone that a late write needs.
+- Each primary of the cluster can carry a write of a writer replica later (it can get the slot of the write), and a
+  peer node can have links only to primaries that never saw the replica. So the replica has a forward link to each
+  primary of its cluster (heartbeats only, while no write of it moved there). Each primary sends the progress of the
+  replica to its peer nodes in its relay claims, and keeps it for `repl-timeout` seconds after the link goes. The GC by
+  progress of each peer node then waits for each writer replica of the peer cluster.
 - A restart of a writer replica does a full sync. A shutdown (`SHUTDOWN`, SIGTERM) waits up to `shutdown-timeout`
   seconds until the primary acknowledged each write of the replica. Writes that the primary did not acknowledge before a
   crash of the replica, after that timeout or with `SHUTDOWN NOW` are lost (the log shows their count).
