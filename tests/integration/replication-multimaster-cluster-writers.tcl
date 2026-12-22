@@ -304,6 +304,60 @@ tags {"multimaster external:skip cluster"} {
         }
     }
 
+    # Cluster A: R0 and R1 primaries, R2 writer replica of R0, R3 writer replica of R1. Cluster B: R4 primary.
+    # R0 gets the claims of R2 and sends them to R4 (relay claims). After a slot migration, R1 carries a frame of R2 to
+    # R4 while the link of R1 to R4 is down: R4 must keep the tombstone that the frame needs.
+    mm_start_two_clusters 2 2 1 0 {} {
+        test "MM writer replica: a peer node keeps a tombstone until a frame of a writer replica that another node carries arrives" {
+            R 4 CONFIG SET multi-master-peers-map-interval 1
+            mm_wr_on {2 3}
+            set w [mm_wr_client 2]
+            set slot 600
+            set k [mm_key_in_slot "carry" $slot]
+            R 0 SET $k v0
+            wait_for_condition 200 50 { [R 4 GET $k] eq "v0" } else { fail "the first write did not reach the peer cluster" }
+            R 0 CLIENT PAUSE 60000 WRITE
+            assert_equal OK [$w SET $k late]
+            assert_morethan [getInfoProperty [R 2 INFO multimaster] mm_cluster_writer_queued] 0
+            R 0 CLUSTER MIGRATESLOTS SLOTSRANGE $slot $slot NODE [R 1 CLUSTER MYID]
+            wait_for_condition 200 50 {
+                [mm_wr_slot_owner 2 $slot] eq [srv -1 port] && [mm_wr_slot_owner 0 $slot] eq [srv -1 port]
+            } else {
+                fail "the slot did not move: [R 0 CLUSTER GETSLOTMIGRATIONS]"
+            }
+            after 2500
+            R 4 DEL $k
+            wait_for_condition 200 50 { [R 1 EXISTS $k] == 0 } else { fail "the delete of R4 did not reach R1" }
+            after 3000
+            R 0 CONFIG SET masterauth mmcarry
+            R 4 CONFIG SET requirepass mmcarry
+            R 4 CLIENT KILL TYPE normal SKIPME yes
+            R 0 CLIENT UNPAUSE
+            wait_for_condition 200 50 {
+                [getInfoProperty [R 2 INFO multimaster] mm_cluster_writer_queued] == 0 &&
+                [getInfoProperty [R 2 INFO multimaster] mm_cluster_writer_parked] == 0
+            } else {
+                fail "R1 did not take the frame of R2: [R 2 INFO multimaster]"
+            }
+            after 6000
+            set kept [expr {[s -4 mvcc_key_clock_entries] > [R 4 DBSIZE]}]
+            set carried [getInfoProperty [R 2 INFO multimaster] mm_cluster_writer_carried]
+            R 4 CONFIG SET requirepass ""
+            R 0 CONFIG SET masterauth ""
+            wait_for_condition 600 100 {
+                [R 4 EXISTS $k] == 1 ||
+                ([s -4 mvcc_key_clock_entries] == [R 4 DBSIZE] && [getInfoProperty [R 2 INFO multimaster] mm_cluster_writer_carried] eq 0)
+            } else {
+                fail "the frame did not reach R4, or R4 keeps the tombstone: [R 2 INFO multimaster]"
+            }
+            assert_equal 0 [R 4 EXISTS $k]
+            assert_equal 0 [R 1 EXISTS $k]
+            assert_equal 1 $kept
+            assert_equal 1 $carried
+            $w close
+        }
+    }
+
     # Cluster A: R0 primary, R1 replica. Cluster B: R2 primary.
     mm_start_two_clusters 1 1 1 0 {} {
         test "MM writer replica: a restart of a writer replica with AOF keeps its confirmed writes and applies each one time" {

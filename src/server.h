@@ -1991,6 +1991,9 @@ typedef struct valkeyUpstreamRuntime {
     int mm_unlinked;                             /* Cluster mode: 1 if the peer confirmed REPLCONF mm-unlink (or does not support it). */
     int mm_writer;                               /* A forward link of a writer replica to a node of its own cluster. */
     int mm_writer_accepted;                      /* The node answered +MMWRITER to REPLCONF mm-writer. */
+    int mm_carry_known;                          /* Writer link: the node sends +MMCARRY (the frames of this node that it carries to the peer clusters). */
+    int mm_carry_hold;                           /* Writer link: the node lost frames for a peer cluster and its repair is not complete. */
+    uint64_t mm_carry_min;                       /* Writer link: the lowest clock of a frame of this node that the node did not deliver to each peer cluster, 0 if none. */
     sds mm_node_id;                              /* Cluster mode: the node ID of the peer node in the slot map of its peer cluster, NULL if not known. */
     mmFlowSource mm_flow;                        /* Multi-master flow control: the frames of the queue without ACK. */
     int mm_hold_unsupported;                     /* The peer does not support REPLCONF mm-hold. */

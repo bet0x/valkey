@@ -1534,7 +1534,11 @@ How it works:
   writer replicas send their waiting writes to the new primary. Set the config on the old primary (now a replica) if
   it must accept writes.
 - The primary relays the writes of its writer replicas to the peer clusters, and floods relay records for their
-  origins, so the GC by progress of the peer clusters waits for them (section 10.2).
+  origins, so the GC by progress of the peer clusters waits for them (section 10.2). A node that sends a write of a
+  writer replica to the peer clusters (the primary, the owner of a slot that moved, or the owner that gets a write of a
+  promoted replica) tells the replica which of its writes are not yet at each peer cluster, and the replica keeps its
+  progress claims below them (`mm_cluster_writer_carried` is 1 while such a write is on its way). So a peer cluster
+  does not remove a tombstone that a late write needs.
 - A restart of a writer replica does a full sync. A shutdown (`SHUTDOWN`, SIGTERM) waits up to `shutdown-timeout`
   seconds until the primary acknowledged each write of the replica. Writes that the primary did not acknowledge before a
   crash of the replica, after that timeout or with `SHUTDOWN NOW` are lost (the log shows their count).
@@ -1543,7 +1547,8 @@ How it works:
 
 INFO fields (section `multimaster`): `mm_cluster_writer`, `mm_cluster_writer_ready`, `mm_cluster_writer_frames`,
 `mm_cluster_writer_queued`, `mm_cluster_writer_parked`, `mm_cluster_writer_moved`, `mm_cluster_writer_echo_wait`,
-`mm_cluster_writer_echo_dropped`, `mm_cluster_writer_links` (on a primary: the accepted links of writer replicas),
+`mm_cluster_writer_echo_dropped`, `mm_cluster_writer_carried`, `mm_cluster_writer_links` (on a primary: the accepted
+links of writer replicas),
 `mm_cluster_writer_links_accepted`.
 
 ## 11) Topologies and combinations

@@ -99,6 +99,11 @@ static int mmWriterLinkOfOrigin(client *c, sds origin);
 static void mmWriterRelayFrame(client *c, unsigned long long replay_id, int moved);
 static int mmWriterOriginIs(const char *origin);
 static void mmWriterOriginForget(sds origin);
+static void mmWriterCarryAck(valkeyUpstreamRuntime *runtime, const rreplayPendingFrame *entry);
+static void mmWriterCarryReply(valkeyUpstreamRuntime *runtime, const char *p, size_t len);
+static int mmWriterFramesInFlight(void);
+static int mmWriterCarrying(void);
+static int mmWriterCarryActive(valkeyUpstreamRuntime *runtime);
 
 /* A standalone multi-master node with multi-master-peers (008 C13). With multi-master no the config has no effect. */
 static int mmStandalonePeers(void) {
@@ -676,6 +681,7 @@ static void upstreamRuntimeConsumeAckedPendingReplay(valkeyUpstreamRuntime *runt
     if (!entry->applied && server.mm_flow_control && server.mm_flow_max_lag > 0)
         mmFlowRateAck(&runtime->mm_flow, 1, entry->sent_us, (long long)getMonotonicUs());
     upstreamRuntimeHeadLeaves(runtime, ln, 0);
+    if (runtime->mm_writer) mmWriterCarryAck(runtime, entry);
     if (runtime->mm_writer && upstreamRuntimeIsCurrentPrimary(runtime)) {
         mmWriterEchoWait(runtime, ln);
         return;
@@ -2222,6 +2228,8 @@ static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
                     }
                 } else if (line_len == 9 && !strncmp(runtime->replybuf, "+MMWRITER", 9)) {
                     mmWriterAccepted(runtime);
+                } else if (line_len > 9 && !strncmp(runtime->replybuf, "+MMCARRY ", 9)) {
+                    mmWriterCarryReply(runtime, runtime->replybuf + 9, line_len - 9);
                 } else if (line_len == 11 && !strncmp(runtime->replybuf, "+MMUNLINKED", 11)) {
                     runtime->mm_unlinked = 1;
                 } else if (line_len == 9 && !strncmp(runtime->replybuf, "+MMREPAIR", 9)) {
@@ -20628,7 +20636,9 @@ static int mmClusterHasOwnFrames(list *frames) {
 
 /* Cluster mode: return 1 if no frame of this node waits on a link or for a map. Only such a frame can still go to a
  * peer node (-MMMOVED sends it to the new owner of its slot). A lost frame goes to no node: its writes go to the owners
- * of the slots of this node with a merge. Then a link to a node that owns no slot of this node can go with mm-unlink. */
+ * of the slots of this node with a merge. Then a link to a node that owns no slot of this node can go with mm-unlink.
+ * On a primary that was a writer replica, a frame of this node on a writer link, or one that its node carries to the
+ * peer clusters, can also still go to that node. */
 static int mmClusterNoFramesInFlight(void) {
     listIter li;
     listNode *ln;
@@ -20642,7 +20652,7 @@ static int mmClusterNoFramesInFlight(void) {
         while ((ln = listNext(&li)) != NULL)
             if (mmClusterHasOwnFrames(((mmPeerCluster *)listNodeValue(ln))->moved)) return 0;
     }
-    return 1;
+    return !mmWriterFramesInFlight() && !mmWriterCarrying();
 }
 
 /* REPLCONF mm-unlink <claim> from an origin that removes its link to this node: the origin owns no slot of this node,
@@ -23528,7 +23538,8 @@ static void mmWriterPromotedMove(rreplayPendingFrame *entry, const char *refused
  * - a frame of a slot that a node of another shard owns goes to that node (mmWriterPromotedMove())
  * - a frame that its old primary refused, of a slot of its shard in the cluster state of this node, waits
  *   (mmWriterPromotedParked())
- * Its forward links to its old primary go. */
+ * Its forward links go, except a link whose node still carries frames of this node to the peer clusters: it goes to
+ * mm_writer_moved_links, so its +MMCARRY values hold the claims of this node until each peer cluster has these frames. */
 static void mmWriterPromoted(void) {
     list *all = mmWriterTakeFrames();
     if (server.upstream_runtime) {
@@ -23537,7 +23548,13 @@ static void mmWriterPromoted(void) {
             next = listNextNode(ln);
             valkeyUpstreamRuntime *runtime = listNodeValue(ln);
             if (!runtime->mm_writer) continue;
-            listDelNode(server.upstream_runtime, ln);
+            listUnlinkNode(server.upstream_runtime, ln);
+            if (mmWriterCarryActive(runtime)) {
+                if (mm_writer_moved_links == NULL) mm_writer_moved_links = listCreate();
+                listLinkNodeTail(mm_writer_moved_links, ln);
+                continue;
+            }
+            zfree(ln);
             freeUpstreamRuntimeEntry(runtime);
         }
     }
@@ -23641,8 +23658,60 @@ static void mmWriterDemoted(void) {
     mm_writer_moved_links = NULL;
 }
 
-/* The lowest clock of the own frames of the writer links and of the frames that wait for an owner (min), and hold if
- * such a frame has no clock. */
+/* Return 1 if the node of the writer link runtime carries frames of this node to the peer clusters (+MMCARRY, or an
+ * ACK after the last +MMCARRY) and can still deliver them: it is a primary in the cluster state of this node. A node
+ * that is a replica now, that left the cluster state, or that failed and has no slot, lost its queues: the writes of
+ * these frames go to the peer clusters with the merges of the failover (008 C7). */
+static int mmWriterCarryActive(valkeyUpstreamRuntime *runtime) {
+    if (!runtime->mm_writer || (runtime->mm_carry_min == 0 && !runtime->mm_carry_hold)) return 0;
+    clusterNode *n = runtime->mm_node_id && server.cluster ? clusterLookupNode(runtime->mm_node_id, CLUSTER_NAMELEN) : NULL;
+    return n != NULL && !clusterNodeIsMyself(n) && !clusterNodeIsReplica(n) &&
+           !(clusterNodeIsFailing(n) && !clusterNodeIsVotingPrimary(n));
+}
+
+/* Return 1 if the node of a writer link of this node still carries a frame of this node to the peer clusters. */
+static int mmWriterCarrying(void) {
+    list *lists[2];
+    int nl = mmWriterLinkLists(lists);
+    listIter li;
+    listNode *ln;
+    for (int l = 0; l < nl; l++) {
+        listRewind(lists[l], &li);
+        while ((ln = listNext(&li)) != NULL)
+            if (mmWriterCarryActive(listNodeValue(ln))) return 1;
+    }
+    return 0;
+}
+
+/* The node of the writer link runtime sent its ACK for a frame of this node (entry). It routes the frame to the peer
+ * clusters, so the claims of this node stay below the clock of the frame until a later +MMCARRY shows that each peer
+ * cluster has it. Only if the node sends +MMCARRY: an older node does not report its delivery. */
+static void mmWriterCarryAck(valkeyUpstreamRuntime *runtime, const rreplayPendingFrame *entry) {
+    if (!runtime->mm_carry_known || entry == NULL) return;
+    if (entry->clock == 0)
+        runtime->mm_carry_hold = 1;
+    else if (runtime->mm_carry_min == 0 || entry->clock < runtime->mm_carry_min)
+        runtime->mm_carry_min = entry->clock;
+}
+
+/* "+MMCARRY <clock>:<hold>" on a writer link (008 C15 point 11): the lowest clock of a frame of this node that the node
+ * of the link did not deliver to each peer cluster (0 if none), and 1 if it lost frames for a peer cluster and its repair
+ * is not complete. The node sends it after each REPLCONF mm-clock and before +MMWRITER: it covers each frame with an ACK
+ * before it. */
+static void mmWriterCarryReply(valkeyUpstreamRuntime *runtime, const char *p, size_t len) {
+    const char *colon = memchr(p, ':', len);
+    long long clock, hold;
+    if (colon == NULL || !string2ll(p, colon - p, &clock) || clock < 0 || !string2ll(colon + 1, len - (colon + 1 - p), &hold) ||
+        (hold != 0 && hold != 1))
+        return;
+    runtime->mm_carry_known = 1;
+    runtime->mm_carry_min = (uint64_t)clock;
+    runtime->mm_carry_hold = (int)hold;
+}
+
+/* The lowest clock of the own frames of the writer links, of the frames that wait for an owner and of the frames that
+ * the nodes of the writer links carry to the peer clusters (min), and hold if such a frame has no clock or a carrier
+ * lost frames for a peer cluster. */
 static void mmWriterClaimFrames(uint64_t *min, int *hold) {
     list *lists[2];
     int nl = mmWriterLinkLists(lists);
@@ -23652,7 +23721,11 @@ static void mmWriterClaimFrames(uint64_t *min, int *hold) {
         listRewind(lists[l], &li);
         while ((ln = listNext(&li)) != NULL) {
             valkeyUpstreamRuntime *runtime = listNodeValue(ln);
-            if (runtime->mm_writer) mmClusterClaimFrames(runtime->replay_pending_frames, min, hold);
+            if (!runtime->mm_writer) continue;
+            mmClusterClaimFrames(runtime->replay_pending_frames, min, hold);
+            if (!mmWriterCarryActive(runtime)) continue;
+            if (runtime->mm_carry_hold) *hold = 1;
+            if (runtime->mm_carry_min && runtime->mm_carry_min < *min) *min = runtime->mm_carry_min;
         }
     }
     if (mm_writer_parked) {
@@ -23752,7 +23825,9 @@ void replicationMMClusterWriterShutdownLog(void) {
 
 /* Each second, the forward links of writer replicas in the list links: a link (not the link to the primary of a writer
  * replica) whose node is down for repl-timeout sends its frames to the owner of their slots again; a link that no frame
- * needs goes after mm-unlink. writer: this node is a writer replica. promoted: this node is a primary that was one. */
+ * needs goes after mm-unlink. A link whose node still carries frames of this node to the peer clusters stays: its
+ * +MMCARRY values hold the claims of this node (mmWriterCarryActive()). writer: this node is a writer replica.
+ * promoted: this node is a primary that was one. */
 static void mmWriterLinksCron(list *links, int writer, int promoted) {
     int in_flight = mmWriterFramesInFlight();
     listNode *ln, *next;
@@ -23773,7 +23848,7 @@ static void mmWriterLinksCron(list *links, int writer, int promoted) {
                 mmWriterRoute(entry, runtime->mm_node_id);
             }
         }
-        if (!keep && listLength(runtime->replay_pending_frames) == 0 && (!writer || !in_flight)) {
+        if (!keep && listLength(runtime->replay_pending_frames) == 0 && (!writer || !in_flight) && !mmWriterCarryActive(runtime)) {
             int gone = runtime->mm_unlinked || !upstreamRuntimeLinkIsUp(runtime) ||
                        (runtime->mm_unlink_sent && server.unixtime - runtime->mm_unlink_sent > server.repl_timeout);
             if (!gone && !runtime->mm_unlink_sent && runtime->mm_writer_accepted) {
@@ -23853,6 +23928,7 @@ static void mmWriterCron(void) {
 /* Queue REPLCONF mm-writer <node-id> on a new forward link of a writer replica (after the handshake). */
 static void mmWriterLinkUp(valkeyUpstreamRuntime *runtime) {
     runtime->mm_writer_accepted = 0;
+    runtime->mm_carry_known = 0;
     runtime->mm_unlink_sent = 0;
     runtime->mm_unlinked = 0;
     clusterNode *me = server.cluster_enabled && server.cluster ? getMyClusterNode() : NULL;
@@ -23862,8 +23938,10 @@ static void mmWriterLinkUp(valkeyUpstreamRuntime *runtime) {
     queueUpstreamForwardCommand(runtime->link_client, 3, argv, lens);
 }
 
-/* +MMWRITER on a forward link of a writer replica: the node accepted the link. Send the queued frames. */
+/* +MMWRITER on a forward link of a writer replica: the node accepted the link. Send the queued frames. A node that sent
+ * no +MMCARRY before it does not report the frames that it carries: its old values go. */
 static void mmWriterAccepted(valkeyUpstreamRuntime *runtime) {
+    if (!runtime->mm_carry_known) runtime->mm_carry_min = runtime->mm_carry_hold = 0;
     if (!runtime->mm_writer_accepted)
         serverLog(LL_NOTICE, "Writer replica: node %s:%d accepted the forward link of this node.", runtime->host, runtime->port);
     runtime->mm_writer_accepted = 1;
@@ -24053,6 +24131,59 @@ static void mmWriterRelayFrame(client *c, unsigned long long replay_id, int move
     sdsfree(whole);
 }
 
+/* Lower *min to the clock of each frame of origin in the list frames. A frame without a clock sets hold. */
+static void mmWriterCarriedFrames(list *frames, const char *origin, uint64_t *min, int *hold) {
+    if (frames == NULL) return;
+    listIter li;
+    listNode *ln;
+    listRewind(frames, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        rreplayPendingFrame *entry = listNodeValue(ln);
+        char o[CONFIG_RUN_ID_SIZE + 1];
+        if (!mmFrameOrigin(entry->frame, o) || strcasecmp(o, origin)) continue;
+        if (entry->clock == 0)
+            *hold = 1;
+        else if (entry->clock < *min)
+            *min = entry->clock;
+    }
+}
+
+/* The frames of the writer origin that this node carries to the peer clusters (008 C15 point 11): the lowest clock of
+ * such a frame that waits for the ACK of a peer node or for a map (pc->moved), 0 if none. *hold is 1 while frames for a
+ * peer cluster are lost and the repair is not complete (as the hold of the own claim, mmClusterClaimHold()). The peer
+ * nodes get the claims of the origin on other links (the relay claims of its primary, or its own heartbeats after a
+ * promotion), so the origin keeps its claims below these frames until each peer cluster has them. */
+static uint64_t mmWriterCarried(const char *origin, int *hold) {
+    uint64_t min = UINT64_MAX;
+    *hold = server.mm_restart_repair != 0;
+    if (!mmClusterActive()) return 0;
+    listIter li;
+    listNode *ln;
+    listRewind(server.upstream_runtime, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        valkeyUpstreamRuntime *runtime = listNodeValue(ln);
+        if (runtime->mm_cluster == NULL) continue;
+        if (runtime->replay_fullsync_required || runtime->replay_dropped_inflight > 0 || runtime->repair_pending) *hold = 1;
+        mmWriterCarriedFrames(runtime->replay_pending_frames, origin, &min, hold);
+    }
+    if (server.mm_peer_clusters) {
+        listRewind(server.mm_peer_clusters, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            mmPeerCluster *pc = listNodeValue(ln);
+            if (pc->repair) *hold = 1;
+            mmWriterCarriedFrames(pc->moved, origin, &min, hold);
+        }
+    }
+    return min == UINT64_MAX ? 0 : min;
+}
+
+/* Reply "+MMCARRY <clock>:<hold>" (mmWriterCarried()) on the writer link c: after the frames that it sent before. */
+static void mmWriterCarryReplyTo(client *c) {
+    int hold = 0;
+    uint64_t min = mmWriterCarried(c->repl_data->replica_uuid, &hold);
+    addReplyStatusFormat(c, "MMCARRY %llu:%d", (unsigned long long)min, hold);
+}
+
 /* INFO replication fields of writer replicas (008 C15). */
 sds replicationMMClusterWriterInfo(sds info) {
     if (!server.cluster_enabled) return info;
@@ -24066,11 +24197,12 @@ sds replicationMMClusterWriterInfo(sds info) {
                         "mm_cluster_writer_moved:%llu\r\n"
                         "mm_cluster_writer_echo_wait:%lu\r\n"
                         "mm_cluster_writer_echo_dropped:%llu\r\n"
+                        "mm_cluster_writer_carried:%d\r\n"
                         "mm_cluster_writer_links:%lld\r\n"
                         "mm_cluster_writer_links_accepted:%llu\r\n",
                         replicationMMClusterWriter(), replicationMMClusterWriterReady(), mm_writer_frames, queued,
                         mm_writer_parked ? listLength(mm_writer_parked) : 0, mm_writer_moved,
-                        mm_writer_echo ? listLength(mm_writer_echo) : 0, mm_writer_echo_dropped, mmWriterLinks(),
+                        mm_writer_echo ? listLength(mm_writer_echo) : 0, mm_writer_echo_dropped, mmWriterCarrying(), mmWriterLinks(),
                         mm_writer_links_accepted);
 }
 
@@ -27803,6 +27935,7 @@ void replconfCommand(client *c) {
                 addReplyError(c, "Invalid REPLCONF mm-clock value");
                 return;
             }
+            if (c->repl_data->mm_writer && mmClusterProto()) mmWriterCarryReplyTo(c);
             addReplyStatusFormat(c, "MMORIGIN %s", server.mm_origin_id);
             return;
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "mm-waiting")) {
@@ -28034,6 +28167,7 @@ void replconfCommand(client *c) {
                 addReplyError(c, "REPLCONF mm-writer is valid only on a multi-master peer link of another node of this cluster to an active primary");
                 return;
             }
+            mmWriterCarryReplyTo(c);
             addReplyStatus(c, "MMWRITER");
             return;
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "mm-unlink")) {
