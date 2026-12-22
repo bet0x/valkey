@@ -701,9 +701,11 @@ static void upstreamRuntimeApplied(valkeyUpstreamRuntime *runtime, const char *v
 static void mmCoverForgetOrigin(sds origin);
 
 /* A new forward link to the upstream of runtime. If the process of the upstream is not known (+MMRELAYDATA), the data
- * runs end: frames on an earlier link can have gone to an earlier process. */
+ * runs end: frames on an earlier link can have gone to an earlier process. A known process is asked again on the new
+ * link (upstreamRuntimeSendRelayData()): the upstream can have restarted. */
 static void upstreamRuntimeRelayLinkUp(valkeyUpstreamRuntime *runtime) {
     runtime->mm_relay_data_unsupported = 0;
+    runtime->mm_relay_boot_seen = 0;
     sdsfree(runtime->mm_relay_sent);
     runtime->mm_relay_sent = NULL;
     if (runtime->mm_relay_boot == 0 && runtime->mm_data_runs) dictEmpty(runtime->mm_data_runs, NULL);
@@ -2949,6 +2951,7 @@ static void mmLinkDataLoad(const rdbSaveInfo *rsi) {
             runtime->own_data_from = strtoull(argv[2], NULL, 10);
             runtime->own_data_from_announce = 1;
             runtime->mm_relay_boot = strtoull(argv[3], NULL, 10);
+            runtime->mm_relay_boot_seen = 0;
             sdsfree(runtime->mm_relay_sync);
             runtime->mm_relay_sync = strcmp(argv[4], "-") ? sdsdup(argv[4]) : NULL;
             if (runtime->mm_data_runs) dictEmpty(runtime->mm_data_runs, NULL);
@@ -7100,8 +7103,10 @@ static sds mmDataRelayClaim(valkeyUpstreamRuntime *runtime) {
 
 /* Send the claim of the data runs on the link of runtime (REPLCONF mm-relay-data), only when all frames for the link
  * were sent: the upstream processes them before the claim. With force (the clock heartbeat) also an unchanged claim,
- * and the claim without entries while the process of the upstream is not known (its reply +MMRELAYDATA tells it). Else
- * only a changed claim, at most each MM_DATA_RELAY_MS. Not to an upstream of an older version. */
+ * and the claim without entries while the upstream did not tell its process on this link (its reply +MMRELAYDATA tells
+ * it). A process from the RDB of a clean shutdown or from an earlier link is thus checked at the first heartbeat of the
+ * link, not at the first claim with entries. Else only a changed claim, at most each MM_DATA_RELAY_MS. Not to an
+ * upstream of an older version. */
 static void upstreamRuntimeSendRelayData(valkeyUpstreamRuntime *runtime, int force, long long now) {
     if (!server.active_replica || !server.multi_master || mmClusterProto() || runtime == NULL || runtime->mm_relay_data_unsupported ||
         !upstreamRuntimeLinkIsUp(runtime) || runtime->replay_fullsync_required || runtime->replay_dropped_inflight > 0 ||
@@ -7110,7 +7115,7 @@ static void upstreamRuntimeSendRelayData(valkeyUpstreamRuntime *runtime, int for
     if (!force && (runtime->mm_relay_boot == 0 || now - runtime->mm_relay_sent_ms < MM_DATA_RELAY_MS)) return;
     sds claim = mmDataRelayClaim(runtime);
     int empty = claim[sdslen(claim) - 1] == '|';
-    if ((empty && runtime->mm_relay_boot != 0) || (!force && runtime->mm_relay_sent && !strcmp(claim, runtime->mm_relay_sent))) {
+    if ((empty && runtime->mm_relay_boot_seen) || (!force && runtime->mm_relay_sent && !strcmp(claim, runtime->mm_relay_sent))) {
         sdsfree(claim);
         return;
     }
@@ -7141,7 +7146,9 @@ static void upstreamRuntimeSendRelayDataAll(long long now) {
  * runs started on this link (upstreamRuntimeRelayLinkUp()): they hold for this process. */
 static void mmDataRelayBoot(valkeyUpstreamRuntime *runtime, const char *buf, size_t len) {
     unsigned long long boot = 0;
-    if (!string2ull(buf, len, &boot) || boot == 0 || boot == runtime->mm_relay_boot) return;
+    if (!string2ull(buf, len, &boot) || boot == 0) return;
+    runtime->mm_relay_boot_seen = 1;
+    if (boot == runtime->mm_relay_boot) return;
     int known = runtime->mm_relay_boot != 0;
     runtime->mm_relay_boot = boot;
     if (!known) return;

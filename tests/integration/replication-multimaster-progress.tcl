@@ -2251,3 +2251,43 @@ start_server {overrides {save {} appendonly yes appendfsync everysec active-repl
 }
 }
 }
+
+# A node keeps the process of its upstream (+MMRELAYDATA) over a new link and over its own clean restart. While it has
+# no data run to claim, it sent no claim, so it saw a restart of the upstream only at its first claim with entries, much
+# later. Each new link now asks the process again at its first clock heartbeat.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    set nodeU [srv -1 client]
+    set nodeU_host [srv -1 host]
+    set nodeU_port [srv -1 port]
+    set nodeA [srv 0 client]
+    set nodeA_host [srv 0 host]
+    set nodeA_port [srv 0 port]
+
+    test {MM relay data: a new link asks the process of the upstream at once, so a restart of the upstream is seen without a claim with entries} {
+        $nodeA replicaof add $nodeU_host $nodeU_port
+        $nodeU replicaof add $nodeA_host $nodeA_port
+        wait_for_condition 100 100 {
+            [mm_upstream_line_field $nodeA $nodeU_host $nodeU_port state] eq {up} &&
+            [mm_upstream_line_field $nodeA $nodeU_host $nodeU_port mm_clock_sent] >= 3
+        } else {
+            fail "the forward link of A to U is not up"
+        }
+        set msg "Upstream $nodeU_host:$nodeU_port runs a new process"
+        set sent [mm_upstream_line_field $nodeA $nodeU_host $nodeU_port mm_clock_sent]
+        $nodeU client kill type normal skipme yes
+        wait_for_condition 100 100 {
+            [mm_upstream_line_field $nodeA $nodeU_host $nodeU_port state] eq {up} &&
+            [mm_upstream_line_field $nodeA $nodeU_host $nodeU_port mm_clock_sent] >= $sent + 3
+        } else {
+            fail "the forward link of A to U did not connect again"
+        }
+        assert_equal 0 [count_log_message 0 $msg]
+        set loglines [count_log_lines 0]
+        restart_server -1 true false 1 save
+        set nodeU [srv -1 client]
+        wait_for_log_messages 0 [list "*$msg*"] $loglines 100 100
+        assert_equal 1 [count_log_message 0 $msg]
+    }
+}
+}
