@@ -64,6 +64,7 @@ typedef struct mmePending {
     uint64_t delta;
     uint64_t cause;
     int stamped;
+    int added;
 } mmePending;
 
 typedef struct mmeKey {
@@ -458,14 +459,19 @@ static long long mmeExpireOf(sds mk) {
 }
 
 /* The term of a key now: the hash of its key clock, its list term, its content term and the hash of its TTL, 0 if it
- * does not exist. */
-static uint64_t mmeKeyTerm(sds mk) {
-    mme.walks++;
+ * does not exist. Not counted in mm_epoch_walks. */
+static uint64_t mmeKeyTermWalk(sds mk) {
     int dbid = 0;
     robj *o = mmeLookup(mk, &dbid);
     if (o == NULL) return 0;
     long long when = objectGetExpire(o);
     return replicationMMKeyClockTerm(mk) ^ mmListKeyTerm(mk) ^ mmContentKeyTerm(dbid, mme.name, o) ^ replicationMMTtlTerm(mk, when);
+}
+
+/* The term of a key now (mmeKeyTermWalk()), counted in mm_epoch_walks. */
+static uint64_t mmeKeyTerm(sds mk) {
+    mme.walks++;
+    return mmeKeyTermWalk(mk);
 }
 
 /* The part of the key mk in the cut of the epoch j now: its term if its key clock is older than the last second before
@@ -610,8 +616,10 @@ void mmEpochInvalidate(void) {
  * time of the change: a write in a transaction has the clock of the transaction, and the list term of a frame changes
  * at the end of the execution unit. A change of a key that no write of the execution unit names gets the highest clock
  * of its writes, and without a write the current clock. A change after the clock of a write of the key keeps that
- * clock: a node that applies frames late (two writes of a key in one unit) must not see them after the boundary. */
-static void mmeRoute(sds mk, uint64_t h, long long when) {
+ * clock: a node that applies frames late (two writes of a key in one unit) must not see them after the boundary.
+ * added: the key had no term before this change (a new key), so its term at the end of the unit is the sum of its
+ * changes (mmeSettleKey()). It counts only for the change that makes the entry. */
+static void mmeRoute(sds mk, uint64_t h, long long when, int added) {
     if (mme.slicing && !mmeScanPassed(mk)) return;
     uint64_t cause = mmeNow();
     mmeObserve(cause);
@@ -632,6 +640,7 @@ static void mmeRoute(sds mk, uint64_t h, long long when) {
         pe->delta = 0;
         pe->cause = cause;
         pe->stamped = 0;
+        pe->added = added;
         dictAdd(mme.pending, sdsdup(mk), pe);
         server.mm_unit_work = 1;
     }
@@ -640,17 +649,18 @@ static void mmeRoute(sds mk, uint64_t h, long long when) {
     mmeToggle(mmePartOf(mk, sdslen(mk)), pe->clock, pe->when, h);
 }
 
-/* A content term of the key name in the database dbid changed by h (mm_content.c). */
-void mmEpochToggleKey(int dbid, const char *name, size_t len, uint64_t h) {
+/* A content term of the key name in the database dbid changed by h (mm_content.c). added: the term of a key that the
+ * change added to the keyspace. */
+void mmEpochToggleKey(int dbid, const char *name, size_t len, uint64_t h, int added) {
     if (h == 0 || !mmeRouting()) return;
-    mmeRoute(mmeCompose(dbid, name, len), h, MME_WHEN_LOOKUP);
+    mmeRoute(mmeCompose(dbid, name, len), h, MME_WHEN_LOOKUP, added);
 }
 
 /* A list term changed by h (mm_list.c). It counts only for a key that exists. */
 void mmEpochToggleComposed(const char *mvcc_key, size_t len, uint64_t h) {
     if (h == 0 || !mmeRouting()) return;
     sds mk = mmeComposed(mvcc_key, len);
-    if (mmeExists(mk)) mmeRoute(mk, h, MME_WHEN_LOOKUP);
+    if (mmeExists(mk)) mmeRoute(mk, h, MME_WHEN_LOOKUP, 0);
 }
 
 /* Stop (on 1) or start again (on 0) the changes, while a digest is computed again with the same result
@@ -664,7 +674,7 @@ void mmEpochPause(int on) {
 void mmEpochKeyClockChange(const char *mvcc_key, size_t len, uint64_t old_h, uint64_t new_h) {
     if (!mmeRouting()) return;
     sds mk = mmeComposed(mvcc_key, len);
-    if (mmeExists(mk)) mmeRoute(mk, old_h ^ new_h, MME_WHEN_LOOKUP);
+    if (mmeExists(mk)) mmeRoute(mk, old_h ^ new_h, MME_WHEN_LOOKUP, 0);
 }
 
 /* A key was added (old NULL), replaced, or removed (val NULL) in db.c: its key clock, list and TTL terms count only
@@ -676,7 +686,7 @@ void mmEpochKeyChanged(serverDb *db, robj *key, robj *old, robj *val, int expire
     long long when = objectGetExpire(val ? val : old);
     sds name = objectGetVal(key);
     sds mk = mmeCompose(db->id, name, sdslen(name));
-    mmeRoute(mk, replicationMMKeyClockTerm(mk) ^ mmListKeyTerm(mk) ^ replicationMMTtlTerm(mk, when), MME_WHEN_LOOKUP);
+    mmeRoute(mk, replicationMMKeyClockTerm(mk) ^ mmListKeyTerm(mk) ^ replicationMMTtlTerm(mk, when), MME_WHEN_LOOKUP, old == NULL);
     if (!expired || val != NULL || when < 0 || mme.pending == NULL) return;
     dictEntry *de = dictFind(mme.pending, mk);
     mmePending *pe = de ? dictGetVal(de) : NULL;
@@ -693,12 +703,14 @@ void mmEpochExpireChanged(serverDb *db, robj *key, long long old_when, long long
     if (old_when == new_when || !mmeRouting() || db == NULL || db->id < 0 || server.db[db->id] != db) return;
     sds name = objectGetVal(key);
     sds mk = mmeCompose(db->id, name, sdslen(name));
-    mmeRoute(mk, replicationMMTtlTerm(mk, old_when) ^ replicationMMTtlTerm(mk, new_when), old_when);
+    mmeRoute(mk, replicationMMTtlTerm(mk, old_when) ^ replicationMMTtlTerm(mk, new_when), old_when, 0);
 }
 
 /* End the changes of one key: a key in another window or another expire bucket moves with its full term. A key of the
  * old part of an epoch that a write at or after the boundary changed keeps in the epoch its part of the cut from before
- * this execution unit: 0 if its expire bucket then was before the boundary. */
+ * this execution unit: 0 if its expire bucket then was before the boundary. The full term of a key that the unit added
+ * is the sum of its changes (pe->delta): no walk of the key (a pipeline of MSET of new keys walked each string value
+ * a second time here). With enable-debug-assert the walk checks it. */
 static void mmeSettleKey(sds mk, mmePending *pe) {
     if (!pe->stamped && mme.unit_ts) pe->cause = mme.unit_ts;
     uint64_t clock = mmeClockOf(mk);
@@ -715,7 +727,13 @@ static void mmeSettleKey(sds mk, mmePending *pe) {
         any = 1;
     }
     if (!move && !moveb && !any) return;
-    uint64_t t = mmeKeyTerm(mk);
+    uint64_t t;
+    if (pe->added) {
+        t = pe->delta;
+        if (server.enable_debug_assert) serverAssert(t == mmeKeyTermWalk(mk));
+    } else {
+        t = mmeKeyTerm(mk);
+    }
     int part = mmePartOf(mk, sdslen(mk));
     if (move) {
         mmeWindowToggle(part, wa, t);

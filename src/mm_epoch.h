@@ -16,7 +16,7 @@ struct serverCommand;
 
 #define MM_EPOCH_US 1000000ULL
 
-void mmEpochToggleKey(int dbid, const char *name, size_t len, uint64_t h);
+void mmEpochToggleKey(int dbid, const char *name, size_t len, uint64_t h, int added);
 void mmEpochToggleComposed(const char *mvcc_key, size_t len, uint64_t h);
 void mmEpochKeyClockChange(const char *mvcc_key, size_t len, uint64_t old_h, uint64_t new_h);
 void mmEpochKeyChanged(struct serverDb *db, struct serverObject *key, struct serverObject *old, struct serverObject *val, int expired);

@@ -880,3 +880,45 @@ start_server [list overrides $mm_epoch_new] {
     }
 }
 }
+
+# The settle of a key that the execution unit added takes the sum of its changes as its term. Before, each new key of an
+# MSET got a walk of its value at the end of the command (mm_epoch_walks), on the node of the client and on the peer
+# that applies the frame: a pipeline of 200 MSET of 10 new keys of 1 KB walked 2000 values a second time on each node.
+start_server [list tags {"repl external:skip"} overrides $mm_epoch_new] {
+start_server [list overrides $mm_epoch_new] {
+    set nodeA [srv -1 client]
+    set nodeB [srv 0 client]
+
+    test {MM epoch: the settle of the new keys of a pipeline of MSET does not walk their values} {
+        $nodeA replicaof add [srv 0 host] [srv 0 port]
+        $nodeB replicaof add [srv -1 host] [srv -1 port]
+        wait_for_condition 100 100 {
+            [status $nodeA mm_epoch_compared] > 2 && [status $nodeB mm_epoch_compared] > 2
+        } else {
+            fail "the nodes do not compare epochs"
+        }
+        set walksA [status $nodeA mm_epoch_walks]
+        set walksB [status $nodeB mm_epoch_walks]
+        set value [string repeat v 1024]
+        set rd [valkey_deferring_client -1]
+        for {set i 0} {$i < 200} {incr i} {
+            set kv {}
+            for {set j 0} {$j < 10} {incr j} { lappend kv ep:pipe:$i:$j $value }
+            $rd mset {*}$kv
+        }
+        for {set i 0} {$i < 200} {incr i} { assert_equal OK [$rd read] }
+        $rd close
+        wait_for_condition 100 100 {
+            [$nodeA debug digest] eq [$nodeB debug digest]
+        } else {
+            fail "B did not get the writes of A"
+        }
+        assert_lessthan [expr {[status $nodeA mm_epoch_walks] - $walksA}] 100
+        assert_lessthan [expr {[status $nodeB mm_epoch_walks] - $walksB}] 100
+        foreach r [list $nodeA $nodeB] {
+            assert_equal 0 [status $r mm_epoch_mismatches]
+            assert_equal OK [$r debug mm-digest-check]
+        }
+    }
+}
+}
