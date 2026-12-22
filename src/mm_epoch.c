@@ -39,7 +39,9 @@
  *
  * Each change of the term of a key comes here with the key. The changes of one execution unit are kept for each key
  * (pending) up to mmEpochSettle(): then the content of each key is final, and a key that moved to another window moves
- * with its full term (a walk of the key, as for the content digest).
+ * with its full term (a walk of the key, as for the content digest). The changes of a key go to the sums one time, at the
+ * settle (or before the sums are read), and the pending entry keeps what the hooks told about the key (it exists, its
+ * TTL, its key clock for the window), so the settle does not look up the key again.
  *
  * The sums are kept for each part: a database, and in cluster mode a database and a slot. In cluster mode the result
  * of an epoch has the digest of each slot of this node that has all frames of the cut from the owners of the slot in
@@ -58,23 +60,57 @@
 #define MME_KEYS_MAX 1000000
 #define MME_OPEN_MAX 30
 
-/* The pending changes of one key in an execution unit: one allocation with the entry of mme.pending (de: the key is
- * the composed key in name, the value points to the entry). */
+/* A composed key with its hash: the key of the entries of the pending table and of the tables of the keys of an epoch.
+ * The hash of a key is computed one time for all these tables. key is an sds in the same allocation as the entry. */
+typedef struct mmeName {
+    uint64_t hash;
+    sds key;
+} mmeName;
+
+/* The pending changes of one key in an execution unit, with its composed key, in the order of the first change
+ * (mme.pending; a table finds them when there are many: mme.pending_idx). An entry is active when
+ * a change of the term of the key came (the changes that mmEpochSettle() ends). An entry that the add of a key made
+ * without a change of its term (a new key: no key clock yet) is not active: it only keeps what the hooks told about the
+ * key, and it becomes active at the next change, as a new entry would.
+ * clock, when: the key clock of the key for its window and its TTL at the first change.
+ * delta: the sum of the changes; unapplied: the part of delta that is not in the sums yet (mmeApply()).
+ * now_clock, now_when, exists: the key clock for the window, the TTL, and if the key exists, now, as the hooks told them
+ * (MME_CLOCK_LOOKUP, MME_WHEN_LOOKUP, -1: not known, a lookup gives them). gone: the key left the unit
+ * (mmeSettleDbs()). */
 typedef struct mmePending {
-    dictEntry de;
+    mmeName name;
     uint64_t clock;
     long long when;
     uint64_t delta;
+    uint64_t unapplied;
     uint64_t cause;
-    int stamped;
-    int added;
-    char name[];
+    uint64_t now_clock;
+    long long now_when;
+    signed char exists;
+    unsigned char active;
+    unsigned char stamped;
+    unsigned char added;
+    unsigned char gone;
+    char buf[];
 } mmePending;
 
+/* A block of memory for the pending entries of one execution unit: the entries go all at once at its end
+ * (mmePendingClear()), so they need no allocation each. */
+typedef struct mmeChunk {
+    struct mmeChunk *next;
+    size_t used;
+    size_t size;
+    char data[];
+} mmeChunk;
+
+/* A key of an epoch (frozen with its term before, or excluded), in one allocation with its composed key. old: the key
+ * is in the list of the keys with an old key clock (mmeEpochKeyOld()). */
 typedef struct mmeKey {
-    int excluded;
-    int old;
+    mmeName name;
     uint64_t before;
+    unsigned char excluded;
+    unsigned char old;
+    char buf[];
 } mmeKey;
 
 typedef struct mmeEpoch {
@@ -85,7 +121,7 @@ typedef struct mmeEpoch {
     uint64_t *flushed;
     uint64_t *pend;
     uint64_t *before;
-    dict *keys;
+    hashtable *keys;
     list *old;
 } mmeEpoch;
 
@@ -124,7 +160,20 @@ static struct {
     uint64_t *view;
     uint64_t *since;
     long long line;
-    dict *pending;
+    mmePending **pending;
+    unsigned long npending;
+    unsigned long cap_pending;
+    hashtable *pending_idx;
+    mmeChunk *chunks;
+    mmePending *last;
+    unsigned long active;
+    mmeName q;
+    int q_hashed;
+    rax *idx_r;
+    int idx_part;
+    long long idx_v;
+    uint64_t *idx_sum;
+    unsigned long long probes;
     uint64_t unit_ts;
     mmeEpoch ep[MME_TRACK];
     int nep;
@@ -273,25 +322,44 @@ static long long mmeIdxValOf(const unsigned char *k) {
     return (long long)(ntohu64(x) ^ (1ULL << 63));
 }
 
-/* Change the sum of the second v of the part in the index r by h. */
+/* Forget the sum of the last toggle (mmeIdxToggle()): an index lost sums. */
+static void mmeIdxForget(void) {
+    mme.idx_r = NULL;
+    mme.idx_sum = NULL;
+}
+
+/* Change the sum of the second v of the part in the index r by h. The sum of the last toggle is kept (the writes of one
+ * second go to the same window): the next toggle of the same sum needs no lookup. */
 static void mmeIdxToggle(rax **r, int part, long long v, uint64_t h) {
     if (h == 0 || part < 0 || v == MME_NO_TTL) return;
     if (*r == NULL) *r = raxNew();
     unsigned char k[MME_IDX_KEY];
-    mmeIdxKey(k, part, v);
-    void *old = NULL;
-    if (raxFind(*r, k, sizeof(k), &old)) {
-        uint64_t *x = old;
+    uint64_t *x = NULL;
+    if (mme.idx_sum && mme.idx_r == *r && mme.idx_part == part && mme.idx_v == v) {
+        x = mme.idx_sum;
+    } else {
+        mmeIdxKey(k, part, v);
+        void *old = NULL;
+        if (raxFind(*r, k, sizeof(k), &old)) x = old;
+    }
+    if (x) {
         *x ^= h;
         if (*x == 0) {
+            mmeIdxKey(k, part, v);
             raxRemove(*r, k, sizeof(k), NULL);
             zfree(x);
+            mmeIdxForget();
+            return;
         }
-        return;
+    } else {
+        x = zmalloc(sizeof(*x));
+        *x = h;
+        raxInsert(*r, k, sizeof(k), x, NULL);
     }
-    uint64_t *x = zmalloc(sizeof(*x));
-    *x = h;
-    raxInsert(*r, k, sizeof(k), x, NULL);
+    mme.idx_r = *r;
+    mme.idx_part = part;
+    mme.idx_v = v;
+    mme.idx_sum = x;
 }
 
 /* Add the sums of the index r with a second in [lo, hi] of the parts in the database dbnum (-1: all) and in the bitmap
@@ -325,6 +393,7 @@ static void mmeIdxSum(rax *r, int dbnum, const unsigned char *slots, long long l
  * bitmap slots (NULL: all). */
 static void mmeIdxDrop(rax **r, int dbnum, const unsigned char *slots, long long below) {
     if (*r == NULL) return;
+    mmeIdxForget();
     if (dbnum == -1 && slots == NULL && below == LLONG_MAX) {
         raxFreeWithCallback(*r, zfree);
         *r = NULL;
@@ -420,6 +489,68 @@ static sds mmeComposed(const char *mvcc_key, size_t len) {
     sdsclear(mme.mk);
     mme.mk = sdscatlen(mme.mk, mvcc_key, len);
     return mme.mk;
+}
+
+/* The composed key of the name in the database dbid as the key of a lookup in the tables of the epoch digest (its hash
+ * is computed at the first probe, mmeHashed()). */
+static mmeName *mmeQuery(int dbid, const char *name, size_t len) {
+    mme.q.key = mmeCompose(dbid, name, len);
+    mme.q_hashed = 0;
+    return &mme.q;
+}
+
+/* mmeQuery() for a composed key. */
+static mmeName *mmeQueryComposed(const char *mvcc_key, size_t len) {
+    mme.q.key = mmeComposed(mvcc_key, len);
+    mme.q_hashed = 0;
+    return &mme.q;
+}
+
+/* The key n with its hash. */
+static mmeName *mmeHashed(mmeName *n) {
+    if (n == &mme.q && !mme.q_hashed) {
+        mme.q.hash = dictGenHashFunction(mme.q.key, sdslen(mme.q.key));
+        mme.q_hashed = 1;
+    }
+    return n;
+}
+
+static const void *mmeNameOf(const void *entry) {
+    return entry;
+}
+
+static uint64_t mmeNameHash(const void *key) {
+    return ((const mmeName *)key)->hash;
+}
+
+static int mmeNameCompare(const void *a, const void *b) {
+    const mmeName *x = a, *y = b;
+    size_t len = sdslen(x->key);
+    return x->hash == y->hash && len == sdslen(y->key) && memcmp(x->key, y->key, len) == 0;
+}
+
+static void mmeEntryFree(void *entry) {
+    zfree(entry);
+}
+
+/* The pending table and the tables of the keys of the epochs: entries that start with their mmeName. */
+static hashtableType mmeNameTableType = {
+    .entryGetKey = mmeNameOf,
+    .hashFunction = mmeNameHash,
+    .keyCompare = mmeNameCompare,
+    .entryDestructor = mmeEntryFree,
+};
+
+/* A new entry of size size that starts with an mmeName, with a copy of the key n (hashed) after it. */
+static void *mmeEntryNew(size_t size, const mmeName *n) {
+    size_t len = sdslen(n->key);
+    char type = sdsReqType(len);
+    size_t keysize = sdsReqSize(len, type);
+    char *entry = zmalloc(size + keysize);
+    mmeName *name = (mmeName *)entry;
+    name->hash = n->hash;
+    name->key = sdswrite(entry + size, keysize, type, n->key, len);
+    return entry;
 }
 
 /* The key clock of mk that places the key in a window: 0 without a key clock, and 0 for a key clock with the mark of a
@@ -549,10 +680,12 @@ static void mmeObserve(uint64_t clock) {
     mmeUpdateLine();
 }
 
-static mmeKey *mmeEpochKey(mmeEpoch *e, sds mk) {
-    if (e->keys == NULL) return NULL;
-    dictEntry *de = dictFind(e->keys, mk);
-    return de ? dictGetVal(de) : NULL;
+/* The key n (hashed) of e, or NULL. */
+static mmeKey *mmeEpochKey(mmeEpoch *e, mmeName *n) {
+    if (e->keys == NULL || hashtableSize(e->keys) == 0) return NULL;
+    mme.probes++;
+    void *found = NULL;
+    return hashtableFind(e->keys, mmeHashed(n), &found) ? found : NULL;
 }
 
 /* The frozen term before of a key of e that is not excluded goes in or out of the sum e->before. */
@@ -563,92 +696,221 @@ static void mmeEpochBeforeToggle(mmeEpoch *e, sds mk, uint64_t before) {
     e->before[mmePartSlot(part)] ^= before;
 }
 
-/* The key name of e (its entry k) has a key clock older than the last second before the boundary now: it can have a
- * part in the cut (mmeContrib()). Only these keys (e->old) get the lookups at the close. A key clock that is in or after
- * that second at each change of the key (mmeSettleKey()) only gets higher, or the key goes, so the part of such a key
- * stays 0. */
-static void mmeEpochKeyOld(mmeEpoch *e, sds name, mmeKey *k) {
+/* The key k of e has a key clock older than the last second before the boundary now: it can have a part in the cut
+ * (mmeContrib()). Only these keys (e->old) get the lookups at the close. A key clock that is in or after that second at
+ * each change of the key (mmeSettleKey()) only gets higher, or the key goes, so the part of such a key stays 0. */
+static void mmeEpochKeyOld(mmeEpoch *e, mmeKey *k) {
     if (k->old) return;
     k->old = 1;
     if (e->old == NULL) e->old = listCreate();
-    listAddNodeTail(e->old, name);
+    listAddNodeTail(e->old, k);
 }
 
-/* Add the key mk with the key clock clock to e: frozen with its term before, or excluded. */
-static void mmeEpochKeyAdd(mmeEpoch *e, sds mk, uint64_t clock, int excluded, uint64_t before) {
-    if (e->keys == NULL) e->keys = dictCreate(&sdsKeyHeapPointerValueDictType);
-    if (dictSize(e->keys) >= MME_KEYS_MAX) {
-        mmeEpochInvalid(e);
-        return;
+/* The key n (hashed) of e: the one that e has (created 0), else a new key, excluded or frozen with the term 0 (created
+ * 1, one probe of the table; the caller sets its fields). NULL if e has no such key and is full: then e is not
+ * valid. */
+static mmeKey *mmeEpochKeyGet(mmeEpoch *e, mmeName *n, int *created) {
+    *created = 0;
+    if (e->keys == NULL) e->keys = hashtableCreate(&mmeNameTableType);
+    if (hashtableSize(e->keys) >= MME_KEYS_MAX) {
+        mmeKey *k = mmeEpochKey(e, n);
+        if (k == NULL) mmeEpochInvalid(e);
+        return k;
     }
-    mmeKey *k = zmalloc(sizeof(*k));
-    k->excluded = excluded;
+    mme.probes++;
+    hashtablePosition pos;
+    void *existing = NULL;
+    if (!hashtableFindPositionForInsert(e->keys, mmeHashed(n), &pos, &existing)) return existing;
+    mmeKey *k = mmeEntryNew(sizeof(mmeKey), n);
+    k->before = 0;
+    k->excluded = 0;
     k->old = 0;
-    k->before = before;
-    sds name = sdsdup(mk);
-    dictAdd(e->keys, name, k);
-    if (!excluded) mmeEpochBeforeToggle(e, mk, before);
-    if (mmeWin(clock) < e->j - 1) mmeEpochKeyOld(e, name, k);
+    hashtableInsertAtPosition(e->keys, k, &pos);
+    *created = 1;
+    return k;
 }
 
-/* After a change of the key mk with a key clock older than the last second before the boundary of e: a key of e is
- * old (mmeEpochKeyOld()). */
-static void mmeEpochKeyChangedOld(mmeEpoch *e, sds mk) {
-    if (e->keys == NULL) return;
-    dictEntry *de = dictFind(e->keys, mk);
-    if (de) mmeEpochKeyOld(e, dictGetKey(de), dictGetVal(de));
+/* A new key k of e (mmeEpochKeyGet()) with the key clock clock: frozen with its term before, or excluded. */
+static void mmeEpochKeySet(mmeEpoch *e, mmeKey *k, uint64_t clock, int excluded, uint64_t before) {
+    k->excluded = excluded;
+    k->before = before;
+    if (!excluded) mmeEpochBeforeToggle(e, k->name.key, before);
+    if (mmeWin(clock) < e->j - 1) mmeEpochKeyOld(e, k);
+}
+
+/* After a change of the key n with a key clock older than the last second before the boundary of e: a key of e is old
+ * (mmeEpochKeyOld()). */
+static void mmeEpochKeyChangedOld(mmeEpoch *e, mmeName *n) {
+    mmeKey *k = mmeEpochKey(e, n);
+    if (k) mmeEpochKeyOld(e, k);
 }
 
 /* ---------------------------------------------------------------------------------------------------------------- */
 
-static void mmePendingFree(void *entry) {
-    zfree(entry);
+#define MME_PENDING_SCAN 16
+#define MME_CHUNK_SIZE 16384
+
+/* Memory for a pending entry of size bytes, from the blocks of the unit. */
+static void *mmeChunkAlloc(size_t size) {
+    size = (size + 7) & ~(size_t)7;
+    mmeChunk *c = mme.chunks;
+    if (c == NULL || c->used + size > c->size) {
+        size_t cs = size > MME_CHUNK_SIZE ? size : MME_CHUNK_SIZE;
+        c = zmalloc(sizeof(*c) + cs);
+        c->used = 0;
+        c->size = cs;
+        c->next = mme.chunks;
+        mme.chunks = c;
+    }
+    void *p = c->data + c->used;
+    c->used += size;
+    return p;
 }
 
-static dictType mmePendingDictType = {
-    .entryGetKey = dictEntryGetKey,
-    .hashFunction = dictSdsHash,
-    .keyCompare = dictSdsKeyCompare,
-    .entryDestructor = mmePendingFree,
+/* Remove all pending entries: the memory blocks go, except one for the next unit. */
+static void mmePendingClear(void) {
+    mme.last = NULL;
+    mme.active = 0;
+    mme.npending = 0;
+    if (mme.pending_idx) {
+        hashtableRelease(mme.pending_idx);
+        mme.pending_idx = NULL;
+    }
+    if (mme.cap_pending > 1024) {
+        zfree(mme.pending);
+        mme.pending = NULL;
+        mme.cap_pending = 0;
+    }
+    while (mme.chunks && (mme.chunks->next || mme.chunks->size > MME_CHUNK_SIZE)) {
+        mmeChunk *c = mme.chunks;
+        mme.chunks = c->next;
+        zfree(c);
+    }
+    if (mme.chunks) mme.chunks->used = 0;
+}
+
+/* Return 1 if the entry pe is the one of the key n. */
+static int mmePendingIs(const mmePending *pe, const mmeName *n) {
+    size_t len = sdslen(n->key);
+    return sdslen(pe->name.key) == len && memcmp(pe->name.key, n->key, len) == 0;
+}
+
+/* The pending table of the entries (no entry destructor: the entries are in the memory blocks of the unit). */
+static hashtableType mmePendingIndexType = {
+    .entryGetKey = mmeNameOf,
+    .hashFunction = mmeNameHash,
+    .keyCompare = mmeNameCompare,
 };
 
-/* Remove all pending entries. */
-static void mmePendingClear(void) {
-    if (mme.pending) dictEmpty(mme.pending, NULL);
-}
-
-/* The pending entry of the composed key mk, or NULL. */
-static mmePending *mmePendingFind(sds mk) {
-    if (mme.pending == NULL || dictSize(mme.pending) == 0) return NULL;
+/* The pending entry of the key n (active or not), or NULL. The entry that the last lookup found or made needs no probe
+ * (the hooks of one key come one after the other); a few entries are compared by their hash, more are in a table. */
+static mmePending *mmePendingFind(mmeName *n) {
+    if (mme.npending == 0) return NULL;
+    if (mme.last && mmePendingIs(mme.last, n)) return mme.last;
     server.mm_key_state_lookups++;
-    void *found = NULL;
-    return hashtableFind(mme.pending, mk, &found) ? found : NULL;
-}
-
-/* The pending entry of the composed key mk: the one that exists, else a new entry (one probe of the table; created is
- * then 1 and the caller sets the fields). NULL if there is no entry and create is 0, or the table is full: then the
- * terms are computed again (mmEpochInvalidate()). */
-static mmePending *mmePendingGet(sds mk, int create, int *created) {
-    *created = 0;
-    if (mme.pending == NULL) mme.pending = dictCreate(&mmePendingDictType);
-    if (!create || dictSize(mme.pending) >= MME_PENDING_MAX) {
-        mmePending *pe = mmePendingFind(mk);
-        if (pe == NULL && create) mmEpochInvalidate();
-        return pe;
+    mme.probes++;
+    mmePending *pe = NULL;
+    uint64_t hash = mmeHashed(n)->hash;
+    if (mme.pending_idx) {
+        void *found = NULL;
+        if (hashtableFind(mme.pending_idx, n, &found)) pe = found;
+    } else {
+        for (unsigned long i = 0; i < mme.npending && pe == NULL; i++) {
+            mmePending *x = mme.pending[i];
+            if (x->name.hash == hash && !x->gone && mmePendingIs(x, n)) pe = x;
+        }
     }
-    server.mm_key_state_lookups++;
-    hashtablePosition pos;
-    void *existing = NULL;
-    if (!hashtableFindPositionForInsert(mme.pending, mk, &pos, &existing)) return existing;
-    size_t len = sdslen(mk);
-    char type = sdsReqType(len);
-    size_t keysize = sdsReqSize(len, type);
-    mmePending *pe = zmalloc(sizeof(*pe) + keysize);
-    pe->de.key = sdswrite(pe->name, keysize, type, mk, len);
-    pe->de.v.val = pe;
-    hashtableInsertAtPosition(mme.pending, pe, &pos);
-    *created = 1;
+    if (pe) mme.last = pe;
     return pe;
+}
+
+/* The active pending entry of the key n, or NULL: an entry that is not active is not a change. */
+static mmePending *mmePendingActive(mmeName *n) {
+    mmePending *pe = mmePendingFind(n);
+    return pe && pe->active ? pe : NULL;
+}
+
+/* The pending entry of the key n: the one that exists, else a new entry that is not active and knows nothing of the
+ * key. */
+static mmePending *mmePendingGet(mmeName *n) {
+    mmePending *pe = mmePendingFind(n);
+    if (pe) return pe;
+    pe = mmeChunkAlloc(sizeof(mmePending) + sdsReqSize(sdslen(n->key), sdsReqType(sdslen(n->key))));
+    size_t len = sdslen(n->key);
+    char type = sdsReqType(len);
+    pe->name.hash = mmeHashed(n)->hash;
+    pe->name.key = sdswrite((char *)pe + sizeof(mmePending), sdsReqSize(len, type), type, n->key, len);
+    pe->clock = MME_CLOCK_LOOKUP;
+    pe->when = MME_WHEN_LOOKUP;
+    pe->delta = 0;
+    pe->unapplied = 0;
+    pe->cause = 0;
+    pe->now_clock = MME_CLOCK_LOOKUP;
+    pe->now_when = MME_WHEN_LOOKUP;
+    pe->exists = -1;
+    pe->active = 0;
+    pe->stamped = 0;
+    pe->added = 0;
+    pe->gone = 0;
+    if (mme.npending == mme.cap_pending) {
+        mme.cap_pending = mme.cap_pending ? mme.cap_pending * 2 : 64;
+        mme.pending = zrealloc(mme.pending, sizeof(*mme.pending) * mme.cap_pending);
+    }
+    mme.pending[mme.npending++] = pe;
+    if (mme.pending_idx == NULL && mme.npending > MME_PENDING_SCAN) {
+        mme.pending_idx = hashtableCreate(&mmePendingIndexType);
+        for (unsigned long i = 0; i < mme.npending; i++)
+            if (!mme.pending[i]->gone) hashtableAdd(mme.pending_idx, mme.pending[i]);
+    } else if (mme.pending_idx) {
+        hashtableAdd(mme.pending_idx, pe);
+    }
+    mme.last = pe;
+    return pe;
+}
+
+/* The key clock of the key of pe for its window now: as the hooks told it, else a lookup (kept up to the next change
+ * of the key clock, which the hook tells). */
+static uint64_t mmePendingClockNow(mmePending *pe) {
+    if (pe->now_clock == MME_CLOCK_LOOKUP) {
+        pe->now_clock = mmeClockOf(pe->name.key);
+    } else if (server.enable_debug_assert) {
+        unsigned long long lookups = server.mm_key_state_lookups;
+        serverAssert(pe->now_clock == mmeClockOf(pe->name.key));
+        server.mm_key_state_lookups = lookups;
+    }
+    return pe->now_clock;
+}
+
+/* The TTL of the key of pe now (-1: none, or the key does not exist), as for mmePendingClockNow(). */
+static long long mmePendingWhenNow(mmePending *pe) {
+    if (pe->now_when == MME_WHEN_LOOKUP)
+        pe->now_when = mmeExpireOf(pe->name.key);
+    else if (server.enable_debug_assert)
+        serverAssert(pe->now_when == mmeExpireOf(pe->name.key));
+    return pe->now_when;
+}
+
+/* Return 1 if the key of pe exists now, as for mmePendingClockNow(). */
+static int mmePendingExists(mmePending *pe) {
+    if (pe->exists < 0)
+        pe->exists = (signed char)mmeExists(pe->name.key);
+    else if (server.enable_debug_assert)
+        serverAssert(pe->exists == mmeExists(pe->name.key));
+    return pe->exists;
+}
+
+/* pe becomes active for its first change at cause, with the fields of a new entry (mmeRoute()). */
+static void mmePendingActivate(mmePending *pe, long long when, uint64_t clock, int added, uint64_t cause) {
+    pe->active = 1;
+    mme.active++;
+    pe->clock = clock == MME_CLOCK_LOOKUP ? mmePendingClockNow(pe) : clock;
+    pe->when = when == MME_WHEN_LOOKUP ? mmePendingWhenNow(pe) : when;
+    pe->delta = 0;
+    pe->unapplied = 0;
+    pe->cause = cause;
+    pe->stamped = 0;
+    pe->added = added;
+    server.mm_unit_work = 1;
 }
 
 /* The terms are computed again before the next epoch (replicationMMEpochRebuild()): after a load, a merge, a flush, or
@@ -661,50 +923,58 @@ void mmEpochInvalidate(void) {
     mmeInvalidateEpochs();
 }
 
-/* Change the term of the key mk by h. The change goes to the window of the key clock and to the expire bucket that the
+/* Change the term of the key n by h. The change goes to the window of the key clock and to the expire bucket that the
  * key had at its first change of this execution unit (when: its TTL then, MME_WHEN_LOOKUP: its TTL now), as all its
- * changes up to mmEpochSettle(). The cause of the change is the clock of the
+ * changes up to mmEpochSettle(). The changes go to the sums one time (mmeSettleKey(), mmeApplyPending()). The cause of
+ * the change is the clock of the
  * write that names the key (mmEpochWriteTouched(): an applied frame, or a local write when it is propagated), not the
  * time of the change: a write in a transaction has the clock of the transaction, and the list term of a frame changes
  * at the end of the execution unit. A change of a key that no write of the execution unit names gets the highest clock
  * of its writes, and without a write the current clock. A change after the clock of a write of the key keeps that
  * clock: a node that applies frames late (two writes of a key in one unit) must not see them after the boundary.
  * added: the key had no term before this change (a new key), so its term at the end of the unit is the sum of its
- * changes (mmeSettleKey()). It counts only for the change that makes the entry. clock: the key clock of the key for its
- * window (mmeClockOf()) if the caller has it, else MME_CLOCK_LOOKUP. */
-static void mmeRoute(sds mk, uint64_t h, long long when, uint64_t clock, int added) {
-    if (mme.slicing && !mmeScanPassed(mk)) return;
+ * changes (mmeSettleKey()). It counts only for the change that makes the entry active. clock: the key clock of the key
+ * for its window (mmeClockOf()) if the caller has it, else MME_CLOCK_LOOKUP. Return the active entry of the key, or
+ * NULL. */
+static mmePending *mmeRoute(mmeName *n, uint64_t h, long long when, uint64_t clock, int added) {
+    if (mme.slicing && !mmeScanPassed(n->key)) return NULL;
     uint64_t cause = mmeNow();
     mmeObserve(cause);
-    int created;
-    mmePending *pe = mmePendingGet(mk, h != 0, &created);
-    if (pe == NULL) return;
-    if (created) {
-        pe->clock = clock == MME_CLOCK_LOOKUP ? mmeClockOf(mk) : clock;
-        pe->when = when == MME_WHEN_LOOKUP ? mmeExpireOf(mk) : when;
-        pe->delta = 0;
-        pe->cause = cause;
-        pe->stamped = 0;
-        pe->added = added;
-        server.mm_unit_work = 1;
+    mmePending *pe;
+    if (h == 0 || mme.active >= MME_PENDING_MAX) {
+        pe = mmePendingActive(n);
+        if (pe == NULL) {
+            if (h) mmEpochInvalidate();
+            return NULL;
+        }
+    } else {
+        pe = mmePendingGet(n);
+        if (!pe->active) mmePendingActivate(pe, when, clock, added, cause);
     }
     if (!pe->stamped && cause > pe->cause) pe->cause = cause;
     pe->delta ^= h;
-    mmeToggle(mmePartOf(mk, sdslen(mk)), pe->clock, pe->when, h);
+    pe->unapplied ^= h;
+    return pe;
 }
 
 /* A content term of the key name in the database dbid changed by h (mm_content.c). added: the term of a key that the
  * change added to the keyspace. */
 void mmEpochToggleKey(int dbid, const char *name, size_t len, uint64_t h, int added) {
     if (h == 0 || !mmeRouting()) return;
-    mmeRoute(mmeCompose(dbid, name, len), h, MME_WHEN_LOOKUP, MME_CLOCK_LOOKUP, added);
+    mmeRoute(mmeQuery(dbid, name, len), h, MME_WHEN_LOOKUP, MME_CLOCK_LOOKUP, added);
+}
+
+/* Return 1 if the key n exists: as its pending entry knows it, else a lookup. */
+static int mmeNameExists(mmeName *n) {
+    mmePending *pe = mmePendingFind(n);
+    return pe ? mmePendingExists(pe) : mmeExists(n->key);
 }
 
 /* A list term changed by h (mm_list.c). It counts only for a key that exists. */
 void mmEpochToggleComposed(const char *mvcc_key, size_t len, uint64_t h) {
     if (h == 0 || !mmeRouting()) return;
-    sds mk = mmeComposed(mvcc_key, len);
-    if (mmeExists(mk)) mmeRoute(mk, h, MME_WHEN_LOOKUP, MME_CLOCK_LOOKUP, 0);
+    mmeName *n = mmeQueryComposed(mvcc_key, len);
+    if (mmeNameExists(n)) mmeRoute(n, h, MME_WHEN_LOOKUP, MME_CLOCK_LOOKUP, 0);
 }
 
 /* Stop (on 1) or start again (on 0) the changes, while a digest is computed again with the same result
@@ -713,29 +983,59 @@ void mmEpochPause(int on) {
     mme.paused += on ? 1 : -1;
 }
 
-/* The key clock entry of a key changes from the hash old_h to new_h (0: no entry). Call it before the table changes, so
- * the key keeps its old window up to mmEpochSettle(). The key clock of a key that does not exist has no term. */
-void mmEpochKeyClockChange(const char *mvcc_key, size_t len, uint64_t old_h, uint64_t new_h) {
+/* The key clock entry of a key changes from the hash old_h to new_h (0: no entry), and its key clock for the window
+ * (mmeClockOf()) from old_window to new_window. Call it before the table changes, so the key keeps its old window up to
+ * mmEpochSettle(). The key clock of a key that does not exist has no term. */
+void mmEpochKeyClockChange(const char *mvcc_key, size_t len, uint64_t old_h, uint64_t new_h, uint64_t old_window, uint64_t new_window) {
     if (!mmeRouting()) return;
-    sds mk = mmeComposed(mvcc_key, len);
-    if (mmeExists(mk)) mmeRoute(mk, old_h ^ new_h, MME_WHEN_LOOKUP, MME_CLOCK_LOOKUP, 0);
+    mmeName *n = mmeQueryComposed(mvcc_key, len);
+    mmePending *pe = mmePendingFind(n);
+    if (pe ? mmePendingExists(pe) : mmeExists(n->key)) {
+        if (server.enable_debug_assert) {
+            unsigned long long lookups = server.mm_key_state_lookups;
+            serverAssert(old_window == mmeClockOf(n->key));
+            server.mm_key_state_lookups = lookups;
+        }
+        mmePending *routed = mmeRoute(n, old_h ^ new_h, MME_WHEN_LOOKUP, old_window, 0);
+        if (routed) pe = routed;
+    }
+    if (pe) pe->now_clock = new_window;
 }
 
 /* A key was added (old NULL), replaced, or removed (val NULL) in db.c: its key clock, list and TTL terms count only
  * while it exists. A replace keeps the TTL of the key, so it changes nothing here. Call it after the key is in the table
  * and before the list hook for an add, after the list hook for a remove. The expire of a key (expired) is a change at
  * the expire clock of its TTL on all nodes, not at the time of this node. The key is in the table here, so its TTL is
- * the TTL of the object, and one lookup gives the hash of its key clock and its key clock for the window. */
+ * the TTL of the object, and one lookup gives the hash of its key clock and its key clock for the window. The pending
+ * entry of the key then knows if it exists, its TTL and its key clock: an add without a change of the term (a new key)
+ * makes an entry that is not active for that. */
 void mmEpochKeyChanged(serverDb *db, robj *key, robj *old, robj *val, int expired) {
     if ((old != NULL) == (val != NULL) || !mmeRouting() || db == NULL || db->id < 0 || server.db[db->id] != db) return;
     long long when = objectGetExpire(val ? val : old);
     sds name = objectGetVal(key);
-    sds mk = mmeCompose(db->id, name, sdslen(name));
+    mmeName *n = mmeQuery(db->id, name, sdslen(name));
+    if (mme.slicing && !mmeScanPassed(n->key)) return;
     uint64_t clock = 0;
-    uint64_t kc = replicationMMKeyClockTermOf(mk, &clock);
-    mmeRoute(mk, kc ^ mmListKeyTerm(mk) ^ replicationMMTtlTerm(mk, when), when, clock, old == NULL);
+    uint64_t h = replicationMMKeyClockTermOf(n->key, &clock) ^ mmListKeyTerm(n->key) ^ replicationMMTtlTerm(n->key, when);
+    mmePending *pe;
+    if (h || val == NULL || mme.npending >= MME_PENDING_MAX) {
+        pe = mmeRoute(n, h, when, clock, old == NULL);
+        if (pe == NULL && h == 0) pe = mmePendingFind(n);
+    } else {
+        uint64_t cause = mmeNow();
+        mmeObserve(cause);
+        unsigned long size = mme.npending;
+        pe = mmePendingGet(n);
+        if (pe->active && !pe->stamped && cause > pe->cause) pe->cause = cause;
+        if (mme.npending > size) server.mm_unit_work = 1;
+    }
+    if (pe) {
+        pe->exists = val != NULL;
+        pe->now_when = val ? when : -1;
+        pe->now_clock = clock;
+    }
     if (!expired || val != NULL || when < 0) return;
-    mmePending *pe = mmePendingFind(mk);
+    pe = mmePendingActive(n);
     uint64_t at = mmExpireClock(when);
     if (pe && (!pe->stamped || at > pe->cause)) {
         pe->cause = at;
@@ -748,31 +1048,79 @@ void mmEpochKeyChanged(serverDb *db, robj *key, robj *old, robj *val, int expire
 void mmEpochExpireChanged(serverDb *db, robj *key, long long old_when, long long new_when) {
     if (old_when == new_when || !mmeRouting() || db == NULL || db->id < 0 || server.db[db->id] != db) return;
     sds name = objectGetVal(key);
-    sds mk = mmeCompose(db->id, name, sdslen(name));
-    mmeRoute(mk, replicationMMTtlTerm(mk, old_when) ^ replicationMMTtlTerm(mk, new_when), old_when, MME_CLOCK_LOOKUP, 0);
+    mmeName *n = mmeQuery(db->id, name, sdslen(name));
+    mmePending *pe = mmeRoute(n, replicationMMTtlTerm(n->key, old_when) ^ replicationMMTtlTerm(n->key, new_when), old_when,
+                              MME_CLOCK_LOOKUP, 0);
+    if (pe) pe->now_when = new_when;
+}
+
+/* The part of the key mk in the sums. */
+static int mmePartOfKey(sds mk) {
+    return mmePartOf(mk, sdslen(mk));
+}
+
+/* Put the changes of pe that are not in the sums yet into the total, the window and the expire bucket of the key at its
+ * first change, as each change did before. */
+static void mmeApply(mmePending *pe) {
+    uint64_t u = pe->unapplied;
+    pe->unapplied = 0;
+    if (u == 0) return;
+    int part = mmePartOfKey(pe->name.key);
+    if (part < 0) return;
+    mmeEnsureTotals();
+    mme.tot[part] ^= u;
+    mmeWindowToggle(part, mmeWin(pe->clock), u);
+    mmeIdxToggle(&mme.ex, part, mmeBucket(pe->clock, pe->when), u);
+}
+
+/* Put the changes of all pending entries into the sums (mmeApply()): before the sums are read while keys are pending
+ * (a content frame is open). */
+static void mmeApplyPending(void) {
+    if (mme.active == 0) return;
+    for (unsigned long i = 0; i < mme.npending; i++) {
+        mmePending *pe = mme.pending[i];
+        if (pe->active && !pe->gone) mmeApply(pe);
+    }
 }
 
 /* End the changes of one key: a key in another window or another expire bucket moves with its full term. A key of the
  * old part of an epoch that a write at or after the boundary changed keeps in the epoch its part of the cut from before
  * this execution unit: 0 if its expire bucket then was before the boundary. The full term of a key that the unit added
  * is the sum of its changes (pe->delta): no walk of the key (a pipeline of MSET of new keys walked each string value
- * a second time here). With enable-debug-assert the walk checks it. */
-static void mmeSettleKey(sds mk, mmePending *pe) {
+ * a second time here). With enable-debug-assert the walk checks it. The changes of the unit go to the sums here, with
+ * the move, and the key of a frozen key is added with one probe of the table of the epoch. */
+static void mmeSettleKey(mmePending *pe) {
+    mmeName *n = &pe->name;
+    sds mk = n->key;
     if (!pe->stamped && mme.unit_ts) pe->cause = mme.unit_ts;
-    uint64_t clock = mmeClockOf(mk);
+    uint64_t clock = mmePendingClockNow(pe);
     long long wa = mmeWin(pe->clock), wb = mmeWin(clock);
-    long long ba = mmeBucket(pe->clock, pe->when), bb = mmeBucket(clock, mmeExpireOf(mk));
+    long long ba = mmeBucket(pe->clock, pe->when), bb = mmeBucket(clock, mmePendingWhenNow(pe));
     int move = wa != wb && (wa >= mme.line || wb >= mme.line);
     int moveb = ba != bb;
-    int freeze[MME_TRACK] = {0}, any = 0;
+    mmeKey *frozen[MME_TRACK] = {NULL};
+    int any = 0;
     for (int i = 0; i < mme.nep; i++) {
         mmeEpoch *e = &mme.ep[i];
-        if (e->valid && wb < e->j - 1) mmeEpochKeyChangedOld(e, mk);
-        if (!e->valid || pe->cause < mmeBoundary(e) || wa >= e->j - 1 || mmeEpochKey(e, mk)) continue;
-        freeze[i] = 1;
+        if (!e->valid) continue;
+        if (pe->cause < mmeBoundary(e) || wa >= e->j - 1) {
+            if (wb < e->j - 1) mmeEpochKeyChangedOld(e, n);
+            continue;
+        }
+        int created;
+        mmeKey *k = mmeEpochKeyGet(e, n, &created);
+        if (k == NULL) continue;
+        if (!created) {
+            if (wb < e->j - 1) mmeEpochKeyOld(e, k);
+            continue;
+        }
+        frozen[i] = k;
         any = 1;
     }
-    if (!move && !moveb && !any) return;
+    if (!move && !moveb && !any) {
+        mmeApply(pe);
+        return;
+    }
     uint64_t t;
     if (pe->added) {
         t = pe->delta;
@@ -780,19 +1128,21 @@ static void mmeSettleKey(sds mk, mmePending *pe) {
     } else {
         t = mmeKeyTerm(mk);
     }
-    int part = mmePartOf(mk, sdslen(mk));
-    if (move) {
-        mmeWindowToggle(part, wa, t);
-        mmeWindowToggle(part, wb, t);
+    int part = mmePartOfKey(mk);
+    uint64_t u = pe->unapplied;
+    pe->unapplied = 0;
+    if (u && part >= 0) {
+        mmeEnsureTotals();
+        mme.tot[part] ^= u;
     }
-    if (moveb) {
-        mmeIdxToggle(&mme.ex, part, ba, t);
-        mmeIdxToggle(&mme.ex, part, bb, t);
-    }
+    mmeWindowToggle(part, wa, u ^ (move ? t : 0));
+    if (move) mmeWindowToggle(part, wb, t);
+    mmeIdxToggle(&mme.ex, part, ba, u ^ (moveb ? t : 0));
+    if (moveb) mmeIdxToggle(&mme.ex, part, bb, t);
     for (int i = 0; i < mme.nep; i++) {
-        if (!freeze[i] || !mme.ep[i].valid) continue;
+        if (frozen[i] == NULL || !mme.ep[i].valid) continue;
         uint64_t before = ba != MME_NO_TTL && ba <= mme.ep[i].j - 1 ? 0 : t ^ pe->delta;
-        mmeEpochKeyAdd(&mme.ep[i], mk, clock, 0, before);
+        mmeEpochKeySet(&mme.ep[i], frozen[i], clock, 0, before);
     }
 }
 
@@ -802,15 +1152,15 @@ static void mmeSettleKey(sds mk, mmePending *pe) {
  * of a link input waited for the next serverCron() and settled in one step (20000 keys, 40-150 ms). */
 void mmEpochSettle(void) {
     if (mmContentInFrame()) {
-        if (mme.pending && dictSize(mme.pending)) server.mm_unit_work = 1;
+        if (mme.active) server.mm_unit_work = 1;
         return;
     }
-    if (mme.pending && dictSize(mme.pending)) {
-        if (mmeRouting()) {
-            dictIterator *di = dictGetIterator(mme.pending);
-            dictEntry *de;
-            while ((de = dictNext(di)) != NULL) mmeSettleKey(dictGetKey(de), dictGetVal(de));
-            dictReleaseIterator(di);
+    if (mme.npending) {
+        if (mme.active && mmeRouting()) {
+            for (unsigned long i = 0; i < mme.npending; i++) {
+                mmePending *pe = mme.pending[i];
+                if (pe->active && !pe->gone) mmeSettleKey(pe);
+            }
         }
         mmePendingClear();
     }
@@ -838,13 +1188,14 @@ void mmEpochWriteTouched(struct serverCommand *cmd, robj **argv, int argc, int d
 
 /* mmEpochWriteTouched() with the keys of the write (getKeysFromCommandWithSpecs()) and, if clocks is not NULL, the key
  * clock of each key for its window (as mmeClockOf() gives it now, MM_EPOCH_CLOCK_LOOKUP: not known): the stamp of a
- * local write gives them (mvccStampCommandKeys()), so the keys and their key clocks are not found again. */
+ * local write gives them (mvccStampCommandKeys()), so the keys and their key clocks are not found again. A key of an
+ * epoch is found or added with one probe of its table. */
 void mmEpochWriteTouchedKeys(robj **argv, int argc, const keyReference *keys, int numkeys, const uint64_t *clocks, int dbid, uint64_t ts) {
     if (!mmeRouting() || dbid < 0) return;
     if (ts == 0) ts = mmeNow();
     mmeObserve(ts);
     if (ts > mme.unit_ts) mme.unit_ts = ts;
-    int pending = mme.pending && dictSize(mme.pending);
+    int pending = mme.active > 0;
     int any = 0;
     for (int i = 0; i < mme.nep; i++)
         if (mme.ep[i].valid && ts < mmeBoundary(&mme.ep[i])) any = 1;
@@ -853,14 +1204,19 @@ void mmEpochWriteTouchedKeys(robj **argv, int argc, const keyReference *keys, in
         int pos = keys[k].pos;
         if (pos < 0 || pos >= argc || (keys[k].flags & CMD_KEY_RO) || !sdsEncodedObject(argv[pos])) continue;
         sds name = objectGetVal(argv[pos]);
-        sds mk = mmeCompose(dbid, name, sdslen(name));
-        mmePending *pe = pending ? mmePendingFind(mk) : NULL;
+        mmeName *n = mmeQuery(dbid, name, sdslen(name));
+        mmePending *pk = mmePendingFind(n);
+        mmePending *pe = pending && pk && pk->active ? pk : NULL;
         if (pe && (!pe->stamped || ts > pe->cause)) {
             pe->cause = ts;
             pe->stamped = 1;
         }
         if (!any) continue;
-        uint64_t clock = clocks && clocks[k] != MME_CLOCK_LOOKUP ? clocks[k] : mmeClockOf(mk);
+        uint64_t clock;
+        if (clocks && clocks[k] != MME_CLOCK_LOOKUP)
+            clock = clocks[k];
+        else
+            clock = pk ? mmePendingClockNow(pk) : mmeClockOf(n->key);
         long long w = mmeWin(clock);
         if (pe && mmeWin(pe->clock) < w) w = mmeWin(pe->clock);
         for (int i = 0; i < mme.nep; i++) {
@@ -870,14 +1226,24 @@ void mmEpochWriteTouchedKeys(robj **argv, int argc, const keyReference *keys, in
                 mmeEpochInvalid(e);
                 continue;
             }
-            mmeKey *ek = mmeEpochKey(e, mk);
-            if (ts + MM_EPOCH_US >= mmeBoundary(e)) {
-                if (ek && !ek->excluded) {
+            if (ts + MM_EPOCH_US >= mmeBoundary(e) && w < e->j - 1) {
+                int created;
+                mmeKey *ek = mmeEpochKeyGet(e, n, &created);
+                if (ek == NULL) continue;
+                if (created) {
+                    mmeEpochKeySet(e, ek, clock, 1, 0);
+                } else if (!ek->excluded) {
                     ek->excluded = 1;
-                    mmeEpochBeforeToggle(e, mk, ek->before);
-                } else if (ek == NULL && w < e->j - 1)
-                    mmeEpochKeyAdd(e, mk, clock, 1, 0);
-            } else if (ek && !ek->excluded) {
+                    mmeEpochBeforeToggle(e, n->key, ek->before);
+                }
+                continue;
+            }
+            mmeKey *ek = mmeEpochKey(e, n);
+            if (ek == NULL || ek->excluded) continue;
+            if (ts + MM_EPOCH_US >= mmeBoundary(e)) {
+                ek->excluded = 1;
+                mmeEpochBeforeToggle(e, n->key, ek->before);
+            } else {
                 mmeEpochInvalid(e);
             }
         }
@@ -889,7 +1255,7 @@ void mmEpochWriteTouchedKeys(robj **argv, int argc, const keyReference *keys, in
  * time of the apply or the clocks of other frames of the execution unit. */
 void mmEpochWriteApplied(int dbid, const char *name, size_t len, uint64_t ts) {
     if (!mmeRouting() || dbid < 0 || ts == 0) return;
-    mmePending *pe = mmePendingFind(mmeCompose(dbid, name, len));
+    mmePending *pe = mmePendingActive(mmeQuery(dbid, name, len));
     if (pe && (!pe->stamped || ts > pe->cause)) {
         pe->cause = ts;
         pe->stamped = 1;
@@ -901,31 +1267,28 @@ void mmEpochWriteApplied(int dbid, const char *name, size_t len, uint64_t ts) {
 /* Return 1 if a key of the database dbnum (-1: all) has a pending change without the clock of its write: a local write
  * that is not propagated yet. */
 static int mmePendingIn(int dbnum) {
-    if (mme.pending == NULL || dictSize(mme.pending) == 0) return 0;
-    int found = 0;
-    dictIterator *di = dictGetIterator(mme.pending);
-    dictEntry *de;
-    while (!found && (de = dictNext(di)) != NULL) {
-        sds mk = dictGetKey(de);
-        mmePending *pe = dictGetVal(de);
-        if (!pe->stamped && mmeKeyIn(mk, dbnum, NULL)) found = 1;
+    if (mme.active == 0) return 0;
+    for (unsigned long i = 0; i < mme.npending; i++) {
+        mmePending *pe = mme.pending[i];
+        if (pe->active && !pe->gone && !pe->stamped && mmeKeyIn(pe->name.key, dbnum, NULL)) return 1;
     }
-    dictReleaseIterator(di);
-    return found;
+    return 0;
 }
 
-/* Settle the pending keys of the database dbnum (-1: all) now. */
+/* Settle the pending keys of the database dbnum (-1: all) now. The entries of its keys go, also the entries that are
+ * not active: the keys go. */
 static void mmeSettleDbs(int dbnum) {
-    if (mme.pending == NULL || dictSize(mme.pending) == 0) return;
-    dictIterator *di = dictGetSafeIterator(mme.pending);
-    dictEntry *de;
-    while ((de = dictNext(di)) != NULL) {
-        sds mk = dictGetKey(de);
-        if (!mmeKeyIn(mk, dbnum, NULL)) continue;
-        mmeSettleKey(mk, dictGetVal(de));
-        dictDelete(mme.pending, mk);
+    for (unsigned long i = 0; i < mme.npending; i++) {
+        mmePending *pe = mme.pending[i];
+        if (pe->gone || !mmeKeyIn(pe->name.key, dbnum, NULL)) continue;
+        if (pe->active) {
+            mmeSettleKey(pe);
+            mme.active--;
+        }
+        pe->gone = 1;
+        if (mme.last == pe) mme.last = NULL;
+        if (mme.pending_idx) hashtableDelete(mme.pending_idx, &pe->name);
     }
-    dictReleaseIterator(di);
 }
 
 /* Return 1 if e has a frozen key of the database dbnum (-1: all) in the bitmap slots (NULL: all) that is not
@@ -933,14 +1296,13 @@ static void mmeSettleDbs(int dbnum) {
 static int mmeHasFrozen(mmeEpoch *e, int dbnum, const unsigned char *slots) {
     if (e->keys == NULL) return 0;
     int found = 0;
-    dictIterator *di = dictGetIterator(e->keys);
-    dictEntry *de;
-    while (!found && (de = dictNext(di)) != NULL) {
-        sds mk = dictGetKey(de);
-        mmeKey *k = dictGetVal(de);
-        if (!k->excluded && mmeKeyIn(mk, dbnum, slots)) found = 1;
+    hashtableIterator *it = hashtableCreateIterator(e->keys, 0);
+    void *next;
+    while (!found && hashtableNext(it, &next)) {
+        mmeKey *k = next;
+        if (!k->excluded && mmeKeyIn(k->name.key, dbnum, slots)) found = 1;
     }
-    dictReleaseIterator(di);
+    hashtableReleaseIterator(it);
     return found;
 }
 
@@ -1288,7 +1650,7 @@ static void mmeSliceDone(void) {
 /* One slice of the walk: steps of one bucket up to MME_SLICE_US. Not while a key has pending changes or a content frame
  * is open: the walk would see a key in the middle of its changes. */
 static void mmeSlice(void) {
-    if (!mme.slicing || (mme.pending && dictSize(mme.pending)) || mmContentInFrame() || mme.paused) return;
+    if (!mme.slicing || mme.active || mmContentInFrame() || mme.paused) return;
     monotime start = getMonotonicUs();
     mme.slices++;
     while (mme.slicing) {
@@ -1424,6 +1786,7 @@ static void mmePushResult(long long j, uint64_t lsdb, const uint64_t *d) {
  * before the boundary, without the expire buckets before the boundary, and without the current part of each key of the
  * epoch in the cut. */
 static void mmeDigestInto(mmeEpoch *e, int dbnum, const unsigned char *slots, uint64_t *out) {
+    mmeApplyPending();
     mmeEnsureTotals();
     int ns = mmeSlots();
     int from = dbnum == -1 ? 0 : dbnum * ns, to = dbnum == -1 ? mme.nparts : (dbnum + 1) * ns;
@@ -1436,7 +1799,7 @@ static void mmeDigestInto(mmeEpoch *e, int dbnum, const unsigned char *slots, ui
     listNode *ln;
     listRewind(e->old, &li);
     while ((ln = listNext(&li)) != NULL) {
-        sds mk = listNodeValue(ln);
+        sds mk = ((mmeKey *)listNodeValue(ln))->name.key;
         int part = mmePartOf(mk, sdslen(mk));
         if (!mmePartIn(part, dbnum, slots)) continue;
         mme.close_keys++;
@@ -1490,7 +1853,7 @@ void mmEpochCron(void) {
     if (mme.flush_wait) mmEpochInvalidate();
     if (mmEpochNeedsRebuild()) mmeSliceStart();
     if (!mmeRouting()) mmeInvalidateEpochs();
-    if (mme.pending && !mmContentInFrame()) mme.cron_settled += dictSize(mme.pending);
+    if (!mmContentInFrame()) mme.cron_settled += mme.active;
     mmEpochSettle();
     uint64_t now = mmeNow();
     mmeObserve(now);
@@ -1578,6 +1941,7 @@ int mmEpochCheck(char **err) {
     *err = NULL;
     if (!mmeActive() || !mme.ready || mme.dirty) return 1;
     mmEpochSettle();
+    mmeApplyPending();
     replicationMMEpochRebuild();
     sds e = NULL;
     for (int p = 0; e == NULL && p < mme.nparts; p++)
@@ -1598,14 +1962,17 @@ char *mmEpochInfo(char *info) {
     uint64_t digest = mme.nres ? mme.res[mme.nres - 1].digest : 0;
     unsigned long keys = 0;
     for (int i = 0; i < mme.nep; i++)
-        if (mme.ep[i].keys) keys += dictSize(mme.ep[i].keys);
+        if (mme.ep[i].keys) keys += hashtableSize(mme.ep[i].keys);
+    mmeApplyPending();
     return sdscatprintf(info,
                         "mm_epoch_last:%lld\r\nmm_epoch_digest:%016llx\r\nmm_epoch_closed:%llu\r\nmm_epoch_invalid:%llu\r\n"
                         "mm_epoch_skipped:%llu\r\nmm_epoch_tracked:%d\r\nmm_epoch_keys:%lu\r\nmm_epoch_windows:%d\r\n"
                         "mm_epoch_walks:%llu\r\nmm_epoch_rebuilds:%llu\r\nmm_epoch_rebuilding:%d\r\n"
                         "mm_epoch_rebuild_slices:%llu\r\nmm_epoch_rebuild_restarts:%llu\r\nmm_epoch_flushes:%llu\r\n"
-                        "mm_epoch_close_keys:%llu\r\nmm_epoch_cron_settled_keys:%llu\r\nmm_convergence_busy:%d\r\n",
+                        "mm_epoch_close_keys:%llu\r\nmm_epoch_cron_settled_keys:%llu\r\nmm_epoch_probes:%llu\r\n"
+                        "mm_convergence_busy:%d\r\n",
                         last, (unsigned long long)digest, mme.closed, mme.invalid, mme.skipped, mme.nep, keys,
                         mme.win ? (int)raxSize(mme.win) : 0, mme.walks, mme.rebuilds, mme.slicing, mme.slices,
-                        mme.restarts, mme.flushes, mme.close_keys, mme.cron_settled, replicationMMConvergenceBusy());
+                        mme.restarts, mme.flushes, mme.close_keys, mme.cron_settled, mme.probes,
+                        replicationMMConvergenceBusy());
 }

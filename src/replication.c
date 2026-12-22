@@ -3208,6 +3208,7 @@ static void mvccKcInsert(dict *d, mvccKeyClockEntry *e);
 static void mvccKcEmpty(dict *d);
 static uint64_t mvccKcTerm(const mvccKeyClockEntry *e);
 static int mvccKcMadeOver(const mvccKeyClockEntry *e);
+static uint64_t mvccKcWindow(const mvccKeyClockEntry *e);
 
 /* The entry of the composed key mk with a key clock, or NULL. */
 static inline mvccKeyClockEntry *mvccKcClock(dict *d, const sds mk) {
@@ -9336,6 +9337,12 @@ static int mvccKcMadeOver(const mvccKeyClockEntry *e) {
     return e->tie_break && mvccTieOf(e->tie_break)->made_over;
 }
 
+/* The key clock of the entry e for its window in the epoch digest (replicationMMKeyClockWindowClock()): 0 without a key
+ * clock and for a key clock with the mark of mvccTieBreakMadeOver(). */
+static uint64_t mvccKcWindow(const mvccKeyClockEntry *e) {
+    return e->has_clock && !mvccKcMadeOver(e) ? e->clock : 0;
+}
+
 /* mvccDigestOf() with the hash of the key and a shared tie-break (with its hash). */
 static uint64_t mvccKcTermOf(uint64_t key_hash, uint64_t clock, const char *shared_tie) {
     if (clock == 0 || (shared_tie && mvccTieOf(shared_tie)->made_over)) return 0;
@@ -9498,7 +9505,7 @@ static void mvccApplyFlush(int dbid, uint64_t ts, int delete_keys, const unsigne
                 if (!(slots[slot / 8] & (1 << (slot % 8)))) continue;
             }
             uint64_t h = mvccKcTerm(e);
-            mmEpochKeyClockChange(mvcc_key, sdslen(mvcc_key), h, 0);
+            mmEpochKeyClockChange(mvcc_key, sdslen(mvcc_key), h, 0, mvccKcWindow(e), 0);
             mvccDigestToggle(mvcc_key, h);
             mvccKcDelete(server.mvcc_key_clock, mvcc_key);
         }
@@ -9535,12 +9542,16 @@ static uint64_t mvccSetKeyClockAndTieBreak(int dbid, robj *keyobj, uint64_t ts, 
     if (e == NULL) return 0;
     char *tie = tie_break ? mvccTieShare(tie_break) : NULL;
     uint64_t old_h = mvccKcTerm(e);
-    uint64_t new_h = mvccKcTermOf(e->key_hash, ts ? ts : (e->has_clock ? e->clock : 0), tie);
-    if (old_h != new_h) mmEpochKeyClockChange(key, sdslen(key), old_h, new_h);
+    uint64_t new_clock = ts ? ts : (e->has_clock ? e->clock : 0);
+    uint64_t new_h = mvccKcTermOf(e->key_hash, new_clock, tie);
+    if (old_h != new_h) {
+        uint64_t new_window = (ts || e->has_clock) && !(tie && mvccTieOf(tie)->made_over) ? new_clock : 0;
+        mmEpochKeyClockChange(key, sdslen(key), old_h, new_h, mvccKcWindow(e), new_window);
+    }
     mvccDigestToggle(key, old_h);
     if (ts) mvccKcSetClock(d, e, ts);
     mvccKcTakeTie(d, e, tie);
-    uint64_t window = e->has_clock && !mvccKcMadeOver(e) ? e->clock : 0;
+    uint64_t window = mvccKcWindow(e);
     if (!e->has_clock && e->tie_break == NULL) mvccKcDelete(d, key);
     mvccDigestToggle(key, new_h);
     return window;
@@ -12597,7 +12608,7 @@ static unsigned long mvccGcScanStep(dict *d, unsigned long cursor, hashtableScan
             mvccKeyClockEntry *e = mvccKcFind(d, mvcc_key);
             uint64_t h = e ? mvccKcTerm(e) : 0;
             if (h && e->clock > mvcc_gc.removed) mvcc_gc.removed = e->clock;
-            mmEpochKeyClockChange(mvcc_key, sdslen(mvcc_key), h, 0);
+            mmEpochKeyClockChange(mvcc_key, sdslen(mvcc_key), h, 0, e ? mvccKcWindow(e) : 0, 0);
             mvccDigestToggle(mvcc_key, h);
         }
         if (d == server.mvcc_key_elems)
@@ -13843,7 +13854,7 @@ static void mvccRemoveKeyClock(sds mvcc_key) {
     if (e == NULL) return;
     if (e->has_clock) {
         uint64_t h = mvccKcTerm(e);
-        mmEpochKeyClockChange(mvcc_key, sdslen(mvcc_key), h, 0);
+        mmEpochKeyClockChange(mvcc_key, sdslen(mvcc_key), h, 0, mvccKcWindow(e), 0);
         mvccDigestToggle(mvcc_key, h);
     }
     mvccKcDelete(server.mvcc_key_clock, mvcc_key);

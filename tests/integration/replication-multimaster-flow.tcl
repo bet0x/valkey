@@ -1511,6 +1511,29 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         assert_equal [mmf_info $A mvcc_key_tie_break_entries] [mmf_info $B mvcc_key_tie_break_entries]
     }
 
+    test {MM write path: the epoch changes of a new key take one probe per tracked epoch and few lookups} {
+        wait_for_condition 100 50 {[mmf_count $A mm_epoch_tracked] > 0} else {
+            fail "A has no tracked epoch"
+        }
+        set tracked [mmf_count $A mm_epoch_tracked]
+        set probes [mmf_count $A mm_epoch_probes]
+        set lookups [mmf_count $A mm_key_state_lookups]
+        set cmd {mset}
+        for {set k 0} {$k < 10} {incr k} { lappend cmd r:probe:@:$k v@ }
+        assert_equal OK [mmf_read_all [mmf_writes -1 100 $cmd] 100]
+        set probes [expr {double([mmf_count $A mm_epoch_probes] - $probes) / 1000}]
+        set lookups [expr {double([mmf_count $A mm_key_state_lookups] - $lookups) / 1000}]
+        assert_equal $tracked [mmf_count $A mm_epoch_tracked]
+        assert {$probes >= $tracked && $probes <= $tracked + 3}
+        assert {$lookups > 0 && $lookups <= 6}
+        wait_for_condition 100 50 {[$B get r:probe:99:9] eq {v99} && [status $A mm_pending_frames] == 0} else {
+            fail "the peer did not get and ACK the writes"
+        }
+        assert_equal OK [$A debug mm-digest-check]
+        assert_equal OK [$B debug mm-digest-check]
+        assert_equal [mmf_info $A mm_digest] [mmf_info $B mm_digest]
+    }
+
     test {MM ref: no write is lost when the stream or the forward link of a peer drops under writes} {
         set w [mmf_writes -1 4000 {incr r:drop}]
         after 20
