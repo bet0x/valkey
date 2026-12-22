@@ -602,7 +602,8 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
 }
 
 # The merge load of a full sync: the frames of a replica link wait for the end of the load, as the frames of the peer
-# links do. A has the data of B, so the merge changes nothing and B keeps its replicas.
+# links do. A has the data of B, so the merge changes nothing and B keeps its replicas. B sends no data covers: with
+# them A leaves out all keys of B, and the merge load is too short for the probe.
 start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
 start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
     set A [srv -1 client]
@@ -624,6 +625,7 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         set ts [expr {[clock microseconds] * 1000}]
         $B config set key-load-delay 1000
         $B config set loading-process-events-interval-bytes 1024
+        $B debug mm-merge-cover-off 1
         $B replicaof add [srv -1 host] [srv -1 port]
         set j 0
         lassign [mm_load_commands_probe $B {
@@ -634,6 +636,7 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
             flush $s
             after 1
         }] first last
+        $B debug mm-merge-cover-off 0
         $B config set key-load-delay 0
         $B config set loading-process-events-interval-bytes 2097152
         assert {$first >= 0}
