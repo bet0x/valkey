@@ -494,6 +494,55 @@ tags {"multimaster external:skip cluster"} {
         }
     }
 
+    # Cluster A: R0 primary, R1 replica. Cluster B: R2 primary. R0 gets a password that R1 does not have while a frame of
+    # R1 waits for its ACK: the replica link of R1 stays up, R0 refuses the new writer link of R1, and R1 turns its writer
+    # mode off. R0 keeps the writer origin of R1 while R1 reports the frame, and the frame comes when R1 has the password
+    # (008 C15).
+    mm_start_two_clusters 1 1 1 0 {} {
+        test "MM writer replica: a primary keeps the writer origin of its replica while it refuses the writer link of the replica with frames" {
+            R 1 READONLY
+            foreach i {0 2} { R $i CONFIG SET repl-timeout 5 }
+            mm_wr_on {1}
+            set w [mm_wr_client 1]
+            assert_equal OK [$w SET refused:0 a]
+            mm_wr_wait_digest {0 1 2} "a write of the writer replica"
+            set origin [getInfoProperty [R 1 INFO multimaster] mm_origin_id]
+            wait_for_condition 200 50 { [lsearch [mm_wr_origin_ids 0] $origin] >= 0 } else {
+                fail "R0 has no progress of the writer origin: [R 0 INFO multimaster]"
+            }
+            R 0 CLIENT PAUSE 60000 WRITE
+            assert_equal OK [$w SET refused:1 late]
+            assert_morethan [getInfoProperty [R 1 INFO multimaster] mm_cluster_writer_queued] 0
+            R 2 CONFIG SET masterauth mmrefused
+            R 0 CONFIG SET requirepass mmrefused
+            R 0 CLIENT KILL TYPE normal SKIPME yes
+            R 0 CLIENT UNPAUSE
+            wait_for_condition 100 100 { [mm_wr_ready 1] == 0 } else { fail "R1 accepts writes without its writer link" }
+            assert_error {*MOVED*} {$w SET refused:2 b}
+            R 1 CONFIG SET multi-master-cluster-replica-writes no
+            after 9000
+            assert_equal up [s -1 master_link_status]
+            assert_morethan [getInfoProperty [R 1 INFO multimaster] mm_cluster_writer_queued] 0
+            assert_equal {} [R 0 GET refused:1]
+            assert_morethan_equal [lsearch [mm_wr_origin_ids 0] $origin] 0
+            assert_equal 0 [getInfoProperty [R 0 INFO multimaster] mm_cluster_writer_own_retired]
+            assert_equal 1 [getInfoProperty [R 1 INFO multimaster] mm_cluster_writer_refused]
+            verify_log_message -1 "*refused the writer link of this node*" 0
+            R 1 CONFIG SET masterauth mmrefused
+            wait_for_condition 200 50 {
+                [getInfoProperty [R 1 INFO multimaster] mm_cluster_writer_queued] == 0 &&
+                [getInfoProperty [R 1 INFO multimaster] mm_cluster_writer_refused] == 0
+            } else {
+                fail "the frame of R1 did not come to R0 after the password: [R 1 INFO multimaster]"
+            }
+            mm_wr_wait_digest {0 1 2} "the frame of the writer replica after the password"
+            assert_equal late [R 2 GET refused:1]
+            assert_equal 0 [getInfoProperty [R 0 INFO multimaster] mm_cluster_writer_own_retired]
+            $w close
+            R 0 CONFIG SET requirepass ""
+        }
+    }
+
     # Cluster A: R0 primary, R1 and R2 replicas. Cluster B: R3 primary.
     mm_start_two_clusters 1 2 1 0 {} {
         test "MM writer replica: the link to the primary is down" {

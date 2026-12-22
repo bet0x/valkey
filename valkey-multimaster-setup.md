@@ -1589,12 +1589,21 @@ How it works:
   replica to its peer nodes in its relay claims, and keeps it for `repl-timeout` seconds after the link goes. The GC by
   progress of each peer node then waits for each writer replica of the peer cluster.
 - When the writer mode of a replica goes off while its writer link is down, or the replica restarts without it, the
-  writer link does not come back. The primary removes the writer origin of its replica when the replica is connected
-  (it sends `REPLCONF ACK`) without a writer link for `repl-timeout` seconds, or runs with another origin ID, and no
-  write of the replica waits on the primary for a peer cluster (`mm_cluster_writer_own_retired`). A replica with
-  writes that wait connects its writer link again each second, also with the writer mode off. Limit: a writer link that
-  the primary refuses while the replica link stays up (for example a new password on the primary only) counts as no
-  writer link.
+  writer link does not come back. Each cluster replica with multi-master reports its writer state to its primary in
+  each `REPLCONF ACK` (`MM-WRITER <mode>:<frames>`: the writer mode, and the writes of writer clients that did not get
+  an ACK). The primary removes the writer origin of its replica when the replica is connected without a writer link
+  and its last report (after the writer link went) shows the writer mode off and no such writes, or the replica runs
+  with another origin ID, and no write of the replica waits on the primary for a peer cluster
+  (`mm_cluster_writer_own_retired`). A replica that sends no report (an older version) loses its writer origin after
+  `repl-timeout` seconds without a writer link. A replica with writes that wait connects its writer link again each
+  second, also with the writer mode off.
+- A primary can refuse the writer link while the replica link stays up: for example a new `requirepass` on the primary
+  only (the replica link has authenticated before), or an ACL rule. The replica then logs the refusal (the first time
+  and each 60 seconds), shows it in INFO (`mm_cluster_writer_refused`: the writer links that the node refused at the
+  last try; `mm_cluster_writer_refusals`: all refusals), does not accept writes of writer clients (`MOVED` to the
+  primary), keeps its waiting writes and tries again each second. The primary keeps the writer origin of the replica
+  while the replica reports the writer mode or waiting writes, so the GC by progress of the primary and of the peer
+  nodes waits for these writes. Give the replica the same password (`masterauth`) to fix it.
 - A restart of a writer replica does a full sync. A shutdown (`SHUTDOWN`, SIGTERM) waits up to `shutdown-timeout`
   seconds until the primary acknowledged each write of the replica. Writes that the primary did not acknowledge before a
   crash of the replica, after that timeout or with `SHUTDOWN NOW` are lost (the log shows their count).
@@ -1605,7 +1614,8 @@ INFO fields (section `multimaster`): `mm_cluster_writer`, `mm_cluster_writer_rea
 `mm_cluster_writer_queued`, `mm_cluster_writer_parked`, `mm_cluster_writer_moved`, `mm_cluster_writer_echo_wait`,
 `mm_cluster_writer_echo_dropped`, `mm_cluster_writer_carried`, `mm_cluster_writer_links` (on a primary: the accepted
 links of writer replicas),
-`mm_cluster_writer_links_accepted`, `mm_cluster_writer_own_retired`.
+`mm_cluster_writer_links_accepted`, `mm_cluster_writer_own_retired`, `mm_cluster_writer_refused`,
+`mm_cluster_writer_refusals`.
 
 ## 11) Topologies and combinations
 

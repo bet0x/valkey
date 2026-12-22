@@ -105,6 +105,9 @@ static int mmWriterFramesInFlight(void);
 static int mmWriterCarrying(void);
 static uint64_t mmWriterCarried(const char *origin, int *hold);
 static int mmWriterCarryActive(valkeyUpstreamRuntime *runtime);
+static int mmWriterStateValue(char *buf, size_t size);
+static void mmWriterStateReceive(client *c, sds value);
+static void mmWriterRefused(valkeyUpstreamRuntime *runtime, const char *reason);
 
 /* A standalone multi-master node with multi-master-peers (008 C13). With multi-master no the config has no effect. */
 static int mmStandalonePeers(void) {
@@ -2527,8 +2530,7 @@ static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
                         should_disconnect = 1;
                     }
                 } else if (strstr(line, "mm-writer")) {
-                    serverLog(LL_WARNING, "Node %s:%d refused the writer replica link of this node: %s",
-                              runtime->host ? runtime->host : "?", runtime->port, line);
+                    mmWriterRefused(runtime, line);
                     should_disconnect = 1;
                 } else if (strstr(line, "mm-relay-data")) {
                     if (!runtime->mm_relay_data_unsupported)
@@ -2647,8 +2649,11 @@ static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
                                   runtime->host ? runtime->host : "?", runtime->port);
                     runtime->mm_clock_unsupported = 1;
                 } else {
-                    serverLog(LL_WARNING, "Error reply on multi-master peer link %s:%d: %s",
-                              runtime->host ? runtime->host : "?", runtime->port, line);
+                    if (runtime->mm_writer && !runtime->mm_writer_accepted)
+                        mmWriterRefused(runtime, line);
+                    else
+                        serverLog(LL_WARNING, "Error reply on multi-master peer link %s:%d: %s",
+                                  runtime->host ? runtime->host : "?", runtime->port, line);
                     should_disconnect = 1;
                 }
                 sdsfree(line);
@@ -23904,10 +23909,12 @@ typedef struct mmWriterOrigin {
     int own;
     time_t record_time;
     time_t unlinked_since;
-    time_t idle_since; /* Own writer origin: start of the time that its node is a live replica of this node without a writer link of the origin, 0 if not. */
+    long long idle_since; /* Own writer origin: mstime() at the start of the time that its node is a live replica of this node without a writer link of the origin, 0 if not. */
+    int kept_logged;      /* Own writer origin: 1 after the log that it stays because its replica reports frames or the writer mode. */
 } mmWriterOrigin;
 
 #define MM_WRITER_ALIVE_SECS 3
+#define MM_WRITER_REFUSED_LOG_SECS 60
 
 static list *mm_writer_parked = NULL;
 static list *mm_writer_echo = NULL;
@@ -23918,6 +23925,7 @@ static unsigned long long mm_writer_moved = 0;
 static unsigned long long mm_writer_echo_dropped = 0;
 static unsigned long long mm_writer_links_accepted = 0;
 static unsigned long long mm_writer_own_retired = 0;
+static unsigned long long mm_writer_refusals = 0;
 static dict *mm_writer_origins = NULL;
 static int mm_writer_cluster_linked = 0;
 
@@ -24796,10 +24804,74 @@ static void mmWriterLinkUp(valkeyUpstreamRuntime *runtime) {
  * no +MMCARRY before it does not report the frames that it carries: its old values go. */
 static void mmWriterAccepted(valkeyUpstreamRuntime *runtime) {
     if (!runtime->mm_carry_known) runtime->mm_carry_min = runtime->mm_carry_hold = 0;
-    if (!runtime->mm_writer_accepted)
+    if (runtime->mm_writer_refused_since)
+        serverLog(LL_WARNING, "Writer replica: node %s:%d accepted the forward link of this node again, after %lld seconds of refusals.",
+                  runtime->host, runtime->port, (long long)(server.unixtime - runtime->mm_writer_refused_since));
+    else if (!runtime->mm_writer_accepted)
         serverLog(LL_NOTICE, "Writer replica: node %s:%d accepted the forward link of this node.", runtime->host, runtime->port);
+    runtime->mm_writer_refused_since = 0;
     runtime->mm_writer_accepted = 1;
     upstreamRuntimeFlushPendingReplayQueue(runtime);
+}
+
+/* An error reply on the writer link runtime before +MMWRITER: the node refused the link (for example -NOAUTH after a
+ * password on that node only, or an ACL error). The node does not get the frames of this node, and this node does not
+ * accept writes of writer clients (replicationMMClusterWriterReady()). The link connects again each second. Log the
+ * first refusal and then each MM_WRITER_REFUSED_LOG_SECS seconds. */
+static void mmWriterRefused(valkeyUpstreamRuntime *runtime, const char *reason) {
+    mm_writer_refusals++;
+    if (runtime->mm_writer_refused_since == 0) {
+        runtime->mm_writer_refused_since = server.unixtime;
+        runtime->mm_writer_refused_logged = 0;
+    }
+    if (runtime->mm_writer_refused_logged && server.unixtime - runtime->mm_writer_refused_logged < MM_WRITER_REFUSED_LOG_SECS) return;
+    runtime->mm_writer_refused_logged = server.unixtime;
+    serverLog(LL_WARNING, "Writer replica: node %s:%d refused the writer link of this node for %lld seconds (%s). This node does not accept writes of writer clients and keeps %llu frames until the node accepts the link. It tries again each second.",
+              runtime->host ? runtime->host : "?", runtime->port, (long long)(server.unixtime - runtime->mm_writer_refused_since),
+              reason, runtime->replay_pending_frames ? (unsigned long long)listLength(runtime->replay_pending_frames) : 0ULL);
+}
+
+/* The number of writer links of this node that the node of the link refused at the last try. */
+static long long mmWriterLinksRefused(void) {
+    long long n = 0;
+    list *lists[2];
+    int nl = mmWriterLinkLists(lists);
+    listIter li;
+    listNode *ln;
+    for (int l = 0; l < nl; l++) {
+        listRewind(lists[l], &li);
+        while ((ln = listNext(&li)) != NULL) {
+            valkeyUpstreamRuntime *runtime = listNodeValue(ln);
+            if (runtime->mm_writer && runtime->mm_writer_refused_since) n++;
+        }
+    }
+    return n;
+}
+
+/* The value of REPLCONF ACK MM-WRITER of a cluster replica to its primary: "<mode>:<pending>", mode 1 if this node is a
+ * writer replica, pending the frames of writer clients without an ACK (on a writer link or waiting for an owner). The
+ * primary keeps the writer origin of this node while the value shows frames or the writer mode
+ * (mmWriterOwnOriginGone()). Return the length, 0 if this node sends no value (no multi-master in cluster mode). */
+static int mmWriterStateValue(char *buf, size_t size) {
+    if (!server.cluster_enabled) return 0;
+    unsigned long long pending = (mm_writer_parked ? listLength(mm_writer_parked) : 0) + mmWriterQueued();
+    if (!(server.active_replica && server.multi_master_config) && pending == 0) return 0;
+    int len = snprintf(buf, size, "%d:%llu", replicationMMClusterWriter(), pending);
+    return len > 0 && (size_t)len < size ? len : 0;
+}
+
+/* REPLCONF ACK MM-WRITER <mode>:<pending> on the replica link c (mmWriterStateValue()). Extra fields after pending are
+ * for later versions. */
+static void mmWriterStateReceive(client *c, sds value) {
+    const char *colon = strchr(value, ':');
+    long long mode, pending;
+    if (colon == NULL || !string2ll(value, colon - value, &mode) || (mode != 0 && mode != 1)) return;
+    const char *end = strchr(colon + 1, ':');
+    size_t plen = end ? (size_t)(end - colon - 1) : strlen(colon + 1);
+    if (!string2ll(colon + 1, plen, &pending) || pending < 0) return;
+    c->repl_data->mm_writer_state_mode = (int)mode;
+    c->repl_data->mm_writer_state_pending = (unsigned long long)pending;
+    c->repl_data->mm_writer_state_ms = mstime();
 }
 
 /* The writer origins of this primary: origin -> its node and if it is a replica of this node (REPLCONF mm-writer). */
@@ -24929,10 +25001,9 @@ static long long mmWriterLinks(void) {
     return n;
 }
 
-/* The replica link of node (a cluster node ID) to this node, for its own writer origin: 0 if no replica link of the node
- * is online and sent REPLCONF ACK in the last MM_WRITER_ALIVE_SECS seconds, 1 if such a link has the origin ID origin,
- * 2 if it has another origin ID (a new process of the node with a new origin ID). */
-static int mmWriterReplicaState(const char *node, const char *origin) {
+/* The replica link of node (a cluster node ID) to this node, for its own writer origin: NULL if no replica link of the
+ * node is online and sent REPLCONF ACK in the last MM_WRITER_ALIVE_SECS seconds. */
+static client *mmWriterReplicaLink(const char *node) {
     listIter li;
     listNode *ln;
     listRewind(server.replicas, &li);
@@ -24942,22 +25013,45 @@ static int mmWriterReplicaState(const char *node, const char *origin) {
             sdslen(r->repl_data->replica_nodeid) != CLUSTER_NAMELEN || strncasecmp(r->repl_data->replica_nodeid, node, CLUSTER_NAMELEN) ||
             server.unixtime - r->repl_data->repl_ack_time > MM_WRITER_ALIVE_SECS)
             continue;
-        return r->repl_data->replica_uuid && strcasecmp(r->repl_data->replica_uuid, origin) ? 2 : 1;
+        return r;
     }
-    return 0;
+    return NULL;
 }
 
-/* Return 1 if the own writer origin w (its node is a replica of this node) can go: it has no writer link, no frame of it
- * waits on this node for a peer cluster (mmWriterCarried()), and its node runs with another origin ID, or it was a
- * live replica of this node without a writer link for repl-timeout seconds. A writer replica with queued frames
- * connects its writer link again each second, also with the writer mode off, so its frames come before such a time. */
+/* Return 1 if the own writer origin w (its node is a replica of this node) can go. It has no writer link, no frame of
+ * it waits on this node for a peer cluster (mmWriterCarried()), its node is a live replica of this node, and:
+ * - the node runs with another origin ID (a new process), or
+ * - the node reports its writer state on its replica link (REPLCONF ACK MM-WRITER), and its last report, which came
+ *   after the writer link went, shows the writer mode off and no frame without an ACK. A writer replica whose writer
+ *   link this node refuses (for example a password on this node only) keeps its frames and its writer origin, so the
+ *   claims of the origin hold the GC by progress of this node and of the peer nodes until the frames come, or
+ * - the node does not report its writer state (an older version) and it was a live replica of this node without a
+ *   writer link for repl-timeout seconds. */
 static int mmWriterOwnOriginGone(const char *origin, mmWriterOrigin *w, int linked) {
-    int state = linked ? 0 : mmWriterReplicaState(w->node, origin);
-    if (state == 0)
+    client *r = linked ? NULL : mmWriterReplicaLink(w->node);
+    if (r == NULL) {
         w->idle_since = 0;
-    else if (w->idle_since == 0)
-        w->idle_since = server.unixtime;
-    if (state != 2 && (state == 0 || server.unixtime - w->idle_since <= server.repl_timeout)) return 0;
+        w->kept_logged = 0;
+        return 0;
+    }
+    if (w->idle_since == 0) w->idle_since = mstime();
+    int other = r->repl_data->replica_uuid && strcasecmp(r->repl_data->replica_uuid, origin);
+    if (!other) {
+        if (r->repl_data->mm_writer_state_ms) {
+            if (r->repl_data->mm_writer_state_ms <= w->idle_since) return 0;
+            if (r->repl_data->mm_writer_state_mode || r->repl_data->mm_writer_state_pending) {
+                if (!w->kept_logged && mstime() - w->idle_since > (long long)server.repl_timeout * 1000) {
+                    serverLog(LL_WARNING, "Writer origin %s of replica %.40s stays: the replica has no writer link to this node for %lld seconds, its writer mode is %s and it has %llu frames without an ACK.",
+                              origin, w->node, (mstime() - w->idle_since) / 1000, r->repl_data->mm_writer_state_mode ? "on" : "off",
+                              r->repl_data->mm_writer_state_pending);
+                    w->kept_logged = 1;
+                }
+                return 0;
+            }
+        } else if (mstime() - w->idle_since <= (long long)server.repl_timeout * 1000) {
+            return 0;
+        }
+    }
     int hold = 0;
     return mmWriterCarried(origin, &hold) == 0 && !hold;
 }
@@ -25108,11 +25202,13 @@ sds replicationMMClusterWriterInfo(sds info) {
                         "mm_cluster_writer_carried:%d\r\n"
                         "mm_cluster_writer_links:%lld\r\n"
                         "mm_cluster_writer_links_accepted:%llu\r\n"
-                        "mm_cluster_writer_own_retired:%llu\r\n",
+                        "mm_cluster_writer_own_retired:%llu\r\n"
+                        "mm_cluster_writer_refused:%lld\r\n"
+                        "mm_cluster_writer_refusals:%llu\r\n",
                         replicationMMClusterWriter(), replicationMMClusterWriterReady(), mm_writer_frames, queued,
                         mm_writer_parked ? listLength(mm_writer_parked) : 0, mm_writer_moved,
                         mm_writer_echo ? listLength(mm_writer_echo) : 0, mm_writer_echo_dropped, mmWriterCarrying(), mmWriterLinks(),
-                        mm_writer_links_accepted, mm_writer_own_retired);
+                        mm_writer_links_accepted, mm_writer_own_retired, mmWriterLinksRefused(), mm_writer_refusals);
 }
 
 /* The link to a node of a peer cluster for a Pub/Sub message: for SPUBLISH (slot >= 0) the link to the owner of the slot,
@@ -29399,6 +29495,10 @@ void replconfCommand(client *c) {
             if (c->argc > j + 3 && !strcasecmp(objectGetVal(c->argv[j + 2]), "fack")) {
                 if ((getLongLongFromObject(c->argv[j + 3], &offset) != C_OK)) return;
                 if (offset > c->repl_data->repl_aof_off) c->repl_data->repl_aof_off = offset;
+            }
+            if (server.cluster_enabled && server.active_replica && server.multi_master) {
+                for (int k = j + 2; k + 1 < c->argc; k += 2)
+                    if (!strcasecmp(objectGetVal(c->argv[k]), "mm-writer")) mmWriterStateReceive(c, objectGetVal(c->argv[k + 1]));
             }
             c->repl_data->repl_ack_time = server.unixtime;
             /* If this was a diskless replication, we need to really put
@@ -37217,8 +37317,10 @@ void replicationSendAck(void) {
 
     if (c != NULL) {
         int send_fack = server.fsynced_reploff != -1;
+        char writer[64];
+        int writer_len = mmWriterStateValue(writer, sizeof(writer));
         c->flag.primary_force_reply = 1;
-        addReplyArrayLen(c, send_fack ? 5 : 3);
+        addReplyArrayLen(c, (send_fack ? 5 : 3) + (writer_len > 0 ? 2 : 0));
         addReplyBulkCString(c, "REPLCONF");
         addReplyBulkCString(c, "ACK");
         addReplyBulkLongLong(c, replicationMMAckOffset(c->repl_data->reploff));
@@ -37226,6 +37328,10 @@ void replicationSendAck(void) {
             addReplyBulkCString(c, "FACK");
             addReplyBulkLongLong(c, server.active_replica && server.multi_master ? replicationMMFackOffset(c)
                                                                                  : server.fsynced_reploff);
+        }
+        if (writer_len > 0) {
+            addReplyBulkCString(c, "MM-WRITER");
+            addReplyBulkCBuffer(c, writer, writer_len);
         }
         c->flag.primary_force_reply = 0;
 

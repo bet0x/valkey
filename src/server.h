@@ -1434,6 +1434,9 @@ typedef struct ClientReplicationData {
     sds mm_merge_cover;                      /* PSYNC MM-COVER: the cover of each origin of the replica, for a filtered RDB. */
     unsigned long long mm_moved_id;          /* REPLCONF mm-moved: the next frame with this replay id was moved from another node. */
     int mm_writer;                           /* REPLCONF mm-writer: 1 for a writer replica of this cluster, 2 for a writer replica of this node. */
+    long long mm_writer_state_ms;            /* REPLCONF ACK MM-WRITER on a replica link: mstime() of the last report, 0 if none. */
+    int mm_writer_state_mode;                /* REPLCONF ACK MM-WRITER: 1 if the writer mode of the replica is on. */
+    unsigned long long mm_writer_state_pending; /* REPLCONF ACK MM-WRITER: the writer frames of the replica without an ACK. */
     unsigned long long mm_boot;              /* REPLCONF mm-boot: the first replay id of the process of the origin of this link. */
     unsigned long long mm_from;              /* REPLCONF mm-from: the first replay id of the origin of this link from which the link carries all its frames. */
     int mm_boot_known;                       /* 1 if this node had the progress of the process of REPLCONF mm-boot before this link (an earlier link of it). */
@@ -2002,6 +2005,8 @@ typedef struct valkeyUpstreamRuntime {
     int mm_unlink_unlinked_peer;                 /* Cluster mode: the peer replied +MMUNLINKED none: its origin has no link to this node. */
     int mm_writer;                               /* A forward link of a writer replica to a node of its own cluster. */
     int mm_writer_accepted;                      /* The node answered +MMWRITER to REPLCONF mm-writer. */
+    time_t mm_writer_refused_since;              /* Writer link: start of the refusals of the link by the node (an error before +MMWRITER), 0 if not refused. */
+    time_t mm_writer_refused_logged;             /* Writer link: time of the last log of a refusal. */
     int mm_carry_known;                          /* Writer link: the node sends +MMCARRY (the frames of this node that it carries to the peer clusters). */
     int mm_carry_hold;                           /* Writer link: the node lost frames for a peer cluster and its repair is not complete. */
     uint64_t mm_carry_min;                       /* Writer link: the lowest clock of a frame of this node that the node did not deliver to each peer cluster, 0 if none. */
