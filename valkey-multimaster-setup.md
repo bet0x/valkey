@@ -505,7 +505,9 @@ Other fields (among others):
   each turn of the event loop for all links) or of its batch budget; the rest applies in the next turn; a link has
   no share of the slice when the links before it in the same turn used it (their rewinds can take longer than the
   slice), and a link that got no time goes first in the next turn. `mm_link_iteration_max_us`: the longest time of the
-  links in one turn of the event loop (with the pending keys that apply at the start of a turn)
+  links in one turn of the event loop (with the pending keys that apply at the start of a turn).
+  `mm_link_turn_max_us`: the longest time of the links in one event loop turn, from the wake-up to the sleep (the
+  file events and the links that go on before the sleep share one slice: a turn has about 20 ms of link input, not 40)
 - `mm_ops_pending_keys`: keys with late string frames of an input batch that wait for the next turns of the event loop.
   The keys of a batch apply one at a time in the 20 ms slices; one key always applies whole, so a turn can take the
   time of one rewind of a key at `multi-master-ops-key-max-entries` (100 to 250 ms at 100000 entries). No newer input

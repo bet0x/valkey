@@ -4805,6 +4805,55 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
     }
 }
 
+# The links of one event loop turn (mm_link_turn_max_us): the links that go on with their input before the sleep of a
+# turn have only the rest of the slice that the file events of the turn used. Before, they had a new slice, so the links
+# had two slices in one turn. Each frame sleeps 5 ms (multi-master-apply-delay).
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no}} {
+    r select 9
+
+    test {MM ops: the peer links of one event loop turn share one time slice, also the links that go on before the sleep} {
+        set links {}
+        for {set k 0} {$k < 2} {incr k} {
+            set c [valkey_deferring_client]
+            $c select 9
+            $c read
+            $c replconf capa rreplay-peer
+            $c read
+            lappend links $c
+        }
+        assert_lessthan [s mm_link_turn_max_us] 10000
+        set slices [s mm_link_slices]
+        r config set multi-master-apply-delay 5000
+        set sleeper [valkey_deferring_client]
+        $sleeper debug sleep 0.5
+        $sleeper flush
+        after 100
+        set t [expr {[clock microseconds] + 5000000}]
+        set rids {}
+        for {set k 0} {$k < 2} {incr k} {
+            set c [lindex $links $k]
+            set ids {}
+            for {set i 0} {$i < 20} {incr i} {
+                set fr [mmo_frame o:turn:$k:$i "[expr {$t + 100 * $i + $k}] SET KEY v$i"]
+                lappend ids [incr ::mmo_rid]
+                $c rreplay [lindex $fr 0] 9 $::mmo_rid [lindex $fr 1] {*}[lrange $fr 2 end]
+            }
+            $c flush
+            lappend rids $ids
+        }
+        assert_equal OK [$sleeper read]
+        $sleeper close
+        for {set k 0} {$k < 2} {incr k} {
+            mm_peer_acks [lindex $links $k] [lindex $rids $k]
+            [lindex $links $k] close
+        }
+        r config set multi-master-apply-delay 0
+        assert_morethan [s mm_link_slices] [expr {$slices + 2}]
+        assert_equal 40 [llength [r keys o:turn:*]]
+        if {!$::valgrind} { assert_lessthan [s mm_link_turn_max_us] 35000 }
+    }
+}
+
 # The value of a key o:sl* (SET of 32 bytes "a" at t, APPEND "x" at t + 10 * i for i in 1..n) with the late SETRANGE
 # writes in late ({offset-from-t off value}, in clock order).
 proc mmo_sl_want {n late} {
