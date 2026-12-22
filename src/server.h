@@ -1984,7 +1984,7 @@ typedef struct valkeyUpstreamRuntime {
     int merge_push;                              /* 1 while the repair request is a merge push: a merge of this node brought writes that this upstream can lack. */
     int mm_session_unsupported;                  /* 1 if this upstream replied with an error to REPLCONF mm-first-contact. Reset on each new link. */
     long long repair_sent_ms;                    /* Cluster mode: time of the last REPLCONF mm-repair to the peer. Standalone: time of the first REPLCONF mm-first-contact of the request. */
-    sds merged_token;                            /* Cluster mode: token of a merge from the peer that completed, to confirm with REPLCONF mm-merged. */
+    sds merged_token;                            /* Cluster mode: token of a merge from the peer that completed, to confirm with REPLCONF mm-merged on each new link until +MMMERGEDACK. */
     list *replay_pending_frames;                 /* Pending outbound replay frames awaiting ACK on peer-forward links. */
     struct mmPeerCluster *mm_cluster;            /* Cluster mode: the peer cluster of this node. NULL if not known yet. */
     time_t mm_unlink_sent;                       /* Cluster mode: time of REPLCONF mm-unlink before the removal of the link, 0 if not sent. */
@@ -3049,6 +3049,8 @@ struct valkeyServer {
     long long debug_mm_wallclock_reply_delay;
     /* Multi-master debug config: this many asks for a repair sync (+MMREPAIR replies) are lost, as on a link that closes. */
     int debug_mm_repair_reply_drop;
+    /* Multi-master debug config: this many merge confirmations (REPLCONF mm-merged) are lost, and their link closes. */
+    int debug_mm_merged_lose;
     int debug_mm_merge_cover_off; /* Multi-master debug config: send no MM-COVER with PSYNC (an RDB with all keys). */
     int debug_mm_merge_per_key;   /* Multi-master debug config: a merge into a node with few keys merges each key (no bulk load). */
     /* Multi-master debug config: this many frames of the stream of the primary are dropped without a process. */

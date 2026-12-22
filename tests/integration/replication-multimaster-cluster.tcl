@@ -1052,6 +1052,29 @@ mm_start_two_clusters 3 0 2 0 {tags {"repl external:skip cluster"}} {
         R 1 CONFIG SET appendonly no
     }
 
+    test "MM cluster: a merge confirmation that a link lost goes again on the next link, and the restart repair ends" {
+        R 1 CONFIG REWRITE
+        wait_for_condition 200 100 {
+            [mm_cluster_peers_ready 0 5] && [mm_cluster_merges_done 0 5] && [s -1 mm_restart_repair] == 0 &&
+            [s -4 mm_restart_repair] == 0
+        } else {
+            fail "the clusters are not stable before the test: [R 4 INFO replication multimaster]"
+        }
+        set lines1 [count_log_lines -1]
+        set lines4 [count_log_lines -4]
+        assert_equal OK [R 4 DEBUG MM-MERGED-LOSE 2]
+        exec kill -9 [srv -1 pid]
+        restart_server -1 true false
+        wait_for_log_messages -1 {"*Multi-master repair: each peer node merges from this node*"} $lines1 100 50
+        wait_for_log_messages -4 [list "*DEBUG MM-MERGED-LOSE: the merge confirmation * to 127.0.0.1:[srv -1 port] is lost*"] $lines4 200 50
+        wait_for_condition 200 50 {
+            [s -1 mm_restart_repair] == 0
+        } else {
+            fail "the restart repair did not end after the lost confirmation: [R 1 INFO replication multimaster]"
+        }
+        assert_equal OK [R 4 DEBUG MM-MERGED-LOSE 0]
+    }
+
     test "MM cluster: a seed in the same cluster is refused" {
         set peers [lindex [R 0 CONFIG GET multi-master-peers] 1]
         R 0 CONFIG SET multi-master-peers "127.0.0.1:[srv -1 port]"

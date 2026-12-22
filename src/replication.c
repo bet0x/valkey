@@ -128,6 +128,7 @@ int replicationMMHasUpstreams(void) {
 static void mmClusterMergeSessionStarted(sds origin, const char *token);
 static void mmClusterMergeConfirmed(sds origin, const char *token);
 static void mmClusterSendMerged(valkeyUpstreamRuntime *runtime);
+static void mmClusterMergedAck(valkeyUpstreamRuntime *runtime, const char *token, size_t len);
 static void mmClusterStartupRepair(void);
 static void mmClusterNoteStarted(void);
 static uint64_t mmClusterHeartbeatClock(void);
@@ -2254,6 +2255,8 @@ static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
                     mmMeshReply(runtime, runtime->replybuf + 8, line_len - 8);
                 } else if (line_len > 8 && !strncmp(runtime->replybuf, "+MMHOLD ", 8)) {
                     mmFlowReplyHold(runtime, runtime->replybuf + 8, line_len - 8);
+                } else if (line_len > 13 && !strncmp(runtime->replybuf, "+MMMERGEDACK ", 13)) {
+                    mmClusterMergedAck(runtime, runtime->replybuf + 13, line_len - 13);
                 } else if (line_len > 10 && !strncmp(runtime->replybuf, "+MMMERGED ", 10)) {
                     sds token = sdsnewlen(runtime->replybuf + 10, line_len - 10);
                     mmUpstreamFirstContactMerged(runtime, token);
@@ -26236,12 +26239,28 @@ static void mmClusterMergeConfirmed(sds origin, const char *token) {
 }
 
 /* Confirm a completed merge to the peer that sent the RDB (REPLCONF mm-merged). The confirmation waits for the next link
- * if the link is down. */
+ * if the link is down. The token stays until the peer acknowledges it (+MMMERGEDACK <token>, mmClusterMergedAck()) and
+ * goes again on each new link: a link can close after the write and lose it (a half-open link to a process that stopped
+ * during a partition), and the peer asks again only on its own new links, so its restart repair would never end. A peer
+ * of an older version replies +OK: the token then goes again on each new link, and the peer ignores a known token. */
 static void mmClusterSendMerged(valkeyUpstreamRuntime *runtime) {
     if (runtime->merged_token == NULL || runtime->link_client == NULL) return;
-    const char *argv[] = {"REPLCONF", "mm-merged", runtime->merged_token};
-    size_t argv_lens[] = {8, 9, sdslen(runtime->merged_token)};
-    queueUpstreamForwardCommand(runtime->link_client, 3, argv, argv_lens);
+    if (server.debug_mm_merged_lose > 0) {
+        server.debug_mm_merged_lose--;
+        serverLog(LL_NOTICE, "DEBUG MM-MERGED-LOSE: the merge confirmation %s to %s:%d is lost, and the link closes.",
+                  runtime->merged_token, runtime->host ? runtime->host : "?", runtime->port);
+        freeClientAsync(runtime->link_client);
+    } else {
+        const char *argv[] = {"REPLCONF", "mm-merged", runtime->merged_token};
+        size_t argv_lens[] = {8, 9, sdslen(runtime->merged_token)};
+        queueUpstreamForwardCommand(runtime->link_client, 3, argv, argv_lens);
+    }
+}
+
+/* +MMMERGEDACK <token> on the link of runtime: the peer got the merge confirmation with this token. */
+static void mmClusterMergedAck(valkeyUpstreamRuntime *runtime, const char *token, size_t len) {
+    if (runtime->merged_token == NULL || sdslen(runtime->merged_token) != len || memcmp(runtime->merged_token, token, len))
+        return;
     sdsfree(runtime->merged_token);
     runtime->merged_token = NULL;
 }
@@ -28543,7 +28562,11 @@ void replconfCommand(client *c) {
                 return;
             }
             mmClusterMergeConfirmed(c->repl_data->replica_uuid, objectGetVal(c->argv[j + 1]));
-            addReply(c, shared.ok);
+            sds token = objectGetVal(c->argv[j + 1]);
+            if (strpbrk(token, "\r\n") != NULL)
+                addReply(c, shared.ok);
+            else
+                addReplyStatusFormat(c, "MMMERGEDACK %s", token);
             return;
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "mm-epoch")) {
             if (!server.active_replica || !server.multi_master || !clientIsRReplayPeerLink(c) ||
