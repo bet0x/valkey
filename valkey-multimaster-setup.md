@@ -1520,7 +1520,9 @@ How it works:
   lose frames (`mm_cluster_writer_ready:1`). Else it answers as a plain replica (`MOVED`, `-READONLY`): a client then
   writes on the primary.
 - A slot migration: a write of a frame whose slot moved gets `-MMMOVED` from the old owner, and the replica sends it
-  to the new owner (`mm_cluster_writer_moved`).
+  to the new owner (`mm_cluster_writer_moved`). The primary then puts its own copy of the keys of the frame (or a
+  delete) into its replication stream, so the replica does not keep keys of a slot that its shard does not own. A
+  replica sends each write to its current primary first, also after a failover.
 - A failover: the promoted replica keeps its origin ID; its writes that wait for an acknowledgement go into its own
   stream and to the peer clusters. The other writer replicas send their waiting writes to the new primary. Set the
   config on the old primary (now a replica) if it must accept writes.

@@ -1887,6 +1887,7 @@ typedef struct rreplayPendingFrame {
     long long sent_us; /* Monotonic time (us) of the last send of the frame. */
     int applied;       /* 1 if the peer applied the frame (+MMAPPLIED) and its ACK waits for the AOF of the peer. */
     int via_ref;       /* 1 if the frame was sent on the current connection as a reference frame through a via node. */
+    int primary_moved; /* Writer replica: 1 if its primary answered -MMMOVED (it reset the keys of the frame on its replicas). */
 } rreplayPendingFrame;
 
 /* Runtime state holder for configured upstreams. */

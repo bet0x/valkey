@@ -191,6 +191,8 @@ tags {"multimaster external:skip cluster"} {
             set moved [getInfoProperty [R 2 INFO multimaster] mm_cluster_writer_moved]
             R 0 CLIENT PAUSE 60000 WRITE
             assert_equal OK [$w SET $k late]
+            assert_equal 3 [$w INCRBY "{$k}n" 3]
+            assert_equal 1 [$w HSET "{$k}h" f v]
             assert_morethan [getInfoProperty [R 2 INFO multimaster] mm_cluster_writer_queued] 0
             R 0 CLUSTER MIGRATESLOTS SLOTSRANGE $slot $slot NODE [R 1 CLUSTER MYID]
             wait_for_condition 200 50 {
@@ -207,6 +209,52 @@ tags {"multimaster external:skip cluster"} {
             assert_morethan [getInfoProperty [R 2 INFO multimaster] mm_cluster_writer_moved] $moved
             assert_error {*MOVED*} {$w SET $k again}
             wait_for_condition 100 50 { [mm_wr_same_digest {1 3}] } else { fail "the shard of the new owner does not converge" }
+            assert_equal 3 [R 3 GET "{$k}n"]
+            wait_for_condition 100 50 {
+                [mm_wr_same_digest {0 2}] && [R 2 DBSIZE] == [R 0 DBSIZE]
+            } else {
+                fail "the writer replica keeps the keys of the moved frames: [R 2 DBSIZE] keys, [R 0 DBSIZE] on its primary"
+            }
+            $w close
+        }
+    }
+
+    # Cluster A: R0 and R1 primaries, R2 and R4 replicas of R0, R3 replica of R1. Cluster B: R5 primary.
+    mm_start_two_clusters 2 3 1 0 {} {
+        test "MM writer replica: a frame of a migrated slot goes through the new primary after a failover" {
+            foreach i {2 3 4} { R $i READONLY }
+            mm_wr_on {2}
+            set w [mm_wr_client 2]
+            set slot 300
+            set k [mm_key_in_slot "fom" $slot]
+            R 0 CLIENT PAUSE 60000 WRITE
+            assert_equal OK [$w SET $k late]
+            assert_equal 2 [$w INCRBY "{$k}n" 2]
+            assert_morethan [getInfoProperty [R 2 INFO multimaster] mm_cluster_writer_queued] 0
+            R 0 CLUSTER MIGRATESLOTS SLOTSRANGE $slot $slot NODE [R 1 CLUSTER MYID]
+            wait_for_condition 200 50 {
+                [mm_wr_slot_owner 2 $slot] eq [srv -1 port] && [mm_wr_slot_owner 4 $slot] eq [srv -1 port]
+            } else {
+                fail "the slot did not move: [R 0 CLUSTER GETSLOTMIGRATIONS]"
+            }
+            R 4 CLUSTER FAILOVER TAKEOVER
+            wait_for_condition 200 50 {
+                [lindex [R 4 ROLE] 0] eq "master" && [lindex [R 2 ROLE] 2] == [srv -4 port] && [s -2 master_link_status] eq "up"
+            } else {
+                fail "R4 did not become the primary of R2: [R 2 ROLE]"
+            }
+            R 0 CLIENT UNPAUSE
+            wait_for_condition 200 50 {
+                [R 1 GET $k] eq "late" && [R 3 GET $k] eq "late" && [R 5 GET $k] eq "late" && [R 5 GET "{$k}n"] eq "2"
+            } else {
+                fail "the frames did not reach the owner of their slot: [R 2 INFO multimaster]"
+            }
+            wait_for_condition 100 50 { [mm_wr_same_digest {1 3}] } else { fail "the shard of the new owner does not converge" }
+            wait_for_condition 200 50 {
+                [mm_wr_same_digest {4 2 0}] && [R 2 DBSIZE] == [R 4 DBSIZE]
+            } else {
+                fail "the writer replica keeps the keys of the moved frames: [R 2 DBSIZE] keys, [R 4 DBSIZE] on its primary"
+            }
             $w close
         }
     }

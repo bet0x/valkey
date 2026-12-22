@@ -92,6 +92,7 @@ static void mmWriterPromoted(void);
 static void mmWriterCron(void);
 static void mmWriterOriginsCron(void);
 static int mmWriterReceive(client *c, sds id);
+static void mmWriterResetFrameKeys(robj **argv, int argc);
 static int mmWriterLinkOfOrigin(client *c, sds origin);
 static void mmWriterRelayFrame(client *c, unsigned long long replay_id, int moved);
 static int mmWriterOriginIs(const char *origin);
@@ -23167,13 +23168,16 @@ static void mmWriterParkedFree(void *ptr) {
     zfree(p);
 }
 
-/* Send a frame of this writer replica to the owner of its slot in the cluster state, normally its primary. The frame
- * waits (mm_writer_parked) while the owner is not known, is this node, or is the node refused_by that answered -MMMOVED.
- * The call owns entry. */
+/* Send a frame of this writer replica to the owner of its slot in the cluster state, normally its primary. A frame goes
+ * to the primary first until the primary answers -MMMOVED (primary_moved): the primary then resets the keys of the frame
+ * on its replicas, so this node does not keep a key that no node of its shard has. The frame waits (mm_writer_parked)
+ * while the target is not known, is this node, or is the node refused_by that answered -MMMOVED. The call owns entry. */
 static void mmWriterRoute(rreplayPendingFrame *entry, const char *refused_by) {
     int slot = mmWriterFrameSlot(entry->frame);
     clusterNode *me = getMyClusterNode();
-    clusterNode *owner = slot != MM_SLOT_NONE ? getNodeBySlot(slot) : (me ? clusterNodeGetPrimary(me) : NULL);
+    clusterNode *primary = me ? clusterNodeGetPrimary(me) : NULL;
+    clusterNode *owner = slot != MM_SLOT_NONE ? getNodeBySlot(slot) : primary;
+    if (primary && !clusterNodeIsMyself(primary) && !entry->primary_moved) owner = primary;
     valkeyUpstreamRuntime *runtime = NULL;
     if (owner && !clusterNodeIsMyself(owner) && (refused_by == NULL || strncasecmp(clusterNodeGetName(owner), refused_by, CLUSTER_NAMELEN)))
         runtime = mmWriterRuntimeOf(owner);
@@ -23224,6 +23228,7 @@ static int mmWriterFrameMoved(valkeyUpstreamRuntime *runtime, const char *line, 
     mm_writer_moved++;
     server.mm_cluster_moved_frames++;
     entry->moved = 1;
+    if (upstreamRuntimeIsCurrentPrimary(runtime)) entry->primary_moved = 1;
     mmWriterRoute(entry, runtime->mm_node_id);
     return C_OK;
 }
@@ -23318,8 +23323,9 @@ static list *mmWriterTakeFrames(void) {
     return all;
 }
 
-/* The primary of this writer replica changed: the frames that wait for an ACK or for their echo go to the new owner of
- * their slots as moved frames. LWW and the op log make a second apply of a frame a no-op. */
+/* The primary of this writer replica changed: the frames that wait for an ACK, an owner or their echo go to the new
+ * primary as moved frames, and from there to the owner of their slots (mmWriterRoute()). LWW and the op log make a
+ * second apply of a frame a no-op. */
 static void mmWriterPrimaryChanged(void) {
     list *all = mmWriterTakeFrames();
     if (listLength(all)) serverLog(LL_NOTICE, "Writer replica: the primary changed. %lu frames of this node go to the new owner of their slots.", listLength(all));
@@ -23328,6 +23334,7 @@ static void mmWriterPrimaryChanged(void) {
         rreplayPendingFrame *entry = listNodeValue(ln);
         listDelNode(all, ln);
         entry->moved = 1;
+        entry->primary_moved = 0;
         mmWriterRoute(entry, NULL);
     }
     listRelease(all);
@@ -23599,6 +23606,56 @@ static int mmWriterReceive(client *c, sds id) {
     mmRelayDecisionsReset();
     mm_writer_links_accepted++;
     return C_OK;
+}
+
+/* Put the value of the key on this node (RESTORE, or DEL if the key does not exist) and its MVCC state (KEY, LIST and
+ * OPS items) into the replication stream only: not into the AOF, not to the peers. The replicas then have the key of
+ * this node. */
+static void mmWriterResetKey(int dbid, robj *key) {
+    int argc;
+    robj **argv = replicationMMFullKeyArgv(dbid, key, &argc);
+    replicationFeedReplicasMMLocal(dbid, argv, argc);
+    freeOwnedArgvVector(argv, argc);
+    sds mk = mvccComposeKey(dbid, key);
+    mvccKeyClockEntry *e = mvccKcClock(server.mvcc_key_clock, mk);
+    mvccStateRecord r = {0};
+    mvccStateRecordAddKey(&r, mk, e ? e->clock : 0);
+    mvccStateRecordAddList(&r, mk, sdslen(mk));
+    mvccStateRecordAddOps(&r, mk, sdslen(mk));
+    replicationFeedReplicasMMLocal(-1, r.argv, r.argc);
+    mvccStateRecordReset(&r);
+    zfree(r.argv);
+    sdsfree(mk);
+}
+
+/* A frame of a writer replica gets -MMMOVED (008 C15): the replica applied it, but this node does not own its slot and
+ * does not apply it. Reset each key of the frame on the replicas of this node to the key of this node, so a writer
+ * replica of this node does not keep a key that no node of its shard has. Also for a writer link that this node does
+ * not know as its replica yet (a failover): for the other replicas the reset changes nothing. The reset is in the order
+ * of the stream: a later import of the slot comes after it. */
+static void mmWriterResetFrameKeys(robj **argv, int argc) {
+    if (server.repl_backlog == NULL && listLength(server.replicas) == 0) return;
+    mmFrameOp *ops;
+    int n = mmFrameOps(argv, argc, &ops);
+    long long frame_db = -1;
+    if (getLongLongFromObject(argv[2], &frame_db) != C_OK) frame_db = -1;
+    for (int i = 0; i < n; i++) {
+        long long dbid = frame_db;
+        if (ops[i].head >= 0 && getLongLongFromObject(argv[ops[i].head], &dbid) != C_OK) continue;
+        if (ops[i].slot == MM_SLOT_NONE || dbid < 0 || dbid >= server.dbnum) continue;
+        robj **cargv = argv + ops[i].pos;
+        struct serverCommand *cmd = lookupCommand(cargv, ops[i].argc);
+        if (cmd == NULL) continue;
+        getKeysResult result;
+        initGetKeysResult(&result);
+        int numkeys = getKeysFromCommandWithSpecs(cmd, cargv, ops[i].argc, GET_KEYSPEC_DEFAULT, &result);
+        for (int k = 0; k < numkeys; k++) {
+            int pos = result.keys[k].pos;
+            if (pos > 0 && pos < ops[i].argc) mmWriterResetKey((int)dbid, cargv[pos]);
+        }
+        getKeysFreeResult(&result);
+    }
+    zfree(ops);
 }
 
 /* Return 1 if a writer link of origin is connected to this node. */
@@ -29766,6 +29823,7 @@ void rreplayCommand(client *c) {
         int foreign = mmClusterForeignSlot(c->argv, c->argc);
         if (foreign >= 0) {
             server.mm_cluster_moved_rejected++;
+            if (c->repl_data->mm_writer) mmWriterResetFrameKeys(c->argv, c->argc);
             rreplayPeerReply(c, replay_id_ll, foreign, 0);
             return;
         }
