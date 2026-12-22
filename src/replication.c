@@ -9129,7 +9129,7 @@ uint64_t replicationMVCCGetKeyClock(int dbid, robj *key) {
 
 /* Set the clock of a key (not if ts is 0) and its tie-break (NULL removes it), and update the digest. The key string
  * is made one time (mvccLookupKey()), each table gets one lookup, and the digest changes by the hash of the old and of
- * the new entry. */
+ * the new entry. The hash of the new entry is computed one time (the entry has the clock and the tie-break of new_h). */
 static void mvccSetKeyClockAndTieBreak(int dbid, robj *keyobj, uint64_t ts, const char *tie_break) {
     if (keyobj == NULL || dbid < 0) return;
     dict *clocks = server.mvcc_key_clock;
@@ -9145,8 +9145,9 @@ static void mvccSetKeyClockAndTieBreak(int dbid, robj *keyobj, uint64_t ts, cons
     const char *old_tie = tie_de ? dictGetVal(tie_de) : NULL;
     uint64_t key_hash = (clocks && (old_clock || ts)) ? mvccDigestKeyHash(key) : 0;
     uint64_t old_h = mvccDigestOf(key_hash, old_clock, old_tie);
+    uint64_t new_clock = ts ? ts : old_clock, new_h = 0;
     if (clocks) {
-        uint64_t new_h = mvccDigestOf(key_hash, ts ? ts : old_clock, ties ? tie_break : old_tie);
+        new_h = mvccDigestOf(key_hash, new_clock, ties ? tie_break : old_tie);
         if (old_h != new_h) mmEpochKeyClockChange(key, sdslen(key), old_h, new_h);
         mvccDigestToggle(key, old_h);
     }
@@ -9172,7 +9173,8 @@ static void mvccSetKeyClockAndTieBreak(int dbid, robj *keyobj, uint64_t ts, cons
         }
     }
 
-    if (clocks) mvccDigestToggle(key, mvccDigestOf(key_hash, clockp ? *clockp : 0, ties ? tie_break : NULL));
+    uint64_t clock = clockp ? *clockp : 0;
+    if (clocks) mvccDigestToggle(key, clock == new_clock ? new_h : mvccDigestOf(key_hash, clock, ties ? tie_break : NULL));
 }
 
 void replicationMVCCSetKeyClock(int dbid, robj *key, uint64_t ts) {
