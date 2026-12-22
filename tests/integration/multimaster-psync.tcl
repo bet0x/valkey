@@ -544,6 +544,23 @@ proc mm_kept_mesh {A B C h ap bp cp} {
     assert_equal [list $bp $ap $bp] [list [status $A master_port] [status $B master_port] [status $C master_port]]
     assert_morethan [mm_rs_info $B mm_merge_replid_changes] 0
     assert_equal 1 [mm_rs_info $B mm_kept_replicas]
+    wait_for_condition 200 50 {
+        [mm_kept_merges_done [list $A $B $C]]
+    } else {
+        fail "the merges of the mesh setup did not complete"
+    }
+}
+
+# 1 if no node of nodes has a merge to do or to ask: no queued merge session (mm_repair_queue) and no request on an
+# upstream link that waits (repair_pending). The full sync with merge of C from B asks A to merge from C (merge push);
+# a session that is not done when A stops is asked again by C after the restart of A, and C then serves a full sync.
+proc mm_kept_merges_done {nodes} {
+    foreach n $nodes {
+        set info [$n info multimaster]
+        if {![regexp {mm_repair_queue:0\r} $info]} {return 0}
+        if {[regexp {(?n)^master_[0-9]+:.*repair_pending=1} $info]} {return 0}
+    }
+    return 1
 }
 
 # Writes on all nodes of the kept mesh, then wait until each replica has all of the stream of its primary.
