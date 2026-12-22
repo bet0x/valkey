@@ -4090,6 +4090,7 @@ void replicationMMClusterApplyRdb(const rdbSaveInfo *rsi);
 void replicationMMAofFeed(void);
 int replicationMMRewriteAof(rio *aof);
 void replicationMMAofBaseLoaded(const rdbSaveInfo *rsi);
+void replicationMMFrameClockFloor(void);
 void replicationMMAofLoadStart(void);
 void replicationMMAofCommandLoaded(client *c);
 void replicationMMAofShutdownMark(void);

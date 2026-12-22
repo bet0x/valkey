@@ -1166,3 +1166,23 @@ start_server {overrides {save {} appendonly yes appendfsync always active-replic
     }
 }
 }
+
+# DEBUG LOADAOF of an AOF of a version before the frame clock: the base is the RDB of the RDB test (20 own writes of
+# another origin, no AUX mm-frame-clock), the incremental file has a clock and no MVCCSTATE FRAME item. The load must
+# give the frame clock of a start-up load: the clock of the loaded data.
+start_server {tags {"repl external:skip"} overrides {save {} appendonly yes active-replica yes multi-master yes replica-read-only no}} {
+    test {MM AOF: DEBUG LOADAOF of an AOF without the frame clock (an older version) gives a frame clock at the clock of its data} {
+        waitForBgrewriteaof r
+        assert_equal 0 [status r mm_frame_clock]
+        set aof_dir [file join [lindex [r config get dir] 1] [lindex [r config get appenddirname] 1]]
+        set manifest [file join $aof_dir "[lindex [r config get appendfilename] 1].manifest"]
+        file copy -force tests/assets/mm-no-frame-clock.rdb [file join $aof_dir [get_cur_base_aof_name $manifest]]
+        set fd [open [file join $aof_dir [get_last_incr_aof_name $manifest]] w]
+        puts -nonewline $fd [formatCommand mvccstate CLOCK 1797903936731200]
+        close $fd
+        r debug loadaof
+        r select 0
+        assert_equal 20 [r dbsize]
+        assert_morethan_equal [status r mm_frame_clock] 1797903936731200
+    }
+}

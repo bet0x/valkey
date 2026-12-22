@@ -146,8 +146,8 @@ static char mm_retired_origin[CONFIG_RUN_ID_SIZE + 1];
 static uint64_t mm_retired_clock = 0;
 static char mm_rdb_origin[CONFIG_RUN_ID_SIZE + 1];
 static int mm_cover_unsynced = 0;
-static int mm_frame_clock_needed = 0;   /* The start-up load has multi-master data of this node (mmFrameClockStartup()). */
-static int mm_frame_clock_known = 0;    /* The start-up load has the frame clock: AUX mm-frame-clock or MVCCSTATE FRAME. */
+static int mm_frame_clock_needed = 0;   /* The load has multi-master data of a node (replicationMMFrameClockFloor()). */
+static int mm_frame_clock_known = 0;    /* The load has the frame clock: AUX mm-frame-clock or MVCCSTATE FRAME. */
 static uint64_t mm_aof_frame_clock = 0; /* The frame clock of the last MVCCSTATE FRAME item in the AOF. */
 
 #define MM_DCOVER_EPOCH_LEN (CONFIG_RUN_ID_SIZE + 24)
@@ -3457,10 +3457,21 @@ static void mmFrameClockRaise(uint64_t clock) {
     if (clock > server.mm_frame_clock) server.mm_frame_clock = clock;
 }
 
-/* At startup, after the load: if the loaded data of this node does not have its frame clock (an RDB, an AOF base or an
- * AOF of a version before the field), the own writes in the data can have each clock up to the clock of the data. The
- * frame clock goes to it, and so does the data-from clock of each link (each own frame up to it is lost for the links). */
-static void mmFrameClockStartup(void) {
+/* The load of rsi (an RDB, the base of an AOF) gives data with own writes up to the frame clock of rsi: raise the frame
+ * clock to it, and record if the load has multi-master data and its frame clock (replicationMMFrameClockFloor()). */
+static void mmFrameClockLoadRdb(const rdbSaveInfo *rsi) {
+    mmFrameClockRaise(mmRdbFrameClock(rsi));
+    if (rsi->mm_origin_id[0] != '\0') {
+        mm_frame_clock_needed = 1;
+        if (rsi->mm_frame_clock_set) mm_frame_clock_known = 1;
+    }
+}
+
+/* After a load of the data (at startup, DEBUG LOADAOF): if the loaded data does not have its frame clock (an RDB, an
+ * AOF base or an AOF of a version before the field), the own writes in the data can have each clock up to the clock of
+ * the data. The frame clock goes to it, and so does the data-from clock of each link (each own frame up to it is lost
+ * for the links). */
+void replicationMMFrameClockFloor(void) {
     int unknown = mm_frame_clock_needed && !mm_frame_clock_known;
     mm_frame_clock_needed = mm_frame_clock_known = 0;
     if (!unknown || !server.active_replica || !server.multi_master || server.mvcc_clock <= server.mm_frame_clock) return;
@@ -3487,11 +3498,7 @@ static void mmFrameClockStartup(void) {
 void replicationApplyRdbOrigin(const rdbSaveInfo *rsi) {
     if (rsi == NULL) return;
     memcpy(mm_rdb_origin, rsi->mm_origin_id, sizeof(mm_rdb_origin));
-    mmFrameClockRaise(mmRdbFrameClock(rsi));
-    if (rsi->mm_origin_id[0] != '\0') {
-        mm_frame_clock_needed = 1;
-        if (rsi->mm_frame_clock_set) mm_frame_clock_known = 1;
-    }
+    mmFrameClockLoadRdb(rsi);
     if (server.mm_origin_id_config != NULL) {
         memcpy(server.mm_origin_id, server.mm_origin_id_config, sizeof(server.mm_origin_id));
     } else if (rsi->mm_origin_id[0] != '\0') {
@@ -3548,7 +3555,7 @@ void replicationInitOrigin(void) {
     mmCoverEnsureToken();
     mm_retired_origin[0] = '\0';
     mm_retired_clock = 0;
-    mmFrameClockStartup();
+    replicationMMFrameClockFloor();
     mmDataFromStartup();
     mmDataTagStartup();
     if (server.active_replica && server.multi_master) mmOriginRetireOld();
@@ -13967,11 +13974,15 @@ int replicationMMSlotSnapshot(rio *aof, list *slot_ranges) {
 
 /* The base of an AOF (RDB preamble) is loaded: take its MVCC state, as from an RDB at startup, on a multi-master node
  * and from the base of a node with the multi-master rules (AUX mm-rules: a replica of a multi-master node). The origin
- * ID of the base is used only on a multi-master node, before this process sets its origin ID (startup). */
+ * ID of the base is used only on a multi-master node, before this process sets its origin ID (startup). A later load
+ * (DEBUG LOADAOF) takes only the frame clock of the base. */
 void replicationMMAofBaseLoaded(const rdbSaveInfo *rsi) {
     int mm = server.active_replica && server.multi_master;
     if (rsi == NULL || (!mm && !rsi->mm_rules)) return;
-    if (mm && server.rreplay_boot_seq == 0) replicationApplyRdbOrigin(rsi);
+    if (mm && server.rreplay_boot_seq == 0)
+        replicationApplyRdbOrigin(rsi);
+    else if (mm)
+        mmFrameClockLoadRdb(rsi);
     replicationApplyRdbMVCCState(rsi);
     replicationMMCoverLoad(rsi, 0, 1);
     replicationApplyRdbRReplaySeen(rsi);

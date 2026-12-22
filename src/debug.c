@@ -689,6 +689,7 @@ void debugCommand(client *c) {
         aofLoadManifestFromDisk();
         aofDelHistoryFiles();
         int ret = loadAppendOnlyFiles(server.aof_manifest, NULL);
+        replicationMMFrameClockFloor();
         unprotectClient(c);
         if (ret != AOF_OK && ret != AOF_EMPTY) {
             addReplyError(c, "Error trying to load the AOF files, check server logs.");
