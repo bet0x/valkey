@@ -76,7 +76,7 @@ typedef struct mmeName {
  * delta: the sum of the changes; unapplied: the part of delta that is not in the sums yet (mmeApply()).
  * now_clock, now_when, exists: the key clock for the window, the TTL, and if the key exists, now, as the hooks told them
  * (MME_CLOCK_LOOKUP, MME_WHEN_LOOKUP, -1: not known, a lookup gives them). gone: the key left the unit
- * (mmeSettleDbs()). */
+ * (mmeSettleDbs()). idx: the place of the entry in mme.pending. */
 typedef struct mmePending {
     mmeName name;
     uint64_t clock;
@@ -91,6 +91,7 @@ typedef struct mmePending {
     unsigned char stamped;
     unsigned char added;
     unsigned char gone;
+    unsigned long idx;
     char buf[];
 } mmePending;
 
@@ -802,11 +803,21 @@ static hashtableType mmePendingIndexType = {
     .keyCompare = mmeNameCompare,
 };
 
-/* The pending entry of the key n (active or not), or NULL. The entry that the last lookup found or made needs no probe
- * (the hooks of one key come one after the other); a few entries are compared by their hash, more are in a table. */
+/* The pending entry of the key n (active or not), or NULL. The entry that the last lookup found or made, and the entry
+ * after it, need no probe (the hooks of one key come one after the other, and the stamp and the epoch step of a write
+ * take its keys in the order of their first change); a few entries are compared by their hash, more are in a table. */
 static mmePending *mmePendingFind(mmeName *n) {
     if (mme.npending == 0) return NULL;
-    if (mme.last && mmePendingIs(mme.last, n)) return mme.last;
+    if (mme.last) {
+        if (mmePendingIs(mme.last, n)) return mme.last;
+        if (mme.last->idx + 1 < mme.npending) {
+            mmePending *next = mme.pending[mme.last->idx + 1];
+            if (!next->gone && mmePendingIs(next, n)) {
+                mme.last = next;
+                return next;
+            }
+        }
+    }
     server.mm_key_state_lookups++;
     mme.probes++;
     mmePending *pe = NULL;
@@ -856,6 +867,7 @@ static mmePending *mmePendingGet(mmeName *n) {
         mme.cap_pending = mme.cap_pending ? mme.cap_pending * 2 : 64;
         mme.pending = zrealloc(mme.pending, sizeof(*mme.pending) * mme.cap_pending);
     }
+    pe->idx = mme.npending;
     mme.pending[mme.npending++] = pe;
     if (mme.pending_idx == NULL && mme.npending > MME_PENDING_SCAN) {
         mme.pending_idx = hashtableCreate(&mmePendingIndexType);

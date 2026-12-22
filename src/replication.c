@@ -3104,7 +3104,7 @@ static int mvccMergeNoteKeyClockChange(int dbid, robj *keyobj, sds before, int e
 static unsigned long long mvccMergeChanges(void);
 static int mvccGcPassed(uint64_t ts);
 static int mvccRaiseReset(int dbid, robj *keyobj, uint64_t ts);
-static void mvccExpireNoteLocalWrite(struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts);
+static void mvccExpireNoteLocalWrite(struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts, const keyReference *keys, int numkeys);
 static void mvccExecLocal(int dbid, robj **argv, int argc);
 static robj **mvccArgv(int argc, const char *name, robj *key);
 #define RREPLAY_APPLY_ERR -1
@@ -12436,15 +12436,21 @@ unsigned long long mvccGcKeyClockScans(void) {
     return mvcc_gc.clock_scans;
 }
 
+/* Return 1 if the key of the composed key mvcc_key exists. The name for the lookup is on the stack, not allocated (the
+ * GC scan of the key clocks looks up each old key clock). */
 static int mvccComposedKeyExists(sds mvcc_key) {
     if (sdslen(mvcc_key) < sizeof(uint64_t)) return 0;
     uint64_t dbid_be;
     memcpy(&dbid_be, mvcc_key, sizeof(dbid_be));
     uint64_t dbid = ntohu64(dbid_be);
-    if (dbid >= (uint64_t)server.dbnum) return 0;
-    sds name = sdsnewlen(mvcc_key + sizeof(uint64_t), sdslen(mvcc_key) - sizeof(uint64_t));
-    int exists = server.db[dbid] != NULL && dbFind(server.db[dbid], name) != NULL;
-    sdsfree(name);
+    if (dbid >= (uint64_t)server.dbnum || server.db[dbid] == NULL) return 0;
+    size_t len = sdslen(mvcc_key) - sizeof(uint64_t);
+    char buf[sizeof(struct sdshdr16) + 512];
+    int heap = sdsReqSize(len, SDS_TYPE_16) > sizeof(buf);
+    sds name = heap ? sdsnewlen(mvcc_key + sizeof(uint64_t), len)
+                    : sdswrite(buf, sdsReqSize(len, SDS_TYPE_16), SDS_TYPE_16, mvcc_key + sizeof(uint64_t), len);
+    int exists = dbFind(server.db[dbid], name) != NULL;
+    if (heap) sdsfree(name);
     return exists;
 }
 
@@ -26144,8 +26150,8 @@ void replicationFeedPrimaryWithRReplay(int dictid, robj **argv, int argc) {
         else
             mmEpochWriteTouched(payload_cmd, payload_argv, payload_argc, dictid, mvcc_ts);
     }
+    mvccExpireNoteLocalWrite(payload_cmd, payload_argv, payload_argc, dictid, mvcc_ts, stamped.result.keys, stamped.numkeys);
     mvccStampKeysFree(&stamped);
-    mvccExpireNoteLocalWrite(payload_cmd, payload_argv, payload_argc, dictid, mvcc_ts);
     if (mmFuncIsPayload(payload_cmd)) mmFuncStampLocal(payload_cmd, payload_argv, payload_argc, mvcc_ts, replay_tie_break);
     if (mvccIsFlushCommand(payload_cmd)) {
         int flush_db = payload_cmd->proc == flushallCommand ? -1 : dictid;
@@ -28502,18 +28508,23 @@ static long long mvccKeyTTLRegisterMissing(int dbid, robj *key, uint64_t ts) {
  * went out, replicationMMExpirePendingRun() applies the expire before the write, as each other node does. A local write
  * that leaves a key without a TTL while the TTL register of the key has one (a write that makes the key after a TTL write
  * of another node) gives the key that TTL at the end of the execution unit, as each other node does when it applies the
- * write (mvccApplyKeyTTLRegister()). */
-static void mvccExpireNoteLocalWrite(struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts) {
+ * write (mvccApplyKeyTTLRegister()). keys and numkeys: the keys of the write that the stamp got
+ * (mvccStampCommandKeys()); numkeys -1: get them here. */
+static void mvccExpireNoteLocalWrite(struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts, const keyReference *keys, int numkeys) {
     if (cmd == NULL || dbid < 0 || server.rreplay_exec_depth > 0) return;
     serverDb *db = createDatabaseIfNeeded(dbid);
     getKeysResult result;
     initGetKeysResult(&result);
-    int numkeys = getKeysFromCommandWithSpecs(cmd, argv, argc, GET_KEYSPEC_DEFAULT, &result);
+    if (numkeys < 0) {
+        numkeys = getKeysFromCommandWithSpecs(cmd, argv, argc, GET_KEYSPEC_DEFAULT, &result);
+        keys = result.keys;
+    }
     for (int i = 0; i < numkeys; i++) {
-        int pos = result.keys[i].pos;
-        if (pos < 0 || pos >= argc || (result.keys[i].flags & CMD_KEY_RO)) continue;
-        if (dbFind(db, objectGetVal(argv[pos])) == NULL) continue;
-        long long when = getExpire(db, argv[pos]);
+        int pos = keys[i].pos;
+        if (pos < 0 || pos >= argc || (keys[i].flags & CMD_KEY_RO)) continue;
+        robj *o = dbFind(db, objectGetVal(argv[pos]));
+        if (o == NULL) continue;
+        long long when = objectGetExpire(o);
         long long ttl = when == -1 ? mvccKeyTTLRegisterMissing(dbid, argv[pos], ts) : -1;
         if (when == -1 ? ttl == -1 : ts <= mmExpireClock(when)) continue;
         if (server.mm_expire_pending == NULL) server.mm_expire_pending = listCreate();

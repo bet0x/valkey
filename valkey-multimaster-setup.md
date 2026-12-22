@@ -459,7 +459,7 @@ Other fields (among others):
   link input settled in one step of `mm-epoch-cron`, about 20000 keys and 40-150 ms under a heavy write load),
   `mm_epoch_probes` (lookups in the table of the pending epoch changes and in the key tables of the open epochs: the
   changes of a key in one command take one entry, and a new key written in the last second before the boundary of an
-  open epoch takes one probe of the table of that epoch, so a local write of a new key does about 3 plus 1 for each
+  open epoch takes one probe of the table of that epoch, so a local write of a new key does about 1 plus 1 for each
   open epoch),
   `mm_epoch_compared` and `mm_epoch_mismatches` (epoch digests of peers compared with the digest of this node, and
   the compared digests that were different)
@@ -1023,7 +1023,7 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
     reference frame) and its replay queue use the same bytes. Each key has one entry for its key clock and its
     tie-break (the keys of one frame share one copy of the tie-break). `INFO multimaster`: `mm_own_frame_encodes` (own
     frames encoded), `mm_key_state_lookups` (lookups of the key clock table and of the pending epoch changes; a local
-    write of a new key does about 5). With `multi-master no` nothing of this runs.
+    write of a new key does about 3). With `multi-master no` nothing of this runs.
 27. `WAIT` and `WAITAOF` on a node with a primary. A multi-master node accepts `WAIT` and `WAITAOF` also when it has a
     primary (a plain replica still gives the error of upstream). The node does not put `REPLCONF GETACK` in its
     replication stream: in a cycle of primaries (A and B replicate from each other) it goes round without end. When a

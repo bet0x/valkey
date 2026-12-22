@@ -1511,7 +1511,7 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         assert_equal [mmf_info $A mvcc_key_tie_break_entries] [mmf_info $B mvcc_key_tie_break_entries]
     }
 
-    test {MM write path: the epoch changes of a new key take one probe per tracked epoch and few lookups} {
+    test {MM write path: the epoch changes of a new key take one probe per tracked epoch and about one more} {
         wait_for_condition 100 50 {[mmf_count $A mm_epoch_tracked] > 0} else {
             fail "A has no tracked epoch"
         }
@@ -1524,8 +1524,8 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         set probes [expr {double([mmf_count $A mm_epoch_probes] - $probes) / 1000}]
         set lookups [expr {double([mmf_count $A mm_key_state_lookups] - $lookups) / 1000}]
         assert_equal $tracked [mmf_count $A mm_epoch_tracked]
-        assert {$probes >= $tracked && $probes <= $tracked + 3}
-        assert {$lookups > 0 && $lookups <= 6}
+        assert {$probes >= $tracked && $probes <= $tracked + 2}
+        assert {$lookups > 0 && $lookups <= 5}
         wait_for_condition 100 50 {[$B get r:probe:99:9] eq {v99} && [status $A mm_pending_frames] == 0} else {
             fail "the peer did not get and ACK the writes"
         }
