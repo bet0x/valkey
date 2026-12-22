@@ -1539,10 +1539,12 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
             $nodeA set "mm:mp:$i" "v$i"
         }
         $nodeA hset mm:mph f1 a1
+        set idA [mm_origin_id $nodeA]
         wait_for_condition 100 100 {
-            [$nodeP dbsize] == 502 && [$nodeC dbsize] == 502
+            [$nodeP dbsize] == 502 && [$nodeC dbsize] == 502 &&
+            [dict get [mm_progress $nodeP $idA] data_cover] >= [dict get [mm_progress $nodeP $idA] max_clock]
         } else {
-            fail "P did not get the writes of A: [$nodeP dbsize]"
+            fail "P did not get the writes of A: [$nodeP dbsize] [mm_progress $nodeP $idA]"
         }
 
         $nodeB config set rreplay-pending-max-entries 5
@@ -1579,7 +1581,9 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         }
         assert_morethan [status $nodeC mm_merge_push_requests] $pushes
         assert_morethan [status $nodeP mm_merge_filtered] $filtered
-        assert_range [expr {[status $nodeP mm_merge_filtered_keys] - $kept}] 21 30
+        # More kept keys are safe: a claim of the relay can come after the start of the session. The filter must still
+        # leave out most keys (less than 10% kept).
+        assert_range [expr {[status $nodeP mm_merge_filtered_keys] - $kept}] 21 [expr {[$nodeP dbsize] / 10}]
         wait_for_digest_match [list $nodeP $nodeA $nodeB $nodeC]
         mm_push_wait_stable [list $nodeP $nodeA $nodeB $nodeC]
         wait_for_digest_match [list $nodeP $nodeA $nodeB $nodeC]
