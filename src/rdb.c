@@ -4647,7 +4647,7 @@ int rdbMMShutdownStateDecode(sds state, rdbSaveInfo *rsi) {
     rioInitWithBuffer(&r, state);
     while (1) {
         int type = rdbLoadType(&r);
-        if (type == RDB_OPCODE_EOF) return r.io.buffer.pos == sdslen(state) ? C_OK : C_ERR;
+        if (type == RDB_OPCODE_EOF) return (size_t)r.io.buffer.pos == sdslen(state) ? C_OK : C_ERR;
         if (type != RDB_OPCODE_AUX) return C_ERR;
         robj *auxkey = rdbLoadStringObject(&r);
         robj *auxval = auxkey ? rdbLoadStringObject(&r) : NULL;
