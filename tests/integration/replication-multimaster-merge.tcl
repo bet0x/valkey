@@ -1202,6 +1202,66 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 }
 }
 
+# The primary P of A refuses PSYNC and SYNC to the user of A (an ACL user without them): each try of the primary link of
+# A goes "Retrying with SYNC", the bio thread ends the transfer at the error reply, and the next try starts at once. B has
+# A as upstream on a one-way link, so A merges the writes of B from before the link with a merge session.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    set nodeP [srv -2 client]
+    set p_host [srv -2 host]
+    set p_port [srv -2 port]
+    set nodeA [srv -1 client]
+    set a_host [srv -1 host]
+    set a_port [srv -1 port]
+    set nodeB [srv 0 client]
+
+    test {MM merge: a merge session loads its RDB while the primary link fails again and again} {
+        $nodeA replicaof add $p_host $p_port
+        wait_for_condition 100 100 {
+            [status $nodeA master_link_status] eq {up}
+        } else {
+            fail "A did not connect to P"
+        }
+        $nodeP acl setuser mmrepl on >mmpw +@all -psync -sync
+        $nodeB acl setuser mmrepl on >mmpw +@all
+        $nodeA config set primaryuser mmrepl
+        $nodeA config set primaryauth mmpw
+        $nodeP client kill type normal skipme yes
+        $nodeP client kill type replica
+        set fails [count_log_message -1 "detected RDB download failure"]
+        wait_for_condition 100 100 {
+            [count_log_message -1 "detected RDB download failure"] >= $fails + 2
+        } else {
+            fail "the primary link of A does not fail with a transfer"
+        }
+        for {set k 0} {$k < 30} {incr k} {$nodeB set ow:auth:$k b$k}
+        $nodeB replicaof add $a_host $a_port
+        wait_for_condition 300 100 {
+            [status $nodeA mm_first_contact_merges] == 1 && [$nodeA get ow:auth:29] eq {b29}
+        } else {
+            fail "A did not load the merge session of B: [status $nodeA mm_first_contact_merges] [status $nodeA mm_repair_queue] [status $nodeA master_link_status]"
+        }
+        for {set k 0} {$k < 30} {incr k} {assert_equal b$k [$nodeA get ow:auth:$k]}
+        assert_equal $p_port [status $nodeA master_port]
+        set fails [count_log_message -1 "detected RDB download failure"]
+        wait_for_condition 100 100 {
+            [count_log_message -1 "detected RDB download failure"] >= $fails + 2
+        } else {
+            fail "the primary link of A stopped its tries after the merge"
+        }
+        assert_equal down [status $nodeA master_link_status]
+        $nodeP acl setuser mmrepl +psync +sync
+        wait_for_condition 100 100 {
+            [status $nodeA master_link_status] eq {up}
+        } else {
+            fail "A did not connect to P after the ACL change"
+        }
+    }
+}
+}
+}
+
 proc mm_ow_upstream_field {r host port field} {
     foreach line [split [$r info multimaster] "\r\n"] {
         if {[string match "master_*:host=$host,port=$port,*" $line] && [regexp "$field=(\[^,\r\n\]+)" $line -> value]} {return $value}

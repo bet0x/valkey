@@ -22490,17 +22490,57 @@ void replicationMMAofRewriteEnded(int ok) {
     }
 }
 
+/* The connections of a full sync from the primary whose read handler a merge session load holds
+ * (mmMergeSessionHoldTransfer()), and their handlers. */
+typedef struct mmTransferHold {
+    connection *conn[2];
+    ConnectionCallbackFunc handler[2];
+    int n;
+} mmTransferHold;
+
+/* Before the load of a merge session: take the read handler off each connection of a running full sync from the
+ * primary (the transfer connection, and the RDB channel of a dual channel sync). The load processes events
+ * (processEventsWhileBlocked()), and a diskless load of the primary RDB in that handler would start a load in the load.
+ * The data of the primary waits in the socket; a disk-based transfer goes on in the bio thread. So the load of the
+ * session does not wait for the state of the primary link: a primary link that fails again and again (each try ends
+ * in a transfer that fails) does not hold the merge. */
+static void mmMergeSessionHoldTransfer(mmTransferHold *h) {
+    connection *conns[2] = {server.repl_state == REPL_STATE_TRANSFER ? server.repl_transfer_s : NULL,
+                            server.repl_rdb_channel_state != REPL_DUAL_CHANNEL_STATE_NONE ? server.repl_rdb_transfer_s : NULL};
+    h->n = 0;
+    for (int i = 0; i < 2; i++) {
+        if (conns[i] == NULL || conns[i]->read_handler == NULL) continue;
+        h->conn[h->n] = conns[i];
+        h->handler[h->n++] = conns[i]->read_handler;
+        connSetReadHandler(conns[i], NULL);
+    }
+}
+
+/* After the load of a merge session: give the held read handlers back to the connections that the full sync from the
+ * primary still uses. A level-triggered event then reads the data that came during the load. */
+static void mmMergeSessionReleaseTransfer(mmTransferHold *h) {
+    for (int i = 0; i < h->n; i++) {
+        connection *c = h->conn[i];
+        int used = (c == server.repl_transfer_s && server.repl_state == REPL_STATE_TRANSFER) ||
+                   (c == server.repl_rdb_transfer_s && server.repl_rdb_channel_state != REPL_DUAL_CHANNEL_STATE_NONE);
+        if (used && c->read_handler == NULL) connSetReadHandler(c, h->handler[i]);
+    }
+    h->n = 0;
+}
+
 /* Merge the received RDB into the local data (the code of the full sync with merge). If the merge changed the data,
  * the replicas of this node do a full sync, and the AOF is rewritten. The keys that the merge changed are stamped
  * as one execution unit (postExecutionUnitOperations()), as for the other writers of the cron. Not during a pause of the replication (a manual
- * failover): the merge waits, so the replicas stay connected and the failover can complete. */
+ * failover): the merge waits, so the replicas stay connected and the failover can complete. The load does not wait for
+ * the primary link: a handshake to the primary stops (it does blocking reads in its handlers, the cron connects again),
+ * and a running transfer from the primary waits for the end of the load (mmMergeSessionHoldTransfer()). */
 static void mmMergeSessionLoad(void) {
     mmMergeSession *s = mm_merge;
     if (isInsideYieldingLongCommand() || isPausedActions(PAUSE_ACTION_REPLICA)) return;
-    if (!mmClusterProto() && server.primary_host) {
-        if (server.repl_state == REPL_STATE_TRANSFER || server.repl_rdb_channel_state != REPL_DUAL_CHANNEL_STATE_NONE) return;
-        if (server.repl_state == REPL_STATE_CONNECTING || replicaIsInHandshakeState()) cancelReplicationHandshake(0);
-    }
+    if (!mmClusterProto() && server.primary_host && (server.repl_state == REPL_STATE_CONNECTING || replicaIsInHandshakeState()))
+        cancelReplicationHandshake(0);
+    mmTransferHold hold;
+    mmMergeSessionHoldTransfer(&hold);
     rdbSaveInfo rsi = RDB_SAVE_INFO_INIT;
     mm_merge_session_load = 1;
     replicationMMBeforeMerge();
@@ -22522,6 +22562,7 @@ static void mmMergeSessionLoad(void) {
     }
     replicationMMAfterMerge();
     mm_merge_session_load = 0;
+    mmMergeSessionReleaseTransfer(&hold);
     if (server.execution_nesting == 0) postExecutionUnitOperations();
     if (server.mm_merge_changes_last > 0) {
         server.dirty += server.mm_merge_changes_last;
