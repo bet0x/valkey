@@ -1187,12 +1187,17 @@ int replicationMMHandlePrimaryLocalCommand(client *c) {
 
 /* Return 1 when client writes must be rejected: the replay queue of the current primary is full (MM only).
  * A primary that also replicates from this node gets the writes with PSYNC or with a full sync with merge, and a primary
- * that has this node as upstream (a mesh) merges from this node after an overflow, so the node does not reject. */
+ * that has this node as upstream (a mesh) merges from this node after an overflow, so the node does not reject. A queue
+ * that dropped frames that it did not send (replay_fullsync_required) does not reject either: it takes no new frames,
+ * no ACK empties it, and the request for a full sync of the primary from this node empties it. That merge brings the
+ * writes, so a reject only stops the writes until the request (seconds while this node does a full sync itself). */
 int replicationPrimaryReplayQueueIsFull(void) {
     if (!server.active_replica || !server.multi_master || server.primary_host == NULL) return 0;
     if (server.rreplay_pending_max_entries <= 0) return 0;
     valkeyUpstreamRuntime *runtime = findCurrentPrimaryUpstreamRuntime();
-    if (runtime == NULL || runtime->replay_pending_frames == NULL || runtime->replicates_from_us || runtime->links_to_us) return 0;
+    if (runtime == NULL || runtime->replay_pending_frames == NULL || runtime->replicates_from_us || runtime->links_to_us ||
+        runtime->replay_fullsync_required)
+        return 0;
     return (unsigned long long)upstreamRuntimeUnapplied(runtime) >= (unsigned long long)server.rreplay_pending_max_entries;
 }
 

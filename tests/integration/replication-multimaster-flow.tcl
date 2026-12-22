@@ -845,6 +845,47 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 }
 }
 
+# A leaf node X whose queue to its primary Y dropped frames that it did not send (rreplay-pending-max-entries, here
+# frames of another origin that X relays while its links to Y are down) needs a full sync of Y from X: X sends no more
+# frames on that queue and empties it when it asks Y to merge. Its client writes do not get MMQUEUEFULL: no ACK can
+# empty the queue, and the merge of Y brings the writes.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    set X [srv -1 client]
+    set Y [srv 0 client]
+    foreach n [list $X $Y] { $n select 9 }
+    $X replicaof add [srv 0 host] [srv 0 port]
+    wait_for_condition 300 100 {[mmf_info $X active_upstream_runtime_links] == 1} else {fail "the link did not connect"}
+    $X set d:ready 1
+    wait_for_condition 100 100 {[$Y get d:ready] eq {1}} else {fail "no replication"}
+
+    test {MM flow: a client write on a leaf node does not get MMQUEUEFULL when the queue of its primary dropped frames and waits for a full sync} {
+        $X config set rreplay-pending-max-entries 10
+        $Y config set requirepass mmflowpass
+        $X client kill type master
+        $Y client kill type normal skipme yes
+        wait_for_condition 100 50 {[mmf_info $X active_upstream_runtime_links] == 0} else {fail "the links of X to Y did not stop"}
+        set link [valkey_deferring_client -1]
+        foreach cmd [list {select 9} {replconf capa rreplay-peer}] {
+            $link {*}$cmd
+            assert_equal OK [$link read]
+        }
+        set ts [clock microseconds]
+        for {set i 1} {$i <= 20} {incr i} { $link rreplay 7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c 9 $i [expr {$ts + $i}] SET d:r:$i v }
+        for {set i 1} {$i <= 20} {incr i} { assert_equal $i [$link read] }
+        $link close
+        assert_morethan [mmf_info $X upstream_runtime_replay_pending_dropped] 0
+        assert_equal OK [$X set d:after ok]
+        assert_equal 1 [$X incr d:c]
+        $Y config set requirepass ""
+        wait_for_condition 300 100 {[$Y get d:after] eq {ok} && [$Y get d:c] == 1 && [$Y get d:r:20] eq {v}} else {
+            fail "Y did not get the writes of X: [$X info replication] [mmf_upstream_field $X [srv 0 port] replay_fullsync_required]"
+        }
+        $X config set rreplay-pending-max-entries 50000
+    }
+}
+}
+
 # The apply lag of a link (multi-master-flow-max-lag): a few frames that a peer applies slowly hold the writes, long
 # before their count is near the size mark. multi-master-apply-delay makes each frame slow to apply on B.
 start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
