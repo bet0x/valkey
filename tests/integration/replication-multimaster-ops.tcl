@@ -1023,7 +1023,9 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
     test {MM ops: an AOF load gives the same large string after a rewind of its ranges} {
         set t [expr {[clock microseconds] + 5000000}]
         set big [string repeat x 5000]
+        assert_equal OK [r debug mm-ops-rewind-direct 0]
         mmo_apply $peer o:big [list "$t SET KEY $big" "[expr {$t + 400}] OP APPEND tail" "[expr {$t + 500}] OP SETRANGE 4990 0123456789ABCDEF" "[expr {$t + 200}] OP SETRANGE 10 abc" "[expr {$t + 300}] OP APPEND mid" "[expr {$t + 250}] OP SETBIT 40007 1"]
+        assert_equal OK [r debug mm-ops-rewind-direct 1]
         set want [r get o:big]
         assert_equal "[string repeat x 10]abc[string repeat x 4977]0123456789ABCDEFil" $want
         set aof [mmo_aof_data r]
@@ -1092,26 +1094,141 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
             assert_equal OK [r debug mm-ops-rewind-direct 1]
             assert_equal [expr {$rw + 4}] [status r mm_ops_rewinds]
             assert_equal [expr {$dr + 4 * $direct}] [status r mm_ops_rewinds_direct]
-            set cmds {}
+            set items {}
             foreach c [mmo_aof_cmds [string range [mmo_aof_data r] $from end]] {
-                if {[string match -nocase rreplay [lindex $c 0]]} continue
-                lappend cmds [string map [list $key o:drX] $c]
+                if {[string match -nocase mvccstate [lindex $c 0]]} {lappend items [lindex $c 1]}
             }
-            lappend out $cmds
+            lappend out [list [llength [lsearch -all $items OPSREWIND]] [llength [lsearch -all $items OPSPUT]]]
             assert_equal [r get o:drs] [r get $key]
         }
-        assert_morethan [llength [lindex $out 0]] 0
-        assert_equal [lindex $out 1] [lindex $out 0]
+        assert_equal {4 0} [lindex $out 0]
+        assert_equal 0 [lindex $out 1 0]
+        assert_morethan [lindex $out 1 1] 0
         set want [r get o:drs]
+        set log [r debug mm-ops-digest o:drs]
+        assert_equal [list $log $log] [list [r debug mm-ops-digest o:dr1] [r debug mm-ops-digest o:dr0]]
         r debug loadaof
         r select 9
         assert_equal [list $want $want] [list [r get o:dr1] [r get o:dr0]]
+        assert_equal [list $log $log] [list [r debug mm-ops-digest o:dr1] [r debug mm-ops-digest o:dr0]]
         foreach key {o:dr1 o:dr0 o:drs} {mmo_apply $peer $key [list "[expr {$t + 2550}] OP SETRANGE 600 x"]}
         assert_equal [r get o:drs] [r get o:dr1]
         assert_equal [r get o:drs] [r get o:dr0]
         assert_equal OK [r debug mm-digest-check]
         assert_equal OK [r debug mm-ops-check]
         r del o:dr1 o:dr0 o:drs
+    }
+
+    test {MM ops: a direct rewind of a long string log writes an AOF record of a size that does not depend on the length of the log} {
+        set t [expr {[clock microseconds] + 5000000}]
+        set frames [list "$t SET KEY base"]
+        for {set i 1} {$i <= 3000} {incr i} {
+            switch [expr {$i % 3}] {
+                0 {lappend frames "[expr {$t + 100 * $i}] OP APPEND ab"}
+                1 {lappend frames "[expr {$t + 100 * $i}] OP SETRANGE [expr {$i % 500}] Z"}
+                2 {lappend frames "[expr {$t + 100 * $i}] OP SETBIT [expr {8 * ($i % 700) + 3}] 1"}
+            }
+        }
+        mmo_apply_fast o:rwl $frames
+        mmo_apply_fast o:rwc $frames
+        set rec [status r mm_ops_rewind_records]
+        set from [string length [mmo_aof_data r]]
+        mmo_apply $peer o:rwl [list "[expr {$t + 150}] OP SETRANGE 3 qq" "[expr {$t + 50}] OP APPEND !!"]
+        set grown [expr {[string length [mmo_aof_data r]] - $from}]
+        assert_equal [expr {$rec + 2}] [status r mm_ops_rewind_records]
+        assert_range $grown 1 2000
+        assert_equal OK [r debug mm-ops-rewind-direct 0]
+        mmo_apply $peer o:rwc [list "[expr {$t + 150}] OP SETRANGE 3 qq" "[expr {$t + 50}] OP APPEND !!"]
+        assert_equal OK [r debug mm-ops-rewind-direct 1]
+        set want [list [r get o:rwl] [r debug mm-ops-digest o:rwl]]
+        assert_equal $want [list [r get o:rwc] [r debug mm-ops-digest o:rwc]]
+        set digest [status r mm_digest]
+        set rep [status r mm_ops_rewind_replays]
+        set nrec [regexp -all {OPSREWIND} [mmo_aof_data r]]
+        r debug loadaof
+        r select 9
+        assert_equal $want [list [r get o:rwl] [r debug mm-ops-digest o:rwl]]
+        assert_equal $want [list [r get o:rwc] [r debug mm-ops-digest o:rwc]]
+        assert_equal $digest [status r mm_digest]
+        assert_equal [expr {$rep + $nrec}] [status r mm_ops_rewind_replays]
+        assert_equal 0 [status r mm_ops_rewind_replay_errors]
+
+        # A rewind while an AOF rewrite runs goes to the new INCR file, after the base of the rewrite (here an RDB).
+        r config set aof-use-rdb-preamble yes
+        r config set rdb-key-save-delay 200000
+        r bgrewriteaof
+        wait_for_condition 50 20 {[status r aof_rewrite_in_progress] == 1} else {fail "no AOF rewrite"}
+        foreach key {o:rwl o:rwc} {
+            assert_equal OK [r debug mm-ops-rewind-direct [expr {$key eq {o:rwl}}]]
+            mmo_apply $peer $key [list "[expr {$t + 250150}] OP SETBIT 33 1" "[expr {$t + 250}] OP APPEND tail"]
+        }
+        assert_equal OK [r debug mm-ops-rewind-direct 1]
+        assert_equal 1 [status r aof_rewrite_in_progress]
+        r config set rdb-key-save-delay 0
+        waitForBgrewriteaof r
+        r config set aof-use-rdb-preamble no
+        set want [list [r get o:rwl] [r debug mm-ops-digest o:rwl]]
+        assert_equal $want [list [r get o:rwc] [r debug mm-ops-digest o:rwc]]
+        set digest [status r mm_digest]
+        set nrec [regexp -all {OPSREWIND} [mmo_aof_data r]]
+        assert_morethan $nrec 0
+        r debug loadaof
+        r select 9
+        assert_equal $want [list [r get o:rwl] [r debug mm-ops-digest o:rwl]]
+        assert_equal $want [list [r get o:rwc] [r debug mm-ops-digest o:rwc]]
+        assert_equal $digest [status r mm_digest]
+        assert_equal 0 [status r mm_ops_rewind_replay_errors]
+
+        restart_server 0 true false
+        r select 9
+        r debug mm-gc-pause 1
+        set peer [mmo_peer 0]
+        assert_equal $want [list [r get o:rwl] [r debug mm-ops-digest o:rwl]]
+        assert_equal $want [list [r get o:rwc] [r debug mm-ops-digest o:rwc]]
+        assert_equal $nrec [status r mm_ops_rewind_replays]
+        assert_equal 0 [status r mm_ops_rewind_replay_errors]
+        foreach key {o:rwl o:rwc} {mmo_apply $peer $key [list "[expr {$t + 77}] OP SETRANGE 1 late"]}
+        assert_equal [r get o:rwc] [r get o:rwl]
+        assert_equal [r debug mm-ops-digest o:rwc] [r debug mm-ops-digest o:rwl]
+        assert_equal OK [r debug mm-digest-check]
+        assert_equal OK [r debug mm-ops-check]
+        r del o:rwl o:rwc
+    }
+
+    test {MM ops: an AOF load drops the log of a key whose direct rewind record does not match its log} {
+        set t [expr {[clock microseconds] + 5000000}]
+        set frames [list "$t SET KEY base"]
+        for {set i 1} {$i <= 50} {incr i} {lappend frames "[expr {$t + 100 * $i}] OP APPEND ab"}
+        mmo_apply $peer o:rwm $frames
+        set from [string length [mmo_aof_data r]]
+        set recs [status r mm_ops_rewind_records]
+        mmo_apply $peer o:rwm [list "[expr {$t + 150}] OP SETRANGE 5 qq"]
+        assert_equal [expr {$recs + 1}] [status r mm_ops_rewind_records]
+        set rec {}
+        foreach c [mmo_aof_cmds [string range [mmo_aof_data r] $from end]] {
+            if {[lrange $c 0 1] eq {MVCCSTATE OPSREWIND}} {set rec $c}
+        }
+        assert_equal 6 [llength $rec]
+        set want [r get o:rwm]
+        set dir [file join [lindex [r config get dir] 1] [lindex [r config get appenddirname] 1]]
+        set f [lindex [lsort [glob [file join $dir *.incr.aof]]] end]
+        set fh [open $f rb]
+        set data [read $fh]
+        close $fh
+        set check [lindex $rec 5]
+        set bad [expr {$check eq {1} ? 2 : 1}]
+        set data [string map [list "\$[string length $check]\r\n$check\r\n" "\$[string length $bad]\r\n$bad\r\n"] $data]
+        set fh [open $f wb]
+        puts -nonewline $fh $data
+        close $fh
+        set errs [status r mm_ops_rewind_replay_errors]
+        r debug loadaof
+        r select 9
+        assert_equal [expr {$errs + 1}] [status r mm_ops_rewind_replay_errors]
+        assert_equal $want [r get o:rwm]
+        assert_equal 0 [r debug mm-ops-digest o:rwm]
+        verify_log_message 0 "*OPSREWIND: the log of the key is not the log of the source*" 0
+        r del o:rwm
     }
 
     test {MM ops: a rewind that applies INCREX again sends the TTL of the key to the AOF} {

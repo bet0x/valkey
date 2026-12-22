@@ -12618,6 +12618,9 @@ static dictType mvccNameSetDictType = {
  *   OPS <mvcc-key> <log>: the log of partial writes of a key (mm_ops.c), an empty log is no log
  *   OPSPUT <mvcc-key> <entries>: entries that a rewind put in the log of a key
  *   OPSVAL <mvcc-key> <value>: the value of a string key after a rewind, the log and the TTL of the key stay
+ *   OPSREWIND <mvcc-key> <entry> <newer> <check>: a direct rewind of plain string writes with the late entry (only to the
+ *   AOF, mmOpsRewindReplay()): the receiver does the same rewind on its log and value, newer is the number of newer
+ *   entries in the log, check the hash of the result
  *   OPSTTL <mvcc-key> <ms>: the TTL of a key after a rewind that applied INCREX again or that gave the key the TTL of a
  *   TTL write again, -1 is no TTL
  *   OPSGC <cutoff>: remove the entries of the logs that are older than the cutoff (to the replicas)
@@ -13328,6 +13331,14 @@ void mvccstateCommand(client *c) {
                 break;
             if (c->id != CLIENT_ID_AOF) mvccAofOpsState(mk, sdslen(mk), put ? c->argv[j + 2] : NULL);
             j += 3;
+        } else if (!strcasecmp(item, "OPSREWIND") && j + 4 < c->argc && sdsEncodedObject(c->argv[j + 1]) &&
+                   sdsEncodedObject(c->argv[j + 2]) && getLongLongFromObject(c->argv[j + 3], &ts) == C_OK &&
+                   sdsEncodedObject(c->argv[j + 4])) {
+            sds mk = objectGetVal(c->argv[j + 1]), enc = objectGetVal(c->argv[j + 2]), cs = objectGetVal(c->argv[j + 4]);
+            unsigned long long check;
+            if (!string2ull(cs, sdslen(cs), &check) || mmOpsRewindReplay(mk, sdslen(mk), enc, sdslen(enc), ts, (uint64_t)check) != C_OK) break;
+            if (c->id != CLIENT_ID_AOF) mvccAofOpsState(mk, sdslen(mk), NULL);
+            j += 5;
         } else if (!strcasecmp(item, "OPSVAL") && j + 2 < c->argc && sdsEncodedObject(c->argv[j + 1]) &&
                    sdsEncodedObject(c->argv[j + 2])) {
             sds mk = objectGetVal(c->argv[j + 1]), val = objectGetVal(c->argv[j + 2]);

@@ -78,6 +78,8 @@ int mmOpsHasState(const char *mvcc_key, size_t len);
 char *mmOpsEncodeState(const char *mvcc_key, size_t len);
 int mmOpsLoadState(const char *mvcc_key, size_t len, const char *buf, size_t buflen);
 int mmOpsPutEntries(const char *mvcc_key, size_t len, const char *buf, size_t buflen);
+int mmOpsRewindReplay(const char *mvcc_key, size_t len, const char *buf, size_t buflen, long long newer, uint64_t check);
+sds mmOpsKeyDigest(int dbid, struct serverObject *key);
 int mmOpsSetValue(const char *mvcc_key, size_t len, const char *val, size_t vlen);
 int mmOpsSetTtl(const char *mvcc_key, size_t len, long long when);
 int mmOpsBitfieldSpan(struct serverObject **in, int inc, uint64_t *lo, uint64_t *hi);
