@@ -1802,6 +1802,7 @@ long long serverCron(struct aeEventLoop *eventLoop, long long id, void *clientDa
      *
      * If the server is trying to failover then run the replication cron faster so
      * progress on the handshake happens more quickly. */
+    if (server.active_replica && server.multi_master) handleBioThreadFinishedRDBDownload();
     if (server.failover_state != NO_FAILOVER) {
         run_with_period(100) mmLatencyRun("mm-replication-cron", replicationCron());
     } else {

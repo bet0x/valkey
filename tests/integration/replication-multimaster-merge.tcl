@@ -86,6 +86,47 @@ start_server {overrides {save {}}} {
         $nodeA replicaof no one
     }
 
+    # The time in ms of the day of the first line of the log of the server at srv_idx after from_line with the pattern.
+    proc mm_merge_log_ms {srv_idx from_line pattern} {
+        set fp [open [srv $srv_idx stdout] r]
+        set n 0
+        set ms {}
+        while {[gets $fp line] >= 0} {
+            incr n
+            if {$n <= $from_line || ![string match $pattern $line]} continue
+            if {[regexp { (\d+):(\d+):(\d+)\.(\d+) } $line -> h m sec milli]} {
+                set ms [expr {(([scan $h %d] * 60 + [scan $m %d]) * 60 + [scan $sec %d]) * 1000 + [scan $milli %d]}]
+                break
+            }
+        }
+        close $fp
+        return $ms
+    }
+
+    # A multi-master node loads the RDB that the bio thread downloaded in the next serverCron(), not in the next
+    # replicationCron() (up to 1 s later).
+    test {MM full sync merge: the RDB that the bio thread downloads loads at once} {
+        $nodeA config set repl-diskless-load disabled
+        $nodeA config set hz 100
+        for {set round 0} {$round < 3} {incr round} {
+            $nodeA replicaof no one
+            set from [count_log_lines -1]
+            $nodeB debug change-repl-id
+            $nodeA replicaof $nodeB_host $nodeB_port
+            wait_for_condition 100 100 {
+                [status $nodeA master_link_status] eq {up}
+            } else {
+                fail "nodeA did not sync from nodeB"
+            }
+            wait_for_log_messages -1 {"*detected RDB download completion in Bio thread*"} $from 100 50
+            set done [mm_merge_log_ms -1 $from "*Done downloading RDB*"]
+            set load [mm_merge_log_ms -1 $from "*detected RDB download completion in Bio thread*"]
+            assert_lessthan [expr {($load - $done + 86400000) % 86400000}] 200
+        }
+        $nodeA replicaof no one
+        $nodeA config set hz 10
+    }
+
     test {MM full sync merge: the peer clock table can still rehash when the merge reads it} {
         foreach count {1850 3700 7400} {
             foreach n [list $nodeA $nodeB] {

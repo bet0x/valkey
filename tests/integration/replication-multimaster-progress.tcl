@@ -1635,9 +1635,10 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         set idA [mm_origin_id $nodeA]
         wait_for_condition 100 100 {
             [$nodeP dbsize] == 501 && [$nodeC dbsize] == 501 &&
+            [dict get [mm_progress $nodeC $idA] data_cover] >= [dict get [mm_progress $nodeC $idA] max_clock] &&
             [dict get [mm_progress $nodeP $idA] data_cover] >= [dict get [mm_progress $nodeP $idA] max_clock]
         } else {
-            fail "P did not get the writes of A: [$nodeP dbsize] [mm_progress $nodeP $idA]"
+            fail "P and C did not get the writes of A: [$nodeP dbsize] [mm_progress $nodeC $idA] [mm_progress $nodeP $idA]"
         }
 
         $nodeB config set rreplay-pending-max-entries 5

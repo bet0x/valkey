@@ -33482,6 +33482,8 @@ long long replicationGetReplicaOffset(void) {
     return offset;
 }
 
+/* Load an RDB that the bio thread downloaded. replicationCron() calls it. A multi-master node also calls it in each
+ * serverCron(): the full sync with merge starts at once, not up to 1 s later. */
 void handleBioThreadFinishedRDBDownload(void) {
     int bio_save_state = atomic_load_explicit(&server.replica_bio_disk_save_state, memory_order_acquire);
 

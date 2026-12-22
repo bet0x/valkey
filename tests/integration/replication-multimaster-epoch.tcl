@@ -635,12 +635,17 @@ start_server [list overrides $mm_epoch_aof] {
         set nodeA [srv -1 client]
         set nodeB [srv 0 client]
         foreach r [list $nodeA $nodeB] { $r config set mm-divergence-confirm-time 1 }
-        # Each node sees the busy flag of the other while that node merges.
-        wait_for_condition 300 50 {
-            [string match "*,busy=1,*" [$nodeA info multimaster]] && [string match "*,busy=1,*" [$nodeB info multimaster]]
-        } else {
-            fail "a node did not see the busy flag of the other"
+        # Each node is busy while it merges: its own flag, or the flag that the other node got from it. The merges can
+        # run at the same time, and a merging node holds the input of its links, so the check looks at each node in turn.
+        set busy {0 0}
+        for {set i 0} {$i < 300 && [lsearch $busy 0] >= 0} {incr i} {
+            foreach {k r o} [list 0 $nodeA $nodeB 1 $nodeB $nodeA] {
+                if {[catch {$o info multimaster} info]} { set info {} }
+                if {[mm_epoch_try_status $r mm_convergence_busy] eq {1} || [string match "*,busy=1,*" $info]} { lset busy $k 1 }
+            }
+            after 50
         }
+        assert_equal {1 1} $busy
         wait_for_condition 600 100 {
             [status $nodeA mm_restart_repair] == 0 && [status $nodeB mm_restart_repair] == 0 &&
             [status $nodeA mm_convergence_busy] == 0 && [status $nodeB mm_convergence_busy] == 0 &&
