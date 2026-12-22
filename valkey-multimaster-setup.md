@@ -518,7 +518,8 @@ Other fields (among others):
   command on the key applies it first, as other pending keys
 - `mm_lsdb_retired`: records of old origin IDs that the nodes retired (a start without data, a new
   `multi-master-origin-id`, or `MULTIMASTER FORGET`); `mm_cover_unsynced`: 1 after a start without data until the first full sync is done (the node
-  claims no cover in this time)
+  claims no cover in this time); `mm_frame_clock`: the highest clock of an own write in the data (AUX `mm-frame-clock`, the
+  `MVCCSTATE FRAME` records of the AOF). A load of a save of an older version without it takes the clock of the data
 - `mm_ops_batches`, `mm_ops_batched`: input batches with late string frames, and the late frames that waited for the
   end of their batch (one rewind for each key); `mm_ops_scanned`: newer entries that late range writes and APPEND
   writes passed when they went in without a rewind (in a batch, these commutes stop at the cost of one rewind); `mm_ops_key_folds`: folds of a string key above

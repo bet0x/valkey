@@ -503,6 +503,7 @@ start_server {overrides {save {}}} {
             fail "B did not get the writes of A"
         }
         assert_morethan [mm_upstream_line_field $nodeA $nodeC_host $nodeC_port replay_pending_frames] 0
+        set frame_before_crash [status $nodeA mm_frame_clock]
 
         exec kill -9 [srv -2 pid]
         restart_server -2 true false
@@ -523,6 +524,13 @@ start_server {overrides {save {}}} {
         }
         verify_log_message -2 "*restart repair completed: all upstreams merged from this node*" 0
         wait_for_digest_match [list $nodeA $nodeB $nodeC]
+    }
+
+    test {MM restart repair: the frame clock covers the own writes that the repair merged back} {
+        # The RDB of A has the frame clock before the 5 writes. The merge from B gives them back: the frame clock (the
+        # own max-clock of mm-cover, the GC limit of the filter for the own origin) must be at least their clocks.
+        assert_morethan $frame_before_crash 0
+        assert {[status $nodeA mm_frame_clock] >= $frame_before_crash}
     }
 
     test {MM restart repair: no repair after a shutdown that saves} {

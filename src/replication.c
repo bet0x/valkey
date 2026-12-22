@@ -146,6 +146,9 @@ static char mm_retired_origin[CONFIG_RUN_ID_SIZE + 1];
 static uint64_t mm_retired_clock = 0;
 static char mm_rdb_origin[CONFIG_RUN_ID_SIZE + 1];
 static int mm_cover_unsynced = 0;
+static int mm_frame_clock_needed = 0;   /* The start-up load has multi-master data of this node (mmFrameClockStartup()). */
+static int mm_frame_clock_known = 0;    /* The start-up load has the frame clock: AUX mm-frame-clock or MVCCSTATE FRAME. */
+static uint64_t mm_aof_frame_clock = 0; /* The frame clock of the last MVCCSTATE FRAME item in the AOF. */
 
 #define MM_DCOVER_EPOCH_LEN (CONFIG_RUN_ID_SIZE + 24)
 #define MM_DATA_CLOCK_MS 10         /* Shortest time between two REPLCONF mm-data-clock on a link. */
@@ -205,6 +208,13 @@ static int mmRdbIsForeign(const rdbSaveInfo *rsi) {
     for (int i = 0; i < CONFIG_RUN_ID_SIZE; i++)
         if (!isxdigit((unsigned char)rsi->mm_origin_id[i])) return 0;
     return strcasecmp(mm_node_origin, rsi->mm_origin_id) != 0;
+}
+
+/* The highest clock of an own write of the node that saved rsi: the AUX mm-frame-clock. A multi-master RDB without it
+ * (a version before the field) can have writes of that node up to the clock of the RDB. */
+static uint64_t mmRdbFrameClock(const rdbSaveInfo *rsi) {
+    if (rsi->mm_frame_clock_set || rsi->mm_origin_id[0] == '\0') return rsi->mm_frame_clock;
+    return rsi->mvcc_clock > rsi->mm_frame_clock ? rsi->mvcc_clock : rsi->mm_frame_clock;
 }
 
 /* Bumped by every cancelReplicationHandshake() that cancels a sync. Loading
@@ -2884,7 +2894,7 @@ static void mmLinkDataLoad(const rdbSaveInfo *rsi) {
  * link. After a crash mm_dcover.floor_unknown also stops REPLCONF mm-data-from until the restart repair. */
 static void mmRuntimeDataFromLoad(const rdbSaveInfo *rsi) {
     if (server.upstream_runtime == NULL || !server.active_replica || !server.multi_master_config || mmClusterProto()) return;
-    uint64_t base = rsi->mm_frame_clock > server.mm_frame_clock ? rsi->mm_frame_clock : server.mm_frame_clock;
+    uint64_t base = mmRdbFrameClock(rsi) > server.mm_frame_clock ? mmRdbFrameClock(rsi) : server.mm_frame_clock;
     listIter li;
     listNode *ln;
     listRewind(server.upstream_runtime, &li);
@@ -3440,6 +3450,35 @@ static void replicationMMNodeSaveAtStart(void) {
     mm_node_gen = mm_dcover.own_gen;
 }
 
+/* The data of this node has an own write with a clock up to clock (a load, a merge): raise the frame clock to it, so
+ * that it stays a bound of the own writes in the data (the own max-clock of mm-cover, the GC limit of the filtered merge
+ * RDB, the base of the data runs for the sender of an RDB). */
+static void mmFrameClockRaise(uint64_t clock) {
+    if (clock > server.mm_frame_clock) server.mm_frame_clock = clock;
+}
+
+/* At startup, after the load: if the loaded data of this node does not have its frame clock (an RDB, an AOF base or an
+ * AOF of a version before the field), the own writes in the data can have each clock up to the clock of the data. The
+ * frame clock goes to it, and so does the data-from clock of each link (each own frame up to it is lost for the links). */
+static void mmFrameClockStartup(void) {
+    int unknown = mm_frame_clock_needed && !mm_frame_clock_known;
+    mm_frame_clock_needed = mm_frame_clock_known = 0;
+    if (!unknown || !server.active_replica || !server.multi_master || server.mvcc_clock <= server.mm_frame_clock) return;
+    server.mm_frame_clock = server.mvcc_clock;
+    serverLog(LL_NOTICE, "Multi-master: the loaded data has no frame clock (a save of an older version): the frame clock goes to the clock of the data, %llu.",
+              (unsigned long long)server.mm_frame_clock);
+    if (server.upstream_runtime == NULL) return;
+    listIter li;
+    listNode *ln;
+    listRewind(server.upstream_runtime, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        valkeyUpstreamRuntime *runtime = listNodeValue(ln);
+        if (runtime == NULL || runtime->own_data_from >= server.mm_frame_clock) continue;
+        runtime->own_data_from = server.mm_frame_clock;
+        runtime->own_data_from_announce = 1;
+    }
+}
+
 /* Use the origin ID of the multi-master-origin-id config, else the origin ID of the RDB loaded at startup. Call it before
  * the other multi-master state of the RDB is applied: replicationMMCoverLoad() must know the own origin ID, else it
  * adds the own origin as a peer origin, and this node is never closed (mmOriginProgressLocalClosed()).
@@ -3448,7 +3487,11 @@ static void replicationMMNodeSaveAtStart(void) {
 void replicationApplyRdbOrigin(const rdbSaveInfo *rsi) {
     if (rsi == NULL) return;
     memcpy(mm_rdb_origin, rsi->mm_origin_id, sizeof(mm_rdb_origin));
-    if (rsi->mm_frame_clock > server.mm_frame_clock) server.mm_frame_clock = rsi->mm_frame_clock;
+    mmFrameClockRaise(mmRdbFrameClock(rsi));
+    if (rsi->mm_origin_id[0] != '\0') {
+        mm_frame_clock_needed = 1;
+        if (rsi->mm_frame_clock_set) mm_frame_clock_known = 1;
+    }
     if (server.mm_origin_id_config != NULL) {
         memcpy(server.mm_origin_id, server.mm_origin_id_config, sizeof(server.mm_origin_id));
     } else if (rsi->mm_origin_id[0] != '\0') {
@@ -3505,6 +3548,7 @@ void replicationInitOrigin(void) {
     mmCoverEnsureToken();
     mm_retired_origin[0] = '\0';
     mm_retired_clock = 0;
+    mmFrameClockStartup();
     mmDataFromStartup();
     mmDataTagStartup();
     if (server.active_replica && server.multi_master) mmOriginRetireOld();
@@ -6706,6 +6750,49 @@ static void mmDataRunsMergedOrigin(const char *origin, uint64_t clock, valkeyUps
     sdsfree(key);
 }
 
+/* A completed merge of the RDB rsi can bring own writes of this node back (writes of an earlier process that the save
+ * of this node does not have): raise the frame clock to the highest clock of an own write in the RDB, the entry of this
+ * node in its mm-cover (max-clock), mm-data-merged and mm-forgotten lists. An RDB of a multi-master node of an older
+ * version without mm-cover can have them up to its clock. */
+static void mmFrameClockMerged(const rdbSaveInfo *rsi) {
+    if (rsi == NULL || !server.active_replica || !server.multi_master || server.mm_origin_id[0] == '\0') return;
+    if (rsi->mm_cover_aux == NULL && rsi->mm_origin_id[0] != '\0') mmFrameClockRaise(rsi->mvcc_clock);
+    const sds lists[] = {rsi->mm_cover_aux, rsi->mm_data_merged_aux, rsi->mm_forgotten_aux};
+    for (int l = 0; l < 3; l++) {
+        if (lists[l] == NULL) continue;
+        const char *from = lists[l];
+        if (l < 2) {
+            const char *bar = strrchr(lists[l], '|');
+            if (bar == NULL) continue;
+            from = bar + 1;
+        }
+        int count = 0;
+        sds *entries = sdssplitlen(from, strlen(from), ",", 1, &count);
+        for (int i = 0; entries && i < count; i++) {
+            sds e = entries[i];
+            if (sdslen(e) < CONFIG_RUN_ID_SIZE + 2 || e[CONFIG_RUN_ID_SIZE] != ':' ||
+                strncasecmp(e, server.mm_origin_id, CONFIG_RUN_ID_SIZE))
+                continue;
+            unsigned long long v[4];
+            if (l == 0) {
+                if (mmCoverAuxEntry(e, v)) mmFrameClockRaise(v[1]);
+                continue;
+            }
+            const char *num = e + CONFIG_RUN_ID_SIZE + 1;
+            if (l == 2) {
+                num = strchr(num, ':');
+                if (num == NULL) continue;
+                num++;
+            }
+            char *end;
+            errno = 0;
+            unsigned long long clock = strtoull(num, &end, 10);
+            if (*end == '\0' && errno == 0) mmFrameClockRaise(clock);
+        }
+        if (entries) sdsfreesplitres(entries, count);
+    }
+}
+
 /* A completed merge of the RDB rsi (a full sync from the primary, a merge session) from the node of the link skip: its
  * writes did not go on the links of this node, and the merge can raise data covers. For each origin of the RDB, the
  * highest clock of its writes: the max_clock of the mm-cover and mm-forgotten entries, the data cover of the
@@ -6713,9 +6800,10 @@ static void mmDataRunsMergedOrigin(const char *origin, uint64_t clock, valkeyUps
  * writes. The run floor of the sender, or the clock of an RDB without mm-cover or mm-data-merged (an older version),
  * raises all runs. */
 static void mmDataRunsMerged(const rdbSaveInfo *rsi, valkeyUpstreamRuntime *skip) {
+    mmFrameClockMerged(rsi);
     if (rsi == NULL || !server.active_replica || !server.multi_master || mmClusterProto()) return;
     char origin[CONFIG_RUN_ID_SIZE + 1];
-    if (rsi->mm_origin_id[0] != '\0') mmDataRunsMergedOrigin(rsi->mm_origin_id, rsi->mm_frame_clock, skip, 0);
+    if (rsi->mm_origin_id[0] != '\0') mmDataRunsMergedOrigin(rsi->mm_origin_id, mmRdbFrameClock(rsi), skip, 0);
     int nparts = 0, cover = 0;
     sds *parts = rsi->mm_cover_aux ? sdssplitlen(rsi->mm_cover_aux, sdslen(rsi->mm_cover_aux), "|", 1, &nparts) : NULL;
     if (parts && nparts == 3) {
@@ -6778,6 +6866,7 @@ static void mmDataRunsMerged(const rdbSaveInfo *rsi, valkeyUpstreamRuntime *skip
 /* A merge failed and its partly merged writes stay: their clocks are not known, but they are not above the clock of this
  * node now. Raise the run floor and all data runs to it. */
 static void mmDataRunsMergeFailed(void) {
+    if (server.active_replica && server.multi_master) mmFrameClockRaise(server.mvcc_clock);
     if (!server.active_replica || !server.multi_master || mmClusterProto()) return;
     if (server.mvcc_clock > mm_dcover.run_floor) mm_dcover.run_floor = server.mvcc_clock;
     mmDataRunsRaise(NULL, server.mvcc_clock, NULL);
@@ -7440,6 +7529,7 @@ static void mmDataCoverLoad(const rdbSaveInfo *rsi, int replace, int from_primar
 void replicationMMCoverLoad(const rdbSaveInfo *rsi, int from_primary, int replace) {
     if (rsi == NULL || server.mm_origin_progress == NULL || !server.active_replica || !server.multi_master) return;
     mmForgottenLoad(rsi, replace, 1);
+    if (replace && rsi->mm_origin_id[0] != '\0' && strcasecmp(rsi->mm_origin_id, server.mm_origin_id)) mmFrameClockMerged(rsi);
     if (replace || from_primary) mmDataCoverLoad(rsi, replace, from_primary);
     dictIterator *di = dictGetIterator(server.mm_origin_progress);
     dictEntry *de;
@@ -7503,10 +7593,11 @@ sds replicationMMCoverInfo(sds info) {
     return sdscatprintf(info,
                         "mm_cover_safe_clock:%llu\r\nmm_cover_min:%llu\r\nmm_cover_claims_accepted:%llu\r\nmm_cover_claims_ignored:%llu\r\n"
                         "mm_cover_stream_claims:%llu\r\nmm_cover_forward_claims:%llu\r\nmm_cover_token:%s\r\nmm_cover_primary_token:%s\r\n"
-                        "mm_cover_unsynced:%d\r\n",
+                        "mm_cover_unsynced:%d\r\nmm_frame_clock:%llu\r\n",
                         (unsigned long long)mm_cover.safe, (unsigned long long)mmCoverOwnMin(), mm_cover.accepted, mm_cover.ignored,
                         mm_cover.stream_claims, mm_cover.forward_claims, mm_cover.token[0] ? mm_cover.token : "-",
-                        mm_cover.primary_token[0] ? mm_cover.primary_token : "-", mm_cover_unsynced);
+                        mm_cover.primary_token[0] ? mm_cover.primary_token : "-", mm_cover_unsynced,
+                        (unsigned long long)server.mm_frame_clock);
 }
 
 /* Data cover (spec 007 D15): for each origin, the clock up to which each write of the origin is in the data of this node,
@@ -13220,15 +13311,27 @@ static void mvccAofWriteMarked(mvccStateRecord *r, int queued) {
     dictEmpty(mvcc_aof_dirty, NULL);
 }
 
-/* Called before the AOF buffer is written: the state of each key marked since the last call goes into the AOF. */
+/* Add the frame clock of a multi-master node (FRAME item): the highest clock of an own write in the data. */
+static void mvccStateRecordAddFrame(mvccStateRecord *r) {
+    if (r->argc == 0) mvccStateRecordAddClock(r);
+    mvccStateRecordAdd(r, createStringObject("FRAME", 5));
+    mvccStateRecordAdd(r, createStringObjectFromLongLong((long long)server.mm_frame_clock));
+    mm_aof_frame_clock = server.mm_frame_clock;
+}
+
+/* Called before the AOF buffer is written: the state of each key marked since the last call goes into the AOF, then the
+ * frame clock if it moved. The own writes in the AOF after its base raise the frame clock at the load (an AOF that a
+ * crash cut has no mark of a clean shutdown with the frame clock). */
 void replicationMMAofFeed(void) {
-    if (mvcc_aof_dirty == NULL || dictSize(mvcc_aof_dirty) == 0) return;
+    int frame = server.active_replica && server.multi_master && mvccAofTracking() && server.mm_frame_clock > mm_aof_frame_clock;
+    if (!frame && (mvcc_aof_dirty == NULL || dictSize(mvcc_aof_dirty) == 0)) return;
     if (server.aof_state == AOF_OFF) {
         dictEmpty(mvcc_aof_dirty, NULL);
         return;
     }
     mvccStateRecord r = {0};
     mvccAofWriteMarked(&r, 0);
+    if (frame) mvccStateRecordAddFrame(&r);
     mvccStateRecordWrite(&r, 0);
     zfree(r.argv);
 }
@@ -13548,12 +13651,18 @@ void mvccstateCommand(client *c) {
         return;
     }
     replicationMMNoteFrameReceived(c, 0);
+    if (c->id == CLIENT_ID_AOF) mm_frame_clock_needed = 1;
     int j = 1;
     while (j < c->argc) {
         const char *item = objectGetVal(c->argv[j]);
         long long ts, dbid, delete_keys;
         if (!strcasecmp(item, "CLOCK") && j + 1 < c->argc && getLongLongFromObject(c->argv[j + 1], &ts) == C_OK) {
             if (ts > 0 && (uint64_t)ts > server.mvcc_clock) server.mvcc_clock = (uint64_t)ts;
+            j += 2;
+        } else if (!strcasecmp(item, "FRAME") && j + 1 < c->argc && c->id == CLIENT_ID_AOF &&
+                   getLongLongFromObject(c->argv[j + 1], &ts) == C_OK && ts >= 0) {
+            mmFrameClockRaise((uint64_t)ts);
+            mm_frame_clock_known = 1;
             j += 2;
         } else if (!strcasecmp(item, "KEY") && j + 4 < c->argc && getLongLongFromObject(c->argv[j + 2], &ts) == C_OK &&
                    mvccStateApplyKey(objectGetVal(c->argv[j + 1]), ts, objectGetVal(c->argv[j + 3]), objectGetVal(c->argv[j + 4])) == C_OK) {
@@ -13746,6 +13855,7 @@ int replicationMMRewriteAof(rio *aof) {
     mvccStateRecord r = {0};
     int ret = C_OK;
     mvccStateRecordAddClock(&r);
+    if (server.active_replica && server.multi_master) mvccStateRecordAddFrame(&r);
     if (replicationFollowsPrimaryFrames()) {
         mvccStateRecordAdd(&r, createStringObject("RULES", 5));
         mvccStateRecordAdd(&r, createStringObjectFromLongLong(1));

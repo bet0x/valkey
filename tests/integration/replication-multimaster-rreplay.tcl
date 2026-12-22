@@ -479,3 +479,17 @@ start_server [list tags {"repl external:skip"} overrides [list dir $server_path 
         assert_equal 201 [r dbsize]
     }
 }
+
+# Saved by 81549494d (before the AUX field mm-frame-clock): 20 own writes, the last at the clock of the save.
+set server_path [tmpdir "server.mm-no-frame-clock"]
+exec cp tests/assets/mm-no-frame-clock.rdb $server_path
+start_server [list tags {"repl external:skip"} overrides [list dir $server_path dbfilename mm-no-frame-clock.rdb save {} active-replica yes multi-master yes replica-read-only no]] {
+    test {MM RDB: an RDB without the frame clock (an older version) gives a frame clock at the clock of its data} {
+        assert_equal 1b258139c36ff9a7f371e2a645e60f7b6156b922 [s mm_origin_id]
+        r select 0
+        assert_equal 20 [r dbsize]
+        assert_morethan_equal [s mm_frame_clock] 1797903936731112
+        r debug reload
+        assert_morethan_equal [s mm_frame_clock] 1797903936731112
+    }
+}

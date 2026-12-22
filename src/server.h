@@ -2030,6 +2030,7 @@ typedef struct rdbSaveInfo {
     int mm_rules;                                  /* mm-rules AUX value: the node applied the frames with the multi-master rules. */
     unsigned long long rreplay_seq;                /* mm-replay-seq AUX value. */
     uint64_t mm_frame_clock;                       /* mm-frame-clock AUX value: the highest clock of an own frame. */
+    int mm_frame_clock_set;                        /* 1 if the RDB has the mm-frame-clock AUX field. */
     char mm_own_replid[CONFIG_RUN_ID_SIZE + 1];    /* mm-own-replid AUX value: the replication ID, if it was this node's own ID (MM). */
     char mm_shutdown_save[CONFIG_RUN_ID_SIZE + 1]; /* mm-shutdown-save AUX value: the origin ID, if the file is the last save before a shutdown (MM). */
     char mm_shutdown_token[CONFIG_RUN_ID_SIZE + 1]; /* mm-shutdown-token AUX value: a random ID of that save, used once at startup (MM). */

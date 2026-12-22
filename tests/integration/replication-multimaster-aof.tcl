@@ -97,6 +97,24 @@ start_server {tags {"repl external:skip"} overrides {save {} appendonly yes appe
         r config set aof-use-rdb-preamble yes
     }
 
+    test {MM AOF: the frame clock after a crash covers the own writes after the base (with and without RDB preamble)} {
+        foreach preamble {yes no} {
+            r config set aof-use-rdb-preamble $preamble
+            r set mm:fc:base 1
+            r bgrewriteaof
+            waitForBgrewriteaof r
+            set base [status r mm_frame_clock]
+            r set mm:fc:tail1 1
+            r set mm:fc:tail2 2
+            set frame [status r mm_frame_clock]
+            assert_morethan $frame $base
+            mm_aof_crash_restart
+            assert_equal 2 [r get mm:fc:tail2]
+            assert_morethan_equal [status r mm_frame_clock] $frame
+        }
+        r config set aof-use-rdb-preamble yes
+    }
+
     test {MM AOF: MVCCSTATE is refused on a client connection} {
         assert_error "*only for the AOF load*" {r mvccstate CLOCK 1}
     }
