@@ -96,7 +96,7 @@ static void mmWriterOriginsCron(void);
 static int mmWriterReceive(client *c, sds id);
 static void mmWriterResetFrameKeys(robj **argv, int argc);
 static int mmWriterLinkOfOrigin(client *c, sds origin);
-static void mmWriterRelayFrame(client *c, unsigned long long replay_id, int moved);
+static int mmWriterRelayFrame(client *c, unsigned long long replay_id, int moved);
 static int mmWriterOriginIs(const char *origin);
 static void mmWriterOriginForget(sds origin);
 static void mmWriterCarryAck(valkeyUpstreamRuntime *runtime, const rreplayPendingFrame *entry);
@@ -19446,11 +19446,17 @@ static int upstreamRuntimeQueueDrains(valkeyUpstreamRuntime *runtime, long long 
 }
 
 /* Return 1 if this node holds the links that relay frames for a queue near its limit: a multi-master node with flow
- * control that relays frames (not in cluster mode, not with multi-master-no-forward, not in a closed mesh). */
+ * control that relays frames (not with multi-master-no-forward, not in a closed mesh outside cluster mode). In cluster
+ * mode (spec 008 C14, C15) the relay rule of each frame decides, so the hold is on while the protocol of the peer
+ * clusters is active. */
 static int mmRelayHoldOn(void) {
-    return server.active_replica && server.multi_master && server.mm_flow_control && server.rreplay_pending_max_entries > 0 &&
-           !mmClusterProto() && !server.multi_master_no_forward && !mmOriginProgressMeshIsClosed();
+    if (!server.active_replica || !server.multi_master || !server.mm_flow_control || server.rreplay_pending_max_entries <= 0 ||
+        server.multi_master_no_forward)
+        return 0;
+    return mmClusterProto() ? mmClusterActive() : !mmOriginProgressMeshIsClosed();
 }
+
+static struct mmPeerCluster *mmClusterOfOriginCached(const char *origin);
 
 static int mm_relay_released = 0;
 
@@ -19497,16 +19503,24 @@ static void upstreamRuntimeRelayHoldUpdate(valkeyUpstreamRuntime *runtime) {
 /* Return 1 if the input of the link c waits for a queue near its limit (upstreamRuntimeRelayHoldUpdate()): c is a forward
  * link of a peer to this node or the link of the primary, and an upstream other than the peer of c holds. The frames of
  * c do not go back to its peer (fanoutRReplayFrameToUpstreams()), so the queue of that peer does not stop c: two peers
- * whose queues to each other are near their limits do not stop the links that bring their ACKs. */
+ * whose queues to each other are near their limits do not stop the links that bring their ACKs.
+ * In cluster mode c is a peer link whose last frame went on to a peer cluster (mm_relays: a frame that this node relays,
+ * C14, or a frame of a writer replica, C15), and the queue that holds is a link to a node of another peer cluster than
+ * the cluster of the sender of c: a frame never goes back to the cluster of its sender. A link whose frames this node
+ * does not relay (a full mesh of clusters) does not wait: its frames do not go into the queues. */
 int replicationMMRelayHoldsInput(client *c) {
     if (!mmClientHeldInLoad(c) || !mmRelayHoldOn() || server.upstream_runtime == NULL) return 0;
-    const char *source = mmRelaySourceOrigin(c);
+    int cluster = mmClusterProto();
+    if (cluster && (!clientIsRReplayPeerLink(c) || !c->repl_data->mm_relays)) return 0;
+    const char *source = cluster ? NULL : mmRelaySourceOrigin(c);
+    struct mmPeerCluster *from = cluster && !c->repl_data->mm_writer ? mmClusterOfOriginCached(c->repl_data->replica_uuid) : NULL;
     listIter li;
     listNode *ln;
     listRewind(server.upstream_runtime, &li);
     while ((ln = listNext(&li)) != NULL) {
         valkeyUpstreamRuntime *runtime = listNodeValue(ln);
         if (!runtime->relay_hold || (source && runtime->peer_origin_id && !strcasecmp(source, runtime->peer_origin_id))) continue;
+        if (cluster && (runtime->mm_cluster == NULL || runtime->mm_cluster == from)) continue;
         server.mm_flow_relay_held = 1;
         return 1;
     }
@@ -24456,18 +24470,22 @@ static void mmWriterOriginsCron(void) {
 }
 
 /* Route a frame of a writer link (its own origin) to each peer cluster, as a frame of this node (C4): its origin is a
- * node of this cluster, so the relay rule does not apply. moved marks a frame that another node refused. */
-static void mmWriterRelayFrame(client *c, unsigned long long replay_id, int moved) {
-    if (!mmClusterActive() || server.multi_master_no_forward || server.mm_peer_clusters == NULL) return;
+ * node of this cluster, so the relay rule does not apply. moved marks a frame that another node refused. Return the
+ * number of peer clusters that got it. */
+static int mmWriterRelayFrame(client *c, unsigned long long replay_id, int moved) {
+    if (!mmClusterActive() || server.multi_master_no_forward || server.mm_peer_clusters == NULL) return 0;
     sds whole = NULL;
+    int routed = 0;
     listIter li;
     listNode *ln;
     listRewind(server.mm_peer_clusters, &li);
     while ((ln = listNext(&li)) != NULL) {
         if (whole == NULL) whole = encodeRespCommandFromArgv(c->argv, c->argc);
         mmClusterRouteFrame(listNodeValue(ln), c->argv, c->argc, whole, replay_id, moved);
+        routed++;
     }
     sdsfree(whole);
+    return routed;
 }
 
 /* Lower *min to the clock of each frame of origin in the list frames. A frame without a clock sets hold. */
@@ -30816,10 +30834,10 @@ relay:
     }
     if (from_peer_link && mmClusterProto() && server.active_replica && server.multi_master && c->repl_data->replica_uuid) {
         if (mmWriterLinkOfOrigin(c, origin_uuid)) {
-            mmWriterRelayFrame(c, replay_id, moved);
+            c->repl_data->mm_relays = mmWriterRelayFrame(c, replay_id, moved) > 0;
         } else {
             if (!rreplayClientIsOriginLink(c, origin_uuid)) mmRelayFrameSeen(c->repl_data->replica_uuid, origin_uuid);
-            mmClusterRelayFrame(c, origin_uuid, replay_id);
+            c->repl_data->mm_relays = mmClusterRelayFrame(c, origin_uuid, replay_id) > 0;
         }
     }
     if (!server.multi_master_no_forward && (from_replica_link || from_peer_link)) {

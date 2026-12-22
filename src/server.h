@@ -1447,6 +1447,8 @@ typedef struct ClientReplicationData {
     unsigned long long mm_input_seen;        /* Peer link: net_input_bytes at the last reachability check of its peer. */
     time_t mm_input_at;                      /* Peer link: Unix time when that check saw new input, 0 if never. */
     uint64_t mm_ref_via_primary;             /* Peer link: the client ID of the primary link when +MMREFVIA was sent. */
+    int mm_relays;                           /* Peer link in cluster mode: 1 if its last frame went on to a peer cluster (a relayed
+                                                frame or a frame of a writer replica). */
     int replica_version;                     /* Version on the form 0xMMmmpp. */
     short replica_capa;                      /* Replica capabilities: REPLICA_CAPA_* bitwise OR. */
     _Atomic(int) forkless_pending_close;     /* Main thread asks the forkless save to hand this replica

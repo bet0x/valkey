@@ -471,6 +471,47 @@ mm_start_cluster_chain {{1 0} {2 0} {1 0 standalone}} {{0 1} {1 2}} {tags {"repl
     $cb close
 }
 
+# A chain A (R0) - B (R1) - C (R2) of clusters of one primary. B relays the frames of A to C. The link of B to C is down
+# for a short time (C refuses AUTH), and A sends 60 writes in one pipeline: the queue of B to C passed
+# rreplay-pending-max-entries (40), dropped frames that it did not send, and C needed a repair merge from B. Now B stops
+# the input of the link of A at 3/4 of the limit while the queue can drain (spec 007 D10 rule 24, also in cluster mode),
+# and goes on when the ACKs of C bring the queue below half of the limit.
+mm_start_cluster_chain {{1 0} {1 0} {1 0}} {{0 1} {1 2}} {tags {"repl external:skip cluster"}} {
+    foreach i {0 1 2} {
+        R $i CONFIG SET multi-master-peers-map-interval 1
+    }
+
+    test "MM cluster relay: relayed frames wait near rreplay-pending-max-entries of a link that connects again, without a drop or a repair" {
+        R 0 SET ov:ready 1
+        wait_for_condition 200 100 {[R 2 GET ov:ready] eq {1}} else {fail "B does not relay the writes of A to C"}
+        wait_for_condition 200 100 {[mm_relay_merges_done {0 1 2}]} else {fail "the merges did not complete"}
+        R 1 CONFIG SET rreplay-pending-max-entries 40
+        set requests [s -1 upstream_runtime_replay_fullsync_requests]
+        R 2 CONFIG SET requirepass mmrelaypass
+        R 2 CLIENT KILL TYPE NORMAL SKIPME yes
+        wait_for_condition 100 50 {[s -1 active_upstream_runtime_links] == 1} else {fail "the link of B to C did not stop"}
+        set c [valkey_deferring_client 0]
+        for {set i 0} {$i < 60} {incr i} { $c SET ov:$i v }
+        wait_for_condition 100 20 {[s -1 upstream_runtime_replay_pending_frames] >= 30} else {
+            fail "B did not queue the frames of A: [s -1 upstream_runtime_replay_pending_frames]"
+        }
+        after 200
+        assert_equal 0 [s -1 upstream_runtime_replay_pending_dropped]
+        assert_equal 1 [s -1 mm_flow_relay_holding]
+        R 2 CONFIG SET requirepass ""
+        for {set i 0} {$i < 60} {incr i} { assert_equal OK [$c read] }
+        $c close
+        wait_for_condition 200 50 {[R 2 GET ov:59] eq {v} && [s -1 mm_flow_relay_holding] == 0} else {
+            fail "C did not get the writes of A: [R 1 INFO multimaster]"
+        }
+        for {set i 0} {$i < 60} {incr i} { assert_equal v [R 2 GET ov:$i] }
+        assert_equal 0 [s -1 upstream_runtime_replay_pending_dropped]
+        assert_equal $requests [s -1 upstream_runtime_replay_fullsync_requests]
+        assert_morethan [s -1 mm_flow_relay_holds] 0
+        R 1 CONFIG SET rreplay-pending-max-entries 50000
+    }
+}
+
 # Return the number of tombstones on node idx (key clocks of keys that are not in the data).
 proc mm_relay_tombstones {idx} {
     return [expr {[getInfoProperty [R $idx INFO multimaster] mvcc_key_clock_entries] - [R $idx DBSIZE]}]
