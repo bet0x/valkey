@@ -259,6 +259,50 @@ tags {"multimaster external:skip cluster"} {
         }
     }
 
+    # Cluster A: R0 primary, R1 replica. Cluster B: R2 primary.
+    mm_start_two_clusters 1 1 1 0 {} {
+        test "MM writer replica: a restart of a writer replica with AOF keeps its confirmed writes and applies each one time" {
+            R 1 READONLY
+            R 1 CONFIG SET appendonly yes
+            wait_for_condition 100 50 { [s -1 aof_rewrite_in_progress] == 0 && [s -1 aof_enabled] == 1 } else { fail "the AOF of the replica is not on" }
+            R 1 CONFIG SET multi-master-cluster-replica-writes yes
+            R 1 CONFIG REWRITE
+            wait_for_condition 200 50 { [mm_wr_ready 1] } else { fail "R1 is not a ready writer replica" }
+            set w [mm_wr_client 1]
+            for {set i 0} {$i < 100} {incr i} {
+                assert_equal OK [$w SET "ao:$i" "v$i"]
+                assert_equal [expr {$i + 1}] [$w INCR aon]
+                assert_equal [expr {$i + 1}] [$w HINCRBY aoh f 1]
+            }
+            mm_wr_wait_digest {0 1 2} "writes of the writer replica with AOF"
+            R 0 CLIENT PAUSE 2000 WRITE
+            for {set i 100} {$i < 150} {incr i} {
+                assert_equal OK [$w SET "ao:$i" "v$i"]
+                assert_equal [expr {$i + 1}] [$w INCR aon]
+                assert_equal [expr {$i + 1}] [$w HINCRBY aoh f 1]
+            }
+            assert_morethan [getInfoProperty [R 1 INFO multimaster] mm_cluster_writer_queued] 0
+            $w close
+            restart_server -1 true false
+            R 1 READONLY
+            wait_for_condition 200 50 { [mm_wr_ready 1] } else { fail "R1 is not a ready writer replica after the restart" }
+            mm_wr_wait_digest {0 1 2} "writes of the writer replica after a restart"
+            foreach i {0 1 2} {
+                assert_equal 150 [R $i GET aon]
+                assert_equal 150 [R $i HGET aoh f]
+                assert_equal v149 [R $i GET ao:149]
+            }
+            restart_server -1 true false
+            R 1 READONLY
+            wait_for_condition 200 50 { [mm_wr_ready 1] } else { fail "R1 is not a ready writer replica after the second restart" }
+            set w [mm_wr_client 1]
+            assert_equal 151 [$w INCR aon]
+            mm_wr_wait_digest {0 1 2} "writes of the writer replica after a second restart"
+            foreach i {0 1 2} { assert_equal 151 [R $i GET aon] }
+            $w close
+        }
+    }
+
     # Cluster A: R0 primary, R1 and R2 replicas. Cluster B: R3 primary.
     mm_start_two_clusters 1 2 1 0 {} {
         test "MM writer replica: the link to the primary is down" {

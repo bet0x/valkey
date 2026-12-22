@@ -23452,6 +23452,26 @@ static int mmWriterFramesInFlight(void) {
     return 0;
 }
 
+/* Return 1 if a shutdown waits (shutdown-timeout) because a frame of a writer client of this node did not get its ACK
+ * or waits for an owner: the frame is not on the disk, and the full sync after the restart removes its write. */
+int replicationMMClusterWriterShutdownWait(void) {
+    return server.cluster_enabled && server.upstream_runtime != NULL && mmWriterFramesInFlight();
+}
+
+/* At the end of a shutdown: log the frames of writer clients that did not get an ACK. They are lost. */
+void replicationMMClusterWriterShutdownLog(void) {
+    if (!replicationMMClusterWriterShutdownWait()) return;
+    unsigned long long n = mm_writer_parked ? listLength(mm_writer_parked) : 0;
+    listIter li;
+    listNode *ln;
+    listRewind(server.upstream_runtime, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        valkeyUpstreamRuntime *runtime = listNodeValue(ln);
+        if (runtime->mm_writer && runtime->replay_pending_frames) n += listLength(runtime->replay_pending_frames);
+    }
+    serverLog(LL_WARNING, "Writer replica: %llu frames of writer clients did not get an ACK before the shutdown. Their writes are lost.", n);
+}
+
 /* Each second on a writer replica, and on a node that was one:
  * - a promotion sends the waiting frames into the new stream (mmWriterPromoted())
  * - a new primary gets the frames that wait for an ACK or an echo (mmWriterPrimaryChanged())

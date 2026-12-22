@@ -5543,6 +5543,7 @@ static inline int isShutdownInitiated(void) {
  * need to wait for before shutting down. Returns 1 if we're ready to shut
  * down now. */
 int isReadyToShutdown(void) {
+    if (replicationMMClusterWriterShutdownWait()) return 0;
     if (listLength(server.replicas) == 0) return 1; /* No replicas. */
 
     listIter li;
@@ -5611,6 +5612,7 @@ int finishShutdown(void) {
         serverLog(LL_NOTICE, "%d of %d replicas are in sync when shutting down.", num_replicas - num_lagging_replicas,
                   num_replicas);
     }
+    replicationMMClusterWriterShutdownLog();
 
     if (safe && server.cluster_enabled && clusterNodeIsVotingPrimary(getMyClusterNode())) {
         if (force) {

@@ -1528,8 +1528,9 @@ How it works:
   config on the old primary (now a replica) if it must accept writes.
 - The primary relays the writes of its writer replicas to the peer clusters, and floods relay records for their
   origins, so the GC by progress of the peer clusters waits for them (section 10.2).
-- A restart of a writer replica does a full sync. Writes that the primary did not acknowledge before a crash of the
-  replica are lost, as on a primary.
+- A restart of a writer replica does a full sync. A shutdown (`SHUTDOWN`, SIGTERM) waits up to `shutdown-timeout`
+  seconds until the primary acknowledged each write of the replica. Writes that the primary did not acknowledge before a
+  crash of the replica, after that timeout or with `SHUTDOWN NOW` are lost (the log shows their count).
 - With `mm-max-clock-skew`, a writer replica compares its wall clock with the clock of its primary, and refuses the
   writes of its writer clients (`-MMCLOCKSKEW`) while the skew is larger.
 
