@@ -1723,6 +1723,7 @@ static int mmOriginProgressKeepUnlinked(sds origin);
  * link of the other direction (the frames of the origin to this node) is not this link, and the origin can still have
  * frames in flight to this node. It goes with REPLCONF mm-unlink or after mvcc-tombstone-max-age (mmOriginProgressCron()). */
 static void upstreamRuntimeRelayHoldEnd(valkeyUpstreamRuntime *runtime);
+static void mmOriginProgressRemove(sds origin);
 
 static void freeUpstreamRuntimeEntry(valkeyUpstreamRuntime *runtime) {
     if (runtime == NULL) return;
@@ -1731,7 +1732,7 @@ static void freeUpstreamRuntimeEntry(valkeyUpstreamRuntime *runtime) {
     disconnectUpstreamForwardingLink(runtime, 1);
     if (runtime->peer_origin_id && !mmOriginProgressKeepUnlinked(runtime->peer_origin_id)) {
         mmCoverForgetOrigin(runtime->peer_origin_id);
-        if (!mmClusterProto()) dictDelete(server.mm_origin_progress, runtime->peer_origin_id);
+        if (!mmClusterProto()) mmOriginProgressRemove(runtime->peer_origin_id);
     }
     sdsfree(runtime->peer_origin_id);
     sdsfree(runtime->mm_prev_origin_id);
@@ -4022,6 +4023,8 @@ typedef struct rreplayIdRange {
 typedef struct rreplaySeenRanges {
     rreplayIdRange *r;
     size_t n, cap;
+    unsigned long long kept;      /* Highest replay id of a progress of the origin that went (mmOriginProgressKeepSeen()). */
+    unsigned long long kept_boot; /* The boot of that progress. */
 } rreplaySeenRanges;
 
 #define RREPLAY_SEEN_MAX_RANGES 65536
@@ -4150,6 +4153,7 @@ static void rreplaySeenMerge(sds origin, rreplayIdRange *add, size_t n) {
 static void rreplaySeenPrune(sds origin, unsigned long long upto) {
     rreplaySeenRanges *s = rreplaySeenRangesOf(origin, 0);
     if (s == NULL) return;
+    if (s->kept <= upto) s->kept = 0;
     size_t first = 0;
     while (first < s->n && s->r[first].hi <= upto) first++;
     memmove(s->r, s->r + first, sizeof(*s->r) * (s->n - first));
@@ -4446,6 +4450,36 @@ static void mmOriginProgressDirect(client *c, unsigned long long replay_id, uint
 static int mmOriginProgressIsCopy(sds origin, unsigned long long replay_id) {
     mmOriginProgress *p = mmOriginProgressLookup(origin, 0);
     return p != NULL && p->direct && p->boot != 0 && replay_id <= p->replay_id;
+}
+
+/* The progress p of an origin goes, or stops being direct: mmOriginProgressIsCopy() then finds no copy of its frames up
+ * to its replay id, and the processed ranges below it are gone (rreplaySeenPrune()). Keep these replay ids as a range of
+ * processed replay ids. A copy of such a frame can still come (a relay, a resend on a new link, the queue of a node that
+ * was cut off), also of a retired origin. Without the range it was applied again: a partial write whose log entry the GC
+ * removed (a counter) changed the value two times. The range goes with the other ranges of the origin when a new boot of
+ * the origin is not higher (mmOriginProgressBoot()). */
+static void mmOriginProgressKeepSeen(sds origin, const mmOriginProgress *p) {
+    if (p == NULL || !p->direct || p->boot == 0 || p->replay_id == 0) return;
+    rreplayIdRange r = {1, p->replay_id};
+    rreplaySeenMerge(origin, &r, 1);
+    rreplaySeenRanges *s = rreplaySeenRangesOf(origin, 1);
+    if (p->replay_id > s->kept) {
+        s->kept = p->replay_id;
+        s->kept_boot = p->boot;
+    }
+}
+
+/* Remove the progress of an origin (mmOriginProgressKeepSeen() first). */
+static void mmOriginProgressRemove(sds origin) {
+    mmOriginProgressKeepSeen(origin, mmOriginProgressLookup(origin, 0));
+    dictDelete(server.mm_origin_progress, origin);
+}
+
+/* Return 1 if a progress of another boot of the origin that went processed the replay id boot or a higher one: the
+ * replay ids of the origin went back (mmOriginProgressBoot()). */
+static int mmOriginKeptAbove(sds origin, unsigned long long boot) {
+    rreplaySeenRanges *s = rreplaySeenRangesOf(origin, 0);
+    return s != NULL && s->kept != 0 && s->kept_boot != boot && boot <= s->kept;
 }
 
 /* The replay ids of origin went back (a restart without its last data): its clock can also have gone back, so its new
@@ -4759,6 +4793,11 @@ static int mmOriginProgressBoot(client *c, const char *value) {
             p->replay_id = boot - 1;
             rreplayDedupForgetOrigin(origin, boot);
             mmDataCoverDrop(origin, p);
+        } else if (mmOriginKeptAbove(origin, boot)) {
+            serverLog(LL_WARNING, "Origin %s started with replay id %llu, not higher than the replay ids of its earlier progress on this node. Its processed replay ids are forgotten.",
+                      origin, boot);
+            rreplayDedupForgetOrigin(origin, boot);
+            mmDataCoverDrop(origin, p);
         }
         mmOriginHoleDrop(origin, p);
     }
@@ -4900,7 +4939,7 @@ static void replicationMMPeerLinkClosed(client *c) {
     }
     serverLog(LL_NOTICE, "Origin %s: its last forward link to this node stopped, and it is not an upstream now. Its progress is removed.", origin);
     mmCoverForget(origin, p);
-    dictDelete(server.mm_origin_progress, origin);
+    mmOriginProgressRemove(origin);
 }
 
 static void mmOriginProgressRelayed(sds origin) {
@@ -8626,7 +8665,7 @@ static void mmOriginProgressCron(void) {
         }
         if (old || retired) {
             mmCoverForget(dictGetKey(de), p);
-            dictDelete(server.mm_origin_progress, dictGetKey(de));
+            mmOriginProgressRemove(dictGetKey(de));
         }
     }
     dictReleaseIterator(di);
@@ -21290,7 +21329,7 @@ static void mmClusterUnlinkReceive(sds origin, unsigned long long claim) {
     if (p == NULL) return;
     serverLog(LL_NOTICE, "Origin %s removed its link to this node (clock %llu): its progress is removed.", origin, claim);
     mmCoverForget(origin, p);
-    dictDelete(server.mm_origin_progress, origin);
+    mmOriginProgressRemove(origin);
 }
 
 /* The state of this node for the reply to REPLCONF mm-unlink-peer from origin:
@@ -21324,7 +21363,7 @@ static void mmClusterUnlinkPeerDone(valkeyUpstreamRuntime *runtime) {
     serverLog(LL_NOTICE, "Origin %s has no link to this node and no frame in flight: its progress is removed with the link %s:%d.",
               runtime->peer_origin_id, runtime->host, runtime->port);
     mmCoverForget(runtime->peer_origin_id, p);
-    dictDelete(server.mm_origin_progress, runtime->peer_origin_id);
+    mmOriginProgressRemove(runtime->peer_origin_id);
 }
 
 /* ---- Synced origins and repair after a restart or a promotion (008 C7) ---- */
@@ -21387,7 +21426,7 @@ static void mmClusterPeerOrigin(valkeyUpstreamRuntime *runtime, sds origin) {
         mmOriginProgress *old = mmOriginProgressLookup(prev, 0);
         if (old) {
             mmCoverForget(prev, old);
-            dictDelete(server.mm_origin_progress, prev);
+            mmOriginProgressRemove(prev);
         }
         mmClusterSyncedRemove(prev);
         mmSlotAppliedForget(prev);
@@ -21425,7 +21464,7 @@ static void mmClusterDropOrigin(sds origin, mmOriginProgress *p, const char *why
     sds id = sdsdup(origin);
     serverLog(LL_NOTICE, "Origin %s: %s. Its progress is removed.", id, why);
     mmCoverForget(id, p);
-    dictDelete(server.mm_origin_progress, id);
+    mmOriginProgressRemove(id);
     mmClusterSyncedRemove(id);
     mmSlotAppliedForget(id);
     sdsfree(id);
@@ -26072,6 +26111,7 @@ static void mmPeerClusterRemoveRuntimes(mmPeerCluster *pc) {
         if (runtime->mm_cluster == pc) {
             mmOriginProgress *p = runtime->peer_origin_id ? mmOriginProgressLookup(runtime->peer_origin_id, 0) : NULL;
             if (p && mmClusterProto()) {
+                mmOriginProgressKeepSeen(runtime->peer_origin_id, p);
                 p->direct = 0;
                 p->updated = server.unixtime;
                 mmFlowReplicasLinked(runtime->peer_origin_id, 0);
@@ -36780,7 +36820,7 @@ static void mmOriginForgetCommand(client *c) {
     mmLinkStateEvaluate();
     if (p) {
         mmCoverForget(origin, p);
-        dictDelete(server.mm_origin_progress, origin);
+        mmOriginProgressRemove(origin);
     }
     serverLog(LL_NOTICE, "MM link state: origin %s is forgotten (MULTIMASTER FORGET): its progress is removed, and the retired record goes to all nodes.", origin);
     sdsfree(origin);

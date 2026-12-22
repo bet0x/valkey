@@ -2291,3 +2291,90 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
     }
 }
 }
+
+# A fake peer link of server level lvl in db 9: a forward link of origin with its boot, or a relay (origin {}).
+proc mmpg_link {lvl origin boot} {
+    set c [valkey_deferring_client $lvl]
+    set cmds [list {select 9} {replconf capa rreplay-peer}]
+    if {$origin ne {}} {lappend cmds [list replconf uuid $origin] [list replconf mm-boot $boot]}
+    foreach cmd $cmds {
+        $c {*}$cmd
+        assert_equal OK [$c read]
+    }
+    return $c
+}
+
+# Send INCRBY d of key as MMOP frames with the replay ids rids on the link c, at the clock ts + rid.
+proc mmpg_incr {c origin rids key d ts} {
+    foreach i $rids {$c rreplay $origin 9 $i [expr {$ts + $i}] MMOP $key [expr {$ts + $i}] $origin INCRBY $d}
+    mm_peer_acks $c $rids
+}
+
+# Push the frames of origin out of the dedupe window of the node of the relay link c.
+proc mmpg_flush_window {c other ts} {
+    set ids {}
+    for {set i 1} {$i <= 10001} {incr i} {lappend ids $i}
+    foreach i $ids {$c rreplay $other 9 $i [expr {$ts + $i}] SET mm:gone:w $i}
+    mm_peer_acks $c $ids
+}
+
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    test {MM progress: a copy of a partial write of an origin whose progress went is not applied again, also on a node that syncs from this node} {
+        set A [srv -1 client]
+        set B [srv 0 client]
+        $A select 9
+        $B select 9
+        set origin 7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d
+        set ts [clock microseconds]
+        set direct [mmpg_link -1 $origin 1]
+        set relay [mmpg_link -1 {} 0]
+        mmpg_incr $direct $origin {1 2 3} mm:gone:c 5 $ts
+        assert_equal 15 [$A get mm:gone:c]
+        $direct close
+        mmpg_flush_window $relay 7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e $ts
+        wait_for_condition 150 100 {![catch {$A multimaster forget $origin}]} else {
+            fail "the origin was not forgotten"
+        }
+        assert_equal OK [$A debug mm-ops-gc [expr {$ts + 1000000}]]
+        assert_equal 0 [$A debug mm-ops-digest mm:gone:c]
+        set dropped [status $A rreplay_range_dropped]
+        mmpg_incr $relay $origin {2} mm:gone:c 5 $ts
+        assert_equal 15 [$A get mm:gone:c]
+        assert_equal [expr {$dropped + 1}] [status $A rreplay_range_dropped]
+        $relay close
+
+        $B replicaof add [srv -1 host] [srv -1 port]
+        wait_for_condition 100 100 {[status $B master_link_status] eq {up} && [$B get mm:gone:c] eq {15}} else {
+            fail "B did not sync from A"
+        }
+        set relayB [mmpg_link 0 {} 0]
+        set dropped [status $B rreplay_range_dropped]
+        mmpg_incr $relayB $origin {3} mm:gone:c 5 $ts
+        assert_equal 15 [$B get mm:gone:c]
+        assert_equal [expr {$dropped + 1}] [status $B rreplay_range_dropped]
+        $relayB close
+    }
+
+    test {MM progress: a new process of an origin whose progress went, with lower replay ids, gets its new frames applied} {
+        set A [srv -1 client]
+        $A select 9
+        set origin 7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f
+        set ts [clock microseconds]
+        set direct [mmpg_link -1 $origin 1]
+        mmpg_incr $direct $origin {1 2 3} mm:gone:d 5 $ts
+        $direct close
+        set age [lindex [$A config get mvcc-tombstone-max-age] 1]
+        $A config set mvcc-tombstone-max-age 1
+        wait_for_condition 100 100 {![string match "*id=$origin*" [$A info multimaster]]} else {
+            fail "the progress of the origin did not go"
+        }
+        $A config set mvcc-tombstone-max-age $age
+        set direct [mmpg_link -1 $origin 2]
+        wait_for_log_messages -1 [list "*Origin $origin started with replay id 2, not higher than the replay ids of its earlier progress*"] 0 100 100
+        mmpg_incr $direct $origin {2} mm:gone:d 7 [clock microseconds]
+        assert_equal 22 [$A get mm:gone:d]
+        $direct close
+    }
+}
+}
