@@ -1365,6 +1365,14 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 # In a chain A->B->C, C gets the frames of A only from B (P, the primary of C, has no other link). B tells C the data
 # cover of A that its frames on the link carry (REPLCONF mm-relay-data): the data cover of A on C moves without a merge,
 # and a repair of the frames that B lost for C sends only the keys of the lost frames.
+# The test waits for the claims of C on P before it closes the links of C: the runs of a link hold only after the
+# upstream told its process (+MMRELAYDATA, asked at the first clock heartbeat of the link), and a new link before that
+# ends them. B writes only once, so its run does not start again, and the full sync of P from C then has all keys.
+proc mm_rd_cover_at_max {r id} {
+    set p [mm_progress $r $id]
+    expr {[dict exists $p data_cover] && [dict get $p max_clock] > 0 && [dict get $p data_cover] >= [dict get $p max_clock]}
+}
+
 start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
 start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
 start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
@@ -1409,6 +1417,12 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
             fail "the data cover of A on C did not get to its writes: [$nodeC dbsize] [mm_progress $nodeC $idA]"
         }
         assert_morethan [status $nodeC mm_data_cover_relay_raises] 0
+        set idB [mm_origin_id $nodeB]
+        wait_for_condition 100 100 {
+            [mm_rd_cover_at_max $nodeP $idA] && [mm_rd_cover_at_max $nodeP $idB]
+        } else {
+            fail "the claims of C did not move the data covers of A and B on P: [mm_progress $nodeP $idA] [mm_progress $nodeP $idB]"
+        }
 
         $nodeB config set rreplay-pending-max-entries 5
         $nodeC config set requirepass mmtestpass
