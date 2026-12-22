@@ -304,13 +304,13 @@ tags {"multimaster external:skip cluster"} {
         }
     }
 
-    # Cluster A: R0 and R1 primaries, R2 writer replica of R0, R3 writer replica of R1. Cluster B: R4 primary.
+    # Cluster A: R0 and R1 primaries, R2 writer replica of R0, R3 replica of R1. Cluster B: R4 primary.
     # R0 gets the claims of R2 and sends them to R4 (relay claims). After a slot migration, R1 carries a frame of R2 to
     # R4 while the link of R1 to R4 is down: R4 must keep the tombstone that the frame needs.
     mm_start_two_clusters 2 2 1 0 {} {
         test "MM writer replica: a peer node keeps a tombstone until a frame of a writer replica that another node carries arrives" {
             R 4 CONFIG SET multi-master-peers-map-interval 1
-            mm_wr_on {2 3}
+            mm_wr_on {2}
             set w [mm_wr_client 2]
             set slot 600
             set k [mm_key_in_slot "carry" $slot]
@@ -354,6 +354,33 @@ tags {"multimaster external:skip cluster"} {
             assert_equal 0 [R 1 EXISTS $k]
             assert_equal 1 $kept
             assert_equal 1 $carried
+            $w close
+        }
+    }
+
+    # Cluster A: R0 and R1 primaries, R2 writer replica of R0. Cluster B: R3 primary. R0 sends relay claims for the
+    # origin of R2 to R3. R1 has no writer replica and relays nothing, so R3 removes the tombstones of the slots of R1
+    # by progress (008 C14 rule 9).
+    mm_start_two_clusters 2 1 1 0 {} {
+        test "MM writer replica: a peer node removes the tombstones of the slots of a primary without writer replicas by progress" {
+            mm_wr_on {2}
+            set w [mm_wr_client 2]
+            assert_equal OK [$w SET [mm_key_in_slot "wr" 600] v]
+            wait_for_condition 200 50 {
+                [getInfoProperty [R 3 INFO multimaster] mm_cluster_relayed_origins] >= 1
+            } else {
+                fail "R3 does not get the relay claims of R0: [R 3 INFO multimaster]"
+            }
+            set k [mm_key_in_slot "gc" 10000]
+            R 1 SET $k v
+            wait_for_condition 200 50 { [R 3 GET $k] eq "v" } else { fail "the write of R1 did not reach R3" }
+            R 1 DEL $k
+            wait_for_condition 200 50 { [R 3 EXISTS $k] == 0 } else { fail "the delete of R1 did not reach R3" }
+            wait_for_condition 300 100 {
+                [s -3 mvcc_key_clock_entries] == [R 3 DBSIZE]
+            } else {
+                fail "R3 keeps the tombstone of a slot of R1: [R 3 INFO multimaster]"
+            }
             $w close
         }
     }

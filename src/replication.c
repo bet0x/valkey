@@ -22629,7 +22629,8 @@ static const mmRelayGcRange *mmRelayGcRangeOf(mmRelayClaimSet *set, int slot) {
  * an owner that sends nothing (a pause, a slow link) are held, not dropped. No wall clock of another node is used. A
  * value of this node, of a node of the map skip, or with an age above MM_RELAY_GC_TTL_MS (a source that left, or a
  * copy that went round a ring of relays) is not added. If o has no relay GC value for the slot but relays is 1 (a node
- * of pc sends relay claims to this node), the value of o is 0: the GC of the slot waits for the value. */
+ * of pc relays the frames of another peer cluster to this node), the value of o is 0: the GC of the slot waits for
+ * the value. */
 static void mmRelayGcAddOwner(mmRelayGcSources *src, mmPeerCluster *pc, int o, mmRelayClaimSet *set, mmOriginProgress *p, int slot, int relays, const mmPeerCluster *skip, monotime now) {
     const char *self = mmRelayOwnNode();
     mmRelayGcSourceAdd(src, pc->nodes[o].id, p && p->peer_gc_known ? p->peer_gc_clock : 0, 0);
@@ -22649,8 +22650,21 @@ static void mmRelayGcAddOwner(mmRelayGcSources *src, mmPeerCluster *pc, int o, m
     }
 }
 
+/* Return 1 if the relay claim set of a node of the peer cluster pc has an origin that is not of pc: the node relays the
+ * frames of another peer cluster to this node. The writer origins of pc (008 C15) are of pc. An origin whose cluster is
+ * not known counts as of another cluster. */
+static int mmRelayClaimsForeign(mmRelayClaimSet *set, mmPeerCluster *pc) {
+    if (set == NULL || dictSize(set->claims) == 0) return 0;
+    int foreign = 0;
+    dictIterator *di = dictGetIterator(set->claims);
+    dictEntry *de;
+    while (!foreign && (de = dictNext(di)) != NULL) foreign = mmClusterOfOriginCached(dictGetKey(de)) != pc;
+    dictReleaseIterator(di);
+    return foreign;
+}
+
 /* The GC state of the nodes of the map of a peer cluster: for each node its progress and its relay claim set. relays
- * is 1 if a node of the map sends relay claims to this node. */
+ * is 1 if a node of the map relays the frames of another peer cluster to this node (mmRelayClaimsForeign()). */
 typedef struct mmRelayGcCluster {
     mmPeerCluster *pc;
     mmOriginProgress **progress;
@@ -22669,7 +22683,7 @@ static void mmRelayGcClusterInit(mmRelayGcCluster *gc, mmPeerCluster *pc) {
         if (r == NULL || r->peer_origin_id == NULL) continue;
         gc->progress[i] = mmOriginProgressLookup(r->peer_origin_id, 0);
         gc->sets[i] = mmRelayClaimSetOf(r->peer_origin_id);
-        if (gc->sets[i] && dictSize(gc->sets[i]->claims) > 0) gc->relays = 1;
+        if (!gc->relays) gc->relays = mmRelayClaimsForeign(gc->sets[i], pc);
     }
 }
 
