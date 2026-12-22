@@ -5515,7 +5515,8 @@ static robj *mmoLoadStringPayload(robj *payload) {
 
 /* Before the fold of a peer (MMFOLD with the DUMP payload of a string without a TTL) on a key with newer entries from
  * pos (mmOpsSaveNewer()): if the fold keeps them without a rewind (mmoFoldDirectOk()) and their undo records on a copy
- * of the value give the value of the fold, remove them from the log without an undo. *e and *n get them, *now a copy of
+ * of the value give the value of the fold, remove them from the log without an undo. The undo of a counter write gives
+ * an integer encoded value: the compare uses the string value of each encoding. *e and *n get them, *now a copy of
  * the current value. Return 1 if so. The value of the key after the fold and the runs of the entries is then the
  * current value (mmoFoldKept()). Else return 0 and change nothing: the entries go back with an undo and a run of
  * each. */
@@ -5527,8 +5528,7 @@ static int mmoFoldKeeps(mmoKey *k, size_t pos, robj *payload, mmoEntry ***e, siz
     robj *at = createRawStringObject(objectGetVal(dec), sdslen(objectGetVal(dec)));
     long long expire = -1;
     for (size_t i = k->n; i > pos && at; i--) at = mmoUndoOnValue(at, &expire, mmoAt(k, i - 1), k->key, k->dbid);
-    int same = at && sdslen(objectGetVal(at)) == sdslen(objectGetVal(fold)) &&
-               memcmp(objectGetVal(at), objectGetVal(fold), sdslen(objectGetVal(fold))) == 0;
+    int same = at && at->type == OBJ_STRING && equalStringObjects(at, fold);
     if (at) decrRefCount(at);
     decrRefCount(fold);
     if (!same) {

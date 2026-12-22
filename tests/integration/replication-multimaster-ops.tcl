@@ -3507,6 +3507,37 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         r del o:pd o:pd-seq o:pe
     }
 
+    test {MM ops: the fold of a peer on a counter with newer INCRBY entries compares the integer value without a crash} {
+        set t [expr {[clock microseconds] - 5000000}]
+        set frames [list "$t SET KEY 100"]
+        set at 100
+        for {set i 1} {$i <= 30} {incr i} {
+            lappend frames "[expr {$t + 10 * $i}] OP INCRBY $i"
+            if {$i <= 20} {incr at $i}
+        }
+        foreach k {o:pi o:pi-seq o:pj} {mmo_apply $peer $k $frames}
+        set direct [status r mm_ops_peer_folds_direct]
+        set base [status r mm_ops_entries]
+        set undone [status r mm_ops_undone]
+        mmo_fold $peer o:pi [expr {$t + 200}] "~$::mmo_origin2" $at
+        assert_equal [expr {$direct + 1}] [status r mm_ops_peer_folds_direct]
+        assert_equal $undone [status r mm_ops_undone]
+        assert_equal [expr {$base - 20}] [status r mm_ops_entries]
+        assert_equal [r get o:pi-seq] [r get o:pi]
+        mmo_fold $peer o:pj [expr {$t + 200}] "~$::mmo_origin2" 7
+        assert_equal [expr {$direct + 1}] [status r mm_ops_peer_folds_direct]
+        assert_equal [expr {7 + 21 + 22 + 23 + 24 + 25 + 26 + 27 + 28 + 29 + 30}] [r get o:pj]
+        mmo_apply $peer o:pi [list "[expr {$t + 255}] OP INCRBY 1000"]
+        mmo_apply $peer o:pi-seq [list "[expr {$t + 255}] OP INCRBY 1000"]
+        assert_equal [r get o:pi-seq] [r get o:pi]
+        r debug loadaof
+        r select 9
+        assert_equal [r get o:pi-seq] [r get o:pi]
+        assert_equal OK [r debug mm-digest-check]
+        assert_equal OK [r debug mm-ops-check]
+        r del o:pi o:pi-seq o:pj
+    }
+
     test {MM ops: the entries that a fold removes are freed in later event loop iterations} {
         set t [expr {[clock microseconds] - 5000000}]
         set frames [list "$t SET KEY base"]
