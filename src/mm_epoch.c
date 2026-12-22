@@ -68,6 +68,7 @@ typedef struct mmePending {
 
 typedef struct mmeKey {
     int excluded;
+    int old;
     uint64_t before;
 } mmeKey;
 
@@ -78,7 +79,9 @@ typedef struct mmeEpoch {
     int has_pend;
     uint64_t *flushed;
     uint64_t *pend;
+    uint64_t *before;
     dict *keys;
+    list *old;
 } mmeEpoch;
 
 typedef struct mmeResult {
@@ -133,6 +136,7 @@ static struct {
     unsigned long long flushes;
     unsigned long long slices;
     unsigned long long restarts;
+    unsigned long long close_keys;
     int sliced;
 } mme;
 
@@ -476,8 +480,12 @@ static uint64_t mmeContrib(sds mk, long long j) {
 /* ---------------------------------------------------------------------------------------------------------------- */
 
 static void mmeEpochFree(mmeEpoch *e) {
-    if (e->keys) dictRelease(e->keys);
+    if (e->old) listRelease(e->old);
+    e->old = NULL;
+    if (e->keys) freeDictAsync(e->keys);
     e->keys = NULL;
+    zfree(e->before);
+    e->before = NULL;
 }
 
 static void mmeEpochInvalid(mmeEpoch *e) {
@@ -538,7 +546,27 @@ static mmeKey *mmeEpochKey(mmeEpoch *e, sds mk) {
     return de ? dictGetVal(de) : NULL;
 }
 
-static void mmeEpochKeyAdd(mmeEpoch *e, sds mk, int excluded, uint64_t before) {
+/* The frozen term before of a key of e that is not excluded goes in or out of the sum e->before. */
+static void mmeEpochBeforeToggle(mmeEpoch *e, sds mk, uint64_t before) {
+    int part = mmePartOf(mk, sdslen(mk));
+    if (part < 0 || before == 0) return;
+    if (e->before == NULL) e->before = mmeSlotArray();
+    e->before[mmePartSlot(part)] ^= before;
+}
+
+/* The key name of e (its entry k) has a key clock older than the last second before the boundary now: it can have a
+ * part in the cut (mmeContrib()). Only these keys (e->old) get the lookups at the close. A key clock that is in or after
+ * that second at each change of the key (mmeSettleKey()) only gets higher, or the key goes, so the part of such a key
+ * stays 0. */
+static void mmeEpochKeyOld(mmeEpoch *e, sds name, mmeKey *k) {
+    if (k->old) return;
+    k->old = 1;
+    if (e->old == NULL) e->old = listCreate();
+    listAddNodeTail(e->old, name);
+}
+
+/* Add the key mk with the key clock clock to e: frozen with its term before, or excluded. */
+static void mmeEpochKeyAdd(mmeEpoch *e, sds mk, uint64_t clock, int excluded, uint64_t before) {
     if (e->keys == NULL) e->keys = dictCreate(&sdsKeyHeapPointerValueDictType);
     if (dictSize(e->keys) >= MME_KEYS_MAX) {
         mmeEpochInvalid(e);
@@ -546,8 +574,20 @@ static void mmeEpochKeyAdd(mmeEpoch *e, sds mk, int excluded, uint64_t before) {
     }
     mmeKey *k = zmalloc(sizeof(*k));
     k->excluded = excluded;
+    k->old = 0;
     k->before = before;
-    dictAdd(e->keys, sdsdup(mk), k);
+    sds name = sdsdup(mk);
+    dictAdd(e->keys, name, k);
+    if (!excluded) mmeEpochBeforeToggle(e, mk, before);
+    if (mmeWin(clock) < e->j - 1) mmeEpochKeyOld(e, name, k);
+}
+
+/* After a change of the key mk with a key clock older than the last second before the boundary of e: a key of e is
+ * old (mmeEpochKeyOld()). */
+static void mmeEpochKeyChangedOld(mmeEpoch *e, sds mk) {
+    if (e->keys == NULL) return;
+    dictEntry *de = dictFind(e->keys, mk);
+    if (de) mmeEpochKeyOld(e, dictGetKey(de), dictGetVal(de));
 }
 
 /* ---------------------------------------------------------------------------------------------------------------- */
@@ -667,6 +707,7 @@ static void mmeSettleKey(sds mk, mmePending *pe) {
     int freeze[MME_TRACK] = {0}, any = 0;
     for (int i = 0; i < mme.nep; i++) {
         mmeEpoch *e = &mme.ep[i];
+        if (e->valid && wb < e->j - 1) mmeEpochKeyChangedOld(e, mk);
         if (!e->valid || pe->cause < mmeBoundary(e) || wa >= e->j - 1 || mmeEpochKey(e, mk)) continue;
         freeze[i] = 1;
         any = 1;
@@ -685,7 +726,7 @@ static void mmeSettleKey(sds mk, mmePending *pe) {
     for (int i = 0; i < mme.nep; i++) {
         if (!freeze[i] || !mme.ep[i].valid) continue;
         uint64_t before = ba != MME_NO_TTL && ba <= mme.ep[i].j - 1 ? 0 : t ^ pe->delta;
-        mmeEpochKeyAdd(&mme.ep[i], mk, 0, before);
+        mmeEpochKeyAdd(&mme.ep[i], mk, clock, 0, before);
     }
 }
 
@@ -740,7 +781,8 @@ void mmEpochWriteTouched(struct serverCommand *cmd, robj **argv, int argc, int d
             pe->stamped = 1;
         }
         if (!any) continue;
-        long long w = mmeWin(mmeClockOf(mk));
+        uint64_t clock = mmeClockOf(mk);
+        long long w = mmeWin(clock);
         if (pe && mmeWin(pe->clock) < w) w = mmeWin(pe->clock);
         for (int i = 0; i < mme.nep; i++) {
             mmeEpoch *e = &mme.ep[i];
@@ -751,10 +793,11 @@ void mmEpochWriteTouched(struct serverCommand *cmd, robj **argv, int argc, int d
             }
             mmeKey *ek = mmeEpochKey(e, mk);
             if (ts + MM_EPOCH_US >= mmeBoundary(e)) {
-                if (ek)
+                if (ek && !ek->excluded) {
                     ek->excluded = 1;
-                else if (w < e->j - 1)
-                    mmeEpochKeyAdd(e, mk, 1, 0);
+                    mmeEpochBeforeToggle(e, mk, ek->before);
+                } else if (ek == NULL && w < e->j - 1)
+                    mmeEpochKeyAdd(e, mk, clock, 1, 0);
             } else if (ek && !ek->excluded) {
                 mmeEpochInvalid(e);
             }
@@ -1311,33 +1354,27 @@ static void mmeDigestInto(mmeEpoch *e, int dbnum, const unsigned char *slots, ui
         if (mme.tot[p] && mmePartIn(p, dbnum, slots)) out[mmePartSlot(p)] ^= mme.tot[p];
     mmeIdxSum(mme.win, dbnum, slots, e->j - 1, LLONG_MAX, out);
     mmeIdxSum(mme.ex, dbnum, slots, LLONG_MIN, e->j - 1, out);
-    if (e->keys == NULL) return;
-    dictIterator *di = dictGetIterator(e->keys);
-    dictEntry *de;
-    while ((de = dictNext(di)) != NULL) {
-        sds mk = dictGetKey(de);
+    if (e->old == NULL) return;
+    listIter li;
+    listNode *ln;
+    listRewind(e->old, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        sds mk = listNodeValue(ln);
         int part = mmePartOf(mk, sdslen(mk));
         if (!mmePartIn(part, dbnum, slots)) continue;
+        mme.close_keys++;
         out[mmePartSlot(part)] ^= mmeContrib(mk, e->j);
     }
-    dictReleaseIterator(di);
 }
 
 /* The epoch digest of e for each slot in out (out[0] outside cluster mode): the sum of all parts without the keys of the
  * epoch, the frozen term of each frozen key, and the old keys of the parts that a flush after the boundary removed. */
 static void mmeEpochDigest(mmeEpoch *e, uint64_t *out) {
     mmeDigestInto(e, -1, NULL, out);
-    for (int s = 0; e->flushed && s < mmeSlots(); s++) out[s] ^= e->flushed[s];
-    if (e->keys == NULL) return;
-    dictIterator *di = dictGetIterator(e->keys);
-    dictEntry *de;
-    while ((de = dictNext(di)) != NULL) {
-        sds mk = dictGetKey(de);
-        mmeKey *k = dictGetVal(de);
-        int part = mmePartOf(mk, sdslen(mk));
-        if (!k->excluded && part >= 0) out[mmePartSlot(part)] ^= k->before;
+    for (int s = 0; s < mmeSlots(); s++) {
+        if (e->flushed) out[s] ^= e->flushed[s];
+        if (e->before) out[s] ^= e->before[s];
     }
-    dictReleaseIterator(di);
 }
 
 static void mmeReset(void) {
@@ -1488,8 +1525,8 @@ char *mmEpochInfo(char *info) {
                         "mm_epoch_skipped:%llu\r\nmm_epoch_tracked:%d\r\nmm_epoch_keys:%lu\r\nmm_epoch_windows:%d\r\n"
                         "mm_epoch_walks:%llu\r\nmm_epoch_rebuilds:%llu\r\nmm_epoch_rebuilding:%d\r\n"
                         "mm_epoch_rebuild_slices:%llu\r\nmm_epoch_rebuild_restarts:%llu\r\nmm_epoch_flushes:%llu\r\n"
-                        "mm_convergence_busy:%d\r\n",
+                        "mm_epoch_close_keys:%llu\r\nmm_convergence_busy:%d\r\n",
                         last, (unsigned long long)digest, mme.closed, mme.invalid, mme.skipped, mme.nep, keys,
                         mme.win ? (int)raxSize(mme.win) : 0, mme.walks, mme.rebuilds, mme.slicing, mme.slices,
-                        mme.restarts, mme.flushes, replicationMMConvergenceBusy());
+                        mme.restarts, mme.flushes, mme.close_keys, replicationMMConvergenceBusy());
 }

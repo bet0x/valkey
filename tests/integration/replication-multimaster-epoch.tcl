@@ -801,3 +801,52 @@ start_server [list tags {"repl external:skip"} overrides $mm_epoch_walk] {
         $r config set multi-master-epoch-rebuild-step-delay 0
     }
 }
+
+# The close of an epoch does not visit each frozen key: a new key, or a key that got a newer key clock, has no part in
+# the cut. Only the keys with an old key clock get a lookup, and the frozen keys go to the lazy free thread.
+start_server [list tags {"repl external:skip"} overrides $mm_epoch_new] {
+start_server [list overrides $mm_epoch_new] {
+    set nodeA [srv -1 client]
+    set nodeA_host [srv -1 host]
+    set nodeA_port [srv -1 port]
+    set nodeB [srv 0 client]
+    set nodeB_host [srv 0 host]
+    set nodeB_port [srv 0 port]
+
+    test {MM epoch: the close of an epoch with many new frozen keys does not visit them, and the digests stay equal} {
+        $nodeA replicaof add $nodeB_host $nodeB_port
+        $nodeB replicaof add $nodeA_host $nodeA_port
+        wait_for_condition 100 100 {
+            [status $nodeA mm_epoch_compared] > 2 && [status $nodeB mm_epoch_compared] > 2
+        } else {
+            fail "the nodes do not compare epochs"
+        }
+        $nodeA hset ep:big:h f0 v0
+        after 1500
+        set closed [status $nodeA mm_epoch_closed]
+        set visits [status $nodeA mm_epoch_close_keys]
+        set rb [valkey_deferring_client 0]
+        $rb debug sleep 3
+        after 1500
+        $nodeA eval {for i=1,50000 do server.call('set','ep:big:'..i,i) end server.call('hset','ep:big:h','f1','v1')} 0
+        assert_morethan [status $nodeA mm_epoch_keys] 50000
+        $rb read
+        $rb close
+        wait_for_condition 100 100 {
+            [status $nodeA mm_epoch_closed] > $closed + 3 && [status $nodeA mm_epoch_keys] < 50000
+        } else {
+            fail "A does not close the epochs: [$nodeA info multimaster]"
+        }
+        assert_lessthan [expr {[status $nodeA mm_epoch_close_keys] - $visits}] 100
+        wait_for_condition 100 100 {
+            [$nodeA debug digest] eq [$nodeB debug digest] && [status $nodeA mm_epoch_compared] > [status $nodeA mm_epoch_closed] - 20
+        } else {
+            fail "A and B differ"
+        }
+        foreach r [list $nodeA $nodeB] {
+            assert_equal 0 [status $r mm_epoch_mismatches]
+            assert_equal OK [$r debug mm-digest-check]
+        }
+    }
+}
+}

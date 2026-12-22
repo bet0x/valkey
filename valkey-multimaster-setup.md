@@ -447,6 +447,8 @@ Other fields (among others):
   walk that computes the terms again runs), `mm_epoch_rebuild_slices` and `mm_epoch_rebuild_restarts` (slices of
   that walk, and walks that a flush, a load or a merge started again; latency event `mm-epoch-rebuild` with
   `latency-monitor-threshold`), `mm_convergence_busy`,
+  `mm_epoch_close_keys` (keys of the open epochs with an old key clock that the close of an epoch looked up: a new
+  key or a key with a newer key clock has no part in the cut, and the close does not visit it),
   `mm_epoch_compared` and `mm_epoch_mismatches` (epoch digests of peers compared with the digest of this node, and
   the compared digests that were different)
 - `rreplay_progress_dropped`, `rreplay_range_dropped`: copies of frames that this node dropped, by the progress of the
