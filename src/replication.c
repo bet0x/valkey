@@ -75,6 +75,7 @@ void dualChannelSetupMainConnForPsync(connection *conn);
 int dualChannelSyncHandleRdbLoadCompletion(int disk_based_sync);
 static void dualChannelFullSyncWithPrimary(connection *conn);
 void syncWithPrimary(connection *conn);
+static void mmSkipRecord(const char *origin, unsigned long long replay_id, long long before, const char *src, unsigned long long src_boot);
 static int mmClusterFrameMoved(valkeyUpstreamRuntime *runtime, const char *line, size_t len);
 static void mmClusterForgetRuntime(valkeyUpstreamRuntime *runtime);
 static int mmKeySlot(robj *key);
@@ -20929,6 +20930,7 @@ static void mmPublishOriginate(robj **argv, int argc, int sharded) {
  * from the stream). A multi-master node publishes a message of another origin once (mmPublishSeen()), sends it to its
  * own replication stream (not as a proxy of the stream of its primary: a copy that came first on another link must
  * reach the plain replicas too), and to its upstreams if the mesh is not closed, as RREPLAY relays a frame.
+ * With multi-master-no-forward it goes only to the stream, and the multi-master replicas get a marker in its place.
  * In cluster mode the message comes from a peer cluster: the node publishes it on its cluster bus (its replicas get it
  * there) and does not send it to other nodes. A standalone node with multi-master-peers sends it only to its replication
  * stream (its plain replicas). There is no reply. */
@@ -20962,8 +20964,11 @@ void mmpublishCommand(client *c) {
     server.mm_publish_received++;
     if (from_primary) c->flag.skip_stream_proxy = 1;
     if (mmClusterProto() && clientIsRReplayPeerLink(c) && c->repl_data->replica_uuid) mmClusterRelayPublish(c, sharded);
-    if (server.cluster_enabled || server.multi_master_no_forward) return;
-    mmPublishSend(c->argv, c->argc, c, 1, 1, !mmStandalonePeers() && !mmOriginProgressMeshIsClosed());
+    if (server.cluster_enabled) return;
+    long long fed_from = server.primary_repl_offset;
+    mmPublishSend(c->argv, c->argc, c, 1, 1,
+                  !server.multi_master_no_forward && !mmStandalonePeers() && !mmOriginProgressMeshIsClosed());
+    if (server.multi_master_no_forward) mmSkipRecord(origin, 0, fed_from, NULL, 0);
 }
 
 /* Add a frame of another origin of a removed upstream to the frames of runtime that wait for room in its queue
@@ -30893,9 +30898,10 @@ typedef struct mmSkipEntry {
     uint32_t len;
     uint32_t origin; /* Index in mm_skip_origins. */
     uint32_t src;    /* The primary whose stream brought the frame: its index in mm_skip_origins + 1, 0 if none. */
+    uint8_t nofwd;   /* A frame of another origin fed with multi-master-no-forward: only for the plain replicas. */
 } mmSkipEntry;
 
-static mmSkipEntry *mm_skip_ring = NULL; /* The frames of the stream of origins of replicas with mm_skip_boot. */
+static mmSkipEntry *mm_skip_ring = NULL; /* The frames of the stream that a replica with mm_skip_boot can leave out. */
 static size_t mm_skip_cap = 0, mm_skip_head = 0, mm_skip_count = 0;
 static sds *mm_skip_origins = NULL;
 static unsigned long long *mm_skip_src_boot = NULL; /* For each origin: the process of its entries with src (+MMBOOT). */
@@ -30904,6 +30910,8 @@ static unsigned long long mm_skip_frames = 0;      /* Own frames of a replica le
 static unsigned long long mm_skip_bytes = 0;       /* Their bytes. */
 static unsigned long long mm_loop_skip_frames = 0; /* Frames left out of the stream of a replica that put them into its stream. */
 static unsigned long long mm_loop_skip_bytes = 0;  /* Their bytes. */
+static unsigned long long mm_nofwd_skip_frames = 0; /* Frames of other origins left out by multi-master-no-forward. */
+static unsigned long long mm_nofwd_skip_bytes = 0;  /* Their bytes. */
 static unsigned long long mm_skip_markers = 0;     /* REPLCONF mm-skip markers sent in their place. */
 static unsigned long long mm_rx_skip_markers = 0;  /* REPLCONF mm-skip markers that came on the primary link. */
 static unsigned long long mm_rx_skip_bytes = 0;    /* The stream bytes that they left out. */
@@ -30950,10 +30958,13 @@ static uint32_t mmSkipSource(const char *src, unsigned long long boot) {
     return i + 1;
 }
 
-/* Return 1 if the replica with origin index origin and process boot does not need the index frame e: an own frame of
- * its process (the loop stop drops it), or a frame that came on its stream from the same process (it processed the
- * frame before it put it into its stream, and a process keeps its data: a full sync of a multi-master node merges). */
+/* Return 1 if the replica with origin index origin (-1: none) and process boot does not get the index frame e: an own
+ * frame of its process (the loop stop drops it), a frame that came on its stream from the same process (it processed
+ * the frame before it put it into its stream, and a process keeps its data: a full sync of a multi-master node merges),
+ * or a frame of another origin fed with multi-master-no-forward (the node does not relay to multi-master replicas). */
 static int mmSkipLeftOut(const mmSkipEntry *e, int origin, unsigned long long boot) {
+    if (e->nofwd) return 1;
+    if (origin < 0) return 0;
     if ((int)e->origin == origin && e->replay_id >= boot) return 1;
     return e->src == (uint32_t)origin + 1 && mm_skip_src_boot[origin] == boot;
 }
@@ -30973,13 +30984,17 @@ static int mmSkipReplicaOfOrigin(const char *origin) {
 
 /* A frame of origin went into the stream from the offset before + 1 to server.primary_repl_offset. src: the primary
  * whose stream brought it and the boot of its process (NULL and 0: another link, or not known). Note it if a replica
- * with this origin, or with the origin src, takes the stream without its own frames. */
+ * with this origin, or with the origin src, takes the stream without its own frames. With multi-master-no-forward
+ * note each frame: the multi-master replicas, also the ones that connect later with a partial sync, get a marker in
+ * its place, and only the plain replicas get it. Not in cluster mode or with multi-master-peers: there a replica is
+ * never a peer (the peers have peer links only), so each replica gets each frame. */
 static void mmSkipRecord(const char *origin, unsigned long long replay_id, long long before, const char *src, unsigned long long src_boot) {
     if (!server.active_replica || !server.multi_master || server.repl_backlog == NULL) return;
     long long len = server.primary_repl_offset - before;
     if (len <= 0 || len > UINT32_MAX || !strcasecmp(origin, server.mm_origin_id)) return;
+    int nofwd = server.multi_master_no_forward && !mmClusterProto();
     int via_src = src && src[0] && src_boot && mmSkipReplicaOfOrigin(src);
-    if (!via_src && !mmSkipReplicaOfOrigin(origin)) return;
+    if (!nofwd && !via_src && !mmSkipReplicaOfOrigin(origin)) return;
     mmSkipTrim();
     if (mm_skip_count) {
         mmSkipEntry *last = mmSkipAt(mm_skip_count - 1);
@@ -31000,6 +31015,7 @@ static void mmSkipRecord(const char *origin, unsigned long long replay_id, long 
     e->replay_id = replay_id;
     e->origin = (uint32_t)mmSkipOriginIndex(origin);
     e->src = 0;
+    e->nofwd = (uint8_t)nofwd;
     mm_skip_count++;
     if (via_src) e->src = mmSkipSource(src, src_boot);
 }
@@ -31085,7 +31101,7 @@ static int mmSkipPlanBytes(mmSkipPlan *p, int iovmax, mmSkipWalk *w, long long o
 }
 
 /* Plan the next write to the replica c, up to last_node/last_pos (NULL: no stream bytes may go now). The plan leaves
- * out each run of frames that the replica has (mmSkipLeftOut()), and puts a marker "REPLCONF mm-skip <n>" in its place,
+ * out each run of frames that the replica does not get (mmSkipLeftOut()), and puts a marker "REPLCONF mm-skip <n>" in its place,
  * so the replica counts the offset of this stream as before. A run that is not longer than its marker goes in full. Return 0 if the plan has no marker: the normal write sends the bytes. */
 int replicationMMSkipPlan(client *c, listNode *last_node, size_t last_pos) {
     ClientReplicationData *rd = c->repl_data;
@@ -31115,6 +31131,8 @@ int replicationMMSkipPlan(client *c, listNode *last_node, size_t last_pos) {
         p->frames[0] = 0;
         p->loop_frames[0] = 0;
         p->loop_bytes[0] = 0;
+        p->nofwd_frames[0] = 0;
+        p->nofwd_bytes[0] = 0;
         p->marker[0] = 1;
         p->iovcnt = 1;
         p->total = rd->mm_skip_pending;
@@ -31133,7 +31151,7 @@ int replicationMMSkipPlan(client *c, listNode *last_node, size_t last_pos) {
         for (uint32_t i = 0; i < mm_skip_norigins && origin < 0; i++)
             if (!strcasecmp(mm_skip_origins[i], rd->replica_uuid)) origin = (int)i;
     }
-    size_t i = origin >= 0 ? mmSkipFind(pos) : mm_skip_count;
+    size_t i = origin >= 0 || (active && server.multi_master_no_forward) ? mmSkipFind(pos) : mm_skip_count;
     while (i < mm_skip_count) {
         mmSkipEntry *e = mmSkipAt(i);
         if (e->start >= limit) break;
@@ -31146,12 +31164,16 @@ int replicationMMSkipPlan(client *c, listNode *last_node, size_t last_pos) {
             break;
         }
         long long from = e->start, to = e->start + e->len;
-        uint32_t loop_frames = 0;
-        long long loop_bytes = 0;
+        uint32_t loop_frames = 0, nofwd_frames = 0;
+        long long loop_bytes = 0, nofwd_bytes = 0;
         size_t j = i;
         while (1) {
             mmSkipEntry *n = mmSkipAt(j);
-            if ((int)n->origin != origin || n->replay_id < rd->mm_skip_boot) {
+            int own = (int)n->origin == origin && n->replay_id >= rd->mm_skip_boot;
+            if (!own && n->nofwd) {
+                nofwd_frames++;
+                nofwd_bytes += n->len;
+            } else if (!own) {
                 loop_frames++;
                 loop_bytes += n->len;
             }
@@ -31179,6 +31201,8 @@ int replicationMMSkipPlan(client *c, listNode *last_node, size_t last_pos) {
         p->frames[p->iovcnt] = (uint32_t)(j - i);
         p->loop_frames[p->iovcnt] = loop_frames;
         p->loop_bytes[p->iovcnt] = loop_bytes;
+        p->nofwd_frames[p->iovcnt] = nofwd_frames;
+        p->nofwd_bytes[p->iovcnt] = nofwd_bytes;
         p->marker[p->iovcnt] = 1;
         p->total += (size_t)marker_len;
         p->iovcnt++;
@@ -31220,10 +31244,12 @@ long long replicationMMSkipPlanWritten(client *c, ssize_t written) {
         }
         adv += p->adv[k];
         if (p->adv[k]) {
-            mm_skip_frames += p->frames[k] - p->loop_frames[k];
-            mm_skip_bytes += (unsigned long long)(p->adv[k] - p->loop_bytes[k]);
+            mm_skip_frames += p->frames[k] - p->loop_frames[k] - p->nofwd_frames[k];
+            mm_skip_bytes += (unsigned long long)(p->adv[k] - p->loop_bytes[k] - p->nofwd_bytes[k]);
             mm_loop_skip_frames += p->loop_frames[k];
             mm_loop_skip_bytes += (unsigned long long)p->loop_bytes[k];
+            mm_nofwd_skip_frames += p->nofwd_frames[k];
+            mm_nofwd_skip_bytes += (unsigned long long)p->nofwd_bytes[k];
             mm_skip_markers++;
         }
         if (left < len) {
@@ -31267,10 +31293,13 @@ sds replicationMMSkipInfo(sds info) {
                         "mm_echo_skip_index:%zu\r\n"
                         "mm_loop_skip_frames:%llu\r\n"
                         "mm_loop_skip_bytes:%llu\r\n"
+                        "mm_nofwd_skip_frames:%llu\r\n"
+                        "mm_nofwd_skip_bytes:%llu\r\n"
                         "mm_rx_skip_markers:%llu\r\n"
                         "mm_rx_skip_bytes:%llu\r\n",
                         mm_skip_frames, mm_skip_bytes, mm_skip_markers, mm_skip_count, mm_loop_skip_frames,
-                        mm_loop_skip_bytes, mm_rx_skip_markers, mm_rx_skip_bytes);
+                        mm_loop_skip_bytes, mm_nofwd_skip_frames, mm_nofwd_skip_bytes, mm_rx_skip_markers,
+                        mm_rx_skip_bytes);
 }
 
 /* RREPLAY <origin-uuid> <dbid> <replay-id> [<mvcc-ts>] <command> [arg ...]
@@ -31279,8 +31308,10 @@ sds replicationMMSkipInfo(sds info) {
  * Accepted from replication links and from internal multi-master peer links.
  * The command executes the payload command locally and relays the original RREPLAY frame itself:
  * - the wrapper is never propagated by call()
- * - from the primary link, commandProcessed() proxies the applied stream bytes (not with no-forward)
- * - from a replica or peer link, the frame is fed to the replicas of this node (not with no-forward)
+ * - from the primary link, commandProcessed() proxies the applied stream bytes
+ * - from a replica or peer link, the frame is fed to the replicas of this node
+ * - with no-forward, the multi-master replicas get a marker (REPLCONF mm-skip) in place of a frame of another origin:
+ *   only the plain replicas get it, so they stay a copy of this node (mmSkipRecord())
  * - from each link, the frame goes to the upstreams (not with no-forward and not in a closed mesh): with a stable link
  *   state only on the tree of the origin, else to all upstreams (flooding). A frame from the primary link also floods
  *   while the link state changes, because an upstream that only this node reaches can need it
@@ -31317,10 +31348,6 @@ void rreplayCommand(client *c) {
         serverLog(LL_WARNING, "Invalid RREPLAY from primary: bad origin uuid");
         freeClientAsync(c);
         return;
-    }
-
-    if (server.multi_master_no_forward && from_primary_link) {
-        c->flag.skip_stream_proxy = 1;
     }
 
     long long dbid = -1;
@@ -31502,8 +31529,8 @@ void rreplayCommand(client *c) {
         return;
 
 relay:
+    if (from_primary_link) mmSkipNoteFrame(c, origin_uuid, replay_id);
     if (from_primary_link && !server.multi_master_no_forward) {
-        mmSkipNoteFrame(c, origin_uuid, replay_id);
         if (mmOriginProgressMeshIsClosed()) {
             server.rreplay_relay_skipped++;
         } else {
@@ -31519,10 +31546,12 @@ relay:
             c->repl_data->mm_relays = mmClusterRelayFrame(c, origin_uuid, replay_id) > 0;
         }
     }
-    if (!server.multi_master_no_forward && (from_replica_link || from_peer_link)) {
+    if (from_replica_link || from_peer_link) {
         long long fed_from = server.primary_repl_offset;
         replicationFeedReplicas(-1, c->argv, c->argc);
         mmSkipRecord(origin_uuid, replay_id, fed_from, NULL, 0);
+    }
+    if (!server.multi_master_no_forward && (from_replica_link || from_peer_link)) {
         if (mmOriginProgressMeshIsClosed()) {
             server.rreplay_relay_skipped++;
         } else {

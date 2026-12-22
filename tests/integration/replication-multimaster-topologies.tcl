@@ -523,3 +523,78 @@ start_server {overrides {save {}}} {
 }
 }
 }
+
+start_server {tags {"repl external:skip"}} {
+start_server {overrides {save {}}} {
+start_server {overrides {save {}}} {
+start_server {overrides {save {}}} {
+    set n1 [srv -3 client]
+    set n1_host [srv -3 host]
+    set n1_port [srv -3 port]
+    set n2 [srv -2 client]
+    set n2_host [srv -2 host]
+    set n2_port [srv -2 port]
+    set n3 [srv -1 client]
+    set n3_host [srv -1 host]
+    set n3_port [srv -1 port]
+    set r1 [srv 0 client]
+
+    test {A plain replica of a no-forward node of a full mesh gets the writes and messages of all origins} {
+        foreach n [list $n1 $n2 $n3] {
+            $n config set active-replica yes
+            $n config set multi-master yes
+            $n config set replica-read-only no
+        }
+        $n1 config set multi-master-no-forward yes
+        $n1 replicaof add $n2_host $n2_port
+        $n1 replicaof add $n3_host $n3_port
+        $n2 replicaof add $n1_host $n1_port
+        $n2 replicaof add $n3_host $n3_port
+        $n3 replicaof add $n1_host $n1_port
+        $n3 replicaof add $n2_host $n2_port
+        $r1 replicaof $n1_host $n1_port
+        wait_for_condition 200 100 {
+            [s -3 active_upstream_runtime_links] == 2 &&
+            [s -2 active_upstream_runtime_links] == 2 &&
+            [s -1 active_upstream_runtime_links] == 2 &&
+            [s 0 master_link_status] eq {up}
+        } else {
+            fail "the mesh and the plain replica did not connect"
+        }
+        foreach n [list $n1 $n2 $n3] {$n set mm:nf:probe:[$n config get port] 1}
+        wait_for_condition 200 100 {
+            [$n1 dbsize] == 3 && [$n2 dbsize] == 3 && [$n3 dbsize] == 3
+        } else {
+            fail "the probe writes did not get to all nodes"
+        }
+
+        set rd [valkey_deferring_client 0]
+        $rd subscribe mm:nf:ch
+        assert_equal {subscribe mm:nf:ch 1} [$rd read]
+
+        set nodes [list $n1 $n2 $n3]
+        for {set i 0} {$i < 300} {incr i} {
+            set n [lindex $nodes [expr {$i % 3}]]
+            $n set mm:nf:key:$i v$i
+            $n hset mm:nf:hash:[expr {$i % 7}] f$i v$i
+            $n incr mm:nf:count:[expr {$i % 3}]
+        }
+        $n2 publish mm:nf:ch from-n2
+        $n3 publish mm:nf:ch from-n3
+
+        wait_for_digest_match [list $n1 $n2 $n3] 300 100
+        wait_for_condition 300 100 {
+            [$r1 debug digest] eq [$n1 debug digest]
+        } else {
+            fail "the plain replica is not a copy of its primary: [$r1 dbsize] keys, the primary [$n1 dbsize]"
+        }
+        assert_equal [$n1 dbsize] [$r1 dbsize]
+        set got [list [lindex [$rd read] 2] [lindex [$rd read] 2]]
+        assert_equal {from-n2 from-n3} [lsort $got]
+        $rd close
+        assert_morethan [status $n1 mm_nofwd_skip_frames] 0
+    }
+}
+}
+}
+}

@@ -2752,3 +2752,26 @@ mm_start_two_clusters 2 0 2 0 {tags {"repl external:skip cluster"}} {
         assert_equal 1 [s -1 mm_cluster_unlink_peer_drops]
     }
 }
+
+mm_start_two_clusters 1 1 1 1 {tags {"repl external:skip cluster"}} {
+    test "MM cluster: the replica of a no-forward primary gets the frames of the peer cluster" {
+        R 0 CONFIG SET multi-master-no-forward yes
+        set cb [valkey_cluster 127.0.0.1:[srv -2 port]]
+        for {set i 0} {$i < 200} {incr i} {
+            $cb set "nf:b:$i" "vb$i"
+        }
+        $cb close
+        wait_for_condition 100 100 {
+            [R 0 DEBUG DIGEST] eq [R 2 DEBUG DIGEST]
+        } else {
+            fail "the writes of cluster B did not reach the primary of cluster A"
+        }
+        wait_for_condition 100 100 {
+            [R 1 DEBUG DIGEST] eq [R 0 DEBUG DIGEST]
+        } else {
+            fail "the replica is not a copy of its no-forward primary: [R 1 DBSIZE] keys, the primary [R 0 DBSIZE]"
+        }
+        assert_equal 200 [R 1 DBSIZE]
+        R 0 CONFIG SET multi-master-no-forward no
+    }
+}

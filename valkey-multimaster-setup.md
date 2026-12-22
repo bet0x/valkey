@@ -1027,6 +1027,10 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
     frame; only frames of the same process as the replica connection are left out, so a restarted node (also from an
     older RDB) gets them in full. `INFO multimaster`: `mm_loop_skip_frames`, `mm_loop_skip_bytes` (`mm_echo_skip_*`
     counts only the own frames of the replica).
+    With `multi-master-no-forward yes` the stream of the node has all frames and Pub/Sub messages that it processes,
+    for its plain replicas; each multi-master replica gets a marker in their place, so the node does not relay them.
+    `INFO multimaster`: `mm_nofwd_skip_frames`, `mm_nofwd_skip_bytes`. With stream compression a multi-master
+    replica gets them in full.
     The cost of a write. The node encodes each own frame one time: the replication stream, the forward link (also its
     reference frame) and its replay queue use the same bytes. Each key has one entry for its key clock and its
     tie-break (the keys of one frame share one copy of the tie-break). `INFO multimaster`: `mm_own_frame_encodes` (own
@@ -1299,8 +1303,9 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
       WAN closed each 12-40 s after the load stopped.
     - Use client timeouts above the longest hold. After the heal of a cut of 25 s, the catch-up of the links held
       the writes of all nodes; one write waited 13.5 s (T-412).
-    - `multi-master-no-forward yes` saves about 20% of the WAN bytes in a full mesh, but a plain replica of such a
-      node gets only the own writes of the node (T-409): use it only on nodes without plain replicas.
+    - `multi-master-no-forward yes` saves WAN bytes in a full mesh (about 20% measured before T-409; the peers now
+      get a marker of about 40 bytes in place of each run of frames of other origins). A plain replica of such a node
+      gets all frames and stays a copy of the node.
     - Delay with jitter alone did not slow the mesh, and a restart with a save (SIGTERM) continued with a partial sync
       2 s after the start, as without netem.
 

@@ -1495,7 +1495,8 @@ typedef struct ClientReplicationData {
 
 /* Multi-master: one write to a replica that takes REPLCONF mm-echo-skip. Each entry is stream bytes, or a marker
  * (REPLCONF mm-skip <n>) in place of n bytes of frames that the replica has: its own frames, and the frames that it
- * put into its stream (the replica is the primary of this node). */
+ * put into its stream (the replica is the primary of this node). With multi-master-no-forward a marker also goes in
+ * place of the frames of other origins: they are in the stream only for the plain replicas. */
 typedef struct mmSkipPlan {
     int iovcnt;
     size_t total;  /* Bytes of all entries. */
@@ -1505,6 +1506,8 @@ typedef struct mmSkipPlan {
     uint32_t frames[MM_SKIP_PLAN_IOV];      /* The frames that a marker leaves out. */
     uint32_t loop_frames[MM_SKIP_PLAN_IOV]; /* Of them, the frames of other origins that the replica sent in its stream. */
     long long loop_bytes[MM_SKIP_PLAN_IOV]; /* Their bytes. */
+    uint32_t nofwd_frames[MM_SKIP_PLAN_IOV]; /* Of them, the frames of other origins kept from the replica by no-forward. */
+    long long nofwd_bytes[MM_SKIP_PLAN_IOV]; /* Their bytes. */
     unsigned char marker[MM_SKIP_PLAN_IOV]; /* 1 for a marker. */
 } mmSkipPlan;
 
