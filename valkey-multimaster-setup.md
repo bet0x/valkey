@@ -17,19 +17,25 @@ Implemented behavior in this branch includes:
 4. A queue of frames without ACK for each upstream. The node sends the queued frames again after a link outage.
 5. A full sync between two nodes merges the data with LWW. It does not remove the local data. The merge processes the
    events of the clients each 10 ms, between keys and between its steps, and serves the client commands (no
-   LOADING): LWW makes this safe. Before the first key the node takes the clock of the peer RDB, so a client write
-   during the merge is newer than each value of the peer and wins; a read gets the old or the merged value of each
-   key. A command waits (no error) to the end of the merge if the merge has work for its key that a write can undo
-   or that a read can see half done: the key that the merge changes now, a key with a log of partial writes, and
-   for a write a hash, set, sorted set, list or stream (or a key that is not on the node yet) that the peer RDB has
-   a clock for. Writes also wait before the first key and after the load of the keys (the element merges, type
-   conflicts and the tombstones of the peer), and so do commands that can use keys that are not in their
-   arguments (scripts, functions, module commands, `SORT`, `MOVE`, `COPY`) and writes without keys (`FLUSHALL`).
+   LOADING): LWW makes this safe. Before the key clocks of the peer RDB the node takes the clock of the peer RDB, so a
+   client write during the merge is newer than each value of the peer and wins; a read gets the old or the merged
+   value of each key. A command waits (no error) to the end of the merge if the merge has work for its key that a
+   write can undo or that a read can see half done: the key that the merge changes now, a key with a log of partial
+   writes, and for a write a local hash, set, sorted set, list or stream that the merge did not decide yet (each local
+   one during the load of the key clocks of the peer, then the keys with a peer clock that waits for the steps after
+   the load: element merges, type conflicts and the tombstones of the peer). The load decides each key of the peer
+   RDB at once, so the steps after the load only have the peer clocks of keys that the peer RDB has no value of.
+   Commands that can use keys that are not in their arguments (scripts, functions, module commands, `SORT`, `MOVE`,
+   `COPY`) and writes without keys (`FLUSHALL`) also wait, and so do writes before the clock of the peer RDB is
+   known (also with a peer that does not send `mvcc-ops-sent`: then to the first key).
    Admin commands and the commands that upstream refuses during a load in the background still get LOADING. A
    write that is served goes to the AOF, the replicas and the peers at once; above `maxmemory` it gets OOM (a merge
    does not evict keys). Clients blocked on a key (`BLPOP`) continue after the merge. `INFO multimaster`:
    `mm_status:merging`, `mm_ready:1`, `mm_merge_served_commands` (client commands that ran during merges) and
-   `mm_merge_held_commands` (commands that waited for the end of a merge). At the end of a merge, a table of more than
+   `mm_merge_held_commands` (commands that waited for the end of a merge), `mm_merge_held_max_ms` (the longest wait
+   of held commands; latency event `mm-merge-hold` with `latency-monitor-threshold`) and `mm_merge_fast_keys` (keys
+   of the peer RDB without local state that the merge took without the compare of the two sides; with few local
+   keys at the start of the merge it does not look up the local tables for them). At the end of a merge, a table of more than
    64 keys on hold is freed in the lazy free thread (`mm_merge_hold_lazy_frees`). A disk-based merge does not flush the
    received RDB file to the disk: the node removes the file after the merge.
 6. A convergence check: the nodes compare digests of their LWW clocks and of the content of lists, hashes, sets,

@@ -718,7 +718,11 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         assert_equal 1 $refused
         if {!$::valgrind} { assert_lessthan $max_ms 400 }
         assert_equal $watchdogs [count_log_message 0 "WATCHDOG TIMER EXPIRED"]
-        assert_morethan_equal [expr {[s 0 lazyfreed_objects] - $freed}] $n
+        wait_for_condition 50 100 {
+            [s 0 lazyfreed_objects] - $freed >= $n
+        } else {
+            fail "the lazy free thread did not free the key clocks of the peer RDB"
+        }
         assert_equal OK [$B debug mm-digest-check]
     }
 }
@@ -1801,5 +1805,65 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         wait_for_digest_match [list $A $B $C]
     }
 }
+}
+}
+
+# A full sync with merge of many keys into a node without data, with slow merge steps (multi-master-merge-step-delay):
+# the load of the key clocks (AUX) and the steps after the load take seconds. A client writes new keys and keys of the
+# peer RDB during the whole merge: no write waits for a phase of the merge, and LWW keeps each client write. The keys
+# without local state take the fast path, and the digests stay equal without a computation after the merge.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    set A [srv -1 client]
+    set A_host [srv -1 host]
+    set A_port [srv -1 port]
+    set B [srv 0 client]
+
+    test {MM merge: client writes do not wait for the key clocks or the steps after the load of a merge} {
+        set n 100000
+        $A eval {for i=1,tonumber(ARGV[1]) do server.call('set','mmw:'..i,i) end} 0 $n
+        $A eval {for i=1,1000 do server.call('del','mmw:'..i) end} 0
+        set fast [status $B mm_merge_fast_keys]
+        $B config set multi-master-merge-step-delay 20000
+        $B replicaof add $A_host $A_port
+        wait_for_condition 500 10 {
+            [getInfoProperty [$B info multimaster] mm_merge_in_progress] == 1
+        } else {
+            fail "B did not start the merge"
+        }
+        set max_ms 0
+        set w 0
+        set in_merge 1
+        while {$in_merge} {
+            set t [clock milliseconds]
+            $B set mmw:c:$w c$w
+            $B set mmw:[expr {2000 + $w}] c$w
+            set d [expr {[clock milliseconds] - $t}]
+            if {$d > $max_ms} { set max_ms $d }
+            incr w
+            set in_merge [expr {[getInfoProperty [$B info multimaster] mm_merge_in_progress] == 1 || [status $B master_link_status] ne {up}}]
+            after 20
+        }
+        $B config set multi-master-merge-step-delay 0
+        assert_morethan $w 50
+        if {!$::valgrind} {
+            assert_lessthan $max_ms 500
+            assert_lessthan [status $B mm_merge_held_max_ms] 500
+        }
+        assert_morethan_equal [expr {[status $B mm_merge_fast_keys] - $fast}] [expr {$n - 1000 - $w}]
+        wait_for_condition 100 100 {
+            [$A debug digest] eq [$B debug digest] && [status $A mm_digest] eq [status $B mm_digest]
+        } else {
+            fail "A and B differ after the merge"
+        }
+        assert_equal OK [$B debug mm-digest-check]
+        assert_equal OK [$A debug mm-digest-check]
+        for {set i 0} {$i < $w} {incr i} {
+            assert_equal c$i [$B get mmw:c:$i]
+            assert_equal c$i [$A get mmw:[expr {2000 + $i}]]
+        }
+        assert_equal 0 [$B exists mmw:1 mmw:500 mmw:1000]
+        assert_equal [$A dbsize] [$B dbsize]
+    }
 }
 }

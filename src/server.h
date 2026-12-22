@@ -2776,6 +2776,8 @@ struct valkeyServer {
     unsigned long long mm_merge_replid_changes;                  /* Merges with changes: each one gave this node a new replication ID. */
     unsigned long long mm_merge_served_cmds;                     /* Client commands that ran during a full sync with merge. */
     unsigned long long mm_merge_held_cmds;                       /* Client commands that waited for the end of a merge (a key of the merge, or a command that can use any key). */
+    long long mm_merge_held_max_ms;                              /* The longest wait of a held client command of a merge (ms). */
+    unsigned long long mm_merge_fast_keys;                       /* Keys of merges without local state, taken without the compare of the two sides. */
     unsigned long long mm_merge_hold_lazy_frees;                 /* Tables of the keys on hold of a merge freed in the lazy free thread. */
     unsigned long long mm_kept_replica_psyncs;                   /* PSYNCs accepted with the ID that a replica followed when a merge changed the
                                                                     ID of this node (the primary of this node, not disconnected by the merge). */
@@ -4225,6 +4227,10 @@ void replicationMMSkipFree(client *c);
 void replicationMMFlowCron(void);
 const char *replicationMMFlowStalledIds(void);
 int replicationMVCCSaveAuxFields(rio *rdb);
+int replicationMVCCSaveOpsAuxFields(rio *rdb);
+void replicationMMMergeOpsSent(rdbSaveInfo *rsi);
+void replicationMMMergeKeysCount(long long count);
+void replicationMVCCMergeKeyEnd(void);
 void replicationMVCCSetKeyClock(int dbid, robj *key, uint64_t ts);
 int replicationMVCCMergeLoadedKey(serverDb *db, sds key, robj **valp, long long *expire, rdbSaveInfo *rsi);
 void refreshGoodReplicasCount(void);

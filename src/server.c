@@ -7157,6 +7157,8 @@ static sds genMultiMasterInfoString(sds info) {
             "mm_merge_replid_changes:%llu\r\n", server.mm_merge_replid_changes,
             "mm_merge_served_commands:%llu\r\n", server.mm_merge_served_cmds,
             "mm_merge_held_commands:%llu\r\n", server.mm_merge_held_cmds,
+            "mm_merge_held_max_ms:%lld\r\n", server.mm_merge_held_max_ms,
+            "mm_merge_fast_keys:%llu\r\n", server.mm_merge_fast_keys,
             "mm_merge_hold_lazy_frees:%llu\r\n", server.mm_merge_hold_lazy_frees,
             "mm_kept_replica_psyncs:%llu\r\n", server.mm_kept_replica_psyncs,
             "mm_kept_replica_restart_psyncs:%llu\r\n", server.mm_kept_replica_restart_psyncs,

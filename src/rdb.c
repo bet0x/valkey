@@ -1746,11 +1746,13 @@ static void rdbSaveInfoSetMVCCKeyTieBreak(rdbSaveInfo *rsi, const char *key, siz
     if (dictReplace(rsi->mvcc_key_tie_break, mvcc_key, tie_break) == 0) sdsfree(mvcc_key);
 }
 
-/* Load an AUX field "mvcc-kc-<n>" (a batch of key clocks, see mvccKcBatchAdd()). Return C_ERR if it is not valid. */
+/* Load an AUX field "mvcc-kc-<n>" (a batch of key clocks, see mvccKcBatchAdd()). Return C_ERR if it is not valid.
+ * In a merge the events of the clients run between the key clocks (replicationMMMergeYield()). */
 static int rdbLoadMVCCKeyClockBatch(rdbSaveInfo *rsi, sds raw) {
     if (rdbSaveInfoEnsureMVCCClockMap(rsi) != C_OK) return C_ERR;
     const char *p = raw, *end = raw + sdslen(raw);
     while (p < end) {
+        replicationMMMergeYield(1);
         uint64_t ts_be;
         uint32_t keylen_be, tb_be;
         if ((size_t)(end - p) < sizeof(ts_be) + sizeof(keylen_be) + sizeof(tb_be)) return C_ERR;
@@ -2003,6 +2005,7 @@ int rdbSaveInfoAuxFields(rio *rdb, int rdbflags, rdbSaveInfo *rsi) {
         if (rdbSaveInfoReplAuxFields(rdb, rsi) == -1) return -1;
         if (rdbSaveAuxFieldStrInt(rdb, "mvcc-clock", server.mvcc_clock) == -1) return -1;
         if (rdbSaveMMUpstreamAuxFields(rdb) == -1) return -1;
+        if (replicationMVCCSaveOpsAuxFields(rdb) == -1) return -1;
         unsigned long mvcc_count = server.mvcc_key_clock ? dictSize(server.mvcc_key_clock) : 0;
         if (rdbSaveAuxFieldStrInt(rdb, "mvcc-keys-count", mvcc_count) == -1) return -1;
         server.mvcc_rdb_clock_entries_dropped_last_save = 0;
@@ -4463,8 +4466,11 @@ static int rdbLoadAuxFieldInfo(rdbSaveInfo *rsi, robj *auxkey, robj *auxval) {
                 rdbSaveInfoEnsureRuntimePendingCapacity(rsi, (int)count);
             }
         }
+    } else if (!strcasecmp(objectGetVal(auxkey), "mvcc-ops-sent")) {
+        replicationMMMergeOpsSent(rsi);
     } else if (!strcasecmp(objectGetVal(auxkey), "mvcc-keys-count")) {
         long long count = strtoll(objectGetVal(auxval), NULL, 10);
+        replicationMMMergeKeysCount(count);
         if (rsi && count > 0 && rdbSaveInfoEnsureMVCCClockMap(rsi) == C_OK) {
             if (rsi->mvcc_key_tie_break == NULL) rsi->mvcc_key_tie_break = dictCreate(&sdsKeyHeapPointerValueDictType);
             hashtableTryExpand(rsi->mvcc_key_clock, (size_t)count);
@@ -5277,7 +5283,7 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
         /* Loading the database more slowly is useful in order to test
          * certain edge cases. */
         if (server.key_load_delay) debugDelay(server.key_load_delay);
-        if (rdbflags & RDBFLAGS_MM_MERGE) replicationMMMergeYieldUnit();
+        if (rdbflags & RDBFLAGS_MM_MERGE) replicationMVCCMergeKeyEnd();
 
         /* Reset the state that is key-specified and is populated by
          * opcodes before the key, so that we start from scratch again. */

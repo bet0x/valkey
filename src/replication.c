@@ -9201,9 +9201,23 @@ static const rdbSaveInfo *mm_merge_rsi = NULL;
 static int mm_merge_cur_db = -1;
 static sds mm_merge_cur_key = NULL;
 static int mm_merge_held = 0;
+static monotime mm_merge_held_since;
 static int mm_merge_rerun = 0;
+static int mm_merge_aux_ready = 0;
+static int mm_merge_local_known = 0;
+static dict *mm_merge_touched = NULL;
+static dictType mvccNameSetDictType;
+static int mvccMergeLocalKnown(void);
+static void mmMergeNoteTouched(struct serverCommand *cmd, robj **argv, int argc, int dbid);
+static rdbSaveInfo *mm_merge_done_rsi = NULL;
+static int mm_merge_done_db = -1;
+static sds mm_merge_done_key = NULL;
+static void mvccMergePeerKeyClock(const rdbSaveInfo *rsi, sds mvcc_key, uint64_t *clockp);
+static int mvccMergeLoadedKeyFast(serverDb *db, sds key, robj *val, long long *expire, rdbSaveInfo *rsi);
+static int mm_merge_admit_write = 0;
 static int mm_merge_saved_loading;
 static int mm_merge_saved_merge_loading;
+static int mm_merge_saved_aof_paused;
 static dict *mvcc_peer_ops;
 static list *mvcc_merge_pending;
 static void mvccBuildPeerOps(const rdbSaveInfo *rsi);
@@ -9215,6 +9229,19 @@ static dictType mmMergeHoldDictType = {
     .keyCompare = dictSdsKeyCompare,
     .entryDestructor = dictEntryDestructorSdsKey,
 };
+
+/* The client commands that wait for a merge run again: at once (rerun 0, the end of the merge), or in the next merge
+ * yield (rerun 1). The time from the first held command to this release goes to mm_merge_held_max_ms and to the latency
+ * event mm-merge-hold. */
+static void mmMergeHeldRelease(int rerun) {
+    if (!mm_merge_held) return;
+    long long ms = (long long)((getMonotonicUs() - mm_merge_held_since) / 1000);
+    if (ms > server.mm_merge_held_max_ms) server.mm_merge_held_max_ms = ms;
+    latencyAddSampleIfNeeded("mm-merge-hold", ms);
+    mm_merge_held = 0;
+    if (rerun) mm_merge_rerun = 1;
+    unblockPostponedClients();
+}
 
 /* Keep the composed key mk on hold to the end of the merge, at level (MM_MERGE_HOLD_*) or higher. */
 static void mmMergeHoldAdd(const char *mk, size_t len, int level) {
@@ -9239,6 +9266,13 @@ static void mmMergeHoldAddOps(const char *mk, size_t len) {
 static void mmMergeServeRelease(void) {
     mm_merge_phase = MM_MERGE_PHASE_NONE;
     mm_merge_rerun = 0;
+    mm_merge_aux_ready = 0;
+    mm_merge_done_rsi = NULL;
+    mm_merge_local_known = 0;
+    if (mm_merge_touched) {
+        dictRelease(mm_merge_touched);
+        mm_merge_touched = NULL;
+    }
     mm_merge_rsi = NULL;
     mm_merge_cur_key = NULL;
     mm_merge_cur_db = -1;
@@ -9246,21 +9280,21 @@ static void mmMergeServeRelease(void) {
         if (freeDictAsync(mm_merge_hold)) server.mm_merge_hold_lazy_frees++;
         mm_merge_hold = NULL;
     }
-    if (mm_merge_held) {
-        mm_merge_held = 0;
-        unblockPostponedClients();
-    }
+    mmMergeHeldRelease(0);
 }
 
 /* The hold of a key during a merge:
  * - MM_MERGE_HOLD_ALL: the value of the key is not its old value and not its merged value now: the key that a merge
  *   step changes now, a key with a log of partial writes (undone at the start of the merge, applied again at the end);
- * - MM_MERGE_HOLD_WRITES: the merge still has work for the key after the load, and a write before that work can be
- *   lost or undone by it: a key of a pending element merge or type conflict, a key with a peer log of partial writes,
- *   a local hash, set, sorted set, list or stream (or a key that is not local yet) that the peer RDB has a clock for
- *   (its element merge, the tombstone of the peer, its element clocks and list state); after the load (AFTER) each
- *   key that is not a string;
- * - 0: the merge has decided the key, or the key is not in the peer RDB. */
+ * - MM_MERGE_HOLD_WRITES: the merge still has work for the key, and a write before that work can be lost or undone by
+ *   it: a key of a pending element merge or type conflict, a key with a peer log of partial writes, a local hash, set,
+ *   sorted set, list or stream that the peer RDB has a clock for that the merge did not decide yet (its element
+ *   merge, the tombstone of the peer, its element clocks and list state; the load removes the peer clock of each key
+ *   that it decides, replicationMVCCMergeKeyEnd()), and in AUX each local key that is not a string (the peer clocks are
+ *   not all known);
+ * - 0: the merge has decided the key, the key is not in the peer RDB, or it is a string or a key that is not local: a
+ *   client write has a clock newer than the peer RDB and wins with LWW when the peer key loads.
+ * In AFTER a read waits on a held key too (mmMergeAdmitCommand()). */
 static int mmMergeKeyHold(int dbid, robj *keyobj) {
     sds name = objectGetVal(keyobj);
     if (mm_merge_cur_key && dbid == mm_merge_cur_db && sdslen(name) == sdslen(mm_merge_cur_key) &&
@@ -9273,9 +9307,12 @@ static int mmMergeKeyHold(int dbid, robj *keyobj) {
     if (level == 0 && mvcc_peer_ops && dictFind(mvcc_peer_ops, mk)) level = MM_MERGE_HOLD_WRITES;
     if (level == 0 && dbid >= 0 && dbid < server.dbnum && server.db[dbid]) {
         robj *o = dbFind(server.db[dbid], name);
-        int peer_clock = mm_merge_rsi && mm_merge_rsi->mvcc_key_clock && dictFind(mm_merge_rsi->mvcc_key_clock, mk);
-        if ((o == NULL || o->type != OBJ_STRING) && peer_clock) level = MM_MERGE_HOLD_WRITES;
-        if (o && o->type != OBJ_STRING && mm_merge_phase == MM_MERGE_PHASE_AFTER) level = MM_MERGE_HOLD_WRITES;
+        dictEntry *pde = o && o->type != OBJ_STRING && mm_merge_rsi && mm_merge_rsi->mvcc_key_clock
+                             ? dictFind(mm_merge_rsi->mvcc_key_clock, mk)
+                             : NULL;
+        uint64_t *peer_clock = pde ? dictGetVal(pde) : NULL;
+        if (o && o->type != OBJ_STRING && (mm_merge_phase == MM_MERGE_PHASE_AUX || (peer_clock && *peer_clock)))
+            level = MM_MERGE_HOLD_WRITES;
     }
     sdsfree(mk);
     return level;
@@ -9298,7 +9335,8 @@ static int mmMergeAdmitCommand(struct serverCommand *cmd, robj **argv, int argc,
         cmd->proc == sortCommand || cmd->proc == sortroCommand)
         return MM_MERGE_ADMIT_HOLD;
     int write = (flags & (CMD_WRITE | CMD_MAY_REPLICATE)) != 0;
-    if (write && mm_merge_phase != MM_MERGE_PHASE_KEYS) return MM_MERGE_ADMIT_HOLD;
+    if (write && (mm_merge_phase == MM_MERGE_PHASE_PREP || (mm_merge_phase == MM_MERGE_PHASE_AUX && !mm_merge_aux_ready)))
+        return MM_MERGE_ADMIT_HOLD;
     getKeysResult result;
     initGetKeysResult(&result);
     int numkeys = getKeysFromCommandWithSpecs(cmd, argv, argc, GET_KEYSPEC_DEFAULT, &result);
@@ -9345,8 +9383,18 @@ int replicationMMMergeAdmit(client *c, int is_write_command, int is_denyoom_comm
     } else {
         admit = mmMergeAdmitCommand(c->cmd, c->argv, c->argc, c->db->id);
     }
+    mm_merge_admit_write = is_write_command;
+    if (admit == MM_MERGE_ADMIT_SERVE && is_write_command && mm_merge_local_known) {
+        if (c->cmd->proc == execCommand && c->mstate) {
+            for (int j = 0; j < c->mstate->count; j++)
+                mmMergeNoteTouched(c->mstate->commands[j].cmd, c->mstate->commands[j].argv, c->mstate->commands[j].argc, c->db->id);
+        } else {
+            mmMergeNoteTouched(c->cmd, c->argv, c->argc, c->db->id);
+        }
+    }
     if (admit == MM_MERGE_ADMIT_HOLD) {
         server.mm_merge_held_cmds++;
+        if (!mm_merge_held) mm_merge_held_since = getMonotonicUs();
         mm_merge_held = 1;
     } else if (admit == MM_MERGE_ADMIT_SERVE && is_write_command && is_denyoom_command && server.maxmemory &&
                getMaxmemoryState(NULL, NULL, NULL, NULL) == C_ERR) {
@@ -9355,22 +9403,26 @@ int replicationMMMergeAdmit(client *c, int is_write_command, int is_denyoom_comm
     return admit;
 }
 
-/* A command that replicationMMMergeAdmit() serves runs as out of a load: no LOADING, its writes go to the AOF, the
- * replicas and the peers with a clock, it expires keys, it gets keyspace notifications as a client write (not as a
- * change of the merge), and modules do not see the merge flags. */
+/* A command that replicationMMMergeAdmit() serves runs as out of a load: no LOADING, its writes go to the AOF (also
+ * in the steps after the load, which do not mark keys for the AOF), the replicas and the peers with a clock, it
+ * expires keys (a write, or each command in KEYS), it gets keyspace notifications as a client write (not as a change of
+ * the merge), and modules do not see the merge flags. */
 void replicationMMMergeServeBegin(void) {
     serverAssert(!server.mm_merge_serving);
     mm_merge_saved_loading = server.loading;
     mm_merge_saved_merge_loading = server.mm_merge_loading;
+    mm_merge_saved_aof_paused = mvcc_aof_paused;
     server.loading = 0;
     server.mm_merge_loading = 0;
-    server.mm_merge_serving = mm_merge_phase == MM_MERGE_PHASE_KEYS ? 1 : 2;
+    mvcc_aof_paused = 0;
+    server.mm_merge_serving = (mm_merge_phase == MM_MERGE_PHASE_KEYS || mm_merge_admit_write) ? 1 : 2;
     server.mm_merge_served_cmds++;
 }
 
 void replicationMMMergeServeEnd(void) {
     server.loading = mm_merge_saved_loading;
     server.mm_merge_loading = mm_merge_saved_merge_loading;
+    mvcc_aof_paused = mm_merge_saved_aof_paused;
     server.mm_merge_serving = 0;
 }
 
@@ -9401,11 +9453,20 @@ static void mmMergeKeysStart(rdbSaveInfo *rsi) {
     mm_merge_rsi = rsi;
     if (rsi->mvcc_clock > server.mvcc_clock) server.mvcc_clock = rsi->mvcc_clock;
     mvccBuildPeerOps(rsi);
-    if (mm_merge_held) {
-        mm_merge_held = 0;
-        mm_merge_rerun = 1;
-        unblockPostponedClients();
-    }
+    mmMergeHeldRelease(1);
+}
+
+/* The AUX field mvcc-ops-sent of a peer RDB: the RDB has its clock (mvcc-clock) and all its logs of partial writes
+ * before its key clocks. In a merge the node takes the HLC of the peer now, and the writes of the clients are served
+ * from now on (mmMergeKeyHold() holds the local keys that are not strings to the first key, as their peer clocks are
+ * not all known yet). Without the field (an older peer) the writes wait for the first key (mmMergeKeysStart()). */
+void replicationMMMergeOpsSent(rdbSaveInfo *rsi) {
+    if (mm_merge_phase != MM_MERGE_PHASE_AUX || rsi == NULL || mm_merge_aux_ready) return;
+    mm_merge_aux_ready = 1;
+    mm_merge_rsi = rsi;
+    if (rsi->mvcc_clock > server.mvcc_clock) server.mvcc_clock = rsi->mvcc_clock;
+    mvccBuildPeerOps(rsi);
+    mmMergeHeldRelease(1);
 }
 
 /* After the load: the peer logs of keys that the peer RDB does not have apply in the merge steps (mvccMergeOpsEnd()),
@@ -9441,6 +9502,12 @@ int replicationMVCCMergeLoadedKey(serverDb *db, sds key, robj **valp, long long 
     mm_merge_cur_db = db->id;
     mm_merge_cur_key = key;
     mmOpsMergeJoinKey(db->id, key, sdslen(key));
+    int fast = mvccMergeLoadedKeyFast(db, key, *valp, expire, rsi);
+    if (fast) {
+        mm_merge_cur_key = NULL;
+        mm_merge_cur_db = -1;
+        return fast > 0;
+    }
     int add = mvccMergeLoadedKeySteps(db, key, valp, expire, rsi);
     mm_merge_cur_key = NULL;
     mm_merge_cur_db = -1;
@@ -9456,13 +9523,73 @@ int replicationMVCCMergeLoadedKey(serverDb *db, sds key, robj **valp, long long 
         sds mk = mvccComposeKey(db->id, &keyobj);
         mmMergeHoldAdd(mk, sdslen(mk), hold);
         sdsfree(mk);
+    } else if (rsi && rsi->mvcc_key_clock) {
+        mm_merge_done_rsi = rsi;
+        mm_merge_done_db = db->id;
+        mm_merge_done_key = sdscpylen(mm_merge_done_key ? mm_merge_done_key : sdsempty(), key, sdslen(key));
     }
     return add;
 }
 
+/* The end of a key of the peer RDB in a merge load (rdbLoadRio(): after the add or the discard of the key). A key that
+ * the merge decided in the load (no merge work after the load) gets the step of its peer key clock now, and its peer
+ * key clock becomes 0 (done): the steps after the load do not visit it, and the clients can write it
+ * (mmMergeKeyHold()). Then the events of the clients run if they are due. */
+void replicationMVCCMergeKeyEnd(void) {
+    rdbSaveInfo *rsi = mm_merge_done_rsi;
+    mm_merge_done_rsi = NULL;
+    if (rsi && rsi->mvcc_key_clock) {
+        robj keyobj;
+        initStaticStringObject(keyobj, mm_merge_done_key);
+        sds mk = mvccComposeKey(mm_merge_done_db, &keyobj);
+        dictEntry *de = dictFind(rsi->mvcc_key_clock, mk);
+        if (de) {
+            uint64_t *clockp = dictGetVal(de);
+            mvccMergePeerKeyClock(rsi, dictGetKey(de), clockp);
+            if (clockp) *clockp = 0;
+        }
+        sdsfree(mk);
+    }
+    replicationMMMergeYieldUnit();
+}
+
+static unsigned long mvcc_merge_tomb_deleted, mvcc_merge_old_deletes;
+
+/* The step of one peer key clock (mvcc_key, *clockp) after the load of its key, or after the load for a key that the
+ * peer RDB has no value of. A peer key clock that is newer than the local clock, without a loaded key, is a DEL or a
+ * TTL write on the peer (mvccMergeTombstone()); an older one can be a delete of the peer that this node did not get
+ * (mvccMergeOldPeerTombstone(), mvccMergeOldPeerValueTombstone()). */
+static void mvccMergePeerKeyClock(const rdbSaveInfo *rsi, sds mvcc_key, uint64_t *clockp) {
+    if (clockp == NULL || *clockp == 0 || sdslen(mvcc_key) <= sizeof(uint64_t)) return;
+    uint64_t dbid_be;
+    memcpy(&dbid_be, mvcc_key, sizeof(dbid_be));
+    uint64_t dbid = ntohu64(dbid_be);
+    if (dbid >= (uint64_t)server.dbnum) return;
+    if (server.cluster_enabled && !mmClusterOwnsSlot(mvccComposedKeySlot(mvcc_key))) return;
+    mmOpsMergeNotePeerKey((int)dbid, mvcc_key + sizeof(uint64_t), sdslen(mvcc_key) - sizeof(uint64_t));
+
+    robj *keyobj = createStringObject(mvcc_key + sizeof(uint64_t), sdslen(mvcc_key) - sizeof(uint64_t));
+    if (*clockp > mvccGetKeyClock((int)dbid, keyobj)) {
+        sds before = mvccKeyClockSnapshot((int)dbid, keyobj);
+        if (!mvccMergeCollectionAtTombstone((int)dbid, keyobj, rsi, mvcc_key, *clockp))
+            mvcc_merge_tomb_deleted += mvccMergeTombstone((int)dbid, keyobj, rsi, mvcc_key, *clockp);
+        int exists = dbFind(createDatabaseIfNeeded((int)dbid), objectGetVal(keyobj)) != NULL;
+        mvccMergeNoteKeyClockChange((int)dbid, keyobj, before, exists, mvccGcRemoves(*clockp));
+    } else if (mvccMergeOldPeerTombstone((int)dbid, keyobj, rsi, mvcc_key, *clockp)) {
+        mvccMergeCollectionAtTombstone((int)dbid, keyobj, rsi, mvcc_key, *clockp);
+        mvcc_merge_old_deletes++;
+    } else if (mvccMergeOldPeerValueTombstone((int)dbid, keyobj, rsi, mvcc_key)) {
+        sds before = mvccKeyClockSnapshot((int)dbid, keyobj);
+        mvcc_merge_tomb_deleted += mvccMergeTombstone((int)dbid, keyobj, rsi, mvcc_key, *clockp);
+        int exists = dbFind(createDatabaseIfNeeded((int)dbid), objectGetVal(keyobj)) != NULL;
+        mvccMergeNoteKeyClockChange((int)dbid, keyobj, before, exists, mvccGcRemoves(*clockp));
+    }
+    decrRefCount(keyobj);
+}
+
 /* Apply the MVCC state of a peer RDB after a merge load. Never move a clock backward.
- * A peer key clock that is newer than the local clock, but has no loaded key, is a DEL or a TTL write on the peer
- * (mvccMergeTombstone()). The loop over the peer key clocks uses a safe iterator: the merge of a key looks up the
+ * The loop does the step of each peer key clock that the load did not do (mvccMergePeerKeyClock()): keys that the peer
+ * RDB has no value of, and keys with merge work after the load. It uses a safe iterator: the merge of a key looks up the
  * same table, and a lookup can do a rehash step. */
 static void mvccMergeRdbState(const rdbSaveInfo *rsi) {
     if (rsi == NULL) return;
@@ -9478,44 +9605,20 @@ static void mvccMergeRdbState(const rdbSaveInfo *rsi) {
         return;
     }
 
-    unsigned long deleted = 0, old_deletes = 0;
     dictIterator di;
     dictInitSafeIterator(&di, rsi->mvcc_key_clock);
     dictEntry *de;
     while ((de = dictNext(&di)) != NULL) {
         replicationMMMergeYield(1);
-        sds mvcc_key = dictGetKey(de);
-        uint64_t *clockp = dictGetVal(de);
-        if (clockp == NULL || *clockp == 0 || sdslen(mvcc_key) <= sizeof(uint64_t)) continue;
-        uint64_t dbid_be;
-        memcpy(&dbid_be, mvcc_key, sizeof(dbid_be));
-        uint64_t dbid = ntohu64(dbid_be);
-        if (dbid >= (uint64_t)server.dbnum) continue;
-        if (server.cluster_enabled && !mmClusterOwnsSlot(mvccComposedKeySlot(mvcc_key))) continue;
-        mmOpsMergeNotePeerKey((int)dbid, mvcc_key + sizeof(uint64_t), sdslen(mvcc_key) - sizeof(uint64_t));
-
-        robj *keyobj = createStringObject(mvcc_key + sizeof(uint64_t), sdslen(mvcc_key) - sizeof(uint64_t));
-        if (*clockp > mvccGetKeyClock((int)dbid, keyobj)) {
-            sds before = mvccKeyClockSnapshot((int)dbid, keyobj);
-            if (!mvccMergeCollectionAtTombstone((int)dbid, keyobj, rsi, mvcc_key, *clockp))
-                deleted += mvccMergeTombstone((int)dbid, keyobj, rsi, mvcc_key, *clockp);
-            int exists = dbFind(createDatabaseIfNeeded((int)dbid), objectGetVal(keyobj)) != NULL;
-            mvccMergeNoteKeyClockChange((int)dbid, keyobj, before, exists, mvccGcRemoves(*clockp));
-        } else if (mvccMergeOldPeerTombstone((int)dbid, keyobj, rsi, mvcc_key, *clockp)) {
-            mvccMergeCollectionAtTombstone((int)dbid, keyobj, rsi, mvcc_key, *clockp);
-            old_deletes++;
-        } else if (mvccMergeOldPeerValueTombstone((int)dbid, keyobj, rsi, mvcc_key)) {
-            sds before = mvccKeyClockSnapshot((int)dbid, keyobj);
-            deleted += mvccMergeTombstone((int)dbid, keyobj, rsi, mvcc_key, *clockp);
-            int exists = dbFind(createDatabaseIfNeeded((int)dbid), objectGetVal(keyobj)) != NULL;
-            mvccMergeNoteKeyClockChange((int)dbid, keyobj, before, exists, mvccGcRemoves(*clockp));
-        }
-        decrRefCount(keyobj);
+        mvccMergePeerKeyClock(rsi, dictGetKey(de), dictGetVal(de));
     }
     mvccMergeFreeLoadedKeys();
-    if (deleted) serverLog(LL_NOTICE, "MM merge: removed %lu local keys that the peer deleted later", deleted);
-    if (old_deletes)
-        serverLog(LL_NOTICE, "MM merge: merged %lu collections with a delete of the peer that is older than their newer local writes", old_deletes);
+    if (mvcc_merge_tomb_deleted)
+        serverLog(LL_NOTICE, "MM merge: removed %lu local keys that the peer deleted later", mvcc_merge_tomb_deleted);
+    if (mvcc_merge_old_deletes)
+        serverLog(LL_NOTICE, "MM merge: merged %lu collections with a delete of the peer that is older than their newer local writes",
+                  mvcc_merge_old_deletes);
+    mvcc_merge_tomb_deleted = mvcc_merge_old_deletes = 0;
     mvccLoadRdbElemsAndFlush(rsi, 1);
     mvccFreePeerKeyElems();
     mvccMergeTypeConflictsAfterLoad();
@@ -9525,6 +9628,82 @@ static int mm_yield_depth;
 static unsigned long mm_merge_steps;
 static monotime mm_merge_yield_last;
 extern int ProcessingEventsWhileBlocked;
+
+#define MM_MERGE_LOCAL_KNOWN_MAX 10000
+
+static void mmMergeTouchedAdd(sds mk) {
+    if (mm_merge_touched == NULL) mm_merge_touched = dictCreate(&mvccNameSetDictType);
+    if (dictFind(mm_merge_touched, mk) == NULL) dictAdd(mm_merge_touched, sdsdup(mk), NULL);
+}
+
+static void mmMergeTouchedAddDict(dict *d) {
+    if (d == NULL) return;
+    dictIterator *di = dictGetIterator(d);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) mmMergeTouchedAdd(dictGetKey(de));
+    dictReleaseIterator(di);
+}
+
+/* At the start of a merge: return 1 if the keys with local state are few (MM_MERGE_LOCAL_KNOWN_MAX entries at most in
+ * the keys, key clocks, tie-breaks and element entries, no list state, no log of partial writes, no flush clock, not
+ * in cluster mode), for example on a node that starts without data before its first full sync. Their composed keys
+ * then go to mm_merge_touched, with the keys that clients write during the merge (mmMergeNoteTouched()), and the merge
+ * looks up the local state of a peer key only if it is there (mvccMergeNoLocalState()). */
+static int mvccMergeLocalKnown(void) {
+    if (server.cluster_enabled || mmListStateCount() != 0 || mmOpsKeyCount() != 0) return 0;
+    unsigned long long total = (server.mvcc_key_clock ? dictSize(server.mvcc_key_clock) : 0) +
+                               (server.mvcc_key_tie_break ? dictSize(server.mvcc_key_tie_break) : 0) +
+                               (server.mvcc_key_elems ? dictSize(server.mvcc_key_elems) : 0);
+    for (int j = 0; j < server.dbnum; j++) {
+        if (server.mvcc_db_flush_clock && server.mvcc_db_flush_clock[j]) return 0;
+        if (server.mvcc_slot_flush_clock && server.mvcc_slot_flush_clock[j]) return 0;
+        if (server.db[j]) total += kvstoreSize(server.db[j]->keys);
+    }
+    if (total > MM_MERGE_LOCAL_KNOWN_MAX) return 0;
+    mmMergeTouchedAddDict(server.mvcc_key_clock);
+    mmMergeTouchedAddDict(server.mvcc_key_tie_break);
+    mmMergeTouchedAddDict(server.mvcc_key_elems);
+    for (int j = 0; j < server.dbnum; j++) {
+        if (server.db[j] == NULL || kvstoreSize(server.db[j]->keys) == 0) continue;
+        kvstoreIterator *kvs_it = kvstoreIteratorInit(server.db[j]->keys, HASHTABLE_ITER_SAFE);
+        void *next;
+        while (kvstoreIteratorNext(kvs_it, &next)) {
+            robj *o = next;
+            sds name = objectGetKey(o);
+            robj keyobj;
+            initStaticStringObject(keyobj, name);
+            sds mk = mvccComposeKey(j, &keyobj);
+            mmMergeTouchedAdd(mk);
+            sdsfree(mk);
+        }
+        kvstoreIteratorRelease(kvs_it);
+    }
+    return 1;
+}
+
+/* The key count of the key clocks of a peer RDB (mvcc-keys-count): a merge into a node with few keys
+ * (mvccMergeLocalKnown()) sizes the key clock tables for them. */
+void replicationMMMergeKeysCount(long long count) {
+    if (!mm_merge_local_known || mm_merge_phase != MM_MERGE_PHASE_AUX || count <= 0) return;
+    if (server.mvcc_key_clock) hashtableTryExpand(server.mvcc_key_clock, (size_t)count);
+    if (server.mvcc_key_tie_break) hashtableTryExpand(server.mvcc_key_tie_break, (size_t)count);
+}
+
+/* A served write of a merge with few local keys (mvccMergeLocalKnown()): its keys can have local state from now on. */
+static void mmMergeNoteTouched(struct serverCommand *cmd, robj **argv, int argc, int dbid) {
+    if (!mm_merge_local_known) return;
+    getKeysResult result;
+    initGetKeysResult(&result);
+    int numkeys = getKeysFromCommandWithSpecs(cmd, argv, argc, GET_KEYSPEC_DEFAULT, &result);
+    for (int i = 0; i < numkeys; i++) {
+        int pos = result.keys[i].pos;
+        if (pos < 0 || pos >= argc) continue;
+        sds mk = mvccComposeKey(dbid, argv[pos]);
+        mmMergeTouchedAdd(mk);
+        sdsfree(mk);
+    }
+    getKeysFreeResult(&result);
+}
 
 /* Start a merge, in which replicationMMMergeYield() processes events. */
 static void mmYieldRegionStart(void) {
@@ -9551,6 +9730,8 @@ void replicationMMMergeLoadStarts(void) {
     if (mm_merge_load) return;
     mm_merge_load = 1;
     mm_merge_phase = MM_MERGE_PHASE_AUX;
+    mm_merge_aux_ready = 0;
+    mm_merge_local_known = mvccMergeLocalKnown();
     server.mm_merging++;
     mmYieldRegionStart();
 }
@@ -9639,7 +9820,9 @@ static void mvccFreeRdbClocks(rdbSaveInfo *rsi) {
 /* Merge the MVCC state and the processed replay ids of a peer RDB into the local state. The merge does not mark keys
  * for the AOF: a merge with changes rewrites the AOF. The time of the merge goes to mm_merge_last_ms. First the logs of
  * partial writes that clients made during the load join the merge (mmOpsMergeJoinAll()), and their keys are on hold:
- * the tombstones, element merges and type conflicts of the steps then do not lose these writes. */
+ * the tombstones, element merges and type conflicts of the steps then do not lose these writes.
+ * The clients write the keys without merge work during these steps (mmMergeKeyHold()). The digest of the key clocks is
+ * not computed again: each change of a key clock of the merge and of a client changes it (mvccSetKeyClockAndTieBreak()). */
 void replicationMergeRdbMVCCState(rdbSaveInfo *rsi) {
     monotime start = getMonotonicUs();
     mm_merge_phase = MM_MERGE_PHASE_AFTER;
@@ -9657,7 +9840,6 @@ void replicationMergeRdbMVCCState(rdbSaveInfo *rsi) {
     mmAppliedLoad(rsi, 0);
     mmSeenLoad(rsi);
     mmSlotAppliedMerge(rsi);
-    mvccDigestRecompute();
     mvccMergeNotifyChangedKeys();
     mvcc_aof_paused--;
     server.mm_merging--;
@@ -12291,6 +12473,16 @@ static int mvccGcMarkAuxAdd(const char *mvcc_key, size_t len, uint64_t ts, void 
     return mvccGcMarksAuxFlush(ma);
 }
 
+/* The logs of partial writes of an RDB (mm-ops-floor, mm-ops-N), then the field mvcc-ops-sent. They go before the key
+ * clocks: a node that merges the RDB serves the writes of its clients from mvcc-ops-sent on
+ * (replicationMMMergeOpsSent()). */
+int replicationMVCCSaveOpsAuxFields(rio *rdb) {
+    if (mmOpsGcFloor() && rdbSaveAuxFieldStrInt(rdb, "mm-ops-floor", (long long)mmOpsGcFloor()) == -1) return -1;
+    mvccListAux oa = {rdb, 0};
+    if (mmOpsForEach(mvccOpsAuxWrite, &oa) != C_OK) return -1;
+    return rdbSaveAuxFieldStrInt(rdb, "mvcc-ops-sent", 1) == -1 ? -1 : 0;
+}
+
 int replicationMVCCSaveAuxFields(rio *rdb) {
     sds flush = sdsempty();
     for (int d = 0; server.mvcc_db_flush_clock && d < server.dbnum; d++) {
@@ -12315,9 +12507,6 @@ int replicationMVCCSaveAuxFields(rio *rdb) {
     if (rc == -1) return -1;
     mvccListAux la = {rdb, 0};
     if (mmListForEach(mvccListAuxWrite, &la) != C_OK) return -1;
-    if (mmOpsGcFloor() && rdbSaveAuxFieldStrInt(rdb, "mm-ops-floor", (long long)mmOpsGcFloor()) == -1) return -1;
-    mvccListAux oa = {rdb, 0};
-    if (mmOpsForEach(mvccOpsAuxWrite, &oa) != C_OK) return -1;
     mvccGcMarksAux ma = {rdb, 0, NULL, 0};
     if (mmOpsGcMarksForEach(mvccGcMarkAuxAdd, &ma) != C_OK || mvccGcMarksAuxFlush(&ma) != C_OK) return -1;
     if (server.mvcc_key_elems == NULL) return 0;
@@ -15599,6 +15788,76 @@ static int mvccMergeLoadedKey(serverDb *db, sds key, robj *val, long long *expir
     if (!changes && !marked) mvccMergeUnmarkKey(db->id, signal_key);
     decrRefCount(signal_key);
     decrRefCount(keyobj);
+    return 1;
+}
+
+/* Return 1 if the key mk (composed key of name in dbid) has no local state in a merge: no key, no key clock (also no
+ * flush clock), no element entry, no list state and no log of partial writes. If the keys with local state were few at
+ * the start of the merge (mvccMergeLocalKnown()), only these keys and the keys that clients wrote during the merge
+ * (mm_merge_touched) can have local state, so only the lookup of the key is needed. */
+static int mvccMergeNoLocalState(serverDb *db, robj *keyobj, sds mk) {
+    if (mm_merge_local_known)
+        return dbFind(db, objectGetVal(keyobj)) == NULL && (mm_merge_touched == NULL || dictFind(mm_merge_touched, mk) == NULL);
+    return dbFind(db, objectGetVal(keyobj)) == NULL && mvccGetKeyClock(db->id, keyobj) == 0 &&
+           mvccGetKeyTieBreak(db->id, keyobj) == NULL && mvccGetKeyElems(db->id, keyobj, 0) == NULL &&
+           !mmOpsMergeHasKey(db->id, objectGetVal(keyobj), sdslen(objectGetVal(keyobj))) && !mmListHasState(mk, sdslen(mk));
+}
+
+/* The fast path of the merge of a key of the peer RDB without local state (mvccMergeNoLocalState()) and without a
+ * peer log of partial writes: the key takes the peer value with its clocks, as mvccMergeLoadedKey() does for such a
+ * key, without the compare of the two sides. A list (its list state can merge after the load), a key without a peer
+ * key clock and a peer value clock of a fold (mvccMergeFoldSide()) take the full path. The merge decides the key here:
+ * without an element entry its peer key clock is done now (the step of mvccMergePeerKeyClock() has no work: the local
+ * key clock is the peer key clock), else in replicationMVCCMergeKeyEnd().
+ * Return 1 if the caller adds the key with the TTL in *expire, 0 for the full path. */
+static int mvccMergeLoadedKeyFast(serverDb *db, sds key, robj *val, long long *expire, rdbSaveInfo *rsi) {
+    if (val->type == OBJ_LIST || rsi == NULL || rsi->mvcc_key_clock == NULL) return 0;
+    robj keyobj;
+    initStaticStringObject(keyobj, key);
+    sds mk = mvccComposeKey(db->id, &keyobj);
+    dictEntry *cde = dictFind(rsi->mvcc_key_clock, mk);
+    uint64_t *clockp = cde ? dictGetVal(cde) : NULL;
+    mvccBuildPeerOps(rsi);
+    mvccBuildPeerMarks(rsi);
+    mvccBuildPeerKeyElems(rsi);
+    if (clockp == NULL || *clockp == 0 || (mvcc_peer_ops && dictFind(mvcc_peer_ops, mk)) ||
+        !mvccMergeNoLocalState(db, &keyobj, mk)) {
+        sdsfree(mk);
+        return 0;
+    }
+    mvccClock pv = {*clockp, rdbInfoMVCCKeyTieBreak(rsi, mk)}, pm;
+    mvccKeyElems *pe = mvcc_peer_elems ? mvccFindPeerKeyElems(rsi, mk) : NULL;
+    long long pexp = *expire, preg;
+    if (pe && (pe->key.ts != pv.ts || !mvccTieBreakEqual(pe->key.tie_break, pv.tie_break))) pe = NULL;
+    if (pe) pe = mvccMergeKeySide(db->id, &keyobj, rsi, mk, *expire, &pv, &pm, &pexp, &preg);
+    if (pv.ts == 0 || (pv.tie_break && pv.tie_break[0] == '~')) {
+        sdsfree(mk);
+        return 0;
+    }
+    mmOpsMergeNotePeerKey(db->id, key, sdslen(key));
+    if (mvccIsCollection(val)) mvccMergeNoteLoadedKey(db->id, key, val);
+    mvccMergeNoteChange();
+    server.mm_merge_fast_keys++;
+    *expire = pexp;
+    robj *heapkey = createStringObject(key, sdslen(key));
+    if (pe) {
+        mvccClock meta = pm;
+        char *mtb = meta.tie_break ? zstrdup(meta.tie_break) : NULL;
+        meta.tie_break = mtb;
+        mvccMergeTakePeerValue(db->id, heapkey, pe, &pv, &meta, preg, val->type, 1);
+        zfree(mtb);
+        mm_merge_done_rsi = rsi;
+        mm_merge_done_db = db->id;
+        mm_merge_done_key = sdscpylen(mm_merge_done_key ? mm_merge_done_key : sdsempty(), key, sdslen(key));
+    } else {
+        mvccSetKeyClockAndTieBreak(db->id, heapkey, pv.ts, pv.tie_break);
+        if (pv.ts > server.mvcc_clock) server.mvcc_clock = pv.ts;
+        *clockp = 0;
+    }
+    if (rsi->mm_list_aux) mvccMergeTakePeerList(db->id, heapkey, val, rsi);
+    signalModifiedKey(NULL, db, heapkey);
+    decrRefCount(heapkey);
+    sdsfree(mk);
     return 1;
 }
 
