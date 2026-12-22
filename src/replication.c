@@ -19501,6 +19501,9 @@ static int mm_relay_released = 0;
 
 static const char *mmRelaySourceOrigin(client *c);
 static void upstreamRuntimeRelayWaitMove(valkeyUpstreamRuntime *runtime);
+static int mmPeerClusterRelayHolds(struct mmPeerCluster *from);
+static void mmPeerClusterRelayHoldCron(void);
+static int mmPeerClusterFlowGuard(long long now, int lag);
 
 /* The queue of runtime stops to hold the links that relay frames. */
 static void upstreamRuntimeRelayHoldEnd(valkeyUpstreamRuntime *runtime) {
@@ -19545,8 +19548,9 @@ static void upstreamRuntimeRelayHoldUpdate(valkeyUpstreamRuntime *runtime) {
  * whose queues to each other are near their limits do not stop the links that bring their ACKs.
  * In cluster mode c is a peer link whose last frame went on to a peer cluster (mm_relays: a frame that this node relays,
  * C14, or a frame of a writer replica, C15), and the queue that holds is a link to a node of another peer cluster than
- * the cluster of the sender of c: a frame never goes back to the cluster of its sender. A link whose frames this node
- * does not relay (a full mesh of clusters) does not wait: its frames do not go into the queues. */
+ * the cluster of the sender of c, or the frames that wait for a map of such a peer cluster (mmPeerClusterRelayHolds()):
+ * a frame never goes back to the cluster of its sender. A link whose frames this node does not relay (a full mesh of
+ * clusters) does not wait: its frames do not go into the queues. */
 int replicationMMRelayHoldsInput(client *c) {
     if (!mmClientHeldInLoad(c) || !mmRelayHoldOn() || server.upstream_runtime == NULL) return 0;
     int cluster = mmClusterProto();
@@ -19563,11 +19567,14 @@ int replicationMMRelayHoldsInput(client *c) {
         server.mm_flow_relay_held = 1;
         return 1;
     }
-    return 0;
+    if (!cluster || !mmPeerClusterRelayHolds(from)) return 0;
+    server.mm_flow_relay_held = 1;
+    return 1;
 }
 
 /* Stop the queue of each link that is down and lost frames (upstreamRuntimeQueueStop()), check the relay hold of each
- * queue (upstreamRuntimeRelayHoldUpdate()), move the frames of removed upstreams that wait for room
+ * queue (upstreamRuntimeRelayHoldUpdate()) and of the frames that wait for a map of each peer cluster
+ * (mmPeerClusterRelayHoldCron()), move the frames of removed upstreams that wait for room
  * (upstreamRuntimeRelayWaitMove()), and let the links that waited go on at the end of a hold. Called before each sleep
  * of the event loop (replicationMMFlowCron()). */
 static void mmRelayHoldCron(void) {
@@ -19584,6 +19591,7 @@ static void mmRelayHoldCron(void) {
             upstreamRuntimeRelayHoldUpdate(runtime);
         }
     }
+    mmPeerClusterRelayHoldCron();
     if (!mm_relay_released) return;
     mm_relay_released = 0;
     if (!server.mm_flow_relay_held) return;
@@ -19880,7 +19888,8 @@ const char *replicationMMFlowStalledIds(void) {
  * has an apply lag only if mmFlowReplicaTimed(). The guard also checks a peer replica that is not online (a sync), and a
  * forward link that is down while its queue can drain soon (upstreamRuntimeQueueDrains(): a link that connects again or
  * a new link of REPLICAOF ADD), so the own frames of this node do not pass rreplay-pending-max-entries in that time. A
- * queue that waits for a full sync of its peer takes no frames, so its guard holds nothing. */
+ * queue that waits for a full sync of its peer takes no frames, so its guard holds nothing. In cluster mode the guard
+ * also checks the frames that wait for a map of each peer cluster (mmPeerClusterFlowGuard()). */
 static int mmFlowLocalLag(long long now, int refresh) {
     int lag = 0;
     long long max_lag = 0;
@@ -19970,6 +19979,7 @@ static int mmFlowLocalLag(long long now, int refresh) {
             }
         }
     }
+    lag = mmPeerClusterFlowGuard(now, lag);
     server.mm_flow_link_lag_ms = max_lag;
     return lag;
 }
@@ -20927,6 +20937,9 @@ typedef struct mmPeerCluster {
     int refresh;
     int repair;
     list *moved;
+    int relay_hold;
+    long long relay_progress_ms;
+    mmFlowSource mm_flow;
     list *gone;
     int nodes_sent;
     sds nodes_reply;
@@ -23354,6 +23367,103 @@ static void mmClusterSendWaiting(int force) {
     }
 }
 
+/* Return 1 if the frames that wait for a map of pc (pc->moved) can leave soon: the list was below half of
+ * rreplay-pending-max-entries, or a map read moved frames out of it (mmPeerClusterRouteMoved()), in the last
+ * MM_FLOW_RECONNECT_MS. These frames get no ACK: only a map with an owner of their slots moves them to a queue. A map
+ * that does not come in that time (a peer cluster that does not answer, a slot that stays without an owner) ends the
+ * hold, and then the cap of the list and the repair of C6 apply as before. */
+static int mmPeerClusterMovedDrains(mmPeerCluster *pc, long long now) {
+    if (server.rreplay_pending_max_entries <= 0 || pc->relay_progress_ms == 0 ||
+        (unsigned long long)listLength(pc->moved) < (unsigned long long)(server.rreplay_pending_max_entries / 2))
+        pc->relay_progress_ms = now;
+    return mmClusterActive() && now - pc->relay_progress_ms <= MM_FLOW_RECONNECT_MS;
+}
+
+/* The frames that wait for a map of pc stop to hold the links that relay frames. */
+static void mmPeerClusterRelayHoldEnd(mmPeerCluster *pc) {
+    if (!pc->relay_hold) return;
+    pc->relay_hold = 0;
+    if (server.mm_flow_relay_holding > 0) server.mm_flow_relay_holding--;
+    mm_relay_released = 1;
+}
+
+/* The relay hold of the frames that wait for a map of pc (spec 007 D10 rule 28): the rule of a queue of a forward link
+ * (upstreamRuntimeRelayHoldUpdate()) for pc->moved. A burst of relayed frames for slots without a known owner (a slot
+ * migration or a failover of the peer cluster, a map that is not read yet) passed rreplay-pending-max-entries there: the
+ * frames were dropped and each owner of a slot of this node merged from this node (C6). From 3/4 of the limit to half of
+ * it, while a map can come soon (mmPeerClusterMovedDrains()), the links that bring frames to relay to pc wait. */
+static void mmPeerClusterRelayHoldUpdate(mmPeerCluster *pc) {
+    long long now = mmFlowNow();
+    long long limit = server.rreplay_pending_max_entries;
+    unsigned long len = listLength(pc->moved);
+    int drains = mmPeerClusterMovedDrains(pc, now);
+    if (!mmRelayHoldOn() || !drains || (unsigned long long)len < (unsigned long long)(limit / 2)) {
+        if (pc->relay_hold)
+            serverLog(LL_NOTICE, "MM flow control: the frames that wait for a map of peer cluster %s:%d %s (%lu frames). The links that relay frames go on.",
+                      pc->seed_host, pc->seed_port, drains ? "are below half of their limit" : "get no owner", len);
+        mmPeerClusterRelayHoldEnd(pc);
+        return;
+    }
+    if (pc->relay_hold || (unsigned long long)len < (unsigned long long)(limit / 4 * 3)) return;
+    pc->relay_hold = 1;
+    server.mm_flow_relay_holding++;
+    server.mm_flow_relay_holds++;
+    serverLog(LL_NOTICE, "MM flow control: the frames that wait for a map of peer cluster %s:%d are near rreplay-pending-max-entries (%lu frames). The links that relay frames wait.",
+              pc->seed_host, pc->seed_port, len);
+}
+
+/* Check the relay hold of pc after frames went into pc->moved. */
+static void mmPeerClusterMovedAdded(mmPeerCluster *pc) {
+    if (!pc->relay_hold && server.rreplay_pending_max_entries > 0 &&
+        (unsigned long long)listLength(pc->moved) >= (unsigned long long)(server.rreplay_pending_max_entries / 4 * 3))
+        mmPeerClusterRelayHoldUpdate(pc);
+}
+
+/* Check the relay hold of the frames that wait for a map of each peer cluster (mmRelayHoldCron()). */
+static void mmPeerClusterRelayHoldCron(void) {
+    if (server.mm_peer_clusters == NULL) return;
+    listIter li;
+    listNode *ln;
+    listRewind(server.mm_peer_clusters, &li);
+    while ((ln = listNext(&li)) != NULL) mmPeerClusterRelayHoldUpdate(listNodeValue(ln));
+}
+
+/* Return 1 if the frames that wait for a map of a peer cluster other than from hold the links that relay frames
+ * (replicationMMRelayHoldsInput()). */
+static int mmPeerClusterRelayHolds(mmPeerCluster *from) {
+    if (server.mm_peer_clusters == NULL) return 0;
+    listIter li;
+    listNode *ln;
+    listRewind(server.mm_peer_clusters, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        mmPeerCluster *pc = listNodeValue(ln);
+        if (pc->relay_hold && pc != from) return 1;
+    }
+    return 0;
+}
+
+/* The guard of the client writes (mmFlowGuard()) for the frames that wait for a map of each peer cluster: from 3/4 of
+ * rreplay-pending-max-entries to half of it, while a map can come soon (mmPeerClusterMovedDrains()), the writes of
+ * this node wait, so its own frames for slots without a known owner do not pass the cap of pc->moved. lag is the
+ * result of the other links (mmFlowLocalLag()); return it with the result of these guards. */
+static int mmPeerClusterFlowGuard(long long now, int lag) {
+    if (!mmClusterActive() || server.mm_peer_clusters == NULL) return lag;
+    size_t limit = server.rreplay_pending_max_entries > 0 ? (size_t)server.rreplay_pending_max_entries : 0;
+    char name[NET_HOST_PORT_STR_LEN];
+    listIter li;
+    listNode *ln;
+    listRewind(server.mm_peer_clusters, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        mmPeerCluster *pc = listNodeValue(ln);
+        size_t value = listLength(pc->moved);
+        int guard = mmFlowGuard(&pc->mm_flow, value, limit, mmPeerClusterMovedDrains(pc, now));
+        if (!guard) continue;
+        snprintf(name, sizeof(name), "%s:%d", pc->seed_host, pc->seed_port);
+        lag |= mmFlowNote(guard, lag, "peer cluster", name, value, &pc->mm_flow);
+    }
+    return lag;
+}
+
 static void mmPeerClusterParkFrame(mmPeerCluster *pc, sds frame, unsigned long long replay_id) {
     rreplayPendingFrame *entry = rreplayPendingFrameCreate(frame, replay_id);
     entry->moved = 1;
@@ -23367,6 +23477,7 @@ static void mmPeerClusterParkFrame(mmPeerCluster *pc, sds frame, unsigned long l
         listDelNode(pc->moved, listFirst(pc->moved));
         dropped++;
     }
+    mmPeerClusterMovedAdded(pc);
     if (dropped == 0) return;
     if (!pc->repair)
         serverLog(LL_WARNING, "Peer cluster %s:%d: frames without a known owner dropped by rreplay-pending-max-entries. "
@@ -24728,6 +24839,7 @@ void replicationMMClusterPublish(robj *channel, robj *message, int sharded) {
 static void mmPeerClusterRouteMoved(mmPeerCluster *pc) {
     if (pc->owner == NULL || listLength(pc->moved) == 0) return;
     list *waiting = pc->moved;
+    unsigned long before = listLength(waiting);
     pc->moved = listCreate();
     pc->moved->free = freeRReplayPendingFrame;
     listIter li;
@@ -24742,6 +24854,8 @@ static void mmPeerClusterRouteMoved(mmPeerCluster *pc) {
         mmFrameFreeArgv(argv, argc);
     }
     listRelease(waiting);
+    if (listLength(pc->moved) < before) pc->relay_progress_ms = mmFlowNow();
+    mmPeerClusterRelayHoldUpdate(pc);
 }
 
 /* -MMMOVED <replay-id> <slot> in place of the ACK of a frame: the node does not own the slot (C5 of 008). The frame
@@ -24779,6 +24893,7 @@ static int mmClusterFrameMoved(valkeyUpstreamRuntime *runtime, const char *line,
     listLinkNodeTail(pc->moved, ln);
     pc->refresh = 1;
     mm_cluster_waiting_dirty = 1;
+    mmPeerClusterMovedAdded(pc);
     return C_OK;
 }
 
@@ -24835,6 +24950,7 @@ static void mmPeerClusterFreeNodes(mmPeerNode *nodes, int count) {
 }
 
 static void mmPeerClusterFree(mmPeerCluster *pc) {
+    mmPeerClusterRelayHoldEnd(pc);
     mmPeerClusterCloseConn(pc);
     mmPeerClusterFreeNodes(pc->nodes, pc->nodes_count);
     mmPeerClusterFreeNodes(pc->alts, pc->alts_count);

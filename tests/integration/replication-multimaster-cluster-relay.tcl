@@ -49,6 +49,32 @@ proc mm_relay_merges_done {nodes} {
     return 1
 }
 
+# Return a hash tag of a slot that node idx owns and in which node other has no keys.
+proc mm_relay_own_tag {idx other} {
+    for {set i 0} {$i < 1000} {incr i} {
+        set tag "{mmown$i}"
+        if {[catch {R $idx EXISTS $tag}]} continue
+        if {[R $other CLUSTER COUNTKEYSINSLOT [R $idx CLUSTER KEYSLOT $tag]] == 0} { return $tag }
+    }
+    fail "node $idx owns no slot"
+}
+
+# Return a field of the line of the peer cluster with the seed port on node idx (INFO mm_cluster_peerN), or {}.
+proc mm_relay_peer_field {idx port field} {
+    foreach line [split [R $idx INFO multimaster] "\r\n"] {
+        if {[regexp "^mm_cluster_peer\[0-9\]+:seed=\[^,\]*:$port,(?:.*,)?$field=(\[^,\]+)" $line -> value]} { return $value }
+    }
+    return {}
+}
+
+# Delete the slot of tag on node 2 (the only primary of C), and wait until node 1 knows no owner of it in C.
+proc mm_relay_slot_without_owner {tag} {
+    R 2 CLUSTER DELSLOTS [R 1 CLUSTER KEYSLOT $tag]
+    wait_for_condition 100 100 {[mm_relay_peer_field 1 [srv -2 port] slots] == 16383} else {
+        fail "B did not read the map of C without the slot of $tag"
+    }
+}
+
 # A chain of clusters: A (R0), B (R1 and R2, R3 a replica of R1) and C (R4). A and C have no link: cluster B relays.
 # At the start only B and C are linked.
 set layouts {{1 0} {2 1} {1 0}}
@@ -475,7 +501,9 @@ mm_start_cluster_chain {{1 0} {2 0} {1 0 standalone}} {{0 1} {1 2}} {tags {"repl
 # for a short time (C refuses AUTH), and A sends 60 writes in one pipeline: the queue of B to C passed
 # rreplay-pending-max-entries (40), dropped frames that it did not send, and C needed a repair merge from B. Now B stops
 # the input of the link of A at 3/4 of the limit while the queue can drain (spec 007 D10 rule 24, also in cluster mode),
-# and goes on when the ACKs of C bring the queue below half of the limit.
+# and goes on when the ACKs of C bring the queue below half of the limit. The frames for a slot that has no owner in the
+# map of C (CLUSTER DELSLOTS on C) wait for a map in B: they passed the limit there too, and C needed a repair merge. Now
+# they hold the link of A and the client writes of B in the same way, until a map with an owner of the slot comes.
 mm_start_cluster_chain {{1 0} {1 0} {1 0}} {{0 1} {1 2}} {tags {"repl external:skip cluster"}} {
     foreach i {0 1 2} {
         R $i CONFIG SET multi-master-peers-map-interval 1
@@ -508,6 +536,58 @@ mm_start_cluster_chain {{1 0} {1 0} {1 0}} {{0 1} {1 2}} {tags {"repl external:s
         assert_equal 0 [s -1 upstream_runtime_replay_pending_dropped]
         assert_equal $requests [s -1 upstream_runtime_replay_fullsync_requests]
         assert_morethan [s -1 mm_flow_relay_holds] 0
+        R 1 CONFIG SET rreplay-pending-max-entries 50000
+    }
+
+    test "MM cluster relay: relayed frames for a slot without a known owner wait near rreplay-pending-max-entries, without a drop or a repair" {
+        set tag [mm_relay_own_tag 1 2]
+        set cport [srv -2 port]
+        mm_relay_slot_without_owner $tag
+        R 1 CONFIG SET rreplay-pending-max-entries 40
+        set lost [s -1 mm_cluster_moved_lost]
+        set holds [s -1 mm_flow_relay_holds]
+        set c [valkey_deferring_client 0]
+        for {set i 0} {$i < 60} {incr i} { $c SET $tag:r$i v }
+        wait_for_condition 100 20 {[s -1 mm_flow_relay_holding] == 1} else {
+            fail "B did not hold the link of A: [mm_relay_peer_field 1 $cport waiting_frames] frames wait, lost [s -1 mm_cluster_moved_lost]"
+        }
+        set waiting [mm_relay_peer_field 1 $cport waiting_frames]
+        assert {$waiting >= 30 && $waiting <= 40}
+        assert_equal $lost [s -1 mm_cluster_moved_lost]
+        R 2 CLUSTER ADDSLOTS [R 1 CLUSTER KEYSLOT $tag]
+        for {set i 0} {$i < 60} {incr i} { assert_equal OK [$c read] }
+        $c close
+        wait_for_condition 200 50 {[R 2 GET $tag:r59] eq {v} && [s -1 mm_flow_relay_holding] == 0} else {
+            fail "C did not get the writes of A: [R 1 INFO multimaster]"
+        }
+        for {set i 0} {$i < 60} {incr i} { assert_equal v [R 2 GET $tag:r$i] }
+        assert_equal $lost [s -1 mm_cluster_moved_lost]
+        assert_morethan [s -1 mm_flow_relay_holds] $holds
+        R 1 CONFIG SET rreplay-pending-max-entries 50000
+    }
+
+    test "MM cluster relay: client writes for a slot without a known owner in a peer cluster wait near rreplay-pending-max-entries, without a drop or a repair" {
+        set tag [mm_relay_own_tag 1 2]
+        set cport [srv -2 port]
+        mm_relay_slot_without_owner $tag
+        R 1 CONFIG SET rreplay-pending-max-entries 40
+        set lost [s -1 mm_cluster_moved_lost]
+        set postponed [s -1 mm_flow_postponed]
+        set c [valkey_deferring_client -1]
+        for {set i 0} {$i < 60} {incr i} { $c SET $tag:w$i v }
+        wait_for_condition 100 20 {[s -1 mm_flow_holding] == 1 && [mm_relay_peer_field 1 $cport waiting_frames] >= 30} else {
+            fail "B did not hold its writes: [mm_relay_peer_field 1 $cport waiting_frames] frames wait, lost [s -1 mm_cluster_moved_lost]"
+        }
+        after 200
+        assert {[mm_relay_peer_field 1 $cport waiting_frames] <= 40}
+        assert_equal $lost [s -1 mm_cluster_moved_lost]
+        R 2 CLUSTER ADDSLOTS [R 1 CLUSTER KEYSLOT $tag]
+        for {set i 0} {$i < 60} {incr i} { assert_equal OK [$c read] }
+        $c close
+        wait_for_condition 200 50 {[R 2 GET $tag:w59] eq {v}} else { fail "C did not get the writes of B: [R 1 INFO multimaster]" }
+        for {set i 0} {$i < 60} {incr i} { assert_equal v [R 2 GET $tag:w$i] }
+        assert_equal $lost [s -1 mm_cluster_moved_lost]
+        assert_morethan [s -1 mm_flow_postponed] $postponed
         R 1 CONFIG SET rreplay-pending-max-entries 50000
     }
 }

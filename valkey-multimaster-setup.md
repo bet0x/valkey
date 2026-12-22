@@ -507,9 +507,11 @@ Other fields (among others):
   `mm_flow_loading_peers` (peers that load their data now: no hold for their links), `mm_flow_resumes` (links that
   hold the writes again after they did not catch up, because their peer applies again), `mm_flow_guards` (links that
   held the writes near the limit that closes them: `client-output-buffer-limit replica` or
-  `rreplay-pending-max-entries`), `mm_flow_relay_holds` and `mm_flow_relay_holding` (forward queues that held, and
+  `rreplay-pending-max-entries`; in cluster mode also the frames that wait for a map of a peer cluster,
+  `waiting_frames`), `mm_flow_relay_holds` and `mm_flow_relay_holding` (forward queues that held, and
   hold now, the input of the links that bring frames to relay, from 3/4 of `rreplay-pending-max-entries` to half of it
-  while the queue drains: the frames wait in the query buffer instead of a drop and a full sync of the peer),
+  while the queue drains: the frames wait in the query buffer instead of a drop and a full sync of the peer; in cluster
+  mode also the frames that wait for a map of a peer cluster, for at most 3 seconds without a map that moves them),
   `mm_relay_waiting` and `mm_relay_waited` (frames of other origins of a removed upstream that wait now, and that
   waited, for room in the queues of the other upstreams), `mm_relay_source_skipped` (relayed frames not sent back to
   the upstream that sent them), `mm_flow_stalled_peers` (peers that are stalled now: no sign on any link of this
