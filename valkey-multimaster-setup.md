@@ -1327,18 +1327,28 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
       1 KB closed the forward links of a node with `requirepass` again and again.
     - The peer runs the commands of a link as `primaryuser` (or the default user), with its ACL rules. The minimal
       ACL user for the links of a standalone mesh (tested: a 3-node mesh with `requirepass`, a full sync with merge,
-      writes, Pub/Sub, an empty `ACL LOG` on each node):
+      the repair request of a peer, writes, Pub/Sub, an empty `ACL LOG` on each node):
       ```
-      ACL SETUSER mmrepl on >secret -@all +psync +sync +replconf +ping +rreplay +mmpublish +replicaof
+      ACL SETUSER mmrepl on >secret -@all +psync +sync +replconf +ping +rreplay +mmpublish
       CONFIG SET primaryuser mmrepl
       CONFIG SET primaryauth secret
       ```
-      `+sync` is for the merge session, `+replicaof` for the repair request of a peer (REPLICAOF <this node> on the
-      forward link, `mm_first_contact_requests`). In cluster mode add `+cluster|myid +cluster|nodes +cluster|slots
-      +multimaster|myid +role` (map read of a peer cluster). With owned keys add `+hello +select`, the commands that
-      the clients run on the owned keys and the key patterns of the owned keys (`~id:*`), because the owner runs them
-      as this user. A command that the user cannot run gets `-NOPERM`: the link logs "Error reply on multi-master peer
-      link" and connects again, and `ACL LOG` of the peer shows the command.
+      `+sync` is for the merge session. The repair request of a peer (the peer lost frames for this node, or it is a
+      new upstream with older writes) is `REPLCONF mm-repair-request <host>:<port>` on its forward link, so the user
+      needs no admin command that changes the node: before T-433 the request was `REPLICAOF <host> <port>`, and the user
+      needed `+replicaof`, which also lets it make the node a replica of any host. A node of an older version still
+      sends REPLICAOF, and replies to `REPLCONF mm-repair-request` with an unknown option error: the new node then
+      sends REPLICAOF ("does not support REPLCONF mm-repair-request" in its log). During a rolling upgrade from an
+      older version, keep `+replicaof` until all nodes run the new version, then remove it
+      (`ACL SETUSER mmrepl -replicaof`).
+    - Cluster mode (tested: two clusters of one primary and one replica each, with `requirepass`, a first contact
+      merge, writes, an empty `ACL LOG` on each node): add `+cluster|myid +cluster|nodes +cluster|slots
+      +multimaster|myid` (map read of a peer cluster). The repair request in cluster mode is `REPLCONF mm-repair`.
+      A standalone node that is a peer cluster of a cluster (008 C13) also needs `+role` on the standalone node (the
+      map read sends `MULTIMASTER MYID` and `ROLE` to it; `ROLE` only reads the role). With owned keys add `+hello
+      +select`, the commands that the clients run on the owned keys and the key patterns of the owned keys (`~id:*`),
+      because the owner runs them as this user. A command that the user cannot run gets `-NOPERM`: the link logs
+      "Error reply on multi-master peer link" and connects again, and `ACL LOG` of the peer shows the command.
     - The `val-lab` configurations have no `requirepass`. Test a setup with passwords before production.
 
 ## 10) Multi-master between clusters (cluster mode)

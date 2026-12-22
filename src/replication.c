@@ -1853,6 +1853,7 @@ static valkeyUpstreamRuntime *ensureUpstreamRuntimeEntry(const char *host, int p
     runtime->mm_cover_unsupported = 0;
     runtime->mm_wallclock_unsupported = 0;
     runtime->mm_session_unsupported = 0;
+    runtime->mm_repair_request_unsupported = 0;
     runtime->mm_hold_unsupported = 0;
     runtime->mm_publish_unsupported = 0;
     runtime->mm_wall_next = 0;
@@ -2066,10 +2067,45 @@ static int upstreamRuntimeRepairBySession(valkeyUpstreamRuntime *runtime) {
     return 1;
 }
 
+/* Standalone: send the repair request to an upstream that also has this node as upstream. The upstream makes this node
+ * its primary and merges a full sync of it. REPLCONF mm-repair-request <this node> needs only +replconf in the ACL user
+ * of the link on the upstream. To an upstream of an older version (mm_repair_request_unsupported, or DEBUG
+ * MM-REPAIR-REQUEST-OFF on this node) it is REPLICAOF <this node>, which needs +replicaof (an admin command). */
+static const char *upstreamRuntimeSendRepairRequest(valkeyUpstreamRuntime *runtime, const char *host, int port) {
+    if (runtime->mm_repair_request_unsupported || server.debug_mm_repair_request_off) {
+        char portbuf[32];
+        ll2string(portbuf, sizeof(portbuf), port);
+        const char *argv[] = {"REPLICAOF", host, portbuf};
+        size_t argv_lens[] = {9, strlen(host), strlen(portbuf)};
+        queueUpstreamForwardCommand(runtime->link_client, 3, argv, argv_lens);
+        return "REPLICAOF";
+    }
+    sds addr = sdscatfmt(sdsempty(), "%s:%i", host, port);
+    const char *argv[] = {"REPLCONF", "mm-repair-request", addr};
+    size_t argv_lens[] = {8, 17, sdslen(addr)};
+    queueUpstreamForwardCommand(runtime->link_client, 3, argv, argv_lens);
+    sdsfree(addr);
+    return "REPLCONF mm-repair-request";
+}
+
+/* The upstream replied that it does not know REPLCONF mm-repair-request (an older version). The repair request that
+ * waits on this link goes again as REPLICAOF. Its count and its state stay as for the first request. */
+static void upstreamRuntimeRepairRequestUnsupported(valkeyUpstreamRuntime *runtime) {
+    if (!runtime->mm_repair_request_unsupported)
+        serverLog(LL_WARNING, "Upstream %s:%d does not support REPLCONF mm-repair-request: the repair request uses REPLICAOF, so the ACL user of the links on the upstream needs +replicaof.",
+                  runtime->host ? runtime->host : "?", runtime->port);
+    runtime->mm_repair_request_unsupported = 1;
+    if (runtime->link_client == NULL || !runtime->repair_pending || runtime->repair_session || mmClusterProto()) return;
+    char host[NET_IP_STR_LEN];
+    upstreamForwardAdvertisedHost(runtime, host, sizeof(host));
+    upstreamRuntimeSendRepairRequest(runtime, host, upstreamForwardAdvertisedPort());
+}
+
 /* Ask the upstream to merge from this node, because frames for it were lost (queue overflow, restart, or in cluster
  * mode frames without a known owner), or because it is a new upstream (first contact):
- * - standalone, the upstream also has this node as upstream: REPLICAOF <this node>. The request is sent again on each
- *   new link until the upstream is an online replica of this node (repair_pending).
+ * - standalone, the upstream also has this node as upstream: REPLCONF mm-repair-request <this node> (REPLICAOF to an
+ *   older version, upstreamRuntimeSendRepairRequest()). The request is sent again on each new link until the upstream
+ *   is an online replica of this node (repair_pending).
  * - standalone, a one-way link (upstreamRuntimeRepairBySession()): REPLCONF mm-first-contact <this node>. The request
  *   is sent again on each new link until the upstream confirms a merge from a session that this node served after the
  *   start of the request (+MMMERGED <token>). Until the link type is known the request waits (repair_unsent).
@@ -2086,10 +2122,9 @@ static void upstreamRuntimeRequestPeerFullResync(valkeyUpstreamRuntime *runtime)
     char host[NET_IP_STR_LEN];
     upstreamForwardAdvertisedHost(runtime, host, sizeof(host));
     int port = upstreamForwardAdvertisedPort();
-    char portbuf[32];
-    ll2string(portbuf, sizeof(portbuf), port);
 
     int session = 0;
+    const char *request = "REPLCONF mm-first-contact";
     if (!mmClusterProto()) {
         if (runtime->replay_fullsync_required && runtime->repair_session) runtime->repair_sent_ms = mstime();
         session = upstreamRuntimeRepairBySession(runtime);
@@ -2114,6 +2149,7 @@ static void upstreamRuntimeRequestPeerFullResync(valkeyUpstreamRuntime *runtime)
         queueUpstreamForwardCommand(runtime->link_client, 3, argv, argv_lens);
         sdsfree(addr);
         runtime->repair_sent_ms = mstime();
+        request = "REPLCONF mm-repair";
     } else if (session) {
         sds addr = sdscatfmt(sdsempty(), "%s:%i", host, port);
         const char *argv[] = {"REPLCONF", "mm-first-contact", addr};
@@ -2121,9 +2157,7 @@ static void upstreamRuntimeRequestPeerFullResync(valkeyUpstreamRuntime *runtime)
         queueUpstreamForwardCommand(runtime->link_client, 3, argv, argv_lens);
         sdsfree(addr);
     } else {
-        const char *argv[] = {"REPLICAOF", host, portbuf};
-        size_t argv_lens[] = {9, strlen(host), strlen(portbuf)};
-        queueUpstreamForwardCommand(runtime->link_client, 3, argv, argv_lens);
+        request = upstreamRuntimeSendRepairRequest(runtime, host, port);
     }
 
     int first_contact = runtime->first_contact && !runtime->replay_fullsync_required;
@@ -2153,9 +2187,7 @@ static void upstreamRuntimeRequestPeerFullResync(valkeyUpstreamRuntime *runtime)
         upstreamRuntimeAppliedReset(runtime);
     }
     serverLog(first_contact ? LL_NOTICE : LL_WARNING, "Asked upstream %s:%d to merge from this node (%s %s %d): %s%s.",
-              runtime->host ? runtime->host : "?", runtime->port,
-              mmClusterProto() ? "REPLCONF mm-repair" : (session ? "REPLCONF mm-first-contact" : "REPLICAOF"),
-              host, port,
+              runtime->host ? runtime->host : "?", runtime->port, request, host, port,
               first_contact   ? "it is a new upstream and does not have the writes of this node from before the link"
               : restart_merge ? "its new process can lack frames of this node that it acknowledged"
               : push          ? "it can lack the writes that a merge brought to this node (merge push)"
@@ -2548,6 +2580,12 @@ static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
                               runtime->host ? runtime->host : "?", runtime->port, line);
                 } else if (strstr(line, "mm-merged")) {
                     serverLog(LL_WARNING, "Upstream %s:%d does not support REPLCONF mm-merged.", runtime->host ? runtime->host : "?", runtime->port);
+                } else if (strstr(line, "Unrecognized REPLCONF option: mm-repair-request")) {
+                    upstreamRuntimeRepairRequestUnsupported(runtime);
+                } else if (strstr(line, "mm-repair-request")) {
+                    serverLog(LL_WARNING, "Upstream %s:%d refused the repair request (REPLCONF mm-repair-request): %s",
+                              runtime->host ? runtime->host : "?", runtime->port, line);
+                    should_disconnect = 1;
                 } else if (strstr(line, "mm-first-contact")) {
                     runtime->mm_session_unsupported = 1;
                     if (runtime->merge_push) {
@@ -2564,7 +2602,7 @@ static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
                         runtime->repair_pending = 0;
                         runtime->restart_merge = 0;
                     } else if (runtime->repair_pending) {
-                        serverLog(LL_WARNING, "Upstream %s:%d does not support REPLCONF mm-first-contact: it gets the lost frames of this node with REPLICAOF, which adds this node as its upstream.",
+                        serverLog(LL_WARNING, "Upstream %s:%d does not support REPLCONF mm-first-contact: it gets the lost frames of this node with a repair request that adds this node as its upstream.",
                                   runtime->host ? runtime->host : "?", runtime->port);
                         upstreamRuntimeRequestPeerFullResync(runtime);
                     }
@@ -2772,6 +2810,7 @@ static void connectConfiguredUpstreamForwardLink(connection *conn) {
     runtime->mm_cover_unsupported = 0;
     runtime->mm_wallclock_unsupported = 0;
     runtime->mm_session_unsupported = 0;
+    runtime->mm_repair_request_unsupported = 0;
     runtime->mm_hold_unsupported = 0;
     runtime->mm_publish_unsupported = 0;
     runtime->mm_wall_next = 0;
@@ -28923,6 +28962,23 @@ void freeClientReplicationData(client *c) {
     c->repl_data = NULL;
 }
 
+/* Standalone: the repair request of a peer on its forward link (REPLCONF mm-repair-request, or REPLICAOF <host> <port>
+ * from an older version). The peer has this node as upstream and this node can lack its writes: frames of the link were
+ * lost, or it is a new upstream with older writes. Add the peer as upstream if it is not one, and queue a sync from it
+ * (mmRepairRequestAdd()). A wildcard host is the address of the link. */
+static void mmPeerRepairRequest(client *c, const char *host, int port) {
+    char peer_ip[NET_IP_STR_LEN];
+    if (addressIsWildcard(host) && connAddrPeerName(c->conn, peer_ip, sizeof(peer_ip), NULL) != -1) host = peer_ip;
+    int added = findConfiguredUpstreamNode(host, port) == NULL;
+    if (addConfiguredUpstreamEndpoint(host, port) != C_OK) {
+        addReplyError(c, "Failed to add upstream endpoint");
+        return;
+    }
+    if (added) mmUpstreamFirstContact(host, port);
+    mmRepairRequestAdd(host, port, c->repl_data->replica_uuid, 0);
+    addReply(c, shared.ok);
+}
+
 /* REPLCONF <option> <value> <option> <value> ...
  * This command is used by a replica in order to configure the replication
  * process before starting it with the SYNC command.
@@ -29343,6 +29399,24 @@ void replconfCommand(client *c) {
                 host = sdsnew(peer_ip);
             }
             mmFirstContactRequest(c, host, (int)port);
+            sdsfree(host);
+            return;
+        } else if (!strcasecmp(objectGetVal(c->argv[j]), "mm-repair-request") && !server.debug_mm_repair_request_off) {
+            sds addr = objectGetVal(c->argv[j + 1]);
+            char *colon = strrchr(addr, ':');
+            long long port = 0;
+            if (!server.active_replica || !server.multi_master || mmClusterProto() || !clientIsRReplayPeerLink(c) ||
+                c->repl_data->replica_uuid == NULL || colon == NULL || colon == addr ||
+                !string2ll(colon + 1, strlen(colon + 1), &port) || port <= 0 || port > 65535) {
+                addReplyError(c, "REPLCONF mm-repair-request <host>:<port> is valid only on a multi-master peer link without cluster mode");
+                return;
+            }
+            if (server.failover_state != NO_FAILOVER) {
+                addReplyError(c, "REPLCONF mm-repair-request is not allowed while failing over");
+                return;
+            }
+            sds host = sdsnewlen(addr, colon - addr);
+            mmPeerRepairRequest(c, host, (int)port);
             sdsfree(host);
             return;
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "mm-owner-proxy")) {
@@ -37315,23 +37389,15 @@ void replicaofCommand(client *c) {
         if (getRangeLongFromObjectOrReply(c, c->argv[2], 0, 65535, &port, "Invalid master port") != C_OK) return;
 
         if (server.multi_master && !mmStandalonePeers()) {
-            const char *repair_host = objectGetVal(c->argv[1]);
-            char peer_ip[NET_IP_STR_LEN];
-            int repair = server.active_replica && clientIsRReplayPeerLink(c) && c->repl_data->replica_uuid;
-            if (repair && addressIsWildcard(repair_host) && connAddrPeerName(c->conn, peer_ip, sizeof(peer_ip), NULL) != -1)
-                repair_host = peer_ip;
-            int added = findConfiguredUpstreamNode(repair ? repair_host : objectGetVal(c->argv[1]), port) == NULL;
-            if (addConfiguredUpstreamEndpoint(repair ? repair_host : objectGetVal(c->argv[1]), port) != C_OK) {
+            if (server.active_replica && clientIsRReplayPeerLink(c) && c->repl_data->replica_uuid) {
+                mmPeerRepairRequest(c, objectGetVal(c->argv[1]), (int)port);
+                return;
+            }
+            int added = findConfiguredUpstreamNode(objectGetVal(c->argv[1]), port) == NULL;
+            if (addConfiguredUpstreamEndpoint(objectGetVal(c->argv[1]), port) != C_OK) {
                 addReplyError(c, "Failed to add upstream endpoint");
                 return;
             }
-            if (repair) {
-                if (added) mmUpstreamFirstContact(repair_host, port);
-                mmRepairRequestAdd(repair_host, port, c->repl_data->replica_uuid, 0);
-                addReply(c, shared.ok);
-                return;
-            }
-
             if (added) mmUpstreamFirstContact(objectGetVal(c->argv[1]), port);
             mmMeshCommandAdd(objectGetVal(c->argv[1]), port);
             if (server.primary_host == NULL) {

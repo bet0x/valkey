@@ -1999,6 +1999,7 @@ typedef struct valkeyUpstreamRuntime {
     int repair_unsent;                           /* 1 while a repair request waits until the link type is known (one-way or two-way). */
     int merge_push;                              /* 1 while the repair request is a merge push: a merge of this node brought writes that this upstream can lack. */
     int mm_session_unsupported;                  /* 1 if this upstream replied with an error to REPLCONF mm-first-contact. Reset on each new link. */
+    int mm_repair_request_unsupported;           /* 1 if this upstream does not know REPLCONF mm-repair-request (an older version): the repair request uses REPLICAOF. Reset on each new link. */
     long long repair_sent_ms;                    /* Cluster mode: time of the last REPLCONF mm-repair to the peer. Standalone: time of the first REPLCONF mm-first-contact of the request. */
     sds merged_token;                            /* Cluster mode: token of a merge from the peer that completed, to confirm with REPLCONF mm-merged on each new link until +MMMERGEDACK. */
     list *replay_pending_frames;                 /* Pending outbound replay frames awaiting ACK on peer-forward links. */
@@ -3076,6 +3077,9 @@ struct valkeyServer {
     int debug_mm_repair_reply_drop;
     /* Multi-master debug config: this many merge confirmations (REPLCONF mm-merged) are lost, and their link closes. */
     int debug_mm_merged_lose;
+    /* Multi-master debug config: act as an older version for the repair request: send REPLICAOF, and refuse REPLCONF
+     * mm-repair-request as an unknown option. */
+    int debug_mm_repair_request_off;
     int debug_mm_merge_cover_off; /* Multi-master debug config: send no MM-COVER with PSYNC (an RDB with all keys). */
     int debug_mm_merge_per_key;   /* Multi-master debug config: a merge into a node with few keys merges each key (no bulk load). */
     int debug_mm_merge_load_delay; /* Multi-master debug config: ms that the load of a merge waits at its start, with events. */
