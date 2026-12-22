@@ -125,6 +125,28 @@ proc mmo_apply_fast {key frames} {
     $rd close
 }
 
+# Send the frames {key frame} on a new peer link in one write, so the server reads them in one input batch.
+proc mmo_apply_one_batch {kfs} {
+    set c [valkey_deferring_client 0]
+    $c select 9
+    $c read
+    $c replconf capa rreplay-peer
+    $c read
+    set buf {}
+    set rids {}
+    foreach kf $kfs {
+        set fr [mmo_frame [lindex $kf 0] [lindex $kf 1]]
+        lappend rids [incr ::mmo_rid]
+        append buf [formatCommand rreplay [lindex $fr 0] 9 $::mmo_rid [lindex $fr 1] {*}[lrange $fr 2 end]]
+    }
+    assert_lessthan [string length $buf] 16000
+    fconfigure [$c channel] -buffering full -buffersize 65536
+    $c write $buf
+    $c flush
+    mm_peer_acks $c $rids
+    $c close
+}
+
 # Apply base, then each of the orders of frames to the key name:N, on a new peer link. Return the state of name:0. Fail if a key differs.
 proc mmo_converge_orders {name base orders} {
     set peer [mmo_peer 0]
@@ -1229,6 +1251,126 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         assert_equal 0 [r debug mm-ops-digest o:rwm]
         verify_log_message 0 "*OPSREWIND: the log of the key is not the log of the source*" 0
         r del o:rwm
+        r bgrewriteaof
+        waitForBgrewriteaof r
+    }
+
+    test {MM ops: the late writes of one key in one input batch take one direct rewind and one AOF record, with the same value, log, events and digest as the call path} {
+        set t [expr {[clock microseconds] + 5000000}]
+        set frames [list "$t SET KEY base"]
+        for {set i 1} {$i <= 3000} {incr i} {
+            switch [expr {$i % 3}] {
+                0 {lappend frames "[expr {$t + 100 * $i}] OP APPEND ab"}
+                1 {lappend frames "[expr {$t + 100 * $i}] OP SETRANGE [expr {$i % 500}] Z"}
+                2 {lappend frames "[expr {$t + 100 * $i}] OP SETBIT [expr {8 * ($i % 700) + 3}] 1"}
+            }
+        }
+        set late {}
+        foreach {d f} {50 {SETRANGE 3 qq} 150 {APPEND !!} 151 {SETBIT 77 1} 20050 {SETRANGE 600 yy} 20051 {APPEND x}
+                       150050 {SETBIT 9000 1} 150070 {SETRANGE 9 {}} 250050 {SETRANGE 0 Q} 299950 {APPEND end} 299990 {SETBIT 3 0}} {
+            lappend late "[expr {$t + $d}] OP $f"
+        }
+        set late2 [list "[expr {$t + 250150}] OP SETRANGE 12000 xyz" "[expr {$t + 250155}] OP APPEND tail" "[expr {$t + 260000}] OP SETBIT 33 1"]
+        set late3 [list "[expr {$t + 77}] OP SETRANGE 7 late" "[expr {$t + 78}] OP APPEND z"]
+        mmo_apply_fast o:bbs [lsort -integer -index 0 [concat $frames $late]]
+        mmo_apply_fast o:bbs2 [lsort -integer -index 0 [concat $frames $late $late2]]
+        mmo_apply_fast o:bbs3 [lsort -integer -index 0 [concat $frames $late $late2 $late3]]
+        mmo_apply_fast o:bb1 $frames
+        mmo_apply_fast o:bb0 $frames
+        r config set notify-keyspace-events KA
+        set sub [valkey_deferring_client]
+        $sub psubscribe "__keyspace@9__:o:bb*"
+        $sub read
+        set out {}
+        foreach {key direct} {o:bb1 1 o:bb0 0} {
+            set c [lmap n {mm_ops_batches mm_ops_batch_rewinds_direct mm_ops_rewinds_direct mm_ops_rewind_records} {status r $n}]
+            set from [string length [mmo_aof_data r]]
+            assert_equal OK [r debug mm-ops-rewind-direct $direct]
+            mmo_apply_one_batch [lmap f $late {list $key $f}]
+            assert_equal OK [r debug mm-ops-rewind-direct 1]
+            set d [lmap n {mm_ops_batches mm_ops_batch_rewinds_direct mm_ops_rewinds_direct mm_ops_rewind_records} v $c {expr {[status r $n] - $v}}]
+            set recs {}
+            foreach cmd [mmo_aof_cmds [string range [mmo_aof_data r] $from end]] {
+                if {[string match -nocase mvccstate [lindex $cmd 0]]} {lappend recs $cmd}
+            }
+            lappend out [list $d [lmap rec $recs {lindex $rec 1}] [string length [mmo_aof_data r]] $from $recs]
+        }
+        r set o:bbmark 1
+        set ev [dict create o:bb0 {} o:bb1 {}]
+        while 1 {
+            set m [$sub read]
+            set key [string range [lindex $m 2] [string length "__keyspace@9__:"] end]
+            if {$key eq {o:bbmark}} break
+            dict lappend ev $key [lindex $m 3]
+        }
+        $sub close
+        r config set notify-keyspace-events {}
+        assert_equal [dict get $ev o:bb0] [dict get $ev o:bb1]
+        assert_morethan [llength [dict get $ev o:bb1]] 2000
+        lassign [lindex $out 0] d1 items1 end1 from1 recs1
+        lassign [lindex $out 1] d0 items0
+        assert_equal {1 1 1 1} $d1
+        assert_equal {1 0 0 0} $d0
+        assert_equal {1 0} [list [llength [lsearch -all $items1 OPSREWIND]] [llength [lsearch -all $items1 OPSPUT]]]
+        assert_range [expr {$end1 - $from1}] 1 3000
+        assert_equal 3000 [lindex [lsearch -inline -index 1 $recs1 OPSREWIND] 4]
+        assert_equal 0 [llength [lsearch -all $items0 OPSREWIND]]
+        assert_morethan [llength [lsearch -all -regexp $items0 {^OPS(PUT)?$}]] 0
+        set want [list [r get o:bbs] [r debug mm-ops-digest o:bbs]]
+        assert_equal $want [list [r get o:bb1] [r debug mm-ops-digest o:bb1]]
+        assert_equal $want [list [r get o:bb0] [r debug mm-ops-digest o:bb0]]
+        set digest [status r mm_digest]
+        set rep [status r mm_ops_rewind_replays]
+        set errs [status r mm_ops_rewind_replay_errors]
+        r debug loadaof
+        r select 9
+        foreach key {o:bb1 o:bb0 o:bbs} {assert_equal $want [list [r get $key] [r debug mm-ops-digest $key]]}
+        assert_equal $digest [status r mm_digest]
+        assert_morethan [status r mm_ops_rewind_replays] $rep
+        assert_equal $errs [status r mm_ops_rewind_replay_errors]
+
+        # A batch while an AOF rewrite runs goes to the new INCR file, after the base of the rewrite (here an RDB).
+        r config set aof-use-rdb-preamble yes
+        r config set rdb-key-save-delay 200000
+        r bgrewriteaof
+        wait_for_condition 50 20 {[status r aof_rewrite_in_progress] == 1} else {fail "no AOF rewrite"}
+        set bd [status r mm_ops_batch_rewinds_direct]
+        foreach key {o:bb1 o:bb0} {
+            assert_equal OK [r debug mm-ops-rewind-direct [expr {$key eq {o:bb1}}]]
+            mmo_apply_one_batch [lmap f $late2 {list $key $f}]
+        }
+        assert_equal OK [r debug mm-ops-rewind-direct 1]
+        assert_equal [expr {$bd + 1}] [status r mm_ops_batch_rewinds_direct]
+        assert_equal 1 [status r aof_rewrite_in_progress]
+        r config set rdb-key-save-delay 0
+        waitForBgrewriteaof r
+        r config set aof-use-rdb-preamble no
+        set want [list [r get o:bbs2] [r debug mm-ops-digest o:bbs2]]
+        foreach key {o:bb1 o:bb0} {assert_equal $want [list [r get $key] [r debug mm-ops-digest $key]]}
+        set digest [status r mm_digest]
+        set nrec [regexp -all {OPSREWIND} [mmo_aof_data r]]
+        assert_morethan $nrec 0
+        r debug loadaof
+        r select 9
+        foreach key {o:bb1 o:bb0 o:bbs2} {assert_equal $want [list [r get $key] [r debug mm-ops-digest $key]]}
+        assert_equal $digest [status r mm_digest]
+        assert_equal $errs [status r mm_ops_rewind_replay_errors]
+
+        restart_server 0 true false
+        r select 9
+        r debug mm-gc-pause 1
+        set peer [mmo_peer 0]
+        foreach key {o:bb1 o:bb0 o:bbs2} {assert_equal $want [list [r get $key] [r debug mm-ops-digest $key]]}
+        assert_equal $digest [status r mm_digest]
+        assert_equal $nrec [status r mm_ops_rewind_replays]
+        assert_equal 0 [status r mm_ops_rewind_replay_errors]
+        foreach key {o:bb1 o:bb0} {mmo_apply_one_batch [lmap f $late3 {list $key $f}]}
+        assert_equal 2 [status r mm_ops_batch_rewinds_direct]
+        set want [list [r get o:bbs3] [r debug mm-ops-digest o:bbs3]]
+        foreach key {o:bb1 o:bb0} {assert_equal $want [list [r get $key] [r debug mm-ops-digest $key]]}
+        assert_equal OK [r debug mm-digest-check]
+        assert_equal OK [r debug mm-ops-check]
+        r del o:bb1 o:bb0 o:bbs o:bbs2 o:bbs3
     }
 
     test {MM ops: a rewind that applies INCREX again sends the TTL of the key to the AOF} {
@@ -3707,28 +3849,6 @@ proc mmo_apply_bulk {key frames} {
         lappend rids [incr ::mmo_rid]
         $c rreplay [lindex $fr 0] 9 $::mmo_rid [lindex $fr 1] {*}[lrange $fr 2 end]
     }
-    mm_peer_acks $c $rids
-    $c close
-}
-
-# Send the frames {key frame} on a new peer link in one write, so the server reads them in one input batch.
-proc mmo_apply_one_batch {kfs} {
-    set c [valkey_deferring_client 0]
-    $c select 9
-    $c read
-    $c replconf capa rreplay-peer
-    $c read
-    set buf {}
-    set rids {}
-    foreach kf $kfs {
-        set fr [mmo_frame [lindex $kf 0] [lindex $kf 1]]
-        lappend rids [incr ::mmo_rid]
-        append buf [formatCommand rreplay [lindex $fr 0] 9 $::mmo_rid [lindex $fr 1] {*}[lrange $fr 2 end]]
-    }
-    assert_lessthan [string length $buf] 16000
-    fconfigure [$c channel] -buffering full -buffersize 65536
-    $c write $buf
-    $c flush
     mm_peer_acks $c $rids
     $c close
 }

@@ -12898,9 +12898,10 @@ static dictType mvccNameSetDictType = {
  *   OPS <mvcc-key> <log>: the log of partial writes of a key (mm_ops.c), an empty log is no log
  *   OPSPUT <mvcc-key> <entries>: entries that a rewind put in the log of a key
  *   OPSVAL <mvcc-key> <value>: the value of a string key after a rewind, the log and the TTL of the key stay
- *   OPSREWIND <mvcc-key> <entry> <newer> <check>: a direct rewind of plain string writes with the late entry (only to the
- *   AOF, mmOpsRewindReplay()): the receiver does the same rewind on its log and value, newer is the number of newer
- *   entries in the log, check the hash of the result
+ *   OPSREWIND <mvcc-key> <entries> <newer> <check>: a direct rewind of plain string writes with its late entries (one,
+ *   or a batch of late entries of the key; only to the AOF, mmOpsRewindReplay()): the receiver does the same rewind on
+ *   its log and value, newer is the number of entries in the log after the oldest late entry, check the hash of the
+ *   result
  *   OPSTTL <mvcc-key> <ms>: the TTL of a key after a rewind that applied INCREX again or that gave the key the TTL of a
  *   TTL write again, -1 is no TTL
  *   OPSGC <cutoff>: remove the entries of the logs that are older than the cutoff (to the replicas)

@@ -218,6 +218,7 @@ static struct {
     unsigned long long folds_below_floor;
     unsigned long long emits_skipped;
     unsigned long long rewinds_direct;
+    unsigned long long batch_rewinds_direct;
     unsigned long long rewind_records;
     unsigned long long rewind_replays;
     unsigned long long rewind_replay_errors;
@@ -2053,6 +2054,7 @@ typedef struct mmoEmit {
     int key_level;
     int any_full;
     int direct;
+    size_t nlate;
     uint64_t check;
     int ttl;
     mmoEntry **puts;
@@ -2546,17 +2548,19 @@ static int mmoRewindRecordOk(mmoKey *k) {
 }
 
 /* The result of a direct rewind (mmoRewindDirect()) for the AOF, in a size that does not depend on the length of the
- * log: MVCCSTATE OPSREWIND <mvcc-key> <late entry> <newer> <check>. The AOF load has the same log and value before it,
- * so it does the same rewind (mmOpsRewindReplay()) and gets the same value and log. Before, the records had the changed
- * bytes of the value and the new undo record of each newer entry (OPSPUT): 14 MB and 20 ms for 100000 newer entries. */
+ * log: MVCCSTATE OPSREWIND <mvcc-key> <late entries> <newer> <check>, with the late entries of the rewind (one, or the
+ * late entries of a batch of the key) and the number of entries of the log after the oldest of them. The AOF load has
+ * the same log and value before it, so it does the same rewind (mmOpsRewindReplay()) and gets the same value and log.
+ * Before, the records had the changed bytes of the value and the new undo record of each newer entry (OPSPUT): 14 MB and
+ * 20 ms for 100000 newer entries. */
 static void mmoEmitRewind(mmoKey *k, mmoEmit *em) {
     char buf[LONG_STR_SIZE];
     int blen = ull2string(buf, sizeof(buf), (unsigned long long)em->check);
     robj *rec[6] = {createStringObject("MVCCSTATE", 9),
                     createStringObject("OPSREWIND", 9),
                     createObject(OBJ_STRING, mmoComposeKeyObj(k->dbid, k->key)),
-                    createObject(OBJ_STRING, mmoEncodeEntries(k->key, em->puts, 1)),
-                    createStringObjectFromLongLong((long long)(em->nputs - 1)),
+                    createObject(OBJ_STRING, mmoEncodeEntries(k->key, em->puts, em->nlate)),
+                    createStringObjectFromLongLong((long long)(em->nputs - em->nlate)),
                     createStringObject(buf, blen)};
     alsoPropagate(-1, rec, 6, PROPAGATE_AOF, mmoSlot(k->key));
     for (int i = 0; i < 6; i++) decrRefCount(rec[i]);
@@ -2564,7 +2568,7 @@ static void mmoEmitRewind(mmoKey *k, mmoEmit *em) {
 }
 
 /* Send the result of a change of the log of a key that is not an append of one entry at its end:
- * - a direct rewind of plain string writes: the late entry and a check of the result (OPSREWIND, mmoEmitRewind())
+ * - a direct rewind of plain string writes: the late entries and a check of the result (OPSREWIND, mmoEmitRewind())
  * - a key-level change, or a string key that does not exist after the rewind: the full key, and the full log (OPS),
  *   because a write of the full key drops the log of the key where it is applied
  * - a small string, or a string with a full undo record: its value (OPSVAL, the log stays). A rewind of the partial
@@ -3051,6 +3055,7 @@ typedef struct mmoPlainOp {
     const char *val;
     size_t vlen;
     int bit;
+    int late;
 } mmoPlainOp;
 
 /* Read the packed arguments of an entry (mmoPackArgs()) into p and len, at most max. Return their number. */
@@ -3164,22 +3169,35 @@ static int mmoPlainRun(mmoPlainOp *op, sds *sp) {
     return changed;
 }
 
-/* Return the plain writes of x and of the entries of k from pos to the end (*n: their number, x first) if x and each of
- * these entries is a plain string write (mmoPlainOpOf()) and each entry changed or kept an existing string with a range
- * record and no other flag. Else NULL. */
-static mmoPlainOp *mmoPlainOps(mmoKey *k, mmoEntry *x, size_t pos, size_t *n) {
-    size_t cnt = k->n - pos + 1;
+/* Return the plain writes of the late entries l (nl of them, in clock order, none in the log, l[0] older than the entry
+ * of k at pos) and of the entries of k from pos to the end, merged in clock order (*n), if each is a plain string write
+ * (mmoPlainOpOf()) and each entry of the log changed or kept an existing string with a range record and no other flag.
+ * op->late marks the late entries. Else NULL: also if a late entry is not after the late entry before it, or has the
+ * clock of an entry of the log. */
+static mmoPlainOp *mmoPlainOps(mmoKey *k, mmoEntry **l, size_t nl, size_t pos, size_t *n) {
+    if (pos >= k->n || nl == 0) return NULL;
+    size_t cnt = k->n - pos + nl, i = 0, li = 0, j, off;
     mmoPlainOp *ops = zmalloc(sizeof(*ops) * cnt);
-    int ok = mmoPlainOpOf(x, &ops[0]);
-    size_t i = 1, j, off;
     mmoLocate(k, pos, &j, &off);
-    for (; ok && j < k->nb; j++, off = 0) {
-        for (size_t e = off; ok && e < k->b[j]->n; e++) {
-            mmoEntry *en = k->b[j]->e[e];
-            ok = en->x && (en->flags & ~MMO_CHANGED) == MMO_EXISTED && mmoPlainOpOf(en, &ops[i++]);
+    int ok = 1;
+    while (ok && i < cnt) {
+        mmoEntry *old = j < k->nb ? k->b[j]->e[off] : NULL;
+        int c = old == NULL ? 1 : (li == nl ? -1 : mmoEntryCmp(old, l[li]));
+        if (c < 0) {
+            ok = old->x && (old->flags & ~MMO_CHANGED) == MMO_EXISTED && mmoPlainOpOf(old, &ops[i]);
+            ops[i].late = 0;
+            if (++off == k->b[j]->n) {
+                j++;
+                off = 0;
+            }
+        } else {
+            ok = c > 0 && (li == 0 || mmoEntryCmp(l[li - 1], l[li]) < 0) && mmoPlainOpOf(l[li], &ops[i]);
+            ops[i].late = 1;
+            li++;
         }
+        i++;
     }
-    if (!ok) {
+    if (!ok || !ops[0].late) {
         zfree(ops);
         return NULL;
     }
@@ -3188,22 +3206,22 @@ static mmoPlainOp *mmoPlainOps(mmoKey *k, mmoEntry *x, size_t pos, size_t *n) {
 }
 
 /* Return the plain writes of mmoPlainOps() if mmoRewindDirect() can rewind them: the key is a string without a TTL, the
- * oldest newer entry is fresh (the freshness of a string write depends only on its clock, so the newer ones are fresh
- * too), and no TTL write and no field TTL register of the key is newer than x (the runs then do not cross a TTL write
- * and do not expire the key). Else NULL. */
-static mmoPlainOp *mmoRewindDirectOps(mmoKey *k, mmoEntry *x, size_t pos, size_t *n) {
+ * oldest late entry and the oldest entry of the log after it are fresh (the freshness of a string write depends only on
+ * its clock, so the newer ones are fresh too), and no TTL write and no field TTL register of the key is newer than the
+ * oldest late entry (the runs then do not cross a TTL write and do not expire the key). Else NULL. */
+static mmoPlainOp *mmoRewindDirectOps(mmoKey *k, mmoEntry **l, size_t nl, size_t pos, size_t *n) {
     if (!mmo.rewind_direct || pos >= k->n) return NULL;
     serverDb *db = createDatabaseIfNeeded(k->dbid);
     robj *o = dbFind(db, objectGetVal(k->key));
     if (o == NULL || o->type != OBJ_STRING || getExpire(db, k->key) != -1) return NULL;
-    mmoPlainOp *ops = mmoPlainOps(k, x, pos, n);
-    int ok = ops && mmoFresh(k, ops[1].en);
+    mmoPlainOp *ops = mmoPlainOps(k, l, nl, pos, n);
+    int ok = ops && mmoFresh(k, l[0]) && mmoFresh(k, mmoAt(k, pos));
     if (ok) {
         mmTtlWrite *w = NULL;
         mmFieldTtlReg *fr = NULL;
-        int nw = replicationMMTtlWritesAfter(k->dbid, k->key, x->ts, x->tb, &w);
+        int nw = replicationMMTtlWritesAfter(k->dbid, k->key, l[0]->ts, l[0]->tb, &w);
         replicationMMTtlWritesFree(w, nw);
-        int nfr = replicationMMFieldTtlRegs(k->dbid, k->key, x->ts, x->tb, NULL, -1, &fr);
+        int nfr = replicationMMFieldTtlRegs(k->dbid, k->key, l[0]->ts, l[0]->tb, NULL, -1, &fr);
         for (int r = 0; r < nfr; r++) {
             sdsfree(fr[r].name);
             sdsfree(fr[r].tb);
@@ -3218,35 +3236,41 @@ static mmoPlainOp *mmoRewindDirectOps(mmoKey *k, mmoEntry *x, size_t pos, size_t
     return ops;
 }
 
-/* The runs of a direct rewind on the bytes of the value: the undo records of the newer entries go back on the bytes,
- * newest first, x runs, then they run again with new undo records, oldest first, and x goes into the log at pos. The
- * content digest gets one frame of the changed bytes. With events, the keyspace events and the dirty count of the
- * writes go after the runs, so a module that gets them sees a whole value. Return the check of the result: a hash of
- * the number of entries, the new length of the value and each entry (mmoCheckEntry()). */
-static uint64_t mmoRewindDirectRun(mmoKey *k, mmoEntry *x, size_t pos, mmoPlainOp *ops, size_t n, int events) {
+/* The runs of a direct rewind on the bytes of the value: the undo records of the entries of the log go back on the
+ * bytes, newest first, then all writes of ops (the late entries and the entries of the log, in clock order) run with new
+ * undo records, and the late entries go into the log at their clocks (ops[0], the oldest late entry, at pos). The
+ * content digest gets one frame of the changed bytes. With events, the keyspace events and the dirty count of the writes
+ * go after the runs, so a module that gets them sees a whole value. Return the check of the result: a hash of the number
+ * of entries, the new length of the value and each entry (mmoCheckEntry()). */
+static uint64_t mmoRewindDirectRun(mmoKey *k, size_t pos, mmoPlainOp *ops, size_t n, int events) {
     serverDb *db = createDatabaseIfNeeded(k->dbid);
-    uint64_t lo = x->cmd == MMO_CMD_APPEND ? UINT64_MAX : (x->cmd == MMO_CMD_SETBIT ? ops[0].off >> 3 : ops[0].off);
-    for (size_t i = 1; i < n; i++) {
+    uint64_t lo = UINT64_MAX;
+    for (size_t i = 0; i < n; i++) {
         mmoEntry *en = ops[i].en;
-        uint64_t a = mmoOff(en) < mmoOldLen(en) ? mmoOff(en) : mmoOldLen(en);
+        uint64_t a;
+        if (ops[i].late)
+            a = en->cmd == MMO_CMD_APPEND ? UINT64_MAX : (en->cmd == MMO_CMD_SETBIT ? ops[i].off >> 3 : ops[i].off);
+        else
+            a = mmoOff(en) < mmoOldLen(en) ? mmoOff(en) : mmoOldLen(en);
         if (a < lo) lo = a;
     }
     mmoCtx ctx;
-    mmoBegin(&ctx, x->ts);
+    mmoBegin(&ctx, ops[0].en->ts);
     int frame = mmContentRangeBegin(db, k->key, (size_t)lo, SIZE_MAX);
     robj *o = dbUnshareStringValue(db, k->key, dbFind(db, objectGetVal(k->key)));
     sds s = objectGetVal(o);
-    for (size_t i = n; i > 1; i--) {
+    for (size_t i = n; i > 0; i--) {
         mmoEntry *en = ops[i - 1].en;
+        if (ops[i - 1].late) continue;
         if (en->flags & MMO_CHANGED) s = mmoUndoBytes(s, en);
         mmoAccountRemove(k, en);
+        mmo.undone++;
     }
-    mmo.undone += n - 1;
     int *changed = zmalloc(sizeof(int) * n);
     uint64_t h = mmoCheckMix(0, n);
     for (size_t i = 0; i < n; i++) {
         changed[i] = mmoPlainRun(&ops[i], &s);
-        if (i) mmoAccountAdd(k, ops[i].en);
+        if (!ops[i].late) mmoAccountAdd(k, ops[i].en);
         h = mmoCheckEntry(h, ops[i].en);
     }
     h = mmoCheckMix(h, sdslen(s));
@@ -3263,25 +3287,35 @@ static uint64_t mmoRewindDirectRun(mmoKey *k, mmoEntry *x, size_t pos, mmoPlainO
     if (!events) server.dirty++;
     zfree(changed);
     mmoEnd(&ctx);
-    mmoInsertAt(k, pos, x);
+    for (size_t i = 0; i < n; i++)
+        if (ops[i].late) mmoInsertAt(k, pos + i, ops[i].en);
     return h;
 }
 
-/* The rewind of mmoInsert() for the plain writes of mmoRewindDirectOps(): the same value, log, undo records and result
- * (em) as mmoUndoTail(), mmoRun() of x and mmoRedo(), in one pass on the bytes of the value (mmoRewindDirectRun()). No
- * fake client and no call() for each entry: before, a rewind of 50000 entries stopped the event loop for 75 ms. */
-static void mmoRewindDirect(mmoKey *k, mmoEntry *x, size_t pos, mmoPlainOp *ops, size_t n, int key_level, mmoEmit *em) {
+/* The rewind of mmoInsert() and of mmoKeyFlush() for the plain writes of mmoRewindDirectOps(): the same value, log, undo
+ * records and result (em) as mmoUndoTail(), the runs of the late entries and mmoRedo() (or the merged runs of a batch of
+ * late entries of the key), in one pass on the bytes of the value (mmoRewindDirectRun()). No fake client and no call()
+ * for each entry: before, a rewind of 50000 entries stopped the event loop for 75 ms. The put entries are the late
+ * entries (em->nlate), then the entries of the log. */
+static void mmoRewindDirect(mmoKey *k, size_t pos, mmoPlainOp *ops, size_t n, int key_level, mmoEmit *em) {
     mmoSeq seq;
-    mmoSeqBegin(k, &seq, x);
-    mmoSeqFieldsOf(k, &seq, x, key_level);
-    em->check = mmoRewindDirectRun(k, x, pos, ops, n, 1);
+    mmoSeqBegin(k, &seq, ops[0].en);
+    mmoSeqFieldsOf(k, &seq, ops[0].en, key_level);
+    em->check = mmoRewindDirectRun(k, pos, ops, n, 1);
     em->key_level = key_level;
     em->direct = 1;
-    for (size_t i = 0; i < n; i++) mmoEmitPut(em, ops[i].en);
+    em->nlate = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (!ops[i].late) continue;
+        mmoEmitPut(em, ops[i].en);
+        em->nlate++;
+    }
+    for (size_t i = 0; i < n; i++)
+        if (!ops[i].late) mmoEmitPut(em, ops[i].en);
     mmoSeqEnd(k, &seq, em, NULL);
     mmo.rewinds++;
     mmo.rewinds_direct++;
-    replicationMMMergeYield(n - 1);
+    replicationMMMergeYield(n - em->nlate);
 }
 
 /* DEBUG MM-OPS-DIGEST: "<entries>:<crc64>" of the log of a key, all entries in clock order encoded without the name of
@@ -3356,9 +3390,9 @@ static int mmoInsert(mmoKey *k, mmoEntry *x, int rewind, mmoEmit *em) {
     if (rewind == 2) return -1;
     int key_level = !mmoTailIsLocal(k, pos, x->kind, x->ts, x->tb);
     size_t n;
-    mmoPlainOp *ops = mmoRewindDirectOps(k, x, pos, &n);
+    mmoPlainOp *ops = mmoRewindDirectOps(k, &x, 1, pos, &n);
     if (ops) {
-        mmoRewindDirect(k, x, pos, ops, n, key_level, em);
+        mmoRewindDirect(k, pos, ops, n, key_level, em);
         zfree(ops);
         return 2;
     }
@@ -3603,8 +3637,11 @@ int mmOpsAckReady(unsigned long long need) {
  * change once (mmoEmitChange()). So the cost of a batch is at most about two rewinds. A pending full write
  * (mmOpsQueueWrite()) applies at its clock in this rewind (mmoApplyFullWrite()): the runs before it end their TTL
  * sequence, and the runs after it start a new one from the clock of the write, as after mmOpsRestoreNewer(); the
- * change is then the full key and the full log. The epoch digest gets the highest clock of the pending entries as the
- * cause of the change (mmEpochWriteApplied()). */
+ * change is then the full key and the full log. When the rest of the pending entries and the entries of the log after
+ * the oldest of them are plain string writes of a string without a TTL (mmoRewindDirectOps()), the rewind runs on the
+ * bytes of the value (mmoRewindDirect(): one undo of the log, then all writes in clock order) with one OPSREWIND record
+ * of the late entries; before, each entry ran again with call() and an OPSPUT record had all newer entries. The epoch
+ * digest gets the highest clock of the pending entries as the cause of the change (mmEpochWriteApplied()). */
 static void mmoKeyFlush(mmoKey *k) {
     mmoEntry **all = k->pend, **p = k->pend;
     size_t n = k->npend;
@@ -3634,11 +3671,19 @@ static void mmoKeyFlush(mmoKey *k) {
         size_t pos = mmoUpper(k, p[0]->ts, p[0]->tb);
         em.key_level = full || !mmoTailIsLocal(k, pos, MMO_STRING, p[0]->ts, p[0]->tb) ||
                        !mmoTailIsLocal(k, pos, MMO_STRING, p[n - 1]->ts, p[n - 1]->tb);
-        size_t nt = 0, i = 0, j = 0;
-        mmoEntry **tail = mmoUndoTail(k, pos, em.key_level, MMO_STRING, NULL, 0, &nt);
+        size_t nt = 0, i = 0, j = 0, nops = 0;
+        mmoPlainOp *ops = full ? NULL : mmoRewindDirectOps(k, p, n, pos, &nops);
+        int direct = ops != NULL;
+        if (direct) {
+            mmoRewindDirect(k, pos, ops, nops, em.key_level, &em);
+            mmo.batch_rewinds_direct++;
+            zfree(ops);
+            j = n;
+        }
+        mmoEntry **tail = direct ? NULL : mmoUndoTail(k, pos, em.key_level, MMO_STRING, NULL, 0, &nt);
         mmoEntry *last_full = NULL;
         mmoSeq seq;
-        int open = !mmoIsFullWrite(p[0]);
+        int open = !direct && !mmoIsFullWrite(p[0]);
         if (open) mmoSeqBegin(k, &seq, p[0]);
         while (i < nt || j < n) {
             mmoEntry *en = (j == n || (i < nt && mmoEntryCmp(tail[i], p[j]) < 0)) ? tail[i++] : p[j++];
@@ -3667,7 +3712,7 @@ static void mmoKeyFlush(mmoKey *k) {
         }
         if (open) mmoSeqEnd(k, &seq, &em, NULL);
         mmoEntryFree(last_full);
-        if (nt || !full) mmo.rewinds++;
+        if (!direct && (nt || !full)) mmo.rewinds++;
         mmo.batches++;
         mmo.batched += n;
         mmoEmitChange(k, &em);
@@ -4519,43 +4564,42 @@ int mmOpsPutEntries(const char *mvcc_key, size_t len, const char *buf, size_t bu
     return C_OK;
 }
 
-/* MVCCSTATE OPSREWIND: do the direct rewind of the source (mmoEmitRewind()) with its late entry on the log and the value
- * of the key: they are the same as at the source before it, so the result is the same. The log must have the number
- * of newer entries of the source after the clock of the late entry, each a plain string write, and the check of the
- * result must be the check of the source. Else the log of the key is not the log of the source: it is dropped and a
- * warning is logged. Return C_ERR only if the entry is not valid. */
+/* MVCCSTATE OPSREWIND: do the direct rewind of the source (mmoEmitRewind()) with its late entries on the log and the
+ * value of the key: they are the same as at the source before it, so the result is the same. The log must have the
+ * number of newer entries of the source after the clock of the oldest late entry, each a plain string write, no late
+ * entry may be in the log, and the check of the result must be the check of the source. Else the log of the key is not
+ * the log of the source: it is dropped and a warning is logged. Return C_ERR only if the entries are not valid. */
 int mmOpsRewindReplay(const char *mvcc_key, size_t len, const char *buf, size_t buflen, long long newer, uint64_t check) {
     size_t n;
     mmoEntry **e = mmoDecodeEntries(buf, buflen, &n, 0);
     if (e == NULL) return C_ERR;
-    mmoEntry *x = n == 1 ? e[0] : NULL;
-    if (x == NULL) {
-        mmoFreeEntries(e, n);
+    if (n == 0) {
+        zfree(e);
         return C_ERR;
     }
-    zfree(e);
     mmoKey *k = mmoFindComposed(mvcc_key, len);
     mmoPlainOp *ops = NULL;
     size_t cnt = 0;
     if (k && newer > 0 && k->npend == 0) {
-        size_t pos = mmoUpper(k, x->ts, x->tb);
+        size_t pos = mmoUpper(k, e[0]->ts, e[0]->tb);
         serverDb *db = createDatabaseIfNeeded(k->dbid);
         robj *o = dbFind(db, objectGetVal(k->key));
-        if ((pos == 0 || mmoEntryCmp(mmoAt(k, pos - 1), x) != 0) && k->n - pos == (size_t)newer && o && o->type == OBJ_STRING)
-            ops = mmoPlainOps(k, x, pos, &cnt);
+        if ((pos == 0 || mmoEntryCmp(mmoAt(k, pos - 1), e[0]) != 0) && k->n - pos == (size_t)newer && o && o->type == OBJ_STRING)
+            ops = mmoPlainOps(k, e, n, pos, &cnt);
         if (ops) {
             sdsfree(k->ttl_undo_tb);
             k->ttl_undo_tb = NULL;
-            int ok = mmoRewindDirectRun(k, x, pos, ops, cnt, 0) == check;
+            int ok = mmoRewindDirectRun(k, pos, ops, cnt, 0) == check;
             zfree(ops);
+            zfree(e);
+            e = NULL;
             if (ok) {
                 mmo.rewind_replays++;
                 return C_OK;
             }
-            x = NULL;
         }
     }
-    mmoEntryFree(x);
+    if (e) mmoFreeEntries(e, n);
     mmo.rewind_replay_errors++;
     serverLog(LL_WARNING, "MVCCSTATE OPSREWIND: the log of the key is not the log of the source. The log of the key is dropped.");
     if (k) mmoKeyDrop(k->dbid, k->key);
@@ -5732,11 +5776,12 @@ char *mmOpsInfo(char *info) {
                         "mm_ops_rewinds_direct:%llu\r\n"
                         "mm_ops_rewind_records:%llu\r\n"
                         "mm_ops_rewind_replays:%llu\r\n"
-                        "mm_ops_rewind_replay_errors:%llu\r\n",
+                        "mm_ops_rewind_replay_errors:%llu\r\n"
+                        "mm_ops_batch_rewinds_direct:%llu\r\n",
                         mmOpsKeyCount(), mmo.entries, mmo.rewinds, mmo.key_rewinds, mmo.undone, mmo.lost, mmo.gc_removed, mmo.commuted, mmo.scanned, mmo.folds,
                         mmo.folded, (unsigned long long)mmo.gc_floor, mmo.summed, mmo.batches, mmo.batched, mmo.key_folds,
                         mmo.folds_below_floor, mmOpsGcMarkCount(), mmo.pending ? listLength(mmo.pending) : 0UL, mmo.held_keys,
                         mmo.holds, mmo.key_folds_direct, mmo.peer_folds_direct, mmo.emits_skipped,
                         (unsigned long long)mmo.free_n, mmo.rewinds_direct, mmo.rewind_records, mmo.rewind_replays,
-                        mmo.rewind_replay_errors);
+                        mmo.rewind_replay_errors, mmo.batch_rewinds_direct);
 }
