@@ -35,7 +35,12 @@ Implemented behavior in this branch includes:
    `mm_merge_held_commands` (commands that waited for the end of a merge), `mm_merge_held_max_ms` (the longest wait
    of held commands; latency event `mm-merge-hold` with `latency-monitor-threshold`) and `mm_merge_fast_keys` (keys
    of the peer RDB without local state that the merge took without the compare of the two sides; with few local
-   keys at the start of the merge it does not look up the local tables for them). At the end of a merge, a table of more than
+   keys at the start of the merge it does not look up the local tables for them). With few local keys (outside
+   cluster mode) the node takes the key clocks of the peer RDB as a whole at the first key, as a load without merge
+   does, and merges one by one only the local keys, the keys that clients write during the merge and the keys with
+   element clocks, a list state or a log of partial writes: `mm_merge_bulk_loads` (such merges) and
+   `mm_merge_bulk_keys` (keys added without a merge of their own). `DEBUG MM-MERGE-PER-KEY 1` turns this off (a test
+   switch). At the end of a merge, a table of more than
    64 keys on hold is freed in the lazy free thread (`mm_merge_hold_lazy_frees`). A disk-based merge does not flush the
    received RDB file to the disk: the node removes the file after the merge.
 6. A convergence check: the nodes compare digests of their LWW clocks and of the content of lists, hashes, sets,

@@ -1574,6 +1574,13 @@ void rdbFreeSaveInfo(rdbSaveInfo *rsi) {
         dictRelease(rsi->mvcc_key_tie_break);
         rsi->mvcc_key_tie_break = NULL;
     }
+    if (rsi->mvcc_kc_folds) {
+        listRelease(rsi->mvcc_kc_folds);
+        rsi->mvcc_kc_folds = NULL;
+    }
+    rsi->mvcc_kc_digest = 0;
+    rsi->mvcc_kc_kept = 0;
+    rsi->mvcc_kc_no_bulk = 0;
     sdsfree(rsi->mvcc_flush_aux);
     rsi->mvcc_flush_aux = NULL;
     sdsfree(rsi->mm_funcs_aux);
@@ -1651,10 +1658,12 @@ void rdbFreeSaveInfo(rdbSaveInfo *rsi) {
     rsi->mm_ops_floor = 0;
 }
 
+/* The key clocks of a load have the table type of the key clocks of the node outside cluster mode (the free of an entry
+ * is the same there), so a merge into a node with few local keys can take the table as a whole (mmMergeBulkStart()). */
 static int rdbSaveInfoEnsureMVCCClockMap(rdbSaveInfo *rsi) {
     if (rsi == NULL) return C_ERR;
     if (rsi->mvcc_key_clock != NULL) return C_OK;
-    rsi->mvcc_key_clock = dictCreate(&sdsKeyHeapPointerValueDictType);
+    rsi->mvcc_key_clock = dictCreate(server.cluster_enabled ? &sdsKeyHeapPointerValueDictType : &mvccKeyClockDictType);
     return rsi->mvcc_key_clock != NULL ? C_OK : C_ERR;
 }
 
@@ -1719,8 +1728,9 @@ static int mvccSaveKeyClockCompat(rio *rdb, unsigned long id, sds key, uint64_t 
     return rc == -1 ? -1 : 0;
 }
 
-/* Add a key clock of an RDB to the key clocks of the load. Of two clocks of one key the newer one stays. */
-static void rdbSaveInfoAddMVCCKeyClock(rdbSaveInfo *rsi, const char *key, size_t len, uint64_t ts) {
+/* Add a key clock of an RDB to the key clocks of the load. Of two clocks of one key the newer one stays. Return 1 if
+ * the key had no clock in the load before. */
+static int rdbSaveInfoAddMVCCKeyClock(rdbSaveInfo *rsi, const char *key, size_t len, uint64_t ts) {
     if (ts > rsi->mvcc_clock) rsi->mvcc_clock = ts;
     sds mvcc_key = sdsnewlen(key, len);
     uint64_t *clockp = zmalloc(sizeof(*clockp));
@@ -1733,23 +1743,32 @@ static void rdbSaveInfoAddMVCCKeyClock(rdbSaveInfo *rsi, const char *key, size_t
         }
         sdsfree(mvcc_key);
         zfree(clockp);
+        return 0;
     }
+    return 1;
 }
 
-/* Set the tie-break of a key clock of an RDB in the key clocks of the load. */
-static void rdbSaveInfoSetMVCCKeyTieBreak(rdbSaveInfo *rsi, const char *key, size_t len, const char *tb, size_t tblen) {
+/* Set the tie-break of a key clock of an RDB in the key clocks of the load. Return the tie-break in the table. */
+static const char *rdbSaveInfoSetMVCCKeyTieBreak(rdbSaveInfo *rsi, const char *key, size_t len, const char *tb, size_t tblen) {
     if (rsi->mvcc_key_tie_break == NULL) rsi->mvcc_key_tie_break = dictCreate(&sdsKeyHeapPointerValueDictType);
     sds mvcc_key = sdsnewlen(key, len);
     char *tie_break = zmalloc(tblen + 1);
     memcpy(tie_break, tb, tblen);
     tie_break[tblen] = '\0';
     if (dictReplace(rsi->mvcc_key_tie_break, mvcc_key, tie_break) == 0) sdsfree(mvcc_key);
+    return tie_break;
 }
 
 /* Load an AUX field "mvcc-kc-<n>" (a batch of key clocks, see mvccKcBatchAdd()). Return C_ERR if it is not valid.
- * In a merge the events of the clients run between the key clocks (replicationMMMergeYield()). */
+ * In a merge the events of the clients run between the key clocks (replicationMMMergeYield()). In a merge into a node
+ * with few local keys (replicationMMMergeBulkCandidate()) the load also computes the digest terms of the key clocks, counts
+ * the key clocks that the GC of the node does not remove (the change count of the tombstones) and keeps the keys with a
+ * fold tie-break, so the node can take the key clocks as a whole at the first key. A key clock 0 or a second clock of
+ * one key stops that (mvcc_kc_no_bulk). */
 static int rdbLoadMVCCKeyClockBatch(rdbSaveInfo *rsi, sds raw) {
     if (rdbSaveInfoEnsureMVCCClockMap(rsi) != C_OK) return C_ERR;
+    int bulk = !rsi->mvcc_kc_no_bulk && replicationMMMergeBulkCandidate();
+    if (!bulk) rsi->mvcc_kc_no_bulk = 1;
     const char *p = raw, *end = raw + sdslen(raw);
     while (p < end) {
         replicationMMMergeYield(1);
@@ -1764,8 +1783,24 @@ static int rdbLoadMVCCKeyClockBatch(rdbSaveInfo *rsi, sds raw) {
         uint32_t tb = ntohl(tb_be);
         size_t tblen = tb ? tb - 1 : 0;
         if ((size_t)(end - p) < keylen || (size_t)(end - p) - keylen < tblen) return C_ERR;
-        rdbSaveInfoAddMVCCKeyClock(rsi, p, keylen, ntohu64(ts_be));
-        if (tb) rdbSaveInfoSetMVCCKeyTieBreak(rsi, p, keylen, p + keylen, tblen);
+        uint64_t ts = ntohu64(ts_be);
+        int added = rdbSaveInfoAddMVCCKeyClock(rsi, p, keylen, ts);
+        const char *tie_break = tb ? rdbSaveInfoSetMVCCKeyTieBreak(rsi, p, keylen, p + keylen, tblen) : NULL;
+        if (bulk && (!added || ts == 0)) {
+            rsi->mvcc_kc_no_bulk = 1;
+            bulk = 0;
+        }
+        if (bulk) {
+            rsi->mvcc_kc_digest ^= replicationMMKeyClockTermRaw(p, keylen, ts, tie_break);
+            if (!replicationMMGcRemoves(ts)) rsi->mvcc_kc_kept++;
+            if (tie_break && tie_break[0] == '~') {
+                if (rsi->mvcc_kc_folds == NULL) {
+                    rsi->mvcc_kc_folds = listCreate();
+                    listSetFreeMethod(rsi->mvcc_kc_folds, sdsfreeVoid);
+                }
+                listAddNodeTail(rsi->mvcc_kc_folds, sdsnewlen(p, keylen));
+            }
+        }
         p += keylen + tblen;
     }
     return C_OK;
@@ -4591,6 +4626,7 @@ static int rdbLoadAuxFieldInfo(rdbSaveInfo *rsi, robj *auxkey, robj *auxval) {
     } else if (!strncasecmp(objectGetVal(auxkey), "mvcc-tb-", 8)) {
         sds raw = objectGetVal(auxval);
         uint32_t keylen_be = 0;
+        if (rsi) rsi->mvcc_kc_no_bulk = 1;
         if (rsi && sdslen(raw) > sizeof(keylen_be)) {
             memcpy(&keylen_be, raw, sizeof(keylen_be));
             size_t keylen = ntohl(keylen_be);
@@ -4603,6 +4639,7 @@ static int rdbLoadAuxFieldInfo(rdbSaveInfo *rsi, robj *auxkey, robj *auxval) {
             sds raw = objectGetVal(auxval);
             if (sdslen(raw) < sizeof(uint64_t)) return -1;
             if (rdbSaveInfoEnsureMVCCClockMap(rsi) != C_OK) return -1;
+            rsi->mvcc_kc_no_bulk = 1;
             uint64_t ts_be = 0;
             memcpy(&ts_be, raw, sizeof(ts_be));
             rdbSaveInfoAddMVCCKeyClock(rsi, raw + sizeof(uint64_t), sdslen(raw) - sizeof(uint64_t), ntohu64(ts_be));
@@ -5181,6 +5218,7 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
 
         /* Read key */
         if ((key = rdbGenericLoadStringObject(rdb, RDB_LOAD_SDS, NULL)) == NULL) goto eoferr;
+        if ((rdbflags & RDBFLAGS_MM_MERGE) && !mm_skip_db) replicationMMMergeKeyPrefetch(db, key);
         /* Read value */
         val = rdbLoadObject(type, rdb, key, db->id, &error, rdbflags, now);
 

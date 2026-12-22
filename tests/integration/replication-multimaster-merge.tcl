@@ -735,7 +735,8 @@ proc mm_merge_probe_loop {B done_script {check 1}} {
 # loading-process-events-interval-bytes, so only the merge load processes events between the keys, and it checks the
 # time after each key, not after 1024 keys. The watchdog does
 # not fire in the merge (each event step of a merge starts its timer again), DEBUG MM-DIGEST-CHECK is refused during
-# the merge, and the lazy free thread frees the key clocks of the peer RDB.
+# the merge, and the lazy free thread frees the key clocks of the peer RDB (the merge of each key: a bulk load takes
+# them as a whole, DEBUG MM-MERGE-PER-KEY).
 start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
 start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
     set A [srv -1 client]
@@ -748,12 +749,14 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         $A eval {for i=1,tonumber(ARGV[1]) do server.call('set','mmy:'..i,'v') end} 0 $n
         $B config set key-load-delay 1000
         $B config set watchdog-period 1000
+        $B debug mm-merge-per-key 1
         set watchdogs [count_log_message 0 "WATCHDOG TIMER EXPIRED"]
         set freed [s 0 lazyfreed_objects]
         $B replicaof add $A_host $A_port
         lassign [mm_merge_probe_loop $B {expr {[$B dbsize] == $n}}] done seen max_ms refused
         $B config set watchdog-period 0
         $B config set key-load-delay 0
+        $B debug mm-merge-per-key 0
         assert_equal 1 $done
         assert_equal 1 $seen
         assert_equal 1 $refused
@@ -1912,7 +1915,8 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 # A full sync with merge of many keys into a node without data, with slow merge steps (multi-master-merge-step-delay):
 # the load of the key clocks (AUX) and the steps after the load take seconds. A client writes new keys and keys of the
 # peer RDB during the whole merge: no write waits for a phase of the merge, and LWW keeps each client write. The keys
-# without local state take the fast path, and the digests stay equal without a computation after the merge.
+# without local state take the fast path or the bulk load, and the digests stay equal without a computation after the
+# merge.
 start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
 start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
     set A [srv -1 client]
@@ -1924,7 +1928,7 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         set n 100000
         $A eval {for i=1,tonumber(ARGV[1]) do server.call('set','mmw:'..i,i) end} 0 $n
         $A eval {for i=1,1000 do server.call('del','mmw:'..i) end} 0
-        set fast [status $B mm_merge_fast_keys]
+        set fast [expr {[status $B mm_merge_fast_keys] + [status $B mm_merge_bulk_keys]}]
         $B config set multi-master-merge-step-delay 20000
         $B replicaof add $A_host $A_port
         wait_for_condition 500 10 {
@@ -1951,7 +1955,7 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
             assert_lessthan $max_ms 500
             assert_lessthan [status $B mm_merge_held_max_ms] 500
         }
-        assert_morethan_equal [expr {[status $B mm_merge_fast_keys] - $fast}] [expr {$n - 1000 - $w}]
+        assert_morethan_equal [expr {[status $B mm_merge_fast_keys] + [status $B mm_merge_bulk_keys] - $fast}] [expr {$n - 1000 - $w}]
         wait_for_condition 100 100 {
             [$A debug digest] eq [$B debug digest] && [status $A mm_digest] eq [status $B mm_digest]
         } else {
@@ -1965,6 +1969,277 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         }
         assert_equal 0 [$B exists mmw:1 mmw:500 mmw:1000]
         assert_equal [$A dbsize] [$B dbsize]
+    }
+}
+}
+
+# The MVCC state items of the base of the last AOF rewrite of r (aof-use-rdb-preamble no), as a sorted list: the key
+# clocks with their element state (KEY), the list states (LIST) and the logs of partial writes (OPS, OPSPUT, OPSMARK).
+# The GC floors (LISTGC, OPSGC) follow the time of the rewrite and are not in the list. The element state of a key is
+# in the order of a hash table, so it is compared as a sorted list of its bytes.
+proc mm_bulk_aof_state {r} {
+    set dir [file join [lindex [$r config get dir] 1] [lindex [$r config get appenddirname] 1]]
+    set base [lindex [lsort -dictionary [glob -nocomplain [file join $dir *.base.aof]]] end]
+    set fh [open $base rb]
+    set data [read $fh]
+    close $fh
+    set arity {CLOCK 1 FRAME 1 KEY 4 FLUSH 4 SHUTDOWN 1 DCOVER 1 FUNCS 1 LIST 2 LISTBASE 3 LISTCLEAR 1 RULES 1 LISTGC 1
+               OPS 2 OPSPUT 2 OPSREWIND 4 OPSVAL 2 OPSTTL 2 RESET 2 GROUP 4 OPSMARK 2 OPSGC 1 DROP 1}
+    set items {}
+    set i 0
+    set n [string length $data]
+    while {$i < $n} {
+        set e [string first "\r\n" $data $i]
+        set argc [string range $data [expr {$i + 1}] [expr {$e - 1}]]
+        set i [expr {$e + 2}]
+        set cmd {}
+        for {set a 0} {$a < $argc} {incr a} {
+            set e [string first "\r\n" $data $i]
+            set len [string range $data [expr {$i + 1}] [expr {$e - 1}]]
+            set i [expr {$e + 2}]
+            lappend cmd [string range $data $i [expr {$i + $len - 1}]]
+            set i [expr {$i + $len + 2}]
+        }
+        if {![string equal -nocase [lindex $cmd 0] mvccstate]} continue
+        set j 1
+        while {$j < [llength $cmd]} {
+            set item [string toupper [lindex $cmd $j]]
+            if {![dict exists $arity $item]} { fail "unknown MVCCSTATE item $item" }
+            set args [lrange $cmd [expr {$j + 1}] [expr {$j + [dict get $arity $item]}]]
+            if {$item eq {KEY}} {
+                lset args 3 [join [lsort [split [lindex $args 3] {}]] {}]
+            }
+            if {$item in {KEY LIST OPS OPSPUT OPSMARK}} { lappend items [list $item {*}$args] }
+            incr j [expr {1 + [dict get $arity $item]}]
+        }
+    }
+    return [lsort $items]
+}
+
+proc mm_bulk_wait_merged {A B} {
+    wait_for_condition 500 20 {
+        [status $B master_link_status] eq {up} && [status $B mm_merge_in_progress] == 0 &&
+        [status $B mm_merge_last_ms] ne {} && [$B dbsize] == [$A dbsize]
+    } else {
+        fail "the node did not merge the RDB of its peer"
+    }
+}
+
+# A full sync with merge into a node without data takes the key clocks and tie-breaks of the peer RDB as a whole
+# (mm_merge_bulk_loads) and merges one by one only the keys with more work: element entries, lists, logs of partial
+# writes. The data, the key clocks, the element, list and log states and the digests are the same as with the merge of
+# each key (DEBUG MM-MERGE-PER-KEY 1).
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 appendonly yes aof-use-rdb-preamble no}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 appendonly yes aof-use-rdb-preamble no}} {
+    set A [srv -2 client]
+    set A_host [srv -2 host]
+    set A_port [srv -2 port]
+    set B [srv -1 client]
+    set C [srv 0 client]
+
+    test {MM merge: a merge into a node without data takes the key clocks of the peer as a whole, with the state of the merge of each key} {
+        $A eval {
+            for i=1,3000 do server.call('set','bk:s:'..i,'v'..i) end
+            for i=1,300 do
+                server.call('set','bk:t:'..i,'t'..i)
+                server.call('pexpire','bk:t:'..i,100000000)
+                server.call('hset','bk:h:'..i,'f1','a','f2','b')
+                server.call('hset','bk:h:'..i,'f3','c')
+                server.call('hdel','bk:h:'..i,'f2')
+                server.call('set','bk:d:'..i,'x')
+                server.call('del','bk:d:'..i)
+            end
+            for i=1,100 do
+                server.call('sadd','bk:set:'..i,'a','b','c')
+                server.call('srem','bk:set:'..i,'b')
+                server.call('zadd','bk:z:'..i,1,'a',2,'b')
+                server.call('rpush','bk:l:'..i,'a','b','c')
+                server.call('lpop','bk:l:'..i)
+                server.call('xadd','bk:x:'..i,'*','f','v')
+                server.call('set','bk:n:'..i,'5')
+                server.call('incr','bk:n:'..i)
+                server.call('append','bk:s:'..i,'+')
+            end
+        } 0
+        $A select 1
+        $A eval {for i=1,200 do server.call('set','bk:db1:'..i,i) end server.call('del','bk:db1:1')} 0
+        $A select 9
+        $C debug mm-merge-per-key 1
+        foreach n [list $B $C] {
+            $n replicaof add $A_host $A_port
+            mm_bulk_wait_merged $A $n
+        }
+        assert_equal 1 [status $B mm_merge_bulk_loads]
+        assert_morethan [status $B mm_merge_bulk_keys] 3000
+        assert_equal 0 [status $C mm_merge_bulk_loads]
+        assert_equal 0 [status $C mm_merge_bulk_keys]
+        assert_morethan [status $C mm_merge_fast_keys] 3000
+        wait_for_digest_match [list $A $B $C]
+        assert_equal [status $A mm_digest] [status $B mm_digest]
+        assert_equal [status $A mm_digest] [status $C mm_digest]
+        foreach f {mvcc_key_clock_entries mvcc_key_tie_break_entries mvcc_key_elems_entries mvcc_clock mm_merge_changes_last} {
+            assert_equal [list $f [status $C $f]] [list $f [status $B $f]]
+        }
+        assert_equal OK [$B debug mm-digest-check]
+        assert_equal OK [$C debug mm-digest-check]
+        foreach n [list $B $C] {
+            waitForBgrewriteaof $n
+            $n bgrewriteaof
+            waitForBgrewriteaof $n
+        }
+        set bs [mm_bulk_aof_state $B]
+        set cs [mm_bulk_aof_state $C]
+        assert_morethan [llength $bs] 4000
+        if {$bs ne $cs} {
+            set onlyb {}
+            set onlyc {}
+            foreach i $bs { if {[lsearch -exact -sorted $cs $i] < 0} { lappend onlyb $i } }
+            foreach i $cs { if {[lsearch -exact -sorted $bs $i] < 0} { lappend onlyc $i } }
+            fail "MVCC state differs: [llength $onlyb] items only with the bulk load, e.g. [lrange $onlyb 0 2]; [llength $onlyc] items only with the merge of each key, e.g. [lrange $onlyc 0 2]"
+        }
+        $C debug mm-merge-per-key 0
+    }
+}
+}
+}
+
+# Local keys and client writes during a bulk load (a merge into a node with few local keys that takes the key clocks
+# of the peer as a whole): local keys from before the merge (also keys that the peer has, with older clocks), a write
+# before the first key (the key clocks of the AUX fields load), a write of a key that the load did not add yet, of a
+# tombstone of the peer, of a key that the load added (also a delete and a new write of it), and an element write of a
+# hash of the peer. Each such key gets its peer key clock back and merges as one key, so LWW keeps each local and
+# client write, and the two nodes have the same data and digests after a merge in the other way.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    set A [srv -1 client]
+    set A_host [srv -1 host]
+    set A_port [srv -1 port]
+    set B [srv 0 client]
+    set B_host [srv 0 host]
+    set B_port [srv 0 port]
+
+    test {MM merge: local keys and client writes during a bulk load of a merge into a node with few keys keep LWW} {
+        set n 20000
+        $A eval {
+            for i=1,tonumber(ARGV[1]) do server.call('set','bw:s:'..i,'v'..i) end
+            for i=1,200 do
+                server.call('hset','bw:h:'..i,'f1','a','f2','b')
+                server.call('set','bw:d:'..i,'x')
+                server.call('del','bw:d:'..i)
+            end
+        } 0 $n
+        for {set i 1} {$i <= 50} {incr i} { $B set bw:loc:$i l$i }
+        $B set bw:s:2 local
+        $B hset bw:h:2 lf lv
+        $B set bw:d:22 local
+        $B config set multi-master-merge-step-delay 100000
+        $B config set key-load-delay 100
+        $B replicaof add $A_host $A_port
+        wait_for_condition 500 10 {[status $B mm_merge_in_progress] == 1} else {
+            fail "B did not start the merge"
+        }
+        $B set bw:aux:new x
+        $B set bw:s:1 aux
+        assert_equal 0 [status $B mm_merge_bulk_loads]
+        wait_for_condition 500 10 {[status $B mm_merge_bulk_loads] == 1 && [$B dbsize] > 2000} else {
+            fail "B did not take the key clocks of A as a whole"
+        }
+        set keys {}
+        for {set i 101} {$i <= 300} {incr i} { lappend keys bw:s:$i }
+        set loaded {}
+        foreach k $keys v [$B mget {*}$keys] { if {$v ne {}} { lappend loaded $k } }
+        set args {}
+        foreach k $keys { lappend args $k c:$k }
+        $B mset {*}$args
+        foreach k [lrange $loaded 0 4] {
+            $B del $k
+            $B set $k c2:$k
+        }
+        set args {}
+        for {set i 1} {$i <= 20} {incr i} { lappend args bw:d:$i c:bw:d:$i }
+        $B mset {*}$args
+        $B hset bw:h:1 cf cv
+        $B hset bw:h:200 cf cv
+        assert_equal 1 [status $B mm_merge_in_progress]
+        assert_lessthan [$B dbsize] $n
+        wait_for_condition 1000 20 {[status $B mm_merge_in_progress] == 0 && [status $B master_link_status] eq {up}} else {
+            fail "B did not end the merge"
+        }
+        $B config set key-load-delay 0
+        $B config set multi-master-merge-step-delay 0
+        assert_morethan [llength $loaded] 0
+        assert_lessthan [llength $loaded] 200
+        assert_equal 1 [status $B mm_merge_bulk_loads]
+        assert_equal x [$B get bw:aux:new]
+        assert_equal aux [$B get bw:s:1]
+        assert_equal local [$B get bw:s:2]
+        assert_equal local [$B get bw:d:22]
+        assert_equal {a b lv} [lsort [$B hmget bw:h:2 f1 f2 lf]]
+        for {set i 1} {$i <= 50} {incr i} { assert_equal l$i [$B get bw:loc:$i] }
+        foreach k $keys {
+            if {[lsearch [lrange $loaded 0 4] $k] >= 0} {
+                assert_equal c2:$k [$B get $k]
+            } else {
+                assert_equal c:$k [$B get $k]
+            }
+        }
+        for {set i 1} {$i <= 20} {incr i} { assert_equal c:bw:d:$i [$B get bw:d:$i] }
+        assert_equal 0 [$B exists bw:d:21]
+        foreach i {1 200} { assert_equal {a b cv} [lsort [$B hmget bw:h:$i f1 f2 cf]] }
+        assert_equal OK [$B debug mm-digest-check]
+        $A replicaof add $B_host $B_port
+        mm_bulk_wait_merged $B $A
+        wait_for_digest_match [list $A $B]
+        wait_for_condition 100 100 {[status $A mm_digest] eq [status $B mm_digest]} else {
+            fail "A and B have different digests"
+        }
+        assert_equal OK [$A debug mm-digest-check]
+        assert_equal OK [$B debug mm-digest-check]
+    }
+}
+}
+
+# A bulk load that fails (the link of the primary drops during the load) keeps only the key clocks of the keys that it
+# added, as a failed merge of each key: the peer key clocks of the other keys and the tombstones of the peer go. The
+# next full sync then merges all keys.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 repl-diskless-load swapdb}} {
+    set A [srv -1 client]
+    set A_host [srv -1 host]
+    set A_port [srv -1 port]
+    set B [srv 0 client]
+
+    test {MM merge: a failed bulk load keeps only the key clocks of the keys that it added} {
+        set n 3000
+        $A eval {
+            for i=1,tonumber(ARGV[1]) do server.call('set','bf:s:'..i,'v') end
+            for i=1,500 do server.call('set','bf:d:'..i,'x') server.call('del','bf:d:'..i) end
+        } 0 $n
+        $A config set rdb-key-save-delay 1000
+        $B config set loading-process-events-interval-bytes 1024
+        set from [count_log_lines 0]
+        $B replicaof add $A_host $A_port
+        wait_for_condition 500 10 {[status $B mm_merge_bulk_loads] == 1 && [$B dbsize] > 300} else {
+            fail "B did not start a bulk load"
+        }
+        $A config set requirepass mmtestpass
+        $A client kill type replica
+        $A config set rdb-key-save-delay 0
+        wait_for_log_messages 0 {"*keeping the partly merged data (multi-master)*"} $from 500 10
+        wait_for_log_messages 0 {"*the load failed, removed * peer key clocks*"} $from 500 10
+        set size [$B dbsize]
+        assert_lessthan $size $n
+        assert_equal $size [status $B mvcc_key_clock_entries]
+        assert_equal $size [status $B mvcc_key_tie_break_entries]
+        assert_equal 0 [$B exists bf:d:1]
+        assert_equal OK [$B debug mm-digest-check]
+        $A config set requirepass {}
+        mm_bulk_wait_merged $A $B
+        wait_for_digest_match [list $A $B]
+        assert_equal [status $A mm_digest] [status $B mm_digest]
+        assert_equal [status $A mvcc_key_clock_entries] [status $B mvcc_key_clock_entries]
+        assert_equal OK [$B debug mm-digest-check]
     }
 }
 }

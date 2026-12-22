@@ -8734,6 +8734,20 @@ static void mvccDigestToggle(sds mvcc_key, uint64_t h) {
     mm_slot_digest[mvccComposedKeySlot(mvcc_key)] ^= h;
 }
 
+/* The hash of one key clock entry (mvccDigestOf()) from the composed key mk of len bytes, for the key clocks of an RDB
+ * that a merge into a node with few local keys takes as a whole (rdbLoadMVCCKeyClockBatch()). */
+uint64_t replicationMMKeyClockTermRaw(const char *mk, size_t len, uint64_t ts, const char *tie_break) {
+    return mvccDigestOf(siphash((const uint8_t *)mk, len, mm_digest_seed), ts, tie_break);
+}
+
+static int mvccGcRemoves(uint64_t ts);
+
+/* Return 1 if the GC of this node removes MVCC state with clock ts (mvccGcRemoves()). The cutoff does not change during
+ * a load: the GC runs in serverCron(). */
+int replicationMMGcRemoves(uint64_t ts) {
+    return mvccGcRemoves(ts);
+}
+
 /* Add or remove (XOR) the hash h of a list content term (mm_list.c) in the digest, as for a key clock entry. */
 void replicationMMDigestToggle(sds mvcc_key, uint64_t h) {
     mvccDigestToggle(mvcc_key, h);
@@ -9397,6 +9411,17 @@ static int mm_merge_rerun = 0;
 static int mm_merge_aux_ready = 0;
 static int mm_merge_local_known = 0;
 static dict *mm_merge_touched = NULL;
+static int mm_merge_bulk_candidate = 0;
+static int mm_merge_bulk_decided = 0;
+static int mm_merge_bulk = 0;
+static robj *mm_merge_bulk_keyobj = NULL;
+static unsigned long long mm_merge_bulk_open = 0;
+static long long mm_merge_keys_count = 0;
+static void mmMergeBulkStart(rdbSaveInfo *rsi);
+static int mmMergeBulkKey(serverDb *db, sds key, robj *val, rdbSaveInfo *rsi);
+static void mmMergeBulkUnadopt(sds mk, int done);
+static void mmMergeBulkRollback(void);
+static void mvccGcKeyClockScanRestart(void);
 static dictType mvccNameSetDictType;
 static int mvccMergeLocalKnown(void);
 static void mmMergeNoteTouched(struct serverCommand *cmd, robj **argv, int argc, int dbid);
@@ -9460,6 +9485,13 @@ static void mmMergeServeRelease(void) {
     mm_merge_aux_ready = 0;
     mm_merge_done_rsi = NULL;
     mm_merge_local_known = 0;
+    mm_merge_bulk_candidate = 0;
+    mm_merge_bulk = 0;
+    mm_merge_keys_count = 0;
+    if (mm_merge_bulk_keyobj) {
+        decrRefCount(mm_merge_bulk_keyobj);
+        mm_merge_bulk_keyobj = NULL;
+    }
     if (mm_merge_touched) {
         dictRelease(mm_merge_touched);
         mm_merge_touched = NULL;
@@ -9692,8 +9724,9 @@ int replicationMVCCMergeLoadedKey(serverDb *db, sds key, robj **valp, long long 
     unsigned long pending = mvcc_merge_pending ? listLength(mvcc_merge_pending) : 0;
     mm_merge_cur_db = db->id;
     mm_merge_cur_key = key;
+    mmMergeBulkStart(rsi);
     mmOpsMergeJoinKey(db->id, key, sdslen(key));
-    int fast = mvccMergeLoadedKeyFast(db, key, *valp, expire, rsi);
+    int fast = mmMergeBulkKey(db, key, *valp, rsi) ? 1 : mvccMergeLoadedKeyFast(db, key, *valp, expire, rsi);
     if (fast) {
         mm_merge_cur_key = NULL;
         mm_merge_cur_db = -1;
@@ -9872,15 +9905,28 @@ static int mvccMergeLocalKnown(void) {
     return 1;
 }
 
+/* Return 1 while the AUX fields of a merge into a node with few local keys load: the load of the key clocks then computes
+ * their digest terms (rdbLoadMVCCKeyClockBatch()) for mmMergeBulkStart(). */
+int replicationMMMergeBulkCandidate(void) {
+    return mm_merge_bulk_candidate && mm_merge_phase == MM_MERGE_PHASE_AUX;
+}
+
 /* The key count of the key clocks of a peer RDB (mvcc-keys-count): a merge into a node with few keys
- * (mvccMergeLocalKnown()) sizes the key clock tables for them. */
+ * (mvccMergeLocalKnown()) sizes the key clock tables for them. A merge into a node without data sizes them only if it
+ * does not take the key clocks of the load as a whole (mmMergeBulkStart()). */
 void replicationMMMergeKeysCount(long long count) {
     if (!mm_merge_local_known || mm_merge_phase != MM_MERGE_PHASE_AUX || count <= 0) return;
+    mm_merge_keys_count = count;
+    if (mm_merge_bulk_candidate) return;
     if (server.mvcc_key_clock) hashtableTryExpand(server.mvcc_key_clock, (size_t)count);
     if (server.mvcc_key_tie_break) hashtableTryExpand(server.mvcc_key_tie_break, (size_t)count);
 }
 
-/* A served write of a merge with few local keys (mvccMergeLocalKnown()): its keys can have local state from now on. */
+/* A served write of a merge with few local keys (mvccMergeLocalKnown()): its keys can have local state from now on.
+ * During the load of a merge that took the key clocks of the peer as a whole, a key that the load did not add yet gets
+ * its peer key clock back in the key clocks of the load before the write (mmMergeBulkUnadopt()): the merge of the key
+ * then compares both sides, as without the bulk load. A key that the load added has its merged state. After the load
+ * each key clock that the bulk load took is merged (a key, or a tombstone as its merge step makes it). */
 static void mmMergeNoteTouched(struct serverCommand *cmd, robj **argv, int argc, int dbid) {
     if (!mm_merge_local_known) return;
     getKeysResult result;
@@ -9891,6 +9937,10 @@ static void mmMergeNoteTouched(struct serverCommand *cmd, robj **argv, int argc,
         if (pos < 0 || pos >= argc) continue;
         sds mk = mvccComposeKey(dbid, argv[pos]);
         mmMergeTouchedAdd(mk);
+        if (mm_merge_bulk && mm_merge_phase == MM_MERGE_PHASE_KEYS) {
+            serverDb *db = dbid >= 0 && dbid < server.dbnum ? server.db[dbid] : NULL;
+            mmMergeBulkUnadopt(mk, db != NULL && dbFind(db, objectGetVal(argv[pos])) != NULL);
+        }
         sdsfree(mk);
     }
     getKeysFreeResult(&result);
@@ -9923,18 +9973,25 @@ void replicationMMMergeLoadStarts(void) {
     mm_merge_phase = MM_MERGE_PHASE_AUX;
     mm_merge_aux_ready = 0;
     mm_merge_local_known = mvccMergeLocalKnown();
+    mm_merge_bulk_candidate = mm_merge_local_known && !mmClusterProto() && !server.debug_mm_merge_per_key;
+    mm_merge_bulk_decided = 0;
+    mm_merge_bulk = 0;
+    mm_merge_keys_count = 0;
     server.mm_merging++;
     mmYieldRegionStart();
 }
 
-/* The load that replicationMMMergeLoadStarts() marked ends (stopLoading()). After a failed load no merge step follows. */
+/* The load that replicationMMMergeLoadStarts() marked ends (stopLoading()). After a failed load no merge step follows,
+ * and the peer key clocks that a bulk load took and did not use go (mmMergeBulkRollback()). */
 void replicationMMMergeLoadEnds(int success) {
     if (!mm_merge_load) return;
     mm_merge_load = 0;
-    if (success)
+    if (success) {
         mm_merge_phase = MM_MERGE_PHASE_AFTER;
-    else
+    } else {
+        mmMergeBulkRollback();
         mmMergeServeRelease();
+    }
     server.mm_merging--;
     mmYieldRegionEnd();
 }
@@ -10027,6 +10084,7 @@ void replicationMergeRdbMVCCState(rdbSaveInfo *rsi) {
     mmOpsMergeJoinAll(mmMergeHoldAddOps);
     mmFuncMergeRdb(rsi);
     mvccMergeRdbState(rsi);
+    if (mm_merge_bulk) mvccMergeNoteChanges(mm_merge_bulk_open);
     mvccMergeOpsEnd(rsi);
     mmAppliedLoad(rsi, 0);
     mmSeenLoad(rsi);
@@ -12006,6 +12064,11 @@ int mvccGcBusy(void) {
 static void mvccGcDigestState(uint64_t *cutoff, uint64_t *removed) {
     *cutoff = mvcc_gc.done_cutoff;
     *removed = mvcc_gc.removed;
+}
+
+/* The key clock table of the node is a new table (mmMergeBulkStart()): the scan of the GC starts again on it. */
+static void mvccGcKeyClockScanRestart(void) {
+    mvcc_gc.clock_cursor = 0;
 }
 
 /* The number of full scans of the key clock table by the GC. */
@@ -16014,6 +16077,226 @@ static int mvccMergeLoadedKey(serverDb *db, sds key, robj *val, long long *expir
     decrRefCount(signal_key);
     decrRefCount(keyobj);
     return 1;
+}
+
+/* Give the composed key mk its peer key clock and tie-break back in the key clocks of the load (mm_merge_rsi), after a
+ * merge took them as the key clocks of the node (mmMergeBulkStart()): the key then merges as one key, as without the
+ * bulk start. A key without a peer key clock gets a key clock 0 in the load, as does a key that the load added before
+ * (done 1: its peer key clock is done, as the merge of one key leaves it, and its key clock stays). So the tables of the
+ * load hold each key that merges as one key, with the state that they have without the bulk start. Nothing changes for
+ * a key that is in the tables of the load. */
+static void mmMergeBulkUnadopt(sds mk, int done) {
+    const rdbSaveInfo *rsi = mm_merge_rsi;
+    if (!mm_merge_bulk || rsi == NULL || rsi->mvcc_key_clock == NULL || dictFind(rsi->mvcc_key_clock, mk)) return;
+    void *clock_de = NULL, *tie_de = NULL;
+    if (!done) {
+        hashtablePop(server.mvcc_key_clock, mk, &clock_de);
+        hashtablePop(server.mvcc_key_tie_break, mk, &tie_de);
+    }
+    if (clock_de) {
+        uint64_t *clockp = dictGetVal((dictEntry *)clock_de);
+        const char *tie_break = tie_de ? dictGetVal((dictEntry *)tie_de) : NULL;
+        mvccDigestToggle(mk, mvccDigestOf(mvccDigestKeyHash(mk), clockp ? *clockp : 0, tie_break));
+        if (clockp && !mvccGcRemoves(*clockp) && mm_merge_bulk_open) mm_merge_bulk_open--;
+        hashtableAdd(rsi->mvcc_key_clock, clock_de);
+    } else {
+        dictAdd(rsi->mvcc_key_clock, sdsdup(mk), zcalloc(sizeof(uint64_t)));
+    }
+    if (tie_de) hashtableAdd(rsi->mvcc_key_tie_break, tie_de);
+}
+
+/* The first key of a merge into a node with few local keys (mm_merge_bulk_candidate, mvccMergeLocalKnown(), for example
+ * a node that starts without data): the key clocks and tie-breaks of the peer RDB become the key clocks of the node as
+ * a whole, as in a load without merge, and the digest gets the terms that their load computed
+ * (rdbLoadMVCCKeyClockBatch()). This is the result of the merge on a node without the key for each key that the load
+ * adds without more work (mmMergeBulkKey(), as mvccMergeLoadedKeyFast()) and for each peer key clock without a key (a
+ * tombstone, mvccMergeTombstone()). The keys with more work get their peer key clocks back in the tables of the load
+ * and merge one by one (mmMergeBulkUnadopt()): the local keys and the keys that clients wrote before (mm_merge_touched;
+ * their local key clocks go to the new tables), the keys with a fold tie-break, a peer log of partial writes, a peer
+ * element entry or a peer list state. The events of the clients run between these keys. The tombstones count as changes of the merge
+ * after the load, as their merge steps count them: the key clocks that the GC of the node does not remove, less those of
+ * the keys that the load adds or that merge one by one (mm_merge_bulk_open). Without the digest terms of all key clocks
+ * (the older format of the key clocks, a key clock 0, two clocks of one key) or with DEBUG MM-MERGE-PER-KEY 1, each key
+ * merges as one key in key clock tables that are sized for the load. */
+static void mmMergeBulkStart(rdbSaveInfo *rsi) {
+    if (mm_merge_bulk_decided || rsi == NULL) return;
+    mm_merge_bulk_decided = 1;
+    if (!mm_merge_bulk_candidate) return;
+    if (rsi->mvcc_key_clock == NULL || rsi->mvcc_kc_no_bulk || server.debug_mm_merge_per_key ||
+        server.mvcc_key_clock == NULL || server.mvcc_key_tie_break == NULL) {
+        if (mm_merge_keys_count > 0 && server.mvcc_key_clock && server.mvcc_key_tie_break) {
+            hashtableTryExpand(server.mvcc_key_clock, (size_t)mm_merge_keys_count);
+            hashtableTryExpand(server.mvcc_key_tie_break, (size_t)mm_merge_keys_count);
+        }
+        return;
+    }
+    dict *old_clock = server.mvcc_key_clock, *old_tie = server.mvcc_key_tie_break;
+    server.mvcc_key_clock = rsi->mvcc_key_clock;
+    server.mvcc_key_tie_break = rsi->mvcc_key_tie_break ? rsi->mvcc_key_tie_break : dictCreate(&sdsKeyHeapPointerValueDictType);
+    rsi->mvcc_key_clock = dictCreate(&mvccKeyClockDictType);
+    rsi->mvcc_key_tie_break = dictCreate(&sdsKeyHeapPointerValueDictType);
+    server.mvcc_digest ^= rsi->mvcc_kc_digest;
+    mm_merge_bulk = 1;
+    mm_merge_bulk_open = rsi->mvcc_kc_kept;
+    mvccGcKeyClockScanRestart();
+
+    dictIterator *di;
+    dictEntry *de;
+    if (mm_merge_touched) {
+        di = dictGetIterator(mm_merge_touched);
+        while ((de = dictNext(di)) != NULL) mmMergeBulkUnadopt(dictGetKey(de), 0);
+        dictReleaseIterator(di);
+    }
+    di = dictGetIterator(old_clock);
+    while ((de = dictNext(di)) != NULL) {
+        sds mk = dictGetKey(de);
+        uint64_t *clockp = dictGetVal(de);
+        if (dictFind(server.mvcc_key_clock, mk)) mmMergeBulkUnadopt(mk, 0);
+        uint64_t *copy = zmalloc(sizeof(*copy));
+        *copy = clockp ? *clockp : 0;
+        sds name = sdsdup(mk);
+        if (dictAdd(server.mvcc_key_clock, name, copy) != DICT_OK) {
+            sdsfree(name);
+            zfree(copy);
+        }
+    }
+    dictReleaseIterator(di);
+    di = dictGetIterator(old_tie);
+    while ((de = dictNext(di)) != NULL) {
+        sds mk = dictGetKey(de);
+        if (dictFind(server.mvcc_key_tie_break, mk)) mmMergeBulkUnadopt(mk, 0);
+        sds copy = sdsdup(mk);
+        char *tb = zstrdup(dictGetVal(de));
+        if (dictAdd(server.mvcc_key_tie_break, copy, tb) != DICT_OK) {
+            sdsfree(copy);
+            zfree(tb);
+        }
+    }
+    dictReleaseIterator(di);
+    dictRelease(old_clock);
+    dictRelease(old_tie);
+
+    if (rsi->mvcc_kc_folds) {
+        listIter li;
+        listNode *ln;
+        listRewind(rsi->mvcc_kc_folds, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            mmMergeBulkUnadopt(listNodeValue(ln), 0);
+            replicationMMMergeYield(1);
+        }
+    }
+    mvccBuildPeerKeyElems(rsi);
+    dict *peer[2] = {mvcc_peer_ops, mvcc_peer_elems};
+    for (int i = 0; i < 2; i++) {
+        if (peer[i] == NULL) continue;
+        di = dictGetSafeIterator(peer[i]);
+        while ((de = dictNext(di)) != NULL) {
+            mmMergeBulkUnadopt(dictGetKey(de), 0);
+            replicationMMMergeYield(1);
+        }
+        dictReleaseIterator(di);
+    }
+    if (rsi->mm_list_aux) {
+        listIter li;
+        listNode *ln;
+        listRewind(rsi->mm_list_aux, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            const char *mk, *enc;
+            size_t mklen, enclen;
+            if (listNodeValue(ln) == NULL || mvccListAuxDecode(listNodeValue(ln), &mk, &mklen, &enc, &enclen) != C_OK) continue;
+            sds k = sdsnewlen(mk, mklen);
+            mmMergeBulkUnadopt(k, 0);
+            sdsfree(k);
+            replicationMMMergeYield(1);
+        }
+    }
+    server.mm_merge_bulk_loads++;
+    serverLog(LL_NOTICE, "MM merge: the node has few keys and takes the %lu key clocks of the peer RDB as a whole (%lu keys merge one by one)",
+              (unsigned long)(dictSize(server.mvcc_key_clock) + dictSize(rsi->mvcc_key_clock)),
+              (unsigned long)dictSize(rsi->mvcc_key_clock));
+}
+
+/* The name of the next key of a merge load is known before its value loads (rdbLoadRio()). After mmMergeBulkStart()
+ * the buckets of the key in the keys of its database and in the key clocks go into the CPU cache while the value
+ * loads, for the lookups of mmMergeBulkKey() and the add of the key. */
+void replicationMMMergeKeyPrefetch(serverDb *db, sds key) {
+    if (!mm_merge_bulk || db == NULL) return;
+    hashtableIncrementalFindState state;
+    hashtable *keys = kvstoreGetHashtable(db->keys, getKVStoreIndexForKey(key));
+    if (keys) {
+        hashtableIncrementalFindInit(&state, keys, key);
+        hashtableIncrementalFindStep(&state);
+    }
+    robj keyobj;
+    initStaticStringObject(keyobj, key);
+    hashtableIncrementalFindInit(&state, server.mvcc_key_clock, mvccLookupKey(db->id, &keyobj));
+    hashtableIncrementalFindStep(&state);
+}
+
+/* The key object for signalModifiedKey() of a key that a bulk load adds: one object for all keys while nothing else
+ * keeps it (refcount 1), so the load does not allocate an object for each key. */
+static robj *mmMergeBulkKeyObj(sds key) {
+    if (mm_merge_bulk_keyobj && mm_merge_bulk_keyobj->refcount != 1) {
+        decrRefCount(mm_merge_bulk_keyobj);
+        mm_merge_bulk_keyobj = NULL;
+    }
+    if (mm_merge_bulk_keyobj == NULL) mm_merge_bulk_keyobj = createObject(OBJ_STRING, sdsempty());
+    objectSetVal(mm_merge_bulk_keyobj, sdscpylen(objectGetVal(mm_merge_bulk_keyobj), key, sdslen(key)));
+    return mm_merge_bulk_keyobj;
+}
+
+/* A key of the load of a merge after mmMergeBulkStart() that is not in the tables of the load (it does not merge as one
+ * key), not a list, not local (a second key of one name merges as one key, with its peer key clock done) and with a
+ * peer key clock (a key without one merges as one key): the node has its peer key clock and tie-break already, so the
+ * caller adds it as it is, with the notes of mvccMergeLoadedKeyFast(). A list gets its peer key clock back and merges
+ * as one key (its list state). Return 1 if the caller adds the key. */
+static int mmMergeBulkKey(serverDb *db, sds key, robj *val, rdbSaveInfo *rsi) {
+    if (!mm_merge_bulk || rsi == NULL || rsi != mm_merge_rsi) return 0;
+    robj keyobj;
+    initStaticStringObject(keyobj, key);
+    sds lk = mvccLookupKey(db->id, &keyobj);
+    if (dictSize(rsi->mvcc_key_clock) && dictFind(rsi->mvcc_key_clock, lk)) return 0;
+    if (dbFind(db, key) != NULL) return 0;
+    if (val->type == OBJ_LIST) {
+        sds mk = mvccComposeKey(db->id, &keyobj);
+        mmMergeBulkUnadopt(mk, 0);
+        sdsfree(mk);
+        return 0;
+    }
+    dictEntry *cde = dictFind(server.mvcc_key_clock, lk);
+    uint64_t *clockp = cde ? dictGetVal(cde) : NULL;
+    if (clockp == NULL) return 0;
+    if (!mvccGcRemoves(*clockp) && mm_merge_bulk_open) mm_merge_bulk_open--;
+    if (mvccIsCollection(val)) mvccMergeNoteLoadedKey(db->id, key, val);
+    mvccMergeNoteChange();
+    server.mm_merge_bulk_keys++;
+    signalModifiedKey(NULL, db, mmMergeBulkKeyObj(key));
+    return 1;
+}
+
+/* A merge load that took the key clocks of the peer as a whole (mmMergeBulkStart()) failed: the peer key clocks of the
+ * keys that the load did not add go, with their digest terms, as a failed load without the bulk start does not take
+ * them (no steps after the load). The keys in the tables of the load keep their key clocks (local or merged). */
+static void mmMergeBulkRollback(void) {
+    if (!mm_merge_bulk) return;
+    const rdbSaveInfo *rsi = mm_merge_rsi;
+    unsigned long removed = 0;
+    dictIterator *di = dictGetSafeIterator(server.mvcc_key_clock);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        replicationMMMergeYield(1);
+        sds mk = dictGetKey(de);
+        if ((rsi && rsi->mvcc_key_clock && dictFind(rsi->mvcc_key_clock, mk)) || mvccComposedKeyExists(mk)) continue;
+        uint64_t *clockp = dictGetVal(de);
+        dictEntry *tde = dictFind(server.mvcc_key_tie_break, mk);
+        mvccDigestToggle(mk, mvccDigestOf(mvccDigestKeyHash(mk), clockp ? *clockp : 0, tde ? dictGetVal(tde) : NULL));
+        dictDelete(server.mvcc_key_tie_break, mk);
+        dictDelete(server.mvcc_key_clock, mk);
+        removed++;
+    }
+    dictReleaseIterator(di);
+    mm_merge_bulk = 0;
+    serverLog(LL_NOTICE, "MM merge: the load failed, removed %lu peer key clocks of keys that it did not add", removed);
 }
 
 /* Return 1 if the key mk (composed key of name in dbid) has no local state in a merge: no key, no key clock (also no
@@ -29557,6 +29840,8 @@ void replicaAfterLoadPrimaryRDB(connection *conn, rdbSaveInfo *rsi, int disk_bas
     rdbFreeSaveInfo(rsi);
 }
 
+/* Load the RDB of a full sync from the socket of the primary. With multi-master the load merges (RDBFLAGS_MM_MERGE),
+ * and startLoading() gets the flag too, so the merge has its phases and serves the client writes as a disk load. */
 int replicaLoadPrimaryRDBFromSocket(connection *conn, char *buf, char *eofmark, int *usemark, rdbSaveInfo *rsi) {
     rio rdb;
     serverDb **dbarray;
@@ -29604,7 +29889,8 @@ int replicaLoadPrimaryRDBFromSocket(connection *conn, char *buf, char *eofmark, 
     connRecvTimeout(conn, server.repl_timeout * 1000);
 
     serverLog(LL_NOTICE, "PRIMARY <-> REPLICA sync: Loading DB in memory");
-    startLoading(server.repl_transfer_size, RDBFLAGS_REPLICATION, asyncLoading);
+    startLoading(server.repl_transfer_size, mm_merge ? RDBFLAGS_REPLICATION | RDBFLAGS_MM_MERGE : RDBFLAGS_REPLICATION,
+                 asyncLoading);
     if (replicationSupportSkipRDBChecksum(conn, 1, *usemark)) rdb.flags |= RIO_FLAG_SKIP_RDB_CHECKSUM;
     int loadingFailed = 0;
     rdbLoadingCtx loadingCtx = {.dbarray = dbarray, .functions_lib_ctx = functions_lib_ctx};

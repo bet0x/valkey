@@ -2048,6 +2048,10 @@ typedef struct rdbSaveInfo {
     sds mm_link_data_aux;                          /* mm-link-data AUX value: the data state of each upstream link (replicationMMLinkDataAux()). */
     sds mm_forgotten_aux;                          /* mm-forgotten AUX value: "<origin>:<cover>:<max-clock>,...". */
     int mvcc_kc_compat;                            /* Save: the key clocks as one mvcc-key-<n> and mvcc-tb-<n> field each. */
+    uint64_t mvcc_kc_digest;                       /* Load: the digest terms of the key clocks of the mvcc-kc-<n> fields (bulk merge). */
+    unsigned long long mvcc_kc_kept;               /* Load: the key clocks of these fields that the GC of the node does not remove. */
+    int mvcc_kc_no_bulk;                           /* Load: a merge cannot take these key clocks as a whole. */
+    list *mvcc_kc_folds;                           /* Load: composed keys of the key clocks with a fold tie-break (bulk merge). */
 } rdbSaveInfo;
 
 #define MVCC_CLOCK_AHEAD_WARN_US 1000000
@@ -2781,6 +2785,8 @@ struct valkeyServer {
     unsigned long long mm_merge_held_cmds;                       /* Client commands that waited for the end of a merge (a key of the merge, or a command that can use any key). */
     long long mm_merge_held_max_ms;                              /* The longest wait of a held client command of a merge (ms). */
     unsigned long long mm_merge_fast_keys;                       /* Keys of merges without local state, taken without the compare of the two sides. */
+    unsigned long long mm_merge_bulk_loads;                      /* Merges into a node with few keys that took the key clocks of the peer RDB as a whole. */
+    unsigned long long mm_merge_bulk_keys;                       /* Keys of these merges added without a merge step of their own. */
     unsigned long long mm_merge_hold_lazy_frees;                 /* Tables of the keys on hold of a merge freed in the lazy free thread. */
     unsigned long long mm_kept_replica_psyncs;                   /* PSYNCs accepted with the ID that a replica followed when a merge changed the
                                                                     ID of this node (the primary of this node, not disconnected by the merge). */
@@ -3018,6 +3024,7 @@ struct valkeyServer {
     /* Multi-master debug config: this many asks for a repair sync (+MMREPAIR replies) are lost, as on a link that closes. */
     int debug_mm_repair_reply_drop;
     int debug_mm_merge_cover_off; /* Multi-master debug config: send no MM-COVER with PSYNC (an RDB with all keys). */
+    int debug_mm_merge_per_key;   /* Multi-master debug config: a merge into a node with few keys merges each key (no bulk load). */
     /* Multi-master debug config: this many frames of the stream of the primary are dropped without a process. */
     int debug_mm_stream_drop;
     /* Debug config to override the failover delay (in ms). */
@@ -4236,6 +4243,10 @@ int replicationMVCCSaveOpsAuxFields(rio *rdb);
 void replicationMMMergeOpsSent(rdbSaveInfo *rsi);
 void replicationMMMergeKeysCount(long long count);
 void replicationMVCCMergeKeyEnd(void);
+int replicationMMMergeBulkCandidate(void);
+uint64_t replicationMMKeyClockTermRaw(const char *mk, size_t len, uint64_t ts, const char *tie_break);
+int replicationMMGcRemoves(uint64_t ts);
+void replicationMMMergeKeyPrefetch(serverDb *db, sds key);
 void replicationMVCCSetKeyClock(int dbid, robj *key, uint64_t ts);
 int replicationMVCCMergeLoadedKey(serverDb *db, sds key, robj **valp, long long *expire, rdbSaveInfo *rsi);
 void refreshGoodReplicasCount(void);
