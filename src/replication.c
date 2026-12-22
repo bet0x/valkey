@@ -244,6 +244,7 @@ static void mmFirstContactMergeDone(const char *host, int port, const char *toke
 static void mmMergeSessionFail(const char *err);
 static int mmMergeSessionCover(client *c, sds cover, sds tags);
 static char mm_merge_sender[CONFIG_RUN_ID_SIZE + 1]; /* The origin ID of the node whose RDB the merge loads, "" if not known. */
+static int mm_merge_session_load = 0;                /* 1 while the merge of the RDB of a merge session runs (mmMergeSessionLoad()). */
 int replicaIsInHandshakeState(void);
 static int isValidReplicationUUID(sds uuid);
 static void clearConfiguredUpstreams(void);
@@ -22132,6 +22133,7 @@ static void mmMergeSessionLoad(void) {
         if (server.repl_state == REPL_STATE_CONNECTING || replicaIsInHandshakeState()) cancelReplicationHandshake(0);
     }
     rdbSaveInfo rsi = RDB_SAVE_INFO_INIT;
+    mm_merge_session_load = 1;
     replicationMMBeforeMerge();
     serverLog(LL_NOTICE, "MM merge from peer %s:%d: merging the keys of the slots of this node into the local data.", s->host, s->port);
     int retval = rdbLoad(s->tmpfile, &rsi, RDBFLAGS_REPLICATION | RDBFLAGS_MM_MERGE);
@@ -22150,6 +22152,7 @@ static void mmMergeSessionLoad(void) {
         replicationMMSwitchMergedRdb(&rsi);
     }
     replicationMMAfterMerge();
+    mm_merge_session_load = 0;
     if (server.execution_nesting == 0) postExecutionUnitOperations();
     if (server.mm_merge_changes_last > 0) {
         server.dirty += server.mm_merge_changes_last;
@@ -22401,7 +22404,7 @@ static int mmFirstContactMergeCron(void) {
 /* Return 1 if the current merge keeps the GC floor of this node (mmOpsMergeEnd()): a merge session, in cluster mode or
  * for a one-way link without cluster mode. */
 int replicationMMMergeKeepsNodeFloor(void) {
-    return mmClusterProto() || (mm_merge != NULL && mm_merge->state == MM_MERGE_LOADING);
+    return mmClusterProto() || mm_merge_session_load;
 }
 
 /* Return 1 if the link to a node of the map of a peer cluster is down (a link error, or no connection yet): the node
@@ -27417,10 +27420,12 @@ static unsigned long long mvccMergeChanges(void) {
 }
 
 /* Multi-master: a full sync merges the data of the primary into the local data, so the history of this node continues.
- * Keep the replication ID, the backlog and the replicas. Only discard the cached primary. A merge session (mm_merge)
- * keeps the primary link and the cached primary too. */
+ * Keep the replication ID, the backlog and the replicas. Only discard the cached primary. The merge of a merge session
+ * (mm_merge_session_load) keeps the primary link and the cached primary too. A session that waits for its load
+ * (mm_merge set) does not change a full sync from the primary: that merge discards the cached primary, also the one that
+ * REPLICAOF made from the own ID of the node. */
 static void replicationMMBeforeMerge(void) {
-    if (mm_merge == NULL) {
+    if (!mm_merge_session_load) {
         serverAssert(server.primary == NULL);
         replicationDiscardCachedPrimary();
     }
@@ -28393,8 +28398,8 @@ static void mmMergePushPeers(void) {
     if (!server.active_replica || !server.multi_master || mmClusterProto() || server.multi_master_no_forward ||
         server.mm_restart_repair != 0 || server.upstream_runtime == NULL)
         return;
-    const char *shost = mm_merge ? mm_merge->host : server.primary_host;
-    int sport = mm_merge ? mm_merge->port : server.primary_port;
+    const char *shost = mm_merge_session_load && mm_merge ? mm_merge->host : server.primary_host;
+    int sport = mm_merge_session_load && mm_merge ? mm_merge->port : server.primary_port;
     listIter li;
     listNode *ln;
     listRewind(server.upstream_runtime, &li);
@@ -28436,7 +28441,7 @@ static void replicationMMAfterMerge(void) {
     listRewind(server.replicas, &li);
     while ((ln = listNext(&li)) != NULL) {
         client *replica = listNodeValue(ln);
-        if (mm_merge == NULL && replicaIsNode(replica, server.primary_host, server.primary_port)) {
+        if (!mm_merge_session_load && replicaIsNode(replica, server.primary_host, server.primary_port)) {
             replicationMMKeepReplica(replica);
             continue;
         }
