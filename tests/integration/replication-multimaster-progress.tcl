@@ -2378,3 +2378,124 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
     }
 }
 }
+
+# A 3-node mesh of nodes that start empty with configured origin IDs (as the lab and the container images). N3 is the
+# primary of no node, so it never serves an RDB before the cut. Its data cover moves on N1 and N2 with its links from
+# the start (spec 007 D15 rule 14), so after a cut of N3 and N1 the RDB of N3 for the repair of N1 leaves out the keys
+# that N1 has. N1 then has new data, and its replica N2 does a full sync with merge from it after its
+# repl-diskless-sync-delay while N1 takes writes: the GC of N1 stops at the covers of the waiting replica, so that RDB
+# is filtered too.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 multi-master-origin-id 4130000000000000000000000000000000000001}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 multi-master-origin-id 4130000000000000000000000000000000000002}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 multi-master-origin-id 4130000000000000000000000000000000000003}} {
+    set N1 [srv -2 client]
+    set N1_host [srv -2 host]
+    set N1_port [srv -2 port]
+    set N2 [srv -1 client]
+    set N2_host [srv -1 host]
+    set N2_port [srv -1 port]
+    set N3 [srv 0 client]
+    set N3_host [srv 0 host]
+    set N3_port [srv 0 port]
+
+    test {MM data cover: an origin that never served an RDB has a data cover on each node, and its repair RDB after a cut is filtered} {
+        $N1 replicaof add $N2_host $N2_port
+        $N1 replicaof add $N3_host $N3_port
+        $N2 replicaof add $N1_host $N1_port
+        $N2 replicaof add $N3_host $N3_port
+        $N3 replicaof add $N1_host $N1_port
+        $N3 replicaof add $N2_host $N2_port
+        wait_for_condition 300 100 {
+            [s -2 master_link_status] eq {up} && [s -1 master_link_status] eq {up} && [s 0 master_link_status] eq {up} &&
+            [s -2 active_upstream_runtime_links] == 2 && [s -1 active_upstream_runtime_links] == 2 &&
+            [s 0 active_upstream_runtime_links] == 2 && [s 0 master_port] == $N1_port
+        } else {
+            fail "the mesh links are not up"
+        }
+        for {set i 0} {$i < 200} {incr i} {
+            $N1 set mm:dc0:1:$i a$i
+            $N2 set mm:dc0:2:$i b$i
+            $N3 set mm:dc0:3:$i c$i
+        }
+        set id3 [mm_origin_id $N3]
+        wait_for_condition 300 100 {
+            [$N1 debug digest] eq [$N2 debug digest] && [$N1 debug digest] eq [$N3 debug digest] &&
+            [dict get [mm_progress $N1 $id3] data_cover] >= [dict get [mm_progress $N1 $id3] max_clock] &&
+            [dict get [mm_progress $N2 $id3] data_cover] >= [dict get [mm_progress $N2 $id3] max_clock] &&
+            [s -2 mvcc_gc_progress_clock] > 0 && [s 0 mvcc_gc_progress_clock] > 0
+        } else {
+            fail "N1 and N2 have no data cover of N3: [mm_progress $N1 $id3] [mm_progress $N2 $id3]"
+        }
+        assert_equal 0 [s 0 sync_full]
+
+        # The cut of N3 and N1: N3 cannot log in to N1 (N1 has a password that only N2 has as masterauth), and N2 relays
+        # no frame of N3 to N1 (multi-master-no-forward). N2 stays the primary of N1 and a replica of N1.
+        $N1 config set repl-diskless-sync-delay 5
+        $N3 config set rreplay-pending-max-entries 5
+        $N2 config set multi-master-no-forward yes
+        $N2 config set masterauth mmtestpass
+        $N1 config set requirepass mmtestpass
+        $N1 client kill type normal skipme yes
+        $N1 client kill type replica
+        wait_for_condition 100 100 {
+            [mm_upstream_line_field $N3 $N1_host $N1_port state] ne {up} && [s -1 master_link_status] eq {up} &&
+            [s -1 master_port] == $N1_port && [s -2 connected_slaves] == 1
+        } else {
+            fail "the forward link of N3 to N1 did not stop, or N2 is not a replica of N1"
+        }
+        for {set i 0} {$i < 20} {incr i} {
+            $N3 set mm:dc0:cut:$i x$i
+        }
+        wait_for_condition 100 100 {
+            [mm_upstream_line_field $N3 $N1_host $N1_port replay_fullsync_required] == 1 && [$N2 get mm:dc0:cut:19] eq {x19}
+        } else {
+            fail "N3 did not see the overflow: [mm_upstream_line $N3 $N1_host $N1_port]"
+        }
+        assert_equal {} [$N1 get mm:dc0:cut:0]
+        set rdbs3 [s 0 mm_merge_filter_rdbs]
+        set refused3 [s 0 mm_merge_filter_refused]
+        set filtered1 [s -2 mm_merge_filtered]
+        set filtered2 [s -1 mm_merge_filtered]
+        set kept1 [s -2 mm_merge_filtered_keys]
+        set refused1 [s -2 mm_merge_filter_refused]
+        set rdbs1 [s -2 mm_merge_filter_rdbs]
+        set holds1 [s -2 mm_merge_filter_gc_holds]
+        # With multi-master-no-forward the stream of N1 has no frames of N3, so the replica N2 cannot switch to the new
+        # stream of N1 after its merge (MM-SWITCH): it does a full sync with merge.
+        $N1 config set multi-master-no-forward yes
+        $N1 config set requirepass ""
+        $N2 config set masterauth ""
+        $N2 config set multi-master-no-forward no
+        wait_for_condition 300 100 {
+            [$N1 get mm:dc0:cut:19] eq {x19} && [s -2 mm_merge_filtered] > $filtered1
+        } else {
+            fail "N1 did not merge the RDB of N3: [s -2 mm_merge_filtered] [s 0 mm_merge_filter_refused]"
+        }
+        assert_morethan [s 0 mm_merge_filter_rdbs] $rdbs3
+        assert_equal $refused3 [s 0 mm_merge_filter_refused]
+        assert_range [expr {[s -2 mm_merge_filtered_keys] - $kept1}] 20 [expr {[$N1 dbsize] / 10}]
+    }
+
+    test {MM data cover: the full sync of a replica of a node after its merge is filtered, also with writes in the sync delay} {
+        if {![info exists holds1]} {fail "the test before did not get to the cut"}
+        for {set i 0} {$i < 70} {incr i} {
+            $N1 set mm:dc0:delay:$i d$i
+            after 100
+        }
+        wait_for_condition 300 100 {
+            [s -1 mm_merge_filtered] > $filtered2 && [s -1 master_link_status] eq {up} && [s -2 rdb_bgsave_in_progress] == 0
+        } else {
+            fail "N2 did not merge a filtered RDB of N1: [s -1 mm_merge_filtered] [s -2 mm_merge_filter_refused]"
+        }
+        $N1 config set repl-diskless-sync-delay 0
+        $N1 config set multi-master-no-forward no
+        wait_for_digest_match [list $N1 $N2 $N3]
+        mm_push_wait_stable [list $N1 $N2 $N3]
+        wait_for_digest_match [list $N1 $N2 $N3]
+        assert_equal $refused1 [s -2 mm_merge_filter_refused]
+        assert_morethan [s -2 mm_merge_filter_gc_holds] $holds1
+        assert_equal {x19 d69} [list [$N2 get mm:dc0:cut:19] [$N2 get mm:dc0:delay:69]]
+    }
+}
+}
+}

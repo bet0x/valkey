@@ -2847,6 +2847,7 @@ struct valkeyServer {
     unsigned long long mm_merge_filter_rdbs;                     /* RDBs for a full sync with merge without the keys that the replica has (PSYNC MM-COVER). */
     unsigned long long mm_merge_filter_refused;                  /* PSYNC MM-COVER requests that got an RDB with all keys. */
     unsigned long long mm_merge_filter_shared;                   /* Filtered RDBs for more than one replica (the lowest cover of each origin). */
+    unsigned long long mm_merge_filter_gc_holds;                 /* GC cycles (each second) whose cutoff stopped at the cover of a replica that waits for its filtered RDB. */
     unsigned long long mm_merge_kept_rdb_children;               /* Full syncs with merge that kept the RDB child (a small received RDB). */
     unsigned long long mm_merge_filtered;                        /* Full syncs with merge of this node from a filtered peer RDB. */
     unsigned long long mm_merge_filtered_keys;                   /* Keys in the filtered peer RDBs. */

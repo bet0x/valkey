@@ -207,7 +207,7 @@ static uint64_t mm_aof_frame_clock = 0; /* The frame clock of the last MVCCSTATE
  * each upstream (or the first full sync with merge from a primary, without a restart repair) the own frames of the
  * last process are not known, so the forward links send no REPLCONF mm-data-from, the own data cover is own_loaded,
  * and the frames that the last process applied and acknowledged can be lost too, so no link or stream claim raises a
- * data cover (only a merge does). floor: then the clock at that point, a floor of each mm-data-from.
+ * data cover (only a merge does). floor: then the frame clock at that point, a floor of each mm-data-from (mmDataFromFloorResolve()).
  * own_loaded: the own data cover of the save that this node loaded at startup (AUX mm-data-cover of the RDB or of the
  * AOF base, or the last MVCCSTATE DCOVER record of the AOF): each own write up to it is in the loaded data.
  * epoch: the data epoch of this node, in its stream claims. It changes when the data of this node can get writes that
@@ -8309,11 +8309,14 @@ static void replicationMMDataCoverMerged(const rdbSaveInfo *rsi) {
 }
 
 /* The own frames of the last process are known again (the restart repair merged from each upstream, or a full sync with
- * merge from the primary without a restart repair): REPLCONF mm-data-from can go again, at least at the clock now. */
+ * merge from the primary without a restart repair): REPLCONF mm-data-from can go again. Its floor is the frame clock:
+ * the data now has each write of this origin ID up to the clock (the own data cover), and each own write in the data
+ * has a clock up to the frame clock, so no write of this origin ID has a clock between the two. A node that has no own
+ * write yet so has the floor 0, and its upstreams move their data cover of it from 0 (spec 007 D15 rule 14). */
 static void mmDataFromFloorResolve(void) {
     if (!mm_dcover.floor_unknown || server.mm_restart_repair == 1) return;
     mm_dcover.floor_unknown = 0;
-    mm_dcover.floor = server.mvcc_clock;
+    mm_dcover.floor = server.mm_frame_clock;
     if (server.upstream_runtime) {
         listIter li;
         listNode *ln;
@@ -13201,6 +13204,8 @@ void replicationMVCCGcCron(void) {
     mmLatencyRun("mm-gc-feed", mvccGcFeedReplicas(); replicationMMSlotExportFeed());
 }
 
+static uint64_t replicationMMRdbFilterGcHold(void);
+
 /* Set the cutoffs of the MVCC GC each second (replicationMVCCGcCron() removes the old state):
  * - the clock of a key that does not exist (the tombstone of a DEL or an expire)
  * - the element entry of a key with an older key clock: each frame that can arrive is newer than all its clocks
@@ -13214,7 +13219,8 @@ void replicationMVCCGcCron(void) {
  * new state of each changed key to its replicas (mvccGcFeedReplicas()). In each mode no state is removed during a
  * pause of the replication (CLIENT PAUSE, a shutdown that waits for the replicas, a failover): the replica must have the
  * same state when it becomes the primary, and a paused node propagates nothing.
- * DEBUG MM-GC-PAUSE 1 stops the removal (tests that count the MVCC state); the progress clock still moves. */
+ * DEBUG MM-GC-PAUSE 1 stops the removal (tests that count the MVCC state); the progress clock still moves.
+ * The cutoff stops at the cover of a replica that waits for its filtered RDB (replicationMMRdbFilterGcHold()). */
 void replicationMVCCTombstoneCron(void) {
     if (!server.active_replica || !server.multi_master) {
         server.mvcc_gc_progress_clock = 0;
@@ -13231,6 +13237,11 @@ void replicationMVCCTombstoneCron(void) {
     mm_cover.safe = mmClusterProto() ? 0 : mmCoverSafeClock();
     if (mm_cover.safe > server.mvcc_gc_progress_clock) server.mvcc_gc_progress_clock = mm_cover.safe;
     if (server.mvcc_gc_progress_clock > cutoff) cutoff = server.mvcc_gc_progress_clock;
+    uint64_t hold = replicationMMRdbFilterGcHold();
+    if (hold && cutoff > hold) {
+        cutoff = hold;
+        server.mm_merge_filter_gc_holds++;
+    }
     if (cutoff == 0) {
         mvccGcReset();
         return;
@@ -32840,11 +32851,17 @@ static int mmMergeSessionCover(client *c, sds cover, sds tags) {
 
 /* The part of the data cover cover of origin (its first CONFIG_RUN_ID_SIZE chars) that replica c has for the data of
  * this node, with the tags of its PSYNC (mmDataTagCap()). */
-static uint64_t mmPsyncDataTagCap(client *c, const char *origin, uint64_t cover) {
+static uint64_t mmPsyncDataTagCapOf(client *c, const char *origin, uint64_t cover) {
     sds o = sdsnewlen(origin, CONFIG_RUN_ID_SIZE);
     dictEntry *de = c->repl_data->mm_data_tags ? dictFind(c->repl_data->mm_data_tags, o) : NULL;
     uint64_t capped = mmDataTagCap(o, cover, de ? dictGetVal(de) : NULL);
     sdsfree(o);
+    return capped;
+}
+
+/* mmPsyncDataTagCapOf(), and count a cover that the tags lower (mm_data_tag_caps). */
+static uint64_t mmPsyncDataTagCap(client *c, const char *origin, uint64_t cover) {
+    uint64_t capped = mmPsyncDataTagCapOf(c, origin, cover);
     if (capped < cover) mm_dcover.tag_caps++;
     return capped;
 }
@@ -33167,6 +33184,48 @@ int replicationMMRdbFilterBegin(int req, int rdbver, compressionAlgo compr) {
         serverLog(LL_NOTICE, "Multi-master: the RDB for the merge of %d replicas (first %s) leaves out the keys whose writes each of them has (the lowest cover of each origin).",
                   n, replicationGetReplicaName(target));
     return 1;
+}
+
+/* Return 1 if the data of this node can have writes of origin (the first CONFIG_RUN_ID_SIZE chars): this node, a
+ * progress entry or a forgotten entry (the origins that replicationMMRdbFilterBegin() checks). */
+static int mmRdbFilterOriginKnown(const char *origin) {
+    if (!strncasecmp(origin, server.mm_origin_id, CONFIG_RUN_ID_SIZE)) return 1;
+    sds key = sdsnewlen(origin, CONFIG_RUN_ID_SIZE);
+    int known = mmOriginProgressLookup(key, 0) != NULL || mmForgottenGet(key, 0) != NULL;
+    sdsfree(key);
+    return known;
+}
+
+/* The GC cutoff that the replicas which wait for the fork of their filtered RDB need (state WAIT_BGSAVE_START, a cover
+ * from PSYNC MM-COVER or a merge session): the lowest cover of such a replica for an origin of the data of this node
+ * that is at or above the GC limit now (mmRdbFilterCoverOk()). Until the fork (repl-diskless-sync-delay, or a child
+ * for other replicas that runs) the GC removes no clock above it, else the RDB has all keys. Keeping the clocks longer
+ * is always safe. 0 if no replica waits. Not in cluster mode. */
+static uint64_t replicationMMRdbFilterGcHold(void) {
+    if (!server.active_replica || !server.multi_master || mmClusterProto() || server.replicas == NULL) return 0;
+    uint64_t gc = mm_gc_high;
+    if (mvcc_gc.done_cutoff > gc) gc = mvcc_gc.done_cutoff;
+    if (mmOpsGcFloor() > gc) gc = mmOpsGcFloor();
+    uint64_t hold = 0;
+    listIter li;
+    listNode *ln;
+    listRewind(server.replicas, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        client *replica = listNodeValue(ln);
+        sds cover = replica->repl_data->mm_merge_cover;
+        if (replica->repl_data->repl_state != REPLICA_STATE_WAIT_BGSAVE_START || cover == NULL) continue;
+        int count = 0;
+        sds *entries = sdssplitlen(cover, sdslen(cover), ",", 1, &count);
+        for (int i = 0; entries && i < count; i++) {
+            if (sdslen(entries[i]) <= CONFIG_RUN_ID_SIZE + 1 || entries[i][CONFIG_RUN_ID_SIZE] != ':' ||
+                !mmRdbFilterOriginKnown(entries[i]))
+                continue;
+            uint64_t v = mmPsyncDataTagCapOf(replica, entries[i], strtoull(entries[i] + CONFIG_RUN_ID_SIZE + 1, NULL, 10));
+            if (v > 0 && v >= gc && (hold == 0 || v < hold)) hold = v;
+        }
+        if (entries) sdsfreesplitres(entries, count);
+    }
+    return hold;
 }
 
 void replicationMMRdbFilterEnd(void) {

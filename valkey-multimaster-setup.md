@@ -1182,6 +1182,12 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
     `mm_merge_filter_refused` (filtered and refused RDBs of this node as peer), `mm_merge_filter_shared` (of the filtered
     RDBs, those for more than one replica), `mm_merge_filtered` (filtered RDBs that this node loaded),
     `mm_merge_filtered_keys` / `mm_merge_filtered_skipped` (keys in them and keys left out).
+    While a replica waits for the fork of its filtered RDB (`repl-diskless-sync-delay`, or a child for other replicas
+    that runs), the GC of the node keeps the MVCC state above the covers of the replica, so the RDB stays filtered
+    (`mm_merge_filter_gc_holds`: GC cycles that this hold lowered). A node that started without the save of a shutdown
+    (also an empty node with a configured origin ID) tells its upstreams a data-from clock from its frame clock after
+    its first sync or repair, so their data cover of it moves with the links from the start, also if it is the primary
+    of no node.
     A full sync with merge does not stop an RDB child of the node if the received RDB is at most 1/16 of the used
     memory (a disk load): the merge does not replace the data, so only the copy-on-write stays. Often that child sends
     a full sync to the same peer (a new node asks its upstream to merge from it while it gets its first full sync from

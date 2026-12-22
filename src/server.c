@@ -7214,6 +7214,7 @@ static sds genMultiMasterInfoString(sds info) {
             "mm_publish_sent:%llu\r\n", server.mm_publish_sent,
             "mm_publish_received:%llu\r\n", server.mm_publish_received,
             "mm_publish_copies:%llu\r\n", server.mm_publish_copies));
+    info = sdscatprintf(info, "mm_merge_filter_gc_holds:%llu\r\n", server.mm_merge_filter_gc_holds);
     info = sdscatprintf(info,
                         "mm_flow_control:%d\r\n"
                         "mm_flow_holding:%d\r\n"
