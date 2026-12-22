@@ -37202,6 +37202,17 @@ void replicationSendAck(void) {
  * It is cached into server.cached_primary and flushed away using the following
  * functions. */
 
+/* A multi-master primary link that closes while its command is postponed (blockPostponeClient(): a reference frame that
+ * waits for its copy, replicationMMRefWaits(), or a load, replicationMMLoadPostpones()). The command did not run, so
+ * unblock the client: freeClient() then caches the primary, and the next link does a partial resync from the applied
+ * offset (replicationCachePrimary() discards the query buffer after it). Before, the blocked flag stopped the cache, and
+ * the next link did a full sync with merge. */
+void replicationMMUnblockClosingPrimary(client *c) {
+    if (!server.active_replica || !server.multi_master || !c->flag.blocked || c->bstate == NULL || c->bstate->btype != BLOCKED_POSTPONE)
+        return;
+    unblockClient(c, 0);
+}
+
 /* This function is called by freeClient() in order to cache the primary
  * client structure instead of destroying it. freeClient() will return
  * ASAP after this function returns, so every action needed to avoid problems

@@ -1949,6 +1949,37 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         assert_equal 0 $pc
         wait_for_digest_match $nodes
     }
+
+    test {MM: a primary link that closes while its frame is postponed does a partial resync} {
+        mmf_ref_ready $nodes r:ready3
+        set full 0
+        set partial 0
+        foreach n $nodes {
+            incr full [status $n sync_full]
+            incr partial [status $n sync_partial_ok]
+        }
+        $C client pause 10000 write
+        $A incr r:pausekill
+        wait_for_condition 100 20 {[regexp {flags=[A-Za-z]*b} [$C client list type master]]} else {
+            fail "the frame on the primary link of C did not wait for the pause"
+        }
+        $C client kill type master
+        $C client unpause
+        wait_for_condition 300 50 {
+            [$C get r:pausekill] == 1 && [status $C master_link_status] eq {up} && [status $C mm_pending_frames] == 0
+        } else {
+            fail "C did not get the write after the primary link closed"
+        }
+        set full2 0
+        set partial2 0
+        foreach n $nodes {
+            incr full2 [status $n sync_full]
+            incr partial2 [status $n sync_partial_ok]
+        }
+        assert_equal $full $full2
+        assert_morethan $partial2 $partial
+        wait_for_digest_match $nodes
+    }
 }
 }
 }

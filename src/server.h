@@ -4161,6 +4161,7 @@ void replicationMMOwnReplidConfigChanged(void);
 void replicationMMUpdateActive(void);
 int replicationMMRules(void);
 void replicationMVCCKeyGoesWithTtl(int dbid, robj *keyobj);
+void replicationMMUnblockClosingPrimary(client *c);
 int replicationFollowsPrimaryFrames(void);
 void replicationMMUpdateContentTracking(void);
 void replicationMMClusterPeersChanged(void);
