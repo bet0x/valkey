@@ -1454,6 +1454,20 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         assert_equal 0 [mmf_count $B mm_ref_fallbacks]
     }
 
+    test {MM ref: an own frame is encoded one time for the stream, the forward link and its replay queue} {
+        set enc [mmf_count $A mm_own_frame_encodes]
+        set sent [mmf_count $A mm_ref_sent]
+        assert_equal OK [mmf_read_all [mmf_writes -1 200 {mset r:enc:a:@ @ r:enc:b:@ x@}] 200]
+        wait_for_condition 100 50 {[$B get r:enc:b:199] eq {x199} && [status $A mm_pending_frames] == 0} else {
+            fail "the peer did not get and ACK the writes"
+        }
+        assert_equal 200 [expr {[mmf_count $A mm_own_frame_encodes] - $enc}]
+        assert_equal 200 [expr {[mmf_count $A mm_ref_sent] - $sent}]
+        assert_equal [$A dbsize] [$B dbsize]
+        assert_equal OK [$A debug mm-digest-check]
+        assert_equal [mmf_info $A mm_digest] [mmf_info $B mm_digest]
+    }
+
     test {MM ref: no write is lost when the stream or the forward link of a peer drops under writes} {
         set w [mmf_writes -1 4000 {incr r:drop}]
         after 20

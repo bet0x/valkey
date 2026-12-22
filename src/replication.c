@@ -779,7 +779,10 @@ static void upstreamRuntimeOwnFramesLost(valkeyUpstreamRuntime *runtime) {
     runtime->own_data_from_announce = 1;
 }
 
-static rreplayPendingFrame *upstreamRuntimeQueueReplayFrame(valkeyUpstreamRuntime *runtime, unsigned long long replay_id, const sds frame) {
+/* Queue frame for an ACK on the forward link of runtime. The entry gets *take (the same bytes as frame) and sets it to
+ * NULL if take is not NULL and *take is set, else a copy of frame: the first queue of an own frame takes the encoded
+ * frame, so one own frame is not copied for one forward link. */
+static rreplayPendingFrame *upstreamRuntimeQueueReplayFrame(valkeyUpstreamRuntime *runtime, unsigned long long replay_id, const sds frame, sds *take) {
     if (!upstreamRuntimeSupportsReplayQueue(runtime) || replay_id == 0 || frame == NULL) return NULL;
     if (runtime->replay_fullsync_required) {
         runtime->replay_pending_dropped++;
@@ -794,7 +797,14 @@ static rreplayPendingFrame *upstreamRuntimeQueueReplayFrame(valkeyUpstreamRuntim
     }
     if (runtime->replay_pending_frames == NULL) return NULL;
 
-    rreplayPendingFrame *entry = rreplayPendingFrameCreate(sdsdup(frame), replay_id);
+    sds copy;
+    if (take && *take) {
+        copy = *take;
+        *take = NULL;
+    } else {
+        copy = sdsdup(frame);
+    }
+    rreplayPendingFrame *entry = rreplayPendingFrameCreate(copy, replay_id);
     entry->clock = mmClusterProto() ? mmFrameClock(frame) : 0;
     listAddNodeTail(runtime->replay_pending_frames, entry);
 
@@ -3032,7 +3042,7 @@ void replicationApplyRdbUpstreamRuntimeState(const rdbSaveInfo *rsi) {
             valkeyUpstreamRuntime *runtime = runtime_ln ? listNodeValue(runtime_ln) : NULL;
             if (runtime != NULL) {
                 sds frame = sdsnewlen(frame_ptr, frame_len);
-                rreplayPendingFrame *entry = upstreamRuntimeQueueReplayFrame(runtime, replay_id, frame);
+                rreplayPendingFrame *entry = upstreamRuntimeQueueReplayFrame(runtime, replay_id, frame, NULL);
                 if (entry) entry->sent_once = 0;
                 if (entry && cluster_links) entry->moved = 1;
                 sdsfree(frame);
@@ -19853,8 +19863,9 @@ static unsigned long long rreplayParseFrameReplayId(robj **argv, int argc) {
  * of a multi-master node relays the frames of its primary link here, and its queue grew to rreplay-pending-max-entries
  * with frames that no link sends.
  * A relayed frame (relay_origin set) goes only to the upstreams on the link-state tree of its origin (mmLinkStateRelays()).
- * Without upstream runtimes (older state), send it only to the connected primary. Return the number of links that got it. */
-static int fanoutRReplayFrameToUpstreams(const sds frame, unsigned long long replay_id, client *exclude, int queue_if_disconnected, sds relay_origin, const sds ref) {
+ * Without upstream runtimes (older state), send it only to the connected primary. Return the number of links that got it.
+ * take: NULL, or the caller's frame that the first queue takes (upstreamRuntimeQueueReplayFrame()). */
+static int fanoutRReplayFrameToUpstreams(const sds frame, unsigned long long replay_id, client *exclude, int queue_if_disconnected, sds relay_origin, const sds ref, sds *take) {
     if (frame == NULL || mmClusterProto()) return 0;
 
     int sent_count = 0;
@@ -19881,7 +19892,7 @@ static int fanoutRReplayFrameToUpstreams(const sds frame, unsigned long long rep
 
             rreplayPendingFrame *queued_entry = NULL;
             if (queue_if_disconnected && replay_id > 0 && server.active_replica && server.multi_master) {
-                queued_entry = upstreamRuntimeQueueReplayFrame(runtime, replay_id, frame);
+                queued_entry = upstreamRuntimeQueueReplayFrame(runtime, replay_id, frame, take);
             }
             int link_up = runtime->link_client && runtime->link_client->conn &&
                           connGetState(runtime->link_client->conn) == CONN_STATE_CONNECTED;
@@ -19928,7 +19939,7 @@ static void forwardRawRReplayFrameToUpstreams(robj **argv, int argc, client *exc
 
     unsigned long long replay_id = rreplayParseFrameReplayId(argv, argc);
     sds origin = argc > 1 && sdsEncodedObject(argv[1]) ? objectGetVal(argv[1]) : NULL;
-    fanoutRReplayFrameToUpstreams(frame, replay_id, exclude, 1, origin, NULL);
+    fanoutRReplayFrameToUpstreams(frame, replay_id, exclude, 1, origin, NULL, NULL);
     sdsfree(frame);
 }
 
@@ -20088,7 +20099,7 @@ static void mmRelayPendingOfRemovedUpstream(valkeyUpstreamRuntime *runtime) {
         if (p == NULL) continue;
         p += 15;
         if ((size_t)(p - f->frame) + CONFIG_RUN_ID_SIZE > sdslen(f->frame) || !strncasecmp(p, server.mm_origin_id, CONFIG_RUN_ID_SIZE)) continue;
-        relayed += fanoutRReplayFrameToUpstreams(f->frame, f->replay_id, NULL, 1, NULL, NULL) > 0;
+        relayed += fanoutRReplayFrameToUpstreams(f->frame, f->replay_id, NULL, 1, NULL, NULL, NULL) > 0;
     }
     if (relayed) serverLog(LL_NOTICE, "Upstream %s:%d removed: %lu queued frames of other origins sent to the other upstreams.",
                            runtime->host ? runtime->host : "?", runtime->port, relayed);
@@ -22533,7 +22544,7 @@ static uint64_t *mmClusterSlotGcCutoffs(void) {
 }
 
 static void mmClusterQueueFrame(valkeyUpstreamRuntime *runtime, sds frame, unsigned long long replay_id, int moved) {
-    rreplayPendingFrame *entry = upstreamRuntimeQueueReplayFrame(runtime, replay_id, frame);
+    rreplayPendingFrame *entry = upstreamRuntimeQueueReplayFrame(runtime, replay_id, frame, NULL);
     if (entry == NULL) return;
     entry->moved = moved;
     if (upstreamRuntimeLinkIsUp(runtime)) upstreamRuntimeSendReplayFrameNow(runtime, entry);
@@ -24761,30 +24772,60 @@ sds replicationMMClusterInfo(sds info) {
     return info;
 }
 
-/* The reference frame of an own frame: RREPLAY <origin> <dbid> <replay-id> <mvcc-ts> MMREF (upstreamRuntimeTakesRef()).
- * NULL if the frame has no clock field, or without multi-master. */
-static sds rreplayRefFrame(robj **frame_argv, int frame_argc) {
-    if (!server.active_replica || !server.multi_master || frame_argc < 6) return NULL;
-    robj *argv[6] = {frame_argv[0], frame_argv[1], frame_argv[2], frame_argv[3], frame_argv[4], NULL};
-    argv[5] = createStringObject("MMREF", 5);
-    sds ref = encodeRespCommandFromArgv(argv, 6);
-    decrRefCount(argv[5]);
-    return ref;
+/* The reference frame of the encoded own frame (RREPLAY <origin> <dbid> <replay-id> <mvcc-ts> <command> ...):
+ * RREPLAY <origin> <dbid> <replay-id> <mvcc-ts> MMREF (upstreamRuntimeTakesRef()), from the bytes of the first five
+ * fields of the frame. NULL if the frame has no command, or without multi-master. */
+static sds rreplayRefFrame(const sds frame) {
+    if (!server.active_replica || !server.multi_master || frame == NULL) return NULL;
+    const char *p = frame, *end = frame + sdslen(frame);
+    const char *eol = memchr(p, '\r', end - p);
+    long long n = 0;
+    if (*p != '*' || eol == NULL || !string2ll(p + 1, eol - p - 1, &n) || n < 6) return NULL;
+    const char *head = eol + 2;
+    p = head;
+    for (int i = 0; i < 5; i++) {
+        long long len = 0;
+        if (p >= end || *p != '$' || (eol = memchr(p, '\r', end - p)) == NULL || !string2ll(p + 1, eol - p - 1, &len) ||
+            len < 0 || eol + 2 + len + 2 > end)
+            return NULL;
+        p = eol + 2 + len + 2;
+    }
+    sds ref = sdsMakeRoomFor(sdsempty(), 4 + (p - head) + 11);
+    ref = sdscatlen(ref, "*6\r\n", 4);
+    ref = sdscatlen(ref, head, p - head);
+    return sdscatlen(ref, "$5\r\nMMREF\r\n", 11);
+}
+
+static unsigned long long mm_own_frame_encodes = 0; /* Own frames encoded for the stream and the forward links. */
+
+/* Put the encoded own frame into the replication stream of this node, as replicationFeedReplicas(-1, ...) does with
+ * the frame as arguments: the same bytes, without a SELECT. */
+static void replicationFeedReplicasEncodedFrame(const sds frame) {
+    if (server.primary_host != NULL && !(server.active_replica && server.multi_master)) return;
+    if (server.active_replica && server.multi_master) mm_stream_feeds++;
+    if (server.repl_backlog == NULL && listLength(server.replicas) == 0) {
+        server.primary_repl_offset += 1;
+        return;
+    }
+    serverAssert(!(listLength(server.replicas) != 0 && server.repl_backlog == NULL));
+    prepareReplicasToWrite();
+    feedReplicationBuffer(frame, sdslen(frame));
 }
 
 /* Put a frame into the local replication stream and send it to the upstreams (in cluster mode: to the owners of its
  * slots in each peer cluster). The call owns frame_argv.
- * The frame enters the local replication stream, so reconnecting peers can PSYNC missed writes. */
+ * The frame enters the local replication stream, so reconnecting peers can PSYNC missed writes. The frame is encoded
+ * one time for all outputs: the stream, the forward links and their queues (the first queue takes it). */
 static void rreplaySendLocalFrame(robj **frame_argv, int frame_argc, unsigned long long replay_id) {
-    replicationFeedReplicas(-1, frame_argv, frame_argc);
-
     sds frame = encodeRespCommandFromArgv(frame_argv, frame_argc);
-    if (frame && mmClusterProto()) {
+    mm_own_frame_encodes++;
+    replicationFeedReplicasEncodedFrame(frame);
+    if (mmClusterProto()) {
         mmClusterRouteLocalFrame(frame_argv, frame_argc, frame, replay_id);
         mmClusterSendWaiting(0);
-    } else if (frame) {
-        sds ref = rreplayRefFrame(frame_argv, frame_argc);
-        fanoutRReplayFrameToUpstreams(frame, replay_id, NULL, 1, NULL, ref);
+    } else {
+        sds ref = rreplayRefFrame(frame);
+        fanoutRReplayFrameToUpstreams(frame, replay_id, NULL, 1, NULL, ref, &frame);
         sdsfree(ref);
     }
     if (frame) sdsfree(frame);
@@ -28243,10 +28284,11 @@ sds replicationMMRefInfo(sds info) {
                         "mm_ref_fallbacks:%llu\r\n"
                         "mm_rx_echo_frames:%llu\r\n"
                         "mm_ref_via_sent:%llu\r\n"
-                        "mm_ref_via_drops:%llu\r\n",
+                        "mm_ref_via_drops:%llu\r\n"
+                        "mm_own_frame_encodes:%llu\r\n",
                         mm_rx_stream, mm_rx_peer, mm_rx_refs, mm_ref_sent, mm_ref_waits,
                         mm_ref_waiting ? listLength(mm_ref_waiting) : 0, mm_ref_fallbacks, mm_rx_echo, mm_ref_via_sent,
-                        mm_ref_via_drops);
+                        mm_ref_via_drops, mm_own_frame_encodes);
 }
 
 typedef struct mmSkipEntry {
