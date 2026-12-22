@@ -7386,12 +7386,15 @@ int replicationMMEpochCanClose(uint64_t boundary, uint64_t *lsdb) {
 }
 
 /* The mm-cover AUX value: "<token>|<primary-token>|<entries>" ("-" for an empty part). Entries, this node included:
- * "<origin>:<cover>:<max-clock>:<stream-run-from>:<primary-run-from>" joined with ",". */
+ * "<origin>:<cover>:<max-clock>:<stream-run-from>:<primary-run-from>" joined with ",". The max-clock of this node is
+ * the highest clock of its own frames (mm_frame_clock, 0 if it never wrote), not its clock: the clock moves also with
+ * heartbeats and the clocks of other nodes, and a receiver keeps the max-clock as the highest clock of the frames of the
+ * origin in its data (the GC limit of the filtered merge RDB, the runs of the covers, the switch points). */
 sds replicationMMCoverAux(void) {
     mmCoverEnsureToken();
     sds out = sdscatprintf(sdsempty(), "%s|%s|%.*s:%llu:%llu:%llu:0", mm_cover.token,
                            mm_cover.primary_token[0] ? mm_cover.primary_token : "-", CONFIG_RUN_ID_SIZE, server.mm_origin_id,
-                           (unsigned long long)mmCoverOwn(), (unsigned long long)server.mvcc_clock,
+                           (unsigned long long)mmCoverOwn(), (unsigned long long)server.mm_frame_clock,
                            (unsigned long long)mm_cover.own_run_from);
     dictIterator *di = dictGetIterator(server.mm_origin_progress);
     dictEntry *de;
@@ -28152,16 +28155,17 @@ void replicationMMSwitchCron(void) {
 /* The data has keys of a peer RDB that did not come in the stream with their frames: a merge that failed after some keys
  * loaded (the partly merged data stays, spec 005), a merge session, or a merge of an RDB without mm-cover (an older
  * version). Note each origin of the RDB as forgotten with the highest clock of its frames there: the mm-cover entries
- * and mm-forgotten of the RDB, the clock of the RDB for the origin of the RDB, and without mm-cover also for each origin
- * of mm-applied. Then a primary switch to this node needs a replica that has these frames. */
+ * (the entry of the origin of the RDB has its frame clock) and mm-forgotten of the RDB; without mm-cover the clock of the
+ * RDB for the origin of the RDB and for each origin of mm-applied. Then a primary switch to this node needs a replica
+ * that has these frames. */
 void replicationMMSwitchMergedRdb(const rdbSaveInfo *rsi) {
     replicationMMSwitchReset();
     if (rsi == NULL || !server.active_replica || !server.multi_master || mmClusterProto()) return;
     mmForgottenLoad(rsi, 0, 0);
-    if (rsi->mm_origin_id[0] != '\0') mmForgottenNote(rsi->mm_origin_id, 0, rsi->mvcc_clock);
     int nparts = 0;
     sds *parts = rsi->mm_cover_aux ? sdssplitlen(rsi->mm_cover_aux, sdslen(rsi->mm_cover_aux), "|", 1, &nparts) : NULL;
     int cover = parts && nparts == 3;
+    if (!cover && rsi->mm_origin_id[0] != '\0') mmForgottenNote(rsi->mm_origin_id, 0, rsi->mvcc_clock);
     if (cover) {
         int count = 0;
         sds *entries = sdssplitlen(parts[2], sdslen(parts[2]), ",", 1, &count);

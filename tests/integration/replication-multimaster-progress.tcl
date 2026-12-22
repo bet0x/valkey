@@ -1581,6 +1581,95 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 }
 }
 
+# The chain of the merge push test, but B writes nothing: no frame and no data run of B gets to P, so P has no data cover
+# of B. B has no write that P can lack, so the filtered RDB of the push session from C has only the keys of the merge.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    set nodeP [srv -3 client]
+    set nodeP_host [srv -3 host]
+    set nodeP_port [srv -3 port]
+    set nodeA [srv -2 client]
+    set nodeB [srv -1 client]
+    set nodeB_host [srv -1 host]
+    set nodeB_port [srv -1 port]
+    set nodeC [srv 0 client]
+    set nodeC_host [srv 0 host]
+    set nodeC_port [srv 0 port]
+
+    test {MM merge push: an origin that wrote nothing does not make the filtered RDB have all keys} {
+        $nodeC replicaof add $nodeP_host $nodeP_port
+        $nodeA replicaof add $nodeB_host $nodeB_port
+        $nodeB replicaof add $nodeC_host $nodeC_port
+        wait_for_condition 100 100 {
+            [status $nodeC master_link_status] eq {up} && [status $nodeC master_port] == $nodeP_port
+        } else {
+            fail "C did not connect to P"
+        }
+        $nodeC replicaof add $nodeB_host $nodeB_port
+        wait_for_condition 100 100 {
+            [status $nodeA master_link_status] eq {up} && [status $nodeB master_link_status] eq {up} &&
+            [mm_upstream_line_field $nodeB $nodeC_host $nodeC_port state] eq {up} &&
+            [mm_upstream_line_field $nodeC $nodeB_host $nodeB_port state] eq {up} &&
+            [mm_upstream_line_field $nodeC $nodeP_host $nodeP_port state] eq {up}
+        } else {
+            fail "the chain did not connect"
+        }
+        for {set i 1} {$i <= 500} {incr i} {
+            $nodeA set "mm:mz:$i" "v$i"
+        }
+        $nodeA hset mm:mzh f1 a1
+        wait_for_condition 100 100 {
+            [$nodeP dbsize] == 501 && [$nodeC dbsize] == 501
+        } else {
+            fail "P did not get the writes of A: [$nodeP dbsize]"
+        }
+
+        $nodeB config set rreplay-pending-max-entries 5
+        $nodeC config set requirepass mmtestpass
+        $nodeC client kill type normal skipme yes
+        $nodeC client kill type replica
+        wait_for_condition 50 100 {
+            [mm_upstream_line_field $nodeB $nodeC_host $nodeC_port state] ne {up}
+        } else {
+            fail "the forward link of B to C did not stop"
+        }
+        for {set i 1} {$i <= 20} {incr i} {
+            $nodeA set "mm:mzl:$i" "v$i"
+        }
+        $nodeA hset mm:mzh f2 a2
+        wait_for_condition 50 100 {
+            [mm_upstream_line_field $nodeB $nodeC_host $nodeC_port replay_fullsync_required] == 1
+        } else {
+            fail "B did not see the overflow: [mm_upstream_line $nodeB $nodeC_host $nodeC_port]"
+        }
+        set filtered [status $nodeP mm_merge_filtered]
+        set kept [status $nodeP mm_merge_filtered_keys]
+        set refused [status $nodeC mm_merge_filter_refused]
+        $nodeC config set requirepass ""
+        wait_for_condition 200 100 {
+            [$nodeC hget mm:mzh f2] eq {a2} && [$nodeC get mm:mzl:20] eq {v20} && [status $nodeC mm_repair_queue] == 0
+        } else {
+            fail "C did not get the lost frames: [status $nodeC mm_repair_queue]"
+        }
+        wait_for_condition 100 100 {
+            [$nodeP hget mm:mzh f2] eq {a2} && [$nodeP get mm:mzl:20] eq {v20}
+        } else {
+            fail "P did not get the writes that C merged: [$nodeP get mm:mzl:20] [$nodeP hget mm:mzh f2]"
+        }
+        assert_morethan [status $nodeP mm_merge_filtered] $filtered
+        assert_range [expr {[status $nodeP mm_merge_filtered_keys] - $kept}] 21 30
+        assert_equal $refused [status $nodeC mm_merge_filter_refused]
+        wait_for_digest_match [list $nodeP $nodeA $nodeB $nodeC]
+        mm_push_wait_stable [list $nodeP $nodeA $nodeB $nodeC]
+        wait_for_digest_match [list $nodeP $nodeA $nodeB $nodeC]
+    }
+}
+}
+}
+}
+
 # A cycle a -> b -> c -> a (each node has the next as upstream). C is cut off, and B lost the frames of A that it relays
 # to C, so C merges from B: the merges that follow (the full syncs of the replicas, the merges that C asks of its
 # upstreams) stop when the data is the same.
