@@ -4019,7 +4019,9 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 # H (level -1) gets the partial writes of one origin, L (level 0) gets only the full writes (the frames of the partial
 # writes are lost). The GC of H removes all entries, so no side has a log of the keys, and the value clocks are equal.
 # H keeps the GC marks in its RDB (dir 0) or in its AOF without an RDB preamble (dir 1). Then a full sync merge: L merges
-# the RDB of H (dir 0), or H merges the RDB of L (dir 1). The writes of H must stay, and the mark of a deleted key goes.
+# the RDB of H (dir 0), or H merges the RDB of L (dir 1 and 2). The writes of H must stay, and the mark of a deleted key
+# goes. dir 2: H also keeps a log of one more key (gm:log, a write after the GC cutoff that L does not have), so the merge
+# of H undoes a log at its start, and its marks must stay for the keys without a log.
 proc mmo_gcmark_case {dir} {
     set H [srv -1 client]
     set L [srv 0 client]
@@ -4037,6 +4039,7 @@ proc mmo_gcmark_case {dir} {
         lappend keys gm:r$j "$t SET KEY abcdefghij" "SETRANGE $j Z" $n [list string [string replace abcdefghij $j $j Z] -1]
         lappend keys gm:h$j "$t HSET KEY f 0 g 0" {HINCRBY f 1} $n [list hash [list f $n g 0] -1]
     }
+    if {$dir == 2} {lappend keys gm:log "$t SET KEY x" {APPEND y} 1 [list string xy -1]}
     set rid $::mmo_rid
     foreach {node level} [list $H -1 $L 0] {
         set p [mmo_peer $level]
@@ -4045,7 +4048,7 @@ proc mmo_gcmark_case {dir} {
             mmo_apply $p $key [list $base]
             for {set i 1} {$i <= $n} {incr i} {
                 if {$level == -1} {
-                    mmo_apply $p $key [list "[expr {$t + $i}] OP $op"]
+                    mmo_apply $p $key [list "[expr {$t + ($key eq {gm:log} ? 2000 : $i)}] OP $op"]
                 } else {
                     incr ::mmo_rid
                 }
@@ -4055,13 +4058,13 @@ proc mmo_gcmark_case {dir} {
     }
     assert_equal OK [$H debug mm-ops-gc [expr {$t + 1000}]]
     assert_equal OK [$L debug mm-ops-gc [expr {$t - 1000}]]
-    assert_equal 0 [status $H mm_ops_keys]
+    assert_equal [expr {$dir == 2}] [status $H mm_ops_keys]
     assert_equal 0 [status $L mm_ops_keys]
     assert_equal 16 [status $H mm_ops_gc_marks]
     assert_equal 0 [status $L mm_ops_gc_marks]
     if {$dir == 0} {
         $H debug reload
-    } else {
+    } elseif {$dir == 1} {
         $H config set aof-use-rdb-preamble no
         $H config set appendonly yes
         waitForBgrewriteaof $H
@@ -4100,6 +4103,14 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
 start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
     test {MM ops: a full sync merge keeps the partial writes that the local GC put in the local values when no side has a log of the key} {
         mmo_gcmark_case 1
+    }
+}
+}
+
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    test {MM ops: a full sync merge keeps the local GC marks when this node has a log of another key, so the partial writes that the local GC put in the local values stay} {
+        mmo_gcmark_case 2
     }
 }
 }

@@ -4434,14 +4434,19 @@ static void mmoGcResumeFree(void) {
     mmo.gc_resume = NULL;
 }
 
-void mmOpsClear(void) {
+/* Remove all logs of partial writes and the GC state of the logs. The GC marks stay. */
+static void mmoClearLogs(void) {
     if (mmo.keys) dictEmpty(mmo.keys, NULL);
-    if (mmo.marks) dictEmpty(mmo.marks, NULL);
-    mmo.marks_cursor = 0;
     if (mmo.long_logs) listEmpty(mmo.long_logs);
     mmo.gc_cursor = 0;
     mmo.gc_requested = 0;
     mmoGcResumeFree();
+}
+
+void mmOpsClear(void) {
+    mmoClearLogs();
+    if (mmo.marks) dictEmpty(mmo.marks, NULL);
+    mmo.marks_cursor = 0;
 }
 
 /* ---------------------------------------------------------------------------------------------------------------- */
@@ -4815,7 +4820,11 @@ static void mmoMergeTake(mmoKey *k, sds mk) {
 
 /* A full sync merge starts: undo the entries of all keys that are not older than the GC floor of the key (mmOpsKeyFloor()),
  * so each value is its base value, and keep these entries for mmOpsMergeEnd(). The merge uses the GC floor of this node
- * at its start (mmo.merge_floor) to its end. */
+ * at its start (mmo.merge_floor) to its end. The GC marks of this node stay: each base value holds the writes up to the
+ * mark of its key, and a mark above the GC floor of the peer makes the merge of a key without a log on both sides use
+ * the floor rule (mvccMergeMarkAbove() in replication.c). Without the marks, the merge used the rules without clocks
+ * for such a key, and the value of the peer could win and lose the partial writes that the local GC put in the local
+ * value. */
 void mmOpsMergeBegin(void) {
     mmOpsFlushPending();
     mmOpsMergeEnd(0);
@@ -4825,7 +4834,7 @@ void mmOpsMergeBegin(void) {
     dictEntry *de;
     while ((de = dictNext(di)) != NULL) mmoMergeTake(dictGetVal(de), dictGetKey(de));
     dictReleaseIterator(di);
-    mmOpsClear();
+    mmoClearLogs();
 }
 
 /* In a merge (after mmOpsMergeBegin()) the clients of the node can write (replicationMMMergeAdmit()), and a partial
