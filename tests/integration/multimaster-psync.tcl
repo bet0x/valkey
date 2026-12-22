@@ -549,6 +549,46 @@ proc mm_kept_mesh {A B C h ap bp cp} {
     } else {
         fail "the merges of the mesh setup did not complete"
     }
+    mm_kept_settled [list $A $B $C]
+}
+
+# The sync state of nodes, or {} while a node syncs: a link is down, a full sync or a merge runs or waits, a replica is
+# not online, or an upstream link is not up.
+proc mm_kept_sync_state {nodes} {
+    if {![mm_kept_merges_done $nodes]} {return {}}
+    set state {}
+    foreach n $nodes {
+        set info [$n info all]
+        if {[getInfoProperty $info master_link_status] ne {up} || [getInfoProperty $info master_sync_in_progress] != 0 ||
+            [getInfoProperty $info rdb_bgsave_in_progress] != 0 || [getInfoProperty $info mm_restart_repair] != 0 ||
+            [getInfoProperty $info active_upstream_runtime_links] != [llength $nodes] - 1 ||
+            [regexp {(?n)^slave[0-9]+:.*state=(?!online)} $info]} {
+            return {}
+        }
+        foreach f {master_replid sync_full sync_partial_ok mm_first_contact_requests mm_restart_merge_requests mm_merge_push_requests} {
+            lappend state [getInfoProperty $info $f]
+        }
+    }
+    return $state
+}
+
+# Wait until the sync state of nodes stays the same for 2 seconds (the merge cron runs each second). A merge with
+# changes gives its node a new replication ID, and its replicas then do a full sync: the merges of the setup can start
+# such syncs after mm_kept_merges_done is true. The tests count the syncs and need all links at the end of the stream.
+proc mm_kept_settled {nodes} {
+    set last {}
+    set same 0
+    for {set i 0} {$i < 120} {incr i} {
+        set state [mm_kept_sync_state $nodes]
+        if {$state ne {} && $state eq $last} {
+            if {[incr same] >= 8} return
+        } else {
+            set same 0
+        }
+        set last $state
+        after 250
+    }
+    fail "the mesh did not settle after the setup: [lmap n $nodes {getInfoProperty [$n info replication] master_link_status}]"
 }
 
 # 1 if no node of nodes has a merge to do or to ask: no queued merge session (mm_repair_queue) and no request on an
@@ -576,7 +616,11 @@ proc mm_kept_writes {A B C prefix} {
         [status $C slave_repl_offset] == [status $B master_repl_offset] &&
         [status $A mm_pending_frames] == 0 && [status $B mm_pending_frames] == 0 && [status $C mm_pending_frames] == 0
     } else {
-        fail "the replicas did not get all of the stream"
+        set got {}
+        foreach n [list $A $B $C] name {A B C} {
+            lappend got "$name: [lmap f {master_link_status master_repl_offset slave_repl_offset mm_pending_frames sync_full} {status $n $f}]"
+        }
+        fail "the replicas did not get all of the stream (link, offset, replica offset, pending frames, full syncs): [join $got {; }]"
     }
 }
 
