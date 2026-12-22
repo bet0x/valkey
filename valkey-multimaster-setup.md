@@ -1410,7 +1410,9 @@ Rules and limits:
    default of `valkey-cli --cluster reshard` and `--cluster fix`) is refused. A flush during a migration fails the
    migration: start it again. A full sync with merge from a peer node waits on the source while the node exports slots
    (`mm_cluster_merge:...,state=wait-export`), at most `repl-timeout` seconds; then the exports fail (start them again)
-   and the merge runs. On the target a merge keeps the import. The user of the migration on the target (`AUTH` of
+   and the merge runs. On the target a merge keeps the import. A node that imports slots serves a merge to a peer
+   node at once: the RDB of the session has no import and no data of the importing slots
+   (`mm_merge_session_import_rdbs`). The user of the migration on the target (`AUTH` of
    `CLUSTER MIGRATESLOTS`, or the default user) needs the `MVCCSTATE` command (category `@dangerous`).
 4. The clusters can be a full mesh (each cluster lists all other clusters) or a chain (A - B - C: A and C do not list
    each other). In a chain the middle cluster relays the writes of each end to the other end, with no config. See

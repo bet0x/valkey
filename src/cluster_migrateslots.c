@@ -590,8 +590,9 @@ int clusterRDBSaveSlotImports(rio *rdb, int rdbver) {
     return C_OK;
 }
 
-/* Load a single slot import from the RDB into dbarray. */
-int clusterRDBLoadSlotImport(rio *rdb, serverDb **dbarray) {
+/* Load a single slot import from the RDB into dbarray. With ignore (a multi-master merge of the RDB of a peer node), read
+ * the import and do not make a job: the import is of the peer node. */
+int clusterRDBLoadSlotImport(rio *rdb, serverDb **dbarray, int ignore) {
     robj *job_name = NULL;
     list *slot_ranges = createSlotRangeList();
     uint64_t num_slot_ranges;
@@ -616,6 +617,13 @@ int clusterRDBLoadSlotImport(rio *rdb, serverDb **dbarray) {
         slot_range->start_slot = start_slot;
         slot_range->end_slot = end_slot;
         listAddNodeTail(slot_ranges, slot_range);
+    }
+    if (ignore) {
+        serverLog(LL_NOTICE, "Multi-master merge: the RDB of the peer node has a slot import (%llu slot ranges). It is not an import of this node, so it is ignored.",
+                  (unsigned long long)num_slot_ranges);
+        decrRefCount(job_name);
+        listRelease(slot_ranges);
+        return C_OK;
     }
     slotMigrationJob *new_import = createSlotImportJob(NULL, NULL, objectGetVal(job_name), slot_ranges, dbarray);
     slotMigrationJobListAdd(new_import, false);

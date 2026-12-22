@@ -10363,6 +10363,13 @@ int replicationMMMergeActive(void) {
     return server.active_replica && server.multi_master && server.mm_merging > 0;
 }
 
+/* Return 1 if a merge load ignores the slot imports in the RDB (RDB_OPCODE_SLOT_IMPORT): the RDB of a merge session
+ * comes from a node of another cluster (or from a node without cluster mode), so its imports are not imports of this
+ * node. The full sync of a cluster replica from its primary loads them, as upstream. */
+int replicationMMMergeIgnoresSlotImports(void) {
+    return server.active_replica && server.multi_master && (mm_merge_session_load || !server.cluster_enabled);
+}
+
 /* Return 1 from the start to the end of a full sync with merge (its load and its steps after the load). */
 int replicationMMMergeLoading(void) {
     return server.active_replica && server.multi_master && mm_merge_phase != MM_MERGE_PHASE_NONE;
@@ -13508,9 +13515,9 @@ int replicationMVCCSaveAuxFields(rio *rdb) {
     for (int d = 0; server.mvcc_slot_flush_clock && d < server.dbnum; d++) {
         uint64_t *clocks = server.mvcc_slot_flush_clock[d];
         for (int slot = 0; clocks && slot < CLUSTER_SLOTS; slot++) {
-            if (clocks[slot] == 0) continue;
+            if (clocks[slot] == 0 || !replicationMMRdbFilterKeepSlot(slot)) continue;
             int last = slot;
-            while (last + 1 < CLUSTER_SLOTS && clocks[last + 1] == clocks[slot]) last++;
+            while (last + 1 < CLUSTER_SLOTS && clocks[last + 1] == clocks[slot] && replicationMMRdbFilterKeepSlot(last + 1)) last++;
             slot_flush = sdscatprintf(slot_flush, "%d:%d-%d:%llu,", d, slot, last, (unsigned long long)clocks[slot]);
             slot = last;
         }
@@ -28179,7 +28186,7 @@ int startBgsaveForReplication(int mincapa, int req, int rdbver) {
     /* A disk-based sync sends dump.rdb verbatim, so a cohort that needs anything else
      * falls back to diskless, which keeps the file on disk reusable for the cohorts
      * that can be served from it. */
-    if ((req & (REPLICA_REQ_RDB_MASK | REPLICA_REQ_MM_FILTER)) || rdbver != RDB_VERSION ||
+    if ((req & (REPLICA_REQ_RDB_MASK | REPLICA_REQ_MM_FILTER | REPLICA_REQ_MM_MERGE)) || rdbver != RDB_VERSION ||
         sync_compression_algo != rdbStreamCompressionAlgorithm()) {
         if (!(mincapa & REPLICA_CAPA_EOF)) {
             fail_msg = "Replica without EOF capability can't be served a diskless full sync";
@@ -28269,6 +28276,7 @@ int startBgsaveForReplication(int mincapa, int req, int rdbver) {
     } else if (socket_target) {
         replicationMMDataRunsForked(req, rdbver, sync_compression_algo);
         int filtered = (req & REPLICA_REQ_MM_FILTER) && replicationMMRdbFilterBegin(req, rdbver, sync_compression_algo);
+        if (req & REPLICA_REQ_MM_MERGE) filtered |= replicationMMRdbFilterImports();
         int ret = rdbSaveToReplicasSockets(req, rdbver, sync_compression_algo, rsiptr);
         if (filtered) replicationMMRdbFilterEnd();
         if (ret == C_ERR) {
@@ -29354,6 +29362,7 @@ void replconfCommand(client *c) {
             mmClusterMergeSessionStarted(origin, value + CONFIG_RUN_ID_SIZE + 1);
             sdsfree(origin);
             c->flag.repl_rdbonly = 1;
+            c->repl_data->replica_req |= REPLICA_REQ_MM_MERGE;
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "mm-merge-cover")) {
             sds tags = NULL;
             if (j + 3 < c->argc && !strcasecmp(objectGetVal(c->argv[j + 2]), "mm-data-tags")) tags = objectGetVal(c->argv[j + 3]);
@@ -32942,6 +32951,7 @@ static struct {
     int n;
     unsigned long long kept;
     unsigned long long skipped;
+    int imports; /* The RDB of a merge session leaves out the data of the slots that this node imports. */
 } mm_rdb_filter;
 
 static uint64_t mmRdbFilterCoverOf(const char *origin) {
@@ -32990,7 +33000,34 @@ static int mmRdbFilterElemsNewer(mvccKeyElems *e) {
 }
 
 int replicationMMRdbFilterActive(void) {
-    return mm_rdb_filter.covers != NULL;
+    return mm_rdb_filter.covers != NULL || mm_rdb_filter.imports;
+}
+
+/* Before the fork of an RDB for a cohort of merge sessions of peer nodes (REPLICA_REQ_MM_MERGE): if this node imports
+ * slots, the RDB leaves out the keys and the MVCC state of these slots (the import opcode goes in rdbSaveRioInternal()).
+ * This node does not own the slots yet, so their data must not go to a node of a peer cluster as data of this node, and
+ * a key clock without its key would be a tombstone there. Return 1 if the filter is set; the caller calls
+ * replicationMMRdbFilterEnd() after the fork. */
+int replicationMMRdbFilterImports(void) {
+    if (!server.active_replica || !server.multi_master || !clusterIsAnySlotImporting()) return 0;
+    unsigned long long keys = 0;
+    for (int d = 0; d < server.dbnum; d++)
+        if (server.db[d]) keys += kvstoreImportingSize(server.db[d]->keys);
+    mm_rdb_filter.imports = 1;
+    server.mm_merge_session_import_rdbs++;
+    serverLog(LL_NOTICE, "Multi-master: the RDB for a merge session leaves out the slot imports of this node, with %llu keys of the importing slots and their MVCC state.",
+              keys);
+    return 1;
+}
+
+/* Return 1 if the RDB in the making leaves out the data of the importing slots (replicationMMRdbFilterImports()). */
+int replicationMMRdbFilterLeavesImports(void) {
+    return mm_rdb_filter.imports;
+}
+
+/* Return 0 if the RDB in the making leaves out the MVCC state of slot (an importing slot of a merge session RDB). */
+int replicationMMRdbFilterKeepSlot(int slot) {
+    return !mm_rdb_filter.imports || !clusterIsSlotImporting(slot);
 }
 
 /* Return 1 if the filtered RDB must have the key mvcc_key (composed key) with its value and MVCC state: the key has
@@ -32998,6 +33035,7 @@ int replicationMMRdbFilterActive(void) {
  * partial writes) that the replica can lack (mmRdbFilterNewer()). Else the replica has each write of the key that is in
  * the data of this node, so a merge of the key changes nothing. Always 1 without a filter. */
 int replicationMMRdbFilterKeep(sds mvcc_key) {
+    if (mm_rdb_filter.imports && !replicationMMRdbFilterKeepSlot(mvccComposedKeySlot(mvcc_key))) return 0;
     if (mm_rdb_filter.covers == NULL) return 1;
     mvccKeyClockEntry *e = mvccKcClock(server.mvcc_key_clock, mvcc_key);
     if (e == NULL || e->clock == 0) return 1;
@@ -33231,6 +33269,7 @@ static uint64_t replicationMMRdbFilterGcHold(void) {
 void replicationMMRdbFilterEnd(void) {
     zfree(mm_rdb_filter.covers);
     mm_rdb_filter.covers = NULL;
+    mm_rdb_filter.imports = 0;
     mm_rdb_filter.n = 0;
 }
 

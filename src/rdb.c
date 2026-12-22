@@ -2194,6 +2194,8 @@ werr:
     return -1;
 }
 
+/* Save the keys of database dbid. Multi-master: the RDB of a merge session of a peer node leaves out the keys of the
+ * slots that this node imports (replicationMMRdbFilterLeavesImports()): this node does not own them yet. */
 ssize_t rdbSaveDb(rio *rdb, int dbid, int rdbflags, int rdbver, long *key_counter) {
     ssize_t written = 0;
     ssize_t res;
@@ -2203,7 +2205,8 @@ ssize_t rdbSaveDb(rio *rdb, int dbid, int rdbflags, int rdbver, long *key_counte
 
     serverDb *db = server.db[dbid];
     if (db == NULL) return 0;
-    unsigned long long int db_size = kvstoreSize(db->keys) + kvstoreImportingSize(db->keys);
+    int importing = !replicationMMRdbFilterLeavesImports();
+    unsigned long long int db_size = kvstoreSize(db->keys) + (importing ? kvstoreImportingSize(db->keys) : 0);
     if (db_size == 0) return 0;
 
     /* Write the SELECT DB opcode */
@@ -2213,10 +2216,11 @@ ssize_t rdbSaveDb(rio *rdb, int dbid, int rdbflags, int rdbver, long *key_counte
     written += res;
 
     /* Write the RESIZE DB opcode and slot-info hints. */
-    if ((res = rdbSaveDbSizeHints(rdb, db, 1)) < 0) goto werr;
+    if ((res = rdbSaveDbSizeHints(rdb, db, importing)) < 0) goto werr;
     written += res;
 
-    kvs_it = kvstoreIteratorInit(db->keys, HASHTABLE_ITER_SAFE | HASHTABLE_ITER_PREFETCH_VALUES | HASHTABLE_ITER_INCLUDE_IMPORTING);
+    kvs_it = kvstoreIteratorInit(db->keys, HASHTABLE_ITER_SAFE | HASHTABLE_ITER_PREFETCH_VALUES |
+                                               (importing ? HASHTABLE_ITER_INCLUDE_IMPORTING : 0));
     /* Iterate this DB writing every entry */
     void *next;
     while (kvstoreIteratorNext(kvs_it, &next)) {
@@ -2264,7 +2268,10 @@ werr:
  *
  * When the function returns C_ERR and if 'error' is not NULL, the
  * integer pointed by 'error' is set to the value of errno just after the I/O
- * error. */
+ * error.
+ *
+ * Multi-master: the RDB of a merge session of a peer node (REPLICA_REQ_MM_MERGE) has no slot imports. The peer is in
+ * another cluster, so an import of this node is not an import of the peer. */
 static int rdbSaveRioInternal(int req, int rdbver, rio *rdb, int *error, int rdbflags, rdbSaveInfo *rsi) {
     long key_counter = 0;
 
@@ -2274,7 +2281,7 @@ static int rdbSaveRioInternal(int req, int rdbver, rio *rdb, int *error, int rdb
     if (!(req & REPLICA_REQ_RDB_EXCLUDE_DATA)) {
         /* RDB slot import info is encoded in a required opcode since exposing
          * importing slots is a consistency problem. */
-        if (clusterRDBSaveSlotImports(rdb, rdbver) == C_ERR) goto werr;
+        if (!(req & REPLICA_REQ_MM_MERGE) && clusterRDBSaveSlotImports(rdb, rdbver) == C_ERR) goto werr;
         serverDb *db;
         forEachCreatedDb(db) {
             if (rdbSaveDb(rdb, db->id, rdbflags, rdbver, &key_counter) == -1) goto werr;
@@ -4823,7 +4830,10 @@ char *rdbRioReadLine(void *ctx, char *buf, int size) {
  * - RDB_FAILED in all other failure cases
  * The rdb_loading_ctx argument holds objects to which the rdb will be loaded to,
  * currently it only allow to set db object and functionLibCtx to which the data
- * will be loaded (in the future it might contains more such objects). */
+ * will be loaded (in the future it might contains more such objects).
+ *
+ * Multi-master: a merge of the RDB of a peer node ignores the slot imports in it
+ * (replicationMMMergeIgnoresSlotImports()): an import of the peer is not an import of this node. */
 static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadingCtx *rdb_loading_ctx) {
     uint64_t dbid = 0;
     int type, rdbver;
@@ -5003,7 +5013,8 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
             }
             continue; /* Read next opcode. */
         } else if (type == RDB_OPCODE_SLOT_IMPORT) {
-            if (clusterRDBLoadSlotImport(rdb, rdb_loading_ctx->dbarray) == C_ERR) goto eoferr;
+            int ignore = (rdbflags & RDBFLAGS_MM_MERGE) && replicationMMMergeIgnoresSlotImports();
+            if (clusterRDBLoadSlotImport(rdb, rdb_loading_ctx->dbarray, ignore) == C_ERR) goto eoferr;
             continue; /* Read next opcode. */
         } else if (type == RDB_OPCODE_AUX) {
             /* AUX: generic string-string fields. Use to add state to RDB

@@ -514,6 +514,7 @@ typedef enum {
 #define REPLICA_REQ_RDB_EXCLUDE_FUNCTIONS (1 << 1) /* Exclude functions from RDB */
 #define REPLICA_REQ_RDB_CHANNEL (1 << 2)           /* Use dual-channel-replication */
 #define REPLICA_REQ_MM_FILTER (1 << 3)             /* Multi-master: an RDB without the keys that the replica has (PSYNC MM-COVER) */
+#define REPLICA_REQ_MM_MERGE (1 << 4)              /* Multi-master: a merge session of a peer node: no slot imports and no data of importing slots */
 /* Mask of all bits in the replica requirements bitfield that represent non-standard (filtered) RDB requirements */
 #define REPLICA_REQ_RDB_MASK (REPLICA_REQ_RDB_EXCLUDE_DATA | REPLICA_REQ_RDB_EXCLUDE_FUNCTIONS)
 
@@ -2846,6 +2847,7 @@ struct valkeyServer {
     unsigned long long mm_switch_dropped;                        /* Frames of the stream after a primary switch that the cover showed as copies. */
     unsigned long long mm_merge_filter_rdbs;                     /* RDBs for a full sync with merge without the keys that the replica has (PSYNC MM-COVER). */
     unsigned long long mm_merge_filter_refused;                  /* PSYNC MM-COVER requests that got an RDB with all keys. */
+    unsigned long long mm_merge_session_import_rdbs;             /* Merge session RDBs without the data of the importing slots. */
     unsigned long long mm_merge_filter_shared;                   /* Filtered RDBs for more than one replica (the lowest cover of each origin). */
     unsigned long long mm_merge_filter_gc_holds;                 /* GC cycles (each second) whose cutoff stopped at the cover of a replica that waits for its filtered RDB. */
     unsigned long long mm_merge_kept_rdb_children;               /* Full syncs with merge that kept the RDB child (a small received RDB). */
@@ -4112,6 +4114,7 @@ void replicationMMMergeServeBegin(void);
 void replicationMMMergeServeEnd(void);
 int replicationMMMergeActive(void);
 int replicationMMMergeLoading(void);
+int replicationMMMergeIgnoresSlotImports(void);
 int replicationMMMergeKeepsExpired(serverDb *db, robj *key);
 void replicationMMMergeServeCron(void);
 void replicationFeedPrimaryWithRReplay(int dictid, robj **argv, int argc);
@@ -4346,6 +4349,9 @@ void replicationMMNoteMergeCover(client *c);
 int replicationMMRdbFilterBegin(int req, int rdbver, compressionAlgo compr);
 void replicationMMDataRunsForked(int req, int rdbver, compressionAlgo compr);
 void replicationMMRdbFilterEnd(void);
+int replicationMMRdbFilterImports(void);
+int replicationMMRdbFilterLeavesImports(void);
+int replicationMMRdbFilterKeepSlot(int slot);
 int replicationMMRdbFilterActive(void);
 int replicationMMRdbFilterKeep(sds mvcc_key);
 int replicationMMRdbFilterKeepKey(int dbid, sds key);

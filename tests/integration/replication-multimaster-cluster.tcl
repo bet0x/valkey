@@ -2033,6 +2033,53 @@ mm_start_two_clusters 2 2 2 0 {tags {"repl external:skip cluster"}} {
         assert_equal [srv 0 port] [mm_slot_owner_port 0 $slot]
     }
 
+    # The restarted peer node R5 merges from R1 (first contact) while R1 imports a slot. The RDB of the session has no
+    # slot import (an RDB of the old version of a session cannot store it) and no data of the importing slot.
+    test "MM cluster: a node that imports a slot serves the RDB of a merge session at once, without the import and the data of the slot" {
+        lassign [mm_tag_on 0 $used] tag slot
+        lappend used $slot
+        mm_fill_slot $ca 0 $tag
+        wait_for_condition 100 100 {
+            [mm_clusters_converged] && [s -5 mm_restart_repair] == 0 && [s -1 mm_cluster_merge] eq "none"
+        } else {
+            fail "the clusters did not converge before the migration"
+        }
+        set rdbs [s -1 mm_merge_session_import_rdbs]
+        R 0 DEBUG SLOTMIGRATION PREVENT-PAUSE 1
+        R 0 CLUSTER MIGRATESLOTS SLOTSRANGE $slot $slot NODE $id1
+        mm_wait_migration_state 0 $slot waiting-to-pause
+        mm_wait_migration_state 1 $slot waiting-for-paused
+        assert_equal 21 [R 1 CLUSTER COUNTKEYSINSLOT $slot]
+        R 5 CONFIG REWRITE
+        exec kill -9 [srv -5 pid]
+        restart_server -5 true false
+        R 5 DEBUG MM-GC-PAUSE 1
+        wait_for_condition 150 100 {
+            [s -5 mm_cluster_merges] > 0 && [s -5 mm_cluster_merge] eq "none" && [s -5 mm_repair_queue] == 0
+        } else {
+            fail "the restarted peer node did not merge from the node that imports a slot: [s -5 mm_cluster_merge], [s -5 mm_cluster_merge_failures] failures"
+        }
+        assert_equal 0 [s -5 mm_cluster_merge_failures]
+        assert_equal waiting-for-paused [mm_migration_state 1 $slot]
+        assert {[s -1 mm_merge_session_import_rdbs] > $rdbs}
+        assert_equal {} [R 5 CLUSTER GETSLOTMIGRATIONS]
+        assert_equal 0 [R 5 CLUSTER COUNTKEYSINSLOT $slot]
+        R 0 DEBUG SLOTMIGRATION PREVENT-PAUSE 0
+        mm_wait_migration_state 0 $slot success
+        mm_wait_migration_state 1 $slot success
+        wait_for_condition 200 100 {
+            [R 1 CLUSTER COUNTKEYSINSLOT $slot] == 21 && [R 3 CLUSTER COUNTKEYSINSLOT $slot] == 21 &&
+            [R 0 CLUSTER COUNTKEYSINSLOT $slot] == 0 && [s -5 mm_restart_repair] == 0 &&
+            [s -1 mm_cluster_merge] eq "none" && [s -5 mm_cluster_merge] eq "none" && [mm_clusters_converged]
+        } else {
+            fail "the clusters did not converge after the migration: [R 1 CLUSTER COUNTKEYSINSLOT $slot] keys on the target"
+        }
+        assert_equal {} [R 5 CLUSTER GETSLOTMIGRATIONS]
+        assert_equal v7 [$cb get "{$tag}:s7"]
+        assert_equal 9 [$cb hlen "{$tag}:h"]
+        assert_equal 0 [$cb exists "{$tag}:gone"]
+    }
+
     # The source A0 removes the log entries of a counter and an APPEND string with its GC (floor above the writes). The
     # target A1 has a lower floor, and the owner of the slot in cluster B (GC paused, floor 0) keeps its entries. After
     # the migration the merges of A1 with that owner (first contact, and the restart repair of A1 from its AOF) must not
