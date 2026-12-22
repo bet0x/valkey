@@ -1,0 +1,303 @@
+# Multi-master relay between clusters in a chain (008 C14). See val-specs/specs/008-cluster-mode.md.
+
+proc mm_relay_origin_id {idx} {
+    return [getInfoProperty [R $idx INFO multimaster] mm_origin_id]
+}
+
+# Return the value of a field of the progress of origin on node idx (INFO mm_origin_N), or {} if there is none.
+proc mm_relay_origin_field {idx origin field} {
+    foreach line [split [R $idx INFO replication multimaster] "\r\n"] {
+        if {[regexp "^mm_origin_\[0-9\]+:id=$origin,(?:.*,)?$field=(\[^,\]+)" $line -> value]} { return $value }
+    }
+    return {}
+}
+
+proc mm_relay_rreplay_calls {idx} {
+    if {[regexp {cmdstat_rreplay:calls=(\d+)} [R $idx INFO commandstats] -> calls]} { return $calls }
+    return 0
+}
+
+proc mm_relay_sum {nodes field} {
+    set sum 0
+    foreach i $nodes { incr sum [s -$i $field] }
+    return $sum
+}
+
+# Return 1 if each node has a clock only for its keys (no tombstones).
+proc mm_relay_no_tombstones {nodes} {
+    foreach i $nodes {
+        if {[getInfoProperty [R $i INFO replication multimaster] mvcc_key_clock_entries] != [R $i DBSIZE]} { return 0 }
+    }
+    return 1
+}
+
+# Return 1 if the convergence check of each link {idx peer-idx} has the state.
+proc mm_relay_links_digest {links state} {
+    foreach {i j} $links {
+        if {[mm_relay_origin_field $i [mm_relay_origin_id $j] digest] ne $state} { return 0 }
+    }
+    return 1
+}
+
+# Return 1 if no merge runs or waits on the nodes, and no restart repair runs.
+proc mm_relay_merges_done {nodes} {
+    foreach i $nodes {
+        set info [R $i INFO replication multimaster]
+        if {[getInfoProperty $info mm_repair_queue] != 0 || [getInfoProperty $info mm_cluster_merge] ne "none"} { return 0 }
+        if {[getInfoProperty $info mm_restart_repair] != 0} { return 0 }
+    }
+    return 1
+}
+
+# A chain of clusters: A (R0), B (R1 and R2, R3 a replica of R1) and C (R4). A and C have no link: cluster B relays.
+# At the start only B and C are linked.
+set layouts {{1 0} {2 1} {1 0}}
+mm_start_cluster_chain $layouts {{1 2}} {tags {"repl external:skip cluster"}} {
+    foreach i {0 1 2 3 4} {
+        R $i CONFIG SET multi-master-peers-map-interval 1
+        R $i CONFIG SET mm-divergence-confirm-time 1
+    }
+    set cb [valkey_cluster 127.0.0.1:[srv -1 port]]
+
+    test "MM cluster relay: the data of a cluster from before its first link reaches the far end of a chain (merge push)" {
+        for {set i 0} {$i < 100} {incr i} { R 0 SET "old:$i" "o$i" }
+        mm_cluster_chain_connect $layouts {{0 1} {1 2}}
+        wait_for_condition 200 100 {
+            [mm_cluster_has_keys $cb old: o 100] && [R 4 DBSIZE] == 100 && [R 4 GET old:99] eq "o99"
+        } else {
+            fail "the data of cluster A did not reach cluster C: [R 4 INFO replication multimaster]"
+        }
+        assert_morethan [mm_relay_sum {1 2} mm_cluster_relay_pushes] 0
+        assert_equal 0 [s 0 mm_cluster_relay_pushes]
+        wait_for_condition 200 100 {
+            [mm_relay_merges_done {0 1 2 4}]
+        } else {
+            fail "the merges did not complete"
+        }
+    }
+
+    test "MM cluster relay: writes on each end of a chain reach the other end once, and no frame goes back" {
+        set calls0 [mm_relay_rreplay_calls 0]
+        set calls4 [mm_relay_rreplay_calls 4]
+        foreach i {0 4} { set dropped($i) [expr {[s -$i rreplay_progress_dropped] + [s -$i rreplay_range_dropped]}] }
+        for {set i 0} {$i < 100} {incr i} {
+            R 0 SET "a:$i" "va$i"
+            R 4 SET "c:$i" "vc$i"
+        }
+        wait_for_condition 200 100 {
+            [R 4 GET a:99] eq "va99" && [R 0 GET c:99] eq "vc99" && [mm_cluster_has_keys $cb a: va 100] &&
+            [mm_cluster_has_keys $cb c: vc 100]
+        } else {
+            fail "the writes did not reach the other end of the chain"
+        }
+        for {set i 0} {$i < 100} {incr i} {
+            assert_equal "va$i" [R 4 GET "a:$i"]
+            assert_equal "vc$i" [R 0 GET "c:$i"]
+        }
+        assert_equal [R 0 DEBUG DIGEST] [R 4 DEBUG DIGEST]
+        assert_morethan [mm_relay_sum {1 2} mm_cluster_relayed_frames] 0
+        assert_equal 0 [s 0 mm_cluster_relayed_frames]
+        assert_equal 0 [s -4 mm_cluster_relayed_frames]
+        after 1000
+        assert_equal 100 [expr {[mm_relay_rreplay_calls 0] - $calls0}]
+        assert_equal 100 [expr {[mm_relay_rreplay_calls 4] - $calls4}]
+        foreach i {0 4} { assert_equal $dropped($i) [expr {[s -$i rreplay_progress_dropped] + [s -$i rreplay_range_dropped]}] }
+    }
+
+    test "MM cluster relay: an origin that comes by relay has a progress, and the GC by progress removes its tombstones" {
+        set a [mm_relay_origin_id 0]
+        set c [mm_relay_origin_id 4]
+        wait_for_condition 100 100 {
+            [mm_relay_origin_field 4 $a relay_synced] == 1 && [mm_relay_origin_field 0 $c relay_synced] == 1 &&
+            [s -4 mm_origin_closed] == 1 && [s 0 mm_origin_closed] == 1
+        } else {
+            fail "the relayed origins are not synced: [R 4 INFO replication multimaster]"
+        }
+        assert_equal 0 [mm_relay_origin_field 4 $a direct]
+        assert_morethan [mm_relay_origin_field 4 $a relays] 0
+        assert_equal 1 [s -4 mm_cluster_relayed_origins]
+        assert_equal 1 [s 0 mm_cluster_relayed_origins]
+        set before [mm_relay_origin_field 4 $a clock]
+        assert_morethan $before 0
+        for {set i 0} {$i < 20} {incr i} {
+            R 0 DEL "a:$i"
+            R 4 DEL "c:$i"
+        }
+        wait_for_condition 100 100 {
+            [R 4 EXISTS a:19] == 0 && [R 0 EXISTS c:19] == 0 && [mm_relay_origin_field 4 $a clock] > $before
+        } else {
+            fail "the deletes did not reach the other end"
+        }
+        wait_for_condition 200 100 {
+            [mm_relay_no_tombstones {0 1 2 4}]
+        } else {
+            fail "the tombstones are still there: [R 4 INFO replication multimaster]"
+        }
+        assert_equal [R 0 DEBUG DIGEST] [R 4 DEBUG DIGEST]
+    }
+
+    test "MM cluster relay: the convergence check of each link of a chain is match" {
+        wait_for_condition 100 100 {
+            [mm_relay_links_digest {0 1 1 0 0 2 2 0 1 4 4 1 2 4 4 2} match]
+        } else {
+            fail "the convergence check is not match on each link: [R 1 INFO replication multimaster]"
+        }
+        foreach i {0 1 2 4} { assert_equal 0 [s -$i mm_divergence_detected] }
+    }
+
+    test "MM cluster relay: a Pub/Sub message of one end of a chain reaches the other end once" {
+        set sub [valkey_deferring_client -4]
+        $sub SUBSCRIBE relaynews
+        $sub read
+        set ch [mm_key_in_slot rch: 9000]
+        set ssub [valkey_deferring_client]
+        $ssub SSUBSCRIBE $ch
+        $ssub read
+        set r4 [s -4 mm_publish_received]
+        set r0 [s 0 mm_publish_received]
+        R 0 PUBLISH relaynews m1
+        R 0 PUBLISH relaynews m2
+        R 4 SPUBLISH $ch s1
+        wait_for_condition 100 50 {
+            [s -4 mm_publish_received] == $r4 + 2 && [s 0 mm_publish_received] == $r0 + 1
+        } else {
+            fail "the messages did not reach the other end of the chain"
+        }
+        assert_equal {message relaynews m1} [$sub read]
+        assert_equal {message relaynews m2} [$sub read]
+        assert_equal [list smessage $ch s1] [$ssub read]
+        after 500
+        assert_equal [expr {$r4 + 2}] [s -4 mm_publish_received]
+        assert_equal [expr {$r0 + 1}] [s 0 mm_publish_received]
+        assert_morethan [mm_relay_sum {1 2} mm_cluster_relayed_messages] 0
+        $sub close
+        $ssub close
+    }
+
+    test "MM cluster relay: after a failover of a primary of the middle cluster, the new primary relays" {
+        R 3 CLUSTER FAILOVER
+        wait_for_condition 100 100 {
+            [lindex [R 3 ROLE] 0] eq "master" && [s -3 multi_master] == 1 && [lindex [R 1 ROLE] 0] eq "slave"
+        } else {
+            fail "the failover did not complete"
+        }
+        wait_for_condition 200 100 {
+            [mm_cluster_peers_ready 3 1] && [mm_cluster_peers_ready 0 1] && [mm_cluster_peers_ready 4 1]
+        } else {
+            fail "the new primary has no links to the peer clusters"
+        }
+        set k0 [mm_key_in_slot fa: 100]
+        for {set i 0} {$i < 50} {incr i} {
+            R 0 SET "{$k0}:a:$i" "fa$i"
+            R 4 SET "{$k0}:c:$i" "fc$i"
+        }
+        wait_for_condition 200 100 {
+            [R 4 GET "{$k0}:a:49"] eq "fa49" && [R 0 GET "{$k0}:c:49"] eq "fc49"
+        } else {
+            fail "the writes did not pass the new primary of the middle cluster"
+        }
+        assert_morethan [s -3 mm_cluster_relayed_frames] 0
+        wait_for_condition 200 100 {
+            [R 0 DEBUG DIGEST] eq [R 4 DEBUG DIGEST]
+        } else {
+            fail "the ends of the chain have different data after the failover"
+        }
+    }
+
+    test "MM cluster relay: after a restart of a node of the middle cluster, its saved queue sends the relayed writes" {
+        R 4 CONFIG REWRITE
+        R 2 CONFIG REWRITE
+        wait_for_condition 200 100 {
+            [mm_relay_merges_done {0 2 3 4}]
+        } else {
+            fail "a merge or a repair does not complete"
+        }
+        catch {R 4 SHUTDOWN SAVE}
+        wait_for_condition 100 100 {
+            [s -2 active_upstream_runtime_links] == 1
+        } else {
+            fail "the link to the stopped node is still up"
+        }
+        set tag [mm_key_in_slot rq: 9000]
+        for {set i 0} {$i < 20} {incr i} { R 0 SET "{$tag}:$i" "rq$i" }
+        wait_for_condition 100 50 {
+            [R 2 GET "{$tag}:19"] eq "rq19"
+        } else {
+            fail "the writes of cluster A did not reach the middle node"
+        }
+        catch {R 2 SHUTDOWN SAVE}
+        restart_server -2 true false
+        verify_log_message -2 "*not loaded from the last save before a shutdown*" 1
+        restart_server -4 true false
+        wait_for_condition 1000 50 {
+            [mm_cluster_consistent 1 3] && [mm_cluster_consistent 4 1]
+        } else {
+            fail "the clusters are not ok after the restart"
+        }
+        wait_for_condition 300 100 {
+            [R 4 GET "{$tag}:0"] eq "rq0" && [R 4 GET "{$tag}:19"] eq "rq19"
+        } else {
+            fail "the far end did not get the relayed writes of the saved queue: [R 2 INFO replication multimaster]"
+        }
+        assert_equal 0 [s -2 mm_restart_repair]
+        assert_equal 0 [s -4 mm_restart_repair]
+    }
+
+    test "MM cluster relay: after a crash of a node of the middle cluster, the far end gets the relayed writes that were in its lost queue" {
+        set mid 2
+        R $mid CONFIG SET appendonly yes
+        R $mid CONFIG SET appendfsync always
+        waitForBgrewriteaof [srv -$mid client]
+        R $mid CONFIG REWRITE
+        R 4 CONFIG REWRITE
+        wait_for_condition 200 100 {
+            [mm_relay_merges_done {0 2 3 4}]
+        } else {
+            fail "a merge or a repair does not complete"
+        }
+        catch {R 4 SHUTDOWN SAVE}
+        wait_for_condition 100 100 {
+            [s -$mid active_upstream_runtime_links] == 1
+        } else {
+            fail "the link to the stopped node is still up"
+        }
+        set tag [mm_key_in_slot cr: 9000]
+        for {set i 0} {$i < 20} {incr i} { R 0 SET "{$tag}:$i" "cr$i" }
+        wait_for_condition 100 50 {
+            [R $mid GET "{$tag}:19"] eq "cr19"
+        } else {
+            fail "the writes of cluster A did not reach the middle node"
+        }
+        exec kill -9 [srv -$mid pid]
+        restart_server -$mid true false
+        verify_log_message -$mid "*not loaded from the last save before a shutdown*" 0
+        restart_server -4 true false
+        wait_for_condition 1000 50 {
+            [mm_cluster_consistent 1 3] && [mm_cluster_consistent 4 1]
+        } else {
+            fail "the clusters are not ok after the restart"
+        }
+        wait_for_condition 300 100 {
+            [R 4 GET "{$tag}:0"] eq "cr0" && [R 4 GET "{$tag}:19"] eq "cr19"
+        } else {
+            fail "the far end did not get the relayed writes of the lost queue: [R 4 INFO replication multimaster]"
+        }
+        wait_for_condition 300 100 {
+            [s -$mid mm_restart_repair] == 0 && [R 0 DEBUG DIGEST] eq [R 4 DEBUG DIGEST]
+        } else {
+            fail "the restart repair did not complete: [R $mid INFO replication multimaster]"
+        }
+        for {set i 0} {$i < 20} {incr i} {
+            R 0 SET "{$tag}:a:$i" "ca$i"
+            R 4 SET "{$tag}:c:$i" "cc$i"
+        }
+        wait_for_condition 200 100 {
+            [R 4 GET "{$tag}:a:19"] eq "ca19" && [R 0 GET "{$tag}:c:19"] eq "cc19"
+        } else {
+            fail "the restarted middle node does not relay"
+        }
+        R $mid CONFIG SET appendonly no
+    }
+
+    $cb close
+}

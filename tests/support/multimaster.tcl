@@ -378,6 +378,76 @@ proc mm_clusters_setup {layouts} {
     }
 }
 
+# Start clusters with multi-master only between the pairs of clusters in links (008 C14), for example a chain
+# {{0 1} {1 2}}: cluster 1 relays between cluster 0 and cluster 2. layouts is as in mm_start_clusters. The code runs
+# when the primaries of each linked cluster have links to the other clusters. options must not have overrides.
+proc mm_start_cluster_chain {layouts links options code} {
+    set n 0
+    foreach layout $layouts { incr n [expr {[lindex $layout 0] + [lindex $layout 1]}] }
+    set overrides [list cluster-enabled yes cluster-ping-interval 100 cluster-node-timeout 3000 \
+                       active-replica yes multi-master yes repl-diskless-sync-delay 0]
+    set options [concat [list overrides $overrides] $options]
+    set old_singledb $::singledb
+    set ::singledb 1
+    start_multiple_servers $n $options [list test_fixture "multi-master clusters in a chain" [list mm_cluster_chain_setup $layouts $links] {} $code]
+    set ::singledb $old_singledb
+}
+
+# The R index of the first node of each cluster of layouts.
+proc mm_cluster_firsts {layouts} {
+    set firsts {}
+    set first 0
+    foreach layout $layouts {
+        lappend firsts $first
+        incr first [expr {[lindex $layout 0] + [lindex $layout 1]}]
+    }
+    return $firsts
+}
+
+proc mm_cluster_chain_setup {layouts links} {
+    foreach layout $layouts first [mm_cluster_firsts $layouts] {
+        mm_cluster_setup_one $first [lindex $layout 0] [lindex $layout 1]
+    }
+    mm_cluster_chain_connect $layouts $links
+}
+
+# Set multi-master-peers of each node of each cluster to the first nodes of the clusters that links connects to it,
+# and wait for the links of the primaries.
+proc mm_cluster_chain_connect {layouts links} {
+    set firsts [mm_cluster_firsts $layouts]
+    set c 0
+    foreach layout $layouts {
+        set seeds {}
+        foreach pair $links {
+            lassign $pair a b
+            if {$a == $c} { lappend seeds "127.0.0.1:[srv -[lindex $firsts $b] port]" }
+            if {$b == $c} { lappend seeds "127.0.0.1:[srv -[lindex $firsts $a] port]" }
+        }
+        set f [lindex $firsts $c]
+        for {set i $f} {$i < $f + [lindex $layout 0] + [lindex $layout 1]} {incr i} {
+            R $i CONFIG SET multi-master-peers [join $seeds " "]
+        }
+        incr c
+    }
+    wait_for_condition 200 50 {
+        [mm_cluster_chain_ready $layouts $links]
+    } else {
+        fail "the primaries do not have links to the linked clusters"
+    }
+}
+
+proc mm_cluster_chain_ready {layouts links} {
+    set firsts [mm_cluster_firsts $layouts]
+    set c 0
+    foreach layout $layouts {
+        set linked 0
+        foreach pair $links { if {$c in $pair} { set linked 1 } }
+        if {$linked && ![mm_cluster_peers_ready [lindex $firsts $c] [lindex $layout 0]]} { return 0 }
+        incr c
+    }
+    return 1
+}
+
 proc mm_clusters_ready {layouts firsts} {
     set c 0
     foreach layout $layouts {

@@ -122,6 +122,19 @@ static uint64_t *mmClusterSlotGcCutoffs(void);
 static void mvccGcDigestState(uint64_t *cutoff, uint64_t *removed);
 static void mmClusterUnlinkReceive(sds origin, unsigned long long claim);
 static void mmClusterHealthPeers(int *configured, int *connected);
+static void mmRelayRecordsSend(valkeyUpstreamRuntime *runtime);
+static int mmRelayRecordsReceive(sds value);
+static void mmRelaySendClaims(valkeyUpstreamRuntime *runtime, const unsigned char *own);
+static sds mmRelayGcValue(valkeyUpstreamRuntime *runtime, const unsigned char *own);
+static int mmRelayClaimsReceive(client *c, sds value);
+static int mmRelayGcReceive(client *c, sds value);
+static void mmRelayFrameSeen(const char *sender, const char *origin);
+static void mmClusterMergePush(const char *origin, const char *host, int port);
+static void mmRelayCron(void);
+static void mmRelayDecisionsReset(void);
+static int mmClusterRelayFrame(client *c, sds origin, unsigned long long replay_id);
+static void mmClusterRelayPublish(client *c, int sharded);
+static int mmRelayClaimsComplete(const char *sender, uint64_t boundary);
 static int mmMeshLeftRefused(const char *origin);
 static void mmMeshLeftRemove(const char *origin);
 static int mmMergeSessionRunsFor(const char *host, int port);
@@ -527,6 +540,26 @@ static int mmFrameOwnClocks(const sds frame, uint64_t *lo, uint64_t *hi) {
 static uint64_t mmFrameOwnClock(const sds frame) {
     uint64_t lo = 0, hi = 0;
     return mmFrameOwnClocks(frame, &lo, &hi) ? hi : 0;
+}
+
+/* The origin of an encoded RREPLAY frame in buf (CONFIG_RUN_ID_SIZE + 1 bytes). Return 0 for a frame that is not valid. */
+static int mmFrameOrigin(const sds frame, char *buf) {
+    if (frame == NULL || sdslen(frame) == 0 || frame[0] != '*') return 0;
+    const char *p = frame, *end = frame + sdslen(frame), *data = NULL;
+    const char *eol = memchr(p, '\r', end - p);
+    long long len = 0;
+    if (eol == NULL) return 0;
+    p = eol + 2;
+    if (!mmFrameNextArg(&p, end, &data, &len) || !mmFrameNextArg(&p, end, &data, &len) || len != CONFIG_RUN_ID_SIZE) return 0;
+    memcpy(buf, data, CONFIG_RUN_ID_SIZE);
+    buf[CONFIG_RUN_ID_SIZE] = '\0';
+    return 1;
+}
+
+/* Return 1 if the queued frame is a frame of this node, or not valid. Cluster mode: the other frames are relayed (008 C14). */
+static int mmPendingFrameIsOwn(const rreplayPendingFrame *entry) {
+    char origin[CONFIG_RUN_ID_SIZE + 1];
+    return !mmFrameOrigin(entry->frame, origin) || !strcasecmp(origin, server.mm_origin_id);
 }
 
 /* An own frame with the highest clock ts was lost for the link of runtime: it left the queue without an ACK (the queue
@@ -1701,6 +1734,9 @@ static valkeyUpstreamRuntime *ensureUpstreamRuntimeEntry(const char *host, int p
     runtime->own_data_told = 0;
     runtime->mm_waiting_unsupported = 0;
     runtime->mm_waiting_sent = ULLONG_MAX;
+    runtime->mm_relay_unsupported = 0;
+    runtime->mm_relay_records_sent = 0;
+    runtime->mm_relay_claimed = 0;
     runtime->mm_cover_unsupported = 0;
     runtime->mm_wallclock_unsupported = 0;
     runtime->mm_session_unsupported = 0;
@@ -2187,6 +2223,11 @@ static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
                         serverLog(LL_NOTICE, "Upstream %s:%d does not support REPLCONF mm-relay-data. Its data cover of the origins that this node relays moves only with merges.",
                                   runtime->host ? runtime->host : "?", runtime->port);
                     runtime->mm_relay_data_unsupported = 1;
+                } else if (strstr(line, "mm-relay-")) {
+                    if (!runtime->mm_relay_unsupported)
+                        serverLog(LL_NOTICE, "Upstream %s:%d does not support the relay between clusters (REPLCONF mm-relay-records). It does not get the relay records and claims of this node.",
+                                  runtime->host ? runtime->host : "?", runtime->port);
+                    runtime->mm_relay_unsupported = 1;
                 } else if (strstr(line, "mm-origin")) {
                     serverLog(LL_NOTICE, "Upstream %s:%d did not give its origin ID (REPLCONF mm-origin): %s",
                               runtime->host ? runtime->host : "?", runtime->port, line);
@@ -2397,6 +2438,9 @@ static void connectConfiguredUpstreamForwardLink(connection *conn) {
     runtime->own_data_told = 0;
     runtime->mm_waiting_unsupported = 0;
     runtime->mm_waiting_sent = ULLONG_MAX;
+    runtime->mm_relay_unsupported = 0;
+    runtime->mm_relay_records_sent = 0;
+    runtime->mm_relay_claimed = 0;
     runtime->mm_cover_unsupported = 0;
     runtime->mm_wallclock_unsupported = 0;
     runtime->mm_session_unsupported = 0;
@@ -2422,6 +2466,7 @@ static void connectConfiguredUpstreamForwardLink(connection *conn) {
     upstreamRuntimeAnnounceFrom(runtime);
     upstreamRuntimeRequestPeerFullResync(runtime);
     mmClusterSendMerged(runtime);
+    mmRelayRecordsSend(runtime);
     upstreamRuntimeFlushPendingReplayQueue(runtime);
     serverLog(LL_NOTICE, "Connected multi-master peer forwarding link to %s:%d", runtime->host, runtime->port);
 }
@@ -3904,7 +3949,16 @@ typedef struct mmOriginProgress {
     int unlinked;    /* 1 if REPLICAOF REMOVE kept the entry because a forward link of the origin was connected. */
     uint64_t dcover; /* Data cover: each write of the origin with a clock up to it is in the data (mmDataCover*()). */
     uint64_t dmerged; /* Highest clock of a write of the origin that came into the data with a merge (mmDataRunsMerged()). */
+    long long peer_gc_ms;             /* Cluster mode: mstime() when the origin last sent its GC clock (REPLCONF mm-digest). */
+    int relays;                       /* Cluster mode, an origin without a direct link: the senders that list it in mm-relay-clock. */
+    int relay_synced;                 /* Cluster mode: 1 if relays > 0 and each sender has the origin synced. */
+    unsigned long long relay_waiting; /* Cluster mode: the lowest waiting replay id that a sender gives for the origin, 0 if none. */
 } mmOriginProgress;
+
+/* Return 1 for the progress of an origin that comes only by relay in cluster mode and that a relay claim lists (008 C14). */
+static int mmRelayedOrigin(const mmOriginProgress *p) {
+    return mmClusterProto() && !p->direct && p->relays > 0;
+}
 
 #define MM_DIGEST_UNKNOWN 0
 #define MM_DIGEST_MATCH 1
@@ -3952,6 +4006,14 @@ static mmOriginProgress *mmOriginProgressLookup(sds origin, int create) {
         server.stat_mm_stream_tag_conflicts++;
         serverLog(LL_WARNING, "Origin %s has the same stream tag (%u) as this node: automatic stream IDs of the two nodes can be the same. Set another multi-master-origin-id on one of the nodes.", origin, streamMMTag());
     }
+    return p;
+}
+
+/* mmOriginProgressLookup() without create, for an origin ID that is not an sds string. */
+static mmOriginProgress *mmOriginProgressOf(const char *origin) {
+    sds key = sdsnew(origin);
+    mmOriginProgress *p = mmOriginProgressLookup(key, 0);
+    sdsfree(key);
     return p;
 }
 
@@ -4515,7 +4577,8 @@ static uint64_t mmOriginProgressMembers(void) {
     return digest;
 }
 
-/* Lowest clock up to which this node applied all frames of each direct origin. 0 if there is no direct origin. */
+/* Lowest clock up to which this node applied all frames of each direct origin, and in cluster mode also of each relayed
+ * origin (008 C14). 0 if there is no such origin. */
 static uint64_t mmOriginProgressLocalMin(void) {
     uint64_t min = 0;
     int found = 0;
@@ -4523,7 +4586,7 @@ static uint64_t mmOriginProgressLocalMin(void) {
     dictEntry *de;
     while ((de = dictNext(di)) != NULL) {
         mmOriginProgress *p = dictGetVal(de);
-        if (!p->direct) continue;
+        if (!p->direct && !mmRelayedOrigin(p)) continue;
         if (!found || p->clock < min) min = p->clock;
         found = 1;
     }
@@ -4535,7 +4598,8 @@ static uint64_t mmOriginProgressLocalMin(void) {
  * - no origin arrives only by relay or in the stream of the primary
  * - the current primary is a direct origin, and the primary link is up (a full sync can bring older data)
  * - in cluster mode, this node merged from each origin (first contact): the data of an origin from before its link
- *   comes with a merge, not with frames, so a tombstone must stay until that merge */
+ *   comes with a merge, not with frames, so a tombstone must stay until that merge
+ * - in cluster mode, an origin that comes by relay is synced (its relay claims, 008 C14) */
 static int mmOriginProgressLocalClosed(void) {
     if (server.mm_restart_repair) return 0;
     if (server.primary_host) {
@@ -4550,6 +4614,10 @@ static int mmOriginProgressLocalClosed(void) {
     dictEntry *de;
     while ((de = dictNext(di)) != NULL) {
         mmOriginProgress *p = dictGetVal(de);
+        if (mmRelayedOrigin(p)) {
+            if (!p->relay_synced) closed = 0;
+            continue;
+        }
         if (!p->direct || p->gap) closed = 0;
         if (mmClusterProto() && !mmClusterSyncedHas(dictGetKey(de))) closed = 0;
     }
@@ -4561,7 +4629,7 @@ static int mmOriginProgressLocalClosed(void) {
  * - this node is not closed (mmOriginProgressLocalClosed()), or has no direct origin
  * - a direct origin sends no heartbeat (an old version), is not closed, or sees other members than this node
  * In cluster mode the members are not compared: each node has links only to the owners of its slots, and each frame of
- * an origin for a slot of this node comes on the link of the origin to this node. */
+ * an origin for a slot of this node comes on the link of the origin to this node, or by relay (the relay claims). */
 static int mmOriginProgressMeshIsClosed(void) {
     if (!server.active_replica || !server.multi_master || dictSize(server.mm_origin_progress) == 0) return 0;
     if (!mmOriginProgressLocalClosed()) return 0;
@@ -4571,6 +4639,7 @@ static int mmOriginProgressMeshIsClosed(void) {
     dictEntry *de;
     while ((de = dictNext(di)) != NULL) {
         mmOriginProgress *p = dictGetVal(de);
+        if (mmRelayedOrigin(p)) continue;
         if (!p->heartbeat || !p->peer_closed || (!mmClusterProto() && p->peer_members != members)) {
             closed = 0;
             break;
@@ -4590,7 +4659,7 @@ static uint64_t mmOriginProgressSafeClock(void) {
     while ((de = dictNext(di)) != NULL) {
         mmOriginProgress *p = dictGetVal(de);
         if (p->clock < safe) safe = p->clock;
-        if (p->peer_min < safe) safe = p->peer_min;
+        if (!mmRelayedOrigin(p) && p->peer_min < safe) safe = p->peer_min;
     }
     dictReleaseIterator(di);
     return safe == UINT64_MAX ? 0 : safe;
@@ -5097,6 +5166,7 @@ static int mmDigestHeartbeatCluster(client *c, sds value) {
     mmOriginProgress *p = mmOriginProgressLookup(origin, 1);
     p->peer_gc_clock = gc_clock;
     p->peer_gc_known = 1;
+    p->peer_gc_ms = mstime();
     p->peer_repair = (flags & MM_DIGEST_FLAG_REPAIR) != 0;
     p->peer_gc_busy = (flags & MM_DIGEST_FLAG_GC_BUSY) != 0;
     uint64_t progress = 0, digest = 0;
@@ -8066,6 +8136,13 @@ static void upstreamRuntimeSendClockHeartbeats(void) {
             sdsfree(claim);
         }
         if (!mmClusterProto()) upstreamRuntimeSendRelayData(runtime, 1, mmFlowNow());
+        if (mmClusterProto() && !runtime->mm_relay_unsupported) {
+            if (!own_known) {
+                mmClusterOwnSlots(own);
+                own_known = 1;
+            }
+            mmRelaySendClaims(runtime, own);
+        }
         if (runtime->mm_digest_unsupported) continue;
         if (!runtime->mm_epoch_unsupported && !mmClusterProto()) {
             if (epoch_len < 0) epoch_len = mmEpochHeartbeatValue(epoch, sizeof(epoch));
@@ -8618,7 +8695,7 @@ sds replicationMMOriginProgressInfo(sds info) {
         mmOriginProgress *p = dictGetVal(de);
         const mmDataTag *tag = mmClusterProto() ? NULL : mmDataTagOf(dictGetKey(de));
         info = sdscatprintf(info,
-                            "mm_origin_%d:id=%s,direct=%d,heartbeat=%d,gap=%d,boot=%llu,replay_id=%llu,clock=%llu,cover=%llu,max_clock=%llu,peer_min=%llu,peer_members=%llx,peer_closed=%d,age=%lld,digest=%s,epoch=%s,epoch_last=%lld,busy=%d,gc_cutoff=%llu,gc_busy=%d,waiting=%llu,retiring=%d,gc_settled=%d,data_cover=%llu,data_gen=%llu,data_boot=%llu\r\n",
+                            "mm_origin_%d:id=%s,direct=%d,heartbeat=%d,gap=%d,boot=%llu,replay_id=%llu,clock=%llu,cover=%llu,max_clock=%llu,peer_min=%llu,peer_members=%llx,peer_closed=%d,age=%lld,digest=%s,epoch=%s,epoch_last=%lld,busy=%d,gc_cutoff=%llu,gc_busy=%d,waiting=%llu,retiring=%d,gc_settled=%d,data_cover=%llu,data_gen=%llu,data_boot=%llu,relays=%d,relay_synced=%d\r\n",
                             n++, (char *)dictGetKey(de), p->direct, p->heartbeat, p->gap, p->boot, p->replay_id, (unsigned long long)p->clock,
                             (unsigned long long)p->cover, (unsigned long long)p->max_clock,
                             (unsigned long long)p->peer_min, (unsigned long long)p->peer_members, p->peer_closed,
@@ -8627,7 +8704,8 @@ sds replicationMMOriginProgressInfo(sds info) {
                             mmDigestStateName(p->epoch_state), p->epoch_last_cmp, p->peer_busy,
                             (unsigned long long)(p->peer_gc_known ? p->peer_gc_clock : 0), p->peer_gc_busy, p->peer_waiting,
                             mm_lsdb_retired && mmLinkOriginIsRetired(dictGetKey(de)), mmDigestGcSettled(p),
-                            (unsigned long long)p->dcover, (unsigned long long)(tag ? tag->gen : 0), tag ? tag->boot : 0ULL);
+                            (unsigned long long)p->dcover, (unsigned long long)(tag ? tag->gen : 0), tag ? tag->boot : 0ULL,
+                            p->relays, p->relay_synced);
     }
     dictReleaseIterator(di);
     return info;
@@ -19980,6 +20058,7 @@ void mmpublishCommand(client *c) {
     pubsubPublishMessageFromPeers(c->argv[4], c->argv[5], sharded);
     server.mm_publish_received++;
     if (from_primary) c->flag.skip_stream_proxy = 1;
+    if (mmClusterProto() && clientIsRReplayPeerLink(c) && c->repl_data->replica_uuid) mmClusterRelayPublish(c, sharded);
     if (server.cluster_enabled || server.multi_master_no_forward) return;
     mmPublishSend(c->argv, c->argc, c, 1, 1, !mmStandalonePeers() && !mmOriginProgressMeshIsClosed());
 }
@@ -20132,7 +20211,8 @@ static uint64_t mm_cluster_claim = 0;
 static unsigned long long mm_cluster_unlinks_sent = 0;
 static unsigned long long mm_cluster_unlinks_received = 0;
 
-/* Lower the claim to the clock of a frame of this node that did not arrive yet. A clock of 0 (not known) holds the claim. */
+/* Lower the claim to the clock of a frame of this node that did not arrive yet. A clock of 0 (not known) holds the claim.
+ * Relayed frames have their own claims (mmRelayClaimValue()). */
 static void mmClusterClaimFrames(list *frames, uint64_t *min, int *hold) {
     if (frames == NULL) return;
     listIter li;
@@ -20140,6 +20220,7 @@ static void mmClusterClaimFrames(list *frames, uint64_t *min, int *hold) {
     listRewind(frames, &li);
     while ((ln = listNext(&li)) != NULL) {
         rreplayPendingFrame *entry = listNodeValue(ln);
+        if (!mmPendingFrameIsOwn(entry)) continue;
         if (entry->clock == 0)
             *hold = 1;
         else if (entry->clock < *min)
@@ -20185,6 +20266,17 @@ static uint64_t mmClusterHeartbeatClock(void) {
     return mm_cluster_claim;
 }
 
+/* Return 1 if a list of queued frames has a frame of this node. */
+static int mmClusterHasOwnFrames(list *frames) {
+    if (frames == NULL) return 0;
+    listIter li;
+    listNode *ln;
+    listRewind(frames, &li);
+    while ((ln = listNext(&li)) != NULL)
+        if (mmPendingFrameIsOwn(listNodeValue(ln))) return 1;
+    return 0;
+}
+
 /* Cluster mode: return 1 if no frame of this node waits on a link or for a map. Only such a frame can still go to a
  * peer node (-MMMOVED sends it to the new owner of its slot). A lost frame goes to no node: its writes go to the owners
  * of the slots of this node with a merge. Then a link to a node that owns no slot of this node can go with mm-unlink. */
@@ -20194,12 +20286,12 @@ static int mmClusterNoFramesInFlight(void) {
     listRewind(server.upstream_runtime, &li);
     while ((ln = listNext(&li)) != NULL) {
         valkeyUpstreamRuntime *runtime = listNodeValue(ln);
-        if (runtime->replay_pending_frames && listLength(runtime->replay_pending_frames) > 0) return 0;
+        if (mmClusterHasOwnFrames(runtime->replay_pending_frames)) return 0;
     }
     if (server.mm_peer_clusters) {
         listRewind(server.mm_peer_clusters, &li);
         while ((ln = listNext(&li)) != NULL)
-            if (listLength(((mmPeerCluster *)listNodeValue(ln))->moved) > 0) return 0;
+            if (mmClusterHasOwnFrames(((mmPeerCluster *)listNodeValue(ln))->moved)) return 0;
     }
     return 1;
 }
@@ -20270,6 +20362,7 @@ static void mmClusterSyncedClear(void) {
  * - The progress of the origin exists from now on (direct, clock 0): the GC by progress waits for its heartbeat and its
  *   first contact merge (mmOriginProgressLocalClosed()), also for a frame that comes before the first heartbeat. */
 static void mmClusterPeerOrigin(valkeyUpstreamRuntime *runtime, sds origin) {
+    mmRelayDecisionsReset();
     sds prev = runtime->peer_origin_id ? runtime->peer_origin_id : runtime->mm_prev_origin_id;
     if (mmClusterProto() && server.active_replica && server.multi_master && prev && strcasecmp(prev, origin)) {
         mmOriginProgress *old = mmOriginProgressLookup(prev, 0);
@@ -20383,11 +20476,12 @@ static void mmMeshLeftMarkAll(void) {
     dictReleaseIterator(di);
 }
 
-/* Each second on an active node with the protocol of peer clusters. Without relay a frame of an origin comes only on a
- * forward link of the origin, or on a forward link of a node that is not a peer here (a node that still has this node
- * as an upstream, which can also relay). The progress of a marked origin goes when it is not the peer of a link, no
- * forward link of it is connected, no forward link of a node that is not a peer was connected for repl-timeout seconds,
- * and no frame or heartbeat of it came for repl-timeout seconds. A marked node that comes back with old frames gets them
+/* Each second on an active node with the protocol of peer clusters. A frame of an origin comes on a forward link of the
+ * origin, on a forward link of a node that is not a peer here (a node that still has this node as an upstream, which can
+ * also relay), or by relay from a peer cluster (008 C14: a frame relayed by a peer node removes the mark). The progress
+ * of a marked origin goes when it is not the peer of a link, no forward link of it is connected, no forward link of a
+ * node that is not a peer was connected for repl-timeout seconds, no frame or heartbeat of it came for repl-timeout
+ * seconds, and no relay claim lists it. A marked node that comes back with old frames gets them
  * refused (mmMeshLeftRefused()), so a frame older than a removed tombstone never applies. */
 static void mmMeshLeftCron(void) {
     if (mm_mesh_left == NULL || dictSize(mm_mesh_left) == 0) return;
@@ -20412,7 +20506,7 @@ static void mmMeshLeftCron(void) {
             continue;
         }
         if (p == NULL || mmPeerLinkOf(origin) || server.unixtime - mm_mesh_sender_seen <= server.repl_timeout ||
-            server.unixtime - p->updated <= server.repl_timeout)
+            server.unixtime - p->updated <= server.repl_timeout || p->relays > 0)
             continue;
         mmClusterDropOrigin(origin, p, "it left the peers of this node, and no frame of it can arrive now");
         *(time_t *)dictGetVal(de) = server.unixtime;
@@ -21045,13 +21139,1023 @@ void replicationMMClusterSlotView(uint64_t *view) {
     }
 }
 
+#define MM_RELAY_RECORD_REFRESH 30 /* Seconds between two versions of the own relay record. */
+#define MM_RELAY_RECORD_TTL 120    /* Seconds after which a relay record that did not come again goes. */
+#define MM_RELAY_GC_TTL_MS 10000   /* A relay GC value older than this (time of its source) is not used. */
+#define MM_RELAY_PUSH_WAIT 5       /* Seconds that a merge push waits for the relay record of the origin of the RDB. */
+
+/* The relay record of an origin: its cluster node ID, and the node IDs of the maps of its peer clusters. cluster is the
+ * last peer cluster whose map had the node (mmRelayRecordsResolve()): it stays when the node leaves the map. */
+typedef struct mmRelayRecord {
+    uint64_t version;
+    char node[CLUSTER_NAMELEN + 1];
+    sds peers;
+    time_t seen;
+    unsigned long long seq;
+    mmPeerCluster *cluster;
+} mmRelayRecord;
+
+/* A relay claim of a sender for an origin (REPLCONF mm-relay-clock). */
+typedef struct mmRelayClaim {
+    uint64_t clock;
+    int synced;
+    unsigned long long waiting;
+} mmRelayClaim;
+
+/* A GC value of a sender for a range of slots (REPLCONF mm-relay-gc). */
+typedef struct mmRelayGcRange {
+    int first;
+    int last;
+    uint64_t clock;
+    long long src_ms;
+} mmRelayGcRange;
+
+/* The relay claims and the relay GC values of one sender. */
+typedef struct mmRelayClaimSet {
+    dict *claims;
+    mmRelayGcRange *gc;
+    int ngc;
+} mmRelayClaimSet;
+
+static void mmRelayRecordEntryFree(void *entry) {
+    dictEntry *de = entry;
+    mmRelayRecord *r = dictGetVal(de);
+    sdsfree(r->peers);
+    zfree(r);
+    dictSdsDestructor(dictGetKey(de));
+    zfree(de);
+}
+
+static void mmRelayClaimSetEntryFree(void *entry) {
+    dictEntry *de = entry;
+    mmRelayClaimSet *s = dictGetVal(de);
+    dictRelease(s->claims);
+    zfree(s->gc);
+    zfree(s);
+    dictSdsDestructor(dictGetKey(de));
+    zfree(de);
+}
+
+static dictType mmRelayRecordDictType = {
+    .entryGetKey = dictEntryGetKey,
+    .hashFunction = dictSdsCaseHash,
+    .keyCompare = dictSdsKeyCaseCompare,
+    .entryDestructor = mmRelayRecordEntryFree,
+};
+
+static dictType mmRelayClaimDictType = {
+    .entryGetKey = dictEntryGetKey,
+    .hashFunction = dictSdsCaseHash,
+    .keyCompare = dictSdsKeyCaseCompare,
+    .entryDestructor = dictEntryDestructorSdsKeyHeapValue,
+};
+
+static dictType mmRelayClaimSetDictType = {
+    .entryGetKey = dictEntryGetKey,
+    .hashFunction = dictSdsCaseHash,
+    .keyCompare = dictSdsKeyCaseCompare,
+    .entryDestructor = mmRelayClaimSetEntryFree,
+};
+
+static dict *mm_relay_records = NULL;
+static dict *mm_relay_claim_sets = NULL;
+static unsigned long long mm_relay_seq = 0;
+static time_t mm_relay_own_time = 0;
+static unsigned long long mm_relay_frames = 0;
+static unsigned long long mm_relay_published = 0;
+static unsigned long long mm_relay_claims_sent = 0;
+static unsigned long long mm_relay_claims_received = 0;
+static unsigned long long mm_relay_pushes = 0;
+static time_t mm_relay_active_since = 0;
+
+static void mmClusterRouteFrame(mmPeerCluster *pc, robj **argv, int argc, sds whole, unsigned long long replay_id, int moved);
+static valkeyUpstreamRuntime *mmClusterPublishLink(mmPeerCluster *pc, int slot);
+
+/* The value of key in a dict with sds keys, NULL if none. */
+static void *mmRelayDictGet(dict *d, const char *key) {
+    if (d == NULL || key == NULL) return NULL;
+    sds k = sdsnewlen(key, strlen(key) > CONFIG_RUN_ID_SIZE ? CONFIG_RUN_ID_SIZE : strlen(key));
+    dictEntry *de = dictFind(d, k);
+    sdsfree(k);
+    return de ? dictGetVal(de) : NULL;
+}
+
+static mmRelayRecord *mmRelayRecordOf(const char *origin) {
+    return mmRelayDictGet(mm_relay_records, origin);
+}
+
+static mmRelayClaimSet *mmRelayClaimSetOf(const char *sender) {
+    return mmRelayDictGet(mm_relay_claim_sets, sender);
+}
+
+/* The cluster node ID of this node: its origin ID on a standalone node (the ID of the maps of its peers, 008 C13). */
+static const char *mmRelayOwnNode(void) {
+    if (!server.cluster_enabled) return server.mm_origin_id;
+    clusterNode *me = getMyClusterNode();
+    return me ? clusterNodeGetName(me) : server.mm_origin_id;
+}
+
+/* Return 1 if the map of the peer cluster has a node (a primary or a replica) with this node ID. */
+static int mmPeerClusterHasId(const mmPeerCluster *pc, const char *id) {
+    for (int i = 0; i < pc->nodes_count; i++)
+        if (!strncasecmp(pc->nodes[i].id, id, CLUSTER_NAMELEN)) return 1;
+    for (int i = 0; i < pc->alts_count; i++)
+        if (pc->alts[i].id[0] && !strncasecmp(pc->alts[i].id, id, CLUSTER_NAMELEN)) return 1;
+    return 0;
+}
+
+static int mmRelayIdCmp(const void *a, const void *b) {
+    return strncasecmp(*(const char **)a, *(const char **)b, CLUSTER_NAMELEN);
+}
+
+/* The node IDs of the maps of the peer clusters of this node, sorted, without copies, joined with ",". */
+static sds mmRelayOwnPeers(void) {
+    int n = 0, cap = 0;
+    const char **ids = NULL;
+    listIter li;
+    listNode *ln;
+    listRewind(server.mm_peer_clusters, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        mmPeerCluster *pc = listNodeValue(ln);
+        if (pc->owner == NULL) continue;
+        for (int i = 0; i < pc->nodes_count + pc->alts_count; i++) {
+            const char *id = i < pc->nodes_count ? pc->nodes[i].id : pc->alts[i - pc->nodes_count].id;
+            if (!mmLinkIdIsValid(id, strlen(id))) continue;
+            if (n == cap) {
+                cap = cap ? cap * 2 : 16;
+                ids = zrealloc(ids, sizeof(*ids) * cap);
+            }
+            ids[n++] = id;
+        }
+    }
+    if (n > 1) qsort(ids, n, sizeof(*ids), mmRelayIdCmp);
+    sds peers = sdsempty();
+    for (int i = 0; i < n; i++) {
+        if (i > 0 && !strncasecmp(ids[i], ids[i - 1], CLUSTER_NAMELEN)) continue;
+        if (sdslen(peers)) peers = sdscatlen(peers, ",", 1);
+        peers = sdscatlen(peers, ids[i], CLUSTER_NAMELEN);
+    }
+    zfree(ids);
+    return peers;
+}
+
+/* Return 1 if the record names a node of the map of the peer cluster: the cluster of the origin sends to it directly. */
+static int mmRelayRecordFeeds(const mmRelayRecord *r, const mmPeerCluster *pc) {
+    const char *p = r->peers, *end = r->peers + sdslen(r->peers);
+    while (p + CLUSTER_NAMELEN <= end) {
+        if (mmPeerClusterHasId(pc, p)) return 1;
+        p += CLUSTER_NAMELEN + 1;
+    }
+    return 0;
+}
+
+/* The peer cluster of an origin: the last cluster whose map had the node of its relay record, else the cluster of a link
+ * of this node with that origin. NULL if not known (an origin that comes only by relay). */
+static mmPeerCluster *mmClusterOfOrigin(const char *origin) {
+    if (origin == NULL || server.mm_peer_clusters == NULL) return NULL;
+    mmRelayRecord *r = mmRelayRecordOf(origin);
+    listIter li;
+    listNode *ln;
+    if (r && r->cluster) return r->cluster;
+    if (server.upstream_runtime == NULL) return NULL;
+    listRewind(server.upstream_runtime, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        valkeyUpstreamRuntime *runtime = listNodeValue(ln);
+        if (runtime->mm_cluster && runtime->peer_origin_id && !strncasecmp(runtime->peer_origin_id, origin, CONFIG_RUN_ID_SIZE))
+            return runtime->mm_cluster;
+    }
+    return NULL;
+}
+
+/* The cached peer cluster of an origin and its relay decisions for the first 64 peer clusters (bit = position in the
+ * list of peer clusters), valid while gen is mm_relay_gen: a change of a record, a map, a link origin or the list of
+ * peer clusters makes them old. */
+typedef struct mmRelayDecision {
+    unsigned long long gen;
+    int cluster_known;
+    mmPeerCluster *cluster;
+    uint64_t known;
+    uint64_t relays;
+} mmRelayDecision;
+
+static dict *mm_relay_decisions = NULL;
+static unsigned long long mm_relay_gen = 1;
+
+/* Set the cluster of each relay record: the peer cluster whose map has its node. A record whose node is in no map keeps
+ * its cluster while that cluster is a peer cluster (a node that failed or left: its origin is not relayed back into its
+ * own cluster). */
+static void mmRelayRecordsResolve(void) {
+    if (mm_relay_records == NULL || server.mm_peer_clusters == NULL) return;
+    dictIterator *di = dictGetIterator(mm_relay_records);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        mmRelayRecord *r = dictGetVal(de);
+        mmPeerCluster *found = NULL;
+        int known = 0;
+        listIter li;
+        listNode *ln;
+        listRewind(server.mm_peer_clusters, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            mmPeerCluster *pc = listNodeValue(ln);
+            if (found == NULL && pc->owner != NULL && mmPeerClusterHasId(pc, r->node)) found = pc;
+            if (pc == r->cluster) known = 1;
+        }
+        if (found)
+            r->cluster = found;
+        else if (!known)
+            r->cluster = NULL;
+    }
+    dictReleaseIterator(di);
+}
+
+static void mmRelayDecisionsReset(void) {
+    mm_relay_gen++;
+    if (mm_relay_decisions && dictSize(mm_relay_decisions) > 1024) dictEmpty(mm_relay_decisions, NULL);
+    mmRelayRecordsResolve();
+}
+
+/* The cache entry of an origin, valid for the current mm_relay_gen. */
+static mmRelayDecision *mmRelayDecisionOf(const char *origin) {
+    if (mm_relay_decisions == NULL) mm_relay_decisions = dictCreate(&mmRelayClaimDictType);
+    mmRelayDecision *d = mmRelayDictGet(mm_relay_decisions, origin);
+    if (d == NULL) {
+        d = zcalloc(sizeof(*d));
+        dictAdd(mm_relay_decisions, sdsnewlen(origin, strlen(origin) > CONFIG_RUN_ID_SIZE ? CONFIG_RUN_ID_SIZE : strlen(origin)), d);
+    }
+    if (d->gen != mm_relay_gen) {
+        d->gen = mm_relay_gen;
+        d->cluster_known = 0;
+        d->cluster = NULL;
+        d->known = d->relays = 0;
+    }
+    return d;
+}
+
+/* mmClusterOfOrigin() with the cache. */
+static mmPeerCluster *mmClusterOfOriginCached(const char *origin) {
+    if (origin == NULL) return NULL;
+    mmRelayDecision *d = mmRelayDecisionOf(origin);
+    if (!d->cluster_known) {
+        d->cluster = mmClusterOfOrigin(origin);
+        d->cluster_known = 1;
+    }
+    return d->cluster;
+}
+
+/* Return 1 if this node relays the frames of origin to the peer cluster pc (008 C14): the origin is not this node and
+ * not in pc, and its cluster does not send to pc (its relay record has no node of the map of pc). Without a record the
+ * frames are relayed: the receiver drops a copy. No relay with multi-master-no-forward. */
+static int mmClusterRelaysOrigin(const char *origin, const mmPeerCluster *pc) {
+    if (!mmClusterActive() || server.multi_master_no_forward || pc == NULL || origin == NULL) return 0;
+    if (!strncasecmp(origin, server.mm_origin_id, CONFIG_RUN_ID_SIZE)) return 0;
+    int idx = 0;
+    listIter li;
+    listNode *ln;
+    listRewind(server.mm_peer_clusters, &li);
+    while ((ln = listNext(&li)) != NULL && listNodeValue(ln) != pc) idx++;
+    mmRelayDecision *d = NULL;
+    if (idx < 64) {
+        d = mmRelayDecisionOf(origin);
+        if (d->known & (1ULL << idx)) return (d->relays & (1ULL << idx)) != 0;
+    }
+    int relays = 0;
+    if (mmClusterOfOriginCached(origin) != pc) {
+        mmRelayRecord *r = mmRelayRecordOf(origin);
+        relays = r == NULL || !mmRelayRecordFeeds(r, pc);
+    }
+    if (d) {
+        d->known |= 1ULL << idx;
+        if (relays) d->relays |= 1ULL << idx;
+    }
+    return relays;
+}
+
+/* Store a relay record if it is newer than the record of the origin. A newer record with the node ID of another origin
+ * replaces that record (the node runs with a new origin ID): the progress of the old origin goes if it comes only by
+ * relay (a direct link removes it with mmClusterPeerOrigin()). A record older than the record of another origin of
+ * its node is not taken. Return 1 if the record was taken. The call owns peers. */
+static int mmRelayRecordStore(const char *origin, uint64_t version, const char *node, sds peers) {
+    if (mm_relay_records == NULL) mm_relay_records = dictCreate(&mmRelayRecordDictType);
+    mmRelayRecord *r = mmRelayRecordOf(origin);
+    if (r && r->version >= version) {
+        if (r->version == version) r->seen = server.unixtime;
+        sdsfree(peers);
+        return 0;
+    }
+    dictIterator *di = dictGetSafeIterator(mm_relay_records);
+    dictEntry *de;
+    int older = 0;
+    while ((de = dictNext(di)) != NULL) {
+        mmRelayRecord *o = dictGetVal(de);
+        sds key = dictGetKey(de);
+        if (!strcasecmp(key, origin) || strncasecmp(o->node, node, CLUSTER_NAMELEN)) continue;
+        if (o->version > version) {
+            older = 1;
+            continue;
+        }
+        if (strcasecmp(key, server.mm_origin_id)) {
+            mmOriginProgress *p = mmOriginProgressLookup(key, 0);
+            if (p && !p->direct) mmClusterDropOrigin(key, p, "its node runs with a new origin ID (relay record)");
+            dictDelete(mm_relay_records, key);
+            mmRelayDecisionsReset();
+        }
+    }
+    dictReleaseIterator(di);
+    if (older) {
+        sdsfree(peers);
+        return 0;
+    }
+    if (r == NULL) {
+        r = zcalloc(sizeof(*r));
+        dictAdd(mm_relay_records, sdsnewlen(origin, CONFIG_RUN_ID_SIZE), r);
+    } else {
+        sdsfree(r->peers);
+        if (strncasecmp(r->node, node, CLUSTER_NAMELEN)) r->cluster = NULL;
+    }
+    r->version = version;
+    memcpy(r->node, node, CLUSTER_NAMELEN);
+    r->node[CLUSTER_NAMELEN] = '\0';
+    r->peers = peers;
+    r->seen = server.unixtime;
+    r->seq = ++mm_relay_seq;
+    mmRelayDecisionsReset();
+    return 1;
+}
+
+/* Make the own relay record again when the maps of the peer clusters change, and every MM_RELAY_RECORD_REFRESH seconds
+ * (the peers remove a record that does not come again). */
+static void mmRelayOwnRecord(void) {
+    sds peers = mmRelayOwnPeers();
+    const char *node = mmRelayOwnNode();
+    mmRelayRecord *r = mmRelayRecordOf(server.mm_origin_id);
+    if (r && !strcmp(r->peers, peers) && !strncasecmp(r->node, node, CLUSTER_NAMELEN) &&
+        server.unixtime - mm_relay_own_time < MM_RELAY_RECORD_REFRESH) {
+        r->seen = server.unixtime;
+        sdsfree(peers);
+        return;
+    }
+    uint64_t version = (uint64_t)ustime();
+    if (r && version <= r->version) version = r->version + 1;
+    mm_relay_own_time = server.unixtime;
+    mmRelayRecordStore(server.mm_origin_id, version, node, peers);
+}
+
+/* Send the relay records that changed after the last send on the link of runtime (all records on a new link), except
+ * the record of the peer node itself. REPLCONF mm-relay-records <origin>:<version>:<node-id>:<peer-ids>;... */
+static void mmRelayRecordsSend(valkeyUpstreamRuntime *runtime) {
+    if (!mmClusterActive() || mm_relay_records == NULL || runtime->mm_relay_unsupported || runtime->mm_cluster == NULL ||
+        runtime->mm_relay_records_sent == mm_relay_seq || !upstreamRuntimeLinkIsUp(runtime))
+        return;
+    sds value = sdsempty();
+    dictIterator *di = dictGetIterator(mm_relay_records);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        mmRelayRecord *r = dictGetVal(de);
+        sds origin = dictGetKey(de);
+        if (r->seq <= runtime->mm_relay_records_sent) continue;
+        if (runtime->peer_origin_id && !strcasecmp(runtime->peer_origin_id, origin)) continue;
+        value = sdscatprintf(value, "%s%s:%llu:%s:%s", sdslen(value) ? ";" : "", origin, (unsigned long long)r->version, r->node, r->peers);
+    }
+    dictReleaseIterator(di);
+    runtime->mm_relay_records_sent = mm_relay_seq;
+    if (sdslen(value)) {
+        const char *argv[] = {"REPLCONF", "mm-relay-records", value};
+        size_t lens[] = {8, 16, sdslen(value)};
+        queueUpstreamForwardCommand(runtime->link_client, 3, argv, lens);
+    }
+    sdsfree(value);
+}
+
+/* REPLCONF mm-relay-records from a peer link: take each record that is newer. The records that this node took go on
+ * each of its own links at once (a flood that stops at the records that are not newer). Return C_ERR if the value is
+ * not valid. */
+static int mmRelayRecordsReceive(sds value) {
+    int count = 0, taken = 0;
+    sds *recs = sdssplitlen(value, sdslen(value), ";", 1, &count);
+    int ok = recs != NULL;
+    for (int i = 0; ok && i < count; i++) {
+        sds e = recs[i];
+        const char *v = e + CONFIG_RUN_ID_SIZE + 1;
+        char *end;
+        if (sdslen(e) < CONFIG_RUN_ID_SIZE * 2 + 4 || e[CONFIG_RUN_ID_SIZE] != ':' || !mmLinkIdIsValid(e, CONFIG_RUN_ID_SIZE) ||
+            !isdigit((unsigned char)*v)) {
+            ok = 0;
+            break;
+        }
+        errno = 0;
+        unsigned long long version = strtoull(v, &end, 10);
+        if (errno != 0 || *end != ':' || version == 0 || (size_t)(e + sdslen(e) - (end + 1)) < CLUSTER_NAMELEN + 1 ||
+            !mmLinkIdIsValid(end + 1, CLUSTER_NAMELEN) || end[1 + CLUSTER_NAMELEN] != ':') {
+            ok = 0;
+            break;
+        }
+        const char *node = end + 1;
+        const char *peers = node + CLUSTER_NAMELEN + 1;
+        size_t plen = (size_t)(e + sdslen(e) - peers);
+        for (size_t k = 0; ok && k < plen; k += CLUSTER_NAMELEN + 1)
+            ok = k + CLUSTER_NAMELEN <= plen && mmLinkIdIsValid(peers + k, CLUSTER_NAMELEN) &&
+                 (k + CLUSTER_NAMELEN == plen || peers[k + CLUSTER_NAMELEN] == ',');
+        if (!ok) break;
+        if (!strncasecmp(e, server.mm_origin_id, CONFIG_RUN_ID_SIZE)) continue;
+        e[CONFIG_RUN_ID_SIZE] = '\0';
+        taken += mmRelayRecordStore(e, version, node, sdsnewlen(peers, plen));
+    }
+    if (recs) sdsfreesplitres(recs, count);
+    if (taken) {
+        listIter li;
+        listNode *ln;
+        listRewind(server.upstream_runtime, &li);
+        while ((ln = listNext(&li)) != NULL) mmRelayRecordsSend(listNodeValue(ln));
+    }
+    return ok ? C_OK : C_ERR;
+}
+
+/* Relay a frame of origin that this node processed from the peer link c (008 C14 rule 3): to each peer cluster that is
+ * not the cluster of the sender and to which this node relays the origin, with the routing of the own frames (C4, C5).
+ * Return the number of peer clusters that got it. */
+static int mmClusterRelayFrame(client *c, sds origin, unsigned long long replay_id) {
+    if (!mmClusterActive() || server.multi_master_no_forward || server.mm_peer_clusters == NULL) return 0;
+    mmPeerCluster *from = mmClusterOfOriginCached(c->repl_data->replica_uuid);
+    sds whole = NULL;
+    int routed = 0;
+    listIter li;
+    listNode *ln;
+    listRewind(server.mm_peer_clusters, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        mmPeerCluster *pc = listNodeValue(ln);
+        if (pc == from || !mmClusterRelaysOrigin(origin, pc)) continue;
+        if (whole == NULL) whole = encodeRespCommandFromArgv(c->argv, c->argc);
+        mmClusterRouteFrame(pc, c->argv, c->argc, whole, replay_id, 0);
+        routed++;
+    }
+    sdsfree(whole);
+    if (routed) mm_relay_frames++;
+    return routed;
+}
+
+/* Relay an MMPUBLISH from the peer link c to each peer cluster that is not the cluster of the sender and to which this
+ * node relays the origin of the message (008 C14): PUBLISH on one link, SPUBLISH to the owner of the slot. */
+static void mmClusterRelayPublish(client *c, int sharded) {
+    if (!mmClusterActive() || server.multi_master_no_forward || server.mm_peer_clusters == NULL) return;
+    const char *origin = objectGetVal(c->argv[1]);
+    robj *channel = c->argv[4];
+    int slot = sharded ? (int)keyHashSlot(objectGetVal(channel), (int)sdslen(objectGetVal(channel))) : -1;
+    mmPeerCluster *from = mmClusterOfOriginCached(c->repl_data->replica_uuid);
+    sds frame = NULL;
+    listIter li;
+    listNode *ln;
+    listRewind(server.mm_peer_clusters, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        mmPeerCluster *pc = listNodeValue(ln);
+        if (pc == from || !mmClusterRelaysOrigin(origin, pc)) continue;
+        valkeyUpstreamRuntime *runtime = mmClusterPublishLink(pc, slot);
+        if (runtime == NULL) continue;
+        if (frame == NULL) frame = encodeRespCommandFromArgv(c->argv, c->argc);
+        runtime->link_client->flag.primary_force_reply = 1;
+        addReplyProto(runtime->link_client, frame, sdslen(frame));
+        runtime->link_client->flag.primary_force_reply = 0;
+        mm_relay_published++;
+    }
+    sdsfree(frame);
+}
+
+/* Add a claim entry to a dict of claims, or lower the entry that is there. */
+static void mmRelayClaimAdd(dict *claims, const char *origin, uint64_t clock, int synced, unsigned long long waiting) {
+    mmRelayClaim *e = mmRelayDictGet(claims, origin);
+    if (e == NULL) {
+        e = zmalloc(sizeof(*e));
+        e->clock = clock;
+        e->synced = synced;
+        e->waiting = waiting;
+        dictAdd(claims, sdsnewlen(origin, CONFIG_RUN_ID_SIZE), e);
+        return;
+    }
+    if (clock < e->clock) e->clock = clock;
+    e->synced &= synced;
+    if (waiting && (e->waiting == 0 || waiting < e->waiting)) e->waiting = waiting;
+}
+
+/* Lower the claims to the clock minus 1 of each relayed frame of a list of queued frames, and with waiting to the replay
+ * id of a frame that waits for a map. An origin without a claim gets one that is not synced. */
+static void mmRelayClaimFrames(dict *claims, list *frames, int waiting) {
+    if (frames == NULL) return;
+    listIter li;
+    listNode *ln;
+    listRewind(frames, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        rreplayPendingFrame *entry = listNodeValue(ln);
+        char origin[CONFIG_RUN_ID_SIZE + 1];
+        if (!mmFrameOrigin(entry->frame, origin) || !strcasecmp(origin, server.mm_origin_id)) continue;
+        int known = mmRelayDictGet(claims, origin) != NULL;
+        mmRelayClaimAdd(claims, origin, entry->clock ? entry->clock - 1 : 0, known, waiting ? entry->replay_id : 0);
+    }
+}
+
+/* The relay claims of the link of runtime (008 C14 rule 6): for each origin that this node relays to the peer cluster
+ * of the link and has from a source outside that cluster, and for each origin of a relayed frame that waits for that
+ * cluster, "<origin>:<clock>:<synced>:<waiting>" joined with ",". "-" if there is none and the link had claims before.
+ * NULL if there is nothing to send, and while frames for the peer cluster are lost and the repair is not complete: then
+ * the peer node keeps the last claims. */
+static sds mmRelayClaimValue(valkeyUpstreamRuntime *runtime) {
+    mmPeerCluster *pc = runtime->mm_cluster;
+    if (pc == NULL || !mmClusterActive() || runtime->mm_relay_unsupported || server.mm_restart_repair != 0 || pc->repair) return NULL;
+    listIter li;
+    listNode *ln;
+    listRewind(server.upstream_runtime, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        valkeyUpstreamRuntime *r = listNodeValue(ln);
+        if (r->mm_cluster == pc && (r->replay_fullsync_required || r->replay_dropped_inflight > 0 || r->repair_pending)) return NULL;
+    }
+    dict *claims = dictCreate(&mmRelayClaimDictType);
+    dictIterator *di = dictGetIterator(server.mm_origin_progress);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        sds origin = dictGetKey(de);
+        mmOriginProgress *p = dictGetVal(de);
+        if (sdslen(origin) != CONFIG_RUN_ID_SIZE || (runtime->peer_origin_id && !strcasecmp(origin, runtime->peer_origin_id)) ||
+            !mmClusterRelaysOrigin(origin, pc))
+            continue;
+        int have = 0, synced = 1;
+        uint64_t clock = UINT64_MAX;
+        if (p->direct) {
+            have = 1;
+            clock = p->clock;
+            synced = p->heartbeat && !p->gap && mmClusterSyncedHas(origin);
+        }
+        if (mm_relay_claim_sets) {
+            dictIterator *si = dictGetIterator(mm_relay_claim_sets);
+            dictEntry *se;
+            while ((se = dictNext(si)) != NULL) {
+                mmRelayClaim *e = mmRelayDictGet(((mmRelayClaimSet *)dictGetVal(se))->claims, origin);
+                if (e == NULL || mmClusterOfOriginCached(dictGetKey(se)) == pc) continue;
+                have = 1;
+                if (e->clock < clock) clock = e->clock;
+                synced &= e->synced;
+            }
+            dictReleaseIterator(si);
+        }
+        if (have) mmRelayClaimAdd(claims, origin, clock, synced, 0);
+    }
+    dictReleaseIterator(di);
+    listRewind(server.upstream_runtime, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        valkeyUpstreamRuntime *r = listNodeValue(ln);
+        if (r->mm_cluster == pc) mmRelayClaimFrames(claims, r->replay_pending_frames, 0);
+    }
+    mmRelayClaimFrames(claims, pc->moved, 1);
+    sds value = NULL;
+    if (dictSize(claims) > 0) {
+        value = sdsempty();
+        di = dictGetIterator(claims);
+        while ((de = dictNext(di)) != NULL) {
+            mmRelayClaim *e = dictGetVal(de);
+            value = sdscatprintf(value, "%s%s:%llu:%d:%llu", sdslen(value) ? "," : "", (char *)dictGetKey(de),
+                                 (unsigned long long)e->clock, e->synced, e->waiting);
+        }
+        dictReleaseIterator(di);
+    } else if (runtime->mm_relay_claimed) {
+        value = sdsnew("-");
+    }
+    runtime->mm_relay_claimed = dictSize(claims) > 0;
+    dictRelease(claims);
+    return value;
+}
+
+/* Send the relay claims and the relay GC values of the link of runtime with the heartbeat. */
+static void mmRelaySendClaims(valkeyUpstreamRuntime *runtime, const unsigned char *own) {
+    sds claims = mmRelayClaimValue(runtime);
+    if (claims) {
+        const char *argv[] = {"REPLCONF", "mm-relay-clock", claims};
+        size_t lens[] = {8, 14, sdslen(claims)};
+        queueUpstreamForwardCommand(runtime->link_client, 3, argv, lens);
+        mm_relay_claims_sent++;
+        sdsfree(claims);
+    }
+    sds gc = mmRelayGcValue(runtime, own);
+    if (gc) {
+        const char *argv[] = {"REPLCONF", "mm-relay-gc", gc};
+        size_t lens[] = {8, 11, sdslen(gc)};
+        queueUpstreamForwardCommand(runtime->link_client, 3, argv, lens);
+        sdsfree(gc);
+    }
+}
+
+/* The relay claim set of a sender, made if create. */
+static mmRelayClaimSet *mmRelayClaimSetGet(const char *sender, int create) {
+    mmRelayClaimSet *s = mmRelayClaimSetOf(sender);
+    if (s || !create) return s;
+    if (mm_relay_claim_sets == NULL) mm_relay_claim_sets = dictCreate(&mmRelayClaimSetDictType);
+    s = zcalloc(sizeof(*s));
+    s->claims = dictCreate(&mmRelayClaimDictType);
+    dictAdd(mm_relay_claim_sets, sdsnewlen(sender, CONFIG_RUN_ID_SIZE), s);
+    return s;
+}
+
+/* The progress of each origin without a direct link, from the relay claims (008 C14 rule 7): the lowest clock of the
+ * senders that list it, synced if each of them has it synced. A claim set of a sender whose progress went is removed.
+ * An origin that no sender lists and whose last frame or claim is older than repl-timeout seconds goes (not in the
+ * first repl-timeout seconds of an active node: the claims of the senders come after their links). */
+static void mmRelayRecompute(void) {
+    if (mm_relay_claim_sets) {
+        dictIterator *si = dictGetSafeIterator(mm_relay_claim_sets);
+        dictEntry *se;
+        while ((se = dictNext(si)) != NULL) {
+            mmOriginProgress *sp = mmOriginProgressLookup(dictGetKey(se), 0);
+            if (sp == NULL || !sp->direct || !mmClusterActive()) dictDelete(mm_relay_claim_sets, dictGetKey(se));
+        }
+        dictReleaseIterator(si);
+    }
+    if (!mmClusterActive()) return;
+    dictIterator *di = dictGetSafeIterator(server.mm_origin_progress);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        sds origin = dictGetKey(de);
+        mmOriginProgress *p = dictGetVal(de);
+        if (p->direct) {
+            p->relays = 0;
+            continue;
+        }
+        int relays = 0, synced = 1;
+        uint64_t clock = UINT64_MAX;
+        unsigned long long waiting = 0;
+        if (mm_relay_claim_sets) {
+            dictIterator *si = dictGetIterator(mm_relay_claim_sets);
+            dictEntry *se;
+            while ((se = dictNext(si)) != NULL) {
+                mmRelayClaim *e = mmRelayDictGet(((mmRelayClaimSet *)dictGetVal(se))->claims, origin);
+                if (e == NULL) continue;
+                relays++;
+                if (e->clock < clock) clock = e->clock;
+                synced &= e->synced;
+                if (e->waiting && (waiting == 0 || e->waiting < waiting)) waiting = e->waiting;
+            }
+            dictReleaseIterator(si);
+        }
+        p->relays = relays;
+        p->relay_synced = relays > 0 && synced;
+        p->relay_waiting = waiting;
+        if (relays > 0) {
+            p->clock = clock;
+            continue;
+        }
+        if (server.unixtime - p->updated > server.repl_timeout && server.unixtime - mm_relay_active_since > server.repl_timeout &&
+            strcasecmp(origin, server.mm_origin_id))
+            mmClusterDropOrigin(origin, p, "no relay carries its frames to this node now");
+    }
+    dictReleaseIterator(di);
+}
+
+/* A frame of origin came by relay from the peer link of sender: if the sender does not list the origin yet, it gets a
+ * claim of clock 0, so the GC by progress waits for the first claim of the sender for the origin. */
+static void mmRelayFrameSeen(const char *sender, const char *origin) {
+    if (!mmClusterActive() || sender == NULL || !strcasecmp(sender, origin) || !strcasecmp(origin, server.mm_origin_id)) return;
+    mmRelayClaimSet *s = mmRelayClaimSetGet(sender, 1);
+    if (mmRelayDictGet(s->claims, origin)) return;
+    mmRelayClaimAdd(s->claims, origin, 0, 0, 0);
+    mmRelayRecompute();
+}
+
+/* REPLCONF mm-relay-clock <origin>:<clock>:<synced>:<waiting>,... or "-" from the peer link c: the relay claims of its
+ * origin (008 C14 rule 6). They replace the claims that it sent before. Return C_ERR if the value is not valid. */
+static int mmRelayClaimsReceive(client *c, sds value) {
+    dict *claims = dictCreate(&mmRelayClaimDictType);
+    int ok = 1;
+    if (strcmp(value, "-")) {
+        int count = 0;
+        sds *parts = sdssplitlen(value, sdslen(value), ",", 1, &count);
+        ok = parts != NULL;
+        for (int i = 0; ok && i < count; i++) {
+            sds e = parts[i];
+            unsigned long long v[3];
+            char *p = e + CONFIG_RUN_ID_SIZE + 1, *end = NULL;
+            if (sdslen(e) < CONFIG_RUN_ID_SIZE + 6 || e[CONFIG_RUN_ID_SIZE] != ':' || !mmLinkIdIsValid(e, CONFIG_RUN_ID_SIZE)) {
+                ok = 0;
+                break;
+            }
+            for (int k = 0; ok && k < 3; k++) {
+                errno = 0;
+                if (!isdigit((unsigned char)*p)) {
+                    ok = 0;
+                    break;
+                }
+                v[k] = strtoull(p, &end, 10);
+                ok = errno == 0 && (k < 2 ? *end == ':' : *end == '\0');
+                p = end + 1;
+            }
+            if (!ok || v[1] > 1) {
+                ok = 0;
+                break;
+            }
+            e[CONFIG_RUN_ID_SIZE] = '\0';
+            if (!strcasecmp(e, server.mm_origin_id)) continue;
+            mmRelayClaimAdd(claims, e, v[0], (int)v[1], v[2]);
+        }
+        if (parts) sdsfreesplitres(parts, count);
+    }
+    if (!ok) {
+        dictRelease(claims);
+        return C_ERR;
+    }
+    mmRelayClaimSet *s = mmRelayClaimSetGet(c->repl_data->replica_uuid, 1);
+    dictRelease(s->claims);
+    s->claims = claims;
+    mm_relay_claims_received++;
+    dictIterator *di = dictGetIterator(claims);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        mmOriginProgress *p = mmOriginProgressLookup(dictGetKey(de), 1);
+        if (!p->direct) p->updated = server.unixtime;
+    }
+    dictReleaseIterator(di);
+    mmRelayRecompute();
+    return C_OK;
+}
+
+/* Return 1 if each relay claim of the sender is at boundary or higher and synced (an epoch boundary, 008 C14 rule 10). */
+static int mmRelayClaimsComplete(const char *sender, uint64_t boundary) {
+    mmRelayClaimSet *s = mmRelayClaimSetOf(sender);
+    if (s == NULL) return 1;
+    int complete = 1;
+    dictIterator *di = dictGetIterator(s->claims);
+    dictEntry *de;
+    while (complete && (de = dictNext(di)) != NULL) {
+        mmRelayClaim *e = dictGetVal(de);
+        complete = e->synced && e->clock >= boundary;
+    }
+    dictReleaseIterator(di);
+    return complete;
+}
+
+/* The GC clock of a peer node for a slot (C12, C14 rule 9): the relay GC value of the slot in its claim set if it sent
+ * one that is not older than MM_RELAY_GC_TTL_MS, else its GC clock (REPLCONF mm-digest), 0 if not known. *src_ms gets
+ * the time of the source of the value. */
+static uint64_t mmRelayPeerGcSlot(const mmRelayClaimSet *set, const mmOriginProgress *p, int slot, long long now, long long *src_ms) {
+    if (src_ms) *src_ms = p ? p->peer_gc_ms : 0;
+    for (int i = 0; set && i < set->ngc; i++) {
+        if (slot < set->gc[i].first || slot > set->gc[i].last) continue;
+        if (now - set->gc[i].src_ms > MM_RELAY_GC_TTL_MS) break;
+        if (src_ms) *src_ms = set->gc[i].src_ms;
+        return set->gc[i].clock;
+    }
+    return p && p->peer_gc_known ? p->peer_gc_clock : 0;
+}
+
+/* The progress and the claim set of each node of the map of a peer cluster, for mmRelayPeerGcSlot(). */
+static void mmRelayNodesGc(mmPeerCluster *pc, mmOriginProgress ***progressp, mmRelayClaimSet ***setsp) {
+    int n = pc->nodes_count > 0 ? pc->nodes_count : 1;
+    *progressp = zcalloc(sizeof(**progressp) * n);
+    *setsp = zcalloc(sizeof(**setsp) * n);
+    for (int i = 0; i < pc->nodes_count; i++) {
+        valkeyUpstreamRuntime *r = pc->nodes[i].runtime;
+        if (r == NULL || r->peer_origin_id == NULL) continue;
+        (*progressp)[i] = mmOriginProgressLookup(r->peer_origin_id, 0);
+        (*setsp)[i] = mmRelayClaimSetOf(r->peer_origin_id);
+    }
+}
+
+/* The relay GC values of the link of runtime (008 C14 rule 9), or NULL if this node relays no origin to the peer cluster
+ * of the link: for each slot of the common slots S of the link, the lowest of the GC clock of this node and the GC values
+ * of the owners of the slot in each peer cluster whose origins this node relays to that cluster, with the time of its
+ * source. "<first>-<last>=<clock>@<ms>,..." */
+static sds mmRelayGcValue(valkeyUpstreamRuntime *runtime, const unsigned char *own) {
+    mmPeerCluster *pc = runtime->mm_cluster;
+    unsigned char sbits[CLUSTER_SLOTS / 8];
+    if (pc == NULL || !runtime->mm_relay_claimed || runtime->mm_relay_unsupported || !mmClusterLinkSlots(runtime, own, sbits))
+        return NULL;
+    long long now = mstime();
+    int nclusters = (int)listLength(server.mm_peer_clusters);
+    mmPeerCluster **others = zmalloc(sizeof(*others) * (nclusters + 1));
+    mmOriginProgress ***progress = zmalloc(sizeof(*progress) * (nclusters + 1));
+    mmRelayClaimSet ***sets = zmalloc(sizeof(*sets) * (nclusters + 1));
+    int nothers = 0;
+    listIter li;
+    listNode *ln;
+    listRewind(server.mm_peer_clusters, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        mmPeerCluster *other = listNodeValue(ln);
+        if (other == pc || other->owner == NULL) continue;
+        int relays = 0;
+        for (int i = 0; i < other->nodes_count && !relays; i++) {
+            valkeyUpstreamRuntime *r = other->nodes[i].runtime;
+            relays = r && r->peer_origin_id && mmClusterRelaysOrigin(r->peer_origin_id, pc);
+        }
+        if (!relays) continue;
+        others[nothers] = other;
+        mmRelayNodesGc(other, &progress[nothers], &sets[nothers]);
+        nothers++;
+    }
+    sds value = sdsempty();
+    int first = -1;
+    uint64_t run_clock = 0;
+    long long run_src = 0;
+    for (int slot = 0; slot <= CLUSTER_SLOTS; slot++) {
+        int in = slot < CLUSTER_SLOTS && (sbits[slot / 8] & (1 << (slot % 8)));
+        uint64_t clock = server.mvcc_gc_progress_clock;
+        long long src = now;
+        for (int j = 0; in && j < nothers; j++) {
+            int o = others[j]->owner[slot];
+            if (o < 0 || o >= others[j]->nodes_count) continue;
+            long long t = 0;
+            uint64_t v = mmRelayPeerGcSlot(sets[j][o], progress[j][o], slot, now, &t);
+            if (v < clock) {
+                clock = v;
+                src = t;
+            }
+        }
+        if (first >= 0 && (!in || clock != run_clock || src != run_src)) {
+            value = sdscatprintf(value, "%s%d-%d=%llu@%lld", sdslen(value) ? "," : "", first, slot - 1, (unsigned long long)run_clock, run_src);
+            first = -1;
+        }
+        if (in && first < 0) {
+            first = slot;
+            run_clock = clock;
+            run_src = src;
+        }
+    }
+    for (int j = 0; j < nothers; j++) {
+        zfree(progress[j]);
+        zfree(sets[j]);
+    }
+    zfree(progress);
+    zfree(sets);
+    zfree(others);
+    if (sdslen(value) == 0) {
+        sdsfree(value);
+        return NULL;
+    }
+    return value;
+}
+
+/* REPLCONF mm-relay-gc <first>-<last>=<clock>@<ms>,... from the peer link c: the relay GC values of its origin for the
+ * common slots of the link (008 C14 rule 9). Return C_ERR if the value is not valid. */
+static int mmRelayGcReceive(client *c, sds value) {
+    int count = 0;
+    sds *parts = sdssplitlen(value, sdslen(value), ",", 1, &count);
+    if (parts == NULL || count <= 0 || count > CLUSTER_SLOTS) {
+        if (parts) sdsfreesplitres(parts, count);
+        return C_ERR;
+    }
+    mmRelayGcRange *gc = zmalloc(sizeof(*gc) * count);
+    int ok = 1;
+    for (int i = 0; ok && i < count; i++) {
+        long long first, last, ms;
+        unsigned long long clock;
+        char *end;
+        errno = 0;
+        first = strtoll(parts[i], &end, 10);
+        ok = *end == '-' && end != parts[i];
+        if (ok) last = strtoll(end + 1, &end, 10);
+        ok = ok && *end == '=';
+        if (ok) clock = strtoull(end + 1, &end, 10);
+        ok = ok && *end == '@';
+        if (ok) ms = strtoll(end + 1, &end, 10);
+        ok = ok && *end == '\0' && errno == 0 && first >= 0 && last >= first && last < CLUSTER_SLOTS;
+        if (ok) gc[i] = (mmRelayGcRange){(int)first, (int)last, (uint64_t)clock, ms};
+    }
+    sdsfreesplitres(parts, count);
+    if (!ok) {
+        zfree(gc);
+        return C_ERR;
+    }
+    mmRelayClaimSet *s = mmRelayClaimSetGet(c->repl_data->replica_uuid, 1);
+    zfree(s->gc);
+    s->gc = gc;
+    s->ngc = count;
+    return C_OK;
+}
+
+typedef struct mmRelayPushWait {
+    char origin[CONFIG_RUN_ID_SIZE + 1];
+    sds host;
+    int port;
+    time_t since;
+} mmRelayPushWait;
+
+static list *mm_relay_push_waits = NULL;
+
+static void mmRelayPushWaitFree(void *ptr) {
+    mmRelayPushWait *w = ptr;
+    sdsfree(w->host);
+    zfree(w);
+}
+
+/* Ask each node of each peer cluster to which this node relays origin to merge from this node (008 C14 rule 8), but not
+ * the node host:port that sent the merged RDB. */
+static void mmClusterMergePushNow(const char *origin, const char *host, int port) {
+    listIter li;
+    listNode *ln;
+    listRewind(server.upstream_runtime, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        valkeyUpstreamRuntime *runtime = listNodeValue(ln);
+        if (runtime->mm_cluster == NULL || runtime->mm_unlink_sent || runtime->host == NULL) continue;
+        if (host && runtime->port == port && !strcasecmp(runtime->host, host)) continue;
+        if (runtime->peer_origin_id && !strcasecmp(runtime->peer_origin_id, origin)) continue;
+        if (!mmClusterRelaysOrigin(origin, runtime->mm_cluster)) continue;
+        if (!runtime->repair_pending) runtime->repair_requested_at = server.unixtime;
+        runtime->repair_pending = 1;
+        runtime->merge_push = 1;
+        mm_relay_pushes++;
+        server.mm_merge_push_requests++;
+        serverLog(LL_NOTICE, "Multi-master merge push: peer node %s:%d gets the writes of origin %s only from this node, so it merges from this node.",
+                  runtime->host, runtime->port, origin);
+        if (upstreamRuntimeLinkIsUp(runtime)) upstreamRuntimeRequestPeerFullResync(runtime);
+    }
+}
+
+/* Cluster mode: a merge with changes from the node host:port with origin (the RDB of a merge session). The data that
+ * the merge brought is not in frames, so each peer cluster to which this node relays the origin can get it only with
+ * a merge from this node. The push waits at most MM_RELAY_PUSH_WAIT seconds for the relay record of the origin: in a
+ * full mesh the record shows that the cluster of the origin sends to the other clusters, so there is no push. */
+static void mmClusterMergePush(const char *origin, const char *host, int port) {
+    if (!mmClusterActive() || server.multi_master_no_forward || origin == NULL || origin[0] == '\0') return;
+    if (mm_relay_push_waits == NULL) {
+        mm_relay_push_waits = listCreate();
+        listSetFreeMethod(mm_relay_push_waits, mmRelayPushWaitFree);
+    }
+    mmRelayPushWait *w = zcalloc(sizeof(*w));
+    memcpy(w->origin, origin, CONFIG_RUN_ID_SIZE);
+    w->host = host ? sdsnew(host) : NULL;
+    w->port = port;
+    w->since = server.unixtime;
+    listAddNodeTail(mm_relay_push_waits, w);
+}
+
+static void mmClusterMergePushCron(void) {
+    if (mm_relay_push_waits == NULL) return;
+    listIter li;
+    listNode *ln;
+    listRewind(mm_relay_push_waits, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        mmRelayPushWait *w = listNodeValue(ln);
+        if (mmClusterActive() && mmRelayRecordOf(w->origin) == NULL && server.unixtime - w->since < MM_RELAY_PUSH_WAIT) continue;
+        if (mmClusterActive()) mmClusterMergePushNow(w->origin, w->host, w->port);
+        listDelNode(mm_relay_push_waits, ln);
+    }
+}
+
+/* Each second on an active node with the protocol of peer clusters: the own relay record, the removal of old records,
+ * the records for each link, the progress of the relayed origins and the merge pushes that wait. */
+static void mmRelayCron(void) {
+    if (!mmClusterActive()) mm_relay_active_since = 0;
+    if (!mmClusterActive()) {
+        if (mm_relay_records) dictEmpty(mm_relay_records, NULL);
+        if (mm_relay_claim_sets) dictEmpty(mm_relay_claim_sets, NULL);
+        if (mm_relay_push_waits) listEmpty(mm_relay_push_waits);
+        return;
+    }
+    if (mm_relay_active_since == 0) mm_relay_active_since = server.unixtime;
+    mmRelayOwnRecord();
+    dictIterator *di = dictGetSafeIterator(mm_relay_records);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        mmRelayRecord *r = dictGetVal(de);
+        if (strcasecmp(dictGetKey(de), server.mm_origin_id) && server.unixtime - r->seen > MM_RELAY_RECORD_TTL) {
+            dictDelete(mm_relay_records, dictGetKey(de));
+            mmRelayDecisionsReset();
+        }
+    }
+    dictReleaseIterator(di);
+    listIter li;
+    listNode *ln;
+    listRewind(server.upstream_runtime, &li);
+    while ((ln = listNext(&li)) != NULL) mmRelayRecordsSend(listNodeValue(ln));
+    mmRelayRecompute();
+    mmClusterMergePushCron();
+}
+
+/* The relay fields of INFO replication (008 C14). */
+static sds mmRelayInfo(sds info) {
+    unsigned long relayed = 0, synced = 0;
+    dictIterator *di = dictGetIterator(server.mm_origin_progress);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        mmOriginProgress *p = dictGetVal(de);
+        if (!mmRelayedOrigin(p)) continue;
+        relayed++;
+        synced += p->relay_synced;
+    }
+    dictReleaseIterator(di);
+    return sdscatprintf(info,
+                        "mm_cluster_relay_records:%lu\r\n"
+                        "mm_cluster_relayed_frames:%llu\r\n"
+                        "mm_cluster_relayed_messages:%llu\r\n"
+                        "mm_cluster_relay_claims_sent:%llu\r\n"
+                        "mm_cluster_relay_claims_received:%llu\r\n"
+                        "mm_cluster_relay_pushes:%llu\r\n"
+                        "mm_cluster_relayed_origins:%lu\r\n"
+                        "mm_cluster_relayed_origins_synced:%lu\r\n",
+                        mm_relay_records ? dictSize(mm_relay_records) : 0, mm_relay_frames, mm_relay_published, mm_relay_claims_sent,
+                        mm_relay_claims_received, mm_relay_pushes, relayed, synced);
+}
+
 /* Return 1 if this node has all frames of the peer node of runtime with a clock lower than boundary: the link has a
  * known origin with heartbeats and no gap, the first contact merge is done, and the progress clock of the origin is at
- * boundary or higher (008 C11). */
+ * boundary or higher (008 C11). Each relay claim of the peer node must also be at boundary or higher and synced (C14). */
 static int mmEpochPeerComplete(valkeyUpstreamRuntime *runtime, uint64_t boundary) {
     if (runtime == NULL || runtime->peer_origin_id == NULL || !isValidReplicationUUID(runtime->peer_origin_id)) return 0;
     mmOriginProgress *p = mmOriginProgressLookup(runtime->peer_origin_id, 0);
-    return p != NULL && p->heartbeat && !p->gap && p->clock >= boundary && mmClusterSyncedHas(runtime->peer_origin_id);
+    return p != NULL && p->heartbeat && !p->gap && p->clock >= boundary && mmClusterSyncedHas(runtime->peer_origin_id) &&
+           mmRelayClaimsComplete(runtime->peer_origin_id, boundary);
 }
 
 /* Cluster mode: the slots of this node, as a bitmap in bits, with all frames with a clock lower than boundary (the cut
@@ -21085,9 +22189,11 @@ void replicationMMEpochSlots(uint64_t boundary, unsigned char *bits) {
  * - digest: the XOR of the clock digests of the slots of S
  * - progress: a hash of S and, for each origin that owns a slot of S in a cluster (this node, the peer node, the owners in
  *   the other peer clusters), the highest replay id of its frames with a write in S that this node processed
+ * With relay (C14) an origin that comes by relay to one of the two nodes is in the hash only with a write in S: the
+ *   owners that this node relays to the cluster of the peer node, and the origins that come by relay to this node.
  * Return 0 if S is empty or not known: no map, or an owner without a known origin ID. Also 0 while an origin has a
- * frame for the cluster of this node that waits for a map (REPLCONF mm-waiting) and that is older than its highest
- * replay id in S: this node has a newer frame of the origin without that frame. */
+ * frame for the cluster of this node that waits for a map (REPLCONF mm-waiting, or the waiting value of a relay claim)
+ * and that is older than its highest replay id in S: this node has a newer frame of the origin without that frame. */
 static int mmClusterLinkCheck(valkeyUpstreamRuntime *runtime, const unsigned char *own, uint64_t *progressp, uint64_t *digestp) {
     mmPeerCluster *pc = runtime->mm_cluster;
     if (pc == NULL || pc->owner == NULL || runtime->peer_origin_id == NULL || !isValidReplicationUUID(runtime->peer_origin_id))
@@ -21126,11 +22232,13 @@ static int mmClusterLinkCheck(valkeyUpstreamRuntime *runtime, const unsigned cha
         }
     }
     const char **origins = NULL;
+    unsigned char *relayed = NULL;
     int norigins = 0;
     if (ok && count > 0) {
-        int max_origins = 2;
+        int max_origins = 2 + mm_slot_applied_count;
         for (int j = 0; j < nothers; j++) max_origins += others[j]->nodes_count;
         origins = zmalloc(sizeof(*origins) * max_origins);
+        relayed = zcalloc(max_origins);
         origins[norigins++] = server.mm_origin_id;
         origins[norigins++] = runtime->peer_origin_id;
         for (int j = 0; ok && j < nothers; j++) {
@@ -21143,8 +22251,20 @@ static int mmClusterLinkCheck(valkeyUpstreamRuntime *runtime, const unsigned cha
                 }
                 int dup = 0;
                 for (int k = 0; k < norigins && !dup; k++) dup = !strcasecmp(origins[k], r->peer_origin_id);
-                if (!dup) origins[norigins++] = r->peer_origin_id;
+                if (dup) continue;
+                relayed[norigins] = (unsigned char)mmClusterRelaysOrigin(r->peer_origin_id, pc);
+                origins[norigins++] = r->peer_origin_id;
             }
+        }
+        for (int i = 0; ok && i < mm_slot_applied_count; i++) {
+            const char *o = mm_slot_applied[i].origin;
+            int dup = 0;
+            for (int k = 0; k < norigins && !dup; k++) dup = !strcasecmp(origins[k], o);
+            if (dup) continue;
+            mmOriginProgress *op = mmOriginProgressOf(o);
+            if ((op == NULL || !mmRelayedOrigin(op)) && !mmClusterRelaysOrigin(o, pc)) continue;
+            relayed[norigins] = 1;
+            origins[norigins++] = o;
         }
     }
     for (int j = 0; j < nothers; j++) zfree(seen[j]);
@@ -21152,6 +22272,7 @@ static int mmClusterLinkCheck(valkeyUpstreamRuntime *runtime, const unsigned cha
     zfree(others);
     if (!ok || count == 0) {
         zfree(origins);
+        zfree(relayed);
         return 0;
     }
     uint64_t progress = siphash(sbits, sizeof(sbits), mm_digest_seed);
@@ -21160,14 +22281,17 @@ static int mmClusterLinkCheck(valkeyUpstreamRuntime *runtime, const unsigned cha
         uint64_t max = 0;
         for (int slot = 0; ids && slot < CLUSTER_SLOTS; slot++)
             if ((sbits[slot / 8] & (1 << (slot % 8))) && ids[slot] > max) max = ids[slot];
-        mmOriginProgress *p = k > 0 ? mmOriginProgressLookup((sds)origins[k], 0) : NULL;
-        if (p && p->peer_waiting != 0 && p->peer_waiting < max) {
+        if (relayed[k] && max == 0) continue;
+        mmOriginProgress *p = k > 0 ? mmOriginProgressOf(origins[k]) : NULL;
+        if (p && ((p->peer_waiting != 0 && p->peer_waiting < max) || (p->relay_waiting != 0 && p->relay_waiting < max))) {
             zfree(origins);
+            zfree(relayed);
             return 0;
         }
         progress ^= mmAppliedEntryHash(origins[k], (unsigned long long)max);
     }
     zfree(origins);
+    zfree(relayed);
     *progressp = progress;
     *digestp = digest;
     return 1;
@@ -21175,12 +22299,14 @@ static int mmClusterLinkCheck(valkeyUpstreamRuntime *runtime, const unsigned cha
 
 /* Cluster mode: the GC progress cutoff of each slot (008 C12). For a slot of this node it is the lowest GC progress
  * clock of the owners of the slot in all clusters: this node, and the clocks that the owners in the peer clusters send
- * in mm-digest. 0 if an owner is not known or did not send its clock. For another slot it is the clock of this node.
+ * in mm-digest, or their relay GC value of the slot (C14: the owners in the clusters behind the relay). 0 if an owner
+ * is not known or did not send its clock. For another slot it is the clock of this node.
  * The owners then remove the same key clocks, and their digests for the common slots stay equal. */
 static uint64_t *mmClusterSlotGcCutoffs(void) {
     static uint64_t *cutoffs = NULL;
     if (cutoffs == NULL) cutoffs = zmalloc(sizeof(uint64_t) * CLUSTER_SLOTS);
     unsigned char own[CLUSTER_SLOTS / 8];
+    long long now = mstime();
     mmClusterOwnSlots(own);
     for (int slot = 0; slot < CLUSTER_SLOTS; slot++) cutoffs[slot] = server.mvcc_gc_progress_clock;
     listIter li;
@@ -21188,19 +22314,18 @@ static uint64_t *mmClusterSlotGcCutoffs(void) {
     listRewind(server.mm_peer_clusters, &li);
     while ((ln = listNext(&li)) != NULL) {
         mmPeerCluster *pc = listNodeValue(ln);
-        uint64_t *node_clock = zmalloc(sizeof(uint64_t) * (pc->nodes_count > 0 ? pc->nodes_count : 1));
-        for (int i = 0; i < pc->nodes_count; i++) {
-            valkeyUpstreamRuntime *r = pc->nodes[i].runtime;
-            mmOriginProgress *p = r && r->peer_origin_id ? mmOriginProgressLookup(r->peer_origin_id, 0) : NULL;
-            node_clock[i] = p && p->peer_gc_known ? p->peer_gc_clock : 0;
-        }
+        mmOriginProgress **progress;
+        mmRelayClaimSet **sets;
+        mmRelayNodesGc(pc, &progress, &sets);
         for (int slot = 0; slot < CLUSTER_SLOTS; slot++) {
             if (!(own[slot / 8] & (1 << (slot % 8)))) continue;
             uint64_t c = 0;
-            if (pc->owner != NULL) c = pc->owner[slot] < 0 ? cutoffs[slot] : node_clock[pc->owner[slot]];
+            int o = pc->owner != NULL ? pc->owner[slot] : -1;
+            if (pc->owner != NULL) c = o < 0 ? cutoffs[slot] : mmRelayPeerGcSlot(sets[o], progress[o], slot, now, NULL);
             if (c < cutoffs[slot]) cutoffs[slot] = c;
         }
-        zfree(node_clock);
+        zfree(progress);
+        zfree(sets);
     }
     return cutoffs;
 }
@@ -21220,6 +22345,7 @@ static unsigned long long mmClusterWaitingMin(mmPeerCluster *pc) {
     listRewind(pc->moved, &li);
     while ((ln = listNext(&li)) != NULL) {
         rreplayPendingFrame *entry = listNodeValue(ln);
+        if (!mmPendingFrameIsOwn(entry)) continue;
         if (min == 0 || entry->replay_id < min) min = entry->replay_id;
     }
     return min;
@@ -21280,9 +22406,31 @@ static void mmPeerClusterParkFrame(mmPeerCluster *pc, sds frame, unsigned long l
     mmClusterNoteLost(pc, dropped);
 }
 
-/* Send a frame of this node to the nodes of a peer cluster that own its slots (C4 of 008). A frame with commands for
- * more than one node (a transaction or a script with allow-cross-slot-keys) goes as one part to each node: the commands
- * for its slots and each flush, with the same replay id. A flush also goes to each owner of a slot of this node.
+/* The slots for the commands without a key slot of a frame (a flush, a command without keys): the MMSLOTS ranges of
+ * each flush, and for a frame of this node its own slots. A relayed command without ranges goes to all slots. */
+static void mmFrameFlushSlots(robj **argv, mmFrameOp *ops, int n, const int *skip, unsigned char *bits) {
+    int own = sdsEncodedObject(argv[1]) && !strcasecmp(objectGetVal(argv[1]), server.mm_origin_id);
+    if (own)
+        mmClusterOwnSlots(bits);
+    else
+        memset(bits, 0, CLUSTER_SLOTS / 8);
+    for (int i = 0; i < n; i++) {
+        if (skip[i] || ops[i].slot != MM_SLOT_NONE) continue;
+        robj **cmd = argv + ops[i].pos;
+        unsigned char ranges[CLUSTER_SLOTS / 8];
+        if (ops[i].argc == 3 && sdsEncodedObject(cmd[1]) && !strcasecmp(objectGetVal(cmd[1]), "MMSLOTS") && sdsEncodedObject(cmd[2]) &&
+            mmSlotRangesDecode(objectGetVal(cmd[2]), sdslen(objectGetVal(cmd[2])), ranges) == C_OK) {
+            for (int b = 0; b < CLUSTER_SLOTS / 8; b++) bits[b] |= ranges[b];
+        } else if (!own) {
+            memset(bits, 0xff, CLUSTER_SLOTS / 8);
+        }
+    }
+}
+
+/* Send a frame of this node, or a relayed frame (C14), to the nodes of a peer cluster that own its slots (C4 of 008). A
+ * frame with commands for more than one node (a transaction or a script with allow-cross-slot-keys) goes as one part to
+ * each node: the commands for its slots and each flush, with the same replay id. A flush also goes to each owner of a
+ * slot of mmFrameFlushSlots().
  * Commands for a slot without a known owner wait in pc->moved for the next map.
  * whole is the encoded frame, or NULL. moved marks a frame that was sent to another node before. */
 static void mmClusterRouteFrame(mmPeerCluster *pc, robj **argv, int argc, sds whole, unsigned long long replay_id, int moved) {
@@ -21319,7 +22467,7 @@ static void mmClusterRouteFrame(mmPeerCluster *pc, robj **argv, int argc, sds wh
     }
     if (has_flush) {
         unsigned char own[CLUSTER_SLOTS / 8];
-        mmClusterOwnSlots(own);
+        mmFrameFlushSlots(argv, ops, n, skip, own);
         for (int slot = 0; slot < CLUSTER_SLOTS; slot++) {
             if (!(own[slot / 8] & (1 << (slot % 8)))) continue;
             valkeyUpstreamRuntime *rt = mmPeerClusterOwner(pc, slot);
@@ -21883,6 +23031,7 @@ static int mmPeerClusterApplyMap(mmPeerCluster *pc, const char *buf, size_t bufl
     pc->nodes_count = count;
     pc->owner = owner;
     pc->map_time = server.unixtime;
+    mmRelayDecisionsReset();
     pc->refresh = 0;
     pc->standalone_map = standalone;
     if (!standalone) {
@@ -22372,6 +23521,7 @@ static void mmPeerClusterRemoveRuntimes(mmPeerCluster *pc) {
 
 /* Make the peer clusters the same as multi-master-peers: keep a peer cluster with the same seed. */
 static void mmClusterSyncPeerList(void) {
+    mmRelayDecisionsReset();
     mm_cluster_peers_dirty = 0;
     int count = 0;
     sds *parts = server.mm_cluster_peers ? sdssplitargs(server.mm_cluster_peers, &count) : NULL;
@@ -22423,6 +23573,7 @@ static void mmClusterSyncPeerList(void) {
         mmPeerClusterFree(pc);
     }
     listRelease(old);
+    mmRelayDecisionsReset();
 }
 
 /* Keep a link to each node of each peer cluster that owns a slot of this node (C3 of 008):
@@ -23301,12 +24452,14 @@ static void mmClusterCron(void) {
     if (!mmClusterActive()) {
         if (listLength(server.upstream_runtime)) clearUpstreamRuntimeEntries();
         mmClusterSyncedClear();
+        mmRelayCron();
         return;
     }
     mmClusterSyncTargets();
     mmClusterFirstContact();
     mmClusterRepairStep();
     mmMeshLeftCron();
+    mmRelayCron();
     listRewind(server.upstream_runtime, &li);
     while ((ln = listNext(&li)) != NULL) {
         valkeyUpstreamRuntime *runtime = listNodeValue(ln);
@@ -23365,6 +24518,7 @@ sds replicationMMClusterInfo(sds info) {
                         (unsigned long long)mm_cluster_claim, mmClusterClaimHold(NULL), mm_cluster_unlinks_sent, mm_cluster_unlinks_received,
                         mm_cluster_unshared_db_frames, server.mm_merge_skipped_db_keys, mmMeshLeftMarked(), mm_mesh_left_dropped,
                         mm_mesh_left_refused);
+    info = mmRelayInfo(info);
     if (mm_merge)
         info = sdscatprintf(info, "mm_cluster_merge:peer=%s:%d,state=%s,bytes=%lld\r\n", mm_merge->host, mm_merge->port,
                             mmMergeStateName(mm_merge->state), mm_merge->done);
@@ -25055,6 +26209,28 @@ void replconfCommand(client *c) {
                 return;
             }
             mmOriginProgressLookup(c->repl_data->replica_uuid, 1)->peer_waiting = (unsigned long long)waiting;
+            addReply(c, shared.ok);
+            return;
+        } else if (!strcasecmp(objectGetVal(c->argv[j]), "mm-relay-records") || !strcasecmp(objectGetVal(c->argv[j]), "mm-relay-clock") ||
+                   !strcasecmp(objectGetVal(c->argv[j]), "mm-relay-gc")) {
+            const char *opt = objectGetVal(c->argv[j]);
+            if (!mmClusterProto() || !server.active_replica || !server.multi_master || !clientIsRReplayPeerLink(c) ||
+                c->repl_data->replica_uuid == NULL) {
+                addReplyErrorFormat(c, "REPLCONF %s is valid only on a multi-master peer link in cluster mode", opt);
+                return;
+            }
+            sds v = objectGetVal(c->argv[j + 1]);
+            int ret;
+            if (!strcasecmp(opt, "mm-relay-records"))
+                ret = mmRelayRecordsReceive(v);
+            else if (!strcasecmp(opt, "mm-relay-clock"))
+                ret = mmRelayClaimsReceive(c, v);
+            else
+                ret = mmRelayGcReceive(c, v);
+            if (ret != C_OK) {
+                addReplyErrorFormat(c, "Invalid REPLCONF %s value", opt);
+                return;
+            }
             addReply(c, shared.ok);
             return;
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "mm-hold")) {
@@ -27336,6 +28512,9 @@ void rreplayCommand(client *c) {
             rreplayPeerReply(c, replay_id_ll, foreign, 0);
             return;
         }
+        if (c->repl_data->replica_uuid && !rreplayClientIsOriginLink(c, origin_uuid) &&
+            mmClusterIsPeerOrigin(c->repl_data->replica_uuid))
+            mmMeshLeftRemove(origin_uuid);
         if (mmMeshLeftRefused(origin_uuid)) {
             addReplyErrorFormat(c, "-MMLEFT %s the origin left the peers of this node", origin_uuid);
             return;
@@ -27479,6 +28658,10 @@ relay:
             forwardRawRReplayFrameToUpstreams(c->argv, c->argc, c);
             forwarded = 1;
         }
+    }
+    if (from_peer_link && mmClusterProto() && server.active_replica && server.multi_master && c->repl_data->replica_uuid) {
+        if (!rreplayClientIsOriginLink(c, origin_uuid)) mmRelayFrameSeen(c->repl_data->replica_uuid, origin_uuid);
+        mmClusterRelayFrame(c, origin_uuid, replay_id);
     }
     if (!server.multi_master_no_forward && (from_replica_link || from_peer_link)) {
         long long fed_from = server.primary_repl_offset;
@@ -29235,13 +30418,17 @@ static void mmMergePushAsk(valkeyUpstreamRuntime *runtime) {
  * the forward links of this node. Each upstream to which this node relays frames of other origins can lack them: ask it
  * to merge from this node (mmMergePushAsk()). Not the node that sent the merged RDB (it has the values that the merge
  * took), not a replica of this node (it does a full sync), not during a restart repair (its step 2 asks each upstream),
- * not in cluster mode or with multi-master-no-forward (this node relays no frames). The merge of the upstream is a merge
- * like this one: if it changes its data, it asks its own upstreams in turn, and a merge without a change asks nobody,
- * so the pushes stop when the data is the same. */
+ * not with multi-master-no-forward (this node relays no frames). In cluster mode the push goes to the peer clusters to
+ * which this node relays the origin of the merged RDB (mmClusterMergePush(), 008 C14). The merge of the upstream is a
+ * merge like this one: if it changes its data, it asks its own upstreams in turn, and a merge without a change asks
+ * nobody, so the pushes stop when the data is the same. */
 static void mmMergePushPeers(void) {
-    if (!server.active_replica || !server.multi_master || mmClusterProto() || server.multi_master_no_forward ||
-        server.mm_restart_repair != 0 || server.upstream_runtime == NULL)
+    if (!server.active_replica || !server.multi_master || server.multi_master_no_forward || server.upstream_runtime == NULL) return;
+    if (mmClusterProto()) {
+        if (mm_merge_session_load && mm_merge) mmClusterMergePush(mm_merge_sender, mm_merge->host, mm_merge->port);
         return;
+    }
+    if (server.mm_restart_repair != 0) return;
     const char *shost = mm_merge_session_load && mm_merge ? mm_merge->host : server.primary_host;
     int sport = mm_merge_session_load && mm_merge ? mm_merge->port : server.primary_port;
     listIter li;

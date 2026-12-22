@@ -1330,7 +1330,9 @@ Rules and limits:
    default of `valkey-cli --cluster reshard` and `--cluster fix`) is refused. A flush or a full sync with merge on a node
    during a migration fails the migration: start it again. The user of the migration on the target (`AUTH` of
    `CLUSTER MIGRATESLOTS`, or the default user) needs the `MVCCSTATE` command (category `@dangerous`).
-4. Each cluster must list all other clusters (a full mesh). A cluster does not relay the writes of another cluster.
+4. The clusters can be a full mesh (each cluster lists all other clusters) or a chain (A - B - C: A and C do not list
+   each other). In a chain the middle cluster relays the writes of each end to the other end, with no config. See
+   section 10.2. In a full mesh no write is relayed.
 5. Tombstones go by origin progress, as without cluster mode, or after `mvcc-tombstone-max-age`. A node keeps a
    tombstone while a frame of an origin can still arrive: the heartbeat clock of an origin stays below each of its
    frames that waits on any link or for a map (`mm_cluster_claim_clock`), and before the first contact merge in both
@@ -1432,6 +1434,47 @@ Rules and limits:
    removed key. Finish the switch on all nodes: a node that keeps a node of the new topology as an upstream gets its
    frames refused.
 
+### 10.2) A chain of clusters (relay)
+
+Clusters do not need a link to each other cluster. In a chain (for example three regions where only the neighbors have
+a network path) each cluster lists only its neighbors, and the middle cluster relays:
+
+```bash
+# Cluster A lists B, cluster B lists A and C, cluster C lists B.
+valkey-cli --cluster call 10.0.0.10:7000 CONFIG SET multi-master-peers "10.0.1.10:7000"
+valkey-cli --cluster call 10.0.1.10:7000 CONFIG SET multi-master-peers "10.0.0.10:7000 10.0.2.10:7000"
+valkey-cli --cluster call 10.0.2.10:7000 CONFIG SET multi-master-peers "10.0.1.10:7000"
+```
+
+How it works:
+
+- Each primary floods a relay record on its links: its cluster node ID and the node IDs of the slot maps of its peer
+  clusters. A primary of B that gets a write of A relays it to the owner of its slot in C only if the cluster of A does
+  not send to C itself. So a full mesh relays nothing, and a chain or a longer line relays at each middle cluster. A
+  record that does not come again for 120 seconds goes.
+- A relayed write keeps its origin, replay id and clock, so LWW and the copy checks are the same as for a direct write.
+  A write is never relayed back to the cluster of its origin or of its sender.
+- The middle primary sends relay claims (`REPLCONF mm-relay-clock`) with its heartbeat: the GC by progress of C waits
+  for the writes of A that wait in the queues of B. The `mm_origin_N` line of a relayed origin has `direct=0`,
+  `relays=` (the senders that list it) and `relay_synced=`.
+- Data that a merge brings to B (the first contact with A, a repair) is not in frames: B then asks the nodes of C to
+  merge from it (merge push, `mm_cluster_relay_pushes`).
+- A failover, a restart or a crash of a middle primary uses the repairs of section 10 (the new primary or the restarted
+  node merges with its peer nodes, and the merge push sends the data on).
+- `multi-master-no-forward yes` on a node stops its relay.
+
+INFO fields (section `multimaster`): `mm_cluster_relay_records`, `mm_cluster_relayed_frames`,
+`mm_cluster_relayed_messages` (Pub/Sub), `mm_cluster_relay_claims_sent`, `mm_cluster_relay_claims_received`,
+`mm_cluster_relay_pushes`, `mm_cluster_relayed_origins`, `mm_cluster_relayed_origins_synced`.
+
+Limits:
+
+- A write goes through each middle cluster, so the delay from A to C is the sum of the delays of the links.
+- When a full mesh becomes a chain (a cluster removes a peer cluster from `multi-master-peers`), the writes that waited
+  for the removed cluster are lost there; the convergence check shows `diverged` (`mm-divergence-repair`).
+- A ring of clusters that is not a full mesh sends some writes two times; the receiver drops the copy.
+- All nodes must run a version with the relay. An older node does not relay.
+
 ## 11) Topologies and combinations
 
 Three terms:
@@ -1470,6 +1513,10 @@ Multi-master between clusters (section 10), one cluster in each region
   Region 1: cluster [P1 P2 P3]  <--->  Region 2: cluster [Q1 Q2]
   P1 sends a write of key k to the primary Q that owns the slot of k.
   The replicas in each cluster are plain replicas of their primary.
+
+A chain of clusters (section 10.2): cluster B relays between A and C
+  cluster A  <--->  cluster B  <--->  cluster C
+  A write of A goes to the owner of its slot in B, which sends it on to the owner of the slot in C.
 ```
 
 | Combination | Config | Status | Use |
@@ -1481,7 +1528,7 @@ Multi-master between clusters (section 10), one cluster in each region
 | A standalone node and a cluster | the cluster as above; on the standalone node `active-replica yes`, `multi-master yes`, `multi-master-peers`, `cluster-databases` | Section 10.1 | Migration from a standalone node to a cluster, or a standalone region in a mesh with clusters |
 | Clusters with different layouts | The row above | Supported (rule 2 of section 10) | Clusters with a different number of primaries or slot layout |
 | A standalone multi-master node with a cluster | Not available | Not implemented (T-119) | |
-| A chain of clusters (A with B, B with C, no A with C) | Not available | Not implemented (T-120): each cluster must list all other clusters | |
+| A chain of clusters (A with B, B with C, no A with C) | Each cluster lists only its neighbors in `multi-master-peers` | Section 10.2 (the middle cluster relays) | Regions where only neighbors have a network path |
 | Cluster replicas that accept writes | Not available | Not implemented (T-121) | |
 | `active-replica yes`, `multi-master no` | Older active replica mode | Kept for compatibility, without the multi-master rules | Not for new setups |
 
@@ -1492,6 +1539,6 @@ Rules for each multi-master topology:
 2. Keep the clocks of all nodes in sync (NTP). LWW uses the wall clock (`mm-max-clock-skew`, note 4 of section 9).
 3. `SWAPDB` is refused (note 5 of section 9).
 4. The consumer groups of a stream stay on the node and its plain replicas (note 11 of section 9).
-5. In cluster mode, move slots only with atomic slot migration, and connect each cluster to all other clusters
-   (rules 3 and 4 of section 10).
+5. In cluster mode, move slots only with atomic slot migration (rule 3 of section 10). The clusters can be a full mesh
+   or a chain (rule 4 of section 10, section 10.2).
 

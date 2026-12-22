@@ -1941,6 +1941,9 @@ typedef struct valkeyUpstreamRuntime {
     long long own_data_told_ms;                  /* Time of the last REPLCONF mm-data-clock. */
     int mm_waiting_unsupported;                  /* 1 if this upstream replied with an error to REPLCONF mm-waiting. Reset on each new link. */
     unsigned long long mm_waiting_sent;          /* Cluster mode: the last value of REPLCONF mm-waiting on this link, ULLONG_MAX if none. */
+    int mm_relay_unsupported;                    /* Cluster mode: 1 if this upstream replied with an error to a relay command (mm-relay-*). Reset on each new link. */
+    unsigned long long mm_relay_records_sent;    /* Cluster mode: the relay record sequence number sent on this link, 0 on a new link. */
+    int mm_relay_claimed;                        /* Cluster mode: 1 if the last REPLCONF mm-relay-clock on this link had entries. */
     int mm_cover_unsupported;                    /* 1 if this upstream replied with an error to REPLCONF mm-cover. Reset on each new link. */
     int mm_wallclock_unsupported;                /* 1 if this upstream replied with an error to REPLCONF mm-wallclock. Reset on each new link. */
     int mm_publish_unsupported;                  /* 1 if this upstream replied with an error to MMPUBLISH. Reset on each new link. */

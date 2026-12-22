@@ -2529,6 +2529,26 @@ mm_start_clusters {{1 1} {2 0} {1 1}} {tags {"repl external:skip cluster"}} {
         assert_equal 0 [s 0 mm_divergence_detected]
         assert_equal 0 [s -2 mm_divergence_detected]
     }
+
+    test "MM cluster: a full mesh of clusters relays no frame and no message (relay records)" {
+        foreach i {0 2 3 4} { assert_equal 4 [s -$i mm_cluster_relay_records] }
+        set before {}
+        foreach i {0 2 3 4} { lappend before [expr {[s -$i mm_cluster_relayed_frames] + [s -$i mm_cluster_relayed_messages]}] }
+        for {set i 0} {$i < 50} {incr i} {
+            R 0 SET "{mesh}:a:$i" $i
+            R 4 SET "{mesh}:c:$i" $i
+        }
+        R 0 PUBLISH meshnews hello
+        wait_for_condition 100 50 {
+            [R 4 GET "{mesh}:a:49"] eq 49 && [R 0 GET "{mesh}:c:49"] eq 49
+        } else {
+            fail "the writes did not reach the other clusters"
+        }
+        set after {}
+        foreach i {0 2 3 4} { lappend after [expr {[s -$i mm_cluster_relayed_frames] + [s -$i mm_cluster_relayed_messages]}] }
+        assert_equal $before $after
+        foreach i {0 2 3 4} { assert_equal 0 [s -$i mm_cluster_relayed_origins] }
+    }
 }
 
 mm_start_two_clusters 1 1 1 0 {tags {"repl external:skip cluster"}} {
