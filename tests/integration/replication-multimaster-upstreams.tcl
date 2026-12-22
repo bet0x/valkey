@@ -375,3 +375,104 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 }
 }
 }
+
+# REPLICAOF REMOVE and ADD of the primary upstream of a node in a 3-node mesh, under writes, with configured origin IDs
+# (each node starts without the save of a shutdown, so it asks for fresh data-from clocks). The upstream runs the same
+# process: the new forward link continues with the progress and the hole rule. The node asks for no first contact
+# merge and no restart merge, no node does a full sync, and the data stays equal.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 multi-master-origin-id 4210000000000000000000000000000000000001}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 multi-master-origin-id 4210000000000000000000000000000000000002}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 multi-master-origin-id 4210000000000000000000000000000000000003}} {
+    set N1 [srv -2 client]
+    set N1_host [srv -2 host]
+    set N1_port [srv -2 port]
+    set N2 [srv -1 client]
+    set N2_host [srv -1 host]
+    set N2_port [srv -1 port]
+    set N3 [srv 0 client]
+    set N3_host [srv 0 host]
+    set N3_port [srv 0 port]
+
+    proc mm_readd_full_syncs {} {
+        expr {[s -2 sync_full] + [s -1 sync_full] + [s 0 sync_full]}
+    }
+
+    test {MM upstreams: a REMOVE and ADD of an upstream of the same process continues the link without a merge or a full sync} {
+        $N1 replicaof add $N2_host $N2_port
+        $N1 replicaof add $N3_host $N3_port
+        $N2 replicaof add $N1_host $N1_port
+        $N2 replicaof add $N3_host $N3_port
+        $N3 replicaof add $N1_host $N1_port
+        $N3 replicaof add $N2_host $N2_port
+        wait_for_condition 300 100 {
+            [s -2 master_link_status] eq {up} && [s -1 master_link_status] eq {up} && [s 0 master_link_status] eq {up} &&
+            [s -2 active_upstream_runtime_links] == 2 && [s -1 active_upstream_runtime_links] == 2 &&
+            [s 0 active_upstream_runtime_links] == 2 && [s 0 master_port] == $N1_port
+        } else {
+            fail "the mesh links are not up"
+        }
+        for {set i 0} {$i < 200} {incr i} {
+            $N1 set mm:readd:1:$i a$i
+            $N2 set mm:readd:2:$i b$i
+            $N3 set mm:readd:3:$i c$i
+            $N3 incr mm:readd:c
+        }
+        wait_for_condition 300 100 {
+            [$N1 debug digest] eq [$N2 debug digest] && [$N1 debug digest] eq [$N3 debug digest] &&
+            [getInfoProperty [$N1 info multimaster] mm_restart_repair] == 0 &&
+            [getInfoProperty [$N2 info multimaster] mm_restart_repair] == 0 &&
+            [getInfoProperty [$N3 info multimaster] mm_restart_repair] == 0 &&
+            [getInfoProperty [$N1 info multimaster] mm_repair_queue] == 0 &&
+            [getInfoProperty [$N2 info multimaster] mm_repair_queue] == 0 &&
+            [getInfoProperty [$N3 info multimaster] mm_repair_queue] == 0
+        } else {
+            fail "the mesh did not converge"
+        }
+        # The start merges of the mesh end before the relink.
+        after 6000
+        wait_for_condition 100 100 {
+            [$N1 debug digest] eq [$N2 debug digest] && [$N1 debug digest] eq [$N3 debug digest]
+        } else {
+            fail "the mesh did not converge before the relink"
+        }
+        set syncs [mm_readd_full_syncs]
+        set fc [getInfoProperty [$N3 info multimaster] mm_first_contact_requests]
+        set rm [getInfoProperty [$N3 info multimaster] mm_restart_merge_requests]
+        set n3_lines [count_log_lines 0]
+        set n1_lines [count_log_lines -2]
+
+        set loads [list [start_write_load $N1_host $N1_port 5] [start_write_load $N2_host $N2_port 5] [start_write_load $N3_host $N3_port 5]]
+        after 1000
+        $N3 replicaof remove $N1_host $N1_port
+        for {set i 0} {$i < 100} {incr i} {
+            $N3 incr mm:readd:c
+            $N3 set mm:readd:w:$i w$i
+        }
+        $N3 replicaof add $N1_host $N1_port
+        for {set i 100} {$i < 200} {incr i} {
+            $N3 incr mm:readd:c
+            $N3 set mm:readd:w:$i w$i
+        }
+        wait_load_handlers_disconnected -2
+        wait_load_handlers_disconnected -1
+        wait_load_handlers_disconnected 0
+        foreach h $loads {stop_write_load $h}
+        # The first contact request waits up to MM_FIRST_CONTACT_ONE_WAY_WAIT seconds for the type of link.
+        after 7000
+        wait_for_condition 300 100 {
+            [s 0 active_upstream_runtime_links] == 2 && [s 0 master_link_status] eq {up} &&
+            [$N1 debug digest] eq [$N2 debug digest] && [$N1 debug digest] eq [$N3 debug digest] &&
+            [$N1 get mm:readd:c] == 400
+        } else {
+            fail "the data is not equal after the relink: counter [$N1 get mm:readd:c] [$N2 get mm:readd:c] [$N3 get mm:readd:c]"
+        }
+        verify_no_log_message 0 "*runs a new process that can lack writes of this node*" $n3_lines
+        verify_no_log_message 0 "*Asked upstream*to merge from this node*" $n3_lines
+        verify_no_log_message -2 "*lost frames for this node*" $n1_lines
+        assert_equal $fc [getInfoProperty [$N3 info multimaster] mm_first_contact_requests]
+        assert_equal $rm [getInfoProperty [$N3 info multimaster] mm_restart_merge_requests]
+        assert_equal $syncs [mm_readd_full_syncs]
+    }
+}
+}
+}

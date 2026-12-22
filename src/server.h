@@ -1436,6 +1436,7 @@ typedef struct ClientReplicationData {
     int mm_writer;                           /* REPLCONF mm-writer: 1 for a writer replica of this cluster, 2 for a writer replica of this node. */
     unsigned long long mm_boot;              /* REPLCONF mm-boot: the first replay id of the process of the origin of this link. */
     unsigned long long mm_from;              /* REPLCONF mm-from: the first replay id of the origin of this link from which the link carries all its frames. */
+    int mm_boot_known;                       /* 1 if this node had the progress of the process of REPLCONF mm-boot before this link (an earlier link of it). */
     uint64_t mm_data_from;                   /* REPLCONF mm-data-from: each frame of the origin of this link with a higher clock is on this link or applied. */
     int mm_data_from_set;                    /* 1 after REPLCONF mm-data-from on this link. */
     int mm_data_from_fresh;                  /* 1 if the data-from clock of this link counts the frames that this process applied (mm-data-fresh). */
@@ -1981,6 +1982,11 @@ typedef struct valkeyUpstreamRuntime {
     time_t repair_requested_at;                  /* Time of the first sync request for lost frames. */
     int first_contact;                           /* 1 while the repair request is for the writes of this node from before the link (a new upstream). */
     int restart_merge;                           /* 1 while the repair request is only for the own frames that a new process of this upstream lost (+MMDATAFRESH). */
+    sds readd_origin;                            /* Origin ID of the upstream at this address that REPLICAOF REMOVE removed before in this process, or NULL (mmUpstreamRemovedNote()). */
+    int readd_merged;                            /* 1 if a merge with changes came into this node after that removal: the upstream can lack its writes. */
+    int readd;                                   /* 1 while the first contact of a re-added upstream waits for its origin ID and link type (mmUpstreamReaddCheck()). */
+    int mm_from_state;                           /* Reply +MMFROM <known> <hole> to REPLCONF mm-from on this link: 0 none yet, 1 the upstream did not have the progress of this process, 2 it had it. */
+    int mm_from_hole;                            /* 1 if the +MMFROM reply of this link told a hole of the link (frames that the link does not carry and the upstream did not process). */
     int repair_session;                          /* 1 while the repair request asks for a merge session (REPLCONF mm-first-contact): the upstream does not have this node as upstream. */
     int repair_unsent;                           /* 1 while a repair request waits until the link type is known (one-way or two-way). */
     int merge_push;                              /* 1 while the repair request is a merge push: a merge of this node brought writes that this upstream can lack. */
@@ -2803,6 +2809,7 @@ struct valkeyServer {
     unsigned long long mm_divergence_detected;                   /* Confirmed divergences with a peer. */
     unsigned long long mm_divergence_repairs;                    /* Repair syncs that this node asked for after a divergence. */
     unsigned long long mm_first_contact_requests;                /* Merge requests to new upstreams for the writes from before the link. */
+    unsigned long long mm_readd_continued;                       /* Re-added upstreams of the same process that continued their link without a merge. */
     unsigned long long mm_first_contact_merges;                  /* Merge sessions from peers that have this node as upstream on a one-way link (REPLCONF mm-first-contact: older writes or lost frames). */
     unsigned long long mm_restart_merge_requests;                /* Merge requests to one-way upstreams whose new process lost own frames that it acknowledged (+MMDATAFRESH). */
     unsigned long long mm_merge_push_requests;                   /* Merge pushes: requests to upstreams to merge from this node after a merge with changes. */

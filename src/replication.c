@@ -283,6 +283,13 @@ static int upstreamRuntimeIsCurrentPrimary(const valkeyUpstreamRuntime *runtime)
 static int addConfiguredUpstreamEndpoint(const char *host, int port);
 static void mmUpstreamFirstContact(const char *host, int port);
 static void mmUpstreamFirstContactAsk(valkeyUpstreamRuntime *runtime);
+static void mmUpstreamRemovedNote(valkeyUpstreamRuntime *runtime);
+static void mmUpstreamReaddTake(valkeyUpstreamRuntime *runtime);
+static void mmUpstreamReaddCheck(valkeyUpstreamRuntime *runtime);
+static void upstreamRuntimeFromReply(valkeyUpstreamRuntime *runtime, char known, char hole);
+static void mmMergePushAsk(valkeyUpstreamRuntime *runtime);
+static int mmMergePushIsReplica(valkeyUpstreamRuntime *runtime);
+static int mmMergePushRelays(valkeyUpstreamRuntime *runtime);
 static int upstreamRuntimeRepairBySession(valkeyUpstreamRuntime *runtime);
 static void upstreamRuntimeRequestPeerFullResync(valkeyUpstreamRuntime *runtime);
 static int mmMergeServedConfirm(const char *token, long long since_ms);
@@ -1162,6 +1169,7 @@ static void upstreamRuntimeUpdateReplicatesFromUs(void) {
         } else if (runtime->links_to_us && upstreamRuntimeLinkIsUp(runtime) && server.unixtime - runtime->links_to_us_seen > 60) {
             runtime->links_to_us = 0;
         }
+        mmUpstreamReaddCheck(runtime);
         mmUpstreamFirstContactAsk(runtime);
         if (runtime->repair_unsent) upstreamRuntimeRequestPeerFullResync(runtime);
         if (seen && runtime->repair_pending && server.unixtime > runtime->repair_requested_at) {
@@ -1717,6 +1725,7 @@ static void upstreamRuntimeRelayHoldEnd(valkeyUpstreamRuntime *runtime);
 
 static void freeUpstreamRuntimeEntry(valkeyUpstreamRuntime *runtime) {
     if (runtime == NULL) return;
+    mmUpstreamRemovedNote(runtime);
     mmClusterForgetRuntime(runtime);
     disconnectUpstreamForwardingLink(runtime, 1);
     if (runtime->peer_origin_id && !mmOriginProgressKeepUnlinked(runtime->peer_origin_id)) {
@@ -1737,6 +1746,7 @@ static void freeUpstreamRuntimeEntry(valkeyUpstreamRuntime *runtime) {
     sdsfree(runtime->mm_relay_sync);
     sdsfree(runtime->mm_relay_sent);
     sdsfree(runtime->merged_token);
+    sdsfree(runtime->readd_origin);
     sdsfree(runtime->host);
     zfree(runtime);
 }
@@ -1851,10 +1861,14 @@ static valkeyUpstreamRuntime *ensureUpstreamRuntimeEntry(const char *host, int p
     runtime->restart_merge = 0;
     runtime->repair_requested_at = 0;
     runtime->merge_push = 0;
+    runtime->readd_origin = NULL;
+    runtime->readd_merged = 0;
+    runtime->readd = 0;
     runtime->replay_pending_frames = listCreate();
     if (runtime->replay_pending_frames) {
         runtime->replay_pending_frames->free = freeRReplayPendingFrame;
     }
+    mmUpstreamReaddTake(runtime);
     listAddNodeTail(server.upstream_runtime, runtime);
     return runtime;
 }
@@ -2155,8 +2169,172 @@ static void mmUpstreamFirstContact(const char *host, int port) {
     listNode *ln = findUpstreamRuntimeNode(host, port);
     if (ln == NULL) return;
     valkeyUpstreamRuntime *runtime = listNodeValue(ln);
+    if (runtime->readd_origin) {
+        runtime->readd = 1;
+        mmUpstreamReaddCheck(runtime);
+        return;
+    }
     runtime->first_contact = 1;
     mmUpstreamFirstContactAsk(runtime);
+}
+
+/* An upstream that this node removed in this process (REPLICAOF REMOVE, MULTIMASTER REMOVE, REPLICAOF NO ONE): its
+ * address, its origin ID, the process of it that asked for a fresh data-from clock (+MMDATAFRESH boot), and whether a
+ * merge with changes came into this node after the removal (merged). */
+typedef struct mmRemovedUpstream {
+    sds host;
+    int port;
+    sds origin;
+    unsigned long long fresh_boot;
+    int merged;
+} mmRemovedUpstream;
+
+#define MM_REMOVED_UPSTREAMS_MAX 64
+static list *mm_removed_upstreams = NULL;
+
+static void mmRemovedUpstreamFree(void *ptr) {
+    mmRemovedUpstream *r = ptr;
+    sdsfree(r->host);
+    sdsfree(r->origin);
+    zfree(r);
+}
+
+/* The note of the removed upstream at host:port, or NULL. */
+static listNode *mmRemovedUpstreamFind(const char *host, int port) {
+    if (mm_removed_upstreams == NULL) return NULL;
+    listIter li;
+    listNode *ln;
+    listRewind(mm_removed_upstreams, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        mmRemovedUpstream *r = listNodeValue(ln);
+        if (r->port == port && !strcasecmp(r->host, host)) return ln;
+    }
+    return NULL;
+}
+
+/* The entry of an upstream goes (freeUpstreamRuntimeEntry()). Note its origin ID and the process of it that asked for a
+ * fresh data-from clock, so that an ADD of the same address later (mmUpstreamReaddTake()) is not taken as a new upstream
+ * or as a new process of it: that upstream has the writes of this node up to the removal, and the frames that the removal
+ * lost are a hole of the new link (spec 007 D14). No note (an ADD later is a new upstream, as before) if the origin ID is
+ * not known, or a request to merge from this node is not done (a first contact, lost frames, a restart merge, a merge
+ * push): the upstream can lack writes of this node that only a merge brings. Not in cluster mode, not for a writer link. */
+static void mmUpstreamRemovedNote(valkeyUpstreamRuntime *runtime) {
+    if (runtime->host == NULL || runtime->mm_writer) return;
+    listNode *ln = mmRemovedUpstreamFind(runtime->host, runtime->port);
+    if (ln) listDelNode(mm_removed_upstreams, ln);
+    if (!server.active_replica || !server.multi_master || mmClusterProto() || server.mm_restart_repair != 0) return;
+    sds origin = runtime->readd ? runtime->readd_origin : runtime->peer_origin_id;
+    if (origin == NULL || runtime->first_contact || runtime->repair_pending || runtime->repair_unsent ||
+        runtime->replay_fullsync_required || runtime->merge_push || runtime->restart_merge)
+        return;
+    if (mm_removed_upstreams == NULL) {
+        mm_removed_upstreams = listCreate();
+        listSetFreeMethod(mm_removed_upstreams, mmRemovedUpstreamFree);
+    }
+    if (listLength(mm_removed_upstreams) >= MM_REMOVED_UPSTREAMS_MAX) listDelNode(mm_removed_upstreams, listFirst(mm_removed_upstreams));
+    mmRemovedUpstream *r = zcalloc(sizeof(*r));
+    r->host = sdsdup(runtime->host);
+    r->port = runtime->port;
+    r->origin = sdsdup(origin);
+    r->fresh_boot = runtime->mm_data_fresh_boot;
+    r->merged = runtime->readd && runtime->readd_merged;
+    listAddNodeTail(mm_removed_upstreams, r);
+}
+
+/* A new entry of an upstream: take the note of an upstream that this node removed at the same address
+ * (mmUpstreamRemovedNote()). The process of the upstream that asked for a fresh data-from clock stays known, so the same
+ * process does not look new (upstreamRuntimeDataFresh()), and mmUpstreamFirstContact() checks the origin ID first. */
+static void mmUpstreamReaddTake(valkeyUpstreamRuntime *runtime) {
+    listNode *ln = mmRemovedUpstreamFind(runtime->host, runtime->port);
+    if (ln == NULL) return;
+    mmRemovedUpstream *r = listNodeValue(ln);
+    if (server.active_replica && server.multi_master && !mmClusterProto()) {
+        runtime->readd_origin = sdsdup(r->origin);
+        runtime->readd_merged = r->merged;
+        runtime->mm_data_fresh_boot = r->fresh_boot;
+    }
+    listDelNode(mm_removed_upstreams, ln);
+}
+
+/* A merge with changes came into this node: an upstream that it removed and adds again can lack the merged writes. Not
+ * the node that sent the merged RDB (address shost:sport, origin sender, "" if not known): it has them. */
+static void mmUpstreamRemovedMerged(const char *shost, int sport, const char *sender) {
+    if (mm_removed_upstreams) {
+        listIter li;
+        listNode *ln;
+        listRewind(mm_removed_upstreams, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            mmRemovedUpstream *r = listNodeValue(ln);
+            if ((shost && r->port == sport && !strcasecmp(r->host, shost)) || (sender[0] && !strcasecmp(r->origin, sender))) continue;
+            r->merged = 1;
+        }
+    }
+    if (server.upstream_runtime == NULL) return;
+    listIter li;
+    listNode *ln;
+    listRewind(server.upstream_runtime, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        valkeyUpstreamRuntime *runtime = listNodeValue(ln);
+        if (!runtime->readd || (shost && runtime->port == sport && !strcasecmp(runtime->host, shost)) ||
+            (sender[0] && !strcasecmp(runtime->readd_origin, sender)))
+            continue;
+        runtime->readd_merged = 1;
+    }
+}
+
+/* Multi-master is not active: the notes of removed upstreams go. */
+static void mmUpstreamRemovedClear(void) {
+    if (mm_removed_upstreams) listEmpty(mm_removed_upstreams);
+}
+
+/* REPLICAOF ADD of an upstream that this node removed before (readd): the first contact merge waits until the origin ID
+ * of the upstream and its reply +MMFROM <known> <hole> to REPLCONF mm-from of the new link are known.
+ * - The same origin ID, and the upstream had the progress of this process of this node before the link (known): it
+ *   has the writes of this node up to the removal (no request to merge from this node was open then), so the link
+ *   continues: REPLCONF mm-boot of the same process keeps the progress. No merge if the link has no hole, or if the
+ *   upstream has this node as upstream (links_to_us): then the stream, a relay or a sync of the upstream from this node
+ *   fills the hole (spec 007 D14). If a merge with changes (not from this upstream) came into this node after the
+ *   removal, a merge push sends the merged writes (mmMergePushAsk()), as mmMergePushPeers() does for a link that stayed.
+ * - Else (another origin ID, an upstream that did not have the progress, a hole on a one-way link, or no origin ID or
+ *   no reply after MM_FIRST_CONTACT_ONE_WAY_WAIT seconds of an up link): a first contact merge, as for a new upstream. */
+static void mmUpstreamReaddCheck(valkeyUpstreamRuntime *runtime) {
+    if (!runtime->readd) return;
+    int up = upstreamRuntimeLinkIsUp(runtime);
+    int waited = up && server.unixtime - runtime->link_client->ctime >= MM_FIRST_CONTACT_ONE_WAY_WAIT;
+    int same = runtime->peer_origin_id && !strcasecmp(runtime->peer_origin_id, runtime->readd_origin);
+    int known = same && runtime->mm_from_state == 2;
+    if (known && (!runtime->mm_from_hole || runtime->links_to_us)) {
+        runtime->readd = 0;
+        server.mm_readd_continued++;
+        serverLog(LL_NOTICE, "Upstream %s:%d is the upstream that this node removed before (origin %s), and it has the progress of this node: its link continues it, without a merge%s.",
+                  runtime->host, runtime->port, runtime->peer_origin_id,
+                  runtime->mm_from_hole ? " (the upstream repairs the hole of the link)" : "");
+        if (runtime->readd_merged && !mmMergePushIsReplica(runtime) && mmMergePushRelays(runtime)) mmMergePushAsk(runtime);
+        runtime->readd_merged = 0;
+        return;
+    }
+    if (runtime->peer_origin_id && !same) {
+        serverLog(LL_NOTICE, "Upstream %s:%d has the origin ID %s, not %s as before its removal: it is a new upstream.",
+                  runtime->host, runtime->port, runtime->peer_origin_id, runtime->readd_origin);
+    } else if (same && runtime->mm_from_state == 1) {
+        serverLog(LL_NOTICE, "Upstream %s:%d does not have the progress of this node any more: it gets the writes of this node with a merge.",
+                  runtime->host, runtime->port);
+    } else if (!waited) {
+        return;
+    }
+    runtime->readd = 0;
+    runtime->readd_merged = 0;
+    runtime->first_contact = 1;
+    mmUpstreamFirstContactAsk(runtime);
+}
+
+/* +MMFROM <known> <hole> on the link of runtime: the reply of the upstream to REPLCONF mm-from. known: the upstream had
+ * the progress of this process of this node before this link. hole: the link has frames below its mm-from that the
+ * upstream did not process (spec 007 D14). A re-added upstream uses it (mmUpstreamReaddCheck()). */
+static void upstreamRuntimeFromReply(valkeyUpstreamRuntime *runtime, char known, char hole) {
+    runtime->mm_from_state = known == '1' ? 2 : 1;
+    runtime->mm_from_hole = hole == '1';
+    mmUpstreamReaddCheck(runtime);
 }
 
 /* Ask a new upstream to merge from this node. The request is sent again on each new link until it is done. The type of
@@ -2310,6 +2488,8 @@ static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
                     mmDataRelayBoot(runtime, runtime->replybuf + 13, line_len - 13);
                 } else if (line_len > 13 && !strncmp(runtime->replybuf, "+MMDATAFRESH ", 13)) {
                     upstreamRuntimeDataFresh(runtime, runtime->replybuf + 13, line_len - 13);
+                } else if (line_len == 11 && !strncmp(runtime->replybuf, "+MMFROM ", 8)) {
+                    upstreamRuntimeFromReply(runtime, runtime->replybuf[8], runtime->replybuf[10]);
                 } else if (line_len == 10 && !strncmp(runtime->replybuf, "+MMRESTART", 10)) {
                     mmPrimaryRestartNotice(runtime);
                 } else if (line_len > 9 && !strncmp(runtime->replybuf, "+MMLINKS ", 9)) {
@@ -2547,6 +2727,8 @@ static void connectConfiguredUpstreamForwardLink(connection *conn) {
     runtime->mm_boot_unsupported = 0;
     runtime->mm_from_unsupported = 0;
     runtime->own_from_sent = 0;
+    runtime->mm_from_state = 0;
+    runtime->mm_from_hole = 0;
     runtime->mm_data_from_unsupported = 0;
     runtime->own_data_from_announce = 1;
     runtime->mm_data_tags_unsupported = 0;
@@ -4541,13 +4723,16 @@ static int mmDataTagsReceive(client *c, sds value) {
 
 /* The origin of a forward link sent the first replay id of its process. If it is not higher than the progress, the
  * replay ids of the origin went back (a restart without the RDB, with a clock that went back): set the progress to the
- * replay id before it and remove the dedupe keys of the origin from it, so that the new frames are not copies. */
+ * replay id before it and remove the dedupe keys of the origin from it, so that the new frames are not copies. Note if
+ * this node had the progress of that process before the link (mm_boot_known, told in the reply +MMFROM). */
 static int mmOriginProgressBoot(client *c, const char *value) {
     char *end;
     errno = 0;
     unsigned long long boot = strtoull(value, &end, 10);
     if (value[0] == '\0' || value[0] == '-' || *end != '\0' || errno != 0 || boot == 0) return C_ERR;
     sds origin = c->repl_data->replica_uuid;
+    mmOriginProgress *known = mmOriginProgressLookup(origin, 0);
+    c->repl_data->mm_boot_known = known != NULL && known->boot == boot;
     mmOriginProgress *p = mmOriginProgressLookup(origin, 1);
     if (p->boot != boot) {
         if (boot <= p->replay_id) {
@@ -4609,14 +4794,17 @@ static void mmOriginProgressCheckFrom(client *c, mmOriginProgress *p) {
               origin, from, p->hole_lo, p->hole_hi);
 }
 
-/* REPLCONF mm-from <replay-id> on the forward link c of an origin (upstreamRuntimeAnnounceFrom() of the origin). */
-static int mmOriginProgressFrom(client *c, const char *value) {
+/* REPLCONF mm-from <replay-id> on the forward link c of an origin (upstreamRuntimeAnnounceFrom() of the origin). Set
+ * *hole to 1 if the link has a hole now (mmOriginProgressCheckFrom()). */
+static int mmOriginProgressFrom(client *c, const char *value, int *hole) {
     char *end;
     errno = 0;
     unsigned long long from = strtoull(value, &end, 10);
     if (value[0] == '\0' || value[0] == '-' || *end != '\0' || errno != 0 || from == 0) return C_ERR;
     c->repl_data->mm_from = from;
-    mmOriginProgressCheckFrom(c, mmOriginProgressOfLink(c));
+    mmOriginProgress *p = mmOriginProgressOfLink(c);
+    mmOriginProgressCheckFrom(c, p);
+    *hole = p->hole;
     return C_OK;
 }
 
@@ -8708,6 +8896,7 @@ static void mmOriginHoleCron(void) {
 static void mmRepairCron(void) {
     if (!server.active_replica || !server.multi_master) {
         mmLinkStateReset();
+        mmUpstreamRemovedClear();
         if (mm_repair_queue) listEmpty(mm_repair_queue);
         server.mm_restart_repair = 0;
         mmMergeSessionFail("multi-master is not active on this node now");
@@ -8856,10 +9045,11 @@ void replicationMMHealth(mmHealth *h) {
 }
 
 sds replicationMMOriginProgressInfo(sds info) {
-    info = sdscatprintf(info, "mm_origin_members:%llx\r\nmm_origin_closed:%d\r\nmm_mesh_closed:%d\r\nmm_repair_queue:%lu\r\nmm_restart_repair:%d\r\nmm_first_contact_requests:%llu\r\nmm_first_contact_merges:%llu\r\nmm_restart_merge_requests:%llu\r\nmm_merge_push_requests:%llu\r\nmm_link_holes:%llu\r\nmm_link_holes_filled:%llu\r\nmm_link_hole_merges:%llu\r\n",
+    info = sdscatprintf(info, "mm_origin_members:%llx\r\nmm_origin_closed:%d\r\nmm_mesh_closed:%d\r\nmm_repair_queue:%lu\r\nmm_restart_repair:%d\r\nmm_first_contact_requests:%llu\r\nmm_first_contact_merges:%llu\r\nmm_restart_merge_requests:%llu\r\nmm_merge_push_requests:%llu\r\nmm_readd_continued:%llu\r\nmm_link_holes:%llu\r\nmm_link_holes_filled:%llu\r\nmm_link_hole_merges:%llu\r\n",
                         (unsigned long long)mmOriginProgressMembers(), mmOriginProgressLocalClosed(), mmOriginProgressMeshIsClosed(),
                         mm_repair_queue ? listLength(mm_repair_queue) : 0, server.mm_restart_repair, server.mm_first_contact_requests,
-                        server.mm_first_contact_merges, server.mm_restart_merge_requests, server.mm_merge_push_requests, mm_from_holes,
+                        server.mm_first_contact_merges, server.mm_restart_merge_requests, server.mm_merge_push_requests,
+                        server.mm_readd_continued, mm_from_holes,
                         mm_from_holes_filled, mm_from_hole_merges);
     int diverged = replicationMMDivergedOrigins();
     if (replicationMMDigestComparable()) info = sdscatprintf(info, "mm_digest:%016llx\r\n", (unsigned long long)mmNodeDigest());
@@ -28660,11 +28850,12 @@ void replconfCommand(client *c) {
                 addReplyError(c, "REPLCONF mm-from is valid only on a multi-master peer link after REPLCONF mm-boot");
                 return;
             }
-            if (mmOriginProgressFrom(c, objectGetVal(c->argv[j + 1])) != C_OK) {
+            int hole = 0;
+            if (mmOriginProgressFrom(c, objectGetVal(c->argv[j + 1]), &hole) != C_OK) {
                 addReplyError(c, "Invalid REPLCONF mm-from value");
                 return;
             }
-            addReply(c, shared.ok);
+            addReplyStatusFormat(c, "MMFROM %d %d", c->repl_data->mm_boot_known, hole);
             return;
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "mm-data-clock")) {
             if (!server.active_replica || !server.multi_master || mmClusterProto() || !clientIsRReplayPeerLink(c) ||
@@ -32868,6 +33059,8 @@ static void replicationMMAfterMerge(void) {
         serverLog(LL_NOTICE, "MM merge: no change to the local data. The replicas of this node continue.");
         return;
     }
+    mmUpstreamRemovedMerged(mm_merge_session_load && mm_merge ? mm_merge->host : server.primary_host,
+                            mm_merge_session_load && mm_merge ? mm_merge->port : server.primary_port, mm_merge_sender);
     mmMergePushPeers();
     changeReplicationId();
     clearReplicationId2();
