@@ -2810,7 +2810,15 @@ static void noteReplicaWriteTry(client *c, size_t len) {
     c->repl_data->mm_write_end = b->repl_offset + (long long)c->repl_data->ref_block_pos + (long long)len;
 }
 
+/* After a write to the replica c: move its cursor past the sent stream bytes. A multi-master plan of a replica with
+ * stream compression is in the compressed batch (compressReplicaPlan()): its markers are counted here, in the main
+ * thread, and the cursor moves past its stream bytes when the batch is sent. */
 static void postWriteToReplica(client *c) {
+    if (c->repl_data->mm_skip_plan && c->repl_data->mm_skip_plan->iovcnt && c->repl_data->repl_compression) {
+        if (!(c->write_flags & WRITE_FLAGS_COMPRESSION_ERROR))
+            replicationMMSkipPlanWritten(c, (ssize_t)c->repl_data->mm_skip_plan->total);
+        c->repl_data->mm_skip_plan->iovcnt = 0;
+    }
     if (c->repl_data->mm_skip_plan && c->repl_data->mm_skip_plan->iovcnt) {
         if (c->nwritten > 0) server.stat_net_repl_output_bytes += c->nwritten;
         long long adv = replicationMMSkipPlanWritten(c, c->nwritten);
@@ -2839,7 +2847,9 @@ static void postWriteToReplica(client *c) {
         if (compression->out_buf_pos == sdslen(compression->out_buf)) {
             size_t batch_uncompressed_bytes = compression->batch_uncompressed_bytes;
 
-            advanceReplicaReplBufferCursor(c, batch_uncompressed_bytes);
+            advanceReplicaReplBufferCursor(c, compression->batch_stream_bytes ? compression->batch_stream_bytes
+                                                                              : batch_uncompressed_bytes);
+            compression->batch_stream_bytes = 0;
 
             compression->uncompressed_bytes += batch_uncompressed_bytes;
             compression->compressed_bytes += sdslen(compression->out_buf);
@@ -2912,6 +2922,28 @@ static int compressReplicaDataToOutputBuffer(replicaCompressionState *compressio
     return C_OK;
 }
 
+/* Put the plan of the replica c (replicationMMSkipPlan()) into a new compressed batch: the stream bytes, and the
+ * markers in place of the frames that it does not get. batch_uncompressed_bytes gets the bytes that went into the
+ * compressor, batch_stream_bytes the stream bytes that the cursor goes past when the batch is sent. The main thread
+ * counts the plan in postWriteToReplica(). Return C_ERR on a compression error. */
+static int compressReplicaPlan(client *c) {
+    replicaCompressionState *compression = c->repl_data->repl_compression;
+    mmSkipPlan *p = c->repl_data->mm_skip_plan;
+    size_t advance = 0;
+    c->repl_data->mm_write_end = p->end;
+    for (int k = 0; k < p->iovcnt; k++) {
+        if (compressReplicaDataToOutputBuffer(compression, p->iov[k].iov_base, p->iov[k].iov_len,
+                                              COMPRESS_FLUSH_CONTINUE) == C_ERR) {
+            c->write_flags |= WRITE_FLAGS_COMPRESSION_ERROR | WRITE_FLAGS_WRITE_ERROR;
+            return C_ERR;
+        }
+        advance += (size_t)p->adv[k];
+    }
+    compression->batch_uncompressed_bytes = p->total;
+    compression->batch_stream_bytes = advance;
+    return C_OK;
+}
+
 /* Compressed write path for replicas on either the IO thread or the main thread. */
 static void writeToReplicaCompressed(client *c) {
     replicaCompressionState *compression = c->repl_data->repl_compression;
@@ -2938,6 +2970,14 @@ static void writeToReplicaCompressed(client *c) {
     serverAssert(sdslen(compression->out_buf) == 0 && compression->out_buf_pos == 0 &&
                  compression->batch_uncompressed_bytes == 0);
 
+    size_t batch_uncompressed_bytes = 0;
+    mmSkipPlan *plan = c->repl_data->mm_skip_plan;
+    if (plan && plan->iovcnt) {
+        if (compressReplicaPlan(c) == C_ERR) return;
+        batch_uncompressed_bytes = compression->batch_uncompressed_bytes;
+        goto flush;
+    }
+
     listNode *last_node;
     size_t last_pos;
     if (!getReplicaWriteRange(c, &last_node, &last_pos)) return;
@@ -2946,7 +2986,6 @@ static void writeToReplicaCompressed(client *c) {
     /* Compress new replication-backlog bytes, capped at
      * REPL_COMPRESSION_BATCH_SIZE raw bytes per cycle to bound per-batch
      * latency and keep out_buf size predictable. */
-    size_t batch_uncompressed_bytes = 0;
     for (listNode *cur = first_node; cur != NULL; cur = listNextNode(cur)) {
         replBufBlock *block = listNodeValue(cur);
         size_t start = (cur == first_node) ? c->repl_data->ref_block_pos : 0;
@@ -2975,10 +3014,12 @@ static void writeToReplicaCompressed(client *c) {
     if (batch_uncompressed_bytes == 0) return;
     noteReplicaWriteTry(c, batch_uncompressed_bytes);
 
+    compressFlushMode flush_mode;
+flush:
     /* Drain codec-buffered bytes so the whole batch lands in out_buf. Codecs
      * that need bounded frames for integrity retain history across small write
      * batches and close after reaching the configured raw-byte threshold. */
-    compressFlushMode flush_mode = COMPRESS_FLUSH_SYNC;
+    flush_mode = COMPRESS_FLUSH_SYNC;
     if (compression->frame_max_bytes &&
         compression->frame_uncompressed_bytes + batch_uncompressed_bytes >= compression->frame_max_bytes) {
         flush_mode = COMPRESS_FLUSH_END;
@@ -3053,7 +3094,7 @@ static void writeToReplica(client *c) {
         if (!getReplicaWriteRange(c, &skip_node, &skip_pos)) skip_node = NULL;
         replicationMMSkipPlan(c, skip_node, skip_pos);
     }
-    if (c->repl_data->mm_skip_plan && c->repl_data->mm_skip_plan->iovcnt) {
+    if (c->repl_data->mm_skip_plan && c->repl_data->mm_skip_plan->iovcnt && c->repl_data->repl_compression == NULL) {
         writeToReplicaPlan(c);
         return;
     }

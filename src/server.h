@@ -1377,6 +1377,7 @@ typedef struct replicaCompressionState {
     sds out_buf;                     /* Compressed bytes waiting for the socket. */
     size_t out_buf_pos;              /* Next byte to send from out_buf. */
     size_t batch_uncompressed_bytes; /* Backlog bytes represented by out_buf. */
+    size_t batch_stream_bytes;       /* Multi-master: the stream bytes of out_buf with mm-skip markers, or 0. */
     size_t frame_uncompressed_bytes; /* Raw bytes accumulated in the current codec frame. */
     size_t frame_max_bytes;          /* Close a frame at this raw-byte threshold, or 0 to keep it open. */
     long long compressed_bytes;      /* Completed batches, for INFO replication. */

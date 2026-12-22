@@ -1014,9 +1014,10 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
     frames of the replica from that id on, and sends `REPLCONF mm-skip <n>` in its place (n: the bytes that it left out).
     The replica moves its offset of the stream by n, so its offset stays the offset of the primary (PSYNC, `REPLCONF ACK`,
     WAIT and the flow control do not change), and the marker does not go into its own stream. Own frames from before a
-    restart of the replica go in full: the replica applies them, as before. A run not longer than its marker, a replica
-    with stream compression and a primary of an older version (it does not know `mm-echo-skip`: the node logs a note at
-    the sync) keep the full stream. `INFO multimaster` on the primary: `mm_echo_skip_frames`, `mm_echo_skip_bytes`,
+    restart of the replica go in full: the replica applies them, as before. A run not longer than its marker and a
+    primary of an older version (it does not know `mm-echo-skip`: the node logs a note at the sync) keep the full stream.
+    With stream compression (`repl-compression`) the markers go in the compressed stream: the primary compresses the
+    stream bytes and the markers of each batch, so the compression and the filter both save bytes. `INFO multimaster` on the primary: `mm_echo_skip_frames`, `mm_echo_skip_bytes`,
     `mm_echo_skip_markers` (frames, bytes and markers left out for replicas), `mm_echo_skip_index` (frames of the
     backlog in the index of the filter); on the replica: `mm_rx_skip_markers`, `mm_rx_skip_bytes`.
     No frames of the replica back on the stream. When two nodes replicate from each other (a cycle of primaries), the
@@ -1029,8 +1030,8 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
     counts only the own frames of the replica).
     With `multi-master-no-forward yes` the stream of the node has all frames and Pub/Sub messages that it processes,
     for its plain replicas; each multi-master replica gets a marker in their place, so the node does not relay them.
-    `INFO multimaster`: `mm_nofwd_skip_frames`, `mm_nofwd_skip_bytes`. With stream compression a multi-master
-    replica gets them in full.
+    `INFO multimaster`: `mm_nofwd_skip_frames`, `mm_nofwd_skip_bytes`. With stream compression the markers are in the
+    compressed stream too.
     The cost of a write. The node encodes each own frame one time: the replication stream, the forward link (also its
     reference frame) and its replay queue use the same bytes. Each key has one entry for its key clock and its
     tie-break (the keys of one frame share one copy of the tie-break). `INFO multimaster`: `mm_own_frame_encodes` (own

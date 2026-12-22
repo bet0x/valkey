@@ -31146,12 +31146,18 @@ static int mmSkipPlanBytes(mmSkipPlan *p, int iovmax, mmSkipWalk *w, long long o
 
 /* Plan the next write to the replica c, up to last_node/last_pos (NULL: no stream bytes may go now). The plan leaves
  * out each run of frames that the replica does not get (mmSkipLeftOut()), and puts a marker "REPLCONF mm-skip <n>" in its place,
- * so the replica counts the offset of this stream as before. A run that is not longer than its marker goes in full. Return 0 if the plan has no marker: the normal write sends the bytes. */
+ * so the replica counts the offset of this stream as before. A run that is not longer than its marker goes in full. Return 0 if the plan has no marker: the normal write sends the bytes.
+ * A replica with stream compression gets a plan only when its last compressed batch is sent, and the plan has at most
+ * REPL_COMPRESSION_BATCH_SIZE stream bytes (a run that it leaves out can be longer): writeToReplicaCompressed() puts
+ * all of it into one batch. */
 int replicationMMSkipPlan(client *c, listNode *last_node, size_t last_pos) {
     ClientReplicationData *rd = c->repl_data;
     if (rd->mm_skip_plan) rd->mm_skip_plan->iovcnt = 0;
     if (rd->ref_repl_buf_node == NULL) return 0;
-    int active = server.active_replica && server.multi_master && rd->repl_compression == NULL && rd->replica_uuid;
+    replicaCompressionState *compression = rd->repl_compression;
+    if (compression && compression->out_buf_pos < sdslen(compression->out_buf)) return 0;
+    size_t budget = compression ? REPL_COMPRESSION_BATCH_SIZE : 0;
+    int active = server.active_replica && server.multi_master && rd->replica_uuid;
     if (!rd->mm_skip_pending && (!active || mm_skip_count == 0)) return 0;
     if (rd->mm_skip_plan == NULL) rd->mm_skip_plan = zmalloc(sizeof(mmSkipPlan));
     if (rd->mm_skip_out == NULL) rd->mm_skip_out = sdsempty();
@@ -31234,6 +31240,11 @@ int replicationMMSkipPlan(client *c, listNode *last_node, size_t last_pos) {
             i = j;
             continue;
         }
+        if (budget && p->total + (size_t)(from - pos) > budget) {
+            if (p->total < budget) mmSkipPlanBytes(p, iovmax, &w, pos, pos + (long long)(budget - p->total));
+            full = 1;
+            break;
+        }
         if (p->iovcnt >= iovmax - 1 || !mmSkipPlanBytes(p, iovmax - 1, &w, pos, from)) {
             full = 1;
             break;
@@ -31258,6 +31269,10 @@ int replicationMMSkipPlan(client *c, listNode *last_node, size_t last_pos) {
     if (!markers && !rd->mm_skip_pending) {
         p->iovcnt = 0;
         return 0;
+    }
+    if (!full && budget) {
+        long long room = p->total < budget ? (long long)(budget - p->total) : 0;
+        if (limit - pos > room) limit = pos + room;
     }
     if (!full) mmSkipPlanBytes(p, iovmax, &w, pos, limit);
     for (int k = 0; k < p->iovcnt; k++)
