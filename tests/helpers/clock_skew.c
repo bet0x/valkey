@@ -1,8 +1,9 @@
 /* LD_PRELOAD shim that adds an offset to the wall clock, for multi-master clock
  * skew tests.
  *
- * The offset is in microseconds. It is read from the file in $SKEW_FILE.
- * If the variable or the file does not exist, the offset is 0.
+ * The offset is in microseconds. It is read from the file "$SKEW_FILE.<pid>"
+ * if it exists (one skew for each process), else from the file in $SKEW_FILE.
+ * If the variable or the files do not exist, the offset is 0.
  * The shim reads the file again at most every 50 ms.
  * Only CLOCK_REALTIME changes. Monotonic clocks do not change. */
 #define _GNU_SOURCE
@@ -11,6 +12,7 @@
 #include <stdlib.h>
 #include <sys/time.h>
 #include <time.h>
+#include <unistd.h>
 
 #define SKEW_REFRESH_NS 50000000LL
 
@@ -27,7 +29,11 @@ static long long readSkewFile(void) {
   const char *path = getenv("SKEW_FILE");
   if (path == NULL)
     return 0;
-  FILE *fp = fopen(path, "r");
+  char own[4096];
+  snprintf(own, sizeof(own), "%s.%d", path, (int)getpid());
+  FILE *fp = fopen(own, "r");
+  if (fp == NULL)
+    fp = fopen(path, "r");
   if (fp == NULL)
     return 0;
   long long v = 0;

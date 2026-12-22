@@ -301,3 +301,86 @@ mm_start_cluster_chain $layouts {{1 2}} {tags {"repl external:skip cluster"}} {
 
     $cb close
 }
+
+# Return the number of tombstones on node idx (key clocks of keys that are not in the data).
+proc mm_relay_tombstones {idx} {
+    return [expr {[getInfoProperty [R $idx INFO multimaster] mvcc_key_clock_entries] - [R $idx DBSIZE]}]
+}
+
+# Return 1 if the GC progress clock of each node is above clock.
+proc mm_relay_gc_passed {nodes clock} {
+    foreach i $nodes {
+        if {[getInfoProperty [R $i INFO multimaster] mvcc_gc_progress_clock] <= $clock} { return 0 }
+    }
+    return 1
+}
+
+# A chain D (R0) - A (R1) - B (R2) - C (R3) of clusters of one primary; each node has the clock skew shim. D holds the
+# frames that A relays to it (CLIENT PAUSE WRITE), so D does not have the deletes of C, while A, B and C have the
+# progress of all origins past the deletes. The GC clock of B covers the progress of A, but not the progress of D: only
+# the relay GC values that B sends to C have the GC clock of D. So C must keep its tombstones with wall clocks of A and
+# B that are behind, and with a pause of B longer than the old 10 s limit of a relay GC value.
+if {[mm_skew_shim] ne ""} {
+    set ::mm_relay_gc_skew [tmpfile relay_gc_skew]
+    mm_start_cluster_chain_with_clock_skew $::mm_relay_gc_skew {{1 0} {1 0} {1 0} {1 0}} {{0 1} {1 2} {2 3}} {tags {"repl external:skip cluster"}} {
+        foreach i {0 1 2 3} {
+            R $i CONFIG SET multi-master-peers-map-interval 1
+        }
+
+        test "MM cluster relay: a clock skew or a pause of the middle node does not let a far end remove a tombstone too early" {
+            set d [mm_relay_origin_id 0]
+            set c [mm_relay_origin_id 3]
+            wait_for_condition 100 100 {
+                [mm_relay_origin_field 3 $d relay_synced] == 1 && [mm_relay_origin_field 0 $c relay_synced] == 1
+            } else {
+                fail "the relayed origins are not synced: [R 3 INFO replication multimaster]"
+            }
+            R 3 SET "{gc}skew" v1
+            R 3 SET "{gc}pause" v2
+            wait_for_condition 100 100 {
+                [R 0 GET "{gc}skew"] eq "v1" && [R 0 GET "{gc}pause"] eq "v2" && [mm_relay_tombstones 3] == 0
+            } else {
+                fail "the writes of C did not reach D"
+            }
+            R 0 CLIENT PAUSE 120000 WRITE
+
+            # The wall clocks of A and B are 15 s behind the wall clock of C.
+            foreach i {1 2} { mm_skew_set "$::mm_relay_gc_skew.[srv -$i pid]" -15000000 }
+            R 3 DEL "{gc}skew"
+            set t1 [getInfoProperty [R 3 INFO multimaster] mvcc_clock]
+            wait_for_condition 100 100 {
+                [mm_relay_gc_passed {2 3} $t1]
+            } else {
+                fail "the GC progress of B and C did not pass the delete: [R 2 INFO multimaster]"
+            }
+            after 3000
+            assert_equal 1 [mm_relay_tombstones 3]
+            foreach i {1 2} { mm_skew_set "$::mm_relay_gc_skew.[srv -$i pid]" 0 }
+
+            # B stops for 13 s.
+            R 3 DEL "{gc}pause"
+            set t2 [getInfoProperty [R 3 INFO multimaster] mvcc_clock]
+            wait_for_condition 100 100 {
+                [mm_relay_gc_passed {2 3} $t2]
+            } else {
+                fail "the GC progress of B and C did not pass the delete: [R 2 INFO multimaster]"
+            }
+            set pid [srv -2 pid]
+            pause_process $pid
+            after 13000
+            set left [mm_relay_tombstones 3]
+            resume_process $pid
+            assert_equal 2 $left
+
+            # D gets the deletes, the keys stay deleted on all nodes, and then the GC removes the tombstones.
+            R 0 CLIENT UNPAUSE
+            wait_for_condition 300 100 {
+                [R 0 EXISTS "{gc}skew" "{gc}pause"] == 0 && [mm_relay_no_tombstones {0 1 2 3}]
+            } else {
+                fail "the tombstones are still there: [R 3 INFO replication multimaster]"
+            }
+            foreach i {0 1 2 3} { assert_equal 0 [R $i EXISTS "{gc}skew" "{gc}pause"] }
+            assert_equal [R 0 DEBUG DIGEST] [R 3 DEBUG DIGEST]
+        }
+    }
+}

@@ -1457,6 +1457,13 @@ How it works:
 - The middle primary sends relay claims (`REPLCONF mm-relay-clock`) with its heartbeat: the GC by progress of C waits
   for the writes of A that wait in the queues of B. The `mm_origin_N` line of a relayed origin has `direct=0`,
   `relays=` (the senders that list it) and `relay_synced=`.
+- The middle primary also sends relay GC values (`REPLCONF mm-relay-gc`): for its common slots with the receiver, the
+  GC clock of each owner of the slot in the clusters behind it, so the owners of a slot in all clusters remove the same
+  tombstones, and no node removes a tombstone that a far cluster can still need. Each value has an age (the sum of the
+  times it waited on each node, each measured with the monotonic clock of that node), so no wall clock of another
+  host is used: clock skew between the hosts has no effect. The values of a middle node that sends nothing (a pause, a
+  slow link) are held: the GC of these slots waits. A value of a node that left (or a copy that went round a ring of
+  relays) goes after 30 seconds without a newer value from that node.
 - Data that a merge brings to B (the first contact with A, a repair) is not in frames: B then asks the nodes of C to
   merge from it (merge push, `mm_cluster_relay_pushes`).
 - A failover, a restart or a crash of a middle primary uses the repairs of section 10 (the new primary or the restarted

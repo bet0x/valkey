@@ -182,6 +182,21 @@ proc start_server_with_clock_skew {skew_file options code} {
     return -options $opts $result
 }
 
+# Like mm_start_cluster_chain, but each node has the clock skew shim (start_server_with_clock_skew). A node reads the
+# skew of its wall clock from "<skew_file>.<pid>" if that file exists (mm_skew_set "$skew_file.[srv -i pid]" ...),
+# else from skew_file.
+proc mm_start_cluster_chain_with_clock_skew {skew_file layouts links options code} {
+    set shim [mm_skew_shim]
+    if {$shim eq ""} { error "the clock skew shim is not available" }
+    if {![file exists $skew_file]} { mm_skew_set $skew_file 0 }
+    set saved [array get ::env]
+    set ::env(LD_PRELOAD) $shim
+    set ::env(SKEW_FILE) [file normalize $skew_file]
+    set rc [catch {uplevel 1 [list mm_start_cluster_chain $layouts $links $options "mm_skew_restore_env [list $saved]\n$code"]} result opts]
+    mm_skew_restore_env $saved
+    return -options $opts $result
+}
+
 # Restore the environment of the test after a server with the clock skew shim started.
 proc mm_skew_restore_env {saved} {
     foreach name {LD_PRELOAD SKEW_FILE FSYNC_DELAY_FILE} {

@@ -3948,8 +3948,7 @@ typedef struct mmOriginProgress {
     unsigned long long hole_hi;
     int unlinked;    /* 1 if REPLICAOF REMOVE kept the entry because a forward link of the origin was connected. */
     uint64_t dcover; /* Data cover: each write of the origin with a clock up to it is in the data (mmDataCover*()). */
-    uint64_t dmerged; /* Highest clock of a write of the origin that came into the data with a merge (mmDataRunsMerged()). */
-    long long peer_gc_ms;             /* Cluster mode: mstime() when the origin last sent its GC clock (REPLCONF mm-digest). */
+    uint64_t dmerged;                 /* Highest clock of a write of the origin that came into the data with a merge (mmDataRunsMerged()). */
     int relays;                       /* Cluster mode, an origin without a direct link: the senders that list it in mm-relay-clock. */
     int relay_synced;                 /* Cluster mode: 1 if relays > 0 and each sender has the origin synced. */
     unsigned long long relay_waiting; /* Cluster mode: the lowest waiting replay id that a sender gives for the origin, 0 if none. */
@@ -5166,7 +5165,6 @@ static int mmDigestHeartbeatCluster(client *c, sds value) {
     mmOriginProgress *p = mmOriginProgressLookup(origin, 1);
     p->peer_gc_clock = gc_clock;
     p->peer_gc_known = 1;
-    p->peer_gc_ms = mstime();
     p->peer_repair = (flags & MM_DIGEST_FLAG_REPAIR) != 0;
     p->peer_gc_busy = (flags & MM_DIGEST_FLAG_GC_BUSY) != 0;
     uint64_t progress = 0, digest = 0;
@@ -21141,7 +21139,9 @@ void replicationMMClusterSlotView(uint64_t *view) {
 
 #define MM_RELAY_RECORD_REFRESH 30 /* Seconds between two versions of the own relay record. */
 #define MM_RELAY_RECORD_TTL 120    /* Seconds after which a relay record that did not come again goes. */
-#define MM_RELAY_GC_TTL_MS 10000   /* A relay GC value older than this (time of its source) is not used. */
+#define MM_RELAY_GC_HOLD_MS 3000   /* The most time that a relay GC value gets older on the receiver: then it is held. */
+#define MM_RELAY_GC_TTL_MS 30000   /* A relay GC value of a source with a higher age is not used (a source that left). */
+#define MM_RELAY_GC_MAX_SOURCES 32 /* The most sources of the relay GC value of a slot; with more the GC of the slot waits. */
 #define MM_RELAY_PUSH_WAIT 5       /* Seconds that a merge push waits for the relay record of the origin of the RDB. */
 
 /* The relay record of an origin: its cluster node ID, and the node IDs of the maps of its peer clusters. cluster is the
@@ -21162,20 +21162,43 @@ typedef struct mmRelayClaim {
     unsigned long long waiting;
 } mmRelayClaim;
 
-/* A GC value of a sender for a range of slots (REPLCONF mm-relay-gc). */
+/* The GC clock of a source node (its cluster node ID) in a relay GC value, and its age: the sum of the times that the
+ * value waited on each node of its path, each measured with the monotonic clock of that node. */
+typedef struct mmRelayGcEntry {
+    char node[CLUSTER_NAMELEN + 1];
+    uint64_t clock;
+    long long age;
+} mmRelayGcEntry;
+
+/* The relay GC values of a sender for a range of slots (REPLCONF mm-relay-gc): one entry for each source. */
 typedef struct mmRelayGcRange {
     int first;
     int last;
-    uint64_t clock;
-    long long src_ms;
+    int count;
+    mmRelayGcEntry *entries;
 } mmRelayGcRange;
 
-/* The relay claims and the relay GC values of one sender. */
+/* The relay claims and the relay GC values of one sender. gc_at is the monotonic time when the GC values came. */
 typedef struct mmRelayClaimSet {
     dict *claims;
     mmRelayGcRange *gc;
     int ngc;
+    int gc_hint;
+    monotime gc_at;
 } mmRelayClaimSet;
+
+/* The GC values of the sources of one slot, one entry for each source (the value with the lowest age). hold is 1 if a
+ * value is missing: the GC of the slot then waits. */
+typedef struct mmRelayGcSources {
+    mmRelayGcEntry e[MM_RELAY_GC_MAX_SOURCES];
+    int count;
+    int hold;
+} mmRelayGcSources;
+
+static void mmRelayGcRangesFree(mmRelayGcRange *gc, int ngc) {
+    for (int i = 0; gc && i < ngc; i++) zfree(gc[i].entries);
+    zfree(gc);
+}
 
 static void mmRelayRecordEntryFree(void *entry) {
     dictEntry *de = entry;
@@ -21190,7 +21213,7 @@ static void mmRelayClaimSetEntryFree(void *entry) {
     dictEntry *de = entry;
     mmRelayClaimSet *s = dictGetVal(de);
     dictRelease(s->claims);
-    zfree(s->gc);
+    mmRelayGcRangesFree(s->gc, s->ngc);
     zfree(s);
     dictSdsDestructor(dictGetKey(de));
     zfree(de);
@@ -21816,7 +21839,8 @@ static void mmRelayFrameSeen(const char *sender, const char *origin) {
 }
 
 /* REPLCONF mm-relay-clock <origin>:<clock>:<synced>:<waiting>,... or "-" from the peer link c: the relay claims of its
- * origin (008 C14 rule 6). They replace the claims that it sent before. Return C_ERR if the value is not valid. */
+ * origin (008 C14 rule 6). They replace the claims that it sent before. With no claims the relay GC values of the
+ * sender go too (it relays nothing to this node). Return C_ERR if the value is not valid. */
 static int mmRelayClaimsReceive(client *c, sds value) {
     dict *claims = dictCreate(&mmRelayClaimDictType);
     int ok = 1;
@@ -21859,6 +21883,11 @@ static int mmRelayClaimsReceive(client *c, sds value) {
     mmRelayClaimSet *s = mmRelayClaimSetGet(c->repl_data->replica_uuid, 1);
     dictRelease(s->claims);
     s->claims = claims;
+    if (dictSize(claims) == 0) {
+        mmRelayGcRangesFree(s->gc, s->ngc);
+        s->gc = NULL;
+        s->ngc = 0;
+    }
     mm_relay_claims_received++;
     dictIterator *di = dictGetIterator(claims);
     dictEntry *de;
@@ -21886,99 +21915,178 @@ static int mmRelayClaimsComplete(const char *sender, uint64_t boundary) {
     return complete;
 }
 
-/* The GC clock of a peer node for a slot (C12, C14 rule 9): the relay GC value of the slot in its claim set if it sent
- * one that is not older than MM_RELAY_GC_TTL_MS, else its GC clock (REPLCONF mm-digest), 0 if not known. *src_ms gets
- * the time of the source of the value. */
-static uint64_t mmRelayPeerGcSlot(const mmRelayClaimSet *set, const mmOriginProgress *p, int slot, long long now, long long *src_ms) {
-    if (src_ms) *src_ms = p ? p->peer_gc_ms : 0;
-    for (int i = 0; set && i < set->ngc; i++) {
-        if (slot < set->gc[i].first || slot > set->gc[i].last) continue;
-        if (now - set->gc[i].src_ms > MM_RELAY_GC_TTL_MS) break;
-        if (src_ms) *src_ms = set->gc[i].src_ms;
-        return set->gc[i].clock;
+/* Add the value of source node to sources: the value with the lower age of the two stays (the lower clock of two values
+ * with the same age). With MM_RELAY_GC_MAX_SOURCES sources a new source holds the GC of the slot. */
+static void mmRelayGcSourceAdd(mmRelayGcSources *src, const char *node, uint64_t clock, long long age) {
+    for (int i = 0; i < src->count; i++) {
+        if (strncasecmp(src->e[i].node, node, CLUSTER_NAMELEN)) continue;
+        if (age < src->e[i].age || (age == src->e[i].age && clock < src->e[i].clock)) {
+            src->e[i].clock = clock;
+            src->e[i].age = age;
+        }
+        return;
     }
-    return p && p->peer_gc_known ? p->peer_gc_clock : 0;
+    if (src->count == MM_RELAY_GC_MAX_SOURCES) {
+        src->hold = 1;
+        return;
+    }
+    mmRelayGcEntry *e = &src->e[src->count++];
+    memcpy(e->node, node, CLUSTER_NAMELEN);
+    e->node[CLUSTER_NAMELEN] = '\0';
+    e->clock = clock;
+    e->age = age;
 }
 
-/* The progress and the claim set of each node of the map of a peer cluster, for mmRelayPeerGcSlot(). */
-static void mmRelayNodesGc(mmPeerCluster *pc, mmOriginProgress ***progressp, mmRelayClaimSet ***setsp) {
+/* The relay GC values of the sender set for slot, NULL if none. The ranges are in order; set->gc_hint makes a walk over
+ * the slots in order fast. */
+static const mmRelayGcRange *mmRelayGcRangeOf(mmRelayClaimSet *set, int slot) {
+    if (set == NULL || set->ngc == 0) return NULL;
+    if (set->gc_hint >= set->ngc || set->gc[set->gc_hint].first > slot) set->gc_hint = 0;
+    while (set->gc_hint < set->ngc && set->gc[set->gc_hint].last < slot) set->gc_hint++;
+    if (set->gc_hint < set->ngc && set->gc[set->gc_hint].first <= slot) return &set->gc[set->gc_hint];
+    return NULL;
+}
+
+/* Add the GC values of node o of the map of the peer cluster pc, the owner of slot, to src (008 C14 rule 9): the GC
+ * clock that o sent (REPLCONF mm-digest; 0 if not known) with age 0, and each source of the relay GC value of o for
+ * the slot. The age of such a value grows with the time since it came, but by MM_RELAY_GC_HOLD_MS at most: the values of
+ * an owner that sends nothing (a pause, a slow link) are held, not dropped. No wall clock of another node is used. A
+ * value of this node, of a node of the map skip, or with an age above MM_RELAY_GC_TTL_MS (a source that left, or a
+ * copy that went round a ring of relays) is not added. If o has no relay GC value for the slot but relays is 1 (a node
+ * of pc sends relay claims to this node), the value of o is 0: the GC of the slot waits for the value. */
+static void mmRelayGcAddOwner(mmRelayGcSources *src, mmPeerCluster *pc, int o, mmRelayClaimSet *set, mmOriginProgress *p, int slot, int relays, const mmPeerCluster *skip, monotime now) {
+    const char *self = mmRelayOwnNode();
+    mmRelayGcSourceAdd(src, pc->nodes[o].id, p && p->peer_gc_known ? p->peer_gc_clock : 0, 0);
+    const mmRelayGcRange *r = mmRelayGcRangeOf(set, slot);
+    if (r == NULL) {
+        if (relays) mmRelayGcSourceAdd(src, pc->nodes[o].id, 0, 0);
+        return;
+    }
+    long long held = (long long)((now - set->gc_at) / 1000);
+    if (held > MM_RELAY_GC_HOLD_MS) held = MM_RELAY_GC_HOLD_MS;
+    for (int i = 0; i < r->count; i++) {
+        const mmRelayGcEntry *e = &r->entries[i];
+        long long age = e->age + held;
+        if (age > MM_RELAY_GC_TTL_MS || (self && !strncasecmp(e->node, self, CLUSTER_NAMELEN))) continue;
+        if (skip && mmPeerClusterHasId(skip, e->node)) continue;
+        mmRelayGcSourceAdd(src, e->node, e->clock, age);
+    }
+}
+
+/* The GC state of the nodes of the map of a peer cluster: for each node its progress and its relay claim set. relays
+ * is 1 if a node of the map sends relay claims to this node. */
+typedef struct mmRelayGcCluster {
+    mmPeerCluster *pc;
+    mmOriginProgress **progress;
+    mmRelayClaimSet **sets;
+    int relays;
+} mmRelayGcCluster;
+
+static void mmRelayGcClusterInit(mmRelayGcCluster *gc, mmPeerCluster *pc) {
     int n = pc->nodes_count > 0 ? pc->nodes_count : 1;
-    *progressp = zcalloc(sizeof(**progressp) * n);
-    *setsp = zcalloc(sizeof(**setsp) * n);
+    gc->pc = pc;
+    gc->progress = zcalloc(sizeof(*gc->progress) * n);
+    gc->sets = zcalloc(sizeof(*gc->sets) * n);
+    gc->relays = 0;
     for (int i = 0; i < pc->nodes_count; i++) {
         valkeyUpstreamRuntime *r = pc->nodes[i].runtime;
         if (r == NULL || r->peer_origin_id == NULL) continue;
-        (*progressp)[i] = mmOriginProgressLookup(r->peer_origin_id, 0);
-        (*setsp)[i] = mmRelayClaimSetOf(r->peer_origin_id);
+        gc->progress[i] = mmOriginProgressLookup(r->peer_origin_id, 0);
+        gc->sets[i] = mmRelayClaimSetOf(r->peer_origin_id);
+        if (gc->sets[i] && dictSize(gc->sets[i]->claims) > 0) gc->relays = 1;
     }
 }
 
+static void mmRelayGcClusterFree(mmRelayGcCluster *gc) {
+    zfree(gc->progress);
+    zfree(gc->sets);
+}
+
+/* Add the GC values of the owner of slot in the peer cluster of gc to src (mmRelayGcAddOwner()). Return 0 if the map
+ * of the cluster is not known (the GC of the slot waits), else 1. */
+static int mmRelayGcClusterAdd(mmRelayGcSources *src, mmRelayGcCluster *gc, int slot, const mmPeerCluster *skip, monotime now) {
+    mmPeerCluster *pc = gc->pc;
+    if (pc->owner == NULL) return 0;
+    int o = pc->owner[slot];
+    if (o < 0 || o >= pc->nodes_count) return 1;
+    mmRelayGcAddOwner(src, pc, o, gc->sets[o], gc->progress[o], slot, gc->relays, skip, now);
+    return 1;
+}
+
+static int mmRelayGcSourcesEqual(const mmRelayGcSources *a, const mmRelayGcSources *b) {
+    if (a->count != b->count || a->hold != b->hold) return 0;
+    for (int i = 0; i < a->count; i++)
+        if (strcmp(a->e[i].node, b->e[i].node) || a->e[i].clock != b->e[i].clock || a->e[i].age != b->e[i].age) return 0;
+    return 1;
+}
+
+/* Append the range first-last with the sources src to the relay GC value v. A held slot has the value 0 of this node. */
+static sds mmRelayGcAppend(sds v, int first, int last, const mmRelayGcSources *src) {
+    v = sdscatprintf(v, "%s%d-%d=", sdslen(v) ? "," : "", first, last);
+    if (src->hold) return sdscatprintf(v, "%s:0:0", mmRelayOwnNode());
+    for (int i = 0; i < src->count; i++)
+        v = sdscatprintf(v, "%s%s:%llu:%lld", i ? "+" : "", src->e[i].node, (unsigned long long)src->e[i].clock, src->e[i].age);
+    return v;
+}
+
 /* The relay GC values of the link of runtime (008 C14 rule 9), or NULL if this node relays no origin to the peer cluster
- * of the link: for each slot of the common slots S of the link, the lowest of the GC clock of this node and the GC values
- * of the owners of the slot in each peer cluster whose origins this node relays to that cluster, with the time of its
- * source. "<first>-<last>=<clock>@<ms>,..." */
+ * of the link: for each slot of the common slots S of the link, the GC clock of this node (age 0) and the GC values of
+ * the owner of the slot in each peer cluster whose origins this node relays to that cluster (mmRelayGcAddOwner()), one
+ * for each source node. "<first>-<last>=<node>:<clock>:<age>+<node>:<clock>:<age>...,..." (age in milliseconds). The
+ * receiver uses the lowest clock of the sources of a slot in place of the GC clock of this node, so the owners of a slot
+ * in all clusters of the chain remove the same tombstones, and none removes a tombstone that the owner of a far cluster
+ * can still need. */
 static sds mmRelayGcValue(valkeyUpstreamRuntime *runtime, const unsigned char *own) {
     mmPeerCluster *pc = runtime->mm_cluster;
     unsigned char sbits[CLUSTER_SLOTS / 8];
-    if (pc == NULL || !runtime->mm_relay_claimed || runtime->mm_relay_unsupported || !mmClusterLinkSlots(runtime, own, sbits))
+    const char *self = mmRelayOwnNode();
+    if (pc == NULL || self == NULL || !runtime->mm_relay_claimed || runtime->mm_relay_unsupported ||
+        !mmClusterLinkSlots(runtime, own, sbits))
         return NULL;
-    long long now = mstime();
+    monotime now = getMonotonicUs();
     int nclusters = (int)listLength(server.mm_peer_clusters);
-    mmPeerCluster **others = zmalloc(sizeof(*others) * (nclusters + 1));
-    mmOriginProgress ***progress = zmalloc(sizeof(*progress) * (nclusters + 1));
-    mmRelayClaimSet ***sets = zmalloc(sizeof(*sets) * (nclusters + 1));
+    mmRelayGcCluster *others = zmalloc(sizeof(*others) * (nclusters + 1));
     int nothers = 0;
     listIter li;
     listNode *ln;
     listRewind(server.mm_peer_clusters, &li);
     while ((ln = listNext(&li)) != NULL) {
         mmPeerCluster *other = listNodeValue(ln);
-        if (other == pc || other->owner == NULL) continue;
+        if (other == pc) continue;
         int relays = 0;
         for (int i = 0; i < other->nodes_count && !relays; i++) {
             valkeyUpstreamRuntime *r = other->nodes[i].runtime;
             relays = r && r->peer_origin_id && mmClusterRelaysOrigin(r->peer_origin_id, pc);
         }
-        if (!relays) continue;
-        others[nothers] = other;
-        mmRelayNodesGc(other, &progress[nothers], &sets[nothers]);
-        nothers++;
+        if (relays) mmRelayGcClusterInit(&others[nothers++], other);
     }
+    mmRelayGcSources *bufs = zmalloc(sizeof(*bufs) * 2);
+    mmRelayGcSources *cur = &bufs[0], *run = &bufs[1];
     sds value = sdsempty();
     int first = -1;
-    uint64_t run_clock = 0;
-    long long run_src = 0;
     for (int slot = 0; slot <= CLUSTER_SLOTS; slot++) {
         int in = slot < CLUSTER_SLOTS && (sbits[slot / 8] & (1 << (slot % 8)));
-        uint64_t clock = server.mvcc_gc_progress_clock;
-        long long src = now;
-        for (int j = 0; in && j < nothers; j++) {
-            int o = others[j]->owner[slot];
-            if (o < 0 || o >= others[j]->nodes_count) continue;
-            long long t = 0;
-            uint64_t v = mmRelayPeerGcSlot(sets[j][o], progress[j][o], slot, now, &t);
-            if (v < clock) {
-                clock = v;
-                src = t;
-            }
+        if (in) {
+            cur->count = 0;
+            cur->hold = 0;
+            mmRelayGcSourceAdd(cur, self, server.mvcc_gc_progress_clock, 0);
+            for (int j = 0; j < nothers; j++)
+                if (!mmRelayGcClusterAdd(cur, &others[j], slot, pc, now)) cur->hold = 1;
         }
-        if (first >= 0 && (!in || clock != run_clock || src != run_src)) {
-            value = sdscatprintf(value, "%s%d-%d=%llu@%lld", sdslen(value) ? "," : "", first, slot - 1, (unsigned long long)run_clock, run_src);
+        if (first >= 0 && (!in || !mmRelayGcSourcesEqual(cur, run))) {
+            value = mmRelayGcAppend(value, first, slot - 1, run);
             first = -1;
         }
         if (in && first < 0) {
             first = slot;
-            run_clock = clock;
-            run_src = src;
+            mmRelayGcSources *t = run;
+            run = cur;
+            cur = t;
         }
     }
-    for (int j = 0; j < nothers; j++) {
-        zfree(progress[j]);
-        zfree(sets[j]);
-    }
-    zfree(progress);
-    zfree(sets);
+    for (int j = 0; j < nothers; j++) mmRelayGcClusterFree(&others[j]);
     zfree(others);
+    zfree(bufs);
     if (sdslen(value) == 0) {
         sdsfree(value);
         return NULL;
@@ -21986,8 +22094,28 @@ static sds mmRelayGcValue(valkeyUpstreamRuntime *runtime, const unsigned char *o
     return value;
 }
 
-/* REPLCONF mm-relay-gc <first>-<last>=<clock>@<ms>,... from the peer link c: the relay GC values of its origin for the
- * common slots of the link (008 C14 rule 9). Return C_ERR if the value is not valid. */
+/* Parse one source "<node>:<clock>:<age>" of a relay GC value into e. Return 0 if it is not valid. */
+static int mmRelayGcEntryParse(const char *p, size_t len, mmRelayGcEntry *e) {
+    if (len < CLUSTER_NAMELEN + 4 || p[CLUSTER_NAMELEN] != ':' || !mmLinkIdIsValid(p, CLUSTER_NAMELEN)) return 0;
+    memcpy(e->node, p, CLUSTER_NAMELEN);
+    e->node[CLUSTER_NAMELEN] = '\0';
+    char buf[64];
+    size_t rest = len - CLUSTER_NAMELEN - 1;
+    if (rest >= sizeof(buf)) return 0;
+    memcpy(buf, p + CLUSTER_NAMELEN + 1, rest);
+    buf[rest] = '\0';
+    char *end;
+    errno = 0;
+    if (!isdigit((unsigned char)buf[0])) return 0;
+    e->clock = strtoull(buf, &end, 10);
+    if (*end != ':' || !isdigit((unsigned char)end[1])) return 0;
+    e->age = strtoll(end + 1, &end, 10);
+    return *end == '\0' && errno == 0 && e->age >= 0;
+}
+
+/* REPLCONF mm-relay-gc <first>-<last>=<node>:<clock>:<age>+...,... from the peer link c: the relay GC values of its
+ * origin for the common slots of the link (008 C14 rule 9), the ranges in order. They replace the values that it sent
+ * before; this node keeps the monotonic time when they came. Return C_ERR if the value is not valid. */
 static int mmRelayGcReceive(client *c, sds value) {
     int count = 0;
     sds *parts = sdssplitlen(value, sdslen(value), ",", 1, &count);
@@ -21995,32 +22123,46 @@ static int mmRelayGcReceive(client *c, sds value) {
         if (parts) sdsfreesplitres(parts, count);
         return C_ERR;
     }
-    mmRelayGcRange *gc = zmalloc(sizeof(*gc) * count);
-    int ok = 1;
+    mmRelayGcRange *gc = zcalloc(sizeof(*gc) * count);
+    int ok = 1, prev = -1;
     for (int i = 0; ok && i < count; i++) {
-        long long first, last, ms;
-        unsigned long long clock;
+        long long first, last;
         char *end;
         errno = 0;
         first = strtoll(parts[i], &end, 10);
         ok = *end == '-' && end != parts[i];
         if (ok) last = strtoll(end + 1, &end, 10);
-        ok = ok && *end == '=';
-        if (ok) clock = strtoull(end + 1, &end, 10);
-        ok = ok && *end == '@';
-        if (ok) ms = strtoll(end + 1, &end, 10);
-        ok = ok && *end == '\0' && errno == 0 && first >= 0 && last >= first && last < CLUSTER_SLOTS;
-        if (ok) gc[i] = (mmRelayGcRange){(int)first, (int)last, (uint64_t)clock, ms};
+        ok = ok && *end == '=' && errno == 0 && first > prev && last >= first && last < CLUSTER_SLOTS;
+        if (!ok) break;
+        prev = (int)last;
+        gc[i].first = (int)first;
+        gc[i].last = (int)last;
+        const char *p = end + 1;
+        const char *stop = parts[i] + sdslen(parts[i]);
+        while (ok && p < stop) {
+            const char *plus = memchr(p, '+', stop - p);
+            size_t len = plus ? (size_t)(plus - p) : (size_t)(stop - p);
+            ok = gc[i].count < MM_RELAY_GC_MAX_SOURCES;
+            if (ok) {
+                gc[i].entries = zrealloc(gc[i].entries, sizeof(mmRelayGcEntry) * (gc[i].count + 1));
+                ok = mmRelayGcEntryParse(p, len, &gc[i].entries[gc[i].count]);
+                gc[i].count++;
+            }
+            p = plus ? plus + 1 : stop;
+        }
+        ok = ok && gc[i].count > 0;
     }
     sdsfreesplitres(parts, count);
     if (!ok) {
-        zfree(gc);
+        mmRelayGcRangesFree(gc, count);
         return C_ERR;
     }
     mmRelayClaimSet *s = mmRelayClaimSetGet(c->repl_data->replica_uuid, 1);
-    zfree(s->gc);
+    mmRelayGcRangesFree(s->gc, s->ngc);
     s->gc = gc;
     s->ngc = count;
+    s->gc_hint = 0;
+    s->gc_at = getMonotonicUs();
     return C_OK;
 }
 
@@ -22306,27 +22448,33 @@ static uint64_t *mmClusterSlotGcCutoffs(void) {
     static uint64_t *cutoffs = NULL;
     if (cutoffs == NULL) cutoffs = zmalloc(sizeof(uint64_t) * CLUSTER_SLOTS);
     unsigned char own[CLUSTER_SLOTS / 8];
-    long long now = mstime();
+    monotime now = getMonotonicUs();
     mmClusterOwnSlots(own);
-    for (int slot = 0; slot < CLUSTER_SLOTS; slot++) cutoffs[slot] = server.mvcc_gc_progress_clock;
+    int nclusters = (int)listLength(server.mm_peer_clusters);
+    mmRelayGcCluster *clusters = zmalloc(sizeof(*clusters) * (nclusters + 1));
+    int n = 0;
     listIter li;
     listNode *ln;
     listRewind(server.mm_peer_clusters, &li);
-    while ((ln = listNext(&li)) != NULL) {
-        mmPeerCluster *pc = listNodeValue(ln);
-        mmOriginProgress **progress;
-        mmRelayClaimSet **sets;
-        mmRelayNodesGc(pc, &progress, &sets);
-        for (int slot = 0; slot < CLUSTER_SLOTS; slot++) {
-            if (!(own[slot / 8] & (1 << (slot % 8)))) continue;
-            uint64_t c = 0;
-            int o = pc->owner != NULL ? pc->owner[slot] : -1;
-            if (pc->owner != NULL) c = o < 0 ? cutoffs[slot] : mmRelayPeerGcSlot(sets[o], progress[o], slot, now, NULL);
-            if (c < cutoffs[slot]) cutoffs[slot] = c;
+    while ((ln = listNext(&li)) != NULL) mmRelayGcClusterInit(&clusters[n++], listNodeValue(ln));
+    mmRelayGcSources *src = zmalloc(sizeof(*src));
+    for (int slot = 0; slot < CLUSTER_SLOTS; slot++) {
+        cutoffs[slot] = server.mvcc_gc_progress_clock;
+        if (!(own[slot / 8] & (1 << (slot % 8)))) continue;
+        src->count = 0;
+        src->hold = 0;
+        for (int j = 0; j < n; j++)
+            if (!mmRelayGcClusterAdd(src, &clusters[j], slot, NULL, now)) src->hold = 1;
+        if (src->hold) {
+            cutoffs[slot] = 0;
+            continue;
         }
-        zfree(progress);
-        zfree(sets);
+        for (int i = 0; i < src->count; i++)
+            if (src->e[i].clock < cutoffs[slot]) cutoffs[slot] = src->e[i].clock;
     }
+    for (int j = 0; j < n; j++) mmRelayGcClusterFree(&clusters[j]);
+    zfree(clusters);
+    zfree(src);
     return cutoffs;
 }
 
