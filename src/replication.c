@@ -12489,17 +12489,30 @@ static int mvccKeyClockMadeOver(sds mvcc_key) {
     return mvccTieBreakMadeOver(mvccKcTie(server.mvcc_key_clock, mvcc_key));
 }
 
+/* Return 1 if the GC keeps the tombstone and the element entry of the missing key mvcc_key for its TTL register: the
+ * entry is valid (its key clock is the tombstone) and has a TTL that the cutoff did not pass. A write that makes the key
+ * again gets that TTL (mvccApplyKeyTTLRegister(), mvccKeyTTLRegisterMissing()), for example a push after a pop emptied a
+ * list. Without the entry the new key gets no TTL, so the result must not depend on the time of the GC of each node. A
+ * write with a clock after the expire clock of the TTL does not get the TTL: when the cutoff passed that clock, the entry
+ * can go. */
+static int mvccGcKeepsTtlRegister(sds mvcc_key, uint64_t cutoff) {
+    dictEntry *de = server.mvcc_key_elems ? dictFind(server.mvcc_key_elems, mvcc_key) : NULL;
+    if (de == NULL) return 0;
+    mvccKeyElems *e = dictGetVal(de);
+    mvccKeyClockEntry *kc = mvccKcClock(server.mvcc_key_clock, mvcc_key);
+    return kc && e->key.ts == kc->clock && e->expire != -1 && e->expire != MVCC_EXPIRE_UNKNOWN && mmExpireClock(e->expire) >= cutoff;
+}
+
 /* Return 1 if the GC of this node removes the key clock of a key (mvccGcKeyClockScan()): a key clock older than the
- * cutoff of a key that does not exist (exists 0), or of a key whose clock is a tombstone that a partial write passed.
- * Also 1 if the key has no clock. */
+ * cutoff of a key that does not exist (exists 0) and that keeps no TTL register (mvccGcKeepsTtlRegister()), or of a key
+ * whose clock is a tombstone that a partial write passed. Also 1 if the key has no clock. */
 static int mvccGcRemovesKeyClock(int dbid, robj *keyobj, int exists) {
     uint64_t ts = mvccGetKeyClock(dbid, keyobj);
     if (ts == 0 || !mvccGcRemoves(ts)) return ts == 0;
-    if (!exists) return 1;
     sds mk = mvccComposeKey(dbid, keyobj);
-    int made_over = mvccKeyClockMadeOver(mk);
+    int removes = exists ? mvccKeyClockMadeOver(mk) : !mvccGcKeepsTtlRegister(mk, mvcc_gc.cutoff);
     sdsfree(mk);
-    return made_over;
+    return removes;
 }
 
 /* The key clock of a key (clock and tie-break) as a string, to see if a merge step changes it. */
@@ -12546,9 +12559,8 @@ static void mvccGcKeyClockScan(void *privdata, void *entry) {
         cutoff = gc->slot_cutoffs[mvccComposedKeySlot(mvcc_key)];
         if (gc->age_cutoff > cutoff) cutoff = gc->age_cutoff;
     }
-    if (clockp == NULL || *clockp >= cutoff ||
-        (mvccComposedKeyExists(mvcc_key) && !mvccKcMadeOver(entry)))
-        return;
+    if (clockp == NULL || *clockp >= cutoff) return;
+    if (mvccComposedKeyExists(mvcc_key) ? !mvccKcMadeOver(entry) : mvccGcKeepsTtlRegister(mvcc_key, cutoff)) return;
     gc->found++;
     if (!gc->count_only) listAddNodeTail(gc->victims, sdsdup(mvcc_key));
 }
@@ -12558,7 +12570,7 @@ static void mvccGcKeyElemsScan(void *privdata, void *entry) {
     mvccGcScan *gc = privdata;
     mvccKeyElems *e = dictGetVal(de);
     sds mvcc_key = dictGetKey(de);
-    if (e->key.ts < gc->cutoff) {
+    if (e->key.ts < gc->cutoff && (mvccComposedKeyExists(mvcc_key) || !mvccGcKeepsTtlRegister(mvcc_key, gc->cutoff))) {
         listAddNodeTail(gc->victims, sdsdup(mvcc_key));
         return;
     }
@@ -12711,7 +12723,7 @@ static int mvccGcElemsBigStep(long long deadline) {
             listDelNode(mvcc_gc.elems_big, ln);
             continue;
         }
-        if (e->key.ts < mvcc_gc.cutoff) {
+        if (e->key.ts < mvcc_gc.cutoff && (mvccComposedKeyExists(bk->mk) || !mvccGcKeepsTtlRegister(bk->mk, mvcc_gc.cutoff))) {
             mvccMarkComposed(bk->mk);
             mvccGcMarkForReplicas(bk->mk);
             mvccKeyElemsDelete(bk->mk);
@@ -28895,6 +28907,17 @@ typedef struct mmExpirePending {
     long long ttl; /* -1: expire the key before the write. Else the TTL of the TTL register to give to the key. */
     uint64_t ts;   /* The clock of the write. */
 } mmExpirePending;
+
+/* A key that is not a string goes with a TTL, but not by its expire: an element write emptied it, or a write removes the
+ * full key. The element entry of the key keeps the TTL register, so a write that makes the key again gets the TTL
+ * (mvccApplyKeyTTLRegister(), mvccKeyTTLRegisterMissing()). The GC removes the entry of an existing key when its key
+ * clock is older than the cutoff; then make the entry again now, with the TTL of the key, so the TTL of the new key
+ * does not depend on the time of the GC of each node. A write of the full key then changes the key clock, and the new
+ * entry goes as before. */
+void replicationMVCCKeyGoesWithTtl(int dbid, robj *keyobj) {
+    if (!server.active_replica || !server.multi_master || server.loading || dbid < 0) return;
+    if (mvccGetKeyElems(dbid, keyobj, 0) == NULL) mvccGetKeyElems(dbid, keyobj, 1);
+}
 
 /* Return the TTL of the TTL register of a key that has no TTL (mvccApplyKeyTTLRegister()), or -1: a TTL write of another
  * node that no delete or expire came after, and that is not expired now and not before the clock ts of the local write

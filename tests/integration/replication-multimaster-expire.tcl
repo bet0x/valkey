@@ -718,3 +718,133 @@ start_server {overrides {save {}}} {
 }
 }
 }
+
+# A closed mesh of two nodes: the GC removes tombstones by the progress of the origins.
+start_server {tags {"repl external:skip"} overrides {save {}}} {
+start_server {overrides {save {}}} {
+    set A [srv -1 client]
+    set B [srv 0 client]
+    foreach n [list $A $B] {
+        $n config set active-replica yes
+        $n config set multi-master yes
+        $n config set replica-read-only no
+        $n config set repl-diskless-sync-delay 0
+    }
+    $A replicaof add [srv 0 host] [srv 0 port]
+    $B replicaof add [srv -1 host] [srv -1 port]
+    wait_for_condition 100 100 {
+        [status $A mm_mesh_closed] == 1 && [status $B mm_mesh_closed] == 1 && [status $A mm_synced] == 1 && [status $B mm_synced] == 1
+    } else {
+        fail "the 2-node mesh did not close"
+    }
+
+    # Wait until the GC of node r passed the clock ts (us) and did two full scans of the key clocks after that.
+    proc mme_gc_passed {r ts} {
+        wait_for_condition 100 100 {
+            [status $r mvcc_gc_progress_clock] > $ts
+        } else {
+            fail "the GC cutoff did not pass $ts"
+        }
+        set scans [status $r mvcc_gc_key_clock_scans]
+        wait_for_condition 100 50 {
+            [status $r mvcc_gc_key_clock_scans] >= $scans + 2
+        } else {
+            fail "no full scan of the key clocks"
+        }
+    }
+
+    foreach {type push pop} {list {rpush %K% %V%} {lpop %K%} set {sadd %K% %V%} {srem %K% %V%} hash {hset %K% %V% 1} {hdel %K% %V%}} {
+        test "MM expire: a key that a write makes again after an element delete emptied it gets the same TTL on each node, also after the GC ($type)" {
+            set k "mme:gcttl:$type"
+            $A {*}[string map [list %K% $k %V% a] $push]
+            $A {*}[string map [list %K% $k %V% b] $push]
+            $A pexpire $k 100000
+            wait_for_condition 100 20 {
+                [$B pexpiretime $k] == [$A pexpiretime $k]
+            } else {
+                fail "the TTL did not reach B"
+            }
+            $A debug mm-gc-pause 1
+            $B {*}[string map [list %K% $k %V% a] $pop]
+            wait_for_condition 100 20 {
+                [$A exists $k] == 1 && [$A [expr {$type eq {list} ? {llen} : $type eq {set} ? {scard} : {hlen}}] $k] == 1
+            } else {
+                fail "the delete did not reach A"
+            }
+            set ts [clock microseconds]
+            $A {*}[string map [list %K% $k %V% b] $pop]
+            wait_for_condition 100 20 {
+                [$B exists $k] == 0
+            } else {
+                fail "the delete did not reach B"
+            }
+            mme_gc_passed $B $ts
+            $A {*}[string map [list %K% $k %V% c] $push]
+            wait_for_condition 100 20 {
+                [$B exists $k] == 1
+            } else {
+                fail "the write did not reach B"
+            }
+            $A debug mm-gc-pause 0
+            assert_morethan [$A pexpiretime $k] 0
+            assert_equal [$A pexpiretime $k] [$B pexpiretime $k]
+        }
+    }
+
+    foreach {type push pop} {list {rpush %K% %V%} {lpop %K%} set {sadd %K% %V%} {srem %K% %V%} zset {zadd %K% 1 %V%} {zrem %K% %V%}} {
+        test "MM expire: a key that the GC passed while it existed keeps its TTL register when an element delete empties it ($type)" {
+            set k "mme:gcttl2:$type"
+            $A {*}[string map [list %K% $k %V% a] $push]
+            $A pexpire $k 100000
+            wait_for_condition 100 20 {
+                [$B pexpiretime $k] == [$A pexpiretime $k]
+            } else {
+                fail "the TTL did not reach B"
+            }
+            $A debug mm-gc-pause 1
+            mme_gc_passed $B [clock microseconds]
+            $A {*}[string map [list %K% $k %V% a] $pop]
+            wait_for_condition 100 20 {
+                [$B exists $k] == 0
+            } else {
+                fail "the delete did not reach B"
+            }
+            $A {*}[string map [list %K% $k %V% c] $push]
+            wait_for_condition 100 20 {
+                [$B exists $k] == 1
+            } else {
+                fail "the write did not reach B"
+            }
+            $A debug mm-gc-pause 0
+            assert_morethan [$A pexpiretime $k] 0
+            assert_equal [$A pexpiretime $k] [$B pexpiretime $k]
+        }
+    }
+
+    test {MM expire: the GC removes the tombstone of an emptied key when its cutoff passed the TTL} {
+        $A flushall
+        wait_for_condition 100 20 {
+            [$B dbsize] == 0
+        } else {
+            fail "the flush did not reach B"
+        }
+        $A rpush mme:gcttl:short a
+        $A pexpire mme:gcttl:short 1500
+        set end [expr {[$A pexpiretime mme:gcttl:short] * 1000 + 999}]
+        wait_for_condition 100 20 {
+            [$B pexpiretime mme:gcttl:short] > 0
+        } else {
+            fail "the TTL did not reach B"
+        }
+        $B lpop mme:gcttl:short
+        mme_gc_passed $B [clock microseconds]
+        assert_morethan [status $B mvcc_key_clock_entries] 0
+        mme_gc_passed $B $end
+        wait_for_condition 100 50 {
+            [status $A mvcc_key_clock_entries] == 0 && [status $B mvcc_key_clock_entries] == 0
+        } else {
+            fail "the tombstone of the emptied key stays: [status $A mvcc_key_clock_entries] [status $B mvcc_key_clock_entries]"
+        }
+    }
+}
+}
