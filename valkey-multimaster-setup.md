@@ -1588,6 +1588,13 @@ How it works:
   primary of its cluster (heartbeats only, while no write of it moved there). Each primary sends the progress of the
   replica to its peer nodes in its relay claims, and keeps it for `repl-timeout` seconds after the link goes. The GC by
   progress of each peer node then waits for each writer replica of the peer cluster.
+- When the writer mode of a replica goes off while its writer link is down, or the replica restarts without it, the
+  writer link does not come back. The primary removes the writer origin of its replica when the replica is connected
+  (it sends `REPLCONF ACK`) without a writer link for `repl-timeout` seconds, or runs with another origin ID, and no
+  write of the replica waits on the primary for a peer cluster (`mm_cluster_writer_own_retired`). A replica with
+  writes that wait connects its writer link again each second, also with the writer mode off. Limit: a writer link that
+  the primary refuses while the replica link stays up (for example a new password on the primary only) counts as no
+  writer link.
 - A restart of a writer replica does a full sync. A shutdown (`SHUTDOWN`, SIGTERM) waits up to `shutdown-timeout`
   seconds until the primary acknowledged each write of the replica. Writes that the primary did not acknowledge before a
   crash of the replica, after that timeout or with `SHUTDOWN NOW` are lost (the log shows their count).
@@ -1598,7 +1605,7 @@ INFO fields (section `multimaster`): `mm_cluster_writer`, `mm_cluster_writer_rea
 `mm_cluster_writer_queued`, `mm_cluster_writer_parked`, `mm_cluster_writer_moved`, `mm_cluster_writer_echo_wait`,
 `mm_cluster_writer_echo_dropped`, `mm_cluster_writer_carried`, `mm_cluster_writer_links` (on a primary: the accepted
 links of writer replicas),
-`mm_cluster_writer_links_accepted`.
+`mm_cluster_writer_links_accepted`, `mm_cluster_writer_own_retired`.
 
 ## 11) Topologies and combinations
 

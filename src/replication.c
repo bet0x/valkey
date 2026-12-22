@@ -103,6 +103,7 @@ static void mmWriterCarryAck(valkeyUpstreamRuntime *runtime, const rreplayPendin
 static void mmWriterCarryReply(valkeyUpstreamRuntime *runtime, const char *p, size_t len);
 static int mmWriterFramesInFlight(void);
 static int mmWriterCarrying(void);
+static uint64_t mmWriterCarried(const char *origin, int *hold);
 static int mmWriterCarryActive(valkeyUpstreamRuntime *runtime);
 
 /* A standalone multi-master node with multi-master-peers (008 C13). With multi-master no the config has no effect. */
@@ -23864,7 +23865,10 @@ typedef struct mmWriterOrigin {
     int own;
     time_t record_time;
     time_t unlinked_since;
+    time_t idle_since; /* Own writer origin: start of the time that its node is a live replica of this node without a writer link of the origin, 0 if not. */
 } mmWriterOrigin;
+
+#define MM_WRITER_ALIVE_SECS 3
 
 static list *mm_writer_parked = NULL;
 static list *mm_writer_echo = NULL;
@@ -23874,6 +23878,7 @@ static unsigned long long mm_writer_frames = 0;
 static unsigned long long mm_writer_moved = 0;
 static unsigned long long mm_writer_echo_dropped = 0;
 static unsigned long long mm_writer_links_accepted = 0;
+static unsigned long long mm_writer_own_retired = 0;
 static dict *mm_writer_origins = NULL;
 static int mm_writer_cluster_linked = 0;
 
@@ -24885,11 +24890,46 @@ static long long mmWriterLinks(void) {
     return n;
 }
 
+/* The replica link of node (a cluster node ID) to this node, for its own writer origin: 0 if no replica link of the node
+ * is online and sent REPLCONF ACK in the last MM_WRITER_ALIVE_SECS seconds, 1 if such a link has the origin ID origin,
+ * 2 if it has another origin ID (a new process of the node with a new origin ID). */
+static int mmWriterReplicaState(const char *node, const char *origin) {
+    listIter li;
+    listNode *ln;
+    listRewind(server.replicas, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        client *r = listNodeValue(ln);
+        if (r->repl_data == NULL || r->repl_data->repl_state != REPLICA_STATE_ONLINE || r->repl_data->replica_nodeid == NULL ||
+            sdslen(r->repl_data->replica_nodeid) != CLUSTER_NAMELEN || strncasecmp(r->repl_data->replica_nodeid, node, CLUSTER_NAMELEN) ||
+            server.unixtime - r->repl_data->repl_ack_time > MM_WRITER_ALIVE_SECS)
+            continue;
+        return r->repl_data->replica_uuid && strcasecmp(r->repl_data->replica_uuid, origin) ? 2 : 1;
+    }
+    return 0;
+}
+
+/* Return 1 if the own writer origin w (its node is a replica of this node) can go: it has no writer link, no frame of it
+ * waits on this node for a peer cluster (mmWriterCarried()), and its node runs with another origin ID, or it was a
+ * live replica of this node without a writer link for repl-timeout seconds. A writer replica with queued frames
+ * connects its writer link again each second, also with the writer mode off, so its frames come before such a time. */
+static int mmWriterOwnOriginGone(const char *origin, mmWriterOrigin *w, int linked) {
+    int state = linked ? 0 : mmWriterReplicaState(w->node, origin);
+    if (state == 0)
+        w->idle_since = 0;
+    else if (w->idle_since == 0)
+        w->idle_since = server.unixtime;
+    if (state != 2 && (state == 0 || server.unixtime - w->idle_since <= server.repl_timeout)) return 0;
+    int hold = 0;
+    return mmWriterCarried(origin, &hold) == 0 && !hold;
+}
+
 /* Each second on a primary: a writer origin goes, with its progress, when it has no writer link and its node is not a
  * replica of this node: at once if its node is not a replica of this cluster, else after repl-timeout seconds. Until
  * then this node keeps its last claim, and its relay claims hold the GC by progress of the peer nodes for frames of
- * the origin that this node can still carry (008 C15 point 11). For a writer origin whose node is a replica, the relay
- * record (node ID of the replica, the peer IDs of this node) goes to the peer clusters with the own record (008 C14). */
+ * the origin that this node can still carry (008 C15 point 11). A writer origin of a replica of this node goes with
+ * mmWriterOwnOriginGone() (the writer mode of the replica went off, or it runs without it after a restart).
+ * For a writer origin whose node is a replica, the relay record (node ID of the replica, the peer IDs of this node)
+ * goes to the peer clusters with the own record (008 C14). */
 static void mmWriterOriginsCron(void) {
     if (mm_writer_origins == NULL || dictSize(mm_writer_origins) == 0) return;
     if (!mmClusterActive()) {
@@ -24912,9 +24952,14 @@ static void mmWriterOriginsCron(void) {
             w->unlinked_since = 0;
         else if (w->unlinked_since == 0)
             w->unlinked_since = server.unixtime;
-        if (!own && !linked && (!replica || server.unixtime - w->unlinked_since > server.repl_timeout)) {
+        int own_gone = own && mmWriterOwnOriginGone(origin, w, linked);
+        if (own_gone || (!own && !linked && (!replica || server.unixtime - w->unlinked_since > server.repl_timeout))) {
             mmOriginProgress *p = mmOriginProgressLookup(origin, 0);
-            if (p) mmClusterDropOrigin(origin, p, "its writer node has no writer link to this node and is not a replica of this node");
+            if (p)
+                mmClusterDropOrigin(origin, p,
+                                    own_gone ? "its writer node is a replica of this node without a writer link and without frames in flight"
+                                             : "its writer node has no writer link to this node and is not a replica of this node");
+            if (own_gone) mm_writer_own_retired++;
             dictDelete(mm_writer_origins, origin);
             mmRelayDecisionsReset();
             continue;
@@ -25023,11 +25068,12 @@ sds replicationMMClusterWriterInfo(sds info) {
                         "mm_cluster_writer_echo_dropped:%llu\r\n"
                         "mm_cluster_writer_carried:%d\r\n"
                         "mm_cluster_writer_links:%lld\r\n"
-                        "mm_cluster_writer_links_accepted:%llu\r\n",
+                        "mm_cluster_writer_links_accepted:%llu\r\n"
+                        "mm_cluster_writer_own_retired:%llu\r\n",
                         replicationMMClusterWriter(), replicationMMClusterWriterReady(), mm_writer_frames, queued,
                         mm_writer_parked ? listLength(mm_writer_parked) : 0, mm_writer_moved,
                         mm_writer_echo ? listLength(mm_writer_echo) : 0, mm_writer_echo_dropped, mmWriterCarrying(), mmWriterLinks(),
-                        mm_writer_links_accepted);
+                        mm_writer_links_accepted, mm_writer_own_retired);
 }
 
 /* The link to a node of a peer cluster for a Pub/Sub message: for SPUBLISH (slot >= 0) the link to the owner of the slot,

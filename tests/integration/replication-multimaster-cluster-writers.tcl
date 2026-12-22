@@ -464,6 +464,36 @@ tags {"multimaster external:skip cluster"} {
         }
     }
 
+    # Cluster A: R0 primary, R1 replica. Cluster B: R2 primary. R1 restarts without the writer mode, so its writer link
+    # does not come back: R0 removes the writer origin of R1, and the GC by progress of R0 and R2 goes on (008 C15).
+    mm_start_two_clusters 1 1 1 0 {} {
+        test "MM writer replica: a primary removes the writer origin of its replica that restarts without the writer mode" {
+            R 1 READONLY
+            foreach i {0 2} { R $i CONFIG SET repl-timeout 5 }
+            mm_wr_on {1}
+            set w [mm_wr_client 1]
+            assert_equal OK [$w SET own:1 v]
+            mm_wr_wait_digest {0 1 2} "a write of the writer replica"
+            $w close
+            set origin [getInfoProperty [R 1 INFO multimaster] mm_origin_id]
+            wait_for_condition 200 50 {
+                [lsearch [mm_wr_origin_ids 0] $origin] >= 0 && [s 0 mvcc_gc_progress_clock] > 0 && [s -2 mvcc_gc_progress_clock] > 0
+            } else {
+                fail "R0 has no progress of the writer origin, or no GC by progress: [R 0 INFO multimaster]"
+            }
+            restart_server -1 true false
+            wait_for_condition 200 50 { [s -1 master_link_status] eq "up" } else { fail "R1 did not sync after the restart" }
+            assert_equal 0 [mm_wr_ready 1]
+            set clock [s 0 mvcc_clock]
+            wait_for_condition 300 100 {
+                [lsearch [mm_wr_origin_ids 0] $origin] < 0 && [s 0 mvcc_gc_progress_clock] > $clock && [s -2 mvcc_gc_progress_clock] > $clock
+            } else {
+                fail "R0 keeps the writer origin of R1, or the GC by progress of R0 and R2 stops: [R 0 INFO multimaster]"
+            }
+            assert_equal 1 [getInfoProperty [R 0 INFO multimaster] mm_cluster_writer_own_retired]
+        }
+    }
+
     # Cluster A: R0 primary, R1 and R2 replicas. Cluster B: R3 primary.
     mm_start_two_clusters 1 2 1 0 {} {
         test "MM writer replica: the link to the primary is down" {
