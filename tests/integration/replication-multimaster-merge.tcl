@@ -1219,6 +1219,38 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 }
 }
 
+# After a cut of the network, the upstream A can keep the old forward link of B: B closed it, but A did not see the
+# close. The confirmation of the merge (+MMMERGED) must go on the new forward link of B, else B waits for it forever
+# (repair_pending=1, mm_status syncing). Here a client that registers as a forward link of the origin of B, before the
+# real link of B connects, takes the place of the old link.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    set nodeA [srv -1 client]
+    set nodeB [srv 0 client]
+
+    test {MM merge: a one-way upstream confirms the merge on the newest forward link of the sender} {
+        for {set k 0} {$k < 10} {incr k} {$nodeA set st:a:$k a$k}
+        for {set k 0} {$k < 20} {incr k} {$nodeB set st:b:$k b$k}
+        set stale [valkey [srv -1 host] [srv -1 port]]
+        assert_equal OK [$stale replconf capa rreplay-peer]
+        assert_equal OK [$stale replconf uuid [status $nodeB mm_origin_id]]
+        $nodeB replicaof add [srv -1 host] [srv -1 port]
+        wait_for_condition 300 100 {
+            [$nodeA dbsize] == 30 && [$nodeB dbsize] == 30 && [status $nodeA mm_first_contact_merges] == 1
+        } else {
+            fail "A did not merge the writes of B: [$nodeA dbsize] [$nodeB dbsize] [status $nodeA mm_first_contact_merges]"
+        }
+        wait_for_condition 100 100 {
+            [string first "repair_pending=0" [status $nodeB master_0]] >= 0 && [status $nodeB mm_status] eq {ok}
+        } else {
+            fail "B did not get the confirmation of the merge: [status $nodeB mm_status] [status $nodeB master_0]"
+        }
+        assert_equal 1 [status $nodeB mm_first_contact_requests]
+        $stale close
+    }
+}
+}
+
 start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
 start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
     set nodeA [srv -1 client]

@@ -25855,18 +25855,22 @@ static int mmMergeServedConfirm(const char *token, long long since_ms) {
  * for the reply to the next REPLCONF mm-first-contact of the peer. */
 static dict *mm_first_contact_merged = NULL;
 
-/* Return a forward link of origin that is connected to this node, or NULL. */
+/* Return the newest forward link of origin that is connected to this node, or NULL. After a cut of the network the
+ * old forward link of the peer can stay here for minutes: the peer closed it, but this node did not see the close and
+ * sent nothing on it since then. The peer then has a new forward link, and only that link brings a reply to the peer
+ * (for example +MMMERGED). The client ID grows with each new connection, so the highest ID is the newest link. */
 static client *mmPeerLinkOf(const char *origin) {
     listIter li;
     listNode *ln;
+    client *best = NULL;
     listRewind(server.clients, &li);
     while ((ln = listNext(&li)) != NULL) {
         client *c = listNodeValue(ln);
         if (clientIsRReplayPeerLink(c) && !c->flag.close_asap && c->repl_data->replica_uuid &&
-            !strcasecmp(c->repl_data->replica_uuid, origin))
-            return c;
+            !strcasecmp(c->repl_data->replica_uuid, origin) && (best == NULL || c->id > best->id))
+            best = c;
     }
-    return NULL;
+    return best;
 }
 
 /* A merge session from host:port completed. If it was for REPLCONF mm-first-contact, tell the peer with
