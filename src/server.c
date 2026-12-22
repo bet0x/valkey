@@ -5259,6 +5259,11 @@ int processCommand(client *c) {
     }
 
     sds mm_skew_err;
+    if (mm_writer_write && (mm_skew_err = replicationMMClusterWriterSkewRefusal()) != NULL) {
+        rejectCommandSds(c, mm_skew_err, 1);
+        return C_OK;
+    }
+
     if (is_write_command && !obey_client && !c->flag.replica && (mm_skew_err = replicationMMClockSkewRefusal()) != NULL) {
         rejectCommandSds(c, mm_skew_err, 1);
         return C_OK;

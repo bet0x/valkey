@@ -265,4 +265,38 @@ tags {"multimaster external:skip cluster"} {
             $w close
         }
     }
+
+    if {[mm_skew_shim] ne ""} {
+        set ::mm_wr_skew [tmpfile wr_skew]
+        # Cluster 0: R0 primary, R1 replica. Cluster 1: R2.
+        mm_start_cluster_chain_with_clock_skew $::mm_wr_skew {{1 1} {1 0}} {{0 1}} {} {
+            test "MM writer replica: a replica with a clock skew refuses the writes of its writer clients" {
+                R 1 READONLY
+                mm_wr_on {1}
+                set w [mm_wr_client 1]
+                assert_equal OK [$w SET sk:0 a]
+                R 1 CONFIG SET mm-max-clock-skew 1000
+                mm_skew_set "$::mm_wr_skew.[srv -1 pid]" 5000000
+                wait_for_condition 100 100 {
+                    [s -1 mm_clock_skew_refusing] == 1
+                } else {
+                    fail "the writer replica did not see its clock skew: [s -1 mm_clock_skew_us] us, [s -1 mm_clock_skew_peers] peers"
+                }
+                assert_error {*MMCLOCKSKEW*} {$w SET sk:1 b}
+                assert_error {*MMCLOCKSKEW*} {$w EVAL {return redis.call('SET', KEYS[1], 'c')} 1 sk:2}
+                assert_equal a [$w GET sk:0]
+                mm_skew_set "$::mm_wr_skew.[srv -1 pid]" 0
+                wait_for_condition 100 100 {
+                    [s -1 mm_clock_skew_refusing] == 0
+                } else {
+                    fail "the writer replica still refuses writes"
+                }
+                assert_equal OK [$w SET sk:3 d]
+                mm_wr_wait_digest {0 1 2} "writes after the clock skew"
+                assert_equal {} [R 2 GET sk:1]
+                assert_equal d [R 2 GET sk:3]
+                $w close
+            }
+        }
+    }
 }

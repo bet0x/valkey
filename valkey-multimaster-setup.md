@@ -1528,6 +1528,8 @@ How it works:
   origins, so the GC by progress of the peer clusters waits for them (section 10.2).
 - A restart of a writer replica does a full sync. Writes that the primary did not acknowledge before a crash of the
   replica are lost, as on a primary.
+- With `mm-max-clock-skew`, a writer replica compares its wall clock with the clock of its primary, and refuses the
+  writes of its writer clients (`-MMCLOCKSKEW`) while the skew is larger.
 
 INFO fields (section `multimaster`): `mm_cluster_writer`, `mm_cluster_writer_ready`, `mm_cluster_writer_frames`,
 `mm_cluster_writer_queued`, `mm_cluster_writer_parked`, `mm_cluster_writer_moved`, `mm_cluster_writer_echo_wait`,

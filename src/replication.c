@@ -8121,9 +8121,22 @@ static void mmClockSkewCron(void) {
     server.mm_clock_skew_refusing = refuse;
 }
 
+static sds mmClockSkewError(void);
+
 /* The error of a local write that the clock skew check refuses, or NULL if the node accepts local writes. */
 sds replicationMMClockSkewRefusal(void) {
-    if (!server.active_replica || !server.multi_master || server.mm_max_clock_skew == 0 || !server.mm_clock_skew_refusing) return NULL;
+    if (!server.active_replica || !server.multi_master) return NULL;
+    return mmClockSkewError();
+}
+
+/* The error of a write of a writer client on a writer replica that the clock skew check refuses, or NULL (008 C15). */
+sds replicationMMClusterWriterSkewRefusal(void) {
+    if (!replicationMMClusterWriter()) return NULL;
+    return mmClockSkewError();
+}
+
+static sds mmClockSkewError(void) {
+    if (server.mm_max_clock_skew == 0 || !server.mm_clock_skew_refusing) return NULL;
     server.mm_clock_skew_refused_writes++;
     long long skew = server.mm_clock_skew_us;
     return sdscatprintf(sdsempty(),
@@ -8161,7 +8174,10 @@ static int mmEpochHeartbeatValueLink(valkeyUpstreamRuntime *runtime, const unsig
 
 static void upstreamRuntimeSendClockHeartbeats(void) {
     if (!server.active_replica || !server.multi_master || server.upstream_runtime == NULL) {
-        server.mm_clock_skew_refusing = 0;
+        if (server.upstream_runtime && replicationMMClusterWriter())
+            mmClockSkewCron();
+        else
+            server.mm_clock_skew_refusing = 0;
         return;
     }
     mmClockSkewCron();
@@ -23406,6 +23422,13 @@ static void mmWriterHeartbeats(void) {
         size_t lens[] = {8, 8, (size_t)value_len};
         queueUpstreamForwardCommand(runtime->link_client, 3, argv, lens);
         runtime->mm_clock_sent++;
+        if (!runtime->mm_wallclock_unsupported) {
+            char wall[32];
+            int wall_len = snprintf(wall, sizeof(wall), "%lld", ustime());
+            const char *wargv[] = {"REPLCONF", "mm-wallclock", wall};
+            size_t wlens[] = {8, 12, (size_t)wall_len};
+            queueUpstreamForwardCommand(runtime->link_client, 3, wargv, wlens);
+        }
     }
 }
 
