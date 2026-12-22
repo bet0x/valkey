@@ -29277,6 +29277,41 @@ void replicationMMExpirePendingRun(void) {
     listRelease(l);
 }
 
+/* Give the key keyobj that a replayed write with the clock (ts, tie_break) wrote the TTL of its TTL register
+ * (mvccApplyKeyTTLRegister()), if the key exists and has an element entry. */
+static void mvccApplyKeyTTLRegisterOf(int dbid, robj *keyobj, uint64_t ts, const char *tie_break) {
+    serverDb *db = createDatabaseIfNeeded(dbid);
+    mvccKeyElems *e = mvccGetKeyElems(dbid, keyobj, 0);
+    if (e == NULL || e->expire == MVCC_EXPIRE_UNKNOWN || dbFind(db, objectGetVal(keyobj)) == NULL) return;
+    long long expire = e->expire;
+    if (expire != -1 && expire <= (long long)(ts / 1000) && mvccClockIsNewer(ts, tie_break, &e->meta)) return;
+    long long when = getExpire(db, keyobj);
+    if (when == expire) return;
+    mvccExpireHold hold = {.dbid = dbid};
+    if (when != -1 && replicationMMRules() && e->meta.ts <= mmExpireClock(when) && mvccClockIsNewer(e->meta.ts, e->meta.tie_break, &(mvccClock){ts, (char *)tie_break}))
+        mvccExpireHoldKey(&hold, keyobj);
+    if (expire == -1) {
+        mvccExecLocal(dbid, mvccArgv(2, "PERSIST", keyobj), 2);
+    } else {
+        robj **ttl = mvccArgv(3, "PEXPIREAT", keyobj);
+        ttl[2] = createStringObjectFromLongLong(expire);
+        mvccExecLocal(dbid, ttl, 3);
+    }
+    mvccExpireHoldEnd(&hold);
+}
+
+/* After a replayed partial write (MMOP) with the clock (ts, tie_break) of the key keyobj: give the key the TTL of its
+ * TTL register (mvccApplyKeyTTLRegisterOf()) at the clock of the newest entry of the log of the key, which made the
+ * current value. A late partial write that a rewind put before newer entries thus does not give the TTL to a key that a
+ * newer entry made after the expire. */
+static void mvccApplyOpTTLRegister(int dbid, robj *keyobj, uint64_t ts, const char *tie_break) {
+    uint64_t newest = mmOpsNewestClock(dbid, keyobj);
+    if (newest > ts)
+        mvccApplyKeyTTLRegisterOf(dbid, keyobj, newest, NULL);
+    else
+        mvccApplyKeyTTLRegisterOf(dbid, keyobj, ts, tie_break);
+}
+
 /* After a replayed write: give each written key that has an element entry the TTL of the last TTL write of the key (the
  * TTL register). The TTL part of the write can be older than that TTL write, the write can make a key that a DEL removed,
  * or the write replaces a key of another type (the TTL stays). A delete or an expire that is newer than the TTL write
@@ -29286,33 +29321,18 @@ void replicationMMExpirePendingRun(void) {
  * a delete before the write. If the TTL write is newer, the TTL applies: in clock order it came after the write. Then the
  * TTL that the write gave the key is held while the key gets the TTL of the register (mvccExpireHoldKey()), unless it
  * ended before the TTL write: in clock order the TTL write replaced it before it ended, so its end (now after the wall
- * time) does not expire the key. */
+ * time) does not expire the key. A replayed partial write (MMOP) applies the register of its key too
+ * (mvccApplyOpTTLRegister()): a ZINCRBY or HINCRBY that makes a key again after an element delete emptied it gets the
+ * TTL, as on the origin. */
 static void mvccApplyKeyTTLRegister(struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break) {
     if (cmd == NULL || dbid < 0) return;
-    serverDb *db = createDatabaseIfNeeded(dbid);
     getKeysResult result;
     initGetKeysResult(&result);
     int numkeys = getKeysFromCommandWithSpecs(cmd, argv, argc, GET_KEYSPEC_DEFAULT, &result);
     for (int i = 0; i < numkeys; i++) {
         int pos = result.keys[i].pos;
         if (pos < 0 || pos >= argc || (result.keys[i].flags & CMD_KEY_RO)) continue;
-        mvccKeyElems *e = mvccGetKeyElems(dbid, argv[pos], 0);
-        if (e == NULL || e->expire == MVCC_EXPIRE_UNKNOWN || dbFind(db, objectGetVal(argv[pos])) == NULL) continue;
-        long long expire = e->expire;
-        if (expire != -1 && expire <= (long long)(ts / 1000) && mvccClockIsNewer(ts, tie_break, &e->meta)) continue;
-        long long when = getExpire(db, argv[pos]);
-        if (when == expire) continue;
-        mvccExpireHold hold = {.dbid = dbid};
-        if (when != -1 && replicationMMRules() && e->meta.ts <= mmExpireClock(when) && mvccClockIsNewer(e->meta.ts, e->meta.tie_break, &(mvccClock){ts, (char *)tie_break}))
-            mvccExpireHoldKey(&hold, argv[pos]);
-        if (expire == -1) {
-            mvccExecLocal(dbid, mvccArgv(2, "PERSIST", argv[pos]), 2);
-        } else {
-            robj **ttl = mvccArgv(3, "PEXPIREAT", argv[pos]);
-            ttl[2] = createStringObjectFromLongLong(expire);
-            mvccExecLocal(dbid, ttl, 3);
-        }
-        mvccExpireHoldEnd(&hold);
+        mvccApplyKeyTTLRegisterOf(dbid, argv[pos], ts, tie_break);
     }
     getKeysFreeResult(&result);
 }
@@ -29644,6 +29664,7 @@ static int rreplayApplyPayload(client *c, struct serverCommand *payload_cmd, rob
         if (dbid < 0) return RREPLAY_APPLY_ERR;
         int r = mmOpsApplyFrame((int)dbid, payload_argv, payload_argc);
         if (r < 0) serverLog(LL_WARNING, "Invalid RREPLAY from primary: MMOP is not valid");
+        if (r > 0 && mvcc_ts > 0) mvccApplyOpTTLRegister((int)dbid, payload_argv[1], mvcc_ts, replay_tie_break);
         return r < 0 ? RREPLAY_APPLY_ERR : (r ? RREPLAY_APPLY_RELAY : RREPLAY_APPLY_STALE);
     }
     int plain_argc = 0;

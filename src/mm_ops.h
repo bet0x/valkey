@@ -44,6 +44,7 @@ typedef struct mmOpsCall {
 
 int mmOpsBeforeCall(struct client *c, mmOpsCall *mc);
 int mmOpsHasNewer(int dbid, struct serverObject *key, uint64_t ts, const char *tb);
+uint64_t mmOpsNewestClock(int dbid, struct serverObject *key);
 void replicationMMTtlWriteNote(struct serverCommand *cmd, struct serverObject **argv, int argc, int dbid);
 void mmOpsAfterCall(struct client *c, mmOpsCall *mc);
 void mmOpsPropagate(mmOpsCall *mc, int target, int slot);

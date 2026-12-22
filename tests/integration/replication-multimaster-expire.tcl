@@ -821,6 +821,37 @@ start_server {overrides {save {}}} {
         }
     }
 
+    foreach {cmd mk rm again} {
+        ZINCRBY {zadd %K% 1 a} {zrem %K% a} {zincrby %K% 8 b}
+        HINCRBY {hset %K% a 1} {hdel %K% a} {hincrby %K% b 8}
+        HINCRBYFLOAT {hset %K% a 1} {hdel %K% a} {hincrbyfloat %K% b 1.5}
+    } {
+        test "MM expire: a replayed $cmd that makes a key again after an element delete emptied it gets the TTL register" {
+            set k "mme:opttl:$cmd"
+            $A {*}[string map [list %K% $k] $mk]
+            $A pexpire $k 100000
+            wait_for_condition 100 20 {
+                [$B pexpiretime $k] == [$A pexpiretime $k]
+            } else {
+                fail "the TTL did not reach B"
+            }
+            $A {*}[string map [list %K% $k] $rm]
+            wait_for_condition 100 20 {
+                [$B exists $k] == 0
+            } else {
+                fail "the delete did not reach B"
+            }
+            $B {*}[string map [list %K% $k] $again]
+            wait_for_condition 100 20 {
+                [$A exists $k] == 1
+            } else {
+                fail "the write did not reach A"
+            }
+            assert_morethan [$B pexpiretime $k] 0
+            assert_equal [$B pexpiretime $k] [$A pexpiretime $k]
+        }
+    }
+
     test {MM expire: the GC removes the tombstone of an emptied key when its cutoff passed the TTL} {
         $A flushall
         wait_for_condition 100 20 {
