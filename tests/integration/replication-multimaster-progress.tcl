@@ -426,7 +426,7 @@ start_server {overrides {save {}}} {
         }
         assert_equal 0 [dict get [mm_progress $nodeC $idA] gap]
         assert_equal {v} [$nodeC get mm:repair:during]
-        verify_log_message 0 "*has this node as upstream on a one-way link. A merge of its data*is queued*" 0
+        verify_log_message 0 "*has this node as upstream on a one-way link and lost frames for this node. A merge session from it is queued*" 0
         verify_log_message 0 "*MM merge from peer*completed: its lost frames are repaired*" 0
         assert_equal $nodeB_port [status $nodeC master_port]
         assert_equal $nodeB_host [status $nodeC master_host]

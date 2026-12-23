@@ -274,6 +274,17 @@ replica of this node. A node without a primary also does a full sync with merge 
 REPLICAOF REMOVE and ADD again on both sides (a split and a join) each side gets the writes of the other side. Empty
 nodes (a new mesh) send no request.
 
+Each merge request of a node to an upstream (`REPLCONF mm-repair-request` or `REPLCONF mm-first-contact` on the
+forward link, `REPLICAOF` to an older version, `REPLCONF mm-repair` in cluster mode) comes after `REPLCONF mm-ask-reason <reason>`: `first-contact`, `lost-frames`,
+`restart` or `push`. The upstream logs the reason ("added this node as a new upstream: ... (first contact)", "lost
+frames for this node", and the same reason in "Changing the primary to peer ... for a full sync with merge (first
+contact)"), and counts the requests in INFO multimaster `mm_merge_asks_first_contact`, `mm_merge_asks_lost_frames`,
+`mm_merge_asks_restart` and `mm_merge_asks_push` (`mm_merge_asks_unknown`: a peer of an older version, which gives no
+reason). A sync that the upstream queues itself for a hole of the link (frames that the forward link does not carry)
+logs "a hole of the link" (its primary switch "repair of lost frames: a hole of the link"), and goes from the queue if the frames come on other links or with a merge before its sync
+starts. In a new mesh of nodes with keys (3 nodes, each with keys, each adds the two others) the setup does about 9
+full syncs, 5 of them merges with changes, in about 4 seconds.
+
 A one-way link (B has A as upstream, A does not have B) gets a merge session in place of the request: when the forward
 link of B to A is up for 5 seconds and A still has no forward link to B, B sends `REPLCONF mm-first-contact <host>:<port>`
 (the log of B shows "a one-way link"). A connects to B on a separate connection, gets an RDB of B (as `valkey-cli --rdb`)
@@ -304,8 +315,9 @@ The repair of lost frames on a one-way link uses the same merge session. When th
 drops frames (`rreplay-pending-max-entries`, `replay_fullsync_required=1` on the `master_<n>` line), and in step 2 of a
 restart repair of B (`mm_restart_repair`), B asks A with `REPLCONF mm-first-contact` in place of `REPLICAOF <B>`, so A
 does not add B as upstream and does not make B its primary. The log of B shows "it can miss frames of this node (a
-one-way link: the upstream does not have this node as upstream)"; the log of A shows "A merge of its data (its writes
-from before the link or lost frames) is queued" and "MM merge from peer ... completed: its lost frames are repaired".
+one-way link: the upstream does not have this node as upstream)"; the log of A shows "has this node as upstream on a
+one-way link and lost frames for this node. A merge session from it is queued" and "MM merge from peer ... completed:
+its lost frames are repaired".
 B waits until its forward link to A is up for 5 seconds (a link that waits for this repair asks the origin ID of A
 with `REPLCONF mm-origin` in its handshake), so a forward link of A to B can still come: a two-way link keeps the
 `REPLICAOF` request. Only a merge session that started after the request confirms it (`+MMMERGED`); `repair_pending`

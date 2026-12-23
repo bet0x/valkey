@@ -1127,6 +1127,66 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 }
 }
 
+proc mm_fc_setup_state {nodes} {
+    lmap n $nodes {list [$n dbsize] [status $n mm_digest] [status $n mm_repair_queue] [status $n mm_merge_in_progress] [status $n sync_full] [status $n mm_merge_replid_changes]}
+}
+
+# 1 when the nodes have the same data, no queued sync and no merge, and their state did not change for 20 calls.
+proc mm_fc_setup_done {nodes} {
+    global mm_fc_last mm_fc_stable
+    set now [mm_fc_setup_state $nodes]
+    set ok [expr {[lsort -unique [lmap n $nodes {$n dbsize}]] eq {61} && [llength [lsort -unique [lmap n $nodes {status $n mm_digest}]]] == 1 &&
+                  [lsort -unique [lmap n $nodes {status $n mm_repair_queue}]] eq {0} && [lsort -unique [lmap n $nodes {status $n mm_merge_in_progress}]] eq {0}}]
+    if {$ok && [info exists mm_fc_last] && $now eq $mm_fc_last} {incr mm_fc_stable} else {set mm_fc_stable 0}
+    set mm_fc_last $now
+    expr {$mm_fc_stable >= 20}
+}
+
+# A new mesh of 3 nodes that each have keys before the links (each node adds the two others). Each node asks each new
+# upstream to merge from it (first contact). The ask tells its reason (REPLCONF mm-ask-reason): the receiver logs and
+# counts a first contact, not lost frames. The setup is a bounded chain of merges and full syncs.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    set nodes [list [srv -2 client] [srv -1 client] [srv 0 client]]
+    set addrs [list [srv -2 host] [srv -2 port] [srv -1 host] [srv -1 port] [srv 0 host] [srv 0 port]]
+
+    test {MM merge: the setup of a mesh with keys before the links asks for first contact merges and ends after a bounded number of syncs} {
+        foreach n $nodes i {0 1 2} {
+            for {set k 1} {$k <= 20} {incr k} {$n set "fcs:$i:$k" v$k}
+            $n set fcs:common $i
+        }
+        foreach {i j} {0 1 0 2 1 0 1 2 2 0 2 1} {
+            [lindex $nodes $i] replicaof add [lindex $addrs [expr {2 * $j}]] [lindex $addrs [expr {2 * $j + 1}]]
+        }
+        wait_for_condition 300 100 {
+            [mm_fc_setup_done $nodes]
+        } else {
+            fail "the setup did not end: [mm_fc_setup_state $nodes]"
+        }
+        set asks 0
+        foreach n $nodes lvl {-2 -1 0} {
+            assert_equal 0 [count_log_message $lvl "lost frames for this node"]
+            assert_equal 0 [status $n mm_merge_asks_lost_frames]
+            assert_equal 0 [status $n mm_merge_asks_unknown]
+            incr asks [status $n mm_merge_asks_first_contact]
+        }
+        assert_morethan_equal $asks 3
+        assert_morethan [expr {[count_log_message -2 "(first contact)"] + [count_log_message -1 "(first contact)"] + [count_log_message 0 "(first contact)"]}] 0
+        set full 0
+        set replids 0
+        foreach n $nodes {
+            incr full [status $n sync_full]
+            incr replids [status $n mm_merge_replid_changes]
+        }
+        assert_range $full 3 12
+        assert_range $replids 3 6
+        assert_equal 1 [llength [lsort -unique [lmap n $nodes {$n get fcs:common}]]]
+    }
+}
+}
+}
+
 proc mm_one_way_state {nodes} {
     lmap n $nodes {list [$n dbsize] [status $n mm_digest] [status $n mm_status] [status $n mm_first_contact_merges] [status $n mm_first_contact_requests]}
 }

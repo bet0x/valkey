@@ -1385,6 +1385,14 @@ typedef struct replicaCompressionState {
     long long uncompressed_bytes;    /* Completed batches, for INFO replication. */
 } replicaCompressionState;
 
+/* Multi-master: the reason of a merge ask of a peer (REPLCONF mm-ask-reason before mm-repair-request or REPLICAOF,
+ * mm-first-contact or mm-repair on its forward link). NONE: a peer of an older version, which gives no reason. */
+#define MM_ASK_NONE 0
+#define MM_ASK_FIRST_CONTACT 1
+#define MM_ASK_LOST_FRAMES 2
+#define MM_ASK_RESTART 3
+#define MM_ASK_PUSH 4
+
 /* Multi-master flow control: the state of one link of this node to a peer (replicationMMFlowCron()). */
 typedef struct mmFlowSource {
     int state;            /* 0: below the high marks, 1: above a mark (the mesh holds its writes), 2: no progress (ignored) */
@@ -1435,6 +1443,7 @@ typedef struct ClientReplicationData {
     sds replica_uuid;                        /* Optionally given by REPLCONF uuid */
     sds mm_merge_cover;                      /* PSYNC MM-COVER: the cover of each origin of the replica, for a filtered RDB. */
     unsigned long long mm_moved_id;          /* REPLCONF mm-moved: the next frame with this replay id was moved from another node. */
+    int mm_ask_reason;                       /* REPLCONF mm-ask-reason: the reason of the next merge ask on this forward link (MM_ASK_*). */
     int mm_writer;                           /* REPLCONF mm-writer: 1 for a writer replica of this cluster, 2 for a writer replica of this node. */
     long long mm_writer_state_ms;            /* REPLCONF ACK MM-WRITER on a replica link: mstime() of the last report, 0 if none. */
     int mm_writer_state_mode;                /* REPLCONF ACK MM-WRITER: 1 if the writer mode of the replica is on. */
@@ -2000,6 +2009,7 @@ typedef struct valkeyUpstreamRuntime {
     int merge_push;                              /* 1 while the repair request is a merge push: a merge of this node brought writes that this upstream can lack. */
     int mm_session_unsupported;                  /* 1 if this upstream replied with an error to REPLCONF mm-first-contact. Reset on each new link. */
     int mm_repair_request_unsupported;           /* 1 if this upstream does not know REPLCONF mm-repair-request (an older version): the repair request uses REPLICAOF. Reset on each new link. */
+    int mm_ask_reason_unsupported;               /* 1 if this upstream replied with an error to REPLCONF mm-ask-reason. Reset on each new link. */
     long long repair_sent_ms;                    /* Cluster mode: time of the last REPLCONF mm-repair to the peer. Standalone: time of the first REPLCONF mm-first-contact of the request. */
     sds merged_token;                            /* Cluster mode: token of a merge from the peer that completed, to confirm with REPLCONF mm-merged on each new link until +MMMERGEDACK. */
     list *replay_pending_frames;                 /* Pending outbound replay frames awaiting ACK on peer-forward links. */
@@ -2825,6 +2835,7 @@ struct valkeyServer {
     unsigned long long mm_first_contact_requests;                /* Merge requests to new upstreams for the writes from before the link. */
     unsigned long long mm_readd_continued;                       /* Re-added upstreams of the same process that continued their link without a merge. */
     unsigned long long mm_first_contact_merges;                  /* Merge sessions from peers that have this node as upstream on a one-way link (REPLCONF mm-first-contact: older writes or lost frames). */
+    unsigned long long mm_merge_asks[5];                         /* Merge asks of peers that this node got (mm-repair-request or REPLICAOF on a forward link, mm-first-contact, mm-repair), by reason (MM_ASK_*). */
     unsigned long long mm_restart_merge_requests;                /* Merge requests to one-way upstreams whose new process lost own frames that it acknowledged (+MMDATAFRESH). */
     unsigned long long mm_merge_push_requests;                   /* Merge pushes: requests to upstreams to merge from this node after a merge with changes. */
     int mm_own_replid;                                           /* 1 if server.replid is the own ID of this node (MM): no other node has this history. */
