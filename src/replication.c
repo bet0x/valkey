@@ -7547,9 +7547,11 @@ static void mmDataRunsMergeFailed(void) {
  * a forward link of this node gets the data of this node at the fork, and each frame that this node processes after the
  * fork goes on that link (or ends its data run). So each origin without a data run on that link gets one at the fork,
  * with the data cover of the origin as the base (the RDB has these writes), for that process of the replica (its
- * mm-echo-skip boot). These runs need the full sync: the upstream takes their claims only after it merged this RDB (its
- * replication ID and offset, mm_relay_sync). The runs of the link stay if the process of the replica is the same (a
- * merge does not remove data). Not for a save without a fork (it is not a snapshot of one point). */
+ * mm-echo-skip boot). A merge session of the upstream (REPLCONF mm-merge <origin>) does the same for the process of the
+ * upstream that the runs of the link hold for (no runs if it is not known yet): the upstream merges this RDB, and an
+ * other process of it ignores the claims. These runs need the full sync: the upstream takes their claims only after it
+ * merged this RDB (its replication ID and offset, mm_relay_sync). The runs of the link stay if the process of the replica
+ * is the same (a merge does not remove data). Not for a save without a fork (it is not a snapshot of one point). */
 void replicationMMDataRunsForked(int req, int rdbver, compressionAlgo compr) {
     if (!server.active_replica || !server.multi_master || mmClusterProto() || server.upstream_runtime == NULL) return;
     listIter li;
@@ -7558,29 +7560,32 @@ void replicationMMDataRunsForked(int req, int rdbver, compressionAlgo compr) {
     while ((ln = listNext(&li)) != NULL) {
         client *replica = listNodeValue(ln);
         ClientReplicationData *rd = replica->repl_data;
-        if (rd == NULL || rd->repl_state != REPLICA_STATE_WAIT_BGSAVE_END || !isReplicaInCohort(replica, req, rdbver, compr) ||
-            rd->replica_uuid == NULL || rd->mm_skip_boot == 0)
+        if (rd == NULL || rd->repl_state != REPLICA_STATE_WAIT_BGSAVE_END || !isReplicaInCohort(replica, req, rdbver, compr))
             continue;
+        int session = (rd->replica_req & REPLICA_REQ_MM_MERGE) && rd->mm_merge_origin != NULL;
+        sds uuid = session ? rd->mm_merge_origin : rd->replica_uuid;
+        if (uuid == NULL || (!session && rd->mm_skip_boot == 0)) continue;
         listIter ri;
         listNode *rn;
         listRewind(server.upstream_runtime, &ri);
         while ((rn = listNext(&ri)) != NULL) {
             valkeyUpstreamRuntime *runtime = listNodeValue(rn);
-            if (runtime == NULL || runtime->peer_origin_id == NULL || strcasecmp(runtime->peer_origin_id, rd->replica_uuid)) continue;
+            if (runtime == NULL || runtime->peer_origin_id == NULL || strcasecmp(runtime->peer_origin_id, uuid)) continue;
+            if (session && runtime->mm_relay_boot == 0) continue;
             if (runtime->mm_data_runs == NULL) runtime->mm_data_runs = dictCreate(&mmCoverRunDictType);
-            if (runtime->mm_relay_boot != rd->mm_skip_boot) dictEmpty(runtime->mm_data_runs, NULL);
+            if (!session && runtime->mm_relay_boot != rd->mm_skip_boot) dictEmpty(runtime->mm_data_runs, NULL);
             dictIterator *di = dictGetIterator(server.mm_origin_progress);
             dictEntry *de;
             while ((de = dictNext(di)) != NULL) {
                 sds origin = dictGetKey(de);
                 if (sdslen(origin) != CONFIG_RUN_ID_SIZE || !strcasecmp(origin, server.mm_origin_id) ||
-                    !strcasecmp(origin, rd->replica_uuid) || dictFind(runtime->mm_data_runs, origin) != NULL)
+                    !strcasecmp(origin, uuid) || dictFind(runtime->mm_data_runs, origin) != NULL)
                     continue;
                 dictEntry *re = dictAddRaw(runtime->mm_data_runs, sdsdup(origin), NULL);
                 if (re) dictSetUnsignedIntegerVal(re, (((mmOriginProgress *)dictGetVal(de))->dcover & ~MM_DATA_RUN_SYNC) | MM_DATA_RUN_SYNC);
             }
             dictReleaseIterator(di);
-            runtime->mm_relay_boot = rd->mm_skip_boot;
+            if (!session) runtime->mm_relay_boot = rd->mm_skip_boot;
             sdsfree(runtime->mm_relay_sync);
             runtime->mm_relay_sync = sdscatprintf(sdsempty(), "%s:%lld", server.replid, server.primary_repl_offset);
             sdsfree(runtime->mm_relay_sent);
@@ -29401,6 +29406,7 @@ void freeClientReplicationData(client *c) {
     sdsfree(c->repl_data->replica_addr);
     sdsfree(c->repl_data->replica_uuid);
     sdsfree(c->repl_data->mm_merge_cover);
+    sdsfree(c->repl_data->mm_merge_origin);
     if (c->repl_data->mm_data_tags) dictRelease(c->repl_data->mm_data_tags);
     sdsfree(c->repl_data->replica_nodeid);
     zfree(c->repl_data);
@@ -29888,7 +29894,8 @@ void replconfCommand(client *c) {
                 return;
             }
             mmClusterMergeSessionStarted(origin, value + CONFIG_RUN_ID_SIZE + 1);
-            sdsfree(origin);
+            sdsfree(c->repl_data->mm_merge_origin);
+            c->repl_data->mm_merge_origin = origin;
             c->flag.repl_rdbonly = 1;
             c->repl_data->replica_req |= REPLICA_REQ_MM_MERGE;
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "mm-merge-cover")) {

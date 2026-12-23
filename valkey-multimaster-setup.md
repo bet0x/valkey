@@ -1203,7 +1203,7 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
     `mm-data-merged`). The upstream moves its data cover to the data cover of the relay if its own data cover is at the
     base. The claim holds for one process of the upstream (reply `+MMRELAYDATA <boot>`, asked on each new link before its
     first frame). A new link before that reply keeps the runs while each of their frames is still in the queue of the
-    link (the queue sends them again to the process that answers). A full sync of the upstream from the relay starts the runs again. An older upstream replies with an error and gets no claims.
+    link (the queue sends them again to the process that answers). A full sync of the upstream from the relay, or a merge session of the upstream from the relay (a repair), starts the runs again. An older upstream replies with an error and gets no claims.
     `INFO multimaster`: `data_cover` in each `mm_origin_<n>` line, `mm_data_cover_own`, `mm_data_cover_stream` (1: the stream of the primary raises it),
     `mm_data_cover_unanchored` (direct links without `mm-data-from`), `mm_data_cover_floor_unknown`, `mm_data_epoch`,
     `mm_data_epoch_primary`, `mm_data_cover_link_raises`, `mm_data_cover_merge_raises`, `mm_data_cover_stream_raises`,

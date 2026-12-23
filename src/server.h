@@ -1449,6 +1449,7 @@ typedef struct ClientReplicationData {
     char *replica_addr;                      /* Optionally given by REPLCONF ip-address */
     sds replica_uuid;                        /* Optionally given by REPLCONF uuid */
     sds mm_merge_cover;                      /* PSYNC MM-COVER: the cover of each origin of the replica, for a filtered RDB. */
+    sds mm_merge_origin;                     /* REPLCONF mm-merge: the origin ID of the node of a merge session. */
     unsigned long long mm_moved_id;          /* REPLCONF mm-moved: the next frame with this replay id was moved from another node. */
     int mm_ask_reason;                       /* REPLCONF mm-ask-reason: the reason of the next merge ask on this forward link (MM_ASK_*). */
     int mm_writer;                           /* REPLCONF mm-writer: 1 for a writer replica of this cluster, 2 for a writer replica of this node. */
