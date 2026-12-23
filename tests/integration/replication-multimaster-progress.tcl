@@ -1365,9 +1365,7 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 # In a chain A->B->C, C gets the frames of A only from B (P, the primary of C, has no other link). B tells C the data
 # cover of A that its frames on the link carry (REPLCONF mm-relay-data): the data cover of A on C moves without a merge,
 # and a repair of the frames that B lost for C sends only the keys of the lost frames.
-# The test waits for the claims of C on P before it closes the links of C: the runs of a link hold only after the
-# upstream told its process (+MMRELAYDATA, asked at the first clock heartbeat of the link), and a new link before that
-# ends them. B writes only once, so its run does not start again, and the full sync of P from C then has all keys.
+# The test waits for the claims of C on P before it closes the links of C, so the full sync of P from C is filtered.
 proc mm_rd_cover_at_max {r id} {
     set p [mm_progress $r $id]
     expr {[dict exists $p data_cover] && [dict get $p max_clock] > 0 && [dict get $p data_cover] >= [dict get $p max_clock]}
@@ -2303,6 +2301,57 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         wait_for_log_messages 0 [list "*$msg*"] $loglines 100 100
         assert_equal 1 [count_log_message 0 $msg]
     }
+}
+}
+
+# A relay asks the process of its upstream (+MMRELAYDATA) at the link up, before the first frame. If the link closes
+# before the reply, the data runs stay over the new link while each of their frames is still in the queue: the queue
+# sends them again to the process that answers on the new link. Before, the new link ended the runs, and an origin that
+# wrote once never got a new run: the data cover of it on the upstream stayed 0. Chain B -> C -> P; P sleeps while the
+# first link of C to P comes up and carries the write of B, and C closes that link before P can reply.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    set nodeP [srv -2 client]
+    set nodeP_host [srv -2 host]
+    set nodeP_port [srv -2 port]
+    set nodeB [srv -1 client]
+    set nodeB_host [srv -1 host]
+    set nodeB_port [srv -1 port]
+    set nodeC [srv 0 client]
+    set nodeC_host [srv 0 host]
+    set nodeC_port [srv 0 port]
+
+    test {MM relay data: the data runs stay over a new link that comes before the upstream told its process} {
+        $nodeB replicaof add $nodeC_host $nodeC_port
+        wait_for_condition 100 100 {
+            [mm_upstream_line_field $nodeB $nodeC_host $nodeC_port state] eq {up}
+        } else {
+            fail "the forward link of B to C did not connect"
+        }
+        set sleeper [valkey_deferring_client -2]
+        $sleeper debug sleep 4
+        set loglines [count_log_lines 0]
+        $nodeC replicaof add $nodeP_host $nodeP_port
+        wait_for_log_messages 0 [list "*Connected multi-master peer forwarding link to $nodeP_host:$nodeP_port*"] $loglines 50 20
+        $nodeB set mm:rk:b b
+        wait_for_condition 50 20 {
+            [$nodeC get mm:rk:b] eq {b} && [mm_upstream_line_field $nodeC $nodeP_host $nodeP_port replay_pending_frames] >= 1
+        } else {
+            fail "C did not relay the write of B: [mm_upstream_line $nodeC $nodeP_host $nodeP_port]"
+        }
+        $nodeC client kill addr "$nodeP_host:$nodeP_port"
+        assert_equal OK [$sleeper read]
+        $sleeper close
+        set idB [mm_origin_id $nodeB]
+        wait_for_condition 100 100 {
+            [$nodeP get mm:rk:b] eq {b} && [mm_rd_cover_at_max $nodeP $idB]
+        } else {
+            fail "the data cover of B on P did not get to its write: [mm_progress $nodeP $idB]"
+        }
+        assert_morethan [status $nodeC mm_data_cover_relay_runs_kept] 0
+    }
+}
 }
 }
 

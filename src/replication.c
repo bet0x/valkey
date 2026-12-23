@@ -227,6 +227,7 @@ static struct {
     unsigned long long relay_raises;
     unsigned long long relay_claims;
     unsigned long long relay_ignored;
+    unsigned long long relay_runs_kept;
     dict *relay_synced;
     unsigned long long aof_records;
     unsigned long long aof_loaded;
@@ -630,9 +631,11 @@ static void upstreamRuntimeOwnQueueLost(valkeyUpstreamRuntime *runtime) {
 }
 
 /* The head entry ln of the replay queue leaves it (ACK, -MMMOVED, queue cap): keep the count of applied entries, and the
- * clock of an own frame that left without an ACK (lost: upstreamRuntimeOwnDataLost()). */
+ * clock of an own frame that left without an ACK (lost: upstreamRuntimeOwnDataLost()). While the process of the upstream
+ * is not known, the data runs then do not stay over a new link (upstreamRuntimeRelayLinkUp()). */
 static void upstreamRuntimeHeadLeaves(valkeyUpstreamRuntime *runtime, listNode *ln, int lost) {
     rreplayPendingFrame *entry = listNodeValue(ln);
+    if (runtime->mm_relay_boot == 0) runtime->mm_relay_runs_left = 1;
     if (entry && lost && !mmClusterProto() && server.active_replica && server.multi_master)
         upstreamRuntimeOwnDataLost(runtime, mmFrameOwnClock(entry->frame));
     if (entry && entry->applied) {
@@ -729,18 +732,27 @@ static void upstreamRuntimeApplied(valkeyUpstreamRuntime *runtime, const char *v
 
 static void mmCoverForgetOrigin(sds origin);
 
-/* A new forward link to the upstream of runtime. If the process of the upstream is not known (+MMRELAYDATA), the data
- * runs end: frames on an earlier link can have gone to an earlier process. A known process is asked again on the new
- * link (upstreamRuntimeSendRelayData()): the upstream can have restarted. */
+/* A new forward link to the upstream of runtime. The link asks the process of the upstream before its first frame
+ * (upstreamRuntimeAskRelayBoot()), so the reply +MMRELAYDATA comes before each ACK of the link. If the process is not
+ * known, the data runs stay only if each of their frames is still in the queue (mm_relay_runs_left 0): the queue sends
+ * them again on this link, to the process that answers here. Else they end: frames on an earlier link can have gone to
+ * an earlier process. A known process is asked again: the upstream can have restarted. */
 static void upstreamRuntimeRelayLinkUp(valkeyUpstreamRuntime *runtime) {
     runtime->mm_relay_data_unsupported = 0;
     runtime->mm_relay_boot_seen = 0;
     sdsfree(runtime->mm_relay_sent);
     runtime->mm_relay_sent = NULL;
-    if (runtime->mm_relay_boot == 0 && runtime->mm_data_runs) dictEmpty(runtime->mm_data_runs, NULL);
+    if (runtime->mm_relay_boot == 0 && runtime->mm_data_runs && dictSize(runtime->mm_data_runs) > 0) {
+        if (runtime->mm_relay_runs_left)
+            dictEmpty(runtime->mm_data_runs, NULL);
+        else
+            mm_dcover.relay_runs_kept++;
+    }
+    runtime->mm_relay_runs_left = 0;
 }
 
 static void mmDataRunNote(valkeyUpstreamRuntime *runtime, sds origin, int carried);
+static void upstreamRuntimeAskRelayBoot(valkeyUpstreamRuntime *runtime);
 static void mmDataRunsEnd(const char *origin);
 static void mmDataRelayBoot(valkeyUpstreamRuntime *runtime, const char *buf, size_t len);
 static long long mmFlowNow(void);
@@ -2872,6 +2884,7 @@ static void connectConfiguredUpstreamForwardLink(connection *conn) {
         serverLog(LL_NOTICE, "Connected writer replica forward link to %s:%d", runtime->host, runtime->port);
         return;
     }
+    upstreamRuntimeAskRelayBoot(runtime);
     upstreamRuntimeAnnounceFrom(runtime);
     upstreamRuntimeRequestPeerFullResync(runtime);
     mmClusterSendMerged(runtime);
@@ -3320,7 +3333,7 @@ static void mmLinkDataLoad(const rdbSaveInfo *rsi) {
             runtime->mm_relay_sync = strcmp(argv[4], "-") ? sdsdup(argv[4]) : NULL;
             if (runtime->mm_data_runs) dictEmpty(runtime->mm_data_runs, NULL);
             int count = 0;
-            sds *entries = sdslen(argv[5]) ? sdssplitlen(argv[5], sdslen(argv[5]), ",", 1, &count) : NULL;
+            sds *entries = sdslen(argv[5]) && runtime->mm_relay_boot != 0 ? sdssplitlen(argv[5], sdslen(argv[5]), ",", 1, &count) : NULL;
             for (int k = 0; entries && k < count; k++) {
                 sds e = entries[k];
                 if (sdslen(e) < CONFIG_RUN_ID_SIZE + 2 || e[CONFIG_RUN_ID_SIZE] != ':' || !mmLinkIdIsValid(e, CONFIG_RUN_ID_SIZE)) continue;
@@ -7368,10 +7381,12 @@ static void mmFrameClockMerged(const rdbSaveInfo *rsi) {
  * highest clock of its writes: the max_clock of the mm-cover and mm-forgotten entries, the data cover of the
  * mm-data-cover entry, the merged clock of the mm-data-merged entry, and the frame clock of the sender for its own
  * writes. The run floor of the sender, or the clock of an RDB without mm-cover or mm-data-merged (an older version),
- * raises all runs. */
+ * raises all runs. The runs of the link of the sender then count on the process that served the RDB: if that process
+ * is not known, they do not stay over a new link. */
 static void mmDataRunsMerged(const rdbSaveInfo *rsi, valkeyUpstreamRuntime *skip) {
     mmFrameClockMerged(rsi);
     if (rsi == NULL || !server.active_replica || !server.multi_master || mmClusterProto()) return;
+    if (skip && skip->mm_relay_boot == 0) skip->mm_relay_runs_left = 1;
     char origin[CONFIG_RUN_ID_SIZE + 1];
     if (rsi->mm_origin_id[0] != '\0') mmDataRunsMergedOrigin(rsi->mm_origin_id, mmRdbFrameClock(rsi), skip, 0);
     int nparts = 0, cover = 0;
@@ -7513,9 +7528,8 @@ static sds mmDataRelayClaim(valkeyUpstreamRuntime *runtime) {
 /* Send the claim of the data runs on the link of runtime (REPLCONF mm-relay-data), only when all frames for the link
  * were sent: the upstream processes them before the claim. With force (the clock heartbeat) also an unchanged claim,
  * and the claim without entries while the upstream did not tell its process on this link (its reply +MMRELAYDATA tells
- * it). A process from the RDB of a clean shutdown or from an earlier link is thus checked at the first heartbeat of the
- * link, not at the first claim with entries. Else only a changed claim, at most each MM_DATA_RELAY_MS. Not to an
- * upstream of an older version. */
+ * it; the first ask goes at the link up, upstreamRuntimeAskRelayBoot()). Else only a changed claim, at most each
+ * MM_DATA_RELAY_MS. Not to an upstream of an older version. */
 static void upstreamRuntimeSendRelayData(valkeyUpstreamRuntime *runtime, int force, long long now) {
     if (!server.active_replica || !server.multi_master || mmClusterProto() || runtime == NULL || runtime->mm_relay_data_unsupported ||
         !upstreamRuntimeLinkIsUp(runtime) || runtime->replay_fullsync_required || runtime->replay_dropped_inflight > 0 ||
@@ -7538,6 +7552,19 @@ static void upstreamRuntimeSendRelayData(valkeyUpstreamRuntime *runtime, int for
     if (!empty) mm_dcover.relay_claims++;
 }
 
+/* Ask the process of the upstream on the new link of runtime: a claim without entries (it asserts nothing), sent after
+ * the handshake and before the first frame of the link. Its reply +MMRELAYDATA then comes before each ACK of the link. */
+static void upstreamRuntimeAskRelayBoot(valkeyUpstreamRuntime *runtime) {
+    if (!server.active_replica || !server.multi_master || mmClusterProto() || runtime->link_client == NULL) return;
+    sds ask = sdscatprintf(sdsempty(), "%llu|%s|", runtime->mm_relay_boot, runtime->mm_relay_sync ? runtime->mm_relay_sync : "-");
+    const char *argv[] = {"REPLCONF", "mm-relay-data", ask};
+    size_t lens[] = {8, 13, sdslen(ask)};
+    queueUpstreamForwardCommand(runtime->link_client, 3, argv, lens);
+    sdsfree(runtime->mm_relay_sent);
+    runtime->mm_relay_sent = ask;
+    runtime->mm_relay_sent_ms = mmFlowNow();
+}
+
 /* Send the changed claims of the data runs of each link (upstreamRuntimeSendRelayData()), before each sleep of the event
  * loop: no command runs, so each frame that this node processed went to the queues of the links. */
 static void upstreamRuntimeSendRelayDataAll(long long now) {
@@ -7557,6 +7584,7 @@ static void mmDataRelayBoot(valkeyUpstreamRuntime *runtime, const char *buf, siz
     unsigned long long boot = 0;
     if (!string2ull(buf, len, &boot) || boot == 0) return;
     runtime->mm_relay_boot_seen = 1;
+    runtime->mm_relay_runs_left = 0;
     if (boot == runtime->mm_relay_boot) return;
     int known = runtime->mm_relay_boot != 0;
     runtime->mm_relay_boot = boot;
@@ -8470,12 +8498,12 @@ sds replicationMMDataCoverInfo(sds info) {
                         "mm_data_cover_own:%llu\r\nmm_data_cover_stream:%d\r\nmm_data_cover_unanchored:%lu\r\nmm_data_cover_floor_unknown:%d\r\n"
                         "mm_data_epoch:%s\r\nmm_data_epoch_primary:%s\r\n"
                         "mm_data_cover_link_raises:%llu\r\nmm_data_cover_merge_raises:%llu\r\nmm_data_cover_stream_raises:%llu\r\n"
-                        "mm_data_cover_relay_raises:%llu\r\nmm_data_cover_relay_claims:%llu\r\nmm_data_cover_relay_ignored:%llu\r\n"
+                        "mm_data_cover_relay_raises:%llu\r\nmm_data_cover_relay_claims:%llu\r\nmm_data_cover_relay_ignored:%llu\r\nmm_data_cover_relay_runs_kept:%llu\r\n"
                         "mm_data_cover_aof_records:%llu\r\nmm_data_cover_aof_loaded:%llu\r\nmm_data_cover_fresh_asks:%llu\r\n"
                         "mm_data_gen:%llu\r\nmm_data_gen_synced:%llu\r\nmm_data_floor:%llu\r\nmm_data_tag_clamps:%llu\r\nmm_data_tag_caps:%llu\r\n",
                         (unsigned long long)mmDataCoverOwn(), mm_dcover.primary_epoch[0] != '\0', mmDataCoverUnanchored(),
                         mm_dcover.floor_unknown, mmDataEpoch(), mm_dcover.primary_epoch[0] ? mm_dcover.primary_epoch : "-", mm_dcover.link_raises, mm_dcover.merge_raises, mm_dcover.stream_raises,
-                        mm_dcover.relay_raises, mm_dcover.relay_claims, mm_dcover.relay_ignored, mm_dcover.aof_records, mm_dcover.aof_loaded,
+                        mm_dcover.relay_raises, mm_dcover.relay_claims, mm_dcover.relay_ignored, mm_dcover.relay_runs_kept, mm_dcover.aof_records, mm_dcover.aof_loaded,
                         mm_dcover.fresh_asks, (unsigned long long)mm_dcover.own_gen,
                         atomic_load_explicit(&mm_node_gen_synced, memory_order_relaxed), (unsigned long long)mm_dcover.own_floor,
                         mm_dcover.clamps, mm_dcover.tag_caps);
