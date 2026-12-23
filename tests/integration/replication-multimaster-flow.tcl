@@ -2743,3 +2743,62 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
     }
 }
 }
+
+# A and B replicate from each other. B stops (SIGSTOP) and A finds B stalled. Then the forward link of A to B connects
+# again: the kernel of B accepts it, but B cannot tell its origin ID on it. Flow control matches the new link to B with
+# the origin ID of the last link until B tells it, so the link of a stalled peer does not hold the writes. Before, the
+# link had no peer until the reply to its first heartbeat: its apply lag held all writes of A until the link itself
+# had no ACK for 2 s.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    set A [srv -1 client]
+    set B [srv 0 client]
+    set B_host [srv 0 host]
+    set B_port [srv 0 port]
+    foreach n [list $A $B] { $n select 9 }
+    mmf_mesh [list [list $A [srv -1 host] [srv -1 port]] [list $B $B_host $B_port]]
+    wait_for_condition 300 100 {
+        [mmf_info $A active_upstream_runtime_links] == 1 && [mmf_info $B active_upstream_runtime_links] == 1 &&
+        [status $A master_link_status] eq {up} && [status $B master_link_status] eq {up}
+    } else {
+        fail "the mesh did not connect"
+    }
+    $A set np:ready 1
+    wait_for_condition 100 100 {
+        [$B get np:ready] eq {1} && [mmf_replica_ack $A $B_port] ne {} && [mmf_upstream_field $A $B_port origin] ne {-}
+    } else {
+        fail "no replication"
+    }
+
+    test {MM flow: a new forward link to a stalled peer does not hold the writes before the peer tells its origin} {
+        mmf_calm [list $A $B]
+        set pid [srv 0 pid]
+        pause_process $pid
+        wait_for_condition 100 50 {[mmf_info $A mm_flow_stalled_peers] == 1} else {fail "A did not find B stalled"}
+        set loglines [count_log_lines -1]
+        $A client kill addr "$B_host:$B_port"
+        wait_for_log_messages -1 [list "*Connected multi-master peer forwarding link to $B_host:$B_port*"] $loglines 100 20
+        assert_equal {-} [mmf_upstream_field $A $B_port origin]
+        set t0 [clock milliseconds]
+        set n 0
+        set maxw 0
+        while {[clock milliseconds] - $t0 < 3000} {
+            set t [clock milliseconds]
+            $A incr np:w
+            incr n
+            set w [expr {[clock milliseconds] - $t}]
+            if {$w > $maxw} { set maxw $w }
+            after 2
+        }
+        assert_equal {-} [mmf_upstream_field $A $B_port origin]
+        assert_equal 1 [mmf_info $A mm_flow_stalled_peers]
+        resume_process $pid
+        assert_lessthan $maxw 500
+        wait_for_condition 200 50 {
+            [$B get np:w] == $n && [mmf_upstream_field $A $B_port origin] ne {-} && [mmf_info $A mm_flow_holding] == 0
+        } else {
+            fail "B did not catch up"
+        }
+    }
+}
+}

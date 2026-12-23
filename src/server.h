@@ -1955,6 +1955,8 @@ typedef struct valkeyUpstreamRuntime {
     unsigned long long replay_applied_frames;    /* Frames that the peer reported applied (+MMAPPLIED). */
     listNode *replay_applied_node;               /* The last of these entries, or NULL. */
     sds peer_origin_id;                          /* Origin ID of this upstream, from its reply to REPLCONF mm-clock. */
+    sds mm_flow_peer;                            /* Origin ID of the peer for flow control: the last one that the upstream told, kept over a new link until it tells it again. */
+    int mm_origin_flow_ask;                      /* 1 from the link up to the reply to the REPLCONF mm-origin of the handshake that only flow control uses. */
     sds mm_prev_origin_id;                       /* Cluster mode: the origin ID of the last connection, until the peer node sends its origin ID again. */
     int mm_clock_unsupported;                    /* 1 if this upstream replied with an error to REPLCONF mm-clock. Reset on each new link. */
     int mm_digest_unsupported;                   /* 1 if this upstream replied with an error to REPLCONF mm-digest. Reset on each new link. */

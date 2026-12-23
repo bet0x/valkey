@@ -1753,6 +1753,7 @@ static void freeUpstreamRuntimeEntry(valkeyUpstreamRuntime *runtime) {
         if (!mmClusterProto()) mmOriginProgressRemove(runtime->peer_origin_id);
     }
     sdsfree(runtime->peer_origin_id);
+    sdsfree(runtime->mm_flow_peer);
     sdsfree(runtime->mm_prev_origin_id);
     sdsfree(runtime->mm_node_id);
     if (runtime->replay_pending_frames) {
@@ -1844,6 +1845,7 @@ static valkeyUpstreamRuntime *ensureUpstreamRuntimeEntry(const char *host, int p
     runtime->replay_applied_frames = 0;
     runtime->replay_applied_node = NULL;
     runtime->peer_origin_id = NULL;
+    runtime->mm_flow_peer = NULL;
     runtime->mm_prev_origin_id = NULL;
     runtime->mm_cover_runs = NULL;
     runtime->mm_clock_unsupported = 0;
@@ -1973,9 +1975,11 @@ static void queueUpstreamForwardCommand(client *c, int argc, const char **argv, 
 }
 
 /* The first commands on a new forward link. The origin ID of the peer (REPLCONF mm-origin) is asked in cluster mode, and
- * in standalone mode when the link waits for a repair of lost frames (ask_origin): the link then sends no heartbeat
- * (REPLCONF mm-clock, whose reply also gives the origin ID), and the type of the repair request needs the origin ID to
- * know if the peer links to this node (upstreamRuntimeRepairBySession()). */
+ * in standalone mode when ask_origin is set. A link that waits for a repair of lost frames sends no heartbeat
+ * (REPLCONF mm-clock, whose reply also gives the origin ID), and the type of its repair request needs the origin ID to
+ * know if the peer links to this node (upstreamRuntimeRepairBySession()). Each other forward link of a multi-master
+ * node asks it for flow control only (mm_origin_flow_ask): the reply comes one round trip after the link is up, before
+ * each ACK of the link, and not up to one second later at the reply to the first heartbeat. */
 static void queueUpstreamForwardHandshake(client *c, int ask_origin) {
     if (c == NULL) return;
 
@@ -2518,6 +2522,7 @@ int replicationMMWallclockOf(valkeyUpstreamRuntime *runtime, long long *offset, 
 }
 
 static void mmDigestUpstreamDiverged(valkeyUpstreamRuntime *runtime);
+static void mmFlowLinkPeer(valkeyUpstreamRuntime *runtime, const char *id);
 static long long replicationMMAckOffset(long long reploff);
 static void mmGetackRequest(valkeyUpstreamRuntime *runtime, const char *buf, size_t len);
 static void mmPrimaryRestartNotice(valkeyUpstreamRuntime *runtime);
@@ -2555,10 +2560,16 @@ static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
             } else if (prefix == '+') {
                 if (line_len == 10 + CONFIG_RUN_ID_SIZE && !strncmp(runtime->replybuf, "+MMORIGIN ", 10)) {
                     sds id = sdsnewlen(runtime->replybuf + 10, CONFIG_RUN_ID_SIZE);
-                    if (isValidReplicationUUID(id)) {
+                    int flow_only = runtime->mm_origin_flow_ask;
+                    runtime->mm_origin_flow_ask = 0;
+                    if (isValidReplicationUUID(id) && flow_only) {
+                        mmFlowLinkPeer(runtime, id);
+                        sdsfree(id);
+                    } else if (isValidReplicationUUID(id)) {
                         if (runtime->mm_cluster) mmClusterPeerOrigin(runtime, id);
                         sdsfree(runtime->peer_origin_id);
                         runtime->peer_origin_id = id;
+                        mmFlowLinkPeer(runtime, id);
                         mmMeshUpstreamOrigin(runtime);
                     } else {
                         sdsfree(id);
@@ -2636,6 +2647,7 @@ static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
                                   runtime->host ? runtime->host : "?", runtime->port);
                     runtime->mm_relay_unsupported = 1;
                 } else if (strstr(line, "mm-origin")) {
+                    runtime->mm_origin_flow_ask = 0;
                     serverLog(LL_NOTICE, "Upstream %s:%d did not give its origin ID (REPLCONF mm-origin): %s",
                               runtime->host ? runtime->host : "?", runtime->port, line);
                 } else if (strstr(line, "mm-merged")) {
@@ -2897,7 +2909,9 @@ static void connectConfiguredUpstreamForwardLink(connection *conn) {
     runtime->peer_origin_id = NULL;
 
     connSetReadHandler(conn, discardUpstreamForwardReplies);
-    queueUpstreamForwardHandshake(link_client, runtime->replay_fullsync_required);
+    int flow_ask = !runtime->mm_writer && server.active_replica && server.multi_master;
+    runtime->mm_origin_flow_ask = flow_ask && !mmClusterProto() && !runtime->replay_fullsync_required;
+    queueUpstreamForwardHandshake(link_client, runtime->replay_fullsync_required || flow_ask);
     if (runtime->mm_writer) {
         mmWriterLinkUp(runtime);
         serverLog(LL_NOTICE, "Connected writer replica forward link to %s:%d", runtime->host, runtime->port);
@@ -19997,6 +20011,15 @@ static int mmFlowPeerLoads(const char *id, long long now);
 
 static long long mmFlowPeerHeardAt(const char *id);
 
+/* The origin ID of the peer of the forward link rt for flow control: the origin ID of the link, else the last one that
+ * the upstream told (mm_flow_peer: the reply to the handshake of this link, else the origin ID of its last link). A new
+ * link knows the origin ID of its peer only at the reply +MMORIGIN to its handshake (one round trip): until then the
+ * link keeps the stall by peer, the apply lag of the peer and the catch-up when the peer gives signs again
+ * (mmFlowLinkPeer() checks the match at the reply). NULL for a first link until the reply. */
+static sds upstreamRuntimeFlowPeer(valkeyUpstreamRuntime *rt) {
+    return rt->peer_origin_id ? rt->peer_origin_id : rt->mm_flow_peer;
+}
+
 /* 1 if the peer with origin ID id is alive: it loads its data (load notices), or it gave a sign in the last
  * MM_FLOW_STALL_MS ms (monotonic time now). A sign is a sign of the stall by peer (mmFlowPeersCheck(): an ACK, a reply
  * on a forward link, a request, a load notice), a sign on the link f of this node to it, or a frame or heartbeat on its
@@ -20062,7 +20085,7 @@ static int upstreamRuntimeQueueDrains(valkeyUpstreamRuntime *runtime, long long 
     if (runtime->mm_flow.load_until > now) return 1;
     if (runtime->relay_ack_ms && now - runtime->relay_ack_ms <= MM_FLOW_STALL_MS) return 1;
     if (!upstreamRuntimeLinkIsUp(runtime)) return now - runtime->relay_progress_ms <= MM_FLOW_RECONNECT_MS;
-    return now - runtime->relay_progress_ms <= MM_FLOW_STALL_MS && mmFlowPeerAlive(runtime->peer_origin_id, &runtime->mm_flow, now);
+    return now - runtime->relay_progress_ms <= MM_FLOW_STALL_MS && mmFlowPeerAlive(upstreamRuntimeFlowPeer(runtime), &runtime->mm_flow, now);
 }
 
 /* Return 1 if this node relays frames of other origins to its upstreams: not with multi-master-no-forward, not in a
@@ -20338,8 +20361,9 @@ static long long mmFlowPeerLag(const char *id, long long lag) {
     listRewind(server.upstream_runtime, &li);
     while ((ln = listNext(&li)) != NULL) {
         valkeyUpstreamRuntime *rt = listNodeValue(ln);
-        if (!upstreamRuntimeLinkIsUp(rt) || rt->replay_pending_frames == NULL || !rt->peer_origin_id) continue;
-        if (!strcasecmp(rt->peer_origin_id, id) && rt->mm_flow.lag_ms < lag) lag = rt->mm_flow.lag_ms;
+        const char *peer = upstreamRuntimeFlowPeer(rt);
+        if (!upstreamRuntimeLinkIsUp(rt) || rt->replay_pending_frames == NULL || !peer) continue;
+        if (!strcasecmp(peer, id) && rt->mm_flow.lag_ms < lag) lag = rt->mm_flow.lag_ms;
     }
     return lag;
 }
@@ -20422,8 +20446,21 @@ static void mmFlowPeerBack(const char *id) {
     listRewind(server.upstream_runtime, &li);
     while ((ln = listNext(&li)) != NULL) {
         valkeyUpstreamRuntime *rt = listNodeValue(ln);
-        if (rt->peer_origin_id && !strcasecmp(rt->peer_origin_id, id) && rt->mm_flow.cu_state == 2) rt->mm_flow.cu_state = 0;
+        const char *peer = upstreamRuntimeFlowPeer(rt);
+        if (peer && !strcasecmp(peer, id) && rt->mm_flow.cu_state == 2) rt->mm_flow.cu_state = 0;
     }
+}
+
+/* The upstream of the forward link rt told its origin ID id on this link (+MMORIGIN, of the handshake or of a
+ * heartbeat). If flow control matched the link to another peer before (upstreamRuntimeFlowPeer(): a first link, or
+ * another node at the address of the upstream), the state of the link came from that peer: a link that is not in
+ * catch-up is checked again as a new link (it starts a catch-up if it has units without ACK), as for a peer that gives
+ * signs again (mmFlowPeerBack()), unless the peer is stalled. */
+static void mmFlowLinkPeer(valkeyUpstreamRuntime *rt, const char *id) {
+    if (rt->mm_flow_peer && !strcasecmp(rt->mm_flow_peer, id)) return;
+    sdsfree(rt->mm_flow_peer);
+    rt->mm_flow_peer = sdsnew(id);
+    if (rt->mm_flow.cu_state == 2 && !mmFlowPeerStalled(id)) rt->mm_flow.cu_state = 0;
 }
 
 /* Find the stalled peers. A peer is stalled when it gave no sign on any link of this node (an ACK, +MMAPPLIED, a reply
@@ -20450,7 +20487,7 @@ static void mmFlowPeersCheck(long long now) {
         while ((ln = listNext(&li)) != NULL) {
             valkeyUpstreamRuntime *rt = listNodeValue(ln);
             if (!upstreamRuntimeLinkIsUp(rt) || rt->replay_pending_frames == NULL) continue;
-            mmFlowPeerLink(rt->peer_origin_id, &rt->mm_flow, 0, now);
+            mmFlowPeerLink(upstreamRuntimeFlowPeer(rt), &rt->mm_flow, 0, now);
         }
     }
     int count = 0;
@@ -20585,16 +20622,17 @@ static int mmFlowLocalLag(long long now, int refresh) {
                 continue;
             }
             size_t value = upstreamRuntimeUnapplied(rt);
-            long long plag = mmFlowPeerLag(rt->peer_origin_id, rt->mm_flow.lag_ms);
+            sds peer = upstreamRuntimeFlowPeer(rt);
+            long long plag = mmFlowPeerLag(peer, rt->mm_flow.lag_ms);
             if (plag > max_lag) max_lag = plag;
             rt->mm_flow.own = (long long)rt->replay_queued_own;
             int res = mmFlowSourceLags(&rt->mm_flow, value, fhigh, plag, (long long)(rt->replay_ack_frames + rt->replay_applied_frames),
                                        (long long)rt->replay_queued_frames, (long long)value, now, rt->mm_flow.load_until > now,
-                                       mmFlowPeerStalled(rt->peer_origin_id));
+                                       mmFlowPeerStalled(peer));
             if (rt->mm_flow.cu_state == 1) server.mm_flow_catchup_links++;
             if (res && own < 0) own = !mmNodeRelays();
             int alive = !rt->replay_fullsync_required &&
-                        (rt->mm_flow.load_until > now || mmFlowPeerAlive(rt->peer_origin_id, &rt->mm_flow, now));
+                        (rt->mm_flow.load_until > now || mmFlowPeerAlive(peer, &rt->mm_flow, now));
             int guard = mmFlowGuard(&rt->mm_flow, value, flimit, alive);
             if (res || guard) {
                 snprintf(name, sizeof(name), "%s:%d", rt->host ? rt->host : "?", rt->port);
