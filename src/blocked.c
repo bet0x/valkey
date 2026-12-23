@@ -1065,7 +1065,10 @@ void blockedBeforeSleep(void) {
      * blocking commands. */
     if (moduleCount()) moduleHandleBlockedClients();
 
-    if (server.active_replica && server.multi_master) replicationMMLinkSlicesStart();
+    if (server.active_replica && server.multi_master)
+        replicationMMLinkSlicesStart();
+    else if (mmOpsDraining())
+        mmOpsDrainRelease();
 
     /* Try to process pending commands for clients that were just unblocked. */
     if (listLength(server.unblocked_clients)) processUnblockedClients();

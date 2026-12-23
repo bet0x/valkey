@@ -5239,3 +5239,123 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
     }
 }
 }
+
+# Send a late frame {offset-from-t off value} for each of the nk keys o:dr<k> in one write on a new peer link, so the
+# server reads them in one input batch, and wait until they are pending. Return the link and the replay ids.
+proc mmo_dr_send {nk late} {
+    set c [valkey_deferring_client 0]
+    $c select 9
+    $c read
+    $c replconf capa rreplay-peer
+    $c read
+    set buf {}
+    set rids {}
+    lassign $late c0 off v
+    for {set k 0} {$k < $nk} {incr k} {
+        set fr [mmo_frame o:dr$k "[expr {$::mmo_sl_t + $c0}] OP SETRANGE $off $v$k"]
+        lappend rids [incr ::mmo_rid]
+        append buf [formatCommand rreplay [lindex $fr 0] 9 $::mmo_rid [lindex $fr 1] {*}[lrange $fr 2 end]]
+    }
+    $c write $buf
+    $c flush
+    wait_for_condition 1000 1 {[s mm_ops_pending_keys] > 0} else {fail "the late frames did not wait"}
+    return [list $c $rids]
+}
+
+# The longest turn of the event loop in mm-eventloop since the last LATENCY RESET.
+proc mmo_dr_max_turn {r} {
+    set max 0
+    foreach e [$r latency history mm-eventloop] {if {[lindex $e 1] > $max} {set max [lindex $e 1]}}
+    return $max
+}
+
+# Late frames on many keys with logs wait to apply (mm_ops_pending_keys). A client polls DBSIZE, SCAN, KEYS and
+# RANDOMKEY, then sends them in MULTI/EXEC: the first command waits until all pending frames applied in the slices of
+# the event loop turns (mm_ops_drain_waits), and then runs, so it sees all frames that the node got before it (INFO in
+# the EXEC: no pending key). No turn of the event loop applies all pending keys in one step (mm-eventloop, no
+# mm-pending-client event).
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no}} {
+    set M [srv 0 client]
+    $M select 9
+    $M debug mm-gc-pause 1
+    set ::mmo_sl_t [expr {[clock microseconds] + 5000000}]
+    set nk 30
+    set n 8000
+    set all {}
+    for {set k 0} {$k < $nk} {incr k} {
+        set frames [list "$::mmo_sl_t SET KEY [string repeat a 32]"]
+        for {set i 1} {$i <= $n} {incr i} {lappend frames "[expr {$::mmo_sl_t + 10 * $i}] OP APPEND x"}
+        mmo_apply_bulk o:dr$k $frames
+        lappend all o:dr$k
+    }
+    set all [lsort $all]
+
+    test {MM ops: DBSIZE, SCAN and KEYS wait for the pending late frames to apply in slices and see all of them} {
+        assert_equal OK [$M debug mm-ops-rewind-direct 0]
+        set waits [s mm_ops_drain_waits]
+        $M config set latency-monitor-threshold 1
+        set cl [valkey_deferring_client 0]
+        $cl select 9
+        $cl read
+
+        $M latency reset
+        lassign [mmo_dr_send $nk {15 100 z}] c rids
+        $cl dbsize
+        $cl scan 0 count 1000
+        $cl keys *
+        $cl randomkey
+        $cl info multimaster
+        $cl flush
+        set size [$cl read]
+        set scan [$cl read]
+        set keys [$cl read]
+        set rk [$cl read]
+        set info [$cl read]
+        mm_peer_acks $c $rids
+        $c close
+        set max1 [mmo_dr_max_turn $M]
+        set pc1 [$M latency history mm-pending-client]
+        set waits1 [s mm_ops_drain_waits]
+        assert_equal $nk $size
+        assert_equal 0 [lindex $scan 0]
+        assert_equal $all [lsort [lindex $scan 1]]
+        assert_equal $all [lsort $keys]
+        assert_morethan_equal [lsearch -exact $all $rk] 0
+        assert_equal 0 [getInfoProperty $info mm_ops_pending_keys]
+
+        $M latency reset
+        lassign [mmo_dr_send $nk {25 110 y}] c rids
+        $cl multi
+        $cl dbsize
+        $cl scan 0 count 1000
+        $cl info multimaster
+        $cl exec
+        $cl flush
+        for {set i 0} {$i < 4} {incr i} {$cl read}
+        lassign [$cl read] size scan info
+        mm_peer_acks $c $rids
+        $c close
+        $cl close
+        set max2 [mmo_dr_max_turn $M]
+        set pc2 [$M latency history mm-pending-client]
+        set waits2 [s mm_ops_drain_waits]
+        assert_equal $nk $size
+        assert_equal $all [lsort [lindex $scan 1]]
+        assert_equal 0 [getInfoProperty $info mm_ops_pending_keys]
+
+        assert_equal {} $pc1
+        assert_equal {} $pc2
+        if {!$::valgrind} {
+            assert_lessthan $max1 50
+            assert_lessthan $max2 50
+        }
+        assert_equal 1 [expr {$waits1 - $waits}]
+        assert_equal 1 [expr {$waits2 - $waits1}]
+        for {set k 0} {$k < $nk} {incr k} {
+            assert_equal [mmo_sl_want $n [list [list 15 100 z$k] [list 25 110 y$k]]] [$M get o:dr$k]
+        }
+        assert_equal OK [$M debug mm-ops-check]
+        assert_equal OK [$M debug mm-ops-rewind-direct 1]
+        $M config set latency-monitor-threshold 0
+    }
+}

@@ -583,9 +583,17 @@ Other fields (among others):
   time of one rewind of a key at `multi-master-ops-key-max-entries` (100 to 250 ms at 100000 entries). No newer input
   of a link applies before them; a client command applies the pending frames of its keys first (EXEC: the keys of its
   queued commands and its watched keys; a script: its declared keys, and each command of the script the keys of that
-  command; a command that can use any key, such as SCAN, KEYS or DEBUG, applies all of them; a command that uses only
-  the state of the server, such as LATENCY, SLOWLOG, CONFIG GET, CLIENT LIST, WAIT, SCRIPT EXISTS or FUNCTION LIST,
-  applies none, so a monitor that polls them does not stop the event loop), and the GC and the epoch digest wait
+  command; a command that uses only the state of the server, such as LATENCY, SLOWLOG, CONFIG GET, CLIENT LIST, WAIT,
+  SCRIPT EXISTS or FUNCTION LIST, applies none, so a monitor that polls them does not stop the event loop), and the GC
+  and the epoch digest wait. A client command that can use any key (DBSIZE, SCAN, KEYS, RANDOMKEY, FLUSHALL, FLUSHDB,
+  SWAPDB, SAVE, DEBUG, a module command, a command with movable keys), or an EXEC with such a command, waits until all
+  pending frames applied, also of the keys on hold: they apply in the slices of the next turns, one key at a time, and
+  the links start no new input until the command ran. So the command sees each frame that the node got before it, and
+  no turn of the event loop applies all pending keys in one step (a monitor that polls DBSIZE or a client that
+  iterates with SCAN does not stop the event loop; the command waits for about the time of the rewinds).
+  `mm_ops_drain_waits` counts these waits. Such a command in a script or in a module call cannot wait: it applies all
+  pending frames in one step (`mm-pending-client`). INFO does not wait: its `keyspace` section shows the data without
+  the pending frames (`mm_ops_pending_keys` keys still have frames to apply)
 - `mm_ops_held_keys`, `mm_ops_holds`: pending keys on hold now, and holds since the start. In a catch-up the late
   frames of a key with a long log (a rewind of more than 32768 newer entries) come in many input batches; the key
   keeps them pending until they pay for one rewind (64 newer entries for each frame), so the catch-up cost is linear

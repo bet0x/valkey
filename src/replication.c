@@ -19976,9 +19976,10 @@ int replicationMMLinkSlices(client *c) {
  * the events for seconds. A link that stops before its first command (first) goes first in the next iteration.
  * Before its first command, a link applies the pending frames of earlier batches (mmOpsFlushPendingUntil()) in the rest of
  * the slice, and stops if keys with pending frames remain: no newer input of a link applies before them. A key on hold
- * (its late frames wait for more frames of a catch-up, mmOpsPendingReady()) does not stop the link. */
+ * (its late frames wait for more frames of a catch-up, mmOpsPendingReady()) does not stop the link. While client
+ * commands wait for all pending frames to apply (mmOpsDraining()), a link also stops before its first command. */
 int replicationMMLinkSliceEnds(client *c, monotime start, int first) {
-    int held = first && server.mm_ops_pending && mmOpsFlushPendingUntil(mmSliceDeadline(start), 0);
+    int held = first && ((server.mm_ops_pending && mmOpsFlushPendingUntil(mmSliceDeadline(start), 0)) || mmOpsDraining());
     monotime used = getMonotonicUs() - start;
     int share = used < MM_LINK_SLICE_US / mm_slice_links && mm_slice_used < MM_LINK_SLICE_US;
     if (!held && !mmOpsBatchFull() && (mm_slice_used + used < MM_LINK_SLICE_US || share)) return 0;
@@ -20014,7 +20015,9 @@ void replicationMMLinkSliceDone(monotime start) {
  * The new slice starts with the link time that the file events of this event loop turn used (mmTurnAdd()): the links of
  * one turn share one slice. Before, the file events and this step each had a full slice in the same turn. When the file
  * events used the slice, no pending key and no link applies here; in the next turn the links stop before their first
- * command (the slice is used), so this step then has a full slice and applies at least one pending key. */
+ * command (the slice is used), so this step then has a full slice and applies at least one pending key.
+ * Client commands that wait for all pending frames (mmOpsClientWaits()) run again in this turn when none remains
+ * (mmOpsDrainRelease()), and the links go on in the next turn. */
 void replicationMMLinkSlicesStart(void) {
     monotime iteration = mm_slice_used - mm_slice_base;
     if ((unsigned long long)iteration > server.mm_link_iteration_max_us) server.mm_link_iteration_max_us = (unsigned long long)iteration;
@@ -20030,11 +20033,13 @@ void replicationMMLinkSlicesStart(void) {
         mmTurnAdd(used);
         latencyAddSampleIfNeeded("mm-pending-slice", (ustime_t)used);
     }
+    int released = mmOpsDrainRelease();
     int pending = server.mm_ops_pending && mmOpsPendingReady();
     if (!server.mm_sliced_links) {
         server.mm_sliced_links = pending;
         return;
     }
+    if (released || mmOpsDraining()) return;
     server.mm_sliced_links = pending;
     if (mm_sliced_ids && listLength(mm_sliced_ids) > 1) mm_slice_links = listLength(mm_sliced_ids);
     while (mm_sliced_ids && listLength(mm_sliced_ids)) {

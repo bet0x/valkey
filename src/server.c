@@ -5246,7 +5246,7 @@ int processCommand(client *c) {
         return C_OK;
     }
 
-    if (replicationMMFlowHolds(c, is_may_replicate_command) || replicationMMRefWaits(c)) {
+    if (replicationMMFlowHolds(c, is_may_replicate_command) || replicationMMRefWaits(c) || mmOpsClientWaits(c)) {
         blockPostponeClient(c);
         return C_OK;
     }
