@@ -571,6 +571,9 @@ void debugCommand(client *c) {
             "    Multi-master: when set to 0, a rewind of plain string writes (APPEND, SETRANGE, SETBIT) undoes and runs each entry again with its command, as before the direct rewind. Default 1.",
             "MM-MAP-PAUSE <0|1>",
             "    Multi-master cluster mode: when set to 1, the slot maps of the peer clusters are not refreshed.",
+            "MM-CLOCK-RAISE <clock>",
+            "    Multi-master: raise the MVCC clock of this node to <clock> (microseconds), as a frame of a peer with that clock does.",
+            "    The next local write gets a higher clock.",
             "MM-WALLCLOCK-REPLY-DELAY <microseconds>",
             "    Multi-master: handle each wall clock reply of an upstream as if it arrived this much later (a reply that waits in a queue). 0: off.",
             "MM-REPAIR-REPLY-DROP <count>",
@@ -792,6 +795,15 @@ void debugCommand(client *c) {
             addReplyErrorFormat(c, "MM digest check failed: %s", err);
             zfree(err);
         }
+    } else if (!strcasecmp(objectGetVal(c->argv[1]), "mm-clock-raise") && c->argc == 3) {
+        long long clock;
+        if (getLongLongFromObjectOrReply(c, c->argv[2], &clock, NULL) != C_OK) return;
+        if (clock <= 0) {
+            addReplyError(c, "The clock must be more than 0");
+            return;
+        }
+        replicationMMClockRaise((uint64_t)clock);
+        addReply(c, shared.ok);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "mm-wallclock-reply-delay") && c->argc == 3) {
         long long delay;
         if (getLongLongFromObjectOrReply(c, c->argv[2], &delay, NULL) != C_OK) return;

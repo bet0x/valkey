@@ -315,6 +315,30 @@ start_server {overrides {save {}}} {
         assert_equal {list b -1} [mme_state $C mme:lc:list]
         assert_equal {string 20 -1} [mme_state $C mme:lc:str]
     }
+
+    foreach {name first second expected} $::mme_types {
+        test "MM expire: a local write that the clock puts at the last microsecond of the TTL has the same order on all nodes ($name)" {
+            set k "mme:lastus:$name"
+            set w1 [string map [list %K% $k] $first]
+            set w2 [string map [list %K% $k] $second]
+            set when [expr {[clock milliseconds] + 1500}]
+            set ::mme_ttl_end [expr {$when + 50}]
+            set f0 [mme_frames $A -2 "\$A $w1; \$A pexpireat $k $when"]
+            mme_feed $addrB $f0
+            mme_feed $addrC $f0
+            set raise [expr {$when * 1000 + 998}]
+            set fb [mme_frames $B -1 "\$B multi; \$B debug mm-clock-raise $raise; \$B $w2; \$B exec"]
+            set fc [mme_frames $C 0 "mme_after_ttl; \$C exists $k"]
+            mme_feed $addrC $fb
+            set fb2 [mme_frames $B -1 "\$B exists $k"]
+            mme_feed $addrB $fc
+            mme_feed $addrC $fb2
+            assert_equal [mme_state $B $k] [mme_state $C $k]
+            if {![string match string* $name]} {
+                assert_equal $expected [mme_state $B $k]
+            }
+        }
+    }
 }}}
 
 start_server {tags {"repl external:skip"} overrides {save {}}} {

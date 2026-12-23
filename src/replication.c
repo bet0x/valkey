@@ -4370,13 +4370,25 @@ static void mvccObserveRemoteClock(uint64_t ts, const char *origin) {
               origin, ((long long)ts - now) / 1000);
 }
 
+/* The next clock of a local write: the wall clock in microseconds, higher than each clock that this node gave or saw
+ * (mvccObserveRemoteClock()). A clock is never the last microsecond of a millisecond: that is the clock of the expire
+ * of a key whose TTL ends in that millisecond (mmExpireClock()). A write with that clock would be before the expire on
+ * its origin (the clock is not after the TTL, mvccExpireNoteLocalWrite()) and after it on a peer that applies it after
+ * its own expire (the tie-break of the write is after the empty tie-break of the expire), so the nodes kept different
+ * data. Each write clock is thus before or after each expire clock, in the same way on all nodes. */
 static uint64_t mvccNextLocalClock(void) {
     uint64_t now = ustime();
     if (now <= server.mvcc_clock) {
         now = server.mvcc_clock + 1;
     }
+    if (now % 1000 == 999) now++;
     server.mvcc_clock = now;
     return now;
+}
+
+/* DEBUG MM-CLOCK-RAISE: raise the MVCC clock to clock, as a frame of a peer with that clock does (mvccObserveRemoteClock()). */
+void replicationMMClockRaise(uint64_t clock) {
+    if (clock > server.mvcc_clock) server.mvcc_clock = clock;
 }
 
 #define MM_EPOCH_PEER_RESULTS 8

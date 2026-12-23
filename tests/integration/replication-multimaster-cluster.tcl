@@ -2220,6 +2220,44 @@ mm_start_two_clusters 1 1 1 1 {tags {"repl external:skip cluster"}} {
             fail "the convergence check is not match after the merges: [mm_origin_field 0 [mm_origin_id_of 2] digest] [mm_origin_field 2 [mm_origin_id_of 0] digest]"
         }
     }
+
+    test "MM cluster: a write with the clock of the last microsecond of the TTL of its key has the same order in both clusters" {
+        foreach i {0 1 2 3} { R $i DEBUG SET-ACTIVE-EXPIRE 0 }
+        R 1 READONLY
+        R 3 READONLY
+        set k lastus:h
+        R 0 HSET $k x 1
+        set when [expr {[clock milliseconds] + 1500}]
+        R 0 PEXPIREAT $k $when
+        wait_for_condition 100 20 {
+            [R 2 PEXPIRETIME $k] == $when
+        } else {
+            fail "the TTL did not reach the peer cluster"
+        }
+        set rd [valkey_deferring_client 0]
+        $rd DEBUG SLEEP [expr {($when + 300 - [clock milliseconds]) / 1000.0}]
+        after 100
+        R 2 MULTI
+        R 2 DEBUG MM-CLOCK-RAISE [expr {$when * 1000 + 998}]
+        R 2 HSET $k f24 v
+        assert_equal {OK 1} [R 2 EXEC]
+        assert_equal OK [$rd read]
+        $rd close
+        R 0 EXISTS $k
+        R 2 EXISTS $k
+        R 0 SET lastus:a done
+        R 2 SET lastus:b done
+        wait_for_condition 100 20 {
+            [R 2 GET lastus:a] eq {done} && [R 0 GET lastus:b] eq {done} &&
+            [R 3 GET lastus:a] eq {done} && [R 1 GET lastus:b] eq {done}
+        } else {
+            fail "the frames did not reach the peer cluster"
+        }
+        foreach i {0 1 2 3} {
+            assert_equal [list $i hash {f24 v} -1] [list $i [R $i TYPE $k] [lsort [R $i HGETALL $k]] [R $i PTTL $k]]
+        }
+        foreach i {0 1 2 3} { R $i DEBUG SET-ACTIVE-EXPIRE 1 }
+    }
 }
 
 # Writes of both clusters (the cluster clients of clients) to keys of all slots: strings, hashes, sets, counters, lists,
