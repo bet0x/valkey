@@ -2847,7 +2847,8 @@ struct valkeyServer {
     unsigned long long mm_divergence_repairs;                    /* Repair syncs that this node asked for after a divergence. */
     unsigned long long mm_first_contact_requests;                /* Merge requests to new upstreams for the writes from before the link. */
     unsigned long long mm_readd_continued;                       /* Re-added upstreams of the same process that continued their link without a merge. */
-    unsigned long long mm_first_contact_merges;                  /* Merge sessions from peers that have this node as upstream on a one-way link (REPLCONF mm-first-contact: older writes or lost frames). */
+    unsigned long long mm_first_contact_merges;                  /* Merge sessions from peers that have this node as upstream (REPLCONF mm-first-contact: older writes, lost frames of a one-way link, merge push). */
+    unsigned long long mm_session_fallbacks;                     /* Failed merge sessions from an upstream of this node that became a full sync with merge (a primary switch). */
     unsigned long long mm_merge_asks[5];                         /* Merge asks of peers that this node got (mm-repair-request or REPLICAOF on a forward link, mm-first-contact, mm-repair), by reason (MM_ASK_*). */
     unsigned long long mm_restart_merge_requests;                /* Merge requests to one-way upstreams whose new process lost own frames that it acknowledged (+MMDATAFRESH). */
     unsigned long long mm_merge_push_requests;                   /* Merge pushes: requests to upstreams to merge from this node after a merge with changes. */
@@ -3101,6 +3102,8 @@ struct valkeyServer {
     int debug_mm_repair_reply_drop;
     /* Multi-master debug config: this many merge confirmations (REPLCONF mm-merged) are lost, and their link closes. */
     int debug_mm_merged_lose;
+    /* Multi-master debug config: this many merge sessions of this node fail when the RDB transfer starts. */
+    int debug_mm_session_fail;
     /* Multi-master debug config: act as an older version for the repair request: send REPLICAOF, and refuse REPLCONF
      * mm-repair-request as an unknown option. */
     int debug_mm_repair_request_off;

@@ -2061,11 +2061,12 @@ static int upstreamForwardAdvertisedPort(void) {
 #define MM_HOLE_STREAM_WAIT_MS 1000 /* Time that the connected stream of the primary has to bring the frames of a hole. */
 
 /* Standalone: return how the repair request goes to the upstream:
- * - 0: REPLICAOF <this node>. The upstream also has this node as upstream (links_to_us), or it does not support
- *   REPLCONF mm-first-contact.
- * - 1: REPLCONF mm-first-contact <this node>. The upstream does not have this node as upstream (a one-way link): it
- *   merges an RDB of this node in a separate session and keeps its primary and its upstreams. The choice stays until
- *   the request is done. repair_sent_ms is the start of the request: only a session that started later confirms it.
+ * - 0: REPLICAOF <this node>. The upstream also has this node as upstream (links_to_us) and the request is not a first
+ *   contact, or the upstream does not support REPLCONF mm-first-contact.
+ * - 1: REPLCONF mm-first-contact <this node>. The upstream does not have this node as upstream (a one-way link), or the
+ *   request is a first contact: it merges an RDB of this node in a separate session and keeps its primary and its
+ *   upstreams. The choice stays until the request is done. repair_sent_ms is the start of the request: only a session
+ *   that started later confirms it.
  * - -1: not known yet. The forward link is not up for MM_FIRST_CONTACT_ONE_WAY_WAIT seconds, or the origin ID of the
  *   upstream is not known, so a forward link of the upstream to this node can still come. A link that waits for a repair
  *   of lost frames asks the origin ID in its handshake; if the upstream does not give it (an older version), the last
@@ -2073,7 +2074,14 @@ static int upstreamForwardAdvertisedPort(void) {
 static int upstreamRuntimeRepairBySession(valkeyUpstreamRuntime *runtime) {
     if (runtime->repair_session && !runtime->mm_session_unsupported) return 1;
     runtime->repair_session = 0;
-    if (runtime->links_to_us || runtime->mm_session_unsupported) return 0;
+    if (runtime->mm_session_unsupported) return 0;
+    if (runtime->links_to_us) {
+        if (!runtime->first_contact || runtime->replay_fullsync_required) return 0;
+        if (!upstreamRuntimeLinkIsUp(runtime)) return -1;
+        runtime->repair_session = 1;
+        runtime->repair_sent_ms = mstime();
+        return 1;
+    }
     if (!upstreamRuntimeLinkIsUp(runtime) || (runtime->peer_origin_id == NULL && !runtime->replay_fullsync_required) ||
         server.unixtime - runtime->link_client->ctime < MM_FIRST_CONTACT_ONE_WAY_WAIT)
         return -1;
@@ -2134,12 +2142,13 @@ static int mmAskReasonParse(const char *name) {
 
 /* Ask the upstream to merge from this node, because frames for it were lost (queue overflow, restart, or in cluster
  * mode frames without a known owner), or because it is a new upstream (first contact):
- * - standalone, the upstream also has this node as upstream: REPLCONF mm-repair-request <this node> (REPLICAOF to an
- *   older version, upstreamRuntimeSendRepairRequest()). The request is sent again on each new link until the upstream
- *   is an online replica of this node (repair_pending).
- * - standalone, a one-way link (upstreamRuntimeRepairBySession()): REPLCONF mm-first-contact <this node>. The request
- *   is sent again on each new link until the upstream confirms a merge from a session that this node served after the
- *   start of the request (+MMMERGED <token>). Until the link type is known the request waits (repair_unsent).
+ * - standalone, the upstream also has this node as upstream, not a first contact: REPLCONF mm-repair-request <this node>
+ *   (REPLICAOF to an older version, upstreamRuntimeSendRepairRequest()). The request is sent again on each new link
+ *   until the upstream is an online replica of this node (repair_pending).
+ * - standalone, a one-way link or a first contact (upstreamRuntimeRepairBySession()): REPLCONF mm-first-contact <this
+ *   node>. The request is sent again on each new link until the upstream confirms a merge from a session that this node
+ *   served after the start of the request (+MMMERGED <token>), or is an online replica of this node. Until the link type
+ *   is known the request waits (repair_unsent).
  * - cluster mode: REPLCONF mm-repair <this node>. The peer merges an RDB of this node in a separate session (008 C6).
  *   The request is sent again on each new link until the peer confirms a merge from a session that started after the
  *   request (REPLCONF mm-merged).
@@ -2240,7 +2249,9 @@ static void upstreamRuntimeRequestPeerFullResync(valkeyUpstreamRuntime *runtime)
               : restart_merge ? "its new process can lack frames of this node that it acknowledged"
               : push          ? "it can lack the writes that a merge brought to this node (merge push)"
                               : "it can miss frames of this node",
-              session ? " (a one-way link: the upstream does not have this node as upstream)" : "");
+              !session               ? ""
+              : runtime->links_to_us ? " (a merge session: the upstream keeps its primary)"
+                                     : " (a one-way link: the upstream does not have this node as upstream)");
 }
 
 /* A new upstream (REPLICAOF ADD, MULTIMASTER ADD, REPLICAOF <host> <port> with multi-master, also the repair request of a
@@ -2423,14 +2434,13 @@ static void upstreamRuntimeFromReply(valkeyUpstreamRuntime *runtime, char known,
     mmUpstreamReaddCheck(runtime);
 }
 
-/* Ask a new upstream to merge from this node. The request is sent again on each new link until it is done. The type of
- * request is the type of the repair request of lost frames (upstreamRuntimeRepairBySession()):
- * - the upstream also has this node as upstream (links_to_us): REPLICAOF, done when the upstream is an online replica
- *   of this node
- * - else, when the forward link is up for MM_FIRST_CONTACT_ONE_WAY_WAIT seconds and the upstream still does not link to
- *   this node (a one-way link): REPLCONF mm-first-contact. The upstream merges an RDB of this node in a separate session
- *   and keeps its primary and its upstreams. Done when the upstream confirms a merge from a session that this node served
- *   after the first request (+MMMERGED <token>).
+/* Ask a new upstream to merge from this node, with REPLCONF mm-first-contact (upstreamRuntimeRepairBySession()), when
+ * the upstream also has this node as upstream (links_to_us), or when the forward link is up for
+ * MM_FIRST_CONTACT_ONE_WAY_WAIT seconds and the upstream still does not link to this node (a one-way link). The upstream
+ * merges an RDB of this node in a separate session and keeps its primary and its upstreams. Done when the upstream
+ * confirms a merge from a session that this node served after the first request (+MMMERGED <token>), or when it is an
+ * online replica of this node. The request is sent again on each new link until it is done. An upstream of an older
+ * version that has this node as upstream gets REPLICAOF (a primary switch to this node).
  * The upstream marks a gap for the origin of this node, so no GC by progress removes a tombstone that the merge needs. */
 static void mmUpstreamFirstContactAsk(valkeyUpstreamRuntime *runtime) {
     if (!runtime->first_contact || runtime->repair_pending || mmClusterProto()) return;
@@ -2638,7 +2648,14 @@ static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
                     should_disconnect = 1;
                 } else if (strstr(line, "mm-first-contact")) {
                     runtime->mm_session_unsupported = 1;
-                    if (runtime->merge_push) {
+                    if (runtime->first_contact && runtime->links_to_us) {
+                        serverLog(LL_WARNING, "Upstream %s:%d does not support REPLCONF mm-first-contact: it gets the writes of this node from before the link with a repair request (a primary switch to this node).",
+                                  runtime->host ? runtime->host : "?", runtime->port);
+                        runtime->repair_session = 0;
+                        runtime->repair_pending = 0;
+                        runtime->merge_push = 0;
+                        mmUpstreamFirstContactAsk(runtime);
+                    } else if (runtime->merge_push) {
                         serverLog(LL_WARNING, "Upstream %s:%d does not support REPLCONF mm-first-contact: it gets the writes that the merges of this node brought only with its next merge.",
                                   runtime->host ? runtime->host : "?", runtime->port);
                         runtime->merge_push = 0;
@@ -8839,7 +8856,9 @@ static void mmRepairRequestFree(void *ptr) {
 }
 
 /* Queue a sync from host:port, or update the sync from it that is in the queue: the reason (MM_ASK_*) of the newest ask
- * of the peer is the reason of the sync. A hole of the link does not replace the reason of an ask. */
+ * of the peer is the reason of the sync. A hole of the link does not replace the reason of an ask. A merge session that
+ * the peer asks for replaces a queued sync for a hole of its link that did not start: the session also brings the frames
+ * of the hole, without a primary switch. */
 static void mmRepairQueueAdd(const char *host, int port, sds origin, int full, int session, int reason) {
     if (mm_repair_queue == NULL) {
         mm_repair_queue = listCreate();
@@ -8852,6 +8871,7 @@ static void mmRepairQueueAdd(const char *host, int port, sds origin, int full, i
         mmRepairRequest *r = listNodeValue(ln);
         if (r->port == port && !strcasecmp(r->host, host)) {
             if (r->origin == NULL && origin != NULL) r->origin = sdsdup(origin);
+            if (session && !r->session && r->reason == MM_ASK_HOLE && !r->full && r->last_switch == 0) r->session = 1;
             if (reason != MM_ASK_HOLE) r->reason = reason;
             if (session) {
                 r->link_seen = server.unixtime;
@@ -8998,19 +9018,20 @@ static void mmRepairRequestAdd(const char *host, int port, sds origin, int full,
               full ? "has a divergence with this node" : mmAskReasonText(reason));
 }
 
-/* REPLCONF mm-first-contact from a peer that has this node as upstream on a one-way link (for its writes from before
- * the link, or for frames of the link that were lost): queue a merge session from it (not a primary switch: this node
- * keeps its primary and its upstreams), and mark a gap in the progress of its origin until the merge completes. A
- * request for a peer that is already in the queue changes nothing: the snapshot of the queued session is newer than
- * the request. If a session from the peer runs, the peer asks again when that older session is confirmed. */
+/* REPLCONF mm-first-contact from a peer that has this node as upstream (for its writes from before the link, for frames
+ * of a one-way link that were lost, or for the writes that a merge brought to it): queue a merge session from it (not a
+ * primary switch: this node keeps its primary and its upstreams), and mark a gap in the progress of its origin until
+ * the merge completes. A request for a peer that is already in the queue changes nothing: the snapshot of the queued
+ * session is newer than the request. If a session from the peer runs, the peer asks again when that older session is
+ * confirmed. */
 static void mmFirstContactMergeAdd(const char *host, int port, sds origin, int reason) {
     mmOriginProgress *p = mmOriginProgressLookup(origin, 1);
     p->direct = 1;
     p->gap = 1;
     p->updated = server.unixtime;
     mmRepairQueueAdd(host, port, origin, 0, 1, reason);
-    serverLog(LL_NOTICE, "Peer %s:%d (origin %s) has this node as upstream on a one-way link and %s. A merge session from it is queued.",
-              host, port, origin, mmAskReasonText(reason));
+    serverLog(LL_NOTICE, "Peer %s:%d (origin %s) has this node as upstream%s and %s. A merge session from it is queued.",
+              host, port, origin, findConfiguredUpstreamNode(host, port) ? "" : " on a one-way link", mmAskReasonText(reason));
 }
 
 static void mmClusterRepairCron(void);
@@ -9094,6 +9115,10 @@ static void mmOriginHoleCron(void) {
     dictReleaseIterator(di);
 }
 
+static int mmIsPrimaryAt(const char *host, int port) {
+    return server.primary_host && server.primary_port == port && !strcasecmp(server.primary_host, host);
+}
+
 /* The reason of a queued sync for the log of its primary switch. */
 static const char *mmRepairSwitchWhy(const mmRepairRequest *r) {
     if (r->full) return "repair of a divergence";
@@ -9107,6 +9132,17 @@ static const char *mmRepairSwitchWhy(const mmRepairRequest *r) {
     }
 }
 
+#define MM_HOLE_ASK_WAIT (MM_FIRST_CONTACT_ONE_WAY_WAIT + 2)
+
+/* Return 1 if a sync that this node queued for a hole of the link of a peer waits for an ask of the peer: its forward
+ * link is younger than MM_HOLE_ASK_WAIT seconds. The peer asks on a new link for its writes from before the link (first
+ * contact, at once on a two-way link and after MM_FIRST_CONTACT_ONE_WAY_WAIT seconds on a one-way link) or for lost
+ * frames, and a merge session that it asks for brings the frames of the hole without a primary switch. */
+static int mmHoleWaitsForAsk(const mmRepairRequest *r) {
+    client *c = r->origin ? mmPeerLinkOf(r->origin) : NULL;
+    return c && server.unixtime - c->ctime < MM_HOLE_ASK_WAIT;
+}
+
 /* Do the queued repair syncs one at a time:
  * - make the peer the primary with a full sync (a merge), or wait while the sync runs
  * - when the link to it is up, the lost frames are in the local data: remove the gap.
@@ -9114,7 +9150,8 @@ static const char *mmRepairSwitchWhy(const mmRepairRequest *r) {
  *   A divergence repair (full) always does a new full sync.
  * - a request that only this node made for a hole of the link (no ask of the peer) goes when the hole closed before
  *   its sync started: the frames came on other links or with a merge. In a new mesh the hole is the writes of the
- *   peer from before the link, which the merges of the first contacts bring.
+ *   peer from before the link, which the merges of the first contacts bring. Its primary switch waits while an ask of
+ *   the peer can still come (mmHoleWaitsForAsk()).
  * - a request that cannot complete in 60 seconds goes to the end of the queue, so other requests continue */
 static void mmRepairCron(void) {
     if (!server.active_replica || !server.multi_master) {
@@ -9142,7 +9179,7 @@ static void mmRepairCron(void) {
         listDelNode(mm_repair_queue, ln);
         return;
     }
-    int is_primary = server.primary_host && server.primary_port == r->port && !strcasecmp(server.primary_host, r->host);
+    int is_primary = mmIsPrimaryAt(r->host, r->port);
     mmOriginProgress *hp = r->origin ? mmOriginProgressLookup(r->origin, 0) : NULL;
     int hole = hp && r->last_switch == 0 && mmOriginHoleOpen(r->origin, hp);
     if (is_primary && hole && !r->full) {
@@ -9162,6 +9199,10 @@ static void mmRepairCron(void) {
         serverLog(LL_NOTICE, "Repair sync from %s:%d removed: the frames of the hole of origin %s came on other links or with a merge.",
                   r->host, r->port, r->origin);
         listDelNode(mm_repair_queue, ln);
+        return;
+    }
+    if (r->reason == MM_ASK_HOLE && !r->full && r->last_switch == 0 && !is_primary && mmHoleWaitsForAsk(r)) {
+        if (listLength(mm_repair_queue) > 1) listRotateHeadToTail(mm_repair_queue);
         return;
     }
     int need_sync = r->full || hole;
@@ -9275,10 +9316,10 @@ void replicationMMHealth(mmHealth *h) {
 }
 
 sds replicationMMOriginProgressInfo(sds info) {
-    info = sdscatprintf(info, "mm_origin_members:%llx\r\nmm_origin_closed:%d\r\nmm_mesh_closed:%d\r\nmm_repair_queue:%lu\r\nmm_restart_repair:%d\r\nmm_first_contact_requests:%llu\r\nmm_first_contact_merges:%llu\r\nmm_restart_merge_requests:%llu\r\nmm_merge_push_requests:%llu\r\nmm_readd_continued:%llu\r\nmm_link_holes:%llu\r\nmm_link_holes_filled:%llu\r\nmm_link_hole_merges:%llu\r\n",
+    info = sdscatprintf(info, "mm_origin_members:%llx\r\nmm_origin_closed:%d\r\nmm_mesh_closed:%d\r\nmm_repair_queue:%lu\r\nmm_restart_repair:%d\r\nmm_first_contact_requests:%llu\r\nmm_first_contact_merges:%llu\r\nmm_session_fallbacks:%llu\r\nmm_restart_merge_requests:%llu\r\nmm_merge_push_requests:%llu\r\nmm_readd_continued:%llu\r\nmm_link_holes:%llu\r\nmm_link_holes_filled:%llu\r\nmm_link_hole_merges:%llu\r\n",
                         (unsigned long long)mmOriginProgressMembers(), mmOriginProgressLocalClosed(), mmOriginProgressMeshIsClosed(),
                         mm_repair_queue ? listLength(mm_repair_queue) : 0, server.mm_restart_repair, server.mm_first_contact_requests,
-                        server.mm_first_contact_merges, server.mm_restart_merge_requests, server.mm_merge_push_requests,
+                        server.mm_first_contact_merges, server.mm_session_fallbacks, server.mm_restart_merge_requests, server.mm_merge_push_requests,
                         server.mm_readd_continued, mm_from_holes,
                         mm_from_holes_filled, mm_from_hole_merges);
     info = sdscatprintf(info, "mm_merge_asks_first_contact:%llu\r\nmm_merge_asks_lost_frames:%llu\r\nmm_merge_asks_restart:%llu\r\nmm_merge_asks_push:%llu\r\nmm_merge_asks_unknown:%llu\r\n",
@@ -26860,12 +26901,31 @@ static void mmMergeSessionFree(void) {
     zfree(s);
 }
 
-/* The session failed. The request stays in the repair queue: the cron starts a new session later. */
+/* The session failed. The request stays in the repair queue: the cron starts a new session later. Standalone: if the
+ * session failed after its connection, and the peer is an upstream of this node, the request becomes a full sync with
+ * merge from the peer (a primary switch, mmRepairCron()), the path before merge sessions. A peer that cannot be reached
+ * gets a new session later: a primary switch to it does not help. */
 static void mmMergeSessionFail(const char *err) {
     if (mm_merge == NULL) return;
     serverLog(LL_WARNING, "MM merge from peer %s:%d failed (%s): %s", mm_merge->host, mm_merge->port,
               mmMergeStateName(mm_merge->state), err);
     mm_cluster_merge_failures++;
+    if (!mmClusterProto() && mm_merge->state != MM_MERGE_CONNECTING && server.active_replica && server.multi_master &&
+        mm_repair_queue && findConfiguredUpstreamNode(mm_merge->host, mm_merge->port)) {
+        listIter li;
+        listNode *ln;
+        listRewind(mm_repair_queue, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            mmRepairRequest *r = listNodeValue(ln);
+            if (!r->session || r->port != mm_merge->port || strcasecmp(r->host, mm_merge->host)) continue;
+            r->session = 0;
+            r->last_switch = 0;
+            server.mm_session_fallbacks++;
+            serverLog(LL_WARNING, "MM merge from peer %s:%d: the peer is an upstream of this node, so a full sync with merge from it follows.",
+                      mm_merge->host, mm_merge->port);
+            break;
+        }
+    }
     mmMergeSessionFree();
 }
 
@@ -26965,6 +27025,11 @@ static int mmMergeSessionLine(const char *line, size_t len) {
     s->state = MM_MERGE_TRANSFER;
     serverLog(LL_NOTICE, "MM merge from peer %s:%d: receiving the RDB (%s).", s->host, s->port,
               s->usemark ? "diskless" : "from disk");
+    if (server.debug_mm_session_fail > 0) {
+        server.debug_mm_session_fail--;
+        mmMergeSessionFail("DEBUG MM-SESSION-FAIL");
+        return C_ERR;
+    }
     return C_OK;
 }
 
@@ -27457,9 +27522,10 @@ static void mmFirstContactRequest(client *c, const char *host, int port) {
     addReply(c, shared.ok);
 }
 
-/* Standalone: the merge session of the first request of the repair queue, if that request is a merge of a one-way link
+/* Standalone: the merge session of the first request of the repair queue, if that request is a merge session
  * (mmFirstContactMergeAdd()). A request whose origin has no forward link to this node for 60 seconds is removed: the
- * peer asks again on its next link. Return 1 if the other requests of the queue wait. */
+ * peer asks again on its next link. A request of the primary of this node goes to mmRepairCron(): the stream of the
+ * primary has its writes. Return 1 if the other requests of the queue wait. */
 static int mmFirstContactMergeCron(void) {
     if (mm_merge) {
         if (mm_merge->state == MM_MERGE_LOADING)
@@ -27471,7 +27537,7 @@ static int mmFirstContactMergeCron(void) {
     if (mm_repair_queue == NULL || listLength(mm_repair_queue) == 0) return 0;
     listNode *ln = listFirst(mm_repair_queue);
     mmRepairRequest *r = listNodeValue(ln);
-    if (!r->session) return 0;
+    if (!r->session || mmIsPrimaryAt(r->host, r->port)) return 0;
     if (r->origin && mmPeerLinkOf(r->origin)) r->link_seen = server.unixtime;
     if (server.unixtime - r->link_seen > 60) {
         mmOriginProgress *p = r->origin ? mmOriginProgressLookup(r->origin, 0) : NULL;

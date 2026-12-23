@@ -1191,6 +1191,115 @@ proc mm_one_way_state {nodes} {
     lmap n $nodes {list [$n dbsize] [status $n mm_digest] [status $n mm_status] [status $n mm_first_contact_merges] [status $n mm_first_contact_requests]}
 }
 
+# A new mesh of 3 nodes that each have keys before the links, and a plain replica of the first node. A first contact on
+# a two-way link is a merge session: the receiver keeps its primary (no primary switch), and the plain replica gets the
+# merged data with at most one full sync for each merge with changes of its primary.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} repl-diskless-sync-delay 0}} {
+    set replica [srv 0 client]
+    set nodes [list [srv -3 client] [srv -2 client] [srv -1 client]]
+    set addrs [list [srv -3 host] [srv -3 port] [srv -2 host] [srv -2 port] [srv -1 host] [srv -1 port]]
+
+    test {MM merge: the first contacts of a new mesh with keys before the links are merge sessions without a primary switch} {
+        $replica replicaof [srv -3 host] [srv -3 port]
+        wait_for_condition 100 100 {
+            [status $replica master_link_status] eq {up}
+        } else {
+            fail "the plain replica did not link"
+        }
+        foreach n $nodes i {0 1 2} {
+            for {set k 1} {$k <= 20} {incr k} {$n set "fcm:$i:$k" v$k}
+            $n set fcm:common $i
+        }
+        foreach {i j} {0 1 0 2 1 0 1 2 2 0 2 1} {
+            [lindex $nodes $i] replicaof add [lindex $addrs [expr {2 * $j}]] [lindex $addrs [expr {2 * $j + 1}]]
+        }
+        wait_for_condition 300 100 {
+            [mm_fc_setup_done $nodes] && [$replica dbsize] == 61 && [status $replica master_link_status] eq {up}
+        } else {
+            fail "the setup did not end: [mm_fc_setup_state $nodes] replica [$replica dbsize]"
+        }
+        set sessions 0
+        foreach n $nodes lvl {-3 -2 -1} {
+            assert_equal 0 [count_log_message $lvl "Changing the primary to peer"]
+            assert_equal 0 [status $n mm_session_fallbacks]
+            incr sessions [count_log_message $lvl "A merge session from it is queued"]
+        }
+        assert_morethan_equal $sessions 3
+        set digest [$replica debug digest]
+        foreach n $nodes {assert_equal $digest [$n debug digest]}
+        set replids 0
+        foreach n $nodes {incr replids [status $n mm_merge_replid_changes]}
+        assert_range $replids 3 6
+        assert_range [count_log_message 0 "PRIMARY <-> REPLICA sync: Finished with success"] 1 [expr {1 + [status [lindex $nodes 0] mm_merge_replid_changes]}]
+    }
+}
+}
+}
+}
+
+# B and A link both ways, C (keys) and B link both ways later. The first contact of C on the two-way link to B is a
+# merge session on B, and it fails during the transfer (DEBUG MM-SESSION-FAIL): B then does the path before merge
+# sessions, a full sync with merge from C (a primary switch). All three nodes get the same data.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    set nodeA [srv -2 client]
+    set nodeB [srv -1 client]
+    set nodeC [srv 0 client]
+    set nodes [list $nodeA $nodeB $nodeC]
+
+    test {MM merge: a first contact merge session that fails on the way gives a full sync with merge from the upstream} {
+        $nodeA replicaof add [srv -1 host] [srv -1 port]
+        $nodeB replicaof add [srv -2 host] [srv -2 port]
+        wait_for_condition 100 100 {
+            [status $nodeA master_link_status] eq {up} && [status $nodeB master_link_status] eq {up}
+        } else {
+            fail "A and B did not link"
+        }
+        for {set k 0} {$k < 20} {incr k} {
+            $nodeA set fsf:a:$k a$k
+            $nodeB set fsf:b:$k b$k
+            $nodeC set fsf:c:$k c$k
+        }
+        wait_for_condition 100 100 {
+            [$nodeA dbsize] == 40 && [$nodeB dbsize] == 40
+        } else {
+            fail "A and B did not get the writes of each other"
+        }
+        assert_equal OK [$nodeB debug mm-session-fail 1]
+        $nodeB replicaof add [srv 0 host] [srv 0 port]
+        $nodeC replicaof add [srv -1 host] [srv -1 port]
+        wait_for_condition 300 100 {
+            [lsort -unique [lmap n $nodes {$n dbsize}]] eq {60} &&
+            [llength [lsort -unique [lmap n $nodes {status $n mm_digest}]]] == 1 &&
+            [lsort -unique [lmap n $nodes {status $n mm_repair_queue}]] eq {0}
+        } else {
+            fail "the nodes did not converge: [mm_one_way_state $nodes]"
+        }
+        assert_equal 1 [count_log_message -1 "failed (transfer): DEBUG MM-SESSION-FAIL"]
+        assert_equal 1 [count_log_message -1 "the peer is an upstream of this node, so a full sync with merge from it follows"]
+        assert_equal 1 [status $nodeB mm_session_fallbacks]
+        assert_equal [srv 0 port] [status $nodeB master_port]
+        foreach n $nodes {
+            for {set k 0} {$k < 20} {incr k} {
+                assert_equal a$k [$n get fsf:a:$k]
+                assert_equal b$k [$n get fsf:b:$k]
+                assert_equal c$k [$n get fsf:c:$k]
+            }
+        }
+        wait_for_condition 100 100 {
+            [string first "repair_pending=0" [status $nodeC master_0]] >= 0
+        } else {
+            fail "the first contact request of C did not end: [status $nodeC master_0]"
+        }
+    }
+}
+}
+}
+
 start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 mm-divergence-confirm-time 2}} {
 start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 mm-divergence-confirm-time 2}} {
 start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 mm-divergence-confirm-time 2}} {
@@ -1950,7 +2059,8 @@ start_server {overrides {save {} repl-diskless-sync-delay 0}} {
 
 # A and B are a mesh, and A has C as upstream. C does a full sync with merge from A (C sends no cover, so the RDB has
 # all keys) and the RDB child of A is slow (rdb-key-save-delay). C is a new upstream of A, so C asks A to merge from C
-# (REPLICAOF C on the link): A does a full sync with merge from C while its RDB child sends the full sync of C. The RDB
+# (a merge session); the session of A fails (DEBUG MM-SESSION-FAIL), so A does a full sync with merge from C (a primary
+# switch to C) while its RDB child sends the full sync of C. The RDB
 # of C for A is filtered by the cover of A and is small, so the merge keeps the RDB child of A: the full sync of C
 # continues and is not done again.
 start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 repl-diskless-load disabled}} {
@@ -1985,10 +2095,13 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         $A config set rdb-key-save-delay 10000
         set full [status $A sync_full]
         set kept [status $A mm_merge_kept_rdb_children]
+        assert_equal OK [$A debug mm-session-fail 1]
         $C replicaof add $h $ap
         wait_for_condition 300 50 {[status $A master_port] == $cp && [status $A master_link_status] eq {up} && [status $A mm_merge_in_progress] == 0} else {
             fail "A did not merge from C"
         }
+        assert_equal 1 [status $A mm_session_fallbacks]
+        assert_equal OK [$A debug mm-session-fail 0]
         assert_equal [expr {$kept + 1}] [status $A mm_merge_kept_rdb_children]
         assert_equal 1 [status $A rdb_bgsave_in_progress]
         $A config set rdb-key-save-delay 0

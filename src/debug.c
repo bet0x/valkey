@@ -581,6 +581,8 @@ void debugCommand(client *c) {
             "MM-MERGED-LOSE <count>",
             "    Multi-master cluster mode: the next <count> merge confirmations of this node (REPLCONF mm-merged) are lost, and",
             "    the link closes, as on a half-open link to a process that stopped. 0: off.",
+            "MM-SESSION-FAIL <count>",
+            "    Multi-master: the next <count> merge sessions of this node fail when the transfer of the RDB starts. 0: off.",
             "MM-STREAM-DROP <count>",
             "    Multi-master: drop the next <count> frames of the replication stream of the primary without a process (a stream that",
             "    does not bring them). The stream of the primary then raises no data cover until the next full sync. 0: off.",
@@ -819,6 +821,15 @@ void debugCommand(client *c) {
             return;
         }
         server.debug_mm_merged_lose = (int)count;
+        addReply(c, shared.ok);
+    } else if (!strcasecmp(objectGetVal(c->argv[1]), "mm-session-fail") && c->argc == 3) {
+        long long count;
+        if (getLongLongFromObjectOrReply(c, c->argv[2], &count, NULL) != C_OK) return;
+        if (count < 0 || count > INT_MAX) {
+            addReplyError(c, "The count must be 0 or more");
+            return;
+        }
+        server.debug_mm_session_fail = (int)count;
         addReply(c, shared.ok);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "mm-merge-cover-off") && c->argc == 3) {
         server.debug_mm_merge_cover_off = atoi(objectGetVal(c->argv[2])) != 0;

@@ -82,12 +82,18 @@ proc mmauth_links_to_us {n port} {
     regexp "master_\\d+:host=\[^,\]*,port=$port,\[^\r\n\]*links_to_us=1," [$n info multimaster]
 }
 
+# 1 if the node n has no merge request open to its upstream at port (repair_pending=0).
+proc mmauth_no_request {n port} {
+    regexp "master_\\d+:host=\[^,\]*,port=$port,\[^\r\n\]*repair_pending=0" [$n info multimaster]
+}
+
 # The node C (level c) loses frames for its upstream A (level a, a full mesh with the link user mmrepl): the forward
 # link of C to A closes, A refuses the user of the links while C writes more frames than rreplay-pending-max-entries,
 # then A accepts it again just after it refused a new link of C (the links connect again each second, so the next link
 # of C gets in). C has A as upstream and A has C as upstream, so C asks A on that link for a merge with the repair
-# request (REPLCONF mm-repair-request, or REPLICAOF from an older version). C must not be the primary of A: an online
-# replica needs no repair. Wait until A has the writes of C. The ACL LOG of A is reset when A accepts the user again
+# request (REPLCONF mm-repair-request, or REPLICAOF from an older version), after its first contact merge session ended
+# (an open session request also takes the lost frames). C must not be the primary of A: an online replica needs no
+# repair. Wait until A has the writes of C. The ACL LOG of A is reset when A accepts the user again
 # (the refused AUTH of the links).
 proc mmauth_lost_frames_repair {a c prefix} {
     set A [srv $a client]
@@ -95,6 +101,9 @@ proc mmauth_lost_frames_repair {a c prefix} {
     assert {[status $A master_port] != [srv $c port]}
     wait_for_condition 300 100 {[mmauth_links_to_us $C [srv $a port]]} else {
         fail "the upstream A of C does not have C as upstream"
+    }
+    wait_for_condition 300 100 {[mmauth_no_request $C [srv $a port]]} else {
+        fail "the first contact merge of A from C did not end"
     }
     set requests [status $C upstream_runtime_replay_fullsync_requests]
     set refused [count_log_message $c "Error reply on multi-master peer link [srv $a host]:[srv $a port]: -WRONGPASS"]

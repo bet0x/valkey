@@ -266,13 +266,20 @@ valkey-cli -p 6383 REPLICAOF ADD 127.0.0.1 6380
 
 A new upstream gets the data that this node has from before the link. The forward link carries only the writes from
 now on, so when the node has data (keys, key clocks or functions), the ADD (also an upstream that the automatic mesh
-or the repair request of a peer adds) asks the new upstream to do a full sync with merge from this node, as soon as the
-upstream also has this node as upstream (its forward link to this node is connected). The log shows "it is a new
-upstream and does not have the writes of this node from before the link", INFO multimaster counts it in
-`mm_first_contact_requests`, and `repair_pending=1` stays on the `master_<n>` line until the upstream is an online
-replica of this node. A node without a primary also does a full sync with merge from its first upstream, so after a
-REPLICAOF REMOVE and ADD again on both sides (a split and a join) each side gets the writes of the other side. Empty
-nodes (a new mesh) send no request.
+or the repair request of a peer adds) asks the new upstream to merge an RDB of this node, as soon as the upstream also
+has this node as upstream (its forward link to this node is connected), with a merge session (`REPLCONF mm-first-contact`,
+see the one-way link below): the upstream keeps its primary and its upstreams, so the first contact does not change
+the primary of the upstream, and a merge that changes nothing has no effect on the replicas of the upstream. The log
+shows "it is a new upstream and does not have the writes of this node from before the link (a merge session: the
+upstream keeps its primary)", INFO multimaster counts it in `mm_first_contact_requests`, and `repair_pending=1` stays
+on the `master_<n>` line until the upstream confirms the merge (`+MMMERGED`) or is an online replica of this node. If
+this node is the primary of the upstream (its link is up), the upstream merges nothing: its stream has the writes. If the session fails after its connection (a cut during the
+transfer, a load error), the upstream does a full sync with merge from this node (a primary switch, the path of older
+versions; the log shows "the peer is an upstream of this node, so a full sync with merge from it follows", INFO
+multimaster `mm_session_fallbacks`). An upstream of an older version without merge sessions gets the old request (a
+full sync with merge from this node, a primary switch). A node without a primary also does a full sync with merge from
+its first upstream, so after a REPLICAOF REMOVE and ADD again on both sides (a split and a join) each side gets the
+writes of the other side. Empty nodes (a new mesh) send no request.
 
 Each merge request of a node to an upstream (`REPLCONF mm-repair-request` or `REPLCONF mm-first-contact` on the
 forward link, `REPLICAOF` to an older version, `REPLCONF mm-repair` in cluster mode) comes after `REPLCONF mm-ask-reason <reason>`: `first-contact`, `lost-frames`,
@@ -282,8 +289,10 @@ contact)"), and counts the requests in INFO multimaster `mm_merge_asks_first_con
 `mm_merge_asks_restart` and `mm_merge_asks_push` (`mm_merge_asks_unknown`: a peer of an older version, which gives no
 reason). A sync that the upstream queues itself for a hole of the link (frames that the forward link does not carry)
 logs "a hole of the link" (its primary switch "repair of lost frames: a hole of the link"), and goes from the queue if the frames come on other links or with a merge before its sync
-starts. In a new mesh of nodes with keys (3 nodes, each with keys, each adds the two others) the setup does about 9
-full syncs, 5 of them merges with changes, in about 4 seconds.
+starts. Its primary switch waits 7 seconds from the start of the link for an ask of the peer: a merge session that the
+peer asks for takes the place of the queued sync. In a new mesh of nodes with keys (3 nodes, each with keys, each adds
+the two others) the setup does about 8 full syncs (3 of them merge sessions), 5 merges with changes and no primary
+switch, in about 5 seconds.
 
 A one-way link (B has A as upstream, A does not have B) gets a merge session in place of the request: when the forward
 link of B to A is up for 5 seconds and A still has no forward link to B, B sends `REPLCONF mm-first-contact <host>:<port>`
@@ -787,7 +796,7 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
    A merge in cluster mode also waits. No write is lost, and the replication offset of the paused node does not change,
    so a failover can complete while the peers write.
 10. Data that a node has before multi-master is on (or that it loads from an RDB without MVCC state) has no clock.
-   The first link between two nodes does a full sync with merge. If both nodes have a key without a clock, all nodes
+   The first link between two nodes does a full sync with merge (or a merge session, with the same keys). If both nodes have a key without a clock, all nodes
    keep the same value: the content gives the order. A hash, set, sorted set or path hash keeps the union of its elements; for an
    element on both nodes, the higher value (or score) wins. A key with a clock always wins against a key without one.
    A write that does not replicate (for example `DEBUG POPULATE`, or a module write without replication) makes a key
@@ -1368,8 +1377,9 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
       CONFIG SET primaryuser mmrepl
       CONFIG SET primaryauth secret
       ```
-      `+sync` is for the merge session. The repair request of a peer (the peer lost frames for this node, or it is a
-      new upstream with older writes) is `REPLCONF mm-repair-request <host>:<port>` on its forward link, so the user
+      `+sync` is for the merge session (the first contact of a new upstream with older writes, a one-way link, a merge
+      push: `REPLCONF mm-first-contact <host>:<port>` on the forward link). The repair request of a peer that lost
+      frames for this node on a two-way link is `REPLCONF mm-repair-request <host>:<port>` on its forward link, so the user
       needs no admin command that changes the node: before T-433 the request was `REPLICAOF <host> <port>`, and the user
       needed `+replicaof`, which also lets it make the node a replica of any host. A node of an older version still
       sends REPLICAOF, and replies to `REPLCONF mm-repair-request` with an unknown option error: the new node then
