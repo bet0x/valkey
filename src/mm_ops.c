@@ -3891,6 +3891,30 @@ static int mmoScriptCommand(struct serverCommand *cmd) {
            cmd->proc == evalShaRoCommand || cmd->proc == fcallCommand || cmd->proc == fcallroCommand;
 }
 
+/* Return 1 if cmd, a command without keys, can use the data, so it applies all pending frames first: a write or a read
+ * of the keyspace (DBSIZE, SCAN, KEYS, RANDOMKEY, FLUSHALL), a command that a node does not run while it loads its
+ * data (SAVE, BGSAVE, SYNC, REPLICAOF, CLUSTER, MODULE and others), and the admin commands that run during a load but
+ * save, read or stop the data in the command: DEBUG, SHUTDOWN, CLIENT PAUSE (pauseActions() in a command does not
+ * apply them), CONFIG SET (it can start a rewrite of the AOF) and MMPUBLISH (a message of a peer after its writes).
+ * Commands that use only the state of the server apply none: the admin commands that run during a load (LATENCY,
+ * SLOWLOG, COMMANDLOG, HOTKEYS, CONFIG GET, CLIENT LIST, CLIENT KILL, ACL, MONITOR), and WAIT, WAITAOF (they wait for
+ * the earlier writes of the client), ASKING, SCRIPT, FUNCTION LIST, STATS, DUMP and KILL, CLUSTER KEYSLOT and MEMORY
+ * STATS and DOCTOR. Before, each of them applied all pending frames in one step, also of the keys on hold
+ * (mmoHoldKeep()): on a node that caught up after a full sync, a monitor that polled LATENCY LATEST stopped the event
+ * loop for each poll (264 ms and more), and the clients waited. */
+static int mmoKeylessUsesData(struct serverCommand *cmd) {
+    if (cmd->flags & (CMD_WRITE | CMD_READONLY | CMD_KEYSPACE_GLOBAL)) return 1;
+    if (cmd->proc == waitCommand || cmd->proc == waitaofCommand || cmd->proc == askingCommand ||
+        cmd->proc == scriptCommand || cmd->proc == functionListCommand || cmd->proc == functionStatsCommand ||
+        cmd->proc == functionDumpCommand || cmd->proc == functionKillCommand || cmd->proc == clusterKeySlotCommand ||
+        cmd->proc == memoryCommand)
+        return 0;
+    if (!(cmd->flags & CMD_LOADING)) return 1;
+    if (!(cmd->flags & CMD_ADMIN)) return 0;
+    return cmd->proc == debugCommand || cmd->proc == shutdownCommand || cmd->proc == clientPauseCommand ||
+           cmd->proc == configSetCommand || cmd->proc == mmpublishCommand;
+}
+
 /* Apply the pending frames that the command cmd with argv in the database dbid can see (mmOpsFlushPendingClient()). */
 static void mmoFlushForCommand(struct serverCommand *cmd, robj **argv, int argc, int dbid) {
     if (mmoScriptCommand(cmd)) {
@@ -3903,8 +3927,7 @@ static void mmoFlushForCommand(struct serverCommand *cmd, robj **argv, int argc,
         return;
     }
     if (cmd->key_specs_num == 0) {
-        if ((cmd->flags & (CMD_WRITE | CMD_READONLY | CMD_ADMIN | CMD_KEYSPACE_GLOBAL)) || !(cmd->flags & CMD_LOADING))
-            mmOpsFlushPending();
+        if (mmoKeylessUsesData(cmd)) mmOpsFlushPending();
         return;
     }
     mmoFlushKeysOf(cmd, argv, argc, dbid, 1);
@@ -3941,9 +3964,9 @@ static void mmoFlushForExec(client *c) {
  * node that catches up each FCALL stopped the event loop for many rewinds. EXEC applies the pending frames of the
  * watched keys and of the keys of its queued commands. A command that can use keys that are not in its arguments
  * (module commands, commands with movable keys, MOVE and COPY to another database), or a command without keys that
- * reads or writes the data, or that can save it (admin commands: SAVE, BGSAVE, SYNC, DEBUG, SHUTDOWN), applies all
- * pending frames. Other commands without keys (INFO, SELECT, MULTI, PUBLISH) apply none: INFO then shows the pending
- * keys (mm_ops_pending_keys). */
+ * reads or writes the data, or that can save it (SAVE, BGSAVE, SYNC, DEBUG, SHUTDOWN, mmoKeylessUsesData()), applies
+ * all pending frames. Other commands without keys (INFO, SELECT, MULTI, PUBLISH, LATENCY, SLOWLOG, CONFIG GET, CLIENT
+ * LIST) apply none: INFO then shows the pending keys (mm_ops_pending_keys). */
 void mmOpsFlushPendingClient(client *c) {
     struct serverCommand *cmd = c->cmd;
     if (!server.mm_ops_pending || mmo.applying || isPausedActions(PAUSE_ACTION_REPLICA)) return;

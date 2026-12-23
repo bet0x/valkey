@@ -5061,6 +5061,62 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         for {set k 0} {$k < 5} {incr k} {assert_equal [mmo_sl_want $n [lindex $late $k]] [$M get o:sl$k]}
         assert_equal OK [$M debug mm-ops-check]
     }
+
+    # A monitor polls LATENCY LATEST, SLOWLOG, CONFIG GET and CLIENT LIST, and a client sends WAIT, SCRIPT EXISTS and
+    # FUNCTION LIST. These commands use only the state of the server: they apply no pending late frames, so the event
+    # loop does not stop for the rewinds of all pending keys (no mm-pending-client latency event). DBSIZE reads the
+    # keyspace: it applies all pending frames first.
+    test {MM ops: a command that uses only the state of the server does not apply the pending late frames} {
+        assert_equal OK [$M debug mm-ops-rewind-direct 0]
+        $M config set latency-monitor-threshold 1
+        $M latency reset
+        set c [valkey_deferring_client 0]
+        $c select 9
+        $c read
+        $c replconf capa rreplay-peer
+        $c read
+        set cl [valkey_deferring_client 0]
+        $cl select 9
+        $cl read
+        set rids [mmo_sl_send $c {0 1 2 3 4} {55 140 u}]
+        wait_for_condition 1000 1 {[s mm_ops_pending_keys] > 0} else {fail "the late frames did not wait"}
+        $cl info multimaster
+        $cl latency latest
+        $cl slowlog len
+        $cl config get maxmemory
+        $cl client list
+        $cl acl users
+        $cl wait 0 0
+        $cl script exists 0
+        $cl function list
+        $cl info multimaster
+        $cl latency history mm-pending-client
+        $cl dbsize
+        $cl info multimaster
+        $cl flush
+        set before [$cl read]
+        for {set i 0} {$i < 8} {incr i} {$cl read}
+        set after [$cl read]
+        set events [$cl read]
+        assert_equal 6 [$cl read]
+        set flushed [$cl read]
+        for {set k 0} {$k < 5} {incr k} {
+            lset late $k [concat [lindex $late $k] [list [list 55 140 u$k]]]
+        }
+        assert_morethan [getInfoProperty $before mm_ops_pending_keys] 0
+        assert_equal [getInfoProperty $before mm_ops_pending_keys] [getInfoProperty $after mm_ops_pending_keys]
+        assert_equal [getInfoProperty $before mm_ops_rewinds] [getInfoProperty $after mm_ops_rewinds]
+        assert_equal {} $events
+        assert_equal 0 [getInfoProperty $flushed mm_ops_pending_keys]
+        mm_peer_acks $c $rids
+        $c close
+        $cl close
+        wait_for_condition 100 50 {[s mm_ops_pending_keys] == 0} else {fail "pending keys remain"}
+        for {set k 0} {$k < 5} {incr k} {assert_equal [mmo_sl_want $n [lindex $late $k]] [$M get o:sl$k]}
+        assert_equal OK [$M debug mm-ops-check]
+        assert_equal OK [$M debug mm-ops-rewind-direct 1]
+        $M config set latency-monitor-threshold 0
+    }
 }
 }
 

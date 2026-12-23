@@ -582,7 +582,9 @@ Other fields (among others):
   time of one rewind of a key at `multi-master-ops-key-max-entries` (100 to 250 ms at 100000 entries). No newer input
   of a link applies before them; a client command applies the pending frames of its keys first (EXEC: the keys of its
   queued commands and its watched keys; a script: its declared keys, and each command of the script the keys of that
-  command; a command that can use any key, such as SCAN, KEYS or DEBUG, applies all of them), and the GC and the epoch digest wait
+  command; a command that can use any key, such as SCAN, KEYS or DEBUG, applies all of them; a command that uses only
+  the state of the server, such as LATENCY, SLOWLOG, CONFIG GET, CLIENT LIST, WAIT, SCRIPT EXISTS or FUNCTION LIST,
+  applies none, so a monitor that polls them does not stop the event loop), and the GC and the epoch digest wait
 - `mm_ops_held_keys`, `mm_ops_holds`: pending keys on hold now, and holds since the start. In a catch-up the late
   frames of a key with a long log (a rewind of more than 32768 newer entries) come in many input batches; the key
   keeps them pending until they pay for one rewind (64 newer entries for each frame), so the catch-up cost is linear
