@@ -292,7 +292,8 @@ logs "a hole of the link. A merge session from it is queued": it is a merge sess
 primary. It goes from the queue if the frames come on other links or with a merge before its session starts. Its
 session waits 7 seconds from the start of the link for an ask of the peer: the session of that ask also confirms the
 ask. If the session fails after its connection, a full sync with merge from the peer follows (its primary switch logs
-"repair of lost frames: a hole of the link"). A hole of the link of the primary waits for the stream of the primary. In a new mesh of nodes with keys (3 nodes, each with keys, each adds
+"repair of lost frames: a hole of the link"). A hole of the link of the primary waits for the stream of the primary,
+then gets a merge session from the primary (the primary link stays). In a new mesh of nodes with keys (3 nodes, each with keys, each adds
 the two others) the setup does about 8 full syncs (3 of them merge sessions), 5 merges with changes and no primary
 switch, in about 5 seconds.
 
@@ -366,9 +367,12 @@ frames ... to ...". The progress of the node on the upstream then does not move 
 other links (the stream of the primary, a relay; log "this node processed its frames ... which its forward link did not
 carry") or a merge from the node completes, so a frame of the hole that comes later is not dropped as a copy. If the
 node is the primary of the upstream and its stream did not bring the frames 1 second after the stream is up, the
-upstream does a full sync with merge from it (log "The stream of the primary ... did not bring the frames"). INFO
-multimaster counts the holes in `mm_link_holes`, the holes that other links filled in `mm_link_holes_filled`, and the
-full syncs for a hole in `mm_link_hole_merges`. A REPLICAOF REMOVE keeps the progress of the origin of the removed
+upstream does a merge session from it (log "The stream of the primary ... did not bring the frames ... A merge session
+from it follows; the primary link stays"): the primary link, its position in the stream of the primary and the clients
+of the upstream stay. If the session fails after its connection (`mm_session_fallbacks`), or the primary is a version
+without merge sessions, a full sync with merge from the primary follows (log "... A full sync with merge from it
+follows."). INFO multimaster counts the holes in `mm_link_holes`, the holes that other links or a merge filled in
+`mm_link_holes_filled`, and the merges from the primary for a hole in `mm_link_hole_merges`. A REPLICAOF REMOVE keeps the progress of the origin of the removed
 upstream while that origin still has a forward link to this node. An upstream of an older version replies an error to
 `REPLCONF mm-from`, and the node does not send it again on that link.
 

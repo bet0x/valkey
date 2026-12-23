@@ -8960,6 +8960,7 @@ typedef struct mmRepairRequest {
     long long hole_wait_ms; /* The peer is the primary and the origin has a hole: start of the wait for its stream (mmRepairCron()). */
     int restart;            /* Step 1 of the restart repair of this node: a merge from the upstream (mmRepairQueueHasLocal()). */
     int own;                /* Only this node needs the sync (restart, a hole of the link): no ask of the peer and no divergence repair. */
+    int primary_session;    /* The peer is the primary and its stream did not bring the frames of the hole: a merge session from it. */
 } mmRepairRequest;
 
 static list *mm_repair_queue = NULL;
@@ -9215,9 +9216,15 @@ static int mmRepairQueueHasOrigin(const char *origin) {
 }
 
 /* A repair of the origin ends. The gap of its progress ends too, except while a hole of the origin is open
- * (mmOriginHoleOpen()). A merge from the origin (merged) has all its frames up to the snapshot, so it closes the hole. */
+ * (mmOriginHoleOpen()). A merge from the origin (merged) has all its frames up to the snapshot, so it closes the hole,
+ * and the hole counts as filled (mm_link_holes_filled), as a hole whose frames came on other links. */
 static void mmOriginGapEnd(sds origin, mmOriginProgress *p, int merged) {
-    if (merged) p->hole = 0;
+    if (merged && mmOriginHoleOpen(origin, p)) {
+        serverLog(LL_NOTICE, "Origin %s: a merge from it completed, so the data has its frames %llu to %llu, which its forward link did not carry. Its progress moves again.",
+                  origin, p->hole_lo, p->hole_hi);
+        p->hole = 0;
+        mm_from_holes_filled++;
+    }
     if (mmOriginHoleOpen(origin, p)) return;
     p->gap = 0;
 }
@@ -9234,8 +9241,8 @@ static client *mmPeerLinkOf(const char *origin);
 
 /* Check the open holes (mmOriginProgressCheckFrom()). A hole whose frames came closes, and the progress moves again. A
  * hole of an origin without a forward link is dropped: its next link tells its replay id again. Else, if no sync from the
- * origin is queued and the origin is an upstream of this node, queue one (a merge session, or the stream if the origin
- * is the primary). For a one-way link the origin asks for the merge (REPLCONF mm-first-contact). */
+ * origin is queued and the origin is an upstream of this node, queue one (a merge session; if the origin is the
+ * primary, its stream first, mmRepairCron()). For a one-way link the origin asks for the merge (REPLCONF mm-first-contact). */
 static void mmOriginHoleCron(void) {
     if (server.mm_origin_progress == NULL || mmClusterProto()) return;
     dictIterator *di = dictGetSafeIterator(server.mm_origin_progress);
@@ -9299,6 +9306,10 @@ static int mmHoleWaitsForAsk(const mmRepairRequest *r) {
  * - when the link to it is up, the lost frames are in the local data: remove the gap.
  *   If the peer is already the primary, its stream (PSYNC or full sync) has all its frames, so no new sync is necessary.
  *   A divergence repair (full) always does a new full sync.
+ * - a hole of the link of the primary waits MM_HOLE_STREAM_WAIT_MS for its connected stream. Then a merge session from
+ *   the primary brings the frames (primary_session, mmFirstContactMergeCron()): the primary link, its stream position
+ *   and the blocked clients stay. After a failed session, or for a request that is not a session (an ask without a
+ *   session), a full sync with merge from the primary.
  * - a request that only this node made for a hole of the link (no ask of the peer) is a merge session
  *   (mmFirstContactMergeCron()). After a failed session it goes when the hole closed before its sync started: the
  *   frames came on other links or with a merge. In a new mesh the hole is the writes of the peer from before the link,
@@ -9342,7 +9353,13 @@ static void mmRepairCron(void) {
         long long now = mstime();
         if (r->hole_wait_ms == 0) r->hole_wait_ms = now;
         if (now - r->hole_wait_ms < MM_HOLE_STREAM_WAIT_MS) return;
-        mm_from_hole_merges++;
+        if (!r->primary_session) mm_from_hole_merges++;
+        if (r->session && !r->primary_session) {
+            r->primary_session = 1;
+            serverLog(LL_WARNING, "The stream of the primary %s:%d did not bring the frames %llu to %llu of origin %s that its forward link does not carry. A merge session from it follows; the primary link stays.",
+                      r->host, r->port, hp->hole_lo, hp->hole_hi, r->origin);
+            return;
+        }
         serverLog(LL_WARNING, "The stream of the primary %s:%d did not bring the frames %llu to %llu of origin %s that its forward link does not carry. A full sync with merge from it follows.",
                   r->host, r->port, hp->hole_lo, hp->hole_hi, r->origin);
     }
@@ -27761,12 +27778,15 @@ static void mmFirstContactRequest(client *c, const char *host, int port) {
 
 /* Standalone: the merge session of the first request of the repair queue, if that request is a merge session
  * (mmFirstContactMergeAdd(), or an own sync of mmRepairQueueAdd()). A request of the primary of this node goes to
- * mmRepairCron(): the stream of the primary has its writes. A request is removed:
+ * mmRepairCron(): the stream of the primary has its writes. Only a hole of the link of the primary that its stream did
+ * not fill in time comes back here (primary_session): a merge session from the primary, while the primary link stays.
+ * A request is removed:
  * - an ask of a peer whose origin has no forward link to this node for 60 seconds: the peer asks again on its next link
  * - an own request whose peer is not an upstream now (a step 1 request that a peer also asked for only stops to be step 1)
  * - an own request for a hole of the link that closed before its session started: the frames came on other links or
  *   with a merge. Its session waits while an ask of the peer can still come (mmHoleWaitsForAsk()): the session of
- *   that ask confirms the ask too.
+ *   that ask confirms the ask too. Not a session from the primary: an ask of the primary goes to its stream, and the
+ *   wait for the stream was done.
  * Return 1 if the other requests of the queue wait. */
 static int mmFirstContactMergeCron(void) {
     if (mm_merge) {
@@ -27779,7 +27799,7 @@ static int mmFirstContactMergeCron(void) {
     if (mm_repair_queue == NULL || listLength(mm_repair_queue) == 0) return 0;
     listNode *ln = listFirst(mm_repair_queue);
     mmRepairRequest *r = listNodeValue(ln);
-    if (!r->session || mmIsPrimaryAt(r->host, r->port)) return 0;
+    if (!r->session || (mmIsPrimaryAt(r->host, r->port) && !r->primary_session)) return 0;
     mmOriginProgress *p = r->origin ? mmOriginProgressLookup(r->origin, 0) : NULL;
     if ((r->own || r->restart) && findConfiguredUpstreamNode(r->host, r->port) == NULL) {
         r->restart = 0;
@@ -27798,7 +27818,7 @@ static int mmFirstContactMergeCron(void) {
             listDelNode(mm_repair_queue, ln);
             return 1;
         }
-        if (mmHoleWaitsForAsk(r)) {
+        if (!r->primary_session && mmHoleWaitsForAsk(r)) {
             if (listLength(mm_repair_queue) > 1) listRotateHeadToTail(mm_repair_queue);
             return 1;
         }
@@ -34164,8 +34184,9 @@ static void mmMergePushPeers(void) {
  * because the merge does not go into the replication stream. If the merge changed something:
  * - give this node a new replication ID, so a replica cannot continue the old history with PSYNC
  * - disconnect the replicas, so they do a full sync and get the merged data. The primary that sent the data
- *   is not disconnected: it has all the values that the merge took from it. After a merge session (mm_merge) the
- *   primary is disconnected too: it does not have the data of the peer of the session.
+ *   is not disconnected: it has all the values that the merge took from it. After a merge session (mm_merge) from
+ *   another peer the primary is disconnected too: it does not have the data of the peer of the session. A merge
+ *   session from the primary keeps it, as its full sync.
  * - stop the replication offsets in the AOF until the next AOF rewrite: the AOF does not have the merged data, so a
  *   restart from it must not let the replicas continue with PSYNC
  * - ask the upstreams that can get the merged writes only from this node to merge from it (mmMergePushPeers())
@@ -34190,7 +34211,8 @@ static void replicationMMAfterMerge(void) {
     listRewind(server.replicas, &li);
     while ((ln = listNext(&li)) != NULL) {
         client *replica = listNodeValue(ln);
-        if (!mm_merge_session_load && replicaIsNode(replica, server.primary_host, server.primary_port)) {
+        if ((!mm_merge_session_load || (mm_merge && mmIsPrimaryAt(mm_merge->host, mm_merge->port))) &&
+            replicaIsNode(replica, server.primary_host, server.primary_port)) {
             replicationMMKeepReplica(replica);
             continue;
         }

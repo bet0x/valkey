@@ -261,9 +261,14 @@ proc mm_hole_origin_field {r id field} {
 }
 
 # The stream of the primary does not bring the frames of a hole of the forward link of the primary (DEBUG MM-STREAM-DROP):
-# the full sync with merge from the primary closes the hole. Its RDB leaves out only the keys whose writes the node has
-# by its data cover: a forward link that starts after lost writes does not move the data cover past them, and an element
-# of another origin that the node lacks keeps its key in the RDB, also when the key clock is a clock that the node has.
+# a merge session from the primary closes the hole, and the primary link stays. Its RDB leaves out only the keys whose
+# writes the node has by its data cover: a forward link that starts after lost writes does not move the data cover past
+# them, and an element of another origin that the node lacks keeps its key in the RDB, also when the key clock is a
+# clock that the node has. A session that fails on the way gives the full sync with merge from the primary.
+proc mm_hole_primary_client_id {r} {
+    if {[regexp {id=([0-9]+)} [$r client list type master] -> id]} {return $id}
+    return {}
+}
 start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
 start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
 start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
@@ -277,7 +282,7 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
     set C_host [srv 0 host]
     set C_port [srv 0 port]
 
-    test {MM upstreams: a hole that the stream of the primary does not fill closes with a filtered full sync with merge} {
+    test {MM upstreams: a hole that the stream of the primary does not fill closes with a filtered merge session from the primary, and the primary link stays} {
         $C replicaof $A_host $A_port
         $A replicaof add $B_host $B_port
         $A replicaof add $C_host $C_port
@@ -345,8 +350,15 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         set filtered [getInfoProperty [$C info multimaster] mm_merge_filtered]
         set kept [getInfoProperty [$C info multimaster] mm_merge_filtered_keys]
         set skipped [getInfoProperty [$C info multimaster] mm_merge_filtered_skipped]
+        set loglines [count_log_lines 0]
         $C debug mm-stream-drop 100000
         $C config set primaryauth ""
+        wait_for_condition 200 20 {
+            [s 0 master_link_status] eq {up}
+        } else {
+            fail "the primary link of C did not come back"
+        }
+        set link_id [mm_hole_primary_client_id $C]
         wait_for_condition 300 100 {
             [getInfoProperty [$C info multimaster] mm_link_hole_merges] > $merges &&
             [s 0 master_link_status] eq {up} && [$C scard mm:hole:s] == 300 && [$C get mm:hole:c] == 300
@@ -354,12 +366,67 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
             fail "the merge did not close the hole: merges [getInfoProperty [$C info multimaster] mm_link_hole_merges], [$C scard mm:hole:s] set members, counter [$C get mm:hole:c]"
         }
         $C debug mm-stream-drop 0
+        assert_equal $link_id [mm_hole_primary_client_id $C]
+        wait_for_log_messages 0 {"*did not bring the frames*A merge session from it follows; the primary link stays*"} $loglines 10 100
+        wait_for_log_messages 0 {"*MM merge from peer*completed: its lost frames are repaired*"} $loglines 50 100
+        assert_equal 0 [count_log_message 0 "A full sync with merge from it follows"]
+        assert_equal 0 [status $C mm_session_fallbacks]
         assert_equal {b} [$C hget mm:hole:h fb]
         assert_equal [expr {$filtered + 1}] [getInfoProperty [$C info multimaster] mm_merge_filtered]
         assert_range [expr {[getInfoProperty [$C info multimaster] mm_merge_filtered_keys] - $kept}] 3 10
         assert_morethan_equal [expr {[getInfoProperty [$C info multimaster] mm_merge_filtered_skipped] - $skipped}] 100
         wait_for_condition 100 100 {
             [$A debug digest] eq [$C debug digest] && [$A hget mm:hole:h fc] eq {c}
+        } else {
+            fail "A and C have different data"
+        }
+        wait_for_condition 50 100 {
+            [getInfoProperty [$C info multimaster] mm_link_holes_filled] == [getInfoProperty [$C info multimaster] mm_link_holes]
+        } else {
+            fail "the hole of the link of A stays open on C"
+        }
+    }
+
+    test {MM upstreams: a merge session for a hole of the link of the primary that fails on the way gives a full sync with merge from the primary} {
+        set merges [getInfoProperty [$C info multimaster] mm_link_hole_merges]
+        set fallbacks [status $C mm_session_fallbacks]
+        $C config set primaryauth wrong
+        $C client kill type master
+        wait_for_condition 100 100 {
+            [s 0 master_link_status] eq {down}
+        } else {
+            fail "the primary link of C did not stop"
+        }
+        $A replicaof remove $C_host $C_port
+        for {set i 300} {$i < 400} {incr i} {
+            $A sadd mm:hole:s m$i
+            $A incr mm:hole:c
+        }
+        $A replicaof add $C_host $C_port
+        $A sadd mm:hole:s m400
+        $A incr mm:hole:c
+        wait_for_condition 100 100 {
+            [$C sismember mm:hole:s m400] == 1
+        } else {
+            fail "the new forward link of A did not bring the last write"
+        }
+        set loglines [count_log_lines 0]
+        assert_equal OK [$C debug mm-session-fail 1]
+        $C debug mm-stream-drop 100000
+        $C config set primaryauth ""
+        wait_for_condition 300 100 {
+            [getInfoProperty [$C info multimaster] mm_link_hole_merges] > $merges &&
+            [status $C mm_session_fallbacks] > $fallbacks &&
+            [s 0 master_link_status] eq {up} && [$C scard mm:hole:s] == 401 && [$C get mm:hole:c] == 401
+        } else {
+            fail "the full sync did not close the hole: merges [getInfoProperty [$C info multimaster] mm_link_hole_merges], fallbacks [status $C mm_session_fallbacks], [$C scard mm:hole:s] set members, counter [$C get mm:hole:c]"
+        }
+        $C debug mm-stream-drop 0
+        assert_equal [expr {$merges + 1}] [getInfoProperty [$C info multimaster] mm_link_hole_merges]
+        wait_for_log_messages 0 {"*MM merge from peer*the peer is an upstream of this node, so a full sync with merge from it follows*"} $loglines 10 100
+        wait_for_log_messages 0 {"*did not bring the frames*A full sync with merge from it follows.*"} $loglines 10 100
+        wait_for_condition 100 100 {
+            [$A debug digest] eq [$C debug digest]
         } else {
             fail "A and C have different data"
         }
