@@ -62,6 +62,42 @@ proc mm_wr_client {idx} {
 tags {"multimaster external:skip cluster"} {
     # Cluster A: R0 primary, R1 and R2 replicas. Cluster B: R3 primary, R4 replica.
     mm_start_two_clusters 1 2 1 1 {} {
+        test "MM cluster replica: the health follows the link to its primary and the writer links, not the peer clusters" {
+            foreach i {1 2 4} {
+                wait_for_condition 200 50 {
+                    [s -$i mm_status] eq "ok" && [s -$i mm_synced] eq 1
+                } else {
+                    fail "R $i is not healthy: [R $i INFO replication multimaster]"
+                }
+                assert_equal 1 [s -$i mm_peers_configured]
+                assert_equal 1 [s -$i mm_peers_connected]
+            }
+            mm_wr_on {1}
+            wait_for_condition 200 50 {
+                [s -1 mm_status] eq "ok" && [s -1 mm_synced] eq 1
+            } else {
+                fail "the writer replica is not healthy: [R 1 INFO replication multimaster]"
+            }
+            assert_equal 2 [s -1 mm_peers_configured]
+            assert_equal 2 [s -1 mm_peers_connected]
+            R 2 CONFIG SET primaryuser mm-no-such-user
+            R 2 CONFIG SET primaryauth mm-no-such-pass
+            R 0 CLIENT KILL TYPE replica
+            wait_for_condition 200 50 {
+                [s -2 master_link_status] eq "down" && [s -2 mm_status] eq "degraded" && [s -2 mm_synced] eq 0
+            } else {
+                fail "R 2 with its primary link down is not degraded: [R 2 INFO replication multimaster]"
+            }
+            assert_equal 0 [s -2 mm_peers_connected]
+            R 2 CONFIG SET primaryuser ""
+            R 2 CONFIG SET primaryauth ""
+            wait_for_condition 200 50 {
+                [s -2 mm_status] eq "ok" && [s -2 mm_synced] eq 1 && [mm_wr_ready 1]
+            } else {
+                fail "R 2 is not healthy after its primary link is back: [R 2 INFO replication multimaster]"
+            }
+        }
+
         test "MM writer replica: writes on a replica converge on its primary, the shard and the peer cluster" {
             foreach i {1 2 4} { R $i READONLY }
             mm_wr_on {1}

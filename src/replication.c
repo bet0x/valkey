@@ -150,6 +150,7 @@ static uint64_t *mmClusterSlotGcCutoffs(void);
 static void mvccGcDigestState(uint64_t *cutoff, uint64_t *removed);
 static void mmClusterUnlinkReceive(sds origin, unsigned long long claim);
 static void mmClusterHealthPeers(int *configured, int *connected);
+static void mmClusterReplicaHealthPeers(int *configured, int *connected);
 static void mmRelayRecordsSend(valkeyUpstreamRuntime *runtime);
 static int mmRelayRecordsReceive(sds value);
 static void mmRelaySendClaims(valkeyUpstreamRuntime *runtime, const unsigned char *own);
@@ -9409,7 +9410,9 @@ int replicationMMDivergedOrigins(void) {
  * - diverged: the digest of an origin differs (mm_diverged_origins)
  * - no_peers: no peer is configured
  * - degraded: a peer link is not up
- * In cluster mode the peers of a primary are the owners of its slots in the peer clusters (mmClusterHealthPeers()).
+ * In cluster mode the peers of a primary are the owners of its slots in the peer clusters (mmClusterHealthPeers()). A
+ * replica has no links to the peer clusters: its peers are its primary and, on a writer replica, the primaries of its
+ * cluster (mmClusterReplicaHealthPeers()).
  * - syncing: a peer link needs a full sync or a repair of lost frames, a restart repair runs (mm_restart_repair), or a
  *   repair sync or merge session waits in the repair queue
  * - ok
@@ -9431,7 +9434,10 @@ void replicationMMHealth(mmHealth *h) {
         }
     }
     h->peers_configured = server.upstreams ? (int)listLength(server.upstreams) : 0;
-    if (mmClusterActive()) mmClusterHealthPeers(&h->peers_configured, &h->peers_connected);
+    if (mmClusterActive())
+        mmClusterHealthPeers(&h->peers_configured, &h->peers_connected);
+    else if (mmClusterProto() && !server.multi_master)
+        mmClusterReplicaHealthPeers(&h->peers_configured, &h->peers_connected);
     if (h->peers_configured == 0 && server.primary_host) {
         h->peers_configured = 1;
         h->peers_connected = server.repl_state == REPL_STATE_CONNECTED;
@@ -24495,6 +24501,31 @@ static unsigned long long mm_writer_own_retired = 0;
 static unsigned long long mm_writer_refusals = 0;
 static dict *mm_writer_origins = NULL;
 static int mm_writer_cluster_linked = 0;
+
+/* The peers of a node with the protocol of peer clusters on which multi-master is not active (a replica) for the health
+ * summary (replicationMMHealth()). Such a node has no links to the peer clusters (008 C15): its peers are its primary
+ * (connected if the replication link is up), and the forward links of a writer replica (connected if up and accepted).
+ * A writer replica that does not have a forward link to each primary of its cluster (mmWriterClusterLinks()) counts one
+ * more peer that is not connected. */
+static void mmClusterReplicaHealthPeers(int *configured, int *connected) {
+    *configured = *connected = 0;
+    if (server.primary_host) {
+        (*configured)++;
+        if (server.repl_state == REPL_STATE_CONNECTED) (*connected)++;
+    }
+    if (server.upstream_runtime) {
+        listIter li;
+        listNode *ln;
+        listRewind(server.upstream_runtime, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            valkeyUpstreamRuntime *runtime = listNodeValue(ln);
+            if (runtime == NULL || !runtime->mm_writer) continue;
+            (*configured)++;
+            if (runtime->mm_writer_accepted && upstreamRuntimeLinkIsUp(runtime)) (*connected)++;
+        }
+    }
+    if (replicationMMClusterWriter() && !mm_writer_cluster_linked && *connected == *configured) (*configured)++;
+}
 
 /* Return 1 if this node is a writer replica (008 C15): a cluster replica with multi-master-cluster-replica-writes,
  * active-replica and multi-master. Multi-master is not active on it: only the writes of its writer clients use it. */

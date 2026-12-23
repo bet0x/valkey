@@ -409,7 +409,9 @@ The section starts with a summary for a quick check (for example a health check 
     upstream sends its frames only in its stream) learns the divergence from the upstream: the upstream replies
     `+MMDIVERGED` to `REPLCONF mm-digest` while it sees the divergence (`mm_diverged_origins`, `mm_divergence_detected`)
   - `no_peers`: no peer is configured
-  - `degraded`: a peer link is not up
+  - `degraded`: a peer link is not up. On a replica in cluster mode (or of a standalone node with `multi-master-peers`)
+    the peer links are the link to its primary and, on a writer replica, its forward links to the primaries of its
+    cluster: a replica has no links to the peer clusters (section 10)
   - `syncing`: a peer link needs a full sync or a repair of lost frames, a restart repair runs (`mm_restart_repair`),
     or a repair sync waits in the repair queue (`mm_repair_queue`)
   - `ok`
@@ -420,13 +422,15 @@ The section starts with a summary for a quick check (for example a health check 
   signal of a hold now, and `mm_flow_holds` and `mm_flow_hold_ms` for the trend. A tool that shows a warning for a
   hold reads `mm_flow_holding`.
 - `mm_ready`: 1 if the node answers reads and writes now (not `loading`, `clock_skew`, `queue_full` or `isolated`). A node with a peer link down is ready: it keeps the writes for the peer. A node in a full sync with merge (`merging`) is ready: it serves its clients during the merge (point 5).
-- `mm_synced`: 1 if the node is ready, all peer links are up, no divergence, and no sync or repair waits.
+- `mm_synced`: 1 if the node is ready, all peer links are up, no divergence, and no sync or repair waits. On a cluster
+  replica: 1 when the link to its primary (and each forward link of a writer replica) is up and in sync.
 - `mm_peers_configured`, `mm_peers_connected`, `mm_pending_frames` (frames without ACK in the queues of all
   upstreams), `mm_origin_id`. Only a multi-master node keeps frames until an ACK: on a plain replica of a multi-master
   node (`mm_status:disabled`) and on an active replica without multi-master, `mm_pending_frames` and the
   `replay_pending_frames` of each `master_<n>` line are always 0 (the fields stay, with the value 0). In cluster mode
   the peers of a primary are the nodes that own its slots in the map of each peer cluster (the links of
-  `mm_cluster_peerN`); a peer cluster without a map counts as one peer that is not connected.
+  `mm_cluster_peerN`); a peer cluster without a map counts as one peer that is not connected. The peers of a replica
+  are its primary and, on a writer replica, the primaries of its cluster (section 10).
 
 ```bash
 valkey-cli -p 6379 INFO multimaster | head -8
@@ -1466,8 +1470,15 @@ valkey-cli --cluster call 10.0.1.10:7000 CONFIG SET multi-master-peers "10.0.0.1
 
 Checks (`INFO multimaster` on a primary):
 
-- `multi_master:1` on each primary, `multi_master:0` and `mm_status:disabled` on each replica. A replica is a plain replica of its primary.
+- `multi_master:1` on each primary, `multi_master:0` on each replica. A replica is a plain replica of its primary.
   After a failover, the new primary starts its links to the other cluster.
+- A replica has no links to the other cluster (its `mm_cluster_peer0` line shows `state=unknown,links=0`). Its health
+  summary follows the link to its primary: `mm_status:ok`, `mm_synced:1`, `mm_peers_configured:1` and
+  `mm_peers_connected:1` while that link is up and in sync, `degraded` while it is down; `loading`, `syncing` (a full
+  sync from the primary) and `diverged` apply as on a primary. A writer replica (section 10.3) also counts its forward
+  links to the primaries of its cluster: such a link is connected when it is up and accepted (`+MMWRITER`), and a
+  missing link counts as one link that is not connected. So a health check of a load balancer can use `mm_status` on
+  each node of the cluster. With `active-replica no` a replica shows `mm_status:disabled`.
 - `mm_cluster_peer0:seed=...,state=ok,primaries=3,slots=16384,links=1,waiting_frames=0,waiting_min=0,map_age=...,replicas=...`:
   `links` is the number of primaries of the peer cluster that own a slot of this node. `waiting_frames` is the number of
   frames of this node that wait for a map of the peer cluster, and `waiting_min` the lowest replay id of them.
