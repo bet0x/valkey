@@ -340,7 +340,10 @@ counts these requests in `replay_fullsync_requests` (not in `mm_first_contact_re
 does a full sync with merge from B (a primary switch, `mm_session_fallbacks`). An upstream of an older version that
 replies an error to `REPLCONF mm-first-contact` gets the repair request as before (`REPLCONF mm-repair-request`, or
 `REPLICAOF <B>`): a primary switch to B. Step 1 of a restart repair (the restarted node merges from each of its
-upstreams) and a sync that A queues itself for a hole of the link stay full syncs with merge (a primary switch of A).
+upstreams) is a merge session too: the node keeps its primary. In step 1 the sync from the primary of the restarted
+node needs no merge (its stream has the writes of the primary). A peer of an older version that asks with `REPLCONF
+mm-repair-request` or `REPLICAOF`, and a divergence repair, still get a full sync with merge. A sync that A queues
+itself for a hole of the link stays a full sync with merge (a primary switch of A).
 
 A crash restart of A (a start that is not from the save of a clean shutdown) uses the same merge session for B. The
 old process of A can have applied and acknowledged frames of B after its last save; B does not keep acknowledged
@@ -1284,8 +1287,8 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
     stays (each case is needed, the merge brings back what the node can miss):
     - a crash, `kill -9` or, with an RDB only, `SHUTDOWN NOSAVE`, a truncated AOF or an AOF without the mark, or the
       second start from the same RDB of a shutdown: frames that the old process applied (also ACKed frames of its peers)
-      can be lost, so the restart repair runs (`mm_restart_repair`: a full sync with merge from each upstream, then each
-      upstream merges from the node);
+      can be lost, so the restart repair runs (`mm_restart_repair`: a merge session from each upstream that is not the
+      primary, then each upstream merges from the node);
     - an RDB or AOF of an older version (no `mm-primary-stream`), or a primary of the shutdown that is not an upstream
       now: the node has no position in the stream of its primary;
     - the primary changed its replication ID while the node was down (a merge with changes, a crash of the primary), or
@@ -1414,7 +1417,8 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
       CONFIG SET primaryauth secret
       ```
       `+sync` is for the merge session (the first contact of a new upstream with older writes, lost frames, step 2 of
-      a restart repair, a merge push: `REPLCONF mm-first-contact <host>:<port>` on the forward link). To a node without
+      a restart repair, a merge push: `REPLCONF mm-first-contact <host>:<port>` on the forward link; step 1 of a restart
+      repair, which the node starts itself). To a node without
       merge sessions the repair request of a peer that lost frames for this node on a two-way link is `REPLCONF
       mm-repair-request <host>:<port>` on its forward link, so the user needs no admin command that changes the node:
       before T-433 the request was `REPLICAOF <host> <port>`, and the user needed `+replicaof`, which also lets it make

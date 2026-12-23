@@ -1837,6 +1837,93 @@ start_server {overrides {save {} appendonly yes appendfsync always active-replic
 }
 }
 
+# The same links as above (A - C, B - C, A - B two-way, C the primary of A and B, no relay). A sync that a node queues
+# itself is a merge session, and the node keeps its primary: in step 1 of a restart repair (the node merges from each
+# upstream; the stream of its primary has the writes of the primary).
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes multi-master-no-forward yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes multi-master-no-forward yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes multi-master-no-forward yes replica-read-only no repl-diskless-sync-delay 0}} {
+    set nodeA [srv -2 client]
+    set nodeC [srv -1 client]
+    set nodeB [srv 0 client]
+    set nodes [list $nodeA $nodeB $nodeC]
+    set a_host [srv -2 host]
+    set a_port [srv -2 port]
+    set c_host [srv -1 host]
+    set c_port [srv -1 port]
+    set b_host [srv 0 host]
+    set b_port [srv 0 port]
+
+    test {MM merge: setup of the two-way links A - C, B - C and A - B for own merge sessions} {
+        $nodeA replicaof add $c_host $c_port
+        $nodeC replicaof add $a_host $a_port
+        $nodeB replicaof add $c_host $c_port
+        $nodeC replicaof add $b_host $b_port
+        wait_for_condition 100 100 {
+            [status $nodeA master_link_status] eq {up} && [status $nodeB master_link_status] eq {up} &&
+            [status $nodeC master_link_status] eq {up} && [status $nodeA master_port] == $c_port &&
+            [status $nodeB master_port] == $c_port
+        } else {
+            fail "the links to C did not connect: [mm_ow_repair_state $nodes]"
+        }
+        $nodeA replicaof add $b_host $b_port
+        $nodeB replicaof add $a_host $a_port
+        wait_for_condition 100 100 {
+            [mm_ow_upstream_field $nodeB $a_host $a_port state] eq {up} &&
+            [mm_ow_upstream_field $nodeA $b_host $b_port state] eq {up} &&
+            [mm_ow_upstream_field $nodeB $a_host $a_port links_to_us] == 1 &&
+            [mm_ow_upstream_field $nodeA $b_host $b_port links_to_us] == 1
+        } else {
+            fail "the two-way link A - B did not connect: [$nodeB info multimaster]"
+        }
+        $nodeB set own:before v
+        wait_for_condition 100 100 {
+            [$nodeA get own:before] eq {v} && [$nodeC get own:before] eq {v} &&
+            [mm_ow_upstream_field $nodeB $a_host $a_port repair_pending] == 0 &&
+            [lsort -unique [lmap n $nodes {status $n mm_repair_queue}]] eq {0}
+        } else {
+            fail "the write of B did not get to A and C: [mm_ow_repair_state $nodes]"
+        }
+    }
+
+    test {MM merge: step 1 of a restart repair merges from each upstream with a merge session, and the node keeps its primary} {
+        set switches [count_log_message 0 "Changing the primary to peer"]
+        $nodeB config rewrite
+        $nodeB save
+        for {set k 0} {$k < 20} {incr k} {$nodeA set own:restart:$k v$k}
+        wait_for_condition 100 100 {
+            [$nodeB get own:restart:19] eq {v19} && [$nodeC get own:restart:19] eq {v19} &&
+            [mm_ow_upstream_field $nodeA $b_host $b_port replay_pending_frames] == 0
+        } else {
+            fail "B and C did not get the writes of A"
+        }
+        exec kill -9 [srv 0 pid]
+        restart_server 0 true false
+        set nodeB [srv 0 client]
+        set nodes [list $nodeA $nodeB $nodeC]
+        assert {[status $nodeB mm_restart_repair] > 0}
+        wait_for_condition 400 100 {
+            [$nodeB get own:restart:0] eq {v0} && [$nodeB get own:restart:19] eq {v19} && [status $nodeB mm_restart_repair] == 0
+        } else {
+            fail "the restart repair did not complete: [mm_ow_repair_state $nodes]"
+        }
+        wait_for_condition 100 100 {
+            [lsort -unique [lmap n $nodes {$n dbsize}]] eq {21} &&
+            [llength [lsort -unique [lmap n $nodes {status $n mm_digest}]]] == 1 &&
+            [lsort -unique [lmap n $nodes {status $n mm_status}]] eq {ok}
+        } else {
+            fail "the nodes did not converge: [mm_ow_repair_state $nodes]"
+        }
+        assert_equal $c_port [status $nodeB master_port]
+        assert_equal $switches [count_log_message 0 "Changing the primary to peer"]
+        assert_equal 0 [status $nodeB mm_session_fallbacks]
+        verify_log_message 0 "*MM merge from peer $a_host:$a_port*completed: its lost frames are repaired*" 0
+        verify_log_message 0 "*restart repair completed: all upstreams merged from this node*" 0
+    }
+}
+}
+}
+
 # B removed by its GC the tombstone of a deleted key and the element state of an old set; A still has them (its GC
 # waits). A full sync with merge of B from A takes that state again, but the GC of B removes it again: the merge has no
 # change, so the replicas of B continue. Else, in a cycle of primaries, each such merge gives the next node a full
