@@ -437,11 +437,12 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         }
     }
 
-    # A first hole of the link of the primary A on C, a slow merge session from A for it (each kept key of the RDB of A
-    # takes 20 ms), and a second hole of the same link while the session runs, with writes of A after the snapshot that
-    # only the stream of A has (C drops them there). The session closes only the first hole: the second one gets its own
-    # merge session, and C gets all writes.
-    test {MM upstreams: a hole of the link of the primary that opens while the merge session for an older hole runs stays open after that session and gets its own merge} {
+    # One round: a first hole of the link of the primary A on C, a slow sync from A for it (each kept key of the RDB of A
+    # takes 20 ms; fail 0: a merge session; fail 1: the session fails, and a full sync with merge from A follows), and a
+    # second hole of the same link while that sync runs, with writes of A after the snapshot that only the stream of A
+    # has (C drops them there, as lost frames: the stream claims of A after them do not raise the data cover of A on C).
+    # The sync closes only the first hole: the second one gets its own merge session, and C gets all writes.
+    proc mm_late_hole_round {A C C_host C_port r fail} {
         $C config set primaryauth wrong
         $C client kill type master
         wait_for_condition 100 100 {
@@ -451,28 +452,33 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         }
         $A replicaof remove $C_host $C_port
         for {set i 0} {$i < 100} {incr i} {
-            $A set mm:late:k:$i v$i
+            $A set mm:late:$r:k:$i v$i
         }
         $A replicaof add $C_host $C_port
-        $A set mm:late:first 1
+        $A set mm:late:$r:first 1
         wait_for_condition 100 100 {
-            [$C get mm:late:first] eq {1}
+            [$C get mm:late:$r:first] eq {1}
         } else {
             fail "the new forward link of A did not bring the write after the first hole"
         }
         $A config set rdb-key-save-delay 20000
         set loglines [count_log_lines 0]
         set done [count_log_message 0 "completed: its lost frames are repaired"]
+        if {$fail} {assert_equal OK [$C debug mm-session-fail 1]}
         $C debug mm-stream-drop 100000
         $C config set primaryauth ""
-        wait_for_log_messages 0 {"*MM merge from peer*receiving the RDB*"} $loglines 300 50
+        if {$fail} {
+            wait_for_log_messages 0 {"*Full resync from primary*"} $loglines 300 50
+        } else {
+            wait_for_log_messages 0 {"*MM merge from peer*receiving the RDB*"} $loglines 300 50
+        }
         $A config set rdb-key-save-delay 0
         $A replicaof remove $C_host $C_port
         for {set i 0} {$i < 100} {incr i} {
-            $A sadd mm:late:s m$i
+            $A sadd mm:late:$r:s m$i
         }
         $A replicaof add $C_host $C_port
-        $A set mm:late:second 1
+        $A set mm:late:$r:second 1
         wait_for_log_messages 0 {"*its forward link carries its frames from replay id*"} $loglines 100 50
         assert_equal $done [count_log_message 0 "completed: its lost frames are repaired"]
         wait_for_condition 300 100 {
@@ -481,10 +487,10 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
             fail "the sync for the first hole did not complete"
         }
         wait_for_condition 80 100 {
-            [$C scard mm:late:s] == 100 && [$C get mm:late:k:99] eq {v99} && [$C get mm:late:second] eq {1} &&
+            [$C scard mm:late:$r:s] == 100 && [$C get mm:late:$r:k:99] eq {v99} && [$C get mm:late:$r:second] eq {1} &&
             [getInfoProperty [$C info multimaster] mm_link_holes_filled] == [getInfoProperty [$C info multimaster] mm_link_holes]
         } else {
-            fail "C did not get the writes of the second hole: [$C scard mm:late:s] set members, holes [getInfoProperty [$C info multimaster] mm_link_holes], filled [getInfoProperty [$C info multimaster] mm_link_holes_filled]"
+            fail "C did not get the writes of the second hole: [$C scard mm:late:$r:s] set members, holes [getInfoProperty [$C info multimaster] mm_link_holes], filled [getInfoProperty [$C info multimaster] mm_link_holes_filled]"
         }
         $C debug mm-stream-drop 0
         wait_for_log_messages 0 {"*are a hole that opened after the start of the merge*"} $loglines 10 50
@@ -493,6 +499,16 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         } else {
             fail "A and C have different data"
         }
+    }
+
+    test {MM upstreams: a hole of the link of the primary that opens while the merge session for an older hole runs stays open after that session and gets its own merge} {
+        mm_late_hole_round $A $C $C_host $C_port session 0
+    }
+
+    test {MM upstreams: a hole of the link of the primary that opens while the full sync with merge for an older hole runs stays open after that sync and gets its own merge} {
+        set losses [status $C mm_data_cover_stream_losses]
+        mm_late_hole_round $A $C $C_host $C_port fullsync 1
+        assert_morethan [status $C mm_data_cover_stream_losses] $losses
         $A replicaof remove $C_host $C_port
         $A replicaof remove $B_host $B_port
         $C replicaof no one
