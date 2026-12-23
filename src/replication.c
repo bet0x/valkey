@@ -2930,9 +2930,37 @@ static void connectConfiguredUpstreamForwardLink(connection *conn) {
     serverLog(LL_NOTICE, "Connected multi-master peer forwarding link to %s:%d", runtime->host, runtime->port);
 }
 
+/* The connect timeout of the outgoing multi-master connections (forward links, writer links, links to the nodes of a
+ * peer cluster, merge sessions): repl-timeout / 20, at least 1 second (3 seconds with the default repl-timeout). A
+ * connect that starts while the peer cannot be reached (a network cut) waits in the SYN retries of the kernel (1, 3, 7,
+ * 15 seconds and more): the connection would come up only at the next retry after the peer can be reached again. After
+ * this time the connection closes and a new connect starts at once. */
+static long long mmConnectTimeoutMs(void) {
+    long long ms = (long long)server.repl_timeout * 1000 / 20;
+    return ms < 1000 ? 1000 : ms;
+}
+
+/* Close the pending connect of the forward link of runtime if it is older than the connect timeout. Return 1 if it
+ * closed it: the caller starts a new connect at once. */
+static int upstreamRuntimeConnectTimedOut(valkeyUpstreamRuntime *runtime) {
+    if (runtime->forward_conn == NULL) return 0;
+    long long ms = (long long)(getMonotonicUs() / 1000) - runtime->forward_conn_ms;
+    if (ms <= mmConnectTimeoutMs()) return 0;
+    serverLog(LL_WARNING, "Timeout connecting multi-master peer link to %s:%d after %lld ms: a new connect starts.",
+              runtime->host ? runtime->host : "?", runtime->port, ms);
+    connClose(runtime->forward_conn);
+    runtime->forward_conn = NULL;
+    runtime->repl_state = REPL_STATE_NONE;
+    runtime->last_connect_attempt_sec = -1;
+    return 1;
+}
+
+/* Start the connect of the forward link of runtime if it has no link and no pending connect, at most once each second.
+ * A pending connect older than the connect timeout closes, and a new one starts (upstreamRuntimeConnectTimedOut()). */
 static void ensureUpstreamForwardLink(valkeyUpstreamRuntime *runtime) {
     if (runtime == NULL || runtime->host == NULL) return;
-    if (runtime->link_client != NULL || runtime->forward_conn != NULL) return;
+    if (runtime->link_client != NULL) return;
+    if (runtime->forward_conn != NULL && !upstreamRuntimeConnectTimedOut(runtime)) return;
     if (runtime->last_connect_attempt_sec >= 0 &&
         (server.unixtime - runtime->last_connect_attempt_sec) < 1) {
         return;
@@ -2948,6 +2976,7 @@ static void ensureUpstreamForwardLink(valkeyUpstreamRuntime *runtime) {
     }
 
     runtime->forward_conn = conn;
+    runtime->forward_conn_ms = (long long)(getMonotonicUs() / 1000);
     connSetPrivateData(conn, runtime);
     if (connConnect(conn, runtime->host, runtime->port, server.bind_source_addr, server.repl_mptcp,
                     connectConfiguredUpstreamForwardLink) == C_ERR) {
@@ -2980,9 +3009,7 @@ static void maintainUpstreamRuntimeLinks(void) {
             disconnectUpstreamForwardingLink(runtime, 1);
         }
 
-        if (runtime->link_client == NULL && runtime->forward_conn == NULL) {
-            ensureUpstreamForwardLink(runtime);
-        }
+        if (runtime->link_client == NULL) ensureUpstreamForwardLink(runtime);
     }
 }
 
@@ -26916,6 +26943,7 @@ typedef struct mmMergeSession {
     char eofmark[RDB_EOF_MARK_SIZE];
     char lastbytes[RDB_EOF_MARK_SIZE];
     time_t lastio;
+    long long connect_ms; /* Monotonic ms when the connect started. */
     time_t export_wait; /* Cluster mode: when the load started to wait for the slot exports of this node, 0 if it does not wait. */
 } mmMergeSession;
 
@@ -27205,8 +27233,30 @@ static void mmMergeSessionStart(const char *host, int port) {
         mmMergeSessionFail("cannot create the connection");
         return;
     }
+    s->connect_ms = (long long)(getMonotonicUs() / 1000);
     if (connConnect(s->conn, host, port, server.bind_source_addr, server.repl_mptcp, mmMergeSessionConnected) == C_ERR)
         mmMergeSessionFail(connGetLastError(s->conn));
+}
+
+/* Fail the merge session if it did not connect in the connect timeout (mmConnectTimeoutMs()), or got no data in
+ * repl-timeout. After a connect timeout its request starts a new session at the next cron, not 5 seconds after the
+ * start of this one: the peer can be reachable again. */
+static void mmMergeSessionCheckTimeout(void) {
+    if (mm_merge->state == MM_MERGE_CONNECTING &&
+        (long long)(getMonotonicUs() / 1000) - mm_merge->connect_ms > mmConnectTimeoutMs()) {
+        if (mm_repair_queue) {
+            listIter li;
+            listNode *ln;
+            listRewind(mm_repair_queue, &li);
+            while ((ln = listNext(&li)) != NULL) {
+                mmRepairRequest *r = listNodeValue(ln);
+                if (r->port == mm_merge->port && !strcasecmp(r->host, mm_merge->host)) r->last_switch = 0;
+            }
+        }
+        mmMergeSessionFail("connect timeout");
+    } else if (server.unixtime - mm_merge->lastio > server.repl_timeout) {
+        mmMergeSessionFail("timeout");
+    }
 }
 
 /* Return the link to a node of a peer cluster at host:port, or NULL. */
@@ -27374,8 +27424,8 @@ static void mmClusterRepairCron(void) {
     if (mm_merge) {
         if (mm_merge->state == MM_MERGE_LOADING)
             mmMergeSessionLoad();
-        else if (server.unixtime - mm_merge->lastio > server.repl_timeout)
-            mmMergeSessionFail("timeout");
+        else
+            mmMergeSessionCheckTimeout();
         return;
     }
     if (mm_repair_queue == NULL || listLength(mm_repair_queue) == 0) return;
@@ -27585,8 +27635,8 @@ static int mmFirstContactMergeCron(void) {
     if (mm_merge) {
         if (mm_merge->state == MM_MERGE_LOADING)
             mmMergeSessionLoad();
-        else if (server.unixtime - mm_merge->lastio > server.repl_timeout)
-            mmMergeSessionFail("timeout");
+        else
+            mmMergeSessionCheckTimeout();
         return 1;
     }
     if (mm_repair_queue == NULL || listLength(mm_repair_queue) == 0) return 0;

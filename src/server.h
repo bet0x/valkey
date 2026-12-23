@@ -1934,6 +1934,7 @@ typedef struct valkeyUpstreamRuntime {
     time_t down_since;                           /* Unix time when the forward link stopped, 0 while it is up or before it was up. */
     time_t input_at;                             /* Unix time of the last input (a reply of the peer) on the forward link, 0 if none. */
     long long last_connect_attempt_sec;          /* Last outbound connect attempt timestamp. */
+    long long forward_conn_ms;                   /* Monotonic ms when the pending forward_conn started to connect. */
     unsigned long long replay_last_sent_id;      /* Last replay-id sent to this peer. */
     unsigned long long replay_last_acked_id;     /* Last replay-id acked by this peer. */
     unsigned long long replay_last_received_id;  /* Last replay-id received from this peer. */

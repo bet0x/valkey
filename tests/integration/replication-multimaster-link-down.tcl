@@ -263,3 +263,46 @@ start_server {overrides {save {}}} {
 }
 }
 }
+
+# B listens with tcp-backlog 0 and stops (SIGSTOP): one connection fills its accept queue, so the kernel drops each new
+# SYN, as on a network cut. The forward link of A to B closes and its new connect waits in the SYN retries of the
+# kernel (after 1, 3, 7, 15 s; with tcp_syn_linear_timeouts 4 after 1, 2, 3, 4, 6, 10, 18 s). B runs again 12 s after
+# the close. Before, the link came up only at the next SYN retry, 3 to 7 s later; now a connect that is older than the
+# connect timeout (repl-timeout / 20, at least 1 s) closes and a new one starts, so the link comes up soon after B can
+# be reached.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no tcp-backlog 0}} {
+    set A [srv -1 client]
+    set B_host [srv 0 host]
+    set B_port [srv 0 port]
+
+    test {MM link down: a forward link whose connect starts while the peer drops SYNs connects soon after the peer can be reached} {
+        $A config set repl-timeout 20
+        $A replicaof add $B_host $B_port
+        wait_for_condition 200 100 {
+            [s -1 master_link_status] eq {up} && [s -1 active_upstream_runtime_links] == 1
+        } else {
+            fail "A did not connect to B"
+        }
+        set pattern "Connected multi-master peer forwarding link to $B_host:$B_port"
+        set connected [count_log_message -1 $pattern]
+        set timeouts [count_log_message -1 "Timeout connecting multi-master peer link to $B_host:$B_port"]
+        set pid [srv 0 pid]
+        pause_process $pid
+        set filler [socket $B_host $B_port]
+        $A client kill addr "$B_host:$B_port"
+        set t_kill [clock milliseconds]
+        wait_for_condition 50 100 {[s -1 active_upstream_runtime_links] == 0} else {fail "the forward link of A did not stop"}
+        after [expr {12000 - ([clock milliseconds] - $t_kill)}]
+        assert_equal $connected [count_log_message -1 $pattern]
+        resume_process $pid
+        set t_heal [clock milliseconds]
+        wait_for_condition 150 100 {[count_log_message -1 $pattern] > $connected} else {fail "the forward link of A did not come back"}
+        set up_ms [expr {[clock milliseconds] - $t_heal}]
+        close $filler
+        assert_lessthan $up_ms 3000
+        assert_morethan [count_log_message -1 "Timeout connecting multi-master peer link to $B_host:$B_port"] $timeouts
+        wait_for_condition 200 100 {[s -1 master_link_status] eq {up}} else {fail "the primary link of A did not come back"}
+    }
+}
+}

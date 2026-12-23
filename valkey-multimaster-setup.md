@@ -1353,6 +1353,14 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
     - Keep `repl-timeout` at least 3 times `repl-ping-replica-period` (for example 5 and 30, or the defaults 10 and
       60). An idle primary link gets one PING each `repl-ping-replica-period`: with 10 and 10 the primary links on the
       WAN closed each 12-40 s after the load stopped.
+    - The outgoing multi-master links (forward links, writer links, links to the nodes of a peer cluster, merge
+      sessions) have a connect timeout of `repl-timeout` / 20, at least 1 s (3 s with the default 60). A connect that
+      starts during a cut waits in the SYN retries of the kernel (after 1, 3, 7, 15 s; with
+      `net.ipv4.tcp_syn_linear_timeouts` after 1, 2, 3, 4, 6, 10, 18 s): after the timeout it closes, and a new connect
+      starts at once (log "Timeout connecting multi-master peer link"; a merge session fails with "connect timeout" and
+      starts again at the next cron). Before T-446 a forward link came back 16.5 s after the heal of a cut in the WAN
+      lab, and the backlog of the cut went to its peer only then. The connect of the primary link keeps the upstream
+      timeout (`repl-timeout`).
     - Use client timeouts above the longest hold. Before the catch-up budget (note 21, T-412), the catch-up of the
       links after the heal of a cut of 25 s held the writes of all nodes and one write waited 13.5 s. With a budget
       that also counted the frames of other origins, one write waited 4.9 s and 8 writes passed a client timeout of
