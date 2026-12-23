@@ -19842,9 +19842,14 @@ static long long mmFlowNow(void) {
     return (long long)(getMonotonicUs() / 1000);
 }
 
-/* Start the catch-up of the link f: the end of its units is end, and units of them have no ACK. */
-static void mmFlowCatchupStart(mmFlowSource *f, long long end, long long units) {
+/* Start the catch-up of the link f at now: the end of its units is end, and units of them have no ACK. The time of the
+ * last ACK of the link goes to now: a link that comes back after a cut longer than MM_FLOW_STALL_MS has its last ACK
+ * from before the cut, and the first own unit above the budget ended the catch-up at once as a stall, before the
+ * first ACK of the new link could come. The catch-up now ends as a stall only if the link gets no ACK in
+ * MM_FLOW_STALL_MS after its start. */
+static void mmFlowCatchupStart(mmFlowSource *f, long long end, long long units, long long now) {
     f->cu_state = 1;
+    f->progress = now;
     f->cu_hold = 0;
     f->cu_end = end;
     f->cu_own = f->own;
@@ -19912,7 +19917,7 @@ static int mmFlowSourceLags(mmFlowSource *f, size_t size, size_t high, long long
     if (end >= 0 && f->cu_state == 0 && units <= 0) f->cu_state = 2;
     if (end >= 0 && f->cu_state == 0) {
         if (f->state == 2) server.mm_flow_resumes++;
-        mmFlowCatchupStart(f, end, units);
+        mmFlowCatchupStart(f, end, units, now);
         int r = mmFlowCatchup(f, end, units, f->cu_above, now, loading, stalled);
         if (r == 0 && f->cu_state == 1 && at_mark) r = 6;
         return r;
@@ -19949,7 +19954,7 @@ static int mmFlowSourceLags(mmFlowSource *f, size_t size, size_t high, long long
     if (f->state == 2 && !loading && !stalled && f->progress > f->ignored_at) {
         server.mm_flow_resumes++;
         if (end >= 0) {
-            mmFlowCatchupStart(f, end, units);
+            mmFlowCatchupStart(f, end, units, now);
             mmFlowCatchup(f, end, units, f->cu_above, now, loading, stalled);
             return 3;
         }

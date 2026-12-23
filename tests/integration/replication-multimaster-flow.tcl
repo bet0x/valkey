@@ -2802,3 +2802,67 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
     }
 }
 }
+
+# A and B replicate from each other through proxies. The links between them are cut for more than 2 s while A writes
+# 2100 frames (above half of rreplay-pending-max-entries and below the guard at 3/4 of it), and the proxy of B delays
+# all data by 300 ms. After the heal
+# the forward link of A to B comes back with the backlog and A writes on, so the first ACK of the new link comes about
+# 600 ms after the start of its catch-up. Before, the last ACK of the link was from before the cut: the first own unit
+# above the budget ended the catch-up at once as a stall ("does not catch up"), and the first ACK started it again.
+if {[mm_net_supported]} {
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    set A [srv -1 client]
+    set B [srv 0 client]
+    foreach n [list $A $B] { $n select 9 }
+    set net [mm_net_setup {-1 0}]
+    $A replicaof add {*}[mm_net_addr $net 1]
+    $B replicaof add {*}[mm_net_addr $net 0]
+    wait_for_condition 300 100 {
+        [mmf_info $A active_upstream_runtime_links] == 1 && [mmf_info $B active_upstream_runtime_links] == 1 &&
+        [status $A master_link_status] eq {up} && [status $B master_link_status] eq {up}
+    } else {
+        fail "the mesh did not connect"
+    }
+    $A set cut:ready 1
+    wait_for_condition 100 100 {[$B get cut:ready] eq {1}} else {fail "no replication"}
+
+    test {MM flow: a catch-up after a cut longer than 2 s is not a stall before the first ACK of the new link} {
+        mmf_calm [list $A $B]
+        $A config set rreplay-pending-max-entries 4000
+        mm_net_cut $net {0} {1} reject
+        wait_for_condition 100 50 {[mmf_info $A active_upstream_runtime_links] == 0} else {fail "the forward link of A to B did not stop"}
+        assert_equal OK [mmf_read_all [mmf_writes -1 2100 {set cut:@ x}] 2100]
+        after 2500
+        mm_net_control [lindex $net 1] "delay 300"
+        set stalls [mmf_info $A mm_flow_stalls]
+        set peer_stalls [mmf_info $A mm_flow_peer_stalls]
+        set catchups [mmf_info $A mm_flow_catchups]
+        set loglines [count_log_lines -1]
+        mm_net_heal $net
+        set t0 [clock milliseconds]
+        set n 0
+        while {[clock milliseconds] - $t0 < 3000} {
+            $A incr cut:w
+            incr n
+            after 2
+        }
+        wait_for_condition 200 50 {
+            [$B get cut:w] == $n && [$B exists cut:2099] == 1 && [mmf_info $A mm_flow_catchup_links] == 0
+        } else {
+            fail "B did not catch up"
+        }
+        assert_morethan [mmf_info $A mm_flow_catchups] $catchups
+        verify_log_message -1 "*came back with a backlog*" $loglines
+        set log [exec tail -n +[expr {$loglines + 1}] < [srv -1 stdout]]
+        assert_equal 0 [string match "*does not catch up*" $log]
+        assert_equal $stalls [mmf_info $A mm_flow_stalls]
+        assert_equal $peer_stalls [mmf_info $A mm_flow_peer_stalls]
+        mm_net_control [lindex $net 1] "delay 0"
+        $A config set rreplay-pending-max-entries 50000
+    }
+
+    mm_net_stop $net
+}
+}
+}

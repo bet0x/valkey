@@ -923,8 +923,10 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
     and the link is below half of each mark, the catch-up ends and the marks apply again. A forward link in a closed
     mesh (it carries only the frames of this node) holds only the writes of this node and sends no hold request; the
     stream to a peer replica (it carries the writes of all origins) and the forward link of a node that relays hold
-    the mesh. A catch-up that holds and gets no ACK for 2 seconds, or whose peer is stalled or loads, stops to hold as
-    above. The guard near the limit that closes a link, the queue limits and the relay hold do not change. INFO:
+    the mesh. A catch-up that holds and gets no ACK for 2 seconds after its start or after its last ACK, or whose peer
+    is stalled or loads, stops to hold as above (a link that comes back after a cut of more than 2 seconds waits for the
+    first ACK of the new link and is not a stall; before T-448 each heal logged "does not catch up" and counted a
+    stall). The guard near the limit that closes a link, the queue limits and the relay hold do not change. INFO:
     `mm_flow_catchups`, `mm_flow_catchup_links`, `mm_flow_lag_reason:catchup`; log "came back with a backlog" and
     "catches up again".
 22. Expires. Each node expires keys itself at the absolute TTL of the key. An expire is a delete of the key at the time
