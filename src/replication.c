@@ -274,6 +274,7 @@ static struct {
     int tags_changed;
     unsigned long long clamps;
     unsigned long long tag_caps;
+    unsigned long long load_seq; /* mm_dlost_seq when this node sent its data covers for the merge that loads now. */
 } mm_dcover;
 
 /* Return 1 if the RDB has the multi-master state of another node: its origin ID is not the one of mm-node.local (a copy
@@ -2514,6 +2515,7 @@ static void mmUpstreamFirstContactMerged(valkeyUpstreamRuntime *runtime, const c
 }
 
 static void mmDivergenceRepairRequest(valkeyUpstreamRuntime *runtime);
+static void upstreamRuntimeFrameRejected(valkeyUpstreamRuntime *runtime, const char *buf, size_t len);
 static void mmLinkStateReply(valkeyUpstreamRuntime *runtime, sds value);
 static void mmMeshReply(valkeyUpstreamRuntime *runtime, const char *p, size_t len);
 static void mmMeshLoad(void);
@@ -2652,6 +2654,8 @@ static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
                     upstreamRuntimeFromReply(runtime, runtime->replybuf[8], runtime->replybuf[10]);
                 } else if (line_len == 10 && !strncmp(runtime->replybuf, "+MMRESTART", 10)) {
                     mmPrimaryRestartNotice(runtime);
+                } else if (line_len > 12 && !strncmp(runtime->replybuf, "+MMREJECTED ", 12)) {
+                    upstreamRuntimeFrameRejected(runtime, runtime->replybuf + 12, line_len - 12);
                 } else if (line_len > 9 && !strncmp(runtime->replybuf, "+MMLINKS ", 9)) {
                     sds value = sdsnewlen(runtime->replybuf + 9, line_len - 9);
                     mmLinkStateReply(runtime, value);
@@ -4582,6 +4586,9 @@ typedef struct mmOriginProgress {
     int unlinked;    /* 1 if REPLICAOF REMOVE kept the entry because a forward link of the origin was connected. */
     uint64_t dcover; /* Data cover: each write of the origin with a clock up to it is in the data (mmDataCover*()). */
     uint64_t dmerged;                 /* Highest clock of a write of the origin that came into the data with a merge (mmDataRunsMerged()). */
+    uint64_t dlost;                   /* Lowest clock of a frame of the origin that a forward link sent, this node rejected and skipped, and no merge brought yet; 0 if none (mmDataCoverLinkLost()). */
+    unsigned long long dlost_seq;     /* The mm_dlost_seq of the last such skip. */
+    char dlost_sender[CONFIG_RUN_ID_SIZE + 1]; /* The peer whose link sent those frames, "" if more than one. */
     int relays;                       /* Cluster mode, an origin without a direct link: the senders that list it in mm-relay-clock. */
     int relay_synced;                 /* Cluster mode: 1 if relays > 0 and each sender has the origin synced. */
     unsigned long long relay_waiting; /* Cluster mode: the lowest waiting replay id that a sender gives for the origin, 0 if none. */
@@ -4622,6 +4629,13 @@ static unsigned long long mm_from_hole_merges = 0;  /* Holes that the stream of 
 static unsigned long long mm_stream_rejects = 0;    /* Frames of the stream of the primary that this node rejected again after a re-send, and skipped. */
 static unsigned long long mm_stream_reject_resends = 0;          /* Frames of the stream of the primary that this node rejected: the link closed before them. */
 static char mm_stream_reject_last[CONFIG_RUN_ID_SIZE + 64] = ""; /* The frame of the last reject (rreplayFrameRejected()). */
+static unsigned long long mm_link_rejects = 0;                   /* Frames on a forward link of a peer that this node rejected again after a re-send, and skipped. */
+static unsigned long long mm_link_reject_resends = 0;            /* Frames on a forward link of a peer that this node rejected: the link closed before them. */
+static list *mm_link_reject_seen = NULL;                         /* "<origin>:<replay id>" of the frames that a forward link sent and this node rejected (rreplayLinkFrameRejected()). */
+static unsigned long long mm_dlost_seq = 0;                      /* Count of the frames that this node skipped on a forward link (mmDataCoverLinkLost()). */
+static unsigned long long mm_psync_dlost_seq = 0;                /* mm_dlost_seq when this node sent the data covers of its last PSYNC. */
+
+#define MM_LINK_REJECT_KEEP 1024
 
 static uint64_t mmForgottenDataCover(const char *origin);
 static void mmForgottenDataCoverDrop(const char *origin);
@@ -4642,6 +4656,76 @@ static mmOriginProgress *mmOriginProgressLookup(sds origin, int create) {
         serverLog(LL_WARNING, "Origin %s has the same stream tag (%u) as this node: automatic stream IDs of the two nodes can be the same. Set another multi-master-origin-id on one of the nodes.", origin, streamMMTag());
     }
     return p;
+}
+
+/* The highest data cover of the origin of p that applies: clock, but below the clock of a frame of the origin that this
+ * node skipped and that no merge brought yet (p->dlost, mmDataCoverLinkLost()). */
+static uint64_t mmDataCoverCapLost(const mmOriginProgress *p, uint64_t clock) {
+    if (p == NULL || p->dlost == 0 || clock < p->dlost) return clock;
+    return p->dlost - 1;
+}
+
+static void mmForgottenDataCoverClamp(const char *origin, uint64_t clock);
+
+/* This node skipped the frame of origin with the clock ts (0 if not known) that the forward link of the peer sender sent
+ * (rreplayLinkFrameRejected()): it does not have its write, but the peer has its ACK, so the later claims of the peer
+ * and of the origin can count the write as in the data of this node. The data cover of the origin goes below ts and
+ * does not reach it again (mmDataCoverCapLost()) until a merge that started after the skip brings the write
+ * (mmDataLostMerged()): a merge from the peer (it applied the frame before it sent it), or an RDB whose data cover of the
+ * origin reaches ts. The filter of that merge then keeps the key of the frame (spec 005). Standalone multi-master only. */
+static void mmDataCoverLinkLost(sds origin, uint64_t ts, const char *sender) {
+    if (!server.active_replica || !server.multi_master || mmClusterProto()) return;
+    if (ts == 0) ts = 1;
+    mmOriginProgress *p = mmOriginProgressLookup(origin, 1);
+    if (p->dlost == 0) {
+        snprintf(p->dlost_sender, sizeof(p->dlost_sender), "%s", sender ? sender : "");
+    } else if (sender == NULL || strcasecmp(p->dlost_sender, sender)) {
+        p->dlost_sender[0] = '\0';
+    }
+    if (p->dlost == 0 || ts < p->dlost) p->dlost = ts;
+    p->dlost_seq = ++mm_dlost_seq;
+    if (p->dcover >= p->dlost) p->dcover = p->dlost - 1;
+    mmForgottenDataCoverClamp(origin, p->dlost - 1);
+    serverLog(LL_WARNING, "MM data cover: a frame of origin %s with clock %llu is lost on this node. Its data cover stays below that clock until a merge brings the write.",
+              origin, (unsigned long long)ts);
+}
+
+/* The wait of the data cover of the origin of p for a skipped frame ends (mmDataLostMerged()). */
+static void mmDataLostEnd(const char *origin, mmOriginProgress *p) {
+    serverLog(LL_NOTICE, "MM data cover: a merge brought the lost frame of origin %s with clock %llu. Its data cover can move past it again.",
+              origin, (unsigned long long)p->dlost);
+    p->dlost = 0;
+    p->dlost_seq = 0;
+    p->dlost_sender[0] = '\0';
+}
+
+/* A merge of an RDB of the node rdb_origin ("" if not known) completed, and this node sent its data covers for it when
+ * mm_dlost_seq was seq. For each origin whose data cover waits for a skipped frame (p->dlost): the frame is in the
+ * data now if the merge started after the last skip (the filter kept the key of the frame) and the RDB has the write.
+ * Here: the RDB is of the peer that sent the frame (it applied the frame before it sent it). mmDataCoverLoad() also
+ * ends the wait for an RDB whose data cover of the origin reaches the clock of the frame. */
+static void mmDataLostMerged(const char *rdb_origin, unsigned long long seq) {
+    if (server.mm_origin_progress == NULL || mm_dlost_seq == 0 || rdb_origin == NULL || rdb_origin[0] == '\0') return;
+    dictIterator *di = dictGetIterator(server.mm_origin_progress);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        mmOriginProgress *p = dictGetVal(de);
+        if (p->dlost == 0 || p->dlost_seq > seq || p->dlost_sender[0] == '\0' || strcasecmp(rdb_origin, p->dlost_sender)) continue;
+        mmDataLostEnd(dictGetKey(de), p);
+    }
+    dictReleaseIterator(di);
+}
+
+/* The count of origins whose data cover waits for a merge that brings a skipped frame (INFO mm_link_reject_repair). */
+static unsigned long mmDataLostCount(void) {
+    if (server.mm_origin_progress == NULL || mm_dlost_seq == 0) return 0;
+    unsigned long n = 0;
+    dictIterator *di = dictGetIterator(server.mm_origin_progress);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL)
+        if (((mmOriginProgress *)dictGetVal(de))->dlost) n++;
+    dictReleaseIterator(di);
+    return n;
 }
 
 /* The dir that this node takes (CONFIG SET dir, replicationMMNodeMove()) has the mm-node.local of another origin ID: a
@@ -4711,6 +4795,7 @@ static void mmDataTagLinkEnsure(client *c);
  * counts only if the origin made it for this process (mm_dcover.lost_start, mmDataCoverFrom()). */
 
 static void mmDataCoverRaise(client *c, mmOriginProgress *p, uint64_t clock) {
+    clock = mmDataCoverCapLost(p, clock);
     if (mmClusterProto() || mm_dcover.floor_unknown || !c->repl_data->mm_data_from_set || p->dcover < c->repl_data->mm_data_from ||
         clock <= p->dcover)
         return;
@@ -7881,6 +7966,7 @@ static int mmDataRelayReceive(client *c, sds value) {
         if (strcasecmp(origin, server.mm_origin_id) && strcasecmp(origin, c->repl_data->replica_uuid)) {
             if (!mm_dcover.floor_unknown && mmDataTagMatch(origin, te ? dictGetVal(te) : NULL) && mmDataCoverOf(origin) >= base) {
                 mmOriginProgress *p = mmOriginProgressLookup(origin, 1);
+                clock = mmDataCoverCapLost(p, clock);
                 if (clock > p->dcover) {
                     p->dcover = clock;
                     raised = 1;
@@ -8130,6 +8216,7 @@ static int mmCoverClaimReceive(sds value, int from_stream) {
                 continue;
             }
             mmOriginProgress *p = mmOriginProgressLookup(origin, 1);
+            dcover = mmDataCoverCapLost(p, dcover);
             if (dcover > p->dcover) {
                 p->dcover = dcover;
                 data_raised = 1;
@@ -8344,6 +8431,7 @@ void replicationMMCoverLoad(const rdbSaveInfo *rsi, int from_primary, int replac
     if (rsi == NULL || server.mm_origin_progress == NULL || !server.active_replica || !server.multi_master) return;
     mmForgottenLoad(rsi, replace, 1);
     if (replace && rsi->mm_origin_id[0] != '\0' && strcasecmp(rsi->mm_origin_id, server.mm_origin_id)) mmFrameClockMerged(rsi);
+    if (from_primary) mm_dcover.load_seq = mm_psync_dlost_seq;
     if (replace || from_primary) mmDataCoverLoad(rsi, replace, from_primary);
     dictIterator *di = dictGetIterator(server.mm_origin_progress);
     dictEntry *de;
@@ -8433,7 +8521,8 @@ static uint64_t mmDataCoverOwn(void) {
     return server.mvcc_clock;
 }
 
-/* The data cover of origin on this node: the own data cover, else the higher of the progress and the forgotten entry. */
+/* The data cover of origin on this node: the own data cover, else the higher of the progress and the forgotten entry,
+ * below a skipped frame (mmDataCoverCapLost()). */
 static uint64_t mmDataCoverOf(const char *origin) {
     if (!strcasecmp(origin, server.mm_origin_id)) return mmDataCoverOwn();
     sds key = sdsnewlen(origin, CONFIG_RUN_ID_SIZE);
@@ -8441,7 +8530,7 @@ static uint64_t mmDataCoverOf(const char *origin) {
     sdsfree(key);
     uint64_t dcover = p ? p->dcover : 0;
     uint64_t fcover = mmForgottenDataCover(origin);
-    return fcover > dcover ? fcover : dcover;
+    return mmDataCoverCapLost(p, fcover > dcover ? fcover : dcover);
 }
 
 /* The data epoch of this node (mm_dcover.epoch): "<origin>-<time>", made at the first use in the main process (startup,
@@ -8553,6 +8642,7 @@ static void mmDataCoverLoad(const rdbSaveInfo *rsi, int replace, int from_primar
         mm_dcover.own_loaded = 0;
     }
     if (from_primary) mmDataEpochPrimary(NULL);
+    if (!replace) mmDataLostMerged(rsi->mm_origin_id, mm_dcover.load_seq);
     sds value = rsi->mm_data_cover_aux;
     int nparts = 0;
     sds *parts = value ? sdssplitlen(value, sdslen(value), "|", 1, &nparts) : NULL;
@@ -8605,6 +8695,8 @@ static void mmDataCoverLoad(const rdbSaveInfo *rsi, int replace, int from_primar
         }
         if (strcasecmp(origin, server.mm_origin_id)) {
             mmOriginProgress *p = mmOriginProgressLookup(origin, 1);
+            if (!replace && p->dlost && p->dlost_seq <= mm_dcover.load_seq && clock >= p->dlost) mmDataLostEnd(origin, p);
+            if (!replace) clock = mmDataCoverCapLost(p, clock);
             if (replace || clock > p->dcover) {
                 if (!replace) raised++;
                 p->dcover = clock;
@@ -8620,7 +8712,8 @@ static void mmDataCoverLoad(const rdbSaveInfo *rsi, int replace, int from_primar
 }
 
 /* A merge session (mmMergeSessionLoad()) completed: take the data covers of its RDB. */
-static void replicationMMDataCoverMerged(const rdbSaveInfo *rsi) {
+static void replicationMMDataCoverMerged(const rdbSaveInfo *rsi, unsigned long long seq) {
+    mm_dcover.load_seq = seq;
     mmDataCoverLoad(rsi, 0, 0);
 }
 
@@ -9571,8 +9664,9 @@ int replicationMMDivergedOrigins(void) {
  * In cluster mode the peers of a primary are the owners of its slots in the peer clusters (mmClusterHealthPeers()). A
  * replica has no links to the peer clusters: its peers are its primary and, on a writer replica, the primaries of its
  * cluster (mmClusterReplicaHealthPeers()).
- * - syncing: a peer link needs a full sync or a repair of lost frames, a restart repair runs (mm_restart_repair), or a
- *   repair sync or merge session waits in the repair queue
+ * - syncing: a peer link needs a full sync or a repair of lost frames, a restart repair runs (mm_restart_repair), a
+ *   repair sync or merge session waits in the repair queue, or the data cover of an origin waits for a merge that
+ *   brings a frame that this node skipped (mm_link_reject_repair)
  * - ok
  * ready: the node answers reads and writes now (not loading, clock_skew, queue_full or isolated).
  * synced: ready, all peer links are up, no divergence and no sync or repair waits. */
@@ -9600,7 +9694,8 @@ void replicationMMHealth(mmHealth *h) {
         h->peers_configured = 1;
         h->peers_connected = server.repl_state == REPL_STATE_CONNECTED;
     }
-    if (server.repl_state == REPL_STATE_TRANSFER || server.mm_restart_repair || (mm_repair_queue && listLength(mm_repair_queue)))
+    if (server.repl_state == REPL_STATE_TRANSFER || server.mm_restart_repair || (mm_repair_queue && listLength(mm_repair_queue)) ||
+        mmDataLostCount())
         repair = 1;
     int diverged = replicationMMDivergedOrigins() > 0;
     int queue_full = replicationPrimaryReplayQueueIsFull();
@@ -9639,6 +9734,8 @@ sds replicationMMOriginProgressInfo(sds info) {
                         mm_from_holes_filled, mm_from_hole_merges);
     info = sdscatprintf(info, "mm_stream_rejects:%llu\r\nmm_stream_reject_resends:%llu\r\nmm_stream_reject_repair:%d\r\n",
                         mm_stream_rejects, mm_stream_reject_resends, mmRepairQueueHasReject());
+    info = sdscatprintf(info, "mm_link_rejects:%llu\r\nmm_link_reject_resends:%llu\r\nmm_link_reject_repair:%lu\r\n",
+                        mm_link_rejects, mm_link_reject_resends, mmDataLostCount());
     info = sdscatprintf(info, "mm_merge_asks_first_contact:%llu\r\nmm_merge_asks_lost_frames:%llu\r\nmm_merge_asks_restart:%llu\r\nmm_merge_asks_push:%llu\r\nmm_merge_asks_unknown:%llu\r\n",
                         server.mm_merge_asks[MM_ASK_FIRST_CONTACT], server.mm_merge_asks[MM_ASK_LOST_FRAMES],
                         server.mm_merge_asks[MM_ASK_RESTART], server.mm_merge_asks[MM_ASK_PUSH], server.mm_merge_asks[MM_ASK_NONE]);
@@ -27280,6 +27377,7 @@ typedef struct mmMergeSession {
     char lastbytes[RDB_EOF_MARK_SIZE];
     time_t lastio;
     long long connect_ms; /* Monotonic ms when the connect started. */
+    unsigned long long dlost_seq; /* mm_dlost_seq when the session sent the data covers of this node (mmDataLostMerged()). */
     time_t export_wait; /* Cluster mode: when the load started to wait for the slot exports of this node, 0 if it does not wait. */
 } mmMergeSession;
 
@@ -27525,6 +27623,7 @@ static void mmMergeSessionConnected(connection *conn) {
     req = mmRespAppendCommand(req, 5, replconf);
     sdsfree(value);
     sds cover = mmClusterProto() ? NULL : replicationMMMergeCover();
+    s->dlost_seq = mm_dlost_seq;
     if (cover) {
         sds tags = replicationMMDataTagsArg();
         const char *argv[] = {"REPLCONF", "mm-merge-cover", cover, "mm-data-tags", tags};
@@ -27715,7 +27814,7 @@ static void mmMergeSessionLoad(void) {
         replicationMergeRdbMVCCState(&rsi);
         if (mmClusterProto() && rsi.mm_origin_id[0] != '\0') mmClusterSyncedAdd(rsi.mm_origin_id);
         replicationMMSwitchMergedRdb(&rsi);
-        replicationMMDataCoverMerged(&rsi);
+        replicationMMDataCoverMerged(&rsi, s->dlost_seq);
         listNode *rln = findUpstreamRuntimeNode(s->host, s->port);
         mmDataRunsMerged(&rsi, rln ? listNodeValue(rln) : NULL);
         if (!mmClusterProto()) mmDataRelaySynced(&rsi);
@@ -32284,10 +32383,76 @@ sds replicationMMSkipInfo(sds info) {
  * - cluster mode: a frame on a peer link with a key of a slot that this node does not own gets -MMMOVED <replay-id> <slot>
  *   in place of the ACK, and nothing of it applies. A frame after REPLCONF mm-moved (moved from another node) is not a copy
  *   because of its replay id or the dedupe window: it can be older than the frames on the link before it */
+/* The frame of origin with this replay id on the forward link c of a peer is not valid here (why), and it is not
+ * processed (rreplayFrameRejected()). The peer keeps a frame in its replay queue until its ACK and sends it again on
+ * each new link, so a frame that this node always rejects closed each link (spec 007 D15 rule 6):
+ * - the first reject of the frame closes the link before the frame, so the peer sends it again: a frame that failed
+ *   for a short time applies then (INFO mm_link_reject_resends).
+ * - the frame rejected again (also on the link of another peer) is skipped and the link stays: it gets its ACK, so the
+ *   queue of the peer goes on, and +MMREJECTED <origin> <replay-id> before the ACK asks the peer to merge into this node
+ *   (upstreamRuntimeFrameRejected(): a merge push, a merge session that keeps the primary of this node). This node does
+ *   not relay the frame and does not have its write: the data cover of the origin stays below the frame until a merge
+ *   brings it (mmDataCoverLinkLost()), and on the link of the origin itself the frame is a hole, so the progress of the
+ *   origin stays below it until the merge from the origin (mmOriginGapEnd()). INFO mm_link_rejects, and
+ *   mm_link_reject_repair with mm_status:syncing until the merge.
+ * The frame never comes again on that link after the skip, so there is no loop. */
+static void rreplayLinkFrameRejected(client *c, const char *why, sds origin, unsigned long long replay_id) {
+    char frame[CONFIG_RUN_ID_SIZE + 32];
+    snprintf(frame, sizeof(frame), "%s:%llu", (char *)origin, replay_id);
+    const char *peer = c->repl_data->replica_uuid ? c->repl_data->replica_uuid : "?";
+    listNode *seen = NULL;
+    if (mm_link_reject_seen) {
+        listIter li;
+        listNode *ln;
+        listRewind(mm_link_reject_seen, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            if (strcasecmp(listNodeValue(ln), frame)) continue;
+            seen = ln;
+            break;
+        }
+    }
+    if (seen == NULL) {
+        if (mm_link_reject_seen == NULL) {
+            mm_link_reject_seen = listCreate();
+            listSetFreeMethod(mm_link_reject_seen, sdsfreeVoid);
+        }
+        if (listLength(mm_link_reject_seen) >= MM_LINK_REJECT_KEEP) listDelNode(mm_link_reject_seen, listFirst(mm_link_reject_seen));
+        listAddNodeTail(mm_link_reject_seen, sdsnew(frame));
+        mm_link_reject_resends++;
+        serverLog(LL_WARNING, "The frame %s on the forward link of peer %s is not valid on this node (%s). The link closes before the frame, so the peer sends it again (mm_link_reject_resends).",
+                  frame, peer, why);
+        freeClientAsync(c);
+        return;
+    }
+    mm_link_rejects++;
+    long long ts = 0;
+    if (c->argc >= 6 && (getLongLongFromObject(c->argv[4], &ts) != C_OK || ts < 0)) ts = 0;
+    serverLog(LL_WARNING, "The frame %s on the forward link of peer %s is not valid on this node also after a re-send (%s). This node skips it, does not have its write, and asks the peer to merge into this node (mm_link_rejects).",
+              frame, peer, why);
+    if (server.active_replica && server.multi_master && !mmClusterProto()) {
+        mmDataCoverLinkLost(origin, (uint64_t)ts, c->repl_data->replica_uuid);
+        if (rreplayClientIsOriginLink(c, origin)) {
+            mmOriginProgress *p = mmOriginProgressOfLink(c);
+            if (replay_id > p->replay_id) {
+                if (!p->hole || replay_id < p->hole_lo) p->hole_lo = replay_id;
+                if (!p->hole || replay_id > p->hole_hi) p->hole_hi = replay_id;
+                p->hole = 1;
+                p->gap = 1;
+                p->updated = server.unixtime;
+                serverLog(LL_WARNING, "Origin %s: this node skipped its frame %llu. Its progress stays below it until a merge from it completes.",
+                          origin, replay_id);
+            }
+        }
+    }
+    addReplyStatusFormat(c, "MMREJECTED %s %llu", (char *)origin, replay_id);
+    rreplayPeerReply(c, (long long)replay_id, -1, mmOpsAckNeedTake());
+}
+
 /* The RREPLAY frame of c is not valid here (why; origin and replay_id are NULL and 0 if not known): its write is not
  * in the data of this node. The frame is not processed: its replay id leaves the processed ranges and the dedupe
  * window if this frame added it (seen_added, dedup_added), so a copy that comes again is not dropped as a copy, and it
- * goes to no other node. A peer or replica link closes. On the primary link (spec 007 D15 rule 6):
+ * goes to no other node. A replica link closes; a peer link closes or skips the frame (rreplayLinkFrameRejected()).
+ * On the primary link (spec 007 D15 rule 6):
  * - the first reject of a frame closes the link before the frame: the offset does not move past it and the frame does
  *   not go into the stream of this node (mm_frame_reject, commandProcessed()), so the partial sync sends it again. A
  *   frame that failed for a short time applies then.
@@ -32301,6 +32466,10 @@ static void rreplayFrameRejected(client *c, const char *why, sds origin, unsigne
     if (seen_added) rreplaySeenRemove(origin, replay_id);
     if (dedup_added) rreplayDedupRemove(origin, replay_id);
     if (!c->flag.primary) {
+        if (origin && clientIsRReplayPeerLink(c)) {
+            rreplayLinkFrameRejected(c, why, origin, replay_id);
+            return;
+        }
         freeClientAsync(c);
         return;
     }
@@ -32363,13 +32532,6 @@ void rreplayCommand(client *c) {
         return;
     }
 
-    long long dbid = -1;
-    if (getLongLongFromObject(c->argv[2], &dbid) != C_OK || dbid < -1 || dbid >= server.dbnum) {
-        serverLog(LL_WARNING, "Invalid RREPLAY from primary: bad dbid");
-        rreplayFrameRejected(c, "bad dbid", NULL, 0, 0, 0);
-        return;
-    }
-
     long long replay_id_ll = 0;
     if (getLongLongFromObject(c->argv[3], &replay_id_ll) != C_OK || replay_id_ll <= 0) {
         serverLog(LL_WARNING, "Invalid RREPLAY from primary: bad replay id");
@@ -32377,6 +32539,13 @@ void rreplayCommand(client *c) {
         return;
     }
     unsigned long long replay_id = replay_id_ll;
+
+    long long dbid = -1;
+    if (getLongLongFromObject(c->argv[2], &dbid) != C_OK || dbid < -1 || dbid >= server.dbnum) {
+        serverLog(LL_WARNING, "Invalid RREPLAY from primary: bad dbid");
+        rreplayFrameRejected(c, "a database that this node does not have", origin_uuid, replay_id, 0, 0);
+        return;
+    }
     replicationMMNoteFrameReceived(c, replay_id);
     if (from_peer_link && rreplayIsRef(c)) {
         mm_rx_refs++;
@@ -34398,6 +34567,30 @@ static void mmMergePushAsk(valkeyUpstreamRuntime *runtime) {
     upstreamRuntimeRequestPeerFullResync(runtime);
 }
 
+/* +MMREJECTED <origin> <replay-id> on the forward link of runtime: the upstream rejected that frame of the link again
+ * after a re-send and skipped it (rreplayLinkFrameRejected()), so it lacks its write, and the ACK that follows removes
+ * the frame from the replay queue. This node applied the frame before it sent it: ask the upstream to merge from this
+ * node (a merge push, mmMergePushAsk(); in cluster mode a merge of the peer node, mmClusterMergePushLink()). A writer
+ * link of cluster mode asks nothing: its primary has the frame as -MMMOVED or applied, and the repair of the slots
+ * compares the data. */
+static void upstreamRuntimeFrameRejected(valkeyUpstreamRuntime *runtime, const char *buf, size_t len) {
+    sds frame = sdsnewlen(buf, len);
+    serverLog(LL_WARNING, "Upstream %s:%d rejects the frame %s of the forward link of this node also after a re-send: it skipped the frame. It merges from this node.",
+              runtime->host ? runtime->host : "?", runtime->port, frame);
+    if (runtime->host && !runtime->mm_writer && server.active_replica && server.multi_master) {
+        if (mmClusterProto()) {
+            sds origin = sdsnewlen(buf, len);
+            char *sp = strchr(origin, ' ');
+            if (sp) sdsrange(origin, 0, sp - origin - 1);
+            mmClusterMergePushLink(runtime, origin, "it rejects a frame of the origin");
+            sdsfree(origin);
+        } else {
+            mmMergePushAsk(runtime);
+        }
+    }
+    sdsfree(frame);
+}
+
 /* Multi-master (spec 005 "Merge push"): a merge with changes brought writes that are not frames, so they do not go on
  * the forward links of this node. Each upstream to which this node relays frames of other origins can lack them: ask it
  * to merge from this node (mmMergePushAsk()). Not the node that sent the merged RDB (it has the values that the merge
@@ -36297,11 +36490,13 @@ int replicaSendPsyncCommand(connection *conn) {
         serverLog(LL_NOTICE, "Trying a partial resynchronization (request %s:%s).", psync_replid, psync_offset);
         mm_switch = replicationMMSwitchProgress();
         if (server.active_replica && server.multi_master) mm_cover = replicationMMMergeCover();
+        mm_psync_dlost_seq = mm_dlost_seq;
     } else {
         serverLog(LL_NOTICE, "Partial resynchronization not possible (no cached primary)");
         psync_replid = "?";
         memcpy(psync_offset, "-1", 3);
         if (server.active_replica && server.multi_master) mm_cover = replicationMMMergeCover();
+        mm_psync_dlost_seq = mm_dlost_seq;
     }
 
     /* Issue the PSYNC command, if this is a primary with a failover in

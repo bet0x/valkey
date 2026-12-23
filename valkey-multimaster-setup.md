@@ -422,7 +422,8 @@ The section starts with a summary for a quick check (for example a health check 
     cluster: a replica has no links to the peer clusters (section 10)
   - `syncing`: a peer link needs a full sync or a repair of lost frames, a restart repair runs (`mm_restart_repair`),
     or a repair sync waits in the repair queue (`mm_repair_queue`; `mm_stream_reject_repair:1` if the sync is for a
-    frame of the stream of the primary that the node rejects, see "rejected frame" below)
+    frame of the stream of the primary that the node rejects, see "rejected frame" below), or a merge must bring a
+    frame of a forward link that the node rejects (`mm_link_reject_repair`, the count of such origins)
   - `ok`
 
   A hold of flow control (note 21) is not a state of `mm_status`: the status stays (for example `ok`) while the
@@ -1277,6 +1278,22 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
     cluster mode, a plain replica, or a node whose primary is not a configured upstream does a full sync from the
     primary in place of the session. Fix the cause (for example the same `rename-command` and modules on all nodes):
     each new write of such a command costs a re-send and a merge session.
+    The same rule applies to a frame on the forward link of a peer (the peer keeps the frame in its replay queue until
+    the ACK and sends it again on each new link, so before the rule such a frame closed the link at each reconnect and
+    the frames after it never came). The first reject closes the link before the frame, and the peer sends it again
+    (log "The frame ... on the forward link of peer ... is not valid on this node ... the peer sends it again",
+    `mm_link_reject_resends`). The same frame rejected again (also on the link of another peer) is skipped and the
+    link stays (log "... is not valid on this node also after a re-send ...", `mm_link_rejects`): the frame gets its
+    ACK, so the queue of the peer goes on; the node does not relay it; and the reply `+MMREJECTED <origin>
+    <replay-id>` asks the peer to merge into the node (a merge push: a merge session, the node keeps its primary; log
+    on the peer "Upstream ... rejects the frame ... It merges from this node", `mm_merge_push_requests`). Until a
+    merge that started after the skip brings the write (a merge from that peer, or an RDB whose data cover of the
+    origin reaches the clock of the frame), the data cover of the origin of the frame stays below its clock, so no
+    claim of the peer or of the origin counts the write that the ACK told (log "MM data cover: a frame of origin ...
+    is lost on this node", then "... a merge brought the lost frame ..."; `mm_link_reject_repair` and
+    `mm_status:syncing` until then). On the link of the origin itself the frame is a hole: the progress of the origin
+    stays below it until the merge from the origin. In cluster mode the peer asks for a merge of the peer node
+    (`REPLCONF mm-repair`).
     From a lost frame on, the stream claims raise no data cover (`mm_data_cover_stream` 0) until the next full sync
     from the primary or primary switch, so the next filtered merge or full sync keeps the key of the lost write (log
     "a frame of the stream of the primary is lost on this node").

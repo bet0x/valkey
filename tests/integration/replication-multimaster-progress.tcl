@@ -2263,6 +2263,73 @@ start_server {overrides {save {}}} {
 }
 }
 
+# A frame that a forward link of a peer sends and the receiver rejects (here a command that the receiver renamed) stays
+# in the replay queue of the sender until its ACK, and the sender sends it again on each new link. The first reject
+# closes the link before the frame; the same frame rejected again is skipped: it gets its ACK, the link stays, the
+# receiver does not relay it, its data cover of the origin stays below the frame, and the sender merges into the
+# receiver (merge push), which brings the key. R has the primary P and the two-way link with S; S writes.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync yes repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync yes repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync yes repl-diskless-sync-delay 0 rename-command {SETNX mmrenamedsetnx}}} {
+    set P [srv -2 client]
+    set S [srv -1 client]
+    set R [srv 0 client]
+
+    test {MM link reject: a frame of a forward link that the receiver rejects again after a re-send is skipped with its ACK, and a merge from the sender brings its key} {
+        $R replicaof add [srv -2 host] [srv -2 port]
+        wait_for_condition 100 100 {[status $R master_link_status] eq {up}} else {fail "R has no link to P"}
+        $R replicaof add [srv -1 host] [srv -1 port]
+        $S replicaof add [srv 0 host] [srv 0 port]
+        wait_for_condition 100 100 {[status $S master_link_status] eq {up}} else {fail "S has no link to R"}
+        $S set mm:lreject:before v
+        wait_for_condition 100 100 {
+            [$P get mm:lreject:before] eq {v} && [status $R mm_merge_in_progress] == 0 && [status $R mm_repair_queue] == 0 &&
+            [status $S mm_status] eq {ok} && [status $R mm_status] eq {ok}
+        } else {
+            fail "the mesh of S and R is not ready: [$R info multimaster]"
+        }
+        set rport [srv 0 port]
+        set loglines_r [count_log_lines 0]
+        set loglines_s [count_log_lines -1]
+        $S config set repl-diskless-sync-delay 3
+        assert_equal 1 [$S setnx mm:lreject:k v]
+        $S set mm:lreject:after v
+        wait_for_condition 100 100 {[$R get mm:lreject:after] eq {v}} else {
+            fail "R does not get the write after the frame that it rejects: [$R info multimaster]"
+        }
+        wait_for_condition 100 100 {[$P get mm:lreject:after] eq {v}} else {fail "P does not get the write after the frame"}
+        assert_equal 0 [$R exists mm:lreject:k]
+        assert_equal 0 [$P exists mm:lreject:k]
+        assert_equal 1 [status $R mm_link_rejects]
+        assert_equal 1 [status $R mm_link_reject_resends]
+        assert_equal 1 [status $R mm_link_reject_repair]
+        assert_equal syncing [status $R mm_status]
+        wait_for_condition 100 100 {
+            [$R get mm:lreject:k] eq {v} && [status $R mm_link_reject_repair] == 0 && [status $R mm_repair_queue] == 0
+        } else {
+            fail "R does not have the key of the frame that it rejects: [$R info multimaster]"
+        }
+        $S config set repl-diskless-sync-delay 0
+        verify_log_message 0 "*on the forward link of peer * is not valid on this node also after a re-send*" $loglines_r
+        verify_log_message 0 "*a merge brought the lost frame of origin*" $loglines_r
+        verify_log_message -1 "*rejects the frame * of the forward link of this node also after a re-send*" $loglines_s
+        wait_for_digest_match [list $P $S $R]
+        wait_for_condition 100 100 {
+            [status $R mm_status] eq {ok} &&
+            [regexp "port=$rport,\[^\r\n\]*replay_pending_frames=0,\[^\r\n\]*repair_pending=0" [$S info multimaster]]
+        } else {
+            fail "the queue of S for R did not drain or the merge push is not done: [$S info multimaster]"
+        }
+        after 2000
+        assert_equal 1 [status $R mm_link_rejects]
+        assert_equal 1 [status $R mm_link_reject_resends]
+        assert_equal 0 [status $R mm_stream_rejects]
+        assert_equal ok [status $R mm_status]
+    }
+}
+}
+}
+
 # A new mesh as in the demo and the container images: three nodes start empty with configured origin IDs and AOF, and
 # the mesh comes later with REPLICAOF ADD. The nodes must get ready and take writes without operator action, also when
 # one node joins long after the others and when a node has an upstream that it can not reach.
