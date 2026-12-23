@@ -885,6 +885,8 @@ start_server {overrides {save {} repl-diskless-sync-delay 0}} {
 
 # A change of the primary for a repair of lost frames cancels a running disk-based full sync. The bio thread that
 # receives the RDB to disk is blocked in a socket read (primary P is stopped), and the main thread must not wait for it.
+# The repair of lost frames on the two-way link A - R is a merge session; it fails on the way (DEBUG MM-SESSION-FAIL),
+# so R does a full sync with merge from A (a primary switch).
 # P is the primary of A and R; the writes of A get to R only on the forward link of A to R. P saves the slow RDB without
 # compression, so its first value fills the 16 KB write buffer of the RDB child and the bio thread of R starts at once.
 start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes multi-master-no-forward yes replica-read-only no repl-diskless-sync-delay 0}} {
@@ -952,6 +954,7 @@ start_server {overrides {save {} active-replica yes multi-master yes multi-maste
         $nodeP config set rdbcompression no
         $nodeP debug change-repl-id
         $nodeR debug mm-merge-cover-off 1
+        $nodeR debug mm-session-fail 1
         set loglines [count_log_lines 0]
         $nodeR client kill type master
         wait_for_log_messages 0 {"*Replica bio thread*receiving streamed RDB*to disk*"} $loglines 100 100
@@ -1364,7 +1367,9 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 
 # In a chain A->B->C, C gets the frames of A only from B (P, the primary of C, has no other link). B tells C the data
 # cover of A that its frames on the link carry (REPLCONF mm-relay-data): the data cover of A on C moves without a merge,
-# and a repair of the frames that B lost for C sends only the keys of the lost frames.
+# and a repair of the frames that B lost for C sends only the keys of the lost frames. The repair is a merge session (C
+# keeps its primary P), and the claims of B count again after it: B starts the data runs of its link to C at the fork
+# of the session RDB.
 # The test waits for the claims of C on P before it closes the links of C, so the full sync of P from C is filtered.
 proc mm_rd_cover_at_max {r id} {
     set p [mm_progress $r $id]
@@ -1454,6 +1459,7 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         set skipped [expr {[status $nodeC mm_merge_filtered_skipped] - $skipped_before}]
         assert_range $kept 21 30
         assert_morethan_equal $skipped 2001
+        assert_equal $nodeP_port [status $nodeC master_port]
         wait_for_digest_match [list $nodeA $nodeB $nodeC]
 
         # P has the writes of A only from the claims of C. The writes that C got with the merge are not on the link of C

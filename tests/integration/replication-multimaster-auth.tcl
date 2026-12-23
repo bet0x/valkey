@@ -90,10 +90,10 @@ proc mmauth_no_request {n port} {
 # The node C (level c) loses frames for its upstream A (level a, a full mesh with the link user mmrepl): the forward
 # link of C to A closes, A refuses the user of the links while C writes more frames than rreplay-pending-max-entries,
 # then A accepts it again just after it refused a new link of C (the links connect again each second, so the next link
-# of C gets in). C has A as upstream and A has C as upstream, so C asks A on that link for a merge with the repair
-# request (REPLCONF mm-repair-request, or REPLICAOF from an older version), after its first contact merge session ended
-# (an open session request also takes the lost frames). C must not be the primary of A: an online replica needs no
-# repair. Wait until A has the writes of C. The ACL LOG of A is reset when A accepts the user again
+# of C gets in). C has A as upstream and A has C as upstream, so C asks A on that link for a merge: a merge session
+# (REPLCONF mm-first-contact), or the repair request to and from an older version (REPLCONF mm-repair-request or
+# REPLICAOF), after its first contact merge session ended (an open session request also takes the lost frames). C must
+# not be the primary of A: an online replica needs no repair. Wait until A has the writes of C. The ACL LOG of A is reset when A accepts the user again
 # (the refused AUTH of the links).
 proc mmauth_lost_frames_repair {a c prefix} {
     set A [srv $a client]
@@ -231,7 +231,8 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         mmauth_lost_frames_repair -2 $r mmauth:lost
         mmauth_wait_equal $all
         assert_equal 659 [$A dbsize]
-        assert_morethan [count_log_message $r "to merge from this node (REPLCONF mm-repair-request"] 0
+        assert_morethan [count_log_message $r "to merge from this node (REPLCONF mm-first-contact"] 0
+        assert_equal 0 [mmauth_log_count {-2 -1 0} "to merge from this node (REPLCONF mm-repair-request"]
         assert_equal 0 [mmauth_log_count {-2 -1 0} "to merge from this node (REPLICAOF"]
         foreach l {-2 -1 0} n $all {
             assert_equal {} [$n acl log]
@@ -241,10 +242,11 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
     }
 }}}
 
-# A node of an older version sends REPLICAOF as its repair request, and replies to REPLCONF mm-repair-request with an
-# unknown option error (DEBUG MM-REPAIR-REQUEST-OFF). The ACL user of the links needs +replicaof in such a mesh. First a
-# peer of A that is not its primary is the older version (A takes its REPLICAOF), then A is the older version (the peer
-# that is not its primary now gets the error and sends REPLICAOF).
+# A node of an older version sends REPLICAOF as its repair request on a two-way link, and replies to REPLCONF
+# mm-repair-request with an unknown option error (DEBUG MM-REPAIR-REQUEST-OFF). The ACL user of the links needs
+# +replicaof in such a mesh. First a peer of A that is not its primary is the older version (A takes its REPLICAOF), then
+# A is a version without merge sessions (DEBUG MM-REPAIR-REQUEST-OFF 2: the peer that is not its primary gets an error to
+# REPLCONF mm-first-contact, then to REPLCONF mm-repair-request, and sends REPLICAOF).
 start_server {tags {"multi-master external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no}} {
 start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no}} {
 start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no}} {
@@ -279,7 +281,7 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         assert_morethan [mmauth_calls $A replicaof] $calls
 
         set r [mmauth_not_primary_of -2 {0 -1}]
-        $A debug mm-repair-request-off 1
+        $A debug mm-repair-request-off 2
         set calls [mmauth_calls $A replicaof]
         set new [count_log_message $r "to merge from this node (REPLCONF mm-repair-request"]
         set unsupported [count_log_message $r "does not support REPLCONF mm-repair-request"]
@@ -287,6 +289,7 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         $A debug mm-repair-request-off 0
         assert_morethan [count_log_message $r "to merge from this node (REPLCONF mm-repair-request"] $new
         assert_morethan [count_log_message $r "does not support REPLCONF mm-repair-request"] $unsupported
+        assert_morethan [count_log_message $r "does not support REPLCONF mm-first-contact: it gets the lost frames of this node with a repair request (a primary switch to this node)"] 0
         assert_morethan [mmauth_calls $A replicaof] $calls
 
         mmauth_wait_equal $all

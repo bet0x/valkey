@@ -320,19 +320,27 @@ INFO multimaster counts the requests in `mm_merge_push_requests`, and `repair_pe
 until the upstream confirms a session that started after the last merge with changes. The upstream does the same after
 its merge, and a merge without a change asks nobody, so the pushes stop when the data is the same.
 
-The repair of lost frames on a one-way link uses the same merge session. When the queue of the forward link of B to A
-drops frames (`rreplay-pending-max-entries`, `replay_fullsync_required=1` on the `master_<n>` line), and in step 2 of a
-restart repair of B (`mm_restart_repair`), B asks A with `REPLCONF mm-first-contact` in place of `REPLICAOF <B>`, so A
-does not add B as upstream and does not make B its primary. The log of B shows "it can miss frames of this node (a
-one-way link: the upstream does not have this node as upstream)"; the log of A shows "has this node as upstream on a
-one-way link and lost frames for this node. A merge session from it is queued" and "MM merge from peer ... completed:
-its lost frames are repaired".
-B waits until its forward link to A is up for 5 seconds (a link that waits for this repair asks the origin ID of A
-with `REPLCONF mm-origin` in its handshake), so a forward link of A to B can still come: a two-way link keeps the
-`REPLICAOF` request. Only a merge session that started after the request confirms it (`+MMMERGED`); `repair_pending`
-of B for A then goes back to 0. B counts these requests in `replay_fullsync_requests` (not in
-`mm_first_contact_requests`); A counts the merges in `mm_first_contact_merges`. An upstream of an older version that
-replies an error to `REPLCONF mm-first-contact` gets `REPLICAOF <B>` as before.
+The repair of lost frames uses the same merge session, on a one-way and on a two-way link. When the queue of the
+forward link of B to A drops frames (`rreplay-pending-max-entries`, `replay_fullsync_required=1` on the `master_<n>`
+line), and in step 2 of a restart repair of B (`mm_restart_repair`), B asks A with `REPLCONF mm-first-contact` in place
+of a repair request, so A does not make B its primary (and on a one-way link does not add B as upstream). The log of B
+shows "it can miss frames of this node (a merge session: the upstream keeps its primary)" on a two-way link and "(a
+one-way link: the upstream does not have this node as upstream)" on a one-way link; the log of A shows "has this node
+as upstream and lost frames for this node. A merge session from it is queued" (" on a one-way link" when A does not
+have B as upstream, "asks for a merge after a restart" in step 2) and "MM merge from peer ... completed: its lost
+frames are repaired". The session RDB is filtered with the data covers of A, as the full sync with merge of the
+repair request was, and carries the replay ids that B processed (`mm-seen`), so a frame of B that comes on the forward
+link after the merge is not applied two times; the frames of B after the snapshot come on the forward link. If A is
+an online replica of B, the stream of B has the frames, and no session runs.
+On a one-way link B waits until its forward link to A is up for 5 seconds (a link that waits for this repair asks the
+origin ID of A with `REPLCONF mm-origin` in its handshake), so a forward link of A to B can still come. Only a merge
+session that started after the request confirms it (`+MMMERGED`); `repair_pending` of B for A then goes back to 0. B
+counts these requests in `replay_fullsync_requests` (not in `mm_first_contact_requests`); A counts the merges in
+`mm_first_contact_merges`. If the session fails after its connection and B is an upstream of A (a two-way link), A
+does a full sync with merge from B (a primary switch, `mm_session_fallbacks`). An upstream of an older version that
+replies an error to `REPLCONF mm-first-contact` gets the repair request as before (`REPLCONF mm-repair-request`, or
+`REPLICAOF <B>`): a primary switch to B. Step 1 of a restart repair (the restarted node merges from each of its
+upstreams) and a sync that A queues itself for a hole of the link stay full syncs with merge (a primary switch of A).
 
 A crash restart of A (a start that is not from the save of a clean shutdown) uses the same merge session for B. The
 old process of A can have applied and acknowledged frames of B after its last save; B does not keep acknowledged
@@ -1225,8 +1233,8 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
     (log line "leaves out the keys whose writes the replica has", or "... of N replicas" for one RDB to more than one
     replica, for example the two upstreams of a node in step 2 of its restart repair). Keys without a clock, list keys and all MVCC
     AUX state of the kept keys stay in the RDB. Else the RDB has all keys (log line "has all keys" with the reason). A
-    divergence repair sends no cover, so all keys. A merge session (first contact or repair of a one-way link, merge
-    push) sends the data covers of the node with `REPLCONF mm-merge-cover <origin>:<data cover>,... mm-data-tags <tags>`
+    divergence repair sends no cover, so all keys. A merge session (first contact, repair of lost frames or step 2 of a
+    restart repair, merge push) sends the data covers of the node with `REPLCONF mm-merge-cover <origin>:<data cover>,... mm-data-tags <tags>`
     before its `SYNC`, so its RDB is filtered the same way; an older peer replies an error and sends all keys. An older peer ignores `MM-COVER` and sends all
     keys; an older replica sends no `MM-COVER` and gets all keys. `INFO multimaster`: `mm_merge_filter_rdbs` /
     `mm_merge_filter_refused` (filtered and refused RDBs of this node as peer), `mm_merge_filter_shared` (of the filtered
@@ -1393,13 +1401,14 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
       CONFIG SET primaryuser mmrepl
       CONFIG SET primaryauth secret
       ```
-      `+sync` is for the merge session (the first contact of a new upstream with older writes, a one-way link, a merge
-      push: `REPLCONF mm-first-contact <host>:<port>` on the forward link). The repair request of a peer that lost
-      frames for this node on a two-way link is `REPLCONF mm-repair-request <host>:<port>` on its forward link, so the user
-      needs no admin command that changes the node: before T-433 the request was `REPLICAOF <host> <port>`, and the user
-      needed `+replicaof`, which also lets it make the node a replica of any host. A node of an older version still
-      sends REPLICAOF, and replies to `REPLCONF mm-repair-request` with an unknown option error: the new node then
-      sends REPLICAOF ("does not support REPLCONF mm-repair-request" in its log). During a rolling upgrade from an
+      `+sync` is for the merge session (the first contact of a new upstream with older writes, lost frames, step 2 of
+      a restart repair, a merge push: `REPLCONF mm-first-contact <host>:<port>` on the forward link). To a node without
+      merge sessions the repair request of a peer that lost frames for this node on a two-way link is `REPLCONF
+      mm-repair-request <host>:<port>` on its forward link, so the user needs no admin command that changes the node:
+      before T-433 the request was `REPLICAOF <host> <port>`, and the user needed `+replicaof`, which also lets it make
+      the node a replica of any host. A node of an older version still sends REPLICAOF, and replies to `REPLCONF
+      mm-repair-request` with an unknown option error: the new node then sends REPLICAOF ("does not support REPLCONF
+      mm-repair-request" in its log). During a rolling upgrade from an
       older version, keep `+replicaof` until all nodes run the new version, then remove it
       (`ACL SETUSER mmrepl -replicaof`).
     - Cluster mode (tested: two clusters of one primary and one replica each, with `requirepass`, a first contact

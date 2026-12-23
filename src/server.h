@@ -3109,8 +3109,8 @@ struct valkeyServer {
     int debug_mm_merged_lose;
     /* Multi-master debug config: this many merge sessions of this node fail when the RDB transfer starts. */
     int debug_mm_session_fail;
-    /* Multi-master debug config: act as an older version for the repair request: send REPLICAOF, and refuse REPLCONF
-     * mm-repair-request as an unknown option. */
+    /* Multi-master debug config: act as an older version for the repair request: send REPLICAOF and no merge session on
+     * a two-way link, and refuse REPLCONF mm-repair-request as an unknown option. 2: also refuse REPLCONF mm-first-contact. */
     int debug_mm_repair_request_off;
     int debug_mm_heartbeat_off;
     int debug_mm_merge_cover_off; /* Multi-master debug config: send no MM-COVER with PSYNC (an RDB with all keys). */
