@@ -1432,25 +1432,41 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
     wait_for_condition 100 100 {[$B get g:ready] eq {1}} else {fail "no replication"}
 
     # B stops for 2.5 s: the forward link of A stops to hold after 2 s. Then B applies the 70 frames (1 KB each, so B
-    # reads them in several input batches) slowly: its ACKs come again, so the link holds the writes again until B
-    # catches up.
+    # reads them in several input batches) slowly: its ACKs come again, so the link holds the writes again, as a link in
+    # catch-up: 40 more writes of A wait while their frames pass half of the frames that B acknowledged after it came
+    # back, so the queue of the link does not grow above the 70 frames of the start.
     test {MM flow: a link that did not catch up holds the writes again when its peer applies again} {
         $A config set multi-master-flow-max-lag 0
         $A config set rreplay-pending-max-entries 100
         $B config set multi-master-apply-delay 30000
         set resumes [mmf_info $A mm_flow_resumes]
+        set catchups [mmf_info $A mm_flow_catchups]
         set stalls [mmf_info $A mm_flow_stalls]
         set sleeper [mmf_sleep 0 2.5]
         after 100
         assert_equal OK [mmf_read_all [mmf_writes -1 70 [list set g:r:@ [string repeat r 1000]]] 70]
         assert_morethan [mmf_info $A mm_flow_stalls] $stalls
-        wait_for_condition 100 20 {[mmf_info $A mm_flow_resumes] > $resumes && [mmf_info $A mm_flow_holding] == 1} else {
-            fail "the link does not hold again: [mmf_info $A mm_flow_resumes] [mmf_info $A mm_flow_holding]"
+        wait_for_condition 100 20 {[mmf_info $A mm_flow_resumes] > $resumes && [mmf_info $A mm_flow_catchup_links] == 1} else {
+            fail "the link does not catch up: [mmf_info $A mm_flow_resumes] [mmf_info $A mm_flow_catchup_links]"
         }
+        assert_morethan [mmf_info $A mm_flow_catchups] $catchups
+        set wa [mmf_writes -1 40 {incr g:c}]
+        set maxq 0
+        set held 0
+        set t0 [clock milliseconds]
+        while {[$B get g:c] ne {40} && [clock milliseconds] - $t0 < 20000} {
+            set q [mmf_upstream_field $A $B_port replay_pending_frames]
+            if {$q > $maxq} { set maxq $q }
+            if {[mmf_info $A mm_flow_lag_reason] eq {catchup}} { set held 1 }
+            after 5
+        }
+        assert_equal 40 [mmf_read_all $wa 40]
+        assert_equal 1 $held
+        assert_lessthan_equal $maxq 71
         $sleeper read
         $sleeper close
         $B config set multi-master-apply-delay 0
-        wait_for_condition 200 50 {[mmf_info $A mm_flow_holding] == 0 && [$B exists g:r:69] == 1} else {fail "no catch up"}
+        wait_for_condition 200 50 {[mmf_info $A mm_flow_holding] == 0 && [$B exists g:r:69] == 1 && [$B get g:c] == 40} else {fail "no catch up"}
         assert_equal 0 [s 0 upstream_runtime_replay_pending_dropped]
         assert_equal 0 [mmf_info $A upstream_runtime_replay_pending_dropped]
         $A config set multi-master-flow-max-lag 500
@@ -2651,5 +2667,79 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         restart_server -1 true false
     }
 }
+}
+}
+
+# A and B replicate from each other. B stops (SIGSTOP) for 3.5 s: A finds B stalled after 2 s, and 1500 writes of A go
+# without a hold. Then B applies each frame in 2 ms (multi-master-apply-delay), so the backlog of the links of A to B
+# takes B some seconds, as the backlog of a long cut on a slow WAN link. Before, the links of A held all writes of A (and of the
+# mesh) until B applied the whole backlog. Now the links are in catch-up: a write of A waits only while the new units
+# of a link pass half of the units that B acknowledged since the start, so no write waits for the catch-up, and the
+# frames and stream bytes of A without ACK do not grow.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    set A [srv -1 client]
+    set B [srv 0 client]
+    set B_port [srv 0 port]
+    foreach n [list $A $B] { $n select 9 }
+    mmf_mesh [list [list $A [srv -1 host] [srv -1 port]] [list $B [srv 0 host] [srv 0 port]]]
+    wait_for_condition 300 100 {
+        [mmf_info $A active_upstream_runtime_links] == 1 && [mmf_info $B active_upstream_runtime_links] == 1 &&
+        [status $A master_link_status] eq {up} && [status $B master_link_status] eq {up}
+    } else {
+        fail "the mesh did not connect"
+    }
+    $A set cu:ready 1
+    wait_for_condition 100 100 {
+        [$B get cu:ready] eq {1} && [mmf_replica_ack $A $B_port] ne {} && [mmf_upstream_field $A $B_port origin] ne {-}
+    } else {
+        fail "no replication"
+    }
+
+    test {MM flow: a link that catches up a backlog slows the client writes and does not stop them} {
+        mmf_calm [list $A $B]
+        set catchups [mmf_info $A mm_flow_catchups]
+        $B config set multi-master-apply-delay 2000
+        set pid [srv 0 pid]
+        pause_process $pid
+        after 2500
+        assert_equal OK [mmf_read_all [mmf_writes -1 1500 {set cu:@ x}] 1500]
+        after 1000
+        resume_process $pid
+        wait_for_condition 100 10 {[mmf_info $A mm_flow_stalled_peers] == 0} else {fail "B is still stalled"}
+        set q0 [mmf_info $A mm_pending_frames]
+        set s0 [expr {[status $A master_repl_offset] - [mmf_replica_ack $A $B_port]}]
+        set p0 [mmf_info $A mm_flow_postponed]
+        set t0 [clock milliseconds]
+        set n 0
+        set maxw 0
+        set maxq 0
+        set maxs 0
+        while {[clock milliseconds] - $t0 < 2000} {
+            set t [clock milliseconds]
+            $A incr cu:w
+            incr n
+            set w [expr {[clock milliseconds] - $t}]
+            if {$w > $maxw} { set maxw $w }
+            set q [mmf_info $A mm_pending_frames]
+            if {$q > $maxq} { set maxq $q }
+            set s [expr {[status $A master_repl_offset] - [mmf_replica_ack $A $B_port]}]
+            if {$s > $maxs} { set maxs $s }
+        }
+        assert_lessthan $maxw 1000
+        assert_morethan $n 50
+        assert_morethan [mmf_info $A mm_flow_catchups] $catchups
+        assert_morethan [mmf_info $A mm_flow_postponed] $p0
+        assert_lessthan_equal $maxq [expr {$q0 + 30}]
+        assert_lessthan_equal $maxs [expr {$s0 + 3000}]
+        $B config set multi-master-apply-delay 0
+        wait_for_condition 200 50 {
+            [$B get cu:w] == $n && [$B exists cu:1499] == 1 && [mmf_info $A mm_flow_catchup_links] == 0 && [mmf_info $A mm_flow_holding] == 0
+        } else {
+            fail "B did not catch up"
+        }
+        assert_equal 0 [count_log_message -1 "Dropped"]
+        assert_equal 0 [count_log_message -1 "output buffer limits"]
+    }
 }
 }

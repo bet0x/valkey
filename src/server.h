@@ -1416,6 +1416,11 @@ typedef struct mmFlowSource {
     long long ignored_at; /* Time (ms) at which the link went to state 2. */
     int guard;            /* 1 while the link is near the limit that closes it, and holds the writes (mmFlowGuard()). */
     long long heard;      /* Time (ms) of the last sign of the peer on this link: an ACK or a reply line. */
+    int cu_state;         /* Catch-up: 0 a link that came back and was not checked yet, 1 in catch-up, 2 not in catch-up. */
+    int cu_hold;          /* 1 while the link in catch-up holds the writes: its new units pass half of its units with ACK. */
+    int cu_above;         /* 1 from the time the link reached a mark to the time it is below half of each mark. */
+    long long cu_end;     /* The end of the units of the link (frames queued, or the stream offset) at the start of the catch-up. */
+    long long cu_done;    /* The units with ACK of the link at the start of the catch-up. */
 } mmFlowSource;
 
 typedef struct ClientReplicationData {
@@ -1933,6 +1938,7 @@ typedef struct valkeyUpstreamRuntime {
     unsigned long long replay_tx_frames;         /* Total replay frames sent to this peer. */
     unsigned long long replay_rx_frames;         /* Total replay frames received from this peer. */
     unsigned long long replay_ack_frames;        /* Total replay ACK replies received from this peer. */
+    unsigned long long replay_queued_frames;     /* Total frames added to the replay queue (the flow control counts the new frames of a catch-up). */
     unsigned long long replay_pending_dropped;   /* Total pending replay frames dropped by queue cap. */
     unsigned long long replay_fullsync_requests; /* Total peer full-sync requests sent after queue overflow. */
     int replay_fullsync_required;                /* 1 when queue overflow requires peer full-sync before incremental replay. */
@@ -2772,7 +2778,7 @@ struct valkeyServer {
     int mm_flow_loading_peers;                                   /* Peers that load their data now (load notices): no hold for their links. */
     unsigned long long mm_flow_releases;                         /* Releases from peers that ended a hold. */
     int mm_flow_holding;                                         /* 1 while this node holds the writes of its clients. */
-    int mm_flow_local;                                           /* 1 while a link of this node lags (it asks the mesh to hold). */
+    int mm_flow_local;                                           /* 1 while a link of this node lags: it holds its client writes, and asks the mesh to hold unless only links in catch-up with own frames lag. */
     long long mm_flow_hold_start;                                /* Start (ms) of the current hold. */
     unsigned long long mm_flow_holds;                            /* Holds of the client writes. */
     unsigned long long mm_flow_hold_ms;                          /* Time of all ended holds, in ms. */
@@ -2780,11 +2786,13 @@ struct valkeyServer {
     unsigned long long mm_flow_stalls;                           /* Links that did not get less lag in the stall time: no hold for them. */
     unsigned long long mm_flow_received;                         /* Hold requests from peers. */
     char mm_flow_reason[NET_HOST_PORT_STR_LEN + 16];             /* The link that started the current local lag. */
-    int mm_flow_reason_time;                                     /* 1 if that link lags by its apply lag, 0 by its size. */
+    int mm_flow_reason_kind;                                     /* Why that link holds: 0 its size, 1 its apply lag, 2 its catch-up. */
     long long mm_flow_link_lag_ms;                               /* The highest apply lag (ms) of a link to a peer at the last check. */
     unsigned long long mm_flow_time_lags;                        /* Links that went above the apply lag mark. */
     unsigned long long mm_flow_size_lags;                        /* Links that went above the size mark (frames or bytes). */
     unsigned long long mm_flow_resumes;                          /* Links that hold the writes again after they did not catch up. */
+    unsigned long long mm_flow_catchups;                         /* Links that came back with units above a mark and started a catch-up. */
+    int mm_flow_catchup_links;                                   /* Links in catch-up now. */
     int mm_flow_stalled_peers;                                   /* Peers that are stalled now: no hold for their links. */
     unsigned long long mm_flow_peer_stalls;                      /* Peers that became stalled. */
     unsigned long long mm_flow_guards;                           /* Links that held the writes near the limit that closes them. */
@@ -4328,6 +4336,7 @@ void replicationMMSkipNoteFed(client *c, long long prev_offset, long long fed_fr
 void replicationMMSkipFree(client *c);
 void replicationMMFlowCron(void);
 const char *replicationMMFlowStalledIds(void);
+const char *replicationMMFlowReason(void);
 int replicationMVCCSaveAuxFields(rio *rdb);
 int replicationMVCCSaveOpsAuxFields(rio *rdb);
 void replicationMMMergeOpsSent(rdbSaveInfo *rsi);
