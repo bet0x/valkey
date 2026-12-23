@@ -4339,7 +4339,7 @@ unsigned long long mvccGcElemsRemoved(void);
 unsigned long mvccGcElemsBigKeys(void);
 void mvccGcFeedStats(unsigned long long *fed_keys, unsigned long long *psync_refused);
 size_t rreplaySeenRangeCount(void);
-int replicationMMFlowHolds(int is_may_replicate_command);
+int replicationMMFlowHolds(client *c, int is_may_replicate_command);
 int replicationMMRefWaits(client *c);
 sds replicationMMRefInfo(sds info);
 void replicationMMSkipReset(void);

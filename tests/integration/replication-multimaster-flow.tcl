@@ -2866,3 +2866,87 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 }
 }
 }
+
+# A, B and C replicate from each other. B stops for 1 s (DEBUG SLEEP) while A, B and C get writes (a pipeline of 3000
+# writes on A, a loop on A and C, B queues its writes), and keys expire in that time on each node: a node deletes an
+# expired key itself and sends UNLINK as is in its replication stream (each node is a primary of another). The links
+# of A and C to B lag after 0.5 s, so the mesh holds the client writes. The hold must not hold the commands of the
+# primary link: else the UNLINK waits in the stream of a node that holds, the frames of the stream after it and their
+# ACKs wait too, the links to that node lag, and the mesh holds the writes until each link stops to hold 2 s after its
+# last ACK (the longest write was 2.8 s). The longest write of A and C must end about 0.5 s after the stall, no link
+# stops to hold, the queue of A stays near the pipeline, and the nodes converge.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    set A [srv -2 client]
+    set B [srv -1 client]
+    set C [srv 0 client]
+    set nodes [list [list $A [srv -2 host] [srv -2 port]] [list $B [srv -1 host] [srv -1 port]] [list $C [srv 0 host] [srv 0 port]]]
+    foreach n [list $A $B $C] { $n select 9 }
+    mmf_mesh $nodes
+    wait_for_condition 300 100 {
+        [mmf_info $A active_upstream_runtime_links] == 2 && [mmf_info $B active_upstream_runtime_links] == 2 &&
+        [mmf_info $C active_upstream_runtime_links] == 2
+    } else {
+        fail "the mesh did not connect"
+    }
+    $A set ex:ready 1
+    wait_for_condition 100 100 {[$B get ex:ready] eq {1} && [$C get ex:ready] eq {1}} else {fail "no replication"}
+
+    test {MM flow: a stall of one node holds the writes of the mesh only for the stall, also when keys expire in it} {
+        mmf_calm [list $A $B $C]
+        set t0 [expr {[clock milliseconds] + 300}]
+        foreach node [list $A $B $C] k {0 1 2} {
+            for {set i 0} {$i < 100} {incr i} { $node set ex:$k:$i x pxat [expr {$t0 + 50 + ($i * 3 + $k) * 5}] }
+        }
+        set stalls [lmap x [list $A $C] {mmf_info $x mm_flow_stalls}]
+        set q0 [mmf_info $A mm_pending_frames]
+        set loglines [lmap i {-2 0} {count_log_lines $i}]
+        set bw [valkey_deferring_client -1]
+        $bw select 9
+        $bw read
+        while {[clock milliseconds] < $t0} { after 1 }
+        set sleeper [mmf_sleep -1 1]
+        set pa [mmf_writes -2 3000 "set ex:big:@ [string repeat x 200]"]
+        set maxw 0
+        set maxq 0
+        set n 0
+        set nb 0
+        while {[clock milliseconds] - $t0 < 4000} {
+            foreach node [list $A $C] {
+                set t [clock milliseconds]
+                $node incr ex:w
+                set w [expr {[clock milliseconds] - $t}]
+                if {$w > $maxw} { set maxw $w }
+                incr n
+            }
+            $bw incr ex:w
+            incr nb
+            set q [mmf_info $A mm_pending_frames]
+            if {$q > $maxq} { set maxq $q }
+            after 2
+        }
+        $sleeper read
+        $sleeper close
+        assert_equal OK [mmf_read_all $pa 3000]
+        for {set i 0} {$i < $nb} {incr i} { $bw read }
+        $bw close
+        incr n $nb
+        assert_lessthan $maxw 1500
+        assert_lessthan $maxq [expr {$q0 + 5000}]
+        assert_equal $stalls [lmap x [list $A $C] {mmf_info $x mm_flow_stalls}]
+        foreach i {-2 0} l $loglines {
+            assert_equal 0 [string match "*does not catch up*" [exec tail -n +[expr {$l + 1}] < [srv $i stdout]]]
+        }
+        wait_for_condition 200 50 {
+            [$A get ex:w] == $n && [$B get ex:w] == $n && [$C get ex:w] == $n && [mmf_info $A mm_pending_frames] == 0 &&
+            [$A dbsize] == [$B dbsize] && [$A dbsize] == [$C dbsize] &&
+            [status $A mm_digest] eq [status $B mm_digest] && [status $A mm_digest] eq [status $C mm_digest] &&
+            [$A debug digest] eq [$B debug digest] && [$A debug digest] eq [$C debug digest]
+        } else {
+            fail "the nodes did not converge"
+        }
+    }
+}
+}
+}

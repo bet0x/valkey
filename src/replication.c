@@ -21095,13 +21095,6 @@ static long long mmFlowTimer(struct aeEventLoop *el, long long id, void *data) {
     return AE_NOMORE;
 }
 
-/* Return 1 if the command of a client waits for the end of a hold (blockPostponeClient()): a command that can write, of a
- * client of this node or of a slot import (they make frames for the peers). The links between multi-master nodes send
- * no such command (RREPLAY, REPLCONF, REPLICAOF and the stream of the primary are not writes), so the frames of the
- * peers never wait. Each write checks the links first, so a pipeline of writes cannot pass the high mark by much while
- * a peer does not take the bytes of the stream (mmFlowReplicaUnsent()).
- * processCommand() checks it before the full replay queue of the primary (MMQUEUEFULL): a write waits while that link
- * catches up, and gets the error only when the link does not catch up (no progress in MM_FLOW_STALL_MS). */
 /* The lag of the forward link of a writer replica to its primary (spec 008 C15, spec 007 D10 rule 26). Multi-master is
  * not active on a writer replica, so the flow control of the peers does not check this link: before, a burst of writer
  * clients filled the queue to rreplay-pending-max-entries and got -MMQUEUEFULL at once. The link lags as a forward link
@@ -21147,8 +21140,18 @@ int replicationMMClusterWriterHolds(void) {
     return 1;
 }
 
-int replicationMMFlowHolds(int is_may_replicate_command) {
+/* Return 1 if the command of client c waits for the end of a hold (blockPostponeClient()): a command that can write, of a
+ * client of this node or of a slot import (they make frames for the peers). The commands of the primary link and of the
+ * peer links never wait, also a write in the stream of the primary (the UNLINK of an expired key): the ACKs of the links
+ * of the peers come after it, so a hold of the link kept the lag that holds it until each link stopped to hold after
+ * MM_FLOW_STALL_MS without ACK (a stall of one node held the writes of the whole mesh for 2 s and more). Each write
+ * checks the links first, so a pipeline of writes cannot pass the high mark by much while a peer does not take the bytes
+ * of the stream (mmFlowReplicaUnsent()).
+ * processCommand() checks it before the full replay queue of the primary (MMQUEUEFULL): a write waits while that link
+ * catches up, and gets the error only when the link does not catch up (no progress in MM_FLOW_STALL_MS). */
+int replicationMMFlowHolds(client *c, int is_may_replicate_command) {
     if (!is_may_replicate_command || !server.active_replica || !server.multi_master || !server.mm_flow_control) return 0;
+    if (c->flag.primary || clientIsRReplayPeerLink(c)) return 0;
     if (!server.mm_flow_holding) {
         long long now = mmFlowNow();
         mmFlowCheck(now, 0);

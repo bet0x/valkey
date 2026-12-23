@@ -893,7 +893,13 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
     on the forward links of its peers to it). A request has the origin ID of the node that lags and a sequence number:
     the peers relay each new request once (at most 8 hops) and ignore copies and older requests, so all writers of the
     mesh slow down to the speed of the slowest link. When the link catches up, the node sends a release (a request with
-    ttl 0): the peers end the hold for that node at once. Reads and the frames of the peer links do not wait. A link
+    ttl 0): the peers end the hold for that node at once. Reads, the frames of the peer links and all commands of the
+    primary link do not wait, also the deletes that a node sends as is in its stream (`UNLINK`, `DEL` or `HDEL` of an
+    expired or evicted key or field): before, such a delete waited in the stream of a node that held, the frames and
+    ACKs of the stream after it waited too, the links to that node lagged, and the hold kept itself until each link
+    stopped to hold after 2 seconds (a stall of 1 second of one node held the writes of the whole mesh for 2.5 to 5
+    seconds, with expiring keys). Now a short stall of one node holds the writes of the mesh only for the stall (from
+    the time mark on) and about one round trip. A link
     that gets no ACK for 2 seconds while it has frames for the peer (a stopped peer) stops to hold the writes
     (`mm_flow_stalls`, log "does not catch up") until it is below half of each mark; then the old limits apply
     (`MMQUEUEFULL`, output buffer limits). A node that relays writes to the stopped peer can hold for 2 seconds more. So a client write
