@@ -4054,7 +4054,11 @@ static void propagateNow(int dbid, robj **argv, int argc, int target, int slot) 
     if (propagate_to_repl && !propagate_to_primary) replicationFeedReplicas(dbid, argv, argc);
     if (propagate_mm_local) replicationFeedReplicasMMLocal(dbid, argv, argc);
     if (propagate_to_slot_migration) clusterFeedSlotExportJobs(dbid, argv, argc, slot);
-    if (propagate_to_primary) replicationFeedPrimaryWithRReplay(dbid, argv, argc);
+    if (propagate_to_primary) {
+        long long offset = server.primary_repl_offset;
+        replicationFeedPrimaryWithRReplay(dbid, argv, argc);
+        server.mm_flow_own_bytes += server.primary_repl_offset - offset;
+    }
 }
 
 /* BgIteration requires that replication is sent after each command, however the

@@ -1420,6 +1420,8 @@ typedef struct mmFlowSource {
     int cu_hold;          /* 1 while the link in catch-up holds the writes: its new units pass half of its units with ACK. */
     int cu_above;         /* 1 from the time the link reached a mark to the time it is below half of each mark. */
     long long cu_end;     /* The end of the units of the link (frames queued, or the stream offset) at the start of the catch-up. */
+    long long own;        /* The end of the own units of the link: own frames queued, or bytes of own writes in the stream. */
+    long long cu_own;     /* own at the start of the catch-up. */
     long long cu_done;    /* The units with ACK of the link at the start of the catch-up. */
 } mmFlowSource;
 
@@ -1939,6 +1941,7 @@ typedef struct valkeyUpstreamRuntime {
     unsigned long long replay_rx_frames;         /* Total replay frames received from this peer. */
     unsigned long long replay_ack_frames;        /* Total replay ACK replies received from this peer. */
     unsigned long long replay_queued_frames;     /* Total frames added to the replay queue (the flow control counts the new frames of a catch-up). */
+    unsigned long long replay_queued_own;        /* The own frames of replay_queued_frames. */
     unsigned long long replay_pending_dropped;   /* Total pending replay frames dropped by queue cap. */
     unsigned long long replay_fullsync_requests; /* Total peer full-sync requests sent after queue overflow. */
     int replay_fullsync_required;                /* 1 when queue overflow requires peer full-sync before incremental replay. */
@@ -2791,7 +2794,8 @@ struct valkeyServer {
     unsigned long long mm_flow_time_lags;                        /* Links that went above the apply lag mark. */
     unsigned long long mm_flow_size_lags;                        /* Links that went above the size mark (frames or bytes). */
     unsigned long long mm_flow_resumes;                          /* Links that hold the writes again after they did not catch up. */
-    unsigned long long mm_flow_catchups;                         /* Links that came back with units above a mark and started a catch-up. */
+    unsigned long long mm_flow_catchups;                         /* Links that came back with units without ACK and started a catch-up. */
+    long long mm_flow_own_bytes;                                 /* Bytes of own writes in the replication stream (RREPLAY frames of this node). */
     int mm_flow_catchup_links;                                   /* Links in catch-up now. */
     int mm_flow_stalled_peers;                                   /* Peers that are stalled now: no hold for their links. */
     unsigned long long mm_flow_peer_stalls;                      /* Peers that became stalled. */

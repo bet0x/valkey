@@ -903,6 +903,7 @@ static rreplayPendingFrame *upstreamRuntimeQueueReplayFrame(valkeyUpstreamRuntim
     entry->clock = mmClusterProto() ? mmFrameClock(frame) : 0;
     listAddNodeTail(runtime->replay_pending_frames, entry);
     runtime->replay_queued_frames++;
+    if (!mmFrameIsOtherOrigin(frame)) runtime->replay_queued_own++;
 
     if (server.rreplay_pending_max_entries > 0) {
         unsigned long long max_entries = (unsigned long long)server.rreplay_pending_max_entries;
@@ -19737,6 +19738,7 @@ static void mmFlowCatchupStart(mmFlowSource *f, long long end, long long units) 
     f->cu_state = 1;
     f->cu_hold = 0;
     f->cu_end = end;
+    f->cu_own = f->own;
     f->cu_done = end - units;
     f->state = 0;
     server.mm_flow_catchups++;
@@ -19744,17 +19746,18 @@ static void mmFlowCatchupStart(mmFlowSource *f, long long end, long long units) 
 
 /* Check the link f in catch-up (end: the end of its units, units: its units without ACK). above is 1 while the link is
  * above a mark (from the mark to half of it, as in state 1). The link holds the writes only while it is above a mark and
- * the units that came after the start are more than half of the units with ACK since the start: the client writes get
- * at most half of the rate of the link, and the backlog goes down by at least half of it. While the link is not above a
- * mark, the new units above the budget do not count: the link keeps up then, and the writes go as without a catch-up
- * (else they wait later for these units). A catch-up whose peer loads
- * or is stalled, or that holds and gets no ACK in MM_FLOW_STALL_MS, ends in state 2 (as a link that does not catch up).
- * Return 5 if the link holds the writes, 2 if it stops to hold them now, else 0. */
+ * the own units (f->own) that came after the start are more than half of the units with ACK since the start: the client
+ * writes get at most half of the rate of the link, and the backlog goes down by at least half of it.
+ * The frames of other origins that come after the start (a relay, or the stream of a primary) are backlog of their
+ * origins: their origins hold their writes for their own links. While the link is not above a mark, the own units above
+ * the budget do not count: the link keeps up then, and the writes go as without a catch-up.
+ * A catch-up whose peer loads or is stalled, or that holds and gets no ACK in MM_FLOW_STALL_MS, ends in state 2 (as a
+ * link that does not catch up). Return 5 if the link holds the writes, 2 if it stops to hold them now, else 0. */
 static int mmFlowCatchup(mmFlowSource *f, long long end, long long units, int above, long long now, int loading, int stalled) {
-    long long fresh = end - f->cu_end, acked = end - units - f->cu_done;
+    long long fresh = f->own - f->cu_own, acked = end - units - f->cu_done;
     long long allow = acked > 0 ? acked / 2 : 0;
     if (!above && fresh > allow) {
-        f->cu_end = end - allow;
+        f->cu_own = f->own - allow;
         fresh = allow;
     }
     int over = above && fresh > allow;
@@ -20519,6 +20522,7 @@ static int mmFlowLocalLag(long long now, int refresh) {
         long long ack = r->repl_data->repl_ack_off;
         int acks = (r->repl_data->replica_capa & REPLICA_CAPA_MM_ACK) && f->acked && ack <= server.primary_repl_offset;
         long long end = acks ? server.primary_repl_offset : -1;
+        f->own = server.mm_flow_own_bytes;
         int res = mmFlowSourceLags(f, value, rhigh, plag, ack, end, end - ack, now, mmFlowPeerLoads(r->repl_data->replica_uuid, now),
                                    mmFlowPeerStalled(r->repl_data->replica_uuid));
         if (f->cu_state == 1) server.mm_flow_catchup_links++;
@@ -20542,6 +20546,7 @@ static int mmFlowLocalLag(long long now, int refresh) {
             size_t value = upstreamRuntimeUnapplied(rt);
             long long plag = mmFlowPeerLag(rt->peer_origin_id, rt->mm_flow.lag_ms);
             if (plag > max_lag) max_lag = plag;
+            rt->mm_flow.own = (long long)rt->replay_queued_own;
             int res = mmFlowSourceLags(&rt->mm_flow, value, fhigh, plag, (long long)(rt->replay_ack_frames + rt->replay_applied_frames),
                                        (long long)rt->replay_queued_frames, (long long)value, now, rt->mm_flow.load_until > now,
                                        mmFlowPeerStalled(rt->peer_origin_id));
@@ -20970,6 +20975,7 @@ static int mmWriterFlowLag(long long now) {
     rreplayPendingFrame *e = upstreamRuntimeFirstUnapplied(rt);
     long long head = e && e->sent_once ? e->sent_us / 1000 : 0;
     rt->mm_flow.lag_ms = mmFlowApplyLag(&rt->mm_flow, (long long)value, head, now);
+    rt->mm_flow.own = (long long)rt->replay_queued_own;
     int res = mmFlowSourceLags(&rt->mm_flow, value, (size_t)(server.rreplay_pending_max_entries / 2), rt->mm_flow.lag_ms,
                                (long long)(rt->replay_ack_frames + rt->replay_applied_frames), (long long)rt->replay_queued_frames,
                                (long long)value, now, 0, 0);
@@ -24454,6 +24460,7 @@ static void mmWriterRouteSince(rreplayPendingFrame *entry, const char *refused_b
     }
     listAddNodeTail(runtime->replay_pending_frames, entry);
     runtime->replay_queued_frames++;
+    if (!mmFrameIsOtherOrigin(entry->frame)) runtime->replay_queued_own++;
     if (runtime->mm_writer_accepted && upstreamRuntimeLinkIsUp(runtime)) upstreamRuntimeSendReplayFrameNow(runtime, entry);
 }
 
