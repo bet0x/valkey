@@ -7391,7 +7391,9 @@ void processEventsWhileBlocked(void) {
      * specifically on a busy script during async_loading rdb, and scripts
      * that came from AOF. */
     ProcessingEventsWhileBlocked++;
+    int mm_poll = server.active_replica && server.multi_master;
     while (iterations--) {
+        if (mm_poll) mmEventLoopPoll();
         long long startval = server.events_processed_while_blocked;
         long long ae_events =
             aeProcessEvents(server.el, AE_FILE_EVENTS | AE_DONT_WAIT | AE_CALL_BEFORE_SLEEP | AE_CALL_AFTER_SLEEP);
@@ -7401,6 +7403,7 @@ void processEventsWhileBlocked(void) {
         long long events = server.events_processed_while_blocked - startval;
         if (!events) break;
     }
+    if (mm_poll) mmEventLoopPoll();
 
     whileBlockedCron();
 

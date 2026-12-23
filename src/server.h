@@ -2817,6 +2817,9 @@ struct valkeyServer {
     unsigned long long mm_link_slices;                           /* Times that a multi-master link stopped its input at the end of its time slice or batch budget. */
     unsigned long long mm_link_iteration_max_us;                 /* The longest time of the multi-master links in one event loop iteration. */
     unsigned long long mm_link_turn_max_us;                      /* The longest time of the multi-master links in one event loop turn (file events and beforeSleep()). */
+    monotime mm_el_turn;                                         /* el_start of the turn in which processEventsWhileBlocked() polled events (mmEventLoopPoll()). */
+    monotime mm_el_mark;                                         /* The last poll of events in that turn. */
+    monotime mm_el_stop_max;                                     /* The longest time between two polls of events in that turn. */
     int mm_ops_tracking;                                         /* Keys have logs of partial writes (mm_ops.c). */
     int mm_ops_pending;                                          /* Frames of partial writes wait for the end of an input batch (mmOpsFlushPending()). */
     char *mm_owned_keys;                                         /* multi-master-owned-keys: glob patterns of owned keys. */
@@ -3882,6 +3885,7 @@ void updatePausedActions(void);
 void unblockPostponedClients(void);
 void processEventsWhileBlocked(void);
 void whileBlockedCron(void);
+void mmEventLoopPoll(void);
 void blockingOperationStarts(void);
 void blockingOperationEnds(void);
 int handleClientsWithPendingWrites(void);

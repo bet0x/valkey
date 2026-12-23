@@ -1944,6 +1944,36 @@ void whileBlockedCron(void) {
     }
 }
 
+/* A multi-master node: a step that blocks the event loop polls the events in it (processEventsWhileBlocked(): a load,
+ * a full sync with merge, a busy script). The time since the last poll of this turn, or since the start of the turn, is
+ * a stop of the event loop (mmEventLoopTurnEnd()). */
+void mmEventLoopPoll(void) {
+    if (server.el_start == 0) return;
+    monotime now = getMonotonicUs();
+    if (server.mm_el_turn != server.el_start) {
+        server.mm_el_turn = server.el_start;
+        server.mm_el_mark = server.el_start;
+        server.mm_el_stop_max = 0;
+    }
+    if (now - server.mm_el_mark > server.mm_el_stop_max) server.mm_el_stop_max = now - server.mm_el_mark;
+    server.mm_el_mark = now;
+}
+
+/* The end of an event loop turn of duration el_duration (beforeSleep()). mm-eventloop gets the longest time in which
+ * the turn did not poll events: the whole turn, or for a turn that polled events in a blocked step (mmEventLoopPoll())
+ * the longest time between two polls. That turn also goes to mm-eventloop-blocked with its whole time. Before, a full
+ * sync with merge of 2.5 s was one sample of mm-eventloop, and the latency monitor, which keeps the highest sample of
+ * each second, did not show a real stop of 500 ms in the same second. */
+static void mmEventLoopTurnEnd(monotime now, monotime el_duration) {
+    monotime stop = el_duration;
+    if (server.mm_el_turn == server.el_start) {
+        stop = now - server.mm_el_mark;
+        if (server.mm_el_stop_max > stop) stop = server.mm_el_stop_max;
+        latencyAddSampleIfNeeded("mm-eventloop-blocked", (ustime_t)el_duration);
+    }
+    latencyAddSampleIfNeeded("mm-eventloop", (ustime_t)stop);
+}
+
 static void sendGetackToReplicas(void) {
     if (replicationMMSendGetack()) return;
     robj *argv[3];
@@ -2170,7 +2200,7 @@ void beforeSleep(struct aeEventLoop *eventLoop) {
         monotime el_duration = current_time - server.el_start;
         durationAddSample(EL_DURATION_TYPE_EL, el_duration);
         latencyTraceIfNeeded(server, eventloop, el_duration);
-        if (server.active_replica && server.multi_master) latencyAddSampleIfNeeded("mm-eventloop", (ustime_t)el_duration);
+        if (server.active_replica && server.multi_master) mmEventLoopTurnEnd(current_time, el_duration);
 
         /* Accumulate time only for active cycles */
         if (server.el_iteration_active) {

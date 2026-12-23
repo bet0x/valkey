@@ -2766,3 +2766,38 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
     }
 }
 }
+
+# A full sync with merge that takes 1.5 s (DEBUG MM-MERGE-LOAD-DELAY) processes events in its event loop turn. The
+# latency event mm-eventloop gets the longest time without a poll of events in that turn, not the whole turn, so a real
+# stop in the same second shows; the whole turn goes to mm-eventloop-blocked.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    set A [srv -1 client]
+    set A_host [srv -1 host]
+    set A_port [srv -1 port]
+    set B [srv 0 client]
+
+    test {MM merge: mm-eventloop has the stops of the event loop in a full sync with merge, not the whole merge} {
+        for {set i 0} {$i < 100} {incr i} {$A set mel:a$i $i}
+        for {set i 0} {$i < 100} {incr i} {$B set mel:b$i $i}
+        $B debug mm-merge-load-delay 1500
+        $B config set latency-monitor-threshold 1
+        $B latency reset
+        $B replicaof add $A_host $A_port
+        wait_for_condition 100 100 {
+            [status $B master_link_status] eq {up} && [getInfoProperty [$B info multimaster] mm_merge_in_progress] == 0
+        } else {
+            fail "B did not end the merge"
+        }
+        $B debug mm-merge-load-delay 0
+        set stop 0
+        foreach e [$B latency history mm-eventloop] {if {[lindex $e 1] > $stop} {set stop [lindex $e 1]}}
+        set turn 0
+        foreach e [$B latency history mm-eventloop-blocked] {if {[lindex $e 1] > $turn} {set turn [lindex $e 1]}}
+        $B config set latency-monitor-threshold 0
+        if {!$::valgrind} {assert_lessthan $stop 500}
+        assert_morethan_equal $turn 1500
+        wait_for_condition 100 100 {[$B get mel:a99] eq {99} && [$B get mel:b99] eq {99}} else {fail "B lost keys in the merge"}
+    }
+}
+}

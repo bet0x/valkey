@@ -647,7 +647,7 @@ Other fields (among others):
 
 With `latency-monitor-threshold` above 0, a multi-master node also records the time of its own steps in
 `LATENCY LATEST` and `LATENCY HISTORY`, so a slow client reply shows the step that stopped the event loop:
-`mm-eventloop` (one turn of the event loop), `mm-link-input` (the input of the peer and primary links in one turn),
+`mm-eventloop` (the longest stop of one turn of the event loop: the whole turn, or for a turn with a step that polls the events itself, such as a load, a full sync with merge or a busy script, the longest time between two polls), `mm-eventloop-blocked` (the whole time of such a turn), `mm-link-input` (the input of the peer and primary links in one turn),
 `mm-pending-slice` (the pending keys at the start of a turn), `mm-pending-client` (the pending frames that a client
 command applies first), `mm-gc-cron` (the GC step, with its parts `mm-gc-replica-ops`, `mm-gc-feed`, `mm-gc-fold`,
 `mm-gc-key-clocks`, `mm-gc-elems`, `mm-gc-lists`, `mm-gc-ops`), `mm-switch-cron`, `mm-epoch-cron`,
