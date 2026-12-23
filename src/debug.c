@@ -592,7 +592,8 @@ void debugCommand(client *c) {
             "    Multi-master: the next <count> merge sessions of this node fail when the transfer of the RDB starts. 0: off.",
             "MM-STREAM-DROP <count>",
             "    Multi-master: drop the next <count> frames of the replication stream of the primary without a process (a stream that",
-            "    does not bring them). The stream of the primary then raises no data cover until the next full sync. 0: off.",
+            "    does not bring them), as a lost frame: from the first dropped frame on, the stream of the primary raises no data",
+            "    cover until the next full sync. 0: off.",
             "MM-MERGE-COVER-OFF <0|1>",
             "    Multi-master: 1: send no data covers with PSYNC, so a full sync with merge from a peer has all keys.",
             "MM-MERGE-PER-KEY <0|1>",
@@ -873,7 +874,6 @@ void debugCommand(client *c) {
             return;
         }
         server.debug_mm_stream_drop = (int)count;
-        if (count > 0) replicationMMDataCoverStreamUntrusted();
         addReply(c, shared.ok);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "slotmigration") && c->argc == 4) {
         if (!strcasecmp(objectGetVal(c->argv[2]), "prevent-pause")) {

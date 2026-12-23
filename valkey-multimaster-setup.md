@@ -1244,6 +1244,7 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
     `INFO multimaster`: `data_cover` in each `mm_origin_<n>` line, `mm_data_cover_own`, `mm_data_cover_stream` (1: the stream of the primary raises it),
     `mm_data_cover_unanchored` (direct links without `mm-data-from`), `mm_data_cover_floor_unknown`, `mm_data_epoch`,
     `mm_data_epoch_primary`, `mm_data_cover_link_raises`, `mm_data_cover_merge_raises`, `mm_data_cover_stream_raises`,
+    `mm_data_cover_stream_losses` (frames of the stream of the primary that this node did not apply: see below),
     `mm_data_cover_relay_raises` (relay claims that raised a data cover), `mm_data_cover_relay_claims` (claims sent),
     `mm_data_cover_relay_ignored` (entries not taken: another process, no sync, a data cover below the base, or a start
     that can have lost own frames), `mm_data_cover_relay_runs_kept` (new links that kept the runs before the reply), `mm_data_cover_aof_records` (`MVCCSTATE DCOVER` records written),
@@ -1251,8 +1252,13 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
     `mm_data_floor` (the tag of this process), `mm_data_gen_synced` (the last gen that is on the disk), `mm_data_tag_clamps` (data covers lowered by a new process of an
     origin), `mm_data_tag_caps` (covers of a replica lowered by its tags for a filtered RDB or `MM-SWITCH`), and
     `data_gen` and `data_boot` (the tag of the origin) in each `mm_origin_<n>` line.
-    `DEBUG MM-STREAM-DROP <count>` drops the next frames of the stream of the primary, and `DEBUG MM-MERGE-COVER-OFF 1`
-    sends no data covers with `PSYNC` (tests only).
+    A frame of the stream of the primary that the node does not apply is lost for it: a frame that is not valid there
+    (for example a command that the node renamed or does not know: the primary link closes, and the partial sync goes
+    on after the frame). From that frame on, the stream claims raise no data cover (`mm_data_cover_stream` 0) until
+    the next full sync from the primary or primary switch, so the next filtered merge or full sync keeps the key of the
+    lost write (log "a frame of the stream of the primary is lost on this node").
+    `DEBUG MM-STREAM-DROP <count>` drops the next frames of the stream of the primary as such lost frames, and `DEBUG
+    MM-MERGE-COVER-OFF 1` sends no data covers with `PSYNC` (tests only).
     Filtered merge RDB: a node that can claim its cover also sends its data covers with each `PSYNC` (`... MM-COVER
     <origin>:<data cover>,...`; also in a restart repair, with the data covers of the loaded save; not after a start
     without data before its first full sync, in cluster mode, during a failover, with a diverged origin or with a

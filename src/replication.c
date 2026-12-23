@@ -253,6 +253,7 @@ static struct {
     char epoch[MM_DCOVER_EPOCH_LEN];
     char primary_epoch[MM_DCOVER_EPOCH_LEN];
     unsigned long long stream_raises;
+    unsigned long long stream_losses;
     unsigned long long merge_raises;
     unsigned long long link_raises;
     uint64_t run_floor;
@@ -8624,10 +8625,19 @@ static void mmDataTagStartup(void) {
     mm_dcover.tags_changed = 1;
 }
 
-/* DEBUG MM-STREAM-DROP: the stream of the primary does not bring all frames now, so its data covers do not apply until
- * the next full sync from the primary. */
-void replicationMMDataCoverStreamUntrusted(void) {
+/* A frame of the stream of the primary that this node did not apply and does not have: a frame that is not valid here
+ * (rreplayFrameRejected(): the primary link closes, and the partial sync goes on after the frame), or a frame that
+ * DEBUG MM-STREAM-DROP drops. From this frame on, the data of this node does not have the data of the primary at each
+ * point of its stream, so the data covers of the stream claims do not apply until the next full sync from the primary
+ * or primary switch (spec 007 D15 rule 6). Else a later claim counts the lost write, and a filtered merge leaves out
+ * its key. The claims before the frame stay true. */
+static void mmDataCoverStreamLost(const char *why) {
+    if (!server.active_replica || !server.multi_master || mmClusterProto()) return;
+    mm_dcover.stream_losses++;
+    if (mm_dcover.primary_epoch[0] == '\0') return;
     mmDataEpochPrimary(NULL);
+    serverLog(LL_WARNING, "MM data cover: a frame of the stream of the primary is lost on this node (%s). The data covers of the stream claims do not apply until the next full sync from the primary.",
+              why);
 }
 
 /* The count of forward links of origins that are connected to this node and whose data-from clock is not known or above
@@ -8653,12 +8663,12 @@ sds replicationMMDataCoverInfo(sds info) {
     return sdscatprintf(info,
                         "mm_data_cover_own:%llu\r\nmm_data_cover_stream:%d\r\nmm_data_cover_unanchored:%lu\r\nmm_data_cover_floor_unknown:%d\r\n"
                         "mm_data_epoch:%s\r\nmm_data_epoch_primary:%s\r\n"
-                        "mm_data_cover_link_raises:%llu\r\nmm_data_cover_merge_raises:%llu\r\nmm_data_cover_stream_raises:%llu\r\n"
+                        "mm_data_cover_link_raises:%llu\r\nmm_data_cover_merge_raises:%llu\r\nmm_data_cover_stream_raises:%llu\r\nmm_data_cover_stream_losses:%llu\r\n"
                         "mm_data_cover_relay_raises:%llu\r\nmm_data_cover_relay_claims:%llu\r\nmm_data_cover_relay_ignored:%llu\r\nmm_data_cover_relay_runs_kept:%llu\r\n"
                         "mm_data_cover_aof_records:%llu\r\nmm_data_cover_aof_loaded:%llu\r\nmm_data_cover_fresh_asks:%llu\r\n"
                         "mm_data_gen:%llu\r\nmm_data_gen_synced:%llu\r\nmm_data_floor:%llu\r\nmm_data_tag_clamps:%llu\r\nmm_data_tag_caps:%llu\r\n",
                         (unsigned long long)mmDataCoverOwn(), mm_dcover.primary_epoch[0] != '\0', mmDataCoverUnanchored(),
-                        mm_dcover.floor_unknown, mmDataEpoch(), mm_dcover.primary_epoch[0] ? mm_dcover.primary_epoch : "-", mm_dcover.link_raises, mm_dcover.merge_raises, mm_dcover.stream_raises,
+                        mm_dcover.floor_unknown, mmDataEpoch(), mm_dcover.primary_epoch[0] ? mm_dcover.primary_epoch : "-", mm_dcover.link_raises, mm_dcover.merge_raises, mm_dcover.stream_raises, mm_dcover.stream_losses,
                         mm_dcover.relay_raises, mm_dcover.relay_claims, mm_dcover.relay_ignored, mm_dcover.relay_runs_kept, mm_dcover.aof_records, mm_dcover.aof_loaded,
                         mm_dcover.fresh_asks, (unsigned long long)mm_dcover.own_gen,
                         atomic_load_explicit(&mm_node_gen_synced, memory_order_relaxed), (unsigned long long)mm_dcover.own_floor,
@@ -32118,6 +32128,13 @@ sds replicationMMSkipInfo(sds info) {
  * - cluster mode: a frame on a peer link with a key of a slot that this node does not own gets -MMMOVED <replay-id> <slot>
  *   in place of the ACK, and nothing of it applies. A frame after REPLCONF mm-moved (moved from another node) is not a copy
  *   because of its replay id or the dedupe window: it can be older than the frames on the link before it */
+/* The RREPLAY frame of c is not valid here: close the link. On the primary link the partial sync goes on after the
+ * frame, so this node lacks its write (mmDataCoverStreamLost()). */
+static void rreplayFrameRejected(client *c) {
+    if (c->flag.primary) mmDataCoverStreamLost("a frame that is not valid here");
+    freeClientAsync(c);
+}
+
 void rreplayCommand(client *c) {
     int from_primary_link = c->flag.primary;
     int from_replica_link = c->flag.replica;
@@ -32134,7 +32151,7 @@ void rreplayCommand(client *c) {
 
     if (c->argc < 5) {
         serverLog(LL_WARNING, "Invalid RREPLAY from primary: missing payload command");
-        freeClientAsync(c);
+        rreplayFrameRejected(c);
         return;
     }
     if (server.mm_apply_delay) debugDelay(server.mm_apply_delay);
@@ -32142,21 +32159,21 @@ void rreplayCommand(client *c) {
     sds origin_uuid = objectGetVal(c->argv[1]);
     if (!isValidReplicationUUID(origin_uuid)) {
         serverLog(LL_WARNING, "Invalid RREPLAY from primary: bad origin uuid");
-        freeClientAsync(c);
+        rreplayFrameRejected(c);
         return;
     }
 
     long long dbid = -1;
     if (getLongLongFromObject(c->argv[2], &dbid) != C_OK || dbid < -1 || dbid >= server.dbnum) {
         serverLog(LL_WARNING, "Invalid RREPLAY from primary: bad dbid");
-        freeClientAsync(c);
+        rreplayFrameRejected(c);
         return;
     }
 
     long long replay_id_ll = 0;
     if (getLongLongFromObject(c->argv[3], &replay_id_ll) != C_OK || replay_id_ll <= 0) {
         serverLog(LL_WARNING, "Invalid RREPLAY from primary: bad replay id");
-        freeClientAsync(c);
+        rreplayFrameRejected(c);
         return;
     }
     unsigned long long replay_id = replay_id_ll;
@@ -32211,6 +32228,7 @@ void rreplayCommand(client *c) {
     if (from_primary_link && server.debug_mm_stream_drop > 0 && server.active_replica && server.multi_master) {
         server.debug_mm_stream_drop--;
         c->flag.skip_stream_proxy = 1;
+        mmDataCoverStreamLost("DEBUG MM-STREAM-DROP");
         if (server.debug_mm_stream_drop == 0)
             serverLog(LL_WARNING, "DEBUG MM-STREAM-DROP: the last frame to drop of the stream of the primary is dropped (frame %llu of origin %s).",
                       replay_id, origin_uuid);
@@ -32265,7 +32283,7 @@ void rreplayCommand(client *c) {
     if (payload_start == 5 && sdsEncodedObject(payload_argv[0]) && !strcasecmp(objectGetVal(payload_argv[0]), "MULTI")) {
         int result = rreplayApplyBatch(c, origin_uuid, replay_id);
         if (result == RREPLAY_APPLY_ERR) {
-            freeClientAsync(c);
+            rreplayFrameRejected(c);
             return;
         }
         if (server.active_replica && server.multi_master) {
@@ -32288,7 +32306,7 @@ void rreplayCommand(client *c) {
     if (!payload_cmd) {
         serverLog(LL_WARNING, "Invalid RREPLAY from primary: unknown command '%s'",
                   (char *)objectGetVal(payload_argv[0]));
-        freeClientAsync(c);
+        rreplayFrameRejected(c);
         return;
     }
 
@@ -32296,13 +32314,13 @@ void rreplayCommand(client *c) {
     if (!commandCheckArity(payload_cmd, payload_argc, &err)) {
         serverLog(LL_WARNING, "Invalid RREPLAY from primary: %s", err ? err : "bad arity");
         sdsfree(err);
-        freeClientAsync(c);
+        rreplayFrameRejected(c);
         return;
     }
     sdsfree(err);
 
     if (!rreplayPayloadIsValid(payload_cmd, payload_argv, payload_argc)) {
-        freeClientAsync(c);
+        rreplayFrameRejected(c);
         return;
     }
 
@@ -32313,7 +32331,7 @@ void rreplayCommand(client *c) {
                      : rreplayApplyPayload(c, payload_cmd, payload_argv, payload_argc, dbid, mvcc_ts, replay_tie_break);
     if (server.mm_content_tracking) mmEpochWriteTouched(payload_cmd, payload_argv, payload_argc, dbid, mvcc_ts);
     if (result == RREPLAY_APPLY_ERR) {
-        freeClientAsync(c);
+        rreplayFrameRejected(c);
         return;
     }
     if (server.active_replica && server.multi_master) {

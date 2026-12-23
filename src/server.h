@@ -4403,7 +4403,6 @@ sds replicationMMForgottenAux(void);
 sds replicationMMDataCoverAux(void);
 sds replicationMMDataMergedAux(void);
 sds replicationMMLinkDataAux(int complete_runtimes);
-void replicationMMDataCoverStreamUntrusted(void);
 void replicationMMDataEpochNew(void);
 unsigned long replicationMMForgottenCount(void);
 void replicationMMShutdownToken(char *token);

@@ -2204,6 +2204,75 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 }
 }
 
+# A frame of the stream of the primary that the replica rejects (here a command that the replica renamed; also a
+# command or a module that it does not know) closes the primary link, and the partial sync goes on after the frame:
+# the replica lacks its write. The data covers of the later stream claims must not count that write, so the next
+# filtered full sync from the primary has its key.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync yes repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync yes repl-diskless-sync-delay 0 rename-command {SETNX mmrenamedsetnx}}} {
+    set P [srv -1 client]
+    set N [srv 0 client]
+
+    test {MM data cover: a frame of the stream of the primary that the replica rejects stops the data covers of the stream claims, and a filtered full sync brings its key} {
+        $N replicaof add [srv -1 host] [srv -1 port]
+        wait_for_condition 100 100 {[status $N master_link_status] eq {up}} else {fail "N has no link to P"}
+        wait_for_condition 100 100 {[status $N mm_merge_in_progress] == 0} else {fail "the merge of N does not end"}
+        set idP [status $P mm_origin_id]
+        $P set mm:reject:before v
+        wait_for_condition 100 100 {
+            [$N get mm:reject:before] eq {v} && [status $N mm_data_cover_stream] == 1 &&
+            [dict exists [mm_progress $N $idP] data_cover] && [dict get [mm_progress $N $idP] data_cover] >= [status $P mm_data_cover_own]
+        } else {
+            fail "the stream claims of P did not raise the data cover of P on N: [$N info multimaster]"
+        }
+        set loglines [count_log_lines 0]
+        set partial [status $P sync_partial_ok]
+        set full [status $P sync_full]
+        assert_equal 1 [$P setnx mm:reject:k v]
+        set clock [status $P mm_data_cover_own]
+        wait_for_log_messages 0 {"*Invalid RREPLAY from primary*"} $loglines 100 50
+        $P set mm:reject:after v
+        wait_for_condition 100 100 {
+            [status $N master_link_status] eq {up} && [$N get mm:reject:after] eq {v}
+        } else {
+            fail "the primary link of N did not continue after the frame that N rejected"
+        }
+        assert_equal {} [$N get mm:reject:k]
+        assert_equal $full [status $P sync_full]
+        assert_morethan [status $P sync_partial_ok] $partial
+        wait_for_condition 50 100 {
+            [status $N mm_data_cover_stream] == 0 || [dict get [mm_progress $N $idP] data_cover] >= $clock
+        } else {
+            fail "no stream claim of P came after the write of mm:reject:after"
+        }
+        assert_equal 0 [status $N mm_data_cover_stream]
+        assert_morethan [status $N mm_data_cover_stream_losses] 0
+        assert_range [dict get [mm_progress $N $idP] data_cover] 1 [expr {$clock - 1}]
+
+        # The backlog of P loses the frames from the data cover of P on N on, so the PSYNC of N with its progress
+        # (MM-SWITCH) after a new replication ID of P cannot continue the stream: a full sync with merge, filtered by
+        # the data covers of N.
+        $P config set repl-backlog-size 16384
+        for {set i 0} {$i < 8} {incr i} {
+            $P set mm:reject:fill$i [string repeat x 10000]
+        }
+        wait_for_condition 100 100 {[$N exists mm:reject:fill7] == 1} else {fail "N did not get the writes after the frame"}
+        set loglines [count_log_lines 0]
+        $P debug change-repl-id
+        $N client kill type master
+        wait_for_condition 100 100 {
+            [status $N master_link_status] eq {up} && [status $N mm_merge_in_progress] == 0 && [$N get mm:reject:k] eq {v}
+        } else {
+            fail "N does not have the write that it rejected after the sync from P (data cover of P on N [dict get [mm_progress $N $idP] data_cover], clock of the write up to $clock)"
+        }
+        assert_morethan [status $P sync_full] $full
+        wait_for_log_messages 0 {"*the peer RDB is filtered by the cover of this node*"} $loglines 10 100
+        assert_equal 1 [status $N mm_data_cover_stream]
+        wait_for_digest_match [list $P $N]
+    }
+}
+}
+
 # A new mesh as in the demo and the container images: three nodes start empty with configured origin IDs and AOF, and
 # the mesh comes later with REPLICAOF ADD. The nodes must get ready and take writes without operator action, also when
 # one node joins long after the others and when a node has an upstream that it can not reach.
