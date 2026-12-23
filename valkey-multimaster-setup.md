@@ -749,6 +749,12 @@ The node retires its old ID by itself when it knows it (the file `mm-node.local`
 - A start without `multi-master yes` in the config, and then `CONFIG SET multi-master yes`: the node reads the old ID
   from `mm-node.local` at that time and retires it as at a start (before T-447 the file got the new ID and the old ID
   stayed a member of the link state of the mesh, `mm_lsdb_stable:0`, for ever).
+- `CONFIG SET dir` to the dir of a node that is gone: the `mm-node.local` of that dir has the origin ID of the other
+  node, and the file gets the origin ID of this node. The node retires the ID of the file (log "The new dir has the
+  origin ID ... of another node"), with the clock of the frames of that ID that it has (its cover): each peer removes
+  the ID when its cover of it reaches that clock. The data and the cover of this node do not change. Before T-450 the
+  ID was not retired and stayed a member of the link state for ever. A process can retire more than one old ID (a
+  start, `CONFIG SET multi-master yes` and each `CONFIG SET dir`).
 
 A node that starts without its dir (no `mm-node.local`) can not know its old ID. Then remove it with
 `MULTIMASTER FORGET <old-origin-id>` on one node: the retired record goes to all nodes with the link state, and each

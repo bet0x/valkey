@@ -184,8 +184,39 @@ static int mm_node_fd = -1;
 static char mm_node_origin[CONFIG_RUN_ID_SIZE + 1];
 static uint64_t mm_node_gen; /* The gen line of mm-node.local (replicationMMNodeSave()), 0: none. */
 static _Atomic unsigned long long mm_node_gen_synced; /* The last gen that is on the disk (INFO mm_data_gen_synced). */
-static char mm_retired_origin[CONFIG_RUN_ID_SIZE + 1];
-static uint64_t mm_retired_clock = 0;
+/* An origin ID that this process retires (mmOriginRetire()): it never sends a frame again. */
+typedef struct mmRetiredOrigin {
+    char id[CONFIG_RUN_ID_SIZE + 1];
+    uint64_t clock;   /* The highest clock of its frames that this node knows, 0: not known. */
+    uint64_t version; /* The version of the retired record of the link state (mmLinkStateRetire()), 0: not sent. */
+} mmRetiredOrigin;
+
+static list *mm_retired = NULL;
+
+/* Return 1 if this process retires the origin ID id. */
+static int mmOriginRetired(const char *id) {
+    if (mm_retired == NULL) return 0;
+    listIter li;
+    listNode *ln;
+    listRewind(mm_retired, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        if (!strcasecmp(((mmRetiredOrigin *)listNodeValue(ln))->id, id)) return 1;
+    }
+    return 0;
+}
+
+/* Retire the origin ID id in the link state of the mesh (mmLinkStateRetire()), with the highest clock of its frames
+ * that this node knows (0: not known, the peers retire it at once). */
+static void mmOriginRetire(const char *id, uint64_t clock) {
+    if (mm_retired == NULL) {
+        mm_retired = listCreate();
+        listSetFreeMethod(mm_retired, zfree);
+    }
+    mmRetiredOrigin *e = zcalloc(sizeof(*e));
+    snprintf(e->id, sizeof(e->id), "%s", id);
+    e->clock = clock;
+    listAddNodeTail(mm_retired, e);
+}
 static char mm_rdb_origin[CONFIG_RUN_ID_SIZE + 1];
 static int mm_cover_unsynced = 0;
 static int mm_frame_clock_needed = 0;   /* The load has multi-master data of a node (replicationMMFrameClockFloor()). */
@@ -3875,9 +3906,13 @@ void replicationMMNodeUnlock(void) {
     mm_node_gen = 0;
 }
 
+static void mmOriginRetireMoved(void);
+static void mmLinkStateRetire(void);
+
 /* The dir changed (CONFIG SET dir): lock mm-node.local of the new dir, and keep its origin ID up to date. The same
- * file (the same dir, also by another path) keeps its lock: a second lock of it would fail. Return C_ERR, with the lock
- * of the old dir kept, if another node uses the new dir: CONFIG SET then sets the old dir again. */
+ * file (the same dir, also by another path) keeps its lock: a second lock of it would fail. Another origin ID in the
+ * file of the new dir is retired before the file gets the origin ID of this node (mmOriginRetireMoved()). Return C_ERR,
+ * with the lock of the old dir kept, if another node uses the new dir: CONFIG SET then sets the old dir again. */
 int replicationMMNodeMove(void) {
     if (mm_node_fd == -1) return C_OK;
     struct stat cur, next;
@@ -3895,6 +3930,7 @@ int replicationMMNodeMove(void) {
         return C_ERR;
     }
     close(old_fd);
+    mmOriginRetireMoved();
     replicationMMNodeSave();
     return C_OK;
 }
@@ -4090,17 +4126,17 @@ void replicationApplyRdbOrigin(const rdbSaveInfo *rsi) {
  * (mmOriginProgressCron()). Without the data the clock is not known: the peers retire the old ID at once, and this node
  * claims no cover before its first full sync. */
 static void mmOriginRetireOld(void) {
-    if (mm_node_origin[0] == '\0' || !strcasecmp(mm_node_origin, server.mm_origin_id)) return;
-    memcpy(mm_retired_origin, mm_node_origin, sizeof(mm_retired_origin));
+    if (mm_node_origin[0] == '\0' || !strcasecmp(mm_node_origin, server.mm_origin_id) || mmOriginRetired(mm_node_origin)) return;
     if (mm_rdb_origin[0] != '\0' && !strcasecmp(mm_rdb_origin, mm_node_origin)) {
-        mm_retired_clock = server.mm_frame_clock;
+        mmOriginRetire(mm_node_origin, server.mm_frame_clock);
         serverLog(LL_NOTICE, "New origin ID with the data of the old origin ID %s (%s): the peers retire it when they have its frames up to clock %llu.",
-                  mm_retired_origin, MM_NODE_FILENAME, (unsigned long long)mm_retired_clock);
+                  mm_node_origin, MM_NODE_FILENAME, (unsigned long long)server.mm_frame_clock);
         return;
     }
+    mmOriginRetire(mm_node_origin, 0);
     mm_cover_unsynced = 1;
     serverLog(LL_NOTICE, "The data of this node does not have its origin ID %s (%s): the peers retire it. The node claims no cover before its first full sync.",
-              mm_retired_origin, MM_NODE_FILENAME);
+              mm_node_origin, MM_NODE_FILENAME);
 }
 
 /* CONFIG SET multi-master yes locked mm-node.local (replicationMMNodeLock()), before replicationMMNodeSave() writes the
@@ -4109,8 +4145,8 @@ static void mmOriginRetireOld(void) {
  * (mmOriginRetireOld()). Without this, the file got the new ID and the old ID was not retired: its last link state
  * record, with edges to live nodes, kept it a member for ever, so the link state of the mesh was never stable. */
 void replicationMMNodeRetireOld(void) {
-    if (mm_retired_origin[0] != '\0' && strcasecmp(mm_retired_origin, mm_node_origin)) return;
     mmOriginRetireOld();
+    mmLinkStateRetire();
 }
 
 static void mmDataFromStartup(void);
@@ -4127,8 +4163,7 @@ void replicationInitOrigin(void) {
     if (now > server.rreplay_seq) server.rreplay_seq = now;
     server.rreplay_boot_seq = server.rreplay_seq + 1;
     mmCoverEnsureToken();
-    mm_retired_origin[0] = '\0';
-    mm_retired_clock = 0;
+    if (mm_retired) listEmpty(mm_retired);
     replicationMMFrameClockFloor();
     mmDataFromStartup();
     mmDataTagStartup();
@@ -4550,6 +4585,26 @@ static mmOriginProgress *mmOriginProgressLookup(sds origin, int create) {
         serverLog(LL_WARNING, "Origin %s has the same stream tag (%u) as this node: automatic stream IDs of the two nodes can be the same. Set another multi-master-origin-id on one of the nodes.", origin, streamMMTag());
     }
     return p;
+}
+
+/* The dir that this node takes (CONFIG SET dir, replicationMMNodeMove()) has the mm-node.local of another origin ID: a
+ * node that used the dir before. The file gets the origin ID of this node, so that ID never sends a frame again: it is
+ * retired as an old ID of this node (mmOriginRetireOld()), with the clock of its frames that this node has (its cover).
+ * Without this, its last link state record kept it a member for ever. The data of this node does not change, so its
+ * cover stays. */
+static void mmOriginRetireMoved(void) {
+    if (mm_node_origin[0] == '\0' || !strcasecmp(mm_node_origin, server.mm_origin_id) || mmOriginRetired(mm_node_origin)) return;
+    uint64_t clock = 0;
+    if (server.mm_origin_progress) {
+        sds id = sdsnew(mm_node_origin);
+        mmOriginProgress *p = mmOriginProgressLookup(id, 0);
+        if (p) clock = p->cover;
+        sdsfree(id);
+    }
+    mmOriginRetire(mm_node_origin, clock);
+    serverLog(LL_NOTICE, "The new dir has the origin ID %s of another node (%s): the peers retire it when they have its frames up to clock %llu.",
+              mm_node_origin, MM_NODE_FILENAME, (unsigned long long)clock);
+    mmLinkStateRetire();
 }
 
 /* mmOriginProgressLookup() without create, for an origin ID that is not an sds string. */
@@ -5962,7 +6017,6 @@ static int mm_lsdb_stable = 0;
 static int mm_lsdb_members = 0;
 static int mm_lsdb_retired = 0;
 static sds mm_lsdb_member_ids = NULL;
-static uint64_t mm_retired_version = 0;
 
 #define MM_LINK_RETIRED UINT64_MAX
 
@@ -6142,33 +6196,40 @@ static int mmLinkRecordStore(sds origin, mmLinkRecord *r) {
     return 1;
 }
 
-/* Retire the origin ID that this node had before a start without its data (replicationInitOrigin()): its record goes
- * out with a higher version, no edges and the cover MM_LINK_RETIRED. It is then not a member, so the GC by cover does
- * not wait for it, and each node removes its progress (mmOriginProgressCron()). Without this, its old record kept it a
- * member for ever, and the GC by cover stopped. If the old ID sends a newer record later, it is not retired: an origin
- * that runs again (a copy of the dir) is not stopped. mmLinkStateMerge() calls it: the old record comes only from a
- * peer. */
+/* Retire the origin IDs that this process retires (mmOriginRetire()): the ID that this node had before a start without
+ * its data (replicationInitOrigin(), CONFIG SET multi-master yes), and the ID of mm-node.local of a dir that this node
+ * takes (CONFIG SET dir). Its record goes out with a higher version, no edges and the cover MM_LINK_RETIRED. It is then
+ * not a member, so the GC by cover does not wait for it, and each node removes its progress (mmOriginProgressCron()).
+ * Without this, its old record kept it a member for ever, and the GC by cover stopped. If the old ID sends a newer
+ * record later, it is not retired: an origin that runs again (a copy of the dir) is not stopped. mmLinkStateMerge()
+ * calls it when the old record comes from a peer, and the retirement calls it when this node has the record. */
 static void mmLinkStateRetire(void) {
-    if (mm_retired_origin[0] == '\0' || mm_lsdb == NULL) return;
-    mmLinkRecord *cur = mmLinkRecordGet(mm_retired_origin);
-    if (cur == NULL || mmLinkRecordIsRetired(cur)) return;
-    if (mm_retired_version && cur->version > mm_retired_version) {
-        serverLog(LL_WARNING, "MM link state: origin %s sent a new record after it was retired: it runs, so it stays.", mm_retired_origin);
-        mm_retired_origin[0] = '\0';
-        return;
+    if (mm_retired == NULL || mm_lsdb == NULL) return;
+    listIter li;
+    listNode *ln;
+    listRewind(mm_retired, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        mmRetiredOrigin *e = listNodeValue(ln);
+        mmLinkRecord *cur = mmLinkRecordGet(e->id);
+        if (cur == NULL || mmLinkRecordIsRetired(cur)) continue;
+        if (e->version && cur->version > e->version) {
+            serverLog(LL_WARNING, "MM link state: origin %s sent a new record after it was retired: it runs, so it stays.", e->id);
+            listDelNode(mm_retired, ln);
+            continue;
+        }
+        mmLinkRecord *r = zcalloc(sizeof(*r));
+        r->edges = zcalloc(sizeof(mmLinkEdge));
+        r->version = cur->version + 1;
+        r->seen = e->clock;
+        r->cover = MM_LINK_RETIRED;
+        r->updated = server.unixtime;
+        e->version = r->version;
+        sds origin = sdsnew(e->id);
+        mmLinkRecordStore(origin, r);
+        sdsfree(origin);
+        mmLinkStateEvaluate();
+        serverLog(LL_NOTICE, "MM link state: the old origin ID %s of this node is retired.", e->id);
     }
-    mmLinkRecord *r = zcalloc(sizeof(*r));
-    r->edges = zcalloc(sizeof(mmLinkEdge));
-    r->version = cur->version + 1;
-    r->seen = mm_retired_clock;
-    r->cover = MM_LINK_RETIRED;
-    r->updated = server.unixtime;
-    mm_retired_version = r->version;
-    sds origin = sdsnew(mm_retired_origin);
-    mmLinkRecordStore(origin, r);
-    sdsfree(origin);
-    mmLinkStateEvaluate();
-    serverLog(LL_NOTICE, "MM link state: the old origin ID %s of this node is retired.", mm_retired_origin);
 }
 
 /* Build the own record from the upstream links, and set seen to the current digest and cover to the own cover minimum

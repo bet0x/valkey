@@ -381,6 +381,48 @@ start_server {overrides {save {} repl-diskless-sync-delay 0}} {
 }
 }
 
+# A node takes the dir of a node that is gone (CONFIG SET dir): the mm-node.local of that dir has the origin ID of the
+# other node. Before, the file got the origin ID of this node and the old ID was not retired: its last record has
+# edges to A and B, so it stayed a member for ever, never saw the digest, and the link state stayed "changing".
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    set nodeA [srv -2 client]
+    set nodeB [srv -1 client]
+    set nodeC [srv 0 client]
+    set nodes [list $nodeA $nodeB $nodeC]
+    set addrs [list [srv -2 host] [srv -2 port] [srv -1 host] [srv -1 port] [srv 0 host] [srv 0 port]]
+    foreach {i j} {0 1 0 2 1 0 1 2 2 0 2 1} {
+        [lindex $nodes $i] replicaof add [lindex $addrs [expr {2 * $j}]] [lindex $addrs [expr {2 * $j + 1}]]
+    }
+
+    test {MM link state: a node that takes the dir of a node that is gone (CONFIG SET dir) retires the origin ID of that dir} {
+        wait_for_condition 100 100 {[mm_lsdb_stable_on $nodes 3]} else {fail "the mesh is not stable"}
+        set old [status $nodeC mm_origin_id]
+        set dir [lindex [$nodeC config get dir] 1]
+        foreach n [list $nodeA $nodeB] { $n replicaof remove [lindex $addrs 4] [lindex $addrs 5] }
+        catch {exec kill -9 [srv 0 pid]}
+        wait_for_condition 50 100 {![is_alive [srv 0 pid]]} else {fail "C did not stop"}
+        set loglines [count_log_lines -1]
+        $nodeB config set dir $dir
+        wait_for_condition 100 100 {
+            [mm_lsdb_stable_on [list $nodeA $nodeB] 2] && ![mm_origin_listed $nodeA $old] && ![mm_origin_listed $nodeB $old]
+        } else {
+            fail "the link state did not become stable: [lmap n [list $nodeA $nodeB] {list [status $n mm_lsdb_stable] [status $n mm_lsdb_members] [status $n mm_lsdb_records] [status $n mm_lsdb_retired] [mm_origin_listed $n $old]}]"
+        }
+        foreach n [list $nodeA $nodeB] {
+            assert_equal 1 [status $n mm_lsdb_retired]
+        }
+        verify_log_message -1 "*new dir has the origin ID $old of another node*" $loglines
+        verify_log_message -1 "*old origin ID $old of this node is retired*" $loglines
+        set fp [open [file join $dir mm-node.local] r]
+        assert_equal [status $nodeB mm_origin_id] [string range [read $fp] 0 39]
+        close $fp
+    }
+}
+}
+}
+
 start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
 start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
 start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
