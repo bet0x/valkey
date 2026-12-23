@@ -1957,6 +1957,7 @@ typedef struct valkeyUpstreamRuntime {
     sds peer_origin_id;                          /* Origin ID of this upstream, from its reply to REPLCONF mm-clock. */
     sds mm_flow_peer;                            /* Origin ID of the peer for flow control: the last one that the upstream told, kept over a new link until it tells it again. */
     int mm_origin_flow_ask;                      /* 1 from the link up to the reply to the REPLCONF mm-origin of the handshake that only flow control uses. */
+    int mm_origin_told;                          /* 1 when the upstream told its origin ID (+MMORIGIN) on the current forward link: mm_flow_peer is that ID. */
     sds mm_prev_origin_id;                       /* Cluster mode: the origin ID of the last connection, until the peer node sends its origin ID again. */
     int mm_clock_unsupported;                    /* 1 if this upstream replied with an error to REPLCONF mm-clock. Reset on each new link. */
     int mm_digest_unsupported;                   /* 1 if this upstream replied with an error to REPLCONF mm-digest. Reset on each new link. */
@@ -3109,6 +3110,7 @@ struct valkeyServer {
     /* Multi-master debug config: act as an older version for the repair request: send REPLICAOF, and refuse REPLCONF
      * mm-repair-request as an unknown option. */
     int debug_mm_repair_request_off;
+    int debug_mm_heartbeat_off;
     int debug_mm_merge_cover_off; /* Multi-master debug config: send no MM-COVER with PSYNC (an RDB with all keys). */
     int debug_mm_merge_per_key;   /* Multi-master debug config: a merge into a node with few keys merges each key (no bulk load). */
     int debug_mm_merge_load_delay; /* Multi-master debug config: ms that the load of a merge waits at its start, with events. */

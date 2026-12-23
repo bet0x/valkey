@@ -581,6 +581,9 @@ void debugCommand(client *c) {
             "MM-REPAIR-REQUEST-OFF <0|1>",
             "    Multi-master: act as an older version for the repair request of a standalone peer: send REPLICAOF, and refuse",
             "    REPLCONF mm-repair-request as an unknown option.",
+            "MM-HEARTBEAT-OFF <0|1>",
+            "    Multi-master: 1: the forward links of this node send no heartbeat (REPLCONF mm-clock and the requests that go",
+            "    with it), as a new link before its first heartbeat. 0: off.",
             "MM-MERGED-LOSE <count>",
             "    Multi-master cluster mode: the next <count> merge confirmations of this node (REPLCONF mm-merged) are lost, and",
             "    the link closes, as on a half-open link to a process that stopped. 0: off.",
@@ -824,6 +827,9 @@ void debugCommand(client *c) {
         addReply(c, shared.ok);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "mm-repair-request-off") && c->argc == 3) {
         server.debug_mm_repair_request_off = atoi(objectGetVal(c->argv[2])) != 0;
+        addReply(c, shared.ok);
+    } else if (!strcasecmp(objectGetVal(c->argv[1]), "mm-heartbeat-off") && c->argc == 3) {
+        server.debug_mm_heartbeat_off = atoi(objectGetVal(c->argv[2])) != 0;
         addReply(c, shared.ok);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "mm-merged-lose") && c->argc == 3) {
         long long count;

@@ -1846,6 +1846,7 @@ static valkeyUpstreamRuntime *ensureUpstreamRuntimeEntry(const char *host, int p
     runtime->replay_applied_node = NULL;
     runtime->peer_origin_id = NULL;
     runtime->mm_flow_peer = NULL;
+    runtime->mm_origin_told = 0;
     runtime->mm_prev_origin_id = NULL;
     runtime->mm_cover_runs = NULL;
     runtime->mm_clock_unsupported = 0;
@@ -2564,12 +2565,14 @@ static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
                     runtime->mm_origin_flow_ask = 0;
                     if (isValidReplicationUUID(id) && flow_only) {
                         mmFlowLinkPeer(runtime, id);
+                        runtime->mm_origin_told = 1;
                         sdsfree(id);
                     } else if (isValidReplicationUUID(id)) {
                         if (runtime->mm_cluster) mmClusterPeerOrigin(runtime, id);
                         sdsfree(runtime->peer_origin_id);
                         runtime->peer_origin_id = id;
                         mmFlowLinkPeer(runtime, id);
+                        runtime->mm_origin_told = 1;
                         mmMeshUpstreamOrigin(runtime);
                     } else {
                         sdsfree(id);
@@ -2907,6 +2910,7 @@ static void connectConfiguredUpstreamForwardLink(connection *conn) {
         sdsfree(runtime->peer_origin_id);
     }
     runtime->peer_origin_id = NULL;
+    runtime->mm_origin_told = 0;
 
     connSetReadHandler(conn, discardUpstreamForwardReplies);
     int flow_ask = !runtime->mm_writer && server.active_replica && server.multi_master;
@@ -8697,6 +8701,7 @@ static void upstreamRuntimeSendClockHeartbeats(void) {
         valkeyUpstreamRuntime *runtime = listNodeValue(ln);
         if (runtime == NULL || runtime->mm_clock_unsupported || !upstreamRuntimeLinkIsUp(runtime)) continue;
         if (runtime->replay_fullsync_required || runtime->replay_dropped_inflight > 0 || runtime->mm_unlink_sent) continue;
+        if (server.debug_mm_heartbeat_off) continue;
         if (upstreamRuntimeHasUnsentFrames(runtime)) continue;
         if (value_len < 0) {
             uint64_t hb_clock = mmClusterProto() ? mmClusterHeartbeatClock() : mvccNextLocalClock();

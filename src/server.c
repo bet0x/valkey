@@ -6909,7 +6909,8 @@ list *mmPeerLinkList(void) {
 /* Fill the view of one peer link (a node of the list from mmPeerLinkList()). INFO (master_<n>) and MULTIMASTER PEERS
  * use this one function, so the two replies give the same values. The link of the primary of the replication stream
  * (master_host:master_port) takes its state, offset (bytes) and times from the primary link; each other link gives
- * the replay ID of its peer (clock) as offset. */
+ * the replay ID of its peer (clock) as offset. The origin is the origin ID that the upstream told on its forward link:
+ * the reply to the REPLCONF mm-origin of the handshake (one round trip after the link is up) or to a heartbeat. */
 void mmPeerLinkViewFill(list *l, listNode *ln, mmPeerLinkView *v) {
     const char *host = "?";
     int port = 0;
@@ -6972,7 +6973,10 @@ void mmPeerLinkViewFill(list *l, listNode *ln, mmPeerLinkView *v) {
             replay_fullsync_required = runtime->replay_fullsync_required;
             replicates_from_us = runtime->replicates_from_us;
             links_to_us = runtime->links_to_us;
-            if (runtime->peer_origin_id) peer_origin = runtime->peer_origin_id;
+            if (runtime->peer_origin_id)
+                peer_origin = runtime->peer_origin_id;
+            else if (runtime->mm_origin_told && runtime->mm_flow_peer)
+                peer_origin = runtime->mm_flow_peer;
             mm_clock_unsupported = runtime->mm_clock_unsupported;
             mm_digest_unsupported = runtime->mm_digest_unsupported;
             mm_epoch_unsupported = runtime->mm_epoch_unsupported;

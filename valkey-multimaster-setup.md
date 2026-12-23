@@ -442,6 +442,9 @@ Other fields (among others):
     `offset` is a replay ID of this node (a clock in microseconds: the last frame that the upstream sent an ACK for, or
     the last frame sent). `-1`: not known. Compare or graph only offsets with the same unit.
   - `state`: `up`, `down` (the link connects or syncs) or `disconnected`.
+  - `origin`: the origin ID of the upstream, as it told it on the forward link of this node: one round trip after the
+    link is up (the reply to `REPLCONF mm-origin` in the handshake), or at the reply to the first heartbeat when the
+    upstream is an older version. `-` until then.
   - `last_io_seconds_ago`: seconds since the last input of the link, also while the link is not up (then it counts
     from the last input before the stop); `-1` if the link had no input.
   - `down_seconds`: `0` while the link is up, else the seconds since the link stopped; `-1` if the link was never up

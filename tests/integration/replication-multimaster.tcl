@@ -300,3 +300,25 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 }
 }
 }
+
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    set A [srv -1 client]
+    set B [srv 0 client]
+    set A_host [srv -1 host]
+    set A_port [srv -1 port]
+
+    test {INFO multimaster: the origin of an upstream is in its master line from the link handshake, before the first heartbeat} {
+        $B debug mm-heartbeat-off 1
+        $B replicaof add $A_host $A_port
+        set origin [status $A mm_origin_id]
+        wait_for_condition 100 50 {
+            [regexp -line {^master_0:.*} [$B info multimaster] line] && [string match "*,origin=$origin,*" $line]
+        } else {
+            fail "the master line has no origin of the upstream: [$B info multimaster]"
+        }
+        assert_match "*,mm_clock_sent=0,*" $line
+        $B debug mm-heartbeat-off 0
+    }
+}
+}
