@@ -4100,6 +4100,16 @@ static void mmOriginRetireOld(void) {
               mm_retired_origin, MM_NODE_FILENAME);
 }
 
+/* CONFIG SET multi-master yes locked mm-node.local (replicationMMNodeLock()), before replicationMMNodeSave() writes the
+ * origin ID of this process to it. A process that started without multi-master and without the data of this node has a
+ * new origin ID: the old ID of the file never sends a frame again, and it is retired as at a start with multi-master
+ * (mmOriginRetireOld()). Without this, the file got the new ID and the old ID was not retired: its last link state
+ * record, with edges to live nodes, kept it a member for ever, so the link state of the mesh was never stable. */
+void replicationMMNodeRetireOld(void) {
+    if (mm_retired_origin[0] != '\0' && strcasecmp(mm_retired_origin, mm_node_origin)) return;
+    mmOriginRetireOld();
+}
+
 static void mmDataFromStartup(void);
 static void mmDataTagStartup(void);
 static const char *mmDataEpoch(void);

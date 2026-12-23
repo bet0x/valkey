@@ -2699,10 +2699,12 @@ static int updateMultiMaster(const char **err) {
         *err = "the dir is used by another multi-master node";
         return 0;
     }
-    if (server.multi_master_config)
+    if (server.multi_master_config) {
+        replicationMMNodeRetireOld();
         replicationMMNodeSave();
-    else
+    } else {
         replicationMMNodeUnlock();
+    }
     replicationMMUpdateActive();
     replicationMMClusterPeersChanged();
     replicationMMSwitchReset();

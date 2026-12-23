@@ -738,6 +738,9 @@ The node retires its old ID by itself when it knows it (the file `mm-node.local`
   old ID shows `retiring=1`. The clock is exact after a shutdown that saves; after a crash, frames of the old ID from
   after the last save are not in it.
 - A start without its data (no RDB) and with `mm-node.local`: the peers remove the old ID at once.
+- A start without `multi-master yes` in the config, and then `CONFIG SET multi-master yes`: the node reads the old ID
+  from `mm-node.local` at that time and retires it as at a start (before T-447 the file got the new ID and the old ID
+  stayed a member of the link state of the mesh, `mm_lsdb_stable:0`, for ever).
 
 A node that starts without its dir (no `mm-node.local`) can not know its old ID. Then remove it with
 `MULTIMASTER FORGET <old-origin-id>` on one node: the retired record goes to all nodes with the link state, and each

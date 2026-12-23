@@ -333,6 +333,54 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 }
 }
 
+# The same restart without the data, with multi-master set by CONFIG SET after the start (as the test framework and an
+# operator can do): mm-node.local still has the old origin ID when multi-master goes on. Before, the file got the new
+# ID and the old ID was not retired: its last record has an edge to A, so it stayed a member for ever, never saw the
+# digest, and the link state of both nodes stayed "changing".
+start_server {tags {"repl external:skip"} overrides {save {} repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} repl-diskless-sync-delay 0}} {
+    set nodeA [srv -1 client]
+    set nodeB [srv 0 client]
+    set A_addr [list [srv -1 host] [srv -1 port]]
+    set B_addr [list [srv 0 host] [srv 0 port]]
+    proc mm_ls_enable {n} {
+        $n config set active-replica yes
+        $n config set multi-master yes
+        $n config set replica-read-only no
+    }
+
+    test {MM link state: a node that restarts without its data and gets multi-master by CONFIG SET retires its old origin ID} {
+        mm_ls_enable $nodeA
+        mm_ls_enable $nodeB
+        $nodeA replicaof add {*}$B_addr
+        $nodeB replicaof add {*}$A_addr
+        wait_for_condition 100 100 {
+            [mm_lsdb_stable_on [list $nodeA $nodeB] 2]
+        } else {
+            fail "the mesh is not stable: [lmap n [list $nodeA $nodeB] {list [status $n mm_lsdb_stable] [status $n mm_lsdb_members]}]"
+        }
+        set old [status $nodeB mm_origin_id]
+        catch {$nodeB shutdown nosave}
+        wait_for_condition 50 100 {![is_alive [srv 0 pid]]} else {fail "B did not stop"}
+        restart_server 0 true false
+        set nodeB [srv 0 client]
+        mm_ls_enable $nodeB
+        assert_not_equal $old [status $nodeB mm_origin_id]
+        $nodeB replicaof add {*}$A_addr
+        wait_for_condition 100 100 {
+            [mm_lsdb_stable_on [list $nodeA $nodeB] 2]
+        } else {
+            fail "the link state did not become stable: [lmap n [list $nodeA $nodeB] {list [status $n mm_lsdb_stable] [status $n mm_lsdb_members] [status $n mm_lsdb_records] [status $n mm_lsdb_retired]}]"
+        }
+        foreach n [list $nodeA $nodeB] {
+            assert_equal 1 [status $n mm_lsdb_retired]
+        }
+        verify_log_message 0 "*the peers retire it*" 0
+        verify_log_message 0 "*old origin ID $old of this node is retired*" 0
+    }
+}
+}
+
 start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
 start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
 start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
