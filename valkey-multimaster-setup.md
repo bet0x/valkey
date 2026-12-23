@@ -365,7 +365,11 @@ upstream on each new link, and before the next frame after a drop, the first own
 it has a hole: its log shows "its forward link carries its frames from replay id ..., and this node did not process its
 frames ... to ...". The progress of the node on the upstream then does not move until the frames of the hole come on
 other links (the stream of the primary, a relay; log "this node processed its frames ... which its forward link did not
-carry") or a merge from the node completes, so a frame of the hole that comes later is not dropped as a copy. If the
+carry") or a merge from the node completes, so a frame of the hole that comes later is not dropped as a copy. A merge
+closes only the frames of the hole that the hole had when its sync started: the snapshot of the node is newer than these
+frames. If a REPLICAOF REMOVE and ADD opens or grows the hole while the sync runs, the newer frames stay a hole (log "...
+are a hole that opened after the start of the merge: they stay a hole until they come or the next merge from it
+completes"), and the upstream queues a new sync for them. If the
 node is the primary of the upstream and its stream did not bring the frames 1 second after the stream is up, the
 upstream does a merge session from it (log "The stream of the primary ... did not bring the frames ... A merge session
 from it follows; the primary link stays"): the primary link, its position in the stream of the primary and the clients

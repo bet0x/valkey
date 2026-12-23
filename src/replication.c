@@ -8961,6 +8961,7 @@ typedef struct mmRepairRequest {
     int restart;            /* Step 1 of the restart repair of this node: a merge from the upstream (mmRepairQueueHasLocal()). */
     int own;                /* Only this node needs the sync (restart, a hole of the link): no ask of the peer and no divergence repair. */
     int primary_session;    /* The peer is the primary and its stream did not bring the frames of the hole: a merge session from it. */
+    unsigned long long hole_hi; /* The end of the open hole of the origin when the last sync of the request started, 0 if none (mmRepairSyncStart()). */
 } mmRepairRequest;
 
 static list *mm_repair_queue = NULL;
@@ -9216,17 +9217,36 @@ static int mmRepairQueueHasOrigin(const char *origin) {
 }
 
 /* A repair of the origin ends. The gap of its progress ends too, except while a hole of the origin is open
- * (mmOriginHoleOpen()). A merge from the origin (merged) has all its frames up to the snapshot, so it closes the hole,
- * and the hole counts as filled (mm_link_holes_filled), as a hole whose frames came on other links. */
-static void mmOriginGapEnd(sds origin, mmOriginProgress *p, int merged) {
-    if (merged && mmOriginHoleOpen(origin, p)) {
-        serverLog(LL_NOTICE, "Origin %s: a merge from it completed, so the data has its frames %llu to %llu, which its forward link did not carry. Its progress moves again.",
-                  origin, p->hole_lo, p->hole_hi);
-        p->hole = 0;
-        mm_from_holes_filled++;
+ * (mmOriginHoleOpen()). merged_hi is 0, or the repair was a merge from the origin and merged_hi is the end of the hole
+ * when its sync started (mmRepairSyncStart()). The snapshot of the merge is newer than that start, so the data has the
+ * frames of the hole up to merged_hi: that part of the hole closes and counts as filled (mm_link_holes_filled), as a hole
+ * whose frames came on other links. A hole that opened or grew after the start can have frames that are not in the
+ * snapshot: they stay a hole until they come on other links (the mm-seen AUX of the merge also counts), or the next sync
+ * from the origin brings them (mmOriginHoleCron()). */
+static void mmOriginGapEnd(sds origin, mmOriginProgress *p, unsigned long long merged_hi) {
+    if (merged_hi && mmOriginHoleOpen(origin, p) && p->hole_lo <= merged_hi) {
+        if (p->hole_hi <= merged_hi) {
+            serverLog(LL_NOTICE, "Origin %s: a merge from it completed, so the data has its frames %llu to %llu, which its forward link did not carry. Its progress moves again.",
+                      origin, p->hole_lo, p->hole_hi);
+            p->hole = 0;
+            mm_from_holes_filled++;
+        } else {
+            serverLog(LL_WARNING, "Origin %s: a merge from it completed, so the data has its frames %llu to %llu. Its frames %llu to %llu, which its forward link did not carry, are a hole that opened after the start of the merge: they stay a hole until they come or the next merge from it completes.",
+                      origin, p->hole_lo, merged_hi, merged_hi + 1, p->hole_hi);
+            p->hole_lo = merged_hi + 1;
+            mm_from_holes_filled++;
+        }
     }
     if (mmOriginHoleOpen(origin, p)) return;
     p->gap = 0;
+}
+
+/* A sync of the request r starts: a merge session, or a full sync with merge (a primary switch). Note the end of the open
+ * hole of its origin. The peer is the origin, the frames of the hole up to that end were sent before this moment, and
+ * the snapshot of the sync comes after it, so a merge of the sync has them (mmOriginGapEnd()). */
+static void mmRepairSyncStart(mmRepairRequest *r) {
+    mmOriginProgress *p = r->origin ? mmOriginProgressLookup(r->origin, 0) : NULL;
+    r->hole_hi = p && p->hole ? p->hole_hi : 0;
 }
 
 /* The hole of the origin no longer applies (a new process of the origin, or its forward link stopped: the next link
@@ -9377,7 +9397,7 @@ static void mmRepairCron(void) {
     int need_sync = r->full || hole;
     if (is_primary && server.repl_state == REPL_STATE_CONNECTED && (!need_sync || r->last_switch != 0)) {
         mmOriginProgress *p = r->origin ? mmOriginProgressLookup(r->origin, 0) : NULL;
-        if (p) mmOriginGapEnd(r->origin, p, r->last_switch != 0);
+        if (p) mmOriginGapEnd(r->origin, p, r->last_switch != 0 ? r->hole_hi : 0);
         serverLog(LL_NOTICE, "Sync from peer %s:%d (origin %s) completed: its lost frames are repaired.", r->host, r->port,
                   r->origin ? r->origin : "-");
         listDelNode(mm_repair_queue, ln);
@@ -9392,6 +9412,7 @@ static void mmRepairCron(void) {
     if (r->last_switch != 0 && server.unixtime - r->last_switch < 5) return;
     r->last_switch = server.unixtime;
     serverLog(LL_WARNING, "Changing the primary to peer %s:%d for a full sync with merge (%s).", r->host, r->port, mmRepairSwitchWhy(r));
+    mmRepairSyncStart(r);
     replicationSetPrimary(r->host, r->port, 1, true);
 }
 
@@ -27178,7 +27199,7 @@ static void mmMergeSessionDone(const char *host, int port) {
             return;
         }
         mmOriginProgress *p = r->origin ? mmOriginProgressLookup(r->origin, 0) : NULL;
-        if (p) mmOriginGapEnd(r->origin, p, 1);
+        if (p) mmOriginGapEnd(r->origin, p, r->hole_hi);
         serverLog(LL_NOTICE, "MM merge from peer %s:%d (origin %s) completed: its lost frames are repaired.", host, port,
                   r->origin ? r->origin : "-");
         listDelNode(mm_repair_queue, ln);
@@ -27595,6 +27616,7 @@ static void mmClusterRepairCron(void) {
     if (r->last_switch != 0 && server.unixtime - r->last_switch < 5) return;
     r->last_switch = server.unixtime;
     r->again = 0;
+    mmRepairSyncStart(r);
     mmMergeSessionStart(r->host, r->port);
 }
 
@@ -27837,6 +27859,7 @@ static int mmFirstContactMergeCron(void) {
     }
     if (r->last_switch != 0 && server.unixtime - r->last_switch < 5) return 1;
     r->last_switch = server.unixtime;
+    mmRepairSyncStart(r);
     mmMergeSessionStart(r->host, r->port);
     return 1;
 }
