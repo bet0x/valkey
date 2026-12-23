@@ -1496,6 +1496,9 @@ typedef struct ClientReplicationData {
     size_t mm_skip_pending;                         /* Replica with mm_skip_boot: unsent bytes of the last marker, at the
                                                        start of mm_skip_out. They go before the next stream byte. */
     long long mm_skip_rx;                           /* Primary link: the length of the stream that REPLCONF mm-skip left out. */
+    int mm_frame_reject;                            /* Primary link: 1 if the frame in process is not valid on this node and the
+                                                       link closes before it (rreplayFrameRejected()): the offset stays before
+                                                       the frame and the frame does not go into the stream of this node. */
     long long mm_skip_note_prev;                    /* Primary link: reploff before the RREPLAY frame of mm_skip_note. */
     unsigned long long mm_skip_note_id;             /* Primary link: the replay id of mm_skip_note. */
     char mm_skip_note[CONFIG_RUN_ID_SIZE + 1];      /* Primary link: the origin of the frame that the stream proxy feeds next,

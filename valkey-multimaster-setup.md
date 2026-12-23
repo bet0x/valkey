@@ -421,7 +421,8 @@ The section starts with a summary for a quick check (for example a health check 
     the peer links are the link to its primary and, on a writer replica, its forward links to the primaries of its
     cluster: a replica has no links to the peer clusters (section 10)
   - `syncing`: a peer link needs a full sync or a repair of lost frames, a restart repair runs (`mm_restart_repair`),
-    or a repair sync waits in the repair queue (`mm_repair_queue`)
+    or a repair sync waits in the repair queue (`mm_repair_queue`; `mm_stream_reject_repair:1` if the sync is for a
+    frame of the stream of the primary that the node rejects, see "rejected frame" below)
   - `ok`
 
   A hold of flow control (note 21) is not a state of `mm_status`: the status stays (for example `ok`) while the
@@ -1254,11 +1255,23 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
     `mm_data_floor` (the tag of this process), `mm_data_gen_synced` (the last gen that is on the disk), `mm_data_tag_clamps` (data covers lowered by a new process of an
     origin), `mm_data_tag_caps` (covers of a replica lowered by its tags for a filtered RDB or `MM-SWITCH`), and
     `data_gen` and `data_boot` (the tag of the origin) in each `mm_origin_<n>` line.
-    A frame of the stream of the primary that the node does not apply is lost for it: a frame that is not valid there
-    (for example a command that the node renamed or does not know: the primary link closes, and the partial sync goes
-    on after the frame). From that frame on, the stream claims raise no data cover (`mm_data_cover_stream` 0) until
-    the next full sync from the primary or primary switch, so the next filtered merge or full sync keeps the key of the
-    lost write (log "a frame of the stream of the primary is lost on this node").
+    Rejected frame: a frame of the stream of the primary that is not valid on the node (for example a command that
+    the node renamed or does not know, a module or a database that it does not have, a payload that does not apply)
+    is not applied, does not count as processed, and does not go into the stream of the node, so its replicas never
+    get it. The first reject closes the primary link before the frame, and the partial sync sends it again (a frame
+    that failed for a short time applies then; log "... is not valid on this node ... the primary sends it again",
+    `mm_stream_reject_resends`). If the node rejects the same frame again, it skips it and the link stays (log "... is
+    not valid on this node also after a re-send ...", `mm_stream_rejects`): the frame is lost for the node, and a
+    merge session from the primary brings its keys (log "A merge session from the primary ... is queued: it brings the
+    keys of the frame ...", `mm_stream_reject_repair:1` and `mm_status:syncing` until it completes; after a failed
+    session a full sync with merge from the primary). The merge changes data, so the replicas of the node do a full
+    sync and get the keys. The frame does not come again, so a frame that is always rejected does not loop. A node in
+    cluster mode, a plain replica, or a node whose primary is not a configured upstream does a full sync from the
+    primary in place of the session. Fix the cause (for example the same `rename-command` and modules on all nodes):
+    each new write of such a command costs a re-send and a merge session.
+    From a lost frame on, the stream claims raise no data cover (`mm_data_cover_stream` 0) until the next full sync
+    from the primary or primary switch, so the next filtered merge or full sync keeps the key of the lost write (log
+    "a frame of the stream of the primary is lost on this node").
     `DEBUG MM-STREAM-DROP <count>` drops the next frames of the stream of the primary as such lost frames, and `DEBUG
     MM-MERGE-COVER-OFF 1` sends no data covers with `PSYNC` (tests only).
     Filtered merge RDB: a node that can claim its cover also sends its data covers with each `PSYNC` (`... MM-COVER

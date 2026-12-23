@@ -4213,6 +4213,26 @@ static int rreplayFrameAlreadySeen(sds origin_uuid, unsigned long long replay_id
     return 0;
 }
 
+/* Remove the frame of the origin with this replay id from the dedupe window (rreplayFrameAlreadySeen() added it): it
+ * was not processed. */
+static void rreplayDedupRemove(sds origin_uuid, unsigned long long replay_id) {
+    if (server.rreplay_seen == NULL || server.rreplay_seen_order == NULL) return;
+    sds key = sdscatprintf(sdsempty(), "%s:%llu", (char *)origin_uuid, replay_id);
+    dictEntry *de = dictFind(server.rreplay_seen, key);
+    sdsfree(key);
+    if (de == NULL) return;
+    sds stored = dictGetKey(de);
+    listIter li;
+    listNode *ln;
+    listRewindTail(server.rreplay_seen_order, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        if (listNodeValue(ln) != stored) continue;
+        listDelNode(server.rreplay_seen_order, ln);
+        break;
+    }
+    dictDelete(server.rreplay_seen, stored);
+}
+
 static int rreplayDedupKeyIsValid(sds dedup_key) {
     if (dedup_key == NULL) return 0;
 
@@ -4325,6 +4345,38 @@ static int rreplaySeenCheckAdd(sds origin, unsigned long long id) {
         }
     }
     return 0;
+}
+
+/* Remove the replay id of the origin from its processed ranges (rreplaySeenCheckAdd() added it): the frame was not
+ * processed, so a copy of it that comes again is not a copy. */
+static void rreplaySeenRemove(sds origin, unsigned long long id) {
+    rreplaySeenRanges *s = rreplaySeenRangesOf(origin, 0);
+    if (s == NULL) return;
+    size_t i = rreplaySeenUpper(s, id);
+    if (i == 0 || id > s->r[i - 1].hi) return;
+    rreplayIdRange *r = &s->r[i - 1];
+    if (r->lo == r->hi) {
+        memmove(s->r + i - 1, s->r + i, sizeof(*s->r) * (s->n - i));
+        s->n--;
+    } else if (id == r->lo) {
+        r->lo++;
+    } else if (id == r->hi) {
+        r->hi--;
+    } else {
+        if (s->n == s->cap) {
+            s->cap = s->cap ? s->cap * 2 : 4;
+            s->r = zrealloc(s->r, sizeof(*s->r) * s->cap);
+        }
+        memmove(s->r + i + 1, s->r + i, sizeof(*s->r) * (s->n - i));
+        s->r[i] = (rreplayIdRange){id + 1, s->r[i - 1].hi};
+        s->r[i - 1].hi = id - 1;
+        s->n++;
+        if (s->n > RREPLAY_SEEN_MAX_RANGES) {
+            memmove(s->r, s->r + 1, sizeof(*s->r) * (s->n - 1));
+            s->n--;
+            server.rreplay_ranges_overflow++;
+        }
+    }
 }
 
 static int rreplayIdRangeCmp(const void *a, const void *b) {
@@ -4567,6 +4619,9 @@ static void mmOriginHoleDrop(sds origin, mmOriginProgress *p);
 static unsigned long long mm_from_holes = 0;        /* Holes: a forward link carries the frames of its origin only from a replay id above frames that this node did not process. */
 static unsigned long long mm_from_holes_filled = 0; /* Holes whose frames this node then processed from other links or a merge. */
 static unsigned long long mm_from_hole_merges = 0;  /* Holes that the stream of the primary did not fill: a full sync with merge from it. */
+static unsigned long long mm_stream_rejects = 0;    /* Frames of the stream of the primary that this node rejected again after a re-send, and skipped. */
+static unsigned long long mm_stream_reject_resends = 0;          /* Frames of the stream of the primary that this node rejected: the link closed before them. */
+static char mm_stream_reject_last[CONFIG_RUN_ID_SIZE + 64] = ""; /* The frame of the last reject (rreplayFrameRejected()). */
 
 static uint64_t mmForgottenDataCover(const char *origin);
 static void mmForgottenDataCoverDrop(const char *origin);
@@ -8626,8 +8681,8 @@ static void mmDataTagStartup(void) {
 }
 
 /* A frame of the stream of the primary that this node did not apply and does not have: a frame that is not valid here
- * (rreplayFrameRejected(): the primary link closes, and the partial sync goes on after the frame), or a frame that
- * DEBUG MM-STREAM-DROP drops. From this frame on, the data of this node does not have the data of the primary at each
+ * also after a re-send (rreplayFrameRejected(): the stream goes on after the frame), or a frame that DEBUG
+ * MM-STREAM-DROP drops. From this frame on, the data of this node does not have the data of the primary at each
  * point of its stream, so the data covers of the stream claims do not apply until the next full sync from the primary
  * or primary switch (spec 007 D15 rule 6). Else a later claim counts the lost write, and a filtered merge leaves out
  * its key. The claims before the frame stay true. */
@@ -8972,6 +9027,7 @@ typedef struct mmRepairRequest {
     int own;                /* Only this node needs the sync (restart, a hole of the link): no ask of the peer and no divergence repair. */
     int primary_session;    /* The peer is the primary and its stream did not bring the frames of the hole: a merge session from it. */
     unsigned long long hole_hi; /* The end of the open hole of the origin when the last sync of the request started, 0 if none (mmRepairSyncStart()). */
+    int reject;                 /* The peer is the primary, and this node skipped a frame of its stream that it rejects (mmStreamRejectRepair()): a sync is necessary. */
 } mmRepairRequest;
 
 static list *mm_repair_queue = NULL;
@@ -9181,6 +9237,56 @@ static void mmRepairRequestAdd(const char *host, int port, sds origin, int full,
               full ? "has a divergence with this node" : mmAskReasonText(reason), own ? "merge session" : "sync");
 }
 
+/* Return 1 if a sync for a frame of the stream of the primary that this node rejects waits or runs (INFO
+ * mm_stream_reject_repair). */
+static int mmRepairQueueHasReject(void) {
+    if (mm_repair_queue == NULL) return 0;
+    listIter li;
+    listNode *ln;
+    listRewind(mm_repair_queue, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        if (((mmRepairRequest *)listNodeValue(ln))->reject) return 1;
+    }
+    return 0;
+}
+
+/* Standalone: this node skipped a frame of the stream of its primary c that it rejects also after a re-send. Queue a
+ * merge session from the primary (an own request, primary_session): the primary link and its position stay, and the
+ * RDB of the session has the keys of the frame, because the data covers of this node do not count its write
+ * (mmDataCoverStreamLost()). A sync from the primary that is in the queue gets the flag: a session that runs now can
+ * have a snapshot from before the frame (again), and a full sync that completed did (a new sync). After a failed
+ * session, a full sync with merge from the primary (mmRepairCron()). The request is not removed when a hole closes. */
+static void mmStreamRejectRepair(client *c) {
+    const char *host = server.primary_host;
+    int port = server.primary_port;
+    mmRepairRequest *r = NULL;
+    if (mm_repair_queue) {
+        listIter li;
+        listNode *ln;
+        listRewind(mm_repair_queue, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            mmRepairRequest *q = listNodeValue(ln);
+            if (q->port == port && !strcasecmp(q->host, host)) {
+                r = q;
+                break;
+            }
+        }
+    }
+    if (r == NULL) {
+        sds origin = c->repl_data->mm_primary_origin[0] ? sdsnew(c->repl_data->mm_primary_origin) : NULL;
+        r = mmRepairQueueAdd(host, port, origin, 0, 1, MM_ASK_LOST_FRAMES, 1);
+        sdsfree(origin);
+    } else if (mmMergeSessionRunsFor(host, port)) {
+        r->again = 1;
+    } else {
+        r->last_switch = 0;
+    }
+    r->reject = 1;
+    if (r->session) r->primary_session = 1;
+    serverLog(LL_WARNING, "A %s from the primary %s:%d is queued: it brings the keys of the frame that this node rejects (mm_stream_reject_repair).",
+              r->session ? "merge session" : "full sync with merge", host, port);
+}
+
 /* REPLCONF mm-first-contact from a peer that has this node as upstream (for its writes from before the link, for frames
  * of its link that were lost, after its restart, or for the writes that a merge brought to it): queue a merge session from it (not a
  * primary switch: this node keeps its primary and its upstreams), and mark a gap in the progress of its origin until
@@ -9310,6 +9416,7 @@ static int mmIsPrimaryAt(const char *host, int port) {
 /* The reason of a queued sync for the log of its primary switch. */
 static const char *mmRepairSwitchWhy(const mmRepairRequest *r) {
     if (r->full) return "repair of a divergence";
+    if (r->reject) return "repair of a frame of its stream that this node rejects";
     if (r->restart) return "restart repair";
     switch (r->reason) {
     case MM_ASK_FIRST_CONTACT: return "first contact";
@@ -9345,6 +9452,9 @@ static int mmHoleWaitsForAsk(const mmRepairRequest *r) {
  *   frames came on other links or with a merge. In a new mesh the hole is the writes of the peer from before the link,
  *   which the merges of the first contacts bring. Its primary switch waits while an ask of the peer can still come
  *   (mmHoleWaitsForAsk()).
+ * - a request for a frame of the stream of the primary that this node rejects (reject, mmStreamRejectRepair()) is a
+ *   merge session from the primary (mmFirstContactMergeCron()); after a failed session, a full sync with merge from
+ *   it. The stream of the primary does not complete it, and a closed hole does not remove it.
  * - a request that cannot complete in 60 seconds goes to the end of the queue, so other requests continue */
 static void mmRepairCron(void) {
     if (!server.active_replica || !server.multi_master) {
@@ -9393,7 +9503,7 @@ static void mmRepairCron(void) {
         serverLog(LL_WARNING, "The stream of the primary %s:%d did not bring the frames %llu to %llu of origin %s that its forward link does not carry. A full sync with merge from it follows.",
                   r->host, r->port, hp->hole_lo, hp->hole_hi, r->origin);
     }
-    if (r->reason == MM_ASK_HOLE && !r->full && r->last_switch == 0 && !hole && !is_primary) {
+    if (r->reason == MM_ASK_HOLE && !r->full && !r->reject && r->last_switch == 0 && !hole && !is_primary) {
         if (hp) mmOriginGapEnd(r->origin, hp, 0);
         serverLog(LL_NOTICE, "Repair sync from %s:%d removed: the frames of the hole of origin %s came on other links or with a merge.",
                   r->host, r->port, r->origin);
@@ -9404,7 +9514,7 @@ static void mmRepairCron(void) {
         if (listLength(mm_repair_queue) > 1) listRotateHeadToTail(mm_repair_queue);
         return;
     }
-    int need_sync = r->full || hole;
+    int need_sync = r->full || hole || r->reject;
     if (is_primary && server.repl_state == REPL_STATE_CONNECTED && (!need_sync || r->last_switch != 0)) {
         mmOriginProgress *p = r->origin ? mmOriginProgressLookup(r->origin, 0) : NULL;
         if (p) mmOriginGapEnd(r->origin, p, r->last_switch != 0 ? r->hole_hi : 0);
@@ -9527,6 +9637,8 @@ sds replicationMMOriginProgressInfo(sds info) {
                         server.mm_first_contact_merges, server.mm_session_fallbacks, server.mm_restart_merge_requests, server.mm_merge_push_requests,
                         server.mm_readd_continued, mm_from_holes,
                         mm_from_holes_filled, mm_from_hole_merges);
+    info = sdscatprintf(info, "mm_stream_rejects:%llu\r\nmm_stream_reject_resends:%llu\r\nmm_stream_reject_repair:%d\r\n",
+                        mm_stream_rejects, mm_stream_reject_resends, mmRepairQueueHasReject());
     info = sdscatprintf(info, "mm_merge_asks_first_contact:%llu\r\nmm_merge_asks_lost_frames:%llu\r\nmm_merge_asks_restart:%llu\r\nmm_merge_asks_push:%llu\r\nmm_merge_asks_unknown:%llu\r\n",
                         server.mm_merge_asks[MM_ASK_FIRST_CONTACT], server.mm_merge_asks[MM_ASK_LOST_FRAMES],
                         server.mm_merge_asks[MM_ASK_RESTART], server.mm_merge_asks[MM_ASK_PUSH], server.mm_merge_asks[MM_ASK_NONE]);
@@ -27881,7 +27993,7 @@ static int mmFirstContactMergeCron(void) {
             return 1;
         }
     }
-    if (r->own && r->reason == MM_ASK_HOLE && r->last_switch == 0) {
+    if (r->own && r->reason == MM_ASK_HOLE && !r->reject && r->last_switch == 0) {
         if (p == NULL || !mmOriginHoleOpen(r->origin, p)) {
             if (p) mmOriginGapEnd(r->origin, p, 0);
             serverLog(LL_NOTICE, "Repair sync from %s:%d removed: the frames of the hole of origin %s came on other links or with a merge.",
@@ -32167,10 +32279,54 @@ sds replicationMMSkipInfo(sds info) {
  * - cluster mode: a frame on a peer link with a key of a slot that this node does not own gets -MMMOVED <replay-id> <slot>
  *   in place of the ACK, and nothing of it applies. A frame after REPLCONF mm-moved (moved from another node) is not a copy
  *   because of its replay id or the dedupe window: it can be older than the frames on the link before it */
-/* The RREPLAY frame of c is not valid here: close the link. On the primary link the partial sync goes on after the
- * frame, so this node lacks its write (mmDataCoverStreamLost()). */
-static void rreplayFrameRejected(client *c) {
-    if (c->flag.primary) mmDataCoverStreamLost("a frame that is not valid here");
+/* The RREPLAY frame of c is not valid here (why; origin and replay_id are NULL and 0 if not known): its write is not
+ * in the data of this node. The frame is not processed: its replay id leaves the processed ranges and the dedupe
+ * window if this frame added it (seen_added, dedup_added), so a copy that comes again is not dropped as a copy, and it
+ * goes to no other node. A peer or replica link closes. On the primary link (spec 007 D15 rule 6):
+ * - the first reject of a frame closes the link before the frame: the offset does not move past it and the frame does
+ *   not go into the stream of this node (mm_frame_reject, commandProcessed()), so the partial sync sends it again. A
+ *   frame that failed for a short time applies then.
+ * - a frame that is rejected again (the same frame of the last reject) is skipped, and the link stays: the offset
+ *   moves past it, it does not go into the stream of this node, the data covers of the stream claims stop
+ *   (mmDataCoverStreamLost()), and a merge session from the primary brings its keys (mmStreamRejectRepair()). INFO
+ *   mm_stream_rejects. A node that cannot ask the primary for a merge session (cluster mode, not multi-master, a
+ *   primary that is not an upstream) does a full sync from the primary in its place: the link closes and the cached
+ *   primary goes. Neither path sends the frame again, so a frame that is always rejected does not loop. */
+static void rreplayFrameRejected(client *c, const char *why, sds origin, unsigned long long replay_id, int seen_added, int dedup_added) {
+    if (seen_added) rreplaySeenRemove(origin, replay_id);
+    if (dedup_added) rreplayDedupRemove(origin, replay_id);
+    if (!c->flag.primary) {
+        freeClientAsync(c);
+        return;
+    }
+    char frame[sizeof(mm_stream_reject_last)];
+    if (origin)
+        snprintf(frame, sizeof(frame), "%s:%llu", (char *)origin, replay_id);
+    else
+        snprintf(frame, sizeof(frame), "offset %lld of %s", c->repl_data->reploff + 1, c->repl_data->replid);
+    if (strcmp(frame, mm_stream_reject_last) != 0) {
+        memcpy(mm_stream_reject_last, frame, sizeof(frame));
+        mm_stream_reject_resends++;
+        serverLog(LL_WARNING, "The frame %s of the stream of the primary is not valid on this node (%s). The primary link closes before the frame, so the primary sends it again (mm_stream_reject_resends).",
+                  frame, why);
+        c->repl_data->mm_frame_reject = 1;
+        freeClientAsync(c);
+        return;
+    }
+    mm_stream_rejects++;
+    mmDataCoverStreamLost("a frame that this node rejects again after a re-send");
+    if (server.active_replica && server.multi_master && !mmClusterProto() && server.primary_host &&
+        findConfiguredUpstreamNode(server.primary_host, server.primary_port)) {
+        serverLog(LL_WARNING, "The frame %s of the stream of the primary is not valid on this node also after a re-send (%s). This node skips it and does not have its write (mm_stream_rejects).",
+                  frame, why);
+        c->flag.skip_stream_proxy = 1;
+        mmStreamRejectRepair(c);
+        return;
+    }
+    serverLog(LL_WARNING, "The frame %s of the stream of the primary is not valid on this node also after a re-send (%s). A full sync from the primary follows (mm_stream_rejects).",
+              frame, why);
+    c->repl_data->mm_frame_reject = 1;
+    c->flag.dont_cache_primary = 1;
     freeClientAsync(c);
 }
 
@@ -32190,7 +32346,7 @@ void rreplayCommand(client *c) {
 
     if (c->argc < 5) {
         serverLog(LL_WARNING, "Invalid RREPLAY from primary: missing payload command");
-        rreplayFrameRejected(c);
+        rreplayFrameRejected(c, "missing payload command", NULL, 0, 0, 0);
         return;
     }
     if (server.mm_apply_delay) debugDelay(server.mm_apply_delay);
@@ -32198,21 +32354,21 @@ void rreplayCommand(client *c) {
     sds origin_uuid = objectGetVal(c->argv[1]);
     if (!isValidReplicationUUID(origin_uuid)) {
         serverLog(LL_WARNING, "Invalid RREPLAY from primary: bad origin uuid");
-        rreplayFrameRejected(c);
+        rreplayFrameRejected(c, "bad origin uuid", NULL, 0, 0, 0);
         return;
     }
 
     long long dbid = -1;
     if (getLongLongFromObject(c->argv[2], &dbid) != C_OK || dbid < -1 || dbid >= server.dbnum) {
         serverLog(LL_WARNING, "Invalid RREPLAY from primary: bad dbid");
-        rreplayFrameRejected(c);
+        rreplayFrameRejected(c, "bad dbid", NULL, 0, 0, 0);
         return;
     }
 
     long long replay_id_ll = 0;
     if (getLongLongFromObject(c->argv[3], &replay_id_ll) != C_OK || replay_id_ll <= 0) {
         serverLog(LL_WARNING, "Invalid RREPLAY from primary: bad replay id");
-        rreplayFrameRejected(c);
+        rreplayFrameRejected(c, "bad replay id", NULL, 0, 0, 0);
         return;
     }
     unsigned long long replay_id = replay_id_ll;
@@ -32289,15 +32445,22 @@ void rreplayCommand(client *c) {
         return;
     }
 
-    if (server.active_replica && server.multi_master && rreplaySeenCheckAdd(origin_uuid, replay_id) && !moved) {
-        server.rreplay_range_dropped++;
-        if (from_primary_link) c->flag.skip_stream_proxy = 1;
-        mmOpsAckNeedPending();
-        if (should_ack_peer_sender) rreplayAckPeer(c, origin_uuid, replay_id_ll);
-        return;
+    int seen_added = 0;
+    if (server.active_replica && server.multi_master) {
+        int seen = rreplaySeenCheckAdd(origin_uuid, replay_id);
+        seen_added = !seen;
+        if (seen && !moved) {
+            server.rreplay_range_dropped++;
+            if (from_primary_link) c->flag.skip_stream_proxy = 1;
+            mmOpsAckNeedPending();
+            if (should_ack_peer_sender) rreplayAckPeer(c, origin_uuid, replay_id_ll);
+            return;
+        }
     }
 
-    if (rreplayFrameAlreadySeen(origin_uuid, replay_id) && !moved) {
+    int dedup_seen = rreplayFrameAlreadySeen(origin_uuid, replay_id);
+    int dedup_added = !dedup_seen;
+    if (dedup_seen && !moved) {
         if (from_primary_link) {
             c->flag.skip_stream_proxy = 1;
         }
@@ -32322,7 +32485,7 @@ void rreplayCommand(client *c) {
     if (payload_start == 5 && sdsEncodedObject(payload_argv[0]) && !strcasecmp(objectGetVal(payload_argv[0]), "MULTI")) {
         int result = rreplayApplyBatch(c, origin_uuid, replay_id);
         if (result == RREPLAY_APPLY_ERR) {
-            rreplayFrameRejected(c);
+            rreplayFrameRejected(c, "a batch that is not valid or does not apply", origin_uuid, replay_id, seen_added, dedup_added);
             return;
         }
         if (server.active_replica && server.multi_master) {
@@ -32345,7 +32508,7 @@ void rreplayCommand(client *c) {
     if (!payload_cmd) {
         serverLog(LL_WARNING, "Invalid RREPLAY from primary: unknown command '%s'",
                   (char *)objectGetVal(payload_argv[0]));
-        rreplayFrameRejected(c);
+        rreplayFrameRejected(c, "unknown command", origin_uuid, replay_id, seen_added, dedup_added);
         return;
     }
 
@@ -32353,13 +32516,13 @@ void rreplayCommand(client *c) {
     if (!commandCheckArity(payload_cmd, payload_argc, &err)) {
         serverLog(LL_WARNING, "Invalid RREPLAY from primary: %s", err ? err : "bad arity");
         sdsfree(err);
-        rreplayFrameRejected(c);
+        rreplayFrameRejected(c, "bad arity", origin_uuid, replay_id, seen_added, dedup_added);
         return;
     }
     sdsfree(err);
 
     if (!rreplayPayloadIsValid(payload_cmd, payload_argv, payload_argc)) {
-        rreplayFrameRejected(c);
+        rreplayFrameRejected(c, "a payload that is not valid", origin_uuid, replay_id, seen_added, dedup_added);
         return;
     }
 
@@ -32370,7 +32533,7 @@ void rreplayCommand(client *c) {
                      : rreplayApplyPayload(c, payload_cmd, payload_argv, payload_argc, dbid, mvcc_ts, replay_tie_break);
     if (server.mm_content_tracking) mmEpochWriteTouched(payload_cmd, payload_argv, payload_argc, dbid, mvcc_ts);
     if (result == RREPLAY_APPLY_ERR) {
-        rreplayFrameRejected(c);
+        rreplayFrameRejected(c, "a payload that does not apply", origin_uuid, replay_id, seen_added, dedup_added);
         return;
     }
     if (server.active_replica && server.multi_master) {

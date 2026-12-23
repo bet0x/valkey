@@ -4603,7 +4603,9 @@ static int parseMultibulk(client *c,
  * 3. Propagate commands we got from our primary to replicas down the line.
  *    With MM on, do not propagate a PING from the primary, or a command that set skip_stream_proxy.
  *    Read both before resetClient(), because resetClient() clears them.
- *    A REPLCONF mm-skip marker of the primary moves the offset by the stream bytes that it stands for. */
+ *    A REPLCONF mm-skip marker of the primary moves the offset by the stream bytes that it stands for.
+ *    A frame of the primary that is not valid here (mm_frame_reject) moves neither the offset nor the stream: the link
+ *    closes before it, so the partial sync sends it again. */
 void commandProcessed(client *c) {
     /* If client is blocked(including paused), just return avoid reset and replicate.
      *
@@ -4624,6 +4626,10 @@ void commandProcessed(client *c) {
     resetClient(c);
 
     if (!c->repl_data) return;
+    if (c->repl_data->mm_frame_reject) {
+        c->repl_data->mm_frame_reject = 0;
+        return;
+    }
 
     long long prev_offset = c->repl_data->reploff;
     long long skip_marker = 0;
