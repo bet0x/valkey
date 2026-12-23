@@ -8996,7 +8996,7 @@ static void mmRepairRequestFree(void *ptr) {
 
 /* Queue a sync from host:port, or update the sync from it that is in the queue, and return it. The reason (MM_ASK_*) of
  * the newest ask of the peer is the reason of the sync. A hole of the link does not replace the reason of an ask.
- * own: only this node needs the sync (step 1 of a restart repair, a merge session; a hole of the link).
+ * own: only this node needs the sync (step 1 of a restart repair, a hole of the link), as a merge session.
  * A merge session that the peer asks for replaces a queued own sync that did not start: the session also brings the
  * frames of the hole, without a primary switch. An ask of the peer without a session (an older version) or a divergence
  * repair makes an own session a full sync with merge (a primary switch), which that ask needs. */
@@ -9153,7 +9153,7 @@ static int mmAskReasonTake(client *c) {
  * - it asks on its forward link (REPLCONF mm-repair-request or REPLICAOF, REPLCONF mm-repair in cluster mode): this
  *   node is its new upstream (first contact), it lost frames for this node (its queue overflowed), a restart, or a merge
  *   brought it writes (merge push)
- * - this node found a hole in the frames of its link (MM_ASK_HOLE, own)
+ * - this node found a hole in the frames of its link (MM_ASK_HOLE): a merge session (own)
  * - it has a divergence with this node (full): a +MMREPAIR reply to REPLCONF mm-digest, or this node found it
  * Mark a gap in the progress of its origin: it stops GC by progress in the mesh until the sync completes. */
 static void mmRepairRequestAdd(const char *host, int port, sds origin, int full, int reason) {
@@ -9162,10 +9162,10 @@ static void mmRepairRequestAdd(const char *host, int port, sds origin, int full,
     p->gap = 1;
     p->updated = server.unixtime;
     int own = reason == MM_ASK_HOLE && !full;
-    mmRepairQueueAdd(host, port, origin, full, 0, reason, own);
+    mmRepairQueueAdd(host, port, origin, full, own, reason, own);
     serverLog(full || reason == MM_ASK_LOST_FRAMES || reason == MM_ASK_NONE || reason == MM_ASK_HOLE ? LL_WARNING : LL_NOTICE,
-              "Peer %s:%d (origin %s) %s. A sync from it is queued.", host, port, origin,
-              full ? "has a divergence with this node" : mmAskReasonText(reason));
+              "Peer %s:%d (origin %s) %s. A %s from it is queued.", host, port, origin,
+              full ? "has a divergence with this node" : mmAskReasonText(reason), own ? "merge session" : "sync");
 }
 
 /* REPLCONF mm-first-contact from a peer that has this node as upstream (for its writes from before the link, for frames
@@ -9233,8 +9233,8 @@ static client *mmPeerLinkOf(const char *origin);
 
 /* Check the open holes (mmOriginProgressCheckFrom()). A hole whose frames came closes, and the progress moves again. A
  * hole of an origin without a forward link is dropped: its next link tells its replay id again. Else, if no sync from the
- * origin is queued and the origin is an upstream of this node, queue one (a merge, or the stream if the origin is the
- * primary). For a one-way link the origin asks for the merge (REPLCONF mm-first-contact). */
+ * origin is queued and the origin is an upstream of this node, queue one (a merge session, or the stream if the origin
+ * is the primary). For a one-way link the origin asks for the merge (REPLCONF mm-first-contact). */
 static void mmOriginHoleCron(void) {
     if (server.mm_origin_progress == NULL || mmClusterProto()) return;
     dictIterator *di = dictGetSafeIterator(server.mm_origin_progress);
@@ -9287,7 +9287,7 @@ static const char *mmRepairSwitchWhy(const mmRepairRequest *r) {
 /* Return 1 if a sync that this node queued for a hole of the link of a peer waits for an ask of the peer: its forward
  * link is younger than MM_HOLE_ASK_WAIT seconds. The peer asks on a new link for its writes from before the link (first
  * contact, at once on a two-way link and after MM_FIRST_CONTACT_ONE_WAY_WAIT seconds on a one-way link) or for lost
- * frames, and a merge session that it asks for brings the frames of the hole without a primary switch. */
+ * frames, and the merge session of that ask brings the frames of the hole and confirms the ask, so no second merge runs. */
 static int mmHoleWaitsForAsk(const mmRepairRequest *r) {
     client *c = r->origin ? mmPeerLinkOf(r->origin) : NULL;
     return c && server.unixtime - c->ctime < MM_HOLE_ASK_WAIT;
@@ -9298,10 +9298,11 @@ static int mmHoleWaitsForAsk(const mmRepairRequest *r) {
  * - when the link to it is up, the lost frames are in the local data: remove the gap.
  *   If the peer is already the primary, its stream (PSYNC or full sync) has all its frames, so no new sync is necessary.
  *   A divergence repair (full) always does a new full sync.
- * - a request that only this node made for a hole of the link (no ask of the peer) goes when the hole closed before
- *   its sync started: the frames came on other links or with a merge. In a new mesh the hole is the writes of the
- *   peer from before the link, which the merges of the first contacts bring. Its primary switch waits while an ask of
- *   the peer can still come (mmHoleWaitsForAsk()).
+ * - a request that only this node made for a hole of the link (no ask of the peer) is a merge session
+ *   (mmFirstContactMergeCron()). After a failed session it goes when the hole closed before its sync started: the
+ *   frames came on other links or with a merge. In a new mesh the hole is the writes of the peer from before the link,
+ *   which the merges of the first contacts bring. Its primary switch waits while an ask of the peer can still come
+ *   (mmHoleWaitsForAsk()).
  * - a request that cannot complete in 60 seconds goes to the end of the queue, so other requests continue */
 static void mmRepairCron(void) {
     if (!server.active_replica || !server.multi_master) {
@@ -27732,6 +27733,9 @@ static void mmFirstContactRequest(client *c, const char *host, int port) {
  * mmRepairCron(): the stream of the primary has its writes. A request is removed:
  * - an ask of a peer whose origin has no forward link to this node for 60 seconds: the peer asks again on its next link
  * - an own request whose peer is not an upstream now (a step 1 request that a peer also asked for only stops to be step 1)
+ * - an own request for a hole of the link that closed before its session started: the frames came on other links or
+ *   with a merge. Its session waits while an ask of the peer can still come (mmHoleWaitsForAsk()): the session of
+ *   that ask confirms the ask too.
  * Return 1 if the other requests of the queue wait. */
 static int mmFirstContactMergeCron(void) {
     if (mm_merge) {
@@ -27752,6 +27756,19 @@ static int mmFirstContactMergeCron(void) {
             if (p) mmOriginGapEnd(r->origin, p, 0);
             serverLog(LL_NOTICE, "Repair sync from %s:%d removed: it is not an upstream now.", r->host, r->port);
             listDelNode(mm_repair_queue, ln);
+            return 1;
+        }
+    }
+    if (r->own && r->reason == MM_ASK_HOLE && r->last_switch == 0) {
+        if (p == NULL || !mmOriginHoleOpen(r->origin, p)) {
+            if (p) mmOriginGapEnd(r->origin, p, 0);
+            serverLog(LL_NOTICE, "Repair sync from %s:%d removed: the frames of the hole of origin %s came on other links or with a merge.",
+                      r->host, r->port, r->origin);
+            listDelNode(mm_repair_queue, ln);
+            return 1;
+        }
+        if (mmHoleWaitsForAsk(r)) {
+            if (listLength(mm_repair_queue) > 1) listRotateHeadToTail(mm_repair_queue);
             return 1;
         }
     }

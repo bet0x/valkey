@@ -1839,7 +1839,8 @@ start_server {overrides {save {} appendonly yes appendfsync always active-replic
 
 # The same links as above (A - C, B - C, A - B two-way, C the primary of A and B, no relay). A sync that a node queues
 # itself is a merge session, and the node keeps its primary: in step 1 of a restart repair (the node merges from each
-# upstream; the stream of its primary has the writes of the primary).
+# upstream; the stream of its primary has the writes of the primary), and for a hole of the link of an upstream that
+# does not ask (REPLICAOF REMOVE and ADD of the same process: the link continues without a merge).
 start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes multi-master-no-forward yes replica-read-only no repl-diskless-sync-delay 0}} {
 start_server {overrides {save {} active-replica yes multi-master yes multi-master-no-forward yes replica-read-only no repl-diskless-sync-delay 0}} {
 start_server {overrides {save {} active-replica yes multi-master yes multi-master-no-forward yes replica-read-only no repl-diskless-sync-delay 0}} {
@@ -1919,6 +1920,48 @@ start_server {overrides {save {} active-replica yes multi-master yes multi-maste
         assert_equal 0 [status $nodeB mm_session_fallbacks]
         verify_log_message 0 "*MM merge from peer $a_host:$a_port*completed: its lost frames are repaired*" 0
         verify_log_message 0 "*restart repair completed: all upstreams merged from this node*" 0
+    }
+
+    test {MM merge: a sync for a hole of the link of an upstream that does not ask is a merge session, and the node keeps its primary} {
+        set switches [count_log_message -2 "Changing the primary to peer"]
+        set holes [status $nodeA mm_link_holes]
+        set continued [status $nodeB mm_readd_continued]
+        $nodeB replicaof remove $a_host $a_port
+        wait_for_condition 50 100 {
+            [mm_ow_upstream_field $nodeB $a_host $a_port state] eq {}
+        } else {
+            fail "B did not remove A"
+        }
+        for {set k 0} {$k < 20} {incr k} {$nodeB set own:hole:$k v$k}
+        wait_for_condition 100 100 {
+            [$nodeC get own:hole:19] eq {v19}
+        } else {
+            fail "C did not get the writes of B"
+        }
+        assert_equal {} [$nodeA get own:hole:19]
+        $nodeB replicaof add $a_host $a_port
+        wait_for_condition 100 100 {
+            [status $nodeB mm_readd_continued] > $continued && [status $nodeA mm_link_holes] > $holes
+        } else {
+            fail "the new link of B to A did not continue with a hole: [$nodeA info multimaster]"
+        }
+        wait_for_condition 300 100 {
+            [$nodeA get own:hole:0] eq {v0} && [$nodeA get own:hole:19] eq {v19} && [status $nodeA mm_repair_queue] == 0
+        } else {
+            fail "A did not get the writes of the hole: [mm_ow_repair_state $nodes]"
+        }
+        wait_for_condition 100 100 {
+            [lsort -unique [lmap n $nodes {$n dbsize}]] eq {41} &&
+            [llength [lsort -unique [lmap n $nodes {status $n mm_digest}]]] == 1 &&
+            [lsort -unique [lmap n $nodes {status $n mm_status}]] eq {ok}
+        } else {
+            fail "the nodes did not converge: [mm_ow_repair_state $nodes]"
+        }
+        assert_equal $c_port [status $nodeA master_port]
+        assert_equal $switches [count_log_message -2 "Changing the primary to peer"]
+        assert_equal 0 [status $nodeA mm_session_fallbacks]
+        verify_log_message -2 "*(a hole of the link). A merge session from it is queued*" 0
+        verify_log_message -2 "*MM merge from peer $b_host:$b_port*completed: its lost frames are repaired*" 0
     }
 }
 }

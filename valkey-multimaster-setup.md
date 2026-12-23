@@ -288,9 +288,11 @@ frames for this node", and the same reason in "Changing the primary to peer ... 
 contact)"), and counts the requests in INFO multimaster `mm_merge_asks_first_contact`, `mm_merge_asks_lost_frames`,
 `mm_merge_asks_restart` and `mm_merge_asks_push` (`mm_merge_asks_unknown`: a peer of an older version, which gives no
 reason). A sync that the upstream queues itself for a hole of the link (frames that the forward link does not carry)
-logs "a hole of the link" (its primary switch "repair of lost frames: a hole of the link"), and goes from the queue if the frames come on other links or with a merge before its sync
-starts. Its primary switch waits 7 seconds from the start of the link for an ask of the peer: a merge session that the
-peer asks for takes the place of the queued sync. In a new mesh of nodes with keys (3 nodes, each with keys, each adds
+logs "a hole of the link. A merge session from it is queued": it is a merge session, and the upstream keeps its
+primary. It goes from the queue if the frames come on other links or with a merge before its session starts. Its
+session waits 7 seconds from the start of the link for an ask of the peer: the session of that ask also confirms the
+ask. If the session fails after its connection, a full sync with merge from the peer follows (its primary switch logs
+"repair of lost frames: a hole of the link"). A hole of the link of the primary waits for the stream of the primary. In a new mesh of nodes with keys (3 nodes, each with keys, each adds
 the two others) the setup does about 8 full syncs (3 of them merge sessions), 5 merges with changes and no primary
 switch, in about 5 seconds.
 
@@ -340,10 +342,10 @@ counts these requests in `replay_fullsync_requests` (not in `mm_first_contact_re
 does a full sync with merge from B (a primary switch, `mm_session_fallbacks`). An upstream of an older version that
 replies an error to `REPLCONF mm-first-contact` gets the repair request as before (`REPLCONF mm-repair-request`, or
 `REPLICAOF <B>`): a primary switch to B. Step 1 of a restart repair (the restarted node merges from each of its
-upstreams) is a merge session too: the node keeps its primary. In step 1 the sync from the primary of the restarted
-node needs no merge (its stream has the writes of the primary). A peer of an older version that asks with `REPLCONF
-mm-repair-request` or `REPLICAOF`, and a divergence repair, still get a full sync with merge. A sync that A queues
-itself for a hole of the link stays a full sync with merge (a primary switch of A).
+upstreams) and a sync that A queues itself for a hole of the link are merge sessions too: A keeps its primary. In step 1
+the sync from the primary of the restarted node needs no merge (its stream has the writes of the primary). A peer of an
+older version that asks with `REPLCONF mm-repair-request` or `REPLICAOF`, and a divergence repair, still get a full
+sync with merge.
 
 A crash restart of A (a start that is not from the save of a clean shutdown) uses the same merge session for B. The
 old process of A can have applied and acknowledged frames of B after its last save; B does not keep acknowledged
@@ -1418,7 +1420,7 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
       ```
       `+sync` is for the merge session (the first contact of a new upstream with older writes, lost frames, step 2 of
       a restart repair, a merge push: `REPLCONF mm-first-contact <host>:<port>` on the forward link; step 1 of a restart
-      repair, which the node starts itself). To a node without
+      repair and a sync for a hole of the link, which the node starts itself). To a node without
       merge sessions the repair request of a peer that lost frames for this node on a two-way link is `REPLCONF
       mm-repair-request <host>:<port>` on its forward link, so the user needs no admin command that changes the node:
       before T-433 the request was `REPLICAOF <host> <port>`, and the user needed `+replicaof`, which also lets it make
