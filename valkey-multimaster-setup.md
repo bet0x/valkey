@@ -513,11 +513,14 @@ Other fields (among others):
   `mm_flow_postponed` (client commands that waited), `mm_flow_requests` (hold requests received from peers),
   `mm_flow_stalls` (links that got no ACK in 2 seconds), `mm_flow_max_lag` (the config `multi-master-flow-max-lag`),
   `mm_flow_link_lag_ms` (the largest apply lag of the links of this node now), `mm_flow_lag_reason` (`time` or `size`:
-  the mark that the lagging link went above; empty while no link lags), `mm_flow_time_lags` and `mm_flow_size_lags`
+  the mark that the lagging link went above, `catchup`: a link in catch-up whose new units pass half of the units with
+  ACK since its start; empty while no link lags), `mm_flow_time_lags` and `mm_flow_size_lags`
   (links that went above the apply lag mark or the size mark), `mm_flow_releases` (holds that a peer ended with a
   release before their 200 ms), `mm_flow_hold_origins` (nodes that ask this node to hold now),
   `mm_flow_loading_peers` (peers that load their data now: no hold for their links), `mm_flow_resumes` (links that
-  hold the writes again after they did not catch up, because their peer applies again), `mm_flow_guards` (links that
+  hold the writes again after they did not catch up, because their peer applies again), `mm_flow_catchups` and
+  `mm_flow_catchup_links` (links that came back with a backlog and started a catch-up, and links in catch-up now; note
+  21), `mm_flow_guards` (links that
   held the writes near the limit that closes them: `client-output-buffer-limit replica` or
   `rreplay-pending-max-entries`; in cluster mode also the frames that wait for a map of a peer cluster,
   `waiting_frames`), `mm_flow_relay_holds` and `mm_flow_relay_holding` (forward queues that held, and
@@ -892,6 +895,23 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
     `+MMHOLD` for a peer with the capability `mm-hold-stall`), so their links to that peer do not hold for 2 more
     seconds. A stalled peer that gives a sign again is not stalled. So a stopped peer holds the client writes of the
     mesh once, for at most about 2 seconds.
+    A link that comes back with a backlog is in catch-up: a link that connects again (a forward link, a partial sync of
+    a peer replica), a link to a peer that was stalled, or a link that did not catch up and whose peer sends ACKs again
+    (`mm_flow_resumes`). The backlog of a cut or a stall can take the link many seconds (10-30 s on a lossy WAN link
+    after a cut of 25 s). In catch-up a link above a mark holds the writes only while the own units that came after the
+    start of the catch-up (own frames, or bytes of own writes in the stream) are more than half of the units that the
+    peer acknowledged since the start; own units while the link is below its marks do not count. Frames of other
+    origins that come after the start (a relay, or the frames that the node applies and sends on in its stream) are
+    backlog of their origins, and their origins hold their own writes. So the writes get about half of the
+    rate of the link in short holds (a write waits for some ACKs, not for the catch-up), the backlog goes down by at
+    least the other half, and the catch-up ends at the latest when the peer acknowledged twice the units of the start. When the units of the start have their ACK
+    and the link is below half of each mark, the catch-up ends and the marks apply again. A forward link in a closed
+    mesh (it carries only the frames of this node) holds only the writes of this node and sends no hold request; the
+    stream to a peer replica (it carries the writes of all origins) and the forward link of a node that relays hold
+    the mesh. A catch-up that holds and gets no ACK for 2 seconds, or whose peer is stalled or loads, stops to hold as
+    above. The guard near the limit that closes a link, the queue limits and the relay hold do not change. INFO:
+    `mm_flow_catchups`, `mm_flow_catchup_links`, `mm_flow_lag_reason:catchup`; log "came back with a backlog" and
+    "catches up again".
 22. Expires. Each node expires keys itself at the absolute TTL of the key. An expire is a delete of the key at the time
     of the TTL: the writes from before the TTL go, the writes after it stay (all types). A node that expires a key
     sends the expire to its peers (`MMEXPIRED <key> <ms>` in an RREPLAY frame), so a peer that has a later TTL (from a
@@ -1321,8 +1341,10 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
     - Keep `repl-timeout` at least 3 times `repl-ping-replica-period` (for example 5 and 30, or the defaults 10 and
       60). An idle primary link gets one PING each `repl-ping-replica-period`: with 10 and 10 the primary links on the
       WAN closed each 12-40 s after the load stopped.
-    - Use client timeouts above the longest hold. After the heal of a cut of 25 s, the catch-up of the links held
-      the writes of all nodes; one write waited 13.5 s (T-412).
+    - Use client timeouts above the longest hold. Before the catch-up budget (note 21, T-412), the catch-up of the
+      links after the heal of a cut of 25 s held the writes of all nodes and one write waited 13.5 s. With a budget
+      that also counted the frames of other origins, one write waited 4.9 s and 8 writes passed a client timeout of
+      15 s; the budget now counts only own units (not measured on the WAN yet).
     - `multi-master-no-forward yes` saves WAN bytes in a full mesh (about 20% measured before T-409; the peers now
       get a marker of about 40 bytes in place of each run of frames of other origins). A plain replica of such a node
       gets all frames and stays a copy of the node.
