@@ -951,26 +951,33 @@ mm_start_two_clusters 3 0 2 0 {tags {"repl external:skip cluster"}} {
         }
         set lost [s -2 mm_cluster_moved_lost]
         set merges [s -4 mm_cluster_merges]
+        set served [s -2 mm_cluster_merges_served]
         set tag [mm_key_in_slot no: $slot]
         for {set i 0} {$i < 20} {incr i} {
             R 2 SET "{$tag}:$i" "no$i"
         }
         assert_equal [expr {$lost + 15}] [s -2 mm_cluster_moved_lost]
         assert_match "*mm_cluster_peer0:*waiting_frames=5,*" [R 2 INFO replication multimaster]
+        assert_equal 1 [s -2 mm_cluster_claim_frozen]
         R 4 CLUSTER ADDSLOTS $slot
         wait_for_condition 1000 50 {
             [mm_cluster_consistent 3 2]
         } else {
             fail "cluster B did not agree on the owner"
         }
-        wait_for_condition 200 100 {
-            [R 4 GET "{$tag}:0"] eq "no0" && [R 4 GET "{$tag}:19"] eq "no19" && [s -4 mm_cluster_merges] > $merges
+        wait_for_condition 300 100 {
+            [s -2 mm_cluster_claim_frozen] == 0 &&
+            [string match "*mm_cluster_peer0:*waiting_frames=0,*" [R 2 INFO replication multimaster]] &&
+            [s -4 mm_cluster_merge] eq "none" && [s -4 mm_repair_queue] == 0
         } else {
-            fail "the new owner did not merge the lost frames: [R 4 INFO replication multimaster]"
+            fail "the repair of the lost frames did not end: [R 2 INFO replication multimaster] [R 4 INFO replication multimaster]"
         }
         for {set i 0} {$i < 20} {incr i} {
             assert_equal "no$i" [R 4 GET "{$tag}:$i"]
         }
+        assert_equal [expr {$lost + 15}] [s -2 mm_cluster_moved_lost]
+        assert {[s -4 mm_cluster_merges] > $merges}
+        assert {[s -2 mm_cluster_merges_served] > $served}
         R 2 CONFIG SET rreplay-pending-max-entries 0
         R 2 CONFIG SET multi-master-peers-map-interval 3600
     }
