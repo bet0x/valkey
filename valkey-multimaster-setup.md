@@ -1164,14 +1164,15 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
     and its own data cover of that origin. The base is the highest clock of a write of that origin that came into the
     data of the relay before the frames of the origin went on the link without a gap, or that came with a merge (AUX
     `mm-data-merged`). The upstream moves its data cover to the data cover of the relay if its own data cover is at the
-    base. The claim holds for one process of the upstream (reply `+MMRELAYDATA <boot>`). A full sync of the upstream
-    from the relay starts the runs again. An older upstream replies with an error and gets no claims.
+    base. The claim holds for one process of the upstream (reply `+MMRELAYDATA <boot>`, asked on each new link before its
+    first frame). A new link before that reply keeps the runs while each of their frames is still in the queue of the
+    link (the queue sends them again to the process that answers). A full sync of the upstream from the relay starts the runs again. An older upstream replies with an error and gets no claims.
     `INFO multimaster`: `data_cover` in each `mm_origin_<n>` line, `mm_data_cover_own`, `mm_data_cover_stream` (1: the stream of the primary raises it),
     `mm_data_cover_unanchored` (direct links without `mm-data-from`), `mm_data_cover_floor_unknown`, `mm_data_epoch`,
     `mm_data_epoch_primary`, `mm_data_cover_link_raises`, `mm_data_cover_merge_raises`, `mm_data_cover_stream_raises`,
     `mm_data_cover_relay_raises` (relay claims that raised a data cover), `mm_data_cover_relay_claims` (claims sent),
     `mm_data_cover_relay_ignored` (entries not taken: another process, no sync, a data cover below the base, or a start
-    that can have lost own frames), `mm_data_cover_aof_records` (`MVCCSTATE DCOVER` records written),
+    that can have lost own frames), `mm_data_cover_relay_runs_kept` (new links that kept the runs before the reply), `mm_data_cover_aof_records` (`MVCCSTATE DCOVER` records written),
     `mm_data_cover_aof_loaded` (records loaded), `mm_data_cover_fresh_asks` (`+MMDATAFRESH` replies), `mm_data_gen` and
     `mm_data_floor` (the tag of this process), `mm_data_gen_synced` (the last gen that is on the disk), `mm_data_tag_clamps` (data covers lowered by a new process of an
     origin), `mm_data_tag_caps` (covers of a replica lowered by its tags for a filtered RDB or `MM-SWITCH`), and
