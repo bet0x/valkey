@@ -9626,17 +9626,6 @@ static int mvccTieBreakMadeOver(const char *tie_break) {
     return len && tie_break[len - 1] == MVCC_TIE_MADE_OVER;
 }
 
-/* Hash of one key clock from its parts: (hash of the database and key, clock, tie-break). 0 if the clock is 0, and 0
- * for a tombstone that a partial write passed (mvccTieBreakMadeOver()): some nodes removed it before the write came. */
-static uint64_t mvccDigestOf(uint64_t key_hash, uint64_t clock, const char *tie_break) {
-    if (clock == 0 || mvccTieBreakMadeOver(tie_break)) return 0;
-    uint64_t parts[3];
-    parts[0] = htonu64(key_hash);
-    parts[1] = htonu64(clock);
-    parts[2] = htonu64(tie_break ? siphash((const uint8_t *)tie_break, strlen(tie_break), mm_digest_seed) : 0);
-    return siphash((const uint8_t *)parts, sizeof(parts), mm_digest_seed);
-}
-
 /* Hash of one key clock: (database and key, clock, tie-break). 0 if the key has no clock. */
 static uint64_t mvccDigestEntry(sds mvcc_key) {
     mvccKeyClockEntry *e = server.mvcc_key_clock ? mvccKcFind(server.mvcc_key_clock, mvcc_key) : NULL;
@@ -9655,12 +9644,6 @@ static void mvccDigestToggle(sds mvcc_key, uint64_t h) {
     if (!mmClusterProto()) return;
     if (mm_slot_digest == NULL) mm_slot_digest = zcalloc(sizeof(uint64_t) * CLUSTER_SLOTS);
     mm_slot_digest[mvccComposedKeySlot(mvcc_key)] ^= h;
-}
-
-/* The hash of one key clock entry (mvccDigestOf()) from the composed key mk of len bytes, for the key clocks of an RDB
- * that a merge into a node with few local keys takes as a whole (rdbLoadMVCCKeyClockBatch()). */
-uint64_t replicationMMKeyClockTermRaw(const char *mk, size_t len, uint64_t ts, const char *tie_break) {
-    return mvccDigestOf(siphash((const uint8_t *)mk, len, mm_digest_seed), ts, tie_break);
 }
 
 static int mvccGcRemoves(uint64_t ts);
@@ -9974,6 +9957,25 @@ int replicationMMKeyClockLoadAdd(dict *d, const char *mk, size_t len, uint64_t t
     return 1;
 }
 
+/* Add a key clock of an RDB and its tie-break (tblen bytes; tb NULL: none) to the key clock table d of a load with one
+ * lookup, as replicationMMKeyClockLoadAdd() and replicationMMKeyClockLoadTieBreak() do. *added is 1 if the key had no
+ * clock in the load before. If term is not NULL it gets the digest term of the entry (mvccKcTerm()): the hashes of the
+ * key and of the shared tie-break are already in the entry, so no hash of the key or of the tie-break is computed again.
+ * Return the tie-break in the table. */
+const char *replicationMMKeyClockLoadEntry(dict *d, const char *mk, size_t len, uint64_t ts, const char *tb, size_t tblen, int *added, uint64_t *term) {
+    mvccKeyClockEntry *e = mvccKcGet(d, mk, len);
+    if (e->has_clock) {
+        if (ts > e->clock) e->clock = ts;
+        *added = 0;
+    } else {
+        mvccKcSetClock(d, e, ts);
+        *added = 1;
+    }
+    if (tb) mvccKcTakeTie(d, e, mvccTieShareLen(tb, tblen));
+    if (term) *term = mvccKcTerm(e);
+    return e->tie_break;
+}
+
 /* Set the tie-break (tblen bytes) of a key clock of an RDB in the key clock table d of a load. Return the tie-break in
  * the table. */
 const char *replicationMMKeyClockLoadTieBreak(dict *d, const char *mk, size_t len, const char *tb, size_t tblen) {
@@ -10096,7 +10098,9 @@ static uint64_t mvccKcWindow(const mvccKeyClockEntry *e) {
     return e->has_clock && !mvccKcMadeOver(e) ? e->clock : 0;
 }
 
-/* mvccDigestOf() with the hash of the key and a shared tie-break (with its hash). */
+/* Hash of one key clock from its parts: (hash of the database and key, clock, shared tie-break with its hash). 0 if the
+ * clock is 0, and 0 for a tombstone that a partial write passed (mvccTieBreakMadeOver()): some nodes removed it before
+ * the write came. */
 static uint64_t mvccKcTermOf(uint64_t key_hash, uint64_t clock, const char *shared_tie) {
     if (clock == 0 || (shared_tie && mvccTieOf(shared_tie)->made_over)) return 0;
     uint64_t parts[3];
@@ -10106,7 +10110,7 @@ static uint64_t mvccKcTermOf(uint64_t key_hash, uint64_t clock, const char *shar
     return siphash((const uint8_t *)parts, sizeof(parts), mm_digest_seed);
 }
 
-/* The hash of the key clock entry e in the digest (mvccDigestOf()), with the kept hashes of the key and of the
+/* The hash of the key clock entry e in the digest (mvccKcTermOf()), with the kept hashes of the key and of the
  * tie-break. */
 static uint64_t mvccKcTerm(const mvccKeyClockEntry *e) {
     return mvccKcTermOf(e->key_hash, e->has_clock ? e->clock : 0, e->tie_break);
@@ -11390,7 +11394,7 @@ static void mvccMarkKeyClockMadeOver(int dbid, robj *key) {
  * not set the key clock, so a key clock that is older is the tombstone of the write that removed the key. The GC of a
  * node can remove that tombstone before the partial write comes, and another node can get the partial write first and
  * keep it. The data is then the same, but the key clocks are not. Thus the tombstone gets a mark at the end of its
- * tie-break: it still refuses the older writes, it has no term in the digests (mvccDigestOf()), and the GC removes it
+ * tie-break: it still refuses the older writes, it has no term in the digests (mvccKcTermOf()), and the GC removes it
  * as the tombstone of a key that does not exist (mvccGcKeyClockScan()). The element entry of the key stays valid: its key
  * clock gets the mark too (mvccGetKeyElems()). The mark goes with the tie-break to the RDB, the AOF and a full sync. */
 void replicationMMOpsMakesKey(int dbid, robj *key, uint64_t ts, const char *tie_break) {
@@ -17366,8 +17370,9 @@ static void mmMergeBulkStart(rdbSaveInfo *rsi) {
 }
 
 /* The name of the next key of a merge load is known before its value loads (rdbLoadRio()). After mmMergeBulkStart()
- * the buckets of the key in the keys of its database and in the key clocks go into the CPU cache while the value
- * loads, for the lookups of mmMergeBulkKey() and the add of the key. */
+ * the buckets of the key in the keys of its database, in the key clocks of the node and in the key clocks of the load
+ * (if it has entries) go into the CPU cache while the value loads, for the lookups of mmMergeBulkKey() and the add of
+ * the key. */
 void replicationMMMergeKeyPrefetch(serverDb *db, sds key) {
     if (!mm_merge_bulk || db == NULL) return;
     hashtableIncrementalFindState state;
@@ -17378,8 +17383,14 @@ void replicationMMMergeKeyPrefetch(serverDb *db, sds key) {
     }
     robj keyobj;
     initStaticStringObject(keyobj, key);
-    hashtableIncrementalFindInit(&state, server.mvcc_key_clock, mvccLookupKey(db->id, &keyobj));
+    sds mk = mvccLookupKey(db->id, &keyobj);
+    hashtableIncrementalFindInit(&state, server.mvcc_key_clock, mk);
     hashtableIncrementalFindStep(&state);
+    dict *own = mm_merge_rsi ? mm_merge_rsi->mvcc_key_clock : NULL;
+    if (own && dictSize(own)) {
+        hashtableIncrementalFindInit(&state, own, mk);
+        hashtableIncrementalFindStep(&state);
+    }
 }
 
 /* The key object for signalModifiedKey() of a key that a bulk load adds: one object for all keys while nothing else
@@ -17394,6 +17405,34 @@ static robj *mmMergeBulkKeyObj(sds key) {
     return mm_merge_bulk_keyobj;
 }
 
+/* The entries of the composed key mk in the key clock tables of the load (own) and of the node (node) of a bulk load,
+ * and if the key is in db: the two lookups and the lookup of the key run in steps that overlap
+ * (hashtableIncrementalFindStep()), so the memory loads of the buckets and of the entries of the large tables do not
+ * wait one after the other. The table of the load is not searched when it is empty. */
+static int mmMergeBulkLookup(serverDb *db, sds key, const sds mk, dict *own, mvccKeyClockEntry **own_entry, mvccKeyClockEntry **node_entry) {
+    hashtableIncrementalFindState find[2];
+    dict *table[2] = {own && dictSize(own) ? own : NULL, server.mvcc_key_clock};
+    int more[2];
+    for (int i = 0; i < 2; i++) {
+        more[i] = table[i] != NULL;
+        if (more[i]) hashtableIncrementalFindInit(&find[i], table[i], mk);
+    }
+    for (int step = 0; step < 2; step++)
+        for (int i = 0; i < 2; i++)
+            if (more[i]) more[i] = hashtableIncrementalFindStep(&find[i]);
+    int local = dbFind(db, key) != NULL;
+    mvccKeyClockEntry **found[2] = {own_entry, node_entry};
+    for (int i = 0; i < 2; i++) {
+        void *entry = NULL;
+        *found[i] = NULL;
+        if (table[i] == NULL) continue;
+        while (more[i]) more[i] = hashtableIncrementalFindStep(&find[i]);
+        if (hashtableIncrementalFindGetResult(&find[i], &entry)) *found[i] = entry;
+    }
+    server.mm_key_state_lookups++;
+    return local;
+}
+
 /* A key of the load of a merge after mmMergeBulkStart() that is not in the tables of the load (it does not merge as one
  * key), not a list, not local (a second key of one name merges as one key, with its peer key clock done) and with a
  * peer key clock (a key without one merges as one key): the node has its peer key clock and tie-break already, so the
@@ -17404,16 +17443,16 @@ static int mmMergeBulkKey(serverDb *db, sds key, robj *val, rdbSaveInfo *rsi) {
     robj keyobj;
     initStaticStringObject(keyobj, key);
     sds lk = mvccLookupKey(db->id, &keyobj);
-    if (dictSize(rsi->mvcc_key_clock) && mvccKcClock(rsi->mvcc_key_clock, lk)) return 0;
-    if (dbFind(db, key) != NULL) return 0;
+    mvccKeyClockEntry *oe, *ce;
+    int local = mmMergeBulkLookup(db, key, lk, rsi->mvcc_key_clock, &oe, &ce);
+    if ((oe && oe->has_clock) || local) return 0;
     if (val->type == OBJ_LIST) {
         sds mk = mvccComposeKey(db->id, &keyobj);
         mmMergeBulkUnadopt(mk, 0);
         sdsfree(mk);
         return 0;
     }
-    mvccKeyClockEntry *ce = mvccKcClock(server.mvcc_key_clock, lk);
-    if (ce == NULL) return 0;
+    if (ce == NULL || !ce->has_clock) return 0;
     if (!mvccGcRemoves(ce->clock) && mm_merge_bulk_open) mm_merge_bulk_open--;
     if (mvccIsCollection(val)) mvccMergeNoteLoadedKey(db->id, key, val);
     mvccMergeNoteChange();

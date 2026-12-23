@@ -1763,15 +1763,17 @@ static int rdbLoadMVCCKeyClockBatch(rdbSaveInfo *rsi, sds raw) {
         uint32_t tb = ntohl(tb_be);
         size_t tblen = tb ? tb - 1 : 0;
         if ((size_t)(end - p) < keylen || (size_t)(end - p) - keylen < tblen) return C_ERR;
-        uint64_t ts = ntohu64(ts_be);
-        int added = rdbSaveInfoAddMVCCKeyClock(rsi, p, keylen, ts);
-        const char *tie_break = tb ? rdbSaveInfoSetMVCCKeyTieBreak(rsi, p, keylen, p + keylen, tblen) : NULL;
+        uint64_t ts = ntohu64(ts_be), term = 0;
+        if (ts > rsi->mvcc_clock) rsi->mvcc_clock = ts;
+        int added;
+        const char *tie_break = replicationMMKeyClockLoadEntry(rsi->mvcc_key_clock, p, keylen, ts, tb ? p + keylen : NULL,
+                                                               tblen, &added, bulk ? &term : NULL);
         if (bulk && (!added || ts == 0)) {
             rsi->mvcc_kc_no_bulk = 1;
             bulk = 0;
         }
         if (bulk) {
-            rsi->mvcc_kc_digest ^= replicationMMKeyClockTermRaw(p, keylen, ts, tie_break);
+            rsi->mvcc_kc_digest ^= term;
             if (!replicationMMGcRemoves(ts)) rsi->mvcc_kc_kept++;
             if (tie_break && tie_break[0] == '~') {
                 if (rsi->mvcc_kc_folds == NULL) {
