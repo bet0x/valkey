@@ -5275,7 +5275,10 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
             initStaticStringObject(keyobj, key);
 
             /* Add the new object in the hash table */
-            int added = dbAddRDBLoad(db, key, &val);
+            uint64_t key_hash;
+            int added = (rdbflags & RDBFLAGS_MM_MERGE) && replicationMMMergeKeyHash(db, key, &key_hash)
+                            ? dbAddRDBLoadWithHash(db, key, key_hash, &val)
+                            : dbAddRDBLoad(db, key, &val);
             server.rdb_last_load_keys_loaded++;
             if (!added) {
                 if (rdbflags & RDBFLAGS_ALLOW_DUP) {

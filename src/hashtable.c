@@ -1611,6 +1611,12 @@ void dismissHashtable(hashtable *ht) {
 
 /* Returns true if an entry was found matching the key. Also points *found to it,
  * if found is provided. Returns false if no matching entry was found. */
+/* Returns the hash of a key in the hash table: the value that the ...WithHash
+ * functions take. All tables of one type give the same hash for a key. */
+uint64_t hashtableHashKey(hashtable *ht, const void *key) {
+    return hashKey(ht, key);
+}
+
 bool hashtableFind(hashtable *ht, const void *key, void **found) {
     if (hashtableSize(ht) == 0) return false;
     uint64_t hash = hashKey(ht, key);
@@ -1688,8 +1694,13 @@ bool hashtableAddOrFind(hashtable *ht, void *entry, void **existing) {
  *     }
  */
 bool hashtableFindPositionForInsert(hashtable *ht, void *key, hashtablePosition *pos, void **existing) {
+    return hashtableFindPositionForInsertWithHash(ht, key, hashKey(ht, key), pos, existing);
+}
+
+/* Like hashtableFindPositionForInsert(), with the hash of the key that the caller
+ * computed before with hashtableHashKey() on a table of the same type. */
+bool hashtableFindPositionForInsertWithHash(hashtable *ht, void *key, uint64_t hash, hashtablePosition *pos, void **existing) {
     position *p = positionFromOpaque(pos);
-    uint64_t hash = hashKey(ht, key);
     int pos_in_bucket, table_index;
     bucket *b = findBucket(ht, hash, key, &pos_in_bucket, NULL);
     if (b != NULL) {
@@ -1892,6 +1903,12 @@ void hashtableTwoPhasePopDelete(hashtable *ht, hashtablePosition *pos) {
  * are complete. Finally, if necessary, call hashtableIncrementalFindGetResult.
  */
 void hashtableIncrementalFindInit(hashtableIncrementalFindState *state, hashtable *ht, const void *key) {
+    hashtableIncrementalFindInitWithHash(state, ht, key, hashtableSize(ht) == 0 ? 0 : hashKey(ht, key));
+}
+
+/* Like hashtableIncrementalFindInit(), with the hash of the key that the caller
+ * computed before with hashtableHashKey() on a table of the same type. */
+void hashtableIncrementalFindInitWithHash(hashtableIncrementalFindState *state, hashtable *ht, const void *key, uint64_t hash) {
     incrementalFind *data = incrementalFindFromOpaque(state);
     if (hashtableSize(ht) == 0) {
         data->state = HASHTABLE_NOT_FOUND;
@@ -1900,7 +1917,7 @@ void hashtableIncrementalFindInit(hashtableIncrementalFindState *state, hashtabl
         data->bucket = NULL;
         data->hashtable = ht;
         data->key = key;
-        data->hash = hashKey(ht, key);
+        data->hash = hash;
     }
 }
 

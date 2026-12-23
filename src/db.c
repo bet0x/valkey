@@ -299,11 +299,14 @@ int getCachedKeySlot(sds key) {
  * since it is not useful in this context.
  *
  * The function returns 1 if the key was added to the database; otherwise, 0 is returned.
+ * With hash (not NULL), the hash of the key from hashtableHashKey() on the keys
+ * table of the database is not computed again (dbAddRDBLoadWithHash()).
  */
-int dbAddRDBLoad(serverDb *db, sds key, robj **valref) {
+static int dbAddRDBLoadGeneric(serverDb *db, sds key, const uint64_t *hash, robj **valref) {
     int dict_index = getKVStoreIndexForKey(key);
     hashtablePosition pos;
-    if (!kvstoreHashtableFindPositionForInsert(db->keys, dict_index, key, &pos, NULL)) {
+    if (!(hash ? kvstoreHashtableFindPositionForInsertWithHash(db->keys, dict_index, key, *hash, &pos, NULL)
+               : kvstoreHashtableFindPositionForInsert(db->keys, dict_index, key, &pos, NULL))) {
         return 0;
     }
     robj *val = *valref;
@@ -321,6 +324,16 @@ int dbAddRDBLoad(serverDb *db, sds key, robj **valref) {
 
     *valref = val;
     return 1;
+}
+
+int dbAddRDBLoad(serverDb *db, sds key, robj **valref) {
+    return dbAddRDBLoadGeneric(db, key, NULL, valref);
+}
+
+/* dbAddRDBLoad() with the hash of the key that a multi-master merge load
+ * computed once for each key. */
+int dbAddRDBLoadWithHash(serverDb *db, sds key, uint64_t hash, robj **valref) {
+    return dbAddRDBLoadGeneric(db, key, &hash, valref);
 }
 
 /* Overwrite an existing key with a new value.

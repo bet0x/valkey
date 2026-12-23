@@ -10745,6 +10745,14 @@ static int mm_merge_bulk_candidate = 0;
 static int mm_merge_bulk_decided = 0;
 static int mm_merge_bulk = 0;
 static robj *mm_merge_bulk_keyobj = NULL;
+static struct {
+    sds key;
+    serverDb *db;
+    int has_key_hash;
+    uint64_t key_hash;
+    uint64_t mk_hash;
+} mm_merge_pf = {NULL, NULL, 0, 0, 0};
+static uint64_t mmMergeOwnHash(dict *own, sds mk);
 static unsigned long long mm_merge_bulk_open = 0;
 static long long mm_merge_keys_count = 0;
 static void mmMergeBulkStart(rdbSaveInfo *rsi);
@@ -11102,6 +11110,7 @@ int replicationMVCCMergeLoadedKey(serverDb *db, sds key, robj **valp, long long 
  * key clock becomes 0 (done): the steps after the load do not visit it, and the clients can write it
  * (mmMergeKeyHold()). Then the events of the clients run if they are due. */
 void replicationMVCCMergeKeyEnd(void) {
+    mm_merge_pf.key = NULL;
     rdbSaveInfo *rsi = mm_merge_done_rsi;
     mm_merge_done_rsi = NULL;
     if (rsi && rsi->mvcc_key_clock) {
@@ -14258,6 +14267,14 @@ static int mvccDecodeTtlHistory(const char **p, const char *end, mvccKeyElems *e
     return 1;
 }
 
+/* The size for the table of the element clocks of an element entry that has n elements in left bytes: n, but not more
+ * than the elements that left bytes can hold (a name length, a clock and a tie-break length for each), so a damaged
+ * count does not size a large table. */
+static unsigned long mvccDecodeElemsCap(uint32_t n, size_t left) {
+    size_t most = left / (sizeof(uint32_t) + sizeof(uint64_t) + sizeof(uint16_t));
+    return n < most ? n : (unsigned long)most;
+}
+
 /* Decode one mvcc-elems-N AUX value. Return NULL if it is not valid. */
 static mvccKeyElems *mvccDecodeKeyElems(sds blob, sds *mvcc_key) {
     const char *p = blob, *end = blob + sdslen(blob);
@@ -14270,6 +14287,7 @@ static mvccKeyElems *mvccDecodeKeyElems(sds blob, sds *mvcc_key) {
     e->type = -1;
     int ok = mvccDecodeClock(&p, end, &e->key) && mvccDecodeClock(&p, end, &e->reset) && mvccDecodeClock(&p, end, &e->meta) &&
              mvccDecodeBytes(&p, end, &len_be, sizeof(len_be));
+    if (ok && ntohl(len_be) > 1) dictExpand(e->elems, mvccDecodeElemsCap(ntohl(len_be), (size_t)(end - p)));
     for (uint32_t i = 0, n = ok ? ntohl(len_be) : 0; ok && i < n; i++) {
         replicationMMMergeYield(1);
         uint32_t nlen_be;
@@ -17314,15 +17332,23 @@ static void mvccMergeKeepLocalValue(int dbid, robj *keyobj, int ttl_peer, const 
  * with its field TTL registers and the writes of the last-ID register of a stream that are newer than the reset clock
  * (not the consumer group clocks). The TTL clock and the TTL of the TTL write (expire) are the newer ones. Without a peer entry, the key gets an
  * entry only if it needs one: a TTL clock that is newer than the value clock, or a missing key with a known type (type,
- * exists). */
-static void mvccMergeTakePeerValue(int dbid, robj *keyobj, const mvccKeyElems *pe, const mvccClock *value, const mvccClock *meta, long long expire, int type, int exists) {
+ * exists). With move, the element clocks and the field TTL registers of pe go to the new entry without a copy, and pe
+ * keeps none: the caller removes pe from the peer entries (mvccMergeLoadedKeyFast()). */
+static void mvccMergeTakePeerValue(int dbid, robj *keyobj, mvccKeyElems *pe, int move, const mvccClock *value, const mvccClock *meta, long long expire, int type, int exists) {
     mvccDropKeyElems(dbid, keyobj);
     mvccSetKeyClockAndTieBreak(dbid, keyobj, value->ts, value->tie_break);
     if (value->ts > server.mvcc_clock) server.mvcc_clock = value->ts;
     int meta_newer = mvccClockIsNewer(meta->ts, meta->tie_break, value) && mvccClockChanges(meta->ts, meta->tie_break, value);
     if (pe == NULL && !meta_newer && (type < 0 || exists)) return;
     mvccKeyElems *e = mvccGetKeyElems(dbid, keyobj, 1);
-    if (pe) {
+    if (pe && move) {
+        mvccClockSet(&e->reset, pe->reset.ts, pe->reset.tie_break);
+        dict *elems = e->elems, *fttl = e->fttl;
+        e->elems = pe->elems;
+        e->fttl = pe->fttl;
+        pe->elems = elems;
+        pe->fttl = fttl;
+    } else if (pe) {
         mvccClockSet(&e->reset, pe->reset.ts, pe->reset.tie_break);
         dictIterator *di = dictGetIterator(pe->elems);
         dictEntry *de;
@@ -17333,8 +17359,11 @@ static void mvccMergeTakePeerValue(int dbid, robj *keyobj, const mvccKeyElems *p
             dictAdd(e->elems, sdsdup(dictGetKey(de)), c);
         }
         dictReleaseIterator(di);
+    }
+    if (pe) {
         if (pe->fttl) {
-            di = dictGetIterator(pe->fttl);
+            dictEntry *de;
+            dictIterator *di = dictGetIterator(pe->fttl);
             while ((de = dictNext(di)) != NULL) {
                 mvccFieldTtl *r = dictGetVal(de);
                 mvccFieldTtlSet(e, dictGetKey(de), r->clock.ts, r->clock.tie_break, r->expire);
@@ -17452,7 +17481,7 @@ static int mvccMergeLoadedKey(serverDb *db, sds key, robj *val, long long *expir
     mvccClock meta = ttl_peer ? pm : lm;
     char *mtb = meta.tie_break ? zstrdup(meta.tie_break) : NULL;
     meta.tie_break = mtb;
-    mvccMergeTakePeerValue(db->id, keyobj, pe, &pv, &meta, ttl_peer ? preg : lreg, val->type, 1);
+    mvccMergeTakePeerValue(db->id, keyobj, pe, 0, &pv, &meta, ttl_peer ? preg : lreg, val->type, 1);
     zfree(mtb);
     mvccMergeTakePeerList(db->id, keyobj, val, rsi);
     if (fold.ts) mvccStampFoldClock(db->id, keyobj, fold.ts, fold.tie_break, local == NULL, 1);
@@ -17498,11 +17527,12 @@ static void mmMergeBulkUnadopt(sds mk, int done) {
  * tombstone, mvccMergeTombstone()). The keys with more work get their peer key clocks back in the tables of the load
  * and merge one by one (mmMergeBulkUnadopt()): the local keys and the keys that clients wrote before (mm_merge_touched;
  * their local key clocks go to the new tables), the keys with a fold tie-break, a peer log of partial writes, a peer
- * element entry or a peer list state. The events of the clients run between these keys. The tombstones count as changes of the merge
- * after the load, as their merge steps count them: the key clocks that the GC of the node does not remove, less those of
- * the keys that the load adds or that merge one by one (mm_merge_bulk_open). Without the digest terms of all key clocks
- * (the older format of the key clocks, a key clock 0, two clocks of one key) or with DEBUG MM-MERGE-PER-KEY 1, each key
- * merges as one key in key clock tables that are sized for the load. */
+ * element entry or a peer list state; the tables of the load get the size for these keys first. The events of the
+ * clients run between these keys. The tombstones count as changes of the merge after the load, as their merge steps
+ * count them: the key clocks that the GC of the node does not remove, less those of the keys that the load adds or that
+ * merge one by one (mm_merge_bulk_open). Without the digest terms of all key clocks (the older format of the key
+ * clocks, a key clock 0, two clocks of one key) or with DEBUG MM-MERGE-PER-KEY 1, each key merges as one key in key
+ * clock tables that are sized for the load. */
 static void mmMergeBulkStart(rdbSaveInfo *rsi) {
     if (mm_merge_bulk_decided || rsi == NULL) return;
     mm_merge_bulk_decided = 1;
@@ -17548,6 +17578,9 @@ static void mmMergeBulkStart(rdbSaveInfo *rsi) {
         }
     }
     mvccBuildPeerKeyElems(rsi);
+    size_t more = (mvcc_peer_ops ? dictSize(mvcc_peer_ops) : 0) + (mvcc_peer_elems ? dictSize(mvcc_peer_elems) : 0) +
+                  (rsi->mm_list_aux ? listLength(rsi->mm_list_aux) : 0);
+    if (more) hashtableTryExpand(rsi->mvcc_key_clock, dictSize(rsi->mvcc_key_clock) + more);
     dict *peer[2] = {mvcc_peer_ops, mvcc_peer_elems};
     for (int i = 0; i < 2; i++) {
         if (peer[i] == NULL) continue;
@@ -17581,25 +17614,47 @@ static void mmMergeBulkStart(rdbSaveInfo *rsi) {
 /* The name of the next key of a merge load is known before its value loads (rdbLoadRio()). After mmMergeBulkStart()
  * the buckets of the key in the keys of its database, in the key clocks of the node and in the key clocks of the load
  * (if it has entries) go into the CPU cache while the value loads, for the lookups of mmMergeBulkKey() and the add of
- * the key. */
+ * the key. The hash of the key in the keys table and the hash of its composed key in the key clock tables are computed
+ * here one time: the lookups (mmMergeBulkLookup()) and the add (replicationMMMergeKeyHash()) use them again. */
 void replicationMMMergeKeyPrefetch(serverDb *db, sds key) {
+    mm_merge_pf.key = NULL;
     if (!mm_merge_bulk || db == NULL) return;
     hashtableIncrementalFindState state;
     hashtable *keys = kvstoreGetHashtable(db->keys, getKVStoreIndexForKey(key));
+    mm_merge_pf.key = key;
+    mm_merge_pf.db = db;
+    mm_merge_pf.has_key_hash = keys != NULL;
     if (keys) {
-        hashtableIncrementalFindInit(&state, keys, key);
+        mm_merge_pf.key_hash = hashtableHashKey(keys, key);
+        hashtableIncrementalFindInitWithHash(&state, keys, key, mm_merge_pf.key_hash);
         hashtableIncrementalFindStep(&state);
     }
     robj keyobj;
     initStaticStringObject(keyobj, key);
     sds mk = mvccLookupKey(db->id, &keyobj);
-    hashtableIncrementalFindInit(&state, server.mvcc_key_clock, mk);
+    mm_merge_pf.mk_hash = hashtableHashKey(server.mvcc_key_clock, mk);
+    hashtableIncrementalFindInitWithHash(&state, server.mvcc_key_clock, mk, mm_merge_pf.mk_hash);
     hashtableIncrementalFindStep(&state);
     dict *own = mm_merge_rsi ? mm_merge_rsi->mvcc_key_clock : NULL;
     if (own && dictSize(own)) {
-        hashtableIncrementalFindInit(&state, own, mk);
+        hashtableIncrementalFindInitWithHash(&state, own, mk, mmMergeOwnHash(own, mk));
         hashtableIncrementalFindStep(&state);
     }
+}
+
+/* The hash of the composed key mk in the key clock table of the load (own): the hash that the prefetch computed with the
+ * key clock table of the node, if both tables have one type. */
+static uint64_t mmMergeOwnHash(dict *own, sds mk) {
+    if (hashtableGetType(own) == hashtableGetType(server.mvcc_key_clock)) return mm_merge_pf.mk_hash;
+    return hashtableHashKey(own, mk);
+}
+
+/* The hash of key in the keys table of its database that the prefetch of the key computed (replicationMMMergeKeyPrefetch()),
+ * for the add of the key (dbAddRDBLoadWithHash()). Return 0 if there is none. */
+int replicationMMMergeKeyHash(serverDb *db, sds key, uint64_t *hash) {
+    if (mm_merge_pf.key != key || mm_merge_pf.db != db || !mm_merge_pf.has_key_hash) return 0;
+    *hash = mm_merge_pf.key_hash;
+    return 1;
 }
 
 /* The key object for signalModifiedKey() of a key that a bulk load adds: one object for all keys while nothing else
@@ -17615,31 +17670,47 @@ static robj *mmMergeBulkKeyObj(sds key) {
 }
 
 /* The entries of the composed key mk in the key clock tables of the load (own) and of the node (node) of a bulk load,
- * and if the key is in db: the two lookups and the lookup of the key run in steps that overlap
- * (hashtableIncrementalFindStep()), so the memory loads of the buckets and of the entries of the large tables do not
- * wait one after the other. The table of the load is not searched when it is empty. */
+ * and if the key is in db: the three lookups run in steps that overlap (hashtableIncrementalFindStep()), so the memory
+ * loads of the buckets and of the entries of the large tables do not wait one after the other. The table of the load
+ * is not searched when it is empty. The lookups use the hashes that the prefetch of the key computed
+ * (replicationMMMergeKeyPrefetch()), else they compute them. */
 static int mmMergeBulkLookup(serverDb *db, sds key, const sds mk, dict *own, mvccKeyClockEntry **own_entry, mvccKeyClockEntry **node_entry) {
-    hashtableIncrementalFindState find[2];
-    dict *table[2] = {own && dictSize(own) ? own : NULL, server.mvcc_key_clock};
-    int more[2];
-    for (int i = 0; i < 2; i++) {
+    hashtableIncrementalFindState find[3];
+    hashtable *keys = kvstoreGetHashtable(db->keys, getKVStoreIndexForKey(key));
+    hashtable *table[3] = {own && dictSize(own) ? own : NULL, server.mvcc_key_clock, keys};
+    int hashed = mm_merge_pf.key == key && mm_merge_pf.db == db;
+    uint64_t hash[3] = {0, 0, 0};
+    if (hashed) {
+        hash[1] = mm_merge_pf.mk_hash;
+        if (table[0]) hash[0] = mmMergeOwnHash(table[0], mk);
+        if (keys && mm_merge_pf.has_key_hash) hash[2] = mm_merge_pf.key_hash;
+    }
+    int more[3];
+    for (int i = 0; i < 3; i++) {
         more[i] = table[i] != NULL;
-        if (more[i]) hashtableIncrementalFindInit(&find[i], table[i], mk);
+        if (!more[i]) continue;
+        const void *k = i == 2 ? (const void *)key : (const void *)mk;
+        if (hashed && (i < 2 || mm_merge_pf.has_key_hash))
+            hashtableIncrementalFindInitWithHash(&find[i], table[i], k, hash[i]);
+        else
+            hashtableIncrementalFindInit(&find[i], table[i], k);
     }
-    for (int step = 0; step < 2; step++)
-        for (int i = 0; i < 2; i++)
-            if (more[i]) more[i] = hashtableIncrementalFindStep(&find[i]);
-    int local = dbFind(db, key) != NULL;
-    mvccKeyClockEntry **found[2] = {own_entry, node_entry};
-    for (int i = 0; i < 2; i++) {
-        void *entry = NULL;
-        *found[i] = NULL;
-        if (table[i] == NULL) continue;
-        while (more[i]) more[i] = hashtableIncrementalFindStep(&find[i]);
-        if (hashtableIncrementalFindGetResult(&find[i], &entry)) *found[i] = entry;
+    int pending = 1;
+    while (pending) {
+        pending = 0;
+        for (int i = 0; i < 3; i++)
+            if (more[i]) {
+                more[i] = hashtableIncrementalFindStep(&find[i]);
+                pending |= more[i];
+            }
     }
+    void *found[3] = {NULL, NULL, NULL};
+    for (int i = 0; i < 3; i++)
+        if (table[i] && !hashtableIncrementalFindGetResult(&find[i], &found[i])) found[i] = NULL;
+    *own_entry = found[0];
+    *node_entry = found[1];
     server.mm_key_state_lookups++;
-    return local;
+    return found[2] != NULL;
 }
 
 /* A key of the load of a merge after mmMergeBulkStart() that is not in the tables of the load (it does not merge as one
@@ -17705,6 +17776,20 @@ static int mvccMergeNoLocalState(serverDb *db, robj *keyobj, sds mk) {
            !mmOpsMergeHasKey(db->id, objectGetVal(keyobj), sdslen(objectGetVal(keyobj))) && !mmListHasState(mk, sdslen(mk));
 }
 
+/* The fast path of the merge of a collection val (mvccMergeLoadedKeyFast()) can move the element clocks of its valid
+ * peer entry pe (value clock pv, TTL clock pm) to the key, not copy them, if nothing reads pe after the take: the key
+ * clock after the take (the newer of pv and pm, mvccMergeTakePeerValue()) is the peer key clock of pe. Then the step of
+ * the peer key clock at the end of the key (mvccMergePeerKeyClock()) has no work: the peer key clock is not newer, and a
+ * loaded collection (mvcc_merge_loaded) is not a tombstone of the peer. So the peer key clock is done at once, and pe
+ * goes from the peer entries. The other readers of the peer entries test pe against the peer key clock, which is done
+ * (0) then (mvccMergeKeySide(), mvccMergeCollection(), mvccMergeLocalTombstoneNewer()), or read only the keys with a
+ * peer log (replicationMMPeerElemsAfter()), which do not take the fast path. Return 1 if pe moves. */
+static int mvccMergePeerEntryMoves(const mvccKeyElems *pe, robj *val, const mvccClock *pv, const mvccClock *pm) {
+    if (!mvccIsCollection(val)) return 0;
+    int meta_newer = mvccClockIsNewer(pm->ts, pm->tie_break, pv) && mvccClockChanges(pm->ts, pm->tie_break, pv);
+    return mvccClockEqual(meta_newer ? pm : pv, &pe->key);
+}
+
 /* The fast path of the merge of a key of the peer RDB without local state (mvccMergeNoLocalState()) and without a
  * peer log of partial writes: the key takes the peer value with its clocks, as mvccMergeLoadedKey() does for such a
  * key, without the compare of the two sides. A list (its list state can merge after the load), a key without a peer
@@ -17746,11 +17831,18 @@ static int mvccMergeLoadedKeyFast(serverDb *db, sds key, robj *val, long long *e
         mvccClock meta = pm;
         char *mtb = meta.tie_break ? zstrdup(meta.tie_break) : NULL;
         meta.tie_break = mtb;
-        mvccMergeTakePeerValue(db->id, heapkey, pe, &pv, &meta, preg, val->type, 1);
+        int move = mvccMergePeerEntryMoves(pe, val, &pv, &pm);
+        mvccMergeTakePeerValue(db->id, heapkey, pe, move, &pv, &meta, preg, val->type, 1);
         zfree(mtb);
-        mm_merge_done_rsi = rsi;
-        mm_merge_done_db = db->id;
-        mm_merge_done_key = sdscpylen(mm_merge_done_key ? mm_merge_done_key : sdsempty(), key, sdslen(key));
+        if (move) {
+            dictDelete(mvcc_peer_elems, mk);
+            server.mm_merge_elems_moved++;
+            *clockp = 0;
+        } else {
+            mm_merge_done_rsi = rsi;
+            mm_merge_done_db = db->id;
+            mm_merge_done_key = sdscpylen(mm_merge_done_key ? mm_merge_done_key : sdsempty(), key, sdslen(key));
+        }
     } else {
         mvccSetKeyClockAndTieBreak(db->id, heapkey, pv.ts, pv.tie_break);
         if (pv.ts > server.mvcc_clock) server.mvcc_clock = pv.ts;
@@ -17802,7 +17894,7 @@ static int mvccMergeTombstone(int dbid, robj *keyobj, const rdbSaveInfo *rsi, sd
     mvccClock meta = ttl_peer ? pm : lm;
     char *mtb = meta.tie_break ? zstrdup(meta.tie_break) : NULL;
     meta.tie_break = mtb;
-    mvccMergeTakePeerValue(dbid, keyobj, pe, &pv, &meta, final_expire, -1, 0);
+    mvccMergeTakePeerValue(dbid, keyobj, pe, 0, &pv, &meta, final_expire, -1, 0);
     zfree(mtb);
     mvccMergeTakePeerList(dbid, keyobj, NULL, rsi);
     return local != NULL;

@@ -151,12 +151,14 @@ void dismissHashtable(hashtable *ht);
 void hashtableSetCanAbortShrink(bool can_abort);
 
 /* Entries */
+uint64_t hashtableHashKey(hashtable *ht, const void *key);
 bool hashtableFind(hashtable *ht, const void *key, void **found);
 uint32_t hashtableFindBatch(hashtable *ht, int numkeys, const void **keys, void **found_entries);
 void **hashtableFindRef(hashtable *ht, const void *key);
 bool hashtableAdd(hashtable *ht, void *entry);
 bool hashtableAddOrFind(hashtable *ht, void *entry, void **existing);
 bool hashtableFindPositionForInsert(hashtable *ht, void *key, hashtablePosition *position, void **existing);
+bool hashtableFindPositionForInsertWithHash(hashtable *ht, void *key, uint64_t hash, hashtablePosition *position, void **existing);
 void hashtableInsertAtPosition(hashtable *ht, void *entry, hashtablePosition *position);
 bool hashtablePop(hashtable *ht, const void *key, void **popped);
 bool hashtableDelete(hashtable *ht, const void *key);
@@ -164,6 +166,7 @@ void **hashtableTwoPhasePopFindRef(hashtable *ht, const void *key, hashtablePosi
 void hashtableTwoPhasePopDelete(hashtable *ht, hashtablePosition *position);
 bool hashtableReplaceReallocatedEntry(hashtable *ht, const void *old_entry, void *new_entry);
 void hashtableIncrementalFindInit(hashtableIncrementalFindState *state, hashtable *ht, const void *key);
+void hashtableIncrementalFindInitWithHash(hashtableIncrementalFindState *state, hashtable *ht, const void *key, uint64_t hash);
 bool hashtableIncrementalFindStep(hashtableIncrementalFindState *state);
 bool hashtableIncrementalFindGetResult(hashtableIncrementalFindState *state, void **found);
 

@@ -2873,6 +2873,7 @@ struct valkeyServer {
     unsigned long long mm_merge_fast_keys;                       /* Keys of merges without local state, taken without the compare of the two sides. */
     unsigned long long mm_merge_bulk_loads;                      /* Merges into a node with few keys that took the key clocks of the peer RDB as a whole. */
     unsigned long long mm_merge_bulk_keys;                       /* Keys of these merges added without a merge step of their own. */
+    unsigned long long mm_merge_elems_moved;                     /* Peer element entries that a merge moved to a key without a copy. */
     unsigned long long mm_merge_hold_lazy_frees;                 /* Tables of the keys on hold of a merge freed in the lazy free thread. */
     unsigned long long mm_kept_replica_psyncs;                   /* PSYNCs accepted with the ID that a replica followed when a merge changed the
                                                                     ID of this node (the primary of this node, not disconnected by the merge). */
@@ -4367,6 +4368,7 @@ void replicationMVCCMergeKeyEnd(void);
 int replicationMMMergeBulkCandidate(void);
 int replicationMMGcRemoves(uint64_t ts);
 void replicationMMMergeKeyPrefetch(serverDb *db, sds key);
+int replicationMMMergeKeyHash(serverDb *db, sds key, uint64_t *hash);
 void replicationMVCCSetKeyClock(int dbid, robj *key, uint64_t ts);
 int replicationMVCCMergeLoadedKey(serverDb *db, sds key, robj **valp, long long *expire, rdbSaveInfo *rsi);
 void refreshGoodReplicasCount(void);
@@ -5009,6 +5011,7 @@ int objectSetLRUOrLFU(robj *val, long long lfu_freq, long long lru_idle_secs);
 
 void dbAdd(serverDb *db, robj *key, robj **valref);
 int dbAddRDBLoad(serverDb *db, sds key, robj **valref);
+int dbAddRDBLoadWithHash(serverDb *db, sds key, uint64_t hash, robj **valref);
 void dbReplaceValue(serverDb *db, robj *key, robj **valref);
 
 #define SETKEY_KEEPTTL 1

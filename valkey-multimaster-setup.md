@@ -40,7 +40,8 @@ Implemented behavior in this branch includes:
    does, and merges one by one only the local keys, the keys that clients write during the merge and the keys with
    element clocks, a list state or a log of partial writes: `mm_merge_bulk_loads` (such merges) and
    `mm_merge_bulk_keys` (keys added without a merge of their own). `DEBUG MM-MERGE-PER-KEY 1` turns this off (a test
-   switch). At the end of a merge, a table of more than
+   switch). A hash, set or sorted set without local state takes the element clocks of the peer without a copy when
+   the key clock after the merge is the peer key clock (`mm_merge_elems_moved`). At the end of a merge, a table of more than
    64 keys on hold is freed in the lazy free thread (`mm_merge_hold_lazy_frees`). A disk-based merge does not flush the
    received RDB file to the disk: the node removes the file after the merge.
 6. A convergence check: the nodes compare digests of their LWW clocks and of the content of lists, hashes, sets,

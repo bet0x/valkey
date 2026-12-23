@@ -914,6 +914,13 @@ bool kvstoreHashtableFindPositionForInsert(kvstore *kvs, int didx, void *key, ha
     return hashtableFindPositionForInsert(ht, key, position, existing);
 }
 
+/* Like kvstoreHashtableFindPositionForInsert(), with the hash of the key from
+ * hashtableHashKey() on a hashtable of this kvstore. */
+bool kvstoreHashtableFindPositionForInsertWithHash(kvstore *kvs, int didx, void *key, uint64_t hash, hashtablePosition *position, void **existing) {
+    hashtable *ht = createHashtableIfNeeded(kvs, didx);
+    return hashtableFindPositionForInsertWithHash(ht, key, hash, position, existing);
+}
+
 /* Must be used together with kvstoreHashtableFindPositionForInsert, with returned
  * position and with the same didx. */
 void kvstoreHashtableInsertAtPosition(kvstore *kvs, int didx, void *entry, void *position) {

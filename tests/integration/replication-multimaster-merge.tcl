@@ -2627,6 +2627,71 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 }
 }
 
+# The KEY items of the MVCC state of the base of the last AOF rewrite of r (mm_bulk_aof_state()) for the keys that
+# start with prefix.
+proc mm_bulk_aof_keys {r prefix} {
+    set keys {}
+    foreach i [mm_bulk_aof_state $r] {
+        if {[lindex $i 0] eq {KEY} && [string first $prefix [string range [lindex $i 1] 8 end]] == 0} { lappend keys $i }
+    }
+    return $keys
+}
+
+# A merge into a node without data moves the element clocks and the field TTL registers of the peer element entries of
+# collections to the keys, without a copy (mm_merge_elems_moved), if the key clock after the take is the peer key clock
+# (em:h, em:s, em:z). A hash with a field TTL write as its last write (em:t) gets a copy. The keys then have the same
+# key clocks, element clocks and field TTL registers as on the peer, and an element write after the load uses the
+# element clocks.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 appendonly yes aof-use-rdb-preamble no}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 appendonly yes aof-use-rdb-preamble no}} {
+    set A [srv -1 client]
+    set A_host [srv -1 host]
+    set A_port [srv -1 port]
+    set B [srv 0 client]
+
+    test {MM merge: a merge into a node without data moves the element clocks of the peer to the keys, as on the peer} {
+        $A eval {
+            for i=1,200 do
+                server.call('hset','em:h:'..i,'f1','a','f2','b','f3','c','f4','d')
+                server.call('hpexpire','em:h:'..i,100000000,'FIELDS',1,'f4')
+                server.call('hset','em:h:'..i,'f2','B')
+                server.call('hdel','em:h:'..i,'f3')
+                server.call('hset','em:t:'..i,'f1','a','f2','b')
+                server.call('hpexpire','em:t:'..i,100000000,'FIELDS',1,'f2')
+                server.call('sadd','em:s:'..i,'a','b','c')
+                server.call('srem','em:s:'..i,'b')
+                server.call('zadd','em:z:'..i,1,'a',2,'b')
+                server.call('zincrby','em:z:'..i,5,'a')
+            end
+            for i=1,2000 do server.call('set','em:str:'..i,i) end
+        } 0
+        $B replicaof add $A_host $A_port
+        mm_bulk_wait_merged $A $B
+        assert_equal 1 [status $B mm_merge_bulk_loads]
+        assert_equal 600 [status $B mm_merge_elems_moved]
+        wait_for_digest_match [list $A $B]
+        assert_equal OK [$B debug mm-digest-check]
+        foreach n [list $A $B] {
+            waitForBgrewriteaof $n
+            $n bgrewriteaof
+            waitForBgrewriteaof $n
+        }
+        set as [mm_bulk_aof_keys $A em:]
+        set bs [mm_bulk_aof_keys $B em:]
+        assert_equal 2800 [llength $as]
+        assert_equal $as $bs
+        assert_equal {f1 f2 f4} [lsort [$B hkeys em:h:7]]
+        assert_equal {B} [$B hmget em:h:7 f2]
+        $B hset em:h:7 f2 x
+        $B srem em:s:7 a
+        $B zadd em:z:7 9 b
+        assert_equal OK [$B debug mm-digest-check]
+        assert_equal {x} [$B hmget em:h:7 f2]
+        assert_equal {c} [$B smembers em:s:7]
+    }
+}
+}
+
 # Local keys and client writes during a bulk load (a merge into a node with few local keys that takes the key clocks
 # of the peer as a whole): local keys from before the merge (also keys that the peer has, with older clocks), a write
 # before the first key (the key clocks of the AUX fields load), a write of a key that the load did not add yet, of a
