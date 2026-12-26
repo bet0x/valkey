@@ -15,6 +15,7 @@ struct serverDb;
 struct serverCommand;
 struct serverObject;
 struct rdbSaveInfo;
+struct scriptingEngine;
 
 /* A field TTL register of a hash field (replicationMMFieldTtlRegs()): the field and the clock of the field TTL write. */
 typedef struct mmFieldTtlReg {
@@ -67,9 +68,8 @@ void mmOpsFlushPendingClient(struct client *c);
 int mmOpsClientWaits(struct client *c);
 int mmOpsDraining(void);
 int mmOpsDrainRelease(void);
-int mmOpsCallUsesAnyKey(struct serverCommand *cmd, struct serverObject **argv, int argc);
-void mmOpsScriptUsesAnyKey(unsigned char *state);
-void mmOpsScriptRan(unsigned char *state);
+int mmOpsLuaUsesAnyKey(const char *code, size_t len);
+int mmOpsScriptKeyspace(struct scriptingEngine *engine, const char *code, size_t len);
 void mmOpsKeyspaceModule(int delta);
 int mmOpsModuleWaiting(void);
 int mmOpsModuleWait(int thread);

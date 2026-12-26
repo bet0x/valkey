@@ -235,7 +235,6 @@ int scriptPrepareForRun(scriptRunCtx *run_ctx,
 
     run_ctx->flags = 0;
     run_ctx->repl_flags = PROPAGATE_AOF | PROPAGATE_REPL;
-    run_ctx->mm_keyspace = NULL;
 
     if (ro || (!(script_flags & SCRIPT_FLAG_EVAL_COMPAT_MODE) && (script_flags & SCRIPT_FLAG_NO_WRITES))) {
         /* On fcall_ro or on functions that do not have the 'write'
@@ -283,11 +282,6 @@ void scriptResetRun(scriptRunCtx *run_ctx) {
 /* return true if a script is currently running */
 int scriptIsRunning(void) {
     return curr_run_ctx != NULL;
-}
-
-/* Multi-master: return the MM_SCRIPT_KEYSPACE_* state of the script that runs (mmOpsScriptUsesAnyKey()), or NULL. */
-unsigned char *scriptMMKeyspace(void) {
-    return curr_run_ctx ? curr_run_ctx->mm_keyspace : NULL;
 }
 
 const char *scriptCurrFunction(void) {

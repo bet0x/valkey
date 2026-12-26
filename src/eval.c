@@ -62,7 +62,7 @@ typedef struct evalScript {
     robj *body;
     uint64_t flags;
     listNode *node;            /* list node in scripts_lru_list list. */
-    unsigned char mm_keyspace; /* Multi-master: MM_SCRIPT_KEYSPACE_* of the runs of the script. */
+    unsigned char mm_keyspace; /* Multi-master: MM_SCRIPT_KEYSPACE_* of the body (mmOpsScriptKeyspace()). */
 } evalScript;
 
 static void dictScriptDestructor(void *val) {
@@ -320,17 +320,32 @@ int evalExtractShebangFlags(sds body,
     return C_OK;
 }
 
-/* Return what the runs of the script of EVAL or EVALSHA (evalsha set) with the body or the SHA1 in script showed
- * (MM_SCRIPT_KEYSPACE_*, mmOpsScriptRan()): MM_SCRIPT_KEYSPACE_UNKNOWN for a body that is not cached, -1 for an
- * EVALSHA of a script that is not cached (it runs no command). */
+/* Return MM_SCRIPT_KEYSPACE_NO if the script of EVAL or EVALSHA (evalsha set) with the body or the SHA1 in script
+ * cannot call a command that can use any key, else MM_SCRIPT_KEYSPACE_YES (mmOpsScriptKeyspace(), a cached script
+ * keeps the result). Return -1 for an EVALSHA of a script that is not cached and for a body with a shebang that is not
+ * valid: it runs no command. */
 int evalScriptMMKeyspace(robj *script, int evalsha) {
     char sha[41];
     if (evalsha && sdslen(objectGetVal(script)) != 40) return -1;
     evalCalcScriptHash(evalsha, objectGetVal(script), sha);
     dictEntry *de = dictFind(evalCtx.scripts, sha);
-    if (de == NULL) return evalsha ? -1 : MM_SCRIPT_KEYSPACE_UNKNOWN;
-    evalScript *es = dictGetVal(de);
-    return es->mm_keyspace;
+    if (de != NULL) {
+        evalScript *es = dictGetVal(de);
+        if (es->mm_keyspace == MM_SCRIPT_KEYSPACE_UNKNOWN)
+            es->mm_keyspace = mmOpsScriptKeyspace(es->engine, objectGetVal(es->body), sdslen(objectGetVal(es->body)));
+        return es->mm_keyspace;
+    }
+    if (evalsha) return -1;
+    sds body = objectGetVal(script);
+    char *engine_name = NULL;
+    uint64_t flags;
+    if (evalExtractShebangFlags(body, &engine_name, &flags, NULL, NULL) == C_ERR) {
+        zfree(engine_name);
+        return -1;
+    }
+    scriptingEngine *engine = scriptingEngineManagerFind(engine_name);
+    zfree(engine_name);
+    return engine ? mmOpsScriptKeyspace(engine, body, sdslen(body)) : -1;
 }
 
 /* Try to extract command flags if we can, returns the modified flags.
@@ -686,7 +701,6 @@ static void evalGenericCommand(client *c, int evalsha) {
     }
     rctx.flags |= SCRIPT_EVAL_MODE; /* mark the current run as EVAL (as opposed to FCALL) so we'll
                                       get appropriate error messages and logs */
-    rctx.mm_keyspace = &es->mm_keyspace;
 
     scriptingEngineCallFunction(es->engine,
                                 &rctx,
@@ -698,7 +712,6 @@ static void evalGenericCommand(client *c, int evalsha) {
                                 c->argv + 3 + numkeys,
                                 c->argc - 3 - numkeys);
     scriptResetRun(&rctx);
-    mmOpsScriptRan(&es->mm_keyspace);
 
     if (es->node) {
         /* Quick removal and re-insertion after the script is called to

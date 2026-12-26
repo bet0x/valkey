@@ -122,14 +122,8 @@ typedef struct ValkeyModule {
     int onload;                           /* Flag to identify if the call is being made from Onload (0 or 1) */
     size_t num_acl_categories_added;      /* Number of acl categories added by this module. */
     int is_static_module;                 /* 1 if this is a static module, 0 otherwise */
-    int mm_waits;                         /* Multi-master: MODULE_MM_* of its calls (moduleMMCallLearn()). */
+    int mm_counted;                       /* Multi-master: counted in mmOpsKeyspaceModule() (moduleMMCount()). */
 } ValkeyModule;
-
-/* Multi-master: a module called a command that can use any key (mmOpsCallUsesAnyKey()) in a timer callback, with a
- * thread-safe context lock, or in another callback that cannot wait (moduleMMCallLearn()). */
-#define MODULE_MM_TIMER (1 << 0)
-#define MODULE_MM_THREAD (1 << 1)
-#define MODULE_MM_KEYSPACE (1 << 2)
 
 /* This is a wrapper for the 'rio' streams used inside rdb.c in the server, so that
  * the user does not have to take the total count of the written bytes nor

@@ -565,6 +565,8 @@ void debugCommand(client *c) {
             "    STEP: do one step of the GC with no time left: it removes one chunk of entries. Reply 1 at the end of a full scan that removed entries.",
             "MM-OPS-CHECK",
             "    Multi-master: check the element lists of the logs of partial writes.",
+            "MM-SCRIPT-ANYKEY <code>",
+            "    Multi-master: 1 if the static check finds that the Lua code can call a command that can use any key (DBSIZE, SCAN, a module command), else 0.",
             "MM-OPS-DIGEST <key>",
             "    Multi-master: <entries>:<crc64> of the log of partial writes of the key, without the key name. 0 if the key has no log.",
             "MM-OPS-REWIND-DIRECT <0|1>",
@@ -784,6 +786,10 @@ void debugCommand(client *c) {
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "mm-ops-rewind-direct") && c->argc == 3) {
         mmOpsSetRewindDirect(atoi(objectGetVal(c->argv[2])) != 0);
         addReply(c, shared.ok);
+    } else if (!strcasecmp(objectGetVal(c->argv[1]), "mm-script-anykey") && c->argc == 3) {
+        robj *code = getDecodedObject(c->argv[2]);
+        addReplyLongLong(c, mmOpsLuaUsesAnyKey(objectGetVal(code), sdslen(objectGetVal(code))));
+        decrRefCount(code);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "mm-ops-check") && c->argc == 2) {
         char *err = NULL;
         if (mmOpsCheck(&err)) {

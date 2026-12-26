@@ -610,18 +610,28 @@ Other fields (among others):
   no turn of the event loop applies all pending keys in one step (a monitor that polls DBSIZE or a client that
   iterates with SCAN does not stop the event loop; the command waits for about the time of the rewinds).
   `mm_ops_drain_waits` counts these waits. A script or a function call waits in the same way when a key that it did
-  not declare has pending frames, on its first run (a new body or function, after SCRIPT FLUSH or FUNCTION LOAD) and
-  after a run that called such a command (`redis.call('DBSIZE')`, SCAN, KEYS, a module command); the node keeps this
-  for each cached script and function. A script whose runs called no such command runs at once and applies only the
-  pending frames of its keys. Such a script that takes a new branch with such a command applies all pending frames in
-  one step one time (`mm-pending-client`), and its next runs wait. A module timer or a thread with the thread-safe
-  context lock that called such a command waits before the callback or the lock until no pending frame remains
-  (`mm_ops_module_waits`; `RM_ThreadSafeContextTryLock()` then fails with EBUSY and a later try gets the lock). A
-  module that calls such a command in a callback that cannot wait (a keyspace notification or another server event)
-  makes the node apply all pending frames before other work while it is loaded (`mm_ops_keyspace_modules`, a NOTICE
-  in the log): no key stays on hold, and each client command that uses the data waits for the pending frames. The
-  first such call of each kind applies all pending frames in one step one time. INFO does not wait: its `keyspace`
-  section shows the data without the pending frames (`mm_ops_pending_keys` keys still have frames to apply)
+  not declare has pending frames and its body can call such a command (`redis.call('DBSIZE')`, SCAN, KEYS, a module
+  command). A script cannot wait in the middle, so the node checks the Lua body (or the library code of a function)
+  one time before its first run with pending frames, and keeps the result for each cached script and function: the
+  body cannot call such a command only if each `server.call()` or `redis.call()` (and `pcall`) is called at once with
+  a string literal as the command name, of a command that cannot use any key (for a container command such as CLIENT
+  or OBJECT, also with a string literal subcommand), and the body does not use `server` or `redis` other than as
+  `server.<name>`, nor `_G`, `getfenv`, `setfenv`, `loadstring`, `load` or `debug`. Comments and strings do not count.
+  Each other script waits (a command name in an argument such as `redis.call(ARGV[1], ...)`, a concatenation, an
+  alias `local call = redis.call`, a script of another scripting engine). `DEBUG MM-SCRIPT-ANYKEY <code>` shows the
+  result (1: the script waits). A script that cannot call such a command runs at once, also on its first run, and
+  applies only the pending frames of its keys. So no branch of a script applies all pending frames in one step. A
+  module can call such a command with `RM_Call()` in any callback, and the node cannot know it before the call: so
+  while a module is loaded (not the static Lua engine; `mm_ops_keyspace_modules` counts them, a NOTICE in the log at
+  the load), its timers and its threads with the thread-safe context lock wait before the callback or the lock until
+  no pending frame remains (`mm_ops_module_waits`; `RM_ThreadSafeContextTryLock()` then fails with EBUSY and a later
+  try gets the lock), and the node applies all pending frames before other work: no key stays on hold, and each
+  client command that uses the data waits for the pending frames. So a module callback in such a command sees no
+  pending frame, and another callback (cron, expire, eviction, a command without keys such as INFO) applies in one
+  step at most the late frames that the links read in one event loop turn. The cost while frames are pending on a node
+  with modules: a key with a long log gets one rewind for each input batch with late frames of it, and the clients
+  wait about the time of the rewinds. INFO does not wait: its `keyspace` section shows the data without the pending
+  frames (`mm_ops_pending_keys` keys still have frames to apply)
 - `mm_ops_held_keys`, `mm_ops_holds`: pending keys on hold now, and holds since the start. In a catch-up the late
   frames of a key with a long log (a rewind of more than 32768 newer entries) come in many input batches; the key
   keeps them pending until they pay for one rewind (64 newer entries for each frame), so the catch-up cost is linear

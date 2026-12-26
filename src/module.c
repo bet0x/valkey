@@ -333,13 +333,8 @@ static pthread_mutex_t moduleGIL = PTHREAD_MUTEX_INITIALIZER;
 
 /* Multi-master: a thread that waits for the pending late frames before it takes the GIL (moduleMMThreadWait()) waits
  * on this condition with the GIL as its mutex; the main thread signals it when no pending frame remains
- * (moduleMMDrained()). moduleMMTimerModule is the module of the timer callback that runs, moduleMMLockModule the module
- * of the thread-safe context that has the GIL, and moduleMMThreadsAny is set when a thread-safe context without a
- * module called a command that can use any key (moduleMMCallLearn()). */
+ * (moduleMMDrained()). */
 static pthread_cond_t moduleMMDrainedCond = PTHREAD_COND_INITIALIZER;
-static ValkeyModule *moduleMMTimerModule = NULL;
-static ValkeyModule *moduleMMLockModule = NULL;
-static int moduleMMThreadsAny = 0;
 
 /* Function pointer type for keyspace event notification subscriptions from modules. */
 typedef int (*ValkeyModuleNotificationFunc)(ValkeyModuleCtx *ctx, int type, const char *event, ValkeyModuleString *key);
@@ -2519,7 +2514,7 @@ void VM_SetModuleAttribs(ValkeyModuleCtx *ctx, const char *name, int ver, int ap
     module->num_commands_with_acl_categories = 0;
     module->onload = 1;
     module->num_acl_categories_added = 0;
-    module->mm_waits = 0;
+    module->mm_counted = 0;
     ctx->module = module;
 }
 
@@ -6847,45 +6842,6 @@ ValkeyModuleCallReply *VM_Call(ValkeyModuleCtx *ctx, const char *cmdname, const 
     return reply;
 }
 
-/* Multi-master: the module of ctx ran the command of c with RM_Call() (in a script, is_running_script). If the
- * command can use any key (mmOpsCallUsesAnyKey(): DBSIZE, SCAN, KEYS, a module command, a script that called such a
- * command), it applied all pending late frames in one step in call(), and the event loop stopped for their rewinds.
- * Learn where it ran, so that the next calls there wait for the pending frames to apply in slices:
- * - in a script: its next runs wait before they start (mmOpsScriptUsesAnyKey(), mmoWaitsFor())
- * - in a thread with a thread-safe context lock: its next locks wait (MODULE_MM_THREAD, moduleMMThreadWait())
- * - in a timer callback: its next timers wait (MODULE_MM_TIMER, moduleTimerHandler())
- * - in a module command of a client: the command waited before it ran (mmOpsClientWaits()), nothing to learn
- * - in another callback (a keyspace notification or a server event in a command, a callback of the event loop or of
- *   serverCron): it cannot wait, so all pending frames apply before other work while the module is loaded
- *   (MODULE_MM_KEYSPACE, mmOpsKeyspaceModule())
- * The first such call of each kind applied all pending frames in one step: the module does not tell before what it
- * calls. The same call when no frame is pending costs nothing. */
-static void moduleMMCallLearn(ValkeyModuleCtx *ctx, client *c, int is_running_script) {
-    if (!mmOpsCallUsesAnyKey(c->cmd, c->argv, c->argc)) return;
-    if (is_running_script) {
-        mmOpsScriptUsesAnyKey(scriptMMKeyspace());
-        return;
-    }
-    if (!onServerMainThread()) {
-        if (moduleMMLockModule)
-            moduleMMLockModule->mm_waits |= MODULE_MM_THREAD;
-        else
-            moduleMMThreadsAny = 1;
-        return;
-    }
-    if (moduleMMTimerModule) {
-        moduleMMTimerModule->mm_waits |= MODULE_MM_TIMER;
-        return;
-    }
-    if ((ctx->flags & VALKEYMODULE_CTX_COMMAND) || ctx->module == NULL || (ctx->module->mm_waits & MODULE_MM_KEYSPACE))
-        return;
-    ctx->module->mm_waits |= MODULE_MM_KEYSPACE;
-    mmOpsKeyspaceModule(1);
-    serverLog(LL_NOTICE, "Multi-master: module %s calls a command that can use any key in a callback that cannot wait: "
-                         "all pending late frames apply before other work while it is loaded (mm_ops_keyspace_modules).",
-              ctx->module->name);
-}
-
 /* Helper function that supports VM_Call and VM_CallArgv.
  * If supplied, would_block reports infrastructure blocking separately from
  * command errors without changing the legacy VM_Call reply behavior. */
@@ -7274,7 +7230,6 @@ static void moduleCallCommandHelper(ValkeyModuleCtx *ctx, client *c, robj **argv
     replyBlockingBeforeModuleCall(c);
     call(c, call_flags);
     replyBlockingAfterModuleCall(c);
-    if (server.active_replica && server.multi_master) moduleMMCallLearn(ctx, c, is_running_script);
 
     /* Propagate database changes from the temporary client back to the context client
      * when running in script mode to make next commands execute in the correct db */
@@ -9759,14 +9714,12 @@ void moduleGILAfterLock(void) {
     enterExecutionUnit(1, 0);
 }
 
-/* Return 1 if the thread that took the GIL with ctx must wait for the pending late frames of a multi-master node: its
- * module (or a context without a module) called a command that can use any key with a thread-safe context lock
- * (moduleMMCallLearn()). Note the module of the lock for moduleMMCallLearn(). The caller has the GIL. */
+/* Return 1 if the thread that took the GIL with ctx must wait for the pending late frames of a multi-master node: the
+ * module of ctx is not static (or ctx has no module), so the thread can call a command that can use any key with the
+ * lock (mmOpsKeyspaceModule()). The caller has the GIL. */
 static int moduleMMThreadMustWait(ValkeyModuleCtx *ctx) {
-    ValkeyModule *module = ctx ? ctx->module : NULL;
-    moduleMMLockModule = module;
     if (!server.active_replica || !server.multi_master) return 0;
-    return module ? (module->mm_waits & MODULE_MM_THREAD) != 0 : moduleMMThreadsAny;
+    return ctx == NULL || ctx->module == NULL || !ctx->module->is_static_module;
 }
 
 /* Multi-master: wake the main thread from its sleep, so that it applies the pending late frames that a thread waits for
@@ -9799,10 +9752,10 @@ void moduleMMDrained(void) {
  * This is not needed for `ValkeyModule_Reply*` calls when there is
  * a blocked client connected to the thread safe context.
  *
- * On a multi-master node, if the module called a command that can use any
- * key (such as DBSIZE, SCAN or KEYS) with a lock before, the lock also waits
- * until the late frames of the peers that the node got applied, so such a
- * command does not stop the server to apply all of them at once. */
+ * On a multi-master node, the lock also waits until the late frames of the
+ * peers that the node got applied, so a command that can use any key (such
+ * as DBSIZE, SCAN or KEYS) with the lock does not stop the server to apply
+ * all of them at once. */
 void VM_ThreadSafeContextLock(ValkeyModuleCtx *ctx) {
     moduleAcquireGIL();
     moduleMMThreadWait(ctx);
@@ -9814,9 +9767,8 @@ void VM_ThreadSafeContextLock(ValkeyModuleCtx *ctx) {
  *
  * If successful (lock acquired) VALKEYMODULE_OK is returned,
  * otherwise VALKEYMODULE_ERR is returned and errno is set
- * accordingly. On a multi-master node, where VM_ThreadSafeContextLock
- * would wait for late frames of the peers to apply (the module called a
- * command that can use any key, such as DBSIZE, with a lock before),
+ * accordingly. On a multi-master node, while late frames of the peers wait
+ * to apply (VM_ThreadSafeContextLock would wait for them),
  * VALKEYMODULE_ERR is returned with errno EBUSY until they applied. */
 int VM_ThreadSafeContextTryLock(ValkeyModuleCtx *ctx) {
     int res = moduleTryAcquireGIL();
@@ -10474,12 +10426,10 @@ typedef struct ValkeyModuleTimer {
 } ValkeyModuleTimer;
 
 /* Multi-master: return 1 if the expired timer must wait for the pending late frames to apply in slices
- * (mmOpsModuleWait()): its module called a command that can use any key in a timer callback (moduleMMCallLearn()).
- * It stays in the timers and runs in a later pass. */
+ * (mmOpsModuleWait()): its module is not static, so its callback can call a command that can use any key
+ * (mmOpsKeyspaceModule()). It stays in the timers and runs in a later pass. */
 static int moduleMMTimerWaits(ValkeyModuleTimer *timer) {
-    if (!server.active_replica || !server.multi_master || timer->module == NULL ||
-        !(timer->module->mm_waits & MODULE_MM_TIMER))
-        return 0;
+    if (!server.active_replica || !server.multi_master || (timer->module && timer->module->is_static_module)) return 0;
     return mmOpsModuleWait(0);
 }
 
@@ -10524,13 +10474,10 @@ long long moduleTimerHandler(struct aeEventLoop *eventLoop, long long id, void *
                 continue;
             }
             ValkeyModuleCtx ctx;
-            ValkeyModule *prev_timer_module = moduleMMTimerModule;
-            moduleMMTimerModule = timer->module;
             moduleCreateContext(&ctx, timer->module, VALKEYMODULE_CTX_TEMP_CLIENT);
             selectDb(ctx.client, timer->dbid);
             timer->callback(&ctx, timer->data);
             moduleFreeContext(&ctx);
-            moduleMMTimerModule = prev_timer_module;
 
             /* Skip cleanup if the callback already stopped this timer. */
             void *live = NULL;
@@ -14022,7 +13969,7 @@ void moduleLoadFromQueue(void) {
 }
 
 void moduleFreeModuleStructure(struct ValkeyModule *module) {
-    if (module->mm_waits & MODULE_MM_KEYSPACE) mmOpsKeyspaceModule(-1);
+    if (module->mm_counted) mmOpsKeyspaceModule(-1);
     listRelease(module->types);
     listRelease(module->filters);
     listRelease(module->usedby);
@@ -14213,6 +14160,20 @@ void moduleUnregisterCleanup(ValkeyModule *module) {
     moduleUnregisterClusterReceivers(module);
 }
 
+/* Multi-master: count the module that is not static and loaded in mmOpsKeyspaceModule(): its callbacks, timers and
+ * threads can call a command that can use any key (DBSIZE, SCAN, KEYS, a module command) with RM_Call(), and the
+ * server cannot know it before the call. So on a multi-master node its timers and its thread-safe context locks wait
+ * for the pending late frames (moduleMMTimerWaits(), moduleMMThreadWait()), and while keys have pending frames they
+ * apply before other work (mmOpsDraining()). moduleFreeModuleStructure() takes the count back. */
+static void moduleMMCount(ValkeyModule *module) {
+    module->mm_counted = 1;
+    mmOpsKeyspaceModule(1);
+    if (server.active_replica && server.multi_master)
+        serverLog(LL_NOTICE, "Multi-master: module %s is loaded: its timers, threads and the client commands that use "
+                             "the data wait for the pending late frames to apply (mm_ops_keyspace_modules).",
+                  module->name);
+}
+
 /* Common helper for moduleLoad and moduleLoadStatic.
  * Invokes the onload callback, registers the module, and performs post-load
  * validation.  'display_name' is used in log messages, 'handle' is the
@@ -14265,6 +14226,7 @@ static int moduleInitPostOnLoadResolved(ModuleLoadFunc onload,
 
     /* Module loaded! Register it. */
     listAddNodeTail(modules, ctx.module);
+    if (!is_static) moduleMMCount(ctx.module);
     ctx.module->blocked_clients = 0;
     ctx.module->handle = handle;
     ctx.module->is_static_module = is_static;

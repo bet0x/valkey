@@ -25,10 +25,13 @@
 #include "server.h"
 #include "mm_ops.h"
 #include "module.h"
+#include "scripting_engine.h"
 #include "cluster.h"
 #include "cluster_migrateslots.h"
 #include "bgiteration.h"
 #include "crc64.h"
+
+#include <ctype.h>
 
 #define MMO_STRING 0
 #define MMO_HASH 1
@@ -3925,22 +3928,24 @@ static int mmoKeylessUsesData(struct serverCommand *cmd) {
            cmd->proc == configSetCommand || cmd->proc == mmpublishCommand;
 }
 
-/* Return 1 if the command cmd with argv in the database dbid can use any key, so it sees all pending frames: a command
- * that can use keys that are not in its arguments (module commands, commands with movable keys, MOVE and COPY to another
- * database), a command without keys that uses the data (mmoKeylessUsesData()), and a command with keys of which no key
- * is found. A script or a function call applies the pending frames of its declared keys (mmoWaitsFor()). */
-static int mmoNeedsAll(struct serverCommand *cmd, robj **argv, int argc, int dbid) {
+/* Return 1 if the command cmd can use keys that are not in its arguments, so it sees all pending frames: a module
+ * command, a command with movable keys, MOVE and COPY (to another database), and a command without keys that uses the
+ * data (mmoKeylessUsesData()). A script or a function call applies the pending frames of its declared keys
+ * (mmoWaitsFor()). The check of a script body (mmOpsLuaUsesAnyKey()) uses the same rule. */
+static int mmoCmdUsesAnyKey(struct serverCommand *cmd) {
     if (mmoScriptCommand(cmd)) return 0;
     if (cmd->module_cmd || (cmd->flags & (CMD_MOVABLE_KEYS | CMD_NO_MANDATORY_KEYS)) || cmd->proc == moveCommand ||
         cmd->proc == copyCommand)
         return 1;
-    if (cmd->key_specs_num == 0) return mmoKeylessUsesData(cmd);
-    if (dbid < 0) return 1;
-    getKeysResult result;
-    initGetKeysResult(&result);
-    int numkeys = getKeysFromCommandWithSpecs(cmd, argv, argc, GET_KEYSPEC_DEFAULT, &result);
-    getKeysFreeResult(&result);
-    return numkeys <= 0;
+    return cmd->key_specs_num == 0 && mmoKeylessUsesData(cmd);
+}
+
+/* Return 1 if the command cmd in the database dbid can use any key (mmoCmdUsesAnyKey()). A command with keys of no
+ * database (dbid -1) can too. A command with keys of which no key is found in its arguments uses no key (its key specs are
+ * complete, as it has no movable keys): it fails on its arguments and applies no pending frame. */
+static int mmoNeedsAll(struct serverCommand *cmd, int dbid) {
+    if (mmoCmdUsesAnyKey(cmd)) return 1;
+    return cmd->key_specs_num > 0 && dbid < 0 && !mmoScriptCommand(cmd);
 }
 
 /* Return 1 if a key with pending frames is not one of the keys in argv of cmd (dbid). */
@@ -3966,8 +3971,259 @@ static int mmoPendingOutside(struct serverCommand *cmd, robj **argv, int argc, i
     return inside < pending;
 }
 
-/* Return what the runs of the script or function of the script command cmd with argv showed (MM_SCRIPT_KEYSPACE_*,
- * mmOpsScriptRan()), or -1 if the script is not known (NOSCRIPT, no such function): it runs no command. */
+/* A token of a Lua 5.1 source (mmoLuaNext()): the end, a name, a short string, a long string or a short string with an
+ * escape, a number, an operator or a punctuation mark (op), or a source that Lua does not compile. */
+typedef enum {
+    MMO_LUA_END,
+    MMO_LUA_NAME,
+    MMO_LUA_STR,
+    MMO_LUA_RAWSTR,
+    MMO_LUA_NUM,
+    MMO_LUA_OP,
+    MMO_LUA_BAD
+} mmoLuaTokType;
+
+typedef struct mmoLuaTok {
+    mmoLuaTokType type;
+    const char *p; /* The name, the contents of a short string, or the operator. */
+    size_t len;
+} mmoLuaTok;
+
+/* At s[*i] == '[' or ']': skip the bracket and the '=' after it, as skip_sep() of the Lua lexer. Return the number of
+ * '=' if the next character is the same bracket (it is not skipped), else -1 - that number. */
+static long mmoLuaSep(const char *s, size_t len, size_t *i) {
+    char b = s[*i];
+    long n = 0;
+    (*i)++;
+    while (*i < len && s[*i] == '=') {
+        (*i)++;
+        n++;
+    }
+    return *i < len && s[*i] == b ? n : -1 - n;
+}
+
+/* Skip a long string or a long comment of the level sep, after its open bracket, as read_long_string() of the Lua
+ * lexer (LUA_COMPAT_LSTR 1: "[[" in a level 0 string does not compile). Return 0 if Lua does not compile it. */
+static int mmoLuaSkipLong(const char *s, size_t len, size_t *i, long sep) {
+    (*i)++;
+    while (*i < len) {
+        if (s[*i] == '[') {
+            if (mmoLuaSep(s, len, i) == sep) {
+                if (sep == 0) return 0;
+                (*i)++;
+            }
+        } else if (s[*i] == ']') {
+            if (mmoLuaSep(s, len, i) == sep) {
+                (*i)++;
+                return 1;
+            }
+        } else {
+            (*i)++;
+        }
+    }
+    return 0;
+}
+
+/* Read the next token of the Lua source s from *i, as the Lua 5.1 lexer (llex()) reads it in the C locale. */
+static void mmoLuaNext(const char *s, size_t len, size_t *i, mmoLuaTok *t) {
+    t->p = NULL;
+    t->len = 0;
+    while (*i < len) {
+        unsigned char c = s[*i];
+        if (isspace(c)) {
+            (*i)++;
+        } else if (c == '-' && *i + 1 < len && s[*i + 1] == '-') {
+            *i += 2;
+            if (*i < len && s[*i] == '[') {
+                long sep = mmoLuaSep(s, len, i);
+                if (sep >= 0) {
+                    if (!mmoLuaSkipLong(s, len, i, sep)) {
+                        t->type = MMO_LUA_BAD;
+                        return;
+                    }
+                    continue;
+                }
+            }
+            while (*i < len && s[*i] != '\n' && s[*i] != '\r') (*i)++;
+        } else {
+            break;
+        }
+    }
+    if (*i >= len) {
+        t->type = MMO_LUA_END;
+        return;
+    }
+    unsigned char c = s[*i];
+    size_t start = *i;
+    if (isalpha(c) || c == '_') {
+        while (*i < len && (isalnum((unsigned char)s[*i]) || s[*i] == '_')) (*i)++;
+        t->type = MMO_LUA_NAME;
+        t->p = s + start;
+        t->len = *i - start;
+        return;
+    }
+    if (isdigit(c) || (c == '.' && *i + 1 < len && isdigit((unsigned char)s[*i + 1]))) {
+        while (*i < len && (isdigit((unsigned char)s[*i]) || s[*i] == '.')) (*i)++;
+        if (*i < len && (s[*i] == 'e' || s[*i] == 'E')) {
+            (*i)++;
+            if (*i < len && (s[*i] == '+' || s[*i] == '-')) (*i)++;
+        }
+        while (*i < len && (isalnum((unsigned char)s[*i]) || s[*i] == '_')) (*i)++;
+        t->type = MMO_LUA_NUM;
+        return;
+    }
+    if (c == '\'' || c == '"') {
+        int escape = 0;
+        (*i)++;
+        while (*i < len && s[*i] != (char)c) {
+            if (s[*i] == '\n' || s[*i] == '\r') break;
+            if (s[*i] == '\\') {
+                escape = 1;
+                (*i)++;
+                if (*i < len && (s[*i] == '\n' || s[*i] == '\r')) {
+                    char nl = s[*i];
+                    (*i)++;
+                    if (*i < len && (s[*i] == '\n' || s[*i] == '\r') && s[*i] != nl) (*i)++;
+                    continue;
+                }
+                if (*i >= len) break;
+            }
+            (*i)++;
+        }
+        if (*i >= len || s[*i] != (char)c) {
+            t->type = MMO_LUA_BAD;
+            return;
+        }
+        t->type = escape ? MMO_LUA_RAWSTR : MMO_LUA_STR;
+        t->p = s + start + 1;
+        t->len = *i - start - 1;
+        (*i)++;
+        return;
+    }
+    if (c == '[') {
+        long sep = mmoLuaSep(s, len, i);
+        if (sep >= 0) {
+            t->type = mmoLuaSkipLong(s, len, i, sep) ? MMO_LUA_RAWSTR : MMO_LUA_BAD;
+            return;
+        }
+        if (sep != -1) {
+            t->type = MMO_LUA_BAD;
+            return;
+        }
+        t->type = MMO_LUA_OP;
+        t->p = s + start;
+        t->len = 1;
+        return;
+    }
+    (*i)++;
+    if ((c == '.' && *i < len && s[*i] == '.') ||
+        ((c == '=' || c == '<' || c == '>' || c == '~') && *i < len && s[*i] == '=')) {
+        (*i)++;
+        if (c == '.' && *i < len && s[*i] == '.') (*i)++;
+    }
+    t->type = MMO_LUA_OP;
+    t->p = s + start;
+    t->len = *i - start;
+}
+
+/* Return 1 if the token t is the name or the operator str. */
+static int mmoLuaIs(mmoLuaTok *t, mmoLuaTokType type, const char *str) {
+    return t->type == type && t->len == strlen(str) && !memcmp(t->p, str, t->len);
+}
+
+/* Return 1 if the command name (and the subcommand sub, if not NULL) of a server.call() in a script can use any key
+ * (mmoCmdUsesAnyKey()), or is not a command of the server now (a module can add it later). A container command
+ * without a literal subcommand can use any key if one of its subcommands can. */
+static int mmoLuaCommandUsesAnyKey(mmoLuaTok *name, mmoLuaTok *sub) {
+    robj *argv[2];
+    int argc = sub ? 2 : 1;
+    argv[0] = createStringObject(name->p, name->len);
+    if (sub) argv[1] = createStringObject(sub->p, sub->len);
+    struct serverCommand *cmd = lookupCommand(argv, argc);
+    for (int j = 0; j < argc; j++) decrRefCount(argv[j]);
+    if (cmd == NULL || mmoScriptCommand(cmd) || mmoCmdUsesAnyKey(cmd)) return 1;
+    if (sub || cmd->subcommands_ht == NULL) return 0;
+    int any = 0;
+    hashtableIterator iter;
+    void *next;
+    hashtableInitIterator(&iter, cmd->subcommands_ht, 0);
+    while (!any && hashtableNext(&iter, &next)) {
+        struct serverCommand *sc = next;
+        any = mmoScriptCommand(sc) || mmoCmdUsesAnyKey(sc);
+    }
+    hashtableCleanupIterator(&iter);
+    return any;
+}
+
+/* Return 1 if the Lua script or function library code (len bytes, the first line skipped if it is a shebang "#!") can
+ * call a command that can use any key (mmoCmdUsesAnyKey()), 0 if it cannot. The check is static and conservative: a
+ * Lua script runs a command only with call() or pcall() of the API tables "server" and "redis" (the same table), and
+ * it can get these tables only by their global names, or with the global table, the environment of a function, the
+ * loader of code or the debug library (_G, getfenv, setfenv, loadstring, load, debug, require, package, module, dofile,
+ * loadfile). So the code cannot call such a command if, with the tokens of the Lua lexer (no comment or string
+ * hides a token): no denied name is used as a variable, each use of "server" or "redis" as a variable is a field
+ * access "server.<name>", and each "server.call" and "server.pcall" is called at once with a string literal without
+ * escapes as the command name, of a command of the server that cannot use any key (for a container command, with a
+ * string literal subcommand, or else all its subcommands). Each other form (a command name in a variable, a
+ * concatenation, an alias of server.call, a field "server[...]") can call such a command: the script waits
+ * (mmoWaitsFor()). A source that Lua does not compile runs no command. */
+int mmOpsLuaUsesAnyKey(const char *code, size_t len) {
+    static const char *deny[] = {"_G", "getfenv", "setfenv", "loadstring", "load", "debug", "require",
+                                 "package", "module", "dofile", "loadfile", "_ENV", NULL};
+    size_t i = 0;
+    if (len >= 2 && code[0] == '#' && code[1] == '!') {
+        while (i < len && code[i] != '\n') i++;
+    }
+    mmoLuaTok t, prev = {MMO_LUA_END, NULL, 0};
+    for (;;) {
+        mmoLuaNext(code, len, &i, &t);
+        if (t.type == MMO_LUA_BAD) return 1;
+        if (t.type == MMO_LUA_END) return 0;
+        int var = t.type == MMO_LUA_NAME && !mmoLuaIs(&prev, MMO_LUA_OP, ".") && !mmoLuaIs(&prev, MMO_LUA_OP, ":");
+        prev = t;
+        if (!var) continue;
+        for (int j = 0; deny[j]; j++)
+            if (mmoLuaIs(&t, MMO_LUA_NAME, deny[j])) return 1;
+        if (!mmoLuaIs(&t, MMO_LUA_NAME, "server") && !mmoLuaIs(&t, MMO_LUA_NAME, "redis")) continue;
+        mmoLuaTok dot, field, open, name, after;
+        mmoLuaNext(code, len, &i, &dot);
+        if (!mmoLuaIs(&dot, MMO_LUA_OP, ".")) return 1;
+        mmoLuaNext(code, len, &i, &field);
+        if (field.type != MMO_LUA_NAME) return 1;
+        prev = field;
+        if (!mmoLuaIs(&field, MMO_LUA_NAME, "call") && !mmoLuaIs(&field, MMO_LUA_NAME, "pcall")) continue;
+        mmoLuaNext(code, len, &i, &open);
+        mmoLuaNext(code, len, &i, &name);
+        size_t resume = i;
+        mmoLuaNext(code, len, &i, &after);
+        if (!mmoLuaIs(&open, MMO_LUA_OP, "(") || name.type != MMO_LUA_STR) return 1;
+        if (!mmoLuaIs(&after, MMO_LUA_OP, ",") && !mmoLuaIs(&after, MMO_LUA_OP, ")")) return 1;
+        mmoLuaTok sub, end, *subp = NULL;
+        if (mmoLuaIs(&after, MMO_LUA_OP, ",")) {
+            mmoLuaNext(code, len, &i, &sub);
+            mmoLuaNext(code, len, &i, &end);
+            if (sub.type == MMO_LUA_STR && (mmoLuaIs(&end, MMO_LUA_OP, ",") || mmoLuaIs(&end, MMO_LUA_OP, ")"))) subp = &sub;
+        }
+        if (mmoLuaCommandUsesAnyKey(&name, subp)) return 1;
+        i = resume;
+        prev = name;
+    }
+}
+
+/* Return MM_SCRIPT_KEYSPACE_NO if the code (len bytes) of a script or a function library of the scripting engine
+ * cannot call a command that can use any key, else MM_SCRIPT_KEYSPACE_YES: the check of a Lua body
+ * (mmOpsLuaUsesAnyKey()) for the Lua engine of the server (a static module), YES for other engines (their code is not
+ * known). Cached scripts and functions keep the result (evalScriptMMKeyspace(), fcallScriptMMKeyspace()). */
+int mmOpsScriptKeyspace(scriptingEngine *engine, const char *code, size_t len) {
+    ValkeyModule *module = engine ? scriptingEngineGetModule(engine) : NULL;
+    if (module == NULL || !module->is_static_module || strcasecmp(scriptingEngineGetName(engine), "LUA"))
+        return MM_SCRIPT_KEYSPACE_YES;
+    return mmOpsLuaUsesAnyKey(code, len) ? MM_SCRIPT_KEYSPACE_YES : MM_SCRIPT_KEYSPACE_NO;
+}
+
+/* Return MM_SCRIPT_KEYSPACE_YES or MM_SCRIPT_KEYSPACE_NO for the script or function of the script command cmd with argv
+ * (mmOpsScriptKeyspace()), or -1 if the script is not known (NOSCRIPT, no such function, a body that does not compile):
+ * it runs no command. */
 static int mmoScriptState(struct serverCommand *cmd, robj **argv, int argc) {
     if (argc < 2) return -1;
     if (cmd->proc == fcallCommand || cmd->proc == fcallroCommand) return fcallScriptMMKeyspace(argv[1]);
@@ -3975,56 +4231,24 @@ static int mmoScriptState(struct serverCommand *cmd, robj **argv, int argc) {
 }
 
 /* Return 1 if the command cmd with argv in the database dbid waits for all pending frames to apply before it runs
- * (mmOpsClientWaits()): a command that can use any key (mmoNeedsAll()), and a script or a function call when a key
- * that it did not declare has pending frames (mmoPendingOutside()), unless its earlier runs called no command that
- * can use any key (MM_SCRIPT_KEYSPACE_NO). A script cannot wait in the middle, and only its run shows its commands:
- * a script with declared keys can call DBSIZE, SCAN, KEYS or a module command, and that command applied all pending
- * frames in one step and stopped the event loop. So a script waits on its first run (MM_SCRIPT_KEYSPACE_UNKNOWN: a
- * new body, a new function, after SCRIPT FLUSH or FUNCTION LOAD) and when a run called such a command
- * (MM_SCRIPT_KEYSPACE_YES, mmOpsScriptUsesAnyKey()). A script whose runs called none (MM_SCRIPT_KEYSPACE_NO) runs at
- * once and applies the pending frames of its declared keys (mmoFlushForCommand()), and each command in it those of its
- * own keys: if all scripts waited, a node that catches up would apply the keys on hold at each script (mmoHoldKeep()),
- * so a key with a long log would get a rewind for each script, and each script would wait for all pending keys. Such a
- * script that takes a new branch with a command that can use any key applies all pending frames in one step one time:
- * the run sets MM_SCRIPT_KEYSPACE_YES, and its next runs wait. */
+ * (mmOpsClientWaits()): a command that can use any key (mmoNeedsAll()), and a script or a function call that can call
+ * such a command (MM_SCRIPT_KEYSPACE_YES, mmOpsLuaUsesAnyKey()) when a key that it did not declare has pending frames
+ * (mmoPendingOutside()). A script cannot wait in the middle: a command in it that can use any key applied all pending
+ * frames in one step and stopped the event loop. Before, a script learned this from its runs, so its first run with
+ * a new branch (DBSIZE after GET) applied all pending frames in one step; the static check of its body has no such
+ * gap. A script that cannot call such a command (MM_SCRIPT_KEYSPACE_NO) runs at once, also on its first run, and
+ * applies the pending frames of its declared keys (mmoFlushForCommand()), and each command in it those of its own
+ * keys: if all scripts waited, a node that catches up would apply the keys on hold at each script (mmoHoldKeep()), so
+ * a key with a long log would get a rewind for each script, and each script would wait for all pending keys. */
 static int mmoWaitsFor(struct serverCommand *cmd, robj **argv, int argc, int dbid) {
-    if (mmoScriptCommand(cmd)) {
-        int state = mmoScriptState(cmd, argv, argc);
-        return state >= 0 && state != MM_SCRIPT_KEYSPACE_NO && mmoPendingOutside(cmd, argv, argc, dbid);
-    }
-    return mmoNeedsAll(cmd, argv, argc, dbid);
-}
-
-/* Return 1 if the command cmd with argv that a script or a module runs (RM_Call(), moduleMMCallLearn()) can use any
- * key, so it applies all pending frames in call() (mmoNeedsAll() without the lookup of the keys): a module command, a
- * command with movable keys, MOVE, COPY, a command without keys that uses the data (mmoKeylessUsesData()), and a
- * script or a function call whose runs called such a command (MM_SCRIPT_KEYSPACE_YES). */
-int mmOpsCallUsesAnyKey(struct serverCommand *cmd, robj **argv, int argc) {
-    if (!server.active_replica || !server.multi_master || cmd == NULL) return 0;
-    if (mmoScriptCommand(cmd)) return mmoScriptState(cmd, argv, argc) == MM_SCRIPT_KEYSPACE_YES;
-    if (cmd->module_cmd || (cmd->flags & (CMD_MOVABLE_KEYS | CMD_NO_MANDATORY_KEYS)) || cmd->proc == moveCommand ||
-        cmd->proc == copyCommand)
-        return 1;
-    return cmd->key_specs_num == 0 && mmoKeylessUsesData(cmd);
-}
-
-/* A script that runs (state of its cached script or function, scriptMMKeyspace()) called a command that can use any
- * key (mmOpsCallUsesAnyKey()): its next runs wait for all pending frames when a key that it did not declare has
- * pending frames (mmoWaitsFor()). */
-void mmOpsScriptUsesAnyKey(unsigned char *state) {
-    if (state) *state = MM_SCRIPT_KEYSPACE_YES;
-}
-
-/* The end of a run of a script or a function (state of its cached script or function): a first run that called no
- * command that can use any key sets MM_SCRIPT_KEYSPACE_NO, so the next runs do not wait (mmoWaitsFor()). */
-void mmOpsScriptRan(unsigned char *state) {
-    if (!server.active_replica || !server.multi_master || state == NULL) return;
-    if (*state == MM_SCRIPT_KEYSPACE_UNKNOWN) *state = MM_SCRIPT_KEYSPACE_NO;
+    if (mmoScriptCommand(cmd))
+        return mmoScriptState(cmd, argv, argc) == MM_SCRIPT_KEYSPACE_YES && mmoPendingOutside(cmd, argv, argc, dbid);
+    return mmoNeedsAll(cmd, dbid);
 }
 
 /* Apply the pending frames that the command cmd with argv in the database dbid can see (mmOpsFlushPendingClient()). */
 static void mmoFlushForCommand(struct serverCommand *cmd, robj **argv, int argc, int dbid) {
-    if (mmoNeedsAll(cmd, argv, argc, dbid)) {
+    if (mmoNeedsAll(cmd, dbid)) {
         mmOpsFlushPending();
         return;
     }
@@ -4080,7 +4304,7 @@ static int mmoHasPending(void) {
 
 /* Return 1 while all pending frames apply before other work: client commands wait for them (mmOpsClientWaits()),
  * module timers or threads wait for them (mmOpsModuleWait()), a thread asked for them (mmOpsModuleWaitAsk()), or a
- * module calls a command that can use any key in its callbacks (mmOpsKeyspaceModule()) and keys have pending frames.
+ * module is loaded (mmOpsKeyspaceModule()) and keys have pending frames.
  * Meanwhile no key stays on hold (mmoHoldKeep()) and the links stop before their first command. */
 int mmOpsDraining(void) {
     return (mmo.drain_ids && listLength(mmo.drain_ids)) || mmo.wait_timers || mmo.wait_threads || mmo.wait_ask ||
@@ -4097,9 +4321,9 @@ static int mmoUsesData(struct serverCommand *cmd) {
 /* Return 1 if the command of client c waits for all pending frames to apply (blockPostponeClient() in
  * processCommand()): a command that can use any key (mmoNeedsAll(); DBSIZE, SCAN, KEYS, RANDOMKEY, FLUSHALL, SAVE,
  * DEBUG, module commands), a script or a function call that can call such a command when a key that it did not
- * declare has pending frames (mmoWaitsFor()), or an EXEC with such a command. While a module calls a command that can
- * use any key in its callbacks (mmOpsKeyspaceModule()), each command that uses the data waits (mmoUsesData()): a
- * keyspace notification of its write runs the callback in the command, and the callback cannot wait. Before, such a
+ * declare has pending frames (mmoWaitsFor()), or an EXEC with such a command. While a module is loaded
+ * (mmOpsKeyspaceModule()), each command that uses the data waits (mmoUsesData()): a keyspace notification of its
+ * write runs a callback of the module in the command, the callback can call such a command, and it cannot wait. Before, such a
  * command applied all pending frames in one step, also of the keys on hold, and the event loop stopped for all their
  * rewinds (200 ms and more on a node that catches up after a full sync).
  * While a command waits, the keys on hold apply as other pending keys (mmoHoldKeep()), in the slices at the start of
@@ -4146,15 +4370,21 @@ int mmOpsDrainRelease(void) {
     return waited;
 }
 
-/* A module called a command that can use any key (mmOpsCallUsesAnyKey()) in a callback that cannot wait (a keyspace
- * notification or another server event, a callback of the event loop; moduleMMCallLearn()): delta 1. Its module
- * unloads: delta -1. While such modules are loaded (INFO mm_ops_keyspace_modules), all pending frames apply before
- * other work (mmOpsDraining()): no key stays on hold, the links stop before their first command while keys have pending
- * frames, and each client command that uses the data waits (mmOpsClientWaits()). So a callback in a client command
- * sees no pending frame, and a callback out of a client command (serverCron, expire, eviction, the event loop) applies
- * in one step at most the late frames that the links read in the current event loop turn, as an input batch did before
- * the slices (mmOpsBatchFull()), not the frames of the keys on hold. The cost: a key with a long log gets one rewind
- * for each input batch with late frames of it, and the clients wait while keys have pending frames. */
+/* A module that is not static loaded: delta 1 (moduleInitPostOnLoadResolved()). It unloads: delta -1. A module can
+ * call a command that can use any key (DBSIZE, SCAN, KEYS, a module command; mmoCmdUsesAnyKey()) with RM_Call() in a
+ * callback that cannot wait (a keyspace notification or another server event, a callback of the event loop, of a
+ * blocked client or of INFO). The server cannot know before the call if a module does it: a module that did not call
+ * such a command can call it in its next callback. Before, the server learned it from the first such call of each
+ * module, and that call applied all pending frames in one step. So each loaded module counts as one that calls it
+ * (INFO mm_ops_keyspace_modules), and while one is loaded, all pending frames apply before other work
+ * (mmOpsDraining()): no key stays on hold, the links stop before their first command while keys have pending frames,
+ * and each client command that uses the data waits (mmOpsClientWaits()). So a callback in a client command that uses
+ * the data sees no pending frame, and another callback (serverCron, expire, eviction, the event loop, a command
+ * without keys such as INFO) applies in one step at most the late frames that the links read in the current event
+ * loop turn, as an input batch did before the slices (mmOpsBatchFull()), not the frames of the keys on hold. The cost
+ * while keys have pending frames: a key with a long log gets one rewind for each input batch with late frames of it,
+ * and the clients wait. A static module (the Lua engine) runs commands only for the scripts, which wait before they
+ * start (mmoWaitsFor()). */
 void mmOpsKeyspaceModule(int delta) {
     if (delta > 0)
         mmo.keyspace_modules++;
@@ -4167,8 +4397,8 @@ int mmOpsModuleWaiting(void) {
     return mmoHasPending();
 }
 
-/* A module timer (thread 0) or a thread-safe context lock (thread 1) of a module that calls a command that can use any
- * key there (moduleMMCallLearn()). Return 1 if keys have pending frames: the timer stays and runs after them
+/* A module timer (thread 0) or a thread-safe context lock (thread 1) of a module that is not static: it can call a
+ * command that can use any key (mmOpsKeyspaceModule()). Return 1 if keys have pending frames: the timer stays and runs after them
  * (moduleTimerHandler()), the thread waits for them (moduleMMThreadWait(), mmOpsModuleWaitDone()), and all pending
  * frames apply in the slices of the next event loop turns (mmOpsDraining()). A timer or a thread cannot wait in a
  * command, but it can wait before its callback or its lock: so its call sees each frame that this node got, and no
@@ -4212,10 +4442,10 @@ void mmOpsModuleWaitAsk(void) {
  * its queued commands. A command that can use keys that are not in its arguments (module commands, commands with
  * movable keys, MOVE and COPY to another database), or a command without keys that reads or writes the data, or that
  * can save it (SAVE, BGSAVE, SYNC, DEBUG, SHUTDOWN, mmoKeylessUsesData()), applies all pending frames. A client command
- * waited for them in processCommand() (mmOpsClientWaits()), a module timer or thread before its callback or its lock
- * (mmOpsModuleWait()), so this applies them in one step only for a call that did not wait: the first such call of a
- * script, of a module timer, of a module thread or of a module callback (they learn it, moduleMMCallLearn()), and a
- * callback out of a client command of a module that calls such commands (mmOpsKeyspaceModule()). Other commands
+ * waited for them in processCommand() (mmOpsClientWaits()), a script that can call such a command before it started
+ * (mmoWaitsFor()), a module timer or thread before its callback or its lock (mmOpsModuleWait()), so this applies them
+ * in one step only for a call in a module callback out of a client command that uses the data (mmOpsKeyspaceModule()):
+ * at most the late frames of one input batch. Other commands
  * without keys (INFO, SELECT, MULTI, PUBLISH, LATENCY, SLOWLOG, CONFIG GET, CLIENT LIST) apply none: INFO then shows
  * the pending keys (mm_ops_pending_keys). */
 void mmOpsFlushPendingClient(client *c) {

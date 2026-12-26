@@ -5130,8 +5130,8 @@ unsigned long evalScriptsMemoryOverhead(void);
 void startScriptsEvictionTimeProc(void);
 uint64_t evalGetCommandFlags(client *c, uint64_t orig_flags);
 uint64_t fcallGetCommandFlags(client *c, uint64_t orig_flags);
-/* Multi-master: what the runs of a script showed (mmOpsScriptRan()): no run yet, runs without a command that can use
- * any key, or a run with such a command (DBSIZE, SCAN, KEYS, a module command). */
+/* Multi-master: what the static check of the code of a script or a function showed (mmOpsScriptKeyspace()): not checked
+ * yet, it cannot call a command that can use any key, or it can (DBSIZE, SCAN, KEYS, a module command). */
 #define MM_SCRIPT_KEYSPACE_UNKNOWN 0
 #define MM_SCRIPT_KEYSPACE_NO 1
 #define MM_SCRIPT_KEYSPACE_YES 2
