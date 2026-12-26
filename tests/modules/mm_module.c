@@ -11,10 +11,16 @@
  *                     (flushdb_start:<db> and flushdb_end:<db>) and each MULTIMASTER_FLUSH server event
  *                     (mmflush_start:<db>:<local>:<clock> and mmflush_end:<db>:<local>:<clock>), in order
  * mmmod.reset         clear the counters, the loading events, the keyspace notifications and the del and flush events
- * mmmod.clock         [<clock> <origin id>] of ValkeyModule_MultiMasterWriteClock(), or an error */
+ * mmmod.clock         [<clock> <origin id>] of ValkeyModule_MultiMasterWriteClock(), or an error
+ * mmmod.dbsizein timer|thread|notify|off
+ *                     call DBSIZE with ValkeyModule_Call() one time in a timer callback or in a thread with the
+ *                     thread-safe context lock, which the next keyspace notification of a key "mmgo:*" starts, or in
+ *                     each keyspace notification of a key "mmks:*" (notify, until off)
+ * mmmod.dbsizeresult  [<DBSIZE calls> <result of the last call>] */
 
 #include "valkeymodule.h"
 
+#include <pthread.h>
 #include <string.h>
 
 #define MM_LOADS_MAX 64
@@ -32,6 +38,80 @@ static int mm_loads_merge[MM_LOADS_MAX];
 static int mm_loads_count = 0;
 static ValkeyModuleString *mm_events[MM_EVENTS_MAX];
 static int mm_events_count = 0;
+static long long mm_dbsize_calls = 0;
+static long long mm_dbsize_last = -1;
+static int mm_dbsize_notify = 0;
+static int mm_dbsize_go = 0;
+
+/* Call DBSIZE with ctx and keep its result (mmmod.dbsizeresult). */
+static void MMDbsizeCall(ValkeyModuleCtx *ctx) {
+    ValkeyModuleCallReply *reply = ValkeyModule_Call(ctx, "DBSIZE", "");
+    mm_dbsize_last = reply && ValkeyModule_CallReplyType(reply) == VALKEYMODULE_REPLY_INTEGER ? ValkeyModule_CallReplyInteger(reply) : -2;
+    if (reply) ValkeyModule_FreeCallReply(reply);
+    mm_dbsize_calls++;
+}
+
+/* The timer of mmmod.dbsizein timer. */
+static void MMDbsizeTimer(ValkeyModuleCtx *ctx, void *data) {
+    VALKEYMODULE_NOT_USED(data);
+    MMDbsizeCall(ctx);
+}
+
+/* The thread of mmmod.dbsizein thread: DBSIZE in the database of the notification, with the thread-safe context lock. */
+static void *MMDbsizeThread(void *arg) {
+    ValkeyModuleCtx *tctx = arg;
+    ValkeyModule_ThreadSafeContextLock(tctx);
+    MMDbsizeCall(tctx);
+    ValkeyModule_ThreadSafeContextUnlock(tctx);
+    ValkeyModule_FreeThreadSafeContext(tctx);
+    return NULL;
+}
+
+/* Start the timer or the thread of mmmod.dbsizein (mm_dbsize_go) in the keyspace notification of a key "mmgo:*". */
+static void MMDbsizeGo(ValkeyModuleCtx *ctx) {
+    int go = mm_dbsize_go;
+    mm_dbsize_go = 0;
+    if (go == 1) {
+        ValkeyModule_CreateTimer(ctx, 0, MMDbsizeTimer, NULL);
+        return;
+    }
+    ValkeyModuleCtx *tctx = ValkeyModule_GetDetachedThreadSafeContext(ctx);
+    ValkeyModule_SelectDb(tctx, ValkeyModule_GetSelectedDb(ctx));
+    pthread_t tid;
+    if (pthread_create(&tid, NULL, MMDbsizeThread, tctx) != 0) {
+        ValkeyModule_FreeThreadSafeContext(tctx);
+        return;
+    }
+    pthread_detach(tid);
+}
+
+/* mmmod.dbsizein timer|thread|notify|off. */
+static int MMDbsizeIn_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    if (argc != 2) return ValkeyModule_WrongArity(ctx);
+    const char *where = ValkeyModule_StringPtrLen(argv[1], NULL);
+    if (!strcasecmp(where, "timer")) {
+        mm_dbsize_go = 1;
+    } else if (!strcasecmp(where, "thread")) {
+        mm_dbsize_go = 2;
+    } else if (!strcasecmp(where, "notify")) {
+        mm_dbsize_notify = 1;
+    } else if (!strcasecmp(where, "off")) {
+        mm_dbsize_notify = 0;
+        mm_dbsize_go = 0;
+    } else {
+        return ValkeyModule_ReplyWithError(ctx, "ERR use timer, thread, notify or off");
+    }
+    return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
+}
+
+/* Reply with the number of DBSIZE calls of mmmod.dbsizein and the result of the last one. */
+static int MMDbsizeResult_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    VALKEYMODULE_NOT_USED(argv);
+    if (argc != 1) return ValkeyModule_WrongArity(ctx);
+    ValkeyModule_ReplyWithArray(ctx, 2);
+    ValkeyModule_ReplyWithLongLong(ctx, mm_dbsize_calls);
+    return ValkeyModule_ReplyWithLongLong(ctx, mm_dbsize_last);
+}
 
 /* Keep the value in the module (no key) and replicate the command. */
 static int MMSet_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
@@ -148,7 +228,8 @@ static int MMReset_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int 
 }
 
 /* Count each keyspace notification, the notifications of a replicated write and of a merge. Record each notification
- * (no more than MM_KEYEVENTS_MAX), and each "del" notification in the del and flush events. */
+ * (no more than MM_KEYEVENTS_MAX), and each "del" notification in the del and flush events. With mmmod.dbsizein
+ * notify, call DBSIZE for a key "mmks:*", and start the timer or the thread of mmmod.dbsizein for a key "mmgo:*". */
 static int MMKeyspace_Notification(ValkeyModuleCtx *ctx, int type, const char *event, ValkeyModuleString *key) {
     VALKEYMODULE_NOT_USED(type);
     int db = ValkeyModule_GetSelectedDb(ctx);
@@ -161,6 +242,8 @@ static int MMKeyspace_Notification(ValkeyModuleCtx *ctx, int type, const char *e
     mm_notified++;
     if (flags & VALKEYMODULE_CTX_FLAGS_REPLICATED) mm_notified_replicated++;
     if (merging) mm_notified_merging++;
+    if (mm_dbsize_notify && !strncmp(ValkeyModule_StringPtrLen(key, NULL), "mmks:", 5)) MMDbsizeCall(ctx);
+    if (mm_dbsize_go && !strncmp(ValkeyModule_StringPtrLen(key, NULL), "mmgo:", 5)) MMDbsizeGo(ctx);
     return VALKEYMODULE_OK;
 }
 
@@ -213,7 +296,9 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
         ValkeyModule_CreateCommand(ctx, "mmmod.reset", MMReset_Command, "readonly", 0, 0, 0) == VALKEYMODULE_ERR ||
         ValkeyModule_CreateCommand(ctx, "mmmod.clock", MMClock_Command, "readonly", 0, 0, 0) == VALKEYMODULE_ERR ||
         ValkeyModule_CreateCommand(ctx, "mmmod.keyevents", MMKeyEvents_Command, "readonly", 0, 0, 0) == VALKEYMODULE_ERR ||
-        ValkeyModule_CreateCommand(ctx, "mmmod.flagsall", MMFlagsAll_Command, "readonly", 0, 0, 0) == VALKEYMODULE_ERR)
+        ValkeyModule_CreateCommand(ctx, "mmmod.flagsall", MMFlagsAll_Command, "readonly", 0, 0, 0) == VALKEYMODULE_ERR ||
+        ValkeyModule_CreateCommand(ctx, "mmmod.dbsizein", MMDbsizeIn_Command, "readonly", 0, 0, 0) == VALKEYMODULE_ERR ||
+        ValkeyModule_CreateCommand(ctx, "mmmod.dbsizeresult", MMDbsizeResult_Command, "readonly", 0, 0, 0) == VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;
     if (ValkeyModule_SubscribeToKeyspaceEvents(ctx, VALKEYMODULE_NOTIFY_ALL, MMKeyspace_Notification) != VALKEYMODULE_OK)
         return VALKEYMODULE_ERR;

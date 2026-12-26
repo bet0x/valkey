@@ -70,6 +70,7 @@ typedef struct engineInfo {
 typedef struct functionInfo {
     compiledFunction *compiled_function; /* Compiled function structure */
     functionLibInfo *li;                 /* Pointer to the library created the function */
+    unsigned char mm_keyspace;           /* Multi-master: MM_SCRIPT_KEYSPACE_* of the runs of the function */
 } functionInfo;
 
 /* Hold information about the specific library.

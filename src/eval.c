@@ -61,7 +61,8 @@ typedef struct evalScript {
     scriptingEngine *engine;
     robj *body;
     uint64_t flags;
-    listNode *node; /* list node in scripts_lru_list list. */
+    listNode *node;            /* list node in scripts_lru_list list. */
+    unsigned char mm_keyspace; /* Multi-master: MM_SCRIPT_KEYSPACE_* of the runs of the script. */
 } evalScript;
 
 static void dictScriptDestructor(void *val) {
@@ -317,6 +318,19 @@ int evalExtractShebangFlags(sds body,
     if (out_shebang_len) *out_shebang_len = shebang_len;
     *out_flags = script_flags;
     return C_OK;
+}
+
+/* Return what the runs of the script of EVAL or EVALSHA (evalsha set) with the body or the SHA1 in script showed
+ * (MM_SCRIPT_KEYSPACE_*, mmOpsScriptRan()): MM_SCRIPT_KEYSPACE_UNKNOWN for a body that is not cached, -1 for an
+ * EVALSHA of a script that is not cached (it runs no command). */
+int evalScriptMMKeyspace(robj *script, int evalsha) {
+    char sha[41];
+    if (evalsha && sdslen(objectGetVal(script)) != 40) return -1;
+    evalCalcScriptHash(evalsha, objectGetVal(script), sha);
+    dictEntry *de = dictFind(evalCtx.scripts, sha);
+    if (de == NULL) return evalsha ? -1 : MM_SCRIPT_KEYSPACE_UNKNOWN;
+    evalScript *es = dictGetVal(de);
+    return es->mm_keyspace;
 }
 
 /* Try to extract command flags if we can, returns the modified flags.
@@ -672,6 +686,7 @@ static void evalGenericCommand(client *c, int evalsha) {
     }
     rctx.flags |= SCRIPT_EVAL_MODE; /* mark the current run as EVAL (as opposed to FCALL) so we'll
                                       get appropriate error messages and logs */
+    rctx.mm_keyspace = &es->mm_keyspace;
 
     scriptingEngineCallFunction(es->engine,
                                 &rctx,
@@ -683,6 +698,7 @@ static void evalGenericCommand(client *c, int evalsha) {
                                 c->argv + 3 + numkeys,
                                 c->argc - 3 - numkeys);
     scriptResetRun(&rctx);
+    mmOpsScriptRan(&es->mm_keyspace);
 
     if (es->node) {
         /* Quick removal and re-insertion after the script is called to

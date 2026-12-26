@@ -650,6 +650,15 @@ void functionKillCommand(client *c) {
     scriptKill(c, 0);
 }
 
+/* Return what the runs of the function with the name function_name showed (MM_SCRIPT_KEYSPACE_*,
+ * mmOpsScriptRan()), or -1 if no such function exists. */
+int fcallScriptMMKeyspace(robj *function_name) {
+    dictEntry *de = dictFind(curr_functions_lib_ctx->functions, objectGetVal(function_name));
+    if (de == NULL) return -1;
+    functionInfo *fi = dictGetVal(de);
+    return fi->mm_keyspace;
+}
+
 /* Try to extract command flags if we can, returns the modified flags.
  * Note that it does not guarantee the command arguments are right. */
 uint64_t fcallGetCommandFlags(client *c, uint64_t cmd_flags) {
@@ -696,6 +705,7 @@ static void fcallCommandGeneric(client *c, int ro) {
                             objectGetVal(fi->compiled_function->name),
                             fi->compiled_function->f_flags,
                             ro) != C_OK) return;
+    run_ctx.mm_keyspace = &fi->mm_keyspace;
 
     scriptingEngineCallFunction(engine,
                                 &run_ctx,
@@ -707,6 +717,7 @@ static void fcallCommandGeneric(client *c, int ro) {
                                 c->argv + 3 + numkeys,
                                 c->argc - 3 - numkeys);
     scriptResetRun(&run_ctx);
+    mmOpsScriptRan(&fi->mm_keyspace);
 }
 
 /*

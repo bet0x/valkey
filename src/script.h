@@ -82,6 +82,7 @@ struct scriptRunCtx {
     int repl_flags;
     monotime start_time;
     int slot;
+    unsigned char *mm_keyspace; /* Multi-master: MM_SCRIPT_KEYSPACE_* of the script that runs, or NULL. */
 };
 
 /* Scripts flags */
@@ -111,6 +112,7 @@ void scriptResetRun(scriptRunCtx *r_ctx);
 int scriptInterrupt(scriptRunCtx *r_ctx);
 void scriptKill(client *c, int is_eval);
 int scriptIsRunning(void);
+unsigned char *scriptMMKeyspace(void);
 const char *scriptCurrFunction(void);
 int scriptIsEval(void);
 int scriptIsTimedOut(void);

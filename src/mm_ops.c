@@ -24,6 +24,7 @@
 
 #include "server.h"
 #include "mm_ops.h"
+#include "module.h"
 #include "cluster.h"
 #include "cluster_migrateslots.h"
 #include "bgiteration.h"
@@ -164,6 +165,7 @@ typedef struct mmoKey {
     size_t bcost, bframes;
     uint64_t hold_start, hold_last;
     unsigned long long pseq;
+    unsigned long long seen;
     int long_log;
     int busy;             /* mmoKeyFlush() applies a write of the full key: the log stays in the dict also when it is empty. */
     uint64_t ttl_undo_ts; /* The oldest entry whose undo set the key TTL, in the last undo (mmoUndo(), mmoSeqBegin()). */
@@ -250,6 +252,12 @@ static struct {
     long long hold_timer;
     list *drain_ids;
     unsigned long long drain_waits;
+    unsigned long long seen_epoch;
+    int wait_timers;
+    int wait_ask;
+    unsigned long wait_threads;
+    unsigned long keyspace_modules;
+    unsigned long long module_waits;
 } mmo = {.hold_timer = -1, .rewind_direct = 1};
 
 static void mmoMarkRaise(const char *mk, size_t len, uint64_t ts);
@@ -3920,8 +3928,7 @@ static int mmoKeylessUsesData(struct serverCommand *cmd) {
 /* Return 1 if the command cmd with argv in the database dbid can use any key, so it sees all pending frames: a command
  * that can use keys that are not in its arguments (module commands, commands with movable keys, MOVE and COPY to another
  * database), a command without keys that uses the data (mmoKeylessUsesData()), and a command with keys of which no key
- * is found. A script or a function call sees the pending frames of its declared keys, and each command that it runs
- * those of its own keys. */
+ * is found. A script or a function call applies the pending frames of its declared keys (mmoWaitsFor()). */
 static int mmoNeedsAll(struct serverCommand *cmd, robj **argv, int argc, int dbid) {
     if (mmoScriptCommand(cmd)) return 0;
     if (cmd->module_cmd || (cmd->flags & (CMD_MOVABLE_KEYS | CMD_NO_MANDATORY_KEYS)) || cmd->proc == moveCommand ||
@@ -3934,6 +3941,85 @@ static int mmoNeedsAll(struct serverCommand *cmd, robj **argv, int argc, int dbi
     int numkeys = getKeysFromCommandWithSpecs(cmd, argv, argc, GET_KEYSPEC_DEFAULT, &result);
     getKeysFreeResult(&result);
     return numkeys <= 0;
+}
+
+/* Return 1 if a key with pending frames is not one of the keys in argv of cmd (dbid). */
+static int mmoPendingOutside(struct serverCommand *cmd, robj **argv, int argc, int dbid) {
+    unsigned long pending = mmo.pending ? listLength(mmo.pending) : 0;
+    if (pending == 0) return 0;
+    if (dbid < 0) return 1;
+    getKeysResult result;
+    initGetKeysResult(&result);
+    int numkeys = getKeysFromCommandWithSpecs(cmd, argv, argc, GET_KEYSPEC_DEFAULT, &result);
+    unsigned long inside = 0;
+    if (numkeys > 0 && (unsigned long)numkeys >= pending) {
+        unsigned long long epoch = ++mmo.seen_epoch;
+        for (int i = 0; i < numkeys && inside < pending; i++) {
+            int pos = result.keys[i].pos;
+            mmoKey *k = pos >= 0 && pos < argc ? mmoKeyGet(dbid, argv[pos], 0) : NULL;
+            if (k == NULL || k->npend == 0 || k->seen == epoch) continue;
+            k->seen = epoch;
+            inside++;
+        }
+    }
+    getKeysFreeResult(&result);
+    return inside < pending;
+}
+
+/* Return what the runs of the script or function of the script command cmd with argv showed (MM_SCRIPT_KEYSPACE_*,
+ * mmOpsScriptRan()), or -1 if the script is not known (NOSCRIPT, no such function): it runs no command. */
+static int mmoScriptState(struct serverCommand *cmd, robj **argv, int argc) {
+    if (argc < 2) return -1;
+    if (cmd->proc == fcallCommand || cmd->proc == fcallroCommand) return fcallScriptMMKeyspace(argv[1]);
+    return evalScriptMMKeyspace(argv[1], cmd->proc == evalShaCommand || cmd->proc == evalShaRoCommand);
+}
+
+/* Return 1 if the command cmd with argv in the database dbid waits for all pending frames to apply before it runs
+ * (mmOpsClientWaits()): a command that can use any key (mmoNeedsAll()), and a script or a function call when a key
+ * that it did not declare has pending frames (mmoPendingOutside()), unless its earlier runs called no command that
+ * can use any key (MM_SCRIPT_KEYSPACE_NO). A script cannot wait in the middle, and only its run shows its commands:
+ * a script with declared keys can call DBSIZE, SCAN, KEYS or a module command, and that command applied all pending
+ * frames in one step and stopped the event loop. So a script waits on its first run (MM_SCRIPT_KEYSPACE_UNKNOWN: a
+ * new body, a new function, after SCRIPT FLUSH or FUNCTION LOAD) and when a run called such a command
+ * (MM_SCRIPT_KEYSPACE_YES, mmOpsScriptUsesAnyKey()). A script whose runs called none (MM_SCRIPT_KEYSPACE_NO) runs at
+ * once and applies the pending frames of its declared keys (mmoFlushForCommand()), and each command in it those of its
+ * own keys: if all scripts waited, a node that catches up would apply the keys on hold at each script (mmoHoldKeep()),
+ * so a key with a long log would get a rewind for each script, and each script would wait for all pending keys. Such a
+ * script that takes a new branch with a command that can use any key applies all pending frames in one step one time:
+ * the run sets MM_SCRIPT_KEYSPACE_YES, and its next runs wait. */
+static int mmoWaitsFor(struct serverCommand *cmd, robj **argv, int argc, int dbid) {
+    if (mmoScriptCommand(cmd)) {
+        int state = mmoScriptState(cmd, argv, argc);
+        return state >= 0 && state != MM_SCRIPT_KEYSPACE_NO && mmoPendingOutside(cmd, argv, argc, dbid);
+    }
+    return mmoNeedsAll(cmd, argv, argc, dbid);
+}
+
+/* Return 1 if the command cmd with argv that a script or a module runs (RM_Call(), moduleMMCallLearn()) can use any
+ * key, so it applies all pending frames in call() (mmoNeedsAll() without the lookup of the keys): a module command, a
+ * command with movable keys, MOVE, COPY, a command without keys that uses the data (mmoKeylessUsesData()), and a
+ * script or a function call whose runs called such a command (MM_SCRIPT_KEYSPACE_YES). */
+int mmOpsCallUsesAnyKey(struct serverCommand *cmd, robj **argv, int argc) {
+    if (!server.active_replica || !server.multi_master || cmd == NULL) return 0;
+    if (mmoScriptCommand(cmd)) return mmoScriptState(cmd, argv, argc) == MM_SCRIPT_KEYSPACE_YES;
+    if (cmd->module_cmd || (cmd->flags & (CMD_MOVABLE_KEYS | CMD_NO_MANDATORY_KEYS)) || cmd->proc == moveCommand ||
+        cmd->proc == copyCommand)
+        return 1;
+    return cmd->key_specs_num == 0 && mmoKeylessUsesData(cmd);
+}
+
+/* A script that runs (state of its cached script or function, scriptMMKeyspace()) called a command that can use any
+ * key (mmOpsCallUsesAnyKey()): its next runs wait for all pending frames when a key that it did not declare has
+ * pending frames (mmoWaitsFor()). */
+void mmOpsScriptUsesAnyKey(unsigned char *state) {
+    if (state) *state = MM_SCRIPT_KEYSPACE_YES;
+}
+
+/* The end of a run of a script or a function (state of its cached script or function): a first run that called no
+ * command that can use any key sets MM_SCRIPT_KEYSPACE_NO, so the next runs do not wait (mmoWaitsFor()). */
+void mmOpsScriptRan(unsigned char *state) {
+    if (!server.active_replica || !server.multi_master || state == NULL) return;
+    if (*state == MM_SCRIPT_KEYSPACE_UNKNOWN) *state = MM_SCRIPT_KEYSPACE_NO;
 }
 
 /* Apply the pending frames that the command cmd with argv in the database dbid can see (mmOpsFlushPendingClient()). */
@@ -3969,7 +4055,7 @@ static void mmoFlushForExec(client *c) {
     }
 }
 
-/* Return 1 if a command of the EXEC of c can use any key (mmoNeedsAll()). */
+/* Return 1 if a command of the EXEC of c waits for all pending frames (mmoWaitsFor()). */
 static int mmoExecNeedsAll(client *c) {
     if (c->mstate == NULL) return 0;
     int dbid = c->db->id;
@@ -3980,27 +4066,49 @@ static int mmoExecNeedsAll(client *c) {
             if (mc->argc > 1 && getLongLongFromObject(mc->argv[1], &id) == C_OK && id >= 0 && id < server.dbnum) dbid = (int)id;
             continue;
         }
-        if (mmoNeedsAll(mc->cmd, mc->argv, mc->argc, dbid)) return 1;
+        if (mmoWaitsFor(mc->cmd, mc->argv, mc->argc, dbid)) return 1;
     }
     return 0;
 }
 
-/* Return 1 while client commands wait for all pending frames to apply (mmOpsClientWaits()). */
+/* Return 1 if keys have pending frames on a multi-master node (not in a pause of the replication: pauseActions()
+ * applies all before it, and nothing applies during it). */
+static int mmoHasPending(void) {
+    return server.active_replica && server.multi_master && server.mm_ops_pending && mmo.pending &&
+           listLength(mmo.pending) && !isPausedActions(PAUSE_ACTION_REPLICA);
+}
+
+/* Return 1 while all pending frames apply before other work: client commands wait for them (mmOpsClientWaits()),
+ * module timers or threads wait for them (mmOpsModuleWait()), a thread asked for them (mmOpsModuleWaitAsk()), or a
+ * module calls a command that can use any key in its callbacks (mmOpsKeyspaceModule()) and keys have pending frames.
+ * Meanwhile no key stays on hold (mmoHoldKeep()) and the links stop before their first command. */
 int mmOpsDraining(void) {
-    return mmo.drain_ids && listLength(mmo.drain_ids);
+    return (mmo.drain_ids && listLength(mmo.drain_ids)) || mmo.wait_timers || mmo.wait_threads || mmo.wait_ask ||
+           (mmo.keyspace_modules && mmoHasPending());
+}
+
+/* Return 1 if the command cmd (not a queued command of a MULTI) can use the data, so it can run module callbacks that
+ * read the keyspace (keyspace notifications, key-miss events): a command with keys, a command without keys that uses
+ * the data (mmoKeylessUsesData()), a script and EXEC. */
+static int mmoUsesData(struct serverCommand *cmd) {
+    return cmd->key_specs_num > 0 || mmoKeylessUsesData(cmd) || mmoScriptCommand(cmd) || cmd->proc == execCommand;
 }
 
 /* Return 1 if the command of client c waits for all pending frames to apply (blockPostponeClient() in
  * processCommand()): a command that can use any key (mmoNeedsAll(); DBSIZE, SCAN, KEYS, RANDOMKEY, FLUSHALL, SAVE,
- * DEBUG), or an EXEC with such a command. Before, it applied all pending frames in one step, also of the keys on hold,
- * and the event loop stopped for all their rewinds (200 ms and more on a node that catches up after a full sync).
+ * DEBUG, module commands), a script or a function call that can call such a command when a key that it did not
+ * declare has pending frames (mmoWaitsFor()), or an EXEC with such a command. While a module calls a command that can
+ * use any key in its callbacks (mmOpsKeyspaceModule()), each command that uses the data waits (mmoUsesData()): a
+ * keyspace notification of its write runs the callback in the command, and the callback cannot wait. Before, such a
+ * command applied all pending frames in one step, also of the keys on hold, and the event loop stopped for all their
+ * rewinds (200 ms and more on a node that catches up after a full sync).
  * While a command waits, the keys on hold apply as other pending keys (mmoHoldKeep()), in the slices at the start of
  * each event loop turn (replicationMMLinkSlicesStart()), one key at a time, and the links do not start new input
  * (replicationMMLinkSliceEnds()), so no new pending frame comes. When no pending frame remains, the commands run again
  * (mmOpsDrainRelease()), before the links go on. So the command sees each frame that this node got before it, as
  * before, and no turn of the event loop applies more than one slice and one key. The commands of the links and of the
- * replicas, and RREPLAY, REPLCONF and PING never wait; a command in a script, a module or a queued MULTI command
- * applies all pending frames in call() (mmOpsFlushPendingClient()). */
+ * replicas, and RREPLAY, REPLCONF and PING never wait. In a script, a module command or an EXEC that waited, no
+ * pending frame remains. */
 int mmOpsClientWaits(client *c) {
     if (!server.active_replica || !server.multi_master || !server.mm_ops_pending || mmo.pending == NULL ||
         listLength(mmo.pending) == 0 || mmo.applying || isPausedActions(PAUSE_ACTION_REPLICA))
@@ -4009,7 +4117,8 @@ int mmOpsClientWaits(client *c) {
     if (cmd->proc == rreplayCommand || cmd->proc == replconfCommand || cmd->proc == pingCommand) return 0;
     if (c->flag.primary || c->flag.replica || replicationMMLinkSlices(c)) return 0;
     if (c->flag.multi && cmd->proc != execCommand) return 0;
-    if (cmd->proc == execCommand ? !mmoExecNeedsAll(c) : !mmoNeedsAll(cmd, c->argv, c->argc, c->db->id)) return 0;
+    int waits = cmd->proc == execCommand ? mmoExecNeedsAll(c) : mmoWaitsFor(cmd, c->argv, c->argc, c->db->id);
+    if (!waits && !(mmo.keyspace_modules && mmoUsesData(cmd))) return 0;
     if (mmo.drain_ids == NULL) mmo.drain_ids = listCreate();
     void *id = (void *)(uintptr_t)c->id;
     if (listSearchKey(mmo.drain_ids, id) == NULL) listAddNodeTail(mmo.drain_ids, id);
@@ -4017,33 +4126,98 @@ int mmOpsClientWaits(client *c) {
     return 1;
 }
 
-/* At the start of an event loop turn, after its pending slice (replicationMMLinkSlicesStart()): if commands wait
- * (mmOpsClientWaits()) and no pending frame remains, they run again in this turn. Return 1 if they do: the links go on
- * with their input in the next turn. When multi-master is off (blockedBeforeSleep()), they run again at once. */
+/* At the start of an event loop turn, after its pending slice (replicationMMLinkSlicesStart()): if commands, module
+ * timers or threads wait (mmOpsClientWaits(), mmOpsModuleWait()) and no pending frame remains, the commands run again
+ * in this turn and the threads wake up (moduleMMDrained()). Return 1 if something waited: the links go on with their
+ * input in the next turn, and not before the woken module timers and threads ran (mmOpsDraining()). When
+ * multi-master is off (blockedBeforeSleep()), they run again at once. */
 int mmOpsDrainRelease(void) {
     if (!mmOpsDraining()) return 0;
-    if (server.active_replica && server.multi_master && server.mm_ops_pending && mmo.pending && listLength(mmo.pending))
-        return 0;
-    while (listLength(mmo.drain_ids)) {
+    if (mmoHasPending()) return 0;
+    int waited = (mmo.drain_ids && listLength(mmo.drain_ids)) || mmo.wait_timers || mmo.wait_threads || mmo.wait_ask;
+    while (mmo.drain_ids && listLength(mmo.drain_ids)) {
         listNode *ln = listFirst(mmo.drain_ids);
         client *c = lookupClientByID((uint64_t)(uintptr_t)listNodeValue(ln));
         listDelNode(mmo.drain_ids, ln);
         if (c && c->flag.blocked && c->bstate && c->bstate->btype == BLOCKED_POSTPONE) unblockClient(c, 1);
     }
+    mmo.wait_ask = 0;
+    if (mmo.wait_threads) moduleMMDrained();
+    return waited;
+}
+
+/* A module called a command that can use any key (mmOpsCallUsesAnyKey()) in a callback that cannot wait (a keyspace
+ * notification or another server event, a callback of the event loop; moduleMMCallLearn()): delta 1. Its module
+ * unloads: delta -1. While such modules are loaded (INFO mm_ops_keyspace_modules), all pending frames apply before
+ * other work (mmOpsDraining()): no key stays on hold, the links stop before their first command while keys have pending
+ * frames, and each client command that uses the data waits (mmOpsClientWaits()). So a callback in a client command
+ * sees no pending frame, and a callback out of a client command (serverCron, expire, eviction, the event loop) applies
+ * in one step at most the late frames that the links read in the current event loop turn, as an input batch did before
+ * the slices (mmOpsBatchFull()), not the frames of the keys on hold. The cost: a key with a long log gets one rewind
+ * for each input batch with late frames of it, and the clients wait while keys have pending frames. */
+void mmOpsKeyspaceModule(int delta) {
+    if (delta > 0)
+        mmo.keyspace_modules++;
+    else if (mmo.keyspace_modules)
+        mmo.keyspace_modules--;
+}
+
+/* Return 1 while a module timer or thread that waits for the pending frames (mmOpsModuleWait()) must go on waiting. */
+int mmOpsModuleWaiting(void) {
+    return mmoHasPending();
+}
+
+/* A module timer (thread 0) or a thread-safe context lock (thread 1) of a module that calls a command that can use any
+ * key there (moduleMMCallLearn()). Return 1 if keys have pending frames: the timer stays and runs after them
+ * (moduleTimerHandler()), the thread waits for them (moduleMMThreadWait(), mmOpsModuleWaitDone()), and all pending
+ * frames apply in the slices of the next event loop turns (mmOpsDraining()). A timer or a thread cannot wait in a
+ * command, but it can wait before its callback or its lock: so its call sees each frame that this node got, and no
+ * turn of the event loop applies all pending frames in one step (mm-pending-client). The links stay stopped until the
+ * waiting timers ran and the waiting threads took the lock (mmOpsDrainRelease()): no new pending frame comes before
+ * them, so a timer or a thread is not delayed again and again while the node catches up. */
+int mmOpsModuleWait(int thread) {
+    if (!mmoHasPending()) return 0;
+    if (thread || !mmo.wait_timers) mmo.module_waits++;
+    if (thread)
+        mmo.wait_threads++;
+    else
+        mmo.wait_timers = 1;
     return 1;
+}
+
+/* A thread that waited (mmOpsModuleWait()) has the lock. */
+void mmOpsModuleWaitDone(int thread) {
+    if (thread && mmo.wait_threads) mmo.wait_threads--;
+}
+
+/* The end of a pass of the module timers (moduleTimerHandler()): skipped is 1 if timers wait for the pending frames
+ * (mmOpsModuleWait()). When none waits, the links go on. */
+void mmOpsModuleTimersWait(int skipped) {
+    mmo.wait_timers = skipped;
+}
+
+/* A thread did not take the lock with a try (RM_ThreadSafeContextTryLock()) because keys have pending frames: all
+ * pending frames apply in the slices of the next event loop turns (mmOpsDraining()), so a later try gets the lock. */
+void mmOpsModuleWaitAsk(void) {
+    if (!mmoHasPending()) return;
+    mmo.wait_ask = 1;
+    mmo.module_waits++;
 }
 
 /* Before a client command (call()), with pending frames that wait for the next slices: a command with keys applies the
  * pending frames of its keys, so it reads and writes each key as if the batch had applied in one step. A script or a
  * function call applies the pending frames of its declared keys, and each command that it runs applies the pending
- * frames of its own keys (this function runs again in call()): before, a script applied all pending frames, and on a
- * node that catches up each FCALL stopped the event loop for many rewinds. EXEC applies the pending frames of the
- * watched keys and of the keys of its queued commands. A command that can use keys that are not in its arguments
- * (module commands, commands with movable keys, MOVE and COPY to another database), or a command without keys that
- * reads or writes the data, or that can save it (SAVE, BGSAVE, SYNC, DEBUG, SHUTDOWN, mmoKeylessUsesData()), applies
- * all pending frames: a client command waited for them in processCommand() (mmOpsClientWaits()), so this applies them
- * in one step only for a command that cannot wait (a command of a script or a module). Other commands without keys (INFO, SELECT, MULTI, PUBLISH, LATENCY, SLOWLOG, CONFIG GET, CLIENT
- * LIST) apply none: INFO then shows the pending keys (mm_ops_pending_keys). */
+ * frames of its own keys (this function runs again in call()); a script that can call a command that can use any key
+ * waited for all pending frames (mmoWaitsFor()). EXEC applies the pending frames of the watched keys and of the keys of
+ * its queued commands. A command that can use keys that are not in its arguments (module commands, commands with
+ * movable keys, MOVE and COPY to another database), or a command without keys that reads or writes the data, or that
+ * can save it (SAVE, BGSAVE, SYNC, DEBUG, SHUTDOWN, mmoKeylessUsesData()), applies all pending frames. A client command
+ * waited for them in processCommand() (mmOpsClientWaits()), a module timer or thread before its callback or its lock
+ * (mmOpsModuleWait()), so this applies them in one step only for a call that did not wait: the first such call of a
+ * script, of a module timer, of a module thread or of a module callback (they learn it, moduleMMCallLearn()), and a
+ * callback out of a client command of a module that calls such commands (mmOpsKeyspaceModule()). Other commands
+ * without keys (INFO, SELECT, MULTI, PUBLISH, LATENCY, SLOWLOG, CONFIG GET, CLIENT LIST) apply none: INFO then shows
+ * the pending keys (mm_ops_pending_keys). */
 void mmOpsFlushPendingClient(client *c) {
     struct serverCommand *cmd = c->cmd;
     if (!server.mm_ops_pending || mmo.applying || isPausedActions(PAUSE_ACTION_REPLICA)) return;
@@ -5894,11 +6068,14 @@ char *mmOpsInfo(char *info) {
                         "mm_ops_rewind_replays:%llu\r\n"
                         "mm_ops_rewind_replay_errors:%llu\r\n"
                         "mm_ops_batch_rewinds_direct:%llu\r\n"
-                        "mm_ops_drain_waits:%llu\r\n",
+                        "mm_ops_drain_waits:%llu\r\n"
+                        "mm_ops_module_waits:%llu\r\n"
+                        "mm_ops_keyspace_modules:%lu\r\n",
                         mmOpsKeyCount(), mmo.entries, mmo.rewinds, mmo.key_rewinds, mmo.undone, mmo.lost, mmo.gc_removed, mmo.commuted, mmo.scanned, mmo.folds,
                         mmo.folded, (unsigned long long)mmo.gc_floor, mmo.summed, mmo.batches, mmo.batched, mmo.key_folds,
                         mmo.folds_below_floor, mmOpsGcMarkCount(), mmo.pending ? listLength(mmo.pending) : 0UL, mmo.held_keys,
                         mmo.holds, mmo.key_folds_direct, mmo.peer_folds_direct, mmo.emits_skipped,
                         (unsigned long long)mmo.free_n, mmo.rewinds_direct, mmo.rewind_records, mmo.rewind_replays,
-                        mmo.rewind_replay_errors, mmo.batch_rewinds_direct, mmo.drain_waits);
+                        mmo.rewind_replay_errors, mmo.batch_rewinds_direct, mmo.drain_waits, mmo.module_waits,
+                        mmo.keyspace_modules);
 }

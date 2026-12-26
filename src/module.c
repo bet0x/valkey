@@ -331,6 +331,16 @@ static size_t moduleTempClientMinCount = 0; /* Min client count in pool since
  * allow thread safe contexts to execute commands at a safe moment. */
 static pthread_mutex_t moduleGIL = PTHREAD_MUTEX_INITIALIZER;
 
+/* Multi-master: a thread that waits for the pending late frames before it takes the GIL (moduleMMThreadWait()) waits
+ * on this condition with the GIL as its mutex; the main thread signals it when no pending frame remains
+ * (moduleMMDrained()). moduleMMTimerModule is the module of the timer callback that runs, moduleMMLockModule the module
+ * of the thread-safe context that has the GIL, and moduleMMThreadsAny is set when a thread-safe context without a
+ * module called a command that can use any key (moduleMMCallLearn()). */
+static pthread_cond_t moduleMMDrainedCond = PTHREAD_COND_INITIALIZER;
+static ValkeyModule *moduleMMTimerModule = NULL;
+static ValkeyModule *moduleMMLockModule = NULL;
+static int moduleMMThreadsAny = 0;
+
 /* Function pointer type for keyspace event notification subscriptions from modules. */
 typedef int (*ValkeyModuleNotificationFunc)(ValkeyModuleCtx *ctx, int type, const char *event, ValkeyModuleString *key);
 
@@ -2509,6 +2519,7 @@ void VM_SetModuleAttribs(ValkeyModuleCtx *ctx, const char *name, int ver, int ap
     module->num_commands_with_acl_categories = 0;
     module->onload = 1;
     module->num_acl_categories_added = 0;
+    module->mm_waits = 0;
     ctx->module = module;
 }
 
@@ -6836,6 +6847,45 @@ ValkeyModuleCallReply *VM_Call(ValkeyModuleCtx *ctx, const char *cmdname, const 
     return reply;
 }
 
+/* Multi-master: the module of ctx ran the command of c with RM_Call() (in a script, is_running_script). If the
+ * command can use any key (mmOpsCallUsesAnyKey(): DBSIZE, SCAN, KEYS, a module command, a script that called such a
+ * command), it applied all pending late frames in one step in call(), and the event loop stopped for their rewinds.
+ * Learn where it ran, so that the next calls there wait for the pending frames to apply in slices:
+ * - in a script: its next runs wait before they start (mmOpsScriptUsesAnyKey(), mmoWaitsFor())
+ * - in a thread with a thread-safe context lock: its next locks wait (MODULE_MM_THREAD, moduleMMThreadWait())
+ * - in a timer callback: its next timers wait (MODULE_MM_TIMER, moduleTimerHandler())
+ * - in a module command of a client: the command waited before it ran (mmOpsClientWaits()), nothing to learn
+ * - in another callback (a keyspace notification or a server event in a command, a callback of the event loop or of
+ *   serverCron): it cannot wait, so all pending frames apply before other work while the module is loaded
+ *   (MODULE_MM_KEYSPACE, mmOpsKeyspaceModule())
+ * The first such call of each kind applied all pending frames in one step: the module does not tell before what it
+ * calls. The same call when no frame is pending costs nothing. */
+static void moduleMMCallLearn(ValkeyModuleCtx *ctx, client *c, int is_running_script) {
+    if (!mmOpsCallUsesAnyKey(c->cmd, c->argv, c->argc)) return;
+    if (is_running_script) {
+        mmOpsScriptUsesAnyKey(scriptMMKeyspace());
+        return;
+    }
+    if (!onServerMainThread()) {
+        if (moduleMMLockModule)
+            moduleMMLockModule->mm_waits |= MODULE_MM_THREAD;
+        else
+            moduleMMThreadsAny = 1;
+        return;
+    }
+    if (moduleMMTimerModule) {
+        moduleMMTimerModule->mm_waits |= MODULE_MM_TIMER;
+        return;
+    }
+    if ((ctx->flags & VALKEYMODULE_CTX_COMMAND) || ctx->module == NULL || (ctx->module->mm_waits & MODULE_MM_KEYSPACE))
+        return;
+    ctx->module->mm_waits |= MODULE_MM_KEYSPACE;
+    mmOpsKeyspaceModule(1);
+    serverLog(LL_NOTICE, "Multi-master: module %s calls a command that can use any key in a callback that cannot wait: "
+                         "all pending late frames apply before other work while it is loaded (mm_ops_keyspace_modules).",
+              ctx->module->name);
+}
+
 /* Helper function that supports VM_Call and VM_CallArgv.
  * If supplied, would_block reports infrastructure blocking separately from
  * command errors without changing the legacy VM_Call reply behavior. */
@@ -7224,6 +7274,7 @@ static void moduleCallCommandHelper(ValkeyModuleCtx *ctx, client *c, robj **argv
     replyBlockingBeforeModuleCall(c);
     call(c, call_flags);
     replyBlockingAfterModuleCall(c);
+    if (server.active_replica && server.multi_master) moduleMMCallLearn(ctx, c, is_running_script);
 
     /* Propagate database changes from the temporary client back to the context client
      * when running in script mode to make next commands execute in the correct db */
@@ -9708,12 +9759,53 @@ void moduleGILAfterLock(void) {
     enterExecutionUnit(1, 0);
 }
 
+/* Return 1 if the thread that took the GIL with ctx must wait for the pending late frames of a multi-master node: its
+ * module (or a context without a module) called a command that can use any key with a thread-safe context lock
+ * (moduleMMCallLearn()). Note the module of the lock for moduleMMCallLearn(). The caller has the GIL. */
+static int moduleMMThreadMustWait(ValkeyModuleCtx *ctx) {
+    ValkeyModule *module = ctx ? ctx->module : NULL;
+    moduleMMLockModule = module;
+    if (!server.active_replica || !server.multi_master) return 0;
+    return module ? (module->mm_waits & MODULE_MM_THREAD) != 0 : moduleMMThreadsAny;
+}
+
+/* Multi-master: wake the main thread from its sleep, so that it applies the pending late frames that a thread waits for
+ * (moduleMMThreadWait()) in its next event loop turns. */
+static void moduleMMWakeMain(void) {
+    ssize_t written = write(server.module_pipe[1], "A", 1);
+    UNUSED(written);
+}
+
+/* Multi-master: the thread that has the GIL with ctx waits until no late frame is pending (mmOpsModuleWait()), so a
+ * command that can use any key in it does not apply all pending frames in one step. It wakes the main thread, which
+ * then applies them in the slices of the next event loop turns, and waits on moduleMMDrainedCond: the wait gives the
+ * GIL back to the main thread, and the thread has it again when it wakes (moduleMMDrained()). */
+static void moduleMMThreadWait(ValkeyModuleCtx *ctx) {
+    if (!moduleMMThreadMustWait(ctx) || !mmOpsModuleWait(1)) return;
+    moduleMMWakeMain();
+    do {
+        pthread_cond_wait(&moduleMMDrainedCond, &moduleGIL);
+    } while (mmOpsModuleWaiting());
+    mmOpsModuleWaitDone(1);
+}
+
+/* Multi-master: no late frame is pending any more (mmOpsDrainRelease()): wake the threads that wait for the GIL in
+ * moduleMMThreadWait(). The main thread has the GIL. */
+void moduleMMDrained(void) {
+    pthread_cond_broadcast(&moduleMMDrainedCond);
+}
+
 /* Acquire the server lock before executing a thread safe API call.
  * This is not needed for `ValkeyModule_Reply*` calls when there is
- * a blocked client connected to the thread safe context. */
+ * a blocked client connected to the thread safe context.
+ *
+ * On a multi-master node, if the module called a command that can use any
+ * key (such as DBSIZE, SCAN or KEYS) with a lock before, the lock also waits
+ * until the late frames of the peers that the node got applied, so such a
+ * command does not stop the server to apply all of them at once. */
 void VM_ThreadSafeContextLock(ValkeyModuleCtx *ctx) {
-    UNUSED(ctx);
     moduleAcquireGIL();
+    moduleMMThreadWait(ctx);
     moduleGILAfterLock();
 }
 
@@ -9722,13 +9814,21 @@ void VM_ThreadSafeContextLock(ValkeyModuleCtx *ctx) {
  *
  * If successful (lock acquired) VALKEYMODULE_OK is returned,
  * otherwise VALKEYMODULE_ERR is returned and errno is set
- * accordingly. */
+ * accordingly. On a multi-master node, where VM_ThreadSafeContextLock
+ * would wait for late frames of the peers to apply (the module called a
+ * command that can use any key, such as DBSIZE, with a lock before),
+ * VALKEYMODULE_ERR is returned with errno EBUSY until they applied. */
 int VM_ThreadSafeContextTryLock(ValkeyModuleCtx *ctx) {
-    UNUSED(ctx);
-
     int res = moduleTryAcquireGIL();
     if (res != 0) {
         errno = res;
+        return VALKEYMODULE_ERR;
+    }
+    if (moduleMMThreadMustWait(ctx) && mmOpsModuleWaiting()) {
+        mmOpsModuleWaitAsk();
+        moduleReleaseGIL();
+        moduleMMWakeMain();
+        errno = EBUSY;
         return VALKEYMODULE_ERR;
     }
     moduleGILAfterLock();
@@ -10373,8 +10473,21 @@ typedef struct ValkeyModuleTimer {
     int dbid;                       /* Database number selected by the original client. */
 } ValkeyModuleTimer;
 
+/* Multi-master: return 1 if the expired timer must wait for the pending late frames to apply in slices
+ * (mmOpsModuleWait()): its module called a command that can use any key in a timer callback (moduleMMCallLearn()).
+ * It stays in the timers and runs in a later pass. */
+static int moduleMMTimerWaits(ValkeyModuleTimer *timer) {
+    if (!server.active_replica || !server.multi_master || timer->module == NULL ||
+        !(timer->module->mm_waits & MODULE_MM_TIMER))
+        return 0;
+    return mmOpsModuleWait(0);
+}
+
 /* This is the timer handler that is called by the main event loop. We schedule
- * this timer to be called when the nearest of our module timers will expire. */
+ * this timer to be called when the nearest of our module timers will expire.
+ * On a multi-master node an expired timer whose module must wait for the
+ * pending late frames (moduleMMTimerWaits()) is skipped, and the handler runs
+ * again after 1 millisecond. */
 long long moduleTimerHandler(struct aeEventLoop *eventLoop, long long id, void *clientData) {
     UNUSED(eventLoop);
     UNUSED(id);
@@ -10385,8 +10498,13 @@ long long moduleTimerHandler(struct aeEventLoop *eventLoop, long long id, void *
     raxStart(&ri, Timers);
     uint64_t now = ustime();
     long long next_period = 0;
+    unsigned char skip_key[sizeof(ValkeyModuleTimerID)];
+    int skipped = 0;
     while (1) {
-        raxSeek(&ri, "^", NULL, 0);
+        if (skipped)
+            raxSeek(&ri, ">", skip_key, sizeof(skip_key));
+        else
+            raxSeek(&ri, "^", NULL, 0);
         if (!raxNext(&ri)) break;
         uint64_t expiretime;
         memcpy(&expiretime, ri.key, sizeof(expiretime));
@@ -10400,11 +10518,19 @@ long long moduleTimerHandler(struct aeEventLoop *eventLoop, long long id, void *
             memcpy(&current_id, ri.key, sizeof(current_id));
 
             ValkeyModuleTimer *timer = ri.data;
+            if (moduleMMTimerWaits(timer)) {
+                memcpy(skip_key, ri.key, sizeof(skip_key));
+                skipped = 1;
+                continue;
+            }
             ValkeyModuleCtx ctx;
+            ValkeyModule *prev_timer_module = moduleMMTimerModule;
+            moduleMMTimerModule = timer->module;
             moduleCreateContext(&ctx, timer->module, VALKEYMODULE_CTX_TEMP_CLIENT);
             selectDb(ctx.client, timer->dbid);
             timer->callback(&ctx, timer->data);
             moduleFreeContext(&ctx);
+            moduleMMTimerModule = prev_timer_module;
 
             /* Skip cleanup if the callback already stopped this timer. */
             void *live = NULL;
@@ -10424,9 +10550,10 @@ long long moduleTimerHandler(struct aeEventLoop *eventLoop, long long id, void *
         }
     }
     raxStop(&ri);
+    mmOpsModuleTimersWait(skipped);
 
     /* Reschedule the next timer or cancel it. */
-    if (next_period <= 0) next_period = 1;
+    if (next_period <= 0 || skipped) next_period = 1;
     if (raxSize(Timers) > 0) {
         return next_period;
     } else {
@@ -13895,6 +14022,7 @@ void moduleLoadFromQueue(void) {
 }
 
 void moduleFreeModuleStructure(struct ValkeyModule *module) {
+    if (module->mm_waits & MODULE_MM_KEYSPACE) mmOpsKeyspaceModule(-1);
     listRelease(module->types);
     listRelease(module->filters);
     listRelease(module->usedby);

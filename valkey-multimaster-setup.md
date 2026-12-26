@@ -596,9 +596,19 @@ Other fields (among others):
   the links start no new input until the command ran. So the command sees each frame that the node got before it, and
   no turn of the event loop applies all pending keys in one step (a monitor that polls DBSIZE or a client that
   iterates with SCAN does not stop the event loop; the command waits for about the time of the rewinds).
-  `mm_ops_drain_waits` counts these waits. Such a command in a script or in a module call cannot wait: it applies all
-  pending frames in one step (`mm-pending-client`). INFO does not wait: its `keyspace` section shows the data without
-  the pending frames (`mm_ops_pending_keys` keys still have frames to apply)
+  `mm_ops_drain_waits` counts these waits. A script or a function call waits in the same way when a key that it did
+  not declare has pending frames, on its first run (a new body or function, after SCRIPT FLUSH or FUNCTION LOAD) and
+  after a run that called such a command (`redis.call('DBSIZE')`, SCAN, KEYS, a module command); the node keeps this
+  for each cached script and function. A script whose runs called no such command runs at once and applies only the
+  pending frames of its keys. Such a script that takes a new branch with such a command applies all pending frames in
+  one step one time (`mm-pending-client`), and its next runs wait. A module timer or a thread with the thread-safe
+  context lock that called such a command waits before the callback or the lock until no pending frame remains
+  (`mm_ops_module_waits`; `RM_ThreadSafeContextTryLock()` then fails with EBUSY and a later try gets the lock). A
+  module that calls such a command in a callback that cannot wait (a keyspace notification or another server event)
+  makes the node apply all pending frames before other work while it is loaded (`mm_ops_keyspace_modules`, a NOTICE
+  in the log): no key stays on hold, and each client command that uses the data waits for the pending frames. The
+  first such call of each kind applies all pending frames in one step one time. INFO does not wait: its `keyspace`
+  section shows the data without the pending frames (`mm_ops_pending_keys` keys still have frames to apply)
 - `mm_ops_held_keys`, `mm_ops_holds`: pending keys on hold now, and holds since the start. In a catch-up the late
   frames of a key with a long log (a rewind of more than 32768 newer entries) come in many input batches; the key
   keeps them pending until they pay for one rewind (64 newer entries for each frame), so the catch-up cost is linear
