@@ -5867,7 +5867,9 @@ static void mmAppliedLoad(const rdbSaveInfo *rsi, int replace) {
     sdsfreesplitres(parts, count);
 }
 
-static void mmRepairRequestAdd(const char *host, int port, sds origin, int full, int reason);
+typedef struct mmRepairRequest mmRepairRequest;
+static void mmRepairAfterPeer(mmRepairRequest *r);
+static mmRepairRequest *mmRepairRequestAdd(const char *host, int port, sds origin, int full, int reason);
 
 static valkeyUpstreamRuntime *mmUpstreamRuntimeOfOrigin(sds origin) {
     listIter li;
@@ -5978,7 +5980,7 @@ static int mmDigestConfirm(sds origin, mmOriginProgress *p, int *state, long lon
     server.mm_divergence_repairs++;
     serverLog(LL_WARNING, "MM convergence check: origin %s and this node must do a full sync with merge from each other (repair of a divergence).", origin);
     valkeyUpstreamRuntime *runtime = mmUpstreamRuntimeOfOrigin(origin);
-    if (runtime) mmRepairRequestAdd(runtime->host, runtime->port, origin, 1, MM_ASK_NONE);
+    if (runtime) mmRepairAfterPeer(mmRepairRequestAdd(runtime->host, runtime->port, origin, 1, MM_ASK_NONE));
     return 1;
 }
 
@@ -9313,7 +9315,7 @@ static void mmOriginProgressCron(void) {
     dictReleaseIterator(di);
 }
 
-typedef struct mmRepairRequest {
+struct mmRepairRequest {
     sds host;
     int port;
     sds origin; /* NULL for a merge that this node needs after a restart (restart), until a peer ask or a hole gives it. */
@@ -9333,7 +9335,10 @@ typedef struct mmRepairRequest {
     int repair_only;            /* full: only a divergence repair needs the sync (no lost frames, hole, restart or reject). */
     unsigned long long repair_seq; /* full: mm_digest_match_seq at the last ask of the repair (mmRepairDivergenceEnded()). */
     long long repair_epoch;        /* full: the newest epoch that this node closed at the last ask of the repair, 0 if none. */
-} mmRepairRequest;
+    int after_peer;                /* full: this node asked the origin for the repair, so its sync waits for the sync of the origin from this node (mmRepairWaitsForPeer()). */
+    time_t after_peer_since;       /* full: the time of that ask. */
+    int peer_seen_busy;            /* full: the origin was busy after that ask. */
+};
 
 static list *mm_repair_queue = NULL;
 static unsigned long long mm_repair_dropped_equal = 0;
@@ -9375,6 +9380,7 @@ static void mmRepairNoteAsk(mmRepairRequest *r) {
     long long epoch = 0;
     uint64_t lsdb, digest;
     r->repair_seq = mm_digest_match_seq;
+    r->after_peer = 0;
     r->repair_epoch = mmEpochLatest(&epoch, &lsdb, &digest) ? epoch : 0;
 }
 
@@ -9546,16 +9552,25 @@ static int mmAskReasonTake(client *c) {
  * - this node found a hole in the frames of its link (MM_ASK_HOLE): a merge session (own)
  * - it has a divergence with this node (full): a +MMREPAIR reply to REPLCONF mm-digest, or this node found it
  * Mark a gap in the progress of its origin: it stops GC by progress in the mesh until the sync completes. */
-static void mmRepairRequestAdd(const char *host, int port, sds origin, int full, int reason) {
+static mmRepairRequest *mmRepairRequestAdd(const char *host, int port, sds origin, int full, int reason) {
     mmOriginProgress *p = mmOriginProgressLookup(origin, 1);
     p->direct = 1;
     p->gap = 1;
     p->updated = server.unixtime;
     int own = reason == MM_ASK_HOLE && !full;
-    mmRepairQueueAdd(host, port, origin, full, own, reason, own);
+    mmRepairRequest *r = mmRepairQueueAdd(host, port, origin, full, own, reason, own);
     serverLog(full || reason == MM_ASK_LOST_FRAMES || reason == MM_ASK_NONE || reason == MM_ASK_HOLE ? LL_WARNING : LL_NOTICE,
               "Peer %s:%d (origin %s) %s. A %s from it is queued.", host, port, origin,
               full ? "has a divergence with this node" : mmAskReasonText(reason), own ? "merge session" : "sync");
+    return r;
+}
+
+/* This node asks the origin of r for a repair (mmDigestConfirm()): the origin queues a sync from this node at once. The
+ * sync of r waits until that sync ended (mmRepairWaitsForPeer()). */
+static void mmRepairAfterPeer(mmRepairRequest *r) {
+    r->after_peer = 1;
+    r->after_peer_since = server.unixtime;
+    r->peer_seen_busy = 0;
 }
 
 /* Return 1 if a sync for a frame of the stream of the primary that this node rejects waits or runs (INFO
@@ -9751,6 +9766,28 @@ static const char *mmRepairSwitchWhy(const mmRepairRequest *r) {
 
 #define MM_HOLE_ASK_WAIT (MM_FIRST_CONTACT_ONE_WAY_WAIT + 2)
 
+#define MM_REPAIR_PEER_ASK_WAIT 5   /* Seconds for the origin to show that it queued the sync of its direction. */
+#define MM_REPAIR_PEER_WAIT_MAX 120 /* Seconds of the longest wait for the origin. */
+
+/* Return 1 if the sync of r waits for the other direction of the repair (after_peer): the origin syncs from this node
+ * first. When the two directions run at the same time, the merge of one node closes the replica links of that node, and
+ * with them the transfer of the other direction (a failed sync and a new one), and the merge of each side can change
+ * the data that the other side transfers. The origin queues its sync when it gets the ask, and shows the busy flag
+ * (REPLCONF mm-epoch) while that sync waits or runs. The sync of r waits while the origin is busy; if the origin does
+ * not show the busy flag in MM_REPAIR_PEER_ASK_WAIT seconds (a lost ask, an older version, a sync that ended at once),
+ * or stays busy for MM_REPAIR_PEER_WAIT_MAX seconds, it waits no more. After the wait, the sync of the origin can have
+ * made the two nodes equal (mmRepairDivergenceEnded()). */
+static int mmRepairWaitsForPeer(mmRepairRequest *r) {
+    if (!r->full || !r->after_peer || r->last_switch != 0 || r->origin == NULL) return 0;
+    mmOriginProgress *p = mmOriginProgressLookup(r->origin, 0);
+    int busy = p && p->peer_busy;
+    if (busy) r->peer_seen_busy = 1;
+    time_t waited = server.unixtime - r->after_peer_since;
+    if ((busy && waited < MM_REPAIR_PEER_WAIT_MAX) || (!r->peer_seen_busy && waited < MM_REPAIR_PEER_ASK_WAIT)) return 1;
+    r->after_peer = 0;
+    return 0;
+}
+
 /* Return 1 if the divergence for which r (full) was queued ended before its sync starts or starts again: the check at
  * the same progress found equal digests of its origin after the ask, or the epoch check found equal digests of an
  * epoch that this node closed after the ask, and no check of this node confirms a divergence with the origin now. The
@@ -9884,9 +9921,21 @@ static void mmRepairCron(void) {
     }
     if (is_primary && (!need_sync || r->last_switch != 0)) return;
     if (r->last_switch != 0 && server.unixtime - r->last_switch < 5) return;
+    if (mmRepairWaitsForPeer(r)) {
+        if (listLength(mm_repair_queue) > 1) listRotateHeadToTail(mm_repair_queue);
+        return;
+    }
     if (server.debug_mm_repair_pause) return;
     if (mmRepairDivergenceEnded(r)) {
         mmRepairDivergenceDrop(ln);
+        return;
+    }
+    if (r->full && is_primary && server.repl_state != REPL_STATE_CONNECTED && !hole && !r->reject) {
+        if (server.repl_state != REPL_STATE_TRANSFER) return;
+        r->last_switch = server.unixtime;
+        mmRepairSyncStart(r);
+        serverLog(LL_NOTICE, "The repair of a divergence with %s:%d (origin %s) uses the full sync with merge from it that runs now.",
+                  r->host, r->port, r->origin ? r->origin : "-");
         return;
     }
     r->last_switch = server.unixtime;

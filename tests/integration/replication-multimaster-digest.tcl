@@ -948,5 +948,63 @@ start_server {overrides {save {}}} {
         assert_equal {y} [$L get mm:eq]
         assert {[mm_digests_match $L $H $idL $idH]}
     }
+
+    test {MM repair: the two syncs of a divergence repair run one after the other, one in each direction} {
+        set origin 7777777777777777777777777777777777777777
+        for {set i 0} {$i < 12} {incr i} {$L set mm:fill:$i [string repeat v 20000]}
+        wait_for_condition 100 100 {
+            [$H dbsize] == [$L dbsize] && [mm_digests_match $L $H $idL $idH]
+        } else {
+            fail "the fill keys did not replicate"
+        }
+        foreach n [list $L $H] {$n config set rdbcompression no}
+        $H config set rdb-key-save-delay 300000
+        set syncs_l [status $L sync_full]
+        set syncs_h [status $H sync_full]
+        set repairs_l [status $L mm_divergence_repairs]
+        set lines_l [count_log_lines $lidx]
+        set lines_h [count_log_lines $hidx]
+        set ts [clock microseconds]
+        foreach n [list $L $H] {$n config set multi-master-no-forward yes}
+        set peerL [valkey_client $lidx]
+        set peerH [valkey_client $hidx]
+        foreach p [list $peerL $peerH] {
+            $p select 9
+            assert_equal OK [$p replconf capa rreplay-peer]
+        }
+        $peerH rreplay $origin 9 1 $ts SET mm:k1 old
+        $peerL rreplay $origin 9 1 [expr {$ts + 1}] SET mm:k1 new
+        $peerL rreplay $origin 9 2 [expr {$ts + 2}] SET mm:k2 old
+        $peerH rreplay $origin 9 2 [expr {$ts + 3}] SET mm:k2 new
+        $peerL close
+        $peerH close
+        foreach n [list $L $H] {$n config set multi-master-no-forward no}
+        wait_for_condition 100 100 {
+            [status $L mm_divergence_repairs] == $repairs_l + 1
+        } else {
+            fail "L did not ask for the repair"
+        }
+        wait_for_condition 400 100 {
+            [$L get mm:k1] eq {new} && [$L get mm:k2] eq {new} && [$H get mm:k1] eq {new} && [$H get mm:k2] eq {new} &&
+            [mm_digests_match $L $H $idL $idH] && [status $L mm_repair_queue] == 0 && [status $H mm_repair_queue] == 0 &&
+            [status $L master_link_status] eq {up} && [status $H master_link_status] eq {up}
+        } else {
+            fail "the repair did not make the nodes converge: L=[$L mget mm:k1 mm:k2] H=[$H mget mm:k1 mm:k2]"
+        }
+        after 2000
+        $H config set rdb-key-save-delay 0
+        foreach n [list $L $H] {$n config set rdbcompression yes}
+        assert_equal [expr {$syncs_l + 1}] [status $L sync_full]
+        assert_equal [expr {$syncs_h + 1}] [status $H sync_full]
+        assert_equal [expr {$repairs_l + 1}] [status $L mm_divergence_repairs]
+        assert_equal 0 [status $H mm_divergence_repairs]
+        foreach {idx lines} [list $lidx $lines_l $hidx $lines_h] {
+            set log [exec tail -n +[expr {$lines + 1}] < [srv $idx stdout]]
+            foreach bad {{I/O error trying to sync} {Error reading sync payload} {SYNC failed} {Repair again}} {
+                if {[string first $bad $log] >= 0} {fail "server $idx log has '$bad' after the divergence"}
+            }
+        }
+        assert {[mm_digests_match $L $H $idL $idH]}
+    }
 }
 }

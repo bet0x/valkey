@@ -52,7 +52,11 @@ Implemented behavior in this branch includes:
    `mm-divergence-repair yes` (the default) a divergence starts a full sync with merge in the two directions (all keys,
    no filter by covers; the newer clock of each key wins, so a node that lacks the key clocks of some keys gets them);
    with `no` the node only reports it, and `CONFIG SET mm-divergence-repair yes` later starts the repair at the next
-   check. If the digests are still
+   check. The two directions run one after the other: the node that asks waits until the other node did its sync from
+   it (the busy flag of the other node, at most 120 s; 5 s if that flag does not come), so the merge of one node does
+   not stop the transfer of the other direction. Before a queued repair sync starts (or starts again after a failed
+   transfer), the node checks the digests again: if they are equal again (the first direction made the nodes equal), the
+   sync does not run (log "Repair sync from ... removed", `mm_repair_dropped_equal`). If the digests are still
    different when that repair ends (a lost ask or a stopped sync), the node asks again after `mm-divergence-confirm-time`
    seconds, two times longer after each new round (at most 64 times), and `mm_divergence_repairs` counts each ask. Each node removes old tombstones in its own order, so a difference is a divergence
    only when the GC of both nodes has no work (`mvcc_gc_busy:0`) and both GCs removed the same tombstones: each node removes a tombstone at its own GC cutoff, so the nodes send their cutoff and the clock of the newest removed tombstone (`REPLCONF mm-gc`, `gc_settled=` on `mm_origin_N`). The GC scans the clock tables on each `hz` tick in a
