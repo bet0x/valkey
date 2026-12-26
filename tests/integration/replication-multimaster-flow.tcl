@@ -760,21 +760,25 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         wait_for_condition 100 50 {[$Y get q:i] == 900} else {fail "no catch up"}
     }
 
-    # Y stops for 300 ms when a burst of X starts, then applies the burst fast. The forward link is the only link of X
-    # to Y. The time to the first ACK is not apply time of the burst: the burst does not hold the writes (mark 1000 ms,
-    # the burst is visible on Y in about 700 ms).
+    # Y stops for 600 ms when a burst of X starts, then applies the burst fast. The forward link is the only link of X
+    # to Y. The time to the first ACK is not apply time of the burst: the burst does not hold the writes. If the stop
+    # counted, the first ACK (one frame after about 600 ms) would give a projection of minutes for the rest of the
+    # burst. The mark (3000 ms) is above the age of the burst (about 800 ms on Y) and its 1/8 is below the stop, so the
+    # projection applies at the first ACK. The margin is for the host: a stop of Y between two ACKs of the first window
+    # counts as apply time (the link cannot tell it from a slow apply), and with 1000 frames only a stop of about 300 ms
+    # gives a projection above the mark.
     test {MM flow: an upstream that stops for a short time and then applies fast is not judged by the stop} {
-        $X config set multi-master-flow-max-lag 1000
+        $X config set multi-master-flow-max-lag 3000
         $Y config set multi-master-apply-delay 100
         set tl [mmf_info $X mm_flow_time_lags]
         for {set i 0} {$i < 3} {incr i} {
             after 1100
-            set sleeper [mmf_sleep 0 0.3]
+            set sleeper [mmf_sleep 0 0.6]
             after 5
-            assert_equal [expr {($i + 1) * 2000}] [mmf_read_all [mmf_writes -1 2000 {incr q:j}] 2000]
+            assert_equal [expr {($i + 1) * 1000}] [mmf_read_all [mmf_writes -1 1000 {incr q:j}] 1000]
             $sleeper read
             $sleeper close
-            wait_for_condition 100 20 {[$Y get q:j] == ($i + 1) * 2000} else {fail "no catch up"}
+            wait_for_condition 100 20 {[$Y get q:j] == ($i + 1) * 1000} else {fail "no catch up"}
         }
         assert_equal $tl [mmf_info $X mm_flow_time_lags]
         $Y config set multi-master-apply-delay 0
