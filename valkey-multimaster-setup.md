@@ -49,12 +49,19 @@ Implemented behavior in this branch includes:
    not in the content digest: each node expires it at its own time. The digest does not have the values of strings or
    of list elements. `DEBUG MM-DIGEST-CHECK` (with `enable-debug-command`) computes the digest again from the data and
    compares it with the kept digest (during a full sync merge it replies with the error "a merge is in progress"). With
-   `mm-divergence-repair yes` (the default) a divergence starts a full sync with merge in the two directions (all keys,
-   no filter by covers; the newer clock of each key wins, so a node that lacks the key clocks of some keys gets them);
-   with `no` the node only reports it, and `CONFIG SET mm-divergence-repair yes` later starts the repair at the next
-   check. The two directions run one after the other: the node that asks waits until the other node did its sync from
-   it (the busy flag of the other node, at most 120 s; 5 s if that flag does not come), so the merge of one node does
-   not stop the transfer of the other direction. Before a queued repair sync starts (or starts again after a failed
+   `mm-divergence-repair yes` (the default) a divergence starts a merge of the full data of the other node in the two
+   directions (all keys, no filter by covers; the newer clock of each key wins, so a node that lacks the key clocks of
+   some keys gets them); with `no` the node only reports it, and `CONFIG SET mm-divergence-repair yes` later starts the
+   repair at the next check. Each direction is a merge session (also without cluster mode): the node keeps its primary,
+   its primary link and its position in the stream of its primary (log "A merge session from peer ... for the repair of
+   a divergence starts. The primary of this node stays."). From the primary it is a session from the primary, or the
+   full sync from the primary that runs at that time. A transfer that fails starts the session again: the node does not
+   change its primary and does no full sync from it. Only a peer that refuses merge sessions (an older version) gets a
+   full sync with merge with a primary switch (`mm_session_fallbacks`). The two directions run one after the other,
+   also between two peer clusters: the node that asks waits until the other node did its sync from it (the busy flag
+   of the other node, at most 120 s; 5 s if that flag does not come), so the merge of one node does not stop the
+   transfer of the other direction (a merge with changes closes the replica connections of its node, and with them the
+   session that it serves). Before a queued repair sync starts (or starts again after a failed
    transfer), the node checks the digests again: if they are equal again (the first direction made the nodes equal), the
    sync does not run (log "Repair sync from ... removed", `mm_repair_dropped_equal`). If the digests are still
    different when that repair ends (a lost ask or a stopped sync), the node asks again after `mm-divergence-confirm-time`
@@ -367,8 +374,8 @@ replies an error to `REPLCONF mm-first-contact` gets the repair request as befor
 `REPLICAOF <B>`): a primary switch to B. Step 1 of a restart repair (the restarted node merges from each of its
 upstreams) and a sync that A queues itself for a hole of the link are merge sessions too: A keeps its primary. In step 1
 the sync from the primary of the restarted node needs no merge (its stream has the writes of the primary). A peer of an
-older version that asks with `REPLCONF mm-repair-request` or `REPLICAOF`, and a divergence repair, still get a full
-sync with merge.
+older version that asks with `REPLCONF mm-repair-request` or `REPLICAOF` still gets a full sync with merge. A divergence
+repair is a merge session too (section 1, note 6).
 
 A crash restart of A (a start that is not from the save of a clean shutdown) uses the same merge session for B. The
 old process of A can have applied and acknowledged frames of B after its last save; B does not keep acknowledged

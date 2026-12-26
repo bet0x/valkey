@@ -9416,8 +9416,9 @@ static void mmRepairNoteAsk(mmRepairRequest *r) {
  * the newest ask of the peer is the reason of the sync. A hole of the link does not replace the reason of an ask.
  * own: only this node needs the sync (step 1 of a restart repair, a hole of the link), as a merge session.
  * A merge session that the peer asks for replaces a queued own sync that did not start: the session also brings the
- * frames of the hole, without a primary switch. An ask of the peer without a session (an older version) or a divergence
- * repair makes an own session a full sync with merge (a primary switch), which that ask needs. */
+ * frames of the hole, without a primary switch. An ask of the peer without a session (an older version) makes an own
+ * session a full sync with merge (a primary switch), which that ask needs. A divergence repair (full, session) is a
+ * merge session in standalone mode too (mmRepairRequestAdd()): it does not change the kind of a queued sync. */
 static mmRepairRequest *mmRepairQueueAdd(const char *host, int port, sds origin, int full, int session, int reason, int own) {
     if (mm_repair_queue == NULL) {
         mm_repair_queue = listCreate();
@@ -9434,13 +9435,13 @@ static mmRepairRequest *mmRepairQueueAdd(const char *host, int port, sds origin,
             else
                 r->repair_only = 0;
             if (r->origin == NULL && origin != NULL) r->origin = sdsdup(origin);
-            if (session && !r->session && r->own && !r->full && r->last_switch == 0) r->session = 1;
+            if (session && !full && !r->session && r->own && !r->full && r->last_switch == 0) r->session = 1;
             if (reason != MM_ASK_HOLE) r->reason = reason;
             if (!own) {
                 if (r->own && r->session && !session) r->session = 0;
                 r->own = 0;
             }
-            if (session && !own) {
+            if (session && !own && !full) {
                 r->link_seen = server.unixtime;
                 return r;
             }
@@ -9578,7 +9579,12 @@ static int mmAskReasonTake(client *c) {
  *   node is its new upstream (first contact), it lost frames for this node (its queue overflowed), a restart, or a merge
  *   brought it writes (merge push)
  * - this node found a hole in the frames of its link (MM_ASK_HOLE): a merge session (own)
- * - it has a divergence with this node (full): a +MMREPAIR reply to REPLCONF mm-digest, or this node found it
+ * - it has a divergence with this node (full): a +MMREPAIR reply to REPLCONF mm-digest, or this node found it. In
+ *   standalone mode too the sync is a merge session (mmFirstContactMergeCron(); from the primary: primary_session) with
+ *   the RDB of all keys (no data covers while the request waits, replicationMMMergeCover()), so the node keeps its
+ *   primary, its primary link and the position in the stream of its primary. A transfer that fails does not change the
+ *   primary: the session starts again. Only a peer that refuses merge sessions (an older version) gets a full sync with
+ *   merge (a primary switch, mmMergeSessionFail()).
  * Mark a gap in the progress of its origin: it stops GC by progress in the mesh until the sync completes. */
 static mmRepairRequest *mmRepairRequestAdd(const char *host, int port, sds origin, int full, int reason) {
     mmOriginProgress *p = mmOriginProgressLookup(origin, 1);
@@ -9586,10 +9592,11 @@ static mmRepairRequest *mmRepairRequestAdd(const char *host, int port, sds origi
     p->gap = 1;
     p->updated = server.unixtime;
     int own = reason == MM_ASK_HOLE && !full;
-    mmRepairRequest *r = mmRepairQueueAdd(host, port, origin, full, own, reason, own);
+    int session = own || (full && !mmClusterProto());
+    mmRepairRequest *r = mmRepairQueueAdd(host, port, origin, full, session, reason, own);
     serverLog(full || reason == MM_ASK_LOST_FRAMES || reason == MM_ASK_NONE || reason == MM_ASK_HOLE ? LL_WARNING : LL_NOTICE,
               "Peer %s:%d (origin %s) %s. A %s from it is queued.", host, port, origin,
-              full ? "has a divergence with this node" : mmAskReasonText(reason), own ? "merge session" : "sync");
+              full ? "has a divergence with this node" : mmAskReasonText(reason), r->session ? "merge session" : "sync");
     return r;
 }
 
@@ -9861,7 +9868,9 @@ static int mmHoleWaitsForAsk(const mmRepairRequest *r) {
  * - make the peer the primary with a full sync (a merge), or wait while the sync runs
  * - when the link to it is up, the lost frames are in the local data: remove the gap.
  *   If the peer is already the primary, its stream (PSYNC or full sync) has all its frames, so no new sync is necessary.
- *   A divergence repair (full) always does a new full sync.
+ *   A divergence repair (full) is a merge session (mmFirstContactMergeCron()); from the primary it waits for a connected
+ *   primary link and becomes a session from the primary (primary_session), or it uses a full sync from the primary
+ *   that runs now. A divergence repair that is not a session (a peer that refuses sessions) does a new full sync.
  * - a hole of the link of the primary waits MM_HOLE_STREAM_WAIT_MS for its connected stream. Then a merge session from
  *   the primary brings the frames (primary_session, mmFirstContactMergeCron()): the primary link, its stream position
  *   and the blocked clients stay. After a failed session, or for a request that is not a session (an ask without a
@@ -9964,6 +9973,11 @@ static void mmRepairCron(void) {
         mmRepairSyncStart(r);
         serverLog(LL_NOTICE, "The repair of a divergence with %s:%d (origin %s) uses the full sync with merge from it that runs now.",
                   r->host, r->port, r->origin ? r->origin : "-");
+        return;
+    }
+    if (r->full && r->session && is_primary) {
+        if (server.repl_state != REPL_STATE_CONNECTED) return;
+        r->primary_session = 1;
         return;
     }
     r->last_switch = server.unixtime;
@@ -27860,6 +27874,7 @@ typedef struct mmMergeSession {
     mmMergeState state;
     int replies;
     int cover_sent; /* Standalone: REPLCONF mm-merge-cover went last before SYNC; an error reply to it is not a failure. */
+    int refused;    /* The peer replied with an error before the RDB: it does not serve merge sessions (an older version). */
     sds rbuf;
     char *tmpfile;
     int fd;
@@ -27914,7 +27929,10 @@ static void mmMergeSessionFree(void) {
 /* The session failed. The request stays in the repair queue: the cron starts a new session later. Standalone: if the
  * session failed after its connection, and the peer is an upstream of this node, the request becomes a full sync with
  * merge from the peer (a primary switch, mmRepairCron()), the path before merge sessions. A peer that cannot be reached
- * gets a new session later: a primary switch to it does not help. */
+ * gets a new session later: a primary switch to it does not help. A divergence repair (full) becomes a full sync only
+ * when the peer refused the session (an older version): after a transfer that failed it stays a session, so the node
+ * keeps its primary and the position in its stream (a primary switch drops the cached primary, and the node can then
+ * go back to its primary only with a full sync). */
 static void mmMergeSessionFail(const char *err) {
     if (mm_merge == NULL) return;
     serverLog(LL_WARNING, "MM merge from peer %s:%d failed (%s): %s", mm_merge->host, mm_merge->port,
@@ -27928,6 +27946,7 @@ static void mmMergeSessionFail(const char *err) {
         while ((ln = listNext(&li)) != NULL) {
             mmRepairRequest *r = listNodeValue(ln);
             if (!r->session || r->port != mm_merge->port || strcasecmp(r->host, mm_merge->host)) continue;
+            if (r->full && !mm_merge->refused) break;
             r->session = 0;
             r->last_switch = 0;
             server.mm_session_fallbacks++;
@@ -28004,6 +28023,7 @@ static int mmMergeSessionLine(const char *line, size_t len) {
     }
     if (len > 0 && line[0] == '-') {
         sds err = sdsnewlen(line + 1, len - 1);
+        s->refused = 1;
         mmMergeSessionFail(err);
         sdsfree(err);
         return C_ERR;
@@ -28535,7 +28555,7 @@ static void mmFirstContactMergeDone(const char *host, int port, const char *toke
     while ((ln = listNext(&li)) != NULL) {
         mmRepairRequest *r = listNodeValue(ln);
         if (r->port != port || strcasecmp(r->host, host) || !r->session || r->origin == NULL) continue;
-        if (r->own) return;
+        if (r->own || r->repair_only) return;
         server.mm_first_contact_merges++;
         client *c = mmPeerLinkOf(r->origin);
         if (c) {
@@ -28579,11 +28599,15 @@ static void mmFirstContactRequest(client *c, const char *host, int port) {
  * not fill in time comes back here (primary_session): a merge session from the primary, while the primary link stays.
  * A request is removed:
  * - an ask of a peer whose origin has no forward link to this node for 60 seconds: the peer asks again on its next link
- * - an own request whose peer is not an upstream now (a step 1 request that a peer also asked for only stops to be step 1)
+ * - an own request or a divergence repair whose peer is not an upstream now (a step 1 request that a peer also asked
+ *   for only stops to be step 1)
  * - an own request for a hole of the link that closed before its session started: the frames came on other links or
  *   with a merge. Its session waits while an ask of the peer can still come (mmHoleWaitsForAsk()): the session of
  *   that ask confirms the ask too. Not a session from the primary: an ask of the primary goes to its stream, and the
  *   wait for the stream was done.
+ * A divergence repair (full) is a session too, from the primary after mmRepairCron() (primary_session). Its session
+ * waits for the other direction (mmRepairWaitsForPeer()), and the check of the divergence runs again before it starts
+ * (mmRepairDivergenceEnded()).
  * Return 1 if the other requests of the queue wait. */
 static int mmFirstContactMergeCron(void) {
     if (mm_merge) {
@@ -28598,9 +28622,9 @@ static int mmFirstContactMergeCron(void) {
     mmRepairRequest *r = listNodeValue(ln);
     if (!r->session || (mmIsPrimaryAt(r->host, r->port) && !r->primary_session)) return 0;
     mmOriginProgress *p = r->origin ? mmOriginProgressLookup(r->origin, 0) : NULL;
-    if ((r->own || r->restart) && findConfiguredUpstreamNode(r->host, r->port) == NULL) {
+    if ((r->own || r->restart || r->full) && findConfiguredUpstreamNode(r->host, r->port) == NULL) {
         r->restart = 0;
-        if (r->own) {
+        if (r->own || r->full) {
             if (p) mmOriginGapEnd(r->origin, p, 0);
             serverLog(LL_NOTICE, "Repair sync from %s:%d removed: it is not an upstream now.", r->host, r->port);
             listDelNode(mm_repair_queue, ln);
@@ -28621,7 +28645,7 @@ static int mmFirstContactMergeCron(void) {
         }
     }
     if (r->origin && mmPeerLinkOf(r->origin)) r->link_seen = server.unixtime;
-    if (!r->own && !r->restart && server.unixtime - r->link_seen > 60) {
+    if (!r->own && !r->restart && !r->full && server.unixtime - r->link_seen > 60) {
         if (p) mmOriginGapEnd(r->origin, p, 0);
         serverLog(LL_NOTICE, "Merge from %s:%d removed: its origin has no forward link to this node for 60 seconds.", r->host, r->port);
         listDelNode(mm_repair_queue, ln);
@@ -28633,11 +28657,18 @@ static int mmFirstContactMergeCron(void) {
         return 1;
     }
     if (r->last_switch != 0 && server.unixtime - r->last_switch < 5) return 1;
+    if (mmRepairWaitsForPeer(r)) {
+        if (listLength(mm_repair_queue) > 1) listRotateHeadToTail(mm_repair_queue);
+        return 1;
+    }
     if (server.debug_mm_repair_pause) return 1;
     if (mmRepairDivergenceEnded(r)) {
         mmRepairDivergenceDrop(ln);
         return 1;
     }
+    if (r->full)
+        serverLog(LL_WARNING, "A merge session from peer %s:%d (origin %s) for the repair of a divergence starts. The primary of this node stays.",
+                  r->host, r->port, r->origin);
     r->last_switch = server.unixtime;
     mmRepairSyncStart(r);
     mmMergeSessionStart(r->host, r->port);

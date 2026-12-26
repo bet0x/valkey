@@ -1008,3 +1008,91 @@ start_server {overrides {save {}}} {
     }
 }
 }
+
+# A divergence repair of node A with an upstream Q that is not the primary P of A. The sync of A from Q is cut in the
+# middle of its transfer. A must keep its primary and the stream of P: no full sync from P, and the repair is done
+# again from Q.
+start_server {tags {"repl external:skip"} overrides {save {}}} {
+start_server {overrides {save {}}} {
+start_server {overrides {save {}}} {
+    set A [srv 0 client]
+    set nodes [list $A [srv -1 client] [srv -2 client]]
+    foreach n $nodes {
+        $n config set active-replica yes
+        $n config set multi-master yes
+        $n config set replica-read-only no
+        $n config set repl-diskless-sync-delay 0
+        $n config set mm-divergence-confirm-time 1
+        $n config set mm-divergence-repair yes
+    }
+    $A replicaof add [srv -1 host] [srv -1 port]
+    $A replicaof add [srv -2 host] [srv -2 port]
+    [srv -1 client] replicaof add [srv 0 host] [srv 0 port]
+    [srv -2 client] replicaof add [srv 0 host] [srv 0 port]
+    wait_for_condition 100 100 {
+        [status $A master_link_status] eq {up} && [status [srv -1 client] master_link_status] eq {up} &&
+        [status [srv -2 client] master_link_status] eq {up}
+    } else {
+        fail "the 3-node mesh did not connect"
+    }
+    if {[status $A master_port] == [srv -1 port]} {
+        set pidx -1; set qidx -2
+    } else {
+        set pidx -2; set qidx -1
+    }
+    set P [srv $pidx client]
+    set Q [srv $qidx client]
+    set idA [status $A mm_origin_id]
+    set idQ [status $Q mm_origin_id]
+
+    test {MM repair: a repair sync from a peer that is not the primary, cut in its transfer, keeps the primary and its stream} {
+        for {set i 0} {$i < 12} {incr i} {$A set mm:fill:$i [string repeat v 20000]}
+        wait_for_condition 100 100 {
+            [$P dbsize] == [$A dbsize] && [$Q dbsize] == [$A dbsize] && [mm_digests_match $A $Q $idA $idQ]
+        } else {
+            fail "the fill keys did not replicate"
+        }
+        foreach n $nodes {$n config set rdbcompression no}
+        $Q config set rdb-key-save-delay 300000
+        set syncs_p [status $P sync_full]
+        set lines_a [count_log_lines 0]
+        set origin 9999999999999999999999999999999999999999
+        set ts [clock microseconds]
+        foreach n $nodes {$n config set multi-master-no-forward yes}
+        foreach {idx frames} [list 0 {1 1 k1 new 2 2 k2 old} $pidx {1 1 k1 new 2 2 k2 old} $qidx {1 0 k1 old 2 3 k2 new}] {
+            set peer [valkey_client $idx]
+            $peer select 9
+            assert_equal OK [$peer replconf capa rreplay-peer]
+            foreach {rid dt key value} $frames {
+                $peer rreplay $origin 9 $rid [expr {$ts + $dt}] SET mm:$key $value
+            }
+            $peer close
+        }
+        foreach n $nodes {$n config set multi-master-no-forward no}
+        wait_for_condition 300 100 {
+            [status $Q rdb_bgsave_in_progress] == 1 && [status $A mm_divergence_repairs] + [status $Q mm_divergence_repairs] > 0
+        } else {
+            fail "the repair sync of A from Q did not start: [status $A mm_divergence_repairs] [status $Q mm_divergence_repairs]"
+        }
+        after 1000
+        assert_equal 1 [status $Q rdb_bgsave_in_progress]
+        $Q client kill type replica
+        $Q config set rdb-key-save-delay 0
+        wait_for_condition 400 100 {
+            [$A get mm:k1] eq {new} && [$A get mm:k2] eq {new} && [$Q get mm:k1] eq {new} && [$Q get mm:k2] eq {new} &&
+            [$P get mm:k2] eq {new} && [mm_digests_match $A $Q $idA $idQ] &&
+            [status $A mm_repair_queue] == 0 && [status $Q mm_repair_queue] == 0 &&
+            [status $A master_link_status] eq {up} && [status $P master_link_status] eq {up} && [status $Q master_link_status] eq {up}
+        } else {
+            fail "the repair did not make the nodes converge: A=[$A mget mm:k1 mm:k2] Q=[$Q mget mm:k1 mm:k2]"
+        }
+        foreach n $nodes {$n config set rdbcompression yes}
+        assert_equal [srv $pidx port] [status $A master_port]
+        assert_equal $syncs_p [status $P sync_full]
+        set log [exec tail -n +[expr {$lines_a + 1}] < [srv 0 stdout]]
+        if {[string first {Partial resynchronization not possible} $log] >= 0} {fail "A did a full sync after the divergence"}
+        verify_log_message 0 "*MM merge from peer * failed (transfer)*" $lines_a
+    }
+}
+}
+}
