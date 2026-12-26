@@ -2551,7 +2551,9 @@ proc mm_bulk_wait_merged {A B} {
 # A full sync with merge into a node without data takes the key clocks and tie-breaks of the peer RDB as a whole
 # (mm_merge_bulk_loads) and merges one by one only the keys with more work: element entries, lists, logs of partial
 # writes. The data, the key clocks, the element, list and log states and the digests are the same as with the merge of
-# each key (DEBUG MM-MERGE-PER-KEY 1).
+# each key (DEBUG MM-MERGE-PER-KEY 1). The HLC (mvcc_clock) is not compared between the two nodes: A raises it about
+# once a second also without writes, and B and C take it from the stream of A, so two reads can see two values. The
+# test checks that both merges took the HLC of A.
 start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
 start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 appendonly yes aof-use-rdb-preamble no}} {
 start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 appendonly yes aof-use-rdb-preamble no}} {
@@ -2588,6 +2590,7 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         $A select 1
         $A eval {for i=1,200 do server.call('set','bk:db1:'..i,i) end server.call('del','bk:db1:1')} 0
         $A select 9
+        set a_clock [status $A mvcc_clock]
         $C debug mm-merge-per-key 1
         foreach n [list $B $C] {
             $n replicaof add $A_host $A_port
@@ -2601,9 +2604,10 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         wait_for_digest_match [list $A $B $C]
         assert_equal [status $A mm_digest] [status $B mm_digest]
         assert_equal [status $A mm_digest] [status $C mm_digest]
-        foreach f {mvcc_key_clock_entries mvcc_key_tie_break_entries mvcc_key_elems_entries mvcc_clock mm_merge_changes_last} {
+        foreach f {mvcc_key_clock_entries mvcc_key_tie_break_entries mvcc_key_elems_entries mm_merge_changes_last} {
             assert_equal [list $f [status $C $f]] [list $f [status $B $f]]
         }
+        foreach n [list $B $C] {assert {[status $n mvcc_clock] >= $a_clock}}
         assert_equal OK [$B debug mm-digest-check]
         assert_equal OK [$C debug mm-digest-check]
         foreach n [list $B $C] {
