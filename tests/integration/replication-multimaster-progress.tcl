@@ -2211,7 +2211,10 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 # command or a module that it does not know) closes the primary link before the frame, so the partial sync sends it
 # again. A frame that the replica rejects again is skipped: the link stays, the frame does not go into the stream of the
 # replica, the data covers of the later stream claims do not count its write, and a filtered merge session from the
-# primary brings its key. The replica of the replica gets the key with the merge, not with the frame.
+# primary brings its key. The replica of the replica gets the key with the merge, not with the frame. The setup waits
+# for a stream claim after the first write of P: the own data cover of P is its MVCC clock, which the clock heartbeat
+# of N raises each second, and the next claim carries it, so the data cover of P on N stays one heartbeat below the
+# current own data cover of P.
 start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync yes repl-diskless-sync-delay 0}} {
 start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync yes repl-diskless-sync-delay 0 rename-command {SETNX mmrenamedsetnx}}} {
 start_server {overrides {save {}}} {
@@ -2227,11 +2230,12 @@ start_server {overrides {save {}}} {
         wait_for_condition 100 100 {[status $R master_link_status] eq {up}} else {fail "R has no link to N"}
         set idP [status $P mm_origin_id]
         $P set mm:reject:before v
+        set ownP [status $P mm_data_cover_own]
         wait_for_condition 100 100 {
             [$R get mm:reject:before] eq {v} && [status $N mm_data_cover_stream] == 1 &&
-            [dict exists [mm_progress $N $idP] data_cover] && [dict get [mm_progress $N $idP] data_cover] >= [status $P mm_data_cover_own]
+            [dict exists [mm_progress $N $idP] data_cover] && [dict get [mm_progress $N $idP] data_cover] >= $ownP
         } else {
-            fail "the stream claims of P did not raise the data cover of P on N: [$N info multimaster]"
+            fail "the stream claims of P did not raise the data cover of P on N to $ownP: [$N info multimaster]"
         }
         set loglines [count_log_lines -1]
         set partial [status $P sync_partial_ok]
