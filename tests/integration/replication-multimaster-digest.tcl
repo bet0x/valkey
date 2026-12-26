@@ -870,3 +870,83 @@ start_server {overrides {save {}}} {
     }
 }
 }
+
+# A divergence repair is a sync in each direction. The node with the lower origin ID (L) asks, and the newer value of
+# the key is on L, so the sync of the other node (H) from L makes the two nodes equal. The sync of L from H then
+# changes nothing: it must not run when the digests are equal before it starts.
+start_server {tags {"repl external:skip"} overrides {save {}}} {
+start_server {overrides {save {}}} {
+    set n1 [srv -1 client]
+    set n2 [srv 0 client]
+    foreach n [list $n1 $n2] {
+        $n config set active-replica yes
+        $n config set multi-master yes
+        $n config set replica-read-only no
+        $n config set repl-diskless-sync-delay 0
+        $n config set mm-divergence-confirm-time 1
+        $n config set mm-divergence-repair yes
+    }
+    $n1 replicaof add [srv 0 host] [srv 0 port]
+    $n2 replicaof add [srv -1 host] [srv -1 port]
+    wait_for_condition 100 100 {
+        [status $n1 master_link_status] eq {up} && [status $n2 master_link_status] eq {up}
+    } else {
+        fail "the 2-node mesh did not connect"
+    }
+    set id1 [status $n1 mm_origin_id]
+    set id2 [status $n2 mm_origin_id]
+    if {[string compare $id1 $id2] < 0} {
+        set L $n1; set H $n2; set idL $id1; set idH $id2; set lidx -1; set hidx 0
+    } else {
+        set L $n2; set H $n1; set idL $id2; set idH $id1; set lidx 0; set hidx -1
+    }
+
+    test {MM repair: a queued repair sync does not start when the digests are equal again} {
+        after 2000
+        set origin 6666666666666666666666666666666666666666
+        set ts [clock microseconds]
+        assert_equal OK [$L debug mm-repair-pause 1]
+        foreach n [list $L $H] {$n config set multi-master-no-forward yes}
+        set peerL [valkey_client $lidx]
+        set peerH [valkey_client $hidx]
+        foreach p [list $peerL $peerH] {
+            $p select 9
+            assert_equal OK [$p replconf capa rreplay-peer]
+        }
+        $peerH rreplay $origin 9 1 $ts SET mm:eq x
+        $peerL rreplay $origin 9 1 [expr {$ts + 1}] SET mm:eq y
+        $peerL close
+        $peerH close
+        foreach n [list $L $H] {$n config set multi-master-no-forward no}
+        wait_for_condition 100 100 {
+            [status $L mm_divergence_repairs] == 1 && [status $L mm_repair_queue] == 1
+        } else {
+            fail "L did not ask for the repair: repairs=[status $L mm_divergence_repairs] queue=[status $L mm_repair_queue]"
+        }
+        wait_for_condition 300 100 {
+            [$H get mm:eq] eq {y} && [mm_digests_match $L $H $idL $idH] &&
+            [status $L master_link_status] eq {up} && [status $H master_link_status] eq {up} &&
+            [status $H mm_repair_queue] == 0
+        } else {
+            fail "the sync of H from L did not make the nodes equal: H=[$H get mm:eq]"
+        }
+        assert_equal 0 [status $H mm_divergence_repairs]
+        assert_equal 1 [status $L mm_repair_queue]
+        set syncs_h [status $H sync_full]
+        set switches [count_log_message $lidx "for a full sync with merge (repair of a divergence)"]
+        assert_equal OK [$L debug mm-repair-pause 0]
+        wait_for_condition 100 100 {
+            [status $L mm_repair_queue] == 0
+        } else {
+            fail "the queued repair sync of L stays"
+        }
+        after 1000
+        assert_equal $syncs_h [status $H sync_full]
+        assert_equal $switches [count_log_message $lidx "for a full sync with merge (repair of a divergence)"]
+        assert_equal 1 [status $L mm_repair_dropped_equal]
+        verify_log_message $lidx "*Repair sync from * removed: origin $idH and this node have the same digest again*" 0
+        assert_equal {y} [$L get mm:eq]
+        assert {[mm_digests_match $L $H $idL $idH]}
+    }
+}
+}

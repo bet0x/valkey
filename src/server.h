@@ -3114,6 +3114,8 @@ struct valkeyServer {
     long long debug_mm_wallclock_reply_delay;
     /* Multi-master debug config: this many asks for a repair sync (+MMREPAIR replies) are lost, as on a link that closes. */
     int debug_mm_repair_reply_drop;
+    /* Multi-master debug config: the repair queue starts no sync, and a queued sync waits. */
+    uint32_t debug_mm_repair_pause : 1;
     /* Multi-master debug config: this many merge confirmations (REPLCONF mm-merged) are lost, and their link closes. */
     int debug_mm_merged_lose;
     /* Multi-master debug config: this many merge sessions of this node fail when the RDB transfer starts. */
