@@ -85,6 +85,7 @@ static int mvccReplayCallFlags(client *c);
 static int mmClusterActive(void);
 static void mmWriterEchoWait(valkeyUpstreamRuntime *runtime, listNode *ln);
 static void mmWriterEchoSeen(unsigned long long replay_id);
+static void mmWriterFrameRejected(valkeyUpstreamRuntime *runtime, const char *buf, size_t len);
 static void mmWriterSendFrame(robj **argv, int argc, unsigned long long replay_id);
 static int mmWriterFrameMoved(valkeyUpstreamRuntime *runtime, const char *line, size_t len);
 static void mmWriterLinkUp(valkeyUpstreamRuntime *runtime);
@@ -732,7 +733,7 @@ static void upstreamRuntimeConsumeAckedPendingReplay(valkeyUpstreamRuntime *runt
         mmFlowRateAck(&runtime->mm_flow, 1, entry->sent_us, (long long)getMonotonicUs());
     upstreamRuntimeHeadLeaves(runtime, ln, 0);
     if (runtime->mm_writer) mmWriterCarryAck(runtime, entry);
-    if (runtime->mm_writer && upstreamRuntimeIsCurrentPrimary(runtime)) {
+    if (runtime->mm_writer && upstreamRuntimeIsCurrentPrimary(runtime) && entry->replay_id != runtime->mm_writer_rejected_id) {
         mmWriterEchoWait(runtime, ln);
         return;
     }
@@ -25105,6 +25106,7 @@ static unsigned long long mm_writer_echo_dropped = 0;
 static unsigned long long mm_writer_links_accepted = 0;
 static unsigned long long mm_writer_own_retired = 0;
 static unsigned long long mm_writer_refusals = 0;
+static unsigned long long mm_writer_rejected = 0;
 static dict *mm_writer_origins = NULL;
 static int mm_writer_cluster_linked = 0;
 
@@ -25380,6 +25382,32 @@ static void mmWriterEchoWait(valkeyUpstreamRuntime *runtime, listNode *ln) {
         listDelNode(mm_writer_echo, listFirst(mm_writer_echo));
         mm_writer_echo_dropped++;
     }
+}
+
+/* +MMREJECTED <origin> <replay-id> on the writer link runtime (008 C15): the node rejects that frame of a writer client of
+ * this node also after a re-send (an unknown or renamed command, a module that it does not have, a payload that does
+ * not apply) and skipped it (rreplayLinkFrameRejected()). No node of the shard can apply the write, and this node
+ * cannot serve a merge (multi-master is not active on it), so the write goes away, as a write that the owner refuses:
+ * - the frame is dropped at its ACK, which follows (mm_writer_rejected_id): it does not wait for its echo, so it does
+ *   not go into the stream of this node or to a new primary after a failover, where it came late after the claims
+ * - on the link to the primary of this node, this node does a full sync from it (the cached primary goes), so its data
+ *   is the data of the primary again (point 2) and does not keep the key of the write. A frame that another owner
+ *   rejects came there after -MMMOVED of the primary, which reset its keys on this node (point 5); a primary that was
+ *   a writer replica deleted its own copy before it sent the frame (point 9)
+ * Log and INFO mm_cluster_writer_rejected. */
+static void mmWriterFrameRejected(valkeyUpstreamRuntime *runtime, const char *buf, size_t len) {
+    const char *sp = memchr(buf, ' ', len);
+    unsigned long long id = 0;
+    if (sp == NULL || !string2ull(sp + 1, len - (size_t)(sp + 1 - buf), &id) || id == 0) return;
+    runtime->mm_writer_rejected_id = id;
+    mm_writer_rejected++;
+    int primary = upstreamRuntimeIsCurrentPrimary(runtime) && server.primary != NULL;
+    serverLog(LL_WARNING, "Writer replica: node %s:%d rejects the frame %.*s of a writer client of this node also after a re-send and skipped it. No node of the shard can apply the write: it is dropped%s (mm_cluster_writer_rejected).",
+              runtime->host ? runtime->host : "?", runtime->port, (int)len, buf,
+              primary ? ", and this node does a full sync from its primary" : "");
+    if (!primary) return;
+    server.primary->flag.dont_cache_primary = 1;
+    freeClientAsync(server.primary);
 }
 
 /* A frame of this node with replay_id came back in the stream of the primary. The frames that got their ACK before it
@@ -26410,11 +26438,12 @@ sds replicationMMClusterWriterInfo(sds info) {
                         "mm_cluster_writer_links_accepted:%llu\r\n"
                         "mm_cluster_writer_own_retired:%llu\r\n"
                         "mm_cluster_writer_refused:%lld\r\n"
-                        "mm_cluster_writer_refusals:%llu\r\n",
+                        "mm_cluster_writer_refusals:%llu\r\n"
+                        "mm_cluster_writer_rejected:%llu\r\n",
                         replicationMMClusterWriter(), replicationMMClusterWriterReady(), mm_writer_frames, queued,
                         mm_writer_parked ? listLength(mm_writer_parked) : 0, mm_writer_moved,
                         mm_writer_echo ? listLength(mm_writer_echo) : 0, mm_writer_echo_dropped, mmWriterCarrying(), mmWriterLinks(),
-                        mm_writer_links_accepted, mm_writer_own_retired, mmWriterLinksRefused(), mm_writer_refusals);
+                        mm_writer_links_accepted, mm_writer_own_retired, mmWriterLinksRefused(), mm_writer_refusals, mm_writer_rejected);
 }
 
 /* The link to a node of a peer cluster for a Pub/Sub message: for SPUBLISH (slot >= 0) the link to the owner of the slot,
@@ -34886,9 +34915,12 @@ static void mmMergePushAsk(valkeyUpstreamRuntime *runtime) {
  * after a re-send and skipped it (rreplayLinkFrameRejected()), so it lacks its write, and the ACK that follows removes
  * the frame from the replay queue. This node applied the frame before it sent it: ask the upstream to merge from this
  * node (a merge push, mmMergePushAsk(); in cluster mode a merge of the peer node, mmClusterMergePushLink()). A writer
- * link of cluster mode asks nothing: its primary has the frame as -MMMOVED or applied, and the repair of the slots
- * compares the data. */
+ * link of cluster mode drops the frame (mmWriterFrameRejected()). */
 static void upstreamRuntimeFrameRejected(valkeyUpstreamRuntime *runtime, const char *buf, size_t len) {
+    if (runtime->mm_writer) {
+        mmWriterFrameRejected(runtime, buf, len);
+        return;
+    }
     sds frame = sdsnewlen(buf, len);
     serverLog(LL_WARNING, "Upstream %s:%d rejects the frame %s of the forward link of this node also after a re-send: it skipped the frame. It merges from this node.",
               runtime->host ? runtime->host : "?", runtime->port, frame);

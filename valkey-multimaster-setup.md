@@ -1325,7 +1325,8 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
     is lost on this node", then "... a merge brought the lost frame ..."; `mm_link_reject_repair` and
     `mm_status:syncing` until then). On the link of the origin itself the frame is a hole: the progress of the origin
     stays below it until the merge from the origin. In cluster mode the peer asks for a merge of the peer node
-    (`REPLCONF mm-repair`).
+    (`REPLCONF mm-repair`), also between peer clusters; a merge in cluster mode is not filtered, so it needs no lost
+    clock. A writer link of a writer replica drops the write in place of a merge (section 10).
     A frame of the stream of the primary that the node skips keeps such a lost clock too (the sender is the primary).
     The lost clocks are on the disk: the AUX field `mm-data-cover` of the RDB and of the AOF (its base, the `MVCCSTATE
     DCOVER` records and the mark of a clean shutdown) ends with `+L,<origin>:<clock>:<replay-id>:<sender or ->,...`. A
@@ -1856,13 +1857,22 @@ How it works:
   crash of the replica, after that timeout or with `SHUTDOWN NOW` are lost (the log shows their count).
 - With `mm-max-clock-skew`, a writer replica compares its wall clock with the clock of its primary, and refuses the
   writes of its writer clients (`-MMCLOCKSKEW`) while the skew is larger.
+- A write of a writer client that the primary rejects (a command that the primary renamed or does not know, a module
+  that it does not have, a payload that does not apply) follows the rule of a rejected frame (section 7): the first
+  reject closes the writer link and the replica sends the frame again; the same frame rejected again is skipped by
+  the primary with its ACK (`mm_link_rejects` on the primary). No node of the shard can apply the write, and the
+  replica cannot serve a merge, so the write is dropped like a write that the primary refuses: the replica logs
+  "Writer replica: node ... rejects the frame ... of a writer client of this node also after a re-send ... it is
+  dropped" (`mm_cluster_writer_rejected`), does not keep the frame for its echo or for a failover, and does a full
+  sync from its primary, so it does not keep the key of the write. Use the same `rename-command` and modules on all
+  nodes of a cluster: the client got its reply before the primary saw the write.
 
 INFO fields (section `multimaster`): `mm_cluster_writer`, `mm_cluster_writer_ready`, `mm_cluster_writer_frames`,
 `mm_cluster_writer_queued`, `mm_cluster_writer_parked`, `mm_cluster_writer_moved`, `mm_cluster_writer_echo_wait`,
 `mm_cluster_writer_echo_dropped`, `mm_cluster_writer_carried`, `mm_cluster_writer_links` (on a primary: the accepted
 links of writer replicas),
 `mm_cluster_writer_links_accepted`, `mm_cluster_writer_own_retired`, `mm_cluster_writer_refused`,
-`mm_cluster_writer_refusals`.
+`mm_cluster_writer_refusals`, `mm_cluster_writer_rejected` (writes of writer clients that a node rejected and skipped).
 
 ## 11) Topologies and combinations
 

@@ -778,3 +778,49 @@ tags {"multimaster external:skip cluster"} {
         }
     }
 }
+
+# A frame of a writer client that the primary rejects (here a command that the primary renamed) is skipped by the
+# primary after a re-send, with its ACK. No node of the shard can apply the write, so the writer replica drops the
+# frame (no wait for its echo) and does a full sync from its primary: the shard and the peer cluster converge without
+# the key. Cluster A: R0 (renamed SETNX) and the writer replica R1. Cluster B: R2.
+tags {"multimaster external:skip cluster"} {
+    mm_start_two_clusters_nodes 1 1 1 0 {0 {rename-command {SETNX mmrenamedsetnx}}} {} {
+        test "MM writer replica: a frame that the primary rejects again after a re-send is dropped, and the replica does a full sync from its primary" {
+            R 1 READONLY
+            mm_wr_on {1}
+            set w [mm_wr_client 1]
+            assert_equal OK [$w SET wrrej:before v]
+            wait_for_condition 100 100 {[R 0 GET wrrej:before] eq {v} && [R 2 GET wrrej:before] eq {v}} else {
+                fail "the write of the writer replica does not converge"
+            }
+            set full [s 0 sync_full]
+            set loglines1 [count_log_lines -1]
+            assert_equal 1 [$w SETNX wrrej:k v]
+            wait_for_condition 200 100 {[s 0 mm_link_rejects] == 1 && [mm_wr_ready 1]} else {
+                fail "the primary does not skip the frame: [R 0 INFO multimaster]"
+            }
+            assert_equal OK [$w SET wrrej:after v]
+            wait_for_condition 100 100 {[R 0 GET wrrej:after] eq {v}} else {
+                fail "the primary does not get the write after the frame that it rejects: [R 0 INFO multimaster]"
+            }
+            wait_for_condition 200 100 {
+                [s -1 mm_cluster_writer_rejected] eq 1 && [s -1 master_link_status] eq {up} && [mm_wr_ready 1] &&
+                ![catch {$w EXISTS wrrej:k} n] && $n == 0
+            } else {
+                fail "the writer replica keeps the write that its primary rejects: [R 1 INFO replication]"
+            }
+            verify_log_message -1 "*rejects the frame * of a writer client of this node also after a re-send*" $loglines1
+            assert_morethan [s 0 sync_full] $full
+            assert_equal 1 [s 0 mm_link_rejects]
+            assert_equal 0 [R 0 EXISTS wrrej:k]
+            assert_equal v [$w GET wrrej:after]
+            mm_wr_wait_digest {0 1 2} "a frame that the primary rejects"
+            assert_equal OK [$w SET wrrej:later v]
+            mm_wr_wait_digest {0 1 2} "a write after the reject"
+            after 2000
+            assert_equal 1 [s -1 mm_cluster_writer_rejected]
+            assert_equal 1 [s 0 mm_link_rejects]
+            $w close
+        }
+    }
+}

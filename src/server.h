@@ -2039,6 +2039,8 @@ typedef struct valkeyUpstreamRuntime {
     int mm_unlink_unlinked_peer;                 /* Cluster mode: the peer replied +MMUNLINKED none: its origin has no link to this node. */
     int mm_writer;                               /* A forward link of a writer replica to a node of its own cluster. */
     int mm_writer_accepted;                      /* The node answered +MMWRITER to REPLCONF mm-writer. */
+    unsigned long long mm_writer_rejected_id;    /* +MMREJECTED on a writer link: the replay id of the frame that the node
+                                                    skipped; its ACK drops it (mmWriterFrameRejected()). */
     time_t mm_writer_refused_since;              /* Writer link: start of the refusals of the link by the node (an error before +MMWRITER), 0 if not refused. */
     time_t mm_writer_refused_logged;             /* Writer link: time of the last log of a refusal. */
     int mm_carry_known;                          /* Writer link: the node sends +MMCARRY (the frames of this node that it carries to the peer clusters). */

@@ -328,6 +328,24 @@ proc mm_start_two_clusters {pa ra pb rb options code {connect 1}} {
     set ::singledb $old_singledb
 }
 
+# As mm_start_two_clusters, with more overrides for some nodes: node_overrides is a dict of R index to a list of
+# overrides (for example a rename-command on one node). options must not have overrides.
+proc mm_start_two_clusters_nodes {pa ra pb rb node_overrides options code {connect 1}} {
+    set n [expr {$pa + $ra + $pb + $rb}]
+    set overrides [list cluster-enabled yes cluster-ping-interval 100 cluster-node-timeout 3000 \
+                       active-replica yes multi-master yes repl-diskless-sync-delay 0]
+    set code [list test_fixture "two multi-master clusters" [list mm_two_clusters_setup $pa $ra $pb $rb $connect] {} $code]
+    for {set i 0} {$i < $n} {incr i} {
+        set ov $overrides
+        if {[dict exists $node_overrides $i]} { set ov [concat $ov [dict get $node_overrides $i]] }
+        set code [list start_server [concat [list overrides $ov] $options] $code]
+    }
+    set old_singledb $::singledb
+    set ::singledb 1
+    uplevel 1 $code
+    set ::singledb $old_singledb
+}
+
 proc mm_two_clusters_setup {pa ra pb rb connect} {
     mm_cluster_setup_one 0 $pa $ra
     mm_cluster_setup_one [expr {$pa + $ra}] $pb $rb

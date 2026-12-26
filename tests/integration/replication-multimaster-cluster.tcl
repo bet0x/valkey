@@ -2955,3 +2955,41 @@ mm_start_two_clusters 1 1 1 1 {tags {"repl external:skip cluster"}} {
         R 0 CONFIG SET multi-master-no-forward no
     }
 }
+
+# A frame on the forward link of a peer cluster that the receiver rejects (here a command that the receiver renamed)
+# stays in the replay queue of the sender until its ACK. The first reject closes the link before the frame, and the
+# sender sends it again; the same frame rejected again is skipped with its ACK, the link stays, and the sender asks
+# the receiver for a merge of the sender (REPLCONF mm-repair), which brings the key. The replica of the receiver gets
+# it with the full sync after that merge. Cluster A: R0. Cluster B: R1 (renamed SETNX) and its replica R2.
+mm_start_two_clusters_nodes 1 0 1 1 {1 {rename-command {SETNX mmrenamedsetnx}}} {tags {"repl external:skip cluster"}} {
+    test "MM cluster link reject: a frame of a peer cluster that the receiver rejects again after a re-send is skipped with its ACK, and a merge of the sender brings its key" {
+        R 2 READONLY
+        R 0 SET clrej:before v
+        wait_for_condition 100 100 {[R 1 GET clrej:before] eq {v}} else { fail "R1 does not get the writes of cluster A" }
+        set loglines0 [count_log_lines 0]
+        set loglines1 [count_log_lines -1]
+        assert_equal 1 [R 0 SETNX clrej:k v]
+        R 0 SET clrej:after v
+        wait_for_condition 100 100 {[R 1 GET clrej:after] eq {v}} else {
+            fail "R1 does not get the write after the frame that it rejects: [R 1 INFO multimaster]"
+        }
+        wait_for_condition 200 100 {
+            [R 1 GET clrej:k] eq {v} && [s -1 mm_merge_in_progress] == 0 && [s -1 mm_repair_queue] == 0
+        } else {
+            fail "R1 does not have the key of the frame that it rejects: [R 1 INFO multimaster]"
+        }
+        verify_log_message -1 "*on the forward link of peer * is not valid on this node also after a re-send*" $loglines1
+        verify_log_message 0 "*rejects the frame * of the forward link of this node also after a re-send*" $loglines0
+        assert_equal 1 [s -1 mm_link_rejects]
+        assert_equal 1 [s -1 mm_link_reject_resends]
+        wait_for_condition 200 100 {
+            [R 0 DEBUG DIGEST] eq [R 1 DEBUG DIGEST] && [R 1 DEBUG DIGEST] eq [R 2 DEBUG DIGEST]
+        } else {
+            fail "the nodes do not converge: R0 [R 0 DBSIZE] R1 [R 1 DBSIZE] R2 [R 2 DBSIZE] keys"
+        }
+        after 2000
+        assert_equal 1 [s -1 mm_link_rejects]
+        assert_equal 1 [s -1 mm_link_reject_resends]
+        assert_equal v [R 2 GET clrej:k]
+    }
+}
