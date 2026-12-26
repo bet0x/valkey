@@ -3627,6 +3627,12 @@ unsigned long long mmOpsAckNeedTake(void) {
     return need;
 }
 
+/* The rewinds of keys since the start (INFO mm_ops_rewinds). The link slices count the rewinds of one event loop
+ * iteration with it (mm_link_iteration_max_rewinds). */
+unsigned long long mmOpsRewinds(void) {
+    return mmo.rewinds;
+}
+
 /* A copy of a frame (dropped because this node has it) can be a copy of a frame that waits: its ACK waits for all keys
  * that have pending frames now. */
 void mmOpsAckNeedPending(void) {

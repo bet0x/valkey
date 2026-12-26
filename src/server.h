@@ -2819,6 +2819,7 @@ struct valkeyServer {
     int mm_sliced_links;                                         /* A multi-master link stopped its input for this event loop iteration. */
     unsigned long long mm_link_slices;                           /* Times that a multi-master link stopped its input at the end of its time slice or batch budget. */
     unsigned long long mm_link_iteration_max_us;                 /* The longest time of the multi-master links in one event loop iteration. */
+    unsigned long long mm_link_iteration_max_rewinds;            /* The most key rewinds of the multi-master links in one event loop iteration. */
     unsigned long long mm_link_turn_max_us;                      /* The longest time of the multi-master links in one event loop turn (file events and beforeSleep()). */
     unsigned long long mm_link_turn_max_cmds;                    /* The most commands of the multi-master links in one event loop turn. */
     monotime mm_el_turn;                                         /* el_start of the turn in which processEventsWhileBlocked() polled events (mmEventLoopPoll()). */
@@ -4129,7 +4130,7 @@ int replicationMMLinkSlices(client *c);
 int replicationMMRelayHoldsInput(client *c);
 unsigned long long replicationMMRelayWaiting(void);
 int replicationMMLinkSliceEnds(client *c, monotime start, int first);
-void replicationMMLinkSliceDone(monotime start, unsigned long cmds);
+void replicationMMLinkSliceDone(monotime start, unsigned long cmds, unsigned long long rewinds_start);
 void replicationMMLinkSlicesStart(void);
 
 /* Run the statements of the arguments after name and add their time to the latency monitor as the event name

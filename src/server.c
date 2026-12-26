@@ -7287,6 +7287,7 @@ static sds genMultiMasterInfoString(sds info) {
                         "mm_flow_peer_stalls:%llu\r\n"
                         "mm_link_slices:%llu\r\n"
                         "mm_link_iteration_max_us:%llu\r\n"
+                        "mm_link_iteration_max_rewinds:%llu\r\n"
                         "mm_link_turn_max_us:%llu\r\n"
                         "mm_link_turn_max_cmds:%llu\r\n",
                         server.mm_flow_control, server.mm_flow_holding, server.mm_flow_local,
@@ -7300,7 +7301,7 @@ static sds genMultiMasterInfoString(sds info) {
                         server.mm_flow_relay_holds, server.mm_flow_relay_holding, replicationMMRelayWaiting(), server.mm_relay_waited,
                         server.mm_relay_source_skipped,
                         server.mm_flow_stalled_peers, replicationMMFlowStalledIds(), server.mm_flow_peer_stalls,
-                        server.mm_link_slices, server.mm_link_iteration_max_us, server.mm_link_turn_max_us,
+                        server.mm_link_slices, server.mm_link_iteration_max_us, server.mm_link_iteration_max_rewinds, server.mm_link_turn_max_us,
                         server.mm_link_turn_max_cmds);
     info = replicationMMRefInfo(info);
     info = replicationMMSkipInfo(info);

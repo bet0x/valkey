@@ -4798,8 +4798,12 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 }
 }
 
-# The links of one event loop iteration (mm_link_iteration_max_us): a link has no share of the slice when the links before
-# it used the slice. The test turns the direct rewind off, so the rewind of each key takes longer than one slice.
+# The links of one event loop iteration (mm_link_iteration_max_rewinds): the pending frames of the links apply one key at
+# a time in the rest of the slice of an iteration, so the second rewind waits for a later iteration. The test turns the
+# direct rewind off, so the rewind of each key takes longer than one slice (mm_link_iteration_max_us of the first
+# rewind). Each key has more than 32768 newer entries, so its late frame goes on hold (mm_ops_holds) and both links run
+# their command in the same iteration; the rewinds then apply in the pending slices. The check counts the rewinds of an
+# iteration, not its time: a stop of the host in an iteration makes its time longer, but not its rewinds.
 start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no}} {
     r select 9
     r debug mm-gc-pause 1
@@ -4816,7 +4820,8 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         set rw [s mm_ops_rewinds]
         mmo_apply_bulk o:st2 [list "[expr {$t + 15}] OP SETRANGE 100 z"]
         assert_equal 1 [expr {[s mm_ops_rewinds] - $rw}]
-        set one [s mm_link_iteration_max_us]
+        assert_equal 1 [s mm_link_iteration_max_rewinds]
+        assert_morethan [s mm_link_iteration_max_us] 20000
         set links {}
         for {set k 0} {$k < 2} {incr k} {
             set c [valkey_deferring_client]
@@ -4840,7 +4845,7 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         foreach c $links {$c read; $c close}
         $sleeper close
         assert_equal 3 [expr {[s mm_ops_rewinds] - $rw}]
-        assert_lessthan [s mm_link_iteration_max_us] [expr {$one * 3 / 2}]
+        assert_equal 1 [s mm_link_iteration_max_rewinds]
         for {set k 0} {$k < 3} {incr k} {assert_equal [string range [r get o:st2] 0 120] [string range [r get o:st$k] 0 120]}
         assert_equal OK [r debug mm-ops-check]
         assert_equal OK [r debug mm-ops-rewind-direct 1]

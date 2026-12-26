@@ -4998,6 +4998,7 @@ int processInputBuffer(client *c) {
     int mm_batch = server.mm_ops_tracking;
     if (mm_batch) mmOpsBatchBegin();
     monotime mm_slice = replicationMMLinkSlices(c) ? getMonotonicUs() : 0;
+    unsigned long long mm_rewinds = mm_slice ? mmOpsRewinds() : 0;
     int mm_first = 1;
     unsigned long mm_cmds = 0;
     /* Parse the query buffer and/or execute already parsed commands. */
@@ -5055,13 +5056,13 @@ int processInputBuffer(client *c) {
              * loop and trimming the client buffer later. So we return
              * ASAP in that case. */
             if (mm_batch) mmOpsBatchEnd(mm_slice != 0);
-            if (mm_slice) replicationMMLinkSliceDone(mm_slice, mm_cmds);
+            if (mm_slice) replicationMMLinkSliceDone(mm_slice, mm_cmds, mm_rewinds);
             return C_ERR;
         }
     }
 
     if (mm_batch) mmOpsBatchEnd(mm_slice != 0);
-    if (mm_slice) replicationMMLinkSliceDone(mm_slice, mm_cmds);
+    if (mm_slice) replicationMMLinkSliceDone(mm_slice, mm_cmds, mm_rewinds);
     return C_OK;
 }
 
