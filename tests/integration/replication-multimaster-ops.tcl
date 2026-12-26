@@ -5727,4 +5727,67 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         assert_equal OK [$M debug mm-ops-check]
         assert_equal OK [$M debug mm-ops-rewind-direct 1]
     }
+
+    # A module that declares VALKEYMODULE_OPTIONS_MM_NO_ANYKEY (ValkeyModule_SetModuleOptions, here after its load) does
+    # not count in mm_ops_keyspace_modules, so it does not put the node in the drain mode of the pending late frames: a
+    # client command that uses the data does not wait (mm_ops_drain_waits) and its timer does not wait
+    # (mm_ops_module_waits). Its read of one key in a keyspace notification still sees the pending frames of the key.
+    # Its DBSIZE in the timer while frames are pending breaks the option: it still sees all frames, INFO
+    # mm_ops_noanykey_breaks counts it and the log has a warning. Without the option the module counts again.
+    test {MM ops: a module with VALKEYMODULE_OPTIONS_MM_NO_ANYKEY does not put the node in the drain mode} {
+        assert_equal OK [$M debug mm-ops-rewind-direct 0]
+        $M module load [file normalize tests/modules/mm_module.so]
+        set ks [list [s mm_ops_keyspace_modules]]
+        assert_equal OK [$M mmmod.noanykey 1]
+        lappend ks [s mm_ops_keyspace_modules]
+        set go [expr {$::mmo_sl_t + 9000000}]
+        set dw [s mm_ops_drain_waits]
+        set mw [mmo_counter mm_ops_module_waits]
+        set breaks [mmo_counter mm_ops_noanykey_breaks]
+        set calls [lindex [$M mmmod.dbsizeresult] 0]
+        set cl [valkey_deferring_client 0]
+        $cl select 9
+        $cl read
+        set pending {}
+        foreach {trigger late} {mmrd:opt {1205 400 t} mmgo:opt {1215 410 s}} {
+            if {$trigger eq "mmrd:opt"} {
+                assert_equal OK [$M mmmod.readin openkey o:dr0]
+            } else {
+                assert_equal OK [$M mmmod.dbsizein timer]
+            }
+            lassign $late c0 off v
+            set extra [list $trigger "[incr go] SET KEY 1"]
+            for {set k 1} {$k < 20} {incr k} {lappend extra o:dr$k "[expr {$::mmo_sl_t + $c0}] OP SETRANGE $off $v$k"}
+            lassign [mmo_dr_send 1 $late o:dr $extra [expr {$trigger eq "mmrd:opt"}]] c rids
+            if {$trigger eq "mmrd:opt"} {
+                $cl get mmrd:opt
+                $cl info multimaster
+                $cl flush
+                assert_equal 1 [$cl read]
+                lappend pending [getInfoProperty [$cl read] mm_ops_pending_keys]
+            }
+            wait_for_condition 300 10 {[s mm_ops_pending_keys] == 0} else {fail "pending keys remain"}
+            mm_peer_acks $c $rids
+            $c close
+            if {$trigger eq "mmrd:opt"} {set read [expr {[$M get o:dr0] eq [lindex [$M mmmod.readresult] 0]}]}
+        }
+        wait_for_condition 100 10 {[lindex [$M mmmod.dbsizeresult] 0] == $calls + 1} else {fail "the timer did not run"}
+        $cl close
+        assert_morethan [lindex $pending 0] 0
+        assert_equal 1 $read
+        assert_equal [$M dbsize] [lindex [$M mmmod.dbsizeresult] 1]
+        assert_equal 0 [expr {[s mm_ops_drain_waits] - $dw}]
+        assert_equal 0 [expr {[mmo_counter mm_ops_module_waits] - $mw}]
+        assert_equal 1 [expr {[mmo_counter mm_ops_noanykey_breaks] - $breaks}]
+        verify_log_message 0 "*module mmmod declared VALKEYMODULE_OPTIONS_MM_NO_ANYKEY but reads all keys*" 0
+        assert_equal OK [$M mmmod.noanykey 0]
+        lappend ks [s mm_ops_keyspace_modules]
+        assert_equal OK [$M mmmod.dbsizein off]
+        $M del mmrd:opt mmgo:opt
+        assert_equal OK [$M module unload mmmod]
+        lappend ks [s mm_ops_keyspace_modules]
+        assert_equal {1 0 1 0} $ks
+        assert_equal OK [$M debug mm-ops-check]
+        assert_equal OK [$M debug mm-ops-rewind-direct 1]
+    }
 }

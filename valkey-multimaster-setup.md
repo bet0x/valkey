@@ -640,7 +640,16 @@ Other fields (among others):
   client command does: `RM_OpenKey()` and `RM_KeyExists()` apply the pending frames of the key first (the rewind of
   one key), and `RM_DbSize()`, `RM_Scan()` and `RM_RandomKey()` apply all pending frames first, also in a keyspace
   notification of a write of a peer, where `RM_Call()` applies them too (a pending write of another key then applies
-  inside that write). `mm_ops_module_reads` counts these reads that applied frames. INFO does not wait: its `keyspace` section shows the data without the pending
+  inside that write). `mm_ops_module_reads` counts these reads that applied frames. A module that never reads all
+  keys out of its own commands (no `RM_DbSize()`, `RM_Scan()`, `RM_RandomKey()`, and no `RM_Call()` of DBSIZE, SCAN,
+  KEYS, RANDOMKEY, FLUSHALL, a module command or a command with movable keys in its keyspace notifications, server
+  events, timers, threads and other callbacks) can declare it with `VALKEYMODULE_OPTIONS_MM_NO_ANYKEY` in
+  `RM_SetModuleOptions()`, at the load or later: it does not count in `mm_ops_keyspace_modules` (a NOTICE in the log),
+  so it does not put the node in this drain mode, and its timers and thread-safe context locks do not wait. Its reads
+  of one key still apply the pending frames of the key. If such a module still reads all keys while frames are
+  pending, the read sees all of them (they apply in one step, also the keys on hold, which can stop the event loop
+  for a long time), the node logs a warning one time for the module, and `mm_ops_noanykey_breaks` counts it. Without
+  the option a module counts as before. INFO does not wait: its `keyspace` section shows the data without the pending
   frames (`mm_ops_pending_keys` keys still have frames to apply)
 - `mm_ops_held_keys`, `mm_ops_holds`: pending keys on hold now, and holds since the start. In a catch-up the late
   frames of a key with a long log (a rewind of more than 32768 newer entries) come in many input batches; the key

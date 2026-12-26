@@ -22,7 +22,8 @@
  *                     ValkeyModule_OpenKey, 1 or 0 with ValkeyModule_KeyExists, ValkeyModule_DbSize, the value of <key>
  *                     and the names of all keys with ValkeyModule_Scan, 1 if 1000 calls of ValkeyModule_RandomKey
  *                     returned <key> (else 0), or the value of <key> with ValkeyModule_Call of GET
- * mmmod.readresult    the result of the last read of mmmod.readin, or an empty array */
+ * mmmod.readresult    the result of the last read of mmmod.readin, or an empty array
+ * mmmod.noanykey 1|0  set or clear VALKEYMODULE_OPTIONS_MM_NO_ANYKEY with ValkeyModule_SetModuleOptions */
 
 #include "valkeymodule.h"
 
@@ -220,6 +221,15 @@ static int MMReadResult_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv,
     return VALKEYMODULE_OK;
 }
 
+/* mmmod.noanykey 1|0. */
+static int MMNoAnyKey_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    if (argc != 2) return ValkeyModule_WrongArity(ctx);
+    long long on;
+    if (ValkeyModule_StringToLongLong(argv[1], &on) != VALKEYMODULE_OK) return ValkeyModule_ReplyWithError(ctx, "ERR use 1 or 0");
+    ValkeyModule_SetModuleOptions(ctx, on ? VALKEYMODULE_OPTIONS_MM_NO_ANYKEY : 0);
+    return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
+}
+
 /* Keep the value in the module (no key) and replicate the command. */
 static int MMSet_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
     if (argc != 2) return ValkeyModule_WrongArity(ctx);
@@ -409,7 +419,8 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
         ValkeyModule_CreateCommand(ctx, "mmmod.dbsizein", MMDbsizeIn_Command, "readonly", 0, 0, 0) == VALKEYMODULE_ERR ||
         ValkeyModule_CreateCommand(ctx, "mmmod.dbsizeresult", MMDbsizeResult_Command, "readonly", 0, 0, 0) == VALKEYMODULE_ERR ||
         ValkeyModule_CreateCommand(ctx, "mmmod.readin", MMReadIn_Command, "readonly", 0, 0, 0) == VALKEYMODULE_ERR ||
-        ValkeyModule_CreateCommand(ctx, "mmmod.readresult", MMReadResult_Command, "readonly", 0, 0, 0) == VALKEYMODULE_ERR)
+        ValkeyModule_CreateCommand(ctx, "mmmod.readresult", MMReadResult_Command, "readonly", 0, 0, 0) == VALKEYMODULE_ERR ||
+        ValkeyModule_CreateCommand(ctx, "mmmod.noanykey", MMNoAnyKey_Command, "readonly", 0, 0, 0) == VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;
     if (ValkeyModule_SubscribeToKeyspaceEvents(ctx, VALKEYMODULE_NOTIFY_ALL, MMKeyspace_Notification) != VALKEYMODULE_OK)
         return VALKEYMODULE_ERR;

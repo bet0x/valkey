@@ -335,6 +335,14 @@ static pthread_mutex_t moduleGIL = PTHREAD_MUTEX_INITIALIZER;
  * on this condition with the GIL as its mutex; the main thread signals it when no pending frame remains
  * (moduleMMDrained()). */
 static pthread_cond_t moduleMMDrainedCond = PTHREAD_COND_INITIALIZER;
+static void moduleMMRecount(ValkeyModule *module);
+
+/* Multi-master: return 1 if the callbacks, timers and threads of module can read all keys (DBSIZE, SCAN, a module
+ * command with VM_Call(), VM_DbSize(), VM_Scan()): it is not static and did not declare
+ * VALKEYMODULE_OPTIONS_MM_NO_ANYKEY. */
+static int moduleMMReadsAll(ValkeyModule *module) {
+    return !module->is_static_module && !(module->options & VALKEYMODULE_OPTIONS_MM_NO_ANYKEY);
+}
 
 /* Function pointer type for keyspace event notification subscriptions from modules. */
 typedef int (*ValkeyModuleNotificationFunc)(ValkeyModuleCtx *ctx, int type, const char *event, ValkeyModuleString *key);
@@ -2514,7 +2522,10 @@ void VM_SetModuleAttribs(ValkeyModuleCtx *ctx, const char *name, int ver, int ap
     module->num_commands_with_acl_categories = 0;
     module->onload = 1;
     module->num_acl_categories_added = 0;
+    module->is_static_module = 0;
     module->mm_counted = 0;
+    module->mm_loaded = 0;
+    module->mm_breach_logged = 0;
     ctx->module = module;
 }
 
@@ -2720,9 +2731,29 @@ void VM_Yield(ValkeyModuleCtx *ctx, int flags, const char *busy_reply) {
  *   operation).
  * When forkless background saving is configured, if any loaded module does not
  * set this flag, the server falls back to fork-based saving.
+ *
+ * VALKEYMODULE_OPTIONS_MM_NO_ANYKEY:
+ * Multi-master only. When set, the module declares that, other than in its
+ * own commands, it never reads all keys: it does not call VM_DbSize(),
+ * VM_Scan() or VM_RandomKey(), and does not call a command that can use any
+ * key (DBSIZE, SCAN, KEYS, RANDOMKEY, FLUSHALL, a module command, a command
+ * with movable keys) with VM_Call(), in keyspace notifications, server events,
+ * timers, threads and other callbacks. Reads of one key stay allowed
+ * everywhere (VM_OpenKey() and VM_Call() of a command with keys apply the
+ * pending late frames of the key first). Without the option, each loaded
+ * module puts a multi-master node that catches up in the drain mode: the
+ * timers and the thread-safe context locks of all modules wait for the
+ * pending late frames, the client commands that use the data wait, and no
+ * key stays on hold. A module with the option does not do that, and its
+ * timers and locks do not wait. If such a module still reads all keys while
+ * late frames are pending, the read sees all of them (they apply in one step,
+ * which can stop the server for a long time), the server logs a warning one
+ * time for the module, and INFO mm_ops_noanykey_breaks counts it. The option
+ * can change after the load.
  */
 void VM_SetModuleOptions(ValkeyModuleCtx *ctx, int options) {
     ctx->module->options = options;
+    moduleMMRecount(ctx->module);
 }
 
 /* Signals that the key is modified from user's perspective (i.e. invalidate WATCH
@@ -4405,18 +4436,33 @@ static void moduleMMReadKey(ValkeyModuleCtx *ctx, robj *keyname) {
     mmLatencyRun("mm-pending-module", mmOpsFlushPendingKey(ctx->client->db->id, keyname));
 }
 
+/* Multi-master: a module that declared VALKEYMODULE_OPTIONS_MM_NO_ANYKEY reads all keys while late frames are pending
+ * (mmOpsNoAnyKeyBreach()): log it one time for the module. */
+static void moduleMMNoAnyKeyBreach(ValkeyModuleCtx *ctx) {
+    ValkeyModule *m = ctx->module;
+    if (m == NULL || !(m->options & VALKEYMODULE_OPTIONS_MM_NO_ANYKEY) || !mmOpsNoAnyKeyBreach()) return;
+    if (m->mm_breach_logged) return;
+    m->mm_breach_logged = 1;
+    serverLog(LL_WARNING,
+              "Multi-master: module %s declared VALKEYMODULE_OPTIONS_MM_NO_ANYKEY but reads all keys while late frames "
+              "are pending: they apply in one step (mm_ops_noanykey_breaks).",
+              m->name);
+}
+
 /* Multi-master: before a module reads all keys (VM_DbSize(), VM_Scan(), VM_RandomKey()), apply all pending late frames
  * (mmOpsFlushPendingAll()), as before DBSIZE or SCAN of a client. */
-static void moduleMMReadAll(void) {
+static void moduleMMReadAll(ValkeyModuleCtx *ctx) {
     if (!server.mm_ops_pending) return;
+    moduleMMNoAnyKeyBreach(ctx);
     mmLatencyRun("mm-pending-module", mmOpsFlushPendingAll());
 }
 
 /* Multi-master: before VM_Call() runs the command of the client c of a module. call() applies the pending late frames
  * that the command sees (mmOpsFlushPendingClient()), but not inside a write of a peer (rreplay_exec_depth): a module
  * callback there (a keyspace notification of the write) applies them here, as VM_OpenKey() does. */
-static void moduleMMBeforeCall(client *c) {
+static void moduleMMBeforeCall(ValkeyModuleCtx *ctx, client *c) {
     if (!server.mm_ops_pending) return;
+    if (mmOpsCmdUsesAnyKey(c->cmd)) moduleMMNoAnyKeyBreach(ctx);
     if (server.rreplay_exec_depth > 0) mmLatencyRun("mm-pending-module", mmOpsFlushPendingClient(c));
 }
 
@@ -4702,13 +4748,13 @@ void VM_ResetDataset(int restart_aof, int async) {
 
 /* Returns the number of keys in the current db. */
 unsigned long long VM_DbSize(ValkeyModuleCtx *ctx) {
-    moduleMMReadAll();
+    moduleMMReadAll(ctx);
     return dbSize(ctx->client->db);
 }
 
 /* Returns a name of a random key, or NULL if current db is empty. */
 ValkeyModuleString *VM_RandomKey(ValkeyModuleCtx *ctx) {
-    moduleMMReadAll();
+    moduleMMReadAll(ctx);
     robj *key = dbRandomKey(ctx->client->db);
     autoMemoryAdd(ctx, VALKEYMODULE_AM_STRING, key);
     return key;
@@ -7254,7 +7300,7 @@ static void moduleCallCommandHelper(ValkeyModuleCtx *ctx, client *c, robj **argv
      * blocks on keys, unblockClientOnKey will reprocess it on unblock. */
     c->flag.pending_command = 1;
     replyBlockingBeforeModuleCall(c);
-    moduleMMBeforeCall(c);
+    moduleMMBeforeCall(ctx, c);
     call(c, call_flags);
     replyBlockingAfterModuleCall(c);
 
@@ -9742,11 +9788,11 @@ void moduleGILAfterLock(void) {
 }
 
 /* Return 1 if the thread that took the GIL with ctx must wait for the pending late frames of a multi-master node: the
- * module of ctx is not static (or ctx has no module), so the thread can call a command that can use any key with the
- * lock (mmOpsKeyspaceModule()). The caller has the GIL. */
+ * module of ctx can read all keys (moduleMMReadsAll(); or ctx has no module), so the thread can call a command that can
+ * use any key with the lock (mmOpsKeyspaceModule()). The caller has the GIL. */
 static int moduleMMThreadMustWait(ValkeyModuleCtx *ctx) {
     if (!server.active_replica || !server.multi_master) return 0;
-    return ctx == NULL || ctx->module == NULL || !ctx->module->is_static_module;
+    return ctx == NULL || ctx->module == NULL || moduleMMReadsAll(ctx->module);
 }
 
 /* Multi-master: wake the main thread from its sleep, so that it applies the pending late frames that a thread waits for
@@ -10453,10 +10499,10 @@ typedef struct ValkeyModuleTimer {
 } ValkeyModuleTimer;
 
 /* Multi-master: return 1 if the expired timer must wait for the pending late frames to apply in slices
- * (mmOpsModuleWait()): its module is not static, so its callback can call a command that can use any key
- * (mmOpsKeyspaceModule()). It stays in the timers and runs in a later pass. */
+ * (mmOpsModuleWait()): its module can read all keys (moduleMMReadsAll()), so its callback can call a command that can
+ * use any key (mmOpsKeyspaceModule()). It stays in the timers and runs in a later pass. */
 static int moduleMMTimerWaits(ValkeyModuleTimer *timer) {
-    if (!server.active_replica || !server.multi_master || (timer->module && timer->module->is_static_module)) return 0;
+    if (!server.active_replica || !server.multi_master || (timer->module && !moduleMMReadsAll(timer->module))) return 0;
     return mmOpsModuleWait(0);
 }
 
@@ -12595,7 +12641,7 @@ int VM_Scan(ValkeyModuleCtx *ctx, ValkeyModuleScanCursor *cursor, ValkeyModuleSc
         return 0;
     }
     int ret = 1;
-    moduleMMReadAll();
+    moduleMMReadAll(ctx);
     ScanCBData data = {ctx, privdata, fn};
     cursor->cursor = dbScan(ctx->client->db, cursor->cursor, moduleScanCallback, &data);
     if (cursor->cursor == 0) {
@@ -14188,17 +14234,32 @@ void moduleUnregisterCleanup(ValkeyModule *module) {
     moduleUnregisterClusterReceivers(module);
 }
 
-/* Multi-master: count the module that is not static and loaded in mmOpsKeyspaceModule(): its callbacks, timers and
+/* Multi-master: count the module that is not static and loaded in mmOpsKeyspaceModule() (moduleMMRecount()): its callbacks, timers and
  * threads can call a command that can use any key (DBSIZE, SCAN, KEYS, a module command) with RM_Call(), and the
  * server cannot know it before the call. So on a multi-master node its timers and its thread-safe context locks wait
  * for the pending late frames (moduleMMTimerWaits(), moduleMMThreadWait()), and while keys have pending frames they
  * apply before other work (mmOpsDraining()). moduleFreeModuleStructure() takes the count back. */
 static void moduleMMCount(ValkeyModule *module) {
-    module->mm_counted = 1;
-    mmOpsKeyspaceModule(1);
-    if (server.active_replica && server.multi_master)
+    module->mm_loaded = 1;
+    moduleMMRecount(module);
+}
+
+/* Multi-master: count the module in mmOpsKeyspaceModule() if it is loaded, not static and did not declare
+ * VALKEYMODULE_OPTIONS_MM_NO_ANYKEY (moduleMMReadsAll()), else take it out of the count. A module can set the option
+ * after its load. */
+static void moduleMMRecount(ValkeyModule *module) {
+    int count = module->mm_loaded && moduleMMReadsAll(module);
+    if (count == module->mm_counted) return;
+    module->mm_counted = count;
+    mmOpsKeyspaceModule(count ? 1 : -1);
+    if (!server.active_replica || !server.multi_master_config) return;
+    if (count)
         serverLog(LL_NOTICE, "Multi-master: module %s is loaded: its timers, threads and the client commands that use "
                              "the data wait for the pending late frames to apply (mm_ops_keyspace_modules).",
+                  module->name);
+    else
+        serverLog(LL_NOTICE, "Multi-master: module %s declared VALKEYMODULE_OPTIONS_MM_NO_ANYKEY: it does not put the "
+                             "node in the drain mode of the pending late frames.",
                   module->name);
 }
 

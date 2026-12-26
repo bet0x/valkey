@@ -79,6 +79,8 @@ void mmOpsModuleWaitAsk(void);
 void mmOpsFlushPendingFor(struct serverCommand *cmd, struct serverObject **argv, int argc, int dbid);
 void mmOpsFlushPendingKey(int dbid, struct serverObject *key);
 void mmOpsFlushPendingAll(void);
+int mmOpsCmdUsesAnyKey(struct serverCommand *cmd);
+int mmOpsNoAnyKeyBreach(void);
 void *mmOpsSaveNewer(struct serverCommand *cmd, struct serverObject **argv, int argc, int dbid, uint64_t ts, const char *tie_break);
 void *mmOpsSaveNewerDb(int dbid, uint64_t ts, const char *tie_break);
 void mmOpsRestoreNewer(void *saved);

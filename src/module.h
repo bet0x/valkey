@@ -123,6 +123,8 @@ typedef struct ValkeyModule {
     size_t num_acl_categories_added;      /* Number of acl categories added by this module. */
     int is_static_module;                 /* 1 if this is a static module, 0 otherwise */
     int mm_counted;                       /* Multi-master: counted in mmOpsKeyspaceModule() (moduleMMCount()). */
+    int mm_loaded;                        /* Multi-master: loaded and not static (moduleMMCount()). */
+    int mm_breach_logged;                 /* Multi-master: the break of VALKEYMODULE_OPTIONS_MM_NO_ANYKEY is in the log. */
 } ValkeyModule;
 
 /* This is a wrapper for the 'rio' streams used inside rdb.c in the server, so that

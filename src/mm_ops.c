@@ -263,6 +263,7 @@ static struct {
     unsigned long keyspace_modules;
     unsigned long long module_waits;
     unsigned long long module_reads;
+    unsigned long long noanykey_breaks;
 } mmo = {.hold_timer = -1, .rewind_direct = 1};
 
 static void mmoMarkRaise(const char *mk, size_t len, uint64_t ts);
@@ -4377,7 +4378,8 @@ int mmOpsDrainRelease(void) {
  * callback that cannot wait (a keyspace notification or another server event, a callback of the event loop, of a
  * blocked client or of INFO). The server cannot know before the call if a module does it: a module that did not call
  * such a command can call it in its next callback. Before, the server learned it from the first such call of each
- * module, and that call applied all pending frames in one step. So each loaded module counts as one that calls it
+ * module, and that call applied all pending frames in one step. So each loaded module that did not declare
+ * VALKEYMODULE_OPTIONS_MM_NO_ANYKEY counts as one that calls it
  * (INFO mm_ops_keyspace_modules), and while one is loaded, all pending frames apply before other work
  * (mmOpsDraining()): no key stays on hold, the links stop before their first command while keys have pending frames,
  * and each client command that uses the data waits (mmOpsClientWaits()). So a callback in a client command that uses
@@ -4496,14 +4498,29 @@ void mmOpsFlushPendingKey(int dbid, robj *key) {
 
 /* A module reads all keys (RM_DbSize(), RM_Scan(), RM_RandomKey()), or calls a command that can use any key in a write
  * of a peer (RM_Call(), call() applies none there): apply all pending frames first, as before such a client command
- * (mmoFlushForCommand()). A module that is not static keeps the node in the drain mode (mmOpsKeyspaceModule()): in
- * its own commands, timers and thread locks no frame is pending, and in other callbacks at most the frames of one
- * input batch. */
+ * (mmoFlushForCommand()). A module that is not static and did not declare VALKEYMODULE_OPTIONS_MM_NO_ANYKEY keeps the
+ * node in the drain mode (mmOpsKeyspaceModule()): in its own commands, timers and thread locks no frame is pending,
+ * and in other callbacks at most the frames of one input batch. A module with the option breaks it here when frames
+ * are pending (mmOpsNoAnyKeyBreach()): the keys on hold apply too, in one step. */
 void mmOpsFlushPendingAll(void) {
     if (!server.mm_ops_pending || mmo.applying || isPausedActions(PAUSE_ACTION_REPLICA)) return;
     if (mmo.pending == NULL || listLength(mmo.pending) == 0) return;
     mmo.module_reads++;
     mmOpsFlushPending();
+}
+
+/* Return 1 if the command cmd can use keys that are not in its arguments (mmoCmdUsesAnyKey()). */
+int mmOpsCmdUsesAnyKey(struct serverCommand *cmd) {
+    return cmd && mmoCmdUsesAnyKey(cmd);
+}
+
+/* A module that declared VALKEYMODULE_OPTIONS_MM_NO_ANYKEY reads all keys or calls a command that can use any key. Return
+ * 1 and count it (INFO mm_ops_noanykey_breaks) if frames are pending, so the read applies them in one step, also the
+ * keys on hold: the node is not in the drain mode for such a module. */
+int mmOpsNoAnyKeyBreach(void) {
+    if (!mmoHasPending() || mmo.applying) return 0;
+    mmo.noanykey_breaks++;
+    return 1;
 }
 
 /* Apply MMOP of an RREPLAY frame. A write that is not newer than the full write of its target is lost.
@@ -6337,12 +6354,13 @@ char *mmOpsInfo(char *info) {
                         "mm_ops_drain_waits:%llu\r\n"
                         "mm_ops_module_waits:%llu\r\n"
                         "mm_ops_keyspace_modules:%lu\r\n"
-                        "mm_ops_module_reads:%llu\r\n",
+                        "mm_ops_module_reads:%llu\r\n"
+                        "mm_ops_noanykey_breaks:%llu\r\n",
                         mmOpsKeyCount(), mmo.entries, mmo.rewinds, mmo.key_rewinds, mmo.undone, mmo.lost, mmo.gc_removed, mmo.commuted, mmo.scanned, mmo.folds,
                         mmo.folded, (unsigned long long)mmo.gc_floor, mmo.summed, mmo.batches, mmo.batched, mmo.key_folds,
                         mmo.folds_below_floor, mmOpsGcMarkCount(), mmo.pending ? listLength(mmo.pending) : 0UL, mmo.held_keys,
                         mmo.holds, mmo.key_folds_direct, mmo.peer_folds_direct, mmo.emits_skipped,
                         (unsigned long long)mmo.free_n, mmo.rewinds_direct, mmo.rewind_records, mmo.rewind_replays,
                         mmo.rewind_replay_errors, mmo.batch_rewinds_direct, mmo.drain_waits, mmo.module_waits,
-                        mmo.keyspace_modules, mmo.module_reads);
+                        mmo.keyspace_modules, mmo.module_reads, mmo.noanykey_breaks);
 }

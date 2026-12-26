@@ -356,10 +356,18 @@ typedef uint64_t ValkeyModuleTimerID;
  * does not set this, forkless operations are blocked. */
 #define VALKEYMODULE_OPTIONS_HANDLE_FORKLESS (1 << 6)
 
+/* Declare that the module never reads all keys from a callback on a multi-master
+ * node: it does not call ValkeyModule_DbSize, ValkeyModule_Scan or
+ * ValkeyModule_RandomKey, and does not call a command that can use any key
+ * (DBSIZE, SCAN, KEYS, RANDOMKEY, a module command, a command with movable keys)
+ * with ValkeyModule_Call, other than in its own commands. Then the module does not
+ * put the node in the drain mode of the pending late frames. */
+#define VALKEYMODULE_OPTIONS_MM_NO_ANYKEY (1 << 7)
+
 /* Next option flag, must be updated when adding new module flags above!
  * This flag should not be used directly by the module.
  * Use ValkeyModule_GetModuleOptionsAll instead. */
-#define _VALKEYMODULE_OPTIONS_FLAGS_NEXT (1 << 7)
+#define _VALKEYMODULE_OPTIONS_FLAGS_NEXT (1 << 8)
 
 /* Definitions for ValkeyModule_SetCommandInfo. */
 
