@@ -439,7 +439,8 @@ The section starts with a summary for a quick check (for example a health check 
   - `syncing`: a peer link needs a full sync or a repair of lost frames, a restart repair runs (`mm_restart_repair`),
     or a repair sync waits in the repair queue (`mm_repair_queue`; `mm_stream_reject_repair:1` if the sync is for a
     frame of the stream of the primary that the node rejects, see "rejected frame" below), or a merge must bring a
-    frame of a forward link that the node rejects (`mm_link_reject_repair`, the count of such origins)
+    frame of a forward link or of the stream of the primary that the node rejects (`mm_link_reject_repair`, the count
+    of origins with such a lost clock)
   - `ok`
 
   A hold of flow control (note 21) is not a state of `mm_status`: the status stays (for example `ok`) while the
@@ -1325,6 +1326,17 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
     `mm_status:syncing` until then). On the link of the origin itself the frame is a hole: the progress of the origin
     stays below it until the merge from the origin. In cluster mode the peer asks for a merge of the peer node
     (`REPLCONF mm-repair`).
+    A frame of the stream of the primary that the node skips keeps such a lost clock too (the sender is the primary).
+    The lost clocks are on the disk: the AUX field `mm-data-cover` of the RDB and of the AOF (its base, the `MVCCSTATE
+    DCOVER` records and the mark of a clean shutdown) ends with `+L,<origin>:<clock>:<replay-id>:<sender or ->,...`. A
+    node that starts from that save (also after a clean shutdown) keeps the data cover of the origin below the frame,
+    so the heartbeats (`REPLCONF mm-data-clock`) of the origin do not raise it past the write that the node lacks, and
+    it asks the sender again for the merge (log "MM data cover: the loaded save of this node has a frame of origin
+    ...", then "... get the ask for a merge into this node", a `+MMREJECTED` on each forward link of the sender; for a
+    sender that is the primary, the merge session from the primary is queued again, `mm_stream_reject_repair:1`). A
+    merge from the sender that started before the last skip asks again in the same way. A replica that takes a full
+    sync from such a node keeps each lost clock of the RDB whose write it also lacks, so it still waits and asks the
+    sender after it becomes a primary. `DEBUG RELOAD` keeps the lost clocks in memory.
     From a lost frame on, the stream claims raise no data cover (`mm_data_cover_stream` 0) until the next full sync
     from the primary or primary switch, so the next filtered merge or full sync keeps the key of the lost write (log
     "a frame of the stream of the primary is lost on this node").

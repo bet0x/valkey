@@ -2333,6 +2333,160 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 }
 }
 
+# One round of the restart tests of a lost frame. R has the primary P and the two-way link with S, and R renamed SETNX.
+# S writes a frame that R rejects again after a re-send, so R skips it and keeps a lost clock for S; the merge from S
+# waits (repl-diskless-sync-delay on S). R restarts (how: reload is DEBUG RELOAD, rdb is SHUTDOWN SAVE and a start
+# from the RDB, aof is a clean shutdown and a start from the AOF). After the start the data cover of S on R must stay
+# below the frame (the heartbeats of S do not raise it), R must wait for the merge and ask S for it, and the merge then
+# brings the key. Only S and R are compared: P gets the frames of S only by relay from R, and the merge push of R to P
+# after a restart depends on the link state of that time. Returns the client of R.
+proc mm_lost_restart_round {P S key how} {
+    set R [srv 0 client]
+    set idS [status $S mm_origin_id]
+    $S config set repl-diskless-sync-delay 60
+    assert_equal 1 [$S setnx $key v]
+    $S set $key:after v
+    wait_for_condition 100 100 {[$R get $key:after] eq {v} && [status $R mm_link_reject_repair] == 1} else {
+        fail "R does not skip the frame of $key: [$R info multimaster]"
+    }
+    assert_equal 0 [$R exists $key]
+    set rport [srv 0 port]
+    wait_for_condition 100 100 {[regexp "port=$rport,\[^\r\n\]*replay_pending_frames=0," [$S info multimaster]]} else {
+        fail "the queue of S for R does not drain: [$S info multimaster]"
+    }
+    set lost [dict get [mm_progress $R $idS] data_cover]
+    switch $how {
+        reload {assert_equal OK [$R debug reload]}
+        rdb {restart_server 0 true false 1 save}
+        aof {restart_server 0 true false}
+    }
+    set R [srv 0 client]
+    $R select 9
+    wait_for_condition 100 100 {[status $R master_link_status] eq {up}} else {fail "R has no link to P after the restart ($how)"}
+    wait_for_condition 100 100 {
+        [regexp "mm_origin_\[0-9\]+:id=$idS,\[^\r\n\]*direct=1" [$R info multimaster]]
+    } else {
+        fail "the forward link of S to R is not up after the restart ($how): [$R info multimaster]"
+    }
+    after 1500
+    set cover [dict get [mm_progress $R $idS] data_cover]
+    if {![$R exists $key] && $cover > $lost} {
+        fail "after the restart ($how) the data cover $cover of S on R is past the frame that R lacks (it was $lost)"
+    }
+    assert_equal 0 [$R exists $key]
+    assert_equal 1 [status $R mm_link_reject_repair]
+    assert_equal syncing [status $R mm_status]
+    $S config set repl-diskless-sync-delay 0
+    wait_for_condition 200 100 {
+        [$R get $key] eq {v} && [status $R mm_link_reject_repair] == 0 && [status $R mm_merge_in_progress] == 0
+    } else {
+        fail "the merge after the restart ($how) does not bring the key of the frame that R lacks: [$R info multimaster]"
+    }
+    wait_for_digest_match [list $S $R]
+    return $R
+}
+
+# The lost clock of a skipped frame is on the disk (AUX mm-data-cover, the AOF): a restart of the receiver before the
+# merge that brings the frame keeps it, so the data cover of the origin stays below the frame and the receiver asks
+# the sender again. Without RDB and AOF of the receiver: DEBUG RELOAD and a start from the RDB.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync yes repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync yes repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync yes repl-diskless-sync-delay 0 rename-command {SETNX mmrenamedsetnx}}} {
+    set P [srv -2 client]
+    set S [srv -1 client]
+    set R [srv 0 client]
+
+    test {MM link reject: a restart of the receiver before the merge keeps the lost clock of the skipped frame (DEBUG RELOAD, RDB)} {
+        $R replicaof add [srv -2 host] [srv -2 port]
+        wait_for_condition 100 100 {[status $R master_link_status] eq {up}} else {fail "R has no link to P"}
+        $R replicaof add [srv -1 host] [srv -1 port]
+        $S replicaof add [srv 0 host] [srv 0 port]
+        wait_for_condition 100 100 {[status $S master_link_status] eq {up}} else {fail "S has no link to R"}
+        $S set mm:lost:before v
+        wait_for_condition 100 100 {
+            [$P get mm:lost:before] eq {v} && [status $R mm_merge_in_progress] == 0 && [status $R mm_repair_queue] == 0 &&
+            [status $S mm_status] eq {ok} && [status $R mm_status] eq {ok}
+        } else {
+            fail "the mesh of S and R is not ready: [$R info multimaster]"
+        }
+        set R [mm_lost_restart_round $P $S mm:lost:reload reload]
+        set R [mm_lost_restart_round $P $S mm:lost:rdb rdb]
+    }
+}
+}
+}
+
+# As above, with the AOF on the receiver: a clean shutdown and a start from the AOF.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync yes repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync yes repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} appendonly yes appendfsync everysec active-replica yes multi-master yes replica-read-only no repl-diskless-sync yes repl-diskless-sync-delay 0 rename-command {SETNX mmrenamedsetnx}}} {
+    set P [srv -2 client]
+    set S [srv -1 client]
+    set R [srv 0 client]
+
+    test {MM link reject: a restart of the receiver before the merge keeps the lost clock of the skipped frame (AOF)} {
+        $R replicaof add [srv -2 host] [srv -2 port]
+        wait_for_condition 100 100 {[status $R master_link_status] eq {up}} else {fail "R has no link to P"}
+        $R replicaof add [srv -1 host] [srv -1 port]
+        $S replicaof add [srv 0 host] [srv 0 port]
+        wait_for_condition 100 100 {[status $S master_link_status] eq {up}} else {fail "S has no link to R"}
+        $S set mm:lost:before v
+        wait_for_condition 100 100 {
+            [$P get mm:lost:before] eq {v} && [status $R mm_merge_in_progress] == 0 && [status $R mm_repair_queue] == 0 &&
+            [status $S mm_status] eq {ok} && [status $R mm_status] eq {ok}
+        } else {
+            fail "the mesh of S and R is not ready: [$R info multimaster]"
+        }
+        set R [mm_lost_restart_round $P $S mm:lost:aof aof]
+    }
+}
+}
+}
+
+# A frame of the stream of the primary that the replica skipped after a re-send: a restart of the replica before the
+# merge session from the primary keeps the lost clock (the sender is the primary), so the replica queues the merge
+# session again after the start, and it brings the key.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync yes repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync yes repl-diskless-sync-delay 0 rename-command {SETNX mmrenamedsetnx}}} {
+    set P [srv -1 client]
+    set N [srv 0 client]
+
+    test {MM stream reject: a restart of the replica before the merge session keeps the lost clock of the skipped frame and asks the primary again} {
+        $N replicaof add [srv -1 host] [srv -1 port]
+        wait_for_condition 100 100 {[status $N master_link_status] eq {up}} else {fail "N has no link to P"}
+        wait_for_condition 100 100 {[status $N mm_merge_in_progress] == 0} else {fail "the merge of N does not end"}
+        $P set mm:slost:before v
+        wait_for_condition 100 100 {[$N get mm:slost:before] eq {v}} else {fail "N does not get the write of P"}
+        $P config set repl-diskless-sync-delay 60
+        assert_equal 1 [$P setnx mm:slost:k v]
+        $P set mm:slost:after v
+        wait_for_condition 100 100 {
+            [$N get mm:slost:after] eq {v} && [status $N mm_stream_reject_repair] == 1 && [status $N mm_stream_rejects] == 1
+        } else {
+            fail "N does not skip the frame of the stream: [$N info multimaster]"
+        }
+        assert_equal 0 [$N exists mm:slost:k]
+        restart_server 0 true false 1 save
+        set N [srv 0 client]
+        $N select 9
+        wait_for_condition 100 100 {[status $N master_link_status] eq {up}} else {fail "N has no link to P after the restart"}
+        wait_for_condition 100 100 {[status $N mm_stream_reject_repair] == 1} else {
+            fail "N does not queue the merge session from the primary again after the restart: [$N info multimaster]"
+        }
+        assert_equal 1 [status $N mm_link_reject_repair]
+        assert_equal 0 [$N exists mm:slost:k]
+        $P config set repl-diskless-sync-delay 0
+        wait_for_condition 200 100 {
+            [$N get mm:slost:k] eq {v} && [status $N mm_stream_reject_repair] == 0 && [status $N mm_link_reject_repair] == 0 &&
+            [status $N mm_merge_in_progress] == 0
+        } else {
+            fail "the merge session after the restart does not bring the key of the frame: [$N info multimaster]"
+        }
+        wait_for_digest_match [list $P $N]
+    }
+}
+}
+
 # A new mesh as in the demo and the container images: three nodes start empty with configured origin IDs and AOF, and
 # the mesh comes later with REPLICAOF ADD. The nodes must get ready and take writes without operator action, also when
 # one node joins long after the others and when a node has an upstream that it can not reach.
