@@ -8273,10 +8273,15 @@ void usage(void) {
     exit(0);
 }
 
+/* Log the start banner, or the one "Running mode=" line when the logo is not shown. The mode word is the server mode.
+ * A node that starts with active-replica yes and multi-master yes adds ", multi-master" to it. The banner shows the
+ * config at start only: CONFIG SET multi-master yes after the start does not change it. With multi-master no the text
+ * is the same as upstream. */
 void serverAsciiArt(void) {
 #include "asciilogo.h"
     char *buf = zmalloc(1024 * 16);
     char *mode;
+    const char *mm = (server.active_replica && server.multi_master_config && !server.sentinel_mode) ? ", multi-master" : "";
 
     if (server.cluster_enabled)
         mode = "cluster";
@@ -8292,10 +8297,10 @@ void serverAsciiArt(void) {
         ((!server.syslog_enabled && server.logfile[0] == '\0' && isatty(fileno(stdout))) || server.always_show_logo);
 
     if (!show_logo) {
-        serverLog(LL_NOTICE, "Running mode=%s, port=%d.", mode, server.port ? server.port : server.tls_port);
+        serverLog(LL_NOTICE, "Running mode=%s%s, port=%d.", mode, mm, server.port ? server.port : server.tls_port);
     } else {
         snprintf(buf, 1024 * 16, ascii_logo, VALKEY_VERSION, serverGitSHA1(), strtol(serverGitDirty(), NULL, 10) > 0,
-                 (sizeof(long) == 8) ? "64" : "32", mode, server.port ? server.port : server.tls_port, (long)getpid());
+                 (sizeof(long) == 8) ? "64" : "32", mode, mm, server.port ? server.port : server.tls_port, (long)getpid());
         serverLogRaw(LL_NOTICE | LL_RAW, buf);
     }
     zfree(buf);

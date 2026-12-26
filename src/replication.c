@@ -4159,6 +4159,21 @@ static void mmDataFromStartup(void);
 static void mmDataTagStartup(void);
 static const char *mmDataEpoch(void);
 
+/* Log one line at start with the multi-master summary: the origin ID, the number of configured upstreams, the number
+ * of peer clusters in multi-master-peers and the mm-divergence-repair config. */
+static void mmLogStartSummary(void) {
+    int peers = 0;
+    if (server.mm_cluster_peers != NULL && server.mm_cluster_peers[0] != '\0') {
+        sds *parts = sdssplitargs(server.mm_cluster_peers, &peers);
+        if (parts) sdsfreesplitres(parts, peers);
+    }
+    unsigned long upstreams = server.upstreams ? listLength(server.upstreams) : 0;
+    if (upstreams == 0 && server.primary_host != NULL) upstreams = 1;
+    serverLog(LL_NOTICE, "Multi-master summary: origin ID %s, %s mode, configured upstreams %lu, peer clusters %d, mm-divergence-repair %s.",
+              server.mm_origin_id, server.cluster_enabled ? "cluster" : "standalone", upstreams, peers,
+              server.mm_divergence_repair ? "yes" : "no");
+}
+
 /* Set the origin ID and the first replay id of this process, after the data is loaded.
  * The config has priority over the RDB. The replay ids start at the current time in microseconds (or after the
  * last replay id of the RDB), so a new frame never has the replay id of a frame from before the restart.
@@ -4177,6 +4192,7 @@ void replicationInitOrigin(void) {
     if (server.active_replica && server.multi_master) mmDataEpoch();
     replicationMMNodeSaveAtStart();
     if (server.active_replica && server.multi_master) serverLog(LL_NOTICE, "Multi-master origin ID: %s", server.mm_origin_id);
+    if (server.active_replica && server.multi_master) mmLogStartSummary();
     if (server.multi_master && !mmClusterProto()) mmMeshLoad();
 }
 

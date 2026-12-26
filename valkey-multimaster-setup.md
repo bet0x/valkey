@@ -252,6 +252,18 @@ valkey-server /tmp/valkey-mm/r2/valkey.conf
 valkey-server /tmp/valkey-mm/r3/valkey.conf
 ```
 
+Start log of a node with `active-replica yes` and `multi-master yes` in its config:
+
+- The banner says `Running in standalone mode, multi-master` (in cluster mode: `Running in cluster mode, multi-master`).
+  Without the logo (`always-show-logo no` and a log file), the line is
+  `Running mode=standalone, multi-master, port=<port>.`. The mode word is the server mode. The text shows the config at
+  start: `CONFIG SET multi-master yes` after the start does not change it. With `multi-master no` the text is the same
+  as in upstream Valkey.
+- After the data is loaded, the node logs `Multi-master origin ID: <id>` and then one summary line:
+  `Multi-master summary: origin ID <id>, standalone mode, configured upstreams <n>, peer clusters <n>,
+  mm-divergence-repair yes|no.` (the upstreams that the node has at that time; the peer clusters
+  in `multi-master-peers`). A cluster replica does not log these two lines: multi-master is active only on a primary.
+
 ## 6) Wire replication
 
 Connect masters as full mesh peers. In a closed mesh (each node adds each other node), the nodes do not relay frames,

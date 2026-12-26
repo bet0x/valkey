@@ -322,3 +322,57 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
     }
 }
 }
+
+# The start log of a test server, up to "Ready to accept connections" (the framework writes the test names after it).
+proc mm_start_log {level} {
+    set fd [open [srv $level stdout] r]
+    set log [read $fd]
+    close $fd
+    set end [string first "Ready to accept connections" $log]
+    if {$end >= 0} {set log [string range $log 0 $end]}
+    return $log
+}
+
+# The test servers show the logo (the framework reads " PID: " from it), so the path without the logo starts a server
+# here and returns its port and its log.
+proc mm_start_log_nologo {args} {
+    set dir [file normalize [tmpdir mmstartlog]]
+    set port [find_available_port $::baseport $::portcount]
+    set logfile [file join $dir log]
+    set pid [exec $::VALKEY_SERVER_BIN --port $port --dir $dir --save "" --always-show-logo no --logfile $logfile {*}$args &]
+    wait_for_condition 100 50 {
+        [file exists $logfile] && [string match "*Ready to accept connections*" [exec cat $logfile]]
+    } else {
+        catch {exec kill $pid}
+        fail "the server on port $port did not start"
+    }
+    exec kill $pid
+    wait_for_condition 100 50 {![is_alive $pid]} else {fail "the server on port $port did not stop"}
+    return [list $port [exec cat $logfile]]
+}
+
+start_server {tags {"repl external:skip"} overrides {save {}}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no mm-divergence-repair no}} {
+    test {Start log: a multi-master node adds multi-master to the banner, a multi-master no node logs the upstream text} {
+        set log [mm_start_log 0]
+        assert {[regexp -line {Running in standalone mode, multi-master$} $log]}
+        assert {![regexp -line {Running in standalone mode$} $log]}
+        set origin [status [srv 0 client] mm_origin_id]
+        assert_match "*Multi-master origin ID: $origin\n*Multi-master summary: origin ID $origin, standalone mode, configured upstreams 0, peer clusters 0, mm-divergence-repair no.*" $log
+
+        set log [mm_start_log -1]
+        assert {[regexp -line {Running in standalone mode$} $log]}
+        assert {![string match "*multi-master*" $log]}
+        assert {![string match "*Multi-master*" $log]}
+
+        lassign [mm_start_log_nologo --active-replica yes --multi-master yes] port log
+        assert_match "*Running mode=standalone, multi-master, port=$port.*" $log
+        assert_match "*Multi-master summary: origin ID *, standalone mode, configured upstreams 0, peer clusters 0, mm-divergence-repair yes.*" $log
+
+        lassign [mm_start_log_nologo] port log
+        assert_match "*Running mode=standalone, port=$port.*" $log
+        assert {![string match "*multi-master*" $log]}
+        assert {![string match "*Multi-master*" $log]}
+    }
+}
+}
