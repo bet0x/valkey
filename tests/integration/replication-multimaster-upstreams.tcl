@@ -617,3 +617,63 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 }
 }
 }
+
+# The RDB of a multi-master node has its upstreams (repl-master-N) and repl-masters.local has them too. An explicit
+# "replicaof no one" in the config or on the command line wins over both: the node starts without upstreams, as after
+# REPLICAOF NO ONE (the way to load an RDB of a node in isolation).
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no}} {
+    set B [srv -1 client]
+    set A [srv 0 client]
+    $A replicaof add [srv -1 host] [srv -1 port]
+    $B replicaof add [srv 0 host] [srv 0 port]
+    wait_for_condition 100 100 {
+        [status $A master_link_status] eq {up} && [status $B master_link_status] eq {up}
+    } else {
+        fail "the 2-node mesh did not connect"
+    }
+
+    test {MM upstreams: "replicaof no one" in the config starts the node without the upstreams of its RDB and of repl-masters.local} {
+        $B set mm:iso v
+        wait_for_condition 100 100 {[$A get mm:iso] eq {v}} else {fail "the key did not replicate"}
+        assert_equal OK [$A save]
+        set dir [lindex [$A config get dir] 1]
+        set rdb [file join $dir [lindex [$A config get dbfilename] 1]]
+        assert {[file exists [file join $dir repl-masters.local]]}
+        file copy -force $rdb $rdb.keep
+        set cfg [srv 0 config_file]
+        set fd [open $cfg a]
+        puts $fd "replicaof no one"
+        close $fd
+        restart_server 0 true false
+        set A [srv 0 client]
+        assert_equal {v} [$A get mm:iso]
+        after 2000
+        assert_equal 0 [status $A configured_upstreams]
+        assert_equal 0 [status $A upstream_runtime_entries]
+        assert_equal master [status $A role]
+        assert_equal {} [status $A master_host]
+        assert {![file exists [file join $dir repl-masters.local]]}
+        verify_log_message 0 "*\"replicaof no one\" in the config: the node starts without the upstreams of its RDB*" 0
+
+        # The same RDB without the line in the config restores the upstream: the RDB has it.
+        set fd [open $cfg r]
+        set conf [read $fd]
+        close $fd
+        regsub -all {\nreplicaof no one\n} $conf "\n" conf
+        set fd [open $cfg w]
+        puts -nonewline $fd $conf
+        close $fd
+        catch {$A shutdown nosave}
+        file copy -force $rdb.keep $rdb
+        restart_server 0 true false
+        set A [srv 0 client]
+        wait_for_condition 100 100 {
+            [status $A configured_upstreams] == 1 && [status $A master_link_status] eq {up}
+        } else {
+            fail "the upstream of the RDB is not restored without \"replicaof no one\""
+        }
+        assert_equal [srv -1 port] [status $A master_port]
+    }
+}
+}

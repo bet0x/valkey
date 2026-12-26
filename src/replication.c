@@ -3310,12 +3310,25 @@ static int decodeRdbUpstreamRuntime(sds encoded, sds *host, int *port, unsigned 
 }
 
 /* Restore the upstream list at startup:
+ * - an explicit "replicaof no one" in the config or on the command line wins: the node starts without upstreams, as
+ *   after REPLICAOF NO ONE, and repl-masters.local goes. The RDB of a multi-master node has its upstreams and the state
+ *   of its links (repl-master-N, repl-runtime-N), so without this a copy of the RDB connects to the peers of that node.
  * - repl-masters.local has priority: after a full sync the RDB file can be the snapshot of a peer, with its upstreams
  * - the upstreams of the RDB of another node are not used (mmRdbIsForeign())
  * - an RDB loaded by a full sync does not change the local upstreams (they are relative to the peer)
  * - if the primary is not valid (none, this node, or not in the list), select one of the upstreams */
 void replicationApplyRdbConfiguredUpstreams(const rdbSaveInfo *rsi) {
     if (server.upstreams == NULL || mmClusterProto()) return;
+    if (server.mm_replicaof_no_one) {
+        if (listLength(server.upstreams) == 0 && server.multi_master) {
+            int saved = rsi && rsi->repl_masters_count > 0 && !mmRdbIsForeign(rsi);
+            if (saved || access(MM_UPSTREAMS_STATE_FILENAME, F_OK) == 0)
+                serverLog(LL_NOTICE, "Multi-master: \"replicaof no one\" in the config: the node starts without the upstreams of %s.",
+                          saved ? "its RDB" : MM_UPSTREAMS_STATE_FILENAME);
+            persistConfiguredUpstreamsState();
+        }
+        return;
+    }
 
     if (loadConfiguredUpstreamsState() > 0) {
         int primary_invalid = server.primary_host == NULL ||

@@ -3481,7 +3481,9 @@ static int setConfigReplicaOfOption(standardConfig *config, sds *argv, int argc,
 
     sdsfree(server.primary_host);
     server.primary_host = NULL;
+    server.mm_replicaof_no_one = 0;
     if (!strcasecmp(argv[0], "no") && !strcasecmp(argv[1], "one")) {
+        server.mm_replicaof_no_one = 1;
         return 1;
     }
     char *ptr;

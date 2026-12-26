@@ -2741,6 +2741,7 @@ struct valkeyServer {
     /* Replication (replica) */
     int active_replica;                                          /* If enabled, this node may accept writes while being a replica. */
     int multi_master_config;                                     /* The multi-master config. */
+    int mm_replicaof_no_one;                                     /* The config or the command line has "replicaof no one": the start restores no upstreams. */
     int mm_cluster_replica_writes;                               /* multi-master-cluster-replica-writes: a cluster replica accepts writes of writer clients. */
     int mm_writer_exec;                                          /* A write of a writer client runs on a writer replica (multi-master is on for it). */
     int multi_master;                                            /* Multi-master is active: multi_master_config, and in cluster mode only on a primary. */

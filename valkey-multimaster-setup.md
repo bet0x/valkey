@@ -798,6 +798,23 @@ valkey-cli -p 6379 CONFIG SET multi-master-no-forward yes
 valkey-cli -p 6379 CONFIG SET multi-master-no-forward no
 ```
 
+### Load an RDB of a node in isolation
+
+The RDB of a multi-master node has its upstreams and the state of its links (`repl-master-N`, `repl-runtime-N`), and
+`repl-masters.local` in its dir has the upstreams too. A server that loads a copy of the RDB connects to the peers of
+that node. To load it without links, start the server with an explicit `replicaof no one` (in the config, or
+`--replicaof no one` on the command line): the node then starts without upstreams, as after `REPLICAOF NO ONE` (log
+"\"replicaof no one\" in the config: the node starts without the upstreams of ..."), and removes `repl-masters.local`
+from its dir. The data, the key clocks and the other multi-master state of the RDB load as usual. Use a copy of the
+files and a free port, and give the copy another `multi-master-origin-id` if it can join a mesh later. Check
+`INFO replication` (`role:master`, no primary host) and `MULTIMASTER PEERS` before a further step. The rule applies at
+each start while the line is in the config; `REPLICAOF ADD` at run time adds upstreams as usual.
+
+```bash
+cp /data/a/dump.rdb /tmp/evidence/dump.rdb
+valkey-server --port 7851 --dir /tmp/evidence --active-replica yes --multi-master yes --replicaof no one
+```
+
 ### Old origin IDs
 
 A node that starts with a new origin ID leaves its old ID on its peers until the old ID is retired. While the old ID
