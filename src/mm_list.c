@@ -1134,6 +1134,28 @@ void mmListResolvePending(uint64_t ts, const char *tie_break) {
     mmlResolveAll((mmlClock){ts, mmlTieBreakOrigin(tie_break)}, 0);
 }
 
+/* A pending replayed write of another key runs inside a write (a module reads a key with pending late frames in a
+ * keyspace notification, mmOpsFlushPendingKey()). Keep the list keys that wait for the base clock of the outer write
+ * apart, so the inner write does not give them its clock. Return them for mmListPendingRestore(). */
+void *mmListPendingSave(void) {
+    dict *outer = mml.pending;
+    mml.pending = NULL;
+    return outer;
+}
+
+/* After the inner write (mmListPendingSave()): the list keys of the outer write wait again for its clock, and a key
+ * that the inner write left waiting waits with them. */
+void mmListPendingRestore(void *saved) {
+    dict *inner = mml.pending;
+    mml.pending = saved;
+    if (inner == NULL) return;
+    dictIterator *di = dictGetIterator(inner);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) mmlPendingAdd(dictGetKey(de));
+    dictReleaseIterator(di);
+    dictRelease(inner);
+}
+
 /* End of an execution unit of an active multi-master node: a full write of a list key that did not go out as a frame
  * (an expire, an eviction, a write without a client) gets a new local clock as base clock, or its expire time if an
  * expire removed the key. A replica waits for the base clock from its primary. */

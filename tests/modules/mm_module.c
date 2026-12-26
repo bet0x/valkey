@@ -16,7 +16,13 @@
  *                     call DBSIZE with ValkeyModule_Call() one time in a timer callback or in a thread with the
  *                     thread-safe context lock, which the next keyspace notification of a key "mmgo:*" starts, or in
  *                     each keyspace notification of a key "mmks:*" (notify, until off)
- * mmmod.dbsizeresult  [<DBSIZE calls> <result of the last call>] */
+ * mmmod.dbsizeresult  [<DBSIZE calls> <result of the last call>]
+ * mmmod.readin openkey|exists|dbsize|scan|randomkey|call <key>
+ *                     read one time in the next keyspace notification of a key "mmrd:*": the value of <key> with
+ *                     ValkeyModule_OpenKey, 1 or 0 with ValkeyModule_KeyExists, ValkeyModule_DbSize, the value of <key>
+ *                     and the names of all keys with ValkeyModule_Scan, 1 if 1000 calls of ValkeyModule_RandomKey
+ *                     returned <key> (else 0), or the value of <key> with ValkeyModule_Call of GET
+ * mmmod.readresult    the result of the last read of mmmod.readin, or an empty array */
 
 #include "valkeymodule.h"
 
@@ -42,6 +48,10 @@ static long long mm_dbsize_calls = 0;
 static long long mm_dbsize_last = -1;
 static int mm_dbsize_notify = 0;
 static int mm_dbsize_go = 0;
+static const char *mm_read_api = NULL;
+static ValkeyModuleString *mm_read_key = NULL;
+static ValkeyModuleString *mm_read_result[MM_KEYEVENTS_MAX];
+static int mm_read_count = 0;
 
 /* Call DBSIZE with ctx and keep its result (mmmod.dbsizeresult). */
 static void MMDbsizeCall(ValkeyModuleCtx *ctx) {
@@ -111,6 +121,103 @@ static int MMDbsizeResult_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **arg
     ValkeyModule_ReplyWithArray(ctx, 2);
     ValkeyModule_ReplyWithLongLong(ctx, mm_dbsize_calls);
     return ValkeyModule_ReplyWithLongLong(ctx, mm_dbsize_last);
+}
+
+/* Add a string to the result of mmmod.readin (no more than MM_KEYEVENTS_MAX). */
+static void MMReadAdd(ValkeyModuleString *s) {
+    if (mm_read_count == MM_KEYEVENTS_MAX) {
+        ValkeyModule_FreeString(NULL, s);
+        return;
+    }
+    mm_read_result[mm_read_count++] = s;
+}
+
+/* Clear the result of mmmod.readin. */
+static void MMReadClear(void) {
+    for (int i = 0; i < mm_read_count; i++) ValkeyModule_FreeString(NULL, mm_read_result[i]);
+    mm_read_count = 0;
+}
+
+/* The value of the string key, or "(nil)" if it is not a string. */
+static ValkeyModuleString *MMReadValue(ValkeyModuleKey *key) {
+    if (key == NULL || ValkeyModule_KeyType(key) != VALKEYMODULE_KEYTYPE_STRING) return ValkeyModule_CreateString(NULL, "(nil)", 5);
+    size_t len;
+    const char *ptr = ValkeyModule_StringDMA(key, &len, VALKEYMODULE_READ);
+    return ValkeyModule_CreateString(NULL, ptr, len);
+}
+
+/* The scan callback of mmmod.readin scan: the name of each key, and the value of the key of mmmod.readin first. */
+static void MMReadScan(ValkeyModuleCtx *ctx, ValkeyModuleString *keyname, ValkeyModuleKey *key, void *privdata) {
+    VALKEYMODULE_NOT_USED(privdata);
+    if (!ValkeyModule_StringCompare(keyname, mm_read_key)) {
+        ValkeyModuleKey *own = key ? NULL : ValkeyModule_OpenKey(ctx, keyname, VALKEYMODULE_READ);
+        ValkeyModuleString *v = MMReadValue(key ? key : own);
+        if (own) ValkeyModule_CloseKey(own);
+        ValkeyModule_FreeString(NULL, mm_read_result[0]);
+        mm_read_result[0] = v;
+    }
+    MMReadAdd(ValkeyModule_CreateStringFromString(NULL, keyname));
+}
+
+/* Read as mmmod.readin asked, in a keyspace notification. */
+static void MMReadNow(ValkeyModuleCtx *ctx) {
+    const char *api = mm_read_api;
+    mm_read_api = NULL;
+    MMReadClear();
+    if (!strcmp(api, "openkey")) {
+        ValkeyModuleKey *key = ValkeyModule_OpenKey(ctx, mm_read_key, VALKEYMODULE_READ);
+        MMReadAdd(MMReadValue(key));
+        if (key) ValkeyModule_CloseKey(key);
+    } else if (!strcmp(api, "exists")) {
+        MMReadAdd(ValkeyModule_CreateStringFromLongLong(NULL, ValkeyModule_KeyExists(ctx, mm_read_key)));
+    } else if (!strcmp(api, "dbsize")) {
+        MMReadAdd(ValkeyModule_CreateStringFromLongLong(NULL, (long long)ValkeyModule_DbSize(ctx)));
+    } else if (!strcmp(api, "scan")) {
+        MMReadAdd(ValkeyModule_CreateString(NULL, "(nil)", 5));
+        ValkeyModuleScanCursor *cursor = ValkeyModule_ScanCursorCreate();
+        while (ValkeyModule_Scan(ctx, cursor, MMReadScan, NULL));
+        ValkeyModule_ScanCursorDestroy(cursor);
+    } else if (!strcmp(api, "randomkey")) {
+        int seen = 0;
+        for (int i = 0; i < 1000 && !seen; i++) {
+            ValkeyModuleString *k = ValkeyModule_RandomKey(ctx);
+            if (k == NULL) break;
+            seen = !ValkeyModule_StringCompare(k, mm_read_key);
+            ValkeyModule_FreeString(ctx, k);
+        }
+        MMReadAdd(ValkeyModule_CreateStringFromLongLong(NULL, seen));
+    } else if (!strcmp(api, "call")) {
+        ValkeyModuleCallReply *reply = ValkeyModule_Call(ctx, "GET", "s", mm_read_key);
+        if (reply && ValkeyModule_CallReplyType(reply) == VALKEYMODULE_REPLY_STRING)
+            MMReadAdd(ValkeyModule_CreateStringFromCallReply(reply));
+        else
+            MMReadAdd(ValkeyModule_CreateString(NULL, "(nil)", 5));
+        if (reply) ValkeyModule_FreeCallReply(reply);
+    }
+}
+
+/* mmmod.readin <api> <key>. */
+static int MMReadIn_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    if (argc != 3) return ValkeyModule_WrongArity(ctx);
+    static const char *apis[] = {"openkey", "exists", "dbsize", "scan", "randomkey", "call"};
+    const char *api = ValkeyModule_StringPtrLen(argv[1], NULL);
+    mm_read_api = NULL;
+    for (size_t i = 0; i < sizeof(apis) / sizeof(apis[0]); i++)
+        if (!strcasecmp(api, apis[i])) mm_read_api = apis[i];
+    if (mm_read_api == NULL) return ValkeyModule_ReplyWithError(ctx, "ERR use openkey, exists, dbsize, scan, randomkey or call");
+    if (mm_read_key) ValkeyModule_FreeString(NULL, mm_read_key);
+    mm_read_key = ValkeyModule_CreateStringFromString(NULL, argv[2]);
+    MMReadClear();
+    return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
+}
+
+/* Reply with the result of the last read of mmmod.readin. */
+static int MMReadResult_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    VALKEYMODULE_NOT_USED(argv);
+    if (argc != 1) return ValkeyModule_WrongArity(ctx);
+    ValkeyModule_ReplyWithArray(ctx, mm_read_count);
+    for (int i = 0; i < mm_read_count; i++) ValkeyModule_ReplyWithString(ctx, mm_read_result[i]);
+    return VALKEYMODULE_OK;
 }
 
 /* Keep the value in the module (no key) and replicate the command. */
@@ -229,7 +336,8 @@ static int MMReset_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int 
 
 /* Count each keyspace notification, the notifications of a replicated write and of a merge. Record each notification
  * (no more than MM_KEYEVENTS_MAX), and each "del" notification in the del and flush events. With mmmod.dbsizein
- * notify, call DBSIZE for a key "mmks:*", and start the timer or the thread of mmmod.dbsizein for a key "mmgo:*". */
+ * notify, call DBSIZE for a key "mmks:*", and start the timer or the thread of mmmod.dbsizein for a key "mmgo:*". With
+ * mmmod.readin, read for a key "mmrd:*". */
 static int MMKeyspace_Notification(ValkeyModuleCtx *ctx, int type, const char *event, ValkeyModuleString *key) {
     VALKEYMODULE_NOT_USED(type);
     int db = ValkeyModule_GetSelectedDb(ctx);
@@ -244,6 +352,7 @@ static int MMKeyspace_Notification(ValkeyModuleCtx *ctx, int type, const char *e
     if (merging) mm_notified_merging++;
     if (mm_dbsize_notify && !strncmp(ValkeyModule_StringPtrLen(key, NULL), "mmks:", 5)) MMDbsizeCall(ctx);
     if (mm_dbsize_go && !strncmp(ValkeyModule_StringPtrLen(key, NULL), "mmgo:", 5)) MMDbsizeGo(ctx);
+    if (mm_read_api && !strncmp(ValkeyModule_StringPtrLen(key, NULL), "mmrd:", 5)) MMReadNow(ctx);
     return VALKEYMODULE_OK;
 }
 
@@ -298,7 +407,9 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
         ValkeyModule_CreateCommand(ctx, "mmmod.keyevents", MMKeyEvents_Command, "readonly", 0, 0, 0) == VALKEYMODULE_ERR ||
         ValkeyModule_CreateCommand(ctx, "mmmod.flagsall", MMFlagsAll_Command, "readonly", 0, 0, 0) == VALKEYMODULE_ERR ||
         ValkeyModule_CreateCommand(ctx, "mmmod.dbsizein", MMDbsizeIn_Command, "readonly", 0, 0, 0) == VALKEYMODULE_ERR ||
-        ValkeyModule_CreateCommand(ctx, "mmmod.dbsizeresult", MMDbsizeResult_Command, "readonly", 0, 0, 0) == VALKEYMODULE_ERR)
+        ValkeyModule_CreateCommand(ctx, "mmmod.dbsizeresult", MMDbsizeResult_Command, "readonly", 0, 0, 0) == VALKEYMODULE_ERR ||
+        ValkeyModule_CreateCommand(ctx, "mmmod.readin", MMReadIn_Command, "readonly", 0, 0, 0) == VALKEYMODULE_ERR ||
+        ValkeyModule_CreateCommand(ctx, "mmmod.readresult", MMReadResult_Command, "readonly", 0, 0, 0) == VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;
     if (ValkeyModule_SubscribeToKeyspaceEvents(ctx, VALKEYMODULE_NOTIFY_ALL, MMKeyspace_Notification) != VALKEYMODULE_OK)
         return VALKEYMODULE_ERR;
@@ -315,5 +426,9 @@ int ValkeyModule_OnUnload(ValkeyModuleCtx *ctx) {
     mm_value = NULL;
     MMEventsClear();
     MMKeyEventsClear();
+    MMReadClear();
+    if (mm_read_key) ValkeyModule_FreeString(NULL, mm_read_key);
+    mm_read_key = NULL;
+    mm_read_api = NULL;
     return VALKEYMODULE_OK;
 }

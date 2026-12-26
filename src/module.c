@@ -4398,6 +4398,28 @@ int VM_SelectDb(ValkeyModuleCtx *ctx, int newid) {
     return (retval == C_OK) ? VALKEYMODULE_OK : VALKEYMODULE_ERR;
 }
 
+/* Multi-master: before a module reads or opens the key keyname, apply the pending late frames of the key
+ * (mmOpsFlushPendingKey()), as before a client command with the key. */
+static void moduleMMReadKey(ValkeyModuleCtx *ctx, robj *keyname) {
+    if (!server.mm_ops_pending) return;
+    mmLatencyRun("mm-pending-module", mmOpsFlushPendingKey(ctx->client->db->id, keyname));
+}
+
+/* Multi-master: before a module reads all keys (VM_DbSize(), VM_Scan(), VM_RandomKey()), apply all pending late frames
+ * (mmOpsFlushPendingAll()), as before DBSIZE or SCAN of a client. */
+static void moduleMMReadAll(void) {
+    if (!server.mm_ops_pending) return;
+    mmLatencyRun("mm-pending-module", mmOpsFlushPendingAll());
+}
+
+/* Multi-master: before VM_Call() runs the command of the client c of a module. call() applies the pending late frames
+ * that the command sees (mmOpsFlushPendingClient()), but not inside a write of a peer (rreplay_exec_depth): a module
+ * callback there (a keyspace notification of the write) applies them here, as VM_OpenKey() does. */
+static void moduleMMBeforeCall(client *c) {
+    if (!server.mm_ops_pending) return;
+    if (server.rreplay_exec_depth > 0) mmLatencyRun("mm-pending-module", mmOpsFlushPendingClient(c));
+}
+
 /* Check if a key exists, without affecting its last access time.
  *
  * This is equivalent to calling VM_OpenKey with the mode VALKEYMODULE_READ |
@@ -4405,6 +4427,7 @@ int VM_SelectDb(ValkeyModuleCtx *ctx, int newid) {
  * calling VM_CloseKey on the opened key.
  */
 int VM_KeyExists(ValkeyModuleCtx *ctx, robj *keyname) {
+    moduleMMReadKey(ctx, keyname);
     robj *value = lookupKeyReadWithFlags(ctx->client->db, keyname, LOOKUP_NOTOUCH);
     return (value != NULL);
 }
@@ -4468,6 +4491,7 @@ ValkeyModuleKey *VM_OpenKey(ValkeyModuleCtx *ctx, robj *keyname, int mode) {
     flags |= (mode & VALKEYMODULE_OPEN_KEY_NOEXPIRE ? LOOKUP_NOEXPIRE : 0);
     flags |= (mode & VALKEYMODULE_OPEN_KEY_NOEFFECTS ? LOOKUP_NOEFFECTS : 0);
 
+    moduleMMReadKey(ctx, keyname);
     if (mode & VALKEYMODULE_WRITE) {
         value = lookupKeyWriteWithFlags(ctx->client->db, keyname, flags);
         if (value && bgIteration_isEntryInuse(value)) return NULL;
@@ -4678,11 +4702,13 @@ void VM_ResetDataset(int restart_aof, int async) {
 
 /* Returns the number of keys in the current db. */
 unsigned long long VM_DbSize(ValkeyModuleCtx *ctx) {
+    moduleMMReadAll();
     return dbSize(ctx->client->db);
 }
 
 /* Returns a name of a random key, or NULL if current db is empty. */
 ValkeyModuleString *VM_RandomKey(ValkeyModuleCtx *ctx) {
+    moduleMMReadAll();
     robj *key = dbRandomKey(ctx->client->db);
     autoMemoryAdd(ctx, VALKEYMODULE_AM_STRING, key);
     return key;
@@ -7228,6 +7254,7 @@ static void moduleCallCommandHelper(ValkeyModuleCtx *ctx, client *c, robj **argv
      * blocks on keys, unblockClientOnKey will reprocess it on unblock. */
     c->flag.pending_command = 1;
     replyBlockingBeforeModuleCall(c);
+    moduleMMBeforeCall(c);
     call(c, call_flags);
     replyBlockingAfterModuleCall(c);
 
@@ -12568,6 +12595,7 @@ int VM_Scan(ValkeyModuleCtx *ctx, ValkeyModuleScanCursor *cursor, ValkeyModuleSc
         return 0;
     }
     int ret = 1;
+    moduleMMReadAll();
     ScanCBData data = {ctx, privdata, fn};
     cursor->cursor = dbScan(ctx->client->db, cursor->cursor, moduleScanCallback, &data);
     if (cursor->cursor == 0) {

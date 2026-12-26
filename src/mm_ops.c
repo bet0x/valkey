@@ -194,6 +194,7 @@ typedef struct mmoSaved {
     mmoSavedKey *keys;
     int nkeys;
     int all_db;
+    struct mmoSaved *prev;
 } mmoSaved;
 
 static struct {
@@ -261,6 +262,7 @@ static struct {
     unsigned long wait_threads;
     unsigned long keyspace_modules;
     unsigned long long module_waits;
+    unsigned long long module_reads;
 } mmo = {.hold_timer = -1, .rewind_direct = 1};
 
 static void mmoMarkRaise(const char *mk, size_t len, uint64_t ts);
@@ -4471,6 +4473,39 @@ void mmOpsFlushPendingFor(struct serverCommand *cmd, robj **argv, int argc, int 
     mmoFlushKeysOf(cmd, argv, argc, dbid, 1);
 }
 
+/* A module reads the key key of the database dbid (RM_OpenKey(), RM_KeyExists()): apply the pending frames of the key
+ * first, as before a client command with the key (mmoFlushKeysOf()). Before, a module callback out of a client command
+ * (cron, expire, eviction, a keyspace notification of a replayed write) read the value without the late frames that
+ * the node got. The cost is the rewind of one key, as for a client command. In a keyspace notification of a write the
+ * rewind runs inside the write, also a pending full write of the key (replicationMMApplyPendingWrite() keeps the state
+ * of the outer write apart, mmOpsRestoreNewer() its wrap); not in the runs of a rewind (mmo.applying). */
+void mmOpsFlushPendingKey(int dbid, robj *key) {
+    if (!server.mm_ops_pending || mmo.applying || isPausedActions(PAUSE_ACTION_REPLICA)) return;
+    mmoKey *k = mmoKeyGet(dbid, key, 0);
+    if (k == NULL || k->npend == 0 || k->busy) return;
+    int unit = server.execution_nesting == 0;
+    if (unit) enterExecutionUnit(1, 0);
+    mmoKeyFlush(k);
+    mmoKeyDropIfEmpty(k);
+    mmo.module_reads++;
+    if (unit) {
+        exitExecutionUnit();
+        postExecutionUnitOperations();
+    }
+}
+
+/* A module reads all keys (RM_DbSize(), RM_Scan(), RM_RandomKey()), or calls a command that can use any key in a write
+ * of a peer (RM_Call(), call() applies none there): apply all pending frames first, as before such a client command
+ * (mmoFlushForCommand()). A module that is not static keeps the node in the drain mode (mmOpsKeyspaceModule()): in
+ * its own commands, timers and thread locks no frame is pending, and in other callbacks at most the frames of one
+ * input batch. */
+void mmOpsFlushPendingAll(void) {
+    if (!server.mm_ops_pending || mmo.applying || isPausedActions(PAUSE_ACTION_REPLICA)) return;
+    if (mmo.pending == NULL || listLength(mmo.pending) == 0) return;
+    mmo.module_reads++;
+    mmOpsFlushPending();
+}
+
 /* Apply MMOP of an RREPLAY frame. A write that is not newer than the full write of its target is lost.
  * Return 1 if the write was applied or waits to apply (mmoQueue()), 0 if it was lost or the log has it, -1 if the frame
  * is not valid. */
@@ -4713,6 +4748,7 @@ static mmoSaved *mmoSavedStart(mmoSaved *s) {
         zfree(s);
         return NULL;
     }
+    s->prev = mmo.wrap;
     mmo.wrap = s;
     return s;
 }
@@ -4804,7 +4840,7 @@ static void mmoRetypeTake(mmoKey *k, mmoSavedKey *sk) {
 void mmOpsRestoreNewer(void *saved) {
     mmoSaved *s = saved;
     if (s == NULL) return;
-    if (mmo.wrap == s) mmo.wrap = NULL;
+    if (mmo.wrap == s) mmo.wrap = s->prev;
     server.rreplay_exec_depth++;
     for (int i = 0; i < s->nkeys; i++) {
         mmoSavedKey *sk = &s->keys[i];
@@ -6300,12 +6336,13 @@ char *mmOpsInfo(char *info) {
                         "mm_ops_batch_rewinds_direct:%llu\r\n"
                         "mm_ops_drain_waits:%llu\r\n"
                         "mm_ops_module_waits:%llu\r\n"
-                        "mm_ops_keyspace_modules:%lu\r\n",
+                        "mm_ops_keyspace_modules:%lu\r\n"
+                        "mm_ops_module_reads:%llu\r\n",
                         mmOpsKeyCount(), mmo.entries, mmo.rewinds, mmo.key_rewinds, mmo.undone, mmo.lost, mmo.gc_removed, mmo.commuted, mmo.scanned, mmo.folds,
                         mmo.folded, (unsigned long long)mmo.gc_floor, mmo.summed, mmo.batches, mmo.batched, mmo.key_folds,
                         mmo.folds_below_floor, mmOpsGcMarkCount(), mmo.pending ? listLength(mmo.pending) : 0UL, mmo.held_keys,
                         mmo.holds, mmo.key_folds_direct, mmo.peer_folds_direct, mmo.emits_skipped,
                         (unsigned long long)mmo.free_n, mmo.rewinds_direct, mmo.rewind_records, mmo.rewind_replays,
                         mmo.rewind_replay_errors, mmo.batch_rewinds_direct, mmo.drain_waits, mmo.module_waits,
-                        mmo.keyspace_modules);
+                        mmo.keyspace_modules, mmo.module_reads);
 }

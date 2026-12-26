@@ -45,6 +45,8 @@ void mmListMissingKeyDeleted(struct serverDb *db, struct serverObject *key);
 void mmListExpireChanged(struct serverDb *db, struct serverObject *key);
 void mmListAlsoPropagated(uint64_t ts);
 void mmListResolvePending(uint64_t ts, const char *tie_break);
+void *mmListPendingSave(void);
+void mmListPendingRestore(void *saved);
 void mmListUnitEnd(void);
 void mmListResolveKey(const char *mvcc_key, size_t len);
 void mmListLoadDone(void);

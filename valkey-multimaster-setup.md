@@ -636,7 +636,11 @@ Other fields (among others):
   pending frame, and another callback (cron, expire, eviction, a command without keys such as INFO) applies in one
   step at most the late frames that the links read in one event loop turn. The cost while frames are pending on a node
   with modules: a key with a long log gets one rewind for each input batch with late frames of it, and the clients
-  wait about the time of the rewinds. INFO does not wait: its `keyspace` section shows the data without the pending
+  wait about the time of the rewinds. A module that reads keys with the module API sees the pending frames as a
+  client command does: `RM_OpenKey()` and `RM_KeyExists()` apply the pending frames of the key first (the rewind of
+  one key), and `RM_DbSize()`, `RM_Scan()` and `RM_RandomKey()` apply all pending frames first, also in a keyspace
+  notification of a write of a peer, where `RM_Call()` applies them too (a pending write of another key then applies
+  inside that write). `mm_ops_module_reads` counts these reads that applied frames. INFO does not wait: its `keyspace` section shows the data without the pending
   frames (`mm_ops_pending_keys` keys still have frames to apply)
 - `mm_ops_held_keys`, `mm_ops_holds`: pending keys on hold now, and holds since the start. In a catch-up the late
   frames of a key with a long log (a rewind of more than 32768 newer entries) come in many input batches; the key
@@ -693,7 +697,7 @@ With `latency-monitor-threshold` above 0, a multi-master node also records the t
 `LATENCY LATEST` and `LATENCY HISTORY`, so a slow client reply shows the step that stopped the event loop:
 `mm-eventloop` (the longest stop of one turn of the event loop: the whole turn, or for a turn with a step that polls the events itself, such as a load, a full sync with merge or a busy script, the longest time between two polls), `mm-eventloop-blocked` (the whole time of such a turn), `mm-link-input` (the input of the peer and primary links in one turn),
 `mm-pending-slice` (the pending keys at the start of a turn), `mm-pending-client` (the pending frames that a client
-command applies first), `mm-gc-cron` (the GC step, with its parts `mm-gc-replica-ops`, `mm-gc-feed`, `mm-gc-fold`,
+command applies first), `mm-pending-module` (the pending frames that a read of the module API applies first), `mm-gc-cron` (the GC step, with its parts `mm-gc-replica-ops`, `mm-gc-feed`, `mm-gc-fold`,
 `mm-gc-key-clocks`, `mm-gc-elems`, `mm-gc-lists`, `mm-gc-ops`), `mm-switch-cron`, `mm-epoch-cron`,
 `mm-replication-cron`, `mm-content-cron`, `mm-flow-cron` (the other periodic steps), and `mm-merge-gap` (the time between two turns of the event loop in a full sync with
 merge). Without multi-master these events do not occur.

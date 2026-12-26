@@ -5677,4 +5677,54 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         assert_equal OK [$M debug mm-ops-rewind-direct 1]
         $M config set latency-monitor-threshold 0
     }
+
+    # A module reads keys with the module API in a keyspace notification of a replicated write that comes in the input
+    # batch of late frames (tests/modules/mm_module.c, mmmod.readin): ValkeyModule_OpenKey, KeyExists, DbSize, Scan,
+    # RandomKey, and Call of GET (call() applies no pending frame inside a write of a peer). Before, each read saw the
+    # keys without the late frames that the node got before the write. Now a read of one key applies the pending frames
+    # of the key, and a read of all keys applies all pending frames, so each read sees the final data: o:dr0 with its
+    # late SETRANGE, and no o:dx (a late SETRANGE and a newer DEL of o:dx wait in its pending entries, and the DEL
+    # applies in the notification inside the write).
+    test {MM ops: a module that reads keys in a keyspace notification of a replicated write sees the pending late frames} {
+        assert_equal OK [$M debug mm-ops-rewind-direct 0]
+        $M module load [file normalize tests/modules/mm_module.so]
+        set go [expr {$::mmo_sl_t + 2000000}]
+        set reads [mmo_counter mm_ops_module_reads]
+        set got {}
+        set want {}
+        set i 0
+        foreach {api key} {openkey o:dr0 exists o:dx dbsize o:dx scan o:dx randomkey o:dx call o:dr0} {
+            set t [expr {$::mmo_sl_t + 3000000 + 1000000 * $i}]
+            set frames [list "$t SET KEY [string repeat a 32]"]
+            for {set j 1} {$j <= 200} {incr j} {lappend frames "[expr {$t + 10 * $j}] OP APPEND x"}
+            mmo_apply_bulk o:dx $frames
+            assert_equal OK [$M mmmod.readin $api $key]
+            set extra [list o:dx "[expr {$t + 5}] OP SETRANGE 0 q" o:dx "[expr {$t + 100000}] DEL KEY" mmrd:$api "[incr go] SET KEY 1"]
+            lassign [mmo_dr_send 2 [list [expr {1005 + 10 * $i}] [expr {300 + $i}] r$i] o:dr $extra 0] c rids
+            wait_for_condition 300 10 {[llength [$M mmmod.readresult]] > 0 && [s mm_ops_pending_keys] == 0} else {
+                fail "the $api read did not run"
+            }
+            mm_peer_acks $c $rids
+            $c close
+            set res [$M mmmod.readresult]
+            switch $api {
+                openkey - call {set seen [expr {[$M get o:dr0] eq [lindex $res 0]}]}
+                exists - randomkey {set seen [expr {[lindex $res 0] == 0}]}
+                dbsize {set seen [expr {[$M dbsize] == [lindex $res 0]}]}
+                scan {
+                    set seen [expr {[lindex $res 0] eq "(nil)" && [lsort [$M keys *]] eq [lsort -unique [lrange $res 1 end]]}]
+                }
+            }
+            lappend got "$api:$seen"
+            lappend want "$api:1"
+            assert_equal 0 [$M exists o:dx]
+            $M del mmrd:$api
+            incr i
+        }
+        assert_equal $want $got
+        assert_morethan_equal [expr {[mmo_counter mm_ops_module_reads] - $reads}] 5
+        assert_equal OK [$M module unload mmmod]
+        assert_equal OK [$M debug mm-ops-check]
+        assert_equal OK [$M debug mm-ops-rewind-direct 1]
+    }
 }

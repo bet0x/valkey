@@ -12622,6 +12622,7 @@ static void mvccExecFieldTtl(int dbid, robj *keyobj, sds name, long long expire)
 }
 
 static uint64_t mvcc_fttl_epoch = 0;
+static uint64_t mvcc_fttl_epochs = 0;
 
 /* Give a field the TTL of its field TTL register, as in clock order at the clock of the register: a field that is
  * there gets the TTL of the register (HPEXPIREAT or HPERSIST, the AOF gets it); a missing field stays missing. Keep in
@@ -31961,7 +31962,7 @@ static int rreplayApplyPayload(client *c, struct serverCommand *payload_cmd, rob
     }
     int old_trim = dbid >= 0 && payload_argc >= 2 && mvccIsOldStreamTrim(payload_cmd, payload_argv, payload_argc);
     void *ops_saved = NULL;
-    mvcc_fttl_epoch++;
+    mvcc_fttl_epoch = ++mvcc_fttl_epochs;
     if (mvcc_ts > 0 && mvccIsFlushCommand(payload_cmd))
         ops_saved = mmOpsSaveNewerDb(payload_cmd->proc == flushallCommand ? -1 : (int)dbid, mvcc_ts, replay_tie_break);
     else if (mvcc_ts > 0 && dbid >= 0)
@@ -31995,10 +31996,25 @@ static int rreplayQueuePayload(client *c, struct serverCommand *cmd, robj **argv
 }
 
 /* Apply a payload that waited in the pending entries of its key (mmOpsQueueWrite()), at its clock in the rewind of the
- * key (mm_ops.c, mmoKeyFlush()), with the rules of a payload of a frame. Return 0 if the payload is not valid. */
+ * key (mm_ops.c, mmoKeyFlush()), with the rules of a payload of a frame. Return 0 if the payload is not valid.
+ * The rewind can run inside another write: a module that reads a key with pending late frames in a keyspace
+ * notification of a replayed write or of a client write (mmOpsFlushPendingKey()). The state of the outer write (its
+ * TTL note, its field TTL epoch and its list keys that wait for a base clock) stays apart from this payload. */
 int replicationMMApplyPendingWrite(robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break) {
     struct serverCommand *cmd = lookupCommand(argv, argc);
+    sds note_key = mvcc_ttl_note.key;
+    int note_dbid = mvcc_ttl_note.dbid;
+    long long note_ttl = mvcc_ttl_note.ttl;
+    uint64_t epoch = mvcc_fttl_epoch;
+    void *lists = mmListPendingSave();
+    mvcc_ttl_note.key = NULL;
     int r = cmd ? rreplayApplyPayload(NULL, cmd, argv, argc, dbid, ts, tie_break) : RREPLAY_APPLY_ERR;
+    mmListPendingRestore(lists);
+    mvcc_fttl_epoch = epoch;
+    sdsfree(mvcc_ttl_note.key);
+    mvcc_ttl_note.key = note_key;
+    mvcc_ttl_note.dbid = note_dbid;
+    mvcc_ttl_note.ttl = note_ttl;
     if (r == RREPLAY_APPLY_ERR) serverLog(LL_WARNING, "A pending replayed write is not valid: %s", (char *)objectGetVal(argv[0]));
     return r != RREPLAY_APPLY_ERR;
 }
