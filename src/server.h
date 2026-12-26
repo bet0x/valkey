@@ -2912,9 +2912,9 @@ struct valkeyServer {
     int mm_expire_hold;                                          /* > 0: a replayed write holds the lazy expire of some keys (replicationMMExpireHeld()). */
     int mm_field_expire_hold;                                    /* > 0: hash fields do not expire by time (a field TTL register, spec 017). */
     unsigned long long rreplay_relay_tree_skipped;               /* Relays to an upstream that the link-state tree of the origin made unnecessary. */
-    long long mvcc_rdb_clock_max_entries;                        /* Configurable cap for persisted MVCC key clocks in RDB AUX. */
+    long long mvcc_rdb_clock_max_entries;                        /* Deprecated, no effect: each RDB has all key clocks. */
     long long mvcc_tombstone_max_age;                            /* Seconds. MVCC clocks of deleted keys and elements older than this are removed. 0: never. */
-    unsigned long long mvcc_rdb_clock_entries_dropped_last_save; /* Last RDB save: valid MVCC entries omitted by cap. */
+    unsigned long long mvcc_rdb_clock_entries_dropped_last_save; /* Deprecated, always 0: no save drops key clocks. */
     char *primary_user;                                          /* AUTH with this user and primary_auth with primary */
     sds primary_auth;                                            /* AUTH with this password with primary */
     char *primary_host;                                          /* Hostname of primary */
@@ -4181,6 +4181,7 @@ typedef struct mmHealth {
 void replicationMMHealth(mmHealth *h);
 int replicationMMRestartRepairDefersChildren(void);
 int replicationMMDigestCheck(char **err);
+int replicationMMDebugDropKeyClock(int dbid, robj *keyobj);
 void replicationMMDigestToggle(sds mvcc_key, uint64_t h);
 uint64_t replicationMMKeyClockTerm(sds mk);
 uint64_t replicationMMKeyClockTermOf(sds mk, uint64_t *clock);

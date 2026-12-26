@@ -594,6 +594,9 @@ void debugCommand(client *c) {
             "    Multi-master: drop the next <count> frames of the replication stream of the primary without a process (a stream that",
             "    does not bring them), as a lost frame: from the first dropped frame on, the stream of the primary raises no data",
             "    cover until the next full sync. 0: off.",
+            "MM-KEYCLOCK-DROP <key> [<key> ...]",
+            "    Multi-master: remove the key clocks of existing keys of the current database, as the load of an RDB of an older",
+            "    version that a save cut to its newest key clocks. Returns the count of removed key clocks.",
             "MM-MERGE-COVER-OFF <0|1>",
             "    Multi-master: 1: send no data covers with PSYNC, so a full sync with merge from a peer has all keys.",
             "MM-MERGE-PER-KEY <0|1>",
@@ -854,6 +857,10 @@ void debugCommand(client *c) {
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "mm-merge-cover-off") && c->argc == 3) {
         server.debug_mm_merge_cover_off = atoi(objectGetVal(c->argv[2])) != 0;
         addReply(c, shared.ok);
+    } else if (!strcasecmp(objectGetVal(c->argv[1]), "mm-keyclock-drop") && c->argc >= 3) {
+        long long removed = 0;
+        for (int j = 2; j < c->argc; j++) removed += replicationMMDebugDropKeyClock(c->db->id, c->argv[j]);
+        addReplyLongLong(c, removed);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "mm-merge-per-key") && c->argc == 3) {
         server.debug_mm_merge_per_key = atoi(objectGetVal(c->argv[2])) != 0;
         addReply(c, shared.ok);

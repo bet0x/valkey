@@ -49,7 +49,10 @@ Implemented behavior in this branch includes:
    not in the content digest: each node expires it at its own time. The digest does not have the values of strings or
    of list elements. `DEBUG MM-DIGEST-CHECK` (with `enable-debug-command`) computes the digest again from the data and
    compares it with the kept digest (during a full sync merge it replies with the error "a merge is in progress"). With
-   `mm-divergence-repair yes` a divergence starts a full sync with merge in the two directions; if the digests are still
+   `mm-divergence-repair yes` (the default) a divergence starts a full sync with merge in the two directions (all keys,
+   no filter by covers; the newer clock of each key wins, so a node that lacks the key clocks of some keys gets them);
+   with `no` the node only reports it, and `CONFIG SET mm-divergence-repair yes` later starts the repair at the next
+   check. If the digests are still
    different when that repair ends (a lost ask or a stopped sync), the node asks again after `mm-divergence-confirm-time`
    seconds, two times longer after each new round (at most 64 times), and `mm_divergence_repairs` counts each ask. Each node removes old tombstones in its own order, so a difference is a divergence
    only when the GC of both nodes has no work (`mvcc_gc_busy:0`) and both GCs removed the same tombstones: each node removes a tombstone at its own GC cutoff, so the nodes send their cutoff and the clock of the newest removed tombstone (`REPLCONF mm-gc`, `gc_settled=` on `mm_origin_N`). The GC scans the clock tables on each `hz` tick in a
@@ -165,7 +168,7 @@ multi-master-ops-max-entries 10000000
 multi-master-ops-key-max-entries 100000
 # Convergence check.
 mm-divergence-confirm-time 10
-mm-divergence-repair no
+mm-divergence-repair yes
 # Set a different ID on each node if the node starts from a copy of the RDB or AOF files of another node.
 # multi-master-origin-id ""
 ```
@@ -1003,10 +1006,15 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
     active replica without multi-master applies the frames as before. An active replica without multi-master applies the
     frames as before also when it is a replica of a multi-master node. A replica of an older version answers an error
     to `MVCCSTATE RULES` and applies the frames as before: upgrade the replicas with their primary.
-    The RDB and the AOF base of a replica have all key clocks: `mvcc-rdb-clock-max-entries` applies only to an RDB
-    snapshot (BGSAVE, SAVE, save points) of a multi-master node (0: no limit, the file has all key clocks; default
-    200000). The RDB of a `SHUTDOWN` and the RDB base of an AOF rewrite of a multi-master node have all key clocks too:
-    after a clean restart it continues with a partial sync to its primary (note 29). A replica has no restart repair and
+    Each RDB and each AOF base has all key clocks: the RDB of a replica, of a `SHUTDOWN`, of an AOF rewrite and of a
+    full sync, and also an RDB snapshot (BGSAVE, SAVE, save points) of a multi-master node. `mvcc-rdb-clock-max-entries`
+    is deprecated and has no effect (the config is accepted, so an old config file starts; INFO
+    `mvcc_rdb_clock_entries_dropped_last_save` stays 0). An older version kept only the newest key clocks in a snapshot
+    of a multi-master node: after a restart from it (a crash, `kill -9`, `SHUTDOWN NOSAVE`) the restart repair merged
+    only the keys with writes after the save, so the older keys stayed without a clock, and the digest of the node
+    stayed different from its peers with the same frames and the same data (`mm_status:diverged`) until a repair of the
+    divergence (`mm-divergence-repair`, on by default). After a clean restart a node continues with a partial sync to
+    its primary (note 29). A replica has no restart repair and
     can continue with a partial sync after a restart from its RDB or AOF, so each key needs its clock there: else a
     stale frame that the primary relays applies on the replica. Cost: the key clocks go in AUX fields `mvcc-kc-<n>` of
     about 64 KB, each compressed as one value (with `rdbcompression yes`): about 15 bytes for each key clock with its

@@ -1432,53 +1432,6 @@ static int mvccPersistEntryCompare(const mvccPersistEntry *a, const mvccPersistE
     return mvccPersistKeyCompare(a->key, b->key);
 }
 
-static void mvccPersistEntrySwap(mvccPersistEntry *a, mvccPersistEntry *b) {
-    mvccPersistEntry tmp = *a;
-    *a = *b;
-    *b = tmp;
-}
-
-/* Min-heap ordered by recency, so root is the oldest persisted candidate. */
-static void mvccPersistHeapSiftUp(mvccPersistEntry *heap, unsigned long idx) {
-    while (idx > 0) {
-        unsigned long parent = (idx - 1) / 2;
-        if (mvccPersistEntryCompare(&heap[idx], &heap[parent]) >= 0) break;
-        mvccPersistEntrySwap(&heap[idx], &heap[parent]);
-        idx = parent;
-    }
-}
-
-static void mvccPersistHeapSiftDown(mvccPersistEntry *heap, unsigned long size, unsigned long idx) {
-    while (1) {
-        unsigned long left = (2 * idx) + 1;
-        unsigned long right = left + 1;
-        unsigned long smallest = idx;
-        if (left < size && mvccPersistEntryCompare(&heap[left], &heap[smallest]) < 0) {
-            smallest = left;
-        }
-        if (right < size && mvccPersistEntryCompare(&heap[right], &heap[smallest]) < 0) {
-            smallest = right;
-        }
-        if (smallest == idx) break;
-        mvccPersistEntrySwap(&heap[idx], &heap[smallest]);
-        idx = smallest;
-    }
-}
-
-/* Keep the cap newest entries in a min-heap: add the candidate, or replace the oldest entry if the candidate is newer. */
-static void mvccPersistHeapPushOrReplace(mvccPersistEntry *heap, unsigned long *size, unsigned long cap, mvccPersistEntry candidate) {
-    if (heap == NULL || size == NULL || cap == 0) return;
-    if (*size < cap) {
-        heap[*size] = candidate;
-        mvccPersistHeapSiftUp(heap, *size);
-        (*size)++;
-        return;
-    }
-    if (mvccPersistEntryCompare(&candidate, &heap[0]) <= 0) return;
-    heap[0] = candidate;
-    mvccPersistHeapSiftDown(heap, *size, 0);
-}
-
 static int mvccPersistEntrySortDesc(const void *a, const void *b) {
     const mvccPersistEntry *ea = a;
     const mvccPersistEntry *eb = b;
@@ -1486,21 +1439,6 @@ static int mvccPersistEntrySortDesc(const void *a, const void *b) {
     if (cmp < 0) return 1;
     if (cmp > 0) return -1;
     return 0;
-}
-
-/* The number of key clocks (the newest) that a save keeps. A save for replication keeps all clocks. A save on disk of
- * an active multi-master node keeps mvcc-rdb-clock-max-entries clocks (0 means no limit) only if a restart from it
- * repairs with a full sync with merge, which gives the keys their clocks again: a snapshot (BGSAVE, SAVE, save points)
- * is used only after a crash or SHUTDOWN NOSAVE. The RDB of a shutdown and the RDB base of an AOF rewrite keep all
- * clocks: after a clean restart the node continues the stream of its primary with a PSYNC, and on a key without a
- * clock a stale frame applies. Each other node keeps all clocks: a replica has no such repair and can continue with a
- * partial sync after a restart from its RDB or AOF. */
-static unsigned long mvccPersistClockCap(int rdbflags, unsigned long count) {
-    if ((rdbflags & (RDBFLAGS_REPLICATION | RDBFLAGS_SHUTDOWN | RDBFLAGS_AOF_PREAMBLE)) || !(server.active_replica && server.multi_master))
-        return count;
-    if (server.mvcc_rdb_clock_max_entries <= 0) return count;
-    unsigned long long configured_cap = (unsigned long long)server.mvcc_rdb_clock_max_entries;
-    return configured_cap > ULONG_MAX ? ULONG_MAX : (unsigned long)configured_cap;
 }
 
 static int rdbSaveInfoEnsureMastersCapacity(rdbSaveInfo *rsi, int count) {
@@ -2006,7 +1944,10 @@ int rdbSaveInfoReplAuxFields(rio *rdb, rdbSaveInfo *rsi) {
     return 1;
 }
 
-/* Save a few default AUX fields with information about the RDB generated. */
+/* Save a few default AUX fields with information about the RDB generated. With a rdbSaveInfo, also the key clocks of
+ * all keys (newest first), in each kind of save: a key without its clock in an RDB of a multi-master node has another
+ * digest than on its peers after a load, and no merge of a restart repair gives the clock back (the peers know that the
+ * node has the writes of the key). mvcc-rdb-clock-max-entries is deprecated and has no effect. */
 int rdbSaveInfoAuxFields(rio *rdb, int rdbflags, rdbSaveInfo *rsi) {
     int redis_bits = (sizeof(void *) == 8) ? 64 : 32;
     int aof_base = (rdbflags & RDBFLAGS_AOF_PREAMBLE) != 0;
@@ -2025,61 +1966,40 @@ int rdbSaveInfoAuxFields(rio *rdb, int rdbflags, rdbSaveInfo *rsi) {
         if (replicationMVCCSaveOpsAuxFields(rdb) == -1) return -1;
         unsigned long mvcc_count = replicationMMKeyClockCount(server.mvcc_key_clock);
         if (rdbSaveAuxFieldStrInt(rdb, "mvcc-keys-count", mvcc_count) == -1) return -1;
-        server.mvcc_rdb_clock_entries_dropped_last_save = 0;
         if (mvcc_count) {
-            unsigned long cap = mvccPersistClockCap(rdbflags, mvcc_count);
-            unsigned long heap_cap = min(cap, mvcc_count);
-            mvccPersistEntry *heap = heap_cap ? zmalloc(sizeof(*heap) * heap_cap) : NULL;
-            unsigned long heap_size = 0;
-            unsigned long valid_entries = 0;
+            mvccPersistEntry *entries = zmalloc(sizeof(*entries) * mvcc_count);
+            unsigned long n = 0;
 
             dictIterator di;
             dictInitIterator(&di, server.mvcc_key_clock);
             dictEntry *de;
 
-            while ((de = dictNext(&di)) != NULL) {
+            while ((de = dictNext(&di)) != NULL && n < mvcc_count) {
                 sds mvcc_key = dictGetKey(de);
                 uint64_t *clockp = dictGetVal(de);
                 if (mvcc_key == NULL || clockp == NULL || *clockp == 0) continue;
                 if (!replicationMMRdbFilterKeep(mvcc_key)) continue;
-                valid_entries++;
-
-                mvccPersistEntry candidate = {
+                entries[n++] = (mvccPersistEntry){
                     .key = mvcc_key,
                     .ts = *clockp,
                     .tie_break = replicationMMKeyClockEntryTieBreak(de),
                 };
-                mvccPersistHeapPushOrReplace(heap, &heap_size, heap_cap, candidate);
             }
 
-            if (heap_size > 1) {
-                qsort(heap, heap_size, sizeof(*heap), mvccPersistEntrySortDesc);
-            }
+            if (n > 1) qsort(entries, n, sizeof(*entries), mvccPersistEntrySortDesc);
 
             mvccKcBatch batch = {.body = sdsempty(), .id = 0};
             int rc = 0;
-            for (unsigned long i = 0; i < heap_size && rc != -1; i++) {
-                const char *tie_break = heap[i].tie_break;
+            for (unsigned long i = 0; i < n && rc != -1; i++) {
                 if (rsi->mvcc_kc_compat)
-                    rc = mvccSaveKeyClockCompat(rdb, i, heap[i].key, heap[i].ts, tie_break);
+                    rc = mvccSaveKeyClockCompat(rdb, i, entries[i].key, entries[i].ts, entries[i].tie_break);
                 else
-                    rc = mvccKcBatchAdd(rdb, &batch, heap[i].key, heap[i].ts, tie_break);
+                    rc = mvccKcBatchAdd(rdb, &batch, entries[i].key, entries[i].ts, entries[i].tie_break);
             }
             if (rc != -1) rc = mvccKcBatchFlush(rdb, &batch);
             sdsfree(batch.body);
-            if (rc == -1) {
-                zfree(heap);
-                return -1;
-            }
-
-            if (valid_entries > heap_size) {
-                server.mvcc_rdb_clock_entries_dropped_last_save = valid_entries - heap_size;
-                serverLog(LL_WARNING,
-                          "Truncated MVCC clock persistence to %lu entries (had %lu valid)",
-                          heap_size, valid_entries);
-            }
-
-            if (heap) zfree(heap);
+            zfree(entries);
+            if (rc == -1) return -1;
         }
 
         if (replicationMVCCSaveAuxFields(rdb) == -1) return -1;

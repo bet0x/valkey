@@ -14894,6 +14894,18 @@ static void mvccRemoveKeyClock(sds mvcc_key) {
     mvccKcDelete(server.mvcc_key_clock, mvcc_key);
 }
 
+/* DEBUG MM-KEYCLOCK-DROP: remove the key clock of an existing key, as the load of an RDB that a save of an older version
+ * cut to its newest key clocks (mvcc-rdb-clock-max-entries). The data stays, so a peer with the key clock has another
+ * digest at the same progress. Return 1 if the key had a key clock. */
+int replicationMMDebugDropKeyClock(int dbid, robj *keyobj) {
+    if (dbFind(server.db[dbid], objectGetVal(keyobj)) == NULL) return 0;
+    sds mk = mvccComposeKey(dbid, keyobj);
+    int had = mvccKcClock(server.mvcc_key_clock, mk) != NULL;
+    if (had) mvccRemoveKeyClock(mk);
+    sdsfree(mk);
+    return had;
+}
+
 /* The keys with MVCC state in a slot (a key clock, an element entry or both), as copies. Cluster mode only. */
 static sds *mvccSlotStateKeys(int slot, size_t *count) {
     *count = 0;

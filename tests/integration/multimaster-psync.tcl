@@ -935,3 +935,125 @@ start_server [list overrides [concat $mm_sw_conf {hz 1}]] {
     }
 }
 }
+
+# A mixed write load on each node of nodes (tags: a b c): shared strings, own strings, keys with a short and a long
+# TTL, hashes with field TTLs, lists, counters and a set.
+proc mm_kc_load {nodes tags prefix rounds} {
+    for {set i 0} {$i < $rounds} {incr i} {
+        foreach n $nodes t $tags {
+            $n set $prefix:s:[expr {$i % 50}] $t$i
+            $n set $prefix:own:$t:$i v$i
+            $n set $prefix:t:$t:$i v px 300
+            $n set $prefix:tl:$t:$i v ex 600
+            set hk $prefix:h:[expr {$i % 20}]
+            $n hset $hk f$t $i x$t $i y$t $i
+            $n hexpire $hk 600 FIELDS 1 x$t
+            $n hpexpire $hk 300 FIELDS 1 y$t
+            $n lpush $prefix:l:[expr {$i % 10}] $t$i
+            $n ltrim $prefix:l:[expr {$i % 10}] 0 20
+            $n incrby $prefix:c:[expr {$i % 5}] 1
+            $n sadd $prefix:set $t[expr {$i % 30}]
+        }
+    }
+}
+
+# Return 1 if the nodes processed the same frames and have the same data, the same MM digest and the same count of
+# key clocks.
+proc mm_kc_equal {nodes} {
+    set first [lindex $nodes 0]
+    foreach n [lrange $nodes 1 end] {
+        foreach f {mm_applied_digest mm_digest mvcc_key_clock_entries} {
+            if {[status $n $f] ne [status $first $f]} { return 0 }
+        }
+        if {[$n debug digest] ne [$first debug digest]} { return 0 }
+    }
+    return 1
+}
+
+proc mm_kc_state {nodes} {
+    lmap n $nodes {list [status $n mm_digest] [status $n mm_applied_digest] [status $n mvcc_key_clock_entries] [status $n mm_status]}
+}
+
+# A 3-node mesh with the primaries of the report of a divergence after a restart (the primary of A is B, the primary of
+# B and C is A), a mixed write load on all nodes, then a BGSAVE of C (a snapshot, with a low mvcc-rdb-clock-max-entries
+# that older versions applied to it) and a crash of C. The restart repair of C merges the writes after the snapshot from
+# its upstreams. The snapshot has all key clocks, so the three nodes get the same MM digest again and find no divergence.
+# A save that cut the key clocks left keys without a clock on C: the same frames and the same data, but another digest
+# for good (no merge of the restart repair sends these keys, the peers know that C has their writes).
+start_server [list tags {"repl external:skip"} overrides [concat $mm_sw_conf {mvcc-rdb-clock-max-entries 10 mm-divergence-confirm-time 2}]] {
+start_server [list overrides [concat $mm_sw_conf {mvcc-rdb-clock-max-entries 10 mm-divergence-confirm-time 2}]] {
+start_server [list overrides [concat $mm_sw_conf {mvcc-rdb-clock-max-entries 10 mm-divergence-confirm-time 2}]] {
+    set A [srv -2 client]
+    set B [srv -1 client]
+    set C [srv 0 client]
+    set ap [srv -2 port]
+    set bp [srv -1 port]
+    set cp [srv 0 port]
+    set h [srv 0 host]
+    mm_sw_mesh $A $B $C $h $ap $bp $cp
+
+    test {MM restart: a crash restart from an RDB snapshot keeps all key clocks, so the MM digests of the mesh match again} {
+        mm_kc_load [list $A $B $C] {a b c} kc 200
+        wait_for_condition 200 100 {
+            [mm_kc_equal [list $A $B $C]]
+        } else {
+            fail "the mesh did not converge before the snapshot: [mm_kc_state [list $A $B $C]]"
+        }
+        assert_morethan [status $C mvcc_key_clock_entries] 1000
+        $C bgsave
+        waitForBgsave $C
+        exec kill -9 [srv 0 pid]
+        mm_kc_load [list $A $B] {a b} kd 50
+        restart_server 0 true false
+        set C [srv 0 client]
+        wait_for_condition 200 100 {
+            [status $C mm_restart_repair] == 0 && [status $C master_link_status] eq {up}
+        } else {
+            fail "the restart repair of C did not complete"
+        }
+        wait_for_condition 300 100 {
+            [mm_kc_equal [list $A $B $C]]
+        } else {
+            fail "the MM digests did not match after the restart of C: [mm_kc_state [list $A $B $C]]"
+        }
+        after 3000
+        assert {[mm_kc_equal [list $A $B $C]]}
+        foreach n [list $A $B $C] {
+            assert_equal 0 [status $n mm_divergence_detected]
+            assert_equal 0 [status $n mvcc_rdb_clock_entries_dropped_last_save]
+        }
+    }
+
+    test {MM repair: a node without the key clocks of some keys (an RDB of an older version) has a divergence, and the repair gives it the key clocks} {
+        set keys {}
+        for {set i 0} {$i < 100} {incr i} { lappend keys kc:own:a:$i }
+        assert_equal 100 [$C debug mm-keyclock-drop {*}$keys]
+        set clocks [status $A mvcc_key_clock_entries]
+        assert_equal [expr {$clocks - 100}] [status $C mvcc_key_clock_entries]
+        wait_for_condition 100 100 {
+            [status $C mm_status] eq {diverged} && [status $A mm_status] eq {diverged} && [status $B mm_status] eq {diverged}
+        } else {
+            fail "no divergence: [mm_kc_state [list $A $B $C]]"
+        }
+        assert_equal [$A debug digest] [$C debug digest]
+        assert_equal 0 [mm_rs_sum [list $A $B $C] mm_divergence_repairs]
+        foreach n [list $A $B $C] { $n config set mm-divergence-repair yes }
+        wait_for_condition 300 100 {
+            [mm_kc_equal [list $A $B $C]] && [status $A mm_status] eq {ok} && [status $B mm_status] eq {ok} && [status $C mm_status] eq {ok}
+        } else {
+            fail "the repair did not make the nodes converge: [mm_kc_state [list $A $B $C]]"
+        }
+        assert_morethan [mm_rs_sum [list $A $B $C] mm_divergence_repairs] 0
+        assert_equal $clocks [status $C mvcc_key_clock_entries]
+        foreach n [list $A $B $C] { $n config set mm-divergence-repair no }
+    }
+}
+}
+}
+
+# A node that finds a divergence repairs it by default: the tests set mm-divergence-repair no in their default config.
+start_server {tags {"repl external:skip"} config "minimal.conf"} {
+    test {MM repair: mm-divergence-repair is on by default} {
+        assert_equal yes [lindex [r config get mm-divergence-repair] 1]
+    }
+}

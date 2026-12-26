@@ -304,7 +304,7 @@ start_server {tags {"repl external:skip"}} {
             assert_equal "seed" [$node1 get mm:mvcc-persist]
         }
 
-        test {RDB MVCC cap persists newest key clocks first} {
+        test {RDB MVCC: a save keeps all key clocks, also with mvcc-rdb-clock-max-entries set (no effect)} {
             $node0 config set active-replica yes
             $node0 config set multi-master yes
             $node1 replicaof $node0_host $node0_port
@@ -336,7 +336,7 @@ start_server {tags {"repl external:skip"}} {
 
             $node0 save
             assert_equal 5 [s -1 mvcc_rdb_clock_max_entries]
-            assert {[s -1 mvcc_rdb_clock_entries_dropped_last_save] >= 3}
+            assert_equal 0 [s -1 mvcc_rdb_clock_entries_dropped_last_save]
 
             restart_server -1 true false
             set node0 [srv -1 client]
@@ -361,10 +361,7 @@ start_server {tags {"repl external:skip"}} {
                 $node0 mvccrestore $key 0 $old_payload($i) 1 replace
             }
 
-            for {set i 1} {$i <= 3} {incr i} {
-                assert_equal "seed-$i" [$node0 get "mm:mvcc-cap:$i"]
-            }
-            for {set i 4} {$i <= 8} {incr i} {
+            for {set i 1} {$i <= 8} {incr i} {
                 assert_equal "final-$i" [$node0 get "mm:mvcc-cap:$i"]
             }
         }
