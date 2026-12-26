@@ -169,6 +169,10 @@ start_server {overrides {save {}}} {
         foreach n [list $nodeA $nodeB] {$n config set mvcc-tombstone-max-age 86400}
     }
 
+    # C gets the write of A only by relay from B, so its entry of A is not direct. The entry of C on B is direct only
+    # from the first clock heartbeat (or own frame) of C on its new forward link to B: C has no own frame, and it sends
+    # the heartbeat in replicationCron() (one time each second), so on a busy host it can come after the relayed write
+    # got to C. The test waits for it.
     test {MM progress: frames that arrive by relay make an entry that is not direct} {
         $nodeC replicaof add $nodeB_host $nodeB_port
         wait_for_condition 100 100 {
@@ -184,15 +188,14 @@ start_server {overrides {save {}}} {
         }
         assert_equal 0 [dict get [mm_progress $nodeC $idA] direct]
         assert_equal 0 [dict get [mm_progress $nodeC $idA] heartbeat]
-        assert_equal 1 [dict get [mm_progress $nodeB $idC] direct]
+        wait_for_condition 50 100 {
+            [dict get [mm_progress $nodeB $idC] direct] == 1 && [dict get [mm_progress $nodeB $idC] heartbeat] == 1
+        } else {
+            fail "no heartbeat of C on B: [mm_progress $nodeB $idC]"
+        }
         assert {[status $nodeC mm_origin_members] ne [status $nodeB mm_origin_members]}
         assert_equal 0 [status $nodeC mm_origin_closed]
         assert_equal 0 [status $nodeC mvcc_gc_progress_clock]
-        wait_for_condition 50 100 {
-            [dict get [mm_progress $nodeB $idC] heartbeat] == 1
-        } else {
-            fail "no heartbeat of C on B"
-        }
         assert_equal 0 [status $nodeB mm_mesh_closed]
         set skipped [status $nodeB rreplay_relay_skipped]
         $nodeA set mm:progress:relay2 1
