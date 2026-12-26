@@ -551,11 +551,12 @@ proc mm_key_in_slot {prefix slot} {
 # Read the ACK of one RREPLAY frame on a test peer link (REPLCONF capa rreplay-peer) and fail if it is not rid, the
 # replay id of the frame. reply is the first reply that the client read after the frame. With AOF and appendfsync
 # everysec or no, the ACK of a frame waits until the frame is durable, and the node sends "+MMAPPLIED <count>" before
-# the ACK. A real peer reads these lines, so this proc reads them too and waits for the ACK. If a test peer reads such
-# a line as the ACK, the replies of the link come one or more behind, and the test can continue before the node
-# applied its frame. Return rid.
+# the ACK. Flow control sends "+MMHOLD <ttl>:<hops> ..." on the peer links when a node of the mesh asks to hold the
+# writes (a slow apply or fsync on a loaded host). A real peer reads these lines, so this proc reads them too and
+# waits for the ACK. If a test peer reads such a line as the ACK, the replies of the link come one or more behind, and
+# the test can continue before the node applied its frame. Return rid.
 proc mm_peer_ack {peer rid reply} {
-    while {[string match {MMAPPLIED *} $reply]} {
+    while {[string match {MMAPPLIED *} $reply] || [string match {MMHOLD *} $reply]} {
         set reply [$peer read]
     }
     assert_equal $rid $reply
