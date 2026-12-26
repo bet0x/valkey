@@ -4937,7 +4937,9 @@ proc mmo_sl_send {c keys late} {
 
 # The pending frames of one input batch apply one key at a time in the slices of more than one event loop iteration
 # (mm_ops_pending_keys), and client commands, a link drop and a plain replica see the result of the clock order. The
-# first test turns the direct rewind off, so the rewind of each key takes longer than one slice (one key in each turn).
+# first test turns the direct rewind off, so the rewind of each key takes longer than one slice (one key in each
+# iteration). It counts the rewinds of an iteration (mm_link_iteration_max_rewinds), not its time: a stop of the host in
+# an iteration makes its time longer, but not its rewinds.
 start_server {tags {"repl external:skip"} overrides {save {}}} {
 start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no appendonly yes aof-use-rdb-preamble no}} {
     set R [srv -1 client]
@@ -4965,7 +4967,8 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         mmo_apply $c o:sl5 [list "[expr {$::mmo_sl_t + 15}] OP SETRANGE 100 z5"]
         $c close
         assert_equal 1 [expr {[s mm_ops_rewinds] - $rw}]
-        set one [s mm_link_iteration_max_us]
+        assert_equal 1 [s mm_link_iteration_max_rewinds]
+        assert_morethan [s mm_link_iteration_max_us] 20000
         set c [valkey_deferring_client 0]
         $c select 9
         $c read
@@ -4974,7 +4977,7 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         mm_peer_acks $c [mmo_sl_send $c {0 1 2 3 4} {15 100 z}]
         $c close
         wait_for_condition 100 50 {[s mm_ops_rewinds] - $rw == 6} else {fail "the late frames did not apply"}
-        assert_lessthan [s mm_link_iteration_max_us] [expr {$one * 2}]
+        assert_equal 1 [s mm_link_iteration_max_rewinds]
         for {set k 0} {$k < 6} {incr k} {
             lset late $k [list [list 15 100 z$k]]
             assert_equal [mmo_sl_want $n [lindex $late $k]] [$M get o:sl$k]
