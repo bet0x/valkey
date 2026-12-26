@@ -2997,3 +2997,78 @@ mm_start_two_clusters_nodes 1 0 1 1 {1 {rename-command {SETNX mmrenamedsetnx}}} 
         assert_equal v [R 2 GET clrej:k]
     }
 }
+
+# A divergence repair between two peer clusters is a merge session in each direction. The node with the lower origin
+# ID (L) asks, and the origin (H) queues its session from L. A merge with changes closes the replica connections of its
+# node, also the connection that serves the merge session of the other direction, so the two sessions must not run at
+# the same time: the session of L waits for the session of H. Cluster A: R0. Cluster B: R1.
+mm_start_two_clusters 1 0 1 0 {tags {"repl external:skip cluster"}} {
+    test "MM cluster: the two merge sessions of a divergence repair run one after the other, one in each direction" {
+        foreach i {0 1} {
+            R $i CONFIG SET mm-divergence-confirm-time 1
+            R $i CONFIG SET mm-divergence-repair yes
+        }
+        wait_for_condition 200 100 {
+            [mm_cluster_merges_done 0 1] && [mm_cluster_merges_done 1 1] && [mm_links_digest {0 1 1 0} match]
+        } else {
+            fail "the first contact merges did not complete"
+        }
+        if {[string compare [mm_origin_id_of 0] [mm_origin_id_of 1]] < 0} {
+            set L 0; set H 1
+        } else {
+            set L 1; set H 0
+        }
+        for {set i 0} {$i < 12} {incr i} { R $L SET mm:fill:$i [string repeat v 20000] }
+        wait_for_condition 100 100 {
+            [R $H DBSIZE] == [R $L DBSIZE] && [mm_links_digest {0 1 1 0} match]
+        } else {
+            fail "the fill keys did not reach the peer cluster"
+        }
+        foreach i {0 1} { R $i CONFIG SET rdbcompression no }
+        R $H CONFIG SET rdb-key-save-delay 300000
+        set merges_l [s -$L mm_cluster_merges]
+        set merges_h [s -$H mm_cluster_merges]
+        set failures [list [s -$L mm_cluster_merge_failures] [s -$H mm_cluster_merge_failures]]
+        set repairs_l [s -$L mm_divergence_repairs]
+        set lines_l [count_log_lines -$L]
+        set lines_h [count_log_lines -$H]
+        set origin 8888888888888888888888888888888888888888
+        set ts [clock microseconds]
+        foreach {idx frames} [list $H [list 1 0 k1 old 2 3 k2 new] $L [list 1 1 k1 new 2 2 k2 old]] {
+            set peer [valkey_client -$idx]
+            assert_equal OK [$peer replconf capa rreplay-peer]
+            foreach {rid dt key value} $frames {
+                $peer rreplay $origin 0 $rid [expr {$ts + $dt}] SET "mm:rep:$key" $value
+            }
+            $peer close
+        }
+        wait_for_condition 100 100 {
+            [s -$L mm_divergence_repairs] == $repairs_l + 1
+        } else {
+            fail "L did not ask for the repair: [mm_origin_field $L [mm_origin_id_of $H] digest]"
+        }
+        wait_for_condition 400 100 {
+            [R $L GET mm:rep:k1] eq {new} && [R $L GET mm:rep:k2] eq {new} &&
+            [R $H GET mm:rep:k1] eq {new} && [R $H GET mm:rep:k2] eq {new} &&
+            [mm_links_digest {0 1 1 0} match] && [s -$L mm_repair_queue] == 0 && [s -$H mm_repair_queue] == 0 &&
+            [s -$L mm_cluster_merge] eq {none} && [s -$H mm_cluster_merge] eq {none}
+        } else {
+            fail "the repair did not make the clusters converge: L=[R $L MGET mm:rep:k1 mm:rep:k2] H=[R $H MGET mm:rep:k1 mm:rep:k2]"
+        }
+        after 2000
+        R $H CONFIG SET rdb-key-save-delay 0
+        foreach i {0 1} { R $i CONFIG SET rdbcompression yes }
+        assert_equal $failures [list [s -$L mm_cluster_merge_failures] [s -$H mm_cluster_merge_failures]]
+        assert_equal [expr {$merges_l + 1}] [s -$L mm_cluster_merges]
+        assert_equal [expr {$merges_h + 1}] [s -$H mm_cluster_merges]
+        assert_equal [expr {$repairs_l + 1}] [s -$L mm_divergence_repairs]
+        assert_equal 0 [s -$H mm_divergence_repairs]
+        foreach {idx lines} [list $L $lines_l $H $lines_h] {
+            set log [exec tail -n +[expr {$lines + 1}] < [srv -$idx stdout]]
+            foreach bad {{failed (} {Repair again}} {
+                if {[string first $bad $log] >= 0} {fail "server $idx log has '$bad' after the divergence"}
+            }
+        }
+        assert_equal 1 [mm_links_digest {0 1 1 0} match]
+    }
+}

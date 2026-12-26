@@ -28347,7 +28347,11 @@ static void mmMergeSessionLoad(void) {
 }
 
 /* Cluster mode: do the repair queue with merge sessions, one at a time. A request for a node that is not a link of
- * this node now is removed: the node does not own a slot of this node. */
+ * this node now is removed: the node does not own a slot of this node. The session of a divergence repair that this
+ * node asked for waits for the session of the other direction (mmRepairWaitsForPeer()): a merge with changes on the
+ * peer closes the connection that serves the session of this node. Then the check of the divergence runs again
+ * (mmRepairDivergenceEnded()). A request that comes while a session from the same peer runs (again) starts one more
+ * session after it, also with that wait and that check. */
 static void mmClusterRepairCron(void) {
     if (mm_merge) {
         if (mm_merge->state == MM_MERGE_LOADING)
@@ -28372,6 +28376,10 @@ static void mmClusterRepairCron(void) {
         return;
     }
     if (r->last_switch != 0 && server.unixtime - r->last_switch < 5) return;
+    if (mmRepairWaitsForPeer(r)) {
+        if (listLength(mm_repair_queue) > 1) listRotateHeadToTail(mm_repair_queue);
+        return;
+    }
     if (server.debug_mm_repair_pause) return;
     if (mmRepairDivergenceEnded(r)) {
         mmRepairDivergenceDrop(ln);
