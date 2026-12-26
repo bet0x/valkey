@@ -28094,6 +28094,10 @@ static sds mmRespAppendCommand(sds req, int argc, const char **argv) {
     return req;
 }
 
+/* The connection of the merge session is up: send AUTH, then REPLCONF capa eof version <version> mm-merge
+ * <origin>:<token> (and REPLCONF mm-merge-cover in standalone mode). The version makes the peer send its RDB in the
+ * newest RDB version that this node reads (replicaRdbVersion()): without it the peer takes the session for a replica of
+ * version 7.2 and sends RDB 11, which cannot hold some keys (a hash with field TTLs), so the session fails. */
 static void mmMergeSessionConnected(connection *conn) {
     UNUSED(conn);
     mmMergeSession *s = mm_merge;
@@ -28112,8 +28116,8 @@ static void mmMergeSessionConnected(connection *conn) {
         s->replies++;
     }
     sds value = sdscatfmt(sdsempty(), "%s:%S", server.mm_origin_id, s->token);
-    const char *replconf[] = {"REPLCONF", "capa", "eof", "mm-merge", value};
-    req = mmRespAppendCommand(req, 5, replconf);
+    const char *replconf[] = {"REPLCONF", "capa", "eof", "version", VALKEY_VERSION, "mm-merge", value};
+    req = mmRespAppendCommand(req, 7, replconf);
     sdsfree(value);
     sds cover = mmClusterProto() ? NULL : replicationMMMergeCover();
     s->dlost_seq = mm_dlost_seq;

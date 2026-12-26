@@ -3072,3 +3072,24 @@ mm_start_two_clusters 1 0 1 0 {tags {"repl external:skip cluster"}} {
         assert_equal 1 [mm_links_digest {0 1 1 0} match]
     }
 }
+
+# A merge session tells the peer the version of this node (REPLCONF version), so the peer sends its RDB in the newest
+# RDB version that this node reads. Without it the peer sends RDB 11, which cannot hold a hash with field TTLs, and each
+# session from a node with such a key fails. Cluster A: R0. Cluster B: R1, connected after the writes (first contact).
+mm_start_two_clusters 1 0 1 0 {tags {"repl external:skip cluster"}} {
+    test "MM cluster: a merge session gets a hash with field TTLs from the peer node" {
+        R 0 HSET mm:hfe f1 a f2 b
+        assert_equal 1 [R 0 HEXPIRE mm:hfe 1000 FIELDS 1 f1]
+        R 0 SET mm:plain x
+        mm_two_clusters_connect 1 0 1 0
+        wait_for_condition 200 100 {
+            [mm_cluster_merges_done 0 1] && [mm_cluster_merges_done 1 1] && [R 1 GET mm:plain] eq {x}
+        } else {
+            fail "the first contact merges did not complete: failures [s 0 mm_cluster_merge_failures] [s -1 mm_cluster_merge_failures]"
+        }
+        assert_equal {a b} [R 1 HMGET mm:hfe f1 f2]
+        assert_range [lindex [R 1 HTTL mm:hfe FIELDS 1 f1] 0] 900 1000
+        assert_equal -1 [lindex [R 1 HTTL mm:hfe FIELDS 1 f2] 0]
+        assert_equal 0 [s -1 mm_cluster_merge_failures]
+    }
+} 0
