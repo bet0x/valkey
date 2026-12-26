@@ -2426,8 +2426,12 @@ mm_start_two_clusters 2 0 2 0 {tags {"repl external:skip cluster"}} {
             fail "the links do not compare epochs after the migration: [mm_links_epoch_states {1 2 2 1 0 2 2 0 1 3 3 1}] compared [s -1 mm_epoch_compared] (was $compared)"
         }
         mm_epoch_cluster_load $clients 3 $tag
+        set after {}
+        foreach i {0 1 2 3} { lappend after [s -$i mm_epoch_mismatches] }
+        if {$after ne $mismatches} {
+            fail "epoch mismatches of R0 to R3 during the migration: before $mismatches, after $after, links [mm_links_epoch_states {0 2 2 0 1 2 2 1 1 3 3 1}], slot $slot"
+        }
         foreach i {0 1 2 3} m $mismatches d $detected {
-            assert_equal $m [s -$i mm_epoch_mismatches]
             assert_equal $d [s -$i mm_divergence_detected]
             assert_equal 0 [s -$i mm_diverged_origins]
             assert_equal OK [R $i DEBUG MM-DIGEST-CHECK]
