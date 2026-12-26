@@ -4847,9 +4847,11 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
     }
 }
 
-# The links of one event loop turn (mm_link_turn_max_us): the links that go on with their input before the sleep of a
+# The links of one event loop turn (mm_link_turn_max_cmds): the links that go on with their input before the sleep of a
 # turn have only the rest of the slice that the file events of the turn used. Before, they had a new slice, so the links
-# had two slices in one turn. Each frame sleeps 5 ms (multi-master-apply-delay).
+# had two slices in one turn (8 frames, 40 ms). Each frame sleeps 5 ms (multi-master-apply-delay), so a turn of one
+# slice of 20 ms, the share of a link and its last frame (35 ms) runs at most 7 frames. The check counts frames, not
+# time: a stop of the host in a turn makes the time of the turn longer (mm_link_turn_max_us), but the frames fewer.
 start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no}} {
     r select 9
 
@@ -4863,7 +4865,7 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
             $c read
             lappend links $c
         }
-        assert_lessthan [s mm_link_turn_max_us] 10000
+        assert_lessthan_equal [s mm_link_turn_max_cmds] 7
         set slices [s mm_link_slices]
         r config set multi-master-apply-delay 5000
         set sleeper [valkey_deferring_client]
@@ -4890,9 +4892,9 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
             [lindex $links $k] close
         }
         r config set multi-master-apply-delay 0
-        assert_morethan [s mm_link_slices] [expr {$slices + 2}]
         assert_equal 40 [llength [r keys o:turn:*]]
-        if {!$::valgrind} { assert_lessthan [s mm_link_turn_max_us] 35000 }
+        assert_range [s mm_link_turn_max_cmds] 2 7
+        assert_morethan [s mm_link_slices] [expr {$slices + 2}]
     }
 }
 

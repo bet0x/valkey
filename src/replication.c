@@ -20474,15 +20474,21 @@ static unsigned long mm_slice_links = 1;
 static monotime mm_slice_base;
 static monotime mm_turn_start;
 static monotime mm_turn_used;
+static unsigned long long mm_turn_cmds;
 
-/* Add used to the link time of the current event loop turn (the turn that started at server.el_start). */
-static void mmTurnAdd(monotime used) {
+/* Add used and the link commands cmds to the link time and commands of the current event loop turn (the turn that
+ * started at server.el_start). mm_link_turn_max_us is wall time, so a stop of the host in a turn adds to it;
+ * mm_link_turn_max_cmds counts work, and a stop of the host can only make the commands of a slice fewer. */
+static void mmTurnAdd(monotime used, unsigned long cmds) {
     if (mm_turn_start != server.el_start) {
         mm_turn_start = server.el_start;
         mm_turn_used = 0;
+        mm_turn_cmds = 0;
     }
     mm_turn_used += used;
+    mm_turn_cmds += cmds;
     if ((unsigned long long)mm_turn_used > server.mm_link_turn_max_us) server.mm_link_turn_max_us = (unsigned long long)mm_turn_used;
+    if (mm_turn_cmds > server.mm_link_turn_max_cmds) server.mm_link_turn_max_cmds = mm_turn_cmds;
 }
 
 /* The end of the slice of this iteration for a link that started at start. */
@@ -20527,14 +20533,14 @@ int replicationMMLinkSliceEnds(client *c, monotime start, int first) {
     return 1;
 }
 
-/* The end of the input of a link that started at start (processInputBuffer()): the pending frames of its batch apply
- * in the rest of the slice, one key at a time (mmOpsFlushPendingUntil()), and the time counts for the slice of this
- * iteration. The keys that remain apply in the next iterations (replicationMMLinkSlicesStart()). */
-void replicationMMLinkSliceDone(monotime start) {
+/* The end of the input of a link that started at start and ran cmds commands (processInputBuffer()): the pending frames
+ * of its batch apply in the rest of the slice, one key at a time (mmOpsFlushPendingUntil()), and the time counts for
+ * the slice of this iteration. The keys that remain apply in the next iterations (replicationMMLinkSlicesStart()). */
+void replicationMMLinkSliceDone(monotime start, unsigned long cmds) {
     if (server.mm_ops_pending && mmOpsFlushPendingUntil(mmSliceDeadline(start), 0)) server.mm_sliced_links = 1;
     monotime used = getMonotonicUs() - start;
     mm_slice_used += used;
-    mmTurnAdd(used);
+    mmTurnAdd(used, cmds);
 }
 
 /* Start the slice of a new event loop iteration (blockedBeforeSleep(), before the unblocked clients are processed): the
@@ -20560,7 +20566,7 @@ void replicationMMLinkSlicesStart(void) {
         mmOpsFlushPendingUntil(mmSliceDeadline(start), mm_slice_used < MM_LINK_SLICE_US);
         monotime used = getMonotonicUs() - start;
         mm_slice_used += used;
-        mmTurnAdd(used);
+        mmTurnAdd(used, 0);
         latencyAddSampleIfNeeded("mm-pending-slice", (ustime_t)used);
     }
     int released = mmOpsDrainRelease();

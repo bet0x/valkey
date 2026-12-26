@@ -4999,6 +4999,7 @@ int processInputBuffer(client *c) {
     if (mm_batch) mmOpsBatchBegin();
     monotime mm_slice = replicationMMLinkSlices(c) ? getMonotonicUs() : 0;
     int mm_first = 1;
+    unsigned long mm_cmds = 0;
     /* Parse the query buffer and/or execute already parsed commands. */
     while ((c->querybuf && c->qb_pos < sdslen(c->querybuf)) ||
            c->cmd_queue.off < c->cmd_queue.len) {
@@ -5048,18 +5049,19 @@ int processInputBuffer(client *c) {
 
         /* We are finally ready to execute the command. */
         c->flag.pending_command = 1;
+        if (mm_slice) mm_cmds++;
         if (processCommandAndResetClient(c) == C_ERR) {
             /* If the client is no longer valid, we avoid exiting this
              * loop and trimming the client buffer later. So we return
              * ASAP in that case. */
             if (mm_batch) mmOpsBatchEnd(mm_slice != 0);
-            if (mm_slice) replicationMMLinkSliceDone(mm_slice);
+            if (mm_slice) replicationMMLinkSliceDone(mm_slice, mm_cmds);
             return C_ERR;
         }
     }
 
     if (mm_batch) mmOpsBatchEnd(mm_slice != 0);
-    if (mm_slice) replicationMMLinkSliceDone(mm_slice);
+    if (mm_slice) replicationMMLinkSliceDone(mm_slice, mm_cmds);
     return C_OK;
 }
 
