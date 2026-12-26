@@ -63,6 +63,7 @@ typedef struct evalScript {
     uint64_t flags;
     listNode *node;            /* list node in scripts_lru_list list. */
     unsigned char mm_keyspace; /* Multi-master: MM_SCRIPT_KEYSPACE_* of the body (mmOpsScriptKeyspace()). */
+    unsigned long long mm_gen; /* Multi-master: mmOpsCommandGen() at the check of mm_keyspace. */
 } evalScript;
 
 static void dictScriptDestructor(void *val) {
@@ -321,9 +322,9 @@ int evalExtractShebangFlags(sds body,
 }
 
 /* Return MM_SCRIPT_KEYSPACE_NO if the script of EVAL or EVALSHA (evalsha set) with the body or the SHA1 in script
- * cannot call a command that can use any key, else MM_SCRIPT_KEYSPACE_YES (mmOpsScriptKeyspace(), a cached script
- * keeps the result). Return -1 for an EVALSHA of a script that is not cached and for a body with a shebang that is not
- * valid: it runs no command. */
+ * cannot call a command that can use any key, else MM_SCRIPT_KEYSPACE_YES (mmOpsScriptKeyspace(), a cached script keeps
+ * the result until the module commands change, mmOpsCommandGen()). Return -1 for an EVALSHA of a script that is not
+ * cached and for a body with a shebang that is not valid: it runs no command. */
 int evalScriptMMKeyspace(robj *script, int evalsha) {
     char sha[41];
     if (evalsha && sdslen(objectGetVal(script)) != 40) return -1;
@@ -331,8 +332,10 @@ int evalScriptMMKeyspace(robj *script, int evalsha) {
     dictEntry *de = dictFind(evalCtx.scripts, sha);
     if (de != NULL) {
         evalScript *es = dictGetVal(de);
-        if (es->mm_keyspace == MM_SCRIPT_KEYSPACE_UNKNOWN)
+        if (es->mm_keyspace == MM_SCRIPT_KEYSPACE_UNKNOWN || es->mm_gen != mmOpsCommandGen()) {
             es->mm_keyspace = mmOpsScriptKeyspace(es->engine, objectGetVal(es->body), sdslen(objectGetVal(es->body)));
+            es->mm_gen = mmOpsCommandGen();
+        }
         return es->mm_keyspace;
     }
     if (evalsha) return -1;

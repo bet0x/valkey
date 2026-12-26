@@ -651,14 +651,16 @@ void functionKillCommand(client *c) {
 }
 
 /* Return MM_SCRIPT_KEYSPACE_NO if the function with the name function_name cannot call a command that can use any key,
- * else MM_SCRIPT_KEYSPACE_YES (mmOpsScriptKeyspace() of the code of its library, the function keeps the result), or -1
- * if no such function exists. */
+ * else MM_SCRIPT_KEYSPACE_YES (mmOpsScriptKeyspace() of the code of its library, the function keeps the result until
+ * the module commands change, mmOpsCommandGen()), or -1 if no such function exists. */
 int fcallScriptMMKeyspace(robj *function_name) {
     dictEntry *de = dictFind(curr_functions_lib_ctx->functions, objectGetVal(function_name));
     if (de == NULL) return -1;
     functionInfo *fi = dictGetVal(de);
-    if (fi->mm_keyspace == MM_SCRIPT_KEYSPACE_UNKNOWN)
+    if (fi->mm_keyspace == MM_SCRIPT_KEYSPACE_UNKNOWN || fi->mm_gen != mmOpsCommandGen()) {
         fi->mm_keyspace = mmOpsScriptKeyspace(fi->li->engine, fi->li->code, sdslen(fi->li->code));
+        fi->mm_gen = mmOpsCommandGen();
+    }
     return fi->mm_keyspace;
 }
 

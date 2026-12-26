@@ -5795,4 +5795,79 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         assert_equal OK [$M debug mm-ops-check]
         assert_equal OK [$M debug mm-ops-rewind-direct 1]
     }
+
+    # A module command with complete key specs (mmmod.keyget, ValkeyModule_SetCommandInfo) is a command with keys, as a
+    # native command. Called by a client, by a script and with ValkeyModule_Call in a keyspace notification of a
+    # replicated write, it applies the pending late frames of its key and sees the final value of the key, and the other
+    # keys keep their pending frames (INFO mm_ops_pending_keys in the same pipeline). The module declares
+    # VALKEYMODULE_OPTIONS_MM_NO_ANYKEY, so the node is not in the drain mode: the commands do not wait
+    # (mm_ops_drain_waits), and the call in the notification does not break the option (mm_ops_noanykey_breaks). A
+    # module command with the getkeys-api flag (mmmod.getkeysget) uses the keys that its getkeys callback gives, and
+    # waits for all pending frames when the callback gives no key. After the module unloads, the cached script checks
+    # its body again and waits, as the command is not known. Before, each module command waited for all pending frames,
+    # and its call in a notification applied all of them in one step.
+    test {MM ops: a module command with complete key specs applies only the pending late frames of its keys} {
+        assert_equal OK [$M debug mm-ops-rewind-direct 0]
+        $M module load [file normalize tests/modules/mm_module.so]
+        assert_equal OK [$M mmmod.noanykey 1]
+        set script {return server.call('mmmod.keyget', KEYS[1])}
+        set anykey [$M debug mm-script-anykey $script]
+        set go [expr {$::mmo_sl_t + 12000000}]
+        set breaks [mmo_counter mm_ops_noanykey_breaks]
+        set cl [valkey_deferring_client 0]
+        $cl select 9
+        $cl read
+        set pending {}
+        set seen {}
+        set waits {}
+        foreach {how late} {
+            keyget {1225 420 u} getkeys {1235 430 w} nokey {1245 440 v} script {1255 450 q} notify {1265 460 r}
+            unloaded {1275 470 m}
+        } {
+            set w [s mm_ops_drain_waits]
+            if {$how eq "notify"} {
+                assert_equal OK [$M mmmod.readin callkeyget o:dr0]
+                lassign $late c0 off val
+                set extra [list mmrd:keyget "[incr go] SET KEY 1"]
+                for {set k 1} {$k < 20} {incr k} {lappend extra o:dr$k "[expr {$::mmo_sl_t + $c0}] OP SETRANGE $off $val$k"}
+                lassign [mmo_dr_send 1 $late o:dr $extra 0] c rids
+                wait_for_condition 300 10 {[$M exists mmrd:keyget] && [s mm_ops_pending_keys] == 0} else {
+                    fail "the late frames did not apply"
+                }
+                assert_equal 1 [llength [$M mmmod.readresult]]
+                mm_peer_acks $c $rids
+                $c close
+                lappend seen [expr {[$M get o:dr0] eq [lindex [$M mmmod.readresult] 0]}]
+                lappend waits [expr {[s mm_ops_drain_waits] - $w}]
+                continue
+            }
+            if {$how eq "unloaded"} {assert_equal OK [$M module unload mmmod]}
+            lassign [mmo_dr_send $nk $late] c rids
+            switch $how {
+                keyget {$cl mmmod.keyget o:dr0}
+                getkeys {$cl mmmod.getkeysget o:dr0}
+                nokey {$cl mmmod.getkeysget}
+                script - unloaded {$cl eval $script 1 o:dr0}
+            }
+            $cl info multimaster
+            $cl flush
+            catch {$cl read} v
+            set info [$cl read]
+            lappend pending [expr {[getInfoProperty $info mm_ops_pending_keys] > 0}]
+            wait_for_condition 300 10 {[s mm_ops_pending_keys] == 0} else {fail "pending keys remain"}
+            mm_peer_acks $c $rids
+            $c close
+            if {$how ni {nokey unloaded}} {lappend seen [expr {[$M get o:dr0] eq $v}]}
+            lappend waits [expr {[s mm_ops_drain_waits] - $w}]
+        }
+        $cl close
+        assert_equal 0 $anykey
+        assert_equal {1 1 0 1 0} $pending
+        assert_equal {1 1 1 1} $seen
+        assert_equal {0 0 1 0 0 1} $waits
+        assert_equal 0 [expr {[mmo_counter mm_ops_noanykey_breaks] - $breaks}]
+        $M del mmrd:keyget
+        assert_equal OK [$M debug mm-ops-check]
+        assert_equal OK [$M debug mm-ops-rewind-direct 1]
+    }
 }

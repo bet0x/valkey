@@ -264,6 +264,7 @@ static struct {
     unsigned long long module_waits;
     unsigned long long module_reads;
     unsigned long long noanykey_breaks;
+    unsigned long long cmd_gen;
 } mmo = {.hold_timer = -1, .rewind_direct = 1};
 
 static void mmoMarkRaise(const char *mk, size_t len, uint64_t ts);
@@ -3937,22 +3938,64 @@ static int mmoKeylessUsesData(struct serverCommand *cmd) {
            cmd->proc == configSetCommand || cmd->proc == mmpublishCommand;
 }
 
+/* Return 1 if the key specs of the module command cmd find all its keys in its arguments, as the key specs of a native
+ * command: it has a key spec that is not NOT_KEY, each key spec has a known begin search (index or keyword) and a known
+ * find keys (range or keynum), and no key spec is INCOMPLETE or has VARIABLE_FLAGS (getKeysFromCommandWithSpecs() then
+ * uses the key specs, not the getkeys callback). A module command with first, last and step keys
+ * (ValkeyModule_CreateCommand()) has one such key spec, unless it has the getkeys-api flag. CMD_MOVABLE_KEYS does not
+ * matter here: populateCommandLegacyRangeSpec() sets it also for complete key specs that are not one plain range. */
+static int mmoModuleSpecsComplete(struct serverCommand *cmd) {
+    int keys = 0;
+    for (int j = 0; j < cmd->key_specs_num; j++) {
+        keySpec *spec = cmd->key_specs + j;
+        if (spec->flags & (CMD_KEY_INCOMPLETE | CMD_KEY_VARIABLE_FLAGS)) return 0;
+        if (spec->begin_search_type != KSPEC_BS_INDEX && spec->begin_search_type != KSPEC_BS_KEYWORD) return 0;
+        if (spec->find_keys_type != KSPEC_FK_RANGE && spec->find_keys_type != KSPEC_FK_KEYNUM) return 0;
+        if (!(spec->flags & CMD_KEY_NOT_KEY)) keys++;
+    }
+    return keys > 0;
+}
+
+/* Return 1 if the module command cmd gets its keys from the getkeys callback of its module (the getkeys-api flag, and
+ * key specs that are not complete, mmoModuleSpecsComplete()). Only its arguments tell if it has keys (mmoNeedsAll()). */
+static int mmoModuleGetKeys(struct serverCommand *cmd) {
+    return cmd->module_cmd && (cmd->flags & CMD_MODULE_GETKEYS) && !mmoModuleSpecsComplete(cmd);
+}
+
 /* Return 1 if the command cmd can use keys that are not in its arguments, so it sees all pending frames: a module
- * command, a command with movable keys, MOVE and COPY (to another database), and a command without keys that uses the
- * data (mmoKeylessUsesData()). A script or a function call applies the pending frames of its declared keys
- * (mmoWaitsFor()). The check of a script body (mmOpsLuaUsesAnyKey()) uses the same rule. */
+ * command without complete key specs (mmoModuleSpecsComplete(); with the getkeys-api flag it can use any key only if
+ * the callback finds no key in its arguments, mmoNeedsAll()), a native command with movable keys, MOVE and COPY (to
+ * another database), and a command without keys that uses the data (mmoKeylessUsesData()). A module command with
+ * complete key specs is a command with keys, as a native command: before it runs, the pending frames of its keys apply
+ * (mmoFlushForCommand()). Its module can still read other keys: each key that it opens (ValkeyModule_OpenKey(),
+ * ValkeyModule_KeyExists()) applies the pending frames of the key first, each read of all keys (ValkeyModule_DbSize(),
+ * ValkeyModule_Scan(), ValkeyModule_RandomKey()) and each ValkeyModule_Call() of a command applies the frames that a
+ * client command would see (mmOpsFlushPendingKey(), mmOpsFlushPendingAll(), call()). So the command sees the final
+ * data of each key that it reads. Before, each module command waited for all pending frames (mmOpsClientWaits()): a
+ * read of one JSON key of a search module in a keyspace notification applied all pending frames in one step. A script
+ * or a function call applies the pending frames of its declared keys (mmoWaitsFor()). The check of a script body
+ * (mmOpsLuaUsesAnyKey()) uses the same rule. */
 static int mmoCmdUsesAnyKey(struct serverCommand *cmd) {
     if (mmoScriptCommand(cmd)) return 0;
-    if (cmd->module_cmd || (cmd->flags & (CMD_MOVABLE_KEYS | CMD_NO_MANDATORY_KEYS)) || cmd->proc == moveCommand ||
-        cmd->proc == copyCommand)
+    if (cmd->module_cmd) return !mmoModuleSpecsComplete(cmd);
+    if ((cmd->flags & (CMD_MOVABLE_KEYS | CMD_NO_MANDATORY_KEYS)) || cmd->proc == moveCommand || cmd->proc == copyCommand)
         return 1;
     return cmd->key_specs_num == 0 && mmoKeylessUsesData(cmd);
 }
 
-/* Return 1 if the command cmd in the database dbid can use any key (mmoCmdUsesAnyKey()). A command with keys of no
- * database (dbid -1) can too. A command with keys of which no key is found in its arguments uses no key (its key specs are
- * complete, as it has no movable keys): it fails on its arguments and applies no pending frame. */
-static int mmoNeedsAll(struct serverCommand *cmd, int dbid) {
+/* Return 1 if the command cmd with argv in the database dbid can use any key (mmoCmdUsesAnyKey()). A command with keys
+ * of no database (dbid -1) can too. A command with keys of which no key is found in its arguments uses no key (its key
+ * specs are complete, as it has no movable keys): it fails on its arguments and applies no pending frame. A module
+ * command with the getkeys-api flag can use any key if its getkeys callback finds no key in argv. */
+static int mmoNeedsAll(struct serverCommand *cmd, robj **argv, int argc, int dbid) {
+    if (mmoModuleGetKeys(cmd)) {
+        if (dbid < 0) return 1;
+        getKeysResult result;
+        initGetKeysResult(&result);
+        int numkeys = getKeysFromCommandWithSpecs(cmd, argv, argc, GET_KEYSPEC_DEFAULT, &result);
+        getKeysFreeResult(&result);
+        return numkeys <= 0;
+    }
     if (mmoCmdUsesAnyKey(cmd)) return 1;
     return cmd->key_specs_num > 0 && dbid < 0 && !mmoScriptCommand(cmd);
 }
@@ -4252,12 +4295,18 @@ static int mmoScriptState(struct serverCommand *cmd, robj **argv, int argc) {
 static int mmoWaitsFor(struct serverCommand *cmd, robj **argv, int argc, int dbid) {
     if (mmoScriptCommand(cmd))
         return mmoScriptState(cmd, argv, argc) == MM_SCRIPT_KEYSPACE_YES && mmoPendingOutside(cmd, argv, argc, dbid);
-    return mmoNeedsAll(cmd, dbid);
+    return mmoNeedsAll(cmd, argv, argc, dbid);
 }
 
-/* Apply the pending frames that the command cmd with argv in the database dbid can see (mmOpsFlushPendingClient()). */
+/* Apply the pending frames that the command cmd with argv in the database dbid can see (mmOpsFlushPendingClient()). A
+ * module command with the getkeys-api flag applies the pending frames of the keys that its callback finds, or all if it
+ * finds none (mmoNeedsAll()), with one call of the callback. */
 static void mmoFlushForCommand(struct serverCommand *cmd, robj **argv, int argc, int dbid) {
-    if (mmoNeedsAll(cmd, dbid)) {
+    if (mmoModuleGetKeys(cmd)) {
+        mmoFlushKeysOf(cmd, argv, argc, dbid, 1);
+        return;
+    }
+    if (mmoNeedsAll(cmd, argv, argc, dbid)) {
         mmOpsFlushPending();
         return;
     }
@@ -4329,19 +4378,19 @@ static int mmoUsesData(struct serverCommand *cmd) {
 
 /* Return 1 if the command of client c waits for all pending frames to apply (blockPostponeClient() in
  * processCommand()): a command that can use any key (mmoNeedsAll(); DBSIZE, SCAN, KEYS, RANDOMKEY, FLUSHALL, SAVE,
- * DEBUG, module commands), a script or a function call that can call such a command when a key that it did not
- * declare has pending frames (mmoWaitsFor()), or an EXEC with such a command. While a module is loaded
- * (mmOpsKeyspaceModule()), each command that uses the data waits (mmoUsesData()): a keyspace notification of its
- * write runs a callback of the module in the command, the callback can call such a command, and it cannot wait. Before, such a
- * command applied all pending frames in one step, also of the keys on hold, and the event loop stopped for all their
- * rewinds (200 ms and more on a node that catches up after a full sync).
- * While a command waits, the keys on hold apply as other pending keys (mmoHoldKeep()), in the slices at the start of
- * each event loop turn (replicationMMLinkSlicesStart()), one key at a time, and the links do not start new input
+ * DEBUG, module commands without complete key specs), a script or a function call that can call such a command when a
+ * key that it did not declare has pending frames (mmoWaitsFor()), or an EXEC with such a command. While a module is
+ * loaded (mmOpsKeyspaceModule()), each command that uses the data waits (mmoUsesData()): a keyspace notification of its
+ * write runs a callback of the module in the command, the callback can call such a command, and it cannot wait. Before,
+ * such a command applied all pending frames in one step, also of the keys on hold, and the event loop stopped for all
+ * their rewinds (200 ms and more on a node that catches up after a full sync). While a command waits, the keys on hold
+ * apply as other pending keys (mmoHoldKeep()), in the slices at the start of each event loop turn
+ * (replicationMMLinkSlicesStart()), one key at a time, and the links do not start new input
  * (replicationMMLinkSliceEnds()), so no new pending frame comes. When no pending frame remains, the commands run again
  * (mmOpsDrainRelease()), before the links go on. So the command sees each frame that this node got before it, as
  * before, and no turn of the event loop applies more than one slice and one key. The commands of the links and of the
- * replicas, and RREPLAY, REPLCONF and PING never wait. In a script, a module command or an EXEC that waited, no
- * pending frame remains. */
+ * replicas, and RREPLAY, REPLCONF and PING never wait. In a script, a module command or an EXEC that waited, no pending
+ * frame remains. */
 int mmOpsClientWaits(client *c) {
     if (!server.active_replica || !server.multi_master || !server.mm_ops_pending || mmo.pending == NULL ||
         listLength(mmo.pending) == 0 || mmo.applying || isPausedActions(PAUSE_ACTION_REPLICA))
@@ -4380,7 +4429,8 @@ int mmOpsDrainRelease(void) {
 }
 
 /* A module that is not static loaded: delta 1 (moduleInitPostOnLoadResolved()). It unloads: delta -1. A module can
- * call a command that can use any key (DBSIZE, SCAN, KEYS, a module command; mmoCmdUsesAnyKey()) with RM_Call() in a
+ * call a command that can use any key (DBSIZE, SCAN, KEYS, a module command without complete key specs;
+ * mmoCmdUsesAnyKey()) with RM_Call() in a
  * callback that cannot wait (a keyspace notification or another server event, a callback of the event loop, of a
  * blocked client or of INFO). The server cannot know before the call if a module does it: a module that did not call
  * such a command can call it in its next callback. Before, the server learned it from the first such call of each
@@ -4449,15 +4499,15 @@ void mmOpsModuleWaitAsk(void) {
  * function call applies the pending frames of its declared keys, and each command that it runs applies the pending
  * frames of its own keys (this function runs again in call()); a script that can call a command that can use any key
  * waited for all pending frames (mmoWaitsFor()). EXEC applies the pending frames of the watched keys and of the keys of
- * its queued commands. A command that can use keys that are not in its arguments (module commands, commands with
- * movable keys, MOVE and COPY to another database), or a command without keys that reads or writes the data, or that
- * can save it (SAVE, BGSAVE, SYNC, DEBUG, SHUTDOWN, mmoKeylessUsesData()), applies all pending frames. A client command
- * waited for them in processCommand() (mmOpsClientWaits()), a script that can call such a command before it started
- * (mmoWaitsFor()), a module timer or thread before its callback or its lock (mmOpsModuleWait()), so this applies them
- * in one step only for a call in a module callback out of a client command that uses the data (mmOpsKeyspaceModule()):
- * at most the late frames of one input batch. Other commands
- * without keys (INFO, SELECT, MULTI, PUBLISH, LATENCY, SLOWLOG, CONFIG GET, CLIENT LIST) apply none: INFO then shows
- * the pending keys (mm_ops_pending_keys). */
+ * its queued commands. A command that can use keys that are not in its arguments (module commands without complete key
+ * specs, commands with movable keys, MOVE and COPY to another database), or a command without keys that reads or writes
+ * the data, or that can save it (SAVE, BGSAVE, SYNC, DEBUG, SHUTDOWN, mmoKeylessUsesData()), applies all pending
+ * frames. A client command waited for them in processCommand() (mmOpsClientWaits()), a script that can call such a
+ * command before it started (mmoWaitsFor()), a module timer or thread before its callback or its lock
+ * (mmOpsModuleWait()), so this applies them in one step only for a call in a module callback out of a client command
+ * that uses the data (mmOpsKeyspaceModule()): at most the late frames of one input batch. Other commands without keys
+ * (INFO, SELECT, MULTI, PUBLISH, LATENCY, SLOWLOG, CONFIG GET, CLIENT LIST) apply none: INFO then shows the pending
+ * keys (mm_ops_pending_keys). */
 void mmOpsFlushPendingClient(client *c) {
     struct serverCommand *cmd = c->cmd;
     if (!server.mm_ops_pending || mmo.applying || isPausedActions(PAUSE_ACTION_REPLICA)) return;
@@ -4515,9 +4565,27 @@ void mmOpsFlushPendingAll(void) {
     mmOpsFlushPending();
 }
 
-/* Return 1 if the command cmd can use keys that are not in its arguments (mmoCmdUsesAnyKey()). */
-int mmOpsCmdUsesAnyKey(struct serverCommand *cmd) {
-    return cmd && mmoCmdUsesAnyKey(cmd);
+/* Return 1 if the command of the client c (a command that a module runs with ValkeyModule_Call()) can use keys that
+ * are not in its arguments (mmoNeedsAll()). */
+int mmOpsCmdUsesAnyKey(client *c) {
+    return c->cmd && mmoNeedsAll(c->cmd, c->argv, c->argc, c->db->id);
+}
+
+/* A module adds or removes a command, or sets the key specs of a command (moduleCreateCommandProxy(),
+ * VM_SetCommandInfo(), moduleUnregisterCommands()). A cached script or function keeps the result of the check of its
+ * body (mmOpsScriptKeyspace()), and the check depends on the key specs of the module commands that the body calls
+ * (mmoCmdUsesAnyKey()): a module command with complete key specs is safe, an unknown command or another module command
+ * is not. So a change of the module commands makes the cached results old (mmOpsCommandGen()): a module that unloads
+ * and a module that loads a command of the same name without key specs would else let a script run at once that can
+ * call a command that can use any key. */
+void mmOpsModuleCommandsChanged(void) {
+    mmo.cmd_gen++;
+}
+
+/* Return the count of changes of the module commands (mmOpsModuleCommandsChanged()). A cached script or function
+ * checks its body again when the count changed since its last check. */
+unsigned long long mmOpsCommandGen(void) {
+    return mmo.cmd_gen;
 }
 
 /* A module that declared VALKEYMODULE_OPTIONS_MM_NO_ANYKEY reads all keys or calls a command that can use any key. Return

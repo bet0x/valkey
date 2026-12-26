@@ -17,13 +17,18 @@
  *                     thread-safe context lock, which the next keyspace notification of a key "mmgo:*" starts, or in
  *                     each keyspace notification of a key "mmks:*" (notify, until off)
  * mmmod.dbsizeresult  [<DBSIZE calls> <result of the last call>]
- * mmmod.readin openkey|exists|dbsize|scan|randomkey|call <key>
+ * mmmod.readin openkey|exists|dbsize|scan|randomkey|call|callkeyget <key>
  *                     read one time in the next keyspace notification of a key "mmrd:*": the value of <key> with
  *                     ValkeyModule_OpenKey, 1 or 0 with ValkeyModule_KeyExists, ValkeyModule_DbSize, the value of <key>
  *                     and the names of all keys with ValkeyModule_Scan, 1 if 1000 calls of ValkeyModule_RandomKey
- *                     returned <key> (else 0), or the value of <key> with ValkeyModule_Call of GET
+ *                     returned <key> (else 0), or the value of <key> with ValkeyModule_Call of GET or of mmmod.keyget
  * mmmod.readresult    the result of the last read of mmmod.readin, or an empty array
- * mmmod.noanykey 1|0  set or clear VALKEYMODULE_OPTIONS_MM_NO_ANYKEY with ValkeyModule_SetModuleOptions */
+ * mmmod.noanykey 1|0  set or clear VALKEYMODULE_OPTIONS_MM_NO_ANYKEY with ValkeyModule_SetModuleOptions
+ * mmmod.keyget <key>  the value of the string <key> with ValkeyModule_OpenKey, or "(nil)": a command with complete key
+ *                     specs (ValkeyModule_SetCommandInfo)
+ * mmmod.getkeysget [<key>]
+ *                     the same, with the getkeys-api flag and no key specs: the getkeys callback gives <key>, or no
+ *                     key without it ("(nil)") */
 
 #include "valkeymodule.h"
 
@@ -187,8 +192,8 @@ static void MMReadNow(ValkeyModuleCtx *ctx) {
             ValkeyModule_FreeString(ctx, k);
         }
         MMReadAdd(ValkeyModule_CreateStringFromLongLong(NULL, seen));
-    } else if (!strcmp(api, "call")) {
-        ValkeyModuleCallReply *reply = ValkeyModule_Call(ctx, "GET", "s", mm_read_key);
+    } else if (!strcmp(api, "call") || !strcmp(api, "callkeyget")) {
+        ValkeyModuleCallReply *reply = ValkeyModule_Call(ctx, !strcmp(api, "call") ? "GET" : "mmmod.keyget", "s", mm_read_key);
         if (reply && ValkeyModule_CallReplyType(reply) == VALKEYMODULE_REPLY_STRING)
             MMReadAdd(ValkeyModule_CreateStringFromCallReply(reply));
         else
@@ -200,12 +205,12 @@ static void MMReadNow(ValkeyModuleCtx *ctx) {
 /* mmmod.readin <api> <key>. */
 static int MMReadIn_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
     if (argc != 3) return ValkeyModule_WrongArity(ctx);
-    static const char *apis[] = {"openkey", "exists", "dbsize", "scan", "randomkey", "call"};
+    static const char *apis[] = {"openkey", "exists", "dbsize", "scan", "randomkey", "call", "callkeyget"};
     const char *api = ValkeyModule_StringPtrLen(argv[1], NULL);
     mm_read_api = NULL;
     for (size_t i = 0; i < sizeof(apis) / sizeof(apis[0]); i++)
         if (!strcasecmp(api, apis[i])) mm_read_api = apis[i];
-    if (mm_read_api == NULL) return ValkeyModule_ReplyWithError(ctx, "ERR use openkey, exists, dbsize, scan, randomkey or call");
+    if (mm_read_api == NULL) return ValkeyModule_ReplyWithError(ctx, "ERR use openkey, exists, dbsize, scan, randomkey, call or callkeyget");
     if (mm_read_key) ValkeyModule_FreeString(NULL, mm_read_key);
     mm_read_key = ValkeyModule_CreateStringFromString(NULL, argv[2]);
     MMReadClear();
@@ -228,6 +233,42 @@ static int MMNoAnyKey_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, i
     if (ValkeyModule_StringToLongLong(argv[1], &on) != VALKEYMODULE_OK) return ValkeyModule_ReplyWithError(ctx, "ERR use 1 or 0");
     ValkeyModule_SetModuleOptions(ctx, on ? VALKEYMODULE_OPTIONS_MM_NO_ANYKEY : 0);
     return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
+}
+
+/* mmmod.keyget <key>: reply with the value of the string key, or "(nil)". */
+static int MMKeyGet_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    if (argc != 2) return ValkeyModule_WrongArity(ctx);
+    ValkeyModuleKey *key = ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ);
+    ValkeyModuleString *v = MMReadValue(key);
+    if (key) ValkeyModule_CloseKey(key);
+    ValkeyModule_ReplyWithString(ctx, v);
+    ValkeyModule_FreeString(NULL, v);
+    return VALKEYMODULE_OK;
+}
+
+/* mmmod.getkeysget [<key>]: give <key> to the getkeys callback, else reply as mmmod.keyget, or "(nil)" without a key. */
+static int MMGetKeysGet_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    if (argc > 2) return ValkeyModule_WrongArity(ctx);
+    if (ValkeyModule_IsKeysPositionRequest(ctx)) {
+        if (argc == 2) ValkeyModule_KeyAtPos(ctx, 1);
+        return VALKEYMODULE_OK;
+    }
+    if (argc == 1) return ValkeyModule_ReplyWithSimpleString(ctx, "(nil)");
+    return MMKeyGet_Command(ctx, argv, argc);
+}
+
+/* Set complete key specs of mmmod.keyget: one key at index 1, read. */
+static int MMKeyGetInfo(ValkeyModuleCtx *ctx) {
+    ValkeyModuleCommand *cmd = ValkeyModule_GetCommand(ctx, "mmmod.keyget");
+    if (cmd == NULL) return VALKEYMODULE_ERR;
+    ValkeyModuleCommandKeySpec specs[] = {{.flags = VALKEYMODULE_CMD_KEY_RO | VALKEYMODULE_CMD_KEY_ACCESS,
+                                           .begin_search_type = VALKEYMODULE_KSPEC_BS_INDEX,
+                                           .bs.index.pos = 1,
+                                           .find_keys_type = VALKEYMODULE_KSPEC_FK_RANGE,
+                                           .fk.range = {0, 1, 0}},
+                                          {0}};
+    ValkeyModuleCommandInfo info = {.version = VALKEYMODULE_COMMAND_INFO_VERSION, .arity = 2, .key_specs = specs};
+    return ValkeyModule_SetCommandInfo(cmd, &info);
 }
 
 /* Keep the value in the module (no key) and replicate the command. */
@@ -420,7 +461,10 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
         ValkeyModule_CreateCommand(ctx, "mmmod.dbsizeresult", MMDbsizeResult_Command, "readonly", 0, 0, 0) == VALKEYMODULE_ERR ||
         ValkeyModule_CreateCommand(ctx, "mmmod.readin", MMReadIn_Command, "readonly", 0, 0, 0) == VALKEYMODULE_ERR ||
         ValkeyModule_CreateCommand(ctx, "mmmod.readresult", MMReadResult_Command, "readonly", 0, 0, 0) == VALKEYMODULE_ERR ||
-        ValkeyModule_CreateCommand(ctx, "mmmod.noanykey", MMNoAnyKey_Command, "readonly", 0, 0, 0) == VALKEYMODULE_ERR)
+        ValkeyModule_CreateCommand(ctx, "mmmod.noanykey", MMNoAnyKey_Command, "readonly", 0, 0, 0) == VALKEYMODULE_ERR ||
+        ValkeyModule_CreateCommand(ctx, "mmmod.keyget", MMKeyGet_Command, "readonly", 0, 0, 0) == VALKEYMODULE_ERR ||
+        ValkeyModule_CreateCommand(ctx, "mmmod.getkeysget", MMGetKeysGet_Command, "readonly getkeys-api", 0, 0, 0) == VALKEYMODULE_ERR ||
+        MMKeyGetInfo(ctx) == VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;
     if (ValkeyModule_SubscribeToKeyspaceEvents(ctx, VALKEYMODULE_NOTIFY_ALL, MMKeyspace_Notification) != VALKEYMODULE_OK)
         return VALKEYMODULE_ERR;

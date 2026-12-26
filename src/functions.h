@@ -71,6 +71,7 @@ typedef struct functionInfo {
     compiledFunction *compiled_function; /* Compiled function structure */
     functionLibInfo *li;                 /* Pointer to the library created the function */
     unsigned char mm_keyspace;           /* Multi-master: MM_SCRIPT_KEYSPACE_* of the library code */
+    unsigned long long mm_gen;           /* Multi-master: mmOpsCommandGen() at the check of mm_keyspace */
 } functionInfo;
 
 /* Hold information about the specific library.

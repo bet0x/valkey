@@ -338,7 +338,7 @@ static pthread_cond_t moduleMMDrainedCond = PTHREAD_COND_INITIALIZER;
 static void moduleMMRecount(ValkeyModule *module);
 
 /* Multi-master: return 1 if the callbacks, timers and threads of module can read all keys (DBSIZE, SCAN, a module
- * command with VM_Call(), VM_DbSize(), VM_Scan()): it is not static and did not declare
+ * command without complete key specs with VM_Call(), VM_DbSize(), VM_Scan()): it is not static and did not declare
  * VALKEYMODULE_OPTIONS_MM_NO_ANYKEY. */
 static int moduleMMReadsAll(ValkeyModule *module) {
     return !module->is_static_module && !(module->options & VALKEYMODULE_OPTIONS_MM_NO_ANYKEY);
@@ -1528,6 +1528,7 @@ ValkeyModuleCommand *moduleCreateCommandProxy(struct ValkeyModule *module,
     cp->serverCmd->proc = ValkeyModuleCommandDispatcher;
     cp->serverCmd->flags = flags | CMD_MODULE;
     cp->serverCmd->module_cmd = cp;
+    mmOpsModuleCommandsChanged();
     if (firstkey != 0) {
         cp->serverCmd->key_specs_num = 1;
         cp->serverCmd->key_specs = zcalloc(sizeof(keySpec));
@@ -2195,6 +2196,7 @@ int VM_SetCommandInfo(ValkeyModuleCommand *command, const ValkeyModuleCommandInf
     /* Fields added in future versions to be added here, under conditions like
      * `if (info->version >= 2) { access version 2 fields here }` */
 
+    mmOpsModuleCommandsChanged();
     return VALKEYMODULE_OK;
 }
 
@@ -2734,11 +2736,19 @@ void VM_Yield(ValkeyModuleCtx *ctx, int flags, const char *busy_reply) {
  *
  * VALKEYMODULE_OPTIONS_MM_NO_ANYKEY:
  * Multi-master only. When set, the module declares that, other than in its
- * own commands, it never reads all keys: it does not call VM_DbSize(),
- * VM_Scan() or VM_RandomKey(), and does not call a command that can use any
- * key (DBSIZE, SCAN, KEYS, RANDOMKEY, FLUSHALL, a module command, a command
- * with movable keys) with VM_Call(), in keyspace notifications, server events,
- * timers, threads and other callbacks. Reads of one key stay allowed
+ * own commands that have no complete key specs, it never reads all keys: it
+ * does not call VM_DbSize(), VM_Scan() or VM_RandomKey(), and does not call a
+ * command that can use any key (DBSIZE, SCAN, KEYS, RANDOMKEY, FLUSHALL, a
+ * module command without complete key specs, a command with movable keys)
+ * with VM_Call(), in keyspace notifications, server events, timers, threads,
+ * other callbacks and its commands with complete key specs. A module command
+ * has complete key specs if its key specs (or first, last and step keys) find
+ * all its keys: no key spec is INCOMPLETE or has VARIABLE_FLAGS, and the
+ * getkeys-api flag is not set (with that flag, the keys that the getkeys
+ * callback finds count). Such a command runs as a native command with keys:
+ * it does not wait for all pending late frames, only the frames of its keys
+ * apply before it. A module command without complete key specs waits for all
+ * pending late frames before it runs. Reads of one key stay allowed
  * everywhere (VM_OpenKey() and VM_Call() of a command with keys apply the
  * pending late frames of the key first). Without the option, each loaded
  * module puts a multi-master node that catches up in the drain mode: the
@@ -4462,7 +4472,7 @@ static void moduleMMReadAll(ValkeyModuleCtx *ctx) {
  * callback there (a keyspace notification of the write) applies them here, as VM_OpenKey() does. */
 static void moduleMMBeforeCall(ValkeyModuleCtx *ctx, client *c) {
     if (!server.mm_ops_pending) return;
-    if (mmOpsCmdUsesAnyKey(c->cmd)) moduleMMNoAnyKeyBreach(ctx);
+    if (mmOpsCmdUsesAnyKey(c)) moduleMMNoAnyKeyBreach(ctx);
     if (server.rreplay_exec_depth > 0) mmLatencyRun("mm-pending-module", mmOpsFlushPendingClient(c));
 }
 
@@ -14153,6 +14163,7 @@ void moduleUnregisterCommands(struct ValkeyModule *module) {
     hashtableCleanupIterator(&iter);
     /* Invalidate COMMAND response cache since we removed commands */
     invalidateCommandCache();
+    mmOpsModuleCommandsChanged();
 }
 
 /* Remove every cluster message receiver that belongs to the given module. */

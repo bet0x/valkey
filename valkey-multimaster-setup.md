@@ -621,14 +621,15 @@ Other fields (among others):
   command; a command that uses only the state of the server, such as LATENCY, SLOWLOG, CONFIG GET, CLIENT LIST, WAIT,
   SCRIPT EXISTS or FUNCTION LIST, applies none, so a monitor that polls them does not stop the event loop), and the GC
   and the epoch digest wait. A client command that can use any key (DBSIZE, SCAN, KEYS, RANDOMKEY, FLUSHALL, FLUSHDB,
-  SWAPDB, SAVE, DEBUG, a module command, a command with movable keys), or an EXEC with such a command, waits until all
+  SWAPDB, SAVE, DEBUG, a module command without complete key specs, a command with movable keys), or an EXEC with
+  such a command, waits until all
   pending frames applied, also of the keys on hold: they apply in the slices of the next turns, one key at a time, and
   the links start no new input until the command ran. So the command sees each frame that the node got before it, and
   no turn of the event loop applies all pending keys in one step (a monitor that polls DBSIZE or a client that
   iterates with SCAN does not stop the event loop; the command waits for about the time of the rewinds).
   `mm_ops_drain_waits` counts these waits. A script or a function call waits in the same way when a key that it did
   not declare has pending frames and its body can call such a command (`redis.call('DBSIZE')`, SCAN, KEYS, a module
-  command). A script cannot wait in the middle, so the node checks the Lua body (or the library code of a function)
+  command without complete key specs). A script cannot wait in the middle, so the node checks the Lua body (or the library code of a function)
   one time before its first run with pending frames, and keeps the result for each cached script and function: the
   body cannot call such a command only if each `server.call()` or `redis.call()` (and `pcall`) is called at once with
   a string literal as the command name, of a command that cannot use any key (for a container command such as CLIENT
@@ -651,10 +652,18 @@ Other fields (among others):
   client command does: `RM_OpenKey()` and `RM_KeyExists()` apply the pending frames of the key first (the rewind of
   one key), and `RM_DbSize()`, `RM_Scan()` and `RM_RandomKey()` apply all pending frames first, also in a keyspace
   notification of a write of a peer, where `RM_Call()` applies them too (a pending write of another key then applies
-  inside that write). `mm_ops_module_reads` counts these reads that applied frames. A module that never reads all
-  keys out of its own commands (no `RM_DbSize()`, `RM_Scan()`, `RM_RandomKey()`, and no `RM_Call()` of DBSIZE, SCAN,
-  KEYS, RANDOMKEY, FLUSHALL, a module command or a command with movable keys in its keyspace notifications, server
-  events, timers, threads and other callbacks) can declare it with `VALKEYMODULE_OPTIONS_MM_NO_ANYKEY` in
+  inside that write). `mm_ops_module_reads` counts these reads that applied frames. A module command with complete
+  key specs is a command with keys, as a native command: its key specs (or its first, last and step keys) have no
+  INCOMPLETE or VARIABLE_FLAGS key spec and it has no `getkeys-api` flag. Called by a client, by a script or with
+  `RM_Call()` (also in a keyspace notification), it applies only the pending frames of its keys and does not wait for
+  the other keys; a key that it reads out of its key specs applies its own frames first, as above, so the command
+  sees the final data of each key that it reads. A module command with the `getkeys-api` flag uses the keys that its
+  getkeys callback gives, and waits as a command that can use any key when the callback gives none. A module command
+  without key specs can use any key. A module that never reads all keys out of its own commands without complete key
+  specs (no `RM_DbSize()`, `RM_Scan()`, `RM_RandomKey()`, and no `RM_Call()` of DBSIZE, SCAN, KEYS, RANDOMKEY,
+  FLUSHALL, a module command without complete key specs or a command with movable keys in its keyspace
+  notifications, server events, timers, threads, other callbacks and its commands with complete key specs) can
+  declare it with `VALKEYMODULE_OPTIONS_MM_NO_ANYKEY` in
   `RM_SetModuleOptions()`, at the load or later: it does not count in `mm_ops_keyspace_modules` (a NOTICE in the log),
   so it does not put the node in this drain mode, and its timers and thread-safe context locks do not wait. Its reads
   of one key still apply the pending frames of the key. If such a module still reads all keys while frames are
