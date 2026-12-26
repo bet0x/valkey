@@ -334,7 +334,9 @@ stream. If the merge changes the data of A, A also asks the peers that get write
 
 Merge push: the writes that a merge brings into a node (a full sync with merge, a merge session) are not frames, so they
 do not go on its forward links. After a merge with changes the node asks each upstream to which it relays frames of
-other origins (in a chain, or while the link state is not stable) to merge from it with the same merge session
+other origins (in a chain, while the link state is not stable, or while the link-state records do not show the path of
+an origin to the node: for example the record that the sender sent while its links to the node were down, which a
+stable link state can keep until the next record of the sender) to merge from it with the same merge session
 (`REPLCONF mm-first-contact`, also on a two-way link, so the upstream keeps its primary). Not the node that sent the
 merged data, not a replica of the node (it does a full sync), not during a restart repair (step 2 asks each upstream),
 not in cluster mode or with `multi-master-no-forward`. The session sends the data covers of the upstream, so the RDB has

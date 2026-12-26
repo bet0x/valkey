@@ -2338,8 +2338,8 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 # waits (repl-diskless-sync-delay on S). R restarts (how: reload is DEBUG RELOAD, rdb is SHUTDOWN SAVE and a start
 # from the RDB, aof is a clean shutdown and a start from the AOF). After the start the data cover of S on R must stay
 # below the frame (the heartbeats of S do not raise it), R must wait for the merge and ask S for it, and the merge then
-# brings the key. Only S and R are compared: P gets the frames of S only by relay from R, and the merge push of R to P
-# after a restart depends on the link state of that time. Returns the client of R.
+# brings the key. P gets the frames of S only by relay from R, so R skipped the frame for P too: the merge with changes
+# on R must go on to P (merge push), and all three nodes must have the key. Returns the client of R.
 proc mm_lost_restart_round {P S key how} {
     set R [srv 0 client]
     set idS [status $S mm_origin_id]
@@ -2382,7 +2382,10 @@ proc mm_lost_restart_round {P S key how} {
     } else {
         fail "the merge after the restart ($how) does not bring the key of the frame that R lacks: [$R info multimaster]"
     }
-    wait_for_digest_match [list $S $R]
+    wait_for_condition 200 100 {[$P get $key] eq {v}} else {
+        fail "P does not get the key of the frame that R lacked after the merge of R ($how): [$R info multimaster]"
+    }
+    wait_for_digest_match [list $P $S $R]
     return $R
 }
 
@@ -2438,6 +2441,72 @@ start_server {overrides {save {} appendonly yes appendfsync everysec active-repl
             fail "the mesh of S and R is not ready: [$R info multimaster]"
         }
         set R [mm_lost_restart_round $P $S mm:lost:aof aof]
+    }
+}
+}
+}
+
+# A merge with changes asks the upstreams that get frames of other origins only from this node to merge from it (merge
+# push), by the link-state tree of each origin. The record of an origin can be older than its links: a record that S
+# sent while its links to R were down stays in a stable LSDB until the next record of S, and its tree does not reach R.
+# Such a tree does not tell which upstreams get S only from R, so R floods and pushes. Here R refuses the links of S
+# (requirepass) while the merge from S that brings the frame that R skipped waits; P gets the frames of S only by relay
+# from R, so P must get the key from a merge push of R.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync yes repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync yes repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync yes repl-diskless-sync-delay 0 rename-command {SETNX mmrenamedsetnx}}} {
+    set P [srv -2 client]
+    set S [srv -1 client]
+    set R [srv 0 client]
+
+    test {MM merge push: a merge with changes pushes to an upstream also while the record of the sender does not show its path to this node} {
+        $R replicaof add [srv -2 host] [srv -2 port]
+        wait_for_condition 100 100 {[status $R master_link_status] eq {up}} else {fail "R has no link to P"}
+        $R replicaof add [srv -1 host] [srv -1 port]
+        $S replicaof add [srv 0 host] [srv 0 port]
+        wait_for_condition 100 100 {[status $S master_link_status] eq {up}} else {fail "S has no link to R"}
+        $S set mm:stale:before v
+        wait_for_condition 100 100 {
+            [$P get mm:stale:before] eq {v} && [status $R mm_merge_in_progress] == 0 && [status $R mm_repair_queue] == 0 &&
+            [status $S mm_status] eq {ok} && [status $R mm_status] eq {ok} && [status $R mm_lsdb_stable] == 1
+        } else {
+            fail "the mesh of S and R is not ready: [$R info multimaster]"
+        }
+        set digest_mesh [status $R mm_lsdb_digest]
+        set loglines_r [count_log_lines 0]
+        $S config set repl-diskless-sync-delay 60
+        assert_equal 1 [$S setnx mm:stale:k v]
+        $S set mm:stale:after v
+        wait_for_condition 100 100 {[$R get mm:stale:after] eq {v} && [status $R mm_link_reject_repair] == 1} else {
+            fail "R does not skip the frame: [$R info multimaster]"
+        }
+        wait_for_condition 100 100 {[$P get mm:stale:after] eq {v}} else {fail "P does not get the write after the frame"}
+        assert_equal 0 [$P exists mm:stale:k]
+        $R config set requirepass mmstalepass
+        $R client kill type normal skipme yes
+        $R client kill type replica
+        wait_for_condition 100 100 {
+            [status $S master_link_status] ne {up} && [status $R mm_lsdb_stable] == 1 && [status $P mm_lsdb_stable] == 1 &&
+            [status $R mm_lsdb_digest] ne $digest_mesh && [status $R mm_lsdb_digest] eq [status $S mm_lsdb_digest] &&
+            [status $R mm_lsdb_digest] eq [status $P mm_lsdb_digest]
+        } else {
+            fail "the LSDB without the links of S to R is not stable: [$R info multimaster]"
+        }
+        set pushes [status $R mm_merge_push_requests]
+        $S config set repl-diskless-sync-delay 0
+        wait_for_condition 200 100 {
+            [$R get mm:stale:k] eq {v} && [status $R mm_link_reject_repair] == 0 && [status $R mm_merge_in_progress] == 0
+        } else {
+            fail "the merge from S does not bring the key of the frame that R lacks: [$R info multimaster]"
+        }
+        $R config set requirepass ""
+        wait_for_condition 100 100 {[status $S master_link_status] eq {up}} else {fail "S has no link to R again"}
+        wait_for_condition 200 100 {[$P get mm:stale:k] eq {v}} else {
+            fail "P does not get the key that the merge brought to R: R did not push the merge to P (push requests [status $R mm_merge_push_requests], before $pushes)"
+        }
+        assert_morethan [status $R mm_merge_push_requests] $pushes
+        verify_log_message 0 "*it can lack the writes that a merge brought to this node (merge push)*" $loglines_r
+        wait_for_digest_match [list $P $S $R]
     }
 }
 }

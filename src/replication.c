@@ -330,7 +330,7 @@ static void mmUpstreamReaddCheck(valkeyUpstreamRuntime *runtime);
 static void upstreamRuntimeFromReply(valkeyUpstreamRuntime *runtime, char known, char hole);
 static void mmMergePushAsk(valkeyUpstreamRuntime *runtime);
 static int mmMergePushIsReplica(valkeyUpstreamRuntime *runtime);
-static int mmMergePushRelays(valkeyUpstreamRuntime *runtime);
+static int mmMergePushRelays(valkeyUpstreamRuntime *runtime, const char *sender);
 static int upstreamRuntimeRepairBySession(valkeyUpstreamRuntime *runtime);
 static void upstreamRuntimeRequestPeerFullResync(valkeyUpstreamRuntime *runtime);
 static int mmMergeServedConfirm(const char *token, long long since_ms);
@@ -2449,7 +2449,7 @@ static void mmUpstreamReaddCheck(valkeyUpstreamRuntime *runtime) {
         serverLog(LL_NOTICE, "Upstream %s:%d is the upstream that this node removed before (origin %s), and it has the progress of this node: its link continues it, without a merge%s.",
                   runtime->host, runtime->port, runtime->peer_origin_id,
                   runtime->mm_from_hole ? " (the upstream repairs the hole of the link)" : "");
-        if (runtime->readd_merged && !mmMergePushIsReplica(runtime) && mmMergePushRelays(runtime)) mmMergePushAsk(runtime);
+        if (runtime->readd_merged && !mmMergePushIsReplica(runtime) && mmMergePushRelays(runtime, NULL)) mmMergePushAsk(runtime);
         runtime->readd_merged = 0;
         return;
     }
@@ -6436,6 +6436,14 @@ static mmLinkRecord *mmLinkRecordGet(const char *origin) {
     return de ? dictGetVal(de) : NULL;
 }
 
+/* 1 if origin is a member of the LSDB (mmLinkStateEvaluate()). */
+static int mmLinkOriginIsMember(const char *origin) {
+    if (mm_lsdb_member_ids == NULL) return 0;
+    char needle[CONFIG_RUN_ID_SIZE + 2];
+    snprintf(needle, sizeof(needle), "%.*s,", CONFIG_RUN_ID_SIZE, origin);
+    return strstr(mm_lsdb_member_ids, needle) != NULL;
+}
+
 /* 1 if origin has a retired record (mmLinkRecordIsRetired()) and is not a member. */
 static int mmLinkOriginIsRetired(const char *origin) {
     mmLinkRecord *r = mmLinkRecordGet(origin);
@@ -7380,7 +7388,11 @@ sds replicationMMMeshInfo(sds info) {
 /* The upstreams (origin IDs, joined with ",") to which this node relays a frame of origin X on the tree of X.
  * Distances from X over forward edges (M -> U) and stream edges (P => M, P the primary of M). An upstream U needs no
  * relay if X has a forward edge to U, or if the primary of U is nearer to X than U. Otherwise its parent is the node
- * with the lowest origin ID one step nearer to X with a forward edge to U. */
+ * with the lowest origin ID one step nearer to X with a forward edge to U.
+ * "*" if the records do not show a path from X to this node: X is not a member (and not retired), or its tree does not
+ * reach this node. Then a record on the path is older than a link (for example the record that X sent while its link
+ * to this node was down, which can stay in a stable LSDB until the next record of X), so the tree does not tell which
+ * upstreams get X only from this node: this node floods (mmLinkStateRelays()). */
 static sds mmLinkStateComputeTargets(const char *origin) {
     int count;
     sds *members = mmLinkStateMembers(&count);
@@ -7388,6 +7400,7 @@ static sds mmLinkStateComputeTargets(const char *origin) {
     int x = mmLinkMemberIndex(members, count, origin);
     if (x < 0) {
         mmLinkMembersFree(members, count);
+        if (!mmLinkOriginIsRetired(origin)) targets = sdscatlen(targets, "*", 1);
         return targets;
     }
     mmLinkRecord **rec = zcalloc(sizeof(*rec) * count);
@@ -7421,7 +7434,8 @@ static sds mmLinkStateComputeTargets(const char *origin) {
             }
         }
     }
-    for (int e = 0; rec[0] && e < rec[0]->nedges; e++) {
+    if (dist[0] < 0) targets = sdscatlen(targets, "*", 1);
+    for (int e = 0; dist[0] >= 0 && rec[0] && e < rec[0]->nedges; e++) {
         int u = mmLinkMemberIndex(members, count, rec[0]->edges[e].id);
         if (u < 0 || u == x || dist[u] <= 0 || dist[0] != dist[u] - 1) continue;
         int direct = 0;
@@ -7450,8 +7464,9 @@ static sds mmLinkStateComputeTargets(const char *origin) {
 }
 
 /* Return 1 if this node relays a frame of origin to the upstream with the origin ID peer. With an LSDB that is not
- * stable, an upstream with an unknown origin ID, or an upstream that is not a member (its link is down and no other
- * node reaches it), the node floods: it relays (or queues) the frame for the upstream, so it gets it after a reconnect. */
+ * stable, an upstream with an unknown origin ID, an upstream that is not a member (its link is down and no other node
+ * reaches it), or an origin whose path to this node the records do not show (mmLinkStateComputeTargets() "*"), the
+ * node floods: it relays (or queues) the frame for the upstream, so it gets it after a reconnect. */
 static int mmLinkStateRelays(sds origin, const char *peer) {
     if (!server.active_replica || !server.multi_master || !mm_lsdb_stable || peer == NULL || origin == NULL) return 1;
     char needle[CONFIG_RUN_ID_SIZE + 2];
@@ -7463,7 +7478,7 @@ static int mmLinkStateRelays(sds origin, const char *peer) {
         dictSetVal(mm_lsdb_targets, de, mmLinkStateComputeTargets(origin));
     }
     sds targets = dictGetVal(de);
-    return strstr(targets, needle) != NULL;
+    return targets[0] == '*' || strstr(targets, needle) != NULL;
 }
 
 sds replicationMMLinkStateInfo(sds info) {
@@ -35041,10 +35056,19 @@ static int mmMergePushIsReplica(valkeyUpstreamRuntime *runtime) {
 }
 
 /* Return 1 if this node relays frames of an origin (not of this node, not of the upstream itself) to the upstream of
- * runtime (mmLinkStateRelays(): the link-state tree of the origin, or a flood while the link state is not stable or the
- * origin ID of the upstream is not known). Then the upstream can get writes of that origin only from this node. */
-static int mmMergePushRelays(valkeyUpstreamRuntime *runtime) {
+ * runtime (mmLinkStateRelays(): the link-state tree of the origin, or a flood while the link state is not stable, the
+ * origin ID of the upstream is not known, or the records do not show the path of the origin to this node). Then the
+ * upstream can get writes of that origin only from this node. With a stable LSDB an origin that is not a member (a node
+ * that left the mesh) counts only if it is sender, the node whose RDB the merge loaded (a new peer whose record did
+ * not come yet). */
+static int mmMergePushRelays(valkeyUpstreamRuntime *runtime, const char *sender) {
     if (runtime->peer_origin_id == NULL || server.mm_origin_progress == NULL) return 1;
+    if (sender && sender[0] && strcasecmp(sender, server.mm_origin_id) && strcasecmp(sender, runtime->peer_origin_id)) {
+        sds origin = sdsnew(sender);
+        int relays = mmLinkStateRelays(origin, runtime->peer_origin_id);
+        sdsfree(origin);
+        if (relays) return 1;
+    }
     int relays = 0;
     dictIterator *di = dictGetIterator(server.mm_origin_progress);
     dictEntry *de;
@@ -35053,6 +35077,7 @@ static int mmMergePushRelays(valkeyUpstreamRuntime *runtime) {
         if (sdslen(origin) != CONFIG_RUN_ID_SIZE || !strcasecmp(origin, server.mm_origin_id) ||
             !strcasecmp(origin, runtime->peer_origin_id))
             continue;
+        if (mm_lsdb_stable && !mmLinkOriginIsMember(origin)) continue;
         relays = mmLinkStateRelays(origin, runtime->peer_origin_id);
     }
     dictReleaseIterator(di);
@@ -35132,7 +35157,7 @@ static void mmMergePushPeers(void) {
         if (runtime->host == NULL) continue;
         if (shost && runtime->port == sport && !strcasecmp(runtime->host, shost)) continue;
         if (mm_merge_sender[0] && runtime->peer_origin_id && !strcasecmp(runtime->peer_origin_id, mm_merge_sender)) continue;
-        if (mmMergePushIsReplica(runtime) || !mmMergePushRelays(runtime)) continue;
+        if (mmMergePushIsReplica(runtime) || !mmMergePushRelays(runtime, mm_merge_sender)) continue;
         mmMergePushAsk(runtime);
     }
 }
