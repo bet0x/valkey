@@ -785,7 +785,10 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
     # single write 0.8 s before the burst is no sample (its ACK is the first ACK of a busy period): it does not keep the
     # old rate. Y first applies slowly (20 ms for each frame, a frame each 10 ms), then sleeps 0.2 s when the burst
     # comes, so X gets no ACK of the burst: at the old rate the 100 frames need about 2 s, but their age is only about
-    # 0.2 s (mark 0.5 s). The forward link is the only link of X to Y.
+    # 0.2 s (mark 0.5 s). The forward link is the only link of X to Y. The test reads the lag and the count of time lags
+    # of X while Y sleeps, when the age of the burst is above 1/8 of the mark: an old rate gives a lag of about 2 s and
+    # a time lag then. After the sleep the count depends on the host: if Y starts the sleep after it applied the first
+    # frames of the burst, the stop comes between two ACKs of one busy period, and the rate counts it as apply time.
     test {MM flow: a single write after an idle time does not keep the old rate of an upstream} {
         set yport [srv 0 port]
         $X config set multi-master-flow-max-lag 500
@@ -809,10 +812,12 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         after 20
         assert_equal 100 [mmf_read_all [mmf_writes -1 100 {incr q:m}] 100]
         wait_for_condition 50 10 {[mmf_info $X mm_flow_link_lag_ms] >= 100} else {fail "the burst does not wait for Y"}
+        set info [$X info multimaster]
         $sleeper read
         $sleeper close
+        assert_lessthan [getInfoProperty $info mm_flow_link_lag_ms] 500
+        assert_equal $tl [getInfoProperty $info mm_flow_time_lags]
         wait_for_condition 100 20 {[$Y get q:m] == 100 && [mmf_info $X mm_flow_holding] == 0} else {fail "no catch up"}
-        assert_equal $tl [mmf_info $X mm_flow_time_lags]
     }
 
     test {MM flow: a multi-master replica acknowledges the stream each few ms while it applies it} {
