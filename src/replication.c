@@ -4671,6 +4671,8 @@ static unsigned long long mm_link_reject_resends = 0;            /* Frames on a 
 static list *mm_link_reject_seen = NULL;                         /* "<origin>:<replay id>" of the frames that a forward link sent and this node rejected (rreplayLinkFrameRejected()). */
 static unsigned long long mm_dlost_seq = 0;                      /* Count of the frames that this node skipped on a forward link (mmDataCoverLinkLost()). */
 static unsigned long long mm_psync_dlost_seq = 0;                /* mm_dlost_seq when this node sent the data covers of its last PSYNC. */
+static long long mm_psync_ms = 0;                                /* mstime() when this node sent its last PSYNC. */
+static int mm_psync_covered = 0;                                 /* 1 if the last PSYNC sent the data covers of this node (MM-COVER). */
 
 #define MM_LINK_REJECT_KEEP 1024
 
@@ -9367,6 +9369,8 @@ struct mmRepairRequest {
     time_t after_peer_since;       /* full: the time of that ask. */
     int peer_seen_busy;            /* full: the origin was busy after that ask. */
     int session_fails;             /* Standalone: merge sessions of the request that failed in a row after their connection, without a refusal of the peer. */
+    long long ask_ms;              /* full: mstime() at the last ask of the repair (mmRepairUsesRunningSync()). */
+    long long old_sync_ms;         /* full: mm_psync_ms of the running full sync from the primary that the repair does not use (logged once). */
 };
 
 static list *mm_repair_queue = NULL;
@@ -9409,6 +9413,7 @@ static void mmRepairNoteAsk(mmRepairRequest *r) {
     long long epoch = 0;
     uint64_t lsdb, digest;
     r->repair_seq = mm_digest_match_seq;
+    r->ask_ms = mstime();
     r->after_peer = 0;
     r->repair_epoch = mmEpochLatest(&epoch, &lsdb, &digest) ? epoch : 0;
 }
@@ -9865,13 +9870,26 @@ static int mmHoleWaitsForAsk(const mmRepairRequest *r) {
     return c && server.unixtime - c->ctime < MM_HOLE_ASK_WAIT;
 }
 
+/* Return 1 if the repair r (full) of a divergence with the primary of this node can use the full sync from the primary
+ * that is in its transfer now: this node sent the PSYNC of that sync after the last ask of the repair, and without its
+ * data covers (replicationMMMergeCover() sends none while a divergence repair is in the queue). The primary then
+ * sends an RDB with all keys, also the keys of the divergence, from a snapshot after the ask (a diskless sync forks
+ * after the PSYNC; a disk sync can only join a running save of replicas with the same needs, so a save without a
+ * filter, with all keys). A sync from before the ask can have sent the data covers: its RDB leaves out the keys whose
+ * writes this node has, and the keys of a divergence are such keys. The repair then waits for the end of that sync and
+ * runs its own merge session from the primary. */
+static int mmRepairUsesRunningSync(const mmRepairRequest *r) {
+    return !mm_psync_covered && mm_psync_ms >= r->ask_ms;
+}
+
 /* Do the queued repair syncs one at a time:
  * - make the peer the primary with a full sync (a merge), or wait while the sync runs
  * - when the link to it is up, the lost frames are in the local data: remove the gap.
  *   If the peer is already the primary, its stream (PSYNC or full sync) has all its frames, so no new sync is necessary.
  *   A divergence repair (full) is a merge session (mmFirstContactMergeCron()); from the primary it waits for a connected
  *   primary link and becomes a session from the primary (primary_session), or it uses a full sync from the primary
- *   that runs now. A divergence repair that is not a session (a peer that refuses sessions) does a new full sync.
+ *   that runs now if that sync started after the ask (mmRepairUsesRunningSync()); an older sync runs to its end first.
+ *   A divergence repair that is not a session (a peer that refuses sessions) does a new full sync.
  * - a hole of the link of the primary waits MM_HOLE_STREAM_WAIT_MS for its connected stream. Then a merge session from
  *   the primary brings the frames (primary_session, mmFirstContactMergeCron()): the primary link, its stream position
  *   and the blocked clients stay. After a failed session, or for a request that is not a session (an ask without a
@@ -9970,6 +9988,14 @@ static void mmRepairCron(void) {
     }
     if (r->full && is_primary && server.repl_state != REPL_STATE_CONNECTED && !hole && !r->reject) {
         if (server.repl_state != REPL_STATE_TRANSFER) return;
+        if (!mmRepairUsesRunningSync(r)) {
+            if (r->old_sync_ms != mm_psync_ms) {
+                r->old_sync_ms = mm_psync_ms;
+                serverLog(LL_NOTICE, "The repair of a divergence with %s:%d (origin %s) waits for the end of the full sync from it that runs now: that sync started before the ask, so its RDB can leave out the keys of the divergence.",
+                          r->host, r->port, r->origin ? r->origin : "-");
+            }
+            return;
+        }
         r->last_switch = server.unixtime;
         mmRepairSyncStart(r);
         serverLog(LL_NOTICE, "The repair of a divergence with %s:%d (origin %s) uses the full sync with merge from it that runs now.",
@@ -37182,6 +37208,11 @@ int replicaSendPsyncCommand(connection *conn) {
         memcpy(psync_offset, "-1", 3);
         if (server.active_replica && server.multi_master) mm_cover = replicationMMMergeCover();
         mm_psync_dlost_seq = mm_dlost_seq;
+    }
+
+    if (server.active_replica && server.multi_master) {
+        mm_psync_ms = mstime();
+        mm_psync_covered = mm_cover != NULL;
     }
 
     /* Issue the PSYNC command, if this is a primary with a failover in

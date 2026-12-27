@@ -61,9 +61,13 @@ Implemented behavior in this branch includes:
    repair at the next check. Each direction is a merge session (also without cluster mode): the node keeps its primary,
    its primary link and its position in the stream of its primary (log "A merge session from peer ... for the repair of
    a divergence starts. The primary of this node stays."). From the primary it is a session from the primary, or the
-   full sync from the primary that runs at that time. A transfer that fails starts the session again: the node does not
-   change its primary and does no full sync from it. Only a peer that refuses merge sessions (an older version), or
-   three failed sessions in a row, give a full sync with merge with a primary switch (`mm_session_fallbacks`). The two directions run one after the other,
+   full sync from the primary that runs at that time if the node sent its `PSYNC` after the ask (without data covers,
+   so its RDB has all keys). A full sync from the primary that started before the ask can leave out the keys of the
+   divergence: the repair waits for its end and then runs its session (log "The repair of a divergence with ... waits
+   for the end of the full sync from it that runs now: that sync started before the ask ..."). A transfer that fails
+   starts the session again: the node does not change its primary and does no full sync from it. Only a peer that
+   refuses merge sessions (an older version), or three failed sessions in a row, give a full sync with merge with a
+   primary switch (`mm_session_fallbacks`). The two directions run one after the other,
    also between two peer clusters: the node that asks waits until the other node did its sync from it (the busy flag
    of the other node, at most 120 s; 5 s if that flag does not come), so the merge of one node does not stop the
    transfer of the other direction (a merge with changes closes the replica connections of its node, and with them the

@@ -1009,6 +1009,90 @@ start_server {overrides {save {}}} {
 }
 }
 
+# L asks H, its primary, for a repair while a full sync from H runs that L started before the ask, with its data
+# covers (multi-master-no-forward on H makes it a full sync, not a primary switch). The divergence is outside the
+# frames (a write of H that its stream does not carry), so the data cover of H on L includes it, and the RDB of that
+# sync leaves out the key. The ask to H is lost, so only L syncs. The repair must wait for the end of that sync and then
+# merge from H; it must not take that sync as its repair sync.
+start_server {tags {"repl external:skip"} overrides {save {}}} {
+start_server {overrides {save {}}} {
+    set n1 [srv -1 client]
+    set n2 [srv 0 client]
+    foreach n [list $n1 $n2] {
+        $n config set active-replica yes
+        $n config set multi-master yes
+        $n config set replica-read-only no
+        $n config set repl-diskless-sync-delay 0
+        $n config set mm-divergence-confirm-time 4
+        $n config set mm-divergence-repair yes
+    }
+    $n1 replicaof add [srv 0 host] [srv 0 port]
+    $n2 replicaof add [srv -1 host] [srv -1 port]
+    wait_for_condition 100 100 {
+        [status $n1 master_link_status] eq {up} && [status $n2 master_link_status] eq {up}
+    } else {
+        fail "the 2-node mesh did not connect"
+    }
+    set id1 [status $n1 mm_origin_id]
+    set id2 [status $n2 mm_origin_id]
+    if {[string compare $id1 $id2] < 0} {
+        set L $n1; set H $n2; set idL $id1; set idH $id2; set lidx -1; set hidx 0
+    } else {
+        set L $n2; set H $n1; set idL $id2; set idH $id1; set lidx 0; set hidx -1
+    }
+
+    test {MM repair: a repair does not use a running full sync from the primary that started before the ask} {
+        foreach n [list $L $H] {$n debug populate 40 mm:pop 10}
+        $H set mm:old old
+        wait_for_condition 100 100 {
+            [$L get mm:old] eq {old} && [$H dbsize] == [$L dbsize] && [mm_digests_match $L $H $idL $idH]
+        } else {
+            fail "the nodes are not equal before the divergence"
+        }
+        $H config set rdb-key-save-delay 500000
+        assert_equal OK [$L debug mm-repair-reply-drop 1]
+        set repairs_l [status $L mm_divergence_repairs]
+        set lines_l [count_log_lines $lidx]
+        $H eval {server.set_repl(server.REPL_NONE); return server.call('set', KEYS[1], 'new')} 1 mm:old
+        after 1500
+        $H config set multi-master-no-forward yes
+        $H debug change-repl-id
+        $L client kill type master
+        wait_for_log_messages $lidx {"*Full resync from primary*"} $lines_l 100 50
+        $H config set multi-master-no-forward no
+        assert_equal $repairs_l [status $L mm_divergence_repairs]
+        wait_for_condition 200 100 {
+            [status $L mm_divergence_repairs] == $repairs_l + 1
+        } else {
+            fail "L did not ask for the repair"
+        }
+        wait_for_condition 200 100 {
+            [count_log_message $lidx "uses the full sync with merge from it that runs now"] +
+            [count_log_message $lidx "waits for the end of the full sync from it that runs now"] > 0
+        } else {
+            fail "the repair of L did not see the running full sync from H"
+        }
+        assert_equal 1 [status $L master_sync_in_progress]
+        $H config set rdb-key-save-delay 0
+        wait_for_condition 600 100 {
+            [$L get mm:old] eq {new} && [$H get mm:old] eq {new} && [mm_digests_match $L $H $idL $idH] &&
+            [status $L mm_repair_queue] == 0 && [status $H mm_repair_queue] == 0 &&
+            [status $L master_link_status] eq {up} && [status $H master_link_status] eq {up}
+        } else {
+            fail "the repair did not make the nodes converge: L=[$L get mm:old] H=[$H get mm:old]"
+        }
+        assert_equal OK [$L debug mm-repair-reply-drop 0]
+        set log [exec tail -n +[expr {$lines_l + 1}] < [srv $lidx stdout]]
+        foreach bad {{uses the full sync with merge from it that runs now} {Repair again}} {
+            if {[string first $bad $log] >= 0} {fail "L log has '$bad' after the divergence"}
+        }
+        assert_equal [expr {$repairs_l + 1}] [status $L mm_divergence_repairs]
+        verify_log_message $lidx "*waits for the end of the full sync from it that runs now: that sync started before the ask*" $lines_l
+        verify_log_message $lidx "*A merge session from peer * for the repair of a divergence starts*" $lines_l
+    }
+}
+}
+
 # A divergence repair of node A with an upstream Q that is not the primary P of A. The sync of A from Q is cut in the
 # middle of its transfer. A must keep its primary and the stream of P: no full sync from P, and the repair is done
 # again from Q.
