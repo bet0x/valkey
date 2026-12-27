@@ -1232,7 +1232,8 @@ void mmEpochWriteTouched(struct serverCommand *cmd, robj **argv, int argc, int d
 /* mmEpochWriteTouched() with the keys of the write (getKeysFromCommandWithSpecs()) and, if clocks is not NULL, the key
  * clock of each key for its window (as mmeClockOf() gives it now, MM_EPOCH_CLOCK_LOOKUP: not known): the stamp of a
  * local write gives them (mvccStampCommandKeys()), so the keys and their key clocks are not found again. A key of an
- * epoch is found or added with one probe of its table. */
+ * epoch is found or added with one probe of its table, with the hash that the pending entry of the key has (no second
+ * hash of the name). */
 void mmEpochWriteTouchedKeys(robj **argv, int argc, const keyReference *keys, int numkeys, const uint64_t *clocks, int dbid, uint64_t ts) {
     if (!mmeRouting() || dbid < 0) return;
     if (ts == 0) ts = mmeNow();
@@ -1255,6 +1256,7 @@ void mmEpochWriteTouchedKeys(robj **argv, int argc, const keyReference *keys, in
             pe->stamped = 1;
         }
         if (!any) continue;
+        if (pk) n = &pk->name;
         uint64_t clock;
         if (clocks && clocks[k] != MME_CLOCK_LOOKUP)
             clock = clocks[k];
