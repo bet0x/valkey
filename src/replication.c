@@ -17101,6 +17101,152 @@ static uint64_t mvccMergeOpsFloor(sds mk) {
     return peer > local ? peer : local;
 }
 
+/* The TTL history of one side of a merge for a key (mvccMergeTtlHistory()): the TTL writes by clock up (prev, then
+ * last: the last TTL write of the side) and the reset clock of the side. A side without an element entry has one TTL
+ * write, its key clock with the TTL of its key, and its key clock as reset clock: the entry that a write makes for such
+ * a key has the same (mvccGetKeyElems()). A side without a key clock has nothing. With own, the side holds copies (the
+ * merge changes or drops the local entry); else it points to the entry and to the clock of the caller. */
+typedef struct mvccTtlSide {
+    mvccTtlPrev *prev;
+    uint32_t nprev;
+    int has_last;
+    mvccTtlPrev last;
+    mvccClock reset;
+    int own;
+} mvccTtlSide;
+
+static void mvccTtlSideInit(mvccTtlSide *s, const mvccKeyElems *e, const mvccClock *key, long long expire, int own) {
+    memset(s, 0, sizeof(*s));
+    if (e) {
+        s->prev = e->prev;
+        s->nprev = e->nprev;
+        s->has_last = e->meta.ts != 0;
+        s->last = (mvccTtlPrev){e->meta, e->expire, e->before, e->has_before};
+        s->reset = e->reset;
+    } else if (key && key->ts) {
+        s->has_last = 1;
+        s->last = (mvccTtlPrev){*key, expire, -1, 0};
+        s->reset = *key;
+    }
+    if (!own) return;
+    s->own = 1;
+    if (s->nprev) {
+        mvccTtlPrev *copy = zmalloc(sizeof(*copy) * s->nprev);
+        for (uint32_t i = 0; i < s->nprev; i++) {
+            copy[i] = s->prev[i];
+            copy[i].clock.tie_break = s->prev[i].clock.tie_break ? zstrdup(s->prev[i].clock.tie_break) : NULL;
+        }
+        s->prev = copy;
+    }
+    if (s->last.clock.tie_break) s->last.clock.tie_break = zstrdup(s->last.clock.tie_break);
+    if (s->reset.tie_break) s->reset.tie_break = zstrdup(s->reset.tie_break);
+}
+
+static void mvccTtlSideFree(mvccTtlSide *s) {
+    if (s == NULL || !s->own) return;
+    for (uint32_t i = 0; i < s->nprev; i++) zfree(s->prev[i].clock.tie_break);
+    zfree(s->prev);
+    zfree(s->last.clock.tie_break);
+    zfree(s->reset.tie_break);
+    memset(s, 0, sizeof(*s));
+}
+
+static uint32_t mvccTtlSideCount(const mvccTtlSide *s) {
+    return s ? s->nprev + (s->has_last ? 1 : 0) : 0;
+}
+
+static const mvccTtlPrev *mvccTtlSideAt(const mvccTtlSide *s, uint32_t i) {
+    return i < s->nprev ? &s->prev[i] : &s->last;
+}
+
+static int mvccTtlClockCmp(const mvccClock *a, const mvccClock *b) {
+    return mvccClockCmp(a, b->ts, b->tie_break);
+}
+
+/* Return 1 if side o has a write that side s did not get, between TTL write i of s and the TTL write of s before it in
+ * clock order, and newer than the reset clock of s: a TTL write of o, or the reset clock of o (its last write of the full
+ * key). The key TTL just before TTL write i is then not known, as after such a late write (mvccTtlHistoryForget()). */
+static int mvccTtlSideMisses(const mvccTtlSide *s, uint32_t i, const mvccTtlSide *o) {
+    if (o == NULL) return 0;
+    const mvccClock *x = &mvccTtlSideAt(s, i)->clock;
+    const mvccClock *p = i ? &mvccTtlSideAt(s, i - 1)->clock : NULL;
+    uint32_t n = mvccTtlSideCount(o);
+    for (uint32_t k = 0; k <= n; k++) {
+        const mvccClock *c = k < n ? &mvccTtlSideAt(o, k)->clock : &o->reset;
+        if (c->ts == 0 || mvccTtlClockCmp(c, &s->reset) <= 0 || mvccTtlClockCmp(c, x) >= 0 || (p && mvccTtlClockCmp(c, p) <= 0)) continue;
+        return 1;
+    }
+    return 0;
+}
+
+/* Give the element entry e of a merged key, whose TTL register (meta, expire) and reset clock the merge set, the TTL
+ * history of the two sides a and b (NULL: a side without state). The TTL writes are the union of the TTL writes of both
+ * sides in clock order, as a node that gets the writes of both sides has them. A TTL write keeps the key TTL just before
+ * it if a side knows it and the other side has no write before it that the first side did not get
+ * (mvccTtlSideMisses()); two sides that know different TTLs give a TTL that is not known. The last TTL write of a side
+ * with a TTL that is not known drops the TTL writes before it (mvccTtlRegisterSet()). The TTL writes that are not older
+ * than the register leave the history, and the register gets the key TTL before it from the TTL write with its clock.
+ * The reset clock of e drops the TTL writes that it passed (mvccTtlPrevPrune()). If one side has no state, e gets the
+ * history of the other side as it is. The result does not depend on which side is a. */
+static void mvccMergeTtlHistory(mvccKeyElems *e, const mvccTtlSide *a, const mvccTtlSide *b) {
+    mvccTtlPrevClear(e);
+    e->has_before = 0;
+    e->before = -1;
+    if (e->meta.ts == 0) return;
+    uint32_t na = mvccTtlSideCount(a), nb = mvccTtlSideCount(b);
+    if (na + nb == 0) return;
+    mvccTtlPrev *out = zmalloc(sizeof(*out) * (na + nb));
+    uint32_t n = 0, cut = 0, i = 0, j = 0;
+    while (i < na || j < nb) {
+        const mvccTtlPrev *x = i < na ? mvccTtlSideAt(a, i) : NULL, *y = j < nb ? mvccTtlSideAt(b, j) : NULL;
+        int cmp = x == NULL ? 1 : (y == NULL ? -1 : mvccTtlClockCmp(&x->clock, &y->clock));
+        int xk = cmp <= 0 && x->has_before && !mvccTtlSideMisses(a, i, b);
+        int yk = cmp >= 0 && y->has_before && !mvccTtlSideMisses(b, j, a);
+        const mvccTtlPrev *src = cmp <= 0 ? x : y;
+        mvccTtlPrev *p = &out[n++];
+        p->clock.ts = src->clock.ts;
+        p->clock.tie_break = src->clock.tie_break ? zstrdup(src->clock.tie_break) : NULL;
+        p->expire = src->expire;
+        if (cmp == 0 && p->expire == MVCC_EXPIRE_UNKNOWN) p->expire = y->expire;
+        p->has_before = (xk || yk) && !(xk && yk && x->before != y->before);
+        p->before = p->has_before ? (xk ? x->before : y->before) : -1;
+        int last = (cmp <= 0 && a->has_last && i == na - 1) || (cmp >= 0 && b->has_last && j == nb - 1);
+        if (last && p->expire == MVCC_EXPIRE_UNKNOWN) cut = n;
+        if (cmp <= 0) i++;
+        if (cmp >= 0) j++;
+    }
+    for (uint32_t d = 0; d < cut; d++) zfree(out[d].clock.tie_break);
+    uint32_t k = cut, kept = 0;
+    for (; k < n && mvccTtlClockCmp(&out[k].clock, &e->meta) < 0; k++) out[kept++] = out[k];
+    if (k < n && mvccTtlClockCmp(&out[k].clock, &e->meta) == 0) {
+        e->has_before = out[k].has_before;
+        e->before = out[k].before;
+    }
+    for (; k < n; k++) zfree(out[k].clock.tie_break);
+    if (kept == 0 || e->expire == MVCC_EXPIRE_UNKNOWN) {
+        for (uint32_t d = 0; d < kept; d++) zfree(out[d].clock.tie_break);
+        zfree(out);
+        return;
+    }
+    e->prev = zrealloc(out, sizeof(*out) * kept);
+    e->nprev = kept;
+    mvccTtlPrevPrune(e, e->reset.ts, e->reset.tie_break);
+}
+
+/* Return 1 if the TTL history of the element entry e (the TTL writes before its register and the key TTL just before
+ * its register) is the TTL history of side s. */
+static int mvccTtlSideSame(const mvccKeyElems *e, const mvccTtlSide *s) {
+    if (s == NULL || !s->has_last) return e->nprev == 0 && !e->has_before;
+    if (e->nprev != s->nprev || e->has_before != s->last.has_before || (e->has_before && e->before != s->last.before)) return 0;
+    for (uint32_t i = 0; i < e->nprev; i++) {
+        const mvccTtlPrev *x = &e->prev[i], *y = &s->prev[i];
+        if (!mvccClockEqual(&x->clock, &y->clock) || x->expire != y->expire || x->has_before != y->has_before ||
+            (x->has_before && x->before != y->before))
+            return 0;
+    }
+    return 1;
+}
+
 static mvccKeyElems *mvccSyntheticKeyElems(uint64_t ts, const char *tie_break) {
     mvccKeyElems *e = zcalloc(sizeof(*e));
     mvccClockSet(&e->key, ts, tie_break);
@@ -17115,7 +17261,7 @@ static mvccKeyElems *mvccSyntheticKeyElems(uint64_t ts, const char *tie_break) {
 
 /* The end of the merge of a collection or list key: the reset, value, TTL and key clocks, and the TTL of the key.
  * local and local_expire are the local key before the merge. */
-static void mvccMergeKeyMeta(serverDb *db, int dbid, robj *keyobj, robj *peer, long long peer_expire, robj *local, long long local_expire, mvccKeyElems *pe, mvccKeyElems *le, uint64_t peer_ts, const char *peer_tb) {
+static void mvccMergeKeyMeta(serverDb *db, int dbid, robj *keyobj, robj *peer, long long peer_expire, robj *local, long long local_expire, mvccKeyElems *pe, mvccKeyElems *le, uint64_t peer_ts, const char *peer_tb, const mvccTtlSide *ls, const mvccTtlSide *ps) {
     if (mvccClockIsNewer(pe->reset.ts, pe->reset.tie_break, &le->reset)) {
         if (mvccClockChanges(pe->reset.ts, pe->reset.tie_break, &le->reset)) mvccMergeNoteStateChange(mvccGcRemoves(pe->reset.ts));
         mvccClockSet(&le->reset, pe->reset.ts, pe->reset.tie_break);
@@ -17136,13 +17282,17 @@ static void mvccMergeKeyMeta(serverDb *db, int dbid, robj *keyobj, robj *peer, l
             mvccMergeNoteChange();
         else if (mvccClockChanges(pe->meta.ts, pe->meta.tie_break, &le->meta))
             mvccMergeNoteStateChange(mvccGcRemoves(pe->meta.ts));
-        mvccTtlRegisterSet(le, pe->meta.ts, pe->meta.tie_break, peer_expire, 0, 0);
-        mvccTtlPrevClear(le);
+        mvccClockSet(&le->meta, pe->meta.ts, pe->meta.tie_break);
+        le->expire = peer_expire;
+        mvccMergeTtlHistory(le, ls, ps);
         if (exists) {
             robj **ttl = mvccArgv(peer_expire == -1 ? 2 : 3, peer_expire == -1 ? "PERSIST" : "PEXPIREAT", keyobj);
             if (peer_expire != -1) ttl[2] = createStringObjectFromLongLong(peer_expire);
             mvccExecLocal(dbid, ttl, peer_expire == -1 ? 2 : 3);
         }
+    } else if (le->meta.ts != 0) {
+        mvccMergeTtlHistory(le, ls, ps);
+        if (!mvccTtlSideSame(le, ls)) mvccMergeNoteStateChange(mvccGcRemoves(le->meta.ts));
     }
     if (mvccClockIsNewer(peer_ts, peer_tb, &le->key)) {
         int changes = mvccClockChanges(peer_ts, peer_tb, &le->key);
@@ -17241,6 +17391,9 @@ static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long pe
     mvccKeyElems *synthetic = NULL;
     if (pe == NULL || pe->key.ts != peer_ts || !mvccTieBreakEqual(pe->key.tie_break, peer_tb)) pe = synthetic = mvccSyntheticKeyElems(peer_ts, peer_tb);
     mvccKeyElems *le = mvccGetKeyElems(dbid, keyobj, 1);
+    mvccTtlSide ls, ps;
+    mvccTtlSideInit(&ls, le, NULL, -1, 1);
+    mvccTtlSideInit(&ps, synthetic ? NULL : pe, &(mvccClock){peer_ts, (char *)peer_tb}, peer ? peer_expire : -1, 0);
     mvccClock local_reset = {0, NULL};
     mvccClockSet(&local_reset, le->reset.ts, le->reset.tie_break);
     streamID local_last = {0, 0};
@@ -17362,7 +17515,8 @@ static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long pe
     listRelease(field_ttls);
     if (type == OBJ_HASH) mvccMergeFieldTtls(dbid, keyobj, pe, le);
 
-    mvccMergeKeyMeta(db, dbid, keyobj, peer, peer_expire, local, local_expire, pe, le, peer_ts, peer_tb);
+    mvccMergeKeyMeta(db, dbid, keyobj, peer, peer_expire, local, local_expire, pe, le, peer_ts, peer_tb, &ls, &ps);
+    mvccTtlSideFree(&ls);
     if (type == OBJ_STREAM) mvccMergeStreamLast(dbid, keyobj, peer, pe, le, local != NULL, &local_last, &local_reset);
     zfree(local_reset.tie_break);
     if (synthetic) mvccKeyElemsDestructor(synthetic);
@@ -17650,6 +17804,9 @@ static void mvccMergeList(int dbid, robj *keyobj, robj *peer, long long peer_exp
     mvccKeyElems *pe = mvccFindPeerKeyElems(rsi, mvcc_key);
     robj *local = dbFind(db, objectGetVal(keyobj));
     long long local_expire = local ? getExpire(db, keyobj) : -1;
+    mvccClock lk = {mvccGetKeyClock(dbid, keyobj), mvccGetKeyTieBreak(dbid, keyobj)};
+    mvccTtlSide ls, ps;
+    mvccTtlSideInit(&ls, mvccGetKeyElems(dbid, keyobj, 0), &lk, local_expire, 1);
     int old = mvccGcRemoves(peer_ts);
     uint64_t hash = old && local ? mmListValueHash(local) : 0;
     uint64_t term = old ? mmListKeyTerm(mvcc_key) : 0;
@@ -17666,7 +17823,9 @@ static void mvccMergeList(int dbid, robj *keyobj, robj *peer, long long peer_exp
     if (pe == NULL || pe->key.ts != peer_ts || !mvccTieBreakEqual(pe->key.tie_break, peer_tb)) pe = synthetic = mvccSyntheticKeyElems(peer_ts, peer_tb);
     mvccKeyElems *le = mvccGetKeyElems(dbid, keyobj, 1);
     le->type = OBJ_LIST;
-    mvccMergeKeyMeta(db, dbid, keyobj, peer, peer_expire, local, local_expire, pe, le, peer_ts, peer_tb);
+    mvccTtlSideInit(&ps, synthetic ? NULL : pe, &(mvccClock){peer_ts, (char *)peer_tb}, peer ? peer_expire : -1, 0);
+    mvccMergeKeyMeta(db, dbid, keyobj, peer, peer_expire, local, local_expire, pe, le, peer_ts, peer_tb, &ls, &ps);
+    mvccTtlSideFree(&ls);
     if (synthetic) mvccKeyElemsDestructor(synthetic);
     sdsfree(mvcc_key);
 }
@@ -17837,12 +17996,24 @@ static void mvccMergeRaiseKeyClock(int dbid, robj *keyobj, mvccKeyElems *e, cons
     zfree(tb);
 }
 
-/* The local value stays after a merge. If the peer TTL clock is newer, the key gets it and its TTL in its element entry. */
-static void mvccMergeKeepLocalValue(int dbid, robj *keyobj, int ttl_peer, const mvccClock *meta, long long expire) {
-    if (!ttl_peer || meta->ts == 0) return;
+/* The local value stays after a merge. If the peer TTL clock is newer, the key gets it and its TTL in its element entry.
+ * The element entry gets the TTL history of both sides (mvccMergeTtlHistory(), ls and ps: the local and the peer side
+ * before the merge). */
+static void mvccMergeKeepLocalValue(int dbid, robj *keyobj, int ttl_peer, const mvccClock *meta, long long expire, const mvccTtlSide *ls, const mvccTtlSide *ps) {
+    if (!ttl_peer || meta->ts == 0) {
+        mvccKeyElems *e = mvccGetKeyElems(dbid, keyobj, 0);
+        if (e == NULL || e->meta.ts == 0) return;
+        mvccMergeTtlHistory(e, ls, ps);
+        if (!mvccTtlSideSame(e, ls)) {
+            mvccMarkKey(dbid, keyobj);
+            mvccMergeNoteStateChange(mvccGcRemoves(e->meta.ts));
+        }
+        return;
+    }
     mvccKeyElems *e = mvccGetKeyElems(dbid, keyobj, 1);
-    mvccTtlRegisterSet(e, meta->ts, meta->tie_break, expire, 0, 0);
-    mvccTtlPrevClear(e);
+    mvccClockSet(&e->meta, meta->ts, meta->tie_break);
+    e->expire = expire;
+    mvccMergeTtlHistory(e, ls, ps);
     mvccMergeRaiseKeyClock(dbid, keyobj, e, meta);
 }
 
@@ -17851,8 +18022,9 @@ static void mvccMergeKeepLocalValue(int dbid, robj *keyobj, int ttl_peer, const 
  * (not the consumer group clocks). The TTL clock and the TTL of the TTL write (expire) are the newer ones. Without a peer entry, the key gets an
  * entry only if it needs one: a TTL clock that is newer than the value clock, or a missing key with a known type (type,
  * exists). With move, the element clocks and the field TTL registers of pe go to the new entry without a copy, and pe
- * keeps none: the caller removes pe from the peer entries (mvccMergeLoadedKeyFast()). */
-static void mvccMergeTakePeerValue(int dbid, robj *keyobj, mvccKeyElems *pe, int move, const mvccClock *value, const mvccClock *meta, long long expire, int type, int exists) {
+ * keeps none: the caller removes pe from the peer entries (mvccMergeLoadedKeyFast()). The entry gets the TTL history of
+ * both sides (mvccMergeTtlHistory(), ls and ps: the local and the peer side before the merge, NULL: no state). */
+static void mvccMergeTakePeerValue(int dbid, robj *keyobj, mvccKeyElems *pe, int move, const mvccClock *value, const mvccClock *meta, long long expire, int type, int exists, const mvccTtlSide *ls, const mvccTtlSide *ps) {
     mvccDropKeyElems(dbid, keyobj);
     mvccSetKeyClockAndTieBreak(dbid, keyobj, value->ts, value->tie_break);
     if (value->ts > server.mvcc_clock) server.mvcc_clock = value->ts;
@@ -17896,8 +18068,9 @@ static void mvccMergeTakePeerValue(int dbid, robj *keyobj, mvccKeyElems *pe, int
         mvccClockSet(&e->reset, value->ts, value->tie_break);
     }
     mvccClockSet(&e->value, value->ts, value->tie_break);
-    mvccTtlRegisterSet(e, meta->ts, meta->tie_break, expire, 0, 0);
-    mvccTtlPrevClear(e);
+    mvccClockSet(&e->meta, meta->ts, meta->tie_break);
+    e->expire = expire;
+    mvccMergeTtlHistory(e, ls, ps);
     e->type = type;
     if (meta_newer) mvccMergeRaiseKeyClock(dbid, keyobj, e, meta);
 }
@@ -17958,8 +18131,11 @@ static int mvccMergeLoadedKey(serverDb *db, sds key, robj *val, long long *expir
     mvccClock pv, pm, lv, lm;
     long long pexp, lexp, preg, lreg;
     mvccKeyElems *pe = mvccMergeKeySide(db->id, keyobj, rsi, mvcc_key, *expire, &pv, &pm, &pexp, &preg);
-    mvccMergeKeySide(db->id, keyobj, NULL, NULL, -1, &lv, &lm, &lexp, &lreg);
+    mvccKeyElems *le = mvccMergeKeySide(db->id, keyobj, NULL, NULL, -1, &lv, &lm, &lexp, &lreg);
     sdsfree(mvcc_key);
+    mvccTtlSide ls, ps;
+    mvccTtlSideInit(&ls, le, &lm, lreg, 1);
+    mvccTtlSideInit(&ps, pe, &pm, preg, 0);
     int value_peer = mvccLoadedClockWins(&pv, &lv);
     int ttl_peer = mvccLoadedClockWins(&pm, &lm);
     robj *local = dbFind(db, key);
@@ -17983,7 +18159,8 @@ static int mvccMergeLoadedKey(serverDb *db, sds key, robj *val, long long *expir
             mvccMergeNoteChange();
             mvccMergeMarkKey(db->id, keyobj, MVCC_MERGE_KEY_TTL);
         }
-        mvccMergeKeepLocalValue(db->id, keyobj, ttl_peer, &pm, final_expire);
+        mvccMergeKeepLocalValue(db->id, keyobj, ttl_peer, &pm, final_expire, &ls, &ps);
+        mvccTtlSideFree(&ls);
         if (fold.ts) mvccStampFoldClock(db->id, keyobj, fold.ts, fold.tie_break, 0, 1);
         zfree(fold.tie_break);
         decrRefCount(keyobj);
@@ -17999,7 +18176,8 @@ static int mvccMergeLoadedKey(serverDb *db, sds key, robj *val, long long *expir
     mvccClock meta = ttl_peer ? pm : lm;
     char *mtb = meta.tie_break ? zstrdup(meta.tie_break) : NULL;
     meta.tie_break = mtb;
-    mvccMergeTakePeerValue(db->id, keyobj, pe, 0, &pv, &meta, ttl_peer ? preg : lreg, val->type, 1);
+    mvccMergeTakePeerValue(db->id, keyobj, pe, 0, &pv, &meta, ttl_peer ? preg : lreg, val->type, 1, &ls, &ps);
+    mvccTtlSideFree(&ls);
     zfree(mtb);
     mvccMergeTakePeerList(db->id, keyobj, val, rsi);
     if (fold.ts) mvccStampFoldClock(db->id, keyobj, fold.ts, fold.tie_break, local == NULL, 1);
@@ -18350,7 +18528,9 @@ static int mvccMergeLoadedKeyFast(serverDb *db, sds key, robj *val, long long *e
         char *mtb = meta.tie_break ? zstrdup(meta.tie_break) : NULL;
         meta.tie_break = mtb;
         int move = mvccMergePeerEntryMoves(pe, val, &pv, &pm);
-        mvccMergeTakePeerValue(db->id, heapkey, pe, move, &pv, &meta, preg, val->type, 1);
+        mvccTtlSide ps;
+        mvccTtlSideInit(&ps, pe, NULL, -1, 0);
+        mvccMergeTakePeerValue(db->id, heapkey, pe, move, &pv, &meta, preg, val->type, 1, NULL, &ps);
         zfree(mtb);
         if (move) {
             dictDelete(mvcc_peer_elems, mk);
@@ -18381,9 +18561,12 @@ static int mvccMergeTombstone(int dbid, robj *keyobj, const rdbSaveInfo *rsi, sd
     UNUSED(ts);
     serverDb *db = createDatabaseIfNeeded(dbid);
     mvccClock pv, pm, lv, lm;
-    long long pexp, lexp, reg;
-    mvccKeyElems *pe = mvccMergeKeySide(dbid, keyobj, rsi, mvcc_key, -1, &pv, &pm, &pexp, &reg);
-    mvccMergeKeySide(dbid, keyobj, NULL, NULL, -1, &lv, &lm, &lexp, &reg);
+    long long pexp, lexp, preg, lreg;
+    mvccKeyElems *pe = mvccMergeKeySide(dbid, keyobj, rsi, mvcc_key, -1, &pv, &pm, &pexp, &preg);
+    mvccKeyElems *le = mvccMergeKeySide(dbid, keyobj, NULL, NULL, -1, &lv, &lm, &lexp, &lreg);
+    mvccTtlSide ls, ps;
+    mvccTtlSideInit(&ls, le, &lm, lreg, 1);
+    mvccTtlSideInit(&ps, pe, &pm, preg, 0);
     robj *local = dbFind(db, objectGetVal(keyobj));
     int value_peer = mvccLoadedClockWins(&pv, &lv) && !(local != NULL && pv.ts != 0 && mvccClockEqual(&pv, &lv));
     int ttl_peer = mvccLoadedClockWins(&pm, &lm);
@@ -18399,7 +18582,8 @@ static int mvccMergeTombstone(int dbid, robj *keyobj, const rdbSaveInfo *rsi, sd
             mvccMergeNoteChange();
             mvccMergeMarkKey(dbid, keyobj, MVCC_MERGE_KEY_TTL);
         }
-        mvccMergeKeepLocalValue(dbid, keyobj, ttl_peer, &pm, final_expire);
+        mvccMergeKeepLocalValue(dbid, keyobj, ttl_peer, &pm, final_expire, &ls, &ps);
+        mvccTtlSideFree(&ls);
         if (fold.ts) mvccStampFoldClock(dbid, keyobj, fold.ts, fold.tie_break, 1, 1);
         zfree(fold.tie_break);
         return 0;
@@ -18412,7 +18596,8 @@ static int mvccMergeTombstone(int dbid, robj *keyobj, const rdbSaveInfo *rsi, sd
     mvccClock meta = ttl_peer ? pm : lm;
     char *mtb = meta.tie_break ? zstrdup(meta.tie_break) : NULL;
     meta.tie_break = mtb;
-    mvccMergeTakePeerValue(dbid, keyobj, pe, 0, &pv, &meta, final_expire, -1, 0);
+    mvccMergeTakePeerValue(dbid, keyobj, pe, 0, &pv, &meta, final_expire, -1, 0, &ls, &ps);
+    mvccTtlSideFree(&ls);
     zfree(mtb);
     mvccMergeTakePeerList(dbid, keyobj, NULL, rsi);
     return local != NULL;

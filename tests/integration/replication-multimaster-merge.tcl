@@ -2815,8 +2815,8 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 # step after the load takes the peer entries that the load did not move from the entries that the merge decoded, not
 # from a second decode. The keys have element entries of hashes, sets and sorted sets, of hashes with a field TTL
 # write as their last write, of deleted hashes and of strings with a TTL write. The node then has the same number of
-# element entries and the same digest as the peer, and the same key clocks and element entries for the keys other than
-# the strings (ex:): the take of a peer value does not keep the TTL writes before the last TTL write of the key.
+# element entries and the same digest as the peer, and the same key clocks and element entries for all keys, also the
+# TTL history of the strings (the TTL write of SET before PEXPIRE, and the key TTL before PEXPIRE).
 start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 appendonly yes aof-use-rdb-preamble no}} {
 start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 appendonly yes aof-use-rdb-preamble no}} {
     set A [srv -1 client]
@@ -2837,8 +2837,8 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
                 server.call('zincrby','ed:z:'..i,5,'a')
                 server.call('hset','ed:d:'..i,'f1','a')
                 server.call('hdel','ed:d:'..i,'f1')
-                server.call('set','ex:'..i,i)
-                server.call('pexpire','ex:'..i,100000000)
+                server.call('set','ed:x:'..i,i)
+                server.call('pexpire','ed:x:'..i,100000000)
             end
             for i=1,2000 do server.call('set','ed:str:'..i,i) end
         } 0
@@ -2858,8 +2858,90 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         }
         set as [mm_bulk_aof_keys $A ed:]
         set bs [mm_bulk_aof_keys $B ed:]
-        assert_equal 3000 [llength $as]
+        assert_equal 3200 [llength $as]
         assert_equal $as $bs
+    }
+}
+}
+
+# Send RREPLAY frames of the origin 3333... to each node {host port} of nodes on a new peer link (db 9). A frame is {ts
+# CMD args} (a full write of KEY) or {ts OP CMD args} (a partial write of KEY, as MMOP). The replay ID is part of the
+# tie-break of the clock, so each node gets a frame with the same replay ID.
+proc mm_ttl_frames {nodes key frames} {
+    set origin 3333333333333333333333333333333333333333
+    set rid0 $::mm_ttl_rid
+    foreach node $nodes {
+        set peer [valkey {*}$node]
+        $peer select 9
+        assert_equal OK [$peer replconf capa rreplay-peer]
+        set rid $rid0
+        foreach f $frames {
+            set ts [lindex $f 0]
+            set f [string map [list KEY $key] [lrange $f 1 end]]
+            if {[lindex $f 0] eq {OP}} { set f [list MMOP $key $ts $origin {*}[lrange $f 1 end]] }
+            mm_peer_rreplay $peer $origin 9 [incr rid] $ts {*}$f
+        }
+        $peer close
+    }
+    set ::mm_ttl_rid $rid
+}
+set ::mm_ttl_rid 0
+
+# A merge keeps the TTL history of the keys (spec 017: the TTL writes before the last TTL write, and the key TTL just
+# before each TTL write), as the peer has it, in the fast path (a key without local state, a hash whose element clocks
+# move) and in the full path (a string and a hash with an older local state that the peer has too). A late TTL write
+# and late partial writes after the merge then give the same value and TTL on both nodes, the clock order: the string
+# 5 with the TTL of the last TTL write (an INCREX whose TTL ends before the INCRBY, or the TTL of SET that ends before
+# the INCRBY), the hash with its fields (the TTL of the late TTL write does not end before the next TTL write). B gets
+# the late frames first, so it decides with its own state, not with the frames that A sends on. The KEY items of an
+# AOF rewrite are then the same.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 appendonly yes appendfsync always aof-use-rdb-preamble no}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 appendonly yes appendfsync always aof-use-rdb-preamble no}} {
+    set A [srv -1 client]
+    set A_host [srv -1 host]
+    set A_port [srv -1 port]
+    set B [srv 0 client]
+    set an [list $A_host $A_port]
+    set bn [list [srv 0 host] [srv 0 port]]
+
+    test {MM merge: a merge keeps the TTL history of a key, so a late TTL write or partial write gives the same value on both nodes} {
+        foreach n [list $A $B] { $n debug mm-gc-pause 1 }
+        set t [expr {[clock microseconds] + 70000000}]
+        set m [expr {$t + 1000000}]
+        set at [expr {$m / 1000 + 60000}]
+        set far [expr {$m / 1000 + 120000}]
+        set str [list "$t SET KEY 1" "$m PEXPIREAT KEY $at"]
+        set hash [list "$t HSET KEY f 1" "[expr {$t + 20}] PEXPIREAT KEY $far" "$m PEXPIREAT KEY $at"]
+        mm_ttl_frames [list $an $bn] th:s:l [list "[expr {$t - 1000}] SET KEY 0"]
+        mm_ttl_frames [list $an $bn] th:h:l [list "[expr {$t - 1000}] HSET KEY g 1"]
+        foreach k {th:s:f th:s:l} { mm_ttl_frames [list $an] $k $str }
+        mm_ttl_frames [list $an] th:s:x [list "$t SET KEY 1 PXAT [expr {$t / 1000 + 50}]" "$m PEXPIREAT KEY $at"]
+        foreach k {th:h:f th:h:l} { mm_ttl_frames [list $an] $k $hash }
+        $B replicaof add $A_host $A_port
+        mm_bulk_wait_merged $A $B
+        wait_for_digest_match [list $A $B]
+        set late [list "[expr {$t + 100}] OP INCREX BYINT 1 PXAT [expr {$t / 1000 + 50}]" "[expr {$t + 100000}] OP INCRBY 5"]
+        set ttl [list "[expr {$t + 10}] PEXPIREAT KEY [expr {$t / 1000 + 50}]"]
+        foreach k {th:s:f th:s:l} { mm_ttl_frames [list $bn $an] $k $late }
+        mm_ttl_frames [list $bn $an] th:s:x [list "[expr {$t + 100000}] OP INCRBY 5"]
+        foreach k {th:h:f th:h:l} { mm_ttl_frames [list $bn $an] $k $ttl }
+        set want [list th:s:f 5 $at th:s:l 5 $at th:s:x 5 $at th:h:f {f 1} $at th:h:l {f 1 g 1} $at]
+        foreach n [list $B $A] {
+            set got {}
+            foreach k {th:s:f th:s:l th:s:x th:h:f th:h:l} {
+                lappend got $k [expr {[$n type $k] eq {hash} ? [lsort -stride 2 [$n hgetall $k]] : [$n get $k]}] [$n pexpiretime $k]
+            }
+            assert_equal $want $got
+        }
+        wait_for_digest_match [list $A $B]
+        foreach n [list $A $B] {
+            waitForBgrewriteaof $n
+            $n bgrewriteaof
+            waitForBgrewriteaof $n
+        }
+        set as [mm_bulk_aof_keys $A th:]
+        assert_equal 5 [llength $as]
+        assert_equal $as [mm_bulk_aof_keys $B th:]
     }
 }
 }
