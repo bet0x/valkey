@@ -10716,9 +10716,19 @@ static int mvccIsFlushCommand(struct serverCommand *cmd) {
 
 static void mvccFlushKeyElems(int dbid, uint64_t ts, list *survivors, const unsigned char *slots);
 
+/* Put the key of a flush with clock ts in victims (the flush removes it) or in survivors (a newer write keeps it). A key
+ * is a victim if its key clock is not newer than ts. With the multi-master rules a string is also a victim if its value
+ * is not newer than ts (mvccKeyIsFresh(), as for a DEL): a newer TTL write (PERSIST, PEXPIREAT, EXPIREAT) moves the key
+ * clock but does not write the value. A node that gets the flush first has no key when the TTL write comes, so the
+ * write finds nothing to keep. */
 static void mvccFlushSortKey(int dbid, sds key, uint64_t ts, list *victims, list *survivors) {
     robj *keyobj = createStringObject(key, sdslen(key));
-    listAddNodeTail(mvccGetOwnKeyClock(dbid, keyobj) <= ts ? victims : survivors, keyobj);
+    int victim = mvccGetOwnKeyClock(dbid, keyobj) <= ts;
+    if (!victim && replicationMMRules()) {
+        robj *o = dbFind(server.db[dbid], key);
+        victim = o != NULL && o->type == OBJ_STRING && mvccKeyIsFresh(dbid, keyobj, ts, NULL);
+    }
+    listAddNodeTail(victim ? victims : survivors, keyobj);
 }
 
 /* Remove the keys of victims from db (the keys that a flush with a clock removes) and return the count of removed keys.

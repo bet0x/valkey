@@ -1236,6 +1236,32 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         assert_equal [status $X mm_digest] [status $Y mm_digest]
     }
 
+    # A FLUSHDB removes each value that is not newer than the flush. A TTL write (PERSIST, PEXPIREAT) of a string does not
+    # write its value: a node that gets a newer TTL write before an older FLUSHDB must remove the key, as a node that gets
+    # the FLUSHDB first (the TTL write then finds no key). Database 10, with clocks after the flush of the test before.
+    test {MM conditional writes: a FLUSHDB removes a string with an older value and a newer TTL write in each order} {
+        foreach {key ts ttlw} [list q:fp 300 {PERSIST KEY} q:fe 500 [list PEXPIREAT KEY $far2]] {
+            set frames [list [list $ts SET KEY base PXAT $far] [list [expr {$ts + 100}] FLUSHDB] [list [expr {$ts + 150}] {*}$ttlw]]
+            set rid [incr ::mmq_rid]
+            foreach n [list $X $Y] level {-1 0} seq {{0 1 2} {0 2 1}} {
+                set c [valkey_client $level]
+                $c select 10
+                assert_equal OK [$c replconf capa rreplay-peer]
+                foreach j $seq {
+                    set f [lindex $frames $j]
+                    mm_peer_rreplay $c [format %040d [expr {90 + $j}]] 10 $rid [lindex $f 0] {*}[string map [list KEY $key] [lrange $f 1 end]]
+                }
+                $c close
+                $n select 10
+                assert_equal 0 [$n exists $key] "$key with the frame order $seq"
+                $n select 9
+            }
+            assert_equal [status $X mm_digest] [status $Y mm_digest] $key
+        }
+        assert_equal OK [$X debug mm-digest-check]
+        assert_equal OK [$Y debug mm-digest-check]
+    }
+
     # A frame of a string write that is older than the value and the TTL of the key changes nothing: it is a stale
     # frame (rreplay_stale_relayed). A frame with a newer TTL part is applied (its TTL clock), so it is not stale.
     test {MM conditional writes: a string write that is older than the value and the TTL of the key is a stale frame} {
