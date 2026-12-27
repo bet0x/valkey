@@ -2702,9 +2702,9 @@ proc mm_bulk_aof_keys {r prefix} {
 
 # A merge into a node without data moves the element clocks and the field TTL registers of the peer element entries of
 # collections to the keys, without a copy (mm_merge_elems_moved), if the key clock after the take is the peer key clock
-# (em:h, em:s, em:z). A hash with a field TTL write as its last write (em:t) gets a copy. The keys then have the same
-# key clocks, element clocks and field TTL registers as on the peer, and an element write after the load uses the
-# element clocks.
+# (em:h, em:t, em:s; a field TTL write also stamps the value clock). A sorted set with a log of partial writes (em:z,
+# ZINCRBY) takes the full path and gets a copy. The keys then have the same key clocks, element clocks and field TTL
+# registers as on the peer, and an element write after the load uses the element clocks.
 start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 appendonly yes aof-use-rdb-preamble no}} {
 start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 appendonly yes aof-use-rdb-preamble no}} {
     set A [srv -1 client]
@@ -2751,6 +2751,62 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         assert_equal OK [$B debug mm-digest-check]
         assert_equal {x} [$B hmget em:h:7 f2]
         assert_equal {c} [$B smembers em:s:7]
+    }
+}
+}
+
+# A merge into a node without data moves the peer element entry of a hash whose last write is a field TTL write
+# (HPEXPIRE, HPEXPIREAT of two fields, HPERSIST) to the key without a copy (mm_merge_elems_moved): a field TTL write
+# stamps the value clock of the entry and the key clock, so the key clock after the take is the peer key clock. The
+# key clocks, element clocks and field TTL registers are the same as on the peer, the fields keep their TTLs, and a
+# later field TTL write and an element write use the moved clocks.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 appendonly yes aof-use-rdb-preamble no}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 appendonly yes aof-use-rdb-preamble no}} {
+    set A [srv -1 client]
+    set A_host [srv -1 host]
+    set A_port [srv -1 port]
+    set B [srv 0 client]
+
+    test {MM merge: a merge into a node without data moves the element clocks of a hash whose last write is a field TTL write} {
+        set rd [valkey_deferring_client -1]
+        for {set i 1} {$i <= 200} {incr i} {
+            $rd hset ft:e:$i f1 a f2 b f3 c
+            $rd hpexpire ft:e:$i 100000000 FIELDS 1 f2
+            $rd hset ft:a:$i f1 a f2 b f3 c
+            $rd hset ft:a:$i f3 C
+            $rd hpexpireat ft:a:$i 4102444800000 FIELDS 2 f1 f3
+            $rd hset ft:p:$i f1 a f2 b
+            $rd hpexpire ft:p:$i 100000000 FIELDS 2 f1 f2
+            $rd hpersist ft:p:$i FIELDS 1 f1
+        }
+        for {set i 0} {$i < 1600} {incr i} { $rd read }
+        $rd close
+        $A eval {for i=1,2000 do server.call('set','ft:str:'..i,i) end} 0
+        $B replicaof add $A_host $A_port
+        mm_bulk_wait_merged $A $B
+        assert_equal 1 [status $B mm_merge_bulk_loads]
+        assert_equal 600 [status $B mm_merge_elems_moved]
+        wait_for_digest_match [list $A $B]
+        assert_equal OK [$B debug mm-digest-check]
+        foreach k {ft:e:7 ft:a:7 ft:p:7} {
+            assert_equal [$A hpexpiretime $k FIELDS 3 f1 f2 f3] [$B hpexpiretime $k FIELDS 3 f1 f2 f3]
+        }
+        assert_equal {-1 4102444800000 4102444800000} [$B hpexpiretime ft:a:7 FIELDS 3 f2 f1 f3]
+        assert_equal -1 [$B hpexpiretime ft:p:7 FIELDS 1 f1]
+        foreach n [list $A $B] {
+            waitForBgrewriteaof $n
+            $n bgrewriteaof
+            waitForBgrewriteaof $n
+        }
+        set as [mm_bulk_aof_keys $A ft:]
+        set bs [mm_bulk_aof_keys $B ft:]
+        assert_equal 2600 [llength $as]
+        assert_equal $as $bs
+        $B hpexpire ft:e:7 200000000 FIELDS 1 f1
+        $B hset ft:a:7 f3 x
+        assert_equal OK [$B debug mm-digest-check]
+        assert_equal {x} [$B hmget ft:a:7 f3]
+        assert_morethan [lindex [$B hpexpiretime ft:e:7 FIELDS 1 f1] 0] 0
     }
 }
 }
