@@ -102,6 +102,45 @@ proc mm_epoch_diverged_origins {r} {
     return $ids
 }
 
+# The epoch counters and the status of each node, for the message of a failed check.
+proc mm_epoch_counters {nodes} {
+    set out {}
+    foreach r $nodes {
+        set port [lindex [$r config get port] 1]
+        set c {}
+        foreach f {mm_status mm_epoch_rebuilds mm_epoch_compared mm_epoch_mismatches mm_epoch_invalid mm_divergence_repairs mm_merge_in_progress mm_repair_queue} {
+            lappend c $f=[mm_epoch_try_status $r $f]
+        }
+        lappend out "$port: [join $c ,]"
+    }
+    return [join $out "; "]
+}
+
+# The lowest epoch that r compared with one of its direct origins (epoch_last of mm_origin_N), or 0 if it has none.
+proc mm_epoch_min_compared {r} {
+    set min {}
+    foreach line [split [$r info multimaster] "\r\n"] {
+        if {[regexp {^mm_origin_[0-9]+:.*,direct=1,.*,epoch_last=([0-9]+),} $line -> last]} {
+            if {$min eq {} || $last < $min} { set min $last }
+        }
+    }
+    if {$min eq {}} { return 0 }
+    return $min
+}
+
+# The origin lines (mm_origin_N: digest and epoch state) of each node that is not ok, for the message of a failed check.
+proc mm_epoch_origins_not_ok {nodes} {
+    set out {}
+    foreach r $nodes {
+        if {[mm_epoch_try_status $r mm_status] eq {ok}} continue
+        set port [lindex [$r config get port] 1]
+        foreach line [split [$r info multimaster] "\r\n"] {
+            if {[string match {mm_origin_[0-9]*:*} $line]} { lappend out "$port $line" }
+        }
+    }
+    return [join $out "; "]
+}
+
 proc mm_epoch_upstream_field {r port field} {
     foreach line [split [$r info multimaster] "\r\n"] {
         if {[regexp "^master_\[0-9\]+:host=\[^,\]*,port=$port,.*$field=(\[^,\]+)" $line -> value]} { return $value }
@@ -456,40 +495,57 @@ start_server [list overrides $mm_epoch_overrides] {
     }
 
     test {MM epoch: the full syncs with merge of a divergence repair give no epoch mismatch} {
+        # test_config_set puts mm-divergence-repair back also if the test fails: else the next tests run with repairs.
         set rebuilds [status $nodeA mm_epoch_rebuilds]
         set detected {}
         foreach r $nodes {
             lappend detected [status $r mm_divergence_detected]
-            $r config set mm-divergence-repair yes
+            test_config_set $r mm-divergence-repair yes
         }
-        # Keys that only B has (DEBUG POPULATE goes to no peer): the repair merges them into A and C.
+        # Keys that only B has (DEBUG POPULATE goes to no peer): the repair merges them into A and C. In each pair the
+        # node with the lower origin ID asks for the repair, so C can be the only node that asks: after its merge from
+        # B, A gets the keys in its full sync from C, and the divergence of A and B ends without a repair of A or B.
         $nodeB debug populate 3000 ep:merge
         wait_for_condition 200 100 {
-            [mm_epoch_writes $nodes 5] && [status $nodeB mm_divergence_repairs] + [status $nodeA mm_divergence_repairs] > 0 &&
+            [mm_epoch_writes $nodes 5] &&
+            [status $nodeA mm_divergence_repairs] + [status $nodeB mm_divergence_repairs] + [status $nodeC mm_divergence_repairs] > 0 &&
             [$nodeA dbsize] == [$nodeB dbsize] && [$nodeC dbsize] == [$nodeB dbsize] &&
             [status $nodeA mm_merge_in_progress] == 0 && [status $nodeB mm_merge_in_progress] == 0 &&
             [status $nodeC mm_merge_in_progress] == 0 && [status $nodeA mm_repair_queue] == 0 &&
             [status $nodeB mm_repair_queue] == 0 && [status $nodeC mm_repair_queue] == 0
         } else {
-            fail "the repair did not merge the keys of B: A [$nodeA dbsize] B [$nodeB dbsize] C [$nodeC dbsize]"
+            fail "the repair did not merge the keys of B: A [$nodeA dbsize] B [$nodeB dbsize] C [$nodeC dbsize]; [mm_epoch_counters $nodes]"
         }
         assert_morethan [status $nodeA mm_epoch_rebuilds] $rebuilds
+        # Each node must compare an epoch after the repair with each origin: a node keeps the state of a divergence with
+        # an origin (mm_status diverged) up to its next equal epoch of that origin. A node compares the epochs of an origin
+        # only at the same LSDB digest, so after the new links of the full syncs one origin can compare later than the
+        # other.
         set mismatches {}
-        foreach r $nodes { lappend mismatches [status $r mm_epoch_mismatches] }
-        set compared [status $nodeA mm_epoch_compared]
+        set compared {}
+        foreach r $nodes {
+            lappend mismatches [status $r mm_epoch_mismatches]
+            lappend compared [status $r mm_epoch_compared]
+        }
+        set after [expr {[clock seconds] + 3}]
         wait_for_condition 300 100 {
-            [mm_epoch_writes $nodes 10] && [status $nodeA mm_epoch_compared] > $compared + 6
+            [mm_epoch_writes $nodes 10] &&
+            [status $nodeA mm_epoch_compared] > [lindex $compared 0] + 6 &&
+            [status $nodeB mm_epoch_compared] > [lindex $compared 1] + 6 &&
+            [status $nodeC mm_epoch_compared] > [lindex $compared 2] + 6 &&
+            [mm_epoch_min_compared $nodeA] > $after && [mm_epoch_min_compared $nodeB] > $after &&
+            [mm_epoch_min_compared $nodeC] > $after
         } else {
-            fail "A does not compare epochs after the repair: [$nodeA info multimaster]"
+            fail "the nodes do not compare epochs after the repair: [mm_epoch_counters $nodes]"
         }
         foreach r $nodes m $mismatches {
-            assert_equal $m [status $r mm_epoch_mismatches]
+            assert_equal $m [status $r mm_epoch_mismatches] [mm_epoch_counters $nodes]
             $r config set mm-divergence-repair no
         }
         wait_for_condition 50 100 {
             [mm_epoch_all_status $nodes ok]
         } else {
-            fail "the nodes do not see the same data after the repair"
+            fail "the nodes do not see the same data after the repair: [mm_epoch_counters $nodes]; [mm_epoch_origins_not_ok $nodes]"
         }
     }
 
@@ -545,11 +601,12 @@ start_server [list overrides $mm_epoch_overrides] {
         mm_epoch_flush_load $nodes 8 1
         mm_epoch_load $nodes 1
         after 2000
+        set counters [mm_epoch_counters $nodes]
         foreach r $nodes b $rebuilds c $compared f $flushes m $mismatches {
-            assert_equal $b [status $r mm_epoch_rebuilds]
+            assert_equal $b [status $r mm_epoch_rebuilds] "before: rebuilds $rebuilds mismatches $mismatches; now: $counters"
             assert_morethan [status $r mm_epoch_flushes] [expr {$f + 6}]
             assert_morethan [status $r mm_epoch_compared] [expr {$c + 10}]
-            assert_equal $m [status $r mm_epoch_mismatches]
+            assert_equal $m [status $r mm_epoch_mismatches] "before: rebuilds $rebuilds mismatches $mismatches; now: $counters"
             assert_equal ok [status $r mm_status]
             assert_equal OK [$r debug mm-digest-check]
         }
