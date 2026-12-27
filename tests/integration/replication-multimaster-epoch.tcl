@@ -979,3 +979,59 @@ start_server [list overrides $mm_epoch_new] {
     }
 }
 }
+
+# A load makes the epoch terms not valid up to the end of the walk that computes them again (in the next serverCron).
+# A write between the load and the walk is in no exclusion of an epoch: element writes of the last second of an epoch
+# to keys with an old key clock (a counter, a set, a list, a hash) must not be in the cut of that epoch on A, as on B,
+# which excludes the keys. One pipeline: the load, a sleep up to just after the start of the next second, and the
+# writes, with no serverCron between them. The first valid epoch of A is the next one whose last second starts after
+# the walk.
+start_server [list tags {"repl external:skip"} overrides $mm_epoch_new] {
+start_server [list overrides $mm_epoch_new] {
+    set nodeA [srv -1 client]
+    set nodeB [srv 0 client]
+
+    test {MM epoch: after a load the first valid epoch starts after the walk of the terms, so the writes before the walk give no mismatch} {
+        $nodeA replicaof add [srv 0 host] [srv 0 port]
+        $nodeB replicaof add [srv -1 host] [srv -1 port]
+        wait_for_condition 100 100 {
+            [status $nodeA mm_epoch_compared] > 2 && [status $nodeB mm_epoch_compared] > 2
+        } else {
+            fail "the nodes do not compare epochs"
+        }
+        $nodeA incr ep:reload:c
+        $nodeA sadd ep:reload:s a
+        $nodeA rpush ep:reload:l a
+        $nodeA hset ep:reload:h f0 v0
+        wait_for_condition 100 50 {
+            [$nodeB hget ep:reload:h f0] eq {v0}
+        } else {
+            fail "B did not get the keys of A"
+        }
+        after 2500
+        set rebuilds [status $nodeA mm_epoch_rebuilds]
+        set rd [valkey_deferring_client -1]
+        set now [clock milliseconds]
+        set ms [expr {$now % 1000}]
+        set last [expr {$now / 1000 + 4}]
+        set sleep [format %.3f [expr {(1000 - $ms + 30) / 1000.0}]]
+        set cmds [format_command debug reload][format_command debug sleep $sleep][format_command incr ep:reload:c]
+        append cmds [format_command sadd ep:reload:s b][format_command rpush ep:reload:l b][format_command hset ep:reload:h f1 v1]
+        $rd write $cmds
+        $rd flush
+        assert_equal {OK OK 2 1 2 1} [list [$rd read] [$rd read] [$rd read] [$rd read] [$rd read] [$rd read]]
+        $rd close
+        wait_for_condition 100 100 {
+            [status $nodeA mm_epoch_rebuilds] > $rebuilds && [mm_epoch_min_compared $nodeA] >= $last &&
+            [mm_epoch_min_compared $nodeB] >= $last
+        } else {
+            fail "the nodes do not compare epochs after the load: [mm_epoch_counters [list $nodeA $nodeB]]"
+        }
+        assert_equal [$nodeA debug digest] [$nodeB debug digest]
+        foreach r [list $nodeA $nodeB] {
+            assert_equal 0 [status $r mm_epoch_mismatches] "[mm_epoch_counters [list $nodeA $nodeB]]"
+            assert_equal OK [$r debug mm-digest-check]
+        }
+    }
+}
+}

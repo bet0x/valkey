@@ -1676,7 +1676,9 @@ static void mmeSliceStop(void) {
     mme.restart = 0;
 }
 
-/* The end of the walk: the content digest of each part goes to its total. */
+/* The end of the walk: the content digest of each part goes to its total. The first epoch that can be valid is the next
+ * one whose last second starts after the walk: the writes before the walk (after the load, the merge or the flush that
+ * made the terms not valid) and the writes of the keys that the walk did not pass are in no exclusion of an epoch. */
 static void mmeSliceDone(void) {
     mmeSliceStop();
     if (!mmeActive() || !mmContentTermsValid()) {
@@ -1687,6 +1689,9 @@ static void mmeSliceDone(void) {
     int ns = mmeSlots();
     for (int p = 0; p < mme.nparts; p++)
         mme.tot[p] ^= ns == 1 ? mmContentDbDigest(p) : mmContentDbSlotDigest(mmePartDb(p), mmePartSlot(p));
+    long long first = mmeWin(mmeNow()) + 2;
+    if (mme.next_j && mme.next_j < first) mme.skipped += (unsigned long long)(first - mme.next_j);
+    if (mme.next_j < first) mme.next_j = first;
     mme.ready = 1;
     mme.dirty = 0;
     mme.rebuilds++;
