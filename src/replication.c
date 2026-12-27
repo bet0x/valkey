@@ -20538,9 +20538,11 @@ int replicationMMLinkSlices(client *c) {
  * (mmOpsBatchFull()). The rest waits in its query buffer, and the next iteration goes on with it
  * (replicationMMLinkSlicesStart()). So a node that catches up (after a load, or a stall) processes events, and its links
  * take turns: the first link of an iteration does not take all the time, and the frames of each link come behind fewer
- * newer entries of the other links. A link has no share when the links before it used the slice of the iteration: the
- * batch of each link can apply rewinds for longer than the slice, and the batches of all links in one iteration stopped
- * the events for seconds. A link that stops before its first command (first) goes first in the next iteration.
+ * newer entries of the other links. A link has no share when the links before it used the slice of the iteration: one
+ * command of a link can run for longer than the slice (the rewind of a late write that does not wait in the pending
+ * frames, as a write of a hash field), and with a share each link ran such a command after the slice was used. The late
+ * string frames wait in the pending frames, and their keys apply only in the rest of the slice (mmSliceDeadline()).
+ * A link that stops before its first command (first) goes first in the next iteration.
  * Before its first command, a link applies the pending frames of earlier batches (mmOpsFlushPendingUntil()) in the rest of
  * the slice, and stops if keys with pending frames remain: no newer input of a link applies before them. A key on hold
  * (its late frames wait for more frames of a catch-up, mmOpsPendingReady()) does not stop the link. While client

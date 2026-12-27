@@ -604,8 +604,8 @@ Other fields (among others):
   `replay_lag_ms` (the apply lag of its forward link)
 - `mm_link_slices`: times that a peer link or a primary link stopped its input at the end of its time slice (20 ms for
   each turn of the event loop for all links) or of its batch budget; the rest applies in the next turn; a link has
-  no share of the slice when the links before it in the same turn used it (their rewinds can take longer than the
-  slice), and a link that got no time goes first in the next turn. `mm_link_iteration_max_us`: the longest time of the
+  no share of the slice when the links before it in the same turn used it (one command, as the rewind of a late
+  write of a hash field, can take longer than the slice), and a link that got no time goes first in the next turn. `mm_link_iteration_max_us`: the longest time of the
   links in one turn of the event loop (with the pending keys that apply at the start of a turn; wall time, so a stop
   of the host adds to it). `mm_link_iteration_max_rewinds`: the most key rewinds of the links in one such turn (work,
   not time; when one rewind takes longer than the slice, the next pending key waits for the next turn).

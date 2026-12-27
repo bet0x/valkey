@@ -4802,8 +4802,9 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 # a time in the rest of the slice of an iteration, so the second rewind waits for a later iteration. The test turns the
 # direct rewind off, so the rewind of each key takes longer than one slice (mm_link_iteration_max_us of the first
 # rewind). Each key has more than 32768 newer entries, so its late frame goes on hold (mm_ops_holds) and both links run
-# their command in the same iteration; the rewinds then apply in the pending slices. The check counts the rewinds of an
-# iteration, not its time: a stop of the host in an iteration makes its time longer, but not its rewinds.
+# their command in the same iteration; the rewinds then apply in the pending slices (the share rule of the slice is
+# checked in the next test). The check counts the rewinds of an iteration, not its time: a stop of the host in an
+# iteration makes its time longer, but not its rewinds.
 start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no}} {
     r select 9
     r debug mm-gc-pause 1
@@ -4847,6 +4848,66 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         assert_equal 3 [expr {[s mm_ops_rewinds] - $rw}]
         assert_equal 1 [s mm_link_iteration_max_rewinds]
         for {set k 0} {$k < 3} {incr k} {assert_equal [string range [r get o:st2] 0 120] [string range [r get o:st$k] 0 120]}
+        assert_equal OK [r debug mm-ops-check]
+        assert_equal OK [r debug mm-ops-rewind-direct 1]
+    }
+}
+
+# A link has no share of the slice of an event loop iteration that the links before it used
+# (replicationMMLinkSliceEnds()): it stops before its first command and goes first in the next iteration. A late HSET of
+# a hash field before newer HINCRBY entries of the field does not wait in the pending frames of its key (only string
+# writes do, mmOpsFlushPendingUntil()), so its rewind runs in the command, and a key without pending frames never goes
+# on hold. The test turns the direct rewind off, so the rewind of each key takes longer than one slice. Without the
+# rule the second link had its share (the slice divided by the links), ran its command and its rewind in the same
+# iteration, and the links of one iteration so had two slices and more. The check counts the rewinds of an iteration
+# (mm_link_iteration_max_rewinds), not its time.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no}} {
+    r select 9
+    r debug mm-gc-pause 1
+
+    test {MM ops: a peer link has no share of the slice of an event loop iteration that the links before it used} {
+        assert_equal OK [r debug mm-ops-rewind-direct 0]
+        set t [expr {[clock microseconds] + 5000000}]
+        set n 30000
+        for {set k 0} {$k < 3} {incr k} {
+            set frames [list "$t HSET KEY f 0"]
+            for {set i 1} {$i <= $n} {incr i} {lappend frames "[expr {$t + 10 * $i}] OP HINCRBY f 1"}
+            mmo_apply_bulk o:sh$k $frames
+        }
+        set rw [s mm_ops_rewinds]
+        mmo_apply_bulk o:sh2 [list "[expr {$t + 15}] HSET KEY f 7"]
+        assert_equal 1 [expr {[s mm_ops_rewinds] - $rw}]
+        assert_equal 1 [s mm_link_iteration_max_rewinds]
+        assert_morethan [s mm_link_iteration_max_us] 20000
+        assert_equal 0 [s mm_ops_holds]
+        set links {}
+        for {set k 0} {$k < 2} {incr k} {
+            set c [valkey_deferring_client]
+            $c select 9
+            $c read
+            $c replconf capa rreplay-peer
+            $c read
+            lappend links $c
+        }
+        set slices [s mm_link_slices]
+        set sleeper [valkey_deferring_client]
+        $sleeper debug sleep 0.5
+        $sleeper flush
+        after 100
+        for {set k 0} {$k < 2} {incr k} {
+            set c [lindex $links $k]
+            set fr [mmo_frame o:sh$k "[expr {$t + 15}] HSET KEY f 7"]
+            $c rreplay [lindex $fr 0] 9 [incr ::mmo_rid] [lindex $fr 1] {*}[lrange $fr 2 end]
+            $c flush
+        }
+        assert_equal OK [$sleeper read]
+        foreach c $links {$c read; $c close}
+        $sleeper close
+        assert_equal 3 [expr {[s mm_ops_rewinds] - $rw}]
+        assert_equal 1 [s mm_link_iteration_max_rewinds]
+        assert_morethan [s mm_link_slices] $slices
+        assert_equal 0 [s mm_ops_holds]
+        for {set k 0} {$k < 3} {incr k} {assert_equal [expr {$n + 6}] [r hget o:sh$k f]}
         assert_equal OK [r debug mm-ops-check]
         assert_equal OK [r debug mm-ops-rewind-direct 1]
     }
