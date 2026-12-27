@@ -59,6 +59,7 @@
 #define MME_PENDING_MAX 100000
 #define MME_KEYS_MAX 1000000
 #define MME_OPEN_MAX 30
+#define MME_KEYS_PRESIZE 1024
 
 /* A composed key with its hash: the key of the entries of the pending table and of the tables of the keys of an epoch.
  * The hash of a key is computed one time for all these tables. key is an sds in the same allocation as the entry. */
@@ -95,8 +96,8 @@ typedef struct mmePending {
     char buf[];
 } mmePending;
 
-/* A block of memory for the pending entries of one execution unit: the entries go all at once at its end
- * (mmePendingClear()), so they need no allocation each. */
+/* A block of memory for the pending entries of one execution unit (they go all at once at its end, mmePendingClear())
+ * or for the keys of one epoch (they go with the epoch, mmeEpochFree()), so the entries need no allocation each. */
 typedef struct mmeChunk {
     struct mmeChunk *next;
     size_t used;
@@ -104,8 +105,8 @@ typedef struct mmeChunk {
     char data[];
 } mmeChunk;
 
-/* A key of an epoch (frozen with its term before, or excluded), in one allocation with its composed key. old: the key
- * is in the list of the keys with an old key clock (mmeEpochKeyOld()). */
+/* A key of an epoch (frozen with its term before, or excluded), with its composed key after it, in the memory blocks of
+ * the epoch. old: the key is in the list of the keys with an old key clock (mmeEpochKeyOld()). */
 typedef struct mmeKey {
     mmeName name;
     uint64_t before;
@@ -123,6 +124,7 @@ typedef struct mmeEpoch {
     uint64_t *pend;
     uint64_t *before;
     hashtable *keys;
+    mmeChunk *chunks;
     list *old;
 } mmeEpoch;
 
@@ -194,6 +196,7 @@ static struct {
     unsigned long long close_keys;
     unsigned long long cron_settled;
     int sliced;
+    unsigned long keys_hint;
 } mme;
 
 static void mmeDigestInto(mmeEpoch *e, int dbnum, const unsigned char *slots, uint64_t *out);
@@ -530,24 +533,50 @@ static int mmeNameCompare(const void *a, const void *b) {
     return x->hash == y->hash && len == sdslen(y->key) && memcmp(x->key, y->key, len) == 0;
 }
 
-static void mmeEntryFree(void *entry) {
-    zfree(entry);
-}
-
-/* The pending table and the tables of the keys of the epochs: entries that start with their mmeName. */
+/* The tables of the keys of the epochs: entries that start with their mmeName, in the memory blocks of their epoch (no
+ * entry destructor: the blocks go with the epoch, mmeEpochFree()). */
 static hashtableType mmeNameTableType = {
     .entryGetKey = mmeNameOf,
     .hashFunction = mmeNameHash,
     .keyCompare = mmeNameCompare,
-    .entryDestructor = mmeEntryFree,
 };
 
-/* A new entry of size size that starts with an mmeName, with a copy of the key n (hashed) after it. */
-static void *mmeEntryNew(size_t size, const mmeName *n) {
+#define MME_CHUNK_SIZE 16384
+
+/* Memory of size bytes from the memory blocks of the list *chunks (the pending entries of the execution unit, or the
+ * keys of an epoch): the entries of a list go all at once, so they need no allocation each. */
+static void *mmeChunkAlloc(mmeChunk **chunks, size_t size) {
+    size = (size + 7) & ~(size_t)7;
+    mmeChunk *c = *chunks;
+    if (c == NULL || c->used + size > c->size) {
+        size_t cs = size > MME_CHUNK_SIZE ? size : MME_CHUNK_SIZE;
+        c = zmalloc(sizeof(*c) + cs);
+        c->used = 0;
+        c->size = cs;
+        c->next = *chunks;
+        *chunks = c;
+    }
+    void *p = c->data + c->used;
+    c->used += size;
+    return p;
+}
+
+/* Free the memory blocks of the list *chunks. */
+static void mmeChunksFree(mmeChunk **chunks) {
+    while (*chunks) {
+        mmeChunk *c = *chunks;
+        *chunks = c->next;
+        zfree(c);
+    }
+}
+
+/* A new entry of size size that starts with an mmeName, with a copy of the key n (hashed) after it, from the memory
+ * blocks of the list *chunks. */
+static void *mmeEntryNew(mmeChunk **chunks, size_t size, const mmeName *n) {
     size_t len = sdslen(n->key);
     char type = sdsReqType(len);
     size_t keysize = sdsReqSize(len, type);
-    char *entry = zmalloc(size + keysize);
+    char *entry = mmeChunkAlloc(chunks, size + keysize);
     mmeName *name = (mmeName *)entry;
     name->hash = n->hash;
     name->key = sdswrite(entry + size, keysize, type, n->key, len);
@@ -620,11 +649,16 @@ static uint64_t mmeContrib(sds mk, long long j) {
 
 /* ---------------------------------------------------------------------------------------------------------------- */
 
+/* Free the state of e. The size of its key table is kept for the size of the next tables (mmeKeysHint()). */
 static void mmeEpochFree(mmeEpoch *e) {
     if (e->old) listRelease(e->old);
     e->old = NULL;
-    if (e->keys) freeDictAsync(e->keys);
+    if (e->keys) {
+        mme.keys_hint = hashtableSize(e->keys);
+        freeDictAsync(e->keys);
+    }
     e->keys = NULL;
+    mmeChunksFree(&e->chunks);
     zfree(e->before);
     e->before = NULL;
 }
@@ -707,12 +741,27 @@ static void mmeEpochKeyOld(mmeEpoch *e, mmeKey *k) {
     listAddNodeTail(e->old, k);
 }
 
+/* The size for a new table of the keys of an epoch: the largest table of the tracked epochs, or of the last epoch that
+ * ended (mmeEpochFree()). With a steady write rate each epoch gets about the same keys. */
+static unsigned long mmeKeysHint(void) {
+    unsigned long hint = mme.keys_hint;
+    for (int i = 0; i < mme.nep; i++)
+        if (mme.ep[i].keys && hashtableSize(mme.ep[i].keys) > hint) hint = hashtableSize(mme.ep[i].keys);
+    return hint < MME_KEYS_MAX ? hint : MME_KEYS_MAX;
+}
+
 /* The key n (hashed) of e: the one that e has (created 0), else a new key, excluded or frozen with the term 0 (created
  * 1, one probe of the table; the caller sets its fields). NULL if e has no such key and is full: then e is not
- * valid. */
+ * valid. The table of e starts at the size of mmeKeysHint() if that is more than MME_KEYS_PRESIZE keys: a table that
+ * grows from empty moves its keys to a new table at each doubling, and during the move each lookup probes two tables
+ * (for each new key this was about one third of its epoch work). */
 static mmeKey *mmeEpochKeyGet(mmeEpoch *e, mmeName *n, int *created) {
     *created = 0;
-    if (e->keys == NULL) e->keys = hashtableCreate(&mmeNameTableType);
+    if (e->keys == NULL) {
+        e->keys = hashtableCreate(&mmeNameTableType);
+        unsigned long hint = mmeKeysHint();
+        if (hint > MME_KEYS_PRESIZE) hashtableTryExpand(e->keys, hint);
+    }
     if (hashtableSize(e->keys) >= MME_KEYS_MAX) {
         mmeKey *k = mmeEpochKey(e, n);
         if (k == NULL) mmeEpochInvalid(e);
@@ -722,7 +771,7 @@ static mmeKey *mmeEpochKeyGet(mmeEpoch *e, mmeName *n, int *created) {
     hashtablePosition pos;
     void *existing = NULL;
     if (!hashtableFindPositionForInsert(e->keys, mmeHashed(n), &pos, &existing)) return existing;
-    mmeKey *k = mmeEntryNew(sizeof(mmeKey), n);
+    mmeKey *k = mmeEntryNew(&e->chunks, sizeof(mmeKey), n);
     k->before = 0;
     k->excluded = 0;
     k->old = 0;
@@ -749,24 +798,6 @@ static void mmeEpochKeyChangedOld(mmeEpoch *e, mmeName *n) {
 /* ---------------------------------------------------------------------------------------------------------------- */
 
 #define MME_PENDING_SCAN 16
-#define MME_CHUNK_SIZE 16384
-
-/* Memory for a pending entry of size bytes, from the blocks of the unit. */
-static void *mmeChunkAlloc(size_t size) {
-    size = (size + 7) & ~(size_t)7;
-    mmeChunk *c = mme.chunks;
-    if (c == NULL || c->used + size > c->size) {
-        size_t cs = size > MME_CHUNK_SIZE ? size : MME_CHUNK_SIZE;
-        c = zmalloc(sizeof(*c) + cs);
-        c->used = 0;
-        c->size = cs;
-        c->next = mme.chunks;
-        mme.chunks = c;
-    }
-    void *p = c->data + c->used;
-    c->used += size;
-    return p;
-}
 
 /* Remove all pending entries: the memory blocks go, except one for the next unit. */
 static void mmePendingClear(void) {
@@ -846,7 +877,7 @@ static mmePending *mmePendingActive(mmeName *n) {
 static mmePending *mmePendingGet(mmeName *n) {
     mmePending *pe = mmePendingFind(n);
     if (pe) return pe;
-    pe = mmeChunkAlloc(sizeof(mmePending) + sdsReqSize(sdslen(n->key), sdsReqType(sdslen(n->key))));
+    pe = mmeChunkAlloc(&mme.chunks, sizeof(mmePending) + sdsReqSize(sdslen(n->key), sdsReqType(sdslen(n->key))));
     size_t len = sdslen(n->key);
     char type = sdsReqType(len);
     pe->name.hash = mmeHashed(n)->hash;
