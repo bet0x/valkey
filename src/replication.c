@@ -9366,6 +9366,7 @@ struct mmRepairRequest {
     int after_peer;                /* full: this node asked the origin for the repair, so its sync waits for the sync of the origin from this node (mmRepairWaitsForPeer()). */
     time_t after_peer_since;       /* full: the time of that ask. */
     int peer_seen_busy;            /* full: the origin was busy after that ask. */
+    int session_fails;             /* Standalone: merge sessions of the request that failed in a row after their connection, without a refusal of the peer. */
 };
 
 static list *mm_repair_queue = NULL;
@@ -28009,13 +28010,20 @@ static void mmMergeSessionFree(void) {
     zfree(s);
 }
 
-/* The session failed. The request stays in the repair queue: the cron starts a new session later. Standalone: if the
- * session failed after its connection, and the peer is an upstream of this node, the request becomes a full sync with
- * merge from the peer (a primary switch, mmRepairCron()), the path before merge sessions. A peer that cannot be reached
- * gets a new session later: a primary switch to it does not help. A divergence repair (full) becomes a full sync only
- * when the peer refused the session (an older version): after a transfer that failed it stays a session, so the node
- * keeps its primary and the position in its stream (a primary switch drops the cached primary, and the node can then
- * go back to its primary only with a full sync). */
+#define MM_SESSION_FAIL_MAX 3 /* Merge sessions of one request that fail in a row after their connection before the full sync. */
+
+/* The session failed. The request stays in the repair queue: the cron starts a new session later (mmFirstContactMergeCron(),
+ * 5 seconds after the start of the failed one). A peer that cannot be reached gets a new session later: a primary
+ * switch to it does not help. Standalone, the peer is an upstream of this node, and the session failed after its
+ * connection (any request: first contact, lost frames, step 1 of a restart repair, a hole, a reject, a merge push, a
+ * divergence repair):
+ * - the peer refused the session (an error reply before the RDB: an older version that does not serve merge sessions):
+ *   the request becomes a full sync with merge from the peer (a primary switch, mmRepairCron()), the path before merge
+ *   sessions
+ * - else (a transfer that was cut, a load that failed): the request stays a session, so the node keeps its primary, its
+ *   primary link and its position in the stream of the primary (a primary switch drops the cached primary, and the node
+ *   can then go back to its primary only with a full sync). After MM_SESSION_FAIL_MAX such failures in a row, the
+ *   request becomes the full sync with merge, so a session that always fails does not stop the repair. */
 static void mmMergeSessionFail(const char *err) {
     if (mm_merge == NULL) return;
     serverLog(LL_WARNING, "MM merge from peer %s:%d failed (%s): %s", mm_merge->host, mm_merge->port,
@@ -28029,12 +28037,21 @@ static void mmMergeSessionFail(const char *err) {
         while ((ln = listNext(&li)) != NULL) {
             mmRepairRequest *r = listNodeValue(ln);
             if (!r->session || r->port != mm_merge->port || strcasecmp(r->host, mm_merge->host)) continue;
-            if (r->full && !mm_merge->refused) break;
+            if (!mm_merge->refused && ++r->session_fails < MM_SESSION_FAIL_MAX) {
+                serverLog(LL_WARNING, "MM merge from peer %s:%d: the session starts again (failure %d of %d in a row). The primary of this node stays.",
+                          mm_merge->host, mm_merge->port, r->session_fails, MM_SESSION_FAIL_MAX);
+                break;
+            }
             r->session = 0;
             r->last_switch = 0;
             server.mm_session_fallbacks++;
-            serverLog(LL_WARNING, "MM merge from peer %s:%d: the peer is an upstream of this node, so a full sync with merge from it follows.",
-                      mm_merge->host, mm_merge->port);
+            char why[64];
+            if (mm_merge->refused)
+                snprintf(why, sizeof(why), "it refused the session");
+            else
+                snprintf(why, sizeof(why), "%d sessions failed in a row", r->session_fails);
+            serverLog(LL_WARNING, "MM merge from peer %s:%d (%s): the peer is an upstream of this node, so a full sync with merge from it follows.",
+                      mm_merge->host, mm_merge->port, why);
             break;
         }
     }
@@ -28054,6 +28071,7 @@ static void mmMergeSessionDone(const char *host, int port) {
         if (r->again) {
             r->again = 0;
             r->last_switch = 0;
+            r->session_fails = 0;
             serverLog(LL_NOTICE, "MM merge from peer %s:%d completed. The peer asked for a merge again during the session.", host, port);
             return;
         }

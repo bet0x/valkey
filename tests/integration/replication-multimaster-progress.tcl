@@ -888,8 +888,8 @@ start_server {overrides {save {} repl-diskless-sync-delay 0}} {
 
 # A change of the primary for a repair of lost frames cancels a running disk-based full sync. The bio thread that
 # receives the RDB to disk is blocked in a socket read (primary P is stopped), and the main thread must not wait for it.
-# The repair of lost frames on the two-way link A - R is a merge session; it fails on the way (DEBUG MM-SESSION-FAIL),
-# so R does a full sync with merge from A (a primary switch).
+# The repair of lost frames on the two-way link A - R is a merge session; three sessions fail on the way (DEBUG
+# MM-SESSION-FAIL), so R does a full sync with merge from A (a primary switch).
 # P is the primary of A and R; the writes of A get to R only on the forward link of A to R. P saves the slow RDB without
 # compression, so its first value fills the 16 KB write buffer of the RDB child and the bio thread of R starts at once.
 start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes multi-master-no-forward yes replica-read-only no repl-diskless-sync-delay 0}} {
@@ -957,7 +957,7 @@ start_server {overrides {save {} active-replica yes multi-master yes multi-maste
         $nodeP config set rdbcompression no
         $nodeP debug change-repl-id
         $nodeR debug mm-merge-cover-off 1
-        $nodeR debug mm-session-fail 1
+        $nodeR debug mm-session-fail 3
         set loglines [count_log_lines 0]
         $nodeR client kill type master
         wait_for_log_messages 0 {"*Replica bio thread*receiving streamed RDB*to disk*"} $loglines 100 100
@@ -965,7 +965,7 @@ start_server {overrides {save {} active-replica yes multi-master yes multi-maste
         $nodeR config set requirepass ""
 
         set max_ms 0
-        set deadline [expr {[clock milliseconds] + 20000}]
+        set deadline [expr {[clock milliseconds] + 40000}]
         while {[clock milliseconds] < $deadline} {
             set t0 [clock milliseconds]
             $nodeR ping

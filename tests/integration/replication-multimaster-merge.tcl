@@ -1241,8 +1241,8 @@ start_server {overrides {save {} repl-diskless-sync-delay 0}} {
 }
 
 # B and A link both ways, C (keys) and B link both ways later. The first contact of C on the two-way link to B is a
-# merge session on B, and it fails during the transfer (DEBUG MM-SESSION-FAIL): B then does the path before merge
-# sessions, a full sync with merge from C (a primary switch). All three nodes get the same data.
+# merge session on B, and it fails during the transfer three times in a row (DEBUG MM-SESSION-FAIL): B then does the
+# path before merge sessions, a full sync with merge from C (a primary switch). All three nodes get the same data.
 start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
 start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
 start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
@@ -1251,7 +1251,7 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
     set nodeC [srv 0 client]
     set nodes [list $nodeA $nodeB $nodeC]
 
-    test {MM merge: a first contact merge session that fails on the way gives a full sync with merge from the upstream} {
+    test {MM merge: three first contact merge sessions that fail on the way give a full sync with merge from the upstream} {
         $nodeA replicaof add [srv -1 host] [srv -1 port]
         $nodeB replicaof add [srv -2 host] [srv -2 port]
         wait_for_condition 100 100 {
@@ -1269,7 +1269,7 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         } else {
             fail "A and B did not get the writes of each other"
         }
-        assert_equal OK [$nodeB debug mm-session-fail 1]
+        assert_equal OK [$nodeB debug mm-session-fail 3]
         $nodeB replicaof add [srv 0 host] [srv 0 port]
         $nodeC replicaof add [srv -1 host] [srv -1 port]
         wait_for_condition 300 100 {
@@ -1279,7 +1279,8 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         } else {
             fail "the nodes did not converge: [mm_one_way_state $nodes]"
         }
-        assert_equal 1 [count_log_message -1 "failed (transfer): DEBUG MM-SESSION-FAIL"]
+        assert_equal 3 [count_log_message -1 "failed (transfer): DEBUG MM-SESSION-FAIL"]
+        assert_equal 2 [count_log_message -1 "the session starts again"]
         assert_equal 1 [count_log_message -1 "the peer is an upstream of this node, so a full sync with merge from it follows"]
         assert_equal 1 [status $nodeB mm_session_fallbacks]
         assert_equal [srv 0 port] [status $nodeB master_port]
@@ -1652,8 +1653,9 @@ start_server {overrides {save {} appendonly yes appendfsync always active-replic
 # A and C link both ways, B and C link both ways, then A and B link both ways: the primary of A and B is C. No node
 # relays frames, so the writes of B get to A only on the forward link of B to A. A repair of lost frames and step 2 of a
 # restart repair of B on the two-way link B - A are merge sessions: A keeps its primary C (no primary switch). A merge
-# session of lost frames that fails on the way gives a full sync with merge from B (a primary switch), on the node of A
-# and C that is not the primary of B after its restart repair.
+# session of lost frames that is cut in its transfer starts again and keeps the primary of the node; only three sessions
+# that fail in a row give a full sync with merge from B (a primary switch). Both on the node of A and C that is not the
+# primary of B after its restart repair.
 start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes multi-master-no-forward yes replica-read-only no repl-diskless-sync-delay 0}} {
 start_server {overrides {save {} active-replica yes multi-master yes multi-master-no-forward yes replica-read-only no repl-diskless-sync-delay 0}} {
 start_server {overrides {save {} appendonly yes appendfsync always active-replica yes multi-master yes multi-master-no-forward yes replica-read-only no repl-diskless-sync-delay 0}} {
@@ -1787,7 +1789,62 @@ start_server {overrides {save {} appendonly yes appendfsync always active-replic
         verify_log_message 0 "*restart repair completed: all upstreams merged from this node*" 0
     }
 
-    test {MM merge: a merge session for lost frames of a two-way link that fails on the way gives a full sync with merge from the sender} {
+    test {MM merge: a merge session for lost frames of a two-way link that is cut in its transfer starts again, and the upstream keeps its primary} {
+        if {[status $nodeB master_port] == $a_port} {
+            set r -1
+        } else {
+            set r -2
+        }
+        set R [srv $r client]
+        set r_host [srv $r host]
+        set r_port [srv $r port]
+        set r_primary [status $R master_port]
+        assert {$r_primary != $b_port}
+        set fallbacks [status $R mm_session_fallbacks]
+        set loglines [count_log_lines $r]
+        assert_equal OK [$R debug mm-session-fail 1]
+        $nodeB config set rreplay-pending-max-entries 5
+        $R config set requirepass twpass
+        $R client kill type normal skipme yes
+        wait_for_condition 50 100 {
+            [mm_ow_upstream_field $nodeB $r_host $r_port state] ne {up}
+        } else {
+            fail "the forward link of B to $r_port did not stop"
+        }
+        for {set k 0} {$k < 20} {incr k} {$nodeB set tw:cut:$k v$k}
+        wait_for_condition 50 100 {
+            [mm_ow_upstream_field $nodeB $r_host $r_port replay_fullsync_required] == 1
+        } else {
+            fail "B did not see the overflow: [$nodeB info multimaster]"
+        }
+        $R config set requirepass ""
+        wait_for_condition 300 100 {
+            [$R get tw:cut:0] eq {v0} && [$R get tw:cut:19] eq {v19} &&
+            [mm_ow_upstream_field $nodeB $r_host $r_port repair_pending] == 0 && [status $R mm_repair_queue] == 0
+        } else {
+            fail "$r_port did not get the lost frames of B: [mm_ow_upstream_field $nodeB $r_host $r_port repair_pending] [mm_ow_repair_state $nodes]"
+        }
+        wait_for_condition 100 100 {
+            [lsort -unique [lmap n $nodes {$n dbsize}]] eq {46} &&
+            [llength [lsort -unique [lmap n $nodes {status $n mm_digest}]]] == 1 &&
+            [lsort -unique [lmap n $nodes {status $n mm_status}]] eq {ok}
+        } else {
+            fail "the nodes did not converge: [mm_ow_repair_state $nodes]"
+        }
+        assert_equal OK [$R debug mm-session-fail 0]
+        assert_equal $fallbacks [status $R mm_session_fallbacks]
+        assert_equal $r_primary [status $R master_port]
+        assert_equal up [status $R master_link_status]
+        verify_log_message $r "*failed (transfer): DEBUG MM-SESSION-FAIL*" $loglines
+        verify_log_message $r "*the session starts again (failure 1 of 3 in a row). The primary of this node stays.*" $loglines
+        set log [exec tail -n +[expr {$loglines + 1}] < [srv $r stdout]]
+        foreach bad {{Changing the primary to peer} {so a full sync with merge from it follows} {Partial resynchronization not possible} {Full resync from primary}} {
+            if {[string first $bad $log] >= 0} {fail "$r_port log has '$bad' after the cut session"}
+        }
+        $nodeB config set rreplay-pending-max-entries 50000
+    }
+
+    test {MM merge: three merge sessions for lost frames of a two-way link that fail in a row give a full sync with merge from the sender} {
         if {[status $nodeB master_port] == $a_port} {
             set r -1
         } else {
@@ -1798,7 +1855,8 @@ start_server {overrides {save {} appendonly yes appendfsync always active-replic
         set r_port [srv $r port]
         assert {[status $R master_port] != $b_port}
         set fallbacks [status $R mm_session_fallbacks]
-        assert_equal OK [$R debug mm-session-fail 1]
+        set loglines [count_log_lines $r]
+        assert_equal OK [$R debug mm-session-fail 3]
         $nodeB config set rreplay-pending-max-entries 5
         $R config set requirepass twpass
         $R client kill type normal skipme yes
@@ -1821,7 +1879,7 @@ start_server {overrides {save {} appendonly yes appendfsync always active-replic
             fail "$r_port did not get the lost frames of B: [mm_ow_upstream_field $nodeB $r_host $r_port repair_pending] [mm_ow_repair_state $nodes]"
         }
         wait_for_condition 100 100 {
-            [lsort -unique [lmap n $nodes {$n dbsize}]] eq {46} &&
+            [lsort -unique [lmap n $nodes {$n dbsize}]] eq {66} &&
             [llength [lsort -unique [lmap n $nodes {status $n mm_digest}]]] == 1 &&
             [lsort -unique [lmap n $nodes {status $n mm_status}]] eq {ok}
         } else {
@@ -1829,7 +1887,8 @@ start_server {overrides {save {} appendonly yes appendfsync always active-replic
         }
         assert_equal [expr {$fallbacks + 1}] [status $R mm_session_fallbacks]
         assert_equal $b_port [status $R master_port]
-        verify_log_message $r "*the peer is an upstream of this node, so a full sync with merge from it follows*" 0
+        verify_log_message $r "*the session starts again (failure 2 of 3 in a row)*" $loglines
+        verify_log_message $r "*(3 sessions failed in a row): the peer is an upstream of this node, so a full sync with merge from it follows*" $loglines
         $R debug mm-session-fail 0
         $nodeB config set rreplay-pending-max-entries 50000
     }
@@ -2377,7 +2436,7 @@ start_server {overrides {save {} repl-diskless-sync-delay 0}} {
 
 # A and B are a mesh, and A has C as upstream. C does a full sync with merge from A (C sends no cover, so the RDB has
 # all keys) and the RDB child of A is slow (rdb-key-save-delay). C is a new upstream of A, so C asks A to merge from C
-# (a merge session); the session of A fails (DEBUG MM-SESSION-FAIL), so A does a full sync with merge from C (a primary
+# (a merge session); three sessions of A fail (DEBUG MM-SESSION-FAIL), so A does a full sync with merge from C (a primary
 # switch to C) while its RDB child sends the full sync of C. The RDB
 # of C for A is filtered by the cover of A and is small, so the merge keeps the RDB child of A: the full sync of C
 # continues and is not done again.
@@ -2410,12 +2469,12 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
             fail "an RDB child did not end"
         }
         $C debug mm-merge-cover-off 1
-        $A config set rdb-key-save-delay 10000
+        $A config set rdb-key-save-delay 30000
         set full [status $A sync_full]
         set kept [status $A mm_merge_kept_rdb_children]
-        assert_equal OK [$A debug mm-session-fail 1]
+        assert_equal OK [$A debug mm-session-fail 3]
         $C replicaof add $h $ap
-        wait_for_condition 300 50 {[status $A master_port] == $cp && [status $A master_link_status] eq {up} && [status $A mm_merge_in_progress] == 0} else {
+        wait_for_condition 600 50 {[status $A master_port] == $cp && [status $A master_link_status] eq {up} && [status $A mm_merge_in_progress] == 0} else {
             fail "A did not merge from C"
         }
         assert_equal 1 [status $A mm_session_fallbacks]
@@ -2423,7 +2482,7 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         assert_equal [expr {$kept + 1}] [status $A mm_merge_kept_rdb_children]
         assert_equal 1 [status $A rdb_bgsave_in_progress]
         $A config set rdb-key-save-delay 0
-        wait_for_condition 300 100 {[status $A rdb_bgsave_in_progress] == 0 && [status $C master_link_status] eq {up} && [status $C mm_merge_in_progress] == 0} else {
+        wait_for_condition 600 100 {[status $A rdb_bgsave_in_progress] == 0 && [status $C master_link_status] eq {up} && [status $C mm_merge_in_progress] == 0} else {
             fail "C did not complete its full sync"
         }
         assert_equal [expr {$full + 1}] [status $A sync_full]

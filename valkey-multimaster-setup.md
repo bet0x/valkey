@@ -62,8 +62,8 @@ Implemented behavior in this branch includes:
    its primary link and its position in the stream of its primary (log "A merge session from peer ... for the repair of
    a divergence starts. The primary of this node stays."). From the primary it is a session from the primary, or the
    full sync from the primary that runs at that time. A transfer that fails starts the session again: the node does not
-   change its primary and does no full sync from it. Only a peer that refuses merge sessions (an older version) gets a
-   full sync with merge with a primary switch (`mm_session_fallbacks`). The two directions run one after the other,
+   change its primary and does no full sync from it. Only a peer that refuses merge sessions (an older version), or
+   three failed sessions in a row, give a full sync with merge with a primary switch (`mm_session_fallbacks`). The two directions run one after the other,
    also between two peer clusters: the node that asks waits until the other node did its sync from it (the busy flag
    of the other node, at most 120 s; 5 s if that flag does not come), so the merge of one node does not stop the
    transfer of the other direction (a merge with changes closes the replica connections of its node, and with them the
@@ -307,10 +307,14 @@ shows "it is a new upstream and does not have the writes of this node from befor
 upstream keeps its primary)", INFO multimaster counts it in `mm_first_contact_requests`, and `repair_pending=1` stays
 on the `master_<n>` line until the upstream confirms the merge (`+MMMERGED`) or is an online replica of this node. If
 this node is the primary of the upstream (its link is up), the upstream merges nothing: its stream has the writes. If the session fails after its connection (a cut during the
-transfer, a load error), the upstream does a full sync with merge from this node (a primary switch, the path of older
-versions; the log shows "the peer is an upstream of this node, so a full sync with merge from it follows", INFO
-multimaster `mm_session_fallbacks`). An upstream of an older version without merge sessions gets the old request (a
-full sync with merge from this node, a primary switch). A node without a primary also does a full sync with merge from
+transfer, a load error), the upstream starts it again 5 seconds after its start (log "the session starts again (failure
+1 of 3 in a row). The primary of this node stays."): it keeps its primary, its primary link and its position in the
+stream of its primary. Only after three such failures in a row, or when this node refuses the session (an error reply
+before the RDB: an older version), does the upstream do a full sync with merge from this node (a primary switch, the
+path of older versions; the log shows "(3 sessions failed in a row): the peer is an upstream of this node, so a full
+sync with merge from it follows" or "(it refused the session): ...", INFO multimaster `mm_session_fallbacks`). An
+upstream of an older version without merge sessions gets the old request (a full sync with merge from this node, a
+primary switch). A node without a primary also does a full sync with merge from
 its first upstream, so after a REPLICAOF REMOVE and ADD again on both sides (a split and a join) each side gets the
 writes of the other side. Empty nodes (a new mesh) send no request.
 
@@ -375,7 +379,8 @@ origin ID of A with `REPLCONF mm-origin` in its handshake), so a forward link of
 session that started after the request confirms it (`+MMMERGED`); `repair_pending` of B for A then goes back to 0. B
 counts these requests in `replay_fullsync_requests` (not in `mm_first_contact_requests`); A counts the merges in
 `mm_first_contact_merges`. If the session fails after its connection and B is an upstream of A (a two-way link), A
-does a full sync with merge from B (a primary switch, `mm_session_fallbacks`). An upstream of an older version that
+starts it again and keeps its primary; after three failures in a row, or when B refuses the session, A does a full sync
+with merge from B (a primary switch, `mm_session_fallbacks`). An upstream of an older version that
 replies an error to `REPLCONF mm-first-contact` gets the repair request as before (`REPLCONF mm-repair-request`, or
 `REPLICAOF <B>`): a primary switch to B. Step 1 of a restart repair (the restarted node merges from each of its
 upstreams) and a sync that A queues itself for a hole of the link are merge sessions too: A keeps its primary. In step 1
@@ -408,8 +413,9 @@ completes"), and the upstream queues a new sync for them. If the
 node is the primary of the upstream and its stream did not bring the frames 1 second after the stream is up, the
 upstream does a merge session from it (log "The stream of the primary ... did not bring the frames ... A merge session
 from it follows; the primary link stays"): the primary link, its position in the stream of the primary and the clients
-of the upstream stay. If the session fails after its connection (`mm_session_fallbacks`), or the primary is a version
-without merge sessions, a full sync with merge from the primary follows (log "... A full sync with merge from it
+of the upstream stay. A session that fails after its connection starts again; after three failures in a row
+(`mm_session_fallbacks`), or if the primary is a version without merge sessions, a full sync with merge from the primary
+follows (log "... A full sync with merge from it
 follows."). INFO multimaster counts the holes in `mm_link_holes`, the holes that other links or a merge filled in
 `mm_link_holes_filled`, and the merges from the primary for a hole in `mm_link_hole_merges`. A REPLICAOF REMOVE keeps the progress of the origin of the removed
 upstream while that origin still has a forward link to this node. An upstream of an older version replies an error to

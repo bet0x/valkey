@@ -387,7 +387,7 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         }
     }
 
-    test {MM upstreams: a merge session for a hole of the link of the primary that fails on the way gives a full sync with merge from the primary} {
+    test {MM upstreams: three merge sessions for a hole of the link of the primary that fail on the way give a full sync with merge from the primary} {
         set merges [getInfoProperty [$C info multimaster] mm_link_hole_merges]
         set fallbacks [status $C mm_session_fallbacks]
         $C config set primaryauth wrong
@@ -411,10 +411,10 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
             fail "the new forward link of A did not bring the last write"
         }
         set loglines [count_log_lines 0]
-        assert_equal OK [$C debug mm-session-fail 1]
+        assert_equal OK [$C debug mm-session-fail 3]
         $C debug mm-stream-drop 100000
         $C config set primaryauth ""
-        wait_for_condition 300 100 {
+        wait_for_condition 400 100 {
             [getInfoProperty [$C info multimaster] mm_link_hole_merges] > $merges &&
             [status $C mm_session_fallbacks] > $fallbacks &&
             [s 0 master_link_status] eq {up} && [$C scard mm:hole:s] == 401 && [$C get mm:hole:c] == 401
@@ -438,7 +438,7 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
     }
 
     # One round: a first hole of the link of the primary A on C, a slow sync from A for it (each kept key of the RDB of A
-    # takes 20 ms; fail 0: a merge session; fail 1: the session fails, and a full sync with merge from A follows), and a
+    # takes 20 ms; fail 0: a merge session; fail 1: three sessions fail, and a full sync with merge from A follows), and a
     # second hole of the same link while that sync runs, with writes of A after the snapshot that only the stream of A
     # has (C drops them there, as lost frames: the stream claims of A after them do not raise the data cover of A on C).
     # The sync closes only the first hole: the second one gets its own merge session, and C gets all writes.
@@ -464,11 +464,11 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         $A config set rdb-key-save-delay 20000
         set loglines [count_log_lines 0]
         set done [count_log_message 0 "completed: its lost frames are repaired"]
-        if {$fail} {assert_equal OK [$C debug mm-session-fail 1]}
+        if {$fail} {assert_equal OK [$C debug mm-session-fail 3]}
         $C debug mm-stream-drop 100000
         $C config set primaryauth ""
         if {$fail} {
-            wait_for_log_messages 0 {"*Full resync from primary*"} $loglines 300 50
+            wait_for_log_messages 0 {"*Full resync from primary*"} $loglines 600 50
         } else {
             wait_for_log_messages 0 {"*MM merge from peer*receiving the RDB*"} $loglines 300 50
         }
