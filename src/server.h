@@ -2880,6 +2880,7 @@ struct valkeyServer {
     unsigned long long mm_merge_bulk_loads;                      /* Merges into a node with few keys that took the key clocks of the peer RDB as a whole. */
     unsigned long long mm_merge_bulk_keys;                       /* Keys of these merges added without a merge step of their own. */
     unsigned long long mm_merge_elems_moved;                     /* Peer element entries that a merge moved to a key without a copy. */
+    unsigned long long mm_merge_elems_decoded;                   /* Element entries that merges decoded (peer entries, one decode each). */
     unsigned long long mm_merge_hold_lazy_frees;                 /* Tables of the keys on hold of a merge freed in the lazy free thread. */
     unsigned long long mm_kept_replica_psyncs;                   /* PSYNCs accepted with the ID that a replica followed when a merge changed the
                                                                     ID of this node (the primary of this node, not disconnected by the merge). */

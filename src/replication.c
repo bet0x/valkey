@@ -14742,7 +14742,8 @@ static unsigned long mvccDecodeElemsCap(uint32_t n, size_t left) {
     return n < most ? n : (unsigned long)most;
 }
 
-/* Decode one mvcc-elems-N AUX value. Return NULL if it is not valid. */
+/* Decode one mvcc-elems-N AUX value. Return NULL if it is not valid. A decode in a merge counts in
+ * mm_merge_elems_decoded. */
 static mvccKeyElems *mvccDecodeKeyElems(sds blob, sds *mvcc_key) {
     const char *p = blob, *end = blob + sdslen(blob);
     uint32_t len_be;
@@ -14789,11 +14790,17 @@ static mvccKeyElems *mvccDecodeKeyElems(sds blob, sds *mvcc_key) {
         mvccKeyElemsDestructor(e);
         return NULL;
     }
+    if (server.mm_merging) server.mm_merge_elems_decoded++;
     return e;
 }
 
+static int mvccRdbKeyElemsValid(sds mvcc_key, const mvccKeyElems *e, int merge);
+static void mvccRdbKeyElemsAdd(sds mvcc_key, mvccKeyElems *e, int merge);
+static void mvccTakePeerKeyElems(const rdbSaveInfo *rsi);
+
 /* Load the flush clocks and the element clocks of an RDB. Call it after the key clocks are loaded or merged.
- * With merge, a newer flush clock of the peer also removes the local keys that are older than it.
+ * With merge, a newer flush clock of the peer also removes the local keys that are older than it, and the element
+ * entries come from the peer entries that the merge decoded (mvccTakePeerKeyElems()), not from a second decode.
  * An element entry is used only if it is valid for the current key clock, so the entry of the version of the key that won stays. */
 static void mvccLoadRdbElemsAndFlush(const rdbSaveInfo *rsi, int merge) {
     if (rsi == NULL || server.mvcc_db_flush_clock == NULL) return;
@@ -14852,6 +14859,10 @@ static void mvccLoadRdbElemsAndFlush(const rdbSaveInfo *rsi, int merge) {
             p = endp + 1;
         }
     }
+    if (merge) {
+        mvccTakePeerKeyElems(rsi);
+        return;
+    }
     if (rsi->mvcc_elems_aux == NULL) return;
     listIter li;
     listNode *ln;
@@ -14860,42 +14871,50 @@ static void mvccLoadRdbElemsAndFlush(const rdbSaveInfo *rsi, int merge) {
         sds mvcc_key = NULL;
         mvccKeyElems *e = mvccDecodeKeyElems(listNodeValue(ln), &mvcc_key);
         if (e == NULL) continue;
-        uint64_t dbid_be;
-        int valid = sdslen(mvcc_key) >= sizeof(dbid_be);
-        if (valid) {
-            memcpy(&dbid_be, mvcc_key, sizeof(dbid_be));
-            uint64_t dbid = ntohu64(dbid_be);
-            robj *keyobj = createStringObject(mvcc_key + sizeof(dbid_be), sdslen(mvcc_key) - sizeof(dbid_be));
-            valid = dbid < (uint64_t)server.dbnum && e->key.ts == mvccGetKeyClock((int)dbid, keyobj) &&
-                    mvccTieBreakEqual(e->key.tie_break, mvccGetKeyTieBreak((int)dbid, keyobj));
-            decrRefCount(keyobj);
-        }
-        if (valid && merge && server.cluster_enabled) valid = mmClusterOwnsSlot(mvccComposedKeySlot(mvcc_key));
-        if (valid && merge) {
-            robj *keyobj = createStringObject(mvcc_key + sizeof(dbid_be), sdslen(mvcc_key) - sizeof(dbid_be));
-            valid = mvccGetKeyElems((int)ntohu64(dbid_be), keyobj, 0) == NULL;
-            decrRefCount(keyobj);
-        }
-        if (!valid) {
+        if (mvccRdbKeyElemsValid(mvcc_key, e, 0))
+            mvccRdbKeyElemsAdd(mvcc_key, e, 0);
+        else {
             sdsfree(mvcc_key);
             mvccKeyElemsDestructor(e);
-            continue;
         }
-        if (merge) mvccMergeNoteStateChange(mvccGcRemoves(e->key.ts));
-        if (e->expire == MVCC_EXPIRE_UNKNOWN) {
-            uint64_t dbid = ntohu64(dbid_be);
-            robj *keyobj = createStringObject(mvcc_key + sizeof(dbid_be), sdslen(mvcc_key) - sizeof(dbid_be));
-            e->expire = dbFind(createDatabaseIfNeeded(dbid), objectGetVal(keyobj)) ? getExpire(createDatabaseIfNeeded(dbid), keyobj) : -1;
-            decrRefCount(keyobj);
-        }
-        dictEntry *existing = dictFind(mvccKeyElemsTable(), mvcc_key);
-        if (existing) {
-            mvccKeyElemsDestructor(dictGetVal(existing));
-            dictSetVal(server.mvcc_key_elems, existing, e);
-            sdsfree(mvcc_key);
-        } else {
-            mvccKeyElemsAdd(mvcc_key, e);
-        }
+    }
+}
+
+/* Return 1 if the element entry e of the composed key mvcc_key from an RDB is valid for the node: its key clock is the
+ * key clock of the key. With merge, the node must also own the slot of the key and have no element entry for it. */
+static int mvccRdbKeyElemsValid(sds mvcc_key, const mvccKeyElems *e, int merge) {
+    uint64_t dbid_be;
+    if (sdslen(mvcc_key) < sizeof(dbid_be)) return 0;
+    memcpy(&dbid_be, mvcc_key, sizeof(dbid_be));
+    uint64_t dbid = ntohu64(dbid_be);
+    if (dbid >= (uint64_t)server.dbnum) return 0;
+    robj *keyobj = createStringObject(mvcc_key + sizeof(dbid_be), sdslen(mvcc_key) - sizeof(dbid_be));
+    int valid = e->key.ts == mvccGetKeyClock((int)dbid, keyobj) && mvccTieBreakEqual(e->key.tie_break, mvccGetKeyTieBreak((int)dbid, keyobj));
+    if (valid && merge && server.cluster_enabled) valid = mmClusterOwnsSlot(mvccComposedKeySlot(mvcc_key));
+    if (valid && merge) valid = mvccGetKeyElems((int)dbid, keyobj, 0) == NULL;
+    decrRefCount(keyobj);
+    return valid;
+}
+
+/* Add the valid element entry e of the composed key mvcc_key from an RDB to the node (mvccRdbKeyElemsValid()). The
+ * node owns mvcc_key and e then. An entry without a known TTL gets the TTL of the key (-1 if the key is missing). */
+static void mvccRdbKeyElemsAdd(sds mvcc_key, mvccKeyElems *e, int merge) {
+    uint64_t dbid_be;
+    memcpy(&dbid_be, mvcc_key, sizeof(dbid_be));
+    if (merge) mvccMergeNoteStateChange(mvccGcRemoves(e->key.ts));
+    if (e->expire == MVCC_EXPIRE_UNKNOWN) {
+        uint64_t dbid = ntohu64(dbid_be);
+        robj *keyobj = createStringObject(mvcc_key + sizeof(dbid_be), sdslen(mvcc_key) - sizeof(dbid_be));
+        e->expire = dbFind(createDatabaseIfNeeded(dbid), objectGetVal(keyobj)) ? getExpire(createDatabaseIfNeeded(dbid), keyobj) : -1;
+        decrRefCount(keyobj);
+    }
+    dictEntry *existing = dictFind(mvccKeyElemsTable(), mvcc_key);
+    if (existing) {
+        mvccKeyElemsDestructor(dictGetVal(existing));
+        dictSetVal(server.mvcc_key_elems, existing, e);
+        sdsfree(mvcc_key);
+    } else {
+        mvccKeyElemsAdd(mvcc_key, e);
     }
 }
 
@@ -17447,6 +17466,26 @@ static void mvccBuildPeerKeyElems(const rdbSaveInfo *rsi) {
             mvccKeyElemsDestructor(e);
         }
     }
+}
+
+/* After a merge: the peer element entries that the merge did not take or move (mvcc_peer_elems, decoded one time for
+ * the merge, mvccBuildPeerKeyElems()) go to the node without a copy if they are valid for the node
+ * (mvccRdbKeyElemsValid()). The others stay in the peer entries until mvccFreePeerKeyElems(). The merge does not change
+ * the peer entries, so the result is the same as with a new decode of the mvcc-elems-N AUX values. */
+static void mvccTakePeerKeyElems(const rdbSaveInfo *rsi) {
+    mvccBuildPeerKeyElems(rsi);
+    if (mvcc_peer_elems == NULL) return;
+    dictIterator *di = dictGetSafeIterator(mvcc_peer_elems);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        if (!mvccRdbKeyElemsValid(dictGetKey(de), dictGetVal(de), 1)) continue;
+        dictEntry *taken = dictUnlink(mvcc_peer_elems, dictGetKey(de));
+        sds mvcc_key = dictGetKey(taken);
+        mvccKeyElems *e = dictGetVal(taken);
+        zfree(taken);
+        mvccRdbKeyElemsAdd(mvcc_key, e, 1);
+    }
+    dictReleaseIterator(di);
 }
 
 /* Free a table of the peer RDB of a merge entry by entry. In a merge, events are processed between the entries

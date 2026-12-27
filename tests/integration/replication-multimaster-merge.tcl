@@ -2755,6 +2755,59 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 }
 }
 
+# A merge into a node without data decodes each element entry of the peer RDB one time (mm_merge_elems_decoded): the
+# step after the load takes the peer entries that the load did not move from the entries that the merge decoded, not
+# from a second decode. The keys have element entries of hashes, sets and sorted sets, of hashes with a field TTL
+# write as their last write, of deleted hashes and of strings with a TTL write. The node then has the same number of
+# element entries and the same digest as the peer, and the same key clocks and element entries for the keys other than
+# the strings (ex:): the take of a peer value does not keep the TTL writes before the last TTL write of the key.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 appendonly yes aof-use-rdb-preamble no}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 appendonly yes aof-use-rdb-preamble no}} {
+    set A [srv -1 client]
+    set A_host [srv -1 host]
+    set A_port [srv -1 port]
+    set B [srv 0 client]
+
+    test {MM merge: a merge into a node without data decodes each element entry of the peer one time} {
+        $A eval {
+            for i=1,200 do
+                server.call('hset','ed:h:'..i,'f1','a','f2','b','f3','c')
+                server.call('hdel','ed:h:'..i,'f3')
+                server.call('hset','ed:t:'..i,'f1','a','f2','b')
+                server.call('hpexpire','ed:t:'..i,100000000,'FIELDS',1,'f2')
+                server.call('sadd','ed:s:'..i,'a','b','c')
+                server.call('srem','ed:s:'..i,'b')
+                server.call('zadd','ed:z:'..i,1,'a',2,'b')
+                server.call('zincrby','ed:z:'..i,5,'a')
+                server.call('hset','ed:d:'..i,'f1','a')
+                server.call('hdel','ed:d:'..i,'f1')
+                server.call('set','ex:'..i,i)
+                server.call('pexpire','ex:'..i,100000000)
+            end
+            for i=1,2000 do server.call('set','ed:str:'..i,i) end
+        } 0
+        set entries [status $A mvcc_key_elems_entries]
+        assert_morethan $entries 800
+        $B replicaof add $A_host $A_port
+        mm_bulk_wait_merged $A $B
+        assert_equal 1 [status $B mm_merge_bulk_loads]
+        assert_equal $entries [status $B mm_merge_elems_decoded]
+        wait_for_digest_match [list $A $B]
+        assert_equal OK [$B debug mm-digest-check]
+        assert_equal $entries [status $B mvcc_key_elems_entries]
+        foreach n [list $A $B] {
+            waitForBgrewriteaof $n
+            $n bgrewriteaof
+            waitForBgrewriteaof $n
+        }
+        set as [mm_bulk_aof_keys $A ed:]
+        set bs [mm_bulk_aof_keys $B ed:]
+        assert_equal 3000 [llength $as]
+        assert_equal $as $bs
+    }
+}
+}
+
 # Local keys and client writes during a bulk load (a merge into a node with few local keys that takes the key clocks
 # of the peer as a whole): local keys from before the merge (also keys that the peer has, with older clocks), a write
 # before the first key (the key clocks of the AUX fields load), a write of a key that the load did not add yet, of a
