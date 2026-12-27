@@ -21393,13 +21393,15 @@ static void upstreamRuntimeRelayHoldEnd(valkeyUpstreamRuntime *runtime) {
  * that bring frames to relay (the forward links of the peers to this node and the link of the primary) do not process
  * their input (replicationMMRelayHoldsInput()): the frames wait in the query buffer, and the peers that send them get no
  * ACK, so their own flow control holds their writes. A link that does not drain does not hold: no deadlock in a cycle of
- * relays lasts longer than MM_FLOW_STALL_MS, and then the old limit applies. */
+ * relays lasts longer than MM_FLOW_STALL_MS, and then the old limit applies. Each event loop iteration calls this: the
+ * check of the mesh (mmRelayHoldOn(), three walks of the origins) comes after the cheap checks, as a queue below half of
+ * its limit holds nothing. */
 static void upstreamRuntimeRelayHoldUpdate(valkeyUpstreamRuntime *runtime) {
     long long now = mmFlowNow();
     long long limit = server.rreplay_pending_max_entries;
     size_t len = runtime->replay_pending_frames ? listLength(runtime->replay_pending_frames) : 0;
     int drains = upstreamRuntimeQueueDrains(runtime, now);
-    if (!mmRelayHoldOn() || !drains || (unsigned long long)len < (unsigned long long)(limit / 2)) {
+    if ((unsigned long long)len < (unsigned long long)(limit / 2) || !drains || !mmRelayHoldOn()) {
         if (runtime->relay_hold)
             serverLog(LL_NOTICE, "MM flow control: the queue of upstream %s:%d %s (%zu frames). The links that relay frames go on.",
                       runtime->host ? runtime->host : "?", runtime->port, drains ? "is below half of its limit" : "makes no progress", len);
@@ -25365,13 +25367,14 @@ static void mmPeerClusterRelayHoldEnd(mmPeerCluster *pc) {
  * (upstreamRuntimeRelayHoldUpdate()) for pc->moved. A burst of relayed frames for slots without a known owner (a slot
  * migration or a failover of the peer cluster, a map that is not read yet) passed rreplay-pending-max-entries there: the
  * frames were dropped and each owner of a slot of this node merged from this node (C6). From 3/4 of the limit to half of
- * it, while a map can come soon (mmPeerClusterMovedDrains()), the links that bring frames to relay to pc wait. */
+ * it, while a map can come soon (mmPeerClusterMovedDrains()), the links that bring frames to relay to pc wait. The
+ * check of the mesh (mmRelayHoldOn()) comes after the cheap checks. */
 static void mmPeerClusterRelayHoldUpdate(mmPeerCluster *pc) {
     long long now = mmFlowNow();
     long long limit = server.rreplay_pending_max_entries;
     unsigned long len = listLength(pc->moved);
     int drains = mmPeerClusterMovedDrains(pc, now);
-    if (!mmRelayHoldOn() || !drains || (unsigned long long)len < (unsigned long long)(limit / 2)) {
+    if ((unsigned long long)len < (unsigned long long)(limit / 2) || !drains || !mmRelayHoldOn()) {
         if (pc->relay_hold)
             serverLog(LL_NOTICE, "MM flow control: the frames that wait for a map of peer cluster %s:%d %s (%lu frames). The links that relay frames go on.",
                       pc->seed_host, pc->seed_port, drains ? "are below half of their limit" : "get no owner", len);
