@@ -11121,12 +11121,14 @@ static void mvccGcKeyClockScanRestart(void);
 static dictType mvccNameSetDictType;
 static int mvccMergeLocalKnown(void);
 static void mmMergeNoteTouched(struct serverCommand *cmd, robj **argv, int argc, int dbid);
+static void mmMergeTouchedAdd(sds mk);
 static rdbSaveInfo *mm_merge_done_rsi = NULL;
 static int mm_merge_done_db = -1;
 static sds mm_merge_done_key = NULL;
 static void mvccMergePeerKeyClock(const rdbSaveInfo *rsi, sds mvcc_key, uint64_t *clockp);
 static int mvccMergeLoadedKeyFast(serverDb *db, sds key, robj *val, long long *expire, rdbSaveInfo *rsi);
 static int mm_merge_admit_write = 0;
+static int mm_merge_module_logged = 0;
 static int mm_merge_saved_loading;
 static int mm_merge_saved_merge_loading;
 static int mm_merge_saved_aof_paused;
@@ -11184,6 +11186,7 @@ static void mmMergeServeRelease(void) {
     mm_merge_bulk_candidate = 0;
     mm_merge_bulk = 0;
     mm_merge_keys_count = 0;
+    mm_merge_module_logged = 0;
     if (mm_merge_bulk_keyobj) {
         decrRefCount(mm_merge_bulk_keyobj);
         mm_merge_bulk_keyobj = NULL;
@@ -11243,16 +11246,24 @@ static int mmMergeIsScript(struct serverCommand *cmd) {
 }
 
 /* The admission of one command during a merge (replicationMMMergeAdmit()). A command that can use keys that are not
- * in its arguments (a script, a function, a module command, SORT with BY or GET, MOVE, COPY), and a write without keys
- * (FLUSHALL, FLUSHDB, SWAPDB, FUNCTION LOAD) wait for the end of the merge. Admin commands and the commands that
- * upstream refuses during an async load get LOADING as before. */
+ * in its arguments (a script, a function, SORT with BY or GET, MOVE, COPY), and a write without keys (FLUSHALL,
+ * FLUSHDB, SWAPDB, FUNCTION LOAD) wait for the end of the merge. A module command with complete key specs
+ * (mmOpsModuleSpecsComplete()) is a command with keys, as a native command: the same rule for each of its keys. A module
+ * command with the getkeys-api flag uses the keys of its getkeys callback, and waits if the callback gives no key. A
+ * module command without key specs waits. Admin commands and the commands that upstream refuses during an async load
+ * get LOADING as before. */
 static int mmMergeAdmitCommand(struct serverCommand *cmd, robj **argv, int argc, int dbid) {
     uint64_t flags = cmd->flags;
     if (flags & CMD_LOADING) return MM_MERGE_ADMIT_SERVE;
     if (flags & (CMD_ADMIN | CMD_NO_ASYNC_LOADING)) return MM_MERGE_ADMIT_NONE;
-    if (cmd->module_cmd || mmMergeIsScript(cmd) || cmd->proc == moveCommand || cmd->proc == copyCommand ||
-        cmd->proc == sortCommand || cmd->proc == sortroCommand)
+    if (mmMergeIsScript(cmd) || cmd->proc == moveCommand || cmd->proc == copyCommand || cmd->proc == sortCommand ||
+        cmd->proc == sortroCommand)
         return MM_MERGE_ADMIT_HOLD;
+    int module_getkeys = 0;
+    if (cmd->module_cmd && !mmOpsModuleSpecsComplete(cmd)) {
+        if (!(flags & CMD_MODULE_GETKEYS)) return MM_MERGE_ADMIT_HOLD;
+        module_getkeys = 1;
+    }
     int write = (flags & (CMD_WRITE | CMD_MAY_REPLICATE)) != 0;
     if (write && (mm_merge_phase == MM_MERGE_PHASE_PREP || (mm_merge_phase == MM_MERGE_PHASE_AUX && !mm_merge_aux_ready)))
         return MM_MERGE_ADMIT_HOLD;
@@ -11261,7 +11272,7 @@ static int mmMergeAdmitCommand(struct serverCommand *cmd, robj **argv, int argc,
     int numkeys = getKeysFromCommandWithSpecs(cmd, argv, argc, GET_KEYSPEC_DEFAULT, &result);
     int admit = MM_MERGE_ADMIT_SERVE;
     if (numkeys <= 0) {
-        if (write) admit = MM_MERGE_ADMIT_HOLD;
+        if (write || module_getkeys) admit = MM_MERGE_ADMIT_HOLD;
     } else if (mm_merge_phase == MM_MERGE_PHASE_PREP) {
         admit = MM_MERGE_ADMIT_HOLD;
     } else {
@@ -11320,6 +11331,76 @@ int replicationMMMergeAdmit(client *c, int is_write_command, int is_denyoom_comm
         admit = MM_MERGE_ADMIT_OOM;
     }
     return admit;
+}
+
+/* Return 1 if the composed key mk is not in mm_merge_touched, and add it. */
+static int mmMergeTouchedAddNew(sds mk) {
+    if (mm_merge_touched && dictFind(mm_merge_touched, mk)) return 0;
+    mmMergeTouchedAdd(mk);
+    return 1;
+}
+
+/* A write of a module (ValkeyModule_OpenKey() with the write mode, ValkeyModule_Call() of a write) in a merge with few
+ * local keys: note the key keyobj of the database dbid as touched before the write, as the keys of a served write
+ * (mmMergeNoteTouched()). Only a key that is not noted yet: a key in mm_merge_touched already has its peer key clock
+ * back in the tables of the load (at the note, or at the start of the bulk load, mmMergeBulkStart()), and a second
+ * mmMergeBulkUnadopt() after a write of the key could move the new clock of the write there. */
+static void mmMergeNoteTouchedKey(int dbid, robj *keyobj) {
+    if (!mm_merge_local_known) return;
+    sds mk = mvccComposeKey(dbid, keyobj);
+    if (mmMergeTouchedAddNew(mk) && mm_merge_bulk && mm_merge_phase == MM_MERGE_PHASE_KEYS) {
+        serverDb *db = dbid >= 0 && dbid < server.dbnum ? server.db[dbid] : NULL;
+        mmMergeBulkUnadopt(mk, db != NULL && dbFind(db, objectGetVal(keyobj)) != NULL);
+    }
+    sdsfree(mk);
+}
+
+/* A module uses a key that the merge holds in a command that the merge serves: count it, and log the first one of a
+ * merge (replicationMMMergeModuleKey(), replicationMMMergeModuleCall()). */
+static void mmMergeModuleHeldUse(const char *module, const char *what) {
+    server.mm_merge_module_held_keys++;
+    if (mm_merge_module_logged) return;
+    mm_merge_module_logged = 1;
+    serverLog(LL_WARNING,
+              "Multi-master: module %s uses %s that the full sync with merge holds, in a command that the merge serves: "
+              "it is not in the key specs of the command, so the command did not wait for the merge "
+              "(mm_merge_module_held_keys).",
+              module ? module : "(unknown)", what);
+}
+
+/* A module opens the key keyobj of the database dbid (ValkeyModule_OpenKey(), ValkeyModule_KeyExists(); write 1 for
+ * the write mode) while a merge serves a command (replicationMMMergeServeBegin()): in a module command that the merge
+ * admitted, or in a keyspace notification of a served command. The merge admits a module command by the keys of its
+ * key specs or of its getkeys callback, with the rule of a native command (mmMergeAdmitCommand()), so these keys are
+ * not on hold. A key that is not one of them can be on hold (mmMergeKeyHold()): its value can be the value in the
+ * middle of a merge step, and a write of it can be lost or undone by the merge. The command cannot wait now, so the
+ * use counts in mm_merge_module_held_keys and the first one of a merge is logged: the key specs of a module command
+ * must name each key that it uses, as for ACL and cluster mode. A write of the key in a merge with few local keys notes
+ * the key as touched before the write (mmMergeNoteTouchedKey()). */
+void replicationMMMergeModuleKey(const char *module, int dbid, robj *keyobj, int write) {
+    if (!server.mm_merge_serving || mm_merge_phase == MM_MERGE_PHASE_NONE) return;
+    int hold = mmMergeKeyHold(dbid, keyobj);
+    if (hold == MM_MERGE_HOLD_ALL || (hold && (write || mm_merge_phase == MM_MERGE_PHASE_AFTER)))
+        mmMergeModuleHeldUse(module, "a key");
+    if (write) mmMergeNoteTouchedKey(dbid, keyobj);
+}
+
+/* A module runs the command of the client c with ValkeyModule_Call() while a merge serves a command: the same check
+ * for the command as for a client command (mmMergeAdmitCommand()), and for a write the notes of its keys
+ * (replicationMMMergeModuleKey()). A command that the merge would hold counts in mm_merge_module_held_keys. */
+void replicationMMMergeModuleCall(const char *module, client *c) {
+    if (!server.mm_merge_serving || mm_merge_phase == MM_MERGE_PHASE_NONE || c->cmd == NULL) return;
+    if (mmMergeAdmitCommand(c->cmd, c->argv, c->argc, c->db->id) == MM_MERGE_ADMIT_HOLD)
+        mmMergeModuleHeldUse(module, "a command");
+    if (!(c->cmd->flags & CMD_WRITE) || !mm_merge_local_known) return;
+    getKeysResult result;
+    initGetKeysResult(&result);
+    int numkeys = getKeysFromCommandWithSpecs(c->cmd, c->argv, c->argc, GET_KEYSPEC_DEFAULT, &result);
+    for (int i = 0; i < numkeys; i++) {
+        int pos = result.keys[i].pos;
+        if (pos >= 0 && pos < c->argc) mmMergeNoteTouchedKey(c->db->id, c->argv[pos]);
+    }
+    getKeysFreeResult(&result);
 }
 
 /* A command that replicationMMMergeAdmit() serves runs as out of a load: no LOADING, its writes go to the AOF (also

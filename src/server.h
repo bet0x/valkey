@@ -2874,6 +2874,7 @@ struct valkeyServer {
     unsigned long long mm_merge_replid_changes;                  /* Merges with changes: each one gave this node a new replication ID. */
     unsigned long long mm_merge_served_cmds;                     /* Client commands that ran during a full sync with merge. */
     unsigned long long mm_merge_held_cmds;                       /* Client commands that waited for the end of a merge (a key of the merge, or a command that can use any key). */
+    unsigned long long mm_merge_module_held_keys;                /* Keys and commands on hold of a merge that a module used in a served command, out of its key specs. */
     long long mm_merge_held_max_ms;                              /* The longest wait of a held client command of a merge (ms). */
     unsigned long long mm_merge_fast_keys;                       /* Keys of merges without local state, taken without the compare of the two sides. */
     unsigned long long mm_merge_bulk_loads;                      /* Merges into a node with few keys that took the key clocks of the peer RDB as a whole. */
@@ -4163,6 +4164,8 @@ void replicationMMMergeLoadEnds(int success);
 #define MM_MERGE_ADMIT_OOM 3
 int replicationMMMergeAdmit(client *c, int is_write_command, int is_denyoom_command);
 void replicationMMMergeServeBegin(void);
+void replicationMMMergeModuleKey(const char *module, int dbid, robj *keyobj, int write);
+void replicationMMMergeModuleCall(const char *module, client *c);
 void replicationMMMergeServeEnd(void);
 int replicationMMMergeActive(void);
 int replicationMMMergeLoading(void);

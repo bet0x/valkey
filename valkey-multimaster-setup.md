@@ -25,9 +25,15 @@ Implemented behavior in this branch includes:
    one during the load of the key clocks of the peer, then the keys with a peer clock that waits for the steps after
    the load: element merges, type conflicts and the tombstones of the peer). The load decides each key of the peer
    RDB at once, so the steps after the load only have the peer clocks of keys that the peer RDB has no value of.
-   Commands that can use keys that are not in their arguments (scripts, functions, module commands, `SORT`, `MOVE`,
-   `COPY`) and writes without keys (`FLUSHALL`) also wait, and so do writes before the clock of the peer RDB is
-   known (also with a peer that does not send `mvcc-ops-sent`: then to the first key).
+   Commands that can use keys that are not in their arguments (scripts, functions, module commands without key specs,
+   `SORT`, `MOVE`, `COPY`) and writes without keys (`FLUSHALL`) also wait, and so do writes before the clock of the
+   peer RDB is known (also with a peer that does not send `mvcc-ops-sent`: then to the first key). A module command
+   with complete key specs (no `incomplete` or `variable_flags` key spec; first, last and step keys are complete) is
+   served by its keys as a native command; a module command with the `getkeys-api` flag by the keys of its getkeys
+   callback, and it waits if the callback gives no key. A module that such a command (or a keyspace notification of a
+   served command) lets open a key that is not in the key specs, or call a command, that the merge holds cannot wait in
+   the middle of the command: `mm_merge_module_held_keys` counts it and the log has a warning one time for each merge.
+   The key specs of a module command must name each key that it uses (as for ACL and cluster mode).
    Admin commands and the commands that upstream refuses during a load in the background still get LOADING. A
    write that is served goes to the AOF, the replicas and the peers at once; above `maxmemory` it gets OOM (a merge
    does not evict keys). Clients blocked on a key (`BLPOP`) continue after the merge. `INFO multimaster`:

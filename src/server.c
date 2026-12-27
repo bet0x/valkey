@@ -7255,6 +7255,7 @@ static sds genMultiMasterInfoString(sds info) {
     info = sdscatprintf(info, "mm_merge_filter_gc_holds:%llu\r\n", server.mm_merge_filter_gc_holds);
     info = sdscatprintf(info, "mm_merge_elems_moved:%llu\r\n", server.mm_merge_elems_moved);
     info = sdscatprintf(info, "mm_merge_session_import_rdbs:%llu\r\n", server.mm_merge_session_import_rdbs);
+    info = sdscatprintf(info, "mm_merge_module_held_keys:%llu\r\n", server.mm_merge_module_held_keys);
     info = sdscatprintf(info,
                         "mm_flow_control:%d\r\n"
                         "mm_flow_holding:%d\r\n"

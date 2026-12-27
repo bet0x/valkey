@@ -290,3 +290,125 @@ start_server [list overrides $mm_mod_overrides] {
     }
 }
 }
+
+# A full sync with merge serves a module command with complete key specs (or a getkeys callback that finds keys) by its
+# keys, with the rule of a native command; a module command without key specs waits for the end of the merge. A key
+# that such a command uses out of its key specs and that the merge holds counts in mm_merge_module_held_keys.
+start_server [list tags {"repl modules external:skip"} overrides $mm_mod_overrides] {
+start_server [list overrides $mm_mod_overrides] {
+    set A [srv -1 client]
+    set A_host [srv -1 host]
+    set A_port [srv -1 port]
+    set B [srv 0 client]
+    set B_host [srv 0 host]
+    set B_port [srv 0 port]
+
+    test {MM modules: a full sync with merge serves a module command with complete key specs by its keys, as a native command} {
+        set n 4000
+        set c [valkey_deferring_client]
+        for {set i 0} {$i < $n} {incr i} { $c set mmk:s:$i b }
+        $c hset mmk:h f b
+        for {set i 0} {$i <= $n} {incr i} { $c read }
+        $c close
+        after 5
+        set c [valkey_deferring_client -1]
+        for {set i 0} {$i < $n} {incr i} {
+            $c set mmk:s:$i a
+            $c set mmk:x:$i a
+        }
+        $c hset mmk:h f a
+        for {set i 0} {$i <= 2 * $n} {incr i} { $c read }
+        $c close
+
+        $A replicaof add $B_host $B_port
+        wait_for_condition 100 100 {
+            [status $A master_link_status] eq {up} && [getInfoProperty [$A info multimaster] mm_merge_in_progress] == 0
+        } else {
+            fail "A did not connect to B"
+        }
+        set held [status $B mm_merge_held_commands]
+        set used [status $B mm_merge_module_held_keys]
+        $B config set key-load-delay 300
+        $B config set loading-process-events-interval-bytes 1024
+        $B debug mm-merge-load-delay 1500
+        $B replicaof add $A_host $A_port
+        wait_for_condition 500 10 {
+            [status $B loading] == 1
+        } else {
+            fail "B did not start the load of the merge"
+        }
+
+        # The AUX fields load: a read with complete key specs runs at once and sees the old value. The local hash that
+        # it opens out of its key specs with the write mode is on hold for writes, so it counts.
+        assert_equal b [$B mmmod.keyopenw mmk:s:0 mmk:h]
+        assert_equal 1 [getInfoProperty [$B info multimaster] mm_merge_in_progress]
+        assert_equal [expr {$used + 1}] [status $B mm_merge_module_held_keys]
+
+        # A module command without key specs, and a command of a getkeys callback that finds no key, wait.
+        set g1 [valkey_deferring_client]
+        set g2 [valkey_deferring_client]
+        $g1 mmmod.get
+        $g2 mmmod.getkeysget
+        wait_for_condition 100 10 {
+            [status $B mm_merge_held_commands] >= $held + 2
+        } else {
+            fail "the module commands without keys did not wait for the merge"
+        }
+
+        # The writes wait for the AUX fields, then run between the steps of the merge of the keys. The reads of a key
+        # that the client does not write see the same value as GET: the old or the merged value.
+        set keys {}
+        for {set i 0} {$i < $n} {incr i 100} { lappend keys $i }
+        set w [valkey_deferring_client]
+        foreach k $keys { $w mmmod.keyset mmk:s:$k c$k }
+        set errors {}
+        foreach k $keys {
+            if {[catch {$w read} e]} { lappend errors $e } elseif {$e ne {OK}} { lappend errors $e }
+        }
+        set r [valkey_deferring_client]
+        foreach k $keys {
+            set k1 mmk:s:[expr {$k + 1}]
+            $r mmmod.keyget $k1
+            $r get $k1
+            $r mmmod.getkeysget $k1
+        }
+        set reads {}
+        foreach k $keys {
+            set v [list [$r read] [$r read] [$r read]]
+            if {[lsort -unique $v] ni {a b}} { lappend errors "mmk:s:[expr {$k + 1}] $v" }
+        }
+        set in_merge [getInfoProperty [$B info multimaster] mm_merge_in_progress]
+        $w close
+        $r close
+        assert_equal {} $errors
+        assert_equal 1 $in_merge
+
+        wait_for_condition 600 100 {
+            [status $B master_link_status] eq {up} && [getInfoProperty [$B info multimaster] mm_merge_in_progress] == 0
+        } else {
+            fail "the merge did not end"
+        }
+        assert_equal {} [$g1 read]
+        assert_equal {(nil)} [$g2 read]
+        $g1 close
+        $g2 close
+        $B config set key-load-delay 0
+        $B config set loading-process-events-interval-bytes 2097152
+        $B debug mm-merge-load-delay 0
+        wait_for_condition 100 100 {
+            [$A debug digest] eq [$B debug digest] && [status $A mm_digest] eq [status $B mm_digest]
+        } else {
+            fail "the nodes differ after the merge"
+        }
+        foreach node [list $A $B] {
+            foreach k $keys {
+                assert_equal c$k [$node get mmk:s:$k]
+                assert_equal a [$node get mmk:s:[expr {$k + 1}]]
+                assert_equal a [$node get mmk:x:$k]
+            }
+            assert_equal a [$node hget mmk:h f]
+        }
+        assert_equal [expr {$used + 1}] [status $B mm_merge_module_held_keys]
+    }
+}
+}

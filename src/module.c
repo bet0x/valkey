@@ -4439,9 +4439,12 @@ int VM_SelectDb(ValkeyModuleCtx *ctx, int newid) {
     return (retval == C_OK) ? VALKEYMODULE_OK : VALKEYMODULE_ERR;
 }
 
-/* Multi-master: before a module reads or opens the key keyname, apply the pending late frames of the key
- * (mmOpsFlushPendingKey()), as before a client command with the key. */
-static void moduleMMReadKey(ValkeyModuleCtx *ctx, robj *keyname) {
+/* Multi-master: before a module reads or opens the key keyname (write 1 for the write mode), apply the pending late
+ * frames of the key (mmOpsFlushPendingKey()), as before a client command with the key. In a command that a full sync
+ * with merge serves, check the key against the merge (replicationMMMergeModuleKey()). */
+static void moduleMMUseKey(ValkeyModuleCtx *ctx, robj *keyname, int write) {
+    if (server.mm_merge_serving)
+        replicationMMMergeModuleKey(ctx->module ? ctx->module->name : NULL, ctx->client->db->id, keyname, write);
     if (!server.mm_ops_pending) return;
     mmLatencyRun("mm-pending-module", mmOpsFlushPendingKey(ctx->client->db->id, keyname));
 }
@@ -4469,8 +4472,10 @@ static void moduleMMReadAll(ValkeyModuleCtx *ctx) {
 
 /* Multi-master: before VM_Call() runs the command of the client c of a module. call() applies the pending late frames
  * that the command sees (mmOpsFlushPendingClient()), but not inside a write of a peer (rreplay_exec_depth): a module
- * callback there (a keyspace notification of the write) applies them here, as VM_OpenKey() does. */
+ * callback there (a keyspace notification of the write) applies them here, as VM_OpenKey() does. In a command that a
+ * full sync with merge serves, check the command against the merge (replicationMMMergeModuleCall()). */
 static void moduleMMBeforeCall(ValkeyModuleCtx *ctx, client *c) {
+    if (server.mm_merge_serving) replicationMMMergeModuleCall(ctx->module ? ctx->module->name : NULL, c);
     if (!server.mm_ops_pending) return;
     if (mmOpsCmdUsesAnyKey(c)) moduleMMNoAnyKeyBreach(ctx);
     if (server.rreplay_exec_depth > 0) mmLatencyRun("mm-pending-module", mmOpsFlushPendingClient(c));
@@ -4483,7 +4488,7 @@ static void moduleMMBeforeCall(ValkeyModuleCtx *ctx, client *c) {
  * calling VM_CloseKey on the opened key.
  */
 int VM_KeyExists(ValkeyModuleCtx *ctx, robj *keyname) {
-    moduleMMReadKey(ctx, keyname);
+    moduleMMUseKey(ctx, keyname, 0);
     robj *value = lookupKeyReadWithFlags(ctx->client->db, keyname, LOOKUP_NOTOUCH);
     return (value != NULL);
 }
@@ -4547,7 +4552,7 @@ ValkeyModuleKey *VM_OpenKey(ValkeyModuleCtx *ctx, robj *keyname, int mode) {
     flags |= (mode & VALKEYMODULE_OPEN_KEY_NOEXPIRE ? LOOKUP_NOEXPIRE : 0);
     flags |= (mode & VALKEYMODULE_OPEN_KEY_NOEFFECTS ? LOOKUP_NOEFFECTS : 0);
 
-    moduleMMReadKey(ctx, keyname);
+    moduleMMUseKey(ctx, keyname, (mode & VALKEYMODULE_WRITE) != 0);
     if (mode & VALKEYMODULE_WRITE) {
         value = lookupKeyWriteWithFlags(ctx->client->db, keyname, flags);
         if (value && bgIteration_isEntryInuse(value)) return NULL;

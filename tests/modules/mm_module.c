@@ -28,7 +28,13 @@
  *                     specs (ValkeyModule_SetCommandInfo)
  * mmmod.getkeysget [<key>]
  *                     the same, with the getkeys-api flag and no key specs: the getkeys callback gives <key>, or no
- *                     key without it ("(nil)") */
+ *                     key without it ("(nil)")
+ * mmmod.keyset <key> <value>
+ *                     set the string <key> to <value> with ValkeyModule_OpenKey and replicate the command: a write
+ *                     command with complete key specs
+ * mmmod.keyopenw <key> <other>
+ *                     as mmmod.keyget, and also open <other> with the write mode and close it without a change: a read
+ *                     command whose key specs name only <key> */
 
 #include "valkeymodule.h"
 
@@ -257,18 +263,49 @@ static int MMGetKeysGet_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv,
     return MMKeyGet_Command(ctx, argv, argc);
 }
 
-/* Set complete key specs of mmmod.keyget: one key at index 1, read. */
-static int MMKeyGetInfo(ValkeyModuleCtx *ctx) {
-    ValkeyModuleCommand *cmd = ValkeyModule_GetCommand(ctx, "mmmod.keyget");
+/* mmmod.keyset <key> <value>: set the string key and replicate the command. */
+static int MMKeySet_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    if (argc != 3) return ValkeyModule_WrongArity(ctx);
+    ValkeyModuleKey *key = ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ | VALKEYMODULE_WRITE);
+    if (key == NULL) return ValkeyModule_ReplyWithError(ctx, "ERR the key is locked");
+    int rc = ValkeyModule_StringSet(key, argv[2]);
+    ValkeyModule_CloseKey(key);
+    if (rc != VALKEYMODULE_OK) return ValkeyModule_ReplyWithError(ctx, "WRONGTYPE the key is not a string");
+    ValkeyModule_ReplicateVerbatim(ctx);
+    return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
+}
+
+/* mmmod.keyopenw <key> <other>: open <other> with the write mode without a change, then reply as mmmod.keyget. */
+static int MMKeyOpenW_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    if (argc != 3) return ValkeyModule_WrongArity(ctx);
+    ValkeyModuleKey *other = ValkeyModule_OpenKey(ctx, argv[2], VALKEYMODULE_READ | VALKEYMODULE_WRITE);
+    if (other) ValkeyModule_CloseKey(other);
+    return MMKeyGet_Command(ctx, argv, 2);
+}
+
+/* Set complete key specs of the command name: one key at index 1 with the flags, and the arity. */
+static int MMKeySpecsInfo(ValkeyModuleCtx *ctx, const char *name, uint64_t flags, int arity) {
+    ValkeyModuleCommand *cmd = ValkeyModule_GetCommand(ctx, name);
     if (cmd == NULL) return VALKEYMODULE_ERR;
-    ValkeyModuleCommandKeySpec specs[] = {{.flags = VALKEYMODULE_CMD_KEY_RO | VALKEYMODULE_CMD_KEY_ACCESS,
+    ValkeyModuleCommandKeySpec specs[] = {{.flags = flags,
                                            .begin_search_type = VALKEYMODULE_KSPEC_BS_INDEX,
                                            .bs.index.pos = 1,
                                            .find_keys_type = VALKEYMODULE_KSPEC_FK_RANGE,
                                            .fk.range = {0, 1, 0}},
                                           {0}};
-    ValkeyModuleCommandInfo info = {.version = VALKEYMODULE_COMMAND_INFO_VERSION, .arity = 2, .key_specs = specs};
+    ValkeyModuleCommandInfo info = {.version = VALKEYMODULE_COMMAND_INFO_VERSION, .arity = arity, .key_specs = specs};
     return ValkeyModule_SetCommandInfo(cmd, &info);
+}
+
+/* Set complete key specs of mmmod.keyget and mmmod.keyopenw (read) and mmmod.keyset (write). */
+static int MMKeyGetInfo(ValkeyModuleCtx *ctx) {
+    uint64_t ro = VALKEYMODULE_CMD_KEY_RO | VALKEYMODULE_CMD_KEY_ACCESS;
+    uint64_t rw = VALKEYMODULE_CMD_KEY_RW | VALKEYMODULE_CMD_KEY_UPDATE;
+    if (MMKeySpecsInfo(ctx, "mmmod.keyget", ro, 2) == VALKEYMODULE_ERR ||
+        MMKeySpecsInfo(ctx, "mmmod.keyopenw", ro, 3) == VALKEYMODULE_ERR ||
+        MMKeySpecsInfo(ctx, "mmmod.keyset", rw, 3) == VALKEYMODULE_ERR)
+        return VALKEYMODULE_ERR;
+    return VALKEYMODULE_OK;
 }
 
 /* Keep the value in the module (no key) and replicate the command. */
@@ -464,6 +501,8 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
         ValkeyModule_CreateCommand(ctx, "mmmod.noanykey", MMNoAnyKey_Command, "readonly", 0, 0, 0) == VALKEYMODULE_ERR ||
         ValkeyModule_CreateCommand(ctx, "mmmod.keyget", MMKeyGet_Command, "readonly", 0, 0, 0) == VALKEYMODULE_ERR ||
         ValkeyModule_CreateCommand(ctx, "mmmod.getkeysget", MMGetKeysGet_Command, "readonly getkeys-api", 0, 0, 0) == VALKEYMODULE_ERR ||
+        ValkeyModule_CreateCommand(ctx, "mmmod.keyset", MMKeySet_Command, "write deny-oom", 0, 0, 0) == VALKEYMODULE_ERR ||
+        ValkeyModule_CreateCommand(ctx, "mmmod.keyopenw", MMKeyOpenW_Command, "readonly", 0, 0, 0) == VALKEYMODULE_ERR ||
         MMKeyGetInfo(ctx) == VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;
     if (ValkeyModule_SubscribeToKeyspaceEvents(ctx, VALKEYMODULE_NOTIFY_ALL, MMKeyspace_Notification) != VALKEYMODULE_OK)

@@ -81,6 +81,7 @@ void mmOpsFlushPendingFor(struct serverCommand *cmd, struct serverObject **argv,
 void mmOpsFlushPendingKey(int dbid, struct serverObject *key);
 void mmOpsFlushPendingAll(void);
 int mmOpsCmdUsesAnyKey(struct client *c);
+int mmOpsModuleSpecsComplete(struct serverCommand *cmd);
 void mmOpsModuleCommandsChanged(void);
 unsigned long long mmOpsCommandGen(void);
 int mmOpsNoAnyKeyBreach(void);

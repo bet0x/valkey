@@ -3956,6 +3956,12 @@ static int mmoModuleSpecsComplete(struct serverCommand *cmd) {
     return keys > 0;
 }
 
+/* Return 1 if the key specs of the module command cmd find all its keys in its arguments (mmoModuleSpecsComplete()).
+ * The merge admission (mmMergeAdmitCommand()) then admits it by its keys as a native command. */
+int mmOpsModuleSpecsComplete(struct serverCommand *cmd) {
+    return cmd->module_cmd && mmoModuleSpecsComplete(cmd);
+}
+
 /* Return 1 if the module command cmd gets its keys from the getkeys callback of its module (the getkeys-api flag, and
  * key specs that are not complete, mmoModuleSpecsComplete()). Only its arguments tell if it has keys (mmoNeedsAll()). */
 static int mmoModuleGetKeys(struct serverCommand *cmd) {
