@@ -5717,11 +5717,12 @@ void mmOpsMergeNotePeerKey(int dbid, const char *name, size_t len) {
 
 /* The number of kept entries from e[i] (mmOpsMergeEnd()) that are counter writes of one target and apply as one sum:
  * the target exists with an integer value, no TTL of the key ends before their clocks, no one expired the key in its last
- * run, and no partial sum overflows.
+ * run, no TTL write of the runs s is between them (mmoRun() gives the key its TTL there, mmoSeqCross()), and no partial
+ * sum overflows.
  * Each one then gets the undo record that mmoRun() gives it (an existing value that changed by its delta). Return 0
  * if fewer than two entries qualify: they apply one by one. A run has at most MMO_MERGE_RUN_MAX entries, so the merge
  * processes events between two runs (replicationMMMergeYield()). */
-static size_t mmoMergeCounterRun(mmoKey *k, mmoEntry **e, size_t i, size_t n, uint64_t floor, long long *sum) {
+static size_t mmoMergeCounterRun(mmoKey *k, mmoEntry **e, size_t i, size_t n, uint64_t floor, const mmoSeq *s, long long *sum) {
     mmoEntry *a = e[i];
     if (!a->additive || a->ts < floor) return 0;
     serverDb *db = createDatabaseIfNeeded(k->dbid);
@@ -5746,7 +5747,7 @@ static size_t mmoMergeCounterRun(mmoKey *k, mmoEntry **e, size_t i, size_t n, ui
     while (j < n && j - i < MMO_MERGE_RUN_MAX) {
         mmoEntry *x = e[j];
         long long nv, nacc;
-        if (!x->additive || x->ts < floor || !mmoSameTarget(a, x->kind, x->elem) || !mmoFresh(k, x) ||
+        if (!x->additive || x->ts < floor || !mmoSameTarget(a, x->kind, x->elem) || !mmoFresh(k, x) || mmoSeqAfter(s, x) ||
             (when != -1 && when < (long long)(x->ts / 1000)) || (x->flags & MMO_EXPIRED) || __builtin_add_overflow(v, x->delta, &nv) ||
             __builtin_add_overflow(acc, x->delta, &nacc))
             break;
@@ -5796,7 +5797,7 @@ unsigned long mmOpsMergeEnd(uint64_t floor) {
         for (size_t i = 0; i < mn; i++) {
             mmoEntry *en = me[i];
             long long sum;
-            size_t run = mmoMergeCounterRun(k, me, i, mn, kfloor, &sum);
+            size_t run = mmoMergeCounterRun(k, me, i, mn, kfloor, &seq, &sum);
             if (run) {
                 mmoAddToCounter(k, en, sum, me[i + run - 1]->ts);
                 for (size_t r = i; r < i + run; r++) {
