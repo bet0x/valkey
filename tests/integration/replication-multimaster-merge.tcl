@@ -2555,6 +2555,25 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 }
 }
 
+# Wait until r has no AOF rewrite that runs and no AOF rewrite that is scheduled. A merge with changes schedules a
+# rewrite (aof_rewrite_scheduled) that serverCron() starts later, so a wait for aof_rewrite_in_progress only can end
+# before that rewrite starts.
+proc mm_aof_rewrite_idle {r} {
+    wait_for_condition 600 50 {
+        [status $r aof_rewrite_in_progress] == 0 && [status $r aof_rewrite_scheduled] == 0
+    } else {
+        fail "an AOF rewrite of [$r config get port] runs or is scheduled: [$r info persistence]"
+    }
+}
+
+# BGREWRITEAOF on r after the end of the rewrites that run or are scheduled (else BGREWRITEAOF can get "Background append
+# only file rewriting already in progress"), then wait for the end of the new rewrite.
+proc mm_aof_rewrite {r} {
+    mm_aof_rewrite_idle $r
+    $r bgrewriteaof
+    mm_aof_rewrite_idle $r
+}
+
 # The MVCC state items of the base of the last AOF rewrite of r (aof-use-rdb-preamble no), as a sorted list: the key
 # clocks with their element state (KEY), the list states (LIST) and the logs of partial writes (OPS, OPSPUT, OPSMARK).
 # The GC floors (LISTGC, OPSGC) follow the time of the rewrite and are not in the list. The element state of a key is
@@ -2669,11 +2688,7 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         foreach n [list $B $C] {assert {[status $n mvcc_clock] >= $a_clock}}
         assert_equal OK [$B debug mm-digest-check]
         assert_equal OK [$C debug mm-digest-check]
-        foreach n [list $B $C] {
-            waitForBgrewriteaof $n
-            $n bgrewriteaof
-            waitForBgrewriteaof $n
-        }
+        foreach n [list $B $C] { mm_aof_rewrite $n }
         set bs [mm_bulk_aof_state $B]
         set cs [mm_bulk_aof_state $C]
         assert_morethan [llength $bs] 4000
@@ -2734,11 +2749,7 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         assert_equal 600 [status $B mm_merge_elems_moved]
         wait_for_digest_match [list $A $B]
         assert_equal OK [$B debug mm-digest-check]
-        foreach n [list $A $B] {
-            waitForBgrewriteaof $n
-            $n bgrewriteaof
-            waitForBgrewriteaof $n
-        }
+        foreach n [list $A $B] { mm_aof_rewrite $n }
         set as [mm_bulk_aof_keys $A em:]
         set bs [mm_bulk_aof_keys $B em:]
         assert_equal 2800 [llength $as]
@@ -2793,11 +2804,7 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         }
         assert_equal {-1 4102444800000 4102444800000} [$B hpexpiretime ft:a:7 FIELDS 3 f2 f1 f3]
         assert_equal -1 [$B hpexpiretime ft:p:7 FIELDS 1 f1]
-        foreach n [list $A $B] {
-            waitForBgrewriteaof $n
-            $n bgrewriteaof
-            waitForBgrewriteaof $n
-        }
+        foreach n [list $A $B] { mm_aof_rewrite $n }
         set as [mm_bulk_aof_keys $A ft:]
         set bs [mm_bulk_aof_keys $B ft:]
         assert_equal 2600 [llength $as]
@@ -2851,11 +2858,7 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         wait_for_digest_match [list $A $B]
         assert_equal OK [$B debug mm-digest-check]
         assert_equal $entries [status $B mvcc_key_elems_entries]
-        foreach n [list $A $B] {
-            waitForBgrewriteaof $n
-            $n bgrewriteaof
-            waitForBgrewriteaof $n
-        }
+        foreach n [list $A $B] { mm_aof_rewrite $n }
         set as [mm_bulk_aof_keys $A ed:]
         set bs [mm_bulk_aof_keys $B ed:]
         assert_equal 3200 [llength $as]
@@ -2934,11 +2937,7 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
             assert_equal $want $got
         }
         wait_for_digest_match [list $A $B]
-        foreach n [list $A $B] {
-            waitForBgrewriteaof $n
-            $n bgrewriteaof
-            waitForBgrewriteaof $n
-        }
+        foreach n [list $A $B] { mm_aof_rewrite $n }
         set as [mm_bulk_aof_keys $A th:]
         assert_equal 5 [llength $as]
         assert_equal $as [mm_bulk_aof_keys $B th:]
