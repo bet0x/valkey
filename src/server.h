@@ -1473,7 +1473,7 @@ typedef struct ClientReplicationData {
     int mm_relays;                           /* Peer link in cluster mode: 1 if its last frame went on to a peer cluster (a relayed
                                                 frame or a frame of a writer replica). */
     int replica_version;                     /* Version on the form 0xMMmmpp. */
-    short replica_capa;                      /* Replica capabilities: REPLICA_CAPA_* bitwise OR. */
+    int replica_capa;                        /* Replica capabilities: REPLICA_CAPA_* bitwise OR. */
     _Atomic(int) forkless_pending_close;     /* Main thread asks the forkless save to hand this replica
                                               * back for closing. Atomic (relaxed) since both threads access it without a lock. */
     short replica_req;                       /* Replica requirements: REPLICA_REQ_* */

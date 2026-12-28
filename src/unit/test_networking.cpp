@@ -382,6 +382,38 @@ TEST_F(NetworkingTest, TestReplicaCompressionStateIoGates) {
     zfree(c);
 }
 
+/* Each REPLICA_CAPA_* bit reads back as set from replica_capa, also the highest one, and the AND of the capabilities
+ * of two replicas (mincapa of shouldStartChildReplication()) keeps no bit that one of them does not have. */
+TEST_F(NetworkingTest, TestReplicaCapaKeepsEachBit) {
+    const int capas[] = {REPLICA_CAPA_EOF, REPLICA_CAPA_PSYNC2, REPLICA_CAPA_DUAL_CHANNEL,
+                         REPLICA_CAPA_SKIP_RDB_CHECKSUM, REPLICA_CAPA_LZ4, REPLICA_CAPA_ZSTD,
+                         REPLICA_CAPA_INBAND_REPL, REPLICA_CAPA_RREPLAY_PEER, REPLICA_CAPA_MM_ACK,
+                         REPLICA_CAPA_MM_HOLD_ID, REPLICA_CAPA_MM_HOLD_STALL, REPLICA_CAPA_MM_REF,
+                         REPLICA_CAPA_MM_REF_VIA, REPLICA_CAPA_MM_GETACK, REPLICA_CAPA_MM_RESTART,
+                         REPLICA_CAPA_MM_KC};
+    ClientReplicationData a, b;
+    memset(&a, 0, sizeof(a));
+    memset(&b, 0, sizeof(b));
+    int all = 0;
+    for (size_t i = 0; i < sizeof(capas) / sizeof(capas[0]); i++) {
+        a.replica_capa = REPLICA_CAPA_NONE;
+        a.replica_capa |= capas[i];
+        ASSERT_EQ(a.replica_capa, capas[i]) << "capa " << capas[i];
+        all |= capas[i];
+    }
+    a.replica_capa = all;
+    ASSERT_EQ(a.replica_capa, all);
+    b.replica_capa = REPLICA_CAPA_EOF | REPLICA_CAPA_PSYNC2;
+    int mincapa = a.replica_capa;
+    mincapa &= b.replica_capa;
+    ASSERT_EQ(mincapa, REPLICA_CAPA_EOF | REPLICA_CAPA_PSYNC2);
+    b.replica_capa = REPLICA_CAPA_NONE;
+    b.replica_capa |= REPLICA_CAPA_MM_KC;
+    mincapa = a.replica_capa;
+    mincapa &= b.replica_capa;
+    ASSERT_EQ(mincapa, REPLICA_CAPA_MM_KC);
+}
+
 TEST_F(NetworkingTest, TestBackupAndUpdateClientArgv) {
     client *c = (client *)(zmalloc(sizeof(client)));
     /* Test 1: Initial backup of arguments */
