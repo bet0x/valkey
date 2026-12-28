@@ -2588,6 +2588,7 @@ int replicationMMWallclockOf(valkeyUpstreamRuntime *runtime, long long *offset, 
 
 static void mmDigestUpstreamDiverged(valkeyUpstreamRuntime *runtime);
 static void mmFlowLinkPeer(valkeyUpstreamRuntime *runtime, const char *id);
+static void mmRxUnlinedMove(valkeyUpstreamRuntime *runtime, sds origin);
 static long long replicationMMAckOffset(long long reploff);
 static void mmGetackRequest(valkeyUpstreamRuntime *runtime, const char *buf, size_t len);
 static void mmPrimaryRestartNotice(valkeyUpstreamRuntime *runtime);
@@ -2639,13 +2640,15 @@ static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
                     upstreamRuntimeTrackReplayAck(runtime, (unsigned long long)replay_id);
                 }
             } else if (prefix == '+') {
-                if (line_len == 10 + CONFIG_RUN_ID_SIZE && !strncmp(runtime->replybuf, "+MMORIGIN ", 10)) {
+                if (line_len == 10 + CONFIG_RUN_ID_SIZE && !strncmp(runtime->replybuf, "+MMORIGIN ", 10) &&
+                    server.debug_mm_origin_reply_drop != runtime->port) {
                     sds id = sdsnewlen(runtime->replybuf + 10, CONFIG_RUN_ID_SIZE);
                     int flow_only = runtime->mm_origin_flow_ask;
                     runtime->mm_origin_flow_ask = 0;
                     if (isValidReplicationUUID(id) && flow_only) {
                         mmFlowLinkPeer(runtime, id);
                         runtime->mm_origin_told = 1;
+                        mmRxUnlinedMove(runtime, id);
                         sdsfree(id);
                     } else if (isValidReplicationUUID(id)) {
                         if (runtime->mm_cluster) mmClusterPeerOrigin(runtime, id);
@@ -2653,6 +2656,7 @@ static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
                         runtime->peer_origin_id = id;
                         mmFlowLinkPeer(runtime, id);
                         runtime->mm_origin_told = 1;
+                        mmRxUnlinedMove(runtime, id);
                         mmMeshUpstreamOrigin(runtime);
                     } else {
                         sdsfree(id);
@@ -5235,11 +5239,15 @@ static void mmOriginProgressKeepSeen(sds origin, const mmOriginProgress *p) {
     }
 }
 
+static void mmRxUnlinedDrop(sds origin);
+
 /* Remove the progress of an origin (mmOriginProgressKeepSeen() first), and its progress values of the convergence check
- * (008 C12): the peers remove them when they remove its progress, so a check would wait for them for ever. */
+ * (008 C12): the peers remove them when they remove its progress, so a check would wait for them for ever. The frames of
+ * the origin that no line counted yet go too (mmRxUnlinedDrop()). */
 static void mmOriginProgressRemove(sds origin) {
     mmOriginProgressKeepSeen(origin, mmOriginProgressLookup(origin, 0));
     mmSlotAppliedForget(origin);
+    mmRxUnlinedDrop(origin);
     dictDelete(server.mm_origin_progress, origin);
 }
 
@@ -6069,6 +6077,86 @@ static valkeyUpstreamRuntime *mmUpstreamRuntimeOfOrigin(sds origin) {
     return NULL;
 }
 
+/* The frames of the peer links of a sender that no upstream entry counted yet: no entry had the origin ID of the sender
+ * (mmFrameLinkRuntime()). A new forward link of this node gets the origin ID of its peer one round trip after it is up
+ * (+MMORIGIN), and the peer can send frames on its own forward link to this node before. Key: the origin ID of the
+ * sender (case ignored). The entry that gets that origin ID takes the frames one time (mmRxUnlinedMove()). */
+typedef struct mmRxUnlined {
+    unsigned long long frames;
+    unsigned long long last_id;
+} mmRxUnlined;
+
+static dictType mmRxUnlinedDictType = {
+    .entryGetKey = dictEntryGetKey,
+    .hashFunction = dictSdsCaseHash,
+    .keyCompare = dictSdsKeyCaseCompare,
+    .entryDestructor = dictEntryDestructorSdsKeyHeapValue,
+};
+
+static dict *mm_rx_unlined = NULL;
+
+/* Keep a frame of the peer link c (replay ID replay_id, 0 if none) until an upstream entry gets the origin ID of its
+ * sender. */
+static void mmRxUnlinedNote(client *c, unsigned long long replay_id) {
+    if (!clientIsRReplayPeerLink(c) || c->repl_data->replica_uuid == NULL) return;
+    if (mm_rx_unlined == NULL) mm_rx_unlined = dictCreate(&mmRxUnlinedDictType);
+    dictEntry *de = dictFind(mm_rx_unlined, c->repl_data->replica_uuid);
+    mmRxUnlined *u;
+    if (de) {
+        u = dictGetVal(de);
+    } else {
+        u = zcalloc(sizeof(*u));
+        dictAdd(mm_rx_unlined, sdsdup(c->repl_data->replica_uuid), u);
+    }
+    u->frames++;
+    if (replay_id > u->last_id) u->last_id = replay_id;
+}
+
+/* The upstream entry runtime got the origin ID origin of its peer: add the frames of the peer links of that sender that
+ * no entry counted (mmRxUnlinedNote()) to its replay_rx_frames, one time. */
+static void mmRxUnlinedMove(valkeyUpstreamRuntime *runtime, sds origin) {
+    if (mm_rx_unlined == NULL || origin == NULL) return;
+    dictEntry *de = dictFind(mm_rx_unlined, origin);
+    if (de == NULL) return;
+    mmRxUnlined *u = dictGetVal(de);
+    runtime->replay_rx_frames += u->frames;
+    if (u->last_id > runtime->replay_last_received_id) runtime->replay_last_received_id = u->last_id;
+    dictDelete(mm_rx_unlined, origin);
+}
+
+/* Forget the frames of the sender origin that no entry counted: this node forgot the origin (mmOriginProgressRemove()). */
+static void mmRxUnlinedDrop(sds origin) {
+    if (mm_rx_unlined != NULL) dictDelete(mm_rx_unlined, origin);
+}
+
+/* The peer link c stops. If no other peer link of its sender is connected and each upstream entry has the origin ID of
+ * its peer on its current forward link (none is the sender), no entry can get the origin ID of the sender: forget the
+ * frames of the sender that no entry counted. Else they stay: an entry that waits for the origin ID of its peer can
+ * still get it. */
+static void mmRxUnlinedLinkClosed(client *c) {
+    if (mm_rx_unlined == NULL || dictSize(mm_rx_unlined) == 0 || !clientIsRReplayPeerLink(c) ||
+        c->repl_data->replica_uuid == NULL)
+        return;
+    sds sender = c->repl_data->replica_uuid;
+    if (dictFind(mm_rx_unlined, sender) == NULL) return;
+    listIter li;
+    listNode *ln;
+    listRewind(server.clients, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        client *o = listNodeValue(ln);
+        if (o != c && clientIsRReplayPeerLink(o) && o->repl_data->replica_uuid && !strcasecmp(o->repl_data->replica_uuid, sender))
+            return;
+    }
+    if (server.upstream_runtime) {
+        listRewind(server.upstream_runtime, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            valkeyUpstreamRuntime *rt = listNodeValue(ln);
+            if (rt && rt->host && !rt->mm_origin_told) return;
+        }
+    }
+    dictDelete(mm_rx_unlined, sender);
+}
+
 /* The upstream entry of the link of c: the primary of the stream for the primary link, the upstream with the origin ID
  * of the sender for a peer link. NULL for other clients. The origin ID of an upstream comes from the reply to the first
  * heartbeat of its forward link, up to one second after the link is up. Until then the upstream has the origin ID
@@ -6096,11 +6184,20 @@ static valkeyUpstreamRuntime *mmFrameLinkRuntime(client *c) {
 
 /* Count a frame that the primary link or a peer link sent (RREPLAY with a payload or MMREF, MMOP, LISTOP, MVCCSTATE) in
  * replay_rx_frames of the upstream entry of that link. A command in the payload of an RREPLAY frame is not a frame of
- * its own. replay_id is 0 for a frame without a replay ID. */
+ * its own. replay_id is 0 for a frame without a replay ID. A frame of a peer link whose sender has no entry yet waits
+ * for the entry that gets the origin ID of the sender (mmRxUnlinedNote()); the entry also takes them here if it got the
+ * origin ID in another way. */
 void replicationMMNoteFrameReceived(client *c, unsigned long long replay_id) {
     if (!server.active_replica || !server.multi_master || server.rreplay_exec_depth > 0) return;
     valkeyUpstreamRuntime *runtime = mmFrameLinkRuntime(c);
-    if (runtime == NULL) return;
+    if (runtime == NULL) {
+        mmRxUnlinedNote(c, replay_id);
+        return;
+    }
+    if (mm_rx_unlined && dictSize(mm_rx_unlined) && clientIsRReplayPeerLink(c) && c->repl_data->replica_uuid) {
+        sds peer = upstreamRuntimeFlowPeer(runtime);
+        if (peer && !strcasecmp(peer, c->repl_data->replica_uuid)) mmRxUnlinedMove(runtime, c->repl_data->replica_uuid);
+    }
     runtime->replay_rx_frames++;
     if (replay_id > runtime->replay_last_received_id) runtime->replay_last_received_id = replay_id;
 }
@@ -31648,6 +31745,7 @@ void freeClientReplicationData(client *c) {
     rreplayHeldRepliesFree(c);
     replicationMMSkipFree(c);
     replicationMMPeerLinkClosed(c);
+    mmRxUnlinedLinkClosed(c);
     if (c->repl_data->repl_compression) {
         replicaCompressionState *compression = c->repl_data->repl_compression;
         streamCompressorFree(&compression->compressor);

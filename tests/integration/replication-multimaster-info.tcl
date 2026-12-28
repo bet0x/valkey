@@ -241,3 +241,69 @@ start_server {overrides {save {}}} {
 }
 }
 }
+
+start_server {tags {"repl external:skip"} overrides {save {}}} {
+start_server {overrides {save {}}} {
+start_server {overrides {save {}}} {
+    set nodeA [srv -2 client]
+    set nodeA_host [srv -2 host]
+    set nodeA_port [srv -2 port]
+    set nodeB [srv -1 client]
+    set nodeB_host [srv -1 host]
+    set nodeB_port [srv -1 port]
+    set nodeC [srv 0 client]
+    set nodeC_host [srv 0 host]
+    set nodeC_port [srv 0 port]
+    set nodes [list $nodeA $nodeB $nodeC]
+
+    test {MM INFO: replay_rx_frames counts the frames of a peer link that come before this node knows the origin ID of the peer} {
+        foreach n $nodes {
+            $n config set active-replica yes
+            $n config set multi-master yes
+            $n config set replica-read-only no
+            $n config set repl-diskless-sync-delay 0
+            $n debug mm-heartbeat-off 1
+        }
+        test_defer {foreach n $nodes {$n debug mm-heartbeat-off 0}}
+        # The forward link of A to C does not get the origin ID of C (+MMORIGIN) until the writes of C are on A.
+        $nodeA debug mm-origin-reply-drop $nodeC_port
+        test_defer {$nodeA debug mm-origin-reply-drop 0}
+        $nodeA replicaof add $nodeB_host $nodeB_port
+        $nodeA replicaof add $nodeC_host $nodeC_port
+        $nodeB replicaof add $nodeA_host $nodeA_port
+        $nodeB replicaof add $nodeC_host $nodeC_port
+        $nodeC replicaof add $nodeA_host $nodeA_port
+        $nodeC replicaof add $nodeB_host $nodeB_port
+        wait_for_condition 100 100 {
+            [lsort -unique [lmap n $nodes {status $n master_link_status}]] eq {up} &&
+            [lsort -unique [lmap n $nodes {status $n mm_peers_connected}]] eq {2} &&
+            [mmi_origins_known [list $nodeA $nodeB_port $nodeB $nodeA_port $nodeB $nodeC_port $nodeC $nodeA_port $nodeC $nodeB_port]]
+        } else {
+            fail "the mesh did not connect"
+        }
+        assert_equal - [mmi_link $nodeA $nodeC_port origin]
+        assert_equal $nodeB_port [status $nodeA master_port]
+        for {set i 0} {$i < 100} {incr i} {$nodeC set "early:$i" v}
+        mmi_wait_keys $nodes 100
+        wait_for_condition 50 100 {
+            [set rx_b [mmi_link $nodeA $nodeB_port replay_rx_frames]] == [after 300; mmi_link $nodeA $nodeB_port replay_rx_frames]
+        } else {
+            fail "the frames on the stream link of A do not stop"
+        }
+        assert_equal 0 [mmi_link $nodeA $nodeC_port replay_rx_frames]
+        $nodeA debug mm-origin-reply-drop 0
+        $nodeA debug mm-heartbeat-off 0
+        wait_for_condition 50 100 {
+            [mmi_link $nodeA $nodeC_port origin] ni {- {}}
+        } else {
+            fail "A did not get the origin ID of C"
+        }
+        # Each write of C counts one time, on the line of C only.
+        set rx_c [mmi_link $nodeA $nodeC_port replay_rx_frames]
+        assert_morethan_equal $rx_c 100
+        assert_lessthan $rx_c 200
+        assert_equal $rx_b [mmi_link $nodeA $nodeB_port replay_rx_frames]
+    }
+}
+}
+}

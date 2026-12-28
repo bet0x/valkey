@@ -3141,6 +3141,7 @@ struct valkeyServer {
      * a two-way link, and refuse REPLCONF mm-repair-request as an unknown option. 2: also refuse REPLCONF mm-first-contact. */
     int debug_mm_repair_request_off;
     int debug_mm_heartbeat_off;
+    int debug_mm_origin_reply_drop; /* Multi-master debug config: the forward link to the upstream with this port ignores +MMORIGIN (0: none). */
     int debug_mm_merge_cover_off; /* Multi-master debug config: send no MM-COVER with PSYNC (an RDB with all keys). */
     int debug_mm_merge_per_key;   /* Multi-master debug config: a merge into a node with few keys merges each key (no bulk load). */
     int debug_mm_merge_load_delay; /* Multi-master debug config: ms that the load of a merge waits at its start, with events. */
