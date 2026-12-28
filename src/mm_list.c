@@ -86,6 +86,7 @@ typedef struct mmListState {
     dict *bvals;
     uint64_t dval;
     uint64_t dterm;
+    uint64_t eterm;
     sds mk;
     uint64_t gc_low;
     uint64_t gc_seen;
@@ -500,16 +501,18 @@ static void mmlChunkId(const mmListState *st, const mmlChunk *ch, uint32_t off, 
     }
 }
 
-/* The content digest of a list state: a term of the key in the digest of the node (replicationMMDigestToggle()), so
- * that two nodes that processed the same frames but have other elements in a list see a divergence.
+/* The content digest of a list state: a term of the key in the digest of the node (replicationMMDigestToggle()) and in
+ * the epoch digest (mmEpochToggleComposed()), so that two nodes that processed the same frames but have other elements
+ * in a list see a divergence.
  * - dexp: XOR of mmlExpHash() of each element without a base ID: its ID and the hash of its value (vh).
  * - dbase: XOR of mmlBaseF(i) ^ mmlBaseF(i + 1) of each base ID i in the list. A run of base IDs [a, b) gives
  *   mmlBaseF(a) ^ mmlBaseF(b), so a list with only the base IDs [0, len) gives mmlBaseF(0) ^ mmlBaseF(len) in O(1).
  * - dval: XOR of the entries of bvals: for each base ID i with a value that LSET changed, mmlBaseValF(i, value) ^
  *   mmlBaseValF(i, value of the write of the full key). All nodes with the same base clock have the same base values.
  * A list with only the base IDs [0, len) and the values of the write of the full key has the term 0, as a list without a state (a node makes the state at the first
- * list write, which can be on one node only, for example a write that changed nothing). A key with a TTL has the term 0,
- * as in mm_content.c: each node expires keys at its own time. Else the term is a hash of the key, the length, dbase,
+ * list write, which can be on one node only, for example a write that changed nothing). In the digest of the node a key
+ * with a TTL has the term 0, as in mm_content.c: each node expires keys at its own time. The epoch digest has the term
+ * of a key with a TTL too, up to its expire clock. Else the term is a hash of the key, the length, dbase,
  * dexp and dval. mmlMix() is the finalizer of MurmurHash3. */
 static uint64_t mmlMix(uint64_t x) {
     x ^= x >> 33;
@@ -631,9 +634,9 @@ static int mmlKeyHasExpire(const mmListState *st) {
     return o && objectGetExpire(o) != -1;
 }
 
-static uint64_t mmlDigestTerm(const mmListState *st) {
+/* The content term of st without the TTL rule: the term in the epoch digest. */
+static uint64_t mmlEpochTerm(const mmListState *st) {
     if (st->dexp == 0 && st->dval == 0 && st->dbase == (mmlBaseF(0) ^ mmlBaseF(st->len))) return 0;
-    if (mmlKeyHasExpire(st)) return 0;
     uint64_t parts[5];
     parts[0] = htonu64(siphash((const uint8_t *)st->mk, sdslen(st->mk), mml_digest_seed));
     parts[1] = htonu64((uint64_t)st->len);
@@ -643,37 +646,49 @@ static uint64_t mmlDigestTerm(const mmListState *st) {
     return siphash((const uint8_t *)parts, sizeof(parts), mml_digest_seed);
 }
 
-/* Put the current term of st in the digest of the node, in place of its old term. A state that is not in the table
- * (a peer state of a merge) has no term. */
-static void mmlDigestSync(mmListState *st) {
-    if (st->mk == NULL) return;
-    uint64_t t = mmlDigestTerm(st);
-    if (t == st->dterm) return;
-    replicationMMDigestToggle(st->mk, st->dterm ^ t);
-    st->dterm = t;
+/* The term of st in the digest of the node: its epoch term (e), 0 for a key with a TTL. */
+static uint64_t mmlDigestTerm(const mmListState *st, uint64_t e) {
+    return e && mmlKeyHasExpire(st) ? 0 : e;
 }
 
-/* The list term of the key mk (an sds composed key) in the digest, 0 if it has no list state. */
+/* Put the current terms of st in the digest of the node and in the epoch digest, in place of its old terms. A state
+ * that is not in the table (a peer state of a merge) has no term. */
+static void mmlDigestSync(mmListState *st) {
+    if (st->mk == NULL) return;
+    uint64_t e = mmlEpochTerm(st);
+    uint64_t t = mmlDigestTerm(st, e);
+    if (t != st->dterm) {
+        replicationMMDigestToggle(st->mk, st->dterm ^ t);
+        st->dterm = t;
+    }
+    if (e != st->eterm) {
+        mmEpochToggleComposed(st->mk, sdslen(st->mk), st->eterm ^ e);
+        st->eterm = e;
+    }
+}
+
+/* The list term of the key mk (an sds composed key) in the epoch digest, also with a TTL, 0 if it has no list state. */
 uint64_t mmListKeyTerm(const char *mk) {
     if (mml.states == NULL) return 0;
     dictEntry *de = dictFind(mml.states, mk);
     mmListState *st = de ? dictGetVal(de) : NULL;
-    return st ? st->dterm : 0;
+    return st ? st->eterm : 0;
 }
 
-/* Call fn for the key and the term of each list state with a term in the digest. */
+/* Call fn for the key and the epoch term of each list state with a term in the epoch digest. */
 void mmListForEachTerm(void (*fn)(const char *mk, size_t len, uint64_t term)) {
     if (mml.states == NULL) return;
     dictIterator *di = dictGetIterator(mml.states);
     dictEntry *de;
     while ((de = dictNext(di)) != NULL) {
         mmListState *st = dictGetVal(de);
-        if (st->dterm && st->mk) fn(st->mk, sdslen(st->mk), st->dterm);
+        if (st->eterm && st->mk) fn(st->mk, sdslen(st->mk), st->eterm);
     }
     dictReleaseIterator(di);
 }
 
-/* After the digest of the node was set to 0 (replicationMMDigestToggle() of all keys again): add the term of each list. */
+/* After the digest of the node was set to 0 (replicationMMDigestToggle() of all keys again): add the terms of each list.
+ * The caller stops the changes of the epoch digest (mmEpochPause()): its epoch terms come back with the same values. */
 void mmListDigestRecompute(void) {
     if (mml.states == NULL) return;
     dictIterator *di = dictGetIterator(mml.states);
@@ -681,6 +696,7 @@ void mmListDigestRecompute(void) {
     while ((de = dictNext(di)) != NULL) {
         mmListState *st = dictGetVal(de);
         st->dterm = 0;
+        st->eterm = 0;
         mmlDigestSync(st);
     }
     dictReleaseIterator(di);
@@ -1325,7 +1341,8 @@ void mmListMissingKeyDeleted(serverDb *db, robj *key) {
     sdsfree(mk);
 }
 
-/* The TTL of a key changed: a list with a TTL has the content term 0. */
+/* The TTL of a key changed: a list with a TTL has the content term 0 in the digest of the node. Its term in the epoch
+ * digest does not change. */
 void mmListExpireChanged(serverDb *db, robj *key) {
     mmListState *st = mmlStateGet(db->id, key, 0, NULL);
     if (st) mmlDigestSync(st);
@@ -3134,7 +3151,7 @@ int mmListCheck(char **err) {
             mmlDigestRecalc(st);
             if (st->dbase != dbase || st->dexp != dexp || st->dval != dval)
                 what = "term parts";
-            else if (mmlDigestTerm(st) != st->dterm)
+            else if (mmlEpochTerm(st) != st->eterm || mmlDigestTerm(st, st->eterm) != st->dterm)
                 what = "term";
         }
         st->dbase = dbase;

@@ -10322,10 +10322,10 @@ int replicationMMGcRemoves(uint64_t ts) {
     return mvccGcRemoves(ts);
 }
 
-/* Add or remove (XOR) the hash h of a list content term (mm_list.c) in the digest, as for a key clock entry. */
+/* Add or remove (XOR) the hash h of a list content term (mm_list.c) in the digest of the node, as for a key clock entry.
+ * The list term of the epoch digest goes there apart (mmEpochToggleComposed()): it has the lists with a TTL too. */
 void replicationMMDigestToggle(sds mvcc_key, uint64_t h) {
     mvccDigestToggle(mvcc_key, h);
-    mmEpochToggleComposed(mvcc_key, sdslen(mvcc_key), h);
 }
 
 /* The hash of the key clock entry of the key mk in the digest, 0 if it has none. */

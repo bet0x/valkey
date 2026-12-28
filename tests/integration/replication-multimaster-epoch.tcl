@@ -1035,3 +1035,84 @@ start_server [list overrides $mm_epoch_new] {
     }
 }
 }
+
+# A list with a TTL is in the epoch digest with its elements, as other keys with a TTL (the MM digest leaves out the
+# content of a key with a TTL). An LSET keeps the key clock of the list, so the elements are the only difference when
+# an LSET is lost on one node.
+start_server [list tags {"repl external:skip"} overrides [concat $mm_epoch_new {mm-divergence-confirm-time 2}]] {
+start_server [list overrides [concat $mm_epoch_new {mm-divergence-confirm-time 2}]] {
+    set nodeA [srv -1 client]
+    set nodeB [srv 0 client]
+    set nodes [list $nodeA $nodeB]
+
+    test {MM epoch: lists with a TTL are in the epoch digest: equal lists match, a lost LSET on one node is confirmed and repaired} {
+        $nodeA replicaof add [srv 0 host] [srv 0 port]
+        $nodeB replicaof add [srv -1 host] [srv -1 port]
+        wait_for_condition 100 100 {
+            [status $nodeA mm_epoch_compared] > 2 && [status $nodeB mm_epoch_compared] > 2
+        } else {
+            fail "the nodes do not compare epochs"
+        }
+        set mismatches {}
+        set compared {}
+        foreach r $nodes {
+            lappend mismatches [status $r mm_epoch_mismatches]
+            lappend compared [status $r mm_epoch_compared]
+        }
+        # Equal lists with a TTL under list writes, TTL changes and expires on both nodes give no mismatch.
+        set at [expr {[clock milliseconds] + 3600000}]
+        $nodeA rpush ep:ttll a b c d e
+        $nodeA pexpireat ep:ttll $at
+        set end [expr {[clock milliseconds] + 5000}]
+        set i 0
+        while {[clock milliseconds] < $end} {
+            set r [lindex $nodes [expr {$i % 2}]]
+            set k [expr {$i % 10}]
+            $r rpush ep:ttll:$k $i
+            if {$i % 3 == 0} { $r lset ep:ttll:$k 0 s$i }
+            if {$i % 4 == 0} { $r pexpireat ep:ttll:$k $at }
+            if {$i % 7 == 0} { $r persist ep:ttll:$k }
+            if {$i % 9 == 0} { $r lpop ep:ttll:$k }
+            if {$i % 11 == 0} { $r rpush ep:ttll:x:$i a b; $r pexpire ep:ttll:x:$i 300 }
+            incr i
+            after 10
+        }
+        after 2000
+        foreach r $nodes m $mismatches c $compared {
+            assert_equal $m [status $r mm_epoch_mismatches]
+            assert_morethan [status $r mm_epoch_compared] [expr {$c + 4}]
+            assert_equal ok [status $r mm_status]
+            assert_equal OK [$r debug mm-digest-check]
+        }
+        assert_equal {a b c d e} [$nodeB lrange ep:ttll 0 -1]
+        assert_equal $at [$nodeB pexpiretime ep:ttll]
+        # An LSET on B that goes to no peer (a script with REPL_NONE): the key clocks and the TTLs stay equal, only the
+        # elements differ. The epoch check confirms the difference on both nodes.
+        $nodeB eval {server.set_repl(server.REPL_NONE) return server.call('lset', KEYS[1], 2, 'X')} 1 ep:ttll
+        assert_equal {a b c d e} [$nodeA lrange ep:ttll 0 -1]
+        assert_equal {a b X d e} [$nodeB lrange ep:ttll 0 -1]
+        set start [clock milliseconds]
+        wait_for_condition 200 100 {
+            [llength [mm_epoch_diverged_origins $nodeA]] == 1 && [llength [mm_epoch_diverged_origins $nodeB]] == 1
+        } else {
+            fail "the epoch check did not confirm the difference of the list with a TTL: [mm_epoch_counters $nodes]"
+        }
+        assert_lessthan [expr {[clock milliseconds] - $start}] 12000
+        foreach r $nodes m $mismatches {
+            assert_morethan [status $r mm_epoch_mismatches] $m
+            assert_equal OK [$r debug mm-digest-check]
+        }
+        # The repair makes the lists equal again.
+        foreach r $nodes { test_config_set $r mm-divergence-repair yes }
+        wait_for_condition 200 100 {
+            [$nodeA lrange ep:ttll 0 -1] eq [$nodeB lrange ep:ttll 0 -1] && [mm_epoch_all_status $nodes ok] &&
+            [status $nodeA mm_merge_in_progress] == 0 && [status $nodeB mm_merge_in_progress] == 0
+        } else {
+            fail "the repair did not make the lists equal: A=[$nodeA lrange ep:ttll 0 -1] B=[$nodeB lrange ep:ttll 0 -1]; [mm_epoch_counters $nodes]"
+        }
+        assert_morethan [expr {[status $nodeA mm_divergence_repairs] + [status $nodeB mm_divergence_repairs]}] 0
+        assert_equal $at [$nodeA pexpiretime ep:ttll]
+        assert_equal $at [$nodeB pexpiretime ep:ttll]
+    }
+}
+}
