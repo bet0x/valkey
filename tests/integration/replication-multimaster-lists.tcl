@@ -1617,3 +1617,60 @@ start_server {overrides {save {} hz 100}} {
     }
 }
 }
+
+start_server {tags {"repl external:skip"} overrides {save {} appendonly yes appendfsync always active-replica yes multi-master yes replica-read-only no}} {
+    set A [srv 0 client]
+    set addrA [list [srv 0 host] [srv 0 port]]
+    set ::mml_rid 0
+    $A select 9
+
+    proc mml_aof_same {r digest} {
+        assert_equal OK [$r debug mm-digest-check]
+        assert_equal $digest [status $r mm_digest]
+        assert_equal 0 [status $r mm_list_resyncs]
+    }
+
+    test {MM lists: a list changed by a node without list IDs has the same list IDs and state after an AOF load, a restart and an AOF rewrite} {
+        set t [expr {[clock microseconds] + 5000000}]
+        set o0 5555555555555555555555555555555555555555
+        set o1 6666666666666666666666666666666666666666
+        $A rpush mml:aofnat2 a b
+        $A rpush mml:aofnat3 a
+        mml_feed $addrA [list [list rreplay $o0 9 0 [expr {$t + 100}] rpush mml:aofnat base] [list rreplay $o0 9 0 [expr {$t + 300}] lpush mml:aofnat x] \
+            [list rreplay $o0 9 0 [expr {$t + 310}] rpush mml:aofnat2 c] [list rreplay $o0 9 0 [expr {$t + 320}] lpop mml:aofnat3]] {}
+        assert_equal {x base} [$A lrange mml:aofnat 0 -1]
+        assert_equal {a b c} [$A lrange mml:aofnat2 0 -1]
+        assert_equal 0 [$A exists mml:aofnat3]
+        set digest [status $A mm_digest]
+        mml_aof_same $A $digest
+
+        $A debug loadaof
+        mml_aof_same $A $digest
+
+        $A config rewrite
+        restart_server 0 true false
+        set A [srv 0 client]
+        $A select 9
+        mml_aof_same $A $digest
+
+        $A bgrewriteaof
+        waitForBgrewriteaof $A
+        mml_feed $addrA [list [list rreplay $o0 9 0 [expr {$t + 400}] lpush mml:aofnat y] [list rreplay $o0 9 0 [expr {$t + 410}] rpush mml:aofnat2 d]] {}
+        set digest [status $A mm_digest]
+        mml_aof_same $A $digest
+        $A debug loadaof
+        mml_aof_same $A $digest
+        restart_server 0 true false
+        set A [srv 0 client]
+        $A select 9
+        mml_aof_same $A $digest
+
+        set repairs [status $A mvcc_sequence_repairs]
+        mml_feed $addrA [list [list rreplay $o1 9 0 [expr {$t + 200}] del mml:aofnat]] {}
+        assert_equal [expr {$repairs + 1}] [status $A mvcc_sequence_repairs]
+        assert_equal {y x base} [$A lrange mml:aofnat 0 -1]
+        assert_equal {a b c d} [$A lrange mml:aofnat2 0 -1]
+        assert_equal OK [$A debug mm-digest-check]
+        assert_equal 0 [status $A mm_list_resyncs]
+    }
+}

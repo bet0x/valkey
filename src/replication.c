@@ -19591,9 +19591,11 @@ static void mvccOldWriteRestore(list *saved, int dbid, uint64_t ts, const char *
     mvccOldWriteFree(saved);
 }
 
-/* A list write that is not LISTOP in a frame (from a node without list IDs): the written list keys get base IDs, with the
- * clock of the frame as base clock (mmListResolvePending()). */
-static void mvccListNativeWrites(struct serverCommand *cmd, robj **argv, int argc, int dbid) {
+/* A list write that is not LISTOP in a frame (from a node without list IDs) changes the list in place.
+ * record 0: the written list keys get base IDs, with the clock of the frame as base clock (mmListResolvePending()).
+ * record 1: the full list state of these keys goes to the AOF after the command: an AOF load of the command cannot make
+ * the base IDs of the new length, the base clock or the native mark again. */
+static void mvccListNativeWrites(struct serverCommand *cmd, robj **argv, int argc, int dbid, int record) {
     if (cmd == NULL || !mvccIsSequenceWrite(cmd) || !(cmd->acl_categories & ACL_CATEGORY_LIST) || dbid < 0) return;
     getKeysResult result;
     initGetKeysResult(&result);
@@ -19603,7 +19605,12 @@ static void mvccListNativeWrites(struct serverCommand *cmd, robj **argv, int arg
         int pos = result.keys[i].pos;
         if (pos < 0 || pos >= argc || (result.keys[i].flags & CMD_KEY_RO)) continue;
         robj *o = dbFind(db, objectGetVal(argv[pos]));
-        if (o == NULL || o->type == OBJ_LIST) mmListNativeWrite(dbid, argv[pos], 1);
+        if (record && mmListIsNative(dbid, argv[pos])) {
+            sds mk = mvccLookupKey(dbid, argv[pos]);
+            replicationMMAofListState(mk, sdslen(mk));
+        } else if (!record && (o == NULL || o->type == OBJ_LIST)) {
+            mmListNativeWrite(dbid, argv[pos], 1);
+        }
     }
     getKeysFreeResult(&result);
 }
@@ -33044,9 +33051,10 @@ static int rreplayApplyPayloadLWW(client *c, struct serverCommand *payload_cmd, 
     server.rreplay_exec_depth--;
     mvccExpireHoldEnd(&hold);
     server.cmd_time_snapshot = time_snapshot;
-    if (!mmListIsOp(payload_cmd)) mvccListNativeWrites(payload_cmd, exec_payload_argv, exec_payload_argc, (int)dbid);
+    if (!list_op) mvccListNativeWrites(payload_cmd, exec_payload_argv, exec_payload_argc, (int)dbid, 0);
     mvccStampCommandKeys(payload_cmd, exec_payload_argv, exec_payload_argc, dbid, mvcc_ts, replay_tie_break, NULL);
     mmListResolvePending(mvcc_ts, replay_tie_break);
+    if (!list_op) mvccListNativeWrites(payload_cmd, exec_payload_argv, exec_payload_argc, (int)dbid, 1);
     mvccApplyKeyTTLRegister(payload_cmd, exec_payload_argv, exec_payload_argc, (int)dbid, mvcc_ts, replay_tie_break);
     mvccOldWriteRestore(list_saved, (int)dbid, mvcc_ts, replay_tie_break);
     mvccExpireBeforeNewerWrites(payload_cmd, exec_payload_argv, exec_payload_argc, (int)dbid);
