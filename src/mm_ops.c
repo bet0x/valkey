@@ -74,6 +74,7 @@ int replicationMMFieldTtlRegs(int dbid, robj *key, uint64_t ts, const char *tie_
 void replicationMMFieldTtlCross(int dbid, robj *key, sds name);
 robj **replicationMMFullKeyArgv(int dbid, robj *key, int *argcp);
 void replicationMMFold(int dbid, robj *key, uint64_t ts);
+robj *replicationMMLookupReplayKey(int dbid, robj *key);
 void replicationMMFoldValue(int dbid, robj *key, uint64_t ts, robj *o, long long expire);
 int replicationMMApplyPendingWrite(robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break);
 void replicationMMOpsMakesKey(int dbid, robj *key, uint64_t ts, const char *tie_break);
@@ -194,8 +195,18 @@ typedef struct mmoSaved {
     mmoSavedKey *keys;
     int nkeys;
     int all_db;
+    int held;
     struct mmoSaved *prev;
 } mmoSaved;
+
+typedef struct mmoUndone {
+    sds mk;
+    uint64_t ts;
+    struct mmoUndone *prev;
+} mmoUndone;
+
+static void mmoUndoHoldBegin(mmoUndone *u, int dbid, robj *key, uint64_t ts);
+static void mmoUndoHoldEnd(mmoUndone *u);
 
 static struct {
     dict *keys;
@@ -203,6 +214,7 @@ static struct {
     dict *tbs;
     int applying;
     mmoSaved *wrap;
+    mmoUndone *undo_held;
     unsigned long long entries;
     unsigned long long rewinds;
     unsigned long long key_rewinds;
@@ -3672,11 +3684,13 @@ int mmOpsAckReady(unsigned long long need) {
  * change once (mmoEmitChange()). So the cost of a batch is at most about two rewinds. A pending full write
  * (mmOpsQueueWrite()) applies at its clock in this rewind (mmoApplyFullWrite()): the runs before it end their TTL
  * sequence, and the runs after it start a new one from the clock of the write, as after mmOpsRestoreNewer(); the
- * change is then the full key and the full log. When the rest of the pending entries and the entries of the log after
- * the oldest of them are plain string writes of a string without a TTL (mmoRewindDirectOps()), the rewind runs on the
- * bytes of the value (mmoRewindDirect(): one undo of the log, then all writes in clock order) with one OPSREWIND record
- * of the late entries; before, each entry ran again with call() and an OPSPUT record had all newer entries. The epoch
- * digest gets the highest clock of the pending entries as the cause of the change (mmEpochWriteApplied()). */
+ * change is then the full key and the full log. As in mmOpsSaveNewer(), the key expires before the undo if its TTL
+ * ended, and the lazy expire of the value at the clock of the full write waits while newer entries are still to run
+ * (mmOpsExpireHeld()). When the rest of the pending entries and the entries of the log after the oldest of them are
+ * plain string writes of a string without a TTL (mmoRewindDirectOps()), the rewind runs on the bytes of the value
+ * (mmoRewindDirect(): one undo of the log, then all writes in clock order) with one OPSREWIND record of the late
+ * entries; before, each entry ran again with call() and an OPSPUT record had all newer entries. The epoch digest gets
+ * the highest clock of the pending entries as the cause of the change (mmEpochWriteApplied()). */
 static void mmoKeyFlush(mmoKey *k) {
     mmoEntry **all = k->pend, **p = k->pend;
     size_t n = k->npend;
@@ -3685,6 +3699,11 @@ static void mmoKeyFlush(mmoKey *k) {
     for (size_t i = 0; i < n; i++) {
         if (all[i]->ts > pend_ts) pend_ts = all[i]->ts;
         full |= mmoIsFullWrite(all[i]);
+    }
+    if (full) {
+        k->busy++;
+        replicationMMLookupReplayKey(k->dbid, k->key);
+        k->busy--;
     }
     mmoPendUnlink(k);
     k->pend = NULL;
@@ -3727,7 +3746,11 @@ static void mmoKeyFlush(mmoKey *k) {
                 open = 0;
                 em.nputs = 0;
                 em.any_full = 0;
+                mmoUndone u;
+                int held = i < nt || j < n;
+                if (held) mmoUndoHoldBegin(&u, k->dbid, k->key, en->ts);
                 mmoApplyFullWrite(k, en);
+                if (held) mmoUndoHoldEnd(&u);
                 mmoEntryFree(last_full);
                 last_full = en;
                 continue;
@@ -4859,12 +4882,17 @@ static mmoSaved *mmoSavedStart(mmoSaved *s) {
     }
     s->prev = mmo.wrap;
     mmo.wrap = s;
+    for (int i = 0; i < s->nkeys && !s->held; i++) s->held = s->keys[i].n && s->keys[i].now == NULL;
+    server.mm_expire_hold += s->held;
     return s;
 }
 
 /* Before a replayed write of the full key (clock ts) of keys that have a log: undo the entries that are newer than
  * the write, from the end of the log. mmOpsRestoreNewer() applies them again after the write. HSET, HSETNX and ZADD
  * undo only the entries of their elements when the other entries do not depend on them (mmoTailIsLocal()).
+ * A key whose TTL ended expires before the undo, as for each lookup of the replay path: the expire applies to the
+ * current value. The undone value is the value at the clock of the write, and its TTL can be one that a newer entry
+ * removed or changed: its lazy expire waits until mmOpsRestoreNewer() (mmOpsExpireHeld()).
  * Return NULL if no written key has a log. */
 void *mmOpsSaveNewer(struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break) {
     if (mmo.keys == NULL || dictSize(mmo.keys) == 0 || cmd == NULL || dbid < 0 || ts == 0 || mmOpsIsOp(cmd)) return NULL;
@@ -4877,6 +4905,8 @@ void *mmOpsSaveNewer(struct serverCommand *cmd, robj **argv, int argc, int dbid,
         if (pos < 0 || pos >= argc || (result.keys[i].flags & CMD_KEY_RO)) continue;
         mmoKey *k = mmoKeyGet(dbid, argv[pos], 0);
         if (k == NULL) continue;
+        replicationMMLookupReplayKey(dbid, argv[pos]);
+        if ((k = mmoKeyGet(dbid, argv[pos], 0)) == NULL) continue;
         int dup = 0;
         for (int j = 0; j < s->nkeys && !dup; j++) dup = s->keys[j].k == k;
         if (dup) continue;
@@ -4943,6 +4973,49 @@ static void mmoRetypeTake(mmoKey *k, mmoSavedKey *sk) {
     qsort(all, sk->n, sizeof(*all), mmoEntryPtrCmp);
 }
 
+/* Return 1 if the lazy expire of a key waits: the key has the undone value of a replayed write (mmOpsSaveNewer(), a
+ * pending full write in a rewind: mmoKeyFlush()) or of the fold of a long log (mmoFoldOlder()), and its TTL is after
+ * the clock of that write. The TTL of an undone value is not the TTL of the key: a newer entry can remove it
+ * (INCREX ... PERSIST) before it ends. At the clock of the write the key is not expired, and the runs of the newer
+ * entries expire it at the clock of an entry after the TTL (mmoRun()). An expire at the time now gave a delete at the
+ * clock of the TTL, and the write and the newer entries before it were lost on all nodes. A TTL that ended in the
+ * current value expired before the undo, so a TTL that ended here is one of the undone value. */
+int mmOpsExpireHeld(serverDb *db, robj *key) {
+    if (mmo.wrap == NULL && mmo.undo_held == NULL) return 0;
+    sds mk = mmoComposeKeyObj(db->id, key);
+    uint64_t ts = 0;
+    int found = 0;
+    for (mmoSaved *s = mmo.wrap; s && !found; s = s->prev) {
+        for (int i = 0; i < s->nkeys && !found; i++) {
+            mmoSavedKey *sk = &s->keys[i];
+            found = sk->n && sk->now == NULL && sdscmp(sk->mk, mk) == 0;
+        }
+        if (found) ts = s->ts;
+    }
+    for (mmoUndone *u = mmo.undo_held; u && !found; u = u->prev) {
+        found = sdscmp(u->mk, mk) == 0;
+        if (found) ts = u->ts;
+    }
+    sdsfree(mk);
+    return found && getExpire(db, key) > (long long)(ts / 1000);
+}
+
+/* Hold the lazy expire of the undone value of a key for a write with clock ts (mmOpsExpireHeld()), until
+ * mmoUndoHoldEnd(). */
+static void mmoUndoHoldBegin(mmoUndone *u, int dbid, robj *key, uint64_t ts) {
+    u->mk = mmoComposeKeyObj(dbid, key);
+    u->ts = ts;
+    u->prev = mmo.undo_held;
+    mmo.undo_held = u;
+    server.mm_expire_hold++;
+}
+
+static void mmoUndoHoldEnd(mmoUndone *u) {
+    mmo.undo_held = u->prev;
+    server.mm_expire_hold--;
+    sdsfree(u->mk);
+}
+
 /* After the write: remove the entries that the write made old (mmoDropOldPrefix(), mmoDropOldElem()), apply the undone
  * entries again (after a type conflict that the write won, all entries of the log: mmOpsTypeReplaced()), and send the
  * result to the AOF and the import stream of a slot migration. */
@@ -4950,6 +5023,7 @@ void mmOpsRestoreNewer(void *saved) {
     mmoSaved *s = saved;
     if (s == NULL) return;
     if (mmo.wrap == s) mmo.wrap = s->prev;
+    server.mm_expire_hold -= s->held;
     server.rreplay_exec_depth++;
     for (int i = 0; i < s->nkeys; i++) {
         mmoSavedKey *sk = &s->keys[i];
@@ -6253,43 +6327,51 @@ void mmOpsFoldPayload(robj *payload) {
  * the AOF and the replicas (the fold goes there as a write of the full key). The newer entries of a plain string stay
  * without a rewind (mmoFoldDirect()). A partial write that is not newer than the fold and comes later is lost on all
  * nodes. The changes of the fold are one execution unit, as in mmoFoldDirect(): each entry runs at its own clock
- * (mmoBegin()), and the digests see only the change of the clocks of the key. */
-static void mmoFoldOlder(mmoKey *k, size_t pos) {
+ * (mmoBegin()), and the digests see only the change of the clocks of the key. As in mmOpsSaveNewer(), a key whose TTL
+ * ended expires before the undo, and the lazy expire of the undone value waits until the newer entries run again
+ * (mmOpsExpireHeld()). Return 0 if the key expired and has no log to fold. */
+static int mmoFoldOlder(mmoKey *k, size_t pos) {
     uint64_t ts = mmoAt(k, pos - 1)->ts;
-    pos = mmoFirstNotOlder(k, ts + 1);
-    if (mmoFoldDirectOk(k, pos)) {
-        mmoFoldDirect(k, pos, ts);
-        return;
-    }
-    int unit = server.execution_nesting == 0;
-    if (unit) enterExecutionUnit(1, 0);
     int dbid = k->dbid;
     robj *key = k->key;
     incrRefCount(key);
-    size_t n = 0;
-    mmoEntry **e = pos < k->n ? mmoUndoTail(k, pos, 1, 0, NULL, 0, &n) : NULL;
-    replicationMMFold(dbid, key, ts);
-    if (n) {
-        server.rreplay_exec_depth++;
-        mmoKey *nk = mmoKeyGet(dbid, key, 1);
-        mmoEmit em = {0};
-        em.key_level = 1;
-        mmoSeq seq;
-        mmoSeqBegin(nk, &seq, e[0]);
-        mmoRedo(nk, e, n, &em, &seq);
-        mmoSeqEnd(nk, &seq, &em, NULL);
-        mmoEmitChange(nk, &em);
-        zfree(em.puts);
-        mmoKeyDropIfEmpty(nk);
-        server.rreplay_exec_depth--;
-    } else {
-        zfree(e);
+    int unit = server.execution_nesting == 0;
+    if (unit) enterExecutionUnit(1, 0);
+    replicationMMLookupReplayKey(dbid, key);
+    k = mmoKeyGet(dbid, key, 0);
+    if (k) pos = mmoFirstNotOlder(k, ts + 1);
+    if (k && mmoFoldDirectOk(k, pos)) {
+        mmoFoldDirect(k, pos, ts);
+    } else if (k) {
+        size_t n = 0;
+        mmoEntry **e = pos < k->n ? mmoUndoTail(k, pos, 1, 0, NULL, 0, &n) : NULL;
+        mmoUndone u;
+        if (n) mmoUndoHoldBegin(&u, dbid, key, ts);
+        replicationMMFold(dbid, key, ts);
+        if (n) {
+            mmoUndoHoldEnd(&u);
+            server.rreplay_exec_depth++;
+            mmoKey *nk = mmoKeyGet(dbid, key, 1);
+            mmoEmit em = {0};
+            em.key_level = 1;
+            mmoSeq seq;
+            mmoSeqBegin(nk, &seq, e[0]);
+            mmoRedo(nk, e, n, &em, &seq);
+            mmoSeqEnd(nk, &seq, &em, NULL);
+            mmoEmitChange(nk, &em);
+            zfree(em.puts);
+            mmoKeyDropIfEmpty(nk);
+            server.rreplay_exec_depth--;
+        } else {
+            zfree(e);
+        }
     }
     decrRefCount(key);
     if (unit) {
         exitExecutionUnit();
         postExecutionUnitOperations();
     }
+    return k != NULL;
 }
 
 /* The logs of string keys above multi-master-ops-key-max-entries: fold the older entries of each, so it keeps half of the
@@ -6306,8 +6388,7 @@ static void mmoFoldLongLogs(long long deadline) {
         k->long_log = 0;
         if (max <= 0 || k->n <= (size_t)max) continue;
         unsigned long long before = mmo.entries;
-        mmoFoldOlder(k, k->n - (size_t)max / 2);
-        mmo.key_folds++;
+        if (mmoFoldOlder(k, k->n - (size_t)max / 2)) mmo.key_folds++;
         mmo.folded += before > mmo.entries ? before - mmo.entries : 0;
         postExecutionUnitOperations();
         if (ustime() >= deadline) break;

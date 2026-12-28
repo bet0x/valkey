@@ -13214,16 +13214,22 @@ static robj **mvccBuildFreshElementPayload(struct serverCommand **cmdp, robj **a
 
 /* Look up a key as a local command of the replay path does (mvccExecLocal()): if the TTL of the key ended, the key expires now,
  * with the expire hooks (a delete at the clock of the expire, MMEXPIRED), unless a replayed write holds the expire
- * (mvccExpireHoldBegin()). This is the one view of a key for all lookups of the replay path. It does not depend on the
- * link of the frame: a lookup with LOOKUP_NOEFFECTS sees a key whose TTL ended on a primary link (it is there) in
- * another way than on a test peer link (it is missing). The expire is a write with its own clock, and the active expire
- * can apply it at each time, so a decision of the replay path must see the key after it.
+ * (mvccExpireHoldBegin()) or the key has the undone value of a replayed write or a fold (mmOpsExpireHeld()). This is
+ * the one view of a key for all lookups of the replay path. It does not depend on the link of the frame: a lookup with
+ * LOOKUP_NOEFFECTS sees a key whose TTL ended on a primary link (it is there) in another way than on a test peer link
+ * (it is missing). The expire is a write with its own clock, and the active expire can apply it at each time, so a
+ * decision of the replay path must see the key after it.
  * Get the element entry of a key after this lookup: the expire removes the entry (replicationMVCCKeyExpireDeleted()). */
 static robj *mvccLookupReplayKey(serverDb *db, robj *keyobj) {
     server.rreplay_exec_depth++;
     robj *o = lookupKeyReadWithFlags(db, keyobj, LOOKUP_NONOTIFY | LOOKUP_NOSTATS | LOOKUP_NOTOUCH | LOOKUP_NOHOTKEYS);
     server.rreplay_exec_depth--;
     return o;
+}
+
+/* mvccLookupReplayKey() for mm_ops.c: before the undo of the newer entries of a key, the key expires if its TTL ended. */
+robj *replicationMMLookupReplayKey(int dbid, robj *key) {
+    return mvccLookupReplayKey(createDatabaseIfNeeded(dbid), key);
 }
 
 /* Run a command on behalf of the replay path. argv is owned by the call. AOF gets the command, the replicas do not.
@@ -32052,7 +32058,8 @@ static void mvccFieldTtlCrossAfter(struct serverCommand *cmd, robj **argv, int a
     getKeysFreeResult(&result);
 }
 
-/* Return 1 if a replayed write holds the lazy expire of the key (mvccExpireHoldBegin()). */
+/* Return 1 if a replayed write holds the lazy expire of the key (mvccExpireHoldBegin()), or the key has the undone
+ * value of a replayed write or a fold with a TTL after the clock of that write (mmOpsExpireHeld()). */
 int replicationMMExpireHeld(serverDb *db, robj *key) {
     if (!sdsEncodedObject(key)) return 0;
     for (mvccExpireHold *h = mvcc_expire_hold; h; h = h->prev) {
@@ -32060,7 +32067,7 @@ int replicationMMExpireHeld(serverDb *db, robj *key) {
         for (int i = 0; i < h->n; i++)
             if (sdscmp(objectGetVal(h->keys[i]), objectGetVal(key)) == 0) return 1;
     }
-    return 0;
+    return mmOpsExpireHeld(db, key);
 }
 
 typedef struct mmExpirePending {

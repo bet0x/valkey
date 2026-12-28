@@ -3468,6 +3468,69 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         r del o:kx
     }
 
+    test {MM ops: the fold of a long log in the cron keeps the key when the value at the clock of the fold has a TTL that ended and a newer entry removed} {
+        set t [expr {[clock microseconds] - 5000000}]
+        set at [expr {$t / 1000 + 1000}]
+        set kfs [list [list o:kt "$t SET KEY 0"]]
+        for {set i 1} {$i <= 30} {incr i} {
+            lappend kfs [list o:kt "[expr {$t + 10 * $i}] OP INCREX BYINT 1 PXAT $at"]
+        }
+        lappend kfs [list o:kt "[expr {$t + 400}] OP INCREX BYINT 1 PERSIST"]
+        mmo_apply_one_batch $kfs
+        assert_equal {string 31 -1} [mmo_value r o:kt]
+        set folds [status r mm_ops_key_folds]
+        set repl [attach_to_replication_stream]
+        r config set multi-master-ops-key-max-entries 20
+        mmo_apply $peer o:kt [list "[expr {$t + 500}] OP INCRBY 1"]
+        wait_for_condition 50 100 {
+            [status r mm_ops_key_folds] == $folds + 1
+        } else {
+            fail "no fold"
+        }
+        r config set multi-master-ops-key-max-entries 100000
+        r set o:fold:end 1
+        set fold {}
+        while 1 {
+            set cmd [read_from_replication_stream $repl]
+            if {$cmd eq {}} {fail "no end frame in the replication stream"}
+            if {[string tolower [lindex $cmd 0]] ne {rreplay}} continue
+            if {[lindex $cmd 5] eq {MMFOLD}} {set fold $cmd}
+            if {[lrange $cmd 5 end] eq {set o:fold:end 1}} break
+        }
+        close_replication_stream $repl
+        assert_equal [list MMFOLD o:kt [expr {$t + 220}] "~[status r mm_origin_id]" $at] [lrange $fold 5 9]
+        assert_equal {string 32 -1} [mmo_value r o:kt]
+        assert_equal OK [r debug mm-digest-check]
+        assert_equal OK [r debug mm-ops-check]
+        r del o:kt
+    }
+
+    # An MMFOLD at the clock of entry 21 and a late SET ... KEEPTTL between entries 21 and 22 see the value with the TTL of
+    # the INCREX entries, which ended before now. An MMEXPIRED whose delete clock is before the SET that made the key (an
+    # old delete of a string with a newer value) sees the value of that SET with the same TTL.
+    foreach {name key want} {{an MMFOLD of a peer} o:kp 31 {a late full write} o:kw 110 {an MMEXPIRED of a peer} o:ke 31} {
+        test "MM ops: $name keeps the key when the value at its clock has a TTL that ended and a newer entry removed" {
+            set t [expr {([clock microseconds] - 5000000) / 1000 * 1000}]
+            set at [expr {$t / 1000 + 1000}]
+            set kfs [list [list $key [expr {$key eq {o:ke} ? "$t SET KEY 0 PXAT $at" : "$t SET KEY 0"}]]]
+            for {set i 1} {$i <= 30} {incr i} {
+                lappend kfs [list $key "[expr {$t + 100 * $i}] OP INCREX BYINT 1 PXAT $at"]
+            }
+            lappend kfs [list $key "[expr {$t + 4000}] OP INCREX BYINT 1 PERSIST"]
+            mmo_apply_one_batch $kfs
+            assert_equal {string 31 -1} [mmo_value r $key]
+            switch $key {
+                o:kp {mmo_fold $peer $key [expr {$t + 2100}] ~$::mmo_origin 21 $at}
+                o:kw {mmo_apply $peer $key [list "[expr {$t + 2150}] SET KEY 100 KEEPTTL"]}
+                o:ke {mm_peer_rreplay $peer $::mmo_origin 9 [incr ::mmo_rid] [clock microseconds] MMEXPIRED $key [expr {$t / 1000 - 1}]}
+            }
+            assert_equal [list string $want -1] [mmo_value r $key]
+            assert_equal OK [r debug mm-digest-check]
+            assert_equal OK [r debug mm-ops-check]
+            r del $key
+        }
+    }
+
     test {MM ops: the fold of a string log without a TTL keeps the newer entries without a rewind} {
         set t [expr {[clock microseconds] - 5000000}]
         set frames [list "$t SET KEY base"]
