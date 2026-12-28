@@ -2666,7 +2666,8 @@ struct valkeyServer {
     int forkless_policy;                  /* Fork vs forkless policy: FORKLESS_POLICY_REQUIRE_FORK or _PREFER_FORKLESS */
     int mm_node_fsync_delay;              /* Delay in microseconds of the flush of mm-node.local (tests). */
     long long mm_aof_written_reploff;     /* Multi-master: the replication offset that is written to the AOF file. */
-    long long mm_aof_flush_reploff;       /* Multi-master: the replication offset of the last AOF flush (also offloaded). */
+    long long mm_aof_flush_reploff;       /* Multi-master: the replication offset of the last AOF flush (also offloaded)
+                                           * or background fsync job. */
     int key_load_delay;                   /* Delay in microseconds between keys while
                                            * loading aof or rdb. (for testings). negative
                                            * value means fractions of microseconds (on average). */
@@ -4133,6 +4134,7 @@ int replicationMMAckWaitsForDisk(const client *c);
 int replicationMMMergeNotOnDisk(void);
 int replicationMMMergeKeepsNodeFloor(void);
 void replicationMMAofOffsetMove(void);
+void replicationMMAofOffsetNote(void);
 void replicationMMAofRewriteStarted(void);
 void replicationMMAofRewriteEnded(int ok);
 void replicationMMQueueHeldLinks(void);

@@ -2035,6 +2035,7 @@ void beforeSleep(struct aeEventLoop *eventLoop) {
         /* Keep an online compressed primary draining when a long-running
          * command yields to the event loop. */
         processed += processPendingReplStreamDecode();
+        replicationMMAofOffsetNote();
         if (server.aof_state == AOF_ON || server.aof_state == AOF_WAIT_REWRITE) flushAppendOnlyFile(0);
         /* Durability of not-yet-fsynced replies is enforced per-client by the
          * reply-blocking boundary (disallowed_byte_offset) and the write cap in
@@ -2140,6 +2141,7 @@ void beforeSleep(struct aeEventLoop *eventLoop) {
     /* Write the AOF buffer on disk,
      * must be done before handleClientsWithPendingWrites,
      * in case of appendfsync=always. */
+    replicationMMAofOffsetMove();
     replicationMMReleaseHeldReplies();
     replicationMMNoteFack();
     if (server.aof_state == AOF_ON || server.aof_state == AOF_WAIT_REWRITE) flushAppendOnlyFile(0);

@@ -1174,13 +1174,17 @@ int aofFsyncInProgress(void) {
 }
 
 /* Starts a background task that performs fsync() against the specified
- * file descriptor (the one of the AOF file) in another thread. */
+ * file descriptor (the one of the AOF file) in another thread. A multi-master
+ * node notes the replication offset that the job makes durable
+ * (replicationMMAofOffsetMove()). */
 void aof_background_fsync(int fd) {
+    if (server.active_replica && server.multi_master) server.mm_aof_flush_reploff = server.primary_repl_offset;
     bioCreateFsyncJob(fd, server.primary_repl_offset, 1);
 }
 
 /* Close the fd on the basis of aof_background_fsync. */
 void aof_background_fsync_and_close(int fd) {
+    if (server.active_replica && server.multi_master) server.mm_aof_flush_reploff = server.primary_repl_offset;
     bioCreateCloseAofJob(fd, server.primary_repl_offset, 1);
 }
 

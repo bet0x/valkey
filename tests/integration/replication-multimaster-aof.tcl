@@ -963,6 +963,88 @@ start_server {overrides {save {} appendonly yes appendfsync always}} {
 }
 }
 
+# With appendfsync everysec a late frame moves the replication offset of the node when it comes (the node feeds it to
+# its stream), but its AOF data comes later, when its key applies in a later turn (a key on hold). The ACK of the frame
+# and the FACK offset must cover that data only after its fsync. A and B replicate from each other (a closed mesh: the
+# payload of A comes on the stream of A, the forward link of A brings a reference); A does not send the frames of B back
+# to B, so B is quiet when the frame of A comes. A writes a late string frame and sleeps; B appends newer entries to the
+# key and fsyncs them. Then the fsync of B stops without timing (no-appendfsync-on-rewrite yes while a BGSAVE child
+# runs) and A wakes: B applies the late frame, but must not ACK it, and WAITAOF on A must not count B. When the child
+# ends, the fsync goes on and both come.
+start_server {tags {"repl external:skip"} overrides {save {}}} {
+start_server {overrides {save {} appendonly yes appendfsync everysec aof-use-rdb-preamble yes}} {
+    set A [srv -1 client]
+    set B [srv 0 client]
+    foreach n [list $A $B] {
+        $n config set active-replica yes
+        $n config set multi-master yes
+        $n config set replica-read-only no
+        $n config set repl-diskless-sync-delay 0
+        $n config set multi-master-flow-control no
+        $n config set rreplay-pending-max-entries 0
+        $n debug mm-gc-pause 1
+    }
+    $A config set multi-master-no-forward yes
+    $B debug mm-ops-rewind-direct 0
+
+    test {MM AOF: with appendfsync everysec the ACK and the FACK of a late frame wait for the fsync of its apply} {
+        $A replicaof add [srv 0 host] [srv 0 port]
+        wait_for_condition 100 100 {[status $A master_link_status] eq {up}} else {fail "A did not connect to B"}
+        $B replicaof add [srv -1 host] [srv -1 port]
+        wait_for_condition 100 100 {[status $B master_link_status] eq {up}} else {fail "B did not connect to A"}
+        set n 40000
+        $A set lk [string repeat a 32]
+        wait_for_condition 100 50 {[$B exists lk] == 1} else {fail "B did not get the key of A"}
+        wait_for_condition 100 50 {[status $A mm_pending_frames] == 0} else {fail "A did not get the ACK of B"}
+
+        set sleep 5
+        set ca [valkey_deferring_client -1]
+        $ca write [string cat [format_command setrange lk 40 late] [format_command debug sleep $sleep] [format_command waitaof 0 1 3000]]
+        $ca flush
+        set start [clock milliseconds]
+        after 200
+        set cb [valkey_deferring_client 0]
+        set buf {}
+        for {set i 0} {$i < $n} {incr i} {append buf [format_command append lk x]}
+        $cb write $buf
+        $cb flush
+        wait_for_condition 200 50 {[$B strlen lk] == 32 + $n} else {fail "B did not apply its writes"}
+        $cb close
+        $B set fsync:mark 1
+        assert_equal {1 0} [$B waitaof 1 0 5000]
+
+        $B config set no-appendfsync-on-rewrite yes
+        $B config set rdb-key-save-delay 30000000
+        $B bgsave
+        wait_for_condition 100 10 {[status $B rdb_bgsave_in_progress] == 1} else {fail "the BGSAVE of B did not start"}
+        set child [get_child_pid 0]
+        assert_lessthan [expr {[clock milliseconds] - $start}] [expr {$sleep * 1000 - 500}]
+        set holds [status $B mm_ops_holds]
+
+        assert_equal 44 [$ca read]
+        assert_equal OK [$ca read]
+        wait_for_condition 100 10 {[status $B mm_ops_pending_keys] == 0 && [status $B mm_ops_holds] > $holds} else {
+            fail "the late frame did not wait on B"
+        }
+        after 500
+        set held [status $A mm_pending_frames]
+        set res [$ca read]
+        assert_equal 1 [status $B rdb_bgsave_in_progress]
+        assert_equal {1 {0 0}} [list [expr {$held >= 1}] $res]
+
+        exec kill -9 $child
+        wait_for_condition 100 50 {[status $B rdb_bgsave_in_progress] == 0} else {fail "the BGSAVE of B did not end"}
+        $B config set rdb-key-save-delay 0
+        $ca waitaof 0 1 10000
+        assert_equal {0 1} [$ca read]
+        $ca close
+        wait_for_condition 100 50 {[status $A mm_pending_frames] == 0} else {fail "A did not get the ACK of B"}
+        set want [string cat [string repeat a 32] [string repeat \x00 8] late [string repeat x $n]]
+        assert_equal $want [$B get lk]
+    }
+}
+}
+
 # A full sync with merge that fails after some keys changed the data keeps the partly merged keys. The merge does not
 # write them to the AOF, so the node schedules an AOF rewrite also without reply blocking. When the rewrite ends, a
 # clean SHUTDOWN writes the mark of a clean shutdown again, and the restart from the AOF has the data and runs no

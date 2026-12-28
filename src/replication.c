@@ -30707,19 +30707,47 @@ static void rreplayPeerReply(client *c, long long replay_id, int moved_slot, uns
     listAddNodeTail(held, e);
 }
 
-/* With reply blocking the AOF data of a write is durable when the replication offset after it is durable. A frame that
- * applies after it came (a late frame), or a command of the primary link that goes to the replicas after it applied,
- * adds AOF data in an execution unit that does not move the replication offset past the last AOF flush. A PING in the
- * replication stream of this node moves the offset, so the keys, the replies and the ACKs of the unit wait for the next
- * AOF flush. Called when an execution unit ends (replyBlockingStampExecutionUnit()). */
-void replicationMMAofOffsetMove(void) {
-    if (!server.active_replica || !server.multi_master || !isPrimaryReplyBlockingEnabled() || sdslen(server.aof_buf) == 0)
-        return;
+static int mm_aof_move_due = 0;
+
+/* Return 1 if the AOF buffer has data that no replication offset after the last AOF flush or fsync job covers. */
+static int mmAofOffsetBehind(void) {
+    if (sdslen(server.aof_buf) == 0) return 0;
     long long flushed = atomic_load_explicit(&server.fsynced_reploff_pending, memory_order_relaxed);
     if (server.mm_aof_flush_reploff > flushed) flushed = server.mm_aof_flush_reploff;
-    if (server.primary_repl_offset > flushed) return;
+    return server.primary_repl_offset <= flushed;
+}
+
+/* The AOF data of a write is durable when the replication offset after it is durable (reply blocking, the ACK of a
+ * frame with rreplayAckWaitsAof(), the FACK offset). A frame that applies after it came (a late frame), or a command of
+ * the primary link that goes to the replicas after it applied, adds AOF data in an execution unit that does not move
+ * the replication offset past the last AOF flush or fsync job. A PING in the replication stream of this node moves the
+ * offset, so the keys, the replies and the ACKs of the unit wait for the next AOF flush and fsync. Called when an
+ * execution unit ends (replyBlockingStampExecutionUnit()) and in beforeSleep() before the held replies and the FACK
+ * pairs note the offset. During a pause of the replication the PING waits, and the ACKs and FACK pairs wait with it
+ * (mm_aof_move_due). */
+void replicationMMAofOffsetMove(void) {
+    if (!server.active_replica || !server.multi_master) return;
+    int blocking = isPrimaryReplyBlockingEnabled();
+    if (!blocking && !rreplayAckWaitsAof()) {
+        mm_aof_move_due = 0;
+        return;
+    }
+    if (!mm_aof_move_due && !mmAofOffsetBehind()) return;
+    if (!blocking && isPausedActions(PAUSE_ACTION_REPLICA)) {
+        mm_aof_move_due = 1;
+        return;
+    }
+    mm_aof_move_due = 0;
     robj *argv[1] = {shared.ping};
     replicationFeedReplicas(-1, argv, 1);
+}
+
+/* Called before the AOF flush of processEventsWhileBlocked(), where no PING is fed: if the AOF buffer has data that
+ * the replication offset does not cover, the next beforeSleep() moves the offset (replicationMMAofOffsetMove()). */
+void replicationMMAofOffsetNote(void) {
+    if (!server.active_replica || !server.multi_master || (!isPrimaryReplyBlockingEnabled() && !rreplayAckWaitsAof()))
+        return;
+    if (mmAofOffsetBehind()) mm_aof_move_due = 1;
 }
 
 /* Send the held replies of the peer links whose frames applied (rreplayPeerReply()). Called in beforeSleep() before
@@ -30749,8 +30777,8 @@ void replicationMMReleaseHeldReplies(void) {
         while ((hn = listNext(&hi)) != NULL) {
             rreplayHeldReply *h = listNodeValue(hn);
             if (!mmOpsAckReady(h->need)) break;
-            if (waits && h->aof_off < 0) h->aof_off = server.primary_repl_offset;
-            if (!blocked && (!waits || h->moved_slot >= 0 || rreplayAofDurable(h->aof_off))) {
+            if (waits && h->aof_off < 0 && !mm_aof_move_due) h->aof_off = server.primary_repl_offset;
+            if (!blocked && (!waits || h->moved_slot >= 0 || (h->aof_off >= 0 && rreplayAofDurable(h->aof_off)))) {
                 rreplayReplyNow(c, h);
                 listDelNode(held, hn);
                 continue;
@@ -30830,6 +30858,7 @@ void replicationMMNoteFack(void) {
         mm_fack_first = mm_fack_count = 0;
         mm_fack_off = 0;
     }
+    if (mm_aof_move_due) return;
     long long stream = replicationMMAckOffset(p->repl_data->reploff);
     if (mm_fack_count > 0) {
         mmFackPair *last = &mm_fack_pairs[(mm_fack_first + mm_fack_count - 1) % MM_FACK_PAIRS];
