@@ -2930,3 +2930,64 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 }
 }
 }
+
+# A repair sync that multi-master drops while it is not active must not keep the gap of its origin: when multi-master is
+# active again, the peer asks again, and the progress of the origin, the GC by progress and the epoch close go on. B has
+# A as upstream on a one-way link, so only B asks for the merge of its writes from before the link.
+set mm_drop_overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 mvcc-tombstone-max-age 0 enable-debug-command yes}
+start_server [list tags {"repl external:skip"} overrides $mm_drop_overrides] {
+start_server [list overrides $mm_drop_overrides] {
+    set nodeA [srv -1 client]
+    set nodeA_host [srv -1 host]
+    set nodeA_port [srv -1 port]
+    set nodeB [srv 0 client]
+    set idB [mm_origin_id $nodeB]
+
+    test {MM repair: a sync dropped while multi-master is not active ends the gap of its origin, and the peer asks for it again} {
+        assert_equal OK [$nodeA debug mm-repair-pause 1]
+        $nodeB set mm:drop:b v
+        $nodeB replicaof add $nodeA_host $nodeA_port
+        wait_for_condition 200 100 {
+            [count_log_message -1 "origin $idB) has this node as upstream on a one-way link.*A merge session from it is queued"] == 1 &&
+            [status $nodeA mm_repair_queue] == 1 && [dict get [mm_progress $nodeA $idB] gap] == 1
+        } else {
+            fail "A did not queue the merge session from B: [status $nodeA mm_repair_queue] [mm_progress $nodeA $idB]"
+        }
+
+        $nodeA config set multi-master no
+        wait_for_condition 50 100 {
+            [status $nodeA mm_repair_queue] == 0
+        } else {
+            fail "A did not drop its queue"
+        }
+        $nodeA config set multi-master yes
+        assert_equal OK [$nodeA debug mm-repair-pause 0]
+
+        wait_for_condition 300 100 {
+            [status $nodeA mm_repair_queue] == 0 && [dict get [mm_progress $nodeA $idB] gap] == 0 &&
+            [$nodeA get mm:drop:b] eq {v} && [mm_upstream_line_field $nodeB $nodeA_host $nodeA_port repair_pending] == 0
+        } else {
+            fail "the gap of B on A stays: [status $nodeA mm_repair_queue] [mm_progress $nodeA $idB] [mm_upstream_line $nodeB $nodeA_host $nodeA_port]"
+        }
+        verify_log_message -1 "*the forward link of origin $idB closes, so the peer asks again*" 0
+        assert_equal 2 [count_log_message -1 "origin $idB) has this node as upstream on a one-way link.*A merge session from it is queued"]
+
+        set clock [dict get [mm_progress $nodeA $idB] clock]
+        set closed [status $nodeA mm_epoch_closed]
+        wait_for_condition 100 100 {
+            [dict get [mm_progress $nodeA $idB] clock] > $clock && [status $nodeA mm_epoch_closed] > $closed
+        } else {
+            fail "the progress of B on A or the epoch close of A does not move: [mm_progress $nodeA $idB] [status $nodeA mm_epoch_closed]"
+        }
+        set count [status $nodeA mvcc_key_clock_entries]
+        $nodeA set mm:drop:gone v
+        $nodeA del mm:drop:gone
+        wait_for_condition 100 100 {
+            [status $nodeA mvcc_key_clock_entries] == $count
+        } else {
+            fail "GC by progress on A does not remove the tombstone: [status $nodeA mvcc_gc_progress_clock]"
+        }
+        wait_for_digest_match [list $nodeA $nodeB]
+    }
+}
+}

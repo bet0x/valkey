@@ -9453,6 +9453,7 @@ struct mmRepairRequest {
 };
 
 static list *mm_repair_queue = NULL;
+static list *mm_repair_dropped_origins = NULL; /* Origins of the requests dropped while multi-master was not active (mmRepairQueueDrop()). */
 static unsigned long long mm_repair_dropped_equal = 0;
 static time_t mm_restart_repair_since = 0;
 
@@ -9961,6 +9962,64 @@ static int mmRepairUsesRunningSync(const mmRepairRequest *r) {
     return !mm_psync_covered && mm_psync_ms >= r->ask_ms;
 }
 
+/* Return 1 if the origin is in mm_repair_dropped_origins. */
+static int mmRepairDroppedHas(const char *origin) {
+    listIter li;
+    listNode *ln;
+    listRewind(mm_repair_dropped_origins, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        if (!strcasecmp(listNodeValue(ln), origin)) return 1;
+    }
+    return 0;
+}
+
+/* Multi-master is not active: drop the queued repair syncs. The gap of the progress of each origin of a dropped request
+ * ends (mmOriginGapEnd()), as for a request that is removed: no request completes it later, so the progress of the
+ * origin, the GC by progress and by cover and the epoch close would stop until a restart. An open hole keeps its gap:
+ * mmOriginHoleCron() checks it when multi-master is active again. The origins are kept for mmRepairDroppedRelink(). */
+static void mmRepairQueueDrop(void) {
+    if (mm_repair_queue == NULL || listLength(mm_repair_queue) == 0) return;
+    listIter li;
+    listNode *ln;
+    listRewind(mm_repair_queue, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        mmRepairRequest *r = listNodeValue(ln);
+        if (r->origin == NULL) continue;
+        mmOriginProgress *p = mmOriginProgressLookup(r->origin, 0);
+        if (p) mmOriginGapEnd(r->origin, p, 0);
+        if (mm_repair_dropped_origins == NULL) {
+            mm_repair_dropped_origins = listCreate();
+            listSetFreeMethod(mm_repair_dropped_origins, sdsfreeVoid);
+        }
+        if (!mmRepairDroppedHas(r->origin)) listAddNodeTail(mm_repair_dropped_origins, sdsdup(r->origin));
+        serverLog(LL_NOTICE, "Repair sync from %s:%d (origin %s) removed: multi-master is not active on this node now.",
+                  r->host, r->port, r->origin);
+    }
+    listEmpty(mm_repair_queue);
+}
+
+/* Multi-master is active again after mmRepairQueueDrop() (replicationMMUpdateActive()). Standalone: close the forward
+ * link of each origin of a dropped request. The link connected before this moment, and this node refused the asks on it
+ * while multi-master was not active. The peer sends its ask again on its next link until a merge is confirmed (a first
+ * contact, lost frames, a restart or a merge push), the next link tells its replay id again (a hole), and the digest
+ * check finds a divergence again, so this node queues the sync again. In cluster mode the restart repair of the
+ * activation merges from each peer node. */
+static void mmRepairDroppedRelink(void) {
+    if (mm_repair_dropped_origins == NULL || listLength(mm_repair_dropped_origins) == 0) return;
+    listIter li;
+    listNode *ln;
+    listRewind(mm_repair_dropped_origins, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        sds origin = listNodeValue(ln);
+        client *c = mmClusterProto() ? NULL : mmPeerLinkOf(origin);
+        if (c == NULL) continue;
+        serverLog(LL_NOTICE, "Multi-master is active again: the forward link of origin %s closes, so the peer asks again for the sync that was dropped while multi-master was not active.",
+                  origin);
+        freeClientAsync(c);
+    }
+    listEmpty(mm_repair_dropped_origins);
+}
+
 /* Do the queued repair syncs one at a time:
  * - make the peer the primary with a full sync (a merge), or wait while the sync runs
  * - when the link to it is up, the lost frames are in the local data: remove the gap.
@@ -9986,7 +10045,7 @@ static void mmRepairCron(void) {
     if (!server.active_replica || !server.multi_master) {
         mmLinkStateReset();
         mmUpstreamRemovedClear();
-        if (mm_repair_queue) listEmpty(mm_repair_queue);
+        mmRepairQueueDrop();
         server.mm_restart_repair = 0;
         mmMergeSessionFail("multi-master is not active on this node now");
         return;
@@ -36432,6 +36491,7 @@ void replicationMMUpdateActive(void) {
     if (active == server.multi_master) return;
     server.multi_master = active;
     if (active && server.active_replica && server.primary_host == NULL) mmWriterPromoted();
+    if (active) mmRepairDroppedRelink();
     if (!active) mmWriterDemoted();
     replyBlockingMMActiveChanged();
     replicationMMFeedRules(rules);
