@@ -616,7 +616,9 @@ Other fields (among others):
   the mark that the lagging link went above, `catchup`: a link in catch-up whose new units pass half of the units with
   ACK since its start; empty while no link lags), `mm_flow_time_lags` and `mm_flow_size_lags`
   (links that went above the apply lag mark or the size mark), `mm_flow_releases` (holds that a peer ended with a
-  release before their 200 ms), `mm_flow_hold_origins` (nodes that ask this node to hold now),
+  release before their 200 ms), `mm_flow_hold_clears` (times the node dropped the hold requests of its peers because
+  flow control or multi-master went off; at most once for each switch), `mm_flow_hold_origins` (nodes that ask this
+  node to hold now),
   `mm_flow_loading_peers` (peers that load their data now: no hold for their links), `mm_flow_resumes` (links that
   hold the writes again after they did not catch up, because their peer applies again), `mm_flow_catchups` and
   `mm_flow_catchup_links` (links that came back with a backlog and started a catch-up, and links in catch-up now; note

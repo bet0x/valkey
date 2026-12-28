@@ -401,6 +401,32 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         wait_for_condition 300 100 {[$B get f:n] == 100 && [$C get f:n] == 100} else {fail "the nodes did not converge"}
     }
 
+    test {MM flow: multi-master-flow-control no drops the hold requests once, ends the hold at once and ignores new requests} {
+        set o [string repeat 6e 20]
+        set link [mmf_peer_link 0 [string repeat 6f 20]]
+        set clears [mmf_info $C mm_flow_hold_clears]
+        set postponed [mmf_info $C mm_flow_postponed]
+        set t0 [clock milliseconds]
+        $link replconf mm-hold 200:1 mm-hold-id $o:1
+        wait_for_condition 50 5 {[mmf_info $C mm_flow_holding] == 1} else {fail "C does not hold"}
+        set wc [mmf_writes 0 1 {incr f:holdoff}]
+        wait_for_condition 50 2 {[mmf_info $C mm_flow_postponed] > $postponed} else {fail "the write of C does not wait"}
+        $C config set multi-master-flow-control no
+        assert_equal 1 [mmf_read_all $wc 1]
+        assert_lessthan [expr {[clock milliseconds] - $t0}] 200
+        assert_equal 0 [mmf_info $C mm_flow_holding]
+        assert_equal 0 [mmf_info $C mm_flow_hold_origins]
+        assert_equal [expr {$clears + 1}] [mmf_info $C mm_flow_hold_clears]
+        $link replconf mm-hold 200:1 mm-hold-id $o:2
+        mmf_sync $link
+        assert_equal 0 [mmf_info $C mm_flow_holding]
+        for {set i 0} {$i < 50} {incr i} { $C ping }
+        after 100
+        assert_equal [expr {$clears + 1}] [mmf_info $C mm_flow_hold_clears]
+        $link close
+        $C config set multi-master-flow-control yes
+    }
+
     test {MM flow: a hold that a peer asked for ends on time on a node without events} {
         $C config set hz 1
         set link [valkey_deferring_client 0]

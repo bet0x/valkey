@@ -7330,6 +7330,7 @@ static sds genMultiMasterInfoString(sds info) {
                         "mm_flow_time_lags:%llu\r\n"
                         "mm_flow_size_lags:%llu\r\n"
                         "mm_flow_releases:%llu\r\n"
+                        "mm_flow_hold_clears:%llu\r\n"
                         "mm_flow_hold_origins:%d\r\n"
                         "mm_flow_loading_peers:%d\r\n"
                         "mm_flow_resumes:%llu\r\n"
@@ -7354,7 +7355,7 @@ static sds genMultiMasterInfoString(sds info) {
                         server.mm_flow_hold_ms + (server.mm_flow_holding ? (unsigned long long)(getMonotonicUs() / 1000 - server.mm_flow_hold_start) : 0),
                         server.mm_flow_postponed, server.mm_flow_received, server.mm_flow_stalls, server.mm_flow_max_lag,
                         server.mm_flow_link_lag_ms, replicationMMFlowReason(),
-                        server.mm_flow_time_lags, server.mm_flow_size_lags, server.mm_flow_releases,
+                        server.mm_flow_time_lags, server.mm_flow_size_lags, server.mm_flow_releases, server.mm_flow_hold_clears,
                         server.mm_flow_hold_origins, server.mm_flow_loading_peers, server.mm_flow_resumes, server.mm_flow_catchups,
                         server.mm_flow_catchup_links, server.mm_flow_guards,
                         server.mm_flow_relay_holds, server.mm_flow_relay_holding, replicationMMRelayWaiting(), server.mm_relay_waited,

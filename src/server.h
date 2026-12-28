@@ -2800,6 +2800,7 @@ struct valkeyServer {
     int mm_flow_hold_origins;                                    /* Origin nodes that ask this node to hold now. */
     int mm_flow_loading_peers;                                   /* Peers that load their data now (load notices): no hold for their links. */
     unsigned long long mm_flow_releases;                         /* Releases from peers that ended a hold. */
+    unsigned long long mm_flow_hold_clears;                      /* Times the hold requests of the peers were dropped (flow control or multi-master off). */
     int mm_flow_holding;                                         /* 1 while this node holds the writes of its clients. */
     int mm_flow_local;                                           /* 1 while a link of this node lags: it holds its client writes, and asks the mesh to hold unless only links in catch-up with own frames lag. */
     long long mm_flow_hold_start;                                /* Start (ms) of the current hold. */

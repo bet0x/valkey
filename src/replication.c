@@ -22385,6 +22385,7 @@ typedef struct mmFlowHolder {
 #define MM_FLOW_HOLDERS 64
 
 static mmFlowHolder mm_flow_holders[MM_FLOW_HOLDERS];
+static int mm_flow_holders_used = 0; /* 1 if mmFlowHolderGet() wrote a slot after the last mmFlowHoldersClear(). */
 static long long mm_flow_seq = 0;
 
 /* Send a hold request (ttl ms) or a release (ttl 0) of the origin node with sequence number seq to the peers of this
@@ -22516,8 +22517,12 @@ static void mmFlowHoldersUpdate(long long now) {
     server.mm_flow_loading_peers = loading;
 }
 
-/* Remove all requests (flow control off). */
+/* Remove all requests (flow control off). Only mmFlowHolderGet() writes a slot, so the slots are clear when it was not
+ * called after the last clear: then nothing is done (the cron calls this before each sleep while flow control is off). */
 static void mmFlowHoldersClear(void) {
+    if (!mm_flow_holders_used) return;
+    mm_flow_holders_used = 0;
+    server.mm_flow_hold_clears++;
     memset(mm_flow_holders, 0, sizeof(mm_flow_holders));
     server.mm_flow_hold_until = 0;
     server.mm_flow_hold_origins = 0;
@@ -22535,6 +22540,7 @@ static mmFlowHolder *mmFlowHolderGet(const char *id, long long now) {
         if (old == NULL || h->seen < old->seen) old = h;
     }
     mmFlowHolder *h = free_slot ? free_slot : old;
+    mm_flow_holders_used = 1;
     memset(h, 0, sizeof(*h));
     snprintf(h->id, sizeof(h->id), "%s", id);
     return h;
