@@ -2,6 +2,31 @@
 
 This document explains how to set up, run and operate Multi-Master replication with Valkey.
 
+## Contents
+
+- [1) Scope](#1-scope)
+- [2) Build is required](#2-build-is-required)
+- [3) Local topology (3 masters + optional read replicas)](#3-local-topology-3-masters--optional-read-replicas)
+- [4) Minimal configs](#4-minimal-configs)
+   - [Master A (`/tmp/valkey-mm/a/valkey.conf`)](#master-a-tmpvalkey-mmavalkeyconf)
+   - [Master B (`/tmp/valkey-mm/b/valkey.conf`)](#master-b-tmpvalkey-mmbvalkeyconf)
+   - [Master C (`/tmp/valkey-mm/c/valkey.conf`)](#master-c-tmpvalkey-mmcvalkeyconf)
+   - [Replica A1 (`/tmp/valkey-mm/r1/valkey.conf`)](#replica-a1-tmpvalkey-mmr1valkeyconf)
+   - [Replica B1 (`/tmp/valkey-mm/r2/valkey.conf`)](#replica-b1-tmpvalkey-mmr2valkeyconf)
+   - [Replica C1 (`/tmp/valkey-mm/r3/valkey.conf`)](#replica-c1-tmpvalkey-mmr3valkeyconf)
+- [5) Start nodes](#5-start-nodes)
+- [6) Wire replication](#6-wire-replication)
+- [7) Quick checks](#7-quick-checks)
+- [8) Useful ops](#8-useful-ops)
+   - [Load an RDB of a node in isolation](#load-an-rdb-of-a-node-in-isolation)
+   - [Old origin IDs](#old-origin-ids)
+- [9) Notes](#9-notes)
+- [10) Multi-master between clusters (cluster mode)](#10-multi-master-between-clusters-cluster-mode)
+   - [10.1) A standalone node and a cluster](#101-a-standalone-node-and-a-cluster)
+   - [10.2) A chain of clusters (relay)](#102-a-chain-of-clusters-relay)
+   - [10.3) Replicas that accept writes (writer replicas)](#103-replicas-that-accept-writes-writer-replicas)
+- [11) Topologies and combinations](#11-topologies-and-combinations)
+
 ## 1) Scope
 
 Section 9 gives the rules of operation and the limits. Read it before you use multi-master in production.
