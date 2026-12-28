@@ -12781,11 +12781,19 @@ static int mvccIsKeyMetaCommand(struct serverCommand *cmd) {
     return cmd != NULL && (cmd->proc == pexpireatCommand || cmd->proc == expireatCommand || cmd->proc == persistCommand);
 }
 
+/* Return v * unit + base (a TTL in ms, unit and base not negative). A result out of the range of 64 bits saturates: LLONG_MAX
+ * above it, 0 (a TTL that is over) below it. So no TTL wraps to a time before the time of its write. */
+static long long mvccTtlMs(long long v, long long unit, long long base) {
+    long long r;
+    if (__builtin_mul_overflow(v, unit, &r) || __builtin_add_overflow(r, base, &r)) return v < 0 ? 0 : LLONG_MAX;
+    return r;
+}
+
 /* Return the key TTL (unix ms, -1: none) that a TTL write gives: the time of PEXPIREAT or EXPIREAT, or -1 for PERSIST. */
 static long long mvccMetaCommandExpire(struct serverCommand *cmd, robj **argv, int argc) {
     long long when;
     if (cmd->proc == persistCommand || argc < 3 || getLongLongFromObject(argv[2], &when) != C_OK) return -1;
-    return cmd->proc == expireatCommand ? when * 1000 : when;
+    return cmd->proc == expireatCommand ? mvccTtlMs(when, 1000, 0) : when;
 }
 
 /* Return the index of the first option of a SET or MSETEX (after the key and value pairs), or -1 for another command
@@ -12843,7 +12851,7 @@ static int mvccIsFieldTtlWrite(struct serverCommand *cmd) {
 static long long mvccFieldTtlWriteExpire(struct serverCommand *cmd, robj **argv, int argc) {
     long long when;
     if (cmd->proc == hpersistCommand || argc < 3 || getLongLongFromObject(argv[2], &when) != C_OK) return EXPIRY_NONE;
-    return cmd->proc == hexpireatCommand ? when * 1000 : when;
+    return cmd->proc == hexpireatCommand ? mvccTtlMs(when, 1000, 0) : when;
 }
 
 /* Return 1 if HSETEX keeps the TTL of its fields (KEEPTTL before FIELDS). */
@@ -32319,7 +32327,7 @@ static long long mvccWriteTTL(struct serverCommand *cmd, robj **argv, int argc, 
         long long v;
         long long unit = !strcasecmp(opt, "EX") || !strcasecmp(opt, "EXAT") ? 1000 : (!strcasecmp(opt, "PX") || !strcasecmp(opt, "PXAT") ? 1 : 0);
         if (unit == 0 || getLongLongFromObject(argv[i + 1], &v) != C_OK) continue;
-        when = v * unit + (sdslen(opt) == 2 ? (long long)(ts / 1000) : 0);
+        when = mvccTtlMs(v, unit, sdslen(opt) == 2 ? (long long)(ts / 1000) : 0);
         i++;
     }
     return when;

@@ -4351,8 +4351,6 @@ void replicationMVCCKeyExpireDeleted(int dbid, robj *key, long long when);
 void replicationMMExpirePendingRun(void);
 void replicationMMClockRaise(uint64_t clock);
 int replicationMMExpireHeld(serverDb *db, robj *key);
-/* The clock of the expire of a key with the absolute TTL when (ms): the last microsecond of the millisecond when. A key is
- * expired when the time is after when (timestampIsExpired()), so a write with a clock in the millisecond when was for the key. */
 /* Return 1 if ts is a valid MVCC clock: 1 to MVCC_CLOCK_MAX. */
 static inline int mvccClockValid(uint64_t ts) {
     return ts > 0 && ts <= MVCC_CLOCK_MAX;
@@ -4360,7 +4358,15 @@ static inline int mvccClockValid(uint64_t ts) {
 int mvccClockFromObject(robj *o, uint64_t *ts, int zero_ok);
 int mvccClockFromString(const char *s, size_t len, uint64_t *ts, int zero_ok);
 void mvccClockBadInput(const char *what, const char *value);
+/* The last absolute TTL (ms) whose expire clock (mmExpireClock()) is not above MVCC_CLOCK_MAX: about the year 146000. */
+#define MM_EXPIRE_CLOCK_MAX_MS ((long long)((MVCC_CLOCK_MAX - 999) / 1000))
+/* The clock of the expire of a key with the absolute TTL when (ms): the last microsecond of the millisecond when. A key is
+ * expired when the time is after when (timestampIsExpired()), so a write with a clock in the millisecond when was for the
+ * key. The clock saturates: a TTL after MM_EXPIRE_CLOCK_MAX_MS gives MVCC_CLOCK_MAX (no valid clock is after it, so each
+ * write is before the expire), a TTL before 0 gives 0. The result depends only on when: each node gets the same clock. */
 static inline uint64_t mmExpireClock(long long when) {
+    if (when < 0) return 0;
+    if (when > MM_EXPIRE_CLOCK_MAX_MS) return MVCC_CLOCK_MAX;
     return (uint64_t)when * 1000 + 999;
 }
 void replicationMVCCTombstoneCron(void);

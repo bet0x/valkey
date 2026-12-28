@@ -339,6 +339,47 @@ start_server {overrides {save {}}} {
             }
         }
     }
+
+    # TTLs far in the future: the expire clock (ms * 1000 + 999) of each is above the clock ceiling (MVCC_CLOCK_MAX).
+    # 2^62 ms and 2^64 / 1000 ms wrapped to a clock of a few microseconds, EXPIREAT 4611686018427388 (s) to 96999 us.
+    foreach {name first ttl second expected} {
+        hash-2^62 {hset %K% f a} {pexpireat %K% 4611686018427387904} {hset %K% g b} {hash {a b f g} ttl}
+        hash-2^64/1000 {hset %K% f a} {pexpireat %K% 18446744073709552} {hset %K% g b} {hash {a b f g} ttl}
+        list-9e18 {rpush %K% a} {pexpireat %K% 9000000000000000000} {rpush %K% b} {list {a b} ttl}
+        set-llong-max {sadd %K% a} {pexpireat %K% 9223372036854775807} {sadd %K% b} {set {a b} ttl}
+        zset-expireat {zadd %K% 1 a} {expireat %K% 4611686018427388} {zadd %K% 2 b} {zset {a 1 b 2} ttl}
+        stream-2^62 {xadd %K% * f a} {pexpireat %K% 4611686018427387904} {xadd %K% * f b} {stream 2 ttl}
+        string-pxat {set %K% 10 pxat 4611686018427387904} {} {set %K% 20 keepttl} {string 20 ttl}
+        string-exat {set %K% 10 exat 4611686018427388} {} {incr %K%} {string 11 ttl}
+    } {
+        test "MM expire: a TTL far in the future stays after a later write, on each node in each order ($name)" {
+            set k "mme:far:$name"
+            set fw1 [mme_frames $A -2 "\$A [string map [list %K% $k] $first]"]
+            set fttl {}
+            if {$ttl ne {}} {set fttl [mme_frames $A -2 "\$A [string map [list %K% $k] $ttl]"]}
+            set splits [list [status $A mm_expire_split] [status $B mm_expire_split] [status $C mm_expire_split]]
+            set fw2 [mme_frames $A -2 "\$A [string map [list %K% $k] $second]"]
+            mme_feed $addrB [concat $fw1 $fttl $fw2]
+            mme_feed $addrC [concat $fw1 $fw2 $fttl]
+            foreach n [list $A $B $C] {
+                assert_equal $expected [mme_state $n $k]
+                assert_morethan [$n pttl $k] 1000000000000000
+                assert {[status $n mvcc_clock] <= 4611686018427387903}
+            }
+            assert_equal $splits [list [status $A mm_expire_split] [status $B mm_expire_split] [status $C mm_expire_split]]
+        }
+    }
+
+    test {MM expire: a field TTL far in the future stays after a later write of the hash, on each node} {
+        set k mme:far:field
+        set f [mme_frames $A -2 "\$A hset $k f a; \$A hpexpireat $k 4611686018427387904 fields 1 f; \$A hset $k g b"]
+        mme_feed $addrB $f
+        mme_feed $addrC $f
+        foreach n [list $A $B $C] {
+            assert_equal {hash {a b f g} -1} [mme_state $n $k]
+            assert_morethan [lindex [$n hpttl $k fields 1 f] 0] 1000000000000000
+        }
+    }
 }}}
 
 start_server {tags {"repl external:skip"} overrides {save {}}} {
