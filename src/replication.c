@@ -11281,6 +11281,7 @@ static rdbSaveInfo *mm_merge_done_rsi = NULL;
 static int mm_merge_done_db = -1;
 static sds mm_merge_done_key = NULL;
 static void mvccMergePeerKeyClock(const rdbSaveInfo *rsi, sds mvcc_key, uint64_t *clockp);
+static int mvccMergePeerKeyClockNewer(int dbid, robj *keyobj, const rdbSaveInfo *rsi, sds mvcc_key, uint64_t ts);
 static int mvccMergeLoadedKeyFast(serverDb *db, sds key, robj *val, long long *expire, rdbSaveInfo *rsi);
 static int mm_merge_admit_write = 0;
 static int mm_merge_module_logged = 0;
@@ -11725,9 +11726,9 @@ void replicationMVCCMergeKeyEnd(void) {
 static unsigned long mvcc_merge_tomb_deleted, mvcc_merge_old_deletes;
 
 /* The step of one peer key clock (mvcc_key, *clockp) after the load of its key, or after the load for a key that the
- * peer RDB has no value of. A peer key clock that is newer than the local clock, without a loaded key, is a DEL or a
- * TTL write on the peer (mvccMergeTombstone()); an older one can be a delete of the peer that this node did not get
- * (mvccMergeOldPeerTombstone(), mvccMergeOldPeerValueTombstone()). */
+ * peer RDB has no value of. A peer key clock that is newer than the local clock (with the tie-break), without a loaded
+ * key, is a DEL or a TTL write on the peer (mvccMergeTombstone()); an older one can be a delete of the peer that this
+ * node did not get (mvccMergeOldPeerTombstone(), mvccMergeOldPeerValueTombstone()). */
 static void mvccMergePeerKeyClock(const rdbSaveInfo *rsi, sds mvcc_key, uint64_t *clockp) {
     if (clockp == NULL || *clockp == 0 || sdslen(mvcc_key) <= sizeof(uint64_t)) return;
     uint64_t dbid_be;
@@ -11738,7 +11739,7 @@ static void mvccMergePeerKeyClock(const rdbSaveInfo *rsi, sds mvcc_key, uint64_t
     mmOpsMergeNotePeerKey((int)dbid, mvcc_key + sizeof(uint64_t), sdslen(mvcc_key) - sizeof(uint64_t));
 
     robj *keyobj = createStringObject(mvcc_key + sizeof(uint64_t), sdslen(mvcc_key) - sizeof(uint64_t));
-    if (*clockp > mvccGetKeyClock((int)dbid, keyobj)) {
+    if (mvccMergePeerKeyClockNewer((int)dbid, keyobj, rsi, mvcc_key, *clockp)) {
         sds before = mvccKeyClockSnapshot((int)dbid, keyobj);
         if (!mvccMergeCollectionAtTombstone((int)dbid, keyobj, rsi, mvcc_key, *clockp))
             mvcc_merge_tomb_deleted += mvccMergeTombstone((int)dbid, keyobj, rsi, mvcc_key, *clockp);
@@ -18118,6 +18119,18 @@ static int mvccLoadedClockWins(const mvccClock *peer, const mvccClock *local) {
     return strcmp(peer->tie_break, local->tie_break) >= 0;
 }
 
+/* Return 1 if the peer key clock (ts, the peer tie-break of mvcc_key) is newer than the local key clock: the clock
+ * order of the replay of frames (clock, then tie-break). The local tie-break is "~" if a flush clock is newer than the
+ * key clock (replicationMMKeyResetClock()). Equal clocks without a tie-break on one side are not newer: the peer then
+ * takes the local key (mvccLoadedClockWins()), so both nodes keep it. */
+static int mvccMergePeerKeyClockNewer(int dbid, robj *keyobj, const rdbSaveInfo *rsi, sds mvcc_key, uint64_t ts) {
+    const char *ltb;
+    uint64_t lts = replicationMMKeyResetClock(dbid, keyobj, &ltb);
+    if (ts != lts) return ts > lts;
+    const char *ptb = rdbInfoMVCCKeyTieBreak(rsi, mvcc_key);
+    return ptb != NULL && ltb != NULL && strcmp(ptb, ltb) > 0;
+}
+
 /* Get the value clock, the TTL clock and the TTL of a key in a merge, and the TTL of its last TTL write (*reg).
  * The local side (rsi NULL) uses the local element entry and key; the peer side uses the entry of the peer RDB if it is
  * valid for the peer key clock. Without an entry both clocks are the key clock. The clocks point to entry or rsi memory.
@@ -18841,6 +18854,19 @@ static int mvccMergeLocalTombstoneNewer(int dbid, robj *keyobj, const rdbSaveInf
     return mvccClockIsNewer(ts, mvccGetKeyTieBreak(dbid, keyobj), &reset);
 }
 
+/* Return 1 if the clock (ts, tie_break) is newer than the base clock (base, origin) of a list: the order of the list
+ * clocks, clock then origin (the tie-break up to its ':'). Equal clocks without a tie-break are not newer, as in
+ * mvccMergePeerKeyClockNewer(). */
+static int mvccListBaseOlder(uint64_t ts, const char *tie_break, uint64_t base, const char *origin) {
+    if (ts != base) return ts > base;
+    if (tie_break == NULL) return 0;
+    const char *colon = strchr(tie_break, ':');
+    size_t len = colon ? (size_t)(colon - tie_break) : strlen(tie_break);
+    int c = strncmp(tie_break, origin, len);
+    if (c == 0 && origin[len] != '\0') c = -1;
+    return c > 0;
+}
+
 /* A peer key clock (ts) that is not newer than the local key clock, of a key that the peer RDB has no value of: the
  * tombstone of a delete of the peer, or of the element write that removed its last element. The local key can be a
  * collection or a list with elements that are older than that delete, and with newer element writes of this node (the
@@ -18857,7 +18883,7 @@ static int mvccMergeOldPeerTombstone(int dbid, robj *keyobj, const rdbSaveInfo *
         uint64_t base;
         const char *origin;
         if (!mmListBase(mvcc_key, sdslen(mvcc_key), &base, &origin)) return 0;
-        return mvccFindPeerList(rsi, mvcc_key) != NULL || ts > base;
+        return mvccFindPeerList(rsi, mvcc_key) != NULL || mvccListBaseOlder(ts, rdbInfoMVCCKeyTieBreak(rsi, mvcc_key), base, origin);
     }
     if (!mvccIsCollection(local)) return 0;
     mvccKeyElems *le = mvccGetKeyElems(dbid, keyobj, 0);
