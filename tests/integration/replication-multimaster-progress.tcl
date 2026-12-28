@@ -2207,8 +2207,8 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 }
 }
 
-# A frame of the stream of the primary that the replica rejects (here a command that the replica renamed; also a
-# command or a module that it does not know) closes the primary link before the frame, so the partial sync sends it
+# A frame of the stream of the primary that the replica rejects (here DEBUG MM-FRAME-REJECT, as a command or a
+# module that it does not know) closes the primary link before the frame, so the partial sync sends it
 # again. A frame that the replica rejects again is skipped: the link stays, the frame does not go into the stream of the
 # replica, the data covers of the later stream claims do not count its write, and a filtered merge session from the
 # primary brings its key. The replica of the replica gets the key with the merge, not with the frame. The setup waits
@@ -2216,11 +2216,12 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 # of N raises each second, and the next claim carries it, so the data cover of P on N stays one heartbeat below the
 # current own data cover of P.
 start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync yes repl-diskless-sync-delay 0}} {
-start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync yes repl-diskless-sync-delay 0 rename-command {SETNX mmrenamedsetnx}}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync yes repl-diskless-sync-delay 0}} {
 start_server {overrides {save {}}} {
     set P [srv -2 client]
     set N [srv -1 client]
     set R [srv 0 client]
+    $N debug mm-frame-reject setnx
 
     test {MM stream reject: a frame of the stream of the primary that the replica rejects again after a re-send is skipped, and a merge session from the primary brings its key} {
         $N replicaof add [srv -2 host] [srv -2 port]
@@ -2270,17 +2271,18 @@ start_server {overrides {save {}}} {
 }
 }
 
-# A frame that a forward link of a peer sends and the receiver rejects (here a command that the receiver renamed) stays
+# A frame that a forward link of a peer sends and the receiver rejects (here DEBUG MM-FRAME-REJECT) stays
 # in the replay queue of the sender until its ACK, and the sender sends it again on each new link. The first reject
 # closes the link before the frame; the same frame rejected again is skipped: it gets its ACK, the link stays, the
 # receiver does not relay it, its data cover of the origin stays below the frame, and the sender merges into the
 # receiver (merge push), which brings the key. R has the primary P and the two-way link with S; S writes.
 start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync yes repl-diskless-sync-delay 0}} {
 start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync yes repl-diskless-sync-delay 0}} {
-start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync yes repl-diskless-sync-delay 0 rename-command {SETNX mmrenamedsetnx}}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync yes repl-diskless-sync-delay 0}} {
     set P [srv -2 client]
     set S [srv -1 client]
     set R [srv 0 client]
+    $R debug mm-frame-reject setnx
 
     test {MM link reject: a frame of a forward link that the receiver rejects again after a re-send is skipped with its ACK, and a merge from the sender brings its key} {
         $R replicaof add [srv -2 host] [srv -2 port]
@@ -2337,7 +2339,8 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 }
 }
 
-# One round of the restart tests of a lost frame. R has the primary P and the two-way link with S, and R renamed SETNX.
+# One round of the restart tests of a lost frame. R has the primary P and the two-way link with S, and R rejects
+# the frames of SETNX (DEBUG MM-FRAME-REJECT).
 # S writes a frame that R rejects again after a re-send, so R skips it and keeps a lost clock for S; the merge from S
 # waits (repl-diskless-sync-delay on S). R restarts (how: reload is DEBUG RELOAD, rdb is SHUTDOWN SAVE and a start
 # from the RDB, aof is a clean shutdown and a start from the AOF). After the start the data cover of S on R must stay
@@ -2346,6 +2349,7 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 # on R must go on to P (merge push), and all three nodes must have the key. Returns the client of R.
 proc mm_lost_restart_round {P S key how} {
     set R [srv 0 client]
+    $R debug mm-frame-reject setnx
     set idS [status $S mm_origin_id]
     $S config set repl-diskless-sync-delay 60
     assert_equal 1 [$S setnx $key v]
@@ -2398,7 +2402,7 @@ proc mm_lost_restart_round {P S key how} {
 # the sender again. Without RDB and AOF of the receiver: DEBUG RELOAD and a start from the RDB.
 start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync yes repl-diskless-sync-delay 0}} {
 start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync yes repl-diskless-sync-delay 0}} {
-start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync yes repl-diskless-sync-delay 0 rename-command {SETNX mmrenamedsetnx}}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync yes repl-diskless-sync-delay 0}} {
     set P [srv -2 client]
     set S [srv -1 client]
     set R [srv 0 client]
@@ -2426,7 +2430,7 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 # As above, with the AOF on the receiver: a clean shutdown and a start from the AOF.
 start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync yes repl-diskless-sync-delay 0}} {
 start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync yes repl-diskless-sync-delay 0}} {
-start_server {overrides {save {} appendonly yes appendfsync everysec active-replica yes multi-master yes replica-read-only no repl-diskless-sync yes repl-diskless-sync-delay 0 rename-command {SETNX mmrenamedsetnx}}} {
+start_server {overrides {save {} appendonly yes appendfsync everysec active-replica yes multi-master yes replica-read-only no repl-diskless-sync yes repl-diskless-sync-delay 0}} {
     set P [srv -2 client]
     set S [srv -1 client]
     set R [srv 0 client]
@@ -2458,10 +2462,11 @@ start_server {overrides {save {} appendonly yes appendfsync everysec active-repl
 # from R, so P must get the key from a merge push of R.
 start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync yes repl-diskless-sync-delay 0}} {
 start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync yes repl-diskless-sync-delay 0}} {
-start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync yes repl-diskless-sync-delay 0 rename-command {SETNX mmrenamedsetnx}}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync yes repl-diskless-sync-delay 0}} {
     set P [srv -2 client]
     set S [srv -1 client]
     set R [srv 0 client]
+    $R debug mm-frame-reject setnx
 
     test {MM merge push: a merge with changes pushes to an upstream also while the record of the sender does not show its path to this node} {
         $R replicaof add [srv -2 host] [srv -2 port]
@@ -2520,9 +2525,10 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 # merge session from the primary keeps the lost clock (the sender is the primary), so the replica queues the merge
 # session again after the start, and it brings the key.
 start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync yes repl-diskless-sync-delay 0}} {
-start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync yes repl-diskless-sync-delay 0 rename-command {SETNX mmrenamedsetnx}}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync yes repl-diskless-sync-delay 0}} {
     set P [srv -1 client]
     set N [srv 0 client]
+    $N debug mm-frame-reject setnx
 
     test {MM stream reject: a restart of the replica before the merge session keeps the lost clock of the skipped frame and asks the primary again} {
         $N replicaof add [srv -1 host] [srv -1 port]

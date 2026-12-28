@@ -3143,6 +3143,7 @@ struct valkeyServer {
     int debug_mm_merge_load_delay; /* Multi-master debug config: ms that the load of a merge waits at its start, with events. */
     /* Multi-master debug config: this many frames of the stream of the primary are dropped without a process. */
     int debug_mm_stream_drop;
+    sds debug_mm_frame_reject; /* DEBUG MM-FRAME-REJECT: the original name of a command that peer frames may not carry. */
     /* Debug config to override the failover delay (in ms). */
     int debug_cluster_failover_delay;
     /* Debug config to force the next failover election to run in a specific

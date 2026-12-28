@@ -3138,13 +3138,14 @@ mm_start_two_clusters 1 1 1 1 {tags {"repl external:skip cluster"}} {
     }
 }
 
-# A frame on the forward link of a peer cluster that the receiver rejects (here a command that the receiver renamed)
+# A frame on the forward link of a peer cluster that the receiver rejects (here DEBUG MM-FRAME-REJECT)
 # stays in the replay queue of the sender until its ACK. The first reject closes the link before the frame, and the
 # sender sends it again; the same frame rejected again is skipped with its ACK, the link stays, and the sender asks
 # the receiver for a merge of the sender (REPLCONF mm-repair), which brings the key. The replica of the receiver gets
-# it with the full sync after that merge. Cluster A: R0. Cluster B: R1 (renamed SETNX) and its replica R2.
-mm_start_two_clusters_nodes 1 0 1 1 {1 {rename-command {SETNX mmrenamedsetnx}}} {tags {"repl external:skip cluster"}} {
+# it with the full sync after that merge. Cluster A: R0. Cluster B: R1 (rejects SETNX) and its replica R2.
+mm_start_two_clusters_nodes 1 0 1 1 {} {tags {"repl external:skip cluster"}} {
     test "MM cluster link reject: a frame of a peer cluster that the receiver rejects again after a re-send is skipped with its ACK, and a merge of the sender brings its key" {
+        R 1 DEBUG MM-FRAME-REJECT setnx
         R 2 READONLY
         R 0 SET clrej:before v
         wait_for_condition 100 100 {[R 1 GET clrej:before] eq {v}} else { fail "R1 does not get the writes of cluster A" }

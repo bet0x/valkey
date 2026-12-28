@@ -779,13 +779,14 @@ tags {"multimaster external:skip cluster"} {
     }
 }
 
-# A frame of a writer client that the primary rejects (here a command that the primary renamed) is skipped by the
+# A frame of a writer client that the primary rejects (here DEBUG MM-FRAME-REJECT) is skipped by the
 # primary after a re-send, with its ACK. No node of the shard can apply the write, so the writer replica drops the
 # frame (no wait for its echo) and does a full sync from its primary: the shard and the peer cluster converge without
-# the key. Cluster A: R0 (renamed SETNX) and the writer replica R1. Cluster B: R2.
+# the key. Cluster A: R0 (rejects SETNX) and the writer replica R1. Cluster B: R2.
 tags {"multimaster external:skip cluster"} {
-    mm_start_two_clusters_nodes 1 1 1 0 {0 {rename-command {SETNX mmrenamedsetnx}}} {} {
+    mm_start_two_clusters_nodes 1 1 1 0 {} {} {
         test "MM writer replica: a frame that the primary rejects again after a re-send is dropped, and the replica does a full sync from its primary" {
+            R 0 DEBUG MM-FRAME-REJECT setnx
             R 1 READONLY
             mm_wr_on {1}
             set w [mm_wr_client 1]

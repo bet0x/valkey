@@ -1411,7 +1411,7 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
     origin), `mm_data_tag_caps` (covers of a replica lowered by its tags for a filtered RDB or `MM-SWITCH`), and
     `data_gen` and `data_boot` (the tag of the origin) in each `mm_origin_<n>` line.
     Rejected frame: a frame of the stream of the primary that is not valid on the node (for example a command that
-    the node renamed or does not know, a module or a database that it does not have, a payload that does not apply)
+    the node does not know, a module or a database that it does not have, a payload that does not apply)
     is not applied, does not count as processed, and does not go into the stream of the node, so its replicas never
     get it. The first reject closes the primary link before the frame, and the partial sync sends it again (a frame
     that failed for a short time applies then; log "... is not valid on this node ... the primary sends it again",
@@ -1422,8 +1422,16 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
     session a full sync with merge from the primary). The merge changes data, so the replicas of the node do a full
     sync and get the keys. The frame does not come again, so a frame that is always rejected does not loop. A node in
     cluster mode, a plain replica, or a node whose primary is not a configured upstream does a full sync from the
-    primary in place of the session. Fix the cause (for example the same `rename-command` and modules on all nodes):
+    primary in place of the session. Fix the cause (for example the same modules on all nodes):
     each new write of such a command costs a re-send and a merge session.
+    `rename-command` is a local choice of a node: it changes the names that the clients of the node use, not the
+    names in the frames, merges and AOF of multi-master. A frame names each command by its original name (a write
+    of a renamed command on this node goes to the peers with the original name), and a node applies the frames, the
+    merge steps and its AOF records by the original names also when it renamed or removed the command. A peer link
+    is a replication link: a renamed or removed command does not stop the writes of the peers, so limit the
+    replication commands (`REPLCONF`, `RREPLAY`) with ACL. The top-level commands of the links (`RREPLAY`,
+    `MMPUBLISH`, `REPLCONF`) keep the upstream rule: rename them and the node does not have them, as an older
+    version.
     The same rule applies to a frame on the forward link of a peer (the peer keeps the frame in its replay queue until
     the ACK and sends it again on each new link, so before the rule such a frame closed the link at each reconnect and
     the frames after it never came). The first reject closes the link before the frame, and the peer sends it again
@@ -1974,15 +1982,15 @@ How it works:
   crash of the replica, after that timeout or with `SHUTDOWN NOW` are lost (the log shows their count).
 - With `mm-max-clock-skew`, a writer replica compares its wall clock with the clock of its primary, and refuses the
   writes of its writer clients (`-MMCLOCKSKEW`) while the skew is larger.
-- A write of a writer client that the primary rejects (a command that the primary renamed or does not know, a module
+- A write of a writer client that the primary rejects (a command that the primary does not know, a module
   that it does not have, a payload that does not apply) follows the rule of a rejected frame (section 7): the first
   reject closes the writer link and the replica sends the frame again; the same frame rejected again is skipped by
   the primary with its ACK (`mm_link_rejects` on the primary). No node of the shard can apply the write, and the
   replica cannot serve a merge, so the write is dropped like a write that the primary refuses: the replica logs
   "Writer replica: node ... rejects the frame ... of a writer client of this node also after a re-send ... it is
   dropped" (`mm_cluster_writer_rejected`), does not keep the frame for its echo or for a failover, and does a full
-  sync from its primary, so it does not keep the key of the write. Use the same `rename-command` and modules on all
-  nodes of a cluster: the client got its reply before the primary saw the write.
+  sync from its primary, so it does not keep the key of the write. Use the same modules on all nodes of a cluster:
+  the client got its reply before the primary saw the write.
 
 INFO fields (section `multimaster`): `mm_cluster_writer`, `mm_cluster_writer_ready`, `mm_cluster_writer_frames`,
 `mm_cluster_writer_queued`, `mm_cluster_writer_parked`, `mm_cluster_writer_moved`, `mm_cluster_writer_split` (writes

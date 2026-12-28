@@ -255,6 +255,11 @@ start_server [list overrides {save {} appendonly yes auto-aof-rewrite-percentage
     }
 
     test {MM rename-command: the AOF of a node with renamed commands loads after a rewrite and new writes} {
+        wait_for_condition 100 50 {
+            [status $nodeB aof_rewrite_in_progress] == 0 && [status $nodeB aof_rewrite_scheduled] == 0
+        } else {
+            fail "the AOF rewrite after the full sync does not end"
+        }
         $nodeB bgrewriteaof
         waitForBgrewriteaof $nodeB
         $nodeA del m:str

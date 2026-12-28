@@ -598,6 +598,9 @@ void debugCommand(client *c) {
             "    Multi-master: drop the next <count> frames of the replication stream of the primary without a process (a stream that",
             "    does not bring them), as a lost frame: from the first dropped frame on, the stream of the primary raises no data",
             "    cover until the next full sync. 0: off.",
+            "MM-FRAME-REJECT <command>",
+            "    Multi-master: a peer frame with a command of this original name is not valid on this node, as a command that",
+            "    this node does not have (an older version or a missing module). An empty name: off.",
             "MM-KEYCLOCK-DROP <key> [<key> ...]",
             "    Multi-master: remove the key clocks of existing keys of the current database, as the load of an RDB of an older",
             "    version that a save cut to its newest key clocks. Returns the count of removed key clocks.",
@@ -885,6 +888,10 @@ void debugCommand(client *c) {
             return;
         }
         server.debug_mm_merge_load_delay = (int)ms;
+        addReply(c, shared.ok);
+    } else if (!strcasecmp(objectGetVal(c->argv[1]), "mm-frame-reject") && c->argc == 3) {
+        sdsfree(server.debug_mm_frame_reject);
+        server.debug_mm_frame_reject = sdslen(objectGetVal(c->argv[2])) ? sdsdup(objectGetVal(c->argv[2])) : NULL;
         addReply(c, shared.ok);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "mm-stream-drop") && c->argc == 3) {
         long long count;

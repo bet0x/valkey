@@ -329,7 +329,7 @@ proc mm_start_two_clusters {pa ra pb rb options code {connect 1}} {
 }
 
 # As mm_start_two_clusters, with more overrides for some nodes: node_overrides is a dict of R index to a list of
-# overrides (for example a rename-command on one node). options must not have overrides.
+# overrides (for example a loadmodule on one node). options must not have overrides.
 proc mm_start_two_clusters_nodes {pa ra pb rb node_overrides options code {connect 1}} {
     set n [expr {$pa + $ra + $pb + $rb}]
     set overrides [list cluster-enabled yes cluster-ping-interval 100 cluster-node-timeout 3000 \

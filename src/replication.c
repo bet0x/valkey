@@ -33072,6 +33072,18 @@ static int rreplayBatchPayloadApplies(struct serverCommand *cmd, robj **argv, in
     return 1;
 }
 
+/* The command of the payload of a peer frame, by its original name first (lookupCommandOriginalFirst()): the names in a
+ * frame are the names of the origin, and a rename-command of this node does not change them. NULL for a command that
+ * this node does not have, and for the command of DEBUG MM-FRAME-REJECT. */
+static struct serverCommand *rreplayFrameCommand(robj **argv, int argc) {
+    struct serverCommand *cmd = lookupCommandOriginalFirst(argv, argc);
+    if (cmd && server.debug_mm_frame_reject) {
+        struct serverCommand *top = cmd->parent ? cmd->parent : cmd;
+        if (!strcasecmp(top->fullname, server.debug_mm_frame_reject)) return NULL;
+    }
+    return cmd;
+}
+
 /* Apply a batch frame: RREPLAY <origin> <dbid> <replay-id> <mvcc-ts> MULTI <n> [<dbid> <mvcc-ts> <argc> <command> [arg ...]] ...
  * A batch is the write commands of one transaction or one script of the origin. All commands are checked first (also
  * rreplayBatchPayloadApplies()), then applied in this call, so no other client sees a part of the batch. A batch thus
@@ -33113,7 +33125,7 @@ static int rreplayApplyBatch(client *c, const char *origin_uuid, unsigned long l
             return RREPLAY_APPLY_ERR;
         }
         pos += 3;
-        struct serverCommand *cmd = lookupCommandOriginalFirst(c->argv + pos, (int)argc);
+        struct serverCommand *cmd = rreplayFrameCommand(c->argv + pos, (int)argc);
         sds err = NULL;
         if (cmd == NULL || !commandCheckArity(cmd, (int)argc, &err) || !rreplayPayloadIsValid(cmd, c->argv + pos, (int)argc)) {
             serverLog(LL_WARNING, "Invalid RREPLAY batch: command %lld is not valid%s%s", i, err ? ": " : "", err ? err : "");
@@ -34112,7 +34124,7 @@ void rreplayCommand(client *c) {
             return;
         goto relay;
     }
-    struct serverCommand *payload_cmd = lookupCommandOriginalFirst(payload_argv, payload_argc);
+    struct serverCommand *payload_cmd = rreplayFrameCommand(payload_argv, payload_argc);
     if (!payload_cmd) {
         serverLog(LL_WARNING, "Invalid RREPLAY from primary: unknown command '%s'",
                   (char *)objectGetVal(payload_argv[0]));
