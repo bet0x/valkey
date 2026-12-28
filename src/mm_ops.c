@@ -420,7 +420,7 @@ static robj *mmoCmdObj(int cmd) {
 /* The command of a partial write (the inner command: name, key, arguments), or -1. */
 static int mmoCmdOf(robj **in, int inc) {
     if (!strcasecmp(objectGetVal(in[0]), "HLLMERGE")) return MMO_CMD_HLLMERGE;
-    struct serverCommand *cmd = lookupCommand(in, inc);
+    struct serverCommand *cmd = lookupCommandOriginalFirst(in, inc);
     if (cmd == NULL) return -1;
     void (*p)(client *) = cmd->proc;
     void (*procs[MMO_CMD_HLLMERGE])(client *) = {appendCommand, setrangeCommand, setbitCommand, bitfieldCommand,
@@ -1145,7 +1145,7 @@ static int mmoInnerKind(robj **in, int inc, sds *elem) {
     for (int i = 0; i < inc; i++)
         if (!sdsEncodedObject(in[i])) return -1;
     if (!strcasecmp(objectGetVal(in[0]), "HLLMERGE")) return inc == 3 ? MMO_STRING : -1;
-    struct serverCommand *cmd = lookupCommand(in, inc);
+    struct serverCommand *cmd = lookupCommandOriginalFirst(in, inc);
     if (cmd == NULL || !commandCheckArity(cmd, inc, NULL)) return -1;
     void (*p)(client *) = cmd->proc;
     if (p == appendCommand || p == setrangeCommand || p == setbitCommand || p == bitfieldCommand || p == pfaddCommand ||
@@ -1416,7 +1416,7 @@ static void mmoEnd(mmoCtx *ctx) {
 /* Run a command on a fake client with no propagation. Return 1 if it changed the data set. argv is not owned: an
  * argument that the command can encode is copied (ownEncodableStringArgs()). */
 static int mmoCall(int dbid, robj **argv, int argc) {
-    struct serverCommand *cmd = lookupCommand(argv, argc);
+    struct serverCommand *cmd = lookupCommandOriginalFirst(argv, argc);
     if (cmd == NULL) return 0;
     client *c = createClient(NULL);
     c->raw_flag1 = 0;

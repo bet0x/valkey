@@ -1132,7 +1132,7 @@ int replicationMMDerivedPropagate(int dbid, robj **argv, int argc, int target, i
     if (propagating || server.loading || server.rreplay_exec_depth > 0 || argc < 2) return 0;
     client *cc = server.current_client;
     if (cc && (cc->flag.primary || cc->flag.replica || cc->slot_migration_job || cc->id == CLIENT_ID_AOF)) return 0;
-    struct serverCommand *cmd = lookupCommand(argv, argc);
+    struct serverCommand *cmd = lookupCommandOrOriginal(argv, argc);
     if (!mmDerivedWrite(cmd, argv, argc)) return 0;
     propagating++;
     uint64_t ts = server.mm_op_ts ? server.mm_op_ts : replicationMMNextLocalClock();
@@ -1186,7 +1186,7 @@ int replicationMMCommandCannotReplicate(struct serverCommand *cmd) {
 static int mmFuncIsWriteCommand(robj **argv, int argc) {
     if (!server.active_replica || !server.multi_master || argc < 2) return 0;
     if (strcasecmp(objectGetVal(argv[0]), "function") != 0) return 0;
-    struct serverCommand *cmd = lookupCommand(argv, argc);
+    struct serverCommand *cmd = lookupCommandOriginalFirst(argv, argc);
     if (cmd == NULL) return 0;
     return cmd->proc == functionLoadCommand || cmd->proc == functionDeleteCommand ||
            cmd->proc == functionFlushCommand || cmd->proc == functionRestoreCommand;
@@ -13152,7 +13152,7 @@ static robj **mvccBuildFreshPathHashPayload(struct serverCommand **cmdp, robj **
         freeOwnedArgvVector(out, o);
         return NULL;
     }
-    *cmdp = lookupCommandByCString(del ? "phdel" : "phmset");
+    *cmdp = lookupOriginalCommandByCString(del ? "phdel" : "phmset");
     *out_argc = o;
     return out;
 }
@@ -13211,7 +13211,7 @@ static robj **mvccBuildFreshElementPayload(struct serverCommand **cmdp, robj **a
     if (cmd->proc == hsetnxCommand) {
         decrRefCount(out[0]);
         out[0] = createStringObject("HSET", 4);
-        *cmdp = lookupCommandByCString("hset");
+        *cmdp = lookupOriginalCommandByCString("hset");
     }
     if (cmd->proc == xaddCommand) {
         int nf = (argc - first - 1) / 2;
@@ -13227,7 +13227,7 @@ static robj **mvccBuildFreshElementPayload(struct serverCommand **cmdp, robj **a
             incrRefCount(x[4 + j]);
         }
         freeOwnedArgvVector(out, n);
-        *cmdp = lookupCommandByCString("mvccxadd");
+        *cmdp = lookupOriginalCommandByCString("mvccxadd");
         *out_argc = 4 + nf * 2;
         return x;
     }
@@ -13264,7 +13264,7 @@ static void mvccExecLocal(int dbid, robj **argv, int argc) {
         decrRefCount(argv[i]);
         argv[i] = decoded;
     }
-    struct serverCommand *cmd = lookupCommand(argv, argc);
+    struct serverCommand *cmd = lookupCommandOriginalFirst(argv, argc);
     client *c = cmd ? createClient(NULL) : NULL;
     if (c == NULL) {
         freeOwnedArgvVector(argv, argc);
@@ -13927,7 +13927,7 @@ void replicationMVCCKeyExpireDeleted(int dbid, robj *keyobj, long long when) {
     uint64_t ts = mmExpireClock(when);
     if (!mvccKeyIsFresh(dbid, keyobj, ts, "")) return;
     robj *argv[2] = {shared.del, keyobj};
-    mvccStampCommandKeys(lookupCommand(argv, 2), argv, 2, dbid, ts, "", NULL);
+    mvccStampCommandKeys(lookupCommandOriginalFirst(argv, 2), argv, 2, dbid, ts, "", NULL);
 }
 
 /* Send an expire of this node (the key reached its absolute TTL when, in ms) to the peers as an MMEXPIRED frame, so that
@@ -18308,7 +18308,7 @@ static void mvccStampFoldClock(int dbid, robj *key, uint64_t ts, const char *tie
     robj **argv = mvccArgv(argc, del ? "DEL" : "RESTORE", name);
     decrRefCount(name);
     if (!del) argv[2] = createStringObject("0", 1);
-    mvccStampCommandKeys(lookupCommand(argv, argc), argv, argc, dbid, ts, tie_break, NULL);
+    mvccStampCommandKeys(lookupCommandOriginalFirst(argv, argc), argv, argc, dbid, ts, tie_break, NULL);
     freeOwnedArgvVector(argv, argc);
     if (del && exists) mvccMarkKeyClockMadeOver(dbid, key);
     mvccClockRaise(ts);
@@ -19668,7 +19668,7 @@ static robj **mvccUnconditionalPayload(struct serverCommand **cmdp, robj **argv,
         robj **out = cloneArgvWithRef(argv, argc);
         decrRefCount(out[0]);
         out[0] = set ? createStringObject("SET", 3) : createStringObject("MSET", 4);
-        *cmdp = lookupCommandByCString(set ? "set" : "mset");
+        *cmdp = lookupOriginalCommandByCString(set ? "set" : "mset");
         *out_argc = argc;
         return out;
     }
@@ -23885,7 +23885,7 @@ static int mmKeySlot(robj *key) {
  * key that this node does not own, or -1. */
 static int mmCommandSlot(robj **argv, int argc, int *foreign) {
     if (foreign) *foreign = -1;
-    struct serverCommand *cmd = lookupCommand(argv, argc);
+    struct serverCommand *cmd = lookupCommandOriginalFirst(argv, argc);
     if (cmd == NULL || mvccIsFlushCommand(cmd)) return MM_SLOT_NONE;
     getKeysResult result;
     initGetKeysResult(&result);
@@ -26297,7 +26297,7 @@ static void mmWriterDropForeignKeys(sds frame) {
         if (ops[i].slot == MM_SLOT_NONE || dbid < 0 || dbid >= server.dbnum || server.db[dbid] == NULL) continue;
         serverDb *db = server.db[dbid];
         robj **cargv = argv + ops[i].pos;
-        struct serverCommand *cmd = lookupCommand(cargv, ops[i].argc);
+        struct serverCommand *cmd = lookupCommandOriginalFirst(cargv, ops[i].argc);
         if (cmd == NULL) continue;
         getKeysResult result;
         initGetKeysResult(&result);
@@ -26940,7 +26940,7 @@ static void mmWriterResetFrameKeys(robj **argv, int argc) {
         if (ops[i].head >= 0 && getLongLongFromObject(argv[ops[i].head], &dbid) != C_OK) continue;
         if (ops[i].slot == MM_SLOT_NONE || dbid < 0 || dbid >= server.dbnum) continue;
         robj **cargv = argv + ops[i].pos;
-        struct serverCommand *cmd = lookupCommand(cargv, ops[i].argc);
+        struct serverCommand *cmd = lookupCommandOriginalFirst(cargv, ops[i].argc);
         if (cmd == NULL) continue;
         getKeysResult result;
         initGetKeysResult(&result);
@@ -29627,10 +29627,30 @@ static int mmFeedSplitBySlot(int dictid, struct serverCommand *cmd, robj **argv,
     return 1;
 }
 
+static void rreplayFeedPayload(int dictid, struct serverCommand *payload_cmd, robj **argv, int argc);
+
+/* Send a command that this node propagates to the peers. argv names the command as a client or the server wrote it:
+ * its current name (rename-command) or its original name. The frame of a write carries the original name, because
+ * rename-command is a local choice: a peer can have other renames, and it resolves frames by the original names. */
 void replicationFeedPrimaryWithRReplay(int dictid, robj **argv, int argc) {
     if (dictid < 0 || argv == NULL || argc <= 0) return;
 
-    struct serverCommand *payload_cmd = lookupCommand(argv, argc);
+    struct serverCommand *cmd = lookupCommandOrOriginal(argv, argc);
+    struct serverCommand *top = cmd && cmd->parent ? cmd->parent : cmd;
+    if (top == NULL || !(cmd->flags & CMD_WRITE) ||
+        (sdsEncodedObject(argv[0]) && !strcasecmp(objectGetVal(argv[0]), top->fullname))) {
+        rreplayFeedPayload(dictid, cmd, argv, argc);
+        return;
+    }
+    robj **named = cloneArgvWithRef(argv, argc);
+    decrRefCount(named[0]);
+    named[0] = createStringObject(top->fullname, sdslen(top->fullname));
+    rreplayFeedPayload(dictid, cmd, named, argc);
+    freeOwnedArgvVector(named, argc);
+}
+
+/* The frame of a command of this node (replicationFeedPrimaryWithRReplay()); payload_cmd is the command of argv. */
+static void rreplayFeedPayload(int dictid, struct serverCommand *payload_cmd, robj **argv, int argc) {
     robj **payload_argv = argv;
     int payload_argc = argc;
     int payload_owned = 0;
@@ -29674,7 +29694,7 @@ void replicationFeedPrimaryWithRReplay(int dictid, robj **argv, int argc) {
             return;
         }
         payload_owned = 1;
-        payload_cmd = lookupCommand(payload_argv, payload_argc);
+        payload_cmd = lookupCommandOriginalFirst(payload_argv, payload_argc);
     }
 
     const char *reason = NULL;
@@ -31934,7 +31954,7 @@ static int mvccExpireBeforeNewerWrite(int dbid, robj *keyobj) {
         }
     } else {
         robj *del[2] = {shared.del, keyobj};
-        void *ops = mmOpsSaveNewer(lookupCommand(del, 2), del, 2, dbid, at.ts, tb);
+        void *ops = mmOpsSaveNewer(lookupCommandOriginalFirst(del, 2), del, 2, dbid, at.ts, tb);
         mvccApplyOldKeyDelete(dbid, keyobj, at.ts, tb, -1);
         mmOpsRestoreNewer(ops);
         if (late && dbFind(db, objectGetVal(keyobj)) && getExpire(db, keyobj) == when) {
@@ -31986,7 +32006,7 @@ static int mvccExpireReplacedTtls(int dbid, robj *keyobj) {
         mstime_t snapshot = server.cmd_time_snapshot;
         server.cmd_time_snapshot = when;
         robj *del[2] = {shared.del, keyobj};
-        void *ops = mmOpsSaveNewer(lookupCommand(del, 2), del, 2, dbid, at.ts, tb);
+        void *ops = mmOpsSaveNewer(lookupCommandOriginalFirst(del, 2), del, 2, dbid, at.ts, tb);
         int done = mvccApplyOldKeyDelete(dbid, keyobj, at.ts, tb, -1);
         mmOpsRestoreNewer(ops);
         server.cmd_time_snapshot = snapshot;
@@ -32467,7 +32487,7 @@ static int mvccApplyStaleStringTTL(client *c, struct serverCommand *cmd, robj **
         int n = when == -1 ? 2 : 3;
         robj **ttl = mvccArgv(n, when == -1 ? "PERSIST" : "PEXPIREAT", argv[i]);
         if (when != -1) ttl[2] = createObject(OBJ_STRING, sdsfromlonglong(when));
-        if (rreplayApplyPayloadLWW(c, lookupCommand(ttl, n), ttl, n, dbid, ts, tie_break) == RREPLAY_APPLY_RELAY) applied = 1;
+        if (rreplayApplyPayloadLWW(c, lookupCommandOriginalFirst(ttl, n), ttl, n, dbid, ts, tie_break) == RREPLAY_APPLY_RELAY) applied = 1;
         freeOwnedArgvVector(ttl, n);
     }
     return applied;
@@ -32509,7 +32529,7 @@ static int mmFoldApply(client *c, robj **argv, int argc, long long dbid) {
         if (ttl) inner[5] = createStringObject("ABSTTL", 6);
     }
     if (c != NULL && argc == 6 && ttl == 0) mmOpsFoldPayload(argv[5]);
-    int r = rreplayApplyPayload(c, lookupCommand(inner, n), inner, n, dbid, (uint64_t)ts, objectGetVal(argv[3]));
+    int r = rreplayApplyPayload(c, lookupCommandOriginalFirst(inner, n), inner, n, dbid, (uint64_t)ts, objectGetVal(argv[3]));
     mmOpsFoldPayload(NULL);
     freeOwnedArgvVector(inner, n);
     return r;
@@ -32578,7 +32598,7 @@ static int mmExpiredApply(client *c, robj **argv, int argc, long long dbid) {
         return RREPLAY_APPLY_RELAY;
     }
     robj **inner = mvccArgv(2, "DEL", argv[1]);
-    int r = rreplayApplyPayload(c, lookupCommand(inner, 2), inner, 2, dbid, mmExpireClock(when), "");
+    int r = rreplayApplyPayload(c, lookupCommandOriginalFirst(inner, 2), inner, 2, dbid, mmExpireClock(when), "");
     freeOwnedArgvVector(inner, 2);
     return r == RREPLAY_APPLY_STALE ? rreplayUnchangedResult() : r;
 }
@@ -32602,7 +32622,7 @@ static int mvccApplySmove(client *c, robj **argv, long long dbid, uint64_t ts, c
         robj **op = mvccArgv(3, i == 1 ? "SREM" : "SADD", argv[i]);
         op[2] = argv[3];
         incrRefCount(argv[3]);
-        int ri = rreplayApplyPayload(c, lookupCommand(op, 3), op, 3, dbid, ts, tie_break);
+        int ri = rreplayApplyPayload(c, lookupCommandOriginalFirst(op, 3), op, 3, dbid, ts, tie_break);
         freeOwnedArgvVector(op, 3);
         if (ri == RREPLAY_APPLY_ERR) return ri;
         if (ri == RREPLAY_APPLY_RELAY) r = ri;
@@ -32628,7 +32648,7 @@ static int mvccApplyListMoveKept(client *c, struct serverCommand *cmd, robj **ar
     }
     int tail = cmd->proc == rpoplpushCommand || (argc > 3 && sdsEncodedObject(argv[3]) && !strcasecmp(objectGetVal(argv[3]), "RIGHT"));
     robj **pop = mvccArgv(2, tail ? "RPOP" : "LPOP", argv[1]);
-    int r = rreplayApplyPayloadLWW(c, lookupCommand(pop, 2), pop, 2, dbid, ts, tie_break);
+    int r = rreplayApplyPayloadLWW(c, lookupCommandOriginalFirst(pop, 2), pop, 2, dbid, ts, tie_break);
     freeOwnedArgvVector(pop, 2);
     return r == RREPLAY_APPLY_ERR ? r : RREPLAY_APPLY_RELAY;
 }
@@ -32702,7 +32722,7 @@ static int rreplayQueuePayload(client *c, struct serverCommand *cmd, robj **argv
  * notification of a replayed write or of a client write (mmOpsFlushPendingKey()). The state of the outer write (its
  * TTL note, its field TTL epoch and its list keys that wait for a base clock) stays apart from this payload. */
 int replicationMMApplyPendingWrite(robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break) {
-    struct serverCommand *cmd = lookupCommand(argv, argc);
+    struct serverCommand *cmd = lookupCommandOriginalFirst(argv, argc);
     sds note_key = mvcc_ttl_note.key;
     int note_dbid = mvcc_ttl_note.dbid;
     long long note_ttl = mvcc_ttl_note.ttl;
@@ -32931,7 +32951,7 @@ static int rreplayApplyBatch(client *c, const char *origin_uuid, unsigned long l
             return RREPLAY_APPLY_ERR;
         }
         pos += 3;
-        struct serverCommand *cmd = lookupCommand(c->argv + pos, (int)argc);
+        struct serverCommand *cmd = lookupCommandOriginalFirst(c->argv + pos, (int)argc);
         sds err = NULL;
         if (cmd == NULL || !commandCheckArity(cmd, (int)argc, &err) || !rreplayPayloadIsValid(cmd, c->argv + pos, (int)argc)) {
             serverLog(LL_WARNING, "Invalid RREPLAY batch: command %lld is not valid%s%s", i, err ? ": " : "", err ? err : "");
@@ -33930,7 +33950,7 @@ void rreplayCommand(client *c) {
             return;
         goto relay;
     }
-    struct serverCommand *payload_cmd = lookupCommand(payload_argv, payload_argc);
+    struct serverCommand *payload_cmd = lookupCommandOriginalFirst(payload_argv, payload_argc);
     if (!payload_cmd) {
         serverLog(LL_WARNING, "Invalid RREPLAY from primary: unknown command '%s'",
                   (char *)objectGetVal(payload_argv[0]));

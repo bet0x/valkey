@@ -2664,7 +2664,7 @@ int mmListNativePropagate(int dbid, robj **argv, int argc, int target, int slot)
     if (mml.propagating || server.loading || server.rreplay_exec_depth > 0 || argc < 2) return 0;
     client *cc = server.current_client;
     if (cc && (cc->flag.primary || cc->flag.replica || cc->slot_migration_job || cc->id == CLIENT_ID_AOF)) return 0;
-    struct serverCommand *cmd = lookupCommand(argv, argc);
+    struct serverCommand *cmd = lookupCommandOrOriginal(argv, argc);
     if (cmd == NULL || cmd->proc == listopCommand || !(cmd->flags & CMD_WRITE) || !(cmd->acl_categories & ACL_CATEGORY_LIST)) return 0;
     if (cmd->acl_categories & (ACL_CATEGORY_SET | ACL_CATEGORY_SORTEDSET | ACL_CATEGORY_HASH | ACL_CATEGORY_STRING | ACL_CATEGORY_STREAM))
         return 0;

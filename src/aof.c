@@ -2513,7 +2513,11 @@ err:
  *
  * With LOAD_CMD_SOURCE_INLINE_REPL the caller is replaying individual
  * replicated commands, so MULTI/EXEC are skipped rather than queued into a
- * transaction, and only commands a primary replicates are allowed. */
+ * transaction, and only commands a primary replicates are allowed.
+ *
+ * On a multi-master node a name that rename-command changed or removed is
+ * found by its original name too: the server writes internal commands by
+ * their original names. */
 loadCommandResult loadCommandFromArgv(client *fakeClient, robj **argv, int argc, loadCommandSource source, sds *err) {
     struct serverCommand *cmd;
 
@@ -2521,7 +2525,9 @@ loadCommandResult loadCommandFromArgv(client *fakeClient, robj **argv, int argc,
     fakeClient->argv = argv;
     fakeClient->argv_len = argc;
 
-    fakeClient->cmd = fakeClient->lastcmd = cmd = lookupCommand(argv, argc);
+    cmd = lookupCommand(argv, argc);
+    if (!cmd && server.active_replica && server.multi_master) cmd = lookupCommandOrOriginal(argv, argc);
+    fakeClient->cmd = fakeClient->lastcmd = cmd;
     if ((!cmd && !commandCheckExistence(fakeClient, err)) || (cmd && !commandCheckArity(cmd, argc, err))) {
         /* An unknown command's error text can echo user data; an arity error
          * cannot. Report them distinctly so the caller can redact. */

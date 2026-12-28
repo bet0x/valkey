@@ -3965,6 +3965,23 @@ struct serverCommand *lookupCommandOrOriginal(robj **argv, int argc) {
     return cmd;
 }
 
+/* Lookup the command in the original table first (names unaffected by the
+ * rename-command statement), then in the current table. Multi-master uses it
+ * for the command names that the server writes itself: its internal commands,
+ * the payloads of peer frames, merge steps and records. rename-command is a
+ * local choice of a node, so these names are the original names. */
+struct serverCommand *lookupCommandOriginalFirst(robj **argv, int argc) {
+    struct serverCommand *cmd = lookupCommandLogic(server.orig_commands, argv, argc, 0);
+
+    if (!cmd) cmd = lookupCommandLogic(server.commands, argv, argc, 0);
+    return cmd;
+}
+
+/* Lookup a command by its original name only (see lookupCommandOriginalFirst()). */
+struct serverCommand *lookupOriginalCommandByCString(const char *s) {
+    return lookupCommandByCStringLogic(server.orig_commands, s);
+}
+
 /* Determines if commands on this client are replicated from some source */
 int isReplicatedClient(client *c) {
     return c->flag.primary || (c->slot_migration_job && isImportSlotMigrationJob(c->slot_migration_job));
