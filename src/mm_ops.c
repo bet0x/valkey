@@ -2303,8 +2303,9 @@ static sds mmoGetStr(mmoReader *r, int optional) {
     return s;
 }
 
-/* Decode one entry and check it. The undo bytes of a string range must be in the old value. A write past the end of the
- * old value (SETRANGE, SETBIT, BITFIELD) has no undo bytes, and its offset is after the old length. */
+/* Decode one entry and check it. Its clock is not above MVCC_CLOCK_MAX. The undo bytes of a string range must be in the
+ * old value. A write past the end of the old value (SETRANGE, SETBIT, BITFIELD) has no undo bytes, and its offset is
+ * after the old length. */
 static mmoEntry *mmoDecodeEntry(mmoReader *r) {
     uint64_t ts = mmoGet(r, 8);
     sds tb = mmoGetStr(r, 0);
@@ -2344,7 +2345,7 @@ static mmoEntry *mmoDecodeEntry(mmoReader *r) {
     if (kind >= 0 && mmoEntrySetCommand(en, argv, got) != C_OK) kind = -1;
     for (int i = 0; i < got; i++) decrRefCount(argv[i]);
     zfree(argv);
-    int valid = r->ok && kind == en->kind && (kind == MMO_STRING ? en->elem == NULL : (en->elem && elem && sdscmp(en->elem, elem) == 0));
+    int valid = r->ok && en->ts <= MVCC_CLOCK_MAX && kind == en->kind && (kind == MMO_STRING ? en->elem == NULL : (en->elem && elem && sdscmp(en->elem, elem) == 0));
     if ((en->flags & MMO_EXPIRED) && mmoDump(en) == NULL) valid = 0;
     if ((en->flags & MMO_CHANGED) && (en->flags & MMO_EXISTED) && !(en->flags & (MMO_DELTA | MMO_HLLRUN)) && en->bytes == NULL) valid = 0;
     if ((en->flags & MMO_HLLRUN) && !mmoPlainHll(en)) valid = 0;
@@ -3442,11 +3443,12 @@ int mmOpsIsOp(struct serverCommand *cmd) {
     return cmd && cmd->proc == mmopCommand;
 }
 
-/* Parse MMOP <key> <ts> <origin> <command> <args...>. Return the entry, or NULL if it is not valid. */
+/* Parse MMOP <key> <ts> <origin> <command> <args...>: ts is a valid clock (mvccClockValid()). Return the entry, or NULL
+ * if it is not valid. */
 static mmoEntry *mmoParse(robj **argv, int argc) {
     if (argc < 5) return NULL;
     long long ts;
-    if (getLongLongFromObject(argv[2], &ts) != C_OK || ts <= 0) return NULL;
+    if (getLongLongFromObject(argv[2], &ts) != C_OK || ts <= 0 || (uint64_t)ts > MVCC_CLOCK_MAX) return NULL;
     int inc = argc - 3;
     robj **in = zmalloc(sizeof(robj *) * inc);
     in[0] = getDecodedObject(argv[4]);

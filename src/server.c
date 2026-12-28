@@ -7252,6 +7252,8 @@ static sds genMultiMasterInfoString(sds info) {
             "mm_publish_sent:%llu\r\n", server.mm_publish_sent,
             "mm_publish_received:%llu\r\n", server.mm_publish_received,
             "mm_publish_copies:%llu\r\n", server.mm_publish_copies));
+    info = sdscatprintf(info, "mvcc_bad_clock_frames:%llu\r\nmvcc_bad_clocks:%llu\r\n", server.mvcc_bad_clock_frames,
+                        server.mvcc_bad_clocks);
     info = sdscatprintf(info, "mm_merge_filter_gc_holds:%llu\r\n", server.mm_merge_filter_gc_holds);
     info = sdscatprintf(info, "mm_merge_elems_moved:%llu\r\n", server.mm_merge_elems_moved);
     info = sdscatprintf(info, "mm_merge_elems_decoded:%llu\r\n", server.mm_merge_elems_decoded);

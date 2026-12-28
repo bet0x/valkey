@@ -2127,6 +2127,12 @@ typedef struct rdbSaveInfo {
 } rdbSaveInfo;
 
 #define MVCC_CLOCK_AHEAD_WARN_US 1000000
+/* The highest valid MVCC clock. A clock is the time in microseconds with a logical counter in the low digits
+ * (mvccNextLocalClock()), so a real clock is far below this bound (about the year 146000). The frames, the AOF and
+ * MVCCSTATE carry a clock as a signed 64-bit number, and the code adds counters and margins to clocks: the space above
+ * the bound keeps these values in range. A clock from a frame, an RDB, an AOF, MVCCSTATE or MVCCRESTORE above the
+ * bound is not valid (mvccClockValid()) and is refused. */
+#define MVCC_CLOCK_MAX ((uint64_t)(LLONG_MAX / 2))
 #define RDB_SAVE_INFO_INIT {-1, 0, "0000000000000000000000000000000000000000", -1, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL}
 
 struct malloc_stats {
@@ -2843,6 +2849,8 @@ struct valkeyServer {
     unsigned long long stat_mm_stream_tag_conflicts;             /* Known origins with the same stream tag as this node. */
     unsigned long long mvcc_type_conflicts;                      /* Replayed writes to a key of another type, resolved with LWW. */
     unsigned long long mvcc_clock_ahead_frames;                  /* Frames with a clock more than MVCC_CLOCK_AHEAD_WARN_US ahead of the local time. */
+    unsigned long long mvcc_bad_clock_frames;                    /* RREPLAY frames refused for a clock that is not valid (mvccClockValid()). */
+    unsigned long long mvcc_bad_clocks;                          /* Clock inputs refused as not valid: frames, RDB, AOF, MVCCSTATE, MVCCRESTORE, REPLCONF. */
     dict *mm_origin_progress;                                    /* Progress of each origin on this node. Key: origin ID, value: mmOriginProgress (replication.c). */
     dict *mm_applied;                                            /* Highest replay id that this node processed for each other origin. Key: origin ID, value: uint64_t pointer. */
     unsigned long long mm_applied_own;                           /* Highest replay id of a frame of this node, for the current origin ID. */
@@ -4345,6 +4353,13 @@ void replicationMMClockRaise(uint64_t clock);
 int replicationMMExpireHeld(serverDb *db, robj *key);
 /* The clock of the expire of a key with the absolute TTL when (ms): the last microsecond of the millisecond when. A key is
  * expired when the time is after when (timestampIsExpired()), so a write with a clock in the millisecond when was for the key. */
+/* Return 1 if ts is a valid MVCC clock: 1 to MVCC_CLOCK_MAX. */
+static inline int mvccClockValid(uint64_t ts) {
+    return ts > 0 && ts <= MVCC_CLOCK_MAX;
+}
+int mvccClockFromObject(robj *o, uint64_t *ts, int zero_ok);
+int mvccClockFromString(const char *s, size_t len, uint64_t *ts, int zero_ok);
+void mvccClockBadInput(const char *what, const char *value);
 static inline uint64_t mmExpireClock(long long when) {
     return (uint64_t)when * 1000 + 999;
 }

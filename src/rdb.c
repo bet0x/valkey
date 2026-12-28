@@ -1664,6 +1664,31 @@ static int mvccSaveKeyClockCompat(rio *rdb, unsigned long id, sds key, uint64_t 
     return rc == -1 ? -1 : 0;
 }
 
+/* A clock of the AUX field name of an RDB that is not a valid MVCC clock (mvccClockValid()): the RDB is not valid and
+ * the load stops (mvcc_bad_clocks). */
+static void rdbBadMVCCClock(const char *name, const char *value) {
+    server.mvcc_bad_clocks++;
+    serverLog(LL_WARNING, "The RDB is not valid: the clock '%.40s' of the AUX field %s is not a valid MVCC clock (1 to %llu, mvcc_bad_clocks). The load stops.",
+              value, name, (unsigned long long)MVCC_CLOCK_MAX);
+}
+
+/* rdbBadMVCCClock() for the binary clock ts. Return C_ERR. */
+static int rdbBadMVCCClockBin(const char *name, uint64_t ts) {
+    char buf[LONG_STR_SIZE];
+    ull2string(buf, sizeof(buf), ts);
+    rdbBadMVCCClock(name, buf);
+    return C_ERR;
+}
+
+/* Read the clock of the AUX field auxkey with the value auxval: a decimal clock from 0 to MVCC_CLOCK_MAX. Return C_ERR
+ * after rdbBadMVCCClock() for another value. */
+static int rdbLoadAuxMVCCClock(robj *auxkey, robj *auxval, uint64_t *ts) {
+    sds v = objectGetVal(auxval);
+    if (mvccClockFromString(v, sdslen(v), ts, 1) == C_OK) return C_OK;
+    rdbBadMVCCClock(objectGetVal(auxkey), v);
+    return C_ERR;
+}
+
 /* Add a key clock of an RDB to the key clocks of the load. Of two clocks of one key the newer one stays. Return 1 if
  * the key had no clock in the load before. */
 static int rdbSaveInfoAddMVCCKeyClock(rdbSaveInfo *rsi, const char *key, size_t len, uint64_t ts) {
@@ -1702,6 +1727,7 @@ static int rdbLoadMVCCKeyClockBatch(rdbSaveInfo *rsi, sds raw) {
         size_t tblen = tb ? tb - 1 : 0;
         if ((size_t)(end - p) < keylen || (size_t)(end - p) - keylen < tblen) return C_ERR;
         uint64_t ts = ntohu64(ts_be), term = 0;
+        if (ts > MVCC_CLOCK_MAX) return rdbBadMVCCClockBin("mvcc-kc", ts);
         if (ts > rsi->mvcc_clock) rsi->mvcc_clock = ts;
         int added;
         const char *tie_break = replicationMMKeyClockLoadEntry(rsi->mvcc_key_clock, p, keylen, ts, tb ? p + keylen : NULL,
@@ -4379,19 +4405,20 @@ static int rdbLoadAuxFieldInfo(rdbSaveInfo *rsi, robj *auxkey, robj *auxval) {
     } else if (!strcasecmp(objectGetVal(auxkey), "mm-replay-seq")) {
         if (rsi) rsi->rreplay_seq = strtoull(objectGetVal(auxval), NULL, 10);
     } else if (!strcasecmp(objectGetVal(auxkey), "mm-gc-high")) {
-        replicationMMGcHighLoad(strtoull(objectGetVal(auxval), NULL, 10));
+        uint64_t high;
+        if (rdbLoadAuxMVCCClock(auxkey, auxval, &high) != C_OK) return -1;
+        replicationMMGcHighLoad(high);
     } else if (!strcasecmp(objectGetVal(auxkey), "mm-filtered")) {
         replicationMMMergeFilteredNote(objectGetVal(auxval));
     } else if (!strcasecmp(objectGetVal(auxkey), "mm-frame-clock")) {
         if (rsi) {
-            rsi->mm_frame_clock = strtoull(objectGetVal(auxval), NULL, 10);
+            if (rdbLoadAuxMVCCClock(auxkey, auxval, &rsi->mm_frame_clock) != C_OK) return -1;
             rsi->mm_frame_clock_set = 1;
         }
     } else if (!strcasecmp(objectGetVal(auxkey), "mvcc-clock")) {
-        if (rsi) {
-            long long mvcc_clock_ll = strtoll(objectGetVal(auxval), NULL, 10);
-            if (mvcc_clock_ll > 0) rsi->mvcc_clock = (uint64_t)mvcc_clock_ll;
-        }
+        uint64_t clock = 0;
+        if (rsi && rdbLoadAuxMVCCClock(auxkey, auxval, &clock) != C_OK) return -1;
+        if (rsi && clock > 0) rsi->mvcc_clock = clock;
     } else if (!strcasecmp(objectGetVal(auxkey), "repl-masters-count")) {
         if (rsi) {
             long long count = strtoll(objectGetVal(auxval), NULL, 10);
@@ -4520,7 +4547,7 @@ static int rdbLoadAuxFieldInfo(rdbSaveInfo *rsi, robj *auxkey, robj *auxval) {
             listAddNodeTail(rsi->mm_gcmarks_aux, sdsdup(objectGetVal(auxval)));
         }
     } else if (!strcasecmp(objectGetVal(auxkey), "mm-ops-floor")) {
-        if (rsi) rsi->mm_ops_floor = strtoull(objectGetVal(auxval), NULL, 10);
+        if (rsi && rdbLoadAuxMVCCClock(auxkey, auxval, &rsi->mm_ops_floor) != C_OK) return -1;
     } else if (!strncasecmp(objectGetVal(auxkey), "mm-ops-", 7)) {
         if (rsi) {
             if (rsi->mm_ops_aux == NULL) rsi->mm_ops_aux = listCreate();
@@ -4547,6 +4574,7 @@ static int rdbLoadAuxFieldInfo(rdbSaveInfo *rsi, robj *auxkey, robj *auxval) {
             rsi->mvcc_kc_no_bulk = 1;
             uint64_t ts_be = 0;
             memcpy(&ts_be, raw, sizeof(ts_be));
+            if (ntohu64(ts_be) > MVCC_CLOCK_MAX) return rdbBadMVCCClockBin("mvcc-key", ntohu64(ts_be));
             rdbSaveInfoAddMVCCKeyClock(rsi, raw + sizeof(uint64_t), sdslen(raw) - sizeof(uint64_t), ntohu64(ts_be));
         }
     } else {

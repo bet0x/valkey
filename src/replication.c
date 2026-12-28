@@ -3602,6 +3602,7 @@ void replicationApplyRdbUpstreamRuntimeState(const rdbSaveInfo *rsi) {
 }
 
 static void mvccLoadRdbElemsAndFlush(const rdbSaveInfo *rsi, int merge);
+static void mvccClockRaise(uint64_t ts);
 static void mvccMergeNoteChange(void);
 static void mvccMergeNoteChanges(unsigned long n);
 static void mvccMergeNoteStateChange(int removable);
@@ -3757,9 +3758,7 @@ static void mvccApplyRdbState(const rdbSaveInfo *rsi) {
     server.mvcc_clock = 0;
 
     if (rsi == NULL) return;
-    if (rsi->mvcc_clock > server.mvcc_clock) {
-        server.mvcc_clock = rsi->mvcc_clock;
-    }
+    mvccClockRaise(rsi->mvcc_clock);
     if (rsi->mvcc_key_clock == NULL) {
         mvccLoadRdbElemsAndFlush(rsi, 0);
         return;
@@ -3775,7 +3774,7 @@ static void mvccApplyRdbState(const rdbSaveInfo *rsi) {
         mvccKeyClockEntry *dst = mvccKcGet(server.mvcc_key_clock, key, sdslen(key));
         if (!dst->has_clock || src->clock > dst->clock) mvccKcSetClock(server.mvcc_key_clock, dst, src->clock);
         if (src->tie_break) mvccKcCopyTie(server.mvcc_key_clock, dst, src->tie_break);
-        if (src->clock > server.mvcc_clock) server.mvcc_clock = src->clock;
+        mvccClockRaise(src->clock);
     }
     mvccLoadRdbElemsAndFlush(rsi, 0);
 }
@@ -3830,7 +3829,8 @@ static void mvccLoadRdbOpsStates(const rdbSaveInfo *rsi) {
 }
 
 /* Decode the GC marks of an RDB (mm-gcmarks-N AUX fields: u32 length, composed key, u64 clock, each big endian) and call
- * fn for each. Return the number of fields that are not valid. */
+ * fn for each. A clock above MVCC_CLOCK_MAX makes the rest of the field not valid. Return the number of fields that are
+ * not valid. */
 static unsigned long mvccGcMarksAuxDecode(const rdbSaveInfo *rsi, void (*fn)(const char *mk, size_t len, uint64_t ts)) {
     if (rsi == NULL || rsi->mm_gcmarks_aux == NULL) return 0;
     unsigned long bad = 0;
@@ -3848,6 +3848,12 @@ static unsigned long mvccGcMarksAuxDecode(const rdbSaveInfo *rsi, void (*fn)(con
             size_t len = ntohl(len_be);
             if (len < sizeof(uint64_t) || n - pos - sizeof(len_be) < len + sizeof(ts_be)) break;
             memcpy(&ts_be, blob + pos + sizeof(len_be) + len, sizeof(ts_be));
+            if (ntohu64(ts_be) > MVCC_CLOCK_MAX) {
+                char buf[LONG_STR_SIZE];
+                ull2string(buf, sizeof(buf), ntohu64(ts_be));
+                mvccClockBadInput("a GC mark of an RDB", buf);
+                break;
+            }
             fn(blob + pos + sizeof(len_be), len, ntohu64(ts_be));
             pos += sizeof(len_be) + len + sizeof(ts_be);
         }
@@ -4081,9 +4087,9 @@ static void replicationMMNodeSaveAtStart(void) {
 
 /* The data of this node has an own write with a clock up to clock (a load, a merge): raise the frame clock to it, so
  * that it stays a bound of the own writes in the data (the own max-clock of mm-cover, the GC limit of the filtered merge
- * RDB, the base of the data runs for the sender of an RDB). */
+ * RDB, the base of the data runs for the sender of an RDB). A clock above MVCC_CLOCK_MAX does not move it. */
 static void mmFrameClockRaise(uint64_t clock) {
-    if (clock > server.mm_frame_clock) server.mm_frame_clock = clock;
+    if (clock > server.mm_frame_clock && clock <= MVCC_CLOCK_MAX) server.mm_frame_clock = clock;
 }
 
 /* The load of rsi (an RDB, the base of an AOF) gives data with own writes up to the frame clock of rsi: raise the frame
@@ -4529,13 +4535,71 @@ void replicationApplyRdbRReplaySeen(const rdbSaveInfo *rsi) {
     }
 }
 
+/* Count a clock input that is not valid (mvccClockValid()): what is the input, value its text. The log line is at most
+ * one each second; INFO mvcc_bad_clocks counts all. */
+void mvccClockBadInput(const char *what, const char *value) {
+    static time_t last_log = 0;
+    server.mvcc_bad_clocks++;
+    if (server.unixtime == last_log) return;
+    last_log = server.unixtime;
+    serverLog(LL_WARNING, "The clock '%.40s' of %s is not a valid MVCC clock (1 to %llu). It is refused (mvcc_bad_clocks).",
+              value, what, (unsigned long long)MVCC_CLOCK_MAX);
+}
+
+/* Parse the clock s (len bytes) of an input: a decimal number from 1 to MVCC_CLOCK_MAX, also 0 if zero_ok. Return
+ * C_ERR for a text that is not such a number. */
+int mvccClockFromString(const char *s, size_t len, uint64_t *ts, int zero_ok) {
+    unsigned long long v;
+    if (len == 0 || !string2ull(s, len, &v) || (!mvccClockValid(v) && !(zero_ok && v == 0))) return C_ERR;
+    *ts = v;
+    return C_OK;
+}
+
+/* mvccClockFromString() for an argument o. */
+int mvccClockFromObject(robj *o, uint64_t *ts, int zero_ok) {
+    long long v;
+    if (o == NULL || getLongLongFromObject(o, &v) != C_OK || v < 0 || (!mvccClockValid((uint64_t)v) && !(zero_ok && v == 0)))
+        return C_ERR;
+    *ts = (uint64_t)v;
+    return C_OK;
+}
+
+/* strtoull() in base 10 for a clock in a record of a peer or of an RDB (a data cover, a progress, a GC or flush clock).
+ * A value above MVCC_CLOCK_MAX is not valid (mvcc_bad_clocks): the result is 0 and *end is s, so the record does not
+ * parse. */
+static unsigned long long mmClockStrtoull(const char *s, char **end) {
+    char *e;
+    unsigned long long v = strtoull(s, &e, 10);
+    if (v > MVCC_CLOCK_MAX) {
+        mvccClockBadInput("a cover, progress, GC or flush record", s);
+        v = 0;
+        e = (char *)s;
+    }
+    if (end) *end = e;
+    return v;
+}
+
+/* Raise the MVCC clock to ts, a clock of an input (a frame, a load, a merge, MVCCSTATE). The inputs refuse a clock
+ * that is not valid (mvccClockValid()); a clock above MVCC_CLOCK_MAX that gets here all the same does not move the
+ * clock, so the next local clock (mvccNextLocalClock()) stays a valid number in each frame. */
+static void mvccClockRaise(uint64_t ts) {
+    if (ts <= server.mvcc_clock) return;
+    if (ts > MVCC_CLOCK_MAX) {
+        char buf[LONG_STR_SIZE];
+        ull2string(buf, sizeof(buf), ts);
+        mvccClockBadInput("a raise of the MVCC clock", buf);
+        return;
+    }
+    server.mvcc_clock = ts;
+}
+
 /* Receive rule of the clock: the local clock becomes the maximum of the local and the remote clock, so a later local
  * write always has a newer clock. With mvccNextLocalClock() this is a hybrid logical clock (HLC): the logical counter
  * is in the low digits of the microseconds. A remote clock that is more than 1 second ahead of the local time is not
  * rejected (that would make the nodes diverge), but it is counted and logged, because the local writes then also get
  * clocks in the future. */
 static void mvccObserveRemoteClock(uint64_t ts, const char *origin) {
-    if (ts > server.mvcc_clock) server.mvcc_clock = ts;
+    mvccClockRaise(ts);
     long long now = ustime();
     if ((long long)ts - now <= MVCC_CLOCK_AHEAD_WARN_US) return;
     server.mvcc_clock_ahead_frames++;
@@ -4562,7 +4626,8 @@ static uint64_t mvccNextLocalClock(void) {
     return now;
 }
 
-/* DEBUG MM-CLOCK-RAISE: raise the MVCC clock to clock, as a frame of a peer with that clock does (mvccObserveRemoteClock()). */
+/* DEBUG MM-CLOCK-RAISE: raise the MVCC clock to clock, as a frame of a peer with that clock does (mvccObserveRemoteClock()).
+ * It has no ceiling (MVCC_CLOCK_MAX): a test can give a node a clock that its peers and its next load refuse. */
 void replicationMMClockRaise(uint64_t clock) {
     if (clock > server.mvcc_clock) server.mvcc_clock = clock;
 }
@@ -5344,7 +5409,7 @@ static int mmDataTagLink(client *c, const char *value) {
     if (!isdigit((unsigned char)value[0])) return C_ERR;
     t.gen = strtoull(value, &end, 10);
     if (*end != ':' || !isdigit((unsigned char)end[1])) return C_ERR;
-    t.floor = strtoull(end + 1, &end, 10);
+    t.floor = mmClockStrtoull(end + 1, &end);
     if (*end != '\0' || errno != 0) return C_ERR;
     t.boot = c->repl_data->mm_boot;
     c->repl_data->mm_data_tag_seen = 1;
@@ -5481,7 +5546,7 @@ static int mmOriginProgressFrom(client *c, const char *value, int *hole) {
 static int mmDataCoverClock(client *c, const char *value) {
     char *end;
     errno = 0;
-    unsigned long long clock = strtoull(value, &end, 10);
+    unsigned long long clock = mmClockStrtoull(value, &end);
     if (value[0] == '\0' || value[0] == '-' || *end != '\0' || errno != 0) return C_ERR;
     mmDataCoverRaise(c, mmOriginProgressOfLink(c), clock);
     return C_OK;
@@ -5496,7 +5561,7 @@ static int mmDataCoverClock(client *c, const char *value) {
 static int mmDataCoverFrom(client *c, const char *value, const char *fresh, int *ask) {
     char *end;
     errno = 0;
-    unsigned long long from = strtoull(value, &end, 10);
+    unsigned long long from = mmClockStrtoull(value, &end);
     if (value[0] == '\0' || value[0] == '-' || *end != '\0' || errno != 0) return C_ERR;
     unsigned long long boot = 0;
     if (fresh && (!string2ull(fresh, strlen(fresh), &boot) || boot == 0)) return C_ERR;
@@ -5681,9 +5746,9 @@ static int mmOriginProgressHeartbeat(client *c, sds value) {
     if (!isdigit((unsigned char)value[0])) return C_ERR;
     char *end;
     errno = 0;
-    unsigned long long clock = strtoull(value, &end, 10);
+    unsigned long long clock = mmClockStrtoull(value, &end);
     if (*end != ':' || !isdigit((unsigned char)end[1])) return C_ERR;
-    unsigned long long min = strtoull(end + 1, &end, 10);
+    unsigned long long min = mmClockStrtoull(end + 1, &end);
     if (*end != ':' || !isxdigit((unsigned char)end[1])) return C_ERR;
     unsigned long long members = strtoull(end + 1, &end, 16);
     if (*end != ':' || (end[1] != '0' && end[1] != '1') || end[2] != '\0' || errno != 0) return C_ERR;
@@ -6179,7 +6244,7 @@ static int mmDigestHeartbeatCluster(client *c, sds value) {
         end = (char *)f + 3;
     }
     if (*end != ':' || !isdigit((unsigned char)end[1])) return -1;
-    unsigned long long gc_clock = strtoull(end + 1, &end, 10);
+    unsigned long long gc_clock = mmClockStrtoull(end + 1, &end);
     if (*end != ':' || errno != 0) return -1;
     int flags = mmDigestFlagsParse(end + 1);
     if (flags < 0) return -1;
@@ -6250,7 +6315,7 @@ static int mmDigestGcHeartbeat(client *c, sds value) {
     if (!isdigit((unsigned char)value[0])) return -1;
     char *end;
     errno = 0;
-    unsigned long long cutoff = strtoull(value, &end, 10);
+    unsigned long long cutoff = mmClockStrtoull(value, &end);
     if (*end != ':' || !isdigit((unsigned char)end[1])) return -1;
     unsigned long long removed = strtoull(end + 1, &end, 10);
     if (*end != '\0' || errno != 0) return -1;
@@ -7702,9 +7767,9 @@ static void mmForgottenLoad(const rdbSaveInfo *rsi, int replace, int with_cover)
         if (sdslen(e) < CONFIG_RUN_ID_SIZE + 4 || e[CONFIG_RUN_ID_SIZE] != ':' || !mmLinkIdIsValid(e, CONFIG_RUN_ID_SIZE)) continue;
         char *end;
         errno = 0;
-        unsigned long long cover = strtoull(e + CONFIG_RUN_ID_SIZE + 1, &end, 10);
+        unsigned long long cover = mmClockStrtoull(e + CONFIG_RUN_ID_SIZE + 1, &end);
         if (*end != ':' || !isdigit((unsigned char)end[1])) continue;
-        unsigned long long max_clock = strtoull(end + 1, &end, 10);
+        unsigned long long max_clock = mmClockStrtoull(end + 1, &end);
         if (*end != '\0' || errno != 0) continue;
         e[CONFIG_RUN_ID_SIZE] = '\0';
         if (!replace && cover && !mmRdbDataTags(rsi, e)) cover = 0;
@@ -7906,7 +7971,7 @@ static void mmFrameClockMerged(const rdbSaveInfo *rsi) {
             }
             char *end;
             errno = 0;
-            unsigned long long clock = strtoull(num, &end, 10);
+            unsigned long long clock = mmClockStrtoull(num, &end);
             if (*end == '\0' && errno == 0) mmFrameClockRaise(clock);
         }
         if (entries) sdsfreesplitres(entries, count);
@@ -7945,7 +8010,7 @@ static void mmDataRunsMerged(const rdbSaveInfo *rsi, valkeyUpstreamRuntime *skip
     uint64_t floor = 0;
     if ((!cover || rsi->mm_data_merged_aux == NULL) && rsi->mm_origin_id[0] != '\0') floor = rsi->mvcc_clock;
     if (rsi->mm_data_merged_aux) {
-        unsigned long long sender_floor = strtoull(rsi->mm_data_merged_aux, NULL, 10);
+        unsigned long long sender_floor = mmClockStrtoull(rsi->mm_data_merged_aux, NULL);
         if (sender_floor > floor) floor = sender_floor;
     }
     if (floor) {
@@ -7975,7 +8040,7 @@ static void mmDataRunsMerged(const rdbSaveInfo *rsi, valkeyUpstreamRuntime *skip
             }
             char *end;
             errno = 0;
-            unsigned long long clock = strtoull(num, &end, 10);
+            unsigned long long clock = mmClockStrtoull(num, &end);
             if (*end != '\0' || errno != 0) continue;
             memcpy(origin, e, CONFIG_RUN_ID_SIZE);
             origin[CONFIG_RUN_ID_SIZE] = '\0';
@@ -8446,7 +8511,7 @@ static int mmCoverClaimReceive(sds value, int from_stream) {
             }
             char *end;
             errno = 0;
-            unsigned long long dcover = strtoull(e + CONFIG_RUN_ID_SIZE + 1, &end, 10);
+            unsigned long long dcover = mmClockStrtoull(e + CONFIG_RUN_ID_SIZE + 1, &end);
             if (*end != '\0' || errno != 0) {
                 ret = C_ERR;
                 break;
@@ -8481,7 +8546,7 @@ static int mmCoverClaimReceive(sds value, int from_stream) {
             ret = C_ERR;
             break;
         }
-        unsigned long long cover = strtoull(end + 1, &end, 10);
+        unsigned long long cover = mmClockStrtoull(end + 1, &end);
         if (*end != '\0' || errno != 0) {
             ret = C_ERR;
             break;
@@ -8853,7 +8918,7 @@ static void mmDataMergedLoad(const rdbSaveInfo *rsi) {
     sds value = rsi->mm_data_merged_aux;
     const char *bar = value ? strchr(value, '|') : NULL;
     if (bar == NULL) return;
-    mm_dcover.run_floor = strtoull(value, NULL, 10);
+    mm_dcover.run_floor = mmClockStrtoull(value, NULL);
     int count = 0;
     sds *entries = sdssplitlen(bar + 1, strlen(bar + 1), ",", 1, &count);
     for (int i = 0; entries && i < count; i++) {
@@ -8861,7 +8926,7 @@ static void mmDataMergedLoad(const rdbSaveInfo *rsi) {
         if (sdslen(e) < CONFIG_RUN_ID_SIZE + 2 || e[CONFIG_RUN_ID_SIZE] != ':' || !mmLinkIdIsValid(e, CONFIG_RUN_ID_SIZE)) continue;
         char *end;
         errno = 0;
-        unsigned long long clock = strtoull(e + CONFIG_RUN_ID_SIZE + 1, &end, 10);
+        unsigned long long clock = mmClockStrtoull(e + CONFIG_RUN_ID_SIZE + 1, &end);
         if (*end != '\0' || errno != 0) continue;
         sds origin = sdsnewlen(e, CONFIG_RUN_ID_SIZE);
         if (strcasecmp(origin, server.mm_origin_id)) mmOriginProgressLookup(origin, 1)->dmerged = clock;
@@ -8933,7 +8998,7 @@ static void mmDataCoverLoad(const rdbSaveInfo *rsi, int replace, int from_primar
         if (sdslen(e) < CONFIG_RUN_ID_SIZE + 2 || e[CONFIG_RUN_ID_SIZE] != ':' || !mmLinkIdIsValid(e, CONFIG_RUN_ID_SIZE)) continue;
         char *end;
         errno = 0;
-        unsigned long long clock = strtoull(e + CONFIG_RUN_ID_SIZE + 1, &end, 10);
+        unsigned long long clock = mmClockStrtoull(e + CONFIG_RUN_ID_SIZE + 1, &end);
         if (*end != '\0' || errno != 0 || clock == 0) continue;
         sds origin = sdsnewlen(e, CONFIG_RUN_ID_SIZE);
         mmDataTag st;
@@ -10884,7 +10949,7 @@ static void mvccApplyFlush(int dbid, uint64_t ts, int delete_keys, const unsigne
     mmListFlushed(dbid, slots, ts);
     mmOpsFlushed(dbid, slots);
     mmEpochFlushEnd();
-    if (ts > server.mvcc_clock) server.mvcc_clock = ts;
+    mvccClockRaise(ts);
     if (notify) mvccFireMultiMasterFlushEvent(VALKEYMODULE_SUBEVENT_MULTIMASTER_FLUSH_END, &mfi);
     if (deleted) serverLog(LL_NOTICE, "MM flush: removed %lu keys that are not newer than the flush", deleted);
 }
@@ -10931,7 +10996,7 @@ void replicationMVCCSetKeyClock(int dbid, robj *key, uint64_t ts) {
     if (ts == 0) return;
     uint64_t current = mvccGetKeyClock(dbid, key);
     if (ts < current) ts = current;
-    if (ts > server.mvcc_clock) server.mvcc_clock = ts;
+    mvccClockRaise(ts);
     mvccSetKeyClockAndTieBreak(dbid, key, ts, NULL);
 }
 
@@ -10941,7 +11006,8 @@ void replicationMVCCSetKeyClock(int dbid, robj *key, uint64_t ts) {
  * client needs an active multi-master node and a clock that is not more than the clock bound ahead of the local time
  * and of the MVCC clock: the larger of MVCC_CLOCK_AHEAD_WARN_US and mm-max-clock-skew. A larger clock moves the clocks
  * of all nodes into the future, and a clock near LLONG_MAX makes the next clock of this node overflow, so that the
- * peers refuse each later frame. Return C_ERR after an error reply. */
+ * peers refuse each later frame. A clock above MVCC_CLOCK_MAX is refused from each client that applies it. Return
+ * C_ERR after an error reply. */
 int replicationMVCCRestoreClock(client *c, robj *arg, uint64_t *ts) {
     *ts = 0;
     int internal = c->id == CLIENT_ID_AOF || c->flag.primary || server.rreplay_exec_depth > 0 ||
@@ -10967,6 +11033,13 @@ int replicationMVCCRestoreClock(client *c, robj *arg, uint64_t *ts) {
             return C_ERR;
         }
     }
+    if ((uint64_t)value > MVCC_CLOCK_MAX && (!internal || replicationMMRules())) {
+        char buf[LONG_STR_SIZE];
+        ll2string(buf, sizeof(buf), value);
+        mvccClockBadInput("MVCCRESTORE", buf);
+        addReplyErrorFormat(c, "Invalid MVCC timestamp, must not be above %llu", (unsigned long long)MVCC_CLOCK_MAX);
+        return C_ERR;
+    }
     if (replicationMMRules()) *ts = (uint64_t)value;
     return C_OK;
 }
@@ -10985,7 +11058,7 @@ static char *rdbInfoMVCCKeyTieBreak(const rdbSaveInfo *rsi, sds mvcc_key) {
 static void mvccAcceptKeyClock(int dbid, robj *keyobj, uint64_t ts, const char *tie_break) {
     if (ts == 0) return;
     mvccSetKeyClockAndTieBreak(dbid, keyobj, ts, tie_break);
-    if (ts > server.mvcc_clock) server.mvcc_clock = ts;
+    mvccClockRaise(ts);
 }
 
 /* The RDB serialization of a value (type and object) without compression. */
@@ -11545,7 +11618,7 @@ static void mmMergeKeysStart(rdbSaveInfo *rsi) {
     if (mm_merge_phase != MM_MERGE_PHASE_AUX || rsi == NULL) return;
     mm_merge_phase = MM_MERGE_PHASE_KEYS;
     mm_merge_rsi = rsi;
-    if (rsi->mvcc_clock > server.mvcc_clock) server.mvcc_clock = rsi->mvcc_clock;
+    mvccClockRaise(rsi->mvcc_clock);
     mvccBuildPeerOps(rsi);
     mmMergeHeldRelease(1);
 }
@@ -11558,7 +11631,7 @@ void replicationMMMergeOpsSent(rdbSaveInfo *rsi) {
     if (mm_merge_phase != MM_MERGE_PHASE_AUX || rsi == NULL || mm_merge_aux_ready) return;
     mm_merge_aux_ready = 1;
     mm_merge_rsi = rsi;
-    if (rsi->mvcc_clock > server.mvcc_clock) server.mvcc_clock = rsi->mvcc_clock;
+    mvccClockRaise(rsi->mvcc_clock);
     mvccBuildPeerOps(rsi);
     mmMergeHeldRelease(1);
 }
@@ -11691,7 +11764,7 @@ static void mvccMergeRdbState(const rdbSaveInfo *rsi) {
     if (rsi == NULL) return;
     mvcc_merge_peer_floor = rsi->mm_ops_floor;
     mvccBuildPeerMarks(rsi);
-    if (rsi->mvcc_clock > server.mvcc_clock) server.mvcc_clock = rsi->mvcc_clock;
+    mvccClockRaise(rsi->mvcc_clock);
     mvccMergePendingCollections(rsi);
     if (rsi->mvcc_key_clock == NULL || server.mvcc_key_clock == NULL) {
         mvccMergeFreeLoadedKeys();
@@ -14435,10 +14508,18 @@ static int mvccDecodeBytes(const char **p, const char *end, void *dst, size_t le
     return 1;
 }
 
+/* Decode a clock of an element entry. Return 0 if it is not valid: also a clock above MVCC_CLOCK_MAX
+ * (mvcc_bad_clocks). */
 static int mvccDecodeClock(const char **p, const char *end, mvccClock *c) {
     uint64_t ts_be;
     uint16_t tblen_be;
     if (!mvccDecodeBytes(p, end, &ts_be, sizeof(ts_be)) || !mvccDecodeBytes(p, end, &tblen_be, sizeof(tblen_be))) return 0;
+    if (ntohu64(ts_be) > MVCC_CLOCK_MAX) {
+        char buf[LONG_STR_SIZE];
+        ull2string(buf, sizeof(buf), ntohu64(ts_be));
+        mvccClockBadInput("an element entry", buf);
+        return 0;
+    }
     size_t tblen = ntohs(tblen_be);
     if ((size_t)(end - *p) < tblen) return 0;
     zfree(c->tie_break);
@@ -14870,7 +14951,7 @@ static void mvccLoadRdbElemsAndFlush(const rdbSaveInfo *rsi, int merge) {
             if (*endp != '-') break;
             long last = strtol(endp + 1, &endp, 10);
             if (*endp != ':') break;
-            unsigned long long ts = strtoull(endp + 1, &endp, 10);
+            unsigned long long ts = mmClockStrtoull(endp + 1, &endp);
             if (d >= 0 && d < server.dbnum && first >= 0 && last >= first && last < CLUSTER_SLOTS && ts > 0) {
                 unsigned char bits[CLUSTER_SLOTS / 8];
                 memset(bits, 0, sizeof(bits));
@@ -14898,7 +14979,7 @@ static void mvccLoadRdbElemsAndFlush(const rdbSaveInfo *rsi, int merge) {
             char *endp;
             long d = strtol(p, &endp, 10);
             if (*endp != ':') break;
-            unsigned long long ts = strtoull(endp + 1, &endp, 10);
+            unsigned long long ts = mmClockStrtoull(endp + 1, &endp);
             if (d >= 0 && d < server.dbnum && ts > server.mvcc_db_flush_clock[d]) {
                 if (merge) mvccMergeNoteChange();
                 if (merge && server.cluster_enabled) {
@@ -15612,7 +15693,7 @@ static int mvccStateApplyKey(sds mvcc_key, long long ts, sds tie_break, sds entr
         mvccRemoveKeyClock(mvcc_key);
     } else {
         mvccSetKeyClockAndTieBreak((int)dbid, keyobj, (uint64_t)ts, sdslen(tie_break) ? tie_break : NULL);
-        if ((uint64_t)ts > server.mvcc_clock) server.mvcc_clock = (uint64_t)ts;
+        mvccClockRaise((uint64_t)ts);
     }
     mvccDropKeyElems((int)dbid, keyobj);
     if (e) mvccKeyElemsAdd(sdsdup(mvcc_key), e);
@@ -15632,7 +15713,7 @@ static int mvccStateApplyGroup(sds mvcc_key, sds group, uint64_t ts, sds tie_bre
     robj *keyobj = createStringObject(mvcc_key + sizeof(dbid_be), sdslen(mvcc_key) - sizeof(dbid_be));
     mvccKeyElems *e = mvccGetKeyElems((int)dbid, keyobj, ts > 0);
     if (e) mvccGroupClockSet(e, group, ts, sdslen(tie_break) ? tie_break : NULL);
-    if (ts > server.mvcc_clock) server.mvcc_clock = ts;
+    mvccClockRaise(ts);
     mvccMarkKey((int)dbid, keyobj);
     decrRefCount(keyobj);
     return C_OK;
@@ -15673,6 +15754,16 @@ static int mvccStateClientAllowed(client *c) {
     return c->slot_migration_job && isImportSlotMigrationJob(c->slot_migration_job);
 }
 
+/* The clock argument o of an MVCCSTATE item (mvccClockFromObject()). Return 0 for a value that is not a valid clock,
+ * which counts in mvcc_bad_clocks: the item is not valid. */
+static int mvccStateClock(robj *o, uint64_t *ts, int zero_ok) {
+    if (mvccClockFromObject(o, ts, zero_ok) == C_OK) return 1;
+    robj *d = getDecodedObject(o);
+    mvccClockBadInput("an MVCCSTATE item", objectGetVal(d));
+    decrRefCount(d);
+    return 0;
+}
+
 /* MVCCSTATE <item> [<item> ...]: set the MVCC state of keys and slots. From the AOF load, from the import stream of an
  * atomic slot migration, and from the primary link. The state that a slot import sets also goes into the AOF of this
  * node (marked keys, FLUSH and DROP records). */
@@ -15687,25 +15778,25 @@ void mvccstateCommand(client *c) {
     while (j < c->argc) {
         const char *item = objectGetVal(c->argv[j]);
         long long ts, dbid, delete_keys;
-        if (!strcasecmp(item, "CLOCK") && j + 1 < c->argc && getLongLongFromObject(c->argv[j + 1], &ts) == C_OK) {
-            if (ts > 0 && (uint64_t)ts > server.mvcc_clock) server.mvcc_clock = (uint64_t)ts;
+        uint64_t clk;
+        if (!strcasecmp(item, "CLOCK") && j + 1 < c->argc && mvccStateClock(c->argv[j + 1], &clk, 1)) {
+            mvccClockRaise(clk);
             j += 2;
-        } else if (!strcasecmp(item, "FRAME") && j + 1 < c->argc && c->id == CLIENT_ID_AOF &&
-                   getLongLongFromObject(c->argv[j + 1], &ts) == C_OK && ts >= 0) {
-            mmFrameClockRaise((uint64_t)ts);
+        } else if (!strcasecmp(item, "FRAME") && j + 1 < c->argc && c->id == CLIENT_ID_AOF && mvccStateClock(c->argv[j + 1], &clk, 1)) {
+            mmFrameClockRaise(clk);
             mm_frame_clock_known = 1;
             j += 2;
-        } else if (!strcasecmp(item, "KEY") && j + 4 < c->argc && getLongLongFromObject(c->argv[j + 2], &ts) == C_OK &&
-                   mvccStateApplyKey(objectGetVal(c->argv[j + 1]), ts, objectGetVal(c->argv[j + 3]), objectGetVal(c->argv[j + 4])) == C_OK) {
+        } else if (!strcasecmp(item, "KEY") && j + 4 < c->argc && mvccStateClock(c->argv[j + 2], &clk, 1) &&
+                   mvccStateApplyKey(objectGetVal(c->argv[j + 1]), (long long)clk, objectGetVal(c->argv[j + 3]), objectGetVal(c->argv[j + 4])) == C_OK) {
             j += 5;
         } else if (!strcasecmp(item, "FLUSH") && j + 4 < c->argc && getLongLongFromObject(c->argv[j + 1], &dbid) == C_OK &&
-                   getLongLongFromObject(c->argv[j + 2], &ts) == C_OK && getLongLongFromObject(c->argv[j + 3], &delete_keys) == C_OK &&
-                   dbid >= -1 && dbid < server.dbnum && ts > 0) {
+                   mvccStateClock(c->argv[j + 2], &clk, 0) && getLongLongFromObject(c->argv[j + 3], &delete_keys) == C_OK &&
+                   dbid >= -1 && dbid < server.dbnum) {
             sds ranges = objectGetVal(c->argv[j + 4]);
             unsigned char slots[CLUSTER_SLOTS / 8];
             if (sdslen(ranges) && mmSlotRangesDecode(ranges, sdslen(ranges), slots) != C_OK) break;
-            if (c->id != CLIENT_ID_AOF) mvccAofFlush((int)dbid, (uint64_t)ts, delete_keys ? 1 : 0, sdslen(ranges) ? slots : NULL, 1);
-            mvccApplyFlush((int)dbid, (uint64_t)ts, delete_keys ? 1 : 0, sdslen(ranges) ? slots : NULL);
+            if (c->id != CLIENT_ID_AOF) mvccAofFlush((int)dbid, clk, delete_keys ? 1 : 0, sdslen(ranges) ? slots : NULL, 1);
+            mvccApplyFlush((int)dbid, clk, delete_keys ? 1 : 0, sdslen(ranges) ? slots : NULL);
             j += 5;
         } else if (!strcasecmp(item, "SHUTDOWN") && j + 1 < c->argc && c->id == CLIENT_ID_AOF && sdsEncodedObject(c->argv[j + 1])) {
             mmAofMarkSeen(objectGetVal(c->argv[j + 1]));
@@ -15726,9 +15817,9 @@ void mvccstateCommand(client *c) {
             if (c->id != CLIENT_ID_AOF) replicationMMAofListState(mk, sdslen(mk));
             j += 3;
         } else if (!strcasecmp(item, "LISTBASE") && j + 3 < c->argc && sdsEncodedObject(c->argv[j + 1]) &&
-                   getLongLongFromObject(c->argv[j + 2], &ts) == C_OK && ts >= 0 && sdsEncodedObject(c->argv[j + 3])) {
+                   mvccStateClock(c->argv[j + 2], &clk, 1) && sdsEncodedObject(c->argv[j + 3])) {
             sds mk = objectGetVal(c->argv[j + 1]);
-            mmListApplyBase(mk, sdslen(mk), (uint64_t)ts, objectGetVal(c->argv[j + 3]));
+            mmListApplyBase(mk, sdslen(mk), clk, objectGetVal(c->argv[j + 3]));
             if (c->id != CLIENT_ID_AOF) mvccMarkComposed(mk);
             j += 4;
         } else if (!strcasecmp(item, "LISTCLEAR") && j + 1 < c->argc && !strcasecmp(objectGetVal(c->argv[j + 1]), "ALL")) {
@@ -15739,11 +15830,11 @@ void mvccstateCommand(client *c) {
             replicationMMUpdateContentTracking();
             if (c->id != CLIENT_ID_AOF) mvccAofRules((int)ts);
             j += 2;
-        } else if (!strcasecmp(item, "LISTGC") && j + 1 < c->argc && getLongLongFromObject(c->argv[j + 1], &ts) == C_OK && ts > 0) {
+        } else if (!strcasecmp(item, "LISTGC") && j + 1 < c->argc && mvccStateClock(c->argv[j + 1], &clk, 0)) {
             if (c->id == CLIENT_ID_AOF)
-                mmListGcAll((uint64_t)ts);
+                mmListGcAll(clk);
             else
-                mmListGcRequest((uint64_t)ts);
+                mmListGcRequest(clk);
             j += 2;
         } else if ((!strcasecmp(item, "OPS") || !strcasecmp(item, "OPSPUT")) && j + 2 < c->argc && sdsEncodedObject(c->argv[j + 1]) &&
                    sdsEncodedObject(c->argv[j + 2])) {
@@ -15774,7 +15865,7 @@ void mvccstateCommand(client *c) {
             if (mmOpsSetTtl(mk, sdslen(mk), ts) != C_OK) break;
             j += 3;
         } else if (!strcasecmp(item, "RESET") && j + 2 < c->argc && sdsEncodedObject(c->argv[j + 1]) &&
-                   getLongLongFromObject(c->argv[j + 2], &ts) == C_OK && ts > 0) {
+                   mvccStateClock(c->argv[j + 2], &clk, 0)) {
             sds mk = objectGetVal(c->argv[j + 1]);
             uint64_t dbid_be;
             if (sdslen(mk) < sizeof(dbid_be)) break;
@@ -15782,25 +15873,25 @@ void mvccstateCommand(client *c) {
             uint64_t dbid = ntohu64(dbid_be);
             if (dbid >= (uint64_t)server.dbnum) break;
             robj *keyobj = createStringObject(mk + sizeof(dbid_be), sdslen(mk) - sizeof(dbid_be));
-            if (mvccRaiseReset((int)dbid, keyobj, (uint64_t)ts) && c->id != CLIENT_ID_AOF) mvccMarkComposed(mk);
+            if (mvccRaiseReset((int)dbid, keyobj, clk) && c->id != CLIENT_ID_AOF) mvccMarkComposed(mk);
             decrRefCount(keyobj);
             j += 3;
         } else if (!strcasecmp(item, "GROUP") && j + 4 < c->argc && sdsEncodedObject(c->argv[j + 1]) && sdsEncodedObject(c->argv[j + 2]) &&
-                   getLongLongFromObject(c->argv[j + 3], &ts) == C_OK && ts >= 0 && sdsEncodedObject(c->argv[j + 4])) {
-            if (mvccStateApplyGroup(objectGetVal(c->argv[j + 1]), objectGetVal(c->argv[j + 2]), (uint64_t)ts, objectGetVal(c->argv[j + 4])) != C_OK) break;
+                   mvccStateClock(c->argv[j + 3], &clk, 1) && sdsEncodedObject(c->argv[j + 4])) {
+            if (mvccStateApplyGroup(objectGetVal(c->argv[j + 1]), objectGetVal(c->argv[j + 2]), clk, objectGetVal(c->argv[j + 4])) != C_OK) break;
             j += 5;
         } else if (!strcasecmp(item, "OPSMARK") && j + 2 < c->argc && sdsEncodedObject(c->argv[j + 1]) &&
-                   getLongLongFromObject(c->argv[j + 2], &ts) == C_OK && ts > 0) {
+                   mvccStateClock(c->argv[j + 2], &clk, 0)) {
             sds mk = objectGetVal(c->argv[j + 1]);
             if (sdslen(mk) < sizeof(uint64_t)) break;
-            mmOpsRaiseGcMark(mk, sdslen(mk), (uint64_t)ts);
+            mmOpsRaiseGcMark(mk, sdslen(mk), clk);
             if (c->id != CLIENT_ID_AOF) mvccAofOpsMark(mk, sdslen(mk));
             j += 3;
-        } else if (!strcasecmp(item, "OPSGC") && j + 1 < c->argc && getLongLongFromObject(c->argv[j + 1], &ts) == C_OK && ts > 0) {
+        } else if (!strcasecmp(item, "OPSGC") && j + 1 < c->argc && mvccStateClock(c->argv[j + 1], &clk, 0)) {
             if (c->id == CLIENT_ID_AOF)
-                mmOpsGcAll((uint64_t)ts);
+                mmOpsGcAll(clk);
             else
-                mmOpsGcRequest((uint64_t)ts);
+                mmOpsGcRequest(clk);
             j += 2;
         } else if (!strcasecmp(item, "DROP") && j + 1 < c->argc && server.cluster_enabled) {
             sds ranges = objectGetVal(c->argv[j + 1]);
@@ -18052,7 +18143,7 @@ static void mvccMergeRaiseKeyClock(int dbid, robj *keyobj, mvccKeyElems *e, cons
     char *tb = c->tie_break ? zstrdup(c->tie_break) : NULL;
     mvccSetKeyClockAndTieBreak(dbid, keyobj, c->ts, tb);
     if (e) mvccClockSet(&e->key, c->ts, tb);
-    if (c->ts > server.mvcc_clock) server.mvcc_clock = c->ts;
+    mvccClockRaise(c->ts);
     zfree(tb);
 }
 
@@ -18087,7 +18178,7 @@ static void mvccMergeKeepLocalValue(int dbid, robj *keyobj, int ttl_peer, const 
 static void mvccMergeTakePeerValue(int dbid, robj *keyobj, mvccKeyElems *pe, int move, const mvccClock *value, const mvccClock *meta, long long expire, int type, int exists, const mvccTtlSide *ls, const mvccTtlSide *ps) {
     mvccDropKeyElems(dbid, keyobj);
     mvccSetKeyClockAndTieBreak(dbid, keyobj, value->ts, value->tie_break);
-    if (value->ts > server.mvcc_clock) server.mvcc_clock = value->ts;
+    mvccClockRaise(value->ts);
     int meta_newer = mvccClockIsNewer(meta->ts, meta->tie_break, value) && mvccClockChanges(meta->ts, meta->tie_break, value);
     if (pe == NULL && !meta_newer && (type < 0 || exists)) return;
     mvccKeyElems *e = mvccGetKeyElems(dbid, keyobj, 1);
@@ -18154,7 +18245,7 @@ static void mvccStampFoldClock(int dbid, robj *key, uint64_t ts, const char *tie
     mvccStampCommandKeys(lookupCommand(argv, argc), argv, argc, dbid, ts, tie_break, NULL);
     freeOwnedArgvVector(argv, argc);
     if (del && exists) mvccMarkKeyClockMadeOver(dbid, key);
-    if (ts > server.mvcc_clock) server.mvcc_clock = ts;
+    mvccClockRaise(ts);
 }
 
 /* In a merge the side with the newer value clock gives the value. But a fold (MMFOLD, tie-break "~<origin>") that is
@@ -18603,7 +18694,7 @@ static int mvccMergeLoadedKeyFast(serverDb *db, sds key, robj *val, long long *e
         }
     } else {
         mvccSetKeyClockAndTieBreak(db->id, heapkey, pv.ts, pv.tie_break);
-        if (pv.ts > server.mvcc_clock) server.mvcc_clock = pv.ts;
+        mvccClockRaise(pv.ts);
         *clockp = 0;
     }
     if (rsi->mm_list_aux) mvccMergeTakePeerList(db->id, heapkey, val, rsi);
@@ -19551,7 +19642,8 @@ static void mvccStampCommandKeys(struct serverCommand *cmd, robj **argv, int arg
     }
     if (ts == 0 || dbid < 0 || cmd == NULL || mmOpsIsOp(cmd) || cmd->proc == mmfoldCommand || cmd->proc == mmexpiredCommand) return;
     long long restore_ts = 0;
-    if (cmd->proc == mvccrestoreCommand && argc > 4 && getLongLongFromObject(argv[4], &restore_ts) == C_OK && restore_ts > 0)
+    if (cmd->proc == mvccrestoreCommand && argc > 4 && getLongLongFromObject(argv[4], &restore_ts) == C_OK && restore_ts > 0 &&
+        mvccClockValid((uint64_t)restore_ts))
         ts = (uint64_t)restore_ts;
     if (mvccIsElementWrite(cmd, argv, argc, dbid)) {
         mvccStampElementWrite(cmd, argv, argc, dbid, ts, tie_break);
@@ -32276,7 +32368,7 @@ static int mvccApplyStaleStringTTL(client *c, struct serverCommand *cmd, robj **
  * gives only its clocks (mvccStampFoldClock()). */
 static int mmFoldApply(client *c, robj **argv, int argc, long long dbid) {
     long long ts = 0, ttl = 0;
-    if ((argc != 4 && argc != 6) || dbid < 0 || getLongLongFromObject(argv[2], &ts) != C_OK || ts <= 0 || !sdsEncodedObject(argv[3]) ||
+    if ((argc != 4 && argc != 6) || dbid < 0 || getLongLongFromObject(argv[2], &ts) != C_OK || ts <= 0 || (uint64_t)ts > MVCC_CLOCK_MAX || !sdsEncodedObject(argv[3]) ||
         ((char *)objectGetVal(argv[3]))[0] != '~' ||
         (argc == 6 && (getLongLongFromObject(argv[4], &ttl) != C_OK || ttl < 0 || !sdsEncodedObject(argv[5])))) {
         serverLog(LL_WARNING, "Invalid RREPLAY from primary: MMFOLD is not valid");
@@ -32680,11 +32772,21 @@ static int rreplayApplyBatch(client *c, const char *origin_uuid, unsigned long l
     }
     batchOp *ops = zmalloc(sizeof(*ops) * n);
     for (long long i = 0; i < n; i++) {
-        long long dbid = -1, ts = 0, argc = 0;
+        long long dbid = -1, argc = 0;
+        uint64_t ts = 0;
         if (pos + 3 > c->argc || getLongLongFromObject(c->argv[pos], &dbid) != C_OK || dbid < 0 ||
-            dbid >= server.dbnum || getLongLongFromObject(c->argv[pos + 1], &ts) != C_OK || ts <= 0 ||
-            getLongLongFromObject(c->argv[pos + 2], &argc) != C_OK || argc <= 0 || argc > c->argc - pos - 3) {
+            dbid >= server.dbnum || getLongLongFromObject(c->argv[pos + 2], &argc) != C_OK || argc <= 0 || argc > c->argc - pos - 3) {
             serverLog(LL_WARNING, "Invalid RREPLAY batch: bad header of command %lld", i);
+            zfree(ops);
+            return RREPLAY_APPLY_ERR;
+        }
+        if (mvccClockFromObject(c->argv[pos + 1], &ts, 0) != C_OK) {
+            server.mvcc_bad_clock_frames++;
+            server.mvcc_bad_clocks++;
+            robj *d = getDecodedObject(c->argv[pos + 1]);
+            serverLog(LL_WARNING, "Invalid RREPLAY batch: the clock '%.40s' of command %lld is not a valid MVCC clock (1 to %llu, mvcc_bad_clock_frames)",
+                      (char *)objectGetVal(d), i, (unsigned long long)MVCC_CLOCK_MAX);
+            decrRefCount(d);
             zfree(ops);
             return RREPLAY_APPLY_ERR;
         }
@@ -32697,7 +32799,7 @@ static int rreplayApplyBatch(client *c, const char *origin_uuid, unsigned long l
             zfree(ops);
             return RREPLAY_APPLY_ERR;
         }
-        ops[i] = (batchOp){cmd, c->argv + pos, (int)argc, dbid, (uint64_t)ts};
+        ops[i] = (batchOp){cmd, c->argv + pos, (int)argc, dbid, ts};
         pos += (int)argc;
     }
     if (pos != c->argc) {
@@ -32727,14 +32829,34 @@ static int rreplayClientIsOriginLink(client *c, sds origin) {
     return clientIsRReplayPeerLink(c) && c->repl_data->replica_uuid && !strcasecmp(c->repl_data->replica_uuid, origin);
 }
 
+/* The clock field of the RREPLAY frame of c: argv[4] of a frame with a command after it. Return 1 and set *ts for a
+ * valid clock (mvccClockValid()), 0 for a frame without a clock (argv[4] is the command name, *ts is 0), -1 for a
+ * number that is not a valid clock: 0, negative, above MVCC_CLOCK_MAX or out of the range of 64 bits (*ts is 0). No
+ * command name is a number. */
+static int rreplayFrameClock(client *c, uint64_t *ts) {
+    *ts = 0;
+    if (c->argc < 6) return 0;
+    robj *o = c->argv[4];
+    if (sdsEncodedObject(o)) {
+        sds v = objectGetVal(o);
+        size_t len = sdslen(v), i = len && v[0] == '-';
+        if (i == len) return 0;
+        for (; i < len; i++)
+            if (!isdigit((unsigned char)v[i])) return 0;
+    }
+    if (mvccClockFromObject(o, ts, 0) == C_OK) return 1;
+    *ts = 0;
+    return -1;
+}
+
 /* Send the ACK of a frame on a peer link, when the frame applied (rreplayPeerReply()). A frame on the forward link of
  * its origin also moves the progress of the origin. */
 static void rreplayAckPeer(client *c, sds origin, long long replay_id) {
     rreplayPeerReply(c, replay_id, -1, mmOpsAckNeedTake());
     if (!rreplayClientIsOriginLink(c, origin)) return;
-    long long ts = 0;
-    if (c->argc >= 6 && getLongLongFromObject(c->argv[4], &ts) != C_OK) ts = 0;
-    mmOriginProgressDirect(c, (unsigned long long)replay_id, ts > 0 ? (uint64_t)ts : 0);
+    uint64_t ts;
+    rreplayFrameClock(c, &ts);
+    mmOriginProgressDirect(c, (unsigned long long)replay_id, ts);
 }
 
 /* A frame that is stale here (no part of it applied). With multi-master it goes on like an applied frame, so that each
@@ -33400,12 +33522,12 @@ static void rreplayLinkFrameRejected(client *c, const char *why, sds origin, uns
         return;
     }
     mm_link_rejects++;
-    long long ts = 0;
-    if (c->argc >= 6 && (getLongLongFromObject(c->argv[4], &ts) != C_OK || ts < 0)) ts = 0;
+    uint64_t ts;
+    rreplayFrameClock(c, &ts);
     serverLog(LL_WARNING, "The frame %s on the forward link of peer %s is not valid on this node also after a re-send (%s). This node skips it, does not have its write, and asks the peer to merge into this node (mm_link_rejects).",
               frame, peer, why);
     if (server.active_replica && server.multi_master && !mmClusterProto()) {
-        mmDataCoverLinkLost(origin, (uint64_t)ts, replay_id, c->repl_data->replica_uuid);
+        mmDataCoverLinkLost(origin, ts, replay_id, c->repl_data->replica_uuid);
         if (rreplayClientIsOriginLink(c, origin)) {
             mmOriginProgress *p = mmOriginProgressOfLink(c);
             if (replay_id > p->replay_id) {
@@ -33473,10 +33595,10 @@ static void rreplayFrameRejected(client *c, const char *why, sds origin, unsigne
         c->flag.skip_stream_proxy = 1;
         const char *sender = c->repl_data->mm_primary_origin;
         if (sender[0] != '\0') {
-            long long ts = 0;
-            if (origin == NULL || c->argc < 6 || getLongLongFromObject(c->argv[4], &ts) != C_OK || ts < 0) ts = 0;
+            uint64_t ts = 0;
+            if (origin) rreplayFrameClock(c, &ts);
             sds lost = origin ? sdsdup(origin) : sdsnew(sender);
-            mmDataCoverLinkLost(lost, (uint64_t)ts, origin ? replay_id : 0, sender);
+            mmDataCoverLinkLost(lost, ts, origin ? replay_id : 0, sender);
             sdsfree(lost);
         }
         mmStreamRejectRepair(c);
@@ -33532,6 +33654,17 @@ void rreplayCommand(client *c) {
         return;
     }
     replicationMMNoteFrameReceived(c, replay_id);
+    uint64_t frame_ts = 0;
+    if (rreplayFrameClock(c, &frame_ts) < 0) {
+        server.mvcc_bad_clock_frames++;
+        server.mvcc_bad_clocks++;
+        robj *d = getDecodedObject(c->argv[4]);
+        serverLog(LL_WARNING, "Invalid RREPLAY: the clock '%.40s' of frame %s:%llu is not a valid MVCC clock (1 to %llu, mvcc_bad_clock_frames)",
+                  (char *)objectGetVal(d), origin_uuid, replay_id, (unsigned long long)MVCC_CLOCK_MAX);
+        decrRefCount(d);
+        rreplayFrameRejected(c, "a clock that is not valid", origin_uuid, replay_id, 0, 0);
+        return;
+    }
     if (from_peer_link && rreplayIsRef(c)) {
         mm_rx_refs++;
         rreplayRefCommand(c, origin_uuid, replay_id_ll);
@@ -33629,14 +33762,10 @@ void rreplayCommand(client *c) {
     }
 
     int payload_start = 4;
-    uint64_t mvcc_ts = 0;
-    if (c->argc >= 6) {
-        long long parsed_ts = 0;
-        if (getLongLongFromObject(c->argv[4], &parsed_ts) == C_OK && parsed_ts > 0) {
-            mvcc_ts = (uint64_t)parsed_ts;
-            payload_start = 5;
-            mvccObserveRemoteClock(mvcc_ts, origin_uuid);
-        }
+    uint64_t mvcc_ts = frame_ts;
+    if (mvcc_ts) {
+        payload_start = 5;
+        mvccObserveRemoteClock(mvcc_ts, origin_uuid);
     }
 
     int payload_argc = c->argc - payload_start;
@@ -33657,13 +33786,6 @@ void rreplayCommand(client *c) {
         goto relay;
     }
     struct serverCommand *payload_cmd = lookupCommand(payload_argv, payload_argc);
-    if (!payload_cmd && payload_start == 5) {
-        mvcc_ts = 0;
-        payload_start = 4;
-        payload_argc = c->argc - payload_start;
-        payload_argv = c->argv + payload_start;
-        payload_cmd = lookupCommand(payload_argv, payload_argc);
-    }
     if (!payload_cmd) {
         serverLog(LL_WARNING, "Invalid RREPLAY from primary: unknown command '%s'",
                   (char *)objectGetVal(payload_argv[0]));
@@ -35210,7 +35332,7 @@ static int mmRdbFilterTakeCover(client *replica, int first) {
             ok = 0;
             break;
         }
-        unsigned long long v = strtoull(entries[i] + CONFIG_RUN_ID_SIZE + 1, &end, 10);
+        unsigned long long v = mmClockStrtoull(entries[i] + CONFIG_RUN_ID_SIZE + 1, &end);
         if (end == NULL || *end != '\0') {
             ok = 0;
             break;
@@ -35354,7 +35476,7 @@ static uint64_t replicationMMRdbFilterGcHold(void) {
             if (sdslen(entries[i]) <= CONFIG_RUN_ID_SIZE + 1 || entries[i][CONFIG_RUN_ID_SIZE] != ':' ||
                 !mmRdbFilterOriginKnown(entries[i]))
                 continue;
-            uint64_t v = mmPsyncDataTagCapOf(replica, entries[i], strtoull(entries[i] + CONFIG_RUN_ID_SIZE + 1, NULL, 10));
+            uint64_t v = mmPsyncDataTagCapOf(replica, entries[i], mmClockStrtoull(entries[i] + CONFIG_RUN_ID_SIZE + 1, NULL));
             if (v > 0 && v >= gc && (hold == 0 || v < hold)) hold = v;
         }
         if (entries) sdsfreesplitres(entries, count);
@@ -35374,7 +35496,7 @@ static uint64_t mmSwitchCoverOf(sds *entries, int count, const char *origin) {
     for (int i = 0; i < count; i++) {
         if (sdslen(entries[i]) > CONFIG_RUN_ID_SIZE + 1 && entries[i][CONFIG_RUN_ID_SIZE] == ':' &&
             !strncasecmp(entries[i], origin, CONFIG_RUN_ID_SIZE))
-            return strtoull(entries[i] + CONFIG_RUN_ID_SIZE + 1, NULL, 10);
+            return mmClockStrtoull(entries[i] + CONFIG_RUN_ID_SIZE + 1, NULL);
     }
     return 0;
 }

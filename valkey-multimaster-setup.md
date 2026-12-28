@@ -530,7 +530,7 @@ Other fields (among others):
     peer link, each `RREPLAY` frame (with a payload or a reference frame `MMREF`) and each `MMOP`, `LISTOP` and
     `MVCCSTATE` frame. A command in the payload of an `RREPLAY` frame is not a frame of its own. The totals of all
     links by kind are `mm_rx_stream_frames`, `mm_rx_peer_frames` and `mm_rx_ref_frames` (note 26).
-- `mvcc_clock`, `mvcc_clock_ahead_frames`
+- `mvcc_clock`, `mvcc_clock_ahead_frames`, `mvcc_bad_clock_frames`, `mvcc_bad_clocks` (note 4)
 - `mm_mesh_closed`, `mm_digest`, `mm_divergence_detected`
 - `mm_digest` on a replica: a plain replica with `mm_rules:1` (and a replica of such a replica) keeps the content
   terms of its primary, so its `mm_digest` is the `mm_digest` of its primary and of the peers of its primary when it
@@ -923,6 +923,20 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
 4. LWW uses the wall clock. Keep the clocks of the nodes in sync (NTP). A write on a node with a clock that is behind
    can lose against an older write of a node with a clock that is ahead. `mvcc_clock_ahead_frames` counts frames with
    a clock more than 1 second ahead of the local clock.
+   A clock has a hard ceiling of 4611686018427387903 (LLONG_MAX / 2, far after any real time). A node refuses each
+   clock above it, and also 0, a negative clock and a clock that is not a 64-bit number:
+   - an `RREPLAY` frame (also a command of a batch frame) is refused as a frame with a clock that is not valid, with a
+     log line `Invalid RREPLAY: the clock ... is not a valid MVCC clock`. It takes the path of each refused frame: the
+     link closes before it, and a second refusal skips it and asks the sender for a merge. `mvcc_bad_clock_frames`
+     counts these frames.
+   - an RDB with such a clock (the AUX fields `mvcc-clock`, `mm-frame-clock`, `mm-gc-high`, `mm-ops-floor` and the
+     key clocks) does not load: the log line `The RDB is not valid: the clock ...` names the field. The same is true
+     for the RDB of a full sync or of a merge.
+   - an AOF command (`MVCCSTATE` item, `MVCCRESTORE`, `MMOP`, `LISTOP`) with such a clock gets an error, and the load
+     goes on as `propagation-error-behavior` tells.
+   - `REPLCONF mm-data-clock`, `mm-clock` and the other cover and progress records of a peer with such a clock get an
+     error or are not valid, and an element entry with such a clock is dropped.
+   `mvcc_bad_clocks` counts all refused clocks. `DEBUG MM-CLOCK-RAISE` has no ceiling (tests only).
 5. Commands that do not replicate between the nodes:
    - SWAPDB is rejected with `MMNOREPL`, also in a transaction, a script, a function or a module call.
      LWW orders writes per key, and a swap of two databases needs one order of all swaps on all nodes.

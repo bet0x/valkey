@@ -1978,7 +1978,7 @@ static int mmlOpArgs(robj **argv, int argc, int j) {
 
 /* LISTOP <key> <op-ts> <op-origin> <base-ts> <base-origin> <operation> ...
  * Operations: INS <id> <value>, DEL <id>, SET <id> <value>, TDEL <id> <ts> <origin>, TSET <id> <ts> <origin> <value>,
- * RESET <ts> <origin>. DEL and SET have the clock of the operation. */
+ * RESET <ts> <origin>. DEL and SET have the clock of the operation. op-ts and base-ts are not above MVCC_CLOCK_MAX. */
 void listopCommand(client *c) {
     if (!mmlOpClientAllowed(c)) {
         addReplyError(c, "LISTOP is only for the AOF load, an atomic slot migration and the primary link of a multi-master node");
@@ -1994,7 +1994,8 @@ void listopCommand(client *c) {
         }
     }
     if (mmlParseU64(objectGetVal(c->argv[2]), sdslen(objectGetVal(c->argv[2])), &op_ts) != C_OK ||
-        mmlParseU64(objectGetVal(c->argv[4]), sdslen(objectGetVal(c->argv[4])), &base_ts) != C_OK) {
+        mmlParseU64(objectGetVal(c->argv[4]), sdslen(objectGetVal(c->argv[4])), &base_ts) != C_OK || op_ts > MVCC_CLOCK_MAX ||
+        base_ts > MVCC_CLOCK_MAX) {
         addReplyError(c, "LISTOP clock is not valid");
         return;
     }
