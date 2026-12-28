@@ -17801,12 +17801,13 @@ static int mvccMergePeerOps(int dbid, sds key, robj **valp, long long *expire, c
 }
 
 /* After the merge of the values: the peer logs of keys that the peer RDB does not have, then the union of the logs of
- * both sides in clock order (mmOpsMergeEnd()). */
+ * both sides in clock order (mmOpsMergeEnd()). The walk of the peer logs processes events, and the client commands then
+ * look up the table (mmMergeKeyHold()), so the walk uses a safe iterator: a lookup does no rehash step under it. */
 static void mvccMergeOpsEnd(const rdbSaveInfo *rsi) {
     mvccBuildPeerOps(rsi);
     mvccBuildPeerMarks(rsi);
     if (mvcc_peer_ops) {
-        dictIterator *di = dictGetIterator(mvcc_peer_ops);
+        dictIterator *di = dictGetSafeIterator(mvcc_peer_ops);
         dictEntry *de;
         while ((de = dictNext(di)) != NULL) {
             sds mk = dictGetKey(de), enc = dictGetVal(de);

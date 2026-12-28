@@ -3119,3 +3119,71 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
     }
 }
 }
+
+# A full sync with merge in which the peer RDB has the logs of partial writes of many keys that it has no value of
+# (INCREX XX on keys that do not exist): the merge applies these logs after the load and processes events between their
+# entries. A client reads other keys during the whole merge, and each read looks up the table of these logs
+# (mmMergeKeyHold()). With 3600 logs the table expands at 3585 entries, so it is in the middle of its rehash when the
+# walk starts: a read must not do a rehash step under the walk.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    set A [srv -1 client]
+    set A_host [srv -1 host]
+    set A_port [srv -1 port]
+    set B [srv 0 client]
+
+    test {MM merge: client reads during the merge of peer logs of keys without a value keep the walk of the logs valid} {
+        set n 3600
+        set origin 5555555555555555555555555555555555555555
+        foreach r [list $A $B] { assert_equal OK [$r debug mm-gc-pause 1] }
+        set ts [expr {[clock microseconds] + 60000000}]
+        set rd [valkey_deferring_client -1]
+        $rd replconf capa rreplay-peer
+        $rd read
+        set rids {}
+        for {set i 1} {$i <= $n} {incr i} {
+            incr ts
+            lappend rids $i
+            $rd rreplay $origin 9 $i $ts MMOP mmn:$i $ts $origin INCREX XX
+            if {[llength $rids] == 1000} {
+                mm_peer_acks $rd $rids
+                set rids {}
+            }
+        }
+        mm_peer_acks $rd $rids
+        $rd close
+        assert_equal $n [status $A mm_ops_keys]
+        assert_equal 0 [$A exists mmn:1 mmn:$n]
+        for {set i 0} {$i < 10} {incr i} {
+            $A set mmn:a$i $i
+            $B set mmn:b$i $i
+        }
+        $B config set multi-master-merge-step-delay 400000
+        $B replicaof add $A_host $A_port
+        wait_for_condition 500 10 {
+            [getInfoProperty [$B info multimaster] mm_merge_in_progress] == 1
+        } else {
+            fail "B did not start the merge"
+        }
+        set reads 0
+        set in_merge 1
+        while {$in_merge} {
+            assert_equal {} [$B get mmn:r$reads]
+            incr reads
+            set in_merge [expr {[getInfoProperty [$B info multimaster] mm_merge_in_progress] == 1 || [status $B master_link_status] ne {up}}]
+            after 10
+        }
+        $B config set multi-master-merge-step-delay 0
+        assert_morethan $reads 20
+        assert_equal $n [status $B mm_ops_keys]
+        wait_for_condition 100 100 {
+            [$A debug digest] eq [$B debug digest] && [status $A mm_digest] eq [status $B mm_digest]
+        } else {
+            fail "A and B differ after the merge"
+        }
+        assert_equal 9 [$B get mmn:a9]
+        assert_equal OK [$B debug mm-digest-check]
+        foreach r [list $A $B] { assert_equal OK [$r debug mm-gc-pause 0] }
+    }
+}
+}
