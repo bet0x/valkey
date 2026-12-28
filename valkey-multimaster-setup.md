@@ -1777,7 +1777,9 @@ Rules and limits:
    and the merge runs. On the target a merge keeps the import. A node that imports slots serves a merge to a peer
    node at once: the RDB of the session has no import and no data of the importing slots
    (`mm_merge_session_import_rdbs`). The user of the migration on the target (`AUTH` of
-   `CLUSTER MIGRATESLOTS`, or the default user) needs the `MVCCSTATE` command (category `@dangerous`).
+   `CLUSTER MIGRATESLOTS`, or the default user) needs the `MVCCSTATE` command (category `@dangerous`). The
+   progress values of the convergence check of the moved slots also move (item 6). A target of an older version
+   refuses them and fails the migration: upgrade the target before the source.
 4. The clusters can be a full mesh (each cluster lists all other clusters) or a chain (A - B - C: A and C do not list
    each other). In a chain the middle cluster relays the writes of each end to the other end, with no config. See
    section 10.2. In a full mesh no write is relayed.
@@ -1807,7 +1809,8 @@ Rules and limits:
    `mm_origin_N` line of the peer node). A tombstone in a common slot stays until each owner of the slot in all clusters
    can remove it (`gc_cutoff=` is the GC progress clock that the peer node sends), so the digests stay equal. The RDB
    keeps the progress values of the check (AUX `mm-slot-applied`), and the merges after a restart or a failover bring
-   them, so the state is `match` again without new writes. While a frame of an origin waits for a map of a peer cluster
+   them, so the state is `match` again without new writes. An atomic slot migration moves the values of the moved
+   slots to the target, so the check of the new common slots of the target is `match` without new writes. While a frame of an origin waits for a map of a peer cluster
    (`waiting=` on the `mm_origin_N` line of the origin, sent with `REPLCONF mm-waiting`), the links that have a newer
    frame of that origin stay `unknown`, not `diverged`. Under writes the epoch check of each link (`epoch=` on the same
    line, `REPLCONF mm-epoch`, item 6 of section 1) compares the epoch digest of the common slots, so a divergence is

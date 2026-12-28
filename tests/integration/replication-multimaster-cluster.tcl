@@ -2570,6 +2570,66 @@ mm_start_two_clusters 1 1 1 1 {tags {"repl external:skip cluster"}} {
     }
 }
 
+# The progress values of the convergence check move with a slot (atomic slot migration). Cluster A: R0 and R1, cluster
+# B: R2 and R3, same layout. A first migration A0 -> A1 makes the link A1-B0 and its first contact merges. Then B0
+# writes into a second slot of A0 before and during its export to A1 (the snapshot and the export pause carry the
+# values): the link has no merge, and no write follows.
+mm_start_two_clusters 2 0 2 0 {tags {"repl external:skip cluster"}} {
+    test "MM cluster: an atomic slot migration moves the progress values of the convergence check, so the check of the new common slots is match without new writes" {
+        foreach i {0 1 2 3} { R $i CONFIG SET multi-master-peers-map-interval 1 }
+        set id1 [R 1 CLUSTER MYID]
+        set b0 [mm_origin_id_of 2]
+        lassign [mm_tag_on 0] tag0 slot0
+        lassign [mm_tag_on 0 [list $slot0]] tag1 slot1
+        R 0 CLUSTER MIGRATESLOTS SLOTSRANGE $slot0 $slot0 NODE $id1
+        wait_for_condition 200 100 {
+            [mm_slot_owner_port 1 $slot0] == [srv -1 port] && [mm_origin_field 1 $b0 digest] ne {} &&
+            [mm_cluster_merges_done 0 2] && [mm_cluster_merges_done 2 2]
+        } else {
+            fail "the first slot did not move, or the link A1-B0 is not ready: [R 1 INFO replication multimaster]"
+        }
+        R 2 SET "{$tag0}:b" x
+        wait_for_condition 100 100 {
+            [R 1 GET "{$tag0}:b"] eq {x} && [mm_links_digest {1 2 2 1} match]
+        } else {
+            fail "the link A1-B0 is not match after a write of B0: [mm_origin_field 1 $b0 digest]"
+        }
+        for {set i 0} {$i < 10} {incr i} { R 2 SET "{$tag1}:b$i" $i }
+        wait_for_condition 100 100 {
+            [R 0 GET "{$tag1}:b9"] eq {9}
+        } else {
+            fail "A0 did not get the writes of B0"
+        }
+        set merges [s -1 mm_cluster_merges]
+        R 0 DEBUG SLOTMIGRATION PREVENT-PAUSE 1
+        R 0 CLUSTER MIGRATESLOTS SLOTSRANGE $slot1 $slot1 NODE $id1
+        mm_wait_migration_state 0 $slot1 waiting-to-pause
+        for {set i 10} {$i < 20} {incr i} { R 2 SET "{$tag1}:b$i" $i }
+        wait_for_condition 100 100 {
+            [R 0 GET "{$tag1}:b19"] eq {19}
+        } else {
+            fail "A0 did not get the writes of B0 during the export"
+        }
+        R 0 DEBUG SLOTMIGRATION PREVENT-PAUSE 0
+        wait_for_condition 200 50 {
+            [R 1 CLUSTER COUNTKEYSINSLOT $slot1] == 20 && [R 0 CLUSTER COUNTKEYSINSLOT $slot1] == 0 &&
+            [mm_slot_owner_port 0 $slot1] == [srv -1 port]
+        } else {
+            fail "the second slot did not move"
+        }
+        # The state of a link stays until the next check message, and B0 has the new common slot only after its next
+        # map read (each second): wait for both, so the state is not the one from before the migration.
+        after 3000
+        wait_for_condition 100 100 {
+            [mm_links_digest {1 2 2 1 0 2 2 0 1 3 3 1} match]
+        } else {
+            fail "the convergence check is not match after the migration: A1-B0 [mm_origin_field 1 $b0 digest], B0-A1 [mm_origin_field 2 [mm_origin_id_of 1] digest]"
+        }
+        assert_equal $merges [s -1 mm_cluster_merges]
+        foreach i {0 1 2 3} { assert_equal 0 [s -$i mm_divergence_detected] }
+    }
+}
+
 # Writes of both clusters (the cluster clients of clients) to keys of all slots: strings, hashes, sets, counters, lists,
 # sorted sets, deletes (EXPIRE 0) and keys with a short TTL. With tag, half of the writes go to keys of the slot of the
 # tag.

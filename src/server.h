@@ -5513,6 +5513,7 @@ void mmexpiredCommand(client *c);
 void mvccxaddCommand(client *c);
 void replicationMMSlotExportFeed(void);
 int replicationMMSlotSnapshot(rio *aof, list *slot_ranges);
+void replicationMMSlotExportPaused(void);
 int replicationMMRefuseSetSlot(client *c);
 int replicationMMCommandPausesWithWrites(client *c);
 void replicationMMBusyEnded(void);
