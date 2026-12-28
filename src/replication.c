@@ -26584,6 +26584,87 @@ static void mmWriterEchoSeen(unsigned long long replay_id) {
         listDelNode(mm_writer_echo, ln);
 }
 
+/* A frame of mmWriterSortFrames() and its position in the list. */
+typedef struct mmWriterSortItem {
+    rreplayPendingFrame *entry;
+    size_t pos;
+} mmWriterSortItem;
+
+/* qsort() order of mmWriterSortFrames(): by replay id, then by the position in the list. */
+static int mmWriterSortCmp(const void *a, const void *b) {
+    const mmWriterSortItem *x = a, *y = b;
+    if (x->entry->replay_id != y->entry->replay_id) return x->entry->replay_id < y->entry->replay_id ? -1 : 1;
+    return x->pos < y->pos ? -1 : (x->pos > y->pos);
+}
+
+/* Sort the frames of the list all (rreplayPendingFrame) by replay id, in O(n log n): at a primary change the list holds
+ * the echo list, the writer queues and the parked frames, which can be more than 100000 frames. Frames with the same
+ * replay id keep their order. */
+static void mmWriterSortFrames(list *all) {
+    size_t n = listLength(all);
+    if (n < 2) return;
+    mmWriterSortItem *v = zmalloc(sizeof(*v) * n);
+    size_t i = 0;
+    listNode *ln;
+    while ((ln = listFirst(all)) != NULL) {
+        v[i].entry = listNodeValue(ln);
+        v[i].pos = i;
+        i++;
+        listUnlinkNode(all, ln);
+        zfree(ln);
+    }
+    qsort(v, n, sizeof(*v), mmWriterSortCmp);
+    for (i = 0; i < n; i++) listAddNodeTail(all, v[i].entry);
+    zfree(v);
+}
+
+/* DEBUG MM-WRITER-SORT-CHECK <count>: sort count frames in the order that mmWriterTakeFrames() takes them at a primary
+ * change: the frames that wait for their echo (the higher half of the replay ids), then the parked frames (the lower
+ * half), in groups of three frames with the same replay id. Check the order by replay id, and that frames with the same
+ * replay id keep their order. Return the time of the sort in microseconds, or -1 with err (zmalloc) if the count is not valid or the check
+ * failed. */
+long long replicationMMWriterSortCheck(long long count, char **err) {
+    if (count < 1 || count > 10000000) {
+        *err = zstrdup("the count must be 1 to 10000000");
+        return -1;
+    }
+    list *all = listCreate();
+    all->free = zfree;
+    long long half = count / 2;
+    for (long long i = 0; i < count; i++) {
+        rreplayPendingFrame *entry = zcalloc(sizeof(*entry));
+        long long k = i < count - half ? half + i : i - (count - half);
+        entry->replay_id = (unsigned long long)(k - k % 3 + 1);
+        entry->clock = (uint64_t)i;
+        listAddNodeTail(all, entry);
+    }
+    long long start = ustime();
+    mmWriterSortFrames(all);
+    long long us = ustime() - start;
+    rreplayPendingFrame *prev = NULL;
+    listIter li;
+    listNode *ln;
+    listRewind(all, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        rreplayPendingFrame *entry = listNodeValue(ln);
+        if (prev && (prev->replay_id > entry->replay_id || (prev->replay_id == entry->replay_id && prev->clock > entry->clock))) {
+            char buf[128];
+            snprintf(buf, sizeof(buf), "the frame %llu comes before the frame %llu", prev->replay_id, entry->replay_id);
+            *err = zstrdup(buf);
+            listRelease(all);
+            return -1;
+        }
+        prev = entry;
+    }
+    if ((long long)listLength(all) != count) {
+        *err = zstrdup("the sort lost frames");
+        listRelease(all);
+        return -1;
+    }
+    listRelease(all);
+    return us;
+}
+
 /* DEBUG MM-WRITER-ECHO-CHECK <count>: add count frames to the empty list of the frames that wait for their echo, in the
  * order of their ACKs (the replay ids 2 to count, then 1: a moved frame), then let the echo of each replay id arrive
  * from 1 up (mmWriterEchoSeen()), and check that no frame with an echo waits. Return the time in microseconds, or -1 with
@@ -26659,26 +26740,7 @@ static list *mmWriterTakeFrames(void) {
             zfree(ln);
         }
     }
-    size_t n = listLength(all);
-    if (n > 1) {
-        rreplayPendingFrame **v = zmalloc(sizeof(*v) * n);
-        size_t i = 0;
-        while ((ln = listFirst(all)) != NULL) {
-            v[i++] = listNodeValue(ln);
-            listDelNode(all, ln);
-        }
-        for (size_t a = 1; a < n; a++) {
-            rreplayPendingFrame *x = v[a];
-            size_t b = a;
-            while (b > 0 && v[b - 1]->replay_id > x->replay_id) {
-                v[b] = v[b - 1];
-                b--;
-            }
-            v[b] = x;
-        }
-        for (i = 0; i < n; i++) listAddNodeTail(all, v[i]);
-        zfree(v);
-    }
+    mmWriterSortFrames(all);
     return all;
 }
 

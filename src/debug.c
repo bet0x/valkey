@@ -576,6 +576,9 @@ void debugCommand(client *c) {
             "MM-WRITER-ECHO-CHECK <count>",
             "    Multi-master cluster mode: add <count> frames to the empty list of the frames of a writer replica that wait for",
             "    their echo, let the echo of each arrive, and check that none waits after its echo. Reply the time in microseconds.",
+            "MM-WRITER-SORT-CHECK <count>",
+            "    Multi-master cluster mode: sort <count> frames of a writer replica by replay id, as at a change of its primary,",
+            "    and check the order. Reply the time of the sort in microseconds.",
             "MM-CLOCK-RAISE <clock>",
             "    Multi-master: raise the MVCC clock of this node to <clock> (microseconds), as a frame of a peer with that clock does.",
             "    The next local write gets a higher clock.",
@@ -826,6 +829,17 @@ void debugCommand(client *c) {
         long long us = replicationMMWriterEchoCheck(count, &err);
         if (us < 0) {
             addReplyErrorFormat(c, "MM writer echo check failed: %s", err);
+            zfree(err);
+        } else {
+            addReplyLongLong(c, us);
+        }
+    } else if (!strcasecmp(objectGetVal(c->argv[1]), "mm-writer-sort-check") && c->argc == 3) {
+        long long count;
+        if (getLongLongFromObjectOrReply(c, c->argv[2], &count, NULL) != C_OK) return;
+        char *err = NULL;
+        long long us = replicationMMWriterSortCheck(count, &err);
+        if (us < 0) {
+            addReplyErrorFormat(c, "MM writer sort check failed: %s", err);
             zfree(err);
         } else {
             addReplyLongLong(c, us);
