@@ -62,6 +62,7 @@
 
 uint64_t replicationMMNextLocalClock(void);
 int replicationMMOpIsFresh(int dbid, robj *keyobj, sds elem, uint64_t ts, const char *tie_break);
+int replicationMMOpFreshFloor(int dbid, robj *keyobj, uint64_t *ts, const char **tie_break);
 int replicationMMTtlWriteAfter(int dbid, robj *keyobj, uint64_t ts, const char *tie_break, uint64_t *wts, sds *wtb, long long *expire);
 int replicationMMTtlWritesAfter(int dbid, robj *keyobj, uint64_t ts, const char *tie_break, mmTtlWrite **out);
 int replicationMMTtlWriteBefore(int dbid, robj *keyobj, uint64_t ts, const char *tie_break, uint64_t *wts, sds *wtb, long long *expire);
@@ -196,6 +197,7 @@ typedef struct mmoSaved {
     int nkeys;
     int all_db;
     int held;
+    int lazy;
     struct mmoSaved *prev;
 } mmoSaved;
 
@@ -279,6 +281,7 @@ static struct {
     unsigned long long noanykey_breaks;
     unsigned long long cmd_gen;
     unsigned long long lazy_frees;
+    unsigned long long old_checks;
     list *lazy_logs;
     unsigned long long tb_gen;
 } mmo = {.hold_timer = -1, .rewind_direct = 1};
@@ -1274,6 +1277,78 @@ static int mmoFresh(mmoKey *k, mmoEntry *en) {
     return replicationMMOpIsFresh(k->dbid, k->key, en->kind == MMO_STRING ? NULL : en->elem, en->ts, en->tb);
 }
 
+/* The count of entries at the start of the log of k that are not newer than the clock that a fresh partial write of
+ * the key must be newer than (replicationMMOpFreshFloor()): all of them are old, of any kind. A binary search on the
+ * clock order of the log. A first entry without a clock is always fresh: then 0. */
+static size_t mmoOldByFloor(mmoKey *k) {
+    if (k->n == 0 || mmoAt(k, 0)->ts == 0) return 0;
+    uint64_t fts;
+    const char *ftb;
+    replicationMMOpFreshFloor(k->dbid, k->key, &fts, &ftb);
+    mmo.old_checks++;
+    size_t lo = 0, hi = k->n;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        mmoEntry *en = mmoAt(k, mid);
+        int newer = en->ts != fts ? en->ts > fts : (ftb == NULL || strcmp(en->tb, ftb) > 0);
+        if (newer)
+            hi = mid;
+        else
+            lo = mid + 1;
+    }
+    return lo;
+}
+
+/* Remove all entries of the log k in one step, with the same result as mmoDropPrefix(k, k->n): a barrier whose entry
+ * goes becomes stale, the sum of the deltas goes to zero (not if it is saturated) and the element table stays, empty.
+ * With *job (a removal with the lazyfree rule on) the entries and the element table go to that lazy free job, else each
+ * entry goes to mmoEntryFreeLater(). *effort: the effort of the job. */
+static void mmoDropAllOld(mmoKey *k, mmoLazyLogs **job, size_t *effort) {
+    for (int which = MMO_BAR; which <= MMO_SBAR; which <<= 1) {
+        int i = mmoBarIdx(which);
+        if (k->bar_tb[i] == NULL || (k->bar_stale & which)) continue;
+        for (size_t p = mmoUpper(k, k->bar_ts[i], k->bar_tb[i]); p > 0; p--) {
+            mmoEntry *en = mmoAt(k, p - 1);
+            if (mmoClockCmp(en->ts, en->tb, k->bar_ts[i], k->bar_tb[i]) != 0) break;
+            if (mmoIsBarrierEntry(which, en)) {
+                k->bar_stale |= which;
+                break;
+            }
+        }
+    }
+    if (k->abs_sum != UINT64_MAX) k->abs_sum = 0;
+    hashtable *elems = k->elems;
+    k->elems = elems ? hashtableCreate(&mmoElemTableType) : NULL;
+    if (job) {
+        mmoKey *old = zcalloc(sizeof(*old));
+        old->b = k->b;
+        old->nb = k->nb;
+        old->capb = k->capb;
+        old->start = k->start;
+        old->elems = elems;
+        if (*job == NULL) *job = zcalloc(sizeof(**job));
+        *effort += mmoLazyLogsAdd(*job, old) + k->n;
+    } else {
+        if (elems) hashtableRelease(elems);
+        if (mmo.free_cap - mmo.free_n < k->n) {
+            while (mmo.free_cap - mmo.free_n < k->n) mmo.free_cap = mmo.free_cap ? mmo.free_cap * 2 : 1024;
+            mmo.free_q = zrealloc(mmo.free_q, sizeof(mmoEntry *) * mmo.free_cap);
+        }
+        for (size_t j = 0; j < k->nb; j++) {
+            memcpy(mmo.free_q + mmo.free_n, k->b[j]->e, sizeof(mmoEntry *) * k->b[j]->n);
+            mmo.free_n += k->b[j]->n;
+            zfree(k->b[j]);
+        }
+        zfree(k->b);
+        zfree(k->start);
+    }
+    k->b = NULL;
+    k->start = NULL;
+    k->nb = k->capb = 0;
+    mmo.entries -= k->n;
+    k->n = 0;
+}
+
 /* Find the index of an entry in the log of k (*pos). Return 0 if the log does not have it. */
 static int mmoFindPos(mmoKey *k, const mmoEntry *en, size_t *pos) {
     for (size_t i = mmoUpper(k, en->ts, en->tb); i > 0; i--) {
@@ -1298,14 +1373,18 @@ static size_t mmoPosOf(mmoKey *k, const mmoEntry *en) {
  * the element), so these removals stop at the first entry that is not old: the cost is the number of removed entries.
  * The freshness of a string entry depends only on its clock (the clocks of the key), so in a run of string entries at
  * the start of the log a binary search finds the end of the old entries, and the entries go to mmoEntryFreeLater().
+ * First a binary search on the clock that a fresh entry must be newer than (mmoOldByFloor()) skips the old entries of
+ * any kind at the start without a check of each element: a replayed flush makes all entries of its logs old. A log
+ * that is all old goes in one step (mmoDropAllOld(), with job: the lazyfree rule of the write).
  * An old entry that is not at such a start stays until a rewind, a full sync or the GC removes it: no undo and no
  * run again uses it (mmoUndoTail(), mmoRedo()), as the old entries of a local full write of an element. */
-static void mmoDropOldPrefix(mmoKey *k) {
-    size_t cnt = 0;
+static void mmoDropOldPrefix(mmoKey *k, mmoLazyLogs **job, size_t *effort) {
+    size_t cnt = mmoOldByFloor(k);
     while (cnt < k->n) {
         size_t end = cnt;
         while (end < k->n && mmoAt(k, end)->kind == MMO_STRING) end++;
         if (end == cnt) {
+            mmo.old_checks++;
             if (mmoFresh(k, mmoAt(k, cnt))) break;
             cnt++;
             continue;
@@ -1313,6 +1392,7 @@ static void mmoDropOldPrefix(mmoKey *k) {
         size_t lo = cnt, hi = end;
         while (lo < hi) {
             size_t mid = lo + (hi - lo) / 2;
+            mmo.old_checks++;
             if (mmoFresh(k, mmoAt(k, mid)))
                 hi = mid;
             else
@@ -1321,7 +1401,10 @@ static void mmoDropOldPrefix(mmoKey *k) {
         cnt = lo;
         if (cnt < end) break;
     }
-    if (cnt) mmoDropPrefix(k, cnt);
+    if (cnt && cnt == k->n)
+        mmoDropAllOld(k, job, effort);
+    else if (cnt)
+        mmoDropPrefix(k, cnt);
 }
 
 static void mmoDropOldElem(mmoKey *k, sds elem) {
@@ -5239,13 +5322,16 @@ static void mmoUndoHoldEnd(mmoUndone *u) {
 
 /* After the write: remove the entries that the write made old (mmoDropOldPrefix(), mmoDropOldElem()), apply the undone
  * entries again (after a type conflict that the write won, all entries of the log: mmOpsTypeReplaced()), and send the
- * result to the AOF and the import stream of a slot migration. */
+ * result to the AOF and the import stream of a slot migration. The old entries of a replayed flush go with the lazyfree
+ * rule of the flush (mmOpsFlushed()). */
 void mmOpsRestoreNewer(void *saved) {
     mmoSaved *s = saved;
     if (s == NULL) return;
     if (mmo.wrap == s) mmo.wrap = s->prev;
     server.mm_expire_hold -= s->held;
     server.rreplay_exec_depth++;
+    mmoLazyLogs *job = NULL;
+    size_t effort = 0;
     for (int i = 0; i < s->nkeys; i++) {
         mmoSavedKey *sk = &s->keys[i];
         int dbid = mmoComposedDb(sk->mk, sdslen(sk->mk));
@@ -5256,7 +5342,7 @@ void mmOpsRestoreNewer(void *saved) {
             for (size_t j = 0; j < sk->n; j++) mmoEntryFree(sk->e[j]);
             zfree(sk->e);
         } else {
-            mmoDropOldPrefix(k);
+            mmoDropOldPrefix(k, s->lazy ? &job : NULL, &effort);
             for (int m = 0; m < sk->nelems; m++) mmoDropOldElem(k, sk->elems[m]);
             if (sk->now && !sk->retype && mmoFoldKept(k, sk)) goto next;
             if (sk->now) decrRefCount(sk->now);
@@ -5281,6 +5367,7 @@ void mmOpsRestoreNewer(void *saved) {
         sdsfree(sk->mk);
         mmoFreeElems(sk->elems, sk->nelems);
     }
+    if (job) mmoLazyLogsSend(job, effort);
     server.rreplay_exec_depth--;
     zfree(s->keys);
     sdsfree(s->tb);
@@ -5351,9 +5438,13 @@ static int mmoAllDbsEmpty(void) {
 /* A flush of a database (-1: all), or of the keys of slots: the logs of the keys that it removed go. lazy: the lazyfree
  * rule of the flush (FLUSHALL ASYNC, lazyfree-lazy-user-flush, lazyfree-lazy-server-del for the flush of a peer): the
  * logs go to the lazy free thread as the keys of the flush, and when all keys are gone the GC marks too (a new empty
- * table takes their place). */
+ * table takes their place). A replayed flush keeps the logs that mmOpsSaveNewerDb() wraps and gives its rule to
+ * mmOpsRestoreNewer(). */
 void mmOpsFlushed(int dbid, const unsigned char *slots, int lazy) {
-    if (mmo.wrap && mmo.wrap->all_db) return;
+    if (mmo.wrap && mmo.wrap->all_db) {
+        mmo.wrap->lazy = lazy;
+        return;
+    }
     if (lazy && dbid == -1 && slots == NULL && mmo.marks && dictSize(mmo.marks) && mmoAllDbsEmpty()) {
         dict *marks = mmo.marks;
         mmo.marks = dictCreate(&mmoTbDictType);
@@ -6938,12 +7029,13 @@ char *mmOpsInfo(char *info) {
                         "mm_ops_module_waits:%llu\r\n"
                         "mm_ops_keyspace_modules:%lu\r\n"
                         "mm_ops_module_reads:%llu\r\n"
-                        "mm_ops_noanykey_breaks:%llu\r\n",
+                        "mm_ops_noanykey_breaks:%llu\r\n"
+                        "mm_ops_old_checks:%llu\r\n",
                         mmOpsKeyCount(), mmo.entries, mmo.rewinds, mmo.key_rewinds, mmo.undone, mmo.lost, mmo.gc_removed, mmo.commuted, mmo.scanned, mmo.folds,
                         mmo.folded, (unsigned long long)mmo.gc_floor, mmo.summed, mmo.batches, mmo.batched, mmo.key_folds,
                         mmo.folds_below_floor, mmOpsGcMarkCount(), mmo.pending ? listLength(mmo.pending) : 0UL, mmo.held_keys,
                         mmo.holds, mmo.key_folds_direct, mmo.peer_folds_direct, mmo.emits_skipped,
                         (unsigned long long)mmo.free_n, mmo.lazy_frees, mmo.tbs ? dictSize(mmo.tbs) : 0UL, mmo.rewinds_direct, mmo.rewind_records, mmo.rewind_replays,
                         mmo.rewind_replay_errors, mmo.batch_rewinds_direct, mmo.drain_waits, mmo.module_waits,
-                        mmo.keyspace_modules, mmo.module_reads, mmo.noanykey_breaks);
+                        mmo.keyspace_modules, mmo.module_reads, mmo.noanykey_breaks, mmo.old_checks);
 }

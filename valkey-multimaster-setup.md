@@ -769,7 +769,11 @@ Other fields (among others):
   `SYNC`, else `lazyfree-lazy-user-flush`; `lazyfree-lazy-server-del` for an `MVCCSTATE FLUSH` and a slot drop), and
   a flush of all databases also frees the GC marks as a whole. A large log (more than 64 entries) of a deleted or
   overwritten key follows the rule of the delete, as the value (`UNLINK`, `lazyfree-lazy-user-del`,
-  `lazyfree-lazy-server-del`). The logs of the keys that the flush of a peer removes go to `mm_ops_lazy_free_entries`
+  `lazyfree-lazy-server-del`). The flush of a peer makes the entries of its logs old: a log that is all old goes in
+  one step with `lazyfree-lazy-server-del` (here, else to `mm_ops_lazy_free_entries`)
+- `mm_ops_old_checks`: the freshness checks of the removal of the old entries of a log after a replayed write of the
+  full key or a replayed flush: one binary search on the clocks of each log, then a check of each element entry only
+  where the clocks of its element decide
 - `mm_ops_tie_breaks`: the shared tie-breaks of the entries of the logs (one for each origin, and one for each
   pending full write). The logs that the lazy free thread frees keep their tie-breaks until the thread is done.
   `DEBUG MM-OPS-CHECK` checks the count of each against the entries

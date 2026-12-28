@@ -6284,3 +6284,110 @@ start_server {overrides {save {}}} {
     }
 }
 }
+
+# A replayed flush of a peer makes all entries of the logs of the flushed keys old. The removal of the old entries
+# finds them with one binary search on the clocks of each log, not with a freshness check of each hash field or sorted
+# set member, and a log that is all old goes in one step with the lazyfree rule of the flush (lazyfree-lazy-server-del).
+# A key with newer entries keeps them and gets them again after the flush.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes repl-diskless-sync-delay 0}} {
+start_server {overrides {save {}}} {
+    set P [srv -1 client]
+    set R [srv 0 client]
+    $P select 9
+    $R select 9
+    $R replicaof [srv -1 host] [srv -1 port]
+    wait_for_condition 100 100 {
+        [status $R master_link_status] eq {up}
+    } else {
+        fail "the replica did not connect"
+    }
+    $P debug mm-gc-pause 1
+    set peer [mmo_peer -1]
+
+    proc mmo_flush_settled {r tbs} {
+        return [expr {[status $r mm_ops_tie_breaks] == $tbs && [$r debug mm-ops-check] eq {OK}}]
+    }
+
+    proc mmo_node_us {r} {
+        lassign [$r time] s us
+        return [expr {$s * 1000000 + $us}]
+    }
+
+    test {MM ops: a replayed flush removes the old entries of hash and sorted set logs without a check of each entry} {
+        set server_del [lindex [$P config get lazyfree-lazy-server-del] 1]
+        set rd [valkey_deferring_client -1]
+        $rd select 9
+        $rd read
+        foreach lazy {yes no} {
+            for {set k 0} {$k < 20} {incr k} {
+                for {set f 0} {$f < 500} {incr f} {
+                    $rd hincrby mmrf:h$k f$f 1
+                    $rd zincrby mmrf:z$k 1 m$f
+                }
+            }
+            for {set i 0} {$i < 100} {incr i} {
+                $rd incr mmrf:c$i
+            }
+            for {set f 0} {$f < 200} {incr f} {
+                $rd hincrby mmrf:s f$f 5
+            }
+            for {set i 0} {$i < 20000 + 100 + 200} {incr i} {
+                $rd read
+            }
+            after 5
+            set t [mmo_node_us $P]
+            after 5
+            for {set f 0} {$f < 200} {incr f} {
+                $P hincrby mmrf:s f$f 1
+            }
+            assert_equal 141 [status $P mm_ops_keys]
+            assert_equal 20500 [status $P mm_ops_entries]
+            assert_equal OK [$P debug mm-ops-check]
+            $P config set lazyfree-lazy-server-del $lazy
+            set checks [status $P mm_ops_old_checks]
+            set of [status $P mm_ops_lazy_frees]
+            set lf [status $P lazyfreed_objects]
+            mm_peer_rreplay $peer $::mmo_origin 9 [incr ::mmo_rid] $t FLUSHALL
+            assert_range [expr {[status $P mm_ops_old_checks] - $checks}] 1 [expr {2 * 141}]
+            assert_equal 1 [status $P mm_ops_keys]
+            assert_equal 200 [status $P mm_ops_entries]
+            assert_equal 1 [$P dbsize]
+            set want {}
+            for {set f 0} {$f < 200} {incr f} {lappend want f$f 1}
+            assert_equal $want [$P hgetall mmrf:s]
+            if {$lazy} {
+                assert_equal [expr {$of + 1}] [status $P mm_ops_lazy_frees]
+                wait_for_condition 100 50 {
+                    [status $P lazyfreed_objects] >= $lf + 1
+                } else {
+                    fail "the lazy free thread did not free the old entries"
+                }
+            } else {
+                assert_equal $of [status $P mm_ops_lazy_frees]
+            }
+            wait_for_condition 100 50 {
+                [status $P mm_ops_lazy_free_entries] == 0 && [mmo_flush_settled $P 1]
+            } else {
+                fail "the old entries are not freed: [status $P mm_ops_lazy_free_entries] [status $P mm_ops_tie_breaks] [$P debug mm-ops-check]"
+            }
+            assert_equal OK [$P debug mm-digest-check]
+            $P hincrby mmrf:s f0 1
+            assert_equal 201 [status $P mm_ops_entries]
+            assert_equal OK [$P debug mm-ops-check]
+            assert_equal OK [$P debug mm-digest-check]
+            wait_for_ofs_sync $P $R
+            assert_equal [$P debug digest] [$R debug digest]
+            assert_equal 2 [$R hget mmrf:s f0]
+            $P flushall sync
+            wait_for_condition 100 50 {
+                [mmo_flush_settled $P 0]
+            } else {
+                fail "the logs of the step stay: [status $P mm_ops_tie_breaks] [$P debug mm-ops-check]"
+            }
+        }
+        $rd close
+        $P config set lazyfree-lazy-server-del $server_del
+    }
+    $peer close
+}
+}

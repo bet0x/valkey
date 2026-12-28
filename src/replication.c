@@ -13736,6 +13736,22 @@ int replicationMMOpIsFresh(int dbid, robj *keyobj, sds elem, uint64_t ts, const 
     return mvccClockIsNewer(ts, tie_break, &e->reset);
 }
 
+/* The clock that a partial write of a key must be newer than to be fresh (replicationMMOpIsFresh()): the reset clock of
+ * the element entry of the key, or the value clock if the key has no element entry. A partial write that is not newer
+ * is not fresh. Return 1 if the key has no element entry: then a partial write is fresh only if it is newer. */
+int replicationMMOpFreshFloor(int dbid, robj *keyobj, uint64_t *ts, const char **tie_break) {
+    mvccKeyElems *e = mvccGetKeyElems(dbid, keyobj, 0);
+    if (e != NULL) {
+        *ts = e->reset.ts;
+        *tie_break = e->reset.tie_break;
+        return 0;
+    }
+    char *tb;
+    mvccGetValueClock(dbid, keyobj, ts, &tb);
+    *tie_break = tb;
+    return 1;
+}
+
 /* Return 1 if the last TTL write of a key (the TTL clock, meta of its element entry) is not older than the partial write
  * with clock (ts, tie_break), and give its clock (*wts, *wtb: a copy or NULL) and its TTL (*expire: -1 for no TTL,
  * LLONG_MIN if not known). Without an element entry the TTL clock is the key clock, which a fresh partial write is newer than. */
