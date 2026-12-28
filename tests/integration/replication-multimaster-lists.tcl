@@ -1337,6 +1337,50 @@ start_server {overrides {save {}}} {
         $A del mml:run
     }
 
+    # 500 LSETs of a peer whose elements did not come yet are pending sets of the list on both nodes. The delete of the
+    # list frees their table in the lazy free thread (UNLINK on A, the replicated UNLINK on B).
+    test {MM lists: a delete of a list frees its large pending set table in the lazy free thread} {
+        $A rpush mml:pset a
+        wait_for_condition 100 50 {
+            [$B llen mml:pset] == 1
+        } else {
+            fail "the list did not reach B"
+        }
+        set origin 6666666666666666666666666666666666666666
+        set ts1 [clock microseconds]
+        set ops {}
+        for {set i 1} {$i <= 500} {incr i} { lappend ops SET $i [string repeat v 20]$i }
+        foreach n [list $A $B] {$n config set multi-master-no-forward yes}
+        foreach level {-1 0} {
+            set peer [valkey_client $level]
+            $peer select 9
+            assert_equal OK [$peer replconf capa rreplay-peer]
+            $peer rreplay $origin 9 1 $ts1 LISTOP mml:pset $ts1 $origin $ts1 $origin {*}$ops
+            $peer close
+        }
+        foreach n [list $A $B] {$n config set multi-master-no-forward no}
+        assert_equal {a} [$B lrange mml:pset 0 -1]
+        foreach n [list $A $B] { assert_equal OK [$n debug mm-digest-check] }
+        set fa [status $A mm_list_gc_lazy_frees]
+        set fb [status $B mm_list_gc_lazy_frees]
+        set la [status $A lazyfreed_objects]
+        set lb [status $B lazyfreed_objects]
+        $A unlink mml:pset
+        wait_for_condition 100 50 {
+            [$B exists mml:pset] == 0
+        } else {
+            fail "the delete did not reach B"
+        }
+        assert_equal [expr {$fa + 1}] [status $A mm_list_gc_lazy_frees]
+        assert_equal [expr {$fb + 1}] [status $B mm_list_gc_lazy_frees]
+        wait_for_condition 100 50 {
+            [status $A lazyfreed_objects] >= $la + 500 && [status $B lazyfreed_objects] >= $lb + 500
+        } else {
+            fail "the lazy free thread did not free the pending sets"
+        }
+        foreach n [list $A $B] { assert_equal OK [$n debug mm-digest-check] }
+    }
+
     # A frame that changes nothing in the data or the clocks is a stale frame (rreplay_stale_relayed) and still goes on:
     # a LISTOP whose operations are already known or older than the reset of the list, an MMEXPIRED whose delete is
     # older than the key or than its delete, and a write that loses a type conflict with an old DEL that is not newer

@@ -59,7 +59,7 @@ typedef struct mmlChunk {
 
 typedef struct mmlPendingSet {
     mmlClock clock;
-    robj *value;
+    sds value;
 } mmlPendingSet;
 
 typedef struct mmListState {
@@ -156,7 +156,7 @@ static void mmlPendingSetEntryFree(void *entry) {
     mmlPendingSet *ps = dictGetVal(de);
     sdsfree(dictGetKey(de));
     if (ps) {
-        decrRefCount(ps->value);
+        sdsfree(ps->value);
         zfree(ps);
     }
     zfree(de);
@@ -1061,8 +1061,8 @@ static int mmlStateChunksFree(mmListState *st, int lazy) {
 }
 
 /* Remove all IDs, tombstones, set clocks and pending sets of st. With lazy (the lazyfree-lazy-* rule of the write that
- * removed or replaced the list, or the GC), large ID chunks, LSET value tables, tombstone tables and set clock tables go
- * to the lazy free thread: their entries hold only memory. */
+ * removed or replaced the list, or the GC), large ID chunks, LSET value tables, tombstone tables, set clock tables and
+ * pending set tables go to the lazy free thread: their entries hold only memory. */
 static void mmlStateClear(mmListState *st, int lazy) {
     if (mmlStateChunksFree(st, lazy)) mml.gc_lazy_frees++;
     st->chunks = NULL;
@@ -1101,7 +1101,10 @@ static void mmlStateClear(mmListState *st, int lazy) {
         st->sets = NULL;
     }
     if (st->psets) {
-        dictRelease(st->psets);
+        if (!lazy)
+            dictRelease(st->psets);
+        else if (freeDictAsync(st->psets))
+            mml.gc_lazy_frees++;
         st->psets = NULL;
     }
     st->gen = ++mml.gen;
@@ -1521,8 +1524,7 @@ static void mmlApplyIns(mmlApplyCtx *a, const mmlId *id, robj *value) {
         mmlPendingSet *ps = dictGetVal(de);
         if (mmlClockCmp(ps->clock, ic) > 0) {
             decrRefCount(v);
-            v = ps->value;
-            incrRefCount(v);
+            v = createStringObject(ps->value, sdslen(ps->value));
             setc = ps->clock;
             has_set = 1;
         }
@@ -1826,8 +1828,7 @@ static void mmlApplyInsRun(mmlApplyCtx *a, robj **argv, int argc, int from, int 
         mmlPendingSet *ps = dictGetVal(de);
         if (mmlClockCmp(ps->clock, mmlIdClock(&it[i].id)) > 0) {
             decrRefCount(it[i].value);
-            it[i].value = ps->value;
-            incrRefCount(it[i].value);
+            it[i].value = createStringObject(ps->value, sdslen(ps->value));
             it[i].setc = ps->clock;
             it[i].has_set = 1;
         }
@@ -1849,6 +1850,13 @@ static void mmlApplyInsRun(mmlApplyCtx *a, robj **argv, int argc, int from, int 
     mmlSeqInsertSorted(st, it, u);
     a->changes += u;
     zfree(it);
+}
+
+/* A private copy of the value of a pending set: the pending set table holds no shared object, so the lazy free thread
+ * can free it (mmlStateClear()). */
+static sds mmlPendingSetValue(robj *value) {
+    if (sdsEncodedObject(value)) return sdsdup(objectGetVal(value));
+    return sdsfromlonglong((long)objectGetVal(value));
 }
 
 static void mmlApplySet(mmlApplyCtx *a, const mmlId *id, mmlClock sc, robj *value) {
@@ -1886,9 +1894,8 @@ static void mmlApplySet(mmlApplyCtx *a, const mmlId *id, mmlClock sc, robj *valu
     if (de) {
         mmlPendingSet *ps = dictGetVal(de);
         if (mmlClockCmp(sc, ps->clock) > 0) {
-            decrRefCount(ps->value);
-            ps->value = value;
-            incrRefCount(value);
+            sdsfree(ps->value);
+            ps->value = mmlPendingSetValue(value);
             ps->clock = sc;
             a->state++;
         }
@@ -1899,8 +1906,7 @@ static void mmlApplySet(mmlApplyCtx *a, const mmlId *id, mmlClock sc, robj *valu
     mmlGcLower(st, sc.ts);
     mmlPendingSet *ps = zmalloc(sizeof(*ps));
     ps->clock = sc;
-    ps->value = value;
-    incrRefCount(value);
+    ps->value = mmlPendingSetValue(value);
     dictAdd(st->psets, k, ps);
 }
 
@@ -2808,10 +2814,8 @@ static sds mmlEncode(const mmListState *st) {
             mmlWId(&w, &id);
             mmlIdFree(&id);
             mmlWClock(&w, ps->clock);
-            robj *v = getDecodedObject(ps->value);
-            mmlPutU32(&w.body, (uint32_t)sdslen(objectGetVal(v)));
-            w.body = sdscatsds(w.body, objectGetVal(v));
-            decrRefCount(v);
+            mmlPutU32(&w.body, (uint32_t)sdslen(ps->value));
+            w.body = sdscatsds(w.body, ps->value);
         }
         dictReleaseIterator(di);
     }
@@ -2989,13 +2993,13 @@ static mmListState *mmlDecode(const char *buf, size_t len) {
         if (st->psets == NULL) st->psets = dictCreate(&mmlPendingSetDictType);
         mmlPendingSet *ps = zmalloc(sizeof(*ps));
         ps->clock = c;
-        ps->value = createStringObject((const char *)r.p, vlen);
+        ps->value = sdsnewlen(r.p, vlen);
         r.p += vlen;
         sds k = mmlIdKey(&id);
         mmlIdFree(&id);
         if (dictAdd(st->psets, k, ps) != DICT_OK) {
             sdsfree(k);
-            decrRefCount(ps->value);
+            sdsfree(ps->value);
             zfree(ps);
         }
     }
@@ -3349,7 +3353,8 @@ static void mmlNewerTombs(mmlOpBuilder *b, dict *d, mmlClock w, int psets) {
         if (mmlClockCmp(c, w) <= 0) continue;
         mmlIdFromKey(dictGetKey(de), &ops[n].id);
         ops[n].clock = c;
-        ops[n].value = psets ? ((mmlPendingSet *)dictGetVal(de))->value : NULL;
+        sds pv = psets ? ((mmlPendingSet *)dictGetVal(de))->value : NULL;
+        ops[n].value = pv ? createStringObject(pv, sdslen(pv)) : NULL;
         n++;
     }
     dictReleaseIterator(di);
@@ -3363,10 +3368,7 @@ static void mmlNewerTombs(mmlOpBuilder *b, dict *d, mmlClock w, int psets) {
         mmlOpPush(b, createObject(OBJ_STRING, t));
         mmlOpPush(b, createStringObjectFromLongLong((long long)c.ts));
         mmlOpPush(b, createStringObject(mml.origins[c.origin], sdslen(mml.origins[c.origin])));
-        if (psets) {
-            incrRefCount(ops[i].value);
-            mmlOpPush(b, ops[i].value);
-        }
+        if (psets) mmlOpPush(b, ops[i].value);
         mmlIdFree(&ops[i].id);
     }
     zfree(ops);
