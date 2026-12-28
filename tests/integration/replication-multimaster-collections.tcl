@@ -926,3 +926,101 @@ start_server {overrides {save {}}} {
     }
 }
 }
+
+# The element clocks of a large key (and the IDs of a large list) go away with the key: a delete or a write of the full
+# key frees them in the lazy free thread, with the same rule as the value (lazyfree-lazy-user-del for DEL, UNLINK always,
+# lazyfree-lazy-server-del for an overwrite, the flush option for FLUSHDB). With lazyfree-lazy-user-del no, DEL frees
+# them now, as the value.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no mvcc-tombstone-max-age 0 repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no mvcc-tombstone-max-age 0 repl-diskless-sync-delay 0}} {
+    set A [srv -1 client]
+    set B [srv 0 client]
+    $A select 9
+    $B select 9
+    $A replicaof add [srv 0 host] [srv 0 port]
+    $B replicaof add [srv -1 host] [srv -1 port]
+    wait_for_condition 100 100 {
+        [status $A master_link_status] eq {up} && [status $B master_link_status] eq {up}
+    } else {
+        fail "the 2-node mesh did not connect"
+    }
+
+    proc mm_big_hash {n key fields} {
+        for {set b 0} {$b < $fields} {incr b 1000} {
+            set args {}
+            for {set i $b} {$i < $b + 1000 && $i < $fields} {incr i} {lappend args f$i v$i}
+            $n hset $key {*}$args
+        }
+    }
+
+    proc mm_big_list {n key len} {
+        for {set b 0} {$b < $len} {incr b 1000} {
+            set args {}
+            for {set i $b} {$i < $b + 1000 && $i < $len} {incr i} {lappend args e$i}
+            $n rpush $key {*}$args
+        }
+    }
+
+    proc mm_lazy_wait_equal {A B} {
+        wait_for_condition 100 100 {
+            [$A dbsize] == [$B dbsize] && [$A debug digest] eq [$B debug digest] && [status $A mm_digest] eq [status $B mm_digest]
+        } else {
+            fail "the nodes did not converge: [$A dbsize] [$B dbsize]"
+        }
+        assert_equal OK [$A debug mm-digest-check]
+        assert_equal OK [$B debug mm-digest-check]
+    }
+
+    # Write the large key with prepare, wait for B, run the delete with run on A, and check the lazy free of the element
+    # clocks on both nodes (lazy 1) or on none (lazy 0).
+    proc mm_lazy_case {A B key prepare run lazy} {
+        uplevel 1 $prepare
+        wait_for_condition 100 100 {
+            [$B exists $key] && [$B debug digest-value $key] eq [$A debug digest-value $key]
+        } else {
+            fail "$key did not reach B"
+        }
+        set fa [status $A mvcc_key_elems_lazy_frees]
+        set fb [status $B mvcc_key_elems_lazy_frees]
+        set la [status $A lazyfreed_objects]
+        uplevel 1 $run
+        mm_lazy_wait_equal $A $B
+        assert_equal [expr {$fa + $lazy}] [status $A mvcc_key_elems_lazy_frees] "lazy frees of A after: $run"
+        assert_equal [expr {$fb + $lazy}] [status $B mvcc_key_elems_lazy_frees] "lazy frees of B after: $run"
+        if {$lazy} {
+            wait_for_condition 100 50 {
+                [status $A lazyfreed_objects] >= $la + 5000
+            } else {
+                fail "the lazy free thread did not free the element clocks of A: [status $A lazyfreed_objects] $la"
+            }
+        }
+    }
+
+    test {MM: UNLINK, DEL and a full write of a large hash free its element clocks in the lazy free thread} {
+        mm_lazy_case $A $B c:lz {mm_big_hash $A c:lz 5000} {$A unlink c:lz} 1
+        mm_lazy_case $A $B c:lz {mm_big_hash $A c:lz 5000} {$A del c:lz} 1
+        mm_lazy_case $A $B c:lz {mm_big_hash $A c:lz 5000} {$A set c:lz x} 1
+        mm_lazy_case $A $B c:lz {$A del c:lz; mm_big_hash $A c:lz 5000} {$A flushdb async} 1
+        $A config set lazyfree-lazy-user-del no
+        $B config set lazyfree-lazy-user-del no
+        mm_lazy_case $A $B c:lz {mm_big_hash $A c:lz 5000} {$A del c:lz} 0
+        $A config set lazyfree-lazy-user-del yes
+        $B config set lazyfree-lazy-user-del yes
+    }
+
+    test {MM: a delete of a large list frees its element IDs in the lazy free thread} {
+        mm_big_list $A c:lzl 20000
+        wait_for_condition 100 100 {
+            [$B llen c:lzl] == 20000
+        } else {
+            fail "the list did not reach B"
+        }
+        set fa [status $A mm_list_gc_lazy_frees]
+        set fb [status $B mm_list_gc_lazy_frees]
+        $A unlink c:lzl
+        mm_lazy_wait_equal $A $B
+        assert_morethan [status $A mm_list_gc_lazy_frees] $fa
+        assert_morethan [status $B mm_list_gc_lazy_frees] $fb
+    }
+}
+}

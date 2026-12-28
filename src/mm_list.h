@@ -40,7 +40,7 @@ void mmListAfterCall(struct client *c, mmListCall *mc);
 void mmListPropagate(mmListCall *mc, int target, int slot);
 void mmListCallRelease(mmListCall *mc);
 
-void mmListKeyChanged(struct serverDb *db, struct serverObject *key, struct serverObject *old, struct serverObject *val, int flags);
+void mmListKeyChanged(struct serverDb *db, struct serverObject *key, struct serverObject *old, struct serverObject *val, int flags, int lazy);
 void mmListMissingKeyDeleted(struct serverDb *db, struct serverObject *key);
 void mmListExpireChanged(struct serverDb *db, struct serverObject *key);
 void mmListAlsoPropagated(uint64_t ts);

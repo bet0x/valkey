@@ -1005,9 +1005,50 @@ static void mmlGcLower(mmListState *st, uint64_t ts) {
     if (ts < st->gc_seen) st->gc_seen = ts;
 }
 
-static void mmlStateClear(mmListState *st) {
+typedef struct mmlChunkArray {
+    mmlChunk *chunks;
+    size_t nchunks;
+} mmlChunkArray;
+
+/* Free the IDs of a chunk array that a list state left (mmlStateClear()), in the lazy free thread. */
+static void mmlChunkArrayFree(void *ptr) {
+    mmlChunkArray *a = ptr;
+    for (size_t k = 0; k < a->nchunks; k++) {
+        mmlChunk *ch = &a->chunks[k];
+        if (ch->base) continue;
+        for (uint32_t i = 0; i < ch->count; i++) mmlIdFree(&ch->ids[i]);
+        zfree(ch->ids);
+    }
+    zfree(a->chunks);
+    zfree(a);
+}
+
+/* Free the ID chunks of st. With lazy, the lazy free thread frees them if they are many (freeMemAsync(), the effort is
+ * the count of chunks of explicit IDs). Return 1 if it does. */
+static int mmlStateChunksFree(mmListState *st, int lazy) {
+    size_t ids = 0, allocs = 0;
+    for (size_t k = 0; k < st->nchunks; k++) {
+        if (st->chunks[k].base) continue;
+        ids += st->chunks[k].count;
+        allocs++;
+    }
+    if (lazy && allocs) {
+        mml.explicit_ids -= ids;
+        mmlChunkArray *a = zmalloc(sizeof(*a));
+        a->chunks = st->chunks;
+        a->nchunks = st->nchunks;
+        return freeMemAsync(mmlChunkArrayFree, a, allocs);
+    }
     for (size_t k = 0; k < st->nchunks; k++) mmlChunkFree(&st->chunks[k]);
     zfree(st->chunks);
+    return 0;
+}
+
+/* Remove all IDs, tombstones, set clocks and pending sets of st. With lazy (the lazyfree-lazy-* rule of the write that
+ * removed or replaced the list, or the GC), large ID chunks, LSET value tables, tombstone tables and set clock tables go
+ * to the lazy free thread: their entries hold only memory. */
+static void mmlStateClear(mmListState *st, int lazy) {
+    if (mmlStateChunksFree(st, lazy)) mml.gc_lazy_frees++;
     st->chunks = NULL;
     st->nchunks = st->cap = st->len = 0;
     st->fen_ok = 0;
@@ -1015,7 +1056,10 @@ static void mmlStateClear(mmListState *st) {
     st->dexp = 0;
     st->dval = 0;
     if (st->bvals) {
-        dictRelease(st->bvals);
+        if (!lazy)
+            dictRelease(st->bvals);
+        else if (freeDictAsync(st->bvals))
+            mml.gc_lazy_frees++;
         st->bvals = NULL;
     }
     mmlDigestSync(st);
@@ -1027,11 +1071,17 @@ static void mmlStateClear(mmListState *st) {
     mmlGcBigForget(st, 0);
     if (st->tombs) {
         mml.tombstones -= dictSize(st->tombs);
-        if (freeDictAsync(st->tombs)) mml.gc_lazy_frees++;
+        if (!lazy)
+            dictRelease(st->tombs);
+        else if (freeDictAsync(st->tombs))
+            mml.gc_lazy_frees++;
         st->tombs = NULL;
     }
     if (st->sets) {
-        if (freeDictAsync(st->sets)) mml.gc_lazy_frees++;
+        if (!lazy)
+            dictRelease(st->sets);
+        else if (freeDictAsync(st->sets))
+            mml.gc_lazy_frees++;
         st->sets = NULL;
     }
     if (st->psets) {
@@ -1043,16 +1093,16 @@ static void mmlStateClear(mmListState *st) {
 
 static void mmlStateFree(mmListState *st) {
     if (st == NULL) return;
-    mmlStateClear(st);
+    mmlStateClear(st, 1);
     mmlGcBigForget(st, 1);
     sdsfree(st->mk);
     zfree(st->fen);
     zfree(st);
 }
 
-/* Make the sequence of a list of len elements with base IDs. */
-static void mmlStateSetBase(mmListState *st, size_t len) {
-    mmlStateClear(st);
+/* Make the sequence of a list of len elements with base IDs. lazy: as mmlStateClear(). */
+static void mmlStateSetBase(mmListState *st, size_t len, int lazy) {
+    mmlStateClear(st, lazy);
     st->native = 0;
     size_t first = 0;
     while (first < len) {
@@ -1122,7 +1172,7 @@ static mmListState *mmlStateGet(int dbid, robj *keyobj, int create, sds *mkp) {
     st->gen = ++mml.gen;
     serverDb *db = createDatabaseIfNeeded(dbid);
     robj *o = create == 1 ? dbFind(db, objectGetVal(keyobj)) : NULL;
-    if (o && o->type == OBJ_LIST) mmlStateSetBase(st, listTypeLength(o));
+    if (o && o->type == OBJ_LIST) mmlStateSetBase(st, listTypeLength(o), 1);
     dictAdd(mml.states, sdsdup(mk), st);
     if (mkp)
         *mkp = mk;
@@ -1236,7 +1286,7 @@ void mmListLoadDone(void) {
  * The list gets base IDs and waits for its base clock (the clock of the write). An empty list that a list write
  * makes or removes is not a change of the full key. A key that its TTL expired gets the clock of the expire as base
  * clock; a key that a TTL in the past removed (EXPIREAT, SET EXAT) is a delete with the clock of that write. */
-void mmListKeyChanged(serverDb *db, robj *key, robj *old, robj *val, int flags) {
+void mmListKeyChanged(serverDb *db, robj *key, robj *old, robj *val, int flags, int lazy) {
     int was_list = old && old->type == OBJ_LIST;
     int is_list = val && val->type == OBJ_LIST;
     if (mml.states == NULL && !was_list && !is_list) return;
@@ -1248,7 +1298,7 @@ void mmListKeyChanged(serverDb *db, robj *key, robj *old, robj *val, int flags) 
         sdsfree(mk);
         return;
     }
-    mmlStateSetBase(st, is_list ? listTypeLength(val) : 0);
+    mmlStateSetBase(st, is_list ? listTypeLength(val) : 0, lazy);
     st->pending = 1;
     long long expire = old && (flags & DB_FLAG_KEY_EXPIRED) ? objectGetExpire(old) : -1;
     st->floor = expire > 0 && timestampIsExpired(expire) ? mmExpireClock(expire) : 0;
@@ -1268,7 +1318,7 @@ void mmListMissingKeyDeleted(serverDb *db, robj *key) {
         sdsfree(mk);
         return;
     }
-    mmlStateSetBase(st, 0);
+    mmlStateSetBase(st, 0, 1);
     st->pending = 1;
     st->floor = 0;
     mmlPendingAdd(mk);
@@ -1289,7 +1339,7 @@ void mmListNativeWrite(int dbid, robj *key, int native) {
     sds mk = NULL;
     mmListState *st = mmlStateGet(dbid, key, 1, &mk);
     robj *o = dbFind(createDatabaseIfNeeded(dbid), objectGetVal(key));
-    mmlStateSetBase(st, o && o->type == OBJ_LIST ? listTypeLength(o) : 0);
+    mmlStateSetBase(st, o && o->type == OBJ_LIST ? listTypeLength(o) : 0, 1);
     st->native = native;
     st->pending = 1;
     st->floor = 0;
@@ -1934,7 +1984,7 @@ void mmListFlushed(int dbid, const unsigned char *slots, uint64_t ts) {
         robj *o = server.db[d] ? dbFind(server.db[d], name) : NULL;
         sdsfree(name);
         if (o && o->type == OBJ_LIST) continue;
-        if (st->len) mmlStateSetBase(st, 0);
+        if (st->len) mmlStateSetBase(st, 0, 1);
         if (st->pending) {
             mmlResolve(mk, st, rc);
             continue;
@@ -2029,7 +2079,7 @@ void listopCommand(client *c) {
         serverLog(LL_WARNING, "MM list: the IDs of a list do not match its length (%zu IDs, %lu elements). The list gets base IDs.",
                   st->len, o ? listTypeLength(o) : 0);
         mml.resyncs++;
-        mmlStateSetBase(st, o ? listTypeLength(o) : 0);
+        mmlStateSetBase(st, o ? listTypeLength(o) : 0, 1);
     }
     if (st->pending) mmlResolve(mk, st, st->floor ? (mmlClock){st->floor, mmlOrigin("", 0)} : base);
     sdsfree(mk);
@@ -3694,11 +3744,11 @@ int mmListMerge(int dbid, robj *key, robj *peer_val, const char *peer_state, siz
         ps = zcalloc(sizeof(*ps));
         ps->base = (mmlClock){peer_ts, mmlTieBreakOrigin(peer_ts ? peer_tie_break : NULL)};
         ps->gen = ++mml.gen;
-        if (peer_val) mmlStateSetBase(ps, listTypeLength(peer_val));
+        if (peer_val) mmlStateSetBase(ps, listTypeLength(peer_val), 1);
     }
     if (ps->len != (peer_val ? listTypeLength(peer_val) : 0)) {
         serverLog(LL_WARNING, "MM merge: the list IDs of the peer do not match its list. The peer list gets base IDs.");
-        mmlStateSetBase(ps, peer_val ? listTypeLength(peer_val) : 0);
+        mmlStateSetBase(ps, peer_val ? listTypeLength(peer_val) : 0, 1);
     }
     robj *local = dbFind(db, objectGetVal(key));
     if (local && local->type != OBJ_LIST) {

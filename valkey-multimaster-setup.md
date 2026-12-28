@@ -585,14 +585,18 @@ Other fields (among others):
 - `mvcc_gc_elems_key_resumes`, `mvcc_gc_elems_removed`, `mvcc_gc_elems_big_keys`, `mvcc_key_elems_lazy_frees`: the GC
   of element clocks scans a key with more than 1024 element clocks and field TTL registers in steps (a cursor in its
   tables, the time limit of the GC in each step): the steps that continued the scan of such a key, the element clocks
-  and field TTL registers that the GC removed, the keys that wait for such a scan now, and the removed element entries
-  whose tables (more than 1024 entries) went to the lazy free thread
+  and field TTL registers that the GC removed, the keys that wait for such a scan now, and the element entries whose
+  tables (more than 64 entries) went to the lazy free thread: the GC, and a delete or a write of the full key (`DEL`,
+  `UNLINK`, `SET` over a hash, a flush, a merge that takes the peer value) with the rule of the free of the value
+  (`UNLINK` always, `DEL` with `lazyfree-lazy-user-del`, a flush with its `ASYNC`/`SYNC` option or
+  `lazyfree-lazy-user-flush`, other writes and peer flushes with `lazyfree-lazy-server-del`)
 - `mm_list_gc_visited`, `mm_list_gc_step_max`, `mm_list_gc_state_resumes`, `mm_list_gc_big_states`,
   `mm_list_gc_lazy_frees`: the GC of list state (tombstones, set clocks and pending sets of the list IDs) scans a list
   with more than 1024 such entries in steps (a cursor in its tables, the time limit of the GC in each step), and does
   not walk again a list whose entries are all newer than the cutoff: the entries that the list GC visited, the most
   entries that one step visited, the steps that continued the scan of such a list, the lists that wait for such a scan
-  now, and the tables (more than 64 entries) of a removed list state that went to the lazy free thread. A plain replica
+  now, and the ID chunks and tables (more than 64 entries) of a removed or reset list state that went to the lazy free
+  thread (a delete or a write of the full list follows the `lazyfree-lazy-*` rule of the free of its value). A plain replica
   removes the list state of a `MVCCSTATE LISTGC` of its primary in the same steps
 - `mvcc_gc_fed_keys`, `mvcc_gc_psync_refused`: the `MVCCSTATE KEY` items that the GC sent to the replication stream
   for plain replicas, and the partial syncs of plain replicas that the node refused because the stream does not have

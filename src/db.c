@@ -234,7 +234,7 @@ static void dbAddInternal(serverDb *db, robj *key, robj **valref, int update_if_
     initObjectLRUOrLFU(val);
     kvstoreHashtableAdd(db->keys, dict_index, val);
     if (server.mm_content_tracking) mmEpochKeyChanged(db, key, NULL, val, 0);
-    if (server.mm_list_tracking) mmListKeyChanged(db, key, NULL, val, 0);
+    if (server.mm_list_tracking) mmListKeyChanged(db, key, NULL, val, 0, server.lazyfree_lazy_server_del);
     if (server.mm_content_tracking) mmContentKeyChanged(db, key, NULL, val);
     if (server.mm_ops_tracking) mmOpsKeyChanged(db, key, NULL, val);
     signalKeyAsReady(db, key, val->type);
@@ -425,7 +425,7 @@ static void dbSetValue(serverDb *db, robj *key, robj **valref, int overwrite, vo
     }
     /* If the new object is a hash with volatile items we need to track it again */
     dbTrackKeyWithVolatileItems(db, new);
-    if (server.mm_list_tracking) mmListKeyChanged(db, key, old, new, 0);
+    if (server.mm_list_tracking) mmListKeyChanged(db, key, old, new, 0, server.lazyfree_lazy_server_del);
     if (server.mm_content_tracking) mmContentKeyChanged(db, key, old, new);
     if (server.mm_ops_tracking) mmOpsKeyChanged(db, key, old, new);
 
@@ -539,7 +539,7 @@ int dbGenericDeleteWithDictIndex(serverDb *db, robj *key, int async, int flags, 
         decrRefCount(val);
         /* Because of dbUnshareStringValue, the val in de may change. */
         val = *ref;
-        if (server.mm_list_tracking) mmListKeyChanged(db, key, val, NULL, flags);
+        if (server.mm_list_tracking) mmListKeyChanged(db, key, val, NULL, flags, async);
         if (server.active_replica && server.multi_master && objectGetExpire(val) != -1 && val->type != OBJ_STRING && !(flags & DB_FLAG_KEY_EXPIRED))
             replicationMVCCKeyGoesWithTtl(db->id, key);
         if (server.mm_content_tracking) mmEpochKeyChanged(db, key, val, NULL, (flags & DB_FLAG_KEY_EXPIRED) != 0);

@@ -321,6 +321,39 @@ int freeDictAsync(dict *d) {
     return 0;
 }
 
+typedef struct lazyfreeMemJob {
+    void (*free_fn)(void *);
+    void *ptr;
+    size_t effort;
+} lazyfreeMemJob;
+
+/* Release the memory of a lazyfreeMemJob (args[0]) with its function. */
+void lazyFreeMem(void *args[]) {
+    lazyfreeMemJob *job = args[0];
+    size_t len = job->effort;
+    job->free_fn(job->ptr);
+    zfree(job);
+    atomic_fetch_sub_explicit(&lazyfree_objects, len, memory_order_relaxed);
+    atomic_fetch_add_explicit(&lazyfreed_objects, len, memory_order_relaxed);
+}
+
+/* Free ptr with free_fn in the lazy free thread if its effort (the count of its allocations) is more than
+ * LAZYFREE_THRESHOLD, else now. free_fn must free only memory that no other thread uses.
+ * Return 1 if the lazy free thread frees it, 0 if it was freed now. */
+int freeMemAsync(void (*free_fn)(void *), void *ptr, size_t effort) {
+    if (effort > LAZYFREE_THRESHOLD) {
+        lazyfreeMemJob *job = zmalloc(sizeof(*job));
+        job->free_fn = free_fn;
+        job->ptr = ptr;
+        job->effort = effort;
+        atomic_fetch_add_explicit(&lazyfree_objects, effort, memory_order_relaxed);
+        bioCreateLazyFreeJob(lazyFreeMem, 1, job);
+        return 1;
+    }
+    free_fn(ptr);
+    return 0;
+}
+
 /* Free pending replication data buffer, if the buffer contains enough data, free it in async way. */
 void freePendingReplDataBufAsync(list *pending_repl_data_blocks) {
     if (listLength(pending_repl_data_blocks) > LAZYFREE_THRESHOLD) {

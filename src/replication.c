@@ -10788,7 +10788,7 @@ static int mvccIsFlushCommand(struct serverCommand *cmd) {
     return cmd != NULL && (cmd->proc == flushdbCommand || cmd->proc == flushallCommand);
 }
 
-static void mvccFlushKeyElems(int dbid, uint64_t ts, list *survivors, const unsigned char *slots);
+static void mvccFlushKeyElems(int dbid, uint64_t ts, list *survivors, const unsigned char *slots, int lazy);
 
 /* Put the key of a flush with clock ts in victims (the flush removes it) or in survivors (a newer write keeps it). A key
  * is a victim if its key clock is not newer than ts. With the multi-master rules a string is also a victim if its value
@@ -10841,6 +10841,15 @@ static void mvccFireMultiMasterFlushEvent(uint64_t subevent, ValkeyModuleMultiMa
     exitExecutionUnit();
 }
 
+/* Return 1 if the FLUSHALL or FLUSHDB argv frees the data in the lazy free thread (parseFlushCommandFlags()). */
+static int mvccFlushCommandLazy(robj **argv, int argc) {
+    if (argc == 2 && sdsEncodedObject(argv[1])) {
+        if (!strcasecmp(objectGetVal(argv[1]), "sync")) return 0;
+        if (!strcasecmp(objectGetVal(argv[1]), "async")) return 1;
+    }
+    return server.lazyfree_lazy_user_flush;
+}
+
 static int mmSlotsHas(const unsigned char *slots, int slot) {
     return (slots[slot / 8] & (1 << (slot % 8))) != 0;
 }
@@ -10862,8 +10871,10 @@ static int mmSlotsAll(const unsigned char *slots) {
  * Outside cluster mode, for a flush of all slots, a multi-master node fires the MULTIMASTER_FLUSH start and end events of modules around the flush,
  * with its database and clock, for the flush of a peer and for a flush that started on this node (delete_keys 0: the
  * command already removed the keys and fired the FLUSHDB events), so that a module can apply the flush with its clock to
- * state that is not in keys. The flush of a merge fires no event (the module builds its state after the merge load). */
-static void mvccApplyFlush(int dbid, uint64_t ts, int delete_keys, const unsigned char *slots) {
+ * state that is not in keys. The flush of a merge fires no event (the module builds its state after the merge load).
+ * lazy: the element tables of the removed keys go to the lazy free thread as the values: the SYNC or ASYNC option of a
+ * flush of this node (mvccFlushCommandLazy()), lazyfree-lazy-server-del for the keys that this call removes. */
+static void mvccApplyFlush(int dbid, uint64_t ts, int delete_keys, const unsigned char *slots, int lazy) {
     if (ts == 0 || server.mvcc_db_flush_clock == NULL) return;
     unsigned char all[CLUSTER_SLOTS / 8];
     if (!server.cluster_enabled) {
@@ -10912,7 +10923,7 @@ static void mvccApplyFlush(int dbid, uint64_t ts, int delete_keys, const unsigne
 
         deleted += mvccFlushDeleteKeys(db, victims);
         listRelease(victims);
-        mvccFlushKeyElems(d, ts, survivors, slots);
+        mvccFlushKeyElems(d, ts, survivors, slots, lazy);
         listIter li;
         listNode *ln;
         listRewind(survivors, &li);
@@ -10922,7 +10933,7 @@ static void mvccApplyFlush(int dbid, uint64_t ts, int delete_keys, const unsigne
         }
         listRelease(survivors);
     }
-    if (!delete_keys) mvccFlushKeyElems(dbid, ts, NULL, slots);
+    if (!delete_keys) mvccFlushKeyElems(dbid, ts, NULL, slots, lazy);
 
     if (server.mvcc_key_clock) {
         dictIterator *di = dictGetSafeIterator(server.mvcc_key_clock);
@@ -12238,7 +12249,7 @@ static void mvccKeyElemsDestructor(void *val) {
     zfree(e->reset.tie_break);
     zfree(e->meta.tie_break);
     zfree(e->value.tie_break);
-    dictRelease(e->elems);
+    if (e->elems) dictRelease(e->elems);
     mvccGroupClocksRelease(e);
     mvccStreamLastPrune(e, 0, NULL, 0);
     zfree(e->lasts);
@@ -12558,7 +12569,8 @@ static int mvccTieBreakEqual(const char *a, const char *b) {
     return strcmp(a, b) == 0;
 }
 
-static void mvccKeyElemsDelete(sds mk);
+static void mvccKeyElemsDelete(sds mk, int lazy);
+static void mvccKeyElemsEmpty(mvccKeyElems *e, int lazy, int fttl, int keep);
 static unsigned long long mvcc_elems_lazy_frees = 0;
 
 /* Return the element clocks of a key. The entry is valid only while the key clock is the clock that the last element write left.
@@ -12582,7 +12594,7 @@ static mvccKeyElems *mvccGetKeyElems(int dbid, robj *keyobj, int create) {
             return e;
         }
         mvccMarkComposed(key);
-        mvccKeyElemsDelete(key);
+        mvccKeyElemsDelete(key, 1);
     }
     if (!create) {
         sdsfree(key);
@@ -12613,10 +12625,20 @@ static void mvccGetValueClock(int dbid, robj *keyobj, uint64_t *ts, char **tie_b
     *tie_break = mvccGetKeyTieBreak(dbid, keyobj);
 }
 
-static void mvccDropKeyElems(int dbid, robj *keyobj) {
+/* Remove the element entry of a key that a delete or a write of the full key replaced. lazy: the value of the key was
+ * freed in the lazy free thread (the lazyfree-lazy-* rule of the write), so large tables of the entry go there too. */
+static void mvccDropKeyElems(int dbid, robj *keyobj, int lazy) {
     if (server.mvcc_key_elems == NULL || dbid < 0 || keyobj == NULL) return;
     mvccMarkKey(dbid, keyobj);
-    dictDelete(server.mvcc_key_elems, mvccLookupKey(dbid, keyobj));
+    mvccKeyElemsDelete(mvccLookupKey(dbid, keyobj), lazy);
+}
+
+/* Return 1 if the write cmd frees the old value of a key in the lazy free thread, as upstream does: UNLINK always, DEL
+ * with lazyfree-lazy-user-del, other writes that replace or delete a key with lazyfree-lazy-server-del. */
+static int mvccCommandFreesLazy(struct serverCommand *cmd) {
+    if (cmd->proc == unlinkCommand) return 1;
+    if (cmd->proc == delCommand) return server.lazyfree_lazy_user_del;
+    return server.lazyfree_lazy_server_del;
 }
 
 static int mvccIsStreamElementCommand(struct serverCommand *cmd) {
@@ -13841,8 +13863,9 @@ static int mvccIsElementWrite(struct serverCommand *cmd, robj **argv, int argc, 
     return mvccIsKeyMetaCommand(cmd);
 }
 
-/* After a flush with clock ts: remove element clocks of keys that the flush removed, and apply the flush to newer keys as an old DEL. */
-static void mvccFlushKeyElems(int dbid, uint64_t ts, list *survivors, const unsigned char *slots) {
+/* After a flush with clock ts: remove element clocks of keys that the flush removed, and apply the flush to newer keys as
+ * an old DEL. lazy: large element tables go to the lazy free thread, as the values of the flush (mvccApplyFlush()). */
+static void mvccFlushKeyElems(int dbid, uint64_t ts, list *survivors, const unsigned char *slots, int lazy) {
     if (server.mvcc_key_elems == NULL) return;
     dictIterator *di = dictGetSafeIterator(server.mvcc_key_elems);
     dictEntry *de;
@@ -13856,7 +13879,7 @@ static void mvccFlushKeyElems(int dbid, uint64_t ts, list *survivors, const unsi
             int slot = mvccComposedKeySlot(mvcc_key);
             if (!(slots[slot / 8] & (1 << (slot % 8)))) continue;
         }
-        if (e->key.ts <= ts) dictDelete(server.mvcc_key_elems, mvcc_key);
+        if (e->key.ts <= ts) mvccKeyElemsDelete(mvcc_key, lazy);
     }
     dictReleaseIterator(di);
     if (survivors == NULL) return;
@@ -13945,7 +13968,7 @@ typedef struct mvccGcScan {
 } mvccGcScan;
 
 /* The element clocks and field TTL registers of one key above this number are scanned by the GC in steps with a cursor
- * (mvccGcElemsBigStep()), and a removed element entry above it frees them in the lazy free thread (mvccKeyElemsDelete()). */
+ * (mvccGcElemsBigStep()). */
 #define MVCC_GC_ELEMS_KEY_STEP 1024
 
 /* The time limit of the GC scans on each call of replicationMVCCGcCron(), in percent of the period of serverCron(). */
@@ -14195,21 +14218,36 @@ static void mvccGcKeyElemsScan(void *privdata, void *entry) {
     }
 }
 
-/* Remove the element entry of the key mk: the GC, or an entry that a change of the key clock made stale
- * (mvccGetKeyElems()). The tables of a key with more than MVCC_GC_ELEMS_KEY_STEP element clocks and field TTL registers
- * go to the lazy free thread (their entries hold only memory): the free of the whole table of a large key stopped the
- * event loop for the size of the key. */
-static void mvccKeyElemsDelete(sds mk) {
+/* Free the element clocks of e, and with fttl also its field TTL registers. With keep, e gets an empty element table;
+ * without, e has none and must go (mvccKeyElemsDestructor()). With lazy, a large table goes to the lazy free thread
+ * (freeDictAsync(), the effort rule of the lazy free of a value; the entries hold only memory): the free of the table of
+ * a large key stopped the event loop for the size of the key. Without lazy (lazyfree-lazy-* no for the write), the
+ * tables are freed now, as the value. */
+static void mvccKeyElemsEmpty(mvccKeyElems *e, int lazy, int fttl, int keep) {
+    int async = 0;
+    if (!lazy) {
+        dictEmpty(e->elems, NULL);
+    } else if (dictSize(e->elems) || !keep) {
+        async = freeDictAsync(e->elems);
+        e->elems = keep ? dictCreate(&mvccElemClockDictType) : NULL;
+    }
+    if (fttl && e->fttl) {
+        if (lazy)
+            async |= freeDictAsync(e->fttl);
+        else
+            dictRelease(e->fttl);
+        e->fttl = NULL;
+    }
+    if (async) mvcc_elems_lazy_frees++;
+}
+
+/* Remove the element entry of the key mk: the GC, an entry that a change of the key clock made stale
+ * (mvccGetKeyElems()), or the entry of a key that a write replaced (mvccDropKeyElems(), lazy as the free of its value).
+ * Large tables go to the lazy free thread with lazy (mvccKeyElemsEmpty()). */
+static void mvccKeyElemsDelete(sds mk, int lazy) {
     dictEntry *de = server.mvcc_key_elems ? dictFind(server.mvcc_key_elems, mk) : NULL;
     if (de == NULL) return;
-    mvccKeyElems *e = dictGetVal(de);
-    if (dictSize(e->elems) + (e->fttl ? dictSize(e->fttl) : 0) > MVCC_GC_ELEMS_KEY_STEP) {
-        freeDictAsync(e->elems);
-        e->elems = dictCreate(&mvccElemClockDictType);
-        if (e->fttl) freeDictAsync(e->fttl);
-        e->fttl = NULL;
-        mvcc_elems_lazy_frees++;
-    }
+    if (lazy) mvccKeyElemsEmpty(dictGetVal(de), 1, 1, 0);
     dictDelete(server.mvcc_key_elems, mk);
 }
 
@@ -14239,14 +14277,14 @@ static unsigned long mvccGcScanStep(dict *d, unsigned long cursor, hashtableScan
             mvccDigestToggle(mvcc_key, h);
         }
         if (d == server.mvcc_key_elems)
-            mvccKeyElemsDelete(mvcc_key);
+            mvccKeyElemsDelete(mvcc_key, 1);
         else if (d == server.mvcc_key_clock)
             mvccKcDelete(d, mvcc_key);
         else
             dictDelete(d, mvcc_key);
         if (also1) dictDelete(also1, mvcc_key);
         if (also2 && also2 == server.mvcc_key_elems)
-            mvccKeyElemsDelete(mvcc_key);
+            mvccKeyElemsDelete(mvcc_key, 1);
         else if (also2)
             dictDelete(also2, mvcc_key);
         sdsfree(mvcc_key);
@@ -14305,7 +14343,7 @@ static int mvccGcElemsBigStep(long long deadline) {
         if (e->key.ts < mvcc_gc.cutoff && (mvccComposedKeyExists(bk->mk) || !mvccGcKeepsTtlRegister(bk->mk, mvcc_gc.cutoff))) {
             mvccMarkComposed(bk->mk);
             mvccGcMarkForReplicas(bk->mk);
-            mvccKeyElemsDelete(bk->mk);
+            mvccKeyElemsDelete(bk->mk, 1);
             mvccGcBigKeyFree(bk);
             listDelNode(mvcc_gc.elems_big, ln);
             continue;
@@ -14979,7 +15017,7 @@ static void mvccLoadRdbElemsAndFlush(const rdbSaveInfo *rsi, int merge) {
                 }
                 if (newer && merge) {
                     mvccMergeNoteChange();
-                    mvccApplyFlush((int)d, ts, 1, bits);
+                    mvccApplyFlush((int)d, ts, 1, bits, server.lazyfree_lazy_server_del);
                 } else if (newer) {
                     for (long slot = first; slot <= last; slot++) mvccSetSlotFlushClock((int)d, (int)slot, ts);
                 }
@@ -15000,9 +15038,9 @@ static void mvccLoadRdbElemsAndFlush(const rdbSaveInfo *rsi, int merge) {
                 if (merge && server.cluster_enabled) {
                     unsigned char own[CLUSTER_SLOTS / 8];
                     mmClusterOwnSlots(own);
-                    mvccApplyFlush((int)d, ts, 1, own);
+                    mvccApplyFlush((int)d, ts, 1, own, server.lazyfree_lazy_server_del);
                 } else if (merge) {
-                    mvccApplyFlush((int)d, ts, 1, NULL);
+                    mvccApplyFlush((int)d, ts, 1, NULL, server.lazyfree_lazy_server_del);
                 } else {
                     server.mvcc_db_flush_clock[d] = ts;
                 }
@@ -15062,6 +15100,7 @@ static void mvccRdbKeyElemsAdd(sds mvcc_key, mvccKeyElems *e, int merge) {
     }
     dictEntry *existing = dictFind(mvccKeyElemsTable(), mvcc_key);
     if (existing) {
+        if (merge && server.lazyfree_lazy_server_del) mvccKeyElemsEmpty(dictGetVal(existing), 1, 1, 0);
         mvccKeyElemsDestructor(dictGetVal(existing));
         dictSetVal(server.mvcc_key_elems, existing, e);
         sdsfree(mvcc_key);
@@ -15589,7 +15628,7 @@ static void mvccDropSlots(const unsigned char *slots) {
         sds *keys = mvccSlotStateKeys(slot, &count);
         for (size_t j = 0; j < count; j++) {
             mvccRemoveKeyClock(keys[j]);
-            if (server.mvcc_key_elems) dictDelete(server.mvcc_key_elems, keys[j]);
+            mvccKeyElemsDelete(keys[j], server.lazyfree_lazy_server_del);
         }
         mvccFreeKeys(keys, count);
         for (int d = 0; server.mvcc_slot_flush_clock && d < server.dbnum; d++)
@@ -15710,7 +15749,7 @@ static int mvccStateApplyKey(sds mvcc_key, long long ts, sds tie_break, sds entr
         mvccSetKeyClockAndTieBreak((int)dbid, keyobj, (uint64_t)ts, sdslen(tie_break) ? tie_break : NULL);
         mvccClockRaise((uint64_t)ts);
     }
-    mvccDropKeyElems((int)dbid, keyobj);
+    mvccDropKeyElems((int)dbid, keyobj, server.lazyfree_lazy_server_del);
     if (e) mvccKeyElemsAdd(sdsdup(mvcc_key), e);
     decrRefCount(keyobj);
     mmListResolveKey(mvcc_key, sdslen(mvcc_key));
@@ -15811,7 +15850,7 @@ void mvccstateCommand(client *c) {
             unsigned char slots[CLUSTER_SLOTS / 8];
             if (sdslen(ranges) && mmSlotRangesDecode(ranges, sdslen(ranges), slots) != C_OK) break;
             if (c->id != CLIENT_ID_AOF) mvccAofFlush((int)dbid, clk, delete_keys ? 1 : 0, sdslen(ranges) ? slots : NULL, 1);
-            mvccApplyFlush((int)dbid, clk, delete_keys ? 1 : 0, sdslen(ranges) ? slots : NULL);
+            mvccApplyFlush((int)dbid, clk, delete_keys ? 1 : 0, sdslen(ranges) ? slots : NULL, server.lazyfree_lazy_server_del);
             j += 5;
         } else if (!strcasecmp(item, "SHUTDOWN") && j + 1 < c->argc && c->id == CLIENT_ID_AOF && sdsEncodedObject(c->argv[j + 1])) {
             mmAofMarkSeen(objectGetVal(c->argv[j + 1]));
@@ -18203,7 +18242,7 @@ static void mvccMergeKeepLocalValue(int dbid, robj *keyobj, int ttl_peer, const 
  * keeps none: the caller removes pe from the peer entries (mvccMergeLoadedKeyFast()). The entry gets the TTL history of
  * both sides (mvccMergeTtlHistory(), ls and ps: the local and the peer side before the merge, NULL: no state). */
 static void mvccMergeTakePeerValue(int dbid, robj *keyobj, mvccKeyElems *pe, int move, const mvccClock *value, const mvccClock *meta, long long expire, int type, int exists, const mvccTtlSide *ls, const mvccTtlSide *ps) {
-    mvccDropKeyElems(dbid, keyobj);
+    mvccDropKeyElems(dbid, keyobj, server.lazyfree_lazy_server_del);
     mvccSetKeyClockAndTieBreak(dbid, keyobj, value->ts, value->tie_break);
     mvccClockRaise(value->ts);
     int meta_newer = mvccClockIsNewer(meta->ts, meta->tie_break, value) && mvccClockChanges(meta->ts, meta->tie_break, value);
@@ -19719,7 +19758,7 @@ static void mvccStampCommandKeys(struct serverCommand *cmd, robj **argv, int arg
         if (mvccWriteSetsKeyTTL(cmd, argv, argc, keys[i].flags) && (e == NULL || mvccClockIsNewer(ts, tie_break, &e->meta))) {
             uint64_t window = mvccSetKeyClockAndTieBreak(dbid, argv[pos], ts, tie_break);
             if (clocks) clocks[i] = window;
-            if (e) mvccDropKeyElems(dbid, argv[pos]);
+            if (e) mvccDropKeyElems(dbid, argv[pos], mvccCommandFreesLazy(cmd));
             continue;
         }
         if (e == NULL) e = mvccGetKeyElems(dbid, argv[pos], 1);
@@ -19728,11 +19767,7 @@ static void mvccStampCommandKeys(struct serverCommand *cmd, robj **argv, int arg
         mvccClockSet(&e->reset, ts, tie_break);
         mvccTtlHistoryForget(e, ts, tie_break);
         mvccTtlPrevPrune(e, ts, tie_break);
-        dictEmpty(e->elems, NULL);
-        if (e->fttl) {
-            dictRelease(e->fttl);
-            e->fttl = NULL;
-        }
+        mvccKeyElemsEmpty(e, mvccCommandFreesLazy(cmd), 1, 1);
         e->type = o ? o->type : -1;
         if (mvccClockIsNewer(ts, tie_break, &e->key)) {
             uint64_t window = mvccSetKeyClockAndTieBreak(dbid, argv[pos], ts, tie_break);
@@ -29696,7 +29731,7 @@ void replicationFeedPrimaryWithRReplay(int dictid, robj **argv, int argc) {
     if (mvccIsFlushCommand(payload_cmd)) {
         int flush_db = payload_cmd->proc == flushallCommand ? -1 : dictid;
         mvccAofFlush(flush_db, mvcc_ts, 0, server.cluster_enabled ? own_slots : NULL, 0);
-        mvccApplyFlush(flush_db, mvcc_ts, 0, server.cluster_enabled ? own_slots : NULL);
+        mvccApplyFlush(flush_db, mvcc_ts, 0, server.cluster_enabled ? own_slots : NULL, mvccFlushCommandLazy(payload_argv, payload_argc));
     }
 
     if (rreplay_batch.active) {
@@ -32298,7 +32333,7 @@ static int mvccResolveTypeConflicts(struct serverCommand *cmd, robj **argv, int 
             mvccKeyElems *te = mvccGetKeyElems(dbid, argv[pos], 1);
             if (o) mvccExecLocal(dbid, mvccArgv(2, "DEL", argv[pos]), 2);
             *changed = 1;
-            dictEmpty(te->elems, NULL);
+            mvccKeyElemsEmpty(te, server.lazyfree_lazy_server_del, 0, 1);
             mvccClockSet(&te->reset, te->value.ts, te->value.tie_break);
             te->type = -1;
             mmOpsTypeReplaced(dbid, argv[pos]);
@@ -32735,7 +32770,7 @@ static int rreplayApplyPayloadLWW(client *c, struct serverCommand *payload_cmd, 
         int flush_db = payload_cmd->proc == flushallCommand ? -1 : (int)dbid;
         if (clusterIsAnySlotImporting() || clusterIsAnySlotExporting()) clusterHandleFlushDuringSlotMigration();
         mvccAofFlush(flush_db, mvcc_ts, 1, scoped ? slots : NULL, 1);
-        mvccApplyFlush(flush_db, mvcc_ts, 1, scoped ? slots : NULL);
+        mvccApplyFlush(flush_db, mvcc_ts, 1, scoped ? slots : NULL, server.lazyfree_lazy_server_del);
         freeOwnedArgvVector(exec_payload_argv, exec_payload_argc);
         return RREPLAY_APPLY_RELAY;
     }
