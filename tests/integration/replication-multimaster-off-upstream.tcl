@@ -91,3 +91,17 @@ start_server {overrides {save {}}} {
     }
 }
 }
+
+start_server {tags {"repl external:skip"} overrides {save {}}} {
+    test {MM off upstream: REPLICAOF with a wrong number of arguments gives the arity error of upstream} {
+        set want "ERR wrong number of arguments for 'replicaof' command"
+        assert_equal $want [mmup_error r replicaof 127.0.0.1]
+        assert_equal $want [mmup_error r replicaof add 127.0.0.1 1]
+        assert_equal $want [mmup_error r replicaof remove 127.0.0.1 1]
+        assert_equal $want [mmup_error r replicaof a b c d]
+        r multi
+        assert_equal $want [mmup_error r replicaof add 127.0.0.1 1]
+        assert_match {EXECABORT*} [mmup_error r exec]
+        assert_equal master [s role]
+    }
+}

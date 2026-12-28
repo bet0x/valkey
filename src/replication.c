@@ -39738,7 +39738,20 @@ void multimasterCommand(client *c) {
     mmUpstreamCommand(c, "MULTIMASTER");
 }
 
+/* Return 1 if c is a REPLICAOF with a number of arguments that upstream Valkey refuses (it takes 2 arguments), on a
+ * node without active-replica and multi-master: REPLICAOF ADD and REMOVE need multi-master, so such a node gives the
+ * arity error of upstream (processCommand() also for a command of a transaction, replicaofCommand() for a module). */
+int replicaofMMOffBadArity(client *c) {
+    return c->cmd && c->cmd->proc == replicaofCommand && c->argc != 3 &&
+           !(server.active_replica && server.multi_master_config);
+}
+
 void replicaofCommand(client *c) {
+    if (replicaofMMOffBadArity(c)) {
+        addReplyErrorArity(c);
+        return;
+    }
+
     /* REPLICAOF is not allowed in cluster mode as replication is automatically
      * configured using the current address of the primary node. */
     if (server.cluster_enabled) {

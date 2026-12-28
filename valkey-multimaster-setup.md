@@ -301,6 +301,9 @@ valkey-cli -p 6383 REPLICAOF ADD 127.0.0.1 6380
 ```
 
 `MULTIMASTER ADD <host> <port>` and `MULTIMASTER REMOVE <host> <port>` are the same as `REPLICAOF ADD` and `REPLICAOF REMOVE`.
+With `multi-master no` (the default), `REPLICAOF` takes only `<host> <port>` (or `NO ONE`), as upstream Valkey: each other
+number of arguments, also `REPLICAOF ADD` and `REPLICAOF REMOVE`, gives `ERR wrong number of arguments for 'replicaof'
+command` (in a transaction too, so `EXEC` gives `EXECABORT`). `COMMAND INFO` still gives the arity -3 of the command.
 
 A new upstream gets the data that this node has from before the link. The forward link carries only the writes from
 now on, so when the node has data (keys, key clocks or functions), the ADD (also an upstream that the automatic mesh

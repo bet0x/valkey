@@ -4446,6 +4446,7 @@ void replicationMMGcHighLoad(uint64_t high);
 int replicationMMLoadKeepsState(void);
 void replicationMMLoadDropState(int aof);
 int replicationMMRdbAuxNeeded(void);
+int replicaofMMOffBadArity(client *c);
 sds replicationMMForgottenAux(void);
 sds replicationMMDataCoverAux(void);
 sds replicationMMDataMergedAux(void);

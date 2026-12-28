@@ -5055,6 +5055,10 @@ int processCommand(client *c) {
             rejectCommandSds(c, err, 1);
             return C_OK;
         }
+        if (replicaofMMOffBadArity(c)) {
+            rejectCommandFormat(c, 1, "wrong number of arguments for '%s' command", c->cmd->fullname);
+            return C_OK;
+        }
 
         /* Check if the command is marked as protected and the relevant configuration allows it */
         if (c->cmd->flags & CMD_PROTECTED) {
