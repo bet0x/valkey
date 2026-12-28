@@ -8755,6 +8755,7 @@ void loadDataFromDisk(void) {
                 replicationApplyRdbRReplaySeen(&rsi);
                 replicationMMClusterApplyRdb(&rsi);
             } else {
+                replicationMMNoteLoadedOrigin(&rsi);
                 replicationMMLoadDropState(0);
             }
 
@@ -9231,6 +9232,7 @@ __attribute__((weak)) int main(int argc, char **argv) {
         /* Things not needed when running in Sentinel mode. */
         serverLog(LL_NOTICE, "Server initialized");
         if (server.multi_master_config && replicationMMNodeLock() == C_ERR) exit(1);
+        if (!server.multi_master_config) replicationMMNodeRead();
         aofLoadManifestFromDisk();
         loadDataFromDisk();
         replicationInitOrigin();

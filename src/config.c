@@ -2700,7 +2700,7 @@ static int updateMultiMaster(const char **err) {
         return 0;
     }
     if (server.multi_master_config) {
-        replicationMMNodeRetireOld();
+        replicationMMEnableAtRuntime();
         replicationMMNodeSave();
     } else {
         replicationMMNodeUnlock();

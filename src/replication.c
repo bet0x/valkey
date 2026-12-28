@@ -185,6 +185,9 @@ int RDBGeneratedByReplication = 0;
 static int mm_node_fd = -1;
 static char mm_node_origin[CONFIG_RUN_ID_SIZE + 1];
 static uint64_t mm_node_gen; /* The gen line of mm-node.local (replicationMMNodeSave()), 0: none. */
+/* The origin ID and the gen of mm-node.local at a start with multi-master off (replicationMMNodeRead()). */
+static char mm_start_node_origin[CONFIG_RUN_ID_SIZE + 1];
+static uint64_t mm_start_node_gen;
 static _Atomic unsigned long long mm_node_gen_synced; /* The last gen that is on the disk (INFO mm_data_gen_synced). */
 /* An origin ID that this process retires (mmOriginRetire()): it never sends a frame again. */
 typedef struct mmRetiredOrigin {
@@ -220,6 +223,11 @@ static void mmOriginRetire(const char *id, uint64_t clock) {
     listAddNodeTail(mm_retired, e);
 }
 static char mm_rdb_origin[CONFIG_RUN_ID_SIZE + 1];
+/* The origin ID of the multi-master data that the start of this process loaded (an RDB, the base or the mark of a
+ * clean shutdown of an AOF), also with multi-master off: the node then had data of a multi-master node. */
+static char mm_loaded_origin[CONFIG_RUN_ID_SIZE + 1];
+/* This process has its multi-master origin ID and gen: a start with multi-master, or replicationMMEnableAtRuntime(). */
+static int mm_origin_chosen = 0;
 static int mm_cover_unsynced = 0;
 static int mm_frame_clock_needed = 0;   /* The load has multi-master data of a node (replicationMMFrameClockFloor()). */
 static int mm_frame_clock_known = 0;    /* The load has the frame clock: AUX mm-frame-clock or MVCCSTATE FRAME. */
@@ -3909,6 +3917,25 @@ static int isValidReplicationUUID(sds uuid) {
 #define MVCC_MERGE_BATCH 1024
 #define RREPLAY_DEDUP_MAX_ENTRIES 10000
 
+/* Read the origin ID (first line) and the gen ("gen <n>", second line) of mm-node.local from fd. A file without a
+ * valid origin ID gives none. */
+static void mmNodeParse(int fd) {
+    char buf[128];
+    ssize_t n = pread(fd, buf, sizeof(buf) - 1, 0);
+    mm_node_origin[0] = '\0';
+    mm_node_gen = 0;
+    if (n < CONFIG_RUN_ID_SIZE) return;
+    buf[n] = '\0';
+    sds id = sdsnewlen(buf, CONFIG_RUN_ID_SIZE);
+    if (isValidReplicationUUID(id)) {
+        memcpy(mm_node_origin, buf, CONFIG_RUN_ID_SIZE);
+        mm_node_origin[CONFIG_RUN_ID_SIZE] = '\0';
+        unsigned long long gen;
+        if (sscanf(buf + CONFIG_RUN_ID_SIZE, "\ngen %llu\n", &gen) == 1) mm_node_gen = gen;
+    }
+    sdsfree(id);
+}
+
 /* Lock mm-node.local in the dir while the node runs with multi-master, and read the origin ID that it holds.
  * Two nodes must not use one dir: they write the RDB, the AOF and the multi-master files of each other.
  * The start-up write replaces the file (replicationMMNodeSaveAtStart()) with a file that the node locked before, so a
@@ -3943,24 +3970,24 @@ int replicationMMNodeLock(void) {
             return C_ERR;
         }
     }
-    char buf[128];
-    ssize_t n = pread(fd, buf, sizeof(buf) - 1, 0);
-    mm_node_origin[0] = '\0';
-    mm_node_gen = 0;
-    if (n >= CONFIG_RUN_ID_SIZE) {
-        buf[n] = '\0';
-        sds id = sdsnewlen(buf, CONFIG_RUN_ID_SIZE);
-        if (isValidReplicationUUID(id)) {
-            memcpy(mm_node_origin, buf, CONFIG_RUN_ID_SIZE);
-            mm_node_origin[CONFIG_RUN_ID_SIZE] = '\0';
-            unsigned long long gen;
-            if (sscanf(buf + CONFIG_RUN_ID_SIZE, "\ngen %llu\n", &gen) == 1) mm_node_gen = gen;
-        }
-        sdsfree(id);
-    }
+    mmNodeParse(fd);
     mm_node_fd = fd;
 #endif
     return C_OK;
+}
+
+/* At a start with multi-master off: read the origin ID and the gen of mm-node.local, without a lock and without a log,
+ * and do not make the file. A loaded RDB with another origin ID is then a copy of the RDB of another node also with
+ * multi-master off (mmRdbIsForeign()), and the first CONFIG SET multi-master yes knows the ID of the dir of the start
+ * also after a CONFIG SET dir (replicationMMEnableAtRuntime()). */
+void replicationMMNodeRead(void) {
+    if (mm_node_fd != -1) return;
+    int fd = open(MM_NODE_FILENAME, O_RDONLY | O_CLOEXEC);
+    if (fd == -1) return;
+    mmNodeParse(fd);
+    close(fd);
+    memcpy(mm_start_node_origin, mm_node_origin, sizeof(mm_start_node_origin));
+    mm_start_node_gen = mm_node_gen;
 }
 
 void replicationMMNodeUnlock(void) {
@@ -4023,6 +4050,14 @@ static void replicationMMNodeSyncJob(void *args[]) {
     close(fd);
 }
 
+/* The gen line of mm-node.local: the gen of the process tag, but never lower than the gen of the file for the same
+ * origin ID (a process without a tag, cluster mode, must not remove the count of the processes of its origin ID). */
+static uint64_t mmNodeGen(void) {
+    uint64_t gen = mm_dcover.own_gen;
+    if (mm_node_origin[0] != '\0' && !strcasecmp(mm_node_origin, server.mm_origin_id) && mm_node_gen > gen) gen = mm_node_gen;
+    return gen;
+}
+
 /* The content of mm-node.local: the origin ID of this node, and the count of its processes (a second line "gen <n>",
  * the gen of the process tag, spec 007 D15 rule 13) when it is known. An older version reads only the first line.
  * Return the length. */
@@ -4030,18 +4065,20 @@ static size_t replicationMMNodeContent(char *buf, size_t size) {
     memcpy(buf, server.mm_origin_id, CONFIG_RUN_ID_SIZE);
     buf[CONFIG_RUN_ID_SIZE] = '\n';
     size_t len = CONFIG_RUN_ID_SIZE + 1;
-    if (mm_dcover.own_gen) len += snprintf(buf + len, size - len, "gen %llu\n", (unsigned long long)mm_dcover.own_gen);
+    uint64_t gen = mmNodeGen();
+    if (gen) len += snprintf(buf + len, size - len, "gen %llu\n", (unsigned long long)gen);
     return len;
 }
 
 /* Write the origin ID and the gen to mm-node.local when one of them changed. The flush to the disk occurs in a
  * background thread (replicationMMNodeSyncJob()): an fsync can take seconds on a busy disk, and the node writes the
- * file in commands (CONFIG SET dir, CONFIG SET multi-master yes, a new origin ID). If the file can not be opened again,
- * the flush occurs here. The start-up write is replicationMMNodeSaveAtStart(). */
+ * file in commands (CONFIG SET dir, CONFIG SET multi-master yes again, a new origin ID). If the file can not be opened
+ * again, the flush occurs here. The start-up write is replicationMMNodeSaveAtStart(). */
 void replicationMMNodeSave(void) {
     if (mm_node_fd == -1 || server.mm_origin_id[0] == '\0' ||
-        (!strcmp(mm_node_origin, server.mm_origin_id) && mm_node_gen == mm_dcover.own_gen))
+        (!strcmp(mm_node_origin, server.mm_origin_id) && mm_node_gen == mmNodeGen()))
         return;
+    uint64_t gen = mmNodeGen();
     char buf[CONFIG_RUN_ID_SIZE + 64];
     size_t len = replicationMMNodeContent(buf, sizeof(buf));
     if (ftruncate(mm_node_fd, 0) == -1 || pwrite(mm_node_fd, buf, len, 0) != (ssize_t)len) {
@@ -4050,15 +4087,15 @@ void replicationMMNodeSave(void) {
     }
     int fd = open(MM_NODE_FILENAME, O_RDONLY | O_CLOEXEC);
     if (fd != -1) {
-        bioCreateLazyFreeJob(replicationMMNodeSyncJob, 2, (void *)(intptr_t)fd, (void *)(uintptr_t)mm_dcover.own_gen);
+        bioCreateLazyFreeJob(replicationMMNodeSyncJob, 2, (void *)(intptr_t)fd, (void *)(uintptr_t)gen);
     } else if (replicationMMNodeFsync(mm_node_fd) == -1) {
         serverLog(LL_WARNING, "Unable to write the origin ID to %s: %s", MM_NODE_FILENAME, strerror(errno));
         return;
     } else {
-        atomic_store_explicit(&mm_node_gen_synced, (unsigned long long)mm_dcover.own_gen, memory_order_relaxed);
+        atomic_store_explicit(&mm_node_gen_synced, (unsigned long long)gen, memory_order_relaxed);
     }
     memcpy(mm_node_origin, server.mm_origin_id, sizeof(mm_node_origin));
-    mm_node_gen = mm_dcover.own_gen;
+    mm_node_gen = gen;
 }
 
 /* Write content to a new mm-node.local: a temporary file that the node locks first, fsync, rename, fsync of the dir.
@@ -4096,12 +4133,14 @@ static int replicationMMNodeReplace(const char *buf, size_t len) {
  * gen of this process must be on the disk first: else a crash of the system can lose it, the next process takes the
  * same gen, and a peer that did not see this process counts its writes below the floor of the next process as present
  * (spec 007 D15 rule 13). The file is replaced atomically (replicationMMNodeReplace()): a crash in the write leaves the
- * old file. If the replace fails, the file is written in place with an fsync. This is one wait at start-up; the later
+ * old file. If the replace fails, the file is written in place with an fsync. This is one wait at start-up, or at the
+ * first CONFIG SET multi-master yes of a process that started without it (replicationMMEnableAtRuntime()); the later
  * writes flush in the background (replicationMMNodeSave()). */
 static void replicationMMNodeSaveAtStart(void) {
     if (mm_node_fd == -1 || server.mm_origin_id[0] == '\0' ||
-        (!strcmp(mm_node_origin, server.mm_origin_id) && mm_node_gen == mm_dcover.own_gen))
+        (!strcmp(mm_node_origin, server.mm_origin_id) && mm_node_gen == mmNodeGen()))
         return;
+    uint64_t gen = mmNodeGen();
     char buf[CONFIG_RUN_ID_SIZE + 64];
     size_t len = replicationMMNodeContent(buf, sizeof(buf));
     if (replicationMMNodeReplace(buf, len) == C_ERR &&
@@ -4110,9 +4149,9 @@ static void replicationMMNodeSaveAtStart(void) {
         serverLog(LL_WARNING, "Unable to write the origin ID to %s: %s", MM_NODE_FILENAME, strerror(errno));
         return;
     }
-    atomic_store_explicit(&mm_node_gen_synced, (unsigned long long)mm_dcover.own_gen, memory_order_relaxed);
+    atomic_store_explicit(&mm_node_gen_synced, (unsigned long long)gen, memory_order_relaxed);
     memcpy(mm_node_origin, server.mm_origin_id, sizeof(mm_node_origin));
-    mm_node_gen = mm_dcover.own_gen;
+    mm_node_gen = gen;
 }
 
 /* The data of this node has an own write with a clock up to clock (a load, a merge): raise the frame clock to it, so
@@ -4155,6 +4194,15 @@ void replicationMMFrameClockFloor(void) {
     }
 }
 
+/* The start of this process loaded rsi (an RDB, the base or the mark of a clean shutdown of an AOF): note its valid
+ * multi-master origin ID (mm_loaded_origin), also with multi-master off. */
+void replicationMMNoteLoadedOrigin(const rdbSaveInfo *rsi) {
+    if (rsi == NULL || mm_origin_chosen || server.rreplay_boot_seq != 0 || strlen(rsi->mm_origin_id) != CONFIG_RUN_ID_SIZE) return;
+    for (int i = 0; i < CONFIG_RUN_ID_SIZE; i++)
+        if (!isxdigit((unsigned char)rsi->mm_origin_id[i])) return;
+    memcpy(mm_loaded_origin, rsi->mm_origin_id, sizeof(mm_loaded_origin));
+}
+
 /* Use the origin ID of the multi-master-origin-id config, else the origin ID of the RDB loaded at startup. Call it before
  * the other multi-master state of the RDB is applied: replicationMMCoverLoad() must know the own origin ID, else it
  * adds the own origin as a peer origin, and this node is never closed (mmOriginProgressLocalClosed()).
@@ -4162,6 +4210,7 @@ void replicationMMFrameClockFloor(void) {
  * else both nodes have one origin ID and each drops the frames of the other. */
 void replicationApplyRdbOrigin(const rdbSaveInfo *rsi) {
     if (rsi == NULL) return;
+    replicationMMNoteLoadedOrigin(rsi);
     memcpy(mm_rdb_origin, rsi->mm_origin_id, sizeof(mm_rdb_origin));
     mmFrameClockLoadRdb(rsi);
     if (server.mm_origin_id_config != NULL) {
@@ -4224,16 +4273,6 @@ static void mmOriginRetireOld(void) {
     mmOriginProgressDropRetired(mm_node_origin);
 }
 
-/* CONFIG SET multi-master yes locked mm-node.local (replicationMMNodeLock()), before replicationMMNodeSave() writes the
- * origin ID of this process to it. A process that started without multi-master and without the data of this node has a
- * new origin ID: the old ID of the file never sends a frame again, and it is retired as at a start with multi-master
- * (mmOriginRetireOld()). Without this, the file got the new ID and the old ID was not retired: its last link state
- * record, with edges to live nodes, kept it a member for ever, so the link state of the mesh was never stable. */
-void replicationMMNodeRetireOld(void) {
-    mmOriginRetireOld();
-    mmLinkStateRetire();
-}
-
 static void mmDataFromStartup(void);
 static void mmDataTagStartup(void);
 static const char *mmDataEpoch(void);
@@ -4262,6 +4301,7 @@ void replicationInitOrigin(void) {
     unsigned long long now = (unsigned long long)ustime();
     if (now > server.rreplay_seq) server.rreplay_seq = now;
     server.rreplay_boot_seq = server.rreplay_seq + 1;
+    mm_origin_chosen = server.active_replica && server.multi_master_config;
     mmCoverEnsureToken();
     if (mm_retired) listEmpty(mm_retired);
     replicationMMFrameClockFloor();
@@ -9119,7 +9159,7 @@ static void mmDataFromStartup(void) {
     int same = (mm_rdb_origin[0] != '\0' && !strcasecmp(mm_rdb_origin, server.mm_origin_id)) ||
                (mm_node_origin[0] != '\0' && !strcasecmp(mm_node_origin, server.mm_origin_id));
     int empty = server.mm_origin_id_config != NULL && mm_rdb_origin[0] == '\0' && mm_node_origin[0] == '\0';
-    mm_dcover.floor_unknown = server.active_replica && server.multi_master && !mmClusterProto() &&
+    mm_dcover.floor_unknown = server.active_replica && server.multi_master_config && !mmClusterProto() &&
                               !server.mm_loaded_shutdown_save && (same || empty);
     mm_dcover.lost_start = mm_dcover.floor_unknown;
     mm_dcover.floor = 0;
@@ -9133,7 +9173,7 @@ static void mmDataFromStartup(void) {
 static void mmDataTagStartup(void) {
     mm_dcover.own_gen = 0;
     mm_dcover.own_floor = 0;
-    if (!server.active_replica || !server.multi_master || mmClusterProto()) return;
+    if (!server.active_replica || !server.multi_master_config || mmClusterProto()) return;
     uint64_t gen = mm_dcover.rdb_own_gen;
     if (mm_node_origin[0] != '\0' && !strcasecmp(mm_node_origin, server.mm_origin_id) && mm_node_gen > gen) gen = mm_node_gen;
     mm_dcover.own_gen = gen + 1;
@@ -9141,6 +9181,65 @@ static void mmDataTagStartup(void) {
     if (now > server.mvcc_clock) server.mvcc_clock = now;
     mm_dcover.own_floor = server.mvcc_clock;
     mm_dcover.tags_changed = 1;
+}
+
+/* The origin ID of this process changes to id at the first CONFIG SET multi-master yes: the cover token and the data
+ * epoch get the new ID, and the state of the own frames of the old ID goes. */
+static void mmOriginSetAtEnable(const char *id) {
+    if (!strcasecmp(id, server.mm_origin_id)) return;
+    char old[CONFIG_RUN_ID_SIZE + 1];
+    memcpy(old, server.mm_origin_id, sizeof(old));
+    memcpy(server.mm_origin_id, id, CONFIG_RUN_ID_SIZE);
+    server.mm_origin_id[CONFIG_RUN_ID_SIZE] = '\0';
+    server.mm_applied_own = 0;
+    mmSlotAppliedForget(old);
+    mm_cover.token[0] = '\0';
+    mmCoverEnsureToken();
+    mm_dcover.epoch[0] = '\0';
+}
+
+/* CONFIG SET multi-master yes locked mm-node.local (replicationMMNodeLock()). The first time in a process that started
+ * with multi-master off, the node takes the origin ID and the gen of a start with multi-master in the dir of its start
+ * (replicationInitOrigin(), with the mm-node.local of that start, replicationMMNodeRead()): the multi-master-origin-id
+ * config, else the ID of mm-node.local if the start loaded the data of a multi-master node (also a copy of the RDB of
+ * another node: the node never takes the ID of a copied RDB), else the ID of this process. Then the gen after the gen of
+ * mm-node.local, with the floor at the clock now, on the disk before the command returns. The start dropped the
+ * multi-master state of the data (replicationMMLoadDropState()), so the data is not taken as the last save before a
+ * shutdown: the own frames of the last process of the ID are not known until a repair or the first full sync.
+ * An old ID of the file that is not the ID of this process (no data at the start) never sends a frame again: it is
+ * retired as at a start (mmOriginRetireOld()). Without the retirement, its last link state record, with edges to live
+ * nodes, kept it a member for ever, so the link state of the mesh was never stable. If the dir changed after the start
+ * (CONFIG SET dir), another ID in the mm-node.local of the new dir is retired as by CONFIG SET dir with multi-master
+ * (mmOriginRetireMoved()). A later CONFIG SET multi-master yes only retires the old ID of the file. */
+void replicationMMEnableAtRuntime(void) {
+    if (mm_origin_chosen) {
+        mmOriginRetireOld();
+        mmLinkStateRetire();
+        return;
+    }
+    mm_origin_chosen = 1;
+    char cur_origin[sizeof(mm_node_origin)];
+    memcpy(cur_origin, mm_node_origin, sizeof(cur_origin));
+    uint64_t cur_gen = mm_node_gen;
+    memcpy(mm_node_origin, mm_start_node_origin, sizeof(mm_node_origin));
+    mm_node_gen = mm_start_node_gen;
+    if (mm_node_origin[0] != '\0' && !strcasecmp(cur_origin, mm_node_origin) && cur_gen > mm_node_gen) mm_node_gen = cur_gen;
+    if (mm_rdb_origin[0] == '\0') memcpy(mm_rdb_origin, mm_loaded_origin, sizeof(mm_rdb_origin));
+    if (server.mm_origin_id_config == NULL && mm_node_origin[0] != '\0' && mm_loaded_origin[0] != '\0')
+        mmOriginSetAtEnable(mm_node_origin);
+    server.mm_loaded_shutdown_save = 0;
+    mmDataFromStartup();
+    mmDataTagStartup();
+    mmOriginRetireOld();
+    memcpy(mm_node_origin, cur_origin, sizeof(mm_node_origin));
+    mm_node_gen = cur_gen;
+    mmOriginRetireMoved();
+    mmDataEpoch();
+    replicationMMNodeSaveAtStart();
+    mmLinkStateRetire();
+    serverLog(LL_NOTICE, "Multi-master is on (CONFIG SET): origin ID %s, gen %llu.", server.mm_origin_id,
+              (unsigned long long)mm_dcover.own_gen);
+    mmLogStartSummary();
 }
 
 /* A frame of the stream of the primary that this node did not apply and does not have: a frame that is not valid here
@@ -16260,10 +16359,12 @@ int replicationMMSlotSnapshot(rio *aof, list *slot_ranges) {
 
 /* The base of an AOF (RDB preamble) is loaded: take its MVCC state, as from an RDB at startup, on a multi-master node
  * and from the base of a node with the multi-master rules (AUX mm-rules: a replica of a multi-master node). The origin
- * ID of the base is used only on a multi-master node, before this process sets its origin ID (startup). A later load
- * (DEBUG LOADAOF) takes only the frame clock of the base. */
+ * ID of the base is used only on a multi-master node, before this process sets its origin ID (startup); with
+ * multi-master off it is only noted (replicationMMNoteLoadedOrigin()). A later load (DEBUG LOADAOF) takes only the
+ * frame clock of the base. */
 void replicationMMAofBaseLoaded(const rdbSaveInfo *rsi) {
     int mm = server.active_replica && server.multi_master;
+    replicationMMNoteLoadedOrigin(rsi);
     if (rsi == NULL || (!mm && !rsi->mm_rules)) return;
     if (mm && server.rreplay_boot_seq == 0)
         replicationApplyRdbOrigin(rsi);
@@ -16317,9 +16418,15 @@ void replicationMMAofLoadStart(void) {
  * serves, it writes and fsyncs a record after the mark (replicationMMAofMarkConsume()), so a crash after this start
  * does not use the mark again. An AOF rewrite makes a new base and a new INCR file without the mark. */
 
-/* The MVCCSTATE SHUTDOWN record of the AOF load. */
+/* The MVCCSTATE SHUTDOWN record of the AOF load. With multi-master off the AOF has the data of the multi-master node of
+ * the mark: only its origin ID is noted (replicationMMNoteLoadedOrigin()). */
 static void mmAofMarkSeen(sds state) {
-    if (!server.active_replica || !server.multi_master) return;
+    if (!server.active_replica || !server.multi_master) {
+        rdbSaveInfo m = RDB_SAVE_INFO_INIT;
+        if (rdbMMShutdownStateDecode(state, &m) == C_OK) replicationMMNoteLoadedOrigin(&m);
+        rdbFreeSaveInfo(&m);
+        return;
+    }
     sdsfree(mm_aof_mark);
     mm_aof_mark = sdsdup(state);
     mm_aof_mark_last = 2;

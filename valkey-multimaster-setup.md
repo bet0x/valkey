@@ -902,9 +902,15 @@ The node retires its old ID by itself when it knows it (the file `mm-node.local`
   old ID shows `retiring=1`. The clock is exact after a shutdown that saves; after a crash, frames of the old ID from
   after the last save are not in it.
 - A start without its data (no RDB) and with `mm-node.local`: the peers remove the old ID at once.
-- A start without `multi-master yes` in the config, and then `CONFIG SET multi-master yes`: the node reads the old ID
-  from `mm-node.local` at that time and retires it as at a start (before T-447 the file got the new ID and the old ID
-  stayed a member of the link state of the mesh, `mm_lsdb_stable:0`, for ever).
+- A start without `multi-master yes` in the config, and then `CONFIG SET multi-master yes`: the node takes the origin ID
+  and the gen of a start with multi-master in the same dir. If the start loaded data of a multi-master node (an RDB,
+  an AOF, also a copy of the RDB of another node), the node keeps the ID of `mm-node.local` (never the ID of a copied
+  RDB) with the next gen, and nothing is retired. If the start loaded no such data, the node reads the old ID from
+  `mm-node.local` and retires it as at a start (before T-447 the file got the new ID and the old ID stayed a member of
+  the link state of the mesh, `mm_lsdb_stable:0`, for ever). After a `CONFIG SET dir` between the start and the
+  enable, the node keeps the ID of the dir of its start and retires the ID of the new dir, as `CONFIG SET dir` does.
+  The first `CONFIG SET multi-master yes` of the process writes `mm-node.local` and waits for the disk, as a start
+  does. Set `active-replica` first: `CONFIG SET active-replica yes multi-master yes` (one call or two).
 - `CONFIG SET dir` to the dir of a node that is gone: the `mm-node.local` of that dir has the origin ID of the other
   node, and the file gets the origin ID of this node. The node retires the ID of the file (log "The new dir has the
   origin ID ... of another node"), with the clock of the frames of that ID that it has (its cover): each peer removes
