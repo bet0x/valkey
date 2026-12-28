@@ -293,6 +293,7 @@ start_server {overrides {save {} repl-diskless-sync-delay 0}} {
         mm_ps_wait [srv 0 client] 5
         assert_equal {before0 before1 before2 before3 before4} [mm_ps_read $s 5]
         set id [status [srv -1 client] mm_origin_id]
+        [srv -1 client] config rewrite
         [srv -1 client] save
         restart_server -1 true false
         assert_equal $id [status [srv -1 client] mm_origin_id]

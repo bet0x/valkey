@@ -270,6 +270,7 @@ start_server {tags {"repl external:skip"}} {
             set dedupe_before [s -1 rreplay_dedupe_entries]
             assert {$dedupe_before >= 1}
 
+            $node0 config rewrite
             $node0 save
             restart_server -1 true false
 
@@ -282,6 +283,7 @@ start_server {tags {"repl external:skip"}} {
             } else {
                 fail "Primary restart after RDB save did not finish loading"
             }
+            assert_equal {multi-master yes} [$node0 config get multi-master]
 
             assert {[s -1 rreplay_dedupe_entries] >= 1}
             $node1 replicaof $node0_host $node0_port
@@ -299,6 +301,10 @@ start_server {tags {"repl external:skip"}} {
             set mvcc_payload [$node1 dump mm:mvcc-persist]
             $node1 mvccrestore mm:mvcc-persist 0 $mvcc_payload 200 replace
             $node1 save
+            set fd [open [srv 0 config_file] a]
+            puts $fd "active-replica yes\nmulti-master yes\nmvcc-tombstone-max-age 0\nreplica-read-only no"
+            close $fd
+            file delete [file join [lindex [$node1 config get dir] 1] repl-masters.local]
             restart_server 0 true false
 
             set node1 [srv 0 client]
@@ -307,10 +313,6 @@ start_server {tags {"repl external:skip"}} {
             } else {
                 fail "Node restart after RDB save did not finish loading"
             }
-            $node1 config set active-replica yes
-            $node1 config set multi-master yes
-            $node1 config set mvcc-tombstone-max-age 0
-            $node1 config set replica-read-only no
 
             assert_equal 1 [s 0 configured_upstreams]
             wait_for_condition 400 100 {
