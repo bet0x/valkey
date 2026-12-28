@@ -8642,9 +8642,11 @@ static int restoreReplicationInfo(rdbSaveInfo *rsi) {
  * After an RDB load, the multi-master state in its aux fields is restored (upstreams, runtimes, clocks, dedupe, origin).
  * After an AOF load, the MVCC state comes from the AOF (replicationMMAofBaseLoaded() and MVCCSTATE records), the
  * upstreams from their state file, and the other multi-master state from the mark of a clean shutdown at the end of
- * the AOF, if it has one (replicationMMAofShutdownLoad()). */
+ * the AOF, if it has one (replicationMMAofShutdownLoad()).
+ * A plain node (replicationMMLoadKeepsState() is 0) keeps only the data: it drops the multi-master state of the file. */
 void loadDataFromDisk(void) {
     ustime_t start = ustime();
+    int mm_keep = replicationMMLoadKeepsState();
     replicationMMOwnReplidAfterLoad(NULL, 0);
     if (server.aof_state == AOF_ON) {
         rdbSaveInfo rsi = RDB_SAVE_INFO_INIT;
@@ -8656,6 +8658,7 @@ void loadDataFromDisk(void) {
             replicationApplyRdbConfiguredUpstreams(NULL);
             replicationMMAofShutdownLoad(&rsi, ret);
         }
+        if (!mm_keep) replicationMMLoadDropState(1);
 
         /* Restore the replication ID / offset recorded in the AOF. */
         int rsi_is_valid = restoreReplicationInfo(&rsi);
@@ -8671,7 +8674,7 @@ void loadDataFromDisk(void) {
             serverLog(LL_NOTICE, "The append only file doesn't end with a recorded replication offset, so this "
                                  "replica will need a full sync");
         }
-        replicationMMOwnReplidAfterLoad(&rsi, rsi_is_valid);
+        replicationMMOwnReplidAfterLoad(mm_keep ? &rsi : NULL, rsi_is_valid);
     } else {
         rdbSaveInfo rsi = RDB_SAVE_INFO_INIT;
         int rsi_is_valid = 0;
@@ -8687,18 +8690,22 @@ void loadDataFromDisk(void) {
         if (rdb_load_ret == RDB_OK) {
             serverLog(LL_NOTICE, "DB loaded from disk: %.3f seconds", (float)(ustime() - start) / 1000000);
 
-            replicationMMRdbShutdownSaveUse(&rsi);
-            replicationApplyRdbConfiguredUpstreams(&rsi);
-            replicationApplyRdbUpstreamRuntimeState(&rsi);
-            replicationApplyRdbOrigin(&rsi);
-            replicationApplyRdbMVCCState(&rsi);
-            replicationMMCoverLoad(&rsi, 0, 1);
-            replicationApplyRdbRReplaySeen(&rsi);
-            replicationMMClusterApplyRdb(&rsi);
+            if (mm_keep) {
+                replicationMMRdbShutdownSaveUse(&rsi);
+                replicationApplyRdbConfiguredUpstreams(&rsi);
+                replicationApplyRdbUpstreamRuntimeState(&rsi);
+                replicationApplyRdbOrigin(&rsi);
+                replicationApplyRdbMVCCState(&rsi);
+                replicationMMCoverLoad(&rsi, 0, 1);
+                replicationApplyRdbRReplaySeen(&rsi);
+                replicationMMClusterApplyRdb(&rsi);
+            } else {
+                replicationMMLoadDropState(0);
+            }
 
             /* Restore the replication ID / offset from the RDB file. */
             rsi_is_valid = restoreReplicationInfo(&rsi);
-            replicationMMOwnReplidAfterLoad(&rsi, rsi_is_valid);
+            replicationMMOwnReplidAfterLoad(mm_keep ? &rsi : NULL, rsi_is_valid);
         } else if (rdb_load_ret != RDB_NOT_EXIST) {
             serverLog(LL_WARNING, "Fatal error loading the DB, check server logs. Exiting.");
             exit(1);

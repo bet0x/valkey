@@ -35240,6 +35240,43 @@ void replicationMMGcHighLoad(uint64_t high) {
     if (high > mm_gc_high) mm_gc_high = high;
 }
 
+/* Return 1 if a load of an RDB or AOF keeps the multi-master state of the file: on a node with active-replica and
+ * multi-master, and on a replica (its primary can apply the frames with the multi-master rules, and a partial sync
+ * continues from this state). A primary without the config is a plain node: it keeps only the data of the file
+ * (replicationMMLoadDropState()). */
+int replicationMMLoadKeepsState(void) {
+    return (server.active_replica && server.multi_master_config) || !iAmPrimary();
+}
+
+/* Return 1 if this node has multi-master state that a load can make. */
+static int mmLoadedStateFound(void) {
+    return server.mvcc_clock != 0 || server.mm_frame_clock != 0 || mm_gc_high != 0 ||
+           replicationMMKeyClockCount(server.mvcc_key_clock) != 0 ||
+           (server.mvcc_key_elems && dictSize(server.mvcc_key_elems) != 0) || server.mm_list_tracking ||
+           server.mm_ops_tracking || (mm_func_state && dictSize(mm_func_state) != 0) || mm_func_flush_clock != 0 ||
+           (server.mm_applied && dictSize(server.mm_applied) != 0) || server.mm_primary_rules ||
+           (server.rreplay_seen && dictSize(server.rreplay_seen) != 0);
+}
+
+/* A plain node (replicationMMLoadKeepsState() is 0) loaded an RDB or AOF: remove the multi-master state that the load
+ * made (key and element clocks, tombstones, flush clocks, list states, logs of partial writes and GC marks, library
+ * clocks and deletes, processed frames and dedupe keys, frame clock, GC clock). The data stays, and the node is as a
+ * node that never ran multi-master. With aof the AOF files still have the state, so an AOF rewrite is scheduled: a
+ * later start with multi-master does not take the old state back. */
+void replicationMMLoadDropState(int aof) {
+    if (!mmLoadedStateFound()) return;
+    replicationApplyRdbMVCCState(NULL);
+    mm_gc_high = 0;
+    server.mm_frame_clock = 0;
+    mm_frame_clock_needed = mm_frame_clock_known = 0;
+    server.mm_ops_tracking = 0;
+    if (server.rreplay_seen_order) listEmpty(server.rreplay_seen_order);
+    if (server.rreplay_seen) dictEmpty(server.rreplay_seen, NULL);
+    if (aof && server.aof_state == AOF_ON) server.aof_rewrite_scheduled = 1;
+    serverLog(LL_NOTICE, "Multi-master is off: the loaded data has multi-master state. It is removed, the data stays%s.",
+              aof && server.aof_state == AOF_ON ? " (an AOF rewrite removes it from the AOF)" : "");
+}
+
 /* The data cover of the replica of a filtered RDB, by origin. Set in the parent only for the fork of the RDB, so only the
  * child process uses it. */
 typedef struct mmRdbFilterCover {

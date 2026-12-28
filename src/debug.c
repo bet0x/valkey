@@ -696,6 +696,7 @@ void debugCommand(client *c) {
 
         protectClient(c);
         int ret = rdbLoad(server.rdb_filename, NULL, flags);
+        if (!replicationMMLoadKeepsState()) replicationMMLoadDropState(0);
         unprotectClient(c);
         if (ret != RDB_OK) {
             addReplyError(c, "Error trying to load the RDB dump, check server logs.");
@@ -716,6 +717,7 @@ void debugCommand(client *c) {
         aofLoadManifestFromDisk();
         aofDelHistoryFiles();
         int ret = loadAppendOnlyFiles(server.aof_manifest, NULL);
+        if (!replicationMMLoadKeepsState()) replicationMMLoadDropState(1);
         replicationMMFrameClockFloor();
         unprotectClient(c);
         if (ret != AOF_OK && ret != AOF_EMPTY) {

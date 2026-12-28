@@ -59,12 +59,11 @@ start_server {tags {"repl external:skip"} overrides {save {} appendonly yes appe
         }
         set state [mm_aof_stable_state r]
         assert_morethan [lindex $state 1] 0
-        # With multi-master off after the restart, no GC runs: the state is only the state of the AOF records.
-        r config set multi-master no
+        # With the old tombstone age after the restart, no GC runs: the state is only the state of the AOF records.
+        # (A node with multi-master off drops the state of the AOF: replication-multimaster-off-load.tcl.)
+        r config set mvcc-tombstone-max-age 86400
         mm_aof_crash_restart
         assert_equal $state [mm_aof_state r]
-        r config set mvcc-tombstone-max-age 86400
-        r config set multi-master yes
     }
 
     test {MM AOF: the MVCC state and the origin ID are the same after a crash (RDB preamble base and AOF records)} {
