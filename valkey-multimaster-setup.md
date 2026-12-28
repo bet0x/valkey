@@ -1932,7 +1932,10 @@ How it works:
 - A slot migration: a write of a frame whose slot moved gets `-MMMOVED` from the old owner, and the replica sends it
   to the new owner (`mm_cluster_writer_moved`). The primary then puts its own copy of the keys of the frame (or a
   delete) into its replication stream, so the replica does not keep keys of a slot that its shard does not own. A
-  replica sends each write to its current primary first, also after a failover.
+  replica sends each write to its current primary first, also after a failover. A script with `allow-cross-slot-keys`
+  (or without flags) that writes keys of two slots of the primary is one write; when the slots then have different
+  owners, the replica sends one part of the write to the owner of each slot (`mm_cluster_writer_split`), as between
+  peer clusters: each owner applies its part, and there is no atomicity across the owners.
 - A failover: the promoted replica keeps its origin ID; its writes that wait for an acknowledgement go into its own
   stream and to the peer clusters. A waiting write of a slot that moved to another shard goes to the owner of that
   slot (it applies the write and sends it to the peer clusters), and the promoted replica deletes its own copy of the
@@ -1982,7 +1985,8 @@ How it works:
   nodes of a cluster: the client got its reply before the primary saw the write.
 
 INFO fields (section `multimaster`): `mm_cluster_writer`, `mm_cluster_writer_ready`, `mm_cluster_writer_frames`,
-`mm_cluster_writer_queued`, `mm_cluster_writer_parked`, `mm_cluster_writer_moved`, `mm_cluster_writer_echo_wait`,
+`mm_cluster_writer_queued`, `mm_cluster_writer_parked`, `mm_cluster_writer_moved`, `mm_cluster_writer_split` (writes
+split into one part for each owner of their slots), `mm_cluster_writer_echo_wait`,
 `mm_cluster_writer_echo_dropped`, `mm_cluster_writer_carried`, `mm_cluster_writer_links` (on a primary: the accepted
 links of writer replicas),
 `mm_cluster_writer_links_accepted`, `mm_cluster_writer_own_retired`, `mm_cluster_writer_refused`,

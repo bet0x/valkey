@@ -25851,6 +25851,7 @@ static char mm_writer_primary[CLUSTER_NAMELEN + 1];
 static uint64_t mm_writer_claim = 0;
 static unsigned long long mm_writer_frames = 0;
 static unsigned long long mm_writer_moved = 0;
+static unsigned long long mm_writer_split = 0;
 static unsigned long long mm_writer_echo_dropped = 0;
 static unsigned long long mm_writer_links_accepted = 0;
 static unsigned long long mm_writer_own_retired = 0;
@@ -26040,12 +26041,105 @@ static int mmWriterOwnShard(clusterNode *n) {
     return n == me || !memcmp(clusterNodeGetShardId(n), clusterNodeGetShardId(me), CLUSTER_NAMELEN);
 }
 
-/* Send a frame of this writer replica to the owner of its slot in the cluster state, normally its primary. A frame goes
- * to the primary first until the primary answers -MMMOVED (primary_moved): the primary then resets the keys of the frame
- * on its replicas, so this node does not keep a key that no node of its shard has. The frame waits (mm_writer_parked,
- * since the time since) while the target is not known, is this node, is the node refused_by that answered -MMMOVED,
- * or, on a primary that was a writer replica, is a node of its shard (mmWriterPromotedParked()). The call owns entry. */
-static void mmWriterRouteSince(rreplayPendingFrame *entry, const char *refused_by, time_t since) {
+/* The target of a command of slot in a frame of this writer replica: the owner of the slot in the cluster state, NULL if
+ * no node owns it. On a primary that was a writer replica, this node for each slot of its shard. */
+static clusterNode *mmWriterSlotTarget(int slot) {
+    clusterNode *owner = getNodeBySlot(slot);
+    if (mmClusterActive() && mmWriterOwnShard(owner)) return getMyClusterNode();
+    return owner;
+}
+
+/* Split the frame entry of this writer replica into one part for each target of its commands (mmWriterSlotTarget()), as
+ * mmClusterRouteFrame() does for a peer cluster (008 C4): a script with allow-cross-slot-keys makes a frame with commands
+ * of more than one slot. Each part has the commands of one target, the same origin and replay id, and the state of
+ * entry. A command without a key goes with the part of the first command with a key. Each node applies its part with
+ * LWW; there is no atomicity across the parts. Return NULL if the frame has one target (entry does not change), else
+ * the list of the parts in the order of their first command, and entry is freed. */
+static list *mmWriterSplit(rreplayPendingFrame *entry) {
+    int argc = 0;
+    robj **argv = mmFrameDecode(entry->frame, &argc);
+    if (argv == NULL) return NULL;
+    mmFrameOp *ops;
+    int n = mmFrameOps(argv, argc, &ops);
+    if (n <= 1) {
+        zfree(ops);
+        mmFrameFreeArgv(argv, argc);
+        return NULL;
+    }
+    clusterNode **targets = zmalloc(sizeof(*targets) * n);
+    int *group = zmalloc(sizeof(int) * n);
+    int *sel = zmalloc(sizeof(int) * n);
+    int ngroups = 0, first = -1;
+    for (int i = 0; i < n; i++) {
+        group[i] = -1;
+        if (ops[i].slot == MM_SLOT_NONE) continue;
+        clusterNode *t = mmWriterSlotTarget(ops[i].slot);
+        for (int g = 0; g < ngroups && group[i] < 0; g++)
+            if (targets[g] == t) group[i] = g;
+        if (group[i] < 0) {
+            targets[ngroups] = t;
+            group[i] = ngroups++;
+        }
+        if (first < 0) first = group[i];
+    }
+    list *parts = NULL;
+    if (ngroups > 1) {
+        parts = listCreate();
+        for (int g = 0; g < ngroups; g++) {
+            for (int i = 0; i < n; i++) sel[i] = (group[i] < 0 ? first : group[i]) == g;
+            sds frame = mmFrameEncodeOps(argv, ops, n, sel);
+            if (frame == NULL) continue;
+            rreplayPendingFrame *part = rreplayPendingFrameCreate(frame, entry->replay_id);
+            part->clock = mmFrameClock(frame);
+            part->moved = entry->moved;
+            part->primary_moved = entry->primary_moved;
+            part->foreign = entry->foreign;
+            listAddNodeTail(parts, part);
+        }
+        mm_writer_split++;
+        serverLog(LL_VERBOSE, "Writer frame %llu of this node has commands for %d nodes. It goes as one part to each node.",
+                  entry->replay_id, ngroups);
+        freeRReplayPendingFrame(entry);
+    }
+    zfree(sel);
+    zfree(group);
+    zfree(targets);
+    zfree(ops);
+    mmFrameFreeArgv(argv, argc);
+    return parts;
+}
+
+/* The parts of the frame entry (mmWriterSplit()): a list with entry itself if the frame has one target. */
+static list *mmWriterParts(rreplayPendingFrame *entry) {
+    list *parts = mmWriterSplit(entry);
+    if (parts == NULL) {
+        parts = listCreate();
+        listAddNodeTail(parts, entry);
+    }
+    return parts;
+}
+
+/* Return 1 if the frame has a command of slot. */
+static int mmWriterFrameHasSlot(sds frame, int slot) {
+    int argc = 0;
+    robj **argv = mmFrameDecode(frame, &argc);
+    if (argv == NULL) return 0;
+    mmFrameOp *ops;
+    int n = mmFrameOps(argv, argc, &ops);
+    int found = 0;
+    for (int i = 0; i < n && !found; i++) found = ops[i].slot == slot;
+    zfree(ops);
+    mmFrameFreeArgv(argv, argc);
+    return found;
+}
+
+/* Send a frame of this writer replica with one target to the owner of its slots in the cluster state, normally its
+ * primary. A frame goes to the primary first until the primary answers -MMMOVED (primary_moved): the primary then resets
+ * the keys of the frame on its replicas, so this node does not keep a key that no node of its shard has. The frame waits
+ * (mm_writer_parked, since the time since) while the target is not known, is this node, is the node refused_by that
+ * answered -MMMOVED, or, on a primary that was a writer replica, is a node of its shard (mmWriterPromotedParked()). The
+ * call owns entry. */
+static void mmWriterRouteOne(rreplayPendingFrame *entry, const char *refused_by, time_t since) {
     int slot = mmWriterFrameSlot(entry->frame);
     clusterNode *me = getMyClusterNode();
     clusterNode *primary = me ? clusterNodeGetPrimary(me) : NULL;
@@ -26076,6 +26170,35 @@ static void mmWriterRouteSince(rreplayPendingFrame *entry, const char *refused_b
     if (runtime->mm_writer_accepted && upstreamRuntimeLinkIsUp(runtime)) upstreamRuntimeSendReplayFrameNow(runtime, entry);
 }
 
+/* Send a frame of this writer replica to the owners of its slots (mmWriterRouteOne()). The primary gets the whole frame
+ * until it answers -MMMOVED, and applies it in one unit when it owns each slot of the frame. After that, a frame with
+ * commands for more than one node goes as one part to each node (mmWriterSplit()), so a script with
+ * allow-cross-slot-keys whose slots now have different owners does not go to one node that refuses it for ever.
+ * refused_by holds only the parts with a command of refused_slot, the slot of the -MMMOVED reply of that node (-1: each
+ * part). The call owns entry. */
+static void mmWriterRouteParts(rreplayPendingFrame *entry, const char *refused_by, int refused_slot, time_t since) {
+    clusterNode *me = getMyClusterNode();
+    clusterNode *primary = me ? clusterNodeGetPrimary(me) : NULL;
+    list *parts = primary && !clusterNodeIsMyself(primary) && !entry->primary_moved ? NULL : mmWriterSplit(entry);
+    if (parts == NULL) {
+        mmWriterRouteOne(entry, refused_by, since);
+        return;
+    }
+    listNode *ln;
+    while ((ln = listFirst(parts)) != NULL) {
+        rreplayPendingFrame *part = listNodeValue(ln);
+        listDelNode(parts, ln);
+        int held = refused_by != NULL && (refused_slot < 0 || mmWriterFrameHasSlot(part->frame, refused_slot));
+        mmWriterRouteOne(part, held ? refused_by : NULL, held ? since : server.unixtime);
+    }
+    listRelease(parts);
+}
+
+/* mmWriterRouteParts() with refused_by for each part. */
+static void mmWriterRouteSince(rreplayPendingFrame *entry, const char *refused_by, time_t since) {
+    mmWriterRouteParts(entry, refused_by, -1, since);
+}
+
 /* mmWriterRouteSince() for a frame that starts to wait now. */
 static void mmWriterRoute(rreplayPendingFrame *entry, const char *refused_by) {
     mmWriterRouteSince(entry, refused_by, server.unixtime);
@@ -26093,13 +26216,15 @@ static void mmWriterSendFrame(robj **argv, int argc, unsigned long long replay_i
 }
 
 /* -MMMOVED <replay-id> <slot> on a forward link of a writer replica: the node does not own the slot now. The frame goes
- * to the owner of the slot in the cluster state, or waits until the cluster state shows another owner. Return C_ERR for
- * a reply that does not match the queue. */
+ * to the owners of its slots in the cluster state (one part to each owner, mmWriterRouteParts()); the part with the slot
+ * of the reply waits until the cluster state shows another owner. Return C_ERR for a reply that does not match the
+ * queue. */
 static int mmWriterFrameMoved(valkeyUpstreamRuntime *runtime, const char *line, size_t len) {
     const char *p = line + 9, *end = line + len;
     const char *space = memchr(p, ' ', end - p);
-    long long replay_id = 0;
+    long long replay_id = 0, slot = -1;
     if (space == NULL || !string2ll(p, space - p, &replay_id) || replay_id <= 0) return C_ERR;
+    if (!string2ll(space + 1, end - space - 1, &slot) || slot < 0 || slot >= CLUSTER_SLOTS) slot = -1;
     listNode *ln = runtime->replay_pending_frames ? listFirst(runtime->replay_pending_frames) : NULL;
     rreplayPendingFrame *entry = ln ? listNodeValue(ln) : NULL;
     if (entry == NULL || !entry->sent_once || entry->replay_id != (unsigned long long)replay_id) return C_ERR;
@@ -26110,7 +26235,7 @@ static int mmWriterFrameMoved(valkeyUpstreamRuntime *runtime, const char *line, 
     server.mm_cluster_moved_frames++;
     entry->moved = 1;
     if (upstreamRuntimeIsCurrentPrimary(runtime)) entry->primary_moved = 1;
-    mmWriterRoute(entry, runtime->mm_node_id);
+    mmWriterRouteParts(entry, runtime->mm_node_id, (int)slot, server.unixtime);
     return C_OK;
 }
 
@@ -26344,7 +26469,7 @@ static void mmWriterPromotedMove(rreplayPendingFrame *entry, const char *refused
 }
 
 /* This writer replica is a primary now (multi-master is active). Its frames that wait for an ACK, an owner or their
- * echo:
+ * echo, each part for one target (mmWriterParts()):
  * - a frame of a slot of its shard (or without a key) goes into its replication stream and to the peer clusters
  * - a frame of a slot that a node of another shard owns goes to that node (mmWriterPromotedMove())
  * - a frame that its old primary refused, of a slot of its shard in the cluster state of this node, waits
@@ -26375,17 +26500,24 @@ static void mmWriterPromoted(void) {
     while ((ln = listFirst(all)) != NULL) {
         rreplayPendingFrame *entry = listNodeValue(ln);
         listDelNode(all, ln);
-        if (mmWriterPromotedKeeps(entry)) {
-            mmWriterPromotedFeed(entry);
-            kept++;
-        } else if (mmWriterFrameForeign(entry)) {
-            mmWriterPromotedMove(entry, NULL, server.unixtime);
-            moved++;
-        } else {
-            entry->moved = 1;
-            mmWriterRoute(entry, NULL);
-            waiting++;
+        list *parts = mmWriterParts(entry);
+        listNode *pn;
+        while ((pn = listFirst(parts)) != NULL) {
+            rreplayPendingFrame *part = listNodeValue(pn);
+            listDelNode(parts, pn);
+            if (mmWriterPromotedKeeps(part)) {
+                mmWriterPromotedFeed(part);
+                kept++;
+            } else if (mmWriterFrameForeign(part)) {
+                mmWriterPromotedMove(part, NULL, server.unixtime);
+                moved++;
+            } else {
+                part->moved = 1;
+                mmWriterRoute(part, NULL);
+                waiting++;
+            }
         }
+        listRelease(parts);
     }
     listRelease(all);
     if (kept + moved + waiting)
@@ -26395,13 +26527,48 @@ static void mmWriterPromoted(void) {
                   kept, moved, waiting);
 }
 
-/* Each second on a primary that was a writer replica, for each frame that waits for an owner:
+/* A frame that waits for an owner on a primary that was a writer replica (mmWriterPromotedParked()), with one target:
  * - a node of another shard owns its slot: the frame goes to that node (mmWriterPromotedMove())
  * - its slot is of the shard of this node, and its old primary did not refuse it or refused it MM_WRITER_REFUSED_RETRY
- *   seconds ago: this node keeps it (mmWriterPromotedFeed()). If the keys of the frame went from this node (foreign),
- *   this node does not have its write: the frame goes to the peer clusters only, and the peer clusters merge with this
- *   node (mmClusterNoteLost()), so the write comes back to this node.
- * - else it waits. */
+ *   seconds ago (retry): this node keeps it (mmWriterPromotedFeed()). If the keys of the frame went from this node
+ *   (foreign), this node does not have its write: the frame goes to the peer clusters only, and the peer clusters merge
+ *   with this node (mmClusterNoteLost()), so the write comes back to this node.
+ * - else it waits. The call owns entry. */
+static void mmWriterPromotedParkedOne(rreplayPendingFrame *entry, const char *refused_by, time_t since, int retry) {
+    int slot = mmWriterFrameSlot(entry->frame);
+    clusterNode *owner = slot != MM_SLOT_NONE ? getNodeBySlot(slot) : NULL;
+    if (slot == MM_SLOT_NONE || (mmWriterOwnShard(owner) && (!entry->primary_moved || retry))) {
+        if (entry->foreign) {
+            serverLog(LL_WARNING,
+                      "Writer frame %llu of this node: its slot %d is of the shard of this node again, but its keys went from this "
+                      "node. It goes to the peer clusters, and they merge with this node.",
+                      entry->replay_id, slot);
+            int argc = 0;
+            robj **argv = mmFrameDecode(entry->frame, &argc);
+            if (argv && server.mm_peer_clusters) {
+                listIter pi;
+                listNode *pn;
+                listRewind(server.mm_peer_clusters, &pi);
+                while ((pn = listNext(&pi)) != NULL)
+                    mmClusterRouteFrame(listNodeValue(pn), argv, argc, entry->frame, entry->replay_id, 1);
+            }
+            if (argv) mmFrameFreeArgv(argv, argc);
+            if (server.mm_peer_clusters) mmClusterNoteLost(NULL, 1);
+            freeRReplayPendingFrame(entry);
+        } else {
+            mmWriterPromotedFeed(entry);
+        }
+        return;
+    }
+    if (retry) refused_by = NULL;
+    if (owner != NULL && !mmWriterOwnShard(owner))
+        mmWriterPromotedMove(entry, refused_by, refused_by ? since : server.unixtime);
+    else
+        mmWriterRouteSince(entry, refused_by, since);
+}
+
+/* Each second on a primary that was a writer replica: each frame that waits for an owner, each part for one target
+ * (mmWriterParts()), goes to mmWriterPromotedParkedOne(). */
 static void mmWriterPromotedParked(void) {
     if (mm_writer_parked == NULL || listLength(mm_writer_parked) == 0) return;
     list *parked = mm_writer_parked;
@@ -26417,36 +26584,14 @@ static void mmWriterPromotedParked(void) {
         zfree(p);
         listUnlinkNode(parked, ln);
         zfree(ln);
-        int slot = mmWriterFrameSlot(entry->frame);
-        clusterNode *owner = slot != MM_SLOT_NONE ? getNodeBySlot(slot) : NULL;
-        if (slot == MM_SLOT_NONE || (mmWriterOwnShard(owner) && (!entry->primary_moved || retry))) {
-            if (entry->foreign) {
-                serverLog(LL_WARNING,
-                          "Writer frame %llu of this node: its slot %d is of the shard of this node again, but its keys went from this "
-                          "node. It goes to the peer clusters, and they merge with this node.",
-                          entry->replay_id, slot);
-                int argc = 0;
-                robj **argv = mmFrameDecode(entry->frame, &argc);
-                if (argv && server.mm_peer_clusters) {
-                    listIter pi;
-                    listNode *pn;
-                    listRewind(server.mm_peer_clusters, &pi);
-                    while ((pn = listNext(&pi)) != NULL)
-                        mmClusterRouteFrame(listNodeValue(pn), argv, argc, entry->frame, entry->replay_id, 1);
-                }
-                if (argv) mmFrameFreeArgv(argv, argc);
-                if (server.mm_peer_clusters) mmClusterNoteLost(NULL, 1);
-                freeRReplayPendingFrame(entry);
-            } else {
-                mmWriterPromotedFeed(entry);
-            }
-            continue;
+        list *parts = mmWriterParts(entry);
+        listNode *pn;
+        while ((pn = listFirst(parts)) != NULL) {
+            rreplayPendingFrame *part = listNodeValue(pn);
+            listDelNode(parts, pn);
+            mmWriterPromotedParkedOne(part, refused_by[0] ? refused_by : NULL, since, retry);
         }
-        if (retry) refused_by[0] = '\0';
-        if (owner != NULL && !mmWriterOwnShard(owner))
-            mmWriterPromotedMove(entry, refused_by[0] ? refused_by : NULL, refused_by[0] ? since : server.unixtime);
-        else
-            mmWriterRouteSince(entry, refused_by[0] ? refused_by : NULL, since);
+        listRelease(parts);
     }
     listRelease(parked);
 }
@@ -27180,6 +27325,7 @@ sds replicationMMClusterWriterInfo(sds info) {
                         "mm_cluster_writer_queued:%llu\r\n"
                         "mm_cluster_writer_parked:%lu\r\n"
                         "mm_cluster_writer_moved:%llu\r\n"
+                        "mm_cluster_writer_split:%llu\r\n"
                         "mm_cluster_writer_echo_wait:%lu\r\n"
                         "mm_cluster_writer_echo_dropped:%llu\r\n"
                         "mm_cluster_writer_carried:%d\r\n"
@@ -27190,7 +27336,7 @@ sds replicationMMClusterWriterInfo(sds info) {
                         "mm_cluster_writer_refusals:%llu\r\n"
                         "mm_cluster_writer_rejected:%llu\r\n",
                         replicationMMClusterWriter(), replicationMMClusterWriterReady(), mm_writer_frames, queued,
-                        mm_writer_parked ? listLength(mm_writer_parked) : 0, mm_writer_moved,
+                        mm_writer_parked ? listLength(mm_writer_parked) : 0, mm_writer_moved, mm_writer_split,
                         mm_writer_echo ? listLength(mm_writer_echo) : 0, mm_writer_echo_dropped, mmWriterCarrying(), mmWriterLinks(),
                         mm_writer_links_accepted, mm_writer_own_retired, mmWriterLinksRefused(), mm_writer_refusals, mm_writer_rejected);
 }
