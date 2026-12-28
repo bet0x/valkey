@@ -1,10 +1,10 @@
-# Valkey Multi-Master Setup (Experimental)
+# Valkey Multi-Master Setup
 
-This document explains how to run an **experimental** Multi-Master lab with Valkey.
+This document explains how to set up, run and operate Multi-Master replication with Valkey.
 
 ## 1) Scope
 
-This setup is for validation/testing, not a production rollout guide.
+Section 9 gives the rules of operation and the limits. Read it before you use multi-master in production.
 
 Implemented behavior in this branch includes:
 1. Multi-master replication with RW peers (`active-replica yes` + `multi-master yes`).
@@ -1085,7 +1085,7 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
    - A node that gets a new address (a new IP after a restart, `replica-announce-ip`, a new port) sends it on its links, and the other nodes move their upstream to the new address.
    - All nodes must reach the address of each node: the `replica-announce-ip` of the node, else the local address of its links. Set the same value of `multi-master-auto-mesh` on all masters. A node with `no` ignores the table.
 19. Each node must have its own `dir`. A multi-master node keeps its origin ID in `mm-node.local` in its `dir` (first line; the second line `gen <n>` counts its processes) and locks this file. The node writes its state files (`mm-node.local`, `repl-masters.local`, `mm-mesh.local`) with an fsync in a background thread, so a slow disk does not stop the event loop; only the write of `mm-node.local` at the start waits for the disk (before the node takes connections), so the gen of the process is on the disk before a link; the writes occur in order, each one in the `dir` of the time of the change, and a shutdown waits for them. A second multi-master node with the same `dir` does not start ("The dir of this node is used by another multi-master node"), and `CONFIG SET dir` or `CONFIG SET multi-master yes` with such a `dir` gives an error. A `dump.rdb` with another origin ID than `mm-node.local` (a copy of the RDB of another node) gives its data, but the node keeps its origin ID, does not take the upstreams, the replay queues and the replication ID of the RDB, repairs from its own upstreams as after a crash (merges), and logs "The RDB has the multi-master state of another node". With `multi-master-origin-id` set, the node takes the RDB as its own.
-20. Treat this guide as an experimental validation setup.
+20. Before production use, test the deployment (passwords, TLS, ACL, network and persistence) in a test environment.
 21. Flow control (`multi-master-flow-control yes`, the default). A node holds the writes of its clients while one of its
     links to a peer lags: the frames without ACK of an upstream are half of `rreplay-pending-max-entries` or more, or
     the bytes of the stream that a peer replica did not get yet are half or more of the smaller of the
