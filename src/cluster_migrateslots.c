@@ -88,6 +88,8 @@ typedef struct slotMigrationJob {
     bool is_tracking_only;                    /* True, if this job is only for the purpose of
                                                * tracking a slot migration occurring somewhere else
                                                * (e.g. primary, or previous snapshot). */
+    bool mm_applied;                          /* Export: the target announced CAPA
+                                               * mm-applied (multi-master). */
 
     /* State needed during client establishment */
     connection *conn; /* Connection to slot import source node. */
@@ -108,6 +110,8 @@ static const char *slotMigrationJobStateToString(slotMigrationJobState state);
 static void updateSlotMigrationJobState(slotMigrationJob *job,
                                         slotMigrationJobState state);
 static void sendSyncSlotsMessage(slotMigrationJob *job, const char *subcommand);
+static void sendSyncSlotsCapa(slotMigrationJob *job);
+static void slotExportSendMMApplied(slotMigrationJob *job);
 static void proceedWithSlotMigration(slotMigrationJob *job);
 static slotMigrationJob *createSlotExportJob(clusterNode *target_node,
                                              list *slot_ranges,
@@ -1761,7 +1765,7 @@ int slotExportTryDoPause(slotMigrationJob *job) {
     job->mf_end = mstime() + server.cluster_mf_timeout * CLUSTER_MF_PAUSE_MULT;
     pauseActions(PAUSE_DURING_SLOT_MIGRATION, job->mf_end,
                  PAUSE_ACTIONS_CLIENT_WRITE_SET);
-    replicationMMSlotExportPaused();
+    slotExportSendMMApplied(job);
     sendSyncSlotsMessage(job, "PAUSED");
     return C_OK;
 }
@@ -2798,6 +2802,36 @@ void sendSyncSlotsMessage(slotMigrationJob *job, const char *subcommand) {
     if (!old_flags.pushing) job->client->flag.pushing = 0;
 }
 
+/* The target announces its CAPA fields to the source, after the first ACK of
+ * the source: the source reads it with the other SYNCSLOTS messages, before
+ * the REQUEST-PAUSE. No message if there is no field (multi-master off). */
+void sendSyncSlotsCapa(slotMigrationJob *job) {
+    const char *field = replicationMMSlotMigrationCapa();
+    if (!field || !job->client) return;
+    ClientFlags old_flags = job->client->flag;
+    job->client->flag.pushing = 1;
+    addReplyArrayLen(job->client, 4);
+    addReplyBulkCString(job->client, "CLUSTER");
+    addReplyBulkCString(job->client, "SYNCSLOTS");
+    addReplyBulkCString(job->client, "CAPA");
+    addReplyBulkCString(job->client, field);
+    if (!old_flags.pushing) job->client->flag.pushing = 0;
+}
+
+/* Multi-master: the source sends the progress values of the convergence check
+ * of the slots of the job (MVCCSTATE APPLIED) when it pauses its writes for
+ * the end of the migration, before the PAUSED message. Only when the target
+ * announced CAPA mm-applied: a target of an older version refuses the item. */
+void slotExportSendMMApplied(slotMigrationJob *job) {
+    if (!job->mm_applied) return;
+    sds value = replicationMMSlotAppliedExport(job->slot_ranges);
+    if (!value) return;
+    addReplyArrayLen(job->client, 3);
+    addReplyBulkCString(job->client, "MVCCSTATE");
+    addReplyBulkCString(job->client, "APPLIED");
+    addReplyBulkSds(job->client, value);
+}
+
 /* Cleanup any finished slot migrations when we are over the max log length. */
 void clusterCleanupSlotMigrationLog(size_t max_len) {
     if (!server.cluster_enabled || !server.cluster) return;
@@ -2913,14 +2947,22 @@ void clusterCommandSyncSlotsAck(client *c) {
     if (c->slot_migration_job->state == SLOT_IMPORT_WAIT_ACK) {
         updateSlotMigrationJobState(c->slot_migration_job,
                                     SLOT_IMPORT_RECEIVE_SNAPSHOT);
+        sendSyncSlotsCapa(c->slot_migration_job);
     }
 }
 
+/* CLUSTER SYNCSLOTS CAPA <field> [<field>...]. The target sends it to the
+ * source after the first ACK (sendSyncSlotsCapa()). The only field is
+ * mm-applied (multi-master): the source sends the progress values of the
+ * convergence check of the slots (slotExportSendMMApplied()). Unknown fields
+ * are ignored. */
 void clusterCommandSyncSlotsCapa(client *c) {
-    UNUSED(c);
-    /* As of now there are no supported capa fields. We ignore unknown CAPA
-     * fields. */
-    return;
+    slotMigrationJob *job = c->slot_migration_job;
+    if (!job || job->type != SLOT_MIGRATION_EXPORT) return;
+    if (!server.active_replica || !server.multi_master) return;
+    for (int i = 3; i < c->argc; i++) {
+        if (!strcasecmp(objectGetVal(c->argv[i]), "mm-applied")) job->mm_applied = true;
+    }
 }
 
 /* Sent by either the target or the source as a control message for progressing

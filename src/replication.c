@@ -144,7 +144,6 @@ static void mmSlotAppliedNote(const char *origin, int slot, unsigned long long r
 static void mmSlotAppliedNoteFrame(const char *origin, unsigned long long replay_id, robj **argv, int argc);
 static void mmSlotAppliedForget(const char *origin);
 static void mmSlotAppliedMerge(const rdbSaveInfo *rsi, int own_rdb);
-static void mmSlotAppliedExportFeed(void);
 static void mmSlotAppliedImport(sds value);
 static sds mmSlotAppliedEncode(const unsigned char *slots, const char *skip);
 static void mmClusterSendWaiting(int force);
@@ -15580,7 +15579,8 @@ static dictType mvccNameSetDictType = {
  *   CLOCK <ts>: the HLC of the node
  *   DROP <slot ranges>: remove all MVCC state of the slots (cluster mode, 008 C9)
  *   APPLIED <value>: the progress values of the convergence check of slots that this node imports, in the format of
- *     the AUX field mm-slot-applied (only from the import stream of an atomic slot migration, 008 C12)
+ *     the AUX field mm-slot-applied (only from the import stream of an atomic slot migration that this node announced
+ *     with CAPA mm-applied, 008 C12)
  *   OPS <mvcc-key> <log>: the log of partial writes of a key (mm_ops.c), an empty log is no log
  *   OPSPUT <mvcc-key> <entries>: entries that a rewind put in the log of a key
  *   OPSVAL <mvcc-key> <value>: the value of a string key after a rewind, the log and the TTL of the key stay
@@ -16389,7 +16389,8 @@ void mvccstateCommand(client *c) {
             else
                 mmOpsGcRequest(clk);
             j += 2;
-        } else if (!strcasecmp(item, "APPLIED") && j + 1 < c->argc && sdsEncodedObject(c->argv[j + 1])) {
+        } else if (!strcasecmp(item, "APPLIED") && j + 1 < c->argc && sdsEncodedObject(c->argv[j + 1]) &&
+                   !server.debug_slot_migration_mm_no_applied) {
             if (c->slot_migration_job && isImportSlotMigrationJob(c->slot_migration_job)) mmSlotAppliedImport(objectGetVal(c->argv[j + 1]));
             j += 2;
         } else if (!strcasecmp(item, "DROP") && j + 1 < c->argc && server.cluster_enabled) {
@@ -16535,15 +16536,9 @@ int replicationMMRewriteAof(rio *aof) {
     return ret;
 }
 
-/* The snapshot of an atomic slot migration (in the fork child), after the keys: the MVCC state of the slots of the
- * job. First a DROP, so the target replaces any old state of these slots, then the progress values of the convergence
- * check of these slots (APPLIED, mmSlotAppliedExportFeed()), the slot flush clocks, the KEY items,
- * the HLC, the logs of partial writes (OPS) and the GC marks (OPSMARK): the exported values hold the writes of the
- * entries that the GC of this node removed, and the floor of the target can be lower (mmOpsKeyFloor()). */
-int replicationMMSlotSnapshot(rio *aof, list *slot_ranges) {
-    if (!server.active_replica || !server.multi_master) return C_OK;
-    unsigned char slots[CLUSTER_SLOTS / 8];
-    memset(slots, 0, sizeof(slots));
+/* The bitmap of the slots of a list of slot ranges. */
+static void mmSlotRangesBits(list *slot_ranges, unsigned char *slots) {
+    memset(slots, 0, CLUSTER_SLOTS / 8);
     listIter li;
     listNode *ln;
     listRewind(slot_ranges, &li);
@@ -16551,15 +16546,20 @@ int replicationMMSlotSnapshot(rio *aof, list *slot_ranges) {
         slotRange *range = listNodeValue(ln);
         for (int slot = range->start_slot; slot <= range->end_slot; slot++) slots[slot / 8] |= 1 << (slot % 8);
     }
+}
+
+/* The snapshot of an atomic slot migration (in the fork child), after the keys: the MVCC state of the slots of the
+ * job. First a DROP, so the target replaces any old state of these slots, then the slot flush clocks, the KEY items,
+ * the HLC, the logs of partial writes (OPS) and the GC marks (OPSMARK): the exported values hold the writes of the
+ * entries that the GC of this node removed, and the floor of the target can be lower (mmOpsKeyFloor()). */
+int replicationMMSlotSnapshot(rio *aof, list *slot_ranges) {
+    if (!server.active_replica || !server.multi_master) return C_OK;
+    unsigned char slots[CLUSTER_SLOTS / 8];
+    mmSlotRangesBits(slot_ranges, slots);
     mvccStateRecord r = {0};
     int ret = C_OK;
     mvccStateRecordAddClock(&r);
     mvccStateRecordAddDrop(&r, slots);
-    sds applied = mmSlotAppliedEncode(slots, server.mm_origin_id);
-    if (applied) {
-        mvccStateRecordAdd(&r, createStringObject("APPLIED", 7));
-        mvccStateRecordAdd(&r, createObject(OBJ_STRING, applied));
-    }
     for (int d = 0; server.mvcc_slot_flush_clock && d < server.dbnum; d++) {
         uint64_t *clocks = server.mvcc_slot_flush_clock[d];
         for (int slot = 0; clocks && slot < CLUSTER_SLOTS; slot++) {
@@ -24228,20 +24228,10 @@ static uint64_t *mmSlotAppliedIds(const char *origin, int create) {
     return e->ids;
 }
 
-/* Slots of an atomic slot export whose values changed since the snapshot of the export and that did not go to the
- * target yet (mmSlotAppliedExportFeed()). */
-static unsigned char mm_slot_applied_export_dirty[CLUSTER_SLOTS / 8];
-static int mm_slot_applied_export_pending = 0;
-
 static void mmSlotAppliedNote(const char *origin, int slot, unsigned long long replay_id) {
     if (!mmClusterActive() || origin == NULL || slot < 0 || slot >= CLUSTER_SLOTS) return;
     uint64_t *ids = mmSlotAppliedIds(origin, 1);
-    if (replay_id <= ids[slot]) return;
-    ids[slot] = replay_id;
-    if (clusterIsAnySlotExporting() && clusterIsSlotExporting(slot) && strncasecmp(origin, server.mm_origin_id, CONFIG_RUN_ID_SIZE)) {
-        mm_slot_applied_export_dirty[slot / 8] |= 1 << (slot % 8);
-        mm_slot_applied_export_pending = 1;
-    }
+    if (replay_id > ids[slot]) ids[slot] = replay_id;
 }
 
 /* Note one command of a frame: the slot of its keys, or each slot of a flush for the slots of its origin
@@ -24384,44 +24374,32 @@ static void mmSlotAppliedMerge(const rdbSaveInfo *rsi, int own_rdb) {
     mmSlotAppliedMergeValue(rsi->mm_slot_applied_aux, sdslen(rsi->mm_slot_applied_aux), own, own_rdb);
 }
 
-/* Atomic slot migration (008 C9, C12): the values of the moved slots go to the target with the slot. The snapshot has
- * the values at the fork (APPLIED item). A later change of a value of an exporting slot marks the slot, and when the
- * source pauses its writes for the end of the migration, each marked slot goes to the export jobs of the slot as one
- * APPLIED item with the values of the slot, before the PAUSED message (replicationMMSlotExportPaused()). The target
- * keeps the higher value for each slot (as a merge): its data of the slot is the data of the source, so it has the
- * writes of these frames. The target uses them only after it owns the slot, when it has the full stream. A frame in
+/* Atomic slot migration (008 C9, C12): the values of the moved slots go to the target with the slot, when the target
+ * announced CAPA mm-applied (replicationMMSlotMigrationCapa()). When the source pauses its writes for the end of the
+ * migration, it sends one APPLIED item with the values of the slots of the job, before the PAUSED message
+ * (slotExportTryDoPause()). During the pause no frame is applied, so these are the final values of the source. The
+ * target keeps the higher value for each slot (as a merge): its data of the slot is the data of the source, so it has
+ * the writes of these frames. The target uses them only after it owns the slot, when it has the full stream. A frame in
  * flight to the source at the end of the migration is not in the values (it goes to the target later), so it gives
  * unknown, not a divergence. The own values of the source stay out: the target does not get the frames of a node of
- * its own cluster. */
-static void mmSlotAppliedExportFeed(void) {
-    if (!mm_slot_applied_export_pending) return;
-    mm_slot_applied_export_pending = 0;
-    for (int byte = 0; byte < CLUSTER_SLOTS / 8; byte++) {
-        if (mm_slot_applied_export_dirty[byte] == 0) continue;
-        for (int slot = byte * 8; slot < byte * 8 + 8; slot++) {
-            if (!(mm_slot_applied_export_dirty[byte] & (1 << (slot % 8))) || !clusterIsSlotExporting(slot)) continue;
-            sds value = sdsempty();
-            for (int i = 0; i < mm_slot_applied_count; i++) {
-                const mmSlotApplied *e = &mm_slot_applied[i];
-                if (e->ids[slot] == 0 || !strncasecmp(e->origin, server.mm_origin_id, CONFIG_RUN_ID_SIZE)) continue;
-                value = sdscatprintf(value, "%s%s:%d=%llu", sdslen(value) ? "," : "", e->origin, slot, (unsigned long long)e->ids[slot]);
-            }
-            robj *argv[3] = {createStringObject("MVCCSTATE", 9), createStringObject("APPLIED", 7), createObject(OBJ_STRING, value)};
-            if (sdslen(value)) clusterFeedSlotExportJobs(-1, argv, 3, slot);
-            for (int j = 0; j < 3; j++) decrRefCount(argv[j]);
-        }
-        mm_slot_applied_export_dirty[byte] = 0;
-    }
+ * its own cluster. NULL if there is no value, or multi-master is off. */
+sds replicationMMSlotAppliedExport(list *slot_ranges) {
+    if (!mmClusterActive()) return NULL;
+    unsigned char slots[CLUSTER_SLOTS / 8];
+    mmSlotRangesBits(slot_ranges, slots);
+    return mmSlotAppliedEncode(slots, server.mm_origin_id);
 }
 
-/* The source of an atomic slot migration pauses its writes for the end of the migration: the changed progress values
- * of the exporting slots go to the target now, before the PAUSED message (mmSlotAppliedExportFeed()). */
-void replicationMMSlotExportPaused(void) {
-    if (server.active_replica && server.multi_master) mmSlotAppliedExportFeed();
+/* The CAPA field that the target of an atomic slot migration announces to the source: it takes the APPLIED item
+ * (replicationMMSlotAppliedExport()). NULL with multi-master off, and with DEBUG SLOTMIGRATION MM-NO-APPLIED (a
+ * target of an older version). */
+const char *replicationMMSlotMigrationCapa(void) {
+    if (!server.active_replica || !server.multi_master || server.debug_slot_migration_mm_no_applied) return NULL;
+    return "mm-applied";
 }
 
 /* The APPLIED item of the import stream of an atomic slot migration: take the values for the slots that this node
- * imports (mmSlotAppliedExportFeed()). */
+ * imports (replicationMMSlotAppliedExport()). */
 static void mmSlotAppliedImport(sds value) {
     if (mmClusterActive() && clusterIsAnySlotImporting()) mmSlotAppliedMergeValue(value, sdslen(value), NULL, 0);
 }

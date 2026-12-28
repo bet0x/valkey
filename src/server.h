@@ -3122,6 +3122,7 @@ struct valkeyServer {
     /* Debug config to expose intermediary slot migration states. */
     uint32_t debug_slot_migration_prevent_pause : 1;
     uint32_t debug_slot_migration_prevent_failover : 1;
+    uint32_t debug_slot_migration_mm_no_applied : 1;
     /* Multi-master debug config: when set, the old MVCC state is not removed (tombstone GC). */
     uint32_t debug_mm_gc_pause : 1;
     uint32_t debug_mm_switch_oldest : 1; /* A primary switch without a full sync starts at the oldest position of the stream. */
@@ -5513,7 +5514,8 @@ void mmexpiredCommand(client *c);
 void mvccxaddCommand(client *c);
 void replicationMMSlotExportFeed(void);
 int replicationMMSlotSnapshot(rio *aof, list *slot_ranges);
-void replicationMMSlotExportPaused(void);
+sds replicationMMSlotAppliedExport(list *slot_ranges);
+const char *replicationMMSlotMigrationCapa(void);
 int replicationMMRefuseSetSlot(client *c);
 int replicationMMCommandPausesWithWrites(client *c);
 void replicationMMBusyEnded(void);

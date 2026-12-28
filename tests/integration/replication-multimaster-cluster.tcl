@@ -2631,8 +2631,9 @@ mm_start_two_clusters 1 1 1 1 {tags {"repl external:skip cluster"}} {
 
 # The progress values of the convergence check move with a slot (atomic slot migration). Cluster A: R0 and R1, cluster
 # B: R2 and R3, same layout. A first migration A0 -> A1 makes the link A1-B0 and its first contact merges. Then B0
-# writes into a second slot of A0 before and during its export to A1 (the snapshot and the export pause carry the
-# values): the link has no merge, and no write follows.
+# writes into a second slot of A0 before and during its export to A1 (the export pause carries the values, A1 announces
+# CAPA mm-applied): the link has no merge, and no write follows. Then A1 acts as a target of an older version (DEBUG
+# SLOTMIGRATION MM-NO-APPLIED: no CAPA mm-applied, MVCCSTATE APPLIED refused): a third slot moves without the values.
 mm_start_two_clusters 2 0 2 0 {tags {"repl external:skip cluster"}} {
     test "MM cluster: an atomic slot migration moves the progress values of the convergence check, so the check of the new common slots is match without new writes" {
         foreach i {0 1 2 3} { R $i CONFIG SET multi-master-peers-map-interval 1 }
@@ -2686,6 +2687,35 @@ mm_start_two_clusters 2 0 2 0 {tags {"repl external:skip cluster"}} {
         }
         assert_equal $merges [s -1 mm_cluster_merges]
         foreach i {0 1 2 3} { assert_equal 0 [s -$i mm_divergence_detected] }
+    }
+
+    test "MM cluster: an atomic slot migration to a target that does not announce CAPA mm-applied sends no progress values and succeeds" {
+        lassign [mm_tag_on 0] tag2 slot2
+        for {set i 0} {$i < 10} {incr i} { R 2 SET "{$tag2}:b$i" $i }
+        wait_for_condition 100 100 {
+            [R 0 GET "{$tag2}:b9"] eq {9}
+        } else {
+            fail "A0 did not get the writes of B0"
+        }
+        set merges [s -1 mm_cluster_merges]
+        R 1 DEBUG SLOTMIGRATION MM-NO-APPLIED 1
+        R 0 CLUSTER MIGRATESLOTS SLOTSRANGE $slot2 $slot2 NODE $id1
+        wait_for_condition 200 50 {
+            [R 1 CLUSTER COUNTKEYSINSLOT $slot2] == 10 && [R 0 CLUSTER COUNTKEYSINSLOT $slot2] == 0 &&
+            [mm_slot_owner_port 0 $slot2] == [srv -1 port]
+        } else {
+            fail "the third slot did not move: [R 0 CLUSTER GETSLOTMIGRATIONS]"
+        }
+        # Without the values of B0 for the third slot the check of the link stays unknown (as before the values moved).
+        after 3000
+        wait_for_condition 100 100 {
+            [mm_links_digest {1 2 2 1} unknown]
+        } else {
+            fail "A1 has values of the third slot: A1-B0 [mm_origin_field 1 $b0 digest], B0-A1 [mm_origin_field 2 [mm_origin_id_of 1] digest]"
+        }
+        assert_equal $merges [s -1 mm_cluster_merges]
+        foreach i {0 1 2 3} { assert_equal 0 [s -$i mm_divergence_detected] }
+        R 1 DEBUG SLOTMIGRATION MM-NO-APPLIED 0
     }
 }
 

@@ -556,6 +556,9 @@ void debugCommand(client *c) {
             "    When set to 1, slot migrations will be prevented from pausing on the source node.",
             "SLOTMIGRATION PREVENT-FAILOVER <0|1>",
             "    When set to 1, slot migrations will be prevented from performing the slot-level failover on the target node.",
+            "SLOTMIGRATION MM-NO-APPLIED <0|1>",
+            "    Multi-master: when set to 1, the target of a slot migration does not announce CAPA mm-applied and refuses",
+            "    MVCCSTATE APPLIED, as a node of an older version.",
             "MM-GC-PAUSE <0|1>",
             "    Multi-master: when set to 1, the old MVCC state (tombstones) is not removed. The progress clocks still move.",
             "MM-SWITCH-OLDEST <0|1>",
@@ -947,6 +950,8 @@ void debugCommand(client *c) {
             server.debug_slot_migration_prevent_pause = (atoi(objectGetVal(c->argv[3])) != 0);
         } else if (!strcasecmp(objectGetVal(c->argv[2]), "prevent-failover")) {
             server.debug_slot_migration_prevent_failover = (atoi(objectGetVal(c->argv[3])) != 0);
+        } else if (!strcasecmp(objectGetVal(c->argv[2]), "mm-no-applied")) {
+            server.debug_slot_migration_mm_no_applied = (atoi(objectGetVal(c->argv[3])) != 0);
         } else {
             addReplySubcommandSyntaxError(c);
             return;
