@@ -1515,6 +1515,25 @@ proc mm_ow_upstream_field {r host port field} {
     return {}
 }
 
+# Wait until the queue of the forward link of r to host:port dropped frames (the counter replay_pending_dropped goes
+# above dropped), then check that the link waits for a repair. The flag replay_fullsync_required is not a sure sign: the
+# next connect of the link sends the repair request and clears it, so it can be 1 only between two polls. The flag or
+# the request that replaced it (repair_pending) stays until the repair, so one INFO snapshot must show one of them.
+proc mm_ow_wait_lost_frames {r host port dropped} {
+    wait_for_condition 50 100 {
+        [mm_ow_upstream_field $r $host $port replay_pending_dropped] > $dropped
+    } else {
+        fail "the queue to $host:$port did not drop frames: [$r info multimaster]"
+    }
+    foreach line [split [$r info multimaster] "\r\n"] {
+        if {[string match "master_*:host=$host,port=$port,*" $line]} {
+            if {[string match "*,replay_fullsync_required=1,*" $line] || [string match "*,repair_pending=1,*" $line]} return
+            fail "the link to $host:$port does not wait for a repair: $line"
+        }
+    }
+    fail "no upstream line for $host:$port: [$r info multimaster]"
+}
+
 proc mm_ow_repair_state {nodes} {
     lmap n $nodes {list [$n dbsize] [status $n mm_digest] [status $n mm_status] [status $n master_port] [status $n configured_upstreams] [status $n mm_first_contact_merges] [status $n mm_restart_repair]}
 }
@@ -1572,12 +1591,9 @@ start_server {overrides {save {} appendonly yes appendfsync always active-replic
         } else {
             fail "the forward link of B to A did not stop"
         }
+        set dropped [mm_ow_upstream_field $nodeB $a_host $a_port replay_pending_dropped]
         for {set k 0} {$k < 20} {incr k} {$nodeB set ow:lost:$k v$k}
-        wait_for_condition 50 100 {
-            [mm_ow_upstream_field $nodeB $a_host $a_port replay_fullsync_required] == 1
-        } else {
-            fail "B did not see the overflow: [$nodeB info multimaster]"
-        }
+        mm_ow_wait_lost_frames $nodeB $a_host $a_port $dropped
         assert_equal {} [$nodeA get ow:lost:19]
         $nodeA config set requirepass ""
         wait_for_condition 300 100 {
@@ -1711,12 +1727,9 @@ start_server {overrides {save {} appendonly yes appendfsync always active-replic
         } else {
             fail "the forward link of B to A did not stop"
         }
+        set dropped [mm_ow_upstream_field $nodeB $a_host $a_port replay_pending_dropped]
         for {set k 0} {$k < 20} {incr k} {$nodeB set tw:lost:$k v$k}
-        wait_for_condition 50 100 {
-            [mm_ow_upstream_field $nodeB $a_host $a_port replay_fullsync_required] == 1
-        } else {
-            fail "B did not see the overflow: [$nodeB info multimaster]"
-        }
+        mm_ow_wait_lost_frames $nodeB $a_host $a_port $dropped
         assert_equal {} [$nodeA get tw:lost:19]
         $nodeA config set requirepass ""
         wait_for_condition 300 100 {
@@ -1811,12 +1824,9 @@ start_server {overrides {save {} appendonly yes appendfsync always active-replic
         } else {
             fail "the forward link of B to $r_port did not stop"
         }
+        set dropped [mm_ow_upstream_field $nodeB $r_host $r_port replay_pending_dropped]
         for {set k 0} {$k < 20} {incr k} {$nodeB set tw:cut:$k v$k}
-        wait_for_condition 50 100 {
-            [mm_ow_upstream_field $nodeB $r_host $r_port replay_fullsync_required] == 1
-        } else {
-            fail "B did not see the overflow: [$nodeB info multimaster]"
-        }
+        mm_ow_wait_lost_frames $nodeB $r_host $r_port $dropped
         $R config set requirepass ""
         wait_for_condition 300 100 {
             [$R get tw:cut:0] eq {v0} && [$R get tw:cut:19] eq {v19} &&
@@ -1865,12 +1875,9 @@ start_server {overrides {save {} appendonly yes appendfsync always active-replic
         } else {
             fail "the forward link of B to $r_port did not stop"
         }
+        set dropped [mm_ow_upstream_field $nodeB $r_host $r_port replay_pending_dropped]
         for {set k 0} {$k < 20} {incr k} {$nodeB set tw:fail:$k v$k}
-        wait_for_condition 50 100 {
-            [mm_ow_upstream_field $nodeB $r_host $r_port replay_fullsync_required] == 1
-        } else {
-            fail "B did not see the overflow: [$nodeB info multimaster]"
-        }
+        mm_ow_wait_lost_frames $nodeB $r_host $r_port $dropped
         $R config set requirepass ""
         wait_for_condition 300 100 {
             [$R get tw:fail:0] eq {v0} && [$R get tw:fail:19] eq {v19} &&
