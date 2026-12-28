@@ -1353,6 +1353,16 @@ proc mm_migration_field {idx slot field} {
     return ""
 }
 
+# Send 200 writes of tag on the deferring client writer of node idx (R index), with the client ID wid, and return 1 if
+# the replication throttler holds the writer (repl-throttling-enabled). nvar counts the writes, so each key is new.
+proc mm_nudge_throttled {idx writer wid tag nvar} {
+    upvar 1 $nvar n
+    for {set i 0} {$i < 200} {incr i} { $writer set "{$tag}:n[incr n]" x }
+    set flags ""
+    regexp {flags=(\S+)} [R $idx CLIENT LIST ID $wid] -> flags
+    string match {*h*} $flags
+}
+
 proc mm_migration_state {idx slot} {
     return [mm_migration_field $idx $slot state]
 }
@@ -2015,6 +2025,117 @@ mm_start_two_clusters 2 2 2 0 {tags {"repl external:skip cluster"}} {
         foreach i {0 1 4 5} {
             assert {[mm_origin_id_of $i] ni [mm_origin_ids $i]}
         }
+        wait_for_condition 100 100 {
+            [R 3 DEBUG DIGEST] eq [R 1 DEBUG DIGEST]
+        } else {
+            fail "the replica of the target does not have the same data"
+        }
+    }
+
+    # R1 throttles the import client of slot x (repl-throttling-enabled, its replica R3 is stopped), and a merge of R1
+    # ends while the import client of slot y kept frames (replicationMMQueueHeldLinks()). The end of the merge must not
+    # queue the throttled import client again: processUnblockedClients() asserts that a client is not throttled. The
+    # throttler lets it go on when it releases it.
+    test "MM cluster: the end of a merge does not queue again a slot import that the replication throttler holds" {
+        lassign [mm_tag_on 0 $used] tagx slotx
+        lappend used $slotx
+        lassign [mm_tag_on 0 $used] tagy sloty
+        lappend used $sloty
+        lassign [mm_tag_on 1 $used] tagw slotw
+        lappend used $slotw
+        for {set i 0} {$i < 5} {incr i} { $ca set "{$tagx}:k$i" "v$i" }
+        for {set i 0} {$i < 5} {incr i} { $ca set "{$tagy}:k$i" "v$i" }
+        wait_for_condition 100 100 {
+            [mm_clusters_converged] && [s -5 mm_restart_repair] == 0 && [s -1 mm_cluster_merge] eq "none"
+        } else {
+            fail "the clusters did not converge before the migrations"
+        }
+        set merges [s -1 mm_cluster_merges]
+        R 0 DEBUG SLOTMIGRATION PREVENT-PAUSE 1
+        R 0 CLUSTER MIGRATESLOTS SLOTSRANGE $slotx $slotx NODE $id1
+        mm_wait_migration_state 0 $slotx waiting-to-pause
+        mm_wait_migration_state 1 $slotx waiting-for-paused
+        R 0 CLUSTER MIGRATESLOTS SLOTSRANGE $sloty $sloty NODE $id1
+        mm_wait_migration_state 0 $sloty waiting-to-pause
+        mm_wait_migration_state 1 $sloty waiting-for-paused
+
+        set obuf [lindex [R 1 CONFIG GET client-output-buffer-limit] 1]
+        R 1 CONFIG SET repl-throttling-enabled yes
+        R 1 CONFIG SET client-output-buffer-limit "replica 1024mb 1mb 3600"
+        pause_process [srv -3 pid]
+        set val [string repeat x 2000]
+        set writer [valkey_deferring_client -1]
+        $writer CLIENT ID
+        set wid [$writer read]
+        for {set i 0} {$i < 2500} {incr i} { $writer set "{$tagw}:c$i" $val }
+        for {set i 0} {$i < 2500} {incr i} { $writer read }
+        wait_for_condition 50 100 {
+            [getInfoProperty [R 1 INFO throttling] repl_throttle_rate] >= 0
+        } else {
+            resume_process [srv -3 pid]
+            fail "the replication throttler of R1 did not start"
+        }
+        set n 0
+        wait_for_condition 100 50 {
+            [mm_nudge_throttled 1 $writer $wid $tagw n]
+        } else {
+            resume_process [srv -3 pid]
+            fail "the writer of R1 was not throttled"
+        }
+        wait_for_condition 600 100 {
+            [getInfoProperty [R 1 INFO throttling] repl_throttle_rate] < 1
+        } else {
+            resume_process [srv -3 pid]
+            fail "the replication throttler of R1 did not go below 1 command per second"
+        }
+        for {set i 0} {$i < 200} {incr i} { $ca set "{$tagx}:t$i" $val }
+        wait_for_condition 100 50 {
+            [regexp {flags=[^ ]*i[^ ]*h|flags=[^ ]*h[^ ]*i} [R 1 CLIENT LIST]]
+        } else {
+            resume_process [srv -3 pid]
+            fail "the import client of slot $slotx on R1 was not throttled"
+        }
+
+        R 1 DEBUG MM-MERGE-LOAD-DELAY 3000
+        R 5 CONFIG REWRITE
+        exec kill -9 [srv -5 pid]
+        restart_server -5 true false
+        R 5 DEBUG MM-GC-PAUSE 1
+        wait_for_condition 200 50 {
+            [s -1 loading] eq 1
+        } else {
+            resume_process [srv -3 pid]
+            fail "the target does not merge from the restarted peer node"
+        }
+        for {set i 0} {$i < 10} {incr i} { R 0 SET "{$tagy}:m$i" "v$i" }
+        wait_for_condition 200 100 {
+            [s -1 mm_cluster_merges] > $merges
+        } else {
+            resume_process [srv -3 pid]
+            fail "the merge of the target did not end"
+        }
+        R 1 DEBUG MM-MERGE-LOAD-DELAY 0
+        assert_equal 0 [count_log_message -1 "ASSERTION FAILED"]
+
+        R 1 CONFIG SET repl-throttling-enabled no
+        R 1 CONFIG SET client-output-buffer-limit $obuf
+        resume_process [srv -3 pid]
+        $writer close
+        R 0 DEBUG SLOTMIGRATION PREVENT-PAUSE 0
+        mm_wait_migration_state 0 $slotx success
+        mm_wait_migration_state 1 $slotx success
+        mm_wait_migration_state 0 $sloty success
+        mm_wait_migration_state 1 $sloty success
+        wait_for_condition 300 100 {
+            [R 1 CLUSTER COUNTKEYSINSLOT $slotx] == 205 && [R 1 CLUSTER COUNTKEYSINSLOT $sloty] == 15 &&
+            [R 0 CLUSTER COUNTKEYSINSLOT $slotx] == 0 && [R 0 CLUSTER COUNTKEYSINSLOT $sloty] == 0 &&
+            [s -3 master_link_status] eq "up" && [s -5 mm_restart_repair] == 0 &&
+            [s -1 mm_cluster_merge] eq "none" && [mm_clusters_converged]
+        } else {
+            fail "the clusters did not converge after the migrations: [R 1 CLUSTER COUNTKEYSINSLOT $slotx] keys of slot $slotx"
+        }
+        assert_equal $val [R 1 GET "{$tagx}:t199"]
+        assert_equal v9 [R 1 GET "{$tagy}:m9"]
         wait_for_condition 100 100 {
             [R 3 DEBUG DIGEST] eq [R 1 DEBUG DIGEST]
         } else {

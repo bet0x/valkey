@@ -21070,6 +21070,13 @@ void replicationMMLinkSliceDone(monotime start, unsigned long cmds, unsigned lon
     mmTurnAdd(used, cmds);
 }
 
+/* Return 1 if the held link c can go on with its input now: it is not blocked and not throttled. A blocked link goes on
+ * when it is unblocked. A link that the replication throttler holds (repl-throttling-enabled) goes on when the
+ * throttler releases it (throttlerTimeProc()): processUnblockedClients() does not accept a throttled client. */
+static int mmLinkCanGoOn(const client *c) {
+    return !c->flag.blocked && !c->flag.throttled;
+}
+
 /* Start the slice of a new event loop iteration (blockedBeforeSleep(), before the unblocked clients are processed): the
  * pending frames of earlier batches apply first, at least one key and then to the end of the slice
  * (mmOpsFlushPendingUntil()), also when their link is gone; then the links that stopped at the end of the last slice go
@@ -21116,7 +21123,7 @@ void replicationMMLinkSlicesStart(void) {
         listNode *ln = listFirst(mm_sliced_ids);
         client *c = lookupClientByID((uint64_t)(uintptr_t)listNodeValue(ln));
         listDelNode(mm_sliced_ids, ln);
-        if (c && !c->flag.blocked && ((c->querybuf && sdslen(c->querybuf) > c->qb_pos) || c->cmd_queue.off < c->cmd_queue.len))
+        if (c && mmLinkCanGoOn(c) && ((c->querybuf && sdslen(c->querybuf) > c->qb_pos) || c->cmd_queue.off < c->cmd_queue.len))
             queueClientForReprocessing(c);
     }
 }
@@ -21142,7 +21149,7 @@ void replicationMMQueueHeldLinks(void) {
     listRewind(server.clients, &li);
     while ((ln = listNext(&li)) != NULL) {
         client *c = listNodeValue(ln);
-        if (mmClientHeldInLoad(c) && c->querybuf && sdslen(c->querybuf) > c->qb_pos && !c->flag.blocked) queueClientForReprocessing(c);
+        if (mmClientHeldInLoad(c) && c->querybuf && sdslen(c->querybuf) > c->qb_pos && mmLinkCanGoOn(c)) queueClientForReprocessing(c);
     }
     unblockPostponedClients();
 }
@@ -21635,7 +21642,7 @@ static void mmRelayHoldCron(void) {
     listRewind(server.clients, &li);
     while ((ln = listNext(&li)) != NULL) {
         client *c = listNodeValue(ln);
-        if (mmClientHeldInLoad(c) && !c->flag.blocked &&
+        if (mmClientHeldInLoad(c) && mmLinkCanGoOn(c) &&
             ((c->querybuf && sdslen(c->querybuf) > c->qb_pos) || c->cmd_queue.off < c->cmd_queue.len))
             queueClientForReprocessing(c);
     }
