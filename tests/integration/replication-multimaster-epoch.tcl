@@ -1116,3 +1116,58 @@ start_server [list overrides [concat $mm_epoch_new {mm-divergence-confirm-time 2
     }
 }
 }
+
+# A retired origin ID (the old ID of a node that restarts without its data) keeps a record in the link state for one
+# hour or longer. It is not a member and has no edges, so the epochs close and the nodes compare them in that time.
+start_server [list tags {"repl external:skip"} overrides $mm_epoch_new] {
+start_server [list overrides $mm_epoch_new] {
+    set nodeA [srv -1 client]
+    set A_addr [list [srv -1 host] [srv -1 port]]
+    set B_addr [list [srv 0 host] [srv 0 port]]
+
+    test {MM epoch: the nodes close and compare epochs under writes while the link state has a retired origin ID} {
+        set nodeB [srv 0 client]
+        $nodeA replicaof add {*}$B_addr
+        $nodeB replicaof add {*}$A_addr
+        wait_for_condition 100 100 {
+            [status $nodeA mm_epoch_compared] > 2 && [status $nodeB mm_epoch_compared] > 2
+        } else {
+            fail "the nodes do not compare epochs: [$nodeA info multimaster]"
+        }
+        set old [status $nodeB mm_origin_id]
+        catch {exec kill -9 [srv 0 pid]}
+        restart_server 0 true false
+        set nodeB [srv 0 client]
+        assert_not_equal $old [status $nodeB mm_origin_id]
+        $nodeB replicaof add {*}$A_addr
+        set nodes [list $nodeA $nodeB]
+        wait_for_condition 100 100 {
+            [status $nodeA mm_lsdb_stable] == 1 && [status $nodeB mm_lsdb_stable] == 1 &&
+            [status $nodeA mm_lsdb_members] == 2 && [status $nodeB mm_lsdb_members] == 2 &&
+            [status $nodeA mm_lsdb_retired] == 1 && [status $nodeB mm_lsdb_retired] == 1
+        } else {
+            fail "the old origin ID was not retired: [lmap n $nodes {list [status $n mm_lsdb_stable] [status $n mm_lsdb_members] [status $n mm_lsdb_records] [status $n mm_lsdb_retired]}]"
+        }
+        set closed [lmap n $nodes {status $n mm_epoch_closed}]
+        set compared [lmap n $nodes {status $n mm_epoch_compared}]
+        set end [expr {[clock milliseconds] + 15000}]
+        set moved 0
+        while {!$moved && [clock milliseconds] < $end} {
+            mm_epoch_writes $nodes 20
+            after 10
+            set moved 1
+            foreach n $nodes c $closed m $compared {
+                if {[status $n mm_epoch_closed] < $c + 3 || [status $n mm_epoch_compared] < $m + 3} { set moved 0 }
+            }
+        }
+        if {!$moved} {
+            fail "no epoch closes while the old origin ID is retired: closed $closed -> [lmap n $nodes {status $n mm_epoch_closed}], compared $compared -> [lmap n $nodes {status $n mm_epoch_compared}], invalid [lmap n $nodes {status $n mm_epoch_invalid}]"
+        }
+        foreach n $nodes {
+            assert_equal 1 [status $n mm_lsdb_retired]
+            assert_equal 0 [status $n mm_epoch_mismatches]
+            assert_equal ok [status $n mm_status]
+        }
+    }
+}
+}

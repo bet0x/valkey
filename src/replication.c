@@ -8668,7 +8668,7 @@ static int mmEpochCanCloseCluster(uint64_t boundary, uint64_t *lsdb) {
 int replicationMMEpochCanClose(uint64_t boundary, uint64_t *lsdb) {
     if (mmClusterProto()) return mmEpochCanCloseCluster(boundary, lsdb);
     if (!mmCoverCanClaim() || mm_lsdb == NULL || !mm_lsdb_stable || mm_lsdb_member_ids == NULL || mm_lsdb_members < 2) return 0;
-    if (dictSize(mm_lsdb) != (unsigned long)mm_lsdb_members) return 0;
+    if (dictSize(mm_lsdb) - mm_lsdb_retired != (unsigned long)mm_lsdb_members) return 0;
     if (server.upstream_runtime) {
         listIter li;
         listNode *ln;
