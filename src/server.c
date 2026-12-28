@@ -3781,6 +3781,20 @@ int populateCommandStructure(struct serverCommand *c) {
 
 extern struct serverCommand serverCommandTable[];
 
+/* Set mm_only of the multi-master commands that upstream Valkey does not know: MMNEXTID and MULTIMASTER (with each
+ * subcommand) for clients, and the commands of the multi-master streams. */
+static void markMultiMasterCommand(struct serverCommand *c) {
+    serverCommandProc *internal[] = {rreplayCommand, mvccstateCommand, mvccrestoreCommand, mvccxaddCommand, mmopCommand,
+                                     mmfoldCommand, listopCommand, mmexpiredCommand, mmpublishCommand};
+    if (c->proc == mmnextidCommand) c->mm_only = MM_CMD_USER;
+    for (size_t i = 0; i < sizeof(internal) / sizeof(internal[0]); i++)
+        if (c->proc == internal[i]) c->mm_only = MM_CMD_INTERNAL;
+    if (c->subcommands && c->subcommands[0].proc == multimasterCommand) {
+        c->mm_only = MM_CMD_USER;
+        for (int j = 0; c->subcommands[j].declared_name; j++) c->subcommands[j].mm_only = MM_CMD_USER;
+    }
+}
+
 /* Populates the Command Table dict from the static table in commands.c
  * which is auto generated from the json files in the commands folder. */
 void populateCommandTable(void) {
@@ -3796,6 +3810,7 @@ void populateCommandTable(void) {
         c->fullname = sdsnew(c->declared_name);
         c->current_name = c->fullname;
         if (populateCommandStructure(c) == C_ERR) continue;
+        markMultiMasterCommand(c);
 
         retval1 = hashtableAdd(server.commands, c);
         /* Populate an additional dictionary that will be unaffected
@@ -4873,23 +4888,24 @@ void afterCommand(client *c) {
     clusterSlotStatsAddNetworkBytesOutForUserClient(c);
 }
 
-/* Return 1 if cmd is a multi-master command that upstream Valkey does not know and that a client of a node without
- * active-replica and multi-master cannot run: MMNEXTID, and MULTIMASTER with each subcommand. */
-static int commandUnknownWithoutMM(struct serverCommand *cmd) {
-    if (server.active_replica && server.multi_master_config) return 0;
-    struct serverCommand *base = cmd->parent ? cmd->parent : cmd;
-    return base->proc == mmnextidCommand || (base->subcommands && base->subcommands[0].proc == multimasterCommand);
+/* Return 1 if cmd is a multi-master command (mm_only) that the client c cannot run on this node, as upstream Valkey does
+ * not know it (see MM_CMD_USER and MM_CMD_INTERNAL). */
+static int commandUnknownWithoutMM(client *c, struct serverCommand *cmd) {
+    if (cmd == NULL || !cmd->mm_only || (server.active_replica && server.multi_master_config)) return 0;
+    if (cmd->mm_only == MM_CMD_USER) return 1;
+    return !server.active_replica && !(c->id == CLIENT_ID_AOF || c->flag.primary || server.rreplay_exec_depth > 0 ||
+                                       (c->slot_migration_job && isImportSlotMigrationJob(c->slot_migration_job)));
 }
 
 /* Check if c->cmd exists, fills `err` with details in case it doesn't.
- * Return 1 if exists. On a node without multi-master, MMNEXTID and MULTIMASTER do not exist (the reply of upstream
- * Valkey to a command that it does not know). */
+ * Return 1 if exists. On a node without multi-master, the multi-master commands do not exist (the reply of upstream
+ * Valkey to a command that it does not know), see commandUnknownWithoutMM(). */
 int commandCheckExistence(client *c, sds *err) {
-    if (c->cmd && commandUnknownWithoutMM(c->cmd)) c->cmd = c->lastcmd = c->realcmd = NULL;
+    if (commandUnknownWithoutMM(c, c->cmd)) c->cmd = c->lastcmd = c->realcmd = NULL;
     if (c->cmd) return 1;
     if (!err) return 0;
     if (isContainerCommandBySds(objectGetVal(c->argv[0])) && c->argc >= 2 &&
-        !commandUnknownWithoutMM(lookupCommand(c->argv, 1))) {
+        !commandUnknownWithoutMM(c, lookupCommand(c->argv, 1))) {
         /* If we can't find the command but argv[0] by itself is a command
          * it means we're dealing with an invalid subcommand. Print Help. */
         sds cmd = sdsnew((char *)objectGetVal(c->argv[0]));

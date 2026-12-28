@@ -3594,7 +3594,15 @@ struct serverCommand {
     struct serverCommand *parent;
     struct ValkeyModuleCommand *module_cmd; /* A pointer to the module command data (NULL if native command) */
     sds info_cache[RESP_CACHE_INDEX_MAX];   /* Cached COMMAND INFO response: [0]=RESP2, [1]=RESP3 */
+    int mm_only;                            /* MM_CMD_*: a multi-master command that upstream Valkey does not know. */
 };
+
+/* The mm_only kinds of serverCommand. Without active-replica and multi-master in the config, an MM_CMD_USER command
+ * does not exist for each client. Without active-replica (the default), an MM_CMD_INTERNAL command does not exist for a
+ * client that is not the AOF load, the primary link, the payload of an RREPLAY frame or the import client of an atomic
+ * slot migration. With active-replica and multi-master no (a runtime switch), the peer links keep their frames. */
+#define MM_CMD_USER 1
+#define MM_CMD_INTERNAL 2
 
 struct serverError {
     long long count;

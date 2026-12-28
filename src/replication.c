@@ -31226,6 +31226,36 @@ static void mmPeerRepairRequest(client *c, const char *host, int port) {
     addReply(c, shared.ok);
 }
 
+/* Return 1 if REPLCONF of the client c can use the multi-master options and capas: on a node with active-replica (also
+ * after a runtime switch to multi-master no, its peer links stay), and on the primary link (the stream of a multi-master
+ * primary, also on a plain replica). */
+static int replconfMMAllowed(client *c) {
+    return server.active_replica || c->flag.primary;
+}
+
+/* Set the multi-master capa of a replica or a peer link from REPLCONF capa. Other names are ignored. */
+static void replconfMMCapa(client *c, const char *capa) {
+    if (!strcasecmp(capa, REPLICA_CAPA_RREPLAY_PEER_STR)) {
+        c->repl_data->replica_capa |= REPLICA_CAPA_RREPLAY_PEER;
+        replicationMMFlowPeerLinkUp(c);
+    } else if (!strcasecmp(capa, REPLICA_CAPA_MM_ACK_STR))
+        c->repl_data->replica_capa |= REPLICA_CAPA_MM_ACK;
+    else if (!strcasecmp(capa, REPLICA_CAPA_MM_HOLD_ID_STR))
+        c->repl_data->replica_capa |= REPLICA_CAPA_MM_HOLD_ID;
+    else if (!strcasecmp(capa, REPLICA_CAPA_MM_HOLD_STALL_STR))
+        c->repl_data->replica_capa |= REPLICA_CAPA_MM_HOLD_STALL;
+    else if (!strcasecmp(capa, REPLICA_CAPA_MM_REF_STR))
+        c->repl_data->replica_capa |= REPLICA_CAPA_MM_REF;
+    else if (!strcasecmp(capa, REPLICA_CAPA_MM_REF_VIA_STR))
+        c->repl_data->replica_capa |= REPLICA_CAPA_MM_REF_VIA;
+    else if (!strcasecmp(capa, REPLICA_CAPA_MM_GETACK_STR))
+        c->repl_data->replica_capa |= REPLICA_CAPA_MM_GETACK;
+    else if (!strcasecmp(capa, REPLICA_CAPA_MM_KC_STR))
+        c->repl_data->replica_capa |= REPLICA_CAPA_MM_KC;
+    else if (!strcasecmp(capa, REPLICA_CAPA_MM_RESTART_STR))
+        c->repl_data->replica_capa |= REPLICA_CAPA_MM_RESTART;
+}
+
 /* REPLCONF <option> <value> <option> <value> ...
  * This command is used by a replica in order to configure the replication
  * process before starting it with the SYNC command.
@@ -31302,6 +31332,10 @@ static void mmPeerRepairRequest(client *c, const char *host, int port) {
  * - mm-restart "<token> <offset>" (multi-master, from an online replica)
  * The replica stops with a clean shutdown after that save, at that offset of
  * the stream (replicationMMKeptReplicaRestart()). No reply.
+ *
+ * Without active-replica (the default), each mm-* option is an unknown option
+ * and each multi-master capa is ignored, as in upstream Valkey, except on the
+ * primary link (replconfMMAllowed()).
  * */
 void replconfCommand(client *c) {
     int j;
@@ -31318,6 +31352,10 @@ void replconfCommand(client *c) {
 
     /* Process every option-value pair. */
     for (j = 1; j < c->argc; j += 2) {
+        if (!strncasecmp(objectGetVal(c->argv[j]), "mm-", 3) && !replconfMMAllowed(c)) {
+            addReplyErrorFormat(c, "Unrecognized REPLCONF option: %s", (char *)objectGetVal(c->argv[j]));
+            return;
+        }
         if (!strcasecmp(objectGetVal(c->argv[j]), "listening-port")) {
             long port;
 
@@ -31860,26 +31898,8 @@ void replconfCommand(client *c) {
                 c->repl_data->replica_capa |= REPLICA_CAPA_ZSTD;
             else if (!strcasecmp(objectGetVal(c->argv[j + 1]), REPLICA_CAPA_INBAND_REPL_STR))
                 c->repl_data->replica_capa |= REPLICA_CAPA_INBAND_REPL;
-            else if (!strcasecmp(objectGetVal(c->argv[j + 1]), REPLICA_CAPA_RREPLAY_PEER_STR)) {
-                c->repl_data->replica_capa |= REPLICA_CAPA_RREPLAY_PEER;
-                replicationMMFlowPeerLinkUp(c);
-            }
-            else if (!strcasecmp(objectGetVal(c->argv[j + 1]), REPLICA_CAPA_MM_ACK_STR))
-                c->repl_data->replica_capa |= REPLICA_CAPA_MM_ACK;
-            else if (!strcasecmp(objectGetVal(c->argv[j + 1]), REPLICA_CAPA_MM_HOLD_ID_STR))
-                c->repl_data->replica_capa |= REPLICA_CAPA_MM_HOLD_ID;
-            else if (!strcasecmp(objectGetVal(c->argv[j + 1]), REPLICA_CAPA_MM_HOLD_STALL_STR))
-                c->repl_data->replica_capa |= REPLICA_CAPA_MM_HOLD_STALL;
-            else if (!strcasecmp(objectGetVal(c->argv[j + 1]), REPLICA_CAPA_MM_REF_STR))
-                c->repl_data->replica_capa |= REPLICA_CAPA_MM_REF;
-            else if (!strcasecmp(objectGetVal(c->argv[j + 1]), REPLICA_CAPA_MM_REF_VIA_STR))
-                c->repl_data->replica_capa |= REPLICA_CAPA_MM_REF_VIA;
-            else if (!strcasecmp(objectGetVal(c->argv[j + 1]), REPLICA_CAPA_MM_GETACK_STR))
-                c->repl_data->replica_capa |= REPLICA_CAPA_MM_GETACK;
-            else if (!strcasecmp(objectGetVal(c->argv[j + 1]), REPLICA_CAPA_MM_KC_STR))
-                c->repl_data->replica_capa |= REPLICA_CAPA_MM_KC;
-            else if (!strcasecmp(objectGetVal(c->argv[j + 1]), REPLICA_CAPA_MM_RESTART_STR))
-                c->repl_data->replica_capa |= REPLICA_CAPA_MM_RESTART;
+            else if (replconfMMAllowed(c))
+                replconfMMCapa(c, objectGetVal(c->argv[j + 1]));
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "ack")) {
             /* REPLCONF ACK is used by replica to inform the primary the amount
              * of replication stream that it processed so far. It is an

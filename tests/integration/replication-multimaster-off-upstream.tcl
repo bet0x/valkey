@@ -1,7 +1,8 @@
 # Multi-master off (the default): the wire and the replies are the wire and the replies of upstream Valkey. Each test
-# also passes on an upstream build: the RDB AUX fields, the REPLICAOF arity errors, MMNEXTID and MULTIMASTER as unknown
-# commands, the targets of MULTI/EXEC, the replication handshake (no REPLCONF uuid), PSYNC at an offset that is not at
-# a command boundary, and REPLICAOF does not touch the file repl-masters.local.
+# also passes on an upstream build: the RDB AUX fields, the REPLICAOF arity errors, MMNEXTID, MULTIMASTER and the
+# commands of the multi-master streams as unknown commands, the multi-master REPLCONF options as unknown options, the
+# targets of MULTI/EXEC, the replication handshake (no REPLCONF uuid), PSYNC at an offset that is not at a command
+# boundary, and REPLICAOF does not touch the file repl-masters.local.
 
 # The names of the AUX fields of an RDB file, in file order.
 proc mmup_rdb_aux {path} {
@@ -138,6 +139,44 @@ start_server {tags {"repl external:skip"} overrides {save {}}} {
 
     test {MM off upstream: the primary refuses REPLCONF uuid as an unknown option} {
         assert_equal {ERR Unrecognized REPLCONF option: uuid} [mmup_error r replconf uuid [string repeat ab 20]]
+    }
+
+    test {MM off upstream: each multi-master REPLCONF option is an unknown option, also after a multi-master capa} {
+        set opts {mm-ask-reason mm-boot mm-clock mm-cover mm-data-clock mm-data-from mm-data-tag mm-data-tags mm-digest
+                  mm-echo-skip mm-epoch mm-first-contact mm-from mm-gc mm-hold mm-links mm-merge mm-merge-cover mm-merged
+                  mm-mesh mm-moved mm-origin mm-owner-proxy mm-relay-clock mm-relay-data mm-relay-gc mm-relay-records
+                  mm-repair mm-repair-request mm-restart mm-restart-token mm-skip mm-unlink mm-unlink-peer mm-waiting
+                  mm-wallclock mm-writer}
+        set peer [valkey_client]
+        foreach capa {rreplay-peer mm-ack mm-hold-id mm-hold-stall mm-ref mm-ref-via mm-getack mm-restart mm-kc} {
+            assert_equal OK [$peer replconf capa $capa]
+        }
+        foreach opt $opts {
+            foreach c [list r $peer] {
+                assert_equal "ERR Unrecognized REPLCONF option: $opt" [mmup_error $c replconf $opt 1]
+                assert_equal "ERR Unrecognized REPLCONF option: $opt" [mmup_error $c replconf $opt 1 2 3]
+            }
+        }
+        $peer close
+    }
+
+    test {MM off upstream: the commands of the multi-master streams are unknown commands and change no data} {
+        r flushall
+        set cmds {
+            {rreplay} {rreplay a b c d} {mvccstate} {mvccstate rules 1} {mvccrestore} {mvccrestore k 0 x 100}
+            {mvccxadd} {mvccxadd k 1-1 f v} {mmop} {mmop k 1 o set v} {mmfold} {mmfold k 1 ~a} {listop} {listop k x}
+            {mmexpired} {mmexpired k 1} {mmpublish} {mmpublish ch msg}
+        }
+        foreach cmd $cmds {
+            assert_equal [mmup_unknown {*}$cmd] [mmup_error r {*}$cmd]
+        }
+        r multi
+        assert_equal [mmup_unknown mvccstate rules 1] [mmup_error r mvccstate rules 1]
+        assert_match {EXECABORT*} [mmup_error r exec]
+        set script_err [mmup_error r eval {return server.call('rreplay', 'a', 'b', 'c', 'd')} 0]
+        set other_err [mmup_error r eval {return server.call('rreplayx', 'a', 'b', 'c', 'd')} 0]
+        assert_equal [string map {rreplayx rreplay} $other_err] $script_err
+        assert_equal 0 [r dbsize]
     }
 
     test {MM off upstream: the replica sends no REPLCONF uuid in its handshake} {

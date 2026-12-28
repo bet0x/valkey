@@ -2063,9 +2063,14 @@ multi-master node keeps the multi-master fields); a replica sends the handshake 
 primary answers `Unrecognized REPLCONF option: uuid`; the replication stream has only the writes (a transaction goes
 with `MULTI` and `EXEC` to the AOF and the replicas, no `REPLCONF mm-cover`); PSYNC continues from each offset of the
 backlog; `MMNEXTID` and `MULTIMASTER` are unknown commands; `REPLICAOF` takes only `<host> <port>` or `NO ONE`, and does
-not write or remove `repl-masters.local`. The RDB or AOF of a multi-master node loads on a primary as data only (the
+not write or remove `repl-masters.local`. Without `active-replica yes`, each `REPLCONF mm-*` option is an unknown option
+(`Unrecognized REPLCONF option: <option>`), the multi-master `REPLCONF capa` values are ignored, and the commands of the
+multi-master streams (`RREPLAY`, `MVCCSTATE`, `MVCCRESTORE`, `MVCCXADD`, `MMOP`, `MMFOLD`, `LISTOP`, `MMEXPIRED`,
+`MMPUBLISH`) are unknown commands for a client: only the AOF load, the primary link (a plain replica of a multi-master
+node) and the import of an atomic slot migration use them. A node that turns `multi-master` off at runtime keeps
+`active-replica yes` and its peer links. The RDB or AOF of a multi-master node loads on a primary as data only (the
 multi-master state is dropped). The other commands that multi-master adds stay in `COMMAND` (`COMMAND COUNT` is higher
-than on upstream).
+than on upstream), and with `enable-debug-command` the `DEBUG MM-*` subcommands exist.
 
 Rules for each multi-master topology:
 1. Each node has a different `multi-master-origin-id`, and the ID of a node does not change for the life of the node.

@@ -542,14 +542,14 @@ start_server [list tags {"repl external:skip"} overrides [list dir $server_path 
     }
 }
 
-# With multi-master no, a client cannot run MVCCRESTORE, and the AOF load applies it as a plain RESTORE: the node gets
-# no key clock and no MVCC clock (no INFO multimaster section), as an upstream node.
+# With multi-master no, MVCCRESTORE is an unknown command for a client, and the AOF load applies it as a plain RESTORE:
+# the node gets no key clock and no MVCC clock (no INFO multimaster section), as an upstream node.
 start_server {tags {"repl external:skip"} overrides {save {}}} {
     r set mm:off:tmp v
     set ::mm_off_payload [r dump mm:off:tmp]
     r del mm:off:tmp
     test {MVCCRESTORE with multi-master no: a client gets an error, no key and no clock} {
-        assert_error {*requires multi-master yes*} {r mvccrestore mm:off:k 0 $::mm_off_payload 100 replace}
+        assert_error {*unknown command 'mvccrestore'*} {r mvccrestore mm:off:k 0 $::mm_off_payload 100 replace}
         assert_equal 0 [r exists mm:off:k]
         assert_no_match {*mvcc_clock:*} [r info multimaster]
     }
