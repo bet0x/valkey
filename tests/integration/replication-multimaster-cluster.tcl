@@ -37,12 +37,13 @@ proc mm_slot_taken {idx slot port nodes} {
     return 1
 }
 
-# Return {tag slot} for a hash tag whose slot node idx owns, and that is not in skip.
+# Return the calls of command cmd in INFO commandstats of node idx, or 0.
 proc mm_cmdstat_calls {idx cmd} {
     if {[regexp "cmdstat_$cmd:calls=(\\d+)" [R $idx info commandstats] -> calls]} { return $calls }
     return 0
 }
 
+# Return {tag slot} for a hash tag whose slot node idx owns, and that is not in skip.
 proc mm_tag_on {idx {skip {}}} {
     set port [srv -$idx port]
     for {set t 0} {$t < 2000} {incr t} {
