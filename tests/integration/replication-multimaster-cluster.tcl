@@ -2470,6 +2470,65 @@ mm_start_two_clusters 2 2 2 0 {tags {"repl external:skip cluster"}} {
         }
     }
 
+    # A0 loses a slot with large logs of partial writes to A1 (CLUSTER SETSLOT NODE and BUMPEPOCH on A1): the update of
+    # the slot config deletes the keys of the dirty slot on A0 (delKeysInSlot() with lazyfree-lazy-server-del). The
+    # logs of the keys go with the keys, in the lazy free thread only with lazyfree-lazy-server-del yes.
+    test "MM cluster: a node that loses a slot frees the logs of partial writes of its keys with lazyfree-lazy-server-del" {
+        set server_del [lindex [R 0 CONFIG GET lazyfree-lazy-server-del] 1]
+        foreach flag {yes no} lazy {1 0} {
+            lassign [mm_tag_on 0 $used] tag slot
+            lappend used $slot
+            set b [expr {[mm_slot_owner_port 4 $slot] == [srv -4 port] ? 4 : 5}]
+            set keys0 [s 0 mm_ops_keys]
+            set entries0 [s 0 mm_ops_entries]
+            for {set k 0} {$k < 3} {incr k} {
+                for {set i 0} {$i < 200} {incr i} {
+                    $ca hincrby "{$tag}:h$k" "f$i" 1
+                    $ca zincrby "{$tag}:z$k" 1 "m$i"
+                }
+            }
+            $ca incr "{$tag}:c"
+            wait_for_condition 100 50 {
+                [R $b HLEN "{$tag}:h2"] == 200 && [R $b ZCARD "{$tag}:z2"] == 200 && [R $b GET "{$tag}:c"] eq 1
+            } else {
+                fail "the owner of the slot in cluster B did not get the writes"
+            }
+            assert_equal 7 [R 0 CLUSTER COUNTKEYSINSLOT $slot]
+            assert_equal [expr {$keys0 + 7}] [s 0 mm_ops_keys]
+            assert_equal [expr {$entries0 + 1201}] [s 0 mm_ops_entries]
+            assert_equal OK [R 0 DEBUG MM-OPS-CHECK]
+            R 0 CONFIG SET lazyfree-lazy-server-del $flag
+            set lf [s 0 mm_ops_lazy_frees]
+            R 1 CLUSTER SETSLOT $slot NODE $id1
+            R 1 CLUSTER BUMPEPOCH
+            wait_for_condition 100 50 {
+                [R 0 CLUSTER COUNTKEYSINSLOT $slot] == 0
+            } else {
+                fail "A0 did not delete the keys of the slot that it lost"
+            }
+            verify_log_message 0 "*Deleting keys in dirty slot $slot *" 0
+            assert_equal [expr {$lf + 6 * $lazy}] [s 0 mm_ops_lazy_frees] "lazy frees with lazyfree-lazy-server-del $flag"
+            assert_equal $keys0 [s 0 mm_ops_keys]
+            assert_equal $entries0 [s 0 mm_ops_entries]
+            assert_equal 0 [R 1 CLUSTER COUNTKEYSINSLOT $slot]
+            assert_equal 200 [R $b HLEN "{$tag}:h0"]
+            wait_for_condition 100 50 {
+                [R 2 CLUSTER COUNTKEYSINSLOT $slot] == 0
+            } else {
+                fail "the replica of A0 did not delete the keys of the slot"
+            }
+            for {set i 0} {$i < 6} {incr i} {
+                wait_for_condition 100 50 {
+                    [R $i DEBUG MM-OPS-CHECK] eq {OK}
+                } else {
+                    fail "DEBUG MM-OPS-CHECK on node $i: [R $i DEBUG MM-OPS-CHECK]"
+                }
+                assert_equal OK [R $i DEBUG MM-DIGEST-CHECK]
+            }
+        }
+        R 0 CONFIG SET lazyfree-lazy-server-del $server_del
+    }
+
     $ca close
     $cb close
 }
