@@ -1508,32 +1508,6 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 }
 }
 
-proc mm_ow_upstream_field {r host port field} {
-    foreach line [split [$r info multimaster] "\r\n"] {
-        if {[string match "master_*:host=$host,port=$port,*" $line] && [regexp "$field=(\[^,\r\n\]+)" $line -> value]} {return $value}
-    }
-    return {}
-}
-
-# Wait until the queue of the forward link of r to host:port dropped frames (the counter replay_pending_dropped goes
-# above dropped), then check that the link waits for a repair. The flag replay_fullsync_required is not a sure sign: the
-# next connect of the link sends the repair request and clears it, so it can be 1 only between two polls. The flag or
-# the request that replaced it (repair_pending) stays until the repair, so one INFO snapshot must show one of them.
-proc mm_ow_wait_lost_frames {r host port dropped} {
-    wait_for_condition 50 100 {
-        [mm_ow_upstream_field $r $host $port replay_pending_dropped] > $dropped
-    } else {
-        fail "the queue to $host:$port did not drop frames: [$r info multimaster]"
-    }
-    foreach line [split [$r info multimaster] "\r\n"] {
-        if {[string match "master_*:host=$host,port=$port,*" $line]} {
-            if {[string match "*,replay_fullsync_required=1,*" $line] || [string match "*,repair_pending=1,*" $line]} return
-            fail "the link to $host:$port does not wait for a repair: $line"
-        }
-    }
-    fail "no upstream line for $host:$port: [$r info multimaster]"
-}
-
 proc mm_ow_repair_state {nodes} {
     lmap n $nodes {list [$n dbsize] [status $n mm_digest] [status $n mm_status] [status $n master_port] [status $n configured_upstreams] [status $n mm_first_contact_merges] [status $n mm_restart_repair]}
 }
@@ -1568,7 +1542,7 @@ start_server {overrides {save {} appendonly yes appendfsync always active-replic
         }
         $nodeB replicaof add $a_host $a_port
         wait_for_condition 100 100 {
-            [mm_ow_upstream_field $nodeB $a_host $a_port state] eq {up}
+            [mm_upstream_line_field $nodeB $a_host $a_port state] eq {up}
         } else {
             fail "the forward link of B to A did not connect"
         }
@@ -1587,21 +1561,21 @@ start_server {overrides {save {} appendonly yes appendfsync always active-replic
         $nodeA config set requirepass owpass
         $nodeA client kill type normal skipme yes
         wait_for_condition 50 100 {
-            [mm_ow_upstream_field $nodeB $a_host $a_port state] ne {up}
+            [mm_upstream_line_field $nodeB $a_host $a_port state] ne {up}
         } else {
             fail "the forward link of B to A did not stop"
         }
-        set dropped [mm_ow_upstream_field $nodeB $a_host $a_port replay_pending_dropped]
+        set dropped [mm_upstream_line_field $nodeB $a_host $a_port replay_pending_dropped]
         for {set k 0} {$k < 20} {incr k} {$nodeB set ow:lost:$k v$k}
-        mm_ow_wait_lost_frames $nodeB $a_host $a_port $dropped
+        mm_wait_lost_frames $nodeB $a_host $a_port $dropped
         assert_equal {} [$nodeA get ow:lost:19]
         $nodeA config set requirepass ""
         wait_for_condition 300 100 {
             [$nodeA get ow:lost:0] eq {v0} && [$nodeA get ow:lost:19] eq {v19} &&
-            [mm_ow_upstream_field $nodeB $a_host $a_port repair_pending] == 0 &&
-            [mm_ow_upstream_field $nodeB $a_host $a_port replay_fullsync_required] == 0
+            [mm_upstream_line_field $nodeB $a_host $a_port repair_pending] == 0 &&
+            [mm_upstream_line_field $nodeB $a_host $a_port replay_fullsync_required] == 0
         } else {
-            fail "A did not get the lost frames of B: [mm_ow_upstream_field $nodeB $a_host $a_port repair_pending] [mm_ow_repair_state $nodes]"
+            fail "A did not get the lost frames of B: [mm_upstream_line_field $nodeB $a_host $a_port repair_pending] [mm_ow_repair_state $nodes]"
         }
         wait_for_condition 100 100 {
             [lsort -unique [lmap n $nodes {$n dbsize}]] eq {21} &&
@@ -1625,7 +1599,7 @@ start_server {overrides {save {} appendonly yes appendfsync always active-replic
         $nodeA config set requirepass owpass
         $nodeA client kill type normal skipme yes
         wait_for_condition 50 100 {
-            [mm_ow_upstream_field $nodeB $a_host $a_port state] ne {up}
+            [mm_upstream_line_field $nodeB $a_host $a_port state] ne {up}
         } else {
             fail "the forward link of B to A did not stop"
         }
@@ -1635,7 +1609,7 @@ start_server {overrides {save {} appendonly yes appendfsync always active-replic
         } else {
             fail "C did not get the writes of B"
         }
-        assert_morethan [mm_ow_upstream_field $nodeB $a_host $a_port replay_pending_frames] 0
+        assert_morethan [mm_upstream_line_field $nodeB $a_host $a_port replay_pending_frames] 0
         exec kill -9 [srv 0 pid]
         restart_server 0 true false
         set nodeB [srv 0 client]
@@ -1701,9 +1675,9 @@ start_server {overrides {save {} appendonly yes appendfsync always active-replic
         $nodeA replicaof add $b_host $b_port
         $nodeB replicaof add $a_host $a_port
         wait_for_condition 100 100 {
-            [mm_ow_upstream_field $nodeB $a_host $a_port state] eq {up} &&
-            [mm_ow_upstream_field $nodeA $b_host $b_port state] eq {up} &&
-            [mm_ow_upstream_field $nodeB $a_host $a_port links_to_us] == 1
+            [mm_upstream_line_field $nodeB $a_host $a_port state] eq {up} &&
+            [mm_upstream_line_field $nodeA $b_host $b_port state] eq {up} &&
+            [mm_upstream_line_field $nodeB $a_host $a_port links_to_us] == 1
         } else {
             fail "the two-way link A - B did not connect: [$nodeB info multimaster]"
         }
@@ -1723,21 +1697,21 @@ start_server {overrides {save {} appendonly yes appendfsync always active-replic
         $nodeA config set requirepass twpass
         $nodeA client kill type normal skipme yes
         wait_for_condition 50 100 {
-            [mm_ow_upstream_field $nodeB $a_host $a_port state] ne {up}
+            [mm_upstream_line_field $nodeB $a_host $a_port state] ne {up}
         } else {
             fail "the forward link of B to A did not stop"
         }
-        set dropped [mm_ow_upstream_field $nodeB $a_host $a_port replay_pending_dropped]
+        set dropped [mm_upstream_line_field $nodeB $a_host $a_port replay_pending_dropped]
         for {set k 0} {$k < 20} {incr k} {$nodeB set tw:lost:$k v$k}
-        mm_ow_wait_lost_frames $nodeB $a_host $a_port $dropped
+        mm_wait_lost_frames $nodeB $a_host $a_port $dropped
         assert_equal {} [$nodeA get tw:lost:19]
         $nodeA config set requirepass ""
         wait_for_condition 300 100 {
             [$nodeA get tw:lost:0] eq {v0} && [$nodeA get tw:lost:19] eq {v19} &&
-            [mm_ow_upstream_field $nodeB $a_host $a_port repair_pending] == 0 &&
-            [mm_ow_upstream_field $nodeB $a_host $a_port replay_fullsync_required] == 0
+            [mm_upstream_line_field $nodeB $a_host $a_port repair_pending] == 0 &&
+            [mm_upstream_line_field $nodeB $a_host $a_port replay_fullsync_required] == 0
         } else {
-            fail "A did not get the lost frames of B: [mm_ow_upstream_field $nodeB $a_host $a_port repair_pending] [mm_ow_repair_state $nodes]"
+            fail "A did not get the lost frames of B: [mm_upstream_line_field $nodeB $a_host $a_port repair_pending] [mm_ow_repair_state $nodes]"
         }
         wait_for_condition 100 100 {
             [lsort -unique [lmap n $nodes {$n dbsize}]] eq {21} &&
@@ -1763,7 +1737,7 @@ start_server {overrides {save {} appendonly yes appendfsync always active-replic
         $nodeA config set requirepass twpass
         $nodeA client kill type normal skipme yes
         wait_for_condition 50 100 {
-            [mm_ow_upstream_field $nodeB $a_host $a_port state] ne {up}
+            [mm_upstream_line_field $nodeB $a_host $a_port state] ne {up}
         } else {
             fail "the forward link of B to A did not stop"
         }
@@ -1773,7 +1747,7 @@ start_server {overrides {save {} appendonly yes appendfsync always active-replic
         } else {
             fail "C did not get the writes of B"
         }
-        assert_morethan [mm_ow_upstream_field $nodeB $a_host $a_port replay_pending_frames] 0
+        assert_morethan [mm_upstream_line_field $nodeB $a_host $a_port replay_pending_frames] 0
         exec kill -9 [srv 0 pid]
         restart_server 0 true false
         set nodeB [srv 0 client]
@@ -1820,19 +1794,19 @@ start_server {overrides {save {} appendonly yes appendfsync always active-replic
         $R config set requirepass twpass
         $R client kill type normal skipme yes
         wait_for_condition 50 100 {
-            [mm_ow_upstream_field $nodeB $r_host $r_port state] ne {up}
+            [mm_upstream_line_field $nodeB $r_host $r_port state] ne {up}
         } else {
             fail "the forward link of B to $r_port did not stop"
         }
-        set dropped [mm_ow_upstream_field $nodeB $r_host $r_port replay_pending_dropped]
+        set dropped [mm_upstream_line_field $nodeB $r_host $r_port replay_pending_dropped]
         for {set k 0} {$k < 20} {incr k} {$nodeB set tw:cut:$k v$k}
-        mm_ow_wait_lost_frames $nodeB $r_host $r_port $dropped
+        mm_wait_lost_frames $nodeB $r_host $r_port $dropped
         $R config set requirepass ""
         wait_for_condition 300 100 {
             [$R get tw:cut:0] eq {v0} && [$R get tw:cut:19] eq {v19} &&
-            [mm_ow_upstream_field $nodeB $r_host $r_port repair_pending] == 0 && [status $R mm_repair_queue] == 0
+            [mm_upstream_line_field $nodeB $r_host $r_port repair_pending] == 0 && [status $R mm_repair_queue] == 0
         } else {
-            fail "$r_port did not get the lost frames of B: [mm_ow_upstream_field $nodeB $r_host $r_port repair_pending] [mm_ow_repair_state $nodes]"
+            fail "$r_port did not get the lost frames of B: [mm_upstream_line_field $nodeB $r_host $r_port repair_pending] [mm_ow_repair_state $nodes]"
         }
         wait_for_condition 100 100 {
             [lsort -unique [lmap n $nodes {$n dbsize}]] eq {46} &&
@@ -1871,19 +1845,19 @@ start_server {overrides {save {} appendonly yes appendfsync always active-replic
         $R config set requirepass twpass
         $R client kill type normal skipme yes
         wait_for_condition 50 100 {
-            [mm_ow_upstream_field $nodeB $r_host $r_port state] ne {up}
+            [mm_upstream_line_field $nodeB $r_host $r_port state] ne {up}
         } else {
             fail "the forward link of B to $r_port did not stop"
         }
-        set dropped [mm_ow_upstream_field $nodeB $r_host $r_port replay_pending_dropped]
+        set dropped [mm_upstream_line_field $nodeB $r_host $r_port replay_pending_dropped]
         for {set k 0} {$k < 20} {incr k} {$nodeB set tw:fail:$k v$k}
-        mm_ow_wait_lost_frames $nodeB $r_host $r_port $dropped
+        mm_wait_lost_frames $nodeB $r_host $r_port $dropped
         $R config set requirepass ""
         wait_for_condition 300 100 {
             [$R get tw:fail:0] eq {v0} && [$R get tw:fail:19] eq {v19} &&
-            [mm_ow_upstream_field $nodeB $r_host $r_port repair_pending] == 0
+            [mm_upstream_line_field $nodeB $r_host $r_port repair_pending] == 0
         } else {
-            fail "$r_port did not get the lost frames of B: [mm_ow_upstream_field $nodeB $r_host $r_port repair_pending] [mm_ow_repair_state $nodes]"
+            fail "$r_port did not get the lost frames of B: [mm_upstream_line_field $nodeB $r_host $r_port repair_pending] [mm_ow_repair_state $nodes]"
         }
         wait_for_condition 100 100 {
             [lsort -unique [lmap n $nodes {$n dbsize}]] eq {66} &&
@@ -1936,17 +1910,17 @@ start_server {overrides {save {} active-replica yes multi-master yes multi-maste
         $nodeA replicaof add $b_host $b_port
         $nodeB replicaof add $a_host $a_port
         wait_for_condition 100 100 {
-            [mm_ow_upstream_field $nodeB $a_host $a_port state] eq {up} &&
-            [mm_ow_upstream_field $nodeA $b_host $b_port state] eq {up} &&
-            [mm_ow_upstream_field $nodeB $a_host $a_port links_to_us] == 1 &&
-            [mm_ow_upstream_field $nodeA $b_host $b_port links_to_us] == 1
+            [mm_upstream_line_field $nodeB $a_host $a_port state] eq {up} &&
+            [mm_upstream_line_field $nodeA $b_host $b_port state] eq {up} &&
+            [mm_upstream_line_field $nodeB $a_host $a_port links_to_us] == 1 &&
+            [mm_upstream_line_field $nodeA $b_host $b_port links_to_us] == 1
         } else {
             fail "the two-way link A - B did not connect: [$nodeB info multimaster]"
         }
         $nodeB set own:before v
         wait_for_condition 100 100 {
             [$nodeA get own:before] eq {v} && [$nodeC get own:before] eq {v} &&
-            [mm_ow_upstream_field $nodeB $a_host $a_port repair_pending] == 0 &&
+            [mm_upstream_line_field $nodeB $a_host $a_port repair_pending] == 0 &&
             [lsort -unique [lmap n $nodes {status $n mm_repair_queue}]] eq {0}
         } else {
             fail "the write of B did not get to A and C: [mm_ow_repair_state $nodes]"
@@ -1960,7 +1934,7 @@ start_server {overrides {save {} active-replica yes multi-master yes multi-maste
         for {set k 0} {$k < 20} {incr k} {$nodeA set own:restart:$k v$k}
         wait_for_condition 100 100 {
             [$nodeB get own:restart:19] eq {v19} && [$nodeC get own:restart:19] eq {v19} &&
-            [mm_ow_upstream_field $nodeA $b_host $b_port replay_pending_frames] == 0
+            [mm_upstream_line_field $nodeA $b_host $b_port replay_pending_frames] == 0
         } else {
             fail "B and C did not get the writes of A"
         }
@@ -1994,7 +1968,7 @@ start_server {overrides {save {} active-replica yes multi-master yes multi-maste
         set continued [status $nodeB mm_readd_continued]
         $nodeB replicaof remove $a_host $a_port
         wait_for_condition 50 100 {
-            [mm_ow_upstream_field $nodeB $a_host $a_port state] eq {}
+            [mm_upstream_line_field $nodeB $a_host $a_port state] eq {}
         } else {
             fail "B did not remove A"
         }

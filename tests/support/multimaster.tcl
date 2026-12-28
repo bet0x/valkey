@@ -593,3 +593,36 @@ proc mm_peer_acks {peer rids} {
 proc mm_peer_rreplay {peer origin db rid args} {
     mm_peer_ack $peer $rid [$peer rreplay $origin $db $rid {*}$args]
 }
+
+# Return the master_N line of INFO multimaster of node r for the upstream host:port, or an empty string.
+proc mm_upstream_line {r host port} {
+    foreach line [split [$r info multimaster] "\r\n"] {
+        if {[string match "master_*:host=$host,port=$port,*" $line]} {return $line}
+    }
+    return {}
+}
+
+# Return the value of field in the master_N line of node r for the upstream host:port, or an empty string.
+proc mm_upstream_line_field {r host port field} {
+    if {![regexp "$field=(\[^,\r\n\]+)" [mm_upstream_line $r $host $port] -> value]} {return {}}
+    return $value
+}
+
+# Wait until the queue of the forward link of r to host:port dropped frames (the counter replay_pending_dropped goes
+# above dropped, the value before the writes), then check that the link waits for a repair. The flag
+# replay_fullsync_required is not a sure sign: while the upstream is up but refuses the link (requirepass, a killed
+# client), the link connects again about each second, and the handshake sends the repair request and clears the flag
+# (repair_pending takes its place). So the flag can be 1 only between two polls. The flag or repair_pending stays until
+# the repair, so one INFO snapshot must show one of them.
+proc mm_wait_lost_frames {r host port dropped} {
+    wait_for_condition 50 100 {
+        [mm_upstream_line_field $r $host $port replay_pending_dropped] > $dropped
+    } else {
+        fail "the queue to $host:$port did not drop frames: [mm_upstream_line $r $host $port]"
+    }
+    set line [mm_upstream_line $r $host $port]
+    if {$line eq {}} {fail "no upstream line for $host:$port: [$r info multimaster]"}
+    if {![string match "*,replay_fullsync_required=1,*" $line] && ![string match "*,repair_pending=1,*" $line]} {
+        fail "the link to $host:$port does not wait for a repair: $line"
+    }
+}

@@ -378,19 +378,6 @@ start_server {overrides {save {}}} {
 }
 }
 
-# Return the master_N line of node r for the upstream host:port.
-proc mm_upstream_line {r host port} {
-    foreach line [split [$r info multimaster] "\r\n"] {
-        if {[string match "master_*:host=$host,port=$port,*" $line]} {return $line}
-    }
-    return {}
-}
-
-proc mm_upstream_line_field {r host port field} {
-    if {![regexp "$field=(\[^,\r\n\]+)" [mm_upstream_line $r $host $port] -> value]} {return {}}
-    return $value
-}
-
 start_server {tags {"repl external:skip"}} {
 start_server {overrides {save {}}} {
 start_server {overrides {save {}}} {
@@ -1346,6 +1333,8 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 # A crash of an origin loses the frames in its queue for R, and R lacks them. The restart repair of the origin merges its
 # data into R with a full sync from it: the RDB is filtered by the data cover of R, and the frames of the new process of
 # the origin that get to R first do not move that data cover past the writes that the old process did not send.
+# The test checks the loss on A by the key count that A loads at its start: the restart repair of A merges from B at once,
+# so B can bring the lost writes back to A before the first command of the test.
 start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
 start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
 start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
@@ -1408,10 +1397,12 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         set filtered [status $nodeR mm_merge_filtered]
         set kept [status $nodeR mm_merge_filtered_keys]
         set skipped [status $nodeR mm_merge_filtered_skipped]
+        assert_equal 56 [$nodeA dbsize]
+        set loglines [count_log_lines -2]
         exec kill -9 [srv -2 pid]
         restart_server -2 true false
         set nodeA [srv -2 client]
-        assert_equal {} [$nodeA get mm:dc:crash:5]
+        verify_log_message -2 "*Done loading RDB, keys loaded: 51,*" $loglines
         assert {[status $nodeA mm_restart_repair] > 0}
         for {set i 1} {$i <= 5} {incr i} {
             $nodeA set "mm:dc:new:$i" "v$i"
@@ -2947,13 +2938,15 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         } else {
             fail "the forward link of N3 to N1 did not stop, or N2 is not a replica of N1"
         }
+        set dropped [mm_upstream_line_field $N3 $N1_host $N1_port replay_pending_dropped]
         for {set i 0} {$i < 20} {incr i} {
             $N3 set mm:dc0:cut:$i x$i
         }
+        mm_wait_lost_frames $N3 $N1_host $N1_port $dropped
         wait_for_condition 100 100 {
-            [mm_upstream_line_field $N3 $N1_host $N1_port replay_fullsync_required] == 1 && [$N2 get mm:dc0:cut:19] eq {x19}
+            [$N2 get mm:dc0:cut:19] eq {x19}
         } else {
-            fail "N3 did not see the overflow: [mm_upstream_line $N3 $N1_host $N1_port]"
+            fail "N2 did not get the writes of N3"
         }
         assert_equal {} [$N1 get mm:dc0:cut:0]
         set rdbs3 [s 0 mm_merge_filter_rdbs]
