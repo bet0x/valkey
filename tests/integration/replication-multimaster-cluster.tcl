@@ -8,6 +8,35 @@ proc mm_slot_owner_port {idx slot} {
     return ""
 }
 
+# Give slot to node idx (R index) and wait until idx and each node in nodes (R index) show idx as its owner.
+# The node bumps its config epoch before it takes the slot: a gossip of the old owner with a higher epoch cannot take the slot back. If the node does not own the slot, it takes it again.
+proc mm_take_slot {idx slot nodes} {
+    set port [srv -$idx port]
+    mm_claim_slot $idx $slot
+    wait_for_condition 100 50 {
+        [mm_slot_taken $idx $slot $port $nodes]
+    } else {
+        fail "node $idx did not get slot $slot: the owner is [mm_slot_owner_port $idx $slot] on node $idx"
+    }
+}
+
+proc mm_claim_slot {idx slot} {
+    R $idx CLUSTER BUMPEPOCH
+    R $idx CLUSTER SETSLOT $slot NODE [R $idx CLUSTER MYID]
+}
+
+# Return 1 if node idx and each node in nodes show the owner port of slot. Make node idx take the slot again if it does not own it.
+proc mm_slot_taken {idx slot port nodes} {
+    if {[mm_slot_owner_port $idx $slot] != $port} {
+        mm_claim_slot $idx $slot
+        return 0
+    }
+    foreach n $nodes {
+        if {[mm_slot_owner_port $n $slot] != $port} { return 0 }
+    }
+    return 1
+}
+
 # Return {tag slot} for a hash tag whose slot node idx owns, and that is not in skip.
 proc mm_cmdstat_calls {idx cmd} {
     if {[regexp "cmdstat_$cmd:calls=(\\d+)" [R $idx info commandstats] -> calls]} { return $calls }
@@ -373,8 +402,6 @@ mm_start_two_clusters 3 1 3 1 {tags {"repl external:skip cluster"}} {
     }
 
     test "MM cluster: a paused primary drops the MVCC state of a slot that it lost after the pause" {
-        set id1 [R 1 CLUSTER MYID]
-        set id3 [R 3 CLUSTER MYID]
         set slot 100
         while {[R 3 CLUSTER COUNTKEYSINSLOT $slot] != 0} { incr slot }
         set key [mm_key_in_slot gone: $slot]
@@ -382,13 +409,7 @@ mm_start_two_clusters 3 1 3 1 {tags {"repl external:skip cluster"}} {
         R 3 DEL $key
         set clocks [s -3 mvcc_key_clock_entries]
         R 3 CLIENT PAUSE 10000 WRITE
-        R 1 CLUSTER SETSLOT $slot NODE $id1
-        R 1 CLUSTER BUMPEPOCH
-        wait_for_condition 100 50 {
-            [mm_slot_owner_port 3 $slot] == [srv -1 port]
-        } else {
-            fail "the paused node did not see the new owner of the slot"
-        }
+        mm_take_slot 1 $slot {3}
         after 1000
         assert_equal $clocks [s -3 mvcc_key_clock_entries]
         R 3 CLIENT UNPAUSE
@@ -398,13 +419,7 @@ mm_start_two_clusters 3 1 3 1 {tags {"repl external:skip cluster"}} {
             fail "the node did not drop the MVCC state of the slot after the pause"
         }
         verify_log_message -3 "*dropping the MVCC state of 1 slots that another node owns*" 0
-        R 3 CLUSTER SETSLOT $slot NODE $id3
-        R 3 CLUSTER BUMPEPOCH
-        wait_for_condition 100 50 {
-            [mm_slot_owner_port 1 $slot] == [srv -3 port] && [mm_slot_owner_port 3 $slot] == [srv -3 port]
-        } else {
-            fail "the slot did not go back to its owner"
-        }
+        mm_take_slot 3 $slot {1}
     }
 
     test "MM cluster: a merge waits while the primary is paused" {
@@ -2499,8 +2514,7 @@ mm_start_two_clusters 2 2 2 0 {tags {"repl external:skip cluster"}} {
             assert_equal OK [R 0 DEBUG MM-OPS-CHECK]
             R 0 CONFIG SET lazyfree-lazy-server-del $flag
             set lf [s 0 mm_ops_lazy_frees]
-            R 1 CLUSTER SETSLOT $slot NODE $id1
-            R 1 CLUSTER BUMPEPOCH
+            mm_take_slot 1 $slot {0}
             wait_for_condition 100 50 {
                 [R 0 CLUSTER COUNTKEYSINSLOT $slot] == 0
             } else {
@@ -2551,7 +2565,6 @@ proc mm_pf_send {c origin frames} {
 # all keys, so the frames on hold stay until the slot drop of the MVCC state.
 mm_start_two_clusters 2 0 1 0 {tags {"repl external:skip cluster"}} {
     R 0 DEBUG MM-GC-PAUSE 1
-    set id1 [R 1 CLUSTER MYID]
     set used {}
 
     # A key of a slot of A0 has a log of 100 APPEND entries of a test origin and 100 late SETRANGE frames that wait on
@@ -2596,8 +2609,7 @@ mm_start_two_clusters 2 0 1 0 {tags {"repl external:skip cluster"}} {
                 }
                 set lf [s 0 mm_ops_lazy_frees]
                 set loglines [count_log_lines 0]
-                R 1 CLUSTER SETSLOT $slot NODE $id1
-                R 1 CLUSTER BUMPEPOCH
+                mm_take_slot 1 $slot {0}
                 wait_for_log_messages 0 [list "*Deleting keys in dirty slot $slot *"] $loglines 100 50
                 if {$mode eq {cron}} {
                     wait_for_condition 50 100 {[s 0 mm_ops_pending_keys] == 0} else {fail "the slot drop did not remove the pending frames"}
