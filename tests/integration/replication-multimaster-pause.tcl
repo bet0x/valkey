@@ -1,7 +1,8 @@
 # Multi-master during a pause of the client writes (CLIENT PAUSE WRITE, a shutdown that waits for the replicas, a
-# failover): the dataset and the replication offset of the paused node do not change. The frames of the peers apply
-# after the pause, and the REPLCONF ACKs of the replicas continue during the pause. The same for a busy script: the
-# frames apply after the script.
+# failover): the dataset of the paused node does not change, and its replication offset moves only by the PING of the
+# replication cron, as in upstream (repl-ping-replica-period 1 on the paused nodes: a PING in each window of 1 s or
+# more). The frames of the peers apply after the pause, and the REPLCONF ACKs of the replicas continue during the
+# pause. The same for a busy script: the frames apply after the script.
 
 proc mm_pause_setup {a b topo} {
     set a_addr [list [srv -1 host] [srv -1 port]]
@@ -39,13 +40,14 @@ proc mm_pause_setup {a b topo} {
 }
 
 foreach topo {mesh line classic} {
-    start_server {tags {"repl external:skip"} overrides {save {} appendonly yes appendfsync always}} {
+    start_server {tags {"repl external:skip"} overrides {save {} appendonly yes appendfsync always repl-ping-replica-period 1}} {
     start_server {overrides {save {}}} {
         set a [srv -1 client]
         set b [srv 0 client]
         mm_pause_setup $a $b $topo
 
         test "MM pause ($topo): the frames of a peer apply after CLIENT PAUSE WRITE, not during it" {
+            set start [clock milliseconds]
             set offset [status $a master_repl_offset]
             set keys [$a dbsize]
             $a client pause 3000 write
@@ -54,7 +56,7 @@ foreach topo {mesh line classic} {
             }
             after 1000
             assert_equal $keys [$a dbsize]
-            assert_equal $offset [status $a master_repl_offset]
+            mm_assert_offset_only_pings $a $offset $start
             assert_equal PONG [$a ping]
             $a client unpause
             wait_for_condition 100 100 {
@@ -70,11 +72,10 @@ foreach topo {mesh line classic} {
             for {set i 1} {$i <= 20} {incr i} {
                 $b set "ack:$topo:$i" $i
             }
-            set offset [status $a master_repl_offset]
             wait_for_condition 50 100 {
-                [string match "*offset=$offset,*" [status $a slave0]]
+                [string match "*offset=[status $a master_repl_offset],*" [status $a slave0]]
             } else {
-                fail "the replica B did not ACK the offset of A during the pause: [status $a slave0] (offset $offset)"
+                fail "the replica B did not ACK the offset of A during the pause: [status $a slave0] (offset [status $a master_repl_offset])"
             }
             assert_equal 0 [$a exists "ack:$topo:20"]
             $a client unpause
@@ -125,7 +126,7 @@ proc mm_pause_raw_frame {s origin id key value} {
     flush $s
 }
 
-start_server {tags {"repl external:skip"} overrides {save {} appendonly yes appendfsync always active-replica yes multi-master yes}} {
+start_server {tags {"repl external:skip"} overrides {save {} appendonly yes appendfsync always active-replica yes multi-master yes repl-ping-replica-period 1}} {
     test "MM pause: a frame on a replica link waits for the end of CLIENT PAUSE WRITE" {
         set s [attach_to_replication_stream]
         set origin [string repeat a 40]
@@ -135,12 +136,13 @@ start_server {tags {"repl external:skip"} overrides {save {} appendonly yes appe
         } else {
             fail "the frame on the replica link did not apply"
         }
+        set start [clock milliseconds]
         set offset [status r master_repl_offset]
         r client pause 3000 write
         mm_pause_raw_frame $s $origin 2 raw:during 2
         after 500
         assert_equal 0 [r exists raw:during]
-        assert_equal $offset [status r master_repl_offset]
+        mm_assert_offset_only_pings [srv 0 client] $offset $start
         r client unpause
         wait_for_condition 50 100 {
             [r get raw:during] eq {2}
@@ -151,7 +153,7 @@ start_server {tags {"repl external:skip"} overrides {save {} appendonly yes appe
     }
 }
 
-start_server {tags {"repl external:skip"} overrides {save {}}} {
+start_server {tags {"repl external:skip"} overrides {save {} repl-ping-replica-period 1}} {
 start_server {overrides {save {}}} {
 start_server {overrides {save {}}} {
     set a [srv -2 client]
@@ -178,13 +180,14 @@ start_server {overrides {save {}}} {
         }
     }
 
-    test "MM pause: the replication offset of a paused node does not change while its peers write" {
+    test "MM pause: the replication offset of a paused node moves only by the PING of the replication cron while its peers write" {
         $b set cover:probe 1
         wait_for_condition 100 100 {
             [$a get cover:probe] eq {1} && [$c get cover:probe] eq {1}
         } else {
             fail "the mesh did not converge"
         }
+        set start [clock milliseconds]
         $a client pause 5000 write
         set offset [status $a master_repl_offset]
         for {set i 1} {$i <= 30} {incr i} {
@@ -192,7 +195,7 @@ start_server {overrides {save {}}} {
             $c set "cover:c:$i" $i
             after 100
         }
-        assert_equal $offset [status $a master_repl_offset]
+        mm_assert_offset_only_pings $a $offset $start
         assert_equal 0 [$a exists cover:b:30]
         $a client unpause
         wait_for_condition 100 100 {
@@ -259,7 +262,7 @@ start_server {overrides {save {}}} {
 }
 }
 
-start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes hz 100}} {
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes hz 100 repl-ping-replica-period 1}} {
 start_server {overrides {save {}}} {
     set a [srv -1 client]
     set r [srv 0 client]
@@ -275,9 +278,10 @@ start_server {overrides {save {}}} {
         assert_morethan [status $r mm_ops_entries] 0
         $a client pause 5000 write
         $a debug mm-gc-pause 0
+        set start [clock milliseconds]
         set offset [status $a master_repl_offset]
         after 1500
-        assert_equal $offset [status $a master_repl_offset]
+        mm_assert_offset_only_pings $a $offset $start
         assert_equal $entries [status $a mm_ops_entries]
         assert_equal $tombstones [status $a mm_list_tombstones]
         assert_equal $clocks [status $a mvcc_key_clock_entries]

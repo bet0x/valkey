@@ -343,20 +343,25 @@ mm_start_two_clusters 3 1 3 1 {tags {"repl external:skip cluster"}} {
         }
     }
 
+    # The PING of the replication cron moves the offset of the paused node (repl-ping-replica-period 1: a PING in the
+    # window each time), the frames do not.
     test "MM cluster: the frames of the peer cluster wait while a primary is paused (CLIENT PAUSE WRITE)" {
         set tag ""
         for {set t 0} {$t < 1000} {incr t} {
             if {[R 4 CLUSTER KEYSLOT "pz$t"] < 5000} { set tag "pz$t"; break }
         }
+        test_config_set {R 3} repl-ping-replica-period 1
+        set start [clock milliseconds]
         set offset [s -3 master_repl_offset]
         set clocks [s -3 mvcc_key_clock_entries]
         R 3 CLIENT PAUSE 5000 WRITE
+        test_defer {R 3 CLIENT UNPAUSE}
         for {set i 0} {$i < 200} {incr i} {
             R 4 SET "{$tag}:$i" $i
         }
-        after 1000
+        after 2000
         assert_equal 0 [R 3 EXISTS "{$tag}:199"]
-        assert_equal $offset [s -3 master_repl_offset]
+        mm_assert_offset_only_pings [Rn 3] $offset $start
         assert_equal $clocks [s -3 mvcc_key_clock_entries]
         R 3 CLIENT UNPAUSE
         wait_for_condition 100 100 {

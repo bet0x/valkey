@@ -3,6 +3,7 @@
 # - a clock skew shim (LD_PRELOAD) for servers with a wall clock that is ahead or behind
 # - two clusters with multi-master between them (multi-master-peers)
 # - a test peer link (REPLCONF capa rreplay-peer) that sends RREPLAY frames and reads their ACKs
+# - a check that only the PING of the replication cron moved the replication offset of a paused node
 
 # A server socket callback that only closes the link.
 proc mm_net_close_link {chan addr port} {
@@ -625,4 +626,16 @@ proc mm_wait_lost_frames {r host port dropped} {
     if {![string match "*,replay_fullsync_required=1,*" $line] && ![string match "*,repair_pending=1,*" $line]} {
         fail "the link to $host:$port does not wait for a repair: $line"
     }
+}
+
+# Assert that the replication offset of the node of client r grew from offset only by the PING of the replication cron
+# (*1 $4 PING, 14 bytes). As in upstream, this PING also goes out during CLIENT PAUSE WRITE (it waits only in a manual
+# failover): at most one PING for each repl-ping-replica-period in the time since start_ms (clock milliseconds, read
+# before offset), plus one.
+proc mm_assert_offset_only_pings {r offset start_ms} {
+    set grown [expr {[status $r master_repl_offset] - $offset}]
+    set period [lindex [$r config get repl-ping-replica-period] 1]
+    set pings [expr {([clock milliseconds] - $start_ms) / ($period * 1000) + 1}]
+    assert_equal 0 [expr {$grown % 14}] "the offset grew by $grown bytes, not a number of PINGs"
+    assert_range $grown 0 [expr {14 * $pings}] "the offset grew by more than $pings PINGs"
 }
