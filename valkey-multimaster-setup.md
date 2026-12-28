@@ -2672,9 +2672,8 @@ A chain of clusters (section 10.2): cluster B relays between A and C
 | Multi-master between clusters | `cluster-enabled yes`, `active-replica yes`, `multi-master yes`, `multi-master-peers` | Phase 1 (section 10) | Two or more clusters with the same data, for example one for each region |
 | A standalone node and a cluster | The cluster as above. On the standalone node: `active-replica yes`, `multi-master yes`, `multi-master-peers`, `cluster-databases` | Section 10.1 | Migration from a standalone node to a cluster, or a standalone region in a mesh with clusters |
 | Clusters with different layouts | The row above | Supported (rule 2 of section 10) | Clusters with a different number of primaries or slot layout |
-| A standalone multi-master node with a cluster | Not available | Not implemented (T-119) | |
 | A chain of clusters (A with B, B with C, no A with C) | Each cluster lists only its neighbors in `multi-master-peers` | Section 10.2 (the middle cluster relays) | Regions where only neighbors have a network path |
-| Cluster replicas that accept writes | Not available | Not implemented (T-121) | |
+| Cluster replicas that accept writes | The cluster as above, plus `multi-master-cluster-replica-writes yes` on the replica. Clients send `READWRITE`. | Supported (section 10.3) | Local writes on a replica of a shard |
 | `active-replica yes`, `multi-master no` | Older active replica mode | Kept for compatibility, without the multi-master rules | Not for new setups |
 
 Plain Valkey (`multi-master no`, the default) is the same as upstream Valkey on the wire and in the files:
