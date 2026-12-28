@@ -279,6 +279,8 @@ static struct {
     unsigned long long noanykey_breaks;
     unsigned long long cmd_gen;
     unsigned long long lazy_frees;
+    list *lazy_logs;
+    unsigned long long tb_gen;
 } mmo = {.hold_timer = -1, .rewind_direct = 1};
 
 static void mmoMarkRaise(const char *mk, size_t len, uint64_t ts);
@@ -286,6 +288,7 @@ static void mmoMarkRaiseIn(dict **marks, const char *mk, size_t len, uint64_t ts
 static void mmoMergeMarksEnd(uint64_t floor);
 static void mmoMarkGc(long long deadline, int dbid, const unsigned char *slots);
 static void mmoMarkDropVictims(list *victims);
+static void mmoLazyLogsCollect(void);
 
 /* ---------------------------------------------------------------------------------------------------------------- */
 
@@ -317,10 +320,15 @@ static sds mmoTbGet(const char *tb, size_t len) {
     return dictGetKey(de);
 }
 
-static void mmoTbRelease(sds tb) {
-    if (tb == NULL) return;
+/* Release n references to the shared tie-break tb. */
+static void mmoTbReleaseN(sds tb, uint64_t n) {
+    if (tb == NULL || mmo.tbs == NULL) return;
     dictEntry *de = dictFind(mmo.tbs, tb);
-    if (de && dictIncrUnsignedIntegerVal(de, (uint64_t)-1) == 0) dictDelete(mmo.tbs, tb);
+    if (de && dictIncrUnsignedIntegerVal(de, (uint64_t)0 - n) == 0) dictDelete(mmo.tbs, tb);
+}
+
+static void mmoTbRelease(sds tb) {
+    mmoTbReleaseN(tb, 1);
 }
 
 static mmoUndoExt *mmoExt(mmoEntry *en) {
@@ -392,6 +400,7 @@ static void mmoEntryFreeLater(mmoEntry *en) {
 /* Free the entries of mmoEntryFreeLater() for at most one millisecond, newest first. Called before each sleep of the
  * event loop: the free keeps up with the removals and each step is short. */
 void mmOpsLazyFreeStep(void) {
+    mmoLazyLogsCollect();
     if (mmo.free_n == 0) return;
     long long deadline = ustime() + 1000;
     for (size_t i = 1; mmo.free_n; i++) {
@@ -593,7 +602,7 @@ static void mmoKeyMemFree(mmoKey *k) {
     for (int i = 0; i < 6; i++) sdsfree(k->bar_tb[i]);
     sdsfree(k->ttl_undo_tb);
     if (k->elems) hashtableRelease(k->elems);
-    decrRefCount(k->key);
+    if (k->key) decrRefCount(k->key);
     zfree(k);
 }
 
@@ -610,6 +619,131 @@ static dictType mmoKeyMemDictType = {
     .keyCompare = dictSdsKeyCompare,
     .entryDestructor = mmoKeyMemEntryFree,
 };
+
+/* References of entries to a shared tie-break. */
+typedef struct mmoTbRef {
+    sds tb;
+    uint64_t cnt;
+} mmoTbRef;
+
+/* Logs of partial writes that left the node and that the lazy free thread frees (mmoLazyLogsSend()). The table of the
+ * shared tie-breaks is not safe in that thread: the thread counts the references of the entries to each tie-break
+ * (refs) and the main thread releases them when the job is done (mmoLazyLogsDone()). gen: the tie-break table of the
+ * references (mmo.tb_gen); a new table makes the counts void. */
+typedef struct mmoLazyLogs {
+    mmoKey **k;
+    size_t n, cap;
+    mmoTbRef *refs;
+    size_t nrefs, caprefs;
+    unsigned long long gen;
+    _Atomic int done;
+} mmoLazyLogs;
+
+static void mmoLazyLogsCount(mmoLazyLogs *job, sds tb) {
+    if (tb == NULL) return;
+    if (job->nrefs && job->refs[job->nrefs - 1].tb == tb) {
+        job->refs[job->nrefs - 1].cnt++;
+        return;
+    }
+    if (job->nrefs == job->caprefs) {
+        job->caprefs = job->caprefs ? job->caprefs * 2 : 16;
+        job->refs = zrealloc(job->refs, sizeof(mmoTbRef) * job->caprefs);
+    }
+    job->refs[job->nrefs].tb = tb;
+    job->refs[job->nrefs++].cnt = 1;
+}
+
+static int mmoTbRefCmp(const void *a, const void *b) {
+    uintptr_t x = (uintptr_t)((const mmoTbRef *)a)->tb, y = (uintptr_t)((const mmoTbRef *)b)->tb;
+    return x < y ? -1 : x > y;
+}
+
+/* Free the logs of job and count the references of their entries to each tie-break (one count for each tie-break).
+ * Only memory of the job: the lazy free thread can run it. */
+static void mmoLazyLogsFree(void *ptr) {
+    mmoLazyLogs *job = ptr;
+    for (size_t j = 0; j < job->n; j++) {
+        mmoKey *k = job->k[j];
+        for (size_t i = 0; i < k->npend; i++) mmoLazyLogsCount(job, k->pend[i]->tb);
+        for (size_t b = 0; b < k->nb; b++)
+            for (size_t i = 0; i < k->b[b]->n; i++) mmoLazyLogsCount(job, k->b[b]->e[i]->tb);
+        mmoKeyMemFree(k);
+    }
+    zfree(job->k);
+    job->k = NULL;
+    if (job->nrefs > 1) {
+        qsort(job->refs, job->nrefs, sizeof(mmoTbRef), mmoTbRefCmp);
+        size_t n = 1;
+        for (size_t i = 1; i < job->nrefs; i++) {
+            if (job->refs[i].tb == job->refs[n - 1].tb)
+                job->refs[n - 1].cnt += job->refs[i].cnt;
+            else
+                job->refs[n++] = job->refs[i];
+        }
+        job->nrefs = n;
+    }
+    atomic_store_explicit(&job->done, 1, memory_order_release);
+}
+
+/* The effort to free the log k: its entries and pending frames. */
+static size_t mmoKeyEffort(const mmoKey *k) {
+    return 1 + k->n + k->npend;
+}
+
+/* A job of mmoLazyLogsFree() is done: release the tie-break references of its entries, then free the job. */
+static void mmoLazyLogsDone(mmoLazyLogs *job) {
+    if (job->gen == mmo.tb_gen)
+        for (size_t i = 0; i < job->nrefs; i++) mmoTbReleaseN(job->refs[i].tb, job->refs[i].cnt);
+    zfree(job->refs);
+    zfree(job);
+}
+
+/* Take the log k out of the node for the lazy free of job: its pending frames, its entries in the count and its key
+ * name, which other objects of the main thread can share. The caller removed k from mmo.keys. Return the effort of
+ * the free (the count of entries). */
+static size_t mmoLazyLogsAdd(mmoLazyLogs *job, mmoKey *k) {
+    if (k->npend) mmoPendUnlink(k);
+    mmo.entries -= k->n;
+    if (k->key) decrRefCount(k->key);
+    k->key = NULL;
+    if (job->n == job->cap) {
+        job->cap = job->cap ? job->cap * 2 : 16;
+        job->k = zrealloc(job->k, sizeof(mmoKey *) * job->cap);
+    }
+    job->k[job->n++] = k;
+    return mmoKeyEffort(k);
+}
+
+/* Free the logs of job (mmoLazyLogsAdd()) in the lazy free thread if the effort is large, else now. */
+static void mmoLazyLogsSend(mmoLazyLogs *job, size_t effort) {
+    if (job->n == 0) {
+        zfree(job->k);
+        zfree(job);
+        return;
+    }
+    job->gen = mmo.tb_gen;
+    if (freeMemAsync(mmoLazyLogsFree, job, effort)) {
+        mmo.lazy_frees++;
+        if (mmo.lazy_logs == NULL) mmo.lazy_logs = listCreate();
+        listAddNodeTail(mmo.lazy_logs, job);
+    } else {
+        mmoLazyLogsDone(job);
+    }
+}
+
+/* Release the tie-breaks of the jobs of mmoLazyLogsSend() that the lazy free thread finished. */
+static void mmoLazyLogsCollect(void) {
+    if (mmo.lazy_logs == NULL || listLength(mmo.lazy_logs) == 0) return;
+    listIter li;
+    listNode *ln;
+    listRewind(mmo.lazy_logs, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        mmoLazyLogs *job = listNodeValue(ln);
+        if (!atomic_load_explicit(&job->done, memory_order_acquire)) continue;
+        mmoLazyLogsDone(job);
+        listDelNode(mmo.lazy_logs, ln);
+    }
+}
 
 static int mmoClockCmp(uint64_t ats, const char *atb, uint64_t bts, const char *btb) {
     if (ats != bts) return ats < bts ? -1 : 1;
@@ -692,19 +826,54 @@ static mmoKey *mmoKeyGet(int dbid, robj *key, int create) {
     return k;
 }
 
-static void mmoKeyDrop(int dbid, robj *key) {
+/* Remove the log of a key. With lazy (the lazyfree rule of the removal of the key) a large log goes to the lazy free
+ * thread, as a large value of a deleted key. */
+static void mmoKeyDrop(int dbid, robj *key, int lazy) {
     if (mmo.keys == NULL) return;
     sds mk = mmoComposeKeyObj(dbid, key);
     dictEntry *de = dictFind(mmo.keys, mk);
-    if (de && ((mmoKey *)dictGetVal(de))->busy)
-        mmoKeyEmpty(dictGetVal(de), 1);
-    else if (de)
+    mmoKey *k = de ? dictGetVal(de) : NULL;
+    if (k && k->busy) {
+        mmoKeyEmpty(k, 1);
+    } else if (k && lazy && lazyfreeEffortIsLarge(mmoKeyEffort(k))) {
+        de = dictUnlink(mmo.keys, mk);
+        sdsfree(dictGetKey(de));
+        zfree(de);
+        mmoLazyLogs *job = zcalloc(sizeof(*job));
+        size_t effort = mmoLazyLogsAdd(job, k);
+        mmoLazyLogsSend(job, effort);
+    } else if (k) {
         dictDelete(mmo.keys, mk);
+    }
     sdsfree(mk);
 }
 
+/* Remove all entries of the log k and keep its pending frames. With lazy, as mmoKeyDrop(): the entries of a large log
+ * go to the lazy free thread in a log without a key. */
+static void mmoKeyEmptyLazy(mmoKey *k, int lazy) {
+    if (!lazy || !lazyfreeEffortIsLarge(1 + k->n)) {
+        mmoKeyEmpty(k, 1);
+        return;
+    }
+    mmoKey *old = zcalloc(sizeof(*old));
+    old->b = k->b;
+    old->nb = k->nb;
+    old->capb = k->capb;
+    old->start = k->start;
+    old->elems = k->elems;
+    k->b = NULL;
+    k->start = NULL;
+    k->elems = NULL;
+    k->nb = k->capb = 0;
+    mmoKeyEmpty(k, 0);
+    mmoLazyLogs *job = zcalloc(sizeof(*job));
+    size_t effort = mmoLazyLogsAdd(job, old);
+    for (size_t j = 0; j < old->nb; j++) effort += old->b[j]->n;
+    mmoLazyLogsSend(job, effort);
+}
+
 static void mmoKeyDropIfEmpty(mmoKey *k) {
-    if (k->n == 0 && k->npend == 0 && !k->busy) mmoKeyDrop(k->dbid, k->key);
+    if (k->n == 0 && k->npend == 0 && !k->busy) mmoKeyDrop(k->dbid, k->key, 0);
 }
 
 static int mmoIsFullWrite(const mmoEntry *en) {
@@ -5124,8 +5293,8 @@ void mmOpsRestoreNewer(void *saved) {
  * eviction): its log has no use any more. A replayed write that mmOpsSaveNewer() wraps keeps the log of its keys.
  * A new string object with the same content (PFCOUNT keeps its cache in an unshared copy) keeps the log. A key with
  * pending frames (an expire or an eviction between two slices of a batch) keeps them: they apply later on the new value
- * with their clocks, as frames that came after the change. */
-void mmOpsKeyChanged(serverDb *db, robj *key, robj *old, robj *val) {
+ * with their clocks, as frames that came after the change. lazy: the lazyfree rule of the old value (mmoKeyDrop()). */
+void mmOpsKeyChanged(serverDb *db, robj *key, robj *old, robj *val, int lazy) {
     if (mmo.applying || mmo.keys == NULL || dictSize(mmo.keys) == 0) return;
     if (mmo.wrap && (mmo.wrap->all_db || mmoWrapped(db->id, key))) return;
     if (old && val && old->type == OBJ_STRING && val->type == OBJ_STRING && mmoKeyGet(db->id, key, 0) &&
@@ -5133,11 +5302,11 @@ void mmOpsKeyChanged(serverDb *db, robj *key, robj *old, robj *val) {
         return;
     mmoKey *k = server.mm_ops_pending ? mmoKeyGet(db->id, key, 0) : NULL;
     if (k && k->npend) {
-        mmoKeyEmpty(k, 1);
+        mmoKeyEmptyLazy(k, lazy);
         k->pcost = 0;
         return;
     }
-    mmoKeyDrop(db->id, key);
+    mmoKeyDrop(db->id, key, lazy);
 }
 
 static int mmoKeyInSlots(mmoKey *k, const unsigned char *slots) {
@@ -5146,10 +5315,53 @@ static int mmoKeyInSlots(mmoKey *k, const unsigned char *slots) {
     return (slots[slot >> 3] >> (slot & 7)) & 1;
 }
 
-/* A flush of a database (-1: all), or of the keys of slots: the logs of the keys that it removed go. */
-void mmOpsFlushed(int dbid, const unsigned char *slots) {
+/* Remove the logs of the composed keys of victims, and free the list. With lazy (the lazyfree rule of the caller) the
+ * logs go to the lazy free thread when their entries are many (mmoLazyLogsSend()). */
+static void mmoDropLogs(list *victims, int lazy) {
+    mmoLazyLogs *job = lazy ? zcalloc(sizeof(*job)) : NULL;
+    size_t effort = 0;
+    listIter li;
+    listNode *ln;
+    listRewind(victims, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        sds mk = listNodeValue(ln);
+        dictEntry *de = dictUnlink(mmo.keys, mk);
+        sdsfree(mk);
+        if (de == NULL) continue;
+        mmoKey *k = dictGetVal(de);
+        if (job == NULL || k->busy) {
+            dictFreeUnlinkedEntry(mmo.keys, de);
+            continue;
+        }
+        sdsfree(dictGetKey(de));
+        zfree(de);
+        effort += mmoLazyLogsAdd(job, k);
+    }
+    listRelease(victims);
+    if (job) mmoLazyLogsSend(job, effort);
+}
+
+/* Return 1 if no database has keys. */
+static int mmoAllDbsEmpty(void) {
+    for (int j = 0; j < server.dbnum; j++)
+        if (server.db[j] && kvstoreSize(server.db[j]->keys)) return 0;
+    return 1;
+}
+
+/* A flush of a database (-1: all), or of the keys of slots: the logs of the keys that it removed go. lazy: the lazyfree
+ * rule of the flush (FLUSHALL ASYNC, lazyfree-lazy-user-flush, lazyfree-lazy-server-del for the flush of a peer): the
+ * logs go to the lazy free thread as the keys of the flush, and when all keys are gone the GC marks too (a new empty
+ * table takes their place). */
+void mmOpsFlushed(int dbid, const unsigned char *slots, int lazy) {
     if (mmo.wrap && mmo.wrap->all_db) return;
-    mmoMarkGc(0, dbid, slots);
+    if (lazy && dbid == -1 && slots == NULL && mmo.marks && dictSize(mmo.marks) && mmoAllDbsEmpty()) {
+        dict *marks = mmo.marks;
+        mmo.marks = dictCreate(&mmoTbDictType);
+        mmo.marks_cursor = 0;
+        if (freeDictAsync(marks)) mmo.lazy_frees++;
+    } else {
+        mmoMarkGc(0, dbid, slots);
+    }
     if (mmo.keys == NULL || dictSize(mmo.keys) == 0) return;
     list *victims = listCreate();
     dictIterator *di = dictGetIterator(mmo.keys);
@@ -5162,17 +5374,12 @@ void mmOpsFlushed(int dbid, const unsigned char *slots) {
         listAddNodeTail(victims, sdsdup(dictGetKey(de)));
     }
     dictReleaseIterator(di);
-    listIter li;
-    listNode *ln;
-    listRewind(victims, &li);
-    while ((ln = listNext(&li)) != NULL) {
-        dictDelete(mmo.keys, listNodeValue(ln));
-        sdsfree(listNodeValue(ln));
-    }
-    listRelease(victims);
+    mmoDropLogs(victims, lazy);
 }
 
-void mmOpsDropSlots(const unsigned char *slots) {
+/* A node drops the MVCC state of slots that another node owns: the logs of their keys go. lazy: the lazyfree rule of
+ * the removal of the keys of a slot (lazyfree-lazy-server-del, delKeysInSlot()). */
+void mmOpsDropSlots(const unsigned char *slots, int lazy) {
     if (mmo.marks) {
         list *victims = listCreate();
         dictIterator *mi = dictGetIterator(mmo.marks);
@@ -5192,14 +5399,7 @@ void mmOpsDropSlots(const unsigned char *slots) {
     while ((de = dictNext(di)) != NULL)
         if (mmoKeyInSlots(dictGetVal(de), slots)) listAddNodeTail(victims, sdsdup(dictGetKey(de)));
     dictReleaseIterator(di);
-    listIter li;
-    listNode *ln;
-    listRewind(victims, &li);
-    while ((ln = listNext(&li)) != NULL) {
-        dictDelete(mmo.keys, listNodeValue(ln));
-        sdsfree(listNodeValue(ln));
-    }
-    listRelease(victims);
+    mmoDropLogs(victims, lazy);
 }
 
 static void mmoGcResumeFree(void) {
@@ -5256,7 +5456,10 @@ static int mmoClearLazy(void) {
         hashtableSetType(job->keys, &mmoKeyMemDictType);
         mmo.keys = dictCreate(&mmoKeyDictType);
     }
-    if (job->tbs) mmo.tbs = dictCreate(&mmoTbDictType);
+    if (job->tbs) {
+        mmo.tbs = dictCreate(&mmoTbDictType);
+        mmo.tb_gen++;
+    }
     mmo.free_q = NULL;
     mmo.free_n = mmo.free_cap = 0;
     mmo.entries = 0;
@@ -5409,7 +5612,7 @@ int mmOpsPutEntries(const char *mvcc_key, size_t len, const char *buf, size_t bu
     zfree(e);
     if (k == NULL) return C_ERR;
     if (!valid) {
-        mmoKeyDrop(k->dbid, k->key);
+        mmoKeyDrop(k->dbid, k->key, 0);
         return C_ERR;
     }
     mmoKeyDropIfEmpty(k);
@@ -5454,7 +5657,7 @@ int mmOpsRewindReplay(const char *mvcc_key, size_t len, const char *buf, size_t 
     if (e) mmoFreeEntries(e, n);
     mmo.rewind_replay_errors++;
     serverLog(LL_WARNING, "MVCCSTATE OPSREWIND: the log of the key is not the log of the source. The log of the key is dropped.");
-    if (k) mmoKeyDrop(k->dbid, k->key);
+    if (k) mmoKeyDrop(k->dbid, k->key, 0);
     return C_OK;
 }
 
@@ -6635,14 +6838,65 @@ static int mmoCheckKey(mmoKey *k, char **err) {
     return *err == NULL;
 }
 
-/* DEBUG MM-OPS-CHECK: check the element lists of all logs (mmoCheckKey()). */
+static void mmoCheckTbAdd(dict *refs, sds tb) {
+    if (tb == NULL) return;
+    dictEntry *de = dictFind(refs, tb);
+    if (de == NULL) {
+        dictAdd(refs, sdsdup(tb), NULL);
+        de = dictFind(refs, tb);
+    }
+    dictIncrUnsignedIntegerVal(de, 1);
+}
+
+/* Check that the count of each shared tie-break is the count of the entries that use it, in the logs and in the
+ * entries that wait for a later free. Only without a merge and outside a run of the logs (other entries are then not in
+ * other tables). The logs that the lazy free thread frees must be done (mmoLazyLogsCollect()). */
+static void mmoCheckTbs(char **err) {
+    mmoLazyLogsCollect();
+    if (mmo.lazy_logs && listLength(mmo.lazy_logs)) {
+        *err = zstrdup("the lazy free thread frees logs: their tie-breaks are not released yet");
+        return;
+    }
+    if (mmo.merge || mmo.merge_marks || mmo.wrap || mmo.undo_held || mmo.applying) return;
+    dict *refs = dictCreate(&mmoTbDictType);
+    if (mmo.keys) {
+        dictIterator *di = dictGetIterator(mmo.keys);
+        dictEntry *de;
+        while ((de = dictNext(di)) != NULL) {
+            mmoKey *k = dictGetVal(de);
+            for (size_t i = 0; i < k->npend; i++) mmoCheckTbAdd(refs, k->pend[i]->tb);
+            for (size_t i = 0; i < k->n; i++) mmoCheckTbAdd(refs, mmoAt(k, i)->tb);
+        }
+        dictReleaseIterator(di);
+    }
+    for (size_t i = 0; i < mmo.free_n; i++) mmoCheckTbAdd(refs, mmo.free_q[i]->tb);
+    unsigned long have = mmo.tbs ? dictSize(mmo.tbs) : 0;
+    if (have != dictSize(refs)) {
+        *err = zstrdup("the table of the tie-breaks does not have the tie-breaks of the entries");
+    } else if (have) {
+        dictIterator *di = dictGetIterator(mmo.tbs);
+        dictEntry *de;
+        while (*err == NULL && (de = dictNext(di)) != NULL) {
+            dictEntry *r = dictFind(refs, dictGetKey(de));
+            if (r == NULL || dictGetUnsignedIntegerVal(r) != dictGetUnsignedIntegerVal(de))
+                *err = zstrdup("the count of a tie-break is not the count of the entries that use it");
+        }
+        dictReleaseIterator(di);
+    }
+    dictRelease(refs);
+}
+
+/* DEBUG MM-OPS-CHECK: check the element lists of all logs (mmoCheckKey()) and the counts of the shared tie-breaks
+ * (mmoCheckTbs()). */
 int mmOpsCheck(char **err) {
     *err = NULL;
-    if (mmo.keys == NULL) return 1;
-    dictIterator *di = dictGetIterator(mmo.keys);
-    dictEntry *de;
-    while (*err == NULL && (de = dictNext(di)) != NULL) mmoCheckKey(dictGetVal(de), err);
-    dictReleaseIterator(di);
+    if (mmo.keys) {
+        dictIterator *di = dictGetIterator(mmo.keys);
+        dictEntry *de;
+        while (*err == NULL && (de = dictNext(di)) != NULL) mmoCheckKey(dictGetVal(de), err);
+        dictReleaseIterator(di);
+    }
+    if (*err == NULL) mmoCheckTbs(err);
     return *err == NULL;
 }
 
@@ -6674,6 +6928,7 @@ char *mmOpsInfo(char *info) {
                         "mm_ops_emits_skipped:%llu\r\n"
                         "mm_ops_lazy_free_entries:%llu\r\n"
                         "mm_ops_lazy_frees:%llu\r\n"
+                        "mm_ops_tie_breaks:%lu\r\n"
                         "mm_ops_rewinds_direct:%llu\r\n"
                         "mm_ops_rewind_records:%llu\r\n"
                         "mm_ops_rewind_replays:%llu\r\n"
@@ -6688,7 +6943,7 @@ char *mmOpsInfo(char *info) {
                         mmo.folded, (unsigned long long)mmo.gc_floor, mmo.summed, mmo.batches, mmo.batched, mmo.key_folds,
                         mmo.folds_below_floor, mmOpsGcMarkCount(), mmo.pending ? listLength(mmo.pending) : 0UL, mmo.held_keys,
                         mmo.holds, mmo.key_folds_direct, mmo.peer_folds_direct, mmo.emits_skipped,
-                        (unsigned long long)mmo.free_n, mmo.lazy_frees, mmo.rewinds_direct, mmo.rewind_records, mmo.rewind_replays,
+                        (unsigned long long)mmo.free_n, mmo.lazy_frees, mmo.tbs ? dictSize(mmo.tbs) : 0UL, mmo.rewinds_direct, mmo.rewind_records, mmo.rewind_replays,
                         mmo.rewind_replay_errors, mmo.batch_rewinds_direct, mmo.drain_waits, mmo.module_waits,
                         mmo.keyspace_modules, mmo.module_reads, mmo.noanykey_breaks);
 }

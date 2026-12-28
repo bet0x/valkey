@@ -5116,6 +5116,7 @@ void freeReplicationBacklogRefMemAsync(list *blocks, rax *index);
 void freePendingReplDataBufAsync(list *pending_repl_data_blocks);
 int freeDictAsync(dict *d);
 int freeMemAsync(void (*free_fn)(void *), void *ptr, size_t effort);
+int lazyfreeEffortIsLarge(size_t effort);
 void dbUntrackKeyWithVolatileItems(serverDb *db, robj *o);
 void dbTrackKeyWithVolatileItems(serverDb *db, robj *o);
 void dbUpdateObjectWithVolatileItemsTracking(serverDb *db, robj *o);

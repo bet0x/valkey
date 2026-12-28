@@ -6174,3 +6174,113 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         assert_equal OK [$M debug mm-ops-rewind-direct 1]
     }
 }
+
+# A flush frees the logs of partial writes of the keys that it removes with the lazyfree rule of the flush (ASYNC, SYNC,
+# lazyfree-lazy-user-flush), as the keys: the logs go to the lazy free thread when large, and after a flush of all keys
+# also the GC marks. A delete of a key with a large log (UNLINK, DEL) follows the rule of the delete.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes repl-diskless-sync-delay 0}} {
+start_server {overrides {save {}}} {
+    set P [srv -1 client]
+    set R [srv 0 client]
+    $P select 9
+    $R select 9
+    $R replicaof [srv -1 host] [srv -1 port]
+    wait_for_condition 100 100 {
+        [status $R master_link_status] eq {up}
+    } else {
+        fail "the replica did not connect"
+    }
+    $P debug mm-gc-pause 1
+
+    proc mmo_lazy_settled {r} {
+        return [expr {[status $r mm_ops_tie_breaks] == 0 && [$r debug mm-ops-check] eq {OK}}]
+    }
+
+    test {MM ops: a flush frees the logs of partial writes and the GC marks with the lazyfree rule of the flush} {
+        set user_flush [lindex [$P config get lazyfree-lazy-user-flush] 1]
+        foreach {cmd flag lazy marks_lazy} {{flushall async} no 1 1 {flushall sync} yes 0 0 {flushall} yes 1 1 {flushall} no 0 0 {flushdb async} no 1 0} {
+            for {set i 0} {$i < 1000} {incr i} {
+                $P incr mmf:m$i
+            }
+            assert_equal OK [$P debug mm-ops-gc [expr {[clock microseconds] + 1000000}]]
+            for {set i 0} {$i < 2000} {incr i} {
+                $P incr mmf:c$i
+                $P append mmf:a$i x
+                if {$i < 500} {$P hincrby mmf:h$i f 1}
+            }
+            wait_for_ofs_sync $P $R
+            assert_morethan_equal [status $P mm_ops_keys] 4500
+            assert_morethan_equal [status $P mm_ops_gc_marks] 1000
+            assert_equal OK [$P debug mm-ops-check]
+            assert_equal OK [$P debug mm-digest-check]
+            $P config set lazyfree-lazy-user-flush $flag
+            set of [status $P mm_ops_lazy_frees]
+            set lf [status $P lazyfreed_objects]
+            $P {*}$cmd
+            assert_equal [expr {$of + $lazy + $marks_lazy}] [status $P mm_ops_lazy_frees] "lazy frees of $cmd with $flag"
+            assert_equal 0 [status $P mm_ops_keys]
+            assert_equal 0 [status $P mm_ops_entries]
+            assert_equal 0 [status $P mm_ops_gc_marks]
+            if {$lazy} {
+                wait_for_condition 100 50 {
+                    [status $P lazyfreed_objects] >= $lf + 4500
+                } else {
+                    fail "the lazy free thread did not free the logs: [status $P lazyfreed_objects] $lf"
+                }
+            }
+            wait_for_condition 100 50 {
+                [mmo_lazy_settled $P]
+            } else {
+                fail "the tie-breaks of the logs are not released: [status $P mm_ops_tie_breaks] [$P debug mm-ops-check]"
+            }
+            assert_equal OK [$P debug mm-digest-check]
+            $P incr mmf:c1
+            $P append mmf:a1 y
+            $P hincrby mmf:h1 f 2
+            assert_equal 3 [status $P mm_ops_keys]
+            assert_equal 1 [status $P mm_ops_tie_breaks]
+            assert_equal OK [$P debug mm-ops-check]
+            assert_equal OK [$P debug mm-digest-check]
+            wait_for_ofs_sync $P $R
+            assert_equal [$P debug digest] [$R debug digest]
+            assert_equal {1 y 2} [list [$R get mmf:c1] [$R get mmf:a1] [$R hget mmf:h1 f]]
+            $P flushall sync
+            wait_for_condition 100 50 {
+                [mmo_lazy_settled $P]
+            } else {
+                fail "the logs of the last step stay: [status $P mm_ops_tie_breaks] [$P debug mm-ops-check]"
+            }
+        }
+        $P config set lazyfree-lazy-user-flush $user_flush
+    }
+
+    test {MM ops: a delete of a key with a large log frees the log with the lazyfree rule of the delete} {
+        set user_del [lindex [$P config get lazyfree-lazy-user-del] 1]
+        foreach {how flag lazy} {unlink no 1 del no 0 del yes 1} {
+            for {set i 0} {$i < 200} {incr i} {
+                $P incr mmf:big
+                $P hincrby mmf:bigh f$i 1
+            }
+            $P incr mmf:small
+            assert_equal 401 [status $P mm_ops_entries]
+            assert_equal OK [$P debug mm-ops-check]
+            $P config set lazyfree-lazy-user-del $flag
+            set of [status $P mm_ops_lazy_frees]
+            $P $how mmf:big mmf:bigh mmf:small
+            assert_equal 0 [$P exists mmf:big mmf:bigh mmf:small]
+            assert_equal [expr {$of + 2 * $lazy}] [status $P mm_ops_lazy_frees] "lazy frees of $how with $flag"
+            assert_equal 0 [status $P mm_ops_keys]
+            assert_equal 0 [status $P mm_ops_entries]
+            wait_for_condition 100 50 {
+                [mmo_lazy_settled $P]
+            } else {
+                fail "the tie-breaks of the logs are not released: [status $P mm_ops_tie_breaks] [$P debug mm-ops-check]"
+            }
+            assert_equal OK [$P debug mm-digest-check]
+            wait_for_ofs_sync $P $R
+            assert_equal [$P debug digest] [$R debug digest]
+        }
+        $P config set lazyfree-lazy-user-del $user_del
+    }
+}
+}

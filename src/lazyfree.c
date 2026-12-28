@@ -337,11 +337,16 @@ void lazyFreeMem(void *args[]) {
     atomic_fetch_add_explicit(&lazyfreed_objects, len, memory_order_relaxed);
 }
 
+/* Return 1 if a free of this effort (the count of its allocations) goes to the lazy free thread (freeMemAsync()). */
+int lazyfreeEffortIsLarge(size_t effort) {
+    return effort > LAZYFREE_THRESHOLD;
+}
+
 /* Free ptr with free_fn in the lazy free thread if its effort (the count of its allocations) is more than
  * LAZYFREE_THRESHOLD, else now. free_fn must free only memory that no other thread uses.
  * Return 1 if the lazy free thread frees it, 0 if it was freed now. */
 int freeMemAsync(void (*free_fn)(void *), void *ptr, size_t effort) {
-    if (effort > LAZYFREE_THRESHOLD) {
+    if (lazyfreeEffortIsLarge(effort)) {
         lazyfreeMemJob *job = zmalloc(sizeof(*job));
         job->free_fn = free_fn;
         job->ptr = ptr;

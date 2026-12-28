@@ -765,7 +765,14 @@ Other fields (among others):
 - `mm_ops_lazy_frees`: tables of logs of partial writes and of GC marks (more than 64 entries) that went to the lazy
   free thread: a full sync of a plain replica frees its old logs and GC marks as a whole with the rule of its old data
   (`replica-lazy-flush`, always with `repl-diskless-load swapdb`), and a primary that turns multi-master off frees them
-  with `lazyfree-lazy-server-del`
+  with `lazyfree-lazy-server-del`. The logs of the keys that a flush removes follow the rule of the flush (`ASYNC`,
+  `SYNC`, else `lazyfree-lazy-user-flush`; `lazyfree-lazy-server-del` for an `MVCCSTATE FLUSH` and a slot drop), and
+  a flush of all databases also frees the GC marks as a whole. A large log (more than 64 entries) of a deleted or
+  overwritten key follows the rule of the delete, as the value (`UNLINK`, `lazyfree-lazy-user-del`,
+  `lazyfree-lazy-server-del`). The logs of the keys that the flush of a peer removes go to `mm_ops_lazy_free_entries`
+- `mm_ops_tie_breaks`: the shared tie-breaks of the entries of the logs (one for each origin, and one for each
+  pending full write). The logs that the lazy free thread frees keep their tie-breaks until the thread is done.
+  `DEBUG MM-OPS-CHECK` checks the count of each against the entries
 
 With `latency-monitor-threshold` above 0, a multi-master node also records the time of its own steps in
 `LATENCY LATEST` and `LATENCY HISTORY`, so a slow client reply shows the step that stopped the event loop:

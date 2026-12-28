@@ -91,9 +91,9 @@ void *mmOpsSaveNewerDb(int dbid, uint64_t ts, const char *tie_break);
 void mmOpsRestoreNewer(void *saved);
 void mmOpsTypeReplaced(int dbid, struct serverObject *key);
 
-void mmOpsKeyChanged(struct serverDb *db, struct serverObject *key, struct serverObject *old, struct serverObject *val);
-void mmOpsFlushed(int dbid, const unsigned char *slots);
-void mmOpsDropSlots(const unsigned char *slots);
+void mmOpsKeyChanged(struct serverDb *db, struct serverObject *key, struct serverObject *old, struct serverObject *val, int lazy);
+void mmOpsFlushed(int dbid, const unsigned char *slots, int lazy);
+void mmOpsDropSlots(const unsigned char *slots, int lazy);
 void mmOpsClear(int lazy);
 
 int mmOpsHasState(const char *mvcc_key, size_t len);

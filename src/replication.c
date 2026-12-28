@@ -11309,7 +11309,7 @@ static void mvccApplyFlush(int dbid, uint64_t ts, int delete_keys, const unsigne
         dictReleaseIterator(di);
     }
     mmListFlushed(dbid, slots, ts);
-    mmOpsFlushed(dbid, slots);
+    mmOpsFlushed(dbid, slots, lazy);
     mmEpochFlushEnd();
     mvccClockRaise(ts);
     if (notify) mvccFireMultiMasterFlushEvent(VALKEYMODULE_SUBEVENT_MULTIMASTER_FLUSH_END, &mfi);
@@ -16056,7 +16056,7 @@ static void mvccDropSlots(const unsigned char *slots) {
             if (server.mvcc_slot_flush_clock[d]) server.mvcc_slot_flush_clock[d][slot] = 0;
     }
     mmListDropSlots(slots);
-    mmOpsDropSlots(slots);
+    mmOpsDropSlots(slots, server.lazyfree_lazy_server_del);
 }
 
 /* A DROP changes the MVCC state of many keys: write the marked keys and then the DROP to the AOF. queued: as for
