@@ -52,7 +52,7 @@ void mmListResolveKey(const char *mvcc_key, size_t len);
 void mmListLoadDone(void);
 void mmListFlushed(int dbid, const unsigned char *slots, uint64_t ts);
 void mmListDropSlots(const unsigned char *slots);
-void mmListClear(void);
+void mmListClear(int lazy);
 void mmListNativeWrite(int dbid, struct serverObject *key, int native);
 int mmListIsNative(int dbid, struct serverObject *key);
 int mmListNativePropagate(int dbid, struct serverObject **argv, int argc, int target, int slot);

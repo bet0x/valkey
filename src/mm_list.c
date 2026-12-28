@@ -1026,16 +1026,21 @@ typedef struct mmlChunkArray {
     size_t nchunks;
 } mmlChunkArray;
 
-/* Free the IDs of a chunk array that a list state left (mmlStateClear()), in the lazy free thread. */
-static void mmlChunkArrayFree(void *ptr) {
-    mmlChunkArray *a = ptr;
-    for (size_t k = 0; k < a->nchunks; k++) {
-        mmlChunk *ch = &a->chunks[k];
+/* Free the IDs and the array of n chunks without a change of the counters: only memory. */
+static void mmlChunksRelease(mmlChunk *chunks, size_t n) {
+    for (size_t k = 0; k < n; k++) {
+        mmlChunk *ch = &chunks[k];
         if (ch->base) continue;
         for (uint32_t i = 0; i < ch->count; i++) mmlIdFree(&ch->ids[i]);
         zfree(ch->ids);
     }
-    zfree(a->chunks);
+    zfree(chunks);
+}
+
+/* Free the IDs of a chunk array that a list state left (mmlStateClear()), in the lazy free thread. */
+static void mmlChunkArrayFree(void *ptr) {
+    mmlChunkArray *a = ptr;
+    mmlChunksRelease(a->chunks, a->nchunks);
     zfree(a);
 }
 
@@ -1118,6 +1123,37 @@ static void mmlStateFree(mmListState *st) {
     zfree(st->fen);
     zfree(st);
 }
+
+/* Free st and its tables without a change of the counters and the digests of the node: only memory, so the lazy free
+ * thread can run it (mmListClear()). The scan in steps of st is gone before (mmlGcBigClear()). */
+static void mmlStateMemFree(mmListState *st) {
+    mmlChunksRelease(st->chunks, st->nchunks);
+    if (st->bvals) dictRelease(st->bvals);
+    if (st->tombs) dictRelease(st->tombs);
+    if (st->sets) dictRelease(st->sets);
+    if (st->psets) dictRelease(st->psets);
+    if (st->has_bounds) {
+        mmlIdFree(&st->lo);
+        mmlIdFree(&st->hi);
+    }
+    sdsfree(st->mk);
+    zfree(st->fen);
+    zfree(st);
+}
+
+static void mmlStateMemEntryFree(void *entry) {
+    dictEntry *de = entry;
+    sdsfree(dictGetKey(de));
+    mmlStateMemFree(dictGetVal(de));
+    zfree(de);
+}
+
+static dictType mmlStateMemDictType = {
+    .entryGetKey = dictEntryGetKey,
+    .hashFunction = dictSdsHash,
+    .keyCompare = dictSdsKeyCompare,
+    .entryDestructor = mmlStateMemEntryFree,
+};
 
 /* Make the sequence of a list of len elements with base IDs. lazy: as mmlStateClear(). */
 static void mmlStateSetBase(mmListState *st, size_t len, int lazy) {
@@ -1389,10 +1425,29 @@ void mmListDropSlots(const unsigned char *slots) {
     dictReleaseIterator(di);
 }
 
-void mmListClear(void) {
+/* Hand the table *d to the lazy free thread when large (freeDictAsync()) and put a new empty table of type in its place. */
+static void mmlTableFreeAsync(dict **d, dictType *type) {
+    if (*d == NULL) return;
+    dict *old = *d;
+    *d = dictCreate(type);
+    if (freeDictAsync(old)) mml.gc_lazy_frees++;
+}
+
+/* Remove all list states. With lazy (a full sync of a plain replica, with the rule of the free of its old data) new
+ * empty tables take the place of the tables of the states and of the pending keys, and the old tables go to the lazy
+ * free thread when large: the old states get a table type that frees only memory, and the counters of their IDs and
+ * tombstones go to 0 now. The caller computes the digest of the node again (mvccDigestRecompute()). */
+void mmListClear(int lazy) {
+    mmlGcBigClear();
+    if (lazy) {
+        if (mml.states) hashtableSetType(mml.states, &mmlStateMemDictType);
+        mmlTableFreeAsync(&mml.states, &mmlStateDictType);
+        mmlTableFreeAsync(&mml.pending, &mmlSdsSetType);
+        mml.explicit_ids = 0;
+        mml.tombstones = 0;
+    }
     if (mml.pending) dictEmpty(mml.pending, NULL);
     if (mml.states) dictEmpty(mml.states, NULL);
-    mmlGcBigClear();
     mml.gc_cursor = 0;
     mml.gc_cycle_removed = 0;
     mml.gc_wait_end = 0;

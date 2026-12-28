@@ -602,7 +602,9 @@ Other fields (among others):
   entries that one step visited, the steps that continued the scan of such a list, the lists that wait for such a scan
   now, and the ID chunks and tables (more than 64 entries) of a removed or reset list state that went to the lazy free
   thread (a delete or a write of the full list follows the `lazyfree-lazy-*` rule of the free of its value). A plain replica
-  removes the list state of a `MVCCSTATE LISTGC` of its primary in the same steps
+  removes the list state of a `MVCCSTATE LISTGC` of its primary in the same steps. A full sync of a plain replica frees
+  its old table of list states as a whole with the rule of its old data (`replica-lazy-flush`, always with
+  `repl-diskless-load swapdb`); this counts one
 - `mvcc_gc_fed_keys`, `mvcc_gc_psync_refused`: the `MVCCSTATE KEY` items that the GC sent to the replication stream
   for plain replicas, and the partial syncs of plain replicas that the node refused because the stream does not have
   a GC change (a full sync then). The GC items go to the stream only when a plain replica is attached or can still
@@ -756,6 +758,9 @@ Other fields (among others):
   this record
 - `mm_ops_lazy_free_entries`: entries that the GC or a fold removed from the logs and that wait to be freed; the node
   frees them before each sleep of the event loop, at most 1 ms in each turn
+- `mm_ops_lazy_frees`: tables of logs of partial writes and of GC marks (more than 64 entries) that went to the lazy
+  free thread: a full sync of a plain replica frees its old logs and GC marks as a whole with the rule of its old data
+  (`replica-lazy-flush`, always with `repl-diskless-load swapdb`)
 
 With `latency-monitor-threshold` above 0, a multi-master node also records the time of its own steps in
 `LATENCY LATEST` and `LATENCY HISTORY`, so a slow client reply shows the step that stopped the event loop:

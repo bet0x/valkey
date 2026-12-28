@@ -1718,3 +1718,77 @@ start_server {tags {"repl external:skip"} overrides {save {} appendonly yes appe
         assert_equal 0 [status $A mm_list_resyncs]
     }
 }
+
+# A plain replica of a multi-master node has the list states and the logs of partial writes of its primary. A full sync
+# replaces them: with replica-lazy-flush the old tables go to the lazy free thread, without it they are freed at once.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes repl-diskless-sync-delay 0}} {
+start_server {overrides {save {}}} {
+    set P [srv -1 client]
+    set R [srv 0 client]
+    $R replicaof [srv -1 host] [srv -1 port]
+    wait_for_condition 100 100 {
+        [status $R master_link_status] eq {up}
+    } else {
+        fail "the replica did not connect"
+    }
+
+    proc mml_replica_full_sync {P R} {
+        set full [status $P sync_full]
+        $P debug change-repl-id
+        $P client kill type replica
+        wait_for_condition 100 100 {
+            [status $P sync_full] > $full && [status $R master_link_status] eq {up}
+        } else {
+            fail "no full sync of the replica"
+        }
+        wait_for_ofs_sync $P $R
+    }
+
+    proc mml_replica_same {P R} {
+        assert_equal [$P debug digest] [$R debug digest]
+        assert_equal [status $P mm_digest] [status $R mm_digest]
+        assert_equal OK [$R debug mm-digest-check]
+        foreach f {mm_list_keys mm_list_ids mm_list_tombstones mm_ops_keys mm_ops_entries mm_ops_gc_marks} {
+            assert_equal [status $P $f] [status $R $f] $f
+        }
+    }
+
+    test {MM lists: a full sync of a plain replica frees its old list states and logs of partial writes in the lazy free thread} {
+        for {set i 0} {$i < 2000} {incr i} {
+            $P rpush mml:rs$i a b c d
+            $P lpop mml:rs$i
+            $P incr mml:rc$i
+            $P append mml:ra$i x
+        }
+        wait_for_ofs_sync $P $R
+        assert_morethan_equal [status $R mm_list_keys] 2000
+        assert_morethan_equal [status $R mm_list_tombstones] 2000
+        assert_morethan_equal [status $R mm_ops_keys] 4000
+        mml_replica_same $P $R
+        foreach {flush lazy} {yes 1 no 0} {
+            $R config set replica-lazy-flush $flush
+            set lf [status $R mm_list_gc_lazy_frees]
+            set of [status $R mm_ops_lazy_frees]
+            set l [status $R lazyfreed_objects]
+            mml_replica_full_sync $P $R
+            assert_equal [expr {$lf + $lazy}] [status $R mm_list_gc_lazy_frees] "list lazy frees with replica-lazy-flush $flush"
+            assert_equal [expr {$of + $lazy}] [status $R mm_ops_lazy_frees] "ops lazy frees with replica-lazy-flush $flush"
+            if {$lazy} {
+                wait_for_condition 100 50 {
+                    [status $R lazyfreed_objects] >= $l + 10000
+                } else {
+                    fail "the lazy free thread did not free the old tables: [status $R lazyfreed_objects] $l"
+                }
+            }
+            mml_replica_same $P $R
+            $P lpush mml:rs1 e
+            $P rpop mml:rs2
+            $P incr mml:rc1
+            $P append mml:ra1 y
+            wait_for_ofs_sync $P $R
+            mml_replica_same $P $R
+        }
+        $R config set replica-lazy-flush yes
+    }
+}
+}

@@ -3826,8 +3826,8 @@ static void mvccApplyRdbState(const rdbSaveInfo *rsi, int lazy) {
 void replicationApplyRdbMVCCState(const rdbSaveInfo *rsi, int lazy) {
     server.mm_primary_rules = rsi ? rsi->mm_rules : 0;
     replicationMMUpdateContentTracking();
-    mmListClear();
-    mmOpsClear();
+    mmListClear(lazy);
+    mmOpsClear(lazy);
     mvccApplyRdbState(rsi, lazy);
     mvccLoadRdbListStates(rsi);
     mvccLoadRdbOpsStates(rsi);
@@ -15700,7 +15700,7 @@ static void mvccGcFeedReplicas(void) {
  * states too (MVCCSTATE LISTCLEAR ALL): the list IDs of this node are gone, so if multi-master is on again, this node gives
  * its lists new base IDs, and the IDs of the replicas must not stay. */
 static void mmListClearAndFeedReplicas(void) {
-    mmListClear();
+    mmListClear(0);
     if (server.repl_backlog == NULL && listLength(server.replicas) == 0) return;
     robj *argv[3] = {createStringObject("MVCCSTATE", 9), createStringObject("LISTCLEAR", 9), createStringObject("ALL", 3)};
     if (server.execution_nesting > 0) {
@@ -16178,7 +16178,7 @@ void mvccstateCommand(client *c) {
             if (c->id != CLIENT_ID_AOF) mvccMarkComposed(mk);
             j += 4;
         } else if (!strcasecmp(item, "LISTCLEAR") && j + 1 < c->argc && !strcasecmp(objectGetVal(c->argv[j + 1]), "ALL")) {
-            if (!(server.active_replica && server.multi_master)) mmListClear();
+            if (!(server.active_replica && server.multi_master)) mmListClear(0);
             j += 2;
         } else if (!strcasecmp(item, "RULES") && j + 1 < c->argc && getLongLongFromObject(c->argv[j + 1], &ts) == C_OK && (ts == 0 || ts == 1)) {
             server.mm_primary_rules = (int)ts;
@@ -36927,7 +36927,7 @@ void replicationMMUpdateActive(void) {
         server.mm_list_tracking = 1;
     else if (server.mm_list_tracking && server.primary_host == NULL)
         mmListClearAndFeedReplicas();
-    if (!server.multi_master_config && server.primary_host == NULL) mmOpsClear();
+    if (!server.multi_master_config && server.primary_host == NULL) mmOpsClear(0);
     clusterNode *me = server.cluster_enabled && server.cluster ? getMyClusterNode() : NULL;
     int active = server.multi_master_config;
     if (server.cluster_enabled)

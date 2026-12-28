@@ -278,6 +278,7 @@ static struct {
     unsigned long long module_reads;
     unsigned long long noanykey_breaks;
     unsigned long long cmd_gen;
+    unsigned long long lazy_frees;
 } mmo = {.hold_timer = -1, .rewind_direct = 1};
 
 static void mmoMarkRaise(const char *mk, size_t len, uint64_t ts);
@@ -568,6 +569,46 @@ static dictType mmoKeyDictType = {
     .hashFunction = dictSdsHash,
     .keyCompare = dictSdsKeyCompare,
     .entryDestructor = mmoKeyEntryFree,
+};
+
+/* Free an entry without a release of its shared tie-break (the table of the tie-breaks goes with it): only memory. */
+static void mmoEntryMemFree(mmoEntry *en) {
+    mmoEntryClearUndo(en);
+    sdsfree(en->elem);
+    sdsfree(en->args);
+    zfree(en);
+}
+
+/* Free the log k and its entries without a change of the counters and the pending keys of the node: only memory, so
+ * the lazy free thread can run it (mmOpsClear()). */
+static void mmoKeyMemFree(mmoKey *k) {
+    for (size_t i = 0; i < k->npend; i++) mmoEntryMemFree(k->pend[i]);
+    zfree(k->pend);
+    for (size_t j = 0; j < k->nb; j++) {
+        for (size_t i = 0; i < k->b[j]->n; i++) mmoEntryMemFree(k->b[j]->e[i]);
+        zfree(k->b[j]);
+    }
+    zfree(k->b);
+    zfree(k->start);
+    for (int i = 0; i < 6; i++) sdsfree(k->bar_tb[i]);
+    sdsfree(k->ttl_undo_tb);
+    if (k->elems) hashtableRelease(k->elems);
+    decrRefCount(k->key);
+    zfree(k);
+}
+
+static void mmoKeyMemEntryFree(void *entry) {
+    dictEntry *de = entry;
+    sdsfree(dictGetKey(de));
+    mmoKeyMemFree(dictGetVal(de));
+    zfree(de);
+}
+
+static dictType mmoKeyMemDictType = {
+    .entryGetKey = dictEntryGetKey,
+    .hashFunction = dictSdsHash,
+    .keyCompare = dictSdsKeyCompare,
+    .entryDestructor = mmoKeyMemEntryFree,
 };
 
 static int mmoClockCmp(uint64_t ats, const char *atb, uint64_t bts, const char *btb) {
@@ -5177,9 +5218,70 @@ static void mmoClearLogs(void) {
     mmoGcResumeFree();
 }
 
-void mmOpsClear(void) {
+/* The old logs, tie-breaks and entries to free of mmoClearLazy(). */
+typedef struct mmoClearJob {
+    dict *keys;
+    dict *tbs;
+    mmoEntry **q;
+    size_t nq;
+} mmoClearJob;
+
+static void mmoClearJobFree(void *ptr) {
+    mmoClearJob *job = ptr;
+    if (job->keys) dictRelease(job->keys);
+    for (size_t i = 0; i < job->nq; i++) mmoEntryMemFree(job->q[i]);
+    zfree(job->q);
+    if (job->tbs) dictRelease(job->tbs);
+    zfree(job);
+}
+
+/* Remove all logs, their GC state and the GC marks as mmOpsClear() does, but put new empty tables in place of the logs,
+ * the shared tie-breaks and the GC marks, and free the old tables and the entries that wait for a later free
+ * (mmoEntryFreeLater()) in the lazy free thread when large: a full sync of a plain replica freed all logs of its old data
+ * in the event loop. The old logs get a table type that frees only memory, as the table of the tie-breaks goes with them;
+ * the count of entries and the pending keys go to 0 now. Only without a merge and outside a run of the logs (all entries
+ * of the node are then in these tables). Return 0 if the tables stay. */
+static int mmoClearLazy(void) {
+    if (mmo.merge || mmo.merge_marks || mmo.wrap || mmo.undo_held || mmo.applying) return 0;
+    mmoClearJob *job = zmalloc(sizeof(*job));
+    job->keys = mmo.keys;
+    job->tbs = mmo.tbs;
+    job->q = mmo.free_q;
+    job->nq = mmo.free_n;
+    size_t effort = (mmo.keys ? dictSize(mmo.keys) : 0) + mmo.entries + mmo.free_n;
+    if (job->keys) {
+        hashtableSetType(job->keys, &mmoKeyMemDictType);
+        mmo.keys = dictCreate(&mmoKeyDictType);
+    }
+    if (job->tbs) mmo.tbs = dictCreate(&mmoTbDictType);
+    mmo.free_q = NULL;
+    mmo.free_n = mmo.free_cap = 0;
+    mmo.entries = 0;
+    if (mmo.pending && listLength(mmo.pending)) {
+        listEmpty(mmo.pending);
+        mmo.held_keys = 0;
+        mmo.hold_seen = 0;
+        mmo.hold_release = 0;
+        server.mm_ops_pending = 0;
+        mmo.batch_cost = mmo.batch_frames = 0;
+    }
+    if (freeMemAsync(mmoClearJobFree, job, effort)) mmo.lazy_frees++;
+    if (mmo.marks) {
+        dict *marks = mmo.marks;
+        mmo.marks = dictCreate(&mmoTbDictType);
+        if (freeDictAsync(marks)) mmo.lazy_frees++;
+    }
     mmoClearLogs();
-    if (mmo.marks) dictEmpty(mmo.marks, NULL);
+    return 1;
+}
+
+/* Remove all logs of partial writes, their GC state and the GC marks. With lazy (a full sync of a plain replica, with
+ * the rule of the free of its old data) the large tables go to the lazy free thread (mmoClearLazy()). */
+void mmOpsClear(int lazy) {
+    if (!lazy || !mmoClearLazy()) {
+        mmoClearLogs();
+        if (mmo.marks) dictEmpty(mmo.marks, NULL);
+    }
     mmo.marks_cursor = 0;
 }
 
@@ -6567,6 +6669,7 @@ char *mmOpsInfo(char *info) {
                         "mm_ops_peer_folds_direct:%llu\r\n"
                         "mm_ops_emits_skipped:%llu\r\n"
                         "mm_ops_lazy_free_entries:%llu\r\n"
+                        "mm_ops_lazy_frees:%llu\r\n"
                         "mm_ops_rewinds_direct:%llu\r\n"
                         "mm_ops_rewind_records:%llu\r\n"
                         "mm_ops_rewind_replays:%llu\r\n"
@@ -6581,7 +6684,7 @@ char *mmOpsInfo(char *info) {
                         mmo.folded, (unsigned long long)mmo.gc_floor, mmo.summed, mmo.batches, mmo.batched, mmo.key_folds,
                         mmo.folds_below_floor, mmOpsGcMarkCount(), mmo.pending ? listLength(mmo.pending) : 0UL, mmo.held_keys,
                         mmo.holds, mmo.key_folds_direct, mmo.peer_folds_direct, mmo.emits_skipped,
-                        (unsigned long long)mmo.free_n, mmo.rewinds_direct, mmo.rewind_records, mmo.rewind_replays,
+                        (unsigned long long)mmo.free_n, mmo.lazy_frees, mmo.rewinds_direct, mmo.rewind_records, mmo.rewind_replays,
                         mmo.rewind_replay_errors, mmo.batch_rewinds_direct, mmo.drain_waits, mmo.module_waits,
                         mmo.keyspace_modules, mmo.module_reads, mmo.noanykey_breaks);
 }
