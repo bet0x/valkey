@@ -531,8 +531,10 @@ Other fields (among others):
     multi-master).
   - `replay_rx_frames`: frames that this node received from the upstream and processed: on the stream link and on the
     peer link, each `RREPLAY` frame (with a payload or a reference frame `MMREF`) and each `MMOP`, `LISTOP` and
-    `MVCCSTATE` frame. A command in the payload of an `RREPLAY` frame is not a frame of its own. The totals of all
-    links by kind are `mm_rx_stream_frames`, `mm_rx_peer_frames` and `mm_rx_ref_frames` (note 26).
+    `MVCCSTATE` frame. A command in the payload of an `RREPLAY` frame is not a frame of its own. The peer link frames
+    that come before the line knows the origin ID of its peer (one round trip after its forward link is up) are
+    added to the line when it gets the origin ID, so the value can grow in one step. The totals of all links by kind
+    are `mm_rx_stream_frames`, `mm_rx_peer_frames` and `mm_rx_ref_frames` (note 26).
 - `mvcc_clock`, `mvcc_clock_ahead_frames`, `mvcc_bad_clock_frames`, `mvcc_bad_clocks` (note 4)
 - `mm_mesh_closed`, `mm_digest`, `mm_divergence_detected`
 - `mm_digest` on a replica: a plain replica with `mm_rules:1` (and a replica of such a replica) keeps the content
