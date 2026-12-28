@@ -34,7 +34,10 @@
  *                     command with complete key specs
  * mmmod.keyopenw <key> <other>
  *                     as mmmod.keyget, and also open <other> with the write mode and close it without a change: a read
- *                     command whose key specs name only <key> */
+ *                     command whose key specs name only <key>
+ * mmmod.callloading <command> [<arg> ...]
+ *                     run <command> with ValkeyModule_Call() and reply with its reply: a command with the allow-loading
+ *                     flag, so it runs also while the node loads or merges an RDB */
 
 #include "valkeymodule.h"
 
@@ -481,6 +484,16 @@ static void MMMultiMasterFlush_Callback(ValkeyModuleCtx *ctx, ValkeyModuleEvent 
     MMEventAdd(ValkeyModule_CreateStringPrintf(NULL, "%s:%d:%d:%llu", name, (int)fi->dbnum, (int)fi->local, (unsigned long long)fi->clock));
 }
 
+static int MMCallLoading_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    if (argc < 2) return ValkeyModule_WrongArity(ctx);
+    const char *cmd = ValkeyModule_StringPtrLen(argv[1], NULL);
+    ValkeyModuleCallReply *reply = ValkeyModule_Call(ctx, cmd, "Ev", argv + 2, (size_t)(argc - 2));
+    if (reply == NULL) return ValkeyModule_ReplyWithError(ctx, "ERR call failed");
+    ValkeyModule_ReplyWithCallReply(ctx, reply);
+    ValkeyModule_FreeCallReply(reply);
+    return VALKEYMODULE_OK;
+}
+
 int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
     VALKEYMODULE_NOT_USED(argv);
     VALKEYMODULE_NOT_USED(argc);
@@ -503,6 +516,7 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
         ValkeyModule_CreateCommand(ctx, "mmmod.getkeysget", MMGetKeysGet_Command, "readonly getkeys-api", 0, 0, 0) == VALKEYMODULE_ERR ||
         ValkeyModule_CreateCommand(ctx, "mmmod.keyset", MMKeySet_Command, "write deny-oom", 0, 0, 0) == VALKEYMODULE_ERR ||
         ValkeyModule_CreateCommand(ctx, "mmmod.keyopenw", MMKeyOpenW_Command, "readonly", 0, 0, 0) == VALKEYMODULE_ERR ||
+        ValkeyModule_CreateCommand(ctx, "mmmod.callloading", MMCallLoading_Command, "allow-loading allow-stale", 0, 0, 0) == VALKEYMODULE_ERR ||
         MMKeyGetInfo(ctx) == VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;
     if (ValkeyModule_SubscribeToKeyspaceEvents(ctx, VALKEYMODULE_NOTIFY_ALL, MMKeyspace_Notification) != VALKEYMODULE_OK)

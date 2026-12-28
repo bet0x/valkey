@@ -37043,11 +37043,24 @@ int replicaLoadPrimaryRDBFromSocket(connection *conn, char *buf, char *eofmark, 
 }
 
 /* Multi-master: merge the received RDB into the local data. Do not empty the local data, and do not put the
- * received file in place of dbfilename, because it does not hold the merged dataset. */
+ * received file in place of dbfilename, because it does not hold the merged dataset.
+ * The load processes events, and a command that it serves (for example a module command with allow-loading) can move
+ * the node to another primary or make it a primary: that cancels the sync (cancelReplicationHandshake()), and its
+ * transfer state is gone or belongs to a newer sync. Then the merge of the loaded RDB completes, the node does the steps
+ * of a failed merge (the merged data stays), and the cancelled sync is not finished, as upstream does for a load. */
 static int replicaMergePrimaryRDBFromDisk(rdbSaveInfo *rsi) {
     replicationMMBeforeMerge();
     serverLog(LL_NOTICE, "PRIMARY <-> REPLICA sync: Merging DB in memory (multi-master)");
+    unsigned long long cancellations = repl_handshake_cancellations;
     int retval = rdbLoad(server.repl_transfer_tmpfile, rsi, RDBFLAGS_REPLICATION | RDBFLAGS_MM_MERGE);
+    if (cancellations != repl_handshake_cancellations) {
+        serverLog(LL_WARNING, "PRIMARY <-> REPLICA sync: Sync was cancelled while merging the DB. Keeping the merged data.");
+        if (retval == RDB_OK) replicationMergeRdbMVCCState(rsi);
+        replicationMMMergeFailed();
+        replicationMMSwitchMergedRdb(rsi);
+        rdbFreeSaveInfo(rsi);
+        return C_ERR;
+    }
     if (retval != RDB_OK) {
         serverLog(LL_WARNING, "Failed trying to merge the PRIMARY synchronization DB from disk, check server logs. "
                               "Keeping the partly merged data.");

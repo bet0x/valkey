@@ -412,3 +412,47 @@ start_server [list overrides $mm_mod_overrides] {
     }
 }
 }
+
+# A module command with the allow-loading flag runs while a full sync with merge loads the RDB of the primary from disk.
+# If it moves the node to another primary or makes it a primary (here REPLICAOF NO ONE), the sync is cancelled: at the end
+# of the load the merged data stays as after a failed merge, and the node does not finish the cancelled sync.
+start_server [list tags {"repl modules external:skip"} overrides $mm_mod_overrides] {
+start_server [list overrides [concat $mm_mod_overrides [list repl-diskless-load disabled]]] {
+    set A [srv -1 client]
+    set A_host [srv -1 host]
+    set A_port [srv -1 port]
+    set B [srv 0 client]
+
+    test {MM modules: a sync that a module command cancels during the merge of its RDB from disk is not finished} {
+        set n 4000
+        set c [valkey_deferring_client -1]
+        for {set i 0} {$i < $n} {incr i} { $c set mmc:s:$i a }
+        for {set i 0} {$i < $n} {incr i} { $c read }
+        $c close
+        $B set mmc:local b
+        $B config set key-load-delay 300
+        $B config set loading-process-events-interval-bytes 1024
+        $B replicaof $A_host $A_port
+        wait_for_condition 500 10 {
+            [status $B loading] == 1
+        } else {
+            fail "B did not start the load of the merge"
+        }
+        assert_equal OK [$B mmmod.callloading replicaof no one]
+        wait_for_condition 500 20 {
+            [status $B loading] == 0
+        } else {
+            fail "the load did not end"
+        }
+        $B config set key-load-delay 0
+        assert_equal PONG [$B ping]
+        verify_log_message 0 "*Sync was cancelled while merging the DB*" 0
+        assert_equal master [status $B role]
+        assert_equal {} [$B client list type master]
+        assert_equal [expr {$n + 1}] [$B dbsize]
+        assert_equal b [$B get mmc:local]
+        $B set mmc:after c
+        assert_equal c [$B get mmc:after]
+    }
+}
+}
