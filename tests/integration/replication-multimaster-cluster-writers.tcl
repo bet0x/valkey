@@ -915,3 +915,17 @@ tags {"multimaster external:skip cluster"} {
         }
     }
 }
+
+# The lists of the frames of a writer replica on a single node (DEBUG MM-WRITER-ECHO-CHECK): their work must grow
+# linearly with the number of frames. Each check takes some ms; the old code took many seconds.
+tags {"multimaster external:skip"} {
+    start_server {} {
+        set n [expr {$::valgrind ? 2000 : 200000}]
+        r config set rreplay-pending-max-entries $n
+
+        test "MM writer replica: the echo of each of $n frames that wait for their echo takes constant time" {
+            set us [r debug mm-writer-echo-check $n]
+            if {!$::valgrind} { assert_lessthan $us 1000000 }
+        }
+    }
+}

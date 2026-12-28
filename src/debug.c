@@ -573,6 +573,9 @@ void debugCommand(client *c) {
             "    Multi-master: when set to 0, a rewind of plain string writes (APPEND, SETRANGE, SETBIT) undoes and runs each entry again with its command, as before the direct rewind. Default 1.",
             "MM-MAP-PAUSE <0|1>",
             "    Multi-master cluster mode: when set to 1, the slot maps of the peer clusters are not refreshed.",
+            "MM-WRITER-ECHO-CHECK <count>",
+            "    Multi-master cluster mode: add <count> frames to the empty list of the frames of a writer replica that wait for",
+            "    their echo, let the echo of each arrive, and check that none waits after its echo. Reply the time in microseconds.",
             "MM-CLOCK-RAISE <clock>",
             "    Multi-master: raise the MVCC clock of this node to <clock> (microseconds), as a frame of a peer with that clock does.",
             "    The next local write gets a higher clock.",
@@ -815,6 +818,17 @@ void debugCommand(client *c) {
         } else {
             addReplyErrorFormat(c, "MM digest check failed: %s", err);
             zfree(err);
+        }
+    } else if (!strcasecmp(objectGetVal(c->argv[1]), "mm-writer-echo-check") && c->argc == 3) {
+        long long count;
+        if (getLongLongFromObjectOrReply(c, c->argv[2], &count, NULL) != C_OK) return;
+        char *err = NULL;
+        long long us = replicationMMWriterEchoCheck(count, &err);
+        if (us < 0) {
+            addReplyErrorFormat(c, "MM writer echo check failed: %s", err);
+            zfree(err);
+        } else {
+            addReplyLongLong(c, us);
         }
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "mm-clock-raise") && c->argc == 3) {
         long long clock;

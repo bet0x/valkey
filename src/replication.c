@@ -26516,6 +26516,28 @@ static int mmWriterFrameMoved(valkeyUpstreamRuntime *runtime, const char *line, 
     return C_OK;
 }
 
+/* Add the frame entry to the frames that wait for their echo in the stream of the primary (mm_writer_echo), in the
+ * order of the replay ids: mmWriterEchoSeen() then stops at the first frame after the echo. The frames come in the order
+ * of their ACKs, which is the order of the replay ids except for a moved frame, so the walk from the tail is short.
+ * Above rreplay-pending-max-entries the first frame goes (mm_cluster_writer_echo_dropped). */
+static void mmWriterEchoAdd(rreplayPendingFrame *entry) {
+    if (mm_writer_echo == NULL) {
+        mm_writer_echo = listCreate();
+        mm_writer_echo->free = freeRReplayPendingFrame;
+    }
+    listNode *at = listLast(mm_writer_echo);
+    while (at && ((rreplayPendingFrame *)listNodeValue(at))->replay_id > entry->replay_id) at = listPrevNode(at);
+    if (at)
+        listInsertNode(mm_writer_echo, at, entry, 1);
+    else
+        listAddNodeHead(mm_writer_echo, entry);
+    long long cap = server.rreplay_pending_max_entries > 0 ? server.rreplay_pending_max_entries : 100000;
+    while ((long long)listLength(mm_writer_echo) > cap) {
+        listDelNode(mm_writer_echo, listFirst(mm_writer_echo));
+        mm_writer_echo_dropped++;
+    }
+}
+
 /* The primary sent its ACK for the head frame ln of the link to the primary: the frame waits for its echo in the stream
  * of the primary (mm_writer_echo), so it can go to a new primary after a failover. */
 static void mmWriterEchoWait(valkeyUpstreamRuntime *runtime, listNode *ln) {
@@ -26523,16 +26545,7 @@ static void mmWriterEchoWait(valkeyUpstreamRuntime *runtime, listNode *ln) {
     listUnlinkNode(runtime->replay_pending_frames, ln);
     zfree(ln);
     entry->sent_once = entry->via_ref = entry->applied = 0;
-    if (mm_writer_echo == NULL) {
-        mm_writer_echo = listCreate();
-        mm_writer_echo->free = freeRReplayPendingFrame;
-    }
-    listAddNodeTail(mm_writer_echo, entry);
-    long long cap = server.rreplay_pending_max_entries > 0 ? server.rreplay_pending_max_entries : 100000;
-    while ((long long)listLength(mm_writer_echo) > cap) {
-        listDelNode(mm_writer_echo, listFirst(mm_writer_echo));
-        mm_writer_echo_dropped++;
-    }
+    mmWriterEchoAdd(entry);
 }
 
 /* +MMREJECTED <origin> <replay-id> on the writer link runtime (008 C15): the node rejects that frame of a writer client of
@@ -26561,17 +26574,54 @@ static void mmWriterFrameRejected(valkeyUpstreamRuntime *runtime, const char *bu
     freeClientAsync(server.primary);
 }
 
-/* A frame of this node with replay_id came back in the stream of the primary. The frames that got their ACK before it
- * do not wait for their echo now. */
+/* A frame of this node with replay_id came back in the stream of the primary. The frames with a replay id up to it do
+ * not wait for their echo now. The list is in the order of the replay ids (mmWriterEchoAdd()), so they are at its head:
+ * the cost is the number of removed frames, not the length of the list. */
 static void mmWriterEchoSeen(unsigned long long replay_id) {
     if (mm_writer_echo == NULL) return;
-    listIter li;
     listNode *ln;
-    listRewind(mm_writer_echo, &li);
-    while ((ln = listNext(&li)) != NULL) {
-        rreplayPendingFrame *entry = listNodeValue(ln);
-        if (entry->replay_id <= replay_id) listDelNode(mm_writer_echo, ln);
+    while ((ln = listFirst(mm_writer_echo)) != NULL && ((rreplayPendingFrame *)listNodeValue(ln))->replay_id <= replay_id)
+        listDelNode(mm_writer_echo, ln);
+}
+
+/* DEBUG MM-WRITER-ECHO-CHECK <count>: add count frames to the empty list of the frames that wait for their echo, in the
+ * order of their ACKs (the replay ids 2 to count, then 1: a moved frame), then let the echo of each replay id arrive
+ * from 1 up (mmWriterEchoSeen()), and check that no frame with an echo waits. Return the time in microseconds, or -1 with
+ * err (zmalloc) if the list is in use, the count is not valid, or the check failed. */
+long long replicationMMWriterEchoCheck(long long count, char **err) {
+    long long cap = server.rreplay_pending_max_entries > 0 ? server.rreplay_pending_max_entries : 100000;
+    if (mm_writer_echo && listLength(mm_writer_echo)) {
+        *err = zstrdup("the frames of this writer replica wait for their echo");
+        return -1;
     }
+    if (count < 1 || count > cap) {
+        *err = zstrdup("the count must be 1 to rreplay-pending-max-entries");
+        return -1;
+    }
+    long long start = ustime();
+    for (long long i = 0; i < count; i++) {
+        rreplayPendingFrame *entry = zcalloc(sizeof(*entry));
+        entry->replay_id = (unsigned long long)(i + 1 < count ? i + 2 : 1);
+        mmWriterEchoAdd(entry);
+    }
+    for (unsigned long long id = 1; id <= (unsigned long long)count; id++) {
+        mmWriterEchoSeen(id);
+        listNode *ln = listFirst(mm_writer_echo);
+        rreplayPendingFrame *head = ln ? listNodeValue(ln) : NULL;
+        if (head && head->replay_id <= id) {
+            char buf[128];
+            snprintf(buf, sizeof(buf), "the frame %llu waits after the echo of %llu", head->replay_id, id);
+            *err = zstrdup(buf);
+            listEmpty(mm_writer_echo);
+            return -1;
+        }
+    }
+    if (listLength(mm_writer_echo)) {
+        *err = zstrdup("frames wait after the echo of each frame");
+        listEmpty(mm_writer_echo);
+        return -1;
+    }
+    return ustime() - start;
 }
 
 /* Take each frame of this writer replica that waits for an ACK, an owner or its echo, in the order of the replay ids. */

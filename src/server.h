@@ -4214,6 +4214,7 @@ typedef struct mmHealth {
 void replicationMMHealth(mmHealth *h);
 int replicationMMRestartRepairDefersChildren(void);
 int replicationMMDigestCheck(char **err);
+long long replicationMMWriterEchoCheck(long long count, char **err);
 int replicationMMDebugDropKeyClock(int dbid, robj *keyobj);
 void replicationMMDigestToggle(sds mvcc_key, uint64_t h);
 uint64_t replicationMMKeyClockTerm(sds mk);
