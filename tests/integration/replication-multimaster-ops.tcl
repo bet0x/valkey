@@ -922,6 +922,64 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
     }
 }
 
+# MMOP arguments after the key (ts origin command args) that are not valid, for the clock t: an empty origin with each
+# kind of target, a bad clock, and an inner command that is not a partial write or has a bad arity.
+proc mmo_bad_ops {t} {
+    set o $::mmo_origin
+    list [list $t {} INCR] [list $t {} HINCRBY f 1] [list $t {} ZADD INCR 1 m] [list 0 $o INCR] [list x $o INCR] \
+        [list $t $o SET v] [list $t $o NOSUCHCMD] [list $t $o INCRBY] [list $t $o ZADD 1 m]
+}
+
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no}} {
+    r select 9
+    r debug mm-gc-pause 1
+
+    test {MM ops: an MMOP of a peer frame that is not valid (empty origin, bad clock, bad inner command) is refused, the node does not crash} {
+        set t [clock microseconds]
+        set origin [string repeat 5 40]
+        set logged [count_log_message 0 "MMOP is not valid"]
+        set i 0
+        foreach op [mmo_bad_ops $t] {
+            set p [mmo_peer 0]
+            catch {$p rreplay $origin 9 [incr ::mmo_rid] $t MMOP o:bad:$i {*}$op}
+            catch {$p close}
+            assert_equal PONG [r ping]
+            assert_equal 0 [r exists o:bad:$i]
+            incr i
+        }
+        assert_equal [expr {$logged + $i}] [count_log_message 0 "MMOP is not valid"]
+        assert_equal 0 [status r mm_ops_entries]
+    }
+}
+
+set server_path [tmpdir server.mm-ops-bad.aof]
+set aof_dirpath "$server_path/appendonlydir"
+set aof_file "$aof_dirpath/appendonly.aof.1$::incr_aof_suffix$::aof_format_suffix"
+set aof_manifest_file "$aof_dirpath/appendonly.aof$::manifest_suffix"
+set mmo_bad_count [llength [mmo_bad_ops 1]]
+create_aof $aof_dirpath $aof_file {
+    append_to_aof [formatCommand select 9]
+    set i 0
+    foreach op [mmo_bad_ops [clock microseconds]] {
+        append_to_aof [formatCommand mmop o:bad:$i {*}$op]
+        incr i
+    }
+    append_to_aof [formatCommand set o:bad:after v]
+}
+create_aof_manifest $aof_dirpath $aof_manifest_file {
+    append_to_manifest "file appendonly.aof.1.incr.aof seq 1 type i\n"
+}
+
+start_server [list tags {"repl external:skip"} overrides [list active-replica yes multi-master yes replica-read-only no propagation-error-behavior ignore appendonly yes appenddirname appendonlydir appendfilename appendonly.aof auto-aof-rewrite-percentage 0 dir $server_path] keep_persistence true] {
+    test {MM ops: the AOF load refuses each MMOP that is not valid (empty origin, bad clock, bad inner command) and goes on} {
+        r select 9
+        assert_equal v [r get o:bad:after]
+        assert_equal $mmo_bad_count [s unexpected_error_replies]
+        for {set i 0} {$i < $mmo_bad_count} {incr i} { assert_equal 0 [r exists o:bad:$i] }
+        assert_equal 0 [s mm_ops_entries]
+    }
+}
+
 # The commands of AOF data (RESP arrays), each as a list of its arguments.
 proc mmo_aof_cmds {data} {
     set out {}

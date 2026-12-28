@@ -3467,7 +3467,7 @@ static mmoEntry *mmoParse(robj **argv, int argc) {
     in[1] = getDecodedObject(argv[1]);
     for (int i = 5; i < argc; i++) in[i - 3] = getDecodedObject(argv[i]);
     robj *origin = getDecodedObject(argv[3]);
-    sds elem;
+    sds elem = NULL;
     int kind = sdslen(objectGetVal(origin)) ? mmoInnerKind(in, inc, &elem) : -1;
     mmoEntry *en = NULL;
     if (kind >= 0) {
