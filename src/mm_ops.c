@@ -211,6 +211,7 @@ static void mmoUndoHoldEnd(mmoUndone *u);
 static struct {
     dict *keys;
     dict *merge;
+    dict *merge_marks;
     dict *tbs;
     int applying;
     mmoSaved *wrap;
@@ -280,6 +281,8 @@ static struct {
 } mmo = {.hold_timer = -1, .rewind_direct = 1};
 
 static void mmoMarkRaise(const char *mk, size_t len, uint64_t ts);
+static void mmoMarkRaiseIn(dict **marks, const char *mk, size_t len, uint64_t ts);
+static void mmoMergeMarksEnd(uint64_t floor);
 static void mmoMarkGc(long long deadline, int dbid, const unsigned char *slots);
 static void mmoMarkDropVictims(list *victims);
 
@@ -5531,10 +5534,13 @@ static void mmoKeyFreeEntriesInMerge(mmoKey *k) {
 
 /* Undo the entries of the log k (composed key mk) that are not older than the GC floor of the key at the start of the
  * merge (mmOpsKeyFloor()), so the value is its base value, and keep them for mmOpsMergeEnd(). The older entries are in
- * the value. The log is then empty. */
+ * the value and leave the log: the GC mark of the key goes to the newest of them, as for the GC (the GC raises the
+ * floor at the start of a cycle and removes the entries in steps, so a log can have such entries). The mark is older
+ * than the floor of the key, so the floors of this merge do not change. The log is then empty. */
 static void mmoMergeTake(mmoKey *k, sds mk) {
-    size_t n;
-    mmoEntry **e = mmoUndoTail(k, mmoFirstNotOlder(k, mmOpsKeyFloor(mk, sdslen(mk), mmo.merge_floor)), 1, 0, NULL, 0, &n);
+    size_t n, pos = mmoFirstNotOlder(k, mmOpsKeyFloor(mk, sdslen(mk), mmo.merge_floor));
+    if (pos) mmoMarkRaise(mk, sdslen(mk), mmoAt(k, pos - 1)->ts);
+    mmoEntry **e = mmoUndoTail(k, pos, 1, 0, NULL, 0, &n);
     for (size_t i = 0; i < n; i++) e[i]->flags |= MMO_LOCAL_KEPT;
     mmoMergeKeep(mk, sdslen(mk), e, n);
     zfree(e);
@@ -5759,14 +5765,19 @@ static int mmoUndoDeltasOnValue(robj **v, mmoEntry **e, size_t lo, size_t hi) {
 
 /* A key of the peer RDB of a merge, with its peer log (state): undo the peer entries that are not older than floor on
  * the loaded value (*valp, NULL if the key did not exist before them) and keep them for mmOpsMergeEnd(). The older
- * entries stay in the value. A run of counter writes of one target (at most MMO_MERGE_RUN_MAX) is undone as one sum.
- * Return C_ERR if the log is not valid. */
+ * entries stay in the value and leave the log (the GC of the peer did not reach them yet): mmOpsMergeEnd() raises the
+ * GC mark of the key to the newest of them (mmo.merge_marks). Not at once: that mark can be newer than the local floor,
+ * and the floors of the key for this merge (mmOpsKeyFloor()) must not change. A run of counter writes of one target
+ * (at most MMO_MERGE_RUN_MAX) is undone as one sum. Return C_ERR if the log is not valid. */
 int mmOpsMergePeerKey(int dbid, const char *name, size_t len, robj **valp, long long *expire, const char *state, size_t state_len, uint64_t floor) {
     size_t n;
     mmoEntry **e = mmoDecodeEntries(state, state_len, &n, 1);
     if (e == NULL) return C_ERR;
     size_t first = 0;
-    while (first < n && e[first]->ts < floor) mmoEntryFree(e[first++]);
+    while (first < n && e[first]->ts < floor) first++;
+    sds mk = mmoComposeKey(dbid, name, len);
+    if (first) mmoMarkRaiseIn(&mmo.merge_marks, mk, sdslen(mk), e[first - 1]->ts);
+    for (size_t i = 0; i < first; i++) mmoEntryFree(e[i]);
     robj *key = createStringObject(name, len);
     for (size_t i = n; i > first;) {
         size_t lo = i;
@@ -5784,7 +5795,6 @@ int mmOpsMergePeerKey(int dbid, const char *name, size_t len, robj **valp, long 
         i--;
     }
     decrRefCount(key);
-    sds mk = mmoComposeKey(dbid, name, len);
     mmoMergeKeep(mk, sdslen(mk), e + first, n - first);
     mmoMergeNotePeer(mk);
     sdsfree(mk);
@@ -5859,6 +5869,7 @@ static size_t mmoMergeCounterRun(mmoKey *k, mmoEntry **e, size_t i, size_t n, ui
  * sides needs no floor: its value holds no partial write that is not in a GC mark. Return the number of applied peer
  * entries that this node did not have. */
 unsigned long mmOpsMergeEnd(uint64_t floor) {
+    mmoMergeMarksEnd(floor);
     if (mmo.merge == NULL) return 0;
     dict *merge = mmo.merge;
     mmo.merge = NULL;
@@ -5932,18 +5943,39 @@ unsigned long mmOpsMergeEnd(uint64_t floor) {
  * sides uses it: if the mark of one side is newer than the GC floor of the other side, the other side can miss that
  * write, and the side with the higher floor gives the value (mvccMergeFloorCmp() in replication.c). */
 static void mmoMarkRaise(const char *mk, size_t len, uint64_t ts) {
+    mmoMarkRaiseIn(&mmo.marks, mk, len, ts);
+}
+
+/* Raise the mark of a composed key in the dict *marks (created if NULL) to ts. */
+static void mmoMarkRaiseIn(dict **marks, const char *mk, size_t len, uint64_t ts) {
     if (ts == 0) return;
-    if (mmo.marks == NULL) mmo.marks = dictCreate(&mmoTbDictType);
+    if (*marks == NULL) *marks = dictCreate(&mmoTbDictType);
     sds key = sdsnewlen(mk, len);
-    dictEntry *de = dictFind(mmo.marks, key);
+    dictEntry *de = dictFind(*marks, key);
     if (de) {
         sdsfree(key);
         if (dictGetUnsignedIntegerVal(de) >= ts) return;
     } else {
-        dictAdd(mmo.marks, key, NULL);
-        de = dictFind(mmo.marks, key);
+        dictAdd(*marks, key, NULL);
+        de = dictFind(*marks, key);
     }
     dictSetUnsignedIntegerVal(de, ts);
+}
+
+/* The end of a merge (mmOpsMergeEnd()): the GC marks of this node take the marks of the peer entries that
+ * mmOpsMergePeerKey() dropped below the merge floor, as the merged values hold these writes. Not after a merge that
+ * failed (floor 0). */
+static void mmoMergeMarksEnd(uint64_t floor) {
+    dict *marks = mmo.merge_marks;
+    mmo.merge_marks = NULL;
+    if (marks == NULL) return;
+    if (floor) {
+        dictIterator *di = dictGetIterator(marks);
+        dictEntry *de;
+        while ((de = dictNext(di)) != NULL) mmoMarkRaise(dictGetKey(de), sdslen(dictGetKey(de)), dictGetUnsignedIntegerVal(de));
+        dictReleaseIterator(di);
+    }
+    dictRelease(marks);
 }
 
 void mmOpsRaiseGcMark(const char *mvcc_key, size_t len, uint64_t ts) {

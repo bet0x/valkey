@@ -4267,6 +4267,93 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 }
 }
 
+# H (level -2) gets the partial writes of one origin, L (level -1) and L2 (level 0) get only the full writes (the frames
+# of the partial writes are lost). One GC step of H raises its GC floor above all entries but removes the entries of
+# one key only: the other logs keep entries older than the floor, as during a GC cycle that runs in steps. path 0: H
+# merges L2, and the start of the merge drops these local entries; then L merges H. path 1: L merges H, and the merge
+# drops these peer entries; then L2 merges L. The node of the first merge must keep a GC mark of each key: else the
+# second merge has no log and no mark of the keys on both sides, uses the rules without clocks, and loses writes of H.
+proc mmo_mergedrop_case {path} {
+    set H [srv -2 client]
+    set L [srv -1 client]
+    set L2 [srv 0 client]
+    foreach node [list $H $L $L2] {
+        $node select 9
+        $node debug mm-gc-pause 1
+    }
+    set t [expr {[clock microseconds] + 1000000}]
+    set keys {}
+    for {set j 1} {$j <= 4} {incr j} {
+        set n [expr {$j * 7}]
+        lappend keys md:c$j "$t SET KEY 0" {INCRBY 1} $n [list string $n -1]
+        lappend keys md:a$j "$t SET KEY x" {APPEND y} $n [list string "x[string repeat y $n]" -1]
+        lappend keys md:r$j "$t SET KEY abcdefghij" "SETRANGE $j Z" $n [list string [string replace abcdefghij $j $j Z] -1]
+        lappend keys md:h$j "$t HSET KEY f 0 g 0" {HINCRBY f 1} $n [list hash [list f $n g 0] -1]
+    }
+    set rid $::mmo_rid
+    foreach {node level} [list $H -2 $L -1 $L2 0] {
+        set p [mmo_peer $level]
+        set ::mmo_rid $rid
+        foreach {key base op n v} $keys {
+            mmo_apply $p $key [list $base]
+            for {set i 1} {$i <= $n} {incr i} {
+                if {$level == -2} {
+                    mmo_apply $p $key [list "[expr {$t + $i}] OP $op"]
+                } else {
+                    incr ::mmo_rid
+                }
+            }
+        }
+        $p close
+    }
+    assert_equal 0 [$H debug mm-ops-gc [expr {$t + 1000}] step]
+    assert_equal [expr {$t + 1000}] [status $H mm_ops_gc_floor]
+    assert_equal 15 [status $H mm_ops_keys]
+    assert_equal 1 [status $H mm_ops_gc_marks]
+    foreach node [list $L $L2] {
+        assert_equal OK [$node debug mm-ops-gc [expr {$t - 1000}]]
+        assert_equal 0 [status $node mm_ops_keys]
+    }
+    if {$path == 0} {
+        set merges [list $H 0 $L -2]
+    } else {
+        set merges [list $L -2 $L2 -1]
+    }
+    foreach {M up} $merges {
+        $M replicaof add [srv $up host] [srv $up port]
+        wait_for_condition 100 100 {[status $M master_link_status] eq {up}} else {fail "no link"}
+        wait_for_condition 50 100 {[status $M mm_merge_in_progress] == 0} else {fail "the merge does not end"}
+        foreach {key base op n v} $keys {
+            assert_equal $v [mmo_value $M $key]
+        }
+        assert_equal OK [$M debug mm-digest-check]
+        assert_equal 0 [status $M mm_ops_keys]
+    }
+    foreach {M up} $merges {
+        assert_equal 16 [status $M mm_ops_gc_marks]
+    }
+}
+
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    test {MM ops: a full sync merge that drops local log entries older than the GC floor keeps a GC mark, so a later merge with a node that missed the writes keeps them} {
+        mmo_mergedrop_case 0
+    }
+}
+}
+}
+
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    test {MM ops: a full sync merge that drops peer log entries older than the GC floor keeps a GC mark, so a later merge with a node that missed the writes keeps them} {
+        mmo_mergedrop_case 1
+    }
+}
+}
+}
+
 # A fold (MMFOLD) of a peer origin at ts+200 goes to A (GC floor 0: it applies) and to B (GC floor ts+350: it gives only
 # its clocks). A second fold is not on B yet. A then merges B: its fold clock is newer, but its floor is lower.
 start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
