@@ -20969,13 +20969,13 @@ void replicationFeedReplicas(int dictid, robj **argv, int argc) {
      * advertise the same replication ID as the primary (since it shares the
      * primary replication history and has the same backlog and offsets). */
     if (server.mm_writer_exec) return;
-    int is_rreplay = (argc > 0 && argv != NULL && argv[0] != NULL && !strcasecmp(objectGetVal(argv[0]), "RREPLAY"));
-    int is_ping = (argc == 1 && argv != NULL && argv[0] != NULL && !strcasecmp(objectGetVal(argv[0]), "PING"));
-    int mm_allowed = (server.active_replica && server.multi_master && (is_rreplay || is_ping || mm_feed_local));
-    if (server.primary_host != NULL && !mm_allowed) {
-        return;
+    int mm = server.active_replica && server.multi_master;
+    int is_ping = mm && argc == 1 && argv != NULL && argv[0] != NULL && !strcasecmp(objectGetVal(argv[0]), "PING");
+    if (server.primary_host != NULL) {
+        int is_rreplay = mm && argc > 0 && argv != NULL && argv[0] != NULL && !strcasecmp(objectGetVal(argv[0]), "RREPLAY");
+        if (!(mm && (is_rreplay || is_ping || mm_feed_local))) return;
     }
-    if (server.active_replica && server.multi_master && !is_ping) mm_stream_feeds++;
+    if (mm && !is_ping) mm_stream_feeds++;
 
     /* If there aren't replicas, and there is no backlog buffer to populate,
      * we can return ASAP. */
@@ -22490,15 +22490,23 @@ static void mmFlowCheck(long long now, int refresh) {
  * events with processEventsWhileBlocked()): so it also sends the end of a load notice (mmFlowLoadNotice()). While a
  * SHUTDOWN waits for the replicas (server.shutdown_mstime), the writes and the frames of the links of this node wait:
  * the node sends load notices (with a release) and no hold requests, so the links of its peers to it do not hold the
- * writes of the mesh; a cancelled shutdown sends the end of the load. A replica also sends its ACK here. */
+ * writes of the mesh; a cancelled shutdown sends the end of the load. A replica also sends its ACK here.
+ * Without active-replica (no peer link applies frames), one call ends the flow state of the last multi-master run, and
+ * the next calls return at once while no load notice, hold or relay release is left. */
 static void mmRefWake(void);
 
 static int mmWriterFlowLag(long long now);
 
 void replicationMMFlowCron(void) {
     static long long last_check = 0;
-    long long now = mmFlowNow();
+    static int idle_without_mm = 0;
     mmRefWake();
+    if (!server.active_replica) {
+        if (idle_without_mm && !mm_flow_load_sent && !server.mm_flow_holding && !mm_relay_released) return;
+    } else {
+        idle_without_mm = 0;
+    }
+    long long now = mmFlowNow();
     mmRefViaDrop();
     mmDataTagsFlush();
     upstreamRuntimeSendDataClocks(now);
@@ -22517,6 +22525,7 @@ void replicationMMFlowCron(void) {
         mmFlowHoldersClear();
         if (server.mm_flow_stalled_peers || mm_flow_peers[0].id[0]) mmFlowPeersClear();
         mmFlowUpdateHolding(now);
+        idle_without_mm = !server.active_replica;
         return;
     }
     if (now - last_check >= MM_FLOW_CHECK_MS && !server.shutdown_mstime) {
