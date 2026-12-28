@@ -606,7 +606,9 @@ Other fields (among others):
   thread (a delete or a write of the full list follows the `lazyfree-lazy-*` rule of the free of its value). A plain replica
   removes the list state of a `MVCCSTATE LISTGC` of its primary in the same steps. A full sync of a plain replica frees
   its old table of list states as a whole with the rule of its old data (`replica-lazy-flush`, always with
-  `repl-diskless-load swapdb`); this counts one
+  `repl-diskless-load swapdb`); this counts one. In the same way a primary that turns multi-master off frees its table
+  of list states with `lazyfree-lazy-server-del`, and its plain replicas free theirs for `MVCCSTATE LISTCLEAR ALL` with
+  `lazyfree-lazy-user-flush`; the list terms then leave the digest in one step
 - `mvcc_gc_fed_keys`, `mvcc_gc_psync_refused`: the `MVCCSTATE KEY` items that the GC sent to the replication stream
   for plain replicas, and the partial syncs of plain replicas that the node refused because the stream does not have
   a GC change (a full sync then). The GC items go to the stream only when a plain replica is attached or can still
@@ -762,7 +764,8 @@ Other fields (among others):
   frees them before each sleep of the event loop, at most 1 ms in each turn
 - `mm_ops_lazy_frees`: tables of logs of partial writes and of GC marks (more than 64 entries) that went to the lazy
   free thread: a full sync of a plain replica frees its old logs and GC marks as a whole with the rule of its old data
-  (`replica-lazy-flush`, always with `repl-diskless-load swapdb`)
+  (`replica-lazy-flush`, always with `repl-diskless-load swapdb`), and a primary that turns multi-master off frees them
+  with `lazyfree-lazy-server-del`
 
 With `latency-monitor-threshold` above 0, a multi-master node also records the time of its own steps in
 `LATENCY LATEST` and `LATENCY HISTORY`, so a slow client reply shows the step that stopped the event loop:
@@ -1151,7 +1154,8 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
     `mm_expire_split` (an expire that kept newer writes). A node of an older version closes the link on `MMEXPIRED`:
     upgrade all nodes of a mesh together.
 23. A plain replica of a multi-master node keeps the list IDs of its primary. If multi-master goes off on the primary,
-    the primary removes its list IDs and sends `MVCCSTATE LISTCLEAR ALL` to its replicas, which remove theirs too. If
+    the primary removes its list IDs (with `lazyfree-lazy-server-del` in the lazy free thread) and sends
+    `MVCCSTATE LISTCLEAR ALL` to its replicas, which remove theirs too (with `lazyfree-lazy-user-flush`). If
     multi-master is on again, the replicas take the new list IDs from the writes of the primary. A replica of an older
     version answers an error to this item (it logs the error and goes on with `propagation-error-behavior ignore`, the
     default): upgrade the replicas with their primary.

@@ -5237,12 +5237,15 @@ static void mmoClearJobFree(void *ptr) {
 
 /* Remove all logs, their GC state and the GC marks as mmOpsClear() does, but put new empty tables in place of the logs,
  * the shared tie-breaks and the GC marks, and free the old tables and the entries that wait for a later free
- * (mmoEntryFreeLater()) in the lazy free thread when large: a full sync of a plain replica freed all logs of its old data
- * in the event loop. The old logs get a table type that frees only memory, as the table of the tie-breaks goes with them;
- * the count of entries and the pending keys go to 0 now. Only without a merge and outside a run of the logs (all entries
- * of the node are then in these tables). Return 0 if the tables stay. */
+ * (mmoEntryFreeLater()) in the lazy free thread when large: a full sync of a plain replica and multi-master off on a
+ * primary freed all logs in the event loop. The old logs get a table type that frees only memory, as the table of the
+ * tie-breaks goes with them; the count of entries and the pending keys go to 0 now. Only without a merge and outside a
+ * run of the logs (all entries of the node are then in these tables), and only with logs, entries to free or GC marks.
+ * Return 0 if the tables stay. */
 static int mmoClearLazy(void) {
     if (mmo.merge || mmo.merge_marks || mmo.wrap || mmo.undo_held || mmo.applying) return 0;
+    if ((mmo.keys == NULL || dictSize(mmo.keys) == 0) && mmo.free_n == 0 && (mmo.marks == NULL || dictSize(mmo.marks) == 0))
+        return 0;
     mmoClearJob *job = zmalloc(sizeof(*job));
     job->keys = mmo.keys;
     job->tbs = mmo.tbs;
@@ -5275,8 +5278,9 @@ static int mmoClearLazy(void) {
     return 1;
 }
 
-/* Remove all logs of partial writes, their GC state and the GC marks. With lazy (a full sync of a plain replica, with
- * the rule of the free of its old data) the large tables go to the lazy free thread (mmoClearLazy()). */
+/* Remove all logs of partial writes, their GC state and the GC marks. With lazy (the lazyfree rule of the caller: the
+ * old data of a full sync of a plain replica, multi-master off on a primary) the large tables go to the lazy free thread
+ * (mmoClearLazy()). */
 void mmOpsClear(int lazy) {
     if (!lazy || !mmoClearLazy()) {
         mmoClearLogs();

@@ -1026,6 +1026,11 @@ void mmEpochPause(int on) {
     mme.paused += on ? 1 : -1;
 }
 
+/* All list states went in one step without a change of their terms (mmListClear()): the terms are computed again. */
+void mmEpochListsCleared(void) {
+    if (mme.slicing || mmeActive()) mmEpochInvalidate();
+}
+
 /* The key clock entry of a key changes from the hash old_h to new_h (0: no entry), and its key clock for the window
  * (mmeClockOf()) from old_window to new_window. Call it before the table changes, so the key keeps its old window up to
  * mmEpochSettle(). The key clock of a key that does not exist has no term. */

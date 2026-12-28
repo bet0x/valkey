@@ -1433,14 +1433,17 @@ static void mmlTableFreeAsync(dict **d, dictType *type) {
     if (freeDictAsync(old)) mml.gc_lazy_frees++;
 }
 
-/* Remove all list states. With lazy (a full sync of a plain replica, with the rule of the free of its old data) new
- * empty tables take the place of the tables of the states and of the pending keys, and the old tables go to the lazy
- * free thread when large: the old states get a table type that frees only memory, and the counters of their IDs and
- * tombstones go to 0 now. The caller computes the digest of the node again (mvccDigestRecompute()). */
+/* Remove all list states. With lazy (the lazyfree rule of the caller: the old data of a full sync of a plain replica,
+ * MVCCSTATE LISTCLEAR ALL, multi-master off on a primary) new empty tables take the place of the tables of the states
+ * and of the pending keys, and the old tables go to the lazy free thread when large: the old states get a table type
+ * that frees only memory, the counters of their IDs and tombstones go to 0 now, their terms leave the digest of the
+ * node in one step (replicationMMDigestDropLists()) and the epoch terms are computed again (mmEpochListsCleared()). */
 void mmListClear(int lazy) {
     mmlGcBigClear();
-    if (lazy) {
-        if (mml.states) hashtableSetType(mml.states, &mmlStateMemDictType);
+    if (lazy && mml.states && dictSize(mml.states)) {
+        replicationMMDigestDropLists();
+        mmEpochListsCleared();
+        hashtableSetType(mml.states, &mmlStateMemDictType);
         mmlTableFreeAsync(&mml.states, &mmlStateDictType);
         mmlTableFreeAsync(&mml.pending, &mmlSdsSetType);
         mml.explicit_ids = 0;

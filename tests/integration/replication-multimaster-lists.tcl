@@ -1792,3 +1792,85 @@ start_server {overrides {save {}}} {
     }
 }
 }
+
+# A primary that turns multi-master off removes its list states and logs of partial writes, and its plain replicas
+# remove their list states (MVCCSTATE LISTCLEAR ALL). With lazyfree-lazy-server-del (the primary) and
+# lazyfree-lazy-user-flush (the replica) the old tables go to the lazy free thread, and the list terms leave the digest
+# in one step; without them they are freed at once.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes repl-diskless-sync-delay 0}} {
+start_server {overrides {save {}}} {
+    set P [srv -1 client]
+    set R [srv 0 client]
+    $R replicaof [srv -1 host] [srv -1 port]
+    wait_for_condition 100 100 {
+        [status $R master_link_status] eq {up}
+    } else {
+        fail "the replica did not connect"
+    }
+
+    test {MM lists: multi-master off frees the list states and logs of partial writes in the lazy free thread} {
+        foreach {flag lazy} {yes 1 no 0} {
+            for {set i 0} {$i < 2000} {incr i} {
+                $P rpush mml:off$i a b c d
+                $P lpop mml:off$i
+                $P incr mml:offc$i
+                $P append mml:offa$i x
+            }
+            wait_for_ofs_sync $P $R
+            assert_morethan_equal [status $P mm_list_keys] 2000
+            assert_morethan_equal [status $P mm_list_tombstones] 2000
+            assert_morethan_equal [status $P mm_ops_keys] 4000
+            assert_morethan_equal [status $R mm_list_keys] 2000
+            assert_equal OK [$P debug mm-digest-check]
+            assert_equal OK [$R debug mm-digest-check]
+            $P config set lazyfree-lazy-server-del $flag
+            $R config set lazyfree-lazy-user-flush $flag
+            set plf [status $P mm_list_gc_lazy_frees]
+            set pof [status $P mm_ops_lazy_frees]
+            set rlf [status $R mm_list_gc_lazy_frees]
+            set pl [status $P lazyfreed_objects]
+            set rl [status $R lazyfreed_objects]
+            $P config set multi-master no
+            wait_for_ofs_sync $P $R
+            assert_equal [expr {$plf + $lazy}] [status $P mm_list_gc_lazy_frees] "primary list lazy frees with $flag"
+            assert_equal [expr {$pof + $lazy}] [status $P mm_ops_lazy_frees] "primary ops lazy frees with $flag"
+            assert_equal [expr {$rlf + $lazy}] [status $R mm_list_gc_lazy_frees] "replica list lazy frees with $flag"
+            if {$lazy} {
+                wait_for_condition 100 50 {
+                    [status $P lazyfreed_objects] >= $pl + 6000 && [status $R lazyfreed_objects] >= $rl + 2000
+                } else {
+                    fail "the lazy free thread did not free the old tables: [status $P lazyfreed_objects] $pl [status $R lazyfreed_objects] $rl"
+                }
+            }
+            foreach f {mm_list_keys mm_list_ids mm_list_tombstones mm_ops_keys mm_ops_entries} {
+                assert_equal 0 [status $P $f] "primary $f"
+            }
+            foreach f {mm_list_keys mm_list_ids mm_list_tombstones} {
+                assert_equal 0 [status $R $f] "replica $f"
+            }
+            # Without multi-master the content check stops the check, after the key clock and list digest and the list
+            # check passed.
+            assert_error {*content tracking is off*} {$P debug mm-digest-check}
+            assert_error {*content tracking is off*} {$R debug mm-digest-check}
+            assert_equal [$P debug digest] [$R debug digest]
+            $P lpush mml:off1 e
+            $P incr mml:offc1
+            wait_for_ofs_sync $P $R
+            assert_error {*content tracking is off*} {$P debug mm-digest-check}
+            assert_error {*content tracking is off*} {$R debug mm-digest-check}
+            $P config set multi-master yes
+            assert_equal OK [$P debug mm-digest-check]
+            wait_for_condition 100 100 {
+                [status $R master_link_status] eq {up}
+            } else {
+                fail "the replica did not connect again"
+            }
+            wait_for_ofs_sync $P $R
+            assert_equal OK [$R debug mm-digest-check]
+            assert_equal [status $P mm_digest] [status $R mm_digest]
+        }
+        $P config set lazyfree-lazy-server-del yes
+        $R config set lazyfree-lazy-user-flush yes
+    }
+}
+}

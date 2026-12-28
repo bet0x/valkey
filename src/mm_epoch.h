@@ -38,6 +38,7 @@ void mmEpochRebuildEntry(const char *mvcc_key, size_t len, uint64_t clock, uint6
 void mmEpochRebuildList(const char *mvcc_key, size_t len, uint64_t h);
 void mmEpochRebuildEnd(void);
 void mmEpochPause(int on);
+void mmEpochListsCleared(void);
 void mmEpochContentToggle(int dbid, const char *name, size_t len, uint64_t h);
 int mmEpochNeedsRebuild(void);
 

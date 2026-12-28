@@ -4219,6 +4219,7 @@ long long replicationMMWriterEchoCheck(long long count, char **err);
 long long replicationMMWriterSortCheck(long long count, char **err);
 int replicationMMDebugDropKeyClock(int dbid, robj *keyobj);
 void replicationMMDigestToggle(sds mvcc_key, uint64_t h);
+void replicationMMDigestDropLists(void);
 uint64_t replicationMMKeyClockTerm(sds mk);
 uint64_t replicationMMKeyClockTermOf(sds mk, uint64_t *clock);
 int replicationMMKeyClockMadeOver(sds mk);

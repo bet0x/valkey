@@ -10651,10 +10651,30 @@ int replicationMMGcRemoves(uint64_t ts) {
     return mvccGcRemoves(ts);
 }
 
+/* The XOR of all list content terms in the digest of the node, and in the digest of each slot (mm_slot_digest), so that
+ * all list terms can leave the digests in one step (replicationMMDigestDropLists()). */
+static uint64_t mm_list_digest = 0;
+static uint64_t *mm_list_slot_digest = NULL;
+
 /* Add or remove (XOR) the hash h of a list content term (mm_list.c) in the digest of the node, as for a key clock entry.
  * The list term of the epoch digest goes there apart (mmEpochToggleComposed()): it has the lists with a TTL too. */
 void replicationMMDigestToggle(sds mvcc_key, uint64_t h) {
+    if (h == 0) return;
     mvccDigestToggle(mvcc_key, h);
+    mm_list_digest ^= h;
+    if (!mmClusterProto()) return;
+    if (mm_list_slot_digest == NULL) mm_list_slot_digest = zcalloc(sizeof(uint64_t) * CLUSTER_SLOTS);
+    mm_list_slot_digest[mvccComposedKeySlot(mvcc_key)] ^= h;
+}
+
+/* Remove all list content terms from the digest of the node and of each slot in one step: mmListClear() frees all
+ * list states without a change of their terms. */
+void replicationMMDigestDropLists(void) {
+    server.mvcc_digest ^= mm_list_digest;
+    mm_list_digest = 0;
+    if (mm_list_slot_digest == NULL) return;
+    for (int s = 0; mm_slot_digest && s < CLUSTER_SLOTS; s++) mm_slot_digest[s] ^= mm_list_slot_digest[s];
+    memset(mm_list_slot_digest, 0, sizeof(uint64_t) * CLUSTER_SLOTS);
 }
 
 /* The hash of the key clock entry of the key mk in the digest, 0 if it has none. */
@@ -10693,6 +10713,8 @@ uint64_t replicationMMTtlTerm(sds mk, long long when) {
 static void mvccDigestRecompute(void) {
     server.mvcc_digest = 0;
     if (mm_slot_digest) memset(mm_slot_digest, 0, sizeof(uint64_t) * CLUSTER_SLOTS);
+    mm_list_digest = 0;
+    if (mm_list_slot_digest) memset(mm_list_slot_digest, 0, sizeof(uint64_t) * CLUSTER_SLOTS);
     mmEpochPause(1);
     mmListDigestRecompute();
     mmEpochPause(0);
@@ -15795,9 +15817,10 @@ static void mvccGcFeedReplicas(void) {
  * of this node do the same. */
 /* Remove the list states of this node (multi-master is off and the node is a primary). The replicas remove their list
  * states too (MVCCSTATE LISTCLEAR ALL): the list IDs of this node are gone, so if multi-master is on again, this node gives
- * its lists new base IDs, and the IDs of the replicas must not stay. */
+ * its lists new base IDs, and the IDs of the replicas must not stay. The old states go to the lazy free thread with
+ * lazyfree-lazy-server-del: the server removes them as a side effect of the config change. */
 static void mmListClearAndFeedReplicas(void) {
-    mmListClear(0);
+    mmListClear(server.lazyfree_lazy_server_del);
     if (server.repl_backlog == NULL && listLength(server.replicas) == 0) return;
     robj *argv[3] = {createStringObject("MVCCSTATE", 9), createStringObject("LISTCLEAR", 9), createStringObject("ALL", 3)};
     if (server.execution_nesting > 0) {
@@ -16275,7 +16298,7 @@ void mvccstateCommand(client *c) {
             if (c->id != CLIENT_ID_AOF) mvccMarkComposed(mk);
             j += 4;
         } else if (!strcasecmp(item, "LISTCLEAR") && j + 1 < c->argc && !strcasecmp(objectGetVal(c->argv[j + 1]), "ALL")) {
-            if (!(server.active_replica && server.multi_master)) mmListClear(0);
+            if (!(server.active_replica && server.multi_master)) mmListClear(server.lazyfree_lazy_user_flush);
             j += 2;
         } else if (!strcasecmp(item, "RULES") && j + 1 < c->argc && getLongLongFromObject(c->argv[j + 1], &ts) == C_OK && (ts == 0 || ts == 1)) {
             server.mm_primary_rules = (int)ts;
@@ -37017,7 +37040,8 @@ static void mmPeerLinksActiveAgain(void) {
 
 /* Set server.multi_master, multi-master is active: the multi-master config, and in cluster mode (also on a standalone
  * node with multi-master-peers) only on a primary. Such a replica is a plain replica of its primary (its full sync
- * replaces the data). It becomes active when it is a primary. Call it after a change of the config or of the role. */
+ * replaces the data). It becomes active when it is a primary. Call it after a change of the config or of the role.
+ * With multi-master off, a primary frees its list states and logs of partial writes with lazyfree-lazy-server-del. */
 void replicationMMUpdateActive(void) {
     int rules = replicationMMRules();
     replicationMMUpdateContentTracking();
@@ -37025,7 +37049,7 @@ void replicationMMUpdateActive(void) {
         server.mm_list_tracking = 1;
     else if (server.mm_list_tracking && server.primary_host == NULL)
         mmListClearAndFeedReplicas();
-    if (!server.multi_master_config && server.primary_host == NULL) mmOpsClear(0);
+    if (!server.multi_master_config && server.primary_host == NULL) mmOpsClear(server.lazyfree_lazy_server_del);
     clusterNode *me = server.cluster_enabled && server.cluster ? getMyClusterNode() : NULL;
     int active = server.multi_master_config;
     if (server.cluster_enabled)
