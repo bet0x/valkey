@@ -4868,12 +4868,23 @@ void afterCommand(client *c) {
     clusterSlotStatsAddNetworkBytesOutForUserClient(c);
 }
 
+/* Return 1 if cmd is a multi-master command that upstream Valkey does not know and that a client of a node without
+ * active-replica and multi-master cannot run: MMNEXTID, and MULTIMASTER with each subcommand. */
+static int commandUnknownWithoutMM(struct serverCommand *cmd) {
+    if (server.active_replica && server.multi_master_config) return 0;
+    struct serverCommand *base = cmd->parent ? cmd->parent : cmd;
+    return base->proc == mmnextidCommand || (base->subcommands && base->subcommands[0].proc == multimasterCommand);
+}
+
 /* Check if c->cmd exists, fills `err` with details in case it doesn't.
- * Return 1 if exists. */
+ * Return 1 if exists. On a node without multi-master, MMNEXTID and MULTIMASTER do not exist (the reply of upstream
+ * Valkey to a command that it does not know). */
 int commandCheckExistence(client *c, sds *err) {
+    if (c->cmd && commandUnknownWithoutMM(c->cmd)) c->cmd = c->lastcmd = c->realcmd = NULL;
     if (c->cmd) return 1;
     if (!err) return 0;
-    if (isContainerCommandBySds(objectGetVal(c->argv[0])) && c->argc >= 2) {
+    if (isContainerCommandBySds(objectGetVal(c->argv[0])) && c->argc >= 2 &&
+        !commandUnknownWithoutMM(lookupCommand(c->argv, 1))) {
         /* If we can't find the command but argv[0] by itself is a command
          * it means we're dealing with an invalid subcommand. Print Help. */
         sds cmd = sdsnew((char *)objectGetVal(c->argv[0]));

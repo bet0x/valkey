@@ -104,4 +104,21 @@ start_server {tags {"repl external:skip"} overrides {save {}}} {
         assert_match {EXECABORT*} [mmup_error r exec]
         assert_equal master [s role]
     }
+
+    test {MM off upstream: MMNEXTID and MULTIMASTER are unknown commands and change no data} {
+        r flushall
+        assert_equal [mmup_unknown mmnextid ids] [mmup_error r mmnextid ids]
+        assert_equal [mmup_unknown mmnextid] [mmup_error r mmnextid]
+        assert_equal [mmup_unknown mmnextid a b] [mmup_error r mmnextid a b]
+        foreach args {{help} {peers} {myid} {add 127.0.0.1 1} {remove 127.0.0.1 1} {forget 0123456789012345678901234567890123456789} {} {nosuch}} {
+            assert_equal [mmup_unknown multimaster {*}$args] [mmup_error r multimaster {*}$args]
+        }
+        r multi
+        assert_equal [mmup_unknown mmnextid ids] [mmup_error r mmnextid ids]
+        assert_match {EXECABORT*} [mmup_error r exec]
+        set script_err [mmup_error r eval {return server.call('mmnextid', 'ids')} 0]
+        set other_err [mmup_error r eval {return server.call('mmnextidx', 'ids')} 0]
+        assert_equal [string map {mmnextidx mmnextid} $other_err] $script_err
+        assert_equal 0 [r dbsize]
+    }
 }

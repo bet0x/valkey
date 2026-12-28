@@ -64,17 +64,20 @@ start_server {} {
     }
 
     test {MULTIMASTER ADD and REMOVE need multi-master yes} {
-        assert_error {*MULTIMASTER ADD requires multi-master yes*} {$A multimaster add $host $B_port}
-        assert_error {*MULTIMASTER REMOVE requires multi-master yes*} {$A multimaster remove $host $B_port}
+        assert_error {ERR unknown command 'multimaster'*} {$A multimaster add $host $B_port}
+        assert_error {ERR unknown command 'multimaster'*} {$A multimaster remove $host $B_port}
         assert_error {*wrong number of arguments for 'replicaof' command*} {$A replicaof add $host $B_port}
-        assert_error {*wrong number of arguments*} {$A multimaster add $host}
-        assert_error {*unknown subcommand*} {$A multimaster join $host $B_port}
-        assert_match {*ADD <host> <port>*} [$A multimaster help]
     }
 
     foreach n $all {
         $n config set active-replica yes
         $n config set multi-master yes
+    }
+
+    test {MULTIMASTER: arity, subcommands and help with multi-master yes} {
+        assert_error {*wrong number of arguments*} {$A multimaster add $host}
+        assert_error {*unknown subcommand*} {$A multimaster join $host $B_port}
+        assert_match {*ADD <host> <port>*} [$A multimaster help]
     }
 
     test {MULTIMASTER ADD and REMOVE are the same as REPLICAOF ADD and REMOVE} {

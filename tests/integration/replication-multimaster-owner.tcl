@@ -323,7 +323,14 @@ start_server {tags {"repl external:skip"} overrides {save {}}} {
         r config set multi-master-key-owner {}
     }
 
-    test {MMNEXTID without multi-master: the tag of the node in the low 32 bits} {
+    test {MMNEXTID without multi-master: an unknown command, as upstream} {
+        assert_error {ERR unknown command 'mmnextid', with args beginning with: 'ids'} {r mmnextid ids}
+        assert_equal 0 [r exists ids]
+    }
+
+    test {MMNEXTID: the tag of the node in the low 32 bits} {
+        r config set active-replica yes
+        r config set multi-master yes
         set id [r mmnextid ids]
         set field [r hkeys ids]
         assert_equal [expr 0x$field] [expr {$id & 0xffffffff}]

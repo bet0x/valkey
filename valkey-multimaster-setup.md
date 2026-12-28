@@ -794,8 +794,11 @@ The reply is a map with two fields; integers are integers. RESP2 gives each map 
   `mm_clock_sent` and the `mm_*_unsupported` flags. The fields have the meaning of the `master_<n>` fields above.
 - `origins`: one map for each `mm_origin_<n>` line: `id`, `direct`, `clock`, `cover`, `age`, `digest`, `retiring`.
 
-With `multi-master no` the command gives the error `MULTIMASTER PEERS requires multi-master yes`, as
-`MULTIMASTER FORGET`. Example (node A of a mesh of 3, RESP3, shortened):
+With `multi-master no` (no `active-replica yes` and `multi-master yes` in the config) `MULTIMASTER` and each of its
+subcommands do not exist: the reply is the reply of upstream Valkey to a command that it does not know
+(`ERR unknown command 'multimaster', with args beginning with: ...`), also in a transaction (`EXECABORT`) and from a
+script or a module. A node of a cluster with the config that is not active (a replica) gives
+`MULTIMASTER PEERS requires multi-master yes`, as `MULTIMASTER FORGET`. Example (node A of a mesh of 3, RESP3, shortened):
 
 ```
 1# "links" =>
@@ -1037,7 +1040,7 @@ allowed in cluster mode: there each node removes the old ID at once (no relay).
    cached cardinality of a HyperLogLog) goes only to the plain replicas of the node, as upstream, not to the peers.
 17. Unique values from more than one node (see note 12): two opt-in ways.
    - Owned keys: set `multi-master-owned-keys` (glob patterns, for example `id:* seq:*`) on all nodes, `multi-master-key-owner self` on one node (the owner) and `multi-master-key-owner <host>:<port>` of the owner on the other nodes. In cluster mode the value on the other clusters is the entry of `multi-master-peers` of the owner cluster, and the owner of a key is the primary of its slot in that cluster. A node that is not the owner sends each write of an owned key to the owner (a connection with `primaryuser`/`primaryauth`) and replies with the reply of the owner: INCR gives unique and consecutive values. If the owner is not reachable, or gives no reply in `multi-master-owner-timeout` milliseconds (default 5000), the client gets `-MMOWNERDOWN` or `-MMOWNERTIMEOUT` (the command can have run on the owner). A write of owned keys in MULTI, a script, a function or a module call on a node that is not the owner, and a command with owned and other keys, get `-MMOWNER`. Reads use the local value. To move the owner, stop the writes on the old owner, wait until the new owner has its writes, then change `multi-master-key-owner` on all nodes. `mm_owner_conflicts` on the owner counts writes of owned keys from other nodes (a configuration that is not the same on all nodes).
-   - `MMNEXTID <key>`: an ID from the counter of this node in the hash `<key>` (field: the stream tag of the node, 8 hex digits): `counter * 2^32 + tag`. Always available, also without a link; unique, but not consecutive. It goes to the peers as `HINCRBY` of the field of the node. It gives an error when another origin has the same stream tag (`mm_stream_tag_conflicts`).
+   - `MMNEXTID <key>`: an ID from the counter of this node in the hash `<key>` (field: the stream tag of the node, 8 hex digits): `counter * 2^32 + tag`. Always available on a multi-master node, also without a link; unique, but not consecutive. It goes to the peers as `HINCRBY` of the field of the node. It gives an error when another origin has the same stream tag (`mm_stream_tag_conflicts`). With `multi-master no` in the config it does not exist, as on upstream Valkey (`ERR unknown command 'mmnextid', ...`), and it changes no data.
 18. Automatic mesh (`multi-master-auto-mesh yes`, standalone mode only). Each node keeps a table of the members (one entry for each origin ID, state member or removed, with a last-writer-wins clock) in `mm-mesh.local` in its `dir`, and sends it on its forward links one time each second (`INFO multimaster`: `mm_auto_mesh_members`, `mm_auto_mesh_removed`, `mm_auto_mesh_<n>`).
    - Join: `MULTIMASTER ADD` of one node of the mesh on the new node, or of the new node on one node of the mesh.
    - Leave: `MULTIMASTER REMOVE <host> <port>` of a node on one node removes it on all nodes, also on nodes that are down at that time (when they connect again). The removed node removes its upstreams and does not come back by itself, also after a restart with a new origin ID (no RDB): a member at the address of a removed node with an older clock is removed too. `REPLICAOF NO ONE` on a node removes the node from the mesh.

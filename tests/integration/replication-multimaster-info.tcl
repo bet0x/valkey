@@ -190,11 +190,11 @@ start_server {overrides {save {}}} {
         }
     }
 
-    test {MM PEERS: refused on a node with multi-master no, as MULTIMASTER FORGET} {
+    test {MM PEERS: an unknown command on a node with multi-master no, as MULTIMASTER FORGET} {
         start_server {overrides {save {}}} {
             set plain [srv 0 client]
-            assert_error {*MULTIMASTER PEERS requires multi-master yes*} {$plain multimaster peers}
-            assert_error {*MULTIMASTER FORGET requires multi-master yes*} {$plain multimaster forget 0123456789012345678901234567890123456789}
+            assert_error {ERR unknown command 'multimaster', with args beginning with: 'peers'} {$plain multimaster peers}
+            assert_error {ERR unknown command 'multimaster', with args beginning with: 'forget'*} {$plain multimaster forget 0123456789012345678901234567890123456789}
         }
     }
 
