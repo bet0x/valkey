@@ -29981,14 +29981,20 @@ long long addReplyReplicationBacklog(client *c, long long offset) {
     return server.repl_backlog->histlen - skip;
 }
 
-/* Read one byte from the replication backlog at absolute replication offset.
- * Returns C_OK if the byte exists in backlog history, else C_ERR. */
+/* Read one byte from the replication backlog at absolute replication offset (the search starts at the block of the
+ * index before the offset). Returns C_OK if the byte exists in backlog history, else C_ERR. */
 static int replicationBacklogByteAtOffset(long long offset, unsigned char *out) {
     if (out == NULL || server.repl_backlog == NULL) return C_ERR;
     if (offset < server.repl_backlog->offset) return C_ERR;
     if (offset >= server.repl_backlog->offset + server.repl_backlog->histlen) return C_ERR;
 
     listNode *node = server.repl_backlog->ref_repl_buf_node;
+    uint64_t encoded_offset = htonu64(offset);
+    raxIterator ri;
+    raxStart(&ri, server.repl_backlog->blocks_index);
+    raxSeek(&ri, "<=", (unsigned char *)&encoded_offset, sizeof(uint64_t));
+    if (raxNext(&ri)) node = ri.data;
+    raxStop(&ri);
     while (node != NULL) {
         replBufBlock *o = listNodeValue(node);
         long long block_start = o->repl_offset;
@@ -30056,7 +30062,9 @@ int replicationSetupReplicaForFullResync(client *replica, long long offset) {
  *
  * On success return C_OK; otherwise, C_ERR is returned and we proceed
  * with the usual full resync.
- * The requested offset must be at the start of a command in the backlog, else the replica cannot parse the stream. */
+ * On a node with active-replica, or whose stream has the frames of a multi-master primary (mm_primary_rules), the
+ * requested offset must be at the start of a command in the backlog, else the replica cannot parse the stream. A plain
+ * node accepts each offset of the backlog, as upstream Valkey. */
 int primaryTryPartialResynchronization(client *c, long long psync_offset) {
     long long psync_len;
     char *primary_replid = objectGetVal(c->argv[1]);
@@ -30121,7 +30129,7 @@ int primaryTryPartialResynchronization(client *c, long long psync_offset) {
     }
 
     long long backlog_end = server.repl_backlog->offset + server.repl_backlog->histlen;
-    if (psync_offset < backlog_end) {
+    if (psync_offset < backlog_end && (server.active_replica || server.mm_primary_rules)) {
         unsigned char first_byte = 0;
         if (replicationBacklogByteAtOffset(psync_offset, &first_byte) != C_OK || first_byte != '*') {
             serverLog(LL_NOTICE,

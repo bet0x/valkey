@@ -89,6 +89,20 @@ start_server {overrides {save {}}} {
         assert_equal $want [mmup_rdb_aux [get_base_aof_path $primary]]
         $primary config set appendonly no
     }
+
+    test {MM off upstream: PSYNC at an offset inside a command continues, as upstream} {
+        set off [status $primary master_repl_offset]
+        $primary set k v
+        wait_for_ofs_sync $primary $replica
+        set replid [status $primary master_replid]
+        set s [socket $primary_host $primary_port]
+        fconfigure $s -translation binary
+        puts -nonewline $s "PSYNC $replid [expr {$off + 3}]\r\n"
+        flush $s
+        set line [string trimright [gets $s] "\r"]
+        close $s
+        assert_match {+CONTINUE*} $line
+    }
 }
 }
 
