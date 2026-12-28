@@ -3437,6 +3437,37 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
         r del o:kf o:kf-seq
     }
 
+    test {MM ops: the fold of a long log in the cron runs each newer INCREX at its clock, so a TTL before now does not delete the key} {
+        set t [expr {[clock microseconds] - 5000000}]
+        set at [expr {$t / 1000 + 1000}]
+        set kfs [list [list o:kx "$t SET KEY 0"]]
+        for {set i 1} {$i <= 30} {incr i} {
+            if {$i <= 22} {
+                lappend kfs [list o:kx "[expr {$t + 10 * $i}] OP INCRBY 1"]
+            } else {
+                lappend kfs [list o:kx "[expr {$t + 10 * $i}] OP INCREX BYINT 1 PXAT $at"]
+            }
+        }
+        lappend kfs [list o:kx "[expr {$t + 400}] OP INCREX BYINT 1 PERSIST"]
+        mmo_apply_one_batch $kfs
+        assert_equal {string 31 -1} [mmo_value r o:kx]
+        set folds [status r mm_ops_key_folds]
+        set direct [status r mm_ops_key_folds_direct]
+        r config set multi-master-ops-key-max-entries 20
+        mmo_apply $peer o:kx [list "[expr {$t + 500}] OP INCRBY 1"]
+        wait_for_condition 50 100 {
+            [status r mm_ops_key_folds] == $folds + 1
+        } else {
+            fail "no fold"
+        }
+        r config set multi-master-ops-key-max-entries 100000
+        assert_equal $direct [status r mm_ops_key_folds_direct]
+        assert_equal {string 32 -1} [mmo_value r o:kx]
+        assert_equal OK [r debug mm-digest-check]
+        assert_equal OK [r debug mm-ops-check]
+        r del o:kx
+    }
+
     test {MM ops: the fold of a string log without a TTL keeps the newer entries without a rewind} {
         set t [expr {[clock microseconds] - 5000000}]
         set frames [list "$t SET KEY base"]

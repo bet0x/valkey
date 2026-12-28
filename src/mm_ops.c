@@ -1369,12 +1369,18 @@ static void mmoCaptureElement(serverDb *db, robj *key, mmoEntry *en) {
 
 typedef struct mmoCtx {
     mstime_t snapshot;
+    int unit;
 } mmoCtx;
 
 /* Internal writes of the log run at the time of their entry, without lazy expire (expired keys are handled by
- * mmoRun()), without propagation, and are not partial writes of a client. */
+ * mmoRun()), without propagation, and are not partial writes of a client. call() sets the command time to the time
+ * now when no execution unit is open, so out of a unit (the cron, the steps of a merge) the write opens its own unit
+ * first: the command time stays the clock of the entry, and a TTL before now but after the entry does not delete the
+ * key on this node only. */
 static void mmoBegin(mmoCtx *ctx, uint64_t ts) {
     ctx->snapshot = server.cmd_time_snapshot;
+    ctx->unit = server.execution_nesting == 0;
+    if (ctx->unit) enterExecutionUnit(1, 0);
     server.cmd_time_snapshot = (mstime_t)(ts / 1000);
     mmo.applying++;
     server.rreplay_exec_depth++;
@@ -1386,6 +1392,10 @@ static void mmoEnd(mmoCtx *ctx) {
     server.rreplay_exec_depth--;
     mmo.applying--;
     server.cmd_time_snapshot = ctx->snapshot;
+    if (ctx->unit) {
+        exitExecutionUnit();
+        postExecutionUnitOperations();
+    }
 }
 
 /* Run a command on a fake client with no propagation. Return 1 if it changed the data set. argv is not owned: an
@@ -6240,7 +6250,8 @@ void mmOpsFoldPayload(robj *payload) {
  * the value at the clock of the fold, fold it (replicationMMFold()), apply the newer entries again and send the result to
  * the AOF and the replicas (the fold goes there as a write of the full key). The newer entries of a plain string stay
  * without a rewind (mmoFoldDirect()). A partial write that is not newer than the fold and comes later is lost on all
- * nodes. */
+ * nodes. The changes of the fold are one execution unit, as in mmoFoldDirect(): each entry runs at its own clock
+ * (mmoBegin()), and the digests see only the change of the clocks of the key. */
 static void mmoFoldOlder(mmoKey *k, size_t pos) {
     uint64_t ts = mmoAt(k, pos - 1)->ts;
     pos = mmoFirstNotOlder(k, ts + 1);
@@ -6248,6 +6259,8 @@ static void mmoFoldOlder(mmoKey *k, size_t pos) {
         mmoFoldDirect(k, pos, ts);
         return;
     }
+    int unit = server.execution_nesting == 0;
+    if (unit) enterExecutionUnit(1, 0);
     int dbid = k->dbid;
     robj *key = k->key;
     incrRefCount(key);
@@ -6271,6 +6284,10 @@ static void mmoFoldOlder(mmoKey *k, size_t pos) {
         zfree(e);
     }
     decrRefCount(key);
+    if (unit) {
+        exitExecutionUnit();
+        postExecutionUnitOperations();
+    }
 }
 
 /* The logs of string keys above multi-master-ops-key-max-entries: fold the older entries of each, so it keeps half of the

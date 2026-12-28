@@ -1308,6 +1308,32 @@ mm_start_two_clusters 2 0 2 0 {tags {"repl external:skip cluster"}} {
     $cb close
 } 0
 
+# Two clusters of one node with a log of INCREX writes on one side: the merge at the first contact runs in the cron.
+mm_start_two_clusters 1 0 1 0 {tags {"repl external:skip cluster"}} {
+    test "MM cluster: a merge runs each kept INCREX at its clock, so a TTL before now does not delete the key" {
+        R 0 DEBUG MM-GC-PAUSE 1
+        R 1 DEBUG MM-GC-PAUSE 1
+        R 0 SET ix 0
+        for {set i 0} {$i < 5} {incr i} {
+            R 0 INCREX ix BYINT 1 PX 300
+        }
+        R 0 INCREX ix BYINT 1 PERSIST
+        assert_equal {6 -1} [list [R 0 GET ix] [R 0 PTTL ix]]
+        assert_morethan [s 0 mm_ops_entries] 5
+        after 500
+        set merges [s 0 mm_cluster_merges]
+        mm_two_clusters_connect 1 0 1 0
+        wait_for_condition 200 100 {
+            [s 0 mm_cluster_merges] > $merges && [s 0 mm_cluster_merge] eq "none" && [s -1 mm_cluster_merge] eq "none"
+        } else {
+            fail "the nodes did not merge at the first contact: [s 0 mm_cluster_merge]"
+        }
+        assert_equal {6 -1} [list [R 0 GET ix] [R 0 PTTL ix]]
+        wait_for_condition 100 100 {[R 1 GET ix] eq {6}} else {fail "the key did not reach the peer: [R 1 GET ix]"}
+        assert_equal -1 [R 1 PTTL ix]
+    }
+} 0
+
 # The XOR of the clock digests (mm_digest) of the nodes idxs (R index). Each key clock is on one primary of a cluster, so
 # the XOR of the primaries of one cluster is the same as the XOR of the primaries of the other cluster.
 proc mm_xor_digest {idxs} {
