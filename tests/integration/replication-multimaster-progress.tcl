@@ -248,6 +248,44 @@ start_server {overrides {save {}}} {
         assert_equal 0 [dict size [mm_progress $nodeA $idB]]
     }
 
+    test {MM progress: REPLICAOF REMOVE before the first heartbeat reply of a new link forgets the progress of the upstream} {
+        $nodeA replicaof add $nodeB_host $nodeB_port
+        $nodeB replicaof add $nodeA_host $nodeA_port
+        wait_for_condition 100 100 {
+            [mm_upstream_field $nodeA origin] eq $idB && [dict size [mm_progress $nodeA $idB]] > 0
+        } else {
+            fail "A has no progress of B: [mm_progress $nodeA $idB]"
+        }
+        # A -> B only: the progress of B on A stays while A has B as upstream.
+        $nodeB replicaof remove $nodeA_host $nodeA_port
+        wait_for_condition 50 100 {
+            [lsearch [split [$nodeA client list] "\n"] {*cmd=rreplay*}] < 0 &&
+            [lsearch [split [$nodeA client list] "\n"] {*cmd=replconf*}] < 0
+        } else {
+            fail "the link of B to A did not close: [$nodeA client list]"
+        }
+        assert_morethan [dict size [mm_progress $nodeA $idB]] 0
+        # The link of A to B connects again while B does not reply: A does not know the origin ID of B on it.
+        set line [lsearch -inline [split [$nodeB client list] "\n"] {*cmd=replconf*}]
+        if {$line eq {}} {set line [lsearch -inline [split [$nodeB client list] "\n"] {*cmd=rreplay*}]}
+        assert {[regexp {id=([0-9]+)} $line -> linkid]}
+        set connects [count_log_message -2 "Connected multi-master peer forwarding link"]
+        set rd [valkey_deferring_client -1]
+        $rd write [format_command client kill id $linkid][format_command debug sleep 3]
+        $rd flush
+        wait_for_condition 50 20 {
+            [count_log_message -2 "Connected multi-master peer forwarding link"] > $connects
+        } else {
+            fail "the link of A to B did not connect again"
+        }
+        assert {[mm_upstream_field $nodeA origin] ne $idB}
+        $nodeA replicaof remove $nodeB_host $nodeB_port
+        assert_equal 0 [dict size [mm_progress $nodeA $idB]]
+        $rd read
+        $rd read
+        $rd close
+    }
+
     test {MM progress: a 3-node closed mesh does not relay and removes tombstones} {
         set nodes [list $nodeA $nodeB $nodeC]
         set hosts [list $nodeA_host $nodeB_host [srv 0 host]]

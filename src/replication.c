@@ -1784,20 +1784,23 @@ static int mmOriginProgressKeepUnlinked(sds origin);
 
 /* Free a link. Outside cluster mode the progress of the origin of the upstream goes too, except while a forward link of
  * that origin is connected to this node: the origin still sends its frames, so the progress stays until its last link
- * stops (mmOriginPeerLinkClosed()). In cluster mode it stays: the
+ * stops (mmOriginPeerLinkClosed()). The origin is the origin ID of the link, else the last one that the upstream told
+ * (upstreamRuntimeFlowPeer()): a new link knows it only at the reply to its first heartbeat. In cluster mode it stays: the
  * link of the other direction (the frames of the origin to this node) is not this link, and the origin can still have
  * frames in flight to this node. It goes with REPLCONF mm-unlink or after mvcc-tombstone-max-age (mmOriginProgressCron()). */
 static void upstreamRuntimeRelayHoldEnd(valkeyUpstreamRuntime *runtime);
 static void mmOriginProgressRemove(sds origin);
+static sds upstreamRuntimeFlowPeer(valkeyUpstreamRuntime *rt);
 
 static void freeUpstreamRuntimeEntry(valkeyUpstreamRuntime *runtime) {
     if (runtime == NULL) return;
     mmUpstreamRemovedNote(runtime);
     mmClusterForgetRuntime(runtime);
     disconnectUpstreamForwardingLink(runtime, 1);
-    if (runtime->peer_origin_id && !mmOriginProgressKeepUnlinked(runtime->peer_origin_id)) {
-        mmCoverForgetOrigin(runtime->peer_origin_id);
-        if (!mmClusterProto()) mmOriginProgressRemove(runtime->peer_origin_id);
+    sds origin = upstreamRuntimeFlowPeer(runtime);
+    if (origin && !mmOriginProgressKeepUnlinked(origin)) {
+        mmCoverForgetOrigin(origin);
+        if (!mmClusterProto()) mmOriginProgressRemove(origin);
     }
     sdsfree(runtime->peer_origin_id);
     sdsfree(runtime->mm_flow_peer);
@@ -2367,7 +2370,8 @@ static listNode *mmRemovedUpstreamFind(const char *host, int port) {
 /* The entry of an upstream goes (freeUpstreamRuntimeEntry()). Note its origin ID and the process of it that asked for a
  * fresh data-from clock, so that an ADD of the same address later (mmUpstreamReaddTake()) is not taken as a new upstream
  * or as a new process of it: that upstream has the writes of this node up to the removal, and the frames that the removal
- * lost are a hole of the new link (spec 007 D14). No note (an ADD later is a new upstream, as before) if the origin ID is
+ * lost are a hole of the new link (spec 007 D14). The origin ID is the one of the link, else the last one that the
+ * upstream told (upstreamRuntimeFlowPeer()). No note (an ADD later is a new upstream, as before) if the origin ID is
  * not known, or a request to merge from this node is not done (a first contact, lost frames, a restart merge, a merge
  * push): the upstream can lack writes of this node that only a merge brings. Not in cluster mode, not for a writer link. */
 static void mmUpstreamRemovedNote(valkeyUpstreamRuntime *runtime) {
@@ -2375,7 +2379,7 @@ static void mmUpstreamRemovedNote(valkeyUpstreamRuntime *runtime) {
     listNode *ln = mmRemovedUpstreamFind(runtime->host, runtime->port);
     if (ln) listDelNode(mm_removed_upstreams, ln);
     if (!server.active_replica || !server.multi_master || mmClusterProto() || server.mm_restart_repair != 0) return;
-    sds origin = runtime->readd ? runtime->readd_origin : runtime->peer_origin_id;
+    sds origin = runtime->readd ? runtime->readd_origin : upstreamRuntimeFlowPeer(runtime);
     if (origin == NULL || runtime->first_contact || runtime->repair_pending || runtime->repair_unsent ||
         runtime->replay_fullsync_required || runtime->merge_push || runtime->restart_merge)
         return;
