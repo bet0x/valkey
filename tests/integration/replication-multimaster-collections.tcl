@@ -1024,3 +1024,55 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
     }
 }
 }
+
+# A plain replica of a multi-master node has the key clocks and element clocks of its primary. A full sync replaces
+# them: with replica-lazy-flush the old tables go to the lazy free thread, without it they are freed at once.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes repl-diskless-sync-delay 0}} {
+start_server {overrides {save {}}} {
+    set P [srv -1 client]
+    set R [srv 0 client]
+    $R replicaof [srv -1 host] [srv -1 port]
+    wait_for_condition 100 100 {
+        [status $R master_link_status] eq {up}
+    } else {
+        fail "the replica did not connect"
+    }
+
+    proc mm_replica_full_sync {P R} {
+        set full [status $P sync_full]
+        $P debug change-repl-id
+        $P client kill type replica
+        wait_for_condition 100 100 {
+            [status $P sync_full] > $full && [status $R master_link_status] eq {up}
+        } else {
+            fail "no full sync of the replica"
+        }
+        wait_for_ofs_sync $P $R
+    }
+
+    test {MM: a full sync of a plain replica frees its old key clocks and element clocks in the lazy free thread} {
+        for {set i 0} {$i < 2000} {incr i} { $P hset c:rs$i f1 v1 f2 v2 }
+        wait_for_ofs_sync $P $R
+        assert_morethan_equal [status $R mvcc_key_elems_entries] 2000
+        assert_morethan_equal [status $R mvcc_key_clock_entries] 2000
+        foreach {flush lazy} {yes 1 no 0} {
+            $R config set replica-lazy-flush $flush
+            set f [status $R mvcc_key_elems_lazy_frees]
+            set l [status $R lazyfreed_objects]
+            mm_replica_full_sync $P $R
+            assert_equal [expr {$f + $lazy}] [status $R mvcc_key_elems_lazy_frees] "lazy frees with replica-lazy-flush $flush"
+            if {$lazy} {
+                wait_for_condition 100 50 {
+                    [status $R lazyfreed_objects] >= $l + 6000
+                } else {
+                    fail "the lazy free thread did not free the old tables: [status $R lazyfreed_objects] $l"
+                }
+            }
+            assert_equal [$P debug digest] [$R debug digest]
+            assert_equal [status $P mvcc_key_elems_entries] [status $R mvcc_key_elems_entries]
+            assert_equal [status $P mvcc_key_clock_entries] [status $R mvcc_key_clock_entries]
+        }
+        $R config set replica-lazy-flush yes
+    }
+}
+}

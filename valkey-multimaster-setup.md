@@ -592,7 +592,9 @@ Other fields (among others):
   tables (more than 64 entries) went to the lazy free thread: the GC, and a delete or a write of the full key (`DEL`,
   `UNLINK`, `SET` over a hash, a flush, a merge that takes the peer value) with the rule of the free of the value
   (`UNLINK` always, `DEL` with `lazyfree-lazy-user-del`, a flush with its `ASYNC`/`SYNC` option or
-  `lazyfree-lazy-user-flush`, other writes and peer flushes with `lazyfree-lazy-server-del`)
+  `lazyfree-lazy-user-flush`, other writes and peer flushes with `lazyfree-lazy-server-del`). A full sync of a plain
+  replica frees its old key clock and element tables as a whole with the rule of its old data (`replica-lazy-flush`,
+  always with `repl-diskless-load swapdb`); this counts one
 - `mm_list_gc_visited`, `mm_list_gc_step_max`, `mm_list_gc_state_resumes`, `mm_list_gc_big_states`,
   `mm_list_gc_lazy_frees`: the GC of list state (tombstones, set clocks and pending sets of the list IDs) scans a list
   with more than 1024 such entries in steps (a cursor in its tables, the time limit of the GC in each step), and does

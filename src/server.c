@@ -8751,7 +8751,7 @@ void loadDataFromDisk(void) {
                 replicationApplyRdbConfiguredUpstreams(&rsi);
                 replicationApplyRdbUpstreamRuntimeState(&rsi);
                 replicationApplyRdbOrigin(&rsi);
-                replicationApplyRdbMVCCState(&rsi);
+                replicationApplyRdbMVCCState(&rsi, 0);
                 replicationMMCoverLoad(&rsi, 0, 1);
                 replicationApplyRdbRReplaySeen(&rsi);
                 replicationMMClusterApplyRdb(&rsi);

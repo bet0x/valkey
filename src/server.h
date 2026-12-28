@@ -4358,7 +4358,7 @@ void replicationMMNodeRead(void);
 void replicationMMNoteLoadedOrigin(const rdbSaveInfo *rsi);
 void replicationMMStateFilesFlush(void);
 void replicationInitOrigin(void);
-void replicationApplyRdbMVCCState(const rdbSaveInfo *rsi);
+void replicationApplyRdbMVCCState(const rdbSaveInfo *rsi, int lazy);
 void replicationMergeRdbMVCCState(rdbSaveInfo *rsi);
 sds replicationMMAppliedAux(void);
 sds replicationMMSeenAux(void);

@@ -3784,13 +3784,17 @@ static void mmAofMarkSeen(sds state);
 static void mmAofDataCoverLoad(sds value);
 static void mmAofDataCoverRecordAgain(void);
 static void mmCachePrimaryFromStream(const rdbSaveInfo *rsi);
+static int mvccStateTablesFree(void);
 
-/* Replace the MVCC state with the state of the RDB: key clocks, tie-breaks, flush clocks and element clocks. */
-static void mvccApplyRdbState(const rdbSaveInfo *rsi) {
+/* Replace the MVCC state with the state of the RDB: key clocks, tie-breaks, flush clocks and element clocks. With lazy
+ * the old key clock and element tables go to the lazy free thread when large (mvccStateTablesFree()). */
+static void mvccApplyRdbState(const rdbSaveInfo *rsi, int lazy) {
     if (server.mvcc_key_clock == NULL) return;
 
-    mvccKcEmpty(server.mvcc_key_clock);
-    if (server.mvcc_key_elems) dictEmpty(server.mvcc_key_elems, NULL);
+    if (!lazy || !mvccStateTablesFree()) {
+        mvccKcEmpty(server.mvcc_key_clock);
+        if (server.mvcc_key_elems) dictEmpty(server.mvcc_key_elems, NULL);
+    }
     if (server.mvcc_db_flush_clock) memset(server.mvcc_db_flush_clock, 0, sizeof(uint64_t) * server.dbnum);
     mvccResetSlotFlushClocks();
     server.mvcc_clock = 0;
@@ -3817,13 +3821,14 @@ static void mvccApplyRdbState(const rdbSaveInfo *rsi) {
     mvccLoadRdbElemsAndFlush(rsi, 0);
 }
 
-/* Replace the MVCC state and the processed replay ids with the state of the RDB. */
-void replicationApplyRdbMVCCState(const rdbSaveInfo *rsi) {
+/* Replace the MVCC state and the processed replay ids with the state of the RDB. With lazy (a full sync of a plain
+ * replica, with the rule of the free of its old data) the large old tables go to the lazy free thread. */
+void replicationApplyRdbMVCCState(const rdbSaveInfo *rsi, int lazy) {
     server.mm_primary_rules = rsi ? rsi->mm_rules : 0;
     replicationMMUpdateContentTracking();
     mmListClear();
     mmOpsClear();
-    mvccApplyRdbState(rsi);
+    mvccApplyRdbState(rsi, lazy);
     mvccLoadRdbListStates(rsi);
     mvccLoadRdbOpsStates(rsi);
     mvccLoadRdbGcMarks(rsi);
@@ -12456,20 +12461,28 @@ static void mvccClockDictValDestructor(void *val) {
 static void mvccGroupClocksRelease(mvccKeyElems *e);
 static uint32_t mvccStreamLastPrune(mvccKeyElems *e, uint64_t ts, const char *tie_break, int below);
 
-static void mvccKeyElemsDestructor(void *val) {
-    mvccKeyElems *e = val;
+/* Free e and all its tables without a change of the counters of the node: only memory, so the lazy free thread can
+ * run it (mvccStateTablesFree()). */
+static void mvccKeyElemsMemFree(mvccKeyElems *e) {
     zfree(e->key.tie_break);
     zfree(e->reset.tie_break);
     zfree(e->meta.tie_break);
     zfree(e->value.tie_break);
     if (e->elems) dictRelease(e->elems);
-    mvccGroupClocksRelease(e);
-    mvccStreamLastPrune(e, 0, NULL, 0);
+    if (e->groups) dictRelease(e->groups);
+    for (uint32_t i = 0; i < e->nlasts; i++) zfree(e->lasts[i].clock.tie_break);
     zfree(e->lasts);
     if (e->fttl) dictRelease(e->fttl);
     for (uint32_t i = 0; i < e->nprev; i++) zfree(e->prev[i].clock.tie_break);
     zfree(e->prev);
     zfree(e);
+}
+
+static void mvccKeyElemsDestructor(void *val) {
+    mvccKeyElems *e = val;
+    mvccGroupClocksRelease(e);
+    mvccStreamLastPrune(e, 0, NULL, 0);
+    mvccKeyElemsMemFree(e);
 }
 
 static void mvccElemClockEntryFree(void *entry) {
@@ -12486,6 +12499,13 @@ static void mvccKeyElemsEntryFree(void *entry) {
     zfree(de);
 }
 
+static void mvccKeyElemsMemEntryFree(void *entry) {
+    dictEntry *de = entry;
+    sdsfree(dictGetKey(de));
+    mvccKeyElemsMemFree(dictGetVal(de));
+    zfree(de);
+}
+
 static dictType mvccElemClockDictType = {
     .entryGetKey = dictEntryGetKey,
     .hashFunction = dictSdsHash,
@@ -12497,6 +12517,12 @@ static dictType mvccKeyElemsDictType = {
     .hashFunction = dictSdsHash,
     .keyCompare = dictSdsKeyCompare,
     .entryDestructor = mvccKeyElemsEntryFree,
+};
+static dictType mvccKeyElemsMemDictType = {
+    .entryGetKey = dictEntryGetKey,
+    .hashFunction = dictSdsHash,
+    .keyCompare = dictSdsKeyCompare,
+    .entryDestructor = mvccKeyElemsMemEntryFree,
 };
 
 static void mvccFieldTtlEntryFree(void *entry) {
@@ -14454,6 +14480,54 @@ static void mvccKeyElemsEmpty(mvccKeyElems *e, int lazy, int fttl, int keep) {
     if (async) mvcc_elems_lazy_frees++;
 }
 
+static dict *mvcc_peer_elems;
+static void mvccGcElemsBigClear(void);
+
+/* Free the slot sets of a key clock or element table (an array of CLUSTER_SLOTS sets of key pointers). */
+static void mvccSlotSetsFree(void *ptr) {
+    hashtable **sets = ptr;
+    for (int slot = 0; slot < CLUSTER_SLOTS; slot++)
+        if (sets[slot]) hashtableRelease(sets[slot]);
+    zfree(sets);
+}
+
+/* Hand the slot sets *sets to the lazy free thread when large (freeMemAsync()) and clear them. */
+static void mvccSlotSetsFreeAsync(hashtable ***sets) {
+    if (*sets == NULL) return;
+    size_t effort = 0;
+    for (int slot = 0; slot < CLUSTER_SLOTS; slot++)
+        if ((*sets)[slot]) effort += hashtableSize((*sets)[slot]);
+    freeMemAsync(mvccSlotSetsFree, *sets, effort);
+    *sets = NULL;
+}
+
+/* Put new empty key clock and element tables in place of the tables of the node, and free the old tables and their
+ * slot sets in the lazy free thread when large (freeDictAsync()): a full sync of a plain replica freed all key clocks
+ * and element clocks of its old data in the event loop, also after a load that served clients (swapdb). The old tables
+ * get table types that free only memory: the stream counters of their element entries go to 0 now. Only without a
+ * table of peer element entries (no merge), as these counters also count them. Return 0 if the tables stay. */
+static int mvccStateTablesFree(void) {
+    if (mvcc_peer_elems != NULL) return 0;
+    dict *kc = server.mvcc_key_clock;
+    hashtableSetType(kc, &mvccKeyClockLoadDictType);
+    server.mvcc_key_clock = replicationMMKeyClockTableCreate(0);
+    freeDictAsync(kc);
+    mvccSlotSetsFreeAsync(&mvcc_slot_clocks);
+    mvccGcKeyClockScanRestart();
+    if (server.mvcc_key_elems) {
+        dict *elems = server.mvcc_key_elems;
+        server.mvcc_key_elems = NULL;
+        hashtableSetType(elems, &mvccKeyElemsMemDictType);
+        if (freeDictAsync(elems)) mvcc_elems_lazy_frees++;
+        mvccSlotSetsFreeAsync(&mvcc_slot_elems);
+        server.mm_stream_group_clocks = 0;
+        server.mm_stream_last_ids = 0;
+        mvcc_gc.elems_cursor = 0;
+        mvccGcElemsBigClear();
+    }
+    return 1;
+}
+
 /* Remove the element entry of the key mk: the GC, an entry that a change of the key clock made stale
  * (mvccGetKeyElems()), or the entry of a key that a write replaced (mvccDropKeyElems(), lazy as the free of its value).
  * Large tables go to the lazy free thread with lazy (mvccKeyElemsEmpty()). */
@@ -16370,7 +16444,7 @@ void replicationMMAofBaseLoaded(const rdbSaveInfo *rsi) {
         replicationApplyRdbOrigin(rsi);
     else if (mm)
         mmFrameClockLoadRdb(rsi);
-    replicationApplyRdbMVCCState(rsi);
+    replicationApplyRdbMVCCState(rsi, 0);
     replicationMMCoverLoad(rsi, 0, 1);
     replicationApplyRdbRReplaySeen(rsi);
 }
@@ -16403,7 +16477,7 @@ void replicationMMAofLoadStart(void) {
     mm_aof_mark = NULL;
     mm_aof_mark_last = 0;
     if (!server.active_replica || !server.multi_master) return;
-    replicationApplyRdbMVCCState(NULL);
+    replicationApplyRdbMVCCState(NULL, 0);
     if (mvcc_aof_dirty) dictEmpty(mvcc_aof_dirty, NULL);
 }
 
@@ -35954,7 +36028,7 @@ static int mmLoadedStateFound(void) {
  * later start with multi-master does not take the old state back. */
 void replicationMMLoadDropState(int aof) {
     if (!mmLoadedStateFound()) return;
-    replicationApplyRdbMVCCState(NULL);
+    replicationApplyRdbMVCCState(NULL, 0);
     mm_gc_high = 0;
     server.mm_frame_clock = 0;
     mm_frame_clock_needed = mm_frame_clock_known = 0;
@@ -37108,7 +37182,8 @@ void replicaAfterLoadPrimaryRDB(connection *conn, rdbSaveInfo *rsi, int disk_bas
     if (server.active_replica && server.multi_master)
         replicationMergeRdbMVCCState(rsi);
     else
-        replicationApplyRdbMVCCState(rsi);
+        replicationApplyRdbMVCCState(rsi, server.repl_replica_lazy_flush ||
+                                              (!disk_based_sync && server.repl_diskless_load == REPL_DISKLESS_LOAD_SWAPDB));
     replicationMMCoverLoad(rsi, 1, 0);
     if (server.active_replica && server.multi_master && !mmClusterProto()) {
         mmDataFromFloorResolve();
