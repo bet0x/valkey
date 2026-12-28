@@ -463,8 +463,11 @@ void replicationMMStateFilesFlush(void) {
     while (atomic_load_explicit(&mm_state_jobs, memory_order_acquire) > 0) usleep(100);
 }
 
+/* Write the configured upstreams to repl-masters.local (no upstreams: remove the file). A node without active-replica
+ * and multi-master in the config does not touch the file, as upstream Valkey: a start with multi-master reads the
+ * upstreams of the last multi-master run. */
 static void persistConfiguredUpstreamsState(void) {
-    if (mm_upstreams_state_io_in_progress) return;
+    if (mm_upstreams_state_io_in_progress || !server.active_replica || !server.multi_master_config) return;
 
     const char *state_file = MM_UPSTREAMS_STATE_FILENAME;
     if (!server.multi_master || server.upstreams == NULL || listLength(server.upstreams) == 0) {

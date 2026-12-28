@@ -159,6 +159,18 @@ start_server {tags {"repl external:skip"} overrides {save {}}} {
         }
         assert_equal {PING {REPLCONF listening-port} {REPLCONF capa} {REPLCONF version} PSYNC} $names
     }
+
+    test {MM off upstream: REPLICAOF does not remove the file repl-masters.local} {
+        set path [file join [lindex [r config get dir] 1] repl-masters.local]
+        set fd [open $path w]
+        puts $fd "127.0.0.1|1"
+        close $fd
+        r replicaof 127.0.0.1 1
+        r replicaof no one
+        assert_equal 1 [file exists $path]
+        assert_equal "127.0.0.1|1\n" [mmup_file $path]
+        file delete $path
+    }
 }
 
 start_server {tags {"repl external:skip"} overrides {save {} appendonly yes}} {

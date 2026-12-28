@@ -2045,6 +2045,16 @@ A chain of clusters (section 10.2): cluster B relays between A and C
 | Cluster replicas that accept writes | Not available | Not implemented (T-121) | |
 | `active-replica yes`, `multi-master no` | Older active replica mode | Kept for compatibility, without the multi-master rules | Not for new setups |
 
+Plain Valkey (`multi-master no`, the default) is the same as upstream Valkey on the wire and in the files: the RDB has
+only the AUX fields of upstream (also the RDB of a full sync and the base of an AOF rewrite; a plain replica of a
+multi-master node keeps the multi-master fields); a replica sends the handshake of upstream (no `REPLCONF uuid`) and a
+primary answers `Unrecognized REPLCONF option: uuid`; the replication stream has only the writes (a transaction goes
+with `MULTI` and `EXEC` to the AOF and the replicas, no `REPLCONF mm-cover`); PSYNC continues from each offset of the
+backlog; `MMNEXTID` and `MULTIMASTER` are unknown commands; `REPLICAOF` takes only `<host> <port>` or `NO ONE`, and does
+not write or remove `repl-masters.local`. The RDB or AOF of a multi-master node loads on a primary as data only (the
+multi-master state is dropped). The other commands that multi-master adds stay in `COMMAND` (`COMMAND COUNT` is higher
+than on upstream).
+
 Rules for each multi-master topology:
 1. Each node has a different `multi-master-origin-id`, and the ID of a node does not change for the life of the node.
    Set it in the config of each node (`openssl rand -hex 20` makes one). Without it a node uses the ID of its RDB file
