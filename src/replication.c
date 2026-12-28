@@ -8437,8 +8437,10 @@ static int mmCoverStreamRelayNeeded(void) {
  * (mmCoverStreamRelayNeeded()), or at most each MM_COVER_STREAM_IDLE_MS: in an idle mesh only the heartbeats of the
  * origins raise the clocks, each replica gets them on the forward links, and the last claim stays true for it. A new
  * run, origin, epoch or tag goes at once. Not during a pause of the replication (a failover, a shutdown that waits for
- * the replicas): the replication offset must not change. */
+ * the replicas): the replication offset must not change. Not on a node without active-replica and multi-master: its
+ * stream is the stream of upstream Valkey. */
 static void mmCoverSendStreamClaim(void) {
+    if (!server.active_replica || !server.multi_master_config) return;
     int can = mmCoverCanClaim();
     if ((!can && mmClusterProto()) || (server.multi_master_no_forward && mmClusterProto()) || listLength(server.replicas) == 0) return;
     if (isPausedActions(PAUSE_ACTION_REPLICA)) return;

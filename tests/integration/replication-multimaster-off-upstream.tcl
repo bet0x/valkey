@@ -122,3 +122,21 @@ start_server {tags {"repl external:skip"} overrides {save {}}} {
         assert_equal 0 [r dbsize]
     }
 }
+
+start_server {tags {"repl external:skip"} overrides {save {} appendonly yes}} {
+    test {MM off upstream: the replication stream of a primary has only the writes, no REPLCONF mm-cover} {
+        set repl [attach_to_replication_stream]
+        r set k1 v
+        after 1200
+        r set k2 v
+        after 1200
+        r set k3 v
+        assert_replication_stream $repl {
+            {select *}
+            {set k1 v}
+            {set k2 v}
+            {set k3 v}
+        }
+        close_replication_stream $repl
+    }
+}
