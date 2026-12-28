@@ -1920,6 +1920,7 @@ static valkeyUpstreamRuntime *ensureUpstreamRuntimeEntry(const char *host, int p
     runtime->mm_cover_unsupported = 0;
     runtime->mm_wallclock_unsupported = 0;
     runtime->mm_session_unsupported = 0;
+    runtime->mm_inactive_refused = 0;
     runtime->mm_repair_request_unsupported = 0;
     runtime->mm_ask_reason_unsupported = 0;
     runtime->mm_hold_unsupported = 0;
@@ -2595,6 +2596,22 @@ static void mmClusterUnlinkPeerReply(valkeyUpstreamRuntime *runtime, const char 
     runtime->mm_unlink_unlinked_peer = len == 4 && !memcmp(state, "none", 4);
 }
 
+/* Return 1 if the error reply line of the forward link of runtime is the refusal of a multi-master REPLCONF option by an
+ * upstream on which multi-master is not active now ("... is valid only on a multi-master ..."), for example after
+ * CONFIG SET multi-master no. An upstream of an older version, or with active-replica no, replies "Unrecognized REPLCONF
+ * option" instead. The link takes the option as not supported until its next link, as for an older version, but it keeps
+ * its merge requests: they go again on the next link. The upstream closes the forward links of its peers when
+ * multi-master gets active on it again (mmPeerLinksActiveAgain()), so each link connects again and sends its handshake,
+ * heartbeats and requests to it. Not the refusal of a writer link, which has its own rules (mmWriterRefused()). */
+static int upstreamRuntimeRefusalInactive(valkeyUpstreamRuntime *runtime, const char *line) {
+    if (strstr(line, " is valid only on a multi-master ") == NULL || strstr(line, "mm-writer")) return 0;
+    if (!runtime->mm_inactive_refused)
+        serverLog(LL_NOTICE, "Upstream %s:%d is not multi-master active now (%s). The link connects again when multi-master gets active on the upstream.",
+                  runtime->host ? runtime->host : "?", runtime->port, line);
+    runtime->mm_inactive_refused = 1;
+    return 1;
+}
+
 static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
     if (runtime == NULL || runtime->replybuf == NULL) return C_OK;
     if (runtime->replybuf[0] != '\0') runtime->mm_flow.heard = (long long)(getMonotonicUs() / 1000);
@@ -2680,6 +2697,7 @@ static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
                 }
             } else if (prefix == '-') {
                 sds line = sdsnewlen(runtime->replybuf, line_len);
+                int inactive = upstreamRuntimeRefusalInactive(runtime, line);
                 if (line_len >= 32 && !strncmp(line, "-ERR unknown command 'MMPUBLISH'", 32)) {
                     if (!runtime->mm_publish_unsupported)
                         serverLog(LL_NOTICE, "Upstream %s:%d does not support MMPUBLISH. It does not get the Pub/Sub messages of the mesh.",
@@ -2697,12 +2715,12 @@ static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
                     mmWriterRefused(runtime, line);
                     should_disconnect = 1;
                 } else if (strstr(line, "mm-relay-data")) {
-                    if (!runtime->mm_relay_data_unsupported)
+                    if (!runtime->mm_relay_data_unsupported && !inactive)
                         serverLog(LL_NOTICE, "Upstream %s:%d does not support REPLCONF mm-relay-data. Its data cover of the origins that this node relays moves only with merges.",
                                   runtime->host ? runtime->host : "?", runtime->port);
                     runtime->mm_relay_data_unsupported = 1;
                 } else if (strstr(line, "mm-relay-")) {
-                    if (!runtime->mm_relay_unsupported)
+                    if (!runtime->mm_relay_unsupported && !inactive)
                         serverLog(LL_NOTICE, "Upstream %s:%d does not support the relay between clusters (REPLCONF mm-relay-records). It does not get the relay records and claims of this node.",
                                   runtime->host ? runtime->host : "?", runtime->port);
                     runtime->mm_relay_unsupported = 1;
@@ -2714,6 +2732,9 @@ static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
                     serverLog(LL_WARNING, "Upstream %s:%d does not support REPLCONF mm-merged.", runtime->host ? runtime->host : "?", runtime->port);
                 } else if (strstr(line, "Unrecognized REPLCONF option: mm-repair-request")) {
                     upstreamRuntimeRepairRequestUnsupported(runtime);
+                } else if (inactive && (strstr(line, "mm-repair-request") || strstr(line, "mm-first-contact"))) {
+                    serverLog(LL_NOTICE, "Upstream %s:%d is not multi-master active now: it refused the merge request of this node (%s). The request goes again on the next link.",
+                              runtime->host ? runtime->host : "?", runtime->port, line);
                 } else if (strstr(line, "mm-repair-request")) {
                     serverLog(LL_WARNING, "Upstream %s:%d refused the repair request (REPLCONF mm-repair-request): %s",
                               runtime->host ? runtime->host : "?", runtime->port, line);
@@ -2746,8 +2767,9 @@ static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
                         upstreamRuntimeRequestPeerFullResync(runtime);
                     }
                 } else if (strstr(line, "mm-repair")) {
-                    serverLog(LL_WARNING, "Upstream %s:%d does not support REPLCONF mm-repair: it cannot merge the frames of this node that it lost.",
-                              runtime->host ? runtime->host : "?", runtime->port);
+                    if (!inactive)
+                        serverLog(LL_WARNING, "Upstream %s:%d does not support REPLCONF mm-repair: it cannot merge the frames of this node that it lost.",
+                                  runtime->host ? runtime->host : "?", runtime->port);
                 } else if (strstr(line, "mm-unlink-peer")) {
                     runtime->mm_unlink_peer_unsupported = 1;
                     runtime->mm_unlink_sent = 0;
@@ -2756,73 +2778,73 @@ static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
                               runtime->host ? runtime->host : "?", runtime->port);
                     runtime->mm_unlinked = 1;
                 } else if (strstr(line, "mm-cover")) {
-                    if (!runtime->mm_cover_unsupported)
+                    if (!runtime->mm_cover_unsupported && !inactive)
                         serverLog(LL_NOTICE, "Upstream %s:%d does not support REPLCONF mm-cover. GC by progress outside a closed mesh stops.",
                                   runtime->host ? runtime->host : "?", runtime->port);
                     runtime->mm_cover_unsupported = 1;
                     upstreamRuntimeEndCoverRuns(runtime);
                 } else if (strstr(line, "mm-data-tag")) {
-                    if (!runtime->mm_data_tags_unsupported)
+                    if (!runtime->mm_data_tags_unsupported && !inactive)
                         serverLog(LL_NOTICE, "Upstream %s:%d does not support REPLCONF mm-data-tags. It does not know when an origin runs a new process with lower clocks.",
                                   runtime->host ? runtime->host : "?", runtime->port);
                     runtime->mm_data_tags_unsupported = 1;
                 } else if (strstr(line, "mm-data-")) {
-                    if (!runtime->mm_data_from_unsupported)
+                    if (!runtime->mm_data_from_unsupported && !inactive)
                         serverLog(LL_NOTICE, "Upstream %s:%d does not support REPLCONF mm-data-from. Its data cover of this node moves only with merges and with the stream of its primary.",
                                   runtime->host ? runtime->host : "?", runtime->port);
                     runtime->mm_data_from_unsupported = 1;
                 } else if (strstr(line, "mm-from")) {
-                    if (!runtime->mm_from_unsupported)
+                    if (!runtime->mm_from_unsupported && !inactive)
                         serverLog(LL_NOTICE, "Upstream %s:%d does not support REPLCONF mm-from. It can move the progress of this node over own frames that a new link does not carry.",
                                   runtime->host ? runtime->host : "?", runtime->port);
                     runtime->mm_from_unsupported = 1;
                 } else if (strstr(line, "mm-boot")) {
-                    if (!runtime->mm_boot_unsupported)
+                    if (!runtime->mm_boot_unsupported && !inactive)
                         serverLog(LL_NOTICE, "Upstream %s:%d does not support REPLCONF mm-boot. It uses only the dedupe window to find copies of frames of this node.",
                                   runtime->host ? runtime->host : "?", runtime->port);
                     runtime->mm_boot_unsupported = 1;
                 } else if (strstr(line, "mm-waiting")) {
-                    if (!runtime->mm_waiting_unsupported)
+                    if (!runtime->mm_waiting_unsupported && !inactive)
                         serverLog(LL_NOTICE, "Upstream %s:%d does not support REPLCONF mm-waiting. Its convergence check does not know the frames of this node that wait for a map.",
                                   runtime->host ? runtime->host : "?", runtime->port);
                     runtime->mm_waiting_unsupported = 1;
                 } else if (strstr(line, "mm-mesh")) {
-                    if (!runtime->mm_mesh_unsupported)
+                    if (!runtime->mm_mesh_unsupported && !inactive)
                         serverLog(LL_NOTICE, "Upstream %s:%d does not support REPLCONF mm-mesh. It is not in the automatic mesh.",
                                   runtime->host ? runtime->host : "?", runtime->port);
                     runtime->mm_mesh_unsupported = 1;
                 } else if (strstr(line, "mm-links")) {
-                    if (!runtime->mm_links_unsupported)
+                    if (!runtime->mm_links_unsupported && !inactive)
                         serverLog(LL_NOTICE, "Upstream %s:%d does not support REPLCONF mm-links. Relays use flooding while it is a member.",
                                   runtime->host ? runtime->host : "?", runtime->port);
                     runtime->mm_links_unsupported = 1;
                 } else if (strstr(line, "mm-epoch")) {
-                    if (!runtime->mm_epoch_unsupported)
+                    if (!runtime->mm_epoch_unsupported && !inactive)
                         serverLog(LL_NOTICE, "Upstream %s:%d does not support REPLCONF mm-epoch. The convergence check with it compares digests only at the same progress.",
                                   runtime->host ? runtime->host : "?", runtime->port);
                     runtime->mm_epoch_unsupported = 1;
                 } else if (strstr(line, "mm-gc")) {
-                    if (!runtime->mm_gc_unsupported)
+                    if (!runtime->mm_gc_unsupported && !inactive)
                         serverLog(LL_NOTICE, "Upstream %s:%d does not support REPLCONF mm-gc. The convergence check with it does not wait for the GC of the tombstones that one node removed.",
                                   runtime->host ? runtime->host : "?", runtime->port);
                     runtime->mm_gc_unsupported = 1;
                 } else if (strstr(line, "mm-digest")) {
-                    if (!runtime->mm_digest_unsupported)
+                    if (!runtime->mm_digest_unsupported && !inactive)
                         serverLog(LL_NOTICE, "Upstream %s:%d does not support REPLCONF mm-digest. The convergence check stops for this upstream.",
                                   runtime->host ? runtime->host : "?", runtime->port);
                     runtime->mm_digest_unsupported = 1;
                 } else if (strstr(line, "mm-hold")) {
-                    if (!runtime->mm_hold_unsupported)
+                    if (!runtime->mm_hold_unsupported && !inactive)
                         serverLog(LL_NOTICE, "Upstream %s:%d does not support REPLCONF mm-hold. It does not hold its client writes while a link of this node lags.",
                                   runtime->host ? runtime->host : "?", runtime->port);
                     runtime->mm_hold_unsupported = 1;
                 } else if (strstr(line, "mm-wallclock")) {
-                    if (!runtime->mm_wallclock_unsupported)
+                    if (!runtime->mm_wallclock_unsupported && !inactive)
                         serverLog(LL_NOTICE, "Upstream %s:%d does not support REPLCONF mm-wallclock. Its clock is not in the clock skew check.",
                                   runtime->host ? runtime->host : "?", runtime->port);
                     runtime->mm_wallclock_unsupported = 1;
                 } else if (strstr(line, "mm-clock")) {
-                    if (!runtime->mm_clock_unsupported)
+                    if (!runtime->mm_clock_unsupported && !inactive)
                         serverLog(LL_NOTICE, "Upstream %s:%d does not support REPLCONF mm-clock. GC by progress stops for this upstream.",
                                   runtime->host ? runtime->host : "?", runtime->port);
                     runtime->mm_clock_unsupported = 1;
@@ -2949,6 +2971,7 @@ static void connectConfiguredUpstreamForwardLink(connection *conn) {
     runtime->mm_cover_unsupported = 0;
     runtime->mm_wallclock_unsupported = 0;
     runtime->mm_session_unsupported = 0;
+    runtime->mm_inactive_refused = 0;
     runtime->mm_repair_request_unsupported = 0;
     runtime->mm_ask_reason_unsupported = 0;
     runtime->mm_hold_unsupported = 0;
@@ -36563,6 +36586,24 @@ static void replicationMMFeedRules(int rules) {
 /* Set server.multi_master, multi-master is active: the multi-master config, and in cluster mode (also on a standalone
  * node with multi-master-peers) only on a primary. Such a replica is a plain replica of its primary (its full sync
  * replaces the data). It becomes active when it is a primary. Call it after a change of the config or of the role. */
+/* Multi-master gets active on this node again (CONFIG SET multi-master yes, or a promotion with multi-master-peers or
+ * in cluster mode). The forward links of peers that are connected got refusals of their multi-master REPLCONF options
+ * while it was not active, and each link keeps some of them until its next link (upstreamRuntimeRefusalInactive()).
+ * Close these links: each peer connects again and sends its handshake, heartbeats and merge requests to this node. */
+static void mmPeerLinksActiveAgain(void) {
+    unsigned long closed = 0;
+    listIter li;
+    listNode *ln;
+    listRewind(server.clients, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        client *c = listNodeValue(ln);
+        if (!clientIsRReplayPeerLink(c) || c->flag.primary || c->flag.close_asap) continue;
+        freeClientAsync(c);
+        closed++;
+    }
+    if (closed) serverLog(LL_NOTICE, "Multi-master is active on this node: %lu forward links of peers connect again.", closed);
+}
+
 void replicationMMUpdateActive(void) {
     int rules = replicationMMRules();
     replicationMMUpdateContentTracking();
@@ -36581,6 +36622,7 @@ void replicationMMUpdateActive(void) {
     server.multi_master = active;
     if (active && server.active_replica && server.primary_host == NULL) mmWriterPromoted();
     if (active) mmRepairDroppedRelink();
+    if (active) mmPeerLinksActiveAgain();
     if (!active) mmWriterDemoted();
     replyBlockingMMActiveChanged();
     replicationMMFeedRules(rules);

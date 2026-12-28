@@ -2027,6 +2027,7 @@ typedef struct valkeyUpstreamRuntime {
     int repair_unsent;                           /* 1 while a repair request waits until the link type is known (one-way or two-way). */
     int merge_push;                              /* 1 while the repair request is a merge push: a merge of this node brought writes that this upstream can lack. */
     int mm_session_unsupported;                  /* 1 if this upstream replied with an error to REPLCONF mm-first-contact. Reset on each new link. */
+    int mm_inactive_refused;                     /* 1 if this upstream refused a multi-master REPLCONF option because multi-master is not active on it. Reset on each new link. */
     int mm_repair_request_unsupported;           /* 1 if this upstream does not know REPLCONF mm-repair-request (an older version): the repair request uses REPLICAOF. Reset on each new link. */
     int mm_ask_reason_unsupported;               /* 1 if this upstream replied with an error to REPLCONF mm-ask-reason. Reset on each new link. */
     long long repair_sent_ms;                    /* Cluster mode: time of the last REPLCONF mm-repair to the peer. Standalone: time of the first REPLCONF mm-first-contact of the request. */

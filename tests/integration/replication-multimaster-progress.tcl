@@ -286,6 +286,41 @@ start_server {overrides {save {}}} {
         $rd close
     }
 
+    test {MM progress: an upstream that gets multi-master active again gets the heartbeats and the first contact of a link that stayed up} {
+        # C writes before its one-way link to B, so B needs the first contact (a merge from C) for the write. B turns
+        # multi-master off while the link is up and before C asks for it, and turns it on again.
+        $nodeC set mm:progress:fc:pre v
+        $nodeC replicaof add $nodeB_host $nodeB_port
+        wait_for_condition 100 50 {
+            [mm_upstream_field $nodeC origin] eq $idB
+        } else {
+            fail "C did not learn the origin ID of B: [status $nodeC master_0]"
+        }
+        $nodeB config set multi-master no
+        wait_for_condition 100 100 {
+            [mm_upstream_field $nodeC mm_clock_unsupported] == 1
+        } else {
+            fail "C did not get the refusal of mm-clock: [status $nodeC master_0]"
+        }
+        set sent [mm_upstream_field $nodeC mm_clock_sent]
+        after 1000
+        assert_equal $sent [mm_upstream_field $nodeC mm_clock_sent]
+        $nodeB config set multi-master yes
+        wait_for_condition 100 100 {
+            [mm_upstream_field $nodeC mm_clock_unsupported] == 0 && [mm_upstream_field $nodeC mm_clock_sent] > $sent
+        } else {
+            fail "the heartbeats of C to B did not start again: [status $nodeC master_0]"
+        }
+        wait_for_condition 300 100 {
+            [$nodeB get mm:progress:fc:pre] eq {v}
+        } else {
+            fail "B did not merge the write of C from before the link"
+        }
+        verify_log_message 0 "*Upstream * is not multi-master active now*" 0
+        verify_log_message -1 "*Multi-master is active on this node: 1 forward links of peers connect again*" 0
+        $nodeC replicaof no one
+    }
+
     test {MM progress: a 3-node closed mesh does not relay and removes tombstones} {
         set nodes [list $nodeA $nodeB $nodeC]
         set hosts [list $nodeA_host $nodeB_host [srv 0 host]]
