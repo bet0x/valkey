@@ -2669,7 +2669,7 @@ A chain of clusters (section 10.2): cluster B relays between A and C
 | Plain Valkey | `active-replica no`, `multi-master no` | Same as upstream Valkey | One primary and its replicas |
 | Multi-master, standalone | `active-replica yes`, `multi-master yes`, `REPLICAOF ADD` to each peer | Most tested | Two or more sites or zones that write the same data |
 | Multi-master with plain read replicas | The row above, plus read-only replicas of a multi-master node | Supported (note 7 of section 9) | More reads on a multi-master node |
-| Multi-master between clusters | `cluster-enabled yes`, `active-replica yes`, `multi-master yes`, `multi-master-peers` | Phase 1 (section 10) | Two or more clusters with the same data, for example one for each region |
+| Multi-master between clusters | `cluster-enabled yes`, `active-replica yes`, `multi-master yes`, `multi-master-peers` | Supported (section 10) | Two or more clusters with the same data, for example one for each region |
 | A standalone node and a cluster | The cluster as above. On the standalone node: `active-replica yes`, `multi-master yes`, `multi-master-peers`, `cluster-databases` | Section 10.1 | Migration from a standalone node to a cluster, or a standalone region in a mesh with clusters |
 | Clusters with different layouts | The row above | Supported (rule 2 of section 10) | Clusters with a different number of primaries or slot layout |
 | A chain of clusters (A with B, B with C, no A with C) | Each cluster lists only its neighbors in `multi-master-peers` | Section 10.2 (the middle cluster relays) | Regions where only neighbors have a network path |
