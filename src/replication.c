@@ -36896,13 +36896,13 @@ static void replicationMMFeedRules(int rules) {
     for (int i = 0; i < 3; i++) decrRefCount(argv[i]);
 }
 
-/* Set server.multi_master, multi-master is active: the multi-master config, and in cluster mode (also on a standalone
- * node with multi-master-peers) only on a primary. Such a replica is a plain replica of its primary (its full sync
- * replaces the data). It becomes active when it is a primary. Call it after a change of the config or of the role. */
 /* Multi-master gets active on this node again (CONFIG SET multi-master yes, or a promotion with multi-master-peers or
  * in cluster mode). The forward links of peers that are connected got refusals of their multi-master REPLCONF options
  * while it was not active, and each link keeps some of them until its next link (upstreamRuntimeRefusalInactive()).
- * Close these links: each peer connects again and sends its handshake, heartbeats and merge requests to this node. */
+ * Close these links: each peer connects again and sends its handshake, heartbeats and merge requests to this node.
+ * A forward link has REPLCONF capa rreplay-peer and REPLCONF uuid (queueUpstreamForwardHandshake()); a link whose uuid
+ * this node refused (multi-master no) disconnects at once. Other clients with capa rreplay-peer (a tool or a test that
+ * sends RREPLAY frames) did no handshake and stay open. */
 static void mmPeerLinksActiveAgain(void) {
     unsigned long closed = 0;
     listIter li;
@@ -36910,13 +36910,16 @@ static void mmPeerLinksActiveAgain(void) {
     listRewind(server.clients, &li);
     while ((ln = listNext(&li)) != NULL) {
         client *c = listNodeValue(ln);
-        if (!clientIsRReplayPeerLink(c) || c->flag.primary || c->flag.close_asap) continue;
+        if (!clientIsRReplayPeerLink(c) || c->repl_data->replica_uuid == NULL || c->flag.primary || c->flag.close_asap) continue;
         freeClientAsync(c);
         closed++;
     }
     if (closed) serverLog(LL_NOTICE, "Multi-master is active on this node: %lu forward links of peers connect again.", closed);
 }
 
+/* Set server.multi_master, multi-master is active: the multi-master config, and in cluster mode (also on a standalone
+ * node with multi-master-peers) only on a primary. Such a replica is a plain replica of its primary (its full sync
+ * replaces the data). It becomes active when it is a primary. Call it after a change of the config or of the role. */
 void replicationMMUpdateActive(void) {
     int rules = replicationMMRules();
     replicationMMUpdateContentTracking();
