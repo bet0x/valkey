@@ -697,7 +697,9 @@ const void *testOnlyGetIOJobsSubmittedCounter(void) {
  * Returns C_OK if the read was offloaded, or if an I/O thread is already reading
  * or writing for this client, so the main thread must not read now.
  * Returns C_ERR if the client is not eligible for offloading, or the job queue
- * is full, and the main thread should read the client itself. */
+ * is full, and the main thread should read the client itself.
+ * The main thread also reads each multi-master link (replicationMMLinkSlices()): the link can stop with parsed commands
+ * in its queue, and the main thread goes on with its input at any event loop iteration, also with no blocked flag. */
 int trySendReadToIOThreads(client *c) {
     if (server.active_io_threads_num <= 1) return C_ERR;
     /* Fake/teardown clients may have no connection; never offload those. */
@@ -714,6 +716,7 @@ int trySendReadToIOThreads(client *c) {
      * full reads per event before serving other clients, and the IO-thread read path
      * does not decode the replication stream. */
     if (c->flag.primary) return C_ERR;
+    if (replicationMMLinkSlices(c)) return C_ERR;
     /* With Lua debug client we may call connWrite directly in the main thread */
     if (c->flag.lua_debug) return C_ERR;
     /* For simplicity let the main-thread handle the blocked clients */
