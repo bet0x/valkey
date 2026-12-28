@@ -15,6 +15,14 @@ proc mmi_link {n port field} {
     return {}
 }
 
+# 1 if each master_<n> line of the pairs {node port ...} shows the origin ID of its peer.
+proc mmi_origins_known {pairs} {
+    foreach {n port} $pairs {
+        if {[mmi_link $n $port origin] in {- {}}} {return 0}
+    }
+    return 1
+}
+
 proc mmi_wait_keys {nodes count} {
     wait_for_condition 100 100 {
         [lsort -unique [lmap n $nodes {$n dbsize}]] eq $count
@@ -73,6 +81,8 @@ start_server {overrides {save {}}} {
         $n config set multi-master yes
         $n config set replica-read-only no
         $n config set repl-diskless-sync-delay 0
+        # No heartbeat until the first test ends: each link knows the origin ID of its peer only from the handshake.
+        $n debug mm-heartbeat-off 1
     }
     $nodeA replicaof add $nodeB_host $nodeB_port
     $nodeA replicaof add $nodeC_host $nodeC_port
@@ -82,12 +92,14 @@ start_server {overrides {save {}}} {
     $nodeC replicaof add $nodeB_host $nodeB_port
     wait_for_condition 100 100 {
         [lsort -unique [lmap n $nodes {status $n master_link_status}]] eq {up} &&
-        [lsort -unique [lmap n $nodes {status $n mm_peers_connected}]] eq {2}
+        [lsort -unique [lmap n $nodes {status $n mm_peers_connected}]] eq {2} &&
+        [mmi_origins_known [list $nodeA $nodeB_port $nodeA $nodeC_port $nodeB $nodeA_port $nodeB $nodeC_port $nodeC $nodeA_port $nodeC $nodeB_port]]
     } else {
         fail "the mesh did not connect"
     }
 
     test {MM INFO: replay_rx_frames of each link grows with the writes of its peer, on the stream link and on the peer links} {
+        test_defer {foreach n $nodes {$n debug mm-heartbeat-off 0}}
         set ports [dict create $nodeA $nodeA_port $nodeB $nodeB_port $nodeC $nodeC_port]
         set before [dict create]
         foreach n $nodes {

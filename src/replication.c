@@ -6070,14 +6070,28 @@ static valkeyUpstreamRuntime *mmUpstreamRuntimeOfOrigin(sds origin) {
 }
 
 /* The upstream entry of the link of c: the primary of the stream for the primary link, the upstream with the origin ID
- * of the sender for a peer link. NULL for other clients. */
+ * of the sender for a peer link. NULL for other clients. The origin ID of an upstream comes from the reply to the first
+ * heartbeat of its forward link, up to one second after the link is up. Until then the upstream has the origin ID
+ * that it told in the handshake of this link or of its last link (upstreamRuntimeFlowPeer()), so a frame of the peer
+ * in that time also has its entry. */
 static valkeyUpstreamRuntime *mmFrameLinkRuntime(client *c) {
     if (server.upstream_runtime == NULL) return NULL;
     if (c->flag.primary) return findCurrentPrimaryUpstreamRuntime();
     if (!clientIsRReplayPeerLink(c)) return NULL;
     valkeyUpstreamRuntime *runtime = findUpstreamRuntimeByLinkClient(c);
-    if (runtime == NULL && c->repl_data->replica_uuid) runtime = mmUpstreamRuntimeOfOrigin(c->repl_data->replica_uuid);
-    return runtime;
+    sds sender = c->repl_data->replica_uuid;
+    if (runtime != NULL || sender == NULL) return runtime;
+    runtime = mmUpstreamRuntimeOfOrigin(sender);
+    if (runtime != NULL) return runtime;
+    listIter li;
+    listNode *ln;
+    listRewind(server.upstream_runtime, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        valkeyUpstreamRuntime *rt = listNodeValue(ln);
+        sds peer = rt && rt->host ? upstreamRuntimeFlowPeer(rt) : NULL;
+        if (peer && !strcasecmp(peer, sender)) return rt;
+    }
+    return NULL;
 }
 
 /* Count a frame that the primary link or a peer link sent (RREPLAY with a payload or MMREF, MMOP, LISTOP, MVCCSTATE) in
