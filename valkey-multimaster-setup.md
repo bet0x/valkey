@@ -205,7 +205,7 @@ The behavior that this branch implements includes:
    its own writes (`-MMISOLATED`, note 32 of section 9). The pause is off by default (availability first).
 9. Runtime observability and replay counters in `INFO multimaster`.
 
-The scope is standalone mode, and multi-master between two or more clusters (section 10). Cluster mode has phase 1 only.
+The scope is standalone mode, and multi-master between two or more clusters (section 10).
 Section 10 gives its limits. Section 11 compares the topologies and gives their status.
 
 ## 2) Build is required
