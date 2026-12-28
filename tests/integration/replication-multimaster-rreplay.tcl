@@ -187,6 +187,56 @@ start_server {tags {"repl external:skip"}} {
             }
         }
 
+        # A clock of LLONG_MAX made the next local clock 2^63: the frames of the node then had a negative clock, and
+        # the peer read the clock as the command name ("unknown command") and refused each later frame.
+        test {MVCCRESTORE from a client refuses a clock near LLONG_MAX, and the later frames of the node still apply} {
+            $node1 set mm:r71:tmp v
+            set payload [$node1 dump mm:r71:tmp]
+            $node1 del mm:r71:tmp
+            set unknown_before [count_log_message -1 "unknown command"]
+            set rc [catch {$node1 mvccrestore mm:r71:k 0 $payload 9223372036854775807 replace} err]
+            $node1 set mm:r71:after v
+            set r0 [valkey_client -1]
+            wait_for_condition 50 100 {
+                [$r0 get mm:r71:after] eq {v}
+            } else {
+                fail "node0 did not get the next write of node1: rc=$rc err=$err mvcc_clock=[s 0 mvcc_clock]"
+            }
+            $r0 close
+            assert_equal $unknown_before [count_log_message -1 "unknown command"]
+            assert_equal 1 $rc
+            assert_match {*ahead of the clock of this node*} $err
+            assert_equal 0 [$node1 exists mm:r71:k]
+            assert {[s 0 mvcc_clock] < [clock microseconds] + 60000000}
+        }
+
+        test {MVCCRESTORE from a client refuses a clock far ahead of the local time, and applies a clock in the bound} {
+            $node1 set mm:r72:tmp v
+            set payload [$node1 dump mm:r72:tmp]
+            $node1 del mm:r72:tmp
+            set far [expr {[clock microseconds] + 10 * 365 * 86400 * 1000000}]
+            assert_error {*ahead of the clock of this node*} {$node1 mvccrestore mm:r72:k 0 $payload $far replace}
+            assert_equal 0 [$node1 exists mm:r72:k]
+            assert {[s 0 mvcc_clock] < [clock microseconds] + 60000000}
+            assert {[s -1 mvcc_clock] < [clock microseconds] + 60000000}
+            set near [expr {[clock microseconds] + 100000}]
+            assert_equal OK [$node1 mvccrestore mm:r72:k 0 $payload $near replace]
+            set r0 [valkey_client -1]
+            wait_for_condition 50 100 {
+                [$r0 get mm:r72:k] eq {v}
+            } else {
+                fail "node0 did not get the MVCCRESTORE of node1"
+            }
+            $r0 close
+        }
+
+        test {MVCCRESTORE is in the admin ACL category and a script cannot call it} {
+            assert {[lsearch -exact [$node1 acl cat admin] mvccrestore] >= 0}
+            set payload [$node1 dump mm:r72:k]
+            assert_error {*not allowed from script*} {$node1 eval {return server.call('mvccrestore', KEYS[1], '0', ARGV[1], '1', 'replace')} 1 mm:r72:s $payload}
+            assert_equal 0 [$node1 exists mm:r72:s]
+        }
+
         test {INFO multimaster exposes multi-master scaffold state} {
             wait_for_condition 100 50 {
                 [s 0 configured_upstreams] == 1 &&
@@ -338,6 +388,7 @@ start_server {tags {"repl external:skip"}} {
             assert_equal 5 [s -1 mvcc_rdb_clock_max_entries]
             assert_equal 0 [s -1 mvcc_rdb_clock_entries_dropped_last_save]
 
+            $node0 config rewrite
             restart_server -1 true false
             set node0 [srv -1 client]
             set node0_host [srv -1 host]
@@ -488,5 +539,38 @@ start_server [list tags {"repl external:skip"} overrides [list dir $server_path 
         assert_morethan_equal [s mm_frame_clock] 1797903936731112
         r debug reload
         assert_morethan_equal [s mm_frame_clock] 1797903936731112
+    }
+}
+
+# With multi-master no, a client cannot run MVCCRESTORE, and the AOF load applies it as a plain RESTORE: the node gets
+# no key clock and no MVCC clock (no INFO multimaster section), as an upstream node.
+start_server {tags {"repl external:skip"} overrides {save {}}} {
+    r set mm:off:tmp v
+    set ::mm_off_payload [r dump mm:off:tmp]
+    r del mm:off:tmp
+    test {MVCCRESTORE with multi-master no: a client gets an error, no key and no clock} {
+        assert_error {*requires multi-master yes*} {r mvccrestore mm:off:k 0 $::mm_off_payload 100 replace}
+        assert_equal 0 [r exists mm:off:k]
+        assert_no_match {*mvcc_clock:*} [r info multimaster]
+    }
+}
+
+set server_path [tmpdir server.mm-off-mvccrestore.aof]
+set aof_dirpath "$server_path/appendonlydir"
+set aof_file "$aof_dirpath/appendonly.aof.1$::incr_aof_suffix$::aof_format_suffix"
+set aof_manifest_file "$aof_dirpath/appendonly.aof$::manifest_suffix"
+create_aof $aof_dirpath $aof_file {
+    fconfigure $fp -translation binary
+    append_to_aof [formatCommand select 9]
+    append_to_aof [formatCommand mvccrestore mm:off:aof 0 $::mm_off_payload 1797903936731112 replace]
+}
+create_aof_manifest $aof_dirpath $aof_manifest_file {
+    append_to_manifest "file appendonly.aof.1.incr.aof seq 1 type i\n"
+}
+
+start_server [list tags {"repl external:skip"} overrides [list appendonly yes appenddirname appendonlydir appendfilename appendonly.aof auto-aof-rewrite-percentage 0 dir $server_path] keep_persistence true] {
+    test {MVCCRESTORE with multi-master no: the AOF load restores the key without a key clock} {
+        assert_equal v [r get mm:off:aof]
+        assert_no_match {*mvcc_clock:*} [r info multimaster]
     }
 }

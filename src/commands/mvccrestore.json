@@ -1,6 +1,6 @@
 {
     "MVCCRESTORE": {
-        "summary": "Restores a key from serialized payload with an explicit MVCC logical timestamp.",
+        "summary": "Restores a key from serialized payload with an explicit MVCC logical timestamp. Only on a multi-master node, with a timestamp not more than the clock bound ahead of the node clock.",
         "complexity": "O(1) to create the new key and additional O(N*M) to reconstruct the serialized value, where N is the number of objects composing the value and M their average size.",
         "group": "server",
         "since": "255.255.255",
@@ -11,9 +11,11 @@
         ],
         "command_flags": [
             "WRITE",
-            "DENYOOM"
+            "DENYOOM",
+            "NOSCRIPT"
         ],
         "acl_categories": [
+            "ADMIN",
             "DANGEROUS",
             "KEYSPACE",
             "SLOW",

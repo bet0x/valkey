@@ -4382,6 +4382,7 @@ int replicationMMGcRemoves(uint64_t ts);
 void replicationMMMergeKeyPrefetch(serverDb *db, sds key);
 int replicationMMMergeKeyHash(serverDb *db, sds key, uint64_t *hash);
 void replicationMVCCSetKeyClock(int dbid, robj *key, uint64_t ts);
+int replicationMVCCRestoreClock(client *c, robj *arg, uint64_t *ts);
 int replicationMVCCMergeLoadedKey(serverDb *db, sds key, robj **valp, long long *expire, rdbSaveInfo *rsi);
 void refreshGoodReplicasCount(void);
 int checkGoodReplicasStatus(void);

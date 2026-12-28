@@ -10935,6 +10935,42 @@ void replicationMVCCSetKeyClock(int dbid, robj *key, uint64_t ts) {
     mvccSetKeyClockAndTieBreak(dbid, key, ts, NULL);
 }
 
+/* The mvcc-ts argument of MVCCRESTORE. The AOF load, the primary link, the payload of an RREPLAY frame and the import
+ * client of an atomic slot migration apply it as their origin did: with the key clock if this node applies the
+ * multi-master rules, else as a plain RESTORE (*ts is 0), so a node with multi-master no gets no MVCC state. Another
+ * client needs an active multi-master node and a clock that is not more than the clock bound ahead of the local time
+ * and of the MVCC clock: the larger of MVCC_CLOCK_AHEAD_WARN_US and mm-max-clock-skew. A larger clock moves the clocks
+ * of all nodes into the future, and a clock near LLONG_MAX makes the next clock of this node overflow, so that the
+ * peers refuse each later frame. Return C_ERR after an error reply. */
+int replicationMVCCRestoreClock(client *c, robj *arg, uint64_t *ts) {
+    *ts = 0;
+    int internal = c->id == CLIENT_ID_AOF || c->flag.primary || server.rreplay_exec_depth > 0 ||
+                   (c->slot_migration_job && isImportSlotMigrationJob(c->slot_migration_job));
+    if (!internal && (!server.active_replica || !server.multi_master)) {
+        addReplyError(c, "MVCCRESTORE requires multi-master yes");
+        return C_ERR;
+    }
+    long long value;
+    if (getLongLongFromObjectOrReply(c, arg, &value, NULL) != C_OK) return C_ERR;
+    if (value <= 0) {
+        addReplyError(c, "Invalid MVCC timestamp, must be > 0");
+        return C_ERR;
+    }
+    if (!internal) {
+        long long bound = MVCC_CLOCK_AHEAD_WARN_US;
+        if ((long long)server.mm_max_clock_skew * 1000 > bound) bound = (long long)server.mm_max_clock_skew * 1000;
+        uint64_t limit = (uint64_t)(ustime() + bound);
+        if (server.mvcc_clock > limit) limit = server.mvcc_clock;
+        if ((uint64_t)value > limit) {
+            addReplyErrorFormat(c, "Invalid MVCC timestamp, must not be more than %lld ms ahead of the clock of this node",
+                                bound / 1000);
+            return C_ERR;
+        }
+    }
+    if (replicationMMRules()) *ts = (uint64_t)value;
+    return C_OK;
+}
+
 static uint64_t rdbInfoMVCCKeyClock(const rdbSaveInfo *rsi, sds mvcc_key) {
     if (rsi == NULL || rsi->mvcc_key_clock == NULL) return 0;
     mvccKeyClockEntry *e = mvccKcFind(rsi->mvcc_key_clock, mvcc_key);

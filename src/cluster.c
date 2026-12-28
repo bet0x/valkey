@@ -209,17 +209,10 @@ static void restoreGenericCommand(client *c, int use_mvcc_ts) {
     int options_start = 4;
 
     if (use_mvcc_ts) {
-        long long mvcc_ts_ll = 0;
-        if (getLongLongFromObjectOrReply(c, c->argv[4], &mvcc_ts_ll, NULL) != C_OK) return;
-        if (mvcc_ts_ll <= 0) {
-            addReplyError(c, "Invalid MVCC timestamp, must be > 0");
-            return;
-        }
-        mvcc_ts = mvcc_ts_ll;
+        if (replicationMVCCRestoreClock(c, c->argv[4], &mvcc_ts) != C_OK) return;
         options_start = 5;
 
-        uint64_t current_clock = replicationMVCCGetKeyClock(c->db->id, c->argv[1]);
-        if (mvcc_ts < current_clock) {
+        if (mvcc_ts && mvcc_ts < replicationMVCCGetKeyClock(c->db->id, c->argv[1])) {
             addReply(c, shared.ok);
             return;
         }
@@ -344,7 +337,8 @@ void restoreCommand(client *c) {
 }
 
 /* MVCCRESTORE key ttl serialized-value mvcc-ts [REPLACE] [ABSTTL] [IDLETIME seconds] [FREQ frequency]
- * Restore variant that updates key-level MVCC clock used by active-active LWW replay. */
+ * Restore variant that updates key-level MVCC clock used by active-active LWW replay. The clients that may send it and
+ * the bound of mvcc-ts: replicationMVCCRestoreClock(). */
 void mvccrestoreCommand(client *c) {
     restoreGenericCommand(c, 1);
 }

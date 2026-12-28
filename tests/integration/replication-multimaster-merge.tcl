@@ -30,7 +30,7 @@ start_server {overrides {save {}}} {
                 $nodeB set "mm:merge:b:$i" "b$i"
             }
 
-            set base [expr {[clock microseconds] + 1000000}]
+            set base [expr {[clock microseconds] + 100000}]
             set va [mm_payload $nodeA va]
             set vb [mm_payload $nodeB vb]
             $nodeA mvccrestore mm:merge:k1 0 $va [expr {$base + 100}] replace
