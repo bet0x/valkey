@@ -574,6 +574,8 @@ void debugCommand(client *c) {
             "    Multi-master: <entries>:<crc64> of the log of partial writes of the key, without the key name. 0 if the key has no log.",
             "MM-OPS-REWIND-DIRECT <0|1>",
             "    Multi-master: when set to 0, a rewind of plain string writes (APPEND, SETRANGE, SETBIT) undoes and runs each entry again with its command, as before the direct rewind. Default 1.",
+            "MM-OPS-HOLD <0|1>",
+            "    Multi-master: when set to 1, the pending late frames of each key stay on hold until it is 0, a client command waits for them, or the slot drop removes them.",
             "MM-MAP-PAUSE <0|1>",
             "    Multi-master cluster mode: when set to 1, the slot maps of the peer clusters are not refreshed.",
             "MM-WRITER-ECHO-CHECK <count>",
@@ -804,6 +806,9 @@ void debugCommand(client *c) {
         addReplyBulkSds(c, d);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "mm-ops-rewind-direct") && c->argc == 3) {
         mmOpsSetRewindDirect(atoi(objectGetVal(c->argv[2])) != 0);
+        addReply(c, shared.ok);
+    } else if (!strcasecmp(objectGetVal(c->argv[1]), "mm-ops-hold") && c->argc == 3) {
+        mmOpsSetDebugHold(atoi(objectGetVal(c->argv[2])) != 0);
         addReply(c, shared.ok);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "mm-script-anykey") && c->argc == 3) {
         robj *code = getDecodedObject(c->argv[2]);

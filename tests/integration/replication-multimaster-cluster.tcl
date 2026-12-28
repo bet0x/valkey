@@ -2533,6 +2533,94 @@ mm_start_two_clusters 2 2 2 0 {tags {"repl external:skip cluster"}} {
     $cb close
 }
 
+# Send the frames {clock command args} of the test origin on the deferring test peer link c in one write. Return
+# their replay ids.
+proc mm_pf_send {c origin frames} {
+    set buf {}
+    set rids {}
+    foreach f $frames {
+        lappend rids [incr ::mm_pf_rid]
+        append buf [formatCommand rreplay $origin 0 $::mm_pf_rid {*}$f]
+    }
+    $c write $buf
+    $c flush
+    return $rids
+}
+
+# Cluster A (A0, A1) without links to the peer cluster: no replayed write without keys applies the pending frames of
+# all keys, so the frames on hold stay until the slot drop of the MVCC state.
+mm_start_two_clusters 2 0 1 0 {tags {"repl external:skip cluster"}} {
+    R 0 DEBUG MM-GC-PAUSE 1
+    set id1 [R 1 CLUSTER MYID]
+    set used {}
+
+    # A key of a slot of A0 has a log of 100 APPEND entries of a test origin and 100 late SETRANGE frames that wait on
+    # hold (DEBUG MM-OPS-HOLD). A0 loses the slot to A1 (CLUSTER SETSLOT NODE and BUMPEPOCH on A1): delKeysInSlot()
+    # deletes the key, and its log keeps only the pending frames (a log without its key). The frames must not apply on
+    # A0: that made the key again in a slot of A1. With the hold on, the slot drop of the MVCC state (mmOpsDropSlots())
+    # frees them (cron); with the hold off at once, the next apply of the pending frames removes them (apply). The
+    # entries and the frames go to the lazy free thread only with lazyfree-lazy-server-del yes.
+    test "MM cluster: the pending frames of a key in a slot that a node loses do not apply, and go with lazyfree-lazy-server-del" {
+        set server_del [lindex [R 0 CONFIG GET lazyfree-lazy-server-del] 1]
+        set origin 5555555555555555555555555555555555555555
+        foreach flag {yes no} lazy {1 0} {
+            foreach mode {cron apply} {
+                lassign [mm_tag_on 0 $used] tag slot
+                lappend used $slot
+                set key "{$tag}:pf"
+                set keys0 [s 0 mm_ops_keys]
+                set entries0 [s 0 mm_ops_entries]
+                set dropped0 [s 0 mm_ops_slot_dropped_frames]
+                set t [clock microseconds]
+                set frames [list [list $t SET $key [string repeat a 32]]]
+                set late {}
+                for {set i 1} {$i <= 100} {incr i} {
+                    lappend frames [list [expr {$t + 10 * $i}] MMOP $key [expr {$t + 10 * $i}] $origin APPEND x]
+                    lappend late [list [expr {$t + 10 * $i + 5}] MMOP $key [expr {$t + 10 * $i + 5}] $origin SETRANGE [expr {32 + $i}] q]
+                }
+                set c [valkey_deferring_client 0]
+                $c replconf capa rreplay-peer
+                $c read
+                mm_peer_acks $c [mm_pf_send $c $origin $frames]
+                assert_equal [expr {$keys0 + 1}] [s 0 mm_ops_keys]
+                assert_equal [expr {$entries0 + 100}] [s 0 mm_ops_entries]
+                R 0 CONFIG SET lazyfree-lazy-server-del $flag
+                R 0 SET "{$tag}:s" v
+                assert_equal OK [R 0 DEBUG MM-OPS-HOLD 1]
+                set calls [mm_cmdstat_calls 0 rreplay]
+                set rids [mm_pf_send $c $origin $late]
+                wait_for_condition 100 20 {
+                    [mm_cmdstat_calls 0 rreplay] == $calls + 100 && [s 0 mm_ops_held_keys] == 1
+                } else {
+                    fail "the late frames are not on hold"
+                }
+                set lf [s 0 mm_ops_lazy_frees]
+                set loglines [count_log_lines 0]
+                R 1 CLUSTER SETSLOT $slot NODE $id1
+                R 1 CLUSTER BUMPEPOCH
+                wait_for_log_messages 0 [list "*Deleting keys in dirty slot $slot *"] $loglines 100 50
+                if {$mode eq {cron}} {
+                    wait_for_condition 50 100 {[s 0 mm_ops_pending_keys] == 0} else {fail "the slot drop did not remove the pending frames"}
+                    verify_log_message 0 "*dropping the MVCC state of * slots*" $loglines
+                    assert_equal 0 [s 0 mm_ops_held_keys]
+                }
+                assert_equal OK [R 0 DEBUG MM-OPS-HOLD 0]
+                mm_peer_acks $c $rids
+                $c close
+                assert_equal 0 [R 0 CLUSTER COUNTKEYSINSLOT $slot] "a pending frame made the key again on A0 ($mode)"
+                assert_equal 0 [s 0 mm_ops_pending_keys]
+                assert_equal $keys0 [s 0 mm_ops_keys]
+                assert_equal $entries0 [s 0 mm_ops_entries]
+                assert_equal [expr {$dropped0 + 100}] [s 0 mm_ops_slot_dropped_frames]
+                assert_equal [expr {$lf + 2 * $lazy}] [s 0 mm_ops_lazy_frees] "lazy frees with lazyfree-lazy-server-del $flag ($mode)"
+                assert_equal OK [R 0 DEBUG MM-OPS-CHECK]
+                assert_equal OK [R 0 DEBUG MM-DIGEST-CHECK]
+            }
+        }
+        R 0 CONFIG SET lazyfree-lazy-server-del $server_del
+    }
+} 0
+
 # Two clusters of a primary and a replica each (A: R0 and R1, B: R2 and R3): the convergence check after a restart and after a merge, without new writes.
 # A restart after a shutdown save does no merge: the progress values of the check come from the own RDB.
 mm_start_two_clusters 1 1 1 1 {tags {"repl external:skip cluster"}} {

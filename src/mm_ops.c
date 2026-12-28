@@ -244,6 +244,8 @@ static struct {
     unsigned long long rewind_replays;
     unsigned long long rewind_replay_errors;
     int rewind_direct;
+    int debug_hold;
+    unsigned long long slot_dropped_frames;
     mmoEntry **free_q;
     size_t free_n, free_cap;
     unsigned long gc_cursor;
@@ -3671,6 +3673,12 @@ sds mmOpsKeyDigest(int dbid, robj *key) {
 
 /* DEBUG MM-OPS-REWIND-DIRECT: on 0 each rewind undoes and runs again each entry with the command (the path before
  * mmoRewindDirect()), for the tests that compare both. */
+/* DEBUG MM-OPS-HOLD: with on, the pending frames of each key stay on hold in the slices of the links
+ * (mmoHoldKeep()) until it is off, a client command waits for them (mmOpsDraining()) or the slot drop removes them. */
+void mmOpsSetDebugHold(int on) {
+    mmo.debug_hold = on;
+}
+
 void mmOpsSetRewindDirect(int on) {
     mmo.rewind_direct = on;
 }
@@ -3970,6 +3978,39 @@ int mmOpsAckReady(unsigned long long need) {
     return k->pseq > need;
 }
 
+/* Return 1 if another node owns the slot of the key of k (a multi-master primary in cluster mode that lost the slot by
+ * a slot config update or an atomic slot migration), as mvccSlotStateCron() drops the MVCC state of such a slot. */
+static int mmoSlotLost(mmoKey *k) {
+    if (!server.cluster_enabled || !server.active_replica || !server.multi_master) return 0;
+    clusterNode *me = getMyClusterNode();
+    clusterNode *owner = getNodeBySlot(mmoSlot(k->key));
+    return me != NULL && owner != NULL && owner != me;
+}
+
+/* Remove the pending frames of k without an apply (mmoSlotLost()): the node accepted them while it owned the slot, then
+ * lost the slot and deleted its keys (delKeysInSlot()), so the frames go as the keys of the slot, with
+ * lazyfree-lazy-server-del. An apply made the key again in a slot of another node. The entries of the log stay for
+ * the slot drop (mmOpsDropSlots()). */
+static void mmoPendDrop(mmoKey *k) {
+    mmoPendUnlink(k);
+    mmoKey *old = zcalloc(sizeof(*old));
+    old->pend = k->pend;
+    old->npend = old->cappend = k->npend;
+    k->pend = NULL;
+    k->npend = k->cappend = 0;
+    k->pcost = 0;
+    mmo.slot_dropped_frames += old->npend;
+    if (server.lazyfree_lazy_server_del && lazyfreeEffortIsLarge(mmoKeyEffort(old))) {
+        mmoLazyLogs *job = zcalloc(sizeof(*job));
+        size_t effort = mmoLazyLogsAdd(job, old);
+        mmoLazyLogsSend(job, effort);
+        return;
+    }
+    for (size_t i = 0; i < old->npend; i++) mmoEntryFree(old->pend[i]);
+    zfree(old->pend);
+    zfree(old);
+}
+
 /* Apply the pending entries of k (mmoQueue()) in clock order. An entry that goes in without a rewind (it commutes, or
  * it is the newest) applies as a frame, while the work of the commutes is less than one rewind from the oldest pending
  * entry: the undone entries, and the newer entries that the commutes passed (mmo.scanned: a range write or an APPEND
@@ -3988,6 +4029,10 @@ int mmOpsAckReady(unsigned long long need) {
  * entries; before, each entry ran again with call() and an OPSPUT record had all newer entries. The epoch digest gets
  * the highest clock of the pending entries as the cause of the change (mmEpochWriteApplied()). */
 static void mmoKeyFlush(mmoKey *k) {
+    if (mmoSlotLost(k)) {
+        mmoPendDrop(k);
+        return;
+    }
     mmoEntry **all = k->pend, **p = k->pend;
     size_t n = k->npend;
     uint64_t pend_ts = 0;
@@ -4159,8 +4204,9 @@ static long long mmoHoldTimer(struct aeEventLoop *el, long long id, void *data) 
  * command, a fork, a merge and the other users of the data apply the key first, as other pending keys. */
 static int mmoHoldKeep(mmoKey *k, uint64_t now) {
     size_t cost = 2 * k->pcost;
-    if (mmo.hold_release || mmOpsDraining() || cost <= MMO_BATCH_COST_MAX || k->npend * MMO_BATCH_FRAME_COST >= cost) return 0;
-    if (k->hold_start) return now < k->hold_start + MMO_HOLD_MAX_US && now < k->hold_last + MMO_HOLD_IDLE_US;
+    if (mmo.hold_release || mmOpsDraining()) return 0;
+    if (!mmo.debug_hold && (cost <= MMO_BATCH_COST_MAX || k->npend * MMO_BATCH_FRAME_COST >= cost)) return 0;
+    if (k->hold_start) return mmo.debug_hold || (now < k->hold_start + MMO_HOLD_MAX_US && now < k->hold_last + MMO_HOLD_IDLE_US);
     k->hold_start = k->hold_last = now ? now : 1;
     mmo.held_keys++;
     mmo.holds++;
@@ -5469,7 +5515,10 @@ void mmOpsFlushed(int dbid, const unsigned char *slots, int lazy) {
 }
 
 /* A node drops the MVCC state of slots that another node owns: the logs of their keys go. lazy: the lazyfree rule of
- * the removal of the keys of a slot (lazyfree-lazy-server-del, delKeysInSlot()). */
+ * the removal of the keys of a slot (lazyfree-lazy-server-del, delKeysInSlot()). The delete hook of each key of the
+ * slot frees its log first, so the logs here are the pending frames of keys that are gone (an expire or an eviction
+ * between two slices, or a key of the slot that delKeysInSlot() deleted) while the next apply of the pending frames
+ * did not come yet (mmoPendDrop()); on a replica and in an AOF load, none. */
 void mmOpsDropSlots(const unsigned char *slots, int lazy) {
     if (mmo.marks) {
         list *victims = listCreate();
@@ -5487,8 +5536,12 @@ void mmOpsDropSlots(const unsigned char *slots, int lazy) {
     list *victims = listCreate();
     dictIterator *di = dictGetIterator(mmo.keys);
     dictEntry *de;
-    while ((de = dictNext(di)) != NULL)
-        if (mmoKeyInSlots(dictGetVal(de), slots)) listAddNodeTail(victims, sdsdup(dictGetKey(de)));
+    while ((de = dictNext(di)) != NULL) {
+        mmoKey *k = dictGetVal(de);
+        if (!mmoKeyInSlots(k, slots)) continue;
+        mmo.slot_dropped_frames += k->npend;
+        listAddNodeTail(victims, sdsdup(dictGetKey(de)));
+    }
     dictReleaseIterator(di);
     mmoDropLogs(victims, lazy);
 }
@@ -7030,12 +7083,13 @@ char *mmOpsInfo(char *info) {
                         "mm_ops_keyspace_modules:%lu\r\n"
                         "mm_ops_module_reads:%llu\r\n"
                         "mm_ops_noanykey_breaks:%llu\r\n"
-                        "mm_ops_old_checks:%llu\r\n",
+                        "mm_ops_old_checks:%llu\r\n"
+                        "mm_ops_slot_dropped_frames:%llu\r\n",
                         mmOpsKeyCount(), mmo.entries, mmo.rewinds, mmo.key_rewinds, mmo.undone, mmo.lost, mmo.gc_removed, mmo.commuted, mmo.scanned, mmo.folds,
                         mmo.folded, (unsigned long long)mmo.gc_floor, mmo.summed, mmo.batches, mmo.batched, mmo.key_folds,
                         mmo.folds_below_floor, mmOpsGcMarkCount(), mmo.pending ? listLength(mmo.pending) : 0UL, mmo.held_keys,
                         mmo.holds, mmo.key_folds_direct, mmo.peer_folds_direct, mmo.emits_skipped,
                         (unsigned long long)mmo.free_n, mmo.lazy_frees, mmo.tbs ? dictSize(mmo.tbs) : 0UL, mmo.rewinds_direct, mmo.rewind_records, mmo.rewind_replays,
                         mmo.rewind_replay_errors, mmo.batch_rewinds_direct, mmo.drain_waits, mmo.module_waits,
-                        mmo.keyspace_modules, mmo.module_reads, mmo.noanykey_breaks, mmo.old_checks);
+                        mmo.keyspace_modules, mmo.module_reads, mmo.noanykey_breaks, mmo.old_checks, mmo.slot_dropped_frames);
 }

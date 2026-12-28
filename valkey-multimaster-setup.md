@@ -777,6 +777,10 @@ Other fields (among others):
 - `mm_ops_tie_breaks`: the shared tie-breaks of the entries of the logs (one for each origin, and one for each
   pending full write). The logs that the lazy free thread frees keep their tie-breaks until the thread is done.
   `DEBUG MM-OPS-CHECK` checks the count of each against the entries
+- `mm_ops_slot_dropped_frames`: pending late frames (accepted while the node owned their slot) that the node removed
+  without an apply after it lost the slot (a slot config update, an atomic slot migration): it deleted the keys of the
+  slot, and an apply made the key again in a slot of another node. They go with `lazyfree-lazy-server-del`, at the
+  next apply of the pending frames or with the slot drop of the MVCC state
 
 With `latency-monitor-threshold` above 0, a multi-master node also records the time of its own steps in
 `LATENCY LATEST` and `LATENCY HISTORY`, so a slow client reply shows the step that stopped the event loop:
