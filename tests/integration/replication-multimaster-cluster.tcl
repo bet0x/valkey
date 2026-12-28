@@ -1095,6 +1095,133 @@ mm_start_two_clusters 3 0 2 0 {tags {"repl external:skip cluster"}} {
         }
     }
 
+    test "MM cluster: the queued frames of a link in no peer cluster map wait for a map once, not again each second" {
+        foreach i {0 1 2 3 4} { R $i CONFIG SET multi-master-peers-map-interval 1 }
+        set b0 [srv -3 port]
+        wait_for_condition 200 100 {
+            [mm_cluster_peers_ready 0 3] && [mm_cluster_merges_done 0 5]
+        } else {
+            fail "the clusters are not stable before the test: [R 1 INFO replication multimaster]"
+        }
+        set lines [count_log_lines -1]
+        test_defer {
+            R 3 CLIENT UNPAUSE
+            R 3 CONFIG SET cluster-announce-ip ""
+        }
+        R 3 CONFIG SET cluster-announce-ip localhost
+        wait_for_log_messages -1 [list "*Link 127.0.0.1:$b0 removed*"] $lines 200 100
+        wait_for_condition 200 100 {
+            [s -1 active_upstream_runtime_links] == 2 && [s -1 upstream_runtime_entries] == 2 && [mm_cluster_merges_done 0 5]
+        } else {
+            fail "A1 has no link to localhost:$b0: [R 1 INFO replication multimaster]"
+        }
+        set lost [s -1 mm_cluster_moved_lost]
+        set tag [mm_key_in_slot nomap: 6200]
+        R 3 CLIENT PAUSE 60000 WRITE
+        for {set i 0} {$i < 10} {incr i} {
+            R 1 SET "{$tag}:$i" "nm$i"
+        }
+        assert_equal 10 [s -1 upstream_runtime_replay_pending_frames]
+        R 3 CONFIG SET cluster-announce-ip ""
+        wait_for_condition 200 100 {
+            ![string match "*localhost*" [R 3 CLUSTER SLOTS]] && ![string match "*localhost*" [R 4 CLUSTER SLOTS]]
+        } else {
+            fail "B0 still announces localhost"
+        }
+        R 1 CONFIG REWRITE
+        set lines [count_log_lines -1]
+        restart_server -1 true false 1 save
+        wait_for_log_messages -1 [list "*Link localhost:$b0 is in no peer cluster map: its 10 queued frames*"] $lines 200 100
+        wait_for_condition 100 100 {
+            [s -1 upstream_runtime_replay_pending_frames] == 20
+        } else {
+            fail "the frames of the link in no map did not go to the owner: [s -1 upstream_runtime_replay_pending_frames]"
+        }
+        after 3000
+        assert_equal 20 [s -1 upstream_runtime_replay_pending_frames]
+        set log [exec tail -n +[expr {$lines + 1}] [srv -1 stdout]]
+        assert_equal 1 [llength [regexp -all -inline {is in no peer cluster map} $log]]
+        assert_match "*mm_cluster_peer0:*waiting_frames=0,*" [R 1 INFO replication multimaster]
+        R 3 CLIENT UNPAUSE
+        wait_for_condition 200 100 {
+            [R 3 GET "{$tag}:9"] eq "nm9" && [s -1 upstream_runtime_replay_pending_frames] == 0 && [s -1 upstream_runtime_entries] == 2
+        } else {
+            fail "the frames did not reach B0, or the link in no map stays: [R 1 INFO replication multimaster]"
+        }
+        for {set i 0} {$i < 10} {incr i} {
+            assert_equal "nm$i" [R 3 GET "{$tag}:$i"]
+        }
+        assert_equal $lost [s -1 mm_cluster_moved_lost]
+    }
+
+    test "MM cluster: a -MMMOVED frame that waits for a map is under rreplay-pending-max-entries, and the owners merge the dropped frames" {
+        foreach i {3 4} { R $i CONFIG SET cluster-require-full-coverage no }
+        set s1 6300
+        set s2 6400
+        R 3 CLUSTER DELSLOTS $s1
+        R 4 CLUSTER DELSLOTS $s1
+        wait_for_condition 200 100 {
+            [string match "*mm_cluster_peer0:*slots=16383,*waiting_frames=0,*" [R 1 INFO replication multimaster]] &&
+            [mm_cluster_merges_done 0 5]
+        } else {
+            fail "the map of A1 still has the slot: [R 1 INFO replication multimaster]"
+        }
+        test_defer {R 1 DEBUG MM-MAP-PAUSE 0}
+        R 1 DEBUG MM-MAP-PAUSE 1
+        test_config_set {R 1} rreplay-pending-max-entries 40
+        set lost [s -1 mm_cluster_moved_lost]
+        set t1 [mm_key_in_slot cap1: $s1]
+        set t2 [mm_key_in_slot cap2: $s2]
+        for {set i 0} {$i < 25} {incr i} {
+            R 1 SET "{$t1}:$i" "c$i"
+        }
+        assert_match "*mm_cluster_peer0:*waiting_frames=25,*" [R 1 INFO replication multimaster]
+        test_defer {R 3 CLIENT UNPAUSE}
+        R 3 CLIENT PAUSE 60000 WRITE
+        for {set i 0} {$i < 19} {incr i} {
+            R 1 SET "{$t2}:$i" "m$i"
+        }
+        assert_equal 19 [s -1 upstream_runtime_replay_pending_frames]
+        R 3 CLUSTER DELSLOTS $s2
+        R 4 CLUSTER DELSLOTS $s2
+        wait_for_condition 200 50 {
+            [mm_slot_owner_port 3 $s2] eq "" && [mm_slot_owner_port 4 $s2] eq ""
+        } else {
+            fail "cluster B still has an owner of slot $s2"
+        }
+        assert_equal $lost [s -1 mm_cluster_moved_lost]
+        set moved [s -1 mm_cluster_moved_frames]
+        R 3 CLIENT UNPAUSE
+        wait_for_condition 100 50 {
+            [s -1 mm_cluster_moved_frames] >= $moved + 19
+        } else {
+            fail "B0 did not answer -MMMOVED: [R 1 INFO replication multimaster]"
+        }
+        regexp {mm_cluster_peer0:[^\r\n]*waiting_frames=(\d+),} [R 1 INFO replication multimaster] -> waiting
+        assert_range $waiting 0 40
+        assert_morethan [s -1 mm_cluster_moved_lost] $lost
+        R 1 DEBUG MM-MAP-PAUSE 0
+        R 3 CLUSTER ADDSLOTS $s1 $s2
+        wait_for_condition 1000 50 {
+            [mm_cluster_consistent 3 2]
+        } else {
+            fail "cluster B did not agree on the owner"
+        }
+        wait_for_condition 300 100 {
+            [s -1 mm_cluster_claim_frozen] == 0 &&
+            [string match "*mm_cluster_peer0:*waiting_frames=0,*" [R 1 INFO replication multimaster]] &&
+            [s -3 mm_cluster_merge] eq "none" && [s -3 mm_repair_queue] == 0
+        } else {
+            fail "the repair of the dropped frames did not end: [R 1 INFO replication multimaster] [R 3 INFO replication multimaster]"
+        }
+        for {set i 0} {$i < 25} {incr i} {
+            assert_equal "c$i" [R 3 GET "{$t1}:$i"]
+        }
+        for {set i 0} {$i < 19} {incr i} {
+            assert_equal "m$i" [R 3 GET "{$t2}:$i"]
+        }
+    }
+
     $ca close
     $cb close
 }

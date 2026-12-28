@@ -25791,11 +25791,9 @@ static int mmPeerClusterFlowGuard(long long now, int lag) {
     return lag;
 }
 
-static void mmPeerClusterParkFrame(mmPeerCluster *pc, sds frame, unsigned long long replay_id) {
-    rreplayPendingFrame *entry = rreplayPendingFrameCreate(frame, replay_id);
-    entry->moved = 1;
-    entry->clock = mmFrameClock(frame);
-    listAddNodeTail(pc->moved, entry);
+/* A frame went into pc->moved (it waits for a map). Apply rreplay-pending-max-entries: the oldest frames go, and each
+ * owner of a slot of this node merges from this node (mmClusterNoteLost(), C6 of 008). */
+static void mmPeerClusterMovedCap(mmPeerCluster *pc) {
     pc->refresh = 1;
     mm_cluster_waiting_dirty = 1;
     if (server.rreplay_pending_max_entries <= 0) return;
@@ -25811,6 +25809,14 @@ static void mmPeerClusterParkFrame(mmPeerCluster *pc, sds frame, unsigned long l
                               "The owners of the slots of this node will merge from this node.",
                   pc->seed_host, pc->seed_port);
     mmClusterNoteLost(pc, dropped);
+}
+
+static void mmPeerClusterParkFrame(mmPeerCluster *pc, sds frame, unsigned long long replay_id) {
+    rreplayPendingFrame *entry = rreplayPendingFrameCreate(frame, replay_id);
+    entry->moved = 1;
+    entry->clock = mmFrameClock(frame);
+    listAddNodeTail(pc->moved, entry);
+    mmPeerClusterMovedCap(pc);
 }
 
 /* The slots for the commands without a key slot of a frame (a flush, a command without keys): the MMSLOTS ranges of
@@ -27523,7 +27529,8 @@ static void mmPeerClusterRouteMoved(mmPeerCluster *pc) {
 }
 
 /* -MMMOVED <replay-id> <slot> in place of the ACK of a frame: the node does not own the slot (C5 of 008). The frame
- * waits for the next map of the peer cluster. Return C_ERR for a reply that does not match the queue. */
+ * waits for the next map of the peer cluster, under the cap of pc->moved (mmPeerClusterMovedCap()). A parked frame
+ * goes: its copy already waits for a map. Return C_ERR for a reply that does not match the queue. */
 static int mmClusterFrameMoved(valkeyUpstreamRuntime *runtime, const char *line, size_t len) {
     const char *p = line + 9, *end = line + len;
     const char *space = memchr(p, ' ', end - p);
@@ -27544,6 +27551,11 @@ static int mmClusterFrameMoved(valkeyUpstreamRuntime *runtime, const char *line,
     upstreamRuntimeHeadLeaves(runtime, ln, 1);
     listUnlinkNode(runtime->replay_pending_frames, ln);
     server.mm_cluster_moved_frames++;
+    if (entry->parked) {
+        freeRReplayPendingFrame(entry);
+        zfree(ln);
+        return C_OK;
+    }
     if (pc == NULL) {
         serverLog(LL_WARNING, "Node %s:%d does not own slot %lld of frame %lld, and it is not in a peer cluster now. The frame is dropped.",
                   runtime->host, runtime->port, slot, replay_id);
@@ -27555,9 +27567,7 @@ static int mmClusterFrameMoved(valkeyUpstreamRuntime *runtime, const char *line,
     entry->sent_once = entry->via_ref = 0;
     entry->moved = 1;
     listLinkNodeTail(pc->moved, ln);
-    pc->refresh = 1;
-    mm_cluster_waiting_dirty = 1;
-    mmPeerClusterMovedAdded(pc);
+    mmPeerClusterMovedCap(pc);
     return C_OK;
 }
 
@@ -28358,7 +28368,8 @@ static int mmClusterHasUnlinkedOrigins(void) {
 
 /* The standalone node of a peer cluster is now another node: a failover (the map read followed the replicas of the old
  * node, or the primary that the old node names). The frames that wait on the link to the old node go to the new node as
- * moved frames (a frame that the old node applied applies again with LWW), and the link to the old node goes. The new
+ * moved frames (a frame that the old node applied applies again with LWW; a parked frame already waits for a map), and
+ * the link to the old node goes. The new
  * node merges from this node (pc->repair): the old node can have applied frames of this node that the new node did not
  * get, and its data is replaced when it is a replica. The progress of the old origin stays until the old node answers
  * as a replica (mmClusterInactiveOrigin()), else until mvcc-tombstone-max-age. */
@@ -28372,6 +28383,7 @@ static void mmPeerClusterStandaloneReplaced(mmPeerCluster *pc, mmPeerNode *old, 
         listRewind(runtime->replay_pending_frames, &li);
         while ((ln = listNext(&li)) != NULL) {
             rreplayPendingFrame *entry = listNodeValue(ln);
+            if (entry->parked) continue;
             mmPeerClusterParkFrame(pc, sdsdup(entry->frame), entry->replay_id);
             frames++;
         }
@@ -28390,7 +28402,8 @@ static void mmPeerClusterStandaloneReplaced(mmPeerCluster *pc, mmPeerNode *old, 
 /* The link to a node of a peer cluster is down, and the node owns no slot of this node now: a failover or a slot
  * migration in the peer cluster moved its slots. The queued frames of the link wait for the map of the peer cluster
  * (pc->moved), so they go to the new owner of their slots as moved frames (a frame that the old node applied applies
- * again with LWW). Frames of the link that the queue cap dropped go to the new owners with a merge (pc->repair). */
+ * again with LWW). A parked frame already waits for a map. Frames of the link that the queue cap dropped go to the new
+ * owners with a merge (pc->repair). */
 static void mmPeerClusterTakeQueue(mmPeerCluster *pc, valkeyUpstreamRuntime *runtime) {
     unsigned long frames = 0;
     if (runtime->replay_pending_frames) {
@@ -28399,6 +28412,7 @@ static void mmPeerClusterTakeQueue(mmPeerCluster *pc, valkeyUpstreamRuntime *run
         listRewind(runtime->replay_pending_frames, &li);
         while ((ln = listNext(&li)) != NULL) {
             rreplayPendingFrame *entry = listNodeValue(ln);
+            if (entry->parked) continue;
             mmPeerClusterParkFrame(pc, sdsdup(entry->frame), entry->replay_id);
             frames++;
         }
@@ -28579,6 +28593,29 @@ static void mmClusterHealthPeers(int *configured, int *connected) {
     }
 }
 
+/* A link in no map of a peer cluster, while each peer cluster has a map: a copy of each queued frame waits for the map of
+ * each peer cluster (pc->moved), so it goes to the owner of its slot. A frame is parked once: the entry stays on the link
+ * (it can still go to that node, and its ACK or -MMMOVED comes there), marked as parked. */
+static void mmClusterParkUnmapped(valkeyUpstreamRuntime *runtime) {
+    unsigned long frames = 0;
+    listIter qi;
+    listNode *qn;
+    listRewind(runtime->replay_pending_frames, &qi);
+    while ((qn = listNext(&qi)) != NULL) {
+        rreplayPendingFrame *entry = listNodeValue(qn);
+        if (entry->parked) continue;
+        entry->parked = 1;
+        frames++;
+        listIter pi;
+        listNode *pn;
+        listRewind(server.mm_peer_clusters, &pi);
+        while ((pn = listNext(&pi)) != NULL) mmPeerClusterParkFrame(listNodeValue(pn), sdsdup(entry->frame), entry->replay_id);
+    }
+    if (frames)
+        serverLog(LL_NOTICE, "Link %s:%d is in no peer cluster map: its %lu queued frames go to each peer cluster by slot.",
+                  runtime->host, runtime->port, frames);
+}
+
 static void mmClusterSyncTargets(void) {
     if (!mmClusterActive()) return;
     unsigned char own[CLUSTER_SLOTS / 8];
@@ -28630,19 +28667,7 @@ static void mmClusterSyncTargets(void) {
         if (pc && pc->owner == NULL) owner = 1;
         if (pc == NULL && !all_maps) owner = 1;
         if (!owner && pc == NULL && queued) {
-            serverLog(LL_NOTICE, "Link %s:%d is in no peer cluster map: its %lu queued frames go to each peer cluster by slot.",
-                      runtime->host, runtime->port, listLength(runtime->replay_pending_frames));
-            listIter qi;
-            listNode *qn;
-            listRewind(runtime->replay_pending_frames, &qi);
-            while ((qn = listNext(&qi)) != NULL) {
-                rreplayPendingFrame *entry = listNodeValue(qn);
-                listIter pi;
-                listNode *pn;
-                listRewind(server.mm_peer_clusters, &pi);
-                while ((pn = listNext(&pi)) != NULL)
-                    mmPeerClusterParkFrame(listNodeValue(pn), sdsdup(entry->frame), entry->replay_id);
-            }
+            mmClusterParkUnmapped(runtime);
             queued = 0;
         }
         if (!owner && pc && (queued || runtime->replay_fullsync_required) && !upstreamRuntimeLinkIsUp(runtime)) {
