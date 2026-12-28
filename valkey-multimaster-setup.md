@@ -587,6 +587,13 @@ Other fields (among others):
   tables, the time limit of the GC in each step): the steps that continued the scan of such a key, the element clocks
   and field TTL registers that the GC removed, the keys that wait for such a scan now, and the removed element entries
   whose tables (more than 1024 entries) went to the lazy free thread
+- `mm_list_gc_visited`, `mm_list_gc_step_max`, `mm_list_gc_state_resumes`, `mm_list_gc_big_states`,
+  `mm_list_gc_lazy_frees`: the GC of list state (tombstones, set clocks and pending sets of the list IDs) scans a list
+  with more than 1024 such entries in steps (a cursor in its tables, the time limit of the GC in each step), and does
+  not walk again a list whose entries are all newer than the cutoff: the entries that the list GC visited, the most
+  entries that one step visited, the steps that continued the scan of such a list, the lists that wait for such a scan
+  now, and the tables (more than 64 entries) of a removed list state that went to the lazy free thread. A plain replica
+  removes the list state of a `MVCCSTATE LISTGC` of its primary in the same steps
 - `mvcc_gc_fed_keys`, `mvcc_gc_psync_refused`: the `MVCCSTATE KEY` items that the GC sent to the replication stream
   for plain replicas, and the partial syncs of plain replicas that the node refused because the stream does not have
   a GC change (a full sync then). The GC items go to the stream only when a plain replica is attached or can still
@@ -743,7 +750,7 @@ With `latency-monitor-threshold` above 0, a multi-master node also records the t
 `LATENCY LATEST` and `LATENCY HISTORY`, so a slow client reply shows the step that stopped the event loop:
 `mm-eventloop` (the longest stop of one turn of the event loop: the whole turn, or for a turn with a step that polls the events itself, such as a load, a full sync with merge or a busy script, the longest time between two polls), `mm-eventloop-blocked` (the whole time of such a turn), `mm-link-input` (the input of the peer and primary links in one turn),
 `mm-pending-slice` (the pending keys at the start of a turn), `mm-pending-client` (the pending frames that a client
-command applies first), `mm-pending-module` (the pending frames that a read of the module API applies first), `mm-gc-cron` (the GC step, with its parts `mm-gc-replica-ops`, `mm-gc-feed`, `mm-gc-fold`,
+command applies first), `mm-pending-module` (the pending frames that a read of the module API applies first), `mm-gc-cron` (the GC step, with its parts `mm-gc-replica-ops`, `mm-gc-replica-lists`, `mm-gc-feed`, `mm-gc-fold`,
 `mm-gc-key-clocks`, `mm-gc-elems`, `mm-gc-lists`, `mm-gc-ops`), `mm-switch-cron`, `mm-epoch-cron`,
 `mm-replication-cron`, `mm-content-cron`, `mm-flow-cron` (the other periodic steps), and `mm-merge-gap` (the time between two turns of the event loop in a full sync with
 merge). Without multi-master these events do not occur.

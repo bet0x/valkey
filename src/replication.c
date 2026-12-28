@@ -14337,8 +14337,8 @@ static void mvccGcReset(void) {
  * key clocks are scanned, and their tombstones are only counted: mvccGcBusy() stays 1 while the pause keeps tombstones
  * that a peer can remove. No fold, no removal and no GC item (LISTGC, OPSGC, KEY) then: the propagation of a paused
  * node must not change (propagateNow()), and the dataset of a paused primary must not change. The GC continues at the
- * end of the pause. A replica removes the log entries of an OPSGC of its primary here too (mmOpsGcCron()), not during
- * a pause. No step runs while frames of an input batch wait for the next slices (mmOpsFlushPendingUntil()): the cutoff
+ * end of the pause. A replica removes the log entries of an OPSGC and the list state of a LISTGC of its primary here
+ * too, in steps (mmOpsGcCron(), mmListGcCron()), not during a pause. No step runs while frames of an input batch wait for the next slices (mmOpsFlushPendingUntil()): the cutoff
  * can be newer than their clocks, and a removed tombstone or log entry changes how they apply. The GC items go to the
  * stream only when a plain replica can use them (mvccGcFeedUpdate()). */
 void replicationMVCCGcCron(void) {
@@ -14347,6 +14347,7 @@ void replicationMVCCGcCron(void) {
     if (server.mm_ops_pending) return;
     int paused = isPausedActions(PAUSE_ACTION_REPLICA) != 0;
     if (!paused) mmLatencyRun("mm-gc-replica-ops", mmOpsGcCron(ustime() + budget));
+    if (!paused) mmLatencyRun("mm-gc-replica-lists", mmListGcCron(ustime() + budget));
     if (!server.active_replica || !server.multi_master) return;
     mmLatencyRun("mm-gc-feed", mvccGcFeedUpdate());
     if (!paused) mmLatencyRun("mm-gc-fold", mmOpsFold(ustime() + budget));
@@ -15739,7 +15740,10 @@ void mvccstateCommand(client *c) {
             if (c->id != CLIENT_ID_AOF) mvccAofRules((int)ts);
             j += 2;
         } else if (!strcasecmp(item, "LISTGC") && j + 1 < c->argc && getLongLongFromObject(c->argv[j + 1], &ts) == C_OK && ts > 0) {
-            mmListGcAll((uint64_t)ts);
+            if (c->id == CLIENT_ID_AOF)
+                mmListGcAll((uint64_t)ts);
+            else
+                mmListGcRequest((uint64_t)ts);
             j += 2;
         } else if ((!strcasecmp(item, "OPS") || !strcasecmp(item, "OPSPUT")) && j + 2 < c->argc && sdsEncodedObject(c->argv[j + 1]) &&
                    sdsEncodedObject(c->argv[j + 2])) {

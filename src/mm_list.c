@@ -87,6 +87,9 @@ typedef struct mmListState {
     uint64_t dval;
     uint64_t dterm;
     sds mk;
+    uint64_t gc_low;
+    uint64_t gc_seen;
+    struct mmlGcBig *gc_big;
 } mmListState;
 
 enum {
@@ -116,6 +119,16 @@ static struct {
     unsigned long long changes;
     unsigned long long gc_removed;
     unsigned long long merge_removed;
+    unsigned long long gc_visited;
+    unsigned long long gc_step_visited;
+    unsigned long long gc_step_max;
+    unsigned long long gc_state_resumes;
+    unsigned long long gc_lazy_frees;
+    unsigned long long gc_cycles;
+    list *gc_big;
+    uint64_t gc_requested;
+    int gc_requested_more;
+    int gc_wait_end;
     unsigned long gc_cursor;
     int gc_cycle_removed;
     int propagating;
@@ -149,6 +162,7 @@ static void mmlPendingSetEntryFree(void *entry) {
 }
 
 static void mmlStateFree(mmListState *st);
+static void mmlGcBigClear(void);
 
 static void mmlStateEntryFree(void *entry) {
     dictEntry *de = entry;
@@ -963,6 +977,34 @@ static void mmlDeleteAt(mmListState *st, size_t idx) {
 
 /* ---------------------------------------------------------------------------------------------------------------- */
 
+/* A list state with tombstones, set clocks and pending sets that the GC scans in steps (mmlGcBigStep()). paused is the
+ * table whose automatic shrink the scan stopped: a shrink between two steps can skip entries. */
+typedef struct mmlGcBig {
+    sds mk;
+    mmListState *st;
+    int phase;
+    unsigned long cursor;
+    dict *paused;
+    int resumed;
+} mmlGcBig;
+
+/* The tables of st go away (gone 0: a clear; gone 1: st is freed): the scan in steps of st does not use them. */
+static void mmlGcBigForget(mmListState *st, int gone) {
+    mmlGcBig *bk = st->gc_big;
+    if (bk == NULL) return;
+    bk->paused = NULL;
+    if (gone) {
+        bk->st = NULL;
+        st->gc_big = NULL;
+    }
+}
+
+/* An entry with clock ts goes into a table of st: the lower bound of the clocks of the GC (and of its scan) follows. */
+static void mmlGcLower(mmListState *st, uint64_t ts) {
+    if (ts < st->gc_low) st->gc_low = ts;
+    if (ts < st->gc_seen) st->gc_seen = ts;
+}
+
 static void mmlStateClear(mmListState *st) {
     for (size_t k = 0; k < st->nchunks; k++) mmlChunkFree(&st->chunks[k]);
     zfree(st->chunks);
@@ -982,13 +1024,14 @@ static void mmlStateClear(mmListState *st) {
         mmlIdFree(&st->hi);
         st->has_bounds = 0;
     }
+    mmlGcBigForget(st, 0);
     if (st->tombs) {
         mml.tombstones -= dictSize(st->tombs);
-        dictRelease(st->tombs);
+        if (freeDictAsync(st->tombs)) mml.gc_lazy_frees++;
         st->tombs = NULL;
     }
     if (st->sets) {
-        dictRelease(st->sets);
+        if (freeDictAsync(st->sets)) mml.gc_lazy_frees++;
         st->sets = NULL;
     }
     if (st->psets) {
@@ -1001,6 +1044,7 @@ static void mmlStateClear(mmListState *st) {
 static void mmlStateFree(mmListState *st) {
     if (st == NULL) return;
     mmlStateClear(st);
+    mmlGcBigForget(st, 1);
     sdsfree(st->mk);
     zfree(st->fen);
     zfree(st);
@@ -1278,8 +1322,12 @@ void mmListDropSlots(const unsigned char *slots) {
 void mmListClear(void) {
     if (mml.pending) dictEmpty(mml.pending, NULL);
     if (mml.states) dictEmpty(mml.states, NULL);
+    mmlGcBigClear();
     mml.gc_cursor = 0;
     mml.gc_cycle_removed = 0;
+    mml.gc_wait_end = 0;
+    mml.gc_requested = 0;
+    mml.gc_requested_more = 0;
     server.mm_list_tracking = server.active_replica && server.multi_master_config;
 }
 
@@ -1324,16 +1372,20 @@ static robj *mmlObjGet(robj *o, size_t idx) {
 }
 
 /* Put clock c for ID key k (the table owns k). keep_newer: an existing newer clock stays. Return 1 if the table changed. */
-static int mmlClockPut(dict **d, sds k, mmlClock c, int keep_newer) {
+static int mmlClockPut(mmListState *st, dict **d, sds k, mmlClock c, int keep_newer) {
     if (*d == NULL) *d = dictCreate(&mmlClockDictType);
     dictEntry *de = dictFind(*d, k);
     if (de) {
         mmlClock *cur = dictGetVal(de);
         int put = !keep_newer || mmlClockCmp(c, *cur) > 0;
-        if (put) *cur = c;
+        if (put) {
+            *cur = c;
+            mmlGcLower(st, c.ts);
+        }
         sdsfree(k);
         return put;
     }
+    mmlGcLower(st, c.ts);
     mmlClock *v = zmalloc(sizeof(*v));
     *v = c;
     dictAdd(*d, k, v);
@@ -1342,7 +1394,7 @@ static int mmlClockPut(dict **d, sds k, mmlClock c, int keep_newer) {
 
 static int mmlTombPut(mmListState *st, sds k, mmlClock c) {
     size_t before = st->tombs ? dictSize(st->tombs) : 0;
-    int put = mmlClockPut(&st->tombs, k, c, 1);
+    int put = mmlClockPut(st, &st->tombs, k, c, 1);
     mml.tombstones += dictSize(st->tombs) - before;
     return put;
 }
@@ -1414,7 +1466,7 @@ static void mmlApplyIns(mmlApplyCtx *a, const mmlId *id, robj *value) {
     decrRefCount(v);
     mmlInsertAt(st, idx, id, vh);
     if (has_set)
-        mmlClockPut(&st->sets, k, setc, 0);
+        mmlClockPut(st, &st->sets, k, setc, 0);
     else if (k)
         sdsfree(k);
     a->changes++;
@@ -1723,7 +1775,7 @@ static void mmlApplyInsRun(mmlApplyCtx *a, robj **argv, int argc, int from, int 
     }
     for (size_t i = 0; i < u; i++) {
         if (it[i].has_set)
-            mmlClockPut(&st->sets, it[i].key, it[i].setc, 0);
+            mmlClockPut(st, &st->sets, it[i].key, it[i].setc, 0);
         else
             sdsfree(it[i].key);
     }
@@ -1750,7 +1802,7 @@ static void mmlApplySet(mmlApplyCtx *a, const mmlId *id, mmlClock sc, robj *valu
             }
             mmlObjSet(a->o, idx, value);
             mmlValueChanged(st, idx, old_vh, mmlValueHash(value));
-            mmlClockPut(&st->sets, k, sc, 0);
+            mmlClockPut(st, &st->sets, k, sc, 0);
             a->changes++;
             return;
         }
@@ -1777,6 +1829,7 @@ static void mmlApplySet(mmlApplyCtx *a, const mmlId *id, mmlClock sc, robj *valu
         return;
     }
     a->state++;
+    mmlGcLower(st, sc.ts);
     mmlPendingSet *ps = zmalloc(sizeof(*ps));
     ps->clock = sc;
     ps->value = value;
@@ -2480,7 +2533,7 @@ void mmListAfterCall(client *c, mmListCall *mc) {
             mmlOpAdd(&b, "SET", &copy, v);
             mmlValueChanged(st, (size_t)mc->pos[0], mc->old_vh, mmlValueHash(v));
             decrRefCount(v);
-            mmlClockPut(&st->sets, mmlIdKey(&copy), op, 0);
+            mmlClockPut(st, &st->sets, mmlIdKey(&copy), op, 0);
             mmlIdFree(&copy);
             break;
         }
@@ -2768,7 +2821,7 @@ static int mmlRId(mmlReader *r, mmlId *id) {
     return C_OK;
 }
 
-static int mmlRKeyedClocks(mmlReader *r, dict **d, int tombs) {
+static int mmlRKeyedClocks(mmlReader *r, mmListState *st, dict **d, int tombs) {
     uint32_t n = (uint32_t)mmlGetN(r, 4);
     for (uint32_t i = 0; i < n && !r->err; i++) {
         mmlId id;
@@ -2777,7 +2830,7 @@ static int mmlRKeyedClocks(mmlReader *r, dict **d, int tombs) {
         sds k = mmlIdKey(&id);
         mmlIdFree(&id);
         size_t before = *d ? dictSize(*d) : 0;
-        mmlClockPut(d, k, c, 1);
+        mmlClockPut(st, d, k, c, 1);
         if (tombs) mml.tombstones += dictSize(*d) - before;
     }
     return r->err ? C_ERR : C_OK;
@@ -2854,7 +2907,7 @@ static mmListState *mmlDecode(const char *buf, size_t len) {
             have_prev = 1;
         }
     }
-    if (mmlRKeyedClocks(&r, &st->tombs, 1) != C_OK || mmlRKeyedClocks(&r, &st->sets, 0) != C_OK) goto err;
+    if (mmlRKeyedClocks(&r, st, &st->tombs, 1) != C_OK || mmlRKeyedClocks(&r, st, &st->sets, 0) != C_OK) goto err;
     uint32_t npsets = (uint32_t)mmlGetN(&r, 4);
     for (uint32_t i = 0; i < npsets && !r.err; i++) {
         mmlId id;
@@ -3715,33 +3768,54 @@ int mmListMerge(int dbid, robj *key, robj *peer_val, const char *peer_state, siz
 
 /* ---------------------------------------------------------------------------------------------------------------- */
 
+#define MML_GC_STATE_STEP 1024
+
 typedef struct mmlGcCtx {
     uint64_t cutoff;
     list *victims;
+    int steps;
+    int big;
+    size_t work;
 } mmlGcCtx;
 
-static void mmlGcDict(dict *d, uint64_t cutoff, int psets, int tombs) {
-    if (d == NULL) return;
-    dictIterator *di = dictGetSafeIterator(d);
-    dictEntry *de;
-    while ((de = dictNext(di)) != NULL) {
-        uint64_t ts = psets ? ((mmlPendingSet *)dictGetVal(de))->clock.ts : ((mmlClock *)dictGetVal(de))->ts;
-        if (ts >= cutoff) continue;
-        dictDelete(d, dictGetKey(de));
-        if (tombs) mml.tombstones--;
-        mml.gc_removed++;
-    }
-    dictReleaseIterator(di);
+/* The table of phase 0 (tombstones), 1 (set clocks) or 2 (pending sets) of st. */
+static dict *mmlGcPhaseDict(mmListState *st, int phase) {
+    if (phase == 0) return st->tombs;
+    return phase == 1 ? st->sets : st->psets;
 }
 
-static void mmlGcScan(void *privdata, void *entry) {
-    mmlGcCtx *gc = privdata;
-    dictEntry *de = entry;
-    sds mk = dictGetKey(de);
-    mmListState *st = dictGetVal(de);
-    mmlGcDict(st->tombs, gc->cutoff, 0, 1);
-    mmlGcDict(st->sets, gc->cutoff, 0, 0);
-    mmlGcDict(st->psets, gc->cutoff, 1, 0);
+/* Remove the entry de of the table of phase if it is older than the cutoff. A kept entry lowers the clock bound of the
+ * scan of st (gc_seen). */
+static void mmlGcEntry(mmListState *st, dict *d, int phase, dictEntry *de, uint64_t cutoff) {
+    uint64_t ts = phase == 2 ? ((mmlPendingSet *)dictGetVal(de))->clock.ts : ((mmlClock *)dictGetVal(de))->ts;
+    mml.gc_step_visited++;
+    if (ts >= cutoff) {
+        if (ts < st->gc_seen) st->gc_seen = ts;
+        return;
+    }
+    dictDelete(d, dictGetKey(de));
+    if (phase == 0) mml.tombstones--;
+    mml.gc_removed++;
+}
+
+/* Remove the tombstones, set clocks and pending sets of st that are older than the cutoff, all in one pass. The oldest
+ * clock that stays is then the clock bound of st (gc_low): a later scan with a cutoff that is not newer skips st. */
+static void mmlGcStateWalk(mmListState *st, uint64_t cutoff) {
+    st->gc_seen = UINT64_MAX;
+    for (int phase = 0; phase < 3; phase++) {
+        dict *d = mmlGcPhaseDict(st, phase);
+        if (d == NULL) continue;
+        dictIterator *di = dictGetSafeIterator(d);
+        dictEntry *de;
+        while ((de = dictNext(di)) != NULL) mmlGcEntry(st, d, phase, de, cutoff);
+        dictReleaseIterator(di);
+    }
+    st->gc_low = st->gc_seen;
+}
+
+/* Add the state st of mk to the victims if it holds nothing that a frame can use: no element, no tombstone and no
+ * pending set, an older base clock, and no list key. */
+static void mmlGcVictimCheck(mmlGcCtx *gc, sds mk, mmListState *st) {
     if (st->pending || st->len || st->base.ts >= gc->cutoff) return;
     if ((st->tombs && dictSize(st->tombs)) || (st->psets && dictSize(st->psets))) return;
     int d = mmlComposedDb(mk, sdslen(mk));
@@ -3751,6 +3825,120 @@ static void mmlGcScan(void *privdata, void *entry) {
     sdsfree(name);
     if (o && o->type == OBJ_LIST) return;
     listAddNodeTail(gc->victims, sdsdup(mk));
+}
+
+/* One state of the scan of mml.states. A state whose clock bound is not older than the cutoff costs no walk. A state
+ * with more than MML_GC_STATE_STEP entries goes to mml.gc_big (gc->steps): mmlGcBigStep() scans it in steps, and the
+ * scan of mml.states stops after this bucket. */
+static void mmlGcScan(void *privdata, void *entry) {
+    mmlGcCtx *gc = privdata;
+    dictEntry *de = entry;
+    sds mk = dictGetKey(de);
+    mmListState *st = dictGetVal(de);
+    if (st->gc_big && gc->steps) return;
+    if (st->gc_low < gc->cutoff) {
+        size_t n = (st->tombs ? dictSize(st->tombs) : 0) + (st->sets ? dictSize(st->sets) : 0) +
+                   (st->psets ? dictSize(st->psets) : 0);
+        if (gc->steps && n > MML_GC_STATE_STEP) {
+            mmlGcBig *bk = zcalloc(sizeof(*bk));
+            bk->mk = sdsdup(mk);
+            bk->st = st;
+            st->gc_big = bk;
+            st->gc_seen = UINT64_MAX;
+            if (mml.gc_big == NULL) mml.gc_big = listCreate();
+            listAddNodeTail(mml.gc_big, bk);
+            gc->big = 1;
+            return;
+        }
+        mmlGcStateWalk(st, gc->cutoff);
+        gc->work += n;
+    }
+    mmlGcVictimCheck(gc, mk, st);
+}
+
+typedef struct mmlGcStepCtx {
+    mmListState *st;
+    dict *d;
+    int phase;
+    uint64_t cutoff;
+} mmlGcStepCtx;
+
+static void mmlGcStepScan(void *privdata, void *entry) {
+    mmlGcStepCtx *w = privdata;
+    mmlGcEntry(w->st, w->d, w->phase, entry, w->cutoff);
+}
+
+/* Go on with the scan of the large state of bk to the deadline (ustime()): its tombstones, then its set clocks, then
+ * its pending sets, with a cursor in each table. The automatic shrink of the table stops during its scan. An entry that
+ * is put during the scan lowers the clock bound of the scan (mmlGcLower()). Return 1 at the end of the scan of the state. */
+static int mmlGcBigWalk(mmlGcBig *bk, uint64_t cutoff, long long deadline) {
+    mmListState *st = bk->st;
+    while (bk->phase < 3) {
+        dict *d = mmlGcPhaseDict(st, bk->phase);
+        if (d == NULL) {
+            bk->phase++;
+            bk->cursor = 0;
+            continue;
+        }
+        if (bk->paused != d) {
+            hashtablePauseAutoShrink(d);
+            bk->paused = d;
+        }
+        mmlGcStepCtx w = {st, d, bk->phase, cutoff};
+        for (unsigned long i = 1;; i++) {
+            bk->cursor = hashtableScan(d, bk->cursor, mmlGcStepScan, &w);
+            if (bk->cursor == 0) break;
+            if ((i & 63) == 0 && ustime() >= deadline) return 0;
+        }
+        hashtableResumeAutoShrink(d);
+        bk->paused = NULL;
+        bk->phase++;
+    }
+    st->gc_low = st->gc_seen;
+    return 1;
+}
+
+static void mmlGcBigFree(mmlGcBig *bk) {
+    if (bk->paused) hashtableResumeAutoShrink(bk->paused);
+    if (bk->st) bk->st->gc_big = NULL;
+    sdsfree(bk->mk);
+    zfree(bk);
+}
+
+/* Go on with the scan of the large states (mml.gc_big) to the deadline (ustime()). A state that was freed is dropped.
+ * Return 1 if no large state waits. */
+static int mmlGcBigStep(mmlGcCtx *gc, long long deadline) {
+    while (mml.gc_big && listLength(mml.gc_big)) {
+        listNode *ln = listFirst(mml.gc_big);
+        mmlGcBig *bk = listNodeValue(ln);
+        if (bk->st) {
+            if (bk->resumed) mml.gc_state_resumes++;
+            bk->resumed = 1;
+            if (!mmlGcBigWalk(bk, gc->cutoff, deadline)) return 0;
+            mmlGcVictimCheck(gc, bk->mk, bk->st);
+        }
+        mmlGcBigFree(bk);
+        listDelNode(mml.gc_big, ln);
+        if (ustime() >= deadline) break;
+    }
+    return mml.gc_big == NULL || listLength(mml.gc_big) == 0;
+}
+
+/* Drop the large states that wait for a scan in steps. */
+static void mmlGcBigClear(void) {
+    if (mml.gc_big == NULL) return;
+    while (listLength(mml.gc_big)) {
+        listNode *ln = listFirst(mml.gc_big);
+        mmlGcBigFree(listNodeValue(ln));
+        listDelNode(mml.gc_big, ln);
+    }
+}
+
+/* The end of one step of the list GC: count the entries that it visited. */
+static void mmlGcStepEnd(void) {
+    mml.gc_visited += mml.gc_step_visited;
+    if (mml.gc_step_visited > mml.gc_step_max) mml.gc_step_max = mml.gc_step_visited;
+    mml.gc_step_visited = 0;
 }
 
 static void mmlGcDropVictims(mmlGcCtx *gc) {
@@ -3766,33 +3954,73 @@ static void mmlGcDropVictims(mmlGcCtx *gc) {
 }
 
 /* Remove list state that no frame can use: tombstones, set clocks and pending sets older than the cutoff, and the
- * state of a missing key with an older base clock and nothing else. A part of the states on each call: the scan stops
- * at the end of the table or at the deadline (ustime()).
- * Return 1 at the end of a full scan that removed state: the replicas then do the same (mmListGcAll()). */
+ * state of a missing key with an older base clock and nothing else. A part of the states on each call, to the deadline
+ * (ustime()): the large states first (mmlGcBigStep()), then the scan of mml.states goes on. The deadline is checked
+ * also inside one large state, and a state with no entry older than the cutoff costs no walk (gc_low).
+ * Return 1 at the end of a full scan that removed state: the replicas then do the same (mmListGcRequest()). */
 int mmListGc(uint64_t cutoff, long long deadline) {
-    if (mml.states == NULL || cutoff == 0 || dictSize(mml.states) == 0) return 0;
+    if (mml.states == NULL || cutoff == 0) return 0;
     unsigned long long removed = mml.gc_removed;
-    mmlGcCtx gc = {cutoff, listCreate()};
-    for (unsigned long i = 1;; i++) {
-        mml.gc_cursor = hashtableScan(mml.states, mml.gc_cursor, mmlGcScan, &gc);
-        if (mml.gc_cursor == 0 || ((i & 15) == 0 && ustime() >= deadline)) break;
+    mmlGcCtx gc = {cutoff, listCreate(), 1, 0, 0};
+    int big_done = mmlGcBigStep(&gc, deadline);
+    if (big_done && !mml.gc_wait_end && ustime() < deadline) {
+        for (unsigned long i = 1;; i++) {
+            mml.gc_cursor = hashtableScan(mml.states, mml.gc_cursor, mmlGcScan, &gc);
+            if (mml.gc_cursor == 0 || gc.big) break;
+            if (((i & 15) == 0 || gc.work >= MML_GC_STATE_STEP) && ustime() >= deadline) break;
+            if (gc.work >= MML_GC_STATE_STEP) gc.work = 0;
+        }
+        if (mml.gc_cursor == 0) mml.gc_wait_end = 1;
+        if (gc.big) big_done = mmlGcBigStep(&gc, deadline);
     }
     mmlGcDropVictims(&gc);
+    mmlGcStepEnd();
     if (mml.gc_removed != removed) mml.gc_cycle_removed = 1;
-    if (mml.gc_cursor != 0 || !mml.gc_cycle_removed) return 0;
+    if (!mml.gc_wait_end || !big_done) return 0;
+    mml.gc_wait_end = 0;
+    mml.gc_cycles++;
+    if (!mml.gc_cycle_removed) return 0;
     mml.gc_cycle_removed = 0;
     return 1;
 }
 
-/* A replica: the GC of its primary did a full scan with this cutoff. */
+/* All list state with this cutoff in one pass (the load of an AOF). */
 void mmListGcAll(uint64_t cutoff) {
     if (mml.states == NULL || cutoff == 0) return;
-    mmlGcCtx gc = {cutoff, listCreate()};
+    mmlGcCtx gc = {cutoff, listCreate(), 0, 0, 0};
     unsigned long cursor = 0;
     do {
         cursor = hashtableScan(mml.states, cursor, mmlGcScan, &gc);
     } while (cursor != 0);
     mmlGcDropVictims(&gc);
+    mmlGcStepEnd();
+}
+
+/* A replica: the GC of its primary did a full scan with this cutoff (MVCCSTATE LISTGC). mmListGcCron() removes the
+ * state in steps. A request during a scan needs one more full scan. */
+void mmListGcRequest(uint64_t cutoff) {
+    if (cutoff <= mml.gc_requested) return;
+    if (mml.gc_requested || mml.gc_cursor || mml.gc_wait_end || (mml.gc_big && listLength(mml.gc_big)))
+        mml.gc_requested_more = 1;
+    mml.gc_requested = cutoff;
+}
+
+/* The GC that mmListGcRequest() asks for, in the time limit, until a full scan with the cutoff ends. A node with
+ * multi-master on drops the request: its own GC (mmListGc()) scans the states. */
+void mmListGcCron(long long deadline) {
+    if (mml.gc_requested == 0) return;
+    if (server.active_replica && server.multi_master) {
+        mml.gc_requested = 0;
+        mml.gc_requested_more = 0;
+        return;
+    }
+    unsigned long long cycles = mml.gc_cycles;
+    mmListGc(mml.gc_requested, deadline);
+    if (mml.gc_cycles == cycles) return;
+    if (mml.gc_requested_more)
+        mml.gc_requested_more = 0;
+    else
+        mml.gc_requested = 0;
 }
 
 char *mmListInfo(char *info) {
@@ -3803,7 +4031,13 @@ char *mmListInfo(char *info) {
                         "mm_list_fallbacks:%llu\r\n"
                         "mm_list_resyncs:%llu\r\n"
                         "mm_list_gc_removed:%llu\r\n"
-                        "mm_list_merge_removed:%llu\r\n",
+                        "mm_list_merge_removed:%llu\r\n"
+                        "mm_list_gc_visited:%llu\r\n"
+                        "mm_list_gc_step_max:%llu\r\n"
+                        "mm_list_gc_state_resumes:%llu\r\n"
+                        "mm_list_gc_big_states:%lu\r\n"
+                        "mm_list_gc_lazy_frees:%llu\r\n",
                         mmListStateCount(), mml.explicit_ids, mml.tombstones, mml.fallbacks, mml.resyncs,
-                        mml.gc_removed, mml.merge_removed);
+                        mml.gc_removed, mml.merge_removed, mml.gc_visited, mml.gc_step_max, mml.gc_state_resumes,
+                        mml.gc_big ? listLength(mml.gc_big) : 0UL, mml.gc_lazy_frees);
 }

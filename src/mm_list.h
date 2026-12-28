@@ -76,6 +76,8 @@ int mmListBase(const char *mvcc_key, size_t len, uint64_t *ts, const char **orig
 
 int mmListGc(uint64_t cutoff, long long deadline);
 void mmListGcAll(uint64_t cutoff);
+void mmListGcRequest(uint64_t cutoff);
+void mmListGcCron(long long deadline);
 char *mmListInfo(char *info);
 void mmListDigestRecompute(void);
 uint64_t mmListKeyTerm(const char *mk);

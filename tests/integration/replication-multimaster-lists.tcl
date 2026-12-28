@@ -1560,3 +1560,60 @@ start_server {overrides {save {}}} {
         assert_equal 0 [status $P mm_list_resyncs]
     }
 }}
+
+proc mml_fill {r key n} {
+    set batch [lrepeat 10000 v]
+    $r del $key
+    for {set i 0} {$i < $n / 10000} {incr i} { $r rpush $key {*}$batch }
+}
+
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes hz 100}} {
+start_server {overrides {save {} hz 100}} {
+    set P [srv -1 client]
+    set Q [srv 0 client]
+    $Q replicaof [srv -1 host] [srv -1 port]
+    wait_for_condition 100 100 {
+        [status $Q master_link_status] eq {up}
+    } else {
+        fail "the replica did not connect"
+    }
+
+    test {MM lists: the GC removes 200000 tombstones of one list in steps on the node and on its plain replica} {
+        $P debug mm-gc-pause 1
+        mml_fill $P mml:gcbig 200000
+        $P ltrim mml:gcbig 0 0
+        wait_for_ofs_sync $P $Q
+        assert_morethan_equal [status $P mm_list_tombstones] 199999
+        assert_morethan_equal [status $Q mm_list_tombstones] 199999
+        $P config set mvcc-tombstone-max-age 1
+        after 1500
+        $P debug mm-gc-pause 0
+        wait_for_condition 200 50 {
+            [status $P mm_list_tombstones] == 0 && [status $Q mm_list_tombstones] == 0
+        } else {
+            fail "list tombstones stay: P=[status $P mm_list_tombstones] Q=[status $Q mm_list_tombstones]"
+        }
+        assert_lessthan [status $P mm_list_gc_step_max] 100000
+        assert_lessthan [status $Q mm_list_gc_step_max] 100000
+        assert_morethan [status $P mm_list_gc_state_resumes] 0
+        assert_morethan [status $Q mm_list_gc_state_resumes] 0
+        assert_equal {v} [$Q lrange mml:gcbig 0 -1]
+        wait_for_ofs_sync $P $Q
+        assert_equal [$P debug digest] [$Q debug digest]
+        assert_equal [status $P mm_digest] [status $Q mm_digest]
+        $P config set mvcc-tombstone-max-age 86400
+    }
+
+    test {MM lists: the GC does not visit again the tombstones of a list state that are not older than the cutoff} {
+        mml_fill $P mml:gcnew 50000
+        $P ltrim mml:gcnew 0 0
+        assert_morethan_equal [status $P mm_list_tombstones] 49999
+        after 300
+        set visited [status $P mm_list_gc_visited]
+        after 500
+        assert_equal $visited [status $P mm_list_gc_visited]
+        assert_morethan_equal [status $P mm_list_tombstones] 49999
+        $P del mml:gcnew mml:gcbig
+    }
+}
+}
