@@ -1,6 +1,6 @@
 start_server {tags {"repl external:skip"}} {
-start_server {overrides {save {}}} {
-start_server {overrides {save {}}} {
+start_server {overrides {save {} active-replica yes multi-master yes}} {
+start_server {overrides {save {} active-replica yes multi-master yes}} {
     set replica [srv -2 client]
     set replica_host [srv -2 host]
     set p1 [srv -1 client]

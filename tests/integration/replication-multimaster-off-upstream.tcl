@@ -121,6 +121,30 @@ start_server {tags {"repl external:skip"} overrides {save {}}} {
         assert_equal [string map {mmnextidx mmnextid} $other_err] $script_err
         assert_equal 0 [r dbsize]
     }
+
+    test {MM off upstream: the primary refuses REPLCONF uuid as an unknown option} {
+        assert_equal {ERR Unrecognized REPLCONF option: uuid} [mmup_error r replconf uuid [string repeat ab 20]]
+    }
+
+    test {MM off upstream: the replica sends no REPLCONF uuid in its handshake} {
+        set port [find_available_port $::baseport $::portcount]
+        array unset ::mmup_hs
+        set ::mmup_hs(cmds) {}
+        set srv [socket -server mmup_hs_accept $port]
+        r replicaof 127.0.0.1 $port
+        wait_for_condition 100 100 {[update; info exists ::mmup_hs(done)]} else {
+            fail "the replica did not send PSYNC: $::mmup_hs(cmds)"
+        }
+        r replicaof no one
+        close $srv
+        set names {}
+        foreach cmd $::mmup_hs(cmds) {
+            set name [string toupper [lindex $cmd 0]]
+            if {$name eq {REPLCONF}} {append name " " [string tolower [lindex $cmd 1]]}
+            lappend names $name
+        }
+        assert_equal {PING {REPLCONF listening-port} {REPLCONF capa} {REPLCONF version} PSYNC} $names
+    }
 }
 
 start_server {tags {"repl external:skip"} overrides {save {} appendonly yes}} {

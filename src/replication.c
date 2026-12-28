@@ -31123,6 +31123,9 @@ static void mmPeerRepairRequest(client *c, const char *host, int port) {
  * - set-cluster-node-id <node-id>
  * Used to inform the primary of the node-id of the replica in cluster mode.
  *
+ * - uuid <origin-id> (only with active-replica and multi-master in the config, else an unknown option as upstream)
+ * The origin ID of the replica or of the peer of a forward link.
+ *
  * - mm-echo-skip <boot> (multi-master, after uuid)
  * The stream leaves out the frames that the replica has. The reply is
  * "+MMBOOT <origin> <boot>" of this node, so the replica knows the process of
@@ -31604,7 +31607,7 @@ void replconfCommand(client *c) {
             else
                 addReply(c, shared.ok);
             return;
-        } else if (!strcasecmp(objectGetVal(c->argv[j]), "uuid")) {
+        } else if (!strcasecmp(objectGetVal(c->argv[j]), "uuid") && server.active_replica && server.multi_master_config) {
             sds uuid = objectGetVal(c->argv[j + 1]);
             if (!isValidReplicationUUID(uuid)) {
                 addReplyErrorFormat(c,
@@ -38493,7 +38496,11 @@ int syncWithPrimaryHandleReceivePingReplyState(connection *conn) {
     return C_OK;
 }
 
-/* Send the handshake commands to the primary. REPLCONF uuid tells the primary the origin id of this node (multi-master). */
+/* 1 if the last handshake with the primary sent REPLCONF uuid, so the replica reads its reply. */
+static int mm_hs_uuid_sent = 0;
+
+/* Send the handshake commands to the primary. REPLCONF uuid tells the primary the origin id of this node, only from a
+ * node with active-replica and multi-master in the config: a plain replica sends the handshake of upstream Valkey. */
 int syncWithPrimaryHandleSendHandshakeState(connection *conn) {
     sds err;
     /* AUTH with the primary if required. */
@@ -38595,6 +38602,9 @@ int syncWithPrimaryHandleSendHandshakeState(connection *conn) {
     err = sendCommand(conn, "REPLCONF", "version", VALKEY_VERSION, NULL);
     if (err) goto err;
 
+    mm_hs_uuid_sent = server.active_replica && server.multi_master_config;
+    mm_hs_primary_origin[0] = '\0';
+    mm_hs_primary_boot = 0;
     if (server.active_replica && server.multi_master) {
         char boot[32];
         snprintf(boot, sizeof(boot), "%llu", server.rreplay_boot_seq);
@@ -38603,7 +38613,7 @@ int syncWithPrimaryHandleSendHandshakeState(connection *conn) {
                               mm_restart_token, NULL);
         else
             err = sendCommand(conn, "REPLCONF", "uuid", server.mm_origin_id, "mm-echo-skip", boot, NULL);
-    } else {
+    } else if (mm_hs_uuid_sent) {
         err = sendCommand(conn, "REPLCONF", "uuid", server.mm_origin_id, NULL);
     }
     if (err) goto err;
@@ -38937,10 +38947,13 @@ void syncWithPrimary(connection *conn) {
             syncWithPrimaryHandleError(&conn);
             return;
         }
-        server.repl_state = REPL_STATE_RECEIVE_UUID_REPLY;
-        return;
+        if (mm_hs_uuid_sent) {
+            server.repl_state = REPL_STATE_RECEIVE_UUID_REPLY;
+            return;
+        }
+        /* fall through */
     case REPL_STATE_RECEIVE_UUID_REPLY:
-        if (syncWithPrimaryHandleReceiveUUIDReplyState(conn) == C_ERR) {
+        if (mm_hs_uuid_sent && syncWithPrimaryHandleReceiveUUIDReplyState(conn) == C_ERR) {
             syncWithPrimaryHandleError(&conn);
             return;
         }
