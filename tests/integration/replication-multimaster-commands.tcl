@@ -329,6 +329,32 @@ start_server {overrides {save {}}} {
         assert_equal 0 [$nodeA exists t:bad]
     }
 
+    test {MM RREPLAY batch with a payload that does not apply after a valid command is all or nothing} {
+        set origin 4545454545454545454545454545454545454545
+        set i 0
+        foreach bad [list \
+            [list 6 MMOP t:half0 1000 $origin NEWOP x] \
+            [list 6 MMOP t:half1 1000 {} INCRBY 5] \
+            [list 4 MMFOLD t:half2 1000 notilde] \
+            [list 3 MMEXPIRED t:half3 notanumber]] {
+            set ts [clock microseconds]
+            set peer [valkey_client -1]
+            $peer select 9
+            assert_equal OK [$peer replconf capa rreplay-peer]
+            catch {$peer rreplay $origin 9 [incr i] $ts MULTI 2 9 $ts 3 set t:half$i v 9 $ts {*}$bad}
+            $peer close
+            assert_equal 0 [$nodeA exists t:half$i]
+        }
+        set ts [clock microseconds]
+        set peer [valkey_client -1]
+        $peer select 9
+        assert_equal OK [$peer replconf capa rreplay-peer]
+        assert_equal 10 [$peer rreplay $origin 9 10 $ts MULTI 2 9 $ts 3 set t:whole v 9 $ts 6 MMOP t:whole:n $ts $origin INCRBY 5]
+        $peer close
+        assert_equal v [$nodeA get t:whole]
+        assert_equal 5 [$nodeA get t:whole:n]
+    }
+
     # Apply frames to nodeA and nodeB in a different order, without relay between them. Each frame is {node origin ts cmd...}.
     proc mm_seq_frames {frames} {
         foreach n [list $::nodeA_seq $::nodeB_seq] {$n config set multi-master-no-forward yes}

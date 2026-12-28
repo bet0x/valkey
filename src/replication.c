@@ -32444,6 +32444,16 @@ static int mvccApplyStaleStringTTL(client *c, struct serverCommand *cmd, robj **
     return applied;
 }
 
+/* Return 1 if MMFOLD <key> <ts> <tie-break> [<ttl> <serialized-value>] in the database dbid is valid, and set *ts and
+ * *ttl. Else return 0. */
+static int mmFoldIsValid(robj **argv, int argc, long long dbid, long long *ts, long long *ttl) {
+    *ts = 0;
+    *ttl = 0;
+    return (argc == 4 || argc == 6) && dbid >= 0 && getLongLongFromObject(argv[2], ts) == C_OK && *ts > 0 &&
+           (uint64_t)*ts <= MVCC_CLOCK_MAX && sdsEncodedObject(argv[3]) && ((char *)objectGetVal(argv[3]))[0] == '~' &&
+           (argc == 4 || (getLongLongFromObject(argv[4], ttl) == C_OK && *ttl >= 0 && sdsEncodedObject(argv[5])));
+}
+
 /* MMFOLD <key> <ts> <tie-break> [<ttl> <serialized-value>]: the fold of the log of partial writes of a key (spec 017).
  * It is a write of the full key (RESTORE REPLACE, ABSTTL if ttl is not 0, or DEL without a value) at the clock
  * (ts, tie-break) of the fold, not at the clock of the frame. The tie-break "~<origin>" sorts after each partial write
@@ -32451,9 +32461,7 @@ static int mvccApplyStaleStringTTL(client *c, struct serverCommand *cmd, robj **
  * gives only its clocks (mvccStampFoldClock()). */
 static int mmFoldApply(client *c, robj **argv, int argc, long long dbid) {
     long long ts = 0, ttl = 0;
-    if ((argc != 4 && argc != 6) || dbid < 0 || getLongLongFromObject(argv[2], &ts) != C_OK || ts <= 0 || (uint64_t)ts > MVCC_CLOCK_MAX || !sdsEncodedObject(argv[3]) ||
-        ((char *)objectGetVal(argv[3]))[0] != '~' ||
-        (argc == 6 && (getLongLongFromObject(argv[4], &ttl) != C_OK || ttl < 0 || !sdsEncodedObject(argv[5])))) {
+    if (!mmFoldIsValid(argv, argc, dbid, &ts, &ttl)) {
         serverLog(LL_WARNING, "Invalid RREPLAY from primary: MMFOLD is not valid");
         return RREPLAY_APPLY_ERR;
     }
@@ -32504,6 +32512,13 @@ void replicationMMFold(int dbid, robj *key, uint64_t ts) {
     replicationMMFoldValue(dbid, key, ts, o, o ? getExpire(db, key) : -1);
 }
 
+/* Return 1 if MMEXPIRED <key> <when> in the database dbid is valid, and set *when. Else return 0. */
+static int mmExpiredIsValid(robj **argv, int argc, long long dbid, long long *when) {
+    *when = -1;
+    return argc == 3 && dbid >= 0 && dbid < server.dbnum && sdsEncodedObject(argv[1]) &&
+           getLongLongFromObject(argv[2], when) == C_OK && *when >= 0;
+}
+
 /* MMEXPIRED <key> <when>: a peer expired the key at its absolute TTL when (ms). If the key has a TTL here that is not later
  * than when, this node expires it now as its own expire (keyspace event "expired"; no frame of its own for the same time).
  * Else the expire is a delete of the key at the clock of the expire (mmExpireClock(), the empty tie-break): the value, the
@@ -32517,7 +32532,7 @@ void replicationMMFold(int dbid, robj *key, uint64_t ts) {
  * clock that is not older) is a stale frame (rreplayUnchangedResult()). */
 static int mmExpiredApply(client *c, robj **argv, int argc, long long dbid) {
     long long when;
-    if (argc != 3 || dbid < 0 || dbid >= server.dbnum || !sdsEncodedObject(argv[1]) || getLongLongFromObject(argv[2], &when) != C_OK || when < 0) {
+    if (!mmExpiredIsValid(argv, argc, dbid, &when)) {
         serverLog(LL_WARNING, "Invalid RREPLAY from primary: MMEXPIRED is not valid");
         return RREPLAY_APPLY_ERR;
     }
@@ -32835,10 +32850,23 @@ static int rreplayApplyPayloadLWW(client *c, struct serverCommand *payload_cmd, 
     return RREPLAY_APPLY_RELAY;
 }
 
+/* Return 1 if the apply of a payload of a batch cannot fail: the format checks of MMOP (for example an inner command
+ * that this node does not know), MMFOLD and MMEXPIRED, which rreplayApplyPayload() does only when it applies them. The
+ * apply of the other payloads does not fail after the checks of rreplayApplyBatch(). */
+static int rreplayBatchPayloadApplies(struct serverCommand *cmd, robj **argv, int argc, long long dbid) {
+    long long v1, v2;
+    if (mmOpsIsOp(cmd)) return mmOpsFrameIsValid(argv, argc);
+    if (cmd->proc == mmfoldCommand) return mmFoldIsValid(argv, argc, dbid, &v1, &v2);
+    if (cmd->proc == mmexpiredCommand) return mmExpiredIsValid(argv, argc, dbid, &v1);
+    return 1;
+}
+
 /* Apply a batch frame: RREPLAY <origin> <dbid> <replay-id> <mvcc-ts> MULTI <n> [<dbid> <mvcc-ts> <argc> <command> [arg ...]] ...
- * A batch is the write commands of one transaction or one script of the origin. All commands are checked first, then
- * applied in this call, so no other client sees a part of the batch. Each command has its own clock and the LWW checks
- * of a single frame. Return RREPLAY_APPLY_RELAY if a command was applied or relayed, else as rreplayApplyPayload(). */
+ * A batch is the write commands of one transaction or one script of the origin. All commands are checked first (also
+ * rreplayBatchPayloadApplies()), then applied in this call, so no other client sees a part of the batch. A batch thus
+ * applies as a whole or not at all: a command that fails after the commands before it applied would leave them in the
+ * data and the AOF of this node, but not on its replicas. Each command has its own clock and the LWW checks of a single
+ * frame. Return RREPLAY_APPLY_RELAY if a command was applied or relayed, else as rreplayApplyPayload(). */
 static int rreplayApplyBatch(client *c, const char *origin_uuid, unsigned long long replay_id) {
     typedef struct {
         struct serverCommand *cmd;
@@ -32879,6 +32907,11 @@ static int rreplayApplyBatch(client *c, const char *origin_uuid, unsigned long l
         if (cmd == NULL || !commandCheckArity(cmd, (int)argc, &err) || !rreplayPayloadIsValid(cmd, c->argv + pos, (int)argc)) {
             serverLog(LL_WARNING, "Invalid RREPLAY batch: command %lld is not valid%s%s", i, err ? ": " : "", err ? err : "");
             sdsfree(err);
+            zfree(ops);
+            return RREPLAY_APPLY_ERR;
+        }
+        if (!rreplayBatchPayloadApplies(cmd, c->argv + pos, (int)argc, dbid)) {
+            serverLog(LL_WARNING, "Invalid RREPLAY batch: command %lld (%s) is not valid, no command of the batch applies", i, cmd->fullname);
             zfree(ops);
             return RREPLAY_APPLY_ERR;
         }

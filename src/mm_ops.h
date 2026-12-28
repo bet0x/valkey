@@ -53,6 +53,7 @@ void mmOpsCallRelease(mmOpsCall *mc);
 
 int mmOpsIsOp(struct serverCommand *cmd);
 int mmOpsApplyFrame(int dbid, struct serverObject **argv, int argc);
+int mmOpsFrameIsValid(struct serverObject **argv, int argc);
 int mmOpsQueueWrite(struct serverCommand *cmd, struct serverObject **argv, int argc, int dbid, uint64_t ts, const char *tie_break);
 void mmOpsBatchBegin(void);
 void mmOpsBatchEnd(int carry);

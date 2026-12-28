@@ -4641,6 +4641,14 @@ int mmOpsNoAnyKeyBreach(void) {
     return 1;
 }
 
+/* Return 1 if MMOP <key> <ts> <origin> <command> <args...> is valid (mmoParse() gives an entry), else 0. */
+int mmOpsFrameIsValid(robj **argv, int argc) {
+    mmoEntry *x = mmoParse(argv, argc);
+    if (x == NULL) return 0;
+    mmoEntryFree(x);
+    return 1;
+}
+
 /* Apply MMOP of an RREPLAY frame. A write that is not newer than the full write of its target is lost.
  * Return 1 if the write was applied or waits to apply (mmoQueue()), 0 if it was lost or the log has it, -1 if the frame
  * is not valid. */
