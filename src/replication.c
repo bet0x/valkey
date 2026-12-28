@@ -911,7 +911,9 @@ static void upstreamRuntimeQueueStop(valkeyUpstreamRuntime *runtime) {
 
 /* Queue frame for an ACK on the forward link of runtime. The entry gets *take (the same bytes as frame) and sets it to
  * NULL if take is not NULL and *take is set, else a copy of frame: the first queue of an own frame takes the encoded
- * frame, so one own frame is not copied for one forward link. */
+ * frame, so one own frame is not copied for one forward link. If the append stops the queue (the cap dropped an unsent
+ * frame on a down link), the stop frees each entry: the caller then gets *take back, because frame stays the source of
+ * the next upstreams (fanoutRReplayFrameToUpstreams()). */
 static rreplayPendingFrame *upstreamRuntimeQueueReplayFrame(valkeyUpstreamRuntime *runtime, unsigned long long replay_id, const sds frame, sds *take) {
     if (!upstreamRuntimeSupportsReplayQueue(runtime) || replay_id == 0 || frame == NULL) return NULL;
     if (runtime->replay_fullsync_required) {
@@ -928,7 +930,8 @@ static rreplayPendingFrame *upstreamRuntimeQueueReplayFrame(valkeyUpstreamRuntim
     if (runtime->replay_pending_frames == NULL) return NULL;
 
     sds copy;
-    if (take && *take) {
+    int took = take && *take;
+    if (took) {
         copy = *take;
         *take = NULL;
     } else {
@@ -970,7 +973,13 @@ static rreplayPendingFrame *upstreamRuntimeQueueReplayFrame(valkeyUpstreamRuntim
                       "Dropped %lu pending replay frames for upstream %s:%d due to rreplay-pending-max-entries=%lld. "
                       "Peer full sync request is now required.",
                       dropped, runtime->host ? runtime->host : "?", runtime->port, server.rreplay_pending_max_entries);
-            if (!upstreamRuntimeLinkIsUp(runtime)) upstreamRuntimeQueueStop(runtime);
+            if (!upstreamRuntimeLinkIsUp(runtime)) {
+                if (took) {
+                    *take = entry->frame;
+                    entry->frame = sdsdup(*take);
+                }
+                upstreamRuntimeQueueStop(runtime);
+            }
             return NULL;
         }
     }
