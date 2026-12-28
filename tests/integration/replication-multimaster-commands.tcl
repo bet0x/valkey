@@ -959,6 +959,18 @@ start_server {tags {"repl external:skip"} overrides {save {} active-replica yes 
             assert_equal OK [R 1 config set multi-master yes]
         }
 
+        test {MM node that fails to lock the dir in CONFIG SET active-replica yes multi-master yes keeps both values} {
+            assert_equal OK [R 1 config set multi-master no]
+            assert_equal OK [R 1 config set active-replica no]
+            assert_equal OK [R 1 config set dir $dir0]
+            assert_error "*used by another multi-master node*" {R 1 config set active-replica yes multi-master yes}
+            assert_equal no [lindex [R 1 config get active-replica] 1]
+            assert_equal no [lindex [R 1 config get multi-master] 1]
+            assert_equal 0 [count_log_message -1 "Failed restoring"]
+            assert_equal OK [R 1 config set dir $dir1]
+            assert_equal OK [R 1 config set active-replica yes multi-master yes]
+        }
+
         test {MM node that loads the RDB of another node keeps its origin ID and does not take its replication ID} {
             set id0 [status r mm_origin_id]
             set id1 [s -1 mm_origin_id]

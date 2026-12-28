@@ -176,3 +176,23 @@ start_server [list overrides $rte_overrides] {
     }
 }
 }
+
+# The one-call form with multi-master before active-replica gives the origin ID and the gen of the two-call form.
+start_server [list tags {"repl external:skip"} overrides $rte_overrides] {
+    test {MM runtime enable with CONFIG SET multi-master yes active-replica yes in one call: same origin ID and gen} {
+        set id [status r mm_origin_id]
+        set gen [status r mm_data_gen]
+        r set rte:o v
+        r save
+        rte_restart {{multi-master no} {active-replica no}}
+        assert_equal v [r get rte:o]
+        assert_equal OK [r config set multi-master yes active-replica yes]
+        assert_equal 1 [status r multi_master]
+        assert_equal $id [status r mm_origin_id]
+        assert_equal [expr {$gen + 1}] [status r mm_data_gen]
+        assert_morethan [status r mm_data_floor] 0
+        assert_equal [list $id "gen [expr {$gen + 1}]"] [rte_node_file [rte_dir r]]
+        assert_equal 0 [status r mm_lsdb_retired]
+        assert_equal 0 [rte_own_id_retired]
+    }
+}

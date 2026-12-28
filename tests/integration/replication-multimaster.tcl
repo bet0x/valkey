@@ -82,6 +82,62 @@ test {MM config: the dependencies are still checked at startup} {
     assert_match {*multi-master-no-forward requires multi-master yes*} $err
 }
 
+proc mm_cfg_values {r} {
+    set out {}
+    foreach name {active-replica multi-master multi-master-no-forward maxmemory} {
+        lappend out [lindex [$r config get $name] 1]
+    }
+    return $out
+}
+
+start_server {tags {"repl external:skip"} overrides {save {}}} {
+    test {MM config: CONFIG SET of active-replica, multi-master and multi-master-no-forward in one call does not depend on the order} {
+        assert_equal OK [r config set multi-master yes active-replica yes]
+        assert_equal {yes yes no 0} [mm_cfg_values r]
+        assert_equal 1 [s multi_master]
+        assert_equal OK [r config set active-replica no multi-master no]
+        assert_equal {no no no 0} [mm_cfg_values r]
+        assert_equal 0 [s multi_master]
+        assert_equal OK [r config set active-replica yes multi-master yes]
+        assert_equal OK [r config set multi-master no active-replica no]
+        assert_equal {no no no 0} [mm_cfg_values r]
+        assert_equal OK [r config set multi-master-no-forward yes multi-master yes active-replica yes]
+        assert_equal {yes yes yes 0} [mm_cfg_values r]
+        assert_equal 1 [s multi_master]
+        assert_equal OK [r config set active-replica no multi-master no multi-master-no-forward no]
+        assert_equal {no no no 0} [mm_cfg_values r]
+        assert_equal 0 [s multi_master]
+    }
+
+    test {MM config: CONFIG SET in one call with an invalid result fails and keeps all values} {
+        assert_error {*multi-master requires active-replica yes*} {r config set maxmemory 10mb multi-master yes active-replica no}
+        assert_error {*multi-master requires active-replica yes*} {r config set active-replica no multi-master yes maxmemory 10mb}
+        assert_error {*multi-master-no-forward requires multi-master yes*} {r config set multi-master-no-forward yes active-replica yes}
+        assert_equal {no no no 0} [mm_cfg_values r]
+        assert_error {*argument 'maxmemory'*} {r config set active-replica yes multi-master yes maxmemory bad}
+        assert_error {*argument 'maxmemory'*} {r config set multi-master-no-forward yes multi-master yes active-replica yes maxmemory bad}
+        assert_equal {no no no 0} [mm_cfg_values r]
+        assert_equal 0 [s multi_master]
+
+        r config set active-replica yes multi-master yes
+        set id [s mm_origin_id]
+        assert_error {*active-replica cannot be disabled while multi-master is enabled*} {r config set active-replica no maxmemory 10mb}
+        assert_error {*multi-master-no-forward requires multi-master yes*} {r config set multi-master-no-forward yes multi-master no}
+        assert_error {*multi-master-no-forward requires multi-master yes*} {r config set multi-master no multi-master-no-forward yes}
+        assert_error {*argument 'maxmemory'*} {r config set multi-master no active-replica no maxmemory bad}
+        assert_equal {yes yes no 0} [mm_cfg_values r]
+        r config set multi-master-no-forward yes
+        assert_error {*multi-master cannot be disabled while multi-master-no-forward is enabled*} {r config set multi-master no active-replica no}
+        assert_error {*multi-master cannot be disabled while multi-master-no-forward is enabled*} {r config set active-replica no multi-master no}
+        assert_equal {yes yes yes 0} [mm_cfg_values r]
+        assert_equal 1 [s multi_master]
+        assert_equal $id [s mm_origin_id]
+        assert_equal 0 [count_log_message 0 "Failed restoring"]
+        assert_equal OK [r config set multi-master no multi-master-no-forward no active-replica no]
+        assert_equal {no no no 0} [mm_cfg_values r]
+    }
+}
+
 start_server {tags {"repl external:skip"} overrides {save {}}} {
 start_server {overrides {save {}}} {
 start_server {overrides {save {}}} {

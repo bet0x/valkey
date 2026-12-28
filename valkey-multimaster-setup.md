@@ -912,7 +912,9 @@ The node retires its old ID by itself when it knows it (the file `mm-node.local`
   the link state of the mesh, `mm_lsdb_stable:0`, for ever). After a `CONFIG SET dir` between the start and the
   enable, the node keeps the ID of the dir of its start and retires the ID of the new dir, as `CONFIG SET dir` does.
   The first `CONFIG SET multi-master yes` of the process writes `mm-node.local` and waits for the disk, as a start
-  does. Set `active-replica` first: `CONFIG SET active-replica yes multi-master yes` (one call or two).
+  does. One call can set both, in any order: `CONFIG SET multi-master yes active-replica yes`. The rules between
+  `active-replica`, `multi-master`, `multi-master-no-forward` and `multi-master-peers` use the values at the end of
+  the call: the order of the names does not change the result, and a call that fails keeps all values.
 - `CONFIG SET dir` to the dir of a node that is gone: the `mm-node.local` of that dir has the origin ID of the other
   node, and the file gets the origin ID of this node. The node retires the ID of the file (log "The new dir has the
   origin ID ... of another node"), with the clock of the frames of that ID that it has (its cover): each peer removes

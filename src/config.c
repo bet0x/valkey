@@ -493,6 +493,41 @@ static int updateClientOutputBufferLimit(sds *args, int arg_len, const char **er
  * abnormal aggregate `save T C` functionality. Remove in the future. */
 static int reading_config_file;
 
+/* The rules between active-replica, multi-master, multi-master-no-forward and multi-master-peers. They use the final
+ * values of the config file or of the CONFIG SET call (set_configs, with the values before the call in old_values), so
+ * the order of the names in the call or of the lines in the file does not change the result, and the rollback of a
+ * failed call does not check them. Return NULL if the values are valid, else the error, with *arg set to the config
+ * to report. */
+static const char *mmConfigDependencyError(standardConfig **set_configs, sds *old_values, int count, const char **arg) {
+    int ar = 0, mm = 0, nf = 0, peers_first = 0;
+    for (int i = 0; i < count; i++) {
+        const char *name = set_configs[i]->name;
+        if (!strcmp(name, "active-replica"))
+            ar = 1;
+        else if (!strcmp(name, "multi-master"))
+            mm = 1;
+        else if (!strcmp(name, "multi-master-no-forward"))
+            nf = 1;
+        else if (!strcmp(name, "multi-master-peers"))
+            peers_first = old_values[i][0] == '\0' && server.mm_cluster_peers != NULL;
+    }
+    if (server.multi_master_config && !server.active_replica) {
+        *arg = mm ? "multi-master" : "active-replica";
+        return ar && !mm ? "active-replica cannot be disabled while multi-master is enabled"
+                         : "multi-master requires active-replica yes";
+    }
+    if (server.multi_master_no_forward && !server.multi_master_config) {
+        *arg = nf ? "multi-master-no-forward" : "multi-master";
+        return mm && !nf ? "multi-master cannot be disabled while multi-master-no-forward is enabled"
+                         : "multi-master-no-forward requires multi-master yes";
+    }
+    if (peers_first && !server.cluster_enabled && server.multi_master_config && replicationMMHasUpstreams()) {
+        *arg = "multi-master-peers";
+        return "multi-master-peers is not allowed on a node with upstreams: remove them first (REPLICAOF NO ONE)";
+    }
+    return NULL;
+}
+
 void loadServerConfigFromString(sds config) {
     deprecatedConfig deprecated_configs[] = {
         {"list-max-ziplist-entries", 2, 2},
@@ -672,14 +707,8 @@ void loadServerConfigFromString(sds config) {
         err = "replicaof directive not allowed in cluster mode";
         goto loaderr;
     }
-    if (server.multi_master_config && !server.active_replica) {
-        err = "multi-master requires active-replica yes";
-        goto loaderr;
-    }
-    if (server.multi_master_no_forward && !server.multi_master_config) {
-        err = "multi-master-no-forward requires multi-master yes";
-        goto loaderr;
-    }
+    const char *mm_arg;
+    if ((err = mmConfigDependencyError(NULL, NULL, 0, &mm_arg)) != NULL) goto loaderr;
     server.multi_master = server.multi_master_config && !server.cluster_enabled && !(server.mm_cluster_peers && server.primary_host);
     server.mm_list_tracking = server.active_replica && server.multi_master_config;
     mmContentStartup(server.active_replica && server.multi_master_config);
@@ -1025,6 +1054,11 @@ void configSetCommand(client *c) {
                 }
             }
         }
+    }
+
+    if ((errstr = mmConfigDependencyError(set_configs, old_values, config_count, &err_arg_name)) != NULL) {
+        restoreBackupConfig(set_configs, old_values, config_count, NULL, NULL);
+        goto err;
     }
 
     /* Apply all configs after being set */
@@ -2726,14 +2760,9 @@ static int updateMultiMasterPeers(const char **err) {
 
 /* multi-master-peers: "<host>:<port> ...", one node of each peer cluster. An IPv6 address is "[<address>]:<port>".
  * A standalone multi-master node with the config is a peer cluster of one node (008 C13): it has no upstreams, so a
- * multi-master node with upstreams must remove them before it sets the config. */
+ * multi-master node with upstreams must remove them before it sets the config (mmConfigDependencyError()). */
 static int isValidMultiMasterPeers(char *val, const char **err) {
     if (val == NULL || val[0] == '\0') return 1;
-    if (!reading_config_file && !server.cluster_enabled && server.mm_cluster_peers == NULL && server.multi_master_config &&
-        replicationMMHasUpstreams()) {
-        *err = "multi-master-peers is not allowed on a node with upstreams: remove them first (REPLICAOF NO ONE)";
-        return 0;
-    }
     int count = 0;
     sds *parts = sdssplitargs(val, &count);
     int ok = parts != NULL && count > 0;
@@ -2766,30 +2795,6 @@ static int updateMultiMasterOwner(const char **err) {
     return 1;
 }
 
-/* The checks between active-replica, multi-master and multi-master-no-forward do not run while the config file is read,
- * because CONFIG REWRITE can write them in any order. loadServerConfigFromString() checks them after the last line. */
-static int isValidActiveReplicaConfig(int val, const char **err) {
-    if (reading_config_file) return 1;
-    if (!val && server.multi_master_config) {
-        *err = "active-replica cannot be disabled while multi-master is enabled";
-        return 0;
-    }
-    return 1;
-}
-
-static int isValidMultiMasterConfig(int val, const char **err) {
-    if (reading_config_file) return 1;
-    if (val && !server.active_replica) {
-        *err = "multi-master requires active-replica yes";
-        return 0;
-    }
-    if (!val && server.multi_master_no_forward) {
-        *err = "multi-master cannot be disabled while multi-master-no-forward is enabled";
-        return 0;
-    }
-    return 1;
-}
-
 static int isValidMultiMasterOriginId(char *val, const char **err) {
     if (val == NULL || val[0] == '\0') return 1;
     if (strlen(val) != CONFIG_RUN_ID_SIZE) {
@@ -2801,15 +2806,6 @@ static int isValidMultiMasterOriginId(char *val, const char **err) {
             *err = "multi-master-origin-id must be 40 hexadecimal characters";
             return 0;
         }
-    }
-    return 1;
-}
-
-static int isValidMultiMasterNoForwardConfig(int val, const char **err) {
-    if (reading_config_file) return 1;
-    if (val && !server.multi_master_config) {
-        *err = "multi-master-no-forward requires multi-master yes";
-        return 0;
     }
     return 1;
 }
@@ -3701,8 +3697,8 @@ standardConfig static_configs[] = {
     createBoolConfig("replica-serve-stale-data", "slave-serve-stale-data", MODIFIABLE_CONFIG, server.repl_serve_stale_data, 1, NULL, NULL),
     createBoolConfig("replica-read-only", "slave-read-only", DEBUG_CONFIG | MODIFIABLE_CONFIG, server.repl_replica_ro, 1, NULL, NULL),
     createBoolConfig("replica-ignore-maxmemory", "slave-ignore-maxmemory", MODIFIABLE_CONFIG, server.repl_replica_ignore_maxmemory, 1, NULL, NULL),
-    createBoolConfig("active-replica", NULL, MODIFIABLE_CONFIG, server.active_replica, 0, isValidActiveReplicaConfig, NULL),
-    createBoolConfig("multi-master", NULL, MODIFIABLE_CONFIG, server.multi_master_config, 0, isValidMultiMasterConfig, updateMultiMaster),
+    createBoolConfig("active-replica", NULL, MODIFIABLE_CONFIG, server.active_replica, 0, NULL, NULL),
+    createBoolConfig("multi-master", NULL, MODIFIABLE_CONFIG, server.multi_master_config, 0, NULL, updateMultiMaster),
     createStringConfig("multi-master-peers", NULL, MODIFIABLE_CONFIG, EMPTY_STRING_IS_NULL, server.mm_cluster_peers, NULL, isValidMultiMasterPeers, updateMultiMasterPeers),
     createStringConfig("multi-master-owned-keys", NULL, MODIFIABLE_CONFIG, EMPTY_STRING_IS_NULL, server.mm_owned_keys, NULL, NULL, updateMultiMasterOwner),
     createStringConfig("multi-master-key-owner", NULL, MODIFIABLE_CONFIG, EMPTY_STRING_IS_NULL, server.mm_key_owner, NULL, isValidMultiMasterKeyOwner, updateMultiMasterOwner),
@@ -3710,7 +3706,7 @@ standardConfig static_configs[] = {
     createBoolConfig("multi-master-cluster-replica-writes", NULL, MODIFIABLE_CONFIG, server.mm_cluster_replica_writes, 0, NULL, NULL),
     createIntConfig("multi-master-peers-map-interval", NULL, MODIFIABLE_CONFIG, 1, 3600, server.mm_cluster_map_interval, 10, INTEGER_CONFIG, NULL, NULL),
     createBoolConfig("mm-divergence-repair", NULL, MODIFIABLE_CONFIG, server.mm_divergence_repair, 1, NULL, NULL),
-    createBoolConfig("multi-master-no-forward", NULL, MODIFIABLE_CONFIG, server.multi_master_no_forward, 0, isValidMultiMasterNoForwardConfig, updateMultiMasterNoForward),
+    createBoolConfig("multi-master-no-forward", NULL, MODIFIABLE_CONFIG, server.multi_master_no_forward, 0, NULL, updateMultiMasterNoForward),
     createBoolConfig("multi-master-flow-control", NULL, MODIFIABLE_CONFIG, server.mm_flow_control, 1, NULL, NULL),
     createIntConfig("multi-master-merge-step-delay", NULL, MODIFIABLE_CONFIG | HIDDEN_CONFIG, 0, INT_MAX, server.mm_merge_step_delay, 0, INTEGER_CONFIG, NULL, NULL),
     createIntConfig("multi-master-epoch-rebuild-step-delay", NULL, MODIFIABLE_CONFIG | HIDDEN_CONFIG, 0, 1000000, server.mm_epoch_rebuild_step_delay, 0, INTEGER_CONFIG, NULL, NULL),

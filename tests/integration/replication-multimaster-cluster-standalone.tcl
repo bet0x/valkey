@@ -84,6 +84,19 @@ start_server {tags {"repl external:skip"} overrides {active-replica yes multi-ma
     }
 }
 
+start_server {tags {"repl external:skip"} overrides {active-replica yes}} {
+    test "MM standalone-cluster: multi-master yes and multi-master-peers in one call on a node with a primary fail in both orders" {
+        r REPLICAOF 127.0.0.1 1
+        assert_error "*not allowed on a node with upstreams*" {r CONFIG SET multi-master yes multi-master-peers 127.0.0.1:1}
+        assert_error "*not allowed on a node with upstreams*" {r CONFIG SET multi-master-peers 127.0.0.1:1 multi-master yes}
+        assert_equal {} [lindex [r CONFIG GET multi-master-peers] 1]
+        assert_equal no [lindex [r CONFIG GET multi-master] 1]
+        r REPLICAOF NO ONE
+        assert_equal OK [r CONFIG SET multi-master-peers 127.0.0.1:1 multi-master yes]
+        assert_equal OK [r CONFIG SET multi-master no multi-master-peers ""]
+    }
+}
+
 # R 0, R 1 and R 2: the primaries of the cluster, R 3 replicates R 0. R 4: the standalone node.
 mm_start_cluster_standalone 3 1 {tags {"repl external:skip cluster"}} {
     set cc [valkey_cluster 127.0.0.1:[srv 0 port]]
