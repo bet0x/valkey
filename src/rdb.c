@@ -1970,10 +1970,63 @@ int rdbSaveInfoReplAuxFields(rio *rdb, rdbSaveInfo *rsi) {
     return 1;
 }
 
-/* Save a few default AUX fields with information about the RDB generated. With a rdbSaveInfo, also the key clocks of
- * all keys (newest first), in each kind of save: a key without its clock in an RDB of a multi-master node has another
- * digest than on its peers after a load, and no merge of a restart repair gives the clock back (the peers know that the
- * node has the writes of the key). mvcc-rdb-clock-max-entries is deprecated and has no effect. */
+/* The multi-master AUX fields of an RDB with a rdbSaveInfo: the MVCC clock, the upstreams, the logs of partial writes,
+ * the key clocks of all keys (newest first, in each kind of save: a key without its clock in an RDB of a multi-master
+ * node has another digest than on its peers after a load, and no merge of a restart repair gives the clock back, because
+ * the peers know that the node has the writes of the key), the element clocks, the library state, the mode of the rules and the node state. mvcc-rdb-clock-max-entries is
+ * deprecated and has no effect. */
+static int rdbSaveMMInfoAuxFields(rio *rdb, int rdbflags, rdbSaveInfo *rsi) {
+    if (rdbSaveAuxFieldStrInt(rdb, "mvcc-clock", server.mvcc_clock) == -1) return -1;
+    if (rdbSaveMMUpstreamAuxFields(rdb) == -1) return -1;
+    if (replicationMVCCSaveOpsAuxFields(rdb) == -1) return -1;
+    unsigned long mvcc_count = replicationMMKeyClockCount(server.mvcc_key_clock);
+    if (rdbSaveAuxFieldStrInt(rdb, "mvcc-keys-count", mvcc_count) == -1) return -1;
+    if (mvcc_count) {
+        mvccPersistEntry *entries = zmalloc(sizeof(*entries) * mvcc_count);
+        unsigned long n = 0;
+
+        dictIterator di;
+        dictInitIterator(&di, server.mvcc_key_clock);
+        dictEntry *de;
+
+        while ((de = dictNext(&di)) != NULL && n < mvcc_count) {
+            sds mvcc_key = dictGetKey(de);
+            uint64_t *clockp = dictGetVal(de);
+            if (mvcc_key == NULL || clockp == NULL || *clockp == 0) continue;
+            if (!replicationMMRdbFilterKeep(mvcc_key)) continue;
+            entries[n++] = (mvccPersistEntry){
+                .key = mvcc_key,
+                .ts = *clockp,
+                .tie_break = replicationMMKeyClockEntryTieBreak(de),
+            };
+        }
+
+        if (n > 1) qsort(entries, n, sizeof(*entries), mvccPersistEntrySortDesc);
+
+        mvccKcBatch batch = {.body = sdsempty(), .id = 0};
+        int rc = 0;
+        for (unsigned long i = 0; i < n && rc != -1; i++) {
+            if (rsi->mvcc_kc_compat)
+                rc = mvccSaveKeyClockCompat(rdb, i, entries[i].key, entries[i].ts, entries[i].tie_break);
+            else
+                rc = mvccKcBatchAdd(rdb, &batch, entries[i].key, entries[i].ts, entries[i].tie_break);
+        }
+        if (rc != -1) rc = mvccKcBatchFlush(rdb, &batch);
+        sdsfree(batch.body);
+        zfree(entries);
+        if (rc == -1) return -1;
+    }
+
+    if (replicationMVCCSaveAuxFields(rdb) == -1) return -1;
+    if (replicationMMFuncSaveAux(rdb) == -1) return -1;
+    if (replicationMMRules() && rdbSaveAuxFieldStrInt(rdb, "mm-rules", 1) == -1) return -1;
+    if (rdbSaveMMNodeAuxFields(rdb, rdbflags) == -1) return -1;
+    return 1;
+}
+
+/* Save a few default AUX fields with information about the RDB generated. With a rdbSaveInfo, also the multi-master
+ * AUX fields (rdbSaveMMInfoAuxFields()) if the node needs them (replicationMMRdbAuxNeeded()): a plain node writes the
+ * fields of upstream Valkey. */
 int rdbSaveInfoAuxFields(rio *rdb, int rdbflags, rdbSaveInfo *rsi) {
     int redis_bits = (sizeof(void *) == 8) ? 64 : 32;
     int aof_base = (rdbflags & RDBFLAGS_AOF_PREAMBLE) != 0;
@@ -1987,51 +2040,7 @@ int rdbSaveInfoAuxFields(rio *rdb, int rdbflags, rdbSaveInfo *rsi) {
     /* Handle saving options that generate aux fields. */
     if (rsi) {
         if (rdbSaveInfoReplAuxFields(rdb, rsi) == -1) return -1;
-        if (rdbSaveAuxFieldStrInt(rdb, "mvcc-clock", server.mvcc_clock) == -1) return -1;
-        if (rdbSaveMMUpstreamAuxFields(rdb) == -1) return -1;
-        if (replicationMVCCSaveOpsAuxFields(rdb) == -1) return -1;
-        unsigned long mvcc_count = replicationMMKeyClockCount(server.mvcc_key_clock);
-        if (rdbSaveAuxFieldStrInt(rdb, "mvcc-keys-count", mvcc_count) == -1) return -1;
-        if (mvcc_count) {
-            mvccPersistEntry *entries = zmalloc(sizeof(*entries) * mvcc_count);
-            unsigned long n = 0;
-
-            dictIterator di;
-            dictInitIterator(&di, server.mvcc_key_clock);
-            dictEntry *de;
-
-            while ((de = dictNext(&di)) != NULL && n < mvcc_count) {
-                sds mvcc_key = dictGetKey(de);
-                uint64_t *clockp = dictGetVal(de);
-                if (mvcc_key == NULL || clockp == NULL || *clockp == 0) continue;
-                if (!replicationMMRdbFilterKeep(mvcc_key)) continue;
-                entries[n++] = (mvccPersistEntry){
-                    .key = mvcc_key,
-                    .ts = *clockp,
-                    .tie_break = replicationMMKeyClockEntryTieBreak(de),
-                };
-            }
-
-            if (n > 1) qsort(entries, n, sizeof(*entries), mvccPersistEntrySortDesc);
-
-            mvccKcBatch batch = {.body = sdsempty(), .id = 0};
-            int rc = 0;
-            for (unsigned long i = 0; i < n && rc != -1; i++) {
-                if (rsi->mvcc_kc_compat)
-                    rc = mvccSaveKeyClockCompat(rdb, i, entries[i].key, entries[i].ts, entries[i].tie_break);
-                else
-                    rc = mvccKcBatchAdd(rdb, &batch, entries[i].key, entries[i].ts, entries[i].tie_break);
-            }
-            if (rc != -1) rc = mvccKcBatchFlush(rdb, &batch);
-            sdsfree(batch.body);
-            zfree(entries);
-            if (rc == -1) return -1;
-        }
-
-        if (replicationMVCCSaveAuxFields(rdb) == -1) return -1;
-        if (replicationMMFuncSaveAux(rdb) == -1) return -1;
-        if (replicationMMRules() && rdbSaveAuxFieldStrInt(rdb, "mm-rules", 1) == -1) return -1;
-        if (rdbSaveMMNodeAuxFields(rdb, rdbflags) == -1) return -1;
+        if (replicationMMRdbAuxNeeded() && rdbSaveMMInfoAuxFields(rdb, rdbflags, rsi) == -1) return -1;
     }
     if (rdbSaveAuxFieldStrInt(rdb, "aof-base", aof_base) == -1) return -1;
 

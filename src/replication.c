@@ -35359,6 +35359,13 @@ void replicationMMLoadDropState(int aof) {
               aof && server.aof_state == AOF_ON ? " (an AOF rewrite removes it from the AOF)" : "");
 }
 
+/* Return 1 if an RDB of this node has the multi-master AUX fields: on a node with active-replica and multi-master, on a
+ * replica that applies the frames of its primary with the multi-master rules, and on a node with multi-master state (a
+ * replica keeps the state of a load). A plain node writes only the AUX fields of upstream Valkey. */
+int replicationMMRdbAuxNeeded(void) {
+    return (server.active_replica && server.multi_master_config) || replicationMMRules() || mmLoadedStateFound();
+}
+
 /* The data cover of the replica of a filtered RDB, by origin. Set in the parent only for the fork of the RDB, so only the
  * child process uses it. */
 typedef struct mmRdbFilterCover {

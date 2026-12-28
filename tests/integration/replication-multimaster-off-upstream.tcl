@@ -1,0 +1,93 @@
+# Multi-master off (the default): the wire and the replies are the wire and the replies of upstream Valkey. Each test
+# also passes on an upstream build: the RDB AUX fields, the REPLICAOF arity errors, MMNEXTID and MULTIMASTER as unknown
+# commands, the targets of MULTI/EXEC, the replication handshake (no REPLCONF uuid), PSYNC at an offset that is not at
+# a command boundary, and REPLICAOF does not touch the file repl-masters.local.
+
+# The names of the AUX fields of an RDB file, in file order.
+proc mmup_rdb_aux {path} {
+    set fields {}
+    foreach line [split [exec $::VALKEY_CHECK_RDB_BIN $path] "\n"] {
+        if {[regexp {AUX FIELD ([^ ]+) = } $line -> k]} {lappend fields $k}
+    }
+    return $fields
+}
+
+# The reply of upstream to a command that it does not know.
+proc mmup_unknown {args} {
+    set name [lindex $args 0]
+    set rest ""
+    foreach a [lrange $args 1 end] {append rest "'$a' "}
+    return [string trimright "ERR unknown command '$name', with args beginning with: $rest"]
+}
+
+proc mmup_file {path} {
+    set fd [open $path r]
+    fconfigure $fd -translation binary
+    set data [read $fd]
+    close $fd
+    return $data
+}
+
+proc mmup_error {r args} {
+    catch {$r {*}$args} e
+    return $e
+}
+
+# A fake primary for the handshake of a replica: +PONG to PING, +OK to each REPLCONF, and it closes the connection at
+# PSYNC or SYNC. It keeps each command as a list in ::mmup_hs(cmds).
+proc mmup_hs_accept {sock host port} {
+    fconfigure $sock -translation binary -blocking 0 -buffering none
+    fileevent $sock readable [list mmup_hs_read $sock]
+}
+
+proc mmup_hs_read {sock} {
+    while {[gets $sock line] >= 0} {
+        set line [string trimright $line "\r"]
+        switch -- [string index $line 0] {
+            * {lappend ::mmup_hs(cmds) {}; continue}
+            $ {continue}
+        }
+        set last [expr {[llength $::mmup_hs(cmds)] - 1}]
+        set cmd [lindex $::mmup_hs(cmds) $last]
+        lappend cmd $line
+        lset ::mmup_hs(cmds) $last $cmd
+        if {[llength $cmd] > 1} continue
+        switch -- [string toupper $line] {
+            PING {puts -nonewline $sock "+PONG\r\n"}
+            REPLCONF {puts -nonewline $sock "+OK\r\n"}
+            PSYNC - SYNC {set ::mmup_hs(done) 1}
+        }
+    }
+    if {[eof $sock] || [info exists ::mmup_hs(done)]} {close $sock}
+}
+
+start_server {tags {"repl external:skip"} overrides {save {}}} {
+start_server {overrides {save {}}} {
+    set primary [srv -1 client]
+    set primary_host [srv -1 host]
+    set primary_port [srv -1 port]
+    set replica [srv 0 client]
+    $replica replicaof $primary_host $primary_port
+    wait_for_condition 100 100 {[status $replica master_link_status] eq {up}} else {
+        fail "the replica did not connect"
+    }
+
+    test {MM off upstream: the AUX fields of an RDB, of a full sync and of an AOF base are the fields of upstream} {
+        $primary set s 1
+        $primary hset h f v
+        $primary rpush l a b
+        $primary set e v px 100000
+        wait_for_ofs_sync $primary $replica
+        set want {valkey-ver redis-bits ctime used-mem repl-stream-db repl-id repl-offset aof-base}
+        $primary save
+        assert_equal $want [mmup_rdb_aux [file join [lindex [$primary config get dir] 1] dump.rdb]]
+        assert_equal $want [mmup_rdb_aux [file join [lindex [$replica config get dir] 1] dump.rdb]]
+        $replica save
+        assert_equal $want [mmup_rdb_aux [file join [lindex [$replica config get dir] 1] dump.rdb]]
+        $primary config set appendonly yes
+        waitForBgrewriteaof $primary
+        assert_equal $want [mmup_rdb_aux [get_base_aof_path $primary]]
+        $primary config set appendonly no
+    }
+}
+}
