@@ -4271,7 +4271,9 @@ void updateCommandLatencyHistogram(struct hdr_histogram **latency_histogram, int
 
 /* Handle the alsoPropagate() API to handle commands that want to propagate
  * multiple separated commands. Note that alsoPropagate() is not affected
- * by CLIENT_PREVENT_PROP flag. */
+ * by CLIENT_PREVENT_PROP flag. A transaction goes with MULTI and EXEC to the
+ * AOF and the replicas, as upstream; on a node with active-replica and
+ * multi-master only to the targets of its commands. */
 static void propagatePendingCommands(void) {
     /* This is done before the check on server.also_propagate.numops.  Numops
      * might be zero if there is no replica but we might be running bgIteration
@@ -4297,8 +4299,11 @@ static void propagatePendingCommands(void) {
         transaction = 0;
     }
 
-    int multi_target = 0;
-    for (j = 0; j < server.also_propagate.numops; j++) multi_target |= server.also_propagate.ops[j].target & ~PROPAGATE_MM_LOCAL;
+    int multi_target = PROPAGATE_AOF | PROPAGATE_REPL;
+    if (server.active_replica && server.multi_master_config) {
+        multi_target = 0;
+        for (j = 0; j < server.also_propagate.numops; j++) multi_target |= server.also_propagate.ops[j].target & ~PROPAGATE_MM_LOCAL;
+    }
     int rreplay_batch = transaction && server.active_replica && server.multi_master;
 
     if (transaction) {

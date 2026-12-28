@@ -139,4 +139,28 @@ start_server {tags {"repl external:skip"} overrides {save {} appendonly yes}} {
         }
         close_replication_stream $repl
     }
+
+    test {MM off upstream: a transaction of AOF-only writes sends MULTI and EXEC to the replicas} {
+        set repl [attach_to_replication_stream]
+        r eval {server.set_repl(server.REPL_AOF); server.call('set', 'a', '1'); server.call('set', 'b', '2')} 0
+        r set marker 1
+        assert_replication_stream $repl {
+            {multi}
+            {exec}
+            {select *}
+            {set marker 1}
+        }
+        close_replication_stream $repl
+    }
+
+    test {MM off upstream: a transaction of replica-only writes writes MULTI and EXEC to the AOF} {
+        r eval {server.set_repl(server.REPL_REPLICA); server.call('set', 'c', '1'); server.call('set', 'd', '2')} 0
+        r set marker2 1
+        wait_for_condition 50 100 {[string match "*marker2*" [mmup_file [get_last_incr_aof_path r]]]} else {
+            fail "the AOF has no marker2"
+        }
+        set aof [mmup_file [get_last_incr_aof_path r]]
+        set tail [string range $aof [string first "marker\r\n" $aof] end]
+        assert_equal "marker\r\n\$1\r\n1\r\n*1\r\n\$5\r\nMULTI\r\n*1\r\n\$4\r\nEXEC\r\n*3\r\n\$3\r\nset\r\n\$7\r\nmarker2\r\n\$1\r\n1\r\n" $tail
+    }
 }
