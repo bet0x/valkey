@@ -776,3 +776,48 @@ proc mm_cover_restart_test {name pairs} {
 }
 
 mm_cover_restart_test {a line A-B-C} {0 1 1 0 1 2 2 1}
+
+# A node that starts with its RDB and a new origin ID loads the cover of its old ID from the mm-cover AUX. It drops the
+# progress of the old ID at the start: the data of the node has all frames of the old ID. Before, the old ID stayed as
+# an origin with progress that is not a member when no peer sent its link state record (the node ran alone before), so
+# the GC by progress and the epoch close stopped for good, also on a peer that merged the RDB of the node.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+    set nodeA [srv -1 client]
+    set nodeB [srv 0 client]
+    set A_addr [list [srv -1 host] [srv -1 port]]
+    set B_addr [list [srv 0 host] [srv 0 port]]
+
+    test {MM retire: a node that starts with its RDB and a new origin ID drops the progress of its old ID, also when no peer knows the old ID} {
+        for {set i 0} {$i < 50} {incr i} {$nodeB set retire:alone:$i v$i}
+        set old [status $nodeB mm_origin_id]
+        set new [mm_new_origin_id]
+        set fp [open [srv 0 config_file] a]
+        puts $fp "multi-master-origin-id $new"
+        close $fp
+        restart_server 0 true false 1 save
+        set nodeB [srv 0 client]
+        set nodes [list $nodeA $nodeB]
+        assert_equal $new [status $nodeB mm_origin_id]
+        assert_equal 50 [llength [$nodeB keys retire:alone:*]]
+        verify_log_message 0 "*New origin ID with the data of the old origin ID $old*" 0
+        set listed [mm_origin_listed $nodeB $old]
+        $nodeA replicaof add {*}$B_addr
+        $nodeB replicaof add {*}$A_addr
+        wait_for_condition 200 100 {
+            [mm_lsdb_stable_on $nodes 2] && [llength [$nodeA keys retire:alone:*]] == 50
+        } else {
+            fail "the link state is not stable: [lmap n $nodes {list [status $n mm_lsdb_stable] [status $n mm_lsdb_members]}]"
+        }
+        set closed [lmap n $nodes {status $n mm_epoch_closed}]
+        wait_for_condition 100 100 {
+            [mm_cover_safe_on $nodes] && [status $nodeA mm_epoch_closed] > [lindex $closed 0] + 2 &&
+            [status $nodeB mm_epoch_closed] > [lindex $closed 1] + 2
+        } else {
+            fail "the GC by progress or the epoch close waits: safe [lmap n $nodes {status $n mm_cover_safe_clock}], closed $closed -> [lmap n $nodes {status $n mm_epoch_closed}], old ID listed [lmap n $nodes {mm_origin_listed $n $old}]"
+        }
+        assert_equal 0 $listed
+        foreach n $nodes {assert {![mm_origin_listed $n $old]}}
+    }
+}
+}

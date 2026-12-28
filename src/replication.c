@@ -4156,25 +4156,45 @@ void replicationApplyRdbOrigin(const rdbSaveInfo *rsi) {
     if (rsi->rreplay_seq > server.rreplay_seq) server.rreplay_seq = rsi->rreplay_seq;
 }
 
+/* Remove the progress of an origin ID that this process retires (mmOriginRetire()). The load of the own RDB makes it
+ * from the own entry of the mm-cover AUX (the old ID). No frame of the old ID can come that this node waits for: its
+ * frames are in the data, or the peers retire it at once. Before, the old ID was not a member and sent no heartbeat, so
+ * it stopped the GC by progress, the GC by cover and the epoch close: in standalone mode until a peer sent the record
+ * of the old ID (never if no peer knew it), in cluster mode for repl-timeout seconds. A later full sync from a peer
+ * that still waits for frames of the old ID can make it again: the peer knows the old ID, so the retired record removes
+ * it as on the peer (mmOriginProgressCron()). */
+static void mmOriginProgressDropRetired(const char *id) {
+    if (server.mm_origin_progress == NULL) return;
+    sds origin = sdsnew(id);
+    if (dictFind(server.mm_origin_progress, origin) != NULL) {
+        serverLog(LL_NOTICE, "Origin %s is retired by this node: its progress is removed.", origin);
+        mmCoverForgetOrigin(origin);
+        mmOriginProgressRemove(origin);
+    }
+    sdsfree(origin);
+}
+
 /* The origin ID of mm-node.local (the ID of this node before this start) is not the origin ID of this process: a start
  * without the data of this node (no RDB, no config), or a new multi-master-origin-id. The old ID never sends a frame
  * again: mmLinkStateRetire() retires it in the link state of the mesh. If the loaded RDB has the old ID, the retired
  * record carries the highest clock of its frames (AUX mm-frame-clock): a peer keeps the progress of the old ID until
  * its cover of the old ID reaches that clock, so the frames of the old ID that a relay still holds arrive first
  * (mmOriginProgressCron()). Without the data the clock is not known: the peers retire the old ID at once, and this node
- * claims no cover before its first full sync. */
+ * claims no cover before its first full sync. This node removes its own progress of the old ID at once
+ * (mmOriginProgressDropRetired()). */
 static void mmOriginRetireOld(void) {
     if (mm_node_origin[0] == '\0' || !strcasecmp(mm_node_origin, server.mm_origin_id) || mmOriginRetired(mm_node_origin)) return;
     if (mm_rdb_origin[0] != '\0' && !strcasecmp(mm_rdb_origin, mm_node_origin)) {
         mmOriginRetire(mm_node_origin, server.mm_frame_clock);
         serverLog(LL_NOTICE, "New origin ID with the data of the old origin ID %s (%s): the peers retire it when they have its frames up to clock %llu.",
                   mm_node_origin, MM_NODE_FILENAME, (unsigned long long)server.mm_frame_clock);
-        return;
+    } else {
+        mmOriginRetire(mm_node_origin, 0);
+        mm_cover_unsynced = 1;
+        serverLog(LL_NOTICE, "The data of this node does not have its origin ID %s (%s): the peers retire it. The node claims no cover before its first full sync.",
+                  mm_node_origin, MM_NODE_FILENAME);
     }
-    mmOriginRetire(mm_node_origin, 0);
-    mm_cover_unsynced = 1;
-    serverLog(LL_NOTICE, "The data of this node does not have its origin ID %s (%s): the peers retire it. The node claims no cover before its first full sync.",
-              mm_node_origin, MM_NODE_FILENAME);
+    mmOriginProgressDropRetired(mm_node_origin);
 }
 
 /* CONFIG SET multi-master yes locked mm-node.local (replicationMMNodeLock()), before replicationMMNodeSave() writes the

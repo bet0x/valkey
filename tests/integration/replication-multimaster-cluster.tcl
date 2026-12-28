@@ -3458,6 +3458,29 @@ mm_start_two_clusters 1 0 1 0 {tags {"repl external:skip cluster"}} {
         after 3000
         assert {[mm_links_digest {0 1 1 0} match]}
     }
+
+    # The old origin ID has no heartbeat, so its progress (from the mm-cover AUX) held the epoch close for repl-timeout.
+    test "MM cluster: a node with a new origin ID has no progress of its old ID after the restart, and closes epochs at once" {
+        set old [mm_origin_id_of 0]
+        set new [mm_sa_new_origin_id]
+        R 0 CONFIG SET repl-timeout 60
+        R 0 CONFIG REWRITE
+        set fp [open [srv 0 config_file] a]
+        puts $fp "multi-master-origin-id $new"
+        close $fp
+        restart_server 0 true false 1 save
+        assert_equal $new [mm_origin_id_of 0]
+        set listed [expr {$old in [mm_origin_ids 0]}]
+        set closed [s 0 mm_epoch_closed]
+        wait_for_condition 150 100 {
+            [mm_cluster_consistent 0 1] && [s 0 mm_epoch_closed] > $closed + 2
+        } else {
+            fail "A0 closes no epoch: closed $closed -> [s 0 mm_epoch_closed], origins [mm_origin_ids 0]"
+        }
+        assert_equal 0 $listed
+        assert {$old ni [mm_origin_ids 0]}
+        verify_log_message 0 "*Origin $old is retired by this node*" 0
+    }
 }
 
 mm_start_two_clusters 1 0 1 0 {tags {"repl external:skip cluster"}} {
