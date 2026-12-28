@@ -1334,6 +1334,37 @@ mm_start_two_clusters 1 0 1 0 {tags {"repl external:skip cluster"}} {
     }
 } 0
 
+# Two clusters of one node: the base value of a log has a TTL that ended before the merge and a kept entry removed it.
+# The peer has an older delete of the key, so the merge steps after the load also see the key (the tombstone).
+mm_start_two_clusters 1 0 1 0 {tags {"repl external:skip cluster"}} {
+    test "MM cluster: a merge keeps the kept entries of a base value whose TTL ended before the merge" {
+        R 0 DEBUG MM-GC-PAUSE 1
+        R 1 DEBUG MM-GC-PAUSE 1
+        R 1 SET bx old
+        R 1 DEL bx
+        after 10
+        R 0 SET bx 0 PX 300
+        for {set i 0} {$i < 5} {incr i} {
+            R 0 INCREX bx BYINT 1
+        }
+        R 0 INCREX bx BYINT 1 PERSIST
+        R 0 INCREX bx BYINT 1
+        assert_equal {7 -1} [list [R 0 GET bx] [R 0 PTTL bx]]
+        assert_morethan [s 0 mm_ops_entries] 6
+        after 500
+        set merges [s 0 mm_cluster_merges]
+        mm_two_clusters_connect 1 0 1 0
+        wait_for_condition 200 100 {
+            [s 0 mm_cluster_merges] > $merges && [s 0 mm_cluster_merge] eq "none" && [s -1 mm_cluster_merge] eq "none"
+        } else {
+            fail "the nodes did not merge at the first contact: [s 0 mm_cluster_merge]"
+        }
+        assert_equal {7 -1} [list [R 0 GET bx] [R 0 PTTL bx]]
+        wait_for_condition 100 100 {[R 1 GET bx] eq {7}} else {fail "the key did not reach the peer: [R 1 GET bx]"}
+        assert_equal -1 [R 1 PTTL bx]
+    }
+} 0
+
 # The XOR of the clock digests (mm_digest) of the nodes idxs (R index). Each key clock is on one primary of a cluster, so
 # the XOR of the primaries of one cluster is the same as the XOR of the primaries of the other cluster.
 proc mm_xor_digest {idxs} {
