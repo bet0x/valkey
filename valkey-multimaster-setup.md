@@ -1722,6 +1722,11 @@ Checks (`INFO multimaster` on a primary):
   The session is an rdb-only replica on the peer (as for `valkey-cli --rdb`).
 - `mm_cluster_synced_origins`: the peer origins that this primary merged from. A link to another origin (two clusters
   with data, a new primary in the peer cluster) gets a merge at once.
+- `mm_cluster_slot_applied_origins`: the origins with progress values of the convergence check of the links (this node,
+  the peer origins, the relayed origins). The values of an origin go with its progress; the values of an origin that
+  came only with a merged or loaded RDB and has no progress here go after `repl-timeout` seconds
+  (`mm_cluster_slot_applied_dropped`, a log line "no progress on this node"). The old origin ID of a node that starts
+  with a new `multi-master-origin-id` is not loaded.
 - `mm_restart_repair`: not 0 after a restart without the last save before a shutdown (a crash, an AOF without the mark
   of a clean shutdown), or after a
   promotion of this node. The peer nodes then merge from this node, so they get the frames that the old process or the

@@ -143,7 +143,7 @@ static void mmClusterPeerOrigin(valkeyUpstreamRuntime *runtime, sds origin);
 static void mmSlotAppliedNote(const char *origin, int slot, unsigned long long replay_id);
 static void mmSlotAppliedNoteFrame(const char *origin, unsigned long long replay_id, robj **argv, int argc);
 static void mmSlotAppliedForget(const char *origin);
-static void mmSlotAppliedMerge(const rdbSaveInfo *rsi);
+static void mmSlotAppliedMerge(const rdbSaveInfo *rsi, int own_rdb);
 static void mmClusterSendWaiting(int force);
 static int mmClusterLinkCheck(valkeyUpstreamRuntime *runtime, const unsigned char *own, uint64_t *progressp, uint64_t *digestp);
 static int mmClusterLinkSlots(valkeyUpstreamRuntime *runtime, const unsigned char *own, unsigned char *sbits);
@@ -4236,6 +4236,7 @@ static void replicationOriginIdConflict(client *c) {
     getRandomHexChars(server.mm_origin_id, CONFIG_RUN_ID_SIZE);
     server.mm_origin_id[CONFIG_RUN_ID_SIZE] = '\0';
     server.mm_applied_own = 0;
+    mmSlotAppliedForget(old);
     serverLog(LL_WARNING, "Replica %s has the multi-master origin ID of this node (%s). New origin ID: %s",
               replicationGetReplicaName(c), old, server.mm_origin_id);
     replicationMMNodeSave();
@@ -5142,9 +5143,11 @@ static void mmOriginProgressKeepSeen(sds origin, const mmOriginProgress *p) {
     }
 }
 
-/* Remove the progress of an origin (mmOriginProgressKeepSeen() first). */
+/* Remove the progress of an origin (mmOriginProgressKeepSeen() first), and its progress values of the convergence check
+ * (008 C12): the peers remove them when they remove its progress, so a check would wait for them for ever. */
 static void mmOriginProgressRemove(sds origin) {
     mmOriginProgressKeepSeen(origin, mmOriginProgressLookup(origin, 0));
+    mmSlotAppliedForget(origin);
     dictDelete(server.mm_origin_progress, origin);
 }
 
@@ -12117,7 +12120,7 @@ void replicationMergeRdbMVCCState(rdbSaveInfo *rsi) {
     mvccMergeOpsEnd(rsi);
     mmAppliedLoad(rsi, 0);
     mmSeenLoad(rsi);
-    mmSlotAppliedMerge(rsi);
+    mmSlotAppliedMerge(rsi, 0);
     mvccMergeNotifyChangedKeys();
     mvcc_aof_paused--;
     server.mm_merging--;
@@ -23474,7 +23477,6 @@ static void mmClusterDropOrigin(sds origin, mmOriginProgress *p, const char *why
     mmCoverForget(id, p);
     mmOriginProgressRemove(id);
     mmClusterSyncedRemove(id);
-    mmSlotAppliedForget(id);
     sdsfree(id);
 }
 
@@ -23659,7 +23661,7 @@ void replicationMMClusterApplyRdb(const rdbSaveInfo *rsi) {
     sdsfree(mm_cluster_synced_loaded);
     mm_cluster_synced_loaded = NULL;
     if (mmClusterProto() && rsi && rsi->mm_cluster_synced_aux) mm_cluster_synced_loaded = sdsdup(rsi->mm_cluster_synced_aux);
-    mmSlotAppliedMerge(rsi);
+    mmSlotAppliedMerge(rsi, 1);
     mmMeshLeftLoad(rsi);
 }
 
@@ -23803,14 +23805,17 @@ static int mmClusterOwnSlots(unsigned char *bits) {
 }
 
 /* Cluster mode: for each origin, the highest replay id of a frame with a write in each slot that this node processed
- * (applied or stale), also for the frames of this node (008 C12). Few origins: a small array with linear search. */
+ * (applied or stale), also for the frames of this node (008 C12). Few origins: a small array with linear search.
+ * unbacked: the time since when the origin is not this node and has no progress here, 0 if it has (mmSlotAppliedCron()). */
 typedef struct mmSlotApplied {
     char origin[CONFIG_RUN_ID_SIZE + 1];
     uint64_t *ids;
+    time_t unbacked;
 } mmSlotApplied;
 
 static mmSlotApplied *mm_slot_applied = NULL;
 static int mm_slot_applied_count = 0;
+static unsigned long long mm_slot_applied_dropped = 0; /* Origins whose values mmSlotAppliedCron() removed. */
 
 static uint64_t *mmSlotAppliedIds(const char *origin, int create) {
     for (int i = 0; i < mm_slot_applied_count; i++)
@@ -23821,6 +23826,7 @@ static uint64_t *mmSlotAppliedIds(const char *origin, int create) {
     memcpy(e->origin, origin, CONFIG_RUN_ID_SIZE);
     e->origin[CONFIG_RUN_ID_SIZE] = '\0';
     e->ids = zcalloc(sizeof(uint64_t) * CLUSTER_SLOTS);
+    e->unbacked = 0;
     return e->ids;
 }
 
@@ -23851,6 +23857,33 @@ static void mmSlotAppliedForget(const char *origin) {
         zfree(mm_slot_applied[i].ids);
         mm_slot_applied[i] = mm_slot_applied[--mm_slot_applied_count];
         return;
+    }
+}
+
+/* Each second: remove the progress values of an origin that is not this node, has no progress here and is not the peer
+ * of a link for more than repl-timeout seconds. A removed progress takes its values with it (mmOriginProgressRemove()),
+ * so these are the values of an origin that came only with a merged or loaded RDB: an origin that this node or the
+ * sender removed, or the old origin ID of a node. The peers do not have them, so a check that hashes them stays unknown
+ * for good. The wait lets the progress of a live origin come first (a relay claim, a frame or a link after a merge or a
+ * start). */
+static void mmSlotAppliedCron(void) {
+    for (int i = mm_slot_applied_count - 1; i >= 0; i--) {
+        mmSlotApplied *e = &mm_slot_applied[i];
+        if (!strncasecmp(e->origin, server.mm_origin_id, CONFIG_RUN_ID_SIZE) || mmOriginProgressOf(e->origin) != NULL ||
+            mmClusterIsPeerOrigin(e->origin) || mmWriterOriginIs(e->origin)) {
+            e->unbacked = 0;
+            continue;
+        }
+        if (e->unbacked == 0) {
+            e->unbacked = server.unixtime;
+            continue;
+        }
+        if (server.unixtime - e->unbacked <= server.repl_timeout) continue;
+        serverLog(LL_NOTICE, "Origin %s: no progress on this node for %d seconds. Its progress values of the convergence check are removed.",
+                  e->origin, server.repl_timeout);
+        mm_slot_applied_dropped++;
+        zfree(e->ids);
+        mm_slot_applied[i] = mm_slot_applied[--mm_slot_applied_count];
     }
 }
 
@@ -23886,8 +23919,10 @@ sds replicationMMSlotAppliedAux(void) {
 
 /* Merge the mm-slot-applied AUX value of an RDB: each slot of this node keeps the higher value, because the merged or
  * loaded data has the writes of these frames in these slots. Other slots stay. Used for the RDB of a peer in a merge,
- * and for the own RDB at startup (replicationMMClusterApplyRdb()). */
-static void mmSlotAppliedMerge(const rdbSaveInfo *rsi) {
+ * and for the own RDB at startup (replicationMMClusterApplyRdb(), own_rdb 1). The values of an origin ID that this node
+ * retires are left out: at startup the old origin ID of this node (mm-node.local) after a new multi-master-origin-id.
+ * The peers remove its values when the link gets the new ID (mmClusterPeerOrigin()). */
+static void mmSlotAppliedMerge(const rdbSaveInfo *rsi, int own_rdb) {
     if (!mmClusterActive() || rsi == NULL || rsi->mm_slot_applied_aux == NULL) return;
     unsigned char own[CLUSTER_SLOTS / 8];
     mmClusterOwnSlots(own);
@@ -23897,7 +23932,8 @@ static void mmSlotAppliedMerge(const rdbSaveInfo *rsi) {
         sds o = origins[i];
         if (sdslen(o) < CONFIG_RUN_ID_SIZE + 2 || o[CONFIG_RUN_ID_SIZE] != ':') continue;
         sds origin = sdsnewlen(o, CONFIG_RUN_ID_SIZE);
-        if (!isValidReplicationUUID(origin)) {
+        if (!isValidReplicationUUID(origin) || mmOriginRetired(origin) ||
+            (own_rdb && mm_node_origin[0] != '\0' && !strcasecmp(origin, mm_node_origin) && strcasecmp(origin, server.mm_origin_id))) {
             sdsfree(origin);
             continue;
         }
@@ -29553,6 +29589,7 @@ static void mmClusterCron(void) {
     mmClusterFirstContact();
     mmClusterRepairStep();
     mmMeshLeftCron();
+    mmSlotAppliedCron();
     mmRelayCron();
     listRewind(server.upstream_runtime, &li);
     while ((ln = listNext(&li)) != NULL) {
@@ -29597,6 +29634,8 @@ sds replicationMMClusterInfo(sds info) {
                         "mm_cluster_merge_failures:%llu\r\n"
                         "mm_cluster_merges_served:%llu\r\n"
                         "mm_cluster_synced_origins:%lu\r\n"
+                        "mm_cluster_slot_applied_origins:%d\r\n"
+                        "mm_cluster_slot_applied_dropped:%llu\r\n"
                         "mm_cluster_claim_clock:%llu\r\n"
                         "mm_cluster_claim_frozen:%d\r\n"
                         "mm_cluster_unlinks_sent:%llu\r\n"
@@ -29610,6 +29649,7 @@ sds replicationMMClusterInfo(sds info) {
                         server.mm_peer_clusters ? listLength(server.mm_peer_clusters) : 0, server.mm_cluster_map_refreshes, server.mm_cluster_map_reads,
                         server.mm_cluster_moved_rejected, server.mm_cluster_moved_frames, mm_cluster_moved_lost, mm_cluster_merges,
                         mm_cluster_merge_failures, mm_cluster_merges_served, mm_cluster_synced ? dictSize(mm_cluster_synced) : 0,
+                        mm_slot_applied_count, mm_slot_applied_dropped,
                         (unsigned long long)mm_cluster_claim, mmClusterClaimHold(NULL), mm_cluster_unlinks_sent, mm_cluster_unlinks_received,
                         mm_cluster_unlink_peer_drops, mm_cluster_unshared_db_frames, server.mm_merge_skipped_db_keys, mmMeshLeftMarked(), mm_mesh_left_dropped,
                         mm_mesh_left_refused);

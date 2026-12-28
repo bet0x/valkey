@@ -3272,3 +3272,119 @@ mm_start_two_clusters 1 0 1 0 {tags {"repl external:skip cluster"}} {
         assert_equal 0 [s -1 mm_cluster_merge_failures]
     }
 } 0
+
+# The progress values of the convergence check (AUX mm-slot-applied) of an origin that a node has no progress for: the
+# old origin ID of the node, or an origin that came only with a merged RDB. They go, so the check of the link is not
+# unknown for good.
+proc mm_sa_new_origin_id {} {
+    set id {}
+    for {set i 0} {$i < 40} {incr i} {append id [format %x [expr {int(rand() * 16)}]]}
+    return $id
+}
+
+mm_start_two_clusters 1 0 1 0 {tags {"repl external:skip cluster"}} {
+    test "MM cluster: a node with a new origin ID drops the progress values of its old ID, so the convergence check is match again" {
+        wait_for_condition 200 100 {
+            [mm_cluster_consistent 0 1] && [mm_cluster_consistent 1 1]
+        } else {
+            fail "the clusters are not ok"
+        }
+        for {set i 0} {$i < 50} {incr i} {
+            R 0 SET "{sa$i}:a" a$i
+            R 1 SET "{sb$i}:b" b$i
+        }
+        wait_for_condition 200 100 {
+            [mm_cluster_merges_done 0 1] && [mm_cluster_merges_done 1 1] &&
+            [R 0 DEBUG DIGEST] eq [R 1 DEBUG DIGEST] && [mm_links_digest {0 1 1 0} match]
+        } else {
+            fail "the convergence check is not match before the restart"
+        }
+        set old [mm_origin_id_of 0]
+        set new [mm_sa_new_origin_id]
+        R 0 CONFIG REWRITE
+        set fp [open [srv 0 config_file] a]
+        puts $fp "multi-master-origin-id $new"
+        close $fp
+        restart_server 0 true false 1 save
+        wait_for_condition 200 100 {
+            [mm_cluster_consistent 0 1]
+        } else {
+            fail "A0 is not ok after the restart"
+        }
+        assert_equal $new [mm_origin_id_of 0]
+        verify_log_message 0 "*New origin ID with the data of the old origin ID $old*" 0
+        R 0 SET "{sa0}:after" x
+        wait_for_condition 300 100 {
+            $new in [mm_origin_ids 1] && $old ni [mm_origin_ids 1] && [R 1 GET "{sa0}:after"] eq {x} &&
+            [mm_cluster_merges_done 0 1] && [mm_cluster_merges_done 1 1]
+        } else {
+            fail "B0 did not get the new origin ID of A0: [mm_origin_ids 1]"
+        }
+        # B0 removed the values of the old ID when the link got the new ID. If A0 keeps them, the check of A0 hashes the
+        # old ID and the check of B0 does not, so the two hashes never match.
+        wait_for_condition 1500 100 {
+            [mm_links_digest {0 1 1 0} match] && [s 0 mm_cluster_slot_applied_origins] == 2 &&
+            [s -1 mm_cluster_slot_applied_origins] == 2
+        } else {
+            fail "the convergence check did not reach match: A0 [mm_origin_field 0 [mm_origin_id_of 1] digest], B0 [mm_origin_field 1 $new digest], values A0 [s 0 mm_cluster_slot_applied_origins], B0 [s -1 mm_cluster_slot_applied_origins]"
+        }
+        after 3000
+        assert {[mm_links_digest {0 1 1 0} match]}
+    }
+}
+
+mm_start_two_clusters 1 0 1 0 {tags {"repl external:skip cluster"}} {
+    test "MM cluster: the progress values of an origin that came only with a merged RDB go after repl-timeout, so the convergence check is match again" {
+        wait_for_condition 200 100 {
+            [mm_cluster_consistent 0 1] && [mm_cluster_consistent 1 1]
+        } else {
+            fail "the clusters are not ok"
+        }
+        R 1 CONFIG SET multi-master-no-forward yes
+        for {set i 0} {$i < 20} {incr i} {
+            R 0 SET "{sc$i}:a" a$i
+            R 1 SET "{sd$i}:b" b$i
+        }
+        wait_for_condition 200 100 {
+            [mm_cluster_merges_done 0 1] && [mm_cluster_merges_done 1 1] &&
+            [R 0 DEBUG DIGEST] eq [R 1 DEBUG DIGEST] && [mm_links_digest {0 1 1 0} match]
+        } else {
+            fail "the convergence check is not match before the frame of the other origin"
+        }
+        # A node that is not a peer of A0 sends a frame to B0. B0 does not forward it, so only a merge brings it to A0.
+        set x [mm_sa_new_origin_id]
+        set peer [valkey_client -1]
+        foreach cmd [list {replconf capa rreplay-peer} [list replconf uuid $x] {replconf mm-boot 1000}] {
+            assert_equal OK [$peer {*}$cmd]
+        }
+        mm_peer_rreplay $peer $x 0 1 [clock microseconds] SET "{sx}:k" fromx
+        $peer close
+        assert_equal fromx [R 1 GET "{sx}:k"]
+        R 0 CONFIG SET repl-timeout 5
+        R 0 CONFIG REWRITE
+        R 0 SAVE
+        exec kill -9 [srv 0 pid]
+        restart_server 0 true false
+        wait_for_condition 200 100 {
+            [mm_cluster_consistent 0 1]
+        } else {
+            fail "A0 is not ok after the restart"
+        }
+        wait_for_condition 300 100 {
+            [R 0 GET "{sx}:k"] eq {fromx} && [s 0 mm_restart_repair] == 0 && [mm_cluster_merges_done 0 1] &&
+            [mm_cluster_merges_done 1 1]
+        } else {
+            fail "A0 did not merge from B0 after the restart"
+        }
+        assert {$x ni [mm_origin_ids 0]}
+        wait_for_condition 300 100 {
+            [mm_links_digest {0 1 1 0} match] && [s 0 mm_cluster_slot_applied_origins] == 2
+        } else {
+            fail "the convergence check did not reach match: A0 [mm_origin_field 0 [mm_origin_id_of 1] digest], B0 [mm_origin_field 1 [mm_origin_id_of 0] digest], values A0 [s 0 mm_cluster_slot_applied_origins]"
+        }
+        assert_morethan_equal [s 0 mm_cluster_slot_applied_dropped] 1
+        verify_log_message 0 "*Origin $x: no progress on this node for 5 seconds*" 0
+        after 3000
+        assert {[mm_links_digest {0 1 1 0} match]}
+    }
+}
