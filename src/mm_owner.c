@@ -15,18 +15,28 @@ typedef enum {
     MMOW_REQ_UNBLOCK,
 } mmOwnerReqKind;
 
-/* block_ms: the time that a blocking command can wait on the owner (0: no limit).
+/* link: NULL while the request waits for a new slot map of the owner cluster (mmow.moved, node, mmowWaitMap()).
+ * block_ms: the time that a blocking command can wait on the owner (0: no limit). block_end: the end of this time, from the
+ * start of the first block. block_arg: the argument with the block time.
  * unblock: CLIENT UNBLOCK of the waiting client ('t': TIMEOUT, 'e': ERROR).
- * target: the ID of the request that a CLIENT UNBLOCK on the owner is for. */
+ * target: the ID of the request that a CLIENT UNBLOCK on the owner is for.
+ * refused: the last reply of a node of the owner cluster that did not run the command. */
 typedef struct mmOwnerReq {
     uint64_t id;
     uint64_t client_id;
     mmOwnerReqKind kind;
     mmOwnerLink *link;
+    int blocking;
     long long block_ms;
+    mstime_t block_end;
+    int block_arg;
     int started;
     char unblock;
     uint64_t target;
+    sds refused;
+    int refusals;
+    mstime_t retry_end;
+    listNode *node;
 } mmOwnerReq;
 
 /* A blocking link carries one blocking command at a time. It is in mmow.busy (idle_since 0) or in mmow.idle (node). */
@@ -57,8 +67,10 @@ static struct {
     dict *links;
     list *busy;
     list *idle;
+    list *moved;
     uint64_t next_req_id;
     unsigned long long forwarded;
+    unsigned long long retries;
     unsigned long long errors;
     unsigned long long conflicts;
     unsigned long long waiting;
@@ -70,6 +82,7 @@ static struct {
 #define MMOW_IDLE_MAX 64
 #define MMOW_IDLE_MS 10000
 #define MMOW_UNBLOCK_MS 5000
+#define MMOW_MAX_REFUSALS 5
 
 static int mmowKeyMatches(robj *key) {
     robj *d = getDecodedObject(key);
@@ -118,10 +131,11 @@ const char *mmOwnerRejectReason(client *c, int class, int nested) {
     return NULL;
 }
 
-static sds mmowAppendCommand(sds buf, int argc, robj **argv) {
+/* Append a command. The argument at arg_pos (0: none) is replaced with arg. */
+static sds mmowAppendCommand(sds buf, int argc, robj **argv, int arg_pos, robj *arg) {
     buf = sdscatfmt(buf, "*%i\r\n", argc);
     for (int i = 0; i < argc; i++) {
-        robj *d = getDecodedObject(argv[i]);
+        robj *d = getDecodedObject(i && i == arg_pos ? arg : argv[i]);
         sds a = objectGetVal(d);
         buf = sdscatfmt(buf, "$%U\r\n", (unsigned long long)sdslen(a));
         buf = sdscatlen(buf, a, sdslen(a));
@@ -137,14 +151,28 @@ static sds mmowAppendStrings(sds buf, int argc, const char **argv) {
     return buf;
 }
 
-static mmOwnerReq *mmowPush(mmOwnerLink *l, uint64_t client_id, mmOwnerReqKind kind) {
+static mmOwnerReq *mmowReqCreate(uint64_t client_id, mmOwnerReqKind kind) {
     mmOwnerReq *r = zcalloc(sizeof(*r));
     r->id = ++mmow.next_req_id;
     r->client_id = client_id;
     r->kind = kind;
+    return r;
+}
+
+static void mmowReqFree(mmOwnerReq *r) {
+    sdsfree(r->refused);
+    zfree(r);
+}
+
+static void mmowPushReq(mmOwnerLink *l, mmOwnerReq *r) {
     r->link = l;
     listAddNodeTail(l->pending, r);
-    if (kind == MMOW_REQ_CLIENT) mmow.waiting++;
+    if (r->kind == MMOW_REQ_CLIENT) mmow.waiting++;
+}
+
+static mmOwnerReq *mmowPush(mmOwnerLink *l, uint64_t client_id, mmOwnerReqKind kind) {
+    mmOwnerReq *r = mmowReqCreate(client_id, kind);
+    mmowPushReq(l, r);
     return r;
 }
 
@@ -224,6 +252,55 @@ static void mmowEndUnblock(client *c, char unblock) {
     mmowUnblock(c, unblock == 'e');
 }
 
+/* The request does not wait for a slot map any more. */
+static void mmowWaitMapEnd(mmOwnerReq *r) {
+    listDelNode(mmow.moved, r->node);
+    r->node = NULL;
+    mmow.waiting--;
+}
+
+/* The error for a command that no node of the owner cluster ran. It has no redirection code of the owner cluster as its
+ * error code: the client must not go to a node of the other cluster. Frees the request. */
+static void mmowReplyNotRun(client *c, mmOwnerReq *r) {
+    c->bstate->mm_owner_req = NULL;
+    addReplyErrorFormat(c, "-MMOWNERDOWN the owner %s:%d did not run the command: %s", mmow.host, mmow.port, r->refused);
+    mmow.errors++;
+    mmowReqFree(r);
+}
+
+/* A reply with which a cluster node refuses a command before it runs, or ends its block without an element. */
+static int mmowReplyIsRefusal(const char *buf, size_t len) {
+    static const char *codes[] = {"-MOVED ", "-ASK ", "-TRYAGAIN ", "-CLUSTERDOWN "};
+    for (size_t i = 0; i < sizeof(codes) / sizeof(codes[0]); i++) {
+        size_t n = strlen(codes[i]);
+        if (len > n && !memcmp(buf, codes[i], n)) return 1;
+    }
+    return 0;
+}
+
+/* The owner did not run the command of c (refused, taken by this function): the slot moved, or the owner cluster is not
+ * ok. As for a frame with -MMMOVED, the command waits for a new slot map and then goes again (mmOwnerMapChanged()).
+ * After MMOW_MAX_REFUSALS refusals, or multi-master-owner-timeout after the first one, or without a map (the owner is not
+ * an entry of multi-master-peers), the client gets an error. */
+static void mmowWaitMap(client *c, mmOwnerReq *r, sds refused) {
+    mstime_t now = mstime();
+    sdsfree(r->refused);
+    r->refused = refused;
+    r->link = NULL;
+    r->started = 0;
+    if (r->refusals++ == 0) r->retry_end = now + (server.mm_owner_timeout ? server.mm_owner_timeout : MMOW_UNBLOCK_MS);
+    if (r->refusals > MMOW_MAX_REFUSALS || now >= r->retry_end || replicationMMPeerClusterReadMap(mmow.host, mmow.port) != C_OK) {
+        mmowReplyNotRun(c, r);
+        mmowUnblock(c, 1);
+        return;
+    }
+    if (mmow.moved == NULL) mmow.moved = listCreate();
+    listAddNodeTail(mmow.moved, r);
+    r->node = listLast(mmow.moved);
+    mmow.waiting++;
+    mmowSetDeadline(c, r->retry_end);
+}
+
 static mmOwnerLink *mmowLinkGet(const char *host, int port, int resp);
 
 static void mmowLinkRelease(mmOwnerLink *l) {
@@ -269,7 +346,7 @@ static void mmowLinkFail(mmOwnerLink *l, const char *why, uint64_t skip_id) {
             client *c = mmowWaitingClient(r->client_id, r->target);
             if (c) mmowEndUnblock(c, r->unblock);
         }
-        zfree(r);
+        mmowReqFree(r);
     }
     sdsfree(reason);
     if (l->blocking) {
@@ -325,7 +402,8 @@ static void mmowSendUnblock(client *c, mmOwnerReq *r) {
 }
 
 /* The owner answered all commands before the blocking command of the link, so it is reachable and the block starts. The
- * limit is now the block time and then multi-master-owner-timeout for the reply. C_ERR: the link was freed. */
+ * limit is now the block time and then multi-master-owner-timeout for the reply. A command that went again to a new owner
+ * keeps the end of its first block. C_ERR: the link was freed. */
 static int mmowBlockStarts(mmOwnerLink *l) {
     listNode *ln = listFirst(l->pending);
     mmOwnerReq *r = ln ? listNodeValue(ln) : NULL;
@@ -337,15 +415,16 @@ static int mmowBlockStarts(mmOwnerLink *l) {
         mmowSendUnblock(c, r);
         return c->flag.blocked ? C_OK : C_ERR;
     }
-    mstime_t limit = mstime() + server.mm_owner_timeout;
-    int forever = !server.mm_owner_timeout || !r->block_ms || r->block_ms > LLONG_MAX - limit;
-    mmowSetDeadline(c, forever ? 0 : limit + r->block_ms);
+    mstime_t now = mstime();
+    if (r->block_ms && !r->block_end) r->block_end = r->block_ms > LLONG_MAX - now ? LLONG_MAX : now + r->block_ms;
+    int forever = !server.mm_owner_timeout || !r->block_end || r->block_end > LLONG_MAX - server.mm_owner_timeout;
+    mmowSetDeadline(c, forever ? 0 : r->block_end + server.mm_owner_timeout);
     return C_OK;
 }
 
 /* A reply of the owner: the reply of an internal command (AUTH, HELLO, REPLCONF, SELECT) must not be an error. The reply of
- * a client command goes to the client as it is. A user without CLIENT ID and CLIENT UNBLOCK on the owner is allowed: then
- * an unblock closes the blocking link. C_ERR: the link closed. */
+ * a client command goes to the client as it is, but not a refusal of a cluster node (mmowWaitMap()). A user without
+ * CLIENT ID and CLIENT UNBLOCK on the owner is allowed: then an unblock closes the blocking link. C_ERR: the link closed. */
 static int mmowDeliver(mmOwnerLink *l, const char *buf, size_t len) {
     listNode *ln = listFirst(l->pending);
     if (ln == NULL) {
@@ -357,16 +436,16 @@ static int mmowDeliver(mmOwnerLink *l, const char *buf, size_t len) {
     if (r->kind == MMOW_REQ_UNBLOCK) {
         client *c = buf[0] == '-' ? mmowWaitingClient(r->client_id, r->target) : NULL;
         if (c) mmowEndUnblock(c, r->unblock);
-        zfree(r);
+        mmowReqFree(r);
         return C_OK;
     }
     if (r->kind == MMOW_REQ_LINK_ID) {
-        zfree(r);
+        mmowReqFree(r);
         if (buf[0] != ':' || !string2ll(buf + 1, len - 3, &l->owner_client_id)) l->owner_client_id = 0;
         return C_OK;
     }
     if (r->kind == MMOW_REQ_INTERNAL) {
-        zfree(r);
+        mmowReqFree(r);
         if (buf[0] == '-') {
             sds why = sdscatlen(sdsnew("the owner refused the handshake: "), buf + 1, len > 3 ? len - 3 : 0);
             mmowLinkFail(l, why, 0);
@@ -377,19 +456,26 @@ static int mmowDeliver(mmOwnerLink *l, const char *buf, size_t len) {
     }
     mmow.waiting--;
     client *c = mmowWaitingClient(r->client_id, r->id);
-    int unblocked = r->unblock != 0;
-    zfree(r);
-    if (c) {
-        c->bstate->mm_owner_req = NULL;
-        addReplyProto(c, buf, len);
-        if (buf[0] == '-') mmow.errors++;
-        mmowUnblock(c, buf[0] == '-');
+    char unblock = r->unblock;
+    int refused = c && mmowReplyIsRefusal(buf, len);
+    if (refused && !unblock) {
+        mmowWaitMap(c, r, sdsnewlen(buf + 1, len - 3));
+    } else {
+        mmowReqFree(r);
+        if (c) c->bstate->mm_owner_req = NULL;
+        if (refused) {
+            mmowEndUnblock(c, unblock);
+        } else if (c) {
+            addReplyProto(c, buf, len);
+            if (buf[0] == '-') mmow.errors++;
+            mmowUnblock(c, buf[0] == '-');
+        }
     }
     if (!l->blocking) return C_OK;
     listUnlinkNode(mmow.busy, l->node);
     listLinkNodeHead(mmow.idle, l->node);
     l->idle_since = mstime();
-    if (unblocked || listLength(mmow.idle) > MMOW_IDLE_MAX) {
+    if (unblock || listLength(mmow.idle) > MMOW_IDLE_MAX) {
         mmowLinkFail(l, NULL, 0);
         return C_ERR;
     }
@@ -534,17 +620,22 @@ void mmOwnerCron(void) {
     }
 }
 
-/* 1 if the command can block on the owner, with the block time in ms (0: no limit, or not known for a module command).
+/* 1 if the command can block on the owner, with the block time in ms (0: no limit, or not known for a module command) and
+ * the position of its argument.
  * XREADGROUP without BLOCK cannot block. A block time that is not valid gives an error at once, so it cannot block. */
-static int mmowBlockTime(client *c, long long *ms) {
+static int mmowBlockTime(client *c, long long *ms, int *arg_pos) {
     *ms = 0;
+    *arg_pos = 0;
     if (!(c->cmd->flags & CMD_BLOCKING)) return 0;
     if (c->cmd->flags & CMD_MODULE) return 1;
     if (c->cmd->proc == xreadCommand) {
         for (int i = 1; i + 1 < c->argc; i++) {
             char *arg = objectGetVal(c->argv[i]);
             if (!strcasecmp(arg, "streams")) return 0;
-            if (!strcasecmp(arg, "block")) return getLongLongFromObject(c->argv[i + 1], ms) == C_OK && *ms >= 0;
+            if (!strcasecmp(arg, "block")) {
+                *arg_pos = i + 1;
+                return getLongLongFromObject(c->argv[i + 1], ms) == C_OK && *ms >= 0;
+            }
             if (!strcasecmp(arg, "group"))
                 i += 2;
             else if (!strcasecmp(arg, "count"))
@@ -556,6 +647,7 @@ static int mmowBlockTime(client *c, long long *ms) {
     int pos = c->cmd->proc == blmpopCommand || c->cmd->proc == bzmpopCommand ? 1 : c->argc - 1;
     if (getLongDoubleFromObject(c->argv[pos], &sec) != C_OK || sec < 0 || sec * 1000 > (long double)LLONG_MAX) return 0;
     *ms = (long long)ceill(sec * 1000);
+    *arg_pos = pos;
     return 1;
 }
 
@@ -565,20 +657,70 @@ static void mmowLinkFree(mmOwnerLink *l) {
     if (!blocking) mmowLinkRelease(l);
 }
 
-/* The address of the owner of the keys of c: the configured node, or in cluster mode the primary of the slot in the
- * configured peer cluster. */
-static int mmowResolve(client *c, const char **host, int *port) {
-    if (!server.cluster_enabled) {
-        *host = mmow.host;
-        *port = mmow.port;
-        return C_OK;
+/* The slot of the keys of a command on a standalone node: the slot of its first key. */
+static int mmowFirstKeySlot(client *c) {
+    getKeysResult result;
+    initGetKeysResult(&result);
+    int slot = -1;
+    if (getKeysFromCommand(c->cmd, c->argv, c->argc, &result) > 0) {
+        robj *key = getDecodedObject(c->argv[result.keys[0].pos]);
+        slot = keyHashSlot(objectGetVal(key), (int)sdslen(objectGetVal(key)));
+        decrRefCount(key);
     }
-    return replicationMMPeerClusterSlotNode(mmow.host, mmow.port, c->slot, host, port);
+    getKeysFreeResult(&result);
+    return slot;
 }
 
-/* Send the command of c to the owner and block c until the reply comes.
+/* The address of the owner of the keys of c: the primary of the slot in the peer cluster with the configured address, or
+ * the configured node if a standalone node has no such peer cluster. */
+static int mmowResolve(client *c, const char **host, int *port) {
+    if (server.cluster_enabled) return replicationMMPeerClusterSlotNode(mmow.host, mmow.port, c->slot, host, port);
+    if (server.mm_cluster_peers && replicationMMPeerClusterSlotNode(mmow.host, mmow.port, mmowFirstKeySlot(c), host, port) == C_OK)
+        return C_OK;
+    *host = mmow.host;
+    *port = mmow.port;
+    return C_OK;
+}
+
+/* The rest of the block time for a command that goes again, in the unit of the command. At least 1 ms: 0 is no limit. */
+static robj *mmowBlockRest(client *c, mmOwnerReq *r) {
+    long long ms = r->block_end - mstime();
+    if (ms < 1) ms = 1;
+    if (c->cmd->proc == xreadCommand) return createStringObjectFromLongLong(ms);
+    return createObject(OBJ_STRING, sdscatprintf(sdsempty(), "%lld.%03lld", ms / 1000, ms % 1000));
+}
+
+/* Put the command of c in the output buffer of a link to host:port. NULL and an error if it cannot go.
  * A command that can block goes on a link of its own, so it does not hold the commands of the other clients. It goes after
  * a SELECT: the reply to the SELECT shows that the owner is reachable (mmowBlockStarts()). */
+static mmOwnerLink *mmowQueue(client *c, mmOwnerReq *r, const char *host, int port, sds *err) {
+    int resp = c->resp >= 3 ? 3 : 2;
+    mmOwnerLink *l = mmowLinkGet(host, port, resp);
+    int down = l->conn == NULL && l->fail_time && mstime() - l->fail_time < MMOW_RETRY_MS;
+    if (r->blocking && !down && (l = mmowBlockingLinkTake(host, port, resp)) == NULL) {
+        *err = sdsnew("-MMOWNER too many blocking commands wait for the owner (multi-master-owner-max-blocked, maxclients)");
+        return NULL;
+    }
+    if (down || (l->conn == NULL && mmowLinkConnect(l) != C_OK)) {
+        *err = sdscatprintf(sdsempty(), "-MMOWNERDOWN the owner %s:%d is not reachable", host, port);
+        return NULL;
+    }
+    if (r->blocking || l->db != c->db->id) {
+        char db[32];
+        ll2string(db, sizeof(db), c->db->id);
+        const char *select[] = {"SELECT", db};
+        l->obuf = mmowAppendStrings(l->obuf, 2, select);
+        mmowPush(l, 0, MMOW_REQ_INTERNAL);
+        l->db = c->db->id;
+    }
+    robj *rest = r->block_end ? mmowBlockRest(c, r) : NULL;
+    l->obuf = mmowAppendCommand(l->obuf, c->argc, c->argv, rest ? r->block_arg : 0, rest);
+    if (rest) decrRefCount(rest);
+    mmowPushReq(l, r);
+    return l;
+}
+
+/* Send the command of c to the owner and block c until the reply comes. */
 void mmOwnerForward(client *c) {
     const char *host;
     int port;
@@ -587,32 +729,17 @@ void mmOwnerForward(client *c) {
         rejectCommandFormat(c, 0, "-MMOWNERDOWN the owner of the slot in %s:%d is not known", mmow.host, mmow.port);
         return;
     }
-    int resp = c->resp >= 3 ? 3 : 2;
-    long long block_ms;
-    int blocking = mmowBlockTime(c, &block_ms);
-    mmOwnerLink *l = mmowLinkGet(host, port, resp);
-    int down = l->conn == NULL && l->fail_time && mstime() - l->fail_time < MMOW_RETRY_MS;
-    if (blocking && !down && (l = mmowBlockingLinkTake(host, port, resp)) == NULL) {
+    mmOwnerReq *r = mmowReqCreate(c->id, MMOW_REQ_CLIENT);
+    r->blocking = mmowBlockTime(c, &r->block_ms, &r->block_arg);
+    sds err = NULL;
+    mmOwnerLink *l = mmowQueue(c, r, host, port, &err);
+    if (l == NULL) {
+        mmowReqFree(r);
         mmow.errors++;
-        rejectCommandFormat(c, 0, "-MMOWNER too many blocking commands wait for the owner (multi-master-owner-max-blocked, maxclients)");
+        rejectCommandFormat(c, 0, "%s", err);
+        sdsfree(err);
         return;
     }
-    if (down || (l->conn == NULL && mmowLinkConnect(l) != C_OK)) {
-        mmow.errors++;
-        rejectCommandFormat(c, 0, "-MMOWNERDOWN the owner %s:%d is not reachable", host, port);
-        return;
-    }
-    if (blocking || l->db != c->db->id) {
-        char db[32];
-        ll2string(db, sizeof(db), c->db->id);
-        const char *select[] = {"SELECT", db};
-        l->obuf = mmowAppendStrings(l->obuf, 2, select);
-        mmowPush(l, 0, MMOW_REQ_INTERNAL);
-        l->db = c->db->id;
-    }
-    l->obuf = mmowAppendCommand(l->obuf, c->argc, c->argv);
-    mmOwnerReq *r = mmowPush(l, c->id, MMOW_REQ_CLIENT);
-    r->block_ms = block_ms;
     mmow.forwarded++;
     initClientBlockingState(c);
     c->bstate->timeout = server.mm_owner_timeout ? mstime() + server.mm_owner_timeout : 0;
@@ -621,10 +748,55 @@ void mmOwnerForward(client *c) {
     mmowFlush(l);
 }
 
+/* Send a command again that an old owner of its slot did not run. It gets the full multi-master-owner-timeout: a shorter
+ * limit could close the shared link while the owner answers in time. */
+static void mmowSendAgain(client *c, mmOwnerReq *r) {
+    const char *host;
+    int port;
+    if (mmowResolve(c, &host, &port) != C_OK) {
+        mmowWaitMap(c, r, sdsnew("the owner of the slot is not known"));
+        return;
+    }
+    sds err = NULL;
+    mmOwnerLink *l = mmowQueue(c, r, host, port, &err);
+    if (l == NULL) {
+        c->bstate->mm_owner_req = NULL;
+        mmowReqFree(r);
+        mmow.errors++;
+        addReplyErrorFormat(c, "%s", err);
+        sdsfree(err);
+        mmowUnblock(c, 1);
+        return;
+    }
+    mmow.retries++;
+    mmowSetDeadline(c, server.mm_owner_timeout ? mstime() + server.mm_owner_timeout : 0);
+    mmowFlush(l);
+}
+
+/* The node read the slot map of a peer cluster. If it is the owner cluster, the commands that wait for the map go again. */
+void mmOwnerMapChanged(const char *seed_host, int seed_port) {
+    if (mmow.moved == NULL || mmow.host == NULL || mmow.port != seed_port || strcasecmp(mmow.host, seed_host)) return;
+    for (unsigned long n = listLength(mmow.moved); n > 0; n--) {
+        mmOwnerReq *r = listNodeValue(listFirst(mmow.moved));
+        client *c = mmowWaitingClient(r->client_id, r->id);
+        mmowWaitMapEnd(r);
+        if (c)
+            mmowSendAgain(c, r);
+        else
+            mmowReqFree(r);
+    }
+}
+
 /* No reply from the owner in multi-master-owner-timeout: the link is closed, because the replies after it cannot be
- * matched any more. */
+ * matched any more. A command that waits for a slot map is not on a link. */
 void mmOwnerTimedOut(client *c) {
     mmOwnerReq *r = c->bstate->mm_owner_req;
+    if (r && r->node) {
+        mmowWaitMapEnd(r);
+        mmowReplyNotRun(c, r);
+        updateStatsOnUnblock(c, 0, 0, ERROR_COMMAND_FAILED);
+        return;
+    }
     mmOwnerLink *l = r ? r->link : NULL;
     c->bstate->mm_owner_req = NULL;
     addReplyErrorFormat(c, "-MMOWNERTIMEOUT no reply from the owner %s:%d", l ? l->host : "?", l ? l->port : 0);
@@ -636,12 +808,12 @@ void mmOwnerTimedOut(client *c) {
 /* CLIENT UNBLOCK of a client that waits for the owner. 0: the client stays blocked.
  * - A command that does not block has no block time that can end, so TIMEOUT does nothing, as upstream for such a command.
  *   ERROR ends its wait. Its reply is dropped when it comes, and the link stays for the other clients.
- * - A blocking command gets the answer of the owner (mmowSendUnblock()). */
+ * - A blocking command gets the answer of the owner (mmowSendUnblock()), or at once while it waits for a slot map. */
 int mmOwnerClientUnblock(client *c, int error) {
     mmOwnerReq *r = c->bstate->mm_owner_req;
-    if (r == NULL || (!r->link->blocking && !error)) return 0;
-    if (!r->link->blocking) {
-        mmowEndUnblock(c, 'e');
+    if (r == NULL || (!r->blocking && !error)) return 0;
+    if (!r->blocking || r->node) {
+        mmowEndUnblock(c, error ? 'e' : 't');
         return 1;
     }
     if (r->unblock) return 1;
@@ -655,7 +827,13 @@ int mmOwnerClientUnblock(client *c, int error) {
 void mmOwnerUnblocked(client *c) {
     mmOwnerReq *r = c->bstate->mm_owner_req;
     c->bstate->mm_owner_req = NULL;
-    if (r && r->link->blocking) mmowLinkFail(r->link, NULL, c->id);
+    if (r == NULL) return;
+    if (r->node) {
+        mmowWaitMapEnd(r);
+        mmowReqFree(r);
+    } else if (r->link->blocking) {
+        mmowLinkFail(r->link, NULL, c->id);
+    }
 }
 
 /* A frame of a peer wrote owned keys on the owner: two nodes write them. */
@@ -669,8 +847,20 @@ void mmOwnerNotePeerWrite(struct serverCommand *cmd, robj **argv, int argc) {
     }
 }
 
-/* Parse multi-master-owned-keys and multi-master-key-owner. The links to an old owner close. */
+/* Parse multi-master-owned-keys and multi-master-key-owner. The links to an old owner close, and the commands that wait
+ * for the slot map of the old owner get an error. */
 void mmOwnerConfigChanged(void) {
+    while (mmow.moved && listLength(mmow.moved)) {
+        mmOwnerReq *r = listNodeValue(listFirst(mmow.moved));
+        client *c = mmowWaitingClient(r->client_id, r->id);
+        mmowWaitMapEnd(r);
+        if (c) {
+            mmowReplyNotRun(c, r);
+            mmowUnblock(c, 1);
+        } else {
+            mmowReqFree(r);
+        }
+    }
     if (mmow.patterns) sdsfreesplitres(mmow.patterns, mmow.npatterns);
     mmow.patterns = NULL;
     mmow.npatterns = 0;
@@ -705,13 +895,14 @@ sds mmOwnerInfo(sds info) {
     return sdscatprintf(info,
                         "mm_owner_role:%s\r\n"
                         "mm_owner_forwarded:%llu\r\n"
+                        "mm_owner_retries:%llu\r\n"
                         "mm_owner_errors:%llu\r\n"
                         "mm_owner_pending:%llu\r\n"
                         "mm_owner_links:%lu\r\n"
                         "mm_owner_blocked:%lu\r\n"
                         "mm_owner_blocking_links:%lu\r\n"
                         "mm_owner_conflicts:%llu\r\n",
-                        role, mmow.forwarded, mmow.errors, mmow.waiting, mmow.links ? dictSize(mmow.links) : 0UL,
+                        role, mmow.forwarded, mmow.retries, mmow.errors, mmow.waiting, mmow.links ? dictSize(mmow.links) : 0UL,
                         mmow.busy ? listLength(mmow.busy) : 0UL, mmOwnerBlockingLinks(),
                         mmow.conflicts);
 }

@@ -1498,6 +1498,99 @@ mm_start_two_clusters 2 0 2 0 {tags {"repl external:skip cluster"}} {
         }
     }
 
+    # Cluster A (R 0, R 1) is the owner, and R 2 owns the slot in cluster B. R 2 reads the map only when it must.
+    foreach i {0 1 2 3} { R $i CONFIG SET multi-master-owned-keys {own:*} multi-master-peers-map-interval 3600 }
+    foreach i {0 1} { R $i CONFIG SET multi-master-key-owner self }
+    foreach i {2 3} { R $i CONFIG SET multi-master-key-owner "127.0.0.1:[srv 0 port]" }
+    set slot 700
+    while {[R 0 CLUSTER COUNTKEYSINSLOT $slot] || [R 2 CLUSTER COUNTKEYSINSLOT $slot]} { incr slot }
+    set k [mm_key_in_slot own:mv $slot]
+
+    test "MM cluster: an owned write goes again to the new owner of a slot that moved in the owner cluster" {
+        mm_take_slot 1 $slot {0}
+        set rd [valkey_deferring_client -2]
+        foreach j {1 2 3} { $rd incr $k }
+        foreach j {1 2 3} { assert_equal $j [$rd read] }
+        assert_equal 3 [R 1 GET $k]
+        assert_morethan [s -2 mm_owner_retries] 0
+        R 2 DEL $k
+        $rd close
+    }
+
+    test "MM cluster: a blocking owned command goes again to the new owner when its slot moves in the block" {
+        set rd [valkey_deferring_client -2]
+        mm_take_slot 1 $slot {0}
+        $rd blpop $k 0
+        $rd flush
+        wait_for_blocked_clients_count 1 300 10 -1
+        mm_take_slot 0 $slot {1}
+        wait_for_blocked_clients_count 1 100 50 0
+        assert_equal 1 [R 2 RPUSH $k v1]
+        assert_equal [list $k v1] [$rd read]
+
+        set start [clock milliseconds]
+        $rd blpop $k 4
+        $rd flush
+        wait_for_blocked_clients_count 1 100 10 0
+        after 2500
+        mm_take_slot 1 $slot {0}
+        assert_equal {} [$rd read]
+        set ms [expr {[clock milliseconds] - $start}]
+        assert {$ms >= 3900 && $ms < 6000}
+        $rd close
+    }
+
+    test "MM cluster: an owned write that no node of the owner cluster runs gets an error of this node" {
+        mm_take_slot 1 $slot {0}
+        R 2 CONFIG SET multi-master-peers-map-interval 1
+        wait_for_condition 100 50 {
+            ![catch {R 2 SET $k 0}] && [R 1 GET $k] eq "0"
+        } else {
+            fail "R 2 has no map with the new owner"
+        }
+        R 2 CONFIG SET multi-master-peers-map-interval 3600
+        R 2 DEL $k
+        R 2 DEBUG MM-MAP-PAUSE 1
+        mm_take_slot 0 $slot {1}
+        R 2 CONFIG SET multi-master-owner-timeout 500
+        assert_error {MMOWNERDOWN*did not run the command: MOVED*} {R 2 INCR $k}
+        R 2 CONFIG SET multi-master-owner-timeout 5000
+        set rd [valkey_deferring_client -2]
+        $rd client id
+        set id [$rd read]
+        foreach {cmd reason ok want} {blpop timeout 1 {} blpop error 1 UNBLOCKED* incr error 1 UNBLOCKED*} {
+            $rd {*}[expr {$cmd eq "blpop" ? [list blpop $k 0] : [list incr $k]}]
+            $rd flush
+            wait_for_blocked_clients_count 1 100 10 -2
+            wait_for_blocked_clients_count 0 100 10 -1
+            after 100
+            assert_equal $ok [R 2 CLIENT UNBLOCK $id $reason]
+            catch {$rd read} e
+            assert_match $want $e
+        }
+        assert_equal 0 [s -2 mm_owner_pending]
+        $rd incr $k
+        $rd flush
+        wait_for_blocked_clients_count 1 100 10 -2
+        assert_equal 0 [R 2 CLIENT UNBLOCK $id]
+        R 2 DEBUG MM-MAP-PAUSE 0
+        assert_equal 1 [$rd read]
+        assert_equal 1 [R 0 GET $k]
+
+        R 0 CLUSTER DELSLOTS $slot
+        $rd incr $k
+        $rd flush
+        after 200
+        assert_equal 1 [s -2 mm_owner_pending]
+        mm_take_slot 0 $slot {1}
+        assert_match {[12]} [$rd read]
+        $rd close
+        assert_equal 0 [s -2 mm_owner_pending]
+        foreach i {0 1 2 3} {
+            R $i CONFIG SET multi-master-owned-keys {} multi-master-key-owner {} multi-master-peers-map-interval 10
+        }
+    }
+
     $ca close
     $cb close
 } 0

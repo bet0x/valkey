@@ -25574,21 +25574,26 @@ static void mmClusterForgetRuntime(valkeyUpstreamRuntime *runtime) {
     }
 }
 
-/* The address of the primary of a slot in the peer cluster with this seed (an entry of multi-master-peers). */
-int replicationMMPeerClusterSlotNode(const char *seed_host, int seed_port, int slot, const char **host, int *port) {
-    if (server.mm_peer_clusters == NULL || slot < 0 || slot >= CLUSTER_SLOTS) return C_ERR;
+/* The peer cluster with this seed (an entry of multi-master-peers), or NULL. */
+static mmPeerCluster *mmPeerClusterOfSeed(const char *seed_host, int seed_port) {
+    if (server.mm_peer_clusters == NULL) return NULL;
     listIter li;
     listNode *ln;
     listRewind(server.mm_peer_clusters, &li);
     while ((ln = listNext(&li)) != NULL) {
         mmPeerCluster *pc = listNodeValue(ln);
-        if (pc->seed_port != seed_port || strcasecmp(pc->seed_host, seed_host)) continue;
-        if (pc->owner == NULL || pc->owner[slot] < 0) return C_ERR;
-        *host = pc->nodes[pc->owner[slot]].host;
-        *port = pc->nodes[pc->owner[slot]].port;
-        return C_OK;
+        if (pc->seed_port == seed_port && !strcasecmp(pc->seed_host, seed_host)) return pc;
     }
-    return C_ERR;
+    return NULL;
+}
+
+/* The address of the primary of a slot in the peer cluster with this seed. */
+int replicationMMPeerClusterSlotNode(const char *seed_host, int seed_port, int slot, const char **host, int *port) {
+    mmPeerCluster *pc = mmPeerClusterOfSeed(seed_host, seed_port);
+    if (pc == NULL || slot < 0 || slot >= CLUSTER_SLOTS || pc->owner == NULL || pc->owner[slot] < 0) return C_ERR;
+    *host = pc->nodes[pc->owner[slot]].host;
+    *port = pc->nodes[pc->owner[slot]].port;
+    return C_OK;
 }
 
 /* The link to the node of a peer cluster that owns a slot. NULL if the owner is not known. */
@@ -29521,6 +29526,7 @@ static int mmPeerClusterApplyMap(mmPeerCluster *pc, const char *buf, size_t bufl
                   "until the primary knows its address (CLUSTER MEET or cluster-announce-ip).",
                   pc->seed_host, pc->seed_port, unknown);
     mmClusterSyncTargets();
+    mmOwnerMapChanged(pc->seed_host, pc->seed_port);
     return C_OK;
 }
 
@@ -29970,6 +29976,16 @@ static void mmPeerClusterGoneAdd(mmPeerCluster *pc, valkeyUpstreamRuntime *runti
     g->id[CLUSTER_NAMELEN] = '\0';
     listAddNodeTail(pc->gone, g);
     pc->refresh = 1;
+}
+
+/* A node of the peer cluster with this seed does not own a slot of the map: read the map again, now or in the next
+ * mmClusterCron() (at most one read each second). mmOwnerMapChanged() gets the result. C_ERR: there is no such map. */
+int replicationMMPeerClusterReadMap(const char *seed_host, int seed_port) {
+    mmPeerCluster *pc = mmClusterActive() ? mmPeerClusterOfSeed(seed_host, seed_port) : NULL;
+    if (pc == NULL) return C_ERR;
+    pc->refresh = 1;
+    if (pc->conn == NULL && server.unixtime - pc->last_attempt >= 1 && !server.debug_mm_map_pause) mmPeerClusterStartRefresh(pc);
+    return C_OK;
 }
 
 /* Remove the links to the nodes of a peer cluster that left multi-master-peers, and their queues. The origin of each

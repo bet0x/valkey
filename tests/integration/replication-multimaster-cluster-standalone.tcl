@@ -161,6 +161,20 @@ mm_start_cluster_standalone 3 1 {tags {"repl external:skip cluster"}} {
         mm_sc_wait_converged 4 $sa
     }
 
+    test "MM standalone-cluster: an owned write of the standalone node goes to the primary of its slot in the owner cluster" {
+        foreach i {0 1 2} { R $i CONFIG SET multi-master-owned-keys own:* multi-master-key-owner self }
+        R $sa CONFIG SET multi-master-owned-keys own:* multi-master-key-owner 127.0.0.1:[srv 0 port]
+        foreach slot {100 6000 12000} {
+            set k [mm_key_in_slot own: $slot]
+            assert_equal {1 2} [list [R $sa INCR $k] [$cc incr $k]]
+            assert_equal 2 [mm_sc_on 4 $k GET $k]
+        }
+        R $sa CONFIG SET multi-master-key-owner 127.0.0.1:[srv -1 port]
+        assert_error {MMOWNERDOWN*did not run the command: MOVED*} {R $sa INCR [mm_key_in_slot own: 100]}
+        foreach i [list 0 1 2 $sa] { R $i CONFIG SET multi-master-owned-keys "" multi-master-key-owner "" }
+        mm_sc_wait_converged 4 $sa
+    }
+
     test "MM standalone-cluster: multi-key writes, MULTI and scripts of the standalone node with keys of different owners" {
         set k0 [mm_key_in_slot mk0: 100]
         set k1 [mm_key_in_slot mk1: 6000]
