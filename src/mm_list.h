@@ -55,6 +55,7 @@ void *mmListPendingSave(void);
 void mmListPendingRestore(void *saved);
 void mmListUnitEnd(void);
 void mmListLocalDeletes(void);
+void mmListElemsRemovedHere(int dbid, struct serverObject *key);
 void mmListResolveKey(const char *mvcc_key, size_t len);
 void mmListLoadDone(void);
 void mmListFlushed(int dbid, const unsigned char *slots, uint64_t ts);

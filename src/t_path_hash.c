@@ -425,7 +425,7 @@ static void pathHashMMPropagatePath(client *c, const unsigned char *path, size_t
         int more = hashTypeNext(&hi) != C_ERR;
         if (more) argv[argc++] = createObject(OBJ_STRING, hashTypeCurrentObjectNewSds(&hi, OBJ_HASH_FIELD));
         if (argc > 3 && (!more || argc == 3 + PATH_HASH_MM_DEL_BATCH)) {
-            alsoPropagate(c->db->id, argv, argc, PROPAGATE_AOF | PROPAGATE_REPL, c->slot);
+            alsoPropagateEffect(c, argv, argc);
             for (int j = 3; j < argc; j++) decrRefCount(argv[j]);
             argc = 3;
         }
@@ -657,7 +657,7 @@ void phpathdelCommand(client *c) {
         deleted = raxSize(path_hash->index);
         if (mm) {
             robj *argv[2] = {createStringObject("DEL", 3), c->argv[1]};
-            alsoPropagate(c->db->id, argv, 2, PROPAGATE_AOF | PROPAGATE_REPL, c->slot);
+            alsoPropagateEffect(c, argv, 2);
             decrRefCount(argv[0]);
         }
     } else {

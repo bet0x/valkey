@@ -1240,7 +1240,7 @@ static int zaddMMPropagateChanged(client *c, int scoreidx, int elements, const u
         argv[argc] = c->argv[scoreidx + 1 + j * 2];
         incrRefCount(argv[argc++]);
     }
-    alsoPropagate(c->db->id, argv, argc, PROPAGATE_AOF | PROPAGATE_REPL, c->slot);
+    alsoPropagateEffect(c, argv, argc);
     for (int j = 0; j < argc; j++) decrRefCount(argv[j]);
     zfree(argv);
     preventCommandPropagation(c);
@@ -1464,7 +1464,7 @@ static int zsetMMRemStart(zsetMMRem *r, client *c, robj *key) {
 
 static void zsetMMRemFlush(zsetMMRem *r) {
     if (r->argc == 2) return;
-    alsoPropagate(r->c->db->id, r->argv, r->argc, PROPAGATE_AOF | PROPAGATE_REPL, r->c->slot);
+    alsoPropagateEffect(r->c, r->argv, r->argc);
     for (int j = 2; j < r->argc; j++) decrRefCount(r->argv[j]);
     r->argc = 2;
 }

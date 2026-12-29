@@ -1308,6 +1308,20 @@ static void mmlLocalRemoved(sds mk, mmListState *st) {
         dictDelete(mml.pending, mk);
 }
 
+/* This node removed elements of a list, or all of them, and the peers keep them (replicationMMElemsRemovedHere()). The list
+ * can then lack elements of the write of the full key, as a removed list that got a new push: a merge brings them back. */
+void mmListElemsRemovedHere(int dbid, robj *key) {
+    sds mk = NULL;
+    robj *o = dbFind(createDatabaseIfNeeded(dbid), objectGetVal(key));
+    mmListState *st = mmlStateGet(dbid, key, o && o->type == OBJ_LIST, &mk);
+    if (st && !st->pending && (o == NULL || o->type == OBJ_LIST)) {
+        size_t len = o ? listTypeLength(o) : 0;
+        if (st->len != len) mmlStateSetBase(st, len, 1);
+        mmlLocalRemoved(mk, st);
+    }
+    sdsfree(mk);
+}
+
 /* The lists that this execution unit removed until now, without a clock: the removes do not go to the other nodes (a
  * script after server.set_repl(), a module that deletes a key and does not replicate it). */
 void mmListLocalDeletes(void) {
@@ -2601,7 +2615,8 @@ static void mmlOpAdd(mmlOpBuilder *b, const char *name, const mmlId *id, robj *v
 }
 
 /* For the delete of the element at index idx of the sequence of a local write: a tombstone and DEL in the LISTOP. The
- * sequence does not change. */
+ * sequence does not change. A write that does not go to the replicas (server.mm_local_removes) is no delete: it makes no
+ * tombstone. */
 static void mmlLocalDelOp(mmListState *st, mmlOpBuilder *b, size_t idx) {
     mmlId id, copy;
     mmlIdAt(st, idx, &id);
@@ -2610,7 +2625,10 @@ static void mmlLocalDelOp(mmListState *st, mmlOpBuilder *b, size_t idx) {
     sds k = mmlIdKey(&copy);
     mmlDictDel(st->sets, k);
     mmlDictDel(st->psets, k);
-    mmlTombPut(st, k, b->op);
+    if (server.mm_local_removes)
+        sdsfree(k);
+    else
+        mmlTombPut(st, k, b->op);
     mmlIdFree(&copy);
 }
 

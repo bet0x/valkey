@@ -7321,7 +7321,9 @@ static void moduleCallCommandHelper(ValkeyModuleCtx *ctx, client *c, robj **argv
     long long dirty = server.dirty;
     int local_removes = server.mm_local_removes;
     server.mm_local_removes = replicate && (flags & VALKEYMODULE_CALL_ARGV_NO_REPLICAS);
+    struct mmElemsBefore *elems_before = server.mm_local_removes ? replicationMMElemsBefore(c) : NULL;
     call(c, call_flags);
+    replicationMMElemsRemovedHere(elems_before);
     server.mm_local_removes = local_removes;
     if (replicate && (flags & VALKEYMODULE_CALL_ARGV_NO_REPLICAS) && server.dirty != dirty) {
         replicationMMKeyMissingNote();

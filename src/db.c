@@ -707,6 +707,27 @@ long long emptyDbStructure(serverDb **dbarray, int dbnum, int async, void(callba
     return removed;
 }
 
+/* A flush that does not go to the replicas (server.mm_local_removes) is no delete for the peers of a multi-master node: remove
+ * each key as DEL does, so that each one gets the state of such a remove (replicationMMKeyRemovedHere()). Return the
+ * number of removed keys. */
+static long long emptyDbLocally(int dbnum, int async) {
+    long long removed = 0;
+    for (int j = dbnum == -1 ? 0 : dbnum; j <= (dbnum == -1 ? server.dbnum - 1 : dbnum); j++) {
+        serverDb *db = server.db[j];
+        if (db == NULL || kvstoreSize(db->keys) == 0) continue;
+        kvstoreIterator *it = kvstoreIteratorInit(db->keys, HASHTABLE_ITER_SAFE);
+        void *next;
+        while (kvstoreIteratorNext(it, &next)) {
+            sds name = objectGetKey(next);
+            robj *key = createStringObject(name, sdslen(name));
+            removed += dbGenericDelete(db, key, async, DB_FLAG_KEY_DELETED);
+            decrRefCount(key);
+        }
+        kvstoreIteratorRelease(it);
+    }
+    return removed;
+}
+
 /* Remove all data (keys and functions) from all the databases in a
  * server. If callback is given the function is called from
  * time to time to signal that work is in progress.
@@ -753,8 +774,9 @@ long long emptyData(int dbnum, int flags, void(callback)(hashtable *)) {
     }
 
     /* Empty the database structure. */
+    if (server.mm_local_removes && server.active_replica && server.multi_master && !server.loading) removed = emptyDbLocally(dbnum, async);
     if (server.mm_content_tracking) mmEpochEmptying(dbnum);
-    removed = emptyDbStructure(server.db, dbnum, async, callback);
+    removed += emptyDbStructure(server.db, dbnum, async, callback);
     if (replicationMVCCHasKeyClocks()) replicationMVCCTombstonesStale(dbnum);
     if (server.mm_content_tracking) mmContentEmptied(dbnum);
 

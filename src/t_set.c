@@ -615,7 +615,7 @@ static void setPropagateRemoveAll(client *c, robj *set) {
     while (setTypeNext(si, &str, &len, &llele) != -1) {
         argv[argc++] = str ? createStringObject(str, len) : createStringObjectFromLongLong(llele);
         if (--left && argc < 2 + 1024) continue;
-        alsoPropagate(c->db->id, argv, argc, PROPAGATE_AOF | PROPAGATE_REPL, c->slot);
+        alsoPropagateEffect(c, argv, argc);
         while (argc > 2) decrRefCount(argv[--argc]);
     }
     setTypeReleaseIterator(si);
@@ -961,7 +961,7 @@ void spopWithCountCommand(client *c) {
             }
             /* Replicate/AOF this command as an SREM operation */
             if (propindex == 2 + batchsize) {
-                alsoPropagate(c->db->id, propargv, propindex, PROPAGATE_AOF | PROPAGATE_REPL, c->slot);
+                alsoPropagateEffect(c, propargv, propindex);
                 for (unsigned long j = 2; j < propindex; j++) {
                     decrRefCount(propargv[j]);
                 }
@@ -983,7 +983,7 @@ void spopWithCountCommand(client *c) {
             propindex++;
             /* Replicate/AOF this command as an SREM operation */
             if (propindex == 2 + batchsize) {
-                alsoPropagate(c->db->id, propargv, propindex, PROPAGATE_AOF | PROPAGATE_REPL, c->slot);
+                alsoPropagateEffect(c, propargv, propindex);
                 for (unsigned long j = 2; j < propindex; j++) {
                     decrRefCount(propargv[j]);
                 }
@@ -1044,7 +1044,7 @@ void spopWithCountCommand(client *c) {
             }
             /* Replicate/AOF this command as an SREM operation */
             if (propindex == 2 + batchsize) {
-                alsoPropagate(c->db->id, propargv, propindex, PROPAGATE_AOF | PROPAGATE_REPL, c->slot);
+                alsoPropagateEffect(c, propargv, propindex);
                 for (unsigned long i = 2; i < propindex; i++) {
                     decrRefCount(propargv[i]);
                 }
@@ -1059,7 +1059,7 @@ void spopWithCountCommand(client *c) {
 
     /* Replicate/AOF the remaining elements as an SREM operation */
     if (propindex != 2) {
-        alsoPropagate(c->db->id, propargv, propindex, PROPAGATE_AOF | PROPAGATE_REPL, c->slot);
+        alsoPropagateEffect(c, propargv, propindex);
         for (unsigned long i = 2; i < propindex; i++) {
             decrRefCount(propargv[i]);
         }

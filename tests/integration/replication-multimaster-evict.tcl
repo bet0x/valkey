@@ -18,6 +18,12 @@ proc mme_remove {r how} {
         script-aof {
             $r eval {server.set_repl(server.REPL_AOF); for _, k in ipairs(server.call('keys', '*')) do server.call('unlink', k) end} 0
         }
+        flushdb - flushall {
+            $r eval {server.set_repl(server.REPL_NONE); return server.call(ARGV[1])} 0 $how
+        }
+        flushdb-aof {
+            $r eval {server.set_repl(server.REPL_AOF); return server.call('flushdb')} 0
+        }
         module {
             foreach k [$r keys *] {$r mmmod.keydel $k}
         }
@@ -255,7 +261,7 @@ proc mme_type_fill {A P prefix} {
 }
 
 set mme_rounds {all-gc none P node-gc P P peer-gc A P no-gc both P own none A}
-foreach {how conflict restart} {eviction lww none eviction add-wins none eviction lww aof eviction lww rdb script lww none module lww none} {
+foreach {how conflict restart} {eviction lww none eviction add-wins none eviction lww aof eviction lww rdb script lww none module lww none flushdb lww none flushdb-aof lww aof flushall add-wins none} {
     if {$how eq {module} && ![file exists $mme_module]} continue
     set rounds [expr {$how eq {eviction} && $restart eq {none} ? $mme_rounds : [lrange $mme_rounds 3 5]}]
     set overrides [concat $mme_overrides [list mm-set-conflict $conflict]]
@@ -316,6 +322,107 @@ foreach {how conflict restart} {eviction lww none eviction add-wins none evictio
                 assert_equal $expected [mme_type_values $P $round]
                 foreach n [list $A $P] {
                     assert_equal 0 [dict get [$n multimaster keyinfo $round:set] partial_clock]
+                    assert_equal OK [$n debug mm-digest-check]
+                    $n config set mm-divergence-repair no
+                }
+                wait_for_condition 100 100 {[status $A mm_mesh_closed] == 1 && [status $P mm_mesh_closed] == 1} else {fail "the mesh did not close"}
+                $P flushall
+                wait_for_condition 100 100 {[$A dbsize] == 0} else {fail "the flush did not come"}
+            }
+        }
+    }
+    }
+}
+
+# Keys with the elements f1, f2 and f3 in three writes: the write of one element (%e: its name, %i: its number), the
+# command that removes elements in a script without replication, the write of f4 after it, and the read.
+set ::mme_elem_keys {
+    hash:hdel {hset %e v} {hdel f1} {hkeys}
+    hash:hdelall {hset %e v} {hdel f1 f2 f3} {hkeys}
+    set:srem {sadd %e} {srem f1 f3} {smembers}
+    set:spop {sadd %e} {spop 2} {smembers}
+    zset:zrem {zadd 1 %e} {zrem f1} {zrange 0 -1}
+    zset:range {zadd 1 %e} {zremrangebyrank 0 1} {zrange 0 -1}
+    stream:xdel {xadd %i-1 f %e} {xdel 1-1} {xrange - +}
+    stream:xtrim {xadd %i-1 f %e} {xtrim maxlen 1} {xrange - +}
+    list:lrem {rpush %e} {lrem 0 f1} {lrange 0 -1}
+    list:lpop {rpush %e} {lpop 3} {lrange 0 -1}
+    list:ltrim {rpush %e} {ltrim 1 1} {lrange 0 -1}
+    pathhash:phdel {phmset /p FIELDS 1 %e v} {phdel /p f1} {phgetall /p}
+}
+
+proc mme_elem_do {r key cmd} {$r [lindex $cmd 0] $key {*}[lrange $cmd 1 end]}
+
+proc mme_elem_add {r round i} {
+    foreach {name add remove read} $::mme_elem_keys {mme_elem_do $r $round:$name [string map [list %e f$i %i $i] $add]}
+}
+
+# The keys that have other elements than f1 to f<n>, with their elements.
+proc mme_elem_bad {r round n} {
+    set want {}
+    for {set i 1} {$i <= $n} {incr i} {lappend want f$i}
+    set bad {}
+    foreach {name add remove read} $::mme_elem_keys {
+        set got [mme_elem_do $r $round:$name $read]
+        switch -glob $name {
+            stream:* {set got [lmap e $got {lindex $e 1 1}]}
+            pathhash:* {set got [dict keys $got]}
+        }
+        if {![string match list:* $name]} {set got [lsort $got]}
+        if {$got ne $want} {lappend bad $name $got}
+    }
+    return $bad
+}
+
+foreach {conflict restart} {lww none add-wins none lww aof} {
+    set overrides [concat $mme_overrides [list mm-set-conflict $conflict]]
+    if {$restart eq {aof}} {lappend overrides appendonly yes aof-use-rdb-preamble no}
+    start_server [list tags {"repl external:skip"} overrides $overrides] {
+    start_server [list overrides $overrides] {
+        test "MM evict: elements that a script removed without replication are no deletes ($conflict, restart $restart)" {
+            set A [srv -1 client]
+            set P [srv 0 client]
+            mme_link $A $P
+            set repl [expr {$restart eq {aof} ? {REPL_AOF} : {REPL_NONE}}]
+            foreach {round paused} {all-gc none node-gc P peer-gc A no-gc both} {
+                foreach i {1 2 3} {mme_elem_add $P $round $i}
+                wait_for_condition 100 100 {[mme_same $A $P]} else {fail "no convergence of $round"}
+                foreach {name n} [list A $A P $P] {$n debug mm-gc-pause [expr {$paused in [list $name both]}]}
+                foreach {name add remove read} $::mme_elem_keys {
+                    $A eval {server.set_repl(server[ARGV[1]]); return server.call(ARGV[2], KEYS[1], unpack(ARGV, 3))} 1 $round:$name $repl {*}$remove
+                }
+                assert_equal [llength $::mme_elem_keys] [expr {2 * [llength [mme_elem_bad $A $round 3]]}]
+                mme_elem_add $P $round 4
+                wait_for_condition 100 100 {[lindex [$A xrange $round:stream:xdel - +] end 0] eq {4-1}} else {fail "the writes did not come"}
+                assert_equal {} [mme_elem_bad $P $round 4]
+                assert {[dict get [$A multimaster keyinfo $round:hash:hdel] partial_clock] > 0}
+                foreach {name n} [list A $A P $P] {
+                    if {$paused in [list $name both]} continue
+                    wait_for_condition 150 100 {[status $n mvcc_element_clocks] == 0} else {fail "no GC on $name"}
+                }
+                mme_unlink $A $P
+                if {$restart ne {none} && $round in {node-gc no-gc}} {
+                    set before [mme_elem_bad $A $round 4]
+                    $A config rewrite
+                    restart_server -1 true false
+                    set A [srv -1 client]
+                    assert_equal $before [mme_elem_bad $A $round 4]
+                    assert {[dict get [$A multimaster keyinfo $round:hash:hdel] partial_clock] > 0}
+                }
+                mme_merge_one_way $P $A
+                wait_for_condition 100 100 {[status $P mm_merge_in_progress] == 0} else {fail "the merge did not end"}
+                after 500
+                assert_equal {} [mme_elem_bad $P $round 4]
+                foreach n [list $A $P] {
+                    $n debug mm-gc-pause 0
+                    $n config set mm-divergence-repair yes
+                }
+                $A replicaof add [srv 0 host] [srv 0 port]
+                wait_for_condition 300 100 {[mme_same $A $P] && [mme_elem_bad $A $round 4] eq {}} else {
+                    fail "$round: A [mme_elem_bad $A $round 4] P [mme_elem_bad $P $round 4]"
+                }
+                assert_equal {} [mme_elem_bad $P $round 4]
+                foreach n [list $A $P] {
                     assert_equal OK [$n debug mm-digest-check]
                     $n config set mm-divergence-repair no
                 }

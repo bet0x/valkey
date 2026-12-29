@@ -4248,6 +4248,13 @@ void alsoPropagate(int dbid, robj **argv, int argc, int target, int slot) {
     server.mm_op_ts = 0;
 }
 
+/* A command that runs for client c gives an effect of it to the AOF and to the replicas, in place of the command. On a
+ * multi-master node, an effect of a call that does not go to the replicas (server.mm_local_removes) goes only to the AOF. */
+void alsoPropagateEffect(client *c, robj **argv, int argc) {
+    int local = server.mm_local_removes && server.active_replica && server.multi_master;
+    alsoPropagate(c->db->id, argv, argc, local ? PROPAGATE_AOF : PROPAGATE_AOF | PROPAGATE_REPL, c->slot);
+}
+
 /* It is possible to call the function forceCommandPropagation() inside a
  * command implementation in order to force the propagation of a
  * specific command execution into AOF / Replication. */

@@ -1789,7 +1789,7 @@ static void hsetexMMPropagateKeepTTL(client *c, robj *o, int fields_index) {
         robj *when = createObject(OBJ_STRING, sdsfromlonglong(expiry));
         robj *one = createObject(OBJ_STRING, sdsnew("1"));
         robj *argv[8] = {shared.hsetex, c->argv[1], shared.pxat, when, shared.fields, one, c->argv[i], value};
-        alsoPropagate(c->db->id, argv, 8, PROPAGATE_AOF | PROPAGATE_REPL, c->slot);
+        alsoPropagateEffect(c, argv, 8);
         decrRefCount(when);
         decrRefCount(one);
         decrRefCount(value);
@@ -1799,7 +1799,7 @@ static void hsetexMMPropagateKeepTTL(client *c, robj *o, int fields_index) {
         plain[1] = c->argv[1];
         plain[2] = shared.fields;
         plain[3] = createObject(OBJ_STRING, sdsfromlonglong((plain_argc - 4) / 2));
-        alsoPropagate(c->db->id, plain, plain_argc, PROPAGATE_AOF | PROPAGATE_REPL, c->slot);
+        alsoPropagateEffect(c, plain, plain_argc);
         decrRefCount(plain[3]);
         for (int i = 4; i < plain_argc; i++) decrRefCount(plain[i]);
     }

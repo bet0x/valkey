@@ -14382,8 +14382,8 @@ static void mvccPartialForgetElems(int dbid, robj *keyobj, robj *val) {
     }
 }
 
-/* This node removes the key with the value val without a delete (dbGenericDelete()): an eviction, or a write that does not
- * go to the replicas. The peers keep the key. A plain replica of this node gets the state before the DEL of the key. */
+/* This node removes the key with the value val (NULL: elements of it) without a delete (dbGenericDelete()): an eviction, or a
+ * write that does not go to the replicas. The peers keep the key. A plain replica of this node gets the state before the DEL of the key. */
 void replicationMMKeyRemovedHere(int dbid, robj *key, robj *val) {
     if (!server.active_replica || !server.multi_master || server.loading || server.mm_merging || dbid < 0) return;
     uint64_t now = (uint64_t)ustime();
@@ -14394,6 +14394,70 @@ void replicationMMKeyRemovedHere(int dbid, robj *key, robj *val) {
     mvccPartialSet(mk, now);
     mvccPartialAnnounce(mk, now);
     sdsfree(mk);
+}
+
+/* The number of elements of a value, 0 for a string, a module value and no value. */
+static unsigned long long mmElemCount(robj *o) {
+    if (o == NULL) return 0;
+    switch (o->type) {
+    case OBJ_LIST: return listTypeLength(o);
+    case OBJ_SET: return setTypeSize(o);
+    case OBJ_ZSET: return zsetLength(o);
+    case OBJ_HASH: return hashTypeLength(o);
+    case OBJ_STREAM: return streamLength(o);
+    case OBJ_PATH_HASH: return ((pathHashObject *)objectGetVal(o))->num_fields;
+    default: return 0;
+    }
+}
+
+/* The keys of a command that does not go to the replicas (server.mm_local_removes), with their numbers of elements before
+ * it. The command can change its argv. */
+struct mmElemsBefore {
+    int dbid;
+    int n;
+    struct {
+        robj *key;
+        unsigned long long count;
+    } k[];
+};
+
+/* Before such a command: note its keys with elements, for replicationMMElemsRemovedHere(). NULL: there are none. */
+struct mmElemsBefore *replicationMMElemsBefore(client *c) {
+    if (!server.active_replica || !server.multi_master || server.loading || c->cmd == NULL || !(c->cmd->flags & CMD_WRITE)) return NULL;
+    getKeysResult keys;
+    initGetKeysResult(&keys);
+    struct mmElemsBefore *b = NULL;
+    int numkeys = getKeysFromCommand(c->cmd, c->argv, c->argc, &keys);
+    for (int i = 0; i < numkeys; i++) {
+        robj *key = c->argv[keys.keys[i].pos];
+        unsigned long long count = mmElemCount(dbFind(c->db, objectGetVal(key)));
+        if (count == 0) continue;
+        if (b == NULL) {
+            b = zmalloc(sizeof(*b) + sizeof(b->k[0]) * numkeys);
+            b->dbid = c->db->id;
+            b->n = 0;
+        }
+        incrRefCount(key);
+        b->k[b->n].key = key;
+        b->k[b->n++].count = count;
+    }
+    getKeysFreeResult(&keys);
+    return b;
+}
+
+/* After that command: a key with fewer elements than before lost elements that the peers keep, so it can lack older
+ * writes (mvccPartialGet()). The clocks of the elements stay: an element without its value and with the clock of the other
+ * side is a lost one (mvccPartialElemOpen()). A key that the command removed is done (replicationMMKeyRemovedHere()). */
+void replicationMMElemsRemovedHere(struct mmElemsBefore *b) {
+    if (b == NULL) return;
+    for (int i = 0; i < b->n; i++) {
+        robj *key = b->k[i].key, *o = dbFind(server.db[b->dbid], objectGetVal(key));
+        unsigned long long count = mmElemCount(o);
+        if (count && count < b->k[i].count) replicationMMKeyRemovedHere(b->dbid, key, NULL);
+        if (count < b->k[i].count && (o == NULL || o->type == OBJ_LIST)) mmListElemsRemovedHere(b->dbid, key);
+        decrRefCount(key);
+    }
+    zfree(b);
 }
 
 typedef struct mmModuleRemove {
