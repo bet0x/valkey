@@ -456,3 +456,83 @@ start_server [list overrides [concat $mm_mod_overrides [list repl-diskless-load 
     }
 }
 }
+
+# The same cancel in the other parts of a sync with merge: the load from the socket when all bytes of the RDB are in the
+# read buffer (the load then succeeds), the merge steps after the load and the steps before it. The node keeps its data,
+# also the partial writes (APPEND) that the merge takes out of the keys at its start, and does not finish the sync. With
+# another upstream left (switch) it does a new sync from that one.
+foreach {load when switch} {
+    flush-before-load load 0
+    flush-before-load load 1
+    flush-before-load after 0
+    disabled after 0
+    disabled after 1
+    flush-before-load before 0
+    disabled before 0
+} {
+start_server [list tags {"repl modules external:skip"} overrides $mm_mod_overrides] {
+start_server [list overrides $mm_mod_overrides] {
+start_server [list overrides [concat $mm_mod_overrides [list repl-diskless-load $load]]] {
+    set C [srv -2 client]
+    set A [srv -1 client]
+    set A_host [srv -1 host]
+    set A_port [srv -1 port]
+    set B [srv 0 client]
+
+    test "MM modules: a sync that a module command cancels is not finished and the node keeps its data (repl-diskless-load $load, $when the load, switch $switch)" {
+        set n 60
+        set local 200
+        for {set i 0} {$i < $n} {incr i} {
+            $A set mmc:s:$i a
+            $A append mmc:a:$i a
+        }
+        for {set i 0} {$i < $local} {incr i} { $B append mmc:l:$i b }
+        $C set mmc:c c
+        if {$when eq "load"} {
+            $B config set key-load-delay 5000
+            $B config set loading-process-events-interval-bytes 1024
+        } else {
+            $B config set multi-master-merge-step-delay 2000000
+        }
+        $B replicaof $A_host $A_port
+        if {$switch} { $B replicaof add [srv -2 host] [srv -2 port] }
+        set loads [dict get {load repl_start:1 after {repl_start:1 ended:1} before {}} $when]
+        wait_for_condition 2000 5 {
+            [status $B loading] == 1 && [$B mmmod.callloading mmmod.loads] eq $loads
+        } else {
+            fail "B is not in the step of the sync: [$B mmmod.callloading mmmod.loads]"
+        }
+        if {$when eq "load"} { after 100 }
+        if {$switch} {
+            assert_equal OK [$B mmmod.callloading replicaof remove $A_host $A_port]
+        } else {
+            assert_equal OK [$B mmmod.callloading replicaof no one]
+        }
+        $B config set key-load-delay 0
+        $B config set multi-master-merge-step-delay 0
+        wait_for_condition 500 20 {
+            [status $B loading] == 0
+        } else {
+            fail "the load did not end"
+        }
+        assert_equal PONG [$B ping]
+        if {$switch} {
+            wait_for_condition 100 100 {
+                [status $B master_link_status] eq {up} && [status $B master_port] == [srv -2 port] && [$B get mmc:c] eq {c}
+            } else {
+                fail "B did not sync from C"
+            }
+        } else {
+            assert_equal master [status $B role]
+            assert_equal {} [$B client list type master]
+        }
+        for {set i 0} {$i < $local} {incr i} { assert_equal b [$B get mmc:l:$i] }
+        assert_equal [expr {$when eq "before" ? 0 : $n}] [llength [$B keys mmc:s:*]]
+        assert_equal [expr {$when eq "before" ? 0 : $n}] [llength [$B keys mmc:a:*]]
+        $B set mmc:after c
+        assert_equal c [$B get mmc:after]
+    }
+}
+}
+}
+}

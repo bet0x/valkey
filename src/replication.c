@@ -40236,6 +40236,34 @@ static void replicationMMMergeFailed(void) {
 
 #define MM_MERGE_KEEP_CHILD_RATIO 16 /* A merge keeps an RDB child if its RDB file is at most 1/16 of the used memory. */
 
+/* The value of repl_handshake_cancellations at the start of the load of a full sync (replicaBeforeLoadPrimaryRDB()). */
+static unsigned long long repl_load_cancellations = 0;
+static int repl_load_runs = 0; /* 1 in the load of a full sync and in the steps after it. */
+
+/* Return 1 if a command or an event that ran in the load of a full sync, or in the merge steps before and after it,
+ * cancelled that sync: its transfer state and its connection are gone or are those of a newer sync, so the node must
+ * not finish it. Only on a node with the config multi-master yes. */
+static int replicaSyncCancelledInLoad(void) {
+    return server.active_replica && server.multi_master_config && repl_load_cancellations != repl_handshake_cancellations;
+}
+
+/* A sync with merge was cancelled (replicaSyncCancelledInLoad()): the steps of a failed merge. The merged data stays.
+ * merge_state: 1 if the load is complete and its MVCC state is not merged yet. It frees rsi. */
+static void replicationMMMergeCancelled(rdbSaveInfo *rsi, int merge_state) {
+    serverLog(LL_WARNING, "PRIMARY <-> REPLICA sync: Sync was cancelled while merging the DB. Keeping the merged data.");
+    if (merge_state) replicationMergeRdbMVCCState(rsi);
+    replicationMMMergeFailed();
+    replicationMMSwitchMergedRdb(rsi);
+    rdbFreeSaveInfo(rsi);
+}
+
+/* Return 1 while the node loads or merges an RDB, also in a client command that the merge serves and in the module
+ * event at the end of the load, where server.loading is 0. The configs that select the type of a full sync (merge or
+ * replace) do not change then: the steps after the load read them again. */
+int replicationMMLoadRuns(void) {
+    return server.loading || repl_load_runs || server.mm_merge_serving;
+}
+
 /* Multi-master: return 1 if a full sync with merge keeps the RDB child of this node. The merge does not empty the data
  * and does not put the received file in place of dbfilename, so the child cannot overwrite the synced data; only the
  * copy-on-write remains. A merge changes at most the keys of the received file, so a file of at most 1/16 of the used
@@ -40248,6 +40276,8 @@ static int replicationMMMergeKeepsRdbChild(int use_diskless_load) {
 }
 
 void replicaBeforeLoadPrimaryRDB(connection *conn, int use_diskless_load) {
+    repl_load_cancellations = repl_handshake_cancellations;
+    repl_load_runs = 1;
     /* We need to stop any AOF rewriting child before flushing and parsing
      * the RDB; otherwise, we'll create a copy-on-write disaster. */
     if (replicationMMAofKeptOnMerge())
@@ -40355,11 +40385,17 @@ static void replicaSetupAfterRdbLoad(int disk_based_sync) {
 void replicaAfterLoadPrimaryRDB(connection *conn, rdbSaveInfo *rsi, int disk_based_sync) {
     bool set_up = false;
     syncUpstreamRuntimeWithConfigured();
-    if (server.active_replica && server.multi_master)
+    if (server.active_replica && server.multi_master) {
         replicationMergeRdbMVCCState(rsi);
-    else
+        if (replicaSyncCancelledInLoad()) {
+            replicationMMMergeCancelled(rsi, 0);
+            cancelReplicationHandshake(1);
+            return;
+        }
+    } else {
         replicationApplyRdbMVCCState(rsi, server.repl_replica_lazy_flush ||
                                               (!disk_based_sync && server.repl_diskless_load == REPL_DISKLESS_LOAD_SWAPDB));
+    }
     replicationMMCoverLoad(rsi, 1, 0);
     if (server.active_replica && server.multi_master && !mmClusterProto()) {
         mmDataFromFloorResolve();
@@ -40491,9 +40527,13 @@ int replicaLoadPrimaryRDBFromSocket(connection *conn, char *buf, char *eofmark, 
             loadingFailed = 1;
         }
     }
+    if (!loadingFailed && !mm_merge && replicaSyncCancelledInLoad()) {
+        serverLog(LL_WARNING, "PRIMARY <-> REPLICA sync: Sync was cancelled while loading the DB");
+        loadingFailed = 1;
+    }
 
     if (loadingFailed) {
-        if (mm_merge && !rioGetReadError(&rdb)) mmMergeRdbRefused();
+        if (mm_merge && !rioGetReadError(&rdb) && !replicaSyncCancelledInLoad()) mmMergeRdbRefused();
         stopLoading(0);
         rioFreeConn(&rdb, NULL);
 
@@ -40556,6 +40596,10 @@ int replicaLoadPrimaryRDBFromSocket(connection *conn, char *buf, char *eofmark, 
     /* Cleanup and restore the socket to the original state to continue
      * with the normal replication. */
     rioFreeConn(&rdb, NULL);
+    if (mm_merge && replicaSyncCancelledInLoad()) {
+        replicationMMMergeCancelled(rsi, 1);
+        return C_ERR;
+    }
     connNonBlock(conn);
     connRecvTimeout(conn, 0);
     return C_OK;
@@ -40569,15 +40613,14 @@ int replicaLoadPrimaryRDBFromSocket(connection *conn, char *buf, char *eofmark, 
  * of a failed merge (the merged data stays), and the cancelled sync is not finished, as upstream does for a load. */
 static int replicaMergePrimaryRDBFromDisk(rdbSaveInfo *rsi) {
     replicationMMBeforeMerge();
+    if (replicaSyncCancelledInLoad()) {
+        replicationMMMergeCancelled(rsi, 0);
+        return C_ERR;
+    }
     serverLog(LL_NOTICE, "PRIMARY <-> REPLICA sync: Merging DB in memory (multi-master)");
-    unsigned long long cancellations = repl_handshake_cancellations;
     int retval = rdbLoad(server.repl_transfer_tmpfile, rsi, RDBFLAGS_REPLICATION | RDBFLAGS_MM_MERGE);
-    if (cancellations != repl_handshake_cancellations) {
-        serverLog(LL_WARNING, "PRIMARY <-> REPLICA sync: Sync was cancelled while merging the DB. Keeping the merged data.");
-        if (retval == RDB_OK) replicationMergeRdbMVCCState(rsi);
-        replicationMMMergeFailed();
-        replicationMMSwitchMergedRdb(rsi);
-        rdbFreeSaveInfo(rsi);
+    if (replicaSyncCancelledInLoad()) {
+        replicationMMMergeCancelled(rsi, retval == RDB_OK);
         return C_ERR;
     }
     if (retval != RDB_OK) {
@@ -40697,12 +40740,15 @@ int replicaLoadPrimaryRDBFromDisk(rdbSaveInfo *rsi) {
 }
 
 /* Asynchronously read the SYNC payload we receive from a primary, parse it,
- * and load it directly to memory without going through the disk */
+ * and load it directly to memory without going through the disk.
+ * Multi-master: a load that serves events can get here for a newer sync (a command in the load changed the primary). It
+ * returns: the newer sync starts to load after the end of the load that runs. */
 void replicaReceiveRDBFromPrimaryToMemory(connection *conn) {
     /* During full sync, the functions engine is freed right before loading
      * the RDB. To avoid this happening while a function is still running,
      * delay full sync processing until it finishes. */
     if (isInsideYieldingLongCommand()) return;
+    if (server.active_replica && server.multi_master_config && server.loading) return;
 
     char buf[PROTO_IOBUF_LEN];
     int ret;
@@ -40749,11 +40795,13 @@ read_from_socket:
     replicaBeforeLoadPrimaryRDB(conn, 1);
     if (replicaLoadPrimaryRDBFromSocket(conn, buf, eofmark, &usemark, &rsi) == C_ERR ||
         replicaCheckFullSyncOffsetFromRdb(&rsi) == C_ERR) {
+        repl_load_runs = 0;
         serverLog(LL_WARNING, "Failed to load RDB");
         cancelReplicationHandshake(1);
         return;
     }
     replicaAfterLoadPrimaryRDB(conn, &rsi, 0);
+    repl_load_runs = 0;
 }
 
 int tryReadBulkPayload(connection *conn, char *buf, int usemark, ssize_t *nread_out) {
@@ -44697,11 +44745,13 @@ void handleBioThreadFinishedRDBDownload(void) {
     }
     replicaBeforeLoadPrimaryRDB(conn, 0);
     if (replicaLoadPrimaryRDBFromDisk(&rsi) == C_ERR || replicaCheckFullSyncOffsetFromRdb(&rsi) == C_ERR) {
+        repl_load_runs = 0;
         serverLog(LL_WARNING, "Failed to load RDB");
         cancelReplicationHandshake(1);
         return;
     }
     replicaAfterLoadPrimaryRDB(conn, &rsi, 1);
+    repl_load_runs = 0;
 }
 
 /* --------------------------- REPLICATION CRON  ---------------------------- */

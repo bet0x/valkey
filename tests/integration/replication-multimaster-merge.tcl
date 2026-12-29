@@ -3170,6 +3170,61 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 }
 }
 
+# The steps of a full sync after its load depend on active-replica and multi-master: CONFIG SET cannot change them (or
+# multi-master-peers) while the node loads or merges an RDB, so a merge ends as a merge and a full sync that replaces the
+# data ends as such. Before, multi-master no in a merge gave the node the replication ID of the primary with other data
+# (and a crash with the AOF on), and multi-master yes in a full sync without merge removed keys of the primary. The values
+# are long and not compressed, so the load serves events many times.
+foreach load {disabled flush-before-load} {
+foreach mm {yes no} {
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 rdbcompression no}} {
+start_server [list overrides [list save {} active-replica yes multi-master yes replica-read-only no appendonly yes repl-diskless-load $load]] {
+    set A [srv -1 client]
+    set B [srv 0 client]
+
+    test "MM merge: CONFIG SET does not change the type of a full sync that loads its RDB (repl-diskless-load $load, multi-master $mm)" {
+        for {set i 0} {$i < 60} {incr i} {
+            $A set mmt:s:$i [string repeat a 1000]
+            $A append mmt:a:$i a
+        }
+        if {$mm eq "no"} { $B config set multi-master no active-replica no }
+        $B set mmt:local b
+        $B append mmt:local2 b
+        $B config set key-load-delay 5000
+        $B config set loading-process-events-interval-bytes 1024
+        $B replicaof [srv -1 host] [srv -1 port]
+        wait_for_condition 1000 5 {
+            [status $B loading] == 1
+        } else {
+            fail "B did not start the load"
+        }
+        if {$mm eq "yes"} {
+            assert_error "*multi-master*cannot change while the node loads*" {$B config set multi-master no}
+            assert_error "*cannot change while the node loads*" {$B config set multi-master no active-replica no}
+        } else {
+            assert_error "*cannot change while the node loads*" {$B config set active-replica yes multi-master yes}
+        }
+        assert_equal 1 [status $B loading]
+        assert_equal OK [$B config set multi-master $mm active-replica $mm]
+        assert_equal [list multi-master $mm] [$B config get multi-master]
+        assert_equal [list active-replica $mm] [$B config get active-replica]
+        $B config set key-load-delay 0
+        wait_for_condition 100 100 {
+            [status $B master_link_status] eq {up}
+        } else {
+            fail "B did not sync"
+        }
+        assert_equal [expr {$mm eq "yes" ? 122 : 120}] [$B dbsize]
+        assert_equal [expr {$mm eq "yes" ? "b" : ""}] [$B get mmt:local]
+        assert_equal [expr {$mm eq "yes" ? "b" : ""}] [$B get mmt:local2]
+        assert_equal [expr {$mm eq "no"}] [expr {[status $A master_replid] eq [status $B master_replid]}]
+        if {$mm eq "yes"} { assert_equal OK [$B config set multi-master no] }
+    }
+}
+}
+}
+}
+
 # The merge takes the partial writes of the node (APPEND, INCR) out of the data at its start and applies them again at its
 # end. If the primary dies during the load, they go back on the keys at once.
 start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 rdbcompression no}} {

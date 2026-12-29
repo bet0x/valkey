@@ -498,8 +498,9 @@ static int reading_config_file;
 /* The rules between active-replica, multi-master, multi-master-no-forward and multi-master-peers. They use the final
  * values of the config file or of the CONFIG SET call (set_configs, with the values before the call in old_values), so
  * the order of the names in the call or of the lines in the file does not change the result, and the rollback of a
- * failed call does not check them. Return NULL if the values are valid, else the error, with *arg set to the config
- * to report. */
+ * failed call does not check them. active-replica, multi-master and multi-master-peers do not change during a load or a
+ * merge (replicationMMLoadRuns()): the load keeps the type of sync that it started with. Return NULL if the values are
+ * valid, else the error, with *arg set to the config to report. */
 static const char *mmConfigDependencyError(standardConfig **set_configs, sds *old_values, int count, const char **arg) {
     int ar = 0, mm = 0, nf = 0, peers_first = 0;
     for (int i = 0; i < count; i++) {
@@ -512,6 +513,14 @@ static const char *mmConfigDependencyError(standardConfig **set_configs, sds *ol
             nf = 1;
         else if (!strcmp(name, "multi-master-peers"))
             peers_first = old_values[i][0] == '\0' && server.mm_cluster_peers != NULL;
+        if (!replicationMMLoadRuns()) continue;
+        if (strcmp(name, "active-replica") && strcmp(name, "multi-master") && strcmp(name, "multi-master-peers")) continue;
+        sds now = set_configs[i]->interface.get(set_configs[i]);
+        int changed = sdscmp(now, old_values[i]) != 0;
+        sdsfree(now);
+        if (!changed) continue;
+        *arg = name;
+        return "it cannot change while the node loads or merges an RDB. Try again after the load";
     }
     if (server.multi_master_config && !server.active_replica) {
         *arg = mm ? "multi-master" : "active-replica";

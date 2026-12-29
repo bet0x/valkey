@@ -1407,6 +1407,8 @@ The node knows the old ID in these cases:
   `CONFIG SET multi-master yes active-replica yes`. The rules between `active-replica`, `multi-master`,
   `multi-master-no-forward` and `multi-master-peers` use the values at the end of the call. The order of the names
   does not change the result. A call that fails keeps all values.
+  While the node loads or merges an RDB, a call cannot change `active-replica`, `multi-master` or
+  `multi-master-peers`: it gets an error. Send it again after the load.
 - `CONFIG SET dir` to the dir of a node that is gone. The `mm-node.local` of that dir has the origin ID of the other
   node. The file then gets the origin ID of this node. The node retires the ID of the file, with the log "The new dir
   has the origin ID ... of another node". The node retires it with the clock of the frames of that ID that it has

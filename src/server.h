@@ -4391,6 +4391,7 @@ int replicationMMNodeMove(void);
 void replicationMMNodeCloseInChild(void);
 void replicationMMNodeSave(void);
 void replicationMMEnableAtRuntime(void);
+int replicationMMLoadRuns(void);
 void replicationMMNodeRead(void);
 void replicationMMNoteLoadedOrigin(const rdbSaveInfo *rsi);
 void replicationMMStateFilesFlush(void);
