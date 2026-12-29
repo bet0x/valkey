@@ -1355,7 +1355,8 @@ the tombstones of that time, then the peer deleted the key.
 The same test applies to each element of a hash, set, sorted set, stream, path hash or list, if the key has a write that
 the peer never had. The elements that the peer deleted go, and the new elements stay. This is so after a delete of the
 full key, and after `HDEL`, `SREM`, `ZREM`, `XDEL`, `LREM` and the like. All nodes need this version: with an older node,
-such a key comes back with its old elements.
+such a key comes back with its old elements. A plain replica of an older version answers an error to
+the removes of elements (`MVCCSTATE ELEMREM`) and keeps the old elements: upgrade the replicas before their primary.
 
 - The peer does not add such a key (`mm_away_keys_refused`) or element (`mm_away_elements_refused`).
 - The node that came back removes it. First it saves an RDB with all its data in its directory:
