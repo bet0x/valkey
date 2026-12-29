@@ -17255,7 +17255,8 @@ static void mvccStateRecordWrite(mvccStateRecord *r, int queued) {
 
 /* Write the state of each marked key to the AOF, MVCC_STATE_KEYS_PER_RECORD keys in each record. A list key also gets
  * its base clock, before the KEY item: a write of the full key in the AOF waits for it at load time, and a KEY item
- * gives the key clock to a list key that still waits (mmListResolveKey()). */
+ * gives the key clock to a list key that still waits (mmListResolveKey()). A list that this node removed without a
+ * delete gets its full state. */
 static void mvccAofWriteMarked(mvccStateRecord *r, int queued) {
     if (mvcc_aof_dirty == NULL || dictSize(mvcc_aof_dirty) == 0) return;
     dictIterator *di = dictGetIterator(mvcc_aof_dirty);
@@ -17269,6 +17270,7 @@ static void mvccAofWriteMarked(mvccStateRecord *r, int queued) {
         const char *base_origin;
         if (mmListBase(mvcc_key, sdslen(mvcc_key), &base_ts, &base_origin))
             mvccStateRecordAddListBase(r, mvcc_key, sdslen(mvcc_key), base_ts, base_origin);
+        if (mmListAofAnnounce(mvcc_key, sdslen(mvcc_key))) mvccStateRecordAddList(r, mvcc_key, sdslen(mvcc_key));
         mvccStateRecordAddKey(r, mvcc_key, clockp ? *clockp : 0);
         if (r->keys == MVCC_STATE_KEYS_PER_RECORD) mvccStateRecordWrite(r, queued);
     }
@@ -17357,7 +17359,20 @@ void replicationMMAofListState(const char *mvcc_key, size_t len) {
     zfree(r.argv);
 }
 
-/* A list key got its base clock at the end of an execution unit (an expire, an eviction, a write that is not a frame).
+/* This node removed a list without a delete (an eviction): its replicas get the list state after the DEL of the key. The
+ * AOF and an exporting slot get it with the state of the marked key. */
+void replicationMMListLocalRemoved(const char *mvcc_key, size_t len) {
+    sds mk = sdsnewlen(mvcc_key, len);
+    mvccMarkComposed(mk);
+    sdsfree(mk);
+    mvccStateRecord r = {0};
+    mvccStateRecordAddList(&r, mvcc_key, len);
+    alsoPropagate(-1, r.argv, r.argc, PROPAGATE_MM_LOCAL, -1);
+    mvccStateRecordReset(&r);
+    zfree(r.argv);
+}
+
+/* A list key got its base clock at the end of an execution unit (an expire, a write that is not a frame).
  * The replicas of this node get it as MVCCSTATE LISTBASE. The AOF and an exporting slot get it with the state of the
  * marked key. */
 void replicationMMListBaseResolved(const char *mvcc_key, size_t len, uint64_t ts, const char *origin) {
@@ -17681,7 +17696,7 @@ void mvccstateCommand(client *c) {
             sds mk = objectGetVal(c->argv[j + 1]), enc = objectGetVal(c->argv[j + 2]);
             if (sdslen(enc) == 0)
                 mmListDropState(mk, sdslen(mk));
-            else if (mmListLoadState(mk, sdslen(mk), enc, sdslen(enc), NULL) != C_OK)
+            else if (mmListLoadItem(mk, sdslen(mk), enc, sdslen(enc)) != C_OK)
                 break;
             if (c->id != CLIENT_ID_AOF) replicationMMAofListState(mk, sdslen(mk));
             j += 3;
@@ -20660,6 +20675,7 @@ static int mvccMergeTombstone(int dbid, robj *keyobj, const rdbSaveInfo *rsi, sd
     mvccMergeTakePeerValue(dbid, keyobj, pe, 0, &pv, &meta, final_expire, -1, 0, &ls, &ps);
     mvccTtlSideFree(&ls);
     zfree(mtb);
+    mmListResolveKey(mvcc_key, sdslen(mvcc_key));
     mvccMergeTakePeerList(dbid, keyobj, NULL, rsi);
     return local != NULL;
 }

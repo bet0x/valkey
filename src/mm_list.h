@@ -54,6 +54,7 @@ void mmListResolvePending(uint64_t ts, const char *tie_break);
 void *mmListPendingSave(void);
 void mmListPendingRestore(void *saved);
 void mmListUnitEnd(void);
+void mmListLocalDeletes(void);
 void mmListResolveKey(const char *mvcc_key, size_t len);
 void mmListLoadDone(void);
 void mmListFlushed(int dbid, const unsigned char *slots, uint64_t ts);
@@ -73,6 +74,8 @@ void mmListRestoreNewer(void *saved);
 int mmListHasState(const char *mvcc_key, size_t len);
 char *mmListEncodeState(const char *mvcc_key, size_t len);
 int mmListLoadState(const char *mvcc_key, size_t keylen, const char *buf, size_t len, struct serverObject *list);
+int mmListLoadItem(const char *mvcc_key, size_t keylen, const char *buf, size_t len);
+int mmListAofAnnounce(const char *mvcc_key, size_t len);
 int mmListApplyBase(const char *mvcc_key, size_t keylen, uint64_t ts, const char *origin);
 int mmListMerge(int dbid, struct serverObject *key, struct serverObject *peer_val, const char *peer_state, size_t peer_len, uint64_t peer_ts, const char *peer_tie_break);
 void mmListDropState(const char *mvcc_key, size_t len);
@@ -97,6 +100,7 @@ uint64_t replicationMMNextLocalClock(void);
 uint64_t replicationMMKeyResetClock(int dbid, struct serverObject *key, const char **tie_break, mvccTieBuf *buf);
 void replicationMMExecLocal(int dbid, struct serverObject **argv, int argc);
 void replicationMMAofListState(const char *mvcc_key, size_t len);
+void replicationMMListLocalRemoved(const char *mvcc_key, size_t len);
 void replicationMMListBaseResolved(const char *mvcc_key, size_t len, uint64_t ts, const char *origin);
 
 #endif

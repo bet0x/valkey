@@ -62,6 +62,13 @@ typedef struct mmlPendingSet {
     sds value;
 } mmlPendingSet;
 
+/* The state of a list key.
+ * evicted: this node removed the list without a delete (an eviction, a delete that does not go to the replicas), so it
+ * can lack elements that the other nodes have. The base clock stays the clock of the last write of the full key.
+ * removed: the list was removed and it is not known yet if the delete is a write with a clock (1, or 2 if the caller
+ * frees the old state without the lazy free thread): the state keeps the base clock, the tombstones and the bounds until
+ * mmlResolve() (a delete) or mmlLocalRemoved() (no delete).
+ * announce: the state goes to the AOF as a full state (mmListAofAnnounce()). */
 typedef struct mmListState {
     mmlChunk *chunks;
     size_t nchunks;
@@ -73,6 +80,9 @@ typedef struct mmListState {
     mmlClock base;
     int pending;
     int native;
+    int evicted;
+    int removed;
+    int announce;
     uint64_t floor;
     int has_bounds;
     mmlId lo;
@@ -1164,7 +1174,7 @@ static dictType mmlStateMemDictType = {
 /* Make the sequence of a list of len elements with base IDs. lazy: as mmlStateClear(). */
 static void mmlStateSetBase(mmListState *st, size_t len, int lazy) {
     mmlStateClear(st, lazy);
-    st->native = 0;
+    st->native = st->evicted = st->removed = 0;
     size_t first = 0;
     while (first < len) {
         size_t count = len - first > (1UL << 30) ? (1UL << 30) : len - first;
@@ -1177,6 +1187,28 @@ static void mmlStateSetBase(mmListState *st, size_t len, int lazy) {
     st->len = len;
     st->dbase = mmlBaseF(0) ^ mmlBaseF(len);
     mmlDigestSync(st);
+}
+
+/* The list of st is gone, and its state must not say more than that: no elements, set clocks and base values. The base
+ * clock, the tombstones and the pending sets stay. The bounds take the first and the last ID of the list, so a later
+ * push on this node gets IDs outside of the elements that the other nodes still have. lazy: as mmlStateClear(). */
+static void mmlStateRemoveElements(mmListState *st, int lazy) {
+    if (st->len) {
+        mmlId id;
+        mmlIdAt(st, 0, &id);
+        mmlBoundsAdd(st, &id);
+        mmlIdAt(st, st->len - 1, &id);
+        mmlBoundsAdd(st, &id);
+    }
+    int has_bounds = st->has_bounds;
+    dict *tombs = st->tombs, *psets = st->psets;
+    st->has_bounds = 0;
+    st->tombs = st->psets = NULL;
+    mmlStateClear(st, lazy);
+    st->has_bounds = has_bounds;
+    st->tombs = tombs;
+    st->psets = psets;
+    st->gc_low = 0;
 }
 
 /* The key name with its db, as the MVCC tables use it. keyobj can be an object on the stack (RDB load). */
@@ -1249,15 +1281,48 @@ static void mmlPendingAdd(sds mk) {
     server.mm_unit_work = 1;
 }
 
-static void mmlResolve(sds mk, mmListState *st, mmlClock base) {
+/* The write that st waits for has the clock base. A removed list was deleted: nothing older than the delete stays. */
+static void mmlStateBaseKnown(mmListState *st, mmlClock base) {
+    if (st->removed) mmlStateSetBase(st, 0, st->removed == 1);
     st->base = base;
     st->pending = 0;
     st->floor = 0;
+}
+
+static void mmlResolve(sds mk, mmListState *st, mmlClock base) {
+    mmlStateBaseKnown(st, base);
     if (mml.pending) dictDelete(mml.pending, mk);
 }
 
+/* This node removed the list of st, and that is no delete: the other nodes keep it. The base clock does not change, so
+ * a merge brings the elements back (mmListMerge()). The state goes to the AOF and to the replicas at the end of the
+ * execution unit (mmListUnitEnd()), after the DEL that they get for the key. */
+static void mmlLocalRemoved(sds mk, mmListState *st) {
+    st->evicted = 1;
+    st->pending = st->removed = 0;
+    st->floor = 0;
+    if (server.active_replica && server.multi_master)
+        mmlPendingAdd(mk);
+    else if (mml.pending)
+        dictDelete(mml.pending, mk);
+}
+
+/* The lists that this execution unit removed until now, without a clock: the removes do not go to the other nodes (a
+ * script after server.set_repl(), a module that deletes a key and does not replicate it). */
+void mmListLocalDeletes(void) {
+    if (mml.pending == NULL || dictSize(mml.pending) == 0) return;
+    dictIterator *di = dictGetSafeIterator(mml.pending);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        mmListState *st = mmlFindState(dictGetKey(de));
+        if (st && st->pending && st->removed) mmlLocalRemoved(dictGetKey(de), st);
+    }
+    dictReleaseIterator(di);
+}
+
 /* Set the base clock of each key whose list was written as a full key and has no base clock yet. A key that an expire
- * removed gets its expire time. announce: the base clock goes to the AOF and to the replicas (MVCCSTATE LISTBASE). */
+ * removed gets its expire time. announce: the base clock goes to the AOF and to the replicas (MVCCSTATE LISTBASE), and so
+ * does the state of each list that this node removed without a delete (MVCCSTATE LIST). */
 static void mmlResolveAll(mmlClock base, int announce) {
     if (mml.pending == NULL || dictSize(mml.pending) == 0) return;
     dictIterator *di = dictGetSafeIterator(mml.pending);
@@ -1269,11 +1334,16 @@ static void mmlResolveAll(mmlClock base, int announce) {
             dictDelete(mml.pending, mk);
             continue;
         }
+        if (!st->pending) {
+            if (!announce) continue;
+            st->announce = 1;
+            replicationMMListLocalRemoved(mk, sdslen(mk));
+            dictDelete(mml.pending, mk);
+            continue;
+        }
         mmlClock b = base;
         if (st->floor) b = (mmlClock){st->floor, mmlOrigin("", 0)};
-        st->base = b;
-        st->pending = 0;
-        st->floor = 0;
+        mmlStateBaseKnown(st, b);
         if (announce) replicationMMListBaseResolved(mk, sdslen(mk), b.ts, mml.origins[b.origin]);
         dictDelete(mml.pending, mk);
     }
@@ -1313,12 +1383,14 @@ void mmListPendingRestore(void *saved) {
 }
 
 /* End of an execution unit of an active multi-master node: a full write of a list key that did not go out as a frame
- * (an expire, an eviction, a write without a client) gets a new local clock as base clock, or its expire time if an
- * expire removed the key. A replica waits for the base clock from its primary. */
+ * (an expire, a write without a client) gets a new local clock as base clock, or its expire time if an expire removed
+ * the key. A list that is gone without a frame is no delete (mmListLocalDeletes()). A replica waits for the base clock
+ * from its primary. */
 void mmListUnitEnd(void) {
     if (server.loading || !server.multi_master || mml.pending == NULL || dictSize(mml.pending) == 0) return;
     client *cc = server.current_client;
     if (cc && cc->slot_migration_job && isImportSlotMigrationJob(cc->slot_migration_job)) return;
+    mmListLocalDeletes();
     mmlResolveAll((mmlClock){replicationMMNextLocalClock(), mmlOwnOrigin()}, 1);
 }
 
@@ -1348,7 +1420,9 @@ void mmListLoadDone(void) {
 /* A key changed outside of the list operations: a write of the full key, a delete, or a write of another type.
  * The list gets base IDs and waits for its base clock (the clock of the write). An empty list that a list write
  * makes or removes is not a change of the full key. A key that its TTL expired gets the clock of the expire as base
- * clock; a key that a TTL in the past removed (EXPIREAT, SET EXAT) is a delete with the clock of that write. */
+ * clock; a key that a TTL in the past removed (EXPIREAT, SET EXAT) is a delete with the clock of that write.
+ * An eviction is no write: the state keeps its base clock. For each other remove of a list it is not known yet if it is
+ * a delete, so the state keeps what an eviction keeps until the clock of the delete comes (mmlStateBaseKnown()). */
 void mmListKeyChanged(serverDb *db, robj *key, robj *old, robj *val, int flags, int lazy) {
     int was_list = old && old->type == OBJ_LIST;
     int is_list = val && val->type == OBJ_LIST;
@@ -1358,6 +1432,19 @@ void mmListKeyChanged(serverDb *db, robj *key, robj *old, robj *val, int flags, 
     sds mk = NULL;
     mmListState *st = mmlStateGet(db->id, key, was_list || is_list, &mk);
     if (st == NULL) {
+        sdsfree(mk);
+        return;
+    }
+    if (was_list && val == NULL && !st->pending && !(flags & DB_FLAG_KEY_EXPIRED)) {
+        if (st->len != listTypeLength(old)) mmlStateSetBase(st, listTypeLength(old), lazy);
+        mmlStateRemoveElements(st, lazy);
+        if (flags & DB_FLAG_KEY_EVICTED) {
+            mmlLocalRemoved(mk, st);
+        } else {
+            st->pending = 1;
+            st->removed = lazy ? 1 : 2;
+            mmlPendingAdd(mk);
+        }
         sdsfree(mk);
         return;
     }
@@ -2845,13 +2932,15 @@ static void mmlWKeyedClocks(mmlWriter *w, dict *d) {
 }
 
 /* Binary form of the state of a key: version, origin table, then the body (base clock, flags (bit 0 pending, bit 1
- * native), floor, bounds, IDs, tombstones, set clocks, pending sets, base values). Origins in the body are indexes into the table of the encoding.
+ * native, bit 2 evicted, bit 3 removed, bit 4 removed without the lazy free), floor, bounds, IDs, tombstones, set
+ * clocks, pending sets, base values). Origins in the body are indexes into the table of the encoding.
  * The hashes of the values of inserted IDs are not in it: the load computes them from the list. */
 static sds mmlEncode(const mmListState *st) {
     mmlWriter w = {sdsempty(), sdsempty(), 0, zmalloc(sizeof(int32_t) * mml.norigins)};
     for (uint32_t i = 0; i < mml.norigins; i++) w.map[i] = -1;
     mmlWClock(&w, st->base);
-    mmlPutU8(&w.body, (uint8_t)((st->pending ? 1 : 0) | (st->native ? 2 : 0)));
+    mmlPutU8(&w.body, (uint8_t)((st->pending ? 1 : 0) | (st->native ? 2 : 0) | (st->evicted ? 4 : 0) |
+                                (st->removed ? 8 : 0) | (st->removed == 2 ? 16 : 0)));
     mmlPutU64(&w.body, st->floor);
     mmlPutU8(&w.body, (uint8_t)st->has_bounds);
     if (st->has_bounds) {
@@ -3000,6 +3089,8 @@ static mmListState *mmlDecode(const char *buf, size_t len) {
     uint8_t flags = (uint8_t)mmlGetN(&r, 1);
     st->pending = flags & 1;
     st->native = (flags & 2) != 0;
+    st->evicted = (flags & 4) != 0;
+    st->removed = flags & 8 ? (flags & 16 ? 2 : 1) : 0;
     st->floor = mmlGetN(&r, 8);
     st->has_bounds = (int)mmlGetN(&r, 1);
     if (st->has_bounds && !r.err) {
@@ -3148,12 +3239,8 @@ static int mmlWalkValues(mmListState *st, robj *o, int check) {
     return ok;
 }
 
-/* Set the state of a key from its binary form (RDB AUX field, MVCCSTATE LIST, slot migration, merge). The list value
- * gives the value hashes of the inserted IDs: list, if not NULL (a merge takes the state before the load adds the value
- * to the database), else the list of the key in the database. */
-int mmListLoadState(const char *mvcc_key, size_t keylen, const char *buf, size_t len, robj *list) {
-    mmListState *st = mmlDecode(buf, len);
-    if (st == NULL) return C_ERR;
+/* Put the decoded state st in the table of the states, in place of the state of the key (mmListLoadState()). */
+static void mmlStateInstall(const char *mvcc_key, size_t keylen, mmListState *st, robj *list) {
     if (mml.states == NULL) mml.states = dictCreate(&mmlStateDictType);
     server.mm_list_tracking = 1;
     sds mk = sdsnewlen(mvcc_key, keylen);
@@ -3174,6 +3261,15 @@ int mmListLoadState(const char *mvcc_key, size_t keylen, const char *buf, size_t
     mmlDigestSync(st);
     if (st->pending) mmlPendingAdd(mk);
     sdsfree(mk);
+}
+
+/* Set the state of a key from its binary form (RDB AUX field, MVCCSTATE LIST, slot migration, merge). The list value
+ * gives the value hashes of the inserted IDs: list, if not NULL (a merge takes the state before the load adds the value
+ * to the database), else the list of the key in the database. */
+int mmListLoadState(const char *mvcc_key, size_t keylen, const char *buf, size_t len, robj *list) {
+    mmListState *st = mmlDecode(buf, len);
+    if (st == NULL) return C_ERR;
+    mmlStateInstall(mvcc_key, keylen, st, list);
     return C_OK;
 }
 
@@ -3269,6 +3365,37 @@ void mmListDropState(const char *mvcc_key, size_t len) {
     sds mk = sdsnewlen(mvcc_key, len);
     mmlDropState(mk);
     sdsfree(mk);
+}
+
+/* A LIST item of the AOF or of the primary (MVCCSTATE): load the state buf of a key. The state of a list that the node
+ * removed without a delete does not go in if the list is not the list of the state: the AOF or the replica did not get
+ * the remove (a script after server.set_repl(), a module) and keeps the list with its state. */
+int mmListLoadItem(const char *mvcc_key, size_t keylen, const char *buf, size_t len) {
+    mmListState *st = mmlDecode(buf, len);
+    if (st == NULL) return C_ERR;
+    if (st->evicted) {
+        st->mk = sdsnewlen(mvcc_key, keylen);
+        robj *o = mmlStateList(st);
+        sdsfree(st->mk);
+        st->mk = NULL;
+        if (o && (o->type != OBJ_LIST || listTypeLength(o) != st->len)) {
+            mmlStateFree(st);
+            return C_OK;
+        }
+    }
+    mmlStateInstall(mvcc_key, keylen, st, NULL);
+    return C_OK;
+}
+
+/* Return 1 one time after this node removed the list of the key without a delete: the AOF then gets the full state. */
+int mmListAofAnnounce(const char *mvcc_key, size_t len) {
+    if (mml.states == NULL) return 0;
+    sds mk = sdsnewlen(mvcc_key, len);
+    mmListState *st = mmlFindState(mk);
+    sdsfree(mk);
+    if (st == NULL || !st->announce) return 0;
+    st->announce = 0;
+    return 1;
 }
 
 /* The base clock of a key that waits for it (MVCCSTATE LISTBASE of the AOF or of the primary). */
@@ -3746,6 +3873,12 @@ static long mmlMergeBaseDeletes(int dbid, robj *key, mmListState *ls, mmListStat
     return removed;
 }
 
+static int mmlHasBaseIds(const mmListState *st) {
+    for (size_t k = 0; k < st->nchunks; k++)
+        if (st->chunks[k].base) return 1;
+    return 0;
+}
+
 static uint64_t mmlEntryHash(listTypeEntry *e) {
     size_t vlen;
     long long lval;
@@ -3870,9 +4003,22 @@ static long mmlMergeValues(int dbid, robj *key, mmListState *ls, robj *local, mm
     return (long)n;
 }
 
+/* Return 1 if a merge takes the list of the peer as the start value: its base clock is newer, or it is the same and only
+ * the local list can lack elements of the write of the full key. That is a list that this node removed without a delete
+ * (evicted), or, with base clock 0 (data from before multi-master, the GC removed the evicted state), a list with no
+ * base ID when the peer has base IDs. */
+static int mmlMergeTakesPeer(const mmListState *ls, const mmListState *ps) {
+    int c = mmlClockCmp(ps->base, ls->base);
+    if (c) return c > 0;
+    if (ls->evicted) return !ps->evicted;
+    return ls->base.ts == 0 && !mmlHasBaseIds(ls) && mmlHasBaseIds(ps);
+}
+
 /* Full sync with merge: merge the peer list of a key (peer_val, NULL if the peer has no key, and its state) into the
  * local list. The side with the newer base clock gives the start value; the newer list writes of the other side
- * are applied as LISTOP. With the same base clock, the base IDs that only this side has go (mmlMergeBaseDeletes()). A peer without a state has base IDs, and its key clock (peer_ts, peer_tie_break) as base clock.
+ * are applied as LISTOP. With the same base clock, the base IDs that only this side has go (mmlMergeBaseDeletes()), but
+ * not if a side removed its list without a delete (evicted): the other side then gives the start value. A peer without
+ * a state has base IDs, and its key clock (peer_ts, peer_tie_break) as base clock.
  * Return 1 if the local key changed. */
 int mmListMerge(int dbid, robj *key, robj *peer_val, const char *peer_state, size_t peer_len, uint64_t peer_ts, const char *peer_tie_break) {
     serverDb *db = createDatabaseIfNeeded(dbid);
@@ -3898,7 +4044,7 @@ int mmListMerge(int dbid, robj *key, robj *peer_val, const char *peer_state, siz
     if (ls->pending) mmlResolve(mk, ls, ls->floor ? (mmlClock){ls->floor, mmlOrigin("", 0)} : (mmlClock){replicationMMNextLocalClock(), mmlOwnOrigin()});
     unsigned long long changes = mml.changes;
     int changed = 0;
-    if (mmlClockCmp(ps->base, ls->base) > 0) {
+    if (mmlMergeTakesPeer(ls, ps)) {
         mmlOpBuilder keep = {0};
         keep.op = ps->base;
         mmlNewerOps(ls, local, ps->base, &keep, ps);
@@ -3941,7 +4087,7 @@ int mmListMerge(int dbid, robj *key, robj *peer_val, const char *peer_state, siz
         mmlOpInit(&b, key, ls->base, ls->base);
         mmlNewerOps(ps, peer_val, ls->base, &b, ls);
         mmlExecOpsBatched(dbid, &b);
-        long removed = local ? mmlMergeBaseDeletes(dbid, key, ls, ps) : 0;
+        long removed = local && !ls->evicted && !ps->evicted ? mmlMergeBaseDeletes(dbid, key, ls, ps) : 0;
         if (removed)
             serverLog(LL_NOTICE, "MM merge: removed %ld list elements with base IDs that the peer does not have (deletes that this node did not get).", removed);
         robj *merged = dbFind(db, objectGetVal(key));
@@ -4002,8 +4148,20 @@ static void mmlGcStateWalk(mmListState *st, uint64_t cutoff) {
     st->gc_low = st->gc_seen;
 }
 
+/* Return 1 if a new state of the key mk would have a base clock that is not older than the base clock of the evicted
+ * state st: the key clock of the evicted list is still there. The new state would then say that the write of the full
+ * key is the last list write, and a merge would delete the elements of the other nodes. */
+static int mmlEvictedStateNeeded(sds mk, const mmListState *st, int d) {
+    robj *keyobj = createStringObject(mk + sizeof(uint64_t), sdslen(mk) - sizeof(uint64_t));
+    const char *tie_break = NULL;
+    mvccTieBuf tie_buf;
+    uint64_t ts = replicationMMKeyResetClock(d, keyobj, &tie_break, &tie_buf);
+    decrRefCount(keyobj);
+    return ts != 0 && ts >= st->base.ts;
+}
+
 /* Add the state st of mk to the victims if it holds nothing that a frame can use: no element, no tombstone and no
- * pending set, an older base clock, and no list key. */
+ * pending set, an older base clock, and no list key. An evicted state stays while the key has its key clock. */
 static void mmlGcVictimCheck(mmlGcCtx *gc, sds mk, mmListState *st) {
     if (st->pending || st->len || st->base.ts >= gc->cutoff) return;
     if ((st->tombs && dictSize(st->tombs)) || (st->psets && dictSize(st->psets))) return;
@@ -4013,6 +4171,7 @@ static void mmlGcVictimCheck(mmlGcCtx *gc, sds mk, mmListState *st) {
     robj *o = server.db[d] ? dbFind(server.db[d], name) : NULL;
     sdsfree(name);
     if (o && o->type == OBJ_LIST) return;
+    if (st->evicted && mmlEvictedStateNeeded(mk, st, d)) return;
     listAddNodeTail(gc->victims, sdsdup(mk));
 }
 

@@ -440,7 +440,7 @@ start_server {overrides {save {}}} {
         assert_equal 0 [status $C mm_list_resyncs]
     }
 
-    test {MM lists: the base clock of an evicted list stays after an AOF load} {
+    test {MM lists: an eviction of a list is no delete, also after an AOF load: an older push of another node comes in} {
         $A config set aof-use-rdb-preamble no
         $A config set appendonly yes
         waitForBgrewriteaof $A
@@ -456,7 +456,7 @@ start_server {overrides {save {}}} {
         $A debug loadaof
         mml_feed $addrA $fb {}
         $A config set appendonly no
-        assert_equal 0 [$A exists mml:evict]
+        assert_equal {x} [$A lrange mml:evict 0 -1]
     }
 
     test {MM lists: the list IDs and the state of a list changed by a node without list IDs stay after a restart from RDB} {

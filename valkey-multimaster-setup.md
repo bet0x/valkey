@@ -1357,6 +1357,8 @@ In doubt, the key stays on all nodes:
   come back on all nodes. With `mm-divergence-repair yes`, the nodes end with the same data in each case.
 - A node that evicted keys, that ran a script with `server.set_repl(server.REPL_NONE)` that wrote, that lost data in a crash, that started from an AOF without a clean shutdown, or that had
   multi-master off: its missing keys up to that time are not deletes.
+  A merge brings the evicted keys back, also lists, with the elements that the node pushed after the eviction. A `DEL` on
+  a node that evicted the key finds no key: it replies 0 and deletes nothing on the other nodes.
 - A key that a peer deleted completely and that got a new element during the outage comes back with its old elements.
 - A key with an expire, or with a log of partial writes, whose last clock does not name a write of an origin.
 - A peer with an older version: no key is a delete without its tombstone. There a deleted key can come back on all nodes

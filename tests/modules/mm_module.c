@@ -286,6 +286,15 @@ static int MMKeyOpenW_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, i
     return MMKeyGet_Command(ctx, argv, 2);
 }
 
+/* mmmod.keydel <key>: delete <key> with the key API and do not replicate the command: only this node removes the key. */
+static int MMKeyDel_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    if (argc != 2) return ValkeyModule_WrongArity(ctx);
+    ValkeyModuleKey *key = ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_WRITE);
+    ValkeyModule_DeleteKey(key);
+    ValkeyModule_CloseKey(key);
+    return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
+}
+
 /* Set complete key specs of the command name: one key at index 1 with the flags, and the arity. */
 static int MMKeySpecsInfo(ValkeyModuleCtx *ctx, const char *name, uint64_t flags, int arity) {
     ValkeyModuleCommand *cmd = ValkeyModule_GetCommand(ctx, name);
@@ -516,6 +525,7 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
         ValkeyModule_CreateCommand(ctx, "mmmod.getkeysget", MMGetKeysGet_Command, "readonly getkeys-api", 0, 0, 0) == VALKEYMODULE_ERR ||
         ValkeyModule_CreateCommand(ctx, "mmmod.keyset", MMKeySet_Command, "write deny-oom", 0, 0, 0) == VALKEYMODULE_ERR ||
         ValkeyModule_CreateCommand(ctx, "mmmod.keyopenw", MMKeyOpenW_Command, "readonly", 0, 0, 0) == VALKEYMODULE_ERR ||
+        ValkeyModule_CreateCommand(ctx, "mmmod.keydel", MMKeyDel_Command, "write", 1, 1, 1) == VALKEYMODULE_ERR ||
         ValkeyModule_CreateCommand(ctx, "mmmod.callloading", MMCallLoading_Command, "allow-loading allow-stale", 0, 0, 0) == VALKEYMODULE_ERR ||
         MMKeyGetInfo(ctx) == VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;

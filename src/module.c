@@ -7318,7 +7318,10 @@ static void moduleCallCommandHelper(ValkeyModuleCtx *ctx, client *c, robj **argv
     moduleMMBeforeCall(ctx, c);
     long long dirty = server.dirty;
     call(c, call_flags);
-    if (replicate && (flags & VALKEYMODULE_CALL_ARGV_NO_REPLICAS) && server.dirty != dirty) replicationMMKeyMissingNote();
+    if (replicate && (flags & VALKEYMODULE_CALL_ARGV_NO_REPLICAS) && server.dirty != dirty) {
+        replicationMMKeyMissingNote();
+        mmListLocalDeletes();
+    }
     replyBlockingAfterModuleCall(c);
 
     /* Propagate database changes from the temporary client back to the context client

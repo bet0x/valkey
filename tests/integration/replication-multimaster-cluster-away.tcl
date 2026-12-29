@@ -308,3 +308,37 @@ mm_start_two_clusters 2 1 2 1 {tags {"repl external:skip cluster"}} {
         assert_equal $before [mmca_sum {4 5} mm_away_keys_removed]
     }
 }
+
+# Cluster A: R0, R1 replicates R0. Cluster B: R2. The merge comes before the GC, so the nodes have the list states.
+mm_start_two_clusters 1 1 1 0 {tags {"repl external:skip cluster"}} {
+    test "MM cluster away: the lists that a node evicted come back with the writes after the eviction, also after a failover of the node" {
+        foreach failover {0 1} node {0 1} {
+            for {set i 0} {$i < 10} {incr i} {R 2 RPUSH l$failover:$i a b c}
+            wait_for_condition 100 100 {[mmca_count 0 l$failover:*] == [mmca_count 2 l$failover:*]} else {fail "the lists did not reach cluster A"}
+            mmca_cut {0 1} 2
+            R 0 CONFIG SET maxmemory-policy allkeys-random
+            R 0 CONFIG SET maxmemory 1
+            wait_for_condition 100 100 {[R 0 DBSIZE] == 0} else {fail "[R 0 DBSIZE] keys"}
+            R 0 CONFIG SET maxmemory 0
+            R 0 RPUSH l$failover:0 d
+            R 0 LPUSH l$failover:0 z
+            R 0 RPUSH l$failover:1 d
+            R 0 DEL l$failover:1
+            assert_equal {z d} [R 0 LRANGE l$failover:0 0 -1]
+            mmca_pad {0 2}
+            wait_for_ofs_sync [srv 0 client] [srv -1 client]
+            if {$failover} {
+                R 1 CLUSTER FAILOVER
+                wait_for_condition 200 100 {[s -1 multi_master] == 1 && [s 0 multi_master] == 0} else {fail "no failover"}
+            }
+            mmca_heal {0 1} 2
+            mmca_converged $node 2
+            foreach n [list $node 2] {
+                assert_equal {z a b c d} [R $n LRANGE l$failover:0 0 -1]
+                assert_equal 0 [R $n EXISTS l$failover:1]
+                for {set i 2} {$i < 10} {incr i} {assert_equal {a b c} [R $n LRANGE l$failover:$i 0 -1]}
+                assert_equal OK [R $n DEBUG MM-DIGEST-CHECK]
+            }
+        }
+    }
+}
