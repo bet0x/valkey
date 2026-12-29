@@ -2810,11 +2810,13 @@ void sendSyncSlotsCapa(slotMigrationJob *job) {
     if (!field || !job->client) return;
     ClientFlags old_flags = job->client->flag;
     job->client->flag.pushing = 1;
-    addReplyArrayLen(job->client, 4);
+    int add_wins = replicationMMAddWins();
+    addReplyArrayLen(job->client, 4 + add_wins);
     addReplyBulkCString(job->client, "CLUSTER");
     addReplyBulkCString(job->client, "SYNCSLOTS");
     addReplyBulkCString(job->client, "CAPA");
     addReplyBulkCString(job->client, field);
+    if (add_wins) addReplyBulkCString(job->client, "mm-add-wins");
     if (!old_flags.pushing) job->client->flag.pushing = 0;
 }
 
@@ -2952,17 +2954,23 @@ void clusterCommandSyncSlotsAck(client *c) {
 }
 
 /* CLUSTER SYNCSLOTS CAPA <field> [<field>...]. The target sends it to the
- * source after the first ACK (sendSyncSlotsCapa()). The only field is
- * mm-applied (multi-master): the source sends the progress values of the
- * convergence check of the slots (slotExportSendMMApplied()). Unknown fields
- * are ignored. */
+ * source after the first ACK (sendSyncSlotsCapa()). The fields:
+ * - mm-applied (multi-master): the source sends the progress values of the
+ *   convergence check of the slots (slotExportSendMMApplied()).
+ * - mm-add-wins: the target has mm-set-conflict add-wins. The migration fails
+ *   if the source has another value.
+ * Unknown fields are ignored. */
 void clusterCommandSyncSlotsCapa(client *c) {
     slotMigrationJob *job = c->slot_migration_job;
     if (!job || job->type != SLOT_MIGRATION_EXPORT) return;
     if (!server.active_replica || !server.multi_master) return;
+    int add_wins = 0;
     for (int i = 3; i < c->argc; i++) {
         if (!strcasecmp(objectGetVal(c->argv[i]), "mm-applied")) job->mm_applied = true;
+        if (!strcasecmp(objectGetVal(c->argv[i]), "mm-add-wins")) add_wins = 1;
     }
+    if (add_wins != replicationMMAddWins())
+        finishSlotMigrationJob(job, SLOT_MIGRATION_JOB_FAILED, "The target has another mm-set-conflict value");
 }
 
 /* Sent by either the target or the source as a control message for progressing

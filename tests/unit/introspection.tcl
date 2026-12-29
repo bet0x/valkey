@@ -1340,6 +1340,7 @@ start_server {tags {"introspection"}} {
             aclfile
             unixsocket
             multi-master-origin-id
+            mm-set-conflict
             hash-seed
             pidfile
             syslog-ident

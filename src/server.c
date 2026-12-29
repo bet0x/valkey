@@ -3785,7 +3785,7 @@ extern struct serverCommand serverCommandTable[];
  * subcommand) for clients, and the commands of the multi-master streams. */
 static void markMultiMasterCommand(struct serverCommand *c) {
     serverCommandProc *internal[] = {rreplayCommand, mvccstateCommand, mvccrestoreCommand, mvccxaddCommand, mmopCommand,
-                                     mmfoldCommand, listopCommand, mmexpiredCommand, mmpublishCommand};
+                                     mmfoldCommand, listopCommand, mmexpiredCommand, mmpublishCommand, mvccsremCommand};
     if (c->proc == mmnextidCommand) c->mm_only = MM_CMD_USER;
     for (size_t i = 0; i < sizeof(internal) / sizeof(internal[0]); i++)
         if (c->proc == internal[i]) c->mm_only = MM_CMD_INTERNAL;

@@ -592,6 +592,36 @@ robj *setTypeDup(robj *o) {
     return set;
 }
 
+/* Return 1 if the peers get the removes of set members with the adds that they saw (mm-set-conflict add-wins), and c runs
+ * a write of this node. Then:
+ * - SADD goes to the peers also if the set has all its members: a remove that did not see it must not remove them.
+ * - SREM names only the members that it removed.
+ * - SPOP of all members goes as SREM: a DEL would also remove the adds that it did not see. */
+static int setSeenRemovesOnPeers(client *c) {
+    return replicationMMAddWins() && !server.loading && server.rreplay_exec_depth == 0 && !c->flag.primary && !c->slot_migration_job;
+}
+
+/* Propagate the members of a set as SREM commands of at most 1024 members. */
+static void setPropagateRemoveAll(client *c, robj *set) {
+    robj **argv = zmalloc(sizeof(robj *) * (2 + 1024));
+    argv[0] = shared.srem;
+    argv[1] = c->argv[1];
+    int argc = 2;
+    char *str;
+    size_t len;
+    int64_t llele;
+    unsigned long left = setTypeSize(set);
+    setTypeIterator *si = setTypeInitIterator(set);
+    while (setTypeNext(si, &str, &len, &llele) != -1) {
+        argv[argc++] = str ? createStringObject(str, len) : createStringObjectFromLongLong(llele);
+        if (--left && argc < 2 + 1024) continue;
+        alsoPropagate(c->db->id, argv, argc, PROPAGATE_AOF | PROPAGATE_REPL, c->slot);
+        while (argc > 2) decrRefCount(argv[--argc]);
+    }
+    setTypeReleaseIterator(si);
+    zfree(argv);
+}
+
 void saddCommand(client *c) {
     robj *set;
     int j, added = 0;
@@ -613,6 +643,8 @@ void saddCommand(client *c) {
         signalModifiedKey(c, c->db, c->argv[1]);
         notifyKeyspaceEvent(NOTIFY_SET, "sadd", c->argv[1], c->db->id);
         server.dirty += added;
+    } else if (setSeenRemovesOnPeers(c)) {
+        forceCommandPropagation(c, PROPAGATE_AOF | PROPAGATE_REPL);
     }
     addReplyLongLong(c, added);
 }
@@ -622,10 +654,12 @@ void sremCommand(client *c) {
     int j, deleted = 0, keyremoved = 0;
 
     if ((set = lookupKeyWriteOrReply(c, c->argv[1], shared.czero)) == NULL || checkType(c, set, OBJ_SET)) return;
+    robj **removed = setSeenRemovesOnPeers(c) && c->argc > 3 ? zmalloc(sizeof(robj *) * c->argc) : NULL;
 
     if (set->encoding == OBJ_ENCODING_HASHTABLE) hashtablePauseAutoShrink(objectGetVal(set));
     for (j = 2; j < c->argc; j++) {
         if (setTypeRemove(set, objectGetVal(c->argv[j]))) {
+            if (removed) removed[2 + deleted] = c->argv[j];
             deleted++;
             if (setTypeSize(set) == 0) {
                 dbDelete(c->db, c->argv[1]);
@@ -641,6 +675,14 @@ void sremCommand(client *c) {
         notifyKeyspaceEvent(NOTIFY_SET, "srem", c->argv[1], c->db->id);
         if (keyremoved) notifyKeyspaceEvent(NOTIFY_GENERIC, "del", c->argv[1], c->db->id);
         server.dirty += deleted;
+    }
+    if (removed && deleted && deleted < c->argc - 2) {
+        removed[0] = c->argv[0];
+        removed[1] = c->argv[1];
+        for (j = 0; j < deleted + 2; j++) incrRefCount(removed[j]);
+        replaceClientCommandVector(c, deleted + 2, removed);
+    } else {
+        zfree(removed);
     }
     addReplyLongLong(c, deleted);
 }
@@ -857,6 +899,9 @@ void spopWithCountCommand(client *c) {
         else if (!checkType(c, set, OBJ_SET))
             addReplySetMembers(c, set);
 
+        int seen = set && set->type == OBJ_SET && setSeenRemovesOnPeers(c);
+        if (seen) setPropagateRemoveAll(c, set);
+
         /* Delete the set as it is now empty */
         dbDelete(c->db, c->argv[1]);
         notifyKeyspaceEvent(NOTIFY_GENERIC, "del", c->argv[1], c->db->id);
@@ -865,7 +910,10 @@ void spopWithCountCommand(client *c) {
 
         /* Propagate this command as a DEL or UNLINK operation */
         robj *aux = server.lazyfree_lazy_server_del ? shared.unlink : shared.del;
-        rewriteClientCommandVector(c, 2, aux, c->argv[1]);
+        if (seen)
+            preventCommandPropagation(c);
+        else
+            rewriteClientCommandVector(c, 2, aux, c->argv[1]);
         signalModifiedKey(c, c->db, c->argv[1]);
         return;
     }

@@ -492,6 +492,7 @@ typedef enum {
 #define REPLICA_CAPA_MM_GETACK (1 << 13)     /* A multi-master peer link: it reads +MMGETACK and sends REPLCONF ACK to its primary. */
 #define REPLICA_CAPA_MM_RESTART (1 << 14)    /* A multi-master peer link: it reads +MMRESTART, the restart notice of a clean shutdown. */
 #define REPLICA_CAPA_MM_KC (1 << 15)         /* A multi-master replica: it loads the key clocks of an RDB in batches (mvcc-kc-<n>). */
+#define REPLICA_CAPA_MM_ADD_WINS (1 << 16)   /* A multi-master node with mm-set-conflict add-wins (REPLCONF mm-set-conflict). */
 
 /* Replica capability strings */
 #define REPLICA_CAPA_SKIP_RDB_CHECKSUM_STR "skip-rdb-checksum" /* Supports skipping RDB checksum for sync requests. */
@@ -544,6 +545,10 @@ typedef enum {
 #define LL_WARNING 3
 #define LL_NOTHING 4
 #define LL_RAW (1 << 10) /* Modifier to log without timestamp */
+
+/* mm-set-conflict: the winner of an add and a remove of a set member that did not see each other */
+#define MM_SET_CONFLICT_LWW 0      /* The newer clock wins. */
+#define MM_SET_CONFLICT_ADD_WINS 1 /* An add that is newer than the newest add that the remove saw wins. */
 
 /* Supervision options */
 #define SUPERVISED_NONE 0
@@ -2030,6 +2035,7 @@ typedef struct valkeyUpstreamRuntime {
     int repair_session;                          /* 1 while the repair request asks for a merge session (REPLCONF mm-first-contact): the upstream does not have this node as upstream. */
     int repair_unsent;                           /* 1 while a repair request waits until the link type is known (one-way or two-way). */
     int merge_push;                              /* 1 while the repair request is a merge push: a merge of this node brought writes that this upstream can lack. */
+    int mm_set_conflict_refused;                 /* 1 if this upstream refused the mm-set-conflict value of this node (one log line). Reset when it accepts it. */
     int mm_session_unsupported;                  /* 1 if this upstream replied with an error to REPLCONF mm-first-contact. Reset on each new link. */
     int mm_inactive_refused;                     /* 1 if this upstream refused a multi-master REPLCONF option because multi-master is not active on it. Reset on each new link. */
     int mm_repair_request_unsupported;           /* 1 if this upstream does not know REPLCONF mm-repair-request (an older version): the repair request uses REPLICAOF. Reset on each new link. */
@@ -2869,6 +2875,7 @@ struct valkeyServer {
     int mm_divergence_repair;                                    /* If enabled, a confirmed divergence starts a full sync with merge. */
     int mm_divergence_confirm_time;                              /* Seconds that a digest difference at the same progress must stay before it is a divergence. */
     int mm_max_clock_skew;                                       /* Milliseconds. A node whose clock is farther from the median clock of its peers refuses local writes. 0: off. */
+    int mm_set_conflict;                                         /* MM_SET_CONFLICT_*: the winner of a concurrent add and remove of a set member. */
     int mm_max_clock_ahead;                                      /* Milliseconds. A peer clock that is more than this ahead of the local time is not applied (replicationMMClockAheadHolds()). 0: off. */
     unsigned long long mm_clock_ahead_refused;                   /* Frames and clock heartbeats on hold and merges refused because of mm-max-clock-ahead. */
     long long mm_clock_skew_us;                                  /* Wall clock of this node minus the median wall clock of this node and its peers, the part that the samples prove (each sample less half of its round trip time). */
@@ -4271,6 +4278,7 @@ void replicationMMStartupRepair(void);
 void replicationMMOwnReplidConfigChanged(void);
 void replicationMMUpdateActive(void);
 int replicationMMRules(void);
+int replicationMMAddWins(void);
 void replicationMVCCKeyGoesWithTtl(int dbid, robj *keyobj);
 void replicationMMUnblockClosingPrimary(client *c);
 int replicationFollowsPrimaryFrames(void);
@@ -5530,6 +5538,7 @@ void mmopCommand(client *c);
 void mmfoldCommand(client *c);
 void mmexpiredCommand(client *c);
 void mvccxaddCommand(client *c);
+void mvccsremCommand(client *c);
 void replicationMMSlotExportFeed(void);
 int replicationMMSlotSnapshot(rio *aof, list *slot_ranges);
 sds replicationMMSlotAppliedExport(list *slot_ranges);

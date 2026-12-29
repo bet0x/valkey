@@ -1,0 +1,69 @@
+{
+    "MVCCSREM": {
+        "summary": "Removes members of a set as SREM, with the clock of the newest add of each member that the origin saw (mm-set-conflict add-wins). Only an RREPLAY frame carries it.",
+        "complexity": "O(N) where N is the number of members to be removed.",
+        "group": "set",
+        "since": "255.255.255",
+        "arity": -4,
+        "function": "mvccsremCommand",
+        "doc_flags": [
+            "SYSCMD"
+        ],
+        "command_flags": [
+            "WRITE",
+            "NOSCRIPT",
+            "STALE"
+        ],
+        "acl_categories": [
+            "DANGEROUS",
+            "SET",
+            "SLOW",
+            "WRITE"
+        ],
+        "key_specs": [
+            {
+                "flags": [
+                    "RW",
+                    "DELETE"
+                ],
+                "begin_search": {
+                    "index": {
+                        "pos": 1
+                    }
+                },
+                "find_keys": {
+                    "range": {
+                        "lastkey": 0,
+                        "step": 1,
+                        "limit": 0
+                    }
+                }
+            }
+        ],
+        "reply_schema": {
+            "const": "OK"
+        },
+        "arguments": [
+            {
+                "name": "key",
+                "type": "key",
+                "key_spec_index": 0
+            },
+            {
+                "name": "data",
+                "type": "block",
+                "multiple": true,
+                "arguments": [
+                    {
+                        "name": "member",
+                        "type": "string"
+                    },
+                    {
+                        "name": "observed-clock",
+                        "type": "string"
+                    }
+                ]
+            }
+        ]
+    }
+}

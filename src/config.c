@@ -91,6 +91,8 @@ configEnum loglevel_enum[] = {
     {"nothing", LL_NOTHING},
     {NULL, 0}};
 
+configEnum mm_set_conflict_enum[] = {{"lww", MM_SET_CONFLICT_LWW}, {"add-wins", MM_SET_CONFLICT_ADD_WINS}, {NULL, 0}};
+
 configEnum supervised_mode_enum[] = {
     {"upstart", SUPERVISED_UPSTART},
     {"systemd", SUPERVISED_SYSTEMD},
@@ -3831,6 +3833,7 @@ standardConfig static_configs[] = {
     createIntConfig("lfu-decay-time", NULL, MODIFIABLE_CONFIG, 0, INT_MAX, lfu_config_decay_time, 1, INTEGER_CONFIG, NULL, NULL),
     createIntConfig("replica-priority", "slave-priority", MODIFIABLE_CONFIG, 0, INT_MAX, server.replica_priority, 100, INTEGER_CONFIG, NULL, NULL),
     createIntConfig("mm-divergence-confirm-time", NULL, MODIFIABLE_CONFIG, 1, 3600, server.mm_divergence_confirm_time, 10, INTEGER_CONFIG, NULL, NULL),
+    createEnumConfig("mm-set-conflict", NULL, IMMUTABLE_CONFIG, mm_set_conflict_enum, server.mm_set_conflict, MM_SET_CONFLICT_LWW, NULL, NULL),
     createIntConfig("mm-max-clock-ahead", NULL, MODIFIABLE_CONFIG, 0, 86400000, server.mm_max_clock_ahead, 60000, INTEGER_CONFIG, NULL, NULL),
     createIntConfig("mm-max-clock-skew", NULL, MODIFIABLE_CONFIG, 0, 3600000, server.mm_max_clock_skew, 0, INTEGER_CONFIG, NULL, NULL),
     createIntConfig("repl-diskless-sync-delay", NULL, MODIFIABLE_CONFIG, 0, INT_MAX, server.repl_diskless_sync_delay, 5, INTEGER_CONFIG, NULL, NULL),

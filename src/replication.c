@@ -2942,6 +2942,75 @@ static void discardUpstreamForwardReplies(connection *conn) {
     }
 }
 
+static void upstreamForwardLinkConnected(valkeyUpstreamRuntime *runtime, connection *conn);
+static sds mmRespAppendCommand(sds req, int argc, const char **argv);
+
+/* Close the connection of a forward link that is not a link yet (upstreamForwardAskAddWins()). */
+static void upstreamForwardAskFailed(valkeyUpstreamRuntime *runtime, connection *conn, const char *reason) {
+    if (!runtime->mm_set_conflict_refused)
+        serverLog(LL_WARNING, "No multi-master peer link to %s:%d with mm-set-conflict add-wins: %s", runtime->host ? runtime->host : "?",
+                  runtime->port, reason);
+    runtime->mm_set_conflict_refused = 1;
+    runtime->forward_conn = NULL;
+    runtime->repl_state = REPL_STATE_NONE;
+    connClose(conn);
+}
+
+/* The replies of the upstream to upstreamForwardAskAddWins(): one line for each command. The last reply is not an error
+ * only if the upstream also has mm-set-conflict add-wins: the forward link starts on this connection. Else it closes. */
+static void upstreamForwardAddWinsReply(connection *conn) {
+    valkeyUpstreamRuntime *runtime = connGetPrivateData(conn);
+    if (runtime == NULL || runtime->forward_conn != conn) {
+        connClose(conn);
+        return;
+    }
+    char buf[512];
+    int nread = connRead(conn, buf, sizeof(buf));
+    if (nread <= 0) {
+        if (nread == 0 || connGetState(conn) != CONN_STATE_CONNECTED) upstreamForwardAskFailed(runtime, conn, "the connection closed");
+        return;
+    }
+    if (runtime->replybuf == NULL) runtime->replybuf = sdsempty();
+    runtime->replybuf = sdscatlen(runtime->replybuf, buf, nread);
+    int lines = server.primary_auth ? 2 : 1;
+    char *line = runtime->replybuf, *eol;
+    while ((eol = strstr(line, "\r\n")) != NULL) {
+        if (*line == '-') {
+            sds err = sdsnewlen(line + 1, eol - line - 1);
+            upstreamForwardAskFailed(runtime, conn, err);
+            sdsfree(err);
+            return;
+        }
+        line = eol + 2;
+        if (--lines > 0) continue;
+        sdsclear(runtime->replybuf);
+        runtime->mm_set_conflict_refused = 0;
+        connSetReadHandler(conn, NULL);
+        upstreamForwardLinkConnected(runtime, conn);
+        return;
+    }
+}
+
+/* With mm-set-conflict add-wins, ask the upstream on the new connection for the same value, before the connection is a
+ * link: no frame goes to a node that has another value or an older version. The connect timeout also counts for the reply
+ * (upstreamRuntimeConnectTimedOut()). */
+static void upstreamForwardAskAddWins(valkeyUpstreamRuntime *runtime, connection *conn) {
+    sds req = sdsempty();
+    if (server.primary_auth) {
+        const char *argv[] = {"AUTH", server.primary_user ? server.primary_user : server.primary_auth, server.primary_auth};
+        req = mmRespAppendCommand(req, server.primary_user ? 3 : 2, argv);
+    }
+    const char *argv[] = {"REPLCONF", "mm-set-conflict", "add-wins"};
+    req = mmRespAppendCommand(req, 3, argv);
+    int ok = connWrite(conn, req, sdslen(req)) == (ssize_t)sdslen(req);
+    sdsfree(req);
+    if (runtime->replybuf) sdsclear(runtime->replybuf);
+    if (ok)
+        connSetReadHandler(conn, upstreamForwardAddWinsReply);
+    else
+        upstreamForwardAskFailed(runtime, conn, "cannot send the request");
+}
+
 /* Connect handler of the outgoing link to an upstream (peer forward link, writer link, link to a node of a peer
  * cluster). The local client of the link sends frames to the upstream and is internal: as server.primary, it has no
  * user (no ACL restriction) and it is authenticated, so the output buffer limit of a client that never authenticated
@@ -2953,16 +3022,25 @@ static void connectConfiguredUpstreamForwardLink(connection *conn) {
         return;
     }
 
-    runtime->forward_conn = NULL;
-    if (connGetState(conn) != CONN_STATE_CONNECTED) {
-        runtime->repl_state = REPL_STATE_NONE;
-        runtime->active_link = 0;
-        serverLog(LL_WARNING, "Error condition on multi-master peer link %s:%d: %s",
-                  runtime->host ? runtime->host : "?", runtime->port, connGetLastError(conn));
-        connClose(conn);
+    if (connGetState(conn) == CONN_STATE_CONNECTED) {
+        if (replicationMMAddWins())
+            upstreamForwardAskAddWins(runtime, conn);
+        else
+            upstreamForwardLinkConnected(runtime, conn);
         return;
     }
 
+    runtime->forward_conn = NULL;
+    runtime->repl_state = REPL_STATE_NONE;
+    runtime->active_link = 0;
+    serverLog(LL_WARNING, "Error condition on multi-master peer link %s:%d: %s",
+              runtime->host ? runtime->host : "?", runtime->port, connGetLastError(conn));
+    connClose(conn);
+}
+
+/* The connection conn to the upstream is up: make it the forward link of runtime. */
+static void upstreamForwardLinkConnected(valkeyUpstreamRuntime *runtime, connection *conn) {
+    runtime->forward_conn = NULL;
     if (runtime->link_client) disconnectUpstreamForwardingLink(runtime, 1);
 
     client *link_client = createClient(conn);
@@ -13291,6 +13369,11 @@ static int mvccElementWriteSpec(struct serverCommand *cmd, robj **argv, int argc
         *stride = 1;
         return 1;
     }
+    if (cmd->proc == mvccsremCommand) {
+        *first = 2;
+        *stride = 2;
+        return argc >= 4 && argc % 2 == 0;
+    }
     if (cmd->proc == zaddCommand) {
         int i = 2;
         for (; i < argc && sdsEncodedObject(argv[i]); i++) {
@@ -13593,6 +13676,7 @@ static int mvccStreamLastAddWrite(mvccKeyElems *e, struct serverCommand *cmd, ro
     return changed;
 }
 
+static void mvccStampSeenRemove(mvccKeyElems *e, robj **argv, int argc, uint64_t ts, const char *tie_break);
 static void mvccStampElementWrite(struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break) {
     int first, stride, elem_off, count_pos;
     int elem_write = mvccElementWriteSpec(cmd, argv, argc, &first, &stride, &elem_off, &count_pos);
@@ -13608,6 +13692,10 @@ static void mvccStampElementWrite(struct serverCommand *cmd, robj **argv, int ar
         } else if (elem_write && cmd->group == COMMAND_GROUP_HASH && replicationMMRules()) {
             mvccFieldTtlNoteValueWrite(e, cmd, argv, argc, first, stride, elem_off, dbid, ts, tie_break);
         }
+        if (elem_write && cmd->proc == mvccsremCommand) {
+            mvccStampSeenRemove(e, argv, argc, ts, tie_break);
+            elem_write = 0;
+        }
         if (elem_write)
             for (int i = first; i + elem_off < argc; i += stride) mvccStampElemName(e, mvccElemName(cmd, argv[i + elem_off]), ts, tie_break);
         for (int i = 0; i < nph; i++) mvccStampElemName(e, mvccPathHashElemName(argv[ph[i].path], argv[ph[i].field]), ts, tie_break);
@@ -13622,6 +13710,224 @@ static void mvccStampElementWrite(struct serverCommand *cmd, robj **argv, int ar
         mvccSetKeyClockAndTieBreak(dbid, argv[1], ts, tie_break);
         mvccClockSet(&e->key, ts, tie_break);
     }
+}
+
+/* Return 1 if this node sends its removes of set members with the adds that they saw (mm-set-conflict add-wins). */
+int replicationMMAddWins(void) {
+    return server.mm_set_conflict == MM_SET_CONFLICT_ADD_WINS && server.active_replica && server.multi_master;
+}
+
+static robj *mvccLookupReplayKey(serverDb *db, robj *key);
+static int mvccHasElement(robj *o, sds name);
+
+/* The mark in the tie-break of a set member that a MVCCSREM removed. The clock of such a member is the observed clock: the
+ * clock of the newest add that the remove saw. Its tie-break is "<tie-break of that add>!<clock of the remove, 16 hex
+ * digits>". The mark sorts before each other character of a tie-break, so the clock is newer than that add and older
+ * than an add with a higher clock or tie-break, and the higher clock always wins, as for the other element clocks. */
+#define MVCC_SEEN_MARK '!'
+
+/* The clock of the remove in the tie-break of a set member that a MVCCSREM removed, or 0 for another tie-break. The
+ * GC compares this clock with its cutoff: the observed clock can be old, but the remove can still be on its way. */
+static uint64_t mvccSeenRemoveTs(const char *tie_break) {
+    const char *mark = tie_break ? strchr(tie_break, MVCC_SEEN_MARK) : NULL;
+    return mark ? strtoull(mark + 1, NULL, 16) : 0;
+}
+
+/* The length of a tie-break without the mark of a remove. */
+static int mvccSeenTieLen(const char *tie_break) {
+    return tie_break ? (int)strcspn(tie_break, (char[]){MVCC_SEEN_MARK, 0}) : 0;
+}
+
+/* The clock that decides if the GC removes an element clock. */
+static uint64_t mvccElemGcTs(const mvccClock *c) {
+    uint64_t removed = mvccSeenRemoveTs(c->tie_break);
+    return removed > c->ts ? removed : c->ts;
+}
+
+/* The GC removes the element clock c: the reset clock gets it if it is newer, without the mark of a remove. */
+static void mvccGcRaiseReset(mvccKeyElems *e, const mvccClock *c) {
+    if (c->ts <= e->reset.ts) return;
+    mvccClockSet(&e->reset, c->ts, c->tie_break);
+    if (e->reset.tie_break) e->reset.tie_break[mvccSeenTieLen(e->reset.tie_break)] = '\0';
+}
+
+/* The clock of a set member for a remove: its element clock, or the reset clock of the key (e NULL: the key clock) if the
+ * member has no clock or an older one. *known is 0 for the reset clock: it is the clock of the write of the full key
+ * that made the member, or an upper limit of its clock, if the GC removed the clock. */
+static mvccClock mvccMemberClock(mvccKeyElems *e, int dbid, robj *keyobj, sds name, int *known, mvccTieBuf *buf) {
+    mvccClock reset = {0, NULL};
+    if (e)
+        reset = e->reset;
+    else
+        reset = (mvccClock){mvccGetKeyClock(dbid, keyobj), mvccGetKeyTieBreak(dbid, keyobj, buf)};
+    dictEntry *de = e ? dictFind(e->elems, name) : NULL;
+    mvccClock *c = de ? dictGetVal(de) : NULL;
+    *known = c && mvccClockCmp(c, reset.ts, reset.tie_break) >= 0;
+    return *known ? *c : reset;
+}
+
+/* The payload MVCCSREM <key> <member> <observed> ... of a SREM of this node, before the stamp of its clocks. <observed> is
+ * "<clock>:<tie-break>" of the newest add of the member that this node saw. A member without a known clock gets "*": the
+ * clock of the frame, so the remove wins against each older add. */
+static robj **mvccBuildSeenRemove(int dbid, robj **argv, int argc, int *out_argc) {
+    mvccKeyElems *e = mvccGetKeyElems(dbid, argv[1], 0);
+    robj **out = zmalloc(sizeof(robj *) * (2 + (argc - 2) * 2));
+    int n = 0;
+    out[n++] = createStringObject("MVCCSREM", 8);
+    out[n++] = argv[1];
+    incrRefCount(argv[1]);
+    for (int i = 2; i < argc; i++) {
+        int known;
+        mvccTieBuf buf;
+        sds name = mvccObjectToSds(argv[i]);
+        mvccClock c = mvccMemberClock(e, dbid, argv[1], name, &known, &buf);
+        sdsfree(name);
+        out[n++] = argv[i];
+        incrRefCount(argv[i]);
+        sds seen = c.ts == 0 ? sdsnew("*")
+                             : sdscatprintf(sdsempty(), "%llu:%.*s", (unsigned long long)c.ts, mvccSeenTieLen(c.tie_break), c.tie_break ? c.tie_break : "");
+        out[n++] = createObject(OBJ_STRING, seen);
+    }
+    *out_argc = n;
+    return out;
+}
+
+/* Parse the observed clock arg of a MVCCSREM with the clock (ts, tie_break) to the clock of the removed member (see
+ * MVCC_SEEN_MARK; the caller frees its tie-break). Return 0 if it is not valid: also a clock above the clock of the frame. */
+static int mvccParseSeen(robj *arg, uint64_t ts, const char *tie_break, mvccClock *seen) {
+    robj *dec = getDecodedObject(arg);
+    sds s = objectGetVal(dec);
+    const char *tb = tie_break ? tie_break : "";
+    int ok = 1;
+    seen->ts = ts;
+    seen->tie_break = NULL;
+    if (strcmp(s, "*")) {
+        char *end = NULL;
+        errno = 0;
+        ok = isdigit((unsigned char)s[0]);
+        if (ok) seen->ts = strtoull(s, &end, 10);
+        ok = ok && errno == 0 && *end == ':' && strlen(s) == sdslen(s) && seen->ts <= ts && sdslen(s) < CONFIG_RUN_ID_SIZE + 64 &&
+             strchr(end, MVCC_SEEN_MARK) == NULL;
+        if (ok) tb = end + 1;
+    }
+    if (ok) {
+        size_t len = strlen(tb) + 18;
+        seen->tie_break = zmalloc(len);
+        snprintf(seen->tie_break, len, "%s%c%016llx", tb, MVCC_SEEN_MARK, (unsigned long long)ts);
+    }
+    decrRefCount(dec);
+    return ok;
+}
+
+/* Return 1 if the arguments of a MVCCSREM with the clock ts are valid. */
+static int mvccSeenRemoveIsValid(robj **argv, int argc, uint64_t ts) {
+    if (argc < 4 || argc % 2) return 0;
+    for (int i = 2; i < argc; i += 2) {
+        mvccClock seen;
+        if (!mvccParseSeen(argv[i + 1], ts, NULL, &seen)) return 0;
+        zfree(seen.tie_break);
+    }
+    return 1;
+}
+
+/* Record the removed members of a MVCCSREM in the element entry of its key. */
+static void mvccStampSeenRemove(mvccKeyElems *e, robj **argv, int argc, uint64_t ts, const char *tie_break) {
+    for (int i = 2; i + 1 < argc; i += 2) {
+        mvccClock seen;
+        if (!mvccParseSeen(argv[i + 1], ts, tie_break, &seen)) continue;
+        sds name = mvccObjectToSds(argv[i]);
+        dictEntry *de = dictFind(e->elems, name);
+        if (de == NULL || mvccClockCmp(dictGetVal(de), seen.ts, seen.tie_break) < 0)
+            mvccStampElemName(e, name, seen.ts, seen.tie_break);
+        else
+            sdsfree(name);
+        zfree(seen.tie_break);
+    }
+}
+
+/* The MVCCSREM of a peer with only the members whose clock is not newer than the observed clock, or NULL if there is no
+ * such member or a newer write of the full key removed the set. A member of the set without its own clock, with a reset
+ * clock below the highest GC cutoff, also goes: each node applied the frames below the cutoff before it sent a frame that
+ * can still arrive, so the origin of the remove saw the member. A member that is not in the set stays in the payload: an
+ * add that the remove saw can arrive later. */
+static robj **mvccBuildFreshSeenRemove(robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break, int *out_argc) {
+    robj *o = mvccLookupReplayKey(createDatabaseIfNeeded(dbid), argv[1]);
+    mvccKeyElems *e = mvccGetKeyElems(dbid, argv[1], 0);
+    *out_argc = 0;
+    if (e ? !mvccClockIsNewer(ts, tie_break, &e->reset) : !mvccKeyIsFresh(dbid, argv[1], ts, tie_break)) return NULL;
+    robj **out = zmalloc(sizeof(robj *) * argc);
+    int n = 0;
+    for (; n < 2; n++) {
+        out[n] = argv[n];
+        incrRefCount(out[n]);
+    }
+    for (int i = 2; i + 1 < argc; i += 2) {
+        int known;
+        mvccTieBuf buf;
+        mvccClock seen;
+        if (!mvccParseSeen(argv[i + 1], ts, tie_break, &seen)) continue;
+        sds name = mvccObjectToSds(argv[i]);
+        mvccClock c = mvccMemberClock(e, dbid, argv[1], name, &known, &buf);
+        int removes = mvccClockCmp(&c, seen.ts, seen.tie_break) < 0 ||
+                      (!known && c.ts < replicationMMGcHigh() && o && o->type == OBJ_SET && setTypeIsMember(o, name));
+        sdsfree(name);
+        zfree(seen.tie_break);
+        if (!removes) continue;
+        for (int j = i; j < i + 2; j++) {
+            out[n] = argv[j];
+            incrRefCount(out[n++]);
+        }
+    }
+    if (n == 2) {
+        freeOwnedArgvVector(out, n);
+        return NULL;
+    }
+    *out_argc = n;
+    return out;
+}
+
+/* A MVCCSREM of a peer that removes no member here is still a write of the key: the origin gave the key clock and the
+ * value clock its clock, so this node does the same. Return 1 if a clock changed. */
+static int mvccStampKeptSeenRemove(int dbid, robj *keyobj, uint64_t ts, const char *tie_break) {
+    mvccKeyElems *e = mvccGetKeyElems(dbid, keyobj, 0);
+    if (e ? !mvccClockIsNewer(ts, tie_break, &e->reset) : !mvccKeyIsFresh(dbid, keyobj, ts, tie_break)) return 0;
+    e = mvccGetKeyElems(dbid, keyobj, 1);
+    int changed = 0;
+    if (mvccClockIsNewer(ts, tie_break, &e->value)) {
+        mvccClockSet(&e->value, ts, tie_break);
+        e->type = OBJ_SET;
+        changed = 1;
+    }
+    if (mvccClockIsNewer(ts, tie_break, &e->key)) {
+        mvccSetKeyClockAndTieBreak(dbid, keyobj, ts, tie_break);
+        mvccClockSet(&e->key, ts, tie_break);
+        changed = 1;
+    }
+    return changed;
+}
+
+/* The SREM that runs for a MVCCSREM. */
+static robj **mvccSeenRemoveExecArgv(robj **argv, int argc, int *out_argc) {
+    robj **out = zmalloc(sizeof(robj *) * (2 + (argc - 2) / 2));
+    int n = 0;
+    out[n++] = createStringObject("SREM", 4);
+    out[n++] = argv[1];
+    for (int i = 2; i + 1 < argc; i += 2) out[n++] = argv[i];
+    for (int i = 1; i < n; i++) incrRefCount(out[i]);
+    *out_argc = n;
+    return out;
+}
+
+/* Merge of one set member that one side has without its own clock (its clock is NULL here, limit is its reset clock) and
+ * that the other side removed with a MVCCSREM: with a limit below the highest GC cutoff the remove saw the member, as in
+ * mvccBuildFreshSeenRemove(). Return 1 if the peer side wins, -1 if the local side wins, 0 if the clocks decide. */
+static int mvccMergeSeenRemove(robj *peer, robj *local, sds name, const mvccClock *peer_clock, uint64_t peer_limit, const mvccClock *local_clock, uint64_t local_limit) {
+    uint64_t gc = replicationMMGcHigh();
+    if (peer_clock && mvccSeenRemoveTs(peer_clock->tie_break) && local_clock == NULL && local_limit < gc)
+        return !mvccHasElement(peer, name) && mvccHasElement(local, name) ? 1 : 0;
+    if (local_clock && mvccSeenRemoveTs(local_clock->tie_break) && peer_clock == NULL && peer_limit < gc)
+        return !mvccHasElement(local, name) && mvccHasElement(peer, name) ? -1 : 0;
+    return 0;
 }
 
 /* Return a payload with only the elements that are newer than their element clock and the reset clock of the key, or NULL if no element is newer.
@@ -14724,10 +15030,10 @@ static void mvccGcKeyElemsScan(void *privdata, void *entry) {
     dictEntry *ede;
     while ((ede = dictNext(di)) != NULL) {
         mvccClock *c = dictGetVal(ede);
-        if (c->ts >= gc->cutoff) continue;
+        if (mvccElemGcTs(c) >= gc->cutoff) continue;
         mvccMarkComposed(mvcc_key);
         mvccGcMarkForReplicas(mvcc_key);
-        if (c->ts > e->reset.ts) mvccClockSet(&e->reset, c->ts, c->tie_break);
+        mvccGcRaiseReset(e, c);
         dictDelete(e->elems, dictGetKey(ede));
         mvcc_gc.elems_removed++;
     }
@@ -14889,8 +15195,8 @@ static void mvccGcBigScan(void *privdata, void *entry) {
     mvccGcBigCtx *ctx = privdata;
     dictEntry *de = entry;
     const mvccClock *c = ctx->d == ctx->e->elems ? (mvccClock *)dictGetVal(de) : &((mvccFieldTtl *)dictGetVal(de))->clock;
-    if (c->ts >= ctx->cutoff) return;
-    if (c->ts > ctx->e->reset.ts) mvccClockSet(&ctx->e->reset, c->ts, c->tie_break);
+    if (mvccElemGcTs(c) >= ctx->cutoff) return;
+    mvccGcRaiseReset(ctx->e, c);
     dictDelete(ctx->d, dictGetKey(de));
     ctx->removed++;
 }
@@ -15722,6 +16028,7 @@ static dictType mvccNameSetDictType = {
  *   KEY <mvcc-key> <ts> <tie-break> <element entry>: ts 0 is no key clock, an empty entry is no element entry
  *   FLUSH <dbid> <ts> <delete-keys> <slot ranges>: dbid -1 is all databases, empty slot ranges are all slots
  *   CLOCK <ts>: the HLC of the node
+ *   GCHIGH <ts>: the highest GC cutoff of the node (only with mm-set-conflict add-wins)
  *   DROP <slot ranges>: remove all MVCC state of the slots (cluster mode, 008 C9)
  *   APPLIED <value>: the progress values of the convergence check of slots that this node imports, in the format of
  *     the AUX field mm-slot-applied (only from the import stream of an atomic slot migration that this node announced
@@ -15802,9 +16109,14 @@ static void mvccStateRecordAdd(mvccStateRecord *r, robj *o) {
     r->argv[r->argc++] = o;
 }
 
+/* The CLOCK item that starts a record. With mm-set-conflict add-wins the highest GC cutoff goes with it (GCHIGH): the
+ * element entries of the record can have members without a clock (mvccBuildFreshSeenRemove()). */
 static void mvccStateRecordAddClock(mvccStateRecord *r) {
     mvccStateRecordAdd(r, createStringObject("CLOCK", 5));
     mvccStateRecordAdd(r, createStringObjectFromLongLong((long long)server.mvcc_clock));
+    if (!replicationMMAddWins() || replicationMMGcHigh() == 0) return;
+    mvccStateRecordAdd(r, createStringObject("GCHIGH", 6));
+    mvccStateRecordAdd(r, createStringObjectFromLongLong((long long)replicationMMGcHigh()));
 }
 
 /* Add the full MVCC state of one key: its key clock (ts, from the caller), its tie-break and its element entry. No
@@ -16423,6 +16735,9 @@ void mvccstateCommand(client *c) {
         uint64_t clk;
         if (!strcasecmp(item, "CLOCK") && j + 1 < c->argc && mvccStateClock(c->argv[j + 1], &clk, 1)) {
             mvccClockRaise(clk);
+            j += 2;
+        } else if (!strcasecmp(item, "GCHIGH") && j + 1 < c->argc && mvccStateClock(c->argv[j + 1], &clk, 0)) {
+            replicationMMGcHighLoad(clk);
             j += 2;
         } else if (!strcasecmp(item, "FRAME") && j + 1 < c->argc && c->id == CLIENT_ID_AOF && mvccStateClock(c->argv[j + 1], &clk, 1)) {
             mmFrameClockRaise(clk);
@@ -18189,6 +18504,7 @@ static void mvccMergeFieldTtls(int dbid, robj *keyobj, mvccKeyElems *pe, mvccKey
  * that each side has the reset clock of the key clock). Both sides get the same winner in any direction, so the merges
  * of a divergence repair make them converge.
  * The newer meta clock gives the key TTL; if neither side has a meta clock, the TTL with the higher rank wins.
+ * With mm-set-conflict add-wins, peer and local can both be NULL (mvccMergeSeenTombstones()).
  * The changes go through local commands, so the AOF gets them. */
 static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long peer_expire, mvccKeyElems *pe, uint64_t peer_ts, const char *peer_tb) {
     mvccMarkKey(dbid, keyobj);
@@ -18196,7 +18512,7 @@ static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long pe
     serverDb *db = createDatabaseIfNeeded(dbid);
     robj *local = dbFind(db, objectGetVal(keyobj));
     long long local_expire = local ? getExpire(db, keyobj) : -1;
-    int type = peer ? peer->type : (local ? local->type : OBJ_HASH);
+    int type = peer ? peer->type : (local ? local->type : (replicationMMAddWins() ? OBJ_SET : OBJ_HASH));
     mvccKeyElems *synthetic = NULL;
     if (pe == NULL || pe->key.ts != peer_ts || !mvccTieBreakEqual(pe->key.tie_break, peer_tb)) pe = synthetic = mvccSyntheticKeyElems(peer_ts, peer_tb);
     mvccKeyElems *le = mvccGetKeyElems(dbid, keyobj, 1);
@@ -18230,6 +18546,7 @@ static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long pe
     robj **del = mvccArgv(2 + max, type == OBJ_HASH ? "HDEL" : (type == OBJ_SET ? "SREM" : (type == OBJ_ZSET ? "ZREM" : "XDEL")), keyobj);
     sds *ph_del = type == OBJ_PATH_HASH ? zmalloc(sizeof(sds) * (max ? max : 1)) : NULL;
     int add_argc = 2, del_argc = 2, ph_del_n = 0;
+    int add_wins = type == OBJ_SET && replicationMMAddWins();
     list *field_ttls = listCreate();
     streamID *stream_ids = NULL;
     size_t stream_count = 0, stream_cap = 0;
@@ -18250,11 +18567,13 @@ static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long pe
             peer_wins = mvccUnclockedElementPeerWins(peer, local, name);
         else
             peer_wins = mvccClockIsNewer(pc->ts, pc->tie_break, lc);
+        int seen = add_wins ? mvccMergeSeenRemove(peer, local, name, pe_de ? pc : NULL, pc->ts, le_de ? lc : NULL, lc->ts) : 0;
+        if (seen) peer_wins = seen > 0;
         if (!peer_wins) continue;
         if (unclocked || !mvccElementEqual(peer, local, name))
             mvccMergeNoteChange();
         else if (mvccClockChanges(pc->ts, pc->tie_break, lc))
-            mvccMergeNoteStateChange(mvccGcRemoves(pc->ts));
+            mvccMergeNoteStateChange(mvccGcRemoves(mvccElemGcTs(pc)));
 
         robj *value;
         long long expiry;
@@ -18287,6 +18606,10 @@ static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long pe
                 del[del_argc++] = createStringObject(name, sdslen(name));
         }
         if (unclocked) continue;
+        if (add_wins && pe_de == NULL && pc->ts < replicationMMGcHigh()) {
+            if (le_de) dictDelete(le->elems, name);
+            continue;
+        }
         mvccClock *copy = zcalloc(sizeof(*copy));
         mvccClockSet(copy, pc->ts, pc->tie_break);
         if (le_de) {
@@ -18324,6 +18647,7 @@ static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long pe
     listRelease(field_ttls);
     if (type == OBJ_HASH) mvccMergeFieldTtls(dbid, keyobj, pe, le);
 
+    if (add_wins && peer == NULL && local == NULL) le->type = OBJ_SET;
     mvccMergeKeyMeta(db, dbid, keyobj, peer, peer_expire, local, local_expire, pe, le, peer_ts, peer_tb, &ls, &ps);
     mvccTtlSideFree(&ls);
     if (type == OBJ_STREAM) mvccMergeStreamLast(dbid, keyobj, peer, pe, le, local != NULL, &local_last, &local_reset);
@@ -19451,6 +19775,21 @@ static void mvccMergePendingCollections(const rdbSaveInfo *rsi) {
     if (merged) serverLog(LL_NOTICE, "MM merge: merged %lu collections element by element", merged);
 }
 
+/* With mm-set-conflict add-wins: a key that neither side has, and that one side has as a set whose last member a remove
+ * took. Return 1 if the two sides merge member by member: the node must keep the removed members of both sides, because an
+ * add that a remove saw can still arrive. le and pe are the element entries of the two sides (NULL: a delete of the key). */
+static int mvccMergeSeenTombstones(int dbid, robj *keyobj, const rdbSaveInfo *rsi, sds mvcc_key, robj *local) {
+    if (local != NULL || !replicationMMAddWins() || mvccGetKeyClock(dbid, keyobj) == 0) return 0;
+    mvccKeyElems *le = mvccGetKeyElems(dbid, keyobj, 0);
+    mvccKeyElems *pe = mvccFindPeerKeyElems(rsi, mvcc_key);
+    if (pe) {
+        mvccTieBuf buf;
+        if (pe->key.ts != rdbInfoMVCCKeyClock(rsi, mvcc_key) || !mvccTieBreakEqual(pe->key.tie_break, rdbInfoMVCCKeyTieBreak(rsi, mvcc_key, &buf))) pe = NULL;
+    }
+    if ((le && le->type >= 0 && le->type != OBJ_SET) || (pe && pe->type >= 0 && pe->type != OBJ_SET)) return 0;
+    return (le && le->type == OBJ_SET) || (pe && pe->type == OBJ_SET);
+}
+
 /* A peer key clock is newer than the local key clock, but the peer has no such key.
  * If the local key is a collection with element clocks on one side, merge with an empty peer collection in place of a delete. */
 static int mvccMergeCollectionAtTombstone(int dbid, robj *keyobj, const rdbSaveInfo *rsi, sds mvcc_key, uint64_t ts) {
@@ -19461,7 +19800,7 @@ static int mvccMergeCollectionAtTombstone(int dbid, robj *keyobj, const rdbSaveI
         mvccMergeList(dbid, keyobj, NULL, -1, rsi);
         return 1;
     }
-    if (!mvccIsCollection(local)) return 0;
+    if (!mvccIsCollection(local) && !mvccMergeSeenTombstones(dbid, keyobj, rsi, mvcc_key, local)) return 0;
     if (mvccFindPeerKeyElems(rsi, mvcc_key) == NULL && mvccGetKeyElems(dbid, keyobj, 0) == NULL) return 0;
     mvccMergeOne(dbid, keyobj, NULL, -1, rsi);
     return 1;
@@ -19530,7 +19869,7 @@ static int mvccListBaseOlder(uint64_t ts, const char *tie_break, uint64_t base, 
 static int mvccMergeOldPeerTombstone(int dbid, robj *keyobj, const rdbSaveInfo *rsi, sds mvcc_key, uint64_t ts) {
     if (mvcc_merge_loaded && dictFind(mvcc_merge_loaded, mvcc_key)) return 0;
     robj *local = dbFind(createDatabaseIfNeeded(dbid), objectGetVal(keyobj));
-    if (local == NULL) return 0;
+    if (local == NULL) return mvccMergeSeenTombstones(dbid, keyobj, rsi, mvcc_key, local);
     if (local->type == OBJ_LIST) {
         uint64_t base;
         const char *origin;
@@ -29729,7 +30068,11 @@ static void mmMergeSessionConnected(connection *conn) {
     }
     sds value = sdscatfmt(sdsempty(), "%s:%S", server.mm_origin_id, s->token);
     const char *replconf[] = {"REPLCONF", "capa", "eof", "version", VALKEY_VERSION, "mm-merge", value};
-    req = mmRespAppendCommand(req, 7, replconf);
+    const char *add_wins[] = {"REPLCONF", "capa", "eof", "version", VALKEY_VERSION, "mm-set-conflict", "add-wins", "mm-merge", value};
+    if (replicationMMAddWins())
+        req = mmRespAppendCommand(req, 9, add_wins);
+    else
+        req = mmRespAppendCommand(req, 7, replconf);
     sdsfree(value);
     sds cover = mmClusterProto() ? NULL : replicationMMMergeCover();
     s->dlost_seq = mm_dlost_seq;
@@ -30678,7 +31021,9 @@ static int mmFlushSlotOf(struct serverCommand *cmd, robj **argv, int argc) {
  * A CLUSTER FLUSHSLOT is a flush of all databases for one slot: it gets a clock, and it goes to the peers and to the
  * replicas as <FLUSHALL MMSLOTS slot-slot>. This node has no keys of a slot that it does not own, so the flush of such
  * a slot does not go to its owners. As FLUSHALL, it stops the slot migrations in progress: the snapshot of the slot can
- * have the removed keys. */
+ * have the removed keys.
+ * With mm-set-conflict add-wins a SREM goes as MVCCSREM (mvccBuildSeenRemove()): the clocks of the commands before it in
+ * the same batch are already set, so it sees their adds. */
 static void rreplayFeedPayload(int dictid, struct serverCommand *payload_cmd, robj **argv, int argc) {
     robj **payload_argv = argv;
     int payload_argc = argc;
@@ -30752,6 +31097,16 @@ static void rreplayFeedPayload(int dictid, struct serverCommand *payload_cmd, ro
     if (mmFeedSplitBySlot(dictid, payload_cmd, payload_argv, payload_argc)) {
         if (payload_owned) freeOwnedArgvVector(payload_argv, payload_argc);
         return;
+    }
+
+    if (payload_cmd && payload_cmd->proc == sremCommand && replicationMMAddWins()) {
+        int seen_argc;
+        robj **seen_argv = mvccBuildSeenRemove(dictid, payload_argv, payload_argc, &seen_argc);
+        if (payload_owned) freeOwnedArgvVector(payload_argv, payload_argc);
+        payload_argv = seen_argv;
+        payload_argc = seen_argc;
+        payload_owned = 1;
+        payload_cmd = lookupOriginalCommandByCString("mvccsrem");
     }
 
     if (mmClusterProto() && mvccIsFlushCommand(payload_cmd)) {
@@ -32119,6 +32474,25 @@ static int replconfMMAllowed(client *c) {
     return server.active_replica || c->flag.primary;
 }
 
+/* Refuse a multi-master connection (a forward link, a replica with an origin ID, a merge session) of a node with another
+ * mm-set-conflict value: the two nodes would keep different members. A node with add-wins sends REPLCONF mm-set-conflict
+ * add-wins before its origin ID, so a node that does not send it (also a node of an older version) has lww. The connection
+ * closes after the error. Return 1 if it is refused. */
+static int mmSetConflictRefuse(client *c) {
+    int peer = (c->repl_data->replica_capa & REPLICA_CAPA_MM_ADD_WINS) != 0;
+    if (peer == replicationMMAddWins()) return 0;
+    static mstime_t logged = 0;
+    if (server.mstime - logged > 60000 || logged == 0) {
+        logged = server.mstime;
+        serverLog(LL_WARNING, "Multi-master connection of %s refused: it has mm-set-conflict %s, this node has %s. All nodes must have the same value.",
+                  getClientPeerId(c), peer ? "add-wins" : "lww", peer ? "lww" : "add-wins");
+    }
+    addReplyErrorFormat(c, "mm-set-conflict is %s on this node and %s on the peer: all nodes must have the same value",
+                        peer ? "lww" : "add-wins", peer ? "add-wins" : "lww");
+    c->flag.close_after_reply = 1;
+    return 1;
+}
+
 /* Set the multi-master capa of a replica or a peer link from REPLCONF capa. Other names are ignored. */
 static void replconfMMCapa(client *c, const char *capa) {
     if (!strcasecmp(capa, REPLICA_CAPA_RREPLAY_PEER_STR)) {
@@ -32205,6 +32579,10 @@ static void replconfMMCapa(client *c, const char *capa) {
  *
  * - uuid <origin-id> (only with active-replica and multi-master in the config, else an unknown option as upstream)
  * The origin ID of the replica or of the peer of a forward link.
+ *
+ * - mm-set-conflict add-wins (multi-master, before uuid or mm-merge)
+ * The peer has mm-set-conflict add-wins. An error if this node has another
+ * value (mmSetConflictRefuse()). A node with lww does not send it.
  *
  * - mm-echo-skip <boot> (multi-master, after uuid)
  * The stream leaves out the frames that the replica has. The reply is
@@ -32609,6 +32987,7 @@ void replconfCommand(client *c) {
                 addReplyError(c, "REPLCONF mm-merge is valid only on a multi-master node");
                 return;
             }
+            if (mmSetConflictRefuse(c)) return;
             sds value = objectGetVal(c->argv[j + 1]);
             sds origin = sdslen(value) > CONFIG_RUN_ID_SIZE + 1 && value[CONFIG_RUN_ID_SIZE] == ':' ? sdsnewlen(value, CONFIG_RUN_ID_SIZE) : NULL;
             if (origin == NULL || !isValidReplicationUUID(origin)) {
@@ -32695,7 +33074,15 @@ void replconfCommand(client *c) {
             else
                 addReply(c, shared.ok);
             return;
+        } else if (!strcasecmp(objectGetVal(c->argv[j]), "mm-set-conflict")) {
+            if (!server.active_replica || !server.multi_master) {
+                addReplyError(c, "REPLCONF mm-set-conflict is valid only on a multi-master node");
+                return;
+            }
+            if (!strcasecmp(objectGetVal(c->argv[j + 1]), "add-wins")) c->repl_data->replica_capa |= REPLICA_CAPA_MM_ADD_WINS;
+            if (mmSetConflictRefuse(c)) return;
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "uuid") && server.active_replica && server.multi_master_config) {
+            if (server.multi_master && mmSetConflictRefuse(c)) return;
             sds uuid = objectGetVal(c->argv[j + 1]);
             if (!isValidReplicationUUID(uuid)) {
                 addReplyErrorFormat(c,
@@ -33684,6 +34071,11 @@ void mmexpiredCommand(client *c) {
     addReplyError(c, "MMEXPIRED is only a payload of an RREPLAY frame");
 }
 
+/* MVCCSREM is only a payload of an RREPLAY frame: it runs as SREM (rreplayApplyPayloadLWW()). */
+void mvccsremCommand(client *c) {
+    addReplyError(c, "MVCCSREM is only a payload of an RREPLAY frame");
+}
+
 /* MMFOLD is only a payload of an RREPLAY frame (mmFoldApply()). */
 void mmfoldCommand(client *c) {
     addReplyError(c, "MMFOLD is only a payload of an RREPLAY frame");
@@ -33743,6 +34135,10 @@ static int rreplayApplyPayload(client *c, struct serverCommand *payload_cmd, rob
     if (payload_cmd->proc == mmexpiredCommand) return mmExpiredApply(c, payload_argv, payload_argc, dbid);
     if (payload_cmd->proc == smoveCommand && replicationMMRules() && !equalStringObjects(payload_argv[1], payload_argv[2]))
         return mvccApplySmove(c, payload_argv, dbid, mvcc_ts, replay_tie_break);
+    if (payload_cmd->proc == mvccsremCommand && (dbid < 0 || mvcc_ts == 0 || !mvccSeenRemoveIsValid(payload_argv, payload_argc, mvcc_ts))) {
+        serverLog(LL_WARNING, "Invalid RREPLAY from primary: MVCCSREM is not valid");
+        return RREPLAY_APPLY_ERR;
+    }
     if (c && mmOwnerActive()) mmOwnerNotePeerWrite(payload_cmd, payload_argv, payload_argc);
     if (mmOpsIsOp(payload_cmd)) {
         if (dbid < 0) return RREPLAY_APPLY_ERR;
@@ -33858,8 +34254,9 @@ static int rreplayApplyPayloadLWW(client *c, struct serverCommand *payload_cmd, 
     server.mm_list_tracking = 1;
     if (mmFuncIsPayload(payload_cmd)) return mmFuncApplyFrame(payload_cmd, payload_argv, payload_argc, mvcc_ts, replay_tie_break);
     if (streamIsGroupCommand(payload_argv, payload_argc)) return RREPLAY_APPLY_STALE;
-    robj **exec_payload_argv = NULL;
-    int exec_payload_argc = 0;
+    robj **exec_payload_argv = NULL, **seen_argv = NULL;
+    int exec_payload_argc = 0, seen_argc = 0;
+    struct serverCommand *seen_cmd = NULL;
     int written = 0, conflict_changed = 0;
     int lost = mvcc_ts > 0 && dbid >= 0 ? mvccResolveTypeConflicts(payload_cmd, payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break, &written, &conflict_changed) : 0;
     int kept = lost && lost < written && replicationMMRules();
@@ -33872,6 +34269,13 @@ static int rreplayApplyPayloadLWW(client *c, struct serverCommand *payload_cmd, 
         int changed;
         exec_payload_argv = mvccBuildFreshDeletePayload(payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break, &exec_payload_argc, &changed);
         if (exec_payload_argv == NULL) return changed ? RREPLAY_APPLY_RELAY : rreplayUnchangedResult();
+    } else if (payload_cmd->proc == mvccsremCommand && dbid >= 0) {
+        seen_argv = mvccBuildFreshSeenRemove(payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break, &seen_argc);
+        if (seen_argv == NULL)
+            return mvccStampKeptSeenRemove((int)dbid, payload_argv[1], mvcc_ts, replay_tie_break) || conflict_changed ? RREPLAY_APPLY_RELAY : rreplayUnchangedResult();
+        exec_payload_argv = mvccSeenRemoveExecArgv(seen_argv, seen_argc, &exec_payload_argc);
+        seen_cmd = payload_cmd;
+        payload_cmd = lookupOriginalCommandByCString("srem");
     } else if (mvcc_ts > 0 && mvccIsElementWrite(payload_cmd, payload_argv, payload_argc, (int)dbid)) {
         exec_payload_argv = mvccBuildFreshElementPayload(&payload_cmd, payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break, &exec_payload_argc);
         if (exec_payload_argv == NULL)
@@ -33922,6 +34326,7 @@ static int rreplayApplyPayloadLWW(client *c, struct serverCommand *payload_cmd, 
     if (exec_client == NULL) {
         serverLog(LL_WARNING, "Invalid RREPLAY from primary: could not allocate execution client");
         freeOwnedArgvVector(exec_payload_argv, exec_payload_argc);
+        freeOwnedArgvVector(seen_argv, seen_argc);
         mvccOldWriteFree(list_saved);
         return RREPLAY_APPLY_ERR;
     }
@@ -33934,6 +34339,7 @@ static int rreplayApplyPayloadLWW(client *c, struct serverCommand *payload_cmd, 
             serverLog(LL_WARNING, "Invalid RREPLAY from primary: could not switch to dbid %lld", dbid);
             freeClient(exec_client);
             freeOwnedArgvVector(exec_payload_argv, exec_payload_argc);
+            freeOwnedArgvVector(seen_argv, seen_argc);
             mvccOldWriteFree(list_saved);
             return RREPLAY_APPLY_ERR;
         }
@@ -33959,7 +34365,11 @@ static int rreplayApplyPayloadLWW(client *c, struct serverCommand *payload_cmd, 
     mvccExpireHoldEnd(&hold);
     server.cmd_time_snapshot = time_snapshot;
     if (!list_op) mvccListNativeWrites(payload_cmd, exec_payload_argv, exec_payload_argc, (int)dbid, 0);
-    mvccStampCommandKeys(payload_cmd, exec_payload_argv, exec_payload_argc, dbid, mvcc_ts, replay_tie_break, NULL);
+    if (seen_argv)
+        mvccStampCommandKeys(seen_cmd, seen_argv, seen_argc, dbid, mvcc_ts, replay_tie_break, NULL);
+    else
+        mvccStampCommandKeys(payload_cmd, exec_payload_argv, exec_payload_argc, dbid, mvcc_ts, replay_tie_break, NULL);
+    freeOwnedArgvVector(seen_argv, seen_argc);
     mmListResolvePending(mvcc_ts, replay_tie_break);
     if (!list_op) mvccListNativeWrites(payload_cmd, exec_payload_argv, exec_payload_argc, (int)dbid, 1);
     mvccApplyKeyTTLRegister(payload_cmd, exec_payload_argv, exec_payload_argc, (int)dbid, mvcc_ts, replay_tie_break);
@@ -33983,6 +34393,7 @@ static int rreplayBatchPayloadApplies(struct serverCommand *cmd, robj **argv, in
     long long v1, v2;
     if (mmOpsIsOp(cmd)) return mmOpsFrameIsValid(argv, argc);
     if (cmd->proc == mmfoldCommand) return mmFoldIsValid(argv, argc, dbid, &v1, &v2);
+    if (cmd->proc == mvccsremCommand) return mvccSeenRemoveIsValid(argv, argc, MVCC_CLOCK_MAX);
     if (cmd->proc == mmexpiredCommand) return mmExpiredIsValid(argv, argc, dbid, &v1);
     return 1;
 }
@@ -36798,12 +37209,13 @@ static uint64_t mmRdbFilterCoverOf(const char *origin) {
 }
 
 /* Return 1 if the replica of the filtered RDB can lack the write of the clock (ts, tie_break): the tie-break does not
- * name the frame of an origin ("<origin>:<replay id>"; an expire, a fold, a mark or no tie-break), or the clock is
+ * name the frame of an origin ("<origin>:<replay id>"; an expire, a fold, a mark or no tie-break; the mark of a removed
+ * set member does not name the origin of the remove), or the clock is
  * newer than the cover of the replica for that origin. */
 static int mmRdbFilterNewer(uint64_t ts, const char *tie_break) {
     if (ts == 0) return 0;
     if (tie_break == NULL || strlen(tie_break) <= CONFIG_RUN_ID_SIZE + 1 || tie_break[CONFIG_RUN_ID_SIZE] != ':' ||
-        mvccTieBreakMadeOver(tie_break))
+        mvccTieBreakMadeOver(tie_break) || mvccSeenRemoveTs(tie_break))
         return 1;
     return ts > mmRdbFilterCoverOf(tie_break);
 }
@@ -39944,6 +40356,9 @@ int syncWithPrimaryHandleReceivePingReplyState(connection *conn) {
 /* 1 if the last handshake with the primary sent REPLCONF uuid, so the replica reads its reply. */
 static int mm_hs_uuid_sent = 0;
 
+/* 1 if the last handshake with the primary sent REPLCONF mm-set-conflict add-wins before REPLCONF uuid. */
+static int mm_hs_add_wins = 0;
+
 /* Send the handshake commands to the primary. REPLCONF uuid tells the primary the origin id of this node, only from a
  * node with active-replica and multi-master in the config: a plain replica sends the handshake of upstream Valkey. */
 int syncWithPrimaryHandleSendHandshakeState(connection *conn) {
@@ -40048,6 +40463,11 @@ int syncWithPrimaryHandleSendHandshakeState(connection *conn) {
     if (err) goto err;
 
     mm_hs_uuid_sent = server.active_replica && server.multi_master_config;
+    mm_hs_add_wins = replicationMMAddWins();
+    if (mm_hs_add_wins) {
+        err = sendCommand(conn, "REPLCONF", "mm-set-conflict", "add-wins", NULL);
+        if (err) goto err;
+    }
     mm_hs_primary_origin[0] = '\0';
     mm_hs_primary_boot = 0;
     if (server.active_replica && server.multi_master) {
@@ -40154,10 +40574,22 @@ int syncWithPrimaryHandleReceiveVersionReplyState(connection *conn) {
     return C_OK;
 }
 
-/* Read the reply to REPLCONF uuid (with mm-echo-skip on a multi-master node). An error is not critical: an older primary
- * does not know the option, and sends the full stream. "+MMBOOT <origin> <boot>" gives the process of the primary on
+/* Read the reply to REPLCONF mm-set-conflict add-wins. An error stops the sync: the primary has another value or an
+ * older version. */
+static int syncWithPrimaryHandleReceiveAddWinsReply(connection *conn) {
+    sds err = receiveSynchronousResponse(conn);
+    if (err == NULL) return C_ERR;
+    int ok = err[0] != '-';
+    if (!ok) serverLog(LL_WARNING, "The primary does not have mm-set-conflict add-wins, as this node. No sync: %s", err);
+    sdsfree(err);
+    return ok ? C_OK : C_ERR;
+}
+
+/* Read the reply to REPLCONF uuid (with mm-echo-skip on a multi-master node). An error is not critical, except another
+ * mm-set-conflict value of the primary: an older primary does not know the option, and sends the full stream. "+MMBOOT <origin> <boot>" gives the process of the primary on
  * this connection (mm_hs_primary_boot); the primary link keeps it (mmPrimaryLinkSetBoot()). */
 int syncWithPrimaryHandleReceiveUUIDReplyState(connection *conn) {
+    if (mm_hs_add_wins && syncWithPrimaryHandleReceiveAddWinsReply(conn) == C_ERR) return C_ERR;
     sds err = receiveSynchronousResponse(conn);
     if (err == NULL) return C_ERR;
     mm_hs_primary_origin[0] = '\0';
@@ -40169,6 +40601,11 @@ int syncWithPrimaryHandleReceiveUUIDReplyState(connection *conn) {
             mm_hs_primary_origin[CONFIG_RUN_ID_SIZE] = '\0';
             mm_hs_primary_boot = boot;
         }
+    }
+    if (err[0] == '-' && strstr(err, "mm-set-conflict")) {
+        serverLog(LL_WARNING, "The primary refused this node: %s", err);
+        sdsfree(err);
+        return C_ERR;
     }
     if (err[0] == '-') {
         serverLog(LL_NOTICE,

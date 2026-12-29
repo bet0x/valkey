@@ -39,6 +39,8 @@ The behavior that this branch implements includes:
    path hash (a path and field pair). A client delete of full paths (`PHDEL key path`, `PHPATHDEL`) deletes only the
    fields that the node has. A concurrent new field of the path on another node stays. FLUSHDB and FLUSHALL also use
    LWW.
+   For sets, `mm-set-conflict add-wins` keeps a member that one node adds while another node removes it (note 35 of
+   section 9).
 4. A queue of frames without ACK for each upstream. The node sends the queued frames again after a link outage.
 5. A full sync between two nodes merges the data with LWW. It does not remove the local data. The merge processes the
    events of the clients each 10 ms, between keys and between its steps. The merge also serves the client commands (no
@@ -2287,6 +2289,30 @@ does not allow `MULTIMASTER`. In cluster mode, each node removes the old ID at o
       `-NOPERM`. The link logs "Error reply on multi-master peer link" and connects again. `ACL LOG` of the peer shows
       the command.
     - The `val-lab` configurations have no `requirepass`. Test a setup with passwords before production.
+35. Add-wins for sets (`mm-set-conflict lww|add-wins`, default `lww`). With `lww`, the newer clock wins: a SREM on one
+    node removes a member that another node added at almost the same time, although the SREM did not see that SADD. With
+    `add-wins`, a remove deletes only what it saw. **An add wins if it is newer than the newest add of the member that the
+    remove saw.**
+    - It applies to SADD, SREM, SPOP (also with a count) and SMOVE, in clients, transactions, scripts and modules, and in
+      merges, restarts and slot migrations.
+    - A write of the full key stays LWW: DEL, UNLINK, FLUSHALL, an expire, RENAME, COPY, RESTORE, SUNIONSTORE, SINTERSTORE
+      and SDIFFSTORE. Use SREM or SPOP, not DEL, to empty a set that other nodes add to. Sorted sets, hashes and the
+      other types stay LWW.
+    - Limit: a remove has one clock for each member. If three nodes write one member at the same time, an older add of
+      the third node that arrives after the remove can lose. All nodes still have the same members.
+    - Costs: a removed member uses about 16 bytes more until the GC removes it (`mvcc-tombstone-max-age`). A SREM frame
+      has about 80 bytes more for each member. A SADD of members that the set already has also goes to the peers and to
+      the AOF (with `lww` it does not). A SPOP of all members sends the members, not a DEL.
+    - All nodes must have the same value. A node refuses a link, a merge or a slot migration with a node that has another
+      value, or that has a version without this config. The log of both nodes shows it (`mm-set-conflict`), and the link
+      stays down. Thus an `add-wins` node also cannot replicate from a primary that is not a multi-master node: do such a
+      migration with `lww` first. A slot migration from a node of an older version is not refused: update all nodes of
+      a cluster first.
+    - Plain replicas can keep the default, but they need a version with this config.
+    - To change the value: stop the client writes, wait until `mm_digest` is the same on all nodes, change the config files
+      and restart all nodes. CONFIG SET refuses it.
+    - `MULTIMASTER KEYINFO <set> <member>` of a removed member shows as `element_clock` and `element_origin` the newest add
+      that the remove saw, not the remove.
 
 ## 10) Multi-master between clusters (cluster mode)
 

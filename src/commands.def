@@ -9900,6 +9900,37 @@ const char *TIME_Tips[] = {
 #define TIME_Keyspecs NULL
 #endif
 
+/********** MVCCSREM ********************/
+
+#ifndef SKIP_CMD_HISTORY_TABLE
+/* MVCCSREM history */
+#define MVCCSREM_History NULL
+#endif
+
+#ifndef SKIP_CMD_TIPS_TABLE
+/* MVCCSREM tips */
+#define MVCCSREM_Tips NULL
+#endif
+
+#ifndef SKIP_CMD_KEY_SPECS_TABLE
+/* MVCCSREM key specs */
+keySpec MVCCSREM_Keyspecs[1] = {
+{NULL,CMD_KEY_RW|CMD_KEY_DELETE,KSPEC_BS_INDEX,.bs.index={1},KSPEC_FK_RANGE,.fk.range={0,1,0}}
+};
+#endif
+
+/* MVCCSREM data argument table */
+struct COMMAND_ARG MVCCSREM_data_Subargs[] = {
+{MAKE_ARG("member",ARG_TYPE_STRING,-1,NULL,NULL,NULL,CMD_ARG_NONE,0,NULL)},
+{MAKE_ARG("observed-clock",ARG_TYPE_STRING,-1,NULL,NULL,NULL,CMD_ARG_NONE,0,NULL)},
+};
+
+/* MVCCSREM argument table */
+struct COMMAND_ARG MVCCSREM_Args[] = {
+{MAKE_ARG("key",ARG_TYPE_KEY,0,NULL,NULL,NULL,CMD_ARG_NONE,0,NULL)},
+{MAKE_ARG("data",ARG_TYPE_BLOCK,-1,NULL,NULL,NULL,CMD_ARG_MULTIPLE,2,NULL),.subargs=MVCCSREM_data_Subargs},
+};
+
 /********** SADD ********************/
 
 #ifndef SKIP_CMD_HISTORY_TABLE
@@ -13434,6 +13465,7 @@ struct COMMAND_STRUCT serverCommandTable[] = {
 {MAKE_CMD("sync","An internal command used in replication.",NULL,"1.0.0",CMD_DOC_NONE,NULL,NULL,"server",COMMAND_GROUP_SERVER,SYNC_History,0,SYNC_Tips,0,syncCommand,1,CMD_NO_ASYNC_LOADING|CMD_ADMIN|CMD_STALE|CMD_NO_MULTI|CMD_NOSCRIPT,ACL_CATEGORY_ADMIN|ACL_CATEGORY_DANGEROUS|ACL_CATEGORY_SLOW,NULL,SYNC_Keyspecs,0,NULL,0)},
 {MAKE_CMD("time","Returns the server time.","O(1)","2.6.0",CMD_DOC_NONE,NULL,NULL,"server",COMMAND_GROUP_SERVER,TIME_History,0,TIME_Tips,1,timeCommand,1,CMD_LOADING|CMD_STALE|CMD_FAST,ACL_CATEGORY_FAST,NULL,TIME_Keyspecs,0,NULL,0)},
 /* set */
+{MAKE_CMD("mvccsrem","Removes members of a set as SREM, with the clock of the newest add of each member that the origin saw (mm-set-conflict add-wins). Only an RREPLAY frame carries it.","O(N) where N is the number of members to be removed.","255.255.255",CMD_DOC_SYSCMD,NULL,NULL,"set",COMMAND_GROUP_SET,MVCCSREM_History,0,MVCCSREM_Tips,0,mvccsremCommand,-4,CMD_WRITE|CMD_NOSCRIPT|CMD_STALE,ACL_CATEGORY_DANGEROUS|ACL_CATEGORY_SET|ACL_CATEGORY_SLOW|ACL_CATEGORY_WRITE,NULL,MVCCSREM_Keyspecs,1,NULL,2),.args=MVCCSREM_Args},
 {MAKE_CMD("sadd","Adds one or more members to a set. Creates the key if it doesn't exist.","O(1) for each element added, so O(N) to add N elements when the command is called with multiple arguments.","1.0.0",CMD_DOC_NONE,NULL,NULL,"set",COMMAND_GROUP_SET,SADD_History,1,SADD_Tips,0,saddCommand,-3,CMD_WRITE|CMD_DENYOOM|CMD_FAST,ACL_CATEGORY_FAST|ACL_CATEGORY_SET|ACL_CATEGORY_WRITE,NULL,SADD_Keyspecs,1,NULL,2),.args=SADD_Args},
 {MAKE_CMD("scard","Returns the number of members in a set.","O(1)","1.0.0",CMD_DOC_NONE,NULL,NULL,"set",COMMAND_GROUP_SET,SCARD_History,0,SCARD_Tips,0,scardCommand,2,CMD_READONLY|CMD_FAST,ACL_CATEGORY_FAST|ACL_CATEGORY_READ|ACL_CATEGORY_SET,NULL,SCARD_Keyspecs,1,NULL,1),.args=SCARD_Args},
 {MAKE_CMD("sdiff","Returns the difference of multiple sets.","O(N) where N is the total number of elements in all given sets.","1.0.0",CMD_DOC_NONE,NULL,NULL,"set",COMMAND_GROUP_SET,SDIFF_History,0,SDIFF_Tips,1,sdiffCommand,-2,CMD_READONLY,ACL_CATEGORY_READ|ACL_CATEGORY_SET|ACL_CATEGORY_SLOW,NULL,SDIFF_Keyspecs,1,NULL,1),.args=SDIFF_Args},
