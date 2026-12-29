@@ -2769,6 +2769,15 @@ static int upstreamRuntimeRefusalInactive(valkeyUpstreamRuntime *runtime, const 
     return 1;
 }
 
+/* The upstream told its origin ID on the forward link: it accepted the link. The delay of one second between two connects
+ * (ensureUpstreamForwardLink()) is for an upstream that cannot be reached or that refuses the link, so it ends here. Else a
+ * link that stops in the second of its connect misses the next replicationCron() and comes back up to 2 seconds later.
+ * Not for a writer link: each routed frame tries its connect, and the node can still refuse it (mmWriterRefused()). */
+static void upstreamRuntimeOriginTold(valkeyUpstreamRuntime *runtime) {
+    runtime->mm_origin_told = 1;
+    if (!runtime->mm_writer) runtime->last_connect_attempt_sec = -1;
+}
+
 static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
     if (runtime == NULL || runtime->replybuf == NULL) return C_OK;
     if (runtime->replybuf[0] != '\0') runtime->mm_flow.heard = (long long)(getMonotonicUs() / 1000);
@@ -2795,7 +2804,7 @@ static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
                     runtime->mm_origin_flow_ask = 0;
                     if (isValidReplicationUUID(id) && flow_only) {
                         mmFlowLinkPeer(runtime, id);
-                        runtime->mm_origin_told = 1;
+                        upstreamRuntimeOriginTold(runtime);
                         mmRxUnlinedMove(runtime, id);
                         sdsfree(id);
                     } else if (isValidReplicationUUID(id)) {
@@ -2803,7 +2812,7 @@ static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
                         sdsfree(runtime->peer_origin_id);
                         runtime->peer_origin_id = id;
                         mmFlowLinkPeer(runtime, id);
-                        runtime->mm_origin_told = 1;
+                        upstreamRuntimeOriginTold(runtime);
                         mmRxUnlinedMove(runtime, id);
                         mmMeshUpstreamOrigin(runtime);
                     } else {
@@ -3276,7 +3285,8 @@ static int upstreamRuntimeConnectTimedOut(valkeyUpstreamRuntime *runtime) {
 }
 
 /* Start the connect of the forward link of runtime if it has no link and no pending connect, at most once each second.
- * A pending connect older than the connect timeout closes, and a new one starts (upstreamRuntimeConnectTimedOut()). */
+ * A pending connect older than the connect timeout closes, and a new one starts (upstreamRuntimeConnectTimedOut()). The
+ * limit does not count a connect whose link the upstream accepted (upstreamRuntimeOriginTold()). */
 static void ensureUpstreamForwardLink(valkeyUpstreamRuntime *runtime) {
     if (runtime == NULL || runtime->host == NULL) return;
     if (runtime->link_client != NULL) return;

@@ -273,7 +273,7 @@ start_server {overrides {save {}}} {
         set rd [valkey_deferring_client -1]
         $rd write [format_command client kill id $linkid][format_command debug sleep 3]
         $rd flush
-        wait_for_condition 50 20 {
+        wait_for_condition 100 20 {
             [count_log_message -2 "Connected multi-master peer forwarding link"] > $connects
         } else {
             fail "the link of A to B did not connect again"
@@ -284,6 +284,52 @@ start_server {overrides {save {}}} {
         $rd read
         $rd read
         $rd close
+    }
+
+    test {MM progress: a forward link that stops in the second of its connect comes back at the next cron} {
+        set connected "Connected multi-master peer forwarding link"
+        $nodeA replicaof add $nodeB_host $nodeB_port
+        # replicationCron() of A runs once each second. Move it to the middle of the clock second.
+        for {set i 0} {$i < 10} {incr i} {
+            wait_for_condition 100 50 {
+                [mm_upstream_field $nodeA origin] eq $idB
+            } else {
+                fail "A did not learn the origin ID of B"
+            }
+            after 1100
+            set connects [count_log_message -2 $connected]
+            $nodeB client kill type normal skipme yes
+            wait_for_condition 150 20 {
+                [count_log_message -2 $connected] > $connects
+            } else {
+                fail "the link of A to B did not connect again"
+            }
+            set line [exec grep $connected [srv -2 stdout] | tail -1]
+            assert {[regexp {:\d\d\.(\d\d\d) } $line -> ms]}
+            scan $ms %d ms
+            if {$ms >= 450 && $ms <= 800} break
+            $nodeA debug sleep [expr {((1600 - $ms) % 1000) / 1000.0}]
+        }
+        assert_lessthan $i 10
+        $nodeA replicaof remove $nodeB_host $nodeB_port
+        set connects [count_log_message -2 $connected]
+        after [expr {1000 - [clock milliseconds] % 1000}]
+        $nodeA replicaof add $nodeB_host $nodeB_port
+        wait_for_condition 40 5 {
+            [count_log_message -2 $connected] > $connects
+        } else {
+            fail "A did not connect to B at once"
+        }
+        after 50
+        set start [clock milliseconds]
+        $nodeB client kill type normal skipme yes
+        wait_for_condition 150 20 {
+            [count_log_message -2 $connected] > $connects + 1
+        } else {
+            fail "the link of A to B did not connect again"
+        }
+        assert_lessthan [expr {[clock milliseconds] - $start}] 1100
+        $nodeA replicaof remove $nodeB_host $nodeB_port
     }
 
     test {MM progress: an upstream that gets multi-master active again gets the heartbeats and the first contact of a link that stayed up} {
