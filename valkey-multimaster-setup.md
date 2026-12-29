@@ -1301,6 +1301,7 @@ of each node from `mm_origin_id` of `INFO multimaster`.
   replicate its delete). The key can lack the writes that are older than this clock, also if a later partial write
   (`INCR`, `HSET`) made it again. Such a missing key is no tombstone. The next merge with a peer that has the key brings
   the older data back, and the clock is 0 then. A write of the full key, a delete, an expire and a flush also set it to 0.
+  It is also not 0 for a key that waits for a repair because an old delete or overwrite did not apply (`mm_ops_in_doubt`).
 - With `<element>` (a hash field, a set or sorted set member, a stream ID), or `<path> <field>` for a path hash (`PHSET`):
   `element_exists`, `element_clock`, `element_time`, `element_origin`, `element_local`, and
   `element_ttl_clock` (the last field TTL write, 0 if the last write of the field is newer). A deleted element has
@@ -1402,6 +1403,14 @@ In doubt, the key stays on all nodes:
 - A partial write (`INCR`, `APPEND`, `HINCRBY`, `ZINCRBY`) that only the returning node has: the key or the element stays,
   with its full value. The other elements of the key can go. If the peer deleted all of the key, the value has also the part
   from before the delete.
+- A key with a partial write of the returning node that its GC removed from the log before the link came back, if the
+  delete or the overwrite of the peer (`DEL`, `UNLINK`, an expire, `FLUSHDB`, `FLUSHALL`, `HDEL`, `ZREM`, `SET`, `HSET`,
+  `ZADD`, `RENAME` and the like) comes from the queue of the peer. The node cannot put the partial write on top of the
+  older delete, so it does not apply the delete. It keeps the key, counts it in `mm_ops_in_doubt` and logs a warning.
+  The nodes are then different until the repair of the divergence gives the key the value of the peer, with the delete
+  and the partial write. Keep `mm-divergence-repair yes`: with `no` the difference stays, and only `mm_status` shows it.
+  If the queue of the returning node lost the partial write too, a deleted key stays with its value, but a newer
+  overwrite of the peer (`SET`, `HSET`) replaces it.
 - A key with an expire, or with a log of partial writes, whose last clock does not name a write of an origin.
 - A peer with an older version: no key is a delete without its tombstone. There a deleted key can come back on all nodes
   after the tombstones are gone.

@@ -12304,20 +12304,39 @@ static int mvccIsFlushCommand(struct serverCommand *cmd) {
 }
 
 static void mvccFlushKeyElems(int dbid, uint64_t ts, list *survivors, const unsigned char *slots, int lazy);
+static int mvccKeyInDoubt(int dbid, robj *keyobj, uint64_t ts, const char *tie_break);
 
 /* Put the key of a flush with clock ts in victims (the flush removes it) or in survivors (a newer write keeps it). A key
  * is a victim if its key clock is not newer than ts. With the multi-master rules a string is also a victim if its value
  * is not newer than ts (mvccKeyIsFresh(), as for a DEL): a newer TTL write (PERSIST, PEXPIREAT, EXPIREAT) moves the key
  * clock but does not write the value. A node that gets the flush first has no key when the TTL write comes, so the
- * write finds nothing to keep. */
-static void mvccFlushSortKey(int dbid, sds key, uint64_t ts, list *victims, list *survivors) {
+ * write finds nothing to keep. A key goes to doubts if the flush is in doubt for it (mvccKeyInDoubt()). In a merge the
+ * peer that brings the flush also brings its value of the key, so no flush is in doubt there. */
+static void mvccFlushSortKey(int dbid, sds key, uint64_t ts, list *victims, list *survivors, list *doubts) {
     robj *keyobj = createStringObject(key, sdslen(key));
+    if (!server.mm_merging && mvccKeyInDoubt(dbid, keyobj, ts, NULL)) {
+        listAddNodeTail(doubts, keyobj);
+        return;
+    }
     int victim = mvccGetOwnKeyClock(dbid, keyobj) <= ts;
     if (!victim && replicationMMRules()) {
         robj *o = dbFind(server.db[dbid], key);
         victim = o != NULL && o->type == OBJ_STRING && mvccKeyIsFresh(dbid, keyobj, ts, NULL);
     }
     listAddNodeTail(victim ? victims : survivors, keyobj);
+}
+
+/* The end of a flush for the keys that are in doubt: they stay with their elements. */
+static void mvccFlushDoubts(int dbid, list *doubts) {
+    listIter li;
+    listNode *ln;
+    listRewind(doubts, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        robj *keyobj = listNodeValue(ln);
+        mmEpochFlushSurvivor(dbid, keyobj);
+        decrRefCount(keyobj);
+    }
+    listRelease(doubts);
 }
 
 /* Remove the keys of victims from db (the keys that a flush with a clock removes) and return the count of removed keys.
@@ -12379,6 +12398,7 @@ static int mmSlotsAll(const unsigned char *slots) {
  * With delete_keys, remove only the keys that are not newer than ts. A key that the local node wrote later stays.
  * Key clocks that are not newer than ts are not necessary after the flush, so remove them.
  * A newer hash, set or sorted set loses its element writes that are older than ts.
+ * A key that the flush is in doubt for stays (mvccKeyInDoubt(), mvccFlushDoubts()).
  * In cluster mode the flush is only for the slots of the bitmap slots (NULL: all slots), and each slot keeps its own
  * flush clock: a flush of one node does not change the keys of the slots of other nodes (C8 of 008). Outside cluster
  * mode a bitmap that does not have all slots (the flush of a node of a peer cluster, 008 C13) is the same, with a scan of
@@ -12401,6 +12421,7 @@ static void mvccApplyFlush(int dbid, uint64_t ts, int delete_keys, const unsigne
     int first = dbid < 0 ? 0 : dbid;
     int last = dbid < 0 ? server.dbnum - 1 : dbid;
     unsigned long deleted = 0;
+    list **doubts = zcalloc(sizeof(*doubts) * (last + 1));
     int notify = server.active_replica && server.multi_master && !server.mm_merging && !server.cluster_enabled && slots == NULL;
     ValkeyModuleMultiMasterFlushInfoV1 mfi = {VALKEYMODULE_MULTIMASTERFLUSHINFO_VERSION, dbid, !delete_keys, ts};
     if (notify) mvccFireMultiMasterFlushEvent(VALKEYMODULE_SUBEVENT_MULTIMASTER_FLUSH_START, &mfi);
@@ -12419,12 +12440,13 @@ static void mvccApplyFlush(int dbid, uint64_t ts, int delete_keys, const unsigne
 
         list *victims = listCreate();
         list *survivors = listCreate();
+        doubts[d] = listCreate();
         void *next;
         if (slots && server.cluster_enabled) {
             for (int slot = 0; slot < CLUSTER_SLOTS; slot++) {
                 if (!(slots[slot / 8] & (1 << (slot % 8))) || kvstoreHashtableSize(db->keys, slot) == 0) continue;
                 kvstoreHashtableIterator *it = kvstoreGetHashtableIterator(db->keys, slot, HASHTABLE_ITER_SAFE);
-                while (kvstoreHashtableIteratorNext(it, &next)) mvccFlushSortKey(d, objectGetKey((robj *)next), ts, victims, survivors);
+                while (kvstoreHashtableIteratorNext(it, &next)) mvccFlushSortKey(d, objectGetKey((robj *)next), ts, victims, survivors, doubts[d]);
                 kvstoreReleaseHashtableIterator(it);
             }
         } else {
@@ -12432,7 +12454,7 @@ static void mvccApplyFlush(int dbid, uint64_t ts, int delete_keys, const unsigne
             while (kvstoreIteratorNext(kvs_it, &next)) {
                 sds key = objectGetKey((robj *)next);
                 if (slots && !mmSlotsHas(slots, (int)keyHashSlot(key, (int)sdslen(key)))) continue;
-                mvccFlushSortKey(d, key, ts, victims, survivors);
+                mvccFlushSortKey(d, key, ts, victims, survivors, doubts[d]);
             }
             kvstoreIteratorRelease(kvs_it);
         }
@@ -12476,6 +12498,9 @@ static void mvccApplyFlush(int dbid, uint64_t ts, int delete_keys, const unsigne
     }
     mmListFlushed(dbid, slots, ts);
     mmOpsFlushed(dbid, slots, lazy);
+    for (int d = first; d <= last && d < server.dbnum; d++)
+        if (doubts[d]) mvccFlushDoubts(d, doubts[d]);
+    zfree(doubts);
     mmEpochFlushEnd();
     mvccClockRaise(ts);
     if (notify) mvccFireMultiMasterFlushEvent(VALKEYMODULE_SUBEVENT_MULTIMASTER_FLUSH_END, &mfi);
@@ -14152,6 +14177,14 @@ static int mvccAgesGet(const mvccKeyElems *e, const_sds name, mvccClock *c, char
     if (slot) return mvccAgesSlotClock(a, slot, c, buf);
     *c = a->old;
     return c->ts != 0;
+}
+
+/* Return 1 if the record of e has a write of the element name that is newer than ts. */
+static int mvccAgesNewer(const mvccKeyElems *e, const_sds name, uint64_t ts) {
+    char buf[CONFIG_RUN_ID_SIZE + 3];
+    mvccClock c;
+    uint64_t slot = mvccAgesSlotOf(e, name);
+    return slot && (!mvccAgesSlotClock(e->ages, slot, &c, buf) || c.ts > ts);
 }
 
 static void mvccGroupClocksRelease(mvccKeyElems *e);
@@ -15868,6 +15901,93 @@ static int mvccKeyTTLIsFresh(int dbid, robj *keyobj, uint64_t ts, const char *ti
     return mvccKeyIsFresh(dbid, keyobj, ts, tie_break);
 }
 
+static uint64_t mvccAgesOpsOf(sds mk);
+static int mvccAgesHasElement(robj *o, sds name);
+
+/* The value of a key that can have partial writes which its log does not show, NULL if there is none. */
+static robj *mvccOpsGoneValue(int dbid, robj *keyobj) {
+    if (dbid < 0 || !replicationMMRules() || (mmOpsGcMarkCount() == 0 && mvcc_ages.ops_gone == 0)) return NULL;
+    robj *o = dbFind(createDatabaseIfNeeded(dbid), objectGetVal(keyobj));
+    return o && (o->type == OBJ_STRING || o->type == OBJ_HASH || o->type == OBJ_ZSET) ? o : NULL;
+}
+
+/* The newest partial write of the key that its log does not show any more, 0 if there is none. */
+static uint64_t mvccKeyOpsGone(int dbid, robj *keyobj) {
+    robj *o = mvccOpsGoneValue(dbid, keyobj);
+    if (o == NULL) return 0;
+    mvccKeyElems *e = mvccGetKeyElems(dbid, keyobj, 0);
+    if (o->type != OBJ_STRING && mvccAgesValid(e)) return e->ages->top > e->ages->ops ? e->ages->top : e->ages->ops;
+    sds mk = mvccComposeKey(dbid, keyobj);
+    uint64_t ts = mvccAgesOpsOf(mk);
+    sdsfree(mk);
+    return ts;
+}
+
+/* A write with the clock ts is in doubt for the key: count it, and make the key a partial key from ts. */
+static void mvccNoteInDoubt(int dbid, robj *keyobj, uint64_t ts) {
+    mmOpsNoteInDoubt(keyobj, ts);
+    if (mvccPartialLocal(dbid, keyobj) >= ts) return;
+    sds mk = mvccComposeKey(dbid, keyobj);
+    mvccPartialSet(mk, ts);
+    sdsfree(mk);
+}
+
+/* A delete, a flush or an overwrite of a full key with the clock (ts, tie_break) comes, and the key has no newer full
+ * write. Return 1 if it is in doubt: the value has a newer partial write that left the log (a GC before all nodes had
+ * all frames: mvcc-tombstone-max-age, mvcc-tombstone-max-memory), so this node cannot apply it again after the write.
+ * The write then does not apply here, because it would remove the partial write, and the key is a partial key from the
+ * clock of the write (mvccPartialGet()): the other nodes have both writes. The convergence check finds the difference,
+ * and the merge of the repair gives the key the value of the peer. A write that is newer than all partial writes of the
+ * key is never in doubt. */
+static int mvccKeyInDoubt(int dbid, robj *keyobj, uint64_t ts, const char *tie_break) {
+    if (ts == 0 || mvccKeyOpsGone(dbid, keyobj) <= ts) return 0;
+    mvccKeyElems *e = mvccGetKeyElems(dbid, keyobj, 0);
+    robj *o = dbFind(createDatabaseIfNeeded(dbid), objectGetVal(keyobj));
+    if (o->type != OBJ_STRING && e ? !mvccClockIsNewer(ts, tie_break, &e->reset) : !mvccKeyIsFresh(dbid, keyobj, ts, tie_break)) return 0;
+    mvccNoteInDoubt(dbid, keyobj, ts);
+    return 1;
+}
+
+/* The clock at which a TTL write with the clock ts and the TTL when (ms) deletes its key or its field. */
+static uint64_t mvccExpireClockOf(long long when, uint64_t ts) {
+    uint64_t at = mmExpireClock(when);
+    return at > ts ? at : ts;
+}
+
+/* mvccKeyInDoubt() for a write of one element of a hash or a sorted set: HSET, HDEL, ZADD, ZREM and the others. */
+static int mvccElemInDoubt(int dbid, robj *keyobj, robj *elem, uint64_t ts) {
+    robj *o = ts ? mvccOpsGoneValue(dbid, keyobj) : NULL;
+    if (o == NULL || o->type == OBJ_STRING) return 0;
+    robj *dec = getDecodedObject(elem);
+    sds name = objectGetVal(dec);
+    mvccKeyElems *e = mvccGetKeyElems(dbid, keyobj, 0);
+    int doubt;
+    if (mvccAgesSlotOf(e, name))
+        doubt = mvccAgesNewer(e, name, ts);
+    else
+        doubt = (mvccAgesValid(e) ? e->ages->ops : mvccKeyOpsGone(dbid, keyobj)) > ts;
+    doubt = doubt && mvccAgesHasElement(o, name);
+    decrRefCount(dec);
+    if (doubt) mvccNoteInDoubt(dbid, keyobj, ts);
+    return doubt;
+}
+
+/* mvccKeyInDoubt() for the written keys of a command that writes full keys (SET, RESTORE, RENAME, ZUNIONSTORE and the
+ * others): 1 if it is in doubt for one of them. */
+static int mvccWriteInDoubt(struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break) {
+    if (mmOpsGcMarkCount() == 0 && mvcc_ages.ops_gone == 0) return 0;
+    getKeysResult result;
+    initGetKeysResult(&result);
+    int numkeys = getKeysFromCommandWithSpecs(cmd, argv, argc, GET_KEYSPEC_DEFAULT, &result);
+    int doubt = 0;
+    for (int i = 0; i < numkeys && !doubt; i++) {
+        int pos = result.keys[i].pos;
+        if (pos >= 0 && pos < argc && !(result.keys[i].flags & CMD_KEY_RO)) doubt = mvccKeyInDoubt(dbid, argv[pos], ts, tie_break);
+    }
+    getKeysFreeResult(&result);
+    return doubt;
+}
+
 static robj **mvccBuildFreshElementPayload(struct serverCommand **cmdp, robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break, int *out_argc) {
     struct serverCommand *cmd = *cmdp;
     *out_argc = 0;
@@ -15877,6 +15997,8 @@ static robj **mvccBuildFreshElementPayload(struct serverCommand **cmdp, robj **a
             mvccTtlHistoryAddOld(dbid, argv[1], ts, tie_break, mvccMetaCommandExpire(cmd, argv, argc));
             return NULL;
         }
+        long long when = mvccMetaCommandExpire(cmd, argv, argc);
+        if (when != -1 && mvccKeyInDoubt(dbid, argv[1], mvccExpireClockOf(when, ts), tie_break)) return NULL;
         *out_argc = argc;
         return cloneArgvWithRef(argv, argc);
     }
@@ -15892,11 +16014,15 @@ static robj **mvccBuildFreshElementPayload(struct serverCommand **cmdp, robj **a
     }
     int kept = 0;
     int fttl = mvccIsFieldTtlWrite(cmd);
+    int partial = cmd->group == COMMAND_GROUP_HASH || cmd->group == COMMAND_GROUP_SORTED_SET || cmd->group == COMMAND_GROUP_GEO;
+    long long when = fttl ? mvccFieldTtlWriteExpire(cmd, argv, argc) : 0;
+    uint64_t doubt_ts = !fttl ? ts : (when == EXPIRY_NONE ? 0 : mvccExpireClockOf(when, ts));
     for (int i = first; i + stride <= argc; i += stride) {
         if (e != NULL && !mvccClockIsNewer(ts, tie_break, fttl ? mvccFieldTtlClockOf(e, argv[i + elem_off]) : mvccGetElemClock(e, cmd, argv[i + elem_off])))
             continue;
         if (e != NULL && !mvccClockIsNewer(ts, tie_break, &e->reset)) continue;
         if (e == NULL && !mvccKeyIsFresh(dbid, argv[1], ts, tie_break)) continue;
+        if (partial && mvccElemInDoubt(dbid, argv[1], argv[i + elem_off], doubt_ts)) continue;
         for (int j = 0; j < stride; j++) {
             out[n] = argv[i + j];
             incrRefCount(out[n++]);
@@ -16548,6 +16674,7 @@ static int mvccApplyLostTypeConflict(int dbid, robj *keyobj, uint64_t ts, const 
 /* DEL and UNLINK with LWW for each key. A key that is newer than the delete stays, but its element writes that are older than the delete go.
  * A fresh delete of a list key that this node does not have (a delete of another node came first) is a reset of the
  * list state: a list insert that is older than the delete and comes later does not make the key again.
+ * A key that the delete is in doubt for stays (mvccKeyInDoubt()).
  * *changed is 1 if the old delete of a key that is not fresh changed it (mvccApplyOldKeyDelete()). */
 static robj **mvccBuildFreshDeletePayload(robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break, int *out_argc, int *changed) {
     robj **out = zmalloc(sizeof(robj *) * argc);
@@ -16557,6 +16684,7 @@ static robj **mvccBuildFreshDeletePayload(robj **argv, int argc, int dbid, uint6
     *changed = 0;
     serverDb *db = createDatabaseIfNeeded(dbid);
     for (int i = 1; i < argc; i++) {
+        if (mvccKeyInDoubt(dbid, argv[i], ts, tie_break)) continue;
         if (mvccKeyIsFresh(dbid, argv[i], ts, tie_break)) {
             if (dbFind(db, objectGetVal(argv[i])) == NULL) mmListApplyOldDelete(dbid, argv[i], ts, tie_break);
             out[n] = argv[i];
@@ -20962,6 +21090,8 @@ static void mvccMergeFieldTtls(int dbid, robj *keyobj, mvccKeyElems *pe, mvccKey
  * does not have and has no clock of is then no removed element (mvccMergePartialElem()).
  * An element that one side does not have and has no clock of: mmAwayElemLost() tells if that side deleted it, or never had
  * its last write. A deleted element of this node goes later, after a save (mmAwayElemFound()).
+ * A side that has an element of a hash or a sorted set with a write in its record (mvccAges) that is newer than the clock
+ * of the deleted element of the other side keeps it: the other side did not get that write.
  * An element that comes from the peer gets its clock here, so the record of the local elements without a clock (mvccAges)
  * stays valid, also with a newer reset clock. Only an element without a clock (add-wins) makes it not valid.
  * With mm-set-conflict add-wins, peer and local can both be NULL (mvccMergeSeenTombstones()).
@@ -21042,6 +21172,10 @@ static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long pe
             int side = mvccMergePartialElem(&pp, &lp);
             if (side) peer_wins = side > 0;
         }
+        if (ops && pe_de && !mvccHasElement(peer, name) && mvccAgesNewer(le, name, pc->ts) && mvccHasElement(local, name))
+            peer_wins = 0;
+        else if (ops && le_de && !mvccHasElement(local, name) && mvccAgesNewer(pe, name, lc->ts) && mvccHasElement(peer, name))
+            peer_wins = 1;
         int seen = add_wins ? mvccMergeSeenRemove(peer, local, name, pe_de ? pc : NULL, pc->ts, le_de ? lc : NULL, lc->ts) : 0;
         if (seen) peer_wins = seen > 0;
         if (away_mk && pe_de == NULL && mvccHasElement(local, name) && !mvccHasElement(peer, name)) {
@@ -23129,7 +23263,7 @@ static robj **mvccBuildFreshMsetPayload(struct serverCommand *cmd, robj **argv, 
     }
 
     for (int i = first; i + 1 < end; i += 2) {
-        if (!mvccKeyIsFresh(dbid, argv[i], ts, tie_break)) continue;
+        if (!mvccKeyIsFresh(dbid, argv[i], ts, tie_break) || mvccKeyInDoubt(dbid, argv[i], ts, tie_break)) continue;
         subset[next++] = argv[i];
         incrRefCount(subset[next - 1]);
         subset[next++] = argv[i + 1];
@@ -37299,6 +37433,8 @@ static int rreplayApplyPayloadLWW(client *c, struct serverCommand *payload_cmd, 
         int ttl_applied = mvccApplyStaleStringTTL(c, payload_cmd, payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break);
         exec_payload_argv = mvccBuildFreshMsetPayload(payload_cmd, payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break, &exec_payload_argc);
         if (exec_payload_argv == NULL) return ttl_applied || conflict_changed ? RREPLAY_APPLY_RELAY : (lost ? rreplayUnchangedResult() : RREPLAY_APPLY_STALE);
+    } else if (mvcc_ts > 0 && dbid >= 0 && !mmListIsOp(payload_cmd) && mvccWriteInDoubt(payload_cmd, payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break)) {
+        return conflict_changed ? RREPLAY_APPLY_RELAY : rreplayUnchangedResult();
     } else if (!mmListIsOp(payload_cmd) && !mvccCommandIsFresh(payload_cmd, payload_argv, payload_argc, dbid, mvcc_ts, replay_tie_break) &&
                !(list_saved = mvccOldWriteSave(payload_cmd, payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break)) &&
                !(repair = mvccSequenceWriteIsConcurrent(payload_cmd, payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break))) {
@@ -41188,11 +41324,7 @@ static robj *mmAwayValue(sds mk, int *dbid, robj **keyobj) {
  * key or in the record of its entry e. */
 static int mmAwayOpAfter(int dbid, robj *keyobj, const mvccKeyElems *e, sds name, uint64_t ts) {
     const char *tie_break;
-    char buf[CONFIG_RUN_ID_SIZE + 3];
-    mvccClock age;
-    uint64_t slot = mvccAgesSlotOf(e, name);
-    if (mmOpsNewestWrite(dbid, keyobj, name, &tie_break) > ts) return 1;
-    return slot && (!mvccAgesSlotClock(e->ages, slot, &age, buf) || age.ts > ts);
+    return mmOpsNewestWrite(dbid, keyobj, name, &tie_break) > ts || mvccAgesNewer(e, name, ts);
 }
 
 /* Note the elements of the local key k->mk that the peer deleted, in k: with side, those that the peer had

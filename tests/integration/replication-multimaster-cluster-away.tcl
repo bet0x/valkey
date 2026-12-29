@@ -246,6 +246,62 @@ mm_start_two_clusters 2 1 2 1 {tags {"repl external:skip cluster"}} {
     }
     }
 
+    test "MM cluster away: an old delete, flush or overwrite does not remove a newer partial write that the GC removed from the log" {
+        foreach tag $tags n $A {
+            foreach k {del set flush} {
+                R $n SET "{$tag}doubt:$k" 1
+                R $n HSET "{$tag}doubth:$k" f 1 g 1
+                R $n ZADD "{$tag}doubtz:$k" 1 f 1 g
+            }
+        }
+        wait_for_condition 100 100 {[mmca_equal $A $B]} else {fail "the keys did not reach cluster B"}
+        after 2100
+        mmca_cut {0 1 2} {3 4 5}
+        foreach i [concat $A $B] {R $i CONFIG SET rreplay-pending-max-entries 0}
+        R 1 FLUSHALL
+        R 0 DEL "{$tag0}doubt:del" "{$tag0}doubth:del" "{$tag0}doubtz:del"
+        R 0 SET "{$tag0}doubt:set" 100
+        R 0 HSET "{$tag0}doubth:set" f 100
+        R 0 ZADD "{$tag0}doubtz:set" 100 f
+        after 50
+        foreach {tag n ks} [list $tag0 3 {del set} $tag1 4 flush] {
+            foreach k $ks {
+                R $n INCRBY "{$tag}doubt:$k" 5
+                R $n HINCRBY "{$tag}doubth:$k" f 5
+                R $n ZINCRBY "{$tag}doubtz:$k" 5 f
+            }
+        }
+        mmca_gc [concat $A $B]
+        foreach i $B {
+            wait_for_condition 100 100 {[s -$i mm_ops_entries] == 0} else {fail "[s -$i mm_ops_entries] entries in the logs"}
+        }
+        foreach tag $tags n $A {R $n SET "{$tag}doubt:last" 1}
+        mmca_heal {0 1 2} {3 4 5}
+        wait_for_condition 300 100 {[R 3 GET "{$tag0}doubt:last"] eq {1} && [R 4 GET "{$tag1}doubt:last"] eq {1}} else {fail "no frames of cluster A"}
+        assert_equal {6 6 6 6 6} [list [R 3 GET "{$tag0}doubt:del"] [R 3 HGET "{$tag0}doubth:del" f] [R 3 HGET "{$tag0}doubth:set" f] \
+            [R 3 GET "{$tag0}doubt:set"] [R 4 GET "{$tag1}doubt:flush"]]
+        foreach i [concat $A $B] {R $i CONFIG SET mm-divergence-repair yes}
+        set want {5 {f 5} {f 5} 105 {f 105 g 1} {g 1 f 105} 5 {f 5} {f 5} 0}
+        foreach side {{0 1} {3 4}} {
+            lassign $side n0 n1
+            wait_for_condition 400 100 {[set doubt_values($n0) [concat [lmap {n tag t k} [list \
+                $n0 $tag0 doubt del $n0 $tag0 doubth del $n0 $tag0 doubtz del \
+                $n0 $tag0 doubt set $n0 $tag0 doubth set $n0 $tag0 doubtz set \
+                $n1 $tag1 doubt flush $n1 $tag1 doubth flush $n1 $tag1 doubtz flush] {
+                    switch $t {
+                        doubt {R $n GET "{$tag}$t:$k"}
+                        doubth {lsort -stride 2 [R $n HGETALL "{$tag}$t:$k"]}
+                        doubtz {R $n ZRANGE "{$tag}$t:$k" 0 -1 WITHSCORES}
+                    }
+                }] [R $n1 EXISTS "{$tag1}doubt:del"]]] eq $want} else {
+                fail "node $n0 and $n1: $doubt_values($n0), not $want"
+            }
+        }
+        assert {[s -3 mm_ops_in_doubt] >= 6 && [s -4 mm_ops_in_doubt] >= 3}
+        mmca_converged $A $B
+        foreach i [concat $A $B] {R $i CONFIG SET mm-divergence-repair no}
+    }
+
     test "MM cluster away: after a restart of a node of each cluster with a clean shutdown (RDB, AOF), the deleted keys stay deleted" {
         # Node 1 starts from its RDB, node 4 from its AOF with the mark of a clean shutdown.
         R 4 CONFIG SET appendonly yes

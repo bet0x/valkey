@@ -230,6 +230,8 @@ static struct {
     unsigned long long key_rewinds;
     unsigned long long undone;
     unsigned long long lost;
+    unsigned long long in_doubt;
+    time_t in_doubt_log;
     unsigned long long gc_removed;
     unsigned long long commuted;
     unsigned long long scanned;
@@ -6550,6 +6552,19 @@ uint64_t mmOpsGcMark(const char *mvcc_key, size_t len) {
     return de ? dictGetUnsignedIntegerVal(de) : 0;
 }
 
+/* A delete or an overwrite of a peer with the clock ts does not apply to key: the value has a newer partial write that
+ * its log does not show (mvccKeyInDoubt() in replication.c). At most one log line each second. */
+void mmOpsNoteInDoubt(robj *key, uint64_t ts) {
+    mmo.in_doubt++;
+    if (mmo.in_doubt_log == server.unixtime) return;
+    mmo.in_doubt_log = server.unixtime;
+    sds name = server.hide_user_data_from_log ? sdsnew("*redacted*") : sdscatrepr(sdsempty(), objectGetVal(key), sdslen(objectGetVal(key)));
+    serverLog(LL_WARNING,
+              "A delete or an overwrite of a peer (clock %llu) does not apply to the key %.200s: the key has a newer partial write that the GC removed from its log. The next repair with the peer gives the key its value (mm_ops_in_doubt %llu).",
+              (unsigned long long)ts, name, mmo.in_doubt);
+    sdsfree(name);
+}
+
 unsigned long mmOpsGcMarkCount(void) {
     return mmo.marks ? dictSize(mmo.marks) : 0;
 }
@@ -7156,6 +7171,7 @@ char *mmOpsInfo(char *info) {
                         "mm_ops_key_rewinds:%llu\r\n"
                         "mm_ops_undone:%llu\r\n"
                         "mm_ops_lost:%llu\r\n"
+                        "mm_ops_in_doubt:%llu\r\n"
                         "mm_ops_gc_removed:%llu\r\n"
                         "mm_ops_commuted:%llu\r\n"
                         "mm_ops_scanned:%llu\r\n"
@@ -7189,7 +7205,7 @@ char *mmOpsInfo(char *info) {
                         "mm_ops_noanykey_breaks:%llu\r\n"
                         "mm_ops_old_checks:%llu\r\n"
                         "mm_ops_slot_dropped_frames:%llu\r\n",
-                        mmOpsKeyCount(), mmo.entries, mmo.rewinds, mmo.key_rewinds, mmo.undone, mmo.lost, mmo.gc_removed, mmo.commuted, mmo.scanned, mmo.folds,
+                        mmOpsKeyCount(), mmo.entries, mmo.rewinds, mmo.key_rewinds, mmo.undone, mmo.lost, mmo.in_doubt, mmo.gc_removed, mmo.commuted, mmo.scanned, mmo.folds,
                         mmo.folded, (unsigned long long)mmo.gc_floor, mmo.summed, mmo.batches, mmo.batched, mmo.key_folds,
                         mmo.folds_below_floor, mmOpsGcMarkCount(), mmo.pending ? listLength(mmo.pending) : 0UL, mmo.held_keys,
                         mmo.holds, mmo.key_folds_direct, mmo.peer_folds_direct, mmo.emits_skipped,

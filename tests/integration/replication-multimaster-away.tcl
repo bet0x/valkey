@@ -636,6 +636,158 @@ mma_mesh 2 [list rreplay-pending-max-entries 10 multi-master-flow-control no mm-
 }
 }
 
+# The deletes and overwrites of a node while the frames wait in the queue: the type of the key, the command, and the value
+# after it and a later partial write of 5 (field f) of the other node. Before it, a string has 1, and f and g have 1.
+set mma_old_writes {
+    del       str  {$n del $k}                      5
+    unlink    str  {$n unlink $k}                   5
+    expire    str  {$n pexpire $k 1}                5
+    getdel    str  {$n getdel $k}                   5
+    set       str  {$n set $k 100}                  105
+    setex     str  {$n set $k 100 ex 1000}          105
+    mset      str  {$n mset $k 100 other:$k 1}      105
+    copy      str  {$n copy src:str $k replace}     105
+    rename    str  {$n copy src:str tmp:$k; $n rename tmp:$k $k} 105
+    del       hash {$n del $k}                      {f 5}
+    unlink    hash {$n unlink $k}                   {f 5}
+    expire    hash {$n pexpire $k 1}                {f 5}
+    hdel      hash {$n hdel $k f}                   {f 5 g 1}
+    hset      hash {$n hset $k f 100}               {f 105 g 1}
+    hpexpire  hash {$n hpexpire $k 1 fields 1 f}    {f 5 g 1}
+    copy      hash {$n copy src:hash $k replace}    {f 105}
+    del       zset {$n del $k}                      {f 5}
+    unlink    zset {$n unlink $k}                   {f 5}
+    expire    zset {$n pexpire $k 1}                {f 5}
+    zrem      zset {$n zrem $k f}                   {f 5 g 1}
+    zadd      zset {$n zadd $k 100 f}               {f 105 g 1}
+    zunion    zset {$n zunionstore $k 1 src:zset}   {f 105}
+}
+
+proc mma_doubt_value {n type k} {
+    switch $type {
+        str {return [$n get $k]}
+        hash {return [lsort -stride 2 [$n hgetall $k]]}
+        zset {
+            set v {}
+            foreach {m score} [$n zrange $k 0 -1 withscores] {lappend v $m $score}
+            return [lsort -stride 2 $v]
+        }
+    }
+}
+
+proc mma_doubt_make {n type k} {
+    switch $type {
+        str {$n set $k 1}
+        hash {$n hset $k f 1 g 1}
+        zset {$n zadd $k 1 f 1 g}
+    }
+}
+
+proc mma_doubt_add {n type k} {
+    switch $type {
+        str {$n incrby $k 5}
+        hash {$n hincrby $k f 5}
+        zset {$n zincrby $k 5 f}
+    }
+}
+
+# The GC of the returning node passed the partial writes that it did during the outage, and no frame was lost: the
+# deletes and the overwrites of the other node come after it, and they are older. The GC of the other node removed their
+# clocks, so after the heal only the returning node could have the clock of a delete.
+if {[mm_net_supported]} {
+start_server {tags {"repl external:skip"} overrides {save {} appendonly yes active-replica yes multi-master yes}} {
+mma_mesh 2 {repl-backlog-size 10mb rreplay-pending-max-entries 10000 mm-divergence-repair yes} {
+    lassign $nodes A P
+    set R [srv [expr {-$size}] client]
+    $P config set appendonly yes
+    waitForBgrewriteaof $P
+    $R replicaof {*}[mm_net_addr $net 1]
+
+    test "MM away: an old delete, expire, flush or overwrite does not remove a newer partial write that the GC removed from the log" {
+        $A set src:str 100
+        $A hset src:hash f 100
+        $A zadd src:zset 100 f
+        foreach {op type cmd want} $mma_old_writes {foreach i {1 2 3} {mma_doubt_make $A $type $op:$type:$i}}
+        foreach type {str hash zset} {
+            mma_doubt_make $A $type seen:$type
+            mma_doubt_add $P $type seen:$type
+            $A select 5
+            mma_doubt_make $A $type flush:$type
+            mma_doubt_make $A $type flushed:$type
+            $A select 9
+        }
+        wait_for_condition 100 100 {[mma_equal $nodes] && [status $R mm_digest] eq [status $P mm_digest]} else {fail "no convergence before the cut"}
+        after 1100
+        mm_net_cut $net {1} {0} reject
+        wait_for_condition 100 100 {[status $P master_link_status] eq {down}} else {fail "the link is up"}
+        set n $A
+        foreach {op type cmd want} $mma_old_writes {foreach i {1 2 3} {
+            set k $op:$type:$i
+            eval $cmd
+        }}
+        foreach type {str hash zset} {$A del seen:$type}
+        $A select 5
+        $A flushdb
+        $A select 9
+        after 50
+        foreach {op type cmd want} $mma_old_writes {foreach i {1 2 3} {mma_doubt_add $P $type $op:$type:$i}}
+        $P select 5
+        foreach type {str hash zset} {mma_doubt_add $P $type flush:$type}
+        $P select 9
+        foreach n $nodes {$n config set mvcc-tombstone-max-age 2}
+        wait_for_condition 100 100 {[status $P mm_ops_entries] == 0 && [status $A mvcc_tombstones] == 0} else {
+            fail "[status $P mm_ops_entries] entries in the logs, [status $A mvcc_tombstones] tombstones"
+        }
+        foreach n $nodes {$n config set mvcc-tombstone-max-age 86400}
+        $A set last a
+        $P set lastp p
+        mm_net_heal $net
+        wait_for_condition 300 100 {[$P get last] eq {a} && [$A get lastp] eq {p}} else {fail "no frames after the cut"}
+        foreach type {str hash zset} {assert_equal 0 [$P exists seen:$type]}
+        $P select 5
+        foreach type {str hash zset} {assert_equal 0 [$P exists flushed:$type]}
+        $P select 9
+        wait_for_condition 300 100 {[mma_equal $nodes] && [status $P mm_content_digest] eq [status $A mm_content_digest]} else {fail "no convergence"}
+        set bad {}
+        foreach {op type cmd want} $mma_old_writes {foreach i {1 2 3} {foreach n $nodes {
+            set v [mma_doubt_value $n $type $op:$type:$i]
+            if {$v ne $want} {lappend bad "$op:$type:$i $v, not $want"}
+        }}}
+        foreach n $nodes {$n select 5}
+        foreach type {str hash zset} {
+            set v [mma_doubt_value $A $type flush:$type]
+            if {$v ne [mma_doubt_value $P $type flush:$type] || $v ni {5 {f 5}}} {lappend bad "flush:$type $v, [mma_doubt_value $P $type flush:$type]"}
+        }
+        foreach n $nodes {$n select 9}
+        assert_equal {} $bad
+        assert_morethan [status $P mm_ops_in_doubt] 0
+    }
+
+    test "MM away: the repair of the writes in doubt runs one time, and a plain replica and the AOF have the same data" {
+        set repairs [lmap n $nodes {status $n mm_divergence_repairs}]
+        set doubts [status $P mm_ops_in_doubt]
+        wait_for_condition 100 100 {[$R debug digest] eq [$P debug digest] && [status $R mm_digest] eq [status $P mm_digest]} else {fail "the replica has other data than its primary"}
+        after 6000
+        assert_equal $repairs [lmap n $nodes {status $n mm_divergence_repairs}]
+        assert_equal $doubts [status $P mm_ops_in_doubt]
+        set before [$P debug digest]
+        $P debug loadaof
+        assert_equal $before [$P debug digest]
+    }
+
+    test "MM away: a delete that is newer than the partial writes that the GC removed applies" {
+        foreach type {str hash zset} {foreach i {1 2} {mma_doubt_add $P $type del:$type:$i}}
+        wait_for_condition 100 100 {[mma_equal $nodes]} else {fail "no convergence"}
+        $P config set mvcc-tombstone-max-age 2
+        wait_for_condition 100 100 {[status $P mm_ops_entries] == 0} else {fail "[status $P mm_ops_entries] entries in the logs"}
+        foreach type {str hash zset} {$A del del:$type:1 del:$type:2}
+        wait_for_condition 100 100 {[$P exists del:str:1 del:str:2 del:hash:1 del:hash:2 del:zset:1 del:zset:2] == 0} else {fail "the deletes did not apply"}
+        assert_equal $doubts [status $P mm_ops_in_doubt]
+    }
+}
+}
+}
+
 # The node with the old RDB has a GC cutoff above the writes that it lost.
 set mma_overrides {active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 mvcc-tombstone-max-age 2 save {} mm-divergence-confirm-time 2}
 start_server [list tags {"repl external:skip"} overrides $mma_overrides] {
