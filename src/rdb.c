@@ -1411,7 +1411,7 @@ ssize_t rdbSaveAuxFieldStrInt(rio *rdb, char *key, long long val) {
 typedef struct mvccPersistEntry {
     sds key;
     uint64_t ts;
-    const char *tie_break;
+    dictEntry *de;
 } mvccPersistEntry;
 
 static int mvccPersistKeyCompare(sds a, sds b) {
@@ -1696,10 +1696,10 @@ static int rdbSaveInfoAddMVCCKeyClock(rdbSaveInfo *rsi, const char *key, size_t 
     return replicationMMKeyClockLoadAdd(rsi->mvcc_key_clock, key, len, ts);
 }
 
-/* Set the tie-break of a key clock of an RDB in the key clocks of the load. Return the tie-break in the table. */
-static const char *rdbSaveInfoSetMVCCKeyTieBreak(rdbSaveInfo *rsi, const char *key, size_t len, const char *tb, size_t tblen) {
-    if (rdbSaveInfoEnsureMVCCClockMap(rsi) != C_OK) return NULL;
-    return replicationMMKeyClockLoadTieBreak(rsi->mvcc_key_clock, key, len, tb, tblen);
+/* Set the tie-break of a key clock of an RDB in the key clocks of the load. */
+static void rdbSaveInfoSetMVCCKeyTieBreak(rdbSaveInfo *rsi, const char *key, size_t len, const char *tb, size_t tblen) {
+    if (rdbSaveInfoEnsureMVCCClockMap(rsi) != C_OK) return;
+    replicationMMKeyClockLoadTieBreak(rsi->mvcc_key_clock, key, len, tb, tblen);
 }
 
 /* Load an AUX field "mvcc-kc-<n>" (a batch of key clocks, see mvccKcBatchAdd()). Return C_ERR if it is not valid.
@@ -1730,8 +1730,8 @@ static int rdbLoadMVCCKeyClockBatch(rdbSaveInfo *rsi, sds raw) {
         if (ts > MVCC_CLOCK_MAX) return rdbBadMVCCClockBin("mvcc-kc", ts);
         if (ts > rsi->mvcc_clock) rsi->mvcc_clock = ts;
         int added;
-        const char *tie_break = replicationMMKeyClockLoadEntry(rsi->mvcc_key_clock, p, keylen, ts, tb ? p + keylen : NULL,
-                                                               tblen, &added, bulk ? &term : NULL);
+        int fold = replicationMMKeyClockLoadEntry(rsi->mvcc_key_clock, p, keylen, ts, tb ? p + keylen : NULL, tblen, &added,
+                                                  bulk ? &term : NULL);
         if (bulk && (!added || ts == 0)) {
             rsi->mvcc_kc_no_bulk = 1;
             bulk = 0;
@@ -1739,7 +1739,7 @@ static int rdbLoadMVCCKeyClockBatch(rdbSaveInfo *rsi, sds raw) {
         if (bulk) {
             rsi->mvcc_kc_digest ^= term;
             if (!replicationMMGcRemoves(ts)) rsi->mvcc_kc_kept++;
-            if (tie_break && tie_break[0] == '~') {
+            if (fold) {
                 if (rsi->mvcc_kc_folds == NULL) {
                     rsi->mvcc_kc_folds = listCreate();
                     listSetFreeMethod(rsi->mvcc_kc_folds, sdsfreeVoid);
@@ -1997,7 +1997,7 @@ static int rdbSaveMMInfoAuxFields(rio *rdb, int rdbflags, rdbSaveInfo *rsi) {
             entries[n++] = (mvccPersistEntry){
                 .key = mvcc_key,
                 .ts = *clockp,
-                .tie_break = replicationMMKeyClockEntryTieBreak(de),
+                .de = de,
             };
         }
 
@@ -2006,10 +2006,12 @@ static int rdbSaveMMInfoAuxFields(rio *rdb, int rdbflags, rdbSaveInfo *rsi) {
         mvccKcBatch batch = {.body = sdsempty(), .id = 0};
         int rc = 0;
         for (unsigned long i = 0; i < n && rc != -1; i++) {
+            mvccTieBuf tie_buf;
+            const char *tie_break = replicationMMKeyClockEntryTieBreak(entries[i].de, &tie_buf);
             if (rsi->mvcc_kc_compat)
-                rc = mvccSaveKeyClockCompat(rdb, i, entries[i].key, entries[i].ts, entries[i].tie_break);
+                rc = mvccSaveKeyClockCompat(rdb, i, entries[i].key, entries[i].ts, tie_break);
             else
-                rc = mvccKcBatchAdd(rdb, &batch, entries[i].key, entries[i].ts, entries[i].tie_break);
+                rc = mvccKcBatchAdd(rdb, &batch, entries[i].key, entries[i].ts, tie_break);
         }
         if (rc != -1) rc = mvccKcBatchFlush(rdb, &batch);
         sdsfree(batch.body);

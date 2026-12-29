@@ -3712,7 +3712,7 @@ static int mvccApplyOldKeyDelete(int dbid, robj *keyobj, uint64_t ts, const char
 static int mvccApplyLostTypeConflict(int dbid, robj *keyobj, uint64_t ts, const char *tie_break, long long ttl);
 static long long mvccWriteTTL(struct serverCommand *cmd, robj **argv, int argc, uint64_t key_flags, uint64_t ts);
 #define MVCC_TTL_KEEP (LLONG_MIN + 1)
-static void mvccGetValueClock(int dbid, robj *keyobj, uint64_t *ts, char **tie_break);
+static void mvccGetValueClock(int dbid, robj *keyobj, uint64_t *ts, char **tie_break, mvccTieBuf *buf);
 static int mvccKeyIsFresh(int dbid, robj *keyobj, uint64_t ts, const char *tie_break);
 static void mvccMergeTypeConflictsAfterLoad(void);
 static void mvccMergeDiscardPending(void);
@@ -3741,16 +3741,20 @@ static void mvccGcFeedReplicas(void);
 static void mvccGcFeedUpdate(void);
 static void mvccSlotStateCron(void);
 
+/* A tie-break in a key clock table: 0 (none), the compact form of "<origin>:<replay id>" (mvccTieCompact()), or a
+ * pointer to a shared string (mvccTie) for each other tie-break. */
+typedef uint64_t mvccTieRef;
+
 /* One entry of a key clock table (server.mvcc_key_clock, and the key clock tables of a load): the key clock and the
  * tie-break of one composed key in one allocation, with the entry of the table (de: the key is the composed key in
  * name, the value points to clock), the hash of the composed key for the digest, and the composed key. has_clock: the
- * key has a key clock (the clock can be 0 in the tables of a load); tie_break: a shared tie-break (mvccTieShare()) or
- * NULL. An entry without a key clock and without a tie-break is removed. */
+ * key has a key clock (the clock can be 0 in the tables of a load); tie: its tie-break (mvccTieShare()) or 0.
+ * An entry without a key clock and without a tie-break is removed. */
 typedef struct mvccKeyClockEntry {
     dictEntry de;
     uint64_t clock;
     uint64_t key_hash;
-    char *tie_break;
+    mvccTieRef tie;
     unsigned char has_clock;
     char name[];
 } mvccKeyClockEntry;
@@ -3764,13 +3768,14 @@ typedef struct mvccKeyClockCounts {
 static mvccKeyClockEntry *mvccKcFind(dict *d, const sds mk);
 static mvccKeyClockEntry *mvccKcGet(dict *d, const char *mk, size_t len);
 static void mvccKcSetClock(dict *d, mvccKeyClockEntry *e, uint64_t ts);
-static void mvccKcTakeTie(dict *d, mvccKeyClockEntry *e, char *shared);
-static void mvccKcCopyTie(dict *d, mvccKeyClockEntry *e, char *shared);
+static void mvccKcTakeTie(dict *d, mvccKeyClockEntry *e, mvccTieRef tie);
+static void mvccKcCopyTie(dict *d, mvccKeyClockEntry *e, mvccTieRef tie);
 static int mvccKcDelete(dict *d, const sds mk);
 static mvccKeyClockEntry *mvccKcPop(dict *d, const sds mk);
 static void mvccKcInsert(dict *d, mvccKeyClockEntry *e);
 static void mvccKcEmpty(dict *d);
 static uint64_t mvccKcTerm(const mvccKeyClockEntry *e);
+static char *mvccTieStr(mvccTieRef ref, mvccTieBuf *buf);
 static int mvccKcMadeOver(const mvccKeyClockEntry *e);
 static uint64_t mvccKcWindow(const mvccKeyClockEntry *e);
 
@@ -3780,10 +3785,10 @@ static inline mvccKeyClockEntry *mvccKcClock(dict *d, const sds mk) {
     return e && e->has_clock ? e : NULL;
 }
 
-/* The tie-break of the composed key mk, or NULL. */
-static inline char *mvccKcTie(dict *d, const sds mk) {
+/* The tie-break of the composed key mk (mvccTieStr()), or NULL. */
+static inline char *mvccKcTie(dict *d, const sds mk, mvccTieBuf *buf) {
     mvccKeyClockEntry *e = d ? mvccKcFind(d, mk) : NULL;
-    return e ? e->tie_break : NULL;
+    return e ? mvccTieStr(e->tie, buf) : NULL;
 }
 
 /* The keys of a stamped write and the key clock of each key for its window in the epoch digest after the stamp
@@ -3832,7 +3837,7 @@ static void mvccApplyRdbState(const rdbSaveInfo *rsi, int lazy) {
         sds key = dictGetKey(de);
         mvccKeyClockEntry *dst = mvccKcGet(server.mvcc_key_clock, key, sdslen(key));
         if (!dst->has_clock || src->clock > dst->clock) mvccKcSetClock(server.mvcc_key_clock, dst, src->clock);
-        if (src->tie_break) mvccKcCopyTie(server.mvcc_key_clock, dst, src->tie_break);
+        if (src->tie) mvccKcCopyTie(server.mvcc_key_clock, dst, src->tie);
         mvccClockRaise(src->clock);
     }
     mvccLoadRdbElemsAndFlush(rsi, 0);
@@ -10883,7 +10888,7 @@ static void mvccSlotSetDelete(hashtable **sets, sds mvcc_key) {
     }
 }
 
-/* A shared tie-break: a reference count, the hash of the tie-break for the digest, the mark of
+/* A shared tie-break that has no compact form (mvccTieCompact()): a reference count, the hash of the tie-break for the digest, the mark of
  * mvccTieBreakMadeOver(), and the string. The keys of one frame have one tie-break, so their key clock entries share
  * one copy and its hash. The count changes atomically: the lazy free thread can free a key clock table of a load. */
 typedef struct mvccTie {
@@ -10893,42 +10898,137 @@ typedef struct mvccTie {
     char s[];
 } mvccTie;
 
-static mvccTie *mvccTieOf(const char *s) {
-    return (mvccTie *)(void *)(s - offsetof(mvccTie, s));
+/* The compact form of a tie-break "<origin>:<replay id>", which almost all writes have: bit 0 is 1, then the index of the
+ * origin in mvcc_tie_origins and the replay id. Each write has its own replay id, so a string for each write costs more
+ * memory than the clock. The string of the compact form (mvccTieStr()) has the same bytes as the tie-break, so the order
+ * of the tie-breaks (strcmp()) and their hashes in the digests do not change. */
+#define MVCC_TIE_COMPACT 1ULL
+#define MVCC_TIE_ORIGIN_SHIFT 2
+#define MVCC_TIE_ORIGIN_BITS 10
+#define MVCC_TIE_ORIGINS (1 << MVCC_TIE_ORIGIN_BITS)
+#define MVCC_TIE_ID_SHIFT (MVCC_TIE_ORIGIN_SHIFT + MVCC_TIE_ORIGIN_BITS)
+#define MVCC_TIE_ID_MAX (UINT64_MAX >> MVCC_TIE_ID_SHIFT)
+
+/* The origins of the compact tie-breaks (id, without a NUL byte) and an open addressing table of their indexes (slot:
+ * index + 1, 0 is free). An origin stays until the process ends. Main thread only. */
+static struct {
+    int count;
+    int last;
+    uint16_t slot[MVCC_TIE_ORIGINS * 2];
+    char id[MVCC_TIE_ORIGINS][CONFIG_RUN_ID_SIZE];
+} mvcc_tie_origins;
+
+/* The index of an origin, added if it is new, or -1 if the table is full. */
+static int mvccTieOriginIndex(const char *origin) {
+    if (mvcc_tie_origins.count && !memcmp(mvcc_tie_origins.id[mvcc_tie_origins.last], origin, CONFIG_RUN_ID_SIZE))
+        return mvcc_tie_origins.last;
+    unsigned int mask = MVCC_TIE_ORIGINS * 2 - 1;
+    unsigned int h = siphash((const uint8_t *)origin, CONFIG_RUN_ID_SIZE, mm_digest_seed) & mask;
+    for (; mvcc_tie_origins.slot[h]; h = (h + 1) & mask) {
+        int i = mvcc_tie_origins.slot[h] - 1;
+        if (!memcmp(mvcc_tie_origins.id[i], origin, CONFIG_RUN_ID_SIZE)) return mvcc_tie_origins.last = i;
+    }
+    if (mvcc_tie_origins.count == MVCC_TIE_ORIGINS) return -1;
+    int i = mvcc_tie_origins.count++;
+    memcpy(mvcc_tie_origins.id[i], origin, CONFIG_RUN_ID_SIZE);
+    mvcc_tie_origins.slot[h] = i + 1;
+    return mvcc_tie_origins.last = i;
 }
 
-static void mvccTieRelease(char *s) {
-    if (s == NULL) return;
-    mvccTie *t = mvccTieOf(s);
-    if (atomic_fetch_sub_explicit(&t->refcount, 1, memory_order_acq_rel) == 1) zfree(t);
+/* The compact form of the tie-break s of len bytes, or 0 if it has none: another form than an origin of
+ * CONFIG_RUN_ID_SIZE bytes, ':' and a decimal number without leading zeros (an expire, a fold "~", a mark
+ * MVCC_TIE_MADE_OVER), a replay id above MVCC_TIE_ID_MAX, or no place for the origin. */
+static mvccTieRef mvccTieCompact(const char *s, size_t len) {
+    const size_t start = CONFIG_RUN_ID_SIZE + 1;
+    if (len <= start || len > start + 16 || s[CONFIG_RUN_ID_SIZE] != ':' || s[0] == '~') return 0;
+    if (s[start] == '0' && len > start + 1) return 0;
+    uint64_t id = 0;
+    for (size_t i = start; i < len; i++) {
+        if (s[i] < '0' || s[i] > '9') return 0;
+        id = id * 10 + (uint64_t)(s[i] - '0');
+    }
+    if (id > MVCC_TIE_ID_MAX) return 0;
+    int origin = mvccTieOriginIndex(s);
+    if (origin < 0) return 0;
+    return id << MVCC_TIE_ID_SHIFT | (uint64_t)origin << MVCC_TIE_ORIGIN_SHIFT | MVCC_TIE_COMPACT;
 }
 
-static char *mvccTieRetain(char *s) {
-    atomic_fetch_add_explicit(&mvccTieOf(s)->refcount, 1, memory_order_relaxed);
-    return s;
+/* The shared string of a tie-break that has no compact form, else NULL. */
+static mvccTie *mvccTieShared(mvccTieRef ref) {
+    return ref & MVCC_TIE_COMPACT ? NULL : (mvccTie *)(uintptr_t)ref;
 }
 
-static char *mvcc_tie_last = NULL; /* The last shared tie-break, kept with one reference. */
+/* The string of a tie-break, or NULL if ref is 0. The string of a compact tie-break is written into buf. */
+static char *mvccTieStr(mvccTieRef ref, mvccTieBuf *buf) {
+    if (ref == 0) return NULL;
+    mvccTie *t = mvccTieShared(ref);
+    if (t) return t->s;
+    memcpy(buf->s, mvcc_tie_origins.id[ref >> MVCC_TIE_ORIGIN_SHIFT & (MVCC_TIE_ORIGINS - 1)], CONFIG_RUN_ID_SIZE);
+    buf->s[CONFIG_RUN_ID_SIZE] = ':';
+    ull2string(buf->s + CONFIG_RUN_ID_SIZE + 1, sizeof(buf->s) - CONFIG_RUN_ID_SIZE - 1, ref >> MVCC_TIE_ID_SHIFT);
+    return buf->s;
+}
 
-/* A shared copy of the tie-break s of len bytes (up to a NUL byte): the last shared tie-break again if s is it or has
- * its bytes (the keys of one frame, of one batch of an RDB), else a new copy with its hash. The caller owns one
- * reference. Main thread only. */
-static char *mvccTieShareLen(const char *s, size_t len) {
+/* The hash of a tie-break for the digest, 0 if ref is 0. A small cache keeps the hashes of the last compact tie-breaks:
+ * the keys of one frame have one tie-break. Main thread only. */
+static uint64_t mvccTieHash(mvccTieRef ref) {
+    static struct {
+        mvccTieRef ref;
+        uint64_t hash;
+    } cache[64];
+    if (ref == 0) return 0;
+    mvccTie *t = mvccTieShared(ref);
+    if (t) return t->hash;
+    int i = (int)((ref >> MVCC_TIE_ID_SHIFT ^ ref >> MVCC_TIE_ORIGIN_SHIFT) & 63);
+    if (cache[i].ref != ref) {
+        mvccTieBuf buf;
+        char *s = mvccTieStr(ref, &buf);
+        cache[i].hash = siphash((const uint8_t *)s, strlen(s), mm_digest_seed);
+        cache[i].ref = ref;
+    }
+    return cache[i].hash;
+}
+
+/* Return 1 if the tie-break has the mark of mvccTieBreakMadeOver(). */
+static int mvccTieMadeOver(mvccTieRef ref) {
+    mvccTie *t = mvccTieShared(ref);
+    return t && t->made_over;
+}
+
+static void mvccTieRelease(mvccTieRef ref) {
+    mvccTie *t = mvccTieShared(ref);
+    if (t && atomic_fetch_sub_explicit(&t->refcount, 1, memory_order_acq_rel) == 1) zfree(t);
+}
+
+static mvccTieRef mvccTieRetain(mvccTieRef ref) {
+    mvccTie *t = mvccTieShared(ref);
+    if (t) atomic_fetch_add_explicit(&t->refcount, 1, memory_order_relaxed);
+    return ref;
+}
+
+static mvccTie *mvcc_tie_last = NULL; /* The last shared tie-break, kept with one reference. */
+
+/* The tie-break s of len bytes (up to a NUL byte) for a key clock table: its compact form, or a shared copy with its
+ * hash. The last shared copy is used again if it has the bytes of s (the keys of one frame, of one batch of an RDB). The
+ * caller owns one reference. Main thread only. */
+static mvccTieRef mvccTieShareLen(const char *s, size_t len) {
     len = strnlen(s, len);
-    if (mvcc_tie_last && (s == mvcc_tie_last || (strlen(mvcc_tie_last) == len && !memcmp(s, mvcc_tie_last, len))))
-        return mvccTieRetain(mvcc_tie_last);
-    mvccTie *t = zmalloc(sizeof(*t) + len + 1);
+    mvccTieRef compact = mvccTieCompact(s, len);
+    if (compact) return compact;
+    mvccTie *t = mvcc_tie_last;
+    if (t && strlen(t->s) == len && !memcmp(s, t->s, len)) return mvccTieRetain((uintptr_t)t);
+    t = zmalloc(sizeof(*t) + len + 1);
     atomic_init(&t->refcount, 2);
     t->hash = siphash((const uint8_t *)s, len, mm_digest_seed);
     memcpy(t->s, s, len);
     t->s[len] = '\0';
     t->made_over = mvccTieBreakMadeOver(t->s);
-    mvccTieRelease(mvcc_tie_last);
-    mvcc_tie_last = t->s;
-    return t->s;
+    mvccTieRelease((uintptr_t)mvcc_tie_last);
+    mvcc_tie_last = t;
+    return (uintptr_t)t;
 }
 
-static char *mvccTieShare(const char *s) {
+static mvccTieRef mvccTieShare(const char *s) {
     return mvccTieShareLen(s, strlen(s));
 }
 
@@ -10941,7 +11041,7 @@ static mvccKeyClockCounts *mvccKcCounts(dict *d) {
 }
 
 static void mvccKeyClockEntryRelease(mvccKeyClockEntry *e) {
-    mvccTieRelease(e->tie_break);
+    mvccTieRelease(e->tie);
     zfree(e);
 }
 
@@ -11003,8 +11103,8 @@ int replicationMMKeyClockLoadAdd(dict *d, const char *mk, size_t len, uint64_t t
  * lookup, as replicationMMKeyClockLoadAdd() and replicationMMKeyClockLoadTieBreak() do. *added is 1 if the key had no
  * clock in the load before. If term is not NULL it gets the digest term of the entry (mvccKcTerm()): the hashes of the
  * key and of the shared tie-break are already in the entry, so no hash of the key or of the tie-break is computed again.
- * Return the tie-break in the table. */
-const char *replicationMMKeyClockLoadEntry(dict *d, const char *mk, size_t len, uint64_t ts, const char *tb, size_t tblen, int *added, uint64_t *term) {
+ * Return 1 if the tie-break in the table is the tie-break of a fold ("~"). */
+int replicationMMKeyClockLoadEntry(dict *d, const char *mk, size_t len, uint64_t ts, const char *tb, size_t tblen, int *added, uint64_t *term) {
     mvccKeyClockEntry *e = mvccKcGet(d, mk, len);
     if (e->has_clock) {
         if (ts > e->clock) e->clock = ts;
@@ -11015,20 +11115,19 @@ const char *replicationMMKeyClockLoadEntry(dict *d, const char *mk, size_t len, 
     }
     if (tb) mvccKcTakeTie(d, e, mvccTieShareLen(tb, tblen));
     if (term) *term = mvccKcTerm(e);
-    return e->tie_break;
+    mvccTie *t = mvccTieShared(e->tie);
+    return t && t->s[0] == '~';
 }
 
-/* Set the tie-break (tblen bytes) of a key clock of an RDB in the key clock table d of a load. Return the tie-break in
- * the table. */
-const char *replicationMMKeyClockLoadTieBreak(dict *d, const char *mk, size_t len, const char *tb, size_t tblen) {
+/* Set the tie-break (tblen bytes) of a key clock of an RDB in the key clock table d of a load. */
+void replicationMMKeyClockLoadTieBreak(dict *d, const char *mk, size_t len, const char *tb, size_t tblen) {
     mvccKeyClockEntry *e = mvccKcGet(d, mk, len);
     mvccKcTakeTie(d, e, mvccTieShareLen(tb, tblen));
-    return e->tie_break;
 }
 
-/* The tie-break of a key clock table entry (iteration of the table), or NULL. */
-const char *replicationMMKeyClockEntryTieBreak(dictEntry *de) {
-    return ((mvccKeyClockEntry *)de)->tie_break;
+/* The tie-break of a key clock table entry (iteration of the table, mvccTieStr()), or NULL. */
+const char *replicationMMKeyClockEntryTieBreak(dictEntry *de, mvccTieBuf *buf) {
+    return mvccTieStr(((mvccKeyClockEntry *)de)->tie, buf);
 }
 
 static mvccKeyClockEntry *mvccKcFind(dict *d, const sds mk) {
@@ -11060,7 +11159,7 @@ static mvccKeyClockEntry *mvccKcGet(dict *d, const char *mk, size_t len) {
         e->de.v.val = &e->clock;
         e->clock = 0;
         e->key_hash = siphash((const uint8_t *)mk, len, mm_digest_seed);
-        e->tie_break = NULL;
+        e->tie = 0;
         e->has_clock = 0;
         hashtableInsertAtPosition(d, e, &pos);
     }
@@ -11078,19 +11177,19 @@ static void mvccKcSetClock(dict *d, mvccKeyClockEntry *e, uint64_t ts) {
     e->clock = ts;
 }
 
-/* Set the tie-break of the entry e of d to the shared tie-break shared (NULL: none), which the entry takes. */
-static void mvccKcTakeTie(dict *d, mvccKeyClockEntry *e, char *shared) {
-    char *old = e->tie_break;
-    e->tie_break = shared;
+/* Set the tie-break of the entry e of d to tie (0: none), which the entry takes. */
+static void mvccKcTakeTie(dict *d, mvccKeyClockEntry *e, mvccTieRef tie) {
+    mvccTieRef old = e->tie;
+    e->tie = tie;
     mvccKeyClockCounts *c = mvccKcCounts(d);
-    c->ties = c->ties + (shared != NULL) - (old != NULL);
+    c->ties = c->ties + (tie != 0) - (old != 0);
     mvccTieRelease(old);
 }
 
-/* Set the tie-break of the entry e of d to the tie-break of another entry (a shared tie-break, or NULL). */
-static void mvccKcCopyTie(dict *d, mvccKeyClockEntry *e, char *shared) {
-    if (shared == e->tie_break) return;
-    mvccKcTakeTie(d, e, shared ? mvccTieRetain(shared) : NULL);
+/* Set the tie-break of the entry e of d to the tie-break of another entry (0: none). */
+static void mvccKcCopyTie(dict *d, mvccKeyClockEntry *e, mvccTieRef tie) {
+    if (tie == e->tie) return;
+    mvccKcTakeTie(d, e, mvccTieRetain(tie));
 }
 
 /* Remove the entry of the composed key mk from d (its key clock and its tie-break). Return 1 if it was there. */
@@ -11109,7 +11208,7 @@ static mvccKeyClockEntry *mvccKcPop(dict *d, const sds mk) {
     mvccKeyClockEntry *e = popped;
     mvccKeyClockCounts *c = mvccKcCounts(d);
     c->clocks -= e->has_clock;
-    c->ties -= e->tie_break != NULL;
+    c->ties -= e->tie != 0;
     if (d == server.mvcc_key_clock && e->has_clock) mvccSlotSetDelete(mvcc_slot_clocks, e->de.key);
     return e;
 }
@@ -11119,7 +11218,7 @@ static void mvccKcInsert(dict *d, mvccKeyClockEntry *e) {
     serverAssert(hashtableAdd(d, e));
     mvccKeyClockCounts *c = mvccKcCounts(d);
     c->clocks += e->has_clock;
-    c->ties += e->tie_break != NULL;
+    c->ties += e->tie != 0;
     if (d == server.mvcc_key_clock && e->has_clock) mvccSlotSetAdd(&mvcc_slot_clocks, e->de.key);
 }
 
@@ -11131,7 +11230,7 @@ static void mvccKcEmpty(dict *d) {
 
 /* Return 1 if the tie-break of the entry e has the mark of mvccTieBreakMadeOver(). */
 static int mvccKcMadeOver(const mvccKeyClockEntry *e) {
-    return e->tie_break && mvccTieOf(e->tie_break)->made_over;
+    return mvccTieMadeOver(e->tie);
 }
 
 /* The key clock of the entry e for its window in the epoch digest (replicationMMKeyClockWindowClock()): 0 without a key
@@ -11140,22 +11239,22 @@ static uint64_t mvccKcWindow(const mvccKeyClockEntry *e) {
     return e->has_clock && !mvccKcMadeOver(e) ? e->clock : 0;
 }
 
-/* Hash of one key clock from its parts: (hash of the database and key, clock, shared tie-break with its hash). 0 if the
+/* Hash of one key clock from its parts: (hash of the database and key, clock, hash of the tie-break). 0 if the
  * clock is 0, and 0 for a tombstone that a partial write passed (mvccTieBreakMadeOver()): some nodes removed it before
  * the write came. */
-static uint64_t mvccKcTermOf(uint64_t key_hash, uint64_t clock, const char *shared_tie) {
-    if (clock == 0 || (shared_tie && mvccTieOf(shared_tie)->made_over)) return 0;
+static uint64_t mvccKcTermOf(uint64_t key_hash, uint64_t clock, mvccTieRef tie) {
+    if (clock == 0 || mvccTieMadeOver(tie)) return 0;
     uint64_t parts[3];
     parts[0] = htonu64(key_hash);
     parts[1] = htonu64(clock);
-    parts[2] = htonu64(shared_tie ? mvccTieOf(shared_tie)->hash : 0);
+    parts[2] = htonu64(mvccTieHash(tie));
     return siphash((const uint8_t *)parts, sizeof(parts), mm_digest_seed);
 }
 
-/* The hash of the key clock entry e in the digest (mvccKcTermOf()), with the kept hashes of the key and of the
- * tie-break. */
+/* The hash of the key clock entry e in the digest (mvccKcTermOf()), with the kept hash of the key and the
+ * hash of the tie-break (mvccTieHash()). */
 static uint64_t mvccKcTerm(const mvccKeyClockEntry *e) {
-    return mvccKcTermOf(e->key_hash, e->has_clock ? e->clock : 0, e->tie_break);
+    return mvccKcTermOf(e->key_hash, e->has_clock ? e->clock : 0, e->tie);
 }
 
 static int mvccIsFlushCommand(struct serverCommand *cmd) {
@@ -11339,9 +11438,10 @@ static void mvccApplyFlush(int dbid, uint64_t ts, int delete_keys, const unsigne
     if (deleted) serverLog(LL_NOTICE, "MM flush: removed %lu keys that are not newer than the flush", deleted);
 }
 
-static char *mvccGetKeyTieBreak(int dbid, robj *keyobj) {
+/* The tie-break of the key clock of a key (mvccTieStr()), or NULL. */
+static char *mvccGetKeyTieBreak(int dbid, robj *keyobj, mvccTieBuf *buf) {
     if (server.mvcc_key_clock == NULL || keyobj == NULL || dbid < 0) return NULL;
-    return mvccKcTie(server.mvcc_key_clock, mvccLookupKey(dbid, keyobj));
+    return mvccKcTie(server.mvcc_key_clock, mvccLookupKey(dbid, keyobj), buf);
 }
 
 uint64_t replicationMVCCGetKeyClock(int dbid, robj *key) {
@@ -11349,8 +11449,8 @@ uint64_t replicationMVCCGetKeyClock(int dbid, robj *key) {
 }
 
 /* Set the clock of a key (not if ts is 0) and its tie-break (NULL removes it), and update the digest. The key has one
- * entry for its clock and its tie-break (one lookup), the entry keeps the hash of the key, and the tie-break is shared
- * with its hash (mvccTieShare()): the digest changes by the hash of the old and of the new entry. Return the key clock
+ * entry for its clock and its tie-break (one lookup), the entry keeps the hash of the key, and mvccTieHash() gives
+ * the hash of the tie-break: the digest changes by the hash of the old and of the new entry. Return the key clock
  * of the key for its window in the epoch digest after the change (replicationMMKeyClockWindowClock()). */
 static uint64_t mvccSetKeyClockAndTieBreak(int dbid, robj *keyobj, uint64_t ts, const char *tie_break) {
     dict *d = server.mvcc_key_clock;
@@ -11360,19 +11460,19 @@ static uint64_t mvccSetKeyClockAndTieBreak(int dbid, robj *keyobj, uint64_t ts, 
     sds key = mvccLookupKey(dbid, keyobj);
     mvccKeyClockEntry *e = ts || tie_break ? mvccKcGet(d, key, sdslen(key)) : mvccKcFind(d, key);
     if (e == NULL) return 0;
-    char *tie = tie_break ? mvccTieShare(tie_break) : NULL;
+    mvccTieRef tie = tie_break ? mvccTieShare(tie_break) : 0;
     uint64_t old_h = mvccKcTerm(e);
     uint64_t new_clock = ts ? ts : (e->has_clock ? e->clock : 0);
     uint64_t new_h = mvccKcTermOf(e->key_hash, new_clock, tie);
     if (old_h != new_h) {
-        uint64_t new_window = (ts || e->has_clock) && !(tie && mvccTieOf(tie)->made_over) ? new_clock : 0;
+        uint64_t new_window = (ts || e->has_clock) && !mvccTieMadeOver(tie) ? new_clock : 0;
         mmEpochKeyClockChange(key, sdslen(key), old_h, new_h, mvccKcWindow(e), new_window);
     }
     mvccDigestToggle(key, old_h);
     if (ts) mvccKcSetClock(d, e, ts);
     mvccKcTakeTie(d, e, tie);
     uint64_t window = mvccKcWindow(e);
-    if (!e->has_clock && e->tie_break == NULL) mvccKcDelete(d, key);
+    if (!e->has_clock && e->tie == 0) mvccKcDelete(d, key);
     mvccDigestToggle(key, new_h);
     return window;
 }
@@ -11435,9 +11535,9 @@ static uint64_t rdbInfoMVCCKeyClock(const rdbSaveInfo *rsi, sds mvcc_key) {
     return e ? e->clock : 0;
 }
 
-static char *rdbInfoMVCCKeyTieBreak(const rdbSaveInfo *rsi, sds mvcc_key) {
+static char *rdbInfoMVCCKeyTieBreak(const rdbSaveInfo *rsi, sds mvcc_key, mvccTieBuf *buf) {
     if (rsi == NULL || rsi->mvcc_key_clock == NULL) return NULL;
-    return mvccKcTie(rsi->mvcc_key_clock, mvcc_key);
+    return mvccKcTie(rsi->mvcc_key_clock, mvcc_key, buf);
 }
 
 static void mvccAcceptKeyClock(int dbid, robj *keyobj, uint64_t ts, const char *tie_break) {
@@ -12470,7 +12570,8 @@ static int mvccKeyIsFresh(int dbid, robj *keyobj, uint64_t ts, const char *tie_b
 
     uint64_t current;
     char *current_tie_break;
-    mvccGetValueClock(dbid, keyobj, &current, &current_tie_break);
+    mvccTieBuf tie_buf;
+    mvccGetValueClock(dbid, keyobj, &current, &current_tie_break, &tie_buf);
     if (ts < current) return 0;
     if (tie_break != NULL && ts == current) {
         if (current_tie_break != NULL && strcmp(tie_break, current_tie_break) <= 0) {
@@ -12579,7 +12680,8 @@ static mvccKeyElems *mvccGetKeyElems(int dbid, robj *keyobj, int create);
 /* Put the mark of replicationMMOpsMakesKey() on the key clock of a key, if it has a clock without the mark. */
 static void mvccMarkKeyClockMadeOver(int dbid, robj *key) {
     uint64_t clock = mvccGetKeyClock(dbid, key);
-    char *old = mvccGetKeyTieBreak(dbid, key);
+    mvccTieBuf tie_buf;
+    char *old = mvccGetKeyTieBreak(dbid, key, &tie_buf);
     if (clock == 0 || mvccTieBreakMadeOver(old)) return;
     mvccKeyElems *e = mvccGetKeyElems(dbid, key, 0);
     sds marked = sdscatlen(sdsnew(old ? old : ""), "#", 1);
@@ -12597,7 +12699,8 @@ static void mvccMarkKeyClockMadeOver(int dbid, robj *key) {
  * clock gets the mark too (mvccGetKeyElems()). The mark goes with the tie-break to the RDB, the AOF and a full sync. */
 void replicationMMOpsMakesKey(int dbid, robj *key, uint64_t ts, const char *tie_break) {
     if (server.mvcc_key_clock == NULL || dbid < 0 || key == NULL) return;
-    mvccClock c = {mvccGetKeyClock(dbid, key), mvccGetKeyTieBreak(dbid, key)};
+    mvccTieBuf tie_buf;
+    mvccClock c = {mvccGetKeyClock(dbid, key), mvccGetKeyTieBreak(dbid, key, &tie_buf)};
     if (c.ts == 0 || !mvccClockIsNewer(ts, tie_break, &c)) return;
     mvccMarkKeyClockMadeOver(dbid, key);
 }
@@ -12979,7 +13082,8 @@ static mvccKeyElems *mvccGetKeyElems(int dbid, robj *keyobj, int create) {
     else if (server.mvcc_key_elems == NULL || dictFind(server.mvcc_key_elems, mvccLookupKey(dbid, keyobj)) == NULL)
         return NULL;
     uint64_t key_ts = mvccGetKeyClock(dbid, keyobj);
-    char *key_tb = mvccGetKeyTieBreak(dbid, keyobj);
+    mvccTieBuf tie_buf;
+    char *key_tb = mvccGetKeyTieBreak(dbid, keyobj, &tie_buf);
     sds key = mvccComposeKey(dbid, keyobj);
     dictEntry *de = server.mvcc_key_elems ? dictFind(server.mvcc_key_elems, key) : NULL;
     if (de != NULL) {
@@ -13008,8 +13112,9 @@ static mvccKeyElems *mvccGetKeyElems(int dbid, robj *keyobj, int create) {
     return e;
 }
 
-/* Return the clock of the last write of the value of a key: the value clock of its element entry, or else the key clock. */
-static void mvccGetValueClock(int dbid, robj *keyobj, uint64_t *ts, char **tie_break) {
+/* Return the clock of the last write of the value of a key: the value clock of its element entry, or else the key clock (its
+ * tie-break can be in buf). */
+static void mvccGetValueClock(int dbid, robj *keyobj, uint64_t *ts, char **tie_break, mvccTieBuf *buf) {
     mvccKeyElems *e = mvccGetKeyElems(dbid, keyobj, 0);
     if (e != NULL) {
         *ts = e->value.ts;
@@ -13017,7 +13122,7 @@ static void mvccGetValueClock(int dbid, robj *keyobj, uint64_t *ts, char **tie_b
         return;
     }
     *ts = mvccGetKeyClock(dbid, keyobj);
-    *tie_break = mvccGetKeyTieBreak(dbid, keyobj);
+    *tie_break = mvccGetKeyTieBreak(dbid, keyobj, buf);
 }
 
 /* Remove the element entry of a key that a delete or a write of the full key replaced. lazy: the value of the key was
@@ -13738,10 +13843,10 @@ void replicationMMExecLocal(int dbid, robj **argv, int argc) {
 }
 
 /* The clock of the last write of the full key: its key clock, or a newer flush clock (tie-break "~", see mmListFlushed()). */
-uint64_t replicationMMKeyResetClock(int dbid, robj *keyobj, const char **tie_break) {
+uint64_t replicationMMKeyResetClock(int dbid, robj *keyobj, const char **tie_break, mvccTieBuf *buf) {
     uint64_t own = mvccGetOwnKeyClock(dbid, keyobj);
     uint64_t ts = mvccGetKeyClock(dbid, keyobj);
-    *tie_break = ts > own ? "~" : mvccGetKeyTieBreak(dbid, keyobj);
+    *tie_break = ts > own ? "~" : mvccGetKeyTieBreak(dbid, keyobj, buf);
     return ts;
 }
 
@@ -13759,7 +13864,7 @@ int replicationMMOpIsFresh(int dbid, robj *keyobj, sds elem, uint64_t ts, const 
 /* The clock that a partial write of a key must be newer than to be fresh (replicationMMOpIsFresh()): the reset clock of
  * the element entry of the key, or the value clock if the key has no element entry. A partial write that is not newer
  * is not fresh. Return 1 if the key has no element entry: then a partial write is fresh only if it is newer. */
-int replicationMMOpFreshFloor(int dbid, robj *keyobj, uint64_t *ts, const char **tie_break) {
+int replicationMMOpFreshFloor(int dbid, robj *keyobj, uint64_t *ts, const char **tie_break, mvccTieBuf *buf) {
     mvccKeyElems *e = mvccGetKeyElems(dbid, keyobj, 0);
     if (e != NULL) {
         *ts = e->reset.ts;
@@ -13767,7 +13872,7 @@ int replicationMMOpFreshFloor(int dbid, robj *keyobj, uint64_t *ts, const char *
         return 0;
     }
     char *tb;
-    mvccGetValueClock(dbid, keyobj, ts, &tb);
+    mvccGetValueClock(dbid, keyobj, ts, &tb, buf);
     *tie_break = tb;
     return 1;
 }
@@ -14499,7 +14604,8 @@ static int mvccComposedKeyExists(sds mvcc_key) {
 
 /* Return 1 if the key clock of an existing key is a tombstone that a partial write passed (mvccTieBreakMadeOver()). */
 static int mvccKeyClockMadeOver(sds mvcc_key) {
-    return mvccTieBreakMadeOver(mvccKcTie(server.mvcc_key_clock, mvcc_key));
+    mvccKeyClockEntry *e = server.mvcc_key_clock ? mvccKcFind(server.mvcc_key_clock, mvcc_key) : NULL;
+    return e && mvccKcMadeOver(e);
 }
 
 /* Return 1 if the GC keeps the tombstone and the element entry of the missing key mvcc_key for its TTL register: the
@@ -14530,7 +14636,8 @@ static int mvccGcRemovesKeyClock(int dbid, robj *keyobj, int exists) {
 
 /* The key clock of a key (clock and tie-break) as a string, to see if a merge step changes it. */
 static sds mvccKeyClockSnapshot(int dbid, robj *keyobj) {
-    const char *tb = mvccGetKeyTieBreak(dbid, keyobj);
+    mvccTieBuf tie_buf;
+    const char *tb = mvccGetKeyTieBreak(dbid, keyobj, &tie_buf);
     return sdscatprintf(sdsempty(), "%llu%c%s", (unsigned long long)mvccGetKeyClock(dbid, keyobj), tb ? ':' : '-', tb ? tb : "");
 }
 
@@ -15538,7 +15645,7 @@ static int mvccRdbKeyElemsValid(sds mvcc_key, const mvccKeyElems *e, int merge) 
     uint64_t dbid = ntohu64(dbid_be);
     if (dbid >= (uint64_t)server.dbnum) return 0;
     robj *keyobj = createStringObject(mvcc_key + sizeof(dbid_be), sdslen(mvcc_key) - sizeof(dbid_be));
-    int valid = e->key.ts == mvccGetKeyClock((int)dbid, keyobj) && mvccTieBreakEqual(e->key.tie_break, mvccGetKeyTieBreak((int)dbid, keyobj));
+    int valid = e->key.ts == mvccGetKeyClock((int)dbid, keyobj) && mvccTieBreakEqual(e->key.tie_break, mvccGetKeyTieBreak((int)dbid, keyobj, &(mvccTieBuf){{0}}));
     if (valid && merge && server.cluster_enabled) valid = mmClusterOwnsSlot(mvccComposedKeySlot(mvcc_key));
     if (valid && merge) valid = mvccGetKeyElems((int)dbid, keyobj, 0) == NULL;
     decrRefCount(keyobj);
@@ -15687,7 +15794,8 @@ static void mvccStateRecordAddClock(mvccStateRecord *r) {
  * tie-break is an empty string. The empty tie-break (the clock of an expire) is one NUL byte: mvccStateApplyKey() then
  * sets the empty tie-break and not no tie-break. */
 static void mvccStateRecordAddKey(mvccStateRecord *r, sds mvcc_key, uint64_t ts) {
-    const char *tie_break = ts ? mvccKcTie(server.mvcc_key_clock, mvcc_key) : NULL;
+    mvccTieBuf tie_buf;
+    const char *tie_break = ts ? mvccKcTie(server.mvcc_key_clock, mvcc_key, &tie_buf) : NULL;
     dictEntry *ee = server.mvcc_key_elems ? dictFind(server.mvcc_key_elems, mvcc_key) : NULL;
     size_t tblen = tie_break ? strlen(tie_break) : 0;
     if (tie_break && tblen == 0) tblen = 1;
@@ -18485,11 +18593,12 @@ static void mvccMergeList(int dbid, robj *keyobj, robj *peer, long long peer_exp
     sds mvcc_key = mvccComposeKey(dbid, keyobj);
     sds peer_state = mvccFindPeerList(rsi, mvcc_key);
     uint64_t peer_ts = rdbInfoMVCCKeyClock(rsi, mvcc_key);
-    const char *peer_tb = rdbInfoMVCCKeyTieBreak(rsi, mvcc_key);
+    mvccTieBuf peer_buf, local_buf;
+    const char *peer_tb = rdbInfoMVCCKeyTieBreak(rsi, mvcc_key, &peer_buf);
     mvccKeyElems *pe = mvccFindPeerKeyElems(rsi, mvcc_key);
     robj *local = dbFind(db, objectGetVal(keyobj));
     long long local_expire = local ? getExpire(db, keyobj) : -1;
-    mvccClock lk = {mvccGetKeyClock(dbid, keyobj), mvccGetKeyTieBreak(dbid, keyobj)};
+    mvccClock lk = {mvccGetKeyClock(dbid, keyobj), mvccGetKeyTieBreak(dbid, keyobj, &local_buf)};
     mvccTtlSide ls, ps;
     mvccTtlSideInit(&ls, mvccGetKeyElems(dbid, keyobj, 0), &lk, local_expire, 1);
     int old = mvccGcRemoves(peer_ts);
@@ -18523,7 +18632,8 @@ static void mvccMergeOne(int dbid, robj *keyobj, robj *peer, long long peer_expi
     }
     sds mvcc_key = mvccComposeKey(dbid, keyobj);
     mvccKeyElems *pe = mvccFindPeerKeyElems(rsi, mvcc_key);
-    mvccMergeCollection(dbid, keyobj, peer, peer_expire, pe, rdbInfoMVCCKeyClock(rsi, mvcc_key), rdbInfoMVCCKeyTieBreak(rsi, mvcc_key));
+    mvccTieBuf tie_buf;
+    mvccMergeCollection(dbid, keyobj, peer, peer_expire, pe, rdbInfoMVCCKeyClock(rsi, mvcc_key), rdbInfoMVCCKeyTieBreak(rsi, mvcc_key, &tie_buf));
     sdsfree(mvcc_key);
 }
 
@@ -18644,29 +18754,30 @@ static int mvccLoadedClockWins(const mvccClock *peer, const mvccClock *local) {
  * takes the local key (mvccLoadedClockWins()), so both nodes keep it. */
 static int mvccMergePeerKeyClockNewer(int dbid, robj *keyobj, const rdbSaveInfo *rsi, sds mvcc_key, uint64_t ts) {
     const char *ltb;
-    uint64_t lts = replicationMMKeyResetClock(dbid, keyobj, &ltb);
+    mvccTieBuf local_buf, peer_buf;
+    uint64_t lts = replicationMMKeyResetClock(dbid, keyobj, &ltb, &local_buf);
     if (ts != lts) return ts > lts;
-    const char *ptb = rdbInfoMVCCKeyTieBreak(rsi, mvcc_key);
+    const char *ptb = rdbInfoMVCCKeyTieBreak(rsi, mvcc_key, &peer_buf);
     return ptb != NULL && ltb != NULL && strcmp(ptb, ltb) > 0;
 }
 
 /* Get the value clock, the TTL clock and the TTL of a key in a merge, and the TTL of its last TTL write (*reg).
  * The local side (rsi NULL) uses the local element entry and key; the peer side uses the entry of the peer RDB if it is
- * valid for the peer key clock. Without an entry both clocks are the key clock. The clocks point to entry or rsi memory.
+ * valid for the peer key clock. Without an entry both clocks are the key clock. The clocks point to entry or rsi memory, or to buf.
  * The local TTL is the TTL of the key, which the merge can have set back with the undo of the local partial writes
  * (mmOpsMergeBegin()); *reg is then the TTL of the entry, that the newer runs of the merge give the key again
  * (mmOpsMergeEnd()). Return the entry that was used, or NULL. */
-static mvccKeyElems *mvccMergeKeySide(int dbid, robj *keyobj, const rdbSaveInfo *rsi, sds mvcc_key, long long loaded_expire, mvccClock *value, mvccClock *meta, long long *expire, long long *reg) {
+static mvccKeyElems *mvccMergeKeySide(int dbid, robj *keyobj, const rdbSaveInfo *rsi, sds mvcc_key, long long loaded_expire, mvccClock *value, mvccClock *meta, long long *expire, long long *reg, mvccTieBuf *buf) {
     mvccKeyElems *e;
     if (rsi) {
         value->ts = rdbInfoMVCCKeyClock(rsi, mvcc_key);
-        value->tie_break = rdbInfoMVCCKeyTieBreak(rsi, mvcc_key);
+        value->tie_break = rdbInfoMVCCKeyTieBreak(rsi, mvcc_key, buf);
         e = mvccFindPeerKeyElems(rsi, mvcc_key);
         if (e && (e->key.ts != value->ts || !mvccTieBreakEqual(e->key.tie_break, value->tie_break))) e = NULL;
         *expire = loaded_expire;
     } else {
         value->ts = mvccGetKeyClock(dbid, keyobj);
-        value->tie_break = mvccGetKeyTieBreak(dbid, keyobj);
+        value->tie_break = mvccGetKeyTieBreak(dbid, keyobj, buf);
         e = mvccGetKeyElems(dbid, keyobj, 0);
         serverDb *db = createDatabaseIfNeeded(dbid);
         *expire = dbFind(db, objectGetVal(keyobj)) ? getExpire(db, keyobj) : (e && e->expire != MVCC_EXPIRE_UNKNOWN ? e->expire : -1);
@@ -18684,7 +18795,8 @@ static mvccKeyElems *mvccMergeKeySide(int dbid, robj *keyobj, const rdbSaveInfo 
 /* Set the key clock and the clock of the entry (if any) to ts, if ts is newer. */
 static void mvccMergeRaiseKeyClock(int dbid, robj *keyobj, mvccKeyElems *e, const mvccClock *c) {
     if (c->ts == 0) return;
-    mvccClock cur = {mvccGetKeyClock(dbid, keyobj), mvccGetKeyTieBreak(dbid, keyobj)};
+    mvccTieBuf tie_buf;
+    mvccClock cur = {mvccGetKeyClock(dbid, keyobj), mvccGetKeyTieBreak(dbid, keyobj, &tie_buf)};
     if (cur.ts != 0 && !(mvccClockIsNewer(c->ts, c->tie_break, &cur) && mvccClockChanges(c->ts, c->tie_break, &cur))) return;
     char *tb = c->tie_break ? zstrdup(c->tie_break) : NULL;
     mvccSetKeyClockAndTieBreak(dbid, keyobj, c->ts, tb);
@@ -18826,9 +18938,10 @@ static int mvccMergeLoadedKey(serverDb *db, sds key, robj *val, long long *expir
     robj *keyobj = createStringObject(key, sdslen(key));
     sds mvcc_key = mvccComposeKey(db->id, keyobj);
     mvccClock pv, pm, lv, lm;
+    mvccTieBuf peer_buf, local_buf;
     long long pexp, lexp, preg, lreg;
-    mvccKeyElems *pe = mvccMergeKeySide(db->id, keyobj, rsi, mvcc_key, *expire, &pv, &pm, &pexp, &preg);
-    mvccKeyElems *le = mvccMergeKeySide(db->id, keyobj, NULL, NULL, -1, &lv, &lm, &lexp, &lreg);
+    mvccKeyElems *pe = mvccMergeKeySide(db->id, keyobj, rsi, mvcc_key, *expire, &pv, &pm, &pexp, &preg, &peer_buf);
+    mvccKeyElems *le = mvccMergeKeySide(db->id, keyobj, NULL, NULL, -1, &lv, &lm, &lexp, &lreg, &local_buf);
     sdsfree(mvcc_key);
     mvccTtlSide ls, ps;
     mvccTtlSideInit(&ls, le, &lm, lreg, 1);
@@ -18906,7 +19019,7 @@ static void mmMergeBulkUnadopt(sds mk, int done) {
         mvccKeyClockEntry *pe = mvccKcGet(rsi->mvcc_key_clock, mk, sdslen(mk));
         mvccKcSetClock(rsi->mvcc_key_clock, pe, 0);
         if (e) {
-            mvccKcCopyTie(rsi->mvcc_key_clock, pe, e->tie_break);
+            mvccKcCopyTie(rsi->mvcc_key_clock, pe, e->tie);
             mvccKeyClockLoadEntryFree(e);
         }
     }
@@ -18956,7 +19069,7 @@ static void mmMergeBulkStart(rdbSaveInfo *rsi) {
         if (mvccKcFind(server.mvcc_key_clock, mk)) mmMergeBulkUnadopt(mk, 0);
         mvccKeyClockEntry *e = mvccKcGet(server.mvcc_key_clock, mk, sdslen(mk));
         if (old->has_clock && !e->has_clock) mvccKcSetClock(server.mvcc_key_clock, e, old->clock);
-        if (old->tie_break && e->tie_break == NULL) mvccKcCopyTie(server.mvcc_key_clock, e, old->tie_break);
+        if (old->tie && e->tie == 0) mvccKcCopyTie(server.mvcc_key_clock, e, old->tie);
     }
     dictReleaseIterator(di);
     dictRelease(old_clock);
@@ -19165,7 +19278,7 @@ static int mvccMergeNoLocalState(serverDb *db, robj *keyobj, sds mk) {
     if (mm_merge_local_known)
         return dbFind(db, objectGetVal(keyobj)) == NULL && (mm_merge_touched == NULL || dictFind(mm_merge_touched, mk) == NULL);
     return dbFind(db, objectGetVal(keyobj)) == NULL && mvccGetKeyClock(db->id, keyobj) == 0 &&
-           mvccGetKeyTieBreak(db->id, keyobj) == NULL && mvccGetKeyElems(db->id, keyobj, 0) == NULL &&
+           mvccGetKeyTieBreak(db->id, keyobj, &(mvccTieBuf){{0}}) == NULL && mvccGetKeyElems(db->id, keyobj, 0) == NULL &&
            !mmOpsMergeHasKey(db->id, objectGetVal(keyobj), sdslen(objectGetVal(keyobj))) && !mmListHasState(mk, sdslen(mk));
 }
 
@@ -19205,11 +19318,12 @@ static int mvccMergeLoadedKeyFast(serverDb *db, sds key, robj *val, long long *e
         sdsfree(mk);
         return 0;
     }
-    mvccClock pv = {*clockp, rdbInfoMVCCKeyTieBreak(rsi, mk)}, pm;
+    mvccTieBuf tie_buf;
+    mvccClock pv = {*clockp, rdbInfoMVCCKeyTieBreak(rsi, mk, &tie_buf)}, pm;
     mvccKeyElems *pe = mvcc_peer_elems ? mvccFindPeerKeyElems(rsi, mk) : NULL;
     long long pexp = *expire, preg;
     if (pe && (pe->key.ts != pv.ts || !mvccTieBreakEqual(pe->key.tie_break, pv.tie_break))) pe = NULL;
-    if (pe) pe = mvccMergeKeySide(db->id, &keyobj, rsi, mk, *expire, &pv, &pm, &pexp, &preg);
+    if (pe) pe = mvccMergeKeySide(db->id, &keyobj, rsi, mk, *expire, &pv, &pm, &pexp, &preg, &tie_buf);
     if (pv.ts == 0 || (pv.tie_break && pv.tie_break[0] == '~')) {
         sdsfree(mk);
         return 0;
@@ -19258,9 +19372,10 @@ static int mvccMergeTombstone(int dbid, robj *keyobj, const rdbSaveInfo *rsi, sd
     UNUSED(ts);
     serverDb *db = createDatabaseIfNeeded(dbid);
     mvccClock pv, pm, lv, lm;
+    mvccTieBuf peer_buf, local_buf;
     long long pexp, lexp, preg, lreg;
-    mvccKeyElems *pe = mvccMergeKeySide(dbid, keyobj, rsi, mvcc_key, -1, &pv, &pm, &pexp, &preg);
-    mvccKeyElems *le = mvccMergeKeySide(dbid, keyobj, NULL, NULL, -1, &lv, &lm, &lexp, &lreg);
+    mvccKeyElems *pe = mvccMergeKeySide(dbid, keyobj, rsi, mvcc_key, -1, &pv, &pm, &pexp, &preg, &peer_buf);
+    mvccKeyElems *le = mvccMergeKeySide(dbid, keyobj, NULL, NULL, -1, &lv, &lm, &lexp, &lreg, &local_buf);
     mvccTtlSide ls, ps;
     mvccTtlSideInit(&ls, le, &lm, lreg, 1);
     mvccTtlSideInit(&ps, pe, &pm, preg, 0);
@@ -19365,12 +19480,13 @@ static int mvccMergeLocalTombstoneNewer(int dbid, robj *keyobj, const rdbSaveInf
     if (ts == 0 || rsi == NULL) return 0;
     sds mk = mvccComposeKey(dbid, keyobj);
     uint64_t peer_ts = rdbInfoMVCCKeyClock(rsi, mk);
-    const char *peer_tb = rdbInfoMVCCKeyTieBreak(rsi, mk);
+    mvccTieBuf peer_buf, local_buf;
+    const char *peer_tb = rdbInfoMVCCKeyTieBreak(rsi, mk, &peer_buf);
     mvccKeyElems *pe = mvccFindPeerKeyElems(rsi, mk);
     sdsfree(mk);
     mvccClock reset = {peer_ts, (char *)peer_tb};
     if (pe && pe->key.ts == peer_ts && mvccTieBreakEqual(pe->key.tie_break, peer_tb)) reset = pe->reset;
-    return mvccClockIsNewer(ts, mvccGetKeyTieBreak(dbid, keyobj), &reset);
+    return mvccClockIsNewer(ts, mvccGetKeyTieBreak(dbid, keyobj, &local_buf), &reset);
 }
 
 /* Return 1 if the clock (ts, tie_break) is newer than the base clock (base, origin) of a list: the order of the list
@@ -19402,12 +19518,13 @@ static int mvccMergeOldPeerTombstone(int dbid, robj *keyobj, const rdbSaveInfo *
         uint64_t base;
         const char *origin;
         if (!mmListBase(mvcc_key, sdslen(mvcc_key), &base, &origin)) return 0;
-        return mvccFindPeerList(rsi, mvcc_key) != NULL || mvccListBaseOlder(ts, rdbInfoMVCCKeyTieBreak(rsi, mvcc_key), base, origin);
+        return mvccFindPeerList(rsi, mvcc_key) != NULL || mvccListBaseOlder(ts, rdbInfoMVCCKeyTieBreak(rsi, mvcc_key, &(mvccTieBuf){{0}}), base, origin);
     }
     if (!mvccIsCollection(local)) return 0;
     mvccKeyElems *le = mvccGetKeyElems(dbid, keyobj, 0);
     if (le == NULL) return 0;
-    const char *tb = rdbInfoMVCCKeyTieBreak(rsi, mvcc_key);
+    mvccTieBuf tie_buf;
+    const char *tb = rdbInfoMVCCKeyTieBreak(rsi, mvcc_key, &tie_buf);
     mvccKeyElems *pe = mvccFindPeerKeyElems(rsi, mvcc_key);
     if (pe && pe->key.ts == ts && mvccTieBreakEqual(pe->key.tie_break, tb)) return 1;
     return mvccClockIsNewer(ts, tb, &le->reset);
@@ -19424,9 +19541,10 @@ static int mvccMergeOldPeerValueTombstone(int dbid, robj *keyobj, const rdbSaveI
     robj *local = dbFind(createDatabaseIfNeeded(dbid), objectGetVal(keyobj));
     if (local == NULL || local->type == OBJ_LIST || mvccIsCollection(local) || mvccGetKeyElems(dbid, keyobj, 0) == NULL) return 0;
     mvccClock pv, pm, lv, lm;
+    mvccTieBuf peer_buf, local_buf;
     long long pexp, lexp, reg;
-    mvccMergeKeySide(dbid, keyobj, rsi, mvcc_key, -1, &pv, &pm, &pexp, &reg);
-    mvccMergeKeySide(dbid, keyobj, NULL, NULL, -1, &lv, &lm, &lexp, &reg);
+    mvccMergeKeySide(dbid, keyobj, rsi, mvcc_key, -1, &pv, &pm, &pexp, &reg, &peer_buf);
+    mvccMergeKeySide(dbid, keyobj, NULL, NULL, -1, &lv, &lm, &lexp, &reg, &local_buf);
     if (pv.ts != 0 && mvccLoadedClockWins(&pv, &lv) && !mvccClockEqual(&pv, &lv)) return 1;
     return pm.ts != 0 && mvccLoadedClockWins(&pm, &lm) && !mvccClockEqual(&pm, &lm);
 }
@@ -19711,7 +19829,7 @@ static int mvccCollectionOldWriteSave(mvccOldWriteKey *k, int write_type, int db
     k->type = type;
     k->value_ts = e->value.ts;
     k->value_tie_break = e->value.tie_break ? zstrdup(e->value.tie_break) : NULL;
-    mvccClockSet(&k->key_clock, mvccGetKeyClock(dbid, k->key), mvccGetKeyTieBreak(dbid, k->key));
+    mvccClockSet(&k->key_clock, mvccGetKeyClock(dbid, k->key), mvccGetKeyTieBreak(dbid, k->key, &(mvccTieBuf){{0}}));
     mvccClockSet(&k->meta, e->meta.ts, e->meta.tie_break);
     k->elems = zcalloc(sizeof(mvccOldElem) * (dictSize(e->elems) ? dictSize(e->elems) : 1));
     mvccClock w = {ts, (char *)tie_break};
@@ -19803,7 +19921,8 @@ static list *mvccOldWriteSave(struct serverCommand *cmd, robj **argv, int argc, 
         if (k->type != -1) continue;
         uint64_t value_ts;
         char *value_tie_break;
-        mvccGetValueClock(dbid, k->key, &value_ts, &value_tie_break);
+        mvccTieBuf tie_buf;
+        mvccGetValueClock(dbid, k->key, &value_ts, &value_tie_break, &tie_buf);
         k->value_ts = value_ts;
         k->value_tie_break = value_tie_break ? zstrdup(value_tie_break) : NULL;
         k->saved = mmListSaveNewer(dbid, k->key, ts, tie_break);
@@ -19940,7 +20059,7 @@ static void mvccOldWriteDropBefore(mvccOldWriteKey *k, uint64_t gone) {
  * value clock and the TTL register (no TTL) when it is newer, as for a delete after the write. */
 static void mvccCollectionOldWriteRestore(mvccOldWriteKey *k, int dbid, uint64_t ts, const char *tie_break) {
     serverDb *db = createDatabaseIfNeeded(dbid);
-    if (mvccClockIsNewer(k->key_clock.ts, k->key_clock.tie_break, &(mvccClock){mvccGetKeyClock(dbid, k->key), mvccGetKeyTieBreak(dbid, k->key)}))
+    if (mvccClockIsNewer(k->key_clock.ts, k->key_clock.tie_break, &(mvccClock){mvccGetKeyClock(dbid, k->key), mvccGetKeyTieBreak(dbid, k->key, &(mvccTieBuf){{0}})}))
         mvccSetKeyClockAndTieBreak(dbid, k->key, k->key_clock.ts, k->key_clock.tie_break);
     long long when = dbFind(db, objectGetVal(k->key)) ? getExpire(db, k->key) : -1;
     robj *o = mvccLookupReplayKey(db, k->key);
@@ -20055,7 +20174,7 @@ static void mvccOldWriteRestore(list *saved, int dbid, uint64_t ts, const char *
         k->saved = NULL;
         mvccKeyElems *e = mvccGetKeyElems(dbid, k->key, 0);
         if (e == NULL) {
-            if (k->value_ts && mvccClockIsNewer(k->value_ts, k->value_tie_break, &(mvccClock){mvccGetKeyClock(dbid, k->key), mvccGetKeyTieBreak(dbid, k->key)}))
+            if (k->value_ts && mvccClockIsNewer(k->value_ts, k->value_tie_break, &(mvccClock){mvccGetKeyClock(dbid, k->key), mvccGetKeyTieBreak(dbid, k->key, &(mvccTieBuf){{0}})}))
                 mvccSetKeyClockAndTieBreak(dbid, k->key, k->value_ts, k->value_tie_break);
             continue;
         }
@@ -32821,7 +32940,8 @@ static robj **mvccBuildStreamSetIdPayload(robj **argv, int argc, int dbid, uint6
     robj *o = dbFind(createDatabaseIfNeeded(dbid), objectGetVal(argv[1]));
     if (o == NULL || o->type != OBJ_STREAM) return NULL;
     mvccKeyElems *e = mvccGetKeyElems(dbid, argv[1], 0);
-    mvccClock reset = e ? e->reset : (mvccClock){mvccGetKeyClock(dbid, argv[1]), mvccGetKeyTieBreak(dbid, argv[1])};
+    mvccTieBuf tie_buf;
+    mvccClock reset = e ? e->reset : (mvccClock){mvccGetKeyClock(dbid, argv[1]), mvccGetKeyTieBreak(dbid, argv[1], &tie_buf)};
     if (ts > 0 && !mvccClockIsNewer(ts, tie_break, &reset)) return NULL;
     robj *dec = getDecodedObject(argv[2]);
     streamID id;
@@ -36721,7 +36841,7 @@ int replicationMMRdbFilterKeep(sds mvcc_key) {
     if (mm_rdb_filter.covers == NULL) return 1;
     mvccKeyClockEntry *e = mvccKcClock(server.mvcc_key_clock, mvcc_key);
     if (e == NULL || e->clock == 0) return 1;
-    if (mmRdbFilterNewer(e->clock, e->tie_break)) return 1;
+    if (mmRdbFilterNewer(e->clock, mvccTieStr(e->tie, &(mvccTieBuf){{0}}))) return 1;
     dictEntry *de = server.mvcc_key_elems ? dictFind(server.mvcc_key_elems, mvcc_key) : NULL;
     if (de && mmRdbFilterElemsNewer(dictGetVal(de))) return 1;
     if (mmListHasState(mvcc_key, sdslen(mvcc_key))) return 1;
@@ -40996,7 +41116,7 @@ static mvccKeyElems *mvccPeekKeyElems(int dbid, robj *keyobj) {
     dictEntry *de = server.mvcc_key_elems ? dictFind(server.mvcc_key_elems, mvccLookupKey(dbid, keyobj)) : NULL;
     if (de == NULL) return NULL;
     mvccKeyElems *e = dictGetVal(de);
-    return e->key.ts == mvccGetKeyClock(dbid, keyobj) && mvccTieBreakEqual(e->key.tie_break, mvccGetKeyTieBreak(dbid, keyobj)) ? e : NULL;
+    return e->key.ts == mvccGetKeyClock(dbid, keyobj) && mvccTieBreakEqual(e->key.tie_break, mvccGetKeyTieBreak(dbid, keyobj, &(mvccTieBuf){{0}})) ? e : NULL;
 }
 
 /* Take the clock (ts, tie_break) in c if it is newer. c does not own its tie-break. */
@@ -41093,7 +41213,8 @@ static void mmKeyInfoCommand(client *c) {
         }
     }
 
-    mvccClock own = {mvccGetOwnKeyClock(dbid, key), mvccGetKeyTieBreak(dbid, key)};
+    mvccTieBuf tie_buf;
+    mvccClock own = {mvccGetOwnKeyClock(dbid, key), mvccGetKeyTieBreak(dbid, key, &tie_buf)};
     mvccClock value = e ? e->value : own, meta = e ? e->meta : own, reset = e ? e->reset : own, last = own;
     const char *tb = NULL;
     uint64_t ts = mmOpsNewestWrite(dbid, key, NULL, &tb);

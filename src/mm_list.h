@@ -44,6 +44,12 @@ void mmListKeyChanged(struct serverDb *db, struct serverObject *key, struct serv
 void mmListMissingKeyDeleted(struct serverDb *db, struct serverObject *key);
 void mmListExpireChanged(struct serverDb *db, struct serverObject *key);
 void mmListAlsoPropagated(uint64_t ts);
+/* Memory for the string of a tie-break "<origin>:<replay id>" that the key clock table keeps in its compact form
+ * (mvccTieStr()). A tie-break that a function returns with such a buffer is valid as long as the buffer is. */
+typedef struct mvccTieBuf {
+    char s[64];
+} mvccTieBuf;
+
 void mmListResolvePending(uint64_t ts, const char *tie_break);
 void *mmListPendingSave(void);
 void mmListPendingRestore(void *saved);
@@ -87,7 +93,7 @@ void mmListForEachTerm(void (*fn)(const char *mk, size_t len, uint64_t term));
 int mmListCheck(char **err);
 
 uint64_t replicationMMNextLocalClock(void);
-uint64_t replicationMMKeyResetClock(int dbid, struct serverObject *key, const char **tie_break);
+uint64_t replicationMMKeyResetClock(int dbid, struct serverObject *key, const char **tie_break, mvccTieBuf *buf);
 void replicationMMExecLocal(int dbid, struct serverObject **argv, int argc);
 void replicationMMAofListState(const char *mvcc_key, size_t len);
 void replicationMMListBaseResolved(const char *mvcc_key, size_t len, uint64_t ts, const char *origin);

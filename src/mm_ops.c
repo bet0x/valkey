@@ -62,7 +62,7 @@
 
 uint64_t replicationMMNextLocalClock(void);
 int replicationMMOpIsFresh(int dbid, robj *keyobj, sds elem, uint64_t ts, const char *tie_break);
-int replicationMMOpFreshFloor(int dbid, robj *keyobj, uint64_t *ts, const char **tie_break);
+int replicationMMOpFreshFloor(int dbid, robj *keyobj, uint64_t *ts, const char **tie_break, mvccTieBuf *buf);
 int replicationMMTtlWriteAfter(int dbid, robj *keyobj, uint64_t ts, const char *tie_break, uint64_t *wts, sds *wtb, long long *expire);
 int replicationMMTtlWritesAfter(int dbid, robj *keyobj, uint64_t ts, const char *tie_break, mmTtlWrite **out);
 int replicationMMTtlWriteBefore(int dbid, robj *keyobj, uint64_t ts, const char *tie_break, uint64_t *wts, sds *wtb, long long *expire);
@@ -1286,7 +1286,8 @@ static size_t mmoOldByFloor(mmoKey *k) {
     if (k->n == 0 || mmoAt(k, 0)->ts == 0) return 0;
     uint64_t fts;
     const char *ftb;
-    replicationMMOpFreshFloor(k->dbid, k->key, &fts, &ftb);
+    mvccTieBuf ftb_buf;
+    replicationMMOpFreshFloor(k->dbid, k->key, &fts, &ftb, &ftb_buf);
     mmo.old_checks++;
     size_t lo = 0, hi = k->n;
     while (lo < hi) {

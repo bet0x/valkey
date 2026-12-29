@@ -58,6 +58,38 @@ foreach persist {rdb aof} {
             assert_equal fromB [r get "tb:$persist:noclock"]
         }
 
+        # The key clock table keeps "<origin>:<replay-id>" as an origin index and a number, and a replay id that is too
+        # large for it as a string (4503599627370496 is 2^52). The order is the order of the strings, also between both.
+        test "MM tie-break ($persist): the replay IDs of one origin have the order of strings, also after a restart" {
+            set o [string repeat 4 40]
+            set cases {10 9 9  3 20 3  4503599627370495 4503599627370496 4503599627370496
+                       4503599627370497 45035996273704971 45035996273704971  5503599627370497 6 6  7 6503599627370497 7}
+            set n 0
+            foreach {first second wins} $cases {
+                mm_tb_frame $p $o $first 8000 "tb:$persist:id[incr n]" $first
+                mm_tb_frame $p $o $second 8000 "tb:$persist:id$n" $second
+                assert_equal $wins [r get "tb:$persist:id$n"]
+            }
+            assert_equal OK [r debug mm-digest-check]
+            set digest [status r mm_digest]
+            $p close
+            if {$persist eq "rdb"} {
+                r save
+            }
+            restart_server 0 true false
+            assert_equal $digest [status r mm_digest]
+            assert_equal OK [r debug mm-digest-check]
+            set p [mm_tb_peer]
+            set n 0
+            foreach {first second wins} $cases {
+                incr n
+                foreach old [list $first $second] {
+                    mm_peer_rreplay $p $o 9 $old 8000 set "tb:$persist:id$n" again
+                }
+                assert_equal $wins [r get "tb:$persist:id$n"]
+            }
+        }
+
         test "MM tie-break ($persist): the tie-break stays after a restart" {
             mm_tb_frame $p $::mm_tb_b [incr id] 7000 "tb:$persist:restart" fromB
             assert_equal fromB [r get "tb:$persist:restart"]

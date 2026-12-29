@@ -1222,7 +1222,8 @@ static mmListState *mmlStateGet(int dbid, robj *keyobj, int create, sds *mkp) {
     st = zcalloc(sizeof(*st));
     st->mk = sdsdup(mk);
     const char *tie_break = NULL;
-    uint64_t reset = replicationMMKeyResetClock(dbid, keyobj, &tie_break);
+    mvccTieBuf tie_buf;
+    uint64_t reset = replicationMMKeyResetClock(dbid, keyobj, &tie_break, &tie_buf);
     st->base = (mmlClock){reset, mmlTieBreakOrigin(reset ? tie_break : NULL)};
     st->gen = ++mml.gen;
     serverDb *db = createDatabaseIfNeeded(dbid);
@@ -1325,7 +1326,8 @@ void mmListResolveKey(const char *mvcc_key, size_t len) {
     if (st && st->pending && d >= 0 && d < server.dbnum) {
         robj *keyobj = createStringObject(mk + sizeof(uint64_t), sdslen(mk) - sizeof(uint64_t));
         const char *tie_break = NULL;
-        uint64_t ts = replicationMMKeyResetClock(d, keyobj, &tie_break);
+        mvccTieBuf tie_buf;
+        uint64_t ts = replicationMMKeyResetClock(d, keyobj, &tie_break, &tie_buf);
         mmlResolve(mk, st, st->floor ? (mmlClock){st->floor, mmlOrigin("", 0)} : (mmlClock){ts, mmlTieBreakOrigin(ts ? tie_break : NULL)});
         decrRefCount(keyobj);
     }
