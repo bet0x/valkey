@@ -3791,7 +3791,8 @@ static void markMultiMasterCommand(struct serverCommand *c) {
         if (c->proc == internal[i]) c->mm_only = MM_CMD_INTERNAL;
     if (c->subcommands && c->subcommands[0].proc == multimasterCommand) {
         c->mm_only = MM_CMD_USER;
-        for (int j = 0; c->subcommands[j].declared_name; j++) c->subcommands[j].mm_only = MM_CMD_USER;
+        for (int j = 0; c->subcommands[j].declared_name; j++)
+            c->subcommands[j].mm_only = strcasecmp(c->subcommands[j].declared_name, "keyinfo") ? MM_CMD_USER : MM_CMD_STATE;
     }
 }
 
@@ -4889,10 +4890,11 @@ void afterCommand(client *c) {
 }
 
 /* Return 1 if cmd is a multi-master command (mm_only) that the client c cannot run on this node, as upstream Valkey does
- * not know it (see MM_CMD_USER and MM_CMD_INTERNAL). */
+ * not know it (see MM_CMD_USER, MM_CMD_INTERNAL and MM_CMD_STATE). */
 static int commandUnknownWithoutMM(client *c, struct serverCommand *cmd) {
     if (cmd == NULL || !cmd->mm_only || (server.active_replica && server.multi_master_config)) return 0;
     if (cmd->mm_only == MM_CMD_USER) return 1;
+    if (cmd->mm_only == MM_CMD_STATE) return !replicationMMRules();
     return !server.active_replica && !(c->id == CLIENT_ID_AOF || c->flag.primary || server.rreplay_exec_depth > 0 ||
                                        (c->slot_migration_job && isImportSlotMigrationJob(c->slot_migration_job)));
 }

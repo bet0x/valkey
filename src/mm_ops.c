@@ -5067,6 +5067,17 @@ uint64_t mmOpsNewestClock(int dbid, robj *key) {
     return mmoAt(k, k->n - 1)->ts;
 }
 
+/* Return the clock of the newest entry of the log of the key (elem NULL), or of the element elem of the key, and its
+ * tie-break in *tb. 0 if there is none. */
+uint64_t mmOpsNewestWrite(int dbid, robj *key, sds elem, const char **tb) {
+    mmoKey *k = mmoKeyGet(dbid, key, 0);
+    mmoEntry *en = NULL;
+    if (k != NULL && k->n) en = elem ? mmoElemNewest(k, elem) : mmoAt(k, k->n - 1);
+    if (en == NULL) return 0;
+    *tb = en->tb;
+    return en->ts;
+}
+
 /* Start a local partial write: take its clock, expire the key if its TTL is before that clock (as every node does when
  * it applies the write), and keep the undo record. */
 int mmOpsBeforeCall(client *c, mmOpsCall *mc) {

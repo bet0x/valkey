@@ -72,6 +72,7 @@ int mmListMerge(int dbid, struct serverObject *key, struct serverObject *peer_va
 void mmListDropState(const char *mvcc_key, size_t len);
 unsigned long mmListStateCount(void);
 int mmListForEach(int (*fn)(const char *mvcc_key, size_t len, void *privdata), void *privdata);
+uint64_t mmListNewestWrite(int dbid, struct serverObject *key, const char **origin);
 int mmListBase(const char *mvcc_key, size_t len, uint64_t *ts, const char **origin);
 
 int mmListGc(uint64_t cutoff, long long deadline);

@@ -3258,6 +3258,35 @@ int mmListBase(const char *mvcc_key, size_t len, uint64_t *ts, const char **orig
     return 1;
 }
 
+/* Return the clock of the newest list write of the key that its state still shows (an insert, a set or a remove of an
+ * element), and its origin in *origin. 0 if there is none. The write of the full key (the base clock) does not count.
+ * O(N) for N elements that list writes inserted. */
+uint64_t mmListNewestWrite(int dbid, robj *key, const char **origin) {
+    mmListState *st = mmlStateGet(dbid, key, 0, NULL);
+    if (st == NULL) return 0;
+    mmlClock newest = {0, 0};
+    for (size_t k = 0; k < st->nchunks; k++) {
+        const mmlChunk *ch = &st->chunks[k];
+        for (uint32_t j = 0; !ch->base && j < ch->count; j++) {
+            mmlClock c = mmlIdClock(&ch->ids[j]);
+            if (mmlClockCmp(c, newest) > 0) newest = c;
+        }
+    }
+    dict *clocks[] = {st->tombs, st->sets};
+    for (int i = 0; i < 2; i++) {
+        if (clocks[i] == NULL) continue;
+        dictIterator *di = dictGetIterator(clocks[i]);
+        dictEntry *de;
+        while ((de = dictNext(di)) != NULL) {
+            mmlClock *c = dictGetVal(de);
+            if (mmlClockCmp(*c, newest) > 0) newest = *c;
+        }
+        dictReleaseIterator(di);
+    }
+    if (newest.ts) *origin = mml.origins[newest.origin];
+    return newest.ts;
+}
+
 unsigned long mmListStateCount(void) {
     return mml.states ? dictSize(mml.states) : 0;
 }

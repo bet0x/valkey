@@ -1138,7 +1138,7 @@ flat array of field/value pairs.
 - `origins`: one map for each `mm_origin_<n>` line: `id`, `direct`, `clock`, `cover`, `age`, `digest`, `retiring`.
 
 With `multi-master no` (no `active-replica yes` and `multi-master yes` in the config), `MULTIMASTER` and each of its
-subcommands do not exist. The reply is the reply of upstream Valkey to a command that it does not know:
+subcommands do not exist. (Exception: `MULTIMASTER KEYINFO` exists on a plain replica of a multi-master node, see below.) The reply is the reply of upstream Valkey to a command that it does not know:
 `ERR unknown command 'multimaster', with args beginning with: ...`. This is also true in a transaction (`EXECABORT`),
 from a script and from a module. A cluster node that has the config but is not active (a replica) gives
 `MULTIMASTER PEERS requires multi-master yes`, as `MULTIMASTER FORGET` does. Example (node A of a mesh of 3, RESP3,
@@ -1196,6 +1196,56 @@ valkey-cli -p 6381 GET mm:key
 valkey-cli -p 6382 GET mm:key
 valkey-cli -p 6384 GET mm:key
 ```
+
+### Why a value won
+
+`MULTIMASTER KEYINFO <key> [<element> | <path> <field>]` shows the clock and the origin of the last write of one key in the selected
+database. Of two writes of a value, the write with the higher clock wins. Example: node A (origin `1a3af067...`) sets
+`user:1`, then node B (origin `b1094ac6...`) sets it, then A gives it a TTL. The reply of A:
+
+```
+$ valkey-cli -3 -p 6379 MULTIMASTER KEYINFO user:1
+ 1# "exists" => (integer) 1
+ 2# "expired" => (integer) 0
+ 3# "type" => "string"
+ 4# "clock" => (integer) 1798502989331276
+ 5# "time" => (integer) 1798502989331
+ 6# "origin" => "1a3af0673a245aca1679bd3d93a08a73897f7aee"
+ 7# "local" => (integer) 1
+ 8# "tombstone" => (integer) 0
+ 9# "value_clock" => (integer) 1798502989126777
+10# "value_origin" => "b1094ac6c4bec05c61d5d8f5a8c27c57cf31b0e5"
+11# "ttl_clock" => (integer) 1798502989331276
+12# "reset_clock" => (integer) 1798502989126777
+13# "flush_clock" => (integer) 0
+14# "elements" => (integer) 0
+```
+
+The last write is the TTL write of A (`clock` = `ttl_clock`), and the value is from B (`value_origin`). Get the origin ID
+of each node from `mm_origin_id` of `INFO multimaster`.
+
+- `exists`, `type`: as `EXISTS` and `TYPE`. `expired`: 1 if the TTL of the key ended and this node did not delete it yet.
+  Then `exists` is 0, `tombstone` is 0, and the clocks are the clocks of its last writes.
+- `clock` (microseconds), `time` (the same time in milliseconds), `origin`: the last write of the key, also a partial write
+  (`INCR`, `APPEND`), a list write or a TTL write. `local`: 1 if the origin is this node. `origin` is empty if it is not
+  known, for example after the expire of a key.
+- `tombstone`: 1 if the key does not exist and has a clock: a write that is older than the clock does not bring it back. The
+  tombstone GC removes the clock, then `clock` is 0. A flush does not leave a tombstone for each key: see `flush_clock`.
+- `value_clock`, `value_origin`: the last write of the value. `ttl_clock`: the last write of the TTL (a write of the full key
+  such as `SET` also writes it). `reset_clock`: the last write or expire that replaced the full key. `flush_clock`: the
+  last flush of the database, or of the slot in cluster mode. Each clock is 0 if it is not known.
+- `elements`: the number of elements (hash fields, set and sorted set members, stream entries, fields of a path hash) with
+  their own clock, also the deleted ones.
+- With `<element>` (a hash field, a set or sorted set member, a stream ID), or `<path> <field>` for a path hash (`PHSET`):
+  `element_exists`, `element_clock`, `element_time`, `element_origin`, `element_local`, and
+  `element_ttl_clock` (the last field TTL write, 0 if the last write of the field is newer). A deleted element has
+  `element_exists` 0 and its clock. An element without its own clock has the reset clock of the key.
+
+All nodes give the same clocks for a key after they have the same writes, except `local`. A difference that stays shows
+which node did not get a write. The command only reads: it does not delete an expired key and does not change its idle
+time. It needs read access to the key (`+multimaster|keyinfo %R~<pattern>`). In cluster mode it gives `MOVED` as other
+commands with a key. It also runs on a replica of a multi-master node. For a list it reads all elements with their own
+clock, so it is slow on a list with millions of elements.
 
 ## 8) Useful ops
 

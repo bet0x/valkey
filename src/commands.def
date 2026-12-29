@@ -9280,6 +9280,45 @@ struct COMMAND_ARG MULTIMASTER_FORGET_Args[] = {
 #define MULTIMASTER_HELP_Keyspecs NULL
 #endif
 
+/********** MULTIMASTER KEYINFO ********************/
+
+#ifndef SKIP_CMD_HISTORY_TABLE
+/* MULTIMASTER KEYINFO history */
+#define MULTIMASTER_KEYINFO_History NULL
+#endif
+
+#ifndef SKIP_CMD_TIPS_TABLE
+/* MULTIMASTER KEYINFO tips */
+const char *MULTIMASTER_KEYINFO_Tips[] = {
+"nondeterministic_output",
+};
+#endif
+
+#ifndef SKIP_CMD_KEY_SPECS_TABLE
+/* MULTIMASTER KEYINFO key specs */
+keySpec MULTIMASTER_KEYINFO_Keyspecs[1] = {
+{NULL,CMD_KEY_RO|CMD_KEY_ACCESS,KSPEC_BS_INDEX,.bs.index={2},KSPEC_FK_RANGE,.fk.range={0,1,0}}
+};
+#endif
+
+/* MULTIMASTER KEYINFO element path_field argument table */
+struct COMMAND_ARG MULTIMASTER_KEYINFO_element_path_field_Subargs[] = {
+{MAKE_ARG("path",ARG_TYPE_STRING,-1,NULL,NULL,NULL,CMD_ARG_NONE,0,NULL)},
+{MAKE_ARG("field",ARG_TYPE_STRING,-1,NULL,NULL,NULL,CMD_ARG_NONE,0,NULL)},
+};
+
+/* MULTIMASTER KEYINFO element argument table */
+struct COMMAND_ARG MULTIMASTER_KEYINFO_element_Subargs[] = {
+{MAKE_ARG("element",ARG_TYPE_STRING,-1,NULL,NULL,NULL,CMD_ARG_NONE,0,NULL)},
+{MAKE_ARG("path-field",ARG_TYPE_BLOCK,-1,NULL,NULL,NULL,CMD_ARG_NONE,2,NULL),.subargs=MULTIMASTER_KEYINFO_element_path_field_Subargs},
+};
+
+/* MULTIMASTER KEYINFO argument table */
+struct COMMAND_ARG MULTIMASTER_KEYINFO_Args[] = {
+{MAKE_ARG("key",ARG_TYPE_KEY,0,NULL,NULL,NULL,CMD_ARG_NONE,0,NULL)},
+{MAKE_ARG("element",ARG_TYPE_ONEOF,-1,NULL,NULL,NULL,CMD_ARG_OPTIONAL,2,NULL),.subargs=MULTIMASTER_KEYINFO_element_Subargs},
+};
+
 /********** MULTIMASTER MYID ********************/
 
 #ifndef SKIP_CMD_HISTORY_TABLE
@@ -9342,6 +9381,7 @@ struct COMMAND_STRUCT MULTIMASTER_Subcommands[] = {
 {MAKE_CMD("add","Adds an upstream to a multi-master node. The same as REPLICAOF ADD.","O(1)","255.255.255",CMD_DOC_NONE,NULL,NULL,"server",COMMAND_GROUP_SERVER,MULTIMASTER_ADD_History,0,MULTIMASTER_ADD_Tips,0,multimasterCommand,4,CMD_NO_ASYNC_LOADING|CMD_ADMIN|CMD_NOSCRIPT|CMD_STALE,ACL_CATEGORY_ADMIN|ACL_CATEGORY_DANGEROUS|ACL_CATEGORY_SLOW,NULL,MULTIMASTER_ADD_Keyspecs,0,NULL,2),.args=MULTIMASTER_ADD_Args},
 {MAKE_CMD("forget","Removes an origin that is not a node of the multi-master mesh any more, on all nodes of the mesh.","O(N) where N is the number of origins and link-state records.","255.255.255",CMD_DOC_NONE,NULL,NULL,"server",COMMAND_GROUP_SERVER,MULTIMASTER_FORGET_History,0,MULTIMASTER_FORGET_Tips,0,multimasterCommand,3,CMD_NO_ASYNC_LOADING|CMD_ADMIN|CMD_NOSCRIPT|CMD_STALE,ACL_CATEGORY_ADMIN|ACL_CATEGORY_DANGEROUS|ACL_CATEGORY_SLOW,NULL,MULTIMASTER_FORGET_Keyspecs,0,NULL,1),.args=MULTIMASTER_FORGET_Args},
 {MAKE_CMD("help","Returns helpful text about the different subcommands.","O(1)","255.255.255",CMD_DOC_NONE,NULL,NULL,"server",COMMAND_GROUP_SERVER,MULTIMASTER_HELP_History,0,MULTIMASTER_HELP_Tips,0,multimasterCommand,2,CMD_LOADING|CMD_STALE,ACL_CATEGORY_SLOW,NULL,MULTIMASTER_HELP_Keyspecs,0,NULL,0)},
+{MAKE_CMD("keyinfo","Returns the clock, the origin and the tombstone state of a key of a multi-master node.","O(1). For a list O(N) where N is the number of elements and removed elements with their own clock.","255.255.255",CMD_DOC_NONE,NULL,NULL,"server",COMMAND_GROUP_SERVER,MULTIMASTER_KEYINFO_History,0,MULTIMASTER_KEYINFO_Tips,1,multimasterCommand,-3,CMD_READONLY,ACL_CATEGORY_KEYSPACE|ACL_CATEGORY_READ|ACL_CATEGORY_SLOW,NULL,MULTIMASTER_KEYINFO_Keyspecs,1,NULL,2),.args=MULTIMASTER_KEYINFO_Args},
 {MAKE_CMD("myid","Returns the origin ID of a standalone multi-master primary with multi-master-peers.","O(1)","255.255.255",CMD_DOC_NONE,NULL,NULL,"server",COMMAND_GROUP_SERVER,MULTIMASTER_MYID_History,0,MULTIMASTER_MYID_Tips,0,multimasterCommand,2,CMD_LOADING|CMD_STALE,ACL_CATEGORY_SLOW,NULL,MULTIMASTER_MYID_Keyspecs,0,NULL,0)},
 {MAKE_CMD("peers","Returns the peer links and the origins of a multi-master node, with their state.","O(N+M) where N is the number of peer links and M is the number of origins.","255.255.255",CMD_DOC_NONE,NULL,NULL,"server",COMMAND_GROUP_SERVER,MULTIMASTER_PEERS_History,0,MULTIMASTER_PEERS_Tips,0,multimasterCommand,2,CMD_LOADING|CMD_STALE,ACL_CATEGORY_DANGEROUS|ACL_CATEGORY_SLOW,NULL,MULTIMASTER_PEERS_Keyspecs,0,NULL,0)},
 {MAKE_CMD("remove","Removes an upstream of a multi-master node. The same as REPLICAOF REMOVE.","O(1)","255.255.255",CMD_DOC_NONE,NULL,NULL,"server",COMMAND_GROUP_SERVER,MULTIMASTER_REMOVE_History,0,MULTIMASTER_REMOVE_Tips,0,multimasterCommand,4,CMD_NO_ASYNC_LOADING|CMD_ADMIN|CMD_NOSCRIPT|CMD_STALE,ACL_CATEGORY_ADMIN|ACL_CATEGORY_DANGEROUS|ACL_CATEGORY_SLOW,NULL,MULTIMASTER_REMOVE_Keyspecs,0,NULL,2),.args=MULTIMASTER_REMOVE_Args},

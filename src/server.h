@@ -3605,9 +3605,12 @@ struct serverCommand {
 /* The mm_only kinds of serverCommand. Without active-replica and multi-master in the config, an MM_CMD_USER command
  * does not exist for each client. Without active-replica (the default), an MM_CMD_INTERNAL command does not exist for a
  * client that is not the AOF load, the primary link, the payload of an RREPLAY frame or the import client of an atomic
- * slot migration. With active-replica and multi-master no (a runtime switch), the peer links keep their frames. */
+ * slot migration. With active-replica and multi-master no (a runtime switch), the peer links keep their frames. An
+ * MM_CMD_STATE command (MULTIMASTER KEYINFO) reads the multi-master state of the data, so it exists also on a plain
+ * replica of a multi-master node, which has that state (replicationMMRules()). */
 #define MM_CMD_USER 1
 #define MM_CMD_INTERNAL 2
+#define MM_CMD_STATE 3
 
 struct serverError {
     long long count;

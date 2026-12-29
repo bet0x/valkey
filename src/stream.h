@@ -151,6 +151,7 @@ robj *streamDup(robj *o);
 int streamValidateListpackIntegrity(unsigned char *lp, size_t size, uint64_t *valid_count);
 int streamParseID(const robj *o, streamID *id);
 int streamGenericParseIDOrReply(client *c, const robj *o, streamID *id, uint64_t missing_seq, int strict, int *seq_given);
+int streamEntryExists(stream *s, streamID *id);
 sds createStreamIDString(streamID *id);
 robj *createObjectFromStreamID(streamID *id);
 int streamAppendItem(stream *s, robj **argv, int64_t numfields, streamID *added_id, streamID *use_id, int seq_given);

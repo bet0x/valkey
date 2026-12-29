@@ -1,0 +1,88 @@
+{
+    "KEYINFO": {
+        "summary": "Returns the clock, the origin and the tombstone state of a key of a multi-master node.",
+        "complexity": "O(1). For a list O(N) where N is the number of elements and removed elements with their own clock.",
+        "group": "server",
+        "since": "255.255.255",
+        "arity": -3,
+        "container": "MULTIMASTER",
+        "function": "multimasterCommand",
+        "command_flags": [
+            "READONLY"
+        ],
+        "acl_categories": [
+            "KEYSPACE",
+            "READ",
+            "SLOW"
+        ],
+        "command_tips": [
+            "NONDETERMINISTIC_OUTPUT"
+        ],
+        "key_specs": [
+            {
+                "flags": [
+                    "RO",
+                    "ACCESS"
+                ],
+                "begin_search": {
+                    "index": {
+                        "pos": 2
+                    }
+                },
+                "find_keys": {
+                    "range": {
+                        "lastkey": 0,
+                        "step": 1,
+                        "limit": 0
+                    }
+                }
+            }
+        ],
+        "arguments": [
+            {
+                "name": "key",
+                "type": "key",
+                "key_spec_index": 0
+            },
+            {
+                "name": "element",
+                "type": "oneof",
+                "optional": true,
+                "arguments": [
+                    {
+                        "name": "element",
+                        "type": "string"
+                    },
+                    {
+                        "name": "path-field",
+                        "type": "block",
+                        "arguments": [
+                            {
+                                "name": "path",
+                                "type": "string"
+                            },
+                            {
+                                "name": "field",
+                                "type": "string"
+                            }
+                        ]
+                    }
+                ]
+            }
+        ],
+        "reply_schema": {
+            "type": "object",
+            "description": "The multi-master state of the key, and of the element if one is given.",
+            "additionalProperties": {
+                "oneOf": [
+                    {
+                        "type": "string"
+                    },
+                    {
+                        "type": "integer"
+                    }
+                ]
+            }
+        }
+    }
+}

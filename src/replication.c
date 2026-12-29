@@ -10818,17 +10818,22 @@ static void mvccResetSlotFlushClocks(void) {
     server.mvcc_slot_flush_clock = NULL;
 }
 
-/* The clock of a key is never older than the last flush of its slot in its DB, and outside cluster mode also of its DB. */
+/* The clock of the last flush that a key obeys: of its slot in its DB, and outside cluster mode also of its DB. */
+static uint64_t mvccKeyFlushClock(int dbid, robj *keyobj) {
+    uint64_t ts = 0;
+    if (dbid < 0 || dbid >= server.dbnum) return 0;
+    if (server.mvcc_slot_flush_clock && server.mvcc_slot_flush_clock[dbid])
+        ts = server.mvcc_slot_flush_clock[dbid][mmKeySlot(keyobj)];
+    if (server.cluster_enabled) return ts;
+    if (server.mvcc_db_flush_clock && server.mvcc_db_flush_clock[dbid] > ts) ts = server.mvcc_db_flush_clock[dbid];
+    return ts;
+}
+
+/* The clock of a key is never older than the last flush that it obeys (mvccKeyFlushClock()). */
 static uint64_t mvccGetKeyClock(int dbid, robj *keyobj) {
     uint64_t ts = mvccGetOwnKeyClock(dbid, keyobj);
-    if (server.mvcc_slot_flush_clock && dbid >= 0 && dbid < server.dbnum && server.mvcc_slot_flush_clock[dbid]) {
-        uint64_t flush = server.mvcc_slot_flush_clock[dbid][mmKeySlot(keyobj)];
-        if (flush > ts) ts = flush;
-    }
-    if (server.cluster_enabled) return ts;
-    if (server.mvcc_db_flush_clock && dbid >= 0 && dbid < server.dbnum && server.mvcc_db_flush_clock[dbid] > ts)
-        ts = server.mvcc_db_flush_clock[dbid];
-    return ts;
+    uint64_t flush = mvccKeyFlushClock(dbid, keyobj);
+    return flush > ts ? flush : ts;
 }
 
 static int mvccComposedKeySlot(sds mvcc_key) {
@@ -40645,6 +40650,155 @@ static void mmPeersCommand(client *c) {
     dictReleaseIterator(di);
 }
 
+/* The origin ID in a clock tie-break: "<origin>:<replay-id>", "~<origin>" of a fold, or the origin only (a list write),
+ * each also with the mark of replicationMMOpsMakesKey(). An empty string if there is none (a flush, an expire). */
+static sds mmTieBreakOriginId(const char *tie_break) {
+    if (tie_break == NULL) return sdsempty();
+    if (*tie_break == '~') tie_break++;
+    size_t len = strspn(tie_break, "0123456789abcdefABCDEF");
+    return len == CONFIG_RUN_ID_SIZE ? sdsnewlen(tie_break, len) : sdsempty();
+}
+
+/* The element entry of a key if it is valid (mvccGetKeyElems()), without a change: a stale entry stays. */
+static mvccKeyElems *mvccPeekKeyElems(int dbid, robj *keyobj) {
+    dictEntry *de = server.mvcc_key_elems ? dictFind(server.mvcc_key_elems, mvccLookupKey(dbid, keyobj)) : NULL;
+    if (de == NULL) return NULL;
+    mvccKeyElems *e = dictGetVal(de);
+    return e->key.ts == mvccGetKeyClock(dbid, keyobj) && mvccTieBreakEqual(e->key.tie_break, mvccGetKeyTieBreak(dbid, keyobj)) ? e : NULL;
+}
+
+/* Take the clock (ts, tie_break) in c if it is newer. c does not own its tie-break. */
+static void mmKeyInfoNewest(mvccClock *c, uint64_t ts, const char *tie_break) {
+    if (ts && mvccClockCmp(c, ts, tie_break) < 0) *c = (mvccClock){ts, (char *)tie_break};
+}
+
+/* Reply the fields <prefix>clock, <prefix>time, <prefix>origin and <prefix>local of a clock. */
+static void mmKeyInfoReplyClock(client *c, const char *prefix, const mvccClock *clock) {
+    const char *names[] = {"clock", "time", "origin", "local"};
+    sds origin = mmTieBreakOriginId(clock->tie_break);
+    for (int i = 0; i < 4; i++) {
+        addReplyBulkSds(c, sdscatfmt(sdsempty(), "%s%s", prefix, names[i]));
+        if (i == 0) addReplyLongLong(c, (long long)clock->ts);
+        if (i == 1) addReplyLongLong(c, (long long)(clock->ts / 1000));
+        if (i == 2) addReplyBulkCBuffer(c, origin, sdslen(origin));
+        if (i == 3) addReplyLongLong(c, !strcasecmp(origin, server.mm_origin_id));
+    }
+    sdsfree(origin);
+}
+
+/* Return 1 if the element name is in the value o (NULL: no key). A hash field whose TTL ended is not. */
+static int mmKeyInfoElemExists(robj *o, sds name) {
+    double score;
+    if (o == NULL) return 0;
+    if (o->type == OBJ_HASH) return hashTypeExists(o, name);
+    if (o->type == OBJ_SET) return setTypeIsMember(o, name);
+    if (o->type == OBJ_ZSET) return zsetScore(o, name, &score) == C_OK;
+    if (o->type == OBJ_PATH_HASH) {
+        const char *path, *field;
+        size_t plen, flen;
+        if (pathHashElemSplit(name, sdslen(name), &path, &plen, &field, &flen) != C_OK) return 0;
+        robj *payload = pathHashTypeGetPayload(o, path, plen);
+        sds f = sdsnewlen(field, flen);
+        int found = payload != NULL && hashTypeExists(payload, f);
+        sdsfree(f);
+        return found;
+    }
+    streamID id;
+    robj *arg = createStringObject(name, sdslen(name));
+    int exists = streamParseID(arg, &id) == C_OK && streamEntryExists(objectGetVal(o), &id);
+    decrRefCount(arg);
+    return exists;
+}
+
+#define MM_KEYINFO_FIELDS 14
+#define MM_KEYINFO_ELEM_FIELDS 6
+
+/* MULTIMASTER KEYINFO <key> [<element> | <path> <field>]: the multi-master state of a key of the selected DB.
+ * It only reads: no expire, no change of the LRU or LFU data, no new or removed state (dbFind(), mvccPeekKeyElems()).
+ * - The clock is the newest of the key clock, the log of partial writes (mm_ops.c) and the list state (mm_list.c): a
+ *   partial write and a list write do not set the key clock.
+ * - A key whose TTL ended and that is not deleted yet does not exist for a client: exists 0, expired 1. It is not a
+ *   tombstone: its clocks are the clocks of its last writes.
+ * - A flush does not make a tombstone for each key: a flushed key has only the flush clock.
+ * - Without an element entry, the value, TTL and reset clocks are the key clock.
+ * - An element of a path hash is a field of a path, so it has two arguments.
+ * - An element without its own clock has the reset clock, if it exists: a write of the full key made it. */
+static void mmKeyInfoCommand(client *c) {
+    if (!replicationMMRules()) {
+        addReplyError(c, "MULTIMASTER KEYINFO requires multi-master yes");
+        return;
+    }
+    int dbid = c->db->id;
+    robj *key = c->argv[2];
+    robj *o = dbFind(c->db, objectGetVal(key));
+    int expired = o != NULL && keyIsExpired(c->db, key);
+    mvccKeyElems *e = mvccPeekKeyElems(dbid, key);
+    int type = o ? o->type : (e ? e->type : -1);
+    if (expired) o = NULL;
+
+    sds elem = NULL;
+    if (c->argc == 5) {
+        if (type != -1 && type != OBJ_PATH_HASH) {
+            addReplyErrorObject(c, shared.wrongtypeerr);
+            return;
+        }
+        elem = mvccPathHashElemName(c->argv[3], c->argv[4]);
+    } else if (c->argc == 4) {
+        if (type == OBJ_PATH_HASH) {
+            addReplyError(c, "an element of a path hash is a path and a field: MULTIMASTER KEYINFO <key> <path> <field>");
+            return;
+        }
+        if (type != -1 && type != OBJ_HASH && type != OBJ_SET && type != OBJ_ZSET && type != OBJ_STREAM) {
+            addReplyErrorObject(c, shared.wrongtypeerr);
+            return;
+        }
+        streamID id;
+        if (type == OBJ_STREAM) {
+            if (streamGenericParseIDOrReply(c, c->argv[3], &id, 0, 1, NULL) != C_OK) return;
+            elem = createStreamIDString(&id);
+        } else {
+            elem = mvccObjectToSds(c->argv[3]);
+        }
+    }
+
+    mvccClock own = {mvccGetOwnKeyClock(dbid, key), mvccGetKeyTieBreak(dbid, key)};
+    mvccClock value = e ? e->value : own, meta = e ? e->meta : own, reset = e ? e->reset : own, last = own;
+    const char *tb = NULL;
+    uint64_t ts = mmOpsNewestWrite(dbid, key, NULL, &tb);
+    mmKeyInfoNewest(&value, ts, tb);
+    mmKeyInfoNewest(&last, ts, tb);
+    ts = mmListNewestWrite(dbid, key, &tb);
+    mmKeyInfoNewest(&value, ts, tb);
+    mmKeyInfoNewest(&last, ts, tb);
+
+    addReplyMapLen(c, MM_KEYINFO_FIELDS + (elem ? MM_KEYINFO_ELEM_FIELDS : 0));
+    mmReplyFieldLongLong(c, "exists", o != NULL);
+    mmReplyFieldLongLong(c, "expired", expired);
+    mmReplyFieldStr(c, "type", getObjectTypeName(o));
+    mmKeyInfoReplyClock(c, "", &last);
+    mmReplyFieldLongLong(c, "tombstone", o == NULL && !expired && last.ts != 0);
+    mmReplyFieldLongLong(c, "value_clock", (long long)value.ts);
+    sds origin = mmTieBreakOriginId(value.tie_break);
+    mmReplyFieldStr(c, "value_origin", origin);
+    sdsfree(origin);
+    mmReplyFieldLongLong(c, "ttl_clock", (long long)meta.ts);
+    mmReplyFieldLongLong(c, "reset_clock", (long long)reset.ts);
+    mmReplyFieldLongLong(c, "flush_clock", (long long)mvccKeyFlushClock(dbid, key));
+    mmReplyFieldLongLong(c, "elements", e ? (long long)dictSize(e->elems) : 0);
+    if (elem == NULL) return;
+
+    int exists = mmKeyInfoElemExists(o, elem);
+    dictEntry *de = e ? dictFind(e->elems, elem) : NULL;
+    mvccClock ec = de ? *(mvccClock *)dictGetVal(de) : (exists ? reset : (mvccClock){0, NULL});
+    ts = mmOpsNewestWrite(dbid, key, elem, &tb);
+    mmKeyInfoNewest(&ec, ts, tb);
+    mvccFieldTtl *r = mvccFieldTtlFind(e, elem);
+    mmReplyFieldLongLong(c, "element_exists", exists);
+    mmKeyInfoReplyClock(c, "element_", &ec);
+    mmReplyFieldLongLong(c, "element_ttl_clock", r ? (long long)r->clock.ts : 0);
+    sdsfree(elem);
+}
+
 void multimasterCommand(client *c) {
     if (c->argc == 2 && !strcasecmp(objectGetVal(c->argv[1]), "help")) {
         const char *help[] = {
@@ -40655,6 +40809,11 @@ void multimasterCommand(client *c) {
             "FORGET <origin-id>",
             "    Remove an origin that is not a node of the mesh any more (an old origin ID) on all nodes. Refused for a live",
             "    origin and for the origin ID of this node.",
+            "KEYINFO <key> [<element> | <path> <field>]",
+            "    Return the multi-master state of a key of the selected database: the clock and the origin of its last write,",
+            "    the clocks of its value, TTL, reset and flush, and if it is a tombstone. With an element (a hash field, a set",
+            "    or sorted set member, a stream ID; for a path hash a path and a field), also the clock and the origin of the",
+            "    element. It changes nothing.",
             "PEERS",
             "    Return the peer links (host, port, state, offset, replay counters, lag, sync state) and the origins",
             "    (id, direct, clock, cover, age, digest, retiring) of this node, with the values of INFO multimaster.",
@@ -40681,6 +40840,13 @@ void multimasterCommand(client *c) {
             return;
         }
         addReplyBulkCBuffer(c, server.mm_origin_id, CONFIG_RUN_ID_SIZE);
+        return;
+    }
+    if (c->argc >= 3 && !strcasecmp(objectGetVal(c->argv[1]), "keyinfo")) {
+        if (c->argc > 5)
+            addReplySubcommandSyntaxError(c);
+        else
+            mmKeyInfoCommand(c);
         return;
     }
     if (server.cluster_enabled) {
