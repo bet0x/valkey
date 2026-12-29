@@ -5000,6 +5000,12 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
                     decrRefCount(auxval);
                     goto eoferr;
                 }
+                if ((rdbflags & RDBFLAGS_MM_MERGE) && replicationMMMergeClockAhead(rsi)) {
+                    decrRefCount(auxkey);
+                    decrRefCount(auxval);
+                    ret = RDB_FAILED;
+                    goto cleanup;
+                }
             } else if (!strcasecmp(objectGetVal(auxkey), "lua")) {
                 /* Won't load the script back in memory anymore. */
             } else if (!strcasecmp(objectGetVal(auxkey), "redis-ver")) {

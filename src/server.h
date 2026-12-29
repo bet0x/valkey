@@ -1466,6 +1466,10 @@ typedef struct ClientReplicationData {
     int mm_data_tag_seen;                    /* 1 if this forward link of an origin told the tag of its process (REPLCONF mm-data-tag, mmDataTagLinkEnsure()). */
     list *mm_held_replies;                   /* Peer link: the ACKs that wait for their frames to apply, in order. */
     long long mm_ref_wait_ms;                /* Peer link: monotonic time (ms) when its reference frame started to wait, 0 if none. */
+    uint64_t mm_ahead_clock;                 /* Peer or primary link: the clock of its frame on hold because of mm-max-clock-ahead, 0 if none. */
+    long long mm_ahead_told_ms;              /* Peer link: monotonic time (ms) of the last +MMCLOCKAHEAD. */
+    long long mm_ahead_log_ms;               /* Peer or primary link: monotonic time (ms) of the last log line of a hold. */
+    long long mm_ahead_ok_ms;                /* Peer link: monotonic time (ms) of the last clock heartbeat that was not on hold. */
     char mm_ref_via[CONFIG_RUN_ID_SIZE + 1]; /* Peer link: the origin ID of the primary sent with +MMREFVIA, empty if none. */
     unsigned long long mm_input_seen;        /* Peer link: net_input_bytes at the last reachability check of its peer. */
     time_t mm_input_at;                      /* Peer link: Unix time when that check saw new input, 0 if never. */
@@ -2059,6 +2063,9 @@ typedef struct valkeyUpstreamRuntime {
     int mm_hold_unsupported;                     /* The peer does not support REPLCONF mm-hold. */
     uint64_t mm_ref_replica;                     /* Client ID of the replica of this node that is this upstream and takes reference frames, 0 if none known. */
     char mm_ref_via[CONFIG_RUN_ID_SIZE + 1];     /* +MMREFVIA: the origin ID of the primary whose stream brings the frames of this node to the peer, empty if none. */
+    long long mm_ahead_refused_ms;               /* +MMCLOCKAHEAD: how far (ms) the clock of the frame on hold is above the limit of the peer. */
+    long long mm_ahead_until;                    /* Monotonic time (ms) to which the last +MMCLOCKAHEAD is valid, 0 if none. */
+    long long mm_ahead_log_ms;                   /* Monotonic time (ms) of the last log line of +MMCLOCKAHEAD. */
     int mm_ref_mode;                             /* Send plan of the current own frame (mmRefPlan()): MM_REF_FULL, MM_REF_SELF or MM_REF_VIA. */
     int mm_ref_drop;                             /* 1 if the link must close: the link of its via node stopped with reference frames without ACK. */
 } valkeyUpstreamRuntime;
@@ -2862,6 +2869,8 @@ struct valkeyServer {
     int mm_divergence_repair;                                    /* If enabled, a confirmed divergence starts a full sync with merge. */
     int mm_divergence_confirm_time;                              /* Seconds that a digest difference at the same progress must stay before it is a divergence. */
     int mm_max_clock_skew;                                       /* Milliseconds. A node whose clock is farther from the median clock of its peers refuses local writes. 0: off. */
+    int mm_max_clock_ahead;                                      /* Milliseconds. A peer clock that is more than this ahead of the local time is not applied (replicationMMClockAheadHolds()). 0: off. */
+    unsigned long long mm_clock_ahead_refused;                   /* Frames and clock heartbeats on hold and merges refused because of mm-max-clock-ahead. */
     long long mm_clock_skew_us;                                  /* Wall clock of this node minus the median wall clock of this node and its peers, the part that the samples prove (each sample less half of its round trip time). */
     int mm_clock_skew_peers;                                     /* Peers with a wall clock sample in mm_clock_skew_us. */
     int mm_clock_skew_refusing;                                  /* 1 while local writes are refused because of mm-max-clock-skew. */
@@ -4325,6 +4334,8 @@ typedef struct mmPeerLinkView {
     long long clock_offset_us;
     long long clock_rtt_us;
     long long replay_lag_ms;
+    long long clock_ahead_held_ms;    /* this node holds the frames of the peer (mm-max-clock-ahead): ms above the limit */
+    long long clock_ahead_refused_ms; /* the peer holds the frames of this node: ms above its limit */
 } mmPeerLinkView;
 list *mmPeerLinkList(void);
 void mmPeerLinkViewFill(list *l, listNode *ln, mmPeerLinkView *v);
@@ -4406,6 +4417,10 @@ void mvccGcFeedStats(unsigned long long *fed_keys, unsigned long long *psync_ref
 size_t rreplaySeenRangeCount(void);
 int replicationMMFlowHolds(client *c, int is_may_replicate_command);
 int replicationMMRefWaits(client *c);
+int replicationMMClockAheadHolds(client *c);
+unsigned long replicationMMClockAheadHeldLinks(void);
+void replicationMMClockAheadView(valkeyUpstreamRuntime *runtime, long long *held_ms, long long *refused_ms);
+int replicationMMMergeClockAhead(const rdbSaveInfo *rsi);
 sds replicationMMRefInfo(sds info);
 void replicationMMSkipReset(void);
 int replicationMMSkipPlan(client *c, listNode *last_node, size_t last_pos);

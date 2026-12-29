@@ -201,6 +201,8 @@ The behavior that this branch implements includes:
      at the same progress only.
 7. A clock skew check: each node measures the clocks of its peers (`mm_clock_skew_us`). With `mm-max-clock-skew`, a node
    whose clock is far from the median clock refuses its own writes (`-MMCLOCKSKEW`). LWW needs NTP on all nodes.
+   With `mm-max-clock-ahead` (default 60000 ms), a node also does not take a clock of a peer that is far in the future
+   (note 4 of section 9).
 8. An optional write pause of an isolated node. With `multi-master-min-peers`, a node that reaches fewer peers refuses
    its own writes (`-MMISOLATED`, note 32 of section 9). The pause is off by default (availability first).
 9. Runtime observability and replay counters in `INFO multimaster`.
@@ -642,6 +644,8 @@ The section starts with a summary for a quick check (for example a health check 
       sync is for a frame of the stream of the primary that the node rejects (see "rejected frame" below).
     - A merge must bring a frame that the node rejects. The frame is of a forward link or of the stream of the
       primary (`mm_link_reject_repair`, the count of origins with such a lost clock).
+    - The clock guard holds a link or refuses a merge, on this node or on a peer (`mm-max-clock-ahead`, note 4 of
+      section 9).
   - `ok`
 
   A hold of flow control (note 21) is not a state of `mm_status`. During a hold, the status stays the same (for
@@ -716,6 +720,7 @@ Other fields (not a complete list):
     is up). The line adds these frames when it gets the origin ID, so the value can grow in one step. The totals of
     all links by kind are `mm_rx_stream_frames`, `mm_rx_peer_frames` and `mm_rx_ref_frames` (note 26).
 - `mvcc_clock`, `mvcc_clock_ahead_frames`, `mvcc_bad_clock_frames`, `mvcc_bad_clocks` (note 4)
+- `mm_clock_ahead_refused`, `mm_clock_ahead_held_links` (note 4)
 - `mm_mesh_closed`, `mm_digest`, `mm_divergence_detected`
 - `mm_digest` on a replica: a plain replica with `mm_rules:1` (and a replica of such a replica) keeps the content
   terms of its primary. Its `mm_digest` is then the `mm_digest` of its primary and of the peers of its primary. This
@@ -1132,6 +1137,7 @@ flat array of field/value pairs.
   - `replay_pending_frames`, `replay_pending_dropped`, `replay_lag_ms`
   - `replicates_from_us`, `links_to_us`
   - `clock_offset_us`, `clock_rtt_us`, `mm_clock_sent`
+  - `clock_ahead_held_ms`, `clock_ahead_refused_ms` (note 4 of section 9)
   - the `mm_*_unsupported` flags
 
   The fields have the meaning of the `master_<n>` fields above.
@@ -1360,6 +1366,37 @@ does not allow `MULTIMASTER`. In cluster mode, each node removes the old ID at o
    - `REPLCONF mm-data-clock`, `mm-clock` and the other cover and progress records of a peer with such a clock get an
      error or are not valid. The node drops an element entry with such a clock.
    `mvcc_bad_clocks` counts all refused clocks. `DEBUG MM-CLOCK-RAISE` has no ceiling (tests only).
+
+   Guard against a clock far in the future (`mm-max-clock-ahead`, milliseconds, default 60000, 0: off, can change at
+   run time). Without the guard, one node with a bad clock moves the clocks of all nodes, and its writes win until that
+   time comes. The limit of a node is its local time plus `mm-max-clock-ahead`, or its MVCC clock if that is higher.
+   - A frame or a clock heartbeat of a peer above the limit does not apply and gets no ACK. The link stays connected
+     and waits. The later frames of the link wait behind it, also the frames of other origins that the peer relays.
+     When the clock is in the limit, the frames apply in order. The peer keeps the frames in its queue until the ACK.
+   - The guard also applies to the stream of the primary of a multi-master node, because that primary is a peer. It does
+     not apply to a plain replica, to the AOF or to the RDB that a node loads at its start.
+   - A node refuses the RDB of a full sync or of a merge above the limit before the first key. It tries again when the
+     link of the peer is not on hold, or after 5 to 60 seconds if the peer has no link to this node. A node with more
+     upstreams takes the next upstream as its primary.
+   - The other nodes continue to replicate between them. The node with the bad clock continues to get their writes, and
+     its own clients can write. Its queue can pass `rreplay-pending-max-entries`. Then the peers get its writes with a
+     merge when they accept its clock.
+   - On the node that holds: `mm_clock_ahead_held_links` (links on hold now) and `mm_clock_ahead_refused` (frames and
+     heartbeats that waited, and refused merges). `clock_ahead_held_ms` on the `master_<n>` line of the peer is the
+     time above the limit.
+   - On the node with the bad clock: `clock_ahead_refused_ms` on the `master_<n>` line of each peer that holds its link.
+     Its log tells it to correct its clock. Each node logs one line for each link each minute.
+
+   To recover:
+   1. Correct the clock of the bad node (NTP). A small excess then corrects itself.
+   2. Look at `mvcc_clock_ahead_us` on the bad node. The MVCC clock does not go back, so it can stay far ahead after the
+      correction. The links then stay on hold until that time comes.
+   3. If it is far ahead, stop the bad node with `SHUTDOWN NOSAVE`. Remove its RDB and its AOF from its `dir`. Keep
+      `mm-node.local`, so that the peers remove the old origin ID ("Old origin IDs" in section 8). Start it empty, and
+      add its upstreams again if they are not in its config. It gets the data with a full sync from a good node. **The writes of the bad node that the other
+      nodes did not get are lost.**
+   4. To keep these writes, do `CONFIG SET mm-max-clock-ahead 0` on the good nodes in place of step 3. All nodes then
+      take the bad clock. Their later writes still get higher clocks than it, but the clocks of the mesh stay ahead.
 5. Commands that do not replicate between the nodes:
    - The node rejects SWAPDB with `MMNOREPL`, also in a transaction, a script, a function or a module call.
      LWW orders writes per key, and a swap of two databases needs one order of all swaps on all nodes.

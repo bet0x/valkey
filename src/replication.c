@@ -347,6 +347,15 @@ static int mmMergeServedConfirm(const char *token, long long since_ms);
 static int mmFirstContactMergeCron(void);
 static void mmFirstContactMergeDone(const char *host, int port, const char *token);
 static void mmMergeSessionFail(const char *err);
+static void mmClockAheadWake(void);
+static void upstreamRuntimeClockAhead(valkeyUpstreamRuntime *runtime, const char *buf, size_t len);
+static int mmClockAheadPeerHolds(const valkeyUpstreamRuntime *runtime);
+static int mmClockAheadOriginHolds(sds origin);
+static int mmClockAheadPeerWaits(const char *host, int port);
+static int mmClockAheadPrimaryWaits(void);
+static int mmClockAheadActive(void);
+static int mmClockAheadHeld(const client *c);
+static int mmClockAheadPrimaryHeldLately(void);
 static int mmMergeSessionCover(client *c, sds cover, sds tags);
 static char mm_merge_sender[CONFIG_RUN_ID_SIZE + 1]; /* The origin ID of the node whose RDB the merge loads, "" if not known. */
 static int mm_merge_session_load = 0;                /* 1 while the merge of the RDB of a merge session runs (mmMergeSessionLoad()). */
@@ -2702,6 +2711,8 @@ static int processUpstreamForwardReplyBuffer(valkeyUpstreamRuntime *runtime) {
                     upstreamRuntimeFromReply(runtime, runtime->replybuf[8], runtime->replybuf[10]);
                 } else if (line_len == 10 && !strncmp(runtime->replybuf, "+MMRESTART", 10)) {
                     mmPrimaryRestartNotice(runtime);
+                } else if (line_len > 14 && !strncmp(runtime->replybuf, "+MMCLOCKAHEAD ", 14)) {
+                    upstreamRuntimeClockAhead(runtime, runtime->replybuf + 14, line_len - 14);
                 } else if (line_len > 12 && !strncmp(runtime->replybuf, "+MMREJECTED ", 12)) {
                     upstreamRuntimeFrameRejected(runtime, runtime->replybuf + 12, line_len - 12);
                 } else if (line_len > 9 && !strncmp(runtime->replybuf, "+MMLINKS ", 9)) {
@@ -10381,6 +10392,10 @@ static void mmRepairCron(void) {
         return;
     }
     if (is_primary && (!need_sync || r->last_switch != 0)) return;
+    if (mmClockAheadPeerWaits(r->host, r->port)) {
+        if (listLength(mm_repair_queue) > 1) listRotateHeadToTail(mm_repair_queue);
+        return;
+    }
     if (r->last_switch != 0 && server.unixtime - r->last_switch < 5) return;
     if (mmRepairWaitsForPeer(r)) {
         if (listLength(mm_repair_queue) > 1) listRotateHeadToTail(mm_repair_queue);
@@ -10454,7 +10469,8 @@ int replicationMMDivergedOrigins(void) {
  * replica has no links to the peer clusters: its peers are its primary and, on a writer replica, the primaries of its
  * cluster (mmClusterReplicaHealthPeers()).
  * - syncing: a peer link needs a full sync or a repair of lost frames, a restart repair runs (mm_restart_repair), a
- *   repair sync or merge session waits in the repair queue, or the data cover of an origin waits for a merge that
+ *   repair sync or merge session waits in the repair queue, the clock guard stops frames or a merge
+ *   (mm-max-clock-ahead), or the data cover of an origin waits for a merge that
  *   brings a frame that this node skipped (mm_link_reject_repair)
  * - ok
  * ready: the node answers reads and writes now (not loading, clock_skew, queue_full or isolated).
@@ -10484,7 +10500,7 @@ void replicationMMHealth(mmHealth *h) {
         h->peers_connected = server.repl_state == REPL_STATE_CONNECTED;
     }
     if (server.repl_state == REPL_STATE_TRANSFER || server.mm_restart_repair || (mm_repair_queue && listLength(mm_repair_queue)) ||
-        mmDataLostCount())
+        mmDataLostCount() || mmClockAheadActive())
         repair = 1;
     int diverged = replicationMMDivergedOrigins() > 0;
     int queue_full = replicationPrimaryReplayQueueIsFull();
@@ -22525,7 +22541,7 @@ static int mmFlowLocalLag(long long now, int refresh) {
     while ((ln = listNext(&li)) != NULL) {
         client *r = listNodeValue(ln);
         if (r->repl_data == NULL) continue;
-        if (refresh) r->repl_data->mm_flow.peer = mmFlowReplicaIsPeer(r);
+        if (refresh) r->repl_data->mm_flow.peer = mmFlowReplicaIsPeer(r) && !mmClockAheadOriginHolds(r->repl_data->replica_uuid);
         if (r->repl_data->mm_flow.peer) {
             size_t used = getClientOutputBufferMemoryUsage(r);
             int alive = mmFlowPeerAlive(r->repl_data->replica_uuid, &r->repl_data->mm_flow, now) || mmFlowReplicaSyncs(r);
@@ -22547,9 +22563,10 @@ static int mmFlowLocalLag(long long now, int refresh) {
         listRewind(server.upstream_runtime, &li);
         while ((ln = listNext(&li)) != NULL) {
             valkeyUpstreamRuntime *rt = listNodeValue(ln);
-            if (!upstreamRuntimeLinkIsUp(rt) || rt->replay_pending_frames == NULL) {
+            int ahead = mmClockAheadPeerHolds(rt);
+            if (!upstreamRuntimeLinkIsUp(rt) || rt->replay_pending_frames == NULL || ahead) {
                 mmFlowSourceIdle(&rt->mm_flow);
-                if (rt->replay_pending_frames == NULL) rt->mm_flow.guard = 0;
+                if (rt->replay_pending_frames == NULL || ahead) rt->mm_flow.guard = 0;
                 continue;
             }
             rreplayPendingFrame *e = upstreamRuntimeFirstUnapplied(rt);
@@ -22579,7 +22596,7 @@ static int mmFlowLocalLag(long long now, int refresh) {
         listRewind(server.upstream_runtime, &li);
         while ((ln = listNext(&li)) != NULL) {
             valkeyUpstreamRuntime *rt = listNodeValue(ln);
-            if (rt->replay_pending_frames == NULL) continue;
+            if (rt->replay_pending_frames == NULL || mmClockAheadPeerHolds(rt)) continue;
             size_t flimit = server.rreplay_pending_max_entries > 0 ? (size_t)server.rreplay_pending_max_entries : 0;
             if (!upstreamRuntimeLinkIsUp(rt)) {
                 size_t value = upstreamRuntimeUnapplied(rt);
@@ -22965,6 +22982,7 @@ static int mmWriterFlowLag(long long now);
 void replicationMMFlowCron(void) {
     static long long last_check = 0;
     static int idle_without_mm = 0;
+    mmClockAheadWake();
     mmRefWake();
     if (!server.active_replica) {
         if (idle_without_mm && !mm_flow_load_sent && !server.mm_flow_holding && !mm_relay_released) return;
@@ -29366,7 +29384,8 @@ static void mmMergeSessionFail(const char *err) {
               mmMergeStateName(mm_merge->state), err);
     mm_cluster_merge_failures++;
     if (!mmClusterProto() && mm_merge->state != MM_MERGE_CONNECTING && server.active_replica && server.multi_master &&
-        mm_repair_queue && findConfiguredUpstreamNode(mm_merge->host, mm_merge->port)) {
+        mm_repair_queue && findConfiguredUpstreamNode(mm_merge->host, mm_merge->port) &&
+        !mmClockAheadPeerWaits(mm_merge->host, mm_merge->port)) {
         listIter li;
         listNode *ln;
         listRewind(mm_repair_queue, &li);
@@ -29836,6 +29855,10 @@ static void mmClusterRepairCron(void) {
         listRotateHeadToTail(mm_repair_queue);
         return;
     }
+    if (mmClockAheadPeerWaits(r->host, r->port)) {
+        if (listLength(mm_repair_queue) > 1) listRotateHeadToTail(mm_repair_queue);
+        return;
+    }
     if (r->last_switch != 0 && server.unixtime - r->last_switch < 5) return;
     if (mmRepairWaitsForPeer(r)) {
         if (listLength(mm_repair_queue) > 1) listRotateHeadToTail(mm_repair_queue);
@@ -30091,6 +30114,10 @@ static int mmFirstContactMergeCron(void) {
     if (server.unixtime - r->since > 60 && listLength(mm_repair_queue) > 1) {
         r->since = server.unixtime;
         listRotateHeadToTail(mm_repair_queue);
+        return 1;
+    }
+    if (mmClockAheadPeerWaits(r->host, r->port)) {
+        if (listLength(mm_repair_queue) > 1) listRotateHeadToTail(mm_repair_queue);
         return 1;
     }
     if (r->last_switch != 0 && server.unixtime - r->last_switch < 5) return 1;
@@ -33993,9 +34020,10 @@ static int rreplayRefProcessed(sds origin, unsigned long long replay_id) {
 
 /* Return 1 if a reference frame on c can wait for the stream of the primary of this node: this node has a primary, the
  * primary is the via node of the frame (the origin, or the node named in the frame; or its origin ID is not known yet),
- * and the frame waited less than repl-timeout. */
+ * and the frame waited less than repl-timeout. Not while the stream is on hold because of the clock of another frame
+ * (mm-max-clock-ahead): the frames of the good origins do not wait for it. */
 static int rreplayRefCanWait(client *c, sds via, long long now_ms) {
-    if (server.primary_host == NULL) return 0;
+    if (server.primary_host == NULL || (server.primary && mmClockAheadHeld(server.primary))) return 0;
     valkeyUpstreamRuntime *p = findCurrentPrimaryUpstreamRuntime();
     if (p && p->peer_origin_id && strcasecmp(p->peer_origin_id, via)) return 0;
     long long since = c->repl_data->mm_ref_wait_ms;
@@ -34051,6 +34079,307 @@ static void mmRefWake(void) {
     }
 }
 
+#define MM_AHEAD_TELL_MS 1000
+#define MM_AHEAD_LOG_MS 60000
+#define MM_AHEAD_RETRY_MIN_MS 5000
+#define MM_AHEAD_RETRY_MAX_MS 60000
+
+/* A peer whose RDB this node refused to merge (replicationMMMergeClockAhead()). */
+typedef struct mmAheadPeer {
+    sds host;
+    int port;
+    uint64_t clock;
+    long long since;
+    long long until;
+} mmAheadPeer;
+
+static list *mm_ahead_waiting = NULL;     /* Client IDs of the links on hold (replicationMMClockAheadHolds()). */
+static list *mm_ahead_peers = NULL;       /* mmAheadPeer entries. */
+static long long mm_ahead_primary_ms = 0; /* Monotonic time (ms) when the primary link was last on hold, 0 if never. */
+
+static void mmAheadPeerFree(void *ptr) {
+    mmAheadPeer *p = ptr;
+    sdsfree(p->host);
+    zfree(p);
+}
+
+/* How far (ms, rounded up) the clock ts of a peer is above the limit of this node, 0 if this node accepts it. The limit
+ * is the larger of the local time plus mm-max-clock-ahead and the MVCC clock: a clock that this node already has is not
+ * refused, else a mesh that took a bad clock before stops. A clock above MVCC_CLOCK_MAX is not valid and has its own path. */
+static long long mmClockAheadMs(uint64_t ts) {
+    if (server.mm_max_clock_ahead == 0 || !server.active_replica || !server.multi_master) return 0;
+    if (ts <= server.mvcc_clock || ts > MVCC_CLOCK_MAX) return 0;
+    uint64_t limit = (uint64_t)ustime() + (uint64_t)server.mm_max_clock_ahead * 1000;
+    return ts > limit ? (long long)((ts - limit + 999) / 1000) : 0;
+}
+
+/* The highest clock that the command of the link c brings: the clock of an RREPLAY frame and of each command of a batch,
+ * or the clock of a heartbeat (REPLCONF mm-clock). 0 if it has none, or if it is not valid (the command refuses it). */
+static uint64_t mmLinkCommandClock(client *c) {
+    uint64_t high = 0, ts;
+    if (c->cmd->proc == replconfCommand) {
+        for (int j = 1; j + 1 < c->argc; j += 2) {
+            if (!sdsEncodedObject(c->argv[j]) || !sdsEncodedObject(c->argv[j + 1]) || strcasecmp(objectGetVal(c->argv[j]), "mm-clock")) continue;
+            const char *v = objectGetVal(c->argv[j + 1]);
+            const char *end = strchr(v, ':');
+            if (end && mvccClockFromString(v, (size_t)(end - v), &ts, 0) == C_OK && ts > high) high = ts;
+        }
+        return high;
+    }
+    if (rreplayFrameClock(c, &high) != 1) return 0;
+    if (!sdsEncodedObject(c->argv[5]) || strcasecmp(objectGetVal(c->argv[5]), "MULTI")) return high;
+    for (int pos = 7; pos + 3 <= c->argc;) {
+        long long argc;
+        if (mvccClockFromObject(c->argv[pos + 1], &ts, 0) != C_OK || getLongLongFromObject(c->argv[pos + 2], &argc) != C_OK ||
+            argc <= 0 || argc > c->argc - pos - 3)
+            return 0;
+        if (ts > high) high = ts;
+        pos += 3 + (int)argc;
+    }
+    return high;
+}
+
+/* Return 1 if the link c is on hold because of a clock too far ahead. */
+static int mmClockAheadHeld(const client *c) {
+    return c->repl_data && c->repl_data->mm_ahead_clock && c->flag.blocked && c->bstate && c->bstate->btype == BLOCKED_POSTPONE;
+}
+
+/* Return 1 if the stream of the primary was on hold because of a clock too far ahead in the last MM_AHEAD_RETRY_MAX_MS.
+ * With a primary that stays a little above the limit, a hold comes again with each of its frames. */
+static int mmClockAheadPrimaryHeldLately(void) {
+    return mm_ahead_primary_ms && (long long)(getMonotonicUs() / 1000) - mm_ahead_primary_ms < MM_AHEAD_RETRY_MAX_MS;
+}
+
+/* The guard against clocks far in the future (mm-max-clock-ahead). Return 1 if the command of c must wait
+ * (processCommand() postpones c): a frame or a clock heartbeat with a clock above the limit (mmClockAheadMs()), on a
+ * forward link of a peer to this node, also a relayed frame, or on the primary link of this multi-master node, whose
+ * primary is one of its peers. A plain replica takes each clock of its primary.
+ * Nothing of the frame changes the state of this node, and it gets no ACK, so its sender keeps it. The link stays
+ * connected and its later commands wait behind the frame in order, so no frame of any origin is lost or skipped, and
+ * there is no reconnect loop. mmClockAheadWake() runs the frame when the local time is near enough. If the link closes
+ * in that time, the sender sends all frames without ACK again on the next link. */
+int replicationMMClockAheadHolds(client *c) {
+    if (server.mm_max_clock_ahead == 0 && (c->repl_data == NULL || c->repl_data->mm_ahead_clock == 0)) return 0;
+    if (c->cmd->proc != rreplayCommand && c->cmd->proc != replconfCommand) return 0;
+    if (!c->flag.primary && !clientIsRReplayPeerLink(c)) return 0;
+    uint64_t ts = mmLinkCommandClock(c);
+    if (mmClockAheadMs(ts) == 0) {
+        if (ts && c->cmd->proc == replconfCommand && c->repl_data->mm_ahead_clock == 0)
+            c->repl_data->mm_ahead_ok_ms = (long long)(getMonotonicUs() / 1000);
+        c->repl_data->mm_ahead_clock = 0;
+        return 0;
+    }
+    if (c->repl_data->mm_ahead_clock == 0) server.mm_clock_ahead_refused++;
+    c->repl_data->mm_ahead_clock = ts;
+    if (c->flag.primary) mm_ahead_primary_ms = (long long)(getMonotonicUs() / 1000);
+    if (mm_ahead_waiting == NULL) {
+        mm_ahead_waiting = listCreate();
+        listSetFreeMethod(mm_ahead_waiting, zfree);
+    }
+    listIter li;
+    listNode *ln;
+    listRewind(mm_ahead_waiting, &li);
+    while ((ln = listNext(&li)) != NULL)
+        if (*(uint64_t *)listNodeValue(ln) == c->id) return 1;
+    uint64_t *idp = zmalloc(sizeof(*idp));
+    *idp = c->id;
+    listAddNodeTail(mm_ahead_waiting, idp);
+    return 1;
+}
+
+/* Run again the commands on hold whose clock is now in the limit (replicationMMClockAheadHolds()). For the others, tell
+ * the peer each second why its link waits (+MMCLOCKAHEAD <origin> <ms>, a peer of an older version ignores it), and log
+ * one line for each link each minute. Called in beforeSleep() before the blocked clients are served. */
+static void mmClockAheadWake(void) {
+    if (mm_ahead_waiting == NULL || listLength(mm_ahead_waiting) == 0) return;
+    long long now = (long long)(getMonotonicUs() / 1000);
+    listIter li;
+    listNode *ln;
+    listRewind(mm_ahead_waiting, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        client *c = lookupClientByID(*(uint64_t *)listNodeValue(ln));
+        if (c == NULL || !mmClockAheadHeld(c)) {
+            listDelNode(mm_ahead_waiting, ln);
+            continue;
+        }
+        long long ms = mmClockAheadMs(c->repl_data->mm_ahead_clock);
+        if (ms == 0) {
+            listDelNode(mm_ahead_waiting, ln);
+            unblockClient(c, 1);
+            continue;
+        }
+        if (c->flag.primary) mm_ahead_primary_ms = now;
+        const char *peer = c->flag.primary ? "the primary" : (c->repl_data->replica_uuid ? c->repl_data->replica_uuid : "?");
+        const char *origin = c->cmd->proc == rreplayCommand && sdsEncodedObject(c->argv[1]) ? objectGetVal(c->argv[1]) : peer;
+        if (!c->flag.primary && (c->repl_data->mm_ahead_told_ms == 0 || now - c->repl_data->mm_ahead_told_ms >= MM_AHEAD_TELL_MS)) {
+            c->repl_data->mm_ahead_told_ms = now;
+            addReplyStatusFormat(c, "MMCLOCKAHEAD %s %lld", origin, ms);
+        }
+        if (c->repl_data->mm_ahead_log_ms && now - c->repl_data->mm_ahead_log_ms < MM_AHEAD_LOG_MS) continue;
+        c->repl_data->mm_ahead_log_ms = now;
+        serverLog(LL_WARNING, "The link of %s%s (%s) is on hold: a clock of origin %s is %lld ms above the limit of this node (mm-max-clock-ahead %d ms ahead of the local time). Its frames apply when the clock is in the limit. Check the clocks (NTP) of the nodes.",
+                  c->flag.primary ? "" : "peer ", peer, getClientPeerId(c), origin, ms, server.mm_max_clock_ahead);
+    }
+}
+
+/* The links on hold now (INFO multimaster mm_clock_ahead_held_links). */
+unsigned long replicationMMClockAheadHeldLinks(void) {
+    unsigned long n = 0;
+    if (mm_ahead_waiting == NULL) return 0;
+    listIter li;
+    listNode *ln;
+    listRewind(mm_ahead_waiting, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        client *c = lookupClientByID(*(uint64_t *)listNodeValue(ln));
+        if (c && mmClockAheadHeld(c)) n++;
+    }
+    return n;
+}
+
+/* +MMCLOCKAHEAD <origin> <ms> on the forward link of runtime: the peer holds the frames of the link, because a clock of
+ * origin is ms above its limit. The frames stay in the replay queue. */
+static void upstreamRuntimeClockAhead(valkeyUpstreamRuntime *runtime, const char *buf, size_t len) {
+    long long ms;
+    if (len < CONFIG_RUN_ID_SIZE + 2 || buf[CONFIG_RUN_ID_SIZE] != ' ' ||
+        !string2ll(buf + CONFIG_RUN_ID_SIZE + 1, len - CONFIG_RUN_ID_SIZE - 1, &ms) || ms <= 0)
+        return;
+    long long now = (long long)(getMonotonicUs() / 1000);
+    runtime->mm_ahead_refused_ms = ms;
+    runtime->mm_ahead_until = now + 3 * MM_AHEAD_TELL_MS;
+    if (runtime->mm_ahead_log_ms && now - runtime->mm_ahead_log_ms < MM_AHEAD_LOG_MS) return;
+    runtime->mm_ahead_log_ms = now;
+    int own = !strncasecmp(buf, server.mm_origin_id, CONFIG_RUN_ID_SIZE);
+    serverLog(LL_WARNING, "Upstream %s:%d does not apply the frames of this node: a clock of %s %.*s is %lld ms above its limit (mm-max-clock-ahead of the upstream). %s",
+              runtime->host ? runtime->host : "?", runtime->port, own ? "this node" : "origin", CONFIG_RUN_ID_SIZE, buf, ms,
+              own ? "Correct the clock of this node (NTP)." : "Correct the clock of that origin (NTP).");
+}
+
+/* Return 1 if the peer of the forward link of runtime told in the last seconds that it holds the frames of the link
+ * (upstreamRuntimeClockAhead()). The flow control does not hold client writes for such a link: the hold can last as long
+ * as the clock is wrong. */
+static int mmClockAheadPeerHolds(const valkeyUpstreamRuntime *runtime) {
+    return runtime->mm_ahead_until && runtime->mm_ahead_until > (long long)(getMonotonicUs() / 1000);
+}
+
+/* mmClockAheadPeerHolds() for the peer with this origin ID (a replica that is a peer holds the stream of this node). */
+static int mmClockAheadOriginHolds(sds origin) {
+    if (origin == NULL || server.upstream_runtime == NULL) return 0;
+    valkeyUpstreamRuntime *runtime = mmUpstreamRuntimeOfOrigin(origin);
+    return runtime && mmClockAheadPeerHolds(runtime);
+}
+
+static listNode *mmAheadPeerFind(const char *host, int port) {
+    if (mm_ahead_peers == NULL || host == NULL) return NULL;
+    listIter li;
+    listNode *ln;
+    listRewind(mm_ahead_peers, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        mmAheadPeer *p = listNodeValue(ln);
+        if (p->port == port && !strcasecmp(p->host, host)) return ln;
+    }
+    return NULL;
+}
+
+/* A merge read an AUX field of the RDB of a peer: return 1 if its MVCC clock (of the node or of a key) is above the
+ * limit (mmClockAheadMs()). The load then stops before its first key, and nothing of the RDB is in the data. The next
+ * sync from this peer waits (mmClockAheadPeerWaits()). */
+int replicationMMMergeClockAhead(const rdbSaveInfo *rsi) {
+    long long ms = rsi ? mmClockAheadMs(rsi->mvcc_clock) : 0;
+    if (ms == 0) return 0;
+    const char *host = mm_merge_session_load && mm_merge ? mm_merge->host : server.primary_host;
+    int port = mm_merge_session_load && mm_merge ? mm_merge->port : server.primary_port;
+    server.mm_clock_ahead_refused++;
+    serverLog(LL_WARNING, "The merge of the RDB of peer %s:%d is refused before its first key: its MVCC clock is %lld ms above the limit of this node (mm-max-clock-ahead %d ms ahead of the local time). Check the clocks (NTP) of the nodes.",
+              host ? host : "?", port, ms, server.mm_max_clock_ahead);
+    if (host == NULL) return 1;
+    if (mm_ahead_peers == NULL) {
+        mm_ahead_peers = listCreate();
+        listSetFreeMethod(mm_ahead_peers, mmAheadPeerFree);
+    }
+    listNode *ln = mmAheadPeerFind(host, port);
+    if (ln) listDelNode(mm_ahead_peers, ln);
+    mmAheadPeer *p = zmalloc(sizeof(*p));
+    p->host = sdsnew(host);
+    p->port = port;
+    p->clock = rsi->mvcc_clock;
+    p->since = (long long)(getMonotonicUs() / 1000);
+    p->until = p->since + (ms < MM_AHEAD_RETRY_MIN_MS ? MM_AHEAD_RETRY_MIN_MS : (ms > MM_AHEAD_RETRY_MAX_MS ? MM_AHEAD_RETRY_MAX_MS : ms));
+    listAddNodeTail(mm_ahead_peers, p);
+    return 1;
+}
+
+/* Return 1 if a full sync or merge session from host:port must wait, because this node refused the last RDB of that
+ * peer (replicationMMMergeClockAhead()): each try is a new RDB on the peer. It waits while the forward link of the peer
+ * is on hold, and without such a link for the excess of the clock (5 to 60 seconds). It ends at once when a heartbeat of
+ * the peer shows a good clock, or when the config accepts the refused clock. */
+static int mmClockAheadPeerWaits(const char *host, int port) {
+    listNode *ln = mmAheadPeerFind(host, port);
+    if (ln == NULL) return 0;
+    mmAheadPeer *p = listNodeValue(ln);
+    listNode *rln = findUpstreamRuntimeNode(host, port);
+    valkeyUpstreamRuntime *runtime = rln ? listNodeValue(rln) : NULL;
+    client *link = runtime && runtime->peer_origin_id ? mmPeerLinkOf(runtime->peer_origin_id) : NULL;
+    if (mmClockAheadMs(p->clock)) {
+        if (link && mmClockAheadHeld(link)) return 1;
+        if ((long long)(getMonotonicUs() / 1000) < p->until && !(link && link->repl_data->mm_ahead_ok_ms > p->since)) return 1;
+    }
+    listDelNode(mm_ahead_peers, ln);
+    return 0;
+}
+
+/* mmClockAheadPeerWaits() for the primary of this node. The node changes its primary to the next upstream that does not
+ * wait, if it has one. */
+static int mmClockAheadPrimaryWaits(void) {
+    if (mm_ahead_peers == NULL || listLength(mm_ahead_peers) == 0) return 0;
+    if (!server.active_replica || !server.multi_master) {
+        listEmpty(mm_ahead_peers);
+        return 0;
+    }
+    int n = (int)listLength(server.upstreams);
+    while (server.primary_host && mmClockAheadPeerWaits(server.primary_host, server.primary_port))
+        if (--n <= 0 || selectConfiguredUpstreamAsPrimary(1) != C_OK) return 1;
+    return 0;
+}
+
+/* The clock guard fields of the link of runtime (INFO master_<n>, MULTIMASTER PEERS): held_ms is how far a clock of the
+ * peer is above the limit of this node, while this node holds its forward link or its stream or refuses its RDB, and
+ * refused_ms how far a clock of this node is above the limit of the peer (+MMCLOCKAHEAD). 0: no hold. */
+void replicationMMClockAheadView(valkeyUpstreamRuntime *runtime, long long *held_ms, long long *refused_ms) {
+    *refused_ms = mmClockAheadPeerHolds(runtime) ? runtime->mm_ahead_refused_ms : 0;
+    uint64_t clock = 0;
+    client *link = runtime->peer_origin_id ? mmPeerLinkOf(runtime->peer_origin_id) : NULL;
+    if (link && mmClockAheadHeld(link)) clock = link->repl_data->mm_ahead_clock;
+    if (upstreamRuntimeIsCurrentPrimary(runtime) && server.primary && mmClockAheadHeld(server.primary) &&
+        server.primary->repl_data->mm_ahead_clock > clock)
+        clock = server.primary->repl_data->mm_ahead_clock;
+    listNode *ln = mmAheadPeerFind(runtime->host, runtime->port);
+    if (clock == 0 && ln) clock = ((mmAheadPeer *)listNodeValue(ln))->clock;
+    *held_ms = mmClockAheadMs(clock);
+}
+
+/* Return 1 if the clock guard stops frames or a merge now, on this node or on a peer (mm_status:syncing). A refused RDB
+ * counts while its peer is an upstream and the next sync from it waits. */
+static int mmClockAheadActive(void) {
+    if (replicationMMClockAheadHeldLinks()) return 1;
+    listIter li;
+    listNode *ln;
+    if (mm_ahead_peers) {
+        listRewind(mm_ahead_peers, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            mmAheadPeer *p = listNodeValue(ln);
+            if (!findConfiguredUpstreamNode(p->host, p->port))
+                listDelNode(mm_ahead_peers, ln);
+            else if (mmClockAheadPeerWaits(p->host, p->port))
+                return 1;
+        }
+    }
+    if (server.upstream_runtime == NULL) return 0;
+    listRewind(server.upstream_runtime, &li);
+    while ((ln = listNext(&li)) != NULL)
+        if (mmClockAheadPeerHolds(listNodeValue(ln))) return 1;
+    return 0;
+}
+
 /* A reference frame on the forward link of its origin (upstreamRuntimeTakesRef()). The frame came on the stream of the
  * primary: the ACK goes as for a copy (it waits for the keys that wait now and for the AOF, rreplayPeerReply()), and it
  * moves the progress of the origin. Else the stream can not bring it (rreplayRefCanWait()): the link closes, and the
@@ -34090,9 +34419,10 @@ static void mmRefStreamNote(client *c, sds origin) {
 /* A full frame of origin came on the forward link c of the origin, which reads +MMREFVIA (capa mm-ref-via). If the
  * stream of the primary P of this node brings the frames of the origin (P is not the origin, the primary link is up and
  * carried a frame of the origin), tell the origin "+MMREFVIA <origin of P>": it can send its frames as reference frames
- * through P (mmRefPlan()). The line goes again after a change of the primary link. */
+ * through P (mmRefPlan()). The line goes again after a change of the primary link. Not if the stream was on hold
+ * lately because of a clock (mmClockAheadPrimaryHeldLately()). */
 static void mmRefViaAnnounce(client *c, sds origin) {
-    if (server.primary == NULL || server.repl_state != REPL_STATE_CONNECTED || mmClusterProto()) return;
+    if (server.primary == NULL || server.repl_state != REPL_STATE_CONNECTED || mmClusterProto() || mmClockAheadPrimaryHeldLately()) return;
     if (c->repl_data->mm_ref_via[0] && c->repl_data->mm_ref_via_primary == server.primary->id) return;
     if (!rreplayClientIsOriginLink(c, origin)) return;
     if (mm_ref_stream_origins == NULL || mm_ref_stream_primary != server.primary->id ||
@@ -40207,7 +40537,7 @@ int cancelReplicationHandshake(int reconnect) {
 
     /* try to re-connect without waiting for replicationCron, this is needed
      * for the "diskless loading short read" test. */
-    if (server.primary_host) {
+    if (server.primary_host && !mmClockAheadPrimaryWaits()) {
         serverLog(LL_NOTICE, "Reconnecting to PRIMARY %s:%d after failure", server.primary_host, server.primary_port);
         connectWithPrimary();
     }
@@ -40571,7 +40901,7 @@ static void mmReplyFieldStr(client *c, const char *name, const char *value) {
     addReplyBulkCString(c, value);
 }
 
-#define MM_PEERS_LINK_FIELDS 34
+#define MM_PEERS_LINK_FIELDS 36
 #define MM_PEERS_ORIGIN_FIELDS 7
 
 /* MULTIMASTER PEERS: the peer links and the origins of this node, typed (integers as integers). The reply is a map with
@@ -40622,6 +40952,8 @@ static void mmPeersCommand(client *c) {
             mmReplyFieldLongLong(c, "links_to_us", v.links_to_us);
             mmReplyFieldLongLong(c, "clock_offset_us", v.clock_offset_us);
             mmReplyFieldLongLong(c, "clock_rtt_us", v.clock_rtt_us);
+            mmReplyFieldLongLong(c, "clock_ahead_held_ms", v.clock_ahead_held_ms);
+            mmReplyFieldLongLong(c, "clock_ahead_refused_ms", v.clock_ahead_refused_ms);
             mmReplyFieldLongLong(c, "mm_clock_sent", (long long)v.mm_clock_sent);
             mmReplyFieldLongLong(c, "mm_clock_unsupported", v.mm_clock_unsupported);
             mmReplyFieldLongLong(c, "mm_digest_unsupported", v.mm_digest_unsupported);
@@ -41751,7 +42083,7 @@ void replicationCron(void) {
         listLength(server.upstreams) > 0) {
         selectConfiguredUpstreamAsPrimary(0);
     }
-    if (server.repl_state == REPL_STATE_CONNECT && server.primary_host != NULL) {
+    if (server.repl_state == REPL_STATE_CONNECT && server.primary_host != NULL && !mmClockAheadPrimaryWaits()) {
         serverLog(LL_NOTICE, "Connecting to PRIMARY %s:%d", server.primary_host, server.primary_port);
         connectWithPrimary();
     }

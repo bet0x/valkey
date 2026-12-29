@@ -5333,7 +5333,7 @@ int processCommand(client *c) {
         return C_OK;
     }
 
-    if (replicationMMFlowHolds(c, is_may_replicate_command) || replicationMMRefWaits(c) || mmOpsClientWaits(c)) {
+    if (replicationMMFlowHolds(c, is_may_replicate_command) || replicationMMClockAheadHolds(c) || replicationMMRefWaits(c) || mmOpsClientWaits(c)) {
         blockPostponeClient(c);
         return C_OK;
     }
@@ -7030,6 +7030,7 @@ void mmPeerLinkViewFill(list *l, listNode *ln, mmPeerLinkView *v) {
     long long clock_offset = 0, clock_rtt = -1;
     unsigned long long mm_clock_sent = 0;
     int repair_pending = 0;
+    v->clock_ahead_held_ms = v->clock_ahead_refused_ms = 0;
     if (l == server.upstream_runtime) {
         valkeyUpstreamRuntime *runtime = listNodeValue(ln);
         if (runtime && runtime->host) {
@@ -7075,6 +7076,7 @@ void mmPeerLinkViewFill(list *l, listNode *ln, mmPeerLinkView *v) {
             if (!replicationMMWallclockOf(runtime, &clock_offset, &clock_rtt)) clock_rtt = -1;
             mm_clock_sent = runtime->mm_clock_sent;
             repair_pending = runtime->repair_pending;
+            replicationMMClockAheadView(runtime, &v->clock_ahead_held_ms, &v->clock_ahead_refused_ms);
             if (replay_last_sent_id > replay_last_acked_id) {
                 replay_backlog = replay_last_sent_id - replay_last_acked_id;
             }
@@ -7311,6 +7313,8 @@ static sds genMultiMasterInfoString(sds info) {
             "mm_publish_copies:%llu\r\n", server.mm_publish_copies));
     info = sdscatprintf(info, "mvcc_bad_clock_frames:%llu\r\nmvcc_bad_clocks:%llu\r\n", server.mvcc_bad_clock_frames,
                         server.mvcc_bad_clocks);
+    info = sdscatprintf(info, "mm_clock_ahead_refused:%llu\r\nmm_clock_ahead_held_links:%lu\r\n", server.mm_clock_ahead_refused,
+                        replicationMMClockAheadHeldLinks());
     info = sdscatprintf(info, "mm_merge_filter_gc_holds:%llu\r\n", server.mm_merge_filter_gc_holds);
     info = sdscatprintf(info, "mm_merge_elems_moved:%llu\r\n", server.mm_merge_elems_moved);
     info = sdscatprintf(info, "mm_merge_elems_decoded:%llu\r\n", server.mm_merge_elems_decoded);
@@ -7388,7 +7392,7 @@ static sds genMultiMasterInfoString(sds info) {
         while ((upstream_ln = listNext(&upstream_li)) != NULL) {
             mmPeerLinkViewFill(info_upstreams, upstream_ln, &v);
             info = sdscatprintf(info,
-                                "master_%lu:host=%s,port=%d,state=%s,active=%d,offset=%lld,last_io_seconds_ago=%d,replay_last_sent=%llu,replay_last_acked=%llu,replay_backlog=%llu,replay_tx_frames=%llu,replay_rx_frames=%llu,replay_ack_frames=%llu,replay_pending_frames=%llu,replay_pending_dropped=%llu,replay_fullsync_requests=%llu,replay_fullsync_required=%d,replicates_from_us=%d,links_to_us=%d,origin=%s,mm_clock_sent=%llu,mm_clock_unsupported=%d,mm_digest_unsupported=%d,mm_links_unsupported=%d,mm_boot_unsupported=%d,mm_cover_unsupported=%d,repair_pending=%d,clock_offset_us=%lld,clock_rtt_us=%lld,mm_hold_unsupported=%d,replay_lag_ms=%lld,mm_epoch_unsupported=%d,offset_unit=%s,down_seconds=%lld\r\n",
+                                "master_%lu:host=%s,port=%d,state=%s,active=%d,offset=%lld,last_io_seconds_ago=%d,replay_last_sent=%llu,replay_last_acked=%llu,replay_backlog=%llu,replay_tx_frames=%llu,replay_rx_frames=%llu,replay_ack_frames=%llu,replay_pending_frames=%llu,replay_pending_dropped=%llu,replay_fullsync_requests=%llu,replay_fullsync_required=%d,replicates_from_us=%d,links_to_us=%d,origin=%s,mm_clock_sent=%llu,mm_clock_unsupported=%d,mm_digest_unsupported=%d,mm_links_unsupported=%d,mm_boot_unsupported=%d,mm_cover_unsupported=%d,repair_pending=%d,clock_offset_us=%lld,clock_rtt_us=%lld,mm_hold_unsupported=%d,replay_lag_ms=%lld,mm_epoch_unsupported=%d,offset_unit=%s,down_seconds=%lld,clock_ahead_held_ms=%lld,clock_ahead_refused_ms=%lld\r\n",
                                 upstream_id, v.host, v.port, v.state, v.active, v.offset, v.last_io_seconds_ago,
                                 v.replay_last_sent, v.replay_last_acked, v.replay_backlog,
                                 v.replay_tx_frames, v.replay_rx_frames, v.replay_ack_frames,
@@ -7396,7 +7400,8 @@ static sds genMultiMasterInfoString(sds info) {
                                 v.replay_fullsync_requests, v.replay_fullsync_required, v.replicates_from_us, v.links_to_us,
                                 v.origin, v.mm_clock_sent, v.mm_clock_unsupported, v.mm_digest_unsupported, v.mm_links_unsupported,
                                 v.mm_boot_unsupported, v.mm_cover_unsupported, v.repair_pending, v.clock_offset_us, v.clock_rtt_us,
-                                v.mm_hold_unsupported, v.replay_lag_ms, v.mm_epoch_unsupported, v.offset_unit, v.down_seconds);
+                                v.mm_hold_unsupported, v.replay_lag_ms, v.mm_epoch_unsupported, v.offset_unit, v.down_seconds,
+                                v.clock_ahead_held_ms, v.clock_ahead_refused_ms);
             upstream_id++;
         }
     }
