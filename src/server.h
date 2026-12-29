@@ -547,6 +547,7 @@ typedef enum {
 #define LL_RAW (1 << 10) /* Modifier to log without timestamp */
 
 /* mm-set-conflict: the winner of an add and a remove of a set member that did not see each other */
+#define MM_DEAD_NODE_TIMEOUT_MIN 10 /* The shortest mm-dead-node-timeout in seconds. */
 #define MM_SET_CONFLICT_LWW 0      /* The newer clock wins. */
 #define MM_SET_CONFLICT_ADD_WINS 1 /* An add that is newer than the newest add that the remove saw wins. */
 
@@ -2896,6 +2897,7 @@ struct valkeyServer {
     int mm_clock_skew_peers;                                     /* Peers with a wall clock sample in mm_clock_skew_us. */
     int mm_clock_skew_refusing;                                  /* 1 while local writes are refused because of mm-max-clock-skew. */
     unsigned long long mm_clock_skew_refused_writes;             /* Local writes refused because of mm-max-clock-skew. */
+    int mm_dead_node_timeout;                                    /* Seconds without a sign of a node of the mesh before a majority of the nodes removes it. 0: off. */
     int mm_min_peers;                                            /* Peers that a multi-master node must reach to accept local writes. 0: off. */
     int mm_min_peers_max_lag;                                    /* Seconds since the last input of a peer link for which the peer still counts as reachable. */
     int mm_reachable_peers;                                      /* Peers (origins) with input on a link in the last mm_min_peers_max_lag seconds. */

@@ -2775,6 +2775,14 @@ static int updateMultiMasterPeers(const char **err) {
     return 1;
 }
 
+/* mm-dead-node-timeout: a shorter time than MM_DEAD_NODE_TIMEOUT_MIN is not longer than the time in which a sign of a
+ * live node goes over some links (mmDeadNodeCron()). */
+static int isValidMMDeadNodeTimeout(long long val, const char **err) {
+    if (val == 0 || val >= MM_DEAD_NODE_TIMEOUT_MIN) return 1;
+    *err = "mm-dead-node-timeout must be 0 (off) or at least 10 seconds";
+    return 0;
+}
+
 /* multi-master-peers: "<host>:<port> ...", one node of each peer cluster. An IPv6 address is "[<address>]:<port>".
  * A standalone multi-master node with the config is a peer cluster of one node (008 C13): it has no upstreams, so a
  * multi-master node with upstreams must remove them before it sets the config (mmConfigDependencyError()). */
@@ -3730,6 +3738,7 @@ standardConfig static_configs[] = {
     createIntConfig("multi-master-merge-step-delay", NULL, MODIFIABLE_CONFIG | HIDDEN_CONFIG, 0, INT_MAX, server.mm_merge_step_delay, 0, INTEGER_CONFIG, NULL, NULL),
     createIntConfig("multi-master-epoch-rebuild-step-delay", NULL, MODIFIABLE_CONFIG | HIDDEN_CONFIG, 0, 1000000, server.mm_epoch_rebuild_step_delay, 0, INTEGER_CONFIG, NULL, NULL),
     createIntConfig("multi-master-primary-restart-wait", NULL, MODIFIABLE_CONFIG, 0, 3600000, server.mm_primary_restart_wait, 5000, INTEGER_CONFIG, NULL, NULL),
+    createIntConfig("mm-dead-node-timeout", NULL, MODIFIABLE_CONFIG, 0, INT_MAX, server.mm_dead_node_timeout, 86400, INTEGER_CONFIG, isValidMMDeadNodeTimeout, NULL),
     createIntConfig("multi-master-min-peers", NULL, MODIFIABLE_CONFIG, 0, INT_MAX, server.mm_min_peers, 0, INTEGER_CONFIG, NULL, updateMMIsolation),
     createIntConfig("multi-master-min-peers-max-lag", NULL, MODIFIABLE_CONFIG, 1, INT_MAX, server.mm_min_peers_max_lag, 10, INTEGER_CONFIG, NULL, updateMMIsolation),
     createIntConfig("multi-master-flow-max-lag", NULL, MODIFIABLE_CONFIG, 0, 3600000, server.mm_flow_max_lag, 500, INTEGER_CONFIG, NULL, NULL),

@@ -298,6 +298,9 @@ mvcc-tombstone-max-age 86400
 mvcc-tombstone-max-memory 0
 # A merge removes the keys that a peer deleted while this node was away (see "A node that comes back after a long outage").
 mm-remove-deleted-keys yes
+# Seconds without a sign of a node before a strict majority of the nodes removes it from the mesh (0: off, see "A node
+# that is gone").
+mm-dead-node-timeout 86400
 # Entries of the partial write logs. Above it, the largest logs fold into a write of the full key (see note on partial writes).
 multi-master-ops-max-entries 10000000
 # Entries of the partial write log of one key. Above it, the older half folds into a write of the full key (see note on partial writes).
@@ -1047,7 +1050,7 @@ Other fields (not a complete list):
   Newer input of the links applies before a key on hold. A client command on the key applies it first, as for other
   pending keys.
 - `mm_lsdb_retired`: records of old origin IDs that the nodes retired. Causes: a start without data, a new
-  `multi-master-origin-id`, or `MULTIMASTER FORGET`.
+  `multi-master-origin-id`, `MULTIMASTER FORGET`, or `mm-dead-node-timeout`.
 - `mm_cover_unsynced`: 1 after a start without data, until the first full sync ends. The node claims no cover in this
   time.
 - `mm_frame_clock`: the highest clock of a write of this node in the data (AUX `mm-frame-clock`, the
@@ -1385,6 +1388,70 @@ pair of nodes that merges first. When you set `no`, the keys that wait for the s
 them back in the repair of the divergence, so keep `mm-divergence-repair yes`. When you set `yes` again, the keys that
 are missing at that time are not deletes.
 
+### A node that is gone
+
+A node that stops for ever stays a member of the mesh, and the GC by progress waits for it. After
+`mm-dead-node-timeout` seconds (default 86400, 0: off, minimum 10, `CONFIG SET` works) without a sign of the node, the
+other nodes remove it. No command is necessary. This does what `MULTIMASTER FORGET` does, on all nodes.
+
+A sign of a node is one of these:
+
+- A frame or a heartbeat of the node, also by relay.
+- A new link-state record of the node. Each node sends its record to the mesh each second, and each node relays it.
+- A link of a live node to the node that is up. This includes a node that is stopped (`SIGSTOP`) while its connections
+  stay open.
+
+A node removes another node only if all these conditions are true:
+
+- This process got no sign of the node for the full time.
+- For the full time, this process also had a live link state with a strict majority of the members. The silent node
+  counts as a member. The two sides of a network cut cannot both have it. The time starts again when the majority comes
+  back.
+- Each connected member sends a link state of this version. While a node of an older version is connected, no node is
+  removed.
+- This process has a link-state record of the node. If all nodes restarted after the node stopped, no node has it: use
+  `MULTIMASTER FORGET`.
+
+| Nodes | Silent nodes that can be removed at the same time |
+| --- | --- |
+| 2 | 0: there is no majority without the other node |
+| 3 or 4 | 1 |
+| 5 or 6 | 2 |
+
+A restart of a node starts its time again, but not the time of the other nodes. A stop of the process, a sleep of the
+host or a step of the clock does the same (from 4 to 60 seconds, a quarter of the timeout).
+
+- Set the timeout longer than the longest restart, load of the data and maintenance of a node. A node that loads its data
+  gives no sign.
+- Set the same value on all nodes. The node with the shortest time removes the node for the whole mesh, also for nodes
+  with 0.
+
+The configured address of the removed node stays. The other nodes try to connect to it, and their replay queues for it
+stay in their limits. If the node comes back, it is a member again, as after a long outage: it keeps its data, its own
+writes go to the other nodes, and keys that were deleted stay deleted (see "A node that comes back after a long outage").
+Two differences after the removal:
+
+- The tombstones of deleted keys go by progress, so also the newest ones. A key that only the returning node wrote after
+  the cut, and that another node deleted later, can come back.
+- The element clocks (hashes, sets, sorted sets, streams), the list state and the logs of partial writes (`INCR`,
+  `APPEND`) go only by `mvcc-tombstone-max-age`. Without them the writes of the returning node to such keys are lost.
+  This ends when the node is back. If the node is gone for good, run `MULTIMASTER FORGET <origin-id>` on one node
+  (`mm_dead_node_last_removed`) and `REPLICAOF REMOVE` of its address on each node.
+
+`INFO multimaster`:
+
+- `mm_dead_node_members`, `mm_dead_node_live_members`: the members that this node knows, and those with a live link
+  state (this node included).
+- `mm_dead_node_silent`: nodes that are silent for the timeout and that this node did not remove.
+- `mm_dead_node_removed`, `mm_dead_node_last_removed`: the removals that this node made. On the other nodes, the
+  log line is `origin ... is retired`.
+- `mm_dead_node_refused`: silent nodes that this node did not remove because it had no majority or no record. The log
+  tells the reason.
+- `mm_dead_node_can_return`: removed nodes that did not come back.
+
+In cluster mode there is no link state, so no node is removed. There the progress of a node that is gone stays until
+`mvcc-tombstone-max-age`, or until its peer cluster removes it.
+
 ### Old origin IDs
 
 A node that starts with a new origin ID leaves its old ID on its peers until the old ID is retired. While the old ID
@@ -1437,6 +1504,11 @@ the old ID. The node refuses the command:
   - An upstream link of this node to it is up.
   - It sent a frame or a heartbeat in the last 10 seconds.
 - For an origin that this node does not know (`Unknown origin`).
+
+With `mm-dead-node-timeout`, a strict majority of the nodes also removes such an old ID without a command, because it is
+silent (see "A node that is gone"). `MULTIMASTER FORGET` is still necessary in these cases: a mesh of 2 nodes, an old ID of
+a node with an older version, all nodes restarted, and a removed node that never comes back. The command does not wait and
+does not need a majority.
 
 If the old ID runs again (a copy of the dir), its next link-state record replaces the retired record. Cluster mode
 does not allow `MULTIMASTER`. In cluster mode, each node removes the old ID at once (no relay).

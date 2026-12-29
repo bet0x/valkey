@@ -7212,12 +7212,15 @@ typedef struct mmLinkEdge {
     int primary;
 } mmLinkEdge;
 
+/* A record with the mark beacon comes from a node that gives its record a new version each second, so a record that does
+ * not change shows a node that is gone or cannot be reached (mmDeadNodeCron()). */
 typedef struct mmLinkRecord {
     uint64_t version;
     uint64_t seen;
     uint64_t cover;
     time_t updated;
     int nedges;
+    int beacon;
     int progress_gone; /* Local: the progress of the retired origin was removed (mmOriginProgressCron()). */
     mmLinkEdge *edges;
 } mmLinkRecord;
@@ -7232,10 +7235,12 @@ static int mm_lsdb_retired = 0;
 static sds mm_lsdb_member_ids = NULL;
 
 #define MM_LINK_RETIRED UINT64_MAX
+#define MM_LINK_DEAD 1
 
 /* A retired record: an origin that never sends a frame again (mmLinkStateRetire(), MULTIMASTER FORGET). It has no edges
  * and the cover MM_LINK_RETIRED, so an older node takes it as a record without edges. Its seen field (not used for a
- * record that is not a member) is the highest clock of the frames of the origin, or 0 if it is not known. */
+ * record that is not a member) is the highest clock of the frames of the origin, 0 if it is not known, or MM_LINK_DEAD
+ * for a dead node that can come back (mmDeadNodeCron()): its data cover then stays (mmSwitchPointFill()). */
 static int mmLinkRecordIsRetired(const mmLinkRecord *r) {
     return r->nedges == 0 && r->cover == MM_LINK_RETIRED;
 }
@@ -7303,6 +7308,11 @@ static int mmLinkOriginIsRetired(const char *origin) {
     char needle[CONFIG_RUN_ID_SIZE + 2];
     snprintf(needle, sizeof(needle), "%.*s,", CONFIG_RUN_ID_SIZE, origin);
     return strstr(mm_lsdb_member_ids, needle) == NULL;
+}
+
+/* 1 if origin is retired (mmLinkOriginIsRetired()) as a dead node that can come back. */
+static int mmLinkOriginIsDead(const char *origin) {
+    return mmLinkOriginIsRetired(origin) && mmLinkRecordGet(origin)->seen == MM_LINK_DEAD;
 }
 
 /* Index of each member in members, or -1. */
@@ -7399,12 +7409,14 @@ static void mmLinkStateEvaluate(void) {
     if (mm_lsdb_targets) dictEmpty(mm_lsdb_targets, NULL);
 }
 
-/* Put a record into the LSDB if it is newer. Return 1 if the LSDB changed. */
+/* Put a record into the LSDB if it is newer. Return 1 if the LSDB changed. The same version can come with and without the
+ * mark beacon: a node of an older version relays a record without the mark. */
 static int mmLinkRecordStore(sds origin, mmLinkRecord *r) {
     dictEntry *de = dictFind(mm_lsdb, origin);
     if (de) {
         mmLinkRecord *cur = dictGetVal(de);
         if (r->version <= cur->version) {
+            if (r->version == cur->version && r->beacon) cur->beacon = 1;
             mmLinkRecordFree(r);
             return 0;
         }
@@ -7453,14 +7465,28 @@ static void mmLinkStateRetire(void) {
     }
 }
 
+/* A peer sent a retired record of this node: the mesh removed this node while it was away (mmDeadNodeCron(), MULTIMASTER
+ * FORGET). The own record gets a higher version, so it replaces the retired record on all nodes, also if the clock of
+ * this node is behind the clock of the node that removed it. */
+static void mmLinkStateOwnRetired(uint64_t version) {
+    mmLinkRecord *own = mmLinkRecordGet(server.mm_origin_id);
+    if (own == NULL || own->version > version || version >= UINT64_MAX - 1) return;
+    own->version = version + 1;
+    mm_lsdb_changes++;
+    serverLog(LL_NOTICE, "MM link state: the mesh removed this node while it was away. This node is a member again.");
+}
+
 /* Build the own record from the upstream links, and set seen to the current digest and cover to the own cover minimum
- * (007 D8). A change gets a new version. */
+ * (007 D8). A change gets a new version. Without a change since the last call (one second) the record also gets a new
+ * version: it shows to all nodes that this node is alive (mark beacon). */
 static void mmLinkStateRefreshOwn(void) {
+    static uint64_t last_version = 0;
     if (mm_lsdb == NULL) {
         mm_lsdb = dictCreate(&mmLinkRecordDictType);
         mm_lsdb_targets = dictCreate(&mmLinkTargetsDictType);
     }
     mmLinkRecord *r = zcalloc(sizeof(*r));
+    r->beacon = 1;
     int cap = server.upstream_runtime ? (int)listLength(server.upstream_runtime) : 0;
     r->edges = zcalloc(sizeof(mmLinkEdge) * (cap ? cap : 1));
     listIter li;
@@ -7512,11 +7538,19 @@ static void mmLinkStateRefreshOwn(void) {
         cur->updated = server.unixtime;
         mm_lsdb_changes++;
     }
+    if (cur->version == last_version && !mmClusterProto()) {
+        cur->version = cur->version + 1 > (uint64_t)ustime() ? cur->version + 1 : (uint64_t)ustime();
+        cur->updated = server.unixtime;
+        mm_lsdb_changes++;
+    }
+    last_version = cur->version;
     sdsfree(self);
 }
 
 /* Remove the records of nodes that are not members for one hour (removed nodes). A retired record stays for
- * mvcc-tombstone-max-age if that is longer: a node that was away for a long time can still send the old record. */
+ * mvcc-tombstone-max-age if that is longer: a node that was away for a long time can still send the old record. The
+ * record of a node that is not retired stays while this node has its progress (mmDeadNodeCron() needs the record). The
+ * record of a removed dead node stays until the node comes back or MULTIMASTER FORGET (mmDeadHoldsUpdate()). */
 static void mmLinkStatePrune(void) {
     if (mm_lsdb == NULL) return;
     int count, removed = 0;
@@ -7525,7 +7559,8 @@ static void mmLinkStatePrune(void) {
     dictEntry *de;
     while ((de = dictNext(di)) != NULL) {
         mmLinkRecord *r = dictGetVal(de);
-        if (mmLinkMemberIndex(members, count, dictGetKey(de)) >= 0) {
+        if (mmLinkMemberIndex(members, count, dictGetKey(de)) >= 0 || (mmLinkRecordIsRetired(r) && r->seen == MM_LINK_DEAD) ||
+            (!mmLinkRecordIsRetired(r) && mmOriginProgressLookup(dictGetKey(de), 0))) {
             r->updated = server.unixtime;
             continue;
         }
@@ -7545,15 +7580,16 @@ static void mmLinkStatePrune(void) {
 }
 
 /* Records: "<origin>.<version>.<seen>.<edges>.<cover>" joined with "|". Edges: "<id>p" or "<id>f" joined with ",", or "-".
- * The cover (hexadecimal) is the cover minimum of the node (007 D8). A record without it has cover 0. */
+ * The cover (hexadecimal) is the cover minimum of the node (007 D8). A record without it has cover 0. A version with the
+ * sign "+" is the mark beacon: an older version reads the same number and relays it without the sign. */
 static sds mmLinkStateEncode(void) {
     sds out = sdsempty();
     dictIterator *di = dictGetIterator(mm_lsdb);
     dictEntry *de;
     while ((de = dictNext(di)) != NULL) {
         mmLinkRecord *r = dictGetVal(de);
-        out = sdscatprintf(out, "%s%s.%llu.%llx.", sdslen(out) ? "|" : "", (char *)dictGetKey(de), (unsigned long long)r->version,
-                           (unsigned long long)r->seen);
+        out = sdscatprintf(out, "%s%s.%s%llu.%llx.", sdslen(out) ? "|" : "", (char *)dictGetKey(de), r->beacon ? "+" : "",
+                           (unsigned long long)r->version, (unsigned long long)r->seen);
         if (r->nedges == 0) out = sdscatlen(out, "-", 1);
         for (int e = 0; e < r->nedges; e++) out = sdscatprintf(out, "%s%s%c", e ? "," : "", r->edges[e].id, r->edges[e].primary ? 'p' : 'f');
         out = sdscatprintf(out, ".%llx", (unsigned long long)r->cover);
@@ -7585,6 +7621,7 @@ static int mmLinkStateMerge(const char *records) {
             errno = 0;
             mmLinkRecord *r = zcalloc(sizeof(*r));
             r->version = strtoull(f[1], &end, 10);
+            r->beacon = f[1][0] == '+';
             if (*end != '\0' || errno) err = 1;
             r->seen = strtoull(f[2], &end, 16);
             if (*end != '\0' || errno) err = 1;
@@ -7609,7 +7646,9 @@ static int mmLinkStateMerge(const char *records) {
             }
             if (edges) sdsfreesplitres(edges, ne);
             qsort(r->edges, r->nedges, sizeof(mmLinkEdge), mmLinkEdgeCompare);
-            if (err || !strcasecmp(f[0], server.mm_origin_id))
+            int own = !strcasecmp(f[0], server.mm_origin_id);
+            if (!err && own && mmLinkRecordIsRetired(r)) mmLinkStateOwnRetired(r->version);
+            if (err || own)
                 mmLinkRecordFree(r);
             else
                 changed |= mmLinkRecordStore(f[0], r);
@@ -8333,10 +8372,13 @@ static int mmLinkStateRelays(sds origin, const char *peer) {
     return targets[0] == '*' || strstr(targets, needle) != NULL;
 }
 
+static sds mmDeadNodeInfo(sds info);
+
 sds replicationMMLinkStateInfo(sds info) {
-    return sdscatprintf(info, "mm_lsdb_digest:%016llx\r\nmm_lsdb_members:%d\r\nmm_lsdb_stable:%d\r\nmm_lsdb_records:%lu\r\nmm_lsdb_retired:%d\r\n",
+    info = sdscatprintf(info, "mm_lsdb_digest:%016llx\r\nmm_lsdb_members:%d\r\nmm_lsdb_stable:%d\r\nmm_lsdb_records:%lu\r\nmm_lsdb_retired:%d\r\n",
                         (unsigned long long)mm_lsdb_digest, mm_lsdb_members, mm_lsdb_stable,
                         mm_lsdb ? dictSize(mm_lsdb) : 0UL, mm_lsdb_retired);
+    return mmDeadNodeInfo(info);
 }
 
 static void mmLinkStateReset(void) {
@@ -8503,7 +8545,7 @@ static void mmForgottenNote(const char *origin, uint64_t cover, uint64_t max_clo
 /* Return 1 if the frames of a forgotten entry are older than mvcc-tombstone-max-age: the GC of each node treats a frame
  * that late as lost (spec 007 D3), so they no longer stop a primary switch without a full sync. The entry stays for its
  * data cover: when the node comes back, the cover tells which of its keys this node had (mmAwayStart()). At most
- * MM_FORGOTTEN_AGED_MAX of them stay, and none of a retired origin. */
+ * MM_FORGOTTEN_AGED_MAX of them stay, and none of a retired origin that does not come back (mmLinkOriginIsDead()). */
 #define MM_FORGOTTEN_AGED_MAX 64
 static int mmForgottenAged(const mmForgotten *f) {
     if (server.mvcc_tombstone_max_age <= 0) return 0;
@@ -15704,6 +15746,7 @@ static int mvccRaiseReset(int dbid, robj *keyobj, uint64_t ts) {
 
 typedef struct mvccGcScan {
     uint64_t cutoff;
+    uint64_t tomb_cutoff;
     list *victims;
     uint64_t age_cutoff;
     const uint64_t *slot_cutoffs;
@@ -15726,10 +15769,13 @@ typedef struct mvccGcScan {
  * removed: the highest clock of a key clock with a term in the digest that the GC removed (mvccGcDigestState()).
  * scan_cutoff: the lowest cutoff of the steps of the current scan of the key clocks, scan_counted: a step of it only
  * counted (a pause). done_cutoff: the highest scan_cutoff of a full scan that removed: the GC removed all key clocks below
- * it (no frame older than a passed cutoff can arrive, so a lower cutoff later does not make it lower). */
+ * it (no frame older than a passed cutoff can arrive, so a lower cutoff later does not make it lower).
+ * tomb_cutoff: the cutoff of the tombstones of keys that do not exist. It is higher than cutoff only while a node that
+ * the mesh removed as dead can come back (mmDeadNodeHolds()). */
 static struct {
     int active;
     uint64_t cutoff;
+    uint64_t tomb_cutoff;
     uint64_t removed;
     uint64_t scan_cutoff;
     int scan_counted;
@@ -15856,9 +15902,9 @@ static int mvccGcKeepsTtlRegister(sds mvcc_key, uint64_t cutoff) {
  * whose clock is a tombstone that a partial write passed. Also 1 if the key has no clock. */
 static int mvccGcRemovesKeyClock(int dbid, robj *keyobj, int exists) {
     uint64_t ts = mvccGetKeyClock(dbid, keyobj);
-    if (ts == 0 || !mvccGcRemoves(ts)) return ts == 0;
+    if (ts == 0 || !(mvccGcRemoves(ts) || (!exists && mvcc_gc.active && ts < mvcc_gc.tomb_cutoff))) return ts == 0;
     sds mk = mvccComposeKey(dbid, keyobj);
-    int removes = exists ? mvccKeyClockMadeOver(mk) : !mvccGcKeepsTtlRegister(mk, mvcc_gc.cutoff);
+    int removes = exists ? mvccKeyClockMadeOver(mk) : !mvccGcKeepsTtlRegister(mk, mvcc_gc.tomb_cutoff);
     sdsfree(mk);
     return removes;
 }
@@ -15902,13 +15948,15 @@ static void mvccGcKeyClockScan(void *privdata, void *entry) {
     mvccGcScan *gc = privdata;
     if (!e->has_clock) return;
     sds mvcc_key = e->de.key;
-    uint64_t cutoff = gc->cutoff;
+    uint64_t cutoff = gc->tomb_cutoff;
     if (gc->slot_cutoffs) {
         cutoff = gc->slot_cutoffs[mvccComposedKeySlot(mvcc_key)];
         if (gc->age_cutoff > cutoff) cutoff = gc->age_cutoff;
     }
     if (e->clock >= cutoff) return;
-    if (mvccComposedKeyExists(mvcc_key) ? !mvccKcMadeOver(e) : mvccGcKeepsTtlRegister(mvcc_key, cutoff)) return;
+    if (mvccComposedKeyExists(mvcc_key) ? !mvccKcMadeOver(e) || (!gc->slot_cutoffs && e->clock >= gc->cutoff)
+                                        : mvccGcKeepsTtlRegister(mvcc_key, cutoff))
+        return;
     gc->found++;
     if (!gc->count_only) listAddNodeTail(gc->victims, sdsdup(mvcc_key));
 }
@@ -16199,7 +16247,7 @@ static void mvccGcElemsBigClear(void) {
  * of element entries goes on. The scan stops after a bucket with such a key, so they are done before the next bucket. */
 static void mvccGcElemsStep(long long deadline) {
     if (!mvccGcElemsBigStep(deadline) || ustime() >= deadline) return;
-    mvccGcScan scan = {mvcc_gc.cutoff, NULL, 0, NULL, 0, 0, 0};
+    mvccGcScan scan = {mvcc_gc.cutoff, mvcc_gc.tomb_cutoff, NULL, 0, NULL, 0, 0, 0};
     mvcc_gc.elems_cursor = mvccGcScanStep(server.mvcc_key_elems, mvcc_gc.elems_cursor, mvccGcKeyElemsScan, &scan, deadline, NULL, NULL);
     if (scan.big) mvccGcElemsBigStep(deadline);
 }
@@ -16226,8 +16274,8 @@ unsigned long mvccGcElemsBigKeys(void) {
 
 /* One step of the scan of the key clocks, and the busy state of mvccGcBusy(). */
 static void mvccGcKeyClockStep(int count_only, long long deadline) {
-    mvccGcScan scan = {mvcc_gc.cutoff, NULL, mvcc_gc.age_cutoff, mvcc_gc.slot_cutoffs, count_only, 0};
-    if (mvcc_gc.clock_cursor == 0 || mvcc_gc.cutoff < mvcc_gc.scan_cutoff) mvcc_gc.scan_cutoff = mvcc_gc.cutoff;
+    mvccGcScan scan = {mvcc_gc.cutoff, mvcc_gc.tomb_cutoff, NULL, mvcc_gc.age_cutoff, mvcc_gc.slot_cutoffs, count_only, 0};
+    if (mvcc_gc.clock_cursor == 0 || mvcc_gc.tomb_cutoff < mvcc_gc.scan_cutoff) mvcc_gc.scan_cutoff = mvcc_gc.tomb_cutoff;
     if (mvcc_gc.clock_cursor == 0) mvcc_gc.scan_counted = 0;
     if (count_only) mvcc_gc.scan_counted = 1;
     mvcc_gc.clock_cursor = mvccGcScanStep(server.mvcc_key_clock, mvcc_gc.clock_cursor, mvccGcKeyClockScan, &scan, deadline,
@@ -16405,6 +16453,8 @@ int replicationMVCCTombstoneCheck(char **err) {
     return 0;
 }
 
+static int mmDeadNodeHolds(void);
+
 /* Set the cutoffs of the MVCC GC each second (replicationMVCCGcCron() removes the old state):
  * - the clock of a key that does not exist (the tombstone of a DEL or an expire)
  * - the element entry of a key with an older key clock: each frame that can arrive is newer than all its clocks
@@ -16420,7 +16470,10 @@ int replicationMVCCTombstoneCheck(char **err) {
  * pause of the replication (CLIENT PAUSE, a shutdown that waits for the replicas, a failover): the replica must have the
  * same state when it becomes the primary, and a paused node propagates nothing.
  * DEBUG MM-GC-PAUSE 1 stops the removal (tests that count the MVCC state); the progress clock still moves.
- * The cutoff stops at the cover of a replica that waits for its filtered RDB (replicationMMRdbFilterGcHold()). */
+ * The cutoff stops at the cover of a replica that waits for its filtered RDB (replicationMMRdbFilterGcHold()).
+ * While a node that the mesh removed as dead can come back (mmDeadNodeHolds()), only the tombstones of keys that do not
+ * exist go by progress. The other state (element clocks, logs of partial writes, list state) goes only by age: a merge
+ * drops the writes of the returning node that are older than the removed state of a key (a counter, a set). */
 void replicationMVCCTombstoneCron(void) {
     if (!server.active_replica || !server.multi_master) {
         server.mvcc_gc_progress_clock = 0;
@@ -16449,7 +16502,8 @@ void replicationMVCCTombstoneCron(void) {
         return;
     }
     mvcc_gc.active = 1;
-    mvcc_gc.cutoff = cutoff;
+    mvcc_gc.tomb_cutoff = cutoff;
+    mvcc_gc.cutoff = mmDeadNodeHolds() && age_cutoff < cutoff ? age_cutoff : cutoff;
     if (cutoff > mm_gc_high) mm_gc_high = cutoff;
     mvcc_gc.age_cutoff = age_cutoff;
     mvcc_gc.slot_cutoffs = mmClusterActive() ? mmClusterSlotGcCutoffs() : NULL;
@@ -38091,7 +38145,7 @@ static void mmSwitchPointFill(mmSwitchPoint *pt) {
             dictEntry *pe = dictFind(server.mm_origin_progress, dictGetKey(de));
             mmOriginProgress *p = pe ? dictGetVal(pe) : NULL;
             int aged = mmForgottenAged(f);
-            if ((aged && (f->cover == 0 || (mm_lsdb_retired && mmLinkOriginIsRetired(dictGetKey(de))))) ||
+            if ((aged && (f->cover == 0 || (mm_lsdb_retired && mmLinkOriginIsRetired(dictGetKey(de)) && !mmLinkOriginIsDead(dictGetKey(de))))) ||
                 (p && p->max_clock >= f->max_clock && p->dcover >= f->cover)) {
                 dictDelete(mm_forgotten, dictGetKey(de));
                 continue;
@@ -43778,6 +43832,350 @@ static const char *mmOriginLiveReason(sds origin, const mmOriginProgress *p) {
     return NULL;
 }
 
+/* Retire origin for all nodes of the mesh: a retired record with the field seen, and no progress on this node. The other
+ * nodes remove the progress when they get the record (mmOriginProgressCron()). */
+static void mmOriginForget(sds origin, uint64_t seen) {
+    mmOriginProgress *p = mmOriginProgressLookup(origin, 0);
+    mmLinkRecord *cur = mmLinkRecordGet(origin);
+    mmLinkRecord *r = zcalloc(sizeof(*r));
+    r->edges = zcalloc(sizeof(mmLinkEdge));
+    r->version = cur && cur->version + 1 > (uint64_t)ustime() ? cur->version + 1 : (uint64_t)ustime();
+    r->seen = seen;
+    r->cover = MM_LINK_RETIRED;
+    r->updated = server.unixtime;
+    r->progress_gone = 1;
+    mmLinkRecordStore(origin, r);
+    mmLinkStateEvaluate();
+    if (p) {
+        mmCoverForget(origin, p);
+        mmOriginProgressRemove(origin);
+    }
+}
+
+/* ---- Automatic removal of a dead node (mm-dead-node-timeout, spec 028) ----
+ * What this process knows about the signs of life of one other node of the mesh. All times are monotonic ms. */
+typedef struct mmNodeLife {
+    uint64_t version; /* The version of its link-state record at the last check. */
+    time_t updated;   /* The fields updated and direct_ms of its progress at the last check. */
+    long long direct_ms;
+    time_t link_last;    /* The last input of its links at the last check (mmPeerSeen). */
+    long long since;     /* When this process started to watch the node. */
+    long long heard;     /* The last sign: a new record, a frame or a heartbeat (also by relay), or a link to it that is up. */
+    long long fresh;     /* The last new record with the mark beacon, 0: none. */
+    long long direct;    /* The last sign on a link between the node and this node, 0: none. */
+    long long record_at; /* When its record last got a new version. */
+    long long tick;      /* The last check in which a source named the node. */
+    long long address;   /* The last check in which an upstream had the origin ID of the node. */
+    long long held;      /* The last check in which the record of a silent node that is not dead yet named the node. */
+    int beacon;          /* A record with the mark beacon came: if the node lives and is connected, its record changes. */
+    int progress;        /* updated and direct_ms are set. */
+    int refused;         /* The reasons why it was not removed, in the log already (MM_DEAD_REFUSED_*). */
+} mmNodeLife;
+
+#define MM_DEAD_REFUSED_MAJORITY 1
+#define MM_DEAD_REFUSED_RECORD 2
+#define MM_DEAD_PROXY_MS 3000
+
+static dictType mmNodeLifeDictType = {
+    .entryGetKey = dictEntryGetKey,
+    .hashFunction = dictSdsCaseHash,
+    .keyCompare = dictSdsKeyCaseCompare,
+    .entryDestructor = dictEntryDestructorSdsKeyHeapValue,
+};
+
+static struct {
+    dict *nodes;
+    dict *holds;         /* origin -> the clock from which the frames of a removed node must be here again (mmDeadHoldsUpdate()). */
+    long long last;      /* The time of the last check, 0: none. */
+    long long last_wall; /* The wall clock (ms) of the last check. */
+    long long majority;  /* Since when this node sees a strict majority of the members without a break, 0: it does not. */
+    int live;
+    int members;
+    int silent;
+    unsigned long long removed;
+    unsigned long long refused;
+    char last_removed[CONFIG_RUN_ID_SIZE + 1];
+} mm_dead;
+
+/* The entry of origin at the check now. NULL for this node and for a retired node. A node that is new here has a sign
+ * now: the silence of a node counts from the time when this process started to watch it. */
+static mmNodeLife *mmNodeLifeOf(const char *origin, long long now) {
+    if (strlen(origin) < CONFIG_RUN_ID_SIZE || !strncasecmp(origin, server.mm_origin_id, CONFIG_RUN_ID_SIZE)) return NULL;
+    sds key = sdsnewlen(origin, CONFIG_RUN_ID_SIZE);
+    if (mm_lsdb_retired && mmLinkOriginIsRetired(key)) {
+        sdsfree(key);
+        return NULL;
+    }
+    dictEntry *de = dictFind(mm_dead.nodes, key);
+    mmNodeLife *n = de ? dictGetVal(de) : NULL;
+    if (n == NULL) {
+        n = zcalloc(sizeof(*n));
+        n->since = n->heard = n->record_at = now;
+        dictAdd(mm_dead.nodes, key, n);
+    } else {
+        sdsfree(key);
+    }
+    n->tick = now;
+    return n;
+}
+
+/* The longest time without a new record for which a node is in the majority, and the longest time between two checks: a
+ * quarter of the timeout, 4 to 60 seconds. It is always shorter than the timeout. */
+static long long mmDeadWindow(void) {
+    long long ms = (long long)server.mm_dead_node_timeout * 1000 / 4;
+    if (ms == 0 || ms > 60000) return 60000;
+    return ms < 4000 ? 4000 : ms;
+}
+
+/* Take the signs of life since the last check, and make the entry of each member: each record that is not retired and
+ * each node that it names, each origin with progress, and each upstream. Return the number of upstreams whose origin ID
+ * is not known. A first value (version, progress) is not a sign. */
+static int mmDeadTakeSigns(long long now) {
+    dictEntry *de;
+    dictIterator *di = dictGetIterator(mm_lsdb);
+    while ((de = dictNext(di)) != NULL) {
+        mmLinkRecord *r = dictGetVal(de);
+        mmNodeLife *n = mmNodeLifeOf(dictGetKey(de), now);
+        for (int e = 0; e < r->nedges; e++) mmNodeLifeOf(r->edges[e].id, now);
+        if (n == NULL || mmLinkRecordIsRetired(r) || r->version == n->version) continue;
+        if (n->version) {
+            n->heard = now;
+            if (r->beacon) n->fresh = now;
+        }
+        if (r->beacon) n->beacon = 1;
+        n->version = r->version;
+        n->record_at = now;
+    }
+    dictReleaseIterator(di);
+    di = dictGetIterator(server.mm_origin_progress);
+    while ((de = dictNext(di)) != NULL) {
+        mmOriginProgress *p = dictGetVal(de);
+        mmNodeLife *n = mmNodeLifeOf(dictGetKey(de), now);
+        if (n == NULL || (n->progress && p->updated == n->updated && p->direct_ms == n->direct_ms)) continue;
+        if (n->progress) n->heard = now;
+        if (n->progress && p->direct_ms != n->direct_ms) n->direct = now;
+        n->progress = 1;
+        n->updated = p->updated;
+        n->direct_ms = p->direct_ms;
+    }
+    dictReleaseIterator(di);
+    listIter li;
+    listNode *ln;
+    if (mm_peers_seen) {
+        listRewind(mm_peers_seen, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            mmPeerSeen *s = listNodeValue(ln);
+            mmNodeLife *n = s->origin ? dictFetchValue(mm_dead.nodes, s->origin) : NULL;
+            if (n == NULL || s->last <= n->link_last) continue;
+            if (n->link_last) n->heard = n->direct = now;
+            n->link_last = s->last;
+        }
+    }
+    int unknown = 0;
+    listRewind(server.upstream_runtime, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        sds origin = upstreamRuntimeFlowPeer(listNodeValue(ln));
+        if (origin == NULL) {
+            unknown++;
+            continue;
+        }
+        mmNodeLife *n = mmNodeLifeOf(origin, now);
+        if (n) n->address = now;
+    }
+    return unknown;
+}
+
+/* A link that a record names is up. It is a sign of the named node if the owner of the record is this node or a node with
+ * a new record in window ms. The record of another node that is not silent for timeout ms yet can be older than the end of
+ * the link, so it is no sign, but the named node is not dead for sure (held). */
+static void mmDeadTakeLinks(long long now, long long window, long long timeout) {
+    dictIterator *di = dictGetIterator(mm_lsdb);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        mmLinkRecord *r = dictGetVal(de);
+        mmNodeLife *owner = dictFetchValue(mm_dead.nodes, dictGetKey(de));
+        int own = !strcasecmp(dictGetKey(de), server.mm_origin_id);
+        if (owner == NULL && !own) continue;
+        for (int e = 0; e < r->nedges; e++) {
+            mmNodeLife *n = mmNodeLifeOf(r->edges[e].id, now);
+            if (n == NULL) continue;
+            if (own || (owner->fresh && now - owner->fresh <= window))
+                n->heard = now;
+            else if (now - owner->heard < timeout)
+                n->held = now;
+        }
+    }
+    dictReleaseIterator(di);
+}
+
+/* This node gets signs of a node directly, but its record stays the same for MM_DEAD_PROXY_MS: a node of an older
+ * version, or a link that carries frames and no link state. Give the record a new version, so that the nodes that are not
+ * connected to it know that it lives. The record loses the mark beacon: it does not show what that node knows. */
+static void mmDeadProxy(sds origin, mmNodeLife *n, long long now) {
+    mmLinkRecord *r = mmLinkRecordGet(origin);
+    if (n->direct != now || r == NULL || mmLinkRecordIsRetired(r) || now - n->record_at < MM_DEAD_PROXY_MS) return;
+    r->version++;
+    r->beacon = 0;
+    r->updated = server.unixtime;
+    mm_lsdb_changes++;
+    n->version = r->version;
+    n->record_at = now;
+}
+
+/* Count the members and the live members (this node included), and keep the time since when this node sees a strict
+ * majority. An upstream with an origin ID that is not known counts as one more member if it cannot be a known node
+ * without an address here. If a node gives signs but no new record, this node does not know what that node hears, so
+ * this node has no majority. */
+static void mmDeadMajority(long long now, long long window, int unknown) {
+    int live = 1, no_address = 0, unsure = 0;
+    dictIterator *di = dictGetSafeIterator(mm_dead.nodes);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        mmNodeLife *n = dictGetVal(de);
+        if (n->tick != now) {
+            dictDelete(mm_dead.nodes, dictGetKey(de));
+            continue;
+        }
+        mmDeadProxy(dictGetKey(de), n, now);
+        if (n->address != now) no_address++;
+        if (n->fresh && now - n->fresh <= window)
+            live++;
+        else if (now - n->heard <= window && n->heard - (n->fresh ? n->fresh : n->since) > window)
+            unsure = 1;
+    }
+    dictReleaseIterator(di);
+    mm_dead.live = live;
+    mm_dead.members = 1 + (int)dictSize(mm_dead.nodes) + (unknown > no_address ? unknown - no_address : 0);
+    if (unsure || live * 2 <= mm_dead.members)
+        mm_dead.majority = 0;
+    else if (mm_dead.majority == 0)
+        mm_dead.majority = now;
+}
+
+/* Return 1 while a node that the mesh removed as dead can come back with writes that this node does not have. */
+static int mmDeadNodeHolds(void) {
+    return mm_dead.holds != NULL && dictSize(mm_dead.holds) != 0;
+}
+
+/* Keep the removed nodes that can come back. A hold starts with the retired record of a dead node. It ends when the node
+ * is back and this node has its writes (a cover from after the start of the hold, no gap), or when the retired record is
+ * not one of a dead node (MULTIMASTER FORGET: the node is gone for good). */
+static void mmDeadHoldsUpdate(void) {
+    dictIterator *di;
+    dictEntry *de;
+    if (mm_lsdb_retired) {
+        di = dictGetIterator(mm_lsdb);
+        while ((de = dictNext(di)) != NULL) {
+            sds origin = dictGetKey(de);
+            if (!mmLinkOriginIsDead(origin) || (mm_dead.holds && dictFind(mm_dead.holds, origin))) continue;
+            if (mm_dead.holds == NULL) mm_dead.holds = dictCreate(&mmNodeLifeDictType);
+            uint64_t *clock = zmalloc(sizeof(*clock));
+            *clock = (uint64_t)ustime();
+            dictAdd(mm_dead.holds, sdsdup(origin), clock);
+        }
+        dictReleaseIterator(di);
+    }
+    if (!mmDeadNodeHolds()) return;
+    di = dictGetSafeIterator(mm_dead.holds);
+    while ((de = dictNext(di)) != NULL) {
+        sds origin = dictGetKey(de);
+        if (mmLinkOriginIsDead(origin)) continue;
+        mmOriginProgress *p = mmOriginProgressLookup(origin, 0);
+        if (mmLinkOriginIsRetired(origin) || mmLinkRecordGet(origin) == NULL || (p && !p->gap && p->cover >= *(uint64_t *)dictGetVal(de)))
+            dictDelete(mm_dead.holds, origin);
+    }
+    dictReleaseIterator(di);
+}
+
+static void mmDeadRefuse(sds origin, mmNodeLife *n, int reason) {
+    if (n->refused & reason) return;
+    n->refused |= reason;
+    mm_dead.refused++;
+    if (reason == MM_DEAD_REFUSED_MAJORITY)
+        serverLog(LL_WARNING, "Origin %s is silent for mm-dead-node-timeout (%d seconds), but this node does not remove it: it has a live link state with %d of %d members (itself included). It must have one with a strict majority, and with each member that gives a sign.",
+                  origin, server.mm_dead_node_timeout, mm_dead.live, mm_dead.members);
+    else
+        serverLog(LL_WARNING, "Origin %s is silent for mm-dead-node-timeout (%d seconds), but this node does not remove it: this process got no link-state record of it that shows if it lives (all nodes restarted, or it has an older version). If it is gone, use MULTIMASTER FORGET.",
+                  origin, server.mm_dead_node_timeout);
+}
+
+/* Each second: remove the nodes that are dead for the mesh (spec 028). A record travels over each link in both directions,
+ * with all other records of the sender, and each live node gives its own record a new version each second. So a new
+ * record of node X shows that X lives, and the records that came with it show each sign that X knew then: its links that
+ * are up, and the new records of the nodes that it hears (mmDeadProxy() for a node that sends none). A node is removed if:
+ * - this process got no sign of it for mm-dead-node-timeout seconds, directly, by relay or from the record of a live node
+ * - in all that time a strict majority of the members was live here (mmDeadMajority()). The two sides of a cut cannot
+ *   both have it. After a cut the time starts again, because the other side can know a node that this side lost.
+ * - no record of a node that can live names a link to it
+ * - its record had the mark beacon: the record of an older version does not change while the node lives
+ * A restart loses these times. A stop of the process, or a step of the wall clock or a sleep of the host, longer than
+ * the window starts them again. Two nodes can remove the same node at the same time: the two records are equal, and the
+ * higher version stays. Not in cluster mode: it has no link state. */
+static void mmDeadNodeCron(void) {
+    if (!server.active_replica || !server.multi_master || mmClusterProto() || mm_lsdb == NULL || server.upstream_runtime == NULL) {
+        if (mm_dead.nodes) dictEmpty(mm_dead.nodes, NULL);
+        if (mm_dead.holds) dictEmpty(mm_dead.holds, NULL);
+        mm_dead.last = mm_dead.majority = 0;
+        mm_dead.live = mm_dead.members = mm_dead.silent = 0;
+        return;
+    }
+    if (mm_dead.nodes == NULL) mm_dead.nodes = dictCreate(&mmNodeLifeDictType);
+    long long now = (long long)(getMonotonicUs() / 1000), wall = ustime() / 1000;
+    long long window = mmDeadWindow(), timeout = (long long)server.mm_dead_node_timeout * 1000;
+    long long gap = now - mm_dead.last, step = wall - mm_dead.last_wall - gap;
+    dictIterator *di;
+    dictEntry *de;
+    if (mm_dead.last && (gap > window || step > window || step < -window)) {
+        di = dictGetIterator(mm_dead.nodes);
+        while ((de = dictNext(di)) != NULL) {
+            mmNodeLife *n = dictGetVal(de);
+            n->since = n->heard = now;
+            n->fresh = 0;
+        }
+        dictReleaseIterator(di);
+        mm_dead.majority = 0;
+        serverLog(LL_NOTICE, "mm-dead-node-timeout: this process did not run for %lld ms, or its clock moved by %lld ms. The silence of each node counts from now.", gap, step);
+    }
+    mm_dead.last = now;
+    mm_dead.last_wall = wall;
+    int unknown = mmDeadTakeSigns(now);
+    mmDeadTakeLinks(now, window, timeout);
+    mmDeadMajority(now, window, unknown);
+    mm_dead.silent = 0;
+    di = dictGetSafeIterator(mm_dead.nodes);
+    while (timeout && (de = dictNext(di)) != NULL) {
+        sds origin = dictGetKey(de);
+        mmNodeLife *n = dictGetVal(de);
+        mmLinkRecord *r = mmLinkRecordGet(origin);
+        if (now - n->heard < timeout) {
+            n->refused = 0;
+            continue;
+        }
+        if (r && mmLinkRecordIsRetired(r)) continue;
+        mm_dead.silent++;
+        if (r == NULL || !n->beacon) {
+            mmDeadRefuse(origin, n, MM_DEAD_REFUSED_RECORD);
+        } else if (mm_dead.majority == 0) {
+            mmDeadRefuse(origin, n, MM_DEAD_REFUSED_MAJORITY);
+        } else if (now - mm_dead.majority >= timeout && n->held != now) {
+            serverLog(LL_WARNING, "Origin %s is removed from the mesh (mm-dead-node-timeout): no node got a sign of it for %lld seconds, and %d of %d members are live. Its configured address stays: if the node comes back, it is a member again.",
+                      origin, (now - n->heard) / 1000, mm_dead.live, mm_dead.members);
+            mm_dead.removed++;
+            mm_dead.silent--;
+            snprintf(mm_dead.last_removed, sizeof(mm_dead.last_removed), "%s", origin);
+            mmOriginForget(origin, MM_LINK_DEAD);
+        }
+    }
+    dictReleaseIterator(di);
+    mmDeadHoldsUpdate();
+}
+
+static sds mmDeadNodeInfo(sds info) {
+    return sdscatprintf(info, "mm_dead_node_live_members:%d\r\nmm_dead_node_members:%d\r\nmm_dead_node_silent:%d\r\nmm_dead_node_removed:%llu\r\nmm_dead_node_refused:%llu\r\nmm_dead_node_can_return:%lu\r\nmm_dead_node_last_removed:%s\r\n",
+                        mm_dead.live, mm_dead.members, mm_dead.silent, mm_dead.removed, mm_dead.refused,
+                        mm_dead.holds ? dictSize(mm_dead.holds) : 0UL, mm_dead.last_removed);
+}
+
 /* MULTIMASTER FORGET <origin-id>: remove an origin that is not a node of the mesh any more, for example the old origin
  * ID of a node that started without its dir (no mm-node.local, so the node can not retire its old ID). A retired record
  * without a clock goes to all nodes with the link state (REPLCONF mm-links), and each node removes the progress of the
@@ -43808,18 +44206,7 @@ static void mmOriginForgetCommand(client *c) {
         sdsfree(origin);
         return;
     }
-    mmLinkRecord *r = zcalloc(sizeof(*r));
-    r->edges = zcalloc(sizeof(mmLinkEdge));
-    r->version = cur && cur->version + 1 > (uint64_t)ustime() ? cur->version + 1 : (uint64_t)ustime();
-    r->cover = MM_LINK_RETIRED;
-    r->updated = server.unixtime;
-    r->progress_gone = 1;
-    mmLinkRecordStore(origin, r);
-    mmLinkStateEvaluate();
-    if (p) {
-        mmCoverForget(origin, p);
-        mmOriginProgressRemove(origin);
-    }
+    mmOriginForget(origin, 0);
     serverLog(LL_NOTICE, "MM link state: origin %s is forgotten (MULTIMASTER FORGET): its progress is removed, and the retired record goes to all nodes.", origin);
     sdsfree(origin);
     addReply(c, shared.ok);
@@ -45197,6 +45584,7 @@ void replicationCron(void) {
     refreshGoodReplicasCount();
     syncUpstreamRuntimeWithConfigured();
     replicationMMIsolationUpdate();
+    mmDeadNodeCron();
     replication_cron_loops++; /* Incremented with frequency 1 HZ. */
 }
 
