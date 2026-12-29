@@ -551,7 +551,7 @@ start_server [list overrides $mm_epoch_overrides] {
 
     test {MM epoch: an upstream that rejects mm-epoch does not stop the link, and a new link sends it again} {
         set bport [dict get [lindex $net 1] proxy_port]
-        set unsupported [count_log_message -2 "does not support REPLCONF mm-epoch"]
+        set inactive [count_log_message -2 "is not multi-master active now"]
         set connects [count_log_message -2 "Connected multi-master peer forwarding link"]
         assert_equal 0 [mm_epoch_upstream_field $nodeA $bport mm_epoch_unsupported]
         $nodeB config set multi-master no
@@ -561,7 +561,8 @@ start_server [list overrides $mm_epoch_overrides] {
             fail "A did not see the error reply to mm-epoch"
         }
         after 1500
-        assert_equal [expr {$unsupported + 1}] [count_log_message -2 "does not support REPLCONF mm-epoch"]
+        assert_equal [expr {$inactive + 1}] [count_log_message -2 "is not multi-master active now"]
+        assert_equal 0 [count_log_message -2 "does not support REPLCONF mm-epoch"]
         assert_equal $connects [count_log_message -2 "Connected multi-master peer forwarding link"]
         assert_equal 0 [count_log_message -2 "Error reply on multi-master peer link"]
         $nodeB config set multi-master yes

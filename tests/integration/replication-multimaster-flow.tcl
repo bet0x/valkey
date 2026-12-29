@@ -352,7 +352,7 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
     test {MM flow: an upstream that rejects mm-hold does not stop the link, and a new link sends it again} {
         set bport [srv -1 port]
         set connects [count_log_message -2 "Connected multi-master peer forwarding link"]
-        set unsupported [count_log_message -2 "does not support REPLCONF mm-hold"]
+        set inactive [count_log_message -2 "is not multi-master active now"]
         assert_equal 0 [mmf_upstream_field $A $bport mm_hold_unsupported]
         $B config set multi-master no
         $A config set rreplay-pending-max-entries 40
@@ -368,7 +368,8 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
         $A config set rreplay-pending-max-entries 50000
         assert_equal $connects [count_log_message -2 "Connected multi-master peer forwarding link"]
         assert_equal 0 [count_log_message -2 "Error reply on multi-master peer link"]
-        assert_equal [expr {$unsupported + 1}] [count_log_message -2 "does not support REPLCONF mm-hold"]
+        assert_equal [expr {$inactive + 1}] [count_log_message -2 "is not multi-master active now"]
+        assert_equal 0 [count_log_message -2 "does not support REPLCONF mm-hold"]
         $B config set multi-master yes
         $B client kill type normal skipme yes
         wait_for_condition 100 100 {
