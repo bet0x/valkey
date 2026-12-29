@@ -233,6 +233,7 @@ static int mm_origin_chosen = 0;
 static int mm_cover_unsynced = 0;
 static int mm_frame_clock_needed = 0;   /* The load has multi-master data of a node (replicationMMFrameClockFloor()). */
 static int mm_frame_clock_known = 0;    /* The load has the frame clock: AUX mm-frame-clock or MVCCSTATE FRAME. */
+static uint64_t mm_aof_ops_floor = 0;   /* The GC floor of the last MVCCSTATE OPSFLOOR item in the AOF. */
 static uint64_t mm_aof_frame_clock = 0; /* The frame clock of the last MVCCSTATE FRAME item in the AOF. */
 
 #define MM_DCOVER_EPOCH_LEN (CONFIG_RUN_ID_SIZE + 24)
@@ -4121,6 +4122,23 @@ static void mvccBuildPeerMarks(const rdbSaveInfo *rsi);
 static void mvccLoadRdbGcMarks(const rdbSaveInfo *rsi);
 static uint64_t mvccMergeOpsFloor(sds mk);
 static uint64_t mvcc_merge_peer_floor = 0;
+static uint64_t mvccPartialGet(sds mvcc_key);
+static uint64_t mvccPartialLocal(int dbid, robj *keyobj);
+static void mvccPartialSet(sds mvcc_key, uint64_t since);
+static void mvccPartialDrop(int dbid, robj *keyobj);
+static void mvccPartialNoteNewKey(int dbid, robj *keyobj, uint64_t ts);
+static void mvccPartialFlush(int dbid, uint64_t ts, const unsigned char *slots);
+static void mvccPartialClear(void);
+static void mvccPartialLoadRdb(const rdbSaveInfo *rsi);
+static void mvccMergePartialNote(serverDb *db, sds key, const rdbSaveInfo *rsi);
+static void mvccMergePartialEnd(void);
+static void mvccMergePartialFree(void);
+static uint64_t mvccPeerPartialGet(const rdbSaveInfo *rsi, sds mvcc_key);
+static dict *mvcc_partial = NULL;
+static void mvccRemoveKeyClock(sds mvcc_key);
+static void mvccPartialAnnounce(sds mvcc_key, uint64_t since);
+static int mvccHasElement(robj *o, sds name);
+static int mvccIsCollection(robj *o);
 static dict *mvcc_peer_marks = NULL;
 static void mvccStreamIdsAdd(streamID **ids, size_t *count, size_t *cap, sds name);
 static robj **mvccStreamAddArgv(robj *keyobj, robj *src, streamID *ids, size_t count, int *out_argc);
@@ -4277,6 +4295,7 @@ void replicationApplyRdbMVCCState(const rdbSaveInfo *rsi, int lazy) {
     mvccLoadRdbListStates(rsi);
     mvccLoadRdbOpsStates(rsi);
     mvccLoadRdbGcMarks(rsi);
+    mvccPartialLoadRdb(rsi);
     mmOpsSetGcFloor(rsi ? rsi->mm_ops_floor : 0);
     mmFuncLoadRdb(rsi);
     mmAppliedLoad(rsi, 1);
@@ -4316,15 +4335,15 @@ static void mvccLoadRdbOpsStates(const rdbSaveInfo *rsi) {
     if (bad) serverLog(LL_WARNING, "MM ops: %lu logs of partial writes of the RDB are not valid. Writes that come out of order on these keys are applied at the end.", bad);
 }
 
-/* Decode the GC marks of an RDB (mm-gcmarks-N AUX fields: u32 length, composed key, u64 clock, each big endian) and call
- * fn for each. A clock above MVCC_CLOCK_MAX makes the rest of the field not valid. Return the number of fields that are
+/* Decode the clocks of keys of an RDB (aux: the mm-gcmarks-N AUX fields, the GC marks, or the mm-partial-N AUX fields,
+ * mvccPartialGet(): u32 length, composed key, u64 clock, each big endian) and call fn for each. A clock above MVCC_CLOCK_MAX makes the rest of the field not valid. Return the number of fields that are
  * not valid. */
-static unsigned long mvccGcMarksAuxDecode(const rdbSaveInfo *rsi, void (*fn)(const char *mk, size_t len, uint64_t ts)) {
-    if (rsi == NULL || rsi->mm_gcmarks_aux == NULL) return 0;
+static unsigned long mvccGcMarksAuxDecode(list *aux, void (*fn)(const char *mk, size_t len, uint64_t ts)) {
+    if (aux == NULL) return 0;
     unsigned long bad = 0;
     listIter li;
     listNode *ln;
-    listRewind(rsi->mm_gcmarks_aux, &li);
+    listRewind(aux, &li);
     while ((ln = listNext(&li)) != NULL) {
         sds blob = listNodeValue(ln);
         size_t pos = 0, n = blob ? sdslen(blob) : 0;
@@ -4339,7 +4358,7 @@ static unsigned long mvccGcMarksAuxDecode(const rdbSaveInfo *rsi, void (*fn)(con
             if (ntohu64(ts_be) > MVCC_CLOCK_MAX) {
                 char buf[LONG_STR_SIZE];
                 ull2string(buf, sizeof(buf), ntohu64(ts_be));
-                mvccClockBadInput("a GC mark of an RDB", buf);
+                mvccClockBadInput("a clock of a key of an RDB", buf);
                 break;
             }
             fn(blob + pos + sizeof(len_be), len, ntohu64(ts_be));
@@ -4352,7 +4371,7 @@ static unsigned long mvccGcMarksAuxDecode(const rdbSaveInfo *rsi, void (*fn)(con
 
 /* Load the GC marks of an RDB (mmOpsRaiseGcMark()). */
 static void mvccLoadRdbGcMarks(const rdbSaveInfo *rsi) {
-    unsigned long bad = mvccGcMarksAuxDecode(rsi, mmOpsRaiseGcMark);
+    unsigned long bad = mvccGcMarksAuxDecode(rsi ? rsi->mm_gcmarks_aux : NULL, mmOpsRaiseGcMark);
     if (bad) serverLog(LL_WARNING, "MM ops: %lu GC mark fields of the RDB are not valid.", bad);
 }
 
@@ -12346,6 +12365,7 @@ static void mvccApplyFlush(int dbid, uint64_t ts, int delete_keys, const unsigne
     ValkeyModuleMultiMasterFlushInfoV1 mfi = {VALKEYMODULE_MULTIMASTERFLUSHINFO_VERSION, dbid, !delete_keys, ts};
     if (notify) mvccFireMultiMasterFlushEvent(VALKEYMODULE_SUBEVENT_MULTIMASTER_FLUSH_START, &mfi);
     mmEpochFlushApply(dbid, ts, delete_keys, slots);
+    mvccPartialFlush(dbid, ts, slots);
 
     for (int d = first; d <= last && d < server.dbnum; d++) {
         if (slots) {
@@ -13151,6 +13171,7 @@ int replicationMVCCMergeLoadedKey(serverDb *db, sds key, robj **valp, long long 
     mm_merge_cur_key = key;
     mmMergeBulkStart(rsi);
     mmOpsMergeJoinKey(db->id, key, sdslen(key));
+    mvccMergePartialNote(db, key, rsi);
     int fast = mmMergeBulkKey(db, key, *valp, rsi) ? 1 : mvccMergeLoadedKeyFast(db, key, *valp, expire, rsi);
     if (fast) {
         mm_merge_cur_key = NULL;
@@ -13204,11 +13225,14 @@ void replicationMVCCMergeKeyEnd(void) {
 }
 
 static unsigned long mvcc_merge_tomb_deleted, mvcc_merge_old_deletes;
+static int mvccMergePeerRemovedHere(int dbid, robj *keyobj, const rdbSaveInfo *rsi, sds mvcc_key, uint64_t ts);
+static void mvccMergePartialDeleted(sds mvcc_key, uint64_t ts);
 
 /* The step of one peer key clock (mvcc_key, *clockp) after the load of its key, or after the load for a key that the
  * peer RDB has no value of. A peer key clock that is newer than the local clock (with the tie-break), without a loaded
  * key, is a DEL or a TTL write on the peer (mvccMergeTombstone()); an older one can be a delete of the peer that this
- * node did not get (mvccMergeOldPeerTombstone(), mvccMergeOldPeerValueTombstone()). */
+ * node did not get (mvccMergeOldPeerTombstone(), mvccMergeOldPeerValueTombstone()). A key that the peer removed without a
+ * delete is no tombstone (mvccMergePeerRemovedHere()). */
 static void mvccMergePeerKeyClock(const rdbSaveInfo *rsi, sds mvcc_key, uint64_t *clockp) {
     if (clockp == NULL || *clockp == 0 || sdslen(mvcc_key) <= sizeof(uint64_t)) return;
     uint64_t dbid_be;
@@ -13219,6 +13243,10 @@ static void mvccMergePeerKeyClock(const rdbSaveInfo *rsi, sds mvcc_key, uint64_t
     mmOpsMergeNotePeerKey((int)dbid, mvcc_key + sizeof(uint64_t), sdslen(mvcc_key) - sizeof(uint64_t));
 
     robj *keyobj = createStringObject(mvcc_key + sizeof(uint64_t), sdslen(mvcc_key) - sizeof(uint64_t));
+    if (mvccMergePeerRemovedHere((int)dbid, keyobj, rsi, mvcc_key, *clockp)) {
+        decrRefCount(keyobj);
+        return;
+    }
     if (mvccMergePeerKeyClockNewer((int)dbid, keyobj, rsi, mvcc_key, *clockp)) {
         sds before = mvccKeyClockSnapshot((int)dbid, keyobj);
         if (!mvccMergeCollectionAtTombstone((int)dbid, keyobj, rsi, mvcc_key, *clockp))
@@ -13234,6 +13262,7 @@ static void mvccMergePeerKeyClock(const rdbSaveInfo *rsi, sds mvcc_key, uint64_t
         int exists = dbFind(createDatabaseIfNeeded((int)dbid), objectGetVal(keyobj)) != NULL;
         mvccMergeNoteKeyClockChange((int)dbid, keyobj, before, exists, mvccGcRemoves(*clockp));
     }
+    mvccMergePartialDeleted(mvcc_key, *clockp);
     decrRefCount(keyobj);
 }
 
@@ -13303,7 +13332,7 @@ static int mvccMergeLocalKnown(void) {
     if (server.cluster_enabled || mmListStateCount() != 0 || mmOpsKeyCount() != 0) return 0;
     unsigned long long total = replicationMMKeyClockCount(server.mvcc_key_clock) +
                                replicationMMKeyTieBreakCount(server.mvcc_key_clock) +
-                               (server.mvcc_key_elems ? dictSize(server.mvcc_key_elems) : 0);
+                               (server.mvcc_key_elems ? dictSize(server.mvcc_key_elems) : 0) + (mvcc_partial ? dictSize(mvcc_partial) : 0);
     for (int j = 0; j < server.dbnum; j++) {
         if (server.mvcc_db_flush_clock && server.mvcc_db_flush_clock[j]) return 0;
         if (server.mvcc_slot_flush_clock && server.mvcc_slot_flush_clock[j]) return 0;
@@ -13312,6 +13341,7 @@ static int mvccMergeLocalKnown(void) {
     if (total > MM_MERGE_LOCAL_KNOWN_MAX) return 0;
     mmMergeTouchedAddDict(server.mvcc_key_clock);
     mmMergeTouchedAddDict(server.mvcc_key_elems);
+    mmMergeTouchedAddDict(mvcc_partial);
     for (int j = 0; j < server.dbnum; j++) {
         if (server.db[j] == NULL || kvstoreSize(server.db[j]->keys) == 0) continue;
         kvstoreIterator *kvs_it = kvstoreIteratorInit(server.db[j]->keys, HASHTABLE_ITER_SAFE);
@@ -13527,6 +13557,7 @@ void replicationMergeRdbMVCCState(rdbSaveInfo *rsi) {
     mmAwayCollect(rsi);
     if (mm_merge_bulk) mvccMergeNoteChanges(mm_merge_bulk_open);
     mvccMergeOpsEnd(rsi);
+    mvccMergePartialEnd();
     mmAppliedLoad(rsi, 0);
     mmSeenLoad(rsi);
     mmSlotAppliedMerge(rsi, 0);
@@ -13701,9 +13732,13 @@ static void mvccMarkKeyClockMadeOver(int dbid, robj *key) {
  * keep it. The data is then the same, but the key clocks are not. Thus the tombstone gets a mark at the end of its
  * tie-break: it still refuses the older writes, it has no term in the digests (mvccKcTermOf()), and the GC removes it
  * as the tombstone of a key that does not exist (mvccGcKeyClockScan()). The element entry of the key stays valid: its key
- * clock gets the mark too (mvccGetKeyElems()). The mark goes with the tie-break to the RDB, the AOF and a full sync. */
+ * clock gets the mark too (mvccGetKeyElems()). The mark goes with the tie-break to the RDB, the AOF and a full sync.
+ * A key that this node removed without a delete (mvccPartialGet()) has no tombstone: its key clock is the clock of the key
+ * on the peers, and it gets no mark. */
 void replicationMMOpsMakesKey(int dbid, robj *key, uint64_t ts, const char *tie_break) {
     if (server.mvcc_key_clock == NULL || dbid < 0 || key == NULL) return;
+    mvccPartialNoteNewKey(dbid, key, ts);
+    if (mvccPartialLocal(dbid, key) && mvccGetOwnKeyClock(dbid, key)) return;
     mvccTieBuf tie_buf;
     mvccClock c = {mvccGetKeyClock(dbid, key), mvccGetKeyTieBreak(dbid, key, &tie_buf)};
     if (c.ts == 0 || !mvccClockIsNewer(ts, tie_break, &c)) return;
@@ -14208,6 +14243,475 @@ static void mvccGetValueClock(int dbid, robj *keyobj, uint64_t *ts, char **tie_b
     *tie_break = mvccGetKeyTieBreak(dbid, keyobj, buf);
 }
 
+/* The keys of this node that can lack older writes, by composed key: the clock since which the key has all writes. A
+ * remove without a delete (an eviction, a write of a script or a module that does not go to the replicas) removes the
+ * data of a key, but the peers keep it, and this node still has the clocks of the key and claims all writes up to its GC
+ * floor. A partial write (INCR, APPEND, HSET, SADD, XADD and so on) then makes the key again with only the newer part of
+ * the data. In a merge the side with the lower clock (0: not in the table, a complete key) gives the content that is
+ * older than the clocks of both sides (mvccMergePartialSide(), mvccMergePartialElem()), so the part does not replace the
+ * key of a peer, and this node gets the key back.
+ * - A write of the full key, a delete, an expire and a flush remove the state: the key has no older data then.
+ * - The GC removes it only for a key that does not exist, with its tombstone. After that, a partial write that makes a
+ *   key without a key clock gives it the clock of the write, if this node ever removed a key without a delete
+ *   (mvcc_removed_clock): the key can be such a key.
+ * The state goes to the RDB (mm-partial-N), to the AOF, to the replicas and to the target of a slot migration (MVCCSTATE
+ * PARTIAL). */
+static uint64_t mvcc_removed_clock = 0;
+static unsigned long mvcc_partial_cursor = 0;
+
+static dictType mvccPartialDictType = {
+    .entryGetKey = dictEntryGetKey,
+    .hashFunction = dictSdsHash,
+    .keyCompare = dictSdsKeyCompare,
+    .entryDestructor = dictEntryDestructorSdsKey,
+};
+
+static uint64_t mvccPartialGet(sds mvcc_key) {
+    if (mvcc_partial == NULL || dictSize(mvcc_partial) == 0) return 0;
+    dictEntry *de = dictFind(mvcc_partial, mvcc_key);
+    return de ? dictGetUnsignedIntegerVal(de) : 0;
+}
+
+/* mvccPartialGet() of a key of this node. */
+static uint64_t mvccPartialLocal(int dbid, robj *keyobj) {
+    if (mvcc_partial == NULL || dictSize(mvcc_partial) == 0) return 0;
+    return mvccPartialGet(mvccLookupKey(dbid, keyobj));
+}
+
+/* Set the clock since which a key has all writes (0: the key is complete). */
+static void mvccPartialSet(sds mvcc_key, uint64_t since) {
+    if (since == 0) {
+        if (mvcc_partial == NULL || dictDelete(mvcc_partial, mvcc_key) != DICT_OK) return;
+        mvccMarkComposed(mvcc_key);
+        return;
+    }
+    if (mvcc_partial == NULL) mvcc_partial = dictCreate(&mvccPartialDictType);
+    dictEntry *de = dictFind(mvcc_partial, mvcc_key);
+    if (de == NULL) {
+        dictAdd(mvcc_partial, sdsdup(mvcc_key), NULL);
+        de = dictFind(mvcc_partial, mvcc_key);
+    }
+    dictSetUnsignedIntegerVal(de, since);
+    mvccMarkComposed(mvcc_key);
+}
+
+static void mvccPartialDrop(int dbid, robj *keyobj) {
+    if (mvccPartialLocal(dbid, keyobj) == 0) return;
+    sds mk = mvccComposeKey(dbid, keyobj);
+    mvccPartialSet(mk, 0);
+    sdsfree(mk);
+}
+
+static void mvccPartialClear(void) {
+    if (mvcc_partial) dictRelease(mvcc_partial);
+    mvcc_partial = NULL;
+    mvcc_partial_cursor = 0;
+    mvcc_removed_clock = 0;
+}
+
+int replicationMMKeyIsPartial(int dbid, robj *key) {
+    return mvccPartialLocal(dbid, key) != 0;
+}
+
+/* Return 1 if this node removed the key without a delete, and the GC did not remove that state: a delete of the missing
+ * key goes to the peers (delGenericCommand()). */
+int replicationMMKeyWasRemovedHere(int dbid, robj *key) {
+    return server.active_replica && server.multi_master && mvccPartialLocal(dbid, key) != 0 &&
+           dbFind(createDatabaseIfNeeded(dbid), objectGetVal(key)) == NULL;
+}
+
+/* A partial write with clock ts writes a key. If the key has no clock and no state, and this node ever removed a key
+ * without a delete, the key can be such a key whose state the GC removed (mvccPartialGet()). */
+static void mvccPartialNoteNewKey(int dbid, robj *keyobj, uint64_t ts) {
+    if (mvcc_removed_clock == 0 || server.loading || ts == 0 || mvccGetOwnKeyClock(dbid, keyobj) != 0 || mvccPartialLocal(dbid, keyobj) != 0) return;
+    sds mk = mvccComposeKey(dbid, keyobj);
+    mvccPartialSet(mk, ts);
+    sdsfree(mk);
+}
+
+/* Remove from the element entry of a key the clocks of the elements that its value val has: the value goes without a
+ * delete of these elements. The other clocks are deletes of elements, and they stay. */
+static void mvccPartialForgetElems(int dbid, robj *keyobj, robj *val) {
+    mvccKeyElems *e = mvccIsCollection(val) ? mvccGetKeyElems(dbid, keyobj, 0) : NULL;
+    if (e == NULL) return;
+    dictIterator *di = dictGetSafeIterator(e->elems);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL)
+        if (mvccHasElement(val, dictGetKey(de))) dictDelete(e->elems, dictGetKey(de));
+    dictReleaseIterator(di);
+    if (e->fttl) {
+        di = dictGetSafeIterator(e->fttl);
+        while ((de = dictNext(di)) != NULL)
+            if (mvccHasElement(val, dictGetKey(de))) dictDelete(e->fttl, dictGetKey(de));
+        dictReleaseIterator(di);
+        mvccFieldTtlCompact(e);
+    }
+}
+
+/* This node removes the key with the value val without a delete (dbGenericDelete()): an eviction, or a write that does not
+ * go to the replicas. The peers keep the key. A plain replica of this node gets the state before the DEL of the key. */
+void replicationMMKeyRemovedHere(int dbid, robj *key, robj *val) {
+    if (!server.active_replica || !server.multi_master || server.loading || server.mm_merging || dbid < 0) return;
+    uint64_t now = (uint64_t)ustime();
+    if (server.mvcc_clock > now) now = server.mvcc_clock;
+    mvccPartialForgetElems(dbid, key, val);
+    if (now > mvcc_removed_clock) mvcc_removed_clock = now;
+    sds mk = mvccComposeKey(dbid, key);
+    mvccPartialSet(mk, now);
+    mvccPartialAnnounce(mk, now);
+    sdsfree(mk);
+}
+
+typedef struct mmModuleRemove {
+    int dbid;
+    robj *key;
+    robj *val;
+    uint64_t clock;
+} mmModuleRemove;
+
+static list *mm_module_removes = NULL;
+
+/* A module removes the key with the value val with the key API (VM_DeleteKey(), VM_UnlinkKey()). It is a delete only if
+ * the module replicates it, and that can come later: the end of the execution unit knows it
+ * (replicationMMModuleRemovesEnd()). Not for a command from a peer, the primary or the AOF: its sender decides. */
+void replicationMMModuleRemove(int dbid, robj *key, robj *val) {
+    if (!server.active_replica || !server.multi_master || server.loading || server.mm_merging) return;
+    if (server.current_client && mustObeyClient(server.current_client)) return;
+    if (mm_module_removes == NULL) mm_module_removes = listCreate();
+    mmModuleRemove *r = zmalloc(sizeof(*r));
+    *r = (mmModuleRemove){dbid, createStringObject(objectGetVal(key), sdslen(objectGetVal(key))), val, mvccGetOwnKeyClock(dbid, key)};
+    incrRefCount(val);
+    listAddNodeTail(mm_module_removes, r);
+    server.mm_unit_work = 1;
+}
+
+/* Return 1 if a command that this execution unit sends to the replicas names the key. */
+static int mmUnitSendsKey(robj *key) {
+    for (int i = 0; i < server.also_propagate.numops; i++) {
+        serverOp *op = &server.also_propagate.ops[i];
+        if (!(op->target & PROPAGATE_REPL)) continue;
+        for (int j = 1; j < op->argc; j++)
+            if (sdsEncodedObject(op->argv[j]) && equalStringObjects(op->argv[j], key)) return 1;
+    }
+    return 0;
+}
+
+/* The end of an execution unit: each key that a module removed (replicationMMModuleRemove()), that is still missing, and
+ * that no write to the other nodes names, is a remove of only this node. */
+void replicationMMModuleRemovesEnd(void) {
+    if (mm_module_removes == NULL) return;
+    list *removes = mm_module_removes;
+    mm_module_removes = NULL;
+    listIter li;
+    listNode *ln;
+    listRewind(removes, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        mmModuleRemove *r = listNodeValue(ln);
+        if (dbFind(createDatabaseIfNeeded(r->dbid), objectGetVal(r->key)) == NULL && mvccGetOwnKeyClock(r->dbid, r->key) == r->clock &&
+            !mmUnitSendsKey(r->key)) {
+            replicationMMKeyMissingNote();
+            replicationMMKeyRemovedHere(r->dbid, r->key, r->val);
+        }
+        decrRefCount(r->key);
+        decrRefCount(r->val);
+        zfree(r);
+    }
+    listRelease(removes);
+}
+
+/* The TTL of a key removes it: a delete on all nodes. */
+void replicationMMKeyExpiredHere(int dbid, robj *key) {
+    if (dbid >= 0) mvccPartialDrop(dbid, key);
+}
+
+/* A PARTIAL item (mvccstateCommand()). own: from the AOF or the primary of this node, not from a slot import. The key can
+ * exist here still (a replica gets the item before the DEL). Return 0 if the item is not valid. */
+static int mvccPartialApply(sds mvcc_key, uint64_t since, int own) {
+    if (own && since > mvcc_removed_clock) mvcc_removed_clock = since;
+    if (sdslen(mvcc_key) == 0) return 1;
+    uint64_t dbid_be;
+    if (sdslen(mvcc_key) < sizeof(dbid_be)) return 0;
+    memcpy(&dbid_be, mvcc_key, sizeof(dbid_be));
+    uint64_t dbid = ntohu64(dbid_be);
+    if (dbid >= (uint64_t)server.dbnum) return 0;
+    uint64_t old = mvccPartialGet(mvcc_key);
+    mvccPartialSet(mvcc_key, since);
+    if (!own || old == since || server.loading) return 1;
+    robj *keyobj = createStringObject(mvcc_key + sizeof(dbid_be), sdslen(mvcc_key) - sizeof(dbid_be));
+    robj *o = dbFind(createDatabaseIfNeeded((int)dbid), objectGetVal(keyobj));
+    if (o) mvccPartialForgetElems((int)dbid, keyobj, o);
+    decrRefCount(keyobj);
+    return 1;
+}
+
+/* Call fn for each key that can lack older writes. */
+static int mvccPartialForEach(int (*fn)(const char *mvcc_key, size_t len, uint64_t since, void *privdata), void *privdata) {
+    if (mvcc_partial == NULL) return C_OK;
+    int ret = C_OK;
+    dictIterator *di = dictGetSafeIterator(mvcc_partial);
+    dictEntry *de;
+    while (ret == C_OK && (de = dictNext(di)) != NULL) {
+        sds mk = dictGetKey(de);
+        ret = fn(mk, sdslen(mk), dictGetUnsignedIntegerVal(de), privdata);
+    }
+    dictReleaseIterator(di);
+    return ret;
+}
+
+/* A flush with clock ts of a database (-1: all) or of slots (NULL: all): it removes the older data on all nodes, so the
+ * keys are complete. */
+static void mvccPartialFlush(int dbid, uint64_t ts, const unsigned char *slots) {
+    if (mvcc_partial && dictSize(mvcc_partial)) {
+        dictIterator *di = dictGetSafeIterator(mvcc_partial);
+        dictEntry *de;
+        while ((de = dictNext(di)) != NULL) {
+            sds mk = dictGetKey(de);
+            uint64_t dbid_be;
+            memcpy(&dbid_be, mk, sizeof(dbid_be));
+            if ((dbid >= 0 && ntohu64(dbid_be) != (uint64_t)dbid) || dictGetUnsignedIntegerVal(de) > ts) continue;
+            if (slots) {
+                int slot = mvccComposedKeySlot(mk);
+                if (!(slots[slot / 8] & (1 << (slot % 8)))) continue;
+            }
+            dictDelete(mvcc_partial, mk);
+        }
+        dictReleaseIterator(di);
+    }
+    if (dbid < 0 && (slots == NULL || mmSlotsAll(slots)) && ts >= mvcc_removed_clock) mvcc_removed_clock = 0;
+}
+
+typedef struct mvccPartialGcScan {
+    uint64_t cutoff;
+    list *victims;
+} mvccPartialGcScan;
+
+static void mvccPartialGcOne(void *privdata, void *entry) {
+    mvccPartialGcScan *gc = privdata;
+    dictEntry *de = entry;
+    if (dictGetUnsignedIntegerVal(de) >= gc->cutoff || mvccComposedKeyExists(dictGetKey(de))) return;
+    listAddNodeTail(gc->victims, sdsdup(dictGetKey(de)));
+}
+
+/* A step of the GC of the state of the keys that do not exist, until the deadline (mvccPartialGet()). */
+static void mvccPartialGc(uint64_t cutoff, long long deadline) {
+    if (dictSize(mvcc_partial) == 0) return;
+    mvccPartialGcScan gc = {cutoff, listCreate()};
+    for (unsigned long i = 1;; i++) {
+        mvcc_partial_cursor = hashtableScan(mvcc_partial, mvcc_partial_cursor, mvccPartialGcOne, &gc);
+        if (mvcc_partial_cursor == 0 || ((i & 15) == 0 && ustime() >= deadline)) break;
+    }
+    listIter li;
+    listNode *ln;
+    listRewind(gc.victims, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        sds mk = listNodeValue(ln);
+        mvccPartialSet(mk, 0);
+        mvccGcMarkForReplicas(mk);
+        sdsfree(mk);
+    }
+    listRelease(gc.victims);
+}
+
+static void mvccPartialLoadOne(const char *mk, size_t len, uint64_t since) {
+    sds k = sdsnewlen(mk, len);
+    mvccPartialSet(k, since);
+    sdsfree(k);
+}
+
+/* Replace the state with the state of an RDB (NULL: none). */
+static void mvccPartialLoadRdb(const rdbSaveInfo *rsi) {
+    mvccPartialClear();
+    if (rsi == NULL) return;
+    mvcc_removed_clock = rsi->mm_removed_clock;
+    if (mvccGcMarksAuxDecode(rsi->mm_partial_aux, mvccPartialLoadOne))
+        serverLog(LL_WARNING, "Multi-master: the RDB has fields mm-partial that are not valid. A merge can take keys that this node evicted as complete.");
+}
+
+static dict *mvcc_peer_partial = NULL;
+static dict *mvcc_merge_partial = NULL;
+static uint64_t mvcc_merge_partial_start = 0;
+
+static void mvccPeerPartialAdd(const char *mk, size_t len, uint64_t since) {
+    sds k = sdsnewlen(mk, len);
+    if (dictAdd(mvcc_peer_partial, k, NULL) != DICT_OK) {
+        sdsfree(k);
+        return;
+    }
+    dictSetUnsignedIntegerVal(dictFind(mvcc_peer_partial, k), since);
+}
+
+/* mvccPartialGet() of the peer of the current merge. */
+static uint64_t mvccPeerPartialGet(const rdbSaveInfo *rsi, sds mvcc_key) {
+    if (mvcc_peer_partial == NULL) {
+        if (rsi == NULL || rsi->mm_partial_aux == NULL) return 0;
+        mvcc_peer_partial = dictCreate(&mvccPartialDictType);
+        mvccGcMarksAuxDecode(rsi->mm_partial_aux, mvccPeerPartialAdd);
+    }
+    dictEntry *de = dictFind(mvcc_peer_partial, mvcc_key);
+    return de ? dictGetUnsignedIntegerVal(de) : 0;
+}
+
+/* A key of the peer RDB of a merge: note its state after the merge. A local key gets the lower clock of the two sides, and
+ * a key without local state gets the clock of the peer. mvccMergePartialEnd() sets it: the steps after the load compare
+ * the state of both sides from before the merge. */
+static void mvccMergePartialNote(serverDb *db, sds key, const rdbSaveInfo *rsi) {
+    if ((mvcc_partial == NULL || dictSize(mvcc_partial) == 0) && (rsi == NULL || rsi->mm_partial_aux == NULL)) return;
+    robj keyobj;
+    initStaticStringObject(keyobj, key);
+    sds mk = mvccComposeKey(db->id, &keyobj);
+    uint64_t local = mvccPartialGet(mk), peer = mvccPeerPartialGet(rsi, mk), since = local;
+    if (local > peer)
+        since = peer;
+    else if (local == 0 && peer && dbFind(db, key) == NULL && mvccGetOwnKeyClock(db->id, &keyobj) == 0 && !mmOpsMergeHasKey(db->id, key, sdslen(key)))
+        since = peer;
+    if (since == local) {
+        sdsfree(mk);
+        return;
+    }
+    if (mvcc_merge_partial == NULL) {
+        mvcc_merge_partial = dictCreate(&mvccPartialDictType);
+        mvcc_merge_partial_start = server.mvcc_clock;
+    }
+    dictEntry *de = dictFind(mvcc_merge_partial, mk);
+    if (de == NULL) {
+        dictAdd(mvcc_merge_partial, mk, NULL);
+        de = dictFind(mvcc_merge_partial, mk);
+    } else {
+        sdsfree(mk);
+    }
+    dictSetUnsignedIntegerVal(de, since);
+}
+
+/* The flush clocks of the peer RDB of the current merge: of the databases, and of the slots in cluster mode. */
+static struct {
+    const rdbSaveInfo *rsi;
+    uint64_t *db;
+    uint64_t **slot;
+} mvcc_peer_flush;
+
+static void mvccPeerFlushFree(void) {
+    for (int d = 0; mvcc_peer_flush.slot && d < server.dbnum; d++) zfree(mvcc_peer_flush.slot[d]);
+    zfree(mvcc_peer_flush.slot);
+    zfree(mvcc_peer_flush.db);
+    memset(&mvcc_peer_flush, 0, sizeof(mvcc_peer_flush));
+}
+
+/* Parse the flush clocks of the peer RDB (AUX mvcc-flush and mvcc-slot-flush, mvccEncodeKeyElems()). */
+static void mvccPeerFlushBuild(const rdbSaveInfo *rsi) {
+    mvccPeerFlushFree();
+    mvcc_peer_flush.rsi = rsi;
+    mvcc_peer_flush.db = zcalloc(sizeof(uint64_t) * server.dbnum);
+    mvcc_peer_flush.slot = zcalloc(sizeof(uint64_t *) * server.dbnum);
+    char *p = rsi->mvcc_flush_aux;
+    while (p && *p) {
+        long d = strtol(p, &p, 10);
+        if (*p != ':') break;
+        uint64_t ts = mmClockStrtoull(p + 1, &p);
+        if (d >= 0 && d < server.dbnum) mvcc_peer_flush.db[d] = ts;
+        if (*p++ != ',') break;
+    }
+    p = server.cluster_enabled ? rsi->mvcc_slot_flush_aux : NULL;
+    while (p && *p) {
+        long d = strtol(p, &p, 10);
+        if (*p != ':') break;
+        long first = strtol(p + 1, &p, 10);
+        if (*p != '-') break;
+        long last = strtol(p + 1, &p, 10);
+        if (*p != ':') break;
+        uint64_t ts = mmClockStrtoull(p + 1, &p);
+        if (d >= 0 && d < server.dbnum && first >= 0 && last < CLUSTER_SLOTS) {
+            if (mvcc_peer_flush.slot[d] == NULL) mvcc_peer_flush.slot[d] = zcalloc(sizeof(uint64_t) * CLUSTER_SLOTS);
+            for (long i = first; i <= last; i++) mvcc_peer_flush.slot[d][i] = ts;
+        }
+        if (*p++ != ',') break;
+    }
+}
+
+/* The clock of a key without a key clock on the peer of a merge: the flush clock of the peer for the key, as
+ * mvccGetKeyClock() gives for a local key. The peer applied that flush, so the key is not older than it. With the clock 0
+ * the key lost against the same flush clock of this node: a key that only partial writes made did not come back. */
+static uint64_t mvccPeerFlushClock(const rdbSaveInfo *rsi, int dbid, sds key) {
+    if (rsi == NULL || dbid < 0 || dbid >= server.dbnum || (rsi->mvcc_flush_aux == NULL && rsi->mvcc_slot_flush_aux == NULL)) return 0;
+    if (mvcc_peer_flush.rsi != rsi) mvccPeerFlushBuild(rsi);
+    uint64_t ts = server.cluster_enabled ? 0 : mvcc_peer_flush.db[dbid];
+    uint64_t *slots = mvcc_peer_flush.slot[dbid];
+    if (slots) {
+        uint64_t st = slots[keyHashSlot(key, (int)sdslen(key))];
+        if (st > ts) ts = st;
+    }
+    return ts;
+}
+
+static void mvccMergePartialFree(void) {
+    mvccPeerFlushFree();
+    if (mvcc_merge_partial) dictRelease(mvcc_merge_partial);
+    if (mvcc_peer_partial) dictRelease(mvcc_peer_partial);
+    mvcc_merge_partial = mvcc_peer_partial = NULL;
+}
+
+/* The end of a merge: set the state of the keys of mvccMergePartialNote(). A key that this node removed without a delete
+ * during the merge keeps its new state. */
+static void mvccMergePartialEnd(void) {
+    if (mvcc_merge_partial) {
+        dictIterator *di = dictGetIterator(mvcc_merge_partial);
+        dictEntry *de;
+        while ((de = dictNext(di)) != NULL) {
+            sds mk = dictGetKey(de);
+            uint64_t since = dictGetUnsignedIntegerVal(de), now = mvccPartialGet(mk);
+            if (now == since || now > mvcc_merge_partial_start || !mvccComposedKeyExists(mk)) continue;
+            mvccPartialSet(mk, since);
+            mvccMergeNoteChange();
+        }
+        dictReleaseIterator(di);
+    }
+    mvccMergePartialFree();
+}
+
+/* The side that gives the base value of a key in a merge when a side can lack older writes of the key: 1 the peer, -1
+ * this node, 0 the rules of the clocks. The side with the lower clock of mvccPartialGet() gives it, not if the value clock
+ * of the other side (peer_ts, local_ts) is newer than its state (a write of the full key). exists: the local key exists;
+ * its local partial writes can be undone now (mmOpsMergeLocalBase()). */
+static int mvccMergePartialSide(int dbid, robj *keyobj, const rdbSaveInfo *rsi, uint64_t peer_ts, uint64_t local_ts, int exists) {
+    sds mk = mvccComposeKey(dbid, keyobj);
+    uint64_t local = mvccPartialGet(mk), peer = mvccPeerPartialGet(rsi, mk);
+    sdsfree(mk);
+    if (local > peer) return local_ts <= local;
+    if (peer > local && peer_ts <= peer && mmOpsMergeLocalBase(dbid, objectGetVal(keyobj), sdslen(objectGetVal(keyobj)), exists)) return -1;
+    return 0;
+}
+
+/* One side of an element in the merge of a collection: since (mvccPartialGet()), the GC floor of the side, if the element
+ * has its own clock, if the side has the element, and its clock (or the reset clock). */
+typedef struct mvccPartialElem {
+    uint64_t since;
+    uint64_t floor;
+    int clocked;
+    int has;
+    const mvccClock *c;
+} mvccPartialElem;
+
+/* Return 1 if the side s, which can lack older writes, says nothing about the element that the side o decides: s has no
+ * own clock of the element, and its reset clock is not a newer delete. A reset clock below the GC floor is the clock of an
+ * element that the GC removed (mvccGcRaiseReset()); each node has the writes below the floor. A partial write that makes
+ * the key again puts its mark on the tie-break of the clock (replicationMMOpsMakesKey()): that is no newer delete. With an equal own clock, s
+ * lost the element and o has it. */
+static int mvccPartialElemOpen(const mvccPartialElem *s, const mvccPartialElem *o) {
+    if (s->clocked) return !s->has && o->has && mvccClockEqual(s->c, o->c);
+    if (s->c->ts < s->floor || s->c->ts < o->c->ts) return 1;
+    if (s->c->ts > o->c->ts) return 0;
+    return s->c->tie_break == NULL || o->c->tie_break == NULL || mvccTieBreakMadeOver(s->c->tie_break) || strcmp(s->c->tie_break, o->c->tie_break) <= 0;
+}
+
+/* The side that gives an element of a collection when a side can lack older writes: 1 the peer p, -1 this node l, 0 the
+ * rules of the clocks. */
+static int mvccMergePartialElem(const mvccPartialElem *p, const mvccPartialElem *l) {
+    if (l->since > p->since && mvccPartialElemOpen(l, p)) return 1;
+    if (p->since > l->since && mvccPartialElemOpen(p, l)) return -1;
+    if (l->since && !l->has && p->has && mvccPartialElemOpen(l, p)) return 1;
+    if (p->since && !p->has && l->has && mvccPartialElemOpen(p, l)) return -1;
+    return 0;
+}
+
 /* Remove the element entry of a key that a delete or a write of the full key replaced. lazy: the value of the key was
  * freed in the lazy free thread (the lazyfree-lazy-* rule of the write), so large tables of the entry go there too. */
 static void mvccDropKeyElems(int dbid, robj *keyobj, int lazy) {
@@ -14667,6 +15171,7 @@ static void mvccStampElementWrite(struct serverCommand *cmd, robj **argv, int ar
     int elem_write = mvccElementWriteSpec(cmd, argv, argc, &first, &stride, &elem_off, &count_pos);
     mvccPhElem *ph;
     int nph = elem_write ? 0 : mvccPathHashElems(cmd, argv, argc, &ph);
+    if (elem_write || nph) mvccPartialNoteNewKey(dbid, argv[1], ts);
     mvccKeyElems *e = mvccGetKeyElems(dbid, argv[1], 1);
     if (elem_write || nph) {
         e->type = mvccCommandKeyType(cmd);
@@ -14703,7 +15208,6 @@ int replicationMMAddWins(void) {
 }
 
 static robj *mvccLookupReplayKey(serverDb *db, robj *key);
-static int mvccHasElement(robj *o, sds name);
 
 /* The length of a tie-break without the mark of a remove. */
 static int mvccSeenTieLen(const char *tie_break) {
@@ -16345,6 +16849,7 @@ void replicationMVCCGcCron(void) {
     if (server.mvcc_key_clock) mmLatencyRun("mm-gc-key-clocks", mvccGcKeyClockStep(count_only, ustime() + budget));
     if (count_only) return;
     if (server.mvcc_key_elems) mmLatencyRun("mm-gc-elems", mvccGcElemsStep(ustime() + budget));
+    if (mvcc_partial) mmLatencyRun("mm-gc-partial", mvccPartialGc(mvcc_gc.cutoff, ustime() + budget));
     int list_gc = 0, ops_gc = 0;
     mmLatencyRun("mm-gc-lists", list_gc = mmListGc(mvcc_gc.cutoff, ustime() + budget));
     if (list_gc) mvccListGcFeedReplicas(mvcc_gc.cutoff, "LISTGC");
@@ -16740,15 +17245,16 @@ static int mvccListAuxWrite(const char *mvcc_key, size_t len, void *privdata) {
 
 typedef struct mvccGcMarksAux {
     rio *rdb;
+    const char *name;
     unsigned long id;
     sds blob;
     int n;
 } mvccGcMarksAux;
 
-/* Save the GC marks in mm-gcmarks-N AUX fields, MVCC_GC_MARKS_PER_AUX marks in each (mvccGcMarksAuxDecode()). */
+/* Save the clocks of keys in AUX fields <name><N> (mm-gcmarks-N, mm-partial-N), MVCC_GC_MARKS_PER_AUX marks in each (mvccGcMarksAuxDecode()). */
 static int mvccGcMarksAuxFlush(mvccGcMarksAux *ma) {
     if (ma->n == 0) return C_OK;
-    sds auxkey = sdscatprintf(sdsempty(), "mm-gcmarks-%lu", ma->id++);
+    sds auxkey = sdscatprintf(sdsempty(), "%s%lu", ma->name, ma->id++);
     int rc = (int)rdbSaveAuxFieldVerbatim(ma->rdb, auxkey, sdslen(auxkey), ma->blob, sdslen(ma->blob));
     sdsfree(auxkey);
     sdsfree(ma->blob);
@@ -16768,6 +17274,15 @@ static int mvccGcMarkAuxAdd(const char *mvcc_key, size_t len, uint64_t ts, void 
     ma->blob = sdscatlen(ma->blob, &ts_be, sizeof(ts_be));
     if (++ma->n < MVCC_GC_MARKS_PER_AUX) return C_OK;
     return mvccGcMarksAuxFlush(ma);
+}
+
+/* Save the keys that can lack older writes (mvccPartialGet()) in mm-partial-N AUX fields, and the clock of the last
+ * local remove in mm-removed-clock. */
+static int mvccPartialSaveRdb(rio *rdb) {
+    if (mvcc_removed_clock && rdbSaveAuxFieldStrInt(rdb, "mm-removed-clock", (long long)mvcc_removed_clock) == -1) return C_ERR;
+    mvccGcMarksAux ma = {rdb, "mm-partial-", 0, NULL, 0};
+    if (mvccPartialForEach(mvccGcMarkAuxAdd, &ma) != C_OK) return C_ERR;
+    return mvccGcMarksAuxFlush(&ma);
 }
 
 /* The logs of partial writes of an RDB (mm-ops-floor, mm-ops-N), then the field mvcc-ops-sent. They go before the key
@@ -16804,8 +17319,9 @@ int replicationMVCCSaveAuxFields(rio *rdb) {
     if (rc == -1) return -1;
     mvccListAux la = {rdb, 0};
     if (mmListForEach(mvccListAuxWrite, &la) != C_OK) return -1;
-    mvccGcMarksAux ma = {rdb, 0, NULL, 0};
+    mvccGcMarksAux ma = {rdb, "mm-gcmarks-", 0, NULL, 0};
     if (mmOpsGcMarksForEach(mvccGcMarkAuxAdd, &ma) != C_OK || mvccGcMarksAuxFlush(&ma) != C_OK) return -1;
+    if (mvccPartialSaveRdb(rdb) != C_OK) return -1;
     if (server.mvcc_key_elems == NULL) return 0;
 
     unsigned long id = 0;
@@ -17132,6 +17648,8 @@ static dictType mvccNameSetDictType = {
  *   APPLIED <value>: the progress values of the convergence check of slots that this node imports, in the format of
  *     the AUX field mm-slot-applied (only from the import stream of an atomic slot migration that this node announced
  *     with CAPA mm-applied, 008 C12)
+ *   PARTIAL <mvcc-key> <ts>: the key can lack the writes that are older than ts (mvccPartialGet()), after its KEY item.
+ *     An empty key: the clock of the last remove without a delete on the node
  *   OPS <mvcc-key> <log>: the log of partial writes of a key (mm_ops.c), an empty log is no log
  *   OPSPUT <mvcc-key> <entries>: entries that a rewind put in the log of a key
  *   OPSVAL <mvcc-key> <value>: the value of a string key after a rewind, the log and the TTL of the key stay
@@ -17141,6 +17659,7 @@ static dictType mvccNameSetDictType = {
  *   result
  *   OPSTTL <mvcc-key> <ms>: the TTL of a key after a rewind that applied INCREX again or that gave the key the TTL of a
  *   TTL write again, -1 is no TTL
+ *   OPSFLOOR <clock>: the GC floor of the node, without a GC of the logs (AOF, replicas)
  *   OPSGC <cutoff>: remove the entries of the logs that are older than the cutoff (to the replicas)
  *   OPSMARK <mvcc-key> <ts>: the GC mark of a key (mmOpsGcMark())
  *   RESET <mvcc-key> <ts>: the reset clock of an expired string key (to the replicas)
@@ -17218,7 +17737,25 @@ static void mvccStateRecordAddClock(mvccStateRecord *r) {
     mvccStateRecordAdd(r, createStringObjectFromLongLong((long long)replicationMMGcHigh()));
 }
 
-/* Add the full MVCC state of one key: its key clock (ts, from the caller), its tie-break and its element entry. No
+/* Add an OPSFLOOR item: the GC floor of the node. It goes before the state of the keys that the GC changed: a merge takes
+ * a reset clock above the floor as a delete, and the GC raises the reset clock of a key to the clock of an element
+ * (mvccGcRaiseReset(), mvccPartialElemOpen()). */
+static void mvccStateRecordAddOpsFloor(mvccStateRecord *r) {
+    if (mmOpsGcFloor() == 0) return;
+    mvccStateRecordAdd(r, createStringObject("OPSFLOOR", 8));
+    mvccStateRecordAdd(r, createStringObjectFromLongLong((long long)mmOpsGcFloor()));
+}
+
+/* Add a PARTIAL item (mvccPartialGet()): since is the clock of the key, or with an empty key the clock of the last local
+ * remove. */
+static void mvccStateRecordAddPartial(mvccStateRecord *r, sds mvcc_key, uint64_t since) {
+    mvccStateRecordAdd(r, createStringObject("PARTIAL", 7));
+    mvccStateRecordAdd(r, createStringObject(mvcc_key, sdslen(mvcc_key)));
+    mvccStateRecordAdd(r, createStringObjectFromLongLong((long long)since));
+}
+
+/* Add the full MVCC state of one key: its key clock (ts, from the caller), its tie-break and its element entry, and a
+ * PARTIAL item for a key that can lack older writes (a KEY item without it removes that state). No
  * tie-break is an empty string. The empty tie-break (the clock of an expire) is one NUL byte: mvccStateApplyKey() then
  * sets the empty tie-break and not no tie-break. */
 static void mvccStateRecordAddKey(mvccStateRecord *r, sds mvcc_key, uint64_t ts) {
@@ -17233,6 +17770,8 @@ static void mvccStateRecordAddKey(mvccStateRecord *r, sds mvcc_key, uint64_t ts)
     mvccStateRecordAdd(r, createStringObject(tie_break ? tie_break : "", tblen));
     mvccStateRecordAdd(r, createObject(OBJ_STRING, ee ? mvccEncodeKeyElems(mvcc_key, dictGetVal(ee)) : sdsempty()));
     r->keys++;
+    uint64_t since = mvccPartialGet(mvcc_key);
+    if (since) mvccStateRecordAddPartial(r, mvcc_key, since);
 }
 
 static void mvccStateRecordAddDrop(mvccStateRecord *r, const unsigned char *slots) {
@@ -17358,6 +17897,19 @@ static void mvccGcMarkForReplicas(sds mvcc_key) {
     mvccMarkIn(&mvcc_gc_dirty, mvcc_key);
 }
 
+/* This node removed a key without a delete (replicationMMKeyRemovedHere()): the plain replicas of this node get its state. */
+static void mvccPartialAnnounce(sds mvcc_key, uint64_t since) {
+    if (!mvcc_gc_feed) {
+        mvccGcNoteUnfed();
+        return;
+    }
+    mvccStateRecord r = {0};
+    mvccStateRecordAddPartial(&r, mvcc_key, since);
+    alsoPropagate(-1, r.argv, r.argc, PROPAGATE_MM_LOCAL, -1);
+    mvccStateRecordReset(&r);
+    zfree(r.argv);
+}
+
 /* Send the MVCC state of each key that the tombstone GC changed to the replication stream of this node only
  * (PROPAGATE_MM_LOCAL), as KEY items (MVCC_STATE_KEYS_PER_RECORD keys in each record), in each mode. A key without a
  * clock and without an element entry is a KEY item with ts 0 and an empty entry: the replica removes its state. A plain
@@ -17368,6 +17920,8 @@ static void mvccGcFeedReplicas(void) {
     if (mvcc_gc_dirty == NULL || dictSize(mvcc_gc_dirty) == 0) return;
     enterExecutionUnit(1, 0);
     mvccStateRecord r = {0};
+    mvccStateRecordAddClock(&r);
+    mvccStateRecordAddOpsFloor(&r);
     dictIterator *di = dictGetIterator(mvcc_gc_dirty);
     dictEntry *de;
     while ((de = dictNext(di)) != NULL) {
@@ -17446,6 +18000,11 @@ static void mvccStateRecordWrite(mvccStateRecord *r, int queued) {
  * delete gets its full state. */
 static void mvccAofWriteMarked(mvccStateRecord *r, int queued) {
     if (mvcc_aof_dirty == NULL || dictSize(mvcc_aof_dirty) == 0) return;
+    if (mmOpsGcFloor() != mm_aof_ops_floor) {
+        if (r->argc == 0) mvccStateRecordAddClock(r);
+        mvccStateRecordAddOpsFloor(r);
+        mm_aof_ops_floor = mmOpsGcFloor();
+    }
     dictIterator *di = dictGetIterator(mvcc_aof_dirty);
     dictEntry *de;
     while ((de = dictNext(di)) != NULL) {
@@ -17648,6 +18207,7 @@ static void mvccDropSlots(const unsigned char *slots) {
         for (int d = 0; server.mvcc_slot_flush_clock && d < server.dbnum; d++)
             if (server.mvcc_slot_flush_clock[d]) server.mvcc_slot_flush_clock[d][slot] = 0;
     }
+    mvccPartialFlush(-1, UINT64_MAX, slots);
     mmListDropSlots(slots);
     mmOpsDropSlots(slots, server.lazyfree_lazy_server_del);
 }
@@ -17764,6 +18324,7 @@ static int mvccStateApplyKey(sds mvcc_key, long long ts, sds tie_break, sds entr
         mvccClockRaise((uint64_t)ts);
     }
     mvccDropKeyElems((int)dbid, keyobj, server.lazyfree_lazy_server_del);
+    mvccPartialSet(mvcc_key, 0);
     if (e) mvccKeyElemsAdd(sdsdup(mvcc_key), e);
     decrRefCount(keyobj);
     mmListResolveKey(mvcc_key, sdslen(mvcc_key));
@@ -17958,6 +18519,13 @@ void mvccstateCommand(client *c) {
             mmOpsRaiseGcMark(mk, sdslen(mk), clk);
             if (c->id != CLIENT_ID_AOF) mvccAofOpsMark(mk, sdslen(mk));
             j += 3;
+        } else if (!strcasecmp(item, "PARTIAL") && j + 2 < c->argc && sdsEncodedObject(c->argv[j + 1]) &&
+                   mvccStateClock(c->argv[j + 2], &clk, 0)) {
+            if (!mvccPartialApply(objectGetVal(c->argv[j + 1]), clk, c->id == CLIENT_ID_AOF || c->flag.primary)) break;
+            j += 3;
+        } else if (!strcasecmp(item, "OPSFLOOR") && j + 1 < c->argc && mvccStateClock(c->argv[j + 1], &clk, 0)) {
+            if ((c->id == CLIENT_ID_AOF || c->flag.primary) && clk > mmOpsGcFloor()) mmOpsSetGcFloor(clk);
+            j += 2;
         } else if (!strcasecmp(item, "OPSGC") && j + 1 < c->argc && mvccStateClock(c->argv[j + 1], &clk, 0)) {
             if (c->id == CLIENT_ID_AOF)
                 mmOpsGcAll(clk);
@@ -18035,6 +18603,25 @@ static int mvccGcMarkRioWrite(const char *mvcc_key, size_t len, uint64_t ts, voi
     return C_OK;
 }
 
+/* Write a key that can lack older writes (mvccPartialForEach()) as KEY and PARTIAL items, if it has no key clock and no
+ * element entry: the other keys have their PARTIAL item after their KEY item. With slots: only the keys of these slots. */
+static int mvccPartialRioWrite(const char *mvcc_key, size_t len, uint64_t since, void *privdata) {
+    UNUSED(since);
+    mvccListRio *lr = privdata;
+    if (lr->slots) {
+        int slot = (int)keyHashSlot(mvcc_key + sizeof(uint64_t), (int)(len - sizeof(uint64_t)));
+        if (!(lr->slots[slot / 8] & (1 << (slot % 8)))) return C_OK;
+    }
+    sds mk = sdsnewlen(mvcc_key, len);
+    if (mvccKcClock(server.mvcc_key_clock, mk) == NULL && (server.mvcc_key_elems == NULL || dictFind(server.mvcc_key_elems, mk) == NULL)) {
+        if (lr->r->argc == 0) mvccStateRecordAddClock(lr->r);
+        mvccStateRecordAddKey(lr->r, mk, 0);
+    }
+    sdsfree(mk);
+    if (lr->r->keys >= MVCC_STATE_KEYS_PER_RECORD && mvccStateRioWrite(lr->aof, lr->r) == C_ERR) return C_ERR;
+    return C_OK;
+}
+
 /* Write the list state of a key as a LIST item (mmListForEach()). With slots: only the keys of these slots. */
 static int mvccListRioWrite(const char *mvcc_key, size_t len, void *privdata) {
     mvccListRio *lr = privdata;
@@ -18101,6 +18688,12 @@ int replicationMMRewriteAof(rio *aof) {
     if (ret == C_OK) ret = mmListForEach(mvccListRioWrite, &lr);
     if (ret == C_OK) ret = mmOpsForEach(mvccOpsRioWrite, &lr);
     if (ret == C_OK) ret = mmOpsGcMarksForEach(mvccGcMarkRioWrite, &lr);
+    if (ret == C_OK) ret = mvccPartialForEach(mvccPartialRioWrite, &lr);
+    if (ret == C_OK && mvcc_removed_clock) {
+        sds none = sdsempty();
+        mvccStateRecordAddPartial(&r, none, mvcc_removed_clock);
+        sdsfree(none);
+    }
     if (ret == C_OK && mmOpsGcFloor()) {
         mvccStateRecordAdd(&r, createStringObject("OPSGC", 5));
         mvccStateRecordAdd(&r, createStringObjectFromLongLong((long long)mmOpsGcFloor()));
@@ -18164,6 +18757,7 @@ int replicationMMSlotSnapshot(rio *aof, list *slot_ranges) {
     if (ret == C_OK) ret = mmListForEach(mvccListRioWrite, &lr);
     if (ret == C_OK) ret = mmOpsForEach(mvccOpsRioWrite, &lr);
     if (ret == C_OK) ret = mmOpsGcMarksForEach(mvccGcMarkRioWrite, &lr);
+    if (ret == C_OK) ret = mvccPartialForEach(mvccPartialRioWrite, &lr);
     if (ret == C_OK && mvccStateRioWrite(aof, &r) == C_ERR) ret = C_ERR;
     mvccStateRecordReset(&r);
     zfree(r.argv);
@@ -19618,21 +20212,27 @@ static void mvccMergeFieldTtls(int dbid, robj *keyobj, mvccKeyElems *pe, mvccKey
  * that each side has the reset clock of the key clock). Both sides get the same winner in any direction, so the merges
  * of a divergence repair make them converge.
  * The newer meta clock gives the key TTL; if neither side has a meta clock, the TTL with the higher rank wins.
+ * peer_flush: the clock of a peer key without a key clock, only for the compare (mvccPeerFlushClock()).
+ * peer_since and mvccPartialLocal(): a side that can lack older writes of the key (mvccPartialGet()). An element that it
+ * does not have and has no clock of is then no removed element (mvccMergePartialElem()).
  * With mm-set-conflict add-wins, peer and local can both be NULL (mvccMergeSeenTombstones()).
  * The changes go through local commands, so the AOF gets them. */
-static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long peer_expire, mvccKeyElems *pe, uint64_t peer_ts, const char *peer_tb) {
+static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long peer_expire, mvccKeyElems *pe, uint64_t peer_ts, const char *peer_tb, uint64_t peer_flush, uint64_t peer_since) {
     mvccMarkKey(dbid, keyobj);
     int floor = mvccMergeFloorCmp(dbid, keyobj);
     serverDb *db = createDatabaseIfNeeded(dbid);
     robj *local = dbFind(db, objectGetVal(keyobj));
+    uint64_t local_since = mvccPartialLocal(dbid, keyobj);
+    if (peer_since > local_since) mmOpsMergeLocalBase(dbid, objectGetVal(keyobj), sdslen(objectGetVal(keyobj)), 1);
     long long local_expire = local ? getExpire(db, keyobj) : -1;
     int type = peer ? peer->type : (local ? local->type : (replicationMMAddWins() ? OBJ_SET : OBJ_HASH));
     mvccKeyElems *synthetic = NULL;
-    if (pe == NULL || pe->key.ts != peer_ts || !mvccTieBreakEqual(pe->key.tie_break, peer_tb)) pe = synthetic = mvccSyntheticKeyElems(peer_ts, peer_tb);
+    uint64_t base_ts = peer_ts == 0 && pe == NULL && peer ? peer_flush : peer_ts;
+    if (pe == NULL || pe->key.ts != peer_ts || !mvccTieBreakEqual(pe->key.tie_break, peer_tb)) pe = synthetic = mvccSyntheticKeyElems(base_ts, peer_tb);
     mvccKeyElems *le = mvccGetKeyElems(dbid, keyobj, 1);
     mvccTtlSide ls, ps;
     mvccTtlSideInit(&ls, le, NULL, -1, 1);
-    mvccTtlSideInit(&ps, synthetic ? NULL : pe, &(mvccClock){peer_ts, (char *)peer_tb}, peer ? peer_expire : -1, 0);
+    mvccTtlSideInit(&ps, synthetic ? NULL : pe, &(mvccClock){base_ts, (char *)peer_tb}, peer ? peer_expire : -1, 0);
     mvccClock local_reset = {0, NULL};
     mvccClockSet(&local_reset, le->reset.ts, le->reset.tie_break);
     streamID local_last = {0, 0};
@@ -19681,6 +20281,12 @@ static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long pe
             peer_wins = mvccUnclockedElementPeerWins(peer, local, name);
         else
             peer_wins = mvccClockIsNewer(pc->ts, pc->tie_break, lc);
+        if (local_since || peer_since) {
+            mvccPartialElem lp = {local_since, mmOpsMergeLocalFloor(), le_de != NULL, mvccHasElement(local, name), lc};
+            mvccPartialElem pp = {peer_since, mvcc_merge_peer_floor, pe_de != NULL, mvccHasElement(peer, name), pc};
+            int side = mvccMergePartialElem(&pp, &lp);
+            if (side) peer_wins = side > 0;
+        }
         int seen = add_wins ? mvccMergeSeenRemove(peer, local, name, pe_de ? pc : NULL, pc->ts, le_de ? lc : NULL, lc->ts) : 0;
         if (seen) peer_wins = seen > 0;
         if (!peer_wins) continue;
@@ -19767,6 +20373,7 @@ static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long pe
 
 /* At load time: keep a loaded hash, set or sorted set for an element merge, if the local node has the same type of key or element clocks for it,
  * or if the local key does not exist and its tombstone is newer than the reset clock of the peer key (mvccMergeLocalTombstoneNewer()).
+ * Not if this node removed the local key without a delete (mvccPartialGet()) and has no element entry: the peer value wins.
  * Keep a loaded list for a list merge if the local key is a list or does not exist, and one side has a list state. */
 static int mvccMergeLoadedCollection(serverDb *db, sds key, robj *val, long long expire, const rdbSaveInfo *rsi) {
     robj keyobj;
@@ -19778,6 +20385,8 @@ static int mvccMergeLoadedCollection(serverDb *db, sds key, robj *val, long long
         int merge = mmListHasState(mk, sdslen(mk)) || mvccFindPeerList(rsi, mk) != NULL;
         sdsfree(mk);
         if (!merge) return 0;
+    } else if (local == NULL && mvccGetKeyElems(db->id, &keyobj, 0) == NULL && mvccPartialLocal(db->id, &keyobj)) {
+        return 0;
     } else if (!mvccIsCollection(val) || (local ? local->type != val->type : mvccGetKeyElems(db->id, &keyobj, 0) == NULL && !mvccMergeLocalTombstoneNewer(db->id, &keyobj, rsi))) {
         return 0;
     }
@@ -19924,7 +20533,7 @@ static void mvccPeerMarkAdd(const char *mk, size_t len, uint64_t ts) {
 static void mvccBuildPeerMarks(const rdbSaveInfo *rsi) {
     if (mvcc_peer_marks != NULL || rsi == NULL || rsi->mm_gcmarks_aux == NULL) return;
     mvcc_peer_marks = dictCreate(&sdsKeyHeapPointerValueDictType);
-    if (mvccGcMarksAuxDecode(rsi, mvccPeerMarkAdd)) serverLog(LL_WARNING, "MM merge: some GC marks of the peer RDB are not valid.");
+    if (mvccGcMarksAuxDecode(rsi ? rsi->mm_gcmarks_aux : NULL, mvccPeerMarkAdd)) serverLog(LL_WARNING, "MM merge: some GC marks of the peer RDB are not valid.");
 }
 
 /* After the merge: the merged values hold the writes of the peer marks too, so the local marks take them. */
@@ -20084,7 +20693,8 @@ static void mvccMergeOne(int dbid, robj *keyobj, robj *peer, long long peer_expi
     sds mvcc_key = mvccComposeKey(dbid, keyobj);
     mvccKeyElems *pe = mvccFindPeerKeyElems(rsi, mvcc_key);
     mvccTieBuf tie_buf;
-    mvccMergeCollection(dbid, keyobj, peer, peer_expire, pe, rdbInfoMVCCKeyClock(rsi, mvcc_key), rdbInfoMVCCKeyTieBreak(rsi, mvcc_key, &tie_buf));
+    mvccMergeCollection(dbid, keyobj, peer, peer_expire, pe, rdbInfoMVCCKeyClock(rsi, mvcc_key), rdbInfoMVCCKeyTieBreak(rsi, mvcc_key, &tie_buf),
+                        mvccPeerFlushClock(rsi, dbid, objectGetVal(keyobj)), mvccPeerPartialGet(rsi, mvcc_key));
     sdsfree(mvcc_key);
 }
 
@@ -20094,6 +20704,7 @@ static void mvccMergeDiscardPending(void) {
     listIter li;
     listNode *ln;
     mvccMergeNotifyChangedKeys();
+    mvccMergePartialFree();
     if (mvcc_merge_pending) {
         listRewind(mvcc_merge_pending, &li);
         while ((ln = listNext(&li)) != NULL) {
@@ -20282,10 +20893,16 @@ static void mvccMergeKeepLocalValue(int dbid, robj *keyobj, int ttl_peer, const 
  * (not the consumer group clocks). The TTL clock and the TTL of the TTL write (expire) are the newer ones. Without a peer entry, the key gets an
  * entry only if it needs one: a TTL clock that is newer than the value clock, or a missing key with a known type (type,
  * exists). With move, the element clocks and the field TTL registers of pe go to the new entry without a copy, and pe
- * keeps none: the caller removes pe from the peer entries (mvccMergeLoadedKeyFast()). The entry gets the TTL history of
+ * keeps none: the caller removes pe from the peer entries (mvccMergeLoadedKeyFast()). A peer value without a clock removes
+ * the local key clock. The entry gets the TTL history of
  * both sides (mvccMergeTtlHistory(), ls and ps: the local and the peer side before the merge, NULL: no state). */
 static void mvccMergeTakePeerValue(int dbid, robj *keyobj, mvccKeyElems *pe, int move, const mvccClock *value, const mvccClock *meta, long long expire, int type, int exists, const mvccTtlSide *ls, const mvccTtlSide *ps) {
     mvccDropKeyElems(dbid, keyobj, server.lazyfree_lazy_server_del);
+    if (value->ts == 0) {
+        sds mk = mvccComposeKey(dbid, keyobj);
+        mvccRemoveKeyClock(mk);
+        sdsfree(mk);
+    }
     mvccSetKeyClockAndTieBreak(dbid, keyobj, value->ts, value->tie_break);
     mvccClockRaise(value->ts);
     int meta_newer = mvccClockIsNewer(meta->ts, meta->tie_break, value) && mvccClockChanges(meta->ts, meta->tie_break, value);
@@ -20349,7 +20966,11 @@ static void mvccStampFoldClock(int dbid, robj *key, uint64_t ts, const char *tie
     robj **argv = mvccArgv(argc, del ? "DEL" : "RESTORE", name);
     decrRefCount(name);
     if (!del) argv[2] = createStringObject("0", 1);
+    sds mk = mvccComposeKey(dbid, key);
+    uint64_t since = exists ? mvccPartialGet(mk) : 0;
     mvccStampCommandKeys(lookupCommandOriginalFirst(argv, argc), argv, argc, dbid, ts, tie_break, NULL);
+    if (since) mvccPartialSet(mk, since);
+    sdsfree(mk);
     freeOwnedArgvVector(argv, argc);
     if (del && exists) mvccMarkKeyClockMadeOver(dbid, key);
     mvccClockRaise(ts);
@@ -20381,6 +21002,8 @@ static int mvccMergeFoldSide(int dbid, robj *keyobj, const mvccClock *pv, const 
  * If both sides have the key and the value clocks are equal (no clock, or a divergence), the side with the higher GC
  * floor gives the value if a side has a log of partial writes of the key (mvccMergeFloorCmp()), else mvccUnclockedPeerWins(), so that all
  * nodes keep the same value, and the TTL goes with the value if the TTL clocks are equal too.
+ * A key without a key clock has the flush clock of its side (mvccPeerFlushClock()) in the compare.
+ * If one side can lack older writes of the key (mvccMergePartialSide()), the other side gives the value.
  * Return 1 if the caller adds the loaded key with the TTL in *expire, 0 if it discards it. The key object is on the heap:
  * the delete of the local key can give it to code that takes a reference (a client blocked on the key). */
 static int mvccMergeLoadedKey(serverDb *db, sds key, robj *val, long long *expire, const rdbSaveInfo *rsi) {
@@ -20395,17 +21018,24 @@ static int mvccMergeLoadedKey(serverDb *db, sds key, robj *val, long long *expir
     mvccTtlSide ls, ps;
     mvccTtlSideInit(&ls, le, &lm, lreg, 1);
     mvccTtlSideInit(&ps, pe, &pm, preg, 0);
+    int unclocked = pv.ts == 0 && pm.ts == 0;
+    if (unclocked) pv.ts = pm.ts = mvccPeerFlushClock(rsi, db->id, key);
     int value_peer = mvccLoadedClockWins(&pv, &lv);
     int ttl_peer = mvccLoadedClockWins(&pm, &lm);
     robj *local = dbFind(db, key);
     mvccClock fold = {0, NULL};
-    if (local != NULL && ((pv.ts == 0 && lv.ts == 0) || mvccClockEqual(&pv, &lv))) {
+    int side = mvccMergePartialSide(db->id, keyobj, rsi, pv.ts, lv.ts, local != NULL);
+    if (side) {
+        value_peer = side > 0;
+        if ((pm.ts == 0 && lm.ts == 0) || mvccClockEqual(&pm, &lm)) ttl_peer = value_peer;
+    } else if (local != NULL && ((pv.ts == 0 && lv.ts == 0) || mvccClockEqual(&pv, &lv))) {
         int floor = mvccMergeFloorCmp(db->id, keyobj);
         value_peer = floor ? floor > 0 : mvccUnclockedPeerWins(db, keyobj, val, pexp, local, lexp);
         if ((pm.ts == 0 && lm.ts == 0) || mvccClockEqual(&pm, &lm)) ttl_peer = value_peer;
     } else {
         value_peer = mvccMergeFoldSide(db->id, keyobj, &pv, &lv, value_peer, &fold);
     }
+    if (unclocked) pv.ts = pm.ts = 0;
     long long final_expire = ttl_peer ? pexp : lexp;
 
     if (!value_peer) {
@@ -20729,7 +21359,7 @@ static int mvccMergeNoLocalState(serverDb *db, robj *keyobj, sds mk) {
     if (mm_merge_local_known)
         return dbFind(db, objectGetVal(keyobj)) == NULL && (mm_merge_touched == NULL || dictFind(mm_merge_touched, mk) == NULL);
     return dbFind(db, objectGetVal(keyobj)) == NULL && mvccGetKeyClock(db->id, keyobj) == 0 &&
-           mvccGetKeyTieBreak(db->id, keyobj, &(mvccTieBuf){{0}}) == NULL && mvccGetKeyElems(db->id, keyobj, 0) == NULL &&
+           mvccGetKeyTieBreak(db->id, keyobj, &(mvccTieBuf){{0}}) == NULL && mvccGetKeyElems(db->id, keyobj, 0) == NULL && mvccPartialGet(mk) == 0 &&
            !mmOpsMergeHasKey(db->id, objectGetVal(keyobj), sdslen(objectGetVal(keyobj))) && !mmListHasState(mk, sdslen(mk));
 }
 
@@ -20936,6 +21566,26 @@ static void mvccMergeFreeLoadedKeys(void) {
     mvcc_merge_loaded = NULL;
 }
 
+/* A key that the peer RDB has no value of has the key clock ts on the peer: a delete. If it is newer than the remove of the
+ * key on this node, no older data exists, so the key is complete (mvccPartialGet()). */
+static void mvccMergePartialDeleted(sds mvcc_key, uint64_t ts) {
+    uint64_t since = mvccPartialGet(mvcc_key);
+    if (since && since <= ts && !(mvcc_merge_loaded && dictFind(mvcc_merge_loaded, mvcc_key))) mvccPartialSet(mvcc_key, 0);
+}
+
+/* Return 1 if the peer key clock ts of a key is no delete: the peer removed the key without a delete (mvccPartialGet()),
+ * or made it again after that, and the load compared its value. The element clocks that the peer still has are deletes of
+ * elements: a local collection then merges with them as with an empty peer collection. A key with a list state on a side
+ * keeps the rules of the list merge. */
+static int mvccMergePeerRemovedHere(int dbid, robj *keyobj, const rdbSaveInfo *rsi, sds mvcc_key, uint64_t ts) {
+    uint64_t since = mvccPeerPartialGet(rsi, mvcc_key);
+    if (since == 0 || ts > since || mmListHasState(mvcc_key, sdslen(mvcc_key)) || mvccFindPeerList(rsi, mvcc_key) != NULL) return 0;
+    if (mvcc_merge_loaded && dictFind(mvcc_merge_loaded, mvcc_key)) return 1;
+    robj *local = dbFind(createDatabaseIfNeeded(dbid), objectGetVal(keyobj));
+    if (mvccIsCollection(local) && mvccFindPeerKeyElems(rsi, mvcc_key) != NULL) mvccMergeCollectionAtTombstone(dbid, keyobj, rsi, mvcc_key, ts);
+    return 1;
+}
+
 /* A loaded peer collection of a key that does not exist here and has no element entry: return 1 if the local key clock
  * (the tombstone of the write that removed the key) is newer than the reset clock of the peer key (the reset clock of
  * its element entry if that entry has the peer key clock, else the peer key clock, as in mvccMergeCollection()). The
@@ -21030,6 +21680,7 @@ static int mvccIsSequenceObject(robj *o) {
 /* Stamp a list write, or a stream write that does not change entries (XSETID, consumer groups). The element entry of the key keeps, as reset clock, the clock of the last write of
  * the full key (DEL, SET, RESTORE and so on). The key clock never decreases, because a concurrent old write is also applied. */
 static void mvccStampSequenceKey(int dbid, robj *keyobj, int type, uint64_t ts, const char *tie_break) {
+    mvccPartialNoteNewKey(dbid, keyobj, ts);
     mvccKeyElems *e = mvccGetKeyElems(dbid, keyobj, 1);
     if (mvccClockIsNewer(ts, tie_break, &e->value)) mvccClockSet(&e->value, ts, tie_break);
     if (!mvccClockIsNewer(ts, tie_break, &e->key)) return;
@@ -21822,6 +22473,7 @@ static void mvccStampCommandKeys(struct serverCommand *cmd, robj **argv, int arg
             if (cmd->proc == xsetidCommand) mvccStreamLastAddSetId(dbid, argv, argc, ts, tie_break);
             continue;
         }
+        mvccPartialDrop(dbid, argv[pos]);
         mvccKeyElems *e = mvccGetKeyElems(dbid, argv[pos], 0);
         if (mvccWriteSetsKeyTTL(cmd, argv, argc, keys[i].flags) && (e == NULL || mvccClockIsNewer(ts, tie_break, &e->meta))) {
             uint64_t window = mvccSetKeyClockAndTieBreak(dbid, argv[pos], ts, tie_break);
@@ -44384,7 +45036,7 @@ static int mmKeyInfoElemExists(robj *o, sds name) {
     return exists;
 }
 
-#define MM_KEYINFO_FIELDS 14
+#define MM_KEYINFO_FIELDS 15
 #define MM_KEYINFO_ELEM_FIELDS 6
 
 /* MULTIMASTER KEYINFO <key> [<element> | <path> <field>]: the multi-master state of a key of the selected DB.
@@ -44393,6 +45045,8 @@ static int mmKeyInfoElemExists(robj *o, sds name) {
  *   partial write and a list write do not set the key clock.
  * - A key whose TTL ended and that is not deleted yet does not exist for a client: exists 0, expired 1. It is not a
  *   tombstone: its clocks are the clocks of its last writes.
+ * - A key that this node removed without a delete (an eviction) is not a tombstone. partial_clock: the key can lack the
+ *   writes that are older than this clock (mvccPartialGet()), 0 for a complete key.
  * - A flush does not make a tombstone for each key: a flushed key has only the flush clock.
  * - Without an element entry, the value, TTL and reset clocks are the key clock.
  * - An element of a path hash is a field of a path, so it has two arguments.
@@ -44451,7 +45105,10 @@ static void mmKeyInfoCommand(client *c) {
     mmReplyFieldLongLong(c, "expired", expired);
     mmReplyFieldStr(c, "type", getObjectTypeName(o));
     mmKeyInfoReplyClock(c, "", &last);
-    mmReplyFieldLongLong(c, "tombstone", o == NULL && !expired && last.ts != 0);
+    sds mk = mvccComposeKey(dbid, key);
+    uint64_t since = mvccPartialGet(mk);
+    sdsfree(mk);
+    mmReplyFieldLongLong(c, "tombstone", o == NULL && !expired && last.ts != 0 && since == 0);
     mmReplyFieldLongLong(c, "value_clock", (long long)value.ts);
     sds origin = mmTieBreakOriginId(value.tie_break);
     mmReplyFieldStr(c, "value_origin", origin);
@@ -44460,6 +45117,7 @@ static void mmKeyInfoCommand(client *c) {
     mmReplyFieldLongLong(c, "reset_clock", (long long)reset.ts);
     mmReplyFieldLongLong(c, "flush_clock", (long long)mvccKeyFlushClock(dbid, key));
     mmReplyFieldLongLong(c, "elements", e ? (long long)dictSize(e->elems) : 0);
+    mmReplyFieldLongLong(c, "partial_clock", (long long)since);
     if (elem == NULL) return;
 
     int exists = mmKeyInfoElemExists(o, elem);

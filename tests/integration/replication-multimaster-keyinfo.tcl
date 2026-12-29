@@ -60,7 +60,7 @@ start_server {overrides {save {}}} {
         wait_for_condition 100 50 {[$A get k:s] eq {two} && [$R get k:s] eq {two}} else {fail "no write of B"}
         mmk_wait_same $nodes k:s
         set info [$A multimaster keyinfo k:s]
-        assert_equal {exists expired type clock time origin local tombstone value_clock value_origin ttl_clock reset_clock flush_clock elements} [dict keys $info]
+        assert_equal {exists expired type clock time origin local tombstone value_clock value_origin ttl_clock reset_clock flush_clock elements partial_clock} [dict keys $info]
         assert_morethan [dict get $info clock] $first
         assert_equal [expr {[dict get $info clock] / 1000}] [dict get $info time]
         assert_lessthan [expr {abs([dict get $info time] - [clock milliseconds])}] 60000
@@ -199,7 +199,7 @@ start_server {overrides {save {}}} {
         assert_morethan [dict get $info clock] $clock
         foreach n $nodes {
             set info [$n multimaster keyinfo k:never]
-            foreach field {exists expired clock time local tombstone value_clock ttl_clock reset_clock flush_clock elements} {
+            foreach field {exists expired clock time local tombstone value_clock ttl_clock reset_clock flush_clock elements partial_clock} {
                 assert_equal 0 [dict get $info $field]
             }
             assert_equal {{} {} none} [lmap f {origin value_origin type} {dict get $info $f}]
@@ -285,7 +285,7 @@ start_server {overrides {save {}}} {
         $rd read
         $rd readraw 1
         $rd multimaster keyinfo k:none
-        assert_equal {%14} [$rd read]
+        assert_equal {%15} [$rd read]
         $rd close
     }
 

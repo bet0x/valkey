@@ -547,6 +547,10 @@ int dbGenericDeleteWithDictIndex(serverDb *db, robj *key, int async, int flags, 
         if (server.mm_content_tracking) mmEpochKeyChanged(db, key, val, NULL, (flags & DB_FLAG_KEY_EXPIRED) != 0);
         if (server.mm_content_tracking) mmContentKeyChanged(db, key, val, NULL);
         if (server.mm_ops_tracking) mmOpsKeyChanged(db, key, val, NULL, async);
+        if (flags & DB_FLAG_KEY_EXPIRED)
+            replicationMMKeyExpiredHere(db->id, key);
+        else if ((flags & DB_FLAG_KEY_EVICTED) || server.mm_local_removes)
+            replicationMMKeyRemovedHere(db->id, key, val);
 
         /* Delete from keys and expires tables. This will not free the object.
          * (The expires table has no destructor callback.) */

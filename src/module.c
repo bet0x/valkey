@@ -4669,6 +4669,7 @@ size_t VM_ValueLength(ValkeyModuleKey *key) {
 int VM_DeleteKey(ValkeyModuleKey *key) {
     if (!(key->mode & VALKEYMODULE_WRITE)) return VALKEYMODULE_ERR;
     if (key->value) {
+        replicationMMModuleRemove(key->db->id, key->key, key->value);
         dbDelete(key->db, key->key);
         key->value = NULL;
     }
@@ -4683,6 +4684,7 @@ int VM_DeleteKey(ValkeyModuleKey *key) {
 int VM_UnlinkKey(ValkeyModuleKey *key) {
     if (!(key->mode & VALKEYMODULE_WRITE)) return VALKEYMODULE_ERR;
     if (key->value) {
+        replicationMMModuleRemove(key->db->id, key->key, key->value);
         dbAsyncDelete(key->db, key->key);
         key->value = NULL;
     }
@@ -7317,7 +7319,10 @@ static void moduleCallCommandHelper(ValkeyModuleCtx *ctx, client *c, robj **argv
     replyBlockingBeforeModuleCall(c);
     moduleMMBeforeCall(ctx, c);
     long long dirty = server.dirty;
+    int local_removes = server.mm_local_removes;
+    server.mm_local_removes = replicate && (flags & VALKEYMODULE_CALL_ARGV_NO_REPLICAS);
     call(c, call_flags);
+    server.mm_local_removes = local_removes;
     if (replicate && (flags & VALKEYMODULE_CALL_ARGV_NO_REPLICAS) && server.dirty != dirty) {
         replicationMMKeyMissingNote();
         mmListLocalDeletes();

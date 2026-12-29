@@ -75,6 +75,7 @@ int replicationMMFieldTtlRegs(int dbid, robj *key, uint64_t ts, const char *tie_
 void replicationMMFieldTtlCross(int dbid, robj *key, sds name);
 robj **replicationMMFullKeyArgv(int dbid, robj *key, int *argcp);
 void replicationMMFold(int dbid, robj *key, uint64_t ts);
+int replicationMMKeyIsPartial(int dbid, robj *key);
 robj *replicationMMLookupReplayKey(int dbid, robj *key);
 void replicationMMFoldValue(int dbid, robj *key, uint64_t ts, robj *o, long long expire);
 int replicationMMApplyPendingWrite(robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break);
@@ -163,6 +164,7 @@ typedef struct mmoKey {
     uint64_t abs_sum;
     uint8_t bar_stale;
     uint8_t merge_peer;
+    uint64_t local_base;
     hashtable *elems;
     mmoEntry **pend;
     size_t npend, cappend;
@@ -6284,6 +6286,22 @@ void mmOpsMergeNotePeerKey(int dbid, const char *name, size_t len) {
     sdsfree(mk);
 }
 
+/* In a merge: the local side gives the base value of a key that the peer side can lack older writes of
+ * (mvccMergePartialSide() in replication.c), also if the GC floor of the peer is higher: mmOpsMergeEnd() applies the
+ * kept local entries from the floor that the key has now, not from the GC marks of the peer. exists: the key exists now.
+ * Return 0 if the local side has no base: the key does not exist and has no kept local entry. */
+int mmOpsMergeLocalBase(int dbid, const char *name, size_t len, int exists) {
+    sds mk = mmoComposeKey(dbid, name, len);
+    dictEntry *de = mmo.merge ? dictFind(mmo.merge, mk) : NULL;
+    uint64_t floor = mmOpsKeyFloor(mk, sdslen(mk), mmo.merge_floor);
+    sdsfree(mk);
+    if (de == NULL) return exists;
+    mmoKey *m = dictGetVal(de);
+    for (size_t i = 0; !exists && i < m->n; i++) exists = (mmoAt(m, i)->flags & MMO_LOCAL_KEPT) != 0;
+    if (exists) m->local_base = floor ? floor : 1;
+    return exists;
+}
+
 /* The number of kept entries from e[i] (mmOpsMergeEnd()) that are counter writes of one target and apply as one sum:
  * the target exists with an integer value, no TTL of the key ends before their clocks, no one expired the key in its last
  * run, no TTL write of the runs s is between them (mmoRun() gives the key its TTL there, mmoSeqCross()), and no partial
@@ -6357,6 +6375,7 @@ unsigned long mmOpsMergeEnd(uint64_t floor) {
         mmoEntry **me = mmoKeyArray(m);
         size_t mn = m->n;
         uint64_t kfloor = floor ? mmOpsKeyFloor(dictGetKey(de), sdslen(dictGetKey(de)), m->merge_peer ? floor : mmo.merge_floor) : 0;
+        if (floor && m->local_base) kfloor = m->local_base;
         if (keep_floor && m->merge_peer && floor > mmo.merge_floor) mmoMarkRaise(dictGetKey(de), sdslen(dictGetKey(de)), floor - 1);
         mmoKeyEmpty(m, 0);
         mmoSeq seq = {0};
@@ -6891,7 +6910,7 @@ static void mmoFoldLongLogs(long long deadline) {
         listDelNode(mmo.long_logs, ln);
         if (k == NULL) continue;
         k->long_log = 0;
-        if (max <= 0 || k->n <= (size_t)max) continue;
+        if (max <= 0 || k->n <= (size_t)max || replicationMMKeyIsPartial(k->dbid, k->key)) continue;
         unsigned long long before = mmo.entries;
         if (mmoFoldOlder(k, k->n - (size_t)max / 2)) mmo.key_folds++;
         mmo.folded += before > mmo.entries ? before - mmo.entries : 0;
@@ -6901,7 +6920,8 @@ static void mmoFoldLongLogs(long long deadline) {
 }
 
 /* The limit of the logs (multi-master-ops-max-entries): above it, fold the logs of the keys with the most entries, in
- * the time limit, until the logs hold 90% of the limit. A fold is a write of the full key at the clock of the newest entry
+ * the time limit, until the logs hold 90% of the limit. Not a key that can lack older writes (replicationMMKeyIsPartial()):
+ * its fold gave its value to the nodes that have all writes. A fold is a write of the full key at the clock of the newest entry
  * of its log (replicationMMFold()): the log goes on all nodes, and a partial write that is not newer and comes later is
  * lost on all nodes. */
 void mmOpsFold(long long deadline) {
@@ -6920,7 +6940,7 @@ void mmOpsFold(long long deadline) {
     while (mmo.fold_pos < mmo.fold_n && mmo.entries > low) {
         sds mk = mmo.fold_keys[mmo.fold_pos++];
         mmoKey *k = mmoFindComposed(mk, sdslen(mk));
-        if (k == NULL) continue;
+        if (k == NULL || replicationMMKeyIsPartial(k->dbid, k->key)) continue;
         unsigned long long before = mmo.entries;
         robj *key = k->key;
         incrRefCount(key);

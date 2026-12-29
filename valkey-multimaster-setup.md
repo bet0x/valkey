@@ -1274,6 +1274,7 @@ $ valkey-cli -3 -p 6379 MULTIMASTER KEYINFO user:1
 12# "reset_clock" => (integer) 1798502989126777
 13# "flush_clock" => (integer) 0
 14# "elements" => (integer) 0
+15# "partial_clock" => (integer) 0
 ```
 
 The last write is the TTL write of A (`clock` = `ttl_clock`), and the value is from B (`value_origin`). Get the origin ID
@@ -1291,12 +1292,16 @@ of each node from `mm_origin_id` of `INFO multimaster`.
   last flush of the database, or of the slot in cluster mode. Each clock is 0 if it is not known.
 - `elements`: the number of elements (hash fields, set and sorted set members, stream entries, fields of a path hash) with
   their own clock, also the deleted ones.
+- `partial_clock`: not 0 if this node removed the key without a delete (an eviction, a script or a module that did not
+  replicate its delete). The key can lack the writes that are older than this clock, also if a later partial write
+  (`INCR`, `HSET`) made it again. Such a missing key is no tombstone. The next merge with a peer that has the key brings
+  the older data back, and the clock is 0 then. A write of the full key, a delete, an expire and a flush also set it to 0.
 - With `<element>` (a hash field, a set or sorted set member, a stream ID), or `<path> <field>` for a path hash (`PHSET`):
   `element_exists`, `element_clock`, `element_time`, `element_origin`, `element_local`, and
   `element_ttl_clock` (the last field TTL write, 0 if the last write of the field is newer). A deleted element has
   `element_exists` 0 and its clock. An element without its own clock has the reset clock of the key.
 
-All nodes give the same clocks for a key after they have the same writes, except `local`. A difference that stays shows
+All nodes give the same clocks for a key after they have the same writes, except `local` and `partial_clock`. A difference that stays shows
 which node did not get a write. The command only reads: it does not delete an expired key and does not change its idle
 time. It needs read access to the key (`+multimaster|keyinfo %R~<pattern>`). In cluster mode it gives `MOVED` as other
 commands with a key. It also runs on a replica of a multi-master node. For a list it reads all elements with their own
@@ -1367,7 +1372,9 @@ In doubt, the key stays on all nodes:
   come back on all nodes. With `mm-divergence-repair yes`, the nodes end with the same data in each case.
 - A node that evicted keys, that ran a script with `server.set_repl(server.REPL_NONE)` that wrote, that lost data in a crash, that started from an AOF without a clean shutdown, or that had
   multi-master off: its missing keys up to that time are not deletes.
-  A merge brings the evicted keys back, also lists, with the elements that the node pushed after the eviction. A `DEL` on
+  A merge brings the evicted keys back, also lists, with the writes that the node got after the eviction. A key that a
+  partial write (`INCR`, `APPEND`, `HSET`, `SADD`, `XADD`) made again on such a node has only the newer part of the data:
+  in a merge the other node gives the older part. A `DEL` on
   a node that evicted the key finds no key: it replies 0 and deletes nothing on the other nodes.
 - A key that a peer deleted completely and that got a new element during the outage comes back with its old elements.
 - A key with an expire, or with a log of partial writes, whose last clock does not name a write of an origin.

@@ -2126,6 +2126,8 @@ typedef struct rdbSaveInfo {
     list *mm_ops_aux;                              /* mm-ops-N AUX values (sds): u32 length, key, log of partial writes (mm_ops.c). */
     uint64_t mm_ops_floor;                         /* mm-ops-floor AUX value: the GC floor of the logs of partial writes. */
     list *mm_gcmarks_aux;                          /* mm-gcmarks-N AUX values (sds): the GC marks of the keys (mm_ops.c). */
+    list *mm_partial_aux;                          /* mm-partial-N AUX values (sds): the keys that can lack older writes (mvccPartialGet()). */
+    uint64_t mm_removed_clock;                     /* mm-removed-clock AUX value: the last remove without a delete. */
     char mm_origin_id[CONFIG_RUN_ID_SIZE + 1];     /* mm-origin-id AUX value, or an empty string. */
     int mm_rules;                                  /* mm-rules AUX value: the node applied the frames with the multi-master rules. */
     unsigned long long rreplay_seq;                /* mm-replay-seq AUX value. */
@@ -2870,7 +2872,8 @@ struct valkeyServer {
     int mm_owner_max_blocked;                                    /* multi-master-owner-max-blocked. */
     int mm_list_tracking;                                        /* The list writes of keys have IDs (mm_list.c): multi-master, or a replica of it. */
     unsigned long long mm_key_state_lookups;                     /* Lookups of the key state of multi-master: the key clock table and the pending epoch changes. */
-    int mm_unit_work;                                            /* A multi-master step waits for the end of the execution unit (mmEpochSettle(), mmListUnitEnd()). */
+    int mm_local_removes;                                        /* The call that runs now does not go to the replicas: its removes are no deletes (replicationMMKeyRemovedHere()). */
+    int mm_unit_work;                                            /* A multi-master step waits for the end of the execution unit (mmEpochSettle(), mmListUnitEnd(), replicationMMModuleRemovesEnd()). */
     int mm_content_tracking;                                     /* The content of hashes, sets, sorted sets and streams is in the MM digest (mm_content.c). */
     uint64_t *mvcc_db_flush_clock;                               /* For each DB: clock of the last FLUSHDB/FLUSHALL. A key is never older than this clock. Not in cluster mode. */
     dict *mvcc_key_elems;                                        /* Element clocks of hashes, sets and sorted sets, and the reset clock of lists and streams. */
@@ -4448,6 +4451,12 @@ static inline int replicationMVCCHasKeyClocks(void) {
 void replicationMVCCGcCron(void);
 int replicationMMAwaySaveDone(int ok);
 void replicationMMKeyMissingNote(void);
+void replicationMMKeyRemovedHere(int dbid, robj *key, robj *val);
+void replicationMMKeyExpiredHere(int dbid, robj *key);
+void replicationMMModuleRemove(int dbid, robj *key, robj *val);
+void replicationMMModuleRemovesEnd(void);
+int replicationMMKeyWasRemovedHere(int dbid, robj *key);
+int replicationMMKeyIsPartial(int dbid, robj *key);
 void replicationMMRemoveDeletedKeysChanged(void);
 int mvccGcBusy(void);
 long long replicationMMFieldReclaimTime(long long now);

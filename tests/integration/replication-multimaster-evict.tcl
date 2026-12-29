@@ -174,3 +174,259 @@ start_server {overrides {save {}}} {
     }
 }
 }
+
+# The keys of each type: the writes that make the key, the partial write on the node without the key, the read, and the
+# value with all writes. The first word after the command is the key.
+set ::mme_types {
+    append {{append abc}} {append d} {get} abcd
+    setrange {{set abcdef}} {setrange 2 ZZ} {get} abZZef
+    setbit {{set aaaa}} {setbit 6 1} {get} caaa
+    incr {{set 100}} {incr} {get} 101
+    incrnew {{incrby 100}} {incr} {get} 101
+    incrf {{incrbyfloat 1.5}} {incrbyfloat 2} {get} 3.5
+    hll {{pfadd a b c}} {pfadd d e} {pfcount} 5
+    hash {{hset f1 v f2 v}} {hset f3 v} {hgetall} {f1 v f2 v f3 v}
+    hincr {{hset f1 10 f2 1}} {hincrby f1 5} {hgetall} {f1 15 f2 1}
+    hincrnew {{hincrby f1 10}} {hincrby f1 5} {hgetall} {f1 15}
+    set {{sadd a b}} {sadd c} {smembers} {a b c}
+    setnew {{restore}} {sadd c} {smembers} {a b c}
+    zset {{zadd 1 a 2 b}} {zadd 3 c} {zrange 0 -1 withscores} {1 2 3 a b c}
+    zincr {{zadd 1 a 2 b}} {zincrby 5 a} {zrange 0 -1 withscores} {2 6 a b}
+    stream {{xadd 1-1 f v} {xadd 2-1 f v}} {xadd 3-1 f v} {xrange - +} {{1-1 {f v}} {2-1 {f v}} {3-1 {f v}}}
+}
+
+proc mme_type_write {r key write} {
+    if {$write eq {restore}} {
+        $r sadd $key:tmp a b
+        $r restore $key 0 [$r dump $key:tmp]
+        $r del $key:tmp
+        return
+    }
+    $r [lindex $write 0] $key {*}[lrange $write 1 end]
+}
+
+proc mme_type_values {r prefix} {
+    set out {}
+    foreach {type fill write read expected} $::mme_types {
+        set v [$r [lindex $read 0] $prefix:$type {*}[lrange $read 1 end]]
+        if {$type ni {append setrange setbit incr incrnew incrf hll stream}} {set v [lsort $v]}
+        lappend out $type $v
+    }
+    return $out
+}
+
+proc mme_type_expected {} {
+    set out {}
+    foreach {type fill write read expected} $::mme_types {
+        if {$type ni {append setrange setbit incr incrnew incrf hll stream}} {set expected [lsort $expected]}
+        lappend out $type $expected
+    }
+    return $out
+}
+
+proc mme_unlink {A P} {
+    foreach {n other} [list $A $P $P $A] {
+        $n replicaof remove [lindex [$other config get bind] 1 0] [lindex [$other config get port] 1]
+    }
+    wait_for_condition 100 100 {
+        [status $A active_upstream_runtime_links] == 0 && [status $P active_upstream_runtime_links] == 0
+    } else {
+        fail "a link is up"
+    }
+}
+
+# Node n merges the data of node from, which has no upstream. The merge can end after the return.
+proc mme_merge_one_way {n from} {
+    set full [status $from sync_full]
+    $from debug change-repl-id
+    $n replicaof add [lindex [$from config get bind] 1 0] [lindex [$from config get port] 1]
+    wait_for_condition 100 100 {
+        [status $from sync_full] > $full && [status $n active_upstream_runtime_links] == 1 && [status $n mm_merge_in_progress] == 0
+    } else {
+        fail "no merge"
+    }
+}
+
+proc mme_type_fill {A P prefix} {
+    foreach {type fill write read expected} $::mme_types {
+        foreach w $fill {mme_type_write $P $prefix:$type $w}
+    }
+    wait_for_condition 100 100 {[mme_type_values $A $prefix] eq [mme_type_values $P $prefix]} else {fail "no convergence of $prefix"}
+}
+
+set mme_rounds {all-gc none P node-gc P P peer-gc A P no-gc both P own none A}
+foreach {how conflict restart} {eviction lww none eviction add-wins none eviction lww aof eviction lww rdb script lww none module lww none} {
+    if {$how eq {module} && ![file exists $mme_module]} continue
+    set rounds [expr {$how eq {eviction} && $restart eq {none} ? $mme_rounds : [lrange $mme_rounds 3 5]}]
+    set overrides [concat $mme_overrides [list mm-set-conflict $conflict]]
+    if {$how eq {module}} {lappend overrides loadmodule $mme_module}
+    if {$restart eq {aof}} {lappend overrides appendonly yes aof-use-rdb-preamble no}
+    start_server [list tags {"repl external:skip"} overrides $overrides] {
+    start_server [list overrides $overrides] {
+        test "MM evict: a partial write on a node that removed the key on its own is not the base of the key ($how, $conflict, restart $restart)" {
+            set A [srv -1 client]
+            set P [srv 0 client]
+            mme_link $A $P
+            $P flushall
+            foreach {round paused writer} $rounds {
+                mme_type_fill $A $P $round
+                foreach {name n} [list A $A P $P] {$n debug mm-gc-pause [expr {$paused in [list $name both]}]}
+                mme_remove $A $how
+                if {$writer eq {A}} {mme_unlink $A $P}
+                foreach {type fill write read expected} $::mme_types {
+                    mme_type_write [set $writer] $round:$type $write
+                }
+                if {$writer eq {P}} {
+                    wait_for_condition 100 100 {[$A dbsize] == [llength $::mme_types] / 5} else {fail "[$A dbsize] keys"}
+                    set last [dict get [$A multimaster keyinfo $round:stream] value_clock]
+                    foreach {name n} [list A $A P $P] {
+                        if {$paused in [list $name both]} continue
+                        wait_for_condition 100 100 {[status $n mm_ops_gc_floor] > $last && [status $n mm_ops_entries] == 0} else {
+                            fail "no GC on $name"
+                        }
+                    }
+                    mme_unlink $A $P
+                }
+                if {$restart ne {none} && $round eq {node-gc}} {
+                    set before [mme_type_values $A $round]
+                    set since [dict get [$A multimaster keyinfo $round:set] partial_clock]
+                    assert {$since > 0}
+                    if {$restart eq {rdb}} {$A config set save "3600 1"}
+                    $A config rewrite
+                    restart_server -1 true false
+                    set A [srv -1 client]
+                    $A debug mm-gc-pause 1
+                    assert_equal $before [mme_type_values $A $round]
+                    assert_equal $since [dict get [$A multimaster keyinfo $round:set] partial_clock]
+                }
+
+                mme_merge_one_way $P $A
+                set expected [mme_type_expected]
+                wait_for_condition 100 100 {[mme_type_values $P $round] eq $expected} else {
+                    fail "$round: P [mme_type_values $P $round] after its merge"
+                }
+                foreach n [list $A $P] {
+                    $n debug mm-gc-pause 0
+                    $n config set mm-divergence-repair yes
+                }
+                $A replicaof add [srv 0 host] [srv 0 port]
+                wait_for_condition 300 100 {[mme_same $A $P] && [mme_type_values $A $round] eq $expected} else {
+                    fail "$round: A [mme_type_values $A $round] P [mme_type_values $P $round]"
+                }
+                assert_equal $expected [mme_type_values $P $round]
+                foreach n [list $A $P] {
+                    assert_equal 0 [dict get [$n multimaster keyinfo $round:set] partial_clock]
+                    assert_equal OK [$n debug mm-digest-check]
+                    $n config set mm-divergence-repair no
+                }
+                wait_for_condition 100 100 {[status $A mm_mesh_closed] == 1 && [status $P mm_mesh_closed] == 1} else {fail "the mesh did not close"}
+                $P flushall
+                wait_for_condition 100 100 {[$A dbsize] == 0} else {fail "the flush did not come"}
+            }
+        }
+    }
+    }
+}
+
+start_server [list tags {"repl external:skip"} overrides $mme_overrides] {
+start_server [list overrides $mme_overrides] {
+start_server {overrides {save {}}} {
+    test {MM evict: a full write, a delete, an expire and a flush after the remove win, and a replica has the state} {
+        set A [srv -2 client]
+        set P [srv -1 client]
+        set R [srv 0 client]
+        $R replicaof [srv -2 host] [srv -2 port]
+        wait_for_sync $R
+        mme_link $A $P
+        foreach k {set del expire part} {
+            $P set s:$k 100
+            $P hset h:$k f 1 g 1
+            $P sadd m:$k a b
+        }
+        $P select 5
+        $P sadd flushed a b
+        $P select 9
+        wait_for_condition 100 100 {[mme_same $A $P]} else {fail "no convergence"}
+        $A select 5
+        $P select 5
+        wait_for_condition 100 100 {[$A scard flushed] == 2} else {fail "db 5 did not come"}
+        $A select 9
+        $P select 9
+        mme_unlink $A $P
+        mme_remove $A eviction
+        foreach k {set del expire part} {
+            $A incr s:$k
+            $A hset h:$k n 1
+            $A sadd m:$k n
+        }
+        foreach {k v} {s:set 7 h:set 7 m:set 7} {$A set $k $v}
+        foreach k {s:del h:del m:del} {assert_equal 1 [$A del $k]}
+        foreach k {s:expire h:expire m:expire} {$A pexpire $k 1}
+        wait_for_condition 100 100 {[$A dbsize] == 6} else {fail "[$A keys *]"}
+        $A select 5
+        $A sadd flushed x
+        $A flushdb
+        $A sadd flushed y
+        $A select 9
+        wait_for_ofs_sync $A $R
+        $R select 9
+        foreach k {s:part h:part m:part} {
+            set since [dict get [$A multimaster keyinfo $k] partial_clock]
+            assert {$since > 0}
+            assert_equal $since [dict get [$R multimaster keyinfo $k] partial_clock]
+        }
+        foreach k {s:set h:set m:set s:del h:del m:del s:expire h:expire m:expire} {
+            assert_equal 0 [dict get [$A multimaster keyinfo $k] partial_clock]
+        }
+
+        mme_merge_one_way $P $A
+        foreach n [list $A $P] {$n config set mm-divergence-repair yes}
+        $A replicaof add [srv -1 host] [srv -1 port]
+        wait_for_condition 300 100 {[mme_same $A $P] && [$A get s:part] == 101} else {fail "A [$A keys *] P [$P keys *]"}
+        foreach n [list $A $P] {
+            assert_equal {h:part h:set m:part m:set s:part s:set} [lsort [$n keys *]]
+            foreach k {s:set h:set m:set} {assert_equal 7 [$n get $k]}
+            assert_equal 101 [$n get s:part]
+            assert_equal {1 1 1 f g n} [lsort [$n hgetall h:part]]
+            assert_equal {a b n} [lsort [$n smembers m:part]]
+            $n select 5
+            assert_equal y [$n smembers flushed]
+            $n select 9
+        }
+    }
+}
+}
+}
+
+if {[file exists $mme_module]} {
+set overrides [concat $mme_overrides [list loadmodule $mme_module]]
+start_server [list tags {"repl external:skip"} overrides $overrides] {
+start_server [list overrides $overrides] {
+    test {MM evict: a module delete is a delete only if the module replicates it} {
+        set A [srv -1 client]
+        set P [srv 0 client]
+        mme_link $A $P
+        foreach k {sent own} {
+            $P set s:$k 1
+            $P hset h:$k f 1
+        }
+        wait_for_condition 100 100 {[mme_same $A $P]} else {fail "no convergence"}
+        foreach t {s h} {
+            $A mmmod.keydel $t:sent replicate
+            $A mmmod.keydel $t:own
+        }
+        wait_for_condition 100 100 {[lsort [$P keys *]] eq {h:own s:own}} else {fail "[$P keys *]"}
+        assert_equal 0 [$A dbsize]
+        foreach t {s h} {
+            foreach n [list $A $P] {assert_equal 0 [dict get [$n multimaster keyinfo $t:sent] partial_clock]}
+            assert_equal 1 [dict get [$A multimaster keyinfo $t:sent] tombstone]
+            assert {[dict get [$A multimaster keyinfo $t:own] partial_clock] > 0}
+            assert_equal 0 [dict get [$A multimaster keyinfo $t:own] tombstone]
+        }
+        foreach n [list $A $P] {$n config set mm-divergence-repair yes}
+        wait_for_condition 300 100 {[mme_same $A $P] && [$A dbsize] == 2} else {fail "A [$A keys *] P [$P keys *]"}
+        assert_equal {h:own s:own} [lsort [$P keys *]]
+    }
+}
+}
+}

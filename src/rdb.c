@@ -1572,6 +1572,12 @@ void rdbFreeSaveInfo(rdbSaveInfo *rsi) {
         listRelease(rsi->mm_gcmarks_aux);
         rsi->mm_gcmarks_aux = NULL;
     }
+    if (rsi->mm_partial_aux) {
+        listSetFreeMethod(rsi->mm_partial_aux, sdsfreeVoid);
+        listRelease(rsi->mm_partial_aux);
+        rsi->mm_partial_aux = NULL;
+    }
+    rsi->mm_removed_clock = 0;
 
     if (rsi->repl_runtime_entries) {
         for (int i = 0; i < rsi->repl_runtime_count; i++) {
@@ -4649,6 +4655,13 @@ static int rdbLoadAuxFieldInfo(rdbSaveInfo *rsi, robj *auxkey, robj *auxval) {
             if (rsi->mm_gcmarks_aux == NULL) rsi->mm_gcmarks_aux = listCreate();
             listAddNodeTail(rsi->mm_gcmarks_aux, sdsdup(objectGetVal(auxval)));
         }
+    } else if (!strncasecmp(objectGetVal(auxkey), "mm-partial-", 11)) {
+        if (rsi) {
+            if (rsi->mm_partial_aux == NULL) rsi->mm_partial_aux = listCreate();
+            listAddNodeTail(rsi->mm_partial_aux, sdsdup(objectGetVal(auxval)));
+        }
+    } else if (!strcasecmp(objectGetVal(auxkey), "mm-removed-clock")) {
+        if (rsi && rdbLoadAuxMVCCClock(auxkey, auxval, &rsi->mm_removed_clock) != C_OK) return -1;
     } else if (!strcasecmp(objectGetVal(auxkey), "mm-ops-floor")) {
         if (rsi && rdbLoadAuxMVCCClock(auxkey, auxval, &rsi->mm_ops_floor) != C_OK) return -1;
     } else if (!strncasecmp(objectGetVal(auxkey), "mm-ops-", 7)) {

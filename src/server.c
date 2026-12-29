@@ -4384,6 +4384,7 @@ void postExecutionUnitOperations(void) {
     if (server.execution_nesting) return;
     server.mm_unit_work = 0;
     if (server.mm_list_tracking) mmListUnitEnd();
+    replicationMMModuleRemovesEnd();
 
     /* Combined pending-work gate: in the overwhelming majority of calls
      * (e.g. after a plain read-only command like GET) none of the three

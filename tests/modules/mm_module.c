@@ -286,12 +286,14 @@ static int MMKeyOpenW_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, i
     return MMKeyGet_Command(ctx, argv, 2);
 }
 
-/* mmmod.keydel <key>: delete <key> with the key API and do not replicate the command: only this node removes the key. */
+/* mmmod.keydel <key> [replicate]: delete <key> with the key API. Without a third argument the command does not go to the
+ * other nodes: only this node removes the key. */
 static int MMKeyDel_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
-    if (argc != 2) return ValkeyModule_WrongArity(ctx);
+    if (argc != 2 && argc != 3) return ValkeyModule_WrongArity(ctx);
     ValkeyModuleKey *key = ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_WRITE);
     ValkeyModule_DeleteKey(key);
     ValkeyModule_CloseKey(key);
+    if (argc == 3) ValkeyModule_ReplicateVerbatim(ctx);
     return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
 }
 
