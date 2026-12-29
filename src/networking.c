@@ -6371,8 +6371,8 @@ void clientUnblockCommand(client *c) {
      * doesn't have a timeout callback (even in the case of UNBLOCK ERROR).
      * The reason is that we assume that if a command doesn't expect to be timed out,
      * it also doesn't expect to be unblocked by CLIENT UNBLOCK */
-    if (target && target->flag.blocked && mmOwnerClientUnblock(target, unblock_error)) {
-        addReply(c, shared.cone);
+    if (target && target->flag.blocked && target->bstate->btype == BLOCKED_MMOWNER) {
+        addReply(c, mmOwnerClientUnblock(target, unblock_error) ? shared.cone : shared.czero);
     } else if (target && target->flag.blocked && blockedClientMayTimeout(target)) {
         if (unblock_error)
             unblockClientOnError(target, "-UNBLOCKED client unblocked via CLIENT UNBLOCK");

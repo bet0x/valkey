@@ -633,10 +633,17 @@ void mmOwnerTimedOut(client *c) {
     if (l) mmowLinkFail(l, "no reply in multi-master-owner-timeout", c->id);
 }
 
-/* CLIENT UNBLOCK of a client that waits for the owner. 0 if its command is not a blocking command. */
+/* CLIENT UNBLOCK of a client that waits for the owner. 0: the client stays blocked.
+ * - A command that does not block has no block time that can end, so TIMEOUT does nothing, as upstream for such a command.
+ *   ERROR ends its wait. Its reply is dropped when it comes, and the link stays for the other clients.
+ * - A blocking command gets the answer of the owner (mmowSendUnblock()). */
 int mmOwnerClientUnblock(client *c, int error) {
-    mmOwnerReq *r = c->bstate->btype == BLOCKED_MMOWNER ? c->bstate->mm_owner_req : NULL;
-    if (r == NULL || !r->link->blocking) return 0;
+    mmOwnerReq *r = c->bstate->mm_owner_req;
+    if (r == NULL || (!r->link->blocking && !error)) return 0;
+    if (!r->link->blocking) {
+        mmowEndUnblock(c, 'e');
+        return 1;
+    }
     if (r->unblock) return 1;
     r->unblock = error ? 'e' : 't';
     if (r->started) mmowSendUnblock(c, r);

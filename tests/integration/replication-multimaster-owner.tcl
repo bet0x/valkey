@@ -253,6 +253,37 @@ start_server {overrides {save {}}} {
         $s close
     }
 
+    test {MM owner: CLIENT UNBLOCK of a waiting write does not close the link of the other clients} {
+        set links [status $A mm_owner_links]
+        set s [valkey_deferring_client -2]
+        $s debug sleep 1
+        $s flush
+        after 50
+        set clients {}
+        set ids {}
+        foreach k {1 2 3} {
+            set c [valkey_deferring_client -1]
+            $c client id
+            lappend ids [$c read]
+            $c incr id:w$k
+            $c flush
+            wait_for_blocked_clients_count $k 100 10 -1
+            lappend clients $c
+        }
+        lassign $clients c1 c2 c3
+        assert_equal 0 [$A client unblock [lindex $ids 0]]
+        assert_equal 0 [$A client unblock [lindex $ids 0] timeout]
+        assert_equal 1 [$A client unblock [lindex $ids 1] error]
+        assert_error {UNBLOCKED*} {$c2 read}
+        $c2 incr id:w2
+        $c2 flush
+        assert_equal {1 2 1} [list [$c1 read] [$c2 read] [$c3 read]]
+        assert_equal OK [$s read]
+        foreach c [list $s $c1 $c2 $c3] {$c close}
+        assert_equal 0 [status $A mm_owner_pending]
+        assert_equal $links [status $A mm_owner_links]
+    }
+
     # Start a blocking command on a new client of A, and wait until it blocks on the owner.
     proc mmow_block {args} {
         set n [s -2 blocked_clients]
