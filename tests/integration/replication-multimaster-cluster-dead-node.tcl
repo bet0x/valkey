@@ -266,3 +266,55 @@ mm_start_two_clusters 3 1 3 0 $mmcd_tags {
         }
     }
 }
+
+# Cluster A: nodes 0 and 1. Cluster B: nodes 2, 3 and 4. Node 3 has slots of nodes 0 and 1. Node 0 restarts while node 3 is
+# down: the progress of node 3 from the RDB, or from the end of the AOF, must stay, else the GC by progress goes on with the
+# other peers.
+mm_start_two_clusters 2 0 3 0 $mmcd_tags {
+    foreach mode {RDB AOF} {
+        test "MM cluster dead node: a restart from the $mode while a peer node is down keeps the partial writes of that node" {
+            mmcd_config 5 repl-timeout 10 mm-dead-node-timeout 0
+            wait_for_condition 300 100 {[mmcd_closed {0 1 2 3 4}] && [mmcd_sum {0 1 2 3 4} mm_cluster_claim_frozen] == 0} else {
+                fail "no first contact:\n[mmcd_dump {0 1 2 3 4}]"
+            }
+            after 3000
+            if {$mode eq {AOF}} {
+                R 0 CONFIG SET aof-use-rdb-preamble no
+                R 0 CONFIG SET appendonly yes
+                R 0 CONFIG REWRITE
+                wait_for_condition 100 100 {[s -0 aof_rewrite_in_progress] == 0 && [s -0 aof_rewrite_scheduled] == 0} else {fail "no AOF rewrite"}
+            }
+            set cnt "{[lindex [mmcd_tags 0 3 1] 0]}$mode"
+            R 0 INCRBY $cnt 10
+            wait_for_condition 100 100 {[R 3 GET $cnt] == 10 && [mmcd_xor {0 1 2 3 4}] == 0} else {fail "no convergence"}
+            after 3000
+            mmcd_refuse 0 3 {2 4} 1
+            R 3 CONFIG SET rreplay-pending-max-entries 5
+            after 1000
+            for {set i 0} {$i < 20} {incr i} {R 3 INCR $cnt}
+            catch {R 3 SHUTDOWN SAVE NOW FORCE}
+            wait_for_condition 100 100 {![process_is_alive [srv -3 pid]]} else {fail "node 3 does not stop"}
+            R 0 INCRBY $cnt 100
+            after 1500
+            mmcd_refuse 0 {} {2 4} 0
+            if {$mode eq {RDB}} {
+                R 0 CONFIG SET save "3600 1"
+                restart_server 0 true false 1 save
+            } else {
+                restart_server 0 true false
+            }
+            after 20000
+            assert_equal 0 [s -0 mm_restart_repair]
+            restart_server -3 true false
+            wait_for_condition 300 100 {[string match {*cluster_state:ok*} [R 0 CLUSTER INFO]] && [string match {*cluster_state:ok*} [R 3 CLUSTER INFO]]} else {
+                fail "a cluster is down after the restart"
+            }
+            wait_for_condition 300 100 {[R 0 GET $cnt] == 130 && [R 3 GET $cnt] == 130 && [mmcd_xor {0 1 2 3 4}] == 0} else {
+                fail "node 0 has [R 0 GET $cnt], node 3 has [R 3 GET $cnt]:\n[mmcd_dump {0 3}]"
+            }
+            wait_for_condition 300 100 {[mmcd_closed {0 1}] && [s -0 mvcc_element_clocks] == 0} else {
+                fail "the GC by progress does not go on:\n[mmcd_dump {0 1}] elements [s -0 mvcc_element_clocks]"
+            }
+        }
+    }
+}

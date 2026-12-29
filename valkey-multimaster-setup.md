@@ -1522,6 +1522,11 @@ in the last read of `CLUSTER NODES` for a link that is down (0: no such link). `
 is away. `MULTIMASTER FORGET` does not operate in cluster mode. If the node is gone for good, give its slots to another node
 of its cluster. That also ends `mm_dead_node_can_return`.
 
+If this node restarts while a peer node is down, it does not know which writes of that node it lacks. Until the link to the
+node is up, or the node is removed, the element clocks, the list state and the logs of partial writes go only by
+`mvcc-tombstone-max-age`. A cluster of `multi-master-peers` whose slot map was not read since the start of the process does
+the same, so remove a cluster that is gone from `multi-master-peers`.
+
 ### Old origin IDs
 
 A node that starts with a new origin ID leaves its old ID on its peers until the old ID is retired. While the old ID

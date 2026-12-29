@@ -150,6 +150,8 @@ static void mmClusterSendWaiting(int force);
 static int mmClusterLinkCheck(valkeyUpstreamRuntime *runtime, const unsigned char *own, uint64_t *progressp, uint64_t *digestp);
 static int mmClusterLinkSlots(valkeyUpstreamRuntime *runtime, const unsigned char *own, unsigned char *sbits);
 static uint64_t *mmClusterSlotGcCutoffs(void);
+static int mmClusterPeerUnknown(void);
+static int mm_cluster_unknown = 0; /* mmClusterPeerUnknown() at the last call of replicationMVCCTombstoneCron(). */
 static void mvccGcDigestState(uint64_t *cutoff, uint64_t *removed);
 static void mmClusterUnlinkReceive(sds origin, unsigned long long claim);
 static void mmClusterHealthPeers(int *configured, int *connected);
@@ -17598,12 +17600,13 @@ int replicationMVCCTombstoneCheck(char **err) {
  * same state when it becomes the primary, and a paused node propagates nothing.
  * DEBUG MM-GC-PAUSE 1 stops the removal (tests that count the MVCC state); the progress clock still moves.
  * The cutoff stops at the cover of a replica that waits for its filtered RDB (replicationMMRdbFilterGcHold()).
- * While a node that the mesh removed as dead can come back (mmDeadNodeHolds()), only the tombstones of keys that do not
+ * While a node can come back with writes that no progress shows (mmDeadNodeHolds()), only the tombstones of keys that do not
  * exist go by progress. The other state (element clocks, logs of partial writes, list state) goes only by age: a merge
  * drops the writes of the returning node that are older than the removed state of a key (a counter, a set). */
 void replicationMVCCTombstoneCron(void) {
     if (!server.active_replica || !server.multi_master) {
         server.mvcc_gc_progress_clock = 0;
+        mm_cluster_unknown = 0;
         mvccGcReset();
         return;
     }
@@ -17612,6 +17615,7 @@ void replicationMVCCTombstoneCron(void) {
     uint64_t cutoff = 0;
     if (server.mvcc_tombstone_max_age > 0 && server.mvcc_tombstone_max_age < now / 1000000)
         cutoff = (uint64_t)(now - server.mvcc_tombstone_max_age * 1000000);
+    mm_cluster_unknown = mmClusterPeerUnknown();
     server.mvcc_gc_progress_clock = mmOriginProgressSafeClock();
     mm_cover.safe = mmClusterProto() ? 0 : mmCoverSafeClock();
     if (mm_cover.safe > server.mvcc_gc_progress_clock) server.mvcc_gc_progress_clock = mm_cover.safe;
@@ -28426,10 +28430,55 @@ static mmRelayClaimSet *mmRelayClaimSetGet(const char *sender, int create) {
     return s;
 }
 
+/* Return 1 if a peer cluster has no slot map, or a link goes to a peer node whose origin ID is not known: this process did
+ * not reach the node yet (a restart or a promotion while the node is down). The writes of such a node can be missing
+ * here, and no progress of an origin shows it. A node that is removed as dead has its own hold (mmDeadHold). */
+static int mmClusterPeerUnknown(void) {
+    if (!mmClusterActive()) return 0;
+    if (mm_cluster_peers_dirty || server.mm_peer_clusters == NULL) return 1;
+    listIter li;
+    listNode *ln;
+    listRewind(server.mm_peer_clusters, &li);
+    while ((ln = listNext(&li)) != NULL)
+        if (((mmPeerCluster *)listNodeValue(ln))->owner == NULL) return 1;
+    listRewind(server.upstream_runtime, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        valkeyUpstreamRuntime *r = listNodeValue(ln);
+        if (!r->mm_writer && r->peer_origin_id == NULL && r->mm_prev_origin_id == NULL && !upstreamRuntimeIsDead(r)) return 1;
+    }
+    return 0;
+}
+
+/* Return 1 if the progress of an origin that no link and no relay claim names must stay: it can be the progress, loaded
+ * from the RDB, of a peer node that this process did not reach (mmClusterPeerUnknown()). Without it the GC by progress
+ * goes on, and the merge from the node then loses its partial writes from before the restart. For a node that is
+ * removed as dead, the progress is necessary only if this node relays: the clusters behind it get the claim of the
+ * origin from this progress. */
+static int mmClusterKeepsUnlinked(void) {
+    if (mmClusterPeerUnknown()) return 1;
+    int dead = 0, relays = 0;
+    listIter li, pi;
+    listNode *ln, *pn;
+    listRewind(server.upstream_runtime, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        valkeyUpstreamRuntime *r = listNodeValue(ln);
+        if (r->mm_writer) continue;
+        if (r->peer_origin_id == NULL) {
+            if (r->mm_prev_origin_id == NULL) dead = 1;
+            continue;
+        }
+        listRewind(server.mm_peer_clusters, &pi);
+        while (!relays && (pn = listNext(&pi)) != NULL)
+            relays = listNodeValue(pn) != r->mm_cluster && mmClusterRelaysOrigin(r->peer_origin_id, listNodeValue(pn));
+    }
+    return dead && relays;
+}
+
 /* The progress of each origin without a direct link, from the relay claims (008 C14 rule 7): the lowest clock of the
  * senders that list it, synced if each of them has it synced. A claim set of a sender whose progress went is removed.
  * An origin that no sender lists and whose last frame or claim is older than repl-timeout seconds goes (not in the
- * first repl-timeout seconds of an active node: the claims of the senders come after their links). */
+ * first repl-timeout seconds of an active node: the claims of the senders come after their links). It stays while it can
+ * be the origin of a peer node that this node did not reach since its start (mmClusterKeepsUnlinked()). */
 static void mmRelayRecompute(void) {
     if (mm_relay_claim_sets) {
         dictIterator *si = dictGetSafeIterator(mm_relay_claim_sets);
@@ -28441,6 +28490,7 @@ static void mmRelayRecompute(void) {
         dictReleaseIterator(si);
     }
     if (!mmClusterActive()) return;
+    int keep = mmClusterKeepsUnlinked();
     dictIterator *di = dictGetSafeIterator(server.mm_origin_progress);
     dictEntry *de;
     while ((de = dictNext(di)) != NULL) {
@@ -28473,7 +28523,7 @@ static void mmRelayRecompute(void) {
             p->clock = clock;
             continue;
         }
-        if (server.unixtime - p->updated > server.repl_timeout && server.unixtime - mm_relay_active_since > server.repl_timeout &&
+        if (!keep && server.unixtime - p->updated > server.repl_timeout && server.unixtime - mm_relay_active_since > server.repl_timeout &&
             strcasecmp(origin, server.mm_origin_id))
             mmClusterDropOrigin(origin, p, "no relay carries its frames to this node now");
     }
@@ -46034,9 +46084,15 @@ static void mmDeadMajority(long long now, long long window, int unknown) {
         mm_dead.majority = now;
 }
 
-/* Return 1 while a node that the mesh removed as dead can come back with writes that this node does not have. */
-static int mmDeadNodeHolds(void) {
+/* Return 1 if a node that the mesh removed as dead has a hold. */
+static int mmDeadHoldsAny(void) {
     return mm_dead.holds != NULL && dictSize(mm_dead.holds) != 0;
+}
+
+/* Return 1 while a node can come back with writes that this node does not have, and no progress shows it: a node that the
+ * mesh removed as dead, or in cluster mode a peer node that this process did not reach yet (mm_cluster_unknown). */
+static int mmDeadNodeHolds(void) {
+    return mm_cluster_unknown || mmDeadHoldsAny();
 }
 
 /* Keep the removed nodes that can come back. A hold starts with the retired record of a dead node. It ends when the node
@@ -46057,7 +46113,7 @@ static void mmDeadHoldsUpdate(void) {
         }
         dictReleaseIterator(di);
     }
-    if (!mmDeadNodeHolds()) return;
+    if (!mmDeadHoldsAny()) return;
     di = dictGetSafeIterator(mm_dead.holds);
     while ((de = dictNext(di)) != NULL) {
         sds origin = dictGetKey(de);
@@ -46100,7 +46156,7 @@ static dict *mmClusterDeadHolds(void) {
 
 /* The mm-dead-nodes AUX value: the removed nodes that can come back, "<node-id>:<clock>:<gc>,...", NULL if none. */
 sds replicationMMDeadNodesAux(void) {
-    if (!mmClusterProto() || !mm_dead.cluster || !mmDeadNodeHolds()) return NULL;
+    if (!mmClusterProto() || !mm_dead.cluster || !mmDeadHoldsAny()) return NULL;
     sds aux = sdsempty();
     dictIterator *di = dictGetIterator(mm_dead.holds);
     dictEntry *de;
@@ -46293,7 +46349,7 @@ static void mmClusterDeadRemove(mmPeerCluster *pc, valkeyUpstreamRuntime *runtim
  * - the node is not the peer of a link for repl-timeout seconds (its slots have new owners, or its cluster left
  *   multi-master-peers), and this node merged from each owner that is not dead */
 static void mmClusterDeadHoldsUpdate(long long now) {
-    if (!mm_dead.cluster || !mmDeadNodeHolds()) return;
+    if (!mm_dead.cluster || !mmDeadHoldsAny()) return;
     int settled = mm_repair_queue == NULL || listLength(mm_repair_queue) == 0;
     listIter li;
     listNode *ln;
