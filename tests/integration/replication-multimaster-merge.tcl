@@ -3271,3 +3271,30 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
     }
 }
 }
+
+# X asks its upstream N for a merge (N has a configured origin ID and no data, so it can have lost writes), and drops the
+# request when N gets X as upstream at runtime. N started without upstreams, so it runs no restart repair: the log of X
+# must not say that a restart repair of N merges from X. A is the primary of N, so N is no replica of X (that ends the
+# request in another way).
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 multi-master-origin-id 5850000000000000000000000000000000000001}} {
+    test {MM restart merge: the log of an origin does not tell of a restart repair of an upstream that runs none} {
+        set X [srv -1 client]
+        set N [srv 0 client]
+        $N replicaof [srv -2 host] [srv -2 port]
+        wait_for_condition 100 100 {
+            [status $N master_link_status] eq {up}
+        } else {
+            fail "N did not sync from A"
+        }
+        $X replicaof [srv 0 host] [srv 0 port]
+        wait_for_log_messages -1 {"*runs a new process that can lack writes of this node*"} 0 500 10
+        $N replicaof add [srv -1 host] [srv -1 port]
+        wait_for_log_messages -1 {"*has this node as upstream: no merge is asked. Its restart repair merges from this node if it had this upstream at its start.*"} 0 300 100
+        verify_no_log_message -1 "*its restart repair merges from this node.*" 0
+        assert_equal 0 [status $N mm_restart_repair]
+    }
+}
+}
+}

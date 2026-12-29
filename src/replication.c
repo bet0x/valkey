@@ -1596,7 +1596,8 @@ static void upstreamRuntimeRequestPeerFullResync(valkeyUpstreamRuntime *runtime)
 
 /* A new process of the upstream of runtime can lack own frames that its last process ACKed (+MMDATAFRESH): they are not
  * in the queue of the link any more, and a resend of them is not possible. If the upstream has this node as upstream
- * (links_to_us), its restart repair merges from this node. Else (a one-way link) ask it for a merge session from this
+ * (links_to_us), no merge is asked: its restart repair merges from this node. That repair has only the upstreams that the
+ * upstream had at its start, not one that it got at runtime. Else (a one-way link) ask it for a merge session from this
  * node (REPLCONF mm-first-contact, upstreamRuntimeRepairBySession()), filtered by its data covers, so it gets the
  * lost frames at once and not with a later merge. A repair request that is already pending is enough: the upstream
  * serves its session from the new process. If the type of link becomes known as two-way before the request goes out,
@@ -2471,7 +2472,7 @@ static void upstreamRuntimeRequestPeerFullResync(valkeyUpstreamRuntime *runtime)
             runtime->repair_unsent = 0;
             runtime->repair_pending = 0;
             runtime->restart_merge = 0;
-            serverLog(LL_NOTICE, "Upstream %s:%d has this node as upstream: its restart repair merges from this node.", runtime->host, runtime->port);
+            serverLog(LL_NOTICE, "Upstream %s:%d has this node as upstream: no merge is asked. Its restart repair merges from this node if it had this upstream at its start.", runtime->host, runtime->port);
             return;
         }
     }
