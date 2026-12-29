@@ -3169,3 +3169,50 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
     }
 }
 }
+
+# The merge takes the partial writes of the node (APPEND, INCR) out of the data at its start and applies them again at its
+# end. If the primary dies during the load, they go back on the keys at once.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 rdbcompression no}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-load flush-before-load}} {
+    test {MM merge: a merge that fails in its load keeps the partial writes of the node} {
+        set A [srv -1 client]
+        set B [srv 0 client]
+        $A debug populate 400 mmf:a 100000
+        for {set i 0} {$i < 50} {incr i} {
+            $B append mmf:ap:$i y
+            $B incr mmf:in:$i
+            $B set mmf:sa:$i q
+            $B append mmf:sa:$i y
+        }
+        $B config set key-load-delay 10000
+        $B config set loading-process-events-interval-bytes 1024
+        $B replicaof [srv -1 host] [srv -1 port]
+        wait_for_condition 1000 5 {
+            [status $B loading] == 1
+        } else {
+            fail "B did not start the load"
+        }
+        exec kill -9 [srv -1 pid]
+        wait_for_log_messages 0 {"*keeping the partly merged data*"} 0 500 20
+        wait_for_condition 100 20 {
+            [status $B loading] == 0
+        } else {
+            fail "the load did not end"
+        }
+        $B config set key-load-delay 0
+        assert_morethan 400 [llength [$B keys mmf:a:*]]
+        for {set i 0} {$i < 50} {incr i} {
+            assert_equal y [$B get mmf:ap:$i]
+            assert_equal 1 [$B get mmf:in:$i]
+            assert_equal qy [$B get mmf:sa:$i]
+        }
+        assert_equal 2 [$B incr mmf:in:0]
+        $B save
+        restart_server 0 true false
+        set B [srv 0 client]
+        assert_equal y [$B get mmf:ap:0]
+        assert_equal 2 [$B get mmf:in:0]
+        assert_equal qy [$B get mmf:sa:0]
+    }
+}
+}

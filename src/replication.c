@@ -40217,8 +40217,11 @@ static void replicationMMAofAfterMerge(void) {
  * replication offsets and the mark of a clean shutdown in the AOF stop (aofMarkReplOffsetDiverged()) and an AOF
  * rewrite that puts the merged data on disk is scheduled, as after a merge, with and without reply blocking. When the
  * rewrite ends, the offsets and the mark apply again. With reply blocking its keys are stamped, and the replies wait
- * for that rewrite. If it did not change the data, the replicas continue. */
+ * for that rewrite. If it did not change the data, the replicas continue.
+ * First the partial writes of this node (INCR, APPEND, ...) that the merge took out of the data at its start go back on
+ * the keys (mvccMergeDiscardPending()): else the reads, the saves and the RDBs for the peers do not have them. */
 static void replicationMMMergeFailed(void) {
+    mvccMergeDiscardPending();
     mmMergeServeRelease();
     mmDataRunsMergeFailed();
     mvccMergeNotifyChangedKeys();
