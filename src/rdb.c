@@ -1578,6 +1578,8 @@ void rdbFreeSaveInfo(rdbSaveInfo *rsi) {
         rsi->mm_partial_aux = NULL;
     }
     rsi->mm_removed_clock = 0;
+    rsi->mm_away_elems = 0;
+    rsi->mm_away_list_sets = 0;
 
     if (rsi->repl_runtime_entries) {
         for (int i = 0; i < rsi->repl_runtime_count; i++) {
@@ -1910,6 +1912,10 @@ static int rdbSaveMMNodeAuxFields(rio *rdb, int rdbflags) {
         int dcover_ret = rdbSaveAuxField(rdb, "mm-data-cover", 13, dcover, sdslen(dcover));
         sdsfree(dcover);
         if (dcover_ret == -1) return -1;
+        sds away = replicationMMAwayElemsAux();
+        int away_ret = rdbSaveAuxField(rdb, "mm-away-elems", 13, away, sdslen(away));
+        sdsfree(away);
+        if (away_ret == -1) return -1;
         sds dclamped = replicationMMDataClampedAux();
         if (dclamped) {
             int ret = rdbSaveAuxField(rdb, "mm-data-clamped", 15, dclamped, sdslen(dclamped));
@@ -4660,6 +4666,9 @@ static int rdbLoadAuxFieldInfo(rdbSaveInfo *rsi, robj *auxkey, robj *auxval) {
             if (rsi->mm_partial_aux == NULL) rsi->mm_partial_aux = listCreate();
             listAddNodeTail(rsi->mm_partial_aux, sdsdup(objectGetVal(auxval)));
         }
+    } else if (!strcasecmp(objectGetVal(auxkey), "mm-away-elems")) {
+        if (rsi && rdbLoadAuxMVCCClock(auxkey, auxval, &rsi->mm_away_list_sets) != C_OK) return -1;
+        if (rsi) rsi->mm_away_elems = 1;
     } else if (!strcasecmp(objectGetVal(auxkey), "mm-removed-clock")) {
         if (rsi && rdbLoadAuxMVCCClock(auxkey, auxval, &rsi->mm_removed_clock) != C_OK) return -1;
     } else if (!strcasecmp(objectGetVal(auxkey), "mm-ops-floor")) {

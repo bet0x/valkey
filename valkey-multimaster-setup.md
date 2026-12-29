@@ -1352,12 +1352,18 @@ finds these keys: each node knows up to which clock it has all writes of each or
 cluster mode, clock ranges for each origin). If a peer had each write of a key, does not have the key, and its GC removed
 the tombstones of that time, then the peer deleted the key.
 
-- The peer does not add such a key (`mm_away_keys_refused`).
+The same test applies to each element of a hash, set, sorted set, stream, path hash or list, if the key has a write that
+the peer never had. The elements that the peer deleted go, and the new elements stay. This is so after a delete of the
+full key, and after `HDEL`, `SREM`, `ZREM`, `XDEL`, `LREM` and the like. All nodes need this version: with an older node,
+such a key comes back with its old elements.
+
+- The peer does not add such a key (`mm_away_keys_refused`) or element (`mm_away_elements_refused`).
 - The node that came back removes it. First it saves an RDB with all its data in its directory:
   `mm-removed-<start of the origin ID>-<time in ms>.rdb`. The log has the name and the number of keys. If the save fails,
   the keys stay and the node tries again after one minute. The node does not delete these files: delete them when you do
   not need them.
-- INFO multimaster: `mm_away_keys_removed`, `mm_away_keys_pending` (keys that wait for the save), `mm_away_saves`,
+- INFO multimaster: `mm_away_keys_removed`, `mm_away_elements_removed`, `mm_away_keys_pending` (keys that wait for the
+  save, also those that lose only elements), `mm_away_saves`,
   `mm_away_save_errors`, and `mm_data_cover_gaps` (clock ranges for which a missing key of this node proves nothing).
 - In cluster mode, each primary does this for its slots, and the files are on the primaries of the cluster that came back.
   In place of `mm_data_cover_gaps`, INFO has `mm_cluster_known_origins` and `mm_cluster_known_ranges` (the origins and the
@@ -1377,7 +1383,10 @@ In doubt, the key stays on all nodes:
   in a merge the other node gives the older part. A `DEL` or
   `UNLINK` on a node that evicted the key replies 0 (the node does not have the key), but it deletes the key on the other
   nodes. After the tombstone GC removed the state of the key, or for a key that the node never had, it deletes nothing.
-- A key that a peer deleted completely and that got a new element during the outage comes back with its old elements.
+- The old elements of a key that got a new element during the outage, if the GC of the returning node also removed the
+  clocks of its elements before the link came back (`mvcc-tombstone-max-age` or `mvcc-tombstone-max-memory` on that
+  node). The node then knows only the clock of the last write of the key. For a list, only elements that an `LSET` can
+  have changed stay. Consumer groups of a deleted stream that got a new entry stay too.
 - A key with an expire, or with a log of partial writes, whose last clock does not name a write of an origin.
 - A peer with an older version: no key is a delete without its tombstone. There a deleted key can come back on all nodes
   after the tombstones are gone.
@@ -1392,7 +1401,8 @@ outage. A call with `!` and `R` (not to the replicas) is safe, as the script.
 
 `mm-remove-deleted-keys no` (default `yes`, `CONFIG SET` works) turns this off. A merge needs `yes` on both nodes: with
 `no` on one of them, the deleted keys come back on both. Set the same value on all nodes, else the result depends on the
-pair of nodes that merges first. When you set `no`, the keys that wait for the save or the removal stay. The peers take
+pair of nodes that merges first. With `no`, the deleted elements
+of a key also come back. When you set `no`, the keys that wait for the save or the removal stay. The peers take
 them back in the repair of the divergence, so keep `mm-divergence-repair yes`. When you set `yes` again, the keys that
 are missing at that time are not deletes.
 

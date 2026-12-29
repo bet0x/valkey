@@ -77,7 +77,25 @@ int mmListLoadState(const char *mvcc_key, size_t keylen, const char *buf, size_t
 int mmListLoadItem(const char *mvcc_key, size_t keylen, const char *buf, size_t len);
 int mmListAofAnnounce(const char *mvcc_key, size_t len);
 int mmListApplyBase(const char *mvcc_key, size_t keylen, uint64_t ts, const char *origin);
-int mmListMerge(int dbid, struct serverObject *key, struct serverObject *peer_val, const char *peer_state, size_t peer_len, uint64_t peer_ts, const char *peer_tie_break);
+/* The proof for the elements of a list that one side of a merge has and the other side deleted (mmAwayListHad() in
+ * replication.c). had: return 1 if the side without the elements had the write with the clock ts of origin (in 1: this
+ * node is that side, 0: the peer). With origin NULL: return 1 if it had each write up to ts. in, out: the test is possible
+ * for the elements of the peer, and of this node. peer_sets_gone: mmListSetsGone() of the peer. found: elements of this
+ * node that the peer deleted (the callee frees ids and clocks). refused: elements of the peer that this node deleted. */
+typedef struct mmListAway {
+    int in;
+    int out;
+    uint64_t peer_sets_gone;
+    void *privdata;
+    int (*had)(void *privdata, int in, uint64_t ts, const char *origin);
+    void (*found)(void *privdata, char **ids, uint64_t *clocks, size_t n);
+    void (*refused)(void *privdata, size_t n);
+} mmListAway;
+uint64_t mmListSetsGone(void);
+void mmListSetsGoneRaise(uint64_t ts);
+size_t mmListAwayElems(int dbid, struct serverObject *key, const mmListAway *away, char ***ids, uint64_t **clocks);
+size_t mmListAwayRemove(int dbid, struct serverObject *key, char **ids, uint64_t *clocks, size_t n);
+int mmListMerge(int dbid, struct serverObject *key, struct serverObject *peer_val, const char *peer_state, size_t peer_len, uint64_t peer_ts, const char *peer_tie_break, const mmListAway *away);
 void mmListDropState(const char *mvcc_key, size_t len);
 unsigned long mmListStateCount(void);
 int mmListForEach(int (*fn)(const char *mvcc_key, size_t len, void *privdata), void *privdata);

@@ -143,6 +143,7 @@ static struct {
     unsigned long gc_cursor;
     int gc_cycle_removed;
     int propagating;
+    uint64_t sets_gone;
 } mml;
 
 
@@ -4003,6 +4004,94 @@ static long mmlMergeValues(int dbid, robj *key, mmListState *ls, robj *local, mm
     return (long)n;
 }
 
+/* The newest clock of an LSET that the GC removed (0: none). The element does not show that write any more, so its last
+ * write is known only if this clock is old enough (mmlAwayFind()). It is in the RDB (AUX mm-away-elems). */
+uint64_t mmListSetsGone(void) {
+    return mml.sets_gone;
+}
+
+void mmListSetsGoneRaise(uint64_t ts) {
+    if (ts > mml.sets_gone) mml.sets_gone = ts;
+}
+
+/* The elements of the list state st that the state other (NULL: no list state) does not have and has no tombstone of, and
+ * that a node without them deleted: away tells for the clock of the insert, and of the last LSET, if the node had that
+ * write (mmListAway). sets_gone: mmListSetsGone() of the node of st. Return the number of elements, their ID keys in *ids
+ * and the clocks of their last writes in *clocks (the caller frees them). */
+static size_t mmlAwayFind(const mmListState *st, const mmListState *other, uint64_t sets_gone, const mmListAway *away, int in, sds **ids, uint64_t **clocks) {
+    size_t n = 0, cap = 0;
+    *ids = NULL;
+    *clocks = NULL;
+    int sets_known = away->had(away->privdata, in, sets_gone, NULL);
+    mmlCursor cur = {0, 0};
+    for (size_t k = 0; k < st->nchunks; k++) {
+        const mmlChunk *ch = &st->chunks[k];
+        for (uint32_t off = 0; off < ch->count; off++) {
+            replicationMMMergeYield(1);
+            mmlId id;
+            mmlChunkId(st, ch, off, &id);
+            if (other && mmlCursorHas(other, &cur, &id)) continue;
+            mmlClock c = mmlIdClock(&id);
+            if (!away->had(away->privdata, in, c.ts, mml.origins[c.origin])) continue;
+            sds key = mmlIdKey(&id);
+            mmlClock *sc = mmlClockGet(st->sets, key);
+            int gone = sc ? away->had(away->privdata, in, sc->ts, mml.origins[sc->origin]) : sets_known;
+            if (!gone || (other && other->tombs && dictFind(other->tombs, key))) {
+                sdsfree(key);
+                continue;
+            }
+            if (n == cap) {
+                cap = cap ? cap * 2 : 16;
+                *ids = zrealloc(*ids, sizeof(sds) * cap);
+                *clocks = zrealloc(*clocks, sizeof(uint64_t) * cap);
+            }
+            (*ids)[n] = key;
+            (*clocks)[n++] = sc && sc->ts > c.ts ? sc->ts : c.ts;
+        }
+    }
+    return n;
+}
+
+/* The elements of a list key that a node without the key deleted (mmlAwayFind()). */
+size_t mmListAwayElems(int dbid, robj *key, const mmListAway *away, sds **ids, uint64_t **clocks) {
+    mmListState *st = mmlStateGet(dbid, key, 0, NULL);
+    robj *o = dbFind(createDatabaseIfNeeded(dbid), objectGetVal(key));
+    *ids = NULL;
+    *clocks = NULL;
+    if (st == NULL || st->pending || o == NULL || o->type != OBJ_LIST || st->len != listTypeLength(o)) return 0;
+    return mmlAwayFind(st, NULL, mml.sets_gone, away, 0, ids, clocks);
+}
+
+/* Remove the elements with the ID keys ids[0..n) of a list key, if they are there and have no LSET that is newer than
+ * their clock in clocks. The removes get the clocks of the elements, so their tombstones are as old as the elements, and
+ * the GC removes them. Return the number of removed elements. */
+size_t mmListAwayRemove(int dbid, robj *key, sds *ids, uint64_t *clocks, size_t n) {
+    mmListState *st = mmlStateGet(dbid, key, 0, NULL);
+    if (st == NULL || st->pending || n == 0) return 0;
+    size_t removed = 0;
+    mmlOpBuilder b;
+    mmlOpInit(&b, key, st->base, st->base);
+    for (size_t i = 0; i < n; i++) {
+        mmlId id;
+        if (mmlIdFromKey(ids[i], &id) != C_OK) continue;
+        mmlClock *sc = mmlClockGet(st->sets, ids[i]);
+        size_t idx;
+        if ((sc == NULL || sc->ts <= clocks[i]) && mmlFind(st, &id, &idx)) {
+            mmlClock none = {UINT64_MAX, 0}, c = mmlIdClock(&id);
+            sds t = sdsempty();
+            mmlIdCatText(&t, &id, none, none);
+            mmlOpPush(&b, createStringObject("TDEL", 4));
+            mmlOpPush(&b, createObject(OBJ_STRING, t));
+            mmlOpPush(&b, createStringObjectFromLongLong((long long)c.ts));
+            mmlOpPush(&b, createStringObject(mml.origins[c.origin], sdslen(mml.origins[c.origin])));
+            removed++;
+        }
+        mmlIdFree(&id);
+    }
+    mmlExecOpsBatched(dbid, &b);
+    return removed;
+}
+
 /* Return 1 if a merge takes the list of the peer as the start value: its base clock is newer, or it is the same and only
  * the local list can lack elements of the write of the full key. That is a list that this node removed without a delete
  * (evicted), or, with base clock 0 (data from before multi-master, the GC removed the evicted state), a list with no
@@ -4019,8 +4108,10 @@ static int mmlMergeTakesPeer(const mmListState *ls, const mmListState *ps) {
  * are applied as LISTOP. With the same base clock, the base IDs that only this side has go (mmlMergeBaseDeletes()), but
  * not if a side removed its list without a delete (evicted): the other side then gives the start value. A peer without
  * a state has base IDs, and its key clock (peer_ts, peer_tie_break) as base clock.
+ * away: the elements that one side has and the other side deleted, when the GC removed their tombstones (mmlAwayFind()).
+ * The elements of the peer go after the merge; those of this node go to away->found().
  * Return 1 if the local key changed. */
-int mmListMerge(int dbid, robj *key, robj *peer_val, const char *peer_state, size_t peer_len, uint64_t peer_ts, const char *peer_tie_break) {
+int mmListMerge(int dbid, robj *key, robj *peer_val, const char *peer_state, size_t peer_len, uint64_t peer_ts, const char *peer_tie_break, const mmListAway *away) {
     serverDb *db = createDatabaseIfNeeded(dbid);
     if (peer_val && peer_val->type != OBJ_LIST) return 0;
     mmListState *ps = peer_state ? mmlDecode(peer_state, peer_len) : NULL;
@@ -4044,6 +4135,10 @@ int mmListMerge(int dbid, robj *key, robj *peer_val, const char *peer_state, siz
     if (ls->pending) mmlResolve(mk, ls, ls->floor ? (mmlClock){ls->floor, mmlOrigin("", 0)} : (mmlClock){replicationMMNextLocalClock(), mmlOwnOrigin()});
     unsigned long long changes = mml.changes;
     int changed = 0;
+    sds *in_ids = NULL, *out_ids = NULL;
+    uint64_t *in_clocks = NULL, *out_clocks = NULL;
+    size_t in = away->in && !ls->evicted ? mmlAwayFind(ps, ls, away->peer_sets_gone, away, 1, &in_ids, &in_clocks) : 0;
+    size_t out = away->out && local && !ps->evicted ? mmlAwayFind(ls, ps, mml.sets_gone, away, 0, &out_ids, &out_clocks) : 0;
     if (mmlMergeTakesPeer(ls, ps)) {
         mmlOpBuilder keep = {0};
         keep.op = ps->base;
@@ -4096,6 +4191,14 @@ int mmListMerge(int dbid, robj *key, robj *peer_val, const char *peer_state, siz
             serverLog(LL_NOTICE, "MM merge: %ld list elements got the value of the peer (other values that the set clocks do not decide).", values);
         changed = mml.changes != changes;
     }
+    if (in) {
+        mmListAwayRemove(dbid, key, in_ids, in_clocks, in);
+        for (size_t i = 0; i < in; i++) sdsfree(in_ids[i]);
+        zfree(in_ids);
+        zfree(in_clocks);
+        away->refused(away->privdata, in);
+    }
+    if (out) away->found(away->privdata, out_ids, out_clocks, out);
     sdsfree(mk);
     mmlStateFree(ps);
     return changed;
@@ -4128,6 +4231,7 @@ static void mmlGcEntry(mmListState *st, dict *d, int phase, dictEntry *de, uint6
         if (ts < st->gc_seen) st->gc_seen = ts;
         return;
     }
+    if (phase == 1) mmListSetsGoneRaise(ts);
     dictDelete(d, dictGetKey(de));
     if (phase == 0) mml.tombstones--;
     mml.gc_removed++;

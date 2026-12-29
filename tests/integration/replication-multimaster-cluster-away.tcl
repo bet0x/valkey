@@ -164,6 +164,67 @@ mm_start_two_clusters 2 1 2 1 {tags {"repl external:skip cluster"}} {
         foreach i {0 1 3 4} {R $i DEBUG MM-TOMBSTONE-CHECK}
     }
 
+    test "MM cluster away: the elements that the peer cluster deleted stay deleted in a key that got a new element" {
+        set before [mmca_sum [concat $A $B] mm_away_elements_removed]
+        foreach tag $tags n $A {
+            foreach k {del rem} {
+                R $n HSET "{$tag}h:$k" o1 v o2 v k1 v
+                R $n SADD "{$tag}s:$k" o1 o2 k1
+                R $n ZADD "{$tag}z:$k" 1 o1 1 o2 1 k1
+                foreach {id v} {1-1 o1 1-2 o2 1-3 k1} {R $n XADD "{$tag}x:$k" $id f $v}
+                R $n RPUSH "{$tag}l:$k" o1 o2 k1
+            }
+        }
+        wait_for_condition 100 100 {[mmca_equal $A $B]} else {fail "the keys did not reach cluster B"}
+        after 2100
+        mmca_cut {0 1 2} {3 4 5}
+        foreach tag $tags n $B {
+            R $n HSET "{$tag}h:rem" n1 v
+            R $n SADD "{$tag}s:rem" n1
+        }
+        foreach tag $tags n $A {
+            foreach t {h s z x l} {R $n DEL "{$tag}$t:del"}
+            R $n HDEL "{$tag}h:rem" o1 o2
+            R $n SREM "{$tag}s:rem" o1 o2
+            R $n ZREM "{$tag}z:rem" o1 o2
+            R $n XDEL "{$tag}x:rem" 1-1 1-2
+            R $n LREM "{$tag}l:rem" 0 o1
+            R $n LREM "{$tag}l:rem" 0 o2
+        }
+        mmca_pad [concat {0 1} $B]
+        mmca_gc {0 1}
+        foreach tag $tags n $B {
+            foreach k {del rem} {
+                R $n HSET "{$tag}h:$k" n1 v
+                R $n SADD "{$tag}s:$k" n1
+                R $n ZADD "{$tag}z:$k" 1 n1
+                R $n XADD "{$tag}x:$k" 2-1 f n1
+                R $n RPUSH "{$tag}l:$k" n1
+            }
+        }
+        mmca_heal {0 1 2} {3 4 5}
+        mmca_converged $A $B
+        set bad {}
+        foreach nodes [list $A $B] {
+            foreach tag $tags n $nodes {
+                foreach {k want} {del n1 rem {k1 n1}} {
+                    foreach {t got} [list h [lsort [R $n HKEYS "{$tag}h:$k"]] s [lsort [R $n SMEMBERS "{$tag}s:$k"]] \
+                        z [lsort [R $n ZRANGE "{$tag}z:$k" 0 -1]] x [lmap e [R $n XRANGE "{$tag}x:$k" - +] {lindex $e 1 1}] \
+                        l [R $n LRANGE "{$tag}l:$k" 0 -1]] {
+                        if {$got ne $want} {lappend bad "node $n $t:$k has $got"}
+                    }
+                }
+            }
+        }
+        assert_equal {} $bad
+        wait_for_condition 100 100 {
+            [R 5 DBSIZE] == [R 3 DBSIZE] && [s -5 mm_digest] eq [s -3 mm_digest] && [R 5 DEBUG DIGEST] eq [R 3 DEBUG DIGEST]
+        } else {
+            fail "a replica does not have the data of its primary"
+        }
+        assert {[mmca_sum [concat $A $B] mm_away_elements_removed] > $before}
+    }
+
     test "MM cluster away: after a restart of a node of each cluster with a clean shutdown (RDB, AOF), the deleted keys stay deleted" {
         # Node 1 starts from its RDB, node 4 from its AOF with the mark of a clean shutdown.
         R 4 CONFIG SET appendonly yes

@@ -2127,6 +2127,8 @@ typedef struct rdbSaveInfo {
     uint64_t mm_ops_floor;                         /* mm-ops-floor AUX value: the GC floor of the logs of partial writes. */
     list *mm_gcmarks_aux;                          /* mm-gcmarks-N AUX values (sds): the GC marks of the keys (mm_ops.c). */
     list *mm_partial_aux;                          /* mm-partial-N AUX values (sds): the keys that can lack older writes (mvccPartialGet()). */
+    int mm_away_elems;                             /* There is an mm-away-elems AUX value (replicationMMAwayElemsAux()). */
+    uint64_t mm_away_list_sets;                    /* Its clock: mmListSetsGone() of the node. */
     uint64_t mm_removed_clock;                     /* mm-removed-clock AUX value: the last remove without a delete. */
     char mm_origin_id[CONFIG_RUN_ID_SIZE + 1];     /* mm-origin-id AUX value, or an empty string. */
     int mm_rules;                                  /* mm-rules AUX value: the node applied the frames with the multi-master rules. */
@@ -4538,6 +4540,7 @@ int replicationMMRdbAuxNeeded(void);
 int replicaofMMOffBadArity(client *c);
 sds replicationMMForgottenAux(void);
 sds replicationMMDataCoverAux(void);
+sds replicationMMAwayElemsAux(void);
 sds replicationMMDataClampedAux(void);
 sds replicationMMDataMergedAux(void);
 sds replicationMMLinkDataAux(int complete_runtimes);

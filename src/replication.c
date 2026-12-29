@@ -453,6 +453,8 @@ static void mmProofNoteMax(const char *origin, uint64_t max, uint64_t frame_at);
 static void mmProofClaim(client *c, const struct mmOriginProgress *p, uint64_t clock);
 static void mmProofSkipped(const char *origin, uint64_t ts);
 static int mmProofHas(const mmProof *lacks, int slot, uint64_t ts, const char *tie_break);
+static mmProofOrigin *mmProofFind(const mmProof *f, const char *origin);
+static uint64_t mmProofTop(const mmProofOrigin *o);
 static void upstreamRuntimeAnnounceOwnFrom(valkeyUpstreamRuntime *runtime);
 static int mmProofOwnFrom(client *c, const char *value);
 
@@ -461,7 +463,8 @@ static int mmProofOwnFrom(client *c, const char *value);
  * peer RDB does not. limit: a missing key with a key clock up to it is a delete (0: none is). covers: the data covers of
  * the side without the key. gc_own, gc_peer: the highest GC cutoffs of the two nodes. seen: the keys of the peer RDB
  * without a key clock. proof: cluster mode, what the side without the key had (in place of covers and gaps), and slots: the
- * slots in which a missing key can be a delete. */
+ * slots in which a missing key can be a delete. gc: the highest GC cutoff of the side without the key. elems: both nodes use
+ * the rules for the elements of a key (mmAwayElemLost()), and list_sets_gone: mmListSetsGone() of the peer. */
 typedef struct mmAwaySide {
     uint64_t limit;
     struct mmRdbFilterCover *covers;
@@ -469,6 +472,7 @@ typedef struct mmAwaySide {
     mmGaps gaps;
     const mmProof *proof;
     unsigned char slots[CLUSTER_SLOTS / 8];
+    uint64_t gc;
 } mmAwaySide;
 
 static struct {
@@ -481,6 +485,9 @@ static struct {
     mmAwaySide out;
     dict *seen;
     mmProof peer;
+    int elems;
+    uint64_t list_sets_gone;
+    unsigned long elems_refused;
 } mm_away;
 
 /* The local keys that a merge found to be deleted (mmAwayCollect()), until an RDB with them is on the disk and they are
@@ -496,6 +503,9 @@ static struct {
     unsigned long long removed;
     unsigned long long saves;
     unsigned long long save_errors;
+    unsigned long long elems_removed_now;
+    unsigned long long elems_refused;
+    unsigned long long elems_removed;
 } mm_away_job;
 
 
@@ -10135,13 +10145,13 @@ sds replicationMMDataCoverInfo(sds info) {
                         "mm_data_epoch:%s\r\nmm_data_epoch_primary:%s\r\n"
                         "mm_data_cover_link_raises:%llu\r\nmm_data_cover_merge_raises:%llu\r\nmm_data_cover_stream_raises:%llu\r\nmm_data_cover_stream_losses:%llu\r\n"
                         "mm_data_cover_relay_raises:%llu\r\nmm_data_cover_relay_claims:%llu\r\nmm_data_cover_relay_ignored:%llu\r\nmm_data_cover_relay_runs_kept:%llu\r\n"
-                        "mm_data_cover_gaps:%d\r\nmm_away_keys_refused:%llu\r\nmm_away_keys_removed:%llu\r\nmm_away_keys_pending:%lu\r\nmm_away_saves:%llu\r\nmm_away_save_errors:%llu\r\n"
+                        "mm_data_cover_gaps:%d\r\nmm_away_keys_refused:%llu\r\nmm_away_keys_removed:%llu\r\nmm_away_keys_pending:%lu\r\nmm_away_saves:%llu\r\nmm_away_save_errors:%llu\r\nmm_away_elements_refused:%llu\r\nmm_away_elements_removed:%llu\r\n"
                         "mm_data_cover_aof_records:%llu\r\nmm_data_cover_aof_loaded:%llu\r\nmm_data_cover_fresh_asks:%llu\r\n"
                         "mm_data_gen:%llu\r\nmm_data_gen_synced:%llu\r\nmm_data_floor:%llu\r\nmm_data_tag_clamps:%llu\r\nmm_data_tag_caps:%llu\r\n",
                         (unsigned long long)mmDataCoverOwn(), mm_dcover.primary_epoch[0] != '\0', mmDataCoverUnanchored(),
                         mm_dcover.floor_unknown, mmDataEpoch(), mm_dcover.primary_epoch[0] ? mm_dcover.primary_epoch : "-", mm_dcover.link_raises, mm_dcover.merge_raises, mm_dcover.stream_raises, mm_dcover.stream_losses,
                         mm_dcover.relay_raises, mm_dcover.relay_claims, mm_dcover.relay_ignored, mm_dcover.relay_runs_kept,
-                        mm_gaps.n, mm_away_job.refused, mm_away_job.removed, (mm_away_job.found ? listLength(mm_away_job.found) : 0) + (mm_away_job.saved ? listLength(mm_away_job.saved) : 0), mm_away_job.saves, mm_away_job.save_errors,
+                        mm_gaps.n, mm_away_job.refused, mm_away_job.removed, (mm_away_job.found ? listLength(mm_away_job.found) : 0) + (mm_away_job.saved ? listLength(mm_away_job.saved) : 0), mm_away_job.saves, mm_away_job.save_errors, mm_away_job.elems_refused, mm_away_job.elems_removed,
                         mm_dcover.aof_records, mm_dcover.aof_loaded,
                         mm_dcover.fresh_asks, (unsigned long long)mm_dcover.own_gen,
                         atomic_load_explicit(&mm_node_gen_synced, memory_order_relaxed), (unsigned long long)mm_dcover.own_floor,
@@ -12780,6 +12790,20 @@ static int mmAwayRefuses(int dbid, sds key, const rdbSaveInfo *rsi);
 static void mmAwayNoteElems(const rdbSaveInfo *rsi);
 static void mmAwayCollect(const rdbSaveInfo *rsi);
 static void mmAwayEnd(void);
+struct mvccClock;
+struct mmAwayKey;
+static int mmAwayElemLost(const mmAwaySide *side, sds mk, const struct mvccClock *c, const struct mvccClock *reset, uint64_t since, uint64_t flush);
+static sds mmAwaySplitKey(serverDb *db, sds key, robj *val, const rdbSaveInfo *rsi);
+static void mmAwayPruneStream(sds mk, robj *val, const rdbSaveInfo *rsi);
+static void mmAwayElemFound(struct mmAwayKey **k, sds mk, sds name, uint64_t clock);
+static void mmAwayElemsFoundEnd(struct mmAwayKey *k);
+static void mmAwayElemsRefused(unsigned long n);
+static void mmAwayFeed(int dbid, robj **argv, int argc);
+static int mmAwayListHad(void *mk, int in, uint64_t ts, const char *origin);
+static void mmAwayListFound(void *mk, sds *ids, uint64_t *clocks, size_t n);
+static void mmAwayListRefused(void *mk, size_t n);
+static int mm_away_feed = 0;
+static int mm_away_split = 0;
 static int mm_merge_admit_write = 0;
 static int mm_merge_module_logged = 0;
 static int mm_merge_saved_loading;
@@ -13167,18 +13191,28 @@ int replicationMVCCMergeLoadedKey(serverDb *db, sds key, robj **valp, long long 
     unsigned long conflicts = mvcc_merge_type_conflicts ? listLength(mvcc_merge_type_conflicts) : 0;
     unsigned long pending = mvcc_merge_pending ? listLength(mvcc_merge_pending) : 0;
     if (mmAwayRefuses(db->id, key, rsi)) return 0;
+    sds split = mmAwaySplitKey(db, key, *valp, rsi);
     mm_merge_cur_db = db->id;
     mm_merge_cur_key = key;
     mmMergeBulkStart(rsi);
     mmOpsMergeJoinKey(db->id, key, sdslen(key));
     mvccMergePartialNote(db, key, rsi);
-    int fast = mmMergeBulkKey(db, key, *valp, rsi) ? 1 : mvccMergeLoadedKeyFast(db, key, *valp, expire, rsi);
+    if (split) {
+        if ((*valp)->type == OBJ_STREAM)
+            mmAwayPruneStream(split, *valp, rsi);
+        else
+            mm_away_split = 1;
+    }
+    sdsfree(split);
+    int fast = 0;
+    if (!mm_away_split) fast = mmMergeBulkKey(db, key, *valp, rsi) ? 1 : mvccMergeLoadedKeyFast(db, key, *valp, expire, rsi);
     if (fast) {
         mm_merge_cur_key = NULL;
         mm_merge_cur_db = -1;
         return fast > 0;
     }
     int add = mvccMergeLoadedKeySteps(db, key, valp, expire, rsi);
+    mm_away_split = 0;
     mm_merge_cur_key = NULL;
     mm_merge_cur_db = -1;
     robj keyobj;
@@ -14523,6 +14557,7 @@ static void mvccPartialLoadRdb(const rdbSaveInfo *rsi) {
     mvccPartialClear();
     if (rsi == NULL) return;
     mvcc_removed_clock = rsi->mm_removed_clock;
+    mmListSetsGoneRaise(rsi->mm_away_elems ? rsi->mm_away_list_sets : replicationMMGcHigh());
     if (mvccGcMarksAuxDecode(rsi->mm_partial_aux, mvccPartialLoadOne))
         serverLog(LL_WARNING, "Multi-master: the RDB has fields mm-partial that are not valid. A merge can take keys that this node evicted as complete.");
 }
@@ -15549,7 +15584,8 @@ robj *replicationMMLookupReplayKey(int dbid, robj *key) {
     return mvccLookupReplayKey(createDatabaseIfNeeded(dbid), key);
 }
 
-/* Run a command on behalf of the replay path. argv is owned by the call. AOF gets the command, the replicas do not.
+/* Run a command on behalf of the replay path. argv is owned by the call. AOF gets the command, the replicas do not (only
+ * with mm_away_feed, mmAwayFeed()).
  * Commands expect string arguments, as from the network, so an integer-encoded argument is decoded first. */
 static void mvccExecLocal(int dbid, robj **argv, int argc) {
     for (int i = 0; i < argc; i++) {
@@ -15558,6 +15594,7 @@ static void mvccExecLocal(int dbid, robj **argv, int argc) {
         decrRefCount(argv[i]);
         argv[i] = decoded;
     }
+    if (mm_away_feed) mmAwayFeed(dbid, argv, argc);
     struct serverCommand *cmd = lookupCommandOriginalFirst(argv, argc);
     client *c = cmd ? createClient(NULL) : NULL;
     if (c == NULL) {
@@ -18395,7 +18432,10 @@ static int mvccStateClock(robj *o, uint64_t *ts, int zero_ok) {
 
 /* MVCCSTATE <item> [<item> ...]: set the MVCC state of keys and slots. From the AOF load, from the import stream of an
  * atomic slot migration, and from the primary link. The state that a slot import sets also goes into the AOF of this
- * node (marked keys, FLUSH and DROP records). */
+ * node (marked keys, FLUSH and DROP records).
+ * LIST and LISTBASE: the node that wrote the state can have removed the clock of an LSET, and the item does not tell it
+ * (mmListSetsGone()).
+ * ELEMREM <db> <command> <key> ...: a command that removes elements of a key (mmAwayFeed()), the last item of its record. */
 void mvccstateCommand(client *c) {
     if (!mvccStateClientAllowed(c)) {
         addReplyError(c, "MVCCSTATE is only for the AOF load, an atomic slot migration and the primary link of a multi-master node");
@@ -18442,6 +18482,7 @@ void mvccstateCommand(client *c) {
             j += 2;
         } else if (!strcasecmp(item, "LIST") && j + 2 < c->argc && sdsEncodedObject(c->argv[j + 1]) && sdsEncodedObject(c->argv[j + 2])) {
             sds mk = objectGetVal(c->argv[j + 1]), enc = objectGetVal(c->argv[j + 2]);
+            if (sdslen(enc)) mmListSetsGoneRaise(server.mvcc_clock);
             if (sdslen(enc) == 0)
                 mmListDropState(mk, sdslen(mk));
             else if (mmListLoadItem(mk, sdslen(mk), enc, sdslen(enc)) != C_OK)
@@ -18451,6 +18492,7 @@ void mvccstateCommand(client *c) {
         } else if (!strcasecmp(item, "LISTBASE") && j + 3 < c->argc && sdsEncodedObject(c->argv[j + 1]) &&
                    mvccStateClock(c->argv[j + 2], &clk, 1) && sdsEncodedObject(c->argv[j + 3])) {
             sds mk = objectGetVal(c->argv[j + 1]);
+            mmListSetsGoneRaise(server.mvcc_clock);
             mmListApplyBase(mk, sdslen(mk), clk, objectGetVal(c->argv[j + 3]));
             if (c->id != CLIENT_ID_AOF) mvccMarkComposed(mk);
             j += 4;
@@ -18462,6 +18504,10 @@ void mvccstateCommand(client *c) {
             replicationMMUpdateContentTracking();
             if (c->id != CLIENT_ID_AOF) mvccAofRules((int)ts);
             j += 2;
+        } else if (!strcasecmp(item, "ELEMREM") && j + 4 < c->argc && c->flag.primary && getLongLongFromObject(c->argv[j + 1], &dbid) == C_OK &&
+                   dbid >= 0 && dbid < server.dbnum) {
+            mvccExecLocal((int)dbid, cloneArgvWithRef(c->argv + j + 2, c->argc - j - 2), c->argc - j - 2);
+            j = c->argc;
         } else if (!strcasecmp(item, "LISTGC") && j + 1 < c->argc && mvccStateClock(c->argv[j + 1], &clk, 0)) {
             if (c->id == CLIENT_ID_AOF)
                 mmListGcAll(clk);
@@ -20215,6 +20261,8 @@ static void mvccMergeFieldTtls(int dbid, robj *keyobj, mvccKeyElems *pe, mvccKey
  * peer_flush: the clock of a peer key without a key clock, only for the compare (mvccPeerFlushClock()).
  * peer_since and mvccPartialLocal(): a side that can lack older writes of the key (mvccPartialGet()). An element that it
  * does not have and has no clock of is then no removed element (mvccMergePartialElem()).
+ * An element that one side does not have and has no clock of: mmAwayElemLost() tells if that side deleted it, or never had
+ * its last write. A deleted element of this node goes later, after a save (mmAwayElemFound()).
  * With mm-set-conflict add-wins, peer and local can both be NULL (mvccMergeSeenTombstones()).
  * The changes go through local commands, so the AOF gets them. */
 static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long peer_expire, mvccKeyElems *pe, uint64_t peer_ts, const char *peer_tb, uint64_t peer_flush, uint64_t peer_since) {
@@ -20264,6 +20312,9 @@ static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long pe
     list *field_ttls = listCreate();
     streamID *stream_ids = NULL;
     size_t stream_count = 0, stream_cap = 0;
+    sds away_mk = mm_away.elems ? mvccComposeKey(dbid, keyobj) : NULL;
+    struct mmAwayKey *away_found = NULL;
+    unsigned long away_refused = 0;
 
     di = dictGetIterator(names);
     while ((de = dictNext(di)) != NULL) {
@@ -20289,6 +20340,18 @@ static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long pe
         }
         int seen = add_wins ? mvccMergeSeenRemove(peer, local, name, pe_de ? pc : NULL, pc->ts, le_de ? lc : NULL, lc->ts) : 0;
         if (seen) peer_wins = seen > 0;
+        if (away_mk && pe_de == NULL && mvccHasElement(local, name) && !mvccHasElement(peer, name)) {
+            int lost = mmAwayElemLost(&mm_away.out, away_mk, lc, &pe->reset, peer_since, peer_flush);
+            if (lost > 0 && !peer_wins) mmAwayElemFound(&away_found, away_mk, name, lc->ts);
+            if (lost < 0) {
+                peer_wins = 0;
+                if (le_de == NULL) mvccElemClockAdd(le->elems, sdsdup(name), lc->ts, lc->tie_break);
+            }
+        } else if (away_mk && le_de == NULL && mvccHasElement(peer, name) && !mvccHasElement(local, name)) {
+            int lost = mmAwayElemLost(&mm_away.in, away_mk, pc, &le->reset, local_since, mvccKeyFlushClock(dbid, keyobj));
+            if (lost > 0 && peer_wins) away_refused++;
+            if (lost) peer_wins = lost < 0;
+        }
         if (!peer_wins) continue;
         if (unclocked || !mvccElementEqual(peer, local, name))
             mvccMergeNoteChange();
@@ -20337,6 +20400,9 @@ static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long pe
     }
     dictReleaseIterator(di);
     dictRelease(names);
+    mmAwayElemsFoundEnd(away_found);
+    mmAwayElemsRefused(away_refused);
+    sdsfree(away_mk);
 
     if (del_argc > 2)
         mvccExecLocalBatched(dbid, del, del_argc);
@@ -20373,6 +20439,7 @@ static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long pe
 
 /* At load time: keep a loaded hash, set or sorted set for an element merge, if the local node has the same type of key or element clocks for it,
  * or if the local key does not exist and its tombstone is newer than the reset clock of the peer key (mvccMergeLocalTombstoneNewer()).
+ * or if this node deleted a part of the elements of the peer key (mmAwaySplitKey()).
  * Not if this node removed the local key without a delete (mvccPartialGet()) and has no element entry: the peer value wins.
  * Keep a loaded list for a list merge if the local key is a list or does not exist, and one side has a list state. */
 static int mvccMergeLoadedCollection(serverDb *db, sds key, robj *val, long long expire, const rdbSaveInfo *rsi) {
@@ -20387,7 +20454,7 @@ static int mvccMergeLoadedCollection(serverDb *db, sds key, robj *val, long long
         if (!merge) return 0;
     } else if (local == NULL && mvccGetKeyElems(db->id, &keyobj, 0) == NULL && mvccPartialLocal(db->id, &keyobj)) {
         return 0;
-    } else if (!mvccIsCollection(val) || (local ? local->type != val->type : mvccGetKeyElems(db->id, &keyobj, 0) == NULL && !mvccMergeLocalTombstoneNewer(db->id, &keyobj, rsi))) {
+    } else if (!mvccIsCollection(val) || (local ? local->type != val->type : mvccGetKeyElems(db->id, &keyobj, 0) == NULL && !mm_away_split && !mvccMergeLocalTombstoneNewer(db->id, &keyobj, rsi))) {
         return 0;
     }
     if (mvcc_merge_pending == NULL) mvcc_merge_pending = listCreate();
@@ -20664,7 +20731,10 @@ static void mvccMergeList(int dbid, robj *keyobj, robj *peer, long long peer_exp
     int old = mvccGcRemoves(peer_ts);
     uint64_t hash = old && local ? mmListValueHash(local) : 0;
     uint64_t term = old ? mmListKeyTerm(mvcc_key) : 0;
-    if (mmListMerge(dbid, keyobj, peer, peer_state, peer_state ? sdslen(peer_state) : 0, peer_ts, peer_tb)) {
+    mmListAway away = {mm_away.elems && mm_away.in.limit && !mvccPartialLocal(dbid, keyobj),
+                       mm_away.elems && mm_away.out.limit && !mvccPeerPartialGet(rsi, mvcc_key),
+                       mm_away.list_sets_gone, mvcc_key, mmAwayListHad, mmAwayListFound, mmAwayListRefused};
+    if (mmListMerge(dbid, keyobj, peer, peer_state, peer_state ? sdslen(peer_state) : 0, peer_ts, peer_tb, &away)) {
         robj *merged = dbFind(db, objectGetVal(keyobj));
         int same = old && (merged != NULL) == (local != NULL) && mmListKeyTerm(mvcc_key) == term &&
                    (merged == NULL || (merged->type == OBJ_LIST && mmListValueHash(merged) == hash));
@@ -39625,7 +39695,7 @@ static void mmAwayCapSelf(mmAwayNode *self, const rdbSaveInfo *rsi) {
  * - lacks removed the tombstone: the key clock is below its GC cutoff. Else it would have a tombstone, so a key without
  *   one is not a delete.
  * mmAwayTest() then checks each clock of the key. */
-static void mmAwaySideSet(mmAwaySide *side, const mmAwayNode *lacks, const mmAwayNode *has, const mmGaps *gaps, int away) {
+static void mmAwaySideSet(mmAwaySide *side, const mmAwayNode *lacks, const mmAwayNode *has, int away) {
     int passed = away;
     for (int i = 0; i < lacks->n && !passed; i++) {
         uint64_t need = lacks->o[i].max < lacks->gc ? lacks->o[i].max : lacks->gc;
@@ -39637,7 +39707,12 @@ static void mmAwaySideSet(mmAwaySide *side, const mmAwayNode *lacks, const mmAwa
         uint64_t cover = mmAwayCover(lacks, has->o[i].id);
         if (cover < has->o[i].max && cover < side->limit) side->limit = cover;
     }
+}
+
+/* What the node lacks had, for mmAwayTest() and mmAwayElemLost(). */
+static void mmAwaySideCovers(mmAwaySide *side, const mmAwayNode *lacks, const mmGaps *gaps) {
     side->gaps = *gaps;
+    side->gc = lacks->gc;
     side->covers = zcalloc(sizeof(mmRdbFilterCover) * lacks->n);
     side->n = lacks->n;
     for (int i = 0; i < lacks->n; i++) {
@@ -39655,6 +39730,9 @@ static void mmAwayBegin(void) {
 static void mmAwayEnd(void) {
     if (mm_away.refused)
         serverLog(LL_NOTICE, "MM merge: %lu keys of the peer are not added: this node had them and deleted them while the peer was away.", mm_away.refused);
+    if (mm_away.elems_refused)
+        serverLog(LL_NOTICE, "MM merge: %lu elements of keys of the peer are not added: this node had them and deleted them while the peer was away.", mm_away.elems_refused);
+    if (mm_away.started) mmListSetsGoneRaise(mm_away.elems ? mm_away.list_sets_gone : mm_away.gc_peer);
     zfree(mm_away.in.covers);
     zfree(mm_away.out.covers);
     if (mm_away.seen) dictRelease(mm_away.seen);
@@ -39662,25 +39740,39 @@ static void mmAwayEnd(void) {
     memset(&mm_away, 0, sizeof(mm_away));
 }
 
+/* The AUX mm-away-elems: this version has the rules for the elements of a key (mmAwayElemLost()), and mmListSetsGone(). A
+ * merge with a node without it uses only the rules for full keys: the two nodes must get the same result. */
+sds replicationMMAwayElemsAux(void) {
+    return sdscatprintf(sdsempty(), "%llu", (unsigned long long)mmListSetsGone());
+}
+
 /* The AUX fields of the peer RDB are loaded: find which missing keys are deletes, for a peer that was away until the GC
  * removed the tombstones (mvcc-tombstone-max-age, mvcc-tombstone-max-memory). Cluster mode has no data covers: it uses
- * mmProofAwayStart(). */
+ * mmProofAwayStart(). With mm-remove-deleted-keys no on one of the nodes, no key and no element is a delete (limit 0), but an
+ * element with a write that the other node never had stays also then. */
 static void mmAwayStart(const rdbSaveInfo *rsi) {
     if (mm_away.started || rsi == NULL) return;
     mm_away.started = 1;
-    if (!server.active_replica || !server.multi_master || server.mm_origin_progress == NULL || !server.mm_remove_deleted_keys) return;
+    if (!server.active_replica || !server.multi_master || server.mm_origin_progress == NULL) return;
     if (mmClusterProto()) {
         mmProofAwayStart(rsi);
         return;
     }
     mmGaps peer_gaps;
-    if (!mmGapsParse(rsi->mm_data_cover_aux, &peer_gaps)) return;
+    int removes = mmGapsParse(rsi->mm_data_cover_aux, &peer_gaps) && server.mm_remove_deleted_keys;
+    if (!removes && !rsi->mm_away_elems) return;
     mmAwayNode self = {0}, peer = {0};
     if (mmAwayNodePeer(&peer, rsi)) {
         mmAwayNodeSelf(&self);
         mmAwayCapSelf(&self, rsi);
-        mmAwaySideSet(&mm_away.in, &self, &peer, &mm_gaps, peer_gaps.away);
-        if (replicationMMKeyClockCount(server.mvcc_key_clock)) mmAwaySideSet(&mm_away.out, &peer, &self, &peer_gaps, mm_gaps.away);
+        mmAwaySideCovers(&mm_away.in, &self, &mm_gaps);
+        mmAwaySideCovers(&mm_away.out, &peer, &peer_gaps);
+        if (removes) {
+            mmAwaySideSet(&mm_away.in, &self, &peer, peer_gaps.away);
+            if (replicationMMKeyClockCount(server.mvcc_key_clock)) mmAwaySideSet(&mm_away.out, &peer, &self, mm_gaps.away);
+        }
+        mm_away.elems = rsi->mm_away_elems;
+        mm_away.list_sets_gone = rsi->mm_away_list_sets;
     }
     zfree(self.o);
     zfree(peer.o);
@@ -39707,13 +39799,13 @@ static int mmAwayActive(void) {
     return mm_away.in.limit != 0 || mm_away.out.limit != 0;
 }
 
-/* Return 1 if the key with the key clock entry e and the element entry elems (NULL: none) is a delete on the side that
- * does not have it: the side had each write of it. A clock that names no frame of an origin (an expire, a fold, a mark)
- * is in doubt, so the key stays. */
-static int mmAwayTest(const mmAwaySide *side, const mvccKeyClockEntry *e, mvccKeyElems *elems) {
-    if (!e->has_clock || e->clock == 0 || e->clock > side->limit || mmGapsHas(&side->gaps, e->clock)) return 0;
+/* Return 1 if the side without the key mk (composed key) had the write with the clock (ts, tie_break) and, with elems, each
+ * write that the element entry elems shows. A clock that is newer than the limit, in a gap or without an origin is not
+ * known. */
+static int mmAwayHad(const mmAwaySide *side, sds mk, uint64_t ts, const char *tie_break, mvccKeyElems *elems) {
+    if (ts == 0 || ts > side->limit || mmGapsHas(&side->gaps, ts)) return 0;
     if (side->proof) {
-        int slot = mvccComposedKeySlot(e->de.key);
+        int slot = mvccComposedKeySlot(mk);
         if (!(side->slots[slot / 8] & (1 << (slot % 8)))) return 0;
         mm_rdb_filter.proof = side->proof;
         mm_rdb_filter.slot = slot;
@@ -39722,12 +39814,50 @@ static int mmAwayTest(const mmAwaySide *side, const mvccKeyClockEntry *e, mvccKe
     int n = mm_rdb_filter.n;
     mm_rdb_filter.covers = side->covers;
     mm_rdb_filter.n = side->n;
-    mvccTieBuf tie_buf;
-    int newer = mmRdbFilterNewer(e->clock, mvccTieStr(e->tie, &tie_buf)) || (elems && mmRdbFilterElemsNewer(elems));
+    int newer = mmRdbFilterNewer(ts, tie_break) || (elems && mmRdbFilterElemsNewer(elems));
     mm_rdb_filter.covers = covers;
     mm_rdb_filter.n = n;
     mm_rdb_filter.proof = NULL;
     return !newer;
+}
+
+/* Return 1 if the data of the side did not have the write with the clock (ts, tie_break): the clock is newer than each
+ * write of its origin that the side is known to have, or it is in a range that the side lost (a gap; the gap that starts at
+ * 0 is only the time before the data was complete). The origin is known also for a fold and a mark. */
+static int mmAwayNeverHad(const mmAwaySide *side, uint64_t ts, const char *tie_break) {
+    if (ts == 0 || tie_break == NULL) return 0;
+    if (*tie_break == '~') tie_break++;
+    if (strlen(tie_break) < CONFIG_RUN_ID_SIZE) return 0;
+    if (side->proof) return ts > mmProofTop(mmProofFind(side->proof, tie_break));
+    for (int i = 0; i < side->gaps.n; i++)
+        if (side->gaps.r[i].lo && ts >= side->gaps.r[i].lo && ts <= side->gaps.r[i].hi) return 1;
+    uint64_t cover = 0;
+    for (int i = 0; i < side->n; i++)
+        if (!strncasecmp(side->covers[i].origin, tie_break, CONFIG_RUN_ID_SIZE)) cover = side->covers[i].cover;
+    return ts > cover;
+}
+
+/* Return 1 if the key with the key clock entry e and the element entry elems (NULL: none) is a delete on the side that
+ * does not have it: the side had each write of it. A clock that names no frame of an origin (an expire, a fold, a mark)
+ * is in doubt, so the key stays. */
+static int mmAwayTest(const mmAwaySide *side, const mvccKeyClockEntry *e, mvccKeyElems *elems) {
+    mvccTieBuf tie_buf;
+    return e->has_clock && mmAwayHad(side, e->de.key, e->clock, mvccTieStr(e->tie, &tie_buf), elems);
+}
+
+/* An element of a collection (composed key mk) that one side of a merge has with the clock c, and that the other side does
+ * not have and has no clock of. reset, since and flush: the reset clock of the key, mvccPartialGet() and the flush clock on
+ * the side without the element. Return:
+ * - 1: that side deleted it: it had the last write of the element (mmAwayHad())
+ * - -1: that side never had the last write, and only the GC gave the key a reset clock that is newer. An entry without its
+ *   element clocks has the newest removed clock as reset clock (mvccGcRaiseReset()), and a key without an entry its key
+ *   clock. So a remove of another element, or a write of one, took this element away in the merge
+ * - 0: the clocks decide. Also for a side that can lack older writes of the key: it gives no proof. */
+static int mmAwayElemLost(const mmAwaySide *side, sds mk, const mvccClock *c, const mvccClock *reset, uint64_t since, uint64_t flush) {
+    if (since) return 0;
+    if (mmAwayHad(side, mk, c->ts, c->tie_break, NULL)) return 1;
+    if (reset->ts >= side->gc || c->ts <= flush || mvccClockIsNewer(c->ts, c->tie_break, reset)) return 0;
+    return mmAwayNeverHad(side, c->ts, c->tie_break) ? -1 : 0;
 }
 
 /* A key of the peer RDB of a merge. Return 1 if this node deleted it (mmAwayTest()): the merge does not add it, and its
@@ -39755,52 +39885,244 @@ static int mmAwayRefuses(int dbid, sds key, const rdbSaveInfo *rsi) {
     return refused;
 }
 
+/* Return 1 if an element of the key mk with the entry e can be a delete of the side without it. */
+static int mmAwayEntryHas(const mmAwaySide *side, sds mk, mvccKeyElems *e) {
+    if (mmAwayHad(side, mk, e->reset.ts, e->reset.tie_break, NULL)) return 1;
+    int has = 0;
+    dictIterator *di = dictGetIterator(e->elems);
+    dictEntry *de;
+    while (!has && (de = dictNext(di)) != NULL) {
+        mvccClock *c = dictGetVal(de);
+        has = mmAwayHad(side, mk, c->ts, c->tie_break, NULL);
+    }
+    dictReleaseIterator(di);
+    return has;
+}
+
+/* A peer collection that this node does not have, with a newer write (mmAwayRefuses() does not refuse it). Return its
+ * composed key if this node deleted a part of its elements (mmAwayElemLost()), else NULL. The merge then adds only the
+ * other elements: element by element (mvccMergeCollection()), or for a stream with mmAwayPruneStream(). The test here
+ * uses the clocks of the entry, without a walk of the value: a tombstone can give the result too, and the merge is then
+ * only slower. */
+static sds mmAwaySplitKey(serverDb *db, sds key, robj *val, const rdbSaveInfo *rsi) {
+    if (!mm_away.elems || mm_away.in.limit == 0 || !mvccIsCollection(val) || rsi == NULL || rsi->mvcc_key_clock == NULL) return NULL;
+    robj keyobj;
+    initStaticStringObject(keyobj, key);
+    sds mk = mvccComposeKey(db->id, &keyobj);
+    mvccKeyClockEntry *e = mvccKcFind(rsi->mvcc_key_clock, mk);
+    mvccKeyElems *pe = mvccFindPeerKeyElems(rsi, mk);
+    if (e && e->has_clock && pe && pe->key.ts == e->clock && !(mvcc_peer_ops && dictFind(mvcc_peer_ops, mk)) && mvccMergeNoLocalState(db, &keyobj, mk) &&
+        mmAwayEntryHas(&mm_away.in, mk, pe))
+        return mk;
+    sdsfree(mk);
+    return NULL;
+}
+
+/* Remove from a stream of the peer RDB the entries that this node deleted, before the merge adds the stream. The stream
+ * stays one value: its consumer groups are in no element clock. */
+static void mmAwayPruneStream(sds mk, robj *val, const rdbSaveInfo *rsi) {
+    mvccKeyElems *pe = mvccFindPeerKeyElems(rsi, mk);
+    stream *st = objectGetVal(val);
+    dict *names = dictCreate(&mvccNameSetDictType);
+    mvccAddObjectNames(names, val);
+    unsigned long refused = 0;
+    dictIterator *di = dictGetIterator(names);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        dictEntry *ce = dictFind(pe->elems, dictGetKey(de));
+        mvccClock *c = ce ? dictGetVal(ce) : &pe->reset;
+        streamID id;
+        robj nameobj;
+        initStaticStringObject(nameobj, dictGetKey(de));
+        if (!mmAwayHad(&mm_away.in, mk, c->ts, c->tie_break, NULL) || streamGenericParseIDOrReply(NULL, &nameobj, &id, 0, 1, NULL) != C_OK ||
+            !streamDeleteItem(st, &id)) continue;
+        if (streamCompareID(&id, &st->max_deleted_entry_id) > 0) st->max_deleted_entry_id = id;
+        if (ce) dictDelete(pe->elems, dictGetKey(de));
+        refused++;
+    }
+    dictReleaseIterator(di);
+    dictRelease(names);
+    if (st->length == 0)
+        st->first_id = (streamID){0, 0};
+    else
+        streamGetEdgeID(st, 1, 1, &st->first_id);
+    mmAwayElemsRefused(refused);
+}
+
+static void mmAwayElemsRefused(unsigned long n) {
+    mm_away.elems_refused += n;
+    mm_away_job.elems_refused += n;
+}
+
+/* A key of this node that the peer deleted (n 0), or that has n elements (names, with the clocks of their last writes) that
+ * the peer deleted. A list has the ID keys of its elements as names. done: the elements before it are done. */
 typedef struct mmAwayKey {
     sds mk;
     uint64_t clock;
     mvccTieRef tie;
+    sds *names;
+    uint64_t *clocks;
+    size_t n;
+    size_t cap;
+    size_t done;
 } mmAwayKey;
 
+static void mmAwayElemsFree(mmAwayKey *k) {
+    for (size_t i = 0; i < k->n; i++) sdsfree(k->names[i]);
+    zfree(k->names);
+    zfree(k->clocks);
+    k->names = NULL;
+    k->clocks = NULL;
+    k->n = k->cap = k->done = 0;
+}
+
 static void mmAwayKeyFree(void *p) {
+    mmAwayElemsFree(p);
     sdsfree(((mmAwayKey *)p)->mk);
     zfree(p);
 }
 
-/* The merge is done: find the local keys that the peer RDB does not have and that the peer deleted (mmAwayTest()). Not
+/* Add k to the keys that wait for the save. */
+static void mmAwayFoundAdd(mmAwayKey *k) {
+    if (mm_away_job.found == NULL) {
+        mm_away_job.found = listCreate();
+        listSetFreeMethod(mm_away_job.found, mmAwayKeyFree);
+    }
+    listAddNodeTail(mm_away_job.found, k);
+    mm_gaps.away = 1;
+}
+
+/* The merge of a local collection found an element that the peer deleted: note it in *kp (made if NULL). */
+static void mmAwayElemFound(mmAwayKey **kp, sds mk, sds name, uint64_t clock) {
+    mmAwayKey *k = *kp;
+    if (k == NULL) {
+        k = *kp = zcalloc(sizeof(*k));
+        k->mk = sdsdup(mk);
+    }
+    if (k->n == k->cap) {
+        k->cap = k->cap ? k->cap * 2 : 16;
+        k->names = zrealloc(k->names, sizeof(sds) * k->cap);
+        k->clocks = zrealloc(k->clocks, sizeof(uint64_t) * k->cap);
+    }
+    k->names[k->n] = sdsdup(name);
+    k->clocks[k->n++] = clock;
+}
+
+static void mmAwayElemsFoundEnd(mmAwayKey *k) {
+    if (k) mmAwayFoundAdd(k);
+}
+
+/* The callbacks of a list merge (mmListAway). */
+static int mmAwayListHad(void *mk, int in, uint64_t ts, const char *origin) {
+    const mmAwaySide *side = in ? &mm_away.in : &mm_away.out;
+    if (origin == NULL) return ts <= side->limit;
+    char tie_break[CONFIG_RUN_ID_SIZE + 3];
+    snprintf(tie_break, sizeof(tie_break), "%s:0", origin);
+    return mmAwayHad(side, mk, ts, tie_break, NULL);
+}
+
+static void mmAwayListFound(void *mk, sds *ids, uint64_t *clocks, size_t n) {
+    mmAwayKey *k = zcalloc(sizeof(*k));
+    k->mk = sdsdup(mk);
+    k->names = ids;
+    k->clocks = clocks;
+    k->n = k->cap = n;
+    mmAwayFoundAdd(k);
+}
+
+static void mmAwayListRefused(void *mk, size_t n) {
+    UNUSED(mk);
+    mmAwayElemsRefused(n);
+}
+
+/* mmListAway.had() for the elements that are not newer than the clock *max. */
+static int mmAwayListOlder(void *max, int in, uint64_t ts, const char *origin) {
+    UNUSED(in);
+    return ts <= *(uint64_t *)max && (ts != 0 || origin == NULL);
+}
+
+/* The value of the composed key mk, with its db and its name object, or NULL. */
+static robj *mmAwayValue(sds mk, int *dbid, robj **keyobj) {
+    uint64_t dbid_be;
+    memcpy(&dbid_be, mk, sizeof(dbid_be));
+    *dbid = (int)ntohu64(dbid_be);
+    *keyobj = createStringObject(mk + sizeof(dbid_be), sdslen(mk) - sizeof(dbid_be));
+    return server.db[*dbid] ? dbFind(server.db[*dbid], objectGetVal(*keyobj)) : NULL;
+}
+
+/* Note the elements of the local key k->mk that the peer deleted, in k: with side, those that the peer had
+ * (mmAwayHad()). With side NULL those that are not newer than k->clock: the full key was a delete, and it got a new write
+ * since then. */
+static void mmAwayElemsFind(mmAwayKey *k, const mmAwaySide *side) {
+    int dbid;
+    robj *keyobj, *o = mmAwayValue(k->mk, &dbid, &keyobj);
+    if (o && o->type == OBJ_LIST) {
+        mmListAway away = {0, 1, 0, side ? (void *)k->mk : (void *)&k->clock, side ? mmAwayListHad : mmAwayListOlder, NULL, NULL};
+        k->n = k->cap = mmListAwayElems(dbid, keyobj, &away, &k->names, &k->clocks);
+    }
+    mvccKeyElems *e = mvccIsCollection(o) ? mvccGetKeyElems(dbid, keyobj, 0) : NULL;
+    if (e && (side == NULL || mmAwayEntryHas(side, k->mk, e))) {
+        dict *names = dictCreate(&mvccNameSetDictType);
+        mvccAddObjectNames(names, o);
+        dictIterator *di = dictGetIterator(names);
+        dictEntry *de;
+        while ((de = dictNext(di)) != NULL) {
+            replicationMMMergeYield(1);
+            dictEntry *ce = dictFind(e->elems, dictGetKey(de));
+            mvccClock *c = ce ? dictGetVal(ce) : &e->reset;
+            if (side ? mmAwayHad(side, k->mk, c->ts, c->tie_break, NULL) : c->ts && c->ts <= k->clock) mmAwayElemFound(&k, k->mk, dictGetKey(de), c->ts);
+        }
+        dictReleaseIterator(di);
+        dictRelease(names);
+    }
+    decrRefCount(keyobj);
+}
+
+/* The merge is done: find the local keys that the peer RDB does not have and that the peer deleted (mmAwayTest()), and the
+ * elements that the peer deleted of a key that got a new write here (mmAwayElemsFind()). Not
  * with a filtered RDB: it leaves out keys that the peer has, and the peer makes it only for a node that missed no
  * tombstone (replicationMMRdbFilterBegin()). The keys go later, after a save (mmAwayCron()). */
 static void mmAwayCollect(const rdbSaveInfo *rsi) {
     if (mm_away.out.limit == 0 || mm_away.filtered || rsi == NULL || server.mvcc_key_clock == NULL) return;
-    unsigned long found = 0;
+    unsigned long found = 0, parts = 0;
     dictIterator *di = dictGetSafeIterator(server.mvcc_key_clock);
     dictEntry *de;
     while ((de = dictNext(di)) != NULL) {
         replicationMMMergeYield(1);
         mvccKeyClockEntry *e = (mvccKeyClockEntry *)de;
         sds mk = dictGetKey(de);
-        if (!e->has_clock || e->clock > mm_away.out.limit || !mvccComposedKeyExists(mk)) continue;
+        if (!e->has_clock || (e->clock > mm_away.out.limit && !mm_away.elems) || !mvccComposedKeyExists(mk)) continue;
         if ((rsi->mvcc_key_clock && mvccKcFind(rsi->mvcc_key_clock, mk)) || (mm_away.seen && dictFind(mm_away.seen, mk)))
             continue;
         dictEntry *ee = server.mvcc_key_elems ? dictFind(server.mvcc_key_elems, mk) : NULL;
-        if (!mmAwayTest(&mm_away.out, e, ee ? dictGetVal(ee) : NULL) || mmOpsHasState(mk, sdslen(mk)) ||
-            (mvcc_peer_ops && dictFind(mvcc_peer_ops, mk)))
-            continue;
-        if (mm_away_job.found == NULL) {
-            mm_away_job.found = listCreate();
-            listSetFreeMethod(mm_away_job.found, mmAwayKeyFree);
-        }
-        mmAwayKey *k = zmalloc(sizeof(*k));
+        if (mmOpsHasState(mk, sdslen(mk)) || (mvcc_peer_ops && dictFind(mvcc_peer_ops, mk))) continue;
+        int full = mmAwayTest(&mm_away.out, e, ee ? dictGetVal(ee) : NULL);
+        if (!full && (!mm_away.elems || (ee == NULL && !mmListHasState(mk, sdslen(mk))) || mvccPeerPartialGet(rsi, mk))) continue;
+        mmAwayKey *k = zcalloc(sizeof(*k));
         k->mk = sdsdup(mk);
         k->clock = e->clock;
         k->tie = e->tie;
-        listAddNodeTail(mm_away_job.found, k);
-        found++;
+        if (!full) {
+            mmMergeHoldAdd(mk, sdslen(mk), MM_MERGE_HOLD_WRITES);
+            mmAwayElemsFind(k, &mm_away.out);
+            if (k->n == 0) {
+                mmAwayKeyFree(k);
+                continue;
+            }
+            parts++;
+        } else {
+            found++;
+        }
+        mmAwayFoundAdd(k);
     }
     dictReleaseIterator(di);
     mm_gaps.away = mm_away_job.found != NULL || mm_away_job.saved != NULL;
     if (found)
         serverLog(LL_WARNING, "MM merge: the peer deleted %lu keys of this node while this node was away. This node saves an RDB with them, then it removes them.",
                   found);
+    if (parts)
+        serverLog(LL_WARNING, "MM merge: the peer deleted a part of the elements of %lu keys that this node wrote while it was away. This node saves an RDB with them, then it removes them.",
+                  parts);
 }
 
 /* The key clock entry of k if the key has no new write since the merge found it, else NULL. */
@@ -39840,6 +40162,84 @@ static void mmAwayKeyRemove(const mmAwayKey *k) {
     mm_away_job.removed_now++;
 }
 
+/* Give a command that removes elements also to the plain replicas of this node: MVCCSTATE ELEMREM <db> <command> <key> ...
+ * It has no clock, so it must not go to the peers, and a multi-master node ignores MVCCSTATE in the stream of its primary
+ * (replicationMMHandlePrimaryLocalCommand()): it finds these removes in its own merge. */
+static void mmAwayFeed(int dbid, robj **argv, int argc) {
+    if (server.repl_backlog == NULL && listLength(server.replicas) == 0) return;
+    robj **r = zmalloc(sizeof(robj *) * (argc + 3));
+    r[0] = createStringObject("MVCCSTATE", 9);
+    r[1] = createStringObject("ELEMREM", 7);
+    r[2] = createStringObjectFromLongLong(dbid);
+    for (int i = 0; i < argc; i++) {
+        r[i + 3] = argv[i];
+        incrRefCount(argv[i]);
+    }
+    alsoPropagate(-1, r, argc + 3, PROPAGATE_MM_LOCAL, -1);
+    freeOwnedArgvVector(r, argc + 3);
+}
+
+#define MM_AWAY_ELEMS_STEP 256
+
+/* Remove the next elements of k (at most MM_AWAY_ELEMS_STEP) that have no newer write since the merge found them. They go
+ * without a clock, as after the GC of their tombstones, and the key clock stays. Return 1 if k is done. */
+static int mmAwayElemsRemove(mmAwayKey *k) {
+    int dbid;
+    robj *keyobj, *o = mmAwayValue(k->mk, &dbid, &keyobj);
+    size_t end = k->n - k->done > MM_AWAY_ELEMS_STEP ? k->done + MM_AWAY_ELEMS_STEP : k->n, removed = 0;
+    enterExecutionUnit(1, 0);
+    mm_away_feed = 1;
+    if (o && o->type == OBJ_LIST) {
+        removed = mmListAwayRemove(dbid, keyobj, k->names + k->done, k->clocks + k->done, end - k->done);
+    } else if (mvccIsCollection(o)) {
+        mvccKeyElems *e = mvccGetKeyElems(dbid, keyobj, 0);
+        uint64_t reset = e ? e->reset.ts : mvccGetKeyClock(dbid, keyobj);
+        int type = o->type, argc = 2;
+        robj **argv = mvccArgv(2 + (int)(end - k->done), type == OBJ_HASH ? "HDEL" : (type == OBJ_SET ? "SREM" : (type == OBJ_ZSET ? "ZREM" : "XDEL")), keyobj);
+        sds *paths = zmalloc(sizeof(sds) * (end - k->done + 1));
+        for (size_t i = k->done; i < end; i++) {
+            dictEntry *ce = e ? dictFind(e->elems, k->names[i]) : NULL;
+            if ((ce ? ((mvccClock *)dictGetVal(ce))->ts : reset) > k->clocks[i] || !mvccHasElement(o, k->names[i])) continue;
+            if (type == OBJ_PATH_HASH)
+                paths[removed] = sdsdup(k->names[i]);
+            else
+                argv[argc++] = createStringObject(k->names[i], sdslen(k->names[i]));
+            removed++;
+            if (ce) dictDelete(e->elems, k->names[i]);
+            if (e && e->fttl) dictDelete(e->fttl, k->names[i]);
+        }
+        if (e) mvccFieldTtlCompact(e);
+        if (type == OBJ_PATH_HASH) mvccPathHashExecDeletes(dbid, keyobj, paths, (int)removed);
+        zfree(paths);
+        if (argc > 2)
+            mvccExecLocal(dbid, argv, argc);
+        else
+            freeOwnedArgvVector(argv, argc);
+    }
+    mm_away_feed = 0;
+    if (removed) {
+        mvccMarkComposed(k->mk);
+        mvccGcMarkForReplicas(k->mk);
+    }
+    exitExecutionUnit();
+    postExecutionUnitOperations();
+    decrRefCount(keyobj);
+    mm_away_job.elems_removed += removed;
+    mm_away_job.elems_removed_now += removed;
+    k->done = end;
+    return k->done == k->n;
+}
+
+/* Return 1 if the key k, or elements of it, still wait for their removal. A collection or a list that got a new write since
+ * the merge found it waits with its old elements (mmAwayElemsFind()). */
+static int mmAwayKeyWaits(mmAwayKey *k) {
+    if (k->n) return mvccComposedKeyExists(k->mk);
+    if (mmAwayKeyStill(k)) return 1;
+    if (!mvccComposedKeyExists(k->mk) || mmOpsHasState(k->mk, sdslen(k->mk))) return 0;
+    mmAwayElemsFind(k, NULL);
+    return k->n != 0;
+}
+
 static void mmAwayJobClear(void) {
     if (mm_away_job.found) listRelease(mm_away_job.found);
     if (mm_away_job.saved) listRelease(mm_away_job.saved);
@@ -39850,7 +40250,7 @@ static void mmAwayJobClear(void) {
  * its save points, LASTSAVE) does not change. */
 static void mmAwaySave(void) {
     listNode *ln;
-    while ((ln = listFirst(mm_away_job.found)) != NULL && mmAwayKeyStill(listNodeValue(ln)) == NULL) listDelNode(mm_away_job.found, ln);
+    while ((ln = listFirst(mm_away_job.found)) != NULL && !mmAwayKeyWaits(listNodeValue(ln))) listDelNode(mm_away_job.found, ln);
     if (ln == NULL) {
         listRelease(mm_away_job.found);
         mm_away_job.found = NULL;
@@ -39880,6 +40280,7 @@ int replicationMMAwaySaveDone(int ok) {
     if (ok) {
         mm_away_job.saves++;
         mm_away_job.removed_now = 0;
+        mm_away_job.elems_removed_now = 0;
         return 1;
     }
     mm_away_job.save_errors++;
@@ -39896,7 +40297,7 @@ int replicationMMAwaySaveDone(int ok) {
 }
 
 /* Remove the keys that a merge found to be deleted on the peer (mmAwayCollect()), on each call of serverCron(): first a
- * save of an RDB with them, then the removal in steps of at most budget us. A key that got a new write stays. In cluster
+ * save of an RDB with them, then the removal in steps of at most budget us. A write since the merge stays. In cluster
  * mode the removal waits while this node exports slots, and a key of a slot that another node owns now stays. */
 static void mmAwayCron(long long budget) {
     if (mm_away_job.found == NULL && mm_away_job.saved == NULL) return;
@@ -39914,15 +40315,21 @@ static void mmAwayCron(long long budget) {
     listNode *ln;
     while (mm_away_job.saved && (ln = listFirst(mm_away_job.saved)) != NULL) {
         mmAwayKey *k = listNodeValue(ln);
-        if (mmAwayKeyStill(k) && mmClusterOwnsSlot(mvccComposedKeySlot(k->mk))) mmAwayKeyRemove(k);
+        if (mmClusterOwnsSlot(mvccComposedKeySlot(k->mk)) && mmAwayKeyWaits(k)) {
+            if (k->n && !mmAwayElemsRemove(k)) {
+                if (ustime() >= deadline) return;
+                continue;
+            }
+            if (k->n == 0) mmAwayKeyRemove(k);
+        }
         listDelNode(mm_away_job.saved, ln);
         if (ustime() >= deadline) return;
     }
     if (mm_away_job.saved) listRelease(mm_away_job.saved);
     mm_away_job.saved = NULL;
     mm_gaps.away = mm_away_job.found != NULL;
-    serverLog(LL_WARNING, "MM merge: removed %llu keys that the peer deleted while this node was away. The RDB %s has them.",
-              mm_away_job.removed_now, mm_away_job.file);
+    serverLog(LL_WARNING, "MM merge: removed %llu keys and %llu elements of other keys that the peer deleted while this node was away. The RDB %s has them.",
+              mm_away_job.removed_now, mm_away_job.elems_removed_now, mm_away_job.file);
 }
 
 /* The data cover of origin on this node moves from the clock from to the clock to. The missing keys of this node prove no
@@ -40394,7 +40801,6 @@ static void mmProofSideSet(mmAwaySide *side, const mmProof *lacks, const mmProof
         if (lacks->since && lacks->since[slot] > merged->merged_own) continue;
         side->slots[slot / 8] |= bit;
     }
-    side->proof = lacks;
     serverLog(LL_VERBOSE, "MM merge: a key that only node %s has can be a delete of node %s up to clock %llu%s%s.", has->own, lacks->own,
               (unsigned long long)side->limit, limited[0] ? ", the last known clock of origin " : "", limited);
 }
@@ -40403,8 +40809,14 @@ static void mmProofSideSet(mmAwaySide *side, const mmProof *lacks, const mmProof
 static void mmProofAwayStart(const rdbSaveInfo *rsi) {
     if (!mmClusterActive() || rsi->mm_slot_proof_aux == NULL || !mmProofParse(rsi->mm_slot_proof_aux, &mm_away.peer)) return;
     if (strcasecmp(mm_away.peer.own, rsi->mm_origin_id)) return;
-    if (mm_away.peer.off) return;
     mmProofSync();
+    mm_away.in.proof = &mm_proof;
+    mm_away.out.proof = &mm_away.peer;
+    mm_away.in.gc = mm_away.gc_own;
+    mm_away.out.gc = mm_away.gc_peer;
+    mm_away.elems = rsi->mm_away_elems;
+    mm_away.list_sets_gone = rsi->mm_away_list_sets;
+    if (mm_away.peer.off || !server.mm_remove_deleted_keys) return;
     mmProofSideSet(&mm_away.in, &mm_proof, &mm_away.peer);
     mmProofSideSet(&mm_away.out, &mm_away.peer, &mm_proof);
 }
@@ -40468,11 +40880,11 @@ static sds mmProofInfo(sds info) {
     return sdscatprintf(info,
                         "mm_cluster_known_origins:%d\r\nmm_cluster_known_ranges:%d\r\nmm_cluster_known_floor:%llu\r\n"
                         "mm_cluster_known_base:%llu\r\nmm_cluster_known_slots_gained:%d\r\n"
-                        "mm_away_keys_refused:%llu\r\nmm_away_keys_removed:%llu\r\nmm_away_keys_pending:%lu\r\nmm_away_saves:%llu\r\nmm_away_save_errors:%llu\r\n",
+                        "mm_away_keys_refused:%llu\r\nmm_away_keys_removed:%llu\r\nmm_away_keys_pending:%lu\r\nmm_away_saves:%llu\r\nmm_away_save_errors:%llu\r\nmm_away_elements_refused:%llu\r\nmm_away_elements_removed:%llu\r\n",
                         mm_proof.n, ranges, (unsigned long long)mm_proof.floor, (unsigned long long)mm_proof.base, moved,
                         mm_away_job.refused, mm_away_job.removed,
                         (mm_away_job.found ? listLength(mm_away_job.found) : 0) + (mm_away_job.saved ? listLength(mm_away_job.saved) : 0),
-                        mm_away_job.saves, mm_away_job.save_errors);
+                        mm_away_job.saves, mm_away_job.save_errors, mm_away_job.elems_refused, mm_away_job.elems_removed);
 }
 
 /* CONFIG SET mm-remove-deleted-keys. With no, the keys that wait for the save or the removal stay, also in a merge that

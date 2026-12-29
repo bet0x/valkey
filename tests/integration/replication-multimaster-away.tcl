@@ -262,6 +262,252 @@ mma_mesh 2 {maxmemory-policy allkeys-random} {
 }
 }
 
+# Add, remove and read an element of a collection. A stream entry has the element as value, and an ID of its own.
+proc mma_elem_id {e} { return [dict get {o1 1-1 o2 1-2 k1 1-3 n1 2-1 n2 2-2 a1 3-1 x1 4-1} $e] }
+proc mma_elem_add {n type key e} {
+    switch $type {
+        hash {$n hset $key $e v}
+        set {$n sadd $key $e}
+        zset {$n zadd $key 1 $e}
+        stream {$n xadd $key [mma_elem_id $e] f $e}
+        list {$n rpush $key $e}
+        pathhash {$n phmset $key /p FIELDS 1 $e v}
+    }
+}
+proc mma_elem_rem {n type key e} {
+    switch $type {
+        hash {$n hdel $key $e}
+        set {$n srem $key $e}
+        zset {$n zrem $key $e}
+        stream {$n xdel $key [mma_elem_id $e]}
+        list {$n lrem $key 0 $e}
+        pathhash {$n phdel $key /p $e}
+    }
+}
+proc mma_elems {n type key} {
+    switch $type {
+        hash {lsort [$n hkeys $key]}
+        set {lsort [$n smembers $key]}
+        zset {lsort [$n zrange $key 0 -1]}
+        stream {lsort [lmap x [$n xrange $key - +] {lindex $x 1 1}]}
+        list {lsort [$n lrange $key 0 -1]}
+        pathhash {lsort [dict keys [$n phgetall $key /p]]}
+    }
+}
+# Return "" if key has the elements want on each node, else the elements of each node.
+proc mma_elems_differ {nodes type key want} {
+    set got [lmap n $nodes {mma_elems $n $type $key}]
+    foreach g $got {if {$g ne $want} {return "$type $key has $got, not $want"}}
+    return ""
+}
+
+# Two nodes with the elements o1, o2 and k1 in each key that keys gives (a list of type and key). The link is cut, and P
+# has n1 as new element of the keys *:early before the writes of A in body, and of the keys *:late after the GC of A.
+# Then the GC of A removed all tombstones, and the frames of both nodes are lost.
+proc mma_elem_outage {A P net keys body} {
+    foreach {type key} $keys {foreach e {o1 o2 k1} {mma_elem_add $A $type $key $e}}
+    wait_for_condition 100 100 {[mma_equal [list $A $P]]} else {fail "no convergence before the cut"}
+    after 1100
+    mm_net_cut $net {1} {0} reject
+    wait_for_condition 100 100 {[status $P master_link_status] eq {down}} else {fail "the link is up"}
+    foreach {type key} $keys {if {[string match *:early $key]} {mma_elem_add $P $type $key n1}}
+    after 10
+    uplevel 1 $body
+    set pad [string repeat x 500]
+    for {set i 0} {$i < 60} {incr i} {
+        $A set pad $pad
+        $P set padp $pad
+    }
+    $A config set mvcc-tombstone-max-age 2
+    wait_for_condition 100 100 {[status $A mvcc_tombstones] == 0 && [status $A mvcc_element_clocks] == 0} else {
+        fail "[status $A mvcc_tombstones] tombstones, [status $A mvcc_element_clocks] element clocks"
+    }
+    foreach {type key} $keys {if {[string match *:late $key]} {mma_elem_add $P $type $key n1}}
+}
+
+if {[mm_net_supported]} {
+foreach {conflict types} {lww {hash set zset stream list pathhash} add-wins set} {
+mma_mesh 2 [list rreplay-pending-max-entries 10 multi-master-flow-control no mm-set-conflict $conflict appendonly yes] {
+    start_server [list overrides {save {} active-replica no multi-master no repl-diskless-sync-delay 0}] {
+        lassign $nodes A P
+        set R [srv 0 client]
+        $R replicaof [srv -1 host] [srv -1 port]
+        set keys {}
+        foreach type $types {
+            foreach how {del rem} {foreach when {early late} {lappend keys $type $type:$how:$when}}
+            lappend keys $type $type:both:late
+        }
+        set want {del:early n1 del:late n1 rem:early {k1 n1} rem:late {k1 n1} both:late {a1 n1}}
+
+        test "MM away: the elements that a peer deleted stay deleted in a key that got a new element, and the new element stays ($conflict)" {
+            mma_elem_outage $A $P $net $keys {
+                foreach {type key} $keys {
+                    switch -glob $key {
+                        *:del:* {$A del $key}
+                        *:rem:* {foreach e {o1 o2} {mma_elem_rem $A $type $key $e}}
+                        *:both:* {
+                            $A del $key
+                            mma_elem_add $A $type $key a1
+                        }
+                    }
+                }
+            }
+            mm_net_heal $net
+            wait_for_condition 300 100 {[status $P mm_mesh_closed] == 1 && [$A exists padp] && [$P exists pad]} else {fail "no merge"}
+            wait_for_condition 300 100 {[mma_equal $nodes] && [status $P mm_away_keys_pending] == 0 && [status $P mm_content_digest] eq [status $A mm_content_digest]} else {fail "no convergence"}
+            set bad {}
+            foreach type $types {
+                foreach {key elems} $want {
+                    set differ [mma_elems_differ $nodes $type $type:$key $elems]
+                    if {$differ ne ""} {lappend bad $differ}
+                }
+            }
+            assert_equal {} $bad
+            assert {[status $A mm_away_elements_refused] + [status $P mm_away_elements_removed] > 0}
+            foreach n $nodes {$n debug mm-tombstone-check}
+        }
+
+        test "MM away: a plain replica and the AOF of the node have the removes of the elements ($conflict)" {
+            wait_for_condition 100 100 {[$R dbsize] == [$P dbsize] && [status $R mm_digest] eq [status $P mm_digest] && [$R debug digest] eq [$P debug digest]} else {
+                fail "the replica has other data than its primary"
+            }
+            set before [$P debug digest]
+            $P debug loadaof
+            assert_equal $before [$P debug digest]
+            foreach type $types {
+                foreach {key elems} $want {assert_equal "" [mma_elems_differ [list $P] $type $type:$key $elems]}
+            }
+        }
+    }
+}
+}
+
+mma_mesh 2 {rreplay-pending-max-entries 10 multi-master-flow-control no} {
+    test {MM away: an old element that the returning node wrote again stays, also after a GC that removed the clock of an LSET} {
+        lassign $nodes A P
+        set keys {hash hash:late zset zset:late list list:late}
+        mma_elem_outage $A $P $net $keys {
+            foreach {type key} $keys {$A del $key}
+            $P hset hash:late o1 v2
+            $P zadd zset:late 2 o1
+            $P lset list:late 0 o1b
+        }
+        mm_net_heal $net
+        wait_for_condition 300 100 {[$A exists padp] && [mma_equal $nodes] && [status $P mm_away_keys_pending] == 0} else {fail "no convergence"}
+        assert_equal "" [mma_elems_differ $nodes hash hash:late {n1 o1}]
+        assert_equal "" [mma_elems_differ $nodes zset zset:late {n1 o1}]
+        assert_equal "" [mma_elems_differ $nodes list list:late {n1 o1b}]
+        foreach n $nodes {
+            assert_equal v2 [$n hget hash:late o1]
+            assert_equal 2 [$n zscore zset:late o1]
+        }
+
+        # The GC of P removes the clock of the LSET. The list does not show which element it wrote, so all of them stay.
+        mm_net_cut $net {1} {0} reject
+        wait_for_condition 100 100 {[status $P master_link_status] eq {down}} else {fail "the link is up"}
+        $P lset list:late 0 o1c
+        $A del list:late
+        set pad [string repeat x 500]
+        for {set i 0} {$i < 60} {incr i} {
+            $A set pad $pad
+            $P set padp $pad
+        }
+        $P config set mvcc-tombstone-max-age 2
+        foreach n $nodes {wait_for_condition 100 100 {[status $n mvcc_tombstones] == 0 && [status $n mvcc_element_clocks] == 0} else {fail "no GC"}}
+        $P rpush list:late n2
+        mm_net_heal $net
+        wait_for_condition 300 100 {[$A llen list:late] == 3 && [mma_equal $nodes] && [status $P mm_away_keys_pending] == 0} else {
+            fail "A has [$A lrange list:late 0 -1], P has [$P lrange list:late 0 -1]"
+        }
+        after 3000
+        assert_equal "" [mma_elems_differ $nodes list list:late {n1 n2 o1c}]
+    }
+}
+
+mma_mesh 2 {rreplay-pending-max-entries 10 multi-master-flow-control no aof-use-rdb-preamble no} {
+    test {MM away: after a restart from an AOF without an RDB part, a list with an LSET that the GC removed keeps its elements} {
+        lassign $nodes A P
+        $P config set appendonly yes
+        waitForBgrewriteaof $P
+        set keys {hash hash:late list list:late}
+        mma_elem_outage $A $P $net $keys {
+            foreach {type key} $keys {$A del $key}
+            $P lset list:late 0 o1b
+            $P config set mvcc-tombstone-max-age 2
+            wait_for_condition 100 100 {[status $P mvcc_element_clocks] == 0} else {fail "no GC"}
+        }
+        waitForBgrewriteaof $P
+        $P bgrewriteaof
+        waitForBgrewriteaof $P
+        $P config rewrite
+        restart_server 0 true false
+        set P [srv 0 client]
+        set nodes [list $A $P]
+        assert_equal {o1b o2 k1 n1} [$P lrange list:late 0 -1]
+        mm_net_heal $net
+        wait_for_condition 300 100 {[$A exists padp] && [$P exists pad] && [mma_equal $nodes] && [status $P mm_away_keys_pending] == 0} else {fail "no convergence"}
+        after 3000
+        assert_equal "" [mma_elems_differ $nodes hash hash:late n1]
+        assert_equal "" [mma_elems_differ $nodes list list:late {k1 n1 o1b o2}]
+    }
+}
+
+mma_mesh 2 {rreplay-pending-max-entries 10 multi-master-flow-control no} {
+    test {MM away: a new write on a key that waits for the save keeps only the new element} {
+        lassign $nodes A P
+        set keys {hash hash:wait set set:wait zset zset:wait stream stream:wait list list:wait hash hash:late}
+        mma_elem_outage $A $P $net $keys {foreach {type key} $keys {$A del $key}}
+        $P config set rdb-key-save-delay 300000
+        mm_net_heal $net
+        wait_for_condition 300 100 {[status $P mm_away_keys_pending] == 6 && [status $P rdb_bgsave_in_progress] == 1} else {fail "[status $P mm_away_keys_pending] keys wait"}
+        foreach {type key} $keys {mma_elem_add $P $type $key x1}
+        $P config set rdb-key-save-delay 0
+        wait_for_condition 300 100 {[status $P mm_away_keys_pending] == 0 && [$A exists padp] && [mma_equal $nodes]} else {fail "no convergence"}
+        after 3000
+        foreach {type key} $keys {
+            assert_equal "" [mma_elems_differ $nodes $type $key [expr {[string match *:late $key] ? {n1 x1} : {x1}}]]
+        }
+    }
+}
+
+foreach {where who} {0 {the node that deleted them} 1 {the node that was away}} {
+    mma_mesh 2 {rreplay-pending-max-entries 10 multi-master-flow-control no} {
+        test "MM away: with mm-remove-deleted-keys no on $who the old elements come back, and no new element is lost" {
+            lassign $nodes A P
+            [lindex $nodes $where] config set mm-remove-deleted-keys no
+            set keys {hash hash:late set set:late zset zset:late stream stream:late list list:late hash hrem:early set srem:early}
+            mma_elem_outage $A $P $net $keys {
+                foreach {type key} $keys {
+                    if {[string match *:late $key]} {$A del $key} else {mma_elem_rem $A $type $key o1}
+                }
+            }
+            mm_net_heal $net
+            wait_for_condition 300 100 {[$A exists padp] && [mma_equal $nodes]} else {fail "no convergence"}
+            after 3000
+            foreach {type key} $keys {
+                assert_equal "" [mma_elems_differ $nodes $type $key [expr {[string match *:late $key] ? {k1 n1 o1 o2} : {k1 n1 o2}}]]
+            }
+            foreach n $nodes {assert_equal {0 0} [list [status $n mm_away_elements_refused] [status $n mm_away_elements_removed]]}
+        }
+    }
+}
+
+mma_mesh 2 {rreplay-pending-max-entries 10 multi-master-flow-control no} {
+    test {MM away: elements of a key that the peer removed without a delete stay} {
+        lassign $nodes A P
+        set keys {hash hash:late set set:late zset zset:late stream stream:late list list:late}
+        mma_elem_outage $A $P $net $keys {
+            $A eval {server.set_repl(server.REPL_NONE); for _, k in ipairs(KEYS) do server.call('del', k) end} 5 hash:late set:late zset:late stream:late list:late
+        }
+        mm_net_heal $net
+        wait_for_condition 300 100 {[$A exists padp] && [mma_equal $nodes]} else {fail "no convergence"}
+        after 3000
+        foreach {type key} $keys {assert_equal "" [mma_elems_differ $nodes $type $key {k1 n1 o1 o2}]}
+        foreach n $nodes {assert_equal {0 0} [list [status $n mm_away_elements_refused] [status $n mm_away_elements_removed]]}
+    }
+}
+}
+
 # The node with the old RDB has a GC cutoff above the writes that it lost.
 set mma_overrides {active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 mvcc-tombstone-max-age 2 save {} mm-divergence-confirm-time 2}
 start_server [list tags {"repl external:skip"} overrides $mma_overrides] {
