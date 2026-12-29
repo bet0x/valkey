@@ -250,13 +250,11 @@ mm_start_cluster_chain {{3 0} {3 0} {3 0}} {{0 1} {1 2}} $mmcd_tags {
     }
 }
 
-# Cluster A: node 0 with the replica 3. Cluster B: nodes 4, 5 and 6. The seed of cluster A is node 5: a new primary needs a
-# seed that answers.
+# Cluster A: node 0 with the replica 3. Cluster B: nodes 4, 5 and 6. The dead node 4 is also the seed of cluster A.
 mm_start_two_clusters 3 1 3 0 $mmcd_tags {
     test "MM cluster dead node: a new primary completes its repair without the dead node" {
         mmcd_config 7
-        foreach i {0 1 2 3} {R $i CONFIG SET multi-master-peers "127.0.0.1:[srv -5 port]"}
-        wait_for_condition 200 100 {[mmcd_closed {0 1 2}]} else {fail "no links with the other seed"}
+        wait_for_condition 200 100 {[mmcd_closed {0 1 2}]} else {fail "no links"}
         exec kill -9 [srv -4 pid]
         exec kill -9 [srv -0 pid]
         wait_for_condition 400 100 {[s -3 role] eq {master}} else {fail "no failover"}

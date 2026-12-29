@@ -1763,7 +1763,7 @@ does not allow `MULTIMASTER`. In cluster mode, each node removes the old ID at o
    - Join again: `MULTIMASTER ADD` on the removed node, or of the removed node on a node of the mesh. A new node at the address of a removed node joins in the same way.
    - A node can get a new address (a new IP after a restart, `replica-announce-ip`, a new port). The node sends the new address on its links, and the other nodes move their upstream to it.
    - All nodes must reach the address of each node. This address is the `replica-announce-ip` of the node, else the local address of its links. Set the same value of `multi-master-auto-mesh` on all masters. A node with `no` ignores the table.
-19. Each node must have its own `dir`. A multi-master node keeps its origin ID in the first line of `mm-node.local` in its `dir`. The second line, `gen <n>`, counts its processes. The node locks this file. The node writes its state files (`mm-node.local`, `repl-masters.local`, `mm-mesh.local`) with an fsync in a background thread. Thus a slow disk does not stop the event loop. Only the write of `mm-node.local` at the start waits for the disk, before the node takes connections. Thus the gen of the process is on the disk before a link. The writes occur in order, each one in the `dir` of the time of the change. A shutdown waits for them. A second multi-master node with the same `dir` does not start ("The dir of this node is used by another multi-master node"). `CONFIG SET dir` or `CONFIG SET multi-master yes` with such a `dir` gives an error. A `dump.rdb` can have another origin ID than `mm-node.local` (a copy of the RDB of another node). The node then gets the data of that RDB, but keeps its own origin ID. It does not take the upstreams, the replay queues and the replication ID of the RDB. It repairs from its own upstreams as after a crash (merges). It logs "The RDB has the multi-master state of another node". With `multi-master-origin-id` set, the node takes the RDB as its own.
+19. Each node must have its own `dir`. A multi-master node keeps its origin ID in the first line of `mm-node.local` in its `dir`. The second line, `gen <n>`, counts its processes. The node locks this file. The node writes its state files (`mm-node.local`, `repl-masters.local`, `mm-mesh.local`, `mm-peers.local`) with an fsync in a background thread. Thus a slow disk does not stop the event loop. Only the write of `mm-node.local` at the start waits for the disk, before the node takes connections. Thus the gen of the process is on the disk before a link. The writes occur in order, each one in the `dir` of the time of the change. A shutdown waits for them. A second multi-master node with the same `dir` does not start ("The dir of this node is used by another multi-master node"). `CONFIG SET dir` or `CONFIG SET multi-master yes` with such a `dir` gives an error. A `dump.rdb` can have another origin ID than `mm-node.local` (a copy of the RDB of another node). The node then gets the data of that RDB, but keeps its own origin ID. It does not take the upstreams, the replay queues and the replication ID of the RDB. It repairs from its own upstreams as after a crash (merges). It logs "The RDB has the multi-master state of another node". With `multi-master-origin-id` set, the node takes the RDB as its own.
 20. Before production use, test the deployment (passwords, TLS, ACL, network and persistence) in a test environment.
 21. Flow control (`multi-master-flow-control yes`, the default). A node holds the writes of its clients while one of its
     links to a peer lags. A link lags if one of these conditions is true:
@@ -2607,6 +2607,17 @@ Checks (`INFO multimaster` on a primary):
   source fails, the next read (one each second at most) uses the next source. A source that answers stays the source
   of the next read. So a peer cluster stays readable after a failover of a primary that is also the seed. This is also
   true for a peer cluster with one primary.
+
+  Each node, also a replica, keeps the addresses and the node IDs of the last map of each seed in `mm-peers.local` in its
+  `dir`, and in the RDB. So a node that starts, or becomes the primary, while the seed is down uses these addresses after
+  the seed. For this, a replica also reads the maps (each `multi-master-peers-map-interval` seconds). An answer that does
+  not come from the seed is used only if that node knows at least one other node of the last map, and with itself more
+  than half of the primaries or of all nodes. So an old address that is now a node of another cluster is refused. The log
+  then shows "the node is not in the peer cluster of the last slot map", and the node waits for the seed.
+
+  These cases still need a seed that answers: a node that never read a map and has no RDB of a primary that did, a new
+  value of `multi-master-peers`, a cluster that changed most of its nodes while this node was down, and a standalone peer
+  node. In these cases, set `multi-master-peers` to a node that is up.
 - A primary of a peer cluster can have no known address in `CLUSTER SLOTS`. For example, a cluster of one node that
   never got a `CLUSTER MEET` does not know its own address. For such a primary, the map uses its `ip` or `hostname`
   field (`cluster-announce-ip`, `cluster-announce-hostname`). Else, for the node that sent the map, the map uses the

@@ -184,6 +184,7 @@ int RDBGeneratedByReplication = 0;
 #define MM_UPSTREAMS_STATE_FILENAME "repl-masters.local"
 #define MM_MESH_STATE_FILENAME "mm-mesh.local"
 #define MM_NODE_FILENAME "mm-node.local"
+#define MM_PEERS_FILENAME "mm-peers.local"
 #define MM_SHUTDOWN_USED_FILENAME "mm-shutdown.local"
 
 static int mm_node_fd = -1;
@@ -4491,6 +4492,7 @@ void replicationMMNodeUnlock(void) {
 
 static void mmOriginRetireMoved(void);
 static void mmLinkStateRetire(void);
+static int mm_peer_nodes_dirty = 0; /* mm-peers.local is not up to date (mmPeerNodesSave()). */
 
 /* The dir changed (CONFIG SET dir): lock mm-node.local of the new dir, and keep its origin ID up to date. The same
  * file (the same dir, also by another path) keeps its lock: a second lock of it would fail. Another origin ID in the
@@ -4513,6 +4515,7 @@ int replicationMMNodeMove(void) {
         return C_ERR;
     }
     close(old_fd);
+    mm_peer_nodes_dirty = 1;
     mmOriginRetireMoved();
     replicationMMNodeSave();
     return C_OK;
@@ -26603,7 +26606,9 @@ typedef struct mmGoneNode {
  * a new map (after -MMMOVED, or for a slot without a known owner). A standalone seed (no cluster support) is a peer
  * cluster of one node that owns all slots, with its origin ID from MULTIMASTER MYID as node ID (C13). For a standalone
  * node the map read also gets ROLE: the replicas of the node (alts) are the next sources of a read when the node fails,
- * and a replica that answers names its primary (follow), so the map follows a failover of the standalone node. */
+ * and a replica that answers names its primary (follow), so the map follows a failover of the standalone node.
+ * saved: the nodes of the last map of a cluster, the primaries (saved_primaries) and then the replicas. They are also in
+ * mm-peers.local, so a node that starts, or becomes a primary, finds the cluster without the seed. */
 typedef struct mmPeerCluster {
     sds seed_host;
     int seed_port;
@@ -26643,6 +26648,10 @@ typedef struct mmPeerCluster {
     long long dead_read; /* Monotonic ms of the last read of CLUSTER NODES for mm-dead-node-timeout, 0: none. */
     int nodes_sent;
     sds nodes_reply;
+    int saved_count;
+    int saved_primaries;
+    mmPeerNode *saved;
+    int conn_check; /* The read is not from the seed: the answer must be of the cluster of saved (mmPeerClusterAnswerErr()). */
     sds error;
 } mmPeerCluster;
 
@@ -27123,6 +27132,7 @@ void replicationMMClusterApplyRdb(const rdbSaveInfo *rsi) {
     mmSlotAppliedMerge(rsi, 1);
     mmMeshLeftLoad(rsi);
     mmClusterDeadLoad(rsi);
+    replicationMMPeerNodesLoad(rsi);
 }
 
 /* At startup, after the data is loaded. If the data is the last save before a shutdown, the synced origins of the RDB
@@ -31306,6 +31316,7 @@ static void mmPeerClusterFree(mmPeerCluster *pc) {
     mmPeerClusterCloseConn(pc);
     mmPeerClusterFreeNodes(pc->nodes, pc->nodes_count);
     mmPeerClusterFreeNodes(pc->alts, pc->alts_count);
+    mmPeerClusterFreeNodes(pc->saved, pc->saved_count);
     sdsfree(pc->follow_host);
     zfree(pc->owner);
     listRelease(pc->moved);
@@ -31317,18 +31328,198 @@ static void mmPeerClusterFree(mmPeerCluster *pc) {
     zfree(pc);
 }
 
-/* The address of the next map read: the seed (source -1), a node of the last map, or a replica of the last map (alts:
- * the replicas of the standalone node, or the replicas of the CLUSTER SLOTS reply). */
+/* The source i of a map read after the seed, NULL if there is none: the nodes of the map, then its replicas (alts: the
+ * replicas of the standalone node, or the replicas of the CLUSTER SLOTS reply). Without a map (after a start or a
+ * promotion, and on a replica): the nodes of the last map (saved). */
+static mmPeerNode *mmPeerClusterSource(mmPeerCluster *pc, int i) {
+    if (i < 0) return NULL;
+    if (!mmClusterActive() || pc->nodes_count == 0) return i < pc->saved_count ? &pc->saved[i] : NULL;
+    if (i < pc->nodes_count) return &pc->nodes[i];
+    i -= pc->nodes_count;
+    return i < pc->alts_count ? &pc->alts[i] : NULL;
+}
+
+/* The address of the next map read: the seed (source -1), or a node of the last map (mmPeerClusterSource()). */
 static void mmPeerClusterSourceAddr(mmPeerCluster *pc, const char **host, int *port) {
-    *host = pc->seed_host;
-    *port = pc->seed_port;
-    if (pc->source >= 0 && pc->source < pc->nodes_count) {
-        *host = pc->nodes[pc->source].host;
-        *port = pc->nodes[pc->source].port;
-    } else if (pc->source >= pc->nodes_count && pc->source < pc->nodes_count + pc->alts_count) {
-        *host = pc->alts[pc->source - pc->nodes_count].host;
-        *port = pc->alts[pc->source - pc->nodes_count].port;
+    mmPeerNode *n = mmPeerClusterSource(pc, pc->source);
+    *host = n ? n->host : pc->seed_host;
+    *port = n ? n->port : pc->seed_port;
+}
+
+/* ---- The nodes of the last map of each peer cluster (008 C3) ----
+ * multi-master-peers has one seed for each cluster. A node that starts, or becomes a primary, while the seed is down needs
+ * another address, so each node keeps the nodes of the last map in mm-peers.local, also a replica (mmClusterCron()).
+ * One line for each node: "<seed-host> <seed-port> <p|r> <node-id> <host> <port>", the primaries of a seed first. The
+ * RDB has the same text (AUX mm-peer-nodes), for a replica that never read a map. The file is only a list of addresses to
+ * try: the seed comes first, and an answer of another address is checked (mmPeerClusterAnswerErr()). */
+static sds mm_peer_nodes_rdb = NULL;
+
+static void mmPeerNodeAdd(mmPeerNode **nodes, int *count, const char *id, const char *host, size_t host_len, int port) {
+    *nodes = zrealloc(*nodes, sizeof(mmPeerNode) * (*count + 1));
+    mmPeerNode *n = &(*nodes)[(*count)++];
+    n->host = sdsnewlen(host, host_len);
+    n->port = port;
+    memcpy(n->id, id, CLUSTER_NAMELEN);
+    n->id[CLUSTER_NAMELEN] = '\0';
+    n->runtime = NULL;
+}
+
+/* Keep the nodes of a map as the last map of the cluster. A map without primaries does not replace it. */
+static void mmPeerClusterSavedSet(mmPeerCluster *pc, mmPeerNode *nodes, int count, mmPeerNode *alts, int alts_count) {
+    if (count == 0) return;
+    int same = pc->saved_primaries == count && pc->saved_count == count + alts_count;
+    for (int i = 0; same && i < pc->saved_count; i++) {
+        mmPeerNode *n = i < count ? &nodes[i] : &alts[i - count];
+        same = pc->saved[i].port == n->port && !strcmp(pc->saved[i].host, n->host) && !strcmp(pc->saved[i].id, n->id);
     }
+    if (same) return;
+    mmPeerClusterFreeNodes(pc->saved, pc->saved_count);
+    pc->saved = NULL;
+    pc->saved_count = 0;
+    pc->saved_primaries = count;
+    for (int i = 0; i < count + alts_count; i++) {
+        mmPeerNode *n = i < count ? &nodes[i] : &alts[i - count];
+        mmPeerNodeAdd(&pc->saved, &pc->saved_count, n->id, n->host, sdslen(n->host), n->port);
+    }
+    mm_peer_nodes_dirty = 1;
+}
+
+/* The seed is a standalone node now: the nodes of the last map of a cluster are not valid. */
+static void mmPeerClusterSavedClear(mmPeerCluster *pc) {
+    if (pc->saved_count == 0) return;
+    mmPeerClusterFreeNodes(pc->saved, pc->saved_count);
+    pc->saved = NULL;
+    pc->saved_count = pc->saved_primaries = 0;
+    mm_peer_nodes_dirty = 1;
+}
+
+/* Take the nodes of the seed of pc from text (the format of mm-peers.local). A line that is not valid is skipped. */
+static void mmPeerClusterSavedLoad(mmPeerCluster *pc, sds text) {
+    if (text == NULL || pc->saved_count) return;
+    int count = 0;
+    sds *lines = sdssplitlen(text, sdslen(text), "\n", 1, &count);
+    for (int i = 0; lines && i < count; i++) {
+        int argc = 0;
+        sds *argv = sdssplitargs(lines[i], &argc);
+        long long seed_port, port;
+        if (argv && argc == 6 && !strcasecmp(argv[0], pc->seed_host) && string2ll(argv[1], sdslen(argv[1]), &seed_port) &&
+            seed_port == pc->seed_port && (!strcmp(argv[2], "p") || !strcmp(argv[2], "r")) &&
+            sdslen(argv[3]) == CLUSTER_NAMELEN && isValidReplicationUUID(argv[3]) && sdslen(argv[4]) && string2ll(argv[5], sdslen(argv[5]), &port) &&
+            port > 0 && port <= 65535 && (argv[2][0] == 'r' || pc->saved_primaries == pc->saved_count)) {
+            mmPeerNodeAdd(&pc->saved, &pc->saved_count, argv[3], argv[4], sdslen(argv[4]), (int)port);
+            if (argv[2][0] == 'p') pc->saved_primaries++;
+        }
+        if (argv) sdsfreesplitres(argv, argc);
+    }
+    if (lines) sdsfreesplitres(lines, count);
+    if (pc->saved_count)
+        serverLog(LL_NOTICE, "Peer cluster %s:%d: %d addresses of the last slot map are known (%d primaries).", pc->seed_host,
+                  pc->seed_port, pc->saved_count, pc->saved_primaries);
+}
+
+static sds mmPeerNodesText(void) {
+    sds text = sdsempty();
+    listIter li;
+    listNode *ln;
+    listRewind(server.mm_peer_clusters, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        mmPeerCluster *pc = listNodeValue(ln);
+        for (int i = 0; i < pc->saved_count; i++) {
+            text = sdscatrepr(text, pc->seed_host, sdslen(pc->seed_host));
+            text = sdscatprintf(text, " %d %c %s ", pc->seed_port, i < pc->saved_primaries ? 'p' : 'r', pc->saved[i].id);
+            text = sdscatrepr(text, pc->saved[i].host, sdslen(pc->saved[i].host));
+            text = sdscatprintf(text, " %d\n", pc->saved[i].port);
+        }
+    }
+    return text;
+}
+
+/* Write mm-peers.local if the nodes of a last map changed, or the dir. No nodes: no file. */
+static void mmPeerNodesSave(void) {
+    if (!mm_peer_nodes_dirty || server.mm_peer_clusters == NULL) return;
+    mm_peer_nodes_dirty = 0;
+    sds text = mmPeerNodesText();
+    if (sdslen(text))
+        mmWriteStateFile(MM_PEERS_FILENAME, text);
+    else
+        mmRemoveStateFile(MM_PEERS_FILENAME);
+    sdsfree(text);
+}
+
+/* The nodes of the last map of a new entry of multi-master-peers: from mm-peers.local, else from the last loaded RDB. */
+static void mmPeerClusterSavedFind(mmPeerCluster *pc) {
+    FILE *fp = fopen(MM_PEERS_FILENAME, "r");
+    if (fp == NULL && errno != ENOENT)
+        serverLog(LL_WARNING, "Unable to open '%s' for reading: %s", MM_PEERS_FILENAME, strerror(errno));
+    if (fp) {
+        sds text = sdsempty();
+        char buf[4096];
+        size_t n;
+        while ((n = fread(buf, 1, sizeof(buf), fp)) > 0) text = sdscatlen(text, buf, n);
+        fclose(fp);
+        mmPeerClusterSavedLoad(pc, text);
+        sdsfree(text);
+    }
+    mmPeerClusterSavedLoad(pc, mm_peer_nodes_rdb);
+}
+
+/* The mm-peer-nodes AUX value: the nodes of the last map of each peer cluster, NULL if none. */
+sds replicationMMPeerNodesAux(void) {
+    if (!mmClusterProto() || server.mm_peer_clusters == NULL) return NULL;
+    sds text = mmPeerNodesText();
+    if (sdslen(text)) return text;
+    sdsfree(text);
+    return NULL;
+}
+
+/* The nodes in the RDB of this node at startup, or in the RDB of the primary of this replica: they are used for a peer
+ * cluster of which this node knows no node. */
+void replicationMMPeerNodesLoad(const rdbSaveInfo *rsi) {
+    if (!mmClusterProto() || rsi == NULL || rsi->mm_peer_nodes_aux == NULL) return;
+    sdsfree(mm_peer_nodes_rdb);
+    mm_peer_nodes_rdb = sdsdup(rsi->mm_peer_nodes_aux);
+    if (server.mm_peer_clusters == NULL) return;
+    listIter li;
+    listNode *ln;
+    listRewind(server.mm_peer_clusters, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        mmPeerCluster *pc = listNodeValue(ln);
+        if (pc->saved_count) continue;
+        mmPeerClusterSavedLoad(pc, mm_peer_nodes_rdb);
+        if (pc->saved_count) mm_peer_nodes_dirty = 1;
+    }
+}
+
+/* A map read from an address that is not the seed: return why the answer cannot be used, NULL if it can. The node at an old
+ * address can be a node of another cluster now, also with its old node ID (CLUSTER RESET SOFT, then CLUSTER MEET). So its
+ * own ID proves nothing: it must know at least one other node of the last map, and with itself more than half of the
+ * primaries, or of all nodes (nodes: its CLUSTER NODES reply, reply: its CLUSTER SLOTS reply). A failed node stays in
+ * CLUSTER NODES until CLUSTER FORGET, and a reset removes all other nodes. If the last map has only that node, each
+ * primary of its map (now) must be that node. The seed is not checked: the config names it. */
+static const char *mmPeerClusterAnswerErr(mmPeerCluster *pc, const char *reply, size_t len, sds nodes, mmPeerNode *now, int count) {
+    if (!pc->conn_check || pc->saved_count == 0) return NULL;
+    int others = 0, known = 0, known_primaries = 0, self = 0, self_primary = 0;
+    for (int i = 0; i < pc->saved_count; i++) {
+        mmPeerNode *n = &pc->saved[i];
+        if (pc->answer_id[0] ? !strcmp(n->id, pc->answer_id) : (n->port == pc->conn_port && !strcmp(n->host, pc->conn_host))) {
+            self = 1;
+            self_primary = i < pc->saved_primaries;
+            continue;
+        }
+        int found = memmem(reply, len, n->id, CLUSTER_NAMELEN) != NULL ||
+                    (nodes && memmem(nodes, sdslen(nodes), n->id, CLUSTER_NAMELEN) != NULL);
+        others++;
+        known += found;
+        if (i < pc->saved_primaries) known_primaries += found;
+    }
+    int ok = (known > 0 && (known + self) * 2 > pc->saved_count) ||
+             (known_primaries > 0 && (known_primaries + self_primary) * 2 > pc->saved_primaries);
+    if (others == 0) {
+        ok = count > 0;
+        for (int i = 0; i < count; i++)
+            if (strcmp(now[i].id, pc->saved[0].id)) ok = 0;
+    }
+    return ok ? NULL : "the node is not in the peer cluster of the last slot map (it does not know most of its nodes)";
 }
 
 /* A map read failed: the next read uses the next source. A failed probe of a replica (mmPeerClusterStartProbe()) changes
@@ -31347,7 +31538,7 @@ static void mmPeerClusterFail(mmPeerCluster *pc, const char *err) {
     sdsfree(pc->error);
     pc->error = sdsnew(err);
     mmPeerClusterCloseConn(pc);
-    pc->source = pc->source + 1 >= pc->nodes_count + pc->alts_count ? -1 : pc->source + 1;
+    pc->source = mmPeerClusterSource(pc, pc->source + 1) ? pc->source + 1 : -1;
 }
 
 /* Length of the first complete RESP2 value in buf. 0 if the value is not complete, -1 if it is not valid. */
@@ -31523,12 +31714,11 @@ static int mmPeerClusterReadReplica(mmResp *r, mmPeerNode **alts, int *alts_coun
     return C_OK;
 }
 
-/* The index of the source at host:port in the nodes and alts of the map (mmPeerClusterSourceAddr()), or -1. */
+/* The index of the source at host:port (mmPeerClusterSource()), or -1. */
 static int mmPeerClusterSourceOfAddr(mmPeerCluster *pc, const char *host, int port) {
-    for (int i = 0; host && i < pc->nodes_count + pc->alts_count; i++) {
-        mmPeerNode *n = i < pc->nodes_count ? &pc->nodes[i] : &pc->alts[i - pc->nodes_count];
+    mmPeerNode *n;
+    for (int i = 0; host && (n = mmPeerClusterSource(pc, i)) != NULL; i++)
         if (n->port == port && !strcmp(n->host, host)) return i;
-    }
     return -1;
 }
 
@@ -31539,10 +31729,12 @@ static int mmPeerClusterSourceOfAddr(mmPeerCluster *pc, const char *host, int po
  * known), it gets the address that the map was read from. Other nodes without an endpoint are not used. The replicas
  * of a cluster map are the next sources of a map read (alts), so the map can be read after a failover of a primary
  * that is also the seed; a source that answered stays the source of the next read.
+ * known is the CLUSTER NODES reply of the same node, or NULL: it shows if a node that is not the seed is of this peer
+ * cluster (mmPeerClusterAnswerErr()). A node that is not an active primary only keeps the nodes of the map (saved).
  * Return C_ERR if the map is refused. */
 static void mmPeerClusterStandaloneReplaced(mmPeerCluster *pc, mmPeerNode *old, mmPeerNode *now);
 
-static int mmPeerClusterApplyMap(mmPeerCluster *pc, const char *buf, size_t buflen, int standalone) {
+static int mmPeerClusterApplyMap(mmPeerCluster *pc, const char *buf, size_t buflen, int standalone, sds known) {
     mmResp r = {buf, buf + buflen};
     char type;
     long long num, ranges;
@@ -31623,6 +31815,7 @@ static int mmPeerClusterApplyMap(mmPeerCluster *pc, const char *buf, size_t bufl
         for (int i = 0; other != pc && err == NULL && i < count; i++)
             if (mmPeerClusterNodeOfId(other->nodes, other->nodes_count, nodes[i].id) >= 0) err = "the node is in another peer cluster of multi-master-peers";
     }
+    if (err == NULL) err = mmPeerClusterAnswerErr(pc, buf, buflen, known, nodes, count);
     if (err) {
         zfree(owner);
         mmPeerClusterFreeNodes(nodes, count);
@@ -31630,6 +31823,21 @@ static int mmPeerClusterApplyMap(mmPeerCluster *pc, const char *buf, size_t bufl
         mmPeerClusterFail(pc, err);
         return C_ERR;
     }
+    if (standalone)
+        mmPeerClusterSavedClear(pc);
+    else
+        mmPeerClusterSavedSet(pc, nodes, count, alts, alts_count);
+    if (!mmClusterActive()) {
+        zfree(owner);
+        mmPeerClusterFreeNodes(nodes, count);
+        mmPeerClusterFreeNodes(alts, alts_count);
+        if (pc->source >= 0) pc->source = mmPeerClusterSourceOfAddr(pc, pc->conn_host, pc->conn_port);
+        sdsfree(pc->error);
+        pc->error = NULL;
+        server.mm_cluster_map_refreshes++;
+        return C_OK;
+    }
+    int first = pc->nodes_count == 0;
     int changed = pc->owner == NULL || count != pc->nodes_count;
     for (int slot = 0; !changed && slot < CLUSTER_SLOTS; slot++) {
         int a = owner[slot], b = pc->owner[slot];
@@ -31662,7 +31870,7 @@ static int mmPeerClusterApplyMap(mmPeerCluster *pc, const char *buf, size_t bufl
     mmPeerClusterFreeNodes(alts, alts_count);
     if (standalone)
         pc->source = 0;
-    else if (pc->source >= count)
+    else if (pc->source >= count || (first && pc->source >= 0))
         pc->source = mmPeerClusterSourceOfAddr(pc, pc->conn_host, pc->conn_port);
     if (pc->error) serverLog(LL_NOTICE, "Peer cluster %s:%d: slot map read again.", pc->seed_host, pc->seed_port);
     sdsfree(pc->error);
@@ -31859,7 +32067,7 @@ static void mmPeerClusterStandaloneReply(mmPeerCluster *pc, sds role) {
     map = sdscatlen(map, id, id_len);
     map = sdscatlen(map, "\r\n", 2);
     mmPeerClusterCloseConn(pc);
-    mmPeerClusterApplyMap(pc, map, sdslen(map), 1);
+    mmPeerClusterApplyMap(pc, map, sdslen(map), 1, NULL);
     sdsfree(map);
 }
 
@@ -31953,7 +32161,7 @@ static void mmPeerClusterReadHandler(connection *conn) {
         sds nodes = pc->nodes_reply;
         pc->nodes_reply = NULL;
         mmPeerClusterCloseConn(pc);
-        if (mmPeerClusterApplyMap(pc, reply, sdslen(reply), 0) == C_OK && nodes) {
+        if (mmPeerClusterApplyMap(pc, reply, sdslen(reply), 0, nodes) == C_OK && nodes && mmClusterActive()) {
             mmPeerClusterCheckGone(pc, nodes);
             mmClusterDeadCheck(pc, nodes);
         }
@@ -31982,7 +32190,7 @@ static void mmPeerClusterConnected(connection *conn) {
     }
     req = sdscat(req, "*2\r\n$7\r\nCLUSTER\r\n$4\r\nMYID\r\n");
     pc->myid_sent = 1;
-    if (pc->probe < 0 && !pc->standalone_map && (listLength(pc->gone) > 0 || mmClusterDeadReadDue(pc))) {
+    if (pc->probe < 0 && (pc->conn_check || (!pc->standalone_map && (listLength(pc->gone) > 0 || mmClusterDeadReadDue(pc))))) {
         req = sdscat(req, "*2\r\n$7\r\nCLUSTER\r\n$5\r\nNODES\r\n");
         pc->nodes_sent = 1;
     }
@@ -32026,6 +32234,7 @@ static void mmPeerClusterStartRefresh(mmPeerCluster *pc) {
         host = follow;
         port = pc->follow_port;
     }
+    pc->conn_check = pc->saved_count > 0 && !follow && (port != pc->seed_port || strcasecmp(host, pc->seed_host));
     mmPeerClusterConnect(pc, host, port);
     sdsfree(follow);
 }
@@ -32036,6 +32245,7 @@ static void mmPeerClusterStartProbe(mmPeerCluster *pc) {
     int idx = pc->probe_next++ % pc->alts_count;
     pc->probe_time = server.unixtime;
     pc->probe = idx;
+    pc->conn_check = 0;
     mmPeerClusterConnect(pc, pc->alts[idx].host, pc->alts[idx].port);
 }
 
@@ -32209,6 +32419,7 @@ static void mmClusterSyncPeerList(void) {
             pc->gone->free = mmGoneNodeFree;
             mmProofOwnFramesLost();
             serverLog(LL_NOTICE, "Peer cluster %s:%d added.", pc->seed_host, pc->seed_port);
+            mmPeerClusterSavedFind(pc);
         }
         listAddNodeTail(server.mm_peer_clusters, pc);
         sdsfree(host);
@@ -32222,6 +32433,7 @@ static void mmClusterSyncPeerList(void) {
         serverLog(LL_NOTICE, "Peer cluster %s:%d removed. Its links and queued frames are removed.", pc->seed_host, pc->seed_port);
         mmPeerClusterRemoveRuntimes(pc);
         mmPeerClusterFree(pc);
+        mm_peer_nodes_dirty = 1;
     }
     listRelease(old);
     mmRelayDecisionsReset();
@@ -33398,7 +33610,8 @@ static int mmPeerClusterLinkDown(mmPeerCluster *pc) {
 }
 
 /* Each second: the peer clusters of multi-master-peers, their slot maps, and the links to the owners of the slots of
- * this node. If multi-master is not active (a replica), there are no links. */
+ * this node. If multi-master is not active (a replica), there are no links. A replica reads the maps only for the nodes of
+ * the last map (mm-peers.local), so it finds each peer cluster without its seed when it becomes the primary. */
 static void mmClusterCron(void) {
     if (!mmClusterProto()) return;
     replicationMMUpdateActive();
@@ -33411,9 +33624,14 @@ static void mmClusterCron(void) {
     while ((ln = listNext(&li)) != NULL) {
         mmPeerCluster *pc = listNodeValue(ln);
         if (!mmClusterActive()) {
-            mmPeerClusterCloseConn(pc);
             listEmpty(pc->moved);
             pc->repair = 0;
+            if (server.primary_host == NULL || !server.active_replica || !server.multi_master_config)
+                mmPeerClusterCloseConn(pc);
+            else if (pc->conn && server.unixtime - pc->conn_time > MM_CLUSTER_MAP_TIMEOUT)
+                mmPeerClusterFail(pc, "timeout");
+            else if (pc->conn == NULL && server.unixtime - pc->last_attempt >= server.mm_cluster_map_interval && !server.debug_mm_map_pause)
+                mmPeerClusterStartRefresh(pc);
             continue;
         }
         if (pc->conn && server.unixtime - pc->conn_time > MM_CLUSTER_MAP_TIMEOUT) mmPeerClusterFail(pc, "timeout");
@@ -33434,6 +33652,7 @@ static void mmClusterCron(void) {
             mmPeerClusterStartRefresh(pc);
         }
     }
+    mmPeerNodesSave();
     if (!mmClusterActive()) {
         if (listLength(server.upstream_runtime)) clearUpstreamRuntimeEntries();
         mmClusterSyncedClear();
@@ -42707,6 +42926,7 @@ void replicaAfterLoadPrimaryRDB(connection *conn, rdbSaveInfo *rsi, int disk_bas
                                               (!disk_based_sync && server.repl_diskless_load == REPL_DISKLESS_LOAD_SWAPDB));
     }
     replicationMMCoverLoad(rsi, 1, 0);
+    replicationMMPeerNodesLoad(rsi);
     if (server.active_replica && server.multi_master && !mmClusterProto()) {
         mmDataFromFloorResolve();
         mmDataRelaySynced(rsi);
