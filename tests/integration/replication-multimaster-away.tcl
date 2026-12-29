@@ -313,3 +313,93 @@ start_server [list overrides $mma_overrides] {
     }
 }
 }
+
+# Return the field of the origin id in INFO multimaster of node n, or 0.
+proc mma_origin_field {n id field} {
+    if {![regexp -line [format {^mm_origin_[0-9]+:id=%s,.*[,]%s=([0-9]+)} $id $field] [$n info multimaster] -> value]} { return 0 }
+    return $value
+}
+
+# X writes count keys while its links to the other nodes hold their data: the frames are on the links without an ACK, and
+# the queue cap (10) drops the oldest of them from the queue.
+proc mma_held_writes {X net prefix count} {
+    mm_net_cut $net {2} {0 1} drop
+    for {set i 0} {$i < $count} {incr i} {$X set $prefix:$i v}
+    foreach peer {0 1} {
+        assert {[mm_upstream_line_field $X {*}[mm_net_addr $net $peer] replay_pending_frames] == 10}
+    }
+}
+
+if {[mm_net_supported]} {
+mma_mesh 3 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-divergence-repair no} {
+    lassign $nodes A B X
+    set xid [status $X mm_origin_id]
+
+    test "MM away: the data cover of a writer moves on after its queue dropped frames that were on the links" {
+        wait_for_condition 100 100 {[mma_origin_field $A $xid data_cover] > 0 && [mma_origin_field $B $xid data_cover] > 0} else {fail "no data cover"}
+        mma_held_writes $X $net old 40
+        mm_net_heal $net
+        foreach n $nodes {wait_for_condition 100 100 {[mma_count $n old:*] == 40} else {fail "the held frames did not arrive"}}
+        foreach peer {0 1} {
+            foreach field {replay_pending_dropped replay_fullsync_required repair_pending} {
+                assert_equal 0 [mm_upstream_line_field $X {*}[mm_net_addr $net $peer] $field]
+            }
+        }
+        set own [status $X mm_data_cover_own]
+        foreach n [list $A $B] {
+            wait_for_condition 100 100 {[mma_origin_field $n $xid data_cover] >= $own && [status $n mm_data_cover_unanchored] == 0} else {
+                fail "the data cover [mma_origin_field $n $xid data_cover] of X does not get to $own: unanchored [status $n mm_data_cover_unanchored]"
+            }
+        }
+    }
+
+    test "MM away: the keys that the peers deleted while that writer was away stay deleted" {
+        mm_net_cut $net {2} {0 1} reject
+        wait_for_condition 100 100 {[status $X master_link_status] eq {down}} else {fail "the link is up"}
+        for {set i 0} {$i < 40} {incr i} {$A del old:$i}
+        $X set new v
+        set pad [string repeat x 500]
+        for {set i 0} {$i < 60} {incr i} {
+            foreach n $nodes {$n set pad:[status $n mm_origin_id] $pad}
+        }
+        foreach n $nodes {$n config set mvcc-tombstone-max-age 2}
+        foreach n [list $A $B] {wait_for_condition 100 100 {[status $n mvcc_tombstones] == 0} else {fail "[status $n mvcc_tombstones] tombstones"}}
+        mm_net_heal $net
+        wait_for_condition 300 100 {[mma_equal $nodes] && [$A get new] eq {v} && [status $X mm_away_keys_pending] == 0} else {fail "no convergence"}
+        foreach n $nodes {assert_equal 0 [mma_count $n old:*]}
+    }
+}
+
+mma_mesh 3 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-divergence-repair no} {
+    lassign $nodes A B X
+    set xid [status $X mm_origin_id]
+
+    test "MM away: the data cover of a writer stays below the frames that its queue dropped and its link lost, until a merge brings them" {
+        wait_for_condition 100 100 {[mma_origin_field $A $xid data_cover] > 0 && [mma_origin_field $B $xid data_cover] > 0} else {fail "no data cover"}
+        foreach n [list $A $B] {$n debug mm-repair-pause 1}
+        set before [status $X mm_data_cover_own]
+        mma_held_writes $X $net lost 40
+        set own [status $X mm_data_cover_own]
+        mm_net_cut $net {2} {0 1} reject
+        foreach peer {0 1} {
+            wait_for_condition 100 100 {[mm_upstream_line_field $X {*}[mm_net_addr $net $peer] replay_pending_dropped] >= 30} else {fail "no lost frames"}
+        }
+        mm_net_heal $net
+        $X set after v
+        foreach n [list $A $B] {
+            wait_for_condition 100 100 {[$n get after] eq {v}} else {fail "the link did not come back"}
+        }
+        after 2500
+        foreach n [list $A $B] {
+            assert {[mma_count $n lost:*] < 40}
+            assert {[mma_origin_field $n $xid data_cover] < $own}
+        }
+        foreach n [list $A $B] {$n debug mm-repair-pause 0}
+        foreach n [list $A $B] {
+            wait_for_condition 200 100 {[mma_count $n lost:*] == 40 && [mma_origin_field $n $xid data_cover] >= $own} else {
+                fail "[mma_count $n lost:*] keys, data cover [mma_origin_field $n $xid data_cover], own $own"
+            }
+        }
+    }
+}
+}

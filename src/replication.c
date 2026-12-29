@@ -900,8 +900,26 @@ static void upstreamRuntimeOwnQueueLost(valkeyUpstreamRuntime *runtime) {
     }
 }
 
+/* The queue cap dropped the sent frame of entry: it is on the current link, before each later command, so the upstream
+ * still applies it. It is lost only if the link stops before its ACK (upstreamRuntimeDroppedLost()). */
+static void upstreamRuntimeDroppedInflight(valkeyUpstreamRuntime *runtime, const rreplayPendingFrame *entry) {
+    runtime->replay_dropped_inflight++;
+    if (!entry->applied) runtime->replay_dropped_unapplied++;
+    if (mmClusterProto() || !server.active_replica || !server.multi_master) return;
+    uint64_t clock = mmFrameOwnClock(entry->frame);
+    if (clock > runtime->replay_dropped_clock) runtime->replay_dropped_clock = clock;
+}
+
+/* The sent frames that the queue cap dropped get no ACK now: the link stopped, or a repair request or a load of an RDB
+ * empties the queue. The own frames of them are lost for the link (upstreamRuntimeOwnDataLost()). */
+static void upstreamRuntimeDroppedLost(valkeyUpstreamRuntime *runtime) {
+    if (runtime->replay_dropped_inflight > 0) upstreamRuntimeOwnDataLost(runtime, runtime->replay_dropped_clock);
+    runtime->replay_dropped_inflight = 0;
+    runtime->replay_dropped_clock = 0;
+}
+
 /* The head entry ln of the replay queue leaves it (ACK, -MMMOVED, queue cap): keep the count of applied entries, and the
- * clock of an own frame that left without an ACK (lost: upstreamRuntimeOwnDataLost()). While the process of the upstream
+ * clock of an own frame that left without an ACK and is not on the link (lost: upstreamRuntimeOwnDataLost()). While the process of the upstream
  * is not known, the data runs then do not stay over a new link (upstreamRuntimeRelayLinkUp()). */
 static void upstreamRuntimeHeadLeaves(valkeyUpstreamRuntime *runtime, listNode *ln, int lost) {
     rreplayPendingFrame *entry = listNodeValue(ln);
@@ -919,7 +937,7 @@ static void upstreamRuntimeHeadLeaves(valkeyUpstreamRuntime *runtime, listNode *
 static void upstreamRuntimeDroppedReply(valkeyUpstreamRuntime *runtime) {
     if (runtime->replay_dropped_unapplied == runtime->replay_dropped_inflight && runtime->replay_dropped_unapplied > 0)
         runtime->replay_dropped_unapplied--;
-    runtime->replay_dropped_inflight--;
+    if (--runtime->replay_dropped_inflight == 0) runtime->replay_dropped_clock = 0;
 }
 
 /* The entries of the replay queue that the peer did not apply yet: the size of the link for the flow control. */
@@ -1071,7 +1089,7 @@ static void upstreamRuntimeHandleLinkLost(valkeyUpstreamRuntime *runtime) {
                   "Peer full sync request is now required.",
                   runtime->host ? runtime->host : "?", runtime->port, runtime->replay_dropped_inflight);
         runtime->replay_pending_dropped += runtime->replay_dropped_inflight;
-        runtime->replay_dropped_inflight = 0;
+        upstreamRuntimeDroppedLost(runtime);
         runtime->replay_fullsync_required = 1;
         upstreamRuntimeEndCoverRuns(runtime);
     }
@@ -1188,9 +1206,8 @@ static rreplayPendingFrame *upstreamRuntimeQueueReplayFrame(valkeyUpstreamRuntim
             rreplayPendingFrame *head = listNodeValue(first);
             upstreamRuntimeOwnFramesLost(runtime);
             if (head != NULL && head->sent_once) {
-                runtime->replay_dropped_inflight++;
-                if (!head->applied) runtime->replay_dropped_unapplied++;
-                upstreamRuntimeHeadLeaves(runtime, first, 1);
+                upstreamRuntimeDroppedInflight(runtime, head);
+                upstreamRuntimeHeadLeaves(runtime, first, 0);
                 listDelNode(runtime->replay_pending_frames, first);
                 continue;
             }
@@ -2584,7 +2601,7 @@ static void upstreamRuntimeRequestPeerFullResync(valkeyUpstreamRuntime *runtime)
     runtime->repair_pending = 1;
     if (runtime->replay_fullsync_required) {
         runtime->replay_fullsync_required = 0;
-        runtime->replay_dropped_inflight = 0;
+        upstreamRuntimeDroppedLost(runtime);
         upstreamRuntimeOwnQueueLost(runtime);
         if (runtime->replay_pending_frames) listEmpty(runtime->replay_pending_frames);
         if (runtime->relay_wait) {
@@ -3832,7 +3849,9 @@ void replicationApplyRdbConfiguredUpstreams(const rdbSaveInfo *rsi) {
 
 /* The mm-link-data AUX value, one line for each upstream link in the order of the repl-runtime fields: "<port> <host>
  * <own data-from> <relay boot> <relay sync or -> <origin>:<data run>,...". The first complete_runtimes links have all
- * their queued frames in the RDB; for the others the own frames up to the frame clock are lost and the data runs end. */
+ * their queued frames in the RDB; for the others the own frames up to the frame clock are lost and the data runs end. A
+ * link with dropped frames without ACK (upstreamRuntimeDroppedInflight()) counts as one of the others: the queue does
+ * not have these frames, and the link does not outlive the process. */
 sds replicationMMLinkDataAux(int complete_runtimes) {
     if (!server.active_replica || !server.multi_master || mmClusterProto() || server.upstream_runtime == NULL) return NULL;
     sds out = sdsempty();
@@ -3843,7 +3862,7 @@ sds replicationMMLinkDataAux(int complete_runtimes) {
     while ((ln = listNext(&li)) != NULL) {
         valkeyUpstreamRuntime *runtime = listNodeValue(ln);
         if (runtime == NULL || runtime->host == NULL) continue;
-        int complete = index++ < complete_runtimes;
+        int complete = index++ < complete_runtimes && runtime->replay_dropped_inflight == 0;
         uint64_t from = runtime->own_data_from > mm_dcover.floor ? runtime->own_data_from : mm_dcover.floor;
         if ((!complete || mm_dcover.floor_unknown) && server.mm_frame_clock > from) from = server.mm_frame_clock;
         out = sdscatprintf(out, "%s%d %s %llu %llu %s ", sdslen(out) ? "\n" : "", runtime->port, runtime->host,
@@ -3953,7 +3972,7 @@ void replicationApplyRdbUpstreamRuntimeState(const rdbSaveInfo *rsi) {
         upstreamRuntimeOwnFramesLost(runtime);
         runtime->replay_fullsync_required = 0;
         runtime->relay_lost = 0;
-        runtime->replay_dropped_inflight = 0;
+        upstreamRuntimeDroppedLost(runtime);
         upstreamRuntimeAppliedReset(runtime);
     }
     mmLinkDataLoad(rsi);
