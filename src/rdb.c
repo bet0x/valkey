@@ -130,6 +130,8 @@ bool rdbIsVersionAccepted(int rdbver, bool is_valkey_magic, bool is_redis_magic)
 #ifdef __GNUC__
 void rdbReportError(int corruption_error, int linenum, char *reason, ...) __attribute__((format(printf, 3, 4)));
 #endif
+/* Multi-master: bad data from a peer (in the load of its RDB or in the merge steps after it) stops the merge, not the
+ * node: the error is logged, and the caller fails the load. */
 void rdbReportError(int corruption_error, int linenum, char *reason, ...) {
     va_list ap;
     char msg[1024];
@@ -149,6 +151,9 @@ void rdbReportError(int corruption_error, int linenum, char *reason, ...) {
     } else if (rdbCheckMode) {
         /* If we're inside the rdb checker, let it handle the error. */
         rdbCheckError("%s", msg);
+    } else if (server.mm_merge_loading || server.mm_merging > 0) {
+        serverLog(LL_WARNING, "%s. The RDB of the peer is refused, and this node keeps its data (multi-master).", msg);
+        return;
     } else if (rdbFileBeingLoaded) {
         /* If we're loading an rdb file form disk, run rdb check (and exit) */
         serverLog(LL_WARNING, "%s", msg);
@@ -4785,6 +4790,16 @@ char *rdbRioReadLine(void *ctx, char *buf, int size) {
     return buf;
 }
 
+/* Make room for the keys of a slot, by a size that the RDB gives. In a multi-master merge a size that the node has no
+ * memory for is ignored: it comes from a peer and must not stop the node. */
+static void rdbExpandSlotTable(kvstore *kvs, int slot, unsigned long size, int rdbflags) {
+    if (size == 0) return;
+    if (rdbflags & RDBFLAGS_MM_MERGE)
+        kvstoreHashtableTryExpand(kvs, slot, size);
+    else
+        kvstoreHashtableExpand(kvs, slot, size);
+}
+
 /* Load an RDB file from the rio stream 'rdb'. We return one of the following:
  * - RDB_OK On success
  * - RDB_INCOMPATIBLE If the RDB has an invalid signature or version
@@ -4794,7 +4809,8 @@ char *rdbRioReadLine(void *ctx, char *buf, int size) {
  * will be loaded (in the future it might contains more such objects).
  *
  * Multi-master: a merge of the RDB of a peer node ignores the slot imports in it
- * (replicationMMMergeIgnoresSlotImports()): an import of the peer is not an import of this node. */
+ * (replicationMMMergeIgnoresSlotImports()): an import of the peer is not an import of this node. Content that this node
+ * cannot load makes a merge return RDB_FAILED where another load stops the server: a bad peer must not stop its peers. */
 static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadingCtx *rdb_loading_ctx) {
     uint64_t dbid = 0;
     int type, rdbver;
@@ -4968,8 +4984,8 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
             if ((slot_size = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto eoferr;
             if ((expires_slot_size = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto eoferr;
             if (server.cluster_enabled && !mm_skip_db && slot_id < CLUSTER_SLOTS) {
-                if (slot_size) kvstoreHashtableExpand(db->keys, slot_id, slot_size);
-                if (expires_slot_size) kvstoreHashtableExpand(db->expires, slot_id, expires_slot_size);
+                rdbExpandSlotTable(db->keys, slot_id, slot_size, rdbflags);
+                rdbExpandSlotTable(db->expires, slot_id, expires_slot_size, rdbflags);
                 should_expand_db = 0;
             }
             continue; /* Read next opcode. */
@@ -5052,13 +5068,9 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
                 if (server.cluster_enabled && slot_id >= 0 && slot_id < CLUSTER_SLOTS) {
                     /* In cluster mode we resize individual slot specific dictionaries based on the number of keys that
                      * slot holds. */
-                    if (slot_size) kvstoreHashtableExpand(db->keys, slot_id, slot_size);
-                    if (expires_slot_size) kvstoreHashtableExpand(db->expires, slot_id, expires_slot_size);
-                    if (keys_with_volatile_items_slot_size) {
-                        kvstoreHashtableExpand(db->keys_with_volatile_items,
-                                               slot_id,
-                                               keys_with_volatile_items_slot_size);
-                    }
+                    rdbExpandSlotTable(db->keys, slot_id, slot_size, rdbflags);
+                    rdbExpandSlotTable(db->expires, slot_id, expires_slot_size, rdbflags);
+                    rdbExpandSlotTable(db->keys_with_volatile_items, slot_id, keys_with_volatile_items_slot_size, rdbflags);
                     should_expand_db = 0;
                 }
             } else {
@@ -5107,6 +5119,7 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
                 /* Unknown module. */
                 serverLog(LL_WARNING, "The RDB file contains AUX module data I can't load: no matching module '%s'",
                           name);
+                if (rdbflags & RDBFLAGS_MM_MERGE) goto loaderr;
                 exit(1);
             } else if (!rdbCheckMode && mt != NULL) {
                 if (!mt->aux_load) {
@@ -5114,6 +5127,7 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
                     serverLog(LL_WARNING,
                               "The RDB file contains module AUX data, but the module '%s' doesn't seem to support it.",
                               name);
+                    if (rdbflags & RDBFLAGS_MM_MERGE) goto loaderr;
                     exit(1);
                 }
 
@@ -5151,6 +5165,7 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
             }
         } else if (type == RDB_OPCODE_FUNCTION_PRE_GA) {
             rdbReportCorruptRDB("Pre-release function format not supported.");
+            if (rdbflags & RDBFLAGS_MM_MERGE) goto loaderr;
             exit(1);
         } else if (type == RDB_OPCODE_FUNCTION2) {
             sds err = NULL;
@@ -5165,8 +5180,9 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
         /* If there is no slot info, it means that it's either not cluster mode or we are trying to load legacy RDB
          * file. In this case we want to estimate number of keys per slot and resize accordingly. */
         if (should_expand_db && !mm_skip_db) {
-            dbExpand(db, db_size, 0);
-            dbExpandExpires(db, expires_size, 0);
+            int try_expand = (rdbflags & RDBFLAGS_MM_MERGE) != 0;
+            dbExpand(db, db_size, try_expand);
+            dbExpandExpires(db, expires_size, try_expand);
             should_expand_db = 0;
         }
 

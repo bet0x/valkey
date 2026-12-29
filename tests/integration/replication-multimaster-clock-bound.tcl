@@ -191,3 +191,27 @@ tags {"repl external:skip"} {
         mm_cb_start_fails $server_path keyclock.rdb {*The RDB is not valid: the clock '4611686018427387905' of the AUX field mvcc-kc is not a valid MVCC clock*}
     }
 }
+
+foreach load {disabled swapdb} {
+    start_server [list tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}] {
+    start_server [list overrides [list save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 repl-diskless-load $load]] {
+        test "MM clock bound: the RDB of a peer with a clock above the ceiling does not stop the node (repl-diskless-load $load)" {
+            set A [srv -1 client]
+            set B [srv 0 client]
+            $A debug mm-clock-raise $mm_cb_above
+            $A set mm:cb:peer v
+            $B set mm:cb:local v
+            $B replicaof [srv -1 host] [srv -1 port]
+            wait_for_log_messages 0 {"*The RDB is not valid: the clock '*' of the AUX field * is not a valid MVCC clock*"} 0 100 100
+            wait_for_log_messages 0 {"*Failed to load RDB*"} 0 100 100
+            set full [status $A sync_full]
+            after 2000
+            assert_equal $full [status $A sync_full]
+            assert_equal v [$B get mm:cb:local]
+            assert_equal 0 [$B exists mm:cb:peer]
+            assert_equal OK [$B set mm:cb:local2 v]
+            assert {[status $B mvcc_clock] <= $mm_cb_max}
+        }
+    }
+    }
+}

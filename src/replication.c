@@ -353,6 +353,7 @@ static int mmClockAheadPeerHolds(const valkeyUpstreamRuntime *runtime);
 static int mmClockAheadOriginHolds(sds origin);
 static int mmClockAheadPeerWaits(const char *host, int port);
 static int mmClockAheadPrimaryWaits(void);
+static void mmMergeRdbRefused(void);
 static int mmClockAheadActive(void);
 static int mmClockAheadHeld(const client *c);
 static int mmClockAheadPrimaryHeldLately(void);
@@ -34215,11 +34216,13 @@ static void mmRefWake(void) {
 #define MM_AHEAD_RETRY_MIN_MS 5000
 #define MM_AHEAD_RETRY_MAX_MS 60000
 
-/* A peer whose RDB this node refused to merge (replicationMMMergeClockAhead()). */
+/* A peer whose RDB this node refused to merge: its clock is too far ahead (replicationMMMergeClockAhead()), or its RDB
+ * is not valid (bad_rdb, mmMergeRdbRefused()). */
 typedef struct mmAheadPeer {
     sds host;
     int port;
     uint64_t clock;
+    int bad_rdb;
     long long since;
     long long until;
 } mmAheadPeer;
@@ -34411,6 +34414,25 @@ static listNode *mmAheadPeerFind(const char *host, int port) {
     return NULL;
 }
 
+/* The next full sync or merge session from host:port waits for wait_ms (5 to 60 seconds, mmClockAheadPeerWaits()). */
+static mmAheadPeer *mmAheadPeerAdd(const char *host, int port, uint64_t clock, long long wait_ms) {
+    if (mm_ahead_peers == NULL) {
+        mm_ahead_peers = listCreate();
+        listSetFreeMethod(mm_ahead_peers, mmAheadPeerFree);
+    }
+    listNode *ln = mmAheadPeerFind(host, port);
+    if (ln) listDelNode(mm_ahead_peers, ln);
+    mmAheadPeer *p = zmalloc(sizeof(*p));
+    p->host = sdsnew(host);
+    p->port = port;
+    p->clock = clock;
+    p->bad_rdb = 0;
+    p->since = (long long)(getMonotonicUs() / 1000);
+    p->until = p->since + (wait_ms < MM_AHEAD_RETRY_MIN_MS ? MM_AHEAD_RETRY_MIN_MS : (wait_ms > MM_AHEAD_RETRY_MAX_MS ? MM_AHEAD_RETRY_MAX_MS : wait_ms));
+    listAddNodeTail(mm_ahead_peers, p);
+    return p;
+}
+
 /* A merge read an AUX field of the RDB of a peer: return 1 if its MVCC clock (of the node or of a key) is above the
  * limit (mmClockAheadMs()). The load then stops before its first key, and nothing of the RDB is in the data. The next
  * sync from this peer waits (mmClockAheadPeerWaits()). */
@@ -34423,30 +34445,27 @@ int replicationMMMergeClockAhead(const rdbSaveInfo *rsi) {
     serverLog(LL_WARNING, "The merge of the RDB of peer %s:%d is refused before its first key: its MVCC clock is %lld ms above the limit of this node (mm-max-clock-ahead %d ms ahead of the local time). Check the clocks (NTP) of the nodes.",
               host ? host : "?", port, ms, server.mm_max_clock_ahead);
     if (host == NULL) return 1;
-    if (mm_ahead_peers == NULL) {
-        mm_ahead_peers = listCreate();
-        listSetFreeMethod(mm_ahead_peers, mmAheadPeerFree);
-    }
-    listNode *ln = mmAheadPeerFind(host, port);
-    if (ln) listDelNode(mm_ahead_peers, ln);
-    mmAheadPeer *p = zmalloc(sizeof(*p));
-    p->host = sdsnew(host);
-    p->port = port;
-    p->clock = rsi->mvcc_clock;
-    p->since = (long long)(getMonotonicUs() / 1000);
-    p->until = p->since + (ms < MM_AHEAD_RETRY_MIN_MS ? MM_AHEAD_RETRY_MIN_MS : (ms > MM_AHEAD_RETRY_MAX_MS ? MM_AHEAD_RETRY_MAX_MS : ms));
-    listAddNodeTail(mm_ahead_peers, p);
+    mmAheadPeerAdd(host, port, rsi->mvcc_clock, ms);
     return 1;
+}
+
+/* The merge of the RDB of the primary failed because of its content, not because of the connection: the next full sync
+ * from this primary waits MM_AHEAD_RETRY_MIN_MS, else a peer with a bad RDB makes a new RDB without end. */
+static void mmMergeRdbRefused(void) {
+    if (server.primary_host == NULL || mmAheadPeerFind(server.primary_host, server.primary_port)) return;
+    mmAheadPeerAdd(server.primary_host, server.primary_port, 0, 0)->bad_rdb = 1;
 }
 
 /* Return 1 if a full sync or merge session from host:port must wait, because this node refused the last RDB of that
  * peer (replicationMMMergeClockAhead()): each try is a new RDB on the peer. It waits while the forward link of the peer
  * is on hold, and without such a link for the excess of the clock (5 to 60 seconds). It ends at once when a heartbeat of
- * the peer shows a good clock, or when the config accepts the refused clock. */
+ * the peer shows a good clock, or when the config accepts the refused clock. After an RDB that is not valid it waits
+ * for the 5 seconds of mmMergeRdbRefused(). */
 static int mmClockAheadPeerWaits(const char *host, int port) {
     listNode *ln = mmAheadPeerFind(host, port);
     if (ln == NULL) return 0;
     mmAheadPeer *p = listNodeValue(ln);
+    if (p->bad_rdb && (long long)(getMonotonicUs() / 1000) < p->until) return 1;
     listNode *rln = findUpstreamRuntimeNode(host, port);
     valkeyUpstreamRuntime *runtime = rln ? listNodeValue(rln) : NULL;
     client *link = runtime && runtime->peer_origin_id ? mmPeerLinkOf(runtime->peer_origin_id) : NULL;
@@ -38026,6 +38045,7 @@ int replicaLoadPrimaryRDBFromSocket(connection *conn, char *buf, char *eofmark, 
     }
 
     if (loadingFailed) {
+        if (mm_merge && !rioGetReadError(&rdb)) mmMergeRdbRefused();
         stopLoading(0);
         rioFreeConn(&rdb, NULL);
 
@@ -38115,6 +38135,7 @@ static int replicaMergePrimaryRDBFromDisk(rdbSaveInfo *rsi) {
     if (retval != RDB_OK) {
         serverLog(LL_WARNING, "Failed trying to merge the PRIMARY synchronization DB from disk, check server logs. "
                               "Keeping the partly merged data.");
+        mmMergeRdbRefused();
         replicationMMMergeFailed();
         replicationMMSwitchMergedRdb(rsi);
         rdbFreeSaveInfo(rsi);
