@@ -3272,29 +3272,139 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 }
 }
 
-# X asks its upstream N for a merge (N has a configured origin ID and no data, so it can have lost writes), and drops the
-# request when N gets X as upstream at runtime. N started without upstreams, so it runs no restart repair: the log of X
-# must not say that a restart repair of N merges from X. A is the primary of N, so N is no replica of X (that ends the
-# request in another way).
-start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
-start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
-start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 multi-master-origin-id 5850000000000000000000000000000000000001}} {
-    test {MM restart merge: the log of an origin does not tell of a restart repair of an upstream that runs none} {
-        set X [srv -1 client]
-        set N [srv 0 client]
-        $N replicaof [srv -2 host] [srv -2 port]
-        wait_for_condition 100 100 {
-            [status $N master_link_status] eq {up}
-        } else {
-            fail "N did not sync from A"
-        }
-        $X replicaof [srv 0 host] [srv 0 port]
-        wait_for_log_messages -1 {"*runs a new process that can lack writes of this node*"} 0 500 10
-        $N replicaof add [srv -1 host] [srv -1 port]
-        wait_for_log_messages -1 {"*has this node as upstream: no merge is asked. Its restart repair merges from this node if it had this upstream at its start.*"} 0 300 100
-        verify_no_log_message -1 "*its restart repair merges from this node.*" 0
-        assert_equal 0 [status $N mm_restart_repair]
+# Kill the node at level and start it again with an empty disk.
+proc mm_new_disk {level} {
+    exec kill -9 [srv $level pid]
+    set dir [lindex [dict get [srv $level config] dir] 0]
+    foreach f [glob -nocomplain [file join $dir *.local] [file join $dir *.rdb]] { file delete $f }
+    restart_server $level true false
+}
+
+proc mm_syncs {nodes} {
+    set n 0
+    foreach r $nodes { incr n [status $r sync_full] }
+    return $n
+}
+
+proc mm_disk_wait {r pattern n} {
+    wait_for_condition 200 100 {
+        [llength [$r keys $pattern]] == $n
+    } else {
+        fail "a node has [llength [$r keys $pattern]] of $n keys $pattern: [$r info multimaster]"
     }
+}
+
+# N gets a new disk and its two upstreams at runtime, in each order, with and without a configured origin ID. The old
+# process of N acknowledged the writes of both, so they are not in the queues of the links. With
+# multi-master-no-forward the upstreams do not have the writes of each other, so N needs one merge from each. Without it
+# the sync from the first upstream has all, and the second one must not do a sync.
+foreach forward {no yes} {
+foreach id {5900000000000000000000000000000000000001 {}} {
+foreach order {{-2 -1} {-1 -2}} {
+set mm_disk [list save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 mm-divergence-repair no multi-master-no-forward [expr {$forward eq {no} ? {yes} : {no}}]]
+start_server [list tags {"repl external:skip"} overrides $mm_disk] {
+start_server [list overrides $mm_disk] {
+start_server [list overrides [concat $mm_disk [expr {$id eq {} ? {} : [list multi-master-origin-id $id]}]]] {
+    test "MM new disk: a node gets the old writes of each upstream that it gets at runtime (forward $forward, origin ID '$id', order $order)" {
+        set A [srv -2 client]
+        set X [srv -1 client]
+        foreach level {-2 -1} {
+            [srv $level client] replicaof add [srv 0 host] [srv 0 port]
+            wait_for_condition 100 100 {[status [srv $level client] master_link_status] eq {up}} else { fail "no link to N" }
+            [srv 0 client] replicaof add [srv $level host] [srv $level port]
+            after 300
+        }
+        for {set i 0} {$i < 10} {incr i} {
+            $A set mmd:a:$i a
+            $X set mmd:x:$i x
+        }
+        mm_disk_wait [srv 0 client] mmd:* 20
+        if {$forward eq {yes}} { foreach r [list $A $X] { mm_disk_wait $r mmd:* 20 } }
+        after 2500
+        set syncs [mm_syncs [list $A $X]]
+        mm_new_disk 0
+        set N [srv 0 client]
+        assert_equal {} [$N keys mmd:*]
+        foreach level $order { $N replicaof add [srv $level host] [srv $level port] }
+        mm_disk_wait $N mmd:* 20
+        after 4000
+        assert_equal [expr {$forward eq {no} ? 2 : 1}] [expr {[mm_syncs [list $A $X]] - $syncs}]
+    }
+}
+}
+}
+}
+}
+}
+
+# N gets a new disk and no upstream, and has no configured origin ID, so it is another origin at the same address. Its
+# origin X sees that and asks it for a merge: the old N acknowledged the writes of X.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 mm-divergence-repair no}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 mm-divergence-repair no}} {
+    test {MM new disk: a node with a new origin ID and no upstream gets the old writes of an origin that links to it} {
+        set X [srv -1 client]
+        $X replicaof [srv 0 host] [srv 0 port]
+        wait_for_condition 100 100 {[status $X master_link_status] eq {up}} else { fail "X did not sync from N" }
+        for {set i 0} {$i < 10} {incr i} { $X set mmd:x:$i x }
+        mm_disk_wait [srv 0 client] mmd:x:* 10
+        after 1500
+        mm_new_disk 0
+        mm_disk_wait [srv 0 client] mmd:x:* 10
+    }
+}
+}
+
+# Only X has the writes of the last process of N, which gets a new disk, keeps its origin ID, and has a new node A as its
+# primary. N must get its own writes back from X, and A must get them from N: the data cover that N told A before its
+# merge from X must not leave them out.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 mm-divergence-repair no}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 mm-divergence-repair no}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 mm-divergence-repair no multi-master-origin-id 5900000000000000000000000000000000000001}} {
+    test {MM new disk: a node gets its own old writes from the only upstream that has them, and gives them to its primary} {
+        set A [srv -2 client]
+        set X [srv -1 client]
+        $X replicaof [srv 0 host] [srv 0 port]
+        wait_for_condition 100 100 {[status $X master_link_status] eq {up}} else { fail "X did not sync from N" }
+        [srv 0 client] replicaof add [srv -1 host] [srv -1 port]
+        after 1000
+        for {set i 0} {$i < 10} {incr i} { [srv 0 client] set mmd:n:$i n }
+        mm_disk_wait $X mmd:n:* 10
+        after 2500
+        mm_new_disk 0
+        set N [srv 0 client]
+        $N replicaof add [srv -2 host] [srv -2 port]
+        $N replicaof add [srv -1 host] [srv -1 port]
+        after 300
+        $A replicaof add [srv 0 host] [srv 0 port]
+        foreach r [list $N $A $X] { mm_disk_wait $r mmd:n:* 10 }
+    }
+}
+}
+}
+
+# The first start of a mesh of three empty nodes, or with keys on one of them, with configured origin IDs: no node can
+# lack writes of an earlier process, so there is no restart merge and the count of full syncs does not grow (3 and 5).
+foreach {keys syncs} {0 3 20 5} {
+set mm_mesh3 {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 mm-divergence-repair no}
+start_server [list tags {"repl external:skip"} overrides [concat $mm_mesh3 {multi-master-origin-id 5800000000000000000000000000000000000001}]] {
+start_server [list overrides [concat $mm_mesh3 {multi-master-origin-id 5800000000000000000000000000000000000002}]] {
+start_server [list overrides [concat $mm_mesh3 {multi-master-origin-id 5800000000000000000000000000000000000003}]] {
+    test "MM new disk: the first start of a mesh of three nodes does no more full syncs ($keys keys on one node)" {
+        set nodes [list [srv -2 client] [srv -1 client] [srv 0 client]]
+        for {set i 0} {$i < $keys} {incr i} { [srv -2 client] set mmd:k:$i k }
+        foreach a {-2 -1 0} {
+            foreach b {-2 -1 0} {
+                if {$a != $b} { [srv $a client] replicaof add [srv $b host] [srv $b port] }
+            }
+        }
+        after 1000
+        foreach r $nodes level {0 1 2} { $r set mmd:w:$level w }
+        foreach r $nodes { mm_disk_wait $r mmd:* [expr {$keys + 3}] }
+        after 12000
+        foreach r $nodes { assert_equal 0 [status $r mm_restart_merge_requests] }
+        assert_equal $syncs [mm_syncs $nodes]
+    }
+}
 }
 }
 }

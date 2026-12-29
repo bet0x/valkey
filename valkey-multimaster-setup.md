@@ -573,7 +573,14 @@ gets the reply `+MMDATAFRESH <boot>` (see the data cover). Then B asks A for a m
 `REPLCONF mm-first-contact` (after the same 5 seconds). Thus A gets these writes at once. A filters the RDB of B with
 its data covers, so the RDB has only the keys with writes after the save of A. The log of B shows "runs a new process
 that can lack writes of this node that it acknowledged before". B counts these requests in `mm_restart_merge_requests`.
-If A links to B (a two-way link), the restart repair of A merges from B, and B does not ask.
+If A links to B (a two-way link), another merge can bring these writes: the restart repair of A, or its first sync. Then
+B first sends `REPLCONF mm-restart-cover` with the clocks of its data. A replies `+MMRESTARTCOVER 1` (A has the data),
+`2` (a merge runs or comes) or `0` (A lacks data). B asks for the merge session only after two replies `0`, one second
+apart.
+
+This also applies to a node that starts with an empty disk, with or without `multi-master-origin-id`. You can add its
+upstreams at runtime, in any order. The node gets the old writes of each upstream, also with `mm-divergence-repair no`.
+The upstream must run a version with `mm-restart-cover`.
 
 A new forward link does not always carry all own frames of its origin:
 
@@ -2002,7 +2009,8 @@ does not allow `MULTIMASTER`. In cluster mode, each node removes the old ID at o
     `mm-data-fresh <boot>` (its first replay id). This is because the old process can have acknowledged frames that
     the data does not have. Also, the restart repair does not merge from an origin that is not an upstream. The node
     replies `+MMDATAFRESH <boot>`, and the origin sends `mm-data-from` again for that process, at least at its frame
-    clock. An origin that the node does not link to also asks the node for a merge session
+    clock. The same applies to a node with a new origin ID: another process can have run at its address. An origin
+    whose data the node lacks also asks the node for a merge session
     (`REPLCONF mm-first-contact`). So the node gets at once the frames that its old process acknowledged
     (`mm_restart_merge_requests` on the origin).
 

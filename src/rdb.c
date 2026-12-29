@@ -1546,6 +1546,8 @@ void rdbFreeSaveInfo(rdbSaveInfo *rsi) {
     rsi->mm_data_cover_aux = NULL;
     sdsfree(rsi->mm_data_merged_aux);
     rsi->mm_data_merged_aux = NULL;
+    sdsfree(rsi->mm_data_clamped_aux);
+    rsi->mm_data_clamped_aux = NULL;
     sdsfree(rsi->mm_link_data_aux);
     rsi->mm_link_data_aux = NULL;
     sdsfree(rsi->mm_forgotten_aux);
@@ -1900,6 +1902,12 @@ static int rdbSaveMMNodeAuxFields(rio *rdb, int rdbflags) {
         int dcover_ret = rdbSaveAuxField(rdb, "mm-data-cover", 13, dcover, sdslen(dcover));
         sdsfree(dcover);
         if (dcover_ret == -1) return -1;
+        sds dclamped = replicationMMDataClampedAux();
+        if (dclamped) {
+            int ret = rdbSaveAuxField(rdb, "mm-data-clamped", 15, dclamped, sdslen(dclamped));
+            sdsfree(dclamped);
+            if (ret == -1) return -1;
+        }
         sds dmerged = replicationMMDataMergedAux();
         if (dmerged) {
             int ret = rdbSaveAuxField(rdb, "mm-data-merged", 14, dmerged, sdslen(dmerged));
@@ -4469,6 +4477,11 @@ static int rdbLoadAuxFieldInfo(rdbSaveInfo *rsi, robj *auxkey, robj *auxval) {
         if (rsi) {
             sdsfree(rsi->mm_data_cover_aux);
             rsi->mm_data_cover_aux = sdsdup(objectGetVal(auxval));
+        }
+    } else if (!strcasecmp(objectGetVal(auxkey), "mm-data-clamped")) {
+        if (rsi) {
+            sdsfree(rsi->mm_data_clamped_aux);
+            rsi->mm_data_clamped_aux = sdsdup(objectGetVal(auxval));
         }
     } else if (!strcasecmp(objectGetVal(auxkey), "mm-data-merged")) {
         if (rsi) {

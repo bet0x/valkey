@@ -2032,7 +2032,11 @@ typedef struct valkeyUpstreamRuntime {
     int repair_pending;                          /* 1 after a sync request for lost frames, until this upstream is an online replica of this node. */
     time_t repair_requested_at;                  /* Time of the first sync request for lost frames. */
     int first_contact;                           /* 1 while the repair request is for the writes of this node from before the link (a new upstream). */
-    int restart_merge;                           /* 1 while the repair request is only for the own frames that a new process of this upstream lost (+MMDATAFRESH). */
+    int restart_merge;                           /* 1 while the repair request is only for the frames that a new process of this upstream can lack (+MMDATAFRESH). */
+    sds restart_cover;                           /* The covers of the data that this process can lack (REPLCONF mm-restart-cover), or NULL. */
+    time_t restart_cover_at;                     /* Time of the last REPLCONF mm-restart-cover on this link. */
+    int restart_lacks;                           /* Replies in a row that tell that the upstream lacks data and that no merge comes. */
+    int mm_restart_cover_unsupported;            /* 1 if this upstream does not support REPLCONF mm-restart-cover. */
     sds readd_origin;                            /* Origin ID of the upstream at this address that REPLICAOF REMOVE removed before in this process, or NULL (mmUpstreamRemovedNote()). */
     int readd_merged;                            /* 1 if a merge with changes came into this node after that removal: the upstream can lack its writes. */
     int readd;                                   /* 1 while the first contact of a re-added upstream waits for its origin ID and link type (mmUpstreamReaddCheck()). */
@@ -2138,6 +2142,7 @@ typedef struct rdbSaveInfo {
     sds mm_seen_aux;                               /* mm-seen AUX value: "<origin>:<first>-<last>,...", the processed replay ids. */
     sds mm_cover_aux;                              /* mm-cover AUX value: "<token>|<primary-token>|<origin>:<cover>:<max-clock>,...". */
     sds mm_data_cover_aux;                         /* mm-data-cover AUX value: "<flags>|<origin>:<data cover>,..." (replicationMMDataCoverAux()). */
+    sds mm_data_clamped_aux;                       /* mm-data-clamped AUX value: "<origin>:<clock>,..." (replicationMMDataClampedAux()). */
     sds mm_data_merged_aux;                        /* mm-data-merged AUX value: "<run floor>|<origin>:<clock>,..." (replicationMMDataMergedAux()). */
     sds mm_link_data_aux;                          /* mm-link-data AUX value: the data state of each upstream link (replicationMMLinkDataAux()). */
     sds mm_forgotten_aux;                          /* mm-forgotten AUX value: "<origin>:<cover>:<max-clock>,...". */
@@ -2903,7 +2908,7 @@ struct valkeyServer {
     unsigned long long mm_first_contact_merges;                  /* Merge sessions from peers that have this node as upstream (REPLCONF mm-first-contact: older writes, lost frames of a one-way link, merge push). */
     unsigned long long mm_session_fallbacks;                     /* Failed merge sessions from an upstream of this node that became a full sync with merge (a primary switch). */
     unsigned long long mm_merge_asks[5];                         /* Merge asks of peers that this node got (mm-repair-request or REPLICAOF on a forward link, mm-first-contact, mm-repair), by reason (MM_ASK_*). */
-    unsigned long long mm_restart_merge_requests;                /* Merge requests to one-way upstreams whose new process lost own frames that it acknowledged (+MMDATAFRESH). */
+    unsigned long long mm_restart_merge_requests;                /* Merge requests to upstreams whose new process lacks frames that an earlier process acknowledged (+MMDATAFRESH). */
     unsigned long long mm_merge_push_requests;                   /* Merge pushes: requests to upstreams to merge from this node after a merge with changes. */
     int mm_own_replid;                                           /* 1 if server.replid is the own ID of this node (MM): no other node has this history. */
     unsigned long long mm_merge_changes_last;                    /* Changes that the last full sync with merge made to the local data. */
@@ -4499,7 +4504,7 @@ void replicationMMSwitchCron(void);
 int replicationMMSwitchPoints(void);
 void replicationMMSwitchMergedRdb(const rdbSaveInfo *rsi);
 sds replicationMMSwitchProgress(void);
-sds replicationMMMergeCover(void);
+sds replicationMMMergeCover(const char *host, int port);
 sds replicationMMDataTagsArg(void);
 void replicationMMNoteMergeCover(client *c);
 int replicationMMRdbFilterBegin(int req, int rdbver, compressionAlgo compr);
@@ -4521,6 +4526,7 @@ int replicationMMRdbAuxNeeded(void);
 int replicaofMMOffBadArity(client *c);
 sds replicationMMForgottenAux(void);
 sds replicationMMDataCoverAux(void);
+sds replicationMMDataClampedAux(void);
 sds replicationMMDataMergedAux(void);
 sds replicationMMLinkDataAux(int complete_runtimes);
 void replicationMMDataEpochNew(void);
