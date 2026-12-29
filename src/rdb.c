@@ -5458,7 +5458,10 @@ cleanup:
  * output is initialized and finalized.
  *
  * If you pass an 'rsi' structure initialized with RDB_SAVE_INFO_INIT, the
- * loading code will fill the information fields in the structure. */
+ * loading code will fill the information fields in the structure.
+ *
+ * The load processes events, and a command that it serves can free the name of the caller (CONFIG SET dbfilename, or a
+ * cancel of the sync whose temporary file is loaded), so the load uses its own copy. */
 int rdbLoad(char *filename, rdbSaveInfo *rsi, int rdbflags) {
     FILE *fp;
     rio rdb;
@@ -5476,6 +5479,7 @@ int rdbLoad(char *filename, rdbSaveInfo *rsi, int rdbflags) {
 
     if (fstat(fileno(fp), &sb) == -1) sb.st_size = 0;
 
+    filename = zstrdup(filename);
     startLoadingFile(sb.st_size, filename, rdbflags);
     rioInitWithFile(&rdb, fp);
     rioSetFileBuffer(&rdb, RIO_FILE_BUFFER_SIZE);
@@ -5491,6 +5495,7 @@ int rdbLoad(char *filename, rdbSaveInfo *rsi, int rdbflags) {
         rdb_fd = open(filename, O_RDONLY);
         if (rdb_fd >= 0) bioCreateCloseJob(rdb_fd, 0, 1);
     }
+    zfree(filename);
 
     return retval;
 }

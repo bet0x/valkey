@@ -1800,6 +1800,28 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
     }
 }
 
+# A change of dbfilename while the load processes events frees the name that the caller gave to rdbLoad(). The check of
+# the RDB after a load error reads the name, so rdbLoad() must keep its own copy.
+test {A load error after CONFIG SET dbfilename during the load checks the file that was loaded} {
+    start_server [list overrides [list key-load-delay 50 loading-process-events-interval-bytes 1024 rdbcompression no save "" enable-protected-configs yes]] {
+        r debug populate 100000 key 100
+        r save
+        set rdb [file join [lindex [r config get dir] 1] dump.rdb]
+        set fd [open $rdb r+]
+        chan truncate $fd [expr {[file size $rdb] - 100}]
+        close $fd
+        restart_server 0 false false
+        assert_equal 1 [s loading]
+        set pid [srv 0 pid]
+        r config set dbfilename other.rdb
+        for {set i 0} {$i < 100} {incr i} {r config set dbfilename o[expr {$i % 10}]her.rdb}
+        assert_equal 1 [s loading]
+        r config set key-load-delay 0
+        wait_for_process_exit $pid
+        verify_log_message 0 "*Checking RDB file dump.rdb*" 0
+    }
+} {} {needs:debug}
+
 test {client freed during loading} {
     start_server [list overrides [list key-load-delay 50 loading-process-events-interval-bytes 1024 rdbcompression no save "900 1"]] {
         # create a big rdb that will take long to load. it is important
