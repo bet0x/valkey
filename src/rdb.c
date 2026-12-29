@@ -1763,7 +1763,9 @@ static int rdbLoadMVCCKeyClockBatch(rdbSaveInfo *rsi, sds raw) {
 }
 
 /* Save the configured upstreams of a multi-master node, the state of their links and the frames of the links that
- * wait for an ACK (repl-masters, repl-runtime and repl-runtime-pending AUX fields). */
+ * wait for an ACK (repl-masters, repl-runtime and repl-runtime-pending AUX fields). Frames that the queue cap dropped
+ * and that have no ACK yet are not in the saved queue, and the link does not outlive the process: such a link needs a
+ * repair after the load. */
 static int rdbSaveMMUpstreamAuxFields(rio *rdb) {
     unsigned long upstream_count = server.upstreams ? listLength(server.upstreams) : 0;
     if (rdbSaveAuxFieldStrInt(rdb, "repl-masters-count", upstream_count) == -1) return -1;
@@ -1804,7 +1806,7 @@ static int rdbSaveMMUpstreamAuxFields(rio *rdb) {
             if (runtime == NULL || runtime->host == NULL) continue;
 
             sds auxkey = sdscatprintf(sdsempty(), "repl-runtime-%lu", runtime_id);
-            int repair_flags = (runtime->replay_fullsync_required ? 1 : 0) | (runtime->repair_pending ? 2 : 0);
+            int repair_flags = (runtime->replay_fullsync_required || runtime->replay_dropped_inflight > 0 ? 1 : 0) | (runtime->repair_pending ? 2 : 0);
             sds auxval = sdscatprintf(sdsempty(), "%s|%d|%llu|%llu|%llu|%llu|%llu|%d",
                                       runtime->host, runtime->port,
                                       runtime->replay_last_sent_id, runtime->replay_last_acked_id,

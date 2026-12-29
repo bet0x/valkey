@@ -401,5 +401,22 @@ mma_mesh 3 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-diver
             }
         }
     }
+
+    test "MM away: a writer that shuts down with frames that its queue dropped and that have no ACK repairs its peers after the restart" {
+        wait_for_condition 100 100 {[mma_origin_field $A $xid data_cover] > 0 && [mm_upstream_line_field $X {*}[mm_net_addr $net 0] repair_pending] == 0 && [mm_upstream_line_field $X {*}[mm_net_addr $net 1] repair_pending] == 0} else {fail "the repair did not end"}
+        $X config set save "3600 1"
+        $X config rewrite
+        mma_held_writes $X $net down 40
+        restart_server 0 true false
+        set X [srv 0 client]
+        assert_equal 40 [mma_count $X down:*]
+        mm_net_cut $net {2} {0 1} reject
+        after 500
+        foreach n [list $A $B] {assert_equal 0 [mma_count $n down:*]}
+        mm_net_heal $net
+        foreach n [list $A $B] {
+            wait_for_condition 200 100 {[mma_count $n down:*] == 40} else {fail "[mma_count $n down:*] of 40 keys"}
+        }
+    }
 }
 }
