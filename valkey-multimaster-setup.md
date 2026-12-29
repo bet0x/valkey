@@ -1374,8 +1374,9 @@ In doubt, the key stays on all nodes:
   multi-master off: its missing keys up to that time are not deletes.
   A merge brings the evicted keys back, also lists, with the writes that the node got after the eviction. A key that a
   partial write (`INCR`, `APPEND`, `HSET`, `SADD`, `XADD`) made again on such a node has only the newer part of the data:
-  in a merge the other node gives the older part. A `DEL` on
-  a node that evicted the key finds no key: it replies 0 and deletes nothing on the other nodes.
+  in a merge the other node gives the older part. A `DEL` or
+  `UNLINK` on a node that evicted the key replies 0 (the node does not have the key), but it deletes the key on the other
+  nodes. After the tombstone GC removed the state of the key, or for a key that the node never had, it deletes nothing.
 - A key that a peer deleted completely and that got a new element during the outage comes back with its old elements.
 - A key with an expire, or with a log of partial writes, whose last clock does not name a write of an origin.
 - A peer with an older version: no key is a delete without its tombstone. There a deleted key can come back on all nodes

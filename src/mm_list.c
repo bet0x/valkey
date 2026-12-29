@@ -1456,7 +1456,7 @@ void mmListKeyChanged(serverDb *db, robj *key, robj *old, robj *val, int flags, 
     sdsfree(mk);
 }
 
-/* A DEL or UNLINK that removed other keys (so it goes out) named this key, and the key does not exist here. A list
+/* A DEL or UNLINK that goes out (it removed other keys, or this node removed this key without a delete) named this key, and the key does not exist here. A list
  * state of the key gets the reset of a delete, as for a key that the command removed (mmListKeyChanged()): the peers
  * apply the delete to their list, so a list insert of another node that is older than the delete must not make the
  * key again here. */

@@ -430,3 +430,47 @@ start_server [list overrides $overrides] {
 }
 }
 }
+
+start_server [list tags {"repl external:skip"} overrides $mme_overrides] {
+start_server [list overrides $mme_overrides] {
+    test {MM evict: a DEL of a key that this node evicted deletes it on the peer, a DEL of another missing key sends nothing} {
+        set A [srv -1 client]
+        set P [srv 0 client]
+        mme_link $A $P
+        foreach cmd {del unlink multi} {
+            $P set s:$cmd 1
+            $P incr n:$cmd
+            $P hset h:$cmd f 1
+            $P sadd m:$cmd a b
+            $P zadd z:$cmd 1 a
+            $P xadd x:$cmd * f v
+            $P rpush l:$cmd a b
+        }
+        $P set stay 1
+        wait_for_condition 100 100 {[mme_same $A $P]} else {fail "no convergence"}
+        mme_remove $A eviction
+        foreach t {s n h m z x l} {
+            assert_equal 0 [$A del $t:del]
+            assert_equal 0 [$A unlink $t:unlink]
+        }
+        assert_equal 0 [$A del {*}[lmap t {s n h m z x l} {set _ $t:multi}]]
+        wait_for_condition 100 100 {[$P keys *] eq {stay}} else {fail "[$P keys *]"}
+        foreach t {s n h m z x l} {
+            foreach n [list $A $P] {assert_equal 1 [dict get [$n multimaster keyinfo $t:del] tombstone]}
+            assert_equal 0 [dict get [$A multimaster keyinfo $t:del] partial_clock]
+        }
+
+        # A tombstone, and a key that the node never had: no frame.
+        set dirty [status $A rdb_changes_since_last_save]
+        assert_equal 0 [$A del s:del l:unlink never]
+        assert_equal $dirty [status $A rdb_changes_since_last_save]
+        assert_equal "" [dict get [$A multimaster keyinfo never] origin]
+
+        $P rpush l:del new
+        foreach n [list $A $P] {$n config set mm-divergence-repair yes}
+        wait_for_condition 300 100 {[mme_same $A $P] && [$A dbsize] == 2} else {fail "A [$A keys *] P [$P keys *]"}
+        assert_equal new [$A lrange l:del 0 -1]
+        assert_equal {l:del stay} [lsort [$P keys *]]
+    }
+}
+}

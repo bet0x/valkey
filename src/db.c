@@ -971,9 +971,10 @@ void flushallCommand(client *c) {
     addReply(c, shared.ok);
 }
 
-/* This command implements DEL and UNLINK. */
+/* This command implements DEL and UNLINK. Multi-master: the peers can have a missing key that this node removed without
+ * a delete (an eviction), so its DEL goes to the peers and leaves a tombstone. The reply does not count the key. */
 void delGenericCommand(client *c, int lazy) {
-    int numdel = 0, j;
+    int numdel = 0, peerdel = 0, j;
 
     for (j = 1; j < c->argc; j++) {
         if (expireIfNeeded(c->db, c->argv[j], NULL, 0) == KEY_DELETED) {
@@ -990,9 +991,12 @@ void delGenericCommand(client *c, int lazy) {
             notifyKeyspaceEvent(NOTIFY_GENERIC, "del", c->argv[j], c->db->id);
             server.dirty++;
             numdel++;
+        } else if (!server.mm_local_removes && replicationMMKeyWasRemovedHere(c->db->id, c->argv[j])) {
+            server.dirty++;
+            peerdel++;
         }
     }
-    if (numdel && server.mm_list_tracking)
+    if ((numdel || peerdel) && server.mm_list_tracking)
         for (j = 1; j < c->argc; j++) mmListMissingKeyDeleted(c->db, c->argv[j]);
     addReplyLongLong(c, numdel);
 }
