@@ -1991,7 +1991,7 @@ static int rdbSaveMMInfoAuxFields(rio *rdb, int rdbflags, rdbSaveInfo *rsi) {
 
         while ((de = dictNext(&di)) != NULL && n < mvcc_count) {
             sds mvcc_key = dictGetKey(de);
-            uint64_t *clockp = dictGetVal(de);
+            uint64_t *clockp = replicationMMKeyClockEntryClock(de);
             if (mvcc_key == NULL || clockp == NULL || *clockp == 0) continue;
             if (!replicationMMRdbFilterKeep(mvcc_key)) continue;
             entries[n++] = (mvccPersistEntry){

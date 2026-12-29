@@ -3741,21 +3741,25 @@ static void mvccGcFeedReplicas(void);
 static void mvccGcFeedUpdate(void);
 static void mvccSlotStateCron(void);
 
-/* A tie-break in a key clock table: 0 (none), the compact form of "<origin>:<replay id>" (mvccTieCompact()), or a
- * pointer to a shared string (mvccTie) for each other tie-break. */
+/* A tie-break in a key clock table, in 63 bits: 0 (none), the compact form of "<origin>:<replay id>"
+ * (mvccTieCompact()), or a shared string (mvccTie) for each other tie-break. */
 typedef uint64_t mvccTieRef;
 
 /* One entry of a key clock table (server.mvcc_key_clock, and the key clock tables of a load): the key clock and the
  * tie-break of one composed key in one allocation, with the entry of the table (de: the key is the composed key in
- * name, the value points to clock), the hash of the composed key for the digest, and the composed key. has_clock: the
- * key has a key clock (the clock can be 0 in the tables of a load); tie: its tie-break (mvccTieShare()) or 0.
+ * name, the value is the clock: replicationMMKeyClockEntryClock()) and the composed key. has_clock: the key has a key
+ * clock (the clock can be 0 in the tables of a load); tie: its tie-break (mvccTieShare()) or 0.
  * An entry without a key clock and without a tie-break is removed. */
 typedef struct mvccKeyClockEntry {
-    dictEntry de;
-    uint64_t clock;
-    uint64_t key_hash;
-    mvccTieRef tie;
-    unsigned char has_clock;
+    union {
+        dictEntry de;
+        struct {
+            void *de_key;
+            uint64_t clock;
+        };
+    };
+    uint64_t has_clock : 1;
+    uint64_t tie : 63;
     char name[];
 } mvccKeyClockEntry;
 
@@ -10903,11 +10907,11 @@ typedef struct mvccTie {
  * memory than the clock. The string of the compact form (mvccTieStr()) has the same bytes as the tie-break, so the order
  * of the tie-breaks (strcmp()) and their hashes in the digests do not change. */
 #define MVCC_TIE_COMPACT 1ULL
-#define MVCC_TIE_ORIGIN_SHIFT 2
+#define MVCC_TIE_ORIGIN_SHIFT 1
 #define MVCC_TIE_ORIGIN_BITS 10
 #define MVCC_TIE_ORIGINS (1 << MVCC_TIE_ORIGIN_BITS)
 #define MVCC_TIE_ID_SHIFT (MVCC_TIE_ORIGIN_SHIFT + MVCC_TIE_ORIGIN_BITS)
-#define MVCC_TIE_ID_MAX (UINT64_MAX >> MVCC_TIE_ID_SHIFT)
+#define MVCC_TIE_ID_MAX ((1ULL << 52) - 1)
 
 /* The origins of the compact tie-breaks (id, without a NUL byte) and an open addressing table of their indexes (slot:
  * index + 1, 0 is free). An origin stays until the process ends. Main thread only. */
@@ -10953,9 +10957,14 @@ static mvccTieRef mvccTieCompact(const char *s, size_t len) {
     return id << MVCC_TIE_ID_SHIFT | (uint64_t)origin << MVCC_TIE_ORIGIN_SHIFT | MVCC_TIE_COMPACT;
 }
 
+/* The tie-break in a key clock table for the shared string t: its address without bit 0, which is always 0. */
+static mvccTieRef mvccTieRefOf(mvccTie *t) {
+    return (uintptr_t)t >> 1;
+}
+
 /* The shared string of a tie-break that has no compact form, else NULL. */
 static mvccTie *mvccTieShared(mvccTieRef ref) {
-    return ref & MVCC_TIE_COMPACT ? NULL : (mvccTie *)(uintptr_t)ref;
+    return ref & MVCC_TIE_COMPACT ? NULL : (mvccTie *)(uintptr_t)(ref << 1);
 }
 
 /* The string of a tie-break, or NULL if ref is 0. The string of a compact tie-break is written into buf. */
@@ -11016,16 +11025,16 @@ static mvccTieRef mvccTieShareLen(const char *s, size_t len) {
     mvccTieRef compact = mvccTieCompact(s, len);
     if (compact) return compact;
     mvccTie *t = mvcc_tie_last;
-    if (t && strlen(t->s) == len && !memcmp(s, t->s, len)) return mvccTieRetain((uintptr_t)t);
+    if (t && strlen(t->s) == len && !memcmp(s, t->s, len)) return mvccTieRetain(mvccTieRefOf(t));
     t = zmalloc(sizeof(*t) + len + 1);
     atomic_init(&t->refcount, 2);
     t->hash = siphash((const uint8_t *)s, len, mm_digest_seed);
     memcpy(t->s, s, len);
     t->s[len] = '\0';
     t->made_over = mvccTieBreakMadeOver(t->s);
-    mvccTieRelease((uintptr_t)mvcc_tie_last);
+    if (mvcc_tie_last) mvccTieRelease(mvccTieRefOf(mvcc_tie_last));
     mvcc_tie_last = t;
-    return (uintptr_t)t;
+    return mvccTieRefOf(t);
 }
 
 static mvccTieRef mvccTieShare(const char *s) {
@@ -11101,8 +11110,8 @@ int replicationMMKeyClockLoadAdd(dict *d, const char *mk, size_t len, uint64_t t
 
 /* Add a key clock of an RDB and its tie-break (tblen bytes; tb NULL: none) to the key clock table d of a load with one
  * lookup, as replicationMMKeyClockLoadAdd() and replicationMMKeyClockLoadTieBreak() do. *added is 1 if the key had no
- * clock in the load before. If term is not NULL it gets the digest term of the entry (mvccKcTerm()): the hashes of the
- * key and of the shared tie-break are already in the entry, so no hash of the key or of the tie-break is computed again.
+ * clock in the load before. If term is not NULL it gets the digest term of the entry (mvccKcTerm()): with the entry
+ * at hand it needs no other lookup.
  * Return 1 if the tie-break in the table is the tie-break of a fold ("~"). */
 int replicationMMKeyClockLoadEntry(dict *d, const char *mk, size_t len, uint64_t ts, const char *tb, size_t tblen, int *added, uint64_t *term) {
     mvccKeyClockEntry *e = mvccKcGet(d, mk, len);
@@ -11123,6 +11132,11 @@ int replicationMMKeyClockLoadEntry(dict *d, const char *mk, size_t len, uint64_t
 void replicationMMKeyClockLoadTieBreak(dict *d, const char *mk, size_t len, const char *tb, size_t tblen) {
     mvccKeyClockEntry *e = mvccKcGet(d, mk, len);
     mvccKcTakeTie(d, e, mvccTieShareLen(tb, tblen));
+}
+
+/* The key clock of a key clock table entry (iteration of the table, or dictFind()). */
+uint64_t *replicationMMKeyClockEntryClock(dictEntry *de) {
+    return &((mvccKeyClockEntry *)de)->clock;
 }
 
 /* The tie-break of a key clock table entry (iteration of the table, mvccTieStr()), or NULL. */
@@ -11156,9 +11170,7 @@ static mvccKeyClockEntry *mvccKcGet(dict *d, const char *mk, size_t len) {
         size_t keysize = sdsReqSize(len, type);
         e = zmalloc(sizeof(*e) + keysize);
         e->de.key = sdswrite(e->name, keysize, type, mk, len);
-        e->de.v.val = &e->clock;
         e->clock = 0;
-        e->key_hash = siphash((const uint8_t *)mk, len, mm_digest_seed);
         e->tie = 0;
         e->has_clock = 0;
         hashtableInsertAtPosition(d, e, &pos);
@@ -11251,10 +11263,10 @@ static uint64_t mvccKcTermOf(uint64_t key_hash, uint64_t clock, mvccTieRef tie) 
     return siphash((const uint8_t *)parts, sizeof(parts), mm_digest_seed);
 }
 
-/* The hash of the key clock entry e in the digest (mvccKcTermOf()), with the kept hash of the key and the
- * hash of the tie-break (mvccTieHash()). */
+/* The hash of the key clock entry e in the digest (mvccKcTermOf()), with the hash of the key and of the
+ * tie-break (mvccTieHash()). */
 static uint64_t mvccKcTerm(const mvccKeyClockEntry *e) {
-    return mvccKcTermOf(e->key_hash, e->has_clock ? e->clock : 0, e->tie);
+    return e->has_clock && e->clock ? mvccKcTermOf(mvccDigestKeyHash(e->de.key), e->clock, e->tie) : 0;
 }
 
 static int mvccIsFlushCommand(struct serverCommand *cmd) {
@@ -11449,8 +11461,7 @@ uint64_t replicationMVCCGetKeyClock(int dbid, robj *key) {
 }
 
 /* Set the clock of a key (not if ts is 0) and its tie-break (NULL removes it), and update the digest. The key has one
- * entry for its clock and its tie-break (one lookup), the entry keeps the hash of the key, and mvccTieHash() gives
- * the hash of the tie-break: the digest changes by the hash of the old and of the new entry. Return the key clock
+ * entry for its clock and its tie-break (one lookup), and the digest changes by the hash of the old and of the new entry. Return the key clock
  * of the key for its window in the epoch digest after the change (replicationMMKeyClockWindowClock()). */
 static uint64_t mvccSetKeyClockAndTieBreak(int dbid, robj *keyobj, uint64_t ts, const char *tie_break) {
     dict *d = server.mvcc_key_clock;
@@ -11461,9 +11472,10 @@ static uint64_t mvccSetKeyClockAndTieBreak(int dbid, robj *keyobj, uint64_t ts, 
     mvccKeyClockEntry *e = ts || tie_break ? mvccKcGet(d, key, sdslen(key)) : mvccKcFind(d, key);
     if (e == NULL) return 0;
     mvccTieRef tie = tie_break ? mvccTieShare(tie_break) : 0;
-    uint64_t old_h = mvccKcTerm(e);
+    uint64_t key_hash = mvccDigestKeyHash(key);
+    uint64_t old_h = mvccKcTermOf(key_hash, e->has_clock ? e->clock : 0, e->tie);
     uint64_t new_clock = ts ? ts : (e->has_clock ? e->clock : 0);
-    uint64_t new_h = mvccKcTermOf(e->key_hash, new_clock, tie);
+    uint64_t new_h = mvccKcTermOf(key_hash, new_clock, tie);
     if (old_h != new_h) {
         uint64_t new_window = (ts || e->has_clock) && !mvccTieMadeOver(tie) ? new_clock : 0;
         mmEpochKeyClockChange(key, sdslen(key), old_h, new_h, mvccKcWindow(e), new_window);
@@ -11873,7 +11885,7 @@ static int mmMergeKeyHold(int dbid, robj *keyobj) {
         dictEntry *pde = o && o->type != OBJ_STRING && mm_merge_rsi && mm_merge_rsi->mvcc_key_clock
                              ? dictFind(mm_merge_rsi->mvcc_key_clock, mk)
                              : NULL;
-        uint64_t *peer_clock = pde ? dictGetVal(pde) : NULL;
+        uint64_t *peer_clock = pde ? replicationMMKeyClockEntryClock(pde) : NULL;
         if (o && o->type != OBJ_STRING && (mm_merge_phase == MM_MERGE_PHASE_AUX || (peer_clock && *peer_clock)))
             level = MM_MERGE_HOLD_WRITES;
     }
@@ -12199,7 +12211,7 @@ void replicationMVCCMergeKeyEnd(void) {
         sds mk = mvccComposeKey(mm_merge_done_db, &keyobj);
         dictEntry *de = dictFind(rsi->mvcc_key_clock, mk);
         if (de) {
-            uint64_t *clockp = dictGetVal(de);
+            uint64_t *clockp = replicationMMKeyClockEntryClock(de);
             mvccMergePeerKeyClock(rsi, dictGetKey(de), clockp);
             if (clockp) *clockp = 0;
         }
@@ -12265,7 +12277,7 @@ static void mvccMergeRdbState(const rdbSaveInfo *rsi) {
     dictEntry *de;
     while ((de = dictNext(&di)) != NULL) {
         replicationMMMergeYield(1);
-        mvccMergePeerKeyClock(rsi, dictGetKey(de), dictGetVal(de));
+        mvccMergePeerKeyClock(rsi, dictGetKey(de), replicationMMKeyClockEntryClock(de));
     }
     mvccMergeFreeLoadedKeys();
     if (mvcc_merge_tomb_deleted)
@@ -14669,18 +14681,17 @@ uint64_t replicationMMKeyClockWindowClock(sds mk) {
 }
 
 static void mvccGcKeyClockScan(void *privdata, void *entry) {
-    const dictEntry *de = entry;
+    const mvccKeyClockEntry *e = entry;
     mvccGcScan *gc = privdata;
-    if (!((const mvccKeyClockEntry *)entry)->has_clock) return;
-    uint64_t *clockp = dictGetVal(de);
-    sds mvcc_key = dictGetKey(de);
+    if (!e->has_clock) return;
+    sds mvcc_key = e->de.key;
     uint64_t cutoff = gc->cutoff;
     if (gc->slot_cutoffs) {
         cutoff = gc->slot_cutoffs[mvccComposedKeySlot(mvcc_key)];
         if (gc->age_cutoff > cutoff) cutoff = gc->age_cutoff;
     }
-    if (clockp == NULL || *clockp >= cutoff) return;
-    if (mvccComposedKeyExists(mvcc_key) ? !mvccKcMadeOver(entry) : mvccGcKeepsTtlRegister(mvcc_key, cutoff)) return;
+    if (e->clock >= cutoff) return;
+    if (mvccComposedKeyExists(mvcc_key) ? !mvccKcMadeOver(e) : mvccGcKeepsTtlRegister(mvcc_key, cutoff)) return;
     gc->found++;
     if (!gc->count_only) listAddNodeTail(gc->victims, sdsdup(mvcc_key));
 }
@@ -15945,7 +15956,7 @@ static void mvccGcFeedReplicas(void) {
     while ((de = dictNext(di)) != NULL) {
         sds mvcc_key = dictGetKey(de);
         dictEntry *ce = server.mvcc_key_clock ? dictFind(server.mvcc_key_clock, mvcc_key) : NULL;
-        uint64_t *clockp = ce ? dictGetVal(ce) : NULL;
+        uint64_t *clockp = ce ? replicationMMKeyClockEntryClock(ce) : NULL;
         if (r.argc == 0) mvccStateRecordAddClock(&r);
         mvccStateRecordAddKey(&r, mvcc_key, clockp ? *clockp : 0);
         mvcc_gc_fed_keys++;
@@ -16022,7 +16033,7 @@ static void mvccAofWriteMarked(mvccStateRecord *r, int queued) {
     while ((de = dictNext(di)) != NULL) {
         sds mvcc_key = dictGetKey(de);
         dictEntry *ce = server.mvcc_key_clock ? dictFind(server.mvcc_key_clock, mvcc_key) : NULL;
-        uint64_t *clockp = ce ? dictGetVal(ce) : NULL;
+        uint64_t *clockp = ce ? replicationMMKeyClockEntryClock(ce) : NULL;
         if (r->argc == 0) mvccStateRecordAddClock(r);
         uint64_t base_ts;
         const char *base_origin;
@@ -16248,7 +16259,7 @@ void replicationMMSlotExportFeed(void) {
         uint64_t dbid_be;
         memcpy(&dbid_be, mvcc_key, sizeof(dbid_be));
         dictEntry *ce = server.mvcc_key_clock ? dictFind(server.mvcc_key_clock, mvcc_key) : NULL;
-        uint64_t *clockp = ce ? dictGetVal(ce) : NULL;
+        uint64_t *clockp = ce ? replicationMMKeyClockEntryClock(ce) : NULL;
         mvccStateRecord r = {0};
         mvccStateRecordAddClock(&r);
         mvccStateRecordAddKey(&r, mvcc_key, clockp ? *clockp : 0);
@@ -16633,7 +16644,7 @@ int replicationMMRewriteAof(rio *aof) {
         dictIterator *di = dictGetSafeIterator(server.mvcc_key_clock);
         dictEntry *de;
         while (ret == C_OK && (de = dictNext(di)) != NULL) {
-            uint64_t *clockp = dictGetVal(de);
+            uint64_t *clockp = replicationMMKeyClockEntryClock(de);
             if (clockp == NULL || *clockp == 0) continue;
             mvccStateRecordAddKey(&r, dictGetKey(de), *clockp);
             if (r.keys == MVCC_STATE_KEYS_PER_RECORD && mvccStateRioWrite(aof, &r) == C_ERR) ret = C_ERR;
@@ -16706,7 +16717,7 @@ int replicationMMSlotSnapshot(rio *aof, list *slot_ranges) {
         sds *keys = mvccSlotStateKeys(slot, &count);
         for (size_t j = 0; ret == C_OK && j < count; j++) {
             dictEntry *ce = server.mvcc_key_clock ? dictFind(server.mvcc_key_clock, keys[j]) : NULL;
-            uint64_t *clockp = ce ? dictGetVal(ce) : NULL;
+            uint64_t *clockp = ce ? replicationMMKeyClockEntryClock(ce) : NULL;
             if (r.argc == 0) mvccStateRecordAddClock(&r);
             mvccStateRecordAddKey(&r, keys[j], clockp ? *clockp : 0);
             if (r.keys == MVCC_STATE_KEYS_PER_RECORD && mvccStateRioWrite(aof, &r) == C_ERR) ret = C_ERR;
@@ -19309,7 +19320,7 @@ static int mvccMergeLoadedKeyFast(serverDb *db, sds key, robj *val, long long *e
     initStaticStringObject(keyobj, key);
     sds mk = mvccComposeKey(db->id, &keyobj);
     dictEntry *cde = dictFind(rsi->mvcc_key_clock, mk);
-    uint64_t *clockp = cde ? dictGetVal(cde) : NULL;
+    uint64_t *clockp = cde ? replicationMMKeyClockEntryClock(cde) : NULL;
     mvccBuildPeerOps(rsi);
     mvccBuildPeerMarks(rsi);
     mvccBuildPeerKeyElems(rsi);

@@ -2788,7 +2788,7 @@ struct valkeyServer {
     long long rreplay_pending_max_entries;                       /* Per-upstream pending replay frame queue cap. */
     long long mm_ops_max_entries;                                /* Limit of the entries of the partial write logs (0: no limit). */
     long long mm_ops_key_max_entries;                            /* Limit of the entries of the partial write log of one key (0: no limit). */
-    dict *mvcc_key_clock;                                        /* Key-level LWW clock and tie-break ("<uuid>:<id>") of each key, one entry for each key (replication.c). Key: binary(dbid)+key-bytes, Value: uint64_t* (the clock). */
+    dict *mvcc_key_clock;                                        /* Key-level LWW clock and tie-break ("<uuid>:<id>") of each key, one entry for each key (replication.c). Key: binary(dbid)+key-bytes, Value: the clock (replicationMMKeyClockEntryClock()). */
     uint64_t mvcc_clock;                                         /* Monotonic local logical clock used by replay frames. */
     int rreplay_exec_depth;                                      /* > 0 while the payload of an RREPLAY frame executes. */
     uint64_t mm_op_ts;                                           /* Clock that the next alsoPropagate() of a local write uses, or 0. */
@@ -5542,6 +5542,7 @@ extern dictType mvccKeyClockDictType;
 dict *replicationMMKeyClockTableCreate(int load);
 unsigned long replicationMMKeyClockCount(dict *d);
 unsigned long replicationMMKeyTieBreakCount(dict *d);
+uint64_t *replicationMMKeyClockEntryClock(dictEntry *de);
 const char *replicationMMKeyClockEntryTieBreak(dictEntry *de, mvccTieBuf *buf);
 int replicationMMKeyClockLoadAdd(dict *d, const char *mk, size_t len, uint64_t ts);
 void replicationMMKeyClockLoadTieBreak(dict *d, const char *mk, size_t len, const char *tb, size_t tblen);
