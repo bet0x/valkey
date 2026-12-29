@@ -10270,6 +10270,17 @@ static int mmEpochHeartbeatValueLink(valkeyUpstreamRuntime *runtime, const unsig
     return snprintf(buf, size, "%lld:%016llx:%016llx:%d", j, (unsigned long long)sethash, (unsigned long long)digest, flags);
 }
 
+/* The value of REPLCONF mm-clock for a peer node that this node removed as dead and that is back (spec 028): value with a
+ * clock of at most mm_dead_claim. The peer node lacks the frames of the time when it was removed until it merged from this
+ * node. Return the length, or 0 if the link uses value. */
+static int mmClusterDeadClaim(valkeyUpstreamRuntime *runtime, const char *value, char *buf, size_t size) {
+    if (!runtime->mm_dead) return 0;
+    char *rest;
+    unsigned long long clock = mmClockStrtoull(value, &rest);
+    if (clock <= runtime->mm_dead_claim) return 0;
+    return snprintf(buf, size, "%llu%s", (unsigned long long)runtime->mm_dead_claim, rest);
+}
+
 static void upstreamRuntimeSendClockHeartbeats(void) {
     if (!server.active_replica || !server.multi_master || server.upstream_runtime == NULL) {
         if (server.upstream_runtime && replicationMMClusterWriter())
@@ -10311,8 +10322,10 @@ static void upstreamRuntimeSendClockHeartbeats(void) {
         }
         upstreamRuntimeAnnounceFrom(runtime);
         upstreamRuntimeAnnounceOwnFrom(runtime);
-        const char *argv[] = {"REPLCONF", "mm-clock", value};
-        size_t lens[] = {8, 8, (size_t)value_len};
+        char dead[96];
+        int dead_len = mmClusterDeadClaim(runtime, value, dead, sizeof(dead));
+        const char *argv[] = {"REPLCONF", "mm-clock", dead_len ? dead : value};
+        size_t lens[] = {8, 8, (size_t)(dead_len ? dead_len : value_len)};
         queueUpstreamForwardCommand(runtime->link_client, 3, argv, lens);
         runtime->mm_clock_sent++;
         if (!runtime->mm_wallclock_unsupported) {
@@ -16578,7 +16591,7 @@ static void mvccGcKeyClockScan(void *privdata, void *entry) {
         if (gc->age_cutoff > cutoff) cutoff = gc->age_cutoff;
     }
     if (e->clock >= cutoff) return;
-    if (mvccComposedKeyExists(mvcc_key) ? !mvccKcMadeOver(e) || (!gc->slot_cutoffs && e->clock >= gc->cutoff)
+    if (mvccComposedKeyExists(mvcc_key) ? !mvccKcMadeOver(e) || e->clock >= gc->cutoff
                                         : mvccGcKeepsTtlRegister(mvcc_key, cutoff))
         return;
     gc->found++;
@@ -25987,6 +26000,7 @@ typedef struct mmPeerCluster {
     long long relay_progress_ms;
     mmFlowSource mm_flow;
     list *gone;
+    long long dead_read; /* Monotonic ms of the last read of CLUSTER NODES for mm-dead-node-timeout, 0: none. */
     int nodes_sent;
     sds nodes_reply;
     sds error;
@@ -26048,12 +26062,19 @@ static void mmClusterClaimFrames(list *frames, uint64_t *min, int *hold) {
     }
 }
 
+/* Return 1 if the peer node of runtime is removed as dead (mm-dead-node-timeout, spec 028) and its link is still down. It
+ * gets no frame of this node, and it merges from this node when it is back, so nothing waits for it. */
+static int upstreamRuntimeIsDead(valkeyUpstreamRuntime *runtime) {
+    return runtime->mm_dead == 1 && !upstreamRuntimeLinkIsUp(runtime);
+}
+
 /* Cluster mode: the clock of REPLCONF mm-clock (mmClusterHeartbeatClock()). A frame of this node waits for its ACK on
  * a link, or for a map in pc->moved, and -MMMOVED can send it to any other peer node later. So the clock is lower than
  * the clock of each such frame on all links, and not the clock of the next write. The claim does not move (it stays at
  * the last value) while frames of this node are lost and the repair is not complete (queue cap, a lost queue after a
  * restart, a sync request for lost frames): the peer nodes did not get the writes of these frames yet. The claim never
- * goes back. mmClusterClaimHold() returns 1 if the claim must not move, and gives the lowest clock of a waiting frame
+ * goes back. A peer node that is removed as dead does not hold the claim (upstreamRuntimeIsDead()).
+ * mmClusterClaimHold() returns 1 if the claim must not move, and gives the lowest clock of a waiting frame
  * in *minp (UINT64_MAX if there is none). */
 static int mmClusterClaimHold(uint64_t *minp) {
     uint64_t min = UINT64_MAX;
@@ -26063,6 +26084,7 @@ static int mmClusterClaimHold(uint64_t *minp) {
     listRewind(server.upstream_runtime, &li);
     while ((ln = listNext(&li)) != NULL) {
         valkeyUpstreamRuntime *runtime = listNodeValue(ln);
+        if (upstreamRuntimeIsDead(runtime)) continue;
         if (runtime->replay_fullsync_required || runtime->replay_dropped_inflight > 0 || runtime->repair_pending) hold = 1;
         mmClusterClaimFrames(runtime->replay_pending_frames, &min, &hold);
     }
@@ -26446,6 +26468,8 @@ sds replicationMMClusterSyncedAux(void) {
     return aux;
 }
 
+static void mmClusterDeadLoad(const rdbSaveInfo *rsi);
+
 /* Keep the synced origins of the RDB loaded at startup. mmClusterStartupRepair() uses them only if the RDB is the last
  * save before a shutdown. Also load the progress values of the convergence check of the RDB (mm-slot-applied) for the
  * slots of this node: they describe the loaded data. After the last save before a shutdown no merge runs at startup,
@@ -26458,6 +26482,7 @@ void replicationMMClusterApplyRdb(const rdbSaveInfo *rsi) {
     mm_proof_loaded = mmClusterProto() && rsi && rsi->mm_slot_proof_aux && !mmRdbIsForeign(rsi) ? sdsdup(rsi->mm_slot_proof_aux) : NULL;
     mmSlotAppliedMerge(rsi, 1);
     mmMeshLeftLoad(rsi);
+    mmClusterDeadLoad(rsi);
 }
 
 /* At startup, after the data is loaded. If the data is the last save before a shutdown, the synced origins of the RDB
@@ -26489,7 +26514,8 @@ static void mmClusterStartupRepair(void) {
 
 /* The repair after a restart or a promotion:
  * - 1: when each peer cluster has a map, ask each link to merge from this node (repair_pending)
- * - 2: wait until each link confirmed a merge, and the repair queue of this node is empty */
+ * - 2: wait until each link confirmed a merge, and the repair queue of this node is empty. A node that is removed as dead
+ *   merges when it is back. */
 static void mmClusterRepairStep(void) {
     if (server.mm_restart_repair == 1) {
         listIter li;
@@ -26515,7 +26541,7 @@ static void mmClusterRepairStep(void) {
     listNode *ln;
     listRewind(server.upstream_runtime, &li);
     while ((ln = listNext(&li)) != NULL)
-        if (((valkeyUpstreamRuntime *)listNodeValue(ln))->repair_pending) return;
+        if (((valkeyUpstreamRuntime *)listNodeValue(ln))->repair_pending && !upstreamRuntimeIsDead(listNodeValue(ln))) return;
     server.mm_restart_repair = 0;
     serverLog(LL_NOTICE, "Multi-master repair completed: this node merged from each peer node, and each peer node merged from this node.");
 }
@@ -27677,7 +27703,7 @@ static sds mmRelayClaimValue(valkeyUpstreamRuntime *runtime) {
     listRewind(server.upstream_runtime, &li);
     while ((ln = listNext(&li)) != NULL) {
         valkeyUpstreamRuntime *r = listNodeValue(ln);
-        if (r->mm_cluster == pc && (r->replay_fullsync_required || r->replay_dropped_inflight > 0 || r->repair_pending)) return NULL;
+        if (r->mm_cluster == pc && !upstreamRuntimeIsDead(r) && (r->replay_fullsync_required || r->replay_dropped_inflight > 0 || r->repair_pending)) return NULL;
     }
     dict *claims = dictCreate(&mmRelayClaimDictType);
     dictIterator *di = dictGetIterator(server.mm_origin_progress);
@@ -28007,12 +28033,15 @@ static void mmRelayGcClusterFree(mmRelayGcCluster *gc) {
 }
 
 /* Add the GC values of the owner of slot in the peer cluster of gc to src (mmRelayGcAddOwner()). Return 0 if the map
- * of the cluster is not known (the GC of the slot waits), else 1. */
+ * of the cluster is not known (the GC of the slot waits), else 1. An owner that is removed as dead adds no value to the
+ * cutoff of this node (skip NULL). In the value for a relay (skip set) it still holds the slot. */
 static int mmRelayGcClusterAdd(mmRelayGcSources *src, mmRelayGcCluster *gc, int slot, const mmPeerCluster *skip, monotime now) {
     mmPeerCluster *pc = gc->pc;
     if (pc->owner == NULL) return 0;
     int o = pc->owner[slot];
     if (o < 0 || o >= pc->nodes_count) return 1;
+    valkeyUpstreamRuntime *r = pc->nodes[o].runtime;
+    if (skip == NULL && r && r->mm_dead_gc && gc->progress[o] == NULL && upstreamRuntimeIsDead(r)) return 1;
     mmRelayGcAddOwner(src, pc, o, gc->sets[o], gc->progress[o], slot, gc->relays, skip, now);
     return 1;
 }
@@ -30372,7 +30401,7 @@ static uint64_t mmWriterCarried(const char *origin, int *hold) {
     listRewind(server.upstream_runtime, &li);
     while ((ln = listNext(&li)) != NULL) {
         valkeyUpstreamRuntime *runtime = listNodeValue(ln);
-        if (runtime->mm_cluster == NULL) continue;
+        if (runtime->mm_cluster == NULL || upstreamRuntimeIsDead(runtime)) continue;
         if (runtime->replay_fullsync_required || runtime->replay_dropped_inflight > 0 || runtime->repair_pending) *hold = 1;
         mmWriterCarriedFrames(runtime->replay_pending_frames, origin, &min, hold);
     }
@@ -31148,6 +31177,9 @@ static void mmPeerClusterStandaloneReply(mmPeerCluster *pc, sds role) {
     sdsfree(map);
 }
 
+static int mmClusterDeadReadDue(mmPeerCluster *pc);
+static void mmClusterDeadCheck(mmPeerCluster *pc, sds nodes);
+
 static void mmPeerClusterReadHandler(connection *conn) {
     mmPeerCluster *pc = connGetPrivateData(conn);
     char buf[PROTO_IOBUF_LEN];
@@ -31235,7 +31267,10 @@ static void mmPeerClusterReadHandler(connection *conn) {
         sds nodes = pc->nodes_reply;
         pc->nodes_reply = NULL;
         mmPeerClusterCloseConn(pc);
-        if (mmPeerClusterApplyMap(pc, reply, sdslen(reply), 0) == C_OK && nodes) mmPeerClusterCheckGone(pc, nodes);
+        if (mmPeerClusterApplyMap(pc, reply, sdslen(reply), 0) == C_OK && nodes) {
+            mmPeerClusterCheckGone(pc, nodes);
+            mmClusterDeadCheck(pc, nodes);
+        }
         sdsfree(nodes);
         sdsfree(reply);
         return;
@@ -31261,7 +31296,7 @@ static void mmPeerClusterConnected(connection *conn) {
     }
     req = sdscat(req, "*2\r\n$7\r\nCLUSTER\r\n$4\r\nMYID\r\n");
     pc->myid_sent = 1;
-    if (pc->probe < 0 && !pc->standalone_map && listLength(pc->gone) > 0) {
+    if (pc->probe < 0 && !pc->standalone_map && (listLength(pc->gone) > 0 || mmClusterDeadReadDue(pc))) {
         req = sdscat(req, "*2\r\n$7\r\nCLUSTER\r\n$5\r\nNODES\r\n");
         pc->nodes_sent = 1;
     }
@@ -45021,6 +45056,7 @@ typedef struct mmNodeLife {
 
 #define MM_DEAD_REFUSED_MAJORITY 1
 #define MM_DEAD_REFUSED_RECORD 2
+#define MM_DEAD_REFUSED_RELAY 4
 #define MM_DEAD_PROXY_MS 3000
 
 static dictType mmNodeLifeDictType = {
@@ -45032,7 +45068,9 @@ static dictType mmNodeLifeDictType = {
 
 static struct {
     dict *nodes;
-    dict *holds;         /* origin -> the clock from which the frames of a removed node must be here again (mmDeadHoldsUpdate()). */
+    dict *holds;         /* origin -> the clock from which the frames of a removed node must be here again (mmDeadHoldsUpdate()).
+                            Cluster mode: node ID -> mmDeadHold (mmClusterDeadHoldsUpdate()). */
+    int cluster;         /* 1 if holds is of cluster mode. */
     long long last;      /* The time of the last check, 0: none. */
     long long last_wall; /* The wall clock (ms) of the last check. */
     long long majority;  /* Since when this node sees a strict majority of the members without a break, 0: it does not. */
@@ -45246,6 +45284,323 @@ static void mmDeadRefuse(sds origin, mmNodeLife *n, int reason) {
                   origin, server.mm_dead_node_timeout);
 }
 
+/* ---- Removal of a dead node in cluster mode (spec 028, "Cluster mode") ----
+ * The hold of a removed node: clock is the time of the removal, gc is mm_dead_gc of its link, and left is the time (ms)
+ * since when the node is not the peer of a link, 0: it is. */
+typedef struct mmDeadHold {
+    uint64_t clock;
+    int gc;
+    long long left;
+} mmDeadHold;
+
+/* The holds of cluster mode: the holds of standalone mode go at the first use. */
+static dict *mmClusterDeadHolds(void) {
+    if (mm_dead.holds == NULL) mm_dead.holds = dictCreate(&mmNodeLifeDictType);
+    if (!mm_dead.cluster) dictEmpty(mm_dead.holds, NULL);
+    mm_dead.cluster = 1;
+    return mm_dead.holds;
+}
+
+/* The mm-dead-nodes AUX value: the removed nodes that can come back, "<node-id>:<clock>:<gc>,...", NULL if none. */
+sds replicationMMDeadNodesAux(void) {
+    if (!mmClusterProto() || !mm_dead.cluster || !mmDeadNodeHolds()) return NULL;
+    sds aux = sdsempty();
+    dictIterator *di = dictGetIterator(mm_dead.holds);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        mmDeadHold *h = dictGetVal(de);
+        aux = sdscatprintf(aux, "%s%s:%llu:%d", sdslen(aux) ? "," : "", (char *)dictGetKey(de), (unsigned long long)h->clock, h->gc);
+    }
+    dictReleaseIterator(di);
+    return aux;
+}
+
+/* Load the holds of the RDB of this node at startup: the clocks of elements stay for a removed node that is still away.
+ * The silence of the node counts again from the start. */
+static void mmClusterDeadLoad(const rdbSaveInfo *rsi) {
+    if (!mmClusterProto() || rsi == NULL || rsi->mm_dead_nodes_aux == NULL || mmRdbIsForeign(rsi)) return;
+    int count = 0;
+    sds *parts = sdssplitlen(rsi->mm_dead_nodes_aux, sdslen(rsi->mm_dead_nodes_aux), ",", 1, &count);
+    for (int i = 0; parts && i < count; i++) {
+        char *end;
+        if (sdslen(parts[i]) < CLUSTER_NAMELEN + 4 || parts[i][CLUSTER_NAMELEN] != ':') continue;
+        unsigned long long clock = strtoull(parts[i] + CLUSTER_NAMELEN + 1, &end, 10);
+        if (*end != ':' || (end[1] != '0' && end[1] != '1')) continue;
+        sds id = sdsnewlen(parts[i], CLUSTER_NAMELEN);
+        if (dictFind(mmClusterDeadHolds(), id)) {
+            sdsfree(id);
+            continue;
+        }
+        mmDeadHold *h = zcalloc(sizeof(*h));
+        h->clock = clock;
+        h->gc = end[1] == '1';
+        dictAdd(mm_dead.holds, id, h);
+    }
+    if (parts) sdsfreesplitres(parts, count);
+}
+
+/* Return 1 if the map read of pc must also get CLUSTER NODES: the link to a node of the map is down, and the last such read
+ * is older than a quarter of the window (mmDeadWindow()). */
+static int mmClusterDeadReadDue(mmPeerCluster *pc) {
+    long long now = (long long)(getMonotonicUs() / 1000);
+    if (server.mm_dead_node_timeout == 0 || !mmPeerClusterLinkDown(pc) || (pc->dead_read && now - pc->dead_read < mmDeadWindow() / 4)) return 0;
+    pc->dead_read = now;
+    return 1;
+}
+
+/* Return 1 if the field f of a CLUSTER NODES line (flen bytes, joined with ",") has the flag name. */
+static int mmClusterNodesHasFlag(const char *f, size_t flen, const char *name) {
+    size_t len = strlen(name);
+    const char *end = f + flen;
+    while (f < end) {
+        const char *c = memchr(f, ',', end - f);
+        if (c == NULL) c = end;
+        if ((size_t)(c - f) == len && !memcmp(f, name, len)) return 1;
+        f = c + 1;
+    }
+    return 0;
+}
+
+/* Take the state of the nodes of pc from the text of a CLUSTER NODES reply. A node is failed if its primaries agreed on it:
+ * the line has the flag "fail", which a node sets only after a majority of the primaries with slots reported it. That
+ * flag stays on a node that was cut off after it, so the node that answered must also see a strict majority of the
+ * primaries with slots now: connected and without "fail" or "fail?". An isolated primary is in the minority, and it then
+ * refuses writes. mm_dead_failed starts again after a read without this proof, and after a time without a read that is
+ * longer than the window. */
+static void mmClusterDeadCheck(mmPeerCluster *pc, sds nodes) {
+    mmResp r = {nodes, nodes + sdslen(nodes)};
+    char type;
+    long long num;
+    const char *text;
+    size_t len;
+    if (mmRespRead(&r, &type, &num, &text, &len) != C_OK || type != '$' || text == NULL) return;
+    int members = 0, live = 0;
+    unsigned char *failed = zcalloc(pc->nodes_count ? pc->nodes_count : 1);
+    const char *p = text, *end = text + len;
+    while (p < end) {
+        const char *eol = memchr(p, '\n', end - p);
+        if (eol == NULL) eol = end;
+        const char *field[9];
+        size_t flen[9];
+        int n = 0;
+        for (const char *f = p; n < 9 && f < eol; n++) {
+            const char *sp = memchr(f, ' ', eol - f);
+            if (sp == NULL) sp = eol;
+            field[n] = f;
+            flen[n] = sp - f;
+            f = sp + 1;
+        }
+        p = eol + 1;
+        if (n < 9 || flen[0] != CLUSTER_NAMELEN || flen[8] == 0 || field[8][0] == '[' || !mmClusterNodesHasFlag(field[2], flen[2], "master")) continue;
+        members++;
+        int fail = mmClusterNodesHasFlag(field[2], flen[2], "fail");
+        if (!fail && !mmClusterNodesHasFlag(field[2], flen[2], "fail?") &&
+            (mmClusterNodesHasFlag(field[2], flen[2], "myself") || (flen[7] == 9 && !memcmp(field[7], "connected", 9))))
+            live++;
+        for (int i = 0; fail && i < pc->nodes_count; i++)
+            if (!memcmp(pc->nodes[i].id, field[0], CLUSTER_NAMELEN)) failed[i] = 1;
+    }
+    long long now = (long long)(getMonotonicUs() / 1000);
+    mm_dead.live = live;
+    mm_dead.members = members;
+    for (int i = 0; i < pc->nodes_count; i++) {
+        valkeyUpstreamRuntime *runtime = pc->nodes[i].runtime;
+        if (runtime == NULL) continue;
+        if (!failed[i] || live * 2 <= members || upstreamRuntimeLinkIsUp(runtime)) {
+            runtime->mm_dead_failed = 0;
+            continue;
+        }
+        if (runtime->mm_dead_failed == 0 || now - runtime->mm_dead_failed_at > mmDeadWindow()) runtime->mm_dead_failed = now;
+        runtime->mm_dead_failed_at = now;
+    }
+    zfree(failed);
+}
+
+/* Return 1 if the GC by progress can go on without the peer node of runtime: it is a node of a full mesh of clusters, no
+ * relay (008 C14). A node of a cluster behind a relay can have older frames and data of the slots of the dead node, and
+ * this node cannot see it. The relay claims of the node come with its heartbeats, so without a heartbeat in this process
+ * it is not known if it relays. A hold with gc is from a removal before a restart, which had the proof. */
+static int mmClusterDeadNoRelay(mmPeerCluster *pc, valkeyUpstreamRuntime *runtime, const mmDeadHold *hold) {
+    mmOriginProgress *dead = runtime->peer_origin_id ? mmOriginProgressLookup(runtime->peer_origin_id, 0) : NULL;
+    if (!(hold && hold->gc) && (dead == NULL || !dead->direct || !dead->heartbeat)) return 0;
+    for (int i = 0; i < pc->nodes_count; i++) {
+        valkeyUpstreamRuntime *r = pc->nodes[i].runtime;
+        if (r == NULL || r->peer_origin_id == NULL) continue;
+        if (mmRelayClaimsForeign(mmRelayClaimSetOf(r->peer_origin_id), pc)) return 0;
+        listIter li;
+        listNode *ln;
+        listRewind(server.mm_peer_clusters, &li);
+        while ((ln = listNext(&li)) != NULL)
+            if (listNodeValue(ln) != pc && mmClusterRelaysOrigin(r->peer_origin_id, listNodeValue(ln))) return 0;
+    }
+    return 1;
+}
+
+/* Return 1 if the peer node of runtime owns a slot of this node in the map of pc. */
+static int mmClusterOwnsMySlot(mmPeerCluster *pc, valkeyUpstreamRuntime *runtime) {
+    unsigned char own[CLUSTER_SLOTS / 8];
+    mmClusterOwnSlots(own);
+    for (int slot = 0; slot < CLUSTER_SLOTS; slot++)
+        if ((own[slot / 8] & (1 << (slot % 8))) && pc->owner[slot] >= 0 && pc->nodes[pc->owner[slot]].runtime == runtime) return 1;
+    return 0;
+}
+
+static void mmClusterDeadRefuse(valkeyUpstreamRuntime *runtime, int reason) {
+    if (runtime->mm_dead_refused & reason) return;
+    runtime->mm_dead_refused |= reason;
+    mm_dead.refused++;
+    if (reason == MM_DEAD_REFUSED_MAJORITY)
+        serverLog(LL_WARNING, "Peer node %s:%d is silent for mm-dead-node-timeout (%d seconds), but this node does not remove it: a majority of the primaries of its cluster does not report it as failed (a cluster of less than 3 primaries, or the complete cluster does not answer). If its cluster is gone, remove the cluster from multi-master-peers.",
+                  runtime->host, runtime->port, server.mm_dead_node_timeout);
+    else
+        serverLog(LL_WARNING, "Peer node %s:%d is removed as dead, but the GC by progress still waits for it: a cluster relays the frames of another cluster, or this process got no heartbeat of the node. The tombstones go by mvcc-tombstone-max-age.",
+                  runtime->host, runtime->port);
+}
+
+/* Remove the dead peer node of runtime. Its queue goes, and the claim of this node does not wait for it: it merges from
+ * this node when it is back (replay_fullsync_required). If no relay is in use, the progress of its origin and its synced
+ * mark also go, so the GC by progress goes on. Its next heartbeat makes the progress again, and then the GC waits for a
+ * first contact merge from it. The hold keeps the clocks of elements until this node has its writes. */
+static void mmClusterDeadRemove(mmPeerCluster *pc, valkeyUpstreamRuntime *runtime, long long silent) {
+    mmDeadHold *h = dictFetchValue(mmClusterDeadHolds(), runtime->mm_node_id);
+    int gc = mmClusterDeadNoRelay(pc, runtime, h);
+    if (h == NULL) {
+        h = zcalloc(sizeof(*h));
+        dictAdd(mm_dead.holds, sdsdup(runtime->mm_node_id), h);
+    }
+    h->clock = (uint64_t)ustime();
+    h->gc = gc;
+    if (runtime->mm_dead == 0) runtime->mm_dead_claim = mm_cluster_claim;
+    serverLog(LL_WARNING, "Peer node %s:%d (node %s, origin %s) is removed as dead (mm-dead-node-timeout): this node got no sign of it for %lld seconds, and %d of %d primaries of its cluster are live and report it as failed. Its address stays: if the node comes back, it is a member again.",
+              runtime->host, runtime->port, runtime->mm_node_id, runtime->peer_origin_id ? runtime->peer_origin_id : "not known",
+              silent / 1000, mm_dead.live, mm_dead.members);
+    if (mmClusterOwnsMySlot(pc, runtime)) {
+        runtime->replay_fullsync_required = 1;
+        upstreamRuntimeEndCoverRuns(runtime);
+        upstreamRuntimeQueueStop(runtime);
+        mmProofOwnFramesLost();
+    }
+    runtime->mm_dead = 1;
+    runtime->mm_dead_gc = gc;
+    mm_dead.removed++;
+    snprintf(mm_dead.last_removed, sizeof(mm_dead.last_removed), "%s", runtime->peer_origin_id ? runtime->peer_origin_id : runtime->mm_node_id);
+    mmOriginProgress *p = runtime->peer_origin_id ? mmOriginProgressLookup(runtime->peer_origin_id, 0) : NULL;
+    if (!gc)
+        mmClusterDeadRefuse(runtime, MM_DEAD_REFUSED_RELAY);
+    else if (p)
+        mmClusterDropOrigin(runtime->peer_origin_id, p, "its node is removed as dead");
+}
+
+/* End the holds of cluster mode:
+ * - the node is back: it merged from this node, and this node merged from it and has its frames from before the hold
+ * - the node is not the peer of a link for repl-timeout seconds (its slots have new owners, or its cluster left
+ *   multi-master-peers), and this node merged from each owner that is not dead */
+static void mmClusterDeadHoldsUpdate(long long now) {
+    if (!mm_dead.cluster || !mmDeadNodeHolds()) return;
+    int settled = mm_repair_queue == NULL || listLength(mm_repair_queue) == 0;
+    listIter li;
+    listNode *ln;
+    listRewind(server.mm_peer_clusters, &li);
+    while ((ln = listNext(&li)) != NULL)
+        if (((mmPeerCluster *)listNodeValue(ln))->owner == NULL) settled = 0;
+    listRewind(server.upstream_runtime, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        valkeyUpstreamRuntime *r = listNodeValue(ln);
+        if (!r->mm_writer && !upstreamRuntimeIsDead(r) && (r->peer_origin_id == NULL || !mmClusterSyncedHas(r->peer_origin_id))) settled = 0;
+    }
+    dictIterator *di = dictGetSafeIterator(mm_dead.holds);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        mmDeadHold *h = dictGetVal(de);
+        valkeyUpstreamRuntime *runtime = NULL;
+        listRewind(server.upstream_runtime, &li);
+        while (runtime == NULL && (ln = listNext(&li)) != NULL) {
+            valkeyUpstreamRuntime *r = listNodeValue(ln);
+            if (r->mm_node_id && !strcasecmp(r->mm_node_id, dictGetKey(de))) runtime = r;
+        }
+        if (runtime) {
+            mmOriginProgress *p = runtime->peer_origin_id ? mmOriginProgressLookup(runtime->peer_origin_id, 0) : NULL;
+            h->left = 0;
+            if (runtime->mm_dead || !upstreamRuntimeLinkIsUp(runtime) || !settled || p == NULL || p->gap || p->clock < h->clock) continue;
+        } else {
+            if (h->left == 0 || !settled) h->left = now;
+            if (now - h->left <= (long long)server.repl_timeout * 1000) continue;
+        }
+        dictDelete(mm_dead.holds, dictGetKey(de));
+    }
+    dictReleaseIterator(di);
+}
+
+/* Each second, for the protocol of peer clusters. Return 0 without it. Remove a peer node that is dead for its own cluster:
+ * - its link is down, no link of it is connected, and no frame, heartbeat or relay claim of it came for
+ *   mm-dead-node-timeout seconds
+ * - in all that time each read of CLUSTER NODES gave the proof of mmClusterDeadCheck(), with no break longer than the window
+ * All times are monotonic and in memory, so a restart, a stop of this process longer than the window, and a cut to
+ * the other cluster start them again. The proof comes from the cluster of the dead node, so each node that links to it
+ * decides alone, and the GC cutoff of a slot (mmClusterSlotGcCutoffs()) still waits for each other owner of the slot. */
+static int mmClusterDeadCron(void) {
+    if (!mmClusterProto()) {
+        if (mm_dead.cluster && mm_dead.holds) dictEmpty(mm_dead.holds, NULL);
+        mm_dead.cluster = 0;
+        return 0;
+    }
+    if (mm_dead.nodes) dictEmpty(mm_dead.nodes, NULL);
+    mm_dead.silent = 0;
+    if (!mmClusterActive() || server.upstream_runtime == NULL || server.mm_peer_clusters == NULL) {
+        if (server.primary_host && mm_dead.holds) dictEmpty(mm_dead.holds, NULL);
+        mm_dead.last = mm_dead.majority = 0;
+        mm_dead.live = mm_dead.members = 0;
+        return 1;
+    }
+    long long now = (long long)(getMonotonicUs() / 1000), window = mmDeadWindow(), timeout = (long long)server.mm_dead_node_timeout * 1000;
+    int stopped = mm_dead.last && now - mm_dead.last > window, down = 0;
+    mm_dead.last = now;
+    listIter li;
+    listNode *ln;
+    listRewind(server.upstream_runtime, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        valkeyUpstreamRuntime *runtime = listNodeValue(ln);
+        mmPeerCluster *pc = runtime->mm_cluster;
+        if (upstreamRuntimeLinkIsUp(runtime)) {
+            if (runtime->mm_dead == 1) {
+                serverLog(LL_NOTICE, "Peer node %s:%d was removed as dead and is back: it is a member again.", runtime->host, runtime->port);
+                runtime->mm_dead = 2;
+            }
+            if (runtime->mm_dead == 2 && !runtime->repair_pending && !runtime->replay_fullsync_required) runtime->mm_dead = 0;
+            runtime->mm_dead_gc = runtime->mm_dead_refused = 0;
+            runtime->mm_dead_silent = runtime->mm_dead_failed = 0;
+            continue;
+        }
+        if (pc == NULL || runtime->mm_writer || runtime->mm_node_id == NULL || pc->owner == NULL ||
+            mmPeerClusterNodeOfId(pc->nodes, pc->nodes_count, runtime->mm_node_id) < 0)
+            continue;
+        down = 1;
+        sds origin = runtime->peer_origin_id;
+        mmOriginProgress *p = origin ? mmOriginProgressLookup(origin, 0) : NULL;
+        int sign = stopped || runtime->mm_dead_silent == 0 || (origin && mmPeerLinkOf(origin)) ||
+                   (p && (p->relays > 0 || p->updated != runtime->mm_dead_updated || p->direct_ms != runtime->mm_dead_direct));
+        if (p) {
+            runtime->mm_dead_updated = p->updated;
+            runtime->mm_dead_direct = p->direct_ms;
+        }
+        if (sign) {
+            runtime->mm_dead_silent = now;
+            runtime->mm_dead_failed = 0;
+        }
+        if (runtime->mm_dead == 1 || timeout == 0 || now - runtime->mm_dead_silent < timeout) continue;
+        int failed = runtime->mm_dead_failed != 0 && now - runtime->mm_dead_failed_at <= window;
+        if (failed && now - runtime->mm_dead_failed >= timeout) {
+            mmClusterDeadRemove(pc, runtime, now - runtime->mm_dead_silent);
+            continue;
+        }
+        mm_dead.silent++;
+        if (!failed) mmClusterDeadRefuse(runtime, MM_DEAD_REFUSED_MAJORITY);
+    }
+    if (!down) mm_dead.live = mm_dead.members = 0;
+    mmClusterDeadHoldsUpdate(now);
+    return 1;
+}
+
 /* Each second: remove the nodes that are dead for the mesh (spec 028). A record travels over each link in both directions,
  * with all other records of the sender, and each live node gives its own record a new version each second. So a new
  * record of node X shows that X lives, and the records that came with it show each sign that X knew then: its links that
@@ -45257,8 +45612,9 @@ static void mmDeadRefuse(sds origin, mmNodeLife *n, int reason) {
  * - its record had the mark beacon: the record of an older version does not change while the node lives
  * A restart loses these times. A stop of the process, or a step of the wall clock or a sleep of the host, longer than
  * the window starts them again. Two nodes can remove the same node at the same time: the two records are equal, and the
- * higher version stays. Not in cluster mode: it has no link state. */
+ * higher version stays. Cluster mode has no link state: mmClusterDeadCron(). */
 static void mmDeadNodeCron(void) {
+    if (mmClusterDeadCron()) return;
     if (!server.active_replica || !server.multi_master || mmClusterProto() || mm_lsdb == NULL || server.upstream_runtime == NULL) {
         if (mm_dead.nodes) dictEmpty(mm_dead.nodes, NULL);
         if (mm_dead.holds) dictEmpty(mm_dead.holds, NULL);

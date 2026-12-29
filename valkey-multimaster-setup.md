@@ -1469,8 +1469,45 @@ Two differences after the removal:
   tells the reason.
 - `mm_dead_node_can_return`: removed nodes that did not come back.
 
-In cluster mode there is no link state, so no node is removed. There the progress of a node that is gone stays until
-`mvcc-tombstone-max-age`, or until its peer cluster removes it.
+#### In cluster mode
+
+If a replica takes over, or if `CLUSTER FORGET` removes a node that has no slots, the peer clusters stop to wait for the
+old node some time after `repl-timeout` (10.1). `mm-dead-node-timeout` is for the other case: a primary fails, no replica takes
+over, and its slots stay with it. Until its removal it costs this:
+
+- The tombstones of its slots stay, in all clusters.
+- The nodes with a link to it keep a queue for it. The clock that these nodes send to all other nodes stops, so
+  the tombstones of other slots also stay.
+- A new primary that must also reach the dead node does not complete its repair (`mm_restart_repair:2`).
+
+Cluster mode has no link state. The proof comes from the cluster of the silent node. A node removes a primary of a peer
+cluster only if both conditions are true for the full time:
+
+- This node got no sign of it: no link in the two directions, no frame, no heartbeat, no relay claim.
+- Each read of `CLUSTER NODES` from the peer cluster shows the primary with the flag `fail`, and shows more than half of
+  the primaries with slots connected and not failed. An isolated primary refuses writes, because it does not see that
+  majority. This node reads it at least each 15 seconds while a link is down. If it gets no answer for longer than a
+  quarter of the timeout (4 to 60 seconds), the time starts again.
+
+Each node with a link to the dead node decides alone. The tombstones of a slot go when all other owners of the slot
+agree. The removed node keeps its slots and its address. When it comes back, it is a member again: it merges from the
+owners of its slots, they merge from it, and its writes stay. The two differences after the removal (above) are also
+true here.
+
+Not removed (`mm_dead_node_refused`, the log tells the reason):
+
+| Case | What to do |
+| --- | --- |
+| A complete peer cluster is silent. It can be alive behind a network cut | If it is gone, remove it from `multi-master-peers` on all nodes |
+| A primary of a cluster with 1 or 2 primaries, or a standalone peer node | As above, or start the node again |
+| More than half of the primaries of a cluster failed | Repair that cluster |
+| Clusters in a chain (a cluster relays): the node is removed and its queue goes, but the tombstones of its slots go only by `mvcc-tombstone-max-age` | Give its slots to another node |
+| After a restart or a failover of this node while the other node was already down: as in a chain, because this process does not know if the node relays | Give its slots to another node |
+
+In cluster mode `mm_dead_node_members` and `mm_dead_node_live_members` are the primaries with slots, and the live ones,
+in the last read of `CLUSTER NODES` for a link that is down (0: no such link). `mm_status` stays `degraded` while the node
+is away. `MULTIMASTER FORGET` does not operate in cluster mode. If the node is gone for good, give its slots to another node
+of its cluster. That also ends `mm_dead_node_can_return`.
 
 ### Old origin IDs
 

@@ -2071,6 +2071,16 @@ typedef struct valkeyUpstreamRuntime {
     int mm_carry_hold;                           /* Writer link: the node lost frames for a peer cluster and its repair is not complete. */
     uint64_t mm_carry_min;                       /* Writer link: the lowest clock of a frame of this node that the node did not deliver to each peer cluster, 0 if none. */
     sds mm_node_id;                              /* Cluster mode: the node ID of the peer node in the slot map of its peer cluster, NULL if not known. */
+    int mm_dead;                                 /* Cluster mode: 1 if this node removed the peer node as dead (mm-dead-node-timeout), 2: its link
+                                                    is up again and it did not merge from this node yet. */
+    int mm_dead_gc;                              /* The GC by progress does not wait for the removed peer node. */
+    int mm_dead_refused;                         /* The reasons why the peer node was not removed, in the log already. */
+    uint64_t mm_dead_claim;                      /* The highest claim (REPLCONF mm-clock) for the removed peer node until it merged from this node. */
+    long long mm_dead_silent;                    /* Monotonic ms of the last sign of the peer node while its link is down, 0: the link is up. */
+    long long mm_dead_updated;                   /* The fields updated and direct_ms of the progress of the peer node at the last check. */
+    long long mm_dead_direct;
+    long long mm_dead_failed;                    /* Monotonic ms since when each read of CLUSTER NODES shows the peer node as failed, 0: none. */
+    long long mm_dead_failed_at;                 /* Monotonic ms of the last such read. */
     mmFlowSource mm_flow;                        /* Multi-master flow control: the frames of the queue without ACK. */
     list *relay_wait;                            /* Frames of other origins of a removed upstream that wait for room in the queue. */
     int relay_hold;                              /* 1 while the queue is near rreplay-pending-max-entries and the links that relay frames wait. */
@@ -2120,6 +2130,7 @@ typedef struct rdbSaveInfo {
     sds mm_slot_proof_aux;                         /* mm-slot-proof AUX value (replicationMMSlotProofAux()). */
     sds mm_cluster_synced_aux;                     /* mm-cluster-synced AUX value: "<origin>,<origin>,...". */
     sds mm_mesh_left_aux;                          /* mm-mesh-left AUX value: "*" or "<origin>:<drop-time>,...". */
+    sds mm_dead_nodes_aux;                         /* mm-dead-nodes AUX value: "<node-id>:<clock>:<gc>,..." (cluster mode). */
     sds mm_slot_applied_aux;                       /* mm-slot-applied AUX value: the replay ids of each origin and slot. */
     list *mvcc_elems_aux;                          /* mvcc-elems-N AUX values (sds), element clocks of one key each. */
     list *mm_list_aux;                             /* mm-list-N AUX values (sds): u32 length, key, list state (mm_list.c). */
@@ -4281,6 +4292,7 @@ sds replicationMMClusterSyncedAux(void);
 sds replicationMMSlotProofAux(void);
 void replicationMMSlotGained(int slot);
 sds replicationMMMeshLeftAux(void);
+sds replicationMMDeadNodesAux(void);
 sds replicationMMSlotAppliedAux(void);
 void replicationMMClusterApplyRdb(const rdbSaveInfo *rsi);
 void replicationMMAofFeed(void);
