@@ -1620,7 +1620,9 @@ static int upstreamRuntimeRefLinkUp(const valkeyUpstreamRuntime *runtime) {
  * this node (upstreamRuntimeTakesRef()), the stream of this node brings the payload. MM_REF_VIA: the peer told with
  * +MMREFVIA that the stream of its primary V brings the frames of this node, and V is an upstream of this node with a
  * link up, so V processes the frame and puts it into its stream; the peer gets a reference frame that names V.
- * MM_REF_FULL: the payload. A via node that the flow control finds stalled (no sign on any link for 2 s) is not used.
+ * MM_REF_FULL: the payload. A via node that the flow control finds stalled (no sign on any link for 2 s) is not used, and
+ * a via node on which multi-master is not active (mm_inactive_refused): its stream is only a copy of the stream of its
+ * primary, so it does not bring the frames of this node.
  * A chain of via nodes must end at a node that gets the payload from this node (MM_REF_FULL or
  * MM_REF_SELF): in a cycle of via nodes (the primaries of the peers make a loop that does not hold this node) the node
  * with the lowest origin ID gets the payload, else no node of the cycle would process the frame. */
@@ -1643,7 +1645,7 @@ static void mmRefPlan(void) {
         if (rt[i]->mm_ref_mode != MM_REF_FULL || rt[i]->mm_ref_via[0] == '\0' || !upstreamRuntimeRefLinkUp(rt[i])) continue;
         for (int j = 0; j < n; j++) {
             if (j != i && rt[j]->peer_origin_id && !strcasecmp(rt[j]->peer_origin_id, rt[i]->mm_ref_via) &&
-                upstreamRuntimeRefLinkUp(rt[j]) && !mmFlowPeerStalled(rt[j]->peer_origin_id)) {
+                upstreamRuntimeRefLinkUp(rt[j]) && !rt[j]->mm_inactive_refused && !mmFlowPeerStalled(rt[j]->peer_origin_id)) {
                 via[i] = j;
                 state[i] = 0;
                 break;
@@ -1685,8 +1687,8 @@ static void upstreamRuntimeSendViaRefNow(valkeyUpstreamRuntime *runtime, rreplay
     sdsfree(frame);
 }
 
-/* The via node with origin ID via may not bring the frames of this node to its replicas: its link stopped, or it is
- * stalled. A forward link that has a reference frame without ACK through it closes (mmRefViaDrop()), so this node
+/* The via node with origin ID via may not bring the frames of this node to its replicas: its link stopped, it is
+ * stalled, or multi-master is not active on it. A forward link that has a reference frame without ACK through it closes (mmRefViaDrop()), so this node
  * sends its frames without ACK again in full, and the peer does not wait for a stream that may not bring them. */
 static void mmRefViaLost(const char *via) {
     if (via == NULL || server.upstream_runtime == NULL) return;
@@ -1731,7 +1733,7 @@ static void mmRefViaDrop(void) {
             r->mm_ref_drop = 0;
             if (r->link_client == NULL) continue;
             mm_ref_via_drops++;
-            serverLog(LL_NOTICE, "The link of the via node of upstream %s:%d stopped with reference frames without ACK. The link closes; this node sends the frames again in full.",
+            serverLog(LL_NOTICE, "The via node of upstream %s:%d can not bring its reference frames without ACK (its link stopped, it is stalled, or multi-master is not active on it). The link closes; this node sends the frames again in full.",
                       r->host ? r->host : "?", r->port);
             disconnectUpstreamForwardingLink(r, 1);
         }
@@ -2623,12 +2625,15 @@ static void mmClusterUnlinkPeerReply(valkeyUpstreamRuntime *runtime, const char 
  * option" instead. The link takes the option as not supported until its next link, as for an older version, but it keeps
  * its merge requests: they go again on the next link. The upstream closes the forward links of its peers when
  * multi-master gets active on it again (mmPeerLinksActiveAgain()), so each link connects again and sends its handshake,
- * heartbeats and requests to it. Not the refusal of a writer link, which has its own rules (mmWriterRefused()). */
+ * heartbeats and requests to it. Its stream does not bring the frames of this node any more, so the links with reference
+ * frames through it close (mmRefViaLost()). Not the refusal of a writer link, which has its own rules (mmWriterRefused()). */
 static int upstreamRuntimeRefusalInactive(valkeyUpstreamRuntime *runtime, const char *line) {
     if (strstr(line, " is valid only on a multi-master ") == NULL || strstr(line, "mm-writer")) return 0;
-    if (!runtime->mm_inactive_refused)
+    if (!runtime->mm_inactive_refused) {
         serverLog(LL_NOTICE, "Upstream %s:%d is not multi-master active now (%s). The link connects again when multi-master gets active on the upstream.",
                   runtime->host ? runtime->host : "?", runtime->port, line);
+        mmRefViaLost(runtime->peer_origin_id);
+    }
     runtime->mm_inactive_refused = 1;
     return 1;
 }
