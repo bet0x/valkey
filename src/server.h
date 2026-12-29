@@ -1468,6 +1468,7 @@ typedef struct ClientReplicationData {
     int mm_data_from_set;                    /* 1 after REPLCONF mm-data-from on this link. */
     int mm_data_from_fresh;                  /* 1 if the data-from clock of this link counts the frames that this process applied (mm-data-fresh). */
     dict *mm_data_tags;                      /* The process tag of each origin of the sender of this link (REPLCONF mm-data-tags, PSYNC MM-DATA-TAGS). */
+    uint64_t mm_data_tag_gen;                /* The gen of the own tag that this forward link of an origin told last, 0 if none. */
     int mm_data_tag_seen;                    /* 1 if this forward link of an origin told the tag of its process (REPLCONF mm-data-tag, mmDataTagLinkEnsure()). */
     list *mm_held_replies;                   /* Peer link: the ACKs that wait for their frames to apply, in order. */
     long long mm_ref_wait_ms;                /* Peer link: monotonic time (ms) when its reference frame started to wait, 0 if none. */
@@ -1985,6 +1986,7 @@ typedef struct valkeyUpstreamRuntime {
     unsigned long long own_from;                 /* The first own replay id from which each own frame goes on this link with an ACK (a queue drop raises it). */
     unsigned long long own_from_sent;            /* The last value of REPLCONF mm-from on the current link, 0 if none. */
     uint64_t own_data_from;                      /* Highest clock of an own frame that is not in the queue of this link and goes on it no more (ACK, drop, before the entry). */
+    uint64_t link_frame_clock;                   /* mm_frame_clock when the current forward link connected. */
     int own_data_from_announce;                  /* 1 if REPLCONF mm-data-from must go before the next frame (a new link, own frames lost). */
     int mm_data_from_unsupported;                /* 1 if this upstream replied with an error to REPLCONF mm-data-from or mm-data-clock. Reset on each new link. */
     unsigned long long mm_data_fresh_boot;       /* The process of the upstream that asked for a data-from clock without its lost ACKs (+MMDATAFRESH), 0: none. */

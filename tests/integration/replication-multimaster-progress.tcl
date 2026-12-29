@@ -3103,3 +3103,191 @@ start_server [list overrides $mm_drop_overrides] {
     }
 }
 }
+
+# The data cover of an origin that starts empty with a configured origin ID (it can have had an earlier process), or whose
+# upstream starts so, moves with its forward link from the start, also if the origin takes writes before that start is
+# complete. DEBUG MM-REPAIR-PAUSE stops the merges into the upstream, so only the link can move the data cover.
+set mm_fresh_overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}
+start_server [list tags {"repl external:skip"} overrides $mm_fresh_overrides] {
+start_server [list overrides $mm_fresh_overrides] {
+start_server [list overrides [concat $mm_fresh_overrides {multi-master-origin-id 5830000000000000000000000000000000000003}]] {
+    set N1 [srv -2 client]
+    set N1_host [srv -2 host]
+    set N1_port [srv -2 port]
+    set N2 [srv -1 client]
+    set N2_host [srv -1 host]
+    set N2_port [srv -1 port]
+    set N3 [srv 0 client]
+    set N3_host [srv 0 host]
+    set N3_port [srv 0 port]
+    set id2 [mm_origin_id $N2]
+    set id3 [mm_origin_id $N3]
+
+    test {MM data cover: own writes before the first full sync of an empty origin do not stop its data cover on its upstream} {
+        assert_equal OK [$N1 debug mm-repair-pause 1]
+        $N1 config set repl-diskless-sync-delay 3
+        assert_equal 1 [status $N3 mm_data_cover_floor_unknown]
+        $N3 replicaof add $N1_host $N1_port
+        wait_for_log_messages 0 [list "*Connected multi-master peer forwarding link to $N1_host:$N1_port*"] 0 100 20
+        for {set i 0} {$i < 10} {incr i} {$N3 set mm:fresh:a:$i v$i}
+        wait_for_condition 50 20 {
+            [$N1 get mm:fresh:a:9] eq {v9}
+        } else {
+            fail "N1 did not get the writes of N3"
+        }
+        assert_equal 1 [status $N3 mm_data_cover_floor_unknown]
+        wait_for_condition 100 100 {
+            [status $N3 mm_data_cover_floor_unknown] == 0
+        } else {
+            fail "N3 did not complete its full sync"
+        }
+        wait_for_condition 50 100 {
+            [dict get [mm_progress $N1 $id3] data_cover] >= [dict get [mm_progress $N1 $id3] max_clock]
+        } else {
+            fail "N1 has no data cover of N3: [mm_progress $N1 $id3]"
+        }
+        assert_equal 0 [status $N3 sync_full]
+        $N1 config set repl-diskless-sync-delay 0
+        assert_equal OK [$N1 debug mm-repair-pause 0]
+    }
+
+    test {MM data cover: own writes before the reply of an upstream that started empty do not stop the data cover on it} {
+        wait_for_condition 100 100 {
+            [status $N3 master_link_status] eq {up}
+        } else {
+            fail "the primary link of N3 is not up"
+        }
+        $N3 replicaof add $N2_host $N2_port
+        wait_for_log_messages 0 [list "*Connected multi-master peer forwarding link to $N2_host:$N2_port*"] 0 100 20
+        assert_equal 0 [status $N2 mm_frame_clock]
+        assert_equal OK [$N3 debug mm-repair-pause 1]
+        # N2 connects while N3 sleeps, so its writes come before +MMDATAFRESH.
+        set rd [valkey_deferring_client 0]
+        $rd debug sleep 2
+        $rd flush
+        after 200
+        $N2 replicaof add $N3_host $N3_port
+        wait_for_log_messages -1 [list "*Connected multi-master peer forwarding link to $N3_host:$N3_port*"] 0 100 20
+        for {set i 0} {$i < 10} {incr i} {$N2 set mm:fresh:b:$i v$i}
+        assert_equal OK [$rd read]
+        $rd close
+        wait_for_condition 50 100 {
+            [$N3 get mm:fresh:b:9] eq {v9} &&
+            [dict get [mm_progress $N3 $id2] data_cover] >= [dict get [mm_progress $N3 $id2] max_clock]
+        } else {
+            fail "N3 has no data cover of N2: [mm_progress $N3 $id2]"
+        }
+        assert_morethan [status $N3 mm_data_cover_fresh_asks] 0
+        assert_equal OK [$N3 debug mm-repair-pause 0]
+    }
+}
+}
+}
+
+# The same start of an origin whose earlier process has a write that only N1 has: the data cover of the origin on N2 must
+# not go past that write, also with new writes before the full sync of the origin, until N2 merges it.
+start_server [list tags {"repl external:skip"} overrides $mm_fresh_overrides] {
+start_server [list overrides $mm_fresh_overrides] {
+    set N1 [srv -1 client]
+    set N1_host [srv -1 host]
+    set N1_port [srv -1 port]
+    set N2 [srv 0 client]
+    set N2_host [srv 0 host]
+    set N2_port [srv 0 port]
+    set id 5830000000000000000000000000000000000004
+    set mm_same_id [concat $mm_fresh_overrides [list multi-master-origin-id $id]]
+
+    start_server [list overrides $mm_same_id] {
+        r replicaof add $N1_host $N1_port
+        r set mm:fresh:old lost
+        wait_for_condition 100 50 {
+            [$N1 get mm:fresh:old] eq {lost}
+        } else {
+            fail "N1 did not get the write of the first process"
+        }
+    }
+    start_server [list overrides $mm_same_id] {
+        test {MM data cover: a write of an earlier process of an empty origin stops its data cover on a node that lacks the write} {
+            assert_equal OK [$N2 debug mm-repair-pause 1]
+            $N1 config set repl-diskless-sync-delay 3
+            r replicaof add $N1_host $N1_port
+            r replicaof add $N2_host $N2_port
+            wait_for_log_messages 0 [list "*Connected multi-master peer forwarding link to $N1_host:$N1_port*"] 0 100 20
+            wait_for_log_messages 0 [list "*Connected multi-master peer forwarding link to $N2_host:$N2_port*"] 0 100 20
+            for {set i 0} {$i < 10} {incr i} {r set mm:fresh:new:$i v$i}
+            wait_for_condition 100 100 {
+                [status r mm_data_cover_floor_unknown] == 0 && [r get mm:fresh:old] eq {lost} &&
+                [$N2 get mm:fresh:new:9] eq {v9}
+            } else {
+                fail "the origin did not complete its full sync"
+            }
+            r set mm:fresh:new:after v
+            after 2500
+            assert_equal {} [$N2 get mm:fresh:old]
+            assert_equal 0 [dict get [mm_progress $N2 $id] data_cover]
+            assert_equal OK [$N2 debug mm-repair-pause 0]
+            wait_for_condition 300 100 {
+                [$N2 get mm:fresh:old] eq {lost} &&
+                [dict get [mm_progress $N2 $id] data_cover] >= [dict get [mm_progress $N2 $id] max_clock]
+            } else {
+                fail "N2 did not merge the write of the earlier process: [mm_progress $N2 $id]"
+            }
+        }
+    }
+}
+}
+
+# The write of the earlier process is only on N2, and the origin starts empty and has only N1 as upstream: neither the
+# origin nor N1 knows of an earlier process. N1 must get the write when it connects to N2, and N2 must keep it.
+foreach early {0 1} {
+start_server [list tags {"repl external:skip"} overrides $mm_fresh_overrides] {
+start_server [list overrides $mm_fresh_overrides] {
+    set N1 [srv -1 client]
+    set N1_host [srv -1 host]
+    set N1_port [srv -1 port]
+    set N2 [srv 0 client]
+    set N2_host [srv 0 host]
+    set N2_port [srv 0 port]
+    set id 583000000000000000000000000000000000000[expr {5 + $early}]
+    set mm_same_id [concat $mm_fresh_overrides [list multi-master-origin-id $id]]
+
+    start_server [list overrides $mm_same_id] {
+        r replicaof add $N2_host $N2_port
+        r set mm:fresh:old lost
+        wait_for_condition 100 50 {
+            [$N2 get mm:fresh:old] eq {lost}
+        } else {
+            fail "N2 did not get the write of the first process"
+        }
+    }
+    start_server [list overrides $mm_same_id] {
+        test "MM data cover: a write of an earlier process that only a third node has gets to a node with a data cover of the new process (writes before the sync: $early)" {
+            $N1 config set repl-diskless-sync-delay 2
+            r replicaof add $N1_host $N1_port
+            if {$early} {r set mm:fresh:early v}
+            wait_for_condition 100 100 {
+                [status r mm_data_cover_floor_unknown] == 0
+            } else {
+                fail "the origin did not complete its full sync"
+            }
+            $N1 config set repl-diskless-sync-delay 0
+            r set mm:fresh:new v
+            wait_for_condition 50 100 {
+                [$N1 get mm:fresh:new] eq {v} && [dict get [mm_progress $N1 $id] data_cover] > 0
+            } else {
+                fail "N1 has no data cover of the origin: [mm_progress $N1 $id]"
+            }
+            assert_equal {} [$N1 get mm:fresh:old]
+            $N1 replicaof add $N2_host $N2_port
+            $N2 replicaof add $N1_host $N1_port
+            wait_for_condition 150 100 {
+                [$N1 get mm:fresh:old] eq {lost} && [$N2 get mm:fresh:new] eq {v}
+            } else {
+                fail "N1 did not get the write of the earlier process: [mm_progress $N1 $id]"
+            }
+            assert_equal lost [$N2 get mm:fresh:old]
+        }
+    }
+}
+}
+}

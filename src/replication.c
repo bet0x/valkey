@@ -250,7 +250,9 @@ static uint64_t mm_aof_frame_clock = 0; /* The frame clock of the last MVCCSTATE
  * each upstream (or the first full sync with merge from a primary, without a restart repair) the own frames of the
  * last process are not known, so the forward links send no REPLCONF mm-data-from, the own data cover is own_loaded,
  * and the frames that the last process applied and acknowledged can be lost too, so no link or stream claim raises a
- * data cover (only a merge does). floor: then the frame clock at that point, a floor of each mm-data-from (mmDataFromFloorResolve()).
+ * data cover (only a merge does). floor: then own_old at that point, a floor of each mm-data-from (mmDataFromFloorResolve()).
+ * own_old: the highest clock of an own write in the data that an earlier process of this origin ID can have made: from
+ * the loaded data and the merges, without the own writes of this process that a merge brings back (mmDataFirstRdb()).
  * own_loaded: the own data cover of the save that this node loaded at startup (AUX mm-data-cover of the RDB or of the
  * AOF base, or the last MVCCSTATE DCOVER record of the AOF): each own write up to it is in the loaded data.
  * epoch: the data epoch of this node, in its stream claims. It changes when the data of this node can get writes that
@@ -260,6 +262,7 @@ static uint64_t mm_aof_frame_clock = 0; /* The frame clock of the last MVCCSTATE
 static struct {
     int floor_unknown;
     uint64_t floor;
+    uint64_t own_old;
     uint64_t own_loaded;
     char epoch[MM_DCOVER_EPOCH_LEN];
     char primary_epoch[MM_DCOVER_EPOCH_LEN];
@@ -1536,7 +1539,10 @@ static void upstreamRuntimeRestartMerge(valkeyUpstreamRuntime *runtime) {
 
 /* +MMDATAFRESH <boot> on the link of runtime: the upstream runs a process (boot) that did not start from its last save
  * before a shutdown, so it can lack own frames that it ACKed before. The data-from clock of the link goes to the frame
- * clock: each own frame with a higher clock is on the link. The next REPLCONF mm-data-from names that process
+ * clock at the connect of this link: a connection has one process at its end, so each own frame with a higher clock went
+ * to that process or is on the link (a frame that left the queue without an ACK raised own_data_from). The frames up to
+ * it, also those that wait in the queue, and the own writes of an earlier process of this node (own_old) can be missing
+ * there. The next REPLCONF mm-data-from names that process
  * (mm-data-fresh), and the upstream moves its data cover of this node again from a data cover at that clock. The first
  * reply of a process also asks for a merge of the lost frames (upstreamRuntimeRestartMerge()). */
 static void upstreamRuntimeDataFresh(valkeyUpstreamRuntime *runtime, const char *buf, size_t len) {
@@ -1544,7 +1550,8 @@ static void upstreamRuntimeDataFresh(valkeyUpstreamRuntime *runtime, const char 
     if (!string2ull(buf, len, &boot) || boot == 0 || mmClusterProto() || !server.active_replica || !server.multi_master) return;
     if (boot != runtime->mm_data_fresh_boot) {
         runtime->mm_data_fresh_boot = boot;
-        if (server.mm_frame_clock > runtime->own_data_from) runtime->own_data_from = server.mm_frame_clock;
+        if (runtime->link_frame_clock > runtime->own_data_from) runtime->own_data_from = runtime->link_frame_clock;
+        if (mm_dcover.own_old > runtime->own_data_from) runtime->own_data_from = mm_dcover.own_old;
         upstreamRuntimeRestartMerge(runtime);
     }
     runtime->own_data_from_announce = 1;
@@ -3207,6 +3214,7 @@ static void upstreamForwardLinkConnected(valkeyUpstreamRuntime *runtime, connect
     runtime->own_from_sent = 0;
     runtime->mm_from_state = 0;
     runtime->mm_from_hole = 0;
+    runtime->link_frame_clock = server.mm_frame_clock;
     runtime->mm_data_from_unsupported = 0;
     runtime->own_data_from_announce = 1;
     runtime->mm_data_tags_unsupported = 0;
@@ -4434,9 +4442,16 @@ static void replicationMMNodeSaveAtStart(void) {
 
 /* The data of this node has an own write with a clock up to clock (a load, a merge): raise the frame clock to it, so
  * that it stays a bound of the own writes in the data (the own max-clock of mm-cover, the GC limit of the filtered merge
- * RDB, the base of the data runs for the sender of an RDB). A clock above MVCC_CLOCK_MAX does not move it. */
+ * RDB, the base of the data runs for the sender of an RDB). A clock above MVCC_CLOCK_MAX does not move it. The write can
+ * be of an earlier process of this node (own_old), unless all own writes of the source are of this process (first). */
+static void mmFrameClockRaiseFrom(uint64_t clock, int first) {
+    if (clock > MVCC_CLOCK_MAX) return;
+    if (clock > server.mm_frame_clock) server.mm_frame_clock = clock;
+    if (!first && clock > mm_dcover.own_old) mm_dcover.own_old = clock;
+}
+
 static void mmFrameClockRaise(uint64_t clock) {
-    if (clock > server.mm_frame_clock && clock <= MVCC_CLOCK_MAX) server.mm_frame_clock = clock;
+    mmFrameClockRaiseFrom(clock, 0);
 }
 
 /* The load of rsi (an RDB, the base of an AOF) gives data with own writes up to the frame clock of rsi: raise the frame
@@ -4457,7 +4472,7 @@ void replicationMMFrameClockFloor(void) {
     int unknown = mm_frame_clock_needed && !mm_frame_clock_known;
     mm_frame_clock_needed = mm_frame_clock_known = 0;
     if (!unknown || !server.active_replica || !server.multi_master || server.mvcc_clock <= server.mm_frame_clock) return;
-    server.mm_frame_clock = server.mvcc_clock;
+    server.mm_frame_clock = mm_dcover.own_old = server.mvcc_clock;
     serverLog(LL_NOTICE, "Multi-master: the loaded data has no frame clock (a save of an older version): the frame clock goes to the clock of the data, %llu.",
               (unsigned long long)server.mm_frame_clock);
     if (server.upstream_runtime == NULL) return;
@@ -5428,11 +5443,18 @@ static mmOriginProgress *mmOriginProgressOfLink(client *c) {
  * at the start: each write of that process has a higher clock. A data cover holds for the processes of the origin up to
  * the tag that this node has for it (mm_dcover.tags). A new process can have clocks below the data cover (its clock went
  * back, or the old process ran ahead of the wall clock and its last data is lost), so a newer tag lowers the data cover
- * to its floor (the next gen) or to 0 (a gap of gens), and a data cover of a peer counts only with the same tag. */
+ * to its floor (the next gen) or to 0 (a gap of gens), and a data cover of a peer counts only with the same tag.
+ * Two processes with the same gen: the origin lost its count (it started empty with multi-master-origin-id), so the data
+ * covers of the later process say nothing about the writes of the earlier one. The later process then gets the next gen
+ * with floor 0, and a data cover with a lower gen of the same process does not count.
+ * first: the data of this node has no write of an earlier process of the origin: it had no tag and no write of the origin
+ * when it took the tag of the first process (gen 1), and nothing brought such a write later (mmDataFirstEnd()). It is in
+ * the RDBs of this node (mmDataFirstCat()), not in its own data after a load. */
 typedef struct mmDataTag {
     uint64_t gen;
     unsigned long long boot;
     uint64_t floor;
+    int first;
 } mmDataTag;
 static const mmDataTag *mmDataTagOf(const char *origin);
 static void mmDataTagLinkEnsure(client *c);
@@ -5456,6 +5478,7 @@ static void mmDataCoverRaise(client *c, mmOriginProgress *p, uint64_t clock) {
     mmDataTagLinkEnsure(c);
     const mmDataTag *tag = mmDataTagOf(c->repl_data->replica_uuid);
     if (tag && tag->boot != c->repl_data->mm_boot) return;
+    if (tag && c->repl_data->mm_data_from == 0 && c->repl_data->mm_data_tag_gen && c->repl_data->mm_data_tag_gen < tag->gen) return;
     mmGapsRaised(c->repl_data->replica_uuid, p->dcover, clock, NULL);
     p->dcover = clock;
     mm_dcover.link_raises++;
@@ -5581,6 +5604,7 @@ static int mmDataTagParse(const char *e, char *origin, mmDataTag *t) {
     t->gen = v[0];
     t->boot = v[1];
     t->floor = v[2];
+    t->first = 0;
     return 1;
 }
 
@@ -5601,6 +5625,81 @@ static sds mmDataTagsCat(sds s) {
     return s;
 }
 
+static uint64_t mmForgottenMaxClock(const char *origin);
+
+/* Return 1 if the data of this node has no write of origin: each bound of its clocks is 0 (the bounds of mmDataRunBase()). */
+static int mmDataHasNoWriteOf(sds origin) {
+    mmOriginProgress *p = server.mm_origin_progress ? mmOriginProgressLookup(origin, 0) : NULL;
+    return (p == NULL || (p->max_clock == 0 && p->dmerged == 0)) && mmCoverFloor() == 0 && mm_dcover.run_floor == 0 &&
+           mmForgottenMaxClock(origin) == 0;
+}
+
+/* The data can have a write of an earlier process of origin now (NULL: of each origin): a merge that does not exclude it,
+ * or a frame of that process. */
+static void mmDataFirstEnd(const char *origin) {
+    if (mm_dcover.tags == NULL) return;
+    if (origin) {
+        sds key = sdsnewlen(origin, CONFIG_RUN_ID_SIZE);
+        dictEntry *de = dictFind(mm_dcover.tags, key);
+        if (de) ((mmDataTag *)dictGetVal(de))->first = 0;
+        sdsfree(key);
+        return;
+    }
+    dictIterator *di = dictGetIterator(mm_dcover.tags);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) ((mmDataTag *)dictGetVal(de))->first = 0;
+    dictReleaseIterator(di);
+}
+
+/* This node applied a frame of origin with this replay id: a replay id below the boot of the tag is of an earlier process. */
+static void mmDataFirstFrame(sds origin, unsigned long long replay_id, uint64_t clock) {
+    if (!strcasecmp(origin, server.mm_origin_id)) {
+        if (replay_id < server.rreplay_boot_seq) mmFrameClockRaise(clock ? clock : server.mvcc_clock);
+        return;
+    }
+    if (mm_dcover.tags == NULL) return;
+    dictEntry *de = dictFind(mm_dcover.tags, origin);
+    if (de && replay_id < ((mmDataTag *)dictGetVal(de))->boot) ((mmDataTag *)dictGetVal(de))->first = 0;
+}
+
+/* Append ",+O", then ",<origin>:p<boot>" for each origin of whose writes the data of this node has only those of the
+ * process boot, this node included. The p keeps the readers of clocks and tags, also those of older versions, from
+ * taking an entry for "<origin>:<clock>" or a tag: they skip it. */
+static sds mmDataFirstCat(sds s) {
+    s = sdscat(s, ",+O");
+    if (mm_dcover.own_old == 0) s = sdscatprintf(s, ",%.*s:p%llu", CONFIG_RUN_ID_SIZE, server.mm_origin_id, server.rreplay_boot_seq);
+    if (mm_dcover.tags == NULL) return s;
+    dictIterator *di = dictGetIterator(mm_dcover.tags);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        mmDataTag *t = dictGetVal(de);
+        if (t->first) s = sdscatprintf(s, ",%s:p%llu", (char *)dictGetKey(de), t->boot);
+    }
+    dictReleaseIterator(di);
+    return s;
+}
+
+/* Return 1 if the RDB of a peer says that its writes of origin are all of the process that this node knows for origin
+ * (mmDataFirstCat()). */
+static int mmDataFirstRdb(const rdbSaveInfo *rsi, const char *origin) {
+    const mmDataTag *mine = mmDataTagOf(origin);
+    const char *p = rsi->mm_data_cover_aux ? strstr(rsi->mm_data_cover_aux, ",+O,") : NULL;
+    if (mine == NULL || p == NULL) return 0;
+    p += 3;
+    while (*p == ',' && p[1] != '+') {
+        const char *next = strchr(p + 1, ',');
+        if (next == NULL) next = p + strlen(p);
+        if (next - p > CONFIG_RUN_ID_SIZE + 3 && !strncasecmp(p + 1, origin, CONFIG_RUN_ID_SIZE) &&
+            p[1 + CONFIG_RUN_ID_SIZE] == ':' && p[2 + CONFIG_RUN_ID_SIZE] == 'p') {
+            char *end;
+            unsigned long long boot = strtoull(p + CONFIG_RUN_ID_SIZE + 3, &end, 10);
+            return end == next && boot == mine->boot;
+        }
+        p = next;
+    }
+    return 0;
+}
+
 /* Lower the data cover of origin (progress and forgotten entry) to clock: a process of the origin can have writes above
  * it that this node lacks. */
 static void mmDataCoverClamp(const char *origin, uint64_t clock) {
@@ -5616,6 +5715,22 @@ static void mmDataCoverClamp(const char *origin, uint64_t clock) {
     sdsfree(key);
 }
 
+/* A peer counts more processes of this node than this node, and this node knew no earlier process (own_old 0, floor 0):
+ * the node started empty and lost the count of its processes. A write of that process can be on some nodes only, so the
+ * forward links tell a data-from clock above 0: a data cover of 0 moves again with a merge only. */
+static void mmDataOwnEarlier(void) {
+    if (mm_dcover.own_old == 0 || (mm_dcover.lost_start && mm_dcover.floor == 0)) {
+        uint64_t old = mm_dcover.own_floor > server.mm_frame_clock ? mm_dcover.own_floor : server.mm_frame_clock;
+        if (old > mm_dcover.own_old) mm_dcover.own_old = old;
+        if (!mm_dcover.floor_unknown) mm_dcover.floor = mm_dcover.own_old;
+    }
+    if (server.upstream_runtime == NULL) return;
+    listIter li;
+    listNode *ln;
+    listRewind(server.upstream_runtime, &li);
+    while ((ln = listNext(&li)) != NULL) ((valkeyUpstreamRuntime *)listNodeValue(ln))->own_data_from_announce = 1;
+}
+
 /* Take the tag t of origin (from its forward link if direct, else from a peer). A newer tag than the tag of this node
  * becomes the tag of the origin: the data cover goes to the floor of t if t is the next process, else to 0. On the
  * forward link of the origin a tag that is not newer is the live process that lost its gen (a start without
@@ -5626,15 +5741,20 @@ static void mmDataCoverClamp(const char *origin, uint64_t clock) {
 static int mmDataTagTake(const char *origin, const mmDataTag *t, int direct) {
     if (mmClusterProto() || t->boot == 0 || origin == NULL || strlen(origin) != CONFIG_RUN_ID_SIZE) return 0;
     if (!strcasecmp(origin, server.mm_origin_id)) {
-        if (t->boot != server.rreplay_boot_seq) return 0;
-        if (t->gen > mm_dcover.own_gen) {
+        uint64_t gen = t->gen;
+        if (t->boot != server.rreplay_boot_seq) {
+            if (t->boot > server.rreplay_boot_seq || t->gen < mm_dcover.own_gen) return 0;
+            gen++;
+        }
+        if (gen > mm_dcover.own_gen) {
+            mmDataOwnEarlier();
             serverLog(LL_NOTICE, "The peers count this process of the node as process %llu (this node had %llu): it keeps that count.",
-                      (unsigned long long)t->gen, (unsigned long long)mm_dcover.own_gen);
-            mm_dcover.own_gen = t->gen;
+                      (unsigned long long)gen, (unsigned long long)mm_dcover.own_gen);
+            mm_dcover.own_gen = gen;
             mm_dcover.tags_changed = 1;
             replicationMMNodeSave();
         }
-        return 1;
+        return t->boot == server.rreplay_boot_seq;
     }
     if (mm_dcover.tags == NULL) mm_dcover.tags = dictCreate(&mmDataTagDictType);
     sds key = sdsnew(origin);
@@ -5645,35 +5765,52 @@ static int mmDataTagTake(const char *origin, const mmDataTag *t, int direct) {
         mmDataCoverClamp(origin, 0);
         cur = zmalloc(sizeof(*cur));
         *cur = *t;
+        cur->first = t->gen == 1 && mmDataHasNoWriteOf(key);
         dictAdd(mm_dcover.tags, sdsdup(key), cur);
         mm_dcover.tags_changed = 1;
     } else if (cur->boot == t->boot) {
         if (t->gen > cur->gen) {
+            if (cur->gen == 1) mmDataCoverClamp(origin, 0);
             cur->gen = t->gen;
+            cur->first = 0;
             mm_dcover.tags_changed = 1;
         }
     } else if (mmDataTagNewer(t, cur)) {
         mmDataCoverClamp(origin, t->gen == cur->gen + 1 ? t->floor : 0);
+        int lost = t->gen == cur->gen && t->gen > 0;
         *cur = *t;
+        if (lost) {
+            cur->gen++;
+            cur->floor = 0;
+        }
+        cur->first = 0;
         mm_dcover.tags_changed = 1;
     } else if (direct) {
         mmDataCoverClamp(origin, 0);
         cur->gen = cur->gen + 1;
         cur->boot = t->boot;
         cur->floor = 0;
+        cur->first = 0;
         mm_dcover.tags_changed = 1;
     } else {
         ok = 0;
+        if (t->gen == cur->gen && t->gen > 0) {
+            mmDataCoverClamp(origin, 0);
+            cur->gen++;
+            cur->floor = 0;
+            cur->first = 0;
+            mm_dcover.tags_changed = 1;
+        }
     }
     sdsfree(key);
     return ok;
 }
 
 /* Return 1 if a data cover of origin that a peer made with its tag peer (NULL: none) counts on this node. */
-static int mmDataTagMatch(const char *origin, const mmDataTag *peer) {
+static int mmDataTagMatch(const char *origin, const mmDataTag *peer, int own) {
     const mmDataTag *mine = mmDataTagOf(origin);
     if (mine == NULL) return peer == NULL;
-    return peer != NULL && peer->boot == mine->boot;
+    return peer != NULL && peer->boot == mine->boot && (own || peer->gen >= mine->gen);
 }
 
 /* The part of the data cover cover of origin that a peer with the tag peer (NULL: none) has for the data of this node
@@ -5683,7 +5820,8 @@ static uint64_t mmDataTagCap(const char *origin, uint64_t cover, const mmDataTag
     const mmDataTag *mine = mmDataTagOf(origin);
     if (mine == NULL) return cover;
     if (peer == NULL) return 0;
-    if (peer->boot == mine->boot || mmDataTagNewer(peer, mine)) return cover;
+    if (peer->boot == mine->boot) return peer->gen < mine->gen ? 0 : cover;
+    if (peer->gen > mine->gen) return cover;
     if (peer->gen + 1 == mine->gen) return cover < mine->floor ? cover : mine->floor;
     return 0;
 }
@@ -5738,7 +5876,7 @@ static int mmRdbDataTags(const rdbSaveInfo *rsi, const char *origin) {
     } else {
         mmDataTag t;
         int has = entries && mmDataTagFind(entries, tpos + 1, count, origin, &t);
-        ret = mmDataTagMatch(origin, has ? &t : NULL);
+        ret = mmDataTagMatch(origin, has ? &t : NULL, 0);
     }
     if (entries) sdsfreesplitres(entries, count);
     return ret;
@@ -5771,7 +5909,7 @@ static void mmDataTagLinkEnsure(client *c) {
         !server.active_replica || !server.multi_master || mmClusterProto())
         return;
     c->repl_data->mm_data_tag_seen = 1;
-    mmDataTag t = {0, c->repl_data->mm_boot, 0};
+    mmDataTag t = {0, c->repl_data->mm_boot, 0, 0};
     mmDataTagTake(c->repl_data->replica_uuid, &t, 1);
     mmDataTagsFlush();
 }
@@ -5788,7 +5926,9 @@ static int mmDataTagLink(client *c, const char *value) {
     t.floor = mmClockStrtoull(end + 1, &end);
     if (*end != '\0' || errno != 0) return C_ERR;
     t.boot = c->repl_data->mm_boot;
+    t.first = 0;
     c->repl_data->mm_data_tag_seen = 1;
+    c->repl_data->mm_data_tag_gen = t.gen;
     mmDataTagTake(c->repl_data->replica_uuid, &t, 1);
     mmDataTagsFlush();
     return C_OK;
@@ -5813,6 +5953,11 @@ static int mmDataTagsReceive(client *c, sds value) {
             break;
         }
         mmDataTagTake(origin, &t, 0);
+        if (t.boot == c->repl_data->mm_boot && c->repl_data->replica_uuid && !strcasecmp(origin, c->repl_data->replica_uuid) &&
+            t.gen > c->repl_data->mm_data_tag_gen) {
+            c->repl_data->mm_data_tag_gen = t.gen;
+            if (c->repl_data->mm_data_from == 0) c->repl_data->mm_data_from_set = 0;
+        }
         mmDataTag *copy = zmalloc(sizeof(*copy));
         *copy = t;
         sds key = sdsnew(origin);
@@ -8411,9 +8556,11 @@ static void mmDataRunsRaise(const char *origin, uint64_t clock, valkeyUpstreamRu
  * (dmerged) and raise the data runs of the origin on the links but skip. A forgotten origin of the sender
  * (forgotten: an entry of its mm-forgotten) without progress on this node gets no progress: mmForgottenLoad() noted it
  * as forgotten here, and the base of its data runs reads that entry (mmDataRunBase()). A new progress entry is not
- * direct, so this node is not closed until it goes, and a retired origin never sends a frame that raises its cover. */
-static void mmDataRunsMergedOrigin(const char *origin, uint64_t clock, valkeyUpstreamRuntime *skip, int forgotten) {
+ * direct, so this node is not closed until it goes, and a retired origin never sends a frame that raises its cover.
+ * first: the writes are all of the process of the origin that this node knows (mmDataFirstRdb()). */
+static void mmDataRunsMergedOrigin(const char *origin, uint64_t clock, valkeyUpstreamRuntime *skip, int forgotten, int first) {
     if (strlen(origin) != CONFIG_RUN_ID_SIZE || !mmLinkIdIsValid(origin, CONFIG_RUN_ID_SIZE) || !strcasecmp(origin, server.mm_origin_id)) return;
+    if (clock && !first) mmDataFirstEnd(origin);
     sds key = sdsnew(origin);
     mmOriginProgress *p = mmOriginProgressLookup(key, !forgotten);
     uint64_t dcover = p ? p->dcover : mmForgottenDataCover(key);
@@ -8426,9 +8573,11 @@ static void mmDataRunsMergedOrigin(const char *origin, uint64_t clock, valkeyUps
 /* A completed merge of the RDB rsi can bring own writes of this node back (writes of an earlier process that the save
  * of this node does not have): raise the frame clock to the highest clock of an own write in the RDB, the entry of this
  * node in its mm-cover (max-clock), mm-data-merged and mm-forgotten lists. An RDB of a multi-master node of an older
- * version without mm-cover can have them up to its clock. */
+ * version without mm-cover can have them up to its clock. If the RDB has only own writes of this process, they are not
+ * writes of an earlier process (mm_dcover.own_old). */
 static void mmFrameClockMerged(const rdbSaveInfo *rsi) {
     if (rsi == NULL || !server.active_replica || !server.multi_master || server.mm_origin_id[0] == '\0') return;
+    int first = !mmClusterProto() && mmDataFirstRdb(rsi, server.mm_origin_id);
     if (rsi->mm_cover_aux == NULL && rsi->mm_origin_id[0] != '\0') mmFrameClockRaise(rsi->mvcc_clock);
     const sds lists[] = {rsi->mm_cover_aux, rsi->mm_data_merged_aux, rsi->mm_forgotten_aux};
     for (int l = 0; l < 3; l++) {
@@ -8448,7 +8597,7 @@ static void mmFrameClockMerged(const rdbSaveInfo *rsi) {
                 continue;
             unsigned long long v[4];
             if (l == 0) {
-                if (mmCoverAuxEntry(e, v)) mmFrameClockRaise(v[1]);
+                if (mmCoverAuxEntry(e, v)) mmFrameClockRaiseFrom(v[1], first);
                 continue;
             }
             const char *num = e + CONFIG_RUN_ID_SIZE + 1;
@@ -8460,7 +8609,7 @@ static void mmFrameClockMerged(const rdbSaveInfo *rsi) {
             char *end;
             errno = 0;
             unsigned long long clock = mmClockStrtoull(num, &end);
-            if (*end == '\0' && errno == 0) mmFrameClockRaise(clock);
+            if (*end == '\0' && errno == 0) mmFrameClockRaiseFrom(clock, first);
         }
         if (entries) sdsfreesplitres(entries, count);
     }
@@ -8478,7 +8627,7 @@ static void mmDataRunsMerged(const rdbSaveInfo *rsi, valkeyUpstreamRuntime *skip
     if (rsi == NULL || !server.active_replica || !server.multi_master || mmClusterProto()) return;
     if (skip && skip->mm_relay_boot == 0) skip->mm_relay_runs_left = 1;
     char origin[CONFIG_RUN_ID_SIZE + 1];
-    if (rsi->mm_origin_id[0] != '\0') mmDataRunsMergedOrigin(rsi->mm_origin_id, mmRdbFrameClock(rsi), skip, 0);
+    if (rsi->mm_origin_id[0] != '\0') mmDataRunsMergedOrigin(rsi->mm_origin_id, mmRdbFrameClock(rsi), skip, 0, mmDataFirstRdb(rsi, rsi->mm_origin_id));
     int nparts = 0, cover = 0;
     sds *parts = rsi->mm_cover_aux ? sdssplitlen(rsi->mm_cover_aux, sdslen(rsi->mm_cover_aux), "|", 1, &nparts) : NULL;
     if (parts && nparts == 3) {
@@ -8490,7 +8639,7 @@ static void mmDataRunsMerged(const rdbSaveInfo *rsi, valkeyUpstreamRuntime *skip
             cover = 1;
             memcpy(origin, entries[i], CONFIG_RUN_ID_SIZE);
             origin[CONFIG_RUN_ID_SIZE] = '\0';
-            if (strcasecmp(origin, rsi->mm_origin_id)) mmDataRunsMergedOrigin(origin, v[1], skip, 0);
+            if (strcasecmp(origin, rsi->mm_origin_id)) mmDataRunsMergedOrigin(origin, v[1], skip, 0, mmDataFirstRdb(rsi, origin));
         }
         if (entries) sdsfreesplitres(entries, count);
     }
@@ -8504,6 +8653,7 @@ static void mmDataRunsMerged(const rdbSaveInfo *rsi, valkeyUpstreamRuntime *skip
     if (floor) {
         if (floor > mm_dcover.run_floor) mm_dcover.run_floor = floor;
         mmDataRunsRaise(NULL, floor, skip);
+        mmDataFirstEnd(NULL);
     }
     const sds lists[] = {rsi->mm_forgotten_aux, rsi->mm_data_cover_aux, rsi->mm_data_merged_aux};
     for (int l = 0; l < 3; l++) {
@@ -8532,7 +8682,7 @@ static void mmDataRunsMerged(const rdbSaveInfo *rsi, valkeyUpstreamRuntime *skip
             if (*end != '\0' || errno != 0) continue;
             memcpy(origin, e, CONFIG_RUN_ID_SIZE);
             origin[CONFIG_RUN_ID_SIZE] = '\0';
-            mmDataRunsMergedOrigin(origin, clock, skip, l == 0);
+            mmDataRunsMergedOrigin(origin, clock, skip, l == 0, mmDataFirstRdb(rsi, origin));
         }
         if (entries) sdsfreesplitres(entries, count);
     }
@@ -8545,6 +8695,7 @@ static void mmDataRunsMergeFailed(void) {
     if (!server.active_replica || !server.multi_master || mmClusterProto()) return;
     if (server.mvcc_clock > mm_dcover.run_floor) mm_dcover.run_floor = server.mvcc_clock;
     mmDataRunsRaise(NULL, server.mvcc_clock, NULL);
+    mmDataFirstEnd(NULL);
 }
 
 /* Before the fork of an RDB for full syncs (startBgsaveForReplication()): a replica of the cohort that is the upstream of
@@ -8762,7 +8913,7 @@ static int mmDataRelayReceive(client *c, sds value) {
         sds origin = sdsnewlen(e, CONFIG_RUN_ID_SIZE);
         dictEntry *te = c->repl_data->mm_data_tags ? dictFind(c->repl_data->mm_data_tags, origin) : NULL;
         if (strcasecmp(origin, server.mm_origin_id) && strcasecmp(origin, c->repl_data->replica_uuid)) {
-            if (!mm_dcover.floor_unknown && mmDataTagMatch(origin, te ? dictGetVal(te) : NULL) && mmDataCoverOf(origin) >= base) {
+            if (!mm_dcover.floor_unknown && mmDataTagMatch(origin, te ? dictGetVal(te) : NULL, 0) && mmDataCoverOf(origin) >= base) {
                 mmOriginProgress *p = mmOriginProgressLookup(origin, 1);
                 clock = mmDataCoverCapLost(p, clock);
                 if (clock > p->dcover) {
@@ -9012,7 +9163,7 @@ static int mmCoverClaimReceive(sds value, int from_stream) {
             sds origin = sdsnewlen(e, CONFIG_RUN_ID_SIZE);
             mmDataTag st;
             int has_tag = mmDataTagFind(parts, tpos + 1, count, origin, &st);
-            if (!mmDataTagMatch(origin, has_tag ? &st : NULL)) {
+            if (!mmDataTagMatch(origin, has_tag ? &st : NULL, 0)) {
                 sdsfree(origin);
                 continue;
             }
@@ -9363,7 +9514,8 @@ static void mmDataEpochPrimary(const char *epoch) {
 }
 
 /* The mm-data-cover AUX value: "<data epoch>|<data epoch of the primary or ->|<origin>:<data cover>,...", this node
- * included (mmDataCoverOwn()), then ",+T" and the process tags, then the lost clocks if any (",+L,...",
+ * included (mmDataCoverOwn()), then ",+T" and the process tags, then ",+O" and the origins without writes of an earlier
+ * process (mmDataFirstCat()), then the lost clocks if any (",+L,...",
  * mmDataLostCat()), then the state of mm_gaps (mmGapsCat()). */
 sds replicationMMDataCoverAux(void) {
     sds out = sdscatprintf(sdsempty(), "%s|%s|%.*s:%llu", mmDataEpoch(), mm_dcover.primary_epoch[0] ? mm_dcover.primary_epoch : "-",
@@ -9378,7 +9530,7 @@ sds replicationMMDataCoverAux(void) {
         out = sdscatprintf(out, ",%s:%llu", origin, (unsigned long long)p->dcover);
     }
     dictReleaseIterator(di);
-    if (!mmClusterProto()) out = mmGapsCat(mmDataLostCat(mmDataTagsCat(sdscat(out, ",+T"))));
+    if (!mmClusterProto()) out = mmGapsCat(mmDataLostCat(mmDataFirstCat(mmDataTagsCat(sdscat(out, ",+T")))));
     return out;
 }
 
@@ -9503,7 +9655,7 @@ static void mmDataCoverLoad(const rdbSaveInfo *rsi, int replace, int from_primar
         sds origin = sdsnewlen(e, CONFIG_RUN_ID_SIZE);
         mmDataTag st;
         int has_tag = mmDataTagFind(entries, tpos + 1, lpos, origin, &st);
-        if (!replace && strcasecmp(origin, server.mm_origin_id) && !mmDataTagMatch(origin, has_tag ? &st : NULL)) {
+        if (!replace && strcasecmp(origin, server.mm_origin_id) && !mmDataTagMatch(origin, has_tag ? &st : NULL, !strcasecmp(origin, rsi->mm_origin_id))) {
             sdsfree(origin);
             continue;
         }
@@ -9536,15 +9688,17 @@ static void replicationMMDataCoverMerged(const rdbSaveInfo *rsi, unsigned long l
 }
 
 /* The own frames of the last process are known again (the restart repair merged from each upstream, or a full sync with
- * merge from the primary without a restart repair): REPLCONF mm-data-from can go again. Its floor is the frame clock:
- * the data now has each write of this origin ID up to the clock (the own data cover), and each own write in the data
- * has a clock up to the frame clock, so no write of this origin ID has a clock between the two. A node that has no own
- * write yet so has the floor 0, and its upstreams move their data cover of it from 0 (spec 007 D15 rule 14). */
+ * merge from the primary without a restart repair): REPLCONF mm-data-from can go again. Its floor is the frame clock: the
+ * data now has each write of this origin ID up to it (the own data cover), and an upstream can lack one of them. Without
+ * a write of an earlier process in the data (own_old 0) the floor is 0: each own write is of this process, so it is on
+ * each link or raised own_data_from of the link, and the upstreams move their data cover of this node from 0 (spec 007
+ * D15 rule 14). If a peer knows an earlier process, mmDataOwnEarlier() raises the floor. */
 static void mmDataFromFloorResolve(void) {
     if (!mm_dcover.floor_unknown || server.mm_restart_repair == 1) return;
     mm_dcover.floor_unknown = 0;
     mmGapsAdd(&mm_gaps, mm_dcover.own_loaded + 1, server.mvcc_clock);
-    mm_dcover.floor = server.mm_frame_clock;
+    mm_dcover.floor = mm_dcover.own_old;
+    if (mm_dcover.own_old && server.mm_frame_clock > mm_dcover.floor) mm_dcover.floor = server.mm_frame_clock;
     if (server.upstream_runtime) {
         listIter li;
         listNode *ln;
@@ -9571,6 +9725,7 @@ static void mmDataFromStartup(void) {
     mm_dcover.floor_unknown = server.active_replica && server.multi_master_config && !mmClusterProto() &&
                               !server.mm_loaded_shutdown_save && (same || empty);
     mm_dcover.lost_start = mm_dcover.floor_unknown;
+    mm_dcover.own_old = server.mm_frame_clock;
     mm_dcover.floor = 0;
     if (mm_dcover.floor_unknown)
         serverLog(LL_NOTICE, "MM data cover: the data is not from the last save before a shutdown, so own frames of the last process can be lost. The forward links tell no data-from clock until the repair.");
@@ -36502,6 +36657,7 @@ void rreplayCommand(client *c) {
             mmAppliedNote(origin_uuid, replay_id);
             mmSlotAppliedNoteFrame(origin_uuid, replay_id, c->argv, c->argc);
             mmCoverNoteFrame(origin_uuid, mvcc_ts);
+            if (!mmClusterProto()) mmDataFirstFrame(origin_uuid, replay_id, mvcc_ts);
         }
         if (result == RREPLAY_APPLY_STALE && rreplayStaleFrameStops(c, from_primary_link, should_ack_peer_sender, origin_uuid, replay_id_ll))
             return;
@@ -36543,6 +36699,7 @@ void rreplayCommand(client *c) {
         mmAppliedNote(origin_uuid, replay_id);
         mmSlotAppliedNoteFrame(origin_uuid, replay_id, c->argv, c->argc);
         mmCoverNoteFrame(origin_uuid, mvcc_ts);
+        if (!mmClusterProto()) mmDataFirstFrame(origin_uuid, replay_id, mvcc_ts);
     }
     if (result == RREPLAY_APPLY_STALE && rreplayStaleFrameStops(c, from_primary_link, should_ack_peer_sender, origin_uuid, replay_id_ll))
         return;
@@ -37926,7 +38083,7 @@ void replicationMMLoadDropState(int aof) {
     if (!mmLoadedStateFound()) return;
     replicationApplyRdbMVCCState(NULL, 0);
     mm_gc_high = 0;
-    server.mm_frame_clock = 0;
+    server.mm_frame_clock = mm_dcover.own_old = 0;
     mm_frame_clock_needed = mm_frame_clock_known = 0;
     server.mm_ops_tracking = 0;
     if (server.rreplay_seen_order) listEmpty(server.rreplay_seen_order);
@@ -38378,8 +38535,9 @@ static void mmAwayCapSelf(mmAwayNode *self, const rdbSaveInfo *rsi) {
         mmDataTag peer;
         const mmDataTag *mine = mmDataTagOf(self->o[i].id);
         if (!strcasecmp(self->o[i].id, server.mm_origin_id) || !mmDataTagFind(entries, tpos + 1, count, self->o[i].id, &peer)) continue;
-        if (mine && (mine->boot == peer.boot || !mmDataTagNewer(&peer, mine))) continue;
-        uint64_t cap = mine && peer.gen == mine->gen + 1 ? peer.floor : 0;
+        if (mine && mine->boot == peer.boot && (mine->gen != 1 || peer.gen <= 1)) continue;
+        if (mine && mine->boot != peer.boot && !mmDataTagNewer(&peer, mine) && (peer.gen != mine->gen || peer.gen == 0)) continue;
+        uint64_t cap = mine && mine->boot != peer.boot && peer.gen == mine->gen + 1 ? peer.floor : 0;
         if (self->o[i].cover > cap) self->o[i].cover = cap;
     }
     if (entries) sdsfreesplitres(entries, count);
