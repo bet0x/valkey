@@ -298,6 +298,44 @@ mm_start_two_clusters 3 1 3 1 {tags {"repl external:skip cluster"}} {
         }
     }
 
+    test "MM cluster: CLUSTER FLUSHSLOT goes to the peer cluster and to the replica, and an older write does not come back" {
+        lassign [mm_tag_on 0] tag slot
+        lassign [mm_tag_on 0 $slot] tag2 slot2
+        foreach t [list $tag $tag2] {
+            $ca set "{$t}:s" v
+            $ca hset "{$t}:h" f v
+        }
+        wait_for_condition 100 50 {
+            [R 4 EXISTS "{$tag}:s" "{$tag}:h"] == 2 && [R 4 EXISTS "{$tag2}:s" "{$tag2}:h"] == 2 && [R 3 DBSIZE] == [R 0 DBSIZE]
+        } else {
+            fail "the keys did not reach the peer cluster and the replica"
+        }
+        set old [clock microseconds]
+        after 5
+        assert_equal OK [R 0 CLUSTER FLUSHSLOT $slot]
+        wait_for_condition 100 50 {
+            [R 4 CLUSTER COUNTKEYSINSLOT $slot] == 0 && [R 3 CLUSTER COUNTKEYSINSLOT $slot] == 0 && [R 7 CLUSTER COUNTKEYSINSLOT $slot] == 0
+        } else {
+            fail "CLUSTER FLUSHSLOT did not reach the peer cluster and the replicas"
+        }
+        foreach n {0 3 4 7} {assert_equal 2 [R $n CLUSTER COUNTKEYSINSLOT $slot2]}
+        assert_equal 0 [R 1 CLUSTER COUNTKEYSINSLOT $slot]
+        assert_equal OK [R 1 CLUSTER FLUSHSLOT $slot2]
+        set peer [valkey_client 0]
+        assert_equal OK [$peer replconf capa rreplay-peer]
+        $peer rreplay 7777777777777777777777777777777777777777 0 1 $old SET "{$tag}:s" old
+        $peer rreplay 7777777777777777777777777777777777777777 0 2 $old HSET "{$tag}:h" f old
+        $peer close
+        assert_equal 0 [R 0 CLUSTER COUNTKEYSINSLOT $slot]
+        $ca set "{$tag}:s" new
+        wait_for_condition 100 50 {
+            [$cb get "{$tag}:s"] eq {new} && [R 3 CLUSTER COUNTKEYSINSLOT $slot] == 1
+        } else {
+            fail "a write after CLUSTER FLUSHSLOT did not reach the peer cluster"
+        }
+        foreach n {0 3 4 7} {assert_equal 2 [R $n CLUSTER COUNTKEYSINSLOT $slot2]}
+    }
+
     test "MM cluster: a function library of a primary goes to the owner of its slots in the peer cluster and to its replica" {
         set code "#!lua name=mmcl\nserver.register_function{function_name='mmcl_f', callback=function(keys, args) return 'v1' end, flags={'no-writes'}}"
         R 0 FUNCTION LOAD $code

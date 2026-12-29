@@ -2278,7 +2278,9 @@ Checks (`INFO multimaster` on a primary):
 
 Rules and limits:
 
-1. A FLUSHDB or FLUSHALL removes only the keys of the slots of the node, also in the peer clusters.
+1. A FLUSHDB or FLUSHALL removes only the keys of the slots of the node, also in the peer clusters. `CLUSTER FLUSHSLOT`
+   removes the keys of its slot also in the peer clusters. An older write that arrives later does not bring a key back.
+   As FLUSHALL, it stops a slot migration in progress.
 2. The clusters can have different slot layouts. The next map read finds a slot that moves (`CLUSTER SETSLOT`,
    resharding).
 3. Move slots inside a cluster only with atomic slot migration: `CLUSTER MIGRATESLOTS`, or

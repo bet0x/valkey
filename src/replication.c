@@ -30497,11 +30497,38 @@ void replicationFeedPrimaryWithRReplay(int dictid, robj **argv, int argc) {
     freeOwnedArgvVector(named, argc);
 }
 
-/* The frame of a command of this node (replicationFeedPrimaryWithRReplay()); payload_cmd is the command of argv. */
+/* Return the slot of a CLUSTER FLUSHSLOT (cmd with argv), or MM_SLOT_NONE for another command. */
+static int mmFlushSlotOf(struct serverCommand *cmd, robj **argv, int argc) {
+    long long slot;
+    if (cmd == NULL || cmd->proc != clusterCommand || !server.cluster_enabled || argc < 3) return MM_SLOT_NONE;
+    if (!sdsEncodedObject(argv[1]) || strcasecmp(objectGetVal(argv[1]), "flushslot")) return MM_SLOT_NONE;
+    if (getLongLongFromObject(argv[2], &slot) != C_OK || slot < 0 || slot >= CLUSTER_SLOTS) return MM_SLOT_NONE;
+    return (int)slot;
+}
+
+/* The frame of a command of this node (replicationFeedPrimaryWithRReplay()); payload_cmd is the command of argv.
+ * A CLUSTER FLUSHSLOT is a flush of all databases for one slot: it gets a clock, and it goes to the peers and to the
+ * replicas as <FLUSHALL MMSLOTS slot-slot>. This node has no keys of a slot that it does not own, so the flush of such
+ * a slot does not go to its owners. As FLUSHALL, it stops the slot migrations in progress: the snapshot of the slot can
+ * have the removed keys. */
 static void rreplayFeedPayload(int dictid, struct serverCommand *payload_cmd, robj **argv, int argc) {
     robj **payload_argv = argv;
     int payload_argc = argc;
     int payload_owned = 0;
+    unsigned char own_slots[CLUSTER_SLOTS / 8];
+
+    int flush_slot = mmFlushSlotOf(payload_cmd, argv, argc);
+    if (flush_slot != MM_SLOT_NONE) {
+        if (!mmClusterOwnsSlot(flush_slot)) return;
+        if (clusterIsAnySlotImporting() || clusterIsAnySlotExporting()) clusterHandleFlushDuringSlotMigration();
+        memset(own_slots, 0, sizeof(own_slots));
+        own_slots[flush_slot / 8] = 1 << (flush_slot % 8);
+        payload_argc = 1;
+        payload_argv = zmalloc(sizeof(robj *));
+        payload_argv[0] = createStringObject("FLUSHALL", 8);
+        payload_owned = 1;
+        payload_cmd = lookupCommandOriginalFirst(payload_argv, payload_argc);
+    }
 
     if (payload_cmd && (payload_cmd->proc == publishCommand || payload_cmd->proc == spublishCommand)) {
         mmPublishOriginate(argv, argc, payload_cmd->proc == spublishCommand);
@@ -30559,9 +30586,8 @@ static void rreplayFeedPayload(int dictid, struct serverCommand *payload_cmd, ro
         return;
     }
 
-    unsigned char own_slots[CLUSTER_SLOTS / 8];
     if (mmClusterProto() && mvccIsFlushCommand(payload_cmd)) {
-        mmClusterOwnSlots(own_slots);
+        if (flush_slot == MM_SLOT_NONE) mmClusterOwnSlots(own_slots);
         robj **flush_argv = zmalloc(sizeof(robj *) * 3);
         flush_argv[0] = payload_argv[0];
         incrRefCount(flush_argv[0]);
@@ -30599,7 +30625,8 @@ static void rreplayFeedPayload(int dictid, struct serverCommand *payload_cmd, ro
     if (mvccIsFlushCommand(payload_cmd)) {
         int flush_db = payload_cmd->proc == flushallCommand ? -1 : dictid;
         mvccAofFlush(flush_db, mvcc_ts, 0, server.cluster_enabled ? own_slots : NULL, 0);
-        mvccApplyFlush(flush_db, mvcc_ts, 0, server.cluster_enabled ? own_slots : NULL, mvccFlushCommandLazy(payload_argv, payload_argc));
+        int lazy = flush_slot == MM_SLOT_NONE ? mvccFlushCommandLazy(argv, argc) : mvccFlushCommandLazy(argv + 2, argc - 2);
+        mvccApplyFlush(flush_db, mvcc_ts, 0, server.cluster_enabled ? own_slots : NULL, lazy);
     }
 
     if (rreplay_batch.active) {
