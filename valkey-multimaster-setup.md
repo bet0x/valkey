@@ -830,6 +830,11 @@ Other fields (not a complete list):
     streams, and the tombstones and set clocks of lists. The clocks of elements that exist count too: the GC removes
     them at the same cutoff. The bytes include the element entry of each key. During a full sync with merge, they
     include the element clocks of the peer.
+  - `mvcc_element_records`, `mvcc_element_record_bytes`: the keys with a record of the elements whose clocks the GC
+    removed while a peer was away, and an estimate of their memory: about 850 bytes for each key and 11 to 21 bytes for
+    each element. They go when all nodes have the writes
+  - `mvcc_element_records_refused`: how many times a key got no record, or lost it, because of the memory limit. The
+    old elements of such a key can come back when the peer deleted them
   - `mvcc_tombstone_limit_cuts`: how many times `mvcc-tombstone-max-memory` moved the GC cutoff
   - `mvcc_tombstone_limit_cutoff`: the last cutoff of this limit (a clock in microseconds, 0: none)
 
@@ -1387,8 +1392,16 @@ In doubt, the key stays on all nodes:
   nodes. After the tombstone GC removed the state of the key, or for a key that the node never had, it deletes nothing.
 - The old elements of a key that got a new element during the outage, if the GC of the returning node also removed the
   clocks of its elements before the link came back (`mvcc-tombstone-max-age` or `mvcc-tombstone-max-memory` on that
-  node). The node then knows only the clock of the last write of the key. For a list, only elements that an `LSET` can
-  have changed stay. Consumer groups of a deleted stream that got a new entry stay too.
+  node), and the node has no record for them. When this GC removes the clocks of a hash, set, sorted set or stream, it
+  keeps a small record for the key, until all nodes have the writes. With the record, the deleted elements stay deleted.
+  The records use at most half of `mvcc-tombstone-max-memory`, or 64 MB if it is 0. Above that, keys get no record, and their old elements stay
+  (`mvcc_element_records_refused`). The same is true while the node is above `mvcc-tombstone-max-memory` and the writes
+  are faster than the GC for more than 3 seconds. Both nodes need a version with these records.
+  For a list, only elements that an `LSET` can have changed stay. On a node that started from an AOF without an RDB part,
+  all old elements of such a list stay. Consumer groups of a deleted stream that got a new entry stay too.
+- A partial write (`INCR`, `APPEND`, `HINCRBY`, `ZINCRBY`) that only the returning node has: the key or the element stays,
+  with its full value. The other elements of the key can go. If the peer deleted all of the key, the value has also the part
+  from before the delete.
 - A key with an expire, or with a log of partial writes, whose last clock does not name a write of an origin.
 - A peer with an older version: no key is a delete without its tombstone. There a deleted key can come back on all nodes
   after the tombstones are gone.

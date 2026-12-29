@@ -8,7 +8,7 @@ proc mmt_check {nodes} {
 }
 
 proc mmt_used {n} {
-    expr {[status $n mvcc_tombstone_bytes] + [status $n mvcc_element_clock_bytes]}
+    expr {[status $n mvcc_tombstone_bytes] + [status $n mvcc_element_clock_bytes] + [status $n mvcc_element_record_bytes]}
 }
 
 # Keys of each type: deleted, deleted and made again, expired, and with deleted elements.
@@ -146,6 +146,21 @@ start_server [list overrides $mmt_overrides] {
         # The state of the last 2 seconds stays, and a bucket has 2 seconds.
         wait_for_condition 100 100 {[mmt_used $A] <= 409600} else {fail "[mmt_used $A] bytes"}
         assert_morethan [status $A mvcc_tombstones] 0
+        mmt_check [list $A]
+    }
+
+    test {MM tombstones: the records of the elements that the GC removed the clocks of use at most half of the limit} {
+        for {set k 0} {$k < 30} {incr k} {
+            $A eval {for i = 1, 20 do for f = 1, 50 do redis.call('hset', KEYS[1] .. i, f, 'v') end end} 1 hash:$k:
+        }
+        after 5000
+        $A set tick v
+        wait_for_condition 100 100 {[status $A mvcc_element_clocks] == 0} else {fail "[status $A mvcc_element_clocks] element clocks"}
+        wait_for_condition 100 100 {[mmt_used $A] <= 409600} else {fail "[mmt_used $A] bytes"}
+        assert_morethan [status $A mvcc_element_records] 100
+        assert_lessthan_equal [status $A mvcc_element_record_bytes] 204800
+        assert_morethan [status $A mvcc_element_records_refused] 0
+        assert_equal 50 [$A hlen hash:0:1]
         mmt_check [list $A]
     }
 

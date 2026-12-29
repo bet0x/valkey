@@ -7321,6 +7321,8 @@ static sds genMultiMasterInfoString(sds info) {
             "mm_publish_received:%llu\r\n", server.mm_publish_received,
             "mm_publish_copies:%llu\r\n", server.mm_publish_copies));
     unsigned long long mvcc_tombs, mvcc_tomb_bytes, mvcc_elem_clocks, mvcc_elem_bytes, mvcc_limit_cuts, mvcc_limit_cutoff;
+    unsigned long long mvcc_ages, mvcc_ages_bytes, mvcc_ages_refused;
+    replicationMVCCAges(&mvcc_ages, &mvcc_ages_bytes, &mvcc_ages_refused);
     replicationMVCCTombstones(&mvcc_tombs, &mvcc_tomb_bytes);
     replicationMVCCElemState(&mvcc_elem_clocks, &mvcc_elem_bytes);
     replicationMVCCLimitStats(&mvcc_limit_cuts, &mvcc_limit_cutoff);
@@ -7331,6 +7333,9 @@ static sds genMultiMasterInfoString(sds info) {
             "mvcc_tombstone_bytes:%llu\r\n", mvcc_tomb_bytes,
             "mvcc_element_clocks:%llu\r\n", mvcc_elem_clocks,
             "mvcc_element_clock_bytes:%llu\r\n", mvcc_elem_bytes,
+            "mvcc_element_records:%llu\r\n", mvcc_ages,
+            "mvcc_element_record_bytes:%llu\r\n", mvcc_ages_bytes,
+            "mvcc_element_records_refused:%llu\r\n", mvcc_ages_refused,
             "mvcc_tombstone_limit_cuts:%llu\r\n", mvcc_limit_cuts,
             "mvcc_tombstone_limit_cutoff:%llu\r\n", mvcc_limit_cutoff));
     info = sdscatprintf(info, "mvcc_bad_clock_frames:%llu\r\nmvcc_bad_clocks:%llu\r\n", server.mvcc_bad_clock_frames,

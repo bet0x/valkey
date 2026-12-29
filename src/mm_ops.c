@@ -76,6 +76,11 @@ void replicationMMFieldTtlCross(int dbid, robj *key, sds name);
 robj **replicationMMFullKeyArgv(int dbid, robj *key, int *argcp);
 void replicationMMFold(int dbid, robj *key, uint64_t ts);
 int replicationMMKeyIsPartial(int dbid, robj *key);
+int replicationMMOpGone(sds mk, sds name, uint64_t ts, const char *tie_break);
+void replicationMMOpMark(sds mk, uint64_t ts);
+int replicationMMOpMarkStays(uint64_t ts);
+void replicationMMOpMarkGone(uint64_t ts);
+void replicationMMAwayOpNote(sds mk, sds name, uint64_t ts, const char *tie_break);
 robj *replicationMMLookupReplayKey(int dbid, robj *key);
 void replicationMMFoldValue(int dbid, robj *key, uint64_t ts, robj *o, long long expire);
 int replicationMMApplyPendingWrite(robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break);
@@ -5904,6 +5909,46 @@ int mmOpsMergeHasKey(int dbid, const char *name, size_t len) {
     return found;
 }
 
+/* Return 1 if fn returns 1 for each kept entry of the key mk in the current merge, of the local log or of the peer
+ * log. */
+int mmOpsMergeAll(sds mk, int local, int (*fn)(sds mk, uint64_t ts, const char *tb)) {
+    dictEntry *de = mmo.merge ? dictFind(mmo.merge, mk) : NULL;
+    mmoKey *k = de ? dictGetVal(de) : NULL;
+    for (size_t i = 0; k && i < k->n; i++) {
+        mmoEntry *en = mmoAt(k, i);
+        if (((en->flags & MMO_LOCAL_KEPT) != 0) == (local != 0) && !fn(mk, en->ts, en->tb)) return 0;
+    }
+    return 1;
+}
+
+/* Return 1 if fn returns 1 for each entry of the encoded log state of the key mk, 0 also if the log is not valid. */
+int mmOpsLogAll(sds mk, const char *state, size_t len, int (*fn)(sds mk, uint64_t ts, const char *tb)) {
+    size_t n;
+    mmoEntry **e = mmoDecodeEntries(state, len, &n, 1);
+    if (e == NULL) return 0;
+    int all = 1;
+    for (size_t i = 0; i < n; i++) {
+        if (all) all = fn(mk, e[i]->ts, e[i]->tb);
+        mmoEntryFree(e[i]);
+    }
+    zfree(e);
+    return all;
+}
+
+/* The clock and the tie-break of the newest kept entry of the element elem of the key mk in the current merge, of the
+ * local log or of the peer log. 0 if there is none. */
+uint64_t mmOpsMergeNewestWrite(sds mk, sds elem, int local, const char **tb) {
+    dictEntry *de = mmo.merge ? dictFind(mmo.merge, mk) : NULL;
+    mmoEntry *newest = de ? mmoElemNewest(dictGetVal(de), elem) : NULL, *en = newest;
+    while (en && ((en->flags & MMO_LOCAL_KEPT) != 0) != (local != 0)) {
+        en = MMO_LINK(en)->prev;
+        if (en == newest) en = NULL;
+    }
+    if (en == NULL) return 0;
+    *tb = en->tb;
+    return en->ts;
+}
+
 /* Call fn for the composed key of each key that has kept entries in the current merge (mmOpsMergeBegin()). */
 void mmOpsMergeForEachKey(void (*fn)(const char *mk, size_t len)) {
     if (mmo.merge == NULL) return;
@@ -6007,6 +6052,17 @@ static void mmoKeyFreeEntriesInMerge(mmoKey *k) {
     }
 }
 
+/* The first n entries of the log k leave it, and their writes stay in the value. Return 1 if the record of the key has
+ * the clock of each of them (replicationMMOpGone()). */
+static int mmoEntriesGone(mmoKey *k, sds mk, size_t n) {
+    int noted = 1;
+    for (size_t i = 0; i < n; i++) {
+        mmoEntry *en = mmoAt(k, i);
+        if (en->kind == MMO_STRING || en->elem == NULL || !replicationMMOpGone(mk, en->elem, en->ts, en->tb)) noted = 0;
+    }
+    return noted;
+}
+
 /* Undo the entries of the log k (composed key mk) that are not older than the GC floor of the key at the start of the
  * merge (mmOpsKeyFloor()), so the value is its base value, and keep them for mmOpsMergeEnd(). The older entries are in
  * the value and leave the log: the GC mark of the key goes to the newest of them, as for the GC (the GC raises the
@@ -6014,7 +6070,10 @@ static void mmoKeyFreeEntriesInMerge(mmoKey *k) {
  * than the floor of the key, so the floors of this merge do not change. The log is then empty. */
 static void mmoMergeTake(mmoKey *k, sds mk) {
     size_t n, pos = mmoFirstNotOlder(k, mmOpsKeyFloor(mk, sdslen(mk), mmo.merge_floor));
-    if (pos) mmoMarkRaise(mk, sdslen(mk), mmoAt(k, pos - 1)->ts);
+    if (pos && mmoEntriesGone(k, mk, pos))
+        mmoMarkRaiseIn(&mmo.marks, mk, sdslen(mk), mmoAt(k, pos - 1)->ts);
+    else if (pos)
+        mmoMarkRaise(mk, sdslen(mk), mmoAt(k, pos - 1)->ts);
     mmoEntry **e = mmoUndoTail(k, pos, 1, 0, NULL, 0, &n);
     for (size_t i = 0; i < n; i++) e[i]->flags |= MMO_LOCAL_KEPT;
     mmoMergeKeep(mk, sdslen(mk), e, n);
@@ -6252,7 +6311,10 @@ int mmOpsMergePeerKey(int dbid, const char *name, size_t len, robj **valp, long 
     while (first < n && e[first]->ts < floor) first++;
     sds mk = mmoComposeKey(dbid, name, len);
     if (first) mmoMarkRaiseIn(&mmo.merge_marks, mk, sdslen(mk), e[first - 1]->ts);
-    for (size_t i = 0; i < first; i++) mmoEntryFree(e[i]);
+    for (size_t i = 0; i < first; i++) {
+        replicationMMAwayOpNote(mk, e[i]->kind == MMO_STRING ? NULL : e[i]->elem, e[i]->ts, e[i]->tb);
+        mmoEntryFree(e[i]);
+    }
     robj *key = createStringObject(name, len);
     for (size_t i = n; i > first;) {
         size_t lo = i;
@@ -6436,6 +6498,9 @@ unsigned long mmOpsMergeEnd(uint64_t floor) {
  * write, and the side with the higher floor gives the value (mvccMergeFloorCmp() in replication.c). */
 static void mmoMarkRaise(const char *mk, size_t len, uint64_t ts) {
     mmoMarkRaiseIn(&mmo.marks, mk, len, ts);
+    sds key = sdsnewlen(mk, len);
+    replicationMMOpMark(key, ts);
+    sdsfree(key);
 }
 
 /* Raise the mark of a composed key in the dict *marks (created if NULL) to ts. */
@@ -6470,8 +6535,10 @@ static void mmoMergeMarksEnd(uint64_t floor) {
     dictRelease(marks);
 }
 
+/* Raise the GC mark of a key to a mark from an RDB, an AOF, the primary or a merge. The record of the key does not change:
+ * from the first three it comes with its own clock of the partial writes (replicationMMOpMark()). */
 void mmOpsRaiseGcMark(const char *mvcc_key, size_t len, uint64_t ts) {
-    mmoMarkRaise(mvcc_key, len, ts);
+    mmoMarkRaiseIn(&mmo.marks, mvcc_key, len, ts);
 }
 
 /* The GC mark of a key, 0 if it has none. */
@@ -6509,16 +6576,17 @@ typedef struct mmoMarkScan {
 } mmoMarkScan;
 
 /* A mark goes when its key does not exist (a merge then has no value of this side to keep), when it is older than
- * mvcc-tombstone-max-age (a node that is away for longer can also bring back deleted keys), or with a flush of its
- * database or slots. */
+ * mvcc-tombstone-max-age (not while a node that is away can lack the write, replicationMMOpMarkStays()), or with a
+ * flush of its database or slots. */
 static void mmoMarkScanOne(void *privdata, void *entry) {
     mmoMarkScan *ms = privdata;
     dictEntry *de = entry;
     sds mk = dictGetKey(de);
     int dbid = mmoComposedDb(mk, sdslen(mk));
-    int drop = dbid < 0 || dictGetUnsignedIntegerVal(de) < ms->age;
-    if (!drop && ms->dbid != -2 && ms->dbid != -1 && ms->dbid != dbid) return;
-    if (!drop && ms->slots) {
+    uint64_t ts = dictGetUnsignedIntegerVal(de);
+    int old = ts < ms->age && !replicationMMOpMarkStays(ts), drop = dbid < 0;
+    if (!drop && !old && ms->dbid != -2 && ms->dbid != -1 && ms->dbid != dbid) return;
+    if (!drop && !old && ms->slots) {
         int slot = (int)keyHashSlot(mk + sizeof(uint64_t), (int)(sdslen(mk) - sizeof(uint64_t)));
         if (!((ms->slots[slot >> 3] >> (slot & 7)) & 1)) return;
     }
@@ -6526,8 +6594,9 @@ static void mmoMarkScanOne(void *privdata, void *entry) {
         sds name = sdsnewlen(mk + sizeof(uint64_t), sdslen(mk) - sizeof(uint64_t));
         drop = server.db[dbid] == NULL || dbFind(server.db[dbid], name) == NULL;
         sdsfree(name);
+        if (old && !drop) replicationMMOpMarkGone(ts);
     }
-    if (drop) listAddNodeTail(ms->victims, sdsdup(mk));
+    if (drop || old) listAddNodeTail(ms->victims, sdsdup(mk));
 }
 
 static void mmoMarkDropVictims(list *victims) {
@@ -6579,7 +6648,10 @@ static void mmoGcKey(mmoGcCtx *gc, sds mk, mmoKey *k) {
         }
         size_t drop = 0;
         while (drop < k->n && drop < MMO_GC_CHUNK && mmoAt(k, drop)->ts < gc->cutoff) drop++;
-        mmoMarkRaise(mk, sdslen(mk), mmoAt(k, drop - 1)->ts);
+        if (mmoEntriesGone(k, mk, drop))
+            mmoMarkRaiseIn(&mmo.marks, mk, sdslen(mk), mmoAt(k, drop - 1)->ts);
+        else
+            mmoMarkRaise(mk, sdslen(mk), mmoAt(k, drop - 1)->ts);
         mmoDropPrefix(k, drop);
         mmo.gc_removed += drop;
         removed += drop;

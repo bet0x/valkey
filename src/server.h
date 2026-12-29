@@ -2139,6 +2139,8 @@ typedef struct rdbSaveInfo {
     list *mm_gcmarks_aux;                          /* mm-gcmarks-N AUX values (sds): the GC marks of the keys (mm_ops.c). */
     list *mm_partial_aux;                          /* mm-partial-N AUX values (sds): the keys that can lack older writes (mvccPartialGet()). */
     int mm_away_elems;                             /* There is an mm-away-elems AUX value (replicationMMAwayElemsAux()). */
+    int mm_away_ages;                              /* There is an mm-away-ages AUX value: the node uses the records of a forced GC (mvccAges). */
+    uint64_t mm_away_ops_gone;                     /* Its clock: the newest partial write whose GC mark is gone. */
     uint64_t mm_away_list_sets;                    /* Its clock: mmListSetsGone() of the node. */
     uint64_t mm_removed_clock;                     /* mm-removed-clock AUX value: the last remove without a delete. */
     char mm_origin_id[CONFIG_RUN_ID_SIZE + 1];     /* mm-origin-id AUX value, or an empty string. */
@@ -4456,6 +4458,7 @@ void replicationMVCCTombstonesStale(int dbid);
 void replicationMVCCTombstones(unsigned long long *count, unsigned long long *bytes);
 void replicationMVCCElemStateNote(uint64_t ts, int count, long long bytes);
 void replicationMVCCElemState(unsigned long long *count, unsigned long long *bytes);
+void replicationMVCCAges(unsigned long long *count, unsigned long long *bytes, unsigned long long *refused);
 void replicationMVCCLimitStats(unsigned long long *cuts, unsigned long long *cutoff);
 int replicationMVCCTombstoneCheck(char **err);
 /* Return 1 if the node has key clocks. db.c tells the changes of the keys only then, so a node without multi-master has no cost. */
@@ -4556,6 +4559,7 @@ int replicaofMMOffBadArity(client *c);
 sds replicationMMForgottenAux(void);
 sds replicationMMDataCoverAux(void);
 sds replicationMMAwayElemsAux(void);
+sds replicationMMAwayAgesAux(void);
 sds replicationMMDataClampedAux(void);
 sds replicationMMDataMergedAux(void);
 sds replicationMMLinkDataAux(int complete_runtimes);

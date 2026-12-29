@@ -164,42 +164,56 @@ mm_start_two_clusters 2 1 2 1 {tags {"repl external:skip cluster"}} {
         foreach i {0 1 3 4} {R $i DEBUG MM-TOMBSTONE-CHECK}
     }
 
-    test "MM cluster away: the elements that the peer cluster deleted stay deleted in a key that got a new element" {
+    foreach gc {0 1} {
+    test "MM cluster away: the elements that the peer cluster deleted stay deleted in a key that got a new element, GC of the cluster that was away $gc" {
         set before [mmca_sum [concat $A $B] mm_away_elements_removed]
         foreach tag $tags n $A {
-            foreach k {del rem} {
+            foreach k "del$gc rem$gc" {
                 R $n HSET "{$tag}h:$k" o1 v o2 v k1 v
                 R $n SADD "{$tag}s:$k" o1 o2 k1
                 R $n ZADD "{$tag}z:$k" 1 o1 1 o2 1 k1
                 foreach {id v} {1-1 o1 1-2 o2 1-3 k1} {R $n XADD "{$tag}x:$k" $id f $v}
                 R $n RPUSH "{$tag}l:$k" o1 o2 k1
             }
+            R $n HSET "{$tag}ops$gc" f 1 g 1
         }
         wait_for_condition 100 100 {[mmca_equal $A $B]} else {fail "the keys did not reach cluster B"}
         after 2100
         mmca_cut {0 1 2} {3 4 5}
         foreach tag $tags n $B {
-            R $n HSET "{$tag}h:rem" n1 v
-            R $n SADD "{$tag}s:rem" n1
+            R $n HSET "{$tag}h:rem$gc" n1 v
+            R $n SADD "{$tag}s:rem$gc" n1
+            R $n HINCRBY "{$tag}ops$gc" f 5
         }
         foreach tag $tags n $A {
-            foreach t {h s z x l} {R $n DEL "{$tag}$t:del"}
-            R $n HDEL "{$tag}h:rem" o1 o2
-            R $n SREM "{$tag}s:rem" o1 o2
-            R $n ZREM "{$tag}z:rem" o1 o2
-            R $n XDEL "{$tag}x:rem" 1-1 1-2
-            R $n LREM "{$tag}l:rem" 0 o1
-            R $n LREM "{$tag}l:rem" 0 o2
+            foreach t {h s z x l} {R $n DEL "{$tag}$t:del$gc"}
+            R $n DEL "{$tag}ops$gc"
+            R $n HDEL "{$tag}h:rem$gc" o1 o2
+            R $n SREM "{$tag}s:rem$gc" o1 o2
+            R $n ZREM "{$tag}z:rem$gc" o1 o2
+            R $n XDEL "{$tag}x:rem$gc" 1-1 1-2
+            R $n LREM "{$tag}l:rem$gc" 0 o1
+            R $n LREM "{$tag}l:rem$gc" 0 o2
         }
         mmca_pad [concat {0 1} $B]
         mmca_gc {0 1}
         foreach tag $tags n $B {
-            foreach k {del rem} {
+            foreach k "del$gc rem$gc" {
                 R $n HSET "{$tag}h:$k" n1 v
                 R $n SADD "{$tag}s:$k" n1
                 R $n ZADD "{$tag}z:$k" 1 n1
                 R $n XADD "{$tag}x:$k" 2-1 f n1
                 R $n RPUSH "{$tag}l:$k" n1
+            }
+            R $n HSET "{$tag}ops$gc" n1 1
+        }
+        if {$gc} {
+            foreach i $B {R $i CONFIG SET mvcc-tombstone-max-age 2}
+            foreach i $B {
+                wait_for_condition 100 100 {[s -$i mvcc_element_clocks] == 0 && [s -$i mvcc_element_records] >= 9} else {
+                    fail "node $i has [s -$i mvcc_element_clocks] element clocks and [s -$i mvcc_element_records] records"
+                }
+                R $i DEBUG MM-TOMBSTONE-CHECK
             }
         }
         mmca_heal {0 1 2} {3 4 5}
@@ -207,7 +221,7 @@ mm_start_two_clusters 2 1 2 1 {tags {"repl external:skip cluster"}} {
         set bad {}
         foreach nodes [list $A $B] {
             foreach tag $tags n $nodes {
-                foreach {k want} {del n1 rem {k1 n1}} {
+                foreach {k want} [list del$gc n1 rem$gc {k1 n1}] {
                     foreach {t got} [list h [lsort [R $n HKEYS "{$tag}h:$k"]] s [lsort [R $n SMEMBERS "{$tag}s:$k"]] \
                         z [lsort [R $n ZRANGE "{$tag}z:$k" 0 -1]] x [lmap e [R $n XRANGE "{$tag}x:$k" - +] {lindex $e 1 1}] \
                         l [R $n LRANGE "{$tag}l:$k" 0 -1]] {
@@ -217,12 +231,19 @@ mm_start_two_clusters 2 1 2 1 {tags {"repl external:skip cluster"}} {
             }
         }
         assert_equal {} $bad
+        foreach nodes [list $A $B] {
+            foreach tag $tags n $nodes {assert_equal {f 6 n1 1} [lsort -stride 2 [R $n HGETALL "{$tag}ops$gc"]]}
+        }
+        foreach i {0 1 2 3 4 5} {
+            wait_for_condition 100 100 {[s -$i mvcc_element_records] == 0} else {fail "node $i has [s -$i mvcc_element_records] records"}
+        }
         wait_for_condition 100 100 {
             [R 5 DBSIZE] == [R 3 DBSIZE] && [s -5 mm_digest] eq [s -3 mm_digest] && [R 5 DEBUG DIGEST] eq [R 3 DEBUG DIGEST]
         } else {
             fail "a replica does not have the data of its primary"
         }
         assert {[mmca_sum [concat $A $B] mm_away_elements_removed] > $before}
+    }
     }
 
     test "MM cluster away: after a restart of a node of each cluster with a clean shutdown (RDB, AOF), the deleted keys stay deleted" {

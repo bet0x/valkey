@@ -303,7 +303,7 @@ proc mma_elems_differ {nodes type key want} {
 
 # Two nodes with the elements o1, o2 and k1 in each key that keys gives (a list of type and key). The link is cut, and P
 # has n1 as new element of the keys *:early before the writes of A in body, and of the keys *:late after the GC of A.
-# Then the GC of A removed all tombstones, and the frames of both nodes are lost.
+# Then the GC of A removed all tombstones, and the frames of both nodes are lost. The body can restart the node P.
 proc mma_elem_outage {A P net keys body} {
     foreach {type key} $keys {foreach e {o1 o2 k1} {mma_elem_add $A $type $key $e}}
     wait_for_condition 100 100 {[mma_equal [list $A $P]]} else {fail "no convergence before the cut"}
@@ -313,6 +313,7 @@ proc mma_elem_outage {A P net keys body} {
     foreach {type key} $keys {if {[string match *:early $key]} {mma_elem_add $P $type $key n1}}
     after 10
     uplevel 1 $body
+    set P [uplevel 1 {set P}]
     set pad [string repeat x 500]
     for {set i 0} {$i < 60} {incr i} {
         $A set pad $pad
@@ -505,6 +506,133 @@ mma_mesh 2 {rreplay-pending-max-entries 10 multi-master-flow-control no} {
         foreach {type key} $keys {assert_equal "" [mma_elems_differ $nodes $type $key {k1 n1 o1 o2}]}
         foreach n $nodes {assert_equal {0 0} [list [status $n mm_away_elements_refused] [status $n mm_away_elements_removed]]}
     }
+}
+}
+
+# The forced GC of P (max-age or max-memory) passes the writes of P in the outage. A key keeps one record of the elements
+# whose clocks it removed.
+proc mma_forced_gc {P how keys} {
+    if {$how eq {max-memory}} {
+        for {set i 0} {$i < 2000} {incr i} {$P sadd junk member:$i}
+        after 2100
+        $P sadd junk last
+        $P config set mvcc-tombstone-max-memory 200kb
+        wait_for_condition 100 100 {[mma_state_bytes $P] <= 204800 && [status $P mvcc_element_records] >= $keys} else {
+            fail "[mma_state_bytes $P] bytes, [status $P mvcc_element_records] records"
+        }
+    } else {
+        $P config set mvcc-tombstone-max-age 2
+        wait_for_condition 100 100 {[status $P mvcc_element_clocks] == 0 && [status $P mvcc_element_records] >= $keys} else {
+            fail "[status $P mvcc_element_clocks] element clocks, [status $P mvcc_element_records] records"
+        }
+    }
+    $P debug mm-tombstone-check
+}
+proc mma_state_bytes {n} {
+    expr {[status $n mvcc_tombstone_bytes] + [status $n mvcc_element_clock_bytes] + [status $n mvcc_element_record_bytes]}
+}
+
+# The GC of the node that was away also passes its own writes of the outage. Keys incr:
+# a partial write (HINCRBY, ZINCRBY, INCR) has no clock of its element or key, and it must not get lost. A list state from
+# an AOF does not tell the LSET clocks that are gone, so a list is not in the case with an AOF.
+if {[mm_net_supported]} {
+foreach {conflict how restart types} {
+    lww max-age no {hash set zset stream list pathhash}
+    lww max-memory aof {hash set zset stream pathhash}
+    lww max-age rdb {hash set zset stream list pathhash}
+    add-wins max-age no set
+} {
+mma_mesh 2 [list rreplay-pending-max-entries 10 multi-master-flow-control no mm-set-conflict $conflict] {
+    start_server [list overrides {save {} active-replica no multi-master no repl-diskless-sync-delay 0}] {
+        lassign $nodes A P
+        set R [srv 0 client]
+        $R replicaof [srv -1 host] [srv -1 port]
+        if {$restart eq {aof}} {
+            $P config set appendonly yes
+            waitForBgrewriteaof $P
+        } elseif {$restart eq {rdb}} {
+            $P config set save "3600 1000000"
+        }
+        $P config rewrite
+        set keys {}
+        foreach type $types {
+            foreach what {del rem both} {lappend keys $type $type:$what:early}
+        }
+
+        test "MM away: the elements that a peer deleted stay deleted after a GC by $how on the node that was away, restart $restart ($conflict)" {
+            $A hset incr:hash f 1 g 1
+            $A zadd incr:zset 1 f 1 g
+            for {set i 0} {$i < 10} {incr i} {
+                $A hset incr:only$i f 1 g 1
+                $A incr incr:str$i
+            }
+            $A set incr:old 1
+            $A incr incr:old
+            mma_elem_outage $A $P $net $keys {
+                $P hset incr:hash n1 1
+                $P zadd incr:zset 1 n1
+                $P hincrby incr:hash f 5
+                $P zincrby incr:zset 5 f
+                for {set i 0} {$i < 10} {incr i} {
+                    $P hincrby incr:only$i f 5
+                    $P incrby incr:str$i 5
+                    $A del incr:only$i incr:str$i
+                }
+                $A del incr:hash incr:zset incr:old
+                foreach {type key} $keys {
+                    switch -glob $key {
+                        *:del:* {$A del $key}
+                        *:rem:* {foreach e {o1 o2} {mma_elem_rem $A $type $key $e}}
+                        *:both:* {
+                            $A del $key
+                            mma_elem_add $A $type $key a1
+                        }
+                    }
+                }
+                mma_forced_gc $P $how [llength [lsearch -all -inline -not -exact $types list]]
+                if {$restart ne {no}} {
+                    restart_server -1 true false
+                    set P [srv -1 client]
+                    set nodes [list $A $P]
+                    $P config set rreplay-pending-max-entries 1000
+                    assert {[status $P mvcc_element_records] > 0}
+                }
+                foreach {type key} $keys {if {[string match *:rem:* $key]} {mma_elem_add $P $type $key n2}}
+                after 3000
+                $P debug mm-tombstone-check
+            }
+            mm_net_heal $net
+            wait_for_condition 300 100 {[status $P mm_mesh_closed] == 1 && [$A exists padp] && [$P exists pad]} else {fail "no merge"}
+            wait_for_condition 300 100 {[mma_equal $nodes] && [status $P mm_away_keys_pending] == 0 && [status $P mm_content_digest] eq [status $A mm_content_digest]} else {fail "no convergence"}
+            set bad {}
+            foreach {type key} $keys {
+                set want [dict get {del n1 rem {k1 n1 n2} both {a1 n1}} [lindex [split $key :] 1]]
+                if {$key eq {list:both:early}} {set want a1}
+                set differ [mma_elems_differ $nodes $type $key $want]
+                if {$differ ne ""} {lappend bad $differ}
+            }
+            assert_equal {} $bad
+            foreach n $nodes {
+                assert_equal {f 6 n1 1} [lsort -stride 2 [$n hgetall incr:hash]]
+                assert_equal {n1 1 f 6} [$n zrange incr:zset 0 -1 withscores]
+                for {set i 0} {$i < 10} {incr i} {assert_equal {{f 6} 6} [list [$n hgetall incr:only$i] [$n get incr:str$i]]}
+                assert_equal 0 [$n exists incr:old]
+                $n debug mm-tombstone-check
+            }
+        }
+
+        test "MM away: a plain replica of that node has the same data, and the records go when all nodes have the writes ($how, restart $restart, $conflict)" {
+            wait_for_condition 200 100 {[$R dbsize] == [$P dbsize] && [status $R mm_digest] eq [status $P mm_digest] && [$R debug digest] eq [$P debug digest]} else {
+                fail "the replica has other data than its primary"
+            }
+            foreach n [list $A $P $R] {
+                wait_for_condition 200 100 {[status $n mvcc_element_records] == 0 && [status $n mvcc_element_record_bytes] == 0} else {
+                    fail "[status $n mvcc_element_records] records, [status $n mvcc_element_record_bytes] bytes"
+                }
+            }
+        }
+    }
+}
 }
 }
 
