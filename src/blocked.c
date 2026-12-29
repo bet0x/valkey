@@ -261,6 +261,7 @@ void unblockClient(client *c, int queue_for_reprocessing) {
         unlinkBlockInUseClient(c);
         break;
     case BLOCKED_MMOWNER:
+        mmOwnerUnblocked(c);
         break;
     default:
         serverPanic("Unknown btype in unblockClient().");

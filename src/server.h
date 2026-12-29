@@ -2853,6 +2853,7 @@ struct valkeyServer {
     char *mm_owned_keys;                                         /* multi-master-owned-keys: glob patterns of owned keys. */
     char *mm_key_owner;                                          /* multi-master-key-owner: "self" or "<host>:<port>". */
     int mm_owner_timeout;                                        /* multi-master-owner-timeout in milliseconds. */
+    int mm_owner_max_blocked;                                    /* multi-master-owner-max-blocked. */
     int mm_list_tracking;                                        /* The list writes of keys have IDs (mm_list.c): multi-master, or a replica of it. */
     unsigned long long mm_key_state_lookups;                     /* Lookups of the key state of multi-master: the key clock table and the pending epoch changes. */
     int mm_unit_work;                                            /* A multi-master step waits for the end of the execution unit (mmEpochSettle(), mmListUnitEnd()). */
@@ -5483,6 +5484,10 @@ int mmOwnerClassify(struct serverCommand *cmd, robj **argv, int argc);
 const char *mmOwnerRejectReason(client *c, int cmd_class, int nested);
 void mmOwnerForward(client *c);
 void mmOwnerTimedOut(client *c);
+int mmOwnerClientUnblock(client *c, int error);
+void mmOwnerUnblocked(client *c);
+unsigned long mmOwnerBlockingLinks(void);
+void mmOwnerCron(void);
 void mmOwnerNotePeerWrite(struct serverCommand *cmd, robj **argv, int argc);
 void mmOwnerConfigChanged(void);
 sds mmOwnerInfo(sds info);

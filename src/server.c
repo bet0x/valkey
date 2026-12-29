@@ -1822,6 +1822,7 @@ long long serverCron(struct aeEventLoop *eventLoop, long long id, void *clientDa
     /* Cleanup expired MIGRATE cached sockets. */
     run_with_period(1000) {
         migrateCloseTimedOutSockets();
+        mmOwnerCron();
     }
 
     /* Resize tracking keys table if needed. This is also done at every

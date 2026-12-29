@@ -1532,7 +1532,7 @@ does not allow `MULTIMASTER`. In cluster mode, each node removes the old ID at o
    a value (PFCOUNT updates the cached cardinality of a HyperLogLog). Such a command goes only to the plain replicas of
    the node, as upstream, not to the peers.
 17. Unique values from more than one node (see note 12): two opt-in ways.
-   - Owned keys: set `multi-master-owned-keys` (glob patterns, for example `id:* seq:*`) on all nodes. Set `multi-master-key-owner self` on one node (the owner). On the other nodes, set `multi-master-key-owner <host>:<port>` of the owner. In cluster mode, the value on the other clusters is the entry of `multi-master-peers` of the owner cluster. The owner of a key is then the primary of its slot in that cluster. A node that is not the owner sends each write of an owned key to the owner. It uses a connection with `primaryuser`/`primaryauth`. It replies with the reply of the owner. Thus INCR gives unique and consecutive values. If the owner is not reachable or gives no reply in `multi-master-owner-timeout` milliseconds (default 5000), the client gets an error. The error is `-MMOWNERDOWN` or `-MMOWNERTIMEOUT`. The command can have run on the owner. On a node that is not the owner, a write of owned keys in MULTI, a script, a function or a module call gets `-MMOWNER`. A command with owned and other keys also gets `-MMOWNER`. Reads use the local value. Do not send a blocking command (`BLPOP`) for an owned key to a node that is not the owner ([section 12](#options-for-a-workload-that-does-not-fit)). To move the owner, first stop the writes on the old owner. Then wait until the new owner has its writes. Then change `multi-master-key-owner` on all nodes. `mm_owner_conflicts` on the owner counts writes of owned keys from other nodes (a configuration that is not the same on all nodes).
+   - Owned keys: set `multi-master-owned-keys` (glob patterns, for example `id:* seq:*`) on all nodes. Set `multi-master-key-owner self` on one node (the owner). On the other nodes, set `multi-master-key-owner <host>:<port>` of the owner. In cluster mode, the value on the other clusters is the entry of `multi-master-peers` of the owner cluster. The owner of a key is then the primary of its slot in that cluster. A node that is not the owner sends each write of an owned key to the owner. It uses a connection with `primaryuser`/`primaryauth`. It replies with the reply of the owner. Thus INCR gives unique and consecutive values. If the owner is not reachable or gives no reply in `multi-master-owner-timeout` milliseconds (default 5000), the client gets an error. The error is `-MMOWNERDOWN` or `-MMOWNERTIMEOUT`. The command can have run on the owner. On a node that is not the owner, a write of owned keys in MULTI, a script, a function or a module call gets `-MMOWNER`. A command with owned and other keys also gets `-MMOWNER`. Reads use the local value. A command that can block (`BLPOP`, `XREADGROUP BLOCK`) gets its own connection to the owner, so it does not hold the writes of other clients. `multi-master-owner-max-blocked` (default 1000) is the limit of these commands on one node ([section 12](#options-for-a-workload-that-does-not-fit)). `mm_owner_blocked` and `mm_owner_blocking_links` in `INFO multimaster` show the commands that wait and the open connections. To move the owner, first stop the writes on the old owner. Then wait until the new owner has its writes. Then change `multi-master-key-owner` on all nodes. `mm_owner_conflicts` on the owner counts writes of owned keys from other nodes (a configuration that is not the same on all nodes).
    - `MMNEXTID <key>`: gives an ID from the counter of this node in the hash `<key>`. The field is the stream tag of the node (8 hex digits). The ID is `counter * 2^32 + tag`. The command is always available on a multi-master node, also without a link. The IDs are unique, but not consecutive. It goes to the peers as `HINCRBY` of the field of the node. It gives an error when another origin has the same stream tag (`mm_stream_tag_conflicts`). With `multi-master no` in the config, the command does not exist, as on upstream Valkey (`ERR unknown command 'mmnextid', ...`). It then changes no data.
 18. Automatic mesh (`multi-master-auto-mesh yes`, standalone mode only). Each node keeps a table of the members in `mm-mesh.local` in its `dir`. The table has one entry for each origin ID, with the state member or removed and a last-writer-wins clock. The node sends the table on its forward links one time each second. `INFO multimaster` shows `mm_auto_mesh_members`, `mm_auto_mesh_removed` and `mm_auto_mesh_<n>`.
    - Join: `MULTIMASTER ADD` of one node of the mesh on the new node, or of the new node on one node of the mesh.
@@ -2303,7 +2303,7 @@ does not allow `MULTIMASTER`. In cluster mode, each node removes the old ID at o
       merge and writes, and the `ACL LOG` was empty on each node. The repair request in cluster mode is
       `REPLCONF mm-repair`. A standalone node that is a peer cluster of a cluster (008 C13) also needs `+role` on the
       standalone node. The map read sends `MULTIMASTER MYID` and `ROLE` to it. `ROLE` only reads the role. With owned
-      keys, add `+hello +select` and the commands that the clients run on the owned keys. Also add the key patterns of
+      keys, add `+hello +select +client|id +client|unblock` and the commands that the clients run on the owned keys. Also add the key patterns of
       the owned keys (`~id:*`). The owner runs these commands as this user. A command that the user cannot run gets
       `-NOPERM`. The link logs "Error reply on multi-master peer link" and connects again. `ACL LOG` of the peer shows
       the command.
@@ -2907,10 +2907,18 @@ write that another node accepted before.
      refusal.
    - Reads are local. They can be older than the data of the owner. This includes `XPENDING`: the group of an owned
      stream is only on the owner.
-   - Do not send a command that blocks (`BLPOP`, `XREADGROUP BLOCK`) for an owned key to a node that is not the owner.
-     All clients of that node use one connection to the owner. The owned writes of the other clients wait until that
-     command ends. If it blocks longer than `multi-master-owner-timeout`, they get `-MMOWNERDOWN`. Connect these
-     workers to the owner, or use `LPOP` or `XREADGROUP` without `BLOCK`.
+   - A command that blocks (`BLPOP`, `XREADGROUP BLOCK`) works on each node. It uses its own connection to the owner,
+     and the other clients do not wait for it. `multi-master-owner-timeout` does not include the block time.
+     - Each blocked worker uses one client connection of the owner. Set `maxclients` of the owner for the workers of all
+       nodes. More than `multi-master-owner-max-blocked` (default 1000) blocked commands on one node get
+       `-MMOWNER too many blocking commands`. The other owned writes continue.
+     - If a worker disconnects while it waits, the node closes the connection to the owner, and the owner gives the job
+       to another worker. If the owner sent the job just before that, the job is lost, as with one Valkey server. For
+       jobs that must not be lost, use `XREADGROUP` with `XACK`, or `BLMOVE`.
+     - With a block time of 0, a worker also waits while the owner does not answer. It gets an error when the
+       connection closes. TCP keepalive (`tcp-keepalive`) finds an owner host that is gone.
+   - The other owned writes of a node use one connection. A very large reply (for example `LPOP` with a large count)
+     delays the replies after it.
    - A lock with a TTL is not a full guarantee, also on one node: the TTL can end while the client works. Two owners at
      the same time (an incorrect change of the owner) also give two locks.
 3. A part for each node. Divide the stock or the limit, and give each node its own key (for example `stock:7:a` and

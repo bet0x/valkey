@@ -1484,6 +1484,14 @@ mm_start_two_clusters 2 0 2 0 {tags {"repl external:skip cluster"}} {
         assert_morethan [s -2 mm_owner_forwarded] 0
         assert_morethan [s -3 mm_owner_forwarded] 0
         foreach i {0 1} { assert_equal 0 [s -$i mm_owner_forwarded] }
+        foreach i {2 3} { R $i CONFIG SET multi-master-owner-timeout 300 }
+        foreach k $keys {
+            set n [expr {[catch {R 2 rpush $k:l v}] ? 3 : 2}]
+            if {$n == 3} {R 3 rpush $k:l v}
+            assert_equal [list $k:l v] [R $n blpop $k:l 1]
+            assert_equal {} [R $n blpop $k:l 1]
+        }
+        foreach i {2 3} { R $i CONFIG SET multi-master-owner-timeout 5000 }
         foreach i {0 1 2 3} {
             R $i CONFIG SET multi-master-owned-keys {}
             R $i CONFIG SET multi-master-key-owner {}

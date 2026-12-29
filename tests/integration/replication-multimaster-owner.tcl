@@ -195,6 +195,7 @@ start_server {overrides {save {}}} {
         $w incr id:t2
         $w flush
         wait_for_condition 100 10 {[status $A mm_owner_pending] == 1} else {fail "the first write does not wait for the owner"}
+        after 10
         set q [valkey_deferring_client -1]
         $q incr id:t
         $q flush
@@ -252,17 +253,180 @@ start_server {overrides {save {}}} {
         $s close
     }
 
+    # Start a blocking command on a new client of A, and wait until it blocks on the owner.
+    proc mmow_block {args} {
+        set n [s -2 blocked_clients]
+        set c [valkey_deferring_client -1]
+        $c {*}$args
+        $c flush
+        wait_for_blocked_clients_count [expr {$n + 1}] 100 10 -2
+        return $c
+    }
+
+    test {MM owner: a blocking command does not hold the owned writes of the other clients} {
+        $O del id:n
+        $A xgroup create seq:bs g $ mkstream
+        set cmds {{blpop id:l1 0} {brpop id:l2 0} {blmove id:l3 id:l3d left right 0} {brpoplpush id:l4 id:l4d 0}
+            {blmpop 0 1 id:l5 left} {bzpopmin id:z1 0} {bzpopmax id:z2 0} {bzmpop 0 1 id:z3 min}
+            {xreadgroup group g c count 1 block 0 streams seq:bs >}}
+        set clients {}
+        foreach cmd $cmds {lappend clients [mmow_block {*}$cmd]}
+        assert_equal 9 [status $A mm_owner_blocked]
+        assert_equal 9 [status $A mm_owner_blocking_links]
+        set start [clock milliseconds]
+        for {set k 1} {$k <= 20} {incr k} {assert_equal $k [$A incr id:n]}
+        assert_lessthan [expr {[clock milliseconds] - $start}] 1000
+        foreach k {1 2 3 4 5} {$A rpush id:l$k v$k}
+        foreach k {1 2 3} {$A zadd id:z$k $k m$k}
+        set xid [$A xadd seq:bs * f v]
+        set replies {}
+        foreach c $clients {
+            lappend replies [$c read]
+            $c close
+        }
+        assert_equal [list {id:l1 v1} {id:l2 v2} v3 v4 {id:l5 v5} {id:z1 m1 1} {id:z2 m2 2} {id:z3 {{m3 3}}} \
+            [list [list seq:bs [list [list $xid {f v}]]]]] $replies
+        assert_equal 0 [status $A mm_owner_blocked]
+        assert_equal 0 [status $A mm_owner_pending]
+    }
+
+    test {MM owner: a block time above multi-master-owner-timeout works, and the links are used again} {
+        $A config set multi-master-owner-timeout 300
+        set links [status $A mm_owner_blocking_links]
+        set c [mmow_block blpop id:long 1]
+        set start [clock milliseconds]
+        while {[status $A mm_owner_pending]} {
+            $A incr id:n
+            after 20
+        }
+        assert_equal {} [$c read]
+        assert_morethan [expr {[clock milliseconds] - $start}] 600
+        $c blpop id:long 0
+        $c flush
+        wait_for_blocked_clients_count 1 100 10 -2
+        after 700
+        $A rpush id:long v
+        assert_equal {id:long v} [$c read]
+        $c close
+        assert_equal $links [status $A mm_owner_blocking_links]
+        $A config set multi-master-owner-timeout 5000
+    }
+
+    test {MM owner: a client that disconnects in the block takes no element} {
+        set c [mmow_block blpop id:gone 0]
+        $c close
+        wait_for_blocked_clients_count 0 100 10 -2
+        assert_equal 0 [status $A mm_owner_blocked]
+        assert_equal 1 [$A rpush id:gone v]
+        assert_equal v [$O lpop id:gone]
+    }
+
+    test {MM owner: CLIENT UNBLOCK in the block gives the reply of the owner and takes no element} {
+        foreach acl {+client|id -client|id +client|id} {
+            $O acl setuser default $acl
+            $A config set multi-master-key-owner self
+            $A config set multi-master-key-owner $owner
+            foreach {reason want} {timeout {} error {UNBLOCKED*}} {
+                set c [valkey_deferring_client -1]
+                $c client id
+                set id [$c read]
+                $c blpop id:ub 0
+                $c incr id:ubn
+                $c flush
+                wait_for_blocked_clients_count 1 100 10 -2
+                assert_equal 1 [$A client unblock $id $reason]
+                catch {$c read} e
+                assert_match $want $e
+                assert_match {[0-9]*} [$c read]
+                $c close
+                wait_for_blocked_clients_count 0 100 10 -2
+                assert_equal 1 [$A rpush id:ub v]
+                assert_equal v [$O lpop id:ub]
+            }
+        }
+    }
+
+    test {MM owner: the commands of a client keep their order around a blocking command} {
+        $O del id:s id:o
+        set c [valkey_deferring_client -1]
+        $c append id:s a
+        $c rpush id:o x
+        $c blpop id:o 0
+        $c append id:s b
+        $c blpop id:o 0
+        $c append id:s c
+        $c set other:o x
+        $c flush
+        wait_for_blocked_clients_count 1 100 10 -2
+        assert_equal ab [$O get id:s]
+        assert_equal 0 [$A exists other:o]
+        $A rpush id:o y
+        set replies {}
+        for {set k 0} {$k < 7} {incr k} {lappend replies [$c read]}
+        $c close
+        assert_equal {1 1 {id:o x} 2 {id:o y} 3 OK} $replies
+    }
+
+    test {MM owner: the owner closes the link in the block} {
+        set c [mmow_block blpop id:kill 0]
+        regexp {id=(\d+)[^\n]*cmd=blpop} [$O client list] - id
+        $O client kill id $id
+        assert_error {MMOWNERDOWN*closed*} {$c read}
+        $c blpop id:kill 0
+        $c flush
+        wait_for_blocked_clients_count 1 100 10 -2
+        $A rpush id:kill v
+        assert_equal {id:kill v} [$c read]
+        $c close
+    }
+
+    test {MM owner: a blocking command without limit gets an error when the owner does not answer at its start} {
+        $A config set multi-master-owner-timeout 500
+        $O config set multi-master-flow-control no
+        pause_process [srv -2 pid]
+        set c [valkey_deferring_client -1]
+        $c blpop id:stop 0
+        catch {$c read} e
+        resume_process [srv -2 pid]
+        assert_match {MMOWNERTIMEOUT*} $e
+        $c close
+        $O config set multi-master-flow-control yes
+        $A config set multi-master-owner-timeout 5000
+        wait_for_blocked_clients_count 0 100 10 -2
+    }
+
+    test {MM owner: multi-master-owner-max-blocked limits the blocking commands, not the other writes} {
+        $A config set multi-master-owner-max-blocked 1
+        set c [mmow_block blpop id:max 0]
+        assert_error {MMOWNER too many*} {$A blpop id:max 1}
+        assert_error {*timeout is negative*} {$A blpop id:max -1}
+        assert_equal 1 [$A rpush id:max v]
+        assert_equal {id:max v} [$c read]
+        $c close
+        $A rpush id:max w
+        assert_equal {id:max w} [$A blpop id:max 1]
+        assert_equal 1 [status $A mm_owner_blocking_links]
+        $A config set multi-master-owner-max-blocked 1000
+    }
+
+    test {MM owner: idle blocking links close} {
+        wait_for_condition 150 100 {[status $A mm_owner_blocking_links] == 0} else {fail "the idle links stay open"}
+    }
+
     test {MM owner: the link to the owner uses primaryauth} {
         $O config set requirepass mmowpw
         $A config set primaryauth mmowpw
         $A config set multi-master-key-owner self
         $A config set multi-master-key-owner $owner
         assert_equal 1 [$A incr id:auth]
+        $A rpush id:authl v
+        assert_equal {id:authl v} [$A blpop id:authl 1]
         $A config set primaryauth wrong
         $A config set multi-master-key-owner self
         $A config set multi-master-key-owner $owner
         catch {$A incr id:auth} e
         assert_match {MMOWNERDOWN*} $e
+        assert_error {MMOWNERDOWN*} {$A blpop id:authl 1}
         $A config set primaryauth {}
         $O config set requirepass {}
         $A config set multi-master-key-owner self
