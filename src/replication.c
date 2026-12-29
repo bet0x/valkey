@@ -3867,6 +3867,28 @@ static char *mvccTieStr(mvccTieRef ref, mvccTieBuf *buf);
 static int mvccKcMadeOver(const mvccKeyClockEntry *e);
 static uint64_t mvccKcWindow(const mvccKeyClockEntry *e);
 
+/* The bytes of the tombstones and of the element clocks are also kept by clock, in buckets of 2^MVCC_STATE_BUCKET_SHIFT
+ * us (2 seconds), so the limit of mvcc-tombstone-max-memory finds its cutoff without a scan (mvccLimitCutoff()). The
+ * buckets are a ring of 38 hours. A clock that is older shares the bucket of a newer clock, so a cutoff that passes
+ * the bucket passes it too. */
+#define MVCC_STATE_BUCKET_SHIFT 21
+#define MVCC_STATE_BUCKETS (1 << 16)
+
+/* The tombstones of keys of one database: the entries of the key clock table with a key clock and without a key.
+ * stale: a flush or a swap changed the keys of the database as a whole, count them again (mvccTombRecountStale()). */
+typedef struct mvccTombDb {
+    unsigned long long count;
+    unsigned long long bytes;
+    uint64_t *buckets;
+    int stale;
+} mvccTombDb;
+
+static mvccTombDb *mvcc_tombs = NULL;
+static mvccTombDb *mvcc_tombs_load = NULL;
+static int mvccComposedKeyExists(sds mvcc_key);
+static void mvccTombReset(void);
+static dict *mm_merge_touched;
+
 /* The entry of the composed key mk with a key clock, or NULL. */
 static inline mvccKeyClockEntry *mvccKcClock(dict *d, const sds mk) {
     mvccKeyClockEntry *e = d ? mvccKcFind(d, mk) : NULL;
@@ -11185,7 +11207,7 @@ unsigned long replicationMMKeyTieBreakCount(dict *d) {
 int replicationMMKeyClockLoadAdd(dict *d, const char *mk, size_t len, uint64_t ts) {
     mvccKeyClockEntry *e = mvccKcGet(d, mk, len);
     if (e->has_clock) {
-        if (ts > e->clock) e->clock = ts;
+        if (ts > e->clock) mvccKcSetClock(d, e, ts);
         return 0;
     }
     mvccKcSetClock(d, e, ts);
@@ -11200,7 +11222,7 @@ int replicationMMKeyClockLoadAdd(dict *d, const char *mk, size_t len, uint64_t t
 int replicationMMKeyClockLoadEntry(dict *d, const char *mk, size_t len, uint64_t ts, const char *tb, size_t tblen, int *added, uint64_t *term) {
     mvccKeyClockEntry *e = mvccKcGet(d, mk, len);
     if (e->has_clock) {
-        if (ts > e->clock) e->clock = ts;
+        if (ts > e->clock) mvccKcSetClock(d, e, ts);
         *added = 0;
     } else {
         mvccKcSetClock(d, e, ts);
@@ -11263,8 +11285,270 @@ static mvccKeyClockEntry *mvccKcGet(dict *d, const char *mk, size_t len) {
     return e;
 }
 
+static size_t mvccStateBucket(uint64_t ts) {
+    return (ts >> MVCC_STATE_BUCKET_SHIFT) & (MVCC_STATE_BUCKETS - 1);
+}
+
+/* The memory of a tie-break outside of its key clock entry: 0 for the compact form. Each entry counts all of a shared
+ * string, also when more entries share it. */
+static size_t mvccTieBytes(mvccTieRef ref) {
+    mvccTie *t = mvccTieShared(ref);
+    return t ? sizeof(*t) + strlen(t->s) + 1 : 0;
+}
+
+/* The memory of a key clock entry, from the length of its key and from its tie-break: only a change of the tie-break
+ * changes it (mvccTombTieChanged()). */
+static size_t mvccKcEntryBytes(const mvccKeyClockEntry *e) {
+    size_t len = sdslen(e->de.key);
+    return sizeof(*e) + sdsReqSize(len, sdsReqType(len)) + sizeof(void *) + mvccTieBytes(e->tie);
+}
+
+/* The last key that was added to a database (exists 1) or removed from it (0). The write that did it sets the key clock of
+ * the key next, so the count of the tombstones waits for it (pending) and needs no lookup of the key or of its key clock
+ * (mvccTombClockChanged()). len 0: none. */
+static struct {
+    int dbid;
+    int exists;
+    int pending;
+    size_t len;
+    char name[128];
+} mvcc_key_note;
+
+static int mvccKeyNoteIs(const char *mvcc_key, size_t len) {
+    uint64_t dbid_be = htonu64((uint64_t)mvcc_key_note.dbid);
+    return mvcc_key_note.len && len == mvcc_key_note.len + sizeof(dbid_be) && !memcmp(mvcc_key, &dbid_be, sizeof(dbid_be)) &&
+           !memcmp(mvcc_key + sizeof(dbid_be), mvcc_key_note.name, mvcc_key_note.len);
+}
+
+static void mvccKeyNoteDrop(void) {
+    mvcc_key_note.len = 0;
+    mvcc_key_note.pending = 0;
+}
+
+static mvccTombDb *mvccTombDbOf(mvccTombDb *tombs, const char *mvcc_key, size_t len) {
+    uint64_t dbid_be;
+    if (tombs == NULL || len < sizeof(dbid_be)) return NULL;
+    memcpy(&dbid_be, mvcc_key, sizeof(dbid_be));
+    uint64_t dbid = ntohu64(dbid_be);
+    return dbid < (uint64_t)server.dbnum ? &tombs[dbid] : NULL;
+}
+
+/* Count the entry e as a tombstone with the clock ts. */
+static void mvccTombAdd(mvccTombDb *t, const mvccKeyClockEntry *e, uint64_t ts) {
+    size_t bytes = mvccKcEntryBytes(e);
+    if (t->buckets == NULL) t->buckets = zcalloc(sizeof(uint64_t) * MVCC_STATE_BUCKETS);
+    t->count++;
+    t->bytes += bytes;
+    t->buckets[mvccStateBucket(ts)] += bytes;
+}
+
+static void mvccTombDel(mvccTombDb *t, const mvccKeyClockEntry *e, uint64_t ts) {
+    size_t bytes = mvccKcEntryBytes(e);
+    if (t->count == 0 || t->bytes < bytes || t->buckets[mvccStateBucket(ts)] < bytes) return;
+    t->count--;
+    t->bytes -= bytes;
+    t->buckets[mvccStateBucket(ts)] -= bytes;
+}
+
+/* The key of the entry e with a key clock was added (exists 1) or removed. */
+static void mvccTombKeyChanged(const mvccKeyClockEntry *e, int exists) {
+    mvccTombDb *t = mvccTombDbOf(mvcc_tombs, e->de.key, sdslen(e->de.key));
+    if (t == NULL || t->stale) return;
+    if (exists)
+        mvccTombDel(t, e, e->clock);
+    else
+        mvccTombAdd(t, e, e->clock);
+}
+
+/* The last added or removed key got no new key clock: count its tombstone now. */
+static void mvccKeyNoteFlush(void) {
+    if (!mvcc_key_note.pending) return;
+    mvcc_key_note.pending = 0;
+    uint64_t dbid_be = htonu64((uint64_t)mvcc_key_note.dbid);
+    char buf[sizeof(struct sdshdr16) + sizeof(dbid_be) + sizeof(mvcc_key_note.name)];
+    char mk[sizeof(dbid_be) + sizeof(mvcc_key_note.name)];
+    size_t len = sizeof(dbid_be) + mvcc_key_note.len;
+    memcpy(mk, &dbid_be, sizeof(dbid_be));
+    memcpy(mk + sizeof(dbid_be), mvcc_key_note.name, mvcc_key_note.len);
+    mvccKeyClockEntry *e = mvccKcClock(server.mvcc_key_clock, sdswrite(buf, sdsReqSize(len, SDS_TYPE_16), SDS_TYPE_16, mk, len));
+    if (e) mvccTombKeyChanged(e, mvcc_key_note.exists);
+}
+
+/* The entry e of the key clock table of the node gets the key clock ts, or loses its key clock (set 0). A new clock in
+ * the bucket of the old clock changes nothing, and an entry whose bucket has no tombstones is not a tombstone, so most
+ * writes of a key do not look it up. */
+static void mvccTombClockChanged(const mvccKeyClockEntry *e, int set, uint64_t ts) {
+    int noted = mvccKeyNoteIs(e->de.key, sdslen(e->de.key)), pending = noted && mvcc_key_note.pending;
+    if (pending) mvcc_key_note.pending = 0;
+    if (!pending && set && e->has_clock && mvccStateBucket(e->clock) == mvccStateBucket(ts)) return;
+    if (mvcc_tombs == NULL) mvcc_tombs = zcalloc(sizeof(mvccTombDb) * server.dbnum);
+    mvccTombDb *t = mvccTombDbOf(mvcc_tombs, e->de.key, sdslen(e->de.key));
+    if (t == NULL || t->stale) return;
+    if (pending) {
+        if (mvcc_key_note.exists && e->has_clock) mvccTombDel(t, e, e->clock);
+        if (!mvcc_key_note.exists && set) mvccTombAdd(t, e, ts);
+        return;
+    }
+    if (e->has_clock && (t->count == 0 || t->buckets[mvccStateBucket(e->clock)] == 0)) return;
+    if (noted ? mvcc_key_note.exists : mvccComposedKeyExists(e->de.key)) return;
+    if (e->has_clock) mvccTombDel(t, e, e->clock);
+    if (set) mvccTombAdd(t, e, ts);
+}
+
+/* The entry e of d gets the tie-break tie. If it is a tombstone and its memory changes, return the count that has it,
+ * without it: the caller sets the tie-break and counts the entry again (mvccTombAdd()). Else return NULL. Two compact
+ * tie-breaks need no lookup of the key. */
+static mvccTombDb *mvccTombTieChanged(dict *d, const mvccKeyClockEntry *e, mvccTieRef tie) {
+    if (!e->has_clock || (!mvccTieShared(e->tie) && !mvccTieShared(tie)) || mvccTieBytes(e->tie) == mvccTieBytes(tie)) return NULL;
+    int own = d == server.mvcc_key_clock;
+    if (own) mvccKeyNoteFlush();
+    mvccTombDb *t = mvccTombDbOf(own ? mvcc_tombs : mvcc_tombs_load, e->de.key, sdslen(e->de.key));
+    if (t == NULL || t->stale || (own && mvccComposedKeyExists(e->de.key))) return NULL;
+    mvccTombDel(t, e, e->clock);
+    return t;
+}
+
+static void mvccTombDbClear(mvccTombDb *t) {
+    zfree(t->buckets);
+    memset(t, 0, sizeof(*t));
+}
+
+static void mvccTombFree(mvccTombDb **tombs) {
+    if (*tombs == NULL) return;
+    for (int d = 0; d < server.dbnum; d++) mvccTombDbClear(&(*tombs)[d]);
+    zfree(*tombs);
+    *tombs = NULL;
+}
+
+/* The key clock table of the node is empty. */
+static void mvccTombReset(void) {
+    mvccKeyNoteDrop();
+    if (mvcc_tombs == NULL) return;
+    for (int d = 0; d < server.dbnum; d++) mvccTombDbClear(&mvcc_tombs[d]);
+}
+
+/* A key was added to db (exists 1) or removed from it. db.c calls it only if the node has key clocks. A key that is
+ * added in a database without tombstones needs no lookup. */
+void replicationMVCCKeyPresence(serverDb *db, sds key, int exists) {
+    if (db->id < 0 || server.db[db->id] != db) return;
+    mvccKeyNoteFlush();
+    int tombs = !exists || (mvcc_tombs != NULL && mvcc_tombs[db->id].count != 0);
+    mvcc_key_note.len = sdslen(key) <= sizeof(mvcc_key_note.name) ? sdslen(key) : 0;
+    if (mvcc_key_note.len) {
+        memcpy(mvcc_key_note.name, key, mvcc_key_note.len);
+        mvcc_key_note.dbid = db->id;
+        mvcc_key_note.exists = exists;
+        mvcc_key_note.pending = tombs;
+        return;
+    }
+    if (!tombs) return;
+    robj keyobj;
+    initStaticStringObject(keyobj, key);
+    mvccKeyClockEntry *e = mvccKcClock(server.mvcc_key_clock, mvccLookupKey(db->id, &keyobj));
+    if (e) mvccTombKeyChanged(e, exists);
+}
+
+/* The keys of the database dbid (-1: all) changed as a whole (a flush, a swap): count its tombstones again. A flush does
+ * it in its walk of the key clocks (mvccApplyFlush()), and a load that replaces the key clocks counts them all. */
+void replicationMVCCTombstonesStale(int dbid) {
+    mvccKeyNoteDrop();
+    if (mvcc_tombs == NULL) return;
+    for (int d = 0; d < server.dbnum; d++) {
+        if (dbid >= 0 && d != dbid) continue;
+        mvccTombDbClear(&mvcc_tombs[d]);
+        mvcc_tombs[d].stale = 1;
+    }
+}
+
+/* The entry e of a walk of all key clocks stays: count it if its database is stale. */
+static void mvccTombWalkKept(const mvccKeyClockEntry *e) {
+    mvccTombDb *t = mvccTombDbOf(mvcc_tombs, e->de.key, sdslen(e->de.key));
+    if (t && t->stale && e->has_clock && !mvccComposedKeyExists(e->de.key)) mvccTombAdd(t, e, e->clock);
+}
+
+static void mvccTombWalkEnd(void) {
+    for (int d = 0; mvcc_tombs && d < server.dbnum; d++) mvcc_tombs[d].stale = 0;
+}
+
+/* Count the tombstones of the stale databases that no flush and no load counted (a failed load). */
+static void mvccTombRecountStale(void) {
+    int stale = 0;
+    for (int d = 0; mvcc_tombs && d < server.dbnum; d++) stale |= mvcc_tombs[d].stale;
+    if (!stale) return;
+    dictIterator *di = dictGetSafeIterator(server.mvcc_key_clock);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) mvccTombWalkKept((mvccKeyClockEntry *)de);
+    dictReleaseIterator(di);
+    mvccTombWalkEnd();
+}
+
+/* A merge took the key clock table of the load as the table of the node (mmMergeBulkStart()): the load counted all its
+ * entries as tombstones. The local keys (all in mm_merge_touched) are not. */
+static void mvccTombTakeLoad(void) {
+    mvccKeyNoteDrop();
+    mvccTombFree(&mvcc_tombs);
+    mvcc_tombs = mvcc_tombs_load;
+    mvcc_tombs_load = NULL;
+    if (mm_merge_touched == NULL) return;
+    dictIterator *di = dictGetIterator(mm_merge_touched);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        mvccKeyClockEntry *e = mvccKcClock(server.mvcc_key_clock, dictGetKey(de));
+        if (e && mvccComposedKeyExists(dictGetKey(de))) mvccTombKeyChanged(e, 1);
+    }
+    dictReleaseIterator(di);
+}
+
+/* The count and the bytes of the tombstones of keys. */
+void replicationMVCCTombstones(unsigned long long *count, unsigned long long *bytes) {
+    *count = *bytes = 0;
+    mvccKeyNoteFlush();
+    mvccTombRecountStale();
+    for (int d = 0; mvcc_tombs && d < server.dbnum; d++) {
+        *count += mvcc_tombs[d].count;
+        *bytes += mvcc_tombs[d].bytes;
+    }
+}
+
+/* The element clocks of hashes, sets, sorted sets and streams, the tombstones and set clocks of lists, and the element
+ * entries of the keys. The free of an entry counts it out, also in the lazy free thread, so the counters are atomic. */
+static _Atomic long long mvcc_elem_state_count;
+static _Atomic long long mvcc_elem_state_bytes;
+static _Atomic long long mvcc_elem_state_buckets[MVCC_STATE_BUCKETS];
+
+/* Count (count 1), count out (-1) or only add or remove the bytes (0) of element state with the clock ts. */
+void replicationMVCCElemStateNote(uint64_t ts, int count, long long bytes) {
+    if (count) atomic_fetch_add_explicit(&mvcc_elem_state_count, count, memory_order_relaxed);
+    atomic_fetch_add_explicit(&mvcc_elem_state_bytes, bytes, memory_order_relaxed);
+    atomic_fetch_add_explicit(&mvcc_elem_state_buckets[mvccStateBucket(ts)], bytes, memory_order_relaxed);
+}
+
+void replicationMVCCElemState(unsigned long long *count, unsigned long long *bytes) {
+    long long n = atomic_load_explicit(&mvcc_elem_state_count, memory_order_relaxed);
+    long long b = atomic_load_explicit(&mvcc_elem_state_bytes, memory_order_relaxed);
+    *count = n > 0 ? (unsigned long long)n : 0;
+    *bytes = b > 0 ? (unsigned long long)b : 0;
+}
+
+/* The bytes of the state in the bucket b of the ring. */
+static unsigned long long mvccStateBucketBytes(uint64_t b) {
+    size_t i = b & (MVCC_STATE_BUCKETS - 1);
+    long long elems = atomic_load_explicit(&mvcc_elem_state_buckets[i], memory_order_relaxed);
+    unsigned long long bytes = elems > 0 ? (unsigned long long)elems : 0;
+    for (int d = 0; mvcc_tombs && d < server.dbnum; d++)
+        if (mvcc_tombs[d].buckets) bytes += mvcc_tombs[d].buckets[i];
+    return bytes;
+}
+
 /* Set the key clock of the entry e of d to ts. */
 static void mvccKcSetClock(dict *d, mvccKeyClockEntry *e, uint64_t ts) {
+    if (d == server.mvcc_key_clock) {
+        mvccTombClockChanged(e, 1, ts);
+    } else if (mvcc_tombs_load) {
+        mvccTombDb *t = mvccTombDbOf(mvcc_tombs_load, e->de.key, sdslen(e->de.key));
+        if (t && e->has_clock) mvccTombDel(t, e, e->clock);
+        if (t) mvccTombAdd(t, e, ts);
+    }
     if (!e->has_clock) {
         e->has_clock = 1;
         mvccKcCounts(d)->clocks++;
@@ -11276,7 +11560,9 @@ static void mvccKcSetClock(dict *d, mvccKeyClockEntry *e, uint64_t ts) {
 /* Set the tie-break of the entry e of d to tie (0: none), which the entry takes. */
 static void mvccKcTakeTie(dict *d, mvccKeyClockEntry *e, mvccTieRef tie) {
     mvccTieRef old = e->tie;
+    mvccTombDb *t = mvccTombTieChanged(d, e, tie);
     e->tie = tie;
+    if (t) mvccTombAdd(t, e, e->clock);
     mvccKeyClockCounts *c = mvccKcCounts(d);
     c->ties = c->ties + (tie != 0) - (old != 0);
     mvccTieRelease(old);
@@ -11305,13 +11591,19 @@ static mvccKeyClockEntry *mvccKcPop(dict *d, const sds mk) {
     mvccKeyClockCounts *c = mvccKcCounts(d);
     c->clocks -= e->has_clock;
     c->ties -= e->tie != 0;
-    if (d == server.mvcc_key_clock && e->has_clock) mvccSlotSetDelete(mvcc_slot_clocks, e->de.key);
+    if (d == server.mvcc_key_clock && e->has_clock) {
+        mvccTombClockChanged(e, 0, 0);
+        if (dictSize(d) == 0 || mvccKeyNoteIs(e->de.key, sdslen(e->de.key))) mvccKeyNoteDrop();
+        mvccSlotSetDelete(mvcc_slot_clocks, e->de.key);
+    }
     return e;
 }
 
 /* Put an entry that mvccKcPop() took into d, which has no entry of its key. */
 static void mvccKcInsert(dict *d, mvccKeyClockEntry *e) {
+    if (d == server.mvcc_key_clock) mvccKeyNoteFlush();
     serverAssert(hashtableAdd(d, e));
+    if (d == server.mvcc_key_clock && e->has_clock && !mvccComposedKeyExists(e->de.key)) mvccTombKeyChanged(e, 0);
     mvccKeyClockCounts *c = mvccKcCounts(d);
     c->clocks += e->has_clock;
     c->ties += e->tie != 0;
@@ -11322,6 +11614,7 @@ static void mvccKcInsert(dict *d, mvccKeyClockEntry *e) {
 static void mvccKcEmpty(dict *d) {
     dictEmpty(d, NULL);
     memset(mvccKcCounts(d), 0, sizeof(mvccKeyClockCounts));
+    if (d == server.mvcc_key_clock) mvccTombReset();
 }
 
 /* Return 1 if the tie-break of the entry e has the mark of mvccTieBreakMadeOver(). */
@@ -11510,14 +11803,14 @@ static void mvccApplyFlush(int dbid, uint64_t ts, int delete_keys, const unsigne
         while ((de = dictNext(di)) != NULL) {
             mvccKeyClockEntry *e = (mvccKeyClockEntry *)de;
             sds mvcc_key = dictGetKey(de);
-            if (sdslen(mvcc_key) < sizeof(uint64_t) || !e->has_clock || e->clock > ts) continue;
+            if (sdslen(mvcc_key) < sizeof(uint64_t) || !e->has_clock) continue;
             uint64_t dbid_be;
             memcpy(&dbid_be, mvcc_key, sizeof(dbid_be));
             uint64_t key_db = ntohu64(dbid_be);
-            if (dbid >= 0 && key_db != (uint64_t)dbid) continue;
-            if (slots) {
-                int slot = mvccComposedKeySlot(mvcc_key);
-                if (!(slots[slot / 8] & (1 << (slot % 8)))) continue;
+            if (e->clock > ts || (dbid >= 0 && key_db != (uint64_t)dbid) ||
+                (slots && !mmSlotsHas(slots, mvccComposedKeySlot(mvcc_key)))) {
+                mvccTombWalkKept(e);
+                continue;
             }
             uint64_t h = mvccKcTerm(e);
             mmEpochKeyClockChange(mvcc_key, sdslen(mvcc_key), h, 0, mvccKcWindow(e), 0);
@@ -11525,6 +11818,7 @@ static void mvccApplyFlush(int dbid, uint64_t ts, int delete_keys, const unsigne
             mvccKcDelete(server.mvcc_key_clock, mvcc_key);
         }
         dictReleaseIterator(di);
+        mvccTombWalkEnd();
     }
     mmListFlushed(dbid, slots, ts);
     mmOpsFlushed(dbid, slots, lazy);
@@ -12510,6 +12804,8 @@ void replicationMMMergeLoadStarts(void) {
     mm_merge_aux_ready = 0;
     mm_merge_local_known = mvccMergeLocalKnown();
     mm_merge_bulk_candidate = mm_merge_local_known && !mmClusterProto() && !server.debug_mm_merge_per_key;
+    mvccTombFree(&mvcc_tombs_load);
+    if (mm_merge_bulk_candidate) mvcc_tombs_load = zcalloc(sizeof(mvccTombDb) * server.dbnum);
     mm_merge_bulk_decided = 0;
     mm_merge_bulk = 0;
     mm_merge_keys_count = 0;
@@ -12523,6 +12819,7 @@ void replicationMMMergeLoadStarts(void) {
 void replicationMMMergeLoadEnds(int success) {
     if (!mm_merge_load) return;
     mm_merge_load = 0;
+    mvccTombFree(&mvcc_tombs_load);
     if (success) {
         mm_merge_phase = MM_MERGE_PHASE_AFTER;
     } else {
@@ -12735,8 +13032,10 @@ typedef struct mvccKeyElems {
     dict *fttl;               /* Hash: the field TTL registers (mvccFieldTtl) of the fields (NULL: none). */
     struct mvccTtlPrev *prev; /* The TTL writes before the last TTL write, by clock up (mvccTtlRegisterSet()). */
     uint32_t nprev;
-    int has_before;   /* before is known. */
-    long long before; /* The key TTL just before the last TTL write in clock order (-1: none). */
+    int has_before;      /* before is known. */
+    long long before;    /* The key TTL just before the last TTL write in clock order (-1: none). */
+    size_t charge;       /* The bytes of the entry in the counters of the element state (0: not in the table of the node). */
+    uint64_t charged_at; /* The clock of these bytes (mvccKeyElemsSetKey()). */
 } mvccKeyElems;
 
 /* A TTL write that a newer TTL write replaced: its clock, its TTL, and the key TTL just before it in clock order. */
@@ -12772,6 +13071,7 @@ static int mvccClockIsNewer(uint64_t ts, const char *tie_break, const mvccClock 
 }
 
 static mvccKeyElems *mvccGetKeyElems(int dbid, robj *keyobj, int create);
+static void mvccKeyElemsSetKey(mvccKeyElems *e, uint64_t ts, const char *tie_break);
 
 /* Put the mark of replicationMMOpsMakesKey() on the key clock of a key, if it has a clock without the mark. */
 static void mvccMarkKeyClockMadeOver(int dbid, robj *key) {
@@ -12782,7 +13082,7 @@ static void mvccMarkKeyClockMadeOver(int dbid, robj *key) {
     mvccKeyElems *e = mvccGetKeyElems(dbid, key, 0);
     sds marked = sdscatlen(sdsnew(old ? old : ""), "#", 1);
     mvccSetKeyClockAndTieBreak(dbid, key, clock, marked);
-    if (e) mvccClockSet(&e->key, clock, marked);
+    if (e) mvccKeyElemsSetKey(e, clock, marked);
     sdsfree(marked);
 }
 
@@ -12813,12 +13113,72 @@ static void mvccClockDictValDestructor(void *val) {
     zfree(c);
 }
 
+/* The mark in the tie-break of a set member that a MVCCSREM removed. The clock of such a member is the observed clock: the
+ * clock of the newest add that the remove saw. Its tie-break is "<tie-break of that add>!<clock of the remove, 16 hex
+ * digits>". The mark sorts before each other character of a tie-break, so the clock is newer than that add and older
+ * than an add with a higher clock or tie-break, and the higher clock always wins, as for the other element clocks. */
+#define MVCC_SEEN_MARK '!'
+
+/* The clock of the remove in the tie-break of a set member that a MVCCSREM removed, or 0 for another tie-break. The
+ * GC compares this clock with its cutoff: the observed clock can be old, but the remove can still be on its way. */
+static uint64_t mvccSeenRemoveTs(const char *tie_break) {
+    const char *mark = tie_break ? strchr(tie_break, MVCC_SEEN_MARK) : NULL;
+    return mark ? strtoull(mark + 1, NULL, 16) : 0;
+}
+
+/* The clock that decides if the GC removes an element clock. The bytes of the element clock are in the bucket of it. */
+static uint64_t mvccElemGcTs(const mvccClock *c) {
+    uint64_t removed = mvccSeenRemoveTs(c->tie_break);
+    return removed > c->ts ? removed : c->ts;
+}
+
+/* An estimate of the memory of one element clock: its entry, its clock, a tie-break and its name. */
+static long long mvccElemClockBytes(const_sds name) {
+    return (long long)(sizeof(dictEntry) + sizeof(void *) + sizeof(mvccClock) + 64 + sdslen(name));
+}
+
+/* An estimate of the memory of an element entry without its element clocks: the entry, its table and four tie-breaks. */
+#define MVCC_KEY_ELEMS_BYTES (sizeof(mvccKeyElems) + sizeof(dictEntry) + 384)
+
+/* Set the clock c of the element name of an element table (mvccElemClockAdd()). */
+static void mvccElemClockSet(const_sds name, mvccClock *c, uint64_t ts, const char *tie_break) {
+    uint64_t old = mvccElemGcTs(c);
+    mvccClockSet(c, ts, tie_break);
+    uint64_t now = mvccElemGcTs(c);
+    if (mvccStateBucket(old) == mvccStateBucket(now)) return;
+    replicationMVCCElemStateNote(old, 0, -mvccElemClockBytes(name));
+    replicationMVCCElemStateNote(now, 0, mvccElemClockBytes(name));
+}
+
+/* Add the clock (ts, tie_break) of the element name to an element table, which takes name. Return 0 if the table has a
+ * clock of the element: the caller keeps name. */
+static int mvccElemClockAdd(dict *elems, sds name, uint64_t ts, const char *tie_break) {
+    mvccClock *c = zcalloc(sizeof(*c));
+    mvccClockSet(c, ts, tie_break);
+    if (dictAdd(elems, name, c) != DICT_OK) {
+        mvccClockDictValDestructor(c);
+        return 0;
+    }
+    replicationMVCCElemStateNote(mvccElemGcTs(c), 1, mvccElemClockBytes(name));
+    return 1;
+}
+
+/* Set the key clock of the element entry e. The bytes of an entry in the table of the node go to the bucket of it. */
+static void mvccKeyElemsSetKey(mvccKeyElems *e, uint64_t ts, const char *tie_break) {
+    mvccClockSet(&e->key, ts, tie_break);
+    if (e->charge == 0) return;
+    replicationMVCCElemStateNote(e->charged_at, 0, -(long long)e->charge);
+    e->charged_at = ts;
+    replicationMVCCElemStateNote(ts, 0, (long long)e->charge);
+}
+
 static void mvccGroupClocksRelease(mvccKeyElems *e);
 static uint32_t mvccStreamLastPrune(mvccKeyElems *e, uint64_t ts, const char *tie_break, int below);
 
-/* Free e and all its tables without a change of the counters of the node: only memory, so the lazy free thread can
- * run it (mvccStateTablesFree()). */
+/* Free e and all its tables without a change of the counters of the node, except the atomic counters of the element
+ * state (replicationMVCCElemStateNote()): the lazy free thread can run it (mvccStateTablesFree()). */
 static void mvccKeyElemsMemFree(mvccKeyElems *e) {
+    if (e->charge) replicationMVCCElemStateNote(e->charged_at, 0, -(long long)e->charge);
     zfree(e->key.tie_break);
     zfree(e->reset.tie_break);
     zfree(e->meta.tie_break);
@@ -12841,6 +13201,15 @@ static void mvccKeyElemsDestructor(void *val) {
 }
 
 static void mvccElemClockEntryFree(void *entry) {
+    dictEntry *de = entry;
+    sds name = dictGetKey(de);
+    replicationMVCCElemStateNote(mvccElemGcTs(dictGetVal(de)), -1, -mvccElemClockBytes(name));
+    sdsfree(name);
+    mvccClockDictValDestructor(dictGetVal(de));
+    zfree(de);
+}
+
+static void mvccGroupClockEntryFree(void *entry) {
     dictEntry *de = entry;
     sdsfree(dictGetKey(de));
     mvccClockDictValDestructor(dictGetVal(de));
@@ -12866,6 +13235,12 @@ static dictType mvccElemClockDictType = {
     .hashFunction = dictSdsHash,
     .keyCompare = dictSdsKeyCompare,
     .entryDestructor = mvccElemClockEntryFree,
+};
+static dictType mvccGroupClockDictType = {
+    .entryGetKey = dictEntryGetKey,
+    .hashFunction = dictSdsHash,
+    .keyCompare = dictSdsKeyCompare,
+    .entryDestructor = mvccGroupClockEntryFree,
 };
 static dictType mvccKeyElemsDictType = {
     .entryGetKey = dictEntryGetKey,
@@ -13027,7 +13402,7 @@ static void mvccGroupClockSet(mvccKeyElems *e, sds name, uint64_t ts, const char
         if (e->groups && dictDelete(e->groups, name) == DICT_OK) server.mm_stream_group_clocks--;
         return;
     }
-    if (e->groups == NULL) e->groups = dictCreate(&mvccElemClockDictType);
+    if (e->groups == NULL) e->groups = dictCreate(&mvccGroupClockDictType);
     dictEntry *de = dictFind(e->groups, name);
     mvccClock *c = de ? dictGetVal(de) : zcalloc(sizeof(*c));
     mvccClockSet(c, ts, tie_break);
@@ -13150,6 +13525,9 @@ static dict *mvccKeyElemsTable(void) {
 /* Add the element entry of a key that has none. The table owns mvcc_key and e. */
 static void mvccKeyElemsAdd(sds mvcc_key, mvccKeyElems *e) {
     serverAssert(dictAdd(mvccKeyElemsTable(), mvcc_key, e) == DICT_OK);
+    e->charge = MVCC_KEY_ELEMS_BYTES + sdslen(mvcc_key);
+    e->charged_at = e->key.ts;
+    replicationMVCCElemStateNote(e->charged_at, 0, (long long)e->charge);
     mvccSlotSetAdd(&mvcc_slot_elems, mvcc_key);
 }
 
@@ -13638,11 +14016,9 @@ static void mvccFieldTtlNoteValueWrite(mvccKeyElems *e, struct serverCommand *cm
 static void mvccStampElemName(mvccKeyElems *e, sds name, uint64_t ts, const char *tie_break) {
     dictEntry *de = dictFind(e->elems, name);
     if (de == NULL) {
-        mvccClock *c = zcalloc(sizeof(*c));
-        mvccClockSet(c, ts, tie_break);
-        dictAdd(e->elems, name, c);
+        mvccElemClockAdd(e->elems, name, ts, tie_break);
     } else {
-        mvccClockSet(dictGetVal(de), ts, tie_break);
+        mvccElemClockSet(name, dictGetVal(de), ts, tie_break);
         sdsfree(name);
     }
 }
@@ -13708,7 +14084,7 @@ static void mvccStampElementWrite(struct serverCommand *cmd, robj **argv, int ar
     }
     if (mvccClockIsNewer(ts, tie_break, &e->key)) {
         mvccSetKeyClockAndTieBreak(dbid, argv[1], ts, tie_break);
-        mvccClockSet(&e->key, ts, tie_break);
+        mvccKeyElemsSetKey(e, ts, tie_break);
     }
 }
 
@@ -13720,28 +14096,9 @@ int replicationMMAddWins(void) {
 static robj *mvccLookupReplayKey(serverDb *db, robj *key);
 static int mvccHasElement(robj *o, sds name);
 
-/* The mark in the tie-break of a set member that a MVCCSREM removed. The clock of such a member is the observed clock: the
- * clock of the newest add that the remove saw. Its tie-break is "<tie-break of that add>!<clock of the remove, 16 hex
- * digits>". The mark sorts before each other character of a tie-break, so the clock is newer than that add and older
- * than an add with a higher clock or tie-break, and the higher clock always wins, as for the other element clocks. */
-#define MVCC_SEEN_MARK '!'
-
-/* The clock of the remove in the tie-break of a set member that a MVCCSREM removed, or 0 for another tie-break. The
- * GC compares this clock with its cutoff: the observed clock can be old, but the remove can still be on its way. */
-static uint64_t mvccSeenRemoveTs(const char *tie_break) {
-    const char *mark = tie_break ? strchr(tie_break, MVCC_SEEN_MARK) : NULL;
-    return mark ? strtoull(mark + 1, NULL, 16) : 0;
-}
-
 /* The length of a tie-break without the mark of a remove. */
 static int mvccSeenTieLen(const char *tie_break) {
     return tie_break ? (int)strcspn(tie_break, (char[]){MVCC_SEEN_MARK, 0}) : 0;
-}
-
-/* The clock that decides if the GC removes an element clock. */
-static uint64_t mvccElemGcTs(const mvccClock *c) {
-    uint64_t removed = mvccSeenRemoveTs(c->tie_break);
-    return removed > c->ts ? removed : c->ts;
 }
 
 /* The GC removes the element clock c: the reset clock gets it if it is newer, without the mark of a remove. */
@@ -15113,6 +15470,7 @@ static int mvccStateTablesFree(void) {
     dict *kc = server.mvcc_key_clock;
     hashtableSetType(kc, &mvccKeyClockLoadDictType);
     server.mvcc_key_clock = replicationMMKeyClockTableCreate(0);
+    mvccTombReset();
     freeDictAsync(kc);
     mvccSlotSetsFreeAsync(&mvcc_slot_clocks);
     mvccGcKeyClockScanRestart();
@@ -15381,6 +15739,123 @@ void replicationMVCCGcCron(void) {
 
 static uint64_t replicationMMRdbFilterGcHold(void);
 
+/* The state of the memory limit (mvccLimitCutoff()). cutoff: the last cutoff of the limit. below: the bytes older than
+ * the cutoff at the last check, idle: the checks in which they did not decrease, kept: the part that the GC keeps. */
+static struct {
+    uint64_t cutoff;
+    unsigned long long below;
+    unsigned long long kept;
+    int idle;
+    unsigned long long cuts;
+    long long logged;
+} mvcc_limit;
+
+/* The limit never passes the state of the last 2 seconds: the frames of a healthy link are in flight. */
+#define MVCC_LIMIT_MIN_AGE_US 2000000
+#define MVCC_LIMIT_IDLE_CHECKS 5
+#define MVCC_LIMIT_LOG_PERIOD_US 60000000
+
+/* The GC cutoff of mvcc-tombstone-max-memory, each second. If the tombstones and the element state use more memory than
+ * the limit, the cutoff goes up from the oldest bucket until the state above it is in the limit. The state below the
+ * cutoff that the scans did not remove yet counts as removed. If it does not decrease for MVCC_LIMIT_IDLE_CHECKS checks,
+ * the GC keeps it (a tombstone with a TTL register), and newer state goes for it. cutoff: the cutoff by age and progress.
+ * Return the last cutoff of the limit (it never goes down), 0 if there was none. */
+static uint64_t mvccLimitCutoff(uint64_t cutoff, long long now) {
+    unsigned long long count, tombs, elems;
+    replicationMVCCTombstones(&count, &tombs);
+    replicationMVCCElemState(&count, &elems);
+    unsigned long long used = tombs + elems, max = server.mvcc_tombstone_max_memory;
+    if (max == 0 || used <= max) {
+        mvcc_limit.idle = 0;
+        mvcc_limit.kept = 0;
+        mvcc_limit.below = 0;
+        return mvcc_limit.cutoff;
+    }
+    if (server.debug_mm_gc_pause || isPausedActions(PAUSE_ACTION_REPLICA)) return mvcc_limit.cutoff;
+
+    if (mvcc_limit.cutoff > cutoff) cutoff = mvcc_limit.cutoff;
+    uint64_t last = (uint64_t)(now - MVCC_LIMIT_MIN_AGE_US) >> MVCC_STATE_BUCKET_SHIFT;
+    uint64_t first = last > MVCC_STATE_BUCKETS ? last - MVCC_STATE_BUCKETS + 2 : 0;
+    uint64_t b = first, from = cutoff >> MVCC_STATE_BUCKET_SHIFT;
+    unsigned long long below = 0;
+    for (; b < from && b < last; b++) below += mvccStateBucketBytes(b);
+    if (below == 0 || below < mvcc_limit.below)
+        mvcc_limit.idle = 0;
+    else if (++mvcc_limit.idle >= MVCC_LIMIT_IDLE_CHECKS)
+        mvcc_limit.kept = below;
+    mvcc_limit.below = below;
+    if (mvcc_limit.kept > below) mvcc_limit.kept = below;
+
+    unsigned long long freed = below - mvcc_limit.kept, excess = used - max;
+    uint64_t to = 0;
+    for (; b < last && freed < excess; b++) {
+        unsigned long long bytes = mvccStateBucketBytes(b);
+        if (bytes) to = b + 1;
+        freed += bytes;
+    }
+    if (to == 0 || to << MVCC_STATE_BUCKET_SHIFT <= cutoff) return mvcc_limit.cutoff;
+    mvcc_limit.cutoff = to << MVCC_STATE_BUCKET_SHIFT;
+    mvcc_limit.cuts++;
+    if (now - mvcc_limit.logged >= MVCC_LIMIT_LOG_PERIOD_US) {
+        mvcc_limit.logged = now;
+        serverLog(LL_WARNING,
+                  "Multi-master: the tombstones and the element clocks use %llu bytes, more than mvcc-tombstone-max-memory (%llu). The GC removes those older than %lld seconds. A peer that did not get these deletes can bring the deleted data back.",
+                  used, max, (long long)((uint64_t)now - mvcc_limit.cutoff) / 1000000);
+    }
+    return mvcc_limit.cutoff;
+}
+
+/* The number of times that the memory limit moved the GC cutoff, and its last cutoff. */
+void replicationMVCCLimitStats(unsigned long long *cuts, unsigned long long *cutoff) {
+    *cuts = mvcc_limit.cuts;
+    *cutoff = mvcc_limit.cutoff;
+}
+
+/* DEBUG MM-TOMBSTONE-CHECK: count the tombstones and the element state again and compare them with the counters and
+ * the sums of the buckets. Return 1 if they are equal, else 0 with an error in *err (the caller frees it). */
+int replicationMVCCTombstoneCheck(char **err) {
+    unsigned long long have[4], found[4] = {0}, in_buckets[2] = {0};
+    replicationMVCCTombstones(&have[0], &have[1]);
+    replicationMVCCElemState(&have[2], &have[3]);
+    dictIterator *di;
+    dictEntry *de, *ee;
+    if (server.mvcc_key_clock) {
+        di = dictGetSafeIterator(server.mvcc_key_clock);
+        while ((de = dictNext(di)) != NULL) {
+            mvccKeyClockEntry *e = (mvccKeyClockEntry *)de;
+            if (!e->has_clock || mvccComposedKeyExists(e->de.key)) continue;
+            found[0]++;
+            found[1] += mvccKcEntryBytes(e);
+        }
+        dictReleaseIterator(di);
+    }
+    if (server.mvcc_key_elems) {
+        di = dictGetSafeIterator(server.mvcc_key_elems);
+        while ((de = dictNext(di)) != NULL) {
+            mvccKeyElems *e = dictGetVal(de);
+            found[3] += e->charge;
+            dictIterator *ei = dictGetIterator(e->elems);
+            while ((ee = dictNext(ei)) != NULL) {
+                found[2]++;
+                found[3] += mvccElemClockBytes(dictGetKey(ee));
+            }
+            dictReleaseIterator(ei);
+        }
+        dictReleaseIterator(di);
+    }
+    mmListClockState(&found[2], &found[3]);
+    for (int b = 0; b < MVCC_STATE_BUCKETS; b++) {
+        for (int d = 0; mvcc_tombs && d < server.dbnum; d++)
+            if (mvcc_tombs[d].buckets) in_buckets[0] += mvcc_tombs[d].buckets[b];
+        in_buckets[1] += (unsigned long long)atomic_load_explicit(&mvcc_elem_state_buckets[b], memory_order_relaxed);
+    }
+    if (!memcmp(have, found, sizeof(have)) && in_buckets[0] == have[1] && in_buckets[1] == have[3]) return 1;
+    *err = zmalloc(512);
+    snprintf(*err, 512, "tombstones %llu bytes %llu buckets %llu, found %llu bytes %llu; element clocks %llu bytes %llu buckets %llu, found %llu bytes %llu",
+             have[0], have[1], in_buckets[0], found[0], found[1], have[2], have[3], in_buckets[1], found[2], found[3]);
+    return 0;
+}
+
 /* Set the cutoffs of the MVCC GC each second (replicationMVCCGcCron() removes the old state):
  * - the clock of a key that does not exist (the tombstone of a DEL or an expire)
  * - the element entry of a key with an older key clock: each frame that can arrive is newer than all its clocks
@@ -15389,6 +15864,7 @@ static uint64_t replicationMMRdbFilterGcHold(void);
  * - the progress clock (mmOriginProgressSafeClock() in a closed mesh, mmCoverSafeClock() in each topology): no frame with an
  *   older clock can arrive, so this is always safe
  * - now - mvcc-tombstone-max-age: a frame that arrives later than this age after its write can change data that a newer write deleted
+ * - the cutoff of mvcc-tombstone-max-memory (mvccLimitCutoff()), with the same risk
  * In cluster mode the progress clock comes only from heartbeats (mmClusterHeartbeatClock()), and there is no cover.
  * A plain replica (multi-master is not active on it, in each mode) does not remove state itself: the primary sends the
  * new state of each changed key to its replicas (mvccGcFeedReplicas()). In each mode no state is removed during a
@@ -15407,10 +15883,12 @@ void replicationMVCCTombstoneCron(void) {
     uint64_t cutoff = 0;
     if (server.mvcc_tombstone_max_age > 0 && server.mvcc_tombstone_max_age < now / 1000000)
         cutoff = (uint64_t)(now - server.mvcc_tombstone_max_age * 1000000);
-    uint64_t age_cutoff = cutoff;
     server.mvcc_gc_progress_clock = mmOriginProgressSafeClock();
     mm_cover.safe = mmClusterProto() ? 0 : mmCoverSafeClock();
     if (mm_cover.safe > server.mvcc_gc_progress_clock) server.mvcc_gc_progress_clock = mm_cover.safe;
+    uint64_t limit = mvccLimitCutoff(cutoff > server.mvcc_gc_progress_clock ? cutoff : server.mvcc_gc_progress_clock, now);
+    if (limit > cutoff) cutoff = limit;
+    uint64_t age_cutoff = cutoff;
     if (server.mvcc_gc_progress_clock > cutoff) cutoff = server.mvcc_gc_progress_clock;
     uint64_t hold = replicationMMRdbFilterGcHold();
     if (hold && cutoff > hold) {
@@ -15842,12 +16320,10 @@ static mvccKeyElems *mvccDecodeKeyElems(sds blob, sds *mvcc_key) {
         if (!ok) break;
         sds name = sdsnewlen(p, ntohl(nlen_be));
         p += ntohl(nlen_be);
-        mvccClock *c = zcalloc(sizeof(*c));
-        ok = mvccDecodeClock(&p, end, c);
-        if (!ok || dictAdd(e->elems, name, c) != DICT_OK) {
-            sdsfree(name);
-            mvccClockDictValDestructor(c);
-        }
+        mvccClock c = {0, NULL};
+        ok = mvccDecodeClock(&p, end, &c);
+        if (!ok || !mvccElemClockAdd(e->elems, name, c.ts, c.tie_break)) sdsfree(name);
+        zfree(c.tie_break);
     }
     uint8_t type;
     uint64_t expire_be;
@@ -18373,7 +18849,7 @@ static int mvccTtlSideSame(const mvccKeyElems *e, const mvccTtlSide *s) {
 
 static mvccKeyElems *mvccSyntheticKeyElems(uint64_t ts, const char *tie_break) {
     mvccKeyElems *e = zcalloc(sizeof(*e));
-    mvccClockSet(&e->key, ts, tie_break);
+    mvccKeyElemsSetKey(e, ts, tie_break);
     mvccClockSet(&e->reset, ts, tie_break);
     mvccClockSet(&e->meta, ts, tie_break);
     e->elems = dictCreate(&mvccElemClockDictType);
@@ -18422,7 +18898,7 @@ static void mvccMergeKeyMeta(serverDb *db, int dbid, robj *keyobj, robj *peer, l
         int changes = mvccClockChanges(peer_ts, peer_tb, &le->key);
         sds before = mvccKeyClockSnapshot(dbid, keyobj);
         mvccAcceptKeyClock(dbid, keyobj, peer_ts, peer_tb);
-        mvccClockSet(&le->key, peer_ts, peer_tb);
+        mvccKeyElemsSetKey(le, peer_ts, peer_tb);
         int exists = dbFind(db, objectGetVal(keyobj)) != NULL;
         if (changes)
             mvccMergeNoteKeyClockChange(dbid, keyobj, before, exists, mvccGcRemoves(peer_ts));
@@ -18610,14 +19086,10 @@ static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long pe
             if (le_de) dictDelete(le->elems, name);
             continue;
         }
-        mvccClock *copy = zcalloc(sizeof(*copy));
-        mvccClockSet(copy, pc->ts, pc->tie_break);
-        if (le_de) {
-            mvccClockDictValDestructor(dictGetVal(le_de));
-            dictSetVal(le->elems, le_de, copy);
-        } else {
-            dictAdd(le->elems, sdsdup(name), copy);
-        }
+        if (le_de)
+            mvccElemClockSet(name, dictGetVal(le_de), pc->ts, pc->tie_break);
+        else
+            mvccElemClockAdd(le->elems, sdsdup(name), pc->ts, pc->tie_break);
     }
     dictReleaseIterator(di);
     dictRelease(names);
@@ -19141,7 +19613,7 @@ static void mvccMergeRaiseKeyClock(int dbid, robj *keyobj, mvccKeyElems *e, cons
     if (cur.ts != 0 && !(mvccClockIsNewer(c->ts, c->tie_break, &cur) && mvccClockChanges(c->ts, c->tie_break, &cur))) return;
     char *tb = c->tie_break ? zstrdup(c->tie_break) : NULL;
     mvccSetKeyClockAndTieBreak(dbid, keyobj, c->ts, tb);
-    if (e) mvccClockSet(&e->key, c->ts, tb);
+    if (e) mvccKeyElemsSetKey(e, c->ts, tb);
     mvccClockRaise(c->ts);
     zfree(tb);
 }
@@ -19194,9 +19666,7 @@ static void mvccMergeTakePeerValue(int dbid, robj *keyobj, mvccKeyElems *pe, int
         dictEntry *de;
         while ((de = dictNext(di)) != NULL) {
             mvccClock *src = dictGetVal(de);
-            mvccClock *c = zcalloc(sizeof(*c));
-            mvccClockSet(c, src->ts, src->tie_break);
-            dictAdd(e->elems, sdsdup(dictGetKey(de)), c);
+            mvccElemClockAdd(e->elems, sdsdup(dictGetKey(de)), src->ts, src->tie_break);
         }
         dictReleaseIterator(di);
     }
@@ -19385,6 +19855,7 @@ static void mmMergeBulkStart(rdbSaveInfo *rsi) {
     mm_merge_bulk_decided = 1;
     if (!mm_merge_bulk_candidate) return;
     if (rsi->mvcc_key_clock == NULL || rsi->mvcc_kc_no_bulk || server.debug_mm_merge_per_key || server.mvcc_key_clock == NULL) {
+        mvccTombFree(&mvcc_tombs_load);
         if (mm_merge_keys_count > 0 && server.mvcc_key_clock) hashtableTryExpand(server.mvcc_key_clock, (size_t)mm_merge_keys_count);
         return;
     }
@@ -19395,6 +19866,7 @@ static void mmMergeBulkStart(rdbSaveInfo *rsi) {
     mm_merge_bulk = 1;
     mm_merge_bulk_open = rsi->mvcc_kc_kept;
     mvccGcKeyClockScanRestart();
+    mvccTombTakeLoad();
 
     dictIterator *di;
     dictEntry *de;
@@ -19924,7 +20396,7 @@ static void mvccStampSequenceKey(int dbid, robj *keyobj, int type, uint64_t ts, 
     if (!mvccClockIsNewer(ts, tie_break, &e->key)) return;
     e->type = type;
     mvccSetKeyClockAndTieBreak(dbid, keyobj, ts, tie_break);
-    mvccClockSet(&e->key, ts, tie_break);
+    mvccKeyElemsSetKey(e, ts, tie_break);
 }
 
 /* Return 1 if the stamp of a LISTOP with clock (ts, tie_break) changes the clocks of its key (mvccStampSequenceKey()),
@@ -20434,16 +20906,11 @@ static void mvccCollectionOldWriteRestore(mvccOldWriteKey *k, int dbid, uint64_t
     list *field_ttls = listCreate();
     for (size_t i = 0; i < k->nelems; i++) {
         mvccOldElem *el = &k->elems[i];
-        mvccClock *c = zcalloc(sizeof(*c));
-        mvccClockSet(c, el->clock.ts, el->clock.tie_break);
         dictEntry *de = dictFind(e->elems, el->name);
-        if (de) {
-            mvccClockSet(dictGetVal(de), c->ts, c->tie_break);
-            zfree(c->tie_break);
-            zfree(c);
-        } else {
-            dictAdd(e->elems, sdsdup(el->name), c);
-        }
+        if (de)
+            mvccElemClockSet(el->name, dictGetVal(de), el->clock.ts, el->clock.tie_break);
+        else
+            mvccElemClockAdd(e->elems, sdsdup(el->name), el->clock.ts, el->clock.tie_break);
         if (type == OBJ_STREAM) {
             if (!el->present && o && strcmp(el->name, "0-0")) rem[rem_argc++] = createStringObject(el->name, sdslen(el->name));
         } else if (el->present && type == OBJ_PATH_HASH) {
@@ -20734,7 +21201,7 @@ static void mvccStampCommandKeys(struct serverCommand *cmd, robj **argv, int arg
         if (mvccClockIsNewer(ts, tie_break, &e->key)) {
             uint64_t window = mvccSetKeyClockAndTieBreak(dbid, argv[pos], ts, tie_break);
             if (clocks) clocks[i] = window;
-            mvccClockSet(&e->key, ts, tie_break);
+            mvccKeyElemsSetKey(e, ts, tie_break);
         }
     }
 

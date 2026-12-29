@@ -144,8 +144,14 @@ static void mmlSdsKeyEntryFree(void *entry) {
     zfree(de);
 }
 
+/* An estimate of the memory of a tombstone or a set clock with the ID key k. */
+static long long mmlClockBytes(const_sds k) {
+    return (long long)(sizeof(dictEntry) + sizeof(void *) + sizeof(mmlClock) + sdslen(k));
+}
+
 static void mmlClockEntryFree(void *entry) {
     dictEntry *de = entry;
+    replicationMVCCElemStateNote(((mmlClock *)dictGetVal(de))->ts, -1, -mmlClockBytes(dictGetKey(de)));
     sdsfree(dictGetKey(de));
     zfree(dictGetVal(de));
     zfree(de);
@@ -1509,6 +1515,8 @@ static int mmlClockPut(mmListState *st, dict **d, sds k, mmlClock c, int keep_ne
         mmlClock *cur = dictGetVal(de);
         int put = !keep_newer || mmlClockCmp(c, *cur) > 0;
         if (put) {
+            replicationMVCCElemStateNote(cur->ts, 0, -mmlClockBytes(k));
+            replicationMVCCElemStateNote(c.ts, 0, mmlClockBytes(k));
             *cur = c;
             mmlGcLower(st, c.ts);
         }
@@ -1519,6 +1527,7 @@ static int mmlClockPut(mmListState *st, dict **d, sds k, mmlClock c, int keep_ne
     mmlClock *v = zmalloc(sizeof(*v));
     *v = c;
     dictAdd(*d, k, v);
+    replicationMVCCElemStateNote(c.ts, 1, mmlClockBytes(k));
     return 1;
 }
 
@@ -3183,6 +3192,27 @@ static int mmlBaseValsValid(const mmListState *st) {
     }
     dictReleaseIterator(di);
     return ok;
+}
+
+/* DEBUG MM-TOMBSTONE-CHECK: add the count and the bytes of the tombstones and set clocks of all list states. */
+void mmListClockState(unsigned long long *count, unsigned long long *bytes) {
+    if (mml.states == NULL) return;
+    dictIterator *di = dictGetIterator(mml.states);
+    dictEntry *de, *ce;
+    while ((de = dictNext(di)) != NULL) {
+        mmListState *st = dictGetVal(de);
+        dict *tables[2] = {st->tombs, st->sets};
+        for (int i = 0; i < 2; i++) {
+            if (tables[i] == NULL) continue;
+            dictIterator *ci = dictGetIterator(tables[i]);
+            while ((ce = dictNext(ci)) != NULL) {
+                *count += 1;
+                *bytes += (unsigned long long)mmlClockBytes(dictGetKey(ce));
+            }
+            dictReleaseIterator(ci);
+        }
+    }
+    dictReleaseIterator(di);
 }
 
 /* DEBUG MM-DIGEST-CHECK: check each list state. The chunk counts give its length, its length is the length of the list,

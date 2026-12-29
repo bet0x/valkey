@@ -626,6 +626,8 @@ void debugCommand(client *c) {
             "    Multi-master: the load of a full sync with merge waits <ms> milliseconds at its start and processes events. 0: off.",
             "MM-DIGEST-CHECK",
             "    Multi-master: compute the MM digest again from the MVCC state and the data, and compare it with the kept digest.",
+            "MM-TOMBSTONE-CHECK",
+            "    Multi-master: count the tombstones and the element clocks again, and compare them with the counters of INFO.",
             "FORCE-FREE-PRIMARY-ASYNC <0|1>",
             "    Force freeClient on primary to use async path.",
             "PROTECT-CLIENT <id>",
@@ -831,6 +833,14 @@ void debugCommand(client *c) {
             addReply(c, shared.ok);
         } else {
             addReplyErrorFormat(c, "MM digest check failed: %s", err);
+            zfree(err);
+        }
+    } else if (!strcasecmp(objectGetVal(c->argv[1]), "mm-tombstone-check") && c->argc == 2) {
+        char *err = NULL;
+        if (replicationMVCCTombstoneCheck(&err)) {
+            addReply(c, shared.ok);
+        } else {
+            addReplyErrorFormat(c, "MM tombstone check failed: %s", err);
             zfree(err);
         }
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "mm-writer-echo-check") && c->argc == 3) {

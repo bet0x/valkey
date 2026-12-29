@@ -3908,6 +3908,7 @@ standardConfig static_configs[] = {
     createLongLongConfig("multi-master-ops-key-max-entries", NULL, MODIFIABLE_CONFIG, 0, LLONG_MAX, server.mm_ops_key_max_entries, CONFIG_DEFAULT_MM_OPS_KEY_MAX_ENTRIES, INTEGER_CONFIG, NULL, NULL),
     createLongLongConfig("mvcc-rdb-clock-max-entries", NULL, MODIFIABLE_CONFIG, 0, LLONG_MAX, server.mvcc_rdb_clock_max_entries, CONFIG_DEFAULT_MVCC_RDB_CLOCK_MAX_ENTRIES, INTEGER_CONFIG, NULL, NULL),
     createLongLongConfig("mvcc-tombstone-max-age", NULL, MODIFIABLE_CONFIG, 0, LLONG_MAX, server.mvcc_tombstone_max_age, CONFIG_DEFAULT_MVCC_TOMBSTONE_MAX_AGE, INTEGER_CONFIG, NULL, NULL),
+    createULongLongConfig("mvcc-tombstone-max-memory", NULL, MODIFIABLE_CONFIG, 0, LLONG_MAX, server.mvcc_tombstone_max_memory, 0, MEMORY_CONFIG, NULL, NULL),
     createLongLongConfig("cluster-manual-failover-timeout", NULL, MODIFIABLE_CONFIG, 1, INT_MAX, server.cluster_mf_timeout, 5000, INTEGER_CONFIG, NULL, NULL),
 
     /* Unsigned Long Long configs */

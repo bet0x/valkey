@@ -233,6 +233,7 @@ static void dbAddInternal(serverDb *db, robj *key, robj **valref, int update_if_
     dbTrackKeyWithVolatileItems(db, val);
     initObjectLRUOrLFU(val);
     kvstoreHashtableAdd(db->keys, dict_index, val);
+    if (replicationMVCCHasKeyClocks()) replicationMVCCKeyPresence(db, objectGetVal(key), 1);
     if (server.mm_content_tracking) mmEpochKeyChanged(db, key, NULL, val, 0);
     if (server.mm_list_tracking) mmListKeyChanged(db, key, NULL, val, 0, server.lazyfree_lazy_server_del);
     if (server.mm_content_tracking) mmContentKeyChanged(db, key, NULL, val);
@@ -312,6 +313,7 @@ static int dbAddRDBLoadGeneric(serverDb *db, sds key, const uint64_t *hash, robj
     robj *val = *valref;
     val = objectSetKeyAndExpire(val, key, -1);
     kvstoreHashtableInsertAtPosition(db->keys, dict_index, val, &pos);
+    if (replicationMVCCHasKeyClocks()) replicationMVCCKeyPresence(db, key, 1);
     initObjectLRUOrLFU(val);
 
     /* Track hash objects containing volatile items, created by rdbLoadObject (which lacks DB context). */
@@ -549,6 +551,7 @@ int dbGenericDeleteWithDictIndex(serverDb *db, robj *key, int async, int flags, 
         /* Delete from keys and expires tables. This will not free the object.
          * (The expires table has no destructor callback.) */
         kvstoreHashtableTwoPhasePopDelete(db->keys, dict_index, &pos);
+        if (replicationMVCCHasKeyClocks()) replicationMVCCKeyPresence(db, objectGetVal(key), 0);
         if (objectGetExpire(val) != -1) {
             bool deleted = kvstoreHashtableDelete(db->expires, dict_index, objectGetVal(key));
             serverAssert(deleted);
@@ -748,6 +751,7 @@ long long emptyData(int dbnum, int flags, void(callback)(hashtable *)) {
     /* Empty the database structure. */
     if (server.mm_content_tracking) mmEpochEmptying(dbnum);
     removed = emptyDbStructure(server.db, dbnum, async, callback);
+    if (replicationMVCCHasKeyClocks()) replicationMVCCTombstonesStale(dbnum);
     if (server.mm_content_tracking) mmContentEmptied(dbnum);
 
     if (hotkeysEnabled()) {
@@ -1919,6 +1923,10 @@ int dbSwapDatabases(int id1, int id2) {
     db2->expires = aux.expires;
     db2->keys_with_volatile_items = aux.keys_with_volatile_items;
     copyDbExpiry(db2, &aux);
+    if (replicationMVCCHasKeyClocks()) {
+        replicationMVCCTombstonesStale(id1);
+        replicationMVCCTombstonesStale(id2);
+    }
 
     /* Swap uncommitted key tracking so it stays consistent with the key data. */
     db1->uncommitted_keys = db2->uncommitted_keys;
@@ -1997,6 +2005,7 @@ void swapMainDbWithTempDb(serverDb **tempDb) {
          * if needed. */
         scanDatabaseForReadyKeys(activedb);
     }
+    if (replicationMVCCHasKeyClocks()) replicationMVCCTombstonesStale(-1);
 
     trackingInvalidateKeysOnFlush(1);
     flushReplicaKeysWithExpireList(1);

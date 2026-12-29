@@ -278,6 +278,9 @@ multi-master-min-peers-max-lag 10
 # Age in seconds after which the clock of a deleted key is removed. Set it higher than the longest link outage.
 # A node without peers removes old clocks only by this age.
 mvcc-tombstone-max-age 86400
+# Memory in bytes of these clocks (for example 1gb). Above it, the oldest clocks go first, with the same risk as the age
+# (0: no limit, see "INFO multimaster" mvcc_tombstones).
+mvcc-tombstone-max-memory 0
 # Entries of the partial write logs. Above it, the largest logs fold into a write of the full key (see note on partial writes).
 multi-master-ops-max-entries 10000000
 # Entries of the partial write log of one key. Above it, the older half folds into a write of the full key (see note on partial writes).
@@ -794,6 +797,19 @@ Other fields (not a complete list):
   (`active-replica yes` only), the counter does not change. A stale write of the full key stops at the node. The
   other frames without a newer part continue as applied frames.
 - `mvcc_gc_progress_clock`: the GC cutoff by progress.
+- Memory of the state that the GC removes. The node keeps these counters with each change, without a scan:
+  - `mvcc_tombstones`, `mvcc_tombstone_bytes`: the clocks of deleted keys, and an estimate of their memory
+  - `mvcc_element_clocks`, `mvcc_element_clock_bytes`: the clocks of the elements of hashes, sets, sorted sets and
+    streams, and the tombstones and set clocks of lists. The clocks of elements that exist count too: the GC removes
+    them at the same cutoff. The bytes include the element entry of each key. During a full sync with merge, they
+    include the element clocks of the peer.
+  - `mvcc_tombstone_limit_cuts`: how many times `mvcc-tombstone-max-memory` moved the GC cutoff
+  - `mvcc_tombstone_limit_cutoff`: the last cutoff of this limit (a clock in microseconds, 0: none)
+
+  While a peer is down, these numbers grow. With `mvcc-tombstone-max-memory`, the oldest clocks go when the sum of the
+  bytes is above the limit. A peer that did not get these deletes can then bring the deleted data back when it returns.
+  This risk is the same as after `mvcc-tombstone-max-age`. The logs of partial writes have their own limits
+  (`multi-master-ops-max-entries`) and do not count here.
 - `mvcc_gc_busy`: 1 while the GC has tombstones to remove.
 - `mvcc_gc_key_clock_scans`: the number of full scans of the key clock table.
 - GC of element clocks: the GC scans a key with more than 1024 element clocks and field TTL registers in steps. It

@@ -91,6 +91,7 @@ uint64_t mmListKeyTerm(const char *mk);
 uint64_t mmListValueHash(struct serverObject *o);
 void mmListForEachTerm(void (*fn)(const char *mk, size_t len, uint64_t term));
 int mmListCheck(char **err);
+void mmListClockState(unsigned long long *count, unsigned long long *bytes);
 
 uint64_t replicationMMNextLocalClock(void);
 uint64_t replicationMMKeyResetClock(int dbid, struct serverObject *key, const char **tie_break, mvccTieBuf *buf);

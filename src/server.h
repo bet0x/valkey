@@ -2949,6 +2949,7 @@ struct valkeyServer {
     unsigned long long rreplay_relay_tree_skipped;               /* Relays to an upstream that the link-state tree of the origin made unnecessary. */
     long long mvcc_rdb_clock_max_entries;                        /* Deprecated, no effect: each RDB has all key clocks. */
     long long mvcc_tombstone_max_age;                            /* Seconds. MVCC clocks of deleted keys and elements older than this are removed. 0: never. */
+    unsigned long long mvcc_tombstone_max_memory;                /* Bytes. Above it the GC removes the oldest tombstones and element clocks. 0: no limit. */
     unsigned long long mvcc_rdb_clock_entries_dropped_last_save; /* Deprecated, always 0: no save drops key clocks. */
     char *primary_user;                                          /* AUTH with this user and primary_auth with primary */
     sds primary_auth;                                            /* AUTH with this password with primary */
@@ -4413,6 +4414,17 @@ static inline uint64_t mmExpireClock(long long when) {
     return (uint64_t)when * 1000 + 999;
 }
 void replicationMVCCTombstoneCron(void);
+void replicationMVCCKeyPresence(serverDb *db, sds key, int exists);
+void replicationMVCCTombstonesStale(int dbid);
+void replicationMVCCTombstones(unsigned long long *count, unsigned long long *bytes);
+void replicationMVCCElemStateNote(uint64_t ts, int count, long long bytes);
+void replicationMVCCElemState(unsigned long long *count, unsigned long long *bytes);
+void replicationMVCCLimitStats(unsigned long long *cuts, unsigned long long *cutoff);
+int replicationMVCCTombstoneCheck(char **err);
+/* Return 1 if the node has key clocks. db.c tells the changes of the keys only then, so a node without multi-master has no cost. */
+static inline int replicationMVCCHasKeyClocks(void) {
+    return server.mvcc_key_clock != NULL && dictSize(server.mvcc_key_clock) != 0;
+}
 void replicationMVCCGcCron(void);
 int mvccGcBusy(void);
 long long replicationMMFieldReclaimTime(long long now);

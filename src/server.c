@@ -7311,6 +7311,19 @@ static sds genMultiMasterInfoString(sds info) {
             "mm_publish_sent:%llu\r\n", server.mm_publish_sent,
             "mm_publish_received:%llu\r\n", server.mm_publish_received,
             "mm_publish_copies:%llu\r\n", server.mm_publish_copies));
+    unsigned long long mvcc_tombs, mvcc_tomb_bytes, mvcc_elem_clocks, mvcc_elem_bytes, mvcc_limit_cuts, mvcc_limit_cutoff;
+    replicationMVCCTombstones(&mvcc_tombs, &mvcc_tomb_bytes);
+    replicationMVCCElemState(&mvcc_elem_clocks, &mvcc_elem_bytes);
+    replicationMVCCLimitStats(&mvcc_limit_cuts, &mvcc_limit_cutoff);
+    info = sdscatprintf(
+        info,
+        FMTARGS(
+            "mvcc_tombstones:%llu\r\n", mvcc_tombs,
+            "mvcc_tombstone_bytes:%llu\r\n", mvcc_tomb_bytes,
+            "mvcc_element_clocks:%llu\r\n", mvcc_elem_clocks,
+            "mvcc_element_clock_bytes:%llu\r\n", mvcc_elem_bytes,
+            "mvcc_tombstone_limit_cuts:%llu\r\n", mvcc_limit_cuts,
+            "mvcc_tombstone_limit_cutoff:%llu\r\n", mvcc_limit_cutoff));
     info = sdscatprintf(info, "mvcc_bad_clock_frames:%llu\r\nmvcc_bad_clocks:%llu\r\n", server.mvcc_bad_clock_frames,
                         server.mvcc_bad_clocks);
     info = sdscatprintf(info, "mm_clock_ahead_refused:%llu\r\nmm_clock_ahead_held_links:%lu\r\n", server.mm_clock_ahead_refused,
