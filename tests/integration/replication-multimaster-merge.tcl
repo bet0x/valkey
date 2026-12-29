@@ -2538,10 +2538,11 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 
 # Wait until r has no AOF rewrite that runs and no AOF rewrite that is scheduled. A merge with changes schedules a
 # rewrite (aof_rewrite_scheduled) that serverCron() starts later, so a wait for aof_rewrite_in_progress only can end
-# before that rewrite starts.
+# before that rewrite starts. Both fields are from one INFO: serverCron() can start the rewrite between two of them.
 proc mm_aof_rewrite_idle {r} {
     wait_for_condition 600 50 {
-        [status $r aof_rewrite_in_progress] == 0 && [status $r aof_rewrite_scheduled] == 0
+        [set info [$r info persistence]] ne {} && [getInfoProperty $info aof_rewrite_in_progress] == 0 &&
+        [getInfoProperty $info aof_rewrite_scheduled] == 0
     } else {
         fail "an AOF rewrite of [$r config get port] runs or is scheduled: [$r info persistence]"
     }
