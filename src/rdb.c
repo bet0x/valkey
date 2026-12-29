@@ -5295,6 +5295,7 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
             }
         } else if (mm_skip_db) {
             server.mm_merge_skipped_db_keys++;
+            replicationMMKeyMissingNote();
             sdsfree(key);
             decrRefCount(val);
         } else if (expiretime < -1 || (iAmPrimary() && !(rdbflags & RDBFLAGS_AOF_PREAMBLE) && expiretime != -1 &&
@@ -5551,6 +5552,10 @@ int rdbFileIntact(FILE *fp, int (*stop)(void *arg), void *arg) {
 /* A background saving child (BGSAVE) terminated its work. Handle this.
  * This function covers the case of actual BGSAVEs. */
 static void backgroundSaveDoneHandlerDisk(int exitcode, int bysignal, time_t save_end) {
+    if (replicationMMAwaySaveDone(!bysignal && exitcode == 0)) {
+        if (bysignal) rdbRemoveTempFile(server.child_pid, 0);
+        return;
+    }
     if (!bysignal) {
         if (exitcode == 0) {
             serverLog(LL_NOTICE, "Background saving terminated with success");

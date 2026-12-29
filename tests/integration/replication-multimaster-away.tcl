@@ -1,0 +1,315 @@
+# A node that was away until the GC removed the tombstones of its peers (mvcc-tombstone-max-age,
+# mvcc-tombstone-max-memory) comes back. The keys that the peers deleted stay deleted, and the writes that only the
+# returning node has stay. A missing key is a delete only if the node without the key had each write of it: a node that
+# lost data in a crash, or that evicted keys, deletes nothing on its peers.
+
+proc mma_count {n pattern} { llength [$n keys $pattern] }
+
+proc mma_equal {nodes} {
+    foreach n $nodes {
+        if {[status $n mm_digest] ne [status [lindex $nodes 0] mm_digest]} { return 0 }
+        if {[lsort [$n keys *]] ne [lsort [[lindex $nodes 0] keys *]]} { return 0 }
+    }
+    return 1
+}
+
+# Start size nodes behind the proxies in a full mesh, and run body with nodes, net and size.
+proc mma_mesh {size overrides body} {
+    set code {
+        set levels {}
+        set nodes {}
+        for {set i [expr {$size-1}]} {$i >= 0} {incr i -1} {
+            lappend levels [expr {-$i}]
+            lappend nodes [srv [expr {-$i}] client]
+        }
+        set net [mm_net_setup $levels]
+        for {set i 0} {$i < $size} {incr i} {
+            for {set j 0} {$j < $size} {incr j} {
+                if {$i != $j} {[lindex $nodes $i] replicaof add {*}[mm_net_addr $net $j]}
+            }
+        }
+        wait_for_condition 100 100 {[lsort -unique [lmap n $nodes {status $n mm_mesh_closed}]] eq 1} else {fail "the mesh did not close"}
+    }
+    append code $body "\nmm_net_stop \$net\n"
+    set overrides [concat {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 repl-backlog-size 16384 mm-divergence-confirm-time 2} $overrides]
+    for {set i 0} {$i < $size} {incr i} {
+        set code [list start_server [list tags {"repl external:skip"} overrides $overrides] $code]
+    }
+    uplevel 1 [list set size $size]
+    uplevel 1 $code
+}
+
+# On two nodes: 20 keys that A deletes while P is cut. The deletes are lost, and the GC of A removed their tombstones.
+proc mma_lost_deletes {A P net} {
+    for {set i 0} {$i < 20} {incr i} {$A set old:$i v}
+    wait_for_condition 100 100 {[$P dbsize] == 20} else {fail "no convergence before the cut"}
+    after 1100
+    mm_net_cut $net {1} {0} reject
+    wait_for_condition 100 100 {[status $P master_link_status] eq {down}} else {fail "the link is up"}
+    for {set i 0} {$i < 20} {incr i} {$A del old:$i}
+    set pad [string repeat x 500]
+    for {set i 0} {$i < 60} {incr i} {
+        $A set pad $pad
+        $P set padp $pad
+    }
+    foreach n [list $A $P] {$n config set mvcc-tombstone-max-age 2}
+    wait_for_condition 100 100 {[status $A mvcc_tombstones] == 0} else {fail "[status $A mvcc_tombstones] tombstones"}
+}
+
+if {[mm_net_supported]} {
+foreach {size how aof} {2 age no 3 memory yes} {
+    mma_mesh $size [list rreplay-pending-max-entries 10 appendonly $aof] {
+        test "MM away: keys that the peers deleted while a node was away stay deleted, $size nodes, tombstones removed by $how" {
+            set A [lindex $nodes 0]
+            set P [lindex $nodes end]
+            set last [expr {$size-1}]
+            for {set i 0} {$i < 20} {incr i} {
+                $A set old:$i v
+                $A hset oldh:$i f1 v f2 v
+                $P set oldp:$i v
+                $A rpush oldl:$i a b
+                $A set keep:$i v
+            }
+            wait_for_condition 100 100 {[mma_equal $nodes] && [mma_count $P *] == 100} else {fail "no convergence before the cut"}
+            after 1100
+            mm_net_cut $net [list $last] [lrange {0 1} 0 [expr {$size-2}]] reject
+            wait_for_condition 100 100 {[status $P master_link_status] eq {down}} else {fail "the link is up"}
+            for {set i 0} {$i < 20} {incr i} {
+                $P set new:$i p
+                $A del old:$i oldh:$i oldp:$i oldl:$i
+            }
+            # The replay queues have 10 entries and the backlog has 16 KB, so the deletes are lost.
+            set pad [string repeat x 500]
+            for {set i 0} {$i < 60} {incr i} {
+                $A set pad $pad
+                $P set padp $pad
+            }
+            after 2500
+            foreach n $nodes {
+                if {$how eq {age}} {$n config set mvcc-tombstone-max-age 2} else {$n config set mvcc-tombstone-max-memory 1}
+            }
+            foreach n [lrange $nodes 0 end-1] {
+                wait_for_condition 100 100 {[status $n mvcc_tombstones] == 0} else {fail "[status $n mvcc_tombstones] tombstones"}
+            }
+            assert_equal 80 [mma_count $P old*]
+            mm_net_heal $net
+            wait_for_condition 600 100 {[mma_equal $nodes] && [mma_count $P new:*] == 20 && [mma_count $A new:*] == 20 && [status $P mm_away_keys_pending] == 0} else {
+                fail "no convergence: [lmap n $nodes {list [mma_count $n old*] [mma_count $n new:*] [status $n mm_digest]}]"
+            }
+            foreach n $nodes {
+                assert_equal {0 20 20} [list [mma_count $n old*] [mma_count $n keep:*] [mma_count $n new:*]]
+                $n debug mm-tombstone-check
+            }
+            assert_equal 80 [status $P mm_away_keys_removed]
+            assert_equal 0 [status $A mm_away_keys_removed]
+            if {$aof} {
+                $P debug loadaof
+                assert_equal {0 20 20} [list [mma_count $P old*] [mma_count $P keep:*] [mma_count $P new:*]]
+            }
+        }
+
+        test "MM away: the node saved an RDB with the keys before it removed them, $size nodes" {
+            set files [glob -directory [lindex [$P config get dir] 1] mm-removed-*.rdb]
+            assert_equal 1 [llength $files]
+            assert_equal 1 [status $P mm_away_saves]
+            assert_match "*RDB looks OK*" [exec src/valkey-check-rdb [lindex $files 0]]
+            assert_match "*122 keys read*" [exec src/valkey-check-rdb [lindex $files 0]]
+        }
+    }
+}
+
+mma_mesh 2 {rreplay-pending-max-entries 10 mm-set-conflict add-wins} {
+    start_server [list overrides {save {} active-replica no multi-master no repl-diskless-sync-delay 0}] {
+        test {MM away: with add-wins an add that no remove saw stays, a removed set stays removed, and a plain replica gets the removes} {
+            lassign $nodes A P
+            set R [srv 0 client]
+            $R replicaof [srv -1 host] [srv -1 port]
+            for {set i 0} {$i < 20} {incr i} {
+                $A sadd gone:$i m
+                $P sadd won:$i m
+            }
+            wait_for_condition 100 100 {[mma_equal $nodes] && [$P dbsize] == 40 && [$R dbsize] == 40} else {fail "no convergence before the cut"}
+            after 1100
+            mm_net_cut $net {1} {0} reject
+            wait_for_condition 100 100 {[status $P master_link_status] eq {down}} else {fail "the link is up"}
+            for {set i 0} {$i < 20} {incr i} {
+                $P sadd won:$i x
+                $A srem gone:$i m
+                $A srem won:$i m
+            }
+            assert_equal 0 [$A dbsize]
+            set pad [string repeat x 500]
+            for {set i 0} {$i < 60} {incr i} {
+                $A set pad $pad
+                $P set padp $pad
+            }
+            foreach n $nodes {$n config set mvcc-tombstone-max-age 2}
+            wait_for_condition 100 100 {[status $A mvcc_tombstones] == 0} else {fail "[status $A mvcc_tombstones] tombstones"}
+            mm_net_heal $net
+            wait_for_condition 600 100 {[mma_equal $nodes] && [$A dbsize] == 22 && [status $P mm_away_keys_pending] == 0} else {
+                fail "no convergence: [lmap n $nodes {list [mma_count $n gone:*] [mma_count $n won:*] [status $n mm_digest]}]"
+            }
+            for {set i 0} {$i < 20} {incr i} {
+                foreach n $nodes {assert_equal 1 [$n sismember won:$i x]}
+            }
+            assert_equal 20 [status $P mm_away_keys_removed]
+            wait_for_condition 100 100 {[$R dbsize] == 22 && [status $R mm_digest] eq [status $P mm_digest]} else {
+                fail "the replica has [$R dbsize] keys"
+            }
+        }
+    }
+}
+
+mma_mesh 2 {rreplay-pending-max-entries 10} {
+    test {MM away: if the save fails the keys stay, no peer takes them back, and a merge after a restart removes them} {
+        lassign $nodes A P
+        mma_lost_deletes $A $P $net
+        # Each child of P needs some seconds. Kill the child that saves the keys, not a child that sends the data to A.
+        $P config set rdb-key-save-delay 200000
+        mm_net_heal $net
+        wait_for_condition 300 100 {[count_log_message 0 "saves an RDB with 20 keys"] == 1} else {fail "no save"}
+        exec kill -9 [get_child_pid 0]
+        wait_for_condition 100 100 {[status $P mm_away_save_errors] == 1} else {fail "no save error"}
+        $P config set rdb-key-save-delay 0
+        wait_for_condition 300 100 {[$A exists padp] == 1 && [status $A mm_mesh_closed] == 1} else {fail "A did not merge from P"}
+        after 3000
+        assert_equal {20 20 0} [list [status $P mm_away_keys_pending] [mma_count $P old:*] [mma_count $A old:*]]
+        assert_equal 0 [status $P mm_away_keys_removed]
+
+        $P save
+        $A replicaof no one
+        restart_server 0 true false 1 nosave
+        set P [srv 0 client]
+        $P replicaof no one
+        assert_equal {0 20} [list [status $P mm_away_keys_pending] [mma_count $P old:*]]
+        $P config set mvcc-tombstone-max-age 2
+        $P replicaof add [srv -1 host] [srv -1 port]
+        $A replicaof add [srv 0 host] [srv 0 port]
+        wait_for_condition 300 100 {[status $P mm_away_keys_removed] == 20 && [mma_equal [list $A $P]]} else {
+            fail "A has [mma_count $A old:*] old keys, P has [mma_count $P old:*], [status $P mm_away_keys_removed] removed"
+        }
+        assert_equal {0 0} [list [mma_count $A old:*] [mma_count $P old:*]]
+    }
+}
+
+foreach {where who} {0 {the node that deleted them} 1 {the node that was away}} {
+    mma_mesh 2 {rreplay-pending-max-entries 10} {
+        test "MM away: with mm-remove-deleted-keys no on $who the keys come back on both nodes" {
+            lassign $nodes A P
+            [lindex $nodes $where] config set mm-remove-deleted-keys no
+            mma_lost_deletes $A $P $net
+            mm_net_heal $net
+            wait_for_condition 300 100 {[mma_equal $nodes] && [$A dbsize] == 22} else {fail "A has [$A dbsize] keys, P has [$P dbsize]"}
+            after 3000
+            assert_equal {20 20} [list [mma_count $A old:*] [mma_count $P old:*]]
+            foreach n $nodes {
+                assert_equal {0 0 0} [list [status $n mm_away_keys_refused] [status $n mm_away_keys_removed] [status $n mm_away_keys_pending]]
+            }
+        }
+    }
+}
+
+mma_mesh 2 {rreplay-pending-max-entries 10 mm-divergence-repair yes} {
+    test {MM away: mm-remove-deleted-keys no while keys wait for the save keeps them, and yes later does not remove them} {
+        lassign $nodes A P
+        mma_lost_deletes $A $P $net
+        $P config set rdb-key-save-delay 200000
+        mm_net_heal $net
+        wait_for_condition 300 100 {[status $P mm_away_keys_pending] == 20} else {fail "P found no deleted keys"}
+        $P config set mm-remove-deleted-keys no
+        assert_equal 0 [status $P mm_away_keys_pending]
+        $P config set rdb-key-save-delay 0
+        wait_for_condition 600 100 {[mma_equal $nodes] && [$A dbsize] == 22} else {fail "A has [$A dbsize] keys, P has [$P dbsize]"}
+        $P config set mm-remove-deleted-keys yes
+        $A debug change-repl-id
+        $P debug change-repl-id
+        after 5000
+        wait_for_condition 300 100 {[mma_equal $nodes]} else {fail "no convergence"}
+        assert_equal {20 20 0} [list [mma_count $A old:*] [mma_count $P old:*] [status $P mm_away_keys_removed]]
+    }
+}
+
+foreach how {eviction script} {
+mma_mesh 2 {maxmemory-policy allkeys-random} {
+    test "MM away: a key that a node removed on its own is not a delete for its peer ($how)" {
+        lassign $nodes A P
+        for {set i 0} {$i < 50} {incr i} {$A set ev:$i v}
+        wait_for_condition 100 100 {[mma_count $P ev:*] == 50} else {fail "no convergence before the cut"}
+        after 1100
+        mm_net_cut $net {1} {0} reject
+        wait_for_condition 100 100 {[status $P master_link_status] eq {down}} else {fail "the link is up"}
+        if {$how eq {script}} {
+            $A eval {server.set_repl(server.REPL_NONE); for _, k in ipairs(server.call('keys', 'ev:*')) do server.call('del', k) end} 0
+        } else {
+            $A config set replica-ignore-maxmemory no
+            $A config set maxmemory 1
+        }
+        wait_for_condition 100 100 {[$A dbsize] == 0} else {fail "[$A dbsize] keys"}
+        $A config set maxmemory 0
+        $A set after v
+        foreach n $nodes {$n config set mvcc-tombstone-max-age 2}
+        wait_for_condition 100 100 {[status $A mvcc_tombstones] == 0} else {fail "[status $A mvcc_tombstones] tombstones"}
+        $A debug change-repl-id
+        $P replicaof no one
+        mm_net_heal $net
+        $P replicaof add {*}[mm_net_addr $net 0]
+        wait_for_condition 300 100 {[$P exists after] == 1 && [status $P mm_mesh_closed] == 1} else {fail "P did not merge from A"}
+        after 3000
+        assert_equal 51 [$P dbsize]
+        assert_equal 0 [expr {[status $P mm_away_keys_removed] + [status $A mm_away_keys_refused]}]
+    }
+}
+}
+}
+
+# The node with the old RDB has a GC cutoff above the writes that it lost.
+set mma_overrides {active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 mvcc-tombstone-max-age 2 save {} mm-divergence-confirm-time 2}
+start_server [list tags {"repl external:skip"} overrides $mma_overrides] {
+start_server [list overrides $mma_overrides] {
+    test {MM away: a node that restarts with an old RDB gets its data back and deletes nothing on its peer} {
+        set A [srv -1 client]
+        set P [srv 0 client]
+        set A_addr [list [srv -1 host] [srv -1 port]]
+        $P replicaof add {*}$A_addr
+        $A replicaof add [srv 0 host] [srv 0 port]
+        wait_for_condition 100 100 {[status $A mm_mesh_closed] == 1 && [status $P mm_mesh_closed] == 1} else {fail "the mesh did not close"}
+        for {set i 0} {$i < 20} {incr i} {$A set base:$i v}
+        wait_for_condition 100 100 {[$P dbsize] == 20} else {fail "no convergence"}
+        $P save
+        for {set i 0} {$i < 50} {incr i} {
+            $A set lost:a$i v
+            $P set lost:p$i v
+        }
+        wait_for_condition 100 100 {[$P dbsize] == 120 && [$A dbsize] == 120} else {fail "no convergence"}
+        # The node runs alone with the old data until the GC of both nodes passed the lost writes.
+        $A replicaof no one
+        restart_server 0 true false 1 nosave
+        set P [srv 0 client]
+        $P replicaof no one
+        assert_equal 20 [$P dbsize]
+        $P set alone v
+        foreach n [list $A $P] {$n set tick v; $n del tick}
+        after 4000
+        foreach n [list $A $P] {
+            wait_for_condition 100 100 {[status $n mvcc_tombstones] == 0} else {fail "[status $n mvcc_tombstones] tombstones"}
+        }
+        assert_equal 21 [$P dbsize]
+        $P replicaof add {*}$A_addr
+        $A replicaof add [srv 0 host] [srv 0 port]
+        wait_for_condition 300 100 {
+            [$P dbsize] == 121 && [status $A mm_mesh_closed] == 1 && [mma_equal [list $A $P]]
+        } else {fail "A has [$A dbsize] keys, P has [$P dbsize] keys"}
+        # A later merge in each direction, with deletes whose tombstones are gone.
+        $A del base:0
+        after 4000
+        $A debug change-repl-id
+        $P debug change-repl-id
+        after 5000
+        wait_for_condition 300 100 {[mma_equal [list $A $P]]} else {fail "no convergence after the merges"}
+        assert_equal {120 120} [list [$A dbsize] [$P dbsize]]
+        foreach n [list $A $P] {
+            assert_equal {0 0} [list [status $n mm_away_keys_refused] [status $n mm_away_keys_removed]]
+        }
+    }
+}
+}

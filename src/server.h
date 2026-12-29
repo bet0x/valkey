@@ -2874,6 +2874,7 @@ struct valkeyServer {
     unsigned long long mm_applied_own;                           /* Highest replay id of a frame of this node, for the current origin ID. */
     uint64_t mvcc_digest;                                        /* XOR of a hash of (key, key clock, tie-break) for each key clock. */
     int mm_divergence_repair;                                    /* If enabled, a confirmed divergence starts a full sync with merge. */
+    int mm_remove_deleted_keys;                                  /* If enabled, a merge finds the keys that a node deleted while its peer was away. */
     int mm_divergence_confirm_time;                              /* Seconds that a digest difference at the same progress must stay before it is a divergence. */
     int mm_max_clock_skew;                                       /* Milliseconds. A node whose clock is farther from the median clock of its peers refuses local writes. 0: off. */
     int mm_set_conflict;                                         /* MM_SET_CONFLICT_*: the winner of a concurrent add and remove of a set member. */
@@ -4427,6 +4428,9 @@ static inline int replicationMVCCHasKeyClocks(void) {
     return server.mvcc_key_clock != NULL && dictSize(server.mvcc_key_clock) != 0;
 }
 void replicationMVCCGcCron(void);
+int replicationMMAwaySaveDone(int ok);
+void replicationMMKeyMissingNote(void);
+void replicationMMRemoveDeletedKeysChanged(void);
 int mvccGcBusy(void);
 long long replicationMMFieldReclaimTime(long long now);
 unsigned long long mvccGcKeyClockScans(void);

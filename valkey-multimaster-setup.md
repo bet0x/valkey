@@ -296,6 +296,8 @@ mvcc-tombstone-max-age 86400
 # Memory in bytes of these clocks (for example 1gb). Above it, the oldest clocks go first, with the same risk as the age
 # (0: no limit, see "INFO multimaster" mvcc_tombstones).
 mvcc-tombstone-max-memory 0
+# A merge removes the keys that a peer deleted while this node was away (see "A node that comes back after a long outage").
+mm-remove-deleted-keys yes
 # Entries of the partial write logs. Above it, the largest logs fold into a write of the full key (see note on partial writes).
 multi-master-ops-max-entries 10000000
 # Entries of the partial write log of one key. Above it, the older half folds into a write of the full key (see note on partial writes).
@@ -823,7 +825,8 @@ Other fields (not a complete list):
 
   While a peer is down, these numbers grow. With `mvcc-tombstone-max-memory`, the oldest clocks go when the sum of the
   bytes is above the limit. A peer that did not get these deletes can then bring the deleted data back when it returns.
-  This risk is the same as after `mvcc-tombstone-max-age`. The logs of partial writes have their own limits
+  This risk is the same as after `mvcc-tombstone-max-age`: see "A node that comes back after a long outage" in
+  section 8. The logs of partial writes have their own limits
   (`multi-master-ops-max-entries`) and do not count here.
 - `mvcc_gc_busy`: 1 while the GC has tombstones to remove.
 - `mvcc_gc_key_clock_scans`: the number of full scans of the key clock table.
@@ -1325,6 +1328,44 @@ The rule applies at each start while the line is in the config. At run time, `RE
 cp /data/a/dump.rdb /tmp/evidence/dump.rdb
 valkey-server --port 7851 --dir /tmp/evidence --active-replica yes --multi-master yes --replicaof no one
 ```
+
+### A node that comes back after a long outage
+
+While a node is down, its peers keep a tombstone for each deleted key. The tombstones go after `mvcc-tombstone-max-age`,
+or above `mvcc-tombstone-max-memory`. When the node comes back later than this, it still has the deleted keys. In
+standalone mode, the merge finds these keys: each node knows up to which clock it has all writes of each origin
+(`data_cover=` on `mm_origin_N`). If a peer had each write of a key, does not have the key, and its GC removed the
+tombstones of that time, then the peer deleted the key.
+
+- The peer does not add such a key (`mm_away_keys_refused`).
+- The node that came back removes it. First it saves an RDB with all its data in its directory:
+  `mm-removed-<start of the origin ID>-<time in ms>.rdb`. The log has the name and the number of keys. If the save fails,
+  the keys stay and the node tries again after one minute. The node does not delete these files: delete them when you do
+  not need them.
+- INFO multimaster: `mm_away_keys_removed`, `mm_away_keys_pending` (keys that wait for the save), `mm_away_saves`,
+  `mm_away_save_errors`, and `mm_data_cover_gaps` (clock ranges for which a missing key of this node proves nothing).
+
+In doubt, the key stays on all nodes:
+
+- **A write that only the node that came back has stays.** The nodes cannot know if the key is new, or if another node
+  deleted it later. So a key that was written on the node during the outage and deleted on another node after that can
+  come back on all nodes. With `mm-divergence-repair yes`, the nodes end with the same data in each case.
+- A node that evicted keys, that ran a script with `server.set_repl(server.REPL_NONE)` that wrote, that lost data in a crash, that started from an AOF without a clean shutdown, or that had
+  multi-master off: its missing keys up to that time are not deletes.
+- A key that a peer deleted completely and that got a new element during the outage comes back with its old elements.
+- A key with an expire, or with a log of partial writes, whose last clock does not name a write of an origin.
+- A peer with an older version, and cluster mode: no key is a delete without its tombstone. There a deleted key can
+  come back on all nodes after the tombstones are gone.
+
+**One case looks like a delete but is not:** a module that removes a key on one node only, without replication
+(`ValkeyModule_DeleteKey`, or `ValkeyModule_Call` without `!`). The key can then go on a node that comes back after a long
+outage. A call with `!` and `R` (not to the replicas) is safe, as the script.
+
+`mm-remove-deleted-keys no` (default `yes`, `CONFIG SET` works) turns this off. A merge needs `yes` on both nodes: with
+`no` on one of them, the deleted keys come back on both. Set the same value on all nodes, else the result depends on the
+pair of nodes that merges first. When you set `no`, the keys that wait for the save or the removal stay. The peers take
+them back in the repair of the divergence, so keep `mm-divergence-repair yes`. When you set `yes` again, the keys that
+are missing at that time are not deletes.
 
 ### Old origin IDs
 
