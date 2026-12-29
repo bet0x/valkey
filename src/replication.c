@@ -22276,13 +22276,14 @@ static void mmMergeBulkRollback(void) {
 }
 
 /* Return 1 if the key mk (composed key of name in dbid) has no local state in a merge: no key, no key clock (also no
- * flush clock), no element entry, no list state and no log of partial writes. If the keys with local state were few at
+ * flush clock that is not older than ts, 0: no flush clock), no element entry, no list state and no log of partial writes. If the keys with local state were few at
  * the start of the merge (mvccMergeLocalKnown()), only these keys and the keys that clients wrote during the merge
  * (mm_merge_touched) can have local state, so only the lookup of the key is needed. */
-static int mvccMergeNoLocalState(serverDb *db, robj *keyobj, sds mk) {
+static int mvccMergeNoLocalState(serverDb *db, robj *keyobj, sds mk, uint64_t ts) {
     if (mm_merge_local_known)
         return dbFind(db, objectGetVal(keyobj)) == NULL && (mm_merge_touched == NULL || dictFind(mm_merge_touched, mk) == NULL);
-    return dbFind(db, objectGetVal(keyobj)) == NULL && mvccGetKeyClock(db->id, keyobj) == 0 &&
+    uint64_t flush = mvccKeyFlushClock(db->id, keyobj);
+    return dbFind(db, objectGetVal(keyobj)) == NULL && mvccGetOwnKeyClock(db->id, keyobj) == 0 && (flush == 0 || flush < ts) &&
            mvccGetKeyTieBreak(db->id, keyobj, &(mvccTieBuf){{0}}) == NULL && mvccGetKeyElems(db->id, keyobj, 0) == NULL && mvccPartialGet(mk) == 0 &&
            !mmOpsMergeHasKey(db->id, objectGetVal(keyobj), sdslen(objectGetVal(keyobj))) && !mmListHasState(mk, sdslen(mk));
 }
@@ -22319,7 +22320,7 @@ static int mvccMergeLoadedKeyFast(serverDb *db, sds key, robj *val, long long *e
     mvccBuildPeerMarks(rsi);
     mvccBuildPeerKeyElems(rsi);
     if (clockp == NULL || *clockp == 0 || (mvcc_peer_ops && dictFind(mvcc_peer_ops, mk)) ||
-        !mvccMergeNoLocalState(db, &keyobj, mk)) {
+        !mvccMergeNoLocalState(db, &keyobj, mk, 0)) {
         sdsfree(mk);
         return 0;
     }
@@ -41120,7 +41121,8 @@ static int mmAwayElemLost(const mmAwaySide *side, sds mk, const mvccKeyElems *e,
 }
 
 /* A key of the peer RDB of a merge. Return 1 if this node deleted it (mmAwayTest()): the merge does not add it, and its
- * MVCC state goes from the peer state. The peer removes the key in its own merge (mmAwayCollect()). */
+ * MVCC state goes from the peer state. The peer removes the key in its own merge (mmAwayCollect()). An older flush of this
+ * node says nothing about the key. */
 static int mmAwayRefuses(int dbid, sds key, const rdbSaveInfo *rsi) {
     if (!mmAwayActive() || rsi == NULL || rsi->mvcc_key_clock == NULL) return 0;
     robj keyobj;
@@ -41132,7 +41134,7 @@ static int mmAwayRefuses(int dbid, sds key, const rdbSaveInfo *rsi) {
         if (mm_away.seen == NULL) mm_away.seen = dictCreate(&mvccNameSetDictType);
         if (dictAdd(mm_away.seen, mk, NULL) == DICT_OK) return 0;
     } else if (mm_away.in.limit && mmAwayTest(&mm_away.in, e, mvccFindPeerKeyElems(rsi, mk)) &&
-               mvccMergeNoLocalState(server.db[dbid], &keyobj, mk)) {
+               mvccMergeNoLocalState(server.db[dbid], &keyobj, mk, e->clock)) {
         e->clock = 0;
         if (mvcc_peer_ops) dictDelete(mvcc_peer_ops, mk);
         if (mvcc_peer_elems) dictDelete(mvcc_peer_elems, mk);
@@ -41179,7 +41181,7 @@ static sds mmAwaySplitKey(serverDb *db, sds key, robj *val, const rdbSaveInfo *r
     mvccKeyClockEntry *e = mvccKcFind(rsi->mvcc_key_clock, mk);
     mvccKeyElems *pe = mvccFindPeerKeyElems(rsi, mk);
     int ops = mm_away.ages && (val->type == OBJ_HASH || val->type == OBJ_ZSET);
-    if (e && e->has_clock && pe && pe->key.ts == e->clock && (ops || !mvcc_peer_ops || !dictFind(mvcc_peer_ops, mk)) && mvccMergeNoLocalState(db, &keyobj, mk) &&
+    if (e && e->has_clock && pe && pe->key.ts == e->clock && (ops || !mvcc_peer_ops || !dictFind(mvcc_peer_ops, mk)) && mvccMergeNoLocalState(db, &keyobj, mk, e->clock) &&
         mmAwayEntryHas(&mm_away.in, mk, pe))
         return mk;
     sdsfree(mk);

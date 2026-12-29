@@ -229,6 +229,50 @@ mma_mesh 2 {rreplay-pending-max-entries 10 mm-divergence-repair yes} {
     }
 }
 
+mma_mesh 2 {rreplay-pending-max-entries 10} {
+    test {MM away: the keys and the elements that a peer deleted stay deleted when the nodes had a flush before} {
+        lassign $nodes A P
+        $A set flushed v
+        wait_for_condition 100 100 {[$P exists flushed] == 1} else {fail "no convergence before the flush"}
+        $A flushall
+        wait_for_condition 100 100 {[$P dbsize] == 0} else {fail "no flush"}
+        for {set i 0} {$i < 100} {incr i} {$A set keep:$i v}
+        for {set i 0} {$i < 20} {incr i} {
+            $A set old:$i v
+            $A hset oldh:$i f v
+            $A hset part:$i f v
+        }
+        wait_for_condition 100 100 {[mma_equal $nodes]} else {fail "no convergence before the cut"}
+        after 1100
+        mm_net_cut $net {1} {0} reject
+        wait_for_condition 100 100 {[status $P master_link_status] eq {down}} else {fail "the link is up"}
+        for {set i 0} {$i < 20} {incr i} {
+            $A del old:$i oldh:$i part:$i
+            $P hset part:$i new p
+        }
+        set pad [string repeat x 500]
+        for {set i 0} {$i < 60} {incr i} {
+            $A set pad $pad
+            $P set padp $pad
+        }
+        $A config set mvcc-tombstone-max-age 2
+        wait_for_condition 100 100 {[status $A mvcc_tombstones] == 0} else {fail "[status $A mvcc_tombstones] tombstones"}
+        # The node that deleted the keys merges first, when the other node still has them.
+        $P debug mm-repair-pause 1
+        mm_net_heal $net
+        wait_for_condition 300 100 {[$A exists padp]} else {fail "no merge"}
+        assert_equal 0 [mma_count $A old*]
+        $P debug mm-repair-pause 0
+        wait_for_condition 300 100 {[mma_equal $nodes] && [$A exists padp] && [status $P mm_away_keys_pending] == 0} else {
+            fail "no convergence: old keys [mma_count $A old*] [mma_count $P old*]"
+        }
+        foreach n $nodes {
+            assert_equal {0 100} [list [mma_count $n old*] [mma_count $n keep:*]]
+            for {set i 0} {$i < 20} {incr i} {assert_equal {new p} [$n hgetall part:$i]}
+        }
+    }
+}
+
 foreach how {eviction script} {
 mma_mesh 2 {maxmemory-policy allkeys-random} {
     test "MM away: a key that a node removed on its own is not a delete for its peer ($how)" {
