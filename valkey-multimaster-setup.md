@@ -26,10 +26,13 @@ This document explains how to configure, run and operate Multi-Master replicatio
    - [10.2) A chain of clusters (relay)](#102-a-chain-of-clusters-relay)
    - [10.3) Replicas that accept writes (writer replicas)](#103-replicas-that-accept-writes-writer-replicas)
 - [11) Topologies and combinations](#11-topologies-and-combinations)
+- [12) Which workloads fit](#12-which-workloads-fit)
+   - [Options for a workload that does not fit](#options-for-a-workload-that-does-not-fit)
 
 ## 1) Scope
 
 Section 9 gives the rules of operation and the limits. Read it before you use multi-master in production.
+[Section 12](#12-which-workloads-fit) tells which workloads fit and which do not. Read it before you select multi-master.
 
 The behavior that this branch implements includes:
 1. Multi-master replication with RW peers (`active-replica yes` + `multi-master yes`).
@@ -1513,7 +1516,7 @@ does not allow `MULTIMASTER`. In cluster mode, each node removes the old ID at o
    a value (PFCOUNT updates the cached cardinality of a HyperLogLog). Such a command goes only to the plain replicas of
    the node, as upstream, not to the peers.
 17. Unique values from more than one node (see note 12): two opt-in ways.
-   - Owned keys: set `multi-master-owned-keys` (glob patterns, for example `id:* seq:*`) on all nodes. Set `multi-master-key-owner self` on one node (the owner). On the other nodes, set `multi-master-key-owner <host>:<port>` of the owner. In cluster mode, the value on the other clusters is the entry of `multi-master-peers` of the owner cluster. The owner of a key is then the primary of its slot in that cluster. A node that is not the owner sends each write of an owned key to the owner. It uses a connection with `primaryuser`/`primaryauth`. It replies with the reply of the owner. Thus INCR gives unique and consecutive values. If the owner is not reachable or gives no reply in `multi-master-owner-timeout` milliseconds (default 5000), the client gets an error. The error is `-MMOWNERDOWN` or `-MMOWNERTIMEOUT`. The command can have run on the owner. On a node that is not the owner, a write of owned keys in MULTI, a script, a function or a module call gets `-MMOWNER`. A command with owned and other keys also gets `-MMOWNER`. Reads use the local value. To move the owner, first stop the writes on the old owner. Then wait until the new owner has its writes. Then change `multi-master-key-owner` on all nodes. `mm_owner_conflicts` on the owner counts writes of owned keys from other nodes (a configuration that is not the same on all nodes).
+   - Owned keys: set `multi-master-owned-keys` (glob patterns, for example `id:* seq:*`) on all nodes. Set `multi-master-key-owner self` on one node (the owner). On the other nodes, set `multi-master-key-owner <host>:<port>` of the owner. In cluster mode, the value on the other clusters is the entry of `multi-master-peers` of the owner cluster. The owner of a key is then the primary of its slot in that cluster. A node that is not the owner sends each write of an owned key to the owner. It uses a connection with `primaryuser`/`primaryauth`. It replies with the reply of the owner. Thus INCR gives unique and consecutive values. If the owner is not reachable or gives no reply in `multi-master-owner-timeout` milliseconds (default 5000), the client gets an error. The error is `-MMOWNERDOWN` or `-MMOWNERTIMEOUT`. The command can have run on the owner. On a node that is not the owner, a write of owned keys in MULTI, a script, a function or a module call gets `-MMOWNER`. A command with owned and other keys also gets `-MMOWNER`. Reads use the local value. Do not send a blocking command (`BLPOP`) for an owned key to a node that is not the owner ([section 12](#options-for-a-workload-that-does-not-fit)). To move the owner, first stop the writes on the old owner. Then wait until the new owner has its writes. Then change `multi-master-key-owner` on all nodes. `mm_owner_conflicts` on the owner counts writes of owned keys from other nodes (a configuration that is not the same on all nodes).
    - `MMNEXTID <key>`: gives an ID from the counter of this node in the hash `<key>`. The field is the stream tag of the node (8 hex digits). The ID is `counter * 2^32 + tag`. The command is always available on a multi-master node, also without a link. The IDs are unique, but not consecutive. It goes to the peers as `HINCRBY` of the field of the node. It gives an error when another origin has the same stream tag (`mm_stream_tag_conflicts`). With `multi-master no` in the config, the command does not exist, as on upstream Valkey (`ERR unknown command 'mmnextid', ...`). It then changes no data.
 18. Automatic mesh (`multi-master-auto-mesh yes`, standalone mode only). Each node keeps a table of the members in `mm-mesh.local` in its `dir`. The table has one entry for each origin ID, with the state member or removed and a last-writer-wins clock. The node sends the table on its forward links one time each second. `INFO multimaster` shows `mm_auto_mesh_members`, `mm_auto_mesh_removed` and `mm_auto_mesh_<n>`.
    - Join: `MULTIMASTER ADD` of one node of the mesh on the new node, or of the new node on one node of the mesh.
@@ -2826,3 +2829,79 @@ Rules for each multi-master topology:
 5. In cluster mode, move slots only with atomic slot migration (rule 3 of section 10). The clusters can be a full mesh
    or a chain (rule 4 of section 10, section 10.2).
 
+## 12) Which workloads fit
+
+Read this section before you select multi-master. It says what occurs when two nodes write the same data at the same
+time.
+
+"At the same time" has a special meaning here: a node writes, and it did not get the write of the other node yet. In
+normal operation, this time is the delay of the link. During an outage of the link, it is the full outage.
+
+Three rules give most of the answers:
+- A node decides with its local data and replies at once. A check (`NX`, `WATCH`, a script that reads) sees only the
+  writes that arrived.
+- The nodes become equal later. "Newer" is by the clock of the write (note 4 of [section 9](#9-notes)), not by the
+  time of arrival.
+- An `OK` reply is not final. A newer write of another node can replace the write.
+
+The recommendations:
+- Fits: use it on all nodes.
+- With care: it operates on all nodes, but obey the condition in the row.
+- Does not fit: do not write it on more than one node. Use one of the options below the table.
+
+| Workload | Commands or type | Two nodes write at the same time | Recommendation |
+|---|---|---|---|
+| Cache | `SET`, `GET`, `DEL`, with a TTL | The newer write wins, value and TTL. A `SET` that is newer than a `DEL` stays. Each node evicts keys for its own `maxmemory`. An eviction does not go to the other multi-master nodes. | Fits |
+| Sessions | One string, or a hash | String: the newer `SET` replaces the full session. Hash: writes of different fields stay. If a `DEL` (logout) is older than an `HSET` on another node, the hash comes back with only the fields of that `HSET`, and without its TTL. | With care: send a user to one node. Treat a session without its user field as deleted. Set the TTL again after each write |
+| User profile | Hash fields (`HSET`, `HDEL`) | Different fields: both stay. The same field: the newer write wins. | Fits. Do not keep the profile in one string: then one of the two changes is lost |
+| Counters | `INCR`, `INCRBY`, `HINCRBY`, `ZINCRBY` | All increments count (note 12). Two nodes can give the same reply. An `INCR` that is older than a `SET`, `DEL` or `GETDEL` of the counter is lost, also if `GETDEL` did not return it. | Fits for totals. Does not fit for unique numbers (note 17). Do not reset a counter: use a new key for each period |
+| Unique visitors, flags | `PFADD`, `SETBIT` | All writes stay (note 12). The same bit: the newer write wins. | Fits |
+| Rate limits | `INCR` with `EXPIRE`, `INCREX` with `UBOUND` | Each node permits requests until it sees the increments of the other nodes. With `INCREX`, the last permitted request can be granted on each node, and the value still stops at the bound. | With care: the limit is approximate. For a hard limit, give each node a part of the limit, or use owned keys |
+| Sets: tags, followers | `SADD`, `SREM`, with `mm-set-conflict lww` | Different members: all stay. The same member: the newer write wins. But a `SADD` of a member that the node already has sends nothing. Thus an older `SREM` of another node still removes that member. | Fits if one member has one writer, for example the user that follows |
+| Sets: tags, followers | The same, with `mm-set-conflict add-wins` | A `SREM` removes only the adds that it saw. A `SADD` at the same time stays. `DEL` of the set is still LWW (note 35). | Fits |
+| Leaderboards: points | `ZINCRBY` | All increments count. | Fits |
+| Leaderboards: best score | `ZADD`, `ZADD GT` | The newer write wins, not the higher score. With `GT`, 200 on one node and then 150 on another node give 150. | With care: use one sorted set for each node (in cluster mode with the same hash tag) and read with `ZUNION ... AGGREGATE MAX`, or use owned keys |
+| Feeds, lists of the last N | `LPUSH`, `LTRIM` | All pushes stay, in the same order on all nodes. The pushes of two nodes can mix. The list can have more than N elements until the next `LTRIM`. | Fits |
+| Queues of jobs | `LPOP`, `BLPOP`, `LMOVE`, `ZPOPMIN` | Two nodes can give the same job to two workers. Workers that wait in `BLPOP` on two nodes both get the same job, also with no outage. After an `LMOVE` on two nodes, the job is in the destination list two times. | Pushes fit on all nodes. Pops do not fit on more than one node: keep all the workers on one node |
+| Streams: append | `XADD` with an automatic ID | All entries stay, with different IDs (note 11). | Fits |
+| Streams: read without a group | `XREAD` after the last ID | An entry of another node can arrive later with a lower ID. An `XREAD` after the last ID does not return that entry. | With care: use a consumer group, or read a range again with `XRANGE` |
+| Streams: consumer groups | `XREADGROUP`, `XACK` | Each node has its own groups. Groups on two nodes both get each entry. A group can get an entry again (note 11). | With care: keep all consumers of a group on one node. The work must accept a repeated entry |
+| Pub/Sub | `PUBLISH`, `SPUBLISH` | There is no conflict. A subscriber on any node gets a message at most one time. A message is lost for a node without a link (note 16). | Fits if a lost message is acceptable. If not, use a stream |
+| Locks | `SET NX PX` | Both nodes reply `OK`. Later one value stays, and the other client still thinks that it has the lock. | Does not fit |
+| Unique stock, seats | `DECR`, `INCREX` with `LBOUND`, `HSETNX` | Both nodes sell the last unit. With `DECR`, the stock becomes -1. With `LBOUND 0` it stays at 0, and this hides the second sale. With `HSETNX`, both nodes reply 1, and the newer name stays. | Does not fit |
+| Balance with a limit | `GET` and `DECRBY` in a script | Both nodes accept the payment. A balance of 100 with two payments of 80 becomes -60. If the script uses `SET`, it becomes 20 and one payment is lost. | Does not fit |
+| Unique usernames | `SETNX`, `HSETNX`, `SADD` | Both nodes reply that the name was free. The newer value stays. | Does not fit |
+| Read and then write | Scripts, functions, `MULTI` with `WATCH` | Each node applies its own result. `WATCH` sees a write of another node only after it arrives. The effects go to the other nodes together, but each key keeps its own newer write. Thus the nodes can keep one key of one transaction and one key of the other. | With care: only if each key has one writer, or if the script uses only commands of the rows that fit. Does not fit for a check of a limit |
+| Keys with a TTL | `EXPIRE`, `SET EX` | The newer TTL command wins, also if its TTL is shorter. An `EXPIRE` that arrives at a node after the end of the old TTL is lost, and the key goes on all nodes (note 22). | Fits if the TTL is much longer than the delay. For a TTL that must survive an outage, use a TTL longer than the outage |
+
+`WAIT` does not change a row of this table. It tells the client that the other nodes have the write. It does not stop a
+write that another node accepted before.
+
+### Options for a workload that does not fit
+
+1. One writer node. Send all the writes of these keys to one node. The other nodes give reads, and they can be some
+   writes behind. Before you move the writes to another node, stop them on the old node and wait until the new node has
+   them. If you do not wait, the two nodes are writers at the same time for that period.
+2. Owned keys (note 17 of [section 9](#9-notes)). The clients use any node, and the node sends the write to the owner.
+   The reply is the reply of the owner. This applies to `SET NX`, `HSETNX`, `INCREX`, `LPOP`, `ZADD GT`, `XADD` and
+   `XREADGROUP`. Obey these limits:
+   - If the owner is not reachable, the write gets an error. If the reply does not come, the command can have run.
+   - Scripts, functions and `MULTI` with owned keys run only on the owner. For a lock, use `DELIFEQ` to release it, not
+     a script. For a balance or stock, use `INCREX` with `LBOUND 0` and examine the second value of the reply: 0 is a
+     refusal.
+   - Reads are local. They can be older than the data of the owner. This includes `XPENDING`: the group of an owned
+     stream is only on the owner.
+   - Do not send a command that blocks (`BLPOP`, `XREADGROUP BLOCK`) for an owned key to a node that is not the owner.
+     All clients of that node use one connection to the owner. The owned writes of the other clients wait until that
+     command ends. If it blocks longer than `multi-master-owner-timeout`, they get `-MMOWNERDOWN`. Connect these
+     workers to the owner, or use `LPOP` or `XREADGROUP` without `BLOCK`.
+   - A lock with a TTL is not a full guarantee, also on one node: the TTL can end while the client works. Two owners at
+     the same time (an incorrect change of the owner) also give two locks.
+3. A part for each node. Divide the stock or the limit, and give each node its own key (for example `stock:7:a` and
+   `stock:7:b`). Each key has one writer. A node that has no more units stops, also if another node has some.
+4. Unique IDs: use `MMNEXTID` (note 17). It operates on each node, also without a link.
+5. Money, or a rule that must never be broken: keep the decision in a database with transactions. Use Valkey for the
+   copy that the clients read.
+
+For conditional writes, note 24 tells which value stays on all nodes. It does not make a condition true on all nodes.
+For links with a long delay or with loss, see note 33.
