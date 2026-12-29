@@ -354,6 +354,7 @@ static int mmClockAheadOriginHolds(sds origin);
 static int mmClockAheadPeerWaits(const char *host, int port);
 static int mmClockAheadPrimaryWaits(void);
 static void mmMergeRdbRefused(void);
+static int mmMergeNeedsRdbCheck(void);
 static int mmClockAheadActive(void);
 static int mmClockAheadHeld(const client *c);
 static int mmClockAheadPrimaryHeldLately(void);
@@ -30259,6 +30260,39 @@ typedef enum {
     MM_MERGE_LOADING
 } mmMergeState;
 
+#define MM_RDB_CHECK_NONE 0
+#define MM_RDB_CHECK_RUNS 1
+#define MM_RDB_CHECK_GOOD 2
+#define MM_RDB_CHECK_BAD 3
+#define MM_RDB_CHECK_LEFT 4
+
+/* The check of the RDB file of a merge session in a background thread (rdbFileIntact()). state is MM_RDB_CHECK_RUNS, then
+ * the result. A session that ends before sets MM_RDB_CHECK_LEFT: the thread then stops and frees the check, else the
+ * session frees it. */
+typedef struct mmRdbCheck {
+    FILE *fp;
+    _Atomic int state;
+} mmRdbCheck;
+
+static void mmRdbCheckFree(mmRdbCheck *check) {
+    fclose(check->fp);
+    zfree(check);
+}
+
+static int mmRdbCheckStop(void *arg) {
+    mmRdbCheck *check = arg;
+    return atomic_load_explicit(&check->state, memory_order_acquire) == MM_RDB_CHECK_LEFT;
+}
+
+/* The job of the background thread (BIO_MM_RDB_CHECK). */
+void replicationMMRdbCheckRun(void *arg) {
+    mmRdbCheck *check = arg;
+    int result = rdbFileIntact(check->fp, mmRdbCheckStop, check) ? MM_RDB_CHECK_GOOD : MM_RDB_CHECK_BAD;
+    int expected = MM_RDB_CHECK_RUNS;
+    if (!atomic_compare_exchange_strong_explicit(&check->state, &expected, result, memory_order_acq_rel, memory_order_acquire))
+        mmRdbCheckFree(check);
+}
+
 /* A merge session from a peer node: an rdb-only replica connection (REPLCONF mm-merge, then SYNC) that writes the RDB of
  * the peer to a temporary file. The cron merges the file into the local data with LWW, with only the keys of the slots
  * of this node. One session at a time, for the first request of the repair queue. */
@@ -30282,6 +30316,7 @@ typedef struct mmMergeSession {
     time_t lastio;
     long long connect_ms; /* Monotonic ms when the connect started. */
     unsigned long long dlost_seq; /* mm_dlost_seq when the session sent the data covers of this node (mmDataLostMerged()). */
+    mmRdbCheck *check;            /* The check of the file before the load (mmMergeSessionChecked()), or NULL. */
     time_t export_wait; /* Cluster mode: when the load started to wait for the slot exports of this node, 0 if it does not wait. */
 } mmMergeSession;
 
@@ -30310,6 +30345,8 @@ static void mmMergeSessionFree(void) {
     mmMergeSession *s = mm_merge;
     if (s == NULL) return;
     mm_merge = NULL;
+    if (s->check && atomic_exchange_explicit(&s->check->state, MM_RDB_CHECK_LEFT, memory_order_acq_rel) != MM_RDB_CHECK_RUNS)
+        mmRdbCheckFree(s->check);
     if (s->conn) connClose(s->conn);
     if (s->fd != -1) close(s->fd);
     if (s->tmpfile) {
@@ -30725,6 +30762,31 @@ static int mmMergeSessionWaitsForExports(mmMergeSession *s) {
     return 0;
 }
 
+/* Return 1 if the RDB file of the session s can be loaded. If the node needs the check of the file
+ * (mmMergeNeedsRdbCheck()), the first call starts it in a background thread, and the load waits for it. A bad file fails
+ * the session (s is then freed). */
+static int mmMergeSessionChecked(mmMergeSession *s) {
+    if (s->check == NULL) {
+        if (!mmMergeNeedsRdbCheck()) return 1;
+        FILE *fp = fopen(s->tmpfile, "r");
+        if (fp == NULL) {
+            mmMergeSessionFail(strerror(errno));
+            return 0;
+        }
+        s->check = zmalloc(sizeof(*s->check));
+        s->check->fp = fp;
+        atomic_init(&s->check->state, MM_RDB_CHECK_RUNS);
+        bioCreateMMRdbCheckJob(s->check);
+        return 0;
+    }
+    int state = atomic_load_explicit(&s->check->state, memory_order_acquire);
+    if (state == MM_RDB_CHECK_GOOD)
+        serverLog(LL_NOTICE, "MM merge from peer %s:%d: the length and checksum of the received RDB are good.", s->host, s->port);
+    else if (state == MM_RDB_CHECK_BAD)
+        mmMergeSessionFail("the RDB is truncated or its checksum is wrong. This node keeps its data");
+    return state == MM_RDB_CHECK_GOOD;
+}
+
 /* Merge the received RDB into the local data (the code of the full sync with merge). If the merge changed the data,
  * the replicas of this node do a full sync, and the AOF is rewritten. The keys that the merge changed are stamped
  * as one execution unit (postExecutionUnitOperations()), as for the other writers of the cron. Not during a pause of the replication (a manual
@@ -30735,7 +30797,7 @@ static int mmMergeSessionWaitsForExports(mmMergeSession *s) {
 static void mmMergeSessionLoad(void) {
     mmMergeSession *s = mm_merge;
     if (isInsideYieldingLongCommand() || isPausedActions(PAUSE_ACTION_REPLICA)) return;
-    if (mmMergeSessionWaitsForExports(s)) return;
+    if (!mmMergeSessionChecked(s) || mmMergeSessionWaitsForExports(s)) return;
     if (!mmClusterProto() && server.primary_host && (server.repl_state == REPL_STATE_CONNECTING || replicaIsInHandshakeState()))
         cancelReplicationHandshake(0);
     mmTransferHold hold;
@@ -36996,6 +37058,14 @@ void restartAOFAfterSYNC(void) {
     }
 }
 
+/* Multi-master: return 1 if the RDB of a peer must be checked (rdbFileIntact()) before the merge, because a module with a
+ * data type does not handle read errors: it stops the server at a damaged value (moduleRDBLoadError()). Such a node
+ * receives each RDB on disk (useDisklessLoad()). With rdbchecksum no the node makes no checksum checks, and only the
+ * format of each value is checked in the load (rdbReadCheckedModuleValue()). */
+static int mmMergeNeedsRdbCheck(void) {
+    return server.active_replica && server.multi_master && server.rdb_checksum && !moduleAllDatatypesHandleErrors();
+}
+
 static int useDisklessLoad(void) {
     /* compute boolean decision to use diskless load */
     int enabled = server.repl_diskless_load == REPL_DISKLESS_LOAD_SWAPDB ||
@@ -39187,6 +39257,11 @@ void replicaReceiveRDBFromPrimaryToMemory(connection *conn) {
     }
 
 read_from_socket:
+    if (mmMergeNeedsRdbCheck()) {
+        serverLog(LL_NOTICE, "A module that does not handle read errors was loaded after the start of the sync. The sync starts again, with the RDB on disk.");
+        cancelReplicationHandshake(1);
+        return;
+    }
     if (server.repl_transfer_size == 0) {
         serverLog(LL_NOTICE, "PRIMARY <-> REPLICA sync: receiving streamed RDB from primary with EOF to parser");
     } else {
@@ -39263,12 +39338,40 @@ static int replicaRDBDiskWrite(void *ctx, const uint8_t *data, size_t len) {
  * The payload is either size-prefixed ($<len>) or EOF-marked ($EOF:<mark>). It is
  * persisted through a transcoder so the file lands in the replica's own
  * rdbcompression codec regardless of the wire codec. */
+/* The check of the received file of the full sync (mmMergeNeedsRdbCheck()): the main thread sets it to MM_RDB_CHECK_RUNS
+ * or MM_RDB_CHECK_NONE before it starts the bio thread, which changes MM_RDB_CHECK_RUNS to the result before it gives the
+ * file back. */
+static int replica_bio_rdb_check = MM_RDB_CHECK_NONE;
+
 /* The socket of the full sync transfer that the bio thread reads, or -1. The main thread sets it before it gives the
  * connection to the bio thread. The first thread that changes it to -1 can use it: the bio thread when it stops to read
  * (before it gives the connection back), or the main thread when it cancels the transfer in multi-master mode (it then
  * shuts down the socket, so a blocked read of the bio thread stops at once). The main thread closes the connection only
  * after the bio thread gives it back, so the socket that the main thread shuts down is always the transfer socket. */
 static _Atomic int replica_bio_save_fd = -1;
+
+/* rdbFileIntact() in the bio thread of the full sync. The check of a large file takes time, so it is progress for the
+ * timeouts of both sides, as the load is (replicationSendNewlineToPrimary()). arg is the connection that takes the
+ * newlines, or NULL. */
+static int replicaBioRdbCheckStop(void *arg) {
+    static time_t newline_sent;
+    connection *conn = arg;
+    time_t now = time(NULL);
+    server.repl_transfer_lastio = now;
+    if (conn && now != newline_sent) {
+        newline_sent = now;
+        connWrite(conn, "\n", 1);
+    }
+    return server.replica_bio_abort_save;
+}
+
+static int replicaBioRdbCheck(connection *conn) {
+    FILE *fp = fopen(server.repl_transfer_tmpfile, "r");
+    if (fp == NULL) return MM_RDB_CHECK_BAD;
+    int good = rdbFileIntact(fp, replicaBioRdbCheckStop, conn);
+    fclose(fp);
+    return good ? MM_RDB_CHECK_GOOD : MM_RDB_CHECK_BAD;
+}
 
 void replicaReceiveRDBFromPrimaryToDisk(connection *conn, int is_dual_channel, compressionAlgo target_algo) {
     int usemark;
@@ -39402,6 +39505,8 @@ void replicaReceiveRDBFromPrimaryToDisk(connection *conn, int is_dual_channel, c
         rdb_fsync_range(server.repl_transfer_fd, repl_transfer_last_fsync_off,
                         disk_write.written - repl_transfer_last_fsync_off);
     }
+    if (!error && replica_bio_rdb_check == MM_RDB_CHECK_RUNS)
+        replica_bio_rdb_check = replicaBioRdbCheck(is_dual_channel ? NULL : conn);
 
 done:
     atomic_store_explicit(&replica_bio_save_fd, -1, memory_order_release);
@@ -39553,6 +39658,7 @@ void receiveRDBinBioThread(bool is_dual_channel) {
     }
     connSetReadHandler(conn, NULL);
     atomic_store_explicit(&replica_bio_save_fd, conn->fd, memory_order_release);
+    replica_bio_rdb_check = mmMergeNeedsRdbCheck() ? MM_RDB_CHECK_RUNS : MM_RDB_CHECK_NONE;
     /* Resolve the on-disk target codec now, on the main thread, so a runtime
      * CONFIG SET rdbcompression cannot retarget an already-started transfer. */
     bioCreateSaveRDBToDiskJob(conn, is_dual_channel, rdbStreamCompressionAlgorithm());
@@ -43048,6 +43154,22 @@ long long replicationGetReplicaOffset(void) {
     return offset;
 }
 
+/* Return 0 if the node must not merge the received file of the full sync: it is not good (the next full sync from the
+ * primary waits, mmMergeRdbRefused()), or a module that needs the check came during the transfer. */
+static int mmMergeRdbChecked(void) {
+    if (replica_bio_rdb_check == MM_RDB_CHECK_BAD) {
+        serverLog(LL_WARNING, "The received RDB is truncated or its checksum is wrong. The RDB of the peer is refused, and this node keeps its data (multi-master).");
+        mmMergeRdbRefused();
+        return 0;
+    }
+    if (replica_bio_rdb_check == MM_RDB_CHECK_NONE && mmMergeNeedsRdbCheck()) {
+        serverLog(LL_NOTICE, "A module that does not handle read errors was loaded during the transfer of the RDB. The sync starts again, with a check of the RDB.");
+        return 0;
+    }
+    if (replica_bio_rdb_check == MM_RDB_CHECK_GOOD) serverLog(LL_NOTICE, "The length and checksum of the received RDB are good (multi-master).");
+    return 1;
+}
+
 /* Load an RDB that the bio thread downloaded. replicationCron() calls it. A multi-master node also calls it in each
  * serverCron(): the full sync with merge starts at once, not up to 1 s later. */
 void handleBioThreadFinishedRDBDownload(void) {
@@ -43090,6 +43212,11 @@ void handleBioThreadFinishedRDBDownload(void) {
 
     server.repl_transfer_size = bio_repl_transfer_size;
     server.repl_transfer_read = bio_repl_transfer_read;
+    if (!mmMergeRdbChecked()) {
+        serverLog(LL_WARNING, "Failed to load RDB");
+        cancelReplicationHandshake(1);
+        return;
+    }
     replicaBeforeLoadPrimaryRDB(conn, 0);
     if (replicaLoadPrimaryRDBFromDisk(&rsi) == C_ERR || replicaCheckFullSyncOffsetFromRdb(&rsi) == C_ERR) {
         serverLog(LL_WARNING, "Failed to load RDB");

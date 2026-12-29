@@ -84,6 +84,7 @@ static unsigned int bio_job_to_worker[] = {
     [BIO_RDB_SAVE] = 3,
     [BIO_TLS_RELOAD] = 4, /* only used when BUILD_TLS=yes */
     [BIO_CLUSTER_SAVE] = 5,
+    [BIO_MM_RDB_CHECK] = 4,
 };
 
 typedef struct {
@@ -161,6 +162,11 @@ typedef union bio_job {
         sds content;   /* Cluster config file content. */
         bool do_fsync; /* A flag to indicate that a fsync is required. */
     } cluster_save_args;
+
+    struct {
+        int type;
+        void *check; /* The check, see replicationMMRdbCheckRun(). */
+    } mm_rdb_check_args;
 } bio_job;
 
 void *bioProcessBackgroundJobs(void *arg);
@@ -327,6 +333,13 @@ void bioCreateClusterConfigSaveJob(sds content, bool do_fsync) {
     bioSubmitJob(BIO_CLUSTER_SAVE, job);
 }
 
+/* The check runs in the worker of BIO_TLS_RELOAD, which is idle: it can take seconds, and no other job must wait for it. */
+void bioCreateMMRdbCheckJob(void *check) {
+    bio_job *job = allocBioJob(0);
+    job->mm_rdb_check_args.check = check;
+    bioSubmitJob(BIO_MM_RDB_CHECK, job);
+}
+
 #define CONFIG_SAVE_LOG_ERROR_RATE 30 /* Seconds between errors logging. */
 void *bioProcessBackgroundJobs(void *arg) {
     bio_worker_data *const bwd = arg;
@@ -406,6 +419,8 @@ void *bioProcessBackgroundJobs(void *arg) {
 #else
             serverPanic("BIO_TLS_RELOAD job type requires built-in TLS (BUILD_TLS=yes).");
 #endif
+        } else if (job_type == BIO_MM_RDB_CHECK) {
+            replicationMMRdbCheckRun(job->mm_rdb_check_args.check);
         } else if (job_type == BIO_CLUSTER_SAVE) {
             static time_t last_save_error_log = 0;
             if (clusterSaveConfigFromBio(job->cluster_save_args.content, job->cluster_save_args.do_fsync) == C_ERR) {

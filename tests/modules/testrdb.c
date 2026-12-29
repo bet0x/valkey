@@ -335,13 +335,16 @@ int testrdb_create_db_on_save(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, i
     return VALKEYMODULE_OK;
 }
 
+/* testrdb.so [<aux options> [no-io-errors]]: with a second argument the module does not declare that it handles IO errors. */
 int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
     VALKEYMODULE_NOT_USED(argv);
     VALKEYMODULE_NOT_USED(argc);
     if (ValkeyModule_Init(ctx,"testrdb",1,VALKEYMODULE_APIVER_1) == VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;
 
-    ValkeyModule_SetModuleOptions(ctx, VALKEYMODULE_OPTIONS_HANDLE_IO_ERRORS | VALKEYMODULE_OPTIONS_HANDLE_REPL_ASYNC_LOAD | VALKEYMODULE_OPTIONS_HANDLE_ATOMIC_SLOT_MIGRATION);
+    int options = VALKEYMODULE_OPTIONS_HANDLE_REPL_ASYNC_LOAD | VALKEYMODULE_OPTIONS_HANDLE_ATOMIC_SLOT_MIGRATION;
+    if (argc < 2) options |= VALKEYMODULE_OPTIONS_HANDLE_IO_ERRORS;
+    ValkeyModule_SetModuleOptions(ctx, options);
 
     if (argc > 0)
         ValkeyModule_StringToLongLong(argv[0], &conf_aux_count);

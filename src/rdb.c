@@ -43,6 +43,7 @@
 #include "functions.h"
 #include "intset.h" /* Compact integer set structure */
 #include "bio.h"
+#include "crc64.h"
 #include "zmalloc.h"
 #include "module.h"
 #include "cluster.h"
@@ -2620,6 +2621,56 @@ void rdbRemoveTempFile(pid_t childpid, int from_signal) {
     }
 }
 
+/* Multi-master: a module without VALKEYMODULE_OPTIONS_HANDLE_IO_ERRORS stops the server at a read error
+ * (moduleRDBLoadError()). In the merge of the RDB of a peer, its value is read and checked before the module gets it. */
+static int rdbModuleValueNeedsCheck(moduleType *mt, int rdbflags) {
+    return (rdbflags & RDBFLAGS_MM_MERGE) && !(mt->module->options & VALKEYMODULE_OPTIONS_HANDLE_IO_ERRORS);
+}
+
+static sds rdb_checked_value = NULL;
+void rdbLoadProgressCallback(rio *r, const void *buf, size_t len);
+
+static void rdbCheckedValueCallback(rio *r, const void *buf, size_t len) {
+    rdb_checked_value = sdscatlen(rdb_checked_value, buf, len);
+    rdbLoadProgressCallback(r, buf, len);
+}
+
+/* Read a module value (or module AUX data) up to its EOF opcode, and return its bytes. Return NULL if it is truncated or
+ * has an opcode or an item that is not valid. This finds each damage that the format shows. It does not find a value
+ * that has other items than the module reads: only the module knows them. */
+static sds rdbReadCheckedModuleValue(rio *rdb, moduleType *mt) {
+    void (*update_cksum)(rio *, const void *, size_t) = rdb->update_cksum;
+    int ok = 1;
+    uint64_t opcode;
+    rdb_checked_value = sdsempty();
+    rdb->update_cksum = rdbCheckedValueCallback;
+    while (ok && (opcode = rdbLoadLen(rdb, NULL)) != RDB_MODULE_OPCODE_EOF) {
+        uint64_t integer;
+        float f;
+        double d;
+        robj *o;
+        switch (opcode) {
+        case RDB_MODULE_OPCODE_SINT:
+        case RDB_MODULE_OPCODE_UINT: ok = rdbLoadLenByRef(rdb, NULL, &integer) != -1; break;
+        case RDB_MODULE_OPCODE_FLOAT: ok = rdbLoadBinaryFloatValue(rdb, &f) != -1; break;
+        case RDB_MODULE_OPCODE_DOUBLE: ok = rdbLoadBinaryDoubleValue(rdb, &d) != -1; break;
+        case RDB_MODULE_OPCODE_STRING:
+            o = rdbGenericLoadStringObject(rdb, RDB_LOAD_NONE, NULL);
+            ok = o != NULL;
+            if (o) decrRefCount(o);
+            break;
+        default: ok = 0;
+        }
+    }
+    rdb->update_cksum = update_cksum;
+    sds value = rdb_checked_value;
+    rdb_checked_value = NULL;
+    if (ok) return value;
+    sdsfree(value);
+    rdbReportCorruptRDB("A value of the module '%s' is truncated or not valid", mt->module->name);
+    return NULL;
+}
+
 /* This function is called by rdbLoadObject() when the code is in RDB-check
  * mode and we find a module value of type 2 that can be parsed without
  * the need of the actual module. The value is parsed for errors, finally
@@ -4057,8 +4108,15 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int *error, int rd
         }
         ValkeyModuleIO io;
         robj keyobj;
+        rio *value_rdb = rdb, checked_rdb;
+        sds checked = NULL;
+        if (rdbModuleValueNeedsCheck(mt, rdbflags)) {
+            if ((checked = rdbReadCheckedModuleValue(rdb, mt)) == NULL) return NULL;
+            rioInitWithBuffer(&checked_rdb, checked);
+            value_rdb = &checked_rdb;
+        }
         initStaticStringObject(keyobj, key);
-        moduleInitIOContext(&io, mt, rdb, &keyobj, dbid);
+        moduleInitIOContext(&io, mt, value_rdb, &keyobj, dbid);
         /* Call the rdb_load method of the module providing the 10 bit
          * encoding version in the lower 10 bits of the module ID. */
         void *ptr = mt->rdb_load(&io, moduleid & 1023);
@@ -4068,7 +4126,8 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int *error, int rd
         }
 
         /* Module v2 serialization has an EOF mark at the end. */
-        uint64_t eof = rdbLoadLen(rdb, NULL);
+        uint64_t eof = rdbLoadLen(value_rdb, NULL);
+        sdsfree(checked);
         if (eof == RDB_LENERR) {
             if (ptr) {
                 o = createModuleObject(mt, ptr); /* creating just in order to easily destroy */
@@ -5132,7 +5191,14 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
                 }
 
                 ValkeyModuleIO io;
-                moduleInitIOContext(&io, mt, rdb, NULL, -1);
+                rio *value_rdb = rdb, checked_rdb;
+                sds checked = NULL;
+                if (rdbModuleValueNeedsCheck(mt, rdbflags)) {
+                    if ((checked = rdbReadCheckedModuleValue(rdb, mt)) == NULL) goto loaderr;
+                    rioInitWithBuffer(&checked_rdb, checked);
+                    value_rdb = &checked_rdb;
+                }
+                moduleInitIOContext(&io, mt, value_rdb, NULL, -1);
                 /* Call the rdb_load method of the module providing the 10 bit
                  * encoding version in the lower 10 bits of the module ID. */
                 int rc = mt->aux_load(&io, moduleid & 1023, when);
@@ -5141,6 +5207,7 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
                     zfree(io.ctx);
                 }
                 if (rc != VALKEYMODULE_OK || io.error) {
+                    sdsfree(checked);
                     moduleTypeNameByID(name, moduleid);
                     serverLog(LL_WARNING,
                               "The RDB file contains module AUX data for the module type '%s', that the responsible "
@@ -5148,7 +5215,8 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
                               name);
                     goto eoferr;
                 }
-                uint64_t eof = rdbLoadLen(rdb, NULL);
+                uint64_t eof = rdbLoadLen(value_rdb, NULL);
+                sdsfree(checked);
                 if (eof != RDB_MODULE_OPCODE_EOF) {
                     serverLog(LL_WARNING,
                               "The RDB file contains module AUX data for the module '%s' that is not terminated by the "
@@ -5424,6 +5492,60 @@ int rdbLoad(char *filename, rdbSaveInfo *rsi, int rdbflags) {
     }
 
     return retval;
+}
+
+#define RDB_INTACT_CHUNK (256 * 1024)
+#define RDB_INTACT_TAIL 9 /* The EOF opcode and the checksum. */
+
+/* Check a complete RDB file without a load: it ends with the EOF opcode and the checksum, and the checksum is correct. A
+ * compressed file is decompressed, with the checksums of its codec. A checksum of 0 (rdbchecksum no on the node that
+ * made the file) is not checked. Return 1 if the file is good, 0 if not, or if stop(arg) (called for each chunk) returned
+ * not 0. It uses no server state, so a background thread can call it. */
+int rdbFileIntact(FILE *fp, int (*stop)(void *arg), void *arg) {
+    rio rdb;
+    streamReader reader;
+    char head[10] = {0};
+    size_t head_len = 0, held = 0;
+    uint64_t crc = 0;
+    ssize_t n;
+    rioInitWithFile(&rdb, fp);
+    if (rdbInitStreamReader(&rdb, &reader, false, NULL) != RDB_STREAM_READER_INIT_OK) return 0;
+    unsigned char *buf = zmalloc(RDB_INTACT_TAIL + RDB_INTACT_CHUNK);
+    int ok = 1;
+    while (1) {
+        if (stop(arg)) {
+            ok = 0;
+            break;
+        }
+        if (rdb.stream_reader)
+            n = streamReaderRead(&reader, buf + held, RDB_INTACT_CHUNK);
+        else
+            n = rioReadRawPartial(&rdb, buf + held, RDB_INTACT_CHUNK);
+        if (n <= 0) {
+            ok = n == 0;
+            break;
+        }
+        for (ssize_t i = 0; i < n && head_len < sizeof(head) - 1; i++) head[head_len++] = buf[held + i];
+        size_t total = held + n;
+        if (total > RDB_INTACT_TAIL) {
+            crc = crc64(crc, buf, total - RDB_INTACT_TAIL);
+            memmove(buf, buf + total - RDB_INTACT_TAIL, RDB_INTACT_TAIL);
+            total = RDB_INTACT_TAIL;
+        }
+        held = total;
+    }
+    if (ok && rdb.stream_reader && streamReaderFinish(&reader) == C_ERR) ok = 0;
+    if (ok && held < RDB_INTACT_TAIL) ok = 0;
+    if (ok && atoi(head + 6) >= 5) {
+        uint64_t cksum;
+        memcpy(&cksum, buf + 1, sizeof(cksum));
+        memrev64ifbe(&cksum);
+        crc = crc64(crc, buf, 1);
+        ok = buf[0] == RDB_OPCODE_EOF && (cksum == 0 || cksum == crc);
+    }
+    zfree(buf);
+    rdbFreeStreamReader(&rdb, &reader);
+    return ok;
 }
 
 /* A background saving child (BGSAVE) terminated its work. Handle this.

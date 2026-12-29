@@ -70,6 +70,21 @@ The behavior that this branch implements includes:
    - Writes before the node knows the clock of the peer RDB. This also applies with a peer that does not send
      `mvcc-ops-sent`. With that peer, the writes wait until the first key.
 
+   A damaged RDB of a peer (truncated, a wrong checksum, a value that is not valid) fails the merge. The node does not
+   stop and keeps its data. The next full sync from that peer waits 5 seconds. A module that does not declare
+   `VALKEYMODULE_OPTIONS_HANDLE_IO_ERRORS` stops the server when it reads a damaged value. A node with a data type of such
+   a module does more checks:
+   - It receives each RDB to disk, also with `repl-diskless-load`. The log has "Skipping diskless-load".
+   - It reads the file one more time in a background thread and checks its length and its checksum before the merge. The
+     node serves its clients during this time (0.4 s for 1 GB in one test).
+   - It checks the format of each value of the module before the module reads it. This also finds a truncated value in
+     an RDB with a correct checksum or without a checksum.
+
+   Set `rdbchecksum yes` (the default) on all nodes. With `no` on this node or on the peer, only the format check
+   remains. Limit: a value can have a correct format and a correct (or no) checksum, but fewer or other items than the
+   module reads. Only the module knows this, so the node still stops. Use the same module version on all nodes, and
+   modules that declare the option.
+
    The node serves a module command with complete key specs by its keys, as a native command. Complete key specs have no
    `incomplete` or `variable_flags` key spec. First, last and step keys are complete. The node serves a module command
    with the `getkeys-api` flag by the keys of its getkeys callback. That command waits if the callback gives no key.
