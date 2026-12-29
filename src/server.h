@@ -1466,6 +1466,8 @@ typedef struct ClientReplicationData {
     int mm_boot_known;                       /* 1 if this node had the progress of the process of REPLCONF mm-boot before this link (an earlier link of it). */
     uint64_t mm_data_from;                   /* REPLCONF mm-data-from: each frame of the origin of this link with a higher clock is on this link or applied. */
     int mm_data_from_set;                    /* 1 after REPLCONF mm-data-from on this link. */
+    uint64_t mm_own_from;                    /* Cluster mode: each own write of the origin of this link with a higher clock got a frame, and no such frame was lost (REPLCONF mm-own-from). */
+    int mm_own_from_set;
     int mm_data_from_fresh;                  /* 1 if the data-from clock of this link counts the frames that this process applied (mm-data-fresh). */
     dict *mm_data_tags;                      /* The process tag of each origin of the sender of this link (REPLCONF mm-data-tags, PSYNC MM-DATA-TAGS). */
     uint64_t mm_data_tag_gen;                /* The gen of the own tag that this forward link of an origin told last, 0 if none. */
@@ -1988,6 +1990,8 @@ typedef struct valkeyUpstreamRuntime {
     uint64_t own_data_from;                      /* Highest clock of an own frame that is not in the queue of this link and goes on it no more (ACK, drop, before the entry). */
     uint64_t link_frame_clock;                   /* mm_frame_clock when the current forward link connected. */
     int own_data_from_announce;                  /* 1 if REPLCONF mm-data-from must go before the next frame (a new link, own frames lost). */
+    int mm_own_from_unsupported;                 /* 1 if this peer node replied with an error to REPLCONF mm-own-from. Reset on each new link. */
+    uint64_t mm_own_from_told;                   /* The value of the last REPLCONF mm-own-from on this link, 0: none. */
     int mm_data_from_unsupported;                /* 1 if this upstream replied with an error to REPLCONF mm-data-from or mm-data-clock. Reset on each new link. */
     unsigned long long mm_data_fresh_boot;       /* The process of the upstream that asked for a data-from clock without its lost ACKs (+MMDATAFRESH), 0: none. */
     int mm_data_tags_announce;                   /* 1 if REPLCONF mm-data-tags must go before the next frame or claim (a new link, a changed tag). */
@@ -2107,6 +2111,7 @@ typedef struct rdbSaveInfo {
     sds mvcc_flush_aux;                            /* mvcc-flush AUX value: "<db>:<ts>,...". */
     sds mm_funcs_aux;                              /* mm-funcs AUX value: the clocks of the function libraries (T-117). */
     sds mvcc_slot_flush_aux;                       /* mvcc-slot-flush AUX value: "<db>:<first-slot>-<last-slot>:<ts>,...". */
+    sds mm_slot_proof_aux;                         /* mm-slot-proof AUX value (replicationMMSlotProofAux()). */
     sds mm_cluster_synced_aux;                     /* mm-cluster-synced AUX value: "<origin>,<origin>,...". */
     sds mm_mesh_left_aux;                          /* mm-mesh-left AUX value: "*" or "<origin>:<drop-time>,...". */
     sds mm_slot_applied_aux;                       /* mm-slot-applied AUX value: the replay ids of each origin and slot. */
@@ -4260,6 +4265,8 @@ sds replicationMMCoverInfo(sds info);
 sds replicationMMDataCoverInfo(sds info);
 sds replicationMMCoverAux(void);
 sds replicationMMClusterSyncedAux(void);
+sds replicationMMSlotProofAux(void);
+void replicationMMSlotGained(int slot);
 sds replicationMMMeshLeftAux(void);
 sds replicationMMSlotAppliedAux(void);
 void replicationMMClusterApplyRdb(const rdbSaveInfo *rsi);

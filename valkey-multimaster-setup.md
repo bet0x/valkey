@@ -1332,10 +1332,10 @@ valkey-server --port 7851 --dir /tmp/evidence --active-replica yes --multi-maste
 ### A node that comes back after a long outage
 
 While a node is down, its peers keep a tombstone for each deleted key. The tombstones go after `mvcc-tombstone-max-age`,
-or above `mvcc-tombstone-max-memory`. When the node comes back later than this, it still has the deleted keys. In
-standalone mode, the merge finds these keys: each node knows up to which clock it has all writes of each origin
-(`data_cover=` on `mm_origin_N`). If a peer had each write of a key, does not have the key, and its GC removed the
-tombstones of that time, then the peer deleted the key.
+or above `mvcc-tombstone-max-memory`. When the node comes back later than this, it still has the deleted keys. The merge
+finds these keys: each node knows up to which clock it has all writes of each origin (`data_cover=` on `mm_origin_N`; in
+cluster mode, clock ranges for each origin). If a peer had each write of a key, does not have the key, and its GC removed
+the tombstones of that time, then the peer deleted the key.
 
 - The peer does not add such a key (`mm_away_keys_refused`).
 - The node that came back removes it. First it saves an RDB with all its data in its directory:
@@ -1344,6 +1344,11 @@ tombstones of that time, then the peer deleted the key.
   not need them.
 - INFO multimaster: `mm_away_keys_removed`, `mm_away_keys_pending` (keys that wait for the save), `mm_away_saves`,
   `mm_away_save_errors`, and `mm_data_cover_gaps` (clock ranges for which a missing key of this node proves nothing).
+- In cluster mode, each primary does this for its slots, and the files are on the primaries of the cluster that came back.
+  In place of `mm_data_cover_gaps`, INFO has `mm_cluster_known_origins` and `mm_cluster_known_ranges` (the origins and the
+  clock ranges that this node had completely), `mm_cluster_known_floor` (missing keys with a clock up to it prove nothing),
+  `mm_cluster_known_base` (the data up to it can have writes of an unknown origin) and `mm_cluster_known_slots_gained`
+  (slots that this node got after its start).
 
 In doubt, the key stays on all nodes:
 
@@ -1354,8 +1359,12 @@ In doubt, the key stays on all nodes:
   multi-master off: its missing keys up to that time are not deletes.
 - A key that a peer deleted completely and that got a new element during the outage comes back with its old elements.
 - A key with an expire, or with a log of partial writes, whose last clock does not name a write of an origin.
-- A peer with an older version, and cluster mode: no key is a delete without its tombstone. There a deleted key can
-  come back on all nodes after the tombstones are gone.
+- A peer with an older version: no key is a delete without its tombstone. There a deleted key can come back on all nodes
+  after the tombstones are gone.
+- Cluster mode: the keys of a slot that moved to another node, and of a node that became a primary (a failover), in one of
+  the clusters during the outage. The same for writes that came through a writer replica or through another cluster.
+  After the merges that follow, later deletes are found again. After a failover with three or more clusters, this needs a
+  merge between each pair of clusters.
 
 **One case looks like a delete but is not:** a module that removes a key on one node only, without replication
 (`ValkeyModule_DeleteKey`, or `ValkeyModule_Call` without `!`). The key can then go on a node that comes back after a long

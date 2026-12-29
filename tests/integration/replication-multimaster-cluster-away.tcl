@@ -1,0 +1,310 @@
+# A cluster that was away until the GC removed the tombstones of its peer cluster (mvcc-tombstone-max-age) comes back.
+# The keys that the peer cluster deleted stay deleted, and the writes that only the returning cluster has stay. A
+# missing key is a delete only if the node without the key had each write of it. In doubt the key stays: a slot that
+# moved, an evicted key, a new primary, a node that lost data. See val-specs/specs/027-cluster-deleted-keys.md.
+
+# Return hash tags of slots that node idx (R index) owns.
+proc mmca_tags {idx count} {
+    set port [srv -$idx port]
+    set tags {}
+    for {set t 0} {[llength $tags] < $count && $t < 4000} {incr t} {
+        set slot [R $idx CLUSTER KEYSLOT "{t$t}"]
+        foreach r [R $idx CLUSTER SLOTS] {
+            if {$slot >= [lindex $r 0] && $slot <= [lindex $r 1] && [lindex $r 2 1] == $port} {lappend tags "t$t"}
+        }
+    }
+    return $tags
+}
+
+proc mmca_count {idxs pattern} {
+    set n 0
+    foreach i $idxs {incr n [llength [R $i KEYS $pattern]]}
+    return $n
+}
+
+# Return the sum of an INFO field of the nodes. A field that a node does not have counts as 0.
+proc mmca_sum {idxs field} {
+    set n 0
+    foreach i $idxs {
+        set v [s -$i $field]
+        if {$v ne {}} {incr n $v}
+    }
+    return $n
+}
+
+proc mmca_equal {as bs} {
+    set d 0
+    foreach i [concat $as $bs] {set d [expr {$d ^ [scan [s -$i mm_digest] %llx]}]}
+    expr {$d == 0 && [mmca_count $as *] == [mmca_count $bs *]}
+}
+
+# Stop all links between the two clusters: each cluster gets its own password.
+proc mmca_cut {as bs} {
+    foreach idxs [list $as $bs] pass {passa passb} {
+        foreach i $idxs {
+            R $i CONFIG SET primaryauth $pass
+            R $i CONFIG SET requirepass $pass
+        }
+    }
+    foreach i [concat $as $bs] {
+        R $i CLIENT KILL TYPE normal SKIPME yes
+        R $i CONFIG SET rreplay-pending-max-entries 5
+    }
+    wait_for_condition 100 100 {
+        [mmca_sum [concat $as $bs] active_upstream_runtime_links] == 0
+    } else {
+        fail "a link between the clusters is up"
+    }
+}
+
+proc mmca_heal {as bs} {
+    foreach i [concat $as $bs] {
+        R $i CONFIG SET mvcc-tombstone-max-age 86400
+        R $i CONFIG SET rreplay-pending-max-entries 0
+        R $i CONFIG SET primaryauth ""
+        R $i CONFIG SET requirepass ""
+    }
+}
+
+# Lose frames of the nodes (the queues hold 5 frames), so that the peer nodes merge from them after the heal. Then the GC
+# removes the tombstones of idxs.
+proc mmca_pad {idxs} {
+    foreach i $idxs {
+        set tag [lindex [mmca_tags $i 1] 0]
+        for {set j 0} {$j < 10} {incr j} {R $i SET "{$tag}pad" $j}
+    }
+}
+
+proc mmca_gc {idxs} {
+    foreach i $idxs {R $i CONFIG SET mvcc-tombstone-max-age 2}
+    foreach i $idxs {
+        wait_for_condition 100 100 {[s -$i mvcc_tombstones] == 0} else {fail "node $i has [s -$i mvcc_tombstones] tombstones"}
+    }
+}
+
+# Wait until the merges after a heal are done and both clusters have the same data.
+proc mmca_converged {as bs} {
+    set all [concat $as $bs]
+    wait_for_condition 400 100 {
+        [mmca_sum $all mm_repair_queue] == 0 && [mmca_sum $all mm_away_keys_pending] == 0 &&
+        [mmca_sum $all mm_cluster_claim_frozen] == 0 && [mmca_sum $all active_upstream_runtime_links] >= [llength $all] &&
+        [mmca_equal $as $bs]
+    } else {
+        fail "no convergence: keys [lmap i $all {R $i DBSIZE}], digests [lmap i $all {s -$i mm_digest}]"
+    }
+}
+
+# Write 10 keys of each kind with prefix p into the slot of each tag: old from cluster A, oldp from cluster B, keep.
+proc mmca_fill {p tags as bs nodes_a nodes_b} {
+    foreach tag $tags a $nodes_a b $nodes_b {
+        for {set i 0} {$i < 10} {incr i} {
+            R $a SET "{$tag}$p:old:$i" v
+            R $a HSET "{$tag}$p:oldh:$i" f1 v f2 v
+            R $a SADD "{$tag}$p:olds:$i" m1 m2
+            R $b SET "{$tag}$p:oldp:$i" v
+            R $b RPUSH "{$tag}$p:oldl:$i" a b
+            R $a SET "{$tag}$p:keep:$i" v
+        }
+    }
+    set want [expr {60 * [llength $tags]}]
+    wait_for_condition 100 100 {
+        [mmca_count $as "*$p:*"] == $want && [mmca_count $bs "*$p:*"] == $want
+    } else {
+        fail "the keys of $p did not reach both clusters"
+    }
+    # The claims of the heartbeats pass the writes.
+    after 2100
+}
+
+proc mmca_delete {p tags nodes} {
+    foreach tag $tags n $nodes {
+        for {set i 0} {$i < 10} {incr i} {
+            R $n DEL "{$tag}$p:old:$i" "{$tag}$p:oldh:$i" "{$tag}$p:olds:$i" "{$tag}$p:oldp:$i" "{$tag}$p:oldl:$i"
+        }
+    }
+}
+
+# Cluster A: R0 and R1, R2 replicates R0. Cluster B: R3 and R4, R5 replicates R3. The same layout.
+mm_start_two_clusters 2 1 2 1 {tags {"repl external:skip cluster"}} {
+    set A {0 1}
+    set B {3 4}
+    foreach i {0 1 2 3 4 5} {R $i CONFIG SET repl-ping-replica-period 1}
+    set tag0 [lindex [mmca_tags 0 1] 0]
+    set tag1 [lindex [mmca_tags 1 1] 0]
+    set tags [list $tag0 $tag1]
+
+    test "MM cluster away: keys that the peer cluster deleted while a cluster was away stay deleted" {
+        mmca_fill a $tags $A $B $A $B
+        mmca_cut {0 1 2} {3 4 5}
+        mmca_delete a $tags $A
+        foreach tag $tags n $B {
+            for {set i 0} {$i < 10} {incr i} {R $n SET "{$tag}a:new:$i" p}
+            R $n SET "{$tag}a:keep:0" p
+        }
+        mmca_pad [concat {0 1} $B]
+        mmca_gc {0 1}
+        assert_equal 100 [mmca_count $B *a:old*]
+        mmca_heal {0 1 2} {3 4 5}
+        mmca_converged $A $B
+        foreach c [list $A $B] {
+            assert_equal {0 20 20} [list [mmca_count $c *a:old*] [mmca_count $c *a:keep:*] [mmca_count $c *a:new:*]]
+        }
+        assert_equal p [R 0 GET "{$tag0}a:keep:0"]
+        assert_equal {100 0} [list [mmca_sum $B mm_away_keys_removed] [mmca_sum $A mm_away_keys_removed]]
+        assert_equal 2 [mmca_sum $B mm_away_saves]
+        foreach n $B {
+            set files [glob -directory [lindex [R $n CONFIG GET dir] 1] mm-removed-*.rdb]
+            assert_equal 1 [llength $files]
+        }
+        wait_for_condition 100 100 {
+            [R 5 DBSIZE] == [R 3 DBSIZE] && [R 2 DBSIZE] == [R 0 DBSIZE] && [s -5 mm_digest] eq [s -3 mm_digest]
+        } else {
+            fail "a replica does not have the data of its primary"
+        }
+        foreach i {0 1 3 4} {R $i DEBUG MM-TOMBSTONE-CHECK}
+    }
+
+    test "MM cluster away: after a restart of a node of each cluster with a clean shutdown (RDB, AOF), the deleted keys stay deleted" {
+        # Node 1 starts from its RDB, node 4 from its AOF with the mark of a clean shutdown.
+        R 4 CONFIG SET appendonly yes
+        waitForBgrewriteaof [srv -4 client]
+        mmca_fill r $tags $A $B $A $B
+        foreach i {1 4} {
+            R $i CONFIG REWRITE
+            restart_server -$i true false 1 save
+            R $i CONFIG SET repl-ping-replica-period 1
+        }
+        wait_for_condition 200 100 {
+            [mmca_sum {0 1 3 4} active_upstream_runtime_links] >= 4 && [s -1 cluster_enabled] == 1 && [CI 1 cluster_state] eq "ok" && [CI 4 cluster_state] eq "ok"
+        } else {
+            fail "the clusters are not ok after the restart"
+        }
+        mmca_converged $A $B
+        after 2100
+        set removed [s -4 mm_away_keys_removed]
+        mmca_cut {0 1 2} {3 4 5}
+        mmca_delete r $tags $A
+        mmca_pad [concat {0 1} $B]
+        mmca_gc {0 1}
+        mmca_heal {0 1 2} {3 4 5}
+        mmca_converged $A $B
+        assert_equal {0 0} [list [mmca_count $A *r:old*] [mmca_count $B *r:old*]]
+        assert_equal 50 [expr {[s -4 mm_away_keys_removed] - $removed}]
+    }
+
+    test "MM cluster away: a key that a node evicted is not a delete for the peer cluster" {
+        mmca_fill e [list $tag0] $A $B {0} {3}
+        for {set i 0} {$i < 20} {incr i} {R 1 SET "{$tag1}e:ev:$i" v}
+        wait_for_condition 100 100 {[mmca_count $B *e:ev:*] == 20} else {fail "the keys did not reach cluster B"}
+        after 2100
+        set before [mmca_sum $B mm_away_keys_removed]
+        mmca_cut {0 1 2} {3 4 5}
+        R 1 CONFIG SET maxmemory-policy allkeys-random
+        R 1 CONFIG SET maxmemory 1
+        wait_for_condition 100 100 {[R 1 DBSIZE] == 0} else {fail "[R 1 DBSIZE] keys"}
+        R 1 CONFIG SET maxmemory 0
+        mmca_delete e [list $tag0] {0}
+        mmca_pad [concat {0 1} $B]
+        mmca_gc {0 1}
+        mmca_heal {0 1 2} {3 4 5}
+        mmca_converged $A $B
+        foreach c [list $A $B] {
+            assert_equal {0 20} [list [mmca_count $c "{$tag0}e:old*"] [mmca_count $c "{$tag1}e:ev:*"]]
+        }
+        assert_equal 50 [expr {[mmca_sum $B mm_away_keys_removed] - $before}]
+    }
+
+    test "MM cluster away: with mm-remove-deleted-keys no on one cluster the keys come back on both clusters" {
+        mmca_fill n $tags $A $B $A $B
+        foreach i {0 1 2} {R $i CONFIG SET mm-remove-deleted-keys no}
+        set before [list [mmca_sum $B mm_away_keys_removed] [mmca_sum $A mm_away_keys_refused]]
+        mmca_cut {0 1 2} {3 4 5}
+        mmca_delete n $tags $A
+        mmca_pad [concat {0 1} $B]
+        mmca_gc {0 1}
+        mmca_heal {0 1 2} {3 4 5}
+        mmca_converged $A $B
+        assert_equal {100 100} [list [mmca_count $A *n:old*] [mmca_count $B *n:old*]]
+        assert_equal $before [list [mmca_sum $B mm_away_keys_removed] [mmca_sum $A mm_away_keys_refused]]
+        foreach i {0 1 2} {R $i CONFIG SET mm-remove-deleted-keys yes}
+    }
+
+    test "MM cluster away: the keys of a slot that moved while a cluster was away stay, the other deleted keys go" {
+        lassign [mmca_tags 0 3] stay ta tb
+        set three [list $stay $ta $tb]
+        mmca_fill m $three $A $B {0 0 0} {3 3 3}
+        set before [mmca_sum $B mm_away_keys_removed]
+        mmca_cut {0 1 2} {3 4 5}
+        # The slot of ta moves in cluster A (the side of the deletes), the slot of tb in cluster B (the side that was away).
+        foreach from {0 3} to {1 4} tag [list $ta $tb] {
+            set slot [R 0 CLUSTER KEYSLOT "{$tag}"]
+            R $from CLUSTER MIGRATESLOTS SLOTSRANGE $slot $slot NODE [R $to CLUSTER MYID]
+            wait_for_condition 200 50 {[R $to CLUSTER COUNTKEYSINSLOT $slot] == 60 && [R $from CLUSTER COUNTKEYSINSLOT $slot] == 0} else {
+                fail "slot $slot did not move"
+            }
+        }
+        mmca_delete m $three {0 1 0}
+        mmca_pad [concat {0 1} $B]
+        mmca_gc {0 1}
+        mmca_heal {0 1 2} {3 4 5}
+        mmca_converged $A $B
+        foreach c [list $A $B] {
+            assert_equal {0 50 50 30} [list [mmca_count $c "{$stay}m:old*"] [mmca_count $c "{$ta}m:old*"] [mmca_count $c "{$tb}m:old*"] [mmca_count $c *m:keep:*]]
+        }
+        assert_equal 50 [expr {[mmca_sum $B mm_away_keys_removed] - $before}]
+    }
+
+    test "MM cluster away: after a failover while a cluster was away no key is removed, and later deletes stay deleted" {
+        mmca_fill f $tags $A $B $A $B
+        set before [mmca_sum $B mm_away_keys_removed]
+        mmca_cut {0 1 2} {3 4 5}
+        R 5 CLUSTER FAILOVER
+        wait_for_condition 100 100 {[s -5 multi_master] == 1 && [s -3 multi_master] == 0 && [s -3 master_link_status] eq {up}} else {
+            fail "the failover did not complete"
+        }
+        R 2 CLUSTER FAILOVER
+        wait_for_condition 100 100 {[s -2 multi_master] == 1 && [s 0 multi_master] == 0 && [s 0 master_link_status] eq {up}} else {
+            fail "the failover did not complete"
+        }
+        mmca_delete f [list $tag0] {2}
+        mmca_pad [concat {1 2} {4 5}]
+        mmca_gc {1 2}
+        mmca_heal {0 1 2} {3 4 5}
+        mmca_converged {1 2} {4 5}
+        foreach c {{1 2} {4 5}} {assert_equal {100 20} [list [mmca_count $c *f:old*] [mmca_count $c *f:keep:*]]}
+        assert_equal 0 [expr {[mmca_sum {5} mm_away_keys_removed] + [mmca_sum {2} mm_away_keys_refused]}]
+
+        wait_for_condition 100 100 {[mmca_sum {1 2 4 5} mm_restart_repair] == 0} else {fail "the repair did not complete"}
+        after 2100
+        mmca_fill g [list $tag0] {1 2} {4 5} {2} {5}
+        mmca_cut {0 1 2} {3 4 5}
+        mmca_delete g [list $tag0] {2}
+        mmca_pad [concat {1 2} {4 5}]
+        mmca_gc {1 2}
+        mmca_heal {0 1 2} {3 4 5}
+        mmca_converged {1 2} {4 5}
+        foreach c {{1 2} {4 5}} {assert_equal {0 10} [list [mmca_count $c *g:old*] [mmca_count $c *g:keep:*]]}
+        assert_equal 50 [s -5 mm_away_keys_removed]
+    }
+
+    test "MM cluster away: a node that starts with an old RDB deletes nothing in the peer cluster" {
+        mmca_fill q [list $tag1] {1 2} {4 5} {1} {4}
+        set before [mmca_sum {4 5} mm_away_keys_removed]
+        R 1 CONFIG REWRITE
+        R 1 SAVE
+        mmca_fill i [list $tag1] {1 2} {4 5} {1} {4}
+        mmca_cut {0 1 2} {3 4 5}
+        exec kill -9 [srv -1 pid]
+        restart_server -1 true false
+        wait_for_condition 200 100 {[CI 1 cluster_state] eq "ok"} else {fail "cluster A is not ok"}
+        R 1 CONFIG SET requirepass passa
+        R 1 CONFIG SET primaryauth passa
+        assert_equal {0 60} [list [mmca_count {1} *i:*] [mmca_count {1} *q:*]]
+        mmca_pad [concat {1 2} {4 5}]
+        mmca_gc {1 2}
+        mmca_heal {0 1 2} {3 4 5}
+        mmca_converged {1 2} {4 5}
+        foreach c {{1 2} {4 5}} {assert_equal {60 60} [list [mmca_count $c *i:*] [mmca_count $c *q:*]]}
+        assert_equal $before [mmca_sum {4 5} mm_away_keys_removed]
+    }
+}

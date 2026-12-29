@@ -7456,6 +7456,7 @@ int clusterAddSlot(clusterNode *n, int slot) {
     server.cluster->slots[slot] = n;
     bitmapClearBit(server.cluster->owner_not_claiming_slot, slot);
     clusterSlotStatReset(slot);
+    if (n == myself) replicationMMSlotGained(slot);
     return C_OK;
 }
 
