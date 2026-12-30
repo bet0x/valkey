@@ -4277,6 +4277,7 @@ static void mvccRemoveKeyClock(sds mvcc_key);
 static void mvccPartialAnnounce(sds mvcc_key, uint64_t since);
 static int mvccHasElement(robj *o, sds name);
 static int mvccIsCollection(robj *o);
+static void mvccAddObjectNames(dict *names, robj *o);
 static dict *mvcc_peer_marks = NULL;
 static void mvccStreamIdsAdd(streamID **ids, size_t *count, size_t *cap, sds name);
 static robj **mvccStreamAddArgv(robj *keyobj, robj *src, streamID *ids, size_t count, int *out_argc);
@@ -14187,8 +14188,11 @@ static void mvccKeyElemsSetKey(mvccKeyElems *e, uint64_t ts, const char *tie_bre
  * forced GC removes the entry, the element gets a slot with its clock, also an element with an element clock. ops: the
  * clock of the newest partial write that has no slot of its element, so it can be in each element (the GC mark of the
  * key). top: the newest clock in a slot. An element that the key does not have gets a slot too, with the clock of its
- * remove. late: the newest removed clock that no slot shows (a field TTL register, a remove in a record of an older
- * version): a write of a peer that comes after the GC and is not newer than late is refused, see mvccElemIsFresh().
+ * remove. The TTL write of a hash field (a field TTL register) has a slot of its own (mvccAgesTtlHash()): its TTL is the
+ * TTL of the field, so the register can come back (mvccFieldTtlBack()). late: the newest removed clock that no slot shows
+ * (no room, the TTL of a removed field, a remove in a record of an older version): a write of a peer that comes after the
+ * GC and is not newer than late is refused, see mvccElemIsFresh(). all: mvcc_ages.safe at the last GC of the key. optop:
+ * the newest partial write in a slot.
  * The record is valid only for the reset clock that the GC gave (reset, reset_tie): each other change of the reset
  * clock can bring elements without a clock that are newer (mvccAgesValid()).
  * dirty: MVCC_AGES_AOF and MVCC_AGES_FEED, the AOF or the plain replicas do not have the last state. next: the time from
@@ -14200,18 +14204,20 @@ static void mvccKeyElemsSetKey(mvccKeyElems *e, uint64_t ts, const char *tie_bre
 typedef struct mvccAges {
     uint64_t reset;
     uint32_t reset_tie;
+    uint8_t norigins;
+    uint8_t dirty;
+    uint8_t same;
     mvccClock old;
     uint64_t ops;
     uint64_t top;
     uint64_t late;
+    uint64_t all;
+    uint64_t optop;
     uint64_t base;
     uint64_t *slots;
     uint32_t n;
     uint32_t cap;
-    int norigins;
     char (*origins)[CONFIG_RUN_ID_SIZE + 1];
-    int dirty;
-    int same;
     long long next[2];
 } mvccAges;
 
@@ -14293,6 +14299,12 @@ static uint32_t mvccAgesHash(const char *s, size_t len) {
     return (uint32_t)(h ^ (h >> 32));
 }
 
+/* The hash of the slot for the TTL write of the hash field name. */
+static uint32_t mvccAgesTtlHash(const_sds name) {
+    uint64_t h = crc64(0x66747464ULL, (const unsigned char *)name, sdslen(name));
+    return (uint32_t)(h ^ (h >> 32));
+}
+
 /* The record of e is for the reset clock that e has now. */
 static void mvccAgesStamp(mvccKeyElems *e) {
     if (e->ages == NULL) return;
@@ -14312,6 +14324,7 @@ static mvccAges *mvccAgesNew(mvccKeyElems *e, uint64_t ops) {
     mvccAges *a = e->ages = zcalloc(sizeof(*a));
     mvccClockSet(&a->old, e->reset.ts, e->reset.tie_break);
     a->ops = ops;
+    a->all = mvcc_ages.safe;
     a->dirty = MVCC_AGES_AOF | MVCC_AGES_FEED;
     mvccAgesCount(1, mvccAgesBytes(a));
     mvccAgesStamp(e);
@@ -14327,6 +14340,8 @@ static void mvccAgesCopy(mvccKeyElems *e, const mvccKeyElems *src) {
     mvccClockSet(&a->old, from->old.ts, from->old.tie_break);
     a->top = from->top;
     a->late = from->late;
+    a->all = from->all;
+    a->optop = from->optop;
     a->base = from->base;
     a->n = from->n;
     a->cap = from->cap;
@@ -14381,11 +14396,17 @@ static int mvccAgesOrigin(mvccAges *a, const char *tie_break) {
     return i;
 }
 
+static int mvccAgesSlotClock(const mvccAges *a, uint64_t slot, mvccClock *c, char buf[CONFIG_RUN_ID_SIZE + 3]);
+
 /* The GC removes the clock c of the element with the hash h, or with op a partial write of it. A clock up to
  * mvcc_ages.safe goes to old (ops), if the element has no slot. Return 0 if the record would be above the memory limit:
- * the record must go then (mvccAgesDrop()). */
+ * the record must go then (mvccAgesDrop()). A clock that came from the slot (mvccFieldTtlBack()) does not change it. */
 static int mvccAgesNoteHash(mvccAges *a, uint32_t h, const mvccClock *c, int op) {
     uint64_t *slot = a->cap ? mvccAgesSlot(a, h) : NULL;
+    char buf[CONFIG_RUN_ID_SIZE + 3];
+    mvccClock cur;
+    if (op && c->ts > mvcc_ages.safe && c->ts > a->optop) a->optop = c->ts;
+    if (slot && *slot && mvccAgesSlotClock(a, *slot, &cur, buf) && cur.ts == c->ts) return 1;
     if (c->ts <= mvcc_ages.safe && (slot == NULL || *slot == 0)) {
         if (op && c->ts > a->ops) a->ops = c->ts;
         if (!op && c->ts > a->old.ts) mvccClockSet(&a->old, c->ts, c->tie_break);
@@ -14459,6 +14480,27 @@ static int mvccAgesNewer(const mvccKeyElems *e, const_sds name, uint64_t ts) {
     return slot && (!mvccAgesSlotClock(e->ages, slot, &c, buf) || c.ts > ts);
 }
 
+/* Return 1 if the element name of e, which has no element clock, can have a write that is newer than the delete of the full
+ * key with the clock (ts, tie_break), from the valid record of e. The clock old is not newer than the delete. ops: the
+ * element can have a partial write. */
+static int mvccAgesAfter(const mvccKeyElems *e, const_sds name, uint64_t ts, const char *tie_break, int ops) {
+    if (!mvccAgesValid(e)) return 0;
+    char buf[CONFIG_RUN_ID_SIZE + 3];
+    mvccClock c;
+    uint64_t slot = mvccAgesSlotOf(e, name);
+    if (slot == 0) return ops && e->ages->ops > ts;
+    return !mvccAgesSlotClock(e->ages, slot, &c, buf) || mvccClockIsNewer(c.ts, c.tie_break, &(mvccClock){ts, (char *)tie_break});
+}
+
+/* The clock of the last write of the element name of e, or an upper limit of it. buf: for its tie-break. */
+static mvccClock mvccElemLimit(const mvccKeyElems *e, sds name, char buf[CONFIG_RUN_ID_SIZE + 3]) {
+    dictEntry *de = dictFind(e->elems, name);
+    mvccClock c;
+    if (de) return *(mvccClock *)dictGetVal(de);
+    if (mvccAgesGet(e, name, &c, buf)) return c;
+    return mvccAgesValid(e) && mvccAgesSlotOf(e, name) == 0 ? e->ages->old : e->reset;
+}
+
 static int mvccClockCmp(const mvccClock *c, uint64_t ts, const char *tie_break);
 
 /* Return 1 if a write of the element name with the clock (ts, tie_break) is newer than the last write or remove of the
@@ -14509,6 +14551,7 @@ static void mvccAgesJoin(mvccKeyElems *e, const mvccKeyElems *pe, int valid) {
     uint64_t late = p ? p->late : pe->reset.ts;
     if (p && p->old.ts > late) late = p->old.ts;
     if (p && p->ops > a->ops) a->ops = p->ops;
+    if (p && p->optop > a->optop) a->optop = p->optop;
     for (uint32_t i = 0; p && i < p->cap; i++) {
         char buf[CONFIG_RUN_ID_SIZE + 3];
         mvccClock c;
@@ -15752,11 +15795,10 @@ static int mvccHsetexKeepsTtl(robj **argv, int argc) {
     return 0;
 }
 
-/* Return 1 if the hash keyobj has field name, also with a TTL that is over (it can be the TTL of a field TTL register
- * that is newer than the current write). *expiry gets the TTL of the field. */
-static int mvccHashFieldTtl(serverDb *db, robj *keyobj, sds name, long long *expiry) {
+/* Return 1 if the hash o (NULL: no key) has field name, also with a TTL that is over (it can be the TTL of a field TTL
+ * register that is newer than the current write). *expiry gets the TTL of the field. */
+static int mvccHashValueTtl(robj *o, sds name, long long *expiry) {
     *expiry = EXPIRY_NONE;
-    robj *o = dbFind(db, objectGetVal(keyobj));
     if (o == NULL || o->type != OBJ_HASH) return 0;
     unsigned char *vstr = NULL;
     unsigned int vlen = 0;
@@ -15765,6 +15807,65 @@ static int mvccHashFieldTtl(serverDb *db, robj *keyobj, sds name, long long *exp
     int found = hashTypeGetValue(o, name, &vstr, &vlen, &vll, expiry) == C_OK;
     server.mm_field_expire_hold--;
     return found;
+}
+
+static int mvccHashFieldTtl(serverDb *db, robj *keyobj, sds name, long long *expiry) {
+    return mvccHashValueTtl(dbFind(db, objectGetVal(keyobj)), name, expiry);
+}
+
+static void mvccKeyElemsUnslim(mvccKeyElems *e);
+
+/* The field TTL register of field name of the hash o comes back from the record of its entry e, if a forced GC removed it
+ * and it is newer than the clock (ts, tie_break): the TTL of the field is the TTL of its last TTL write. If the slot is
+ * older than the value of the field, the register changes nothing. Return 1 if the register is new. */
+static int mvccFieldTtlBack(mvccKeyElems *e, robj *o, sds name, uint64_t ts, const char *tie_break) {
+    uint64_t slot = mvccAgesValid(e) && e->ages->cap ? *mvccAgesSlot(e->ages, mvccAgesTtlHash(name)) : 0;
+    long long cur;
+    char buf[CONFIG_RUN_ID_SIZE + 3];
+    mvccClock c;
+    if (slot == 0 || mvccFieldTtlFind(e, name)) return 0;
+    if (!mvccAgesSlotClock(e->ages, slot, &c, buf)) c = (mvccClock){e->ages->top, NULL};
+    if (!mvccClockIsNewer(c.ts, c.tie_break, &(mvccClock){ts, (char *)tie_break}) || !mvccHashValueTtl(o, name, &cur)) return 0;
+    mvccFieldTtlSet(e, name, c.ts, c.tie_break, cur);
+    mvccKeyElemsUnslim(e);
+    return 1;
+}
+
+/* mvccFieldTtlBack() for all fields of the hash o. */
+static int mvccFieldTtlsBack(mvccKeyElems *e, robj *o, uint64_t ts, const char *tie_break) {
+    if (o == NULL || o->type != OBJ_HASH || !mvccAgesValid(e) || e->ages->top <= ts) return 0;
+    int n = 0;
+    hashTypeIterator hi;
+    hashTypeInitIterator(o, &hi);
+    while (hashTypeNext(&hi) != C_ERR) {
+        replicationMMMergeYield(1);
+        sds name = hashTypeCurrentObjectNewSds(&hi, OBJ_HASH_FIELD);
+        n += mvccFieldTtlBack(e, o, name, ts, tie_break);
+        sdsfree(name);
+    }
+    hashTypeResetIterator(&hi);
+    return n;
+}
+
+/* A write of a peer with the clock (ts, tie_break) comes: the field TTL registers of its fields that are newer than it come
+ * back (mvccFieldTtlBack()), before the log of partial writes and the write use them. */
+static void mvccFieldTtlsBackFor(struct serverCommand *cmd, robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break) {
+    if (ts == 0 || dbid < 0 || argc < 2 || !replicationMMRules() || atomic_load_explicit(&mvcc_ages.count, memory_order_relaxed) == 0) return;
+    int del = mvccIsKeyDeleteCommand(cmd), first = 5, stride = argc, elem_off = 0, count_pos;
+    if (!del && !mmOpsIsOp(cmd) && (cmd->group != COMMAND_GROUP_HASH || !mvccElementWriteSpec(cmd, argv, argc, &first, &stride, &elem_off, &count_pos))) return;
+    serverDb *db = createDatabaseIfNeeded(dbid);
+    for (int k = 1; k < (del ? argc : 2); k++) {
+        mvccKeyElems *e = mvccGetKeyElems(dbid, argv[k], 0);
+        robj *o = mvccAgesValid(e) && e->ages->top > ts ? dbFind(db, objectGetVal(argv[k])) : NULL;
+        if (o == NULL || o->type != OBJ_HASH) continue;
+        int n = del ? mvccFieldTtlsBack(e, o, ts, tie_break) : 0;
+        for (int i = first; !del && i + elem_off < argc; i += stride) {
+            sds name = mvccObjectToSds(argv[i + elem_off]);
+            n += mvccFieldTtlBack(e, o, name, ts, tie_break);
+            sdsfree(name);
+        }
+        if (n) mvccMarkKey(dbid, argv[k]);
+    }
 }
 
 /* Give hash field name the TTL expire (EXPIRY_NONE: no TTL) with HPEXPIREAT or HPERSIST: the AOF gets it. A field with
@@ -15882,13 +15983,14 @@ static void mvccFieldTtlNoteValueWrite(mvccKeyElems *e, struct serverCommand *cm
     serverDb *db = createDatabaseIfNeeded(dbid);
     for (int i = first; i + elem_off < argc; i += stride) {
         sds name = mvccObjectToSds(argv[i + elem_off]);
+        if (keep) mvccFieldTtlBack(e, dbFind(db, objectGetVal(argv[1])), name, 0, NULL);
         mvccFieldTtl *r = mvccFieldTtlFind(e, name);
         if (keep && r == NULL) {
-            dictEntry *de = dictFind(e->elems, name);
-            const mvccClock *c = de ? dictGetVal(de) : &e->reset;
+            char buf[CONFIG_RUN_ID_SIZE + 3];
+            mvccClock c = mvccElemLimit(e, name, buf);
             long long cur;
             mvccHashFieldTtl(db, argv[1], name, &cur);
-            mvccFieldTtlSet(e, name, c->ts, c->tie_break, cur);
+            mvccFieldTtlSet(e, name, c.ts, c.tie_break, cur);
         } else if (!keep && r && !mvccClockIsNewer(r->clock.ts, r->clock.tie_break, &(mvccClock){ts, (char *)tie_break})) {
             dictDelete(e->fttl, name);
         }
@@ -15937,7 +16039,7 @@ int replicationMMWriteElems(struct serverCommand *cmd, robj **argv, int argc, sd
  * the stream, with the multi-master rules (replicationMMRules()). Return 1 if the register changed. */
 static int mvccStreamLastAddWrite(mvccKeyElems *e, struct serverCommand *cmd, robj **argv, int argc, int first, int stride, int elem_off, uint64_t ts, const char *tie_break) {
     if (!replicationMMRules() || (cmd->proc != xaddCommand && cmd->proc != mvccxaddCommand) ||
-        streamIsMvccCreate(argv, argc) || !mvccClockIsNewer(ts, tie_break, &e->reset))
+        streamIsMvccCreate(argv, argc) || !mvccClockIsNewer(ts, tie_break, mvccElemFreshFloor(e)))
         return 0;
     int changed = 0;
     for (int i = first; i + elem_off < argc; i += stride) {
@@ -16005,9 +16107,13 @@ static void mvccGcRaiseReset(mvccKeyElems *e, const mvccClock *c) {
     if (e->reset.tie_break) e->reset.tie_break[mvccSeenTieLen(e->reset.tie_break)] = '\0';
 }
 
+/* A clock in a record is rounded up by at most this time (mvccAgesNoteHash()). */
+#define MVCC_AGES_ROUND_US 1000
+
 /* The clock of a set member for a remove: its element clock, or the reset clock of the key (e NULL: the key clock) if the
  * member has no clock or an older one. *known is 0 for the reset clock: it is the clock of the write of the full key
- * that made the member, or an upper limit of its clock, if the GC removed the clock. */
+ * that made the member, or an upper limit of its clock, if the GC removed the clock. With a valid record (mvccAges), a
+ * member without an element clock has the clock of its slot (*known 2) or the clock old (*known 0). */
 static mvccClock mvccMemberClock(mvccKeyElems *e, int dbid, robj *keyobj, sds name, int *known, mvccTieBuf *buf) {
     mvccClock reset = {0, NULL};
     if (e)
@@ -16016,8 +16122,24 @@ static mvccClock mvccMemberClock(mvccKeyElems *e, int dbid, robj *keyobj, sds na
         reset = (mvccClock){mvccGetKeyClock(dbid, keyobj), mvccGetKeyTieBreak(dbid, keyobj, buf)};
     dictEntry *de = e ? dictFind(e->elems, name) : NULL;
     mvccClock *c = de ? dictGetVal(de) : NULL;
+    if (mvccAgesValid(e)) {
+        char age_buf[CONFIG_RUN_ID_SIZE + 3];
+        mvccClock age = mvccElemLimit(e, name, age_buf);
+        *known = c ? 1 : (age.tie_break == age_buf ? 2 : 0);
+        if (*known != 2) return age;
+        memcpy(buf->s, age_buf, sizeof(age_buf));
+        age.tie_break = buf->s;
+        return age;
+    }
     *known = c && mvccClockCmp(c, reset.ts, reset.tie_break) >= 0;
     return *known ? *c : reset;
+}
+
+/* Return 1 if the clock c of a slot of a record (rounded up) is the clock of an add that a remove with the observed clock
+ * seen saw: not newer, or in the time of the rounding with the same origin. */
+static int mvccSeenCoversSlot(const mvccClock *seen, const mvccClock *c) {
+    if (mvccClockCmp(c, seen->ts, seen->tie_break) < 0) return 1;
+    return c->ts <= seen->ts + MVCC_AGES_ROUND_US && c->tie_break && seen->tie_break && !strncasecmp(c->tie_break, seen->tie_break, CONFIG_RUN_ID_SIZE + 1);
 }
 
 /* The payload MVCCSREM <key> <member> <observed> ... of a SREM of this node, before the stamp of its clocks. <observed> is
@@ -16102,13 +16224,15 @@ static void mvccStampSeenRemove(mvccKeyElems *e, robj **argv, int argc, uint64_t
 /* The MVCCSREM of a peer with only the members whose clock is not newer than the observed clock, or NULL if there is no
  * such member or a newer write of the full key removed the set. A member of the set without its own clock, with a reset
  * clock below the highest GC cutoff, also goes: each node applied the frames below the cutoff before it sent a frame that
- * can still arrive, so the origin of the remove saw the member. A member that is not in the set stays in the payload: an
- * add that the remove saw can arrive later. */
+ * can still arrive, so the origin of the remove saw the member. With a valid record that is true only for a member without
+ * a slot, up to the clock all of the record: a forced GC passes frames that did not arrive. A member that is not in the
+ * set stays in the payload: an add that the remove saw can arrive later. */
 static robj **mvccBuildFreshSeenRemove(robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break, int *out_argc) {
     robj *o = mvccLookupReplayKey(createDatabaseIfNeeded(dbid), argv[1]);
     mvccKeyElems *e = mvccGetKeyElems(dbid, argv[1], 0);
     *out_argc = 0;
-    if (e ? !mvccClockIsNewer(ts, tie_break, &e->reset) : !mvccKeyIsFresh(dbid, argv[1], ts, tie_break)) return NULL;
+    if (e ? !mvccClockIsNewer(ts, tie_break, mvccElemFreshFloor(e)) : !mvccKeyIsFresh(dbid, argv[1], ts, tie_break)) return NULL;
+    uint64_t gc = mvccAgesValid(e) ? e->ages->all + 1 : replicationMMGcHigh();
     robj **out = zmalloc(sizeof(robj *) * argc);
     int n = 0;
     for (; n < 2; n++) {
@@ -16122,8 +16246,9 @@ static robj **mvccBuildFreshSeenRemove(robj **argv, int argc, int dbid, uint64_t
         if (!mvccParseSeen(argv[i + 1], ts, tie_break, &seen)) continue;
         sds name = mvccObjectToSds(argv[i]);
         mvccClock c = mvccMemberClock(e, dbid, argv[1], name, &known, &buf);
-        int removes = mvccClockCmp(&c, seen.ts, seen.tie_break) < 0 ||
-                      (!known && c.ts < replicationMMGcHigh() && o && o->type == OBJ_SET && setTypeIsMember(o, name));
+        int member = o && o->type == OBJ_SET && setTypeIsMember(o, name);
+        int removes = mvccClockCmp(&c, seen.ts, seen.tie_break) < 0 || (!known && c.ts < gc && member) ||
+                      (known == 2 && member && mvccSeenCoversSlot(&seen, &c));
         sdsfree(name);
         zfree(seen.tie_break);
         if (!removes) continue;
@@ -16259,7 +16384,7 @@ static uint64_t mvccKeyOpsGone(int dbid, robj *keyobj) {
     robj *o = mvccOpsGoneValue(dbid, keyobj);
     if (o == NULL) return 0;
     mvccKeyElems *e = mvccGetKeyElems(dbid, keyobj, 0);
-    if (o->type != OBJ_STRING && mvccAgesValid(e)) return e->ages->top > e->ages->ops ? e->ages->top : e->ages->ops;
+    if (o->type != OBJ_STRING && mvccAgesValid(e)) return e->ages->optop > e->ages->ops ? e->ages->optop : e->ages->ops;
     sds mk = mvccComposeKey(dbid, keyobj);
     uint64_t ts = mvccAgesOpsOf(mk);
     sdsfree(mk);
@@ -16783,7 +16908,8 @@ static void mvccSetKeyTTL(int dbid, robj *keyobj, long long expire) {
     mvccExecLocal(dbid, argv, 3);
 }
 
-/* Apply an old delete (clock ts) to stream o in place: XDEL of each entry that has no element clock newer than ts,
+/* Apply an old delete (clock ts) to stream o in place: XDEL of each entry that has no clock newer than ts (its element
+ * clock, or its clock in the record, mvccAgesAfter()),
  * XGROUP DESTROY of each consumer group that this node did not make after ts (a group without a clock came with the
  * value of the key, so it is older), and the TTL expire (-1: no TTL). A group that stays keeps its PEL, also for
  * removed entries (as after XDEL). If no entry, no element 0-0 (the key of an XGROUP CREATE) and, with the multi-master
@@ -16795,7 +16921,7 @@ static void mvccSetKeyTTL(int dbid, robj *keyobj, long long expire) {
 static void mvccStreamApplyOldDelete(int dbid, robj *keyobj, robj *o, mvccKeyElems *e, uint64_t ts, const char *tie_break, long long expire) {
     stream *s = objectGetVal(o);
     sds zero = sdsnew("0-0");
-    int kept = dictFind(e->elems, zero) != NULL;
+    int kept = dictFind(e->elems, zero) != NULL || mvccAgesAfter(e, zero, ts, tie_break, 0);
     sdsfree(zero);
     int mm = replicationMMRules();
     if (mvccStreamLastPrune(e, ts, tie_break, 0)) mvccMarkKey(dbid, keyobj);
@@ -16808,7 +16934,7 @@ static void mvccStreamApplyOldDelete(int dbid, robj *keyobj, robj *o, mvccKeyEle
     streamIteratorStart(&si, s, NULL, NULL, 0);
     while (streamIteratorGetID(&si, &id, &numfields)) {
         sds name = createStreamIDString(&id);
-        if (dictFind(e->elems, name) != NULL) {
+        if (dictFind(e->elems, name) != NULL || mvccAgesAfter(e, name, ts, tie_break, 0)) {
             kept = 1;
             sdsfree(name);
         } else {
@@ -16883,6 +17009,43 @@ static int mvccApplyOldStringDelete(int dbid, robj *keyobj, mvccKeyElems *e, uin
     return 1;
 }
 
+/* An old delete with the clock (ts, tie_break) of the full key o keeps the element name: add it to the command add, which
+ * makes the key again, and the TTL of a hash field to field_ttls. Return the new number of arguments of add. */
+static int mvccOldDeleteKeep(robj *keyobj, robj *o, mvccKeyElems *e, sds name, uint64_t ts, const char *tie_break, robj **add, int add_argc, list *field_ttls) {
+    if (o->type == OBJ_PATH_HASH) {
+        robj *v = mvccPathHashReadElem(o, name);
+        if (v) add_argc = mvccPathHashArgvAdd(add, add_argc, name, v);
+    } else if (o->type == OBJ_HASH) {
+        unsigned char *vstr = NULL;
+        unsigned int vlen = 0;
+        long long vll = 0, expiry = EXPIRY_NONE;
+        mvccFieldTtl *r = mvccFieldTtlFind(e, name);
+        int held = r && mvccClockIsNewer(r->clock.ts, r->clock.tie_break, &(mvccClock){ts, (char *)tie_break});
+        server.mm_field_expire_hold += held;
+        int found = hashTypeGetValue(o, name, &vstr, &vlen, &vll, &expiry) == C_OK;
+        server.mm_field_expire_hold -= held;
+        if (!found) return add_argc;
+        add[add_argc++] = createStringObject(name, sdslen(name));
+        add[add_argc++] = vstr ? createStringObject((char *)vstr, vlen) : createStringObjectFromLongLong(vll);
+        if (expiry != EXPIRY_NONE) {
+            robj **ttl = mvccArgv(6, "HPEXPIREAT", keyobj);
+            ttl[2] = createStringObjectFromLongLong(expiry);
+            ttl[3] = createStringObject("FIELDS", 6);
+            ttl[4] = createStringObjectFromLongLong(1);
+            ttl[5] = createStringObject(name, sdslen(name));
+            listAddNodeTail(field_ttls, ttl);
+        }
+    } else if (o->type == OBJ_SET) {
+        if (setTypeIsMember(o, name)) add[add_argc++] = createStringObject(name, sdslen(name));
+    } else {
+        double score;
+        if (zsetScore(o, name, &score) == C_ERR) return add_argc;
+        add[add_argc++] = createStringObjectFromLongDouble(score, 0);
+        add[add_argc++] = createStringObject(name, sdslen(name));
+    }
+    return add_argc;
+}
+
 /* Apply an old delete of the full key (DEL or a flush, clock ts) to a hash, set, sorted set or stream that has newer element writes.
  * Elements that are not newer than ts go. Newer elements, with their values and field TTLs, stay. A field with a field TTL
  * register that is newer than ts stays also when its TTL is over at ts: in clock order that TTL came after ts.
@@ -16892,6 +17055,10 @@ static int mvccApplyOldStringDelete(int dbid, robj *keyobj, mvccKeyElems *e, uin
  * LISTOP RESET (mmListApplyOldDelete()). A list that a frame of a node without list IDs changed gets the full-value repair.
  * A string key with its own TTL clock gets it as a TTL write (mvccApplyOldStringDelete()).
  * A key whose TTL ended expires first (mvccLookupReplayKey()), so the local commands of the delete do not expire it.
+ * After a forced GC the delete can be older than the reset clock of the key, but newer than the last write of the full key
+ * (late). The record of the key (mvccAges) then has the clocks of the elements, and the delete becomes its clock old. An
+ * element with a newer partial write that the log does not show stays with its value, and the key is in doubt
+ * (mvccNoteInDoubt()). Without a record, a late delete changes nothing.
  * Return 1 if the delete changed the key or its clocks (the reset clock is the clock of the delete), 0 if it changed nothing. */
 static int mvccApplyOldKeyDelete(int dbid, robj *keyobj, uint64_t ts, const char *tie_break, long long ttl) {
     serverDb *db = createDatabaseIfNeeded(dbid);
@@ -16902,7 +17069,8 @@ static int mvccApplyOldKeyDelete(int dbid, robj *keyobj, uint64_t ts, const char
     o = mvccLookupReplayKey(db, keyobj);
     mvccKeyElems *e = mvccGetKeyElems(dbid, keyobj, 0);
     if (e != NULL && o != NULL && o->type == OBJ_STRING) return mvccApplyOldStringDelete(dbid, keyobj, e, ts, tie_break);
-    if (e == NULL || !mvccClockIsNewer(ts, tie_break, &e->reset)) return list_changed;
+    int late = e && !mvccClockIsNewer(ts, tie_break, &e->reset);
+    if (e == NULL || (late && (!mvccAgesValid(e) || !mvccClockIsNewer(ts, tie_break, &e->ages->old) || (o && o->type == OBJ_LIST)))) return list_changed;
     mvccMarkKey(dbid, keyobj);
     if (native) {
         mvccRepairSequenceKey(dbid, keyobj);
@@ -16924,7 +17092,16 @@ static int mvccApplyOldKeyDelete(int dbid, robj *keyobj, uint64_t ts, const char
     int ttl_newer = mvccClockIsNewer(e->meta.ts, e->meta.tie_break, &(mvccClock){ts, (char *)tie_break});
     int ttl_write = ttl != MVCC_TTL_KEEP && !ttl_newer;
     long long expire = ttl_write ? ttl : key_expire;
-    unsigned long max = dictSize(e->elems);
+    int ops = type == OBJ_HASH || type == OBJ_ZSET;
+    int aged = mvccAgesValid(e) && (late || e->ages->top > ts || (ops && e->ages->ops > ts));
+    uint64_t op = aged && o && ops ? mvccKeyOpsGone(dbid, keyobj) : 0;
+    dict *names = NULL;
+    if (aged && o && type != OBJ_STREAM) {
+        names = dictCreate(&mvccNameSetDictType);
+        mvccAddObjectNames(names, o);
+        mvccFieldTtlsBack(e, o, ts, tie_break);
+    }
+    unsigned long max = dictSize(e->elems) + (names ? dictSize(names) : 0);
     robj **add = mvccArgv(2 + max * 5, type == OBJ_PATH_HASH ? "PHMSET" : (type == OBJ_HASH ? "HSET" : (type == OBJ_SET ? "SADD" : "ZADD")), keyobj);
     int add_argc = 2;
     list *field_ttls = listCreate();
@@ -16938,41 +17115,19 @@ static int mvccApplyOldKeyDelete(int dbid, robj *keyobj, uint64_t ts, const char
             dictDelete(e->elems, name);
             continue;
         }
-        if (o == NULL || type == OBJ_STREAM) continue;
-        if (type == OBJ_PATH_HASH) {
-            robj *v = mvccPathHashReadElem(o, name);
-            if (v) add_argc = mvccPathHashArgvAdd(add, add_argc, name, v);
-        } else if (type == OBJ_HASH) {
-            unsigned char *vstr = NULL;
-            unsigned int vlen = 0;
-            long long vll = 0, expiry = EXPIRY_NONE;
-            mvccFieldTtl *r = mvccFieldTtlFind(e, name);
-            int held = r && mvccClockIsNewer(r->clock.ts, r->clock.tie_break, &(mvccClock){ts, (char *)tie_break});
-            server.mm_field_expire_hold += held;
-            int found = hashTypeGetValue(o, name, &vstr, &vlen, &vll, &expiry) == C_OK;
-            server.mm_field_expire_hold -= held;
-            if (!found) continue;
-            add[add_argc++] = createStringObject(name, sdslen(name));
-            add[add_argc++] = vstr ? createStringObject((char *)vstr, vlen) : createStringObjectFromLongLong(vll);
-            if (expiry != EXPIRY_NONE) {
-                robj **ttl = mvccArgv(6, "HPEXPIREAT", keyobj);
-                ttl[2] = createStringObjectFromLongLong(expiry);
-                ttl[3] = createStringObject("FIELDS", 6);
-                ttl[4] = createStringObjectFromLongLong(1);
-                ttl[5] = createStringObject(name, sdslen(name));
-                listAddNodeTail(field_ttls, ttl);
-            }
-        } else if (type == OBJ_SET) {
-            if (!setTypeIsMember(o, name)) continue;
-            add[add_argc++] = createStringObject(name, sdslen(name));
-        } else {
-            double score;
-            if (zsetScore(o, name, &score) == C_ERR) continue;
-            add[add_argc++] = createStringObjectFromLongDouble(score, 0);
-            add[add_argc++] = createStringObject(name, sdslen(name));
-        }
+        if (o != NULL && type != OBJ_STREAM) add_argc = mvccOldDeleteKeep(keyobj, o, e, name, ts, tie_break, add, add_argc, field_ttls);
     }
     dictReleaseIterator(di);
+    if (names) {
+        di = dictGetIterator(names);
+        while ((de = dictNext(di)) != NULL) {
+            sds name = dictGetKey(de);
+            if (dictFind(e->elems, name) || !mvccAgesAfter(e, name, ts, tie_break, ops)) continue;
+            add_argc = mvccOldDeleteKeep(keyobj, o, e, name, ts, tie_break, add, add_argc, field_ttls);
+        }
+        dictReleaseIterator(di);
+        dictRelease(names);
+    }
 
     if (o != NULL && type == OBJ_STREAM) {
         mvccStreamApplyOldDelete(dbid, keyobj, o, e, ts, tie_break, expire);
@@ -16998,7 +17153,13 @@ static int mvccApplyOldKeyDelete(int dbid, robj *keyobj, uint64_t ts, const char
     if (add) freeOwnedArgvVector(add, add_argc);
     listRelease(field_ttls);
 
-    mvccClockSet(&e->reset, ts, tie_break);
+    if (!late) mvccClockSet(&e->reset, ts, tie_break);
+    if (aged) {
+        mvccClockSet(&e->ages->old, ts, tie_break);
+        e->ages->dirty = MVCC_AGES_AOF | MVCC_AGES_FEED;
+        mvccAgesStamp(e);
+        if (op > ts) mvccNoteInDoubt(dbid, keyobj, ts);
+    }
     if (mvccClockIsNewer(ts, tie_break, &e->value)) mvccClockSet(&e->value, ts, tie_break);
     if (ttl_write) {
         mvccTtlRegisterSet(e, ts, tie_break, ttl, 0, 0);
@@ -17466,13 +17627,14 @@ void replicationMMOpMarkGone(uint64_t ts) {
     if (ts > mvcc_ages.safe) replicationMMOpsGoneRaise(ts);
 }
 
-/* The GC removes the clock c of name (NULL: a field TTL register) from e. o: mvccAgesValue(). A clock that is newer than
- * mvcc_ages.safe starts the record. A removed element gets no slot if the records use more than 1/4 of their limit: the
- * existing elements need the room. Return 0 if e has no record and gets none in this scan. */
-static int mvccAgesGone(sds mk, mvccKeyElems *e, robj *o, sds name, const mvccClock *c) {
+/* The GC removes the clock c of the element name from e, or with fttl the field TTL register of name. o: mvccAgesValue().
+ * A clock that is newer than mvcc_ages.safe starts the record. A removed element, and a field TTL register, gets no slot if
+ * the records use more than 1/4 of their limit: the clocks of the existing elements need the room. Return 0 if e has no
+ * record and gets none in this scan. */
+static int mvccAgesGone(sds mk, mvccKeyElems *e, robj *o, sds name, const mvccClock *c, int fttl) {
     if (o == NULL) return 0;
     if (!mvccAgesValid(e)) {
-        if (c->ts <= mvcc_ages.safe) return 1;
+        if (mvccElemGcTs(c) <= mvcc_ages.safe) return 1;
         if (mvccAgesOver(sizeof(mvccAges) + 128)) {
             mvcc_ages.refused++;
             return 0;
@@ -17480,11 +17642,16 @@ static int mvccAgesGone(sds mk, mvccKeyElems *e, robj *o, sds name, const mvccCl
         mvccAgesNew(e, mvccAgesOpsOf(mk));
     }
     e->ages->dirty = MVCC_AGES_AOF | MVCC_AGES_FEED;
-    if (name == NULL || (!mvccAgesHasElement(o, name) && mvccAgesOver(mvccAgesLimit() / 4 * 3 + sizeof(uint64_t) * e->ages->cap))) {
+    e->ages->all = mvcc_ages.safe;
+    if (fttl && c->ts <= mvcc_ages.safe) return 1;
+    long long expire;
+    int has = fttl ? mvccHashValueTtl(o, name, &expire) : mvccAgesHasElement(o, name);
+    int room = !mvccAgesOver(mvccAgesLimit() / 4 * 3 + sizeof(uint64_t) * e->ages->cap);
+    if (fttl ? !has || !room : !has && !room) {
         if (c->ts > e->ages->late) e->ages->late = c->ts;
         return 1;
     }
-    if (mvccAgesNote(e->ages, name, c, 0)) return 1;
+    if (mvccAgesNoteHash(e->ages, fttl ? mvccAgesTtlHash(name) : mvccAgesHash(name, sdslen(name)), c, 0)) return 1;
     mvcc_ages.refused++;
     mvccAgesDrop(e);
     return 0;
@@ -17492,8 +17659,10 @@ static int mvccAgesGone(sds mk, mvccKeyElems *e, robj *o, sds name, const mvccCl
 
 /* The scan of the entry e by the GC is done. A record in which no element can have a clock that a node that is away has
  * goes, if the records use more than half of their limit: it is then only for the frames that come late. The key clock
- * passed the cutoff and the key exists (passed): without a record the entry goes too (return 0). With one, it stays with the state of a new entry, and its bytes count with the records: the limit of the element state
- * does not remove newer state for it. */
+ * passed the cutoff and the key exists (passed): without a record the entry goes too (return 0). With one, it stays, and
+ * its bytes count with the records: the limit of the element state does not remove newer state for it. The clock of the key
+ * TTL, and the writes of the last-ID register and the consumer groups of a stream that are newer than mvcc_ages.safe, stay
+ * for a delete of the key that comes late (mvccApplyOldKeyDelete()). */
 static int mvccAgesEnd(mvccKeyElems *e, robj *o, int passed) {
     uint64_t can = mvcc_ages.safe ? mvcc_ages.safe + MVCC_AGES_LAG_US : UINT64_MAX;
     int use = o && mvccAgesValid(e) && ((e->ages->old.ts && e->ages->old.ts <= can) || (e->ages->n && e->ages->base <= can) || !mvccAgesOver(mvccAgesLimit() / 2));
@@ -17501,13 +17670,15 @@ static int mvccAgesEnd(mvccKeyElems *e, robj *o, int passed) {
     if (!passed || !use) return use;
     mvccClockSet(&e->reset, e->key.ts, e->key.tie_break);
     mvccClockSet(&e->value, e->key.ts, e->key.tie_break);
-    mvccTtlPrevClear(e);
-    mvccClockSet(&e->meta, e->key.ts, e->key.tie_break);
-    e->has_before = 0;
-    e->expire = objectGetExpire(o);
     e->type = o->type;
-    mvccGroupClocksRelease(e);
-    mvccStreamLastPrune(e, 0, NULL, 0);
+    if (e->groups) {
+        dictIterator *di = dictGetSafeIterator(e->groups);
+        dictEntry *de;
+        while ((de = dictNext(di)) != NULL)
+            if (((mvccClock *)dictGetVal(de))->ts <= mvcc_ages.safe) mvccGroupClockSet(e, dictGetKey(de), 0, NULL);
+        dictReleaseIterator(di);
+        if (dictSize(e->groups) == 0) mvccGroupClocksRelease(e);
+    }
     mvccAgesStamp(e);
     if (!e->slim) {
         replicationMVCCElemStateNote(e->charged_at, 0, -(long long)e->charge);
@@ -17531,6 +17702,11 @@ static int mvccGcHoldsElems(sds mk, mvccKeyElems *e) {
     if (mmOpsKeyCount() == 0) return 0;
     size_t n = dictSize(e->elems) + (e->fttl ? dictSize(e->fttl) : 0);
     return mmOpsHoldsElems(mk, sdslen(mk), mvcc_gc.cutoff, e->reset.ts, e->charge + n * 128);
+}
+
+/* The GC removes the writes of the last-ID register of a stream that are older than this clock (mvccAgesEnd()). */
+static uint64_t mvccGcLastsCutoff(const mvccKeyElems *e, uint64_t cutoff) {
+    return mvccAgesValid(e) && mvcc_ages.safe + 1 < cutoff ? mvcc_ages.safe + 1 : cutoff;
 }
 
 static void mvccGcKeyElemsScan(void *privdata, void *entry) {
@@ -17565,7 +17741,7 @@ static void mvccGcKeyElemsScan(void *privdata, void *entry) {
     while ((ede = dictNext(di)) != NULL) {
         mvccClock *c = dictGetVal(ede);
         if (mvccElemGcTs(c) >= gc->cutoff) continue;
-        if (!mvccAgesGone(mvcc_key, e, scan, dictGetKey(ede), c)) scan = NULL;
+        if (!mvccAgesGone(mvcc_key, e, scan, dictGetKey(ede), c, 0)) scan = NULL;
         mvccMarkComposed(mvcc_key);
         mvccGcMarkForReplicas(mvcc_key);
         int valid = mvccAgesValid(e);
@@ -17582,7 +17758,7 @@ static void mvccGcKeyElemsScan(void *privdata, void *entry) {
             if (r->clock.ts >= gc->cutoff) continue;
             mvccMarkComposed(mvcc_key);
             mvccGcMarkForReplicas(mvcc_key);
-            if (!mvccAgesGone(mvcc_key, e, scan, NULL, &r->clock)) scan = NULL;
+            if (!mvccAgesGone(mvcc_key, e, scan, dictGetKey(ede), &r->clock, 1)) scan = NULL;
             int valid = mvccAgesValid(e);
             if (r->clock.ts > e->reset.ts) mvccClockSet(&e->reset, r->clock.ts, r->clock.tie_break);
             if (valid) mvccAgesStamp(e);
@@ -17593,7 +17769,7 @@ static void mvccGcKeyElemsScan(void *privdata, void *entry) {
         mvccFieldTtlCompact(e);
     }
     if (e->nprev) mvccTtlPrevPrune(e, gc->cutoff, NULL);
-    if (e->nlasts && e->lasts[0].clock.ts < gc->cutoff && mvccStreamLastPrune(e, gc->cutoff, NULL, 1)) {
+    if (e->nlasts && mvccStreamLastPrune(e, mvccGcLastsCutoff(e, gc->cutoff), NULL, 1)) {
         mvccMarkComposed(mvcc_key);
         mvccGcMarkForReplicas(mvcc_key);
     }
@@ -17745,7 +17921,7 @@ static void mvccGcBigScan(void *privdata, void *entry) {
     dictEntry *de = entry;
     const mvccClock *c = ctx->d == ctx->e->elems ? (mvccClock *)dictGetVal(de) : &((mvccFieldTtl *)dictGetVal(de))->clock;
     if (mvccElemGcTs(c) >= ctx->cutoff) return;
-    if (!mvccAgesGone(ctx->mk, ctx->e, ctx->o, ctx->d == ctx->e->elems ? dictGetKey(de) : NULL, c)) ctx->o = NULL;
+    if (!mvccAgesGone(ctx->mk, ctx->e, ctx->o, dictGetKey(de), c, ctx->d != ctx->e->elems)) ctx->o = NULL;
     int valid = mvccAgesValid(ctx->e);
     mvccGcRaiseReset(ctx->e, c);
     if (valid) mvccAgesStamp(ctx->e);
@@ -17827,7 +18003,7 @@ static int mvccGcElemsBigStep(long long deadline) {
         if (timeout) return 0;
         mvccFieldTtlCompact(e);
         if (e->nprev) mvccTtlPrevPrune(e, mvcc_gc.cutoff, NULL);
-        if (e->nlasts && e->lasts[0].clock.ts < mvcc_gc.cutoff && mvccStreamLastPrune(e, mvcc_gc.cutoff, NULL, 1)) {
+        if (e->nlasts && mvccStreamLastPrune(e, mvccGcLastsCutoff(e, mvcc_gc.cutoff), NULL, 1)) {
             mvccMarkComposed(bk->mk);
             mvccGcMarkForReplicas(bk->mk);
         }
@@ -18267,8 +18443,8 @@ static void mvccAgesEncode(sds *blob, mvccKeyElems *e) {
         be = htonu64(a->slots[i]);
         *blob = sdscatlen(*blob, &be, sizeof(be));
     }
-    be = htonu64(a->late);
-    *blob = sdscatlen(*blob, &be, sizeof(be));
+    uint64_t last[3] = {htonu64(a->late), htonu64(a->all), htonu64(a->optop)};
+    *blob = sdscatlen(*blob, last, sizeof(last));
 }
 
 /* Decode the record of an mvcc-elems-N value (mvccAgesEncode()). Return 0 if it is not valid. */
@@ -18307,9 +18483,15 @@ static int mvccAgesDecode(const char **p, const char *end, mvccKeyElems *e) {
         a->n++;
     }
     a->late = e->reset.ts;
+    a->all = 0;
+    a->optop = a->top;
     if (*p == end) return 1;
     if (!mvccDecodeBytes(p, end, &be, sizeof(be))) return 0;
     a->late = ntohu64(be);
+    if (*p == end) return 1;
+    if (!mvccDecodeBytes(p, end, clocks, sizeof(clocks[0]) * 2)) return 0;
+    a->all = ntohu64(clocks[0]);
+    a->optop = ntohu64(clocks[1]);
     return 1;
 }
 
@@ -21484,8 +21666,9 @@ static void mvccMergeFieldTtls(int dbid, robj *keyobj, mvccKeyElems *pe, mvccKey
         replicationMMMergeYield(1);
         sds name = dictGetKey(de);
         mvccFieldTtl *r = dictGetVal(de);
-        dictEntry *ve = dictFind(le->elems, name);
-        if (!mvccClockIsNewer(r->clock.ts, r->clock.tie_break, ve ? dictGetVal(ve) : &le->reset)) {
+        char buf[CONFIG_RUN_ID_SIZE + 3];
+        mvccClock value = mvccElemLimit(le, name, buf);
+        if (!mvccClockIsNewer(r->clock.ts, r->clock.tie_break, &value)) {
             dictDelete(le->fttl, name);
             continue;
         }
@@ -21557,6 +21740,10 @@ static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long pe
     if (pe == NULL || pe->key.ts != peer_ts || !mvccTieBreakEqual(pe->key.tie_break, peer_tb)) pe = synthetic = mvccSyntheticKeyElems(base_ts, peer_tb);
     mvccKeyElems *le = mvccGetKeyElems(dbid, keyobj, 1);
     int ages = mvccAgesValid(le);
+    if (type == OBJ_HASH && replicationMMRules()) {
+        mvccFieldTtlsBack(le, local, 0, NULL);
+        mvccFieldTtlsBack(pe, peer, 0, NULL);
+    }
     mvccTtlSide ls, ps;
     mvccTtlSideInit(&ls, le, NULL, -1, 1);
     mvccTtlSideInit(&ps, synthetic ? NULL : pe, &(mvccClock){base_ts, (char *)peer_tb}, peer ? peer_expire : -1, 0);
@@ -38046,6 +38233,7 @@ static int rreplayApplyPayload(client *c, struct serverCommand *payload_cmd, rob
     if (c && mmOwnerActive()) mmOwnerNotePeerWrite(payload_cmd, payload_argv, payload_argc);
     if (mmOpsIsOp(payload_cmd)) {
         if (dbid < 0) return RREPLAY_APPLY_ERR;
+        mvccFieldTtlsBackFor(payload_cmd, payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break);
         int r = mmOpsApplyFrame((int)dbid, payload_argv, payload_argc);
         if (r < 0) serverLog(LL_WARNING, "Invalid RREPLAY from primary: MMOP is not valid");
         if (r > 0 && mvcc_ts > 0) mvccApplyOpTTLRegister((int)dbid, payload_argv[1], mvcc_ts, replay_tie_break);
@@ -38060,6 +38248,7 @@ static int rreplayApplyPayload(client *c, struct serverCommand *payload_cmd, rob
     int old_trim = dbid >= 0 && payload_argc >= 2 && mvccIsOldStreamTrim(payload_cmd, payload_argv, payload_argc);
     void *ops_saved = NULL;
     mvcc_fttl_epoch = ++mvcc_fttl_epochs;
+    mvccFieldTtlsBackFor(payload_cmd, payload_argv, payload_argc, (int)dbid, mvcc_ts, replay_tie_break);
     if (mvcc_ts > 0 && mvccIsFlushCommand(payload_cmd))
         ops_saved = mmOpsSaveNewerDb(payload_cmd->proc == flushallCommand ? -1 : (int)dbid, mvcc_ts, replay_tie_break);
     else if (mvcc_ts > 0 && dbid >= 0)

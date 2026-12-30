@@ -1418,6 +1418,12 @@ In doubt, the key stays on all nodes:
   keeps a small record for the key, until all nodes have the writes. With the record, the deleted elements stay deleted.
   The record also decides for a write that comes after the GC: it applies if it is newer than the last write or remove of
   its own element. Without the record it must be newer than the newest element clock that the GC removed from the key.
+  A late `DEL` of the key removes the elements that are older than it and keeps the newer ones. A late `HSET` that is
+  older than an `HEXPIRE` of the field gives the field its value, and the field keeps the TTL. With `mm-set-conflict
+  add-wins`, a late `SREM` removes a member only if it saw the last add of it. The record has times in milliseconds: for
+  two writes in the same millisecond, the nodes can end with different data until the repair.
+  A key that a node deleted has no record. If the GC removed its tombstone, a late write that is older than the delete
+  makes the key again on that node.
   The records use at most half of `mvcc-tombstone-max-memory`, or 64 MB if it is 0. Above that, keys get no record, and their old elements stay
   (`mvcc_element_records_refused`). The same is true while the node is above `mvcc-tombstone-max-memory` and the writes
   are faster than the GC for more than 3 seconds. Both nodes need a version with these records.

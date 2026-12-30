@@ -1100,6 +1100,136 @@ mma_mesh 2 {rreplay-pending-max-entries 10000 repl-backlog-size 10mb mm-divergen
 }
 }
 
+# Late writes as in mma_late_writes, for three more kinds of writes: {kind name type start sequence result}. The result of a
+# hash has the fields that have a TTL after "ttl". A key with a TTL has "expire" at the end. Each sequence also runs with the two nodes changed ("-back"): only the
+# node P restarts, so it gets late frames after the restart, and the other node merges the data of P. A merge has no late
+# DEL, so del-incr runs only in the other direction with a restart: nothing shows that the DEL was before the HINCRBY.
+set mma_late_kinds {
+    del  del-hash     hash   {f 1 g 1} {P {del $k} A {hset $k g 7}}                                {g 7}
+    del  del-later    hash   {f 1 g 1} {A {hset $k n 8} P {del $k} P {hset $k f 50} A {hset $k g 7}} {f 50 g 7}
+    del  del-incr     hash   {f 1 g 1} {P {del $k} A {hincrby $k f 5} A {hset $k g 7}}             {f 5 g 7}
+    del  del-again    hash   {f 1 g 1} {P {del $k} P {hset $k f 50} A {hset $k n 8} A {hset $k g 7}} {f 50 g 7 n 8}
+    del  del-hdel     hash   {f 1 g 1} {P {del $k} P {hset $k f 50} A {hdel $k f} A {hset $k g 7}} {g 7}
+    del  del-ttl      hash   {f 1 g 1} {A {expire $k 10000} P {del $k} P {hset $k f 50} A {hset $k g 7}} {f 50 g 7}
+    del  del-expire   hash   {f 1 g 1} {P {del $k} A {hset $k g 7} A {expire $k 10000}}            {g 7 expire}
+    del  del-hexpire  hash   {f 1 g 1} {P {del $k} A {hset $k g 7} A {hexpire $k 10000 fields 1 g}} {g 7 ttl g}
+    del  del-zset     zset   {1 f 1 g} {P {del $k} A {zadd $k 7 g}}                                {g 7}
+    del  del-set      set    {f g}     {P {del $k} A {sadd $k x}}                                  {x}
+    del  del-stream   stream {1-1 1-2} {P {del $k} A {xadd $k 3-1 e 1}}                            {3-1}
+    del  del-group    stream {1-1 1-2} {P {del $k} A {xadd $k 3-1 e 1} A {xgroup create $k g1 0}}  {3-1}
+    del  del-xdel     stream {1-1 1-2} {P {del $k} A {xadd $k 3-1 e 1} A {xdel $k 3-1}}            {}
+    ttl  hset-hexpire hash   {f 1 g 1} {P {hset $k f 50} A {hexpire $k 10000 fields 1 f} A {hset $k g 7}} {f 50 g 7 ttl f}
+    ttl  hexpire-hset hash   {f 1 g 1} {A {hexpire $k 10000 fields 1 f} P {hset $k f 50} A {hset $k g 7}} {f 50 g 7}
+    ttl  hset-both    hash   {f 1 g 1} {P {hset $k f 50} A {hset $k f 100} A {hexpire $k 10000 fields 1 f}} {f 100 g 1 ttl f}
+    ttl  hsetex       hash   {f 1 g 1} {P {hsetex $k ex 10000 fields 1 f 50} A {hexpire $k 10000 fields 1 f} A {hpersist $k fields 1 f} A {hset $k g 7}} {f 50 g 7}
+    ttl  hexpire-late hash   {f 1 g 1} {P {hexpire $k 10000 fields 1 f} A {hset $k g 7}}           {f 1 g 7 ttl f}
+    ttl  hexpire-old  hash   {f 1 g 1} {P {hexpire $k 10000 fields 1 f} A {hexpire $k 9000 fields 1 f} A {hpersist $k fields 1 f} A {hset $k g 7}} {f 1 g 7}
+    ttl  hset-hset    hash   {f 1 g 1} {A {hexpire $k 10000 fields 1 f} P {hset $k f 50} A {hexpire $k 9000 fields 1 g} A {hset $k n 7}} {f 50 g 1 n 7 ttl g}
+    ttl  hincrby      hash   {f 1 g 1} {P {hincrby $k f 5} A {hexpire $k 10000 fields 1 f} A {hset $k g 7}} {f 6 g 7 ttl f}
+    ttl  hdel-hexpire hash   {f 1 g 1} {P {hdel $k f} A {hexpire $k 10000 fields 1 f} A {hset $k g 7}} {g 7}
+    seen srem         set    {f g}     {P {srem $k f} A {sadd $k y}}                               {g y}
+    seen srem-seen    set    {f g}     {A {srem $k f} A {sadd $k f} P {srem $k f} A {sadd $k y}}   {f g y}
+    seen srem-add     set    {f g}     {P {srem $k f} A {srem $k f} A {sadd $k f} A {sadd $k y}}   {f g y}
+    seen srem-both    set    {f g}     {P {srem $k f} A {srem $k f} A {sadd $k y}}                 {g y}
+    seen srem-own     set    {f g}     {P {sadd $k x} P {srem $k x} A {sadd $k y}}                 {f g y}
+    seen srem-again   set    {f g}     {P {srem $k f} P {sadd $k f} A {srem $k f} A {sadd $k y}}   {f g y}
+}
+
+proc mma_late_ttl_value {n type k} {
+    set v [mma_late_value $n $type $k]
+    set ttl {}
+    if {$type eq {hash}} {foreach {f x} $v {if {[$n httl $k fields 1 $f] > 0} {lappend ttl $f}}}
+    if {$ttl ne {}} {lappend v ttl {*}$ttl}
+    if {[$n ttl $k] > 0} {lappend v expire}
+    return $v
+}
+
+if {[mm_net_supported]} {
+foreach {conflict kinds} {lww {del ttl} add-wins seen} {
+foreach restart {no rdb aof} {
+start_server {tags {"repl external:skip"} overrides {save {} active-replica no multi-master no repl-diskless-sync-delay 0}} {
+mma_mesh 2 [list rreplay-pending-max-entries 10000 repl-backlog-size 10mb mm-divergence-repair no mm-set-conflict $conflict] {
+    lassign $nodes A P
+    set R [srv [expr {-$size}] client]
+    $R replicaof {*}[mm_net_addr $net 1]
+    if {$restart eq {rdb}} {
+        $P config set save "3600 1000000"
+    } elseif {$restart eq {aof}} {
+        $P config set appendonly yes
+        waitForBgrewriteaof $P
+    }
+    $P config rewrite
+    set cases {}
+    foreach {kind name type start seq want} $mma_late_kinds {
+        if {$kind ni $kinds} continue
+        if {$restart eq {no} || $name ne {del-incr}} {lappend cases $kind $name $type $start $seq $want}
+        set back {}
+        foreach {n cmd} $seq {lappend back [expr {$n eq {A} ? {P} : {A}}] $cmd}
+        lappend cases $kind $name-back $type $start $back $want
+    }
+
+    test "MM away: both nodes write during a cut, and the GC of both passes the writes before the frames come (restart $restart, $conflict)" {
+        foreach {kind name type start seq want} $cases {mma_late_make $A $type $name $start}
+        wait_for_condition 100 100 {[mma_equal $nodes] && [$R dbsize] == [$P dbsize]} else {fail "no convergence before the cut"}
+        after 1100
+        mm_net_cut $net {1} {0} reject
+        wait_for_condition 100 100 {[status $P master_link_status] eq {down}} else {fail "the link is up"}
+        for {set i 0} {$i < 4} {incr i} {
+            foreach {kind name type start seq want} $cases {mma_lost_step $A $P $name $seq $i}
+            after 20
+        }
+        foreach n $nodes {$n config set mvcc-tombstone-max-age 2}
+        after 4500
+        foreach n $nodes {$n config set mvcc-tombstone-max-age 86400}
+        if {$restart ne {no}} {
+            restart_server 0 true false
+            set P [srv 0 client]
+            set nodes [list $A $P]
+        }
+        wait_for_condition 100 100 {[$R dbsize] == [$P dbsize] && [$R debug digest] eq [$P debug digest]} else {fail "the replica has other data"}
+        mm_net_heal $net
+        $A set enda 1
+        $P set endp 1
+        wait_for_condition 300 100 {[status $P mm_mesh_closed] == 1 && [$P exists enda] && [$A exists endp]} else {fail "the frames did not come"}
+        after 1000
+        foreach n $nodes {
+            assert_equal 0 [status $n mm_divergence_repairs]
+            $n debug mm-tombstone-check
+            $n debug mm-ops-check
+        }
+    }
+
+    foreach {kind what} {
+        del {a late DEL removes the older elements of a key and keeps the newer ones}
+        ttl {a late HSET applies before a newer HEXPIRE of the field, which keeps its TTL}
+        seen {with add-wins a late SREM removes the member that it saw and keeps a newer add}
+    } {
+        if {$kind ni $kinds} continue
+        test "MM away: $what, after a forced GC (restart $restart)" {
+            set bad {}
+            foreach {k name type start seq want} $cases {
+                if {$k ne $kind} continue
+                foreach n [list $A $P $R] w {A P replica} {
+                    set v [mma_late_ttl_value $n $type $name]
+                    if {$v ne $want} {lappend bad "$name on $w: $v, not $want"}
+                }
+            }
+            assert_equal {} $bad
+            wait_for_condition 50 100 {[mma_equal $nodes]} else {fail "the nodes differ"}
+            assert_equal [list [$P dbsize] [$P dbsize]] [list [$A dbsize] [$R dbsize]]
+            assert_equal [$P debug digest] [$R debug digest]
+            if {$kind eq {del} && $restart eq {no}} {
+                assert_equal 1 [llength [$A xinfo groups del-group]]
+                assert_equal 1 [llength [$P xinfo groups del-group-back]]
+            }
+        }
+    }
+}
+}
+}
+}
+}
+
 # The node with the old RDB has a GC cutoff above the writes that it lost.
 set mma_overrides {active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 mvcc-tombstone-max-age 2 save {} mm-divergence-confirm-time 2}
 start_server [list tags {"repl external:skip"} overrides $mma_overrides] {
