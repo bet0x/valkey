@@ -3291,3 +3291,98 @@ start_server [list overrides $mm_fresh_overrides] {
 }
 }
 }
+
+# The queue cap of S drops sent frames that still wait for their ACK: own frames, and frames of X that S relays to U. The
+# proxy of U holds the data of the link for 3 seconds in each direction, so the frames and the ACKs need 6 seconds. The
+# frames are on the link before each later command, so the clock heartbeats and the relay claims go on: U gets its data
+# covers of S and X before S gets the first ACK. If the link stops in that time, U did not read the heartbeats that came
+# after the lost frames: its data covers stay below the lost writes, and the repair brings them. U refuses frames after
+# ACL SETUSER: it reads no command after such a frame, so the refused write does not count as in its data. The links go
+# one way (X to S to U): the stream of a primary also brings data covers.
+set mm_capped_overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 multi-master-flow-control no}
+
+# Write 5 keys on S and then 20 on X for U, with the link from S to U slow. Return a clock after the writes when the
+# queue of S for U has only the last 10 frames. S takes no write while the queue of its primary U is full.
+proc mm_capped_writes {X S prefix peer} {
+    for {set i 0} {$i < 5} {incr i} {$S set $prefix:s:$i v}
+    for {set i 0} {$i < 20} {incr i} {$X set $prefix:x:$i v}
+    wait_for_condition 50 20 {[llength [$S keys $prefix:*]] == 25} else {fail "S did not get the writes of X"}
+    set clock [expr {[clock microseconds] + 1000}]
+    assert_equal 10 [mm_upstream_line_field $S {*}$peer replay_pending_frames]
+    return $clock
+}
+
+if {[mm_net_supported]} {
+start_server [list tags {"repl external:skip"} overrides $mm_capped_overrides] {
+start_server [list overrides $mm_capped_overrides] {
+start_server [list overrides $mm_capped_overrides] {
+    test {MM data cover: the heartbeats and the relay claims go on while sent frames that the queue cap dropped wait for an ACK, and cover no lost frame} {
+        set X [srv -2 client]
+        set S [srv -1 client]
+        set U [srv 0 client]
+        set net [mm_net_setup {-2 -1 0}]
+        set peer [mm_net_addr $net 2]
+        $S config set rreplay-pending-max-entries 10
+        set xid [mm_origin_id $X]
+        set sid [mm_origin_id $S]
+        $X replicaof add {*}[mm_net_addr $net 1]
+        $X set first:x v
+        $S set first:s v
+        wait_for_condition 100 100 {[$S exists first:x] == 1} else {fail "S did not get the write of X"}
+        $S replicaof add {*}$peer
+        set clock [clock microseconds]
+        wait_for_condition 100 100 {
+            [$U exists first:x first:s] == 2 && [dict get [mm_progress $U $xid] data_cover] > $clock && [dict get [mm_progress $U $sid] data_cover] > $clock
+        } else {
+            fail "U has no data cover of X and S: [mm_progress $U $xid] [mm_progress $U $sid]"
+        }
+
+        mm_net_control [lindex $net 2] "delay 3000"
+        set clock [mm_capped_writes $X $S up $peer]
+        wait_for_condition 100 50 {
+            [dict get [mm_progress $U $xid] data_cover] > $clock && [dict get [mm_progress $U $sid] data_cover] > $clock
+        } else {
+            fail "the data covers of X and S on U do not get to $clock: [mm_progress $U $xid] [mm_progress $U $sid]"
+        }
+        assert_equal 10 [mm_upstream_line_field $S {*}$peer replay_pending_frames]
+        assert_equal 25 [llength [$U keys up:*]]
+        wait_for_condition 100 100 {[mm_upstream_line_field $S {*}$peer replay_pending_frames] == 0} else {fail "the ACKs did not come"}
+        foreach field {replay_pending_dropped replay_fullsync_required repair_pending} {
+            assert_equal 0 [mm_upstream_line_field $S {*}$peer $field]
+        }
+
+        set sent [mm_upstream_line_field $S {*}$peer mm_clock_sent]
+        set before [clock microseconds]
+        mm_capped_writes $X $S cut $peer
+        wait_for_condition 50 20 {[mm_upstream_line_field $S {*}$peer mm_clock_sent] > $sent} else {fail "no heartbeat"}
+        mm_net_cut $net {1} {2} reject
+        mm_net_control [lindex $net 2] "delay 0"
+        wait_for_condition 50 100 {[mm_upstream_line_field $S {*}$peer replay_pending_dropped] >= 15} else {fail "no lost frames"}
+        assert_equal {} [$U keys cut:*]
+        foreach id [list $xid $sid] {assert {[dict get [mm_progress $U $id] data_cover] < $before}}
+        mm_net_heal $net
+        wait_for_condition 200 100 {[llength [$U keys cut:*]] == 25} else {fail "U has [llength [$U keys cut:*]] of 25 keys"}
+        wait_for_condition 200 100 {
+            [mm_upstream_line_field $S {*}$peer repair_pending] == 0 &&
+            [dict get [mm_progress $U $xid] data_cover] > $before && [dict get [mm_progress $U $sid] data_cover] > $before
+        } else {
+            fail "the data covers of X and S on U do not move after the repair: [mm_progress $U $xid] [mm_progress $U $sid]"
+        }
+
+        mm_net_control [lindex $net 2] "delay 1500"
+        $U acl setuser default -rreplay
+        set before [clock microseconds]
+        mm_capped_writes $X $S acl $peer
+        wait_for_condition 100 100 {[mm_upstream_line_field $S {*}$peer replay_fullsync_required] == 1 || [mm_upstream_line_field $S {*}$peer repair_pending] == 1} else {fail "U did not refuse the frames"}
+        assert_equal {} [$U keys acl:*]
+        foreach id [list $xid $sid] {assert {[dict get [mm_progress $U $id] data_cover] < $before}}
+        $U acl setuser default +rreplay
+        mm_net_control [lindex $net 2] "delay 0"
+        wait_for_condition 300 100 {[llength [$U keys acl:*]] == 25} else {fail "U has [llength [$U keys acl:*]] of 25 keys"}
+        wait_for_digest_match [list $X $S $U]
+        mm_net_stop $net
+    }
+}
+}
+}
+}

@@ -5091,6 +5091,7 @@ int processCommand(client *c) {
 
         if (!commandCheckExistence(c, &err)) {
             rejectCommandSds(c, err, 1);
+            replicationMMFrameDenied(c);
             return C_OK;
         }
         if (c->read_flags & READ_FLAGS_BAD_ARITY) {
@@ -5158,6 +5159,7 @@ int processCommand(client *c) {
         sds msg = getAclErrorMessage(acl_retval, c->user, c->cmd, objectGetVal(c->argv[acl_errpos]), 0);
         rejectCommandFormat(c, 0, "-NOPERM %s", msg);
         sdsfree(msg);
+        replicationMMFrameDenied(c);
         uint64_t acl_subevent;
         switch (acl_retval) {
         case ACL_DENIED_DB: acl_subevent = VALKEYMODULE_ACL_LOG_DB; break;

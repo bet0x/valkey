@@ -9297,14 +9297,16 @@ static sds mmDataRelayClaim(valkeyUpstreamRuntime *runtime) {
 }
 
 /* Send the claim of the data runs on the link of runtime (REPLCONF mm-relay-data), only when all frames for the link
- * were sent: the upstream processes them before the claim. With force (the clock heartbeat) also an unchanged claim,
- * and the claim without entries while the upstream did not tell its process on this link (its reply +MMRELAYDATA tells
- * it; the first ask goes at the link up, upstreamRuntimeAskRelayBoot()). Else only a changed claim, at most each
- * MM_DATA_RELAY_MS. Not to an upstream of an older version. */
+ * were sent, also those that the queue cap dropped before their ACK: the upstream processes them before the claim, or it
+ * does not read the claim (upstreamRuntimeSendClockHeartbeats()), and a stop of the link then ends the runs. With force
+ * (the clock heartbeat) also an unchanged claim, and the claim without entries while the upstream did not tell its
+ * process on this link (its reply +MMRELAYDATA tells it; the first ask goes at the link up,
+ * upstreamRuntimeAskRelayBoot()). Else only a changed claim, at most each MM_DATA_RELAY_MS. Not to an upstream of an
+ * older version. */
 static void upstreamRuntimeSendRelayData(valkeyUpstreamRuntime *runtime, int force, long long now) {
     if (!server.active_replica || !server.multi_master || mmClusterProto() || runtime == NULL || runtime->mm_relay_data_unsupported ||
-        !upstreamRuntimeLinkIsUp(runtime) || runtime->replay_fullsync_required || runtime->replay_dropped_inflight > 0 ||
-        runtime->mm_unlink_sent || upstreamRuntimeHasUnsentFrames(runtime))
+        !upstreamRuntimeLinkIsUp(runtime) || runtime->replay_fullsync_required || runtime->mm_unlink_sent ||
+        upstreamRuntimeHasUnsentFrames(runtime))
         return;
     if (!force && (runtime->mm_relay_boot == 0 || now - runtime->mm_relay_sent_ms < MM_DATA_RELAY_MS)) return;
     sds claim = mmDataRelayClaim(runtime);
@@ -10528,7 +10530,12 @@ static sds mmClockSkewError(void) {
  * no relay, so no link state (mm-links) and no relay cover (mm-cover), and the clock is mmClusterHeartbeatClock(): a frame
  * that waits on another link can move to any peer node. A link that waits for its removal (mm-unlink) gets nothing.
  * Only when all frames for the upstream were sent: the upstream processes them before the heartbeat on the same link.
- * Not after a gap (frames dropped by the queue cap), because then the upstream did not get all frames up to the clock. */
+ * Not after a gap (unsent frames that the queue cap dropped), because then the upstream did not get all frames up to the
+ * clock. Sent frames that the cap dropped before their ACK are no gap: they are on the link before the heartbeat, and
+ * the upstream reads no command after a frame that it did not process (freeClientAsync(), replicationMMFrameDenied()), or
+ * it skips the frame and keeps its covers below it (mmDataCoverLinkLost()). If the link stops, the upstream did not read
+ * the heartbeats after the lost frames. In cluster mode these frames hold the heartbeat: -MMMOVED can refuse such a frame
+ * on a link that stays, and no copy of it is left. */
 /* The value of REPLCONF mm-epoch (mmEpochHeartbeat()) in buf. Return its length. */
 static int mmEpochHeartbeatValue(char *buf, size_t size) {
     long long j;
@@ -10593,7 +10600,8 @@ static void upstreamRuntimeSendClockHeartbeats(void) {
     while ((ln = listNext(&li)) != NULL) {
         valkeyUpstreamRuntime *runtime = listNodeValue(ln);
         if (runtime == NULL || runtime->mm_clock_unsupported || !upstreamRuntimeLinkIsUp(runtime)) continue;
-        if (runtime->replay_fullsync_required || runtime->replay_dropped_inflight > 0 || runtime->mm_unlink_sent) continue;
+        if (runtime->replay_fullsync_required || runtime->mm_unlink_sent) continue;
+        if (mmClusterProto() && runtime->replay_dropped_inflight > 0) continue;
         if (server.debug_mm_heartbeat_off) continue;
         if (upstreamRuntimeHasUnsentFrames(runtime)) continue;
         if (value_len < 0) {
@@ -38739,6 +38747,18 @@ static int rreplayRefCanWait(client *c, sds via, long long now_ms) {
     if (p && p->peer_origin_id && strcasecmp(p->peer_origin_id, via)) return 0;
     long long since = c->repl_data->mm_ref_wait_ms;
     return since == 0 || now_ms - since <= (long long)server.repl_timeout * 1000;
+}
+
+/* processCommand() refused a command of c before it ran (the ACL of its user, a renamed RREPLAY). A frame on a peer link
+ * is then not in the data of this node, and the peer closes the link when it reads the error, but the clocks and claims
+ * that the peer sent before it (REPLCONF mm-clock, mm-data-clock, mm-relay-data) come after the frame and would count its
+ * write as in the data. So this node reads no more commands of the link and closes it after the reply. Not in cluster
+ * mode: the clocks there stay below each frame without ACK (mmClusterHeartbeatClock()). */
+void replicationMMFrameDenied(client *c) {
+    if (!server.active_replica || !server.multi_master || mmClusterProto() || !clientIsRReplayPeerLink(c) ||
+        strcasecmp(objectGetVal(c->argv[0]), "rreplay"))
+        return;
+    c->flag.close_after_reply = 1;
 }
 
 static list *mm_ref_waiting = NULL; /* Client IDs of the peer links whose reference frame waits (replicationMMRefWaits()). */

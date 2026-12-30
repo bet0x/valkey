@@ -18,8 +18,7 @@ proc mma_equal {nodes} {
 }
 
 # Wait until each node knows that it has all writes of its peers up to now (data_cover of each origin): a missing key is a
-# delete only with this proof. The heartbeats bring it, and with appendfsync everysec they can wait for the ACKs of the last
-# writes, so a fixed time is not enough.
+# delete only with this proof. The heartbeats bring it, one each second.
 proc mma_wait_covered {nodes} {
     set now [clock microseconds]
     foreach n $nodes {

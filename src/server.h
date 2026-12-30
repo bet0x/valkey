@@ -4500,6 +4500,7 @@ void mvccGcFeedStats(unsigned long long *fed_keys, unsigned long long *psync_ref
 size_t rreplaySeenRangeCount(void);
 int replicationMMFlowHolds(client *c, int is_may_replicate_command);
 int replicationMMRefWaits(client *c);
+void replicationMMFrameDenied(client *c);
 int replicationMMClockAheadHolds(client *c);
 unsigned long replicationMMClockAheadHeldLinks(void);
 void replicationMMClockAheadView(valkeyUpstreamRuntime *runtime, long long *held_ms, long long *refused_ms);
