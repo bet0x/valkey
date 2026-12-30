@@ -990,6 +990,116 @@ mma_mesh 2 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-diver
 }
 }
 
+# Writes of two elements during a cut, in clock order: {name type start sequence result}. No frame is lost, but each frame comes
+# after the forced GC of both nodes, which gave the key the clock of the newest removed element.
+set mma_late_writes {
+    hincrby      hash   {f 1 g 1} {A {hset $k f 100} P {hincrby $k f 5} A {hset $k g 7}}        {f 105 g 7}
+    hincrfloat   hash   {f 1 g 1} {A {hset $k f 100} P {hincrbyfloat $k f 5.5} A {hset $k g 7}} {f 105.5 g 7}
+    hincr-first  hash   {f 1 g 1} {P {hincrby $k f 5} A {hset $k f 100} A {hset $k g 7}}        {f 100 g 7}
+    hincr-hdel   hash   {f 1 g 1} {P {hincrby $k f 5} A {hdel $k f} A {hset $k g 7}}            {g 7}
+    hdel-hincr   hash   {f 1 g 1} {A {hdel $k f} P {hincrby $k f 5} A {hset $k g 7}}            {f 5 g 7}
+    hincr-own    hash   {f 1 g 1} {A {hset $k f 100} P {hincrby $k f 5} P {hset $k g 7}}        {f 105 g 7}
+    hincr-new    hash   {}        {A {hset $k f 100} P {hincrby $k f 5} A {hset $k g 7}}        {f 105 g 7}
+    hset         hash   {f 1 g 1} {P {hset $k f 50} A {hset $k g 7}}                            {f 50 g 7}
+    hset-new     hash   {}        {P {hset $k f 50} A {hset $k g 7}}                            {f 50 g 7}
+    hset-script  hash   {f 1 g 1} {P {eval {redis.call('hset', KEYS[1], 'f', 50); redis.call('hincrby', KEYS[1], 'f', 5); redis.call('hset', KEYS[1], 'n', 1); redis.call('hset', KEYS[1], 'n', 2)} 1 $k} A {hset $k g 7}} {f 55 g 7 n 2}
+    hset-old     hash   {f 1 g 1} {P {hset $k f 50} A {hset $k f 100} A {hset $k g 7}}          {f 100 g 7}
+    hset-hdel    hash   {f 1 g 1} {P {hset $k f 50} A {hdel $k f} A {hset $k g 7}}              {g 7}
+    hdel-hset    hash   {f 1 g 1} {A {hdel $k f} P {hset $k f 50} A {hset $k g 7}}              {f 50 g 7}
+    hdel         hash   {f 1 g 1} {P {hdel $k f} A {hset $k g 7}}                               {g 7}
+    zincrby      zset   {1 f 1 g} {A {zadd $k 100 f} P {zincrby $k 5 f} A {zadd $k 7 g}}        {f 105 g 7}
+    zincr-zrem   zset   {1 f 1 g} {P {zincrby $k 5 f} A {zrem $k f} A {zadd $k 7 g}}            {g 7}
+    zadd         zset   {1 f 1 g} {P {zadd $k 50 f} A {zadd $k 7 g}}                            {f 50 g 7}
+    zadd-old     zset   {1 f 1 g} {P {zadd $k 50 f} A {zadd $k 100 f} A {zadd $k 7 g}}          {f 100 g 7}
+    zadd-zrem    zset   {1 f 1 g} {P {zadd $k 50 f} A {zrem $k f} A {zadd $k 7 g}}              {g 7}
+    zrem         zset   {1 f 1 g} {P {zrem $k f} A {zadd $k 7 g}}                               {g 7}
+    sadd         set    {f g}     {P {sadd $k x} A {sadd $k y}}                                 {f g x y}
+    sadd-srem    set    {f g}     {P {sadd $k x} A {sadd $k x} A {srem $k x} A {sadd $k y}}     {f g y}
+    srem-sadd    set    {f g}     {A {srem $k f} P {srem $k f} P {sadd $k f} A {sadd $k y}}     {f g y}
+    srem         set    {f g}     {P {srem $k f} A {sadd $k y}}                                 {g y}
+    xadd         stream {1-1 1-2} {P {xadd $k 2-1 e 1} A {xadd $k 3-1 e 1}}                     {1-1 1-2 2-1 3-1}
+    xadd-xdel    stream {1-1 1-2} {P {xadd $k 2-1 e 1} A {xadd $k 2-1 e 1} A {xdel $k 2-1} A {xadd $k 3-1 e 1}} {1-1 1-2 3-1}
+    xdel         stream {1-1 1-2} {P {xdel $k 1-1} A {xadd $k 3-1 e 1}}                         {1-2 3-1}
+}
+
+proc mma_late_make {n type k start} {
+    switch $type {
+        hash {if {$start ne {}} {$n hset $k {*}$start}}
+        zset {$n zadd $k {*}$start}
+        set {$n sadd $k {*}$start}
+        stream {foreach id $start {$n xadd $k $id e 1}}
+    }
+}
+
+proc mma_late_value {n type k} {
+    switch $type {
+        hash {set d [$n hgetall $k]}
+        zset {set d [$n zrange $k 0 -1 withscores]}
+        set {return [lsort [$n smembers $k]]}
+        stream {return [lmap x [$n xrange $k - +] {lindex $x 0}]}
+    }
+    return [concat {*}[lmap f [lsort [dict keys $d]] {list $f [dict get $d $f]}]]
+}
+
+if {[mm_net_supported]} {
+foreach restart {no rdb aof} {
+start_server {tags {"repl external:skip"} overrides {save {} active-replica no multi-master no repl-diskless-sync-delay 0}} {
+mma_mesh 2 {rreplay-pending-max-entries 10000 repl-backlog-size 10mb mm-divergence-repair no} {
+    lassign $nodes A P
+    set R [srv [expr {-$size}] client]
+    $R replicaof {*}[mm_net_addr $net 1]
+    if {$restart eq {rdb}} {
+        $P config set save "3600 1000000"
+    } elseif {$restart eq {aof}} {
+        $P config set appendonly yes
+        waitForBgrewriteaof $P
+    }
+    $P config rewrite
+
+    test "MM away: a late write applies if it is newer than the last write of its element, after a forced GC of other elements (restart $restart)" {
+        foreach {name type start seq want} $mma_late_writes {mma_late_make $A $type $name $start}
+        wait_for_condition 100 100 {[mma_equal $nodes] && [$R dbsize] == [$P dbsize]} else {fail "no convergence before the cut"}
+        after 1100
+        mm_net_cut $net {1} {0} reject
+        wait_for_condition 100 100 {[status $P master_link_status] eq {down}} else {fail "the link is up"}
+        for {set i 0} {$i < 4} {incr i} {
+            foreach {name type start seq want} $mma_late_writes {mma_lost_step $A $P $name $seq $i}
+            after 20
+        }
+        foreach n $nodes {$n config set mvcc-tombstone-max-age 2}
+        after 4500
+        foreach n $nodes {$n config set mvcc-tombstone-max-age 86400}
+        if {$restart ne {no}} {
+            restart_server 0 true false
+            set P [srv 0 client]
+            set nodes [list $A $P]
+        }
+        wait_for_condition 100 100 {[$R dbsize] == [$P dbsize] && [$R debug digest] eq [$P debug digest]} else {fail "the replica has other data"}
+        mm_net_heal $net
+        $A set enda 1
+        $P set endp 1
+        wait_for_condition 300 100 {[status $P mm_mesh_closed] == 1 && [$P exists enda] && [$A exists endp]} else {fail "the frames did not come"}
+        after 1000
+        set bad {}
+        foreach {name type start seq want} $mma_late_writes {
+            foreach n [list $A $P $R] w {A P replica} {
+                set v [mma_late_value $n $type $name]
+                if {$v ne $want} {lappend bad "$name on $w: $v, not $want"}
+            }
+        }
+        assert_equal {} $bad
+        wait_for_condition 100 100 {[status $P mm_content_digest] eq [status $A mm_content_digest] && [$R debug digest] eq [$P debug digest]} else {fail "the digests differ"}
+        foreach n $nodes {
+            assert_equal 0 [status $n mm_divergence_repairs]
+            $n debug mm-tombstone-check
+            $n debug mm-ops-check
+        }
+    }
+}
+}
+}
+}
+
 # The node with the old RDB has a GC cutoff above the writes that it lost.
 set mma_overrides {active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 mvcc-tombstone-max-age 2 save {} mm-divergence-confirm-time 2}
 start_server [list tags {"repl external:skip"} overrides $mma_overrides] {

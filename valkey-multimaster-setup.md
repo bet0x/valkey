@@ -1416,6 +1416,8 @@ In doubt, the key stays on all nodes:
   clocks of its elements before the link came back (`mvcc-tombstone-max-age` or `mvcc-tombstone-max-memory` on that
   node), and the node has no record for them. When this GC removes the clocks of a hash, set, sorted set or stream, it
   keeps a small record for the key, until all nodes have the writes. With the record, the deleted elements stay deleted.
+  The record also decides for a write that comes after the GC: it applies if it is newer than the last write or remove of
+  its own element. Without the record it must be newer than the newest element clock that the GC removed from the key.
   The records use at most half of `mvcc-tombstone-max-memory`, or 64 MB if it is 0. Above that, keys get no record, and their old elements stay
   (`mvcc_element_records_refused`). The same is true while the node is above `mvcc-tombstone-max-memory` and the writes
   are faster than the GC for more than 3 seconds. Both nodes need a version with these records.
