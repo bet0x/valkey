@@ -2867,6 +2867,83 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 }
 }
 
+# A has only a forward link to B: B is not a replica of A, as a node that lost its network to a peer whose stream it does
+# not feed. B stops (SIGSTOP) while A writes, so the last sign of B is the ACK of a write. A holds its writes one time,
+# up to 2 s after that sign. Before, the stall took the link out of the state that showed the stall: the next check found
+# B not stalled without a sign, a catch-up started, and A held its writes again each 2 s until B came back. Also a new
+# link that the kernel of B accepts, without a sign of B, does not start a new hold. After SIGCONT B is not stalled,
+# catches up, and a slow B holds the writes again.
+start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no}} {
+start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no}} {
+    set A [srv -1 client]
+    set B [srv 0 client]
+    set B_host [srv 0 host]
+    set B_port [srv 0 port]
+    foreach n [list $A $B] { $n select 9 }
+    $A replicaof add $B_host $B_port
+    wait_for_condition 300 100 {
+        [mmf_info $A active_upstream_runtime_links] == 1 && [status $A master_link_status] eq {up} &&
+        [mmf_upstream_field $A $B_port origin] ne {-}
+    } else {
+        fail "A did not connect to B"
+    }
+    $A set os:ready 1
+    wait_for_condition 100 100 {[$B get os:ready] eq {1}} else {fail "no replication"}
+
+    test {MM flow: a peer without a sign holds the client writes only once, also when only a forward link shows the stall} {
+        mmf_calm [list $A $B]
+        set pid [srv 0 pid]
+        set stalls [mmf_info $A mm_flow_peer_stalls]
+        set loglines [count_log_lines -1]
+        set n 0
+        set slow 0
+        set killed 0
+        set t0 [clock milliseconds]
+        while {[clock milliseconds] - $t0 < 500} { $A incr os:w; incr n }
+        pause_process $pid
+        set t0 [clock milliseconds]
+        while {[clock milliseconds] - $t0 < 10000} {
+            if {!$killed && [clock milliseconds] - $t0 > 6000} {
+                set killed [$A client kill addr "$B_host:$B_port" skipme yes]
+            }
+            set t [clock milliseconds]
+            $A incr os:w
+            incr n
+            if {[clock milliseconds] - $t > 300} { incr slow }
+            after 2
+        }
+        set stalled [mmf_info $A mm_flow_stalled_peers]
+        set stalls_end [mmf_info $A mm_flow_peer_stalls]
+        set log [exec tail -n +[expr {$loglines + 1}] < [srv -1 stdout]]
+        resume_process $pid
+        assert_equal 1 $slow
+        assert_morethan $killed 0
+        assert_match "*Connected multi-master peer forwarding link to $B_host:$B_port*" $log
+        assert_equal 0 [string match "*gives signs again*" $log]
+        assert_equal 1 $stalled
+        assert_equal [expr {$stalls + 1}] $stalls_end
+        wait_for_condition 200 50 {
+            [$B get os:w] == $n && [mmf_info $A mm_flow_stalled_peers] == 0 && [mmf_info $A mm_flow_holding] == 0 &&
+            [mmf_info $A mm_flow_catchup_links] == 0
+        } else {
+            fail "B did not catch up"
+        }
+        verify_log_message -1 "*gives signs again*" $loglines
+        $A config set rreplay-pending-max-entries 40
+        set sleeper [mmf_sleep 0 1.5]
+        after 100
+        set wa [mmf_writes -1 200 {incr os:q}]
+        wait_for_condition 50 20 {[mmf_info $A mm_flow_holding] == 1} else {fail "A does not hold after B came back"}
+        assert_equal 200 [mmf_read_all $wa 200]
+        $sleeper read
+        $sleeper close
+        $A config set rreplay-pending-max-entries 50000
+        wait_for_condition 100 50 {[$B get os:q] == 200} else {fail "no catch up"}
+        assert_equal 0 [mmf_info $A mm_flow_stalled_peers]
+    }
+}
+}
+
 # A and B replicate from each other through proxies. The links between them are cut for more than 2 s while A writes
 # 2100 frames (above half of rreplay-pending-max-entries and below the guard at 3/4 of it), and the proxy of B delays
 # all data by 300 ms. After the heal

@@ -1872,7 +1872,9 @@ does not allow `MULTIMASTER`. In cluster mode, each node removes the old ID at o
     also a link that gets writes only later. The node tells its peers each 500 ms in its requests. It uses the pair
     `mm-hold-stalled <IDs>`, or the field `stalled=<IDs>` on `+MMHOLD` for a peer with the capability `mm-hold-stall`.
     Thus their links to that peer do not hold for 2 more seconds. A stalled peer that gives a sign again is not
-    stalled. Thus a stopped peer holds the client writes of the mesh once, for at most about 2 seconds.
+    stalled. Without a sign, the peer stays stalled, also if a link to it connects again.
+    Thus a stopped peer holds the client writes of the mesh once, for at most about 2 seconds. This is also true for a
+    peer that a node cannot reach, for example after the node lost its network interface.
     A link that returns with a backlog is in catch-up. This is one of these links:
     - A link that connects again (a forward link, a partial sync of a peer replica).
     - A link to a peer that was stalled.

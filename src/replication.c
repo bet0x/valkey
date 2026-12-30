@@ -25656,7 +25656,8 @@ static int mmFlowCatchup(mmFlowSource *f, long long end, long long units, int ab
  * Catch-up (end >= 0: end is the end of the units of the link, units the units without ACK). A link that comes back
  * with units without ACK (cu_state 0: a new link, a link that was down, a link of a peer that was stalled; return 6 if
  * it is above a mark), or a link in state 2 whose peer sends an ACK again (return 3), has the backlog of a cut, a stall
- * or a load. Until the units of the start have their ACK and the link is below half of each mark, the marks do not hold
+ * or a load. A link that comes back while its peer is stalled holds nothing, and its catch-up starts at the first sign
+ * of the peer. Until the units of the start have their ACK and the link is below half of each mark, the marks do not hold
  * the writes: the budget of mmFlowCatchup() does (return 5 while it holds). So a backlog that takes the link many
  * seconds slows the writes and does not stop them for the time of the catch-up. With end < 0 (a replica that sends no
  * ACKs each few ms) there is no catch-up. */
@@ -25671,6 +25672,7 @@ static int mmFlowSourceLags(mmFlowSource *f, size_t size, size_t high, long long
     if (below) f->cu_above = 0;
     if (at_mark) f->cu_above = 1;
     if (end >= 0 && f->cu_state == 0 && units <= 0) f->cu_state = 2;
+    if (end >= 0 && f->cu_state == 0 && stalled) return 0;
     if (end >= 0 && f->cu_state == 0) {
         if (f->state == 2) server.mm_flow_resumes++;
         mmFlowCatchupStart(f, end, units, now);
@@ -26190,6 +26192,7 @@ typedef struct mmFlowPeer {
     char id[CONFIG_RUN_ID_SIZE + 1];
     long long heard;      /* Monotonic time (ms) of the last sign of the peer: a link note (mmFlowSource.heard), a request. */
     long long hint_until; /* Monotonic time (ms) to which a stall hint of another node about this peer counts. */
+    long long stall_heard; /* The value of heard when the peer was found stalled: no sign came after it while both are equal. */
     int linked;           /* 1 if a link of this node to the peer is up (set in each check). */
     int evidence;         /* 1 if the peer must give signs now (set in each check). */
     int stalled;          /* 1 while the peer is stalled. */
@@ -26239,13 +26242,13 @@ static int mmFlowPeerStalled(const char *id) {
 
 /* Note the link f of the peer with origin ID id for the stall check: its last sign, and if it shows that the peer must
  * give signs now (must: a peer replica that sends ACKs each few ms, or a link that lags without ACK in
- * MM_FLOW_STALL_MS). */
+ * MM_FLOW_STALL_MS, also when it does not hold the writes any more: state 2). */
 static void mmFlowPeerLink(const char *id, mmFlowSource *f, int must, long long now) {
     mmFlowPeer *p = mmFlowPeerGet(id, 1, now);
     if (p == NULL) return;
     p->linked = 1;
     if (f->heard > p->heard) p->heard = f->heard;
-    if (must || (f->state == 1 && now - f->progress > MM_FLOW_STALL_MS)) p->evidence = 1;
+    if (must || (f->state != 0 && now - f->progress > MM_FLOW_STALL_MS)) p->evidence = 1;
 }
 
 /* The peer with origin ID id gives signs again after a stall: the units of its links are a backlog of the stall, so
@@ -26284,7 +26287,11 @@ static void mmFlowLinkPeer(valkeyUpstreamRuntime *rt, const char *id) {
  * on a forward link, a request or a load notice) in MM_FLOW_STALL_MS, does not load its data, and must give signs: one
  * of its links shows it (mmFlowPeerLink()), or another node tells that the peer is stalled (a hint, mmFlowReceive()). A
  * peer that gives a sign again is not stalled. A peer without a link that is up is not stalled. The links of a stalled
- * peer do not hold the writes (mmFlowSourceLags()). */
+ * peer do not hold the writes (mmFlowSourceLags()).
+ * A stall ends only at a sign of the peer (heard passes stall_heard), not when the evidence goes: the stall itself
+ * takes the links out of the state that showed it, and a hint ends. Before, the next check found the peer not stalled,
+ * its links started a catch-up, and they held the writes for 2 s more, again and again until the peer came back. A link
+ * that connects again without a sign of the peer continues the same stall, without a new log line or count. */
 static void mmFlowPeersCheck(long long now) {
     listIter li;
     listNode *ln;
@@ -26313,10 +26320,14 @@ static void mmFlowPeersCheck(long long now) {
     for (int i = 0; i < MM_FLOW_PEERS; i++) {
         mmFlowPeer *p = &mm_flow_peers[i];
         if (p->id[0] == '\0') continue;
-        int stalled = p->linked && p->evidence && now - p->heard > MM_FLOW_STALL_MS && !mmFlowPeerLoads(p->id, now);
+        int same = p->stall_heard == p->heard;
+        int stalled = p->linked && (p->evidence || same) && now - p->heard > MM_FLOW_STALL_MS && !mmFlowPeerLoads(p->id, now);
         if (stalled && !p->stalled) {
-            serverLog(LL_WARNING, "MM flow control: peer %s gave no sign in %lld ms. It is stalled: client writes do not wait for its links.", p->id, now - p->heard);
-            server.mm_flow_peer_stalls++;
+            if (!same) {
+                serverLog(LL_WARNING, "MM flow control: peer %s gave no sign in %lld ms. It is stalled: client writes do not wait for its links.", p->id, now - p->heard);
+                server.mm_flow_peer_stalls++;
+            }
+            p->stall_heard = p->heard;
             mm_flow_stall_new = 1;
             mmRefViaLost(p->id);
         } else if (!stalled && p->stalled && p->linked) {
