@@ -7312,7 +7312,7 @@ static void mmoKeptDropsFeed(void) {
     if (server.mm_ops_keep_memory == 0 || server.unixtime - mmo.kept_log < 60) return;
     mmo.kept_log = server.unixtime;
     serverLog(LL_WARNING,
-              "The partial writes that a peer that is away can lack use more memory than multi-master-ops-keep-memory (%zu bytes): the oldest ones left the logs (mm_ops_kept_dropped %llu). A newer overwrite of the peer can remove them.",
+              "The partial writes that a peer that is away can lack use more memory than multi-master-ops-keep-memory (%zu bytes): the oldest ones left the logs (mm_ops_kept_dropped %llu). If the peer wrote a new value of such a key, only the newest write stays. A larger multi-master-ops-keep-memory keeps more of them.",
               mmoKeepLimit(), mmo.kept_dropped);
 }
 

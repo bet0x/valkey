@@ -309,7 +309,8 @@ multi-master-ops-max-entries 10000000
 # Entries of the partial write log of one key. Above it, the older half folds into a write of the full key (see note on partial writes).
 multi-master-ops-key-max-entries 100000
 # Memory in bytes of the partial writes that stay in the logs for a peer that is away, after the age or the memory limit
-# above passed them (0: none, see "A node that comes back after a long outage").
+# above passed them (0: none, see "A node that comes back after a long outage"). About 600 bytes for each key: above the
+# limit an overwrite of the peer and a lost INCR do not both stay.
 multi-master-ops-keep-memory 64mb
 # Convergence check.
 mm-divergence-confirm-time 10
@@ -1467,8 +1468,11 @@ In doubt, the key stays on all nodes:
   The nodes are then different until the repair of the divergence gives the key the value of the peer, with the delete
   and the partial write. Keep `mm-divergence-repair yes`: with `no` the difference stays, and only `mm_status` shows it.
   This occurs only for partial writes above `multi-master-ops-keep-memory` (`mm_ops_kept_dropped`): the others stay in the
-  log. If the queue of the returning node lost such a partial write too, a deleted key stays with its value, but a newer
-  overwrite of the peer (`SET`, `HSET`) replaces it, and the partial write is lost.
+  log. If the queue of the returning node lost such a partial write too, the newest write wins and the other one is lost.
+  Example: `k` is 1, one node does `SET k 100`, and the other node then does `INCRBY k 5`. Up to the limit both nodes
+  get 105. Above it they get 6: the partial write is newer, so the `SET` is lost. A log warning names the limit.
+  To choose the size, use about 600 bytes for each key that gets partial writes while a peer is away. For example,
+  1 million such keys need about 600 MB. One key uses at most 1/8 of the limit.
 - A partial write in the limit of `multi-master-ops-keep-memory` applies after the overwrite of the peer, also if its frame
   was lost: `SET k 100` on one node and a later `INCRBY k 5` on the other node give 105. All nodes need a version with this
   limit. If the tombstone GC of the peer removed the clock of a deleted key or element, or of an expired hash field, the
