@@ -2410,8 +2410,9 @@ void bgIteration_flushall(void) {
 
 
 // PUBLIC API
-void bgIteration_terminateConsistent(void) {
-    if (!bgIteration_iterationActive()) return;
+bool bgIteration_terminateConsistent(void) {
+    if (!bgIteration_iterationActive()) return false;
+    bool stopped = false;
     listIter li;
     listNode *node;
     listRewind(allIterators, &li);
@@ -2419,8 +2420,10 @@ void bgIteration_terminateConsistent(void) {
         bgIterator *it = listNodeValue(node);
         if (it->completed || it->terminated || !(it->iteration_flags & BGITERATOR_FLAG_CONSISTENT)) continue;
         bgIteratorTerminate(it);
+        stopped = true;
     }
     receiveItemsBackFromIterators(false);
+    return stopped;
 }
 
 

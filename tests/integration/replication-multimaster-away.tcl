@@ -81,9 +81,10 @@ proc mma_lost_deletes {A P net} {
 }
 
 if {[mm_net_supported]} {
-foreach {size how aof} {2 age no 3 memory yes} {
-    mma_mesh $size [list rreplay-pending-max-entries 10 appendonly $aof] {
-        test "MM away: keys that the peers deleted while a node was away stay deleted, $size nodes, tombstones removed by $how" {
+foreach {size how aof forkless} {2 age no yes 3 memory yes no} {
+    set policy [expr {$forkless ? "prefer-forkless" : "require-fork"}]
+    mma_mesh $size [list rreplay-pending-max-entries 10 appendonly $aof forkless-infrastructure-enabled $forkless forkless-policy $policy] {
+        test "MM away: keys that the peers deleted while a node was away stay deleted, $size nodes, tombstones removed by $how, $policy" {
             set A [lindex $nodes 0]
             set P [lindex $nodes end]
             set last [expr {$size-1}]
@@ -116,7 +117,20 @@ foreach {size how aof} {2 age no 3 memory yes} {
                 wait_for_condition 100 100 {[status $n mvcc_tombstones] == 0} else {fail "[status $n mvcc_tombstones] tombstones"}
             }
             assert_equal 80 [mma_count $P old*]
+            set last_save [status $P rdb_last_save_time]
+            if {$forkless} {
+                # The first save fails its check (a change without its hook), so the next one uses fork.
+                $P debug mm-snapshot pause clocks 1
+                $P debug mm-snapshot drop-hook all
+            }
             mm_net_heal $net
+            if {$forkless} {
+                wait_for_condition 300 100 {[string match "table=clocks*" [$P debug mm-snapshot status]]} else {fail "no forkless save before the removal"}
+                for {set i 0} {$i < 20} {incr i} {$P set keep:$i w}
+                $P debug mm-snapshot resume
+                wait_for_condition 100 100 {[status $P mm_snapshot_restarts] == 1} else {fail "the save did not fail"}
+                $P debug mm-snapshot drop-hook none
+            }
             wait_for_condition 600 100 {[mma_equal $nodes] && [mma_count $P new:*] == 20 && [mma_count $A new:*] == 20 && [status $P mm_away_keys_pending] == 0} else {
                 fail "no convergence: [lmap n $nodes {list [mma_count $n old*] [mma_count $n new:*] [status $n mm_digest]}]"
             }
@@ -133,10 +147,18 @@ foreach {size how aof} {2 age no 3 memory yes} {
             }
         }
 
-        test "MM away: the node saved an RDB with the keys before it removed them, $size nodes" {
+        test "MM away: the node saved an RDB with the keys before it removed them, $size nodes, $policy" {
             set files [glob -directory [lindex [$P config get dir] 1] mm-removed-*.rdb]
             assert_equal 1 [llength $files]
             assert_equal 1 [status $P mm_away_saves]
+            assert_equal 0 [status $P mm_away_save_errors]
+            if {$forkless} {
+                assert_equal 1 [status $P mm_snapshot_check_failures]
+                assert_equal $last_save [status $P rdb_last_save_time]
+                assert_equal none [status $P rdb_last_bgsave_type]
+                verify_log_message 0 "*MM merge: a thread saves an RDB*" 0
+                verify_log_message 0 "*MM merge: a child saves an RDB*" 0
+            }
             assert_match "*RDB looks OK*" [exec src/valkey-check-rdb [lindex $files 0]]
             assert_match "*122 keys read*" [exec src/valkey-check-rdb [lindex $files 0]]
         }

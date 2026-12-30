@@ -268,12 +268,19 @@ static uint64_t mmSnapSum(const char *s, size_t len) {
     return sum;
 }
 
+/* Multi-master stops the forkless save. It starts again later: a save of the node as a scheduled BGSAVE, the save before
+ * the removal of the keys that a peer deleted by its own cron (mmAwayCron()). */
+void mmSnapSaveAgain(void) {
+    server.mm_snapshot_restarts++;
+    if (!replicationMMAwaySaveAgain()) server.rdb_bgsave_scheduled = 1;
+}
+
 static void mmSnapFail(const char *what, int t, const_sds mk) {
     if (snap.failed) return;
     snap.failed = 1;
     server.mm_snapshot_check_failures++;
     server.mm_snapshot_use_fork = 1;
-    server.rdb_bgsave_scheduled = 1;
+    mmSnapSaveAgain();
     sds key = mk == NULL || server.hide_user_data_from_log ? sdsempty() : sdscatrepr(sdsnew(" key "), mk + sizeof(uint64_t), sdslen(mk) - sizeof(uint64_t));
     serverLog(LL_WARNING,
               "forkless-save: the check of the multi-master state failed: %s (table %s%.200s). The file is deleted, and a save with fork is scheduled.",
@@ -643,7 +650,7 @@ void mmSnapStart(bgIterator *it) {
 void mmSnapCancel(const char *reason) {
     if (!mm_snap_active) return;
     serverLog(LL_NOTICE, "forkless-save: the save stops and starts again later: %s", reason);
-    server.rdb_bgsave_scheduled = 1;
+    mmSnapSaveAgain();
     forklessSaveCancel();
 }
 

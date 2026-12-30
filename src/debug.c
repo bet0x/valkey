@@ -613,8 +613,6 @@ void debugCommand(client *c) {
             "    Multi-master: drop the next <count> frames of the replication stream of the primary without a process (a stream that",
             "    does not bring them), as a lost frame: from the first dropped frame on, the stream of the primary raises no data",
             "    cover until the next full sync. 0: off.",
-            "MM-FORKLESS <0|1>",
-            "    Multi-master: 1: BGSAVE and the save points can use a forkless save (forkless-policy prefer-forkless). A full sync does not.",
             "MM-SNAPSHOT <PAUSE <table> <count>|RESUME|VERIFY <0|1>|DROP-HOOK <table|all|none>|PASSED <table> <key>|STATUS>",
             "    Multi-master: control the scan of the state of the keys in a forkless save (mm_snapshot.c).",
             "MM-FRAME-REJECT <command>",
@@ -954,9 +952,6 @@ void debugCommand(client *c) {
         addReply(c, shared.ok);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "mm-snapshot") && c->argc >= 3) {
         mmSnapDebugCommand(c);
-    } else if (!strcasecmp(objectGetVal(c->argv[1]), "mm-forkless") && c->argc == 3) {
-        server.debug_mm_forkless = (atoi(objectGetVal(c->argv[2])) != 0);
-        addReply(c, shared.ok);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "mm-frame-reject") && c->argc == 3) {
         sdsfree(server.debug_mm_frame_reject);
         server.debug_mm_frame_reject = sdslen(objectGetVal(c->argv[2])) ? sdsdup(objectGetVal(c->argv[2])) : NULL;

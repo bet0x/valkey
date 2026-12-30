@@ -2965,6 +2965,7 @@ struct valkeyServer {
     unsigned long long mm_merge_filter_shared;                   /* Filtered RDBs for more than one replica (the lowest cover of each origin). */
     unsigned long long mm_merge_filter_gc_holds;                 /* GC cycles (each second) whose cutoff stopped at the cover of a replica that waits for its filtered RDB. */
     unsigned long long mm_snapshot_check_failures;               /* Forkless saves whose check of the multi-master state failed (mm_snapshot.c). */
+    unsigned long long mm_snapshot_restarts;                     /* Forkless saves that multi-master stopped and started again later. */
     int mm_snapshot_use_fork;                                    /* The next save uses fork: the check of the last forkless save failed. */
     unsigned long long mm_merge_kept_rdb_children;               /* Full syncs with merge that kept the RDB child (a small received RDB). */
     unsigned long long mm_merge_filtered;                        /* Full syncs with merge of this node from a filtered peer RDB. */
@@ -3208,7 +3209,6 @@ struct valkeyServer {
     int debug_mm_merge_load_delay; /* Multi-master debug config: ms that the load of a merge waits at its start, with events. */
     /* Multi-master debug config: this many frames of the stream of the primary are dropped without a process. */
     int debug_mm_stream_drop;
-    int debug_mm_forkless;     /* DEBUG MM-FORKLESS: a multi-master node can use a forkless BGSAVE. */
     sds debug_mm_frame_reject; /* DEBUG MM-FRAME-REJECT: the original name of a command that peer frames may not carry. */
     /* Debug config to override the failover delay (in ms). */
     int debug_cluster_failover_delay;
@@ -4480,6 +4480,7 @@ static inline int replicationMVCCHasKeyClocks(void) {
 }
 void replicationMVCCGcCron(void);
 int replicationMMAwaySaveDone(int ok);
+int replicationMMAwaySaveAgain(void);
 void replicationMMKeyMissingNote(void);
 void replicationMMKeyRemovedHere(int dbid, robj *key, robj *val);
 struct mmElemsBefore;

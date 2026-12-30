@@ -936,8 +936,7 @@ Other fields (not a complete list):
 
   The `master_<n>` line of an upstream has `replay_lag_ms` (the apply lag of its forward link).
 - `mm_forkless_frame_waits`: frames that waited for a key that a forkless save did not write yet. The link waits with
-  its frame. A multi-master node always saves with `fork()`, so this is for a plain replica of a multi-master node with
-  `forkless-policy prefer-forkless`.
+  its frame. Only with `forkless-policy prefer-forkless`.
 - `mm_forkless_claim_waits`: internal writes (a late write, a fold, a field expire) that waited in the main thread for
   such a key. The latency event is `mm-forkless-claim`.
 - `mm_link_slices`: times that a peer link or a primary link stopped its input. The stop occurs at the end of its time
@@ -2370,12 +2369,25 @@ does not allow `MULTIMASTER`. In cluster mode, each node removes the old ID at o
     to merge from it while it gets its first full sync from that upstream. A stop of the child made the peer start
     that sync again. `INFO multimaster`: `mm_merge_kept_rdb_children`.
 
-    A save without fork (`forkless-policy prefer-forkless`) is not on for multi-master yet: `BGSAVE` and the save points
-    use fork. At its end such a save checks the multi-master state of the keys. If the check fails, the node deletes the
-    file and saves with fork. `INFO multimaster`: `mm_snapshot_check_failures`.
+    A node can save without a fork: start it with `forkless-infrastructure-enabled yes` (4 bytes more for each key) and set
+    `forkless-policy prefer-forkless`. The default is `require-fork`. Then `BGSAVE`, the `save` points and the save before
+    `mm-remove-deleted-keys` removes keys use a thread. So the node does not stop for the `fork()` and needs no
+    copy-on-write memory for these saves. The RDB has the data and the multi-master state of the start of the save, as with
+    a fork.
+    - A full sync of a multi-master node, also with merge, and the AOF rewrite always fork. So plan the memory for a fork.
+    - A client that writes to a large value or to a key with a large multi-master state waits until the save has it.
+      Frames of peers wait the same way (`mm_forkless_frame_waits`).
+    - A merge, or a `FLUSHALL` or `FLUSHDB` of a peer, stops the save. It starts again later, after the merges of a restart
+      repair. `INFO multimaster`: `mm_snapshot_restarts`.
+    - At its end the save checks the multi-master state of the keys. If the check fails, the node deletes the file, writes
+      a warning in the log and saves with a fork. `INFO multimaster`: `mm_snapshot_check_failures`. It must be 0: report it
+      if it is not.
+    - A module that does not declare `VALKEYMODULE_OPTIONS_HANDLE_FORKLESS`, or a slot import, makes the save use a fork
+      (`forkless_fallbacks_module`, `forkless_fallbacks_slot_import` in `INFO`).
+    - `INFO persistence`: `rdb_last_bgsave_type` has the method of the last save.
 
     While a restart repair runs (at most 120 s from its start), the node starts no `save` point BGSAVE. It also starts
-    no automatic or scheduled AOF rewrite. The reason: each merge of the repair stops such a child, and the syncs that
+    no scheduled BGSAVE and no automatic or scheduled AOF rewrite. The reason: each merge of the repair stops such a child, and the syncs that
     the upstreams ask for in step 2 waited for it. These BGSAVEs and AOF rewrites start when the repair ends.
 
     A full sync with merge that changes the data gives the node a new replication ID and closes its replicas. It does

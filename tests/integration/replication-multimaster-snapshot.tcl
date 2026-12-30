@@ -1,4 +1,4 @@
-# The multi-master state of the keys in a forkless save (src/mm_snapshot.c). DEBUG MM-FORKLESS lets BGSAVE use it.
+# The multi-master state of the keys in a forkless save (src/mm_snapshot.c).
 # Each test takes a save with fork, then a forkless save from the same data, changes the data while the forkless save
 # is open, and compares the state of the keys in the two files.
 
@@ -88,12 +88,12 @@ proc mmf_path {} {
 }
 
 proc mmf_fork_save {to} {
-    r debug mm-forkless 0
+    r config set forkless-policy require-fork
     r bgsave
     waitForBgsave r
     assert_equal ok [s rdb_last_bgsave_status]
     file copy -force [mmf_path] $to
-    r debug mm-forkless 1
+    r config set forkless-policy prefer-forkless
 }
 
 # Start a forkless save that stops its scan in the table t after count entries.
@@ -219,17 +219,8 @@ start_server [list tags {"repl external:skip"} overrides $mmf_overrides] {
 start_server [list overrides $mmf_overrides] {
     set mmf_fork [file join [lindex [r config get dir] 1] fork.rdb]
     foreach level {0 -1} {[srv $level client] debug mm-gc-pause 1}
-    r debug mm-forkless 1
     r debug mm-snapshot verify 1
     mmf_populate 300
-
-    test {MM snapshot: without the debug switch a multi-master node saves with fork} {
-        r debug mm-forkless 0
-        r bgsave
-        assert_equal fork [s rdb_current_bgsave_type]
-        waitForBgsave r
-        r debug mm-forkless 1
-    }
 
     test {MM snapshot: the save has the state of a save with fork} {
         mmf_fork_save $mmf_fork

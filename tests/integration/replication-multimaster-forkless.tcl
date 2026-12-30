@@ -1,6 +1,6 @@
 # A forkless save writes the keys with a background thread while the node applies the frames of its peers. A frame that
 # changes a key that the save did not write yet waits for the key, runs one time, and the RDB has the data of the start
-# of the save. DEBUG MM-FORKLESS turns on the forkless BGSAVE of a multi-master node for these tests.
+# of the save.
 # The values are larger than 512 bytes: the save copies a smaller string, and its writer does not wait.
 
 set ::mmfl_origin [string repeat f 40]
@@ -66,7 +66,6 @@ proc mmfl_wait_blocked {r} {
 set mmfl_options {save {} active-replica yes multi-master yes replica-read-only no forkless-infrastructure-enabled yes forkless-policy prefer-forkless repl-diskless-sync-delay 0}
 
 start_server [list tags {"repl external:skip"} overrides $mmfl_options] {
-    r debug mm-forkless 1
     r debug mm-gc-pause 1
 
     test {MM forkless: frames to large keys during a save wait, apply one time in order, and the RDB has the data of its start} {
@@ -262,8 +261,8 @@ start_server [list tags {"repl external:skip"} overrides $mmfl_options] {
         mmfl_save_end r
     }
 
-    test {MM forkless: without DEBUG MM-FORKLESS the save of a multi-master node uses fork} {
-        r debug mm-forkless 0
+    test {MM forkless: with forkless-policy require-fork the save of a multi-master node uses fork} {
+        r config set forkless-policy require-fork
         r bgsave
         waitForBgsave r
         assert_equal fork [status r rdb_last_bgsave_type]
@@ -276,7 +275,6 @@ start_server [list overrides $mmfl_options] {
     set B [srv 0 client]
 
     test {MM forkless: the primary link and the peer links that close while a frame waits lose no write and apply none two times} {
-        $B debug mm-forkless 1
         mmfl_fill $A 8
         $B replicaof [srv -1 host] [srv -1 port]
         $A replicaof [srv 0 host] [srv 0 port]

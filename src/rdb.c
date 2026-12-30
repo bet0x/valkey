@@ -2579,9 +2579,8 @@ int isSaveInProgress(void) {
  * only when it is configured, the infrastructure is enabled, and every loaded
  * module can handle a forkless save. Otherwise fall back to a fork-based save
  * and log why, so the fallback is not silent.
- * With multi-master the save is always fork-based: the MM state of the RDB (key clocks, replay queues, progress) must
- * be from the same point in time as the keys, because a full sync merges the keys by these clocks. DEBUG MM-FORKLESS
- * turns this rule off for BGSAVE and the save points, not for a full sync (startBgsaveForReplication()). */
+ * With multi-master a forkless save has the MM state of the keys from its start (mm_snapshot.c). After a forkless save
+ * whose check failed, the next save uses fork. A full sync always uses fork (startBgsaveForReplication()). */
 int resolveBgsaveType(void) {
     if (server.forkless_policy != FORKLESS_POLICY_PREFER_FORKLESS) return RDB_BGSAVE_TYPE_FORK;
 
@@ -2593,10 +2592,6 @@ int resolveBgsaveType(void) {
         server.stat_forkless_fallbacks_module++;
         serverLog(LL_WARNING, "Falling back to fork-based save: forkless is configured but a loaded "
                               "module has not declared VALKEYMODULE_OPTIONS_HANDLE_FORKLESS");
-        return RDB_BGSAVE_TYPE_FORK;
-    }
-    if (server.active_replica && server.multi_master && !server.debug_mm_forkless) {
-        serverLog(LL_NOTICE, "Falling back to fork-based save: multi-master needs a fork-based save");
         return RDB_BGSAVE_TYPE_FORK;
     }
     if (server.active_replica && server.multi_master && server.mm_snapshot_use_fork) {
@@ -2655,7 +2650,7 @@ int rdbSaveBackground(int req, char *filename, rdbSaveInfo *rsi, int rdbflags) {
         }
         serverLog(LL_NOTICE, "Background saving started by pid %ld", (long)childpid);
         rdbRecordStartMetrics(RDB_BGSAVE_TYPE_FORK, RDB_WRITE_TARGET_DISK);
-        server.mm_snapshot_use_fork = 0;
+        if (!(rdbflags & RDBFLAGS_REPLICATION)) server.mm_snapshot_use_fork = 0;
         return C_OK;
     }
     return C_OK; /* unreached */

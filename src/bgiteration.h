@@ -334,8 +334,9 @@ void bgIteration_flushall(void);
 
 
 /* Terminates the point-in-time iterators before a flush that deletes key by key (a replayed FLUSHALL or FLUSHDB of a
- * multi-master peer).  The other iterators get each delete through bgIteration_keyDelete. */
-void bgIteration_terminateConsistent(void);
+ * multi-master peer).  The other iterators get each delete through bgIteration_keyDelete.  Returns true if it stopped
+ * an iterator. */
+bool bgIteration_terminateConsistent(void);
 
 
 /* Iteration needs to know about every SWAPDB, including ones that are not replicated (e.g. a script

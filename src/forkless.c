@@ -532,8 +532,10 @@ static void cleanupSaveInfoAndEmitEndMetrics(forklessSaveInfo *saveInfo) {
     bool success = !saveInfo->terminated && saveInfo->err_code == C_OK;
 
     /* A cancel must not count as a failed save, so skip the metrics that set
-     * lastbgsave_status (like the fork child's SIGUSR1 whitelist). */
-    if (!cancelled && saveInfo->write_target == RDB_WRITE_TARGET_DISK) {
+     * lastbgsave_status (like the fork child's SIGUSR1 whitelist). The save of a
+     * multi-master node before it removes keys is not the save of the node. */
+    int away = saveInfo->write_target == RDB_WRITE_TARGET_DISK && replicationMMAwaySaveDone(success);
+    if (!cancelled && !away && saveInfo->write_target == RDB_WRITE_TARGET_DISK) {
         rdbRecordEndMetrics(RDB_BGSAVE_TYPE_FORKLESS, saveInfo->err_code, time(NULL));
     }
     /* startSaving() fired the persistence start event in this process, so a

@@ -381,7 +381,7 @@ start_server {overrides {save {} appendonly yes appendfsync always aof-replicati
 }
 
 start_server {tags {"repl external:skip"} overrides {save {} forkless-infrastructure-enabled yes forkless-policy prefer-forkless}} {
-    test {MM merge: with multi-master a save is fork-based, also with forkless-policy prefer-forkless} {
+    test {MM merge: with multi-master a save uses forkless-policy, as without it} {
         r set mm:forkless:a 1
         r bgsave
         waitForBgsave r
@@ -392,8 +392,8 @@ start_server {tags {"repl external:skip"} overrides {save {} forkless-infrastruc
         r set mm:forkless:b 1
         r bgsave
         waitForBgsave r
-        assert_equal fork [s rdb_last_bgsave_type]
-        verify_log_message 0 "*multi-master needs a fork-based save*" 0
+        assert_equal forkless [s rdb_last_bgsave_type]
+        assert_equal 0 [s total_forks]
     }
 }
 

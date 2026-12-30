@@ -1845,8 +1845,9 @@ long long serverCron(struct aeEventLoop *eventLoop, long long id, void *clientDa
      *
      * Note: this code must be after the replicationCron() call above so
      * make sure when refactoring this file to keep this order. This is useful
-     * because we want to give priority to RDB savings for replication. */
-    if (!hasActiveSaveOrChild() && server.rdb_bgsave_scheduled &&
+     * because we want to give priority to RDB savings for replication.
+     * A multi-master restart repair defers it: each merge of the repair stops the save. */
+    if (!hasActiveSaveOrChild() && server.rdb_bgsave_scheduled && !replicationMMRestartRepairDefersChildren() &&
         (server.unixtime - server.lastbgsave_try > CONFIG_BGSAVE_RETRY_DELAY || server.lastbgsave_status == C_OK)) {
         if (rdbStartBgsave(resolveBgsaveType()) == C_OK) server.rdb_bgsave_scheduled = 0;
     }
@@ -7342,7 +7343,8 @@ static sds genMultiMasterInfoString(sds info) {
             "mvcc_element_records_refused:%llu\r\n", mvcc_ages_refused,
             "mvcc_tombstone_limit_cuts:%llu\r\n", mvcc_limit_cuts,
             "mvcc_tombstone_limit_cutoff:%llu\r\n", mvcc_limit_cutoff,
-            "mm_snapshot_check_failures:%llu\r\n", server.mm_snapshot_check_failures));
+            "mm_snapshot_check_failures:%llu\r\n", server.mm_snapshot_check_failures,
+            "mm_snapshot_restarts:%llu\r\n", server.mm_snapshot_restarts));
     info = sdscatprintf(info, "mvcc_bad_clock_frames:%llu\r\nmvcc_bad_clocks:%llu\r\n", server.mvcc_bad_clock_frames,
                         server.mvcc_bad_clocks);
     info = sdscatprintf(info, "mm_clock_ahead_refused:%llu\r\nmm_clock_ahead_held_links:%lu\r\n", server.mm_clock_ahead_refused,

@@ -518,6 +518,7 @@ static struct {
     list *found;
     list *saved;
     int saving;
+    int again;
     mstime_t retry;
     char file[128];
     unsigned long long removed_now;
@@ -12732,7 +12733,10 @@ static void mvccApplyFlush(int dbid, uint64_t ts, int delete_keys, const unsigne
         memset(all, 0xff, sizeof(all));
         slots = all;
     }
-    if (delete_keys) bgIteration_terminateConsistent();
+    if (delete_keys && bgIteration_terminateConsistent() && mmSnapNeeded()) {
+        serverLog(LL_NOTICE, "Multi-master: a flush of a peer stops the forkless save. It starts again later.");
+        mmSnapSaveAgain();
+    }
     int first = dbid < 0 ? 0 : dbid;
     int last = dbid < 0 ? server.dbnum - 1 : dbid;
     unsigned long deleted = 0;
@@ -35984,7 +35988,7 @@ int startBgsaveForReplication(int mincapa, int req, int rdbver) {
             server.stat_forkless_fallbacks_exclude_data++;
             reason = "cohort requested an RDB without keyspace data";
         } else if (server.active_replica && server.multi_master) {
-            reason = "multi-master needs a fork-based save";
+            reason = "a multi-master node needs fork for a full sync";
         } else if (req & REPLICA_REQ_MM_FILTER) {
             reason = "cohort requested a filtered multi-master RDB";
         } else if (socket_target && !(mincapa & REPLICA_CAPA_INBAND_REPL)) {
@@ -42783,22 +42787,35 @@ static void mmAwaySave(void) {
         return;
     }
     snprintf(mm_away_job.file, sizeof(mm_away_job.file), "mm-removed-%.8s-%lld.rdb", server.mm_origin_id, (long long)mstime());
-    rdbSaveInfo rsi, *rsiptr = rdbPopulateSaveInfo(&rsi);
-    int status = server.lastbgsave_status;
-    if (rdbSaveBackground(REPLICA_REQ_NONE, mm_away_job.file, rsiptr, RDBFLAGS_NONE) != C_OK) {
+    int status = server.lastbgsave_status, forkless = resolveBgsaveType() == RDB_BGSAVE_TYPE_FORKLESS, started;
+    if (forkless) {
+        started = forklessSaveToDisk(mm_away_job.file);
+    } else {
+        rdbSaveInfo rsi, *rsiptr = rdbPopulateSaveInfo(&rsi);
+        started = rdbSaveBackground(REPLICA_REQ_NONE, mm_away_job.file, rsiptr, RDBFLAGS_NONE);
+    }
+    if (started != C_OK) {
         server.lastbgsave_status = status;
         mm_away_job.save_errors++;
         mm_away_job.retry = mstime() + 60000;
         return;
     }
-    serverLog(LL_NOTICE, "MM merge: a child saves an RDB with %lu keys that the peer deleted: %s.", listLength(mm_away_job.found), mm_away_job.file);
+    serverLog(LL_NOTICE, "MM merge: %s saves an RDB with %lu keys that the peer deleted: %s.", forkless ? "a thread" : "a child", listLength(mm_away_job.found), mm_away_job.file);
     mm_away_job.saving = 1;
+    mm_away_job.again = 0;
     mm_away_job.saved = mm_away_job.found;
     mm_away_job.found = NULL;
 }
 
-/* The child of a background save to the disk ended. Return 0 if it was not the save of mmAwaySave(). Without the file
- * the keys stay, and the node tries again after one minute. */
+/* Multi-master stops a forkless save. If it is the save of mmAwaySave(), it runs again as soon as possible: return 1. */
+int replicationMMAwaySaveAgain(void) {
+    if (!mm_away_job.saving) return 0;
+    mm_away_job.again = 1;
+    return 1;
+}
+
+/* A background save to the disk (a child or a forkless save) ended. Return 0 if it was not the save of mmAwaySave().
+ * Without the file the keys stay, and the node tries again after one minute, or at once if multi-master stopped the save. */
 int replicationMMAwaySaveDone(int ok) {
     if (!mm_away_job.saving) return 0;
     mm_away_job.saving = 0;
@@ -42808,10 +42825,14 @@ int replicationMMAwaySaveDone(int ok) {
         mm_away_job.elems_removed_now = 0;
         return 1;
     }
-    mm_away_job.save_errors++;
-    mm_away_job.retry = mstime() + 60000;
-    serverLog(LL_WARNING, "MM merge: the RDB %s with the keys that the peer deleted cannot be saved. The keys stay. The next try is in 60 seconds.",
-              mm_away_job.file);
+    if (mm_away_job.again) {
+        mm_away_job.retry = 0;
+    } else {
+        mm_away_job.save_errors++;
+        mm_away_job.retry = mstime() + 60000;
+        serverLog(LL_WARNING, "MM merge: the RDB %s with the keys that the peer deleted cannot be saved. The keys stay. The next try is in 60 seconds.",
+                  mm_away_job.file);
+    }
     if (mm_away_job.saved && mm_away_job.found) {
         listJoin(mm_away_job.saved, mm_away_job.found);
         listRelease(mm_away_job.found);
@@ -42833,7 +42854,7 @@ static void mmAwayCron(long long budget) {
     if (server.loading || server.mm_merging || mm_away_job.saving || isPausedActions(PAUSE_ACTION_REPLICA)) return;
     if (server.cluster_enabled && clusterIsAnySlotExporting()) return;
     if (mm_away_job.saved == NULL) {
-        if (mstime() >= mm_away_job.retry && !hasActiveChildProcess()) mmAwaySave();
+        if (mstime() >= mm_away_job.retry && !hasActiveSaveOrChild()) mmAwaySave();
         return;
     }
     long long deadline = ustime() + budget;
@@ -44171,7 +44192,7 @@ void replicaBeforeLoadPrimaryRDB(connection *conn, int use_diskless_load) {
     if (mmSnapNeeded() && isForklessSaveInProgress()) {
         serverLog(LL_NOTICE, "Multi-master: the load of the RDB of a peer stops the forkless save. It starts again later.");
         forklessSaveCancel();
-        server.rdb_bgsave_scheduled = 1;
+        mmSnapSaveAgain();
     }
     mmLineageLoadStart();
     repl_load_cancellations = repl_handshake_cancellations;

@@ -44,6 +44,7 @@ void mmSnapTake(int table, const char *mk, size_t len);
 int mmSnapHoldsKey(const char *mk, size_t len);
 int mmSnapClientWaits(int dbid, struct serverObject *key);
 void mmSnapCancel(const char *reason);
+void mmSnapSaveAgain(void);
 int mmSnapSplit(rio *rdb, int table);
 
 int mmSnapNeeded(void);
