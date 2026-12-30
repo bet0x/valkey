@@ -250,6 +250,7 @@ static int mm_frame_clock_needed = 0;   /* The load has multi-master data of a n
 static int mm_frame_clock_known = 0;    /* The load has the frame clock: AUX mm-frame-clock or MVCCSTATE FRAME. */
 static uint64_t mm_aof_ops_floor = 0;   /* The GC floor of the last MVCCSTATE OPSFLOOR item in the AOF. */
 static uint64_t mm_aof_frame_clock = 0; /* The frame clock of the last MVCCSTATE FRAME item in the AOF. */
+static sds mm_aof_mark_key = NULL;      /* The key of the last GC mark of the AOF load (replicationMMAofAnnotation()). */
 static uint64_t mm_aof_ops_gone = 0;    /* mvcc_ages.ops_gone of the last MVCCSTATE OPSGONE item in the AOF. */
 static int mm_unshown_known = 0;        /* The load has it: AUX mm-away-unshown or MVCCSTATE UNSHOWN. */
 static int mm_ops_gone_known = 0;       /* The load has it: AUX mm-away-ages or MVCCSTATE OPSGONE. */
@@ -4708,9 +4709,54 @@ static unsigned long mvccGcMarksAuxDecode(list *aux, void (*fn)(const char *mk, 
     return bad;
 }
 
-/* Load the GC marks of an RDB (mmOpsRaiseGcMark()). */
+/* Add the origins of the GC mark of the key mk to a field mm-gcorigins-N (*buf, created if NULL): u32 length, composed key,
+ * u8 number of origins, the origins (mmOpsGcMarkOriginsPack()). A mark without a known origin is not in the field. */
+void replicationMMGcOriginsAppend(sds *buf, const char *mk, size_t len, const mmGcMarkOrigin *o, int n) {
+    if (n == 0 || (n == 1 && o[0].origin == NULL)) return;
+    uint32_t len_be = htonl((uint32_t)len);
+    char count = (char)n;
+    if (*buf == NULL) *buf = sdsempty();
+    *buf = sdscatlen(*buf, &len_be, sizeof(len_be));
+    *buf = sdscatlen(*buf, mk, len);
+    *buf = sdscatlen(*buf, &count, 1);
+    *buf = mmOpsGcMarkOriginsPack(*buf, o, n);
+}
+
+/* Decode the fields mm-gcorigins-N and call fn for each mark. An older version ignores the fields. Return the number of
+ * fields that are not valid: their marks stay without an origin. */
+static unsigned long mvccGcOriginsAuxDecode(list *aux, void (*fn)(const char *mk, size_t len, const mmGcMarkOrigin *o, int n)) {
+    if (aux == NULL) return 0;
+    unsigned long bad = 0;
+    listIter li;
+    listNode *ln;
+    listRewind(aux, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        sds blob = listNodeValue(ln);
+        size_t pos = 0, size = blob ? sdslen(blob) : 0;
+        while (pos < size) {
+            uint32_t len_be;
+            if (size - pos < sizeof(len_be)) break;
+            memcpy(&len_be, blob + pos, sizeof(len_be));
+            size_t len = ntohl(len_be), head = pos + sizeof(len_be);
+            if (len < sizeof(uint64_t) || size - head <= len) break;
+            size_t bytes = (size_t)(unsigned char)blob[head + len] * (CONFIG_RUN_ID_SIZE / 2 + sizeof(uint64_t));
+            mmGcMarkOrigin o[MM_GC_MARK_ORIGINS_MAX];
+            char ids[MM_GC_MARK_ORIGINS_MAX][CONFIG_RUN_ID_SIZE + 1];
+            if (size - head - len - 1 < bytes) break;
+            int n = mmOpsGcMarkOriginsUnpack(blob + head + len + 1, bytes, o, ids);
+            if (n == 0) break;
+            fn(blob + head, len, o, n);
+            pos = head + len + 1 + bytes;
+        }
+        if (pos != size) bad++;
+    }
+    return bad;
+}
+
+/* Load the GC marks of an RDB (mmOpsRaiseGcMark()) and their origins. */
 static void mvccLoadRdbGcMarks(const rdbSaveInfo *rsi) {
     unsigned long bad = mvccGcMarksAuxDecode(rsi ? rsi->mm_gcmarks_aux : NULL, mmOpsRaiseGcMark);
+    bad += mvccGcOriginsAuxDecode(rsi ? rsi->mm_gcorigins_aux : NULL, mmOpsRaiseGcMarkOrigins);
     if (bad) serverLog(LL_WARNING, "MM ops: %lu GC mark fields of the RDB are not valid.", bad);
 }
 
@@ -14776,7 +14822,7 @@ static unsigned long long mvccAgesLimit(void) {
  * than the GC), it makes no more records. */
 #define MVCC_AGES_ABOVE_MAX 3
 
-/* An estimate of the bytes of a GC mark of a key (mmOpsGcMark()). */
+/* An estimate of the bytes of a GC mark of a key (mmOpsGcMark()), without the list of its origins (mmOpsGcMarkBytes()). */
 #define MVCC_AGES_MARK_BYTES 128
 
 static void replicationMMOpsGoneRaise(uint64_t ts) {
@@ -14788,7 +14834,7 @@ static int mvccAgesOver(size_t more) {
     if (mvcc_ages.above > MVCC_AGES_ABOVE_MAX) return 1;
     unsigned long long count, bytes, refused;
     replicationMVCCAges(&count, &bytes, &refused);
-    return bytes + mmOpsGcMarkCount() * MVCC_AGES_MARK_BYTES + more > mvccAgesLimit();
+    return bytes + mmOpsGcMarkCount() * MVCC_AGES_MARK_BYTES + mmOpsGcMarkBytes() + more > mvccAgesLimit();
 }
 
 static long long mvccAgesBytes(const mvccAges *a) {
@@ -19451,11 +19497,25 @@ typedef struct mvccGcMarksAux {
     unsigned long id;
     sds blob;
     int n;
+    sds origins;
 } mvccGcMarksAux;
 
-/* Save the clocks of keys in AUX fields <name><N> (mm-gcmarks-N, mm-partial-N), MVCC_GC_MARKS_PER_AUX marks in each (mvccGcMarksAuxDecode()). */
+/* Save the clocks of keys in AUX fields <name><N> (mm-gcmarks-N, mm-partial-N), MVCC_GC_MARKS_PER_AUX marks in each
+ * (mvccGcMarksAuxDecode()). The origins of the marks are in the field mm-gcorigins-N. */
 static int mvccGcMarksAuxFlush(mvccGcMarksAux *ma) {
     if (ma->n == 0) return C_OK;
+    if (ma->origins) {
+        sds name = sdscatprintf(sdsempty(), "mm-gcorigins-%lu", ma->id);
+        int ret = (int)rdbSaveAuxFieldVerbatim(ma->rdb, name, sdslen(name), ma->origins, sdslen(ma->origins));
+        sdsfree(name);
+        sdsfree(ma->origins);
+        ma->origins = NULL;
+        if (ret == -1) {
+            sdsfree(ma->blob);
+            ma->blob = NULL;
+            return C_ERR;
+        }
+    }
     sds auxkey = sdscatprintf(sdsempty(), "%s%lu", ma->name, ma->id++);
     int rc = (int)rdbSaveAuxFieldVerbatim(ma->rdb, auxkey, sdslen(auxkey), ma->blob, sdslen(ma->blob));
     sdsfree(auxkey);
@@ -19478,12 +19538,19 @@ static int mvccGcMarkAuxAdd(const char *mvcc_key, size_t len, uint64_t ts, void 
     return mvccGcMarksAuxFlush(ma);
 }
 
+static int mvccGcMarkOriginsAuxAdd(const char *mvcc_key, size_t len, uint64_t ts, void *privdata) {
+    mvccGcMarksAux *ma = privdata;
+    mmGcMarkOrigin o[MM_GC_MARK_ORIGINS_MAX];
+    if (mvccRdbFilterKeepRaw(mvcc_key, len)) replicationMMGcOriginsAppend(&ma->origins, mvcc_key, len, o, mmOpsGcMarkOrigins(mvcc_key, len, o));
+    return mvccGcMarkAuxAdd(mvcc_key, len, ts, privdata);
+}
+
 /* Save the keys that can lack older writes (mvccPartialGet()) in mm-partial-N AUX fields, and the clock of the last
  * local remove in mm-removed-clock. */
 static int mvccPartialSaveRdb(rio *rdb) {
     if (mvcc_removed_clock && rdbSaveAuxFieldStrInt(rdb, "mm-removed-clock", (long long)mvcc_removed_clock) == -1) return C_ERR;
     if (mmSnapSplit(rdb, MM_SNAP_PARTIAL)) return C_OK;
-    mvccGcMarksAux ma = {rdb, "mm-partial-", 0, NULL, 0};
+    mvccGcMarksAux ma = {rdb, "mm-partial-", 0, NULL, 0, NULL};
     if (mvccPartialForEach(mvccGcMarkAuxAdd, &ma) != C_OK) return C_ERR;
     return mvccGcMarksAuxFlush(&ma);
 }
@@ -19522,8 +19589,8 @@ int replicationMVCCSaveAuxFields(rio *rdb) {
     if (rc == -1) return -1;
     mvccListAux la = {rdb, 0};
     if (!mmSnapSplit(rdb, MM_SNAP_LISTS) && mmListForEach(mvccListAuxWrite, &la) != C_OK) return -1;
-    mvccGcMarksAux ma = {rdb, "mm-gcmarks-", 0, NULL, 0};
-    if (!mmSnapSplit(rdb, MM_SNAP_MARKS) && (mmOpsGcMarksForEach(mvccGcMarkAuxAdd, &ma) != C_OK || mvccGcMarksAuxFlush(&ma) != C_OK)) return -1;
+    mvccGcMarksAux ma = {rdb, "mm-gcmarks-", 0, NULL, 0, NULL};
+    if (!mmSnapSplit(rdb, MM_SNAP_MARKS) && (mmOpsGcMarksForEach(mvccGcMarkOriginsAuxAdd, &ma) != C_OK || mvccGcMarksAuxFlush(&ma) != C_OK)) return -1;
     if (mvccPartialSaveRdb(rdb) != C_OK) return -1;
     if (mmSnapSplit(rdb, MM_SNAP_ELEMS) || server.mvcc_key_elems == NULL) return 0;
 
@@ -20926,9 +20993,14 @@ void mvccstateCommand(client *c) {
                    mvccStateClock(c->argv[j + 2], &clk, 0)) {
             sds mk = objectGetVal(c->argv[j + 1]);
             if (sdslen(mk) < sizeof(uint64_t)) break;
-            mmOpsRaiseGcMark(mk, sdslen(mk), clk);
             if (c->id == CLIENT_ID_AOF || (c->flag.primary && !server.multi_master)) mmOpsDropUntil(mk, sdslen(mk), clk);
-            if (c->id != CLIENT_ID_AOF) mvccAofOpsMark(mk, sdslen(mk));
+            mmOpsRaiseGcMark(mk, sdslen(mk), clk);
+            if (c->id != CLIENT_ID_AOF) {
+                mvccAofOpsMark(mk, sdslen(mk));
+            } else {
+                sdsfree(mm_aof_mark_key);
+                mm_aof_mark_key = sdsdup(mk);
+            }
             j += 3;
         } else if (!strcasecmp(item, "PARTIAL") && j + 2 < c->argc && sdsEncodedObject(c->argv[j + 1]) &&
                    mvccStateClock(c->argv[j + 2], &clk, 0)) {
@@ -21009,7 +21081,58 @@ static int mvccOpsRioWrite(const char *mvcc_key, size_t len, void *privdata) {
     return C_OK;
 }
 
-/* Write the GC mark of a key as an OPSMARK item (mmOpsGcMarksForEach()). With slots: only the keys of these slots. */
+/* The origins of the GC mark that is the last item before them, in annotation lines of the AOF: "#MMGC:" and
+ * mmOpsGcMarkOriginsPack() in hexadecimal. An older version skips the lines. The mark has a clock without an origin until the
+ * line with its newest clock comes (mmOpsRaiseGcMarkOrigins()): so a file that a crash cut before it gives no proof. This is
+ * the last line, and it also has the clock of the writes without an origin. */
+#define MM_AOF_GC_ORIGINS "#MMGC:"
+#define MM_AOF_GC_ORIGINS_LINE 16
+
+static int mvccGcOriginOrder(const void *a, const void *b) {
+    const mmGcMarkOrigin *x = a, *y = b;
+    if (!x->origin != !y->origin) return x->origin ? -1 : 1;
+    return x->ts < y->ts ? -1 : x->ts > y->ts;
+}
+
+static int mvccGcOriginsRioWrite(rio *aof, mmGcMarkOrigin *o, int n) {
+    qsort(o, n, sizeof(*o), mvccGcOriginOrder);
+    int ok = 1, count = n % MM_AOF_GC_ORIGINS_LINE ? n % MM_AOF_GC_ORIGINS_LINE : MM_AOF_GC_ORIGINS_LINE;
+    for (int i = 0; ok && i < n; i += count, count = MM_AOF_GC_ORIGINS_LINE) {
+        sds packed = mmOpsGcMarkOriginsPack(sdsempty(), o + i, count);
+        sds line = sdsnew(MM_AOF_GC_ORIGINS);
+        for (size_t j = 0; j < sdslen(packed); j++) line = sdscatprintf(line, "%02x", (unsigned char)packed[j]);
+        line = sdscat(line, "\r\n");
+        ok = rioWrite(aof, line, sdslen(line)) != 0;
+        sdsfree(packed);
+        sdsfree(line);
+    }
+    return ok ? C_OK : C_ERR;
+}
+
+/* An annotation line of the AOF: the origins of the last GC mark (mvccGcOriginsRioWrite()), or a line of another kind. */
+void replicationMMAofAnnotation(const char *line) {
+    size_t prefix = strlen(MM_AOF_GC_ORIGINS);
+    if (mm_aof_mark_key == NULL || strncmp(line, MM_AOF_GC_ORIGINS, prefix)) return;
+    size_t len = strcspn(line + prefix, "\r\n");
+    sds packed = sdsempty();
+    for (size_t i = 0; i + 1 < len; i += 2) {
+        char byte[3] = {line[prefix + i], line[prefix + i + 1], '\0'}, *end;
+        char c = (char)strtoul(byte, &end, 16);
+        if (*end) break;
+        packed = sdscatlen(packed, &c, 1);
+    }
+    mmGcMarkOrigin o[MM_GC_MARK_ORIGINS_MAX];
+    char ids[MM_GC_MARK_ORIGINS_MAX][CONFIG_RUN_ID_SIZE + 1];
+    int n = sdslen(packed) * 2 == len ? mmOpsGcMarkOriginsUnpack(packed, sdslen(packed), o, ids) : 0;
+    if (n)
+        mmOpsRaiseGcMarkOrigins(mm_aof_mark_key, sdslen(mm_aof_mark_key), o, n);
+    else
+        serverLog(LL_WARNING, "Multi-master: the origins of a GC mark in the AOF are not valid. The mark stays without an origin.");
+    sdsfree(packed);
+}
+
+/* Write the GC mark of a key as an OPSMARK item (mmOpsGcMarksForEach()), with its origins. With slots: only the keys of these
+ * slots, for a slot export: the target then has the mark without an origin. */
 static int mvccGcMarkRioWrite(const char *mvcc_key, size_t len, uint64_t ts, void *privdata) {
     mvccListRio *lr = privdata;
     if (lr->slots) {
@@ -21020,6 +21143,9 @@ static int mvccGcMarkRioWrite(const char *mvcc_key, size_t len, uint64_t ts, voi
     mvccStateRecordAdd(lr->r, createStringObject("OPSMARK", 7));
     mvccStateRecordAdd(lr->r, createStringObject(mvcc_key, len));
     mvccStateRecordAdd(lr->r, createStringObjectFromLongLong((long long)ts));
+    mmGcMarkOrigin o[MM_GC_MARK_ORIGINS_MAX];
+    int n = lr->slots ? 0 : mmOpsGcMarkOrigins(mvcc_key, len, o);
+    if (n > 1 || (n == 1 && o[0].origin)) return mvccStateRioWrite(lr->aof, lr->r) == C_OK ? mvccGcOriginsRioWrite(lr->aof, o, n) : C_ERR;
     if (++lr->r->keys == MVCC_STATE_KEYS_PER_RECORD && mvccStateRioWrite(lr->aof, lr->r) == C_ERR) return C_ERR;
     return C_OK;
 }
@@ -23123,21 +23249,53 @@ static void mvccFreePeerKeyElems(void) {
 
 static dict *mvcc_peer_ops = NULL;
 
+/* A GC mark of the peer (mvcc_peer_marks): the clock of its newest write, and its origins (n 0: not known). */
+typedef struct mvccPeerMark {
+    uint64_t ts;
+    int n;
+    mmGcMarkOrigin *o;
+    char ids[][CONFIG_RUN_ID_SIZE + 1];
+} mvccPeerMark;
+
 static void mvccPeerMarkAdd(const char *mk, size_t len, uint64_t ts) {
     sds k = sdsnewlen(mk, len);
-    uint64_t *v = zmalloc(sizeof(*v));
-    *v = ts;
+    mvccPeerMark *v = zcalloc(sizeof(*v));
+    v->ts = ts;
     if (dictAdd(mvcc_peer_marks, k, v) != DICT_OK) {
         sdsfree(k);
         zfree(v);
     }
 }
 
-/* The GC marks of the peer RDB of a merge (mm-gcmarks-N AUX), by composed key, decoded once. */
+/* The origins of a mark of the peer. They count only if they show the newest write of the mark. */
+static void mvccPeerMarkOrigins(const char *mk, size_t len, const mmGcMarkOrigin *o, int n) {
+    sds k = sdsnewlen(mk, len);
+    dictEntry *de = dictFind(mvcc_peer_marks, k);
+    sdsfree(k);
+    uint64_t top = 0;
+    for (int i = 0; i < n; i++)
+        if (o[i].ts > top) top = o[i].ts;
+    mvccPeerMark *v = de ? dictGetVal(de) : NULL;
+    if (v == NULL || v->n || v->ts != top) return;
+    size_t ids = (size_t)n * (CONFIG_RUN_ID_SIZE + 1), align = sizeof(uint64_t) - 1, at = (sizeof(*v) + ids + align) & ~align;
+    v = zrealloc(v, at + n * sizeof(*o));
+    v->n = n;
+    v->o = (mmGcMarkOrigin *)((char *)v + at);
+    for (int i = 0; i < n; i++) {
+        if (o[i].origin) memcpy(v->ids[i], o[i].origin, CONFIG_RUN_ID_SIZE + 1);
+        v->o[i] = (mmGcMarkOrigin){o[i].origin ? v->ids[i] : NULL, o[i].ts};
+    }
+    dictSetVal(mvcc_peer_marks, de, v);
+}
+
+/* The GC marks of the peer RDB of a merge (mm-gcmarks-N and mm-gcorigins-N AUX), by composed key, decoded once. The origins
+ * need the marks first (mvccPeerMarkOrigins()). */
 static void mvccBuildPeerMarks(const rdbSaveInfo *rsi) {
     if (mvcc_peer_marks != NULL || rsi == NULL || rsi->mm_gcmarks_aux == NULL) return;
     mvcc_peer_marks = dictCreate(&sdsKeyHeapPointerValueDictType);
-    if (mvccGcMarksAuxDecode(rsi ? rsi->mm_gcmarks_aux : NULL, mvccPeerMarkAdd)) serverLog(LL_WARNING, "MM merge: some GC marks of the peer RDB are not valid.");
+    unsigned long bad = mvccGcMarksAuxDecode(rsi->mm_gcmarks_aux, mvccPeerMarkAdd);
+    bad += mvccGcOriginsAuxDecode(rsi->mm_gcorigins_aux, mvccPeerMarkOrigins);
+    if (bad) serverLog(LL_WARNING, "MM merge: some GC marks of the peer RDB are not valid.");
 }
 
 /* After the merge: the merged values hold the writes of the peer marks too, so the local marks take them. */
@@ -23152,7 +23310,11 @@ static void mvccMergeGcMarksEnd(void) {
         uint64_t dbid_be;
         memcpy(&dbid_be, mk, sizeof(dbid_be));
         mmOpsMergeNotePeerKey((int)ntohu64(dbid_be), mk + sizeof(uint64_t), sdslen(mk) - sizeof(uint64_t));
-        mmOpsRaiseGcMark(mk, sdslen(mk), *(uint64_t *)dictGetVal(de));
+        mvccPeerMark *mark = dictGetVal(de);
+        if (mark->n)
+            mmOpsRaiseGcMarkOrigins(mk, sdslen(mk), mark->o, mark->n);
+        else
+            mmOpsRaiseGcMark(mk, sdslen(mk), mark->ts);
         replicationMMOpMark(mk, *(uint64_t *)dictGetVal(de));
     }
     dictReleaseIterator(di);

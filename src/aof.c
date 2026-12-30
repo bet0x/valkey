@@ -3012,6 +3012,7 @@ int loadSingleAppendOnlyFile(char *filename, aof_file_type type, int integrity, 
                 break;
             }
             if (verify_crc) rctx.crc = crc64(rctx.crc, (unsigned char *)buf, strlen(buf));
+            replicationMMAofAnnotation(buf);
             if (verify && !strncmp(buf, AOF_HDR_V1, strlen(AOF_HDR_V1))) {
                 /* The server never writes a header inside a block. If there is one, drop
                  * the rest of the buffered block and continue from the file, since the

@@ -142,6 +142,19 @@ int mmOpsMergeJoinKey(int dbid, const char *name, size_t len);
 void mmOpsMergeJoinAll(void (*fn)(const char *mk, size_t len));
 void mmOpsRaiseGcMark(const char *mvcc_key, size_t len, uint64_t ts);
 uint64_t mmOpsGcMark(const char *mvcc_key, size_t len);
+
+/* An origin of a GC mark (NULL: not known), with the clock of its newest partial write that left the log of the key. */
+typedef struct mmGcMarkOrigin {
+    const char *origin;
+    uint64_t ts;
+} mmGcMarkOrigin;
+#define MM_GC_MARK_ORIGINS_MAX 64
+int mmOpsGcMarkOrigins(const char *mvcc_key, size_t len, mmGcMarkOrigin *o);
+void mmOpsRaiseGcMarkOrigins(const char *mvcc_key, size_t len, const mmGcMarkOrigin *o, int n);
+size_t mmOpsGcMarkBytes(void);
+sds mmOpsGcMarkOriginsPack(sds out, const mmGcMarkOrigin *o, int n);
+int mmOpsGcMarkOriginsUnpack(const char *p, size_t len, mmGcMarkOrigin *o, char (*ids)[CONFIG_RUN_ID_SIZE + 1]);
+uint64_t mmOpsSnapMark(dictEntry *de, mmGcMarkOrigin *o, int *n);
 unsigned long mmOpsGcMarkCount(void);
 void mmOpsNoteInDoubt(robj *key, uint64_t ts);
 int mmOpsGcMarksForEach(int (*fn)(const char *mvcc_key, size_t len, uint64_t ts, void *privdata), void *privdata);

@@ -84,6 +84,7 @@ static struct {
     size_t cursor[MM_SNAP_TABLES];
     int paused[MM_SNAP_TABLES];
     sds buf[MM_SNAP_TABLES];
+    sds origins; /* The mm-gcorigins field of the marks in buf. */
     int table;
     dict *done;
     uint64_t *filter; /* A bit for each key of done (mmSnapFilterBit()). */
@@ -235,11 +236,21 @@ rio *mmSnapWriterKeyRio(mmSnapWriter *w, rio *rdb, int **cur_db) {
 }
 
 /* The data of a table has the format of its AUX fields: one field for the clocks, marks and partial keys, else a sequence
- * of [u32 length][field]. */
+ * of [u32 length][field]. The data of the marks is [u32 length][field of the marks][field of their origins]. */
 static int mmSnapWriteFields(mmSnapWriter *w, rio *out, int t, sds data) {
     static const char *prefix[MM_SNAP_TABLES] = {"mm-ops-", "mvcc-kc-", "mm-list-", "mm-gcmarks-", "mm-partial-", "mvcc-elems-"};
     char name[64];
     if (t == MM_SNAP_CLOCKS && w->kc_compat) return rdbSaveMVCCKeyClocksCompat(out, data, &w->id[t]);
+    if (t == MM_SNAP_MARKS) {
+        uint32_t marks_be;
+        memcpy(&marks_be, data, sizeof(marks_be));
+        size_t marks = ntohl(marks_be), origins = sdslen(data) - sizeof(marks_be) - marks;
+        char *p = data + sizeof(marks_be);
+        int len = snprintf(name, sizeof(name), "%s%lu", prefix[t], w->id[t]);
+        if (rdbSaveAuxFieldVerbatim(out, name, len, p, marks) == -1) return C_ERR;
+        len = snprintf(name, sizeof(name), "mm-gcorigins-%lu", w->id[t]++);
+        return origins && rdbSaveAuxFieldVerbatim(out, name, len, p + marks, origins) == -1 ? C_ERR : C_OK;
+    }
     if (t == MM_SNAP_CLOCKS || t == MM_SNAP_MARKS || t == MM_SNAP_PARTIAL) {
         int len = snprintf(name, sizeof(name), "%s%lu", prefix[t], w->id[t]++);
         ssize_t rc = t == MM_SNAP_CLOCKS ? rdbSaveAuxField(out, name, len, data, sdslen(data))
@@ -279,6 +290,8 @@ int mmSnapWriterItem(mmSnapWriter *w, rio *rdb, int *cur_db, void *ptr) {
 
 /* ---- The main thread: encode ---- */
 
+void replicationMMGcOriginsAppend(sds *buf, const char *mk, size_t len, const mmGcMarkOrigin *o, int n);
+
 static void mmSnapSend(int t, sds data, int end) {
     mmSnapItem *item = zmalloc(sizeof(*item));
     *item = (mmSnapItem){t, end, data};
@@ -288,6 +301,15 @@ static void mmSnapSend(int t, sds data, int end) {
 
 static void mmSnapFlushBuf(int t) {
     if (snap.buf[t] == NULL || sdslen(snap.buf[t]) == 0) return;
+    if (t == MM_SNAP_MARKS) {
+        uint32_t len_be = htonl((uint32_t)sdslen(snap.buf[t]));
+        sds data = sdscatsds(sdsnewlen(&len_be, sizeof(len_be)), snap.buf[t]);
+        if (snap.origins) data = sdscatsds(data, snap.origins);
+        sdsfree(snap.origins);
+        sdsfree(snap.buf[t]);
+        snap.origins = NULL;
+        snap.buf[t] = data;
+    }
     mmSnapSend(t, snap.buf[t], 0);
     snap.buf[t] = NULL;
 }
@@ -368,15 +390,23 @@ static size_t mmSnapWeight(int t, dictEntry *de) {
     return t == MM_SNAP_ELEMS ? replicationMMElemsSnapWeight(dictGetVal(de)) : 0;
 }
 
-/* Add the entry de of a table with small entries to the batch *buf. */
-static void mmSnapAppendSmall(int t, dictEntry *de, sds *buf) {
+/* Add the entry de of a table with small entries to the batch *buf, and the origins of a mark to *origins. */
+static void mmSnapAppendSmall(int t, dictEntry *de, sds *buf, sds *origins) {
     if (t == MM_SNAP_CLOCKS) {
         replicationMMKeyClockSnapAppend(buf, de);
         return;
     }
     sds mk = dictGetKey(de);
     uint32_t len_be = htonl((uint32_t)sdslen(mk));
-    uint64_t ts_be = htonu64(dictGetUnsignedIntegerVal(de));
+    uint64_t ts_be;
+    if (t == MM_SNAP_MARKS) {
+        mmGcMarkOrigin o[MM_GC_MARK_ORIGINS_MAX];
+        int n;
+        ts_be = htonu64(mmOpsSnapMark(de, o, &n));
+        replicationMMGcOriginsAppend(origins, mk, sdslen(mk), o, n);
+    } else {
+        ts_be = htonu64(dictGetUnsignedIntegerVal(de));
+    }
     *buf = sdscatlen(*buf, &len_be, sizeof(len_be));
     *buf = sdscatlen(*buf, mk, sdslen(mk));
     *buf = sdscatlen(*buf, &ts_be, sizeof(ts_be));
@@ -400,8 +430,16 @@ static void mmSnapCapture(int t, dictEntry *de, int steps, int keep) {
     if (t == MM_SNAP_CLOCKS || t == MM_SNAP_MARKS || t == MM_SNAP_PARTIAL) {
         if (snap.buf[t] == NULL) snap.buf[t] = sdsempty();
         size_t before = sdslen(snap.buf[t]);
-        mmSnapAppendSmall(t, de, &snap.buf[t]);
-        mmSnapVerify(t, dictGetKey(de), snap.buf[t] + before, sdslen(snap.buf[t]) - before);
+        sds origins = NULL;
+        mmSnapAppendSmall(t, de, &snap.buf[t], &origins);
+        if (snap_debug.sums[t]) {
+            sds state = sdsnewlen(snap.buf[t] + before, sdslen(snap.buf[t]) - before);
+            if (origins) state = sdscatsds(state, origins);
+            mmSnapVerify(t, dictGetKey(de), state, sdslen(state));
+            sdsfree(state);
+        }
+        if (origins) snap.origins = sdscatsds(snap.origins ? snap.origins : sdsempty(), origins);
+        sdsfree(origins);
         if (sdslen(snap.buf[t]) >= MM_SNAP_BATCH_BYTES) mmSnapFlushBuf(t);
         return;
     }
@@ -724,6 +762,8 @@ void mmSnapEnd(void) {
         if (snap_debug.sums[t]) dictRelease(snap_debug.sums[t]);
         snap_debug.sums[t] = NULL;
     }
+    sdsfree(snap.origins);
+    snap.origins = NULL;
     freeDictAsync(snap.done);
     snap.done = NULL;
     zfree(snap.filter);
@@ -798,7 +838,10 @@ static void mmSnapVerifyStart(int t) {
     while ((de = dictNext(di)) != NULL) {
         int small = t == MM_SNAP_CLOCKS || t == MM_SNAP_MARKS || t == MM_SNAP_PARTIAL;
         sds out = small ? sdsempty() : mmSnapEncodeAll(mmSnapEncoderOf(t, de));
-        if (small) mmSnapAppendSmall(t, de, &out);
+        sds origins = NULL;
+        if (small) mmSnapAppendSmall(t, de, &out, &origins);
+        if (origins) out = sdscatsds(out, origins);
+        sdsfree(origins);
         sds mk = sdsdup(dictGetKey(de));
         dictAdd(snap_debug.sums[t], mk, NULL);
         dictSetUnsignedIntegerVal(dictFind(snap_debug.sums[t], mk), mmSnapSum(out, out ? sdslen(out) : 0));

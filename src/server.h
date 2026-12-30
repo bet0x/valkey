@@ -2148,6 +2148,7 @@ typedef struct rdbSaveInfo {
     list *mm_list_aux;                             /* mm-list-N AUX values (sds): u32 length, key, list state (mm_list.c). */
     list *mm_ops_aux;                              /* mm-ops-N AUX values (sds): u32 length, key, log of partial writes (mm_ops.c). */
     uint64_t mm_ops_floor;                         /* mm-ops-floor AUX value: the GC floor of the logs of partial writes. */
+    list *mm_gcorigins_aux;                        /* mm-gcorigins-N AUX values (sds): the origins of the GC marks. */
     list *mm_gcmarks_aux;                          /* mm-gcmarks-N AUX values (sds): the GC marks of the keys (mm_ops.c). */
     list *mm_partial_aux;                          /* mm-partial-N AUX values (sds): the keys that can lack older writes (mvccPartialGet()). */
     int mm_away_elems;                             /* There is an mm-away-elems AUX value (replicationMMAwayElemsAux()). */
@@ -4333,6 +4334,7 @@ void replicationMMPeerNodesLoad(const rdbSaveInfo *rsi);
 sds replicationMMSlotAppliedAux(void);
 void replicationMMClusterApplyRdb(const rdbSaveInfo *rsi);
 void replicationMMAofFeed(void);
+void replicationMMAofAnnotation(const char *line);
 int replicationMMRewriteAof(rio *aof);
 void replicationMMAofBaseLoaded(const rdbSaveInfo *rsi);
 void replicationMMFrameClockFloor(void);

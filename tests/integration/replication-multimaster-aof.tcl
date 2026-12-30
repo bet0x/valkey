@@ -1506,3 +1506,35 @@ start_server {tags {"repl external:skip"} overrides {save {} appendonly yes acti
         assert_morethan_equal [status r mm_frame_clock] 1797903936731200
     }
 }
+
+# A GC mark names its origin by an index in a table with 63 origins. The marks of removed nodes fill it here (their
+# lines come from an AOF). When the keys of these marks are gone, a new origin gets an index.
+start_server {tags {"repl external:skip"} overrides {active-replica yes multi-master yes replica-read-only no appendonly yes save {} aof-use-rdb-preamble no}} {
+    test {MM AOF: the origins of GC marks that no key uses any more do not fill the table of the origins} {
+        waitForBgrewriteaof r
+        r set first 1
+        set cmd {{args} {
+            set out "*[llength $args]\r\n"
+            foreach a $args {append out "\$[string length $a]\r\n$a\r\n"}
+            return $out
+        }}
+        set now [clock microseconds]
+        set data {}
+        for {set i 1} {$i <= 63} {incr i} {
+            append data [apply $cmd SET old:$i 1] [apply $cmd MVCCSTATE OPSMARK [binary format Wa* 9 old:$i] $now]
+            append data "#MMGC:[string repeat [format %02x $i] 20][format %016llx $now]\r\n"
+        }
+        set fp [open [file join [lindex [r config get dir] 1] appendonlydir [lindex [regexp -inline {file (\S+incr.aof)} [exec cat {*}[glob [lindex [r config get dir] 1]/appendonlydir/*.manifest]]] 1]] a]
+        fconfigure $fp -translation binary
+        puts -nonewline $fp $data
+        close $fp
+        r debug loadaof
+        assert_equal "[string repeat 3f 20] $now" [lindex [r debug mm-gc-mark old:63] 0]
+        for {set i 1} {$i <= 62} {incr i} {r del old:$i}
+        wait_for_condition 100 100 {[status r mm_ops_gc_marks] == 1} else {fail "[status r mm_ops_gc_marks] marks"}
+        r incr new
+        r debug mm-ops-gc [expr {[clock microseconds] + 1000}]
+        assert_match "[status r mm_origin_id] *" [lindex [r debug mm-gc-mark new] 0]
+        assert_equal "[string repeat 3f 20] $now" [lindex [r debug mm-gc-mark old:63] 0]
+    }
+}

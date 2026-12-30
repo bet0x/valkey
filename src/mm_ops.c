@@ -233,6 +233,9 @@ static struct {
     dict *keys;
     dict *merge;
     dict *merge_marks;
+    char (*mark_origins)[CONFIG_RUN_ID_SIZE + 1]; /* The origins of the GC marks (MMO_MARK_PACKED): index 1 is the first. */
+    int mark_norigins;
+    uint64_t mark_used; /* The indexes of mark_origins that the current scan of the marks found, or that a mark got since. */
     dict *tbs;
     int applying;
     mmoSaved *wrap;
@@ -316,8 +319,11 @@ static struct {
     unsigned long long tb_gen;
 } mmo = {.hold_timer = -1, .rewind_direct = 1};
 
-static void mmoMarkRaise(const char *mk, size_t len, uint64_t ts);
-static void mmoMarkRaiseIn(dict **marks, const char *mk, size_t len, uint64_t ts);
+static void mmoMarkRaise(const char *mk, size_t len, const char *tie_break, uint64_t ts);
+static void mmoMarkRaiseIn(dict **marks, const char *mk, size_t len, const char *tie_break, uint64_t ts);
+static void mmoMarkRaiseGone(mmoKey *k, sds mk, size_t n);
+static void mmoMarkRaiseEntries(mmoKey *k, sds mk, size_t n);
+static uint64_t mmoMarkTs(dictEntry *de);
 static void mmoMergeMarksEnd(uint64_t floor);
 static void mmoMarkGc(long long deadline, int dbid, const unsigned char *slots);
 static void mmoMarkDropVictims(list *victims);
@@ -336,6 +342,47 @@ static dictType mmoTbDictType = {
     .hashFunction = dictSdsHash,
     .keyCompare = dictSdsKeyCompare,
     .entryDestructor = mmoTbEntryFree,
+};
+
+/* A GC mark (mmo.marks, mmo.merge_marks) tells for each origin the clock of the newest partial write that left the log of the
+ * key. Its value in the table is:
+ * - a clock without the two high bits: no origin is known (a floor, an RDB or AOF of an older version)
+ * - MMO_MARK_PACKED: one origin, as its index in mmo.mark_origins (6 bits, not 0) and its clock (56 bits)
+ * - MMO_MARK_PACKED and MMO_MARK_LIST: the address of an mmoMarkList. The index 0 is the writes without a known origin.
+ * A clock that has no room gives a mark without an origin, and an origin that has no room the index 0. */
+#define MMO_MARK_PACKED (1ULL << 63)
+#define MMO_MARK_LIST (1ULL << 62)
+#define MMO_MARK_TS_BITS 56
+#define MMO_MARK_ORIGINS 63
+
+typedef struct mmoMarkList {
+    uint64_t n;
+    uint64_t o[];
+} mmoMarkList;
+
+static _Atomic long long mmo_mark_bytes; /* The bytes of the lists of the marks: the lazy free thread can free a table. */
+
+static mmoMarkList *mmoMarkListOf(uint64_t v) {
+    return (v & MMO_MARK_PACKED) && (v & MMO_MARK_LIST) ? (mmoMarkList *)(uintptr_t)(v & ~(MMO_MARK_PACKED | MMO_MARK_LIST)) : NULL;
+}
+
+static void mmoMarkListFree(uint64_t v) {
+    mmoMarkList *l = mmoMarkListOf(v);
+    if (l == NULL) return;
+    atomic_fetch_sub_explicit(&mmo_mark_bytes, (long long)zmalloc_size(l), memory_order_relaxed);
+    zfree(l);
+}
+
+static void mmoMarkEntryFree(void *entry) {
+    mmoMarkListFree(dictGetUnsignedIntegerVal((dictEntry *)entry));
+    mmoTbEntryFree(entry);
+}
+
+static dictType mmoMarkDictType = {
+    .entryGetKey = dictEntryGetKey,
+    .hashFunction = dictSdsHash,
+    .keyCompare = dictSdsKeyCompare,
+    .entryDestructor = mmoMarkEntryFree,
 };
 
 /* The shared copy of a tie-break, with one more reference. All entries of an origin use one copy. */
@@ -5714,7 +5761,7 @@ void mmOpsFlushed(int dbid, const unsigned char *slots, int lazy) {
     mmSnapCancel("a flush");
     if (lazy && dbid == -1 && slots == NULL && mmo.marks && dictSize(mmo.marks) && mmoAllDbsEmpty()) {
         dict *marks = mmo.marks;
-        mmo.marks = dictCreate(&mmoTbDictType);
+        mmo.marks = dictCreate(&mmoMarkDictType);
         mmo.marks_cursor = 0;
         if (freeDictAsync(marks)) mmo.lazy_frees++;
     } else {
@@ -5840,7 +5887,7 @@ static int mmoClearLazy(void) {
     if (freeMemAsync(mmoClearJobFree, job, effort)) mmo.lazy_frees++;
     if (mmo.marks) {
         dict *marks = mmo.marks;
-        mmo.marks = dictCreate(&mmoTbDictType);
+        mmo.marks = dictCreate(&mmoMarkDictType);
         if (freeDictAsync(marks)) mmo.lazy_frees++;
     }
     mmoClearLogs();
@@ -6388,10 +6435,7 @@ static void mmoMergeTake(mmoKey *k, sds mk) {
     replicationMMMergeSaveKey(mk);
     mmSnapBefore(MM_SNAP_OPS, mk);
     size_t n, pos = mmoFirstNotOlder(k, mmOpsKeyFloor(mk, sdslen(mk), mmo.merge_floor));
-    if (pos && mmoEntriesGone(k, mk, pos))
-        mmoMarkRaiseIn(&mmo.marks, mk, sdslen(mk), mmoAt(k, pos - 1)->ts);
-    else if (pos)
-        mmoMarkRaise(mk, sdslen(mk), mmoAt(k, pos - 1)->ts);
+    if (pos) mmoMarkRaiseGone(k, mk, pos);
     mmoEntry **e = mmoUndoTail(k, pos, 1, 0, NULL, 0, &n);
     for (size_t i = 0; i < n; i++) e[i]->flags |= MMO_LOCAL_KEPT;
     mmoMergeKeep(mk, sdslen(mk), e, n);
@@ -6630,8 +6674,8 @@ int mmOpsMergePeerKey(int dbid, const char *name, size_t len, robj **valp, long 
     size_t first = 0;
     while (first < n && e[first]->ts < floor) first++;
     sds mk = mmoComposeKey(dbid, name, len);
-    if (first) mmoMarkRaiseIn(&mmo.merge_marks, mk, sdslen(mk), e[first - 1]->ts);
     for (size_t i = 0; i < first; i++) {
+        mmoMarkRaiseIn(&mmo.merge_marks, mk, sdslen(mk), e[i]->tb, e[i]->ts);
         replicationMMAwayOpNote(mk, e[i]->kind == MMO_STRING ? NULL : e[i]->elem, e[i]->ts, e[i]->tb);
         mmoEntryFree(e[i]);
     }
@@ -6760,7 +6804,7 @@ unsigned long mmOpsMergeEnd(uint64_t floor) {
         size_t mn = m->n;
         uint64_t kfloor = floor ? mmOpsKeyFloor(dictGetKey(de), sdslen(dictGetKey(de)), m->merge_peer ? floor : mmo.merge_floor) : 0;
         if (floor && m->local_base) kfloor = m->local_base;
-        if (keep_floor && m->merge_peer && floor > mmo.merge_floor) mmoMarkRaise(dictGetKey(de), sdslen(dictGetKey(de)), floor - 1);
+        if (keep_floor && m->merge_peer && floor > mmo.merge_floor) mmoMarkRaise(dictGetKey(de), sdslen(dictGetKey(de)), NULL, floor - 1);
         mmoKeyEmpty(m, 0);
         mmoSeq seq = {0};
         if (mn) {
@@ -6790,16 +6834,16 @@ unsigned long mmOpsMergeEnd(uint64_t floor) {
                 if (!(en->flags & MMO_LOCAL_KEPT)) changes++;
                 mmoRun(k, en, &seq);
                 if (replicationMMOpGone(dictGetKey(de), en->elem, en->ts, en->tb))
-                    mmoMarkRaiseIn(&mmo.marks, dictGetKey(de), sdslen(dictGetKey(de)), en->ts);
+                    mmoMarkRaiseIn(&mmo.marks, dictGetKey(de), sdslen(dictGetKey(de)), en->tb, en->ts);
                 else
-                    mmoMarkRaise(dictGetKey(de), sdslen(dictGetKey(de)), en->ts);
+                    mmoMarkRaise(dictGetKey(de), sdslen(dictGetKey(de)), en->tb, en->ts);
                 mmoEntryFree(en);
                 applied++;
                 replicationMMMergeYield(1);
                 continue;
             }
             if (en->ts < kfloor || !mmoFresh(k, en)) {
-                if (en->ts < kfloor) mmoMarkRaise(dictGetKey(de), sdslen(dictGetKey(de)), en->ts);
+                if (en->ts < kfloor) mmoMarkRaise(dictGetKey(de), sdslen(dictGetKey(de)), en->tb, en->ts);
                 mmoEntryFree(en);
                 replicationMMMergeYield(1);
                 continue;
@@ -6830,28 +6874,133 @@ unsigned long mmOpsMergeEnd(uint64_t floor) {
  * GC, or the floor of a merge), so the value holds a write that no log has. A merge of a key without a log on both
  * sides uses it: if the mark of one side is newer than the GC floor of the other side, the other side can miss that
  * write, and the side with the higher floor gives the value (mvccMergeFloorCmp() in replication.c). */
-static void mmoMarkRaise(const char *mk, size_t len, uint64_t ts) {
-    mmoMarkRaiseIn(&mmo.marks, mk, len, ts);
+static void mmoMarkRaise(const char *mk, size_t len, const char *tie_break, uint64_t ts) {
+    mmoMarkRaiseIn(&mmo.marks, mk, len, tie_break, ts);
     sds key = sdsnewlen(mk, len);
     replicationMMOpMark(key, ts);
     sdsfree(key);
 }
 
-/* Raise the mark of a composed key in the dict *marks (created if NULL) to ts. */
-static void mmoMarkRaiseIn(dict **marks, const char *mk, size_t len, uint64_t ts) {
+/* Raise the mark of the key (composed key mk) for the origin of each of the first n entries of its log k. */
+static void mmoMarkRaiseEntries(mmoKey *k, sds mk, size_t n) {
+    sds last = NULL;
+    for (size_t i = n; i-- > 0;) {
+        mmoEntry *en = mmoAt(k, i);
+        if (en->tb == last) continue;
+        last = en->tb;
+        mmoMarkRaiseIn(&mmo.marks, mk, sdslen(mk), en->tb, en->ts);
+    }
+}
+
+/* The first n entries of the log k leave it, and their writes stay in the value. */
+static void mmoMarkRaiseGone(mmoKey *k, sds mk, size_t n) {
+    int noted = mmoEntriesGone(k, mk, n);
+    mmoMarkRaiseEntries(k, mk, n);
+    if (!noted) replicationMMOpMark(mk, mmoAt(k, n - 1)->ts);
+}
+
+/* The index of the origin of a tie-break ("<origin>:<replay id>", also of a fold "~<origin>") in mmo.mark_origins, 0 if
+ * it has none or if the table is full. An empty name is a free index (mmoMarkOriginsFree()). */
+static int mmoMarkOrigin(const char *tie_break) {
+    if (tie_break == NULL) return 0;
+    if (*tie_break == '~') tie_break++;
+    for (int i = 0; i < CONFIG_RUN_ID_SIZE; i++)
+        if (!isxdigit((unsigned char)tie_break[i])) return 0;
+    int at = mmo.mark_norigins;
+    for (int i = 0; i < mmo.mark_norigins; i++) {
+        if (!strncasecmp(mmo.mark_origins[i], tie_break, CONFIG_RUN_ID_SIZE)) return i + 1;
+        if (mmo.mark_origins[i][0] == '\0' && at == mmo.mark_norigins) at = i;
+    }
+    if (at == MMO_MARK_ORIGINS) return 0;
+    if (mmo.mark_origins == NULL) mmo.mark_origins = zmalloc(sizeof(*mmo.mark_origins) * MMO_MARK_ORIGINS);
+    memcpy(mmo.mark_origins[at], tie_break, CONFIG_RUN_ID_SIZE);
+    mmo.mark_origins[at][CONFIG_RUN_ID_SIZE] = '\0';
+    if (at == mmo.mark_norigins) mmo.mark_norigins++;
+    return at + 1;
+}
+
+/* A full scan of the marks (mmoMarkGc()) found that they use only these indexes (bit i: the index i): the others are free
+ * for new origins, so the origins of removed nodes do not fill the table. Not while a merge has marks in another table. */
+static void mmoMarkOriginsFree(uint64_t used) {
+    if (mmo.merge_marks) return;
+    for (int i = 0; i < mmo.mark_norigins; i++)
+        if (!(used >> (i + 1) & 1)) mmo.mark_origins[i][0] = '\0';
+    while (mmo.mark_norigins && mmo.mark_origins[mmo.mark_norigins - 1][0] == '\0') mmo.mark_norigins--;
+}
+
+/* The indexes of the origins of a mark value and their clocks (at most MMO_MARK_ORIGINS + 1). Return their number. */
+static int mmoMarkRead(uint64_t v, int *idx, uint64_t *ts) {
+    if (v == 0) return 0;
+    uint64_t mask = (1ULL << MMO_MARK_TS_BITS) - 1;
+    mmoMarkList *l = mmoMarkListOf(v);
+    if (l == NULL) {
+        idx[0] = v & MMO_MARK_PACKED ? (int)(v >> MMO_MARK_TS_BITS & MMO_MARK_ORIGINS) : 0;
+        ts[0] = v & MMO_MARK_PACKED ? v & mask : v;
+        return 1;
+    }
+    for (uint64_t i = 0; i < l->n; i++) {
+        idx[i] = (int)(l->o[i] >> MMO_MARK_TS_BITS & MMO_MARK_ORIGINS);
+        ts[i] = l->o[i] & mask;
+    }
+    return (int)l->n;
+}
+
+/* The mark value of n origins. It can be a new list. A scan that runs can have passed the key, so the indexes count as used
+ * for it (mmo.mark_used). */
+static uint64_t mmoMarkMake(const int *idx, const uint64_t *ts, int n) {
+    uint64_t top = 0;
+    for (int i = 0; i < n; i++) {
+        if (ts[i] > top) top = ts[i];
+        mmo.mark_used |= 1ULL << idx[i];
+    }
+    if (top >> MMO_MARK_TS_BITS || (n == 1 && idx[0] == 0)) return top;
+    if (n == 1) return MMO_MARK_PACKED | (uint64_t)idx[0] << MMO_MARK_TS_BITS | ts[0];
+    mmoMarkList *l = zmalloc(sizeof(*l) + sizeof(uint64_t) * n);
+    atomic_fetch_add_explicit(&mmo_mark_bytes, (long long)zmalloc_size(l), memory_order_relaxed);
+    l->n = n;
+    for (int i = 0; i < n; i++) l->o[i] = (uint64_t)idx[i] << MMO_MARK_TS_BITS | ts[i];
+    return MMO_MARK_PACKED | MMO_MARK_LIST | (uint64_t)(uintptr_t)l;
+}
+
+/* The newest clock of a mark. */
+static uint64_t mmoMarkTs(dictEntry *de) {
+    int idx[MMO_MARK_ORIGINS + 1];
+    uint64_t ts[MMO_MARK_ORIGINS + 1], top = 0;
+    int n = mmoMarkRead(dictGetUnsignedIntegerVal(de), idx, ts);
+    for (int i = 0; i < n; i++)
+        if (ts[i] > top) top = ts[i];
+    return top;
+}
+
+/* Raise the mark of a composed key in the dict *marks (created if NULL) to ts for the origin of tie_break (NULL: not
+ * known). A clock without an origin that the mark already has with an origin is that write. */
+static void mmoMarkRaiseIn(dict **marks, const char *mk, size_t len, const char *tie_break, uint64_t ts) {
     if (ts == 0) return;
-    if (*marks == NULL) *marks = dictCreate(&mmoTbDictType);
+    if (*marks == NULL) *marks = dictCreate(&mmoMarkDictType);
+    int idx[MMO_MARK_ORIGINS + 1], origin = mmoMarkOrigin(tie_break), at = -1;
+    uint64_t clocks[MMO_MARK_ORIGINS + 1];
     sds key = sdsnewlen(mk, len);
-    if (marks == &mmo.marks) mmSnapBefore(MM_SNAP_MARKS, key);
     dictEntry *de = dictFind(*marks, key);
+    int n = de ? mmoMarkRead(dictGetUnsignedIntegerVal(de), idx, clocks) : 0;
+    for (int i = 0; i < n; i++) {
+        if (idx[i] == origin) at = i;
+        if ((idx[i] == origin && clocks[i] >= ts) || (origin == 0 && clocks[i] == ts)) {
+            sdsfree(key);
+            return;
+        }
+    }
+    if (marks == &mmo.marks) mmSnapBefore(MM_SNAP_MARKS, key);
+    if (at < 0) at = n++;
+    idx[at] = origin;
+    clocks[at] = ts;
     if (de) {
         sdsfree(key);
-        if (dictGetUnsignedIntegerVal(de) >= ts) return;
+        mmoMarkListFree(dictGetUnsignedIntegerVal(de));
     } else {
         dictAdd(*marks, key, NULL);
         de = dictFind(*marks, key);
     }
-    dictSetUnsignedIntegerVal(de, ts);
+    dictSetUnsignedIntegerVal(de, mmoMarkMake(idx, clocks, n));
 }
 
 /* The end of a merge (mmOpsMergeEnd()): the GC marks of this node take the marks of the peer entries that
@@ -6864,7 +7013,13 @@ static void mmoMergeMarksEnd(uint64_t floor) {
     if (floor) {
         dictIterator *di = dictGetIterator(marks);
         dictEntry *de;
-        while ((de = dictNext(di)) != NULL) mmoMarkRaise(dictGetKey(de), sdslen(dictGetKey(de)), dictGetUnsignedIntegerVal(de));
+        while ((de = dictNext(di)) != NULL) {
+            int idx[MMO_MARK_ORIGINS + 1];
+            uint64_t ts[MMO_MARK_ORIGINS + 1];
+            int n = mmoMarkRead(dictGetUnsignedIntegerVal(de), idx, ts);
+            for (int i = 0; i < n; i++)
+                mmoMarkRaise(dictGetKey(de), sdslen(dictGetKey(de)), idx[i] ? mmo.mark_origins[idx[i] - 1] : NULL, ts[i]);
+        }
         dictReleaseIterator(di);
     }
     dictRelease(marks);
@@ -6873,7 +7028,100 @@ static void mmoMergeMarksEnd(uint64_t floor) {
 /* Raise the GC mark of a key to a mark from an RDB, an AOF, the primary or a merge. The record of the key does not change:
  * from the first three it comes with its own clock of the partial writes (replicationMMOpMark()). */
 void mmOpsRaiseGcMark(const char *mvcc_key, size_t len, uint64_t ts) {
-    mmoMarkRaiseIn(&mmo.marks, mvcc_key, len, ts);
+    mmoMarkRaiseIn(&mmo.marks, mvcc_key, len, NULL, ts);
+}
+
+/* The origins of a mark that came with the clock of its newest write (mmOpsRaiseGcMark()): they tell all its writes, so
+ * the clock without an origin goes. */
+void mmOpsRaiseGcMarkOrigins(const char *mvcc_key, size_t len, const mmGcMarkOrigin *o, int n) {
+    uint64_t top = 0;
+    for (int i = 0; i < n; i++)
+        if (o[i].ts > top) top = o[i].ts;
+    if (top == 0) return;
+    sds key = sdsnewlen(mvcc_key, len);
+    dictEntry *de = mmo.marks ? dictFind(mmo.marks, key) : NULL;
+    if (de) {
+        int idx[MMO_MARK_ORIGINS + 1], m = 0;
+        uint64_t ts[MMO_MARK_ORIGINS + 1];
+        int have = mmoMarkRead(dictGetUnsignedIntegerVal(de), idx, ts);
+        for (int i = 0; i < have; i++) {
+            if (idx[i] == 0 && ts[i] == top) continue;
+            idx[m] = idx[i];
+            ts[m++] = ts[i];
+        }
+        if (m < have) {
+            mmSnapBefore(MM_SNAP_MARKS, key);
+            mmoMarkListFree(dictGetUnsignedIntegerVal(de));
+            dictSetUnsignedIntegerVal(de, m ? mmoMarkMake(idx, ts, m) : 0);
+        }
+    }
+    sdsfree(key);
+    for (int i = 0; i < n; i++) mmoMarkRaiseIn(&mmo.marks, mvcc_key, len, o[i].origin, o[i].ts);
+}
+
+static int mmoMarkOriginsOf(uint64_t v, mmGcMarkOrigin *o) {
+    int idx[MMO_MARK_ORIGINS + 1];
+    uint64_t ts[MMO_MARK_ORIGINS + 1];
+    int n = mmoMarkRead(v, idx, ts);
+    for (int i = 0; i < n; i++) o[i] = (mmGcMarkOrigin){idx[i] ? mmo.mark_origins[idx[i] - 1] : NULL, ts[i]};
+    return n;
+}
+
+/* The origins of the GC mark of a key (at most MM_GC_MARK_ORIGINS_MAX), each with the clock of its newest write that left
+ * the log. Return their number, 0 without a mark. */
+int mmOpsGcMarkOrigins(const char *mvcc_key, size_t len, mmGcMarkOrigin *o) {
+    if (mmo.marks == NULL) return 0;
+    sds mk = sdsnewlen(mvcc_key, len);
+    dictEntry *de = dictFind(mmo.marks, mk);
+    sdsfree(mk);
+    return de ? mmoMarkOriginsOf(dictGetUnsignedIntegerVal(de), o) : 0;
+}
+
+/* The origins of a GC mark in an RDB and an AOF: for each origin the 20 bytes of its ID (0: not known) and its clock
+ * (u64, big endian). Add them to out. */
+sds mmOpsGcMarkOriginsPack(sds out, const mmGcMarkOrigin *o, int n) {
+    for (int i = 0; i < n; i++) {
+        unsigned char id[CONFIG_RUN_ID_SIZE / 2] = {0};
+        for (int j = 0; o[i].origin && j < CONFIG_RUN_ID_SIZE; j++) {
+            char c = o[i].origin[j];
+            id[j / 2] = (unsigned char)(id[j / 2] << 4 | (isdigit((unsigned char)c) ? c - '0' : tolower((unsigned char)c) - 'a' + 10));
+        }
+        uint64_t ts_be = htonu64(o[i].ts);
+        out = sdscatlen(out, id, sizeof(id));
+        out = sdscatlen(out, &ts_be, sizeof(ts_be));
+    }
+    return out;
+}
+
+/* Read them (o: at most MM_GC_MARK_ORIGINS_MAX, ids: the memory of their names). Return their number, 0 if not valid. */
+int mmOpsGcMarkOriginsUnpack(const char *p, size_t len, mmGcMarkOrigin *o, char (*ids)[CONFIG_RUN_ID_SIZE + 1]) {
+    size_t one = CONFIG_RUN_ID_SIZE / 2 + sizeof(uint64_t);
+    if (len == 0 || len % one || len / one > MM_GC_MARK_ORIGINS_MAX) return 0;
+    int n = (int)(len / one);
+    for (int i = 0; i < n; i++, p += one) {
+        int known = 0;
+        uint64_t ts_be;
+        for (int j = 0; j < CONFIG_RUN_ID_SIZE / 2; j++) {
+            snprintf(ids[i] + 2 * j, 3, "%02x", (unsigned char)p[j]);
+            if (p[j]) known = 1;
+        }
+        memcpy(&ts_be, p + CONFIG_RUN_ID_SIZE / 2, sizeof(ts_be));
+        o[i] = (mmGcMarkOrigin){known ? ids[i] : NULL, ntohu64(ts_be)};
+        if (o[i].ts > MVCC_CLOCK_MAX) return 0;
+    }
+    return n;
+}
+
+/* The bytes of the GC marks with more than one origin, more than those of a mark with one. */
+size_t mmOpsGcMarkBytes(void) {
+    long long bytes = atomic_load_explicit(&mmo_mark_bytes, memory_order_relaxed);
+    return bytes > 0 ? (size_t)bytes : 0;
+}
+
+/* A forkless save (mm_snapshot.c): the clock and the origins of an entry of the table of the marks. */
+uint64_t mmOpsSnapMark(dictEntry *de, mmGcMarkOrigin *o, int *n) {
+    *n = mmoMarkOriginsOf(dictGetUnsignedIntegerVal(de), o);
+    return mmoMarkTs(de);
 }
 
 /* The GC mark of a key, 0 if it has none. */
@@ -6882,7 +7130,7 @@ uint64_t mmOpsGcMark(const char *mvcc_key, size_t len) {
     sds mk = sdsnewlen(mvcc_key, len);
     dictEntry *de = dictFind(mmo.marks, mk);
     sdsfree(mk);
-    return de ? dictGetUnsignedIntegerVal(de) : 0;
+    return de ? mmoMarkTs(de) : 0;
 }
 
 /* A delete or an overwrite of a peer with the clock ts does not apply to key: the value has a newer partial write that
@@ -6910,7 +7158,7 @@ int mmOpsGcMarksForEach(int (*fn)(const char *mvcc_key, size_t len, uint64_t ts,
     dictEntry *de;
     while (ret == C_OK && (de = dictNext(di)) != NULL) {
         sds mk = dictGetKey(de);
-        ret = fn(mk, sdslen(mk), dictGetUnsignedIntegerVal(de), privdata);
+        ret = fn(mk, sdslen(mk), mmoMarkTs(de), privdata);
     }
     dictReleaseIterator(di);
     return ret;
@@ -6921,7 +7169,15 @@ typedef struct mmoMarkScan {
     int dbid;
     const unsigned char *slots;
     list *victims;
+    uint64_t used;
 } mmoMarkScan;
+
+static void mmoMarkScanUsed(mmoMarkScan *ms, dictEntry *de) {
+    int idx[MMO_MARK_ORIGINS + 1];
+    uint64_t ts[MMO_MARK_ORIGINS + 1];
+    int n = mmoMarkRead(dictGetUnsignedIntegerVal(de), idx, ts);
+    for (int i = 0; i < n; i++) ms->used |= 1ULL << idx[i];
+}
 
 /* A mark goes when its key does not exist (a merge then has no value of this side to keep), when it is older than
  * mvcc-tombstone-max-age (not while a node that is away can lack the write, replicationMMOpMarkStays(), and not a mark
@@ -6931,13 +7187,19 @@ static void mmoMarkScanOne(void *privdata, void *entry) {
     dictEntry *de = entry;
     sds mk = dictGetKey(de);
     int dbid = mmoComposedDb(mk, sdslen(mk));
-    uint64_t ts = dictGetUnsignedIntegerVal(de);
+    uint64_t ts = mmoMarkTs(de);
     int old = ts < ms->age && !replicationMMOpMarkStays(ts), drop = dbid < 0;
     if (old && ts >= mmo.gc_floor && mmoFindComposed(mk, sdslen(mk))) old = 0;
-    if (!drop && !old && ms->dbid != -2 && ms->dbid != -1 && ms->dbid != dbid) return;
+    if (!drop && !old && ms->dbid != -2 && ms->dbid != -1 && ms->dbid != dbid) {
+        mmoMarkScanUsed(ms, de);
+        return;
+    }
     if (!drop && !old && ms->slots) {
         int slot = (int)keyHashSlot(mk + sizeof(uint64_t), (int)(sdslen(mk) - sizeof(uint64_t)));
-        if (!((ms->slots[slot >> 3] >> (slot & 7)) & 1)) return;
+        if (!((ms->slots[slot >> 3] >> (slot & 7)) & 1)) {
+            mmoMarkScanUsed(ms, de);
+            return;
+        }
     }
     if (!drop) {
         sds name = sdsnewlen(mk + sizeof(uint64_t), sdslen(mk) - sizeof(uint64_t));
@@ -6945,7 +7207,10 @@ static void mmoMarkScanOne(void *privdata, void *entry) {
         sdsfree(name);
         if (old && !drop) replicationMMOpMarkGone(ts);
     }
-    if (drop || old) listAddNodeTail(ms->victims, sdsdup(mk));
+    if (drop || old)
+        listAddNodeTail(ms->victims, sdsdup(mk));
+    else
+        mmoMarkScanUsed(ms, de);
 }
 
 static void mmoMarkDropVictims(list *victims) {
@@ -6962,21 +7227,29 @@ static void mmoMarkDropVictims(list *victims) {
 
 /* Remove the marks of keys that do not exist and the marks older than the age limit, until the deadline (0: a full
  * scan). dbid -2 is each database; else only the keys of the database (-1: all) and of the slots (NULL: all) that do
- * not exist (a flush). */
+ * not exist (a flush). The end of a full scan frees the origins that no mark uses. */
 static void mmoMarkGc(long long deadline, int dbid, const unsigned char *slots) {
-    if (mmo.marks == NULL || dictSize(mmo.marks) == 0) return;
+    if (mmo.marks == NULL || dictSize(mmo.marks) == 0) {
+        mmoMarkOriginsFree(0);
+        return;
+    }
     long long now = ustime();
     uint64_t age = 0;
     if (dbid == -2 && server.mvcc_tombstone_max_age > 0 && server.mvcc_tombstone_max_age < now / 1000000)
         age = (uint64_t)(now - server.mvcc_tombstone_max_age * 1000000);
-    mmoMarkScan ms = {age, dbid, slots, listCreate()};
+    mmoMarkScan ms = {age, dbid, slots, listCreate(), 0};
     unsigned long cursor = deadline ? mmo.marks_cursor : 0;
+    if (deadline && cursor == 0) mmo.mark_used = 0;
     for (unsigned long i = 1;; i++) {
         cursor = hashtableScan(mmo.marks, cursor, mmoMarkScanOne, &ms);
         if (cursor == 0 || (deadline && (i & 15) == 0 && ustime() >= deadline)) break;
     }
-    if (deadline) mmo.marks_cursor = cursor;
     mmoMarkDropVictims(ms.victims);
+    if (deadline) {
+        mmo.marks_cursor = cursor;
+        mmo.mark_used |= ms.used;
+    }
+    if (cursor == 0) mmoMarkOriginsFree(deadline ? mmo.mark_used : ms.used);
 }
 
 /* forced: the cutoff of the age and the memory limit. The entries from cutoff to forced are those that a node that is
@@ -7010,10 +7283,7 @@ static void mmoKeepDrop(sds mk, mmoKey *k, size_t n) {
     uint64_t ts = mmoAt(k, n - 1)->ts;
     while (n) {
         size_t drop = n < MMO_GC_CHUNK ? n : MMO_GC_CHUNK;
-        if (mmoEntriesGone(k, mk, drop))
-            mmoMarkRaiseIn(&mmo.marks, mk, sdslen(mk), mmoAt(k, drop - 1)->ts);
-        else
-            mmoMarkRaise(mk, sdslen(mk), mmoAt(k, drop - 1)->ts);
+        mmoMarkRaiseGone(k, mk, drop);
         mmoDropPrefix(k, drop);
         mmo.gc_removed += drop;
         mmo.kept_dropped += drop;
@@ -7109,11 +7379,15 @@ size_t mmOpsHeldBytes(void) {
     return mmo.held_bytes;
 }
 
-/* A plain replica: its primary removed the entries of the log of a key up to the clock ts (mmoKeepDrop()). */
+/* A plain replica: its primary removed the entries of the log of a key up to the clock ts (mmoKeepDrop()). The mark of the
+ * key gets their origins. */
 void mmOpsDropUntil(const char *mvcc_key, size_t len, uint64_t ts) {
     mmoKey *k = mmoFindComposed(mvcc_key, len);
     size_t n = k ? mmoFirstNotOlder(k, ts + 1) : 0;
     if (n == 0) return;
+    sds mk = sdsnewlen(mvcc_key, len);
+    mmoMarkRaiseEntries(k, mk, n);
+    sdsfree(mk);
     mmoDropPrefix(k, n);
     mmo.gc_removed += n;
     mmoKeyDropIfEmpty(k);
@@ -7147,10 +7421,7 @@ static void mmoGcKey(mmoGcCtx *gc, sds mk, mmoKey *k) {
         }
         size_t drop = 0;
         while (drop < k->n && drop < MMO_GC_CHUNK && mmoAt(k, drop)->ts < gc->cutoff) drop++;
-        if (mmoEntriesGone(k, mk, drop))
-            mmoMarkRaiseIn(&mmo.marks, mk, sdslen(mk), mmoAt(k, drop - 1)->ts);
-        else
-            mmoMarkRaise(mk, sdslen(mk), mmoAt(k, drop - 1)->ts);
+        mmoMarkRaiseGone(k, mk, drop);
         mmoDropPrefix(k, drop);
         mmo.gc_removed += drop;
         removed += drop;

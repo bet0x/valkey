@@ -236,6 +236,10 @@ start_server [list overrides $mms_overrides] {
     set ::mms_total 0
 
     test {MM save: two nodes get one full sync with merge without a fork, under writes of all nodes} {
+        $A incr marked
+        $A debug mm-ops-gc [expr {[clock microseconds] + 1000}]
+        set mark [$A debug mm-gc-mark marked]
+        assert_match "[status $A mm_origin_id] *" [lindex $mark 0]
         mms_fill $A $n
         foreach r [list $A $B $C] {for {set i 0} {$i < 10} {incr i} {mms_round $r $n}}
         $A config set repl-diskless-sync-delay 1
@@ -254,6 +258,7 @@ start_server [list overrides $mms_overrides] {
         assert_equal 0 [status $A mm_snapshot_check_failures]
         foreach r [list $B $C] {
             wait_for_condition 200 100 {[status $r master_link_status] eq {up}} else {fail "no sync"}
+            assert_equal $mark [$r debug mm-gc-mark marked]
         }
         mms_wait_files_gone $A
         $A replicaof add [srv -1 host] [srv -1 port]

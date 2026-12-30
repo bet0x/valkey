@@ -1572,6 +1572,11 @@ void rdbFreeSaveInfo(rdbSaveInfo *rsi) {
         listRelease(rsi->mm_ops_aux);
         rsi->mm_ops_aux = NULL;
     }
+    if (rsi->mm_gcorigins_aux) {
+        listSetFreeMethod(rsi->mm_gcorigins_aux, sdsfreeVoid);
+        listRelease(rsi->mm_gcorigins_aux);
+        rsi->mm_gcorigins_aux = NULL;
+    }
     if (rsi->mm_gcmarks_aux) {
         listSetFreeMethod(rsi->mm_gcmarks_aux, sdsfreeVoid);
         listRelease(rsi->mm_gcmarks_aux);
@@ -4760,6 +4765,11 @@ static int rdbLoadAuxFieldInfo(rdbSaveInfo *rsi, robj *auxkey, robj *auxval) {
         if (rsi) {
             if (rsi->mm_gcmarks_aux == NULL) rsi->mm_gcmarks_aux = listCreate();
             listAddNodeTail(rsi->mm_gcmarks_aux, sdsdup(objectGetVal(auxval)));
+        }
+    } else if (!strncasecmp(objectGetVal(auxkey), "mm-gcorigins-", 13)) {
+        if (rsi) {
+            if (rsi->mm_gcorigins_aux == NULL) rsi->mm_gcorigins_aux = listCreate();
+            listAddNodeTail(rsi->mm_gcorigins_aux, sdsdup(objectGetVal(auxval)));
         }
     } else if (!strncasecmp(objectGetVal(auxkey), "mm-partial-", 11)) {
         if (rsi) {

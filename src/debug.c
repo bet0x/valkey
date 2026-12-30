@@ -28,6 +28,7 @@
  */
 
 #include "server.h"
+#include "mm_ops.h"
 #include "mm_snapshot.h"
 #include "ordered_index.h"
 #include "util.h"
@@ -560,6 +561,8 @@ void debugCommand(client *c) {
             "SLOTMIGRATION MM-NO-APPLIED <0|1>",
             "    Multi-master: when set to 1, the target of a slot migration does not announce CAPA mm-applied and refuses",
             "    MVCCSTATE APPLIED, as a node of an older version.",
+            "MM-GC-MARK <key>",
+            "    The GC mark of a key: for each origin (- if not known) the clock of its newest partial write that left the log.",
             "MM-GC-PAUSE <0|1>",
             "    Multi-master: when set to 1, the old MVCC state (tombstones) is not removed. The progress clocks still move.",
             "MM-SWITCH-OLDEST <0|1>",
@@ -784,6 +787,14 @@ void debugCommand(client *c) {
         }
         server.debug_cluster_failover_epoch = epoch;
         addReply(c, shared.ok);
+    } else if (!strcasecmp(objectGetVal(c->argv[1]), "mm-gc-mark") && c->argc == 3) {
+        mmGcMarkOrigin o[MM_GC_MARK_ORIGINS_MAX];
+        uint64_t dbid_be = htonu64((uint64_t)c->db->id);
+        sds mk = sdscatsds(sdsnewlen(&dbid_be, sizeof(dbid_be)), objectGetVal(c->argv[2]));
+        int n = mmOpsGcMarkOrigins(mk, sdslen(mk), o);
+        sdsfree(mk);
+        addReplyArrayLen(c, n);
+        for (int i = 0; i < n; i++) addReplyBulkSds(c, sdscatprintf(sdsempty(), "%s %llu", o[i].origin ? o[i].origin : "-", (unsigned long long)o[i].ts));
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "mm-gc-pause") && c->argc == 3) {
         server.debug_mm_gc_pause = (atoi(objectGetVal(c->argv[2])) != 0);
         addReply(c, shared.ok);
