@@ -221,6 +221,7 @@ start_server {overrides {save {}}} {
             fail "nodeA did not accumulate pending replay frames while non-primary peer was down"
         }
 
+        $nodeA config rewrite
         $nodeA save
         restart_server -2 true false
         set nodeA [srv -2 client]
