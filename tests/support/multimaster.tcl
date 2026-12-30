@@ -114,10 +114,16 @@ proc mm_net_links {net i j} {
 }
 
 # Fail if a node has a replication link (its primary, a configured upstream or a replica) that does not go through a proxy of the network.
+# A one-time sync of a merge has no port in INFO: wait for its end first.
 proc mm_net_assert_via_proxy {net} {
     set proxy_ports {}
     foreach node $net { lappend proxy_ports [dict get $node proxy_port] }
     foreach node $net {
+        wait_for_condition 100 100 {
+            ![string match "*,port=0,state=*" [[dict get $node client] info replication]]
+        } else {
+            fail "a one-time sync from node [dict get $node level] does not end"
+        }
         set info [[dict get $node client] info replication multimaster]
         set ports {}
         if {[regexp {\r\nmaster_port:([0-9]+)} $info -> p]} { lappend ports $p }
