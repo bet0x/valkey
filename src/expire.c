@@ -163,7 +163,9 @@ void expireScanCallback(void *privdata, void *entry, int didx) {
 }
 
 /* Expires up to `max_entries` fields from a hash with volatile fields.
- * Sets `has_more_expired_entries` if more remain. Updates stats. */
+ * Sets `has_more_expired_entries` if more remain. Updates stats.
+ * A key that a point-in-time forkless save did not write yet goes to the save first, and its fields expire in a later
+ * cycle: a change before that gives the key a newer epoch, and the save then leaves the key out of the RDB. */
 void fieldExpireScanCallback(void *privdata, void *volaKey, int didx) {
     expireScanData *data = privdata;
     robj *o = volaKey;
@@ -174,7 +176,7 @@ void fieldExpireScanCallback(void *privdata, void *volaKey, int didx) {
     data->sampled++;
 
     if (bgIteration_isEntryInuse(o)) return;
-    if (replicationMMRules() && bgIteration_expediteKey(data->db->id, objectGetKey(o))) return;
+    if (bgIteration_expediteKey(data->db->id, objectGetKey(o))) return;
 
     mstime_t now = server.mstime;
     size_t expired_fields = dbReclaimExpiredFields(o, data->db, now, data->max_entries, didx);

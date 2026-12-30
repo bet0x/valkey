@@ -479,6 +479,29 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
     }
 }
 
+# The active expire of hash fields changes keys that no command names. A key that the save did not write yet must go to
+# the RDB before the change: else the save skips it, and the RDB does not have the key.
+start_server {overrides {forkless-infrastructure-enabled yes forkless-policy prefer-forkless save ""}} {
+    test "forkless bgsave contains the hashes whose fields expire during the save" {
+        r debug set-active-expire 0
+        r eval {for i = 1, 6000 do redis.call('hset', 'h:' .. i, 'c', i, 't', 1) redis.call('hpexpire', 'h:' .. i, 1, 'fields', 1, 't') end} 0
+        r config set rdb-key-save-delay 1000
+        r bgsave
+        assert_equal 1 [s rdb_bgsave_in_progress]
+        set expired [s expired_fields]
+        r debug set-active-expire 1
+        # The expire and the save start at the same end of the table: give the expire time to come in front of the save.
+        after 1000
+        assert_morethan [s expired_fields] [expr {$expired + 100}]
+        r config set rdb-key-save-delay 0
+        waitForBgsave r
+        assert_equal {forkless ok} [list [s rdb_last_bgsave_type] [s rdb_last_bgsave_status]]
+        r debug reload nosave
+        assert_equal 6000 [r dbsize]
+        assert_equal {} [r eval {local bad = {} for i = 1, 6000 do if redis.call('hget', 'h:' .. i, 'c') ~= tostring(i) then bad[#bad + 1] = i end end return bad} 0]
+    } {} {needs:debug}
+}
+
 start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
     test "forkless bgsave contains expired keys from when save started" {
         
