@@ -58,6 +58,7 @@
 #include "throttle_repl.h"
 #include "util.h"
 #include "forkless.h"
+#include "mm_snapshot.h"
 
 #include "eval.h"
 #include "bgiteration.h"
@@ -7340,7 +7341,8 @@ static sds genMultiMasterInfoString(sds info) {
             "mvcc_element_record_bytes:%llu\r\n", mvcc_ages_bytes,
             "mvcc_element_records_refused:%llu\r\n", mvcc_ages_refused,
             "mvcc_tombstone_limit_cuts:%llu\r\n", mvcc_limit_cuts,
-            "mvcc_tombstone_limit_cutoff:%llu\r\n", mvcc_limit_cutoff));
+            "mvcc_tombstone_limit_cutoff:%llu\r\n", mvcc_limit_cutoff,
+            "mm_snapshot_check_failures:%llu\r\n", server.mm_snapshot_check_failures));
     info = sdscatprintf(info, "mvcc_bad_clock_frames:%llu\r\nmvcc_bad_clocks:%llu\r\n", server.mvcc_bad_clock_frames,
                         server.mvcc_bad_clocks);
     info = sdscatprintf(info, "mm_clock_ahead_refused:%llu\r\nmm_clock_ahead_held_links:%lu\r\n", server.mm_clock_ahead_refused,
@@ -8553,6 +8555,7 @@ int serverFork(int purpose) {
          * memory resources are low.
          */
         server.in_fork_child = purpose;
+        mm_snap_active = 0;
         setupChildSignalHandlers();
         setOOMScoreAdj(CONFIG_OOM_BGCHILD);
         updateDictResizePolicy();

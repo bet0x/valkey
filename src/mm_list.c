@@ -18,6 +18,7 @@
 #include "server.h"
 #include "cluster.h"
 #include "mm_list.h"
+#include "mm_snapshot.h"
 
 #define MML_STEP (1ULL << 20)
 #define MML_BASE (1ULL << 62)
@@ -1238,6 +1239,7 @@ static int mmlComposedDb(const char *mk, size_t len) {
 }
 
 static mmListState *mmlFindState(sds mk) {
+    mmSnapBeforeAccess(MM_SNAP_LISTS, mk);
     if (mml.states == NULL) return NULL;
     dictEntry *de = dictFind(mml.states, mk);
     return de ? dictGetVal(de) : NULL;
@@ -1519,12 +1521,14 @@ int mmListIsNative(int dbid, robj *key) {
 }
 
 static void mmlDropState(sds mk) {
+    mmSnapBefore(MM_SNAP_LISTS, mk);
     if (mml.pending) dictDelete(mml.pending, mk);
     dictDelete(mml.states, mk);
 }
 
 void mmListDropSlots(const unsigned char *slots) {
     if (mml.states == NULL || slots == NULL) return;
+    mmSnapCancel("the node drops the list states of slots");
     dictIterator *di = dictGetSafeIterator(mml.states);
     dictEntry *de;
     while ((de = dictNext(di)) != NULL) {
@@ -1549,6 +1553,7 @@ static void mmlTableFreeAsync(dict **d, dictType *type) {
  * that frees only memory, the counters of their IDs and tombstones go to 0 now, their terms leave the digest of the
  * node in one step (replicationMMDigestDropLists()) and the epoch terms are computed again (mmEpochListsCleared()). */
 void mmListClear(int lazy) {
+    mmSnapCancel("the list states are cleared");
     mmlGcBigClear();
     if (lazy && mml.states && dictSize(mml.states)) {
         replicationMMDigestDropLists();
@@ -2162,6 +2167,7 @@ static void mmlApplyReset(mmlApplyCtx *a, mmlClock rc) {
  * an old delete (mmListApplyOldDelete()). */
 void mmListFlushed(int dbid, const unsigned char *slots, uint64_t ts) {
     if (mml.states == NULL || ts == 0) return;
+    mmSnapCancel("a flush");
     mmlClock rc = {ts, mmlOrigin("~", 1)};
     dictIterator *di = dictGetSafeIterator(mml.states);
     dictEntry *de;
@@ -2935,19 +2941,139 @@ static void mmlWId(mmlWriter *w, const mmlId *id) {
     }
 }
 
-static void mmlWKeyedClocks(mmlWriter *w, dict *d) {
-    mmlPutU32(&w->body, d ? (uint32_t)dictSize(d) : 0);
-    if (d == NULL) return;
-    dictIterator *di = dictGetIterator(d);
-    dictEntry *de;
-    while ((de = dictNext(di)) != NULL) {
-        mmlId id;
-        mmlIdFromKey(dictGetKey(de), &id);
-        mmlWId(w, &id);
-        mmlIdFree(&id);
-        mmlWClock(w, *(mmlClock *)dictGetVal(de));
+/* The encoder of the state of a list. phase: the part that comes next, chunk: its next chunk, di: the open table of the
+ * part. */
+typedef struct mmlEncoder {
+    mmSnapEncoder enc;
+    const mmListState *st;
+    mmlWriter w;
+    int phase;
+    size_t chunk;
+    dictIterator *di;
+} mmlEncoder;
+
+enum {
+    MML_ENC_HEAD,
+    MML_ENC_CHUNKS,
+    MML_ENC_TOMBS,
+    MML_ENC_SETS,
+    MML_ENC_PSETS,
+    MML_ENC_BVALS,
+    MML_ENC_END
+};
+
+#define MML_ENC_TIME_CHECK 64
+
+static int mmlEncoderLate(uint64_t deadline) {
+    return deadline && getMonotonicUs() >= deadline;
+}
+
+static void mmlEncodeHead(mmlWriter *w, const mmListState *st) {
+    mmlWClock(w, st->base);
+    mmlPutU8(&w->body, (uint8_t)((st->pending ? 1 : 0) | (st->native ? 2 : 0) | (st->evicted ? 4 : 0) |
+                                 (st->removed ? 8 : 0) | (st->removed == 2 ? 16 : 0)));
+    mmlPutU64(&w->body, st->floor);
+    mmlPutU8(&w->body, (uint8_t)st->has_bounds);
+    if (st->has_bounds) {
+        mmlWId(w, &st->lo);
+        mmlWId(w, &st->hi);
     }
-    dictReleaseIterator(di);
+    mmlPutU64(&w->body, st->len);
+    mmlPutU32(&w->body, (uint32_t)st->nchunks);
+}
+
+static void mmlEncodeChunk(mmlWriter *w, const mmlChunk *ch) {
+    replicationMMMergeYield(MML_CHUNK);
+    mmlPutU8(&w->body, (uint8_t)ch->base);
+    mmlPutU32(&w->body, ch->count);
+    if (ch->base)
+        mmlPutU64(&w->body, ch->first);
+    else
+        for (uint32_t j = 0; j < ch->count; j++) mmlWId(w, &ch->ids[j]);
+}
+
+static void mmlEncodeTableEntry(mmlWriter *w, int phase, dictEntry *de) {
+    if (phase == MML_ENC_BVALS) {
+        w->body = sdscatsds(w->body, dictGetKey(de));
+        mmlPutU64(&w->body, dictGetUnsignedIntegerVal(de));
+        return;
+    }
+    mmlId id;
+    mmlIdFromKey(dictGetKey(de), &id);
+    mmlWId(w, &id);
+    mmlIdFree(&id);
+    if (phase != MML_ENC_PSETS) {
+        mmlWClock(w, *(mmlClock *)dictGetVal(de));
+        return;
+    }
+    mmlPendingSet *ps = dictGetVal(de);
+    mmlWClock(w, ps->clock);
+    mmlPutU32(&w->body, (uint32_t)sdslen(ps->value));
+    w->body = sdscatsds(w->body, ps->value);
+}
+
+/* Encode the table d as the part e->phase. Return 0 at the deadline: the next call goes on. The iterator is safe, so a
+ * lookup between two calls does not move the entries. */
+static int mmlEncodeTable(mmlEncoder *e, dict *d, uint64_t deadline) {
+    if (e->di == NULL) {
+        mmlPutU32(&e->w.body, d ? (uint32_t)dictSize(d) : 0);
+        if (d == NULL) return 1;
+        e->di = dictGetSafeIterator(d);
+    }
+    dictEntry *de;
+    for (unsigned long i = 1; (de = dictNext(e->di)) != NULL; i++) {
+        mmlEncodeTableEntry(&e->w, e->phase, de);
+        if (i % MML_ENC_TIME_CHECK == 0 && mmlEncoderLate(deadline)) return 0;
+    }
+    dictReleaseIterator(e->di);
+    e->di = NULL;
+    return 1;
+}
+
+static int mmlEncoderStep(mmSnapEncoder *enc, uint64_t deadline) {
+    mmlEncoder *e = (mmlEncoder *)enc;
+    const mmListState *st = e->st;
+    dict *tables[MML_ENC_END] = {[MML_ENC_TOMBS] = st->tombs, [MML_ENC_SETS] = st->sets, [MML_ENC_PSETS] = st->psets, [MML_ENC_BVALS] = st->bvals};
+    if (e->phase == MML_ENC_HEAD) {
+        mmlEncodeHead(&e->w, st);
+        e->phase++;
+    }
+    while (e->phase == MML_ENC_CHUNKS) {
+        if (e->chunk == st->nchunks) {
+            e->phase++;
+            break;
+        }
+        mmlEncodeChunk(&e->w, &st->chunks[e->chunk++]);
+        if (mmlEncoderLate(deadline)) return 0;
+    }
+    for (; e->phase < MML_ENC_END; e->phase++)
+        if (!mmlEncodeTable(e, tables[e->phase], deadline)) return 0;
+    enc->out = sdsempty();
+    mmlPutU8(&enc->out, MML_ENC_VERSION);
+    mmlPutU32(&enc->out, e->w.ntable);
+    enc->out = sdscatsds(enc->out, e->w.table);
+    enc->out = sdscatsds(enc->out, e->w.body);
+    return 1;
+}
+
+static void mmlEncoderClear(mmlEncoder *e) {
+    if (e->di) dictReleaseIterator(e->di);
+    sdsfree(e->w.table);
+    sdsfree(e->w.body);
+    zfree(e->w.map);
+    sdsfree(e->enc.out);
+}
+
+static void mmlEncoderRelease(mmSnapEncoder *enc) {
+    mmlEncoderClear((mmlEncoder *)enc);
+    zfree(enc);
+}
+
+static void mmlEncoderInit(mmlEncoder *e, const mmListState *st) {
+    *e = (mmlEncoder){.enc = {mmlEncoderStep, mmlEncoderRelease, NULL},
+                      .st = st,
+                      .w = {sdsempty(), sdsempty(), 0, zmalloc(sizeof(int32_t) * mml.norigins)}};
+    for (uint32_t i = 0; i < mml.norigins; i++) e->w.map[i] = -1;
 }
 
 /* Binary form of the state of a key: version, origin table, then the body (base clock, flags (bit 0 pending, bit 1
@@ -2955,66 +3081,36 @@ static void mmlWKeyedClocks(mmlWriter *w, dict *d) {
  * clocks, pending sets, base values). Origins in the body are indexes into the table of the encoding.
  * The hashes of the values of inserted IDs are not in it: the load computes them from the list. */
 static sds mmlEncode(const mmListState *st) {
-    mmlWriter w = {sdsempty(), sdsempty(), 0, zmalloc(sizeof(int32_t) * mml.norigins)};
-    for (uint32_t i = 0; i < mml.norigins; i++) w.map[i] = -1;
-    mmlWClock(&w, st->base);
-    mmlPutU8(&w.body, (uint8_t)((st->pending ? 1 : 0) | (st->native ? 2 : 0) | (st->evicted ? 4 : 0) |
-                                (st->removed ? 8 : 0) | (st->removed == 2 ? 16 : 0)));
-    mmlPutU64(&w.body, st->floor);
-    mmlPutU8(&w.body, (uint8_t)st->has_bounds);
-    if (st->has_bounds) {
-        mmlWId(&w, &st->lo);
-        mmlWId(&w, &st->hi);
-    }
-    mmlPutU64(&w.body, st->len);
-    mmlPutU32(&w.body, (uint32_t)st->nchunks);
-    for (size_t k = 0; k < st->nchunks; k++) {
-        replicationMMMergeYield(MML_CHUNK);
-        const mmlChunk *ch = &st->chunks[k];
-        mmlPutU8(&w.body, (uint8_t)ch->base);
-        mmlPutU32(&w.body, ch->count);
-        if (ch->base)
-            mmlPutU64(&w.body, ch->first);
-        else
-            for (uint32_t j = 0; j < ch->count; j++) mmlWId(&w, &ch->ids[j]);
-    }
-    mmlWKeyedClocks(&w, st->tombs);
-    mmlWKeyedClocks(&w, st->sets);
-    mmlPutU32(&w.body, st->psets ? (uint32_t)dictSize(st->psets) : 0);
-    if (st->psets) {
-        dictIterator *di = dictGetIterator(st->psets);
-        dictEntry *de;
-        while ((de = dictNext(di)) != NULL) {
-            mmlPendingSet *ps = dictGetVal(de);
-            mmlId id;
-            mmlIdFromKey(dictGetKey(de), &id);
-            mmlWId(&w, &id);
-            mmlIdFree(&id);
-            mmlWClock(&w, ps->clock);
-            mmlPutU32(&w.body, (uint32_t)sdslen(ps->value));
-            w.body = sdscatsds(w.body, ps->value);
-        }
-        dictReleaseIterator(di);
-    }
-    mmlPutU32(&w.body, st->bvals ? (uint32_t)dictSize(st->bvals) : 0);
-    if (st->bvals) {
-        dictIterator *di = dictGetIterator(st->bvals);
-        dictEntry *de;
-        while ((de = dictNext(di)) != NULL) {
-            w.body = sdscatsds(w.body, dictGetKey(de));
-            mmlPutU64(&w.body, dictGetUnsignedIntegerVal(de));
-        }
-        dictReleaseIterator(di);
-    }
-    sds out = sdsempty();
-    mmlPutU8(&out, MML_ENC_VERSION);
-    mmlPutU32(&out, w.ntable);
-    out = sdscatsds(out, w.table);
-    out = sdscatsds(out, w.body);
-    sdsfree(w.table);
-    sdsfree(w.body);
-    zfree(w.map);
+    mmlEncoder e;
+    mmlEncoderInit(&e, st);
+    mmlEncoderStep(&e.enc, 0);
+    sds out = e.enc.out;
+    e.enc.out = NULL;
+    mmlEncoderClear(&e);
     return out;
+}
+
+/* A forkless save (mm_snapshot.c): the table of the states, and the digest term, the number of elements to encode and
+ * the encoder of a state. */
+dict *mmListSnapTable(void) {
+    return mml.states;
+}
+
+uint64_t mmListSnapTerm(void *state) {
+    return ((mmListState *)state)->dterm;
+}
+
+size_t mmListSnapWeight(void *state) {
+    const mmListState *st = state;
+    size_t n = st->nchunks * MML_CHUNK < st->len ? st->nchunks * MML_CHUNK : st->len;
+    return n + (st->tombs ? dictSize(st->tombs) : 0) + (st->sets ? dictSize(st->sets) : 0) +
+           (st->psets ? dictSize(st->psets) : 0) + (st->bvals ? dictSize(st->bvals) : 0);
+}
+
+mmSnapEncoder *mmListSnapEncoder(void *state) {
+    mmlEncoder *e = zmalloc(sizeof(*e));
+    mmlEncoderInit(e, state);
+    return &e->enc;
 }
 
 typedef struct mmlReader {
@@ -3263,6 +3359,7 @@ static void mmlStateInstall(const char *mvcc_key, size_t keylen, mmListState *st
     if (mml.states == NULL) mml.states = dictCreate(&mmlStateDictType);
     server.mm_list_tracking = 1;
     sds mk = sdsnewlen(mvcc_key, keylen);
+    mmSnapBefore(MM_SNAP_LISTS, mk);
     if (mml.pending) dictDelete(mml.pending, mk);
     dictEntry *de = dictFind(mml.states, mk);
     if (de) {
@@ -4249,6 +4346,7 @@ static void mmlGcEntry(mmListState *st, dict *d, int phase, dictEntry *de, uint6
         if (ts < st->gc_seen) st->gc_seen = ts;
         return;
     }
+    mmSnapBefore(MM_SNAP_LISTS, st->mk);
     if (phase == 1) mmListSetsGoneRaise(ts);
     dictDelete(d, dictGetKey(de));
     if (phase == 0) mml.tombstones--;
@@ -4305,7 +4403,7 @@ static void mmlGcScan(void *privdata, void *entry) {
     dictEntry *de = entry;
     sds mk = dictGetKey(de);
     mmListState *st = dictGetVal(de);
-    if (st->gc_big && gc->steps) return;
+    if ((st->gc_big && gc->steps) || mmSnapHolds(mk)) return;
     if (st->gc_low < gc->cutoff) {
         size_t n = (st->tombs ? dictSize(st->tombs) : 0) + (st->sets ? dictSize(st->sets) : 0) +
                    (st->psets ? dictSize(st->psets) : 0);
@@ -4381,7 +4479,7 @@ static int mmlGcBigStep(mmlGcCtx *gc, long long deadline) {
     while (mml.gc_big && listLength(mml.gc_big)) {
         listNode *ln = listFirst(mml.gc_big);
         mmlGcBig *bk = listNodeValue(ln);
-        if (bk->st) {
+        if (bk->st && !mmSnapHolds(bk->mk)) {
             if (bk->resumed) mml.gc_state_resumes++;
             bk->resumed = 1;
             if (!mmlGcBigWalk(bk, gc->cutoff, deadline)) return 0;

@@ -4,6 +4,7 @@
 #include "mutexqueue.h"
 #include "rdb.h"
 #include "bio.h"
+#include "mm_snapshot.h"
 
 static const void *PROCESS_COMPLETE_ITEM = (void *)-1;
 static const int SNAPSHOT_FILE_CLOSE_MONITOR_INTERVAL_MS = 200;
@@ -18,6 +19,7 @@ typedef struct {
     mutexQueue *foreground_queue;
     bool terminated;
     bool cancel_requested; /* Set by a cancel that arrives after iteration finished. */
+    mmSnapWriter *mm;      /* The multi-master state of the keys (mm_snapshot.c), or NULL. */
     int write_target;
     union {
         struct {
@@ -88,18 +90,18 @@ static int connSetBlocking(connection *conn, bool blocking) {
     return C_OK;
 }
 
-static int writeSelectDb(forklessSaveInfo *saveInfo, int new_db) {
-    if (new_db == saveInfo->cur_db) return C_OK;
+static int writeSelectDb(rio *rdb, int *cur_db, int new_db) {
+    if (new_db == *cur_db) return C_OK;
 
-    if (rdbSaveType(&saveInfo->save_rio, RDB_OPCODE_SELECTDB) == -1) {
+    if (rdbSaveType(rdb, RDB_OPCODE_SELECTDB) == -1) {
         serverLog(LL_WARNING, "forkless-save: error while writing OPCODE_SELECTDB");
         return C_ERR;
     }
-    if (rdbSaveLen(&saveInfo->save_rio, new_db) == -1) {
+    if (rdbSaveLen(rdb, new_db) == -1) {
         serverLog(LL_WARNING, "forkless-save: error while writing selectDb value");
         return C_ERR;
     }
-    saveInfo->cur_db = new_db;
+    *cur_db = new_db;
     return C_OK;
 }
 
@@ -107,7 +109,7 @@ static int writeDbSizeHints(forklessSaveInfo *saveInfo) {
     serverDb *db;
     forEachCreatedDb(db) {
         if (dbSize(db) == 0) continue;
-        if (writeSelectDb(saveInfo, db->id) != C_OK) return C_ERR;
+        if (writeSelectDb(&saveInfo->save_rio, &saveInfo->cur_db, db->id) != C_OK) return C_ERR;
         if (rdbSaveDbSizeHints(&saveInfo->save_rio, db, 0) < 0) return C_ERR;
     }
     return C_OK;
@@ -306,6 +308,7 @@ static void *forklessSaveProcessor(void *arg) {
     }
 
     saveInfo->save_rio.check_abort_between_writes = forklessSaveShouldAbort;
+    if (saveInfo->mm) err = mmSnapWriterStart(saveInfo->mm, &saveInfo->save_rio);
 
     /* The target RDB version: a disk save always emits the current version; a
      * socket save emits the version negotiated for its cohort. */
@@ -323,6 +326,8 @@ static void *forklessSaveProcessor(void *arg) {
     long items = 0;
     while (!done && err == C_OK) {
         bgIteratorItem *item = bgIteratorRead(saveInfo->iterator);
+        rio *rdb = &saveInfo->save_rio;
+        int *cur_db = &saveInfo->cur_db;
 
         if (saveInfo->write_target == RDB_WRITE_TARGET_SOCKET &&
             elapsedMs(lastClosingClientsTime) >= closingClientsIntervalMs) {
@@ -346,7 +351,11 @@ static void *forklessSaveProcessor(void *arg) {
             break;
 
         case BGITERATOR_ITEM_DBENTRY:
-            if ((err = writeSelectDb(saveInfo, item->dbid)) == C_ERR) break;
+            if (saveInfo->mm && (rdb = mmSnapWriterKeyRio(saveInfo->mm, rdb, &cur_db)) == NULL) {
+                err = C_ERR;
+                break;
+            }
+            if ((err = writeSelectDb(rdb, cur_db, item->dbid)) == C_ERR) break;
             items++;
 
             robj key;
@@ -354,7 +363,7 @@ static void *forklessSaveProcessor(void *arg) {
             robj *o = item->u.dbe.de;
 
             long long expire = objectGetExpire(item->u.dbe.de);
-            if (rdbSaveKeyValuePair(&saveInfo->save_rio, &key, o, expire, item->dbid, save_rdbver) == -1) {
+            if (rdbSaveKeyValuePair(rdb, &key, o, expire, item->dbid, save_rdbver) == -1) {
                 serverLog(LL_WARNING, "forkless-save: error writing KV pair");
                 err = C_ERR;
             }
@@ -362,7 +371,7 @@ static void *forklessSaveProcessor(void *arg) {
 
         case BGITERATOR_ITEM_REPLICATION:
             serverAssert(saveInfo->write_target == RDB_WRITE_TARGET_SOCKET);
-            if ((err = writeSelectDb(saveInfo, item->dbid)) == C_ERR) break;
+            if ((err = writeSelectDb(&saveInfo->save_rio, &saveInfo->cur_db, item->dbid)) == C_ERR) break;
             err = writeReplicationData(saveInfo, item);
             break;
 
@@ -376,6 +385,11 @@ static void *forklessSaveProcessor(void *arg) {
             /* Should only get FLUSHDB for inconsistent (replication) iteration. */
             serverAssert(saveInfo->write_target == RDB_WRITE_TARGET_SOCKET);
             /* Flush command will be replicated via the replication stream. */
+            break;
+
+        case BGITERATOR_ITEM_DATA:
+            err = mmSnapWriterItem(saveInfo->mm, &saveInfo->save_rio, &saveInfo->cur_db, item->u.data.ptr);
+            if (err != C_OK) serverLog(LL_WARNING, "forkless-save: error writing the multi-master state");
             break;
 
         default:
@@ -676,6 +690,11 @@ static void forklessSaveComplete(bool terminated, void *privdata) {
     /* The save iterator should be terminated and freed at this point in time. */
     saveInfo->iterator = NULL;
     iteratorOwnsIncomingReplication = false;
+    if (saveInfo->mm) {
+        mmSnapEnd();
+        mmSnapWriterFree(saveInfo->mm);
+        saveInfo->mm = NULL;
+    }
 
     if (saveInfo->write_target == RDB_WRITE_TARGET_SOCKET) {
         /* Abandoned forkless replicas are usually freed by the timer proc, but
@@ -775,6 +794,24 @@ static void forklessMarkSaveFailed(forklessSaveInfo *saveInfo) {
     serverLog(LL_WARNING, "forkless-save: save failed. %lld seconds.", (long long)server.rdb_save_time_last);
 }
 
+static void initSaveFileRio(forklessSaveInfo *saveInfo, FILE *file) {
+    rioInitWithFile(&saveInfo->save_rio, file);
+    if (server.rdb_save_incremental_fsync) {
+        rioSetAutoSync(&saveInfo->save_rio, REDIS_AUTOSYNC_BYTES);
+        rioSetReclaimCache(&saveInfo->save_rio, 1);
+    }
+}
+
+/* Multi-master: the header of the save goes to memory. The background thread writes it with the state of the keys, which
+ * the main thread reads in time slices (mm_snapshot.c). */
+static int forklessRenderMMHeader(forklessSaveInfo *saveInfo) {
+    rioInitWithBuffer(&saveInfo->save_rio, sdsempty());
+    mmSnapHeaderBegin();
+    int rc = forklessSaveCommonStart(saveInfo, REPLICA_REQ_NONE, RDB_VERSION);
+    saveInfo->mm = mmSnapHeaderEnd(saveInfo->save_rio.io.buffer.ptr, saveInfo->u.file.temp_file, rc == C_OK);
+    return rc;
+}
+
 /* Save a point-in-time snapshot to the given filename.
  * The filename must be under the server's current working directory.
  * Writes to a temp file and renames to the final filename on completion. */
@@ -814,13 +851,15 @@ int forklessSaveToDisk(const char *filename) {
     saveInfo->u.file.final_file = sdscatfmt(sdsempty(), "%s/%s", cwd, filename);
     saveInfo->write_target = RDB_WRITE_TARGET_DISK;
 
-    rioInitWithFile(&saveInfo->save_rio, file);
-    if (server.rdb_save_incremental_fsync) {
-        rioSetAutoSync(&saveInfo->save_rio, REDIS_AUTOSYNC_BYTES);
-        rioSetReclaimCache(&saveInfo->save_rio, 1);
+    int rc;
+    if (mmSnapNeeded()) {
+        rc = forklessRenderMMHeader(saveInfo);
+        initSaveFileRio(saveInfo, file);
+        if (server.rdb_checksum) saveInfo->save_rio.update_cksum = rioGenericUpdateChecksum;
+    } else {
+        initSaveFileRio(saveInfo, file);
+        rc = forklessSaveCommonStart(saveInfo, REPLICA_REQ_NONE, RDB_VERSION);
     }
-
-    int rc = forklessSaveCommonStart(saveInfo, REPLICA_REQ_NONE, RDB_VERSION);
     if (rc != C_OK) goto werr;
 
     /* Saving to a file indicates a consistent snapshot (a backup at a point in time) */
@@ -831,6 +870,7 @@ int forklessSaveToDisk(const char *filename) {
         goto werr;
     }
     currentForklessSave = saveInfo;
+    if (saveInfo->mm) mmSnapStart(saveInfo->iterator);
 
     atomic_store_explicit(&server.stat_current_save_keys_total, dbTotalServerKeyCount(), memory_order_relaxed);
     atomic_store_explicit(&server.stat_current_save_keys_processed, 0, memory_order_relaxed);
@@ -853,6 +893,7 @@ werr:
                       saveInfo->u.file.temp_file, strerror(errno));
         }
     }
+    mmSnapWriterFree(saveInfo->mm);
     sdsfree(saveInfo->u.file.temp_file);
     sdsfree(saveInfo->u.file.final_file);
     zfree(saveInfo);

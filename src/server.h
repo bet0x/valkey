@@ -2964,6 +2964,8 @@ struct valkeyServer {
     unsigned long long mm_merge_session_import_rdbs;             /* Merge session RDBs without the data of the importing slots. */
     unsigned long long mm_merge_filter_shared;                   /* Filtered RDBs for more than one replica (the lowest cover of each origin). */
     unsigned long long mm_merge_filter_gc_holds;                 /* GC cycles (each second) whose cutoff stopped at the cover of a replica that waits for its filtered RDB. */
+    unsigned long long mm_snapshot_check_failures;               /* Forkless saves whose check of the multi-master state failed (mm_snapshot.c). */
+    int mm_snapshot_use_fork;                                    /* The next save uses fork: the check of the last forkless save failed. */
     unsigned long long mm_merge_kept_rdb_children;               /* Full syncs with merge that kept the RDB child (a small received RDB). */
     unsigned long long mm_merge_filtered;                        /* Full syncs with merge of this node from a filtered peer RDB. */
     unsigned long long mm_merge_filtered_keys;                   /* Keys in the filtered peer RDBs. */

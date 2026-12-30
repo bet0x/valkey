@@ -28,6 +28,7 @@
  */
 
 #include "server.h"
+#include "mm_snapshot.h"
 #include "ordered_index.h"
 #include "util.h"
 #include "sha1.h" /* SHA1 is used for DEBUG DIGEST */
@@ -614,6 +615,8 @@ void debugCommand(client *c) {
             "    cover until the next full sync. 0: off.",
             "MM-FORKLESS <0|1>",
             "    Multi-master: 1: BGSAVE and the save points can use a forkless save (forkless-policy prefer-forkless). A full sync does not.",
+            "MM-SNAPSHOT <PAUSE <table> <count>|RESUME|VERIFY <0|1>|DROP-HOOK <table|all|none>|PASSED <table> <key>|STATUS>",
+            "    Multi-master: control the scan of the state of the keys in a forkless save (mm_snapshot.c).",
             "MM-FRAME-REJECT <command>",
             "    Multi-master: a peer frame with a command of this original name is not valid on this node, as a command that",
             "    this node does not have (an older version or a missing module). An empty name: off.",
@@ -949,6 +952,8 @@ void debugCommand(client *c) {
         }
         server.debug_mm_merge_load_delay = (int)ms;
         addReply(c, shared.ok);
+    } else if (!strcasecmp(objectGetVal(c->argv[1]), "mm-snapshot") && c->argc >= 3) {
+        mmSnapDebugCommand(c);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "mm-forkless") && c->argc == 3) {
         server.debug_mm_forkless = (atoi(objectGetVal(c->argv[2])) != 0);
         addReply(c, shared.ok);

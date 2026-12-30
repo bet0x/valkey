@@ -24,6 +24,7 @@
 
 #include "server.h"
 #include "mm_ops.h"
+#include "mm_snapshot.h"
 #include "module.h"
 #include "scripting_engine.h"
 #include "cluster.h"
@@ -840,9 +841,18 @@ static mmoKey *mmoKeyNew(int dbid, const char *name, size_t len) {
     return k;
 }
 
+/* Call this before each change of the log k: a forkless save needs its state of the start (mmSnapBefore()). */
+static void mmoSnapBefore(const mmoKey *k) {
+    if (!mm_snap_active || k->key == NULL) return;
+    sds mk = mmoComposeKeyObj(k->dbid, k->key);
+    mmSnapBefore(MM_SNAP_OPS, mk);
+    sdsfree(mk);
+}
+
 /* The log of a key. With create, a missing log is made. */
 static mmoKey *mmoKeyGet(int dbid, robj *key, int create) {
     sds mk = mmoComposeKeyObj(dbid, key);
+    mmSnapBeforeAccess(MM_SNAP_OPS, mk);
     dictEntry *de = mmo.keys ? dictFind(mmo.keys, mk) : NULL;
     if (de || !create) {
         sdsfree(mk);
@@ -860,6 +870,7 @@ static mmoKey *mmoKeyGet(int dbid, robj *key, int create) {
 static void mmoKeyDrop(int dbid, robj *key, int lazy) {
     if (mmo.keys == NULL) return;
     sds mk = mmoComposeKeyObj(dbid, key);
+    mmSnapBefore(MM_SNAP_OPS, mk);
     dictEntry *de = dictFind(mmo.keys, mk);
     mmoKey *k = de ? dictGetVal(de) : NULL;
     if (k && k->busy) {
@@ -880,6 +891,7 @@ static void mmoKeyDrop(int dbid, robj *key, int lazy) {
 /* Remove all entries of the log k and keep its pending frames. With lazy, as mmoKeyDrop(): the entries of a large log
  * go to the lazy free thread in a log without a key. */
 static void mmoKeyEmptyLazy(mmoKey *k, int lazy) {
+    mmoSnapBefore(k);
     if (!lazy || !lazyfreeEffortIsLarge(1 + k->n)) {
         mmoKeyEmpty(k, 1);
         return;
@@ -1169,6 +1181,7 @@ static void mmoElemUnlink(mmoKey *k, mmoEntry *en) {
 }
 
 static void mmoInsertAt(mmoKey *k, size_t pos, mmoEntry *en) {
+    mmoSnapBefore(k);
     if (k->nb == 0) mmoAddBlock(k, 0, mmoBlockNew(MMO_BLOCK_FIRST), 0);
     size_t j, off;
     if (pos == k->n) {
@@ -1287,6 +1300,7 @@ static void mmoHllDetach(mmoKey *k, size_t pos) {
 }
 
 static void mmoRemoveAt(mmoKey *k, size_t pos) {
+    mmoSnapBefore(k);
     size_t j, off;
     mmoLocate(k, pos, &j, &off);
     mmoBlock *b = k->b[j];
@@ -1308,6 +1322,7 @@ static void mmoFreeAt(mmoKey *k, size_t pos) {
 
 /* Free and remove the first cnt entries (the GC). */
 static void mmoDropPrefix(mmoKey *k, size_t cnt) {
+    mmoSnapBefore(k);
     mmoHllDetach(k, cnt);
     while (cnt && k->nb) {
         mmoBlock *b = k->b[0];
@@ -1363,6 +1378,7 @@ static size_t mmoOldByFloor(mmoKey *k) {
  * With *job (a removal with the lazyfree rule on) the entries and the element table go to that lazy free job, else each
  * entry goes to mmoEntryFreeLater(). *effort: the effort of the job. */
 static void mmoDropAllOld(mmoKey *k, mmoLazyLogs **job, size_t *effort) {
+    mmoSnapBefore(k);
     for (int which = MMO_BAR; which <= MMO_SBAR; which <<= 1) {
         int i = mmoBarIdx(which);
         if (k->bar_tb[i] == NULL || (k->bar_stale & which)) continue;
@@ -2624,9 +2640,9 @@ static void mmoEncodeEntry(sds *s, robj *key, const mmoEntry *en) {
     mmoPutU64(s, (uint64_t)mmoExpire(en));
 }
 
-/* Encode n entries of key (mmoDecodeEntries()). The buffer gets its size first: the OPSPUT of a rewind of a long log has
+/* The start of the encoding of n entries of key. The buffer gets its size first: the OPSPUT of a rewind of a long log has
  * megabytes, and an sds that grows in steps of 1 MB copied all of it again at each step. */
-static sds mmoEncodeEntries(robj *key, mmoEntry **e, size_t n) {
+static sds mmoEncodeEntriesHead(robj *key, mmoEntry **e, size_t n) {
     int version = MMO_ENC_VERSION;
     size_t size = 5, klen = stringObjectLen(key);
     for (size_t i = 0; i < n; i++) {
@@ -2638,6 +2654,12 @@ static sds mmoEncodeEntries(robj *key, mmoEntry **e, size_t n) {
     sds s = sdsMakeRoomForNonGreedy(sdsempty(), size);
     mmoPutU8(&s, version);
     mmoPutU32(&s, (uint32_t)n);
+    return s;
+}
+
+/* Encode n entries of key (mmoDecodeEntries()). */
+static sds mmoEncodeEntries(robj *key, mmoEntry **e, size_t n) {
+    sds s = mmoEncodeEntriesHead(key, e, n);
     for (size_t i = 0; i < n; i++) mmoEncodeEntry(&s, key, e[i]);
     return s;
 }
@@ -4087,6 +4109,7 @@ static void mmoPendDrop(mmoKey *k) {
  * entries; before, each entry ran again with call() and an OPSPUT record had all newer entries. The epoch digest gets
  * the highest clock of the pending entries as the cause of the change (mmEpochWriteApplied()). */
 static void mmoKeyFlush(mmoKey *k) {
+    mmoSnapBefore(k);
     if (mmoSlotLost(k)) {
         mmoPendDrop(k);
         return;
@@ -5527,6 +5550,7 @@ static void mmoDropLogs(list *victims, int lazy) {
     listRewind(victims, &li);
     while ((ln = listNext(&li)) != NULL) {
         sds mk = listNodeValue(ln);
+        mmSnapBefore(MM_SNAP_OPS, mk);
         dictEntry *de = dictUnlink(mmo.keys, mk);
         sdsfree(mk);
         if (de == NULL) continue;
@@ -5560,6 +5584,7 @@ void mmOpsFlushed(int dbid, const unsigned char *slots, int lazy) {
         mmo.wrap->lazy = lazy;
         return;
     }
+    mmSnapCancel("a flush");
     if (lazy && dbid == -1 && slots == NULL && mmo.marks && dictSize(mmo.marks) && mmoAllDbsEmpty()) {
         dict *marks = mmo.marks;
         mmo.marks = dictCreate(&mmoTbDictType);
@@ -5589,6 +5614,7 @@ void mmOpsFlushed(int dbid, const unsigned char *slots, int lazy) {
  * between two slices, or a key of the slot that delKeysInSlot() deleted) while the next apply of the pending frames
  * did not come yet (mmoPendDrop()); on a replica and in an AOF load, none. */
 void mmOpsDropSlots(const unsigned char *slots, int lazy) {
+    mmSnapCancel("the node drops the logs of slots");
     if (mmo.marks) {
         list *victims = listCreate();
         dictIterator *mi = dictGetIterator(mmo.marks);
@@ -5698,6 +5724,7 @@ static int mmoClearLazy(void) {
  * old data of a full sync of a plain replica, multi-master off on a primary) the large tables go to the lazy free thread
  * (mmoClearLazy()). */
 void mmOpsClear(int lazy) {
+    mmSnapCancel("the logs of partial writes are cleared");
     if (!lazy || !mmoClearLazy()) {
         mmoClearLogs();
         if (mmo.marks) dictEmpty(mmo.marks, NULL);
@@ -5710,6 +5737,7 @@ void mmOpsClear(int lazy) {
 static mmoKey *mmoFindComposed(const char *mvcc_key, size_t len) {
     if (mmo.keys == NULL) return NULL;
     sds mk = sdsnewlen(mvcc_key, len);
+    mmSnapBeforeAccess(MM_SNAP_OPS, mk);
     dictEntry *de = dictFind(mmo.keys, mk);
     sdsfree(mk);
     return de ? dictGetVal(de) : NULL;
@@ -5728,17 +5756,77 @@ int mmOpsHasOtherState(const char *mvcc_key, size_t len) {
     return k->npend != 0;
 }
 
+/* The encoder of the log k: first it selects the entries whose target got no newer full write (e, n), then it encodes
+ * them. pos: the next entry of the part. */
+typedef struct mmoEncoder {
+    mmSnapEncoder enc;
+    mmoKey *k;
+    mmoEntry **e;
+    size_t n, pos;
+    int selected;
+} mmoEncoder;
+
+#define MMO_ENC_TIME_CHECK 64
+
+static int mmoEncoderLate(uint64_t deadline, size_t i) {
+    return deadline && i % MMO_ENC_TIME_CHECK == 0 && getMonotonicUs() >= deadline;
+}
+
+static int mmoEncoderStep(mmSnapEncoder *enc, uint64_t deadline) {
+    mmoEncoder *w = (mmoEncoder *)enc;
+    mmoKey *k = w->k;
+    while (!w->selected) {
+        if (w->pos == k->n) {
+            w->selected = 1;
+            w->pos = 0;
+            if (w->n) enc->out = mmoEncodeEntriesHead(k->key, w->e, w->n);
+            break;
+        }
+        mmoEntry *en = mmoAt(k, w->pos++);
+        if (mmoFresh(k, en)) w->e[w->n++] = en;
+        if (mmoEncoderLate(deadline, w->pos)) return 0;
+    }
+    while (w->pos < w->n) {
+        mmoEncodeEntry(&enc->out, k->key, w->e[w->pos++]);
+        if (mmoEncoderLate(deadline, w->pos)) return 0;
+    }
+    return 1;
+}
+
+static void mmoEncoderRelease(mmSnapEncoder *enc) {
+    zfree(((mmoEncoder *)enc)->e);
+    sdsfree(enc->out);
+    zfree(enc);
+}
+
+/* A forkless save (mm_snapshot.c): the table of the logs or of the GC marks, and the number of entries and the encoder of
+ * a log. */
+dict *mmOpsSnapTable(int table) {
+    return table == MM_SNAP_MARKS ? mmo.marks : mmo.keys;
+}
+
+size_t mmOpsSnapWeight(void *log) {
+    return ((mmoKey *)log)->n;
+}
+
+mmSnapEncoder *mmOpsSnapEncoder(void *log) {
+    mmoEncoder *w = zcalloc(sizeof(*w));
+    w->enc = (mmSnapEncoder){mmoEncoderStep, mmoEncoderRelease, NULL};
+    w->k = log;
+    w->e = zmalloc(sizeof(mmoEntry *) * (w->k->n ? w->k->n : 1));
+    return &w->enc;
+}
+
 /* The encoded log of a key, without the entries whose target got a newer full write. NULL if the key has none. */
 char *mmOpsEncodeState(const char *mvcc_key, size_t len) {
     mmoKey *k = mmoFindComposed(mvcc_key, len);
     if (k == NULL) return NULL;
-    mmoEntry **e = zmalloc(sizeof(mmoEntry *) * (k->n ? k->n : 1));
-    size_t n = 0;
-    for (size_t i = 0; i < k->n; i++)
-        if (mmoFresh(k, mmoAt(k, i))) e[n++] = mmoAt(k, i);
-    sds enc = n ? mmoEncodeEntries(k->key, e, n) : NULL;
-    zfree(e);
-    return enc;
+    mmSnapEncoder *enc = mmOpsSnapEncoder(k);
+    enc->step(enc, 0);
+    sds out = enc->out;
+    enc->out = NULL;
+    enc->release(enc);
+    return out;
 }
 
 static mmoKey *mmoKeyForComposed(const char *mvcc_key, size_t len) {
@@ -5886,6 +5974,7 @@ int mmOpsRewindReplay(const char *mvcc_key, size_t len, const char *buf, size_t 
 void mmOpsDropState(const char *mvcc_key, size_t len) {
     if (mmo.keys == NULL) return;
     sds mk = sdsnewlen(mvcc_key, len);
+    mmSnapBefore(MM_SNAP_OPS, mk);
     dictDelete(mmo.keys, mk);
     sdsfree(mk);
 }
@@ -6164,6 +6253,7 @@ static void mmoMergeTake(mmoKey *k, sds mk) {
  * for such a key, and the value of the peer could win and lose the partial writes that the local GC put in the local
  * value. */
 void mmOpsMergeBegin(void) {
+    mmSnapCancel("a merge starts");
     mmOpsFlushPending();
     mmOpsMergeEnd(0);
     mmo.merge_floor = mmo.gc_floor;
@@ -6184,6 +6274,7 @@ void mmOpsMergeBegin(void) {
 int mmOpsMergeJoinKey(int dbid, const char *name, size_t len) {
     if (mmo.keys == NULL || dictSize(mmo.keys) == 0) return 0;
     sds mk = mmoComposeKey(dbid, name, len);
+    mmSnapBefore(MM_SNAP_OPS, mk);
     dictEntry *de = dictFind(mmo.keys, mk);
     if (de) {
         mmoMergeTake(dictGetVal(de), mk);
@@ -6195,6 +6286,7 @@ int mmOpsMergeJoinKey(int dbid, const char *name, size_t len) {
 
 /* mmOpsMergeJoinKey() for each log. fn gets the composed key of each log before its entries are undone. */
 void mmOpsMergeJoinAll(void (*fn)(const char *mk, size_t len)) {
+    mmSnapCancel("a merge takes the logs");
     if (mmo.keys == NULL || dictSize(mmo.keys) == 0) return;
     dictIterator *di = dictGetSafeIterator(mmo.keys);
     dictEntry *de;
@@ -6583,6 +6675,7 @@ static void mmoMarkRaiseIn(dict **marks, const char *mk, size_t len, uint64_t ts
     if (ts == 0) return;
     if (*marks == NULL) *marks = dictCreate(&mmoTbDictType);
     sds key = sdsnewlen(mk, len);
+    if (marks == &mmo.marks) mmSnapBefore(MM_SNAP_MARKS, key);
     dictEntry *de = dictFind(*marks, key);
     if (de) {
         sdsfree(key);
@@ -6693,6 +6786,7 @@ static void mmoMarkDropVictims(list *victims) {
     listNode *ln;
     listRewind(victims, &li);
     while ((ln = listNext(&li)) != NULL) {
+        mmSnapBefore(MM_SNAP_MARKS, listNodeValue(ln));
         dictDelete(mmo.marks, listNodeValue(ln));
         sdsfree(listNodeValue(ln));
     }
@@ -6876,6 +6970,7 @@ static mmoKey *mmoKeepDropBeforeFold(sds mk, mmoKey *k) {
 /* Remove the entries of a log that are older than the cutoff, MMO_GC_CHUNK entries at a time. At the deadline (0: no
  * deadline) the GC stops, and the key goes to mmo.gc_resume: the next call goes on with it first. */
 static void mmoGcKey(mmoGcCtx *gc, sds mk, mmoKey *k) {
+    if (mmSnapHolds(mk)) return;
     size_t removed = 0;
     while (k->n && mmoAt(k, 0)->ts < gc->cutoff) {
         if (gc->stop) {
@@ -6907,7 +7002,7 @@ static void mmoGcResume(mmoGcCtx *gc) {
     listRewind(keys, &li);
     while ((ln = listNext(&li)) != NULL) {
         sds mk = listNodeValue(ln);
-        mmoKey *k = mmoFindComposed(mk, sdslen(mk));
+        mmoKey *k = mmSnapHolds(mk) ? NULL : mmoFindComposed(mk, sdslen(mk));
         if (k) mmoGcKey(gc, mk, k);
         sdsfree(mk);
     }
@@ -6924,6 +7019,7 @@ static void mmoGcDropVictims(mmoGcCtx *gc) {
     listNode *ln;
     listRewind(gc->victims, &li);
     while ((ln = listNext(&li)) != NULL) {
+        mmSnapBefore(MM_SNAP_OPS, listNodeValue(ln));
         dictDelete(mmo.keys, listNodeValue(ln));
         sdsfree(listNodeValue(ln));
     }
@@ -7224,6 +7320,7 @@ static void mmoFoldLongLogs(long long deadline) {
     while (mmo.long_logs && listLength(mmo.long_logs)) {
         listNode *ln = listFirst(mmo.long_logs);
         sds mk = listNodeValue(ln);
+        if (mmSnapHolds(mk)) break;
         mmoKey *k = mmoFindComposed(mk, sdslen(mk));
         listDelNode(mmo.long_logs, ln);
         if (k == NULL) continue;
@@ -7258,6 +7355,7 @@ void mmOpsFold(long long deadline) {
     }
     while (mmo.fold_pos < mmo.fold_n && mmo.entries > low) {
         sds mk = mmo.fold_keys[mmo.fold_pos++];
+        if (mmSnapHolds(mk)) continue;
         mmoKey *k = mmoFindComposed(mk, sdslen(mk));
         if (k == NULL || replicationMMKeyIsPartial(k->dbid, k->key)) continue;
         if ((k = mmoKeepDropBeforeFold(mk, k)) == NULL || mmo.entries <= low) continue;

@@ -51,6 +51,7 @@
 #include "compression.h"
 #include "compression_stream.h"
 #include "forkless.h"
+#include "mm_snapshot.h"
 
 #include <ctype.h>
 #include <math.h>
@@ -1650,17 +1651,23 @@ static int mvccKcBatchFlush(rio *rdb, mvccKcBatch *b) {
     return rc == -1 ? -1 : 0;
 }
 
-/* Add a key clock (composed key, clock, tie-break or NULL) to the open batch. A full batch goes to the RDB. */
-static int mvccKcBatchAdd(rio *rdb, mvccKcBatch *b, sds key, uint64_t ts, const char *tie_break) {
+/* Append a key clock (composed key, clock, tie-break or NULL) to a batch. */
+sds rdbMVCCKeyClockAppend(sds body, const_sds key, uint64_t ts, const char *tie_break) {
     size_t tblen = tie_break ? strlen(tie_break) : 0;
     uint64_t ts_be = htonu64(ts);
     uint32_t keylen_be = htonl((uint32_t)sdslen(key));
     uint32_t tb_be = htonl(tie_break ? (uint32_t)tblen + 1 : 0);
-    b->body = sdscatlen(b->body, &ts_be, sizeof(ts_be));
-    b->body = sdscatlen(b->body, &keylen_be, sizeof(keylen_be));
-    b->body = sdscatlen(b->body, &tb_be, sizeof(tb_be));
-    b->body = sdscatlen(b->body, key, sdslen(key));
-    if (tblen) b->body = sdscatlen(b->body, tie_break, tblen);
+    body = sdscatlen(body, &ts_be, sizeof(ts_be));
+    body = sdscatlen(body, &keylen_be, sizeof(keylen_be));
+    body = sdscatlen(body, &tb_be, sizeof(tb_be));
+    body = sdscatlen(body, key, sdslen(key));
+    if (tblen) body = sdscatlen(body, tie_break, tblen);
+    return body;
+}
+
+/* Add a key clock to the open batch. A full batch goes to the RDB. */
+static int mvccKcBatchAdd(rio *rdb, mvccKcBatch *b, sds key, uint64_t ts, const char *tie_break) {
+    b->body = rdbMVCCKeyClockAppend(b->body, key, ts, tie_break);
     if (sdslen(b->body) >= MVCC_KC_BATCH_BYTES) return mvccKcBatchFlush(rdb, b);
     return 0;
 }
@@ -1726,7 +1733,7 @@ static void rdbSaveInfoSetMVCCKeyTieBreak(rdbSaveInfo *rsi, const char *key, siz
     replicationMMKeyClockLoadTieBreak(rsi->mvcc_key_clock, key, len, tb, tblen);
 }
 
-/* Load an AUX field "mvcc-kc-<n>" (a batch of key clocks, see mvccKcBatchAdd()). Return C_ERR if it is not valid.
+/* Load an AUX field "mvcc-kc-<n>" (a batch of key clocks, see rdbMVCCKeyClockAppend()). Return C_ERR if it is not valid.
  * In a merge the events of the clients run between the key clocks (replicationMMMergeYield()). In a merge into a node
  * with few local keys (replicationMMMergeBulkCandidate()) the load also computes the digest terms of the key clocks, counts
  * the key clocks that the GC of the node does not remove (the change count of the tombstones) and keeps the keys with a
@@ -2039,7 +2046,7 @@ static int rdbSaveMMInfoAuxFields(rio *rdb, int rdbflags, rdbSaveInfo *rsi) {
     if (replicationMVCCSaveOpsAuxFields(rdb) == -1) return -1;
     unsigned long mvcc_count = replicationMMKeyClockCount(server.mvcc_key_clock);
     if (rdbSaveAuxFieldStrInt(rdb, "mvcc-keys-count", mvcc_count) == -1) return -1;
-    if (mvcc_count) {
+    if (!mmSnapSplit(rdb, MM_SNAP_CLOCKS) && mvcc_count) {
         mvccPersistEntry *entries = zmalloc(sizeof(*entries) * mvcc_count);
         unsigned long n = 0;
 
@@ -2592,6 +2599,10 @@ int resolveBgsaveType(void) {
         serverLog(LL_NOTICE, "Falling back to fork-based save: multi-master needs a fork-based save");
         return RDB_BGSAVE_TYPE_FORK;
     }
+    if (server.active_replica && server.multi_master && server.mm_snapshot_use_fork) {
+        serverLog(LL_NOTICE, "Falling back to fork-based save: the check of the last forkless save failed");
+        return RDB_BGSAVE_TYPE_FORK;
+    }
     /* A forkless save currently doesn't include slot import state or importing keys. */
     if (clusterIsAnySlotImporting()) {
         server.stat_forkless_fallbacks_slot_import++;
@@ -2644,6 +2655,7 @@ int rdbSaveBackground(int req, char *filename, rdbSaveInfo *rsi, int rdbflags) {
         }
         serverLog(LL_NOTICE, "Background saving started by pid %ld", (long)childpid);
         rdbRecordStartMetrics(RDB_BGSAVE_TYPE_FORK, RDB_WRITE_TARGET_DISK);
+        server.mm_snapshot_use_fork = 0;
         return C_OK;
     }
     return C_OK; /* unreached */

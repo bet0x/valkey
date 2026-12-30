@@ -46,6 +46,7 @@
 #include "rdb_transcoder.h"
 #include "bgiteration.h"
 #include "forkless.h"
+#include "mm_snapshot.h"
 #include "ordered_index.h"
 
 #include <memory.h>
@@ -4400,6 +4401,7 @@ static int mvccStateTablesFree(void);
  * the old key clock and element tables go to the lazy free thread when large (mvccStateTablesFree()). */
 static void mvccApplyRdbState(const rdbSaveInfo *rsi, int lazy) {
     if (server.mvcc_key_clock == NULL) return;
+    mmSnapCancel("the state of an RDB is loaded");
 
     if (!lazy || !mvccStateTablesFree()) {
         mvccKcEmpty(server.mvcc_key_clock);
@@ -11642,8 +11644,10 @@ static sds mvccComposeKey(int dbid, robj *keyobj) {
 /* The key of the clock tables for one lookup, in a buffer that the next call uses again, so a lookup does not
  * allocate. The caller must not keep the result past its next call, and must store sdsdup() of it in a table, not
  * the result. A buffer that a long key made larger than MVCC_LOOKUP_KEY_KEEP bytes is released at the next call. */
+static sds mvcc_lookup_buf = NULL;
+
 static sds mvccLookupKey(int dbid, robj *keyobj) {
-    static sds buf = NULL;
+    sds buf = mvcc_lookup_buf;
     uint64_t dbid_be = htonu64((uint64_t)(uint32_t)dbid);
     char llbuf[LONG_STR_SIZE];
     const char *name;
@@ -11667,7 +11671,16 @@ static sds mvccLookupKey(int dbid, robj *keyobj) {
     memcpy(buf + sizeof(dbid_be), name, name_len);
     sdssetlen(buf, len);
     buf[len] = '\0';
+    mvcc_lookup_buf = buf;
     return buf;
+}
+
+/* Put buf in place of the buffer of mvccLookupKey() and return the old one: the hooks of a forkless save look up keys
+ * while the caller still uses its key (mmSnapTake()). */
+sds replicationMMLookupKeySwap(sds buf) {
+    sds old = mvcc_lookup_buf;
+    mvcc_lookup_buf = buf;
+    return old;
 }
 
 static uint64_t mvccDigestKeyHash(sds mvcc_key) {
@@ -12195,7 +12208,10 @@ static mvccKeyClockEntry *mvccKcGet(dict *d, const char *mk, size_t len) {
     hashtablePosition pos;
     void *existing = NULL;
     mvccKeyClockEntry *e;
-    if (d == server.mvcc_key_clock) server.mm_key_state_lookups++;
+    if (d == server.mvcc_key_clock) {
+        server.mm_key_state_lookups++;
+        mmSnapBefore(MM_SNAP_CLOCKS, lookup);
+    }
     if (!hashtableFindPositionForInsert(d, lookup, &pos, &existing)) {
         e = existing;
     } else {
@@ -12470,6 +12486,7 @@ static unsigned long long mvccStateBucketBytes(uint64_t b) {
 /* Set the key clock of the entry e of d to ts. */
 static void mvccKcSetClock(dict *d, mvccKeyClockEntry *e, uint64_t ts) {
     if (d == server.mvcc_key_clock) {
+        mmSnapBefore(MM_SNAP_CLOCKS, e->de.key);
         mvccTombClockChanged(e, 1, ts);
     } else if (mvcc_tombs_load) {
         mvccTombDb *t = mvccTombDbOf(mvcc_tombs_load, e->de.key, sdslen(e->de.key));
@@ -12486,6 +12503,7 @@ static void mvccKcSetClock(dict *d, mvccKeyClockEntry *e, uint64_t ts) {
 
 /* Set the tie-break of the entry e of d to tie (0: none), which the entry takes. */
 static void mvccKcTakeTie(dict *d, mvccKeyClockEntry *e, mvccTieRef tie) {
+    if (d == server.mvcc_key_clock) mmSnapBefore(MM_SNAP_CLOCKS, e->de.key);
     mvccTieRef old = e->tie;
     mvccTombDb *t = mvccTombTieChanged(d, e, tie);
     e->tie = tie;
@@ -12512,7 +12530,10 @@ static int mvccKcDelete(dict *d, const sds mk) {
 /* Take the entry of the composed key mk out of d without a free (mvccKcInsert() puts it into a table again), or NULL. */
 static mvccKeyClockEntry *mvccKcPop(dict *d, const sds mk) {
     void *popped = NULL;
-    if (d == server.mvcc_key_clock) server.mm_key_state_lookups++;
+    if (d == server.mvcc_key_clock) {
+        server.mm_key_state_lookups++;
+        mmSnapBefore(MM_SNAP_CLOCKS, mk);
+    }
     if (!hashtablePop(d, mk, &popped)) return NULL;
     mvccKeyClockEntry *e = popped;
     mvccKeyClockCounts *c = mvccKcCounts(d);
@@ -12528,7 +12549,10 @@ static mvccKeyClockEntry *mvccKcPop(dict *d, const sds mk) {
 
 /* Put an entry that mvccKcPop() took into d, which has no entry of its key. */
 static void mvccKcInsert(dict *d, mvccKeyClockEntry *e) {
-    if (d == server.mvcc_key_clock) mvccKeyNoteFlush();
+    if (d == server.mvcc_key_clock) {
+        mvccKeyNoteFlush();
+        mmSnapBefore(MM_SNAP_CLOCKS, e->de.key);
+    }
     serverAssert(hashtableAdd(d, e));
     if (d == server.mvcc_key_clock && e->has_clock && !mvccComposedKeyExists(e->de.key)) mvccTombKeyChanged(e, 0);
     mvccKeyClockCounts *c = mvccKcCounts(d);
@@ -12539,9 +12563,23 @@ static void mvccKcInsert(dict *d, mvccKeyClockEntry *e) {
 
 /* Remove all entries of d. */
 static void mvccKcEmpty(dict *d) {
+    if (d == server.mvcc_key_clock) mmSnapCancel("the key clocks are cleared");
     dictEmpty(d, NULL);
     memset(mvccKcCounts(d), 0, sizeof(mvccKeyClockCounts));
     if (d == server.mvcc_key_clock) mvccTombReset();
+}
+
+/* A forkless save (mm_snapshot.c): the digest term of an entry of the key clock table, and the entry in the format of a
+ * batch of key clocks in an RDB (rdbMVCCKeyClockAppend()). */
+uint64_t replicationMMKeyClockSnapTerm(dictEntry *de) {
+    return mvccKcTerm((mvccKeyClockEntry *)de);
+}
+
+void replicationMMKeyClockSnapAppend(sds *buf, dictEntry *de) {
+    const mvccKeyClockEntry *e = (mvccKeyClockEntry *)de;
+    if (!e->has_clock || e->clock == 0) return;
+    mvccTieBuf tie_buf;
+    *buf = rdbMVCCKeyClockAppend(*buf, e->de.key, e->clock, mvccTieStr(e->tie, &tie_buf));
 }
 
 /* Return 1 if the tie-break of the entry e has the mark of mvccTieBreakMadeOver(). */
@@ -12685,6 +12723,7 @@ static int mmSlotsAll(const unsigned char *slots) {
  * flush of this node (mvccFlushCommandLazy()), lazyfree-lazy-server-del for the keys that this call removes. */
 static void mvccApplyFlush(int dbid, uint64_t ts, int delete_keys, const unsigned char *slots, int lazy) {
     if (ts == 0 || server.mvcc_db_flush_clock == NULL) return;
+    mmSnapCancel("a flush");
     unsigned char all[CLUSTER_SLOTS / 8];
     if (!server.cluster_enabled) {
         if (slots && mmSlotsAll(slots)) slots = NULL;
@@ -14938,6 +14977,7 @@ static dict *mvccKeyElemsTable(void) {
 
 /* Add the element entry of a key that has none. The table owns mvcc_key and e. */
 static void mvccKeyElemsAdd(sds mvcc_key, mvccKeyElems *e) {
+    mmSnapBefore(MM_SNAP_ELEMS, mvcc_key);
     serverAssert(dictAdd(mvccKeyElemsTable(), mvcc_key, e) == DICT_OK);
     e->charge = MVCC_KEY_ELEMS_BYTES + sdslen(mvcc_key);
     e->charged_at = e->key.ts;
@@ -14973,6 +15013,7 @@ static mvccKeyElems *mvccGetKeyElems(int dbid, robj *keyobj, int create) {
     mvccTieBuf tie_buf;
     char *key_tb = mvccGetKeyTieBreak(dbid, keyobj, &tie_buf);
     sds key = mvccComposeKey(dbid, keyobj);
+    mmSnapBeforeAccess(MM_SNAP_ELEMS, key);
     dictEntry *de = server.mvcc_key_elems ? dictFind(server.mvcc_key_elems, key) : NULL;
     if (de != NULL) {
         mvccKeyElems *e = dictGetVal(de);
@@ -15050,6 +15091,7 @@ static uint64_t mvccPartialLocal(int dbid, robj *keyobj) {
 
 /* Set the clock since which a key has all writes (0: the key is complete). */
 static void mvccPartialSet(sds mvcc_key, uint64_t since) {
+    if (since || (mvcc_partial && dictSize(mvcc_partial))) mmSnapBefore(MM_SNAP_PARTIAL, mvcc_key);
     if (since == 0) {
         if (mvcc_partial == NULL || dictDelete(mvcc_partial, mvcc_key) != DICT_OK) return;
         mvccMarkComposed(mvcc_key);
@@ -15073,10 +15115,15 @@ static void mvccPartialDrop(int dbid, robj *keyobj) {
 }
 
 static void mvccPartialClear(void) {
+    mmSnapCancel("the partial keys are cleared");
     if (mvcc_partial) dictRelease(mvcc_partial);
     mvcc_partial = NULL;
     mvcc_partial_cursor = 0;
     mvcc_removed_clock = 0;
+}
+
+dict *replicationMMPartialTable(void) {
+    return mvcc_partial;
 }
 
 int replicationMMKeyIsPartial(int dbid, robj *key) {
@@ -15307,6 +15354,7 @@ static void mvccPartialFlush(int dbid, uint64_t ts, const unsigned char *slots) 
                 int slot = mvccComposedKeySlot(mk);
                 if (!(slots[slot / 8] & (1 << (slot % 8)))) continue;
             }
+            mmSnapBefore(MM_SNAP_PARTIAL, mk);
             dictDelete(mvcc_partial, mk);
         }
         dictReleaseIterator(di);
@@ -17568,6 +17616,7 @@ static robj *mvccAgesValue(sds mk, mvccKeyElems *e) {
     if (!peers || mvccAgesOver(0) || (valid && e->reset.ts <= safe && e->ages->top <= safe && e->ages->ops <= safe) ||
         (!valid && safe && e->reset.ts > safe + MVCC_AGES_LAG_US && mvccAgesOver(mvccAgesLimit() / 2))) {
         if (e->ages) {
+            mmSnapBefore(MM_SNAP_ELEMS, mk);
             if (mvccAgesOver(0)) {
                 mvcc_ages.refused++;
                 mvccAgesDrop(e);
@@ -17602,6 +17651,7 @@ int replicationMMOpGone(sds mk, sds name, uint64_t ts, const char *tie_break) {
     int valid = mvccAgesValid(e);
     if (!valid && ts <= mvcc_ages.safe) return 1;
     if (!valid && (server.loading || !server.active_replica || !server.multi_master || server.mm_merging)) return 0;
+    mmSnapBefore(MM_SNAP_ELEMS, mk);
     robj *o = mmAwayValue(mk, &dbid, &keyobj);
     if (!valid && o && (o->type == OBJ_HASH || o->type == OBJ_ZSET)) {
         e = mvccGetKeyElems(dbid, keyobj, 1);
@@ -17627,6 +17677,7 @@ void replicationMMOpMark(sds mk, uint64_t ts) {
     dictEntry *de = server.mvcc_key_elems ? dictFind(server.mvcc_key_elems, mk) : NULL;
     mvccKeyElems *e = de ? dictGetVal(de) : NULL;
     if (!mvccAgesValid(e) || ts <= e->ages->ops) return;
+    mmSnapBefore(MM_SNAP_ELEMS, mk);
     e->ages->ops = ts;
     e->ages->dirty = MVCC_AGES_AOF | MVCC_AGES_FEED;
     mvccMarkComposed(mk);
@@ -17649,6 +17700,7 @@ void replicationMMOpMarkGone(uint64_t ts) {
  * the records use more than 1/4 of their limit: the clocks of the existing elements need the room. Return 0 if e has no
  * record and gets none in this scan. */
 static int mvccAgesGone(sds mk, mvccKeyElems *e, robj *o, sds name, const mvccClock *c, int fttl) {
+    mmSnapBefore(MM_SNAP_ELEMS, mk);
     if (o == NULL) return 0;
     if (!mvccAgesValid(e)) {
         if (mvccElemGcTs(c) <= mvcc_ages.safe) return 1;
@@ -17674,13 +17726,14 @@ static int mvccAgesGone(sds mk, mvccKeyElems *e, robj *o, sds name, const mvccCl
     return 0;
 }
 
-/* The scan of the entry e by the GC is done. A record in which no element can have a clock that a node that is away has
+/* The scan of the entry e of the key mk by the GC is done. A record in which no element can have a clock that a node that is away has
  * goes, if the records use more than half of their limit: it is then only for the frames that come late. The key clock
  * passed the cutoff and the key exists (passed): without a record the entry goes too (return 0). With one, it stays, and
  * its bytes count with the records: the limit of the element state does not remove newer state for it. The clock of the key
  * TTL, and the writes of the last-ID register and the consumer groups of a stream that are newer than mvcc_ages.safe, stay
  * for a delete of the key that comes late (mvccApplyOldKeyDelete()). */
-static int mvccAgesEnd(mvccKeyElems *e, robj *o, int passed) {
+static int mvccAgesEnd(sds mk, mvccKeyElems *e, robj *o, int passed) {
+    if (e->ages) mmSnapBefore(MM_SNAP_ELEMS, mk);
     uint64_t can = mvcc_ages.safe ? mvcc_ages.safe + MVCC_AGES_LAG_US : UINT64_MAX;
     int use = o && mvccAgesValid(e) && ((e->ages->old.ts && e->ages->old.ts <= can) || (e->ages->n && e->ages->base <= can) || !mvccAgesOver(mvccAgesLimit() / 2));
     if (!use) mvccAgesDrop(e);
@@ -17731,6 +17784,7 @@ static void mvccGcKeyElemsScan(void *privdata, void *entry) {
     mvccGcScan *gc = privdata;
     mvccKeyElems *e = dictGetVal(de);
     sds mvcc_key = dictGetKey(de);
+    if (mmSnapHolds(mvcc_key)) return;
     if (mvccGcHoldsElems(mvcc_key, e)) {
         if (e->ages) mvccAgesMarkLate(mvcc_key, e);
         return;
@@ -17785,12 +17839,13 @@ static void mvccGcKeyElemsScan(void *privdata, void *entry) {
         dictReleaseIterator(di);
         mvccFieldTtlCompact(e);
     }
+    if (e->nprev || e->nlasts) mmSnapBefore(MM_SNAP_ELEMS, mvcc_key);
     if (e->nprev) mvccTtlPrevPrune(e, gc->cutoff, NULL);
     if (e->nlasts && mvccStreamLastPrune(e, mvccGcLastsCutoff(e, gc->cutoff), NULL, 1)) {
         mvccMarkComposed(mvcc_key);
         mvccGcMarkForReplicas(mvcc_key);
     }
-    if (!mvccAgesEnd(e, scan, passed && o) && passed && o) {
+    if (!mvccAgesEnd(mvcc_key, e, scan, passed && o) && passed && o) {
         listAddNodeTail(gc->victims, sdsdup(mvcc_key));
     } else if (e->slim) {
         mvccMarkComposed(mvcc_key);
@@ -17849,6 +17904,7 @@ static void mvccSlotSetsFreeAsync(hashtable ***sets) {
  * table of peer element entries (no merge), as these counters also count them. Return 0 if the tables stay. */
 static int mvccStateTablesFree(void) {
     if (mvcc_peer_elems != NULL) return 0;
+    mmSnapCancel("the tables of the clocks are replaced");
     dict *kc = server.mvcc_key_clock;
     hashtableSetType(kc, &mvccKeyClockLoadDictType);
     server.mvcc_key_clock = replicationMMKeyClockTableCreate(0);
@@ -17876,6 +17932,7 @@ static int mvccStateTablesFree(void) {
 static void mvccKeyElemsDelete(sds mk, int lazy) {
     dictEntry *de = server.mvcc_key_elems ? dictFind(server.mvcc_key_elems, mk) : NULL;
     if (de == NULL) return;
+    mmSnapBefore(MM_SNAP_ELEMS, mk);
     if (lazy) mvccKeyElemsEmpty(dictGetVal(de), 1, 1, 0);
     dictDelete(server.mvcc_key_elems, mk);
 }
@@ -17974,7 +18031,7 @@ static int mvccGcElemsBigStep(long long deadline) {
             listDelNode(mvcc_gc.elems_big, ln);
             continue;
         }
-        if (mvccGcHoldsElems(bk->mk, e)) {
+        if (mvccGcHoldsElems(bk->mk, e) || mmSnapHolds(bk->mk)) {
             mvccGcBigKeyFree(bk);
             listDelNode(mvcc_gc.elems_big, ln);
             continue;
@@ -18018,6 +18075,7 @@ static int mvccGcElemsBigStep(long long deadline) {
             mvccGcMarkForReplicas(bk->mk);
         }
         if (timeout) return 0;
+        mmSnapBefore(MM_SNAP_ELEMS, bk->mk);
         mvccFieldTtlCompact(e);
         if (e->nprev) mvccTtlPrevPrune(e, mvcc_gc.cutoff, NULL);
         if (e->nlasts && mvccStreamLastPrune(e, mvccGcLastsCutoff(e, mvcc_gc.cutoff), NULL, 1)) {
@@ -18025,7 +18083,7 @@ static int mvccGcElemsBigStep(long long deadline) {
             mvccGcMarkForReplicas(bk->mk);
         }
         passed = passed && o && dictSize(e->elems) == 0 && e->fttl == NULL;
-        int keep = mvccAgesEnd(e, ctx.o, passed);
+        int keep = mvccAgesEnd(bk->mk, e, ctx.o, passed);
         if (passed) {
             mvccMarkComposed(bk->mk);
             mvccGcMarkForReplicas(bk->mk);
@@ -18512,6 +18570,150 @@ static int mvccAgesDecode(const char **p, const char *end, mvccKeyElems *e) {
     return 1;
 }
 
+/* The encoder of an element entry (mvccEncodeKeyElems()). phase: the part that comes next, di: the open table of a part. */
+typedef struct mvccElemsEncoder {
+    mmSnapEncoder enc;
+    sds mk;
+    mvccKeyElems *e;
+    int phase;
+    dictIterator *di;
+} mvccElemsEncoder;
+
+enum {
+    MVCC_ENC_HEAD,
+    MVCC_ENC_ELEMS,
+    MVCC_ENC_VALUE,
+    MVCC_ENC_GROUPS,
+    MVCC_ENC_LASTS,
+    MVCC_ENC_FIELDS,
+    MVCC_ENC_TAIL,
+    MVCC_ENC_END
+};
+
+#define MVCC_ENC_TIME_CHECK 64
+
+static void mvccEncodeName(sds *blob, sds name) {
+    uint32_t len_be = htonl((uint32_t)sdslen(name));
+    *blob = sdscatlen(*blob, &len_be, sizeof(len_be));
+    *blob = sdscatlen(*blob, name, sdslen(name));
+}
+
+/* Encode the table d as the part w->phase. Return 0 at the deadline (0: none): the next call goes on. The iterator is
+ * safe, so a lookup between two calls does not move the entries. */
+static int mvccEncodeElemTable(mvccElemsEncoder *w, dict *d, uint64_t deadline) {
+    sds *blob = &w->enc.out;
+    if (w->di == NULL) {
+        uint32_t len_be = htonl(d ? (uint32_t)dictSize(d) : 0);
+        *blob = sdscatlen(*blob, &len_be, sizeof(len_be));
+        if (d == NULL) return 1;
+        w->di = dictGetSafeIterator(d);
+    }
+    dictEntry *de;
+    for (unsigned long i = 1; (de = dictNext(w->di)) != NULL; i++) {
+        mvccEncodeName(blob, dictGetKey(de));
+        if (w->phase == MVCC_ENC_FIELDS) {
+            mvccFieldTtl *r = dictGetVal(de);
+            mvccEncodeClock(blob, &r->clock);
+            uint64_t ttl_be = htonu64((uint64_t)r->expire);
+            *blob = sdscatlen(*blob, &ttl_be, sizeof(ttl_be));
+        } else {
+            mvccEncodeClock(blob, dictGetVal(de));
+        }
+        if (deadline && i % MVCC_ENC_TIME_CHECK == 0 && getMonotonicUs() >= deadline) return 0;
+    }
+    dictReleaseIterator(w->di);
+    w->di = NULL;
+    return 1;
+}
+
+static void mvccEncodeElemsHead(sds *blob, sds mvcc_key, mvccKeyElems *e) {
+    mvccEncodeName(blob, mvcc_key);
+    mvccEncodeClock(blob, &e->key);
+    mvccEncodeClock(blob, &e->reset);
+    mvccEncodeClock(blob, &e->meta);
+}
+
+static void mvccEncodeElemsValue(sds *blob, mvccKeyElems *e) {
+    uint8_t type = (uint8_t)(e->type + 1);
+    *blob = sdscatlen(*blob, &type, 1);
+    mvccEncodeClock(blob, &e->value);
+    uint64_t expire_be = htonu64((uint64_t)e->expire);
+    *blob = sdscatlen(*blob, &expire_be, sizeof(expire_be));
+}
+
+static void mvccEncodeElemsLasts(sds *blob, mvccKeyElems *e) {
+    uint32_t len_be = htonl(e->nlasts);
+    *blob = sdscatlen(*blob, &len_be, sizeof(len_be));
+    for (uint32_t i = 0; i < e->nlasts; i++) {
+        uint64_t id_be[2] = {htonu64(e->lasts[i].id.ms), htonu64(e->lasts[i].id.seq)};
+        *blob = sdscatlen(*blob, id_be, sizeof(id_be));
+        mvccEncodeClock(blob, &e->lasts[i].clock);
+    }
+}
+
+static void mvccEncodeElemsTail(sds *blob, mvccKeyElems *e, int ages) {
+    mvccEncodeTtlBefore(blob, e->has_before, e->before);
+    uint32_t len_be = htonl(e->nprev);
+    *blob = sdscatlen(*blob, &len_be, sizeof(len_be));
+    for (uint32_t i = 0; i < e->nprev; i++) {
+        mvccEncodeClock(blob, &e->prev[i].clock);
+        uint64_t ttl_be = htonu64((uint64_t)e->prev[i].expire);
+        *blob = sdscatlen(*blob, &ttl_be, sizeof(ttl_be));
+        mvccEncodeTtlBefore(blob, e->prev[i].has_before, e->prev[i].before);
+    }
+    if (ages) mvccAgesEncode(blob, e);
+}
+
+static int mvccElemsEncoderStep(mmSnapEncoder *enc, uint64_t deadline) {
+    mvccElemsEncoder *w = (mvccElemsEncoder *)enc;
+    mvccKeyElems *e = w->e;
+    int ages = mvccAgesValid(e);
+    int hist = e->nprev || e->has_before || ages;
+    for (; w->phase < MVCC_ENC_END; w->phase++) {
+        if (w->phase == MVCC_ENC_HEAD) {
+            enc->out = sdsempty();
+            mvccEncodeElemsHead(&enc->out, w->mk, e);
+        } else if (w->phase == MVCC_ENC_ELEMS) {
+            if (!mvccEncodeElemTable(w, e->elems, deadline)) return 0;
+        } else if (w->phase == MVCC_ENC_VALUE) {
+            mvccEncodeElemsValue(&enc->out, e);
+        } else if (w->phase == MVCC_ENC_GROUPS) {
+            if (!mvccEncodeElemTable(w, e->groups, deadline)) return 0;
+        } else if (w->phase == MVCC_ENC_LASTS) {
+            if (e->nlasts == 0 && e->fttl == NULL && !hist) return 1;
+            mvccEncodeElemsLasts(&enc->out, e);
+        } else if (w->phase == MVCC_ENC_FIELDS) {
+            if (e->fttl == NULL && !hist) return 1;
+            if (!mvccEncodeElemTable(w, e->fttl, deadline)) return 0;
+        } else if (hist) {
+            mvccEncodeElemsTail(&enc->out, e, ages);
+        }
+    }
+    return 1;
+}
+
+static void mvccElemsEncoderRelease(mmSnapEncoder *enc) {
+    mvccElemsEncoder *w = (mvccElemsEncoder *)enc;
+    if (w->di) dictReleaseIterator(w->di);
+    sdsfree(enc->out);
+    zfree(w);
+}
+
+/* A forkless save (mm_snapshot.c): the number of elements to encode and the encoder of an element entry. mk is the key of
+ * the entry in the table. */
+size_t replicationMMElemsSnapWeight(void *elems) {
+    mvccKeyElems *e = elems;
+    return dictSize(e->elems) + (e->groups ? dictSize(e->groups) : 0) + (e->fttl ? dictSize(e->fttl) : 0) + e->nlasts + e->nprev;
+}
+
+mmSnapEncoder *replicationMMElemsSnapEncoder(sds mk, void *elems) {
+    mvccElemsEncoder *w = zcalloc(sizeof(*w));
+    w->enc = (mmSnapEncoder){mvccElemsEncoderStep, mvccElemsEncoderRelease, NULL};
+    w->mk = mk;
+    w->e = elems;
+    return &w->enc;
+}
+
 /* Save the flush clocks ("mvcc-flush": "<db>:<ts>,..."; in cluster mode "mvcc-slot-flush": "<db>:<first-slot>-<last-slot>:<ts>,...")
  * and the element clocks of each key ("mvcc-elems-N") as RDB AUX fields.
  * mvcc-elems-N: [u32 keylen][mvcc key][key clock][reset clock][meta clock][u32 count] then count x ([u32 len][element][clock]),
@@ -18530,83 +18732,13 @@ static int mvccAgesDecode(const char **p, const char *end, mvccKeyElems *e) {
  * value clock, the TTL of the key, no group clocks, no last-ID register and no field TTL registers.
  * A clock is [u64 ts][u16 tie-break length][tie-break]. All numbers are big endian. */
 static sds mvccEncodeKeyElems(sds mvcc_key, mvccKeyElems *e) {
-    uint32_t len_be = htonl((uint32_t)sdslen(mvcc_key));
-    sds blob = sdsnewlen(&len_be, sizeof(len_be));
-    blob = sdscatlen(blob, mvcc_key, sdslen(mvcc_key));
-    mvccEncodeClock(&blob, &e->key);
-    mvccEncodeClock(&blob, &e->reset);
-    mvccEncodeClock(&blob, &e->meta);
-    len_be = htonl((uint32_t)dictSize(e->elems));
-    blob = sdscatlen(blob, &len_be, sizeof(len_be));
-    dictIterator *ei = dictGetIterator(e->elems);
-    dictEntry *ee;
-    while ((ee = dictNext(ei)) != NULL) {
-        sds name = dictGetKey(ee);
-        len_be = htonl((uint32_t)sdslen(name));
-        blob = sdscatlen(blob, &len_be, sizeof(len_be));
-        blob = sdscatlen(blob, name, sdslen(name));
-        mvccEncodeClock(&blob, dictGetVal(ee));
-    }
-    dictReleaseIterator(ei);
-    uint8_t type = (uint8_t)(e->type + 1);
-    blob = sdscatlen(blob, &type, 1);
-    mvccEncodeClock(&blob, &e->value);
-    uint64_t expire_be = htonu64((uint64_t)e->expire);
-    blob = sdscatlen(blob, &expire_be, sizeof(expire_be));
-    len_be = htonl(e->groups ? (uint32_t)dictSize(e->groups) : 0);
-    blob = sdscatlen(blob, &len_be, sizeof(len_be));
-    if (e->groups) {
-        ei = dictGetIterator(e->groups);
-        while ((ee = dictNext(ei)) != NULL) {
-            sds name = dictGetKey(ee);
-            len_be = htonl((uint32_t)sdslen(name));
-            blob = sdscatlen(blob, &len_be, sizeof(len_be));
-            blob = sdscatlen(blob, name, sdslen(name));
-            mvccEncodeClock(&blob, dictGetVal(ee));
-        }
-        dictReleaseIterator(ei);
-    }
-    int ages = mvccAgesValid(e);
-    int hist = e->nprev || e->has_before || ages;
-    if (e->nlasts == 0 && e->fttl == NULL && !hist) return blob;
-    len_be = htonl(e->nlasts);
-    blob = sdscatlen(blob, &len_be, sizeof(len_be));
-    for (uint32_t i = 0; i < e->nlasts; i++) {
-        uint64_t id_be[2] = {htonu64(e->lasts[i].id.ms), htonu64(e->lasts[i].id.seq)};
-        blob = sdscatlen(blob, id_be, sizeof(id_be));
-        mvccEncodeClock(&blob, &e->lasts[i].clock);
-    }
-    if (e->fttl == NULL && !hist) return blob;
-    len_be = htonl(e->fttl ? (uint32_t)dictSize(e->fttl) : 0);
-    blob = sdscatlen(blob, &len_be, sizeof(len_be));
-    if (e->fttl) {
-        ei = dictGetIterator(e->fttl);
-        while ((ee = dictNext(ei)) != NULL) {
-            sds name = dictGetKey(ee);
-            mvccFieldTtl *r = dictGetVal(ee);
-            len_be = htonl((uint32_t)sdslen(name));
-            blob = sdscatlen(blob, &len_be, sizeof(len_be));
-            blob = sdscatlen(blob, name, sdslen(name));
-            mvccEncodeClock(&blob, &r->clock);
-            uint64_t ttl_be = htonu64((uint64_t)r->expire);
-            blob = sdscatlen(blob, &ttl_be, sizeof(ttl_be));
-        }
-        dictReleaseIterator(ei);
-    }
-    if (!hist) return blob;
-    mvccEncodeTtlBefore(&blob, e->has_before, e->before);
-    len_be = htonl(e->nprev);
-    blob = sdscatlen(blob, &len_be, sizeof(len_be));
-    for (uint32_t i = 0; i < e->nprev; i++) {
-        mvccEncodeClock(&blob, &e->prev[i].clock);
-        uint64_t ttl_be = htonu64((uint64_t)e->prev[i].expire);
-        blob = sdscatlen(blob, &ttl_be, sizeof(ttl_be));
-        mvccEncodeTtlBefore(&blob, e->prev[i].has_before, e->prev[i].before);
-    }
-    if (ages) mvccAgesEncode(&blob, e);
+    mmSnapEncoder *enc = replicationMMElemsSnapEncoder(mvcc_key, e);
+    enc->step(enc, 0);
+    sds blob = enc->out;
+    enc->out = NULL;
+    enc->release(enc);
     return blob;
 }
-
 
 typedef struct mvccListAux {
     rio *rdb;
@@ -18699,6 +18831,7 @@ static int mvccGcMarkAuxAdd(const char *mvcc_key, size_t len, uint64_t ts, void 
  * local remove in mm-removed-clock. */
 static int mvccPartialSaveRdb(rio *rdb) {
     if (mvcc_removed_clock && rdbSaveAuxFieldStrInt(rdb, "mm-removed-clock", (long long)mvcc_removed_clock) == -1) return C_ERR;
+    if (mmSnapSplit(rdb, MM_SNAP_PARTIAL)) return C_OK;
     mvccGcMarksAux ma = {rdb, "mm-partial-", 0, NULL, 0};
     if (mvccPartialForEach(mvccGcMarkAuxAdd, &ma) != C_OK) return C_ERR;
     return mvccGcMarksAuxFlush(&ma);
@@ -18710,7 +18843,7 @@ static int mvccPartialSaveRdb(rio *rdb) {
 int replicationMVCCSaveOpsAuxFields(rio *rdb) {
     if (mmOpsGcFloor() && rdbSaveAuxFieldStrInt(rdb, "mm-ops-floor", (long long)mmOpsGcFloor()) == -1) return -1;
     mvccListAux oa = {rdb, 0};
-    if (mmOpsForEach(mvccOpsAuxWrite, &oa) != C_OK) return -1;
+    if (!mmSnapSplit(rdb, MM_SNAP_OPS) && mmOpsForEach(mvccOpsAuxWrite, &oa) != C_OK) return -1;
     return rdbSaveAuxFieldStrInt(rdb, "mvcc-ops-sent", 1) == -1 ? -1 : 0;
 }
 
@@ -18737,11 +18870,11 @@ int replicationMVCCSaveAuxFields(rio *rdb) {
     sdsfree(slot_flush);
     if (rc == -1) return -1;
     mvccListAux la = {rdb, 0};
-    if (mmListForEach(mvccListAuxWrite, &la) != C_OK) return -1;
+    if (!mmSnapSplit(rdb, MM_SNAP_LISTS) && mmListForEach(mvccListAuxWrite, &la) != C_OK) return -1;
     mvccGcMarksAux ma = {rdb, "mm-gcmarks-", 0, NULL, 0};
-    if (mmOpsGcMarksForEach(mvccGcMarkAuxAdd, &ma) != C_OK || mvccGcMarksAuxFlush(&ma) != C_OK) return -1;
+    if (!mmSnapSplit(rdb, MM_SNAP_MARKS) && (mmOpsGcMarksForEach(mvccGcMarkAuxAdd, &ma) != C_OK || mvccGcMarksAuxFlush(&ma) != C_OK)) return -1;
     if (mvccPartialSaveRdb(rdb) != C_OK) return -1;
-    if (server.mvcc_key_elems == NULL) return 0;
+    if (mmSnapSplit(rdb, MM_SNAP_ELEMS) || server.mvcc_key_elems == NULL) return 0;
 
     unsigned long id = 0;
     dictIterator *di = dictGetIterator(server.mvcc_key_elems);
@@ -19024,6 +19157,7 @@ static void mvccRdbKeyElemsAdd(sds mvcc_key, mvccKeyElems *e, int merge) {
     }
     dictEntry *existing = dictFind(mvccKeyElemsTable(), mvcc_key);
     if (existing) {
+        mmSnapBefore(MM_SNAP_ELEMS, mvcc_key);
         if (merge && server.lazyfree_lazy_server_del) mvccKeyElemsEmpty(dictGetVal(existing), 1, 1, 0);
         mvccKeyElemsDestructor(dictGetVal(existing));
         dictSetVal(server.mvcc_key_elems, existing, e);
@@ -19785,6 +19919,7 @@ static int mvccStateApplyKey(sds mvcc_key, long long ts, sds tie_break, sds entr
         }
     }
     robj *keyobj = createStringObject(mvcc_key + sizeof(dbid_be), sdslen(mvcc_key) - sizeof(dbid_be));
+    mmSnapBefore(MM_SNAP_ELEMS, mvcc_key);
     if (ts == 0) {
         mvccRemoveKeyClock(mvcc_key);
     } else {
@@ -22733,6 +22868,7 @@ static void mmMergeBulkStart(rdbSaveInfo *rsi) {
         if (mm_merge_keys_count > 0 && server.mvcc_key_clock) hashtableTryExpand(server.mvcc_key_clock, (size_t)mm_merge_keys_count);
         return;
     }
+    mmSnapCancel("a merge takes the key clocks of the peer");
     dict *old_clock = server.mvcc_key_clock;
     server.mvcc_key_clock = rsi->mvcc_key_clock;
     rsi->mvcc_key_clock = dictCreate(&mvccKeyClockDictType);
@@ -43981,6 +44117,11 @@ static int replicationMMMergeKeepsRdbChild(int use_diskless_load) {
 }
 
 void replicaBeforeLoadPrimaryRDB(connection *conn, int use_diskless_load) {
+    if (mmSnapNeeded() && isForklessSaveInProgress()) {
+        serverLog(LL_NOTICE, "Multi-master: the load of the RDB of a peer stops the forkless save. It starts again later.");
+        forklessSaveCancel();
+        server.rdb_bgsave_scheduled = 1;
+    }
     mmLineageLoadStart();
     repl_load_cancellations = repl_handshake_cancellations;
     repl_load_runs = 1;

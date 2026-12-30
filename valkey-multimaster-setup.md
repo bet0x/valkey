@@ -2370,6 +2370,10 @@ does not allow `MULTIMASTER`. In cluster mode, each node removes the old ID at o
     to merge from it while it gets its first full sync from that upstream. A stop of the child made the peer start
     that sync again. `INFO multimaster`: `mm_merge_kept_rdb_children`.
 
+    A save without fork (`forkless-policy prefer-forkless`) is not on for multi-master yet: `BGSAVE` and the save points
+    use fork. At its end such a save checks the multi-master state of the keys. If the check fails, the node deletes the
+    file and saves with fork. `INFO multimaster`: `mm_snapshot_check_failures`.
+
     While a restart repair runs (at most 120 s from its start), the node starts no `save` point BGSAVE. It also starts
     no automatic or scheduled AOF rewrite. The reason: each merge of the repair stops such a child, and the syncs that
     the upstreams ask for in step 2 waited for it. These BGSAVEs and AOF rewrites start when the repair ends.

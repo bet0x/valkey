@@ -6,6 +6,7 @@
 
 #include "fmacros.h"
 #include "bgiteration.h"
+#include "mm_snapshot.h"
 #include "dict.h"
 #include "fifo.h"
 #include "kvstore.h"
@@ -2450,6 +2451,20 @@ static void blockClientOnKeySet(client *c, hashtable *waitOnKeys) {
 }
 
 
+/* Multi-master: add the keys that a command writes and that have a large state that the save does not have yet
+ * (mmSnapClientWaits()) to waitOnKeys. Return true if there is one. */
+static bool waitForLargeStates(int dbid, robj **argv, getKeysResult *result, hashtable *waitOnKeys) {
+    bool waits = false;
+    for (int i = 0; i < result->numkeys; i++) {
+        robj *key = argv[result->keys[i].pos];
+        if ((result->keys[i].flags & CMD_KEY_RO) || !mmSnapClientWaits(dbid, key)) continue;
+        hashtableAdd(waitOnKeys, key);
+        waits = true;
+    }
+    return waits;
+}
+
+
 // PUBLIC API
 bool bgIteration_blockClientForWrites(client *c, bgIterationWrite *writes, int n) {
     serverAssert(hasMainThreadExclusivity());
@@ -2469,6 +2484,7 @@ bool bgIteration_blockClientForWrites(client *c, bgIterationWrite *writes, int n
                                                               result.keys, numkeys, waitOnKeys)) {
             mustBlock = true;
         }
+        if (waitForLargeStates(writes[i].dbid, writes[i].argv, &result, waitOnKeys)) mustBlock = true;
         getKeysFreeResult(&result);
     }
     if (mustBlock) blockClientOnKeySet(c, waitOnKeys);
@@ -2583,6 +2599,10 @@ bool bgIteration_blockClientIfRequired(client *c) {
                     mustBlock = expediteKeysForWriteOnAllIterators(
                         c->db->id, c->cmd, c->argc, c->argv, keyrefs, numkeys, waitOnKeys);
                 }
+            }
+            if (!c->flag.script && !c->flag.multi && !c->flag.deny_blocking && !c->flag.primary && c->conn &&
+                server.rreplay_exec_depth == 0 && waitForLargeStates(c->db->id, c->argv, &result, waitOnKeys)) {
+                mustBlock = true;
             }
         } else {
             // WRITE commands with no keys should always be replicated.  SWAPDB, FLUSH, FUNCTION, etc.
