@@ -475,7 +475,8 @@ static int mmProofOwnFrom(client *c, const char *value);
 
 /* The keys that one side of a merge has and the other side deleted, when the GC of the other side has removed the
  * tombstones (mmAwayStart()). in: the peer RDB has the key and this node does not. out: this node has the key and the
- * peer RDB does not. limit: a missing key with a key clock up to it is a delete (0: none is). covers: the data covers of
+ * peer RDB does not. limit: a missing key with a key clock up to it is a delete (0: none is). all: the side without the
+ * key had each write up to it that the other node has, with or without a GC (0: not known). covers: the data covers of
  * the side without the key. gc_own, gc_peer: the highest GC cutoffs of the two nodes. seen: the keys of the peer RDB
  * without a key clock. proof: cluster mode, what the side without the key had (in place of covers and gaps), and slots: the
  * slots in which a missing key can be a delete. gc: the highest GC cutoff of the side without the key. elems: both nodes use
@@ -485,6 +486,7 @@ static int mmProofOwnFrom(client *c, const char *value);
  * once. kept: the elements that stay with partial writes that can be older than the delete (mmAwayElemLost()). */
 typedef struct mmAwaySide {
     uint64_t limit;
+    uint64_t all;
     struct mmRdbFilterCover *covers;
     int n;
     mmGaps gaps;
@@ -13168,6 +13170,7 @@ struct mvccClock;
 struct mvccKeyElems;
 struct mmAwayKey;
 static int mmAwayElemLost(const mmAwaySide *side, sds mk, const struct mvccKeyElems *e, sds name, const struct mvccClock *own, int ops, const struct mvccClock *reset, uint64_t since, uint64_t flush, uint64_t *clock);
+static int mmAwayElemComplete(const mmAwaySide *side, sds mk, const struct mvccKeyElems *e, sds name, const struct mvccClock *c);
 static sds mmAwaySplitKey(serverDb *db, sds key, robj *val, const rdbSaveInfo *rsi);
 static void mmAwayPruneStream(sds mk, robj *val, const rdbSaveInfo *rsi);
 static void mmAwayElemFound(struct mmAwayKey **k, sds mk, sds name, uint64_t clock);
@@ -14590,8 +14593,8 @@ static const mvccClock *mvccElemFreshFloor(const mvccKeyElems *e) {
     return mvccAgesValid(e) && mvccClockCmp(&e->ages->old, e->reset.ts, e->reset.tie_break) < 0 ? &e->ages->old : &e->reset;
 }
 
-/* A merge keeps the element name of this node: its limit in the record of this node stays, so mvccAgesJoin() must not take
- * the slot of the peer. A slot without a time is one to skip. removed: the peer does not have the element, and the clock
+/* A merge keeps the element name of this node, or this node had each write of it (mmAwayElemComplete()): its limit in the
+ * record of this node stays, so mvccAgesJoin() must not take the slot of the peer. A slot without a time is one to skip. removed: the peer does not have the element, and the clock
  * late of the peer gets the clock of the slot. */
 static void mvccAgesJoinSkip(mvccKeyElems *pe, const_sds name, int removed) {
     mvccAges *p = pe->ages;
@@ -14602,6 +14605,23 @@ static void mvccAgesJoinSkip(mvccKeyElems *pe, const_sds name, int removed) {
     uint64_t ts = mvccAgesSlotClock(p, *slot, &c, buf) ? c.ts : p->top;
     if (removed && ts > p->late) p->late = ts;
     *slot = *slot >> 32 << 32 | MVCC_AGES_ORIGINS;
+}
+
+/* A merge gives e the element name of the other node, which had each write of it (mmAwayElemComplete()). The oldest partial
+ * write of the element in the log of the other node that the merge applies again has the clock (ts, tie_break): it is not in the
+ * value yet. So the limit in the record of e goes back to before it, or it would be refused as old. All older writes are in the
+ * value, so without such a write the limit stays. */
+static void mvccAgesSlotBefore(mvccKeyElems *e, const_sds name, uint64_t ts, const char *tie_break) {
+    if (ts <= 1000 || mvccAgesSlotOf(e, name) == 0) return;
+    mvccAges *a = e->ages;
+    uint32_t h = mvccAgesHash(name, sdslen(name));
+    mvccClock c = {ts - 1000, (char *)tie_break};
+    char buf[CONFIG_RUN_ID_SIZE + 3];
+    mvccClock cur;
+    if (mvccAgesSlotClock(a, *mvccAgesSlot(a, h), &cur, buf) && cur.ts < ts) return;
+    if (!mvccAgesNoteHash(a, h, &c, 0)) return;
+    uint64_t t = (c.ts - a->base) / 1000 + 1;
+    if (t < MVCC_AGES_TIME_MAX) *mvccAgesSlot(a, h) = (uint64_t)h << 32 | t << 3 | (uint64_t)(unsigned)mvccAgesOrigin(a, c.tie_break);
 }
 
 /* A merge gives e the elements of pe: the record of e gets what the peer knows of the elements that no side has. The
@@ -21865,13 +21885,17 @@ static mvccClock mvccMergeExactReset(const mvccKeyElems *e) {
  * that each side has the reset clock of the key clock). Both sides get the same winner in any direction, so the merges
  * of a divergence repair make them converge.
  * The newer meta clock gives the key TTL; if neither side has a meta clock, the TTL with the higher rank wins.
- * peer_flush: the clock of a peer key without a key clock, only for the compare (mvccPeerFlushClock()).
+ * peer_flush: the clock of a peer key without a key clock, only for the compare (mvccPeerFlushClock()). The element entry
+ * of such a key has this clock too, as on this node (mvccGetKeyElems()).
  * peer_since and mvccPartialLocal(): a side that can lack older writes of the key (mvccPartialGet()). An element that it
  * does not have and has no clock of is then no removed element (mvccMergePartialElem()).
  * An element that one side does not have and has no clock of: mmAwayElemLost() tells if that side deleted it, or never had
  * its last write. A deleted element of this node goes later, after a save (mmAwayElemFound()).
+ * If only one side can lack older writes, and the other side had each write that it has of the element, the other side
+ * gives the element (mmAwayElemComplete()).
  * A side that has an element of a hash or a sorted set with a write in its record (mvccAges) that is newer than the clock
- * of the deleted element of the other side keeps it: the other side did not get that write.
+ * of the deleted element of the other side keeps it: the other side did not get that write, or it is only in its log. The
+ * clock of the deleted element can also be an upper limit from a record (clocks).
  * An element that comes from the peer gets its clock here, so the record of the local elements without a clock (mvccAges)
  * stays valid, also with a newer reset clock. Only an element without a clock (add-wins) makes it not valid.
  * A forced GC gives a key the newest removed element clock as reset clock. A partial write of the other side that is older
@@ -21893,8 +21917,9 @@ static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long pe
     long long local_expire = local ? getExpire(db, keyobj) : -1;
     int type = peer ? peer->type : (local ? local->type : (replicationMMAddWins() ? OBJ_SET : OBJ_HASH));
     mvccKeyElems *synthetic = NULL;
-    uint64_t base_ts = peer_ts == 0 && pe == NULL && peer ? peer_flush : peer_ts;
-    if (pe == NULL || pe->key.ts != peer_ts || !mvccTieBreakEqual(pe->key.tie_break, peer_tb)) pe = synthetic = mvccSyntheticKeyElems(base_ts, peer_tb);
+    int valid = pe && pe->key.ts == peer_ts && mvccTieBreakEqual(pe->key.tie_break, peer_tb);
+    uint64_t base_ts = peer_ts == 0 && !valid && peer ? peer_flush : peer_ts;
+    if (!valid && !(pe && pe->key.ts == base_ts && mvccTieBreakEqual(pe->key.tie_break, peer_tb))) pe = synthetic = mvccSyntheticKeyElems(base_ts, peer_tb);
     mvccKeyElems *le = mvccGetKeyElems(dbid, keyobj, 1);
     int ages = mvccAgesValid(le);
     if (type == OBJ_HASH && replicationMMRules()) {
@@ -21963,7 +21988,7 @@ static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long pe
         const mvccClock *lc = mvccMergeElemClock(le, le_de, name, clocks, clocks && mvccHasElement(local, name), &lclock, lbuf);
         const mvccClock *pc = mvccMergeElemClock(pe, pe_de, name, clocks, clocks && mvccHasElement(peer, name), &pclock, pbuf);
         int unclocked = pc->ts == 0 && lc->ts == 0;
-        int peer_wins;
+        int peer_wins, complete = 0;
         if (floor && mvccClockEqual(pc, lc) && mvccHasElement(peer, name) && mvccHasElement(local, name))
             peer_wins = floor > 0;
         else if (unclocked || (!floor && mvccClockEqual(pc, lc)))
@@ -21974,11 +21999,15 @@ static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long pe
             mvccPartialElem lp = {local_since, mmOpsMergeLocalFloor(), le_de != NULL, mvccHasElement(local, name), lc};
             mvccPartialElem pp = {peer_since, mvcc_merge_peer_floor, pe_de != NULL, mvccHasElement(peer, name), pc};
             int side = mvccMergePartialElem(&pp, &lp);
+            if (ops && away_mk && local_since == 0 && mmAwayElemComplete(&mm_away.in, away_mk, pe, name, pc))
+                side = -1, complete = 1;
+            else if (ops && away_mk && peer_since == 0 && mmAwayElemComplete(&mm_away.out, away_mk, le, name, lc))
+                side = complete = 1;
             if (side) peer_wins = side > 0;
         }
-        if (ops && pe_de && !mvccHasElement(peer, name) && mvccAgesNewer(le, name, pc->ts) && mvccHasElement(local, name))
+        if (ops && !complete && (pe_de || clocks) && !mvccHasElement(peer, name) && mvccAgesNewer(le, name, pc->ts) && mvccHasElement(local, name))
             peer_wins = 0;
-        else if (ops && le_de && !mvccHasElement(local, name) && mvccAgesNewer(pe, name, lc->ts) && mvccHasElement(peer, name))
+        else if (ops && !complete && (le_de || clocks) && !mvccHasElement(local, name) && mvccAgesNewer(pe, name, lc->ts) && mvccHasElement(peer, name))
             peer_wins = 1;
         int seen = add_wins ? mvccMergeSeenRemove(peer, local, name, pe_de ? pc : NULL, pc->ts, le_de ? lc : NULL, lc->ts) : 0;
         if (seen) peer_wins = seen > 0;
@@ -21997,8 +22026,13 @@ static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long pe
             if (lost) peer_wins = lost < 0;
         }
         if (!peer_wins && exact && le_de == NULL && lc->ts) mvccElemClockAdd(le->elems, sdsdup(name), lc->ts, lc->tie_break);
-        if (!peer_wins && ages && peer_ages && mvccHasElement(local, name)) mvccAgesJoinSkip(pe, name, !mvccHasElement(peer, name));
+        if (!peer_wins && ages && peer_ages && (complete || mvccHasElement(local, name))) mvccAgesJoinSkip(pe, name, !complete && !mvccHasElement(peer, name));
         if (!peer_wins) continue;
+        if (complete) {
+            const char *tie_break = NULL;
+            uint64_t ts = mmOpsMergeOldestWrite(away_mk, name, 0, &tie_break);
+            mvccAgesSlotBefore(le, name, ts, tie_break);
+        }
         if (unclocked || !mvccElementEqual(peer, local, name))
             mvccMergeNoteChange();
         else if (mvccClockChanges(pc->ts, pc->tie_break, lc))
@@ -42016,22 +42050,23 @@ static void mmAwayCapSelf(mmAwayNode *self, const rdbSaveInfo *rsi) {
  *   limit is at most the data cover of lacks for each origin of which has can have a newer write.
  * - lacks removed the tombstone: the key clock is below its GC cutoff. Else it would have a tombstone, so a key without
  *   one is not a delete.
- * mmAwayTest() then checks each clock of the key. */
+ * mmAwayTest() then checks each clock of the key. The second rule alone gives the bound all, for mmAwayElemComplete(). */
 static void mmAwaySideSet(mmAwaySide *side, const mmAwayNode *lacks, const mmAwayNode *has, int away) {
     int passed = away;
+    side->all = UINT64_MAX;
+    for (int i = 0; i < has->n; i++) {
+        uint64_t cover = mmAwayCover(lacks, has->o[i].id);
+        if (cover < has->o[i].max && cover < side->all) side->all = cover;
+    }
     for (int i = 0; i < lacks->n && !passed; i++) {
         uint64_t need = lacks->o[i].max < lacks->gc ? lacks->o[i].max : lacks->gc;
         passed = mmAwayCover(has, lacks->o[i].id) < need;
     }
     if (!passed || lacks->gc == 0) return;
-    side->limit = lacks->gc - 1;
-    for (int i = 0; i < has->n; i++) {
-        uint64_t cover = mmAwayCover(lacks, has->o[i].id);
-        if (cover < has->o[i].max && cover < side->limit) side->limit = cover;
-    }
+    side->limit = lacks->gc - 1 < side->all ? lacks->gc - 1 : side->all;
 }
 
-/* What the node lacks had, for mmAwayTest() and mmAwayElemLost(). */
+/* What the node lacks had, for mmAwayTest(), mmAwayElemLost() and mmAwayElemComplete(). */
 static void mmAwaySideCovers(mmAwaySide *side, const mmAwayNode *lacks, const mmGaps *gaps) {
     side->gaps = *gaps;
     side->gc = lacks->gc;
@@ -42134,10 +42169,10 @@ static int mmAwayActive(void) {
 }
 
 /* Return 1 if the side without the key mk (composed key) had the write with the clock (ts, tie_break) and, with elems, each
- * write that the element entry elems shows. A clock that is newer than the limit, in a gap or without an origin is not
+ * write that the element entry elems shows. A clock that is newer than limit, in a gap or without an origin is not
  * known. */
-static int mmAwayHad(const mmAwaySide *side, sds mk, uint64_t ts, const char *tie_break, mvccKeyElems *elems) {
-    if (ts == 0 || ts > side->limit || mmGapsHas(&side->gaps, ts)) return 0;
+static int mmAwayHadTo(const mmAwaySide *side, uint64_t limit, sds mk, uint64_t ts, const char *tie_break, mvccKeyElems *elems) {
+    if (ts == 0 || ts > limit || mmGapsHas(&side->gaps, ts)) return 0;
     if (side->proof) {
         int slot = mvccComposedKeySlot(mk);
         if (!(side->slots[slot / 8] & (1 << (slot % 8)))) return 0;
@@ -42153,6 +42188,11 @@ static int mmAwayHad(const mmAwaySide *side, sds mk, uint64_t ts, const char *ti
     mm_rdb_filter.n = n;
     mm_rdb_filter.proof = NULL;
     return !newer;
+}
+
+/* mmAwayHadTo() for a delete: up to the limit of the side. */
+static int mmAwayHad(const mmAwaySide *side, sds mk, uint64_t ts, const char *tie_break, mvccKeyElems *elems) {
+    return mmAwayHadTo(side, side->limit, mk, ts, tie_break, elems);
 }
 
 /* Return 1 if the side had each write up to the clock ts of a key (0: there is none) that shows no clock or only an upper
@@ -42295,6 +42335,31 @@ static void mmAwayOpKeep(sds mk, sds name) {
     if (mm_away.kept == NULL) mm_away.kept = dictCreate(&mvccNameSetDictType);
     sds k = mmAwayOpName(mk, name);
     if (dictAdd(mm_away.kept, k, NULL) != DICT_OK) sdsfree(k);
+}
+
+/* The side has all writes of the key mk (mvccPartialGet() 0), and the other node can lack some: a delete or an overwrite
+ * that was in doubt there (mvccKeyInDoubt()), or a remove without a delete. Return 1 if it is proved that the side had each
+ * write that the other node has of the element name of a hash or a sorted set: so the side gives the element. The clocks
+ * do not tell this: a partial write in the record of a forced GC (mvccAges) is newer than the delete before it, but the
+ * value of the other node still has what the delete removed. e: the entry of the other node, c: its clock of the element.
+ * Without the proof it is 0, and the clocks decide: a clock without an origin, a write after the bound all of the side, a
+ * gap in the data of the side before the newest write, or a partial write in a log that the side did not have. The gap
+ * that starts at 0 is the time before the first sync of the side: it counts only for a clock in it. */
+static int mmAwayElemComplete(const mmAwaySide *side, sds mk, const mvccKeyElems *e, sds name, const mvccClock *c) {
+    if (!mm_away.ages || !mmAwayHadTo(side, side->all, mk, c->ts, c->tie_break, NULL)) return 0;
+    char buf[CONFIG_RUN_ID_SIZE + 3];
+    mvccClock age = {0, NULL};
+    uint64_t slot = mvccAgesSlotOf(e, name);
+    if (slot && !(mvccAgesSlotClock(e->ages, slot, &age, buf) && mmAwayHadTo(side, side->all, mk, age.ts, age.tie_break, NULL))) return 0;
+    uint64_t ops = mvccAgesValid(e) ? e->ages->ops : mmAwayOpsOf(side, mk), top = c->ts > age.ts ? c->ts : age.ts;
+    if (ops > top) top = ops;
+    if (top > side->all || mmGapsHas(&side->gaps, top)) return 0;
+    for (int i = 0; i < side->gaps.n; i++)
+        if (side->gaps.r[i].lo && side->gaps.r[i].lo <= top) return 0;
+    const char *tie_break;
+    uint64_t ts = mmOpsMergeNewestWrite(mk, name, side != &mm_away.in, &tie_break);
+    if (ts && !mmAwayHadTo(side, side->all, mk, ts, tie_break, NULL)) return 0;
+    return !(side == &mm_away.in && mmAwayOpNoted(mk, name));
 }
 
 /* An element of a collection (composed key mk) that one side of a merge has with the clock c, and that the other side does
@@ -43302,11 +43367,11 @@ static int mmProofHas(const mmProof *lacks, int slot, uint64_t ts, const char *t
  *   other nodes of the cluster of lacks (group): they wrote into a slot of lacks only before lacks got the slot
  * - only slots that both nodes own, and that did not move on a node since that merge
  * has missed deletes if it is away, or if it did not get the frames of lacks (or of an origin that both know) up to the
- * GC cutoff of lacks. mmAwayTest() then checks each clock of the key with mmProofHas(). */
+ * GC cutoff of lacks. mmAwayTest() then checks each clock of the key with mmProofHas(). The bound all is the limit
+ * without the rules of the GC. */
 static void mmProofSideSet(mmAwaySide *side, const mmProof *lacks, const mmProof *has) {
     const mmProofOrigin *merged = mmProofFind(lacks, has->own);
     const mmProofOrigin *me = mmProofFind(has, lacks->own);
-    if (lacks->gc == 0) return;
     if (merged == NULL || merged->merged_peer == 0 || merged->merged_peer < has->base) {
         serverLog(LL_VERBOSE, "MM merge: a key that only node %s has is not a delete: node %s merged no full RDB of it after clock %llu.",
                   has->own, lacks->own, (unsigned long long)has->base);
@@ -43322,22 +43387,14 @@ static void mmProofSideSet(mmAwaySide *side, const mmProof *lacks, const mmProof
                   has->own, lacks->own, o->id);
         return;
     }
-    int passed = has->away;
-    for (int i = 0; i < lacks->n && !passed; i++) {
-        const mmProofOrigin *o = &lacks->o[i];
-        uint64_t need = o->max < lacks->gc ? o->max : lacks->gc;
-        uint64_t top = mmProofTop(mmProofFind(has, o->id));
-        passed = top < need && (top > 0 || !strcasecmp(o->id, lacks->own));
-    }
-    if (!passed) return;
     const char *limited = "";
-    side->limit = lacks->gc - 1;
+    side->all = UINT64_MAX;
     for (int i = 0; i < has->n; i++) {
         if (me && me != &has->o[i] && me->group && me->group == has->o[i].group) continue;
         if (same && strcasecmp(has->o[i].id, has->own) && has->o[i].frame_at < merged->merged_peer) continue;
         uint64_t top = mmProofTop(mmProofFind(lacks, has->o[i].id));
-        if (top >= has->o[i].max || top >= side->limit) continue;
-        side->limit = top;
+        if (top >= has->o[i].max || top >= side->all) continue;
+        side->all = top;
         limited = has->o[i].id;
     }
     for (int slot = 0; slot < CLUSTER_SLOTS; slot++) {
@@ -43346,6 +43403,19 @@ static void mmProofSideSet(mmAwaySide *side, const mmProof *lacks, const mmProof
         if (has->since && has->since[slot] > merged->merged_peer) continue;
         if (lacks->since && lacks->since[slot] > merged->merged_own) continue;
         side->slots[slot / 8] |= bit;
+    }
+    int passed = has->away;
+    for (int i = 0; i < lacks->n && !passed; i++) {
+        const mmProofOrigin *o = &lacks->o[i];
+        uint64_t need = o->max < lacks->gc ? o->max : lacks->gc;
+        uint64_t top = mmProofTop(mmProofFind(has, o->id));
+        passed = top < need && (top > 0 || !strcasecmp(o->id, lacks->own));
+    }
+    if (!passed || lacks->gc == 0) return;
+    side->limit = side->all;
+    if (lacks->gc - 1 <= side->all) {
+        side->limit = lacks->gc - 1;
+        limited = "";
     }
     serverLog(LL_VERBOSE, "MM merge: a key that only node %s has can be a delete of node %s up to clock %llu%s%s.", has->own, lacks->own,
               (unsigned long long)side->limit, limited[0] ? ", the last known clock of origin " : "", limited);

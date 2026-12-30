@@ -965,6 +965,142 @@ mma_mesh 2 {repl-backlog-size 10mb rreplay-pending-max-entries 10000 mm-divergen
 }
 }
 
+# The same with a fixed order: both nodes have all frames, and no log has a partial write any more. P has the elements from
+# before the delete, and the record of its GC has a partial write that is newer than the delete. A had all writes, so A gives
+# the elements. A merges first: a node that starts to repair makes the other node merge. The GC of A goes on until its log
+# is empty: A then has no records, and only the flush clock for the keys of the flush.
+if {[mm_net_supported]} {
+mma_mesh 2 {repl-backlog-size 10mb rreplay-pending-max-entries 10000 mm-divergence-repair no multi-master-ops-keep-memory 0} {
+    lassign $nodes A P
+    test "MM away: the node with all writes gives the elements of a key with a delete in doubt" {
+        $A set src:str 100
+        $A hset src:hash f 100
+        $A zadd src:zset 100 f
+        set keys {}
+        foreach {op type cmd want} $mma_old_writes {
+            if {$type eq {str}} continue
+            lappend keys 9 $op:$type $type $want
+            mma_doubt_make $A $type $op:$type
+        }
+        foreach type {hash zset} {
+            lappend keys 5 flush:$type $type {f 5}
+            $A select 5
+            mma_doubt_make $A $type flush:$type
+            $A select 9
+        }
+        wait_for_condition 100 100 {[mma_equal $nodes]} else {fail "no convergence before the cut"}
+        mma_wait_covered $nodes
+        mm_net_cut $net {1} {0} reject
+        wait_for_condition 100 100 {[status $P master_link_status] eq {down}} else {fail "the link is up"}
+        set n $A
+        foreach {op type cmd want} $mma_old_writes {
+            set k $op:$type
+            if {$type ne {str}} {eval $cmd}
+        }
+        $A select 5
+        $A flushdb
+        $A select 9
+        after 50
+        foreach {db k type want} $keys {
+            $P select $db
+            mma_doubt_add $P $type $k
+        }
+        $P select 9
+        foreach n $nodes {$n config set mvcc-tombstone-max-age 2}
+        wait_for_condition 100 100 {[status $P mm_ops_entries] == 0 && [status $A mvcc_tombstones] == 0} else {
+            fail "[status $P mm_ops_entries] entries in the logs, [status $A mvcc_tombstones] tombstones"
+        }
+        foreach n $nodes {$n config set mvcc-tombstone-max-age 86400}
+        $P debug mm-gc-pause 1
+        $A set last a
+        $P set lastp p
+        mm_net_heal $net
+        wait_for_condition 300 100 {[$P get last] eq {a} && [$A get lastp] eq {p}} else {fail "no frames after the cut"}
+        wait_for_condition 100 100 {[status $A mm_ops_entries] == 0} else {fail "[status $A mm_ops_entries] entries in the logs"}
+        $A debug mm-gc-pause 1
+        assert_morethan [status $P mm_ops_in_doubt] 0
+        foreach {db k type want} $keys {
+            foreach n $nodes {$n select $db}
+            assert_equal "$k $want" "$k [mma_doubt_value $A $type $k]"
+        }
+        foreach n $nodes {$n select 9}
+        foreach node {P A} {
+            set n [set $node]
+            set merges [status $n mm_divergence_repairs]
+            $n config set mm-divergence-repair yes
+            wait_for_condition 300 100 {[status $n mm_divergence_repairs] > $merges || [mma_equal $nodes]} else {fail "$node did not merge"}
+        }
+        wait_for_condition 300 100 {[mma_equal $nodes] && [status $P mm_content_digest] eq [status $A mm_content_digest]} else {fail "no convergence"}
+        set bad {}
+        foreach {db k type want} $keys {foreach node {A P} {
+            [set $node] select $db
+            set v [mma_doubt_value [set $node] $type $k]
+            if {$v ne $want} {lappend bad "$node $k $v, not $want"}
+        }}
+        foreach n $nodes {$n select 9}
+        assert_equal {} $bad
+        foreach n $nodes {
+            $n debug mm-gc-pause 0
+            $n debug mm-tombstone-check
+        }
+    }
+}
+}
+
+# The opposite case: the frames of the partial writes of P are lost (a small queue), so A never had them. First only the link
+# that brings the frames of A to P comes back: the deletes and overwrites of A are in doubt on P. Then the nodes merge.
+# Nothing proves that A had the partial writes, so they stay on both nodes, on the old value of the element or on the value
+# of A. Without a copy and a union.
+if {[mm_net_supported]} {
+mma_mesh 2 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-divergence-repair no multi-master-ops-keep-memory 0} {
+    lassign $nodes A P
+    test "MM away: a partial write that the peer never had stays after a delete or an overwrite in doubt" {
+        set writes {}
+        foreach {op type cmd want} $mma_old_writes {
+            if {$type eq {str} || $op in {copy zunion}} continue
+            lappend writes $op:$type $type $cmd $want
+            mma_doubt_make $A $type $op:$type
+        }
+        wait_for_condition 100 100 {[mma_equal $nodes]} else {fail "no convergence before the cut"}
+        mma_wait_covered $nodes
+        $A config set rreplay-pending-max-entries 10000 repl-backlog-size 10mb
+        mm_net_cut $net {1} {0} reject
+        wait_for_condition 100 100 {[status $P master_link_status] eq {down}} else {fail "the link is up"}
+        set n $A
+        foreach {k type cmd want} $writes {eval $cmd}
+        after 50
+        foreach {k type cmd want} $writes {mma_doubt_add $P $type $k}
+        foreach n $nodes {$n config set mvcc-tombstone-max-age 2}
+        wait_for_condition 100 100 {[status $P mm_ops_entries] == 0 && [status $A mvcc_tombstones] == 0} else {
+            fail "[status $P mm_ops_entries] entries in the logs, [status $A mvcc_tombstones] tombstones"
+        }
+        foreach n $nodes {$n config set mvcc-tombstone-max-age 86400}
+        $P debug mm-gc-pause 1
+        for {set i 0} {$i < 60} {incr i} {$P set padp [string repeat x 500]}
+        $A set last a
+        mm_net_control [lindex $net 1] "heal *"
+        wait_for_condition 300 100 {[$P get last] eq {a}} else {fail "no frames after the cut"}
+        assert_morethan [status $P mm_ops_in_doubt] 0
+        foreach {k type cmd want} $writes {
+            if {[mma_doubt_value $A $type $k] eq $want} {fail "A has the partial write of $k"}
+        }
+        foreach n $nodes {$n config set mm-divergence-repair yes}
+        mm_net_heal $net
+        wait_for_condition 300 100 {[$A exists padp] && [mma_equal $nodes]} else {fail "no convergence"}
+        set bad {}
+        foreach {k type cmd want} $writes {
+            set v [mma_doubt_value $A $type $k]
+            if {![dict exists $v f] || [dict get $v f] % 10 < 5} {lappend bad "$k $v"}
+        }
+        assert_equal {} $bad
+        foreach n $nodes {
+            $n debug mm-gc-pause 0
+            $n debug mm-tombstone-check
+        }
+    }
+}
+}
+
 # The frames of the partial writes are lost, and a forced GC passed all writes of the outage. seq: the writes in clock
 # order (A or P, then the command), and the value that this order gives, on both nodes.
 set mma_lost_deltas {

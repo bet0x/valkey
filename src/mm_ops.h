@@ -130,6 +130,7 @@ int mmOpsLogAll(sds mk, const char *state, size_t len, int (*fn)(sds mk, uint64_
 int mmOpsMergeAll(sds mk, int local, int (*fn)(sds mk, uint64_t ts, const char *tb));
 void mmOpsMergePeerHad(sds mk);
 uint64_t mmOpsMergeNewestWrite(sds mk, sds elem, int local, const char **tb);
+uint64_t mmOpsMergeOldestWrite(sds mk, sds elem, int local, const char **tb);
 void mmOpsMergeForEachKey(void (*fn)(const char *mk, size_t len));
 int mmOpsMergeJoinKey(int dbid, const char *name, size_t len);
 void mmOpsMergeJoinAll(void (*fn)(const char *mk, size_t len));

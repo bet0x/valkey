@@ -6106,6 +6106,17 @@ uint64_t mmOpsMergeNewestWrite(sds mk, sds elem, int local, const char **tb) {
     return en->ts;
 }
 
+/* As mmOpsMergeNewestWrite(), for the oldest kept entry. */
+uint64_t mmOpsMergeOldestWrite(sds mk, sds elem, int local, const char **tb) {
+    dictEntry *de = mmo.merge ? dictFind(mmo.merge, mk) : NULL;
+    mmoEntry *newest = de ? mmoElemNewest(dictGetVal(de), elem) : NULL, *oldest = NULL;
+    for (mmoEntry *en = newest; en; en = MMO_LINK(en)->prev == newest ? NULL : MMO_LINK(en)->prev)
+        if (((en->flags & MMO_LOCAL_KEPT) != 0) == (local != 0) && (oldest == NULL || en->ts < oldest->ts)) oldest = en;
+    if (oldest == NULL) return 0;
+    *tb = oldest->tb;
+    return oldest->ts;
+}
+
 /* Call fn for the composed key of each key that has kept entries in the current merge (mmOpsMergeBegin()). */
 void mmOpsMergeForEachKey(void (*fn)(const char *mk, size_t len)) {
     if (mmo.merge == NULL) return;
