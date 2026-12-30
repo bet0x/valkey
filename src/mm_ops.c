@@ -6243,8 +6243,11 @@ static int mmoEntriesGone(mmoKey *k, sds mk, size_t n) {
  * merge (mmOpsKeyFloor()), so the value is its base value, and keep them for mmOpsMergeEnd(). The older entries are in
  * the value and leave the log: the GC mark of the key goes to the newest of them, as for the GC (the GC raises the
  * floor at the start of a cycle and removes the entries in steps, so a log can have such entries). The mark is older
- * than the floor of the key, so the floors of this merge do not change. The log is then empty. */
+ * than the floor of the key, so the floors of this merge do not change. The log is then empty. A forkless save gets the
+ * log and the value of its start first. */
 static void mmoMergeTake(mmoKey *k, sds mk) {
+    replicationMMMergeSaveKey(mk);
+    mmSnapBefore(MM_SNAP_OPS, mk);
     size_t n, pos = mmoFirstNotOlder(k, mmOpsKeyFloor(mk, sdslen(mk), mmo.merge_floor));
     if (pos && mmoEntriesGone(k, mk, pos))
         mmoMarkRaiseIn(&mmo.marks, mk, sdslen(mk), mmoAt(k, pos - 1)->ts);
@@ -6265,7 +6268,6 @@ static void mmoMergeTake(mmoKey *k, sds mk) {
  * for such a key, and the value of the peer could win and lose the partial writes that the local GC put in the local
  * value. */
 void mmOpsMergeBegin(void) {
-    mmSnapCancel("a merge starts");
     mmOpsFlushPending();
     mmOpsMergeEnd(0);
     mmo.merge_floor = mmo.gc_floor;
@@ -6286,7 +6288,6 @@ void mmOpsMergeBegin(void) {
 int mmOpsMergeJoinKey(int dbid, const char *name, size_t len) {
     if (mmo.keys == NULL || dictSize(mmo.keys) == 0) return 0;
     sds mk = mmoComposeKey(dbid, name, len);
-    mmSnapBefore(MM_SNAP_OPS, mk);
     dictEntry *de = dictFind(mmo.keys, mk);
     if (de) {
         mmoMergeTake(dictGetVal(de), mk);
@@ -6298,7 +6299,6 @@ int mmOpsMergeJoinKey(int dbid, const char *name, size_t len) {
 
 /* mmOpsMergeJoinKey() for each log. fn gets the composed key of each log before its entries are undone. */
 void mmOpsMergeJoinAll(void (*fn)(const char *mk, size_t len)) {
-    mmSnapCancel("a merge takes the logs");
     if (mmo.keys == NULL || dictSize(mmo.keys) == 0) return;
     dictIterator *di = dictGetSafeIterator(mmo.keys);
     dictEntry *de;

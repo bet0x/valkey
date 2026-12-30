@@ -2354,6 +2354,13 @@ bool bgIteration_commandsWanted(void) {
 
 
 // PUBLIC API
+void bgIteration_feedWhileBlocked(void) {
+    if (!bgIteration_iterationActive()) return;
+    bgIteration_feedIterators_task(server.el, bgIterator_timeproc_id, NULL);
+}
+
+
+// PUBLIC API
 void bgIteration_beforeSleep(void) {
     if (!bgIteration_iterationActive()) return;
     receiveItemsBackFromIterators(false);

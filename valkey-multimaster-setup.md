@@ -2377,8 +2377,11 @@ does not allow `MULTIMASTER`. In cluster mode, each node removes the old ID at o
     - A full sync of a multi-master node, also with merge, and the AOF rewrite always fork. So plan the memory for a fork.
     - A client that writes to a large value or to a key with a large multi-master state waits until the save has it.
       Frames of peers wait the same way (`mm_forkless_frame_waits`).
-    - A merge, or a `FLUSHALL` or `FLUSHDB` of a peer, stops the save. It starts again later, after the merges of a restart
-      repair. `INFO multimaster`: `mm_snapshot_restarts`.
+    - A merge does not stop the save. The save goes on during the merge, and its RDB has the data of the start of the save,
+      without the keys of the merge. The merge takes longer while the save runs. `rdb_bgsave_in_progress` stays 1 to the
+      end of the merge.
+    - A `FLUSHALL` or `FLUSHDB` of a peer, also one that a merge brings, stops the save. It starts again later, after the
+      merges of a restart repair. `INFO multimaster`: `mm_snapshot_restarts`.
     - At its end the save checks the multi-master state of the keys. If the check fails, the node deletes the file, writes
       a warning in the log and saves with a fork. `INFO multimaster`: `mm_snapshot_check_failures`. It must be 0: report it
       if it is not.

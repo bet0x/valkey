@@ -1846,7 +1846,7 @@ long long serverCron(struct aeEventLoop *eventLoop, long long id, void *clientDa
      * Note: this code must be after the replicationCron() call above so
      * make sure when refactoring this file to keep this order. This is useful
      * because we want to give priority to RDB savings for replication.
-     * A multi-master restart repair defers it: each merge of the repair stops the save. */
+     * A multi-master restart repair defers it: each merge of the repair can stop a save with a fork. */
     if (!hasActiveSaveOrChild() && server.rdb_bgsave_scheduled && !replicationMMRestartRepairDefersChildren() &&
         (server.unixtime - server.lastbgsave_try > CONFIG_BGSAVE_RETRY_DELAY || server.lastbgsave_status == C_OK)) {
         if (rdbStartBgsave(resolveBgsaveType()) == C_OK) server.rdb_bgsave_scheduled = 0;
@@ -5430,6 +5430,10 @@ int processCommand(client *c) {
     /* Loading DB? Return an error if the command has not the
      * CMD_LOADING flag. */
     int mm_merge_serve = 0;
+    if (replicationMMLinkCommandWaitsForLoad(c)) {
+        blockPostponeClient(c);
+        return C_OK;
+    }
     if (server.loading && !server.async_loading && is_denyloading_command && server.active_replica && server.multi_master) {
         int admit = replicationMMMergeAdmit(c, is_may_replicate_command, is_denyoom_command);
         if (admit == MM_MERGE_ADMIT_HOLD) {

@@ -303,6 +303,7 @@ int getCachedKeySlot(sds key) {
  * The function returns 1 if the key was added to the database; otherwise, 0 is returned.
  * With hash (not NULL), the hash of the key from hashtableHashKey() on the keys
  * table of the database is not computed again (dbAddRDBLoadWithHash()).
+ * A multi-master merge can add keys during a forkless save: they are not in the data of the start of the save.
  */
 static int dbAddRDBLoadGeneric(serverDb *db, sds key, const uint64_t *hash, robj **valref) {
     int dict_index = getKVStoreIndexForKey(key);
@@ -314,6 +315,7 @@ static int dbAddRDBLoadGeneric(serverDb *db, sds key, const uint64_t *hash, robj
     robj *val = *valref;
     val = objectSetKeyAndExpire(val, key, -1);
     kvstoreHashtableInsertAtPosition(db->keys, dict_index, val, &pos);
+    if (replicationMMRules()) bgIteration_dbEntryModified(val);
     if (replicationMVCCHasKeyClocks()) replicationMVCCKeyPresence(db, key, 1);
     initObjectLRUOrLFU(val);
 

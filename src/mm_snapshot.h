@@ -41,6 +41,7 @@ extern int mm_snap_active;
 extern int mm_snap_encoding;
 
 void mmSnapTake(int table, const char *mk, size_t len);
+void mmSnapTakeInMerge(const_sds mk);
 int mmSnapHoldsKey(const char *mk, size_t len);
 int mmSnapClientWaits(int dbid, struct serverObject *key);
 void mmSnapCancel(const char *reason);

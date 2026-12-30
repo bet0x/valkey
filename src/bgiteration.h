@@ -319,6 +319,11 @@ bool bgIteration_commandsWanted(void);
 void bgIteration_beforeSleep(void);
 
 
+/* A long step of the main thread that processes file events but no timers calls this from time to time, in place of the
+ * feed timer.  The iterators get new items for a limited time, and their finished items are released. */
+void bgIteration_feedWhileBlocked(void);
+
+
 /* Notify bgIteration that a key is about to be deleted.  This call must happen before the removal
  * from the main dictionary.  In Valkey, key deletion can occur in a READ command if the key is
  * expired.  Note that this notification is more about status than memory.  Since the dbEntry is a

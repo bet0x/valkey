@@ -467,6 +467,20 @@ void mmSnapTake(int table, const char *mk, size_t len) {
     sdsfree(key);
 }
 
+/* A merge is about to work on the key mk: a large state is encoded in steps, and the merge processes events between two
+ * steps. mmSnapBefore() then has nothing to encode for the key. */
+void mmSnapTakeInMerge(const_sds mk) {
+    if (!mmSnapHolds(mk)) return;
+    sds key = sdsdup(mk);
+    mmSnapTakeKey(key, 1);
+    listNode *ln;
+    while (mm_snap_active && (ln = mmSnapJobOf(key)) != NULL) {
+        mmSnapJobRun(ln, getMonotonicUs() + 1000);
+        replicationMMMergeYieldUnit();
+    }
+    sdsfree(key);
+}
+
 static int mmSnapHasBig(sds mk) {
     if (dictFind(snap.done, mk)) return mmSnapJobOf(mk) != NULL;
     for (int t = 0; t < MM_SNAP_TABLES; t++) {
@@ -646,7 +660,8 @@ void mmSnapStart(bgIterator *it) {
     bgIteratorSetPrescan(it, (bgIteratorPrescan){mmSnapStep, mmSnapStop, mmSnapTorn});
 }
 
-/* A change of a table as a whole (a flush, a load, a merge, multi-master off): it stops the save. */
+/* A change of a table as a whole (a flush, a load that replaces the data, multi-master off): it stops the save. A merge
+ * changes the tables key by key (mmSnapBefore()). */
 void mmSnapCancel(const char *reason) {
     if (!mm_snap_active) return;
     serverLog(LL_NOTICE, "forkless-save: the save stops and starts again later: %s", reason);

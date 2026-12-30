@@ -1,5 +1,5 @@
 # BGSAVE and the save points of a multi-master node with forkless-policy prefer-forkless: no fork, and an RDB with the data
-# and the multi-master state of the start of the save. A merge or a flush of a peer stops the save, and it starts again.
+# and the multi-master state of the start of the save. A merge does not stop the save. A flush of a peer stops it, and it starts again.
 
 set mms_overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0
     forkless-infrastructure-enabled yes forkless-policy prefer-forkless}
@@ -81,19 +81,53 @@ start_server [list overrides $mms_overrides] {
         $B config set forkless-policy prefer-forkless
     }
 
-    test {MM save: a merge stops the save, and it starts again after the merge} {
-        $A set only:a 1
-        $B config set rdb-key-save-delay 2000
+    # The scan of the state stops until the merge added keys, so the merge changes states, values and keys that the save does
+    # not have yet. Then the save goes on in the events of the merge.
+    test {MM save: a merge does not stop the save, and the RDB has the data of the start of the save} {
+        mms_fill $A $n
+        foreach r [list $B $A] {
+            for {set i 0} {$i < 200} {incr i} {
+                $r incr cnt:$i
+                $r hincrby h:$i c 1
+                $r hset h:$i [srv -1 port]$i $i
+                $r rpush l:$i $r
+                $r sadd s:$i $r $i
+                $r del str:[expr {$i * 2}]
+                incr ::mms_total
+            }
+            set args {}
+            for {set i 0} {$i < 3000} {incr i} {lappend args f$i [string repeat $i 10]}
+            $r hset bighash {*}$args
+        }
+        for {set i 0} {$i < 200} {incr i} {$A set new:$i $i}
+        $B debug mm-snapshot verify 1
+        $B debug mm-snapshot pause clocks 10
+        $B config set key-load-delay 1000
+        $B config set rdb-key-save-delay 500
+        set t0 [list [$B dbsize] [$B debug digest] [status $B mm_digest]]
+        set saves [status $B rdb_saves]
         $B bgsave
         assert_equal forkless [status $B rdb_current_bgsave_type]
-        set saves [status $B rdb_saves]
-        set last_save [status $B rdb_last_save_time]
         $B replicaof add [srv -1 host] [srv -1 port]
-        wait_for_condition 100 100 {[status $B master_link_status] eq {up} && [$B get only:a] eq {1}} else {fail "no merge"}
-        assert_equal 1 [status $B mm_snapshot_restarts]
+        wait_for_condition 100 50 {[status $B loading] == 1 && [status $B rdb_last_load_keys_loaded] > 50} else {fail "no merge"}
+        assert_match "table=*" [$B debug mm-snapshot status]
+        $B debug mm-snapshot resume
+        wait_for_condition 25 10 {[$B debug mm-snapshot status] eq {}} else {fail "the save does not go on in the merge"}
+        assert_equal 1 [status $B loading]
+        wait_for_condition 100 100 {[status $B master_link_status] eq {up} && [status $B loading] == 0} else {fail "the merge did not end"}
         $B config set rdb-key-save-delay 0
-        mms_wait_forkless $B $saves
-        assert_equal 1 [exec src/valkey-check-rdb [file join [lindex [$B config get dir] 1] dump.rdb] | grep -c "RDB looks OK"]
+        $B config set key-load-delay 0
+        $B debug mm-snapshot verify 0
+        wait_for_condition 300 100 {[status $B rdb_bgsave_in_progress] == 0} else {fail "the save did not end"}
+        assert_equal {forkless ok 0 0} [list [status $B rdb_last_bgsave_type] [status $B rdb_last_bgsave_status] [status $B mm_snapshot_restarts] [status $B mm_snapshot_check_failures]]
+        assert_equal [expr {$saves + 1}] [status $B rdb_saves]
+        assert {[$B debug digest] ne [lindex $t0 1]}
+        assert_equal OK [$B debug mm-digest-check]
+        set dir [tmpdir mm-save]
+        file copy [file join [lindex [$B config get dir] 1] dump.rdb] $dir
+        start_server [list overrides [concat $mms_overrides [list dir $dir]]] {
+            assert_equal $t0 [list [r dbsize] [r debug digest] [status r mm_digest]]
+        }
     }
 
     test {MM save: a full sync of a node with prefer-forkless uses fork} {
@@ -101,23 +135,6 @@ start_server [list overrides $mms_overrides] {
         $A replicaof add [srv 0 host] [srv 0 port]
         wait_for_condition 100 100 {[status $A master_link_status] eq {up} && [$A dbsize] == [$B dbsize]} else {fail "no merge"}
         verify_log_message 0 "*Falling back to fork-based save for SYNC: a multi-master node needs fork for a full sync*" 0
-    }
-
-    test {MM save: a flush of a peer while the save writes the keys stops it, and it starts again} {
-        set restarts [status $B mm_snapshot_restarts]
-        $B config set rdb-key-save-delay 2000
-        $B bgsave
-        wait_for_condition 100 20 {[$B debug mm-snapshot status] eq {}} else {fail "the scan did not end"}
-        assert_equal 1 [status $B rdb_bgsave_in_progress]
-        set saves [status $B rdb_saves]
-        set peer [valkey_client]
-        $peer select 9
-        $peer replconf capa rreplay-peer
-        mm_peer_rreplay $peer [string repeat 5 40] 9 1 [expr {[clock microseconds] - 3600000000}] flushall
-        $peer close
-        $B config set rdb-key-save-delay 0
-        assert_equal [expr {$restarts + 1}] [status $B mm_snapshot_restarts]
-        mms_wait_forkless $B $saves
     }
 
     test {MM save: under writes of two nodes, a node that starts from the RDB of its save gets all data again} {
@@ -142,6 +159,24 @@ start_server [list overrides $mms_overrides] {
             assert_equal [list $::mms_total $::mms_total] [mms_sum $r $n]
             assert_equal OK [$r debug mm-digest-check]
         }
+    }
+
+    # The last test of these nodes: the test peer sends no clock, so the GC of the tombstones waits for it.
+    test {MM save: a flush of a peer while the save writes the keys stops it, and it starts again} {
+        set restarts [status $B mm_snapshot_restarts]
+        $B config set rdb-key-save-delay 2000
+        $B bgsave
+        wait_for_condition 100 20 {[$B debug mm-snapshot status] eq {}} else {fail "the scan did not end"}
+        assert_equal 1 [status $B rdb_bgsave_in_progress]
+        set saves [status $B rdb_saves]
+        set peer [valkey_client]
+        $peer select 9
+        $peer replconf capa rreplay-peer
+        mm_peer_rreplay $peer [string repeat 5 40] 9 1 [expr {[clock microseconds] - 3600000000}] flushall
+        $peer close
+        $B config set rdb-key-save-delay 0
+        assert_equal [expr {$restarts + 1}] [status $B mm_snapshot_restarts]
+        mms_wait_forkless $B $saves
     }
 }
 }

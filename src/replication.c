@@ -13573,6 +13573,13 @@ int replicationMVCCMergeLoadedKey(serverDb *db, sds key, robj **valp, long long 
     mm_merge_cur_db = db->id;
     mm_merge_cur_key = key;
     mmMergeBulkStart(rsi);
+    if (bgIteration_iterationActive()) {
+        robj saveobj;
+        initStaticStringObject(saveobj, key);
+        sds mk = mvccComposeKey(db->id, &saveobj);
+        replicationMMMergeSaveKey(mk);
+        sdsfree(mk);
+    }
     mmOpsMergeJoinKey(db->id, key, sdslen(key));
     mvccMergePartialNote(db, key, rsi);
     if (split) {
@@ -13652,6 +13659,7 @@ static void mvccMergePeerKeyClock(const rdbSaveInfo *rsi, sds mvcc_key, uint64_t
     uint64_t dbid = ntohu64(dbid_be);
     if (dbid >= (uint64_t)server.dbnum) return;
     if (server.cluster_enabled && !mmClusterOwnsSlot(mvccComposedKeySlot(mvcc_key))) return;
+    replicationMMMergeSaveKey(mvcc_key);
     mmOpsMergeNotePeerKey((int)dbid, mvcc_key + sizeof(uint64_t), sdslen(mvcc_key) - sizeof(uint64_t));
 
     robj *keyobj = createStringObject(mvcc_key + sizeof(uint64_t), sdslen(mvcc_key) - sizeof(uint64_t));
@@ -13889,35 +13897,45 @@ static void mmMergeStepDelay(unsigned long steps) {
 }
 
 /* Return 1 if a merge step can process events: in a merge (mmYieldRegionStart()), not inside a command (the local
- * commands of the merge), and not in the events of a step. */
+ * commands of the merge), not in the events of a step, and not while a forkless save encodes a state. */
 static int mmMergeCanYield(void) {
-    return mm_yield_depth > 0 && !ProcessingEventsWhileBlocked && !server.in_fork_child && !server.execution_nesting;
+    return mm_yield_depth > 0 && !ProcessingEventsWhileBlocked && !server.in_fork_child && !server.execution_nesting && !mm_snap_encoding;
 }
 
 #define MM_MERGE_EVENTS_MS 10
 
 /* Process the events of the clients as during a load, each MM_MERGE_EVENTS_MS (or loading-process-events-interval-ms
  * if it is shorter): the clients get their replies during the merge (replicationMMMergeAdmit()), the frames of peer
- * links wait (replicationMMHoldsInput()). server.loading is set only for the events. */
+ * links wait (replicationMMHoldsInput()). server.loading is set only for the events. The timers do not run, so a
+ * forkless save gets its time slice here, and the clients that waited for its keys run again (save: a save was active at
+ * the last call). */
 static void mmMergeYieldIfDue(void) {
+    static int save = 0;
     monotime now = getMonotonicUs();
     long long interval_ms = server.loading_process_events_interval_ms;
     if (interval_ms > MM_MERGE_EVENTS_MS) interval_ms = MM_MERGE_EVENTS_MS;
     if (now - mm_merge_yield_last < (monotime)interval_ms * 1000) return;
+    if (bgIteration_iterationActive()) {
+        save = 1;
+        bgIteration_feedWhileBlocked();
+        now = getMonotonicUs();
+    }
     latencyAddSampleIfNeeded("mm-merge-gap", (ustime_t)(now - mm_merge_yield_last));
     int loading = server.loading;
     server.loading = 1;
     processEventsWhileBlocked();
-    if (mm_merge_rerun) {
+    if (mm_merge_rerun || (save && listLength(server.unblocked_clients))) {
         mm_merge_rerun = 0;
         ProcessingEventsWhileBlocked++;
         processUnblockedClients();
         ProcessingEventsWhileBlocked--;
     }
     server.loading = loading;
+    save = bgIteration_iterationActive();
     mm_merge_yield_last = getMonotonicUs();
 }
 
+#define MM_MERGE_SAVE_BIG_STRING (1024 * 1024)
 #define MM_MERGE_YIELD_STEPS 64
 
 /* Steps of a merge, for example list elements: check the time each MM_MERGE_YIELD_STEPS steps (mmMergeYieldIfDue()).
@@ -13936,6 +13954,30 @@ void replicationMMMergeYield(unsigned long steps) {
 void replicationMMMergeYieldUnit(void) {
     if (!mmMergeCanYield()) return;
     mmMergeYieldIfDue();
+}
+
+/* A merge is about to decide the key with the composed key mk, which no client uses in its steps. A forkless save that does
+ * not have the large state or the large value of the key gets it now, and the merge processes events until it did. The
+ * other keys do not wait here: mmSnapBefore() and replicationMMClaimKey() are short for them, and most keys of a merge
+ * do not change. */
+void replicationMMMergeSaveKey(const_sds mk) {
+    if (!bgIteration_iterationActive() || sdslen(mk) < sizeof(uint64_t)) return;
+    mmSnapTakeInMerge(mk);
+    uint64_t dbid_be;
+    memcpy(&dbid_be, mk, sizeof(dbid_be));
+    uint64_t dbid = ntohu64(dbid_be);
+    if (dbid >= (uint64_t)server.dbnum || server.db[dbid] == NULL) return;
+    robj *key = createStringObject(mk + sizeof(uint64_t), sdslen(mk) - sizeof(uint64_t));
+    robj *o = dbFind(server.db[dbid], objectGetVal(key));
+    if (o && (o->type == OBJ_STRING ? stringObjectLen(o) > MM_MERGE_SAVE_BIG_STRING
+                                    : lazyfreeGetFreeEffort(key, o, (int)dbid) > MM_SNAP_BIG_STATE)) {
+        while (bgIteration_expediteKey((int)dbid, objectGetVal(key))) {
+            usleep(100);
+            bgIteration_feedWhileBlocked();
+            replicationMMMergeYieldUnit();
+        }
+    }
+    decrRefCount(key);
 }
 
 /* After a merge: the key clocks and tie-breaks of the peer RDB have an entry for each key of the peer, so the lazy free
@@ -22902,12 +22944,12 @@ static void mmMergeBulkStart(rdbSaveInfo *rsi) {
     if (mm_merge_bulk_decided || rsi == NULL) return;
     mm_merge_bulk_decided = 1;
     if (!mm_merge_bulk_candidate) return;
-    if (rsi->mvcc_key_clock == NULL || rsi->mvcc_kc_no_bulk || mmAwayActive() || server.debug_mm_merge_per_key || server.mvcc_key_clock == NULL) {
+    if (rsi->mvcc_key_clock == NULL || rsi->mvcc_kc_no_bulk || mmAwayActive() || server.debug_mm_merge_per_key || server.mvcc_key_clock == NULL ||
+        mm_snap_active) {
         mvccTombFree(&mvcc_tombs_load);
         if (mm_merge_keys_count > 0 && server.mvcc_key_clock) hashtableTryExpand(server.mvcc_key_clock, (size_t)mm_merge_keys_count);
         return;
     }
-    mmSnapCancel("a merge takes the key clocks of the peer");
     dict *old_clock = server.mvcc_key_clock;
     server.mvcc_key_clock = rsi->mvcc_key_clock;
     rsi->mvcc_key_clock = dictCreate(&mvccKeyClockDictType);
@@ -25702,6 +25744,15 @@ void replicationMMLinkSlicesStart(void) {
  * link (REPLCONF ACK) continue during the load. */
 int replicationMMLoadPostpones(client *c) {
     if (!server.loading || server.async_loading || !c->flag.replica || !replicationMMCommandPausesWithWrites(c)) return 0;
+    server.mm_held_links = 1;
+    return 1;
+}
+
+/* Return 1 if the command of the link c, which waited for a key of a forkless save, waits again, for the end of the load
+ * (blockPostponeClient()): the save released the key in the events of a merge. The later input of the link waits in its
+ * query buffer (replicationMMHoldsInput()). */
+int replicationMMLinkCommandWaitsForLoad(client *c) {
+    if (!server.loading || server.mm_merging == 0 || !mmClientHeldInLoad(c)) return 0;
     server.mm_held_links = 1;
     return 1;
 }
@@ -44259,11 +44310,8 @@ static int replicationMMMergeKeepsRdbChild(int use_diskless_load) {
 }
 
 void replicaBeforeLoadPrimaryRDB(connection *conn, int use_diskless_load) {
-    if (mmSnapNeeded() && isForklessSaveInProgress()) {
-        serverLog(LL_NOTICE, "Multi-master: the load of the RDB of a peer stops the forkless save. It starts again later.");
-        forklessSaveCancel();
-        mmSnapSaveAgain();
-    }
+    if (mmSnapNeeded() && isForklessSaveInProgress())
+        serverLog(LL_NOTICE, "Multi-master: the merge of the RDB of a peer keeps the forkless save.");
     mmLineageLoadStart();
     repl_load_cancellations = repl_handshake_cancellations;
     repl_load_runs = 1;
