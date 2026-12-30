@@ -2637,8 +2637,8 @@ Checks (`INFO multimaster` on a primary):
   then shows "the node is not in the peer cluster of the last slot map", and the node waits for the seed.
 
   These cases still need a seed that answers: a node that never read a map and has no RDB of a primary that did, a new
-  value of `multi-master-peers`, a cluster that changed most of its nodes while this node was down, and a standalone peer
-  node. In these cases, set `multi-master-peers` to a node that is up.
+  value of `multi-master-peers`, and a cluster that changed most of its nodes while this node was down. In these cases,
+  set `multi-master-peers` to a node that is up. For a standalone peer node, see section 10.1, item 6.
 - A primary of a peer cluster can have no known address in `CLUSTER SLOTS`. For example, a cluster of one node that
   never got a `CLUSTER MEET` does not know its own address. For such a primary, the map uses its `ip` or `hostname`
   field (`cluster-announce-ip`, `cluster-announce-hostname`). Else, for the node that sent the map, the map uses the
@@ -2803,9 +2803,43 @@ Rules and limits:
    - If the old primary comes back as a primary (before Sentinel makes it a replica), the cluster stays with the new
      primary. But the old primary can send its writes of that time to the cluster. The new primary does not get them
      until a merge (the convergence check shows `diverged`).
-   - A cluster node that restarts reads the configured address first, and follows from there. If that node is down
-     and not a replica, set `multi-master-peers` to an address of the new primary. Or use a stable address (a virtual
-     IP or a DNS name).
+   - A failover list has at most 16 old primaries. A cluster node that was down for more failovers than this refuses
+     the new primary.
+
+   A cluster node that starts, or becomes a primary, while the standalone node is down also finds the new primary:
+   - Each cluster node, also a replica, keeps the addresses of the standalone node and its replicas in
+     `mm-peers.local` and in the RDB. After a start, it reads the last known node first, then these addresses, then the
+     configured address.
+   - An address proves nothing. The new primary must have the last known node in its lineage. The lineage is the list
+     of the primaries that a node took over from. A replica gets it from its primary at each sync, and keeps it in
+     `mm-node.local`. To see it, use `MULTIMASTER MYID LINEAGE` or `mm_lineage` in `INFO multimaster`. In the reply of
+     the command, the IDs after `-` are the old IDs of a node that started without its data.
+   - An old primary that comes back as a primary is refused after a failover that the cluster node knows. The log shows
+     "the node is an old primary, and the last known standalone node took over from it".
+   - Another node at an old address, or at the configured address, is also refused. The log shows "the node did not take
+     over from the last known standalone node".
+   - A standalone node that never had a replica has no possible successor. So each node at the configured address is
+     used, for example the same node after a start without its `dir` (a container without a volume). As soon as a
+     cluster node sees one replica, this rule ends for that peer, also if the replica is removed later.
+   - A link to the standalone node connects only after a map read that accepts the node. While the node is refused, the
+     link stays down and keeps its frames, and there is no merge from the node. This is also true for a cluster node
+     that did not restart.
+   - The check is for the links and merges of the cluster node. A refused node that has the cluster in its own
+     `multi-master-peers` can still send its writes to the cluster. Stop such a node, or remove its
+     `multi-master-peers`.
+   - To use a refused node (for example, a new server without the old `dir`, if the old one had a replica), remove the
+     peer from `multi-master-peers`, then add it again. This removes the last known node:
+
+     ```
+     CONFIG SET multi-master-peers ""
+     CONFIG SET multi-master-peers "<host>:<port>"
+     ```
+
+     Do this on each node of the cluster, also on the replicas. If there are other peers, keep them in both commands.
+   - The replica must have `active-replica yes`, `multi-master yes` and `multi-master-peers` before its last sync with
+     the primary. Else it has no lineage.
+   - A standalone node with an older version has no lineage. A cluster node uses it as before if it used the peer since
+     its start, or at the configured address. At another address, it is refused after a restart of the cluster node.
 7. Migration to the cluster:
    1. Link the standalone node and the cluster.
    2. Wait for `mm_status:ok` and `digest=match` on the links.

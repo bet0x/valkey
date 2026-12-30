@@ -2057,6 +2057,7 @@ typedef struct valkeyUpstreamRuntime {
     sds merged_token;                            /* Cluster mode: token of a merge from the peer that completed, to confirm with REPLCONF mm-merged on each new link until +MMMERGEDACK. */
     list *replay_pending_frames;                 /* Pending outbound replay frames awaiting ACK on peer-forward links. */
     struct mmPeerCluster *mm_cluster;            /* Cluster mode: the peer cluster of this node. NULL if not known yet. */
+    uint64_t mm_map_used;                        /* The map read that the last connect of a link to a standalone node used (mmStandaloneLinkMay()). */
     time_t mm_unlink_sent;                       /* Cluster mode: time of REPLCONF mm-unlink before the removal of the link, 0 if not sent. */
     int mm_unlinked;                             /* Cluster mode: 1 if the peer confirmed REPLCONF mm-unlink (or does not support it). */
     int mm_unlink_peer_unsupported;              /* Cluster mode: 1 if the peer replied with an error to REPLCONF mm-unlink-peer: it gets mm-unlink. */

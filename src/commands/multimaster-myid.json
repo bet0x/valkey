@@ -4,7 +4,7 @@
         "complexity": "O(1)",
         "group": "server",
         "since": "255.255.255",
-        "arity": 2,
+        "arity": -2,
         "container": "MULTIMASTER",
         "function": "multimasterCommand",
         "command_flags": [
@@ -16,7 +16,15 @@
         ],
         "reply_schema": {
             "type": "string",
-            "description": "The origin ID of the node."
-        }
+            "description": "The origin ID of the node. With LINEAGE, a list of origin IDs with commas: the ID of the node, then the IDs of the primaries that it took over from. After '-': the old IDs of the node, if it started without its data."
+        },
+        "arguments": [
+            {
+                "name": "lineage",
+                "type": "pure-token",
+                "token": "LINEAGE",
+                "optional": true
+            }
+        ]
     }
 }
