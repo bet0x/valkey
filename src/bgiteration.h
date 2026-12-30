@@ -213,7 +213,10 @@ typedef enum {
     /* A FLUSHDB event.  In most cases, iteration will be terminated, and this event will NOT be
      * sent.  However, in the case of a single minor DB being flushed, non-consistent iteration is
      * permitted to continue.  */
-    BGITERATOR_ITEM_FLUSHDB
+    BGITERATOR_ITEM_FLUSHDB,
+
+    /* Data of the owner of the iterator (bgIteratorQueueData()). */
+    BGITERATOR_ITEM_DATA
 } bgIteratorItemType;
 
 
@@ -238,8 +241,28 @@ typedef struct {
         replicationData repl;         // for BGITERATOR_ITEM_REPLICATION
         long long master_repl_offset; // for BGITERATOR_ITEM_COMPLETE
         int dbid2;                    // for BGITERATOR_ITEM_SWAPDB
+        struct {
+            void *ptr;
+            void (*free_fn)(void *ptr);
+        } data; // for BGITERATOR_ITEM_DATA
     } u;
 } bgIteratorItem;
+
+
+/* Work of the owner of an iterator on the main thread before the first key.
+ * step: called in the time slices of the iterator until it returns true. The keys follow then.
+ * stop: called when the main thread terminates the iterator.
+ * torn: a key changed before the iterator had its value from the start (consistent iteration). */
+typedef struct {
+    bool (*step)(void *privdata, uint64_t deadline);
+    void (*stop)(void *privdata);
+    void (*torn)(void *privdata, int dbid, const_sds key);
+} bgIteratorPrescan;
+
+void bgIteratorSetPrescan(bgIterator *iter, bgIteratorPrescan prescan);
+
+/* Queue data for the iteration client (BGITERATOR_ITEM_DATA), in order with the keys. free_fn frees ptr on either thread. */
+void bgIteratorQueueData(bgIterator *iter, void *ptr, void (*free_fn)(void *ptr));
 
 
 /* Read the next bgIteratorItem from the bgIterator.

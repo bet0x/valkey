@@ -405,6 +405,9 @@ struct bgIterator {
     bool last_key_delete_was_early; // Used only in main thread during command processing
     unsigned long added_since_feed; // Items queued outside of feedIterator since its last call
 
+    bgIteratorPrescan prescan; // Used only by main thread
+    bool prescan_done;
+
     // Variables maintaining runtime statistics
     unsigned long dbentries_queued;         // Updated by main thread
     unsigned long dbentries_processed;      // Updated by client thread
@@ -907,6 +910,12 @@ static void returnCurrentItemToMainThread(bgIterator *it) {
         mutexQueueAdd(it->return_to_main_thread, item);
         break;
 
+    case BGITERATOR_ITEM_DATA:
+        item->u.data.free_fn(item->u.data.ptr);
+        item->u.data.ptr = NULL;
+        mutexQueueAdd(it->return_to_main_thread, item);
+        break;
+
     case BGITERATOR_ITEM_COMPLETE:
     case BGITERATOR_ITEM_TERMINATED:
         // These are static and just used to wake the iterator - they should never be returned.
@@ -978,6 +987,11 @@ static sds createEntryString(int dbid, dbEntry *de) {
 
 
 static void feedIterator(bgIterator *it, monotime end_time_us) {
+    if (!it->prescan_done) {
+        it->prescan_done = it->prescan.step(it->privdata, end_time_us);
+        if (!it->prescan_done || it->terminated) return;
+    }
+
     /* The queue size dynamically adjusts using an AIMD approach.  If we have left over stuff from
      * the prior call to feedIterator, reduce by half the remaining size.  If the queue ran dry
      * and we have time left (at the end of this function), additively increase the queue length.
@@ -1438,6 +1452,8 @@ static void returnAllItemsToMainThread(bgIterator *it) {
         case BGITERATOR_ITEM_FLUSHDB:
             it->flushdb_queued--;
             break;
+        case BGITERATOR_ITEM_DATA:
+            break;
 
         case BGITERATOR_ITEM_COMPLETE:
             /* This can only happen if the completion item has been enqueued and
@@ -1509,6 +1525,10 @@ static void processReturnOfItemToMainThread(bgIterator *it, bgIteratorItem *item
     case BGITERATOR_ITEM_SWAPDB:
     case BGITERATOR_ITEM_FLUSHDB:
         it->barrier_items--;
+        break;
+
+    case BGITERATOR_ITEM_DATA:
+        if (item->u.data.ptr) item->u.data.free_fn(item->u.data.ptr);
         break;
 
     case BGITERATOR_ITEMEXT_ITER_CLOSED: {
@@ -2068,6 +2088,8 @@ static bgIterator *bgIteratorCreate(const char *name,
     it->cur_cmd_may_replicate = false;
     it->last_key_delete_was_early = false;
     it->added_since_feed = 0;
+    it->prescan = (bgIteratorPrescan){0};
+    it->prescan_done = true;
 
     it->dbentries_queued = 0;
     it->dbentries_processed = 0;
@@ -2195,6 +2217,29 @@ void bgIteratorTerminate(bgIterator *it) {
     it->keyset_iter->flushDb(it->keyset_iter, -1);
 
     it->terminated = true;
+    if (it->prescan.stop) it->prescan.stop(it->privdata);
+}
+
+
+// PUBLIC API
+void bgIteratorSetPrescan(bgIterator *it, bgIteratorPrescan prescan) {
+    serverAssert(hasMainThreadExclusivity());
+    it->prescan = prescan;
+    it->prescan_done = false;
+}
+
+
+// PUBLIC API
+void bgIteratorQueueData(bgIterator *it, void *ptr, void (*free_fn)(void *ptr)) {
+    serverAssert(hasMainThreadExclusivity());
+    if (it->completed || it->terminated) {
+        free_fn(ptr);
+        return;
+    }
+    bgIteratorItem *item = itemFreeList_getElementOrAllocate();
+    *item = (bgIteratorItem){.type = BGITERATOR_ITEM_DATA, .u.data = {ptr, free_fn}};
+    it->added_since_feed++;
+    mutexQueueAdd(it->items_for_iterator, item);
 }
 
 
@@ -2838,11 +2883,28 @@ void bgIteration_dbEntryModified(dbEntry *de) {
 }
 
 
+/* Tell the owners of the consistent iterators that do not have the value of the start of the changed entry de (or still
+ * read it). */
+static void reportTornEntry(int dbid, const_sds key, dbEntry *de) {
+    bgIterationEntryMetadata *md = (bgIterationEntryMetadata *)objectGetMetadata(de);
+    listIter li;
+    listNode *node;
+    listRewind(allIterators, &li);
+    while ((node = listNext(&li)) != NULL) {
+        bgIterator *it = listNodeValue(node);
+        if (it->prescan.torn == NULL || it->terminated || (md && md->iterator_epoch > it->consistent_modification_id)) continue;
+        if (!iteratorHasPassedKey(it, dbid, key, de) || isEntryInuseByAnyIterator(de)) it->prescan.torn(it->privdata, dbid, key);
+    }
+}
+
+
 // PUBLIC API
 void bgIteration_keyModified(int dbid, const_sds key) {
     if (bgIteration_iterationActive()) {
         dbEntry *de = dbFind(server.db[dbid], (sds)key);
-        if (de) bgIteration_dbEntryModified(de);
+        if (de == NULL) return;
+        reportTornEntry(dbid, key, de);
+        bgIteration_dbEntryModified(de);
     }
 }
 
