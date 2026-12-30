@@ -554,7 +554,7 @@ mma_mesh 2 {rreplay-pending-max-entries 10 multi-master-flow-control no} {
 }
 
 # The forced GC of P (max-age or max-memory) passes the writes of P in the outage. A key keeps one record of the elements
-# whose clocks it removed.
+# whose clocks it removed. The keys incr:hash and incr:zset keep the clock of n1: their logs have an entry for the peer.
 proc mma_forced_gc {P how keys} {
     if {$how eq {max-memory}} {
         for {set i 0} {$i < 2000} {incr i} {$P sadd junk member:$i}
@@ -566,7 +566,7 @@ proc mma_forced_gc {P how keys} {
         }
     } else {
         $P config set mvcc-tombstone-max-age 2
-        wait_for_condition 100 100 {[status $P mvcc_element_clocks] == 0 && [status $P mvcc_element_records] >= $keys} else {
+        wait_for_condition 100 100 {[status $P mvcc_element_clocks] <= 2 && [status $P mvcc_element_records] >= $keys} else {
             fail "[status $P mvcc_element_clocks] element clocks, [status $P mvcc_element_records] records"
         }
     }
@@ -737,10 +737,11 @@ proc mma_doubt_add {n type k} {
 
 # The GC of the returning node passed the partial writes that it did during the outage, and no frame was lost: the
 # deletes and the overwrites of the other node come after it, and they are older. The GC of the other node removed their
-# clocks, so after the heal only the returning node could have the clock of a delete.
+# clocks, so after the heal only the returning node could have the clock of a delete. multi-master-ops-keep-memory 0: the GC
+# keeps no partial write for the peer, as above the limit.
 if {[mm_net_supported]} {
 start_server {tags {"repl external:skip"} overrides {save {} appendonly yes active-replica yes multi-master yes}} {
-mma_mesh 2 {repl-backlog-size 10mb rreplay-pending-max-entries 10000 mm-divergence-repair yes} {
+mma_mesh 2 {repl-backlog-size 10mb rreplay-pending-max-entries 10000 mm-divergence-repair yes multi-master-ops-keep-memory 0} {
     lassign $nodes A P
     set R [srv [expr {-$size}] client]
     $P config set appendonly yes
@@ -827,6 +828,163 @@ mma_mesh 2 {repl-backlog-size 10mb rreplay-pending-max-entries 10000 mm-divergen
         foreach type {str hash zset} {$A del del:$type:1 del:$type:2}
         wait_for_condition 100 100 {[$P exists del:str:1 del:str:2 del:hash:1 del:hash:2 del:zset:1 del:zset:2] == 0} else {fail "the deletes did not apply"}
         assert_equal $doubts [status $P mm_ops_in_doubt]
+    }
+}
+}
+}
+
+# The frames of the partial writes are lost, and a forced GC passed all writes of the outage. seq: the writes in clock
+# order (A or P, then the command), and the value that this order gives, on both nodes.
+set mma_lost_deltas {
+    set-incr     str  {A {set $k 100} P {incrby $k 5}}                                  105
+    set-decr     str  {A {set $k 100} P {incr $k} P {decrby $k 4}}                      97
+    set-float    str  {A {set $k 100} P {incrbyfloat $k 5.5}}                           105.5
+    incr-set     str  {P {incrby $k 5} A {set $k 100}}                                  100
+    incr-both    str  {P {incrby $k 5} A {set $k 100} P {incrby $k 7} A {incrby $k 2}}  109
+    incr-incr    str  {A {incrby $k 3} P {incrby $k 5}}                                 9
+    hset         hash {A {hset $k f 100} P {hincrby $k f 5} A {hset $k g 7}}            {f 105 g 7}
+    hset-float   hash {A {hset $k f 100} P {hincrbyfloat $k f 5.5} A {hset $k g 7}}     {f 105.5 g 7}
+    hset-late    hash {P {hincrby $k f 5} A {hset $k f 100} A {hset $k g 7}}            {f 100 g 7}
+    hset-other   hash {P {hincrby $k f 5} A {hset $k g 7}}                              {f 6 g 7}
+    hset-own     hash {A {hset $k f 100} P {hincrby $k f 5} P {hset $k n 8}}            {f 105 g 1 n 8}
+    hset-both    hash {P {hincrby $k f 5} A {hset $k f 100 g 7} P {hincrby $k f 2 } A {hincrby $k f 3}}  {f 105 g 7}
+    hpexpire     hash {A {hpexpire $k 1 fields 1 f} P {hincrby $k f 5} A {hset $k g 7}} {f 5 g 7}
+    zadd         zset {A {zadd $k 100 f} P {zincrby $k 5 f} A {zadd $k 7 g}}            {f 105 g 7}
+    zadd-late    zset {P {zincrby $k 5 f} A {zadd $k 100 f} A {zadd $k 7 g}}            {f 100 g 7}
+}
+
+proc mma_lost_step {A P k seq i} {
+    if {$i * 2 >= [llength $seq]} return
+    [set [lindex $seq [expr {$i * 2}]]] {*}[subst -nocommands [lindex $seq [expr {$i * 2 + 1}]]]
+}
+
+# lost: the queue of the returning node drops the frames, or the node restarts and a full sync takes the place of the frames.
+# With aof only the GC of the returning node is forced. Else the GC of the other node also removed the clock of the expired
+# field: nothing shows that the partial write is newer than the expire, so the field keeps its old value too.
+if {[mm_net_supported]} {
+foreach lost {queue rdb aof} {
+start_server {tags {"repl external:skip"} overrides {save {} active-replica no multi-master no repl-diskless-sync-delay 0}} {
+mma_mesh 2 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-divergence-repair yes} {
+    lassign $nodes A P
+    set R [srv [expr {-$size}] client]
+    $R replicaof {*}[mm_net_addr $net 1]
+    if {$lost eq {rdb}} {
+        $P config set save "3600 1000000"
+    } elseif {$lost eq {aof}} {
+        $P config set appendonly yes
+        waitForBgrewriteaof $P
+    }
+    $P config rewrite
+    set want_of {}
+    foreach {name type seq want} $mma_lost_deltas {dict set want_of $name $want}
+
+    test "MM away: an overwrite of a peer keeps the newer partial writes whose frames were lost and that a forced GC passed ($lost)" {
+        foreach {name type seq want} $mma_lost_deltas {mma_doubt_make $A $type $name}
+        wait_for_condition 100 100 {[mma_equal $nodes] && [$R dbsize] == [$P dbsize]} else {fail "no convergence before the cut"}
+        after 1100
+        mm_net_cut $net {1} {0} reject
+        wait_for_condition 100 100 {[status $P master_link_status] eq {down}} else {fail "the link is up"}
+        for {set i 0} {$i < 4} {incr i} {
+            foreach {name type seq want} $mma_lost_deltas {mma_lost_step $A $P $name $seq $i}
+            after 20
+        }
+        set pad [string repeat x 500]
+        for {set i 0} {$i < 60} {incr i} {
+            $A set pad $pad
+            $P set padp $pad
+        }
+        foreach n [expr {$lost eq {aof} ? $P : $nodes}] {$n config set mvcc-tombstone-max-age 2}
+        after 4500
+        if {$lost ne {aof}} {dict set want_of hpexpire {f 6 g 7}}
+        if {$lost ne {queue}} {
+            restart_server 0 true false
+            set P [srv 0 client]
+            set nodes [list $A $P]
+            $P config set rreplay-pending-max-entries 1000 mvcc-tombstone-max-age 2
+            after 2500
+        }
+        wait_for_condition 100 100 {[$R dbsize] == [$P dbsize] && [$R debug digest] eq [$P debug digest]} else {fail "the replica has other data"}
+        mm_net_heal $net
+        wait_for_condition 300 100 {[status $P mm_mesh_closed] == 1 && [$A exists padp] && [$P exists pad]} else {fail "no merge"}
+        wait_for_condition 300 100 {[mma_equal $nodes] && [status $P mm_content_digest] eq [status $A mm_content_digest]} else {fail "no convergence"}
+        set bad {}
+        foreach {name type seq want} $mma_lost_deltas {
+            foreach n $nodes w {A P} {
+                set v [mma_doubt_value $n $type $name]
+                if {$v ne [dict get $want_of $name]} {lappend bad "$name on $w: $v, not [dict get $want_of $name]"}
+            }
+        }
+        assert_equal {} $bad
+    }
+
+    test "MM away: after that the logs are empty, no repair applies a write two times, and the plain replica has the same data ($lost)" {
+        foreach n $nodes {
+            wait_for_condition 100 100 {[status $n mm_ops_entries] == 0 && [status $n mm_ops_kept_bytes] == 0 && [status $n mvcc_element_records] == 0} else {
+                fail "[status $n mm_ops_entries] entries, [status $n mm_ops_kept_bytes] bytes, [status $n mvcc_element_records] records"
+            }
+            assert_equal 0 [status $n mm_ops_kept_dropped]
+            $n debug mm-tombstone-check
+            $n debug mm-ops-check
+        }
+        mm_net_cut $net {1} {0} reject
+        after 500
+        for {set i 0} {$i < 60} {incr i} {
+            $A set pad $pad$i
+            $P set padp $pad$i
+        }
+        mm_net_heal $net
+        wait_for_condition 300 100 {[$P get pad] eq "${pad}59" && [$A get padp] eq "${pad}59" && [status $P mm_mesh_closed] == 1} else {fail "no second merge"}
+        foreach {name type seq want} $mma_lost_deltas {foreach n $nodes {assert_equal [dict get $want_of $name] [mma_doubt_value $n $type $name] $name}}
+        wait_for_condition 100 100 {[$R debug digest] eq [$P debug digest] && [status $R mm_digest] eq [status $P mm_digest]} else {fail "the replica has other data"}
+    }
+}
+}
+}
+}
+
+# Above multi-master-ops-keep-memory the oldest entries go, also on the plain replica. The nodes still get equal data.
+if {[mm_net_supported]} {
+start_server {tags {"repl external:skip"} overrides {save {} active-replica no multi-master no repl-diskless-sync-delay 0}} {
+mma_mesh 2 {rreplay-pending-max-entries 10 multi-master-flow-control no mm-divergence-repair yes multi-master-ops-keep-memory 100kb} {
+    lassign $nodes A P
+    set R [srv [expr {-$size}] client]
+    $R replicaof {*}[mm_net_addr $net 1]
+
+    test {MM away: the partial writes that stay for a peer keep the memory limit, on the plain replica too} {
+        $A set hot 1
+        $A hset hash f 1
+        for {set i 0} {$i < 1000} {incr i} {$A set k:$i 1}
+        wait_for_condition 100 100 {[mma_equal $nodes] && [$R dbsize] == [$P dbsize]} else {fail "no convergence before the cut"}
+        after 1100
+        mm_net_cut $net {1} {0} reject
+        wait_for_condition 100 100 {[status $P master_link_status] eq {down}} else {fail "the link is up"}
+        $A set hot 100
+        $A hset hash f 100
+        $A set k:7 100
+        for {set i 0} {$i < 2000} {incr i} {$P incr hot}
+        for {set i 0} {$i < 1000} {incr i} {
+            $P hset hash g:$i 1
+            $P incr k:$i
+        }
+        $P hincrby hash f 5
+        $P hset hash last 1
+        $P config set mvcc-tombstone-max-age 2
+        after 5000
+        set kept [status $P mm_ops_entries]
+        assert_morethan $kept 100
+        assert_morethan [status $P mm_ops_kept_keys] 0
+        assert_morethan 102401 [status $P mm_ops_kept_bytes]
+        assert_equal [expr {3001 - $kept}] [status $P mm_ops_kept_dropped]
+        wait_for_condition 100 100 {[status $R mm_ops_entries] == $kept} else {fail "[status $R mm_ops_entries] entries on the replica, not $kept"}
+        $P config set multi-master-ops-keep-memory 0
+        wait_for_condition 100 100 {[status $P mm_ops_entries] == 0 && [status $R mm_ops_entries] == 0 && [status $P mm_ops_kept_bytes] == 0} else {
+            fail "[status $P mm_ops_entries] and [status $R mm_ops_entries] entries"
+        }
+        $P debug mm-tombstone-check
+        mm_net_heal $net
+        wait_for_condition 300 100 {[status $P mm_mesh_closed] == 1 && [$A exists hash] && [$A hexists hash last]} else {fail "no merge"}
+        wait_for_condition 300 100 {[mma_equal $nodes] && [status $P mm_content_digest] eq [status $A mm_content_digest]} else {fail "no convergence"}
+        assert_equal {2 100} [list [$A get k:8] [$A get k:7]]
     }
 }
 }

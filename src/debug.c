@@ -798,7 +798,7 @@ void debugCommand(client *c) {
                 addReplyErrorObject(c, shared.syntaxerr);
                 return;
             }
-            addReplyLongLong(c, mmOpsGc((uint64_t)cutoff, 1));
+            addReplyLongLong(c, mmOpsGc((uint64_t)cutoff, (uint64_t)cutoff, 1));
             return;
         }
         mmOpsGcAll((uint64_t)cutoff);

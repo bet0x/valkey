@@ -305,6 +305,9 @@ mm-dead-node-timeout 86400
 multi-master-ops-max-entries 10000000
 # Entries of the partial write log of one key. Above it, the older half folds into a write of the full key (see note on partial writes).
 multi-master-ops-key-max-entries 100000
+# Memory in bytes of the partial writes that stay in the logs for a peer that is away, after the age or the memory limit
+# above passed them (0: none, see "A node that comes back after a long outage").
+multi-master-ops-keep-memory 64mb
 # Convergence check.
 mm-divergence-confirm-time 10
 mm-divergence-repair yes
@@ -1065,6 +1068,10 @@ Other fields (not a complete list):
 - `mm_ops_scanned`: newer entries that late range writes and APPEND writes passed when they applied without a rewind.
   In a batch, these commutes stop at the cost of one rewind.
 - `mm_ops_key_folds`: folds of a string key above `multi-master-ops-key-max-entries`.
+- `mm_ops_kept_keys`, `mm_ops_kept_bytes`: the logs with partial writes that stay after `mvcc-tombstone-max-age` or
+  `mvcc-tombstone-max-memory` passed them, because a peer can lack them. The bytes are an estimate, with the element clocks
+  that stay for them. Both go to 0 when all nodes have the writes.
+- `mm_ops_kept_dropped`: partial writes that left the logs above `multi-master-ops-keep-memory` while a peer could lack them.
 - `mm_ops_folds_below_floor`: folds of a peer that did not apply because they are older than the GC floor of this
   node.
 - `mm_stream_last_ids`: the writes that this node keeps to give each stream the last ID of the clock order after an
@@ -1409,8 +1416,13 @@ In doubt, the key stays on all nodes:
   older delete, so it does not apply the delete. It keeps the key, counts it in `mm_ops_in_doubt` and logs a warning.
   The nodes are then different until the repair of the divergence gives the key the value of the peer, with the delete
   and the partial write. Keep `mm-divergence-repair yes`: with `no` the difference stays, and only `mm_status` shows it.
-  If the queue of the returning node lost the partial write too, a deleted key stays with its value, but a newer
-  overwrite of the peer (`SET`, `HSET`) replaces it.
+  This occurs only for partial writes above `multi-master-ops-keep-memory` (`mm_ops_kept_dropped`): the others stay in the
+  log. If the queue of the returning node lost such a partial write too, a deleted key stays with its value, but a newer
+  overwrite of the peer (`SET`, `HSET`) replaces it, and the partial write is lost.
+- A partial write in the limit of `multi-master-ops-keep-memory` applies after the overwrite of the peer, also if its frame
+  was lost: `SET k 100` on one node and a later `INCRBY k 5` on the other node give 105. All nodes need a version with this
+  limit. If the tombstone GC of the peer removed the clock of a deleted key or element, or of an expired hash field, the
+  value has also the part from before the delete.
 - A key with an expire, or with a log of partial writes, whose last clock does not name a write of an origin.
 - A peer with an older version: no key is a delete without its tombstone. There a deleted key can come back on all nodes
   after the tombstones are gone.

@@ -176,6 +176,7 @@ struct ValkeyModule;
 #define CONFIG_DEFAULT_RREPLAY_PENDING_MAX_ENTRIES 50000
 #define CONFIG_DEFAULT_MM_OPS_MAX_ENTRIES 10000000
 #define CONFIG_DEFAULT_MM_OPS_KEY_MAX_ENTRIES 100000
+#define CONFIG_DEFAULT_MM_OPS_KEEP_MEMORY (64 * 1024 * 1024)
 #define CONFIG_DEFAULT_PID_FILE "/var/run/valkey.pid"
 #define CONFIG_DEFAULT_BINDADDR_COUNT 2
 #define CONFIG_DEFAULT_BINDADDR \
@@ -2826,6 +2827,7 @@ struct valkeyServer {
     long long rreplay_pending_max_entries;                       /* Per-upstream pending replay frame queue cap. */
     long long mm_ops_max_entries;                                /* Limit of the entries of the partial write logs (0: no limit). */
     long long mm_ops_key_max_entries;                            /* Limit of the entries of the partial write log of one key (0: no limit). */
+    unsigned long long mm_ops_keep_memory;                       /* Bytes. Limit of the partial writes that stay after a forced GC for a peer that is away. */
     dict *mvcc_key_clock;                                        /* Key-level LWW clock and tie-break ("<uuid>:<id>") of each key, one entry for each key (replication.c). Key: binary(dbid)+key-bytes, Value: the clock (replicationMMKeyClockEntryClock()). */
     uint64_t mvcc_clock;                                         /* Monotonic local logical clock used by replay frames. */
     int rreplay_exec_depth;                                      /* > 0 while the payload of an RREPLAY frame executes. */

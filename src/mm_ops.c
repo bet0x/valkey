@@ -80,6 +80,7 @@ int replicationMMOpGone(sds mk, sds name, uint64_t ts, const char *tie_break);
 void replicationMMOpMark(sds mk, uint64_t ts);
 int replicationMMOpMarkStays(uint64_t ts);
 void replicationMMOpMarkGone(uint64_t ts);
+void replicationMMOpsFeedMark(const char *mvcc_key, size_t len, uint64_t ts);
 void replicationMMAwayOpNote(sds mk, sds name, uint64_t ts, const char *tie_break);
 robj *replicationMMLookupReplayKey(int dbid, robj *key);
 void replicationMMFoldValue(int dbid, robj *key, uint64_t ts, robj *o, long long expire);
@@ -100,7 +101,7 @@ typedef struct mmoUndoExt {
 /* An entry of the log of a key. The key is in the log (mmoKey), the tie-break is shared (mmoTbGet()), the command is
  * an index of mmo_cmd_names and the arguments after the key are packed (mmoPackArgs()). A counter write keeps only
  * its delta. The range of a partial write of a string and the dump of an expired key are in x, which is allocated only
- * when necessary. */
+ * when necessary. charge: an estimate of its bytes when it came into the log (mmoEntryBytes()). */
 typedef struct mmoEntry {
     uint64_t ts;
     sds tb;
@@ -113,6 +114,8 @@ typedef struct mmoEntry {
     uint8_t flags;
     uint8_t additive;
     uint8_t cmd;
+    uint32_t charge : 31;
+    uint32_t peer_had : 1; /* mmOpsMergePeerHad() */
 } mmoEntry;
 
 /* An entry of a hash field or a sorted set member: also in the circular list of the entries of its element, in the
@@ -152,9 +155,11 @@ static const char *mmo_cmd_names[MMO_CMD_COUNT] = {"APPEND", "SETRANGE", "SETBIT
                                                    "DECRBY", "INCRBYFLOAT", "HINCRBY", "HINCRBYFLOAT", "ZINCRBY", "ZADD", "INCREX", "HLLMERGE"};
 static robj *mmo_cmd_objs[MMO_CMD_COUNT];
 
+/* cap: the entries that the allocation holds, at most MMO_BLOCK (mmoBlockNew()). */
 typedef struct mmoBlock {
-    size_t n;
-    mmoEntry *e[MMO_BLOCK];
+    uint32_t n;
+    uint32_t cap;
+    mmoEntry *e[];
 } mmoBlock;
 
 typedef struct mmoKey {
@@ -174,6 +179,8 @@ typedef struct mmoKey {
     mmoEntry **pend;
     size_t npend, cappend;
     size_t pcost;
+    size_t bytes;  /* The sum of the charge of the entries. */
+    int keep_none; /* The next GC keeps no entry below its forced cutoff (mmOpsHoldsElems()). */
     size_t bcost, bframes;
     uint64_t hold_start, hold_last;
     unsigned long long pseq;
@@ -261,6 +268,13 @@ static struct {
     int gc_cycle_removed;
     list *gc_resume;
     uint64_t gc_requested;
+    uint64_t forced;
+    size_t kept_bytes, kept_scan_bytes;
+    unsigned long kept_keys, kept_scan_keys;
+    size_t held_bytes, held_scan_bytes;
+    unsigned long long kept_dropped;
+    time_t kept_log;
+    list *kept_drops;
     uint64_t gc_floor;
     uint64_t merge_floor;
     dict *marks;
@@ -544,6 +558,7 @@ static void mmoKeyEmpty(mmoKey *k, int free_entries) {
         k->bar_ts[i] = 0;
     }
     k->abs_sum = 0;
+    k->bytes = 0;
     k->bar_stale = 0;
     sdsfree(k->ttl_undo_tb);
     k->ttl_undo_tb = NULL;
@@ -917,7 +932,7 @@ static uint64_t mmoSatAdd(uint64_t a, uint64_t b) {
     return a > UINT64_MAX - b ? UINT64_MAX : a + b;
 }
 
-/* The log of a key is a sorted array in blocks of MMO_BLOCK entries (a block is 4096 bytes): start[j] is the index of the first entry of
+/* The log of a key is a sorted array in blocks of MMO_BLOCK entries (a full block is 4096 bytes): start[j] is the index of the first entry of
  * block j. An insert or a remove moves at most one block, also in a long log of a node that has a large lag.
  * An insert at the end of a full block starts a new block, so a log that only grows at its end has full blocks. */
 static void mmoLocate(mmoKey *k, size_t i, size_t *j, size_t *off) {
@@ -951,6 +966,20 @@ static mmoEntry **mmoKeyArray(mmoKey *k) {
 static void mmoShiftStarts(mmoKey *k, size_t from, long d) {
     for (size_t t = from; t < k->nb; t++) k->start[t] += d;
 }
+
+static size_t mmoBlockSize(size_t cap) {
+    return sizeof(mmoBlock) + sizeof(mmoEntry *) * cap;
+}
+
+static mmoBlock *mmoBlockNew(size_t cap) {
+    mmoBlock *b = zmalloc(mmoBlockSize(cap));
+    b->n = 0;
+    b->cap = (uint32_t)cap;
+    return b;
+}
+
+/* The first block of a log starts small and grows: most keys have a few partial writes. */
+#define MMO_BLOCK_FIRST 3
 
 static void mmoAddBlock(mmoKey *k, size_t at, mmoBlock *nbk, size_t start) {
     if (k->nb == k->capb) {
@@ -1050,9 +1079,21 @@ static int mmoAfterBarrier(mmoKey *k, int which, const mmoEntry *x) {
     return k->bar_tb[i] == NULL || mmoClockCmp(k->bar_ts[i], k->bar_tb[i], x->ts, x->tb) <= 0;
 }
 
+/* An estimate of the bytes of an entry in a log. */
+static uint32_t mmoEntryBytes(const mmoEntry *en) {
+    size_t bytes = (en->kind == MMO_STRING ? sizeof(mmoEntry) : sizeof(mmoElemEntry)) + 2 * sizeof(void *);
+    if (en->elem) bytes += sdsAllocSize(en->elem);
+    if (en->args) bytes += sdsAllocSize(en->args);
+    if (en->bytes) bytes += sdsAllocSize(en->bytes);
+    if (en->x) bytes += sizeof(*en->x) + (en->x->dump ? sdsAllocSize(en->x->dump) : 0);
+    return bytes < INT32_MAX ? (uint32_t)bytes : INT32_MAX;
+}
+
 /* A new barrier entry that is newer than the barrier (stale or not) is the barrier: a stale barrier is not older than
  * the real one. */
 static void mmoAccountAdd(mmoKey *k, mmoEntry *en) {
+    en->charge = mmoEntryBytes(en);
+    k->bytes += en->charge;
     if (mmoPlain(en)) k->abs_sum = mmoSatAdd(k->abs_sum, mmoAbs(en->delta));
     for (int which = MMO_BAR; which <= MMO_SBAR; which <<= 1) {
         if (!mmoIsBarrierEntry(which, en)) continue;
@@ -1065,6 +1106,7 @@ static void mmoAccountAdd(mmoKey *k, mmoEntry *en) {
 }
 
 static void mmoAccountRemove(mmoKey *k, mmoEntry *en) {
+    k->bytes -= en->charge;
     if (mmoPlain(en) && k->abs_sum != UINT64_MAX) k->abs_sum -= mmoAbs(en->delta);
     for (int which = MMO_BAR; which <= MMO_SBAR; which <<= 1) {
         int i = mmoBarIdx(which);
@@ -1127,7 +1169,7 @@ static void mmoElemUnlink(mmoKey *k, mmoEntry *en) {
 }
 
 static void mmoInsertAt(mmoKey *k, size_t pos, mmoEntry *en) {
-    if (k->nb == 0) mmoAddBlock(k, 0, zcalloc(sizeof(mmoBlock)), 0);
+    if (k->nb == 0) mmoAddBlock(k, 0, mmoBlockNew(MMO_BLOCK_FIRST), 0);
     size_t j, off;
     if (pos == k->n) {
         j = k->nb - 1;
@@ -1137,12 +1179,12 @@ static void mmoInsertAt(mmoKey *k, size_t pos, mmoEntry *en) {
     }
     mmoBlock *b = k->b[j];
     if (b->n == MMO_BLOCK && off == MMO_BLOCK) {
-        mmoAddBlock(k, j + 1, zcalloc(sizeof(mmoBlock)), k->start[j] + MMO_BLOCK);
+        mmoAddBlock(k, j + 1, mmoBlockNew(MMO_BLOCK), k->start[j] + MMO_BLOCK);
         j++;
         off = 0;
         b = k->b[j];
     } else if (b->n == MMO_BLOCK) {
-        mmoBlock *nbk = zcalloc(sizeof(mmoBlock));
+        mmoBlock *nbk = mmoBlockNew(MMO_BLOCK);
         size_t half = MMO_BLOCK / 2;
         memcpy(nbk->e, b->e + half, sizeof(mmoEntry *) * (MMO_BLOCK - half));
         nbk->n = MMO_BLOCK - half;
@@ -1153,6 +1195,11 @@ static void mmoInsertAt(mmoKey *k, size_t pos, mmoEntry *en) {
             off -= half;
             b = nbk;
         }
+    }
+    if (b->n == b->cap) {
+        size_t cap = (size_t)b->cap * 2 + 1;
+        b = k->b[j] = zrealloc(b, mmoBlockSize(cap < MMO_BLOCK ? cap : MMO_BLOCK));
+        b->cap = (uint32_t)(cap < MMO_BLOCK ? cap : MMO_BLOCK);
     }
     memmove(b->e + off + 1, b->e + off, sizeof(mmoEntry *) * (b->n - off));
     b->e[off] = en;
@@ -1359,6 +1406,7 @@ static void mmoDropAllOld(mmoKey *k, mmoLazyLogs **job, size_t *effort) {
     k->nb = k->capb = 0;
     mmo.entries -= k->n;
     k->n = 0;
+    k->bytes = 0;
 }
 
 /* Find the index of an entry in the log of k (*pos). Return 0 if the log does not have it. */
@@ -5671,6 +5719,15 @@ int mmOpsHasState(const char *mvcc_key, size_t len) {
     return mmoFindComposed(mvcc_key, len) != NULL;
 }
 
+/* Return 1 if the log of a key has an entry that is not one of mmOpsMergePeerHad(), so a write that came after it. */
+int mmOpsHasOtherState(const char *mvcc_key, size_t len) {
+    mmoKey *k = mmoFindComposed(mvcc_key, len);
+    if (k == NULL) return 0;
+    for (size_t i = 0; i < k->n; i++)
+        if (!mmoAt(k, i)->peer_had) return 1;
+    return k->npend != 0;
+}
+
 /* The encoded log of a key, without the entries whose target got a newer full write. NULL if the key has none. */
 char *mmOpsEncodeState(const char *mvcc_key, size_t len) {
     mmoKey *k = mmoFindComposed(mvcc_key, len);
@@ -5923,6 +5980,14 @@ int mmOpsMergeAll(sds mk, int local, int (*fn)(sds mk, uint64_t ts, const char *
     return 1;
 }
 
+/* The current merge found that the peer had each kept entry of the key mk and deleted the key: note it in the entries. They
+ * go back into the log at the end of the merge, and the key goes later if no other entry came (mmOpsHasOtherState()). */
+void mmOpsMergePeerHad(sds mk) {
+    dictEntry *de = mmo.merge ? dictFind(mmo.merge, mk) : NULL;
+    mmoKey *k = de ? dictGetVal(de) : NULL;
+    for (size_t i = 0; k && i < k->n; i++) mmoAt(k, i)->peer_had = 1;
+}
+
 /* Return 1 if fn returns 1 for each entry of the encoded log state of the key mk, 0 also if the log is not valid. */
 int mmOpsLogAll(sds mk, const char *state, size_t len, int (*fn)(sds mk, uint64_t ts, const char *tb)) {
     size_t n;
@@ -5970,6 +6035,14 @@ static size_t mmoFirstNotOlder(mmoKey *k, uint64_t ts) {
             hi = mid;
     }
     return lo;
+}
+
+/* Return 1 if a side of the current merge has an entry of the key mk with a clock from floor to ts. */
+int mmOpsMergeHasEntry(sds mk, uint64_t floor, uint64_t ts) {
+    dictEntry *de = mmo.merge ? dictFind(mmo.merge, mk) : NULL;
+    mmoKey *k = de ? dictGetVal(de) : NULL;
+    size_t i = k ? mmoFirstNotOlder(k, floor) : 0;
+    return k && i < k->n && mmoAt(k, i)->ts <= ts;
 }
 
 #define MMO_MERGE_RUN_MAX 1024
@@ -6591,8 +6664,8 @@ typedef struct mmoMarkScan {
 } mmoMarkScan;
 
 /* A mark goes when its key does not exist (a merge then has no value of this side to keep), when it is older than
- * mvcc-tombstone-max-age (not while a node that is away can lack the write, replicationMMOpMarkStays()), or with a
- * flush of its database or slots. */
+ * mvcc-tombstone-max-age (not while a node that is away can lack the write, replicationMMOpMarkStays(), and not a mark
+ * above the GC floor of a key with a log: it is the floor of that key), or with a flush of its database or slots. */
 static void mmoMarkScanOne(void *privdata, void *entry) {
     mmoMarkScan *ms = privdata;
     dictEntry *de = entry;
@@ -6600,6 +6673,7 @@ static void mmoMarkScanOne(void *privdata, void *entry) {
     int dbid = mmoComposedDb(mk, sdslen(mk));
     uint64_t ts = dictGetUnsignedIntegerVal(de);
     int old = ts < ms->age && !replicationMMOpMarkStays(ts), drop = dbid < 0;
+    if (old && ts >= mmo.gc_floor && mmoFindComposed(mk, sdslen(mk))) old = 0;
     if (!drop && !old && ms->dbid != -2 && ms->dbid != -1 && ms->dbid != dbid) return;
     if (!drop && !old && ms->slots) {
         int slot = (int)keyHashSlot(mk + sizeof(uint64_t), (int)(sdslen(mk) - sizeof(uint64_t)));
@@ -6644,12 +6718,160 @@ static void mmoMarkGc(long long deadline, int dbid, const unsigned char *slots) 
     mmoMarkDropVictims(ms.victims);
 }
 
+/* forced: the cutoff of the age and the memory limit. The entries from cutoff to forced are those that a node that is
+ * away can lack: they stay in a memory limit (mmoGcKeep()). */
 typedef struct mmoGcCtx {
     uint64_t cutoff;
+    uint64_t forced;
     list *victims;
     long long deadline;
     int stop;
 } mmoGcCtx;
+
+/* The limit of the bytes of the entries that stay after the forced cutoff, with the element state that stays for them
+ * (mmOpsHoldsElems()): multi-master-ops-keep-memory, at most the half of mvcc-tombstone-max-memory. */
+static size_t mmoKeepLimit(void) {
+    size_t max = server.mm_ops_keep_memory;
+    if (server.mvcc_tombstone_max_memory && server.mvcc_tombstone_max_memory / 2 < max) max = server.mvcc_tombstone_max_memory / 2;
+    return max;
+}
+
+/* One key uses at most this part of the limit. Above it, its oldest entries go until it uses the half of its part. */
+#define MMO_KEEP_KEY_PART 8
+
+/* An estimate of the bytes of the log of a key without its entries, its names and its first block. */
+#define MMO_KEEP_KEY_BYTES (sizeof(mmoKey) + 160)
+
+/* The first n entries of the log k leave it above the limit of mmoKeepLimit(), while a node that is away can lack them. As for
+ * each GC, their writes stay in the value, and the GC mark of the key is its floor (mmOpsKeyFloor()). The plain replicas
+ * get the mark later (mmoKeptDropsFeed()): this can run in a scan of the logs. */
+static void mmoKeepDrop(sds mk, mmoKey *k, size_t n) {
+    uint64_t ts = mmoAt(k, n - 1)->ts;
+    while (n) {
+        size_t drop = n < MMO_GC_CHUNK ? n : MMO_GC_CHUNK;
+        if (mmoEntriesGone(k, mk, drop))
+            mmoMarkRaiseIn(&mmo.marks, mk, sdslen(mk), mmoAt(k, drop - 1)->ts);
+        else
+            mmoMarkRaise(mk, sdslen(mk), mmoAt(k, drop - 1)->ts);
+        mmoDropPrefix(k, drop);
+        mmo.gc_removed += drop;
+        mmo.kept_dropped += drop;
+        n -= drop;
+    }
+    if (mmo.kept_drops == NULL) mmo.kept_drops = listCreate();
+    listAddNodeTail(mmo.kept_drops, sdscatsds(sdsnewlen(&ts, sizeof(ts)), mk));
+}
+
+/* Send the drops of mmoKeepDrop() to the plain replicas. */
+static void mmoKeptDropsFeed(void) {
+    list *drops = mmo.kept_drops;
+    mmo.kept_drops = NULL;
+    if (drops == NULL) return;
+    listIter li;
+    listNode *ln;
+    listRewind(drops, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        sds d = listNodeValue(ln);
+        uint64_t ts;
+        memcpy(&ts, d, sizeof(ts));
+        replicationMMOpsFeedMark(d + sizeof(ts), sdslen(d) - sizeof(ts), ts);
+        sdsfree(d);
+    }
+    listRelease(drops);
+    if (server.mm_ops_keep_memory == 0 || server.unixtime - mmo.kept_log < 60) return;
+    mmo.kept_log = server.unixtime;
+    serverLog(LL_WARNING,
+              "The partial writes that a peer that is away can lack use more memory than multi-master-ops-keep-memory (%zu bytes): the oldest ones left the logs (mm_ops_kept_dropped %llu). A newer overwrite of the peer can remove them.",
+              mmoKeepLimit(), mmo.kept_dropped);
+}
+
+/* The entries of the log k below the forced cutoff stay if they are in the limit (mmoKeepLimit()), else the oldest of
+ * them or all of them go. All go also if the logs come near multi-master-ops-max-entries: a fold of the key would make its
+ * value a new write of the full key. Return 1 if entries left the log. */
+static int mmoGcKeep(sds mk, mmoKey *k, uint64_t forced) {
+    size_t n = mmoFirstNotOlder(k, forced), limit = mmoKeepLimit(), part = limit / MMO_KEEP_KEY_PART;
+    if (n == 0) return 0;
+    size_t fixed = MMO_KEEP_KEY_BYTES + 2 * sdsAllocSize(mk) + mmoBlockSize(k->b[0]->cap);
+    size_t bytes = (size_t)((double)k->bytes * n / k->n) + fixed, drop = 0;
+    long long max = server.mm_ops_max_entries;
+    if (k->keep_none || limit == 0 || (max > 0 && mmo.entries > (unsigned long long)max / 10 * 8)) {
+        drop = n;
+    } else if (bytes > part) {
+        drop = n - (size_t)((double)n * (part / 2) / bytes);
+        bytes = part / 2;
+    }
+    if (drop < n && mmo.kept_scan_bytes + mmo.held_bytes + bytes > limit) drop = n;
+    k->keep_none = 0;
+    if (drop < n) {
+        mmo.kept_scan_bytes += bytes;
+        mmo.kept_scan_keys++;
+    }
+    if (drop) mmoKeepDrop(mk, k, drop);
+    return drop > 0;
+}
+
+/* The scan of all logs is done: what it kept is the sum of the node. */
+static void mmoKeepScanEnd(void) {
+    mmo.kept_bytes = mmo.kept_scan_bytes;
+    mmo.kept_keys = mmo.kept_scan_keys;
+    mmo.kept_scan_bytes = 0;
+    mmo.kept_scan_keys = 0;
+}
+
+/* Return 1 if the GC must not remove element state of the key mk now: its log has an entry that stays below cutoff. The
+ * removal gives the key a reset clock that is newer than the entry, and the entry is then old (mmoFresh()): the merge
+ * loses its write. The same if the reset clock of the key is already newer. bytes: the element state of the key, in the
+ * limit of mmoKeepLimit(). Above it the next GC of the log removes the entries, and then the element state can go. */
+int mmOpsHoldsElems(const char *mvcc_key, size_t len, uint64_t cutoff, uint64_t reset, size_t bytes) {
+    if (mmo.keys == NULL || dictSize(mmo.keys) == 0 || server.mm_ops_keep_memory == 0) return 0;
+    mmoKey *k = mmoFindComposed(mvcc_key, len);
+    size_t i = k ? mmoFirstNotOlder(k, mmo.gc_floor) : 0;
+    if (k == NULL || i == k->n) return 0;
+    uint64_t ts = mmoAt(k, i)->ts;
+    if (ts >= cutoff) return ts <= reset;
+    if (k->keep_none) return 1;
+    if (mmo.held_scan_bytes + mmo.kept_bytes + bytes > mmoKeepLimit())
+        k->keep_none = 1;
+    else
+        mmo.held_scan_bytes += bytes;
+    return 1;
+}
+
+/* The scan of all element entries is done (mmOpsHoldsElems()). */
+void mmOpsHoldsElemsEnd(void) {
+    mmo.held_bytes = mmo.held_scan_bytes;
+    mmo.held_scan_bytes = 0;
+}
+
+/* The bytes of the element state that stays for the logs. */
+size_t mmOpsHeldBytes(void) {
+    return mmo.held_bytes;
+}
+
+/* A plain replica: its primary removed the entries of the log of a key up to the clock ts (mmoKeepDrop()). */
+void mmOpsDropUntil(const char *mvcc_key, size_t len, uint64_t ts) {
+    mmoKey *k = mmoFindComposed(mvcc_key, len);
+    size_t n = k ? mmoFirstNotOlder(k, ts + 1) : 0;
+    if (n == 0) return;
+    mmoDropPrefix(k, n);
+    mmo.gc_removed += n;
+    mmoKeyDropIfEmpty(k);
+}
+
+/* Before a fold of the key mk above a limit of its entries: the entries below the forced cutoff leave the log without a
+ * fold, as in a GC. A fold gives the old writes the clock of a new write of the full key, which removes the writes of a
+ * peer that is away. Return the log, NULL if it is empty now. */
+static mmoKey *mmoKeepDropBeforeFold(sds mk, mmoKey *k) {
+    size_t n = mmo.forced > mmo.gc_floor ? mmoFirstNotOlder(k, mmo.forced) : 0;
+    if (n == 0) return k;
+    mmoKeepDrop(mk, k, n);
+    if (k->n == 0) {
+        mmoKeyDropIfEmpty(k);
+        k = NULL;
+    }
+    mmoKeptDropsFeed();
+    return k ? mmoFindComposed(mk, sdslen(mk)) : NULL;
+}
 
 /* Remove the entries of a log that are older than the cutoff, MMO_GC_CHUNK entries at a time. At the deadline (0: no
  * deadline) the GC stops, and the key goes to mmo.gc_resume: the next call goes on with it first. */
@@ -6672,6 +6894,7 @@ static void mmoGcKey(mmoGcCtx *gc, sds mk, mmoKey *k) {
         removed += drop;
         if (gc->deadline && ustime() >= gc->deadline) gc->stop = 1;
     }
+    if (k->n && gc->forced > gc->cutoff && mmoGcKeep(mk, k, gc->forced)) removed = 1;
     if (removed && k->n == 0) listAddNodeTail(gc->victims, sdsdup(mk));
 }
 
@@ -6708,17 +6931,22 @@ static void mmoGcDropVictims(mmoGcCtx *gc) {
 }
 
 /* Remove the entries that are older than the cutoff of the tombstone GC: no frame that is older than the cutoff can
- * come any more, and the GC marks that have no use (mmoMarkGc()). Return 1 at the end of a full scan that removed
- * entries: the replicas then do the same. */
-int mmOpsGc(uint64_t cutoff, long long deadline) {
+ * come any more, and the GC marks that have no use (mmoMarkGc()). forced: the cutoff of the age and the memory limit. The
+ * entries from cutoff to forced can be missing on a node that is away: they stay in a limit (mmoGcKeep()), and the GC
+ * floor of the node is cutoff. Return 1 at the end of a full scan that removed entries below cutoff: the replicas then do
+ * the same. */
+int mmOpsGc(uint64_t cutoff, uint64_t forced, long long deadline) {
     mmOpsFlushPending();
     if (cutoff > mmo.gc_floor) mmo.gc_floor = cutoff;
-    if (mmo.keys == NULL || cutoff == 0 || dictSize(mmo.keys) == 0) {
+    mmo.forced = forced;
+    if (mmo.keys == NULL || (cutoff == 0 && forced == 0) || dictSize(mmo.keys) == 0) {
+        mmo.kept_scan_bytes = mmo.kept_scan_keys = 0;
+        mmoKeepScanEnd();
         if (ustime() < deadline) mmoMarkGc(deadline, -2, NULL);
         return 0;
     }
     unsigned long long removed = mmo.gc_removed;
-    mmoGcCtx gc = {cutoff, listCreate(), deadline, 0};
+    mmoGcCtx gc = {cutoff, forced, listCreate(), deadline, 0};
     mmoGcResume(&gc);
     for (unsigned long i = 1; !gc.stop; i++) {
         mmo.gc_cursor = hashtableScan(mmo.keys, mmo.gc_cursor, mmoGcScan, &gc);
@@ -6727,9 +6955,12 @@ int mmOpsGc(uint64_t cutoff, long long deadline) {
     mmoGcDropVictims(&gc);
     if (!gc.stop && ustime() < deadline) mmoMarkGc(deadline, -2, NULL);
     if (mmo.gc_removed != removed) mmo.gc_cycle_removed = 1;
-    if (mmo.gc_cursor != 0 || mmo.gc_resume != NULL || !mmo.gc_cycle_removed) return 0;
+    mmoKeptDropsFeed();
+    if (mmo.gc_cursor != 0 || mmo.gc_resume != NULL) return 0;
+    mmoKeepScanEnd();
+    if (!mmo.gc_cycle_removed) return 0;
     mmo.gc_cycle_removed = 0;
-    return 1;
+    return cutoff > 0;
 }
 
 typedef struct mmoFoldCand {
@@ -6997,6 +7228,7 @@ static void mmoFoldLongLogs(long long deadline) {
         listDelNode(mmo.long_logs, ln);
         if (k == NULL) continue;
         k->long_log = 0;
+        if (max > 0 && k->n > (size_t)max && (k = mmoKeepDropBeforeFold(mk, k)) == NULL) continue;
         if (max <= 0 || k->n <= (size_t)max || replicationMMKeyIsPartial(k->dbid, k->key)) continue;
         unsigned long long before = mmo.entries;
         if (mmoFoldOlder(k, k->n - (size_t)max / 2)) mmo.key_folds++;
@@ -7028,6 +7260,7 @@ void mmOpsFold(long long deadline) {
         sds mk = mmo.fold_keys[mmo.fold_pos++];
         mmoKey *k = mmoFindComposed(mk, sdslen(mk));
         if (k == NULL || replicationMMKeyIsPartial(k->dbid, k->key)) continue;
+        if ((k = mmoKeepDropBeforeFold(mk, k)) == NULL || mmo.entries <= low) continue;
         unsigned long long before = mmo.entries;
         robj *key = k->key;
         incrRefCount(key);
@@ -7049,7 +7282,7 @@ void mmOpsGcRequest(uint64_t cutoff) {
 /* The GC that mmOpsGcRequest() asks for, in the time limit. */
 void mmOpsGcCron(long long deadline) {
     if (mmo.gc_requested == 0) return;
-    mmOpsGc(mmo.gc_requested, deadline);
+    mmOpsGc(mmo.gc_requested, mmo.gc_requested, deadline);
     if (mmo.gc_cursor == 0 && mmo.gc_resume == NULL) mmo.gc_requested = 0;
 }
 
@@ -7058,7 +7291,7 @@ void mmOpsGcAll(uint64_t cutoff) {
     if (cutoff > mmo.gc_floor) mmo.gc_floor = cutoff;
     mmoMarkGc(0, -2, NULL);
     if (mmo.keys == NULL || cutoff == 0) return;
-    mmoGcCtx gc = {cutoff, listCreate(), 0, 0};
+    mmoGcCtx gc = {cutoff, cutoff, listCreate(), 0, 0};
     unsigned long cursor = 0;
     do {
         cursor = hashtableScan(mmo.keys, cursor, mmoGcScan, &gc);
@@ -7184,6 +7417,9 @@ char *mmOpsInfo(char *info) {
                         "mm_ops_key_folds:%llu\r\n"
                         "mm_ops_folds_below_floor:%llu\r\n"
                         "mm_ops_gc_marks:%lu\r\n"
+                        "mm_ops_kept_keys:%lu\r\n"
+                        "mm_ops_kept_bytes:%zu\r\n"
+                        "mm_ops_kept_dropped:%llu\r\n"
                         "mm_ops_pending_keys:%lu\r\n"
                         "mm_ops_held_keys:%lu\r\n"
                         "mm_ops_holds:%llu\r\n"
@@ -7207,7 +7443,7 @@ char *mmOpsInfo(char *info) {
                         "mm_ops_slot_dropped_frames:%llu\r\n",
                         mmOpsKeyCount(), mmo.entries, mmo.rewinds, mmo.key_rewinds, mmo.undone, mmo.lost, mmo.in_doubt, mmo.gc_removed, mmo.commuted, mmo.scanned, mmo.folds,
                         mmo.folded, (unsigned long long)mmo.gc_floor, mmo.summed, mmo.batches, mmo.batched, mmo.key_folds,
-                        mmo.folds_below_floor, mmOpsGcMarkCount(), mmo.pending ? listLength(mmo.pending) : 0UL, mmo.held_keys,
+                        mmo.folds_below_floor, mmOpsGcMarkCount(), mmo.kept_keys, mmo.kept_bytes + mmo.held_bytes, mmo.kept_dropped, mmo.pending ? listLength(mmo.pending) : 0UL, mmo.held_keys,
                         mmo.holds, mmo.key_folds_direct, mmo.peer_folds_direct, mmo.emits_skipped,
                         (unsigned long long)mmo.free_n, mmo.lazy_frees, mmo.tbs ? dictSize(mmo.tbs) : 0UL, mmo.rewinds_direct, mmo.rewind_records, mmo.rewind_replays,
                         mmo.rewind_replay_errors, mmo.batch_rewinds_direct, mmo.drain_waits, mmo.module_waits,

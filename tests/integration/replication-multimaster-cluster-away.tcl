@@ -210,7 +210,7 @@ mm_start_two_clusters 2 1 2 1 {tags {"repl external:skip cluster"}} {
         if {$gc} {
             foreach i $B {R $i CONFIG SET mvcc-tombstone-max-age 2}
             foreach i $B {
-                wait_for_condition 100 100 {[s -$i mvcc_element_clocks] == 0 && [s -$i mvcc_element_records] >= 9} else {
+                wait_for_condition 100 100 {[s -$i mvcc_element_clocks] <= 1 && [s -$i mvcc_element_records] >= 8} else {
                     fail "node $i has [s -$i mvcc_element_clocks] element clocks and [s -$i mvcc_element_records] records"
                 }
                 R $i DEBUG MM-TOMBSTONE-CHECK
@@ -257,7 +257,7 @@ mm_start_two_clusters 2 1 2 1 {tags {"repl external:skip cluster"}} {
         wait_for_condition 100 100 {[mmca_equal $A $B]} else {fail "the keys did not reach cluster B"}
         after 2100
         mmca_cut {0 1 2} {3 4 5}
-        foreach i [concat $A $B] {R $i CONFIG SET rreplay-pending-max-entries 0}
+        foreach i [concat $A $B] {R $i CONFIG SET rreplay-pending-max-entries 0 multi-master-ops-keep-memory 0}
         R 1 FLUSHALL
         R 0 DEL "{$tag0}doubt:del" "{$tag0}doubth:del" "{$tag0}doubtz:del"
         R 0 SET "{$tag0}doubt:set" 100
@@ -299,6 +299,49 @@ mm_start_two_clusters 2 1 2 1 {tags {"repl external:skip cluster"}} {
         }
         assert {[s -3 mm_ops_in_doubt] >= 6 && [s -4 mm_ops_in_doubt] >= 3}
         mmca_converged $A $B
+        foreach i [concat $A $B] {R $i CONFIG SET mm-divergence-repair no multi-master-ops-keep-memory 64mb}
+    }
+
+    test "MM cluster away: an overwrite of a peer keeps the newer partial writes whose frames were lost and that a forced GC passed" {
+        foreach i [concat $A $B] {R $i CONFIG SET mm-divergence-repair yes}
+        foreach tag $tags n $A {
+            R $n SET "{$tag}delta" 1
+            R $n HSET "{$tag}deltah" f 1 g 1
+            R $n ZADD "{$tag}deltaz" 1 f 1 g
+        }
+        wait_for_condition 100 100 {[mmca_equal $A $B]} else {fail "the keys did not reach cluster B"}
+        after 2100
+        mmca_cut {0 1 2} {3 4 5}
+        foreach tag $tags a $A b $B {
+            R $a SET "{$tag}delta" 100
+            R $a HSET "{$tag}deltah" f 100
+            R $a ZADD "{$tag}deltaz" 100 f
+            after 20
+            R $b INCRBY "{$tag}delta" 5
+            R $b HINCRBY "{$tag}deltah" f 5
+            R $b ZINCRBY "{$tag}deltaz" 5 f
+            after 20
+            R $a HSET "{$tag}deltah" g 7
+            R $a ZADD "{$tag}deltaz" 7 g
+            R $a INCRBY "{$tag}delta" 2
+        }
+        mmca_pad [concat $A $B]
+        mmca_gc [concat $A $B]
+        after 2500
+        mmca_heal {0 1 2} {3 4 5}
+        mmca_converged $A $B
+        foreach nodes [list $A $B] {
+            foreach tag $tags n $nodes {
+                assert_equal {107 {f 105 g 7} {g 7 f 105}} [list [R $n GET "{$tag}delta"] [lsort -stride 2 [R $n HGETALL "{$tag}deltah"]] \
+                    [R $n ZRANGE "{$tag}deltaz" 0 -1 WITHSCORES]]
+            }
+        }
+        foreach i {0 1 2 3 4 5} {
+            wait_for_condition 100 100 {[s -$i mm_ops_entries] == 0 && [s -$i mm_ops_kept_bytes] == 0} else {fail "node $i has [s -$i mm_ops_entries] entries"}
+        }
+        wait_for_condition 100 100 {[R 5 DEBUG DIGEST] eq [R 3 DEBUG DIGEST] && [s -5 mm_digest] eq [s -3 mm_digest]} else {
+            fail "a replica does not have the data of its primary"
+        }
         foreach i [concat $A $B] {R $i CONFIG SET mm-divergence-repair no}
     }
 
