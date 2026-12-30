@@ -4047,11 +4047,11 @@ static int shouldPropagate(int target) {
 }
 
 /* Return 1 if a write that a multi-master node makes while it applies frames (server.rreplay_exec_depth > 0) has a
- * receiver: alsoPropagate() then sends it only to the AOF, a slot export and a background iteration (the frames go to
- * the replicas and the peers on the replication stream). The log of partial writes (mm_ops.c) builds the records of a
- * rewind only then: a record of the full log of a key costs time in the length of the log. */
+ * receiver: alsoPropagate() then sends it only to the AOF, a slot export and a background iteration that takes commands
+ * (the frames go to the replicas and the peers on the replication stream). The log of partial writes (mm_ops.c) builds
+ * the records of a rewind only then: a record of the full log of a key costs time in the length of the log. */
 int mmReplayPropagateWanted(void) {
-    if (server.rreplay_exec_depth == 0 || bgIteration_iterationActive()) return 1;
+    if (server.rreplay_exec_depth == 0 || bgIteration_commandsWanted()) return 1;
     return shouldPropagate(PROPAGATE_AOF | PROPAGATE_SLOT_EXPORT);
 }
 
@@ -4494,6 +4494,7 @@ int incrCommandStatsOnError(struct serverCommand *cmd, int flags) {
  *
  */
 void call(client *c, int flags) {
+    if (c->cmd->proc == rreplayCommand && replicationMMFrameWaitsForSave(c)) return;
     if (bgIteration_blockClientIfRequired(c)) return;
     if (server.mm_ops_pending && !server.rreplay_exec_depth && c->cmd->proc != rreplayCommand && c->cmd->proc != replconfCommand && c->cmd->proc != pingCommand)
         mmLatencyRun("mm-pending-client", mmOpsFlushPendingClient(c));
@@ -7342,6 +7343,8 @@ static sds genMultiMasterInfoString(sds info) {
                         server.mvcc_bad_clocks);
     info = sdscatprintf(info, "mm_clock_ahead_refused:%llu\r\nmm_clock_ahead_held_links:%lu\r\n", server.mm_clock_ahead_refused,
                         replicationMMClockAheadHeldLinks());
+    info = sdscatprintf(info, "mm_forkless_frame_waits:%llu\r\nmm_forkless_claim_waits:%llu\r\n", server.mm_forkless_frame_waits,
+                        server.mm_forkless_claim_waits);
     info = sdscatprintf(info, "mm_merge_filter_gc_holds:%llu\r\n", server.mm_merge_filter_gc_holds);
     info = sdscatprintf(info, "mm_merge_elems_moved:%llu\r\n", server.mm_merge_elems_moved);
     info = sdscatprintf(info, "mm_merge_elems_decoded:%llu\r\n", server.mm_merge_elems_decoded);

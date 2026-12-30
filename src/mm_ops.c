@@ -2936,10 +2936,10 @@ static uint64_t mmoCheckEntry(uint64_t h, const mmoEntry *en) {
 
 /* Return 1 if the result of a direct rewind can go out as MVCCSTATE OPSREWIND: the records of a rewind go only to the
  * AOF (the replicas and the peers get the frame and do the rewind), the AOF has all of the data (not after a merge with
- * changes before the next AOF rewrite: aof_repl_offsets_suspended), and no background iteration and no slot export of
- * the key gets them (their receivers can have another log or an older version). */
+ * changes before the next AOF rewrite: aof_repl_offsets_suspended), and no background iteration that takes commands and
+ * no slot export of the key gets them (their receivers can have another log or an older version). */
 static int mmoRewindRecordOk(mmoKey *k) {
-    if (server.rreplay_exec_depth == 0 || server.aof_repl_offsets_suspended || bgIteration_iterationActive()) return 0;
+    if (server.rreplay_exec_depth == 0 || server.aof_repl_offsets_suspended || bgIteration_commandsWanted()) return 0;
     return !server.cluster_enabled || !clusterIsSlotExporting(mmoSlot(k->key));
 }
 

@@ -233,6 +233,7 @@ static void dbAddInternal(serverDb *db, robj *key, robj **valref, int update_if_
     dbTrackKeyWithVolatileItems(db, val);
     initObjectLRUOrLFU(val);
     kvstoreHashtableAdd(db->keys, dict_index, val);
+    if (replicationMMRules()) bgIteration_dbEntryModified(val);
     if (replicationMVCCHasKeyClocks()) replicationMVCCKeyPresence(db, objectGetVal(key), 1);
     if (server.mm_content_tracking) mmEpochKeyChanged(db, key, NULL, val, 0);
     if (server.mm_list_tracking) mmListKeyChanged(db, key, NULL, val, 0, server.lazyfree_lazy_server_del);
@@ -363,6 +364,7 @@ int dbAddRDBLoadWithHash(serverDb *db, sds key, uint64_t hash, robj **valref) {
  * The program is aborted if the key was not already present. */
 static void dbSetValue(serverDb *db, robj *key, robj **valref, int overwrite, void **oldref) {
     robj *val = *valref;
+    replicationMMClaimKey(db, objectGetVal(key));
     if (oldref == NULL) {
         int dict_index = getKVStoreIndexUsingCachedSlot(objectGetVal(key));
         oldref = kvstoreHashtableFindRef(db->keys, dict_index, objectGetVal(key));
@@ -652,6 +654,7 @@ int dbDelete(serverDb *db, robj *key) {
  */
 robj *dbUnshareStringValue(serverDb *db, robj *key, robj *o) {
     serverAssert(objectGetType(o) == OBJ_STRING);
+    replicationMMClaimKey(db, objectGetVal(key));
     if (o->refcount != 1 || o->encoding != OBJ_ENCODING_RAW) {
         robj *decoded = getDecodedObject(o);
         o = createRawStringObject(objectGetVal(decoded), sdslen(objectGetVal(decoded)));
@@ -2078,6 +2081,7 @@ void swapdbCommand(client *c) {
  *----------------------------------------------------------------------------*/
 
 int removeExpire(serverDb *db, robj *key) {
+    replicationMMClaimKey(db, objectGetVal(key));
     int dict_index = getKVStoreIndexUsingCachedSlot(objectGetVal(key));
     void *popped;
     if (kvstoreHashtablePop(db->expires, dict_index, objectGetVal(key), &popped)) {
@@ -2104,6 +2108,7 @@ int removeExpire(serverDb *db, robj *key) {
 robj *setExpire(client *c, serverDb *db, robj *key, long long when) {
     /* TODO: Add val as a parameter to this function, to avoid looking it up. */
     robj *val;
+    replicationMMClaimKey(db, objectGetVal(key));
 
     /* Reuse the object from the main dict in the expire dict. When setting
      * expire in an robj, it's potentially reallocated. We need to updates the
@@ -2295,6 +2300,7 @@ size_t dbReclaimExpiredFields(robj *o, serverDb *db, mstime_t now, unsigned long
         now = replicationMMFieldReclaimTime(now);
         if (now < 0) return 0;
     }
+    replicationMMClaimKey(db, objectGetKey(o));
 
     while (max_entries > 0) {
         /* Process in batches to avoid large stack allocations. */

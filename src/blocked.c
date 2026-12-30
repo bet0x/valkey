@@ -948,12 +948,15 @@ static bool isClientBlockedInUse(client *c) {
  * The client remains blocked until ALL of its keys are unblocked via
  * unblockClientsInUseOnKey().
  *
+ * A replica link cannot block here, but for a multi-master frame (RREPLAY): an
+ * active replica sends its own writes up on its replication connection.
+ *
  * The caller should return without executing the command after calling this. */
 void blockClientInUseOnKeys(client *c, int num_keys, robj *keys[]) {
     serverAssert(!c->flag.blocked && !c->flag.unblocked);
     serverAssert(c->flag.pending_command == 1);
     serverAssert(num_keys > 0);
-    serverAssert(!c->flag.replica);
+    serverAssert(!c->flag.replica || c->cmd->proc == rreplayCommand);
 
     if (!inuse_key_to_clients) inuse_key_to_clients = hashtableCreate(&keyToClientsHashtableType);
 

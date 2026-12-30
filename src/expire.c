@@ -174,6 +174,7 @@ void fieldExpireScanCallback(void *privdata, void *volaKey, int didx) {
     data->sampled++;
 
     if (bgIteration_isEntryInuse(o)) return;
+    if (replicationMMRules() && bgIteration_expediteKey(data->db->id, objectGetKey(o))) return;
 
     mstime_t now = server.mstime;
     size_t expired_fields = dbReclaimExpiredFields(o, data->db, now, data->max_entries, didx);

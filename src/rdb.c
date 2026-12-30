@@ -2573,7 +2573,8 @@ int isSaveInProgress(void) {
  * module can handle a forkless save. Otherwise fall back to a fork-based save
  * and log why, so the fallback is not silent.
  * With multi-master the save is always fork-based: the MM state of the RDB (key clocks, replay queues, progress) must
- * be from the same point in time as the keys, because a full sync merges the keys by these clocks. */
+ * be from the same point in time as the keys, because a full sync merges the keys by these clocks. DEBUG MM-FORKLESS
+ * turns this rule off for BGSAVE and the save points, not for a full sync (startBgsaveForReplication()). */
 int resolveBgsaveType(void) {
     if (server.forkless_policy != FORKLESS_POLICY_PREFER_FORKLESS) return RDB_BGSAVE_TYPE_FORK;
 
@@ -2587,7 +2588,7 @@ int resolveBgsaveType(void) {
                               "module has not declared VALKEYMODULE_OPTIONS_HANDLE_FORKLESS");
         return RDB_BGSAVE_TYPE_FORK;
     }
-    if (server.active_replica && server.multi_master) {
+    if (server.active_replica && server.multi_master && !server.debug_mm_forkless) {
         serverLog(LL_NOTICE, "Falling back to fork-based save: multi-master needs a fork-based save");
         return RDB_BGSAVE_TYPE_FORK;
     }

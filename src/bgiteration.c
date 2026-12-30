@@ -2294,6 +2294,20 @@ bool bgIteration_iterationActive(void) {
 
 
 // PUBLIC API
+bool bgIteration_commandsWanted(void) {
+    if (!bgIteration_iterationActive()) return false;
+    listIter li;
+    listNode *node;
+    listRewind(allIterators, &li);
+    while ((node = listNext(&li)) != NULL) {
+        bgIterator *it = listNodeValue(node);
+        if (it->iteration_flags & BGITERATOR_FLAG_REPLICATION) return true;
+    }
+    return false;
+}
+
+
+// PUBLIC API
 void bgIteration_beforeSleep(void) {
     if (!bgIteration_iterationActive()) return;
     receiveItemsBackFromIterators(false);
@@ -2350,8 +2364,103 @@ void bgIteration_flushall(void) {
 
 
 // PUBLIC API
+void bgIteration_terminateConsistent(void) {
+    if (!bgIteration_iterationActive()) return;
+    listIter li;
+    listNode *node;
+    listRewind(allIterators, &li);
+    while ((node = listNext(&li)) != NULL) {
+        bgIterator *it = listNodeValue(node);
+        if (it->completed || it->terminated || !(it->iteration_flags & BGITERATOR_FLAG_CONSISTENT)) continue;
+        bgIteratorTerminate(it);
+    }
+    receiveItemsBackFromIterators(false);
+}
+
+
+// PUBLIC API
 void bgIteration_swapdb(int db1, int db2) {
     if (bgIteration_iterationActive()) handleSwapdb(db1, db2);
+}
+
+
+// Blocks the client until all keys in waitOnKeys (set of robj(sds)) are released.
+static void blockClientOnKeySet(client *c, hashtable *waitOnKeys) {
+    serverAssert(hashtableSize(waitOnKeys) > 0);
+    robj **waitKeysArgv = zmalloc(sizeof(robj *) * hashtableSize(waitOnKeys));
+
+    robj *key;
+    hashtableIterator hi;
+    hashtableInitIterator(&hi, waitOnKeys, 0);
+    unsigned long argvCount = 0;
+    while (hashtableNext(&hi, (void **)&key)) {
+        waitKeysArgv[argvCount++] = key;
+    }
+    hashtableCleanupIterator(&hi);
+    serverAssert(argvCount == hashtableSize(waitOnKeys));
+
+    blockClientInUseOnKeys(c, argvCount, waitKeysArgv);
+
+    zfree(waitKeysArgv);
+}
+
+
+// PUBLIC API
+bool bgIteration_blockClientForWrites(client *c, bgIterationWrite *writes, int n) {
+    serverAssert(hasMainThreadExclusivity());
+    if (!bgIteration_iterationActive()) return false;
+
+    resetReplicationFlagForIterators(c);
+    listEmpty(curCmdMissingKeys);
+
+    bool mustBlock = false;
+    hashtable *waitOnKeys = hashtableCreate(&tempKeysetHashtableType); // set of robj(sds)
+    for (int i = 0; i < n; i++) {
+        if (!isWriteCmd(writes[i].cmd)) continue;
+        getKeysResult result;
+        initGetKeysResult(&result);
+        int numkeys = getKeysFromCommand(writes[i].cmd, writes[i].argv, writes[i].argc, &result);
+        if (numkeys > 0 && expediteKeysForWriteOnAllIterators(writes[i].dbid, writes[i].cmd, writes[i].argc, writes[i].argv,
+                                                              result.keys, numkeys, waitOnKeys)) {
+            mustBlock = true;
+        }
+        getKeysFreeResult(&result);
+    }
+    if (mustBlock) blockClientOnKeySet(c, waitOnKeys);
+    hashtableRelease(waitOnKeys);
+    return mustBlock;
+}
+
+
+// PUBLIC API
+bool bgIteration_expediteKey(int dbid, const_sds key) {
+    if (!bgIteration_iterationActive()) return false;
+    serverAssert(hasMainThreadExclusivity());
+    dbEntry *de = (server.db[dbid]) ? dbFind(server.db[dbid], (sds)key) : NULL;
+    if (de == NULL) return false;
+
+    listIter li;
+    listNode *node;
+    listRewind(allIterators, &li);
+    while ((node = listNext(&li)) != NULL) {
+        bgIterator *it = listNodeValue(node);
+        if (!(it->iteration_flags & BGITERATOR_FLAG_CONSISTENT)) continue;
+        if (it->completed || it->terminated || !it->keyset_iter->isKeyInScope(it->keyset_iter, key)) continue;
+        if (((bgIterationEntryMetadata *)objectGetMetadata(de))->iterator_epoch > it->consistent_modification_id) continue;
+        if (!iteratorHasPassedKey(it, dbid, key, de)) addEarlyIterationKey(it, de, dbid);
+    }
+    return isEntryInuseByAnyIterator(de);
+}
+
+
+// PUBLIC API
+bool bgIteration_claimKey(int dbid, const_sds key) {
+    bool waited = false;
+    while (bgIteration_expediteKey(dbid, key)) {
+        receiveItemsBackFromIterators(true); // Blocking
+        waited = true;
+    }
+    return waited;
 }
 
 
@@ -2398,7 +2507,7 @@ bool bgIteration_blockClientIfRequired(client *c) {
         if (numkeys > 0) {
             mustBlock = expediteKeysForWriteOnAllIterators(
                 c->db->id, c->cmd, c->argc, c->argv, keyrefs, numkeys, waitOnKeys);
-            if (mustBlock && (c->flag.script || c->flag.multi)) {
+            if (mustBlock && (c->flag.script || c->flag.multi || server.rreplay_exec_depth > 0)) {
                 /* For scripts, we will block for keys declared in EVAL/EVALSHA/FCALL.
                  *  However, scripts are NOT required to declare keys.  Even if it declares keys,
                  *  it's not declaring the DB for the key.  After a SELECT or SWAPDB, we might be on
@@ -2411,8 +2520,11 @@ bool bgIteration_blockClientIfRequired(client *c) {
                 static const mstime_t SYNC_BLOCKING_LOG_INTERVAL = 60000;
                 static mstime_t last_log = 0; // STATIC: persists to prevent log spamming
                 static int blocked_count = 0; // STATIC: persistent count since last log
-                blocked_count++;
-                if (server.mstime - last_log > SYNC_BLOCKING_LOG_INTERVAL) {
+                if (server.rreplay_exec_depth > 0)
+                    server.mm_forkless_claim_waits++;
+                else
+                    blocked_count++;
+                if (blocked_count && server.mstime - last_log > SYNC_BLOCKING_LOG_INTERVAL) {
                     serverLog(LL_WARNING,
                               "Forkless operation synchronously blocked %d times for scripts or transactions with unforeseen keys",
                               blocked_count);
@@ -2441,22 +2553,7 @@ bool bgIteration_blockClientIfRequired(client *c) {
     }
 
     if (mustBlock) {
-        serverAssert(hashtableSize(waitOnKeys) > 0);
-        robj **waitKeysArgv = zmalloc(sizeof(robj *) * hashtableSize(waitOnKeys));
-
-        robj *key;
-        hashtableIterator hi;
-        hashtableInitIterator(&hi, waitOnKeys, 0);
-        unsigned long argvCount = 0;
-        while (hashtableNext(&hi, (void **)&key)) {
-            waitKeysArgv[argvCount++] = key;
-        }
-        hashtableCleanupIterator(&hi);
-        serverAssert(argvCount == hashtableSize(waitOnKeys));
-
-        blockClientInUseOnKeys(c, argvCount, waitKeysArgv);
-
-        zfree(waitKeysArgv);
+        blockClientOnKeySet(c, waitOnKeys);
     }
 
     hashtableRelease(waitOnKeys);

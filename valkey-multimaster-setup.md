@@ -935,6 +935,11 @@ Other fields (not a complete list):
   - `mm_flow_peer_stalls`: peers that became stalled
 
   The `master_<n>` line of an upstream has `replay_lag_ms` (the apply lag of its forward link).
+- `mm_forkless_frame_waits`: frames that waited for a key that a forkless save did not write yet. The link waits with
+  its frame. A multi-master node always saves with `fork()`, so this is for a plain replica of a multi-master node with
+  `forkless-policy prefer-forkless`.
+- `mm_forkless_claim_waits`: internal writes (a late write, a fold, a field expire) that waited in the main thread for
+  such a key. The latency event is `mm-forkless-claim`.
 - `mm_link_slices`: times that a peer link or a primary link stopped its input. The stop occurs at the end of its time
   slice or of its batch budget. The time slice is 20 ms for each turn of the event loop, for all links. The rest applies in the next
   turn. A link has no share of the slice when the links before it in the same turn used it. One command, such as the
@@ -1156,6 +1161,7 @@ With `latency-monitor-threshold` above 0, a multi-master node also records the t
   `mm-gc-key-clocks`, `mm-gc-elems`, `mm-gc-lists`, `mm-gc-ops`
 - `mm-switch-cron`, `mm-epoch-cron`, `mm-replication-cron`, `mm-content-cron`, `mm-flow-cron`: the other periodic
   steps
+- `mm-forkless-claim`: the wait of an internal write for a key that a forkless save writes
 - `mm-merge-gap`: the time between two turns of the event loop in a full sync with merge
 
 Without multi-master, these events do not occur.

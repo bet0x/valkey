@@ -286,6 +286,11 @@ void bgIteration_init(void);
 bool bgIteration_iterationActive(void);
 
 
+/* Returns true if an iterator that takes the replicated commands is active.  A point-in-time iterator without
+ * replication (a save to disk) does not take them. */
+bool bgIteration_commandsWanted(void);
+
+
 /* Called as a beforeSleep action, receives items back from bgIteration.  This is just a little
  * quicker than waiting for bgIteration's internal timer. */
 void bgIteration_beforeSleep(void);
@@ -303,6 +308,11 @@ void bgIteration_keyDelete(int dbid, const_sds key);
  * the standard "blockClientIfRequired" interface.  This interface is for cases where Valkey
  * performs the FLUSHALL operation independently of clients (e.g. when syncing with master). */
 void bgIteration_flushall(void);
+
+
+/* Terminates the point-in-time iterators before a flush that deletes key by key (a replayed FLUSHALL or FLUSHDB of a
+ * multi-master peer).  The other iterators get each delete through bgIteration_keyDelete. */
+void bgIteration_terminateConsistent(void);
 
 
 /* Iteration needs to know about every SWAPDB, including ones that are not replicated (e.g. a script
@@ -340,8 +350,33 @@ void bgIteration_updateDbEntryPtr(dbEntry *old_entry, dbEntry *new_entry);
  *                  performs SWAPDB, a synchronous block may be performed (returning false) on
  *                  individual commands within the script.
  *
- * Note: this function should be called for all commands (not just writes). */
+ * Note: this function should be called for all commands (not just writes).
+ *
+ * A write that multi-master makes while it applies a frame, a rewind or a fold (server.rreplay_exec_depth > 0) has an
+ * internal client that cannot block: the main thread waits here, and the result is false.  Its frame already waited for
+ * the keys that it names (bgIteration_blockClientForWrites). */
 bool bgIteration_blockClientIfRequired(client *c);
+
+
+/* One write command that a client command carries (a frame of a multi-master peer carries one or more). */
+typedef struct bgIterationWrite {
+    int dbid;
+    struct serverCommand *cmd;
+    int argc;
+    robj **argv;
+} bgIterationWrite;
+
+/* Same as bgIteration_blockClientIfRequired, for a client command that carries n write commands.  If true, the client is
+ * blocked until the keys of all n commands are released, and then its command is processed again from the start. */
+bool bgIteration_blockClientForWrites(client *c, bgIterationWrite *writes, int n);
+
+
+/* Prepares a write to a key that is not made by a client command, so it cannot block a client.  A point-in-time iterator
+ * that did not get the key yet gets it now.  Returns true while an iterator uses the key: it must not change then. */
+bool bgIteration_expediteKey(int dbid, const_sds key);
+
+/* Same, and waits in the main thread until no iterator uses the key.  Returns true if it had to wait. */
+bool bgIteration_claimKey(int dbid, const_sds key);
 
 
 /* After execution of a write command, the Valkey main thread must provide the command to iterators

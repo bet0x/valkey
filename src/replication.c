@@ -12676,6 +12676,7 @@ static void mvccApplyFlush(int dbid, uint64_t ts, int delete_keys, const unsigne
         memset(all, 0xff, sizeof(all));
         slots = all;
     }
+    if (delete_keys) bgIteration_terminateConsistent();
     int first = dbid < 0 ? 0 : dbid;
     int last = dbid < 0 ? server.dbnum - 1 : dbid;
     unsigned long deleted = 0;
@@ -28410,6 +28411,52 @@ static int mmFrameOps(robj **argv, int argc, mmFrameOp **opsp) {
     return 1;
 }
 
+/* A forkless save of this node writes the keys with a background thread. A frame (RREPLAY) that changes a key that the
+ * save did not write yet, or writes now, waits. Return 1 if so: the link is blocked (its next commands wait behind the
+ * frame), and call() returns before the frame changes a state of this node, so the frame runs one time, from its start,
+ * when the save released its keys. If the link closes in that time, the frame did not run and has no ACK, and its
+ * sender sends it again. A frame in a transaction cannot wait: each of its writes waits in the main thread
+ * (bgIteration_blockClientIfRequired(), replicationMMClaimKey()), as the writes to keys that the frame does not name. */
+int replicationMMFrameWaitsForSave(client *c) {
+    if (!bgIteration_iterationActive() || server.in_exec || c->flag.deny_blocking || !c->flag.pending_command) return 0;
+    if (!c->flag.primary && !c->flag.replica && !clientIsRReplayPeerLink(c)) return 0;
+    long long frame_db = -1;
+    mmFrameOp *ops;
+    int n = mmFrameOps(c->argv, c->argc, &ops), count = 0;
+    if (n <= 0 || getLongLongFromObject(c->argv[2], &frame_db) != C_OK) {
+        zfree(ops);
+        return 0;
+    }
+    bgIterationWrite *writes = zmalloc(sizeof(*writes) * n);
+    for (int i = 0; i < n; i++) {
+        long long dbid = frame_db;
+        if (ops[i].head >= 0 && getLongLongFromObject(c->argv[ops[i].head], &dbid) != C_OK) continue;
+        if (dbid < 0 || dbid >= server.dbnum || ops[i].argc <= 0) continue;
+        robj **argv = c->argv + ops[i].pos;
+        struct serverCommand *cmd = lookupCommandOriginalFirst(argv, ops[i].argc);
+        if (cmd == NULL || !commandCheckArity(cmd, ops[i].argc, NULL)) continue;
+        writes[count++] = (bgIterationWrite){(int)dbid, cmd, ops[i].argc, argv};
+    }
+    int waits = bgIteration_blockClientForWrites(c, writes, count);
+    if (waits) server.mm_forkless_frame_waits++;
+    zfree(writes);
+    zfree(ops);
+    return waits;
+}
+
+/* Before a change of the value or the TTL of an existing key: a forkless save that did not write the key yet writes it
+ * now, and this waits in the main thread until it did (latency event mm-forkless-claim). For a write of a client the
+ * key is ready (its command waited), so this does not wait. It is for the writes that no command makes: the rewinds and
+ * the folds of the log of partial writes (mm_ops.c), late strings, an MVCCSTATE record, the expire of hash fields. The
+ * wait is the time to write one value to a local file. */
+void replicationMMClaimKey(serverDb *db, const_sds key) {
+    if (!bgIteration_iterationActive() || !replicationMMRules()) return;
+    ustime_t start = ustime();
+    if (!bgIteration_claimKey(db->id, key)) return;
+    server.mm_forkless_claim_waits++;
+    latencyAddSampleIfNeeded("mm-forkless-claim", ustime() - start);
+}
+
 /* Note a frame of a peer origin that this node processed (the full RREPLAY argv). */
 static void mmSlotAppliedNoteFrame(const char *origin, unsigned long long replay_id, robj **argv, int argc) {
     if (!mmClusterActive()) return;
@@ -35772,6 +35819,8 @@ int startBgsaveForReplication(int mincapa, int req, int rdbver) {
         if (socket_target && (req & REPLICA_REQ_RDB_EXCLUDE_DATA)) {
             server.stat_forkless_fallbacks_exclude_data++;
             reason = "cohort requested an RDB without keyspace data";
+        } else if (server.active_replica && server.multi_master) {
+            reason = "multi-master needs a fork-based save";
         } else if (req & REPLICA_REQ_MM_FILTER) {
             reason = "cohort requested a filtered multi-master RDB";
         } else if (socket_target && !(mincapa & REPLICA_CAPA_INBAND_REPL)) {
@@ -48505,14 +48554,16 @@ void replicationSendAck(void) {
  * functions. */
 
 /* A multi-master primary link that closes while its command is postponed (blockPostponeClient(): a reference frame that
- * waits for its copy, replicationMMRefWaits(), or a load, replicationMMLoadPostpones()). The command did not run, so
+ * waits for its copy, replicationMMRefWaits(), or a load, replicationMMLoadPostpones()), or a primary link that closes
+ * while its frame waits for a forkless save (replicationMMFrameWaitsForSave()). The command did not run, so
  * unblock the client: freeClient() then caches the primary, and the next link does a partial resync from the applied
  * offset (replicationCachePrimary() discards the query buffer after it). Before, the blocked flag stopped the cache, and
  * the next link did a full sync with merge. */
 void replicationMMUnblockClosingPrimary(client *c) {
-    if (!server.active_replica || !server.multi_master || !c->flag.blocked || c->bstate == NULL || c->bstate->btype != BLOCKED_POSTPONE)
-        return;
-    unblockClient(c, 0);
+    if (!c->flag.blocked || c->bstate == NULL) return;
+    int postponed = c->bstate->btype == BLOCKED_POSTPONE && server.active_replica && server.multi_master;
+    int frame_waits = c->bstate->btype == BLOCKED_INUSE && c->cmd && c->cmd->proc == rreplayCommand;
+    if (postponed || frame_waits) unblockClient(c, 0);
 }
 
 /* This function is called by freeClient() in order to cache the primary

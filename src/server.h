@@ -2875,6 +2875,8 @@ struct valkeyServer {
     unsigned long long mm_relay_source_skipped;                  /* Relayed frames that did not go back to the upstream that sent them. */
     unsigned long long mm_relay_waited;                          /* Frames of removed upstreams that waited for room in the queue of another upstream. */
     int mm_sliced_links;                                         /* A multi-master link stopped its input for this event loop iteration. */
+    unsigned long long mm_forkless_frame_waits;                  /* Frames that waited for a key that a forkless save writes. */
+    unsigned long long mm_forkless_claim_waits;                  /* Internal writes that waited in the main thread for such a key. */
     unsigned long long mm_link_slices;                           /* Times that a multi-master link stopped its input at the end of its time slice or batch budget. */
     unsigned long long mm_link_iteration_max_us;                 /* The longest time of the multi-master links in one event loop iteration. */
     unsigned long long mm_link_iteration_max_rewinds;            /* The most key rewinds of the multi-master links in one event loop iteration. */
@@ -3204,6 +3206,7 @@ struct valkeyServer {
     int debug_mm_merge_load_delay; /* Multi-master debug config: ms that the load of a merge waits at its start, with events. */
     /* Multi-master debug config: this many frames of the stream of the primary are dropped without a process. */
     int debug_mm_stream_drop;
+    int debug_mm_forkless;     /* DEBUG MM-FORKLESS: a multi-master node can use a forkless BGSAVE. */
     sds debug_mm_frame_reject; /* DEBUG MM-FRAME-REJECT: the original name of a command that peer frames may not carry. */
     /* Debug config to override the failover delay (in ms). */
     int debug_cluster_failover_delay;
@@ -4326,6 +4329,8 @@ int replicationMMRules(void);
 int replicationMMAddWins(void);
 void replicationMVCCKeyGoesWithTtl(int dbid, robj *keyobj);
 void replicationMMUnblockClosingPrimary(client *c);
+int replicationMMFrameWaitsForSave(client *c);
+void replicationMMClaimKey(serverDb *db, const_sds key);
 int replicationFollowsPrimaryFrames(void);
 void replicationMMUpdateContentTracking(void);
 void replicationMMClusterPeersChanged(void);
