@@ -370,6 +370,18 @@ proc mma_elems_differ {nodes type key want} {
     return ""
 }
 
+# Wait until all nodes have all writes up to now, each node knows it, and the GC removed the state of these writes: the
+# usual state of nodes that were in sync for some seconds before a cut.
+proc mma_wait_settled {nodes} {
+    set now [clock microseconds]
+    mma_wait_covered $nodes
+    foreach n $nodes {
+        wait_for_condition 200 100 {[status $n mvcc_gc_progress_clock] >= $now && [status $n mvcc_element_clocks] == 0} else {
+            fail "the GC did not pass $now: [status $n mvcc_gc_progress_clock], [status $n mvcc_element_clocks] element clocks"
+        }
+    }
+}
+
 # Two nodes with the elements o1, o2 and k1 in each key that keys gives (a list of type and key). The link is cut, and P
 # has n1 as new element of the keys *:early before the writes of A in body, and of the keys *:late after the GC of A.
 # Then the GC of A removed all tombstones, and the frames of both nodes are lost. The body can restart the node P.
@@ -601,7 +613,8 @@ proc mma_state_bytes {n} {
     expr {[status $n mvcc_tombstone_bytes] + [status $n mvcc_element_clock_bytes] + [status $n mvcc_element_record_bytes]}
 }
 
-# The GC of the node that was away also passes its own writes of the outage. Keys incr:
+# The GC of the node that was away also passes its own writes of the outage. The keys incr:only and incr:zonly have only
+# partial writes in the outage, and the GC removed their element entries before it, as all nodes had them. Keys incr:
 # a partial write (HINCRBY, ZINCRBY, INCR) has no clock of its element or key, and it must not get lost. A list state from
 # an AOF does not tell the LSET clocks that are gone, so a list is not in the case with an AOF.
 if {[mm_net_supported]} {
@@ -633,10 +646,12 @@ mma_mesh 2 [list rreplay-pending-max-entries 10 multi-master-flow-control no mm-
             $A zadd incr:zset 1 f 1 g
             for {set i 0} {$i < 10} {incr i} {
                 $A hset incr:only$i f 1 g 1
+                $A zadd incr:zonly$i 1 f 1 g
                 $A incr incr:str$i
             }
             $A set incr:old 1
             $A incr incr:old
+            mma_wait_settled $nodes
             mma_elem_outage $A $P $net $keys {
                 $P hset incr:hash n1 1
                 $P zadd incr:zset 1 n1
@@ -644,8 +659,9 @@ mma_mesh 2 [list rreplay-pending-max-entries 10 multi-master-flow-control no mm-
                 $P zincrby incr:zset 5 f
                 for {set i 0} {$i < 10} {incr i} {
                     $P hincrby incr:only$i f 5
+                    $P zincrby incr:zonly$i 5 f
                     $P incrby incr:str$i 5
-                    $A del incr:only$i incr:str$i
+                    $A del incr:only$i incr:zonly$i incr:str$i
                 }
                 $A del incr:hash incr:zset incr:old
                 foreach {type key} $keys {
@@ -684,7 +700,9 @@ mma_mesh 2 [list rreplay-pending-max-entries 10 multi-master-flow-control no mm-
             foreach n $nodes {
                 assert_equal {f 6 n1 1} [lsort -stride 2 [$n hgetall incr:hash]]
                 assert_equal {n1 1 f 6} [$n zrange incr:zset 0 -1 withscores]
-                for {set i 0} {$i < 10} {incr i} {assert_equal {{f 6} 6} [list [$n hgetall incr:only$i] [$n get incr:str$i]]}
+                for {set i 0} {$i < 10} {incr i} {
+                    assert_equal {{f 6} {f 6} 6} [list [$n hgetall incr:only$i] [$n zrange incr:zonly$i 0 -1 withscores] [$n get incr:str$i]]
+                }
                 assert_equal 0 [$n exists incr:old]
                 $n debug mm-tombstone-check
             }

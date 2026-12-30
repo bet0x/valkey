@@ -42343,11 +42343,21 @@ static int mmAwayEntryHas(const mmAwaySide *side, sds mk, mvccKeyElems *e) {
     return has;
 }
 
+/* The same for a key with the key clock entry e and the value o that has no valid element entry. The GC removes the entry
+ * when all nodes have the writes of the key, and a partial write (HINCRBY, ZINCRBY) makes no new entry and does not change
+ * the key clock. So the key clock is the upper limit of the clock of each element, and only a partial write can be newer:
+ * mmAwayTest() then does not take the full key for a delete, but the elements without such a write can be deletes. */
+static int mmAwayBareHas(const mmAwaySide *side, const mvccKeyClockEntry *e, const robj *o) {
+    mvccTieBuf tie_buf;
+    return mm_away.ages && o && (o->type == OBJ_HASH || o->type == OBJ_ZSET) &&
+           mmAwayHad(side, e->de.key, e->clock, mvccTieStr(e->tie, &tie_buf), NULL);
+}
+
 /* A peer collection that this node does not have, with a newer write (mmAwayRefuses() does not refuse it). Return its
  * composed key if this node deleted a part of its elements (mmAwayElemLost()), else NULL. The merge then adds only the
  * other elements: element by element (mvccMergeCollection()), or for a stream with mmAwayPruneStream(). The test here
  * uses the clocks of the entry, without a walk of the value: a tombstone can give the result too, and the merge is then
- * only slower. */
+ * only slower. A key without a valid entry: mmAwayBareHas(). */
 static sds mmAwaySplitKey(serverDb *db, sds key, robj *val, const rdbSaveInfo *rsi) {
     if (!mm_away.elems || mm_away.in.limit == 0 || !mvccIsCollection(val) || rsi == NULL || rsi->mvcc_key_clock == NULL) return NULL;
     robj keyobj;
@@ -42356,8 +42366,8 @@ static sds mmAwaySplitKey(serverDb *db, sds key, robj *val, const rdbSaveInfo *r
     mvccKeyClockEntry *e = mvccKcFind(rsi->mvcc_key_clock, mk);
     mvccKeyElems *pe = mvccFindPeerKeyElems(rsi, mk);
     int ops = mm_away.ages && (val->type == OBJ_HASH || val->type == OBJ_ZSET);
-    if (e && e->has_clock && pe && pe->key.ts == e->clock && (ops || !mvcc_peer_ops || !dictFind(mvcc_peer_ops, mk)) && mvccMergeNoLocalState(db, &keyobj, mk, e->clock) &&
-        mmAwayEntryHas(&mm_away.in, mk, pe))
+    if (e && e->has_clock && (ops || !mvcc_peer_ops || !dictFind(mvcc_peer_ops, mk)) && mvccMergeNoLocalState(db, &keyobj, mk, e->clock) &&
+        (pe && pe->key.ts == e->clock ? mmAwayEntryHas(&mm_away.in, mk, pe) : mmAwayBareHas(&mm_away.in, e, val)))
         return mk;
     sdsfree(mk);
     return NULL;
@@ -42497,6 +42507,14 @@ static robj *mmAwayValue(sds mk, int *dbid, robj **keyobj) {
     return server.db[*dbid] ? dbFind(server.db[*dbid], objectGetVal(*keyobj)) : NULL;
 }
 
+/* The value of the composed key mk, NULL if it does not exist. */
+static robj *mmAwayValueOf(sds mk) {
+    int dbid;
+    robj *keyobj, *o = mmAwayValue(mk, &dbid, &keyobj);
+    decrRefCount(keyobj);
+    return o;
+}
+
 /* Return 1 if the element name of a local hash or sorted set has a partial write that is newer than ts, in the log of the
  * key or in the record of its entry e. */
 static int mmAwayOpAfter(int dbid, robj *keyobj, const mvccKeyElems *e, sds name, uint64_t ts) {
@@ -42505,8 +42523,8 @@ static int mmAwayOpAfter(int dbid, robj *keyobj, const mvccKeyElems *e, sds name
 }
 
 /* Note the elements of the local key k->mk that the peer deleted, in k: with side, those that the peer had
- * (mmAwayHad()). With side NULL those that are not newer than k->clock: the full key was a delete, and it got a new write
- * since then. */
+ * (mmAwayHad()), also of a key without an element entry (mmAwayBareHas()). With side NULL those that are not newer than
+ * k->clock: the full key was a delete, and it got a new write since then. */
 static void mmAwayElemsFind(mmAwayKey *k, const mmAwaySide *side) {
     int dbid;
     robj *keyobj, *o = mmAwayValue(k->mk, &dbid, &keyobj);
@@ -42514,8 +42532,12 @@ static void mmAwayElemsFind(mmAwayKey *k, const mmAwaySide *side) {
         mmListAway away = {0, 1, 0, side ? (void *)k->mk : (void *)&k->clock, side ? mmAwayListHad : mmAwayListOlder, NULL, NULL};
         k->n = k->cap = mmListAwayElems(dbid, keyobj, &away, &k->names, &k->clocks);
     }
-    mvccKeyElems *e = mvccIsCollection(o) ? mvccGetKeyElems(dbid, keyobj, 0) : NULL;
+    mvccKeyElems *e = mvccIsCollection(o) ? mvccGetKeyElems(dbid, keyobj, 0) : NULL, *bare = NULL;
     int ops = o && (o->type == OBJ_HASH || o->type == OBJ_ZSET);
+    if (e == NULL && ops && side) {
+        mvccTieBuf tie_buf;
+        e = bare = mvccSyntheticKeyElems(k->clock, mvccTieStr(k->tie, &tie_buf));
+    }
     if (e && (side == NULL || mmAwayEntryHas(side, k->mk, e))) {
         dict *names = dictCreate(&mvccNameSetDictType);
         mvccAddObjectNames(names, o);
@@ -42543,6 +42565,7 @@ static void mmAwayElemsFind(mmAwayKey *k, const mmAwaySide *side) {
         dictReleaseIterator(di);
         dictRelease(names);
     }
+    if (bare) mvccKeyElemsDestructor(bare);
     decrRefCount(keyobj);
 }
 
@@ -42565,7 +42588,7 @@ static void mmAwayCollect(const rdbSaveInfo *rsi) {
         dictEntry *ee = server.mvcc_key_elems ? dictFind(server.mvcc_key_elems, mk) : NULL;
         if (mmOpsHasState(mk, sdslen(mk)) || (mvcc_peer_ops && dictFind(mvcc_peer_ops, mk))) continue;
         int full = mmAwayTest(&mm_away.out, e, ee ? dictGetVal(ee) : NULL);
-        if (!full && (!mm_away.elems || (ee == NULL && !mmListHasState(mk, sdslen(mk))) || mvccPeerPartialGet(rsi, mk))) continue;
+        if (!full && (!mm_away.elems || (ee == NULL && !mmListHasState(mk, sdslen(mk)) && !mmAwayBareHas(&mm_away.out, e, mmAwayValueOf(mk))) || mvccPeerPartialGet(rsi, mk))) continue;
         mmAwayKey *k = zcalloc(sizeof(*k));
         k->mk = sdsdup(mk);
         k->clock = e->clock;
