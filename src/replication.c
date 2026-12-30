@@ -1021,19 +1021,25 @@ static void upstreamRuntimeOwnQueueLost(valkeyUpstreamRuntime *runtime) {
 }
 
 /* The queue cap dropped the sent frame of entry: it is on the current link, before each later command, so the upstream
- * still applies it. It is lost only if the link stops before its ACK (upstreamRuntimeDroppedLost()). */
+ * still applies it. It is lost only if the link stops before its ACK (upstreamRuntimeDroppedLost()). In cluster mode the
+ * upstream can also reply -MMMOVED to it, and then no copy is left: it counts as lost now. */
 static void upstreamRuntimeDroppedInflight(valkeyUpstreamRuntime *runtime, const rreplayPendingFrame *entry) {
     runtime->replay_dropped_inflight++;
     if (!entry->applied) runtime->replay_dropped_unapplied++;
+    if (mmClusterProto()) mmProofOwnFramesLost();
     if (mmClusterProto() || !server.active_replica || !server.multi_master) return;
     uint64_t clock = mmFrameOwnClock(entry->frame);
     if (clock > runtime->replay_dropped_clock) runtime->replay_dropped_clock = clock;
 }
 
 /* The sent frames that the queue cap dropped get no ACK now: the link stopped, or a repair request or a load of an RDB
- * empties the queue. The own frames of them are lost for the link (upstreamRuntimeOwnDataLost()). */
+ * empties the queue. The own frames of them are lost for the link (upstreamRuntimeOwnDataLost()), and the link carries
+ * the own frames only from the next one on (upstreamRuntimeAnnounceFrom()). */
 static void upstreamRuntimeDroppedLost(valkeyUpstreamRuntime *runtime) {
-    if (runtime->replay_dropped_inflight > 0) upstreamRuntimeOwnDataLost(runtime, runtime->replay_dropped_clock);
+    if (runtime->replay_dropped_inflight > 0) {
+        upstreamRuntimeOwnDataLost(runtime, runtime->replay_dropped_clock);
+        runtime->own_from = server.rreplay_seq + 1;
+    }
     runtime->replay_dropped_inflight = 0;
     runtime->replay_dropped_clock = 0;
 }
@@ -1242,9 +1248,11 @@ static uint64_t mmFrameClock(const sds frame) {
     return 0;
 }
 
-/* Own frames of this node left the queue of runtime without an ACK (the queue cap, a repair request that empties the
- * queue, a load of the RDB). The link carries the own frames only from the next one on: upstreamRuntimeAnnounceFrom()
- * tells the upstream before the next frame. */
+/* Own frames of this node are lost for the link of runtime (the queue cap dropped a frame that was not sent, a repair
+ * request that empties the queue, a load of the RDB). The link carries the own frames only from the next one on:
+ * upstreamRuntimeAnnounceFrom() tells the upstream before the next frame. A sent frame that the queue cap dropped is
+ * not lost while the link is up (upstreamRuntimeDroppedInflight()): an announcement for it goes before the frame that
+ * is above the cap, and the upstream then sees a hole that is not there. */
 static void upstreamRuntimeOwnFramesLost(valkeyUpstreamRuntime *runtime) {
     runtime->own_from = server.rreplay_seq + 1;
     runtime->own_data_from_announce = 1;
@@ -1325,13 +1333,13 @@ static rreplayPendingFrame *upstreamRuntimeQueueReplayFrame(valkeyUpstreamRuntim
             listNode *first = listFirst(runtime->replay_pending_frames);
             if (first == NULL) break;
             rreplayPendingFrame *head = listNodeValue(first);
-            upstreamRuntimeOwnFramesLost(runtime);
             if (head != NULL && head->sent_once) {
                 upstreamRuntimeDroppedInflight(runtime, head);
                 upstreamRuntimeHeadLeaves(runtime, first, 0);
                 listDelNode(runtime->replay_pending_frames, first);
                 continue;
             }
+            upstreamRuntimeOwnFramesLost(runtime);
             if (head != NULL && head->frame && mmFrameIsOtherOrigin(head->frame)) runtime->relay_lost = 1;
             upstreamRuntimeHeadLeaves(runtime, first, 1);
             listDelNode(runtime->replay_pending_frames, first);
@@ -1873,7 +1881,7 @@ static void upstreamRuntimeSendDataClocks(long long now) {
 }
 
 /* Tell the upstream the first own replay id from which this link carries each own frame (REPLCONF mm-from), on each new
- * link and before the next frame after own frames left the queue without an ACK. The upstream does not move the
+ * link and before the next frame after own frames were lost for the link. The upstream does not move the
  * progress of this node over own frames below it that it did not process (mmOriginProgressFrom()). Not in cluster mode,
  * and not to an upstream that replied with an error (an older version). */
 static void upstreamRuntimeAnnounceFrom(valkeyUpstreamRuntime *runtime) {

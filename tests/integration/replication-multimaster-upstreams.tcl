@@ -255,6 +255,38 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 }
 }
 
+# More frames than rreplay-pending-max-entries wait for an ACK on the forward link of A: the cap drops frames that are on
+# the link. B gets each of them, so its link from A has no hole. The stream of A to B is stopped (B can not authenticate),
+# because a frame that the stream brings first hides the hole.
+start_server {tags {"repl external:skip"} overrides {active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 rreplay-pending-max-entries 10 multi-master-flow-control no}} {
+    start_server {overrides {active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 rreplay-pending-max-entries 10 multi-master-flow-control no}} {
+        test {MM upstreams: the queue cap makes no hole in a forward link that is up} {
+            set A [srv -1 client]
+            set B [srv 0 client]
+            $A replicaof add [srv 0 host] [srv 0 port]
+            $B replicaof add [srv -1 host] [srv -1 port]
+            wait_for_condition 100 100 {[status $A mm_mesh_closed] == 1 && [status $B mm_mesh_closed] == 1} else {fail "the mesh did not close"}
+            $A set mm:cap:first v
+            wait_for_condition 100 100 {[$B exists mm:cap:first] == 1} else {fail "the forward link of A does not work"}
+            $B config set primaryauth wrong
+            $B client kill type master
+            wait_for_condition 100 100 {[status $B master_link_status] eq {down}} else {fail "the primary link of B did not stop"}
+            set rd [valkey_deferring_client -1]
+            for {set round 0} {$round < 5} {incr round} {
+                for {set i 0} {$i < 50} {incr i} {$rd incr mm:cap:c}
+                for {set i 0} {$i < 50} {incr i} {assert_equal [expr {$round * 50 + $i + 1}] [$rd read]}
+            }
+            $rd close
+            wait_for_condition 100 100 {[$B get mm:cap:c] == 250} else {fail "B has [$B get mm:cap:c] of 250 writes"}
+            assert_equal 0 [status $B mm_link_holes]
+            $B config set primaryauth ""
+            wait_for_condition 200 100 {[status $B master_link_status] eq {up} && [status $B mm_mesh_closed] == 1} else {fail "the mesh did not close again"}
+            assert_equal 0 [status $B mm_link_holes]
+            assert_equal [$A debug digest] [$B debug digest]
+        }
+    }
+}
+
 proc mm_hole_origin_field {r id field} {
     if {[regexp "mm_origin_\[0-9\]+:id=$id,\[^\r\n\]*,$field=(\[0-9\]+)" [$r info multimaster] -> v]} {return $v}
     return 0

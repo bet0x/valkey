@@ -5,12 +5,37 @@
 
 proc mma_count {n pattern} { llength [$n keys $pattern] }
 
+# Return 1 if all nodes have the same keys and data. Each node is compared with one read of the first node: with a new
+# read for each node, a merge between two reads made nodes with different data equal.
 proc mma_equal {nodes} {
+    set first {}
     foreach n $nodes {
-        if {[status $n mm_digest] ne [status [lindex $nodes 0] mm_digest]} { return 0 }
-        if {[lsort [$n keys *]] ne [lsort [[lindex $nodes 0] keys *]]} { return 0 }
+        set state [list [status $n mm_digest] [lsort [$n keys *]]]
+        if {$first eq {}} { set first $state }
+        if {$state ne $first} { return 0 }
     }
     return 1
+}
+
+# Wait until each node knows that it has all writes of its peers up to now (data_cover of each origin): a missing key is a
+# delete only with this proof. The heartbeats bring it, and with appendfsync everysec they can wait for the ACKs of the last
+# writes, so a fixed time is not enough.
+proc mma_wait_covered {nodes} {
+    set now [clock microseconds]
+    foreach n $nodes {
+        wait_for_condition 100 100 {[mma_count_covered $n $now] >= [llength $nodes] - 1} else {
+            fail "a node does not know that it has the writes of its peers up to $now: [$n info multimaster]"
+        }
+    }
+}
+
+# The number of origins of n whose data cover is at least clock.
+proc mma_count_covered {n clock} {
+    set count 0
+    foreach {-> cover} [regexp -all -inline {,data_cover=([0-9]+)} [$n info multimaster]] {
+        if {$cover >= $clock} {incr count}
+    }
+    return $count
 }
 
 # Start size nodes behind the proxies in a full mesh, and run body with nodes, net and size.
@@ -71,7 +96,7 @@ foreach {size how aof} {2 age no 3 memory yes} {
                 $A set keep:$i v
             }
             wait_for_condition 100 100 {[mma_equal $nodes] && [mma_count $P *] == 100} else {fail "no convergence before the cut"}
-            after 1100
+            mma_wait_covered $nodes
             mm_net_cut $net [list $last] [lrange {0 1} 0 [expr {$size-2}]] reject
             wait_for_condition 100 100 {[status $P master_link_status] eq {down}} else {fail "the link is up"}
             for {set i 0} {$i < 20} {incr i} {
@@ -100,6 +125,7 @@ foreach {size how aof} {2 age no 3 memory yes} {
                 assert_equal {0 20 20} [list [mma_count $n old*] [mma_count $n keep:*] [mma_count $n new:*]]
                 $n debug mm-tombstone-check
             }
+            assert_equal {} [cmdrstat del $P]
             assert_equal 80 [status $P mm_away_keys_removed]
             assert_equal 0 [status $A mm_away_keys_removed]
             if {$aof} {

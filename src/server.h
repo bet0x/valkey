@@ -1988,7 +1988,7 @@ typedef struct valkeyUpstreamRuntime {
     int mm_links_unsupported;                    /* 1 if this upstream replied with an error to REPLCONF mm-links. Reset on each new link. */
     int mm_boot_unsupported;                     /* 1 if this upstream replied with an error to REPLCONF mm-boot. Reset on each new link. */
     int mm_from_unsupported;                     /* 1 if this upstream replied with an error to REPLCONF mm-from. Reset on each new link. */
-    unsigned long long own_from;                 /* The first own replay id from which each own frame goes on this link with an ACK (a queue drop raises it). */
+    unsigned long long own_from;                 /* The first own replay id from which each own frame goes on this link with an ACK (a lost frame raises it). */
     unsigned long long own_from_sent;            /* The last value of REPLCONF mm-from on the current link, 0 if none. */
     uint64_t own_data_from;                      /* Highest clock of an own frame that is not in the queue of this link and goes on it no more (ACK, drop, before the entry). */
     uint64_t link_frame_clock;                   /* mm_frame_clock when the current forward link connected. */
