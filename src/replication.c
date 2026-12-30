@@ -725,6 +725,89 @@ void replicationMMStateFilesFlush(void) {
     while (atomic_load_explicit(&mm_state_jobs, memory_order_acquire) > 0) usleep(100);
 }
 
+/* repl-masters.local also has a line "links <port> <links_to_us> <replicates_from_us> <host>" for each upstream that has
+ * this node as upstream. After a restart, a node cannot see this while the upstream is down, and a full queue of the
+ * primary then stopped the client writes (replicationPrimaryReplayQueueIsFull()). An older version skips these lines and
+ * writes the file without them. mm_upstream_links has the lines of the file at the start, until the first
+ * upstreamRuntimeUpdateReplicatesFromUs(): a new link takes its flags from them. mm_upstream_links_saved has the lines of
+ * the last write. */
+static sds mm_upstream_links = NULL;
+static sds mm_upstream_links_saved = NULL;
+static int mm_upstream_links_started = 0;
+static listNode *findUpstreamRuntimeNode(const char *host, int port);
+
+/* Read the "links" lines of repl-masters.local, before each read or write of the file during the start. */
+static void mmUpstreamLinksRead(void) {
+    if (mm_upstream_links_started) return;
+    FILE *fp = fopen(MM_UPSTREAMS_STATE_FILENAME, "r");
+    if (fp == NULL) return;
+    sds text = sdsempty();
+    char line[512];
+    while (fgets(line, sizeof(line), fp) != NULL)
+        if (!strncmp(line, "links ", 6)) text = sdscat(text, line);
+    fclose(fp);
+    if (sdslen(text) == 0) {
+        sdsfree(text);
+        return;
+    }
+    sdsfree(mm_upstream_links);
+    mm_upstream_links = text;
+}
+
+/* The flags of the upstream host:port in the lines of mmUpstreamLinksRead(). */
+static void mmUpstreamLinksOf(const char *host, int port, int *links, int *replicates) {
+    *links = *replicates = 0;
+    for (const char *p = mm_upstream_links; p && *p;) {
+        const char *end = strchr(p, '\n');
+        int line_port = 0, l = 0, r = 0, at = 0;
+        size_t len = end ? (size_t)(end - p) : strlen(p);
+        if (sscanf(p, "links %d %d %d %n", &line_port, &l, &r, &at) == 3 && at > 0 && (size_t)at < len && line_port == port &&
+            len - at == strlen(host) && !strncasecmp(p + at, host, len - at)) {
+            *links = l == 1;
+            *replicates = r == 1;
+            return;
+        }
+        p = end ? end + 1 : NULL;
+    }
+}
+
+/* The "links" lines of the configured upstreams: the flags of the links, during the start also those of the file. */
+static sds mmUpstreamLinksText(void) {
+    sds text = sdsempty();
+    listIter li;
+    listNode *ln;
+    listRewind(server.upstreams, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        valkeyUpstream *upstream = listNodeValue(ln);
+        if (upstream == NULL || upstream->host == NULL || upstreamEndpointIsSelf(upstream->host, upstream->port)) continue;
+        listNode *rln = server.upstream_runtime ? findUpstreamRuntimeNode(upstream->host, upstream->port) : NULL;
+        valkeyUpstreamRuntime *runtime = rln ? listNodeValue(rln) : NULL;
+        int links, replicates;
+        mmUpstreamLinksOf(upstream->host, upstream->port, &links, &replicates);
+        links = links || (runtime && runtime->links_to_us);
+        replicates = replicates || (runtime && runtime->replicates_from_us);
+        if (links || replicates) text = sdscatfmt(text, "links %i %i %i %s\n", upstream->port, links, replicates, upstream->host);
+    }
+    return text;
+}
+
+/* At the end of the start: the links that exist before the file was read (a replicaof in the config) take their flags. */
+static void mmUpstreamLinksApply(void) {
+    mmUpstreamLinksRead();
+    if (mm_upstream_links == NULL || server.upstream_runtime == NULL) return;
+    listIter li;
+    listNode *ln;
+    listRewind(server.upstream_runtime, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        valkeyUpstreamRuntime *runtime = listNodeValue(ln);
+        int links, replicates;
+        if (runtime == NULL || runtime->host == NULL) continue;
+        mmUpstreamLinksOf(runtime->host, runtime->port, &links, &replicates);
+        if (links) runtime->links_to_us = 1;
+        if (replicates) runtime->replicates_from_us = 1;
+    }
+}
+
 /* Write the configured upstreams to repl-masters.local (no upstreams: remove the file). A node without active-replica
  * and multi-master in the config does not touch the file, as upstream Valkey: a start with multi-master reads the
  * upstreams of the last multi-master run. */
@@ -732,6 +815,9 @@ static void persistConfiguredUpstreamsState(void) {
     if (mm_upstreams_state_io_in_progress || !server.active_replica || !server.multi_master_config) return;
 
     const char *state_file = MM_UPSTREAMS_STATE_FILENAME;
+    mmUpstreamLinksRead();
+    sdsfree(mm_upstream_links_saved);
+    mm_upstream_links_saved = NULL;
     if (!server.multi_master || server.upstreams == NULL || listLength(server.upstreams) == 0) {
         mmRemoveStateFile(state_file);
         return;
@@ -747,6 +833,8 @@ static void persistConfiguredUpstreamsState(void) {
         if (upstreamEndpointIsSelf(upstream->host, upstream->port)) continue;
         content = sdscatfmt(content, "%s|%i\n", upstream->host, upstream->port);
     }
+    mm_upstream_links_saved = mmUpstreamLinksText();
+    content = sdscatsds(content, mm_upstream_links_saved);
     mmWriteStateFile(state_file, content);
     sdsfree(content);
 }
@@ -755,6 +843,7 @@ static int loadConfiguredUpstreamsState(void) {
     if (!server.multi_master) return 0;
 
     const char *state_file = MM_UPSTREAMS_STATE_FILENAME;
+    mmUpstreamLinksRead();
     FILE *fp = fopen(state_file, "r");
     if (fp == NULL) {
         if (errno != ENOENT) {
@@ -1486,9 +1575,14 @@ static int clientIsRReplayPeerLink(const client *c);
 /* Set replicates_from_us of each upstream: the upstream is an online replica of this node (same address and port).
  * Set links_to_us of each upstream: a forward link of the upstream (same origin ID) is connected to this node, so the
  * upstream has this node as upstream and can merge from this node.
- * A flag stays while the links are down. It goes to 0 only if the link to the upstream is up and the upstream was
- * not seen in that role for 60 seconds. */
+ * A flag stays while the links are down, also over a restart (repl-masters.local, written when a flag changes). It goes to
+ * 0 only if the link to the upstream is up for 60 seconds and the upstream was not seen in that role for 60 seconds. */
 static void upstreamRuntimeUpdateReplicatesFromUs(void) {
+    if (!mm_upstream_links_started && mm_upstream_links_saved == NULL)
+        mm_upstream_links_saved = mm_upstream_links ? sdsdup(mm_upstream_links) : sdsempty();
+    mm_upstream_links_started = 1;
+    sdsfree(mm_upstream_links);
+    mm_upstream_links = NULL;
     if (!server.active_replica || !server.multi_master || server.upstream_runtime == NULL) return;
     listIter li, ri;
     listNode *ln, *rn;
@@ -1505,6 +1599,7 @@ static void upstreamRuntimeUpdateReplicatesFromUs(void) {
         valkeyUpstreamRuntime *runtime = listNodeValue(ln);
         if (runtime->host == NULL) continue;
         int seen = 0;
+        int up_long = upstreamRuntimeLinkIsUp(runtime) && server.unixtime - runtime->link_client->ctime > 60;
         listRewind(server.replicas, &ri);
         while (!seen && (rn = listNext(&ri)) != NULL) {
             client *replica = listNodeValue(rn);
@@ -1514,7 +1609,7 @@ static void upstreamRuntimeUpdateReplicatesFromUs(void) {
         if (linked && runtime->peer_origin_id && dictFind(linked, runtime->peer_origin_id)) {
             runtime->links_to_us = 1;
             runtime->links_to_us_seen = server.unixtime;
-        } else if (runtime->links_to_us && upstreamRuntimeLinkIsUp(runtime) && server.unixtime - runtime->links_to_us_seen > 60) {
+        } else if (runtime->links_to_us && up_long && server.unixtime - runtime->links_to_us_seen > 60) {
             runtime->links_to_us = 0;
         }
         mmUpstreamReaddCheck(runtime);
@@ -1533,12 +1628,15 @@ static void upstreamRuntimeUpdateReplicatesFromUs(void) {
         if (seen) {
             runtime->replicates_from_us = 1;
             runtime->replicates_from_us_seen = server.unixtime;
-        } else if (runtime->replicates_from_us && upstreamRuntimeLinkIsUp(runtime) &&
-                   server.unixtime - runtime->replicates_from_us_seen > 60) {
+        } else if (runtime->replicates_from_us && up_long && server.unixtime - runtime->replicates_from_us_seen > 60) {
             runtime->replicates_from_us = 0;
         }
     }
     if (linked) dictRelease(linked);
+    if (mmClusterProto() || server.upstreams == NULL || listLength(server.upstreams) == 0) return;
+    sds links = mmUpstreamLinksText();
+    if (mm_upstream_links_saved == NULL || sdscmp(links, mm_upstream_links_saved)) persistConfiguredUpstreamsState();
+    sdsfree(links);
 }
 
 /* Multi-master: handle a command on the primary link that is not in an RREPLAY frame and that is local to the primary
@@ -1588,7 +1686,8 @@ int replicationMMHandlePrimaryLocalCommand(client *c) {
 
 /* Return 1 when client writes must be rejected: the replay queue of the current primary is full (MM only).
  * A primary that also replicates from this node gets the writes with PSYNC or with a full sync with merge, and a primary
- * that has this node as upstream (a mesh) merges from this node after an overflow, so the node does not reject. A queue
+ * that has this node as upstream (a mesh) merges from this node after an overflow, so the node does not reject, also after
+ * a restart of this node while the primary is down (repl-masters.local). A queue
  * that dropped frames that it did not send (replay_fullsync_required) does not reject either: it takes no new frames,
  * no ACK empties it, and the request for a full sync of the primary from this node empties it. That merge brings the
  * writes, so a reject only stops the writes until the request (seconds while this node does a full sync itself). */
@@ -2200,6 +2299,7 @@ static valkeyUpstreamRuntime *ensureUpstreamRuntimeEntry(const char *host, int p
     valkeyUpstreamRuntime *runtime = zcalloc(sizeof(*runtime));
     runtime->host = sdsnew(host);
     runtime->port = port;
+    if (!mmClusterProto()) mmUpstreamLinksOf(host, port, &runtime->links_to_us, &runtime->replicates_from_us);
     runtime->own_from = server.rreplay_seq + 1;
     runtime->own_data_from = server.mm_frame_clock;
     runtime->link_client = NULL;
@@ -10786,6 +10886,7 @@ void replicationMMStartupRepair(void) {
     }
     mmClusterNoteStarted();
     if (!server.active_replica || !server.multi_master || server.upstreams == NULL) return;
+    mmUpstreamLinksApply();
     if (listLength(server.upstreams) == 0 && mm_dcover.floor_unknown) {
         replicationApplyRdbConfiguredUpstreams(NULL);
         if (listLength(server.upstreams) == 0) refreshConfiguredUpstreamsFromPrimary();

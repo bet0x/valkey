@@ -1334,6 +1334,20 @@ valkey-cli -p 6379 CONFIG SET multi-master-no-forward yes
 valkey-cli -p 6379 CONFIG SET multi-master-no-forward no
 ```
 
+### A restart while the primary is down
+
+In a mesh, the primary of a node also has that node as upstream. If the primary is down and the replay queue is full, the
+node takes client writes: the queue drops the oldest frames, and the primary gets all data with a merge when it is back.
+If the primary does not have the node as upstream, the writes get `MMQUEUEFULL`.
+
+- The node keeps this fact in `repl-masters.local` in its dir, with a line `links <port> <0|1> <0|1> <host>` for each such
+  upstream. The two values are `links_to_us` and `replicates_from_us` of the `master_N` line in `INFO multimaster`. So a
+  restart does not change the behaviour, with an RDB or an AOF, and also after a crash.
+- After an upgrade from an older version, the file has no such line until the node sees the link of the upstream, about
+  one second. If the upstream is down at the upgrade, the node rejects writes when the queue is full, as before. The
+  same is true if the file is lost.
+- If the upstream comes back without this node in its upstreams, the flags go to 0 after 60 seconds.
+
 ### Load an RDB of a node in isolation
 
 The RDB of a multi-master node has its upstreams and the state of its links (`repl-master-N`, `repl-runtime-N`).
