@@ -83,6 +83,7 @@ int replicationMMOpMarkStays(uint64_t ts);
 void replicationMMOpMarkGone(uint64_t ts);
 void replicationMMOpsFeedMark(const char *mvcc_key, size_t len, uint64_t ts);
 void replicationMMAwayOpNote(sds mk, sds name, uint64_t ts, const char *tie_break);
+int replicationMMAwayOpKept(sds mk, sds name);
 robj *replicationMMLookupReplayKey(int dbid, robj *key);
 void replicationMMFoldValue(int dbid, robj *key, uint64_t ts, robj *o, long long expire);
 int replicationMMApplyPendingWrite(robj **argv, int argc, int dbid, uint64_t ts, const char *tie_break);
@@ -6586,7 +6587,9 @@ static size_t mmoMergeCounterRun(mmoKey *k, mmoEntry **e, size_t i, size_t n, ui
  * link without cluster mode, where the peer does not have the writes of the other origins of this node) the GC floor of
  * the node does not change, and each kept key that the peer RDB has gets
  * floor as the GC floor of the key (a GC mark at the clock before floor, mmOpsKeyFloor()). A key without a log on both
- * sides needs no floor: its value holds no partial write that is not in a GC mark. Return the number of applied peer
+ * sides needs no floor: its value holds no partial write that is not in a GC mark. The entries of an element that the
+ * merge keeps against an older delete (replicationMMAwayOpKept()) apply too, but they leave the log as in a GC: the
+ * delete is newer, so a later merge would refuse them. Return the number of applied peer
  * entries that this node did not have. */
 unsigned long mmOpsMergeEnd(uint64_t floor) {
     mmoMergeMarksEnd(floor);
@@ -6629,6 +6632,18 @@ unsigned long mmOpsMergeEnd(uint64_t floor) {
                 applied += run;
                 mmo.summed += run;
                 i += run - 1;
+                continue;
+            }
+            if (en->ts >= kfloor && floor && en->elem && !mmoFresh(k, en) && replicationMMAwayOpKept(dictGetKey(de), en->elem)) {
+                if (!(en->flags & MMO_LOCAL_KEPT)) changes++;
+                mmoRun(k, en, &seq);
+                if (replicationMMOpGone(dictGetKey(de), en->elem, en->ts, en->tb))
+                    mmoMarkRaiseIn(&mmo.marks, dictGetKey(de), sdslen(dictGetKey(de)), en->ts);
+                else
+                    mmoMarkRaise(dictGetKey(de), sdslen(dictGetKey(de)), en->ts);
+                mmoEntryFree(en);
+                applied++;
+                replicationMMMergeYield(1);
                 continue;
             }
             if (en->ts < kfloor || !mmoFresh(k, en)) {

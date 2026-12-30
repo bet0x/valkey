@@ -482,7 +482,7 @@ static int mmProofOwnFrom(client *c, const char *value);
  * the rules for the elements of a key (mmAwayElemLost()), ages: and the records of a forced GC (mvccAges, AUX
  * mm-away-ages), and list_sets_gone: mmListSetsGone() of the peer. ops_gone: mvcc_ages.ops_gone of the peer. ops: the
  * elements with a partial write in a peer log that this node did not have, and that the merge puts in the value at
- * once. */
+ * once. kept: the elements that stay with partial writes that can be older than the delete (mmAwayElemLost()). */
 typedef struct mmAwaySide {
     uint64_t limit;
     struct mmRdbFilterCover *covers;
@@ -509,6 +509,7 @@ static struct {
     int ages;
     uint64_t ops_gone;
     dict *ops;
+    dict *kept;
 } mm_away;
 
 /* The local keys that a merge found to be deleted (mmAwayCollect()), until an RDB with them is on the disk and they are
@@ -42052,6 +42053,7 @@ static void mmAwayEnd(void) {
     if (mm_away.started) mmListSetsGoneRaise(mm_away.elems ? mm_away.list_sets_gone : mm_away.gc_peer);
     if (mm_away.started) replicationMMOpsGoneRaise(mm_away.ages ? mm_away.ops_gone : mm_away.gc_peer);
     if (mm_away.ops) dictRelease(mm_away.ops);
+    if (mm_away.kept) dictRelease(mm_away.kept);
     zfree(mm_away.in.covers);
     zfree(mm_away.out.covers);
     if (mm_away.seen) dictRelease(mm_away.seen);
@@ -42276,6 +42278,21 @@ static int mmAwayTest(const mmAwaySide *side, const mvccKeyClockEntry *e, mvccKe
            mmAwayOpsHad(side, e->de.key);
 }
 
+/* Return 1 if the merge keeps the element name of the key mk with its partial writes (mmAwayElemLost()). */
+int replicationMMAwayOpKept(sds mk, sds name) {
+    if (mm_away.kept == NULL) return 0;
+    sds k = mmAwayOpName(mk, name);
+    int kept = dictFind(mm_away.kept, k) != NULL;
+    sdsfree(k);
+    return kept;
+}
+
+static void mmAwayOpKeep(sds mk, sds name) {
+    if (mm_away.kept == NULL) mm_away.kept = dictCreate(&mvccNameSetDictType);
+    sds k = mmAwayOpName(mk, name);
+    if (dictAdd(mm_away.kept, k, NULL) != DICT_OK) sdsfree(k);
+}
+
 /* An element of a collection (composed key mk) that one side of a merge has with the clock c, and that the other side does
  * not have and has no clock of. e: the entry of the side with the element, own its element clock (NULL: none), ops: see
  * mmAwayElemHad(), *clock: the clock that shows the delete. reset, since and flush: the reset clock of the key,
@@ -42284,15 +42301,26 @@ static int mmAwayTest(const mmAwaySide *side, const mvccKeyClockEntry *e, mvccKe
  * - -1: that side never had the last write, and only the GC gave the key a reset clock that is newer. An entry without its
  *   element clocks has the newest removed clock as reset clock (mvccGcRaiseReset()), and a key without an entry its key
  *   clock. So a remove of another element, or a write of one, took this element away in the merge. Also with a partial
- *   write that the side can lack
+ *   write that the side can lack. An element without an element clock can have its own clock in the record of e
+ *   (mvccAges). Only that clock tells if the side had the write: the reset clock of e can be the clock of another
+ *   element, also of one that the side wrote. The partial writes in the log then apply again on the value of the
+ *   element at the end of the merge, also if they are older than the delete (replicationMMAwayOpKept())
  * - 0: the clocks decide. Also for a side that can lack older writes of the key: it gives no proof. */
 static int mmAwayElemLost(const mmAwaySide *side, sds mk, const mvccKeyElems *e, sds name, const mvccClock *own, int ops, const mvccClock *reset, uint64_t since, uint64_t flush, uint64_t *clock) {
     if (since) return 0;
     const mvccClock *c = own ? own : &e->reset;
+    char buf[CONFIG_RUN_ID_SIZE + 3];
+    mvccClock age;
     int open;
     if (mmAwayElemHad(side, mk, e, name, own, &e->reset, ops, clock, &open)) return 1;
-    if (reset->ts >= side->gc || c->ts <= flush || mvccClockIsNewer(c->ts, c->tie_break, reset)) return 0;
-    return open || mmAwayNeverHad(side, c->ts, c->tie_break) ? -1 : 0;
+    if (own == NULL && mvccAgesSlotOf(e, name) && mvccAgesGet(e, name, &age, buf)) c = &age;
+    if (reset->ts >= side->gc || c->ts <= flush) return 0;
+    const char *tie_break;
+    uint64_t op = ops && mm_away.ages ? mmOpsMergeNewestWrite(mk, name, side != &mm_away.in, &tie_break) : 0;
+    if (op && mmAwayNeverHad(side, op, tie_break)) open = 1;
+    if (!open && (mvccClockIsNewer(c->ts, c->tie_break, reset) || !mmAwayNeverHad(side, c->ts, c->tie_break))) return 0;
+    if (op) mmAwayOpKeep(mk, name);
+    return -1;
 }
 
 /* A key of the peer RDB of a merge. Return 1 if this node deleted it (mmAwayTest()): the merge does not add it, and its

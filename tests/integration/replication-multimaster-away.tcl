@@ -723,6 +723,73 @@ mma_mesh 2 [list rreplay-pending-max-entries 10 multi-master-flow-control no mm-
 }
 }
 
+# The links of the two nodes come back one after the other, so the node first (0: A, 1: P) merges first. The other node merges
+# after some full scans of the GC of P, which removes the element clocks again that this merge gave.
+proc mma_heal_first {net first A P} {
+    set n [lindex [list $A $P] $first]
+    mm_net_control [lindex $net [expr {1 - $first}]] "heal *"
+    wait_for_condition 300 100 {[$n exists [lindex {padp pad} $first]]} else {fail "the first node did not merge"}
+    wait_for_condition 300 100 {[status $P mm_away_keys_pending] == 0} else {fail "[status $P mm_away_keys_pending] keys wait"}
+    set scans [status $P mvcc_gc_key_clock_scans]
+    wait_for_condition 300 100 {[status $P mvcc_gc_key_clock_scans] >= $scans + 20} else {fail "the GC does not run"}
+    mm_net_heal $net
+}
+
+# P writes n1 during the cut, then A deletes the key and writes it again with a1. In the keys *:later P writes n2 after that. The
+# GC of both nodes removes all these clocks. A never had n1, so it must stay on both nodes in each order of the merges, also
+# with a repair. A list keeps the clock of the delete, so its n1 is a deleted element. Keys incr: f has a partial write of P in
+# place of n1.
+if {[mm_net_supported]} {
+foreach {first repair} {1 no 0 no 1 yes} {
+mma_mesh 2 [list rreplay-pending-max-entries 10 multi-master-flow-control no mm-divergence-repair $repair] {
+    lassign $nodes A P
+    test "MM away: a new element stays when the peer deleted the key and wrote it again, node [lindex {A P} $first] merges first, repair $repair" {
+        set keys {}
+        foreach type {hash set zset stream list pathhash} {lappend keys $type $type:first $type $type:later}
+        foreach when {first later} {
+            $A hset incr:hash:$when f 1 g 1
+            $A zadd incr:zset:$when 1 f 1 g
+        }
+        mma_elem_outage $A $P $net $keys {
+            foreach {type key} $keys {mma_elem_add $P $type $key n1}
+            foreach when {first later} {
+                $P hincrby incr:hash:$when f 5
+                $P zincrby incr:zset:$when 5 f
+            }
+            after 10
+            foreach {type key} [concat $keys {hash incr:hash:first hash incr:hash:later zset incr:zset:first zset incr:zset:later}] {
+                $A del $key
+                mma_elem_add $A $type $key a1
+            }
+            after 10
+            foreach {type key} [concat $keys {hash incr:hash:later zset incr:zset:later}] {
+                if {[string match *:later $key]} {mma_elem_add $P $type $key n2}
+            }
+            $P config set mvcc-tombstone-max-age 2
+            wait_for_condition 100 100 {[status $P mvcc_element_clocks] <= 2} else {fail "[status $P mvcc_element_clocks] element clocks"}
+        }
+        mma_heal_first $net $first $A $P
+        wait_for_condition 300 100 {[status $P mm_mesh_closed] == 1 && [$A exists padp] && [$P exists pad]} else {fail "no merge"}
+        after 5000
+        set bad {}
+        foreach {type key} $keys {
+            set want [expr {$type eq {list} ? {a1} : {a1 n1}}]
+            if {[string match *:later $key]} {lappend want n2}
+            set differ [mma_elems_differ $nodes $type $key $want]
+            if {$differ ne ""} {lappend bad $differ}
+        }
+        foreach n $nodes w {A P} {foreach {when want} {first {a1 f} later {a1 f n2}} {
+            if {[lsort [$n hkeys incr:hash:$when]] ne $want || [$n hget incr:hash:$when f] ne 6} {lappend bad "$w incr:hash:$when [$n hgetall incr:hash:$when]"}
+            if {[lsort [$n zrange incr:zset:$when 0 -1]] ne $want || [$n zscore incr:zset:$when f] != 6} {lappend bad "$w incr:zset:$when [$n zrange incr:zset:$when 0 -1 withscores]"}
+        }}
+        assert_equal {} $bad
+        wait_for_condition 300 100 {[mma_equal $nodes] && [status $P mm_content_digest] eq [status $A mm_content_digest]} else {fail "no convergence"}
+        foreach n $nodes {$n debug mm-tombstone-check}
+    }
+}
+}
+}
+
 # The deletes and overwrites of a node while the frames wait in the queue: the type of the key, the command, and the value
 # after it and a later partial write of 5 (field f) of the other node. Before it, a string has 1, and f and g have 1.
 set mma_old_writes {
