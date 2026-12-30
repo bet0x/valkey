@@ -55,6 +55,8 @@ set mme_module [file normalize tests/modules/mm_module.so]
 set mme_overrides [list save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0 \
     replica-ignore-maxmemory no mm-divergence-confirm-time 1 mm-divergence-repair no enable-debug-command yes]
 
+# A restart of A: P does not run from the time when A has no password until the lists of A are compared. Else P connects and its
+# later pushes come to A.
 foreach {how restart} {eviction none eviction aof eviction rdb script none script-aof aof module aof} {
     if {$how eq {module} && ![file exists $mme_module]} continue
     set overrides $mme_overrides
@@ -103,13 +105,14 @@ foreach {how restart} {eviction none eviction aof eviction rdb script none scrip
             }
             if {$restart ne {none}} {
                 set before [mme_lists $A]
+                pause_process [srv 0 pid]
                 $A config set requirepass ""
                 if {$restart eq {rdb}} {$A config set save "3600 1"} else {assert_equal OK [$A debug mm-digest-check]}
                 $A config rewrite
-                $P config set requirepass p
                 restart_server -1 true false
                 set A [srv -1 client]
                 if {$how ne {module}} {assert_equal $before [mme_lists $A]}
+                resume_process [srv 0 pid]
             }
 
             foreach n [list $A $P] {
