@@ -889,6 +889,7 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
 # empty the queue, and the merge of Y brings the writes. The link of X to Y does not connect again (Y refuses AUTH), so
 # the relay hold of X stops the link of the frames only MM_FLOW_RECONNECT_MS, and the link gets the MMHOLD requests of
 # the guard of X in that time.
+# The link can be up for a moment before Y refuses the password: the drops of sent frames count when it stops.
 start_server {tags {"repl external:skip"} overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
 start_server {overrides {save {} active-replica yes multi-master yes replica-read-only no repl-diskless-sync-delay 0}} {
     set X [srv -1 client]
@@ -918,7 +919,7 @@ start_server {overrides {save {} active-replica yes multi-master yes replica-rea
             assert_equal $i $r
         }
         $link close
-        assert_morethan [mmf_info $X upstream_runtime_replay_pending_dropped] 0
+        wait_for_condition 100 50 {[mmf_info $X upstream_runtime_replay_pending_dropped] > 0} else {fail "X dropped no frame"}
         assert_equal OK [$X set d:after ok]
         assert_equal 1 [$X incr d:c]
         $Y config set requirepass ""
