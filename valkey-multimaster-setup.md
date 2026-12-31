@@ -1450,7 +1450,8 @@ back`. The hold ends when the node is back and its writes are here. If the node 
 
 - The peer does not add such a key (`mm_away_keys_refused`) or element (`mm_away_elements_refused`).
 - The node that came back removes it. First it saves an RDB with all its data in its directory:
-  `mm-removed-<start of the origin ID>-<time in ms>.rdb`. The log has the name and the number of keys. If the save fails,
+  `mm-removed-<start of the origin ID>-<time in ms>.rdb`. This is also so if the GC of the peer ran again just before the
+  merge. The log has the name and the number of keys. If the save fails,
   the keys stay and the node tries again after one minute. The node does not delete these files: delete them when you do
   not need them.
   Until the removal, the node keeps the clocks and the partial writes of these keys longer than `mvcc-tombstone-max-age`,

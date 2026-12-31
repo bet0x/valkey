@@ -567,11 +567,17 @@ mma_mesh 2 {rreplay-pending-max-entries 10 multi-master-flow-control no aof-use-
 
 # Two nodes. A merges first. Then P merges, and it saves an RDB for about 10 seconds before it removes the elements that A
 # deleted. Return when the GC cutoff of P passed all these writes (some heartbeats after the merge). The save still runs.
-proc mma_slow_save {A P net keys} {
+# gc: the GC of A removes the clocks of the new elements before the merge of P (yes), or not (no), or it can do so (any).
+proc mma_slow_save {A P net keys {gc any}} {
     mma_elem_outage $A $P $net $keys {foreach {type key} $keys {$A del $key}}
     set now [clock microseconds]
     mm_net_control [lindex $net 1] "heal *"
     wait_for_condition 300 100 {[$A exists padp]} else {fail "A did not merge"}
+    if {$gc eq {yes}} {wait_for_condition 100 100 {[status $A mvcc_element_clocks] == 0} else {fail "[status $A mvcc_element_clocks] element clocks"}}
+    if {$gc eq {no}} {
+        $A config set mvcc-tombstone-max-age 86400
+        assert {[status $A mvcc_element_clocks] > 0}
+    }
     $P config set rdb-key-save-delay [expr {10000000 / ([llength $keys] / 2 + 2)}]
     mm_net_heal $net
     wait_for_condition 300 100 {[status $P rdb_bgsave_in_progress] == 1 && [status $P mm_away_keys_pending] == [llength $keys] / 2} else {
@@ -582,16 +588,18 @@ proc mma_slow_save {A P net keys} {
     assert_equal {1 0} [list [status $P rdb_bgsave_in_progress] [status $P mm_away_elements_removed]]
 }
 
-mma_mesh 2 {rreplay-pending-max-entries 10 multi-master-flow-control no} {
-    test {MM away: the elements that a peer deleted go also after a save that is longer than the period of the GC} {
-        lassign $nodes A P
-        set keys {hash hash:late set set:late zset zset:late stream stream:late pathhash pathhash:late list list:late}
-        mma_slow_save $A $P $net $keys
-        $P config set rdb-key-save-delay 0
-        wait_for_condition 300 100 {[status $P mm_away_keys_pending] == 0 && [$A exists padp] && [mma_equal $nodes]} else {fail "no convergence"}
-        foreach {type key} $keys {assert_equal "" [mma_elems_differ $nodes $type $key n1]}
-        assert_equal 18 [status $P mm_away_elements_removed]
-        wait_for_condition 100 100 {[status $P mvcc_element_clocks] == 0} else {fail "the GC does not go on with the keys"}
+foreach gc {no yes} {
+    mma_mesh 2 {rreplay-pending-max-entries 10 multi-master-flow-control no} {
+        test "MM away: the elements that a peer deleted go also after a save that is longer than the period of the GC, GC of the peer before the merge $gc" {
+            lassign $nodes A P
+            set keys {hash hash:late set set:late zset zset:late stream stream:late pathhash pathhash:late list list:late}
+            mma_slow_save $A $P $net $keys $gc
+            $P config set rdb-key-save-delay 0
+            wait_for_condition 300 100 {[status $P mm_away_keys_pending] == 0 && [$A exists padp] && [mma_equal $nodes]} else {fail "no convergence"}
+            foreach {type key} $keys {assert_equal "" [mma_elems_differ $nodes $type $key n1]}
+            assert_equal 18 [status $P mm_away_elements_removed]
+            wait_for_condition 100 100 {[status $P mvcc_element_clocks] == 0} else {fail "the GC does not go on with the keys"}
+        }
     }
 }
 

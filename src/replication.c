@@ -23406,6 +23406,20 @@ static mvccClock mvccMergeExactReset(const mvccKeyElems *e) {
     return mvccAgesValid(e) && mvccClockCmp(&e->ages->old, e->reset.ts, e->reset.tie_break) < 0 ? e->ages->old : e->reset;
 }
 
+/* The element name of e has no element clock and waits for its removal (mmAwayElemFound()), and the merge raises the reset
+ * clock of e to reset. Give it the clock that it had for the merge: with the new reset clock it would look like a newer
+ * write in mmAwayElemsRemove(), and stay. c: its clock before, ts: the clock that shows the delete, an upper limit. If c is
+ * newer than ts, the record of e has the clock. */
+static void mvccMergeWaitClock(mvccKeyElems *e, sds name, const mvccClock *c, uint64_t ts, const mvccClock *reset) {
+    char buf[CONFIG_RUN_ID_SIZE + 3];
+    mvccClock age;
+    if (c->ts > ts && mvccAgesGet(e, name, &age, buf)) c = &age;
+    if (c->ts == 0 || c->ts > ts)
+        mvccElemClockAdd(e, sdsdup(name), ts, reset->tie_break);
+    else
+        mvccElemClockAdd(e, sdsdup(name), c->ts, c->tie_break);
+}
+
 /* Merge a hash, set or sorted set of a peer RDB into the local key, element by element.
  * peer is the loaded object (NULL if the peer has no such key), pe the element clocks of the peer (NULL if it has none).
  * For each element, the side with the newer element clock (or reset clock, if the element has no clock) wins.
@@ -23421,7 +23435,9 @@ static mvccClock mvccMergeExactReset(const mvccKeyElems *e) {
  * peer_since and mvccPartialLocal(): a side that can lack older writes of the key (mvccPartialGet()). An element that it
  * does not have and has no clock of is then no removed element (mvccMergePartialElem()).
  * An element that one side does not have and has no clock of: mmAwayElemLost() tells if that side deleted it, or never had
- * its last write. A deleted element of this node goes later, after a save (mmAwayElemFound()).
+ * its last write. A deleted element of this node goes later, after a save (mmAwayElemFound()), also if a GC of the other
+ * node gave the key a newer reset clock before the merge. A reset clock that no GC passed is a delete that the frames
+ * also give: the element then goes at once.
  * If only one side can lack older writes, and the other side had each write that it has of the element, the other side
  * gives the element (mmAwayElemComplete()). If this is not proved, and both sides have the element with different values,
  * mvccPartialVerdict() decides. A key that a flush removed here has no clocks of its elements: if it is not proved that
@@ -23569,10 +23585,12 @@ static void mvccMergeCollection(int dbid, robj *keyobj, robj *peer, long long pe
         if (away_mk && pe_de == NULL && mvccHasElement(local, name) && !mvccHasElement(peer, name)) {
             uint64_t clock;
             int lost = mmAwayElemLost(&mm_away.out, away_mk, le, name, le_de ? lc : NULL, ops, &pe->reset, peer_since, peer_flush, &clock);
-            if (lost > 0 && !peer_wins) mmAwayElemFound(&away_found, away_mk, name, clock);
-            if (lost < 0) {
+            int waits = lost > 0 && (!peer_wins || pe->reset.ts < mm_away.out.gc);
+            if (waits) mmAwayElemFound(&away_found, away_mk, name, clock);
+            if (lost < 0 || waits) {
+                if (le_de == NULL && !exact && lost < 0) mvccElemClockAdd(le, sdsdup(name), lc->ts, lc->tie_break);
+                if (le_de == NULL && !exact && lost > 0 && peer_wins) mvccMergeWaitClock(le, name, lc, clock, &pe->reset);
                 peer_wins = 0;
-                if (le_de == NULL && !exact) mvccElemClockAdd(le, sdsdup(name), lc->ts, lc->tie_break);
             }
         } else if (away_mk && le_de == NULL && mvccHasElement(peer, name) && !mvccHasElement(local, name)) {
             uint64_t clock;
